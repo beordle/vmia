@@ -369,7 +369,8 @@ int kernel_inet_local_listen(KernelTransport *view, uint32_t ref, int backlog) {
     Endpoint *self = live(&op, ref);
     int error = 0;
     if (!self) error = -LINUX_EBADF;
-    else if (self->state != UNCONNECTED && self->state != LISTENING) error = -LINUX_EINVAL;
+    else if ((self->state != UNCONNECTED && self->state != LISTENING) ||
+             (self->inet.flags & KERNEL_INET_FAILED)) error = -LINUX_EINVAL;
     else {
         if ((unsigned)backlog > INET_SOMAXCONN) backlog = INET_SOMAXCONN;
         self->backlog = (uint32_t)backlog;
@@ -384,7 +385,7 @@ int kernel_inet_local_listen(KernelTransport *view, uint32_t ref, int backlog) {
 }
 
 int kernel_inet_local_connect(KernelTransport *view, uint32_t ref, uint32_t listener_ref, const KernelNetSockaddr *local,
-                              const KernelNetSockaddr *peer) {
+                              const KernelNetSockaddr *peer, int nonblock) {
     Op op;
     kernel_transport_begin(&op, view);
     Endpoint *self = live(&op, ref), *listener = live(&op, listener_ref);
@@ -393,13 +394,15 @@ int kernel_inet_local_connect(KernelTransport *view, uint32_t ref, uint32_t list
     else if (self->inet.flags & KERNEL_INET_FAILED) {
         // The connect that failed says so once (its error, or ECONNABORTED once that was read).
         self->inet.flags &= ~KERNEL_INET_FAILED;
+        self->shutdown = 0;
         error = self->error ? -take_error(self) : -LINUX_ECONNABORTED;
+        wake_both(&op, self);
     } else if (self->state == CONNECTING) error = -LINUX_EALREADY;
     else if (self->state == CONNECTED || self->state == EMBRYO) {
         if (!(self->inet.flags & KERNEL_INET_REPORTED)) self->inet.flags |= KERNEL_INET_REPORTED;
         else error = -LINUX_EISCONN;
     } else if (self->state != UNCONNECTED) error = -LINUX_EISCONN;
-    else if (!listener_ref) error = -LINUX_ECONNREFUSED; // only asked: a connect to make
+    else if (!listener_ref) error = 1; // only asked: a connect to make
     else if (!listener || listener->domain != KERNEL_TRANSPORT_INET || listener->state != LISTENING) {
         // Its SYN meets no listener: an RST, which the next connect or SO_ERROR reports.
         self->error = LINUX_ECONNREFUSED;
@@ -431,8 +434,34 @@ int kernel_inet_local_connect(KernelTransport *view, uint32_t ref, uint32_t list
             error = -LINUX_EINPROGRESS;
         } else {
             error = establish(&op, self, listener);
-            if (!error) self->inet.flags |= KERNEL_INET_REPORTED;
+            if (!error) {
+                if (nonblock) error = -LINUX_EINPROGRESS;
+                else self->inet.flags |= KERNEL_INET_REPORTED;
+            }
         }
+    }
+    kernel_transport_end(&op);
+    return error;
+}
+
+int kernel_inet_local_disconnect(KernelTransport *view, uint32_t ref) {
+    Op op;
+    kernel_transport_begin(&op, view);
+    Endpoint *self = live(&op, ref);
+    int error = 0;
+    if (!self) error = -LINUX_EBADF;
+    else {
+        if (self->state == LISTENING) stop_listening(&op, self);
+        else if (self->state == CONNECTING) syn_unlink(&op, self);
+        else if (established(self)) {
+            Endpoint *peer = peer_of(&op, self);
+            if (peer) reset(&op, peer);
+            self->peer = 0;
+        }
+        self->state = UNCONNECTED;
+        self->shutdown = 0;
+        self->inet.flags &= KERNEL_INET_OOBINLINE | KERNEL_INET_SNDBUF_LOCK | KERNEL_INET_RCVBUF_LOCK;
+        wake_both(&op, self);
     }
     kernel_transport_end(&op);
     return error;
@@ -448,7 +477,9 @@ int kernel_inet_local_connected(KernelTransport *view, uint32_t ref, uint32_t *w
     else if (self->state == CONNECTING) error = -LINUX_EAGAIN;
     else if (self->inet.flags & KERNEL_INET_FAILED) {
         self->inet.flags &= ~KERNEL_INET_FAILED;
+        self->shutdown = 0;
         error = self->error ? -take_error(self) : -LINUX_ECONNREFUSED;
+        wake_both(&op, self);
     } else if (self->state == CONNECTED) self->inet.flags |= KERNEL_INET_REPORTED;
     else error = self->error ? -take_error(self) : -LINUX_ECONNABORTED;
     kernel_transport_end(&op);
