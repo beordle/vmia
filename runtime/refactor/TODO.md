@@ -19,10 +19,7 @@
 
 ## 2. 要补的代码
 
-- **WebAssembly 内存的三项缺口**（本机；34-wasm.md 4.0 节）：
-  - 块池满时把冷块换出到 OPFS 或 IndexedDB，`slot` 置 0，访问时读回；
-  - 私有文件映射在 `MADV_DONTNEED` 之后读回原文件字节而非全零；
-  - 共享文件映射（`MAP_SHARED` 文件 / `shmat`，目前返回 `ENODEV`）。
+- **WebAssembly 内存冷块换出**（本机；34-wasm.md 4.0 节）：块池满时把冷块换出到 OPFS 或 IndexedDB，`slot` 置 0，访问时读回（私有文件 `MADV_DONTNEED` 重载与 `imagefs`/`tmpfs` 共享文件映射已在 `host/nommu/map_file.c` 为 WASM 和 ESP32 统一补齐）。
 
 ## 3. 要查的
 

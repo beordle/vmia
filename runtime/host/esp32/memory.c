@@ -1,6 +1,7 @@
 #include "host/esp32/memory.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
+#include "host/nommu/map_file.h"
 #include "host/nommu/memory_object.h"
 
 #include <stddef.h>
@@ -317,11 +318,14 @@ static int map_object(Esp32Space *space, uint64_t start, uint64_t size, unsigned
 static int host_map(const MmSpace *view, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset) {
     Esp32Space *space = space_of(view);
-    if (source && source->host_file >= 0) {
-        if (!(flags & MM_SHARED)) return -LINUX_ENODEV;
+    if (source && source->host_file >= 0 && (flags & MM_SHARED)) {
         return map_object(space, start, size, page_access(access), wasm_object(source->host_file), offset);
     }
-    if (source && ((flags & MM_SHARED) || !source->contents)) return -LINUX_ENODEV;
+    if (source && !source->contents) return -LINUX_ENODEV;
+    if (source && (flags & MM_SHARED)) {
+        if (!(source->lasting && source->shared_no_write)) return -LINUX_ENODEV;
+        if (access & GUEST_WRITE) return -LINUX_EACCES;
+    }
     unsigned kind = !source && (flags & MM_SHARED) ? GUEST_PAGED_SHARED : 0;
     int error = paged_map(space, start, size, page_access(access) | kind);
     if (error) return error;
@@ -345,11 +349,18 @@ static int host_protect(const MmSpace *view, uint64_t start, uint64_t size, unsi
     return 0;
 }
 
+static int esp32_zero_cb(const MmSpace *view, uint64_t start, uint64_t size) {
+    return paged_zero(space_of(view), start, size);
+}
+
+static int esp32_fill_cb(const MmSpace *view, uint64_t start, uint64_t length, const unsigned char *bytes, int lasting) {
+    return fill_bytes(space_of(view), start, length, bytes, lasting);
+}
+
 static int discard_cb(const MmSpace *view, uint64_t start, uint64_t size, unsigned kind, unsigned access, void *ctx) {
-    (void)kind;
     (void)access;
     (void)ctx;
-    return paged_zero(space_of(view), start, size);
+    return nommu_advise_discard(view, start, size, kind, esp32_zero_cb, esp32_fill_cb);
 }
 
 static int host_advise(const MmSpace *view, uint64_t start, uint64_t size, uint64_t advice) {
@@ -375,6 +386,9 @@ static const MmHost esp32_mm_host = {
     .share = host_share,
     .file_granule = 4096,
     .reads_in_place = 1,
+    .file_keep = nommu_file_keep,
+    .file_drop = nommu_file_drop,
+    .unwritten = nommu_file_unwritten,
 };
 
 int esp32_space_init(Esp32Space *space) {

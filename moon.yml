@@ -665,17 +665,22 @@ tasks:
       OUT2="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/threads_test)"
       echo "$OUT2"
       echo "$OUT2" | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+      OUT3="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/nommu_mmap_test)"
+      echo "$OUT3"
+      echo "$OUT3" | grep -q '^NOMMU_MMAP_ALL_OK$'
       node tests/matrix/wasm_cross_migrate.mjs wasm-self "$WASM" "$PACK" | grep -q '^WASM_SELF_MIGRATE_OK$'
     deps: ['build-wasm', 'pack-rootfs-x86_64']
     inputs:
       - 'runtime/core/sched/**/*'
       - 'runtime/core/event/**/*'
       - 'runtime/core/task/**/*'
+      - 'runtime/host/nommu/**/*'
       - 'runtime/host/wasm/**/*'
       - 'runtime/worker/wasm_x86_64.c'
       - 'runtime/embed/js/vmia.mjs'
       - 'runtime/embed/js/node.mjs'
       - 'tests/matrix/threads_test.c'
+      - 'tests/wasm/nommu_mmap_test.c'
 
   live-wasm-mt-node:
     script: |

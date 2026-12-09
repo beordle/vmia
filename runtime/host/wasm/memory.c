@@ -3,6 +3,7 @@
 #include "host/wasm/memory.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
+#include "host/nommu/map_file.h"
 #include "host/nommu/memory_object.h"
 
 #include <stddef.h>
@@ -355,13 +356,16 @@ static int map_object(WasmSpace *space, uint64_t start, uint64_t size, unsigned 
 static int host_map(const MmSpace *view, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset) {
     WasmSpace *space = space_of(view);
-    // A memory object's handle is the only host file this host has (the worker copies the rest).
-    if (source && source->host_file >= 0) {
-        if (!(flags & MM_SHARED)) return -LINUX_ENODEV; // a private copy is the caller's to make
+    // A memory object's handle is the only host file this host maps directly for shared mappings.
+    if (source && source->host_file >= 0 && (flags & MM_SHARED)) {
         changed(view, start, size);
         return map_object(space, start, size, page_access(access), wasm_object(source->host_file), offset);
     }
-    if (source && ((flags & MM_SHARED) || !source->contents)) return -LINUX_ENODEV; // memory.h
+    if (source && !source->contents) return -LINUX_ENODEV;
+    if (source && (flags & MM_SHARED)) {
+        if (!(source->lasting && source->shared_no_write)) return -LINUX_ENODEV;
+        if (access & GUEST_WRITE) return -LINUX_EACCES;
+    }
     unsigned kind = !source && (flags & MM_SHARED) ? GUEST_PAGED_SHARED : 0;
     int error = paged_map(space, start, size, page_access(access) | kind);
     if (error) return error;
@@ -392,12 +396,20 @@ static int host_protect(const MmSpace *view, uint64_t start, uint64_t size, unsi
     return 0;
 }
 
-// Linux's discarding advice: private memory reads as zero again (a private file mapping, which this
-// host copied, as well: it keeps no file to read again).
-static int discard(const MmSpace *view, uint64_t start, uint64_t size, unsigned kind, unsigned access, void *context) {
-    (void)kind, (void)access, (void)context;
-    changed(view, start, size);
+static int wasm_zero_cb(const MmSpace *view, uint64_t start, uint64_t size) {
     return paged_zero(space_of(view), start, size);
+}
+
+static int wasm_fill_cb(const MmSpace *view, uint64_t start, uint64_t length, const unsigned char *bytes, int lasting) {
+    return fill(space_of(view), start, length, bytes, lasting);
+}
+
+// Linux's discarding advice: anonymous memory reads as zero again; private file mappings reload
+// their backing file bytes (zero-copy re-borrow for imagefs, live WasmObject bytes for tmpfs).
+static int discard(const MmSpace *view, uint64_t start, uint64_t size, unsigned kind, unsigned access, void *context) {
+    (void)access, (void)context;
+    changed(view, start, size);
+    return nommu_advise_discard(view, start, size, kind, wasm_zero_cb, wasm_fill_cb);
 }
 
 static int host_advise(const MmSpace *view, uint64_t start, uint64_t size, uint64_t advice) {
@@ -484,6 +496,7 @@ static int host_move(const MmSpace *view, uint64_t old, uint64_t old_size, uint6
 static const MmHost wasm_host = {
     .map = host_map, .unmap = host_unmap, .protect = host_protect, .advise = host_advise, .move = host_move,
     .share = host_share, .copy = host_copy, .file_granule = 4096, .reads_in_place = 1,
+    .file_keep = nommu_file_keep, .file_drop = nommu_file_drop, .unwritten = nommu_file_unwritten,
 };
 
 void *wasm_memory_fresh(size_t bytes) {

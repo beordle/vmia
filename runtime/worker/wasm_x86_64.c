@@ -95,6 +95,7 @@
 #include "host/wasm/memory.h"
 #include "host/nommu/snapshot_lazy.h"
 #include "host/nommu/guest_stdio.h"
+#include "host/nommu/map_file.h"
 #include "host/nommu/host_system.h"
 #include "host/wasm/net_look.h"
 
@@ -1299,69 +1300,18 @@ static int64_t parent_process_id(void) {
 
 // ---- Memory ---------------------------------------------------------------------------------------
 
-static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *source) {
-    MmSpace view = wasm_space_view(context);
-    return mm_map(&view, args, source);
-}
-
-// A shared mapping of open file `file`: of its memory object, a tmpfs file's (host/wasm/memory.h,
-// "Shared mappings"). Other files have none to share: -ENODEV.
-static int64_t map_shared(WasmProcess *self, const GuestFdResource *file, const uint64_t args[6]) {
-    if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, &self->space);
-    if (!file->ops || !file->ops->memory_object) return -LINUX_ENODEV;
-    int64_t handle;
-    uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
-    uint64_t capacity, identity, at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
-    int error = file->ops->memory_object(file->metadata, end, &at[5], &handle, &capacity, &identity);
-    if (error) return error;
-    MmSource source = {.host_file = handle, .length = capacity, .object = kernel_object_tmpfs_key(identity)};
-    return map_memfd(&self->space, at, &source);
-}
-
-// mmap of open file `file`: shared (map_shared), or privately: the file's bytes copied, from the image
-// in place where it is an image's file, else read.
-static int64_t map_open_file(WasmProcess *self, const GuestFdResource *file, const uint64_t args[6]) {
-    enum { MAP_TYPE = 0xf, MAP_PRIVATE = 2 };
-    if ((args[3] & MAP_TYPE) != MAP_PRIVATE) return map_shared(self, file, args);
-    MmSpace view = wasm_space_view(&self->space);
-    const void *bytes;
-    size_t size;
-    if (!kernel_imagefs_contents(file, &bytes, &size)) {
-        MmSource source = {.host_file = -1, .contents = bytes, .length = size, .lasting = 1};
-        return mm_map(&view, args, &source);
-    }
-    if (!file->ops || !file->ops->pread || !file->ops->stat) return -LINUX_ENODEV;
-    KernelStat status;
-    int error = file->ops->stat(file->metadata, &status);
-    if (error) return error;
-    uint64_t length = status.size > 0 ? (uint64_t)status.size : 0;
-    unsigned char *copy = malloc(length ? (size_t)length : 1);
-    if (!copy) return -LINUX_ENOMEM;
-    for (uint64_t done = 0; done < length;) {
-        int64_t count = file->ops->pread(file->metadata, copy + done, (size_t)(length - done), (int64_t)done);
-        if (count <= 0) {
-            length = done; // what is past it reads as zero, as past a file's end
-            break;
-        }
-        done += (uint64_t)count;
-    }
-    MmSource source = {.host_file = -1, .contents = copy, .length = length};
-    int64_t address = mm_map(&view, args, &source);
-    free(copy);
-    return address;
-}
-
 static int64_t map(WasmProcess *self, const uint64_t args[6]) {
     enum { MAP_ANONYMOUS = 0x20 };
     MmSpace view = wasm_space_view(&self->space);
     if (args[3] & MAP_ANONYMOUS) return mm_map(&view, args, NULL);
     const GuestFdResource *file = guest_fd_get(&self->files, (int)(uint32_t)args[4]);
-    return file ? map_open_file(self, file, args) : -LINUX_EBADF;
+    return file ? nommu_map_open_file(&view, file, args) : -LINUX_EBADF;
 }
 
 // HostMem.map_file: shmat's mapping of a System V segment's file.
 static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uint64_t args[6]) {
-    return map_open_file(process_of(task->process), file, args);
+    MmSpace view = wasm_space_view(&process_of(task->process)->space);
+    return nommu_map_open_file(&view, file, args);
 }
 
 // ---- Programs -------------------------------------------------------------------------------------
