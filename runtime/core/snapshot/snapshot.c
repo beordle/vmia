@@ -876,11 +876,10 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
     SaveBaseRefTable *base_refs_ptr = snapshot_lazy_has_remote_ref(memory->lazy) ? &base_refs : NULL;
     SnapshotStaticHeat default_heat;
     SnapshotHeatPolicy default_policy;
-    int installed_default_heat = 0;
+    KernelSnapshotSave tier_save = *save;
     if (save->compress_blocks && !save->heat) {
         snapshot_heat_static_init(&default_heat, save, &default_policy);
-        save->heat = &default_policy;
-        installed_default_heat = 1;
+        tier_save.heat = &default_policy;
     }
     for (size_t i = 0; i <= memory->region_count; ++i) {
         int stack = i == memory->region_count;
@@ -946,12 +945,12 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
         }
         snapshot_end(out);
         if (tmpfs || external) continue;
-        if (!save->heat) {
+        if (!tier_save.heat) {
             int error = put_pages(save, out, region, base_refs_ptr);
             if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
         }
     }
-    if (save->heat) {
+    if (tier_save.heat) {
         // Physically reorder SNAPSHOT_PAGES by heat tier: Tier 0 (Hot Bundle), Tier 1 (Warm), Tier 2 (Cold).
         for (int tier = 0; tier <= 2; ++tier) {
             uint64_t tier_pages = 0;
@@ -963,7 +962,7 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
                 KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
                 bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs;
                 if (tmpfs || external) continue;
-                int error = put_pages_tier(save, out, region, tier, &tier_pages, base_refs_ptr);
+                int error = put_pages_tier(&tier_save, out, region, tier, &tier_pages, base_refs_ptr);
                 if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
             }
             if (tier == 0 && tier_pages > 0) {
@@ -974,7 +973,6 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
             }
         }
     }
-    if (installed_default_heat) save->heat = NULL;
     return 0;
 }
 

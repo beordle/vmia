@@ -78,6 +78,9 @@
 # Z  Lazy / multi-process / live-migration snapshots (tests/snapshot-lazy/run_multiprocess.sh and
 #    tests/snapshot-lazy/run_live_migration.sh): runs on Apple Silicon macOS with Node and Zig;
 #    skipped on other hosts.
+# Q  QEMU real-kernel regressions for Linux x86-64 (tests/snapshot-lazy/run_linux_qemu.sh, via
+#    qemu-system-x86_64) and ESP32-S3 (tests/snapshot-lazy/run_esp32_qemu.sh, via Espressif
+#    qemu-system-xtensa + ESP-IDF). Each sub-suite skips cleanly when its QEMU/SDK is absent.
 # U  External conformance suites (tests/external): the vendored trees match their UPSTREAM.txt digests,
 #    and the smoke subsets of LTP and gVisor, built with zig, run on x86-64 linux-native (the
 #    oracle), the Linux worker and, where wine is present, the Windows x64 worker
@@ -204,7 +207,11 @@ tests/net/*                         LN
 tests/migrate/hosts.sh              L
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
+tests/snapshot-lazy/run_*_qemu.sh   Q
 tests/snapshot-lazy/*               Z
+runtime/host/esp32/*                Q
+runtime/embed/esp32/*               Q
+runtime/worker/esp32_*              Q
 tests/external/*                    U
 tests/vdebug/*                      L
 tools/vtrace_darwin/*               -
@@ -860,6 +867,34 @@ check_Z() {
     fi
 }
 
+check_Q() {
+    ran=0
+    : >"$out/Q.log"
+    if command -v "${QEMU_X86_64:-qemu-system-x86_64}" >/dev/null 2>&1; then
+        ran=1
+        if ! sh "$runtime/../tests/snapshot-lazy/run_linux_qemu.sh" >>"$out/Q.log" 2>&1; then
+            fail Q "linux qemu failed (see $out/Q.log)"
+            return
+        fi
+    else
+        echo "run_linux_qemu: skipped (qemu-system-x86_64 not found)" >>"$out/Q.log"
+    fi
+    if [ -f "${ESP_IDF:-$HOME/esp/esp-idf}/export.sh" ]; then
+        ran=1
+        if ! sh "$runtime/../tests/snapshot-lazy/run_esp32_qemu.sh" >>"$out/Q.log" 2>&1; then
+            fail Q "esp32 qemu failed (see $out/Q.log)"
+            return
+        fi
+    else
+        echo "run_esp32_qemu: skipped (ESP_IDF not found)" >>"$out/Q.log"
+    fi
+    if [ "$ran" -eq 0 ]; then
+        skip Q 'neither qemu-system-x86_64 nor ESP-IDF found'
+    else
+        pass Q
+    fi
+}
+
 # The checks run in stages, each check of a stage in parallel: first those that only build or
 # run unit tests, then those that run guest programs (L, K, S, N, M, U), so that the guests' timeouts do
 # not compete with the builds for the CPU, then R, which restores with M's workers, then the
@@ -914,8 +949,8 @@ run_stage A B G C D V E W X
 report_stage A B G C D V E W X
 run_stage L K S N M H
 report_stage L K S N M H
-run_stage R Z
-report_stage R Z
+run_stage R Z Q
+report_stage R Z Q
 run_stage P
 report_stage P
 run_stage T
