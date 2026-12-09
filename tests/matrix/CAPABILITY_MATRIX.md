@@ -29,6 +29,7 @@
 | **13. GDB/LLDB (`--debug gdb=`)** | ✅ (QEMU `$g`/`$s`/`$c`) | ✅ (QEMU `$g`/`$s`/`$c`) | ✅ (`shadow` RSP) | ✅ (HW single-step) | ✅ (`rosetta` RSP) | ❌ | 🟡 (`x86_shadow`) | 🟡 (`aarch64_shadow`) | ❌ | `live-darwin-gdb` / `live-linux-*-qemu` |
 | **14. `run -t` / `run -d` / `exec [-i] [-t]`** | ✅ (QEMU `core/tty` + resize) | ✅ (QEMU `core/tty` + resize) | ✅ (`core/tty` + resize + `ps`/`stop`) | ✅ (`core/tty` + resize) | ✅ (`core/tty` + resize) | ✅ (`core/tty` 沙盒 PTY) | 🟡 (`core/tty` + Console resize) | 🟡 (`core/tty` + Console resize) | ✅ (`core/tty` + `vmia.resize`, 单实例) | `live-darwin-detach-exec` / `live-linux-*-qemu` / `live-ios-sim` |
 | **15. 多镜像管理 (`images`/`import`/`pull`/`rm`/`run <img\>`)** | ✅ (`core/fetch`+CLI) | ✅ (QEMU 实测) | ✅ (`live-darwin-images`) | ✅ | ✅ | 🟡 (`core/fetch` 已链入) | ✅ (Wine `import`→`ELFROOT3` ✅) | 🟡 (`ELFROOT3` compiled) | ❌ (外部传 pack) | `live-darwin-images` / `live-linux-aarch64-qemu` |
+| **16. 多进程快照 + COS 懒加载 + 零 Drain 增量 + `VMIAPC01` Post-copy 排空** | ✅ (QEMU `LX1`–`LX5`) | 🟡 | ✅ (`fixed_native` + `bg_fetch`) | ✅ (`fixed_native` + `bg_fetch`) | ✅ (`MP1`–`MP7`, `LM1`–`LM6`) | 🟡 | 🟡 (`postcopy_tcp` + `bg_fetch` compiled) | 🟡 | ✅ (`MP1`–`MP7`, `LM1`–`LM6`, 无 SAB 异步 + `?postcopy=`, ESP32 QEMU `ESP1`–`ESP2` ✅) | `moon run vmia:live-snapshot-matrix` |
 
 ---
 
@@ -74,4 +75,7 @@ moon run vmia:live-linux-x86_64-qemu vmia:live-linux-aarch64-qemu
 
 # 5. 全向跨 OS 热迁移实测（Linux aarch64 <-> macOS shadow/hv + Linux x86_64 <-> Rosetta + WASM <-> Rosetta）
 moon run vmia:live-cross-migrate
+
+# 6. 多进程懒快照 / 零 Drain 增量 / VMIAPC01 Post-copy 排空 / Linux+ESP32 QEMU 实测矩阵
+moon run vmia:live-snapshot-matrix
 ```
