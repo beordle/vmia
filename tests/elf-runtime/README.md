@@ -10,7 +10,7 @@
 
 ```sh
 python3 tests/elf-runtime/baseline_probe.py build work/platform-fixtures --arch aarch64 --arch x86_64
-sh runtime/build.sh work/macos-worker
+sh runtime/tools/build_macos.sh work/macos-worker
 python3 tests/elf-runtime/baseline_probe.py run --platform macos-arm64 \
   --worker work/macos-worker/vmia --fixtures work/platform-fixtures --out work/platform-results \
   --markdown tests/elf-runtime/BASELINE.md
@@ -29,7 +29,7 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 ### 原装 perf trace
 
-Rosetta x86-64 用例通过 `build_rosetta_macos.sh` 构建的 `vmia` 运行 Alpine 的原装 `perf trace`。
+Rosetta x86-64 用例通过 `build_macos_rosetta.sh` 构建的 `vmia` 运行 Alpine 的原装 `perf trace`。
 它核对两个 pthread 和一个 fork 后 exec 的子进程各自的 TID、系统调用结果与阻塞时间。
 将 Alpine perf 软件包及依赖解到独立目录，让该目录包含 `usr/bin/perf` 与 `usr/lib`。
 
@@ -473,7 +473,7 @@ Linux 对照使用 `--backend linux-native --linux-chroot --rootfs "$rootfs"`。
 
 原版 Bun 1.3.10 ARM64 musl ELF 在 macOS worker 中经影子引擎执行。musl 在客机内完成共享库映射和动态链接，Bun 从 broker 读取 `/dev/urandom`，并通过 `timerfd` 集成到 epoll。回归校验发行版 ELF 的 SHA-256，检查 `--version`、三组 JS 校验值、DFG 编译和 Wasm 返回值。每轮记录进程启动到退出的墙钟时间。
 
-在 Alpine ARM64 rootfs 中准备原版 `/usr/bin/bun`、musl、`libstdc++.so.6` 和 `libgcc_s.so.1`。用 `runtime/build.sh` 构建 worker，使用下列命令执行 macOS worker 回归和原生 ARM64 Linux 对照。
+在 Alpine ARM64 rootfs 中准备原版 `/usr/bin/bun`、musl、`libstdc++.so.6` 和 `libgcc_s.so.1`。用 `runtime/tools/build_macos.sh` 构建 worker，使用下列命令执行 macOS worker 回归和原生 ARM64 Linux 对照。
 
 ```sh
 python3 tests/elf-runtime/bun_jsc.py --rootfs "$bun_rootfs" \
@@ -647,7 +647,7 @@ ARCHFLAGS='-arch x86_64' cmake -S "$uc_source" -B "$uc_build" \
   -DCMAKE_C_COMPILER="$uc_build/clang-x86_64" -DCMAKE_INSTALL_PREFIX="$uc_build/install"
 cmake --build "$uc_build"
 cmake --install "$uc_build"
-VMIA_X86_COMPAT_UNICORN="$uc_build/install" sh runtime/build_rosetta_macos.sh work/vmia-wow64
+VMIA_X86_COMPAT_UNICORN="$uc_build/install" sh runtime/tools/build_macos_rosetta.sh work/vmia-wow64
 python3 tests/elf-runtime/macos_x64_wine.py work/vmia-wow64 /path/to/alpine-x64-wow64 --check wow64
 ```
 

@@ -33,7 +33,7 @@ if [ -n "${VMIA_ROSETTA_BIN:-}" ] && [ -x "$VMIA_ROSETTA_BIN" ]; then
     vmia=$VMIA_ROSETTA_BIN
 else
     vmia="$work/bin/vmia"
-    sh "$root/runtime/build_rosetta_macos.sh" "$vmia"
+    sh "$root/runtime/tools/build_macos_rosetta.sh" "$vmia"
 fi
 
 # 2. Locate or prepare Alpine 3.21.3 x86-64 minirootfs.

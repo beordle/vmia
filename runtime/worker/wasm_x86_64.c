@@ -1967,6 +1967,18 @@ static int wasm_open_base_source(void *host, const char *url, const char *etag,
 
 WASM_EXPORT("vmia_lazy_resume") void vmia_lazy_resume(void) { worker.lazy_pending = 0; }
 
+WASM_EXPORT("vmia_lazy_step") int vmia_lazy_step(void) {
+    if (!worker.started || worker.finished) return 0;
+    if (worker.lazy_active && snapshot_lazy_active(&worker.lazy))
+        return snapshot_lazy_step(&worker.lazy);
+    for (KernelProcess *kp = worker.inprocess.set.first; kp; kp = kp->set_next) {
+        WasmProcess *p = process_of(kp);
+        if (p && p->fork_lazy && snapshot_lazy_active(p->fork_lazy))
+            return snapshot_lazy_step(p->fork_lazy);
+    }
+    return 0;
+}
+
 int instance_postcopy_serve(const char *address, const char *snapshot_file, char *message, size_t capacity) {
     (void)address; (void)snapshot_file;
     if (message && capacity) snprintf(message, capacity, "use embed/js/postcopy.mjs for Wasm postcopy serving");

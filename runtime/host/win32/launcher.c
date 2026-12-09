@@ -817,6 +817,10 @@ static int start_detached(const RunSpec *spec) {
 }
 
 int instance_run(const RunSpec *spec) {
+    if (spec->engine && strcmp(spec->engine, "hv") == 0) {
+        fputs("vmia: --engine hv is only supported on macOS Apple Silicon\n", stderr);
+        return INSTANCE_FAILED;
+    }
     if (spec->detach && detached.ready == INVALID_HANDLE_VALUE) return start_detached(spec);
     Request request = {0};
     int result = read_spec(spec, &request);

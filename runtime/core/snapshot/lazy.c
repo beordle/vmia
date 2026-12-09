@@ -75,6 +75,23 @@ static void update_missing_count(SnapshotLazy *lazy, int delta) {
     atomic_store_explicit(&lazy->missing_count, cur, memory_order_release);
 }
 
+static void maybe_notify_drained(SnapshotLazy *lazy) {
+    if (!lazy || !lazy->on_drained || !lazy->armed) return;
+    if (atomic_load_explicit(&lazy->missing_count, memory_order_acquire) != 0) return;
+    if (atomic_exchange_explicit(&lazy->drained_notified, 1, memory_order_acq_rel) == 0)
+        lazy->on_drained(lazy->on_drained_ctx);
+}
+
+void snapshot_lazy_set_on_drained(SnapshotLazy *lazy, void (*callback)(void *context), void *context) {
+    if (!lazy) return;
+    lazy_lock(lazy);
+    lazy->on_drained = callback;
+    lazy->on_drained_ctx = context;
+    atomic_store_explicit(&lazy->drained_notified, 0, memory_order_release);
+    lazy_unlock(lazy);
+    maybe_notify_drained(lazy);
+}
+
 // ---- Lifecycle ----------------------------------------------------------------------------------
 
 void snapshot_lazy_init(SnapshotLazy *lazy, const GuestMemory *memory,
@@ -367,6 +384,7 @@ int snapshot_lazy_arm_all(SnapshotLazy *lazy) {
     }
     if (!err) lazy->armed = 1;
     lazy_unlock(lazy);
+    if (!err) maybe_notify_drained(lazy);
     return err;
 }
 
@@ -601,6 +619,7 @@ int snapshot_lazy_fault(SnapshotLazy *lazy, uint64_t address) {
     lazy_unlock(lazy);
     if (r == 1 && run_src_end > run_src_start)
         (void)snapshot_lazy_prefetch_source_range(lazy, run_src_start, run_src_end);
+    if (r == 1) maybe_notify_drained(lazy);
     return r;
 }
 
@@ -797,7 +816,11 @@ void snapshot_budget_bytes_init(SnapshotByteBudget *state, uint64_t max_bytes,
 }
 
 int snapshot_lazy_step(SnapshotLazy *lazy) {
-    if (!lazy || !snapshot_lazy_active(lazy)) return 0;
+    if (!lazy) return 0;
+    if (!snapshot_lazy_active(lazy)) {
+        maybe_notify_drained(lazy);
+        return 0;
+    }
     lazy_lock(lazy);
     if (lazy->stopped) {
         lazy_unlock(lazy);
@@ -814,6 +837,7 @@ int snapshot_lazy_step(SnapshotLazy *lazy) {
     }
     if (pick == lazy->count) {
         lazy_unlock(lazy);
+        maybe_notify_drained(lazy);
         return 0;
     }
     int reason = lazy->chunks[pick].priority ? FILL_REASON_FAULT : FILL_REASON_BG;
@@ -824,6 +848,7 @@ int snapshot_lazy_step(SnapshotLazy *lazy) {
     }
     int err = fetch_and_fill_locked(lazy, pick, reason, 1);
     lazy_unlock(lazy);
+    if (!err) maybe_notify_drained(lazy);
     return err ? err : 1;
 }
 
