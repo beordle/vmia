@@ -163,7 +163,10 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 
 ## 10. 之后可以做的（不在本期）
 
-- **采用的代价**：今天每个采用的块要经一次查找未命中进引擎（python 第二次运行 5624 次）。进程加入一个区域时，可以把这个区域已发布的块一次登记进本进程的查找表，省掉逐个进引擎。这对实例内共享同样有效，单独量、单独做。
+- ~~**采用的代价**~~ 已做：在 `ShadowShareArea` 中为每个区域维护单向链表（`ShadowShareRegion.entry_head` + `area->region_next[]`，不改变 `ShadowShareEntry` 24 字节大小），公共层提供带懒触发阈值（32 次，避免 `/bin/true` 这类极短进程写脏 1 MiB 查找表）的迭代器 `shadow_share_prefill_region()`。x86-64 shadow 在回调中零分配批量写入 `engine->table`；AArch64 shadow 复用同一迭代器批量预填 1 KiB 单元。实测（Intel Xeon 6981E-C, 8 vCPU, Linux 5.4.241，独立 `VMIA_HOME` 5 轮交替中位数）：
+  - `node -e 'console.log(1)'`：原生 68.4 ms，基线 149.6 ms（2.19×）→ 预填后 **132.1 ms（1.93×，-11.7%）**，`indirect_misses` 29,937 → 1,280（-95.7%）；
+  - `python3 -c 'print(1)'`：原生 17.2 ms，基线 61.5 ms（3.58×）→ 预填后 **54.5 ms（3.17×，-11.4%）**，`indirect_misses` 6,321 → 60（-99.1%）；
+  - `50× fork+exec /bin/true`：原生 50.6 ms，基线 285.5 ms（5.64×）→ 预填后 **263.2 ms（5.20×，-7.8%）**。
 - **imagefs 的可持久身份**（第 3.2 节）。
 - **更细的淘汰**：按区域记最后使用时间，存盘时去掉很久没用的区域的块。
 

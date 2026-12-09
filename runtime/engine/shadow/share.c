@@ -65,6 +65,7 @@ uint32_t shadow_share_add_region(ShadowShareArea *area, const ShadowShareRegionK
     ShadowShareRegion *region = &area->regions[number - 1];
     region->key = *key;
     region->next = *head;
+    region->entry_head = 0;
     // The count first: a holder that dies before the head's store wastes the record, never reuses it.
     area->region_count = number;
     publish(head, number);
@@ -82,6 +83,11 @@ static uint32_t offset_in(const ShadowShareArea *area, uint32_t region, uint64_t
 
 uint64_t shadow_share_rip(const ShadowShareArea *area, const ShadowShareEntry *entry) {
     return area->regions[entry->region - 1].key.start + entry->offset;
+}
+
+uint32_t shadow_share_region_head(const ShadowShareArea *area, uint32_t region) {
+    if (!region || region > SHADOW_SHARE_REGIONS) return 0;
+    return load(&area->regions[region - 1].entry_head);
 }
 
 const ShadowShareEntry *shadow_share_find(const ShadowShareArea *area, uint32_t region, uint64_t rip, uint32_t fingerprint,
@@ -110,10 +116,12 @@ const ShadowShareEntry *shadow_share_publish(ShadowShareArea *area, uint64_t rip
     record->offset = offset_in(area, entry->region, rip);
     record->next = *head;
     record->next_on_page = area->page_heads[page];
+    area->region_next[number - 1] = area->regions[entry->region - 1].entry_head;
     area->entry_count = number;
     // Its page's list first: a reader that finds the block by its bucket may fault in it at once.
     publish(&area->page_heads[page], number);
     publish(head, number);
+    publish(&area->regions[entry->region - 1].entry_head, number);
     return record;
 }
 
