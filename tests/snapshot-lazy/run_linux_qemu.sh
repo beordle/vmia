@@ -59,7 +59,7 @@ if [ ! -f "$PACK" ]; then
     mkdir -p "$OUT/rootfs"
     tar -xzf "$ALPINE_TGZ" -C "$OUT/rootfs"
     PACK="$OUT/alpine.pack"
-    python3 "$REPO/runtime/tools/pack_rootfs.py" "$OUT/rootfs" "$PACK" >/dev/null
+    PYTHONPATH="$REPO/runtime/tools" python3 -c "from pathlib import Path; from pack_rootfs import pack_rootfs; pack_rootfs(Path('$OUT/rootfs'), Path('$PACK').resolve(), ('.',))" >/dev/null
 fi
 
 # Build a tiny static musl HTTP 1.1 Range server (for LX2 & LX5 over loopback inside QEMU).
