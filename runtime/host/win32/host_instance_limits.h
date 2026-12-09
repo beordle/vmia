@@ -12,11 +12,16 @@
 #define HOST_UNIX_CHUNKS 16384u
 #define HOST_INET_CHUNKS 65536u
 // Cross-process objects and decoupled subsystem pools (committed on demand).
-#define HOST_OBJECTS 4096
-#define HOST_OBJECT_HOLDS 16384
+#define HOST_OBJECTS 8192
+#define HOST_OBJECT_HOLDS 32768
 #define HOST_PIPE_ENDS 4096
 #define HOST_PIPES 2048
 #define HOST_EVENTS 1024
+#define HOST_TMPFS_DESCRIPTIONS 1024
+#define HOST_INET_SOCKETS 1024
+#define HOST_BROKER_SOCKETS 1024
+#define HOST_PTY_ENDS 256
+#define HOST_NETLINK_SOCKETS 128
 
 // The index of the shadow engine's shared translations (core/instance/code_share.h).
 #define HOST_CODE_SHARE_BYTES (32u << 20)

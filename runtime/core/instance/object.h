@@ -79,7 +79,8 @@ typedef struct {
     uint32_t holds;      // the first of its holds (index + 1), 0 for none
     uint32_t next_free;  // in a free record, the next free one (index + 1)
     uint32_t inflight;   // references owned by queued messages
-    uint32_t payload_slot; // 1-based slot in the kind's own typed pool (0 if none)
+    uint32_t payload_slot; // 1-based slot in the kind's primary typed pool (0 if none)
+    uint32_t aux_slot;     // 1-based slot in a secondary pool (tmpfs description or broker socket)
     uint16_t local_holders; // holders with state that is private to their process
     uint8_t right_installed; // an SCM_RIGHTS receiver has installed this description
     union {
@@ -154,6 +155,8 @@ int kernel_object_live(KernelObjects *view, KernelObjectId id);
 // Associates a 1-based subsystem pool slot with `id` (0 clears it) and reads it back safely.
 int kernel_object_set_slot(KernelObjects *view, KernelObjectId id, uint32_t slot);
 uint32_t kernel_object_slot(KernelObjects *view, KernelObjectId id);
+int kernel_object_set_aux_slot(KernelObjects *view, KernelObjectId id, uint32_t slot);
+uint32_t kernel_object_aux_slot(KernelObjects *view, KernelObjectId id);
 // True when this process holds the description and no other process or queued right can use it.
 int kernel_object_exclusive(KernelObjects *view, KernelObjectId id);
 int kernel_object_has_writable_mapping(KernelObjects *view, KernelObjectId id);
@@ -169,7 +172,7 @@ int kernel_object_local_only(KernelObjects *view, KernelObjectId id, int32_t pid
 void kernel_object_right_installed(KernelObjects *view, KernelObjectId id);
 // Removes one unheld description's ID from the table, or returns {0, 0}. Only tmpfs calls
 // this, under its store lock, before releasing the inode and name held by the ID's record.
-KernelObjectId kernel_object_take_retired_description(KernelObjects *view);
+KernelObjectId kernel_object_take_retired_description(KernelObjects *view, uint32_t *aux_slot_out);
 // The key of `id`: 0, or -ESTALE.
 int kernel_object_key(KernelObjects *view, KernelObjectId id, KernelObjectKey *out);
 // Process `pid` is gone: its holds go, and the objects only it held.

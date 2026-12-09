@@ -456,8 +456,16 @@ static int publish_socket_state(SocketObject *socket, Instance *instance) {
     socket->local_state.inode = socket->inode;
     socket->local_state.family = socket->family;
     socket->local_state.type = socket->type;
-    kernel_socket_state_init(instance, socket->description, &socket->local_state);
-    socket->state = &instance->inet_sockets->records[socket->description.index];
+    KernelSocketState *shared = kernel_socket_state_init(instance, socket->description, &socket->local_state);
+    if (!shared) {
+        kernel_object_put(instance->objects, socket->description);
+        socket->description = (KernelObjectId){0};
+        socket->status = NULL;
+        socket->description_objects = NULL;
+        socket->instance = NULL;
+        return -LINUX_ENFILE;
+    }
+    socket->state = shared;
     if (socket->file) socket_description_created(socket, socket->file);
     socket_watch_ready(socket, socket_ready_kind(socket));
     return 1;
@@ -525,7 +533,9 @@ static int adopt_socket(const GuestSockets *sockets, Instance *instance, uintptr
     KernelObjects *objects = instance ? instance->objects : NULL;
     KernelDescriptionStatus *status = kernel_description_status(objects, state.description);
     int error = 0;
-    if (!error && (!status || !instance->inet_sockets ||
+    KernelSocketState *shared_state =
+        (!error && status && instance->inet_sockets) ? kernel_socket_state_of(instance, state.description) : NULL;
+    if (!error && (!status || !shared_state ||
                    (state.family != LINUX_AF_INET && state.family != LINUX_AF_INET6) ||
                    (state.type != LINUX_STREAM && state.type != LINUX_DGRAM))) error = -LINUX_ESTALE;
     SocketObject *socket = error ? NULL : calloc(1, sizeof(*socket));
@@ -538,7 +548,7 @@ static int adopt_socket(const GuestSockets *sockets, Instance *instance, uintptr
                              .family = state.family, .type = state.type,
                              .instance = instance,
                              .description_objects = objects, .description = state.description, .status = status,
-                             .state = &instance->inet_sockets->records[state.description.index]};
+                             .state = shared_state};
     if (socket_is_tcp(socket)) kernel_wq_init(&socket->tcp_waiters);
     socket_state_lock(socket);
     configure_udp_timestamp(socket);
@@ -603,7 +613,11 @@ static int right_install_adopting(const GuestSockets *sockets, Instance *instanc
     KernelObjects *objects = instance->objects;
     int error = kernel_object_hold(objects, description, objects->processes->self, 0);
     if (error) return error;
-    const KernelSocketState *shared = &instance->inet_sockets->records[description.index];
+    const KernelSocketState *shared = kernel_socket_state_of(instance, description);
+    if (!shared) {
+        kernel_object_put(objects, description);
+        return -LINUX_ESTALE;
+    }
     SocketHandoffState state = {.description = description, .inode = shared->inode,
                                 .family = shared->family, .type = shared->type};
     uintptr_t native;
@@ -1285,8 +1299,11 @@ static int kernel_dial(const GuestSockets *sockets, SocketObject *socket, unsign
     if (error) return error;
     KernelSocketState initial = {.family = family, .type = LINUX_STREAM,
                                  .dial = {.serial = 1, .state = KERNEL_SOCKET_DIAL_PENDING}};
-    kernel_socket_state_init(instance, id, &initial);
-    KernelSocketState *state = &instance->inet_sockets->records[id.index];
+    KernelSocketState *state = kernel_socket_state_init(instance, id, &initial);
+    if (!state) {
+        kernel_object_put(instance->objects, id);
+        return -LINUX_ENFILE;
+    }
     KernelWakeWatch watch = {0};
     kernel_wake_watch(instance->wake, &watch, &state->changed);
     error = instance->dial(instance, id, 1, KERNEL_SOCKS5_CONNECT, family, destination);

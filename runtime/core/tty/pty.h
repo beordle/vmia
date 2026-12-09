@@ -17,6 +17,7 @@
 #include "core/event/wake.h"
 #include "core/fd/fd_table.h"
 #include "core/instance/instance_limits.h"
+#include "core/instance/slot_pool.h"
 #include "core/tty/line.h"
 
 #include <stdint.h>
@@ -60,8 +61,8 @@ typedef struct {
 // In the instance's shared memory (core/instance/instance.h). Pointer-free; zeroed is empty.
 typedef struct {
     _Atomic uint32_t lock;
-    uint32_t ends_used;
-    KernelPtyEnd ends[KERNEL_OBJECTS];
+    KERNEL_SLOT_POOL_STORAGE(end_pool, KERNEL_PTY_ENDS);
+    KernelPtyEnd ends[KERNEL_PTY_ENDS];
     KernelPty ptys[KERNEL_PTYS];
 } KernelPtyArea;
 

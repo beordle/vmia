@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "core/instance/instance_limits.h"
+#include "core/instance/slot_pool.h"
 #include "core/types.h"
 
 enum {
@@ -125,8 +126,8 @@ typedef struct {
 
 typedef struct {
     _Atomic uint32_t lock;
-    uint32_t slots_used; // high-water mark + 1 of slots[][index] touched
-    KernelBrokerSocket slots[2][KERNEL_OBJECTS];
+    KERNEL_SLOT_POOL_STORAGE(pool, KERNEL_BROKER_SOCKETS);
+    KernelBrokerSocket slots[2][KERNEL_BROKER_SOCKETS];
 } KernelBrokerSockets;
 
 struct KernelObjects;
