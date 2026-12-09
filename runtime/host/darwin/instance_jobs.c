@@ -26,12 +26,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-struct InstanceGuardedHold {
-    InstanceGuardedHold *next;
-    int64_t id;
-    int watch;
-};
-
 struct InstanceExitWatch {
     InstanceExitWatch *next;
     int32_t pid;
@@ -156,17 +150,7 @@ int instance_jobs_init(InstanceJobs *instance, const char *egress) {
     return 0;
 }
 
-static int64_t remove_guarded_hold(InstanceGuardedHold **entry) {
-    InstanceGuardedHold *hold = *entry;
-    int64_t id = hold->id;
-    *entry = hold->next;
-    close(hold->watch);
-    free(hold);
-    return id;
-}
-
 void instance_jobs_destroy(InstanceJobs *instance) {
-    while (instance->guarded_holds) remove_guarded_hold(&instance->guarded_holds);
     while (instance->exit_watches) {
         InstanceExitWatch *watch = instance->exit_watches;
         instance->exit_watches = watch->next;
@@ -288,56 +272,14 @@ void instance_jobs_dial_step(InstanceJobs *jobs, uintptr_t socket) {
     if (jobs->dials) kernel_dialer_step(&jobs->dials->dialer, socket);
 }
 
-static InstanceGuardedHold **guarded_hold(InstanceJobs *jobs, int64_t id) {
-    InstanceGuardedHold **entry = &jobs->guarded_holds;
-    while (*entry && (*entry)->id != id) entry = &(*entry)->next;
-    return entry;
-}
-
-static int guard_hold(InstanceJobs *jobs, int64_t id, int64_t *lifetime) {
-    InstanceGuardedHold *hold = malloc(sizeof(*hold));
-    if (!hold) return -LINUX_ENOMEM;
-    int pipe_fds[2] = {-1, -1};
-    struct kevent change;
-    int error = 0;
-    if (pipe(pipe_fds) || fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC) ||
-        fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC)) error = errno;
-    if (!error) {
-        EV_SET(&change, (uintptr_t)pipe_fds[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
-        if (kevent(jobs->events, &change, 1, NULL, 0, NULL)) error = errno;
-    }
-    if (error) {
-        if (pipe_fds[0] >= 0) close(pipe_fds[0]);
-        if (pipe_fds[1] >= 0) close(pipe_fds[1]);
-        free(hold);
-        return -linux_errno_from_posix(error);
-    }
-    *hold = (InstanceGuardedHold){.next = jobs->guarded_holds, .id = id, .watch = pipe_fds[0]};
-    jobs->guarded_holds = hold;
-    *lifetime = pipe_fds[1];
-    return 0;
-}
-
 void instance_jobs_broker(InstanceJobs *jobs, const KernelBrokerRequest *request, int reply, int argument) {
     KernelBrokerReply response = {.error = -LINUX_ENOSYS, .handle = -1};
     int64_t handle = -1;
     pid_t sender;
     socklen_t size = sizeof(sender);
     if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &size)) response.error = -LINUX_EPERM;
-    else if (request->operation != KERNEL_BROKER_IMPORT) {
-        KernelBrokerRequest shared = *request;
-        if (shared.operation == KERNEL_BROKER_HOLD_GUARDED) shared.operation = KERNEL_BROKER_HOLD;
-        kernel_broker_serve(&broker_host, jobs, jobs->holds, sender, &shared, sizeof(shared), argument, &response, &handle);
-        if (!response.error && request->operation == KERNEL_BROKER_HOLD_GUARDED) {
-            response.error = guard_hold(jobs, response.handle, &handle);
-            if (response.error) kernel_broker_hold_release(jobs->holds, &broker_host, jobs, response.handle);
-        }
-        if (!response.error && (shared.operation == KERNEL_BROKER_RELEASE ||
-            (shared.operation == KERNEL_BROKER_FETCH && shared.reserved == KERNEL_BROKER_FETCH_RELEASE))) {
-            InstanceGuardedHold **entry = guarded_hold(jobs, shared.handle);
-            if (*entry) remove_guarded_hold(entry);
-        }
-    }
+    else if (request->operation != KERNEL_BROKER_IMPORT)
+        kernel_broker_serve(&broker_host, jobs, jobs->holds, sender, request, sizeof(*request), argument, &response, &handle);
     int fd = (int)handle;
     int sent = ipc_send(reply, &response, sizeof(response), &fd, fd >= 0 ? 1 : 0, MSG_DONTWAIT);
     if (fd >= 0) close(fd);
@@ -372,11 +314,6 @@ void instance_jobs_reap(InstanceJobs *instance) {
                 if (watch && (ready[i].fflags & NOTE_EXITSTATUS)) record_exit(watch, &ready[i]);
                 int32_t guest = kernel_ptable_pid_of_host(&instance->table, (int64_t)ready[i].ident);
                 if (guest) jobs_exit(instance, guest);
-            } else if (ready[i].flags & EV_EOF) {
-                InstanceGuardedHold **hold = &instance->guarded_holds;
-                while (*hold && (*hold)->watch != (int)ready[i].ident) hold = &(*hold)->next;
-                if (*hold) kernel_broker_hold_release(instance->holds, &broker_host, instance,
-                                                      remove_guarded_hold(hold));
             }
         }
     }

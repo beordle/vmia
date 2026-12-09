@@ -45,7 +45,6 @@ typedef struct {
 } JobReply;
 
 typedef struct InstanceDials InstanceDials;
-typedef struct InstanceGuardedHold InstanceGuardedHold;
 typedef struct InstanceExitWatch InstanceExitWatch;
 // The supervisor's part of an instance: which host processes are its members, by their guest pids,
 // in a process table of its own (core/instance/process_table.h), which only it reads and writes:
@@ -57,7 +56,6 @@ typedef struct InstanceJobs {
     int events;
     int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
     KernelBrokerHolds *holds;
-    InstanceGuardedHold *guarded_holds;
     InstanceExitWatch *exit_watches;
     unsigned exit_watch_count;
     uint32_t death_epoch;

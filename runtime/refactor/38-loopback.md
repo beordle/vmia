@@ -142,7 +142,7 @@
 - `loopback_leave` 的换 socket 只剩绑了发布名字的 TCP socket 往外连时用：私有绑定从不碰宿主 socket。
 - 实例内 UDP 的槽队列（第 5 节，步骤 d）。
 
-macOS 的"宿主原生地址"特例（`native_loopback_instance`、`kernel_udp_native_*`、`kernel_tcp_reservation_*`、`native_tcp_*`）和只有它会触发的拒绝状态机（`tcp_refuse_connect`、`tcp_release_refused_binding`、`tcp_replace_dormant_transport`、`KernelSocketState.tcp_refusal`）连同 broker 的 `REPLACE_GUARDED` 都删了：macOS 有实例的回环之后同样走本地传输，这条路不再有宿主走到。把还没有监听或连接的 TCP 传输停在 broker 上（`tcp_park_transport`，只有 macOS）还在，原来的理由之一（拒绝后不让一个进程独占端口）随拒绝状态机没了，是否整个删掉要在 Mac 上看 fork 后的行为再定。
+macOS 的"宿主原生地址"特例（`native_loopback_instance`、`kernel_udp_native_*`、`kernel_tcp_reservation_*`、`native_tcp_*`）和只有它会触发的拒绝状态机（`tcp_refuse_connect`、`tcp_release_refused_binding`、`tcp_replace_dormant_transport`、`KernelSocketState.tcp_refusal`）连同 broker 的 `REPLACE_GUARDED` 都删了：macOS 有实例的回环之后同样走本地传输，这条路不再有宿主走到。把还没有监听或连接的 TCP 传输停在 broker 上的整套机制（`tcp_park_transport`、`tcp_attach_transport`、`tcp_borrow_transport`、`KernelSocketState.tcp_native_hold`、`Instance.hold_guarded_handle` 与 `KERNEL_BROKER_HOLD_GUARDED`）也已验证后一并删除：macOS 经原生 `fork()` 继承宿主 socket fd，与 Linux 行为一致，不再需要 broker 托管。
 
 ## 9. 步骤
 

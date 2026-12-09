@@ -89,8 +89,6 @@ typedef struct {
     KernelWakeWatch dns_watch;
     Instance *dns_watching;
     KernelWaiterQueue tcp_waiters;
-    int64_t tcp_lifetime;
-    _Atomic int tcp_attached;
     _Atomic uint32_t dial_taken; // the dial whose connection this process's host socket is (KernelSocketDial)
     // A TCP socket on the instance's loopback: what this process has of its endpoint (state->lo),
     // made at its first use; `lo_ref` is the endpoint it is of, 0 before.
@@ -116,10 +114,8 @@ int guest_socket_kernel(GuestFdResource resource) {
            !resource.ops->stat(resource.metadata, &stat) && (stat.mode & 0170000u) == 0140000u;
 }
 static int tcp_sync_transport(SocketObject *socket);
-static int tcp_activate_transport(SocketObject *socket);
 static int replace_handle(SocketObject *object, NativeSocket fresh);
 static int replace_handle_in(SocketObject *object, NativeSocket fresh, int relay_locked);
-static int tcp_park_transport(SocketObject *socket);
 
 uintptr_t guest_socket_handle(GuestFdResource resource) {
     SocketObject *socket = resource.metadata;
@@ -140,8 +136,7 @@ static void socket_state_unlock(const SocketObject *socket) {
 int64_t guest_socket_export_native(GuestFdResource resource) {
     SocketObject *socket = resource.metadata;
     socket_state_lock(socket);
-    int error = tcp_activate_transport(socket);
-    if (!error && socket->type == LINUX_STREAM) socket->state->tcp_native_exported = 1;
+    int error = tcp_sync_transport(socket);
     socket_state_unlock(socket);
     return error < 0 ? (int64_t)error : (int64_t)socket->handle;
 }
@@ -182,12 +177,10 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     SocketObject *socket = resource.metadata;
     socket_state_lock(socket);
     KernelInetNames names = socket->state->net;
-    int64_t tcp_hold = socket->state->tcp_native_hold;
     int pinned = socket->state->pin_attempted;
     uint32_t lo = atomic_load(&socket->state->lo);
     int may_linger = explicit_close && socket_is_tcp(socket) &&
                      socket->state->linger.enabled && socket->state->linger.seconds > 0;
-    if (tcp_hold && may_linger) (void)tcp_sync_transport(socket);
     socket_state_unlock(socket);
     Instance *instance = socket->instance;
     // The host process's hold goes with its last wrapper (guest_description_put): a right the host
@@ -199,18 +192,10 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     if (socket_is_tcp(socket)) kernel_wq_destroy(&socket->tcp_waiters);
     kernel_host_ready_unregister(&socket->readiness);
     egress_free(socket);
-    // The broker's hold keeps the transport alive past this description: drop the description
-    // first, so that the hold is released only once nothing in the instance has it.
-    if (tcp_hold)
-        guest_description_put(wrappers, socket->description_objects, socket->description, socket->file);
-    if (tcp_hold && !kernel_object_live(socket->description_objects, socket->description))
-        instance->release_handle(instance, tcp_hold);
-    if (socket->tcp_lifetime >= 0) close_socket((NativeSocket)socket->tcp_lifetime);
     if (may_linger) kernel_block_begin_current();
     kernel_host_net.close(socket->handle);
     if (may_linger) kernel_block_end_current();
-    if (!tcp_hold)
-        guest_description_put(wrappers, socket->description_objects, socket->description, socket->file);
+    guest_description_put(wrappers, socket->description_objects, socket->description, socket->file);
     kernel_shared_epoll_host_closed(instance, socket->description);
     if (!socket->description_objects || !kernel_object_live(socket->description_objects, socket->description)) {
         int64_t dialed = socket->status ? atomic_exchange(&socket->state->dial.hold, 0) : 0;
@@ -382,7 +367,6 @@ static int apply_tcp_options(const SocketObject *socket, NativeSocket handle) {
 static int inet_protocol(unsigned type) { return type == LINUX_DGRAM ? LINUX_UDP : LINUX_TCP; }
 
 static uint32_t filter_stream_readiness(uintptr_t native, uint32_t ready, void *context);
-static int tcp_attach_transport(void *context);
 static int tcp_prepare_transport(void *context);
 
 static uint32_t udp_shutdown_ready(const KernelSocketState *state) {
@@ -491,12 +475,7 @@ int guest_socket_prepare_native_fork(GuestFdResource resource) {
     SocketObject *socket = resource.metadata;
     if (!socket_is_tcp(socket)) return share_socket(socket);
     KernelTask *task = kernel_current;
-    int shared = publish_socket_state(socket, task && task->process ? task->process->instance : NULL);
-    if (shared <= 0 || !socket->instance->hold_guarded_handle) return shared;
-    socket_state_lock(socket);
-    int error = tcp_park_transport(socket);
-    socket_state_unlock(socket);
-    return error ? error : shared;
+    return publish_socket_state(socket, task && task->process ? task->process->instance : NULL);
 }
 
 static int socket_fork_prepare(void *obj, int32_t child, int undo) {
@@ -557,7 +536,7 @@ static int adopt_socket(const GuestSockets *sockets, Instance *instance, uintptr
     }
     *socket = (SocketObject){.handle = handle, .inode = state.inode, .waits = socket_waits(sockets),
                              .family = state.family, .type = state.type,
-                             .instance = instance, .tcp_lifetime = -1,
+                             .instance = instance,
                              .description_objects = objects, .description = state.description, .status = status,
                              .state = &instance->inet_sockets->records[state.description.index]};
     if (socket_is_tcp(socket)) kernel_wq_init(&socket->tcp_waiters);
@@ -645,7 +624,7 @@ static int wrap_socket(const GuestSockets *sockets, NativeSocket handle, unsigne
     SocketObject *object = malloc(sizeof(*object));
     if (!object) { close_socket(handle); return -12; }
     *object = (SocketObject){.handle = handle, .inode = (uint64_t)handle, .waits = socket_waits(sockets), .flags = flags,
-                             .family = family, .type = type, .state = &object->local_state, .tcp_lifetime = -1};
+                             .family = family, .type = type, .state = &object->local_state};
     kernel_inet_options_init(&object->local_state.options);
     if (socket_is_tcp(object)) kernel_wq_init(&object->tcp_waiters);
     configure_udp_timestamp(object);
@@ -2376,83 +2355,14 @@ static int replace_handle_in(SocketObject *object, NativeSocket fresh, int relay
 
 static int replace_handle(SocketObject *object, NativeSocket fresh) { return replace_handle_in(object, fresh, 0); }
 
-// A TCP socket that has yet to listen or connect is kept at the broker across fork, so that no
-// process's copy of the host socket holds its port by itself; the process that listens or connects
-// first takes it back (tcp_activate_transport). Only where the host can move a socket in place of
-// another (KernelHostNet.move) and the instance keeps guarded holds (macOS).
-static int tcp_park_transport(SocketObject *socket) {
-    if (!kernel_host_net.move) return 0;
-    KernelSocketState *state = socket->state;
-    if (state->tcp_native_hold) return tcp_sync_transport(socket);
-    if (state->listening || state->connecting || state->connected_stream || socket->egress || egress_handler() ||
-        state->tcp_native_exported || !kernel_object_exclusive(socket->description_objects, socket->description))
-        return 0;
-    NativeSocket placeholder;
-    int error = open_inet_handle(socket->family, LINUX_STREAM, &placeholder);
-    if (error) return error;
-    int64_t hold = 0, lifetime = -1;
-    Instance *instance = socket->instance;
-    error = instance->hold_guarded_handle(instance, socket->handle, &hold, &lifetime);
-    if (!error) error = kernel_host_net.move(placeholder, socket->handle);
-    close_socket(placeholder);
-    if (error) {
-        if (hold) instance->release_handle(instance, hold);
-        if (lifetime >= 0) close_socket((NativeSocket)lifetime);
-        return error;
-    }
-    socket->tcp_lifetime = lifetime;
-    state->tcp_native_hold = hold;
-    return 0;
-}
-
 // The relay's KernelHostReadyPrepare of a TCP socket (socket_watch_ready).
 static int tcp_prepare_transport(void *context) {
-    SocketObject *socket = context;
-    int taken = dial_replace(socket, 1);
-    if (taken < 0) return taken;
-    return socket->instance->hold_guarded_handle ? tcp_attach_transport(socket) : 0;
-}
-
-static int tcp_attach_transport(void *context) {
-    SocketObject *socket = context;
-    if (kernel_host_net.move && atomic_load(&socket->state->tcp_native_active) && !atomic_load(&socket->tcp_attached)) {
-        Instance *instance = socket->instance;
-        int64_t native;
-        int error = instance->fetch_handle(instance, socket->state->tcp_native_hold, 0, &native);
-        if (error) return error;
-        error = kernel_host_net.move((NativeSocket)native, socket->handle);
-        close_socket((NativeSocket)native);
-        if (error) return error;
-        atomic_store(&socket->tcp_attached, 1);
-    }
-    return 0;
+    int taken = dial_replace(context, 1);
+    return taken < 0 ? taken : 0;
 }
 
 static int tcp_sync_transport(SocketObject *socket) {
-    if (dial_state(socket) == KERNEL_SOCKET_DIAL_READY) {
-        int error = dial_take(socket);
-        if (error) return error;
-    }
-    if (!atomic_load(&socket->state->tcp_native_active) || atomic_load(&socket->tcp_attached)) return 0;
-    return socket->readiness.local ? kernel_host_ready_prepare(&socket->readiness) : tcp_attach_transport(socket);
-}
-
-static int tcp_activate_transport(SocketObject *socket) {
-    if (!socket->state->tcp_native_hold) return 0;
-    atomic_store(&socket->state->tcp_native_active, 1);
-    return tcp_sync_transport(socket);
-}
-
-// The description lock serializes short operations on a dormant transport with its activation.
-// Callers close borrowed handles before unlocking.
-static int tcp_borrow_transport(SocketObject *socket, NativeSocket *handle) {
-    *handle = socket->handle;
-    int64_t hold = socket->state->tcp_native_hold;
-    if (!hold || atomic_load(&socket->state->tcp_native_active)) return tcp_sync_transport(socket);
-    int64_t native;
-    int error = socket->instance->fetch_handle(socket->instance, hold, 0, &native);
-    if (!error) *handle = (NativeSocket)native;
-    return error;
+    return dial_state(socket) == KERNEL_SOCKET_DIAL_READY ? dial_take(socket) : 0;
 }
 
 // Two connected host stream sockets, configured.
@@ -5098,11 +5008,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
             if (error != LOOPBACK_OUTSIDE) return error;
         }
         if (op == KSOCK_CONNECT) {
-            if (socket_is_tcp(object)) {
-                error = tcp_activate_transport(object);
-                if (error) return error;
-                return connect_guest(sockets, resource, &address, size);
-            }
+            if (socket_is_tcp(object)) return connect_guest(sockets, resource, &address, size);
             if (!socket_is_udp(object)) return connect_guest(sockets, resource, &address, size);
             KernelNetSockaddr peer;
             if (sockaddr_of(&address, &peer) == object->family && !peer.port) {
@@ -5125,8 +5031,6 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
             object->state->listening = 1;
             return 0;
         }
-        error = tcp_activate_transport(object);
-        if (error) return error;
         if ((error = kernel_host_net.listen(handle, (int)(uint32_t)args[1]))) return error;
         object->state->listening = 1;
         kernel_host_ready_refresh(&object->readiness);
@@ -5595,13 +5499,8 @@ int64_t guest_socket_operation(const GuestSockets *sockets, KernelSocketCall op,
         if (!data) socket_state_lock(socket);
         int set_socket_option = op == KSOCK_SETSOCKOPT && args[1] == LINUX_SOL_SOCKET;
         NativeSocket handle = socket->handle;
-        if (op == KSOCK_BIND || op == KSOCK_GETSOCKNAME || op == KSOCK_SETSOCKOPT || op == KSOCK_GETSOCKOPT)
-            result = tcp_borrow_transport(socket, &handle);
-        else
-            result = data ? 0 : tcp_sync_transport(socket);
-        int borrowed = handle != socket->handle;
+        result = data ? 0 : tcp_sync_transport(socket);
         if (!result) result = socket_operation(sockets, resource, handle, op, args);
-        if (borrowed) close_socket(handle);
         if (socket_is_udp(socket) &&
             (op == KSOCK_CONNECT || (!result && set_socket_option && args[2] == 8)))
             udp_update_ingress(socket);
