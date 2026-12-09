@@ -44,7 +44,8 @@ enum {
     INODE_SYMLINK_TO_SECRET = 5,
     INODE_SYMLINK_TO_SECRET_DIR = 6,
     INODE_RO_DIR = 7,
-    MAX_INODES = 8,
+    INODE_RO_FILE = 8,
+    MAX_INODES = 9,
 
     MAX_WORKER_FDS = 6,
     MAX_BROKER_DIRS = 6,
@@ -140,6 +141,10 @@ static void assert_inductive_confinement(void) {
             if (!vfs_inodes[t].is_symlink) {
                 __CPROVER_assert(!vfs_inodes[t].is_secret,
                                  "INVARIANT: mount directory must NEVER contain a hardlink to a host secret");
+                if (!vfs_inodes[vfs_entries[i].dir_inode].is_readonly) {
+                    __CPROVER_assert(!vfs_inodes[t].is_readonly,
+                                     "INVARIANT: writable mount must NEVER contain a hardlink to a :ro file");
+                }
             }
         }
     }
@@ -198,7 +203,7 @@ static void broker_step(void) {
         if (h1 <= 0 || h1 >= MAX_BROKER_DIRS || broker_dirs[h1] < 0) return;
         if (h2 <= 0 || h2 >= MAX_BROKER_DIRS || broker_dirs[h2] < 0) return;
         if (!valid_component(n1, l1) || !valid_component(n2, l2)) return;
-        if (broker_dir_ro[h2]) return; // -EROFS
+        if (broker_dir_ro[h1] || broker_dir_ro[h2]) return; // -EROFS (never link out of or into :ro!)
         n1[l1] = '\0';
         n2[l2] = '\0';
         // Hardened broker forces flags = 0 (NEVER AT_SYMLINK_FOLLOW!)
@@ -265,11 +270,13 @@ int main(void) {
     vfs_inodes[INODE_SYMLINK_TO_SECRET] = (Inode){.exists = 1, .is_symlink = 1, .symlink_target = INODE_HOST_SECRET_FILE};
     vfs_inodes[INODE_SYMLINK_TO_SECRET_DIR] = (Inode){.exists = 1, .is_symlink = 1, .symlink_target = INODE_HOST_SECRET_DIR};
     vfs_inodes[INODE_RO_DIR] = (Inode){.exists = 1, .is_dir = 1, .is_secret = 0, .is_readonly = 1, .parent_inode = INODE_HOST_SECRET_DIR};
+    vfs_inodes[INODE_RO_FILE] = (Inode){.exists = 1, .is_dir = 0, .is_secret = 0, .is_readonly = 1};
 
     vfs_entries[0] = (DirEntry){.used = 1, .dir_inode = INODE_ROOT, .name = "a", .target_inode = INODE_FILE_A};
     vfs_entries[1] = (DirEntry){.used = 1, .dir_inode = INODE_ROOT, .name = "sub", .target_inode = INODE_SUBDIR};
     vfs_entries[2] = (DirEntry){.used = 1, .dir_inode = INODE_ROOT, .name = "evil", .target_inode = INODE_SYMLINK_TO_SECRET};
     vfs_entries[3] = (DirEntry){.used = 1, .dir_inode = INODE_ROOT, .name = "ed", .target_inode = INODE_SYMLINK_TO_SECRET_DIR};
+    vfs_entries[4] = (DirEntry){.used = 1, .dir_inode = INODE_RO_DIR, .name = "ro", .target_inode = INODE_RO_FILE};
 
     for (int i = 0; i < MAX_WORKER_FDS; ++i) worker_fds[i] = -1;
     for (int i = 0; i < MAX_BROKER_DIRS; ++i) {

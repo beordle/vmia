@@ -911,7 +911,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     case BIO_LINKAT:
         if (count < 3 || !valid_component((const char *)d2, req.len2)) {
             err = -LINUX_EACCES;
-        } else if (bio_fd_is_readonly(fds[2])) {
+        } else if (bio_fd_is_readonly(fds[1]) || bio_fd_is_readonly(fds[2])) {
             err = -LINUX_EROFS;
         } else {
             memcpy(n2, d2, req.len2);
@@ -1115,7 +1115,7 @@ static void serve_shm_slot(BioShmSlot *slot) {
         int fd2 = bio_lookup_dir_fd(req.dir2);
         if (fd2 < 0 || !valid_component((const char *)d2, req.len2)) {
             err = -LINUX_EACCES;
-        } else if (bio_dir_handle_is_readonly(req.dir2)) {
+        } else if (bio_dir_handle_is_readonly(req.dir1) || bio_dir_handle_is_readonly(req.dir2)) {
             err = -LINUX_EROFS;
         } else {
             memcpy(n2, d2, req.len2);
