@@ -81,6 +81,7 @@ static struct {
     int print_stats;
     int write_guest; // whether write_guest works here (write_guest_works)
     uint32_t has_fsgsbase; // kernel-enabled user-space WRFSBASE/RDFSBASE (AT_HWCAP2 bit 1)
+    int hybrid_allowed;    // host CPUID passed the audited-ISA gate for --debug shadow-hybrid
     // The engines of the address spaces this process holds, in the order they were opened: only
     // ever added to.
     LinuxEngineSpace *spaces;
@@ -1273,6 +1274,25 @@ static int host_has_bmi2(void) {
     return (ebx >> 8) & 1;
 }
 
+// Runtime host CPUID gate for --debug shadow-hybrid: verifies the host CPU does not expose
+// unaudited future encoding/system extensions (such as Intel APX_F EVEX-encoded USER_MSR/new
+// system opcodes) beyond the ISA audited in hybrid_page_has_forbidden_bytes().
+static int hybrid_host_cpu_audited(void) {
+    unsigned max_leaf = __get_cpuid_max(0, NULL);
+    if (max_leaf >= 7) {
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        if (eax >= 1) {
+            unsigned a1 = 0, b1 = 0, c1 = 0, d1 = 0;
+            __cpuid_count(7, 1, a1, b1, c1, d1);
+            // Leaf 7.1 EDX[21] = APX_F (adds EVEX-encoded forms of USER_MSR / system ops not
+            // covered by legacy 0f 38 f8 byte sweeps); Leaf 7.1 EAX[17] = FRED.
+            if (d1 & (1u << 21)) return 0;
+        }
+    }
+    return 1;
+}
+
 static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **opened) {
     if ((*opened = reopen(space))) return NULL;
     LinuxEngineSpace *own = calloc(1, sizeof(*own));
@@ -1312,7 +1332,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .commit_code = commit_code,
         .writable_code = writable_code,
         .protect_page = protect_page,
-        .protect_exec = debug_option("shadow-hybrid") && !guest_window_active(&space->window.view) ? protect_exec : NULL,
+        .protect_exec = engine.hybrid_allowed && !guest_window_active(&space->window.view) ? protect_exec : NULL,
         .hybrid_arena_end = MM_ARENA_END,
         .hybrid_enter_tramp = engine.has_fsgsbase ? (uintptr_t)linux_hybrid_enter_native_fsgsbase
                                                   : (uintptr_t)linux_hybrid_enter_native_syscall,
@@ -1347,6 +1367,9 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.print_stats = debug_option("shadow-stats") != NULL;
     engine.write_guest = write_guest_works();
     engine.has_fsgsbase = (getauxval(AT_HWCAP2) & 2UL) != 0;
+    engine.hybrid_allowed = debug_option("shadow-hybrid") != NULL && hybrid_host_cpu_audited();
+    if (debug_option("shadow-hybrid") && !engine.hybrid_allowed && debug_option("shadow-trace"))
+        fprintf(stderr, "vmia-x86-shadow: host CPU exposes unaudited ISA extensions; shadow-hybrid disabled\n");
     const char *variant = debug_option("window-variant");
     if (variant && !strcmp(variant, "slot")) engine.window_variant = VARIANT_SLOT;
     else if (variant && !strcmp(variant, "reg")) engine.window_variant = VARIANT_REG;
