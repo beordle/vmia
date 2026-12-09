@@ -184,7 +184,7 @@ static int publish_ports(Instance *instance) {
 static int64_t unix_host_handle(const GuestFdResource *resource) {
     switch (resource->kind) {
     case GUEST_FILE_SOCKET: return guest_socket_export_native(*resource);
-    case GUEST_FILE_NATIVE: case GUEST_FILE_STREAM: case GUEST_FILE_PTY_SLAVE:
+    case GUEST_FILE_NATIVE: case GUEST_FILE_DIRECTORY: case GUEST_FILE_STREAM: case GUEST_FILE_PTY_SLAVE:
         return (int64_t)resource->handle;
     default: return -1;
     }
@@ -201,6 +201,7 @@ static int open_held_handle(Instance *instance, int64_t handle, uint64_t flags, 
     }
     if (S_ISSOCK(info.st_mode)) return guest_socket_wrap_native(&current()->sockets, (uintptr_t)fd, (unsigned)flags, out);
     if (S_ISREG(info.st_mode)) return darwin_native_file(fd, out);
+    if (S_ISDIR(info.st_mode)) return darwin_proxy_file(fd, NULL, 0, out);
     if (S_ISFIFO(info.st_mode)) return darwin_stream_file(fd, out);
     if (S_ISCHR(info.st_mode)) return darwin_character_file(fd, out);
     close(fd);
@@ -2022,7 +2023,8 @@ int64_t darwin_guest_fork(KernelTask *task, const uint64_t args[6]) {
                                 KERNEL_CLONE_CHILD_CLEARTID | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID |
                                 KERNEL_CSIGNAL | KERNEL_CLONE_PARENT | KERNEL_CLONE_CLEAR_SIGHAND;
     if (args[0] & ~fork_flags) return -LINUX_EINVAL;
-    if (args[1] && ((args[1] & 15) || args[1] < 16 ||
+    uint64_t align_mask = task->process->machine == GUEST_AARCH64 ? 15 : 7;
+    if (args[1] && ((args[1] & align_mask) || args[1] < 16 ||
         guest_memory_prefix(current()->memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16))
         return -LINUX_EFAULT;
     // The child in this host process (refactor/22-single-process.md, section 15), the pid core made
