@@ -15,7 +15,6 @@
   - Go 的异步抢占（90-known-defects.md 末尾）。
 - **iOS 真机（要 iPhone 真机）。** `VMIA.xcframework`（`ios-arm64` + `ios-arm64-simulator`）与 SwiftUI 示范 App（`runtime/embed/ios/`）已编译通过，且在 iOS Simulator 无 JIT 实测通过 smoke / fork+exec / 4 线程 / PTY / AudioQueue / EAGL / Wayland / 三向热迁移；真机（`ios-arm64`）尚未实跑。
 - **WebAssembly 分页窗口在 Safari 和 iPhone 上**（要 Mac Safari 或 iPhone）。已在 Node 与无头 Chromium 跑通，需在 Safari / WKWebView 下跑 `lazy_memory.c`、`page_protection.c`、`mixed_chunks.c` 并测量页面内存。
-- **Linux `--gpu`（EGL / Mesa llvmpipe）**（要带 Mesa `libEGL`/`libGLESv2` 的 Linux 环境）。`gles_egl.c` 已编译通过，尚未实跑。
 
 ## 2. 要补的代码
 

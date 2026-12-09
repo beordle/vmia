@@ -276,6 +276,49 @@ tasks:
       - 'runtime/worker/linux_aarch64.c'
       - 'runtime/sources.txt'
 
+  build-linux-x86_64-dyn:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_linux.sh "$VMIA_MOON_OUT/linux-x86_64-dyn" --dynamic
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'runtime/tools/build_linux.sh'
+      - 'runtime/sources.txt'
+
+  build-linux-aarch64-dyn:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_linux.sh "$VMIA_MOON_OUT/linux-aarch64-dyn" --arch aarch64 --dynamic
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'runtime/worker/linux_aarch64.c'
+      - 'runtime/tools/build_linux.sh'
+      - 'runtime/sources.txt'
+
+  prepare-mesa-x86_64:
+    command: 'python3 tests/matrix/prepare_mesa_linux.py $VMIA_MOON_OUT/mesa-linux-x86_64 x86_64'
+    inputs:
+      - 'tests/matrix/prepare_mesa_linux.py'
+
+  prepare-mesa-aarch64:
+    command: 'python3 tests/matrix/prepare_mesa_linux.py $VMIA_MOON_OUT/mesa-linux-aarch64 aarch64'
+    inputs:
+      - 'tests/matrix/prepare_mesa_linux.py'
+
   build-win32-x64:
     script: |
       set -eu
@@ -751,6 +794,12 @@ tasks:
       OUT="$("$VMIA" run --gui=headless-once --root "$ROOT" /usr/bin/wl_window 2>&1)"
       echo "$OUT" | grep -q "240x160 pixel=0xff2060c0" && echo "$OUT" | grep -q "wl_window: done"
       "$VMIA" run --audio --root "$ROOT" /usr/bin/audio_beep | grep -q "played 16800 frames"
+      MESA=/mnt/repo/.moon/cache/out/mesa-linux-x86_64
+      VMIA_DYN=/mnt/repo/.moon/cache/out/linux-x86_64-dyn/vmia
+      GPU_OUT="$(LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless LIBGL_DRIVERS_PATH="$MESA/usr/lib/xorg/modules/dri:$MESA/usr/lib/dri" \
+        "$MESA/lib/ld-musl-x86_64.so.1" --library-path "$MESA/lib:$MESA/usr/lib" \
+        "$VMIA_DYN" run --gpu --root "$PACK" -e LD_LIBRARY_PATH=/usr/lib/vmia /usr/bin/gl_triangle)"
+      echo "$GPU_OUT" | grep -q "16,16: 255 0 0 255" && echo "$GPU_OUT" | grep -q "48,48: 0 0 255 255"
       "$VMIA" run --debug gdb=19441 --root "$ROOT" /bin/busybox cat /etc/alpine-release >/tmp/gdb.out 2>/tmp/gdb.err &
       GP=$!
       i=0; while [ "$i" -lt 60 ] && ! grep -q ":4BF1 " /proc/net/tcp 2>/dev/null; do sleep 0.05; i=$((i+1)); done
@@ -772,7 +821,7 @@ tasks:
       "$VMIA" restore --root "$ROOT" /tmp/s1.snap | grep -q "^DONE$"
       echo "ALL_LINUX_X86_64_QEMU_OK"
       '
-    deps: ['build-linux-x86_64', 'pack-rootfs-x86_64']
+    deps: ['build-linux-x86_64', 'build-linux-x86_64-dyn', 'prepare-mesa-x86_64', 'pack-rootfs-x86_64']
     inputs:
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
@@ -802,6 +851,12 @@ tasks:
       OUT="$("$VMIA" run --gui=headless-once --root "$PACK" /usr/bin/wl_window 2>&1)"
       echo "$OUT" | grep -q "240x160 pixel=0xff2060c0" && echo "$OUT" | grep -q "wl_window: done"
       "$VMIA" run --audio --root "$PACK" /usr/bin/audio_beep | grep -q "played 16800 frames"
+      MESA=/mnt/repo/.moon/cache/out/mesa-linux-aarch64
+      VMIA_DYN=/mnt/repo/.moon/cache/out/linux-aarch64-dyn/vmia
+      GPU_OUT="$(LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless LIBGL_DRIVERS_PATH="$MESA/usr/lib/xorg/modules/dri:$MESA/usr/lib/dri" \
+        "$MESA/lib/ld-musl-aarch64.so.1" --library-path "$MESA/lib:$MESA/usr/lib" \
+        "$VMIA_DYN" run --gpu --root "$PACK" -e LD_LIBRARY_PATH=/usr/lib/vmia /usr/bin/gl_triangle)"
+      echo "$GPU_OUT" | grep -q "16,16: 255 0 0 255" && echo "$GPU_OUT" | grep -q "48,48: 0 0 255 255"
       "$VMIA" run --debug gdb=19442 --root "$PACK" /bin/busybox cat /etc/alpine-release >/tmp/gdb.out 2>/tmp/gdb.err &
       GP=$!
       i=0; while [ "$i" -lt 60 ] && ! grep -q ":4BF2 " /proc/net/tcp 2>/dev/null; do sleep 0.05; i=$((i+1)); done
@@ -828,7 +883,7 @@ tasks:
       [ -z "$("$VMIA" images)" ]
       echo "ALL_LINUX_AARCH64_QEMU_OK"
       '
-    deps: ['build-linux-aarch64', 'pack-rootfs-aarch64']
+    deps: ['build-linux-aarch64', 'build-linux-aarch64-dyn', 'prepare-mesa-aarch64', 'pack-rootfs-aarch64']
     inputs:
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
@@ -1039,7 +1094,7 @@ tasks:
       LINUX_VMIA_BIN="$(pwd)/$VMIA_MOON_OUT/linux-x86_64/vmia" \
       ALPINE_PACK="$(pwd)/$VMIA_MOON_OUT/alpine-x86_64.pack" \
         sh tests/snapshot-lazy/run_linux_qemu.sh
-    deps: ['build-linux-x86_64', 'pack-rootfs-x86_64']
+    deps: ['build-linux-x86_64', 'build-linux-x86_64-dyn', 'prepare-mesa-x86_64', 'pack-rootfs-x86_64']
     inputs:
       - 'runtime/core/snapshot/**/*'
       - 'runtime/host/linux/process_table.*'
