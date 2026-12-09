@@ -658,6 +658,25 @@ tasks:
       - 'runtime/core/**/*'
       - 'runtime/engine/shadow/**/*'
       - 'runtime/host/darwin/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/ios_aarch64.*'
+      - 'runtime/tools/build_ios.sh'
+      - 'runtime/sources.txt'
+
+  build-ios-xcframework:
+    command: 'sh runtime/tools/build_ios.sh $VMIA_MOON_OUT/ios-xcframework --xcframework'
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/engine/shadow/**/*'
+      - 'runtime/host/darwin/**/*'
+      - 'runtime/host/gles/**/*'
       - 'runtime/host/posix/**/*'
       - 'runtime/worker/ios_aarch64.*'
       - 'runtime/tools/build_ios.sh'
@@ -691,7 +710,8 @@ tasks:
       echo "$OUT" | grep -qx '30 100'
       echo "$OUT" | grep -qx 'IOS_PTY_OK'
       xcrun simctl spawn "$UDID" "$BIN" --threaded --audio --root "$ROOT" --state "$STATE" -- /usr/bin/audio_beep | grep -q 'played 16800 frames'
-      xcrun simctl spawn "$UDID" "$BIN" --threaded --gpu --root "$ROOT" --state "$STATE" -- /usr/bin/gl_triangle 2>&1 | grep -q 'vmia iOS EAGL'
+      GL_OUT="$(xcrun simctl spawn "$UDID" "$BIN" --threaded --gpu --root "$ROOT" --state "$STATE" -- /usr/bin/gl_triangle 2>&1)"
+      echo "$GL_OUT" | grep -q 'vmia iOS EAGL' && echo "$GL_OUT" | grep -q '16,16: 255 0 0 255' && echo "$GL_OUT" | grep -q '48,48: 0 0 255 255'
       GUI_OUT="$(xcrun simctl spawn "$UDID" "$BIN" --threaded --gui headless-once --root "$ROOT" --state "$STATE" -- /usr/bin/wl_window 2>&1)"
       echo "$GUI_OUT" | grep -q '240x160 pixel=0xff2060c0' && echo "$GUI_OUT" | grep -q 'wl_window: done'
       echo "ALL_IOS_SIM_NO_JIT_OK"

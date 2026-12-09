@@ -144,11 +144,13 @@ static void load_procs(GlesNativeLoader *l) {
 #undef LOAD
 }
 
-// Rewrites `#version 300 es` -> `#version <desktop_ver> core`, strips `precision ...;`,
-// and assigns declaration-order `layout(location = N)` to un-located vertex shader `in`
-// attributes (Apple/desktop OpenGL linkers otherwise sort un-located inputs alphabetically).
-static char *rewrite_glsl_for_desktop(const char *src, size_t len, int desktop_ver) {
+// Rewrites GLSL ES shaders: when `desktop_ver > 0`, converts `#version 300 es` -> `#version
+// <desktop_ver> core` and strips `precision ...;`. On both desktop OpenGL and native GLES 3.0
+// (e.g. Apple EAGL), assigns declaration-order `layout(location = N)` to un-located vertex shader
+// `in` attributes so linkers that sort inputs alphabetically match Mesa's declaration order.
+static char *rewrite_glsl(const char *src, size_t len, int desktop_ver) {
     int is_vs = strstr(src, "gl_Position") != NULL;
+    if (desktop_ver <= 0 && !is_vs) return NULL;
     char *out = malloc(len + 512);
     if (!out) return NULL;
     size_t o = 0;
@@ -162,10 +164,10 @@ static char *rewrite_glsl_for_desktop(const char *src, size_t len, int desktop_v
         while (t < p + l && (*t == ' ' || *t == '\t')) ++t;
         size_t rem = (size_t)(p + l - t);
         if (memchr(t, '{', rem)) in_main = 1;
-        if (!saw_version && rem >= 8 && memcmp(t, "#version", 8) == 0) {
+        if (desktop_ver > 0 && !saw_version && rem >= 8 && memcmp(t, "#version", 8) == 0) {
             saw_version = 1;
             o += (size_t)snprintf(out + o, 48, "#version %d core\n", desktop_ver);
-        } else if (rem >= 10 && memcmp(t, "precision ", 10) == 0) {
+        } else if (desktop_ver > 0 && rem >= 10 && memcmp(t, "precision ", 10) == 0) {
             out[o++] = '\n';
         } else if (is_vs && !in_main && rem >= 3 && memcmp(t, "in ", 3) == 0) {
             o += (size_t)snprintf(out + o, 32, "layout(location = %d) ", next_loc++);
@@ -291,14 +293,12 @@ static void cb_shader_source(void *ctx, uint32_t shader, const char *src, int32_
     GlesNativeLoader *l = ctx;
     if (!l->glShaderSource || !src) return;
     size_t slen = len >= 0 ? (size_t)len : strlen(src);
-    if (l->backend.glsl_desktop_version > 0) {
-        char *rewritten = rewrite_glsl_for_desktop(src, slen, l->backend.glsl_desktop_version);
-        if (rewritten) {
-            const GLchar *ptrs[1] = {rewritten};
-            l->glShaderSource(shader, 1, ptrs, NULL);
-            free(rewritten);
-            return;
-        }
+    char *rewritten = rewrite_glsl(src, slen, l->backend.glsl_desktop_version);
+    if (rewritten) {
+        const GLchar *ptrs[1] = {rewritten};
+        l->glShaderSource(shader, 1, ptrs, NULL);
+        free(rewritten);
+        return;
     }
     const GLchar *ptrs[1] = {src};
     GLint gl_len = (GLint)slen;
