@@ -2635,25 +2635,20 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
     if (spec->unsafe || worker.multi || restore || spec->gpu || spec->gui || spec->audio ||
         debug_option("no-seccomp"))
         return;
-    // Linux 5.13+ with Landlock LSM active: the kernel enforces directory confinement directly
-    // (0 IPC for filesystem ops). Route socket() and fchmod() uniformly through broker and stack
-    // worker hardening (kills SYS_socket, SYS_fchmod, SYS_mlock, pidfd_getfd, tkill, seccomp, etc.).
-    if (linux_sandbox_landlock_active()) {
-        host_file_set_caged(1);
-        posix_host_net_set_socket_broker(linux_broker_socket);
-        host_file_set_fchmod_broker(linux_broker_fchmod);
-        if (linux_syscall_filter_harden_landlock_worker())
-            fail("cannot install Landlock worker filter (--debug no-seccomp or --unsafe runs without it)");
-        return;
-    }
-    // Pre-5.13 Linux (no Landlock): fall back to zero-trust Brokered I/O (SHM metadata channel +
-    // SCM_RIGHTS fd channel) + minimal worker seccomp-bpf cage (zero direct path/socket syscalls).
-    dir_fs_set_broker(&linux_dir_fs_broker);
+    // Both Linux 5.13+ (Landlock) and pre-5.13 Linux (Brokered I/O) route socket() and fchmod()
+    // through the broker and enforce the same pure-additive worker allowlist + graylist with
+    // default SECCOMP_RET_KILL_PROCESS (host/linux/syscall_policy.h).
     host_file_set_caged(1);
     host_file_set_fchmod_broker(linux_broker_fchmod);
     posix_host_net_set_socket_broker(linux_broker_socket);
+    if (linux_sandbox_landlock_active()) {
+        if (linux_syscall_filter_install_worker(1))
+            fail("cannot install Landlock worker allowlist (--debug no-seccomp or --unsafe runs without it)");
+        return;
+    }
+    dir_fs_set_broker(&linux_dir_fs_broker);
     linux_broker_set_caged(1);
-    if (linux_syscall_filter_install_worker_cage())
+    if (linux_syscall_filter_install_worker(0))
         fail("cannot install worker seccomp cage (--debug no-seccomp or --unsafe runs without it)");
 }
 
