@@ -90,6 +90,11 @@ typedef struct KernelFileOps {
     // No stream-write operation even on an O_RDWR description. As with Linux FMODE_CAN_WRITE
     // clear, write and writev fail with EINVAL before looking at the caller's buffers.
     uint8_t no_stream_write : 1;
+    // A read or write that moved the whole staging limit (core/fd/file_io.h) goes on, as a regular
+    // file's does: the file moves all it is asked for, so the limit is not a short result. For a
+    // device that never waits (/dev/zero, /dev/null, /dev/urandom): Linux's read_iter_zero and
+    // write_null move it all, stopping early only for a signal.
+    uint8_t whole_transfers : 1;
     // Nonzero: read and write use their own open-file flags and handle blocking.
     // kernel_file_read and kernel_file_write pass no extra flags and return -EAGAIN as given.
     uint8_t waits;
@@ -240,7 +245,7 @@ typedef struct KernelFileOps {
     int (*connect)(void *obj, const void *addr, uint32_t addrlen);
     int (*accept)(void *obj, GuestFdTable *files, unsigned flags, void *addr, uint32_t *addrlen);
     // Every socket call on the file, with the guest's arguments as they came (core/net/socket.h,
-    // guest_socket_operation; `operation` is a GuestOperation): a socket that core/ keeps whole
+    // guest_socket_operation; `operation` is a KernelSocketCall): a socket that core/ keeps whole
     // (AF_UNIX, core/net/unix_socket.c). When set, the slots above are not used.
     int64_t (*socket_call)(void *obj, const struct GuestSockets *sockets, unsigned operation, const uint64_t args[6]);
     // Single sendmsg on a socket that takes socket calls whole, with optional short-send status.
@@ -265,16 +270,21 @@ typedef struct KernelFileOps {
     const struct GuestFdResource *(*host_file)(void *obj);
     // The file's first `size` bytes, read-only, for the loader of execve (kernel_file_load): a
     // host file maps them, so the loader reads the page cache instead of a copy, and only the
-    // pages it looks at. NULL, or NULL returned: core/ reads the file instead. `unview` ends a
+    // pages it looks at; an image in memory (core/fs/imagefs.h) gives its own bytes. NULL, or
+    // NULL returned: core/ reads the file instead. `unview` ends a
     // view. Optional.
     const unsigned char *(*view)(void *obj, size_t size);
     void (*unview)(const unsigned char *view, size_t size);
     // The host memory object that holds the file's bytes (core/host_memory.h), for a mapping of
-    // its first `end` bytes: a handle of it in this process, which stays valid while the open file
-    // does (*handle), the object's size (*capacity: what a view of it may cover), and the inode the
-    // mapping is of, which a snapshot records (GuestRegion.object, *inode, never 0). What a tmpfs
-    // file maps (core/fs/tmpfs.h). Optional: NULL, or -LINUX_ENODEV, for a file without one.
-    int (*memory_object)(void *obj, uint64_t end, int64_t *handle, uint64_t *capacity, uint64_t *inode);
+    // [*offset, end) of the file: a handle of it in this process, which stays valid while the open
+    // file does (*handle), where *offset of the file is in the object (*offset: unchanged where the
+    // file's bytes are the object's, as a tmpfs file's; a device's mapping offset may name one of
+    // several objects, as a DRM buffer's does, core/gpu/virtgpu.h), the object's size (*capacity:
+    // what a view of it may cover), and the inode the mapping is of, which a snapshot records
+    // (GuestRegion.object, *inode, never 0). What a tmpfs file maps (core/fs/tmpfs.h). Optional:
+    // NULL, or -LINUX_ENODEV, for a file without one.
+    int (*memory_object)(void *obj, uint64_t end, uint64_t *offset, int64_t *handle, uint64_t *capacity,
+                         uint64_t *inode);
     // The host file whose bytes from *offset on are this file's, the same for as long as it is open
     // and they do not change (a host file's own, from 0; an image file system's pack, from the file's
     // data), and how many bytes it has in all (*size): a private mapping of this file may map that
@@ -331,6 +341,14 @@ struct GuestFdTable {
     // Set by the event subsystem before installing the first descriptor.
     void (*on_file_destroy)(const GuestFileDescription *file);
 };
+
+// lseek's SEEK_DATA (3) and SEEK_HOLE (4) for a regular file of `size` bytes whose file system
+// keeps no holes (Linux's generic_file_llseek_size): every byte is data, and the only hole is at
+// the end. The position they move to, -LINUX_ENXIO at or past the end, -LINUX_EINVAL before the
+// start; -LINUX_EINVAL for any other `whence`. A file system that knows its holes (a host file on
+// a host that reports them) answers them itself.
+enum { KERNEL_SEEK_DATA = 3, KERNEL_SEEK_HOLE = 4 };
+int64_t kernel_seek_data_hole(int64_t size, int64_t offset, int whence);
 
 static inline int32_t guest_fd_lock_owner(const GuestFdTable *table, int32_t caller) {
     return table->shared_owner_pid ? table->shared_owner_pid : caller;

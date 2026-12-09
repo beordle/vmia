@@ -143,14 +143,14 @@ static void test_permissions(void) {
     test.task.has_cred = 1;
     CHECK_EQ(stat_path("/p/q/f", &status), 0);
     test.task.has_cred = 0;
-    CHECK_EQ(call(GUEST_FCHMODAT, CWD, guest_string("/p/q"), 0700, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FCHMODAT, CWD, guest_string("/p/q"), 0700, 0, 0), 0);
     test.task.has_cred = 1;
     CHECK_EQ(stat_path("/p/q/f", &status), -LINUX_EACCES);
     test.task.has_cred = 0;
     // fchmod of an open directory, which names no entry.
     int64_t fd = open_path("/p/q", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
     CHECK(fd >= 0);
-    CHECK_EQ(call(GUEST_FCHMOD, (uint64_t)fd, 0755, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FCHMOD, (uint64_t)fd, 0755, 0, 0, 0), 0);
     close_fd(fd);
     test.task.has_cred = 1;
     CHECK_EQ(stat_path("/p/q/f", &status), 0);
@@ -280,7 +280,7 @@ typedef struct {
 static int64_t shared_dir;
 static int walkers_done; // atomic
 
-static int64_t operation_as(KernelTask *self, KernelLockClass cls, GuestOperation op, uint64_t a0, uint64_t a1,
+static int64_t operation_as(KernelTask *self, KernelLockClass cls, KernelFileCall op, uint64_t a0, uint64_t a1,
                             uint64_t a2, uint64_t a3) {
     kernel_lock_acquire(self, cls);
     const uint64_t args[6] = {a0, a1, a2, a3, 0, 0};
@@ -307,31 +307,31 @@ static void *walk_thread(void *argument) {
     char *path = host(walker->path);
     for (int round = 0; round < THREAD_ROUNDS; ++round) {
         // The shared directory, a little at a time: its position is the open file's.
-        int64_t length = operation_as(&self, KSYS_LOCK_PATH, GUEST_GETDENTS, (uint64_t)shared_dir, walker->records,
+        int64_t length = operation_as(&self, KSYS_LOCK_PATH, KFILE_GETDENTS, (uint64_t)shared_dir, walker->records,
                                       64, 0);
         if (length > 0) walker->shared_listed += count_records(walker->records, length);
         else if (length < 0) ++walker->failures;
         for (int d = 0; d < THREAD_DIRS; ++d) {
             snprintf(path, 64, "/t/d%d", d);
-            int64_t fd = operation_as(&self, KSYS_LOCK_PATH, GUEST_OPENAT, CWD, walker->path,
+            int64_t fd = operation_as(&self, KSYS_LOCK_PATH, KFILE_OPENAT, CWD, walker->path,
                                       KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
             if (fd < 0) {
                 ++walker->failures;
                 continue;
             }
             int listed = 0;
-            while ((length = operation_as(&self, KSYS_LOCK_PATH, GUEST_GETDENTS, (uint64_t)fd, walker->records, 4096,
+            while ((length = operation_as(&self, KSYS_LOCK_PATH, KFILE_GETDENTS, (uint64_t)fd, walker->records, 4096,
                                           0)) > 0)
                 listed += count_records(walker->records, length);
             if (listed != THREAD_FILES + 2) ++walker->failures;
-            if (operation_as(&self, KSYS_LOCK_PATH, GUEST_FSTAT, (uint64_t)fd, walker->status, 0, 0)) ++walker->failures;
+            if (operation_as(&self, KSYS_LOCK_PATH, KFILE_FSTAT, (uint64_t)fd, walker->status, 0, 0)) ++walker->failures;
             for (int f = 0; f < THREAD_FILES; ++f) {
                 snprintf(path, 64, "/t/d%d/f%d", d, f);
-                if (operation_as(&self, KSYS_LOCK_PATH, GUEST_STATAT, CWD, walker->path, walker->status, 0))
+                if (operation_as(&self, KSYS_LOCK_PATH, KFILE_STATAT, CWD, walker->path, walker->status, 0))
                     ++walker->failures;
             }
             snprintf(path, 64, "/t/churn/x");
-            int64_t churn = operation_as(&self, KSYS_LOCK_PATH, GUEST_STATAT, CWD, walker->path, walker->status, 0);
+            int64_t churn = operation_as(&self, KSYS_LOCK_PATH, KFILE_STATAT, CWD, walker->path, walker->status, 0);
             if (churn && churn != -LINUX_ENOENT) ++walker->failures;
             kernel_lock_acquire(&self, KSYS_LOCK_PATH);
             if (guest_fd_close_concurrent(&table, (int)fd)) ++walker->failures;
@@ -348,8 +348,8 @@ static void *churn_thread(void *argument) {
     kernel_current = &self;
     strcpy(host(path), "/t/churn/x");
     for (int i = 0; i < CHURN && !__atomic_load_n(&walkers_done, __ATOMIC_RELAXED); ++i) {
-        int64_t made = operation_as(&self, KSYS_LOCK_FD, GUEST_MKDIRAT, CWD, path, 0755, 0);
-        int64_t removed = operation_as(&self, KSYS_LOCK_FD, GUEST_UNLINKAT, CWD, path, KERNEL_AT_REMOVEDIR, 0);
+        int64_t made = operation_as(&self, KSYS_LOCK_FD, KFILE_MKDIRAT, CWD, path, 0755, 0);
+        int64_t removed = operation_as(&self, KSYS_LOCK_FD, KFILE_UNLINKAT, CWD, path, KERNEL_AT_REMOVEDIR, 0);
         CHECK(!made && !removed);
     }
     kernel_current = NULL;
@@ -370,7 +370,7 @@ static void test_threads(void) {
     }
     shared_dir = open_path("/t", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
     CHECK(shared_dir >= 0);
-    kernel_locks_init(&test.process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&test.process.locks);
     Walker walkers[WALKERS];
     pthread_t threads[WALKERS + 1];
     for (int i = 0; i < WALKERS; ++i) {
@@ -390,7 +390,6 @@ static void test_threads(void) {
     // ".", "..", churn and the directories, each once.
     CHECK_EQ(shared, 2 + 1 + THREAD_DIRS);
     close_fd(shared_dir);
-    test.process.locks.mode = KERNEL_LOCKS_HOST;
     kernel_current = &test.task;
 }
 

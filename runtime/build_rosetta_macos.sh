@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds the Rosetta runtime: the macOS launcher (host/darwin/launcher.c) at OUTPUT, and next to it
-# the x86-64 worker its instances run (elfrun-worker), which Rosetta runs.
+# Builds the Rosetta runtime: vmia for x86-64 at OUTPUT, which Rosetta runs, and which is also the
+# worker of its instances (host/darwin/launch.c): it runs linux/amd64 programs.
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -17,10 +17,8 @@ output=$1
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 . "$source_dir/tools/sources.sh"
-launcher_sources=$(runtime_target_sources "$source_dir" darwin-launcher)
-launcher_cflags=$(runtime_target_cflags "$source_dir" darwin-launcher)
-worker_sources=$(runtime_target_sources "$source_dir" darwin-x86_64-worker)
-worker_cflags=$(runtime_target_cflags "$source_dir" darwin-x86_64-worker)
+sources=$(runtime_target_sources "$source_dir" darwin-x86_64-vmia)
+cflags=$(runtime_target_cflags "$source_dir" darwin-x86_64-vmia)
 
 set --
 if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then
@@ -33,17 +31,15 @@ if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then
     set -- $(runtime_target_sources "$source_dir" darwin-x86_64-compat) -DVMIA_X86_COMPAT_UNICORN \
         -I "$VMIA_X86_COMPAT_UNICORN/include" "$unicorn_archive"
 fi
+cocoa_src=$(runtime_sources "$source_dir" display-cocoa)
+cocoa_obj="$stage/display_cocoa.o"
+xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -c $cocoa_src -o "$cocoa_obj"
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
-xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -I "$source_dir" $launcher_cflags $launcher_sources \
-    -framework IOKit -framework CoreFoundation -o "$stage/elfrun"
-# shellcheck disable=SC2086
-xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -I "$source_dir" $worker_cflags $worker_sources \
-    -Wl,-pagezero_size,0x1000 "$@" -o "$stage/elfrun-worker"
-for binary in elfrun elfrun-worker; do
-    codesign --force --sign - "$stage/$binary"
-    codesign --verify --strict "$stage/$binary"
-done
-directory=$(dirname -- "$output")
-mkdir -p -- "$directory"
-mv -f -- "$stage/elfrun-worker" "$directory/elfrun-worker"
-mv -f -- "$stage/elfrun" "$output"
+xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -DVMIA_HAS_COCOA -I "$source_dir" $cflags $sources "$cocoa_obj" \
+    -framework IOKit -framework CoreFoundation -framework CFNetwork -framework Security \
+    -framework Cocoa -framework QuartzCore -framework IOSurface -framework ImageIO \
+    -Wl,-pagezero_size,0x1000 "$@" -o "$stage/vmia"
+codesign --force --sign - "$stage/vmia"
+codesign --verify --strict "$stage/vmia"
+mkdir -p -- "$(dirname -- "$output")"
+mv -f -- "$stage/vmia" "$output"

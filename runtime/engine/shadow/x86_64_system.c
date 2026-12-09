@@ -138,12 +138,12 @@ static void unlock_memory(const X86ThreadState *state) {
 static int access_guest(Insn *insn, uint64_t address, void *buffer, size_t size, int writing) {
     const GuestMemory *memory = x86_shadow_host(insn->state)->memory;
     lock_memory(insn->state);
-    size_t done = guest_memory_prefix(memory, (GuestAddress){address}, size, writing ? GUEST_WRITE : GUEST_READ);
+    size_t done = guest_memory_piece_prefix(memory, (GuestAddress){address}, size, writing ? GUEST_WRITE : GUEST_READ);
     if (done == size) {
-        if (writing) memcpy(guest_memory_data(memory, address), buffer, size);
-        else memcpy(buffer, guest_memory_data(memory, address), size);
+        if (writing) guest_memory_write(memory, address, buffer, size);
+        else guest_memory_read(memory, address, buffer, size);
     }
-    int mapped = done < size && guest_memory_prefix(memory, (GuestAddress){address + done}, 1, 0) == 1;
+    int mapped = done < size && guest_memory_piece_prefix(memory, (GuestAddress){address + done}, 1, 0) == 1;
     unlock_memory(insn->state);
     if (done == size) return 0;
     raise_at(insn, LINUX_SIGSEGV, mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR, address + done, 0);
@@ -166,8 +166,8 @@ static int decode_at(Insn *insn, uint64_t rip, size_t length, X86SystemOp op) {
     const GuestMemory *memory = x86_shadow_host(insn->state)->memory;
     if (length > sizeof(insn->raw)) return -1;
     lock_memory(insn->state);
-    int readable = guest_memory_prefix(memory, (GuestAddress){rip}, length, GUEST_EXEC) == length;
-    if (readable) memcpy(insn->raw, guest_memory_data(memory, rip), length);
+    int readable = guest_memory_piece_prefix(memory, (GuestAddress){rip}, length, GUEST_EXEC) == length;
+    if (readable) guest_memory_read(memory, rip, insn->raw, length);
     unlock_memory(insn->state);
     int compat = in_compat(insn->state);
     if (!readable || (compat ? x86_decode_compat : x86_decode)(insn->raw, length, &insn->d) || insn->d.len != length)
@@ -535,7 +535,7 @@ static void restore_extended_state(Insn *insn) {
     size_t extent = (size_t)xrstor_extent(load & xstate_bv, xcomp_bv);
     const GuestMemory *memory = x86_shadow_host(insn->state)->memory;
     lock_memory(insn->state);
-    size_t readable = guest_memory_prefix(memory, (GuestAddress){address}, extent, GUEST_READ);
+    size_t readable = guest_memory_piece_prefix(memory, (GuestAddress){address}, extent, GUEST_READ);
     if (readable == extent) load_extended(state, guest_memory_data(memory, address), load, (d->ext & 8u) != 0);
     unlock_memory(insn->state);
     if (readable < extent) {

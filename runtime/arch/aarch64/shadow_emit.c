@@ -1541,16 +1541,29 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             else emit_trap_insn(c, pc, FN_TRAP_RAW_SVC);
             return;
         }
-        if (c->darwin_syscalls && (insn & ~31u) == 0xd53bd060u) {
-            if (raw_rd == 31) return;
-            int slot = vreg_slot(raw_rd);
-            if (slot >= 0) {
-                emit(c, ldr_x28(26, FN_TLS));
-                emit(c, str_x28(26, (unsigned)slot * 8));
-            } else {
-                emit(c, ldr_x28(raw_rd, FN_TLS));
+        if (c->darwin_syscalls && (insn & 0xffc00000u) == 0xd5000000u) {
+            uint32_t sysop = insn & ~31u;
+            if (sysop == 0xd53bd040u) { // MRS Xt, TPIDR_EL0 -> CPU/cluster 0
+                if (raw_rd != 31) {
+                    int slot = vreg_slot(raw_rd);
+                    if (slot >= 0) emit(c, str_x28(31, (unsigned)slot * 8));
+                    else emit(c, mov_reg64(raw_rd, 31));
+                }
+                return;
             }
-            return;
+            if (sysop == 0xd51bd040u) return; // MSR TPIDR_EL0, Xt -> NOP
+            if (sysop == 0xd53bd060u) { // MRS Xt, TPIDRRO_EL0 -> FN_TLS
+                if (raw_rd != 31) {
+                    int slot = vreg_slot(raw_rd);
+                    if (slot >= 0) {
+                        emit(c, ldr_x28(26, FN_TLS));
+                        emit(c, str_x28(26, (unsigned)slot * 8));
+                    } else {
+                        emit(c, ldr_x28(raw_rd, FN_TLS));
+                    }
+                }
+                return;
+            }
         }
     }
     AArch64Decoded d;

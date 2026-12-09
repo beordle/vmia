@@ -5,13 +5,16 @@
 #include "abi/guest_abi.h"
 #include "core/linux_errno.h"
 #include "core/instance/process_table.h"
+#include "core/task/observe.h"
 #include "core/task/remote.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
+#include "core/task/sys_task.h"
 #include "core/task/task.h"
 
 #include <stdatomic.h>
+#include <stddef.h>
 #include <string.h>
 
 enum {
@@ -22,11 +25,17 @@ enum {
     LINUX_PTRACE_DETACH = 17, LINUX_PTRACE_SETOPTIONS = 0x4200, LINUX_PTRACE_GETEVENTMSG = 0x4201,
     LINUX_PTRACE_GETSIGINFO = 0x4202, LINUX_PTRACE_SETSIGINFO = 0x4203, LINUX_PTRACE_GETREGSET = 0x4204,
     LINUX_PTRACE_SETREGSET = 0x4205, LINUX_PTRACE_SEIZE = 0x4206, LINUX_PTRACE_GETSIGMASK = 0x420a,
-    LINUX_PTRACE_SETSIGMASK = 0x420b,
+    LINUX_PTRACE_SETSIGMASK = 0x420b, LINUX_PTRACE_SYSCALL = 24, LINUX_PTRACE_GET_SYSCALL_INFO = 0x420e,
+    LINUX_PTRACE_INTERRUPT = 0x4207, LINUX_PTRACE_LISTEN = 0x4208,
     LINUX_NT_PRSTATUS = 1, LINUX_NT_PRFPREG = 2,
+    O_TRACESYSGOOD = 1, O_TRACEEXEC = 1 << KERNEL_PTRACE_EVENT_EXEC, O_TRACEVFORKDONE = 1 << KERNEL_PTRACE_EVENT_VFORK_DONE,
+    O_TRACEEXIT = 1 << KERNEL_PTRACE_EVENT_EXIT, O_TRACESECCOMP = 1 << KERNEL_PTRACE_EVENT_SECCOMP,
+    // PTRACE_GET_SYSCALL_INFO's op, and the message of a system call stop (PTRACE_EVENTMSG_SYSCALL_*).
+    INFO_NONE = 0, INFO_ENTRY = 1, INFO_EXIT = 2, INFO_SECCOMP = 3,
+    LINUX_CLONE_UNTRACED = 0x00800000,
     // PTRACE_O_TRACESYSGOOD through PTRACE_O_TRACESECCOMP, PTRACE_O_EXITKILL, PTRACE_O_SUSPEND_SECCOMP.
-    SUPPORTED_OPTIONS = 0x7f | (1 << 20) | (1 << 21),
-    LINUX_SIGKILL = 9, LINUX_SIGSTOP = 19, MAX_SIGNAL = 64,
+    SUPPORTED_OPTIONS = 0xff | (1 << 20) | (1 << 21),
+    LINUX_SIGTRAP = 5, LINUX_SIGKILL = 9, LINUX_SIGCHLD = 17, LINUX_SIGSTOP = 19, MAX_SIGNAL = 64,
 };
 
 // What a tracer asks of its stopped tracee, which the tracee does itself (KernelRemoteRequest.op,
@@ -36,7 +45,23 @@ enum {
     ASK_SET_REGS, // register set `address` from the input
     ASK_GET_MASK, // its blocked signals
     ASK_SET_MASK,
+    ASK_SYSCALL_INFO, // PTRACE_GET_SYSCALL_INFO's struct out
 };
+
+// Linux's struct ptrace_syscall_info, and how much of it each op fills.
+typedef struct {
+    uint8_t op;
+    uint8_t pad[3];
+    uint32_t arch;
+    uint64_t instruction_pointer, stack_pointer;
+    union {
+        struct { uint64_t nr, args[6]; } entry;
+        struct { int64_t rval; uint8_t is_error; } exit;
+        struct { uint64_t nr, args[6]; uint32_t ret_data; } seccomp;
+    };
+} LinuxSyscallInfo;
+enum { INFO_NONE_BYTES = 24, INFO_ENTRY_BYTES = 24 + 7 * 8, INFO_EXIT_BYTES = 24 + 8 + 1, INFO_SECCOMP_BYTES = 24 + 7 * 8 + 4 };
+_Static_assert(offsetof(LinuxSyscallInfo, entry) == INFO_NONE_BYTES, "struct ptrace_syscall_info");
 // The largest register set of a guest ABI (AArch64's FP/SIMD: 528 bytes).
 enum { REGS_CAPACITY = 576 };
 
@@ -85,13 +110,13 @@ typedef struct {
     int64_t syscall;
 } Stop;
 
-// The worker's FS and GS bases of the thread (GUEST_THREAD_BASES): read with `set` 0, else set.
+// The worker's FS and GS bases of the thread (HostTask.thread_bases): read with `set` 0, else set.
+// A worker without them has none: they read as 0, and setting them fails.
 static int thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
-    const GuestHost *host = task->process->guest_host;
-    if (!host || !host->operation) return set ? -LINUX_EIO : 0;
-    const uint64_t args[6] = {(uint64_t)set, (uint64_t)(uintptr_t)bases};
-    int64_t result = host->operation(task, GUEST_THREAD_BASES, args);
-    return result == -LINUX_ENOSYS && !set ? 0 : (int)result;
+    const Host *host = task->process->host;
+    if (!host || !host->task || !host->task->thread_bases) return set ? -LINUX_EIO : 0;
+    host->task->thread_bases(task, set, bases);
+    return 0;
 }
 
 static int get_regs(Stop *stop, uint64_t set, unsigned char *out, uint64_t *size) {
@@ -143,6 +168,39 @@ static int64_t answer(Stop *stop, const KernelRemoteRequest *request, unsigned c
         memcpy(data, &mask, sizeof(mask));
         *size = sizeof(mask);
         return 0;
+    case ASK_SYSCALL_INFO: {
+        // As Linux's ptrace_get_syscall_info: the op from the stop's siginfo, which a system call
+        // stop has only with PTRACE_O_TRACESYSGOOD.
+        const GuestAbi *abi = task->process->abi;
+        KernelProcessTable *table;
+        const KernelPtraceRecord *trace = trace_of(task, &table);
+        int sysgood = trace && trace->siginfo.ssi_code == (LINUX_SIGTRAP | 0x80);
+        int seccomp = trace && trace->siginfo.ssi_code == (LINUX_SIGTRAP | (KERNEL_PTRACE_EVENT_SECCOMP << 8));
+        int point = task->trace_stop.point;
+        LinuxSyscallInfo info = {.op = INFO_NONE, .arch = abi->audit_arch,
+                                 .instruction_pointer = abi->program_counter(stop->regs),
+                                 .stack_pointer = abi->stack_pointer(stop->regs)};
+        *size = INFO_NONE_BYTES;
+        if (sysgood && point == KERNEL_TRACE_ENTRY) {
+            info.op = INFO_ENTRY;
+            info.entry.nr = (uint64_t)stop->syscall;
+            memcpy(info.entry.args, task->trace_stop.args, sizeof(info.entry.args));
+            *size = INFO_ENTRY_BYTES;
+        } else if (sysgood && point == KERNEL_TRACE_EXIT) {
+            info.op = INFO_EXIT;
+            info.exit.rval = abi->syscall_value(stop->regs);
+            info.exit.is_error = info.exit.rval < 0 && info.exit.rval >= -4095; // IS_ERR_VALUE
+            *size = INFO_EXIT_BYTES;
+        } else if (seccomp && point == KERNEL_TRACE_SECCOMP) {
+            info.op = INFO_SECCOMP;
+            info.seccomp.nr = (uint64_t)stop->syscall;
+            memcpy(info.seccomp.args, task->trace_stop.args, sizeof(info.seccomp.args));
+            info.seccomp.ret_data = (uint32_t)trace->message;
+            *size = INFO_SECCOMP_BYTES;
+        }
+        memcpy(data, &info, sizeof(info));
+        return 0;
+    }
     case ASK_SET_MASK:
         memcpy(&mask, data, sizeof(mask));
         // As Linux: SIGKILL and SIGSTOP cannot be blocked.
@@ -205,6 +263,8 @@ int kernel_ptrace_stop_signal(KernelTask *task, int64_t syscall, const LinuxSign
     uint32_t seen; // hold_stopped reads `wake` again before each look
     if (!kernel_ptable_ptrace_stop(table, task->tid, (signal << 8) | 0x7f, info, 0, &seen)) return 0;
     task->trace_stop.stopped = 1;
+    task->trace_stop.point = KERNEL_TRACE_SIGNAL;
+    task->trace_stop.where = KERNEL_TRACE_OUTSIDE;
     task->trace_stop.syscall = syscall;
     return 1;
 }
@@ -226,10 +286,18 @@ int kernel_ptrace_resume(KernelTask *task, LinuxSignalfdSiginfo *info) {
     KernelProcessTable *table;
     KernelPtraceRecord *trace = trace_of(task, &table);
     if (!trace) return 0;
-    // As Linux's ptrace_signal: the signal the restart passes on; another than the one that stopped
-    // it comes from the tracer, unless the tracer gave its siginfo (PTRACE_SETSIGINFO).
     int resume = __atomic_load_n(&trace->resume, __ATOMIC_ACQUIRE);
     if (resume <= 0 || resume > MAX_SIGNAL) return 0;
+    // An event's restart passes nothing on; a system call stop's sends the signal (Linux's
+    // ptrace_report_syscall, send_sig with priv: SI_KERNEL).
+    int point = task->trace_stop.point;
+    if (point == KERNEL_TRACE_EVENT || point == KERNEL_TRACE_SECCOMP || point == KERNEL_TRACE_GROUP) return 0;
+    if (task->trace_stop.point != KERNEL_TRACE_SIGNAL) {
+        *info = (LinuxSignalfdSiginfo){.ssi_signo = (uint32_t)resume, .ssi_code = LINUX_SI_KERNEL};
+        return resume;
+    }
+    // As Linux's ptrace_signal: the signal the restart passes on; another than the one that stopped
+    // it comes from the tracer, unless the tracer gave its siginfo (PTRACE_SETSIGINFO).
     LinuxSignalfdSiginfo left = trace->siginfo;
     if ((int)left.ssi_signo == resume) {
         *info = left;
@@ -239,6 +307,361 @@ int kernel_ptrace_resume(KernelTask *task, LinuxSignalfdSiginfo *info) {
                                        .ssi_pid = (uint32_t)(tracer > 0 ? tracer : 0)};
     }
     return resume;
+}
+
+// ---- System call stops and events ---------------------------------------------------------------
+
+// The exit and exit_group of the guest's architecture, before which PTRACE_EVENT_EXIT stops.
+static int ends_thread(const KernelTask *task, uint64_t number) {
+    if (task->process->machine == GUEST_AARCH64) return number == 93 || number == 94;
+    return number == 60 || number == 231;
+}
+
+// A stop with wait status `code` << 8 | 0x7f, and siginfo `signo` with `code` (none for 0): its
+// tracer finds it, and the thread holds once it is back in the host (kernel_signal_hold). 1 when it
+// is stopped, 0 when nobody traces it any more.
+static int stop_as(KernelTask *task, KernelProcessTable *table, int32_t code, int signo, uint64_t message, int point,
+                   int where, int64_t syscall) {
+    const LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signo, .ssi_code = signo ? code : 0};
+    uint32_t seen;
+    if (!kernel_ptable_ptrace_stop(table, task->tid, (code << 8) | 0x7f, &info, message, &seen)) return 0;
+    KernelTraceStop *stop = &task->trace_stop;
+    stop->stopped = 1;
+    stop->point = point;
+    stop->where = where;
+    stop->syscall = syscall;
+    return 1;
+}
+
+// The stop of a system call or an event, with siginfo code `code` (SIGTRAP or the stop signal, and
+// what Linux adds to it).
+static int stop_with(KernelTask *task, KernelProcessTable *table, int32_t code, uint64_t message, int point,
+                     int where, int64_t syscall) {
+    return stop_as(task, table, code, code & 0x7f, message, point, where, syscall);
+}
+
+// A system call stop's siginfo code: SIGTRAP, with 0x80 for PTRACE_O_TRACESYSGOOD.
+static int32_t syscall_code(const KernelPtraceRecord *trace) {
+    return LINUX_SIGTRAP | ((__atomic_load_n(&trace->options, __ATOMIC_RELAXED) & O_TRACESYSGOOD) ? 0x80 : 0);
+}
+
+// The signal a thread sends itself instead of an event (KERNEL_PTRACE_SIGNAL), from the kernel, as
+// Linux's sigaddset (a new tracee's SIGSTOP) and send_sig (an execve's SIGTRAP) give it: SI_USER, no
+// sender. Under the SIGNAL class's locks.
+static void post_self(KernelTask *task, int32_t event) {
+    if (!(event & 0xff)) return; // only the event's call goes on
+    const LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)(event & 0xff), .ssi_code = LINUX_SI_USER};
+    kernel_signal_queue_post(&task->pending, &info);
+    kernel_observe_exit(task, KERNEL_EXIT_SIGNAL);
+}
+
+// What the thread is still to stop with (KernelPtraceRecord.event), taken: 0 for nothing, and in
+// *call the system call it came in (-1: none). Read once without the table's lock first, as each
+// traced call does.
+static int32_t take_event(KernelTask *task, KernelProcessTable *table, KernelPtraceRecord *trace, uint64_t *message,
+                          int32_t *call) {
+    *message = 0;
+    *call = -1;
+    atomic_store_explicit(&task->trapped, 0u, memory_order_relaxed); // here it looks
+    if (!__atomic_load_n(&trace->event, __ATOMIC_ACQUIRE) && !__atomic_load_n(&trace->trap, __ATOMIC_ACQUIRE))
+        return 0;
+    return kernel_ptable_ptrace_take_event(table, task->tid, message, call);
+}
+
+int kernel_ptrace_syscall_enter(KernelTask *task, uint64_t number, const uint64_t args[6]) {
+    KernelTraceStop *stop = &task->trace_stop;
+    KernelProcessTable *table;
+    KernelPtraceRecord *trace = trace_of(task, &table);
+    if (!trace || !__atomic_load_n(&trace->tracer, __ATOMIC_ACQUIRE) || !kernel_signal_delivers(task->process) ||
+        task->trace_stop.stopped) {
+        stop->in_call = 0;
+        return 0;
+    }
+    // Its way out looks, whatever it does: its tracer's stops, or the call it is in to forget.
+    kernel_observe_exit(task, KERNEL_EXIT_STATE);
+    uint64_t message;
+    int32_t carried; // a call an event carries ends here unseen: the host looks before a program runs
+    int32_t event = take_event(task, table, trace, &message, &carried);
+    if (!event && !stop->in_call) {
+        // Its entry: the call is the tracer's to see from here to its exit stop.
+        stop->in_call = 1;
+        stop->exit_reported = 0;
+        stop->filters = KERNEL_PTRACE_FILTERS_LOOK;
+        stop->call = number;
+        memcpy(stop->args, args, sizeof(stop->args));
+        if (__atomic_load_n(&trace->syscalls, __ATOMIC_ACQUIRE)) {
+            stop->before = 1;
+            stop->before_event = 0;
+            return 1;
+        }
+    }
+    if (!event) return 0;
+    stop->before = 1;
+    stop->before_event = event;
+    stop->before_message = message;
+    return 1;
+}
+
+int kernel_ptrace_syscall_run(KernelTask *task, uint64_t number, const uint64_t args[6]) {
+    KernelTraceStop *stop = &task->trace_stop;
+    if (!stop->in_call || stop->exit_reported || !ends_thread(task, number)) return 0;
+    KernelProcessTable *table;
+    const KernelPtraceRecord *trace = trace_of(task, &table);
+    if (!trace || !__atomic_load_n(&trace->tracer, __ATOMIC_ACQUIRE) ||
+        !(__atomic_load_n(&trace->options, __ATOMIC_RELAXED) & O_TRACEEXIT))
+        return 0;
+    // As Linux's do_exit: PTRACE_EVENT_EXIT with the status it ends with, before anything ends.
+    stop->exit_reported = 1;
+    stop->filters = KERNEL_PTRACE_FILTERS_PASSED;
+    stop->before = 1;
+    stop->before_event = KERNEL_PTRACE_EVENT_EXIT;
+    stop->before_message = (args[0] & 0xff) << 8;
+    return 1;
+}
+
+int kernel_ptrace_before_call(KernelTask *task, GuestContext *regs, uint64_t number) {
+    KernelTraceStop *stop = &task->trace_stop;
+    const GuestAbi *abi = task->process->abi;
+    int32_t event = stop->before_event;
+    stop->before = 0;
+    stop->before_event = 0;
+    KernelProcessTable *table;
+    KernelPtraceRecord *trace = trace_of(task, &table);
+    if (trace && !(event & KERNEL_PTRACE_SIGNAL) && !task->exiting) {
+        abi->syscall_entry_view(regs);
+        int32_t code = event ? LINUX_SIGTRAP | (event << 8) : syscall_code(trace);
+        uint64_t message = event ? stop->before_message : INFO_ENTRY;
+        int point = !event ? KERNEL_TRACE_ENTRY
+                    : event == KERNEL_PTRACE_EVENT_SECCOMP ? KERNEL_TRACE_SECCOMP : KERNEL_TRACE_EVENT;
+        if (stop_with(task, table, code, message, point, KERNEL_TRACE_BEFORE, (int64_t)number)) return 1;
+    }
+    if (event & KERNEL_PTRACE_SIGNAL) post_self(task, event);
+    abi->syscall_rerun(regs, number);
+    return 0;
+}
+
+// The end of the system call the thread is in, from its event `event` (taken: its message and
+// the call it came in, `carried`) on: each event's stop, then the call's exit stop. An event's call
+// is the thread's from here: an execve's, whose new program may have started in another worker.
+static int after(KernelTask *task, KernelProcessTable *table, KernelPtraceRecord *trace, int32_t event,
+                 uint64_t message, int32_t carried) {
+    KernelTraceStop *stop = &task->trace_stop;
+    for (;; event = take_event(task, table, trace, &message, &carried)) {
+        if (carried >= 0) {
+            stop->in_call = 1;
+            stop->exit_reported = 0;
+            stop->call = (uint64_t)carried;
+        }
+        int64_t call = stop->in_call ? (int64_t)stop->call : -1;
+        if (event & KERNEL_PTRACE_SIGNAL) {
+            post_self(task, event);
+            continue;
+        }
+        if (event && stop_with(task, table, LINUX_SIGTRAP | (event << 8), message, KERNEL_TRACE_EVENT,
+                               KERNEL_TRACE_AFTER, call))
+            return 1;
+        break;
+    }
+    int64_t call = stop->in_call ? (int64_t)stop->call : -1;
+    int exit_stop = stop->in_call && __atomic_load_n(&trace->syscalls, __ATOMIC_ACQUIRE);
+    stop->in_call = 0;
+    return exit_stop && stop_with(task, table, syscall_code(trace), INFO_EXIT, KERNEL_TRACE_EXIT, KERNEL_TRACE_AFTER,
+                                  call);
+}
+
+int kernel_ptrace_after_call(KernelTask *task, GuestContext *regs) {
+    (void)regs;
+    KernelTraceStop *stop = &task->trace_stop;
+    KernelProcessTable *table;
+    KernelPtraceRecord *trace = trace_of(task, &table);
+    int64_t call = stop->in_call ? (int64_t)stop->call : -1;
+    if (!trace || !__atomic_load_n(&trace->tracer, __ATOMIC_ACQUIRE) || task->exiting) {
+        stop->in_call = 0;
+        return 0;
+    }
+    // A stop made for it while it ran something else (its vfork child), which it takes up now.
+    if (__atomic_load_n(&trace->stopped, __ATOMIC_ACQUIRE)) {
+        stop->stopped = 1;
+        stop->point = KERNEL_TRACE_EVENT;
+        stop->where = KERNEL_TRACE_AFTER;
+        stop->syscall = call;
+        return 1;
+    }
+    uint64_t message;
+    int32_t carried;
+    int32_t event = take_event(task, table, trace, &message, &carried);
+    return after(task, table, trace, event, message, carried);
+}
+
+int kernel_ptrace_outside(KernelTask *task, GuestContext *regs) {
+    (void)regs;
+    KernelProcessTable *table;
+    KernelPtraceRecord *trace = trace_of(task, &table);
+    if (!trace) return 0;
+    uint64_t message;
+    int32_t carried;
+    int32_t event = take_event(task, table, trace, &message, &carried);
+    if (event) {
+        task->trace_stop.number = (uint64_t)-1;
+        task->trace_stop.interrupted = 0;
+        task->trace_stop.restart = GUEST_RESTART_NEVER;
+    }
+    // A new program, in the execve that started it in this worker: it returns from the call now.
+    if (carried >= 0) return after(task, table, trace, event, message, carried);
+    if (event & KERNEL_PTRACE_SIGNAL) post_self(task, event);
+    if (!event || (event & KERNEL_PTRACE_SIGNAL)) return 0;
+    return stop_with(task, table, LINUX_SIGTRAP | (event << 8), message, KERNEL_TRACE_EVENT, KERNEL_TRACE_OUTSIDE, -1);
+}
+
+int kernel_ptrace_go_on(KernelTask *task, GuestContext *regs) {
+    KernelTraceStop *stop = &task->trace_stop;
+    if (stop->where == KERNEL_TRACE_BEFORE) {
+        // An entry's or a seccomp stop's call the tracer may skip (orig_rax -1); an event's runs.
+        int skippable = stop->point == KERNEL_TRACE_ENTRY || stop->point == KERNEL_TRACE_SECCOMP;
+        if (!skippable || stop->syscall != -1) {
+            task->process->abi->syscall_rerun(regs, (uint64_t)stop->syscall); // the call as the tracer left it
+            stop->call = (uint64_t)stop->syscall;
+            if (stop->point == KERNEL_TRACE_SECCOMP) stop->filters = KERNEL_PTRACE_FILTERS_AGAIN;
+            return KERNEL_TRACE_RERUN;
+        }
+        // Skipped (orig_rax -1): it returns what the tracer left in its result register, through
+        // its exit stop.
+        stop->number = (uint64_t)-1;
+        stop->interrupted = 0;
+        stop->restart = GUEST_RESTART_NEVER;
+        stop->call = (uint64_t)-1;
+        return kernel_ptrace_after_call(task, regs) ? KERNEL_TRACE_HELD : KERNEL_TRACE_DELIVER;
+    }
+    if (stop->where == KERNEL_TRACE_AFTER && stop->point == KERNEL_TRACE_EVENT && kernel_ptrace_after_call(task, regs))
+        return KERNEL_TRACE_HELD;
+    if (stop->point == KERNEL_TRACE_GROUP) {
+        KernelProcessTable *table;
+        const KernelPtraceRecord *trace = trace_of(task, &table);
+        // Listening, it stays where it parks; else it runs through the job-control stop.
+        if (trace && __atomic_load_n(&trace->listening, __ATOMIC_ACQUIRE)) return KERNEL_TRACE_LISTEN;
+        stop->group_left = 1;
+    }
+    return KERNEL_TRACE_DELIVER;
+}
+
+int kernel_ptrace_group_stop(KernelTask *task, GuestContext *regs, int signal) {
+    (void)regs;
+    KernelTraceStop *stop = &task->trace_stop;
+    if (!signal) stop->group_reported = stop->group_left = 0; // the job-control stop is over
+    KernelProcessTable *table;
+    KernelPtraceRecord *trace = trace_of(task, &table);
+    if (!trace || !__atomic_load_n(&trace->tracer, __ATOMIC_ACQUIRE) || task->exiting) return 0;
+    int seized = __atomic_load_n(&trace->seized, __ATOMIC_RELAXED);
+    // As Linux's do_jobctl_trap: a seized thread's trap shows the stop signal while the stop lasts,
+    // else SIGTRAP; another's stop is the group-stop, with the stop signal and no siginfo.
+    int shown = signal ? signal : LINUX_SIGTRAP;
+    int32_t trap = seized ? shown | (KERNEL_PTRACE_EVENT_STOP << 8) : shown;
+    stop->number = (uint64_t)-1;
+    stop->interrupted = 0;
+    stop->restart = GUEST_RESTART_NEVER;
+    uint64_t message;
+    int32_t carried; // none: a new program takes its execve's event before it can stop so
+    int32_t event = take_event(task, table, trace, &message, &carried);
+    if (event & KERNEL_PTRACE_SIGNAL) post_self(task, event); // taken as it runs on
+    else if (event == KERNEL_PTRACE_EVENT_STOP) {
+        if (signal) stop->group_reported = 1;
+        return stop_as(task, table, trap, seized ? shown : 0, 0, KERNEL_TRACE_GROUP, KERNEL_TRACE_OUTSIDE, -1);
+    } else if (event) {
+        return stop_with(task, table, LINUX_SIGTRAP | (event << 8), message, KERNEL_TRACE_GROUP, KERNEL_TRACE_OUTSIDE,
+                         -1);
+    }
+    if (signal && !stop->group_reported && !stop->group_left) {
+        stop->group_reported = 1;
+        return stop_as(task, table, trap, seized ? shown : 0, 0, KERNEL_TRACE_GROUP, KERNEL_TRACE_OUTSIDE, -1);
+    }
+    // Listening as the stop ended: it stops again, to tell its tracer (Linux's TRAP_NOTIFY).
+    if (!signal && __atomic_load_n(&trace->listening, __ATOMIC_ACQUIRE))
+        return stop_as(task, table, trap, shown, 0, KERNEL_TRACE_GROUP, KERNEL_TRACE_OUTSIDE, -1);
+    return 0;
+}
+
+int kernel_ptrace_clone_event(uint64_t flags) {
+    if (flags & LINUX_CLONE_UNTRACED) return 0;
+    if (flags & KERNEL_CLONE_VFORK) return KERNEL_PTRACE_EVENT_VFORK;
+    return (flags & KERNEL_CSIGNAL) != LINUX_SIGCHLD ? KERNEL_PTRACE_EVENT_CLONE : KERNEL_PTRACE_EVENT_FORK;
+}
+
+int kernel_ptrace_inherit(KernelTask *task, int32_t child, int event) {
+    KernelProcessTable *table;
+    if (!event || !trace_of(task, &table)) return 0;
+    // As Linux's ptrace_init_task: a seized tracee's child starts in PTRACE_EVENT_STOP, another's with
+    // SIGSTOP pending.
+    return kernel_ptable_ptrace_inherit(table, task->tid, child, event, KERNEL_PTRACE_SIGNAL | LINUX_SIGSTOP,
+                                        KERNEL_PTRACE_EVENT_STOP);
+}
+
+void kernel_ptrace_cloned(KernelTask *task, int32_t parent, int32_t child, int event, int now) {
+    KernelProcessTable *table = task->process ? kernel_process_table(task->process) : NULL;
+    if (table && kernel_ptable_ptrace_event(table, parent, event, 0, child, -1, now) && !now)
+        kernel_observe_exit(task, KERNEL_EXIT_STATE);
+}
+
+void kernel_ptrace_forked(KernelTask *task) {
+    task->trace_stop = (KernelTraceStop){0};
+    atomic_store_explicit(&task->trapped, 0, memory_order_relaxed);
+}
+
+KernelPtraceFilters kernel_ptrace_filters(KernelTask *task) {
+    KernelPtraceFilters filters = (KernelPtraceFilters)task->trace_stop.filters;
+    task->trace_stop.filters = KERNEL_PTRACE_FILTERS_LOOK;
+    return filters;
+}
+
+void kernel_ptrace_seccomp(KernelTask *task, uint32_t data) {
+    KernelTraceStop *stop = &task->trace_stop;
+    KernelProcessTable *table;
+    const KernelPtraceRecord *trace = trace_of(task, &table);
+    // The stop is made on the call's way out (kernel_ptrace_before_call), which its entry asked for
+    // (kernel_ptrace_syscall_enter): a call that did not enter as traced has no tracer to stop for.
+    if (trace && __atomic_load_n(&trace->tracer, __ATOMIC_ACQUIRE) && stop->in_call &&
+        (__atomic_load_n(&trace->options, __ATOMIC_RELAXED) & O_TRACESECCOMP)) {
+        stop->before = 1;
+        stop->before_event = KERNEL_PTRACE_EVENT_SECCOMP;
+        stop->before_message = data;
+    }
+}
+
+void kernel_ptrace_take_over(KernelTask *to, KernelTask *from) {
+    to->trace_stop.in_call = from->trace_stop.in_call;
+    to->trace_stop.exit_reported = from->trace_stop.exit_reported;
+    to->trace_stop.call = from->trace_stop.call;
+    memcpy(to->trace_stop.args, from->trace_stop.args, sizeof(to->trace_stop.args));
+    from->trace_stop.in_call = 0;
+}
+
+void kernel_ptrace_program_started(KernelTask *task) {
+    KernelProcessTable *table;
+    const KernelPtraceRecord *trace = trace_of(task, &table);
+    if (trace && __atomic_load_n(&trace->event, __ATOMIC_ACQUIRE))
+        atomic_store_explicit(&task->trapped, 1u, memory_order_release);
+}
+
+void kernel_ptrace_exec(KernelTask *task, int32_t former) {
+    KernelProcessTable *table;
+    KernelPtraceRecord *trace = trace_of(task, &table);
+    if (!trace || !__atomic_load_n(&trace->tracer, __ATOMIC_ACQUIRE)) return;
+    uint32_t options = __atomic_load_n(&trace->options, __ATOMIC_RELAXED);
+    int32_t event = KERNEL_PTRACE_SIGNAL; // only the call goes on
+    if (options & O_TRACEEXEC) event = KERNEL_PTRACE_EVENT_EXEC;
+    else if (!__atomic_load_n(&trace->seized, __ATOMIC_RELAXED)) event = KERNEL_PTRACE_SIGNAL | LINUX_SIGTRAP;
+    KernelTraceStop *stop = &task->trace_stop;
+    int32_t call = stop->in_call ? (int32_t)stop->call : -1;
+    kernel_ptable_ptrace_event(table, task->tid, event, 0, event == KERNEL_PTRACE_EVENT_EXEC ? former : 0, call, 0);
+    stop->in_call = 0; // the event's from here
+    kernel_observe_exit(task, KERNEL_EXIT_STATE);
+}
+
+void kernel_ptrace_vfork_done(KernelTask *task, int32_t child) {
+    KernelProcessTable *table;
+    KernelPtraceRecord *trace = trace_of(task, &table);
+    if (!trace || !(__atomic_load_n(&trace->options, __ATOMIC_RELAXED) & O_TRACEVFORKDONE)) return;
+    kernel_ptable_ptrace_event(table, task->tid, KERNEL_PTRACE_EVENT_VFORK_DONE, 0, child, -1, 0);
+    kernel_observe_exit(task, KERNEL_EXIT_STATE);
 }
 
 // ---- The tracer ---------------------------------------------------------------------------------
@@ -260,13 +683,30 @@ int kernel_ptrace_may_access(KernelTask *task, int32_t target, int creds) {
     return kernel_ptrace_may_attach(kernel_task_cred(task), &cred, (int)process.dumpable, creds);
 }
 
+// Thread `target` of the caller is to stop where it next can (its record's trap): PTRACE_INTERRUPT,
+// or with `attach` an attach to a thread in a job-control stop, which Linux's ptrace_attach makes
+// stop for its new tracer (JOBCTL_TRAP_STOP). Its process's relay makes it look
+// (kernel_signal_trap): a wait it is in ends, a parked thread looks again. 0, or a negative errno.
+static int64_t trap(KernelTask *task, KernelProcessTable *table, int32_t target, int attach) {
+    int32_t tgid = 0;
+    int result = kernel_ptable_ptrace_interrupt(table, task->tid, target, attach, &tgid);
+    if (result <= 0) return result;
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_TRAP, .target = tgid,
+                                   .address = (uint64_t)target};
+    int64_t told = kernel_remote_call(task, &request, NULL, NULL, 0);
+    // A signal before the relay took it: the call starts again (the trap is set already).
+    return told == -LINUX_EINTR ? -LINUX_ERESTARTNOINTR : 0;
+}
+
 static int64_t attach(KernelTask *task, KernelProcessTable *table, int64_t pid, int how, uint64_t options) {
     int32_t target = target_of(task, table, pid);
     if (target < 0) return target;
     if (how == KERNEL_PTRACE_SEIZE && (options & ~(uint64_t)SUPPORTED_OPTIONS)) return -LINUX_EINVAL;
     int error = kernel_ptrace_may_access(task, target, KERNEL_PTRACE_REALCREDS);
-    if (error) return error;
-    return kernel_ptable_ptrace_attach(table, task->tid, target, how, (uint32_t)options, kernel_task_cred(task));
+    if (!error) error = kernel_ptable_ptrace_attach(table, task->tid, target, how, (uint32_t)options,
+                                                    kernel_task_cred(task));
+    if (!error) trap(task, table, target, 1);
+    return error;
 }
 
 // What a stopped tracee answered: the bytes that came back.
@@ -376,6 +816,16 @@ static int64_t inspect(KernelTask *task, KernelProcessTable *table, int32_t targ
         if (error) return error;
         return guest_copy_out(memory, data + sizeof(uint64_t), &written, sizeof(written)) ? -LINUX_EFAULT : 0;
     }
+    case LINUX_PTRACE_GET_SYSCALL_INFO: {
+        // `address` is the size of the caller's buffer: what fits of the struct goes in; the size
+        // the whole would have is returned.
+        Answer info;
+        error = ask(task, target, ASK_SYSCALL_INFO, 0, NULL, 0, &info);
+        if (error) return error;
+        uint64_t size = address < info.size ? address : info.size;
+        if (guest_copy_out(memory, data, info.data, (size_t)size)) return -LINUX_EFAULT;
+        return (int64_t)info.size;
+    }
     case LINUX_PTRACE_GETSIGMASK: case LINUX_PTRACE_SETSIGMASK: {
         if (address != sizeof(uint64_t)) return -LINUX_EINVAL; // sizeof(sigset_t)
         if (request_number == LINUX_PTRACE_SETSIGMASK) {
@@ -419,9 +869,16 @@ int64_t kernel_sys_ptrace(KernelTask *task, const uint64_t args[6]) {
         kernel_ptable_queue_signal(table, thread.tgid, 0, &kill);
         return 0;
     }
-    case LINUX_PTRACE_CONT: case LINUX_PTRACE_DETACH:
+    case LINUX_PTRACE_CONT: case LINUX_PTRACE_DETACH: case LINUX_PTRACE_SYSCALL: case LINUX_PTRACE_LISTEN: {
         if (data > MAX_SIGNAL) return -LINUX_EIO;
-        return kernel_ptable_ptrace_resume(table, task->tid, target, request == LINUX_PTRACE_DETACH, (int)data);
+        int how = request == LINUX_PTRACE_DETACH    ? KERNEL_PTRACE_DETACH
+                  : request == LINUX_PTRACE_SYSCALL ? KERNEL_PTRACE_SYSCALLS
+                  : request == LINUX_PTRACE_LISTEN  ? KERNEL_PTRACE_LISTEN
+                                                    : KERNEL_PTRACE_CONT;
+        return kernel_ptable_ptrace_resume(table, task->tid, target, how, (int)data);
+    }
+    case LINUX_PTRACE_INTERRUPT:
+        return trap(task, table, target, 0);
     case LINUX_PTRACE_SETOPTIONS: case LINUX_PTRACE_GETEVENTMSG: case LINUX_PTRACE_GETSIGINFO:
     case LINUX_PTRACE_SETSIGINFO: {
         if (request == LINUX_PTRACE_SETOPTIONS && (data & ~(uint64_t)SUPPORTED_OPTIONS)) return -LINUX_EINVAL;
@@ -450,7 +907,7 @@ int64_t kernel_sys_ptrace(KernelTask *task, const uint64_t args[6]) {
     case LINUX_PTRACE_POKETEXT: case LINUX_PTRACE_POKEDATA: case LINUX_PTRACE_POKEUSER:
     case LINUX_PTRACE_GETREGS: case LINUX_PTRACE_SETREGS: case LINUX_PTRACE_GETFPREGS:
     case LINUX_PTRACE_SETFPREGS: case LINUX_PTRACE_GETREGSET: case LINUX_PTRACE_SETREGSET:
-    case LINUX_PTRACE_GETSIGMASK: case LINUX_PTRACE_SETSIGMASK:
+    case LINUX_PTRACE_GETSIGMASK: case LINUX_PTRACE_SETSIGMASK: case LINUX_PTRACE_GET_SYSCALL_INFO:
     {
         // A signal before the tracee took the request: the call starts again after it (Linux's are
         // not interrupted, but neither do they wait for another process).

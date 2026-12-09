@@ -375,11 +375,13 @@ static const char *const one_sandbox[] = {"none", NULL};
 static const char *const two_sandboxes[] = {"appcontainer", "none", NULL};
 // A host with nothing a host may lack, and one with all of it.
 static const RunHost bare_host = {.platform = "linux/amd64", .sandboxes = one_sandbox};
+static const RunHost snapshot_host = {.platform = "linux/amd64", .sandboxes = one_sandbox, .snapshot = true};
 // A host with images by name (the WebAssembly host's, which its embedder hands it).
-static const RunHost image_host = {.platform = "linux/amd64", .sandboxes = one_sandbox, .images = true};
+static const RunHost image_host = {.platform = "linux/amd64", .sandboxes = one_sandbox, .images = true, .snapshot = true};
 static const RunHost full_host = {
-    .platform = "linux/amd64", .sandboxes = two_sandboxes, .empty_root = true,
-    .cache_policy = true, .publish = true, .detach = true, .gui = true, .audio = true, .serial = true,
+    .platform = "linux/amd64", .sandboxes = two_sandboxes, .empty_root = true, .pack_root = true,
+    .cache_policy = true, .publish = true, .names = true, .detach = true, .gui = true, .audio = true, .serial = true,
+    .snapshot = true,
 };
 
 // What run_spec_check says of the command line `line` on `host`: "" when the host can start it.
@@ -391,6 +393,13 @@ static const char *checked(Line line, const RunHost *host) {
     CHECK_EQ(result, message[0] ? -1 : 0);
     done(&line);
     return message;
+}
+
+// The command line `line` with its --root a file: the command line finds that out before it
+// checks (cli/main.c), which a test does not look for on the disk.
+static Line as_pack(Line line) {
+    if (line.command.spec.root_kind == RUN_ROOT_DIRECTORY) line.command.spec.root_kind = RUN_ROOT_PACK;
+    return line;
 }
 
 #define CHECK_HOST(line, host, part)                                                              \
@@ -407,9 +416,13 @@ static void test_host(void) {
     CHECK_HOST(parse("run", "--root", "/srv", "/bin/true", NULL), &bare_host, "");
     CHECK_HOST(parse("run", "--sandbox", "none", "--platform", "linux/amd64", "--root", "/srv", "/bin/true", NULL),
                &bare_host, "");
-    CHECK_HOST(parse("restore", "--root", "/srv", "app.snap", NULL), &bare_host, "");
+    CHECK_HOST(parse("restore", "--root", "/srv", "app.snap", NULL), &snapshot_host, "");
+    CHECK_HOST(parse("restore", "--root", "/srv", "app.snap", NULL), &bare_host,
+               "vmia restore: is not available on this host yet");
     // What a host may lack is refused by the setting's name, the same on every host.
     CHECK_HOST(parse("run", "-d", "--root", "/srv", "/bin/true", NULL), &bare_host, "-d: is not available on this host yet");
+    CHECK_HOST(parse("run", "--name", "app", "--root", "/srv", "/bin/true", NULL), &bare_host, "--name: is not available");
+    CHECK_HOST(parse("run", "--name", "app", "--root", "/srv", "/bin/true", NULL), &full_host, "");
     CHECK_HOST(parse("run", "-p", "80:80", "--root", "/srv", "/bin/true", NULL), &bare_host, "-p: is not available");
     CHECK_HOST(parse("run", "--gui", "--root", "/srv", "/bin/true", NULL), &bare_host, "--gui: is not available");
     CHECK_HOST(parse("run", "--audio", "--root", "/srv", "/bin/true", NULL), &bare_host, "--audio: is not available");
@@ -435,7 +448,20 @@ static void test_host(void) {
     CHECK_HOST(parse("run", "alpine", NULL), &image_host, "name the program");
     CHECK_HOST(parse("restore", "app.snap", NULL), &image_host, "a restore needs the root");
     CHECK_HOST(parse("restore", "app.snap", NULL), &full_host, "");
-    CHECK_HOST(parse("restore", "app.snap", NULL), &bare_host, "a restore needs the root");
+    CHECK_HOST(parse("restore", "app.snap", NULL), &snapshot_host, "a restore needs the root");
+    // A rootfs pack where the host has it: changes in memory, :ro alone, or --upper over it, :ro or
+    // not; nothing that only a directory has.
+    CHECK_HOST(as_pack(parse("run", "--root", "/srv.pack", "/bin/true", NULL)), &full_host, "");
+    CHECK_HOST(as_pack(parse("run", "--root", "/srv.pack:ro", "--upper", "/up", "/bin/true", NULL)), &full_host, "");
+    CHECK_HOST(as_pack(parse("restore", "--root", "/srv.pack", "app.snap", NULL)), &full_host, "");
+    CHECK_HOST(as_pack(parse("run", "--root", "/srv.pack", "/bin/true", NULL)), &bare_host,
+               "--root with a rootfs pack: is not available");
+    CHECK_HOST(as_pack(parse("run", "--root", "/srv.pack:immutable", "/bin/true", NULL)), &full_host,
+               "a rootfs pack never changes");
+    CHECK_HOST(as_pack(parse("run", "--root", "/srv.pack:cache=none", "/bin/true", NULL)), &full_host,
+               "cache= is for a directory");
+    // --upper over a directory, read-only or not, on every host.
+    CHECK_HOST(parse("run", "--root", "/srv:ro", "--upper", "/up", "/bin/true", NULL), &bare_host, "");
     // A program: a snapshot has its own, an empty root has none.
     CHECK_HOST(parse("run", "scratch", NULL), &full_host, "name the program");
 

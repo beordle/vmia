@@ -139,22 +139,10 @@ static int64_t parked_futex(uint32_t *word, int op, uint32_t value, const int64_
     return result;
 }
 
-// The host's own lock of a KERNEL_LOCKS_HOST process (KernelLocks.host), which its threads hold
-// around every system call: a parked one lets go of it while it waits (kernel_block_call_begin).
-static pthread_mutex_t engine = PTHREAD_MUTEX_INITIALIZER;
-static int engine_held;
-
-static void engine_unlock(void *context) { pthread_mutex_unlock(context); }
-static void engine_lock(void *context) { pthread_mutex_lock(context); }
-static const KernelBlockHooks engine_hooks = {.unlock_before_sleep = engine_unlock, .lock_after_sleep = engine_lock,
-                                              .ctx = &engine};
-
 static void *parked_waiter(void *arg) {
     uint32_t *word = arg;
     kernel_current = &parked_task;
-    if (engine_held) pthread_mutex_lock(&engine);
     int64_t result = parked_futex(word, KERNEL_FUTEX_WAIT, 0, NULL);
-    if (engine_held) pthread_mutex_unlock(&engine);
     kernel_current = NULL;
     return (void *)(intptr_t)result;
 }
@@ -200,22 +188,6 @@ static void check_parked(void) {
     CHECK(!kernel_futex_has_waiter_in_range(&table, (uintptr_t)&guest, sizeof(guest)));
     LinuxSignalfdSiginfo taken;
     kernel_signal_queue_take(&parked_task.pending, UINT64_MAX, &taken);
-
-    // Where the host holds a lock of its own around the call, the parked one waits without it.
-    parked_process.locks.host = &engine_hooks;
-    engine_held = 1;
-    words[4] = 0;
-    thread = parked_in(&words[4]);
-    struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_sec += 5;
-    int locked = pthread_mutex_timedlock(&engine, &until);
-    CHECK_EQ(locked, 0);
-    CHECK_EQ(futex(&words[4], KERNEL_FUTEX_WAKE, 1, NULL), 1);
-    if (!locked) pthread_mutex_unlock(&engine);
-    CHECK_EQ(joined(thread), 0);
-    engine_held = 0;
-    parked_process.locks.host = NULL;
 
     // A timed one times out when it should.
     kernel_current = &parked_task;

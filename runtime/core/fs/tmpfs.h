@@ -37,12 +37,21 @@ struct SnapshotWriter;
 struct SnapshotReader;
 struct GuestMemory;
 
+#include "core/instance/instance_limits.h"
+
+#ifndef HOST_TMPFS_NODES
+#define HOST_TMPFS_NODES 16384
+#endif
+#ifndef HOST_TMPFS_ENTRIES
+#define HOST_TMPFS_ENTRIES 16384
+#endif
+
 enum {
     // Nodes and names of every tmpfs of one instance together: ENOSPC beyond, as Linux's
     // nr_inodes. The default /dev/shm, /tmp on Windows and the Windows rootfs overlay's upper layer
     // share them.
-    KERNEL_TMPFS_NODES = 16384,
-    KERNEL_TMPFS_ENTRIES = 16384,
+    KERNEL_TMPFS_NODES = HOST_TMPFS_NODES,
+    KERNEL_TMPFS_ENTRIES = HOST_TMPFS_ENTRIES,
     // tmpfs mounts of one store, each by its name (kernel_tmpfs_attach).
     KERNEL_TMPFS_MOUNTS = 8,
     KERNEL_TMPFS_MOUNT_NAME = 32,
@@ -170,6 +179,10 @@ int kernel_tmpfs_init(KernelTmpFs *fs);
 // instance whose processes share no memory, or none) it is kernel_tmpfs_init. 0 or a negative
 // Linux errno.
 int kernel_tmpfs_attach(KernelTmpFs *fs, struct Instance *instance, const char *name);
+// As kernel_tmpfs_attach, but a tmpfs made now has the owner, permissions and times of `root` for its
+// root directory, as an overlay's upper layer made for a lower one shows the lower's root
+// (core/fs/mount_plan.h). One that exists keeps its own.
+int kernel_tmpfs_attach_as(KernelTmpFs *fs, struct Instance *instance, const char *name, const KernelStat *root);
 // Lets go of `fs` (kernel_tmpfs_init's or kernel_tmpfs_attach's): what this process holds of it,
 // and its store when the store is the process's own; an instance's store keeps its files for the
 // other processes. The directory entry cache forgets its names. 0, or -LINUX_EBUSY while a file of

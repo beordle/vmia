@@ -52,7 +52,7 @@ int windows_instance_open(WindowsInstance *instance, void *section, const char *
     kernel_futex_share(member->futex, shared->futexes);
     kernel_futex_table_words(member->futex_words, member->futex, block, 1);
     member->process->futex_words = member->futex_words;
-    if (kernel_egress_attach(&instance->egress, shared->dns_map)) return -LINUX_EINVAL;
+    if (kernel_egress_attach(&instance->egress, shared->dns_map, shared->dns_cache)) return -LINUX_EINVAL;
     shared->egress = kernel_egress_of(&instance->egress);
     shared->import_handle = windows_broker_import;
     shared->hold_handle = windows_broker_hold;
@@ -64,11 +64,10 @@ int windows_instance_open(WindowsInstance *instance, void *section, const char *
     shared->dial = windows_broker_dial;
     shared->reap_sockets = windows_broker_reap_sockets;
     shared->open_handle = open_handle;
-    // /proc/net/tcp and udp list the instance's loopback names; the tmpfs mounts become the
-    // instance's, which all its processes share.
-    member->mounts->vfs.proc.instance = shared;
+    // The mount table joins the instance: its tmpfs mounts are the instance's, which all its
+    // processes share, and /proc shows the instance (its loopback names in /proc/net/tcp and udp).
     error = windows_mounts_join(member->mounts, shared);
-    if (!error) error = windows_serial_devices(&member->mounts->vfs.dev.serial, block);
+    if (!error) error = windows_serial_devices(&member->mounts->table.vfs.dev.serial, block);
     return error;
 }
 

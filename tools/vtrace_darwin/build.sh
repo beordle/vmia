@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+OUT="${1:-/tmp/vtrace_darwin}"
+
+CC="${CC:-clang}"
+CFLAGS=(
+    -O2 -g
+    -std=c11
+    -Wall -Wextra -Werror
+    -Wno-unused-parameter
+    -I"$ROOT/runtime"
+    -I"$ROOT/runtime/host/posix"
+    -I"$ROOT/tools/vtrace_darwin"
+)
+
+SRCS=(
+    "$ROOT/tools/vtrace_darwin/vtrace_main.c"
+    "$ROOT/tools/vtrace_darwin/vtrace_macho.c"
+    "$ROOT/tools/vtrace_darwin/vtrace_dbt.c"
+    "$ROOT/tools/vtrace_darwin/vtrace_dispatch.c"
+    "$ROOT/runtime/arch/aarch64/shadow_emit.c"
+    "$ROOT/runtime/arch/aarch64/shadow_entry.S"
+    "$ROOT/runtime/arch/aarch64/decode.c"
+    "$ROOT/runtime/arch/aarch64/insn_isa.c"
+    "$ROOT/runtime/arch/aarch64/store_decode.c"
+    "$ROOT/runtime/abi/cpu_model.c"
+    "$ROOT/runtime/abi/isa_policy.c"
+    "$ROOT/runtime/abi/signal_layout.c"
+    "$ROOT/runtime/core/util/debug_options.c"
+    "$ROOT/runtime/engine/shadow/gdb_rsp.c"
+    "$ROOT/runtime/host/posix/gdb_rsp_host.c"
+)
+
+"$CC" "${CFLAGS[@]}" "${SRCS[@]}" -lpthread -o "$OUT"
+echo "Built $OUT"

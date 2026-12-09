@@ -702,6 +702,61 @@ static int shared_pipe_restore(KernelSnapshotRestore *restore, uint32_t version,
         return -LINUX_EINVAL;
 
     RestoredSharedPipe *pipe = kernel_snapshot_object(restore, key);
+    if (!pipe && restore->session && !restore->shared_objects) {
+        // Multi-host-process session restore: check if another host worker of this session
+        // already created the anonymous pipe with `inode == key` in KernelInstanceShared.fifos.
+        Instance *instance = restore->process->instance;
+        if (instance && instance->fifos) {
+            KernelSharedFifos *store = instance->fifos;
+            uint32_t found_slot = 0;
+            lock(instance);
+            for (uint32_t s = 0; s < (uint32_t)(sizeof(store->pipes) / sizeof(store->pipes[0])); ++s) {
+                if ((store->pipes[s].readers || store->pipes[s].writers) &&
+                    store->pipes[s].anonymous && store->pipes[s].inode == key) {
+                    found_slot = s + 1u;
+                    break;
+                }
+            }
+            unlock(instance);
+            if (found_slot) {
+                FifoFile *file = calloc(1, sizeof(*file));
+                if (!file) return -LINUX_ENOMEM;
+                const KernelObjectKey okey = {.kind = KERNEL_OBJECT_FIFO_END};
+                KernelObjectId id;
+                int err = kernel_object_get(instance->objects, &okey, &id);
+                if (err) {
+                    free(file);
+                    return err;
+                }
+                lock(instance);
+                KernelSharedFifo *existing = &store->pipes[found_slot - 1u];
+                if (access != KOPEN_WRONLY) {
+                    ++existing->reader_opens;
+                    existing->readers++;
+                }
+                if (access != KOPEN_RDONLY) {
+                    ++existing->writer_opens;
+                    existing->writers++;
+                }
+                install_end(store, id, (uint16_t)found_slot, access | (flags & KERNEL_PIPE_SETFL_FLAGS));
+                unlock(instance);
+                *out = bind_file(file, instance, id, 0);
+                if (!writer && count) {
+                    lock(instance);
+                    int empty = existing->data.count == 0;
+                    unlock(instance);
+                    if (empty) {
+                        err = restore_buffers(file, count, in);
+                        if (err) {
+                            guest_resource_close(*out);
+                            return err;
+                        }
+                    }
+                }
+                return 0;
+            }
+        }
+    }
     if (!pipe) {
         Instance *instance = restore->process->instance;
         if (!instance || !instance->fifos) return -LINUX_EOPNOTSUPP;
@@ -712,6 +767,12 @@ static int shared_pipe_restore(KernelSnapshotRestore *restore, uint32_t version,
         if (error) {
             restored_pipe_release(pipe);
             return error;
+        }
+        if (restore->session) {
+            FifoFile *f0 = pipe->ends[0].metadata;
+            lock(instance);
+            pipe_of(f0)->inode = key;
+            unlock(instance);
         }
         file_chmod(pipe->ends[0].metadata, mode);
     } else {

@@ -10,6 +10,9 @@ typedef struct {
     uint64_t user_limit;
     uint64_t fixed_start;
     size_t fixed_size;
+    // The process can be snapshotted (snapshot_gate.h): its stack goes in the arena, where a restore
+    // finds it free (program_x86_64.c). Its worker's to set, after darwin_x86_memory_init.
+    int snapshots;
 } DarwinX86Memory;
 
 int darwin_x86_memory_init(DarwinX86Memory *address_space, GuestMemory *memory);
@@ -24,8 +27,14 @@ typedef enum {
 // DarwinX86ShadowHost.lock_memory takes).
 DarwinPrivateFault darwin_x86_private_write_fault(struct KernelTask *task, uint64_t address);
 int darwin_x86_watch_protect(uint64_t page, size_t size, int writable);
+// The whole of the guest's address space, as a fixed mapping sees it: what a snapshot is taken and
+// restored through (core/snapshot/snapshot.h), at the guest's own addresses.
+MmSpace darwin_x86_memory_view(const DarwinX86Memory *address_space);
 int darwin_x86_mmap_noreplace_collision(const DarwinX86Memory *address_space, const uint64_t args[6]);
-int64_t darwin_x86_memory_call(DarwinX86Memory *address_space, const GuestFdTable *files,
-                              GuestOperation op, const uint64_t args[6]);
+// mmap, mremap and brk of the guest (HostMem, core/host.h), in the places of its address space
+// each kind of mapping goes; the other mapping calls are core/mm's on darwin_x86_memory_view.
+int64_t darwin_x86_map(DarwinX86Memory *address_space, const GuestFdTable *files, const uint64_t args[6]);
+int64_t darwin_x86_remap(DarwinX86Memory *address_space, const uint64_t args[6]);
+uint64_t darwin_x86_brk(DarwinX86Memory *address_space, uint64_t address);
 
 #endif

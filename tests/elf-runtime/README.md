@@ -12,7 +12,7 @@
 python3 tests/elf-runtime/baseline_probe.py build work/platform-fixtures --arch aarch64 --arch x86_64
 sh runtime/build.sh work/macos-worker
 python3 tests/elf-runtime/baseline_probe.py run --platform macos-arm64 \
-  --worker work/macos-worker/elfrun --fixtures work/platform-fixtures --out work/platform-results \
+  --worker work/macos-worker/vmia --fixtures work/platform-fixtures --out work/platform-results \
   --markdown tests/elf-runtime/BASELINE.md
 ```
 
@@ -29,14 +29,14 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 ### 原装 perf trace
 
-Rosetta x86-64 用例通过 `./vmia` 运行 Alpine 的原装 `perf trace`。
+Rosetta x86-64 用例通过 `build_rosetta_macos.sh` 构建的 `vmia` 运行 Alpine 的原装 `perf trace`。
 它核对两个 pthread 和一个 fork 后 exec 的子进程各自的 TID、系统调用结果与阻塞时间。
 将 Alpine perf 软件包及依赖解到独立目录，让该目录包含 `usr/bin/perf` 与 `usr/lib`。
 
 ```sh
 python3 tests/elf-runtime/baseline_probe.py run --platform macos-rosetta \
   --fixtures work/platform-fixtures --out work/platform-results \
-  --worker work/elfrun-rosetta --vmia ./vmia --perf-rootfs "$alpine_x64" \
+  --worker work/vmia-rosetta --perf-rootfs "$alpine_x64" \
   --perf-tools "$alpine_perf_tools" --case process.perf-trace
 ```
 
@@ -81,7 +81,7 @@ Windows x64 的 CrossOver 栏记录共享 Windows worker 的验证。`devices.au
 
 ## Apple Silicon 双架构回归
 
-`sh tests/elf-runtime/macos_arch_smoke.sh` 在同一台 Mac 上运行 Linux arm64 和 amd64 ELF 用例。arm64 使用原生 Darwin worker，amd64 通过 Rosetta 执行 Darwin x86-64 worker。两组测试分别报告结果。需要 Xcode、Rosetta 和 ELF LLD。脚本会尝试使用 Rust 工具链里的 LLD，也可通过 `ELFRUN_ELF_LD` 指定。
+`sh tests/elf-runtime/macos_arch_smoke.sh` 在同一台 Mac 上运行 Linux arm64 和 amd64 ELF 用例。arm64 使用原生 Darwin worker，amd64 通过 Rosetta 执行 Darwin x86-64 worker。两组测试分别报告结果。需要 Xcode、Rosetta 和 ELF LLD。脚本会尝试使用 Rust 工具链里的 LLD，也可通过 `VMIA_ELF_LD` 指定。
 
 `signal.cross-process-thread` 检查同进程和跨进程的线程定向信号、无效目标以及回收后的线程 ID。`fs.directory-cookies` 在多批目录项之间前后定位，检查小缓冲区读取、`dup` 共享偏移、目录末尾和回绕。
 
@@ -89,7 +89,7 @@ Windows x64 的 CrossOver 栏记录共享 Windows worker 的验证。`devices.au
 
 `fd.pipe-signal` 检查定向信号打断阻塞的管道读取。普通 handler 让 `read` 返回 `EINTR`，使用 `SA_RESTART` 的 handler 让读取继续等待数据。Rosetta 的宿主调用在入口检查待处理信号，并处理最后一次检查到执行宿主系统调用之间的中断。
 
-Rosetta 的基线可用 `--wine-rootfs ~/.vmia/images/alpine-x64 --vmia ./vmia` 加跑 `wine.cmd` 和 `wine.eventlog`。两项各自从空 Wine 前缀启动。`wine.cmd` 校验 `wine64 cmd.exe /c ver` 的版本输出并记录耗时。`wine.eventlog` 校验服务启动应答和 `RUNNING` 状态。
+Rosetta 的基线可用 `--wine-rootfs /path/to/alpine-x64` 加跑 `wine.cmd` 和 `wine.eventlog`。两项各自从空 Wine 前缀启动。`wine.cmd` 校验 `wine64 cmd.exe /c ver` 的版本输出并记录耗时。`wine.eventlog` 校验服务启动应答和 `RUNNING` 状态。
 
 Wine 9.17 的冷启动采样可给 `./vmia run` 加 `-e WINEDEBUG=+timestamp,+wineboot,+setupapi,+service,+process`。用 `DefaultInstall` 入口到下一次 `Wow64Install` 启动的间隔计量安装阶段，用首尾 `install_fake_dll` 日志计量 DLL 子阶段。一次优化前采样中，两段分别为 16.84 秒和 7.17 秒。安装进程在对应窗口内累计花了 9.14 秒和 3.26 秒读取 wineserver 管道，普通文件的慢读取分别约 0.41 秒和 0.32 秒。
 
@@ -140,10 +140,10 @@ VMIA_CROSSOVER_BOTTLE="$bottle" sh runtime/tools/check_build.sh --only U work/go
 
 `runtime` 工作流自动跑 Linux 和 Apple Silicon macOS。配置了仓库变量 `VMIA_CROSSOVER_BOTTLE` 和带 `vmia-crossover` 标签的自托管 Apple Silicon runner 后，手动触发同一工作流会增加 CrossOver 的 Windows 验证。
 
-## 从 gVisor 和 LiteBox 借什么
+## 怎么判对错
 
-- **gVisor 的 Linux ABI 对照。** 同一个用例先在同架构的原生 Linux 上运行，再在各宿主的运行时上执行。比较退出码、输出字节、返回值和 `errno`，也检查失败调用有没有改变状态。页大小和内核版本跟测试结果一起记录。优先借鉴 `mmap`、`execve`、信号和 `futex` 的用例语义，再选取项目当前能跑的小用例。 [gVisor syscall suite](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/README.md) · [gVisor mmap 用例](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/linux/mmap.cc)
-- **LiteBox 的小 ELF 和真实 rootfs。** 用小程序精确覆盖 loader、动态链接、线程和 `execve`。另外跑 rootfs 里的现成二进制，抓住实际 libc 和工具链才有的行为。改写器可以用反汇编或结构断言检查跳转和重定位，但最终仍要执行，用测试值和输出判正确。 [LiteBox Linux runner 用例](https://github.com/microsoft/litebox/tree/c6be2d66b53ea89e12b596cff4f09a1cdd5633bd/litebox_runner_linux_userland/tests) · [LiteBox 改写器测试](https://github.com/microsoft/litebox/blob/c6be2d66b53ea89e12b596cff4f09a1cdd5633bd/litebox_syscall_rewriter/tests/snapshot_tests.rs)
+- **原生 Linux 是标准。** 同一个用例先在同架构的原生 Linux 上运行，再在各宿主的运行时上执行。比较退出码、输出字节、返回值和 `errno`，也检查失败调用有没有改变状态。页大小和内核版本跟测试结果一起记录。
+- **小 ELF 加真实 rootfs。** 用小程序精确覆盖 loader、动态链接、线程和 `execve`。另外跑 rootfs 里的现成二进制，抓住实际 libc 和工具链才有的行为。改写器可以用反汇编或结构断言检查跳转和重定位，但最终仍要执行，用测试值和输出判正确。
 
 macOS ARM64 的宿主隔离有两组对照。原生探针能打开测试刚建的宿主文件，以 worker 的同一组 entitlement 签名后，打开同一文件必须得到 App Sandbox 的权限错误。来宾 ELF 执行同一条 Darwin 指令时，必须收到 ARM64 翻译器拒绝指令的明确诊断和 `SIGILL`。FD 对照先确认宿主可读，再由运行时的 `worker_spawn` 启动同一个原生探针，确认未列入继承清单的 FD 在子进程中返回 `EBADF`。正常运行的来宾也必须通过 Linux `read` 得到 `EBADF`。两组结果归入基线的「宿主隔离」。
 
@@ -223,7 +223,7 @@ python3 tests/elf-runtime/suite.py --backend desktop-runtime \
 ```sh
 python3 tests/elf-runtime/claude_startup.py --mode native --mode dbt \
   --native "$claude_darwin" --guest "$claude_linux" --rootfs "$rootfs" \
-  --launcher "$build/elfrun" --json startup.json
+  --launcher "$build/vmia" --json startup.json
 ```
 
 `dbt` 模式在 macOS worker 里运行客机程序（固定地址的 Claude Code 走影子引擎）。
@@ -303,6 +303,7 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 | `rootfs.fd-exec` | shell 打开 FD 3，两次启动原版 `cat` 并从同一个 FD 重定向。第一个子进程读到发行号，第二个读到 EOF | 同上 |
 | `rootfs.directory`、`rootfs.exit-status` | 在子目录读取相对路径，两次列根目录结果一致，子进程和嵌套 shell 的退出码正确 | 同上 |
 | `rootfs.broker-boundary`、`rootfs.missing-interpreter` | 根内绝对软链能解析，越界软链和 `..` 读不到宿主标记，写入失败且原文件未变。BusyBox 能启动，移除 `PT_INTERP` 指定的解释器文件后启动失败 | macOS ARM64 worker |
+| `rootfs.mounts` | 只读根上加 `--upper`、两个 `-v`（一个 `:ro`）和 `-w`：工作目录是 `-v` 的目录，改根的文件和删除都落在上层而下层不变，`:ro` 的卷写不进，`/tmp` 可写，第二次运行仍看到上层的改动 | macOS ARM64 worker |
 | `loader.dlopen`、`memory.shared-alias` | 晚加载的 `.so` 返回 `41`、`42`，共享映射互相可见、私有写入彼此隔离 | Linux 原生对照 |
 | `memory.subpage-protection` | 同一条写指令能写普通页和 16 KiB 范围内可写的 4 KiB 子页，写相邻只读子页时得到 `SIGSEGV`、`SEGV_ACCERR` 和准确的 `si_addr` | Linux 原生对照，要求 4 KiB 客机页 |
 | `memory.revoke-across-threads`、`memory.remap-across-threads` | 写线程继续执行客机代码，另一线程撤销写权限或在原地址换一份映射。写线程随后观测到新权限或新内存内容 | Linux 原生对照 |
@@ -347,7 +348,7 @@ python3 tests/elf-runtime/suite.py --backend linux-native --linux-chroot \
   --rootfs /path/to/alpine-rootfs --thread-fixtures /path/to/matching-musl-fixtures
 ```
 
-Python 3.9 或更新。早先的 `macos-poc` 适配器和它使用的原型已归档到 [archive/macos-native-poc](../../archive/macos-native-poc/README.md)。
+Python 3.9 或更新。早先的 `macos-poc` 适配器和它使用的原型已删除。
 
 在 Linux 上用原生 C 编译器构建并跑独立夹具。加入同架构 Alpine rootfs 后，还会跑 BusyBox 对照。
 
@@ -476,7 +477,7 @@ Linux 对照使用 `--backend linux-native --linux-chroot --rootfs "$rootfs"`。
 
 ```sh
 python3 tests/elf-runtime/bun_jsc.py --rootfs "$bun_rootfs" \
-  --worker "$build/elfrun" --repeat 2 --json "$mac_report"
+  --worker "$build/vmia" --repeat 2 --json "$mac_report"
 python3 tests/elf-runtime/bun_jsc.py --bun "$bun" --repeat 2 --json "$linux_report"
 ```
 
@@ -494,7 +495,7 @@ python3 tests/elf-runtime/bun_jsc.py --bun "$bun" --repeat 2 --json "$linux_repo
 
 macOS worker 默认对私有匿名 RWX 源页启用写监控。客机保留逻辑写权限，准入代码缓存时宿主页设为只读。写入权限故障先撤销快入口，再开放源页，最后重试原来的机器指令。下一次调用在源页重新只读后取快照并发布新版本。检测覆盖原生标量、SIMD 和原子写指令，覆盖生成代码自身的写入，也覆盖省略 cache flush 的改写。
 
-实际宿主访问客机内存时暂停布防并撤销受监控入口。阻塞 I/O 使用宿主缓冲区，释放进程锁时暂停这段宿主访问，重新取锁后在写回客机前恢复。futex 等待只读取客机字，返回后的信号投递仍进入宿主访问保护范围。这样后台等待线程允许其他线程继续使用写监控。`ELFRUN_CODE_WRITE_WATCH=0` 可运行逐次检查源字节的性能对照。
+实际宿主访问客机内存时暂停布防并撤销受监控入口。阻塞 I/O 使用宿主缓冲区，释放进程锁时暂停这段宿主访问，重新取锁后在写回客机前恢复。futex 等待只读取客机字，返回后的信号投递仍进入宿主访问保护范围。这样后台等待线程允许其他线程继续使用写监控。`vmia run --debug shadow-unchecked` 可运行逐次检查源字节的性能对照。
 
 `rewrite.elf-jit-readback-aarch64` 在 macOS worker 与原生 Linux ARM64 上验证 `read`、`readv`、`epoll_pwait` 和 `ppoll` 的回填。短读不会触碰尚未落入返回范围的向量。回填改写 RWX 或同一对象的共享代码别名后，下一次调用须执行新指令，macOS 还检查普通缓冲区和无关代码页保持缓存。
 
@@ -561,7 +562,7 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime \
   --case rewrite.elf-jit-alias-aarch64 --case rewrite.elf-jit-inflight-aarch64 --repeat 10
 ```
 
-[ELF 夹具](fixtures/jit_alias_aarch64.S) 走常规的 `elfrun run`。Linux `memfd_create` 在沙箱内获得一个立即解除目录链接的临时文件，`dup` 后两次 `MAP_SHARED` 得到 RW 和 RX 两个 guest 地址。影子引擎从共享的可执行映射翻译代码时，把所有可写的共享映射在宿主上设成只读；对 RW 别名的第一次写入故障，引擎放开保护并丢弃全部共享代码，下一次经 RX 别名执行时重新翻译（[01-engines.md](../../runtime/refactor/01-engines.md)"退役的进度"）。用例只断言 guest 看到的结果：经 RX 调用得到最新写入的代码，跨边界的 8 字节写入两边都生效，写 RX 别名得到 `SIGSEGV`；线程用例里在途的旧版本照常返回，之后的调用看到新版本。x86-64 上同样的情形由 `tests/linux/smoke.c` 的 `code-dual-mapped` 检查。
+[ELF 夹具](fixtures/jit_alias_aarch64.S) 走常规的 `vmia run`。Linux `memfd_create` 在沙箱内获得一个立即解除目录链接的临时文件，`dup` 后两次 `MAP_SHARED` 得到 RW 和 RX 两个 guest 地址。影子引擎从共享的可执行映射翻译代码时，把所有可写的共享映射在宿主上设成只读；对 RW 别名的第一次写入故障，引擎放开保护并丢弃全部共享代码，下一次经 RX 别名执行时重新翻译（[01-engines.md](../../runtime/refactor/01-engines.md)"退役的进度"）。用例只断言 guest 看到的结果：经 RX 调用得到最新写入的代码，跨边界的 8 字节写入两边都生效，写 RX 别名得到 `SIGSEGV`；线程用例里在途的旧版本照常返回，之后的调用看到新版本。x86-64 上同样的情形由 `tests/linux/smoke.c` 的 `code-dual-mapped` 检查。
 
 这些用例在删除原地执行之后还没有在 Apple Silicon 上运行过（[90-known-defects.md](../../runtime/refactor/90-known-defects.md)"原地执行退役之后"）。
 
@@ -582,7 +583,7 @@ cc -O2 -Wall -Wextra -Werror -static -pthread \
 "$build_dir/memory_permissions" remap
 ```
 
-同一个静态 ELF 已在 ARM64 原生 Linux 和 Unkernel 的 Node/Wasm 后端通过这三个入口。macOS 原型的混合访存路径待实现。
+同一个静态 ELF 已在 ARM64 原生 Linux 上通过这三个入口。macOS 原型的混合访存路径待实现。
 
 在 Linux 上可单独编译下一阶段的两个 fixture，先记录对照结果。下面的相对路径从本目录出发，`build_dir` 指向独立工作目录：
 
@@ -646,16 +647,15 @@ ARCHFLAGS='-arch x86_64' cmake -S "$uc_source" -B "$uc_build" \
   -DCMAKE_C_COMPILER="$uc_build/clang-x86_64" -DCMAKE_INSTALL_PREFIX="$uc_build/install"
 cmake --build "$uc_build"
 cmake --install "$uc_build"
-VMIA_X86_COMPAT_UNICORN="$uc_build/install" sh runtime/build_rosetta_macos.sh work/elfrun-wow64
-python3 tests/elf-runtime/macos_x64_wine.py work/elfrun-wow64 /path/to/alpine-x64-wow64 \
-  --vmia ./vmia --check wow64 --gui
+VMIA_X86_COMPAT_UNICORN="$uc_build/install" sh runtime/build_rosetta_macos.sh work/vmia-wow64
+python3 tests/elf-runtime/macos_x64_wine.py work/vmia-wow64 /path/to/alpine-x64-wow64 --check wow64
 ```
 
 用例用 Zig 构建 i386 PE32，检查 PE 头、程序退出码和 Win32 `WriteFile` 的 stdout 输出。
 加入 `--wine-home PATH` 可从完成 64 位和 32 位初始化的 Wine 前缀副本运行。
-`--check wow64-gui` 验证 PE32 能激活 Wine 提供的 Multi Language Support COM 类，
-再通过标准 Wayland 设置窗口标题、应答窗口配置并提交一帧。
-`baseline_probe.py` 可用 `--case wine.wow64` 和 `--case wine.wow64-gui` 单独收集这些用例。
+窗口用例（原 `--check wow64-gui`：激活 Wine 的 Multi Language Support COM 类，再经 Wayland
+提交一帧）需要显示，共享的 `vmia` 在 macOS 上还没有 `--gui`，暂时移除。
+`baseline_probe.py` 可用 `--case wine.wow64` 单独收集这个用例。
 
 `rosetta_smoke.sh` 在启用 WoW64 时验证两个 i386 线程，以及 i386 和 x86-64 混跑时的
 原子递增与交换。用例也覆盖首次由原子指令访问的页、非对齐跨页操作和

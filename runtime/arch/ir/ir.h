@@ -19,7 +19,9 @@
 // leaves early, the state is exactly that before the instruction, whose address is
 // insn_pc[insn]. Writes to the state's scratch (IrGuest) do not count: nothing outlives an
 // instruction there. The one exception is a locked read-modify-write's retry: after its CMPXCHG
-// found another value, which wrote nothing, an EXIT_IF goes back to the instruction itself.
+// found another value, which wrote nothing, an EXIT_IF goes back to the instruction itself. And an
+// EXIT_IF to an address (IR_TRAP_NONE) that is the last operation of its instruction leaves with
+// the instruction done, so it may follow the instruction's PUTs (a branch within a superblock).
 
 #include <stddef.h>
 #include <stdint.h>
@@ -31,7 +33,7 @@ typedef enum {
     IR_I16,
     IR_I32, // also the type of a boolean: 0 or 1
     IR_I64,
-    IR_F32, // no operation uses the floating types yet (x87 and SSE floating point: refactor/37-ir.md)
+    IR_F32, // no value has the floating types: floating point works on the bits, in i32 and i64 (FADD ..)
     IR_F64,
     IR_V128,
     IR_TYPE_COUNT,
@@ -78,7 +80,18 @@ typedef uint32_t IrValue;
     X(VUNPCKL) X(VUNPCKH) /* v128: lanes of 2^aux bytes of the low (high) halves interleaved, a first */ \
     X(VMOVMSK8)     /* i32: the top bit of each byte of a                                        */ \
     X(CALL)         /* ty: helper imm (const IrHelper *) of a, b, c                               */ \
-    X(EXIT_IF)      /* a (i32): leave the block, aux = IrTrapKind (IR_TRAP_NONE: go on at imm), imm the info */
+    X(EXIT_IF)      /* a (i32): leave the block, aux = IrTrapKind (IR_TRAP_NONE: go on at imm), imm the info */ \
+    /* Floating point on the bits of IEEE 754 values: i32 a binary32, i64 a binary64. Results are     \
+       rounded to nearest, a subnormal is kept as one, a NaN result is the positive quiet one          \
+       (ir_ops.h), so they are the same on every host; what a guest's floating point adds (flags,     \
+       other roundings, its NaNs) is its front end's (refactor/37-ir.md, "SSE").                  */ \
+    X(FADD) X(FSUB) X(FMUL) X(FDIV) /* two floats of the result's type                           */ \
+    X(FSQRT)                                                                                       \
+    X(FEQ) X(FLT) X(FLE) /* i32 of two floats of type sty: 0 when either is a NaN                 */ \
+    X(FTOSI)        /* signed integer ty (i32, i64) of float a (sty): toward zero, saturated, NaN 0 */ \
+    X(SITOF)        /* float ty of signed integer a (sty: i32, i64)                              */ \
+    X(FCVT)         /* float ty of float a of the other width (sty)                               */ \
+    X(CALL_IF)      /* ty: a (i32) ? helper imm of b, c : 0 (an operation only when it calls)    */
 
 typedef enum {
 #define IR_OPCODE_ENUM(name) IR_##name,
@@ -143,8 +156,22 @@ typedef struct IrOp {
     uint8_t aux;  // memory flags (IR_MEM_*), lane size, IrTrapKind
     uint32_t insn; // the guest instruction (IrBlock.insn_pc) it belongs to
     IrValue a, b, c;
+    uint8_t flags; // IR_OP_*: hints of the optimizer, which a tier may ignore
     uint64_t imm;
 } IrOp;
+
+// IrOp.flags.
+enum {
+    // Cold: what the operation does matters only where the block leaves early (ir_op_exits), never
+    // on the way through it. A cold PUT writes bytes that a later PUT of the same bytes (its
+    // killer, the first later operation that writes any of them) overwrites before anything reads
+    // them, with exit points in between; a cold value is pure (no GET, no memory, no CALL) and only
+    // cold operations use it. A tier may run cold operations as any other (that is correct, only
+    // slower), or skip them on the way through and, where the block leaves early at operation k,
+    // compute the cold values before k and apply each cold PUT before k whose killer is not
+    // before k (ir_op_cold_put_applies).
+    IR_OP_COLD = 1,
+};
 
 typedef enum {
     IR_TERM_NONE = 0,
@@ -183,10 +210,19 @@ typedef struct IrGuest {
     uint32_t helper_count;
 } IrGuest;
 
+enum { IR_BLOCK_RANGES = 8 };
+
 typedef struct IrBlock {
     const IrGuest *guest;
     uint64_t pc;      // the guest address of the first instruction
-    uint32_t len;     // the guest bytes the block covers, from pc
+    uint32_t len;     // the guest bytes the block covers, from pc: ranges[0].len
+    // The runs of guest code it was made from, in the order it lifted them, the first at pc: one
+    // but for a block that goes on at another address (a front end's superblock).
+    struct {
+        uint64_t pc;
+        uint32_t len;
+    } ranges[IR_BLOCK_RANGES];
+    uint32_t nranges;
     uint32_t ninsns;  // guest instructions
     uint64_t *insn_pc; // their addresses
     IrOp *ops;
@@ -200,6 +236,11 @@ void ir_block_init(IrBlock *b, const IrGuest *guest);
 void ir_block_destroy(IrBlock *b);
 // Empties the block for a new one at `pc`, keeping its memory.
 void ir_block_reset(IrBlock *b, uint64_t pc);
+// Gives back the room the block's operations and instructions do not fill (what lifting grew by
+// doubling): for a block that is kept rather than lifted into again.
+void ir_block_fit(IrBlock *b);
+// The memory the block holds besides its own structure: its arrays, as large as they have room.
+size_t ir_block_bytes(const IrBlock *b);
 
 const char *ir_type_name(IrType ty);
 const char *ir_opcode_name(IrOpcode op);
@@ -237,6 +278,9 @@ void ir_store_state(IrBlock *b, IrValue addr, uint32_t offset, uint32_t bytes, I
 IrValue ir_vec(IrBlock *b, IrOpcode op, unsigned lane_log2, IrValue x, IrValue y);
 IrValue ir_vec_imm(IrBlock *b, IrOpcode op, IrValue x, uint64_t imm);
 IrValue ir_call(IrBlock *b, const IrHelper *helper, IrType ty, IrValue x, IrValue y, IrValue z);
+// helper(y, z) when cond (an i32) is not 0, else 0 and no call. It is a CALL of the helper for
+// everything that orders or keeps operations (ir_check, ir_optimize), as if it always called.
+IrValue ir_call_if(IrBlock *b, IrValue cond, const IrHelper *helper, IrType ty, IrValue y, IrValue z);
 void ir_exit_if(IrBlock *b, IrValue cond, IrTrapKind trap, uint64_t info);
 
 void ir_term_jump(IrBlock *b, uint64_t pc);
@@ -260,9 +304,16 @@ int ir_check(const IrBlock *b, char *why, size_t why_size);
 // The block as text, one operation a line.
 void ir_print(const IrBlock *b, FILE *out);
 
-// Removes PUTs that a later PUT of the same bytes overwrites before anything can see them (a GET of
+// Whether cold PUT `put` (IR_OP_COLD) is part of the state where the block leaves early at
+// operation `at` (> put): its killer is not before `at`.
+int ir_op_cold_put_applies(const IrBlock *b, uint32_t put, uint32_t at);
+
+// Folds the integer operations of constants and has the uses of an operation that equals one of
+// its operands (x + 0, x & x, ...) use the operand; removes PUTs that a later PUT of the same bytes
+// overwrites before anything can see them (a GET of
 // them, an exit point, a helper that reads the state, the block's end), then operations whose value
-// nothing uses, and compacts the block. Returns how many operations it removed.
+// nothing uses, and compacts the block; then marks the cold operations (IR_OP_COLD). Returns how
+// many operations it removed.
 uint32_t ir_optimize(IrBlock *b);
 
 #endif

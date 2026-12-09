@@ -166,7 +166,7 @@ x86-64 只剩一个引擎：影子引擎，guest 第一次到达一个基本块�
 > - **AOT 缓存键**含 `X86IsaPolicy` 的 `enforced`、`native`、`emulated` 三项（`engine/shadow/x86_64_image.c` 的 `image_key`），所以 `host`、v2、v3 各有各的缓存条目，同一基线在缺不同特性的宿主上也不共用。翻译器版本升到 10。
 > - **推荐的可迁移基线**：x86-64 用 `x86-64-v3`（2013 年以来的 Intel、2015 年以来的 AMD 都有；glibc 的 AVX2 字符串函数仍可用，AVX-512 宿主只损失 EVEX 版本）；aarch64 用 `armv8-crypto`，或者 `armv8-crypto-lse`（没有 LSE 的宿主上由翻译器模拟）。它们也是默认的一部分（见上文）；x86-64 的默认在有 AES-NI 的宿主上是 `x86-64-v3-crypto`。
 > - **aarch64 的指令集。** 两个架构共用同一套策略（`abi/isa_policy.h`：`GuestIsaTranslator`、`GuestIsaPolicy`、`guest_isa_action`、`guest_isa_choose`、`guest_isa_restore`），各自只提供分类表。aarch64 的表在 `arch/aarch64/insn_isa.c`（`aarch64_isa_requirement`），以 AT_HWCAP、AT_HWCAP2 的特性命名（`GUEST_A64_*`）：LSE、AES、PMULL、SHA1/2/3/512、SM3、SM4、CRC32、FP16、点积、RDM、FHM、RCPC、JSCVT、FCMA、FRINT、BF16、I8MM、FlagM、CSSC、SB、PAC、BTI、MTE、SVE、SME 等；SVE、SME 和表不认识的扩展（`GUEST_CPU_FEATURE_UNRECORDED`）在具名基线下一律禁止。`shadow_emit.c` 在翻译每条指令前查一次（`AArch64TranslateRequest.isa`）：
->   - **禁止**：翻译成陷入（`FN_TRAP_ILLEGAL`），陷入跳板不再 `brk`，而是回到 worker 的 `aarch64_shadow_handle_trap`，它经 `aarch64_shadow_trap_signal`（`engine/shadow/aarch64.h`）在这条指令处投递 SIGILL（`ILL_ILLOPN`，`si_addr` 和 pc 是这条指令，寄存器是执行它之前的值），guest 可以捕获或 longjmp；没有处理函数时以 132 退出。
+>   - **禁止**：翻译成陷入（`FN_TRAP_ILLEGAL`），陷入跳板不再 `brk`，而是回到 worker 的 `aarch64_shadow_handle_trap`，它把这条指令当作精确故障交给宿主的安全点（`AArch64ShadowHost.safe_point`，即 core 的 `kernel_thread_safe_point`），在这条指令处投递 SIGILL（`ILL_ILLOPN`，`si_addr` 和 pc 是这条指令，寄存器是执行它之前的值），guest 可以捕获或 longjmp；没有处理函数时以 132 退出。
 >   - **旧形式**：PAC 的 PACIASP、AUTIASP、XPACLRI，BTI、DGH、CLRBHB 在提示空间里，没有它们的 CPU 当 NOP 执行，翻译器也发出 NOP。
 >   - **模拟**：只有 LSE 原子操作（LDADD/LDCLR/LDEOR/LDSET/LD{S,U}{MAX,MIN}、SWP、CAS、CASP，各种宽度和顺序）。它是唯一不经 HWCAP 询问就被使用的扩展（`-march=armv8.1-a` 及以上的编译器直接内联），而没有它的 v8.0 机器（Cortex-A53/A57/A72）仍很常见；每条都有几条指令的等价 LDXR/STXR 循环，没有额外内存访问，guest 照常速运行。FP16、点积等是经 HWCAP 分派的，精确模拟每条向量指令要几十条指令，看不到它们的 guest 就不用，所以禁止。翻译器借用的寄存器暂存在 `saved_x`（翻译代码执行期间它不保存 guest 寄存器）。
 >   - **`host` 基线只带翻译器能正确改写的特性**（`aarch64_isa_translator.carried`）：SVE、SME（其访存不改写）、MTE、MOPS、LSE128、LRCPC3、非提示的 PAC 指令、BTI 的守护页、WFET/WFIT 不展示给 guest，guest 看到它们照样得到 SIGILL。
@@ -356,7 +356,7 @@ int worker_main(const WorkerConfig *config) {          // worker/main.c
 1. 新增 `worker/main.c`，内容如上。
 2. 每个宿主提供 `host/<name>/worker_entry.c`：解析启动参数和环境变量，填好 `WorkerConfig`（rootfs 的位置、挂载列表、标准输入输出、是否在实例里），调用 `worker_main`。沙箱相关的初始化（macOS 上与 launcher 的握手，Windows 上 AppContainer 内的初始化）留在这里。
 3. `macos/worker.c`、`windows/worker.c`、`windows/aarch64_worker.c` 删除。
-4. **Windows 的两个 worker 合并成一个可执行文件的源码**：guest 架构由 ELF 头决定，不再由"编译的是哪个 worker"决定。一个宿主架构的构建产物只链接它能运行的翻译器（ARM64 宿主链接 `arch/aarch64`，x64 宿主链接 `arch/x86_64`）。跨架构翻译不在本计划范围内，但到这时它只是"再链接一个翻译器"。
+4. **Windows 的两个 worker 合并成一个可执行文件的源码**（已做，见 06-hosts.md 6.5）：guest 架构由 ELF 头决定，不再由"编译的是哪个 worker"决定。一个宿主架构的构建产物只链接它能运行的翻译器（ARM64 宿主链接 `arch/aarch64`，x64 宿主链接 `arch/x86_64`）。跨架构翻译不在本计划范围内，但到这时它只是"再链接一个翻译器"。
 
 **这一步自然消除的差异。** Windows ARM64 的 worker 现在缺少大量功能（没有信号处置表，创建线程时不保存 `CLONE_CHILD_CLEARTID`，阻塞读取时持有全局锁）。合并后它与 x64 走同一份代码，这些差异不再存在。
 

@@ -4,12 +4,16 @@
 #include "../../core/guest.h"
 #include "core/task/darwin_syscall.h"
 #include "core/task/image.h"
+#include "core/util/debug_options.h"
 #include "core/task/inprocess.h"
 #include "core/task/program.h"
 #include "window_memory.h"
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+
+// The engine host's debugging switches (core/util/debug_options.h), for a worker's tables.
+extern const DebugOptionInfo fixed_native_debug_options[];
 
 // Loads `program` and its interpreter (`interpreter_file` NULL: none) from their files, through the
 // images the instance's processes share where they can (core/task/image.h).
@@ -20,10 +24,24 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
 const char *fixed_native_install_program(DarwinGuestSpace *space, const KernelProgram *image,
                                          GuestAddress *sp, GuestAddress *entry);
 
-// Runs the guest; registers this backend's ExecHooks (core/task/exec_hooks.h).
-int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,
-                     pthread_mutex_t *lock, int diagnostic_fd, int trace, int checkpoint);
-int fixed_native_restore(DarwinGuestSpace *space, pthread_mutex_t *lock, int diagnostic_fd, int trace, int image);
+// The CPU the guest is shown (abi/cpu_model.h): the baseline `name` names (--cpu), or NULL for the
+// default one. Once, before the first program is installed. NULL, or why not.
+const char *fixed_native_choose_cpu(const char *name);
+// Runs the guest; registers this backend's ExecHooks (core/task/exec_hooks.h). With `snapshots`
+// (the worker has the gate, snapshot_gate.h), the process can be snapshotted.
+// The guest's locks are its process's (darwin_guest_init); the engine has its own.
+int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry, int diagnostic_fd, int trace,
+                     int snapshots);
+struct GuestContext;
+// Seamless in-process handoff from hv_aarch64 after fork() (where Apple Hypervisor.framework
+// forbids hv_vm_create in a raw fork child without exec): resumes directly in the shadow JIT engine.
+int fixed_native_run_from_context(DarwinGuestSpace *space, const struct GuestContext *regs, uint64_t tls,
+                                  uint64_t clear_tid, int diagnostic_fd, int trace);
+// The process of the snapshot `image` (a file, which it closes) goes on, and with `snapshots` can be
+// snapshotted again. `resumed` (unless NULL) is called with `context` once the snapshot is in
+// place, before the guest goes on.
+int fixed_native_restore(DarwinGuestSpace *space, int diagnostic_fd, int trace, int image, int snapshots,
+                         void (*resumed)(const void *context), const void *context);
 
 void fixed_native_reset(DarwinGuestSpace *space);
 // The address space of the guest process whose memory `process` runs in.

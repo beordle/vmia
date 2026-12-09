@@ -1,0 +1,42 @@
+#ifndef ELF_RUNTIME_CORE_GPU_VIRTGPU_H
+#define ELF_RUNTIME_CORE_GPU_VIRTGPU_H
+
+// The instance's GPU, as Linux's virtio-gpu driver shows it (refactor/41-gpu.md): the render node
+// /dev/dri/renderD128 (226:128), its DRM ioctls and mappings, a PCI virtio device in /sys. What the
+// guest's driver sends goes to the host's backend (core/host_gpu.h). Resources are the instance's,
+// GEM handles an open file's. Where the instance has no GPU (Instance.gpu NULL) there is no node.
+
+#include "core/fd/fd_table.h"
+#include "core/guest.h"
+#include "core/host_gpu.h"
+
+struct Instance;
+
+enum { KERNEL_GPU_MAJOR = 226, KERNEL_GPU_MINOR = 128 };
+#define KERNEL_GPU_NODE "dri/renderD128"
+#define KERNEL_GPU_PCI "devices/pci0000:00/0000:00:02.0"
+#define KERNEL_GPU_DEVICE KERNEL_GPU_PCI "/virtio0"
+
+typedef struct KernelGpu KernelGpu;
+
+// A GPU whose backend is `host` (copied), for one instance: NULL without memory.
+KernelGpu *kernel_gpu_new(const HostGpu *host);
+void kernel_gpu_free(KernelGpu *gpu);
+// Wakes any thread parked in VIRTGPU_WAIT once an asynchronous host fence retires (e.g. WebGPU).
+void kernel_gpu_fence_signal(KernelGpu *gpu);
+
+// An open file of the render node; stat of the node.
+int kernel_gpu_open(struct Instance *instance, unsigned flags, GuestFdResource *out);
+void kernel_gpu_stat(KernelStat *status);
+// Whether `file` is the render node's or a buffer it exported, and its ioctls (descriptors that a
+// PRIME export makes go to `table`).
+int kernel_gpu_file(const GuestFdResource *file);
+// Returns the virtio-gpu resource id if `file` is a PRIME-exported dma-buf, else 0.
+uint32_t kernel_gpu_dmabuf_resource(const GuestFdResource *file);
+// Installs a PRIME dma-buf fd received over SCM_RIGHTS into `table`.
+int kernel_gpu_dmabuf_install_right(struct Instance *instance, GuestFdTable *table,
+                                    uint32_t resource_id, unsigned fd_flags);
+int64_t kernel_gpu_ioctl(const GuestFdResource *file, const GuestMemory *memory, GuestFdTable *table,
+                         uint32_t request, uint64_t address);
+
+#endif

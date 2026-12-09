@@ -91,7 +91,6 @@ typedef struct {
     TestInstance test;
     GuestFdTable table;
     KernelFiles files;
-    GuestHost guest_host;
     GuestSockets sockets;
     KernelVforkChild child;
     KernelProgram program;
@@ -108,11 +107,12 @@ static void run_start(Run *run) {
     run->test.task.regs = &run->regs;
     guest_fd_table_init(&run->table);
     CHECK_EQ(kernel_files_init(&run->files, &run->table, GUEST_X86_64, NULL), 0);
-    run->guest_host = (GuestHost){.files = &run->table, .kernel_files = &run->files};
     run->sockets = (GuestSockets){.files = &run->table, .kernel_files = &run->files};
+    run->test.process.files = &run->files;
+    run->test.process.sockets = &run->sockets;
     KernelTask *task = &run->test.task;
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
-    CHECK_EQ(kernel_vfork_start(task, &run->child, &run->guest_host, &run->sockets, 0, NULL), 0);
+    CHECK_EQ(kernel_vfork_start(task, &run->child, 0, NULL), 0);
     run->child.process.pid = CHILD;
     task->tid = CHILD;
     // The program, open on a descriptor of the parent's that the child inherits too.

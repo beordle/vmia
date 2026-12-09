@@ -4,6 +4,7 @@
 #include "conn.h"
 #include "../../linux_errno.h"
 #include "core/fd/fd_events.h"
+#include "core/fd/files.h"
 #include "../../host_sync.h"
 #include "core/instance/instance.h"
 #include "core/task/task.h"
@@ -84,12 +85,13 @@ static KernelWaiterQueue *device_wait_queue(void *object, int for_write) {
     return &((FuseDevice *)object)->queue;
 }
 
-// The descriptors of the process that calls the ioctl: the calling thread's (KernelTask.syscall_host),
+// The descriptors of the process that calls the ioctl: the calling thread's process's (KernelProcess.files),
 // which in a host process that runs several guest processes (refactor/22-single-process.md, section
 // 15) may be another than the one that opened the device; else the opener's.
 static GuestFdTable *caller_table(const FuseDevice *device) {
     const KernelTask *task = kernel_current;
-    return task && task->syscall_host && task->syscall_host->files ? task->syscall_host->files : device->table;
+    GuestFdTable *table = task ? kernel_process_fds(task->process) : NULL;
+    return table ? table : device->table;
 }
 
 // FUSE_DEV_IOC_CLONE: this open joins the connection of the device open as descriptor `fd`.

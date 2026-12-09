@@ -10,6 +10,7 @@
 #include "engine/shadow/aarch64.h"
 #include "core/linux_errno.h"
 #include "core/instance/object.h"
+#include "engine_debugger.h"
 #include "check.h"
 
 #include <pthread.h>

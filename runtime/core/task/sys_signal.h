@@ -101,8 +101,7 @@ void kernel_signal_post_child(KernelProcess *process, KernelTask *fallback, cons
 // takes it: the host's watch for the mailbox, or a wait that found the child (KernelProcessTableHost
 // .receive). The mailbox holds at most one, as Linux keeps one standard signal pending, and taking
 // empties it, so a change of a child is posted once however many of them look. 1 when one was
-// taken. Under the process's SIGNAL locks (or the host's own, KERNEL_LOCKS_HOST), which every
-// taker holds from the take to the post: a wait that finds the mailbox empty because another
+// taken. Under the process's SIGNAL locks, which every taker holds from the take to the post: a wait that finds the mailbox empty because another
 // taker has it does not return before the signal is pending, as Linux makes it pending before
 // the child can be waited for.
 int kernel_signal_receive_children(KernelProcessTable *table, KernelProcess *process, KernelTask *fallback);
@@ -110,8 +109,7 @@ int kernel_signal_receive_children(KernelProcessTable *table, KernelProcess *pro
 // processes this host process runs: `process`, its own, and the vfork children its threads run
 // (KernelProcess.vfork_first). One for a thread goes to that thread, as the thread of the process it
 // was sent to; one for a process to a thread that does not block it, as Linux's complete_signal
-// picks one. Under the process's SIGNAL locks (or the host's own, KERNEL_LOCKS_HOST), which keep
-// the thread lists.
+// picks one. Under the process's SIGNAL locks, which keep the thread lists.
 void kernel_signal_receive(KernelProcessTable *table, KernelProcess *process);
 // The same from a host thread that runs no task (the relay of the instance's doorbell,
 // KernelWake.receive): it takes the process's SIGNAL locks, or KernelLocks.host, for the time.
@@ -150,6 +148,15 @@ int kernel_signal_set_cpu(KernelProcess *process, const GuestCpuModel *model);
 // thread's KERNEL_EXIT_* were clear, core/task/observe.h): no delivery happened and nothing parks
 // it, so the host skips what follows a delivery (kernel_vfork_killed, kernel_signal_park); 1 otherwise.
 int kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result);
+// Whether the kernel delivers the signals of `process` (it has an ABI and a host that carries out
+// default actions): what a call's way out needs to do anything but return its value.
+int kernel_signal_delivers(const KernelProcess *process);
+// Thread `tid` of `process` (or the thread that runs vfork child `process`) looks at the trap its
+// tracer set in its record (PTRACE_INTERRUPT, core/task/ptrace.h): it counts as having a signal to
+// take (KernelTask.trapped), and is interrupted, so that its wait ends or it reaches a safe point,
+// and a parked one looks again. Its process's relay calls it, with the SIGNAL class's locks. 0, or
+// -ESRCH when the thread is not there.
+int kernel_signal_trap(KernelProcess *process, int32_t tid);
 // The same delivery where guest code was interrupted between two instructions, with no system
 // call ending (an engine that stops guest code for a host signal): the registers in task->regs.
 void kernel_signal_deliver(KernelTask *task);
@@ -218,6 +225,25 @@ int kernel_signal_word_wait(void *context, KernelTask *task, _Atomic uint32_t *e
 // the process stays frozen until kernel_signal_thaw lets its threads go on.
 void kernel_signal_freeze(KernelTask *freezer);
 void kernel_signal_thaw(KernelProcess *process);
+// A debugger's all-stop (engine/shadow/gdb_rsp.h, refactor/40-vdebug.md section 3): `task`, a
+// thread that stops for the debugger with the registers `regs` and none of the process's locks
+// held (kernel_lock_acquire; an engine that holds a lock of its own lets go of it first), first
+// waits for a freeze already going on to end (another thread's stop, a snapshot), parked as
+// kernel_signal_park parks it, and then freezes the others as a snapshot does
+// (KERNEL_STOP_PARK): each parks where it next reaches the kernel, its registers in its
+// task->regs, which it continues with. Returns 0 with the process frozen and no lock held;
+// -EINTR when `task` is ending meanwhile (another thread's execve or exit_group), and
+// -EDEADLK when it holds locks: nothing is frozen then.
+int kernel_debug_stop_others(KernelTask *task, GuestContext *regs);
+// While the process is frozen by kernel_debug_stop_others: `each` for `task`, then for every other
+// thread that parked, in the order of the thread list, with its registers (NULL for `task`, whose
+// are the caller's). A thread that was ending is not among them. Takes and lets go of the locks.
+void kernel_debug_threads(KernelTask *task, void (*each)(void *context, KernelTask *thread, GuestContext *regs),
+                          void *context);
+// Ends the freeze: the threads go on, each with what its task->regs then holds. No lock held
+// before or after.
+void kernel_debug_resume_others(KernelTask *task);
+
 // The same freeze where no thread may wait for it (M:1: the scheduler, core/sched/sched.h, which
 // runs between two slices with no lock held): kernel_signal_freeze_begin marks the process freezing
 // and interrupts its threads, and returns; kernel_signal_frozen says whether every thread has

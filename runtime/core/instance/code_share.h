@@ -16,10 +16,12 @@
 // Host state, as the image table is: no snapshot saves it, and a restored process does not share.
 // Zeroed is empty. Pointer-free.
 
+#include "core/instance/instance_limits.h"
+
 #include <stdatomic.h>
 #include <stdint.h>
 
-enum { KERNEL_CODE_SHARE_BYTES = 32 << 20 };
+enum { KERNEL_CODE_SHARE_BYTES = HOST_CODE_SHARE_BYTES }; // the host's (instance_limits.h)
 
 typedef struct KernelCodeShare {
     _Atomic uint32_t lock; // kernel_ptable_lock_word: the area's changes, and `host`

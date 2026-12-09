@@ -641,7 +641,7 @@ size_t aarch64_shadow_copy_out(AArch64ShadowSpace *engine, const GuestMemory *me
                                const void *src, size_t size) {
     unsigned permissions = region->permissions;
     if (!(permissions & (GUEST_SHARED | GUEST_EXEC))) {
-        memcpy(guest_memory_data(memory, dst.value), src, size);
+        guest_memory_write(memory, dst.value, src, size);
         return size;
     }
 
@@ -670,7 +670,7 @@ size_t aarch64_shadow_copy_out(AArch64ShadowSpace *engine, const GuestMemory *me
             if (page == last) break;
         }
     }
-    memcpy(guest_memory_data(memory, dst.value), src, size);
+    guest_memory_write(memory, dst.value, src, size);
     if (guarded && engine->host->protect(first, page_bytes, 0)) abort();
     return size;
 }
@@ -838,10 +838,10 @@ static void share_quit_locked(AArch64ShadowSpace *engine);
 static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t unit, size_t *need, AArch64ShadowPage **out) {
     const GuestMemory *memory = engine->host->memory;
     int immutable = page_is_immutable(engine, memory, unit);
-    int writable = guest_memory_prefix(memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_WRITE) == FN_CODE_SIZE;
+    int writable = guest_memory_piece_prefix(memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_WRITE) == FN_CODE_SIZE;
     if (writable && engine->host->watch) shadow_watch_arm(&engine->watch, unit & ~(uint64_t)(FN_PAGE_SIZE - 1));
     if (engine->host->protect_shared && engine->host->watch &&
-        guest_memory_prefix(memory, (GuestAddress){unit}, 1, GUEST_SHARED) == 1 &&
+        guest_memory_piece_prefix(memory, (GuestAddress){unit}, 1, GUEST_SHARED) == 1 &&
         shadow_watch_arm_shared(&engine->watch, unit))
         return -1;
 
@@ -1016,11 +1016,13 @@ static const char AARCH64_TARGET_XML[] =
     "</feature>"
     "</target>";
 
-static AArch64ShadowSpace *g_aarch64_gdb_engine;
-
-static void aarch64_gdb_invalidate(uint64_t start, size_t size) {
-    if (g_aarch64_gdb_engine) aarch64_shadow_invalidate(g_aarch64_gdb_engine, start, size);
+static void aarch64_gdb_invalidate(void *engine, uint64_t start, size_t size) {
+    aarch64_shadow_invalidate(engine, start, size);
 }
+
+// A thread stops for the debugger holding the engine's lock (aarch64_shadow_gdb_stop_locked).
+static void aarch64_gdb_unlock(void *engine) { ((AArch64ShadowSpace *)engine)->host->unlock(); }
+static void aarch64_gdb_lock(void *engine) { lock_engine(engine); }
 
 static void aarch64_gdb_process_info(char *out, size_t cap, int32_t tid) {
     snprintf(out, cap, "pid:%x;cputype:100000c;cpusubtype:0;ostype:linux;vendor:unknown;endian:little;ptrsize:8;",
@@ -1112,18 +1114,20 @@ static const GdbRspArchOps aarch64_gdb_ops = {
     .get_pc = aarch64_gdb_get_pc,
 };
 
+const GdbRspArchOps *aarch64_gdb_arch_ops(void) { return &aarch64_gdb_ops; }
+
 int aarch64_shadow_gdb_init(AArch64ShadowSpace *engine, int port, int diagnostic_fd) {
-    g_aarch64_gdb_engine = engine;
-    return gdb_rsp_init(port, engine->host->memory, &aarch64_gdb_ops, aarch64_gdb_invalidate, FN_CODE_SIZE,
-                        diagnostic_fd);
+    static const GdbRspEngineOps ops = {
+        .invalidate_locked = aarch64_gdb_invalidate, .unlock = aarch64_gdb_unlock, .lock = aarch64_gdb_lock};
+    return gdb_rsp_init(port, engine->host->memory, &aarch64_gdb_ops, &ops, engine, FN_CODE_SIZE, diagnostic_fd);
 }
 
 void aarch64_shadow_gdb_stop_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t *guest_pc,
-                                    int signal_num, int is_swbreak, int32_t tid) {
-    g_aarch64_gdb_engine = engine;
+                                    int signal_num, int is_swbreak, KernelTask *task) {
+    gdb_rsp_set_engine(engine, task);
     GuestContext regs = {.v = state->saved_v};
     aarch64_shadow_save_context(&regs, state, *guest_pc);
-    gdb_rsp_stop_context(&regs, guest_pc, signal_num, is_swbreak, tid);
+    gdb_rsp_stop_context(&regs, guest_pc, signal_num, is_swbreak, task);
     *guest_pc = aarch64_shadow_load_context(state, &regs);
 }
 
@@ -1133,11 +1137,10 @@ static uintptr_t enter_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadStat
 retry:
     guest_pc = recover_pc(engine, state, guest_pc);
     if (gdb_rsp_active() && state) {
-        g_aarch64_gdb_engine = engine;
-        int32_t tid = engine->host->task(state)->tid;
+        gdb_rsp_set_engine(engine, engine->host->task(state));
         GuestContext regs = {.v = state->saved_v};
         aarch64_shadow_save_context(&regs, state, guest_pc);
-        if (gdb_rsp_before_enter_context(&regs, &guest_pc, tid)) {
+        if (gdb_rsp_before_enter_context(&regs, &guest_pc, engine->host->task(state))) {
             guest_pc = aarch64_shadow_load_context(state, &regs);
         }
     }
@@ -1149,7 +1152,7 @@ retry:
     size_t need = SPACE_MIN_CODE;
     AArch64ShadowPage *page;
     // Each time again: the lock may have been let go, and guest memory changed meanwhile.
-    while (guest_memory_prefix(engine->host->memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_EXEC) == FN_CODE_SIZE) {
+    while (guest_memory_piece_prefix(engine->host->memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_EXEC) == FN_CODE_SIZE) {
         page = published_page(engine, unit);
         if (page) goto found;
         if (shadow_translation_wait_for(&engine->translations, unit)) continue;
@@ -1160,7 +1163,7 @@ retry:
     drop_return_stacks(engine);
     return 0;
 found:
-    if (gdb_rsp_active() && state) gdb_rsp_after_enter_locked();
+    if (gdb_rsp_active() && state) gdb_rsp_after_enter_locked(engine->host->task(state));
     if (state) {
         uint64_t recovered = recover_pc(engine, state, guest_pc);
         if (recovered != guest_pc) {
@@ -1411,19 +1414,24 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
     aarch64_shadow_leave_locked(state);
     guest_pc = recover_pc(engine, state, guest_pc);
     // A fault the worker left here (aarch64_shadow_defer_fault), with the guest's registers in the
-    // state now: its address the guest's.
-    int fault = state->fault_signal;
-    if (fault) {
+    // state now: its address the guest's, read from guest code under the host's lock.
+    KernelGuestFault fault = {.signal = state->fault_signal};
+    if (fault.signal) {
         state->fault_signal = 0;
-        uint64_t address = aarch64_shadow_fault_address(engine, state, guest_pc, state->fault_address);
-        if (engine->host->fault) engine->host->fault(state, fault, state->fault_code, address);
+        fault.code = state->fault_code;
+        fault.address = aarch64_shadow_fault_address(engine, state, guest_pc, state->fault_address);
+        fault.precise = 1;
     }
     int fault_sig = gdb_rsp_take_fault();
-    if (fault_sig > 0 && gdb_rsp_active()) {
-        aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, fault_sig, 0, engine->host->task(state)->tid);
-    }
-    guest_pc = aarch64_shadow_safe_point(engine->host->task(state), state, guest_pc);
-    if (engine->host->ended && engine->host->task(state)->exiting) engine->host->ended(state);
+    if (fault_sig > 0 && gdb_rsp_active())
+        aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, fault_sig, 0, engine->host->task(state));
+    unlock_engine(engine);
+    // Out of translated code, the thread is the kernel's.
+    GuestContext regs;
+    aarch64_shadow_save_context(&regs, state, guest_pc);
+    engine->host->safe_point(state, &regs, fault.signal ? &fault : NULL);
+    guest_pc = aarch64_shadow_load_context(state, &regs);
+    lock_engine(engine);
     uintptr_t shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
     engine->host->unlock();
     if (!shadow) engine->host->fatal(guest_pc, guest_pc, LINUX_SIGSEGV_, "invalid async signal target PC");
@@ -1432,29 +1440,44 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
 
 uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind) {
     AArch64ShadowSpace *engine = state->engine;
-    uint64_t pc;
+    uint64_t pc = guest_pc + 4; // FN_TRAP_SYNC: leaving dropped what the thread named: on after the barrier
     lock_engine(engine);
     aarch64_shadow_leave_locked(state);
-    uintptr_t shadow = 0;
+    int resumes = kind == FN_TRAP_SYNC;
     if (kind == FN_TRAP_DEBUG_BREAK || kind == FN_TRAP_DEBUG_STEP) {
-        aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, LINUX_SIGTRAP_, kind == FN_TRAP_DEBUG_BREAK,
-                                       engine->host->task(state)->tid);
-        shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
-    } else if (kind == FN_TRAP_SYNC) // leaving dropped what the thread named: on after the barrier
-        shadow = aarch64_shadow_enter_locked(engine, state, guest_pc + 4);
-    else if (gdb_rsp_active()) {
+        // A step's translation is the page's for every thread: only the thread that steps stops.
+        if (kind == FN_TRAP_DEBUG_BREAK || gdb_rsp_stepping(engine->host->task(state)))
+            aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, LINUX_SIGTRAP_, kind == FN_TRAP_DEBUG_BREAK,
+                                           engine->host->task(state));
+        pc = guest_pc;
+        resumes = 1;
+    } else if (kind == FN_TRAP_ILLEGAL) {
+        // An instruction the guest's CPU model lacks: SIGILL with ILL_ILLOPN and si_addr at it, its
+        // handler entered with the registers as they were before it, as Linux's force_sig_fault
+        // does for an undefined instruction.
+        enum { ILL_ILLOPN_ = 2 };
+        unlock_engine(engine);
+        GuestContext regs;
+        aarch64_shadow_save_context(&regs, state, guest_pc);
+        KernelGuestFault fault = {.signal = LINUX_SIGILL_, .code = ILL_ILLOPN_, .address = guest_pc, .precise = 1};
+        engine->host->safe_point(state, &regs, &fault);
+        pc = aarch64_shadow_load_context(state, &regs);
+        lock_engine(engine);
+        resumes = 1;
+    } else if (kind != FN_TRAP_SYNC && gdb_rsp_active()) {
+        // What would end the guest stops it for the debugger instead.
         int sig = kind == FN_TRAP_BRK ? LINUX_SIGTRAP_ : LINUX_SIGILL_;
-        aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, sig, 0, engine->host->task(state)->tid);
-        shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
-    } else if (!aarch64_shadow_trap_signal(engine->host->task(state), state, guest_pc, kind, &pc))
-        shadow = aarch64_shadow_enter_locked(engine, state, pc);
+        aarch64_shadow_gdb_stop_locked(engine, state, &guest_pc, sig, 0, engine->host->task(state));
+        pc = guest_pc;
+        resumes = 1;
+    }
+    uintptr_t shadow = resumes ? aarch64_shadow_enter_locked(engine, state, pc) : 0;
     engine->host->unlock();
     if (shadow) return shadow;
     if (kind == FN_TRAP_SYNC) engine->host->fatal(guest_pc + 4, guest_pc + 4, LINUX_SIGSEGV_, "invalid instruction fetch");
+    if (kind == FN_TRAP_ILLEGAL) engine->host->fatal(pc, pc, LINUX_SIGSEGV_, "invalid signal handler PC");
     if (kind == FN_TRAP_RAW_SVC) engine->host->fatal(guest_pc, 0, LINUX_SIGILL_, "expected Linux SVC");
     if (kind == FN_TRAP_BRK) engine->host->fatal(guest_pc, guest_pc, LINUX_SIGTRAP_, "guest BRK");
-    if (kind == FN_TRAP_ILLEGAL)
-        engine->host->fatal(guest_pc, guest_pc, LINUX_SIGILL_, "an instruction the guest's CPU lacks");
     engine->host->fatal(guest_pc, guest_pc, LINUX_SIGILL_, "unsupported instruction");
 }
 
@@ -1471,8 +1494,8 @@ uint64_t aarch64_shadow_fault_address(AArch64ShadowSpace *engine, const AArch64T
     // virtual; SP the host's).
     const GuestMemory *memory = engine->host->memory;
     uint32_t insn;
-    if (guest_memory_prefix(memory, (GuestAddress){guest_pc}, sizeof(insn), GUEST_EXEC) != sizeof(insn)) return at;
-    memcpy(&insn, guest_memory_data(memory, guest_pc), sizeof(insn));
+    if (guest_memory_piece_prefix(memory, (GuestAddress){guest_pc}, sizeof(insn), GUEST_EXEC) != sizeof(insn)) return at;
+    guest_memory_read(memory, guest_pc, &insn, sizeof(insn));
     AArch64StoreRegs regs = {.sp = aarch64_guest_sp(state)};
     memcpy(regs.x, state->saved_x, sizeof(regs.x));
     regs.x[18] = state->virt_x[0];
@@ -1570,6 +1593,7 @@ void aarch64_shadow_rebind(AArch64ShadowSpace *engine, const AArch64ShadowHost *
 }
 
 void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
+    gdb_rsp_fork_child(); // a debugger's session stays with the parent
     // Shared mappings stay what they were across the fork: their watches are undone. The child's
     // private memory has the guest's own protection.
     shadow_watch_forked(&engine->watch);

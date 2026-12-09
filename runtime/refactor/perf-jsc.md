@@ -4,7 +4,7 @@
 
 ## 怎么量的
 
-只在本容器上量：4 核、共享、Firecracker 客户机，没有硬件计数器。
+只在本容器上量：4 核、共享的虚拟机，没有硬件计数器。
 
 - 负载：`tests/perf/jsc_mt.js`（每轮起 4 个 test262 agent，每个 agent 一个新 VM，跑同一份 Octane 风格的混合计算；稳态是第 3 轮以后的中位数）；单线程对照是同一个 `work()` 在主线程里跑 12 轮（不提交，脚本见下）；剖析时把轮数改成 30，让稳态占大头。
 - 宿主侧：`perf record -e cpu-clock`（`--call-graph dwarf` 看调用者）、`strace -c -f`、`perf probe` 在 worker 的 `handle_syscall` 上数 guest 系统调用。

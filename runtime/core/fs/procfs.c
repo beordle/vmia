@@ -727,14 +727,14 @@ static int process_entries_of(const Target *target, KernelDirEntry **entries, si
 
 // A procfs mount lives in a worker, but self refers to the calling task's
 // active file state. An inline process can use a different table or cwd.
-static const GuestHost *proc_host(const KernelProcFs *fs) {
+static KernelFiles *proc_files(const KernelProcFs *fs) {
     KernelTask *task = kernel_current;
-    return task && task->process && task->process->instance == fs->instance ? task->syscall_host : NULL;
+    return task && task->process && task->process->instance == fs->instance ? task->process->files : NULL;
 }
 
 static GuestFdTable *proc_fds(const KernelProcFs *fs) {
-    const GuestHost *host = proc_host(fs);
-    return host && host->files ? host->files : fs->files;
+    KernelFiles *files = proc_files(fs);
+    return files ? files->table : fs->files;
 }
 
 static int descriptor_entries(const KernelProcFs *fs, const Target *target, ProcessEntry kind,
@@ -1486,8 +1486,8 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
         if (target.view.process.state == KERNEL_PID_ZOMBIE || !target.view.program.exe[0]) return -LINUX_ENOENT;
         return copy_link(target.view.program.exe, out, cap);
     }
-    const GuestHost *host = proc_host(fs);
-    const KernelFiles *files = host && host->kernel_files ? host->kernel_files : fs->mounts;
+    const KernelFiles *files = proc_files(fs);
+    if (!files) files = fs->mounts;
     if (what == LINK_CWD && !slash) {
         if (!files || !files->fs->cwd.mount) return -LINUX_ENOENT;
         return copy_link(files->fs->cwd.path, out, cap);

@@ -13,10 +13,9 @@
 //   --debug window-fork=host|inprocess            with a window, a fork as the host's (for a
 //                                                 comparison), or in this host process (the default)
 //
-// The syntax is parsed here, once, for every worker: the Linux and Windows workers read the switches
-// their command line set (core/util/debug_options.h), the iOS worker those of its RunSpec, and the
-// macOS worker, whose command line is not the shared one yet (refactor/31-cli.md), the text its
-// launcher's ELFRUN_WINDOW* variables make of them (worker/darwin_aarch64.c). What a host can do with
+// The syntax is parsed here, once, for every worker: the Linux worker reads the switches its command
+// line set (core/util/debug_options.h), the iOS worker those of its RunSpec, and the Windows and
+// macOS workers those of their start record (core/instance/worker_start.h). What a host can do with
 // a valid setting (a size it cannot reserve, a kind it has no variant of) is the host's to refuse.
 //
 // This is in core, not in cli/: the macOS and iOS workers do not link the command line, and the

@@ -67,7 +67,7 @@ static int host_remap_private(const GuestMemory *memory, uint64_t target, uint64
 }
 
 static int host_reserve_guard_at(const GuestMemory *memory, uint64_t address, uint64_t size) {
-    if (darwin_guest_checkpointable()) return DARWIN_KERN_NOT_SUPPORTED;
+    if (memory->window) return DARWIN_KERN_NOT_SUPPORTED;
     if (memory->fixed_backing && address < memory->fixed_end) {
         if (address < memory->fixed_start || size > memory->fixed_end - address)
             return DARWIN_KERN_NO_SPACE;

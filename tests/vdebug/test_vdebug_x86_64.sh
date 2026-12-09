@@ -2,11 +2,11 @@
 set -eu
 
 if [ "$#" -lt 2 ]; then
-    echo "usage: sh tests/vdebug/test_vdebug_x86_64.sh ROSETTA_ELFRUN ALPINE_X64_ROOTFS" >&2
+    echo "usage: sh tests/vdebug/test_vdebug_x86_64.sh ROSETTA_VMIA ALPINE_X64_ROOTFS" >&2
     exit 2
 fi
 
-ELFRUN=$1
+VMIA=$1
 ROOTFS=$2
 PORT1=23471
 PORT2=23472
@@ -16,7 +16,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 echo "=== x86_64 Test 1: attach, disassemble, single-step, software breakpoint, continue ==="
 LOG1="$TMP/run1.log"
-ELFRUN_GDB="$PORT1" "$ELFRUN" run --rootfs "$ROOTFS" /bin/echo vdebug-x64-ok >"$LOG1" 2>&1 &
+"$VMIA" run --debug gdb="$PORT1" --root "$ROOTFS:ro" /bin/echo vdebug-x64-ok >"$LOG1" 2>&1 &
 PID1=$!
 for _ in $(seq 1 60); do
     grep -q "vdebug: listening" "$LOG1" 2>/dev/null && break
@@ -72,7 +72,7 @@ PY
 chmod +x "$CRASH_ELF"
 
 LOG2="$TMP/run2.log"
-ELFRUN_GDB="$PORT2" "$ELFRUN" run --bind-ro "$TMP" /vdebug --rootfs "$ROOTFS" /vdebug/crash_x64 >"$LOG2" 2>&1 &
+"$VMIA" run --debug gdb="$PORT2" -v "$TMP:/vdebug:ro" --root "$ROOTFS:ro" /vdebug/crash_x64 >"$LOG2" 2>&1 &
 PID2=$!
 for _ in $(seq 1 60); do
     grep -q "vdebug: listening" "$LOG2" 2>/dev/null && break

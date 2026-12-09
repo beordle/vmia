@@ -21,11 +21,12 @@
 # A  the source layout holds (tools/check_layout.sh: include directions, no host system headers in
 #    core/, abi/, arch/ and engine/, every compilation unit in sources.txt, no committed
 #    executables), and core/ compiles with the host C compiler (Linux)
-# B  core/, display/, arch/aarch64/, the aarch64 engine and macos/ compile for aarch64-macos (zig)
+# B  core/, display/, arch/aarch64/, the aarch64 engine and host/darwin/ compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
 # D  Windows ARM64 worker links (zig)
-# G  macOS workers (AArch64, and x86-64 for Rosetta) and launcher link (zig; unsigned, catches missing
-#    symbols); the iOS worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
+# G  macOS's vmia links, AArch64 and x86-64 for Rosetta, each also its instances' worker (zig;
+#    unsigned, catches missing symbols but those of the frameworks zig has no SDK for); the iOS
+#    worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios)
 # E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
@@ -33,19 +34,28 @@
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
-#    programs), and tools/globals.txt says whose each of its writable globals is
-#    (tools/check_globals.sh). Skipped on other machines.
+#    programs), tools/globals.txt says whose each of its writable globals is
+#    (tools/check_globals.sh), and gdb and lldb debug guests through --debug gdb=PORT
+#    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and either, else it says it skipped); and the
+#    by-hand migration between hosts (tests/migrate/hosts.sh) freezes and restores its guests with
+#    this worker on both sides, as a Mac carries them to and from the Rosetta worker. Skipped on
+#    other machines.
 # V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
 #    (tests/wasm/run.sh), each again recording a profile and again with the image of code made ahead
-#    of time of those profiles (vmia-aot-build, the host's C compiler); without Node (NODE, else node
+#    of time of those profiles (vmia-aot-build, the host's C compiler), and guests whose network
+#    goes through a Wisp relay on this machine, with the relay's own checks (tests/wisp/run.sh;
+#    refactor/40-wisp.md); without Node (NODE, else node
 #    on PATH) or a root file system it only builds; and the IR's WebAssembly back end agrees with the
 #    IR interpreter on random IR and on x86-64 blocks lifted from VMIA_TEST_ROOTFS's busybox
 #    (tests/wasm/ir_diff.sh; refactor/39-aot.md)
 # H  the browser page (runtime/embed/web/; refactor/39-terminals.md, section 6): tools/build_web.sh
 #    makes its static directory from VMIA_TEST_ROOTFS, and headless Chromium, driven by Playwright,
-#    opens a login shell in it, cross-origin isolated and not, types, interrupts, pastes and resizes
-#    (tests/web/run.sh), and takes a screenshot (OUT_DIR/H/page.png). Skipped without Node,
+#    opens a login shell in it, cross-origin isolated and not, types, interrupts, pastes and resizes,
+#    fetches through a Wisp relay (?wisp=) (tests/web/run.sh), and takes a screenshot
+#    (OUT_DIR/H/page.png); a busybox workload runs mostly in the shipped code made ahead of time and
+#    in what the page translated itself, and a second visit fetches and translates nothing again
+#    (refactor/39-aot.md, section 10). Skipped without Node,
 #    VMIA_TEST_ROOTFS, Playwright (PLAYWRIGHT, default: Node's global playwright) or its Chromium.
 # K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
 #    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
@@ -65,6 +75,12 @@
 # R  Retired snapshot formats (tests/snapshot-compat): the Linux x86-64 worker and, under Wine,
 #    the Windows x64 shadow worker reject the historical corpus before running guest code.
 #    Runs after M with its workers. Without Wine, the Linux worker runs alone.
+# Z  Lazy / multi-process / live-migration snapshots (tests/snapshot-lazy/run_multiprocess.sh and
+#    tests/snapshot-lazy/run_live_migration.sh): runs on Apple Silicon macOS with Node and Zig;
+#    skipped on other hosts.
+# Q  QEMU real-kernel regressions for Linux x86-64 (tests/snapshot-lazy/run_linux_qemu.sh, via
+#    qemu-system-x86_64) and ESP32-S3 (tests/snapshot-lazy/run_esp32_qemu.sh, via Espressif
+#    qemu-system-xtensa + ESP-IDF). Each sub-suite skips cleanly when its QEMU/SDK is absent.
 # U  External conformance suites (tests/external): the vendored trees match their UPSTREAM.txt digests,
 #    and the smoke subsets of LTP and gVisor, built with zig, run on x86-64 linux-native (the
 #    oracle), the Linux worker and, where wine is present, the Windows x64 worker
@@ -132,7 +148,7 @@ tests/perf/*                        -
 tests/apps/*                        -
 runtime/cli/command.*               E
 runtime/cli/embed.*                 VH
-runtime/cli/*                       -
+runtime/cli/*                       BCDGLR
 runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
 runtime/tools/wine_share.sh         S
@@ -156,10 +172,12 @@ runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
 runtime/worker/wasm_*               VH
 runtime/embed/web/*                 H
+runtime/embed/wisp/cloudflare/*     V
 runtime/embed/*                     VH
 runtime/third_party/xterm/*         H
 runtime/tools/build_web.sh          H
 tests/wasm/*                        V
+tests/wisp/*                        V
 tests/web/*                         H
 runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
@@ -169,10 +187,10 @@ runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
 runtime/tools/pack_rootfs.py        SMVH
 runtime/tools/build_windows.sh      CDNSRM
-runtime/worker/win32_*              CDWS
 runtime/worker/darwin_*             BG
 runtime/worker/ios_*                G
 runtime/build.sh                    BG
+runtime/build_rosetta_macos.sh      G
 runtime/display/*                   B
 tests/core/*                        EX
 tests/cli/*                         E
@@ -186,9 +204,17 @@ tests/linux/known_failures.sh       LS
 tests/linux/*                       LK
 tests/leak/*                        K
 tests/net/*                         LN
+tests/migrate/hosts.sh              L
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
+tests/snapshot-lazy/run_*_qemu.sh   Q
+tests/snapshot-lazy/*               Z
+runtime/host/esp32/*                Q
+runtime/embed/esp32/*               Q
+runtime/worker/esp32_*              Q
 tests/external/*                    U
+tests/vdebug/*                      L
+tools/vtrace_darwin/*               -
 '
 
 # The default level: the letters that the changes since the merge base with CHECK_BASE (default:
@@ -328,8 +354,8 @@ check_A() {
 
 check_B() {
     need_zig B || return 0
-    # Select the AArch64 host programs so the x86_64 Darwin worker stays out of this compile.
-    darwin_files=$(runtime_target_sources "$runtime" darwin-worker darwin-launcher darwin-fetch) || {
+    # The AArch64 vmia: the x86-64 one, which shares its Darwin files, is G's.
+    darwin_files=$(runtime_target_sources "$runtime" darwin-vmia) || {
         fail B "macOS source manifest"
         return
     }
@@ -340,7 +366,7 @@ check_B() {
     files=$(printf '%s\n' "$files" | LC_ALL=C sort -u)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
-        $(runtime_cflags "$runtime" host-darwin fetch)
+        $(runtime_target_cflags "$runtime" darwin-vmia)
     if [ -n "${MACOS_SDK:-}" ]; then
         set -- "$@" -isysroot "$MACOS_SDK" -isystem "$MACOS_SDK/usr/include"
     else
@@ -358,29 +384,35 @@ check_G() {
         set -- -isystem "$runtime/tools/macos-sdk-stubs"
     fi
     g_failed=
-    for name in worker launcher; do
-        files=$(runtime_target_sources "$runtime" "darwin-$name")
-        cflags=$(runtime_target_cflags "$runtime" "darwin-$name")
-        # shellcheck disable=SC2086 # word lists; paths contain no spaces
-        if ! "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags \
-                $files -o "$out/G/$name" >"$out/G/$name.log" 2>&1; then
-            sed 's/^/    /' "$out/G/$name.log" | tail -n 30
-            g_failed="$g_failed $name"
-        fi
-    done
-    # The x86-64 worker that Rosetta runs. zig's Mach-O linker takes no x86-64 assembly (its
+    # zig has no macOS SDK to link the frameworks with: their symbols are the only ones that may be
+    # undefined (`xcrun clang` links them in build.sh).
+    frameworks='^_\{0,1\}k\{0,1\}\(CF\|Sec\|IO\)'
+    files=$(runtime_target_sources "$runtime" darwin-vmia)
+    cflags=$(runtime_target_cflags "$runtime" darwin-vmia)
+    log="$out/G/vmia.log"
+    # shellcheck disable=SC2086 # word lists; paths contain no spaces
+    "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags $files \
+        -o "$out/G/vmia" >"$log" 2>&1 || true
+    missing=$(sed -n 's/.*undefined symbol: _\{0,1\}\([A-Za-z0-9_]*\).*/\1/p' "$log" | grep -v "$frameworks" || true)
+    other=$(grep 'error:' "$log" | grep -v 'undefined symbol' || true)
+    if [ -n "$missing$other" ]; then
+        printf '%s\n' $missing "$other" | sed 's/^/    /' | tail -n 30
+        g_failed="$g_failed vmia"
+    fi
+    # The x86-64 vmia that Rosetta runs. zig's Mach-O linker takes no x86-64 assembly (its
     # branch relocations), so the assembly is only assembled, and the rest links with nothing
-    # undefined but what the assembly defines.
-    files=$(runtime_target_sources "$runtime" darwin-x86_64-worker)
-    cflags=$(runtime_target_cflags "$runtime" darwin-x86_64-worker)
-    log="$out/G/x86_64-worker.log"
+    # undefined but what the assembly and the frameworks define.
+    files=$(runtime_target_sources "$runtime" darwin-x86_64-vmia)
+    cflags=$(runtime_target_cflags "$runtime" darwin-x86_64-vmia)
+    log="$out/G/x86_64-vmia.log"
     assembly=$(printf '%s\n' $files | grep '\.S$' || true)
     # shellcheck disable=SC2086
     sed -n 's/^\.globl X86_SYM(\([A-Za-z0-9_]*\)).*/\1/p' $assembly | LC_ALL=C sort -u >"$out/G/defined"
     # shellcheck disable=SC2086
     "$zig" cc -target x86_64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags \
-        $(printf '%s\n' $files | grep -v '\.S$') -o "$out/G/x86_64-worker" >"$log" 2>&1 || true
-    sed -n 's/.*undefined symbol: _\{0,1\}\([A-Za-z0-9_]*\).*/\1/p' "$log" | LC_ALL=C sort -u >"$out/G/undefined"
+        $(printf '%s\n' $files | grep -v '\.S$') -o "$out/G/x86_64-vmia" >"$log" 2>&1 || true
+    sed -n 's/.*undefined symbol: _\{0,1\}\([A-Za-z0-9_]*\).*/\1/p' "$log" | grep -v "$frameworks" |
+        LC_ALL=C sort -u >"$out/G/undefined"
     missing=$(LC_ALL=C comm -23 "$out/G/undefined" "$out/G/defined")
     other=$(grep 'error:' "$log" | grep -v 'undefined symbol' || true)
     # shellcheck disable=SC2086
@@ -391,18 +423,19 @@ cannot assemble $assembly"
     fi
     if [ -n "$missing$other" ]; then
         printf '%s\n' $missing "$other" | sed 's/^/    /' | tail -n 30
-        g_failed="$g_failed x86_64-worker"
+        g_failed="$g_failed x86_64-vmia"
     fi
     check_ios "$@" || g_failed="$g_failed ios-worker"
     if [ -z "$g_failed" ]; then pass G; else fail G "Darwin link:$g_failed"; fi
 }
 
 # The iOS worker (target ios-aarch64-worker, refactor/06-hosts.md section 6.4), part of G. zig ships
-# no iOS SDK: every file is compiled for aarch64-ios against the Darwin headers zig ships for macOS
-# (which carry the iOS availability of each declaration, so what iOS lacks fails to compile), or
-# against IOS_SDK when it is set, and archived into the static library an app links. zig has no
-# iOS libSystem to link with, so the same files are also linked for aarch64-macos with a caller of
-# every call of worker/ios_aarch64.h: nothing the library calls is missing from the runtime.
+# no iOS SDK: every file is compiled for aarch64-ios 18.0 (refactor/06-hosts.md section 6.4) against
+# the Darwin headers zig ships for macOS (which carry the iOS availability of each declaration, so
+# what iOS 18.0 lacks fails to compile), or against IOS_SDK when it is set, and archived into the
+# static library an app links. zig has no iOS libSystem to link with, so the same files are also
+# linked for aarch64-macos with a caller of every call of worker/ios_aarch64.h: nothing the library
+# calls is missing from the runtime.
 # Arguments: the SDK options check_G uses for macOS.
 check_ios() {
     dir="$out/G/ios"
@@ -413,10 +446,19 @@ check_ios() {
         sdk="-isysroot $IOS_SDK"
     else
         zig_lib=$("$zig" env | sed -n 's/.*lib_dir"\{0,1\} *[=:] *"\([^"]*\)".*/\1/p')
-        sdk="-isystem $zig_lib/libc/include/any-darwin-any -isystem $runtime/tools/macos-sdk-stubs"
+        # zig 0.15 keeps the Darwin headers in any-macos-any; later releases name it any-darwin-any.
+        darwin=
+        for name in any-macos-any any-darwin-any; do
+            if [ -d "$zig_lib/libc/include/$name" ]; then darwin="$zig_lib/libc/include/$name"; break; fi
+        done
+        if [ -z "$darwin" ]; then
+            echo "    no Darwin headers under $zig_lib/libc/include"
+            return 1
+        fi
+        sdk="-isystem $darwin -isystem $runtime/tools/macos-sdk-stubs"
     fi
     # shellcheck disable=SC2086 # word lists; paths contain no spaces
-    if ! objects=$(objects_compile "$dir" "$zig" cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror \
+    if ! objects=$(objects_compile "$dir" "$zig" cc -target aarch64-ios.18.0 -std=c11 -O2 -Wall -Wextra -Werror \
             -I "$runtime" $sdk $cflags -- $files); then
         # shellcheck disable=SC2086
         objects_failed "$dir" $files | tail -n 30
@@ -493,7 +535,7 @@ check_V() {
 check_H() {
     need_zig H || return 0
     if ZIG="$zig" sh "$runtime/../tests/web/run.sh" "$out/H" >"$out/H.log" 2>&1; then
-        grep -E '^web: .*(skipped|screenshot)' "$out/H.log" | sed 's/^/    /' || :
+        grep -E '^web: .*(skipped|screenshot|aot: workload)' "$out/H.log" | sed 's/^/    /' || :
         pass H
     else
         sed 's/^/    /' "$out/H.log" | tail -n 30
@@ -544,8 +586,27 @@ check_L() {
         elif ! sh "$runtime/tools/check_globals.sh" "$out/L/obj" >>"$out/L.log" 2>&1; then
             grep '^check_globals' "$out/L.log" | sed 's/^/    /'
             fail L "the scope of the worker's globals (tools/globals.txt)"
-        else
+        elif ! { rm -rf "$out/L/hosts" && ZIG="$zig" sh "$runtime/../tests/migrate/hosts.sh" prepare "$out/L/hosts" &&
+                 sh "$runtime/../tests/migrate/hosts.sh" freeze "$out/L/vmia" "$out/L/hosts" &&
+                 sh "$runtime/../tests/migrate/hosts.sh" restore "$out/L/vmia" "$out/L/hosts"; } >"$out/L.hosts.log" 2>&1; then
+            sed 's/^/    /' "$out/L.hosts.log" | tail -n 40
+            fail L "migration between hosts, by hand (tests/migrate/hosts.sh)"
+        elif [ -z "${VMIA_TEST_ROOTFS:-}" ]; then
+            echo "    vdebug: skipped (no VMIA_TEST_ROOTFS)"
             pass L
+        else
+            vdebug_status=0
+            sh "$runtime/../tests/vdebug/run.sh" "$out/L/vmia" "$VMIA_TEST_ROOTFS" "$out/L/vdebug" \
+                >"$out/L.vdebug.log" 2>&1 || vdebug_status=$?
+            if [ "$vdebug_status" -eq 0 ]; then
+                pass L
+            elif [ "$vdebug_status" -eq 77 ]; then
+                sed 's/^/    /' "$out/L.vdebug.log"
+                pass L
+            else
+                sed 's/^/    /' "$out/L.vdebug.log" | tail -n 40
+                fail L "the debugger's server (tests/vdebug/run.sh)"
+            fi
         fi
     fi
 }
@@ -789,6 +850,51 @@ check_U() {
     fi
 }
 
+check_Z() {
+    if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
+        skip Z 'requires Apple Silicon macOS (Rosetta + arm64 workers)'
+        return
+    fi
+    if ! command -v "${NODE:-node}" >/dev/null 2>&1; then
+        skip Z 'node not found'
+        return
+    fi
+    if sh "$runtime/../tests/snapshot-lazy/run_multiprocess.sh" >"$out/Z.log" 2>&1 &&
+       sh "$runtime/../tests/snapshot-lazy/run_live_migration.sh" >>"$out/Z.log" 2>&1; then
+        pass Z
+    else
+        fail Z "see $out/Z.log"
+    fi
+}
+
+check_Q() {
+    ran=0
+    : >"$out/Q.log"
+    if command -v "${QEMU_X86_64:-qemu-system-x86_64}" >/dev/null 2>&1; then
+        ran=1
+        if ! sh "$runtime/../tests/snapshot-lazy/run_linux_qemu.sh" >>"$out/Q.log" 2>&1; then
+            fail Q "linux qemu failed (see $out/Q.log)"
+            return
+        fi
+    else
+        echo "run_linux_qemu: skipped (qemu-system-x86_64 not found)" >>"$out/Q.log"
+    fi
+    if [ -f "${ESP_IDF:-$HOME/esp/esp-idf}/export.sh" ]; then
+        ran=1
+        if ! sh "$runtime/../tests/snapshot-lazy/run_esp32_qemu.sh" >>"$out/Q.log" 2>&1; then
+            fail Q "esp32 qemu failed (see $out/Q.log)"
+            return
+        fi
+    else
+        echo "run_esp32_qemu: skipped (ESP_IDF not found)" >>"$out/Q.log"
+    fi
+    if [ "$ran" -eq 0 ]; then
+        skip Q 'neither qemu-system-x86_64 nor ESP-IDF found'
+    else
+        pass Q
+    fi
+}
+
 # The checks run in stages, each check of a stage in parallel: first those that only build or
 # run unit tests, then those that run guest programs (L, K, S, N, M, U), so that the guests' timeouts do
 # not compete with the builds for the CPU, then R, which restores with M's workers, then the
@@ -843,8 +949,8 @@ run_stage A B G C D V E W X
 report_stage A B G C D V E W X
 run_stage L K S N M H
 report_stage L K S N M H
-run_stage R
-report_stage R
+run_stage R Z Q
+report_stage R Z Q
 run_stage P
 report_stage P
 run_stage T

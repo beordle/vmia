@@ -15,6 +15,7 @@
 #include "../ir/ir.h"
 #include "../ir/ir_interp.h"
 #include "../../abi/cpu_model.h"
+#include "../../abi/guest_abi.h"
 #include "../../abi/x86_64/context.h"
 
 #include <stddef.h>
@@ -124,6 +125,7 @@ enum {
     X86_HELPER_SSE = 5,
     X86_HELPER_X87 = 6,
     X86_HELPER_X87_STORE = 7,
+    X86_HELPER_SSE_EXACT = 8,
     X86_HELPER_COUNT
 };
 extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];
@@ -131,6 +133,14 @@ extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];
 // A state as a new thread's would be: registers 0, the x87 and SSE control words at their reset
 // values (FCW 0x37f, MXCSR 0x1f80), RFLAGS 0x202.
 void x86_cpu_state_init(X86CpuState *s, const X86CpuEnv *env);
+// Binds the execution environment without resetting architectural registers.
+void x86_cpu_state_set_env(X86CpuState *s, const X86CpuEnv *env);
+// Atomically restores a snapshot thread's full architectural state (GPR/RIP/RFLAGS/XSAVE +
+// fs_base/gs_base) and binds `env`, trimming host-only XSTATE_BV bits for x86-64-v2 baselines.
+// Returns 0 on success or a negative Linux errno.
+int x86_cpu_state_restore(X86CpuState *s, GuestContext *ctx, unsigned char xsave[576], const X86CpuEnv *env,
+                          const GuestAbi *abi, const unsigned char *encoded, size_t encoded_size,
+                          uint64_t fs_base, uint64_t gs_base);
 
 uint64_t x86_cpu_state_rflags(const X86CpuState *s);
 void x86_cpu_state_set_rflags(X86CpuState *s, uint64_t rflags);

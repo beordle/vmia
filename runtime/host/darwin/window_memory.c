@@ -12,7 +12,7 @@
 
 #include <errno.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
+#include "darwin_vm.h"
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,14 +72,13 @@ static GuestWindowHost window_host = {
 
 // A window's guest addresses start where Linux's mmap_min_addr does.
 //
-// The checkpoint reservation is a window whose view is all zero (guest_window_host gives the guest's
-// own address, guest_window_each_piece one piece), at a fixed address so that a snapshot's addresses
-// are the same on every Mac: 0x8000000000 (512 GiB), above where macOS puts a process's image, its
-// libraries and its malloc zones' first memory, below its nano zone (96 TiB). 8 GiB, which is what it
-// takes from the worker's own address space; a guest that needs more runs in a window. One per host
-// process (`reserved_taken`, under its lock).
+// The checkpoint arena is an identity window (guest_window_host gives the guest's own address,
+// guest_window_each_piece one piece) matching core/mm's unified cross-host layout
+// [MM_ARENA, MM_ARENA_END) (16 TiB to 80 TiB: above macOS's low images/libraries/heaps and below
+// its 96 TiB nano malloc zone). Mappings are placed on demand with MAP_FIXED and released with
+// munmap (no upfront 64 TiB reservation), so Linux/macOS/Windows/iOS/WASM snapshots share one
+// guest address layout. One per host process (`reserved_taken`).
 enum { WINDOW_LOW = 0x10000 };
-static const uint64_t reserved_base = UINT64_C(0x8000000000), reserved_size = UINT64_C(8) << 30;
 static int reserved_taken;
 
 static int window_host_init(void) {
@@ -105,11 +104,25 @@ int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size) {
     darwin_space_init(space, page_size);
     int error = window_host_init();
     if (error) return error;
-    // Only where the host has nothing.
-    if (reserved_taken || host_reserve_at((uintptr_t)reserved_base, reserved_size)) return -LINUX_ENOMEM;
+    if (reserved_taken) return -LINUX_ENOMEM;
     reserved_taken = 1;
-    set_up(space, DARWIN_SPACE_RESERVED, reserved_base, reserved_base + reserved_size, reserved_base + reserved_size);
+    set_up(space, DARWIN_SPACE_RESERVED, MM_ARENA, MM_ARENA_END, MM_ARENA_END);
     return 0;
+}
+
+// Only the kind changes: what owns the space, and the files it keeps, stay.
+void darwin_space_fit(DarwinGuestSpace *space, int fixed) {
+    if (space->kind == DARWIN_SPACE_RESERVED && space->size) return; // owned in-process clone
+    int reserve = space->snapshots && !fixed;
+    if (space->kind == DARWIN_SPACE_RESERVED && !reserve) {
+        reserved_taken = 0;
+        space->kind = DARWIN_SPACE_HOST;
+        space->low = space->high = space->top = space->next = 0;
+    } else if (space->kind == DARWIN_SPACE_HOST && reserve) {
+        if (window_host_init() || reserved_taken) return;
+        reserved_taken = 1;
+        set_up(space, DARWIN_SPACE_RESERVED, MM_ARENA, MM_ARENA_END, MM_ARENA_END);
+    }
 }
 
 int darwin_space_init_linear(DarwinGuestSpace *space, size_t page_size, uint64_t size) {
@@ -140,6 +153,14 @@ int darwin_space_init_like(DarwinGuestSpace *space, const DarwinGuestSpace *mode
     switch (model->kind) {
     case DARWIN_SPACE_LINEAR: return darwin_space_init_linear(space, page, model->size);
     case DARWIN_SPACE_CHUNKED: return darwin_space_init_chunked(space, page, model->shift, model->arena);
+    case DARWIN_SPACE_RESERVED: {
+        // An in-process clone of the unified [MM_ARENA, MM_ARENA_END) identity arena (e.g.
+        // hv_aarch64 fork): use a chunked guest window so the child keeps identical 47-bit guest
+        // virtual addresses backed by its own isolated host pages.
+        int error = darwin_space_init_chunked(space, page, 30, UINT64_C(8) << 30);
+        if (!error) space->snapshots = model->snapshots;
+        return error;
+    }
     default: darwin_space_init(space, page); return -LINUX_ENOTSUP;
     }
 }
@@ -166,7 +187,9 @@ int darwin_space_forked(DarwinGuestSpace *child, const DarwinGuestSpace *parent)
 
 int darwin_space_managed(const DarwinGuestSpace *space) { return space->kind != DARWIN_SPACE_HOST; }
 
-int darwin_space_identity(const DarwinGuestSpace *space) { return space->kind == DARWIN_SPACE_RESERVED; }
+int darwin_space_identity(const DarwinGuestSpace *space) {
+    return space->kind == DARWIN_SPACE_RESERVED && !space->size;
+}
 
 const GuestWindow *darwin_space_window(const DarwinGuestSpace *space) {
     return guest_window_active(&space->window.view) ? &space->window.view : NULL;
@@ -202,14 +225,17 @@ static int map_piece(void *host, uint64_t guest, uint64_t size, void *context) {
 }
 
 static int unmap_piece(void *host, uint64_t guest, uint64_t size, void *context) {
-    (void)guest, (void)context;
+    (void)guest;
+    const DarwinGuestSpace *space = context;
+    if (space->kind == DARWIN_SPACE_RESERVED)
+        return munmap(host, (size_t)size) ? -linux_errno_from_posix(errno) : 0;
     return reserve(host, (size_t)size);
 }
 
-// [start, start + size) reserved again.
+// [start, start + size) unmapped (identity arena) or reserved again (window).
 static int unmap_range(DarwinGuestSpace *space, uint64_t start, uint64_t size) {
     darwin_advice_unmapped(&space->advice, start, size);
-    return guest_window_each_piece(&space->window.view, start, size, unmap_piece, NULL);
+    return guest_window_each_piece(&space->window.view, start, size, unmap_piece, space);
 }
 
 // [start, start + size) mapped as mmap(2) maps, piece by piece, its chunks given slots first; a
@@ -244,17 +270,24 @@ void *darwin_space_map(DarwinGuestSpace *space, void *hint, size_t size, int pro
                        off_t offset) {
     if (!darwin_space_managed(space)) return mmap(hint, size, protection, flags, fd, offset);
     uint64_t mask = window_host.page_size - 1, start = (uintptr_t)hint;
+    int from_top = 0;
     if (!size || size > space->high - space->low) {
         errno = ENOMEM;
         return MAP_FAILED;
     }
     if (!(flags & MAP_FIXED)) {
         uint64_t aligned = (size + mask) & ~mask;
-        if (aligned > space->next - space->low) {
-            errno = ENOMEM;
-            return MAP_FAILED;
+        if (start && start >= space->low && aligned <= space->high - start && !(start & mask) &&
+            mm_range_free(&space->memory, start, aligned)) {
+            // Honour a free non-fixed hint (e.g. MM_ARENA_PROGRAMS for PIE so brk grows upward).
+        } else {
+            if (aligned > space->next - space->low) {
+                errno = ENOMEM;
+                return MAP_FAILED;
+            }
+            start = space->next - aligned;
+            from_top = 1;
         }
-        start = space->next - aligned;
     }
     if (start < space->low || start > space->high - size || (start & mask)) {
         errno = ENOMEM;
@@ -266,7 +299,7 @@ void *darwin_space_map(DarwinGuestSpace *space, void *hint, size_t size, int pro
         if (!errno) errno = error == -LINUX_ENOMEM ? ENOMEM : EINVAL; // else the host's call's own
         return MAP_FAILED;
     }
-    if (!(flags & MAP_FIXED)) space->next = start; // a fixed program's segments lie where they are
+    if (from_top) space->next = start; // a fixed or hinted placement leaves the top-down cursor
     return (void *)(uintptr_t)start;
 }
 
@@ -362,7 +395,8 @@ static const MmHost window_mm_host = {.map = window_map, .unmap = window_unmap, 
                                       .untouched = window_untouched};
 
 MmSpace darwin_space_mm(DarwinGuestSpace *space) {
-    return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high, .use_window_arena = 1,
+    return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high,
+                     .use_window_arena = space->kind != DARWIN_SPACE_RESERVED,
                      .arena_end = space->kind == DARWIN_SPACE_CHUNKED ? space->window.arena_end : 0,
                      .host = &window_mm_host, .context = space};
 }

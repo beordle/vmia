@@ -52,8 +52,6 @@ enum {
     KERNEL_BROKER_AUDIO_SELECT = 12,
     // HOLD with a second reply handle, whose last close also retires the hold.
     KERNEL_BROKER_HOLD_GUARDED = 13,
-    // Replace the transport of a guarded hold. The new native handle travels with the request.
-    KERNEL_BROKER_REPLACE_GUARDED = 14,
     // Connect the description `handle` (kernel_broker_socket_key) through the instance's proxy:
     // a KernelDialRequest (core/net/dialer.h) follows the request. The reply says the dial
     // started; its end comes in the description's shared socket state.

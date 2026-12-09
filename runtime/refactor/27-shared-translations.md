@@ -140,7 +140,7 @@
 
 ## 11. 第二步的实现（Windows x64）
 
-代码：`worker/win32_x86_64.c`（"Shared banks" 一节：`shared_create`、`shared_join`、`shared_map`）、`engine/shadow/x86_64.c`（`stop_in_shared_locked`、`x86_shadow_mapped_images`、`leaving_with_memory`）、`core/instance/code_share.h`、`host/win32/launcher.c`（把 `ELFRUN_SHADOW_SHARE` 交给 worker）。测试：`runtime/tools/wine_share.sh`。Linux 的行为不变。Windows ARM64 用的是另一个引擎，只要求能编译。
+代码：`host/win32/shadow_x86_64.c`（"Shared banks" 一节：`shared_create`、`shared_join`、`shared_map`）、`engine/shadow/x86_64.c`（`stop_in_shared_locked`、`x86_shadow_mapped_images`、`leaving_with_memory`）、`core/instance/code_share.h`、`host/win32/launcher.c`（把 `ELFRUN_SHADOW_SHARE` 交给 worker）。测试：`runtime/tools/wine_share.sh`。Linux 的行为不变。Windows ARM64 用的是另一个引擎，只要求能编译。
 
 与第 8 节的设计不同、或那里没说到的地方：
 
@@ -343,7 +343,7 @@ arm64 引擎（macOS、Windows ARM64）按 1 KiB 的单元翻译。它经第 14 
 
 **没有做的**：
 
-- iOS 的签名和打包：映像作为 app 包里签名的代码（framework 的代码段，或签名的独立文件）、bank 头作为签名的代码（跳板地址放数据页，第 13 节 2（b））；没有 iOS 宿主。
+- iOS 的签名和打包：映像作为 app 包里签名的代码（`.framework` 的代码段；iOS 上只有签名的 Mach-O 页能执行，签名的独立文件不行，见 39 第 7 节）、bank 头作为签名的代码（跳板地址放数据页，第 13 节 2（b））；没有 iOS 宿主。
 - 真正的 worker 没有接：没有能跑 arm64 引擎的 Linux worker；macOS worker 的共享 bank 还没给别的进程（第 15 节），映像的映射和 `--debug` 的 profile 开关都没有接到 `host/darwin`。现在的验证是引擎级的（qemu-aarch64）。
 - 文件的内容身份由宿主给：imagefs 的每文件摘要还没有（30 号文档第 3.2 节），Linux、macOS 的宿主文件不报告内容身份（要读整个文件取摘要）。
 - 程序映像（`SHADOW_SHARE_IMAGE`）的区域没有内容身份，映像里只有私有文件映射的区域。

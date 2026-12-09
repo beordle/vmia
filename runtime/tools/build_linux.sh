@@ -29,12 +29,45 @@
 # AddressSanitizer cannot build a worker: its shadow memory lies in the guest's arena.
 set -eu
 
-if [ "$#" -ne 1 ]; then
-    printf '%s\n' 'usage: sh runtime/tools/build_linux.sh BUILD_DIR' >&2
+arch=x86_64
+out_dir=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --arch)
+            shift
+            arch=${1:?missing arch}
+            ;;
+        --arch=*)
+            arch=${1#--arch=}
+            ;;
+        -*)
+            printf '%s\n' 'usage: sh runtime/tools/build_linux.sh BUILD_DIR [--arch x86_64|aarch64]' >&2
+            exit 2
+            ;;
+        *)
+            if [ -n "$out_dir" ]; then
+                printf '%s\n' 'usage: sh runtime/tools/build_linux.sh BUILD_DIR [--arch x86_64|aarch64]' >&2
+                exit 2
+            fi
+            out_dir=$1
+            ;;
+    esac
+    shift
+done
+if [ -z "$out_dir" ]; then
+    printf '%s\n' 'usage: sh runtime/tools/build_linux.sh BUILD_DIR [--arch x86_64|aarch64]' >&2
     exit 2
 fi
-mkdir -p "$1"
-build_dir=$(CDPATH= cd -- "$1" && pwd)
+case "$arch" in
+    x86_64)  target=linux-x86_64-worker; zig_target=x86_64-linux-musl ;;
+    aarch64) target=linux-aarch64-worker; zig_target=aarch64-linux-musl ;;
+    *)
+        printf 'build_linux.sh: unsupported arch %s (expected x86_64 or aarch64)\n' "$arch" >&2
+        exit 2
+        ;;
+esac
+mkdir -p "$out_dir"
+build_dir=$(CDPATH= cd -- "$out_dir" && pwd)
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 # The compiler: CC; else one that builds for musl, the first of:
 # - zig cc (ZIG, or zig on PATH): one pinned toolchain (0.15.2) whatever the distribution, which
@@ -47,8 +80,8 @@ if [ -n "${CC:-}" ]; then
 elif zig_path=$(command -v "${ZIG:-zig}"); then
     # One word for the compiler, as every other CC is; its name starts with zig, so the object
     # cache leaves it to zig's own (tools/objects.sh).
-    cc=$build_dir/zig-cc-x86_64-linux-musl
-    printf '#!/bin/sh\nexec %s cc -target x86_64-linux-musl "$@"\n' "'$zig_path'" >"$cc.tmp"
+    cc=$build_dir/zig-cc-$zig_target
+    printf '#!/bin/sh\nexec %s cc -target %s "$@"\n' "'$zig_path'" "$zig_target" >"$cc.tmp"
     chmod +x "$cc.tmp"
     mv "$cc.tmp" "$cc"
 elif cc -dumpmachine 2>/dev/null | grep -q musl; then
@@ -62,13 +95,15 @@ else
 fi
 
 . "$runtime/tools/sources.sh"
-sources=$(runtime_target_sources "$runtime" linux-x86_64-worker)
-cflags="$(runtime_target_cflags "$runtime" linux-x86_64-worker) ${EXTRA_CFLAGS:-}"
+sources=$(runtime_target_sources "$runtime" "$target")
+cflags="$(runtime_target_cflags "$runtime" "$target") ${EXTRA_CFLAGS:-}"
 # The kernel's own headers (linux/, asm/, asm-generic/): glibc's compilers and zig cc have them,
 # but a C library that is not the system's own may come without, as musl leaves them to the
 # system (musl-gcc of musl-tools has musl's headers alone). Then the system's three, and nothing
 # else of /usr/include: glibc's headers must not mix with musl's.
-if ! printf '#include <linux/futex.h>\n#include <asm/hwcap2.h>\n' | "$cc" -E -x c - >/dev/null 2>&1; then
+hwcap_header=asm/hwcap2.h
+[ "$arch" = "aarch64" ] && hwcap_header=asm/hwcap.h
+if ! printf '#include <linux/futex.h>\n#include <%s>\n' "$hwcap_header" | "$cc" -E -x c - >/dev/null 2>&1; then
     asm=
     for directory in "/usr/include/$(uname -m)-linux-gnu/asm" /usr/include/asm; do
         if [ -d "$directory" ]; then asm=$directory; break; fi
@@ -108,13 +143,15 @@ if ! objects=$(objects_compile "$build_dir/obj" "$cc" -std=c11 -D_GNU_SOURCE -O2
     objects_failed "$build_dir/obj" $sources >&2
     exit 1
 fi
-# The no-vector zone's objects keep to its rules (core/no_vector.h).
-zone=
-for source in $sources; do
-    if grep -q '^#include "core/no_vector.h"' "$source"; then zone="$zone $(objects_name "$build_dir/obj" "$source")"; fi
-done
-# shellcheck disable=SC2086
-sh "$runtime/tools/check_no_vector.sh" $zone
+# The no-vector zone's objects keep to its rules (core/no_vector.h), x86-64 only.
+if [ "$arch" = "x86_64" ]; then
+    zone=
+    for source in $sources; do
+        if grep -q '^#include "core/no_vector.h"' "$source"; then zone="$zone $(objects_name "$build_dir/obj" "$source")"; fi
+    done
+    # shellcheck disable=SC2086
+    sh "$runtime/tools/check_no_vector.sh" $zone
+fi
 # shellcheck disable=SC2086
 # -fPIE again at the link: zig cc links -static-pie as a fixed-address executable without it.
 "$cc" -fPIE $link $objects -lpthread -o "$build_dir/vmia"

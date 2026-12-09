@@ -34,7 +34,11 @@ static int64_t install_vdso(LinuxAddressSpace *space) {
     int64_t address = linux_memory_reserve(space, 0, page, 0);
     if (address < 0) return address;
     void *vdso = guest_memory_data(&space->memory, (uint64_t)address);
+#if defined(__aarch64__)
+    if (guest_vdso_build(vdso, page, GUEST_AARCH64, 0xd4000001u)) return -LINUX_ENOMEM;
+#else
     if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
+#endif
     int error = linux_memory_protect(space, (uint64_t)address, page, PROT_READ | PROT_EXEC);
     if (error) return error;
     MmSpace view = linux_memory_view(space);

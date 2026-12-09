@@ -4,7 +4,6 @@
 #include "rootfs.h"
 #include "../posix/ipc.h"
 #include "instance_jobs.h"
-#include "local_namespace.h"
 #include "host/posix/errno_map.h"
 
 #include <errno.h>
@@ -35,15 +34,6 @@ typedef struct {
     RootfsPacket header;
     char paths[INLINE_PATH_BYTES];
 } RootfsMessage;
-
-static int socket_query(unsigned query) {
-    return query >= ROOTFS_SOCKET_BIND && query <= ROOTFS_SOCKET_CONNECT_INODE;
-}
-
-static int socket_argument(unsigned query) {
-    return query == ROOTFS_SOCKET_BIND || query == ROOTFS_SOCKET_CONNECT ||
-           query == ROOTFS_SOCKET_BIND_INODE || query == ROOTFS_SOCKET_CONNECT_INODE;
-}
 
 int rootfs_host_error(int error) {
     error = -error;
@@ -93,18 +83,14 @@ static int read_path_pipe(int fd, char *paths, size_t size) {
 
 // ---- The worker's side --------------------------------------------------------------------------
 
-static int channel_error(unsigned query, int error) {
-    return socket_query(query) ? error : linux_errno_from_posix(error);
-}
-
 int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, int *file) {
     *file = -1;
     unsigned query = request->query;
-    if (channel < 0) return channel_error(query, ENOENT);
+    if (channel < 0) return linux_errno_from_posix(ENOENT);
     const char *path = request->paths[0] ? request->paths[0] : "";
     const char *other = request->paths[1] ? request->paths[1] : "";
     size_t first_length = strlen(path) + 1, next_length = strlen(other) + 1;
-    if (first_length > ROOTFS_PATH_MAX || next_length > ROOTFS_PATH_MAX) return channel_error(query, ENAMETOOLONG);
+    if (first_length > ROOTFS_PATH_MAX || next_length > ROOTFS_PATH_MAX) return linux_errno_from_posix(ENAMETOOLONG);
     RootfsMessage packet = {.header = {
         .magic = ROOTFS_REQUEST_MAGIC, .query = query,
         .mounts = {request->nodes[0].mount, request->nodes[1].mount},
@@ -120,7 +106,6 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
             packet.header.node_fds |= 1u << i;
             fds[count++] = request->nodes[i].fd;
         }
-    if (socket_argument(query)) fds[count++] = request->socket;
     int pipe_fd = -1;
     size_t length = first_length + next_length;
     size_t bytes = sizeof(packet.header);
@@ -130,13 +115,13 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
         bytes += length;
     } else {
         pipe_fd = path_pipe(path, first_length, other, next_length);
-        if (pipe_fd < 0) return channel_error(query, errno);
+        if (pipe_fd < 0) return linux_errno_from_posix(errno);
         fds[count++] = pipe_fd;
     }
     int result = ipc_call_fds(channel, &packet, bytes, fds, count, reply, sizeof(*reply), file);
     int error = errno;
     if (pipe_fd >= 0) close(pipe_fd);
-    if (result) return channel_error(query, error);
+    if (result) return linux_errno_from_posix(error);
     if (reply->error && *file >= 0) {
         close(*file);
         *file = -1;
@@ -171,11 +156,10 @@ static int unpack(const Rootfs *fs, const RootfsMessage *message, size_t bytes, 
     *request = (RootfsRequest){.query = query, .paths = {payload, payload + first}, .flags = packet->flags,
                                .mode = packet->mode, .uid = packet->uid, .gid = packet->gid,
                                .times = {packet->times[0], packet->times[1]},
-                               .owner = packet->owner, .stage = packet->stage, .socket = -1};
+                               .owner = packet->owner, .stage = packet->stage};
     size_t used = 1;
     // Only the queries of two paths take a second node.
-    int by_inode = query == ROOTFS_SOCKET_BIND_INODE || query == ROOTFS_SOCKET_CONNECT_INODE;
-    int nodes = query == ROOTFS_RENAME || query == ROOTFS_LINK ? 2 : (by_inode || query == ROOTFS_MOUNTS) ? 0 : 1;
+    int nodes = query == ROOTFS_RENAME || query == ROOTFS_LINK ? 2 : query == ROOTFS_MOUNTS ? 0 : 1;
     for (int i = 0; i < 2; ++i) {
         request->nodes[i] = (RootfsNode){.fd = -1, .mount = packet->mounts[i]};
         if (i >= nodes) {
@@ -186,71 +170,35 @@ static int unpack(const Rootfs *fs, const RootfsMessage *message, size_t bytes, 
             if (used == count) return EINVAL;
             request->nodes[i].fd = fds[used++];
         }
-        if (query != ROOTFS_SOCKET_NAME && rootfs_check_node(fs, request->nodes[i])) return EACCES;
-    }
-    if (socket_argument(query)) {
-        if (used == count) return EINVAL;
-        request->socket = fds[used++];
+        if (rootfs_check_node(fs, request->nodes[i])) return EACCES;
     }
     return used == count ? 0 : EINVAL;
 }
 
-// A guest socket's name stands in the guest's directories where nothing of the mount does: stat,
-// chmod and unlink of a path that the mount lacks ask the guest's socket names next.
-static int socket_fallback(const Rootfs *fs, LocalNamespace *local, const RootfsRequest *request, int error,
-                           RootfsReply *reply) {
-    RootfsNode node = request->nodes[0];
-    const char *path = request->paths[0];
-    int host;
-    switch (request->query) {
-    case ROOTFS_STAT:
-    case ROOTFS_STAT_WHOLE:
-        if (error != LINUX_ENOENT) return error;
-        host = local_namespace_stat(local, fs, node, path, &reply->stat);
-        break;
-    case ROOTFS_CHMOD:
-        if (error != LINUX_ENOENT) return error;
-        host = local_namespace_chmod(local, fs, node, path, (mode_t)request->mode);
-        break;
-    case ROOTFS_UNLINK:
-        if (request->flags || (error != LINUX_ENOENT && error != LINUX_EROFS)) return error;
-        host = local_namespace_query(local, fs, ROOTFS_SOCKET_UNLINK, node, path, -1, reply);
-        if (host == ENOENT || host == EINVAL) return error;
-        break;
-    default:
-        return error;
-    }
-    return linux_errno_from_posix(host);
-}
-
 static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes, const int *fds, size_t count,
-                    LocalNamespace *local, RootfsReply *reply, int *file) {
+                    RootfsReply *reply, int *file) {
     char storage[2 * ROOTFS_PATH_MAX];
     RootfsRequest request;
     int error = unpack(fs, message, bytes, fds, count, storage, &request);
-    if (error) return socket_query(message->header.query) ? error : linux_errno_from_posix(error);
+    if (error) return linux_errno_from_posix(error);
     if (request.query == ROOTFS_MOUNTS) {
-        for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
-            reply->mounts.present |= (unsigned)fs->mounts[mount].present << mount;
-            reply->mounts.writable |= (unsigned)(fs->mounts[mount].present && fs->mounts[mount].writable) << mount;
-            reply->mounts.immutable |= (unsigned)(fs->mounts[mount].present && fs->mounts[mount].immutable) << mount;
+        reply->mounts.count = fs->count;
+        if (request.flags < fs->count) {
+            reply->mounts.flags = fs->mounts[request.flags].flags;
+            strcpy(reply->mounts.prefix, fs->mounts[request.flags].prefix);
+            if ((fs->mounts[request.flags].flags & ROOTFS_PACK) && fs->mounts[request.flags].pack_fd >= 0) {
+                int duped = fcntl(fs->mounts[request.flags].pack_fd, F_DUPFD_CLOEXEC, 0);
+                if (duped < 0) return linux_errno_from_posix(errno);
+                *file = duped;
+            }
         }
         reply->mounts.boot_code = fs->boot_code;
-        if (fs->mounts[VOLUME_MOUNT].present) strcpy(reply->mounts.volume, fs->volume);
         return 0;
     }
-    if (socket_query(request.query)) {
-        if (!local) return EINVAL;
-        if (request.query == ROOTFS_SOCKET_BIND_INODE || request.query == ROOTFS_SOCKET_CONNECT_INODE)
-            return local_namespace_inode(local, request.query, request.paths[0], request.paths[1], request.socket);
-        return local_namespace_query(local, fs, request.query, request.nodes[0], request.paths[0], request.socket,
-                                     reply);
-    }
-    error = -rootfs_answer(fs, &request, reply, file);
-    return local && local->names ? socket_fallback(fs, local, &request, error, reply) : error;
+    return -rootfs_answer(fs, &request, reply, file);
 }
 
-void rootfs_serve(const Rootfs *fs, int channel, LocalNamespace *local, InstanceJobs *jobs) {
+void rootfs_serve(const Rootfs *fs, int channel, InstanceJobs *jobs) {
     union {
         RootfsMessage fs;
         JobRequest job;
@@ -273,7 +221,7 @@ void rootfs_serve(const Rootfs *fs, int channel, LocalNamespace *local, Instance
         RootfsReply reply = {0};
         int file = -1;
         reply.error = size >= (ssize_t)sizeof(RootfsPacket) && packet.magic == ROOTFS_REQUEST_MAGIC
-            ? received(fs, &packet.fs, (size_t)size, fds, count, local, &reply, &file) : EINVAL;
+            ? received(fs, &packet.fs, (size_t)size, fds, count, &reply, &file) : EINVAL;
         ipc_send(fds[0], &reply, sizeof(reply), &file, file >= 0 ? 1 : 0, MSG_DONTWAIT);
         if (file >= 0) close(file);
     }

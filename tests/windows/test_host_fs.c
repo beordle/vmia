@@ -48,7 +48,7 @@ static uint64_t guest_string(const char *text) {
 
 static void *host(uint64_t address) { return (void *)(uintptr_t)address; }
 
-static int64_t call(GuestOperation op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+static int64_t call(KernelFileCall op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     const uint64_t args[6] = {a0, a1, a2, a3, a4, 0};
     return kernel_files_operation(&files, &memory, op, args);
 }
@@ -56,7 +56,7 @@ static int64_t call(GuestOperation op, uint64_t a0, uint64_t a1, uint64_t a2, ui
 static const uint64_t CWD = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
 
 static int64_t open_at(uint64_t dirfd, const char *path, uint64_t flags, uint32_t mode) {
-    return call(GUEST_OPENAT, dirfd, guest_string(path), flags, mode, 0);
+    return call(KFILE_OPENAT, dirfd, guest_string(path), flags, mode, 0);
 }
 
 static int64_t open_path(const char *path, uint64_t flags) { return open_at(CWD, path, flags, 0644); }
@@ -82,35 +82,35 @@ static const char *read_text(int fd, size_t size) {
 
 static int64_t stat_path(const char *path, LinuxStatX86_64 *out) {
     uint64_t buffer = guest_alloc(sizeof(*out));
-    int64_t result = call(GUEST_STATAT, CWD, guest_string(path), buffer, 0, 0);
+    int64_t result = call(KFILE_STATAT, CWD, guest_string(path), buffer, 0, 0);
     memcpy(out, host(buffer), sizeof(*out));
     return result;
 }
 
 static int64_t stat_fd(int fd, LinuxStatX86_64 *out) {
     uint64_t buffer = guest_alloc(sizeof(*out));
-    int64_t result = call(GUEST_FSTAT, (uint64_t)fd, buffer, 0, 0, 0);
+    int64_t result = call(KFILE_FSTAT, (uint64_t)fd, buffer, 0, 0, 0);
     memcpy(out, host(buffer), sizeof(*out));
     return result;
 }
 
 static int64_t seek(int fd, int64_t offset, int whence) {
-    return call(GUEST_LSEEK, (uint64_t)fd, (uint64_t)offset, (uint64_t)whence, 0, 0);
+    return call(KFILE_LSEEK, (uint64_t)fd, (uint64_t)offset, (uint64_t)whence, 0, 0);
 }
 
 static int64_t unlink_at(const char *path, uint64_t flags) {
-    return call(GUEST_UNLINKAT, CWD, guest_string(path), flags, 0, 0);
+    return call(KFILE_UNLINKAT, CWD, guest_string(path), flags, 0, 0);
 }
 
 static int64_t rename_at(const char *from, const char *to, unsigned flags) {
-    return call(GUEST_RENAMEAT, CWD, guest_string(from), CWD, guest_string(to), flags);
+    return call(KFILE_RENAMEAT, CWD, guest_string(from), CWD, guest_string(to), flags);
 }
 
 static const char *cwd(void) {
     static char text[KERNEL_PATH_MAX];
     uint64_t buffer = guest_alloc(sizeof(text));
     text[0] = 0;
-    if (call(GUEST_GETCWD, buffer, sizeof(text), 0, 0, 0) > 0) strcpy(text, host(buffer));
+    if (call(KFILE_GETCWD, buffer, sizeof(text), 0, 0, 0) > 0) strcpy(text, host(buffer));
     return text;
 }
 
@@ -169,11 +169,11 @@ static void test_read_write(void) {
 
     // pread and pwrite leave the offset where it is.
     uint64_t upper = guest_string("HELLO");
-    CHECK_EQ(call(GUEST_PWRITE, (uint64_t)fd, upper, 5, 0, 0), 5);
+    CHECK_EQ(call(KFILE_PWRITE, (uint64_t)fd, upper, 5, 0, 0), 5);
     uint64_t buffer = guest_alloc(16);
-    CHECK_EQ(call(GUEST_PREAD, (uint64_t)fd, buffer, 5, 6, 0), 5);
+    CHECK_EQ(call(KFILE_PREAD, (uint64_t)fd, buffer, 5, 6, 0), 5);
     CHECK(!memcmp(host(buffer), "world", 5));
-    CHECK_EQ(call(GUEST_PREAD, (uint64_t)fd, buffer, 5, 100, 0), 0);
+    CHECK_EQ(call(KFILE_PREAD, (uint64_t)fd, buffer, 5, 100, 0), 0);
     CHECK_EQ(seek((int)fd, 0, SEEK_CUR_), 11);
     CHECK_EQ(seek((int)fd, -1, SEEK_SET_), -LINUX_EINVAL);
     CHECK_EQ(seek((int)fd, 0, SEEK_SET_), 0);
@@ -200,7 +200,7 @@ static void test_read_write(void) {
     CHECK_EQ(by_path.st_size, 12);
     CHECK_EQ(seek((int)fd, 0, SEEK_SET_), 0);
     CHECK(!strcmp(read_text((int)fd, 64), "HELLO world!"));
-    CHECK_EQ(call(GUEST_FTRUNCATE, (uint64_t)append, 5, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FTRUNCATE, (uint64_t)append, 5, 0, 0, 0), 0);
     CHECK_EQ(stat_fd((int)fd, &by_fd), 0);
     CHECK_EQ(by_fd.st_size, 5);
     close_fd(append);
@@ -209,7 +209,7 @@ static void test_read_write(void) {
     int64_t reader = open_path("/hello", KOPEN_RDONLY);
     CHECK(reader >= 0);
     CHECK_EQ(write_text((int)reader, "x"), -LINUX_EBADF);
-    CHECK_EQ(call(GUEST_FTRUNCATE, (uint64_t)reader, 0, 0, 0, 0), -LINUX_EINVAL);
+    CHECK_EQ(call(KFILE_FTRUNCATE, (uint64_t)reader, 0, 0, 0, 0), -LINUX_EINVAL);
     CHECK(!strcmp(read_text((int)reader, 64), "HELLO"));
     close_fd(reader);
     close_fd(fd);
@@ -225,8 +225,8 @@ static void test_read_write(void) {
 }
 
 static void test_open_errors(void) {
-    CHECK_EQ(call(GUEST_MKDIRAT, CWD, guest_string("/sub"), 0755, 0, 0), 0);
-    CHECK_EQ(call(GUEST_MKDIRAT, CWD, guest_string("/sub"), 0755, 0, 0), -LINUX_EEXIST);
+    CHECK_EQ(call(KFILE_MKDIRAT, CWD, guest_string("/sub"), 0755, 0, 0), 0);
+    CHECK_EQ(call(KFILE_MKDIRAT, CWD, guest_string("/sub"), 0755, 0, 0), -LINUX_EEXIST);
     LinuxStatX86_64 status;
     CHECK_EQ(stat_path("/sub", &status), 0);
     CHECK_EQ(status.st_mode, 040755);
@@ -254,7 +254,7 @@ static int list(int fd, size_t capacity, char names[16][64], int64_t offsets[16]
     int count = 0;
     uint64_t buffer = guest_alloc(capacity);
     for (;;) {
-        int64_t size = call(GUEST_GETDENTS, (uint64_t)fd, buffer, capacity, 0, 0);
+        int64_t size = call(KFILE_GETDENTS, (uint64_t)fd, buffer, capacity, 0, 0);
         CHECK(size >= 0);
         if (size <= 0) break;
         for (int64_t at = 0; at < size;) {
@@ -308,7 +308,7 @@ static void test_names_and_listing(void) {
     for (int i = 0; i < NAME_COUNT; ++i) CHECK_EQ(listed(names, count, NAMES[i]), 1);
     // A buffer too small for one record.
     CHECK_EQ(seek((int)fd, 0, SEEK_SET_), 0);
-    CHECK_EQ(call(GUEST_GETDENTS, (uint64_t)fd, guest_alloc(16), 16, 0, 0), -LINUX_EINVAL);
+    CHECK_EQ(call(KFILE_GETDENTS, (uint64_t)fd, guest_alloc(16), 16, 0, 0), -LINUX_EINVAL);
     // From the start again, and from the middle: a d_off resumes after its entry.
     CHECK_EQ(seek((int)fd, 0, SEEK_SET_), 0);
     CHECK_EQ(list((int)fd, 4096, again, offsets_again), count);
@@ -336,8 +336,8 @@ static void test_rename_link_unlink(void) {
     CHECK_EQ(rename_at("/sub", "/hello", 0), -LINUX_ENOTDIR);
     CHECK_EQ(rename_at("/hello", "/sub", 0), -LINUX_EISDIR);
     // A directory replaces an empty directory, and moves with what it holds.
-    CHECK_EQ(call(GUEST_MKDIRAT, CWD, guest_string("/empty"), 0755, 0, 0), 0);
-    CHECK_EQ(call(GUEST_MKDIRAT, CWD, guest_string("/moving"), 0755, 0, 0), 0);
+    CHECK_EQ(call(KFILE_MKDIRAT, CWD, guest_string("/empty"), 0755, 0, 0), 0);
+    CHECK_EQ(call(KFILE_MKDIRAT, CWD, guest_string("/moving"), 0755, 0, 0), 0);
     int64_t fd = open_path("/moving/inside", KOPEN_WRONLY | KOPEN_CREAT);
     CHECK(fd >= 0);
     close_fd(fd);
@@ -346,9 +346,9 @@ static void test_rename_link_unlink(void) {
     CHECK_EQ(rename_at("/sub", "/empty", 0), -LINUX_ENOTEMPTY);
 
     // A second name of one file.
-    CHECK_EQ(call(GUEST_LINKAT, CWD, guest_string("/hello"), CWD, guest_string("/sub/Hard Link"), 0), 0);
-    CHECK_EQ(call(GUEST_LINKAT, CWD, guest_string("/hello"), CWD, guest_string("/sub/CON"), 0), -LINUX_EEXIST);
-    CHECK_EQ(call(GUEST_LINKAT, CWD, guest_string("/sub"), CWD, guest_string("/dirlink"), 0), -LINUX_EPERM);
+    CHECK_EQ(call(KFILE_LINKAT, CWD, guest_string("/hello"), CWD, guest_string("/sub/Hard Link"), 0), 0);
+    CHECK_EQ(call(KFILE_LINKAT, CWD, guest_string("/hello"), CWD, guest_string("/sub/CON"), 0), -LINUX_EEXIST);
+    CHECK_EQ(call(KFILE_LINKAT, CWD, guest_string("/sub"), CWD, guest_string("/dirlink"), 0), -LINUX_EPERM);
     CHECK_EQ(stat_path("/hello", &status), 0);
     CHECK_EQ(status.st_nlink, 2);
     LinuxStatX86_64 linked;
@@ -381,7 +381,7 @@ static void test_attributes(void) {
     KernelTimespec *times = host(guest_alloc(2 * sizeof(KernelTimespec)));
     times[0] = (KernelTimespec){1000000000, 500};
     times[1] = (KernelTimespec){1234567890, 0};
-    CHECK_EQ(call(GUEST_UTIMENSAT, CWD, guest_string("/hello"), (uint64_t)(uintptr_t)times, 0, 0), 0);
+    CHECK_EQ(call(KFILE_UTIMENSAT, CWD, guest_string("/hello"), (uint64_t)(uintptr_t)times, 0, 0), 0);
     CHECK_EQ(stat_path("/hello", &status), 0);
     CHECK_EQ(status.st_atime_sec, 1000000000);
     CHECK_EQ(status.st_atime_nsec, 500);
@@ -391,19 +391,19 @@ static void test_attributes(void) {
     times[1] = (KernelTimespec){1300000000, 0};
     int64_t fd = open_path("/hello", KOPEN_RDONLY);
     CHECK(fd >= 0);
-    CHECK_EQ(call(GUEST_UTIMENSAT, (uint64_t)fd, 0, (uint64_t)(uintptr_t)times, 0, 0), 0);
+    CHECK_EQ(call(KFILE_UTIMENSAT, (uint64_t)fd, 0, (uint64_t)(uintptr_t)times, 0, 0), 0);
     CHECK_EQ(stat_path("/hello", &status), 0);
     CHECK_EQ(status.st_atime_sec, 1000000000);
     CHECK_EQ(status.st_mtime_sec, 1300000000);
 
     // No write bit: read-only on the host.
-    CHECK_EQ(call(GUEST_FCHMODAT, CWD, guest_string("/hello"), 0444, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FCHMODAT, CWD, guest_string("/hello"), 0444, 0, 0), 0);
     CHECK_EQ(stat_path("/hello", &status), 0);
     CHECK_EQ(status.st_mode, 0100555);
     // Wine runs as a Unix user, who may be root: a read-only file is writable then.
     if (!GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version"))
         CHECK_EQ(open_path("/hello", KOPEN_WRONLY), -LINUX_EACCES);
-    CHECK_EQ(call(GUEST_FCHMOD, (uint64_t)fd, 0644, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FCHMOD, (uint64_t)fd, 0644, 0, 0, 0), 0);
     CHECK_EQ(stat_path("/hello", &status), 0);
     CHECK_EQ(status.st_mode, 0100755);
     close_fd(fd);
@@ -417,7 +417,7 @@ static void test_attributes(void) {
     CHECK_EQ(unlink_at("/sealed", 0), 0); // Linux removes a read-only file from a writable directory
 
     uint64_t buffer = guest_alloc(sizeof(LinuxStatfs));
-    CHECK_EQ(call(GUEST_STATFS, guest_string("/"), buffer, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_STATFS, guest_string("/"), buffer, 0, 0, 0), 0);
     LinuxStatfs volume;
     memcpy(&volume, host(buffer), sizeof(volume));
     CHECK(volume.f_bsize > 0);
@@ -425,19 +425,19 @@ static void test_attributes(void) {
     CHECK(volume.f_bavail <= volume.f_blocks);
 
     uint64_t target = guest_alloc(64);
-    CHECK_EQ(call(GUEST_READLINKAT, CWD, guest_string("/hello"), target, 64, 0), -LINUX_EINVAL);
-    CHECK_EQ(call(GUEST_READLINKAT, CWD, guest_string("/missing"), target, 64, 0), -LINUX_ENOENT);
+    CHECK_EQ(call(KFILE_READLINKAT, CWD, guest_string("/hello"), target, 64, 0), -LINUX_EINVAL);
+    CHECK_EQ(call(KFILE_READLINKAT, CWD, guest_string("/missing"), target, 64, 0), -LINUX_ENOENT);
 }
 
 static void test_directories(void) {
     LinuxStatX86_64 status, root;
-    CHECK_EQ(call(GUEST_CHDIR, guest_string("/sub"), 0, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_CHDIR, guest_string("/sub"), 0, 0, 0, 0), 0);
     CHECK(!strcmp(cwd(), "/sub"));
     int64_t fd = open_path("a:b", KOPEN_RDONLY);
     CHECK(fd >= 0);
     close_fd(fd);
     CHECK_EQ(stat_path("../hello", &status), 0);
-    CHECK_EQ(call(GUEST_CHDIR, guest_string(".."), 0, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_CHDIR, guest_string(".."), 0, 0, 0, 0), 0);
     CHECK(!strcmp(cwd(), "/"));
 
     // ".." of the root is the root.
@@ -458,17 +458,17 @@ static void test_directories(void) {
     CHECK(!strcmp(described, "/sub"));
     close_fd(fd);
     CHECK_EQ(open_at((uint64_t)dir, "../hello", KOPEN_RDONLY, 0) >= 0, 1);
-    CHECK_EQ(call(GUEST_FCHDIR, (uint64_t)dir, 0, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FCHDIR, (uint64_t)dir, 0, 0, 0, 0), 0);
     CHECK(!strcmp(cwd(), "/sub"));
     CHECK_EQ(stat_path("CON", &status), 0);
     close_fd(dir);
     // O_PATH opens a directory as a place, not for reading.
     dir = open_path("/sub", KOPEN_PATH | KOPEN_DIRECTORY);
     CHECK(dir >= 0);
-    CHECK_EQ(call(GUEST_GETDENTS, (uint64_t)dir, guest_alloc(256), 256, 0, 0), -LINUX_EBADF);
-    CHECK_EQ(call(GUEST_FCHDIR, (uint64_t)dir, 0, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_GETDENTS, (uint64_t)dir, guest_alloc(256), 256, 0, 0), -LINUX_EBADF);
+    CHECK_EQ(call(KFILE_FCHDIR, (uint64_t)dir, 0, 0, 0, 0), 0);
     close_fd(dir);
-    CHECK_EQ(call(GUEST_CHDIR, guest_string("/"), 0, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_CHDIR, guest_string("/"), 0, 0, 0, 0), 0);
 }
 
 static void test_pipe(void) {
@@ -487,11 +487,11 @@ static void test_pipe(void) {
     CHECK_EQ(available, 4);
     CHECK(!strcmp(read_text(fds[0], 8), "ping"));
     CHECK_EQ(seek(fds[0], 0, SEEK_SET_), -LINUX_ESPIPE);
-    CHECK_EQ(call(GUEST_PREAD, (uint64_t)fds[0], guest_alloc(8), 8, 0, 0), -LINUX_ESPIPE);
+    CHECK_EQ(call(KFILE_PREAD, (uint64_t)fds[0], guest_alloc(8), 8, 0, 0), -LINUX_ESPIPE);
     LinuxStatX86_64 status;
     CHECK_EQ(stat_fd(fds[0], &status), 0);
     CHECK_EQ(status.st_mode, 010600);
-    CHECK_EQ(call(GUEST_FCNTL, (uint64_t)fds[1], 3 /* F_GETFL */, 0, 0, 0), KOPEN_WRONLY | KOPEN_NONBLOCK);
+    CHECK_EQ(call(KFILE_FCNTL, (uint64_t)fds[1], 3 /* F_GETFL */, 0, 0, 0), KOPEN_WRONLY | KOPEN_NONBLOCK);
     close_fd(fds[1]);
     CHECK_EQ(reader->ops->poll_mask(reader->metadata), GUEST_EVENT_HUP);
     CHECK(!strcmp(read_text(fds[0], 8), "")); // end of file
@@ -519,7 +519,7 @@ static void held_event_name(DWORD parent, wchar_t name[64]) {
 static int64_t fcntl_lock(int64_t fd, int command, int type, int64_t start, int64_t length, LinuxFlock *answer) {
     uint64_t address = guest_alloc(sizeof(LinuxFlock));
     *(LinuxFlock *)host(address) = (LinuxFlock){.type = (int16_t)type, .start = start, .len = length};
-    int64_t result = call(GUEST_FCNTL, (uint64_t)fd, (uint64_t)command, address, 0, 0);
+    int64_t result = call(KFILE_FCNTL, (uint64_t)fd, (uint64_t)command, address, 0, 0);
     if (answer) memcpy(answer, host(address), sizeof(*answer));
     return result;
 }
@@ -623,7 +623,7 @@ static void test_locks_between_processes(void) {
     // Another process sees a record lock and a flock lock, with the holder's pid; its own lock
     // goes when it ends.
     CHECK_EQ(fcntl_lock(fd, LINUX_F_SETLK, LINUX_F_WRLCK, 0, 10, NULL), 0);
-    CHECK_EQ(call(GUEST_FLOCK, (uint64_t)fd, LINUX_LOCK_EX, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FLOCK, (uint64_t)fd, LINUX_LOCK_EX, 0, 0, 0), 0);
     snprintf(arguments, sizeof(arguments), "see %lu", self);
     CHECK_EQ(lock_child_status(start_lock_child(arguments)), 0);
     CHECK_EQ(fcntl_lock(other, LINUX_F_OFD_SETLK, LINUX_F_WRLCK, 10, 5, NULL), 0);
@@ -636,7 +636,7 @@ static void test_locks_between_processes(void) {
     CHECK_EQ(answer.start, 0);
     CHECK_EQ(answer.len, 15);
     CHECK_EQ(answer.pid, (int32_t)self);
-    CHECK_EQ(call(GUEST_FLOCK, (uint64_t)other, LINUX_LOCK_SH | LINUX_LOCK_NB, 0, 0, 0), -LINUX_EAGAIN);
+    CHECK_EQ(call(KFILE_FLOCK, (uint64_t)other, LINUX_LOCK_SH | LINUX_LOCK_NB, 0, 0, 0), -LINUX_EAGAIN);
     CHECK_EQ(fcntl_lock(fd, LINUX_F_SETLK, LINUX_F_UNLCK, 0, 0, NULL), 0);
 
     // A fork child shares the open file description: it holds its flock lock, and gives it up.
@@ -648,8 +648,8 @@ static void test_locks_between_processes(void) {
              (unsigned long long)record.flags, record.properties, (unsigned long long)record.description);
     CHECK_EQ(lock_child_status(start_lock_child(arguments)), 0);
     CloseHandle((HANDLE)(uintptr_t)record.handle);
-    CHECK_EQ(call(GUEST_FLOCK, (uint64_t)other, LINUX_LOCK_EX | LINUX_LOCK_NB, 0, 0, 0), 0);
-    CHECK_EQ(call(GUEST_FLOCK, (uint64_t)other, LINUX_LOCK_UN, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FLOCK, (uint64_t)other, LINUX_LOCK_EX | LINUX_LOCK_NB, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FLOCK, (uint64_t)other, LINUX_LOCK_UN, 0, 0, 0), 0);
 
     // F_SETLKW waits for another process's lock, which goes when its holder ends; the file can be
     // read and written meanwhile, as the locks are advisory.
@@ -660,8 +660,8 @@ static void test_locks_between_processes(void) {
     HANDLE child = start_lock_child(arguments);
     CHECK_EQ(WaitForSingleObject(held, 10000), WAIT_OBJECT_0);
     CHECK_EQ(fcntl_lock(fd, LINUX_F_SETLK, LINUX_F_RDLCK, 0, 1, NULL), -LINUX_EAGAIN);
-    CHECK_EQ(call(GUEST_PWRITE, (uint64_t)fd, guest_string("X"), 1, 0, 0), 1);
-    CHECK_EQ(call(GUEST_PREAD, (uint64_t)fd, guest_alloc(4), 4, 0, 0), 4);
+    CHECK_EQ(call(KFILE_PWRITE, (uint64_t)fd, guest_string("X"), 1, 0, 0), 1);
+    CHECK_EQ(call(KFILE_PREAD, (uint64_t)fd, guest_alloc(4), 4, 0, 0), 4);
     ULONGLONG start = GetTickCount64();
     CHECK_EQ(fcntl_lock(fd, LINUX_F_SETLKW, LINUX_F_WRLCK, 0, 0, NULL), 0);
     CHECK(GetTickCount64() - start >= LOCK_CHILD_HOLD_MS / 2);

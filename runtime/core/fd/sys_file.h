@@ -5,24 +5,40 @@
 // 3b and 3c): every operation by path or on an open file, answered from KernelFiles, the file
 // systems mounted in it and the KernelFileOps of its open files.
 //
-// A host sets GuestHost.kernel_files to have core/syscall.c route these calls here instead of to
-// GuestHost.operation. Arguments are as core/syscall.c normalizes them (guest.h, GuestOperation).
+// core/syscall.c calls them on the process's KernelFiles (KernelProcess.files), with the arguments
+// as it normalizes them (below).
 
 #include "core/fd/files.h"
 #include "core/guest.h"
 
-// Whether `op` is one kernel_files_operation answers.
-int kernel_files_handles(GuestOperation op);
+// The calls, by what kernel_files_operation does.
+typedef enum {
+    KFILE_OPENAT, KFILE_FSTAT, KFILE_STATAT, KFILE_STATX, KFILE_STATFS, KFILE_FSTATFS,
+    KFILE_PREAD, KFILE_PWRITE, KFILE_FCHMOD, KFILE_LSEEK, KFILE_FCNTL, KFILE_IOCTL,
+    KFILE_FCHOWN, KFILE_FCHOWNAT, KFILE_GETCWD, KFILE_CHDIR, KFILE_GETDENTS, KFILE_ACCESSAT,
+    KFILE_FTRUNCATE, KFILE_FALLOCATE, KFILE_FLOCK, KFILE_UNLINKAT, KFILE_MKDIRAT, KFILE_MKNODAT,
+    KFILE_UMASK, KFILE_RENAMEAT, KFILE_LINKAT, KFILE_SYMLINKAT, KFILE_READLINKAT, KFILE_FCHMODAT,
+    KFILE_UTIMENSAT, KFILE_FSYNC, KFILE_FCHDIR, KFILE_TRUNCATE,
+    // mount(2) and umount2(2), with Linux's arguments.
+    KFILE_MOUNT, KFILE_UMOUNT,
+    // setxattr, getxattr, listxattr and removexattr with Linux's arguments, and in args[5] how
+    // the file is named (KFILE_XATTR_*): their l* and f* forms are the same operations.
+    KFILE_SETXATTR, KFILE_GETXATTR, KFILE_LISTXATTR, KFILE_REMOVEXATTR,
+    // sendfile(2), copy_file_range(2) and fadvise64(2), with Linux's arguments.
+    KFILE_SENDFILE, KFILE_COPY_FILE_RANGE, KFILE_FADVISE,
+} KernelFileCall;
+
+enum { KFILE_XATTR_PATH, KFILE_XATTR_LINK, KFILE_XATTR_FD };
 
 // Where the arguments differ from the system call's own:
-//   GUEST_UTIMENSAT  args[4] is how `times` is laid out: utimensat's timespecs, utimes's timevals
+//   KFILE_UTIMENSAT  args[4] is how `times` is laid out: utimensat's timespecs, utimes's timevals
 //                    or utime's utimbuf (KERNEL_TIMES_*); utimes and utime come with AT_FDCWD
 //                    and flags 0
-//   GUEST_GETDENTS   args[3] nonzero asks for the old getdents's linux_dirent records
-//   GUEST_FCHMODAT   args[3] is fchmodat2's flags, 0 for fchmodat and chmod
+//   KFILE_GETDENTS   args[3] nonzero asks for the old getdents's linux_dirent records
+//   KFILE_FCHMODAT   args[3] is fchmodat2's flags, 0 for fchmodat and chmod
 enum { KERNEL_TIMES_TIMESPEC = 0, KERNEL_TIMES_TIMEVAL = 1, KERNEL_TIMES_UTIMBUF = 2 };
 
-int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, GuestOperation op,
+int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, KernelFileCall op,
                                const uint64_t args[6]);
 
 // openat can prohibit symbolic links and can open a directory with search access alone.
@@ -79,6 +95,9 @@ int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint6
 
 // Create a special inode at an already resolved entry, applying the guest's permissions and owner.
 int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device);
+// A directory at an already resolved entry, of permissions `mode` (the umask applied), owned as
+// mkdir(2) makes it.
+int kernel_files_mkdir(const KernelPath *path, uint32_t mode);
 
 // Opens guest path `path` (a host string) for the host itself, with open flags `kflags`: the open
 // file, with a reference, in *file. Returns 0 or a negative errno.

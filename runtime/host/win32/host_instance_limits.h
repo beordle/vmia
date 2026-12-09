@@ -1,0 +1,17 @@
+#ifndef ELF_RUNTIME_HOST_INSTANCE_LIMITS_H
+#define ELF_RUNTIME_HOST_INSTANCE_LIMITS_H
+
+// What this host gives the instance's shared pools (core/instance/instance_limits.h): the most
+// they may hold. The instance's memory is shared memory that the host commits a page of when it is
+// first touched (Linux and macOS: an anonymous MAP_SHARED mapping; Windows: a section, committed
+// as it is used), so a pool's size costs only what is put in it: these are Linux-sized.
+
+// Pipe buffers of the whole instance (core/event/shared_pipe.h): 2048 full pipes of 64 KiB.
+#define HOST_PIPE_POOL_BYTES (128u << 20)
+// AF_UNIX bytes in flight, in 1 KiB chunks: 16 MiB; the loopback TCP's: 64 MiB.
+#define HOST_UNIX_CHUNKS 16384u
+#define HOST_INET_CHUNKS 65536u
+// The index of the shadow engine's shared translations (core/instance/code_share.h).
+#define HOST_CODE_SHARE_BYTES (32u << 20)
+
+#endif

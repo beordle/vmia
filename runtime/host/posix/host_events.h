@@ -13,7 +13,7 @@
 #include "core/event/epoll.h"
 #include "core/fd/fd_events.h"
 
-// The operations for GuestHost.events, once host_events_init has run.
+// The operations for Host.events (core/host.h), once host_events_init has run.
 extern const GuestFdEventOps host_events;
 
 // Sets up the events of this host process, whose first guest process's descriptors are `files`,

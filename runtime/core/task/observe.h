@@ -11,7 +11,7 @@
 // Only the thread sets and clears the bits that say what to do. Anyone else adds
 // KERNEL_WORK_REFRESH (kernel_ptable_observe, kernel_observe_mark), and the thread, at its next
 // call, works the word out again from what it has (kernel_observe_refresh): its seccomp filter,
-// --trace, the perf events that count it.
+// --trace, the perf events that count it, its tracer.
 
 #include "core/instance/process_table.h"
 #include "core/task/task.h"
@@ -23,6 +23,7 @@ enum {
     KERNEL_WORK_SECCOMP = 1u << 1,             // a seccomp filter sees each call (kernel_seccomp_check)
     KERNEL_WORK_PERF = 1u << 2,                // perf events count the thread, or its process maps rings
     KERNEL_WORK_TRACE = 1u << 3,               // --trace prints each call (linux_trace_syscall)
+    KERNEL_WORK_PTRACE = 1u << 4,              // a tracer traces the thread (kernel_ptrace_syscall_enter)
 };
 
 // The way out (KernelTask.exit_work), as Linux's TIF_SIGPENDING and TIF_NOTIFY_RESUME: what a

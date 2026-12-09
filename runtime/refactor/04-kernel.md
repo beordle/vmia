@@ -92,6 +92,14 @@ typedef struct HostProc {                                     // 4f
 
 **完成标准。** 上述 12 个枚举项删除；`darwin_guest.c` 里三段重复的 `EINTR` 判断只剩 `core/` 里的一份。
 
+**状态（2026-12）。** 时钟、睡眠和随机数已经在 core，和上面的计划有两处不同：宿主给的不是 `Host` 表里的 `sample_clock`，而是 `core/host_sync.h` 的链接期函数（`host_clock_sample`、`host_random_bytes`、`host_thread_yield`），因为它们没有状态，每个宿主只有一种；`getrandom` 没有 256 KiB 的上限，照 Linux 6.x 只截到 `MAX_RW_COUNT`（`INT32_MAX` 按页向下取整），分 16 KiB 一块写，块之间有会投递的信号且已写过字节就提前返回。
+
+- `core/task/clock.c`：`kernel_clock_call` 回答 `clock_gettime`、`clock_getres`、`gettimeofday`、`time`（先问 `kernel_cpu_clock`，其余取样后给单调时钟加实例的偏移）；`kernel_nanosleep_guest`、`kernel_clock_nanosleep_guest` 校验参数、处理 `TIMER_ABSTIME`，被会投递的信号打断时返回 `EINTR` 并回写剩余时间，没有处理函数打断的由 core 的系统调用重启接上。睡眠在 core 的 blocker 上等（Linux 的 futex、Darwin 的 `pthread_cond_timedwait_relative_np` 都精确且可打断）；宿主的条件变量精度不够时给可选的 `HostThread.sleep_until`（只有 Windows：高精度 waitable timer，`windows_wait_interruptible` 可打断）。
+- `core/sys_misc.c`：`getrandom_guest`；`/dev/urandom`（`core/fs/devfs.c`）、x86-64 引擎的 `RDRAND`/`RDSEED` 和 `vmia run -d` 的实例名也用 `host_random_bytes`，`kernel_builtin_init` 不再收随机数回调。
+- `core/syscall.c`：`pipe`/`pipe2` 是实例的管道（`kernel_files_pipe`），timerfd 是 core 的；macOS 的管道因此也从宿主管道换成了实例管道（只编译过）。
+- `GuestOperation` 删掉了 `GETRANDOM`、`CLOCK_GETTIME`、`CLOCK_GETRES`、`GETTIMEOFDAY`、`TIME`、`NANOSLEEP`、`CLOCK_NANOSLEEP`、`PIPE`、`YIELD`、`TIMERFD_CREATE/SET/GET`；`linux_clock_operation`、`windows_sample_clock`、`windows_*nanosleep_guest`、`darwin_sample_clock`、`darwin_guest_random`、`instance_random` 和两个影子引擎各自的 `random_bytes` 都删了。
+- 行为由 `tests/linux/clocks.c` 对照宿主内核（check L 的 `shadow-clocks`，wine 下 check S 的 clocks）。此前 Windows worker 有 7 行不同（`clock_nanosleep` 的标志和时钟、`getrandom` 的标志和 256 KiB 上限），macOS x86-64 的 `time` 是 `ENOSYS`。
+
 **验证用例。** gVisor 的 `clock_gettime`、`clock_nanosleep`、`getrandom`；`loader.vdso`。
 
 ## 4b 信号状态
@@ -187,7 +195,7 @@ void kernel_signal_swap_mask(KernelTask *task, uint64_t new_mask, uint64_t *old_
 
 第二、三次提交（队列、选择、投递编排、x86-64 信号帧）已在 Linux x86-64 上完成，macOS 和 Windows 的迁移还没做。落地后的接口与上面的草案有几处不同，以代码为准：
 
-- **待决队列。** `KernelSignalQueue`（`core/task/signal.h`）是无锁的"每个号码一个槽位"队列，宿主信号处理函数可以直接排队：`claimed` 位先占槽、写 info、再置 `set` 位，取的一方用 `fetch_and` 抢位。线程级队列是 `KernelTask.pending`，进程级是 `KernelProcess.shared_pending`。原来带锁的 `KernelSignalState`（signalfd 和 macOS、Windows 用）改为建在它之上，不再有第二份位图和 info 数组。实时信号另有先进先出的链表，同号多次排队都保留。
+- **待决队列。** `KernelSignalQueue`（`core/task/signal.h`）是无锁的"每个号码一个槽位"队列，宿主信号处理函数可以直接排队：`claimed` 位先占槽、写 info、再置 `set` 位，取的一方用 `fetch_and` 抢位。线程级队列是 `KernelTask.pending`，进程级是 `KernelProcess.shared_pending`。原来带锁的 `KernelSignalState`（signalfd 和 macOS、Windows 用）改为建在它之上，不再有第二份位图和 info 数组。实时信号另有先进先出的链表，同号多次排队都保留。取的一方找同号里序号最小的待决项时，发送方还在继续发：一次扫描可能错过一个发在已扫过位置上的项、却找到同一发送方之后发在前面位置上的项。所以找到的项的序号不早于扫描开始时的计数就再扫一遍（`signal.c` 的 `oldest`）；扫描开始前编号的项，在同一发送方的下一项编号之前已经待决，一定被看到。`tests/core/test_signal.c` 的并发用例原来约每七十次失败一次。
 - **排队与唤醒。** `kernel_signal_post(process, task, info)` 可在信号处理函数里调用；`task` 为 NULL 表示发给进程。每次排队把 `KernelProcess.signal_events` 加一并调 `HostThread.signal_posted`；等信号的线程（`sigsuspend`、`pause`）在 `HostThread.wait_signal(process, seen, timeout)` 上睡，Linux 上是这个计数器上的 futex。Linux 宿主上，阻塞中的宿主调用被宿主信号本身打断（`EINTR`），运行中的线程到下一个 syscall 才投递（见 90）。core 自己的睡眠（管道、`poll`、`epoll_wait`、`FUTEX_WAIT`、文件锁的等待）经 `kernel_blocker_wait_interruptible` 可被打断（`FUTEX_LOCK_PI` 除外，见 90）：`KernelTask.sleeping` 记着线程睡在哪个 `KernelThreadBlocker` 上，`kernel_task_interrupt(task)` 把它叫醒；没有宿主信号可用的 Windows 在排队时对收件线程调 `windows_thread_interrupt`，它另外置位线程的中断事件，打断宿主等待（`windows_wait_interruptible`）。
 - **宿主路由。** `HostProc.route_signal(signal, DEFAULT/IGNORE/CATCH)` 在处置变化时由 core 调用（`sigaction`、`SA_RESETHAND`、`execve`、`kernel_signal_route_all`）：默认动作和忽略由宿主自己执行，guest 捕获的信号由宿主处理函数排进队列。`HostProc.default_action(signal)` 代替 `terminate_by_signal`：停止类信号的默认动作会返回。默认什么都不做的信号（`SIGCHLD`、`SIGCONT`、`SIGURG`、`SIGWINCH`）core 自己丢弃。被忽略的信号只在没有线程阻塞它时由宿主丢弃：阻塞了的，Linux 留着它（`sigtimedwait`、signalfd 能取），所以线程的掩码一加上被忽略的信号，core 就让宿主改为捕获（`KernelProcess.ignored_caught`，core/task/sys_signal.c"What the host catches"），处置再变时按所有线程的掩码重算。
 - **投递点。** 引擎在 syscall 处把寄存器交给 core（`GuestSyscall.regs`，调用期间也在 `KernelTask.regs`），宿主做完自己的部分后调 `kernel_syscall_exit(task, number, result)`：写返回值；被打断的调用按 `GuestAbi.restart_kind`（`NEVER`、`NO_HANDLER`、`SA_RESTART`，对应 Linux 的 `-EINTR`、`-ERESTARTNOHAND`、`-ERESTARTSYS`）重启或返回 `EINTR`；然后逐个取出可投递的信号（线程级先于进程级，号码小的先），忽略、交给宿主的默认动作、或压一个处理函数帧。多个处理函数的帧叠在一起，最后压的先运行，与 Linux 相同。帧写不下时按 `force_sigsegv` 处理。草案里的 `kernel_signal_deliver` 和 `kernel_signal_take` 是它的内部步骤，没有单独导出。

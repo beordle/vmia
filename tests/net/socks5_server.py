@@ -21,7 +21,8 @@ brackets), so that tests can name addresses no host route reaches and still be s
     192.0.2.13:80                                       not allowed (reply 2)
     192.0.2.53:53, 8.8.8.8:53, 1.1.1.1:53               a name server, over UDP and TCP: every name
                                                         under .test has the A record 192.0.2.10,
-                                                        no other name exists
+                                                        no other name exists (with an SOA, TTL 60); each query it
+                                                        answers is logged, "QUERY NAME TYPE"
 The name server is also on 127.0.0.1 itself, at the --ready file's fourth port. The HTTP server
 is also at the sixth port, slow to accept: a connection there stays in progress until a request
 for /release to the HTTP server (then about a second more, until the client sends its SYN again).
@@ -387,7 +388,7 @@ def start_fixtures(server):
     threading.Thread(target=serve_http, args=(http,), daemon=True).start()
     threading.Thread(target=serve_slow, daemon=True).start()
     threading.Thread(target=serve_echo, daemon=True).start()
-    dns_port = start_dns()
+    dns_port = start_dns(server.args)
     http_target = ('127.0.0.1', http.getsockname()[1])
     for dest in ('192.0.2.10:80', '[2001:db8::10]:80', 'example.test:80', '192.0.2.11:80'):
         server.map[canonical(*parse_hostport(dest))] = http_target
@@ -400,7 +401,7 @@ def start_fixtures(server):
     return http.getsockname()[1], echo.getsockname()[1], dns_port, slow.getsockname()[1]
 
 
-def dns_answer(query):
+def dns_answer(query, args=None):
     """The fixture name server's reply to `query`: names under .test have the A record 192.0.2.10
     (and no other records), any other name does not exist. None for a message it ignores."""
     if len(query) < 12 or query[2] & 0x80 or struct.unpack('!H', query[4:6])[0] != 1:
@@ -415,15 +416,23 @@ def dns_answer(query):
     qtype = struct.unpack('!H', query[at:at + 2])[0]
     question = query[12:at + 4]
     name = '.'.join(labels)
+    if args is not None:
+        log(args, 'QUERY %s %d' % (name, qtype))
     exists = name == 'test' or name.endswith('.test')
     answers = b''
     if exists and qtype == 1:
         answers = b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 60, 4) + bytes([192, 0, 2, 10])
     flags = 0x8180 | (0 if exists else 3)  # QR, RD, RA; NOERROR or NXDOMAIN
-    return query[:2] + struct.pack('!HHHHH', flags, 1, 1 if answers else 0, 0, 0) + question + answers
+    # No data (or no name): the zone's SOA in the authority section, for negative caching (RFC 2308).
+    authority = b''
+    if not answers:
+        soa = b'\x02ns\xc0\x0c\x0ahostmaster\xc0\x0c' + struct.pack('!IIIII', 1, 3600, 600, 86400, 60)
+        authority = b'\xc0\x0c' + struct.pack('!HHIH', 6, 1, 60, len(soa)) + soa
+    return (query[:2] + struct.pack('!HHHHH', flags, 1, 1 if answers else 0, 1 if authority else 0, 0) + question +
+            answers + authority)
 
 
-def start_dns():
+def start_dns(args):
     """The fixture name server, over UDP and TCP on one port of 127.0.0.1; returns the port."""
     while True:
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -441,7 +450,7 @@ def start_dns():
     def serve_udp():
         while True:
             data, source = udp.recvfrom(65536)
-            answer = dns_answer(data)
+            answer = dns_answer(data, args)
             if answer:
                 udp.sendto(answer, source)
 
@@ -453,7 +462,7 @@ def start_dns():
                 try:
                     while True:
                         length = struct.unpack('!H', recv_exact(conn, 2))[0]
-                        reply = dns_answer(recv_exact(conn, length))
+                        reply = dns_answer(recv_exact(conn, length), args)
                         if reply:
                             conn.sendall(struct.pack('!H', len(reply)) + reply)
                 except (ConnectionError, OSError):

@@ -1,20 +1,38 @@
-// The macOS x86-64 worker: one guest process of an instance (host/darwin/instance.c), whose x86-64
-// code the shadow engine translates (engine/shadow/x86_64.c, hosted by shadow_x86_64.c) and Rosetta
-// runs; the kernel layer is every macOS worker's, darwin_guest.c over core/. Mirror:
+// The macOS x86-64 worker: `vmia` built for x86-64, which Rosetta runs, started as a worker of an
+// instance (host/darwin/launch.c, instance_role; its supervisor is host/darwin/instance.c). One
+// guest process, whose x86-64 code the shadow engine translates (engine/shadow/x86_64.c, hosted by
+// shadow_x86_64.c); the kernel layer is every macOS worker's, darwin_guest.c over core/. Mirror:
 // worker/darwin_aarch64.c, host/darwin/fixed_native.c.
 //
-// The process lock is the one darwin_guest_init is given: a thread holds it from the start of a
-// system call to its end (and lets go of it where the call sleeps), and while it takes its signals.
-// The engine reads guest code under it too (lock_memory), unless its thread holds it already.
+// The process's locks are core's: the dispatcher takes what each system call's
+// class needs and lets go of it where the call sleeps; a thread takes the SIGNAL class to take its
+// signals, to start (after its creator's clone) and to end. The engine reads guest code under the
+// address space's read side (lock_memory), unless its thread holds the address space already; the
+// engine's own state is under its own lock (x86_shadow_lock).
+#include "../host/darwin/audio_aq.h"
+#include "display/gui_darwin.h"
 #include "../host/darwin/darwin_guest.h"
+#include "../host/darwin/gles_cgl.h"
+#include "core/audio/dsp.h"
+#include "core/gpu/virtgpu.h"
+#include "core/instance/instance.h"
 #include "../host/darwin/guest_futex.h"
+#include "../host/darwin/instance.h"
 #include "../host/darwin/memory_x86_64.h"
 #include "../host/darwin/process.h"
 #include "../host/darwin/program_x86_64.h"
 #include "../host/darwin/shadow_x86_64.h"
+#include "../host/darwin/snapshot_gate.h"
+#include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
+#include "../engine/shadow/gdb_rsp.h"
 #include "host/posix/errno_map.h"
+#include "host/posix/host_file.h"
+#include "core/instance/launch.h"
+#include "core/util/debug_options.h"
+#include "engine/shadow/x86_64.h"
 #include "core/task/cred.h"
+#include "core/task/guest_thread.h"
 #include "core/task/signal.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
@@ -22,16 +40,29 @@
 #include "core/task/sys_task.h"
 #include "core/task/seccomp.h"
 #include "core/task/task.h"
+#include "core/snapshot/snapshot.h"
+#include "core/snapshot/session_coord.h"
+#include "core/snapshot/http_source.h"
+#include "core/snapshot/lazy.h"
+#include "core/instance/instance.h"
+#include "core/instance/process_table.h"
+#include "host/posix/postcopy_tcp.h"
+#include "host/posix/snapshot_lazy.h"
+#include "arch/x86_64/insn_isa.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -48,23 +79,28 @@ static struct {
     X86ShadowSpace *shadow;
     GuestCpuModel model;
     X86InsnPolicy policy;
-    pthread_mutex_t lock; // the process lock
-    unsigned threads;     // live guest threads
+    unsigned threads;     // live guest threads, under the process's SIGNAL locks
     int polling;          // the engine checks for safe points (more than one thread ever)
-    int exec_pending;     // execve replaced the program: the thread starts it as the call ends
+    int exec_pending;     // execve replaced the program: the call ends in its registers
     GuestAddress exec_entry, exec_stack;
-    GuestHost host;       // darwin_guest_host, with this engine's operations first
+    GuestMemory exec_memory;    // the new program's, built (build_program) and not yet the process's
+    DarwinX86Memory exec_space;
+    SnapshotLazy *lazy;
+    SnapshotSource lazy_source;
+    SnapshotLazyOps lazy_ops;
+    SnapshotSequentialPrefetch lazy_prefetch_state;
+    SnapshotPrefetchPolicy lazy_prefetch;
+    PosixSnapshotLazyHost *lazy_host;
+    PosixSnapshotFileSource *lazy_file;
+    SnapshotHttpSource *lazy_http;
 } worker;
 
 static _Alignas(64) X86Thread main_thread;
-// Whether the calling thread holds the process lock (a system call, a signal delivery), and the
-// depth of lock_memory's own.
-static _Thread_local int holding, memory_depth;
 // A fork child, until its system call ends.
 static _Thread_local int forked_child;
 
 static int report(const char *what) {
-    fprintf(stderr, "elfrun: %s\n", what);
+    fprintf(stderr, "vmia: %s\n", what);
     return 125;
 }
 
@@ -75,16 +111,6 @@ static X86Thread *running(void) {
     return thread ? (X86Thread *)(void *)((char *)thread - offsetof(X86Thread, thread)) : NULL;
 }
 
-static void lock_process(void) {
-    pthread_mutex_lock(&worker.lock);
-    holding = 1;
-}
-
-static void unlock_process(void) {
-    holding = 0;
-    pthread_mutex_unlock(&worker.lock);
-}
-
 static void reset_shadow(int polling) {
     x86_shadow_reset_with_polling(worker.shadow, polling);
     worker.polling = polling;
@@ -92,14 +118,24 @@ static void reset_shadow(int polling) {
 
 // ---- The engine's host (shadow_x86_64.h) ----------------------------------------------------------
 
+// The engine reads guest code under the address space's read side, the lock the dispatcher holds
+// for writing while a system call changes the address space. A thread inside a system call whose
+// class keeps the address space as it is (KERNEL_HELD_MEMORY) takes nothing: a read lock of `mm`
+// after `files` would be out of order. Whether it holds one does not change between a lock and its
+// unlock. As host/win32/shadow_x86_64.c's.
+static int holds_memory(void) {
+    const KernelTask *task = kernel_current;
+    return task && (task->locks_held & KERNEL_HELD_MEMORY);
+}
+
 static void lock_memory(void *context) {
     (void)context;
-    if (!holding && !memory_depth++) pthread_mutex_lock(&worker.lock);
+    if (!holds_memory()) kernel_rwlock_read_lock(&darwin_guest_process()->locks.mm);
 }
 
 static void unlock_memory(void *context) {
     (void)context;
-    if (!holding && !--memory_depth) pthread_mutex_unlock(&worker.lock);
+    if (!holds_memory()) kernel_rwlock_read_unlock(&darwin_guest_process()->locks.mm);
 }
 
 // Ends the process as killed by Linux signal `signal`.
@@ -108,24 +144,27 @@ static _Noreturn void terminate_by_signal(int signal) {
     _exit(128 + signal);
 }
 
-// X86ShadowHost.safe_point: the thread takes its signals, or the fault of its guest code.
+static const KernelThreadHost thread_host;
+
+// X86ShadowHost.safe_point: core's (kernel_thread_safe_point), with the fault of the thread's guest
+// code, if any.
 static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) {
     X86Thread *thread = of_state(state);
     KernelTask *task = &thread->thread.task;
-    if (event && !event->precise) {
-        fprintf(stderr, "elfrun: x86-64 fault inside translated code at address %#llx\n",
-                (unsigned long long)event->address);
-        terminate_by_signal(event->signal);
-    }
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
-    lock_process();
     kernel_current = task;
-    task->regs = &regs;
+    KernelGuestFault fault = {0};
     if (event) {
-        X86ShadowSignal fault = *event;
-        x86_shadow_fault_context(&regs, &fault);
+        X86ShadowSignal raised = *event;
+        if (raised.precise) x86_shadow_fault_context(&regs, &raised);
+        else
+            fprintf(stderr, "vmia: x86-64 fault inside translated code at address %#llx\n",
+                    (unsigned long long)raised.address);
+        fault = (KernelGuestFault){.signal = raised.signal, .code = raised.code, .address = raised.address,
+                                   .precise = raised.precise};
         size_t index;
+        lock_memory(NULL);
         if (fault.signal == 7 && fault.code == 2 && mm_find_region(&worker.memory, fault.address, &index) &&
             !(worker.memory.regions[index].permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC))) {
             // Darwin can report BUS_ADRERR on a protected mapping, where Linux reports
@@ -134,13 +173,9 @@ static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) 
             fault.code = 2;
             regs.error |= 1;
         }
-        kernel_signal_fault(task, fault.signal, fault.code, fault.address);
-    } else {
-        kernel_signal_deliver(task);
+        unlock_memory(NULL);
     }
-    kernel_signal_park(task, &regs); // a tracer's stop
-    task->regs = NULL;
-    unlock_process();
+    kernel_thread_safe_point(&thread_host, task, &regs, event ? &fault : NULL);
     x86_shadow_load_context(state, &regs);
 }
 
@@ -148,42 +183,41 @@ static const DarwinX86ShadowHost shadow_host = {
     .safe_point = deliver_signal, .lock_memory = lock_memory, .unlock_memory = unlock_memory};
 
 // DarwinSignalEngine.interrupt: the thread stops at its next safe point for the signals it can
-// take now.
-static void interrupt_guest(void *context) {
-    (void)context;
-    X86ThreadState *state = darwin_x86_shadow_current();
-    if (state) x86_shadow_request_safe_point(state);
-}
+// take now, and a snapshot's freeze (kernel_signal_freeze), even in a loop that makes no system
+// call: the engine steers it out of translated code (x86_shadow_steer), as Linux's does.
+static void interrupt_guest(void *context) { darwin_x86_shadow_interrupted(context); }
 
 // SIGFPE is the engine's, besides the faults every engine takes (darwin_guest.h).
 static const DarwinSignalEngine signal_engine = {.host_signals = 1u << (SIGFPE - 1), .interrupt = interrupt_guest};
 
 // ---- The process's engine (darwin_guest.h) --------------------------------------------------------
 
-// execve: the new program in an address space of its own, which takes the old one's place once
-// it is complete; the calling thread starts it as the call ends.
-static int exec_program(KernelProgram *program) {
-    if (worker.threads > 1) return -LINUX_EBUSY;
-    GuestMemory next_memory = {.page_size = worker.memory.page_size, .objects = worker.memory.objects};
-    DarwinX86Memory next_space = {0};
-    GuestAddress entry, stack;
-    int error = darwin_x86_memory_init(&next_space, &next_memory);
-    if (!error && darwin_x86_program_load(&next_space, program, &worker.model, &entry, &stack)) error = -LINUX_ENOMEM;
-    if (error) {
-        darwin_x86_memory_destroy(&next_space);
-        return error;
-    }
-    darwin_guest_on_exec(&program->exec);
+// execve's (DarwinGuestEngine.build, .replace): the new program in an address space of its own,
+// built once the other threads are gone, which takes the old one's place past the point of no
+// return; the calling thread's call ends in its registers.
+static int build_program(KernelProgram *program) {
+    worker.exec_memory = (GuestMemory){.page_size = worker.memory.page_size, .objects = worker.memory.objects};
+    worker.exec_space = (DarwinX86Memory){0};
+    int error = darwin_x86_memory_init(&worker.exec_space, &worker.exec_memory);
+    worker.exec_space.snapshots = worker.space.snapshots;
+    if (!error && darwin_x86_program_load(&worker.exec_space, program, &worker.model, &worker.exec_entry,
+                                          &worker.exec_stack))
+        error = -LINUX_ENOMEM;
+    if (error) darwin_x86_memory_destroy(&worker.exec_space);
+    return error;
+}
+
+static int replace_program(KernelProgram *program) {
+    (void)program;
     reset_shadow(worker.polling);
     darwin_x86_memory_destroy(&worker.space);
-    worker.memory = next_memory;
-    worker.space = next_space;
+    worker.memory = worker.exec_memory;
+    worker.space = worker.exec_space;
     worker.space.space.memory = &worker.memory;
     worker.space.space.context = &worker.space;
+    worker.exec_space = (DarwinX86Memory){0};
     X86Thread *thread = running();
     if (thread) thread->clear_tid = 0;
-    worker.exec_entry = entry;
-    worker.exec_stack = stack;
     worker.exec_pending = 1;
     return 0;
 }
@@ -194,6 +228,8 @@ static void before_fork(void) { x86_shadow_lock(worker.shadow); }
 static void after_fork(int child) {
     if (child) {
         x86_shadow_thread_alone(worker.shadow, darwin_x86_shadow_current());
+        darwin_snapshot_gate_forked();
+        worker.space.snapshots = 0; // its next program goes where any other process's does
         forked_child = 1;
     }
     x86_shadow_unlock(worker.shadow);
@@ -202,9 +238,13 @@ static void after_fork(int child) {
 // An inline vfork's execve is the AArch64 engine's only (fixed_native.c); this one forks.
 static void forked(void) {}
 
+static const HostMem host_mem;
+static const HostTask host_task;
+
 static const DarwinGuestEngine engine = {
-    .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .exec = exec_program, .forked = forked,
-    .before_fork = before_fork, .after_fork = after_fork,
+    .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .build = build_program, .replace = replace_program,
+    .forked = forked,
+    .before_fork = before_fork, .after_fork = after_fork, .mem = &host_mem, .task = &host_task,
 };
 
 // ---- Threads ----------------------------------------------------------------------------------------
@@ -214,17 +254,18 @@ static void *start_thread(void *argument) {
     if (darwin_x86_shadow_thread_stacks(&thread->state, &thread->stacks)) _exit(126);
     darwin_guest_thread_enter(&thread->thread);
     kernel_current = &thread->thread.task;
-    // The clone that made it writes its tid words under the process lock before it returns.
-    lock_process();
+    // The clone that made it writes its tid words under its ALL locks before it returns, which
+    // the SIGNAL class waits for.
+    kernel_lock_acquire(&thread->thread.task, KSYS_LOCK_SIGNAL);
     if (kernel_signal_deliverable(&thread->thread.task)) x86_shadow_request_safe_point(&thread->state);
-    unlock_process();
+    kernel_lock_release(&thread->thread.task);
     if (!sigsetjmp(thread->exit, 0)) darwin_x86_shadow_run_thread(&thread->state);
     darwin_x86_shadow_release_stacks(&thread->stacks);
     free(thread);
     return NULL;
 }
 
-// GUEST_CLONE_THREAD (core/task/sys_task.h): core writes the tid words.
+// HostTask.clone_thread (core/host.h): core writes the tid words.
 static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     X86Thread *parent = running();
     if (!parent || !args[1]) return -LINUX_EINVAL;
@@ -252,6 +293,8 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
 }
 
 // The calling thread's guest thread ends with `status`, the process with it when it was the last.
+// With its task's SIGNAL locks held, which it lets go of: the thread list and worker.threads are
+// theirs.
 static void end_thread(X86Thread *thread, int status) {
     uint64_t address = thread->clear_tid;
     uint32_t zero = 0;
@@ -263,37 +306,113 @@ static void end_thread(X86Thread *thread, int status) {
         _exit(status);
     }
     x86_shadow_thread_exit(&thread->state);
-    unlock_process();
+    kernel_lock_release(&thread->thread.task);
     siglongjmp(thread->exit, 1);
 }
 
-// ---- System calls -----------------------------------------------------------------------------------
-
-static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t args[6]) {
-    switch (op) {
-    case GUEST_ARCH_PRCTL: return x86_shadow_arch_prctl(&running()->state, args[0], args[1]);
-    case GUEST_THREAD_BASES:
-        x86_shadow_thread_bases(&running()->state, (int)args[0], (uint64_t *)(uintptr_t)args[1]);
-        return 0;
-    case GUEST_CLONE_THREAD: return clone_thread(current, args);
-    case GUEST_SET_TID_ADDRESS:
-        running()->clear_tid = args[0];
-        return kernel_gettid(current);
-    case GUEST_MMAP: case GUEST_MUNMAP: case GUEST_MPROTECT: case GUEST_MREMAP: case GUEST_MSYNC:
-    case GUEST_MADVISE: case GUEST_MINCORE: case GUEST_BRK:
-        return darwin_x86_memory_call(&worker.space, darwin_guest_host.files, op, args);
-    default: return darwin_guest_host.operation(current, op, args);
-    }
+static X86Thread *thread_of_task(KernelTask *task) {
+    return (X86Thread *)(void *)((char *)task - offsetof(X86Thread, thread.task));
 }
 
-static int mmap_noreplace_collision(const uint64_t args[6]) {
+// KernelThreadHost (core/task/guest_thread.h): how a thread of this worker ends, or its process. Its
+// one guest process is the host process's (no KernelInprocess), and a vfork child is a host fork.
+__attribute__((noreturn)) static void thread_exit(KernelTask *task, int status) {
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL); // as end_thread wants
+    end_thread(thread_of_task(task), status);
+    abort(); // end_thread does not return
+}
+
+__attribute__((noreturn)) static void process_exit(KernelTask *task, int status) {
+    gdb_rsp_on_exit(task->process, (status & 0xff) << 8); // a debugger's session hears of it
+    darwin_guest_on_exit(status);
+    _exit(status);
+}
+
+__attribute__((noreturn)) static void process_dies(KernelTask *task, int signal) {
+    (void)task;
+    terminate_by_signal(signal);
+}
+
+static KernelInprocess *const no_inprocess = NULL;
+
+static const KernelThreadHost thread_host = {.inprocess = &no_inprocess,
+                                             .thread_exit = thread_exit,
+                                             .process_exit = process_exit,
+                                             .process_dies = process_dies,
+                                             .dying = gdb_rsp_on_exit};
+
+// ---- System calls -----------------------------------------------------------------------------------
+
+// The engine's part of the process's Host (core/host.h, DarwinGuestEngine.mem and .task): its address
+// space (memory_x86_64.h) and its threads' registers; the rest is darwin_guest.c's.
+
+static MmSpace guest_space(void) { return darwin_x86_memory_view(&worker.space); }
+
+static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
+    return darwin_x86_map(&worker.space, kernel_process_fds(task->process), args);
+}
+static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
+    (void)task;
+    MmSpace space = guest_space();
+    return mm_unmap(&space, address, size);
+}
+static int64_t mem_protect(KernelTask *task, uint64_t address, uint64_t size, uint64_t prot) {
+    (void)task;
+    MmSpace space = guest_space();
+    return mm_protect(&space, address, size, prot);
+}
+static int64_t mem_remap(KernelTask *task, const uint64_t args[6]) {
+    (void)task;
+    return darwin_x86_remap(&worker.space, args);
+}
+static int64_t mem_advise(KernelTask *task, uint64_t address, uint64_t size, uint64_t advice) {
+    (void)task;
+    MmSpace space = guest_space();
+    return mm_advise(&space, address, size, advice);
+}
+static int64_t mem_mincore(KernelTask *task, uint64_t address, uint64_t size, uint64_t vector) {
+    (void)task;
+    MmSpace space = guest_space();
+    return mm_mincore(&space, address, size, vector);
+}
+static int64_t mem_sync(KernelTask *task, uint64_t address, uint64_t size, uint64_t flags) {
+    (void)task;
+    MmSpace space = guest_space();
+    return mm_sync(&space, address, size, flags);
+}
+static uint64_t mem_brk(KernelTask *task, uint64_t address) {
+    (void)task;
+    return darwin_x86_brk(&worker.space, address);
+}
+static int mem_noreplace_collision(KernelTask *task, const uint64_t args[6]) {
+    (void)task;
     return darwin_x86_mmap_noreplace_collision(&worker.space, args);
 }
 
+static int64_t task_set_tid_address(KernelTask *task, uint64_t address) {
+    thread_of_task(task)->clear_tid = address; // core/ answers with the guest tid
+    return 0;
+}
+static int64_t task_arch_prctl(KernelTask *task, uint64_t code, uint64_t address) {
+    return x86_shadow_arch_prctl(&thread_of_task(task)->state, code, address);
+}
+static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
+    x86_shadow_thread_bases(&thread_of_task(task)->state, set, bases);
+}
+
+static const HostMem host_mem = {
+    .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
+    .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .noreplace_collision = mem_noreplace_collision,
+    .map_file = darwin_guest_map_file, .memfd_create = darwin_guest_memfd_create,
+};
+static const HostTask host_task = {
+    .clone_thread = clone_thread, .fork = darwin_guest_fork, .execve = darwin_guest_execve,
+    .futex = darwin_guest_futex, .set_tid_address = task_set_tid_address, .arch_prctl = task_arch_prctl,
+    .thread_bases = task_thread_bases, .prlimit = darwin_guest_prlimit, .usage = darwin_guest_usage,
+};
+
 // A fork child goes on where its parent's call returns: with the stack and TLS clone gave it.
 static void fork_child_returns(X86Thread *thread, const GuestSyscall *call, GuestContext *regs) {
-    pthread_mutex_init(&worker.lock, NULL);
-    pthread_mutex_lock(&worker.lock);
     worker.threads = 1;
     reset_shadow(1);
     KernelCloneArgs request = {0};
@@ -304,6 +423,7 @@ static void fork_child_returns(X86Thread *thread, const GuestSyscall *call, Gues
     if (request.stack) guest_abi_x86_64.set_stack_pointer(regs, request.stack);
     if (request.flags & KERNEL_CLONE_SETTLS) thread->state.fs_base = request.tls;
     darwin_guest_after_fork_ready();
+    (void)darwin_snapshot_gate_start_peer(NULL);
 }
 
 // The engine's system calls (engine/shadow/x86_64.h).
@@ -319,57 +439,443 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
                  state->saved_r9},
         .regs = &regs,
     };
-    lock_process();
-    GuestSyscallResult result = linux_x86_64_syscall(task, &worker.host, &call);
+    kernel_current = task;
+    GuestSyscallResult result = linux_x86_64_syscall(task, &call);
     if (forked_child) {
         forked_child = 0;
         fork_child_returns(thread, &call, &regs);
     }
-    if (result.exited) {
-        if (result.exited == GUEST_EXIT_PROCESS) {
-            darwin_guest_on_exit((int)result.value);
-            _exit((int)result.value);
-        }
-        end_thread(thread, (int)result.value);
-    }
-    task->regs = &regs;
-    if (kernel_syscall_exit(task, call.number, result.value)) kernel_signal_park(task, &regs); // a tracer's stop
-    kernel_lock_release(task);
-    task->regs = NULL;
+    // execve replaced the program: the thread's state is the new program's, at its entry, and the
+    // call ends as any other in those registers (a tracer's exit stop sees them).
     if (worker.exec_pending) {
         worker.exec_pending = 0;
         x86_shadow_thread_exit(state);
         x86_shadow_thread_init(worker.shadow, state, state->dispatch_sp, worker.exec_entry.value,
                                worker.exec_stack.value);
-    } else {
-        x86_shadow_load_context(state, &regs);
+        x86_shadow_save_context(&regs, state);
     }
-    unlock_process();
+    kernel_thread_syscall_end(&thread_host, task, &call, result);
+    x86_shadow_load_context(state, &regs);
     return x86_shadow_continue(state);
 }
 
 // ---- The process's first program ----------------------------------------------------------------
 
-int main(int argc, char **argv) {
-    if (argc < 2) return report("worker requires a guest program");
-    if (argc == 2 && !strcmp(argv[1], "--restore")) return report("the x86-64 worker does not restore snapshots");
+// The debugging switches (core/util/debug_options.h): the engine's and its host's.
+static const DebugOptionInfo worker_debug_options[] = {
+    {"shadow-trace", NULL, "report what the engine translates"},
+    {"compat-trace", NULL, "with 32-bit code (a build with VMIA_X86_COMPAT_UNICORN): report what it runs"},
+    {NULL, NULL, NULL},
+};
+const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_options, gdb_rsp_debug_options,
+                                                         worker_debug_options, NULL};
+// Rosetta's process has no App Sandbox: the worker is this executable itself.
+static const char *const sandboxes[] = {"none", NULL};
+const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true,
+                               .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
+                               .publish = true, .gui = true, .gpu = true, .audio = true};
+
+// ---- Snapshots (core/snapshot/snapshot.h, host/darwin/snapshot_gate.h) ----------------------------
+//
+// The first process of an instance with a name has the gate. Its threads park where they reach the
+// kernel (kernel_signal_park, at the end of a system call and at a safe point): the freeze kicks
+// each of them, and the kick steers one out of translated code (interrupt_guest, x86_shadow_steer),
+// so a thread that makes no system call stops too; translated code polls only where several
+// threads run, as in any process. The memory is core/mm's, at the
+// guest's own addresses (darwin_x86_memory_view); a restore maps it there again, so it fails, saying
+// where, where the restoring process has memory of its own.
+
+static void thread_state(void *host, KernelTask *task, KernelSnapshotThread *out) {
+    (void)host;
+    X86Thread *thread = (X86Thread *)(void *)((char *)task - offsetof(X86Thread, thread.task));
+    out->tls = thread->state.fs_base;
+    out->gs_base = thread->state.gs_base;
+    out->clear_child_tid = thread->clear_tid;
+}
+
+// DarwinSnapshotEngine.prepare.
+static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
+    *memory = darwin_x86_memory_view(&worker.space);
+    save->cpu = &worker.model;
+    save->isa = &worker.policy.isa;
+    save->brk_start = worker.space.heap_start;
+    save->brk = worker.space.brk;
+    save->thread_state = thread_state;
+    save->read_file_page = darwin_guest_read_page;
+    save->compress_blocks = 1;
+    return NULL;
+}
+
+static const DarwinSnapshotEngine snapshot_engine = {.prepare = prepare_snapshot, .diagnostic_fd = STDERR_FILENO};
+
+// KernelSnapshotRestore.thread: a thread of the snapshot, whose registers the engine takes once it
+// runs (restore_threads).
+static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {
+    if (!record->tid || record->tid > INT32_MAX) return -LINUX_EINVAL;
+    X86Thread *thread = NULL;
+    if (posix_memalign((void **)&thread, 64, sizeof(*thread))) return -LINUX_ENOMEM;
+    memset(thread, 0, sizeof(*thread));
+    int error = kernel_snapshot_threads_add(restore->host, thread, record);
+    if (error) {
+        free(thread);
+        return error;
+    }
+    thread->thread = (DarwinGuestThread){.task = {.process = darwin_guest_process()}, .tid = (int32_t)record->tid};
+    thread->clear_tid = record->clear_child_tid;
+    thread->state.fs_base = record->tls;
+    *task = &thread->thread.task;
+    return 0;
+}
+
+// The snapshot at WORKER_RESTORE_FD into the empty process: its memory, files and threads, and the
+// CPU it recorded, which the guest is shown and held to. Into *threads, the threads, the first one
+// first. NULL, or why not (before any other thread of the guest runs).
+static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRestoredThreads *threads, char *message,
+                                    size_t capacity) {
+    GuestCpuModel host;
+    if (guest_cpu_host(GUEST_X86_64, &host)) return "cannot read the host CPU's features";
+    MmSpace memory = darwin_x86_memory_view(&worker.space);
+    KernelSnapshotRestore restore = {.memory = &memory, .host_cpu = &host, .translator = &x86_isa_translator,
+                                    .remap = start->remap, .thread = restore_thread, .host = threads,
+                                    .open_base_source = snapshot_http_open_base_source};
+    int multi = start->restore_member_count > 1;
+    Instance *inst = darwin_guest_process()->instance;
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    SnapshotSessionSource *sess_src = NULL;
+    int error = 0;
+
+    if (multi) {
+        if (!coord || start->restore_member >= start->restore_member_count ||
+            start->restore_member_count > SNAPSHOT_SESSION_LIMIT)
+            return "invalid multi-process session restore parameters";
+        sess_src = calloc(1, sizeof(*sess_src));
+        if (!sess_src) return "out of memory for session snapshot";
+
+        if (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) {
+            SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+            char pc_err[256] = {0};
+            if (!pc_src ||
+                posix_postcopy_connect_tcp(start->restore_url, &worker.lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+                snprintf(message, capacity, "%s", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+                free(pc_src);
+                return message;
+            }
+        } else if (start->restore_url) {
+            SnapshotHttpSource *http_src = calloc(1, sizeof(*http_src));
+            if (!http_src) { free(sess_src); return "out of memory for HTTP snapshot restore"; }
+            int allow_http = strncmp(start->restore_url, "http://", 7) == 0;
+            if (snapshot_source_http_init(&worker.lazy_source, http_src, NULL, start->restore_url, allow_http) < 0) {
+                snprintf(message, capacity, "cannot open remote snapshot: %s",
+                         http_src->last_error[0] ? http_src->last_error : start->restore_url);
+                snapshot_source_http_destroy(http_src);
+                free(http_src); free(sess_src);
+                return message;
+            }
+            worker.lazy_http = http_src;
+        } else {
+            PosixSnapshotFileSource *file_src = calloc(1, sizeof(*file_src));
+            int fd = dup(WORKER_RESTORE_FD);
+            close(WORKER_RESTORE_FD);
+            if (!file_src || fd < 0 || posix_snapshot_source_file_init(&worker.lazy_source, file_src, fd) < 0) {
+                if (fd >= 0) close(fd);
+                free(file_src); free(sess_src);
+                return "cannot open session snapshot file";
+            }
+            worker.lazy_file = file_src;
+        }
+
+        if (snapshot_session_read_source(&worker.lazy_source, sess_src) != 1 ||
+            start->restore_member >= sess_src->session.members) {
+            snapshot_session_source_release(sess_src);
+            free(sess_src);
+            return "snapshot is not a valid multi-process session";
+        }
+
+        // Peers wait until leader finishes restoring PROCESS_TABLE, TMPFS, and shared pipes/PTYs.
+        if (start->restore_member > 0 &&
+            snapshot_coord_restore_wait_leader(coord, 15000, posix_snapshot_sleep_1ms) != 0) {
+            snapshot_session_source_release(sess_src);
+            free(sess_src);
+            return "session leader failed to restore";
+        }
+
+        if (start->restore_lazy) {
+            SnapshotLazy *lazy = calloc(1, sizeof(*lazy));
+            PosixSnapshotLazyHost *lazy_host = calloc(1, sizeof(*lazy_host));
+            if (!lazy || !lazy_host ||
+                posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
+                if (lazy_host) posix_snapshot_lazy_host_destroy(lazy_host);
+                free(lazy); free(lazy_host);
+                snapshot_coord_restore_signal_fail(coord, start->restore_member);
+                snapshot_session_source_release(sess_src);
+                free(sess_src);
+                return "cannot initialize lazy session snapshot pager";
+            }
+            snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            if (start->restore_url) {
+                (void)snapshot_lazy_set_primary_ref(lazy, start->restore_url,
+                                                    worker.lazy_http ? worker.lazy_http->etag : "");
+                snapshot_prefetch_sequential_init(&worker.lazy_prefetch_state, UINT64_C(1) << 20, &worker.lazy_prefetch);
+                snapshot_lazy_set_policies(lazy, &worker.lazy_prefetch, NULL);
+            }
+            worker.lazy = lazy;
+            worker.lazy_host = lazy_host;
+            restore.lazy = lazy;
+        }
+
+        SnapshotSessionMemberSpan span = sess_src->member_span[start->restore_member];
+        SnapshotSubSource sub;
+        SnapshotSource member_src;
+        snapshot_source_sub_init(&member_src, &sub, &worker.lazy_source, span.offset, span.size);
+        darwin_guest_checkpoint_restore(&restore);
+        restore.session = &sess_src->session;
+        restore.share_file = posix_snapshot_share_file;
+        restore.required_pid = (int32_t)span.pid;
+        restore.source_base = span.offset;
+        error = kernel_snapshot_restore_source(&restore, &member_src);
+
+        if (error || !threads->count) {
+            snapshot_coord_restore_signal_fail(coord, start->restore_member);
+        } else if (start->restore_member == 0) {
+            if (snapshot_coord_restore_leader_wait(coord, start->restore_member_count, 15000,
+                                                   posix_snapshot_sleep_1ms) != 0) {
+                error = -LINUX_EIO;
+                snprintf(restore.message, sizeof(restore.message), "a peer member failed to restore");
+            } else {
+                kernel_snapshot_finish_session_tmpfs(restore.files);
+                posix_snapshot_release_shared_files(inst);
+                kernel_snapshot_restore_release(&restore);
+                snapshot_coord_restore_leader_go(coord);
+            }
+        } else {
+            (void)kernel_ptable_set_host(inst->processes, darwin_guest_process()->pid, getpid(), 0);
+            if (snapshot_coord_restore_peer_wait(coord, 15000, posix_snapshot_sleep_1ms) != 0) {
+                error = -LINUX_EIO;
+                snprintf(restore.message, sizeof(restore.message), "session restore aborted");
+            }
+        }
+        snapshot_session_source_release(sess_src);
+        free(sess_src);
+    } else if (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) {
+        SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+        if (!pc_src) return "out of memory for postcopy restore";
+        char pc_err[256] = {0};
+        if (posix_postcopy_connect_tcp(start->restore_url, &worker.lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+            snprintf(message, capacity, "%s", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+            free(pc_src);
+            return message;
+        }
+        if (start->restore_lazy) {
+            SnapshotLazy *lazy = calloc(1, sizeof(*lazy));
+            PosixSnapshotLazyHost *lazy_host = calloc(1, sizeof(*lazy_host));
+            if (!lazy || !lazy_host ||
+                posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
+                if (lazy_host) posix_snapshot_lazy_host_destroy(lazy_host);
+                free(lazy); free(lazy_host);
+                snapshot_postcopy_client_destroy(pc_src);
+                free(pc_src);
+                return "cannot initialize lazy postcopy snapshot pager";
+            }
+            snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            worker.lazy = lazy;
+            worker.lazy_host = lazy_host;
+            restore.lazy = lazy;
+            restore.source_base = 0;
+        }
+        darwin_guest_checkpoint_restore(&restore);
+        restore.required_pid = 0;
+        error = kernel_snapshot_restore_source(&restore, &worker.lazy_source);
+        if (!start->restore_lazy) {
+            snapshot_postcopy_client_destroy(pc_src);
+            free(pc_src);
+        }
+    } else if (start->restore_url) {
+        SnapshotHttpSource *http_src = calloc(1, sizeof(*http_src));
+        if (!http_src) return "out of memory for HTTP snapshot restore";
+        int allow_http = strncmp(start->restore_url, "http://", 7) == 0;
+        if (snapshot_source_http_init(&worker.lazy_source, http_src, NULL, start->restore_url, allow_http) < 0) {
+            snprintf(message, capacity, "cannot open remote snapshot: %s",
+                     http_src->last_error[0] ? http_src->last_error : start->restore_url);
+            snapshot_source_http_destroy(http_src);
+            free(http_src);
+            return message;
+        }
+        worker.lazy_http = http_src;
+        if (start->restore_lazy) {
+            SnapshotLazy *lazy = calloc(1, sizeof(*lazy));
+            PosixSnapshotLazyHost *lazy_host = calloc(1, sizeof(*lazy_host));
+            if (!lazy || !lazy_host ||
+                posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
+                if (lazy_host) posix_snapshot_lazy_host_destroy(lazy_host);
+                free(lazy); free(lazy_host);
+                return "cannot initialize lazy HTTP snapshot pager";
+            }
+            snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            (void)snapshot_lazy_set_primary_ref(lazy, start->restore_url, http_src->etag);
+            snapshot_prefetch_sequential_init(&worker.lazy_prefetch_state, UINT64_C(1) << 20, &worker.lazy_prefetch);
+            snapshot_lazy_set_policies(lazy, &worker.lazy_prefetch, NULL);
+            worker.lazy = lazy;
+            worker.lazy_host = lazy_host;
+            restore.lazy = lazy;
+            restore.source_base = 0;
+        }
+        darwin_guest_checkpoint_restore(&restore);
+        restore.required_pid = 0;
+        error = kernel_snapshot_restore_source(&restore, &worker.lazy_source);
+    } else {
+        struct stat status;
+        if (fstat(WORKER_RESTORE_FD, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0)
+            return "the snapshot is not a file";
+        size_t size = (size_t)status.st_size;
+        int lazy_fd = start->restore_lazy ? dup(WORKER_RESTORE_FD) : -1;
+        if (start->restore_lazy && lazy_fd < 0) return "cannot duplicate snapshot descriptor for lazy restore";
+        void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, WORKER_RESTORE_FD, 0);
+        close(WORKER_RESTORE_FD);
+        if (data == MAP_FAILED) {
+            if (lazy_fd >= 0) close(lazy_fd);
+            return "cannot read the snapshot";
+        }
+        if (lazy_fd >= 0) {
+            SnapshotLazy *lazy = calloc(1, sizeof(*lazy));
+            PosixSnapshotLazyHost *lazy_host = calloc(1, sizeof(*lazy_host));
+            PosixSnapshotFileSource *lazy_file = calloc(1, sizeof(*lazy_file));
+            if (!lazy || !lazy_host || !lazy_file) {
+                free(lazy); free(lazy_host); free(lazy_file);
+                close(lazy_fd); munmap(data, size);
+                return "out of memory for lazy snapshot restore";
+            }
+            if (posix_snapshot_source_file_init(&worker.lazy_source, lazy_file, lazy_fd) < 0 ||
+                posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
+                posix_snapshot_lazy_host_destroy(lazy_host);
+                free(lazy); free(lazy_host); free(lazy_file);
+                close(lazy_fd); munmap(data, size);
+                return "cannot initialize lazy snapshot pager";
+            }
+            snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            worker.lazy = lazy;
+            worker.lazy_host = lazy_host;
+            worker.lazy_file = lazy_file;
+            restore.lazy = lazy;
+            restore.source_base = 0;
+        }
+        darwin_guest_checkpoint_restore(&restore);
+        error = kernel_snapshot_restore(&restore, data, size);
+        munmap(data, size);
+    }
+    if (error || !threads->count) {
+        if (worker.lazy) {
+            snapshot_lazy_destroy(worker.lazy);
+            posix_snapshot_lazy_host_destroy(worker.lazy_host);
+            if (worker.lazy_file) close(worker.lazy_file->fd);
+            free(worker.lazy); free(worker.lazy_host); free(worker.lazy_file);
+            worker.lazy = NULL; worker.lazy_host = NULL; worker.lazy_file = NULL;
+            worker.memory.lazy = NULL;
+        }
+        if (worker.lazy_http) {
+            snapshot_source_http_destroy(worker.lazy_http);
+            free(worker.lazy_http);
+            worker.lazy_http = NULL;
+        }
+        snprintf(message, capacity, "cannot restore the snapshot: %s", error ? restore.message : "it has no thread");
+        return message;
+    }
+    if (worker.lazy && posix_snapshot_lazy_start(worker.lazy_host, worker.lazy, 0) < 0)
+        return "cannot start lazy snapshot pager thread";
+    kernel_snapshot_restore_release(&restore);
+    worker.model = restore.cpu;
+    x86_insn_policy_set_cpu(&worker.policy, &worker.model, &restore.isa);
+    worker.space.heap_start = restore.brk_start;
+    worker.space.brk = restore.brk;
+    return NULL;
+}
+
+// Once the engine runs: each restored thread takes its registers, the first on this host thread
+// (the bootstrap thread's place), the others on threads of their own. NULL, or why not.
+static const char *restore_threads(KernelSnapshotRestoredThreads *threads, X86Thread **first) {
+    for (size_t i = 0; i < threads->count; ++i) {
+        X86Thread *thread = threads->threads[i].thread;
+        if (x86_shadow_thread_restore(worker.shadow, &thread->state, NULL, threads->threads[i].regs,
+                                      threads->threads[i].regs_size, thread->state.fs_base))
+            return "the snapshot's registers do not fit this CPU";
+        thread->state.gs_base = threads->threads[i].gs_base;
+    }
+    *first = threads->threads[0].thread;
+    darwin_guest_thread_detach(&main_thread.thread);
+    darwin_guest_thread_attach(&(*first)->thread, pthread_self());
+    darwin_guest_thread_enter(&(*first)->thread);
+    kernel_current = &(*first)->thread.task;
+    for (size_t i = 1; i < threads->count; ++i) {
+        X86Thread *thread = threads->threads[i].thread;
+        pthread_t host;
+        if (darwin_guest_create_host_thread(&host, start_thread, thread)) return "cannot start a thread of the snapshot";
+        darwin_guest_thread_attach(&thread->thread, host);
+        pthread_detach(host);
+        ++worker.threads;
+    }
+    kernel_snapshot_threads_release(threads);
+    return NULL;
+}
+
+// The rest of a restore's start (darwin_worker_main), before any other thread of the guest runs: the
+// snapshot, the engine, and its threads, which go on where they were.
+static int restore_main(const WorkerStart *start, int snapshots) {
+    KernelSnapshotRestoredThreads threads = {0};
+    char message[320];
+    const char *failure = restore_snapshot(start, &threads, message, sizeof(message));
+    if (!failure && kernel_signal_set_cpu(darwin_guest_process(), &worker.model))
+        failure = "cannot configure Linux x86-64 signal frames";
+    if (!failure) failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow);
+    if (failure) return report(failure);
+    // Translated code polls for safe points where several threads run (as Linux's); a lone thread
+    // the gate or a signal asks for one is steered there (interrupt_guest).
+    if (threads.count > 1) reset_shadow(1);
+    darwin_guest_set_signal_engine(&signal_engine);
+    linux_trace_set_mask(linux_trace_parse(start->trace));
+    X86Thread *first;
+    if ((failure = restore_threads(&threads, &first))) return report(failure);
+    if (darwin_x86_shadow_thread_stacks(&first->state, &first->stacks))
+        return report("cannot allocate the x86-64 thread stacks");
+    if (darwin_guest_checkpoint_restored()) return report("the instance did not take the restored process");
+    if (start->restore_member_count > 1 && start->restore_member > 0) {
+        if (darwin_snapshot_gate_start_peer(&snapshot_engine)) return report("cannot answer the peer snapshot gate");
+    } else if (snapshots && darwin_snapshot_gate_start(&snapshot_engine)) {
+        return report("cannot answer the snapshot gate");
+    }
+    worker_start_ready(start);
+    if (sigsetjmp(first->exit, 0)) pthread_exit(NULL);
+    darwin_x86_shadow_run_thread(&first->state);
+}
+
+int darwin_worker_main(const WorkerStart *start) {
+    int restoring = start->restore;
+    if (restoring && !start->restore_url && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0)
+        return report("a restore needs its snapshot");
+    // The first process of an instance with a name can be snapshotted: it has the gate and the
+    // stream (snapshot_gate.h).
+    int snapshots = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) >= 0 && fcntl(WORKER_CHECKPOINT_CONTROL_FD, F_GETFD) >= 0;
     // Every process is one of an instance (host/darwin/instance.c), whose supervisor started it.
     if (fcntl(WORKER_BROKER_FD, F_GETFD) < 0 || fcntl(WORKER_LIFETIME_FD, F_GETFD) < 0)
         return report("worker requires its instance");
-    if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
-        return report("ELFRUN_USER is not UID or UID:GID");
-    pthread_mutexattr_t attributes;
-    if (pthread_mutexattr_init(&attributes)) return report("cannot initialize the process lock");
-    int lock_error = pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
-    if (!lock_error) lock_error = pthread_mutex_init(&worker.lock, &attributes);
-    pthread_mutexattr_destroy(&attributes);
-    if (lock_error) return report("cannot initialize the process lock");
-    const char *failure = x86_shadow_configure(getenv("ELFRUN_INSN_POLICY"), getenv("ELFRUN_CPU"), &worker.policy,
+    // The switches are set once, here, before any other thread runs; vmia checked them already.
+    if (debug_options_set(start->debug.items, start->debug.count, instance_debug_options))
+        return report("--debug: a switch this worker does not have");
+    if (kernel_identity_setup(start->user, start->allow_setuid ? "1" : NULL))
+        return report("--user is not UID or UID:GID");
+    static DarwinGuestSettings settings = {.streams = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}};
+    settings.egress = start->egress;
+    settings.dns = start->dns;
+    settings.root_url = start->root_url;
+    settings.publish = start->publish.items;
+    settings.publish_count = start->publish.count;
+    darwin_guest_set_settings(&settings);
+    // A restored process is shown the CPU its snapshot recorded (restore_snapshot).
+    const char *failure = x86_shadow_configure(start->insn_policy, restoring ? NULL : start->cpu, &worker.policy,
                                                &worker.model);
     if (failure) return report(failure);
     worker.memory.page_size = guest_abi_x86_64.page_size;
     if ((size_t)getpagesize() != worker.memory.page_size) return report("Darwin x86_64 must provide 4 KiB pages");
     if (darwin_x86_memory_init(&worker.space, &worker.memory)) return report("cannot reserve the guest address space");
+    worker.space.snapshots = snapshots;
 
     // The process's first thread, before any other runs.
     main_thread.thread = (DarwinGuestThread){.task = {.process = darwin_guest_process()}, .tid = (int32_t)getpid()};
@@ -377,24 +883,38 @@ int main(int argc, char **argv) {
     darwin_guest_thread_enter(&main_thread.thread);
     kernel_current = &main_thread.thread.task;
     worker.threads = 1;
-    lock_process();
-    if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, &worker.lock, 0))
+    if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, restoring))
         return report("cannot initialize the guest process");
-    worker.host = darwin_guest_host;
-    worker.host.operation = operation;
-    worker.host.mmap_noreplace_collision = mmap_noreplace_collision;
     KernelProcess *process = darwin_guest_process();
+    if (start->gpu) {
+        char why[160] = "cannot initialize GPU";
+        DarwinGles *gles = darwin_gles_start(why, sizeof(why));
+        if (!gles) return report(why);
+        process->instance->gpu = kernel_gpu_new(darwin_gles_gpu(gles));
+        if (!process->instance->gpu) return report("cannot initialize virtio-gpu");
+    }
+    if (start->audio) {
+        char why[160] = "cannot initialize audio";
+        DarwinAudio *audio = darwin_audio_start(why, sizeof(why));
+        if (!audio) return report(why);
+        process->instance->audio = kernel_audio_new(darwin_audio_host(audio));
+        if (!process->instance->audio) return report("cannot initialize /dev/dsp");
+    }
+    if (start->gui) {
+        char why[160] = "cannot initialize display";
+        if (!darwin_gui_start(start->gui, process->instance, process->files,
+                              debug_option("wayland") != NULL, why, sizeof(why)))
+            return report(why);
+    }
+    if (restoring) return restore_main(start, snapshots);
     if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");
 
-    char *environment[] = {
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "PWD=/",
-        "TERM=xterm-256color",
-    };
+    if (start->cwd && darwin_guest_chdir(start->cwd)) return report("-w is not a directory of the guest");
     KernelProgram program;
-    int error = darwin_guest_first_program((size_t)argc - 1, argv + 1, sizeof(environment) / sizeof(environment[0]),
-                                           environment, &program);
+    int error = darwin_guest_first_program(start->argv.count, (char *const *)start->argv.items, start->env.count,
+                                           (char *const *)start->env.items, &program);
     if (error) {
-        fprintf(stderr, "elfrun: cannot run %s (Linux errno %d)\n", argv[1], -error);
+        fprintf(stderr, "vmia: cannot run %s (Linux errno %d)\n", start->argv.items[0], -error);
         return 126;
     }
     GuestAddress entry, stack;
@@ -402,14 +922,15 @@ int main(int argc, char **argv) {
     if (!failure) darwin_guest_show_program(&program);
     kernel_program_release(&program);
     if (failure) return report(failure);
-    linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
+    worker_start_ready(start);
+    linux_trace_set_mask(linux_trace_parse(start->trace));
     if ((failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow)))
         return report(failure);
     darwin_guest_set_signal_engine(&signal_engine);
     darwin_x86_shadow_start(&main_thread.state, entry.value, stack.value);
     if (darwin_x86_shadow_thread_stacks(&main_thread.state, &main_thread.stacks))
         return report("cannot allocate the x86-64 thread stacks");
-    unlock_process();
+    if (snapshots && darwin_snapshot_gate_start(&snapshot_engine)) return report("cannot answer the snapshot gate");
     // The first thread ends before the others: its host thread ends here, and the process with
     // the last.
     if (sigsetjmp(main_thread.exit, 0)) pthread_exit(NULL);

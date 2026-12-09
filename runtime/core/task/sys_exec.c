@@ -1,4 +1,5 @@
 #include "core/task/sys_exec.h"
+#include "core/instance/instance_limits.h"
 #include "core/linux_errno.h"
 #include "core/fd/sys_file.h"
 
@@ -6,14 +7,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef HOST_EXEC_ARG_BYTES
+#define HOST_EXEC_ARG_BYTES (2u << 20)
+#endif
+
 enum {
     // Linux's limits: how many "#!" interpreters may follow one another (BINPRM_MAX_RECURSION),
     // and the bytes of the "#!" line it reads (BINPRM_BUF_SIZE).
     SCRIPT_DEPTH = 4,
     SCRIPT_LINE = 256,
     // What execve copies from the guest: Linux allows a quarter of the stack limit, 2 MiB with the
-    // usual 8 MiB.
-    ARGUMENT_BYTES = 2 << 20,
+    // usual 8 MiB (hosts with tight RAM can override via HOST_EXEC_ARG_BYTES).
+    ARGUMENT_BYTES = HOST_EXEC_ARG_BYTES,
     ARGUMENT_SLOTS = ARGUMENT_BYTES / 8,
 };
 

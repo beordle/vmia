@@ -1,0 +1,1487 @@
+From 27a92228c9df70f17766ff38e454d935d7b3cd3f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 06:43:07 +0000
+Subject: [PATCH] timers: core process timers (work in progress)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Y38KYL7LzJ67v866GKSriK
+---
+ runtime/core/guest.h                |   2 +-
+ runtime/core/host.h                 |   5 +
+ runtime/core/syscall.c              |  26 +-
+ runtime/core/syscall_table.c        |   5 +
+ runtime/core/task/clock.c           |  35 --
+ runtime/core/task/clock.h           |  10 -
+ runtime/core/task/exec_record.c     |  10 +
+ runtime/core/task/signal.h          |   2 +
+ runtime/core/task/signalfd.c        |   2 +
+ runtime/core/task/sys_process.c     |   2 +
+ runtime/core/task/sys_signal.c      |   9 +-
+ runtime/core/task/task.h            |   2 +
+ runtime/core/task/timer.c           | 573 ++++++++++++++++++++++++++++
+ runtime/core/task/timer.h           |  57 +++
+ runtime/core/trace.c                |  10 +
+ runtime/host/darwin/darwin_guest.c  |  33 +-
+ runtime/host/darwin/shadow_x86_64.c |   2 +
+ runtime/host/linux/signals.c        |   4 +-
+ runtime/host/posix/interval_timer.c |  26 --
+ runtime/host/posix/interval_timer.h |   8 -
+ runtime/host/posix/kernel_thread.c  |  40 ++
+ runtime/host/posix/kernel_thread.h  |   8 +
+ runtime/host/win32/signals.c        |  33 +-
+ runtime/refactor/31-timers.md       | 118 ++++++
+ runtime/sources.txt                 |   5 +-
+ runtime/worker/darwin_x86_64.c      |   2 -
+ runtime/worker/linux_x86_64.c       |   5 -
+ 27 files changed, 899 insertions(+), 135 deletions(-)
+ create mode 100644 runtime/core/task/timer.c
+ create mode 100644 runtime/core/task/timer.h
+ delete mode 100644 runtime/host/posix/interval_timer.c
+ delete mode 100644 runtime/host/posix/interval_timer.h
+ create mode 100644 runtime/host/posix/kernel_thread.c
+ create mode 100644 runtime/host/posix/kernel_thread.h
+ create mode 100644 runtime/refactor/31-timers.md
+
+diff --git a/runtime/core/guest.h b/runtime/core/guest.h
+index 1ab6c29e..eb647ecb 100644
+--- a/runtime/core/guest.h
++++ b/runtime/core/guest.h
+@@ -121,7 +121,7 @@ typedef enum {
+     GUEST_NANOSLEEP, GUEST_CLOCK_NANOSLEEP, GUEST_MADVISE, GUEST_MINCORE,
+     GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_WAIT, GUEST_WAITID, GUEST_PTRACE,
+     GUEST_GETPPID, GUEST_SIGNALFD,
+-    GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT, GUEST_ITIMER,
++    GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT,
+     GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_GETRUSAGE, GUEST_MSYNC,
+     GUEST_GETCWD, GUEST_CHDIR, GUEST_GETDENTS, GUEST_ACCESSAT,
+     GUEST_SETPGID, GUEST_GETPGID, GUEST_GETSID, GUEST_SETSID,
+diff --git a/runtime/core/host.h b/runtime/core/host.h
+index 2b358767..43e7764f 100644
+--- a/runtime/core/host.h
++++ b/runtime/core/host.h
+@@ -37,6 +37,11 @@ typedef struct HostThread {
+     // of a pipe) is made as it is, and an interrupt that comes just before it starts to sleep is
+     // not seen until it returns by itself.
+     long (*host_call)(struct KernelTask *task, long number, const uint64_t args[6]);
++    // Optional. Runs run(argument) on a new host thread of this process, which takes no guest
++    // signal and runs no guest code, and ends as run returns: a thread of the kernel's own (the
++    // process's timers, core/task/timer.h). 0, or a negative Linux errno. Without it, what needs
++    // such a thread is ENOSYS.
++    int (*start)(void (*run)(void *argument), void *argument);
+     // Optional. `task`'s name changed to `name` (KernelTask.comm, at most 15 bytes and a NUL), on
+     // the host thread that runs it: the host names the calling thread so, so that the host's own
+     // tools (top, ps, a debugger, a profiler) show the guest's threads by their names.
+diff --git a/runtime/core/syscall.c b/runtime/core/syscall.c
+index f6604f64..16075491 100644
+--- a/runtime/core/syscall.c
++++ b/runtime/core/syscall.c
+@@ -14,6 +14,7 @@
+ #include "core/fd/sys_file.h"
+ #include "sys_misc.h"
+ #include "core/task/sys_process.h"
++#include "core/task/timer.h"
+ #include "core/task/sys_task.h"
+ #include "core/task/sys_signal.h"
+ #include "core/task/signalfd.h"
+@@ -896,10 +897,13 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
+     case 99: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_SET_ROBUST_LIST, args)};
+     case 100: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_GET_ROBUST_LIST, args)};
+     case 101: return (GuestSyscallResult){.value = operate(task, host, GUEST_NANOSLEEP, args)};
+-    case 102: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
+-        (const uint64_t[6]){0, args[0], args[1], 0})}; // getitimer
+-    case 103: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
+-        (const uint64_t[6]){1, args[0], args[1], args[2]})}; // setitimer
++    case 102: return (GuestSyscallResult){.value = kernel_sys_getitimer(task, args[0], args[1])};
++    case 103: return (GuestSyscallResult){.value = kernel_sys_setitimer(task, args[0], args[1], args[2])};
++    case 107: return (GuestSyscallResult){.value = kernel_sys_timer_create(task, args[0], args[1], args[2])};
++    case 108: return (GuestSyscallResult){.value = kernel_sys_timer_gettime(task, args[0], args[1])};
++    case 109: return (GuestSyscallResult){.value = kernel_sys_timer_getoverrun(task, args[0])};
++    case 110: return (GuestSyscallResult){.value = kernel_sys_timer_settime(task, args[0], args[1], args[2], args[3])};
++    case 111: return (GuestSyscallResult){.value = kernel_sys_timer_delete(task, args[0])};
+     case 113: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETTIME, args)};
+     case 114: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETRES, args)};
+     case 115: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_NANOSLEEP, args)};
+@@ -1093,12 +1097,9 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
+     case 33: return (GuestSyscallResult){.value = dup2_guest(host->files, args)};
+     case 34: return (GuestSyscallResult){.value = kernel_pause(task)};
+     case 35: return (GuestSyscallResult){.value = operate(task, host, GUEST_NANOSLEEP, args)};
+-    case 36: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
+-        (const uint64_t[6]){0, args[0], args[1], 0})}; // getitimer
+-    case 37: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
+-        (const uint64_t[6]){KERNEL_ITIMER_ALARM, 0, args[0], 0})}; // alarm
+-    case 38: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
+-        (const uint64_t[6]){1, args[0], args[1], args[2]})}; // setitimer
++    case 36: return (GuestSyscallResult){.value = kernel_sys_getitimer(task, args[0], args[1])};
++    case 37: return (GuestSyscallResult){.value = kernel_sys_alarm(task, args[0])};
++    case 38: return (GuestSyscallResult){.value = kernel_sys_setitimer(task, args[0], args[1], args[2])};
+     case 39: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETPID, args)};
+     case 41: return (GuestSyscallResult){.value = operate(task, host, GUEST_SOCKET, args)};
+     case 42: return (GuestSyscallResult){.value = operate(task, host, GUEST_CONNECT, args)};
+@@ -1317,6 +1318,11 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
+     case 332: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATX, args)};
+     case 435: return (GuestSyscallResult){.value = clone3_syscall(task, host, args)};
+     case 436: return (GuestSyscallResult){.value = close_range_guest(task, host, args)};
++    case 222: return (GuestSyscallResult){.value = kernel_sys_timer_create(task, args[0], args[1], args[2])};
++    case 223: return (GuestSyscallResult){.value = kernel_sys_timer_settime(task, args[0], args[1], args[2], args[3])};
++    case 224: return (GuestSyscallResult){.value = kernel_sys_timer_gettime(task, args[0], args[1])};
++    case 225: return (GuestSyscallResult){.value = kernel_sys_timer_getoverrun(task, args[0])};
++    case 226: return (GuestSyscallResult){.value = kernel_sys_timer_delete(task, args[0])};
+     case 439: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT, args)};
+     case 441: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 4, EPOLL_PWAIT2)};
+     case 452: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMODAT, args)};
+diff --git a/runtime/core/syscall_table.c b/runtime/core/syscall_table.c
+index b9df66d2..c1be87c7 100644
+--- a/runtime/core/syscall_table.c
++++ b/runtime/core/syscall_table.c
+@@ -254,6 +254,11 @@
+     BOTH(getitimer, 36, 102, MMR, 0)                                               \
+     BOTH(setitimer, 38, 103, MMR, 0)                                               \
+     X86(alarm, 37, MMR, 0)                                                         \
++    BOTH(timer_create, 222, 107, SIGNAL, 0)                                        \
++    BOTH(timer_settime, 223, 110, SIGNAL, 0)                                       \
++    BOTH(timer_gettime, 224, 108, SIGNAL, 0)                                       \
++    BOTH(timer_getoverrun, 225, 109, SIGNAL, 0)                                    \
++    BOTH(timer_delete, 226, 111, SIGNAL, 0)                                        \
+     BOTH(gettimeofday, 96, 169, MMR, 0)                                            \
+     X86(time, 201, MMR, 0)                                                         \
+     BOTH(clock_gettime, 228, 113, MMR, 0)                                          \
+diff --git a/runtime/core/task/clock.c b/runtime/core/task/clock.c
+index 5c891f33..a9e2ae79 100644
+--- a/runtime/core/task/clock.c
++++ b/runtime/core/task/clock.c
+@@ -116,38 +116,3 @@ int64_t kernel_clock_nanosleep_guest(KernelTask *task, const uint64_t args[4], K
+     }
+ }
+ 
+-static int valid_timeval(KernelTimeval time) {
+-    return time.sec >= 0 && time.usec >= 0 && time.usec < 1000000;
+-}
+-
+-int64_t kernel_itimer_guest(KernelTask *task, const uint64_t args[4], KernelRealItimer real_timer) {
+-    uint32_t which = (uint32_t)args[1];
+-    if (which > 2) return -LINUX_EINVAL;
+-    if (which != 0) return -LINUX_ENOSYS;
+-    if (args[0] == KERNEL_ITIMER_ALARM) {
+-        // alarm(2): ITIMER_REAL set to `seconds` once (0 cancels it); the seconds the old one had
+-        // left, rounded to the nearest, and 1 rather than 0 for one that had any, as Linux's
+-        // alarm_setitimer returns them.
+-        KernelItimerval once = {.value = {.sec = (int64_t)(uint32_t)args[2]}}, old;
+-        int error = real_timer(&once, &old);
+-        if (error) return error;
+-        int64_t left = old.value.sec;
+-        if ((!left && old.value.usec) || old.value.usec >= 500000) ++left;
+-        return left;
+-    }
+-
+-    const GuestMemory *memory = task->process->memory;
+-    KernelItimerval replacement = {0}, previous;
+-    int set = args[0] != 0;
+-    uint64_t output = set ? args[3] : args[2];
+-    if (set) {
+-        if (args[2] && guest_copy_in(memory, args[2], &replacement, sizeof(replacement))) return -LINUX_EFAULT;
+-        if (!valid_timeval(replacement.interval) || !valid_timeval(replacement.value)) return -LINUX_EINVAL;
+-    } else if (!output) {
+-        return -LINUX_EFAULT;
+-    }
+-
+-    int error = real_timer(set ? &replacement : NULL, output ? &previous : NULL);
+-    if (error || !output) return error;
+-    return guest_copy_out(memory, output, &previous, sizeof(previous));
+-}
+diff --git a/runtime/core/task/clock.h b/runtime/core/task/clock.h
+index 85e4b52c..38f88e05 100644
+--- a/runtime/core/task/clock.h
++++ b/runtime/core/task/clock.h
+@@ -68,16 +68,6 @@ typedef struct {
+     int64_t sec, usec;
+ } KernelTimeval;
+ 
+-typedef struct {
+-    KernelTimeval interval, value;
+-} KernelItimerval;
+-
+-// A non-null replacement sets the process timer. A non-null previous returns its old value.
+-typedef int (*KernelRealItimer)(const KernelItimerval *replacement, KernelItimerval *previous);
+-// GUEST_ITIMER: args[0] 0 for getitimer(args[1], args[2]), 1 for setitimer(args[1], args[2],
+-// args[3]), KERNEL_ITIMER_ALARM for alarm(args[2]) (ITIMER_REAL in args[1]): what it returns.
+-enum { KERNEL_ITIMER_ALARM = 2 };
+-int64_t kernel_itimer_guest(struct KernelTask *task, const uint64_t args[4], KernelRealItimer real_timer);
+ 
+ // A time of the guest's `clock` in nanoseconds as the host's same clock tells it, for an absolute
+ // deadline handed to the host: monotonic clocks lose the offset, the others stay as they are.
+diff --git a/runtime/core/task/exec_record.c b/runtime/core/task/exec_record.c
+index 36e5fb3b..ac77f516 100644
+--- a/runtime/core/task/exec_record.c
++++ b/runtime/core/task/exec_record.c
+@@ -1,4 +1,5 @@
+ #include "core/task/exec_record.h"
++#include "core/task/timer.h"
+ #include "core/task/seccomp.h"
+ #include "core/errno_map.h"
+ #include "core/event/epoll.h"
+@@ -394,6 +395,11 @@ static void put_process(SnapshotWriter *out, const KernelTask *task, const Kerne
+         snapshot_put_u64(out, action->restorer);
+         snapshot_put_u64(out, action->mask);
+     }
++    // ITIMER_REAL, which execve keeps (core/task/timer.h).
++    KernelItimerState real;
++    kernel_timers_export_real(task->process, &real);
++    snapshot_put_u64(out, (uint64_t)real.value);
++    snapshot_put_u64(out, (uint64_t)real.interval);
+     snapshot_end(out);
+ }
+ 
+@@ -506,10 +512,14 @@ static int get_process(SnapshotReader *in, KernelTask *task, KernelFiles *files)
+         action->restorer = snapshot_get_u64(in);
+         action->mask = snapshot_get_u64(in);
+     }
++    KernelItimerState real;
++    real.value = (int64_t)snapshot_get_u64(in);
++    real.interval = (int64_t)snapshot_get_u64(in);
+     if (in->error) return in->error;
+     // execve's own changes, and the host's dispositions after them.
+     kernel_signal_on_exec(task);
+     kernel_signal_route_all(process);
++    kernel_timers_import_real(process, &real);
+     return kernel_files_chdir(files, cwd);
+ }
+ 
+diff --git a/runtime/core/task/signal.h b/runtime/core/task/signal.h
+index 351a8fdb..a45cfef5 100644
+--- a/runtime/core/task/signal.h
++++ b/runtime/core/task/signal.h
+@@ -9,6 +9,8 @@
+ 
+ enum {
+     LINUX_SI_USER           = 0,
++    LINUX_SI_KERNEL         = 0x80,
++    LINUX_SI_TIMER          = -2,
+     LINUX_SI_SIGIO          = -5,
+     LINUX_SI_TKILL          = -6,
+     // si_code of signal-driven I/O (F_SETSIG): what became of the file.
+diff --git a/runtime/core/task/signalfd.c b/runtime/core/task/signalfd.c
+index 2e490e43..9d2818fd 100644
+--- a/runtime/core/task/signalfd.c
++++ b/runtime/core/task/signalfd.c
+@@ -1,4 +1,5 @@
+ #include "core/task/signalfd.h"
++#include "core/task/timer.h"
+ #include "core/errno_map.h"
+ #include "core/fd/fd_events.h"
+ #include "core/fd/shared_status.h"
+@@ -85,6 +86,7 @@ static int64_t signalfd_read(void *object, void *buffer, size_t size, unsigned o
+     LinuxSignalfdSiginfo info;
+     while (count < most && ((reader && kernel_signal_queue_take(&reader->pending, mask, &info)) ||
+                             kernel_signal_queue_take(&signalfd->process->shared_pending, mask, &info))) {
++        kernel_timer_taken(signalfd->process, &info); // a POSIX timer's: what its timer missed
+         // signalfd projects the siginfo union by signal number and code, even
+         // when a custom child exit signal carries a child payload.
+         if (info.child_event) {
+diff --git a/runtime/core/task/sys_process.c b/runtime/core/task/sys_process.c
+index bd89e616..633a36b1 100644
+--- a/runtime/core/task/sys_process.c
++++ b/runtime/core/task/sys_process.c
+@@ -1,4 +1,5 @@
+ #include "core/task/sys_process.h"
++#include "core/task/timer.h"
+ #include "core/task/sys_cred.h"
+ #include "core/errno_map.h"
+ #include "core/event/futex.h"
+@@ -151,6 +152,7 @@ void kernel_task_exit(KernelTask *task) {
+ }
+ 
+ void kernel_process_exit(KernelProcess *process, int32_t status) {
++    kernel_timers_release(process);
+     KernelProcessTable *table = kernel_process_table(process);
+     if (table) {
+         kernel_instance_file_locks_reap(process->instance, process->pid);
+diff --git a/runtime/core/task/sys_signal.c b/runtime/core/task/sys_signal.c
+index 1031b897..7ac80188 100644
+--- a/runtime/core/task/sys_signal.c
++++ b/runtime/core/task/sys_signal.c
+@@ -1,4 +1,5 @@
+ #include "core/task/sys_signal.h"
++#include "core/task/timer.h"
+ #include "core/errno_map.h"
+ #include "core/task/sys_process.h"
+ #include "core/task/sys_cred.h"
+@@ -232,6 +233,7 @@ uint64_t kernel_signal_swap_mask(KernelTask *task, uint64_t mask) {
+ 
+ void kernel_signal_on_exec(KernelTask *task) {
+     KernelProcess *process = task->process;
++    kernel_timers_on_exec(process); // the POSIX timers, whose signals the new program has no use for
+     kernel_signal_unshare_actions(process);
+     for (int signal = 1; signal <= 64; ++signal) {
+         LinuxSigAction *action = &process->actions[signal - 1];
+@@ -252,6 +254,7 @@ void kernel_signal_on_fork(KernelTask *task, uint64_t flags) {
+         kernel_signal_clear_actions(task->process->actions);
+     }
+     atomic_store(&task->process->routes_lock, 0);
++    kernel_timers_forked(task->process); // a fork child has none of its parent's timers
+     kernel_signal_queue_clear(&task->pending);
+     kernel_signal_queue_clear(&task->process->shared_pending);
+     atomic_store(&task->process->job_stop, 0u);
+@@ -513,10 +516,12 @@ uint64_t kernel_signal_deliverable(const KernelTask *task) {
+ }
+ 
+ // The signal in `wanted` the thread takes next: its own before the process's, each the
+-// lowest-numbered first, as Linux takes them.
++// lowest-numbered first, as Linux takes them. A POSIX timer's says what its timer missed since.
+ static int take_signal(KernelTask *task, uint64_t wanted, LinuxSignalfdSiginfo *info) {
+     int signal = kernel_signal_queue_take(&task->pending, wanted, info);
+-    return signal ? signal : kernel_signal_queue_take(&task->process->shared_pending, wanted, info);
++    if (!signal) signal = kernel_signal_queue_take(&task->process->shared_pending, wanted, info);
++    if (signal) kernel_timer_taken(task->process, info);
++    return signal;
+ }
+ 
+ // ---- Delivery -----------------------------------------------------------------------------------
+diff --git a/runtime/core/task/task.h b/runtime/core/task/task.h
+index 58e034b7..0426acdd 100644
+--- a/runtime/core/task/task.h
++++ b/runtime/core/task/task.h
+@@ -111,6 +111,8 @@ typedef struct KernelProcess {
+     // The locks its system calls take (core/event/kernel_lock.h). Zeroed, they are in
+     // KERNEL_LOCKS_HOST mode: the worker locks for itself.
+     KernelLocks locks;
++    // Its timers (core/task/timer.h): ITIMER_REAL and the POSIX timers, from their first use.
++    struct KernelTimers *timers;
+ } KernelProcess;
+ 
+ typedef struct KernelTask {
+diff --git a/runtime/core/task/timer.c b/runtime/core/task/timer.c
+new file mode 100644
+index 00000000..3d510152
+--- /dev/null
++++ b/runtime/core/task/timer.c
+@@ -0,0 +1,573 @@
++// A process's timers (core/task/timer.h, refactor/31-timers.md).
++
++#include "core/task/timer.h"
++#include "core/errno_map.h"
++#include "core/event/kernel_lock.h"
++#include "core/host.h"
++#include "core/host_sync.h"
++#include "core/task/clock.h"
++#include "core/task/signal.h"
++#include "core/task/sys_signal.h"
++#include "core/task/task.h"
++
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum {
++    NS_PER_SECOND = 1000000000,
++    NS_PER_MICROSECOND = 1000,
++    ITIMER_REAL_ = 0,
++    ITIMER_PROF_ = 2,
++    SIGALRM_ = 14,
++    TIMER_ABSTIME_ = 1,
++    // struct sigevent's sigev_notify.
++    SIGEV_SIGNAL_ = 0,
++    SIGEV_NONE_ = 1,
++    SIGEV_THREAD_ = 2,
++    SIGEV_THREAD_ID_ = 4,
++    // The clocks a POSIX timer may run on besides those of clock.h.
++    CLOCK_REALTIME_ALARM_ = 8,
++    CLOCK_BOOTTIME_ALARM_ = 9,
++    // The most expiries one pass of the timer thread posts before it looks again.
++    FIRING_BATCH = 16,
++    TIMER_OVERRUN_MAX = 0x7fffffff, // DELAYTIMER_MAX
++};
++
++typedef struct {
++    uint8_t used;
++    uint8_t notify;  // SIGEV_SIGNAL_, SIGEV_NONE_ or SIGEV_THREAD_ID_
++    uint8_t queued;  // its signal is posted and not taken yet
++    uint32_t clock;  // KERNEL_CLOCK_REALTIME, or the monotonic clock (MONOTONIC, BOOTTIME)
++    int32_t signo, tid;
++    uint64_t value;  // si_value
++    int64_t expires; // the next expiry on its clock, in nanoseconds; 0: not running
++    int64_t interval;
++    uint64_t overrun;      // expiries missed since its signal was posted
++    uint32_t last_overrun; // what the last signal taken carried (timer_getoverrun)
++} Timer;
++
++struct KernelTimers {
++    KernelMutex lock; // after the SIGNAL locks: the timer thread never holds it while it takes them
++    KernelCond changed;
++    KernelTask service; // the timer thread's, which its locks are taken for
++    int thread;         // the timer thread runs
++    int stopping;
++    Timer real;         // ITIMER_REAL: SIGALRM to the process, on the monotonic clock
++    Timer posix[KERNEL_TIMERS_MAX];
++};
++
++// An expiry the timer thread posts once it lets go of the lock.
++typedef struct {
++    LinuxSignalfdSiginfo info;
++    int32_t tid;   // the thread it is for (SIGEV_THREAD_ID), or 0 for the process
++    int32_t timer; // the POSIX timer's id, or -1 for ITIMER_REAL
++} Firing;
++
++static int64_t clock_now(uint32_t clock) {
++    return clock == KERNEL_CLOCK_REALTIME ? kernel_clock_realtime_ns() : kernel_clock_monotonic_ns();
++}
++
++static int64_t add_saturated(int64_t a, int64_t b) { return a > INT64_MAX - b ? INT64_MAX : a + b; }
++
++// ---- The process's timers ------------------------------------------------------------------------
++
++// Whether the process may have timers: a vfork child has none while it runs in its parent's memory.
++static int may_have_timers(const KernelProcess *process) { return process->vfork == NULL && process->host; }
++
++static KernelTimers *timers_of(KernelProcess *process) {
++    KernelTimers *timers = __atomic_load_n(&process->timers, __ATOMIC_ACQUIRE);
++    if (timers) return timers;
++    timers = calloc(1, sizeof(*timers));
++    if (!timers) return NULL;
++    kernel_mutex_init(&timers->lock);
++    kernel_cond_init(&timers->changed);
++    timers->service.process = process;
++    KernelTimers *expected = NULL;
++    if (!__atomic_compare_exchange_n(&process->timers, &expected, timers, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++        kernel_cond_destroy(&timers->changed);
++        kernel_mutex_destroy(&timers->lock);
++        free(timers);
++        return expected;
++    }
++    return timers;
++}
++
++static void timer_main(void *argument);
++
++// A timer runs now: the timer thread looks again, and starts if it is not running. Under the lock.
++// 0, or a negative Linux errno when the host starts no thread.
++static int rearm_locked(KernelTimers *timers) {
++    if (!timers->thread) {
++        const HostThread *host = timers->service.process->host ? timers->service.process->host->thread : NULL;
++        if (!host || !host->start) return -LINUX_ENOSYS;
++        timers->thread = 1;
++        timers->stopping = 0;
++        int error = host->start(timer_main, timers);
++        if (error) {
++            timers->thread = 0;
++            return error;
++        }
++    }
++    kernel_cond_signal(&timers->changed);
++    return 0;
++}
++
++// ---- Expiry --------------------------------------------------------------------------------------
++
++// Timer `timer` (id `id`, -1 for ITIMER_REAL) is due at `now`: the next expiry, and what to post
++// (*firing; 0 when nothing is to be posted). As Linux's hrtimer_forward, a periodic timer skips
++// the periods it missed and counts them as overruns.
++static int expire(Timer *timer, int32_t id, int64_t now, Firing *firing) {
++    uint64_t missed = 0;
++    if (timer->interval) {
++        uint64_t periods = (uint64_t)(now - timer->expires) / (uint64_t)timer->interval + 1;
++        missed = periods - 1;
++        int64_t step = periods > (uint64_t)(INT64_MAX / timer->interval) ? INT64_MAX : (int64_t)periods * timer->interval;
++        timer->expires = add_saturated(timer->expires, step);
++    } else {
++        timer->expires = 0;
++    }
++    if (timer->notify == SIGEV_NONE_) return 0;
++    if (id < 0) {
++        *firing = (Firing){.info = {.ssi_signo = SIGALRM_, .ssi_code = LINUX_SI_KERNEL}, .timer = -1};
++        return 1;
++    }
++    // Its signal not taken yet: no second one (a real-time signal would queue), an overrun.
++    if (timer->queued) {
++        timer->overrun = timer->overrun + 1 + missed > TIMER_OVERRUN_MAX ? TIMER_OVERRUN_MAX
++                                                                        : timer->overrun + 1 + missed;
++        return 0;
++    }
++    timer->queued = 1;
++    timer->overrun += missed;
++    *firing = (Firing){.info = {.ssi_signo = (uint32_t)timer->signo, .ssi_code = LINUX_SI_TIMER, .ssi_tid = (uint32_t)id,
++                                .ssi_int = (int32_t)timer->value, .ssi_ptr = timer->value},
++                       .tid = timer->notify == SIGEV_THREAD_ID_ ? timer->tid : 0, .timer = id};
++    return 1;
++}
++
++// The expiries due now into `firings` (at most FIRING_BATCH, *count of them), and how long the
++// timer thread may sleep until the next one: nanoseconds, or -1 for no timer running. Under the
++// lock.
++static int64_t expire_locked(KernelTimers *timers, Firing *firings, size_t *count) {
++    int64_t monotonic = kernel_clock_monotonic_ns(), realtime = kernel_clock_realtime_ns(), wait = -1;
++    *count = 0;
++    for (int32_t id = -1; id < KERNEL_TIMERS_MAX && *count < FIRING_BATCH; ++id) {
++        Timer *timer = id < 0 ? &timers->real : &timers->posix[id];
++        if ((id >= 0 && !timer->used) || !timer->expires) continue;
++        int realtime_clock = timer->clock == KERNEL_CLOCK_REALTIME;
++        int64_t now = realtime_clock ? realtime : monotonic;
++        if (now >= timer->expires && expire(timer, id, now, &firings[*count])) ++*count;
++        if (!timer->expires) continue;
++        // The realtime clock may be set meanwhile: a deadline on it is looked at again, as
++        // clock_nanosleep looks (kernel_clock_recheck_deadline_ns).
++        int64_t left = now >= timer->expires ? 0 : timer->expires - now;
++        if (realtime_clock) left = kernel_clock_recheck_deadline_ns(timer->expires, now) - monotonic;
++        if (wait < 0 || left < wait) wait = left;
++    }
++    return *count == FIRING_BATCH ? 0 : wait;
++}
++
++// The thread a process-directed signal goes to, as Linux's complete_signal picks one: the first
++// that does not block it, else the first (kernel_signal_post passes it on from there); NULL for a
++// process with no thread left. Under the SIGNAL locks.
++static KernelTask *receiver(KernelProcess *process, int signo) {
++    KernelTask *any = NULL;
++    for (KernelTask *task = process->tasks; task; task = task->next_task) {
++        if (task->exiting) continue;
++        if (!(task->signal_mask & (UINT64_C(1) << (signo - 1)))) return task;
++        if (!any) any = task;
++    }
++    return any;
++}
++
++static int pending_in(const KernelSignalQueue *queue, int signo) {
++    return (kernel_signal_queue_pending(queue) & (UINT64_C(1) << (signo - 1))) != 0;
++}
++
++// Posts what expired, holding the process's SIGNAL locks (the host's lock where the host locks for
++// itself) as a system call would.
++static void post_all(KernelTimers *timers, const Firing *firings, size_t count) {
++    KernelTask *self = &timers->service;
++    KernelProcess *process = self->process;
++    kernel_lock_host(self);
++    kernel_lock_acquire(self, KSYS_LOCK_SIGNAL);
++    for (size_t index = 0; index < count; ++index) {
++        const Firing *firing = &firings[index];
++        int signo = (int)firing->info.ssi_signo;
++        KernelTask *to = NULL;
++        if (firing->tid) {
++            for (KernelTask *task = process->tasks; task && !to; task = task->next_task)
++                if (task->tid == firing->tid && !task->exiting) to = task;
++        } else {
++            to = receiver(process, signo);
++        }
++        int pending = 0;
++        if (to || !firing->tid) {
++            kernel_signal_post(process, to, firing->tid ? HOST_SIGNAL_THREAD : HOST_SIGNAL_PROCESS, &firing->info);
++            pending = pending_in(&process->shared_pending, signo) || (to && pending_in(&to->pending, signo));
++        }
++        // Dropped (ignored, its thread gone, no room): the timer may post again at its next expiry.
++        if (!pending && firing->timer >= 0) {
++            kernel_mutex_lock(&timers->lock);
++            timers->posix[firing->timer].queued = 0;
++            kernel_mutex_unlock(&timers->lock);
++        }
++    }
++    kernel_lock_release(self);
++}
++
++static void timer_main(void *argument) {
++    KernelTimers *timers = argument;
++    kernel_current = &timers->service;
++    kernel_mutex_lock(&timers->lock);
++    while (!timers->stopping) {
++        Firing firings[FIRING_BATCH];
++        size_t count;
++        int64_t wait = expire_locked(timers, firings, &count);
++        if (count) {
++            kernel_mutex_unlock(&timers->lock);
++            post_all(timers, firings, count);
++            kernel_mutex_lock(&timers->lock);
++        } else if (wait < 0) {
++            kernel_cond_wait(&timers->changed, &timers->lock);
++        } else {
++            kernel_cond_wait_ns(&timers->changed, &timers->lock, wait ? wait : 1);
++        }
++    }
++    timers->thread = 0;
++    kernel_mutex_unlock(&timers->lock);
++}
++
++// ---- What the guest reads and writes ---------------------------------------------------------
++
++typedef struct {
++    int64_t sec, usec;
++} GuestTimeval;
++
++typedef struct {
++    GuestTimeval interval, value;
++} GuestItimerval;
++
++typedef struct {
++    int64_t sec, nsec;
++} GuestTimespec;
++
++typedef struct {
++    GuestTimespec interval, value;
++} GuestItimerspec;
++
++// struct sigevent: sigev_value, sigev_signo, sigev_notify, then the union whose first int is
++// sigev_notify_thread_id; 64 bytes on x86-64 and aarch64.
++typedef struct {
++    uint64_t value;
++    int32_t signo, notify, tid;
++    int32_t pad[11];
++} GuestSigevent;
++
++static int64_t timespec_ns(GuestTimespec time) {
++    return time.sec > (INT64_MAX - time.nsec) / NS_PER_SECOND ? INT64_MAX : time.sec * NS_PER_SECOND + time.nsec;
++}
++
++static GuestTimespec ns_timespec(int64_t ns) { return (GuestTimespec){ns / NS_PER_SECOND, ns % NS_PER_SECOND}; }
++
++static int64_t timeval_ns(GuestTimeval time) {
++    if (time.sec > (INT64_MAX - time.usec * NS_PER_MICROSECOND) / NS_PER_SECOND) return INT64_MAX;
++    return time.sec * NS_PER_SECOND + time.usec * NS_PER_MICROSECOND;
++}
++
++static GuestTimeval ns_timeval(int64_t ns) {
++    return (GuestTimeval){ns / NS_PER_SECOND, (ns % NS_PER_SECOND) / NS_PER_MICROSECOND};
++}
++
++// What is left of a running timer, as Linux reports it: a timer whose expiry passed and whose
++// signal the timer thread has not posted yet has 1 ns left (common_timer_get); 0 for one stopped.
++// A SIGEV_NONE timer posts nothing: its expiries are counted as it is looked at. Under the lock.
++static int64_t remaining_locked(Timer *timer) {
++    if (!timer->expires) return 0;
++    int64_t now = clock_now(timer->clock);
++    if (timer->notify == SIGEV_NONE_ && now >= timer->expires) {
++        Firing unused;
++        expire(timer, 0, now, &unused);
++        if (!timer->expires) return 0;
++    }
++    return now >= timer->expires ? 1 : timer->expires - now;
++}
++
++// ---- ITIMER_REAL ---------------------------------------------------------------------------------
++
++static void itimer_get_locked(KernelTimers *timers, GuestItimerval *out) {
++    int64_t left = remaining_locked(&timers->real);
++    // A running timer has a microsecond left at least (Linux's itimer_get_remtime).
++    if (timers->real.expires && left < NS_PER_MICROSECOND) left = NS_PER_MICROSECOND;
++    *out = (GuestItimerval){.interval = ns_timeval(timers->real.interval), .value = ns_timeval(left)};
++}
++
++static int itimer_set_locked(KernelTimers *timers, int64_t value, int64_t interval) {
++    timers->real = (Timer){.clock = KERNEL_CLOCK_MONOTONIC, .notify = SIGEV_SIGNAL_, .signo = SIGALRM_};
++    if (!value) return 0;
++    timers->real.expires = add_saturated(kernel_clock_monotonic_ns(), value);
++    timers->real.interval = interval;
++    return rearm_locked(timers);
++}
++
++static int itimer_which(uint64_t which) {
++    if (which > ITIMER_PROF_) return -LINUX_EINVAL;
++    // ITIMER_VIRTUAL and ITIMER_PROF count CPU time (31-timers.md, 2.5): not yet.
++    return which == ITIMER_REAL_ ? 0 : -LINUX_ENOSYS;
++}
++
++int64_t kernel_sys_getitimer(KernelTask *task, uint64_t which, uint64_t value) {
++    int error = itimer_which(which);
++    if (error) return error;
++    KernelProcess *process = task->process;
++    GuestItimerval current = {0};
++    KernelTimers *timers = __atomic_load_n(&process->timers, __ATOMIC_ACQUIRE);
++    if (timers) {
++        kernel_mutex_lock(&timers->lock);
++        itimer_get_locked(timers, &current);
++        kernel_mutex_unlock(&timers->lock);
++    }
++    return guest_copy_out(process->memory, value, &current, sizeof(current)) ? -LINUX_EFAULT : 0;
++}
++
++int64_t kernel_sys_setitimer(KernelTask *task, uint64_t which, uint64_t value, uint64_t old) {
++    int error = itimer_which(which);
++    if (error) return error;
++    KernelProcess *process = task->process;
++    if (!may_have_timers(process)) return -LINUX_ENOSYS;
++    GuestItimerval next = {0}; // a NULL value stops the timer, as Linux takes it
++    if (value && guest_copy_in(process->memory, value, &next, sizeof(next))) return -LINUX_EFAULT;
++    if (next.value.sec < 0 || next.value.usec < 0 || next.value.usec >= 1000000 || next.interval.sec < 0 ||
++        next.interval.usec < 0 || next.interval.usec >= 1000000)
++        return -LINUX_EINVAL;
++    KernelTimers *timers = timers_of(process);
++    if (!timers) return -LINUX_ENOMEM;
++    GuestItimerval previous;
++    kernel_mutex_lock(&timers->lock);
++    itimer_get_locked(timers, &previous);
++    error = itimer_set_locked(timers, timeval_ns(next.value), timeval_ns(next.interval));
++    kernel_mutex_unlock(&timers->lock);
++    if (error) return error;
++    return old && guest_copy_out(process->memory, old, &previous, sizeof(previous)) ? -LINUX_EFAULT : 0;
++}
++
++int64_t kernel_sys_alarm(KernelTask *task, uint64_t seconds) {
++    KernelProcess *process = task->process;
++    if (!may_have_timers(process)) return -LINUX_ENOSYS;
++    KernelTimers *timers = timers_of(process);
++    if (!timers) return -LINUX_ENOMEM;
++    GuestItimerval previous;
++    kernel_mutex_lock(&timers->lock);
++    itimer_get_locked(timers, &previous);
++    int error = itimer_set_locked(timers, (int64_t)(uint32_t)seconds * NS_PER_SECOND, 0);
++    kernel_mutex_unlock(&timers->lock);
++    if (error) return error;
++    // The seconds the old alarm had left, rounded to the nearest, and 1 rather than 0 for one that
++    // had any (Linux's alarm_setitimer).
++    int64_t left = previous.value.sec;
++    if ((!left && previous.value.usec) || previous.value.usec >= 500000) ++left;
++    return left;
++}
++
++// ---- POSIX timers --------------------------------------------------------------------------------
++
++// The process's POSIX timer `id`, under the lock taken; NULL (and no lock) for none.
++static Timer *posix_locked(KernelProcess *process, uint64_t id, KernelTimers **out) {
++    KernelTimers *timers = __atomic_load_n(&process->timers, __ATOMIC_ACQUIRE);
++    if (!timers || id >= KERNEL_TIMERS_MAX) return NULL;
++    kernel_mutex_lock(&timers->lock);
++    if (!timers->posix[id].used) {
++        kernel_mutex_unlock(&timers->lock);
++        return NULL;
++    }
++    *out = timers;
++    return &timers->posix[id];
++}
++
++static int thread_of(const KernelProcess *process, int32_t tid) {
++    for (const KernelTask *task = process->tasks; task; task = task->next_task)
++        if (task->tid == tid && !task->exiting) return 1;
++    return 0;
++}
++
++int64_t kernel_sys_timer_create(KernelTask *task, uint64_t clock, uint64_t event, uint64_t created) {
++    KernelProcess *process = task->process;
++    if (!may_have_timers(process)) return -LINUX_ENOSYS;
++    uint32_t base;
++    switch ((int32_t)clock) {
++    case KERNEL_CLOCK_REALTIME:
++    case CLOCK_REALTIME_ALARM_: base = KERNEL_CLOCK_REALTIME; break;
++    case KERNEL_CLOCK_MONOTONIC:
++    case KERNEL_CLOCK_BOOTTIME:
++    case CLOCK_BOOTTIME_ALARM_: base = KERNEL_CLOCK_MONOTONIC; break;
++    // The CPU-time clocks (31-timers.md, 2.5) are not yet; the others have no timers on Linux.
++    default: return -LINUX_EINVAL;
++    }
++    GuestSigevent sigevent = {.signo = SIGALRM_, .notify = SIGEV_SIGNAL_};
++    int given = event != 0;
++    if (given && guest_copy_in(process->memory, event, &sigevent, sizeof(sigevent))) return -LINUX_EFAULT;
++    switch (sigevent.notify) {
++    case SIGEV_NONE_: break;
++    case SIGEV_SIGNAL_:
++    case SIGEV_THREAD_: // the C library's, done in user space; the kernel posts its signal
++        if (sigevent.signo < 1 || sigevent.signo > 64) return -LINUX_EINVAL;
++        sigevent.notify = SIGEV_SIGNAL_;
++        break;
++    case SIGEV_SIGNAL_ | SIGEV_THREAD_ID_:
++        if (sigevent.signo < 1 || sigevent.signo > 64 || !thread_of(process, sigevent.tid)) return -LINUX_EINVAL;
++        sigevent.notify = SIGEV_THREAD_ID_;
++        break;
++    default: return -LINUX_EINVAL;
++    }
++    KernelTimers *timers = timers_of(process);
++    if (!timers) return -LINUX_ENOMEM;
++    kernel_mutex_lock(&timers->lock);
++    int32_t id = 0;
++    while (id < KERNEL_TIMERS_MAX && timers->posix[id].used) ++id;
++    if (id == KERNEL_TIMERS_MAX) {
++        kernel_mutex_unlock(&timers->lock);
++        return -LINUX_EAGAIN;
++    }
++    // Without a sigevent: SIGALRM, its si_value the timer's id.
++    timers->posix[id] = (Timer){.used = 1, .notify = (uint8_t)sigevent.notify, .clock = base, .signo = sigevent.signo,
++                                .tid = sigevent.tid, .value = given ? sigevent.value : (uint64_t)id};
++    kernel_mutex_unlock(&timers->lock);
++    int32_t out = id;
++    if (guest_copy_out(process->memory, created, &out, sizeof(out))) {
++        kernel_sys_timer_delete(task, (uint64_t)id);
++        return -LINUX_EFAULT;
++    }
++    return 0;
++}
++
++static void posix_get_locked(Timer *timer, GuestItimerspec *out) {
++    *out = (GuestItimerspec){.interval = ns_timespec(timer->interval), .value = ns_timespec(remaining_locked(timer))};
++}
++
++int64_t kernel_sys_timer_settime(KernelTask *task, uint64_t id, uint64_t flags, uint64_t value, uint64_t old) {
++    KernelProcess *process = task->process;
++    GuestItimerspec next;
++    if (!value) return -LINUX_EINVAL;
++    if (guest_copy_in(process->memory, value, &next, sizeof(next))) return -LINUX_EFAULT;
++    if (next.value.sec < 0 || next.value.nsec < 0 || next.value.nsec >= NS_PER_SECOND || next.interval.sec < 0 ||
++        next.interval.nsec < 0 || next.interval.nsec >= NS_PER_SECOND)
++        return -LINUX_EINVAL;
++    KernelTimers *timers;
++    Timer *timer = posix_locked(process, id, &timers);
++    if (!timer) return -LINUX_EINVAL;
++    GuestItimerspec previous;
++    posix_get_locked(timer, &previous);
++    int64_t expiry = timespec_ns(next.value), error = 0;
++    // A signal of the old setting may still be pending: the new one counts afresh.
++    timer->queued = 0;
++    timer->overrun = 0;
++    timer->expires = 0;
++    timer->interval = 0;
++    if (expiry) {
++        timer->interval = timespec_ns(next.interval);
++        timer->expires = flags & TIMER_ABSTIME_ ? expiry : add_saturated(clock_now(timer->clock), expiry);
++        error = rearm_locked(timers);
++    }
++    kernel_mutex_unlock(&timers->lock);
++    if (error) return error;
++    return old && guest_copy_out(process->memory, old, &previous, sizeof(previous)) ? -LINUX_EFAULT : 0;
++}
++
++int64_t kernel_sys_timer_gettime(KernelTask *task, uint64_t id, uint64_t value) {
++    KernelTimers *timers;
++    Timer *timer = posix_locked(task->process, id, &timers);
++    if (!timer) return -LINUX_EINVAL;
++    GuestItimerspec current;
++    posix_get_locked(timer, &current);
++    kernel_mutex_unlock(&timers->lock);
++    return guest_copy_out(task->process->memory, value, &current, sizeof(current)) ? -LINUX_EFAULT : 0;
++}
++
++int64_t kernel_sys_timer_getoverrun(KernelTask *task, uint64_t id) {
++    KernelTimers *timers;
++    Timer *timer = posix_locked(task->process, id, &timers);
++    if (!timer) return -LINUX_EINVAL;
++    int64_t overrun = timer->last_overrun;
++    kernel_mutex_unlock(&timers->lock);
++    return overrun;
++}
++
++int64_t kernel_sys_timer_delete(KernelTask *task, uint64_t id) {
++    KernelTimers *timers;
++    Timer *timer = posix_locked(task->process, id, &timers);
++    if (!timer) return -LINUX_EINVAL;
++    // A signal it posted stays pending, as Linux leaves it.
++    *timer = (Timer){0};
++    kernel_mutex_unlock(&timers->lock);
++    return 0;
++}
++
++void kernel_timer_taken(KernelProcess *process, LinuxSignalfdSiginfo *info) {
++    if (info->ssi_code != LINUX_SI_TIMER) return;
++    KernelTimers *timers;
++    Timer *timer = posix_locked(process, info->ssi_tid, &timers);
++    if (!timer) return;
++    if (timer->queued) {
++        timer->last_overrun = (uint32_t)timer->overrun;
++        info->ssi_overrun = timer->last_overrun;
++        timer->overrun = 0;
++        timer->queued = 0;
++    }
++    kernel_mutex_unlock(&timers->lock);
++}
++
++// ---- The process's life ---------------------------------------------------------------------------
++
++void kernel_timers_forked(KernelProcess *process) {
++    KernelTimers *timers = process->timers;
++    if (!timers) return;
++    // The parent's timer thread is not in the child, and may have held the lock at the fork.
++    kernel_mutex_init(&timers->lock);
++    kernel_cond_init(&timers->changed);
++    timers->thread = 0;
++    timers->stopping = 0;
++    timers->service = (KernelTask){.process = process};
++    timers->real = (Timer){0};
++    memset(timers->posix, 0, sizeof(timers->posix));
++}
++
++void kernel_timers_on_exec(KernelProcess *process) {
++    KernelTimers *timers = __atomic_load_n(&process->timers, __ATOMIC_ACQUIRE);
++    if (!timers) return;
++    kernel_mutex_lock(&timers->lock);
++    memset(timers->posix, 0, sizeof(timers->posix));
++    kernel_mutex_unlock(&timers->lock);
++}
++
++void kernel_timers_release(KernelProcess *process) {
++    KernelTimers *timers = __atomic_load_n(&process->timers, __ATOMIC_ACQUIRE);
++    if (!timers) return;
++    // The thread ends by itself; the process's memory lasts until its host process ends, so the
++    // timers stay where the thread may still look.
++    kernel_mutex_lock(&timers->lock);
++    timers->stopping = 1;
++    timers->real.expires = 0;
++    for (int id = 0; id < KERNEL_TIMERS_MAX; ++id) timers->posix[id].expires = 0;
++    kernel_cond_signal(&timers->changed);
++    kernel_mutex_unlock(&timers->lock);
++}
++
++void kernel_timers_export_real(KernelProcess *process, KernelItimerState *out) {
++    *out = (KernelItimerState){0};
++    KernelTimers *timers = __atomic_load_n(&process->timers, __ATOMIC_ACQUIRE);
++    if (!timers) return;
++    kernel_mutex_lock(&timers->lock);
++    if (timers->real.expires) *out = (KernelItimerState){remaining_locked(&timers->real), timers->real.interval};
++    kernel_mutex_unlock(&timers->lock);
++}
++
++void kernel_timers_import_real(KernelProcess *process, const KernelItimerState *state) {
++    if (!state->value || !may_have_timers(process)) return;
++    KernelTimers *timers = timers_of(process);
++    if (!timers) return;
++    kernel_mutex_lock(&timers->lock);
++    (void)itimer_set_locked(timers, state->value, state->interval);
++    kernel_mutex_unlock(&timers->lock);
++}
+diff --git a/runtime/core/task/timer.h b/runtime/core/task/timer.h
+new file mode 100644
+index 00000000..fbab5dec
+--- /dev/null
++++ b/runtime/core/task/timer.h
+@@ -0,0 +1,57 @@
++#ifndef ELF_RUNTIME_CORE_TIMER_H
++#define ELF_RUNTIME_CORE_TIMER_H
++
++// A process's timers (refactor/31-timers.md): ITIMER_REAL (setitimer, getitimer, alarm) and the
++// POSIX timers (timer_create and the rest), as Linux's kernel/time/itimer.c and posix-timers.c
++// keep them. They are the process's own (KernelProcess.timers), made at the first use. A timer
++// thread of the process (HostThread.start) sleeps until the earliest expiry and posts each
++// timer's signal there, as the kernel would: core picks the receiving thread and interrupts it
++// (kernel_signal_post), as it does for SIGCHLD.
++//
++// A vfork child has none of its own while it runs in its parent's memory (POSIX lets it call only
++// _exit and execve): its calls are ENOSYS there, as they were before core had timers.
++
++#include "core/abi_wire.h"
++
++#include <stdint.h>
++
++struct KernelProcess;
++struct KernelTask;
++typedef struct KernelTimers KernelTimers;
++
++enum {
++    KERNEL_TIMERS_MAX = 512, // POSIX timers a process may have at once (Linux bounds them by memory)
++};
++
++// The system calls. `which`, `value` and the rest as the guest passed them; 0 or a negative Linux
++// errno, or what the call returns.
++int64_t kernel_sys_getitimer(struct KernelTask *task, uint64_t which, uint64_t value);
++int64_t kernel_sys_setitimer(struct KernelTask *task, uint64_t which, uint64_t value, uint64_t old);
++int64_t kernel_sys_alarm(struct KernelTask *task, uint64_t seconds);
++int64_t kernel_sys_timer_create(struct KernelTask *task, uint64_t clock, uint64_t event, uint64_t created);
++int64_t kernel_sys_timer_settime(struct KernelTask *task, uint64_t id, uint64_t flags, uint64_t value, uint64_t old);
++int64_t kernel_sys_timer_gettime(struct KernelTask *task, uint64_t id, uint64_t value);
++int64_t kernel_sys_timer_getoverrun(struct KernelTask *task, uint64_t id);
++int64_t kernel_sys_timer_delete(struct KernelTask *task, uint64_t id);
++
++// A signal of one of the process's POSIX timers (SI_TIMER) leaves its queue for the guest (signal
++// delivery, sigtimedwait, a signalfd read): its si_overrun is the expiries it missed since it was
++// posted, which timer_getoverrun reports from now on, and the timer may post again.
++void kernel_timer_taken(struct KernelProcess *process, LinuxSignalfdSiginfo *info);
++
++// The process in a fork child that the host's fork copied: it has no timers, and no timer thread.
++void kernel_timers_forked(struct KernelProcess *process);
++// execve: the POSIX timers go; ITIMER_REAL stays, as Linux keeps it.
++void kernel_timers_on_exec(struct KernelProcess *process);
++// The process ends: its timers stop, and its timer thread ends.
++void kernel_timers_release(struct KernelProcess *process);
++
++// ITIMER_REAL as an execve that starts another worker hands it over (core/task/exec_record.c):
++// what is left of it and its interval, in nanoseconds (both 0: not running).
++typedef struct {
++    int64_t value, interval;
++} KernelItimerState;
++void kernel_timers_export_real(struct KernelProcess *process, KernelItimerState *out);
++void kernel_timers_import_real(struct KernelProcess *process, const KernelItimerState *state);
++
++#endif
+diff --git a/runtime/core/trace.c b/runtime/core/trace.c
+index 1cc444fc..dad0707c 100644
+--- a/runtime/core/trace.c
++++ b/runtime/core/trace.c
+@@ -123,6 +123,11 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
+         case 101: name = "nanosleep"; cat = TRACE_CAT_SYNC; break;
+         case 102: name = "getitimer"; cat = TRACE_CAT_SYNC; break;
+         case 103: name = "setitimer"; cat = TRACE_CAT_SYNC; break;
++        case 107: name = "timer_create"; cat = TRACE_CAT_SYNC; break;
++        case 108: name = "timer_gettime"; cat = TRACE_CAT_SYNC; break;
++        case 109: name = "timer_getoverrun"; cat = TRACE_CAT_SYNC; break;
++        case 110: name = "timer_settime"; cat = TRACE_CAT_SYNC; break;
++        case 111: name = "timer_delete"; cat = TRACE_CAT_SYNC; break;
+         case 113: name = "clock_gettime"; cat = TRACE_CAT_SYS; break;
+         case 114: name = "clock_getres"; cat = TRACE_CAT_SYS; break;
+         case 115: name = "clock_nanosleep"; cat = TRACE_CAT_SYNC; break;
+@@ -223,6 +228,11 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
+         case 36:  name = "getitimer"; cat = TRACE_CAT_SYNC; break;
+         case 37:  name = "alarm"; cat = TRACE_CAT_SYNC; break;
+         case 38:  name = "setitimer"; cat = TRACE_CAT_SYNC; break;
++        case 222: name = "timer_create"; cat = TRACE_CAT_SYNC; break;
++        case 223: name = "timer_settime"; cat = TRACE_CAT_SYNC; break;
++        case 224: name = "timer_gettime"; cat = TRACE_CAT_SYNC; break;
++        case 225: name = "timer_getoverrun"; cat = TRACE_CAT_SYNC; break;
++        case 226: name = "timer_delete"; cat = TRACE_CAT_SYNC; break;
+         case 39:  name = "getpid"; cat = TRACE_CAT_PROC; break;
+         case 41:  name = "socket"; cat = TRACE_CAT_NET; break;
+         case 42:  name = "connect"; cat = TRACE_CAT_NET; break;
+diff --git a/runtime/host/darwin/darwin_guest.c b/runtime/host/darwin/darwin_guest.c
+index ad2333e4..c6277534 100644
+--- a/runtime/host/darwin/darwin_guest.c
++++ b/runtime/host/darwin/darwin_guest.c
+@@ -1,4 +1,5 @@
+ #include "core/net/egress.h"
++#include "host/posix/kernel_thread.h"
+ // The macOS worker's guest process (darwin_guest.h): its signals, threads, memory and processes.
+ //
+ // Its files are on the mount table (core/fd/files.h), and core/ answers their system calls
+@@ -523,7 +524,7 @@ static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t ta
+ static void interrupt_task(KernelTask *target) { darwin_guest_kick((DarwinGuestThread *)target); }
+ 
+ static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
+-                                       .interrupt = interrupt_task};
++                                       .interrupt = interrupt_task, .start = posix_kernel_thread_start};
+ static const HostProc host_proc = {
+     .route_signal = route_signal, .send_signal = send_signal, .default_action = default_action};
+ static const Host host_system = {.thread = &host_thread, .proc = &host_proc};
+@@ -2493,36 +2494,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
+     case GUEST_EXECVE: return exec_guest(kernel_task, args);
+     case GUEST_WAIT: return wait_guest(fd, args[1], (uint32_t)args[2], args[3]);
+     case GUEST_WAITID: return waitid_guest(kernel_task, args);
+-    case GUEST_ITIMER: {
+-        int is_set = (int)args[0];
+-        int which = (int)(int32_t)args[1];
+-        if (which < 0 || which > 2) return -LINUX_EINVAL;
+-        int dwhich = which == 0 ? ITIMER_REAL : (which == 1 ? ITIMER_VIRTUAL : ITIMER_PROF);
+-        struct itimerval cur = {0}, next = {0};
+-        if (is_set) {
+-            int64_t in[4] = {0};
+-            if (args[2] && copy_guest_value(args[2], in, sizeof(in), 0)) return -LINUX_EFAULT;
+-            if (in[0] < 0 || in[1] < 0 || in[1] >= 1000000 || in[2] < 0 || in[3] < 0 || in[3] >= 1000000)
+-                return -LINUX_EINVAL;
+-            next.it_interval.tv_sec = (time_t)in[0];
+-            next.it_interval.tv_usec = (suseconds_t)in[1];
+-            next.it_value.tv_sec = (time_t)in[2];
+-            next.it_value.tv_usec = (suseconds_t)in[3];
+-            if (setitimer(dwhich, &next, args[3] ? &cur : NULL) < 0)
+-                return -darwin_linux_errno(errno);
+-            if (args[3]) {
+-                int64_t out[4] = {cur.it_interval.tv_sec, cur.it_interval.tv_usec,
+-                                  cur.it_value.tv_sec, cur.it_value.tv_usec};
+-                if (copy_guest_value(args[3], out, sizeof(out), 1)) return -LINUX_EFAULT;
+-            }
+-            return 0;
+-        } else {
+-            if (getitimer(dwhich, &cur) < 0) return -darwin_linux_errno(errno);
+-            int64_t out[4] = {cur.it_interval.tv_sec, cur.it_interval.tv_usec,
+-                              cur.it_value.tv_sec, cur.it_value.tv_usec};
+-            return copy_guest_value(args[2], out, sizeof(out), 1);
+-        }
+-    }
+     case GUEST_RLIMIT: {
+         int32_t pid = (int32_t)args[0];
+         uint32_t res = (uint32_t)args[1];
+diff --git a/runtime/host/darwin/shadow_x86_64.c b/runtime/host/darwin/shadow_x86_64.c
+index c144addf..cf2ae7f2 100644
+--- a/runtime/host/darwin/shadow_x86_64.c
++++ b/runtime/host/darwin/shadow_x86_64.c
+@@ -1,4 +1,5 @@
+ #include "ptrace.h"
++#include "host/posix/kernel_thread.h"
+ #include "shadow_x86_64.h"
+ #include "guest_services.h"
+ #include "memory_x86_64.h"
+@@ -282,6 +283,7 @@ static const HostThread thread_signals = {
+     .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = darwin_x86_interrupt_thread,
+     .debug_stop = darwin_x86_debug_stop,
+     .host_call = host_call,
++    .start = posix_kernel_thread_start,
+ };
+ const Host darwin_x86_signal_host = {.proc = &process_signals, .thread = &thread_signals};
+ 
+diff --git a/runtime/host/linux/signals.c b/runtime/host/linux/signals.c
+index e586c11c..3e63bd39 100644
+--- a/runtime/host/linux/signals.c
++++ b/runtime/host/linux/signals.c
+@@ -3,6 +3,7 @@
+ // the kernel, the guest's dispositions route the host's, and signals between workers carry the
+ // guest's siginfo (linux_signals_queue). See signals.h.
+ #include "signals.h"
++#include "host/posix/kernel_thread.h"
+ #include "zygote.h"
+ #include "../../core/errno_map.h"
+ #include "core/fd/fasync.h"
+@@ -296,7 +297,8 @@ static void named(KernelTask *task, const char *name) {
+ }
+ 
+ static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
+-                                       .interrupt = interrupt_task, .host_call = host_call, .named = named};
++                                       .interrupt = interrupt_task, .host_call = host_call,
++                                       .start = posix_kernel_thread_start, .named = named};
+ // Queues the guest's signal `info` for host process `target`, or for its thread `target` of
+ // process `group` (GUEST_SIGINFO_TAG). Every guest signal one worker sends a worker goes this way.
+ long linux_signals_queue(HostSignalTarget kind, pid_t target, pid_t group, const LinuxSignalfdSiginfo *info) {
+diff --git a/runtime/host/posix/interval_timer.c b/runtime/host/posix/interval_timer.c
+deleted file mode 100644
+index 727513d7..00000000
+--- a/runtime/host/posix/interval_timer.c
++++ /dev/null
+@@ -1,26 +0,0 @@
+-#include "host/posix/interval_timer.h"
+-#include "core/errno_map.h"
+-
+-#include <errno.h>
+-#include <stddef.h>
+-#include <sys/time.h>
+-
+-int host_real_itimer(const KernelItimerval *replacement, KernelItimerval *previous) {
+-    struct itimerval old;
+-    int result;
+-    if (replacement) {
+-        struct itimerval next = {
+-            .it_interval = {.tv_sec = (time_t)replacement->interval.sec, .tv_usec = (suseconds_t)replacement->interval.usec},
+-            .it_value = {.tv_sec = (time_t)replacement->value.sec, .tv_usec = (suseconds_t)replacement->value.usec},
+-        };
+-        result = setitimer(ITIMER_REAL, &next, previous ? &old : NULL);
+-    } else {
+-        result = getitimer(ITIMER_REAL, &old);
+-    }
+-    if (result < 0) return -linux_errno_from_posix(errno);
+-    if (previous) {
+-        *previous = (KernelItimerval){.interval = {old.it_interval.tv_sec, old.it_interval.tv_usec},
+-                                     .value = {old.it_value.tv_sec, old.it_value.tv_usec}};
+-    }
+-    return 0;
+-}
+diff --git a/runtime/host/posix/interval_timer.h b/runtime/host/posix/interval_timer.h
+deleted file mode 100644
+index 73d9d202..00000000
+--- a/runtime/host/posix/interval_timer.h
++++ /dev/null
+@@ -1,8 +0,0 @@
+-#ifndef VMIA_POSIX_INTERVAL_TIMER_H
+-#define VMIA_POSIX_INTERVAL_TIMER_H
+-
+-#include "core/task/clock.h"
+-
+-int host_real_itimer(const KernelItimerval *replacement, KernelItimerval *previous);
+-
+-#endif
+diff --git a/runtime/host/posix/kernel_thread.c b/runtime/host/posix/kernel_thread.c
+new file mode 100644
+index 00000000..1a7c3dd2
+--- /dev/null
++++ b/runtime/host/posix/kernel_thread.c
+@@ -0,0 +1,40 @@
++#include "host/posix/kernel_thread.h"
++#include "core/errno_map.h"
++
++#include <pthread.h>
++#include <signal.h>
++#include <stdlib.h>
++
++typedef struct {
++    void (*run)(void *argument);
++    void *argument;
++} Start;
++
++static void *thread_main(void *start) {
++    Start begun = *(Start *)start;
++    free(start);
++    begun.run(begun.argument);
++    return NULL;
++}
++
++int posix_kernel_thread_start(void (*run)(void *argument), void *argument) {
++    Start *start = malloc(sizeof(*start));
++    if (!start) return -LINUX_ENOMEM;
++    *start = (Start){run, argument};
++    // The new thread starts with the creator's mask: every signal blocked from its first instruction.
++    sigset_t all, previous;
++    sigfillset(&all);
++    pthread_sigmask(SIG_SETMASK, &all, &previous);
++    pthread_attr_t attributes;
++    pthread_attr_init(&attributes);
++    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
++    pthread_t thread;
++    int error = pthread_create(&thread, &attributes, thread_main, start);
++    pthread_attr_destroy(&attributes);
++    pthread_sigmask(SIG_SETMASK, &previous, NULL);
++    if (error) {
++        free(start);
++        return -LINUX_EAGAIN;
++    }
++    return 0;
++}
+diff --git a/runtime/host/posix/kernel_thread.h b/runtime/host/posix/kernel_thread.h
+new file mode 100644
+index 00000000..a994f5e5
+--- /dev/null
++++ b/runtime/host/posix/kernel_thread.h
+@@ -0,0 +1,8 @@
++#ifndef VMIA_POSIX_KERNEL_THREAD_H
++#define VMIA_POSIX_KERNEL_THREAD_H
++
++// HostThread.start (core/host.h) on a POSIX host: a detached thread, every signal blocked, so that
++// the host delivers none of the guest's to it.
++int posix_kernel_thread_start(void (*run)(void *argument), void *argument);
++
++#endif
+diff --git a/runtime/host/win32/signals.c b/runtime/host/win32/signals.c
+index 0374bf54..c8403dc4 100644
+--- a/runtime/host/win32/signals.c
++++ b/runtime/host/win32/signals.c
+@@ -10,6 +10,7 @@
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+ 
++#include <process.h>
+ #include <stdarg.h>
+ #include <stddef.h>
+ #include <stdio.h>
+@@ -352,8 +353,36 @@ static void named(KernelTask *task, const char *name) {
+         describe(GetCurrentThread(), wide);
+ }
+ 
+-static const HostThread host_thread = {
+-    .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = windows_thread_interrupt, .named = named};
++// HostThread.start: a thread of the worker that is no guest thread (none of the registry's), so that
++// no guest signal is posted to it.
++typedef struct {
++    void (*run)(void *argument);
++    void *argument;
++} KernelThreadStart;
++
++static unsigned __stdcall kernel_thread_main(void *start) {
++    KernelThreadStart begun = *(KernelThreadStart *)start;
++    free(start);
++    begun.run(begun.argument);
++    return 0;
++}
++
++static int start_kernel_thread(void (*run)(void *argument), void *argument) {
++    KernelThreadStart *start = malloc(sizeof(*start));
++    if (!start) return -LINUX_ENOMEM;
++    *start = (KernelThreadStart){run, argument};
++    uintptr_t thread = _beginthreadex(NULL, 0, kernel_thread_main, start, 0, NULL);
++    if (!thread) {
++        free(start);
++        return -LINUX_EAGAIN;
++    }
++    CloseHandle((HANDLE)thread);
++    return 0;
++}
++
++static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
++                                       .interrupt = windows_thread_interrupt, .start = start_kernel_thread,
++                                       .named = named};
+ static HostProc host_proc = {
+     .default_action = default_action, .send_signal = send_signal, .job_stopped = job_stopped,
+ }; // and start_exec
+diff --git a/runtime/refactor/31-timers.md b/runtime/refactor/31-timers.md
+new file mode 100644
+index 00000000..1c790721
+--- /dev/null
++++ b/runtime/refactor/31-timers.md
+@@ -0,0 +1,118 @@
++# 定时器：core 的进程定时器
++
++目的：`setitimer`、`getitimer`、`alarm` 和 POSIX 定时器（`timer_create`、`timer_settime`、`timer_gettime`、`timer_getoverrun`、`timer_delete`）在 Linux、Windows、macOS 的 worker 上由 core 的同一份实现回答，语义按 Linux（`kernel/time/itimer.c`、`kernel/time/posix-timers.c`）。宿主只提供一个原语：在本进程里起一个不跑 guest 代码的线程。
++
++## 1. 现状
++
++| 调用 | Linux worker | Windows x64 | macOS |
++| --- | --- | --- | --- |
++| `setitimer`、`getitimer`（`ITIMER_REAL`） | 宿主的 `setitimer`：宿主内核给 worker 发 `SIGALRM`，worker 再转给 guest（`host/posix/interval_timer.c`） | `ENOSYS` | 宿主的 `setitimer` |
++| `ITIMER_VIRTUAL`、`ITIMER_PROF` | `ENOSYS` | `ENOSYS` | `ENOSYS` |
++| `alarm` | 宿主的 `setitimer` | `ENOSYS` | 同 Linux |
++| `timer_create` 一族 | 没有（`ENOSYS`） | 没有 | 没有 |
++
++问题：
++
++- 每个宿主各做一份，Windows 没有；
++- 借宿主内核的定时器，状态在宿主进程里，core 看不见：exec 换 worker 时（Windows 每次 exec、各宿主 vfork 之后的 exec，`core/task/exec_record.h`）丢失，而 Linux 的 `ITIMER_REAL` 跨 exec 保留；
++- vfork 子进程和父进程共用一个宿主进程，宿主的定时器只能有一份（Linux worker 只好让子进程的 `setitimer` 答 `ENOSYS`）；
++- POSIX 定时器一个都没有。LTP 的 `alarm*`、`getitimer*`、`setitimer*`、`timer_*` 记为预期失败；glibc 的 `timer_create(SIGEV_THREAD)`、Python 的 `signal.setitimer`、各种测试框架的超时都依赖它们。
++
++## 2. 模型
++
++### 2.1 归属
++
++定时器是**进程**的（Linux 的 `signal_struct`）：
++
++- `KernelProcess.timers`（`core/task/timer.h` 的 `KernelTimers`），第一次用到时分配；
++- 一个进程最多 `KERNEL_TIMERS_MAX` 个 POSIX 定时器（编号 0 起，按 Linux 从小到大取空位），外加三个 itimer 的槽位（`ITIMER_REAL`、`ITIMER_VIRTUAL`、`ITIMER_PROF`）；
++- 不放实例共享内存：别的进程看不到也改不了一个进程的定时器，Linux 也没有这种接口；
++- 不放 broker：broker 不持有 guest 状态（13-broker.md），而且定时器到点要打断的是本进程的线程，本进程自己做最直接。
++
++每个定时器：
++
++| 字段 | 含义 |
++| --- | --- |
++| `clock` | `CLOCK_REALTIME`、`MONOTONIC`、`BOOTTIME`（`*_ALARM` 当作同名时钟）；itimer：`ITIMER_REAL` 是 `MONOTONIC` 上的相对时间 |
++| `expires` | 下次到期，该时钟上的纳秒；0 为未启动 |
++| `interval` | 周期，0 为一次性 |
++| `notify` | `SIGEV_SIGNAL`、`SIGEV_NONE`、`SIGEV_THREAD_ID`（glibc 和 musl 的 `SIGEV_THREAD` 在用户态用它实现，内核看不到 `SIGEV_THREAD`） |
++| `signo`、`value`、`tid` | 发什么信号，`si_value`，`SIGEV_THREAD_ID` 的线程 |
++| `queued` | 它的信号已投递、还没被取走 |
++| `overrun`、`last_overrun` | 信号未被取走期间又到期的次数；最近一次取走时的值（`timer_getoverrun`） |
++
++### 2.2 定时器线程
++
++每个有定时器启动着的进程，有一个 core 的定时器线程（`timer_main`），由宿主的新原语起：
++
++```c
++// HostThread.start: runs run(argument) on a new host thread of this process, which takes no guest
++// signal and runs no guest code; it ends by returning. 0, or a negative Linux errno.
++int (*start)(void (*run)(void *argument), void *argument);
++```
++
++线程在进程的定时器锁（`KernelTimers.lock`，一个 `KernelMutex`）下，用 `kernel_cond_wait_ns` 睡到最早的到期时间：
++
++- `MONOTONIC`、`BOOTTIME`：直接按 `kernel_clock_monotonic_ns` 换算；
++- `REALTIME` 的绝对时间：实时时钟会被调（宿主的 NTP），睡的时长最多 `kernel_clock_recheck_deadline_ns` 的上限（100 ms），醒来再看，和 `clock_nanosleep` 一样。
++
++设置、删除定时器的系统调用改完表就 `kernel_cond_signal` 叫醒它重算。线程第一次有定时器启动时才起；进程结束（`kernel_timers_release`）时置停止标志、叫醒、等它退出。
++
++到期：
++
++1. 在锁内算出这次到期要发的信号（目标、siginfo），更新 `expires`（周期定时器跳过已错过的周期，把错过的次数加进 `overrun`，与 Linux 的 `hrtimer_forward` 相同）；
++2. 放锁，取 `KSYS_LOCK_SIGNAL`（线程有一个只属于它的 `KernelTask`，`process` 指向本进程，与 Linux worker 的 SIGIO 监视线程一样），投递，放锁。
++
++投递在 core 里完成（`kernel_signal_post`），不经宿主的 `send_signal`：信号是本进程内核产生的，和 `SIGCHLD`（`kernel_signal_post_child`）一样由 core 挑接收线程——进程级的给第一个不屏蔽它的线程，都屏蔽就给第一个；`SIGEV_THREAD_ID` 给那个线程，线程已不在则丢弃。打断线程用已有的 `HostThread.interrupt`。
++
++### 2.3 信号和溢出
++
++- `ITIMER_REAL`：`SIGALRM`，`si_code` 为 `SI_KERNEL`；标准信号，已挂起时再发会合并，不必另记。
++- POSIX 定时器：`si_code` `SI_TIMER`，`si_timerid`、`si_overrun`、`si_value`。已投递未取走时再到期不再投递，只加 `overrun`（实时信号否则会排队多个，Linux 不这样）。
++- 取走信号的两处（`sys_signal.c` 的出队，`signalfd.c` 的读取）对 `SI_TIMER` 的信号调用 `kernel_timer_taken`：按 `si_timerid` 找到定时器，把当时的 `overrun` 填进 `si_overrun` 和 `last_overrun`，清零 `overrun` 和 `queued`。定时器已删或已重设（`timer_settime` 会清 `queued`），按 Linux 照样交出信号。
++
++### 2.4 进程的生命周期
++
++| 事件 | Linux 的行为 | 做法 |
++| --- | --- | --- |
++| `fork` | 子进程没有定时器 | 宿主的 fork 复制了内存（Linux worker）：`kernel_timers_forked` 清空，线程不存在了；新开进程的宿主（Windows）本来就是空的 |
++| vfork 子进程 | 独立的进程，独立的定时器 | 子进程有自己的 `KernelProcess`，也就有自己的 `KernelTimers`，和父进程互不影响 |
++| `execve` | `ITIMER_REAL` 保留（剩余时间和周期），POSIX 定时器删除，`ITIMER_VIRTUAL`、`ITIMER_PROF` 保留 | `kernel_timers_on_exec` 删 POSIX 定时器；换 worker 的 exec 把 itimer 的剩余时间和周期写进交接记录（`HANDOFF_PROCESS`），新 worker 重新启动它们 |
++| 退出 | 全部删除 | `kernel_timers_release` |
++| 快照 | — | 暂不记录（见第 4 节） |
++
++### 2.5 CPU 时间定时器
++
++`ITIMER_VIRTUAL`（用户态 CPU 时间）、`ITIMER_PROF`（用户态加内核态）、`CLOCK_PROCESS_CPUTIME_ID` 和 `CLOCK_THREAD_CPUTIME_ID` 的 POSIX 定时器，按进程或线程消耗的 CPU 时间到期。宿主内核不会在 CPU 时间到点时通知别的线程，所以靠采样：
++
++- 宿主原语 `HostProc.cpu_time(process, tid, which, &ns)`：进程（`tid` 0）或线程的用户态、用户态加内核态 CPU 时间（Linux `clock_gettime` 的 CPU 时钟或 `/proc`，Windows `GetProcessTimes`/`GetThreadTimes`，macOS `proc_pid_rusage`/`thread_info`）；
++- 定时器线程按"最早可能到期"的墙钟时间醒来：剩余 CPU 时间除以进程的线程数（CPU 时间最快以这个速度增长），醒来采样，没到就再算；下限 1 ms，避免空转；
++- 精度是采样粒度（毫秒级），Linux 的是时钟节拍（4 ms 左右），程序能接受的误差相当。
++
++这一部分是第二步：第一步先做墙钟时间的定时器，CPU 时钟的 `timer_create` 和 `ITIMER_VIRTUAL`、`ITIMER_PROF` 在第二步之前答 `EINVAL`（`timer_create`）和 `ENOSYS`（`setitimer`），与现在相同。
++
++## 3. 系统调用
++
++| 调用 | 编号（x86-64 / aarch64） | 锁 | 说明 |
++| --- | --- | --- | --- |
++| `getitimer` | 36 / 102 | `MMR` | 剩余时间和周期，微秒向上取整（Linux 的 `ns_to_timeval` 对正的剩余时间至少给 1 微秒） |
++| `setitimer` | 38 / 103 | `MMR` | 旧值同 `getitimer`；`it_value` 为 0 停止；`it_interval` 规整到微秒 |
++| `alarm` | 37 / — | `MMR` | `setitimer(ITIMER_REAL)` 的秒数形式，返回值按 Linux `alarm_setitimer` 取整 |
++| `timer_create` | 222 / 107 | `SIGNAL` | `sevp` 为空时 `SIGEV_SIGNAL`、`SIGALRM`、`si_value` 为编号；`SIGEV_THREAD_ID` 的线程须是本进程的，否则 `EINVAL` |
++| `timer_settime` | 223 / 110 | `SIGNAL` | `TIMER_ABSTIME`；旧值；清 `queued` 和 `overrun` |
++| `timer_gettime` | 224 / 108 | `SIGNAL` | 剩余时间（已过期的一次性定时器为 0） |
++| `timer_getoverrun` | 225 / 109 | `SIGNAL` | `last_overrun`，上限 `DELAYTIMER_MAX`（`INT_MAX`） |
++| `timer_delete` | 226 / 111 | `SIGNAL` | 已投递的信号留在队列里，按 Linux |
++
++各宿主现有的 `GUEST_ITIMER` 操作和 `host_real_itimer` 删除：core 直接回答。
++
++## 4. 不在这次的
++
++- 快照里的定时器（`ITIMER_REAL` 的剩余时间、POSIX 定时器表）。现在的快照不记，恢复后没有定时器；要加一个快照段。
++- `timerfd` 不动：它已经在 core（`core/event/epoll.c`），按读取和等待时取当前时间计算，不需要线程。
++- `CLOCK_*_ALARM` 不唤醒挂起的机器（宿主不会为 guest 唤醒）。
++
++## 5. 测试
++
++- `tests/linux/smoke.c`：`ITIMER_REAL` 的周期和取整、`alarm`、POSIX 定时器的信号与 `si_*` 字段、`SIGEV_THREAD_ID`、`SIGEV_NONE`、绝对时间、溢出计数、`timer_delete` 后不再到期、fork 子进程没有定时器、exec 后 `ITIMER_REAL` 仍在（原生、Linux worker、wine 下的 Windows worker 都跑）。
++- LTP 的 `alarm*`、`getitimer*`、`setitimer*`、`timer_*` 从预期失败里移出。
+diff --git a/runtime/sources.txt b/runtime/sources.txt
+index 5c7d0ee0..efb37a16 100644
+--- a/runtime/sources.txt
++++ b/runtime/sources.txt
+@@ -37,6 +37,7 @@ core/syscall_fast.c
+ core/trace.c
+ core/sys_misc.c
+ core/task/clock.c
++core/task/timer.c
+ core/snapshot/snapshot.c
+ core/snapshot/session_format.c
+ core/snapshot/snapshot_process_table.c
+@@ -162,6 +163,7 @@ core/task/seccomp.c
+ [host-darwin]
+ include host/posix
+ host/darwin/host_sync.c
++host/posix/kernel_thread.c
+ host/posix/host_memory.c
+ host/posix/host_socket.c
+ host/posix/poll_wait.c
+@@ -169,13 +171,13 @@ host/posix/poll_wait.c
+ [host-linux]
+ include host/posix
+ host/linux/host_sync.c
++host/posix/kernel_thread.c
+ host/linux/host_wake.c
+ host/posix/host_memory.c
+ host/posix/host_socket.c
+ host/posix/poll_wait.c
+ host/posix/host_file.c
+ host/posix/host_events.c
+-host/posix/interval_timer.c
+ host/posix/dir_fs.c
+ host/linux/unnamed.c
+ host/posix/ipc.c
+@@ -252,7 +254,6 @@ host/darwin/host_wake.c
+ host/darwin/unix_message.c
+ host/posix/host_file.c
+ host/posix/host_events.c
+-host/posix/interval_timer.c
+ host/posix/dir_fs.c
+ host/darwin/unnamed.c
+ host/posix/ipc.c
+diff --git a/runtime/worker/darwin_x86_64.c b/runtime/worker/darwin_x86_64.c
+index 2d4d70d1..7b373cc9 100644
+--- a/runtime/worker/darwin_x86_64.c
++++ b/runtime/worker/darwin_x86_64.c
+@@ -42,7 +42,6 @@
+ #include "host/posix/dir_fs.h"
+ #include "host/posix/host_events.h"
+ #include "host/posix/host_file.h"
+-#include "host/posix/interval_timer.h"
+ 
+ extern char **environ;
+ 
+@@ -623,7 +622,6 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t
+     case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(&descriptors, &memory, args);
+     case GUEST_NANOSLEEP: return kernel_nanosleep_guest(current, args[0], args[1]);
+     case GUEST_CLOCK_NANOSLEEP: return kernel_clock_nanosleep_guest(current, args, darwin_sample_clock);
+-    case GUEST_ITIMER: return kernel_itimer_guest(current, args, host_real_itimer);
+     case GUEST_FUTEX: {
+         const KernelFutexHooks hooks = {.unlock_before_sleep = futex_block, .lock_after_sleep = futex_resume,
+                                         .ctx = current};
+diff --git a/runtime/worker/linux_x86_64.c b/runtime/worker/linux_x86_64.c
+index 3d70914a..950d24bf 100644
+--- a/runtime/worker/linux_x86_64.c
++++ b/runtime/worker/linux_x86_64.c
+@@ -119,7 +119,6 @@
+ #include "../host/posix/dir_fs.h"
+ #include "../host/posix/host_events.h"
+ #include "../host/posix/host_file.h"
+-#include "host/posix/interval_timer.h"
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -933,10 +932,6 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
+         return linux_clock_operation(memory(), op, args, sample_clock);
+     case GUEST_NANOSLEEP: return blocking_syscall(task, SYS_nanosleep, args);
+     case GUEST_CLOCK_NANOSLEEP: return sleep_until(task, args);
+-    case GUEST_ITIMER:
+-        // The host process's timer must stay with the parent while a vfork child runs in it.
+-        if (task->process != &worker.process) return -LINUX_ENOSYS;
+-        return kernel_itimer_guest(task, args, host_real_itimer);
+     case GUEST_FUTEX: return futex(task, args);
+     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
+     case GUEST_YIELD: return host_result(sched_yield());
+-- 
+2.43.0
+

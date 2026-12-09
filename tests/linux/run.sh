@@ -60,6 +60,9 @@ fi
 # Stops and continues of a process group that forks, for the guest and the host.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/stop_stress.c" -o "$out/stop_stress"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/x87.c" -o "$out/x87"
+# SSE floating point (sse_float.c), whose native output is what every engine must print.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/sse_float.c" -o "$out/sse_float"
+"$out/sse_float" >"$out/sse_float.want"
 "${CC:-cc}" -O1 "$here/stop_stress.c" -o "$out/stop_stress_host"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
@@ -79,8 +82,11 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/window_fault.c" -o "$out/window_fault"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
+# Clocks, sleeps, getrandom, pipe2, timerfd and sched_yield, which core answers on every host.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/clocks.c" -o "$out/clocks"
 # Blocking reads and writes that wait and are woken (runtime/refactor/34-wasm.md, section 7).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/park.c" -o "$out/park"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/net_park.c" -o "$out/net_park"
@@ -110,6 +116,9 @@ fi
 # ptrace: tracing set up and let go, signal-delivery-stops and what a restart passes on
 # (core/task/ptrace.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/ptrace.c" -o "$out/ptrace"
+# ptrace's system call stops and events: PTRACE_SYSCALL, GET_SYSCALL_INFO, a skipped or replaced
+# call, fork, vfork, clone, execve and exit, the new task traced from its birth.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/ptrace_syscall.c" -o "$out/ptrace_syscall"
 # A jobserver loop as GNU make's: waits with pselect6's, ppoll's and epoll_pwait's mask.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jobserver.c" -o "$out/jobserver"
 # The vDSO's clocks against the system calls (core/task/vdso.h).
@@ -258,6 +267,7 @@ expect fork-blocked-host 0 timeout 60 "$out/fork_blocked"
 expect exec-blocked-host 0 timeout 60 "$out/fork_blocked" exec
 expect pidfd-host 0 timeout 60 "$out/pidfd"
 expect ptrace-host 0 timeout 60 "$out/ptrace"
+expect ptrace-syscall-host 0 timeout 60 "$out/ptrace_syscall"
 expect proc-fdinfo-host 0 "$out/proc_fdinfo"
 expect poll-normal-readiness-host 0 "$out/poll_normal_readiness"
 
@@ -266,6 +276,7 @@ expect shadow-fork-blocked 0 timeout 60 $run --root / "$out/fork_blocked"
 expect shadow-exec-blocked 0 timeout 60 $run --root / "$out/fork_blocked" exec
 expect shadow-pidfd 0 timeout 60 $run --root / "$out/pidfd"
 expect shadow-ptrace 0 timeout 60 $run --root / "$out/ptrace"
+expect shadow-ptrace-syscall 0 timeout 60 $run --root / "$out/ptrace_syscall"
 expect shadow-proc-fdinfo 0 $run --root / "$out/proc_fdinfo"
 expect shadow-eventfd-write-size 0 $run --root / "$out/eventfd_write_size"
 expect shadow-epoll-nested-edge 0 $run --root / "$out/epoll_nested_edge"
@@ -300,6 +311,23 @@ expect x87-host 0 "$out/x87"
 expect shadow-x87 0 $run --root / "$out/x87"
 expect shadow-interp-x87 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root / "$out/x87"
 expect_line shadow-interp-x87 stdout PASSED
+# SSE floating point (sse_float.c): every rounding mode, FTZ, DAZ and MXCSR's flags, as the CPU has
+# them; the shadow engine runs it natively, the interpreter through arch/x86_64/sse.c
+# (runtime/refactor/37-ir.md, section 5).
+expect_same() { # name file: the last run of test NAME printed what FILE holds
+    selected "$1" || return 0
+    if cmp -s "$2" "$out/$1.out"; then
+        passed=$((passed + 1))
+    else
+        printf '%s: FAILED (not the native output)\n' "$1"
+        diff "$2" "$out/$1.out" | head -n 20 | sed 's/^/    /'
+        failed="$failed $1-output"
+    fi
+}
+expect shadow-sse-float 0 $run --root / "$out/sse_float"
+expect_same shadow-sse-float "$out/sse_float.want"
+expect shadow-interp-sse-float 0 timeout 300 $run --debug interp --cpu x86-64-v2 --root / "$out/sse_float"
+expect_same shadow-interp-sse-float "$out/sse_float.want"
 expect "shadow-spawn" 0 $run --root / "$out/spawn"
 expect_line "shadow-spawn" stdout PASSED
 
@@ -336,6 +364,8 @@ for window in chunked linear; do
     expect_line shadow-process-state-window-$window stdout PASSED
     expect shadow-pidfd-window-$window 0 timeout 60 $run --debug window=$window --root / "$out/pidfd"
     expect shadow-ptrace-window-$window 0 timeout 60 $run --debug window=$window --root / "$out/ptrace"
+    expect shadow-ptrace-syscall-window-$window 0 timeout 60 $run --debug window=$window --root / \
+        "$out/ptrace_syscall"
 done
 # A fork child's private file mappings (written, dropped, protected, moved pages, a file written after
 # the fork) and the memory of processes that get the window of one that ended (fork_file.c): natively,
@@ -902,6 +932,15 @@ if selected shadow-tmpfile && ! cmp -s "$out/shadow-tmpfile-native.out" "$out/sh
     diff "$out/shadow-tmpfile-native.out" "$out/shadow-tmpfile.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-tmpfile-output"
 fi
+# How much one read or write moves where Linux moves it all (tests/linux/rw_whole.c): devices,
+# regular files and a blocking pipe write, against the host kernel's answer.
+expect shadow-rw-whole-native 0 "$out/rw_whole"
+expect shadow-rw-whole 0 $run --root / "$out/rw_whole"
+if selected shadow-rw-whole && ! cmp -s "$out/shadow-rw-whole-native.out" "$out/shadow-rw-whole.out"; then
+    printf 'shadow-rw-whole: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-rw-whole-native.out" "$out/shadow-rw-whole.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-rw-whole-output"
+fi
 # copy_file_range, sendfile and posix_fadvise (tests/linux/copy.c) as the host kernel answers them,
 # on a host directory (whose files the host copies between) and on the instance's /tmp (tmpfs).
 rm -rf "$out/copy-native" "$out/copy-host" && mkdir -p "$out/copy-native" "$out/copy-host"
@@ -913,6 +952,14 @@ if selected shadow-timers && ! cmp -s "$out/shadow-timers-native.out" "$out/shad
     printf 'shadow-timers: FAILED (output differs from the host kernel'"'"'s)\n'
     diff "$out/shadow-timers-native.out" "$out/shadow-timers.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-timers-output"
+fi
+# The clocks, sleeps and getrandom (tests/linux/clocks.c) answer as the host kernel does.
+expect shadow-clocks-native 0 "$out/clocks"
+expect shadow-clocks 0 $run --root / "$out/clocks"
+if selected shadow-clocks && ! cmp -s "$out/shadow-clocks-native.out" "$out/shadow-clocks.out"; then
+    printf 'shadow-clocks: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-clocks-native.out" "$out/shadow-clocks.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-clocks-output"
 fi
 # Blocking reads and writes of pipes, an eventfd and a timerfd, woken, cut short by signals and
 # carried on across waits (tests/linux/park.c), as the host kernel does them.
@@ -1231,6 +1278,22 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     expect "shadow-overlay-identity" 0 overlay /bin/sh -c 'cat /etc/hostname; echo x > /etc/hostname || echo refused'
     expect_line "shadow-overlay-identity" stdout vmia
     expect_line "shadow-overlay-identity" stdout refused
+    # The mount table is core's, the same on every host (core/fs/mount_plan.h): a host directory
+    # root keeps its own /tmp (in the upper layer here; read-only on a read-only root), and the
+    # kernel's file systems are there whatever the root.
+    expect "shadow-mount-table" 0 overlay /bin/sh -c '
+        echo t > /tmp/mount-table && echo tmp-written
+        test -c /dev/ptmx && test -d /dev/pts && echo pts
+        test -d /sys/kernel/tracing && echo tracing
+        test -d /dev/shm && test -r /proc/self/status && echo kernel'
+    expect_line "shadow-mount-table" stdout tmp-written
+    expect_line "shadow-mount-table" stdout pts
+    expect_line "shadow-mount-table" stdout tracing
+    expect_line "shadow-mount-table" stdout kernel
+    expect "shadow-mount-table-upper" 0 test -f "$upper/tmp/mount-table"
+    expect "shadow-mount-table-ro" 0 $run --root $VMIA_TEST_ROOTFS:ro /bin/sh -c \
+        'echo t > /tmp/mount-table 2>/dev/null || echo tmp-read-only'
+    expect_line "shadow-mount-table-ro" stdout tmp-read-only
     # Users (refactor/15-credentials.md): root adds one, su becomes it, and it meets the
     # permission bits; the owners stay in the upper layer for the next run.
     expect "shadow-overlay-users" 0 overlay /bin/sh -c '
@@ -1247,6 +1310,34 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     expect "shadow-overlay-users-again" 0 overlay /bin/sh -c 'stat -c "%U %G %a" /root/secret /home/alice/mine'
     expect_line "shadow-overlay-users-again" stdout 'root root 600'
     expect_line "shadow-overlay-users-again" stdout 'alice alice 644'
+    # The rootfs as a pack (--root FILE, runtime/core/fs/root.h): what the guest changes stays in
+    # memory, :ro is the pack alone, --upper keeps the changes; the pack's programs map its
+    # libraries (a copy of their bytes).
+    pack=$out/rootfs-shadow.pack
+    pack_upper=$out/rootfs-pack-upper-shadow
+    rm -rf "$pack" "$pack_upper"
+    mkdir -p "$pack_upper"
+    if command -v python3 >/dev/null 2>&1 &&
+        python3 -c 'import os, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import pack_rootfs
+root = Path(sys.argv[2]); pack_rootfs.pack_rootfs(root, Path(sys.argv[3]), sorted(os.listdir(root)))' \
+            "$runtime/tools" "$VMIA_TEST_ROOTFS" "$pack"; then
+        expect "shadow-pack" 0 $run --root "$pack" /bin/sh -c \
+            'echo x > /etc/issue; cat /etc/issue; echo t > /tmp/t; cat /tmp/t; apk --version'
+        expect_line "shadow-pack" stdout x
+        expect_line "shadow-pack" stdout t
+        expect_line "shadow-pack" stdout 'apk-tools .*'
+        expect "shadow-pack-ro" 0 $run --root "$pack:ro" /bin/sh -c 'echo x > /etc/issue || echo refused'
+        expect_line "shadow-pack-ro" stdout refused
+        expect "shadow-pack-upper" 0 $run --root "$pack:ro" --upper "$pack_upper" /bin/sh -c 'echo kept > /etc/kept'
+        expect "shadow-pack-upper-again" 0 $run --root "$pack" --upper "$pack_upper" /bin/cat /etc/kept
+        expect_line "shadow-pack-upper-again" stdout kept
+        expect "shadow-pack-immutable" 125 $run --root "$pack:immutable" /bin/true
+    fi
+    # The empty root (the image scratch): a tmpfs, with host directories mounted in it.
+    expect "shadow-scratch" 0 $run -v "$VMIA_TEST_ROOTFS/lib:/lib:ro" -v "$VMIA_TEST_ROOTFS/bin:/bin:ro" scratch \
+        /bin/busybox sh -c 'mkdir /new && echo z > /new/f && cat /new/f; ls /'
+    expect_line "shadow-scratch" stdout z
+    expect_line "shadow-scratch" stdout new
     # The guest's network identity, as busybox's tools read it from netlink, ioctls and files.
     expect "shadow-rootfs-network" 0 rootfs /bin/sh -c 'hostname; hostname -i; ip addr; ip route; ifconfig eth0'
     expect_line "shadow-rootfs-network" stdout vmia
@@ -1560,6 +1651,7 @@ for program in snapshot snapshot_dynamic; do
     snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root / "$out/$program" counter 60
     expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
     expect_line "$test_name" stdout 'count 59'
+    expect_line "$test_name" stdout 'gs kept'
     expect_line "$test_name" stdout done
     if selected "$test_name" && grep -qx 'count 0' "$out/$test_name.out"; then
         printf '%s: FAILED (the restored process started over)\n' "$test_name"
@@ -1875,7 +1967,7 @@ expect_line shadow-inprocess-window-snapshot stdout done
 expect_line shadow-inprocess-window-snapshot-refused-snapshot stderr \
     'vmia: no snapshot: the instance has another process (pid [0-9]*): a snapshot holds one process, alone'
 # vmia exec (refactor/31-cli.md, section 5.1): one more process in a running instance, as nsenter
-# or `docker exec` brings one into a container: it has no parent there (ppid 0) and a session of
+# brings one into a namespace: it has no parent there (ppid 0) and a session of
 # its own, sees the instance's files, takes -w, -e, --user and, with -i, the caller's input, and
 # its status is the command's. A program that is not there is vmia's failure (125), a process
 # killed inside is 128 + the signal, and an instance that ends first ends the command.
@@ -1933,6 +2025,54 @@ expect_line exec-named stderr 'vmia: no running instance is named nobody-has-thi
 expect_line exec-named stdout 'unknown 125'
 expect_line exec-named stderr 'vmia: the instance ended before the process did'
 expect_line exec-named stdout 'outlived 125'
+# vmia run -d (refactor/31-cli.md, section 5.2): the command prints the instance's name and returns
+# 0 once the first process is about to run; the instance answers ps, exec and stop; what the guest
+# writes is in $VMIA_HOME/logs/NAME.log; a program that is not there is the command's own failure,
+# with vmia's message; without --name the instance has a name of its own.
+detached() {
+    $run -d --name detached --root / /bin/sh -c 'echo to-the-log; exec "$1" pause' sh "$out/smoke"
+    echo "detached $?"
+    "$vmia" ps | grep -q '^detached ' && echo listed
+    "$vmia" exec detached /bin/sh -c 'exit 5'
+    echo "exec $?"
+    tries=0
+    until grep -qx to-the-log "$VMIA_HOME/logs/detached.log"; do
+        tries=$((tries + 1))
+        [ "$tries" -le 100 ] || break
+        sleep 0.05
+    done
+    [ "$tries" -le 100 ] && echo logged
+    "$vmia" stop detached
+    echo "stop $?"
+    $run -d --root / "$out/does-not-exist"
+    echo "missing $?"
+    name=$($run -d --root / /bin/true) && case $name in vmia-????????????) echo named ;; esac
+}
+expect detached 0 detached
+expect_line detached stdout detached
+expect_line detached stdout 'detached 0'
+expect_line detached stdout listed
+expect_line detached stdout 'exec 5'
+expect_line detached stdout logged
+expect_line detached stdout 'stop 0'
+expect_line detached stderr "vmia: cannot run $out/does-not-exist: No such file or directory"
+expect_line detached stdout 'missing 125'
+expect_line detached stdout named
+# --serial HOST GUEST (core/fd/serial.h, host/posix/serial.h): a host pseudo-terminal is the line
+# (serial_pty.py plays the device), the guest's /dev/ttyUSB0 its port. The line takes the same
+# settings and carries the same bytes as it does for a native program; the port is the guest's
+# device of its name (188:0) for /dev and for an open file of it, in a process an exec started too.
+serial_line='stty -F "$1" raw -echo 115200 && stty -F "$1" speed && echo ping > "$1" && head -c 5 < "$1" && stat -L -c %F "$1"'
+if command -v python3 >/dev/null 2>&1 && command -v stty >/dev/null 2>&1; then
+    expect serial-host 0 python3 "$here/serial_pty.py" /bin/sh -c "$serial_line" sh {}
+    expect_line serial-host stdout pong
+    expect shadow-serial 0 python3 "$here/serial_pty.py" $run --root / --serial {} /dev/ttyUSB0 \
+        /bin/sh -c "$serial_line"' && stat -c %t:%T "$1" && stat -L -c %t:%T /proc/self/fd/0 < "$1"' sh /dev/ttyUSB0
+    for line in 115200 pong 'character special file' bc:0; do expect_line shadow-serial stdout "$line"; done
+    expect_line shadow-serial stdout 'bc:0' # (twice: the path and the open file)
+fi
+expect serial-guest-name 125 $run --root / --serial /dev/null /dev/ttyS0 /bin/true
+expect_line serial-guest-name stderr 'vmia: --serial /dev/null /dev/ttyS0: the guest.s port is /dev/ttyUSBn or /dev/ttyACMn'
 expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 

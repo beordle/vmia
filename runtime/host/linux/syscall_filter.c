@@ -11,7 +11,9 @@
 
 #include "core/util/debug_options.h"
 
+#if !defined(__aarch64__)
 #include <cpuid.h>
+#endif
 #include <errno.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -29,6 +31,10 @@
 #endif
 
 static int rosetta_has_no_seccomp(int error) {
+#if defined(__aarch64__)
+    (void)error;
+    return 0;
+#else
     if (error != EINVAL && error != ENOSYS) return 0;
     // Rosetta reports GenuineIntel in leaf 0 and starts its processor brand with VirtualApple.
     unsigned brand[4];
@@ -39,6 +45,7 @@ static int rosetta_has_no_seccomp(int error) {
     unsigned action = SECCOMP_RET_ALLOW;
     return syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action) < 0 &&
            (errno == EINVAL || errno == ENOSYS);
+#endif
 }
 
 const DebugOptionInfo linux_syscall_filter_debug_options[] = {
@@ -49,6 +56,12 @@ const DebugOptionInfo linux_syscall_filter_debug_options[] = {
 int linux_syscall_filter_install(void) {
     if (debug_option("no-seccomp")) return 0;
     struct sock_filter filter[] = {
+#if defined(__aarch64__)
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+#else
         // int 0x80 and sysenter enter the kernel with AUDIT_ARCH_I386.
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
@@ -58,6 +71,7 @@ int linux_syscall_filter_install(void) {
         BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, __X32_SYSCALL_BIT, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+#endif
     };
     struct sock_fprog program = {.len = sizeof(filter) / sizeof(filter[0]), .filter = filter};
     // Without CAP_SYS_ADMIN a filter needs no_new_privs, which changes nothing for the worker: it

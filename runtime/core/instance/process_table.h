@@ -41,8 +41,20 @@
 
 struct KernelTask;
 
+#include "core/instance/instance_limits.h"
+
+#ifndef HOST_PID_SLOTS
+#define HOST_PID_SLOTS 1024
+#endif
+#ifndef HOST_QUEUED_SIGNALS
+#define HOST_QUEUED_SIGNALS 1024
+#endif
+#ifndef HOST_TRANSFER_BLOCK
+#define HOST_TRANSFER_BLOCK (16 * 1024)
+#endif
+
 enum {
-    KERNEL_PID_SLOTS = 1024,      // records: processes, threads and zombies together
+    KERNEL_PID_SLOTS = HOST_PID_SLOTS,      // records: processes, threads and zombies together
     KERNEL_PID_MAX = 32768,       // ids are 1 .. KERNEL_PID_MAX - 1, then wrap around
     KERNEL_PID_TERMINALS = 64,    // terminals bound to sessions
     KERNEL_DARWIN_LOGIN_BYTES = 255,
@@ -50,7 +62,7 @@ enum {
     KERNEL_DARWIN_MEMPATH_BYTES = 1024,
     // Signals sent to processes and not taken yet, all together (kernel_ptable_queue_signal): a
     // queued one (real-time, sigqueue'd) fails with EAGAIN beyond, as past RLIMIT_SIGPENDING.
-    KERNEL_QUEUED_SIGNALS = 1024,
+    KERNEL_QUEUED_SIGNALS = HOST_QUEUED_SIGNALS,
     KERNEL_PID_COMM = 16,         // TASK_COMM_LEN
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
@@ -290,7 +302,7 @@ typedef struct {
 // The transfer blocks, one per record slot: in the instance's memory after everything a host commits
 // at once (core/instance/instance.h), so that a host that reserves memory before it commits it
 // (Windows) commits a block only when its slot first makes a request (Instance.commit_reserved).
-enum { KERNEL_TRANSFER_BLOCK = 16 * 1024 };
+enum { KERNEL_TRANSFER_BLOCK = HOST_TRANSFER_BLOCK };
 typedef struct {
     unsigned char bytes[KERNEL_PID_SLOTS][KERNEL_TRANSFER_BLOCK];
 } KernelTransferBlocks;
@@ -304,12 +316,31 @@ typedef struct {
     uint32_t options;      // PTRACE_O_*
     uint8_t seized;        // made by PTRACE_SEIZE
     uint8_t stopped;       // in a ptrace-stop: its tracer may look at it and restart it
-    uint8_t report;        // a stop its tracer's wait has not reported yet
-    uint8_t reserved;
-    int32_t status;        // that stop's wait status
+    uint8_t report;        // a stop (or, `exited`, the end) its tracer's wait has not reported yet
+    uint8_t syscalls;      // restarted by PTRACE_SYSCALL: it stops at its next system call's entry or exit
+    int32_t status;        // that stop's wait status, or its end's
     int32_t resume;        // the signal the tracer's restart passes on, 0 for none
     uint64_t message;      // PTRACE_GETEVENTMSG
-    LinuxSignalfdSiginfo siginfo; // the signal of a signal-delivery-stop (PTRACE_GETSIGINFO)
+    LinuxSignalfdSiginfo siginfo; // the signal of the stop (PTRACE_GETSIGINFO)
+    // What the thread is still to stop with (KernelPtraceEvent, core/task/ptrace.h; 0: nothing) and
+    // that stop's message: it stops at the next place it can (a system call's entry or return, a
+    // safe point), in whichever host process runs it by then (a new program's, after an execve).
+    int32_t event;
+    // It ended, and its tracer, which is not its parent (or, for a thread, any tracer), is to be told
+    // first (`report`, `status`): until its tracer's wait has, a process stays hidden from its
+    // parent's and a thread's record stays.
+    uint8_t exited;
+    // Its tracer asked it to stop (PTRACE_INTERRUPT; an attach to a stopped thread): Linux's
+    // JOBCTL_TRAP_STOP, which the thread takes as KERNEL_PTRACE_EVENT_STOP where it next can.
+    uint8_t trap;
+    // Restarted by PTRACE_LISTEN from a stop in a job-control stop: it stays stopped, and stops for
+    // its tracer again as the job-control stop ends (Linux's JOBCTL_LISTENING, TRAP_NOTIFY).
+    uint8_t listening;
+    uint8_t reserved;
+    uint64_t event_message;
+    // The system call `event` came in, which the thread is in until that stop has been reported and
+    // its exit stop made, -1 for none: an execve's, whose new program may run in another worker.
+    int32_t event_call;
     // Moves as the tracer restarts the thread or lets it go; the stopped thread sleeps on it
     // (KernelProcessTableHost.wait), the tracer wakes it (KernelProcessTableHost.notify).
     _Atomic uint32_t wake;
@@ -700,9 +731,24 @@ int kernel_ptable_ptrace_attach(KernelProcessTable *table, int32_t tracer, int32
 int kernel_ptable_ptrace_get(KernelProcessTable *table, int32_t tracer, int32_t target, int stopped,
                              KernelPtraceRecord **out);
 void kernel_ptable_ptrace_done(KernelProcessTable *table);
-// Restarts stopped thread `target` of `tracer` with `signal` (0: none) passed on, and lets it go
-// with `detach`: 0, or -ESRCH (kernel_ptable_ptrace_get).
-int kernel_ptable_ptrace_resume(KernelProcessTable *table, int32_t tracer, int32_t target, int detach, int signal);
+// How a tracer restarts a stopped thread (kernel_ptable_ptrace_resume).
+enum {
+    KERNEL_PTRACE_CONT,    // it runs on (PTRACE_CONT)
+    KERNEL_PTRACE_SYSCALLS, // and stops at its next system call's entry or exit (PTRACE_SYSCALL)
+    KERNEL_PTRACE_LISTEN,  // it stays stopped in its job-control stop (PTRACE_LISTEN)
+    KERNEL_PTRACE_DETACH,  // it runs on, traced no more (PTRACE_DETACH)
+};
+// Restarts stopped thread `target` of `tracer` as `how` says (KERNEL_PTRACE_CONT, ...), with
+// `signal` (0: none) passed on. 0, -ESRCH (kernel_ptable_ptrace_get), or for KERNEL_PTRACE_LISTEN
+// -EIO when the thread is not seized or not in a PTRACE_EVENT_STOP.
+int kernel_ptable_ptrace_resume(KernelProcessTable *table, int32_t tracer, int32_t target, int how, int signal);
+// Thread `target` of `tracer` is to stop (its record's `trap`): PTRACE_INTERRUPT, which needs a
+// seized thread (else -EIO), or, with `attach`, a thread its tracer has just attached to that is in a
+// job-control stop. 1 with its process in *tgid when its process's relay is to make it look
+// (kernel_signal_trap); 0 when it needs not (it is stopped already, or not in a job-control stop);
+// -ESRCH when it is not traced by `tracer`.
+int kernel_ptable_ptrace_interrupt(KernelProcessTable *table, int32_t tracer, int32_t target, int attach,
+                                   int32_t *tgid);
 // Thread `tid`, when it is stopped for its tracer, looks again whether it is to stay stopped: it is
 // to end (kernel_ptrace_end). It stays stopped for the tracer, as the table sees it, until it ends.
 void kernel_ptable_ptrace_wake(KernelProcessTable *table, int32_t tid);
@@ -715,6 +761,22 @@ KernelPtraceRecord *kernel_ptable_trace_of(KernelProcessTable *table, const _Ato
 // thread to sleep on until it moves; 0 when it is not traced (any more).
 int kernel_ptable_ptrace_stop(KernelProcessTable *table, int32_t tid, int32_t status, const LinuxSignalfdSiginfo *info,
                               uint64_t message, uint32_t *seen);
+// The new thread or process `child` of thread `parent`, made as `event` says (FORK, VFORK, CLONE of
+// KernelPtraceEvent), is traced as `parent` is when the parent's tracer asked for that event
+// (PTRACE_O_TRACEFORK, ...), and is to stop as it starts: its record's `event` is `trap`, or
+// `seized_trap` when the tracer seized the parent. 1 when it is traced, 0 when it is not.
+int kernel_ptable_ptrace_inherit(KernelProcessTable *table, int32_t parent, int32_t child, int event, int32_t trap,
+                                 int32_t seized_trap);
+// Thread `tid`, when it is traced, is to stop with `event` (its record's) and `message`, or with
+// `about` (a canonical id, not 0) as the tracer's pid namespace shows it for the message. With `now`
+// the stop is made at once (kernel_ptable_ptrace_stop, with status (SIGTRAP | event << 8) << 8 |
+// 0x7f): the thread, which runs something else meanwhile (a vfork child), takes it up when it is
+// back. 1 when it is traced, else 0.
+int kernel_ptable_ptrace_event(KernelProcessTable *table, int32_t tid, int32_t event, uint64_t message, int32_t about,
+                               int32_t call, int now);
+// Takes what thread `tid` is still to stop with (its record's `event`, `event_message`,
+// `event_call`): the event, 0 for none.
+int32_t kernel_ptable_ptrace_take_event(KernelProcessTable *table, int32_t tid, uint64_t *message, int32_t *call);
 
 // ---- Requests to another process (core/task/remote.h) ----------------------------------------
 

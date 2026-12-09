@@ -235,7 +235,7 @@ typedef struct {
     uintptr_t bank_base;         // executable bank base (holds trampolines at offset 0)
     uintptr_t shadow_base;       // target address where emitted shadow code will be placed
     uintptr_t fixed_bias;        // host_bias for guest addresses < 4 GiB (when redirect_low_window != 0)
-    int darwin_syscalls;         // Darwin uses SVC #0x80 instead of Linux SVC #0.
+    int darwin_syscalls;         // non-zero: Darwin SVC #0x80, TPIDRRO_EL0 TLS, and arm64e PAC/AUT
     int redirect_low_window;     // non-zero to redirect < 4 GiB memory accesses via x27 (fixed_bias)
     unsigned fixed_window_bits; // optional window size as a power of two, default 32
     unsigned fixed_window_tail_bits; // optional unredirected tail, as a power of two

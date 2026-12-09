@@ -23,7 +23,7 @@ static void setup(void) {
     CHECK(kernel_files_mount(&files, "/", &kernel_tmpfs_ops, &root_fs, (KernelFsNode){0}, 0) != NULL);
     // The root has no "data" directory: the mount covers the name all the same.
     CHECK(kernel_files_mount(&files, "/data", &kernel_tmpfs_ops, &data_fs, (KernelFsNode){0}, 0) != NULL);
-    kernel_builtin_init(&vfs, GUEST_X86_64, KERNEL_BUILTIN_PROC, &memory, &table, fill_random, pid, ppid);
+    kernel_builtin_init(&vfs, GUEST_X86_64, KERNEL_BUILTIN_PROC, NULL, &memory, &table, pid, ppid);
     CHECK_EQ(kernel_builtin_mount(&vfs, &files), 0);
 }
 
@@ -212,7 +212,7 @@ static void shared(int on) {
 static void test_shared_calls(void) {
     serial_ops = kernel_tmpfs_ops;
     serial_ops.concurrent = 0;
-    kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&process.locks);
     CHECK_EQ(kernel_tmpfs_init(&serial_fs), 0);
     CHECK_EQ(kernel_tmpfs_init(&inner_fs), 0);
     CHECK(kernel_files_mount(&files, "/serial", &serial_ops, &serial_fs, (KernelFsNode){0}, 0) != NULL);

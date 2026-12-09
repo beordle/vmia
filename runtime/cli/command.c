@@ -32,13 +32,12 @@ const char vmia_usage[] =
     "  --platform linux/amd64|linux/arm64\n"
     "  --cpu BASELINE|host         the CPU the guest is shown\n"
     "  --insn-policy POLICY        what becomes of instructions that reveal the host\n"
-    "  --egress direct|deny|socks5://HOST:PORT|http://HOST:PORT\n"
+    "  --egress direct|deny|socks5://HOST:PORT|http://HOST:PORT|wss://WISP_RELAY/\n"
     "  --dns RULES                 what becomes of the guest's DNS queries\n"
     "  -p [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]\n"
-    "  --gui[=SETTINGS], --audio, --serial HOST GUEST\n"
+    "  --gui[=SETTINGS], --gpu, --audio, --serial HOST GUEST\n"
     "  --sandbox KIND              the host's sandbox for the instance's processes\n"
     "  --trace[=CATEGORIES]        trace system calls: fs, net, mem, proc, sig, sync\n"
-    "  --gdb PORT                  listen for GDB/LLDB remote debugging on 127.0.0.1:PORT\n"
     "  --debug KEY[=VALUE]         a debugging switch; --debug help lists them\n"
     "\n"
     "MODE is a list of ro, rw, immutable and cache=trust|revalidate|none, separated by commas.\n"
@@ -86,13 +85,15 @@ static const Option options[] = {
     {"--dns", FOR_RUN | FOR_RESTORE, 1, false},
     {"-p", FOR_RUN | FOR_RESTORE, 1, false},
     {"--gui", FOR_RUN | FOR_RESTORE, 1, true},
+    {"--gpu", FOR_RUN, 0, false},
     {"--audio", FOR_RUN | FOR_RESTORE, 0, false},
     {"--serial", FOR_RUN | FOR_RESTORE, 2, false},
     {"--sandbox", FOR_RUN | FOR_RESTORE, 1, false},
     {"--trace", FOR_RUN | FOR_RESTORE, 1, true},
-    {"--gdb", FOR_RUN | FOR_RESTORE, 1, false},
     {"--debug", FOR_RUN | FOR_RESTORE, 1, false},
     {"--remap", FOR_RESTORE, 1, false},
+    {"--lazy", FOR_RESTORE, 0, false},
+    {"--eager", FOR_RESTORE, 0, false},
 };
 
 typedef struct {
@@ -201,11 +202,11 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     else if (!strcmp(name, "--dns")) spec->dns = value;
     else if (!strcmp(name, "-p")) failed = run_strings_add(&spec->publish, value);
     else if (!strcmp(name, "--gui")) spec->gui = value ? value : "";
+    else if (!strcmp(name, "--gpu")) spec->gpu = true;
     else if (!strcmp(name, "--audio")) spec->audio = true;
     else if (!strcmp(name, "--serial")) failed = run_spec_add_serial(spec, &(RunSerial){values[0], values[1]});
     else if (!strcmp(name, "--sandbox")) spec->sandbox = value;
     else if (!strcmp(name, "--trace")) spec->trace = value ? value : "";
-    else if (!strcmp(name, "--gdb")) spec->gdb = value;
     else if (!strcmp(name, "--debug")) {
         if (!strcmp(value, "help")) command->debug_help = true;
         else failed = run_strings_add(&spec->debug, value);
@@ -213,7 +214,8 @@ static int apply(const Report *report, const Option *option, char **values, RunS
         // A snapshot's restore takes them as one list with commas between (run_spec_remap).
         if (*value != '/' || strchr(value, ',')) return wrong(report, "--remap: expected an absolute guest path without a comma");
         failed = run_strings_add(&spec->remap, value);
-    }
+    } else if (!strcmp(name, "--lazy")) spec->restore_lazy = true;
+    else if (!strcmp(name, "--eager")) spec->restore_lazy = false;
     return failed ? no_memory(report) : 0;
 }
 

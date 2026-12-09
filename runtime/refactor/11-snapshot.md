@@ -139,9 +139,9 @@ elfrun run --mount /=C:\vm\root --restore C:\vm\app.snap
 | --- | --- | --- | --- | --- |
 | HEADER | 1 | 是 | guest 架构、guest 页大小、CPU 模型（`GuestCpuModel`：格式、架构、基线、u32 特性字个数和特性字）、指令集是否强制执行（`X86IsaPolicy.enforced`）。读者遇到本构建没有的非零特性字时拒绝 | 约 100 字节 |
 | CLOCK | 2 | 是 | 拍摄时 guest 的单调时间和实时时间 | 16 字节 |
-| PROCESS | 3 | 是 | pid、vDSO 的 sigreturn 地址、信号处置表、进程级待决信号（siginfo 逐字段写）、umask、cwd、brk 的起点和当前值、comm、exe、cmdline、fd 软上限、worker 维护的 vDSO 页的基址和版本（没有则为 0） | 几 KB（处置表 64 项、cmdline） |
+| PROCESS | 3 | 是 | pid、vDSO 的 sigreturn 地址、信号处置表、进程级待决信号（siginfo 逐字段写）、umask、cwd、brk 的起点和当前值、comm、exe、cmdline、fd 软上限、worker 维护的 vDSO 页的基址和版本（没有则为 0）、新映射的默认权限（`GuestMemory.default_flags`：`mlockall(MCL_FUTURE)` 后的 `GUEST_LOCKED`）；后两项是追加的，没有则读作 0 | 几 KB（处置表 64 项、cmdline） |
 | PROCESS_TABLE | 4 | 是 | 实例的进程表，逐记录写（见"进程表和身份"，格式在 `core/snapshot/snapshot_process_table.h`，就是今天的第 1 版） | 几百字节 |
-| THREADS | 5 | 是 | 每个线程一条：tid、TLS、`clear_child_tid`、寄存器记录（自带格式号，见"线程"）、信号掩码、备用栈、线程级待决信号。主线程在前 | 每线程约 1–3 KB（x86-64 带 AVX-512 的 XSAVE 分量约 2.7 KB） |
+| THREADS | 5 | 是 | 每个线程一条：tid、TLS（FS 基址）、`clear_child_tid`、寄存器记录（自带格式号，见"线程"）、信号掩码、备用栈、线程级待决信号，版本 1 起末尾加 GS 基址（版本 0 的记录读作 0；aarch64 恒为 0）。主线程在前 | 每线程约 1–3 KB（x86-64 带 AVX-512 的 XSAVE 分量约 2.7 KB） |
 | REGIONS | 6 | 是 | 每个映射一条：起点、大小、权限（`GUEST_*` 位）、是否栈、映射的是什么：0 内存（内容在 DATA 的空间 0 里）；1 tmpfs 文件的共享映射（挂载名、inode 号、区域起点在文件里的偏移） | 每条约 30–60 字节；几十到几万条 |
 | MOUNTS | 7 | 是 | 每个挂载点一条：前缀、文件系统种类、身份 | 几百字节 |
 | TMPFS | 8 | 是 | 每个 tmpfs 一条：挂载名，然后各节点（同今天：inode 号、模式、属主、三个时间、大小、符号链接的目标）和各名字。普通文件的内容不在这里：节点带一个空间号，内容是 DATA 里那个空间的块 | 每节点约 70 字节加名字 |
@@ -244,6 +244,8 @@ SHA-256 用 core 已有的 `core/sha256.{h,c}`。它是可移植的 C，每秒�
 
 ### 惰性恢复
 
+> 进度与完整架构见 [43-lazy-snapshot-cos.md](43-lazy-snapshot-cos.md)：已落地 `core/snapshot/lazy.{h,c}`、`core/snapshot/http_source.{h,c}`、`core/fetch/fetch.{h,c}` (`fetch_range`)、POSIX/macOS/Linux/Win32/Wasm 适配器、`GuestPaged` 47 位 64 MiB 高地址段与 CLI `--lazy`，并在 macOS 实跑通过 Mini COS 回归、`vmia.wasm` 真 Alpine COS 惰性恢复与无兼容模式 **Rosetta ↔ COS ↔ Wasm** 双向迁移（Linux/Windows/iOS 为交叉编译通过，尚未在对应宿主实机运行）。
+
 从对象存储恢复时，先取头部、恢复元数据、建好映射，然后就让线程运行；内存的块在第一次被碰到时才取。
 
 **core 的部分**（新的 `core/snapshot_lazy.{h,c}`）：
@@ -324,7 +326,7 @@ u32 个数, 然后每个进程和线程一条嵌套记录：
 
 恢复的线程结束时照样走它的 robust list（`kernel_task_exit`），`get_robust_list` 读得到原来的头；`/proc/PID` 照样显示 exe 和 cmdline。
 
-**实例的共享状态。** 实例的进程都映射同一个 `KernelInstanceShared`（`core/instance.h`）：进程表，loopback 网络的表和它的锁字，以及 DNS 的 fake-ip 表和它的锁字（10-network.md）。快照保存其中的进程表和 fake-ip 表。loopback 表不保存：恢复后的 worker 照常格式化一张新表，只含它自己的 `ELFRUN_PUBLISH` 端口。这是正确的，因为 socket 本来就不跨恢复存在（见下面的 CLOSED），表里原先的每一项都属于已经关闭的 socket；guest 关闭的端口在恢复后可以重新绑定（`tests/linux/snapshot.c` 检查这一点）。
+**实例的共享状态。** 实例的进程都映射同一个 `KernelInstanceShared`（`core/instance.h`）：进程表，loopback 网络的表和它的锁字，以及 DNS 的 fake-ip 表和它的锁字（10-network.md）。快照保存其中的进程表和 fake-ip 表。DNS 的应答缓存（10-network.md 的"The answer cache"）也不保存：它的寿命按活实例的单调时钟计，恢复后的实例从空缓存开始，重新去问。loopback 表不保存：恢复后的 worker 照常格式化一张新表，只含它自己的 `ELFRUN_PUBLISH` 端口。这是正确的，因为 socket 本来就不跨恢复存在（见下面的 CLOSED），表里原先的每一项都属于已经关闭的 socket；guest 关闭的端口在恢复后可以重新绑定（`tests/linux/snapshot.c` 检查这一点）。
 
 **fake-ip 名字表。** 共享状态里还有 DNS 的 fake-ip 表（10-network.md 的"DNS 策略"）。它和 loopback 表不同，必须保存：guest 的内存里可能留着解析得到的假地址（例如 glibc 或程序自己的缓存），恢复后连接这些地址时，出口处理要能把地址映射回同一个名字。所以表有地址池时写 DNS_MAP 一节：地址池，加上每个名字和它的编号（编号决定 IPv4 和 IPv6 地址）。恢复时要求这个 worker 的 DNS 设置给实例配置了相同的地址池（`KERNEL_DNS_MAP_POOLS` 取得，`KERNEL_DNS_MAP_CONFIGURE` 比较），再用 `KERNEL_DNS_MAP_INSERT` 把每个名字放回原编号；否则拒绝："the guest holds fake-ip addresses: restore it with the DNS setting it ran with (the same fake-ip pools)"。没有 fake-ip 的实例不写这一节。
 
@@ -367,7 +369,7 @@ core 恢复自己的种类，宿主种类由 worker 交给恢复的 `host_kinds`
 
 guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿主单调时钟加一个实例级偏移（`core/task/clock.h`）；`CLOCK_REALTIME` 用宿主的，因为墙上时间各处都一样。偏移平时为零，恢复时设为"快照里的 guest 单调时间 − 新宿主的单调时间"，所以恢复后的单调时钟从拍摄时的值继续走，不会倒退，也不会把停机的时间算进去。
 
-偏移只存在于 guest 时钟这一层，与宿主无关：快照里是 guest 时间，不是哪个宿主的时间，所以从 Linux 到 Windows（`QueryPerformanceCounter`）照样接得上。宿主的取样函数（Linux worker 的 `sample_clock`、`windows/win_hal.c` 的 `windows_sample_clock`）只给宿主时间，由 `linux_clock_operation` 加上偏移。
+偏移只存在于 guest 时钟这一层，与宿主无关：快照里是 guest 时间，不是哪个宿主的时间，所以从 Linux 到 Windows（`QueryPerformanceCounter`）照样接得上。宿主的取样函数（每个宿主 `host_sync.c` 里的 `host_clock_sample`）只给宿主时间，由 core 的 `kernel_clock_call`（`core/task/clock.c`）加上偏移。
 
 凡是 guest 能看到的时间都走 `kernel_clock_monotonic_ns`：`clock_gettime`、vDSO 的数据页（`core/task/vdso.c` 把偏移计入 vvar 的单调时间基准；x86-64 的页由时钟维护者按 guest 时钟刷新，见下）、模拟的 RDTSC（`linux/shadow.c` 的 `read_tsc`）、`/proc/uptime`、timerfd、futex 和带 `TIMER_ABSTIME` 的 `clock_nanosleep`。只有在调用以宿主时钟为准的宿主接口时才用 `kernel_clock_to_host` 换算（Linux worker 的 futex 和绝对睡眠）。
 
@@ -408,7 +410,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 ## 跨主机迁移
 
-Linux x86-64 worker 和 Windows x64 worker 写同一种快照，互相恢复。恢复的逻辑只有 core 的一份（`kernel_snapshot_restore`）；每个 worker 只提供宿主原语：在同一地址映射内存（`MmSpace`/`MmHost`，Windows 是 arena 里的 `windows/memory.c`）、用记录的寄存器建线程（`KernelSnapshotRestore.thread` 回调，然后 `x86_shadow_thread_restore`）、重新打开宿主文件（挂载表）、绑定标准流和建管道（宿主文件种类）。
+Linux x86-64 worker、Windows x64 worker 和 macOS 的 x86-64 worker（Rosetta，只编译过）写同一种快照，互相恢复。恢复的逻辑只有 core 的一份（`kernel_snapshot_restore`）；每个 worker 只提供宿主原语：在同一地址映射内存（`MmSpace`/`MmHost`，Windows 是 arena 里的 `windows/memory.c`）、用记录的寄存器建线程（`KernelSnapshotRestore.thread` 回调，然后 `x86_shadow_thread_restore`）、重新打开宿主文件（挂载表）、绑定标准流和建管道（宿主文件种类）。
 
 **映射规则**（都在 core：`restore_mount` 和 `KernelSnapshotRestore.remap`）：
 
@@ -461,6 +463,16 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 ```
 
 `elfrun-engine-test.exe` 是不进 AppContainer 的构建（`windows/build_x86_64.sh --engine-test`），因为 Wine 没有 AppContainer；真实 Windows 上用 `elfrun.exe`，同样的参数。
+
+**macOS 的 x86-64 worker（Rosetta）。** 与 Linux、Windows 的 x86-64 worker 写同一种快照、互相恢复（只编译过，见下面“验证”）。要它做到的三件事都是把它拉回共同的规则，而不是给它开特例：
+
+- **布局。** 它原来把 guest 内存放在自己选的 512 MiB 窗口里（从 `MM_ARENA_PROGRAMS` 起第一个空着的 1 GiB 槽，再加一块“溢出区”和自己的 32 位区），地址每次启动都可能不同，也不是别的宿主会用的地址。现在它的 `MmSpace`（`host/darwin/memory_x86_64.c`）就是 `core/mm/mm.h` 的布局：窗口 `[0x10000, 共享区之前)`，arena 归 guest，arena 之下（dyld、Rosetta 的运行时、worker 的堆和栈）和之上是宿主共享的部分（`shared_high = MM_ARENA`、`shared_low = MM_ARENA_END`），core 在那里只占空洞、只拆 guest 自己的映射。宿主原语只剩三个：不覆盖任何东西的映射（先 `mach_vm_allocate(VM_FLAGS_FIXED)` 占住，有东西就是 EEXIST）、覆盖 guest 自己映射的映射、`munmap`。加载器（`program_x86_64.c`）改用 `kernel_image_load`，顺序与 Linux 相同：栈在 arena 顶（`darwin_x86_memory_map_stack`），PIE 在 `mm_program_hint`，解释器和 vDSO 自顶向下。`execve` 的新程序在旧程序拆掉之前建好（`DarwinGuestEngine.build`），所以它落在旧程序没占的位置，不是全新进程的位置；快照记的是实际地址，照样能放回。
+- **宿主目录。** macOS 的根和卷原来记为 `darwin-dir`（身份 `dev:ino`，只有 `/tmp` 可重新绑定），跨宿主时种类对不上。现在三个宿主都记 `dir`、可重新绑定（`host/darwin/proxy_fs.c`，29-host-files.md 第 6 节），不留别名：旧的 `darwin-dir` 快照没有公开过，恢复时照实拒绝。打开的文件照旧逐个按 dev、ino 核对。`--remap` 在 macOS 上经 `WorkerSpec` 的 `remap=` 交给 worker（`DarwinGuestSettings.remap`），两个 macOS worker 的恢复都用它。
+- **冻结。** 线程要能在不做系统调用的循环里停下。Darwin 的 x86-64 宿主原来只置引擎的请求（`x86_shadow_request_safe_point`），不改道，所以单线程的纯计算循环既收不到信号、也冻结不了（多线程时靠块入口的轮询）。现在宿主信号的处理函数把被打断的寄存器交给 `x86_shadow_steer`（`darwin_x86_shadow_interrupted`），与 Linux 相同：在块入口立即停下，块中间用 TF 单步到下一个块入口，单步的 `SIGTRAP`（`TRAP_TRACE`）回到 `x86_shadow_steer`。Rosetta 是否照实执行信号返回时设上的 TF 没有在 Mac 上确认过；不照做时，线程在下一次系统调用或多线程的轮询处停下。
+
+拍摄经 `darwin_guest_serve_control`（`DarwinSnapshotEngine`：线程的 FS 基址和 `clear_child_tid`、`MmSpace`、brk，CPU 模型和指令集，`worker/darwin_x86_64.c`）；恢复（`restore_process`）先由 core 恢复内存、文件和进程表，再按记录的 CPU 启动引擎（`x86_insn_policy_set_cpu`），然后每个线程 `x86_shadow_thread_restore`，第一个线程由当前宿主线程运行，其余各起一个宿主线程，与 Windows x64 worker 的顺序相同。
+
+**验证。** `tests/migrate/hosts.sh`：`prepare` 编出 guest 程序，`freeze` 在一台主机上拍（`counter`、`state`），`restore` 在另一台上恢复并检查输出，与宿主无关；检查 L 在本机两边都用 Linux worker 跑它。Mac 上的 Linux→Rosetta、Rosetta→Linux 和 Rosetta→Rosetta **没有运行过**。
 
 **fork。** `windows/fork.c` 的 fork 本质上也是快照（父进程写匿名 section，子进程在同样的地址上重建），以后可以改用这里的流：写者和读者、寄存器编码、core 的文件种类（eventfd、timerfd、epoll、signalfd 今天在 fork 子进程里是关闭的，见 90-known-defects.md）、进程表一节。内存部分不能直接复用：fork 要共享或复制页，而不是写出内容。今天恢复的进程能 fork：子进程收到时钟偏移和 brk 起点（`ForkProcess`）。
 
@@ -600,21 +612,21 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 **引擎。** guest pc 不在线程状态里，只有一个主人：跳板把它作为参数交给 C（异步信号、系统调用、陷入），C 返回要继续的 pc。`engine/shadow/aarch64.h` 提供：
 
 - `aarch64_shadow_thread_restore`：把一个线程记录解码进 `AArch64ThreadState`（虚拟化的 x18、x26..x28 在 `virt_x`，其余在 `saved_*`），给出继续的 pc，设 TLS。对应 x86 的 `x86_shadow_thread_restore`。
-- `aarch64_shadow_safe_point`：安全点。在 `KSYS_LOCK_SIGNAL` 下投递信号（`kernel_signal_deliver`），再 `kernel_signal_park`，寄存器在 `task->regs` 里；两个 aarch64 worker 的 `aarch64_shadow_handle_async_signal` 都调用它，所以冻结时线程停在这里。
+- 安全点：`aarch64_shadow_handle_async_signal` 把寄存器交给 `AArch64ShadowHost.safe_point`，两个 aarch64 worker 都在那里调用 core 的 `kernel_thread_safe_point`：在 `KSYS_LOCK_SIGNAL` 下投递信号，再 `kernel_signal_park`，寄存器在 `task->regs` 里，所以冻结时线程停在这里。
 
 **安全点和 kick。** 复用异步信号的机制：把线程的宿主 pc 改到 `aarch64_shadow_async_signal_trampoline`，`FN_TRAP_ARG` 设为 guest pc。只在宿主 pc 恰好是某条 guest 指令翻译的起点时改道（`arch/aarch64/shadow_emit.c` 的 `aarch64_shadow_guest_pc_exact`，在页的 `offset_map` 上二分），否则让线程再跑一会儿再试，所以 guest 状态总是完整的。macOS 在信号处理函数里改道（`interrupt_guest`）；Windows ARM64 的 `kick_thread` 用 `SuspendThread`、`GetThreadContext`、`SetThreadContext`、`ResumeThread`，与 x64 的 `kick_thread` 相同的骨架，pc 不在翻译中时最多重试 200 次，不在代码区里则不改道（线程在宿主调用里，会在系统调用退出处停下）。
 
-**锁。** 两个 aarch64 worker 自己加锁（`KERNEL_LOCKS_HOST`），core 的锁类是空的。冻结者必须持有 worker 的锁，并在等待线程停下时放开它，否则停在系统调用退出处的线程永远拿不到锁。为此 `KernelLocks.host` 是 worker 的锁（`KernelBlockHooks`），`kernel_lock_host(task)` 取它并记为 `KERNEL_HELD_HOST`（与 `big` 同一级），`kernel_block_begin` 照常放开、等完重新取得。`kernel_snapshot_take` 在取 `KSYS_LOCK_SIGNAL` 之后调用它；其他锁模式下它什么也不做。
+**锁。** 每个 worker 都用 core 的锁（`core/event/kernel_lock.h`）。冻结者持有 FD 和 SIGNAL 类的锁，等线程停下时经 `kernel_block_begin` 放开（`HostThread.wait_signal`），否则停在系统调用退出处或安全点的线程永远拿不到锁。两个 aarch64 worker 原来自己加锁（`KERNEL_LOCKS_HOST`，为此有过 `KernelLocks.host` 和 `kernel_lock_host`），迁到 core 的锁以后这个模式删了（06-hosts.md "Darwin 的锁"、6.5）。
 
-**Windows ARM64 worker。** 现在有线程表（`KernelProcess.tasks`，clone 时 `kernel_task_link`，线程结束时 `kernel_task_unlink`）、`HostThread.interrupt`（`windows_threads_set_kick(kick_thread)`）、系统调用退出处的停驻、控制通道（`--control`）和 `--restore`。进程级的拍摄和恢复与 x64 worker 共用 `windows/snapshot.c`：`windows_snapshot_control`（控制线程、`take_snapshot`、`snapshot-exit`）和 `windows_snapshot_restore`（映射文件、宿主 CPU、`kernel_snapshot_restore`、brk、栈、程序路径）。两个 worker 只各自提供线程的建立（`restore_thread` 调用各自引擎的 `*_thread_restore`）和翻译器描述（`x86_isa_translator`、`aarch64_isa_translator`）。这个 worker 没有实例和进程表，pid、tid 照快照保留。从低地址窗口运行的固定地址程序（`fixed_bias`）不能恢复，拒绝。
+**Windows ARM64 worker。** 现在有线程表（`KernelProcess.tasks`，clone 时 `kernel_task_link`，线程结束时 `kernel_task_unlink`）、`HostThread.interrupt`（`windows_threads_set_kick(kick_thread)`）、系统调用退出处的停驻、控制通道（`--control`）和 `--restore`。进程级的拍摄和恢复与 x64 worker 共用 `windows/snapshot.c`：`windows_snapshot_control`（控制线程、`take_snapshot`、`snapshot-exit`）和 `windows_snapshot_restore`（映射文件、宿主 CPU、`kernel_snapshot_restore`、brk、栈、程序路径）。两个 worker 只各自提供线程的建立（`restore_thread` 调用各自引擎的 `*_thread_restore`）和翻译器描述（`x86_isa_translator`、`aarch64_isa_translator`）。（后来：ARM64 与 x64 合成同一个 Windows worker，`host/win32/guest.c`，见 06-hosts.md 6.5；它有了实例和进程表，拍摄、恢复和经快照的 fork 都是那一份代码，引擎适配层只给线程寄存器。）从低地址窗口运行的固定地址程序（`fixed_bias`）不能恢复，拒绝。
 
-**macOS worker。** 安全点和系统调用退出处的停驻已经接上（同一个 `aarch64_shadow_safe_point`），但还没有控制通道和 `--restore`：guest 内存不在 `core/mm/mm.h` 的 `MmSpace` 上（由宿主选地址），跨宿主恢复回不到原地址；入口要改 `macos/worker.c`。见“尚缺”。
+**macOS worker。** 安全点和系统调用退出处的停驻已经接上（同一个 `kernel_thread_safe_point`），但还没有控制通道和 `--restore`：guest 内存不在 `core/mm/mm.h` 的 `MmSpace` 上（由宿主选地址），跨宿主恢复回不到原地址；入口要改 `macos/worker.c`。见“尚缺”。
 
 **测试。**
 
 | 测试 | 内容 |
 | --- | --- |
-| `tests/core/snapshot_freeze.h`，`test_snapshot_freeze_x86_64.c`、`test_snapshot_freeze_aarch64.c` | 同一个场景，按架构编译两次：HOST 锁模式（worker 锁作 `KernelLocks.host`），三个线程在“guest 代码”里跑，控制线程经 `kernel_lock_host`、`kernel_signal_freeze` 冻结，检查每个线程停住、寄存器经线程记录往返不变、冻结期间不动、放行后继续，再冻结一次。aarch64 版本让线程停在 `aarch64_shadow_safe_point`，并让记录经 `aarch64_shadow_thread_restore` 进出引擎状态，逐字节相同；还检查损坏的记录被拒绝 |
+| `tests/core/snapshot_freeze.h`，`test_snapshot_freeze_x86_64.c`、`test_snapshot_freeze_aarch64.c` | 同一个场景，按架构编译两次：core 的锁，三个线程在“guest 代码”里跑，在 SIGNAL 类的锁下停住（aarch64 经 `aarch64_shadow_kernel_lock`），控制线程拿 SIGNAL 类、经 `kernel_signal_freeze` 冻结，检查每个线程停住、寄存器经线程记录往返不变、冻结期间不动、放行后继续，再冻结一次。aarch64 版本让线程停在 `aarch64_shadow_safe_point`，并让记录经 `aarch64_shadow_thread_restore` 进出引擎状态，逐字节相同；还检查损坏的记录被拒绝 |
 | `tests/arch/aarch64/guest_safe_point.c`（qemu） | 真正翻译的 guest 循环被 `SIGALRM` 打断，经 `aarch64_shadow_guest_pc_exact` 改道到异步信号跳板；检查安全点处寄存器完整、在那里改的寄存器生效、循环之后照常走到 `svc` |
 | `tests/arch/aarch64/test_insn_isa.c` | CPU 模型和翻译器检查（已有） |
 
@@ -637,7 +649,7 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 | 进程内管道 | PIPE 记录用于实例共享匿名管道，进程内管道暂未接入快照 |
 | 其他线程状态 | 进程的定时器（`setitimer`、POSIX 定时器，31-timers.md）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）取新 worker 的；凭据在进程表里，随表恢复 |
 | aarch64 的共享翻译层 | 两个 aarch64 worker 的引擎核心各有一份，与 x86 的对照和共享计划见 16-shared-translation-layer.md |
-| 其他 worker | Linux x86-64 和 Windows x64 影子 worker 互相迁移；Windows ARM64 worker 能拍和恢复（见“aarch64”，未在真机验证），固定地址程序除外；macOS worker 只有安全点和停驻，没有控制通道和 `--restore`，guest 内存要先改到 `core/mm/mm.h` 的 `MmSpace` 上（`macos/fixed_native.c`、`macos/worker.c`）才能与 Windows ARM64 互相迁移；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
+| 其他 worker | Linux x86-64、Windows x64 影子 worker 和 macOS 的 x86-64 worker（只编译过）互相迁移；Windows ARM64 worker 能拍和恢复（见“aarch64”，未在真机验证），固定地址程序除外；macOS worker 只有安全点和停驻，没有控制通道和 `--restore`，guest 内存要先改到 `core/mm/mm.h` 的 `MmSpace` 上（`macos/fixed_native.c`、`macos/worker.c`）才能与 Windows ARM64 互相迁移；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
 | Windows：固定地址程序 | `ET_EXEC` 的映射在 arena 之外，恢复被拒绝；用 PIE |
 | Windows：共享映射 | 共享匿名映射恢复成页文件 section 的视图；Linux 上 `MAP_FIXED` 放进共享映射粒度里的私有映射在 Windows 上放不下，恢复失败（见"内存"） |
 | Windows：恢复后的库列表 | 恢复的镜像没有"整体映射的库"列表（`WindowsImage.mapped`）：库的页都是匿名内存。拍摄时正在 `dlopen` 中途（已整体映射、还没逐段 `MAP_FIXED`）的库，恢复后的逐段映射找不到它，`dlopen` 失败 |

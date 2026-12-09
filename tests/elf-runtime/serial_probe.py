@@ -11,20 +11,19 @@ import time
 from contextlib import ExitStack
 
 from backends import windows_run
-from suite import clean_instances, expect, run, start_instance
+from suite import expect, run
 
 
 GUEST_PORTS = ('/dev/ttyUSB0', '/dev/ttyACM0')
 
 
-def macos_command(worker, binary, host_port, temporary, supervisors):
+def macos_command(worker, binary, host_port, temporary):
+    """vmia run of `binary` from a root of its own, with `host_port` at the first guest port."""
     root = Path(temporary) / 'root'
     root.mkdir()
     shutil.copy2(binary, root / binary.name)
-    control = Path(temporary) / 'control.sock'
     guest_port = GUEST_PORTS[0]
-    start_instance(worker, root, control, supervisors, serial=[(host_port, guest_port)])
-    return [worker, 'run', '--instance', control, '/' + binary.name, guest_port]
+    return [worker, 'run', '--serial', str(host_port), guest_port, '--root', f'{root}:ro', '/' + binary.name, guest_port]
 
 
 def read_exact(fd, expected):
@@ -44,11 +43,10 @@ def read_exact(fd, expected):
 
 def check_serial_pty(worker, binary, environment, expected):
     master, slave = os.openpty()
-    supervisors = []
     try:
         with tempfile.TemporaryDirectory(prefix='serial-probe-', dir='/private/tmp' if worker else None) as directory:
             path = os.ttyname(slave)
-            command = macos_command(worker, binary, path, directory, supervisors) if worker else [binary, path]
+            command = macos_command(worker, binary, path, directory) if worker else [binary, path]
             with subprocess.Popen([*command, 'pty'], env=environment, start_new_session=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) as guest:
                 error = None
@@ -68,7 +66,6 @@ def check_serial_pty(worker, binary, environment, expected):
                     raise AssertionError(f'{error or "serial guest failed"}: exit={guest.returncode}, '
                                          f'stdout={stdout!r}, stderr={stderr!r}')
     finally:
-        clean_instances(supervisors)
         for fd in (master, slave):
             if fd >= 0:
                 os.close(fd)
@@ -77,7 +74,7 @@ def check_serial_pty(worker, binary, environment, expected):
 def check_serial_hardware(worker, binary, device, environment, expected):
     device = device.resolve(strict=True)
     if worker:
-        listing = run([worker, 'serial-list'], environment=environment, timeout=5)
+        listing = run([worker, 'device', 'list'], environment=environment, timeout=5)
         expect(listing, 0)
         prefixes = (line.split(b'\t', 2)[:2] for line in listing.stdout.splitlines())
         usb = [os.fsencode(device), b'usb'] in prefixes
@@ -87,14 +84,10 @@ def check_serial_hardware(worker, binary, device, environment, expected):
                   for entry in (parent, *parent.parents))
     if not usb:
         raise AssertionError(f'no USB serial device at {device}')
-    supervisors = []
-    try:
-        with tempfile.TemporaryDirectory(prefix='serial-probe-', dir='/private/tmp' if worker else None) as directory:
-            command = macos_command(worker, binary, device, directory, supervisors) if worker else [binary, device]
-            expect(run([*command, 'loopback'], environment=environment, timeout=15, start_new_session=True),
-                   0, expected)
-    finally:
-        clean_instances(supervisors)
+    with tempfile.TemporaryDirectory(prefix='serial-probe-', dir='/private/tmp' if worker else None) as directory:
+        command = macos_command(worker, binary, device, directory) if worker else [binary, device]
+        expect(run([*command, 'loopback'], environment=environment, timeout=15, start_new_session=True),
+               0, expected)
 
 
 def windows_pair_arguments(binary, ports):

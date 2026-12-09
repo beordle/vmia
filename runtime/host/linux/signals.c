@@ -162,12 +162,21 @@ enum { HOST_SA_RESTORER = 0x04000000 };
 
 // Where a host signal handler returns to: rt_sigreturn.
 void worker_sigreturn(void) __attribute__((visibility("hidden")));
+#if defined(__aarch64__)
+__asm__(".pushsection .text\n"
+        ".type worker_sigreturn, @function\n"
+        "worker_sigreturn:\n"
+        "    mov x8, #139\n"
+        "    svc #0\n"
+        ".popsection");
+#else
 __asm__(".pushsection .text\n"
         ".type worker_sigreturn, @function\n"
         "worker_sigreturn:\n"
         "    mov $15, %eax\n"
         "    syscall\n"
         ".popsection");
+#endif
 
 static void host_sigaction(int signal, const HostSigaction *update, HostSigaction *previous) {
     HostSigaction action;
@@ -473,7 +482,14 @@ static int watch_async(KernelProcess *process, const GuestFdResource *resource, 
 }
 
 static const HostAsync host_async = {.watch = watch_async};
-const Host linux_host_system = {.thread = &host_thread, .proc = &host_proc, .async = &host_async};
+static Host host_system = {.thread = &host_thread, .proc = &host_proc, .async = &host_async};
+
+const Host *linux_host_system(const HostMem *mem, const HostTask *task, const GuestFdEventOps *events) {
+    host_system.mem = mem;
+    host_system.task = task;
+    host_system.events = events;
+    return &host_system;
+}
 
 // The guest starts with the host's ignored signals ignored, as a program execve starts does, and
 // the host with the guest's dispositions.

@@ -19,9 +19,9 @@
 from core: core abi/guest_abi.h abi/signal_layout.h abi/isa_policy.h abi/cpu_model.h arch/window.h
 # Keep dependencies on today's shared tables and open-file interfaces explicit while their state is split.
 # The broker role (core/instance/broker_role.h) makes the proxied connections: the proxy and its dialer.
-from core/instance: core/instance core/tty/pty.h core/tty/line.h core/util/debug_options.h abi/cpu_model.h abi/darwin/sandbox.h core/abi_wire.h core/task/clock.h core/task/cred.h core/fs/dcache.h core/linux_errno.h core/guest.h core/host_sync.h core/fs/mount_space.h core/task/sys_cred.h core/task/task.h core/types.h core/event/futex.h core/event/shared_events.h core/event/shared_pipe.h core/event/kernel_lock.h core/event/park.h core/event/waiter.h core/event/wake.h core/fd/fasync.h core/fd/fd_table.h core/fd/file_lock.h core/fs/fuse/conn.h core/fs/tmpfs.h core/ipc/sysvipc.h core/net/dns_map.h core/net/loopback.h core/net/socket_state.h core/net/uevent.h core/net/unix.h core/net/unix_socket.h core/perf/perf.h core/net/dialer.h core/net/egress.h core/util/tar.h core/util/byte_stream.h
+from core/instance: core/instance core/tty/pty.h core/tty/line.h core/snapshot/session_coord.h core/util/debug_options.h abi/cpu_model.h abi/darwin/sandbox.h core/abi_wire.h core/task/clock.h core/task/cred.h core/fs/dcache.h core/linux_errno.h core/guest.h core/host_sync.h core/fs/mount_space.h core/task/sys_cred.h core/task/task.h core/types.h core/event/futex.h core/event/shared_events.h core/event/shared_pipe.h core/event/kernel_lock.h core/event/park.h core/event/waiter.h core/event/wake.h core/fd/fasync.h core/fd/fd_table.h core/fd/file_lock.h core/fs/fuse/conn.h core/fs/tmpfs.h core/ipc/sysvipc.h core/net/dns_map.h core/net/loopback.h core/net/socket_state.h core/net/uevent.h core/net/unix.h core/net/unix_socket.h core/perf/perf.h core/net/dialer.h core/net/egress.h core/util/tar.h core/util/byte_stream.h core/net/dns_cache.h
 from core/event: core/event core/instance core/sched/sched.h core/linux_errno.h core/fd/fasync.h core/task/exec_hooks.h core/fd/fd_events.h core/fd/fd_table.h core/guest.h core/host_sync.h core/mm/mm.h core/snapshot/snapshot.h core/net/socket.h core/net/unix_socket.h core/task/sys_process.h core/task/sys_signal.h core/task/task.h core/task/call_memory.h core/types.h
-from core/fd: core/fd core/event core/fs core/instance core/tty/pty.h core/perf/perf_abi.h core/abi_wire.h core/host_sync.h core/task/clock.h core/task/cred.h core/linux_errno.h core/guest.h core/net/identity.h core/scope.h core/task/sys_cred.h core/task/sys_process.h core/task/task.h core/task/call_memory.h core/types.h
+from core/fd: core/fd core/event core/fs core/instance core/audio/dsp.h core/gpu/virtgpu.h core/tty/pty.h core/perf/perf_abi.h core/abi_wire.h core/host_sync.h core/task/clock.h core/task/cred.h core/linux_errno.h core/guest.h core/net/identity.h core/scope.h core/task/sys_cred.h core/task/sys_process.h core/task/task.h core/task/call_memory.h core/types.h
 from core/mm: core/mm core/linux_errno.h core/guest.h core/instance/object.h core/task/exec_hooks.h arch/window.h
 # A program's image is a host memory object the instance's processes share (core/task/image.h).
 from core/task: core/task core/event core/fd core/fs core/instance core/tty/pty.h core/mm core/net core/sched/sched.h core/perf/perf.h core/snapshot core/abi_wire.h core/linux_errno.h core/guest.h core/host.h core/host_sync.h core/types.h core/util/sha256.h abi/guest_abi.h abi/signal_layout.h abi/darwin/bootstrap.h abi/darwin/iokit.h abi/darwin/macho.h abi/darwin/sandbox.h abi/darwin/wire.h core/host_memory.h
@@ -33,32 +33,54 @@ from core/perf: core/perf core/event core/fd/fd_events.h core/fd/fd_table.h core
 # table's.
 from core/ipc: core/ipc core/linux_errno.h core/guest.h core/types.h core/event/kernel_lock.h core/event/park.h core/event/waiter.h core/event/wake.h core/fd/fd_table.h core/fs/tmpfs.h core/instance core/mm/mm.h core/snapshot/snapshot.h core/task/clock.h core/task/sys_cred.h core/task/task.h
 from core/util: core/util third_party/zstd/lib/zstd.h
+# The GPU (refactor/41-gpu.md) is a device of the instance: its render node's files, its
+# resources host memory objects the guest maps.
+from core/gpu: core/gpu core/event/park.h core/event/waiter.h core/fd/fd_table.h core/guest.h core/host_gpu.h core/host_memory.h core/host_sync.h core/instance core/linux_errno.h core/task/task.h core/types.h
+# Audio (/dev/dsp): host playback primitives behind core/host_audio.h.
+from core/audio: core/audio core/fd/fd_table.h core/guest.h core/host_audio.h core/host_sync.h core/instance core/linux_errno.h core/types.h
 # Terminals (refactor/39-terminals.md): the line discipline is pure; the pseudo-terminals are the
 # instance's, waited for on its wake points, and their job control the process table's.
-from core/tty: core/tty core/linux_errno.h core/types.h core/guest.h core/scope.h core/host_sync.h core/event core/fd core/instance core/task core/sched/sched.h
+from core/tty: core/tty core/linux_errno.h core/types.h core/guest.h core/scope.h core/host_sync.h core/event core/fd core/instance core/snapshot/snapshot.h core/task core/sched/sched.h
 # Fetching (refactor/34-fetch.md) uses Mbed TLS, vendored unchanged.
 from core/fetch: core/fetch core/util/byte_stream.h third_party/mbedtls/include
 from abi: abi core/guest.h core/task/signal.h core/linux_errno.h core/types.h
 from arch: arch/*.h abi
-# The IR (refactor/37-ir.md) knows no guest architecture and no host; a front end knows the IR.
-from arch/ir: arch/ir
+# The IR (refactor/37-ir.md) knows no guest architecture and no host; a front end knows the IR. Its
+# interpreter and back ends access guest memory by the windows' contract (arch/window.h), as every
+# translator does.
+from arch/ir: arch/ir arch/window.h
 from arch/x86_64: arch/x86_64 arch/ir arch/*.h abi third_party/softfloat3
 # Vendored code (refactor/37-ir.md, "x87"): each library only includes itself.
 from third_party/softfloat3: third_party/softfloat3
 # Code vendored unchanged from upstream (UPSTREAM.txt in each), built as its own units.
 from third_party: third_party
 vendored third_party/zstd/lib
+# virglrenderer (UPSTREAM.txt): upstream's units and the one vmia generates from its script are
+# compiled through vmia/units/.
+vendored third_party/virglrenderer/src third_party/virglrenderer/vmia/generated
 from arch/aarch64: arch/aarch64 arch/*.h abi
-from engine: engine arch abi core/linux_errno.h core/task/task.h core/task/sys_signal.h core/event/kernel_lock.h core/guest.h core/task/clock.h core/host_sync.h core/task/exec_hooks.h core/util/sha256.h core/util/debug_options.h core/no_vector.h core/syscall_fast.h
+from engine: engine arch abi core/linux_errno.h core/task/task.h core/task/sys_signal.h core/event/kernel_lock.h core/guest.h core/task/clock.h core/host_sync.h core/host_rsp.h core/task/exec_hooks.h core/util/sha256.h core/util/debug_options.h core/no_vector.h core/syscall_fast.h
 from host/posix: host/posix core abi
-from host/linux: host/linux host/posix core abi arch engine
-from host/darwin: host/darwin host/posix core abi arch engine
-from host/wasm: host/wasm core abi
-from host/win32: host/win32 core abi arch engine
-from worker: worker host core abi arch engine
+from host/linux: host/linux host/posix host/gles core abi arch engine
+from host/darwin: host/darwin host/posix host/gles core abi arch engine
+from host/nommu: host/nommu core abi
+from host/wasm: host/wasm host/nommu core abi host/virgl host/gles third_party/virglrenderer/vmia/epoxy
+from host/esp32: host/esp32 host/nommu core abi
+from embed/esp32: embed/esp32 worker/esp32_x86_64.h host/esp32/memory.h
+# The GPU on virglrenderer (refactor/41-gpu.md), for every host whose GPU is a GLES.
+from host/virgl: host/virgl core/host_gpu.h third_party/virglrenderer/src
+# Host-independent GLES 3.0 command-stream decoder (refactor/42-gles.md).
+from host/gles: host/gles core/host_gpu.h core/linux_errno.h
+# Bare-syscall guest GLES/EGL driver (refactor/42-gles.md): only itself and the wire protocol.
+from guest/gles: guest/gles host/gles/gles_proto.h
+from host/win32: host/win32 host/gles display core abi arch engine
+# A worker assembles the display a host has from the compositor and the host's part of it.
+from worker: worker host core abi arch engine display
 # The command line fills in the instance's specification, which a host starts it from.
-from cli: cli display host/darwin/instance_control.h core/instance/run_spec.h core/instance/launch.h core/instance/control.h core/util/debug_options.h core/util/sha256.h core/util/archive.h core/util/tar.h core/util/byte_stream.h core/fetch/fetch.h
-from display: display
+from cli: cli display host/darwin/instance_control.h core/instance/run_spec.h core/instance/launch.h core/instance/control.h core/util/debug_options.h core/util/sha256.h core/host_sync.h core/util/archive.h core/util/tar.h core/util/byte_stream.h core/fetch/fetch.h
+# The compositor's runner on the instance's own sockets (display/wayland_kernel.c) is a service of
+# the instance: its sockets, files and memory objects are core's.
+from display: display core
 
 standard-only core abi arch engine third_party/softfloat3
 standard assert.h ctype.h errno.h float.h inttypes.h iso646.h limits.h locale.h math.h setjmp.h
@@ -66,4 +88,4 @@ standard signal.h stdalign.h stdarg.h stdatomic.h stdbool.h stddef.h stdint.h st
 standard stdnoreturn.h string.h threads.h time.h uchar.h wchar.h wctype.h
 standard cpuid.h immintrin.h
 
-top abi arch cli core display embed engine host legacy linux macos refactor third_party tools windows worker
+top abi arch cli core display embed engine guest host legacy linux macos refactor third_party tools windows worker

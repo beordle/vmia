@@ -148,6 +148,9 @@ typedef struct MmSource {
     int64_t host_file;    // the host's handle, or -1
     const void *contents; // the file's bytes, or NULL
     uint64_t length;      // the number of bytes at `contents`
+    // The bytes at `contents` stay there, unchanged, while the instance runs (an image's file): a host
+    // may read them when the guest does rather than copy them now (WebAssembly's, guest_paged_borrow).
+    int lasting;
     // Whether the guest's open file may write the file, for a host whose handle does not say
     // (Windows): a shared mapping may only ever be writable when it may (else -LINUX_EACCES).
     int writable;
@@ -210,6 +213,12 @@ typedef struct {
     // mach_vm_remap without copy; Windows: the same section's view in the placeholder.
     int (*share)(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
                  uint64_t from_start);
+    // Optional (NULL: mm_fork_copy copies the bytes, with `untouched` and `unwritten` below). For
+    // mm_fork_copy: [start, start + size) of `space`, a private mapping `map` has just made there,
+    // holds from now on what [start, start + size) of `from` holds, whatever either allows, as a copy
+    // (what either writes afterwards the other does not see), which the host may make as late as it
+    // likes (copy on write). 0, or a negative Linux errno.
+    int (*copy)(const MmSpace *space, uint64_t start, uint64_t size, const MmSpace *from);
     // Optional (NULL: every page counts as touched). For mm_fork_copy, which copies only what anonymous
     // memory holds: marks in map[i] (1) each page i of [start, start + size), which lies in one piece
     // on the host, that was never touched (neither present nor swapped out), and reads as zero. 0, or
@@ -218,6 +227,10 @@ typedef struct {
     // What `map` of a private file mapping takes: the offset and the address a multiple of this many
     // bytes (a page on a host that maps files page by page; 64 KiB on Windows). 0: none at all.
     uint64_t file_granule;
+    // Whether `map` reads the bytes of a source whose bytes last (MmSource.lasting) where they are,
+    // until the guest writes them, rather than copying them (WebAssembly's): a program loader then
+    // maps an image's file from them (kernel_image_fill).
+    int reads_in_place;
     // Optional, the three or none (NULL: a fork into another space, mm_fork_copy, copies a private
     // file mapping's pages as it copies anonymous memory's). The file of a private file mapping, for
     // a fork into another space to map again (MmFile):
@@ -236,6 +249,15 @@ typedef struct {
     int (*file_keep)(int64_t host_file, int64_t *handle, uint64_t identity[2]);
     void (*file_drop)(int64_t handle);
     int (*unwritten)(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map);
+    // Optional (NULL: the window is as large as it will be). For a host whose window is only as large
+    // as the process has needed so far (WebAssembly's, host/wasm/memory.h): makes it reach at least
+    // `high`, every mapping keeping its address and contents, and writes the space as it is then in
+    // `grown` (its `high`, and what the host derives from it). The window's bytes may move on the
+    // host: a pointer into them (guest_memory_data) taken before is stale. Core asks when what it
+    // places in a window whose arena reaches its top finds no room (mm_map, mremap, mm_place,
+    // mm_place_in), and before a fork copies a larger window into it (mm_fork_copy). 0, or
+    // -LINUX_ENOMEM.
+    int (*grow)(const MmSpace *space, uint64_t high, MmSpace *grown);
 } MmHost;
 
 // A file that private mappings of a memory map (GuestRegion.file): the host's own handle of it
@@ -305,6 +327,22 @@ typedef int (*MmDiscard)(const MmSpace *space, uint64_t start, uint64_t size, un
                          void *context);
 int mm_advise_discarding(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice, MmDiscard discard,
                          void *context);
+// mlock(2), mlock2(2) (`lock` 1) and munlock(2) (`lock` 0): the whole pages [start, start + length)
+// touches are marked GUEST_LOCKED, or unmarked; ENOMEM where any of them is not mapped. Linux
+// faults the pages in, which here they already are as far as anything can see (mm_mincore). The
+// stack is one region: it is marked when the range covers all of it, and left as it is when the
+// range covers part of it. The marks are core's bookkeeping alone; no host call is made (a host's
+// own lock limits do not apply, and RLIMIT_MEMLOCK is not enforced).
+int mm_lock(GuestMemory *memory, uint64_t start, uint64_t length, int lock);
+// What mlockall(2) does with `flags` (MM_LOCK_CURRENT, MM_LOCK_FUTURE, MM_LOCK_ONFAULT, which the
+// caller checked as mlockall does) and munlockall(2) with 0, as Linux's apply_mlockall_flags:
+// MM_LOCK_FUTURE marks every later mapping (GuestMemory.default_flags), and anything but it alone
+// marks (with MM_LOCK_CURRENT) or unmarks every mapping there is now.
+enum { MM_LOCK_CURRENT = 1, MM_LOCK_FUTURE = 2, MM_LOCK_ONFAULT = 4 };
+void mm_lock_all(GuestMemory *memory, uint64_t flags);
+// A fork child's memory, which the host's fork copied whole: Linux's child has no locked memory
+// and no MCL_FUTURE. mm_fork_copy's child is made so already.
+void mm_forked(GuestMemory *memory);
 // msync(2): the arguments as Linux checks them, then MmHost.sync on each shared file mapping in
 // the range.
 int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flags);
@@ -342,5 +380,9 @@ int64_t mm_place_in(const MmSpace *space, uint64_t hint, uint64_t size, MmTake t
 // the holder is the host process). The caller keeps both spaces from changing meanwhile. 0, or a
 // negative Linux errno with what was copied still in `child` (the caller discards it).
 int mm_fork_copy(const MmSpace *child, const MmSpace *parent);
+
+// Tears down all guest mappings in `space` (regions and stack) and detaches any attached lazy
+// snapshot table so execve/process teardown cannot leave stale lazy stack or region chunks.
+void mm_reset(const MmSpace *space);
 
 #endif

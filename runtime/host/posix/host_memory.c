@@ -41,6 +41,10 @@ static int temporary_file(void) {
     return fd;
 }
 
+int host_memory_capacity_committed(void) {
+    return 0;
+}
+
 int host_memory_create(uint64_t capacity, int64_t *handle) {
     (void)capacity;
     int fd = temporary_file();
@@ -76,3 +80,7 @@ void host_memory_unmap(void *view, uint64_t length) {
 void host_memory_close(int64_t handle) {
     if (handle >= 0) close((int)handle);
 }
+
+// A guest's shared mapping maps the object itself (core/host_memory.h): nothing to bring or show.
+void host_memory_fetch(int64_t handle, uint64_t offset, uint64_t length) { (void)handle, (void)offset, (void)length; }
+void host_memory_publish(int64_t handle, uint64_t offset, uint64_t length) { (void)handle, (void)offset, (void)length; }

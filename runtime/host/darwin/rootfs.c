@@ -447,11 +447,17 @@ static int seed_opaque_if_inaccessible(DirFs *lower_dir, int upper, const char *
     return ensure_upper_marker(upper, marker_path);
 }
 
+static int lower_exists(DirFs *lower, const char *path) {
+    KernelStat status;
+    int error = dir_fs_ops.stat(lower, dir_fs_root(lower), path, 1, &status);
+    return error ? rootfs_host_error(error) : 0;
+}
+
 static int prepare_darwin_upper(Rootfs *fs, int upper) {
-    const RootfsNode lower = {.fd = -1, .mount = ROOT_MOUNT};
+    DirFs *lower_dir = &fs->mounts[ROOT_MOUNT].dir;
     const char cache[] = "System/Library/dyld";
     const char cryptex[] = "/System/Cryptexes/OS/System/Library/dyld";
-    if (rootfs_exists(fs, lower, cache) == ENOENT && !rootfs_exists(fs, lower, cryptex + 1)) {
+    if (lower_exists(lower_dir, cache) == ENOENT && !lower_exists(lower_dir, cryptex + 1)) {
         if (ensure_upper_dir(upper, "System", 0755) || ensure_upper_dir(upper, "System/Library", 0755) ||
             (symlinkat(cryptex, upper, cache) && errno != EEXIST)) return -1;
     }
@@ -479,7 +485,6 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
     }
     // On an unprivileged host rootfs, /private/var/db/dslocal/nodes/Default is mode 0600 root:wheel.
     // Provide an opaque upper directory with standard system accounts so opendirectoryd can serve queries.
-    DirFs *lower_dir = &fs->mounts[ROOT_MOUNT].dir;
     if (faccessat(upper, "private/var/db/dslocal/nodes/Default/.wh..wh..opq", F_OK, 0) != 0) {
         KernelOpened dslocal;
         int dslocal_err = dir_fs_ops.open(lower_dir, dir_fs_root(lower_dir),
@@ -515,92 +520,180 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
     return 0;
 }
 
-int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory) {
-    int boot_darwin = config->boot_darwin;
-    const char *writable_root = getenv("ELFRUN_WRITABLE_ROOT"), *root_cache = getenv("ELFRUN_ROOT_CACHE");
-    const char *upper = getenv("ELFRUN_ROOT_UPPER");
-    int writable = !boot_darwin && (!upper || !*upper) &&
-                   (config->writable_root || (writable_root && !strcmp(writable_root, "1")));
-    *fs = (Rootfs){.mounts = {
-        [ROOT_MOUNT] = {.prefix = "/", .writable = writable,
-                        .immutable = !writable && root_cache && !strcmp(root_cache, "immutable")},
-        [HOME_MOUNT] = {.prefix = "/root", .writable = 1},
-        [TMP_MOUNT] = {.prefix = "/tmp", .writable = 1},
-        [VOLUME_MOUNT] = {.prefix = fs->volume, .writable = config->volume_writable},
-        [ROOT_UPPER_MOUNT] = {.prefix = "/", .writable = 1},
-    }};
-    const char *sources[ROOTFS_MOUNT_COUNT] = {
-        config->root, config->home, NULL, config->volume, upper && *upper ? upper : NULL,
-    };
-    if (config->volume) {
-        size_t length = config->volume_guest ? strlen(config->volume_guest) : 0;
-        if (length < 2 || length >= sizeof(fs->volume) || config->volume_guest[0] != '/') {
-            errno = EINVAL;
-            return -1;
-        }
-        memcpy(fs->volume, config->volume_guest, length + 1);
+static unsigned mount_flags(const RunMount *mount) {
+    if (mount->immutable) return ROOTFS_IMMUTABLE;
+    return mount->read_only ? 0 : ROOTFS_WRITABLE;
+}
+
+static int add_source(RootfsConfig *config, const char *host, const char *guest, unsigned flags, char *message,
+                      size_t capacity) {
+    if (config->count == sizeof(config->mounts) / sizeof(config->mounts[0])) {
+        snprintf(message, capacity, "a Darwin instance takes at most %zu host directories",
+                 sizeof(config->mounts) / sizeof(config->mounts[0]));
+        return EINVAL;
     }
+    if (guest[0] != '/' || strlen(guest) >= ROOTFS_PREFIX_MAX) {
+        snprintf(message, capacity, "%.200s: the guest path is not absolute, or longer than %d bytes", guest,
+                 ROOTFS_PREFIX_MAX - 1);
+        return EINVAL;
+    }
+    config->mounts[config->count++] = (__typeof__(config->mounts[0])){host, guest, flags};
+    return 0;
+}
+
+int rootfs_config_from_spec(const RunSpec *spec, RootfsConfig *config, char *message, size_t capacity) {
+    int empty = run_spec_empty_root(spec);
+    if (!empty && ((spec->root_kind != RUN_ROOT_DIRECTORY && spec->root_kind != RUN_ROOT_PACK) || !spec->root.host)) {
+        snprintf(message, capacity, "a Darwin instance's root is a host directory, rootfs pack, or empty (--root)");
+        return EINVAL;
+    }
+    *config = (RootfsConfig){0};
+    int error;
+    if (empty) {
+        error = add_source(config, "", "/", ROOTFS_EMPTY, message, capacity);
+    } else {
+        unsigned root_flags = mount_flags(&spec->root);
+        if (spec->root_kind == RUN_ROOT_PACK) {
+            root_flags |= ROOTFS_PACK;
+            if (!strncmp(spec->root.host, "http://", 7) || !strncmp(spec->root.host, "https://", 8))
+                root_flags |= ROOTFS_PACK_URL;
+        }
+        error = add_source(config, spec->root.host, "/", root_flags, message, capacity);
+    }
+    if (!error && spec->upper)
+        error = add_source(config, spec->upper, "/", ROOTFS_WRITABLE | ROOTFS_UPPER, message, capacity);
+    for (size_t i = 0; !error && i < spec->mount_count; ++i)
+        error = add_source(config, spec->mounts[i].host, spec->mounts[i].guest, mount_flags(&spec->mounts[i]),
+                           message, capacity);
+    return error;
+}
+
+static int add_mount(Rootfs *fs, const char *host, const char *guest, unsigned flags) {
+    // The user selects the directories, which may themselves be host symbolic links.
+    RootfsMount *mount = &fs->mounts[fs->count];
+    *mount = (RootfsMount){.flags = flags, .pack_fd = -1};
+    strcpy(mount->prefix, guest);
+    if (flags & ROOTFS_EMPTY) {
+        ++fs->count;
+        return 0;
+    }
+    if (flags & ROOTFS_PACK) {
+        if (flags & ROOTFS_PACK_URL) {
+            ++fs->count;
+            return 0;
+        }
+        int fd = open(host, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return errno;
+        struct stat st;
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+            int err = fd >= 0 && !fstat(fd, &st) ? EINVAL : errno;
+            close(fd);
+            return err;
+        }
+        mount->pack_fd = fd;
+        ++fs->count;
+        return 0;
+    }
+    int error = dir_fs_init(&mount->dir, host, NULL);
+    if (error) return rootfs_host_error(error);
+    ++fs->count;
+    return 0;
+}
+
+int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory) {
+    *fs = (Rootfs){0};
+    if (!config->count || config->count >= ROOTFS_MOUNT_MAX || strcmp(config->mounts[0].guest, "/") ||
+        (config->mounts[0].flags & ROOTFS_UPPER)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int boot_darwin = config->boot_darwin;
+    const char *env_upper = getenv("ELFRUN_ROOT_UPPER");
+    int has_config_upper = config->count >= 2 && (config->mounts[1].flags & ROOTFS_UPPER);
+    const char *upper_host = has_config_upper ? config->mounts[1].host : NULL;
     char guest_tmp[sizeof(fs->scratch) + sizeof("/tmp")];
     char guest_upper[sizeof(fs->scratch) + sizeof("/upper")];
-    if (!scratch_directory || !*scratch_directory) {
-        strcpy(fs->scratch, "/private/tmp/elfrun-tmp.XXXXXX");
-        if (!mkdtemp(fs->scratch)) {
-            fs->scratch[0] = 0;
-            return -1;
-        }
-        // The host directory stays private, while every guest UID can use /tmp.
-        snprintf(guest_tmp, sizeof(guest_tmp), "%s/tmp", fs->scratch);
-        if (mkdir(guest_tmp, 0700) || chmod(guest_tmp, 01777)) {
-            int error = errno;
-            rootfs_destroy(fs);
-            errno = error;
-            return -1;
-        }
-        scratch_directory = guest_tmp;
-        if (boot_darwin && (!upper || !*upper)) {
+    const char *auto_upper = NULL;
+    if (boot_darwin && !has_config_upper) {
+        if (env_upper && *env_upper) {
+            auto_upper = env_upper;
+        } else {
+            strcpy(fs->scratch, "/private/tmp/elfrun-tmp.XXXXXX");
+            if (!mkdtemp(fs->scratch)) {
+                fs->scratch[0] = 0;
+                return -1;
+            }
+            if (!scratch_directory || !*scratch_directory) {
+                snprintf(guest_tmp, sizeof(guest_tmp), "%s/tmp", fs->scratch);
+                if (mkdir(guest_tmp, 0700) || chmod(guest_tmp, 01777)) goto failed;
+                scratch_directory = guest_tmp;
+            }
             snprintf(guest_upper, sizeof(guest_upper), "%s/upper", fs->scratch);
             if (mkdir(guest_upper, 0755)) goto failed;
-            sources[ROOT_UPPER_MOUNT] = guest_upper;
+            auto_upper = guest_upper;
+        }
+        upper_host = auto_upper;
+    }
+    // Mount an explicit scratch /tmp only when the caller asks for one on a host-directory root.
+    // Otherwise core/fs/mount_plan.c matches Linux and Windows: pack/empty roots get builtin tmpfs
+    // at /tmp, and host-directory roots use their own /tmp.
+    int tmp = scratch_directory && *scratch_directory && !(config->mounts[0].flags & (ROOTFS_PACK | ROOTFS_EMPTY));
+    for (unsigned i = 0; i < config->count; ++i) tmp &= strcmp(config->mounts[i].guest, "/tmp") != 0;
+    int error = 0;
+    for (unsigned i = 0; !error && i < config->count; ++i) {
+        unsigned flags = config->mounts[i].flags;
+        // An upper layer goes over the mount before it, at its place.
+        if ((flags & ROOTFS_UPPER) && strcmp(config->mounts[i].guest, fs->mounts[fs->count - 1].prefix)) error = EINVAL;
+        if (!error) error = add_mount(fs, config->mounts[i].host, config->mounts[i].guest, flags);
+        if (!error && i == 0 && auto_upper) {
+            if (fs->count >= ROOTFS_MOUNT_MAX) error = EINVAL;
+            else error = add_mount(fs, auto_upper, "/", ROOTFS_WRITABLE | ROOTFS_UPPER);
+        }
+        // /tmp after the root and its upper layer.
+        int root_done = i + 1 == config->count || !(config->mounts[i + 1].flags & ROOTFS_UPPER);
+        if (!error && i <= 1 && tmp && root_done) {
+            if (fs->count >= ROOTFS_MOUNT_MAX) error = EINVAL;
+            else error = add_mount(fs, scratch_directory, "/tmp", ROOTFS_WRITABLE | ROOTFS_SCRATCH);
+            tmp = 0;
         }
     }
-    sources[TMP_MOUNT] = scratch_directory;
-    for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
-        if (!sources[mount]) continue;
-        // The user selects the directories, which may themselves be host symbolic links.
-        int error = dir_fs_init(&fs->mounts[mount].dir, sources[mount], NULL);
-        if (error) {
-            rootfs_destroy(fs);
-            errno = rootfs_host_error(error);
-            return -1;
-        }
-        fs->mounts[mount].present = 1;
+    if (error) {
+        rootfs_destroy(fs);
+        errno = error;
+        return -1;
     }
-    if (boot_darwin) {
-        int fd = open(sources[ROOT_UPPER_MOUNT], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (boot_darwin && upper_host) {
+        int fd = open(upper_host, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0) goto failed;
-        int error = prepare_darwin_upper(fs, fd) ? errno : 0;
+        int prep_error = prepare_darwin_upper(fs, fd) ? errno : 0;
         close(fd);
-        if (error) { errno = error; goto failed; }
+        if (prep_error) { errno = prep_error; goto failed; }
         int verified = prepare_darwin_boot_code(fs);
         if (getenv("ELFRUN_TRACE")) fprintf(stderr, "elfrun Darwin storage service code verification=%d\n", verified);
     }
     return 0;
 failed: {
-    int error = errno;
+    int err = errno;
     rootfs_destroy(fs);
-    errno = error;
+    errno = err;
     return -1;
 }
 }
 
 int rootfs_boot_darwin(Rootfs *fs, const char *root) {
-    RootfsConfig config = {.root = root, .boot_darwin = 1, .external_darwin_root = 1};
+    RootfsConfig config = {
+        .mounts = {{.host = root, .guest = "/", .flags = 0}},
+        .count = 1,
+        .boot_darwin = 1,
+        .external_darwin_root = 1,
+    };
     return rootfs_init(fs, &config, NULL);
 }
 
 unsigned rootfs_darwin_sandbox_schema(const Rootfs *fs) {
+    if (!fs->count) return 0;
     const RootfsMount *root = &fs->mounts[ROOT_MOUNT];
-    if (!root->present || root->writable) return 0;
+    if (root->flags & (ROOTFS_WRITABLE | ROOTFS_PACK | ROOTFS_EMPTY)) return 0;
     KernelOpened opened;
     if (dir_fs_ops.open((void *)&root->dir, dir_fs_root(&root->dir),
                         "System/Library/CoreServices/SystemVersion.plist", KOPEN_NOFOLLOW | KOPEN_NONBLOCK, 0,
@@ -620,8 +713,17 @@ unsigned rootfs_darwin_sandbox_schema(const Rootfs *fs) {
 }
 
 void rootfs_destroy(Rootfs *fs) {
-    for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount)
-        if (fs->mounts[mount].present) dir_fs_destroy(&fs->mounts[mount].dir);
+    for (unsigned mount = 0; mount < fs->count; ++mount) {
+        if (fs->mounts[mount].flags & ROOTFS_EMPTY) {
+            continue;
+        } else if (fs->mounts[mount].flags & ROOTFS_PACK) {
+            if (fs->mounts[mount].pack_fd >= 0) close(fs->mounts[mount].pack_fd);
+            fs->mounts[mount].pack_fd = -1;
+        } else {
+            dir_fs_destroy(&fs->mounts[mount].dir);
+        }
+    }
+    fs->count = 0;
     if (fs->scratch[0]) removefile(fs->scratch, NULL, REMOVEFILE_RECURSIVE);
     fs->scratch[0] = 0;
 }
@@ -633,7 +735,7 @@ static KernelFsNode fs_node(const Rootfs *fs, RootfsNode node) {
 }
 
 static int write_dir_attribute(const Rootfs *fs, RootfsNode node, const RootfsRequest *request) {
-    if (node.mount != ROOT_UPPER_MOUNT) return -LINUX_EOPNOTSUPP;
+    if (!(fs->mounts[node.mount].flags & ROOTFS_UPPER)) return -LINUX_EOPNOTSUPP;
     if (node.fd < 0 || *request->paths[0] || request->flags > UINT32_MAX) return -LINUX_EINVAL;
     struct stat status;
     if (fstat(node.fd, &status)) return failure();
@@ -655,7 +757,7 @@ static int write_dir_attribute(const Rootfs *fs, RootfsNode node, const RootfsRe
 
 static int dir_flags_at(const Rootfs *fs, RootfsNode node, const char *path, int nofollow, uint32_t *flags) {
     *flags = 0;
-    if (node.mount != ROOT_UPPER_MOUNT) return 0;
+    if (!(fs->mounts[node.mount].flags & ROOTFS_UPPER)) return 0;
     KernelFsNode at = fs_node(fs, node);
     if (!*path) return read_dir_flags((int)at.handle, flags);
     KernelOpened opened;
@@ -676,7 +778,8 @@ static int allow_remove_dir(const Rootfs *fs, RootfsNode node, const char *path)
 }
 
 int rootfs_check_node(const Rootfs *fs, RootfsNode node) {
-    if (node.mount < 0 || node.mount >= ROOTFS_MOUNT_COUNT || !fs->mounts[node.mount].present) return -LINUX_EINVAL;
+    if (node.mount < 0 || (unsigned)node.mount >= fs->count) return -LINUX_EINVAL;
+    if (fs->mounts[node.mount].flags & (ROOTFS_PACK | ROOTFS_EMPTY)) return -LINUX_EINVAL;
     if (node.fd < 0) return 0;
     // The descriptor's path is below the mount's directory: describe says ENOENT otherwise.
     char inside[ROOTFS_PATH_MAX];
@@ -698,7 +801,7 @@ static int whole_reply(int result, const KernelFsLink *link, RootfsReply *reply)
 static int open_entry(const Rootfs *fs, const RootfsRequest *request, RootfsReply *reply, int *file) {
     uint64_t kflags = request->flags;
     RootfsNode node = request->nodes[0];
-    if (!fs->mounts[node.mount].writable &&
+    if (!(fs->mounts[node.mount].flags & ROOTFS_WRITABLE) &&
         ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & (KOPEN_CREAT | KOPEN_TRUNC))))
         return -LINUX_EROFS;
     if (request->paths[0] && !strcmp(request->paths[0], "launchd.plist")) {
@@ -810,7 +913,7 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     case ROOTFS_OPEN_WHOLE: return open_entry(fs, request, reply, file);
     case ROOTFS_MEASURE_PLATFORM_CODE: case ROOTFS_VERIFY_PLATFORM_TEXT: {
         if (node.fd < 0) return -LINUX_EBADF;
-        if (node.mount != ROOT_MOUNT || fs->mounts[ROOT_MOUNT].writable || !sealed_code_source(node.fd))
+        if (node.mount != ROOT_MOUNT || (fs->mounts[ROOT_MOUNT].flags & ROOTFS_WRITABLE) || !sealed_code_source(node.fd))
             return -LINUX_EACCES;
         int verified = request->query == ROOTFS_MEASURE_PLATFORM_CODE
             ? verify_open_code(fs, node.fd, &APPLE_PLATFORM_POLICY, MAXIMUM_BOOT_CODE, reply->code_digest)
@@ -869,6 +972,7 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         return whole_reply(result, &link, reply);
     }
     case ROOTFS_LOOKUP: {
+        // One name of the directory, which cannot leave the mount.
         if (!*path || strchr(path, '/') || !strcmp(path, ".") || !strcmp(path, "..")) return -LINUX_EINVAL;
         if (!strcmp(path, "launchd.plist")) {
             const char *override = getenv("ELFRUN_LAUNCHD_PLIST");
@@ -883,17 +987,19 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
                 return err;
             }
         }
-        KernelFsNode child = {0};
+        KernelFsNode child = {.handle = (uintptr_t)(intptr_t)-1};
         int error = dir_fs_ops.lookup(dir, at, path, &reply->stat, nonzero ? &child : NULL);
         if (!error && S_ISDIR(reply->stat.mode)) {
-            if (nonzero) {
-                int fd = (int)child.handle;
-                if (node.mount == ROOT_UPPER_MOUNT) error = read_dir_flags(fd, &reply->stat.file_flags);
+            if (nonzero && (intptr_t)child.handle >= 0) {
+                int fd = (int)(intptr_t)child.handle;
+                if (fs->mounts[node.mount].flags & ROOTFS_UPPER) error = read_dir_flags(fd, &reply->stat.file_flags);
                 if (error) close(fd);
                 else *file = fd;
             } else {
                 error = dir_flags_at(fs, node, path, 1, &reply->stat.file_flags);
             }
+        } else if (!error && (intptr_t)child.handle >= 0) {
+            *file = (int)(intptr_t)child.handle;
         }
         return error;
     }
@@ -922,7 +1028,7 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     default: break;
     }
     // The rest change the mount.
-    if (!fs->mounts[node.mount].writable) return -LINUX_EROFS;
+    if (!(fs->mounts[node.mount].flags & ROOTFS_WRITABLE)) return -LINUX_EROFS;
     switch (request->query) {
     case ROOTFS_MKDIR: return dir_fs_ops.mkdir(dir, at, path, request->mode, NULL);
     case ROOTFS_MKNOD: return dir_fs_ops.mknod(dir, at, path, request->mode, 0, NULL);
@@ -992,31 +1098,3 @@ int rootfs_answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     return error;
 }
 
-int rootfs_socket_key(const Rootfs *fs, RootfsNode node, const char *path, char key[ROOTFS_PATH_MAX]) {
-    const char *slash = strrchr(path, '/');
-    const char *name = slash ? slash + 1 : path;
-    if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) return EINVAL;
-    char parent[ROOTFS_PATH_MAX];
-    size_t length = slash ? (size_t)(slash - path) : 0;
-    memcpy(parent, path, length);
-    parent[length] = 0;
-    KernelOpened opened;
-    const RootfsMount *mount = &fs->mounts[node.mount];
-    int error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), parent, KOPEN_RDONLY | KOPEN_DIRECTORY, 0,
-                                NULL, &opened);
-    if (error) return rootfs_host_error(error);
-    char inside[ROOTFS_PATH_MAX];
-    error = dir_fs_ops.describe_file((void *)&mount->dir, &opened.resource, inside, sizeof(inside));
-    guest_resource_close(opened.resource);
-    if (error) return rootfs_host_error(error);
-    const char *head = strcmp(mount->prefix, "/") ? mount->prefix : "";
-    const char *middle = strcmp(inside, "/") ? inside : "";
-    int size = snprintf(key, ROOTFS_PATH_MAX, "%s%s/%s", head, middle, name);
-    return size < 0 || size >= ROOTFS_PATH_MAX ? ENAMETOOLONG : 0;
-}
-
-int rootfs_exists(const Rootfs *fs, RootfsNode node, const char *path) {
-    KernelStat status;
-    int error = dir_fs_ops.stat(mount_fs(fs, node), fs_node(fs, node), path, 1, &status);
-    return error ? rootfs_host_error(error) : 0;
-}

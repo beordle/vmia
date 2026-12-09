@@ -85,12 +85,17 @@ typedef struct {
     void (*win_begin_resize)(void *ctx, uint32_t win_id, uint32_t edges);
     void (*win_minimize)(void *ctx, uint32_t win_id);
     void (*win_set_maximized)(void *ctx, uint32_t win_id, int maximized);
+    // Optional: the window has the whole screen (its content is the screen's size), or no longer.
+    void (*win_set_fullscreen)(void *ctx, uint32_t win_id, int fullscreen);
     void (*win_set_ime_cursor_rect)(void *ctx, uint32_t win_id, int32_t x, int32_t y, int32_t w, int32_t h);
     // Pixels are little-endian ARGB8888 (memory order B, G, R, A) or XRGB8888 (B, G, R, X).
     // `scale` is the Wayland buffer_scale (1 or 2 for Retina HiDPI).
     void (*win_present_argb)(void *ctx, uint32_t win_id, const void *pixels,
                              int32_t width, int32_t height, int32_t stride,
                              int32_t scale, int has_alpha);
+    // Optional: zero-copy presentation of a virtio-gpu resource (from zwp_linux_dmabuf_v1).
+    void (*win_present_gpu)(void *ctx, uint32_t win_id, uint32_t gpu_resource,
+                            int32_t width, int32_t height, int32_t scale, int has_alpha);
     int32_t (*get_scale)(void *ctx);
     void (*get_screen_size)(void *ctx, int32_t *width, int32_t *height);
     // Bidirectional host clipboard (UTF-8). clipboard_get_text returns heap buffer caller frees.

@@ -3,6 +3,11 @@
 #include "host_abilities.h"
 
 #include <TargetConditionals.h>
+#include <errno.h>
+#if TARGET_OS_OSX
+#include <libproc.h>
+#include <mach/mach_time.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
@@ -14,6 +19,7 @@ static int stated;
 static void (*end_hook)(void *context, int status);
 static void *end_context;
 static void (*cleanup_hook)(void);
+static _Atomic int host_ended;
 
 bool darwin_host_probe_code(void) {
     // 0 not probed, 1 yes, 2 no.
@@ -46,6 +52,7 @@ const DarwinHostAbilities *darwin_host_abilities(void) {
 void darwin_host_set_end(void (*end)(void *context, int status), void *context) {
     end_hook = end;
     end_context = context;
+    atomic_store(&host_ended, 0);
 }
 
 void darwin_host_set_cleanup(void (*cleanup)(void)) { cleanup_hook = cleanup; }
@@ -57,10 +64,10 @@ _Noreturn void darwin_host_end(int status) {
         fn();
     }
     if (darwin_host_abilities()->owns_process || !end_hook) _exit(status);
-    // Once: a second end (another thread's fatal stop as the first ends) only waits.
-    static _Atomic int ended;
-    if (!atomic_exchange(&ended, 1)) end_hook(end_context, status);
-    for (;;) pause();
+    // Once per instance: notify the embedder and terminate this thread cleanly so the embedder
+    // can join it and tear down the instance.
+    if (!atomic_exchange(&host_ended, 1)) end_hook(end_context, status);
+    pthread_exit(NULL);
 }
 
 void darwin_jit_write_protect(int executable) {
@@ -68,5 +75,27 @@ void darwin_jit_write_protect(int executable) {
     pthread_jit_write_protect_np(executable);
 #else
     (void)executable;
+#endif
+}
+
+int darwin_host_child_cpu_times(pid_t child, int include_children, uint64_t *user_ns, uint64_t *system_ns) {
+#if TARGET_OS_OSX
+    struct rusage_info_v1 sample;
+    if (proc_pid_rusage(child, RUSAGE_INFO_V1, (rusage_info_t *)&sample)) return errno;
+    mach_timebase_info_data_t scale;
+    if (mach_timebase_info(&scale) != KERN_SUCCESS || !scale.denom) return EIO;
+    // libproc reports CPU time in Mach absolute-time units, including for zombies.
+    __uint128_t user = sample.ri_user_time;
+    __uint128_t system = sample.ri_system_time;
+    if (include_children) {
+        user += sample.ri_child_user_time;
+        system += sample.ri_child_system_time;
+    }
+    *user_ns = (uint64_t)(user * scale.numer / scale.denom);
+    *system_ns = (uint64_t)(system * scale.numer / scale.denom);
+    return 0;
+#else
+    (void)child, (void)include_children, (void)user_ns, (void)system_ns;
+    return ENOSYS;
 #endif
 }

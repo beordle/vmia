@@ -3,16 +3,15 @@
 //
 //   ARCH_ABI                  the architecture's GuestAbi
 //   arch_thread_init(i)       sets up thread i's registers (its own, told apart by i)
-//   arch_stop(task, i)        where thread i reaches the kernel, as that architecture's workers do,
-//                             with the host's lock held: a safe point or a system call's end
+//   arch_stop(task, i)        where thread i reaches the kernel, as that architecture's workers do:
+//                             a safe point or a system call's end, under the SIGNAL class's locks
 //   arch_check(record, size, i)  whether a parked thread's THREAD record (GuestAbi.context_encode)
 //                             holds thread i's registers
 //
-// The scenario is a worker that locks for itself (KERNEL_LOCKS_HOST, with its lock as
-// KernelLocks.host), as both aarch64 workers are: guest threads run "guest code" (a loop) until
-// the host interrupts them (HostThread.interrupt, which only flags here, as a kick would steer),
-// then stop where they reach the kernel. A control thread freezes the process as
-// kernel_snapshot_take does (its lock through kernel_lock_host, kernel_signal_freeze), finds every
+// The scenario is a worker on core's locks, as every worker is: guest threads run "guest code" (a
+// loop) until the host interrupts them (HostThread.interrupt, which only flags here, as a kick
+// would steer), then stop where they reach the kernel. A control thread freezes the process as
+// kernel_snapshot_take does (the SIGNAL class's locks, kernel_signal_freeze), finds every
 // thread parked with its registers in task->regs, writes each one's THREAD record
 // (GuestAbi.context_encode) and reads it back, lets them go on (kernel_signal_thaw), and freezes
 // them a second time. Both architectures run it through the same core path.
@@ -32,25 +31,20 @@
 
 enum { THREADS = 3 };
 
-static pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t events_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t events = PTHREAD_COND_INITIALIZER;
 static KernelProcess process;
 static KernelTask tasks[THREADS], control;
 static atomic_int kicked[THREADS], progress[THREADS], done;
 
-static void host_unlock(void *context) { (void)context; pthread_mutex_unlock(&host_lock); }
-static void host_relock(void *context) { (void)context; pthread_mutex_lock(&host_lock); }
-static const KernelBlockHooks host_hooks = {.unlock_before_sleep = host_unlock, .lock_after_sleep = host_relock};
-
-// HostThread.wait_signal: lets go of the host's lock, as a worker's wait does.
+// HostThread.wait_signal: lets go of the caller's locks while it waits, as a worker's wait does.
 static int wait_signal(KernelProcess *p, uint32_t seen, int64_t *timeout_ns) {
     (void)timeout_ns;
-    host_unlock(NULL);
+    kernel_block_begin_current();
     pthread_mutex_lock(&events_lock);
     while (atomic_load(&p->signal_events) == seen) pthread_cond_wait(&events, &events_lock);
     pthread_mutex_unlock(&events_lock);
-    host_relock(NULL);
+    kernel_block_end_current();
     return 0;
 }
 
@@ -71,11 +65,11 @@ static const Host host = {.thread = &host_thread, .proc = &host_proc};
 static void *run(void *argument) {
     int i = (int)(intptr_t)argument;
     arch_thread_init(i);
+    kernel_current = &tasks[i];
     while (!atomic_load(&done)) {
         while (!atomic_exchange(&kicked[i], 0) && !atomic_load(&done)) atomic_fetch_add(&progress[i], 1);
-        pthread_mutex_lock(&host_lock);
         arch_stop(&tasks[i], i);
-        pthread_mutex_unlock(&host_lock);
+        CHECK_EQ(tasks[i].locks_held, 0u);
     }
     return NULL;
 }
@@ -87,11 +81,11 @@ static void sleep_ms(int ms) {
 
 // Freezes the process, checks every thread's parked registers through its THREAD record, thaws it.
 static void freeze_and_check(void) {
-    kernel_lock_acquire(&control, KSYS_LOCK_SIGNAL); // nothing in this mode
-    kernel_lock_host(&control);
-    CHECK_EQ(control.locks_held, KERNEL_HELD_HOST);
+    kernel_lock_acquire(&control, KSYS_LOCK_SIGNAL);
+    const unsigned held = control.locks_held;
+    CHECK_EQ(held, KERNEL_HELD_MM_READ | KERNEL_HELD_SIGNALS);
     kernel_signal_freeze(&control);
-    CHECK_EQ(control.locks_held, KERNEL_HELD_HOST); // held again once every thread parked
+    CHECK_EQ(control.locks_held, held); // held again once every thread parked
     int before[THREADS];
     for (int i = 0; i < THREADS; ++i) {
         KernelTask *task = &tasks[i];
@@ -105,9 +99,7 @@ static void freeze_and_check(void) {
         before[i] = atomic_load(&progress[i]);
     }
     // Frozen: no thread runs.
-    host_unlock(NULL);
     sleep_ms(20);
-    host_relock(NULL);
     for (int i = 0; i < THREADS; ++i) CHECK_EQ(atomic_load(&progress[i]), before[i]);
     kernel_signal_thaw(&process);
     kernel_lock_release(&control);
@@ -122,16 +114,16 @@ static void freeze_and_check(void) {
 
 static int run_scenario(void) {
     process = (KernelProcess){.machine = ARCH_ABI.machine, .abi = &ARCH_ABI, .host = &host};
-    process.locks.host = &host_hooks; // KERNEL_LOCKS_HOST, the worker's lock
+    kernel_locks_init(&process.locks);
     control = (KernelTask){.process = &process};
     kernel_current = &control;
     pthread_t threads[THREADS];
-    pthread_mutex_lock(&host_lock); // as clone links a thread, under the worker's lock
+    kernel_lock_acquire(&control, KSYS_LOCK_ALL); // as clone links a thread
     for (int i = 0; i < THREADS; ++i) {
         tasks[i] = (KernelTask){.process = &process, .tid = 100 + i};
         kernel_task_link(&tasks[i]);
     }
-    pthread_mutex_unlock(&host_lock);
+    kernel_lock_release(&control);
     for (int i = 0; i < THREADS; ++i) pthread_create(&threads[i], NULL, run, (void *)(intptr_t)i);
     sleep_ms(10);
     freeze_and_check();

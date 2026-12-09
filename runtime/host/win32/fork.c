@@ -2,6 +2,7 @@
 #include "memory.h"
 #include "window_memory.h"
 #include "host/win32/errno_map.h"
+#include "../../core/mm/mm.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -503,7 +504,7 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
                     free(copy);
                     return -1;
                 }
-                memcpy(guest_memory_data(memory, region.start.value + record[0]), runs + at, (size_t)record[1]);
+                guest_memory_write(memory, region.start.value + record[0], runs + at, (size_t)record[1]);
                 at += (size_t)record[1];
                 if (windows_commit(memory, region.start.value + record[0], record[1], protection(region.permissions))) {
                     free(copy);
@@ -545,5 +546,6 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
     }
     memcpy(memory->regions, copy + 1, (count - 1) * sizeof(GuestRegion));
     free(copy);
+    mm_forked(memory); // the parent's regions, which a fork child has unlocked
     return 0;
 }

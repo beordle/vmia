@@ -25,6 +25,7 @@
 //
 // Pure: no host calls.
 
+#include "dns_cache.h"
 #include "dns_map.h"
 #include "dns_wire.h"
 #include "egress.h"
@@ -105,12 +106,17 @@ typedef struct {
     KernelDnsParams params;
 } KernelDnsRule;
 
+enum { KERNEL_DNS_PROXY_STREAM = 1, KERNEL_DNS_PROXY_DATAGRAM = 2 }; // KernelDnsRules.needs_proxy: over TCP, UDP
+
 struct KernelDnsRules {
     KernelDnsRule *rules;
     size_t count, capacity;
     KernelDnsPool pools[2]; // fake-ip's IPv4 and IPv6 pools: what the instance's table is set to
-    uint8_t needs_proxy;    // a rule sends queries through the egress handler's proxy
+    uint8_t needs_proxy;    // a rule sends queries through the egress handler's proxy: KERNEL_DNS_PROXY_*
     uint8_t needs_map;      // a rule uses the instance's table (fake-ip)
+    // The most entries of the instance's answer cache this handler keeps (core/net/dns_cache.h):
+    // KERNEL_DNS_CACHE_ENTRIES unless a "cache:" statement says otherwise; 0: no cache.
+    uint32_t cache_entries;
 };
 
 // Reads rules from `text`. Statements are separated by newlines or ';', and '#' starts a comment
@@ -133,7 +139,11 @@ struct KernelDnsRules {
 //     alias:NAME                 NAME's answer, behind a CNAME
 //
 // SERVER is IPV4[:PORT] or [IPV6][:PORT] (port 53 by default), then /udp (the default: UDP
-// ASSOCIATE through a proxy) or /tcp (a TCP connection, through a proxy by CONNECT). Returns NULL
+// ASSOCIATE through a proxy) or /tcp (a TCP connection, through a proxy by CONNECT).
+//
+// One statement is a setting rather than a rule: "cache:N" keeps at most N (0..1024) replies of
+// name servers in the instance's answer cache, "cache:off" none (core/net/dns_cache.h); without
+// it, 1024. It takes no pattern or type. Returns NULL
 // with *rules filled (free it with kernel_dns_rules_free), or what is wrong with *line, the
 // statement's line (1 on).
 const char *kernel_dns_rules_parse(const char *text, KernelDnsRules *rules, unsigned *line);

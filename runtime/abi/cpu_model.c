@@ -548,9 +548,18 @@ void guest_host_cpu_probe(GuestHostCpu *out) {
 // The host's CPU of this process: the one adopted, or `probed` once a first caller read it.
 static const GuestHostCpu *_Atomic host_cpu;
 static GuestHostCpu probed;
+static GuestHostCpu adopted;
 
 void guest_host_cpu_adopt(const GuestHostCpu *cpu) {
-    if (cpu->format == GUEST_HOST_CPU_FORMAT) atomic_store_explicit(&host_cpu, cpu, memory_order_release);
+    if (!cpu || cpu->format != GUEST_HOST_CPU_FORMAT) return;
+    // A worker running under Rosetta (x86-64) must not adopt an arm64 supervisor's CPU record.
+#if HOST_X86_64
+    if (cpu->model_known && cpu->model.machine != GUEST_X86_64) return;
+#elif HOST_AARCH64
+    if (cpu->model_known && cpu->model.machine != GUEST_AARCH64) return;
+#endif
+    adopted = *cpu;
+    atomic_store_explicit(&host_cpu, &adopted, memory_order_release);
 }
 
 const GuestHostCpu *guest_host_cpu(void) {

@@ -11,6 +11,8 @@
 #include "core/fd/file_lock.h"
 #include "core/instance/lease.h"
 #include "core/instance/instance.h"
+#include "core/audio/dsp.h"
+#include "core/gpu/virtgpu.h"
 #include "core/net/identity.h"
 #include "core/event/pipe.h"
 #include "core/event/shared_pipe.h"
@@ -47,13 +49,13 @@ static int is_directory(const KernelStat *status) { return (status->mode & MODE_
 
 static int put(const GuestMemory *memory, uint64_t address, const void *data, size_t size) {
     if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
-    memcpy(guest_memory_data(memory, address), data, size);
+    guest_memory_write(memory, address, data, size);
     return 0;
 }
 
 static int get(const GuestMemory *memory, uint64_t address, void *data, size_t size) {
     if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_READ) != size) return -LINUX_EFAULT;
-    memcpy(data, guest_memory_data(memory, address), size);
+    guest_memory_read(memory, address, data, size);
     return 0;
 }
 
@@ -243,7 +245,7 @@ int kernel_files_pipe(Instance *instance, GuestFdTable *files, const GuestMemory
     const KernelCredentials *cred = caller();
     int error = kernel_shared_pipe_create(instance, files, flags, cred->fsuid, cred->fsgid, fds);
     if (error) return error;
-    memcpy(guest_memory_data(memory, output), fds, sizeof(fds));
+    guest_memory_write(memory, output, fds, sizeof(fds));
     return 0;
 }
 
@@ -796,22 +798,27 @@ static int resolve_change(KernelFiles *files, const GuestMemory *memory, uint64_
     return error;
 }
 
+int kernel_files_mkdir(const KernelPath *path, uint32_t mode) {
+    const KernelMount *mount = path->mount;
+    KernelStat dir;
+    int have_dir;
+    int error = check_create(path, &dir, &have_dir);
+    if (!error) error = sandbox_check_create(path, MODE_DIRECTORY);
+    mode = MODE_DIRECTORY | sandbox_creation_mode(mode & 07777);
+    KernelNewOwner owner;
+    new_owner(&dir, have_dir, &mode, &owner);
+    if (!error)
+        error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, path->node, path->rest, mode & 07777, &owner)
+                                  : -LINUX_EPERM;
+    if (!error) kernel_path_changed(path);
+    return error;
+}
+
 static int64_t sys_mkdirat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     KernelPath path;
     int error = resolve_change(files, memory, args[0], args[1], KERNEL_PATH_ENTRY, &path);
     if (error) return error == -LINUX_EBUSY ? -LINUX_EEXIST : error;
-    const KernelMount *mount = path.mount;
-    KernelStat dir;
-    int have_dir;
-    error = check_create(&path, &dir, &have_dir);
-    if (!error) error = sandbox_check_create(&path, MODE_DIRECTORY);
-    uint32_t mode = MODE_DIRECTORY | sandbox_creation_mode((uint32_t)args[2] & 07777 & ~kernel_files_umask(files));
-    KernelNewOwner owner;
-    new_owner(&dir, have_dir, &mode, &owner);
-    if (!error)
-        error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, path.node, path.rest, mode & 07777, &owner)
-                                  : -LINUX_EPERM;
-    if (!error) kernel_path_changed(&path);
+    error = kernel_files_mkdir(&path, (uint32_t)args[2] & 07777 & ~kernel_files_umask(files));
     kernel_path_release(&path);
     return error;
 }
@@ -1362,10 +1369,10 @@ int64_t kernel_files_set_times(KernelFiles *files, const GuestMemory *memory, in
     }
     int touch = times[0].nsec == KERNEL_UTIME_NOW && times[1].nsec == KERNEL_UTIME_NOW;
     int nothing = times[0].nsec == KERNEL_UTIME_OMIT && times[1].nsec == KERNEL_UTIME_OMIT;
-    struct timespec now;
-    timespec_get(&now, TIME_UTC);
+    int64_t now_ns = kernel_clock_realtime_ns();
+    KernelTimespec now = {now_ns / INT64_C(1000000000), now_ns % INT64_C(1000000000)};
     for (unsigned i = 0; i < 2; ++i)
-        if (times[i].nsec == KERNEL_UTIME_NOW) times[i] = (KernelTimespec){now.tv_sec, now.tv_nsec};
+        if (times[i].nsec == KERNEL_UTIME_NOW) times[i] = now;
 
     char name[KERNEL_PATH_MAX] = "";
     if (address) {
@@ -1553,7 +1560,7 @@ static int64_t sys_getdents(KernelFiles *files, const GuestMemory *memory, const
     // Asked again: the address space may have changed while the lock was waited for.
     if (result > 0 && guest_memory_prefix(memory, (GuestAddress){args[1]}, (size_t)result, GUEST_WRITE) != (size_t)result)
         result = -LINUX_EFAULT;
-    if (result > 0) memcpy(guest_memory_data(memory, args[1]), buffer, (size_t)result);
+    if (result > 0) guest_memory_write(memory, args[1], buffer, (size_t)result);
     if (buffer && buffer != small) free(buffer);
     return result;
 }
@@ -1620,7 +1627,7 @@ static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, 
         for (size_t at = 0; at < length && !stopped;) {
             size_t chunk = length - at < GUEST_STREAM_CHUNK ? length - at : GUEST_STREAM_CHUNK;
             if (writing) {
-                memcpy(buffer, guest_memory_data(memory, vectors[index].base.value + at), chunk);
+                guest_memory_read(memory, vectors[index].base.value + at, buffer, chunk);
                 result = resource.ops->pwrite(resource.metadata, buffer, chunk, offset + (int64_t)done);
             } else {
                 result = resource.ops->pread(resource.metadata, buffer, chunk, offset + (int64_t)done);
@@ -2085,6 +2092,13 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         if (error) return error;
     }
     if (kernel_camera_file(resource)) return kernel_camera_ioctl(resource, memory, request, args[2]);
+    if (kernel_audio_file(resource)) return kernel_audio_ioctl(resource, memory, request, args[2]);
+    if (kernel_gpu_file(resource)) {
+        int was_open = kernel_park_open(kernel_current);
+        int64_t gpu_result = kernel_gpu_ioctl(resource, memory, files->table, request, args[2]);
+        kernel_park_close(kernel_current, was_open);
+        return gpu_result;
+    }
     // TIOCGPTPEER makes a descriptor: the core's pseudo-terminals answer it with the caller's table.
     if (request == KERNEL_TIOCGPTPEER && kernel_pty_file(resource)) return kernel_pty_open_peer(resource, args[2], files->table);
     // The interface ioctls, which any socket answers, from the guest's network identity.
@@ -2161,14 +2175,14 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
 
 enum { XATTR_NAME_MAX = 255, XATTR_SIZE_MAX = 65536, XATTR_CREATE = 1, XATTR_REPLACE = 2 };
 
-// The file an xattr call names (args[0] and args[5], GUEST_XATTR_*). A descriptor is named by the
+// The file an xattr call names (args[0] and args[5], KFILE_XATTR_*). A descriptor is named by the
 // path its mount describes it by (KernelFsOps.describe_file): one no mount describes has none.
 static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], int resolve_target,
                       KernelPath *path, int *nofollow) {
     char name[KERNEL_PATH_MAX];
     int error;
-    *nofollow = args[5] == GUEST_XATTR_LINK;
-    if (args[5] == GUEST_XATTR_FD) {
+    *nofollow = args[5] == KFILE_XATTR_LINK;
+    if (args[5] == KFILE_XATTR_FD) {
         const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
         if (!resource) return -LINUX_EBADF;
         if (kernel_files_describe_file(files, resource, name, sizeof(name))) return -LINUX_EOPNOTSUPP;
@@ -2217,29 +2231,29 @@ static int xattr_name(const GuestMemory *memory, uint64_t address, char *out) {
     return error;
 }
 
-static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOperation op, const uint64_t args[6]) {
+static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6]) {
     char name[XATTR_NAME_MAX + 1] = "";
-    int error = op == GUEST_LISTXATTR ? 0 : xattr_name(memory, args[1], name);
+    int error = op == KFILE_LISTXATTR ? 0 : xattr_name(memory, args[1], name);
     if (error) return error;
     // Where the value or list goes or comes from, and its size.
-    uint64_t address = op == GUEST_LISTXATTR ? args[1] : args[2];
-    size_t size = (size_t)(op == GUEST_LISTXATTR ? args[2] : args[3]);
-    if (op == GUEST_SETXATTR && size > XATTR_SIZE_MAX) return -LINUX_E2BIG;
-    if (op == GUEST_SETXATTR && (args[4] & ~(uint64_t)(XATTR_CREATE | XATTR_REPLACE))) return -LINUX_EINVAL;
-    if (op != GUEST_SETXATTR && size > XATTR_SIZE_MAX) size = XATTR_SIZE_MAX;
-    unsigned char *buffer = op == GUEST_REMOVEXATTR ? NULL : malloc(size ? size : 1);
-    if (op != GUEST_REMOVEXATTR && !buffer) return -LINUX_ENOMEM;
-    if (op == GUEST_SETXATTR && size && get(memory, address, buffer, size)) {
+    uint64_t address = op == KFILE_LISTXATTR ? args[1] : args[2];
+    size_t size = (size_t)(op == KFILE_LISTXATTR ? args[2] : args[3]);
+    if (op == KFILE_SETXATTR && size > XATTR_SIZE_MAX) return -LINUX_E2BIG;
+    if (op == KFILE_SETXATTR && (args[4] & ~(uint64_t)(XATTR_CREATE | XATTR_REPLACE))) return -LINUX_EINVAL;
+    if (op != KFILE_SETXATTR && size > XATTR_SIZE_MAX) size = XATTR_SIZE_MAX;
+    unsigned char *buffer = op == KFILE_REMOVEXATTR ? NULL : malloc(size ? size : 1);
+    if (op != KFILE_REMOVEXATTR && !buffer) return -LINUX_ENOMEM;
+    if (op == KFILE_SETXATTR && size && get(memory, address, buffer, size)) {
         free(buffer);
         return -LINUX_EFAULT;
     }
     // The attribute that records a host file's owner is the kernel's, not the guest's (core/fd/owner.h).
     if (!strcmp(name, KERNEL_OWNER_XATTR)) {
         free(buffer);
-        return op == GUEST_GETXATTR ? -LINUX_ENODATA : -LINUX_EPERM;
+        return op == KFILE_GETXATTR ? -LINUX_ENODATA : -LINUX_EPERM;
     }
     int64_t result;
-    if (op == GUEST_GETXATTR && args[5] == GUEST_XATTR_FD) {
+    if (op == KFILE_GETXATTR && args[5] == KFILE_XATTR_FD) {
         const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
         if (!file) {
             result = -LINUX_EBADF;
@@ -2252,16 +2266,16 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOpe
         result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_READ_XATTR, file, NULL, name);
         if (result) goto finish;
     }
-    const int writing = op == GUEST_SETXATTR || op == GUEST_REMOVEXATTR;
+    const int writing = op == KFILE_SETXATTR || op == KFILE_REMOVEXATTR;
     const int restricted = writing && sandbox_named_path_access(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, NULL, 0, name);
-    const int restricted_list = op == GUEST_LISTXATTR && sandbox_path_access(KERNEL_DARWIN_SANDBOX_READ_XATTR, NULL, 0);
+    const int restricted_list = op == KFILE_LISTXATTR && sandbox_path_access(KERNEL_DARWIN_SANDBOX_READ_XATTR, NULL, 0);
     // These attributes may change an ACL on the filesystem backing the guest path.
     const int acl = writing && (!strcmp(name, "com.apple.system.Security") ||
         !strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default"));
     const int restricted_acl = acl && sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_ACL, NULL, 0);
     KernelPath path;
     int nofollow;
-    error = xattr_file(files, memory, args, op == GUEST_GETXATTR || restricted || restricted_acl || restricted_list,
+    error = xattr_file(files, memory, args, op == KFILE_GETXATTR || restricted || restricted_acl || restricted_list,
                        &path, &nofollow);
     if (error) {
         free(buffer);
@@ -2279,14 +2293,14 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOpe
     void *fs = path.mount->fs;
     result = -LINUX_EOPNOTSUPP;
     switch (op) {
-    case GUEST_SETXATTR:
+    case KFILE_SETXATTR:
         if (read_only(&path)) result = -LINUX_EROFS;
         else if (ops->setxattr) result = ops->setxattr(fs, path.node, path.rest, nofollow, name, buffer, size, (int)args[4]);
         break;
-    case GUEST_GETXATTR:
+    case KFILE_GETXATTR:
         result = get_path_xattr(files, &path, name, buffer, size);
         break;
-    case GUEST_LISTXATTR:
+    case KFILE_LISTXATTR:
         if (ops->listxattr) result = ops->listxattr(fs, path.node, path.rest, nofollow, (char *)buffer, size);
         break;
     default:
@@ -2296,7 +2310,7 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOpe
     }
     kernel_path_release(&path);
 finish:
-    if (result > 0 && size && (op == GUEST_GETXATTR || op == GUEST_LISTXATTR)) {
+    if (result > 0 && size && (op == KFILE_GETXATTR || op == KFILE_LISTXATTR)) {
         if ((size_t)result > size) result = -LINUX_ERANGE;
         else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;
     }
@@ -2353,7 +2367,13 @@ static void copy_unread(const CopyEnd *from, size_t back) {
 // Copies up to `length` bytes, in the host where it can, else chunk by chunk: what was copied, or
 // the error of the first chunk. Stops at the end of the source, at a short write (a nonblocking
 // pipe or socket that is full), and between chunks for a signal to deliver.
-static int64_t copy_between(const KernelFiles *files, const CopyEnd *from, const CopyEnd *to, size_t length) {
+//
+// A write that waits for room (a pipe, a terminal) parks where the call may (core/event/park.h), as
+// a blocking write does (transfer_at_position): what was read and not written goes back to the
+// source, what earlier runs of the call (`already`) and this one copied is recorded, and the call
+// returns KERNEL_PARK, to go on from there when it runs again (copy_parking).
+static int64_t copy_between(const KernelFiles *files, const CopyEnd *from, const CopyEnd *to, size_t length,
+                            int64_t already) {
     const KernelFileOps *ops = from->resource->ops;
     if (ops == to->resource->ops && ops->copy_range) {
         int64_t copied = ops->copy_range(from->resource->metadata, from->offset, to->resource->metadata, to->offset,
@@ -2384,12 +2404,52 @@ static int64_t copy_between(const KernelFiles *files, const CopyEnd *from, const
         done += put_count;
         if (put_count < (size_t)got) {
             copy_unread(from, (size_t)got - put_count);
+            if (error == KERNEL_PARK) {
+                if (already + (int64_t)done) kernel_park_progress(kernel_current, already + (int64_t)done);
+                kernel_call_free(buffer);
+                return KERNEL_PARK;
+            }
             break;
         }
         if ((size_t)got < want) break;
     }
     kernel_call_free(buffer);
     return done ? (int64_t)done : error;
+}
+
+static void release_file(void *file) { guest_file_release(file); }
+
+// Whether a blocking write to the file that parks goes on from the call's progress when it runs
+// again: a pipe's (FIFO's) and a terminal's, which Linux writes whole. A file that parks with
+// progress of its own (an AF_UNIX stream send, core/net/unix_socket.c) keeps it, and its writer
+// does not park on top of it.
+static int resumes_with_call(const GuestFdResource *resource) {
+    KernelStat status;
+    return !stat_resource(resource, &status) &&
+           ((status.mode & MODE_TYPE) == MODE_FIFO || kernel_pty_file(resource));
+}
+
+// copy_between for a call that may park while it waits for room in `to` (sendfile into a pipe or a
+// terminal): what the call copied in all its runs, or KERNEL_PARK with the file it waits on kept
+// until the call is over, whatever a close beside it does. An offset of the guest's (`offset_at`,
+// 0: none) has moved by what was copied when the call parks: the run again reads it from there.
+static int64_t copy_parking(const KernelFiles *files, const GuestMemory *memory, const CopyEnd *from,
+                            const CopyEnd *to, size_t length, uint64_t offset_at) {
+    KernelTask *task = resumes_with_call(to->resource) ? kernel_current : NULL; // else it waits in place
+    int64_t already = task ? kernel_park_redo(task) : -1;
+    if (already < 0) already = 0;
+    if ((uint64_t)already >= length) return already;
+    int was_open = task ? kernel_park_open(task) : 0;
+    int64_t result = copy_between(files, from, to, length - (size_t)already, already);
+    if (task) kernel_park_close(task, was_open);
+    if (result == KERNEL_PARK) {
+        int error = kernel_park_keep(task, guest_file_retain(to->file), release_file, NULL);
+        if (!error && offset_at && put(memory, offset_at, from->offset, sizeof(*from->offset))) error = -LINUX_EFAULT;
+        // Not parked after all: what was copied is the answer, as a wait a signal ends.
+        return error ? (already ? already : error) : KERNEL_PARK;
+    }
+    if (!already) return result;
+    return result > 0 ? already + result : already; // an error after progress: the progress
 }
 
 // Holds the positions a copy moves: of each end that has no offset and whose file Linux moves one
@@ -2455,9 +2515,9 @@ static int64_t sys_sendfile(KernelFiles *files, const GuestMemory *memory, const
     if (!result && count) {
         CopyEnd from = {in_file, in, args[2] ? &offset : NULL}, to = {out_file, out, NULL};
         copy_positions(&from, &to, 1);
-        result = copy_between(files, &from, &to, count);
+        result = copy_parking(files, memory, &from, &to, count, args[2]);
         copy_positions(&from, &to, 0);
-        if (args[2] && put(memory, args[2], &offset, sizeof(offset))) result = -LINUX_EFAULT;
+        if (result != KERNEL_PARK && args[2] && put(memory, args[2], &offset, sizeof(offset))) result = -LINUX_EFAULT;
     }
     guest_file_release(out_file);
     guest_file_release(in_file);
@@ -2513,7 +2573,8 @@ static int64_t sys_copy_file_range(KernelFiles *files, const GuestMemory *memory
             if (start < 0 || end < 0) result = start < 0 ? start : end;
             else if (start < end + (int64_t)length && end < start + (int64_t)length) result = -LINUX_EINVAL;
         }
-        if (!result) result = copy_between(files, &from, &to, length);
+        // Between regular files: nothing waits for room.
+        if (!result) result = copy_between(files, &from, &to, length, 0);
         copy_positions(&from, &to, 0);
         if (result > 0 && ((args[1] && put(memory, args[1], &in_offset, sizeof(in_offset))) ||
                            (args[3] && put(memory, args[3], &out_offset, sizeof(out_offset)))))
@@ -2542,27 +2603,10 @@ static int64_t sys_fadvise(KernelFiles *files, const uint64_t args[6]) {
 
 // ---- Entry points -----------------------------------------------------------------------------------
 
-int kernel_files_handles(GuestOperation op) {
-    switch (op) {
-    case GUEST_OPENAT: case GUEST_FSTAT: case GUEST_STATAT: case GUEST_STATX: case GUEST_STATFS:
-    case GUEST_FSTATFS: case GUEST_PREAD: case GUEST_PWRITE: case GUEST_FCHMOD: case GUEST_LSEEK:
-    case GUEST_FCNTL: case GUEST_IOCTL: case GUEST_GETDENTS: case GUEST_ACCESSAT: case GUEST_GETCWD:
-    case GUEST_CHDIR: case GUEST_FCHDIR: case GUEST_UNLINKAT: case GUEST_MKDIRAT: case GUEST_MKNODAT:
-    case GUEST_UMASK: case GUEST_RENAMEAT: case GUEST_LINKAT: case GUEST_SYMLINKAT: case GUEST_READLINKAT:
-    case GUEST_FCHMODAT: case GUEST_FCHOWN: case GUEST_FCHOWNAT: case GUEST_UTIMENSAT: case GUEST_FSYNC: case GUEST_FTRUNCATE: case GUEST_FALLOCATE:
-    case GUEST_FLOCK: case GUEST_TRUNCATE: case GUEST_MOUNT: case GUEST_UMOUNT: case GUEST_SETXATTR:
-    case GUEST_GETXATTR: case GUEST_LISTXATTR: case GUEST_REMOVEXATTR:
-    case GUEST_SENDFILE: case GUEST_COPY_FILE_RANGE: case GUEST_FADVISE:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, GuestOperation op,
+int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, KernelFileCall op,
                                const uint64_t args[6]) {
     switch (op) {
-    case GUEST_OPENAT: {
+    case KFILE_OPENAT: {
         // An open has made nothing when it waits: for the other end of a FIFO, which parks
         // (core/event/park.h).
         int was_open = kernel_park_open(kernel_current);
@@ -2570,49 +2614,49 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Gu
         kernel_park_close(kernel_current, was_open);
         return result;
     }
-    case GUEST_FSTAT: return sys_fstat(files, memory, args);
-    case GUEST_STATAT: return sys_statat(files, memory, args);
-    case GUEST_STATX: return sys_statx(files, memory, args);
-    case GUEST_STATFS: return sys_statfs(files, memory, args);
-    case GUEST_FSTATFS: return sys_fstatfs(files, memory, args);
-    case GUEST_PREAD: return sys_pread_pwrite(files, memory, args, 0);
-    case GUEST_PWRITE: return sys_pread_pwrite(files, memory, args, 1);
-    case GUEST_SENDFILE: return sys_sendfile(files, memory, args);
-    case GUEST_COPY_FILE_RANGE: return sys_copy_file_range(files, memory, args);
-    case GUEST_FADVISE: return sys_fadvise(files, args);
-    case GUEST_FCHMOD: return sys_fchmod(files, args);
-    case GUEST_LSEEK: return sys_lseek(files, args);
-    case GUEST_FCNTL: return sys_fcntl(files, memory, args);
-    case GUEST_IOCTL: return sys_ioctl(files, memory, args);
-    case GUEST_GETDENTS: return sys_getdents(files, memory, args);
-    case GUEST_ACCESSAT: return sys_accessat(files, memory, args);
-    case GUEST_GETCWD: return sys_getcwd(files, memory, args);
-    case GUEST_CHDIR: return sys_chdir(files, memory, args);
-    case GUEST_FCHDIR: return kernel_files_fchdir(files, (int)args[0]);
-    case GUEST_UNLINKAT: return kernel_files_unlinkat(files, memory, args, 0);
-    case GUEST_MKDIRAT: return sys_mkdirat(files, memory, args);
-    case GUEST_MKNODAT: return sys_mknodat(files, memory, args);
-    case GUEST_UMASK: {
+    case KFILE_FSTAT: return sys_fstat(files, memory, args);
+    case KFILE_STATAT: return sys_statat(files, memory, args);
+    case KFILE_STATX: return sys_statx(files, memory, args);
+    case KFILE_STATFS: return sys_statfs(files, memory, args);
+    case KFILE_FSTATFS: return sys_fstatfs(files, memory, args);
+    case KFILE_PREAD: return sys_pread_pwrite(files, memory, args, 0);
+    case KFILE_PWRITE: return sys_pread_pwrite(files, memory, args, 1);
+    case KFILE_SENDFILE: return sys_sendfile(files, memory, args);
+    case KFILE_COPY_FILE_RANGE: return sys_copy_file_range(files, memory, args);
+    case KFILE_FADVISE: return sys_fadvise(files, args);
+    case KFILE_FCHMOD: return sys_fchmod(files, args);
+    case KFILE_LSEEK: return sys_lseek(files, args);
+    case KFILE_FCNTL: return sys_fcntl(files, memory, args);
+    case KFILE_IOCTL: return sys_ioctl(files, memory, args);
+    case KFILE_GETDENTS: return sys_getdents(files, memory, args);
+    case KFILE_ACCESSAT: return sys_accessat(files, memory, args);
+    case KFILE_GETCWD: return sys_getcwd(files, memory, args);
+    case KFILE_CHDIR: return sys_chdir(files, memory, args);
+    case KFILE_FCHDIR: return kernel_files_fchdir(files, (int)args[0]);
+    case KFILE_UNLINKAT: return kernel_files_unlinkat(files, memory, args, 0);
+    case KFILE_MKDIRAT: return sys_mkdirat(files, memory, args);
+    case KFILE_MKNODAT: return sys_mknodat(files, memory, args);
+    case KFILE_UMASK: {
         uint32_t previous = files->fs->umask;
         files->fs->umask = (uint32_t)args[0] & 0777;
         return previous;
     }
-    case GUEST_RENAMEAT: return sys_renameat(files, memory, args);
-    case GUEST_LINKAT: return sys_linkat(files, memory, args);
-    case GUEST_SYMLINKAT: return sys_symlinkat(files, memory, args);
-    case GUEST_READLINKAT: return sys_readlinkat(files, memory, args);
-    case GUEST_FCHMODAT: return sys_fchmodat(files, memory, args);
-    case GUEST_FCHOWN: return sys_fchown(files, args);
-    case GUEST_FCHOWNAT: return sys_fchownat(files, memory, args);
-    case GUEST_UTIMENSAT: return sys_utimensat(files, memory, args);
-    case GUEST_FSYNC: return sys_fsync(files, args);
-    case GUEST_FTRUNCATE: return sys_ftruncate(files, args);
-    case GUEST_FALLOCATE: return sys_fallocate(files, args);
-    case GUEST_FLOCK: return sys_flock(files, args);
-    case GUEST_TRUNCATE: return sys_truncate(files, memory, args);
-    case GUEST_MOUNT: return kernel_sys_mount(files, memory, args);
-    case GUEST_UMOUNT: return kernel_sys_umount(files, memory, args);
-    case GUEST_SETXATTR: case GUEST_GETXATTR: case GUEST_LISTXATTR: case GUEST_REMOVEXATTR:
+    case KFILE_RENAMEAT: return sys_renameat(files, memory, args);
+    case KFILE_LINKAT: return sys_linkat(files, memory, args);
+    case KFILE_SYMLINKAT: return sys_symlinkat(files, memory, args);
+    case KFILE_READLINKAT: return sys_readlinkat(files, memory, args);
+    case KFILE_FCHMODAT: return sys_fchmodat(files, memory, args);
+    case KFILE_FCHOWN: return sys_fchown(files, args);
+    case KFILE_FCHOWNAT: return sys_fchownat(files, memory, args);
+    case KFILE_UTIMENSAT: return sys_utimensat(files, memory, args);
+    case KFILE_FSYNC: return sys_fsync(files, args);
+    case KFILE_FTRUNCATE: return sys_ftruncate(files, args);
+    case KFILE_FALLOCATE: return sys_fallocate(files, args);
+    case KFILE_FLOCK: return sys_flock(files, args);
+    case KFILE_TRUNCATE: return sys_truncate(files, memory, args);
+    case KFILE_MOUNT: return kernel_sys_mount(files, memory, args);
+    case KFILE_UMOUNT: return kernel_sys_umount(files, memory, args);
+    case KFILE_SETXATTR: case KFILE_GETXATTR: case KFILE_LISTXATTR: case KFILE_REMOVEXATTR:
         return sys_xattr(files, memory, op, args);
     default: return -LINUX_ENOSYS;
     }
@@ -2655,15 +2699,13 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
     // does one to a terminal of the instance's, which Linux's n_tty_write also writes whole. A
     // file that parks with progress of its own (an AF_UNIX stream send) goes on by itself.
     int64_t resumed = writing ? kernel_park_redo(kernel_current) : -1;
-    KernelStat resumed_status;
-    if (resumed > 0 && (stat_resource(&resource, &resumed_status) ||
-                        ((resumed_status.mode & MODE_TYPE) != MODE_FIFO && !kernel_pty_file(&resource))))
-        resumed = -1;
+    if (resumed > 0 && !resumes_with_call(&resource)) resumed = -1;
     int64_t done = resumed > 0 ? resumed
         : writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
                   : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
-    // The staging limit is not a short I/O result for regular files or blocking pipe writes.
-    // A blocking pipe write can also fill the available space partway through a staging chunk.
+    // The staging limit is not a short I/O result for regular files, for files that move all they
+    // are asked for (KernelFileOps.whole_transfers) or for blocking pipe writes. A blocking pipe
+    // write can also fill the available space partway through a staging chunk.
     size_t limit = guest_stream_limit(resource), wanted = 0;
     for (size_t index = 0; index < count; ++index) wanted += (size_t)vectors[index].length;
     KernelStat status;
@@ -2673,14 +2715,15 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
     unsigned type = status.mode & MODE_TYPE;
     int blocking_pipe = writing && (type == MODE_FIFO || kernel_pty_file(&resource)) &&
                         !(guest_resource_open_flags(&resource) & KOPEN_NONBLOCK);
-    if (!blocking_pipe && (done != (int64_t)limit || type != MODE_REGULAR))
+    int whole = resource.ops && resource.ops->whole_transfers;
+    if (!blocking_pipe && (done != (int64_t)limit || (type != MODE_REGULAR && !whole)))
         return done;
     GuestIOVec *rest = malloc(count * sizeof(*rest));
     if (!rest) return done;
     memcpy(rest, vectors, count * sizeof(*rest));
     size_t first = 0, moved = (size_t)done;
     for (int64_t pass = done; pass > 0 && moved < wanted && (blocking_pipe || pass == (int64_t)limit);) {
-        if (blocking_pipe && kernel_current && kernel_signal_deliverable(kernel_current)) break;
+        if ((blocking_pipe || whole) && kernel_current && kernel_signal_deliverable(kernel_current)) break;
         // Skip what the last pass moved.
         for (size_t skip = (size_t)pass; skip && first < count; ++first) {
             if (rest[first].length > skip) {

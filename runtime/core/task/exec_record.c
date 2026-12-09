@@ -10,6 +10,7 @@
 #include "core/net/unix_socket.h"
 #include "core/net/socket.h"
 #include "core/fd/sys_file.h"
+#include "core/task/ptrace.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/pidfd.h"
@@ -644,5 +645,6 @@ int kernel_exec_record_adopt(const void *data, size_t size, KernelTask *task, Ke
     if (!error)
         files->table->posix_lock_pid = task->process->pid;
     if (!error && program) kernel_task_name_after(task, exec); // the program the record's execve ran
+    if (!error) kernel_ptrace_program_started(task);
     return error ? error : process && program ? 0 : -LINUX_EINVAL;
 }

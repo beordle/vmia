@@ -6,6 +6,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/fd/files.h"
 #include "core/instance/instance.h"
+#include "core/mm/mm.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 
@@ -129,6 +130,29 @@ static pid_t fork_host(KernelFiles *files) {
 // one sent to it as soon as the parent has its pid: the host's signals stay blocked until the
 // child's queues are cleared (kernel_signal_on_fork), so such a signal reaches the child's after
 // that. `files` are the open files the child inherits, which hear of the fork, or NULL.
+static void start_reaper_locked(LinuxProcessHost *process_host) {
+    reaper.forked_since = 1;
+    pthread_cond_signal(&reaper.forked);
+    if (!reaper.running) { // with every signal blocked, as the thread starts
+        pthread_t thread;
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        reaper.running = !pthread_create(&thread, &attributes, reaper_main, process_host);
+        pthread_attr_destroy(&attributes);
+    }
+}
+
+void linux_reaper_watch(LinuxProcessHost *process_host) {
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
+    pthread_mutex_lock(&reaper.lock);
+    start_reaper_locked(process_host);
+    pthread_mutex_unlock(&reaper.lock);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+}
+
 pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, KernelTask *task, int32_t pid,
                          uint64_t flags) {
     sigset_t all, previous;
@@ -142,19 +166,11 @@ pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, Ker
         pthread_mutex_init(&reaper.lock, NULL);
         pthread_cond_init(&reaper.forked, NULL);
         reaper.running = reaper.forked_since = 0;
+        mm_forked(task->process->memory);
         kernel_signal_on_fork(task, flags);
     } else if (host > 0) {
         kernel_ptable_set_host(process_host->instance->processes, pid, host, 0);
-        reaper.forked_since = 1;
-        pthread_cond_signal(&reaper.forked);
-        if (!reaper.running) { // with every signal blocked, as the thread starts
-            pthread_t thread;
-            pthread_attr_t attributes;
-            pthread_attr_init(&attributes);
-            pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-            reaper.running = !pthread_create(&thread, &attributes, reaper_main, process_host);
-            pthread_attr_destroy(&attributes);
-        }
+        start_reaper_locked(process_host);
     }
     if (host) pthread_mutex_unlock(&reaper.lock);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);

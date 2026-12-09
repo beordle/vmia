@@ -68,7 +68,7 @@ static int parse_deadline(const GuestMemory *memory, uint64_t timeout_addr, int 
     int64_t raw[2];
     if (guest_memory_prefix(memory, (GuestAddress){timeout_addr}, sizeof(raw), GUEST_READ) != sizeof(raw))
         return -LINUX_EFAULT;
-    memcpy(raw, guest_memory_data(memory, timeout_addr), sizeof(raw));
+    guest_memory_read(memory, timeout_addr, raw, sizeof(raw));
     if (raw[0] < 0 || raw[1] < 0 || raw[1] >= FUTEX_NSEC_PER_SEC)
         return -LINUX_EINVAL;
     deadline->sec  = raw[0];
@@ -420,9 +420,7 @@ static int private_wait_again(KernelTask *task, KernelFutexTable *table, KernelF
 // Sleeps on the word at `address` (`word` in this process) while it holds `expected`, as thread
 // `tid` with bitset `mask`: FUTEX_WAIT. 0, -EAGAIN when the word holds something else, -ETIMEDOUT,
 // or -EINTR when `interruptible` (sleep_waiter).
-// Where the call may park, an interruptible wait parks instead of sleeping: the outer lock of
-// `hooks` is then the host's (KERNEL_LOCKS_HOST), which the park's wait lets go of itself
-// (kernel_block_call_begin).
+// Where the call may park, an interruptible wait parks instead of sleeping.
 static int private_wait(KernelFutexTable *table, const uint32_t *word, uint64_t address, uint32_t expected,
                         uint32_t mask, uint32_t tid, const KernelTimespec *deadline, int realtime,
                         const KernelFutexHooks *hooks, int interruptible) {

@@ -13,6 +13,10 @@
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 #include "core/task/sys_signal.h"
+#include "core/event/shared_pipe.h"
+#include "core/fs/tmpfs.h"
+#include "core/instance/instance.h"
+#include "core/snapshot/session_coord.h"
 #include "core/task/task.h"
 #include "core/util/debug_options.h"
 #include "ipc.h"
@@ -28,6 +32,7 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/xattr.h>
@@ -72,7 +77,12 @@ typedef struct {
     // made in, when this process made it.
     int unnamed;
     char *origin;
+    // A serial port the instance gave the guest (host_serial_file): the guest's port, 0 for others.
+    unsigned serial;
 } HostFile;
+
+// The instance's serial ports, by which a file another process hands over is told one (handoff_get).
+static const HostSerialConfig *serial_ports;
 
 static int64_t result_of(int64_t value) { return value < 0 ? -(int64_t)linux_errno_from_posix(errno) : value; }
 
@@ -354,7 +364,20 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
         return result;
 #endif
     }
-    if (whence > SEEK_END) return -LINUX_EINVAL; // SEEK_DATA and SEEK_HOLE
+    // SEEK_DATA and SEEK_HOLE are the host's, which knows the file's holes; their numbers are
+    // Linux's (3, 4) on Linux, the other way round on Darwin.
+    if (whence == KERNEL_SEEK_DATA || whence == KERNEL_SEEK_HOLE) {
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+        whence = whence == KERNEL_SEEK_DATA ? SEEK_DATA : SEEK_HOLE;
+#else
+        struct stat status;
+        if (fstat(file->fd, &status)) return result_of(-1);
+        int64_t found = kernel_seek_data_hole((int64_t)status.st_size, offset, whence);
+        return found < 0 ? found : result_of(lseek(file->fd, (off_t)found, SEEK_SET));
+#endif
+    } else if (whence > SEEK_END) {
+        return -LINUX_EINVAL;
+    }
     int64_t result = result_of(lseek(file->fd, (off_t)offset, whence));
 #ifdef __linux__
     // Where a listing that starts later starts: the host's position, which is its cookie.
@@ -397,6 +420,13 @@ static int64_t file_ioctl(void *object, uint32_t request, void *argument) {
 // Linux encodes it (new_encode_dev), a pseudo-terminal master's its replica's, /dev/pts/N.
 static uint32_t file_terminal(void *object, int *master) {
     HostFile *file = object;
+    if (file->serial) {
+        // The guest's device number for it, as /dev lists it: the host's may be another.
+        KernelStat status;
+        kernel_serial_stat(file->serial, &status);
+        *master = 0;
+        return (uint32_t)status.rdev;
+    }
 #ifdef __linux__
     if (!__atomic_load_n(&file->terminal_known, __ATOMIC_ACQUIRE)) {
         enum { PTMX_MAJOR = 5, PTMX_MINOR = 2, PTS_MAJOR = 136 };
@@ -799,6 +829,11 @@ static int file_stat(void *object, KernelStat *out) {
     int fd = file->fd;
     struct stat host;
     if (fstat(fd, &host)) return (int)result_of(-1);
+    if (file->serial) {
+        // A serial port is the guest's device of its name (core/fd/serial.h), as /dev says.
+        kernel_serial_stat(file->serial, out);
+        return 0;
+    }
     host_stat_to_kernel(&host, out);
     if (file->unnamed && out->nlink && host_unnamed_staged(fd)) --out->nlink; // the staging name
     if (file->has_pipe_owner) {
@@ -1488,7 +1523,75 @@ const void *host_file_owner(const GuestFdResource *resource) {
 }
 
 int host_file_fd(const GuestFdResource *resource) {
-    return resource->ops == &host_file_ops ? ((const HostFile *)resource->metadata)->fd : -1;
+    return resource && resource->ops == &host_file_ops ? ((const HostFile *)resource->metadata)->fd : -1;
+}
+
+uint64_t posix_snapshot_description_key(const GuestFdResource *file) {
+    if (!file || !file->ops) return 0;
+    KernelObjectId id = {0};
+    if (kernel_tmpfs_share_file(file, NULL, 0, &id) > 0)
+        return ((uint64_t)id.generation << 32) | id.index;
+    if (kernel_shared_fifo_file_id(file, &id))
+        return ((uint64_t)id.generation << 32) | id.index;
+    uint64_t ident = 0;
+    if (file->ops->share && file->ops->share(file->metadata, 0, &id, &ident) > 0 && id.index)
+        return ((uint64_t)id.generation << 32) | id.index;
+    if (file->ops == &host_file_ops) {
+        const HostFile *hf = file->metadata;
+        if (hf->fd <= 2 && !hf->origin) return 0;
+        return (UINT64_C(0x4846) << 48) | ((uint64_t)(uintptr_t)hf & UINT64_C(0x0000ffffffffffff));
+    }
+    return 0;
+}
+
+int posix_snapshot_share_file(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file) {
+    Instance *inst = restore && restore->process ? restore->process->instance : NULL;
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    if (!coord || !id || id > SNAPSHOT_SESSION_OBJECT_LIMIT) return 0;
+    KernelSnapshotSharedEntry *e = &coord->shared_files[id];
+    if (!*file) {
+        if (e->kind == SNAPSHOT_SHARED_HANDLE && inst->fetch_handle && inst->open_handle) {
+            int64_t fd64 = -1;
+            if (inst->fetch_handle(inst, e->handle_id, 0, &fd64) == 0 && fd64 >= 0) {
+                GuestFdResource res;
+                if (inst->open_handle(inst, fd64, e->flags, &res) == 0) {
+                    *file = guest_file_create(restore->files->table, res);
+                    return *file ? 1 : -LINUX_ENOMEM;
+                }
+                close((int)fd64);
+            }
+        }
+        return 0;
+    }
+    if (e->kind == SNAPSHOT_SHARED_NONE && inst->hold_handle) {
+        const GuestFdResource *res = guest_file_resource(*file);
+        int fd = host_file_fd(res);
+        if (fd >= 0) {
+            const HostFile *hf = res->metadata;
+            if (hf->fd > 2 || hf->origin) {
+                int64_t hid = -1;
+                if (inst->hold_handle(inst, fd, &hid) == 0) {
+                    int64_t fl = res->ops->get_flags ? res->ops->get_flags(res->metadata) : KOPEN_RDWR;
+                    e->handle_id = hid;
+                    e->flags = fl < 0 ? KOPEN_RDWR : (uint32_t)fl;
+                    e->kind = SNAPSHOT_SHARED_HANDLE;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+void posix_snapshot_release_shared_files(Instance *inst) {
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    if (!coord || !inst->release_handle) return;
+    for (unsigned i = 1; i <= SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
+        if (coord->shared_files[i].kind == SNAPSHOT_SHARED_HANDLE) {
+            (void)inst->release_handle(inst, coord->shared_files[i].handle_id);
+            coord->shared_files[i].kind = SNAPSHOT_SHARED_NONE;
+            coord->shared_files[i].handle_id = -1;
+        }
+    }
 }
 
 void host_file_note_unnamed(GuestFdResource *resource, const char *origin) {
@@ -1561,6 +1664,7 @@ static int handoff_get(KernelFiles *files, struct Instance *instance, int64_t ha
     if (error) return error;
     host_file_note_unnamed(out, NULL);
     HostFile *file = out->metadata;
+    if (!owner) file->serial = host_serial_identify(serial_ports, file->fd);
     file->has_pipe_owner = has_pipe_owner;
     file->pipe_uid = pipe_uid;
     file->pipe_gid = pipe_gid;
@@ -1572,6 +1676,14 @@ static int handoff_get(KernelFiles *files, struct Instance *instance, int64_t ha
     }
     return 0;
 }
+
+int host_serial_file(int fd, unsigned port, const KernelBlockHooks *block, GuestFdResource *out) {
+    int error = host_file_open(fd, NULL, block, out);
+    if (!error) ((HostFile *)out->metadata)->serial = port;
+    return error;
+}
+
+void host_file_set_serials(const HostSerialConfig *config) { serial_ports = config; }
 
 const KernelHandoffFiles host_file_handoff = {.put = handoff_put, .get = handoff_get, .handle_limit = IPC_FD_LIMIT - 1};
 

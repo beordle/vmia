@@ -5,8 +5,11 @@
 #
 #   sh runtime/embed/web/cloudflare/deploy.sh WEB_DIR [DOMAIN]
 #
-# Needs Node (npx fetches wrangler 4) and the account's credentials as wrangler reads them
-# (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID, or `wrangler login`).
+# The bucket ends up holding exactly WEB_DIR's files (sync_r2.py: unchanged ones are not sent again,
+# ones the build no longer makes are deleted; hidden paths such as .build are never sent).
+#
+# Needs Node (npx fetches wrangler 4), python3, and the account's credentials in
+# CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
 set -eu
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
@@ -25,12 +28,7 @@ wrangler() { npx -y wrangler@4 "$@"; }
 
 cd "$here"
 wrangler r2 bucket info "$bucket" >/dev/null 2>&1 || wrangler r2 bucket create "$bucket"
-# Every file but the build's own (.build) and hidden ones; the page's names are fixed, so a file of an
-# older build that is no longer there is left in the bucket, unreachable from index.html.
-(cd "$web" && find . -type f ! -path './.*' | sed 's|^\./||') | while IFS= read -r key; do
-    wrangler r2 object put "$bucket/$key" --file "$web/$key" --remote >/dev/null
-    printf 'deploy: %s\n' "$key"
-done
+python3 "$here/sync_r2.py" "$web" "$bucket"
 if [ "$#" -eq 2 ]; then
     wrangler deploy --domain "$2"
 else

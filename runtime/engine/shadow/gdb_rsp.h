@@ -2,13 +2,27 @@
 #define ELF_RUNTIME_ENGINE_SHADOW_GDB_RSP_H
 
 #include "core/guest.h"
+#include "engine/shadow/switches.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
-typedef void (*GdbRspInvalidateFn)(uint64_t start, size_t size);
+struct KernelTask;
+struct KernelProcess;
 
-typedef struct {
+// What the session asks of the engine that serves it, each with the engine as its argument.
+typedef struct GdbRspEngineOps {
+    // Drops the engine's translations of [start, start + size), with the engine's lock held.
+    void (*invalidate_locked)(void *engine, uint64_t start, size_t size);
+    // For an engine whose threads stop for the debugger holding its lock (AArch64's): lets go of
+    // it while the other threads are stopped and let go on, since they may need it to reach the
+    // point where they stop, and takes it back. NULL for an engine that holds none there.
+    void (*unlock)(void *engine);
+    void (*lock)(void *engine);
+} GdbRspEngineOps;
+
+typedef struct GdbRspArchOps {
     const char *target_xml;
     const char *host_info;
     void (*format_process_info)(char *out, size_t cap, int32_t tid);
@@ -20,6 +34,11 @@ typedef struct {
     uint64_t (*get_pc)(void *ctx);
 } GdbRspArchOps;
 
+// The server's debugging switch, gdb=PORT, is gdb_rsp_debug_options (switches.h).
+
+// The port of `--debug gdb=PORT`: 0 when the switch is not set, -1 when PORT is not a port.
+int gdb_rsp_port(void);
+
 // Little-endian hex helpers for GdbRspArchOps implementations.
 void gdb_rsp_encode_le64(char *out, uint64_t v);
 void gdb_rsp_encode_le32(char *out, uint32_t v);
@@ -27,14 +46,29 @@ int gdb_rsp_decode_le64(const char *hex, uint64_t *out);
 int gdb_rsp_decode_le32(const char *hex, uint32_t *out);
 
 // Starts listening on 127.0.0.1:port when port > 0. Returns 0 on success, -1 on error.
-int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
-                 GdbRspInvalidateFn invalidate_locked, uint64_t page_size, int diagnostic_fd);
+int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch, const GdbRspEngineOps *ops,
+                 void *engine, uint64_t page_size, int diagnostic_fd);
 
-// Non-zero when a vdebug RSP session is enabled (ELFRUN_GDB=<port>).
-int gdb_rsp_active(void);
+// The engine whose translations invalidate_locked drops from now on: the one whose thread `task`
+// stops or enters translated code (an execve gives the guest process a new one), when `task` is
+// of the session's process (gdb_rsp_stop_context); another process's engine, which may end
+// before the session's, never is.
+void gdb_rsp_set_engine(void *engine, const struct KernelTask *task);
 
-// Non-zero while executing a single-step (either user `s` or stepping over a breakpoint).
+// Non-zero when a vdebug RSP session is enabled (--debug gdb=PORT). Data, read inline: the
+// x86-64 engine's no-vector zone asks it (x86_64_syscall.c), and the zone calls nothing it does
+// not own (core/no_vector.h, tools/no_vector_symbols.txt).
+extern _Atomic int gdb_rsp_enabled;
+static inline int gdb_rsp_active(void) {
+    return atomic_load_explicit(&gdb_rsp_enabled, memory_order_acquire);
+}
+
+// Non-zero while some thread executes a single step (the debugger's `s`, or a step over a
+// breakpoint): what an engine translates may be for it (gdb_rsp_translate_params).
 int gdb_rsp_step_active(void);
+// Non-zero while `task` is the thread that steps (the session's step belongs to one thread; NULL
+// is the only thread of an engine without tasks).
+int gdb_rsp_stepping(const struct KernelTask *task);
 
 // Non-zero if a software breakpoint is set at `addr`.
 int gdb_rsp_has_breakpoint(uint64_t addr);
@@ -46,19 +80,39 @@ void gdb_rsp_breakpoints(const uint64_t **breakpoints, size_t *breakpoint_count)
 void gdb_rsp_translate_params(uint64_t unit, const uint64_t **breakpoints, size_t *breakpoint_count,
                               int *single_step, uint64_t *single_step_pc);
 
-// Called before entering translated code. Handles single-step completion and breakpoint step-over.
-// Returns non-zero if the caller should reload registers from `ctx` (e.g. debugger modified state).
-int gdb_rsp_before_enter_context(void *ctx, uint64_t *pc, int32_t tid);
+// The thread that stops or steps is `task` (its process's KernelTask; NULL for an engine without
+// tasks, such as the engine tests and tools/vtrace_darwin, whose one thread is thread 1). A thread
+// of another guest process than the session's (the first that stopped; a fork in a guest window
+// makes the child in the same host process) neither stops nor steps.
 
-// Transitions STEP_ARMED -> STEP_EXECUTED once the single-step translation is ready to run.
-void gdb_rsp_after_enter_locked(void);
+// Called before entering translated code. Handles single-step completion and breakpoint step-over
+// for the thread that steps. Returns non-zero if the caller should reload registers from `ctx`
+// (e.g. debugger modified state).
+int gdb_rsp_before_enter_context(void *ctx, uint64_t *pc, struct KernelTask *task);
 
-// Enters the RSP stop loop for an initial stop, breakpoint, single-step, or fatal signal.
-// Updates *pc on resume.
-void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, int32_t tid);
+// Transitions STEP_ARMED -> STEP_EXECUTED once the single-step translation is ready to run, when
+// `task` is the thread that steps.
+void gdb_rsp_after_enter_locked(struct KernelTask *task);
 
-// Notifies the connected debugger that the guest exited with `status`.
-void gdb_rsp_on_exit(int status);
+// Enters the RSP stop loop for an initial stop, breakpoint, single-step, or fatal signal of
+// `task`, whose registers are `ctx` (a GuestContext). Updates *pc on resume. All-stop: the
+// process's other threads are stopped first (kernel_debug_stop_others) and go on when this one
+// does; the debugger sees each, with its registers. A breakpoint stop whose breakpoint the
+// debugger removed while this thread waited for another's stop is no stop.
+void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, struct KernelTask *task);
+
+// The guest process `process` ends with Linux's wait status `status` ((code << 8) for an exit,
+// the signal for a death by one): when it is the session's, the debugger is told (W or X) and the
+// connection closed. NULL: the host process's only guest process. Each worker calls it where its
+// process ends.
+void gdb_rsp_on_exit(const struct KernelProcess *process, int status);
+
+// In the child of a fork, before it runs guest code: the session is the parent's, as a debugger
+// that does not follow forks sees it. Lets go of the copies of the parent's socket, and from then
+// on gdb_rsp_port() is 0 in this process, its execve's engines too. The engine's host-fork hook
+// calls it (x86_shadow_thread_alone), and a worker that starts a fork child in a host process of
+// its own (Windows).
+void gdb_rsp_fork_child(void);
 
 // Async-signal-safe: records a fatal guest signal so the safe-point trampoline stops in RSP.
 void gdb_rsp_arm_fault(int linux_sig);

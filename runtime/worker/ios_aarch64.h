@@ -7,13 +7,15 @@
 //
 // An instance runs entirely in the app's process: every guest process in a guest window of its own
 // (in-process fork and execve), the instance's service in a thread, no launcher, no supervisor, no
-// host process created. One instance per app process: a second start fails with EBUSY, also after
-// the first ended (darwin_host_end: the guest's threads are not taken down yet).
+// host process created. At most one instance runs at a time per app process (a concurrent start
+// fails with EBUSY); call vmia_ios_destroy after vmia_ios_wait to join all threads and release the
+// instance's resources.
 //
 // The calls take Linux signal numbers and return 0 or a positive host errno, unless they say
 // otherwise.
 
 #include "core/instance/run_spec.h"
+#include "display/display_hal.h"
 
 #include <stddef.h>
 #include <sys/types.h>
@@ -27,6 +29,12 @@ typedef struct {
     // signal), or could not start (125). After the last output; once, on a thread of the
     // library's.
     void (*exited)(void *context, int status);
+    // Optional: native iOS display HAL (UIKit/CALayer/Metal view) used when `spec->gui` is set.
+    // When NULL, `spec->gui` may be "headless" or "headless-once".
+    const HostDisplayHal *display_hal;
+    // Optional: called once the in-instance Wayland compositor is ready with the input/window
+    // callbacks the app shell uses to forward touch/pointer/keyboard/resize events.
+    void (*display_ready)(void *context, const HostDisplayCallbacks *callbacks);
     void *context;
 } VmiaIosCallbacks;
 
@@ -59,5 +67,8 @@ int vmia_ios_signal(VmiaIosInstance *instance, int signal);
 int vmia_ios_stop(VmiaIosInstance *instance);
 // Waits until `exited` was called, and gives the status it was called with.
 int vmia_ios_wait(VmiaIosInstance *instance, int *status);
+// Joins the instance's threads and releases its service, console, and guest address space.
+// Call after vmia_ios_wait (or after the `exited` callback). `instance` must not be used again.
+void vmia_ios_destroy(VmiaIosInstance *instance);
 
 #endif

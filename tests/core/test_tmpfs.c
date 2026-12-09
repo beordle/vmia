@@ -22,8 +22,8 @@ static void setup(void) {
     guest_calls_init();
     CHECK_EQ(kernel_tmpfs_init(&root_fs), 0);
     CHECK(kernel_files_mount(&files, "/", &kernel_tmpfs_ops, &root_fs, (KernelFsNode){0}, 0) != NULL);
-    kernel_builtin_init(&vfs, GUEST_X86_64, KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_TMP, &memory,
-                        &table, fill_random, pid, ppid);
+    kernel_builtin_init(&vfs, GUEST_X86_64, KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_TMP, NULL,
+                        &memory, &table, pid, ppid);
     char *argv[] = {"/bin/app", NULL};
     kernel_builtin_set_process_info(&vfs, "/bin/app", 1, argv);
     CHECK_EQ(kernel_builtin_mount(&vfs, &files), 0);
@@ -47,14 +47,14 @@ static void test_smoke_sequence(void) {
     CHECK_EQ(pread_text(fd, buffer, 5, 6), 5); // pread
     CHECK(!memcmp(buffer, "world", 5));
     uint64_t upper = guest_string("W");
-    CHECK_EQ(call(GUEST_PWRITE, (uint64_t)fd, upper, 1, 6, 0), 1); // pwrite
+    CHECK_EQ(call(KFILE_PWRITE, (uint64_t)fd, upper, 1, 6, 0), 1); // pwrite
     CHECK_EQ(seek(fd, 0, SEEK_SET_), 0);
     CHECK(!strcmp(read_text(fd, 11), "hello World"));
-    CHECK_EQ(call(GUEST_FTRUNCATE, (uint64_t)fd, 5, 0, 0, 0), 0); // ftruncate
+    CHECK_EQ(call(KFILE_FTRUNCATE, (uint64_t)fd, 5, 0, 0, 0), 0); // ftruncate
     CHECK_EQ(stat_fd(fd, &status), 0);
     CHECK_EQ(status.st_size, 5);
     CHECK_EQ(status.st_mode, 0100640); // create-mode
-    CHECK_EQ(call(GUEST_FCHMOD, (uint64_t)fd, 0600, 0, 0, 0), 0); // fchmod
+    CHECK_EQ(call(KFILE_FCHMOD, (uint64_t)fd, 0600, 0, 0, 0), 0); // fchmod
     CHECK_EQ(stat_path("file", &status), 0);
     CHECK_EQ(status.st_mode & 0777, 0600);
     char fd_path[64], expected[128];
@@ -81,7 +81,7 @@ static void test_smoke_sequence(void) {
     CHECK(inside >= 0);
     CHECK(!strcmp(read_text(inside, 5), "hello"));
     close_fd(inside);
-    CHECK_EQ(call(GUEST_FCHDIR, (uint64_t)directory, 0, 0, 0, 0), 0); // fchdir
+    CHECK_EQ(call(KFILE_FCHDIR, (uint64_t)directory, 0, 0, 0, 0), 0); // fchdir
     CHECK(!strncmp(cwd(), base, strlen(base)) && !strcmp(cwd() + strlen(base), "/dir"));
     CHECK_EQ(change_dir(".."), 0);
     close_fd(directory);
@@ -209,7 +209,7 @@ static void test_symbolic_links(void) {
     CHECK(!strcmp(read_link("/tmp/l/sub", &result), ""));
     CHECK_EQ(result, -LINUX_EINVAL);
     // A link's own mode does not change.
-    CHECK_EQ(call(GUEST_FCHMODAT, CWD, guest_string("/tmp/l/absolute"), 0600, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FCHMODAT, CWD, guest_string("/tmp/l/absolute"), 0600, 0, 0), 0);
     CHECK_EQ(lstat_path("/tmp/l/absolute", &status), 0);
     CHECK_EQ(status.st_mode, 0120777);
     CHECK_EQ(stat_path("/tmp/l/sub/file", &status), 0);
@@ -287,8 +287,8 @@ static void test_directory_listing(void) {
     char listed[256];
     // A buffer for one record at a time: ".", "..", then "a".
     uint64_t buffer = guest_alloc(24);
-    CHECK_EQ(call(GUEST_GETDENTS, (uint64_t)fd, buffer, 8, 0, 0), -LINUX_EINVAL);
-    for (int i = 0; i < 3; ++i) CHECK_EQ(call(GUEST_GETDENTS, (uint64_t)fd, buffer, 24, 0, 0), 24);
+    CHECK_EQ(call(KFILE_GETDENTS, (uint64_t)fd, buffer, 8, 0, 0), -LINUX_EINVAL);
+    for (int i = 0; i < 3; ++i) CHECK_EQ(call(KFILE_GETDENTS, (uint64_t)fd, buffer, 24, 0, 0), 24);
     CHECK(!strcmp((const char *)host(buffer) + 19, "a"));
     int64_t after_a = seek(fd, 0, SEEK_CUR_);
     // Removing what was listed and what is next does not move what is left.
@@ -308,7 +308,7 @@ static void test_directory_listing(void) {
     CHECK_EQ(symlink_at("c", "/tmp/list/ln"), 0);
     CHECK_EQ(seek(fd, 0, SEEK_SET_), 0);
     uint64_t big = guest_alloc(4096);
-    int64_t length = call(GUEST_GETDENTS, (uint64_t)fd, big, 4096, 0, 0);
+    int64_t length = call(KFILE_GETDENTS, (uint64_t)fd, big, 4096, 0, 0);
     int seen = 0;
     for (int64_t offset = 0; offset < length;) {
         const unsigned char *record = (const unsigned char *)host(big) + offset;
@@ -354,7 +354,7 @@ static void test_attributes(void) {
     CHECK_EQ(before.st_mtime_sec, 2000);
     CHECK(before.st_ctime_sec > 1600000000);
     // chmod changes the status time only; writing changes the contents' too.
-    CHECK_EQ(call(GUEST_FCHMOD, (uint64_t)fd, 0640, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FCHMOD, (uint64_t)fd, 0640, 0, 0, 0), 0);
     CHECK_EQ(stat_fd(fd, &after), 0);
     CHECK_EQ(after.st_mtime_sec, 2000);
     CHECK_EQ(after.st_mode, 0100640);
@@ -370,13 +370,13 @@ static void test_attributes(void) {
     uint64_t times = guest_alloc(4 * sizeof(int64_t));
     int64_t values[4] = {5, KERNEL_UTIME_OMIT, 7, 0};
     memcpy(host(times), values, sizeof(values));
-    CHECK_EQ(call(GUEST_UTIMENSAT, (uint64_t)fd, 0, times, 0, 0), 0);
+    CHECK_EQ(call(KFILE_UTIMENSAT, (uint64_t)fd, 0, times, 0, 0), 0);
     CHECK_EQ(stat_fd(fd, &before), 0);
     CHECK_EQ(before.st_mtime_sec, 7);
     CHECK_EQ(before.st_atime_sec, after.st_atime_sec);
 
     // Truncating grows with zeros; O_TRUNC empties; SEEK_DATA and SEEK_HOLE.
-    CHECK_EQ(call(GUEST_FTRUNCATE, (uint64_t)fd, 6, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FTRUNCATE, (uint64_t)fd, 6, 0, 0, 0), 0);
     char bytes[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     CHECK_EQ(pread_text(fd, bytes, 8, 0), 6);
     CHECK(!memcmp(bytes, "abc\0\0\0", 6));
@@ -387,7 +387,7 @@ static void test_attributes(void) {
     CHECK_EQ(after.st_size, 6);
     CHECK_EQ(after.st_blocks, 8);
     int64_t reader = open_path("/tmp/attr", KOPEN_RDONLY, 0);
-    CHECK_EQ(call(GUEST_FTRUNCATE, (uint64_t)reader, 0, 0, 0, 0), -LINUX_EINVAL);
+    CHECK_EQ(call(KFILE_FTRUNCATE, (uint64_t)reader, 0, 0, 0, 0), -LINUX_EINVAL);
     CHECK_EQ(write_text(reader, "x"), -LINUX_EBADF);
     close_fd(reader);
     close_fd(open_path("/tmp/attr", KOPEN_WRONLY | KOPEN_TRUNC, 0));
@@ -407,7 +407,7 @@ static void test_attributes(void) {
     CHECK_EQ(tmp.st_uid, 0);
 
     uint64_t buffer = guest_alloc(sizeof(LinuxStatfs));
-    CHECK_EQ(call(GUEST_STATFS, guest_string("/tmp/attr"), buffer, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_STATFS, guest_string("/tmp/attr"), buffer, 0, 0, 0), 0);
     LinuxStatfs statfs;
     memcpy(&statfs, host(buffer), sizeof(statfs));
     CHECK_EQ(statfs.f_type, LINUX_TMPFS_MAGIC);
@@ -427,17 +427,17 @@ static void test_permissions(void) {
     CHECK_EQ(access_path("/tmp/locked", R_OK_), -LINUX_EACCES);
     CHECK_EQ(make_dir("/tmp/closed", 0700), 0);
     close_fd(open_path("/tmp/closed/f", KOPEN_WRONLY | KOPEN_CREAT, 0644));
-    CHECK_EQ(call(GUEST_FCHMODAT, CWD, guest_string("/tmp/closed"), 0600, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FCHMODAT, CWD, guest_string("/tmp/closed"), 0600, 0, 0), 0);
     LinuxStatX86_64 status;
     CHECK_EQ(stat_path("/tmp/closed/f", &status), -LINUX_EACCES);
-    CHECK_EQ(call(GUEST_FCHMODAT, CWD, guest_string("/tmp/closed"), 0500, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FCHMODAT, CWD, guest_string("/tmp/closed"), 0500, 0, 0), 0);
     CHECK_EQ(unlink_at("/tmp/closed/f", 0), -LINUX_EACCES);
-    CHECK_EQ(call(GUEST_FCHMODAT, CWD, guest_string("/tmp/closed"), 0700, 0, 0), 0);
+    CHECK_EQ(call(KFILE_FCHMODAT, CWD, guest_string("/tmp/closed"), 0700, 0, 0), 0);
     CHECK_EQ(unlink_at("/tmp/closed/f", 0), 0);
     CHECK_EQ(remove_dir("/tmp/closed"), 0);
     CHECK_EQ(unlink_at("/tmp/locked", 0), 0);
     // /tmp belongs to root.
-    CHECK_EQ(call(GUEST_FCHMODAT, CWD, guest_string("/tmp"), 0777, 0, 0), -LINUX_EPERM);
+    CHECK_EQ(call(KFILE_FCHMODAT, CWD, guest_string("/tmp"), 0777, 0, 0), -LINUX_EPERM);
 }
 
 static int writer_result = -1;
@@ -477,7 +477,7 @@ static void test_tmpfile_and_fifo(void) {
     close_fd(fd);
 
     // A FIFO: a pipe that each open joins.
-    CHECK_EQ(call(GUEST_MKNODAT, CWD, guest_string("/tmp/fifo"), 0010644, 0, 0), 0);
+    CHECK_EQ(call(KFILE_MKNODAT, CWD, guest_string("/tmp/fifo"), 0010644, 0, 0), 0);
     CHECK_EQ(lstat_path("/tmp/fifo", &status), 0);
     CHECK_EQ(status.st_mode, 0010644);
     CHECK_EQ(open_path("/tmp/fifo", KOPEN_WRONLY | KOPEN_NONBLOCK, 0), -LINUX_ENXIO);
@@ -499,9 +499,9 @@ static void test_tmpfile_and_fifo(void) {
     CHECK_EQ(write_text(both, "self"), 4);
     CHECK(!strcmp(read_text(both, 16), "self"));
     close_fd(both);
-    CHECK_EQ(call(GUEST_MKNODAT, CWD, guest_string("/tmp/socket"), 0140644, 0, 0), 0);
+    CHECK_EQ(call(KFILE_MKNODAT, CWD, guest_string("/tmp/socket"), 0140644, 0, 0), 0);
     CHECK_EQ(open_path("/tmp/socket", KOPEN_RDWR, 0), -LINUX_ENXIO);
-    CHECK_EQ(call(GUEST_MKNODAT, CWD, guest_string("/tmp/char"), 0020644, 0, 0), -LINUX_EPERM);
+    CHECK_EQ(call(KFILE_MKNODAT, CWD, guest_string("/tmp/char"), 0020644, 0, 0), -LINUX_EPERM);
     CHECK_EQ(unlink_at("/tmp/socket", 0), 0);
 
     // Blocking opens wait for each other: a writer in another thread, a reader here.

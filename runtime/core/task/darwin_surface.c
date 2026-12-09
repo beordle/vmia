@@ -32,9 +32,9 @@ static uint32_t surface_id(const DarwinSurface *surface) {
 
 enum { SEED_OFFSET = 12, SURFACE_STATE_OFFSET = 128, SURFACE_CASTING_OFFSET = 0x2c };
 
-static int64_t unmap_surface_range(KernelTask *task, const GuestHost *host, uint64_t address, uint64_t size) {
+static int64_t unmap_surface_range(KernelTask *task, uint64_t address, uint64_t size) {
     GuestSyscall unmap = {.number = 215, .args = {address, size}};
-    return linux_aarch64_syscall(task, host, &unmap).value;
+    return linux_aarch64_syscall(task, &unmap).value;
 }
 
 static DarwinSurface *find_surface(const DarwinAbiState *state, uint32_t connection, uint32_t id) {
@@ -371,7 +371,7 @@ uint32_t kernel_darwin_surface_lookup(KernelTask *task, const DarwinHost *darwin
 
 // The guest can replace or split its VMAs. Retire only views of this surface, even
 // if part of the original address range now belongs to another allocation.
-static uint32_t reclaim(KernelTask *task, const GuestHost *host, const DarwinSurface *surface) {
+static uint32_t reclaim(KernelTask *task, const DarwinSurface *surface) {
     const GuestMemory *memory = task->process->memory;
     const uint64_t end = surface->mapping + surface->length;
     for (size_t i = 0; i < memory->region_count;) {
@@ -380,13 +380,13 @@ static uint32_t reclaim(KernelTask *task, const GuestHost *host, const DarwinSur
         if (start < surface->mapping || start >= end || region->offset != memory->page_size + start - surface->mapping ||
             !kernel_object_same(region->object, surface->object)) continue;
         uint64_t size = region->size < end - start ? region->size : end - start;
-        if (unmap_surface_range(task, host, start, size)) return DARWIN_IO_RETURN_VM_ERROR;
+        if (unmap_surface_range(task, start, size)) return DARWIN_IO_RETURN_VM_ERROR;
         i = 0; // The MM may have compacted or reallocated the region list.
     }
     return 0;
 }
 
-uint32_t kernel_darwin_surface_drop(KernelTask *task, const GuestHost *host, uint32_t connection, uint32_t id) {
+uint32_t kernel_darwin_surface_drop(KernelTask *task, uint32_t connection, uint32_t id) {
     DarwinSurface **entry = &task->process->darwin.surfaces;
     while (*entry) {
         DarwinSurface *surface = *entry;
@@ -394,7 +394,7 @@ uint32_t kernel_darwin_surface_drop(KernelTask *task, const GuestHost *host, uin
             entry = &surface->next;
             continue;
         }
-        uint32_t status = reclaim(task, host, surface);
+        uint32_t status = reclaim(task, surface);
         if (status) return status;
         *entry = surface->next;
         if (surface->host_ref && surface->release_host) surface->release_host(surface->host_ref);
@@ -406,13 +406,13 @@ uint32_t kernel_darwin_surface_drop(KernelTask *task, const GuestHost *host, uin
     return id ? DARWIN_IO_RETURN_NOT_FOUND : 0;
 }
 
-void kernel_darwin_surface_cancel_view(KernelTask *task, const GuestHost *host, uint32_t connection, uint32_t id) {
+void kernel_darwin_surface_cancel_view(KernelTask *task, uint32_t connection, uint32_t id) {
     DarwinSurface *surface = find_surface(&task->process->darwin, connection, id);
     if (surface && !--surface->users && !surface->pending_unmaps)
-        kernel_darwin_surface_drop(task, host, connection, id);
+        kernel_darwin_surface_drop(task, connection, id);
 }
 
-uint32_t kernel_darwin_surface_trap(KernelTask *task, const GuestHost *host, uint32_t connection,
+uint32_t kernel_darwin_surface_trap(KernelTask *task, uint32_t connection,
                                    const uint64_t args[8]) {
     enum { INCR_USE = 0, DECR_USE = 1, LOCK = 2, UNLOCK = 3, RELEASE = 4, DESTROY_MAPPING = 5,
            REMOVE_CV_BRIDGED = 8, READ_ONLY = 1, AVOID_SYNC = 2 };
@@ -427,7 +427,7 @@ uint32_t kernel_darwin_surface_trap(KernelTask *task, const GuestHost *host, uin
     if (selector == DESTROY_MAPPING) {
         if (!surface->pending_unmaps) return DARWIN_IO_RETURN_BAD_ARGUMENT;
         if (surface->pending_unmaps == 1 && !surface->users)
-            return kernel_darwin_surface_drop(task, host, connection, id);
+            return kernel_darwin_surface_drop(task, connection, id);
         --surface->pending_unmaps;
         return 0;
     }

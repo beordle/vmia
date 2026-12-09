@@ -61,6 +61,10 @@ flowchart LR
 | 新的 syscall | kernel | 一个处理函数，在描述表里加一行；每个架构的号表各加一项 |
 | 跨进程共享的新内核对象 | kernel 加实例服务 | 对象声明为实例级，经 `Instance` 接口访问 |
 
+**Android 用户态作为 guest 的验收顺序。** 每一步只依赖前面的：Bionic 的动态 ELF；Binder 的客户端和服务端两个进程；Binder 对象、句柄和 FD 的传递；`init` 和系统服务；Zygote 的 fork（依赖各宿主的 fork，Windows 上见 [20-speculative-fork.md](20-speculative-fork.md)）；ART（guest 的 JIT，覆盖双映射和失效）；窗口、输入、合成和缓冲区交换。只带 ARM64 原生库的 APK 在 x86-64 宿主上要跨架构翻译。
+
+**图形分两层。** 先用软件渲染或帧缓冲打通窗口、输入、帧同步和呈现；要加速时，把图形命令流和资源句柄交给宿主一侧的渲染服务（Metal、Direct3D、Vulkan）。GPU 句柄和文件、网络守同一套实例和权限的边界。加速时在图形 API 这一层切开：guest 只序列化调用，宿主翻译执行；对象号由 guest 自己选，创建对象不用往返；着色器按内容摘要缓存；缓冲区零拷贝。这样与宿主 GPU 的型号无关；直接转交 GPU 自己的命令流则要求宿主 GPU 和 guest 驱动配套，不采用。性能按帧时间、复制次数、同步等待和资源上传来量。
+
 ## 所有权和作用域
 
 每一份内核状态都必须明确属于下面四个作用域之一。作用域决定它的生命周期、谁能访问、放在哪个对象里。
@@ -77,7 +81,7 @@ flowchart LR
 1. 由宿主可跨进程共享的资源承载（宿主管道、宿主文件、共享内存），或者
 2. 由实例服务持有，进程经 `Instance` 接口访问。
 
-今天已经存在的实例服务：macOS 的 supervisor（`macos/instance.c` 加 `core/job_control.c`）提供进程组和会话；rootfs 代理提供文件访问；`macos/local_namespace.c` 提供 Unix 域 socket 名字空间。它们目前是三套各不相同的 IPC，阶段 7 把它们收敛到一个接口之下。
+今天已经存在的实例服务：macOS 的 supervisor（`macos/instance.c` 加 `core/job_control.c`）提供进程组和会话；rootfs 代理提供文件访问。Unix 域 socket 的名字空间已在实例共享内存里（14-unix-sockets.md），每个宿主相同。
 
 这条规则直接决定了几个设计：
 
@@ -180,7 +184,7 @@ typedef struct Host {
 } Host;
 ```
 
-同步原语（互斥锁、条件变量、单调时钟）不走函数表，由每个宿主提供同名函数的实现，见 `core/host_sync.h`。原因是它们被内嵌在内核对象里，而且调用频率极高。
+同步原语（互斥锁、条件变量、单调时钟）不走函数表，由每个宿主提供同名函数的实现，见 `core/host_sync.h`。原因是它们被内嵌在内核对象里，而且调用频率极高。同样以链接期函数给出的还有宿主的时钟取样（`host_clock_sample`，`core/task/clock.h`）、随机数（`host_random_bytes`）和让出处理器（`host_thread_yield`）：它们没有状态，每个宿主只有一种实现，guest 的时钟、睡眠、`getrandom`、`/dev/urandom`、`sched_yield` 和 x86-64 的 `RDRAND` 都由 core 在它们之上回答（04-kernel.md 4a）。
 
 三类事情不在 `Host` 里：宿主文件访问是文件系统的一种，见下；引擎相关的事情（失效、寄存器、安全点）在 `Engine` 里；跨进程的事情（给别的进程发信号、进程组、名字空间）在 `Instance` 里。
 
@@ -312,6 +316,17 @@ struct Instance {
 
 已实现的部分在 `core/instance.h`。
 
+**A guest thread between its runs of guest code.** What happens when a system call returns
+(a vfork child's exit, the signals the call left pending, a vfork child a signal killed, a
+freeze for a snapshot, `exit_group` of a process that ends alone), at a safe point (the signals
+another thread sent, a fault of the instruction, the end another thread's execve asked for) and
+when a fault the guest cannot take ends the process, is decided once, in
+`core/task/guest_thread.h` (`kernel_thread_syscall_end`, `kernel_thread_safe_point`,
+`kernel_thread_die`). The host gives only `KernelThreadHost`: end the calling thread, the host
+process, the host process of a signal, and a vfork child with a wait status. Every worker
+calls it (Linux, Windows x64 and ARM64, macOS AArch64 and x86-64); both engines hand their safe
+points to the host with the fault as `KernelGuestFault` (`core/guest.h`) and know no signal.
+
 **The process table.** Every guest-visible process and thread id comes from one table per
 instance (`core/process_table.h`, scope `KSCOPE_INSTANCE`): pids and tids, parents, process
 groups, sessions, controlling terminals, states (running, stopped, zombie), wait statuses and
@@ -366,13 +381,13 @@ worker 和 engine 不再按 syscall 号决定加什么锁。现在 Windows 的 `
 | --- | --- |
 | `core/linux.c` 的两个大 `switch` | `abi/*/syscall_table.c` 的号表，加 `core/sys_*.c` 的处理函数 |
 | `linux_aarch64_syscall`、`linux_x86_64_syscall` | `kernel_syscall` |
-| `GuestHost`、`GuestOperation` | 删除 |
+| `GuestHost`、`GuestOperation` | 删除（已完成：内存类操作进 `Host.mem`（`HostMem`），clone、fork、execve、futex、`arch_prctl`、线程基址、资源限制进 `Host.task`（`HostTask`），`events` 进 `Host.events`；描述符表和 sockets 在 `KernelProcess.files`、`KernelProcess.sockets`） |
 | `HostHal` | `Host` 接口族 |
 | `core/vfs.c` 的 `kernel_vfs_try_*` | `core/fs/` 下的 `KernelFsOps` 实现（已完成；入口暂留给未迁移的宿主） |
 | `macos/darwin_guest.c`（2772 行） | 语义进 `core/sys_*.c`；宿主部分进 `host/darwin/` |
 | `macos/signal_frame.c`，以 Darwin 的 `mcontext` 为寄存器容器 | `abi/aarch64/signal_frame.c`，以 `GuestContext` 为寄存器容器 |
 | `macos/fixed_native.c`（1714 行）：引擎适配、信号语义、线程创建混在一起 | 引擎部分进 `engine/shadow/`；语义进 `core/`；宿主部分进 `host/darwin/` |
-| `windows/worker.c` 和 `windows/aarch64_worker.c` 两个 worker | 一个 `worker/main.c`，guest 架构由 ELF 头决定 |
+| `windows/worker.c` 和 `windows/aarch64_worker.c` 两个 worker | 一个 Windows worker（`host/win32/guest.c`），guest 架构由 ELF 头决定（已做：引擎表 `engines[]`，06-hosts.md 6.5） |
 | `windows/x86_shadow.c` | `engine/shadow/` 加 `arch/x86_64/`（已完成：`engine/shadow/x86_64.c`，Windows 与 Linux 共用） |
 | `macos/worker.c` 的原地执行部分、`guest_code.c`、`guest_jit.c`、`syscall_entry.c`、`entry.S` | 已删除，见 [01-engines.md](01-engines.md)"退役的进度" |
 | `arch/x86_64/shadow_entry.S` 直接读 Windows 的 TEB（`gs:[0x30]`） | GS 指向线程块的跨宿主约定（已完成：`X86_THREAD_BLOCK_*`） |

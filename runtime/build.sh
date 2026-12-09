@@ -6,7 +6,7 @@ if [ "$#" -ne 1 ]; then
     exit 2
 fi
 if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
-    printf '%s\n' 'the first worker builds on Apple Silicon macOS' >&2
+    printf '%s\n' 'vmia builds on Apple Silicon macOS' >&2
     exit 2
 fi
 
@@ -18,21 +18,26 @@ mkdir -p "$bundle/Contents/MacOS"
 cp "$source_dir/host/darwin/Info.plist" "$bundle/Contents/Info.plist"
 . "$source_dir/tools/sources.sh"
 # Variables first, so that a missing target stops the build (tools/sources.sh).
-launcher_sources=$(runtime_target_sources "$source_dir" darwin-launcher)
-launcher_cflags=$(runtime_target_cflags "$source_dir" darwin-launcher)
-worker_sources=$(runtime_target_sources "$source_dir" darwin-worker)
-# EXTRA_CFLAGS adds options to the worker's compilation (such as -DAARCH64_SHADOW_COUNTERS=1, the
-# engine's counting build: refactor/perf-shadow.md), as tools/build_linux.sh does.
-worker_cflags="$(runtime_target_cflags "$source_dir" darwin-worker) ${EXTRA_CFLAGS:-}"
+sources=$(runtime_target_sources "$source_dir" darwin-vmia)
+# EXTRA_CFLAGS adds options to the compilation (such as -DAARCH64_SHADOW_COUNTERS=1, the engine's
+# counting build: refactor/perf-shadow.md), as tools/build_linux.sh does.
+cflags="$(runtime_target_cflags "$source_dir" darwin-vmia) ${EXTRA_CFLAGS:-}"
+# One program: vmia, the command, and the worker of its instances (host/darwin/launch.c). The worker
+# is its copy in the bundle, which alone is signed into the App Sandbox. IOKit for the serial ports;
+# CoreFoundation, CFNetwork and Security for what core/fetch takes of the host: its trust of
+# certificates and its proxies (refactor/34-fetch.md).
+cocoa_src=$(runtime_sources "$source_dir" display-cocoa)
+cocoa_obj="$build_dir/display_cocoa.o"
+xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -c $cocoa_src -o "$cocoa_obj"
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
-xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $launcher_cflags $launcher_sources \
-    -framework IOKit -framework CoreFoundation -o "$build_dir/elfrun"
-sh "$source_dir/macos/build_cli.sh" "$build_dir/vmia"
-# shellcheck disable=SC2086
-xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $worker_cflags $worker_sources \
-    -framework IOKit -framework CoreFoundation -o "$bundle/Contents/MacOS/ELFRuntimeWorker"
+xcrun clang -O2 -Wall -Wextra -Werror -DVMIA_HAS_COCOA -I "$source_dir" $cflags $sources "$cocoa_obj" \
+    -framework IOKit -framework CoreFoundation -framework CFNetwork -framework Security \
+    -framework Cocoa -framework QuartzCore -framework IOSurface -framework ImageIO -o "$build_dir/vmia"
+rm -f "$cocoa_obj"
+cp "$build_dir/vmia" "$bundle/Contents/MacOS/ELFRuntimeWorker"
+codesign --force --sign - --entitlements "$source_dir/host/darwin/hv.plist" "$build_dir/vmia"
 # The sandbox grants the network on every build: whether the guest has one is the instance's egress
-# setting (ELFRUN_EGRESS, core/net/egress.h; deny keeps it off), the same on every host.
+# setting (vmia run --egress, core/net/egress.h; deny keeps it off), the same on every host.
 entitlements="$source_dir/host/darwin/sandbox.plist"
 if [ "${ELFRUN_BUILD_SHARED_CODE:-0}" = "1" ]; then
     entitlements="$build_dir/sandbox-share.plist"

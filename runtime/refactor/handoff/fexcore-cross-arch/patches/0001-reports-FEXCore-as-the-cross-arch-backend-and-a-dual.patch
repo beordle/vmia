@@ -1,0 +1,695 @@
+From 4b570f65fb889fad722c2d9f532c69030150c0c2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 05:53:14 +0000
+Subject: [PATCH 1/2] reports: FEXCore as the cross-arch backend and a
+ dual-layer rootfs
+
+Research and design only, no runtime code changes. Checks FEXCore's
+embedding API against FEX f3a045a9, verifies each precondition for
+running x86-64 guests on ARM hosts under our shadow-engine split,
+proposes per-ELF engine dispatch in core and a per-process arch view
+for a two-layer rootfs, and estimates effort per host.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Y38KYKL9QBi62np7rmGaDR
+---
+ ...244\232\346\236\266\346\236\204 rootfs.md" | 667 ++++++++++++++++++
+ 1 file changed, 667 insertions(+)
+ create mode 100644 "reports/FEXCore \350\267\250\346\236\266\346\236\204\345\220\216\347\253\257\344\270\216\345\244\232\346\236\266\346\236\204 rootfs.md"
+
+diff --git "a/reports/FEXCore \350\267\250\346\236\266\346\236\204\345\220\216\347\253\257\344\270\216\345\244\232\346\236\266\346\236\204 rootfs.md" "b/reports/FEXCore \350\267\250\346\236\266\346\236\204\345\220\216\347\253\257\344\270\216\345\244\232\346\236\266\346\236\204 rootfs.md"
+new file mode 100644
+index 00000000..93738bf2
+--- /dev/null
++++ "b/reports/FEXCore \350\267\250\346\236\266\346\236\204\345\220\216\347\253\257\344\270\216\345\244\232\346\236\266\346\236\204 rootfs.md"	
+@@ -0,0 +1,667 @@
++# FEXCore 跨架构后端与多架构 rootfs
++
++本文是调研和设计，不是执行记录。目标：在 ARM 宿主（Linux arm64、Windows ARM64、macOS Apple Silicon）上运行 x86-64 guest，方法是把 FEX 的 FEXCore 当库接进影子引擎框架，并让快照在 x86 宿主（影子引擎）和 ARM 宿主（FEXCore）之间双向迁移。
++
++**版本基准**
++- FEX：`FEX-Emu/FEX` 提交 `f3a045a9c199b1edf6b6175603a41c1750553fb1`（2026-12-05，"Merge pull request #6208"）。下文 FEX 路径都相对这个仓库根目录。
++- vmia：提交 `8a72b9d`。下文 vmia 路径都相对 `runtime/`。
++
++**标注**
++- **[源码]**：读源码确认。
++- **[实测]**：在本容器里构建或运行确认。
++- **[文档]**：来自官方文档、邮件列表或发布说明。
++- **[推断]**：根据源码推理，没有直接验证。
++
++---
++
++## 0. 结论
++
++1. **FEXCore 能当库用，而且分工和我们想要的基本一致。** syscall 模拟、信号帧、SMC 的 mprotect 跟踪、VDSO、线程管理都不在 FEXCore 里，而在 FEX 的 Linux 前端（`Source/Tools/LinuxEmulation`）。FEXCore 只负责解码、IR、JIT、代码缓存和状态重建。Wine 的 ARM64EC/WOW64 模块（`Source/Windows/*`）已经证明，换掉前端、把 FEXCore 嵌进另一个运行时是可行的：它们不用 FEX 的信号框架，自己做失效跟踪，自己在 Windows `CONTEXT` 和 FEX `CPUState` 之间转换。[源码]
++2. **状态导出导入可行。** 精确状态只在**块入口**有保证，惰性标志位有现成函数换算成标准 EFLAGS。安全点要放在块入口：FEX 在 Windows 构建里已经有"块入口门铃"（`SuspendDoorbell` + `brk #0xCAFE`），把它放开给 Linux 和 macOS 构建，就是我们的 kick 和安全点。改动在几百行量级。[源码 + 推断]
++3. **FEXCore 不会往 guest 可见内存里放东西。** VDSO、栈、TLS、sigreturn 跳板都由前端负责。FEXCore 自己的分配（代码缓存、查找表、线程状态）大多经过可替换的 `Allocator::mmap` 钩子，只剩少数直接调用要在分叉里补。另外，**guest 地址必须等于宿主地址**，这和 vmia 现在的布局一致（`core/mm/mm.h:67-104`）。[源码]
++4. **需要在分叉里补的外部策略：**
++   - CPUID 策略注入：现在只能查询，AVX、AVX2、BMI、FMA 绑在一个开关上。
++   - rdtsc：现在直接读 `CNTVCT_EL0`，没有偏移和缩放钩子。
++   - MXCSR：异常位被丢弃，外部写入不同步到 FPCR。
++   - 每项都是百行量级。SMC 已经可以由外部驱动：失效接口是公开的，WOW64 和 Linux 前端都是外部调用者。[源码]
++5. **Linux arm64 是最顺的宿主。** FEX 的主战场就在这里，有 LRCPC/LRCPC2 TSO 模拟，Asahi 内核上还能用硬件 TSO。
++   - **Windows ARM64** 主要卡在 x18：FEX 的非 EC 64 位寄存器表把 x18 当普通寄存器。另外 Windows 上没有公开的硬件 TSO。
++   - **macOS** 最难：FEX 没有任何 Darwin 代码，页大小写死 4K，JIT 是 RWX 映射，x18 被占用。
++6. **工作量（人月量级）：**
++
++   | 部分 | 人月 |
++   |---|---|
++   | Linux arm64 原型 | 4–6 |
++   | Windows ARM64 | 3–5 |
++   | macOS（进程内） | 6–10 |
++   | 快照互迁 | 2–4 |
++   | **合计** | **15–25** |
++
++   自己写一个 x86→ARM 后端，要达到同等的正确性（x87、SSE/AVX、标志位、TSO、未对齐原子、SMC）是**人年级**的工作，性能追平更久。**建议用 FEX，维护一个薄分叉，把通用钩子推回上游。**
++7. **多架构 rootfs 用"按进程架构视图 + 原生优先的 exec 选择"。** 一个镜像包含 x86-64 和 aarch64 两层，由同一份发行版快照生成。进程读文件看到的是**自己架构那一层**；`execve` 时先在宿主原生层查找。可写上层是两种架构共用的。
++
++---
++
++## 1. FEXCore 的嵌入接口
++
++### 1.1 Context 和线程 [源码]
++
++**公共头文件**在 `FEXCore/include/FEXCore/`：`Core/Context.h`、`Core/CoreState.h`、`Core/SignalDelegator.h`、`HLE/SyscallHandler.h`、`Core/HostFeatures.h`、`Config/Config.h`、`Utils/AllocatorHooks.h`、`Debug/InternalThreadState.h`。
++
++**初始化顺序**：
++1. `Context::CreateNewContext(const HostFeatures&)`（`Context.h:59`）。`HostFeatures` 由调用方填好传入（`HostFeatures.h:221-262`）。
++2. `SetSignalDelegator`、`SetSyscallHandler`、`SetThunkHandler`（`Context.h:128-130`），`SetCPUIDHostFeatures`（`:132`）。
++3. `InitCore()`（`:69`）。它生成 dispatcher，并把 `SignalDelegatorConfig` 回填给 delegator（`Source/Interface/Core/Core.cpp:355-383`）。
++
++**线程**：
++- `CreateThread(const CPUState* = nullptr)`（`Context.h:121`）只创建 `InternalThreadState` 和编译器，**不创建 OS 线程**（`Core.cpp:421-445`）。这正好对得上 vmia "guest 线程 1:1 宿主线程、由我们创建"的模型。
++- `ExecuteThread(Thread)`（`Context.h:74`）在当前线程进入 dispatcher 循环，不返回（`Core.cpp:389-397`）。
++- 要退出：把 PC 改到 `ThreadStopHandlerAddress`，SP 改到 `Frame->ReturningStackLocation`，`ExecuteThread` 就会返回（参照 `Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp:503-536`）。
++- 没有 `RunUntilExit` 之类的 API。
++
++**完整样板**：Linux 前端 `Source/Tools/FEXInterpreter/FEXInterpreter.cpp:545-660`、WOW64 `Source/Windows/WOW64/Module.cpp:615-696,752-790`、ARM64EC `Source/Windows/ARM64EC/Module.cpp:740-817,1235-1304`。
++
++### 1.2 syscall 处理器注入 [源码]
++
++`FEXCore::HLE::SyscallHandler`（`HLE/SyscallHandler.h:31-48`）：
++- **纯虚函数**：`HandleSyscall(CpuStateFrame*)`、`QueryGuestExecutableRange`、`LookupExecutableFileSection`。
++- **可覆盖**：`MarkGuestExecutableRange`（某页第一次被编译时回调，SMC 的入口）、`InvalidateGuestCodeRange`、`MarkOvercommitRange`、`PreCompile`、`SleepThread`。
++
++**调用 `HandleSyscall` 时的状态**：
++- 完整且精确。静态寄存器已经溢出（`Source/Interface/Core/JIT/BranchOps.cpp:285-293`），延迟标志已经算完（`OpcodeDispatcher.cpp:38-62`）。
++- `rip` 指向 syscall 指令本身，跳过 2 字节由处理器负责（Linux 前端 `Syscalls.cpp:897-912`）。
++- 返回值写进 `gregs[RAX]`。
++- 没有内联 syscall，所有 syscall 都经过这个回调。
++
++**对 vmia**：`HandleSyscall` 里把 `CPUState` 转成 `GuestContext`，调 `linux_x86_64_syscall`，再写回。这和现在 `host/linux/shadow_x86_64.c:582-597` 的蹦床是同一形状。
++
++### 1.3 内存与信号挂钩 [源码]
++
++**信号**：`FEXCore::SignalDelegator` 基类几乎是空的，只承载 `SignalDelegatorConfig`，即 dispatcher 各跳转点和 SRA 寄存器映射（`Core/SignalDelegator.h:268-299`）。**宿主信号处理完全由嵌入方实现**。参照 Linux 前端 `SignalDelegator.cpp`，嵌入方至少要处理：
++
++| 信号 | 用途 |
++|---|---|
++| SIGSEGV | 中断页（`:636-703`）、JIT 临时缓冲 guard page（`:611-618`）、callret 栈溢出、SMC 写保护（`SyscallsSMCTracking.cpp:49-133`） |
++| SIGBUS | 未对齐原子，调 `FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess`（`Utils/ArchHelpers/Arm64.h:35`） |
++| SIGILL | dispatcher 里的 `hlt #0`，用作 signal-return 和 pause-return 的陷阱 |
++| SIG63（`SIGNAL_FOR_PAUSE`，`SignalDelegator.h:56`） | 前端的暂停、停止 |
++
++Windows 前端直接用一个空的 `DummySignalDelegator`（`Source/Tools/CommonTools/DummyHandlers.h:28-40`），异常走 SEH 的 `ResetToConsistentState`。**这说明 FEXCore 对信号机制没有硬依赖。**
++
++**内存**：
++- `FEXCore::Allocator::mmap`、`munmap` 是可替换的函数指针（`Utils/AllocatorHooks.h:107-111`），FEXCore 内部的 `VirtualAlloc` 都经过它们。
++- `fextl::*` 容器走 rpmalloc，可以通过 `SetupAllocatorHooks` 换掉底层 mmap（`Source/Utils/AllocatorHooks.cpp:188-191`）。
++- 绕过钩子的调用见 §2.2。
++
++### 1.4 代码失效（SMC）接口 [源码]
++
++**公开接口**（`Context.h:143-147`）：
++- `InvalidateCodeBuffersCodeRange(Start, Len)`
++- `InvalidateThreadCachedCodeRange(Thread, Start, Len)`
++- `GetCodeInvalidationMutex()`
++- `ClearCodeCache`
++
++两个 Invalidate 都断言调用者已持有 `CodeInvalidationMutex` 的独占锁（`Core.cpp:1057,1071`）。编译时 FEXCore 持有共享锁，并在持锁期间回调 `MarkGuestExecutableRange`（`Core.cpp:876,989`）。
++
++Linux 前端的调用方式（`ThreadManager.h:219-247`），WOW64 版本更简单（`Source/Windows/Common/InvalidationTracker.cpp:328-339`）：
++
++```cpp
++std::lock_guard lk(ThreadCreationMutex);
++auto l = GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
++CTX->InvalidateCodeBuffersCodeRange(Start, Len);
++for (auto& T : Threads) CTX->InvalidateThreadCachedCodeRange(T->Thread, Start, Len);
++```
++
++另外两个接口：
++- `IsAddressInCurrentBlock`、`IsCurrentBlockSingleInst`（`Context.h:82-83`）：用来处理"写的是当前正在执行的块"。
++- `SMCChecks` 有三种取值：`none`、`mtrack`（默认）、`full`（`Config/Config.h:45-49`，`Source/Interface/Config/Config.json.in:594-606`）。`full` 在每条指令前做 CRC 校验，由 FEXCore 自己完成。`mtrack` 的 mprotect **完全在前端**（`SyscallsSMCTracking.cpp:137-197`）。
++
++### 1.5 Wine 的嵌入方式（参考）[源码 + 文档]
++
++| | WOW64（`libwow64fex`） | ARM64EC（`libarm64ecfex`） |
++|---|---|---|
++| 导出 | `BTCpu*` 23 个（`Source/Windows/WOW64/libwow64fex.def`） | 20 个（`ARM64EC/libarm64ecfex.def`） |
++| 主要入口 | `BTCpuSimulate`、`BTCpuGetContext/SetContext`、`BTCpuSuspendLocalThread`、`BTCpuResetToConsistentState`、`BTCpuGetBopCode` | `ProcessInit/ThreadInit`、`ResetToConsistentState`、`NotifyMemoryAlloc/Protect/Free`、`NotifyMap/UnmapViewOfSection`、`FlushInstructionCacheHeavy`、`BTCpu64NotifyMemoryDirty/ReadFile` |
++| 构建 | llvm-mingw，`Data/CMake/toolchain_mingw.cmake`，triple 为 `aarch64-w64-mingw32` | 同左，triple 为 `arm64ec-w64-mingw32` |
++
++**syscall**：
++- WOW64 在低 2G 放一个 `int 0x2e` 跳板页。命中后先把状态刷回 `WOW64_CONTEXT`，再调 `Wow64SystemServiceEx`（`WOW64/Module.cpp:542-575,665-672`）。
++- ARM64EC 把状态打包成 ARM64 上下文，跳进 ntdll 的 `KiUserExceptionDispatcher`，由 Wine 执行 syscall（`ARM64EC/Module.cpp:678-694`）。
++
++**状态互转（最值得抄的部分）**：
++- WOW64：`LoadStateFromWowContext` 和 `StoreWowContextFromState`（`WOW64/Module.cpp:202-378`）。
++- ARM64EC：按 `ContextFlags` 分块载入（`ARM64EC/Module.cpp:386-517`）。
++- 两者都调用 FEXCore 的 `SetFlagsFromCompactedEFLAGS`、`ReconstructCompactedEFLAGS`、`SetXMMRegistersFromState`、`ReconstructXMMRegisters`，x87 的 FTW 转换用 `FPState::ConvertFromAbridgedFTW`（`Utils/FPState.h:40,55`）。
++- 注意：**两个前端都没有同步 MXCSR**，写回时固定为 `0x1f80`（`WOW64/Module.cpp:414,497`）。我们要自己补。
++
++**SMC**：Windows 没有信号版 mtrack。`InvalidationTracker` 根据宿主的内存通知维护 X 和 RWX 区间表；编译时把 RWX 页降成 RX；写入产生访问违例后，失效对应代码并恢复写权限（`InvalidationTracker.cpp:46-85,219-241,341-366`）。这和 vmia `engine/shadow/watch.c` 的模型几乎一样。
++
++**挂起**：门铃机制，见 §2.3。
++
++**宿主侧** [文档]：Wine 10.0 起支持 ARM64EC。FEX 2501 起 Ubuntu PPA 提供 `fex-emu-wine` 包（<https://fex-emu.com/FEX-2501/>）。FEX 是独立 DLL，由 Wine 加载，没有静态链进 Wine。
++
++---
++
++## 2. 逐条核实前提
++
++### 2.1 安全点完整导出和导入 x86 状态
++
++**结论：满足，但只在块入口精确；有几处要补。** [源码]
++
++| 状态 | 存放位置 | 导出、导入 |
++|---|---|---|
++| GPR | `CPUState.gregs[16]`（`CoreState.h:80-289`） | JIT 内被打断时要按 `SRAGPRMapping` 从宿主寄存器取回 |
++| RIP | `CPUState.rip`，注释说 JIT 运行时可能不准（`:110`） | 块入口或回调点准确。被打断时用 `RestoreRIPFromHostPC`（`Core.cpp:150-186`），按块尾的 `(hostPC, guestRIP)` 增量表查 |
++| EFLAGS | 惰性存放，见下 | `ReconstructCompactedEFLAGS(Thread, WasInJIT, HostGPRs, PSTATE)`（`Core.cpp:188-262`）、`SetFlagsFromCompactedEFLAGS`（`Core.cpp:313-353`） |
++| x87 | `mm[8][2]` 按物理槽存 80 位值；`FCW`、`AbridgedFTW`；FSW 拆成 `flags[]` 里的 C0–C3、TOP 字节（`X86Enums.h:86-100`） | 没有对外的 FSW 打包函数。Linux 信号帧（`GuestFramesManagement.cpp:199-204`）和 WOW64 有现成写法 |
++| MXCSR | `CPUState.mxcsr` | **6 个异常标志位被丢弃**（读写都 `&0xFFC0`，`OpcodeDispatcher/Vector.cpp:3179-3184,3314-3321`）。只有 RC、FTZ（有 AFP 时还有 DAZ）映射到 FPCR（`JIT/MiscOps.cpp:110-139`）。dispatcher 入口**不会**按 `mxcsr` 重载 FPCR [推断：grep 不到] |
++| SSE/AVX | `xmm` 联合体（SVE256 时 `avx.data[16][4]`，否则 `sse.data[16][2]` + `avx_high[16][2]`） | `ReconstructXMMRegisters` / `SetXMMRegistersFromState`。SVE256 下被打断时 YMM 高半**没有溢出**（Linux 前端 `SignalDelegator.cpp:139-140` 的 TODO）。**不支持 AVX-512/EVEX**（`Frontend.cpp:863-865`） |
++| fs/gs 基址 | `fs_cached`、`gs_cached`（`CoreState.h:129-136`） | 直接读写 |
++
++**惰性标志位**：
++- 在 JIT 里，SF/ZF/CF/OF 放在宿主 NZCV，**CF 取反存放**；PF/AF 的原始值固定在 x26/x27（`Arm64Emitter.h:44-46`）。
++- 溢出到内存时，存进 `flags[]` 和 `pf_raw`/`af_raw`。
++- `ReconstructCompactedEFLAGS` 两种情况都能处理：`WasInJIT=true` 时从信号上下文的 PSTATE 和 x26/x27 计算，否则从内存计算。Linux 信号帧（`SignalDelegator.cpp:378`）和 WOW64（`Module.cpp:217,330`）都依赖它。
++- **所以惰性标志位在安全点可以换算成标准 EFLAGS。**
++- 但"块中间任意宿主 PC"不行：
++  - 冗余标志消除 pass（`IR/Passes/RedundantFlagCalculationElimination.cpp`）会删掉被后续指令覆盖的标志计算。
++  - x87 栈优化 pass 会把栈值暂存在寄存器里。
++  - 一条 x86 指令对应多条宿主指令。
++
++  因此块内被打断时的状态只是"尽力而为"。[推断]
++
++**要在分叉里改的：**
++
++| 改动 | 量级 |
++|---|---|
++| 安全点放在块入口（§2.3） | — |
++| dispatcher 进入时从 `mxcsr` 重建 FPCR | 50–150 行 |
++| 保留 MXCSR 异常位：读 FPSR 的累积位合并回 `mxcsr` | 300+ 行，可推迟 |
++| 补 SVE256 下 YMM 高半的溢出 | 几十行 |
++| 公开 FSW 打包函数 | 几十行 |
++| 迁移场景禁用 `X87ReducedPrecision`（`Config.json.in:668-675`），否则 x87 用 64 位 double 存值，快照会丢精度 | 配置项 |
++
++### 2.2 FEX 会不会私自分配 guest 可见内存
++
++**结论：不会映射 guest 可见内容；FEXCore 自己的内部分配大多可以交给宿主管理。** [源码]
++
++**guest 可见的东西都在前端**：VDSO（`VDSO_Emulation.cpp`）、栈、sigreturn 跳板（`GuestFramesManagement.cpp:527,658`）、TLS。vsyscall 页不映射，在解码器里直接替换（`Frontend.cpp:1388-1404`）。thunk 需要前端主动启用，**我们不用 thunk**：它把调用转发到宿主库，宿主库的状态不进快照。
++
++**FEXCore 内部的分配**（不对 guest 可见，但占同一个进程的 VA）：
++- 共享代码缓冲：RWX，末页 PROT_NONE（`SharedCodeBufferManager.cpp:20-31`）。
++- dispatcher。
++- LookupCache：按 `VirtualMemSize/4K*8` 预留，默认 2^36（`LookupCache.cpp:27-41`）。
++- JIT 临时缓冲。
++- `InternalThreadState`：带 4K 中断页。
++- 代码缓存映射（`CodeCache.cpp:706-715`）。
++
++**绕过钩子的调用**，需要在分叉里改成走钩子（100–300 行）：
++- `VirtualProtect` 直接调 `::mprotect`，`VirtualDontNeed` 直接调 `::madvise`（`AllocatorHooks.h:127-147`）。
++- `CodeCache.cpp:981` 的 `::mremap`。
++- `Allocator.cpp:125,268,311-350` 的 `/proc/self/maps` 读取和 `StealMemoryRegion`。
++- `PR_SET_VMA` 命名，`PR_GET_MDWE`（`SharedCodeBufferManager.cpp:76`）。
++
++**地址空间约束**：
++- guest RIP 直接当宿主指针解码，访存没有基址寄存器（`Core.cpp:518,544`）。**guest 地址 = 宿主地址。** vmia 的 guest arena 在 16–80 TiB，宿主地址与 guest 同址（`core/mm/mm.h:67-104`），两边兼容。
++- `Setup48BitAllocatorIfExists` 会把 FEX 自己的分配赶到 47 位以上（`Utils/Allocator.h:71-77`）。这一步由前端主动调用；嵌入时可以改为由 vmia 的 VA 管理器给 FEX 划一个区域。
++- 如果以后走 22-single-process 的"窗口"地址空间（guest 地址 ≠ 宿主地址），FEX 要加基址寄存器，改动 3k–8k 行，侵入性大。[推断] **不建议。**
++
++### 2.3 线程暂停、异步信号、指令边界
++
++**结论：FEX 现在有三套打断机制，只有"块入口门铃"能给出指令边界的精确状态，而它只在 Windows 构建里开启。放开它就能接上我们的安全点和 kick。** [源码]
++
++**三套机制：**
++1. **Linux 前端的 pause/stop**：`tgkill(SIG63)`，在信号处理里把 PC 改到 pause handler（`SignalDelegator.cpp:472-555`）。恢复时**回到原宿主 PC**，不在指令边界，RIP 也不重建。**不适合做快照。**
++2. **延迟信号**：FEX 内部临界区里，`DeferredSignalRefCount` 大于 0 时，信号先入队，把 `InterruptFaultPage` 设成 PROT_NONE；临界区结束时 `str zr` 触发 SIGSEGV，再派发（`SignalDelegator.cpp:630-703`，`Dispatcher.cpp:253-286`）。这是 FEX 自己的机制，**我们的信号层要实现它**。
++3. **块入口检查**：
++   - `NeedsPendingInterruptFaultCheck` 为真时，每个块入口都写一次中断页（`JIT/JIT.cpp:778-790`）。目前只有 gdbserver 打开它（`Core.cpp:366-370`）。
++   - `#ifdef _WIN32` 下，每个块入口执行 `ldr SuspendDoorbell; cbz; brk #0xCAFE`（`JIT.cpp:793-801`；字段 `CoreState.h:474-477` 也只在 `_WIN32` 下存在）。
++   - WOW64 注释明确说："中断只发生在块开头，所以重建出的状态完全准确"（`WOW64/Module.cpp:449-466`）。
++
++**接上 vmia 的方案**：
++- 把 `SuspendDoorbell` 和块入口检查从 `_WIN32` 放开成运行时配置。
++- 陷入点（Linux/macOS 上是 SIGTRAP，Windows 上是 SEH）调 vmia 的 `safe_point`。此时 CPUState 精确，RIP 等于块入口。
++- kick = 置门铃，再发一个宿主信号，把阻塞在 syscall 里的线程叫醒。这和现在 `x86_shadow_request_safe_point` 的语义相同：`engine/shadow/x86_64.h` 的 safe_point、kick，以及 aarch64 引擎"只在指令起点改道"的规则（`engine/shadow/aarch64.h:229-239`）。
++- 代价：每个块多一次 load 和一次分支。[推断] 开销和 vmia aarch64 影子引擎的块入口检查相当，可以接受。
++- 改动 200–500 行。还要核实 multiblock 内部回边是否经过检查点；如果不经过，长循环会让 kick 延迟无界。[推断]
++
++**异步信号投递**：所有 guest 信号都在安全点由 core 投递（`kernel_signal_deliver`）。FEX 的信号帧代码不用。帧由 `abi/x86_64/signal_frame.c` 构造，FEX 侧只需要 GuestContext 的导出导入（§2.1）。
++
++**同步故障**（guest 访存 SIGSEGV、#UD、int3）：
++- 从宿主 PC 调 `RestoreRIPFromHostPC`。
++- 元数据只在"可能有副作用的指令"上发射（`Core.cpp:640-642`）。访存指令都有，所以**故障地址对应的 RIP 是精确的**。
++- 但同一块内此前的寄存器和标志状态，受 §2.1 那几个 pass 影响，可能不精确。
++- 原生 Linux 对 guest SIGSEGV 的处理程序看到的 `uc_mcontext` 是精确的；在 FEX 下，FEX 的 Linux 前端也只是"尽力而为"。[推断] 现实中多数程序只看 `si_addr` 和 RIP，影响有限。这是一个**已知语义差异**，不影响快照：快照只在安全点取。
++
++### 2.4 CPUID、rdtsc、rdrand、AVX 能否由外部控制
++
++**结论：部分能；要完全符合 vmia 的 `GuestCpuModel`，需要分叉加钩子（共 300–600 行）。** [源码]
++
++**CPUID**：
++- 运行时调用 `CPUIDEmu`，dispatcher 经 `Frame->Pointers.CPUIDObj/CPUIDFunction` 调用（`Dispatcher.cpp:563-605`），没有编译期常量折叠。所以换掉这两个指针就能注入 vmia 的 `guest_cpu_x86_cpuid`。这是 hack，正式做法应在分叉里加回调。
++- 厂商是编译期定的（`CPUID.cpp:456-470`）。
++- AVX、AVX2、FMA、F16C、BMI1/2、XSAVE 全挂在同一个 `SupportsAVX()` 上（`CPUID.cpp:499-516,715-720`），要拆开。
++- **关键约束**：译码器认什么指令，和 CPUID 报告什么，必须一致。FEX 关掉 AVX 时不加载 VEX 表（`Frontend.cpp:82-88`）。拆开 BMI 后，也要相应让译码器把 BMI 指令当 #UD，这才符合 vmia `abi/isa_policy.h` 的 run/emulate/forbid 语义。
++
++**rdtsc**：
++- `CycleCounter` 直接 `mrs CNTVCT_EL0`。频率低于 1 GHz 时左移 `TSCScale` 位（`JIT/ALUOps.cpp:91-104`，`Core.cpp:94-101`）。
++- 没有偏移，没有钩子。迁移后 TSC 会跳变。
++- 改法：在 `CpuStateFrame` 里加每进程的 `tsc_offset`/`tsc_mul`，或者走回调（100–200 行）。语义对齐 vmia 现在的模拟模式："guest 单调纳秒按 1 GHz"（`engine/shadow/x86_64.c:465,481`）。
++
++**rdrand**：有 FEAT_RNG 时用 `RNDR`，否则调 `Pointers.RDRANDFallback`（`JIT/MiscOps.cpp:299-336`）。forbid 策略要靠 CPUID 不报告这一位，再让译码器出 #UD。
++
++**AVX-512**：FEX 不支持。**所以跨引擎迁移的 CPU 基线最多到 `x86-64-v3`**（`abi/cpu_model.h:32-41`）。
++
++**vmia 侧**：`arch/x86_64/insn_policy.c:196,216` 的 CPUID/XGETBV 模拟先执行宿主指令再交给模型改写，在 ARM 宿主上必须改成纯模型实现。
++
++### 2.5 SMC 改由外部写监视驱动
++
++**结论：满足。** [源码] 把 `SMCChecks` 设成 `none`，同时实现 `SyscallHandler::MarkGuestExecutableRange`，回调里对页调用 `shadow_watch_arm`。写故障进 `shadow_watch_fault` 后，经 `ShadowWatchOps.drop_code` 调 FEX 的两个 Invalidate（持独占锁）。这正是 WOW64 `InvalidationTracker` 的形状。
++
++**需要注意的两点：**
++1. **写当前正在执行的块**：用 `IsAddressInCurrentBlock` 判断后，让当前指令以单指令块重新执行（Linux 前端 `SyscallsSMCTracking.cpp:119-131`，WOW64 `Module.cpp:926-936`）。
++2. **其他线程**：失效只解除块链接、删查找表项。别的线程若正在执行旧块，会跑完这个块才离开。[推断] 这和 x86 的跨线程 SMC 语义（没有同步就不保证可见）一致。
++
++**页粒度**：`shadow_watch_init` 的 `page_size` 参数在 16K 宿主上必须是 16K，与 guest 的 4K 语义无关，见 §2.7。
++
++### 2.6 内存序：FEX 的 TSO 模拟
++
++**配置项**（`Config.json.in:607-667`，`Source/Interface/Context/Context.h:455-479`）[源码]：
++
++| 配置项 | 默认 | 作用 |
++|---|---|---|
++| `TSOEnabled` | 开 | GPR 访存用 acquire/release 指令 |
++| `VectorTSOEnabled` | 关 | 向量访存也做 TSO：`ldr`+`dmb ishld` / `dmb ish`+`str` |
++| `MemcpySetTSOEnabled` | 关 | REP MOVS/STOS 也做 TSO；打开时 CPUID 隐藏 ERMS |
++| `HalfBarrierTSOEnabled` | 开 | 未对齐访问回补成"普通访存 + 屏障" |
++| `StrictInProcessSplitLocks` | 关 | 跨 16 字节或缓存行的原子用进程内全局锁 |
++| `KernelUnalignedAtomicBackpatching` | 开 | — |
++
++另有 `VolatileMetadata` / `ExtendedVolatileMetadata`：读 PE 的 volatile metadata，按模块或地址范围关闭或强制 TSO，只对 Windows PE 有意义。**本提交里没有 `ParanoidTSO`，也没有按单线程自动关 TSO 的逻辑**（grep 无结果）。
++
++**指令选择**（`JIT/MemoryOps.cpp:767-850`）：
++- 有 LRCPC2（`SupportsTSOImm9`）时用 `ldapur`/`stlur` 加 imm9 偏移；只有 LRCPC 时用 `ldapr`；ARMv8.0 时用 `ldar`。
++- 每条指令旁留一个 `nop` 槽，供回补成屏障。
++- **以 RSP 为基址的访存不做 TSO**（`OpcodeDispatcher.h:1671-1673`）。
++
++**未对齐原子**：SIGBUS 或 Windows 的对齐异常进入 `HandleUnalignedAccess`（`Source/Utils/ArchHelpers/Arm64.cpp:1932` 起）。CAS、LSE 原子、LDAXR/STLXR 用软件 CAS 模拟；LDAR/STLR 回补成半屏障或非原子形式。
++
++**硬件 TSO**：`SetHardwareTSOSupport(true)` 会关掉以上全部软件模拟。打开硬件 TSO 由**前端**调 `prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_TSO)`（`FEXInterpreter.cpp:273-299`，常量在 `Utils/PrctlUtils.h:16-27`）。这是 Asahi 的下游内核补丁：在 Apple 芯片上翻转 ACTLR_EL1 的 TSOEN 位（[文档] <https://lore.kernel.org/asahi/20240411-tso-v1-1-754f11abfbff@marcan.st/T/>）。
++
++**取舍** [推断]：
++- **硬件 TSO**：正确，代价最低。ASPLOS 2026 的测量是多数情况下比 ARM 模式慢 3% 以内（<https://www.cs.tau.ac.il/~mad/publications/asplos2026-TSO.pdf>）。
++- **LRCPC/LRCPC2**：GPR 访存正确，代价比普通访存高。
++- **默认关闭向量和 memcpy 的 TSO**：用向量指令或 `rep movs` 实现发布语义的代码理论上会出错，换来明显的性能。
++- **半屏障回补**：被回补的那条指令永久失去原子性，换来不再频繁 SIGBUS。
++- **对快照的意义**：TSO 模式是执行策略，不进 GuestContext，不影响迁移。
++
++**各宿主能否用硬件 TSO：**
++- **Linux arm64**：只有 Apple 芯片加 Asahi 内核可以。主线内核是否合入了这组补丁，没有查到确认。其他 ARM 服务器没有这个硬件位。[文档]
++- **Windows ARM64**：没有公开的硬件 TSO 接口。FEX 在 Windows 上的唯一硬件路径要经过 Wine 的 UnixLib（宿主是 Linux）调 prctl（`Source/Windows/Common/TSOHandlerConfig.h:13-30`），在真 Windows 上返回 false（`Source/Windows/Common/FEXUnixLib.cpp:99-109`）。微软公开的 Prism 选项也只有多核严格度、SMC、RWX 等开关（<https://learn.microsoft.com/en-us/windows/arm/apps-on-arm-program-compat-troubleshooter>）。[源码 + 文档]
++- **macOS**：用户态没有公开的 TSO 开关，Rosetta 2 用的是私有机制。不过 Apple 工程师的补丁说明，在 **macOS 14.4 及以后、Hypervisor/Virtualization 框架里的虚拟机中**，guest 内核可以设置 TSOEN（<https://lore.kernel.org/all/20240410211652.16640-1-zayd_qumsieh@apple.com/T/>）。[文档] 所以 macOS 上要拿到硬件 TSO，只能走虚拟机，见 §2.7。
++
++### 2.7 macOS 宿主
++
++FEX 全仓库没有一处 `__APPLE__`、`__MACH__` 或 Darwin 代码。顶层 CMake 只接受 Linux 和 Windows（`CMakeLists.txt:93-96`）。[源码]
++
++**(a) 16K 宿主页上的 4K 页语义**
++
++- **FEX 的现状**：`FEX_PAGE_SIZE = 4096` 是 `constexpr`（`Utils/TypeDefines.h:6-11`，注释："FEX assumes an operating page size of 4096"），全代码大约 200 处引用。`InternalThreadState` 按 4K 对齐，中断页也是 4K（`InternalThreadState.h:90,125`）。在 16K 页上对中断页做 mprotect，会连带保护同一个 16K 页里的 `CPUState`，直接出错。[源码 + 推断]
++- **Asahi 为什么用 muvm**：Linux 不能在同一个内核里给不同进程用不同页大小，但可以虚拟化一个 4K 页的 arm64 内核。FEX 只支持 4K 页内核，所以 Asahi 在 muvm（基于 libkrun 的微型虚拟机，透传 GPU 和输入设备）里跑一个 4K 内核，再在里面跑 FEX，并把 FEX 注册为 binfmt（<https://docs.fedoraproject.org/ca/fedora-asahi-remix/x86-support/>，<https://github.com/AsahiLinux/muvm>）。[文档]
++- **vmia 的现状**：`guest_abi_check_host_page` 要求宿主页能整除 guest 页（`abi/guest_abi.h:92-96`），所以 x86-64 guest 在 16K 宿主上会被直接拒绝。macOS 现在靠 Rosetta 跑 x86_64 worker（`worker/darwin_x86_64.c:685`），XNU 会给转译进程 4K 页。
++
++**两条路线：**
++
++**路线 1：进程内，core mm 在软件里提供 4K 语义。** core 的 mm 要做的事：
++- 记录 4K 粒度的 VMA 和保护位，宿主上按 16K 实际映射。
++- **保护位**：一个 16K 宿主页里的 4 个 guest 页权限不同时，宿主按"最宽"设置，比较窄的那部分由引擎拦截。拦截做法有两种：一是 FEX 在访存前查一张 4K 权限位图（每次访存多一次 load 和分支）；二是宿主按"最严"设置，然后在故障处理里模拟这次访问。
++- **文件映射**：偏移不是 16K 对齐的 `MAP_PRIVATE`，只能复制内容；`MAP_SHARED` 要回退成在 msync/munmap 时写回，语义会弱化。
++- **`mmap` 地址提示和 `MAP_FIXED`**：在 4K 对齐但不是 16K 对齐的地址上，要拆分和合并宿主页。
++- **watch.c**：用 16K 粒度武装，故障时按 4K 判断是否命中代码页。
++- **brk、栈 guard 页**：在 4K 上维护。
++
++估计 core mm 需要 2k–4k 行，FEX 侧把 `FEX_PAGE_SIZE` 改成运行时值、按宿主页对齐内部结构，再加可选的 4K 权限检查，需要 1k–3k 行。语义只能做到"大多数程序察觉不到"。[推断]
++
++**路线 2：虚拟机。** 对应 `refactor/22-single-process.md` 的"地址空间提供者 (c)"：用 Hypervisor.framework 起一个轻量 VM，stage-1 用 4K 粒度，core 和 FEX 都跑在 VM 里。这样既有真 4K 页，也能拿到 TSOEN 硬件 TSO（§2.6），等于把 Linux arm64 原型原样搬进去。代价：
++- 宿主调用变成 VM exit，按 22 号文档的估计是 1–3 µs。
++- vmia 还没有 HVF 地址空间提供者。
++- Apple 芯片的 HVF 是否在所有机型上都支持 4K stage-1 粒度，需要实机确认。[推断]
++
++**时间压力** [文档]：Apple 宣布 macOS 27 是最后一个完整支持 Rosetta 2 运行 Intel 应用的版本，之后只为部分老游戏保留子集（<https://developer.apple.com/news/?id=w5ngl9k2>）。vmia 现在的 macOS x86 方案（Rosetta 下的 x86_64 worker）因此有明确的寿命。
++
++**(b) x18 被保留**
++
++FEX 的 64 位 guest 寄存器表（非 ARM64EC 构建）把 **r18 放在动态 RA 和 `PreserveAll_Dynamic` 里**（`Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp:79,86`，本次 grep 复核）。JIT 注释写着 "r18 = Platform Register (Matters if we target Windows or iOS)"（`JIT.cpp:921`）。ARM64EC 表和 32 位 guest 表不含 x18（`Arm64Emitter.cpp:117-155,231-266`）。[源码]
++
++macOS 上 x18 是平台保留寄存器，内核会在上下文切换时清零它。所以必须从 `x64::RA` 和两张 Dynamic 表里去掉 r18，并核对 `RAPairs`。改动只有几十行，但会少一个动态寄存器，性能影响很小。[推断]
++
++**(c) MAP_JIT 的按线程 W^X**
++
++- **FEX 的现状**：代码缓冲是 RWX 映射（`SharedCodeBufferManager.cpp:20-31,59-80`，注释承认在 MDWE 下会失效，并提到"每次写都 mprotect"或双映射两种方案）。JIT 运行时会原地回补代码：块链接、TSO 的 `nop` 槽回补、未对齐访问回补。仓库里没有 `MAP_JIT` 和 `pthread_jit_write_protect_np`。[源码]
++- **macOS 的要求**（Apple 平台规则）：`MAP_JIT` 区域的 W 和 X 权限**按线程**切换。一个线程切到可写时，其他线程仍然看到可执行。
++- **改法** [推断]：
++  - 所有写代码的路径（编译器发射、块链接、各种回补、失效时的解链）都包进 `pthread_jit_write_protect_np(0) … (1)`，然后 `sys_icache_invalidate`。
++  - 回补发生在 SIGBUS 处理程序里，要确认在信号上下文中切换 W^X 是安全的。
++  - 另一种做法是 FEX 注释里说的双映射：一份 RW 视图加一份 RX 视图。vmia 的 x86 影子引擎已经是 W^X 双视图（`engine/shadow/x86_64_internal.h:9-33`），可以复用这个思路。
++  - 改动 300–800 行。
++
++**(d) 其余 Darwin 移植**：futex 换成 `__ulock_wait`/`os_sync_wait_on_address`（`WritePriorityMutex.h:276-294`）；`mremap`、`MAP_FIXED_NOREPLACE`、`/proc/self/maps`、`prctl` 都要替换；Mach 异常和 BSD 信号的差异也要处理。合计 2k–5k 行。[推断]
++
++### 2.8 Windows ARM64 宿主
++
++这里说的是 vmia 自己的 worker，用原生 ARM64 PE 的方式跑 x86-64 guest。它不是 Wine 那种 ARM64EC 进程。[源码 + 推断]
++
++1. **x18 是 TEB 指针**：和 macOS 一样，必须从 x64 RA 表里去掉 r18。FEX 现有的 Windows 构建是 ARM64EC（用 EC 专用的寄存器表）或 WOW64（32 位 guest 表）。"**原生 ARM64 PE + 64 位 guest**"这个组合 FEX 从没做过，需要新增一个构建形态。
++2. **异常走 SEH**：信号层改成向量化异常处理（VEH）。照搬 WOW64 和 ARM64EC 的 `ResetToConsistentState`：依次处理 callret 越界、JIT guard、写监视、`brk #0xCAFE` 门铃、对齐异常，其余重建状态后交给 core。vmia 的 `worker/win32_aarch64.c` 已经有 aarch64 guest 的异常路径，可以复用其结构。
++3. **JIT 内存**：FEX 在 `_WIN32` 下用 `VirtualAlloc` 的 `PAGE_EXECUTE_READWRITE`（`AllocatorHooks.h:48-63`），要确认在目标 Windows 策略下允许 RWX；不允许就改双映射。
++4. **TSO**：只能用软件 TSO（§2.6）。高通 Snapdragon X 都有 LRCPC/LRCPC2。[推断]
++5. **页大小**：Windows ARM64 是 4K 页，没有 16K 问题。
++6. **fork**：Windows 没有 fork，vmia 有自己的 fork 方案。FEX 有 `LockBeforeFork`/`UnlockAfterFork`（`Context.h:125`）。重建子进程时，FEXCore 的状态不应复制：代码缓存可以丢，子进程里重新 `CreateNewContext`，然后从 GuestContext 恢复线程状态。这一点和快照恢复是同一条路径，正好互相验证。
++7. **工具链**：FEX 的 Windows 构建要求 clang/llvm-mingw（`CMakeLists.txt:99-105`）。vmia 的 Windows worker 用什么工具链，要先对齐。
++
++### 2.9 构建：交叉编译和体积
++
++**本次实测** [实测]：
++- **环境**：clang 18 + lld，在 x86-64 容器里交叉编译到 `aarch64-linux-gnu`。sysroot 由 ports.ubuntu.com noble arm64 的 libc6、libstdc++-13 等 deb 包拼成。用 FEX 自带的 `Data/CMake/toolchain_aarch64.cmake`，Release 配置，`-DTUNE_CPU=none -DTUNE_ARCH=generic`。4 核约 80 秒。
++- **zig**：本机没有安装，没有测试。[推断] FEX 只要求 clang 和 CMake，`zig cc`/`zig c++` 本质上是 clang 加自带的 libc++ 和 sysroot，应该可行。但 FEX 用了 `fextl` 和 rpmalloc 替换分配器，libc++ 的静态链接组合需要实测。
++
++| 产物（字节） | 非 LTO | LTO | Ubuntu PPA 2612 |
++|---|---|---|---|
++| `libFEXCore.a` | 5,394,226 | 4,878,214（含 bitcode） | — |
++| `libFEXCore.so` | 3,008,680 | 3,089,504 | 3,095,152 |
++| FEXInterpreter（`FEX`） | 4,444,256 | 4,538,424 | 4,587,912 |
++| 最小嵌入程序（只链 FEXCore，`--gc-sections -s`） | 3,171,392（动态 libstdc++）/ 3,748,976（静态 libstdc++） | — | — |
++| `libarm64ecfex.dll` / `libwow64fex.dll` | — | — | 6,352,896 / 5,701,632 |
++
++最小嵌入程序只调用 `CreateNewContext`、`InitCore`、`CreateThread`、`ExecuteThread`，没有未解析的符号，说明 FEXCore 能独立静态链接。**worker 体积大约增加 3–4 MB。** 其中约 1.3 MB 是 x86 指令表里的指针（`.data.rel.ro`），在 PIE 下会产生大量重定位。
++
++**依赖**：
++- FEXCore 只链 `fmt`、`xxhash`、`FEXHeaderUtils`、`CodeEmitter`（FEX 自己的 ARM64 汇编器，header-only）、`cephes_128bit`、`SoftFloat-3e`、`unordered_dense`，以及 rpmalloc 分配器（`FEXCore/Source/CMakeLists.txt:116-137,263`）。
++- vixl 和 zydis 只在开启反汇编器或模拟器时需要。jemalloc_glibc 只用于 thunk，可以关掉。
++- **必须保持关闭** `ENABLE_GLIBC_ALLOCATOR_HOOK_FAULT`（`CMakeLists.txt:48`，默认关）：它会让 glibc 的 malloc 故意崩溃。
++
++**C++ 运行时**：vmia 是 C 代码库，引入 FEXCore 就会引入 C++ 运行时（libstdc++ 或 libc++）。建议只在 FEX 引擎这一个编译单元里写 C++ 胶水，对 core 只暴露 C ABI（`engine/fex/*.cpp` 对外 `extern "C"`）。
++
++### 2.10 许可证
++
++[源码，均读自本地文件]
++- FEX 仓库和 FEXCore 都是 **MIT**（`LICENSE`、`FEXCore/LICENSE`，Copyright 2019 Ryan Houdek），源文件带 `SPDX-License-Identifier: MIT`。
++- 实际进入二进制的依赖都是宽松许可：
++
++| 依赖 | 许可证 |
++|---|---|
++| fmt | MIT |
++| xxHash | BSD-2 |
++| SoftFloat-3e | BSD-3 |
++| cephes | BSD 声明 |
++| unordered_dense | MIT |
++| rpmalloc | 0BSD / Unlicense / 可选 MIT |
++| vixl（可选） | BSD-3 |
++
++- 没有 copyleft。
++- **其他约束**：
++  - 保留 MIT 和 BSD 的版权声明（第三方声明文件）。
++  - 不要启用 thunk：一是会把宿主库状态带进来，破坏快照；二是 thunk 要用宿主的 GL/Vulkan 库，许可和分发另算。
++  - 不要分发 FEX 的 RootFS 镜像：那是各发行版的内容，许可各异。
++
++---
++
++## 3. core 按 ELF 分派
++
++### 3.1 现状 [源码]
++
++**已经是按进程的部分：**
++- `KernelProcess.machine`（取 ELF 的 `e_machine` 值：`GUEST_X86_64=62`、`GUEST_AARCH64=183`）和 `KernelProcess.abi`（`core/task/task.h:25-108`，`core/types.h:14`）。
++- syscall 描述表按 `machine` 选择（`core/syscall_table.c:281-283`）。
++- 信号帧经 `process->abi->signal_frame_push/pop` 构造（`core/task/sys_signal.c:513-533,825`）。
++- clone 参数解码按 machine 区分（`core/task/sys_task.c:68-74`）。
++- vfork 显式复制 abi（`core/task/vfork.c:143`）。
++- 宿主 fork 后进程结构整体复制。
++
++**还是全局或编译期写死的部分：**
++- **`GuestContext`**：每个 worker 只编译一种架构（`abi/guest_abi.h:8-10`，`abi/x86_64/context.h`、`abi/aarch64/context.h`）。
++- **syscall 入口**：`linux_x86_64_syscall` 和 `linux_aarch64_syscall`（`core/syscall.c:1345-1351`）由 worker 写死调用。
++- **ELF 检查**：`core/task/elf.c:101-105` 要求 `header.machine == machine`，`machine` 由调用者传入。各 worker 都写死，例如 `worker/linux_x86_64.c:789,1489,1596`、`host/darwin/darwin_guest.c:767,800`。不匹配就返回 `-ENOEXEC`（`core/task/program.c:11`）。
++- **引擎选择**：只有 Linux 宿主有函数表 `LinuxEngine`（`host/linux/engine.h:93-126`），唯一的实现是 `linux_shadow_engine`（`host/linux/shadow_x86_64.c:613-625`）。`start_engine` 直接返回它（`worker/linux_x86_64.c:1237-1241`）。
++- **`ExecHooks`**：进程级的全局变量（`core/task/exec_hooks.h:24-38`）。
++- **快照**：HEADER 节记录的是**整个快照一个** machine（`core/snapshot/snapshot.c:534-546`）。恢复时 machine 不同返回 ENOEXEC，page_size 不同返回 EINVAL（`:1234-1258`）。
++- **设计文档**：`refactor/05-engine.md:321-341` 已经设计了 `guest_abi_for(e_machine)` 和 `engine_for(abi)`，没有实现。`REFACTOR_PLAN.md:91` 写着"不做跨架构翻译"，本方案需要更新这一条决策。
++
++### 3.2 改动点
++
++规则：**fork 继承架构，execve 可以换架构。**
++
++| # | 改动 | 位置 |
++|---|---|---|
++| 1 | **ABI 注册表**：新增 `const GuestAbi *guest_abi_for(uint16_t e_machine)`。worker 不再写死 `.abi = &guest_abi_x86_64`（`worker/linux_x86_64.c:1538` 等）。 | `abi/guest_abi.{h,c}` |
++| 2 | **GuestContext 改名并按架构分型**：`X86GuestContext` / `A64GuestContext`。core 边界用带标签的 `GuestContext { uint16_t machine; union {...}; }`，或者让 core 只经 `abi->context_*` 访问。两种布局都要在同一个二进制里可用。 | `abi/*/context.h`、所有 `GuestContext` 使用点 |
++| 3 | **统一 syscall 入口**：`kernel_syscall(task, ctx)` 按 `task->process->machine` 分派到两个 switch（`core/syscall.c` 约 `:790-960` 和 `:1059-1068`）。两个旧入口保留为薄包装。 | `core/syscall.c` |
++| 4 | **引擎注册表**：把 `LinuxEngine` 推广成跨宿主的 `Engine`（`refactor/ARCHITECTURE.md:257-274` 的目标接口）。`engine_for(machine, host)` 返回 shadow-x86、shadow-a64 或 fex-x86，宿主不能运行该架构时返回 NULL。`ExecHooks` 从全局变量移进 `KernelProcess`（或引擎实例），`x86_64_shadow_handle_syscall` 这类链接期符号改成引擎回调。 | `host/linux/engine.h`、`core/task/exec_hooks.h`、各 worker |
++| 5 | **execve**：先按 §4 的规则选出候选文件，读它的 `e_machine`，再用 `guest_abi_for` 和 `engine_for` 解析。`kernel_program_prepare` 不再接收外部的 `machine`，而是返回解析结果；只有在没有可用引擎时才返回 `ENOEXEC`。解释器（`PT_INTERP`）必须和主程序同架构，否则返回 `-ELIBBAD`（保留 `program.c:15-17` 的行为）。 | `core/task/program.c`、`core/task/elf.c`、`worker/*:exec_program` |
++| 6 | **换架构的 execve 流程**：到 execve 提交点时，Linux 语义已经保证只剩一个线程，地址空间也会被替换。所以流程是：旧引擎 `detach`（丢掉代码缓存和线程状态）→ `linux_memory_reset` → 切换 `process->machine`、`abi` 和 `signal_layout` → 新引擎 `init` 和 `attach` → `linux_program_install`（auxv、vDSO 按新架构生成，`core/task/vdso.c` 已经两种都有）→ `enter`。**这是唯一的换引擎点**，不需要支持"运行中切换"。 | `worker/*:exec_program`（`worker/linux_x86_64.c:784-829`） |
++| 7 | **fork/clone/vfork**：继承 `machine`、`abi` 和引擎。FEX 引擎在宿主 fork 前后调 `LockBeforeFork`/`UnlockAfterFork`。Windows 那种重建式 fork 走"新建 Context + 从 GuestContext 恢复线程"的路径，和快照恢复复用。 | `core/task/vfork.c`、引擎 fork 钩子 |
++| 8 | **按进程呈现架构**：`uname().machine`、`/proc/cpuinfo`、`/proc/self/auxv`、`AT_HWCAP`/`AT_PLATFORM` 由 `process->machine` 和该架构的 `GuestCpuModel` 决定（`abi/cpu_model.h:297` 的 `guest_cpu_auxv`）。`/proc/<pid>/exe` 指向实际执行的那一层文件。 | `core/fs/proc*`、`core/task/auxv` |
++| 9 | **页大小**：`GuestAbi.page_size` 已经按架构区分（x86-64 是 4K，aarch64 是 16K，`guest_abi.h:47-51`）。`guest_abi_check_host_page` 改为询问引擎"能否在这个宿主页上提供该 guest 页语义"。在 16K 宿主上，FEX 引擎回答"能"的前提是 §2.7 的路线 1 已经完成。同一个实例里，x86 进程（4K）和 aarch64 进程（16K）的 mm 粒度各不相同，mm 要按进程取 `abi->page_size`。 | `abi/guest_abi.h`、`core/mm` |
++| 10 | **快照**：HEADER 里的 machine 下放到每个进程（`SNAPSHOT_PROCESS` 节新增 `machine` 和 `cpu_model` 引用），HEADER 只保留实例级信息。恢复时逐个进程 `engine_for(machine, 新宿主)`。 | `core/snapshot/snapshot.{h,c}` |
++| 11 | **ptrace、core dump、`/proc/pid/syscall`** 等按目标进程的 machine 格式化。gdbstub 按进程报告目标描述。 | 相应模块 |
++
++**改动规模** [推断]：core 和 abi 约 1.5k–3k 行，多数是机械性的改名和下放；worker 装配和引擎注册表约 1k 行。按 `refactor/16-shared-translation-layer.md`，热路径禁用函数指针。这些分派都在 syscall、exec 等冷路径上，不受这条限制。
++
++---
++
++## 4. 多架构 rootfs
++
++### 4.1 上游方案对比
++
++| 方案 | 机制 | 文件冲突的处理 | 选择 | 用于我们的问题 |
++|---|---|---|---|---|
++| **Debian multiarch** | 库放进三元组目录 `/usr/lib/x86_64-linux-gnu`、`/usr/lib/aarch64-linux-gnu`；包标注 `Multi-Arch: same/foreign/allowed` | 库按路径区分，**可执行文件（`/usr/bin/*`）只能装一种架构** | 程序路径决定架构 | 库层面现成可用，但 `/usr/bin` 冲突无法在单棵目录树里解决 |
++| **multilib**（Fedora/RHEL） | `/lib64` 和 `/lib`（32 位） | 只解决同 ISA 的 32/64 位，可执行文件同样冲突 | — | 不适用于跨 ISA |
++| **binfmt_misc + qemu-user** | 内核按魔数或扩展名把 exec 转给解释器。`F` 标志在注册时预打开解释器，所以在 chroot 里也能用（[文档] Linux `Documentation/admin-guide/binfmt-misc.rst`） | 通常把外来架构的整棵 rootfs 放进 chroot，或用 `QEMU_LD_PREFIX`/`-L` 指向前缀 | **按文件内容** | "execve 读 `e_machine` 选引擎"就是 binfmt 的思路，只是我们在 core 里做，不靠宿主内核 |
++| **FEX 叠加 rootfs** | `FileManager::GetEmulatedPath`：绝对路径先查 thunk 覆盖表，再在 `RootFS + path` 下找，找不到就回落到宿主路径（`Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp:455-485`，本次复核）。会检测 rootfs 是否是 multiarch 布局（`:59`）。镜像格式是 SquashFS 或 EroFS（[文档] <https://wiki.fex-emu.com/index.php/Development:Setting_up_RootFS>） | **x86 rootfs 层优先，宿主 arm64 系统兜底**，只对 FEX 进程生效 | FEX 进程看 x86 层，原生进程看宿主 | 最接近我们的需求。差别在于 FEX 的"下层"是宿主真实系统，我们的两层都在镜像里 |
++| **Apple universal binary** | 一个 Mach-O 文件里装多个架构切片，内核在 exec 时选原生切片 | 不冲突：同一路径、同一文件 | **原生优先** | 我们要的语义，只是我们在目录层面做，不改 ELF |
++
++### 4.2 设计："双层 rootfs"
++
++**镜像结构**（扩展 ELFROOT3，`core/fs/imagefs.h:13-40`）：
++- 一个镜像有三个只读下层：`common`、`x86_64`、`aarch64`。另有一个**两种架构共用**的可写上层（`core/fs/overlayfs.h`，用 OCI 格式的 whiteout）。
++- **生成**：用同一份发行版快照，分别生成 x86-64 和 aarch64 两棵完整的树，然后按路径和内容哈希去重：
++  - 两边路径相同、内容也相同的文件进 `common`（`/etc`、`/usr/share`、脚本、Python 源码等，这是大头）；
++  - 路径相同但内容不同的（ELF、`ld.so.cache`、`/usr/lib/python3*/_sysconfigdata*`、依赖架构的配置）分别进 `x86_64` 和 `aarch64`；
++  - 只有一边有的路径（例如 `/lib/ld-musl-x86_64.so.1`）进对应架构层。
++- **架构视图**：`view(A)` = `upper` 叠加在 `A` 层上，再叠加在 `common` 上。
++
++**读文件时看到哪一层：按进程自己的架构。**
++- 进程有 `process->machine`，它所有的路径解析（`open`、`stat`、`readlink`、`getdents`、`mmap` 文件等）都在 `view(machine)` 里进行。
++- 原因：
++  1. **动态加载必须自洽**。x86 的 `ld-linux-x86-64.so.2` 打开 `/usr/lib/libz.so.1`，在 Alpine 这类非 multiarch 发行版上，这个路径对两种架构**是同一个路径**，必须拿到 x86 那份。
++  2. `ldd`、`file`、包管理器校验、`/proc/self/exe` 和自身文件的哈希，都应该和自己的架构一致。
++- 对 Debian multiarch 布局，库路径本来就不冲突。视图规则依然成立，只是冲突主要剩在 `/usr/bin`、`/usr/sbin`、`/usr/libexec`。
++- `getdents` 列目录时，返回 upper、`A` 层、common 的并集。**另一种架构独有的文件不可见。** 例如 x86 进程看不到 `/lib/ld-musl-aarch64.so.1`。如果需要"看见全部"，可以提供一个只读的诊断挂载点，例如 `/.vmia/arch/aarch64/`。[推断]
++
++**execve 时选哪一层：宿主原生优先。**
++```
++resolve_exec(path, caller_view):
++  # 1. 宿主原生视图
++  f = lookup(view(host_machine), path)
++  if f 存在且是 (ELF 且 e_machine == host_machine 且有可用引擎) 或 (脚本 #!):
++      选它；新进程 machine = host_machine
++  # 2. 其他视图，按引擎可用性
++  for A in other_machines_with_engine:
++      f = lookup(view(A), path)
++      if f 是 ELF 且 e_machine == A: 选它；machine = A
++  # 3. 都不满足：按调用者视图返回原始错误（ENOENT/ENOEXEC）
++```
++- **`#!` 脚本**：先在调用者的视图里读取脚本内容（`common` 层内容在两种视图里都一样），解释器路径再走一次 `resolve_exec`，所以 `#!/usr/bin/python3` 在 ARM 宿主上会拿到原生 python。
++- **上层（upper）里的文件**：两种视图里都能看到。用户自己放进去的 x86 二进制，即使宿主是 ARM，也会因为第 1 步不满足而落到第 2 步，用 FEX 运行。所以 `e_machine` 检查始终对实际文件做，不靠路径猜。
++- **可配置项**：每个实例一个"首选架构"开关（`native`/`x86_64`/`aarch64`），用于"在 ARM 宿主上也要 x86 原样行为"的调试场景，或某些只认 x86 的软件。也可以按路径前缀打例外标记。
++
++**两层版本如何保证一致：**
++1. **单一来源**：两层来自同一个发行版版本，以及同一份时间点固定的包列表（Debian 用 `snapshot.debian.org` 的时间戳；Alpine 固定 `x.y.z` 版本，每个包用精确的 `pkg=ver-rN`）。生成器输出一份 lockfile，内容是包名、版本、两个架构的 apk/deb 哈希。
++2. **构建期校验**（扩展 `tools/pack_rootfs.py`）：
++   - 包集合和版本在两个架构上逐项相等；
++   - 进 `common` 的文件内容必须字节相同（这一点由去重规则保证）；
++   - 每个出现在 `x86_64` 或 `aarch64` 层的 ELF 路径，另一层也应该有，缺失的列入报告（例如只有 x86 才有的 `vmware` 工具）；
++   - 依赖架构的非 ELF 文件（`ld.so.cache`、`apk` 数据库里的 `A:` 字段、dpkg `status` 里的 `Architecture:` 字段）都放在各自的架构层。
++3. **镜像身份**：`image_id` = 三个下层内容哈希的哈希，写进实例元数据和快照。
++4. **运行期写入**：上层两种架构共用，记录的是"用户写了什么"，不按架构拆分。
++   - **包管理**：在某个视图里运行 `apk add`/`apt install`，安装的就是该视图架构的二进制，写进上层后对两种架构都可见（第 2 步兜底保证它能跑），但**另一种架构的包数据库不会同步**。
++   - v1 的规则：每个实例记录一个"包管理架构"，默认是镜像首选架构，包管理器只在这个视图里运行。
++   - v2 可以提供 `vmia pkg sync`：读包管理架构的已安装列表，把同版本的另一种架构包解开，放进按架构划分的上层 `upper.<arch>`。[推断]
++
++**和快照的关系：**
++- **已在运行的进程，架构固定**：快照的 `SNAPSHOT_PROCESS` 记录 `machine`（§3.2 第 10 项），恢复时用 `engine_for(machine, 新宿主)`。例如 x86 宿主上的 x86 进程，迁到 ARM 宿主后由 FEX 继续运行。
++- **迁移后新的 exec 选新宿主的原生版本**：exec 规则只依赖宿主，所以迁移后 shell 再执行 `ls`，在 ARM 宿主上会拿到 aarch64 的 `ls`。父子进程架构不同是正常现象，二者只通过 syscall、管道、文件交互。
++- **打开的文件**：fd 和文件映射记录的是（层 ID，路径或 inode），不是"路径加当前视图"。恢复时用同一个 `image_id` 的镜像，按层定位。这要求**两台宿主上的镜像 `image_id` 相同**，快照恢复时要检查。x86 进程映射的 x86 `libc.so`，在 ARM 宿主上照样从 `x86_64` 层取，内容一致。
++- **要避免的陷阱**：如果某个进程在迁移前把"自己的路径"传给子进程，并依赖子进程和它同架构，例如把 `/proc/self/exe` 当成可以重新 exec 的同架构程序（常见于 Chromium、Electron 的 zygote），迁移后可能得到另一种架构的子进程。这在语义上合法，但如果有软件依赖"子进程与自己同架构"，可以对 `/proc/self/exe` 的 exec 特判为"继承调用者架构"。建议默认开启这个特判。[推断]
++
++### 4.3 用哪个发行版生成
++
++| | Debian / Ubuntu | Alpine（vmia 现在用 3.21.3 minirootfs，`cli/images.c:15-31`） |
++|---|---|---|
++| libc | glibc | musl |
++| multiarch | 有：库按三元组分目录，两种架构的库可以并存 | 没有：两种架构的库**同路径**，必须靠按进程视图区分 |
++| 版本一致性 | 两种架构来自同一次源码构建，snapshot 归档可以精确复现 | aports 同一版本树、同一源码，二进制包版本号对齐 |
++| x86 软件兼容 | **高**：现成的 x86 预编译软件（商业软件、Steam、各种 SDK、Node/Python 预编译 wheel）几乎都面向 glibc | 低：多数预编译软件不能直接在 musl 上运行 |
++| 体积 | 大（最小 rootfs 约 30–80 MB） | 小（约 3–4 MB） |
++| FEX 生态 | FEX 官方的 RootFS 有 Ubuntu、Fedora 等（[文档] FEX wiki），Asahi 也有基于分层组合的 rootfs 生成器 | 无 |
++
++**建议** [推断]：
++- 按进程视图的机制对两种发行版都成立，不要为某一种发行版特化。
++- **跨架构的主要用户是"跑现成的 x86 二进制"，这类二进制面向 glibc**，所以跨架构镜像默认用 **Debian（stable）**。Alpine 继续作为小镜像存在，同样生成双层。
++- Debian 还有一个好处：库路径天然不冲突，`common` 层去重率更高。按包统计，`/usr/share` 这类数据部分大约是一半（[推断]，需要用实际镜像测量）。
++
++---
++
++## 5. 结论
++
++### 5.1 工作量估算（人月，按一名熟悉 vmia 的工程师计）
++
++依据：
++- §2 各项的分叉改动行数；
++- FEX 前端（`Source/Tools/LinuxEmulation`）和 WOW64/ARM64EC 前端的规模，可作为"我们要写的前端"的上限参照；
++- vmia 已有的 aarch64 影子引擎和 Windows aarch64 worker 可以复用的部分；
++- 调试 x87/SSE/信号/SMC 边角问题的经验系数（通常是写代码时间的 1–2 倍）。
++
++| 块 | 内容 | 估计 |
++|---|---|---|
++| **Linux arm64 宿主原型** | FEX 引擎后端：`SyscallHandler` 桥、宿主信号层（中断页、guard、SIGBUS 未对齐、SIGILL 返回点、kick）、线程与 callret 栈、GuestContext 互转（含 x87、MXCSR、AVX、fs/gs）、watch.c 驱动失效，约 2k–4k 行。FEX 分叉：门铃放开、退出 API、CPUID 回调、TSC 偏移、MXCSR→FPCR、分配器全覆盖，约 1k–2k 行。core 按 ELF 分派（§3.2）和 CPU 策略去宿主化，约 2.5k–4k 行。双层 rootfs 生成和视图，约 1k–2k 行。测试：复用现有 gVisor、posixtest 套件的 x86 部分 | **4–6** |
++| **Windows ARM64** | 原生 ARM64 PE 加 64 位 guest 的新构建形态（去掉 x18 的 RA 表、`_WIN32` 下的非 EC 路径）、VEH 异常层（照搬 WOW64 的 `ResetToConsistentState` 结构）、JIT 内存策略、vmia Windows fork 和 FEX Context 重建、llvm-mingw 工具链对齐 | **3–5** |
++| **macOS（进程内，路线 1）** | Darwin 移植（futex、mremap、/proc、Mach 异常，2k–5k 行）、MAP_JIT 按线程 W^X 或双映射（300–800）、去掉 x18、`FEX_PAGE_SIZE` 运行时化（1k–3k）、core mm 在 16K 宿主上提供 4K 语义（2k–4k）、只有软件 TSO | **6–10** |
++| macOS（虚拟机，路线 2，可替代路线 1） | 依赖 22-single-process 的 HVF 地址空间提供者。如果那部分另行完成，这里约 2–4；否则把那部分的成本算进来 | 2–4（另计 HVF） |
++| **快照互迁** | 快照里的 machine 下放到进程级；FEX 侧 GuestContext 格式 1 的往返（`abi/x86_64/signal_frame.c:301-400`，含 XSAVE 分量 2）；CPU 基线统一到 ≤ `x86-64-v3`，且两边引擎都执行同一基线；TSC 连续性；禁用 x87 降精度；MXCSR 异常位的取舍；双向回归测试（x86 影子引擎 ↔ ARM FEX，各种中断点） | **2–4** |
++| **合计** | | **约 15–25** |
++
++### 5.2 与"自己写 x86→ARM 后端"相比
++
++**自己写的工作量** [推断]：
++- vmia 现有的影子引擎是**同架构**翻译，主要工作是拷贝和改写指令，没有指令语义的重新实现。
++- x86→ARM 后端需要完整重新实现以下语义，每一项都要大量测试：
++  - x86 解码；
++  - 约 1500 种指令形态；
++  - 标志位的惰性计算和消除；
++  - x87 的 80 位浮点（FEX 用 SoftFloat 加 cephes）；
++  - SSE/AVX 的逐条语义；
++  - MXCSR、TSO 模拟和未对齐原子；
++  - SMC。
++- FEX 到 2026 年已经迭代约 7 年，有一个核心团队长期全职投入，还有大量游戏和兼容性测试积累。
++- 保守估计：自研要达到"能稳定跑常见 glibc 程序"需要 **18–36 人月**，性能接近 FEX 需要**人年级**的持续投入。
++
++**用 FEX 的代价**：
++- 维护一个分叉，要追上游，FEX 几乎每天都有合并。
++- 引入 C++ 运行时，体积增加 3–4 MB。
++- 精确状态只在块入口有保证。
++- 一些策略（CPUID、TSC、MXCSR）要靠补丁。
++
++**降低分叉成本的办法**：把补丁做成对上游也有价值的通用钩子，争取合入上游。
++- 门铃在所有平台可用：Linux 的 gdbserver 也需要这个；
++- CPUID 策略回调；
++- TSC 偏移；
++- `FEX_PAGE_SIZE` 运行时化：Asahi 也需要；
++- 分配器全覆盖。
++
++**结论：用 FEXCore。** 自研只在一种情况下值得考虑：FEX 上游拒绝关键钩子，同时分叉维护成本持续超过每月 0.5 人月。
++
++### 5.3 主要风险
++
++1. **安全点粒度**：门铃只在块入口检查。如果 multiblock 的内部回边不经过检查点，kick 的延迟就没有上界，快照可能取不到。**原型第一周就要验证**，必要时在回边上强制检查。
++2. **状态保真**，以下各项都会影响"迁移前后行为完全一致"：
++   - MXCSR 异常位在 FEX 下丢失；
++   - SVE256 下 YMM 高半溢出有 TODO；
++   - x87 降精度模式；
++   - 没有 AVX-512。
++
++   对策：跨引擎迁移的 CPU 基线固定在 ≤ `x86-64-v3`；禁用降精度；MXCSR 异常位先列为已知差异。
++3. **块内同步故障的状态不精确**：例如 guest 的 SIGSEGV 处理程序去读、改 `uc_mcontext` 里的寄存器（JVM、Go 运行时这类用信号实现安全点或空指针检查的程序）。需要专项测试 JVM、Go 和 .NET。
++4. **信号冲突**：FEX 前端占用 SIG63；vmia 的 Linux kick 用信号 64（`host/linux/engine.h:141`）；guest 自己也会用实时信号。我们的信号层必须独占宿主信号，不能直接使用 FEX 前端代码。
++5. **内存序**：Windows 和 macOS 进程内没有硬件 TSO。默认关闭向量和 memcpy 的 TSO，在少数无锁代码上会有正确性风险，打开则性能明显下降。需要按实例或按程序提供开关，和 Prism 的"多核严格度"类似。
++6. **16K 页（macOS）**：在进程内软件模拟 4K 语义，难点在文件共享映射和细粒度保护，会有语义缺口。路线 2 依赖 HVF 支持 4K 粒度。**macOS 的时间线受 Rosetta 退场约束。**
++7. **分叉漂移**：FEX 上游变化很快。只能靠控制补丁面和争取合入上游来缓解。
++8. **CI**：需要 ARM 机器（Linux arm64 runner，以后还要 Windows ARM64 和 Apple 芯片）。本容器是 x86，已验证能交叉编译出 aarch64 的 FEXCore；冒烟测试可以先在 qemu-aarch64-user 下跑，很慢但能跑通。[推断]
++
++### 5.4 第一个原型
++
++**目标**：Linux arm64 宿主上，x86-64 Alpine 和 Debian 程序由 FEXCore 运行；一个运行中的 x86 进程可以在 **x86 宿主（影子引擎）和 arm64 宿主（FEX）之间来回迁移**。
++
++**步骤**（每步都有可验证的产出）：
++1. **P0：构建和最小嵌入**（约 2 周）
++   - 在 vmia 里加 `engine/fex/`，用 C ABI 包装 FEXCore，静态链接 FEXCore 和最小依赖；
++   - 新增 worker 形态 `linux_aarch64` + x86 guest；
++   - 先只支持静态链接的 x86 `hello`、`busybox`：`HandleSyscall` 转给 `linux_x86_64_syscall`；
++   - `SMCChecks=full`，先绕开 SMC 问题。
++2. **P1：core 按 ELF 分派**（约 3 周）
++   - 实现 §3.2 的 1–6 项；
++   - 在 arm64 宿主上，同一个实例里 aarch64 shell 执行 x86 程序，x86 程序再执行原生程序；
++   - 同时把 `insn_policy.c` 去宿主化（CPUID、XGETBV 改成纯模型实现）。
++3. **P2：线程、信号、安全点**（约 4 周）
++   - 在 Linux 构建里开启 FEX 门铃；
++   - 宿主信号层；
++   - kick 和 `safe_point` 对接；
++   - 动态链接的 glibc/musl 程序和多线程程序（Python、Node）能跑；
++   - 跑 x86 的 gVisor 和 posixtest 子集。
++4. **P3：写监视驱动 SMC**（约 2 周）
++   - `SMCChecks=none`，换成 `MarkGuestExecutableRange` → `shadow_watch_arm` → `drop_code` → FEX Invalidate；
++   - 用 JIT 程序（Node、LuaJIT）验证。
++5. **P4：快照互迁**（约 3 周）
++   - CPU 基线固定为 `x86-64-v3`；
++   - FEX 侧 GuestContext 格式 1 往返；
++   - 补 TSC 偏移、MXCSR→FPCR；
++   - 用一个长循环计数并持续写文件的 x86 程序，在 x86 宿主取快照、arm64 宿主恢复，再反向迁移一次；比较寄存器、文件和输出的一致性。
++6. **P5：双层 rootfs**（约 2 周，可以和 P2–P4 并行）
++   - 扩展 `pack_rootfs.py` 生成 common、x86_64、aarch64 三层和 lockfile；
++   - 实现视图和 exec 选择；
++   - 验证迁移后再执行的程序拿到原生版本。
++
++P0–P5 合计约 4 个月，在 §5.1 "Linux arm64 原型 4–6 人月"和"快照互迁"前半部分的范围内。Windows ARM64 和 macOS 等原型验证了门铃安全点和快照保真之后再启动。
++
++---
++
++## 附：主要出处
++
++**FEX 源码**（提交 `f3a045a9`）：
++- 公共 API：`FEXCore/include/FEXCore/Core/{Context,CoreState,SignalDelegator,HostFeatures}.h`、`HLE/SyscallHandler.h`、`Utils/{AllocatorHooks,TypeDefines,PrctlUtils,FPState}.h`、`Debug/InternalThreadState.h`
++- 核心实现：`FEXCore/Source/Interface/Core/{Core.cpp,CPUID.cpp,Frontend.cpp,LookupCache.cpp,Dispatcher/Dispatcher.cpp}`
++- JIT：`FEXCore/Source/Interface/Core/JIT/{JIT.cpp,MemoryOps.cpp,ALUOps.cpp,MiscOps.cpp,BranchOps.cpp}`
++- 寄存器表：`FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.{h,cpp}`
++- 其他实现：`FEXCore/Source/Utils/{Allocator.cpp,ArchHelpers/Arm64.cpp}`、`FEXCore/Source/Interface/Config/Config.json.in`、`FEXCore/Source/Interface/Context/Context.h`
++- Linux 前端：`Source/Tools/FEXInterpreter/FEXInterpreter.cpp`、`Source/Tools/LinuxEmulation/LinuxSyscalls/{SignalDelegator.cpp,SignalDelegator.h,ThreadManager.h,SyscallsSMCTracking.cpp,FileManagement.cpp}`
++- Windows 前端：`Source/Windows/{WOW64,ARM64EC}/Module.cpp`、`Source/Windows/Common/{InvalidationTracker.cpp,TSOHandlerConfig.h,FEXUnixLib.cpp}`
++- 许可证：`LICENSE`、`FEXCore/LICENSE`
++
++**官方文档和邮件列表**：
++- FEX 2501 发布说明：<https://fex-emu.com/FEX-2501/>
++- FEX RootFS：<https://wiki.fex-emu.com/index.php/Development:Setting_up_RootFS>
++- Fedora Asahi x86 支持：<https://docs.fedoraproject.org/ca/fedora-asahi-remix/x86-support/>
++- muvm：<https://github.com/AsahiLinux/muvm>
++- Asahi TSO 内核补丁：<https://lore.kernel.org/asahi/20240411-tso-v1-1-754f11abfbff@marcan.st/T/>
++- Apple 虚拟机 TSO 补丁：<https://lore.kernel.org/all/20240410211652.16640-1-zayd_qumsieh@apple.com/T/>
++- TSO 性能测量（ASPLOS 2026）：<https://www.cs.tau.ac.il/~mad/publications/asplos2026-TSO.pdf>
++- Windows ARM 兼容性选项：<https://learn.microsoft.com/en-us/windows/arm/apps-on-arm-program-compat-troubleshooter>
++- Apple Rosetta 支持变更：<https://developer.apple.com/news/?id=w5ngl9k2>
++
++**vmia**（提交 `8a72b9d`）：
++- ABI 与 CPU 模型：`abi/{guest_abi.h,cpu_model.h,isa_policy.h,x86_64/context.h,x86_64/signal_frame.c}`、`arch/x86_64/insn_policy.c`
++- 引擎：`engine/shadow/{x86_64.h,aarch64.h,watch.h}`、`host/linux/{engine.h,shadow_x86_64.c}`
++- core：`core/task/{task.h,elf.c,program.c,exec_hooks.h,sys_signal.c,vfork.c}`、`core/syscall.c`、`core/syscall_table.c`、`core/mm/mm.h`、`core/fs/{imagefs.h,overlayfs.h}`、`core/snapshot/snapshot.c`
++- worker 与 CLI：`worker/linux_x86_64.c`、`cli/images.c`
++- 设计文档：`refactor/{05-engine.md,11-snapshot.md,22-single-process.md,ARCHITECTURE.md}`、`REFACTOR_PLAN.md`
+-- 
+2.43.0
+

@@ -14,11 +14,13 @@
 // registers to x86_shadow_steer, and the single-step traps on the way come here.
 
 #include "engine.h"
+#include "snapshot_lazy.h"
 #include "../../abi/guest_abi.h"
 #include "../../abi/x86_64/context.h"
 #include "../../arch/x86_64/shadow_abi.h"
 #include "host/posix/errno_map.h"
 #include "core/event/kernel_lock.h"
+#include "core/host_sync.h"
 #include "core/instance/code_share.h"
 #include "core/instance/process_table.h"
 #include "core/task/image.h"
@@ -854,10 +856,6 @@ static _Noreturn void fault(void *context, uint64_t guest_rip, X86ShadowFault ki
     _exit(128 + signal_number);
 }
 
-static int random_bytes(void *buffer, size_t size) {
-    return getrandom(buffer, size, 0) == (ssize_t)size ? 0 : -1;
-}
-
 // The engine reads guest memory under the address space's lock, which a thread inside a system call
 // holds already when its class took it (core/event/kernel_lock.h): the engine's own lock on a
 // fork (pthread_atfork, below) and code invalidated by a change to the address space. Taking it
@@ -903,8 +901,13 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     // process's space may be closing meanwhile, its address space going.)
     if (signal == SIGSEGV) {
         X86ThreadState *own = thread_state(linux_thread_current());
-        LinuxAddressSpace *space = own ? ((ShadowThread *)own)->space->space : NULL;
+        LinuxEngineSpace *eng = own ? (LinuxEngineSpace *)((ShadowThread *)own)->space : NULL;
+        LinuxAddressSpace *space = eng ? eng->space : NULL;
         if (space && guest_window_table_fault(&space->window, (uintptr_t)info->si_addr)) return;
+        if (space && snapshot_lazy_active(space->memory.lazy) &&
+            linux_snapshot_lazy_fault((LinuxSnapshotLazyHost *)space->memory.lazy->host,
+                                      guest_of(eng, (uintptr_t)info->si_addr)) == 1)
+            return;
     }
     if (signal == SIGSEGV && info->si_code == SEGV_ACCERR) {
         // A write watch: the engine did the store (the thread goes on after it), or the write is
@@ -986,9 +989,9 @@ static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
     GuestContext regs;
     worker_context(&regs, thread, state);
     if (signal) x86_shadow_fault_context(&regs, signal);
-    LinuxGuestFault fault;
+    KernelGuestFault fault;
     if (signal)
-        fault = (LinuxGuestFault){.signal = signal->signal, .code = signal->code, .address = signal->address,
+        fault = (KernelGuestFault){.signal = signal->signal, .code = signal->code, .address = signal->address,
                                   .precise = signal->precise};
     engine.safe_point(thread, &regs, signal ? &fault : NULL);
     engine_context(state, thread, &regs);
@@ -1128,7 +1131,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .safe_point = engine.safe_point ? safe_point : NULL,
         .kick = engine.safe_point ? shadow_kick_state : NULL,
         .policy = engine.insn_policy,
-        .insn = {.random = random_bytes},
+        .insn = {.random = host_random_bytes},
         .trace = debug_option("shadow-trace") != NULL,
         .name_code = perf_map.fd >= 0 ? name_code : NULL,
         .shared = banks,

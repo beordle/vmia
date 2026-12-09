@@ -7,8 +7,10 @@
 #include <sys/socket.h>
 
 // Each image consists of u32-sized byte chunks. Zero completes the image;
-// UINT32_MAX cancels it so a rejected checkpoint can be retried on the same channel.
+// UINT32_MAX cancels it so a rejected checkpoint can be retried on the same channel. A u32 length
+// of at most CHECKPOINT_REASON_MAX and that many bytes follow a cancel: why, for the client.
 #define CHECKPOINT_STREAM_CANCEL UINT32_MAX
+#define CHECKPOINT_REASON_MAX 255
 
 static inline int checkpoint_channel_send(int fd, const void *data, size_t size) {
     const unsigned char *bytes = data;

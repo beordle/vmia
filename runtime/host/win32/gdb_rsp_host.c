@@ -1,4 +1,6 @@
 // Windows WinSock2 host TCP transport for the vdebug GDB/LLDB RSP server.
+#include "../../core/host_rsp.h"
+
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
@@ -70,6 +72,9 @@ void gdb_rsp_host_close_client(void) {
         g_client_fd = INVALID_SOCKET;
     }
 }
+
+// A Windows fork child is a host process of its own (host/win32/fork.h), which inherits no socket.
+void gdb_rsp_host_forget(void) { g_client_fd = g_listen_fd = INVALID_SOCKET; }
 
 _Noreturn void gdb_rsp_host_kill(void) {
     gdb_rsp_host_close_client();

@@ -1,7 +1,8 @@
 // The SSE instructions of x86-64-v2 (SSE to SSE4.2 but the string comparisons PCMPxSTRx) in the
-// IR (lift_internal.h). Moves to memory and lane extractions are IR operations; everything that
-// computes is one call of x86_sse_helper (sse.h), with the source in an XMM register or put into
-// X86CpuState.xtmp after its load. A legacy SSE instruction with a 16-byte memory operand faults
+// IR (lift_internal.h). Moves, logic, lane extractions and the lane operations the IR has are IR
+// operations, scalar floating point is the IR's on a guarded fast path with SoftFloat behind it
+// (below, "Without the helper"); everything else is one call of x86_sse_helper (sse.h), with the
+// source in an XMM register or put into X86CpuState.xtmp after its load. A legacy SSE instruction with a 16-byte memory operand faults
 // on an unaligned one unless it is one of the unaligned moves (IR_MEM_ALIGNED). MMX (the forms
 // without a 66 prefix of the integer instructions) is not lifted.
 
@@ -150,13 +151,21 @@ static void put_tmp(Lift *l, IrValue v) {
     lift_put(l, X86_SLOT_XTMP, v);
 }
 
-// The source operand, from ModRM.rm: its offset in the state, after its load into xtmp.
-static uint32_t source(Lift *l, unsigned msize, unsigned flags) {
-    if (is_reg(l)) return X86_SLOT_XMM(xmm_rm(l));
+static IrValue xmm_value(Lift *l, unsigned reg);
+
+// The source operand's value: an XMM register's v128, or the memory operand loaded (msize bytes);
+// *src where it is in the state, once `stage` has put a memory operand into xtmp.
+static IrValue operand(Lift *l, unsigned msize, unsigned flags, uint32_t *src) {
+    if (is_reg(l)) {
+        *src = X86_SLOT_XMM(xmm_rm(l));
+        return xmm_value(l, xmm_rm(l));
+    }
     LiftOperand m = lift_rm(l, msize);
-    IrValue v = lift_load(l, lift_type(msize), m.addr, msize == 16 && (flags & E_ALIGNED) ? IR_MEM_ALIGNED | m.flags : m.flags);
-    put_tmp(l, v);
-    return X86_SLOT_XTMP;
+    *src = X86_SLOT_XTMP;
+    return lift_load(l, lift_type(msize), m.addr, msize == 16 && (flags & E_ALIGNED) ? IR_MEM_ALIGNED | m.flags : m.flags);
+}
+static void stage(Lift *l, IrValue v, uint32_t src) {
+    if (src == X86_SLOT_XTMP) put_tmp(l, v);
 }
 
 static IrValue call(Lift *l, unsigned op, unsigned dst, unsigned extra, uint32_t src, unsigned imm) {
@@ -174,6 +183,291 @@ static IrValue xmm_part(Lift *l, unsigned reg, unsigned offset, unsigned size) {
     IrValue v = xmm_value(l, reg);
     if (offset) v = ir_vec_imm(l->b, IR_VBSHR, v, offset);
     return ir_conv(l->b, IR_TRUNC, lift_type(size), v);
+}
+
+// ---- Without the helper -------------------------------------------------------------------------
+// Moves, logic and the lane operations the IR has are IR operations; scalar floating point is the
+// IR's (FADD ..) on a fast path, guarded so that it gives what the exact path would, and the exact
+// path (x86_sse_exact_helper, SoftFloat) behind a CALL_IF otherwise (refactor/37-ir.md, "SSE"),
+// where the lift's options ask for it (X86LiftOptions.inline_float: the tiers that compile).
+
+static IrValue K(Lift *l, IrType ty, uint64_t v) { return lift_const(l, ty, v); }
+static IrValue bin(Lift *l, IrOpcode op, IrValue x, IrValue y) { return ir_bin(l->b, op, x, y); }
+static IrValue cmp(Lift *l, IrOpcode op, IrValue x, IrValue y) { return ir_cmp(l->b, op, x, y); }
+static IrValue all(Lift *l, IrValue x, IrValue y) { return bin(l, IR_AND, x, y); }
+static IrValue any(Lift *l, IrValue x, IrValue y) { return bin(l, IR_OR, x, y); }
+static IrValue sel(Lift *l, IrValue c, IrValue x, IrValue y) { return ir_select(l->b, c, x, y); }
+
+// The low n bytes of s: an XMM register's value (v128), or a memory operand of n bytes.
+static IrValue low_part(Lift *l, IrValue s, unsigned n) {
+    return ir_value_type(l->b, s) == IR_V128 ? ir_conv(l->b, IR_TRUNC, lift_type(n), s) : s;
+}
+
+// v with its low bytes replaced by `low` (an i32 or i64).
+static IrValue merge_low(Lift *l, IrValue v, IrValue low) {
+    unsigned n = ir_type_bytes(ir_value_type(l->b, low));
+    IrValue high = ir_vec_imm(l->b, IR_VBSHL, ir_vec_imm(l->b, IR_VBSHR, v, n), n);
+    return bin(l, IR_OR, high, ir_conv(l->b, IR_ZEXT, IR_V128, low));
+}
+
+// XMM register dst = op of dst and s (the source: a register's v128, or the memory operand as the
+// entry loads it), when op is a move, logic or lane operation the IR has: 0, else -1.
+static int lanes(Lift *l, unsigned op, unsigned dst, IrValue s, unsigned imm) {
+    IrBlock *b = l->b;
+    IrValue d;
+    switch (op) {
+    case O(MOV128): d = s; break;
+    case O(MOVSS_LOAD): case O(MOVD_ZX): d = ir_conv(b, IR_ZEXT, IR_V128, low_part(l, s, 4)); break;
+    case O(MOVSD_LOAD): case O(MOVQ_ZX): d = ir_conv(b, IR_ZEXT, IR_V128, low_part(l, s, 8)); break;
+    case O(MOVSS_REG): d = merge_low(l, xmm_value(l, dst), low_part(l, s, 4)); break;
+    case O(MOVSD_REG): case O(MOVLO64): d = merge_low(l, xmm_value(l, dst), low_part(l, s, 8)); break;
+    case O(MOVHLPS): d = merge_low(l, xmm_value(l, dst), low_part(l, ir_vec_imm(b, IR_VBSHR, s, 8), 8)); break;
+    case O(MOVHI64): d = ir_vec(b, IR_VUNPCKL, 3, xmm_value(l, dst), ir_conv(b, IR_ZEXT, IR_V128, low_part(l, s, 8))); break;
+    case O(AND): d = bin(l, IR_AND, xmm_value(l, dst), s); break;
+    case O(ANDN): d = bin(l, IR_ANDN, xmm_value(l, dst), s); break;
+    case O(OR): d = bin(l, IR_OR, xmm_value(l, dst), s); break;
+    case O(XOR): d = bin(l, IR_XOR, xmm_value(l, dst), s); break;
+    case O(PUNPCKLBW): case O(PUNPCKLWD): case O(PUNPCKLDQ): case O(PUNPCKLQDQ):
+        d = ir_vec(b, IR_VUNPCKL, op - O(PUNPCKLBW), xmm_value(l, dst), s);
+        break;
+    case O(PUNPCKHBW): case O(PUNPCKHWD): case O(PUNPCKHDQ): case O(PUNPCKHQDQ):
+        d = ir_vec(b, IR_VUNPCKH, op - O(PUNPCKHBW), xmm_value(l, dst), s);
+        break;
+    case O(PADDB): case O(PADDW): case O(PADDD): case O(PADDQ):
+        d = ir_vec(b, IR_VADD, op - O(PADDB), xmm_value(l, dst), s);
+        break;
+    case O(PSUBB): case O(PSUBW): case O(PSUBD): case O(PSUBQ):
+        d = ir_vec(b, IR_VSUB, op - O(PSUBB), xmm_value(l, dst), s);
+        break;
+    case O(PCMPEQB): case O(PCMPEQW): case O(PCMPEQD): case O(PCMPEQQ):
+        d = ir_vec(b, IR_VCMPEQ, op - O(PCMPEQB), xmm_value(l, dst), s);
+        break;
+    case O(PMINUB): d = ir_vec(b, IR_VMINU, 0, xmm_value(l, dst), s); break;
+    case O(PMAXUB): d = ir_vec(b, IR_VMAXU, 0, xmm_value(l, dst), s); break;
+    case O(PSHUFD): d = ir_vec_imm(b, IR_VSHUF32, s, imm); break;
+    default: return -1;
+    }
+    lift_put(l, X86_SLOT_XMM(dst), d);
+    return 0;
+}
+
+// A binary32 (n 4, an i32) or binary64 (n 8, an i64) by its bits.
+typedef struct {
+    IrType t;
+    unsigned digits; // of the significand
+    uint64_t sign, inf, least; // the sign bit, +inf, the least normal
+} Format;
+
+static Format format(unsigned n) {
+    if (n == 4) return (Format){IR_I32, 24, 0x80000000u, 0x7f800000u, 0x00800000u};
+    return (Format){IR_I64, 53, UINT64_C(1) << 63, UINT64_C(0x7ff0000000000000), UINT64_C(0x0010000000000000)};
+}
+
+static IrValue magnitude(Lift *l, Format f, IrValue x) { return bin(l, IR_AND, x, K(l, f.t, f.sign - 1)); }
+static IrValue is_zero(Lift *l, Format f, IrValue x) { return cmp(l, IR_EQ, magnitude(l, f, x), K(l, f.t, 0)); }
+// Normal (finite, not subnormal) or a zero.
+static IrValue normal_or_zero(Lift *l, Format f, IrValue x) {
+    IrValue m = magnitude(l, f, x);
+    return any(l, cmp(l, IR_EQ, m, K(l, f.t, 0)),
+               cmp(l, IR_LTU, bin(l, IR_SUB, m, K(l, f.t, f.least)), K(l, f.t, f.inf - f.least)));
+}
+// Normal and above the least normal: no result that rounded to it from below (an underflow), none
+// that overflowed.
+static IrValue big_normal(Lift *l, Format f, IrValue x) {
+    return cmp(l, IR_LTU, bin(l, IR_SUB, magnitude(l, f, x), K(l, f.t, f.least + 1)), K(l, f.t, f.inf - f.least - 1));
+}
+// Neither a NaN nor subnormal (infinities and zeros are).
+static IrValue ordinary(Lift *l, Format f, IrValue x) {
+    IrValue m = magnitude(l, f, x);
+    return all(l, cmp(l, IR_LEU, m, K(l, f.t, f.inf)),
+               any(l, cmp(l, IR_EQ, m, K(l, f.t, 0)), cmp(l, IR_LEU, K(l, f.t, f.least), m)));
+}
+// That the product of x's and y's significands has at most `digits` digits, so that it is exact
+// (for normal x and y whose product is normal): their trailing zeros, the implicit bit set.
+static IrValue short_product(Lift *l, Format f, IrValue x, IrValue y) {
+    IrValue implicit = K(l, f.t, f.least), fraction = K(l, f.t, f.least - 1);
+    IrValue tx = ir_un(l->b, IR_CTZ, bin(l, IR_OR, bin(l, IR_AND, x, fraction), implicit));
+    IrValue ty = ir_un(l->b, IR_CTZ, bin(l, IR_OR, bin(l, IR_AND, y, fraction), implicit));
+    return cmp(l, IR_LEU, K(l, f.t, f.digits), bin(l, IR_ADD, tx, ty));
+}
+
+// MXCSR as it is by default for what rounds: to nearest, no DAZ or FTZ, every exception masked
+// (the flags may be anything); and whether PE is set.
+static IrValue default_control(Lift *l, IrValue mx) {
+    return cmp(l, IR_EQ, bin(l, IR_AND, mx, K(l, IR_I32, 0xffc0)), K(l, IR_I32, 0x1f80));
+}
+static IrValue inexact_set(Lift *l, IrValue mx) { return cmp(l, IR_NE, bin(l, IR_AND, mx, K(l, IR_I32, 0x20)), K(l, IR_I32, 0)); }
+
+// The exact path where the fast one does not hold: x86_sse_exact_helper when `fast` is 0, which
+// writes the destination register `dst` (or none: -1) and MXCSR; returns its result, and in *slow
+// whether it ran.
+static IrValue exact_path(Lift *l, IrValue fast, unsigned desc, uint32_t src, unsigned imm, int dst, IrValue *slow) {
+    *slow = cmp(l, IR_EQ, fast, K(l, IR_I32, 0));
+    lift_flush(l); // the helper reads the source, which may be xtmp
+    IrValue r = ir_call_if(l->b, *slow, &x86_sse_exact_helper, IR_I64, K(l, IR_I64, desc | (uint64_t)imm << 32),
+                           K(l, IR_I64, src));
+    lift_forget(l, X86_SLOT_MXCSR);
+    if (dst >= 0) lift_forget(l, X86_SLOT_XMM(dst));
+    return r;
+}
+
+// XMM register dst's low n bytes = `value` where `fast` holds, else what the exact path writes.
+static void scalar_result(Lift *l, unsigned dst, IrValue value, IrValue fast, unsigned desc, uint32_t src, unsigned imm) {
+    IrValue slow;
+    exact_path(l, fast, desc, src, imm, (int)dst, &slow);
+    IrValue after = xmm_value(l, dst); // the exact path's, or as it was
+    IrValue low = sel(l, slow, low_part(l, after, ir_type_bytes(ir_value_type(l->b, value))), value);
+    lift_put(l, X86_SLOT_XMM(dst), merge_low(l, after, low));
+}
+
+// The scalar floating point of an SD or SS instruction (K_RM, K_FLAGS) of XMM register dst and the
+// source s (n bytes, a register's v128 or the memory operand) at `src` in the state: 0, else -1.
+// The fast path holds where the IR's result, rounded to nearest, is the instruction's and no flag
+// would be raised that MXCSR does not have already: no operand is a NaN or subnormal, no result
+// overflows or is tiny, MXCSR is the default but for its flags, and where the result is inexact, PE
+// is set already (once set it stays: a program that clears it pays the exact path until its next
+// inexact operation). An exact result needs no PE: sums are checked exactly (Knuth's TwoSum),
+// products and quotients by their significands' digits.
+static int scalar_float(Lift *l, unsigned op, unsigned desc, unsigned dst, IrValue s, uint32_t src, unsigned imm) {
+    unsigned n;
+    if (!l->inline_float) return -1;
+    switch (op) {
+    case O(ADDSD): case O(SUBSD): case O(MULSD): case O(DIVSD): case O(SQRTSD): case O(MINSD): case O(MAXSD):
+    case O(CMPSD): case O(UCOMISD): case O(COMISD): n = 8; break;
+    case O(ADDSS): case O(SUBSS): case O(MULSS): case O(DIVSS): case O(SQRTSS): case O(MINSS): case O(MAXSS):
+    case O(CMPSS): case O(UCOMISS): case O(COMISS): n = 4; break;
+    default: return -1;
+    }
+    Format f = format(n);
+    IrValue a = low_part(l, xmm_value(l, dst), n), b = low_part(l, s, n), mx = lift_get(l, IR_I32, X86_SLOT_MXCSR);
+    IrValue r, fast, exact = IR_NONE;
+    switch (op) {
+    case O(ADDSD): case O(ADDSS): case O(SUBSD): case O(SUBSS): {
+        int sub = op == O(SUBSD) || op == O(SUBSS);
+        IrValue y = sub ? bin(l, IR_XOR, b, K(l, f.t, f.sign)) : b; // a - b is a + -b, exactly
+        r = bin(l, sub ? IR_FSUB : IR_FADD, a, b);
+        IrValue bv = bin(l, IR_FSUB, r, a), av = bin(l, IR_FSUB, r, bv); // TwoSum: r + error = a + y
+        IrValue error = bin(l, IR_FADD, bin(l, IR_FSUB, a, av), bin(l, IR_FSUB, y, bv));
+        exact = cmp(l, IR_FEQ, error, K(l, f.t, 0));
+        fast = all(l, all(l, normal_or_zero(l, f, a), normal_or_zero(l, f, b)), any(l, big_normal(l, f, r), is_zero(l, f, r)));
+        break;
+    }
+    case O(MULSD): case O(MULSS): {
+        r = bin(l, IR_FMUL, a, b);
+        IrValue zero = any(l, is_zero(l, f, a), is_zero(l, f, b));
+        exact = any(l, zero, short_product(l, f, a, b));
+        fast = all(l, all(l, normal_or_zero(l, f, a), normal_or_zero(l, f, b)), any(l, big_normal(l, f, r), zero));
+        break;
+    }
+    case O(DIVSD): case O(DIVSS): {
+        r = bin(l, IR_FDIV, a, b);
+        IrValue zero = is_zero(l, f, a);
+        // r b == a with a product that is exact says r is the quotient
+        exact = any(l, zero, all(l, cmp(l, IR_FEQ, bin(l, IR_FMUL, r, b), a), short_product(l, f, r, b)));
+        fast = all(l, all(l, normal_or_zero(l, f, a), normal_or_zero(l, f, b)),
+                   all(l, cmp(l, IR_EQ, is_zero(l, f, b), K(l, IR_I32, 0)), any(l, big_normal(l, f, r), zero)));
+        break;
+    }
+    case O(SQRTSD): case O(SQRTSS): {
+        r = ir_un(l->b, IR_FSQRT, b);
+        exact = all(l, cmp(l, IR_FEQ, bin(l, IR_FMUL, r, r), b), short_product(l, f, r, r));
+        IrValue positive = cmp(l, IR_EQ, bin(l, IR_AND, b, K(l, f.t, f.sign)), K(l, f.t, 0));
+        fast = all(l, normal_or_zero(l, f, b), any(l, positive, is_zero(l, f, b)));
+        break;
+    }
+    default: { // no rounding, and no flag for operands that are neither NaNs nor subnormal
+        fast = all(l, ordinary(l, f, a), ordinary(l, f, b));
+        IrValue lt = cmp(l, IR_FLT, a, b), eq = cmp(l, IR_FEQ, a, b);
+        switch (op) {
+        case O(MINSD): case O(MINSS): r = sel(l, lt, a, b); break; // equal: the second
+        case O(MAXSD): case O(MAXSS): r = sel(l, cmp(l, IR_FLT, b, a), a, b); break;
+        case O(CMPSD): case O(CMPSS): {
+            IrValue c;
+            switch (imm & 7) {
+            case 0: c = eq; break;
+            case 1: c = lt; break;
+            case 2: c = cmp(l, IR_FLE, a, b); break;
+            case 3: c = K(l, IR_I32, 0); break;
+            case 4: c = cmp(l, IR_EQ, eq, K(l, IR_I32, 0)); break;
+            case 5: c = cmp(l, IR_EQ, lt, K(l, IR_I32, 0)); break;
+            case 6: c = cmp(l, IR_EQ, cmp(l, IR_FLE, a, b), K(l, IR_I32, 0)); break;
+            default: c = K(l, IR_I32, 1); break;
+            }
+            r = sel(l, c, K(l, f.t, f.sign | (f.sign - 1)), K(l, f.t, 0));
+            break;
+        }
+        default: { // UCOMISx, COMISx: CF for less, ZF for equal (as RFLAGS bits)
+            IrValue slow;
+            IrValue flags = sel(l, lt, K(l, IR_I64, 0x1), sel(l, eq, K(l, IR_I64, 0x40), K(l, IR_I64, 0)));
+            IrValue exact_flags = exact_path(l, fast, desc, src, imm, -1, &slow);
+            lift_set_flags_bits(l, sel(l, slow, exact_flags, flags));
+            return 0;
+        }
+        }
+        break;
+    }
+    }
+    if (exact != IR_NONE) fast = all(l, all(l, fast, default_control(l, mx)), any(l, exact, inexact_set(l, mx)));
+    scalar_result(l, dst, r, fast, desc, src, imm);
+    return 0;
+}
+
+// CVTSI2SD and CVTSI2SS of integer v (i32, i64): 0, else -1. Exact where the integer has no more
+// digits than the significand; else rounded to nearest with PE set.
+static int from_integer(Lift *l, unsigned op, unsigned desc, unsigned dst, IrValue v) {
+    if (!l->inline_float || (op != O(CVTSI2SD) && op != O(CVTSI2SS))) return -1;
+    Format f = format(op == O(CVTSI2SD) ? 8 : 4);
+    IrType it = ir_value_type(l->b, v);
+    IrValue mx = lift_get(l, IR_I32, X86_SLOT_MXCSR), r = ir_conv(l->b, IR_SITOF, f.t, v);
+    IrValue exact = it == IR_I32 && f.t == IR_I64 ? K(l, IR_I32, 1)
+                    : cmp(l, IR_LEU, bin(l, IR_ADD, v, K(l, it, UINT64_C(1) << f.digits)), K(l, it, UINT64_C(2) << f.digits));
+    IrValue fast = any(l, exact, all(l, default_control(l, mx), inexact_set(l, mx)));
+    scalar_result(l, dst, r, fast, desc, X86_SLOT_XTMP, 0);
+    return 0;
+}
+
+// CVTTSD2SI and CVTTSS2SI of s (a register's v128 or the memory operand) into an integer of
+// `bytes`, the exact path's source at `src`: the result, else IR_NONE. Toward zero no rounding
+// mode matters; in range, of a normal operand or zero, PE is the one flag.
+static IrValue to_integer(Lift *l, unsigned op, unsigned desc, IrValue s, uint32_t src, unsigned bytes) {
+    if (!l->inline_float || (op != O(CVTTSD2SI) && op != O(CVTTSS2SI))) return IR_NONE;
+    Format f = format(op == O(CVTTSD2SI) ? 8 : 4);
+    IrValue x = low_part(l, s, f.t == IR_I64 ? 8 : 4), mx = lift_get(l, IR_I32, X86_SLOT_MXCSR);
+    IrType it = lift_type(bytes);
+    IrValue r = ir_conv(l->b, IR_FTOSI, it, x);
+    // -2^(bits-1) and 2^(bits-1) as the operand's format
+    uint64_t low, high;
+    if (f.t == IR_I64) low = bytes == 8 ? UINT64_C(0xc3e0000000000000) : UINT64_C(0xc1e0000000000000);
+    else low = bytes == 8 ? 0xdf000000u : 0xcf000000u;
+    high = low & (f.sign - 1);
+    IrValue in_range = all(l, cmp(l, IR_FLE, K(l, f.t, low), x), cmp(l, IR_FLT, x, K(l, f.t, high)));
+    IrValue exact = cmp(l, IR_FEQ, ir_conv(l->b, IR_SITOF, f.t, r), x);
+    IrValue fast = all(l, all(l, normal_or_zero(l, f, x), in_range), any(l, exact, inexact_set(l, mx)));
+    IrValue slow, exact_r = exact_path(l, fast, desc, src, 0, -1, &slow);
+    return sel(l, slow, exact_r, lift_zext(l, r, IR_I64));
+}
+
+// CVTSS2SD and CVTSD2SS: 0, else -1.
+static int convert(Lift *l, unsigned op, unsigned desc, unsigned dst, IrValue s, uint32_t src) {
+    IrValue fast, r;
+    if (!l->inline_float) return -1;
+    if (op == O(CVTSS2SD)) { // exact, no flags, for all but NaNs and subnormals
+        Format from = format(4);
+        IrValue x = low_part(l, s, 4);
+        r = ir_conv(l->b, IR_FCVT, IR_I64, x);
+        fast = ordinary(l, from, x);
+    } else if (op == O(CVTSD2SS)) {
+        Format from = format(8), to = format(4);
+        IrValue x = low_part(l, s, 8), mx = lift_get(l, IR_I32, X86_SLOT_MXCSR);
+        r = ir_conv(l->b, IR_FCVT, IR_I32, x);
+        IrValue exact = cmp(l, IR_FEQ, ir_conv(l->b, IR_FCVT, IR_I64, r), x), zero = is_zero(l, from, x);
+        fast = all(l, all(l, normal_or_zero(l, from, x), default_control(l, mx)),
+                   all(l, any(l, big_normal(l, to, r), zero), any(l, exact, inexact_set(l, mx))));
+    } else {
+        return -1;
+    }
+    scalar_result(l, dst, r, fast, desc, src, 0);
+    return 0;
 }
 
 // MOVD and MOVQ to a general register or memory (66 0F 7E), PEXTRx and EXTRACTPS (66 0F 3A 14..17),
@@ -251,14 +545,20 @@ int lift_sse(Lift *l) {
     unsigned w = rex_w(l) ? X86_SSE_W : 0;
     switch (e->kind) {
     case K_RM: {
-        unsigned op = is_reg(l) && e->regop ? e->regop : e->op;
-        uint32_t src = source(l, e->msize, e->flags);
-        call(l, op, xmm_reg(l), w | (is_reg(l) ? 0 : X86_SSE_MEMORY), src, imm);
+        unsigned op = is_reg(l) && e->regop ? e->regop : e->op, extra = w | (is_reg(l) ? 0 : X86_SSE_MEMORY);
+        unsigned desc = op | xmm_reg(l) << X86_SSE_DST_SHIFT | extra;
+        uint32_t src;
+        IrValue s = operand(l, e->msize, e->flags, &src);
+        if (!lanes(l, op, xmm_reg(l), s, imm)) return 0;
+        stage(l, s, src);
+        if (!scalar_float(l, op, desc, xmm_reg(l), s, src, imm) || !convert(l, op, desc, xmm_reg(l), s, src)) return 0;
+        call(l, op, xmm_reg(l), extra, src, imm);
         return 0;
     }
     case K_STORE: {
         if (is_reg(l)) { // a move between registers, the other way round
-            call(l, e->op, xmm_rm(l), 0, X86_SLOT_XMM(xmm_reg(l)), 0);
+            if (lanes(l, e->op, xmm_rm(l), xmm_value(l, xmm_reg(l)), 0))
+                call(l, e->op, xmm_rm(l), 0, X86_SLOT_XMM(xmm_reg(l)), 0);
             return 0;
         }
         LiftOperand m = lift_rm(l, e->msize);
@@ -267,9 +567,12 @@ int lift_sse(Lift *l) {
         return 0;
     }
     case K_GPR_OUT: {
-        uint32_t src = source(l, e->msize, e->flags);
-        IrValue r = call(l, e->op, 0, w, src, imm);
         unsigned size = (e->flags & E_W_SIZE) && w ? 8 : 4;
+        uint32_t src;
+        IrValue s = operand(l, e->msize, e->flags, &src), r;
+        stage(l, s, src);
+        if (e->op == O(PMOVMSKB)) r = ir_vec_imm(l->b, IR_VMOVMSK8, s, 0);
+        else if ((r = to_integer(l, e->op, e->op | w, s, src, size)) == IR_NONE) r = call(l, e->op, 0, w, src, imm);
         lift_write_reg(l, lift_modrm_reg(l), size, lift_zext(l, r, lift_type(size)));
         return 0;
     }
@@ -284,12 +587,17 @@ int lift_sse(Lift *l) {
             LiftOperand m = lift_rm(l, size);
             v = lift_read(l, &m);
         }
+        if (!lanes(l, op, xmm_reg(l), v, 0)) return 0;
         put_tmp(l, v);
+        if (!from_integer(l, op, op | xmm_reg(l) << X86_SSE_DST_SHIFT | w, xmm_reg(l), v)) return 0;
         call(l, op, xmm_reg(l), w, X86_SLOT_XTMP, imm);
         return 0;
     }
     case K_FLAGS: {
-        uint32_t src = source(l, e->msize, e->flags);
+        uint32_t src;
+        IrValue s = operand(l, e->msize, e->flags, &src);
+        stage(l, s, src);
+        if (!scalar_float(l, e->op, e->op | xmm_reg(l) << X86_SSE_DST_SHIFT, xmm_reg(l), s, src, 0)) return 0;
         IrValue r = call(l, e->op, xmm_reg(l), 0, src, 0);
         lift_set_flags_bits(l, r);
         return 0;

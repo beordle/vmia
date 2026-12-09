@@ -123,14 +123,14 @@ static int exists(const char *path) {
 }
 
 static int64_t change_mode(const char *path, uint32_t mode) {
-    return call(GUEST_FCHMODAT, CWD, guest_string(path), mode, 0, 0);
+    return call(KFILE_FCHMODAT, CWD, guest_string(path), mode, 0, 0);
 }
 
 // The d_ino directory `path` lists for `name`; 0 when it does not list it.
 static uint64_t listed_inode(const char *path, const char *name) {
     int64_t fd = open_path(path, KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
     uint64_t buffer = guest_alloc(4096), ino = 0;
-    int64_t length = fd >= 0 ? call(GUEST_GETDENTS, (uint64_t)fd, buffer, 4096, 0, 0) : 0;
+    int64_t length = fd >= 0 ? call(KFILE_GETDENTS, (uint64_t)fd, buffer, 4096, 0, 0) : 0;
     for (int64_t offset = 0; offset < length;) {
         const unsigned char *record = (const unsigned char *)host(buffer) + offset;
         uint16_t size;
@@ -204,7 +204,7 @@ static void test_stat(void) {
     CHECK_EQ(listed_inode("/bin", "sh"), before.st_ino);
     // statfs is the upper layer's, as an overlay.
     uint64_t buffer = guest_alloc(sizeof(LinuxStatfs));
-    CHECK_EQ(call(GUEST_STATFS, guest_string("/bin"), buffer, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_STATFS, guest_string("/bin"), buffer, 0, 0, 0), 0);
     CHECK_EQ(((LinuxStatfs *)host(buffer))->f_type, 0x794c7630);
 }
 
@@ -234,7 +234,7 @@ static void test_copy_up(void) {
     make_file("/bin/sh", "new-sh");
     CHECK(!strcmp(contents("/bin/sh"), "new-sh"));
     CHECK(!strcmp(contents("/middle/bin/sh"), "sh-middle"));
-    CHECK_EQ(call(GUEST_TRUNCATE, guest_string("/usr/lib/a"), 0, 0, 0, 0), 0);
+    CHECK_EQ(call(KFILE_TRUNCATE, guest_string("/usr/lib/a"), 0, 0, 0, 0), 0);
     CHECK(exists("/upper/usr/lib/a"));
     CHECK_EQ(change_mode("/etc/dir/x", 0600), 0);
     CHECK_EQ(stat_path("/etc/dir/x", &status), 0);
@@ -411,7 +411,7 @@ static int test_not_root(void) {
     setup();
     CHECK_EQ(open_path("/etc/hosts", KOPEN_WRONLY, 0), -LINUX_EACCES);
     CHECK_EQ(open_path("/etc/hosts", KOPEN_RDONLY | KOPEN_TRUNC, 0), -LINUX_EACCES);
-    CHECK_EQ(call(GUEST_TRUNCATE, guest_string("/etc/hosts"), 0, 0, 0, 0), -LINUX_EACCES);
+    CHECK_EQ(call(KFILE_TRUNCATE, guest_string("/etc/hosts"), 0, 0, 0, 0), -LINUX_EACCES);
     CHECK(!strcmp(contents("/etc/hosts"), "127.0.0.1 localhost\n"));
     CHECK(!exists("/upper/etc"));
     return check_result();
