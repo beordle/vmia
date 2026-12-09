@@ -269,3 +269,10 @@ guest perf 的工作把 `/sys/kernel/tracing` 做成了内建挂载，但没有�
 ## 其他记录
 
 - **aarch64（已核对代码，没有真机计时）。** 第 5、6 项在公共层，对它同样有效。第 1 项的单元格争用在它那里不存在：它的查找只写线程自己的暂存区（x28），返回用每线程的返回栈，没有共享的位点单元格。第 2 项的问题也不存在：它的内联比较本来就是 8 字节字面量。
+- **可变（JIT）块的直接出口链接与内联比较（x86-64 shadow）。** 在真实 x86-64 机器（Intel Xeon 6981E-C, 8 vCPU, Linux 5.4.241, Node v24.19.0）上用 `--debug shadow-perfmap` 剖析 V8 JIT 负载发现：V8 将 JIT 页映射为 RWX（`!immutable`），原引擎禁止对可变块发射可补丁直接出口和内联目标比较（每个直接跳转都走 `emit_indirect_exit_const` + 查表 + 暂存间接跳，单态 `call *reg`/`ret` 也无内联比较），导致 V8 样本的 44.4% 落在 `shadow.lookup`、8.6% 落在 `shadow.stub`。现为 `X86Block` 增加 `in_patches` 入边双向链表，`DirectPatch` 同时挂在 `engine->patches` 与目标块的 `in_patches` 上；`forget_block()` 在丢弃任意块（含写监视/源校验触发的 `drop_page_locked`）时以 O(入度) 撤销所有指向它的直接链接与内联链接，从而在不改变命名 CPU 基线与跨机快照兼容性的前提下，为可变（非共享）块启用直接出口链接、内联比较与 `divert_locked`（同时在 `divert_locked` 中对处于 `emit_source_check` 内的线程返回重试）。
+  - 实测（Intel Xeon 6981E-C, 独立 `VMIA_HOME` 预热后交替测量，默认命名基线）：
+    - `node V8 JIT+JSON+SHA256`（5 轮交替）：原生 191.2 ms，优化前 884.9 ms（4.63×），优化后 715.5 ms（3.74×，**-19.2%**），JIT 翻译代码体积 942 KiB → 763 KiB（-19%）。
+    - `tests/perf/node_jit.js`（3 轮交替）：原生 401.6 ms，优化前 1752.8 ms（4.36×），优化后 1554.4 ms（3.87×，**-11.3%**）。
+    - `tests/perf/node_mt.js`（3 轮交替）：原生 496.6 ms，优化前 2075.3 ms（4.18×），优化后 2019.7 ms（4.07×，**-2.7%**）。
+    - `python3` 启动与负载持平（噪声内）。
+  - 验证：Linux x86-64 真机上 `tests/linux/jit.c` 全部 8 项（`smc`、`relink`、`neighbour`、`forms`、`burst`、`kicks`、`grow 200000`、`churn 8000` 小 bank）及 4 并发小 bank `churn 8000` 全部通过；Windows x64 与 macOS Rosetta 已编译通过（Windows x64 仅编译未在原生 Windows 运行）。
