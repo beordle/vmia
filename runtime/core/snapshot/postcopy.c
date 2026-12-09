@@ -151,7 +151,7 @@ int snapshot_postcopy_client_init(SnapshotSource *out_source, SnapshotPostCopySo
     return 0;
 }
 
-void snapshot_postcopy_client_destroy(SnapshotPostCopySource *backing) {
+void snapshot_postcopy_client_finish(SnapshotPostCopySource *backing) {
     if (!backing) return;
     kernel_mutex_lock(&backing->lock);
     if (!backing->finished && backing->transport.write_exact) {
@@ -164,6 +164,15 @@ void snapshot_postcopy_client_destroy(SnapshotPostCopySource *backing) {
     if (backing->transport.close) backing->transport.close(backing->transport.ctx);
     backing->transport.close = NULL;
     kernel_mutex_unlock(&backing->lock);
+}
+
+void snapshot_postcopy_on_drained(void *context) {
+    snapshot_postcopy_client_finish((SnapshotPostCopySource *)context);
+}
+
+void snapshot_postcopy_client_destroy(SnapshotPostCopySource *backing) {
+    if (!backing) return;
+    snapshot_postcopy_client_finish(backing);
     free(backing->head);
     backing->head = NULL;
     backing->head_size = 0;

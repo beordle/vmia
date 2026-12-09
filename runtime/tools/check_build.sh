@@ -190,8 +190,8 @@ runtime/tools/pack_rootfs.py        SMVH
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/darwin_*             BG
 runtime/worker/ios_*                G
-runtime/build.sh                    BG
-runtime/build_rosetta_macos.sh      G
+runtime/tools/build_macos.sh                    BG
+runtime/tools/build_macos_rosetta.sh      G
 runtime/display/*                   B
 tests/core/*                        EX
 tests/cli/*                         E

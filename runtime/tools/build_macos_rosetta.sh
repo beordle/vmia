@@ -4,7 +4,7 @@
 set -eu
 
 if [ "$#" -ne 1 ]; then
-    printf '%s\n' 'usage: sh runtime/build_rosetta_macos.sh OUTPUT' >&2
+    printf '%s\n' 'usage: sh runtime/tools/build_macos_rosetta.sh OUTPUT' >&2
     exit 2
 fi
 if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
@@ -12,7 +12,7 @@ if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
     exit 2
 fi
 
-source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+source_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 output=$1
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT

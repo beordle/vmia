@@ -113,7 +113,7 @@ def run_options(command, *options):
 
 @contextmanager
 def runtime_launcher(runtime):
-    """Builds vmia and its worker bundle for one run (runtime/build.sh) and yields vmia."""
+    """Builds vmia and its worker bundle for one run (runtime/tools/build_macos.sh) and yields vmia."""
     with tempfile.TemporaryDirectory(prefix='elf-runtime-build-', dir='/private/tmp') as temporary:
         command = ['/bin/sh', runtime / 'build.sh', temporary]
         environment = clean_environment()

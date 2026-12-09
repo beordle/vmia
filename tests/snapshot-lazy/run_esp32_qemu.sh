@@ -95,7 +95,7 @@ run_qemu() {
 ROSETTA=${ROSETTA_BIN:-/tmp/vmia-rosetta-live}
 if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] && [ ! -x "$ROSETTA" ]; then
     VMIA_OBJECT_CACHE=off ZIG="${ZIG:-$HOME/.local/bin/zig}" \
-        sh "$REPO/runtime/build_rosetta_macos.sh" "$ROSETTA" >/dev/null
+        sh "$REPO/runtime/tools/build_macos_rosetta.sh" "$ROSETTA" >/dev/null
 fi
 
 if [ -x "$ROSETTA" ]; then

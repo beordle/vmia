@@ -135,7 +135,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 
 if [ ! -x "$ROSETTA_BIN" ]; then
-    VMIA_OBJECT_CACHE=off sh "$REPO/runtime/build_rosetta_macos.sh" "$OUT/rosetta" >/dev/null
+    VMIA_OBJECT_CACHE=off sh "$REPO/runtime/tools/build_macos_rosetta.sh" "$OUT/rosetta" >/dev/null
 fi
 
 export VMIA_HOME="$OUT/vmia-home"

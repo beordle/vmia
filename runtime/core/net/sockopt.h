@@ -70,6 +70,8 @@ typedef struct {
     // having none. A UDP socket's are its host socket's.
     uint8_t group_count;
     struct { uint8_t group[4]; int32_t ifindex; } groups[KERNEL_SOCKOPT_MAX_GROUPS];
+    uint32_t mcast_groups[8]; // joined IPv4 multicast groups for in-instance loopback (network byte order)
+    uint8_t mcast_count;
 } KernelInetOptions;
 
 // Linux's defaults for a new internet socket.

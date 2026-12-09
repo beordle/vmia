@@ -218,7 +218,7 @@ def check_wow64(vmia, rootfs, compiler, wine_home, check, wine_locale=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('vmia', type=Path, help='the x86-64 vmia that build_rosetta_macos.sh writes')
+    parser.add_argument('vmia', type=Path, help='the x86-64 vmia that build_macos_rosetta.sh writes')
     parser.add_argument('rootfs', type=Path, help='Alpine x86-64 rootfs with Wine installed')
     parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'hosts', 'wine', 'cmd', 'eventlog', 'install', 'wow64',
                                             'wow64-unicode', 'all'),

@@ -1,1 +1,0 @@
-../legacy/windows/build.py

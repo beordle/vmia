@@ -42,7 +42,7 @@ vmia="$work/rosetta/vmia"
 if [ -n "${VMIA_ROSETTA_BIN:-}" ] && [ -x "$VMIA_ROSETTA_BIN" ]; then
     vmia=$VMIA_ROSETTA_BIN
 else
-    sh "$root/runtime/build_rosetta_macos.sh" "$vmia"
+    sh "$root/runtime/tools/build_macos_rosetta.sh" "$vmia"
 fi
 wasm_dir="$work/wasm"
 ZIG="$zig_bin" VMIA_OBJECT_CACHE=off sh "$root/runtime/tools/build_wasm.sh" "$wasm_dir" >/dev/null
