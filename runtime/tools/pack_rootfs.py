@@ -81,19 +81,22 @@ def host_owner(path, status):
     return mode, uid, gid
 
 
-def write_image(archive_path, entries):
+def write_image(archive_path, entries, hot=None):
     """Writes an ELFROOT3 image (runtime/core/fs/imagefs.h) of `entries`.
 
     `entries` maps a guest path (bytes) to (mode, uid, gid, length, data key, data): `data` is
     bytes, or a Copier; entries with the same data key share one copy. Large ELF files start on
-    MAPPED_ALIGN with room after them (mapped_room).
+    MAPPED_ALIGN with room after them (mapped_room). If `hot` is given (guest paths), their bytes
+    are placed contiguously at the front of the data region while keeping the path index sorted.
     """
     names = sorted(entries)
+    hot_set = {os.fsencode(p) for p in hot} if hot else set()
+    data_order = sorted(names, key=lambda n: (0 if n in hot_set else 1, n)) if hot_set else names
     path_offset = 24 + 40 * len(names)
     pool_end = path_offset + sum(len(name) + 1 for name in names)
     data_offset = pool_end
     records, data, shared = [], [], {}
-    for name in names:
+    for name in data_order:
         mode, uid, gid, length, key, contents = entries[name]
         if key not in shared:
             head = contents.head() if isinstance(contents, Copier) else bytes(contents[:65536])
@@ -102,6 +105,8 @@ def write_image(archive_path, entries):
             shared[key] = data_offset
             data.append((data_offset, contents))
             data_offset += room
+    for name in names:
+        mode, uid, gid, length, key, _ = entries[name]
         records.append(struct.pack('<QQQIIII', path_offset, shared[key], length, mode, 0, uid, gid))
         path_offset += len(name) + 1
     with archive_path.open('wb') as archive:
@@ -132,7 +137,7 @@ class Copier:
             shutil.copyfileobj(source, archive)
 
 
-def pack_rootfs(root, archive_path, folders):
+def pack_rootfs(root, archive_path, folders, hot=None):
     """Packs `folders` below `root` into an ELFROOT3 image (runtime/core/fs/imagefs.h).
 
     Directories, regular files and symbolic links keep their modes, and links stay links wherever
@@ -160,7 +165,7 @@ def pack_rootfs(root, archive_path, folders):
         for directory, subdirectories, names in os.walk(top):
             for name in subdirectories + names:
                 add(Path(directory, name))
-    write_image(archive_path, entries)
+    write_image(archive_path, entries, hot=hot)
 
 
 def pack_rootfs_tar(tar_path, archive_path):
@@ -194,4 +199,4 @@ def pack_rootfs_tar(tar_path, archive_path):
                 if source in regular:
                     first = entries[regular[source]]
                     entries[name] = 0o100000 | mode, member.uid, member.gid, first[3], first[4], first[5]
-    write_image(archive_path, entries)
+    write_image(archive_path, entries, hot=hot)
