@@ -140,7 +140,7 @@ static int map(const MmSpace *space, uint64_t start, uint64_t size, unsigned acc
             return error;
         }
     }
-    int live_file = source && !(flags & MM_SHARED);
+    int live_file = source && !(flags & MM_SHARED) && !address_space->loading_image;
     int map_flags = MAP_FIXED | (flags & MM_SHARED || live_file ? MAP_SHARED : MAP_PRIVATE) |
                     (source ? 0 : MAP_ANON);
     int prot = protection(access);
@@ -228,7 +228,9 @@ static int advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t 
     return 0;
 }
 
-static const MmHost darwin_host = {.map = map, .unmap = unmap, .protect = protect, .advise = advise};
+static const MmHost darwin_host = {
+    .map = map, .unmap = unmap, .protect = protect, .advise = advise, .file_granule = 4096,
+};
 
 // Discover the translated task's shared region to keep fixed-address allocation probes
 // within the virtual address space available to the guest.
