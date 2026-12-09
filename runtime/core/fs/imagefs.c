@@ -443,9 +443,10 @@ static int source_snapshot(void *instance, KernelFsSnapshot *out) {
 
 static int64_t source_readlink(void *instance, uint64_t cookie, char *out, size_t cap) {
     const KernelImageFs *fs = instance;
-    Entry entry = entry_of(cookie, IMPLICIT_DIRECTORY);
-    if (!is_type(entry.mode, MODE_LINK)) return -LINUX_EINVAL;
+    Entry entry = entry_of(cookie, MODE_LINK);
+    if (entry.index >= fs->count) return -LINUX_EINVAL;
     Record link = record_at(fs, entry.index);
+    if (!is_type(link.mode, MODE_LINK)) return -LINUX_EINVAL;
     if (!link.length || link.length >= KERNEL_PATH_MAX) return -LINUX_EINVAL;
     size_t len = link.length < cap ? (size_t)link.length : cap;
     int error = len ? read_data(fs, link.offset, out, len) : 0;

@@ -105,6 +105,8 @@ enum {
 #define X86_SLOT_FS_BASE ((uint32_t)offsetof(X86CpuState, fs_base))
 #define X86_SLOT_GS_BASE ((uint32_t)offsetof(X86CpuState, gs_base))
 #define X86_SLOT_MXCSR ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_MXCSR))
+#define X86_SLOT_FTW ((uint32_t)(offsetof(X86CpuState, fx) + 4u))
+#define X86_SLOT_MM(r) ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_ST + 16u * ((unsigned)(r) & 7u)))
 #define X86_SLOT_XMM(r) ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_XMM + 16u * (unsigned)(r)))
 #define X86_SLOT_XTMP ((uint32_t)offsetof(X86CpuState, xtmp))
 #define X86_SLOT_SCRATCH ((uint32_t)offsetof(X86CpuState, scratch))
