@@ -4599,12 +4599,13 @@ static int darwin_memory_entry_rpc(KernelTask *task, const DarwinHost *darwin,
         request.flags != DARWIN_VM_FLAGS_ANYWHERE || request.copy || (request.maximum & ~allowed) ||
         (request.protection & ~request.maximum) ||
         request.inheritance != 0 || (request.offset & (page - 1))) return DARWIN_KERN_NOT_SUPPORTED;
+    uint32_t endpoint = entry->endpoint;
     uint64_t size = (request.size + page - 1) & ~(page - 1);
     GuestSyscall call = {.number = 222, .args = {request.address, size, request.protection,
                                                 1 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
     int64_t mapped = kernel_darwin_linux_syscall(task, &call).value;
     if (mapped >= 0) {
-        reply.result = darwin->map_memory_entry(entry->endpoint, (uint64_t)mapped, size, request.offset,
+        reply.result = darwin->map_memory_entry(endpoint, (uint64_t)mapped, size, request.offset,
                                                 request.protection, request.maximum);
         if (!reply.result) reply.address = (uint64_t)mapped;
         else darwin_mach_unmap(task, (uint64_t)mapped, size);
@@ -5015,7 +5016,12 @@ static int darwin_display_rpc(KernelTask *task, const DarwinHost *darwin,
     if (!result) {
         DarwinMachHeader header = {.bits = bits, .size = sent, .id = (int32_t)id};
         memcpy(native, &header, sizeof(header));
-        result = darwin->display_exchange(server->endpoint, native, sent, reply ? MACH_MESSAGE_MAX + 128 : 0, options);
+        uint32_t endpoint = server->endpoint;
+        uint32_t service = server->service;
+        uint32_t reply_name = reply ? reply->name : 0;
+        kernel_darwin_wait_unlock(task, darwin);
+        result = darwin->display_exchange(endpoint, native, sent, reply_name ? MACH_MESSAGE_MAX + 128 : 0, options);
+        kernel_darwin_wait_lock(task, darwin);
         // A receive-side error can follow a successful send. In both cases the sender
         // transferred ownership of any guest ranges marked for deallocation.
         if (!result || ((uint32_t)result & 0xffffc000u) == 0x10004000u) {
@@ -5026,7 +5032,7 @@ static int darwin_display_rpc(KernelTask *task, const DarwinHost *darwin,
                 darwin_mach_unmap(task, copies[i].guest_address - prefix, prefix + copies[i].guest_size);
             }
         }
-        if (!result && reply) {
+        if (!result && reply_name) {
             if (id == 2863 && darwin->remap_host_into_guest) {
 #pragma pack(push, 4)
                 typedef struct {
@@ -5093,9 +5099,12 @@ static int darwin_display_rpc(KernelTask *task, const DarwinHost *darwin,
                     }
                 }
             }
-            result = darwin_display_reply(task, darwin, server->service, native, reply->name, address, capacity);
+            result = darwin_display_reply(task, darwin, service, native, reply_name, address, capacity);
             darwin->display_discard(native);
-            if (!result) ++reply->sequence;
+            if (!result) {
+                DarwinPort *rp = darwin_port(&task->process->darwin, reply_name);
+                if (rp) ++rp->sequence;
+            }
         }
     }
     for (size_t i = 0; i < sizeof(copies) / sizeof(copies[0]); ++i) free(copies[i].bytes);
@@ -7932,7 +7941,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         } else if (i == PAGE_SIZE || i == MAXPROC || i == WQ_MAX_THREADS || i == NETBOOT) {
             int value = i == PAGE_SIZE ? (int)memory->page_size :
                 i == MAXPROC ? KERNEL_PID_SLOTS :
-                i == WQ_MAX_THREADS ? 64 : kernel_ptable_darwin_external_root(table);
+                i == WQ_MAX_THREADS ? 512 : kernel_ptable_darwin_external_root(table);
             length = sizeof(value);
             memcpy(output, &value, length);
         } else {
@@ -8680,10 +8689,11 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         }
         break;
     case 111: case 410: // sigsuspend takes a mask value
-        kernel_darwin_wait_unlock(task, darwin);
+        if (state->abi_lock_ready) kernel_mutex_unlock(&state->abi_lock);
         result.value = kernel_sigsuspend_mask(task, darwin_signal_mask((uint32_t)args[0], 0));
         kernel_signal_wait_mask_end(task, 0);
-        kernel_darwin_wait_lock(task, darwin);
+        kernel_lock_release(task);
+        if (state->abi_lock_ready) kernel_mutex_lock(&state->abi_lock);
         break;
     case 5: case 398:                          // open, open_nocancel
         call.args[3] = call.args[2];
@@ -9252,8 +9262,8 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             darwin_mach_clear(state, darwin, reply);
             *reply = (DarwinPort){0};
         }
+        kernel_darwin_workqueue_thread_exit(task, darwin);
         kernel_darwin_discard_thread_port(state, thread->self_port);
-        if (thread->stack_bottom && state->workqueue.workers) --state->workqueue.workers;
         result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
         break;
     }
@@ -9367,8 +9377,6 @@ void kernel_darwin_set_platform_code(KernelProcess *process, enum DarwinPlatform
 }
 
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered) {
-    KernelMutex saved_lock = state->abi_lock;
-    int saved_ready = state->abi_lock_ready;
     uint32_t handles[3] = {0};
     DarwinBootstrapPort bootstrap = preserve_registered ? state->bootstrap : (DarwinBootstrapPort){0};
     uint32_t access = preserve_registered ? state->task_access_channel : 0;
@@ -9387,6 +9395,4 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     darwin_restore_registered(state, state->channels, handles);
     state->bootstrap = bootstrap;
     state->task_access_channel = access;
-    state->abi_lock = saved_lock;
-    state->abi_lock_ready = saved_ready;
 }

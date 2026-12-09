@@ -100,10 +100,13 @@ int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int s
     // Everything the worker runs with is in its start record; only optional Darwin/diagnostic flags pass through.
     char *argv[] = {(char *)worker, WORKER_ROLE, NULL};
     char *environment[8];
+    char trace_env[256];
     char oslog_env[256];
     size_t envc = 0;
     if (getenv("ELFRUN_GRAPHICS")) environment[envc++] = "ELFRUN_GRAPHICS=1";
-    if (getenv("ELFRUN_TRACE_PROC")) environment[envc++] = "ELFRUN_TRACE_PROC=1";
+    const char *trace_proc = getenv("ELFRUN_TRACE_PROC");
+    if (trace_proc && *trace_proc && snprintf(trace_env, sizeof(trace_env), "ELFRUN_TRACE_PROC=%s", trace_proc) < (int)sizeof(trace_env))
+        environment[envc++] = trace_env;
     const char *oslog = getenv("ELFRUN_OSLOG_STDERR");
     if (oslog && *oslog && snprintf(oslog_env, sizeof(oslog_env), "ELFRUN_OSLOG_STDERR=%s", oslog) < (int)sizeof(oslog_env))
         environment[envc++] = oslog_env;

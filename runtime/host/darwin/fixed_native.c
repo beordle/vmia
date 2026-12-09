@@ -1036,8 +1036,10 @@ static void *fn_thread_start(void *opaque) {
 }
 
 // Both guest ABIs enter the same ARM64 worker with the same process and thread bookkeeping.
-static int start_guest_thread(FixedProcess *self, DarwinThread *child, const KernelTask *parent) {
+static int start_guest_thread(FixedProcess *self, DarwinThread *child, const KernelTask *parent,
+                              const DarwinAbiThread *darwin_thread) {
     kernel_task_clone(&child->thread.task, parent);
+    if (darwin_thread) child->thread.task.darwin = *darwin_thread;
     int32_t tid = darwin_guest_thread_id(&child->thread.task);
     if (tid < 0) {
         kernel_task_release(&child->thread.task);
@@ -1095,11 +1097,9 @@ int fixed_native_start_darwin_thread(KernelTask *parent, const DarwinThreadStart
     if (allocate_thread_state(self, &child)) return -LINUX_ENOMEM;
     darwin_thread_upcall(&child->arch, start);
     child->start_pc = start->pc;
-    int result = start_guest_thread(self, child, parent);
-    if (!result) {
-        child->thread.task.darwin = *thread;
-        if (engine.trace) trace_kevents(&self->space->memory, start->registers[3], start->registers[5]);
-    }
+    int result = start_guest_thread(self, child, parent, thread);
+    if (!result && engine.trace)
+        trace_kevents(&self->space->memory, start->registers[3], start->registers[5]);
     return result;
 }
 
@@ -1188,7 +1188,7 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
     child->set_tid = (flags & KERNEL_CLONE_CHILD_SETTID) ? request->child_tid : 0;
     child->clear_tid = (flags & KERNEL_CLONE_CHILD_CLEARTID) ? request->child_tid : 0;
     child->start_pc = next_pc;
-    int error = start_guest_thread(self, child, &parent->thread.task);
+    int error = start_guest_thread(self, child, &parent->thread.task, NULL);
     if (error) return error;
     int64_t visible = kernel_gettid(&child->thread.task);
     if (flags & KERNEL_CLONE_PARENT_SETTID) publish_tid(memory, request->parent_tid, (uint32_t)visible);
@@ -1415,16 +1415,25 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
 
     DarwinThreadStart continuation = {0};
     uint32_t message_id = (uint32_t)(arch->saved_x[4] >> 32);
-    if (engine.trace && number == -47 && (message_id == DARWIN_BOOTSTRAP_LOOKUP || message_id == 0x40000324) &&
-        !(arch->saved_x[1] & UINT64_C(0x100000000))) {
-        char buffer[DARWIN_BOOTSTRAP_MESSAGE_MAX];
+    if (engine.trace && number == -47 && (message_id == DARWIN_BOOTSTRAP_LOOKUP || message_id == 0x40000324)) {
+        uint64_t msg_addr = arch->saved_x[0];
         uint32_t length = (uint32_t)(arch->saved_x[2] >> 32);
-        if (length <= sizeof(buffer) && !guest_copy_in(memory, arch->saved_x[0], buffer, length)) {
+        if (arch->saved_x[1] & UINT64_C(0x100000000)) {
+            struct { uint64_t data; uint64_t rcv_addr; uint32_t send_size; uint32_t rcv_size; } vec;
+            if (!guest_copy_in(memory, msg_addr, &vec, sizeof(vec))) {
+                msg_addr = vec.data;
+                length = vec.send_size;
+            } else {
+                length = 0;
+            }
+        }
+        char buffer[DARWIN_BOOTSTRAP_MESSAGE_MAX];
+        if (length && length <= sizeof(buffer) && !guest_copy_in(memory, msg_addr, buffer, length)) {
             for (uint32_t i = 0; i + 10 < length; ++i) {
                 if (memcmp(buffer + i, "com.apple.", 10)) continue;
                 const char *end = memchr(buffer + i, 0, length - i);
-                if (end) dprintf(engine.diagnostic_fd, "elfrun guest bootstrap lookup %.*s\n",
-                                 (int)(end - (buffer + i)), buffer + i);
+                if (end) dprintf(engine.diagnostic_fd, "elfrun guest bootstrap lookup tid=%u %.*s\n",
+                                 (unsigned)task->darwin.self_port, (int)(end - (buffer + i)), buffer + i);
                 break;
             }
         }
@@ -1450,6 +1459,16 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
             dprintf(engine.diagnostic_fd, "elfrun getattrlist common=%#x volume=%#x directory=%#x file=%#x fork=%#x %s\n",
                     attributes[1], attributes[2], attributes[3], attributes[4], attributes[5], path);
     }
+    if (engine.trace && number == -47)
+        dprintf(engine.diagnostic_fd,
+                "elfrun Mach msg2 enter tid=%u id=%#x destination=%u reply=%u receive=%u opts=%#llx worker=%d\n",
+                (unsigned)task->darwin.self_port, message_id, (unsigned)arch->saved_x[3],
+                (unsigned)(arch->saved_x[3] >> 32), (unsigned)(arch->saved_x[5] >> 32),
+                (unsigned long long)arch->saved_x[1], getpid());
+    if (engine.trace && (number == -36 || number == -38))
+        dprintf(engine.diagnostic_fd, "elfrun sem_wait enter tid=%u num=%lld port=%#llx worker=%d\n",
+                (unsigned)task->darwin.self_port, (long long)number,
+                (unsigned long long)arch->saved_x[0], getpid());
     if (engine.trace && number == -47 && (message_id & 0xff000000u) == 0x40000000u)
         dprintf(engine.diagnostic_fd, "elfrun XPC msg2 begin id=%#x destination=%u reply=%u worker=%d\n",
                 message_id, (unsigned)arch->saved_x[3], (unsigned)(arch->saved_x[3] >> 32), getpid());
@@ -2073,6 +2092,8 @@ static void request_reentry(AArch64ThreadState *state) {
 int fixed_native_darwin_rendezvous(KernelTask *caller) {
     const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + UINT64_C(1000000000);
     const struct timespec retry = {.tv_nsec = 1000000};
+    int status = DARWIN_KERN_SUCCESS;
+    lock_engine();
     for (;;) {
         int waiting = 0;
         for (KernelTask *task = caller->process->tasks; task; task = task->next_task) {
@@ -2085,10 +2106,15 @@ int fixed_native_darwin_rendezvous(KernelTask *caller) {
             request_reentry(&thread->arch);
             waiting = 1;
         }
-        if (!waiting) return DARWIN_KERN_SUCCESS;
-        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) return DARWIN_KERN_OPERATION_TIMED_OUT;
+        if (!waiting) break;
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) {
+            status = DARWIN_KERN_OPERATION_TIMED_OUT;
+            break;
+        }
         pthread_cond_timedwait_relative_np(&engine.translated, &engine.lock, &retry);
     }
+    unlock_engine();
+    return status;
 }
 
 static uint64_t guest_recovery_pc(AArch64ThreadState *state, uint64_t pc) {
@@ -2469,7 +2495,7 @@ static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
     self->process = darwin_guest_process();
     engine_locks_init();
     engine.diagnostic_fd = diagnostic_fd;
-    engine.trace = trace;
+    engine.trace = trace || engine.trace;
     engine.seccomp_trace = debug_option("seccomp-trace") != NULL;
     self->threads = 1;
     engine.active = 1;

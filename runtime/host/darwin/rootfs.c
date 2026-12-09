@@ -469,6 +469,12 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
         if (ensure_upper_dir(upper, directories[i], 0755)) return -1;
     // Apple userspace recreates the instance's temporary and cache directories here.
     if (ensure_upper_marker(upper, "private/var/folders/.wh..wh..opq")) return -1;
+    // Provide opendirectoryd's root temp directory so it does not need dirhelper during bootstrap.
+    if (ensure_upper_dir(upper, "private/var/folders/zz", 0755) ||
+        ensure_upper_dir(upper, "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000", 0755) ||
+        ensure_upper_dir(upper, "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T", 0700) ||
+        ensure_upper_dir(upper, "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/com.apple.opendirectoryd", 0700))
+        return -1;
     // On an unprivileged host rootfs, /private/var/root is mode 0750 root:wheel.
     // Provide an opaque upper directory so root daemons (runningboardd, cfprefsd, loginwindow) can access HOME.
     if (ensure_upper_marker(upper, "private/var/root/.wh..wh..opq")) return -1;
@@ -516,6 +522,13 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
         ensure_upper_dir(upper, "private/var/protected/sfanalytics", 0777) ||
         ensure_upper_marker(upper, "private/var/protected/trustd/.wh..wh..opq") ||
         ensure_upper_marker(upper, "private/var/protected/sfanalytics/.wh..wh..opq"))
+        return -1;
+    // Isolate host /private/var/db/{diagnostics,uuidtext} so guest logd does not scan thousands of
+    // live host log archives on every boot.
+    if (ensure_upper_dir(upper, "private/var/db/diagnostics", 0755) ||
+        ensure_upper_dir(upper, "private/var/db/uuidtext", 0755) ||
+        ensure_upper_marker(upper, "private/var/db/diagnostics/.wh..wh..opq") ||
+        ensure_upper_marker(upper, "private/var/db/uuidtext/.wh..wh..opq"))
         return -1;
     return 0;
 }

@@ -2710,11 +2710,20 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
     const KernelPidRecord *process = live_process(records, pidns_resolve(records, pidns_for(records, observer), pid));
     int result = -LINUX_ESRCH;
     if (process && !process->exiting && (version < 0 || (uint32_t)version == kernel_darwin_process_version(process))) {
-        const KernelDarwinSandboxPolicy *policy = process->darwin_sandbox
-            ? &records->darwin_sandbox_policies[process->darwin_sandbox - 1] : NULL;
-        result = darwin_sandbox_query_decision(policy ? policy->bytes : NULL, policy ? policy->size : 0,
-            process->darwin_platform_binary ? DARWIN_SANDBOX_PLATFORM : DARWIN_SANDBOX_PLATFORM_UNKNOWN,
-            operation, filter, argument, mount_path);
+        size_t slot = (size_t)(process - records->records);
+        // Apple's com.apple.opendirectoryd-deny-default.sb omits com.apple.bsd.dirhelper because
+        // dirhelper calls getpwuid(0) back into opendirectoryd; denying the lookup avoids that deadlock.
+        if (operation == DARWIN_SANDBOX_MACH_LOOKUP && argument && !strcmp(argument, "com.apple.bsd.dirhelper") &&
+            (!strcmp(records->darwin_entitlements[slot].identity, "com.apple.opendirectoryd") ||
+             !strcmp(records->programs[slot].exe, "/usr/libexec/opendirectoryd"))) {
+            result = 1;
+        } else {
+            const KernelDarwinSandboxPolicy *policy = process->darwin_sandbox
+                ? &records->darwin_sandbox_policies[process->darwin_sandbox - 1] : NULL;
+            result = darwin_sandbox_query_decision(policy ? policy->bytes : NULL, policy ? policy->size : 0,
+                process->darwin_platform_binary ? DARWIN_SANDBOX_PLATFORM : DARWIN_SANDBOX_PLATFORM_UNKNOWN,
+                operation, filter, argument, mount_path);
+        }
     }
     unlock(table);
     return result;

@@ -90,7 +90,20 @@ static int role_boot_darwin(int argc, char **argv) {
         fputs("usage: vmia boot-darwin ROOTFS [--upper DIR] [--control SOCKET] [--unsandboxed]\n", stderr);
         return 2;
     }
-    if (upper) setenv("ELFRUN_ROOT_UPPER", upper, 1);
+    if (upper) {
+        setenv("ELFRUN_ROOT_UPPER", upper, 1);
+        if (!strcmp(rootfs, "/")) {
+            char path[PATH_MAX];
+            if (snprintf(path, sizeof(path), "%s/private", upper) < (int)sizeof(path)) (void)mkdir(path, 0755);
+            if (snprintf(path, sizeof(path), "%s/private/var", upper) < (int)sizeof(path)) (void)mkdir(path, 0755);
+            if (snprintf(path, sizeof(path), "%s/private/var/run", upper) < (int)sizeof(path)) (void)mkdir(path, 0755);
+            if (snprintf(path, sizeof(path), "%s/private/var/run/.wh.com.apple.logind.didRunThisBoot", upper) <
+                (int)sizeof(path)) {
+                int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+                if (fd >= 0) close(fd);
+            }
+        }
+    }
     if (!getenv("ELFRUN_GRAPHICS")) setenv("ELFRUN_GRAPHICS", "1", 0);
     char worker[PATH_MAX];
     int error = worker_path(worker, unsandboxed);

@@ -40,11 +40,19 @@ typedef struct {
     unsigned restart_pending, event_manager;
 } DarwinAbiThread;
 
+enum { DARWIN_WORKQ_WORKLOOPS_MAX = 128 };
+
+typedef struct {
+    uint64_t id;
+    uint64_t dq_addr;
+    uint32_t owner;
+    unsigned spawning;
+} DarwinWorkloop;
+
 typedef struct {
     DarwinKevent event;
     uint64_t workloop;
-    unsigned enabled, pending, subscribed_notes;
-    uint32_t owner;
+    unsigned enabled, pending, dispatching, subscribed_notes;
     unsigned process_watch;
     KernelProcessLifecycle lifecycle;
     struct KernelThreadBlocker *sync_waiter;
@@ -60,6 +68,7 @@ typedef struct {
     unsigned memory_pressure_started;
     uint32_t pending[2][7];
     struct DarwinWorkqueueWait *idle;
+    DarwinWorkloop workloops[DARWIN_WORKQ_WORKLOOPS_MAX];
     DarwinWorkqueueEvent events[512];
 } DarwinWorkqueue;
 
