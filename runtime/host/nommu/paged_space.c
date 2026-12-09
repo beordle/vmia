@@ -207,6 +207,9 @@ static int host_map(const MmSpace *view, uint64_t start, uint64_t size, unsigned
         changed(view, start, size);
         return map_object(space, start, size, page_access(access), wasm_object(source->host_file), offset);
     }
+    MmSource kept;
+    if (source && !source->contents && !(flags & MM_SHARED) && !nommu_file_source(source->host_file, &kept))
+        source = &kept;
     if (source && !source->contents) return -LINUX_ENODEV;
     if (source && (flags & MM_SHARED)) {
         if (!source->shared_no_write) return -LINUX_ENODEV;
