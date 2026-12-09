@@ -123,6 +123,7 @@ int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size) {
 
 // Only the kind changes: what owns the space, and the files it keeps, stay.
 void darwin_space_fit(DarwinGuestSpace *space, int fixed) {
+    if (space->kind == DARWIN_SPACE_RESERVED && space->size) return; // owned in-process clone
     int reserve = space->snapshots && !fixed;
     if (space->kind == DARWIN_SPACE_RESERVED && !reserve) {
         host_release((uintptr_t)reserved_base(), reserved_size());
@@ -166,11 +167,45 @@ int darwin_space_init_like(DarwinGuestSpace *space, const DarwinGuestSpace *mode
     switch (model->kind) {
     case DARWIN_SPACE_LINEAR: return darwin_space_init_linear(space, page, model->size);
     case DARWIN_SPACE_CHUNKED: return darwin_space_init_chunked(space, page, model->shift, model->arena);
+    case DARWIN_SPACE_RESERVED: {
+        // An in-process clone of the checkpoint reservation (e.g. hv_aarch64 fork): same guest
+        // virtual range [reserved_base(), +reserved_size()) backed by its own host reservation,
+        // so guest pointers stay identical across parent and child while Stage-1 MMU isolates them.
+        darwin_space_init(space, page);
+        int error = window_host_init();
+        if (error) return error;
+        uint64_t rbase = reserved_base(), rsize = reserved_size();
+        uintptr_t backing = host_reserve(rsize, GUEST_WINDOW_ALIGN);
+        if (!backing) return -LINUX_ENOMEM;
+        space->window.view = (GuestWindow){
+            .base = backing - (uintptr_t)rbase,
+            .size = rbase + rsize,
+        };
+        space->window.host = &window_host;
+        space->size = (uint64_t)backing; // non-zero marks an owned host backing for destroy
+        space->snapshots = model->snapshots;
+        set_up(space, DARWIN_SPACE_RESERVED, rbase, rbase + rsize, rbase + rsize);
+        return 0;
+    }
     default: darwin_space_init(space, page); return -LINUX_ENOTSUP;
     }
 }
 
 void darwin_space_destroy(DarwinGuestSpace *space) {
+    if (space->kind == DARWIN_SPACE_RESERVED && space->size) {
+        kernel_objects_forget(&space->memory);
+        free(space->memory.regions);
+        space->memory.regions = NULL;
+        space->memory.region_count = 0;
+        space->memory.stack = (GuestRegion){0};
+        space->memory.window = NULL;
+        darwin_advice_release(&space->advice);
+        host_release((uintptr_t)space->size, reserved_size());
+        space->size = 0;
+        space->window = (GuestWindowTables){0};
+        space->kind = DARWIN_SPACE_HOST;
+        return;
+    }
     if (space->kind != DARWIN_SPACE_LINEAR && space->kind != DARWIN_SPACE_CHUNKED) return;
     // What the guest mapped goes with the window's reservations: only the objects its regions name
     // are let go of here.
@@ -192,7 +227,9 @@ int darwin_space_forked(DarwinGuestSpace *child, const DarwinGuestSpace *parent)
 
 int darwin_space_managed(const DarwinGuestSpace *space) { return space->kind != DARWIN_SPACE_HOST; }
 
-int darwin_space_identity(const DarwinGuestSpace *space) { return space->kind == DARWIN_SPACE_RESERVED; }
+int darwin_space_identity(const DarwinGuestSpace *space) {
+    return space->kind == DARWIN_SPACE_RESERVED && !space->size;
+}
 
 const GuestWindow *darwin_space_window(const DarwinGuestSpace *space) {
     return guest_window_active(&space->window.view) ? &space->window.view : NULL;
