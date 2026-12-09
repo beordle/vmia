@@ -1626,14 +1626,11 @@ static const char *mount_file_systems(WasmProcess *self) {
 // name server (refactor/40-wisp.md, section 4). The rules come
 // as text: this host has no files of its own to read rules:FILE from.
 static const char *configure_egress(void) {
-    const char *message = kernel_egress_parse(worker.spec->egress, &worker.egress);
-    if (message) return message;
     const char *dns = worker.spec->dns;
     if (dns && kernel_dns_rules_file(dns)) return "--dns rules:FILE: this host has no files to read rules from";
-    unsigned line = 0;
-    message = kernel_egress_set_dns(&worker.egress, dns, &line);
-    if (!message) message = kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map,
-                                                       worker.instance.instance.dns_cache);
+    const char *message = kernel_egress_setup(&worker.egress, worker.spec->egress, dns,
+                                              worker.instance.instance.dns_map, worker.instance.instance.dns_cache, 0,
+                                              NULL, NULL);
     if (message) return message;
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
     return NULL;
