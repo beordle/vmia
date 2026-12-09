@@ -157,12 +157,23 @@ static int64_t pty_read(void *object, void *buffer, size_t count, unsigned flags
     int64_t result;
     uint32_t wake = 0;
     if (file->master) {
-        result = (int64_t)kernel_tty_take_output(&pty->line, buffer, count);
-        if (result > 0) wake = GUEST_EVENT_OUT;
-        else if (!count) result = 0;
-        // Once the replica is gone, and what it wrote is read: EIO, as Linux's master.
-        else if (pty->replica_opened && !pty->replicas) result = -LINUX_EIO;
-        else result = -LINUX_EAGAIN;
+        if (!count) result = 0;
+        else if (pty->packet) {
+            uint8_t *out = buffer;
+            size_t taken = count > 1 ? kernel_tty_take_output(&pty->line, out + 1, count - 1) : 0;
+            if (taken > 0) {
+                out[0] = 0; // TIOCPKT_DATA
+                result = (int64_t)(1 + taken);
+                wake = GUEST_EVENT_OUT;
+            } else if (pty->replica_opened && !pty->replicas) result = -LINUX_EIO;
+            else result = -LINUX_EAGAIN;
+        } else {
+            result = (int64_t)kernel_tty_take_output(&pty->line, buffer, count);
+            if (result > 0) wake = GUEST_EVENT_OUT;
+            // Once the replica is gone, and what it wrote is read: EIO, as Linux's master.
+            else if (pty->replica_opened && !pty->replicas) result = -LINUX_EIO;
+            else result = -LINUX_EAGAIN;
+        }
     } else if (pty->master_closed) {
         result = 0; // hung up
     } else {
@@ -260,7 +271,8 @@ static int64_t pty_ioctl(void *object, uint32_t request, void *argument) {
     uint32_t value32 = 0;
     uint64_t value = 0;
     if (request == KERNEL_TCFLSH || request == KERNEL_TCXONC) memcpy(&value, argument, sizeof(value));
-    if (request == KERNEL_TIOCSPTLCK || request == KERNEL_TIOCSETD) memcpy(&value32, argument, sizeof(value32));
+    if (request == KERNEL_TIOCSPTLCK || request == KERNEL_TIOCSETD || request == KERNEL_TIOCPKT)
+        memcpy(&value32, argument, sizeof(value32));
     lock(instance);
     KernelPty *pty = pty_of(file);
     int64_t result = 0;
@@ -339,6 +351,17 @@ static int64_t pty_ioctl(void *object, uint32_t request, void *argument) {
         if (!file->master) result = -LINUX_ENOTTY;
         else {
             value32 = pty->locked;
+            memcpy(argument, &value32, sizeof(value32));
+        }
+        break;
+    case KERNEL_TIOCPKT:
+        if (!file->master) result = -LINUX_ENOTTY;
+        else pty->packet = value32 != 0;
+        break;
+    case KERNEL_TIOCGPKT:
+        if (!file->master) result = -LINUX_ENOTTY;
+        else {
+            value32 = pty->packet;
             memcpy(argument, &value32, sizeof(value32));
         }
         break;
@@ -559,6 +582,7 @@ int kernel_pty_open_master(struct Instance *instance, uint64_t kflags, GuestFdRe
             KernelPty *pty = &area->ptys[index];
             pty->used = 1;
             pty->locked = 1;
+            pty->packet = 0;
             pty->master_closed = pty->replica_opened = 0;
             pty->replicas = pty->asyncs = 0;
             pty->uid = cred ? cred->fsuid : 0;

@@ -49,6 +49,7 @@ typedef struct {
 typedef struct {
     uint8_t used;
     uint8_t locked;        // TIOCSPTLCK: the replica does not open
+    uint8_t packet;        // TIOCPKT: master reads prepend a 1-byte packet header (TIOCPKT_DATA = 0)
     uint8_t master_closed; // the master's last description is gone: the replica is hung up
     uint8_t replica_opened;
     uint32_t replicas; // open descriptions of the replica
