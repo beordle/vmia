@@ -895,9 +895,10 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
         uint64_t ino = 0;
         KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
         // A System V attach is a shared mapping of its segment's tmpfs file (core/ipc/sysvipc.h).
-        bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs;
-        if ((region.permissions & GUEST_SHARED) && !tmpfs && !external &&
-            save->session_member != SNAPSHOT_STANDALONE)
+        bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs &&
+                        (save->mapped_file || (region.permissions & GUEST_WRITE) || region.object.generation);
+        if ((region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == (GUEST_SHARED | GUEST_ANONYMOUS) &&
+            !tmpfs && !external && save->session_member != SNAPSHOT_STANDALONE)
             return FAIL(save, -LINUX_ENOTSUP, "a shared anonymous mapping at 0x%llx has no snapshot backing",
                         (unsigned long long)region.start.value);
         char path[KERNEL_PATH_MAX];
@@ -961,7 +962,8 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
                 if (!region.size) continue;
                 uint64_t ino = 0;
                 KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
-                bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs;
+                bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs &&
+                        (save->mapped_file || (region.permissions & GUEST_WRITE) || region.object.generation);
                 if (tmpfs || external) continue;
                 int error = put_pages_tier(&tier_save, out, region, tier, &tier_pages, base_refs_ptr);
                 if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
@@ -1369,6 +1371,10 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (!error) error = put_mounts(save, out);
     if (!error) error = put_files(save, out);
     if (!error) error = put_threads(save, out);
+    if (!error && save->extra_save) {
+        error = save->extra_save(save->host, out);
+        if (error && !save->message[0]) FAIL(save, error, "cannot save extra worker state");
+    }
     if (!error) error = snapshot_writer_finish(out);
     if (hold_camera) kernel_camera_checkpoint_end(process->instance);
     if (error && !save->message[0]) FAIL(save, error, "cannot write the snapshot: %s", out->error ? "output failed" : "error");
@@ -2760,8 +2766,23 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
         int index = section_index(type);
         uint32_t version = snapshot_version_of(flags);
         if (index < 0) {
-            if (flags & SNAPSHOT_REQUIRED)
+            if (restore->extra_section) {
+                unsigned char *ebuf = length ? malloc((size_t)length) : NULL;
+                if (length && !ebuf) {
+                    error = FAIL(restore, -LINUX_ENOMEM, "out of memory");
+                    break;
+                }
+                error = length ? source_buf_read(&sb, pos, (size_t)length, ebuf) : 0;
+                if (!error) {
+                    SnapshotReader er = {.data = ebuf, .size = (size_t)length};
+                    error = restore->extra_section(restore, type, flags, &er);
+                    if (error && !restore->message[0]) FAIL(restore, error, "cannot restore section %u", type);
+                }
+                free(ebuf);
+                if (error) break;
+            } else if (flags & SNAPSHOT_REQUIRED) {
                 error = FAIL(restore, -LINUX_ENOTSUP, "the snapshot has a section (%u) this worker does not know", type);
+            }
             pos += length;
             continue;
         }

@@ -32,5 +32,6 @@ WasmObject *wasm_object_at(uintptr_t address);
 // object goes once nothing holds it.
 void wasm_object_hold(WasmObject *object);
 void wasm_object_give(WasmObject *object);
+void wasm_object_open(WasmObject *object);
 
 #endif

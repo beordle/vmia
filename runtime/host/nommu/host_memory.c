@@ -73,6 +73,8 @@ void wasm_object_give(WasmObject *object) {
     release(object);
 }
 
+void wasm_object_open(WasmObject *object) { ++object->open; }
+
 uint64_t host_memory_capacity(uint64_t requested) {
     if (requested > UINT64_MAX - (GRANULE - 1)) return UINT64_MAX & ~(uint64_t)(GRANULE - 1);
     uint64_t capacity = (requested + GRANULE - 1) & ~(uint64_t)(GRANULE - 1);
@@ -128,7 +130,7 @@ void host_memory_unmap(void *view, uint64_t length) {
 void host_memory_close(int64_t handle) {
     if (!handle) return;
     WasmObject *object = wasm_object(handle);
-    object->open = 0;
+    if (object->open > 0) --object->open;
     release(object);
 }
 

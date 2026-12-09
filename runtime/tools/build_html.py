@@ -243,17 +243,11 @@ self.onmessage = async ({ data }) => {
     const rootfsTag = lazyRootfsSize ? `, lazyRootfs=${(lazyRootfsSize / 1048576).toFixed(0)}MiB` : '';
     const netTag = wisp ? `, net=${wisp}` : ', offline';
 
-    if (data.gui && desktop) {
-      desktop.input({ type: 'screen', width: data.width, height: data.height, ratio: data.ratio });
-      vmia.screen(data.width, data.height);
-      const guiCmd = data.gui.length ? data.gui : ['/usr/bin/weston', '--backend=wayland', '--renderer=pixman', '--fullscreen'];
-      self.postMessage({ type: 'ready', mode: 'gui', text: `Desktop (${screen.kind}) in ${dt} ms (Blob Worker${rootfsTag}${aotTag}${netTag})` });
-      const args = ['run', '--gui', '-w', '/root'];
-      if (wisp) args.push('--egress', wisp);
-      args.push('alpine', ...guiCmd);
-      const code = await vmia.run(args);
-      self.postMessage({ type: 'exit', code });
-    } else if (data.snapBytes || data.snapUrl) {
+    if (data.snapBytes || data.snapUrl) {
+      if (desktop) {
+        desktop.input({ type: 'screen', width: data.width, height: data.height, ratio: data.ratio });
+        vmia.screen(data.width, data.height);
+      }
       if (data.snapBytes) {
         const snap = new Uint8Array(data.snapBytes);
         vmia.snapshotSource(snap.length, (off, len, dst) => {
@@ -263,27 +257,28 @@ self.onmessage = async ({ data }) => {
         });
       } else {
         const { size, etag } = await headHttpSize(data.snapUrl);
-        vmia.onBaseSourceOpen(async (url) => {
-          const info = await headHttpSize(url);
-          return {
-            size: info.size,
-            etag: info.etag,
-            blockSize: 65536,
-            asyncReadRange: (off, len) => fetchHttpRange(url, off, len),
-          };
-        });
-        vmia.snapshotSourceAsync(size, (off, len) => fetchHttpRange(data.snapUrl, off, len), {
+        vmia.snapshotSource(size, makeSyncRangeReader(data.snapUrl, size, 8388608, 64), {
           url: data.snapUrl,
           etag,
-          blockSize: 65536,
         });
       }
       const modeTag = data.snapBytes ? 'snapshot' : 'lazy COS snapshot';
-      self.postMessage({ type: 'ready', mode: 'restore', text: `Ready (${modeTag}) in ${dt} ms (Blob Worker${rootfsTag}${netTag})` });
-      const args = ['restore', '--lazy', '--root', 'alpine', '--remap', '/tmp'];
+      const dispTag = desktop ? ` (${screen.kind})` : '';
+      self.postMessage({ type: 'ready', mode: 'restore', text: `Ready (${modeTag}${dispTag}) in ${dt} ms (Blob Worker${rootfsTag}${aotTag}${netTag})` });
+      const args = ['restore', '--lazy', '--root', 'alpine', '--remap', '/', '--remap', '/tmp'];
       if (wisp) args.push('--egress', wisp);
       args.push('/snap');
       const code = await vmia.run(args, { stdin: true });
+      self.postMessage({ type: 'exit', code });
+    } else if (data.gui && desktop) {
+      desktop.input({ type: 'screen', width: data.width, height: data.height, ratio: data.ratio });
+      vmia.screen(data.width, data.height);
+      const guiCmd = data.gui.length ? data.gui : ['/usr/bin/weston', '--backend=wayland', '--renderer=pixman', '--fullscreen'];
+      self.postMessage({ type: 'ready', mode: 'gui', text: `Desktop (${screen.kind}) in ${dt} ms (Blob Worker${rootfsTag}${aotTag}${netTag})` });
+      const args = ['run', '--gui', '-w', '/root'];
+      if (wisp) args.push('--egress', wisp);
+      args.push('alpine', ...guiCmd);
+      const code = await vmia.run(args);
       self.postMessage({ type: 'exit', code });
     } else {
       const cmd = data.cmd && data.cmd.length ? data.cmd : ['/bin/sh', '-l'];
@@ -501,7 +496,7 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
       cols: term.cols,
       rows: term.rows,
     }};
-    if (guiCmd && !overrideSnapBytes && !overrideSnapUrl && !canvasTransferred && screenEl.transferControlToOffscreen) {{
+    if (guiCmd && !canvasTransferred && screenEl.transferControlToOffscreen) {{
       document.body.classList.add('desktop');
       term.options.convertEol = true;
       fit.fit();
@@ -573,7 +568,7 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
       vmia.snapshotSource(overrideSnapBytes.length, (off, len, dst) => {{
         const o = Number(off); dst.set(overrideSnapBytes.subarray(o, o + len)); return 0;
       }});
-      const args = ['restore', '--lazy', '--root', 'alpine', '--remap', '/tmp'];
+      const args = ['restore', '--lazy', '--root', 'alpine', '--remap', '/', '--remap', '/tmp'];
       if (wispUrl) args.push('--egress', wispUrl);
       args.push('/snap');
       const code = await vmia.run(args, {{ stdin: true }});

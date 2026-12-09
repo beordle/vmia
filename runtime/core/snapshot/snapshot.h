@@ -79,6 +79,8 @@ enum {
     SNAPSHOT_BASE_REF = 23,
     // Zero-drain incremental snapshot: untouched cold chunk referencing a SNAPSHOT_BASE_REF entry.
     SNAPSHOT_PAGE_REF = 24,
+    // Host-side Wayland compositor & kernel socket state (display/wayland_kernel.h).
+    SNAPSHOT_WAYLAND = 25,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
@@ -406,6 +408,8 @@ typedef struct KernelSnapshotSave {
     // When nonzero, compress 64 KiB page runs with built-in LZ4 (SNAPSHOT_PAGES_COMPRESSED)
     // whenever compression shrinks the section; falls back to RAW SNAPSHOT_PAGES otherwise.
     int compress_blocks;
+    // Optional: emits worker/subsystem sections (e.g. SNAPSHOT_WAYLAND) before SNAPSHOT_END.
+    int (*extra_save)(void *host, SnapshotWriter *out);
     char message[256]; // why the snapshot failed
 } KernelSnapshotSave;
 
@@ -509,6 +513,8 @@ struct KernelSnapshotRestore {
     struct KernelSnapshotObject *objects;
     struct KernelSnapshotObject **shared_objects;
     void *session_share_ctx; // internal to kernel_snapshot_session_restore
+    // Optional: handles worker/subsystem sections (e.g. SNAPSHOT_WAYLAND) not in core's table.
+    int (*extra_section)(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags, SnapshotReader *in);
     char message[256]; // why the restore failed
 };
 
