@@ -238,6 +238,7 @@ host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/pty_bridge.c
 host/posix/snapshot_lazy.c
+host/posix/snapshot_session.c
 host/posix/postcopy_tcp.c
 
 [host-linux]
@@ -251,11 +252,10 @@ host/posix/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/snapshot_lazy.c
+host/posix/snapshot_session.c
 host/posix/postcopy_tcp.c
 host/posix/host_file.c
 host/posix/pty_bridge.c
-host/posix/snapshot_lazy.c
-host/posix/postcopy_tcp.c
 host/linux/snapshot_lazy.c
 host/posix/serial.c
 host/posix/host_events.c

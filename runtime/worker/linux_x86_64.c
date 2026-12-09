@@ -93,6 +93,7 @@
 #include "../host/linux/engine.h"
 #include "../host/linux/snapshot_lazy.h"
 #include "../host/posix/postcopy_tcp.h"
+#include "host/posix/snapshot_session.h"
 #include "core/snapshot/http_source.h"
 #include "core/snapshot/session_coord.h"
 #include "core/event/shared_pipe.h"
@@ -1854,69 +1855,10 @@ static uint64_t linux_description_key(const GuestFdResource *file) {
     return posix_snapshot_description_key(file);
 }
 
-static void linux_coord_wait_step(Instance *inst, KernelWakeWatch *watch, KernelThreadBlocker *blocker,
-                                  int64_t deadline_ns) {
-    int64_t now = kernel_clock_monotonic_ns();
-    int64_t cap = now + INT64_C(10000000);
-    int64_t until = (deadline_ns < 0 || deadline_ns > cap) ? cap : deadline_ns;
-    KernelWaiter waiter = {.blocker = blocker};
-    kernel_blocker_reset(blocker);
-    kernel_wake_arm(inst->wake, &inst->snapshot_coord->wake);
-    kernel_wq_add(&watch->queue, &waiter);
-    (void)kernel_blocker_wait_until(blocker, until);
-    kernel_wq_remove(&watch->queue, &waiter);
-}
-
-static void linux_coord_ring(Instance *inst) {
-    kernel_wake_notify(inst->wake, &inst->snapshot_coord->wake, GUEST_EVENT_IN);
-}
-
-static int linux_collect_live_pids(Instance *inst, int32_t leader_pid, uint32_t pids[SNAPSHOT_SESSION_LIMIT],
-                                   unsigned *count_out) {
-    KernelProcessTable *table = inst->processes;
-    int32_t listed[SNAPSHOT_SESSION_LIMIT + 1];
-    int n = kernel_ptable_list(table, 0, 0, listed, SNAPSHOT_SESSION_LIMIT + 1);
-    unsigned count = 0;
-    pids[count++] = (uint32_t)leader_pid;
-    for (int i = 0; i < n; ++i) {
-        if (listed[i] == leader_pid) continue;
-        KernelPidRecord rec;
-        if (kernel_ptable_get(table, listed[i], &rec) || rec.state == KERNEL_PID_ZOMBIE) continue;
-        if (count >= SNAPSHOT_SESSION_LIMIT) {
-            *count_out = count;
-            return -LINUX_ENOSPC;
-        }
-        pids[count++] = (uint32_t)listed[i];
-    }
-    *count_out = count;
-    return 0;
-}
-
-static int linux_read_fd_into_buf(int fd, uint64_t size, SnapshotBuffer *out_buf) {
-    if (size > SIZE_MAX) return -LINUX_EFBIG;
-    unsigned char *data = malloc(size ? (size_t)size : 1);
-    if (!data) return -LINUX_ENOMEM;
-    size_t done = 0;
-    while (done < (size_t)size) {
-        ssize_t n = pread(fd, data + done, (size_t)size - done, (off_t)done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            free(data);
-            return -LINUX_EIO;
-        }
-        done += (size_t)n;
-    }
-    out_buf->data = data;
-    out_buf->size = (size_t)size;
-    out_buf->capacity = size ? (size_t)size : 1;
-    return 0;
-}
-
 typedef struct {
     WorkerProcess *leader;
     KernelTask *control_task;
     Instance *inst;
-    KernelSnapshotCoord *coord;
     WorkerProcess *inproc[SNAPSHOT_SESSION_LIMIT];
     KernelTask inproc_ctrl[SNAPSHOT_SESSION_LIMIT];
     unsigned inproc_count;
@@ -1950,150 +1892,40 @@ static int linux_capture_member_cb(void *host, unsigned index, uint32_t pid, Sna
         }
         return err;
     }
-    KernelSnapshotCoordMember *m = &ctx->coord->members[index];
-    int64_t fd64 = -1;
-    int err = ctx->inst->fetch_handle(ctx->inst, m->image_handle_id, 1, &fd64);
-    m->image_handle_id = -1;
-    if (err || fd64 < 0) {
-        snprintf(err_msg, err_cap, "cannot fetch snapshot of pid %d", (int)m->pid);
-        return err ? err : -LINUX_EIO;
-    }
-    err = linux_read_fd_into_buf((int)fd64, m->image_size, out_buf);
-    close((int)fd64);
-    if (err) snprintf(err_msg, err_cap, "cannot read snapshot of pid %d", (int)m->pid);
-    return err;
+    return posix_snapshot_leader_fetch_peer(ctx->inst, index, out_buf, err_msg, err_cap);
 }
 
-static void linux_abort_peers(Instance *inst, KernelSnapshotCoord *coord, unsigned count) {
-    KernelWakeWatch watch = {0};
-    KernelThreadBlocker blocker;
-    kernel_blocker_init(&blocker);
-    kernel_wake_watch(inst->wake, &watch, &coord->wake);
-    atomic_store_explicit(&coord->state, SNAPSHOT_COORD_ABORT, memory_order_release);
-    linux_coord_ring(inst);
-    int64_t deadline = kernel_clock_monotonic_ns() + INT64_C(2000000000);
-    while (kernel_clock_monotonic_ns() < deadline) {
-        int all_done = 1;
-        for (unsigned i = 1; i < count; ++i) {
-            uint32_t st = atomic_load_explicit(&coord->members[i].status, memory_order_acquire);
-            if (st != SNAPSHOT_MEMBER_DONE && st != SNAPSHOT_MEMBER_IDLE) all_done = 0;
-        }
-        if (all_done) break;
-        linux_coord_wait_step(inst, &watch, &blocker, deadline);
-    }
-    for (unsigned i = 1; i < count; ++i) {
-        if (coord->members[i].image_handle_id >= 0 && inst->release_handle)
-            (void)inst->release_handle(inst, coord->members[i].image_handle_id);
-        coord->members[i].image_handle_id = -1;
-    }
-    atomic_store_explicit(&coord->state, SNAPSHOT_COORD_IDLE, memory_order_release);
-    kernel_wake_unwatch(inst->wake, &watch);
-    kernel_blocker_destroy(&blocker);
+static void linux_peer_after_freeze(void *opaque, KernelProcess *process) {
+    (void)opaque;
+    kernel_signal_receive_children(processes(), process, NULL);
 }
 
-static void linux_peer_participate(WorkerProcess *self, Instance *inst, KernelSnapshotCoord *coord,
-                                   KernelWakeWatch *watch, KernelThreadBlocker *blocker, unsigned slot) {
-    KernelSnapshotCoordMember *me = &coord->members[slot];
-    KernelTask control = {.process = &self->process};
-    kernel_current = &control;
-    kernel_snapshot_freeze(&control);
-    kernel_signal_receive_children(processes(), &self->process, NULL);
-    atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_FROZEN, memory_order_release);
-    linux_coord_ring(inst);
-
-    uint32_t st = atomic_load_explicit(&coord->state, memory_order_acquire);
-    while (st == SNAPSHOT_COORD_FREEZING) {
-        linux_coord_wait_step(inst, watch, blocker, -1);
-        st = atomic_load_explicit(&coord->state, memory_order_acquire);
-    }
-    if (st != SNAPSHOT_COORD_CAPTURING) {
-        kernel_snapshot_resume(&control);
-        kernel_current = NULL;
-        atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_DONE, memory_order_release);
-        linux_coord_ring(inst);
-        return;
-    }
-
-    MmSpace space = linux_memory_view(&self->space);
-    KernelSnapshotSave save = {
-        .process = &self->process, .files = &self->kernel_files, .memory = &space,
-        .brk_start = self->space.brk_start, .brk = self->space.brk, .cpu = &worker.cpu,
-        .isa = &guest_isa, .same_cpu_only = (int)coord->same_cpu,
-        .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self,
-        .thread_state = thread_state, .session_member = SNAPSHOT_SESSION_PEER,
-        .description_key = linux_description_key, .compress_blocks = 1};
-    SnapshotBuffer buf = {0};
-    SnapshotWriter writer;
-    snapshot_writer_init(&writer, snapshot_collect, &buf);
-    int err = kernel_snapshot_capture(&control, &save, &writer);
-    snapshot_writer_release(&writer);
-
-    FILE *tmp = err ? NULL : tmpfile();
-    if (!err && !tmp) err = -LINUX_ENOMEM;
-    if (!err && buf.size && fwrite(buf.data, 1, buf.size, tmp) != buf.size) err = -LINUX_EIO;
-    if (!err && fflush(tmp)) err = -LINUX_EIO;
-    int64_t hold_id = -1;
-    if (!err && (!inst->hold_handle || (err = inst->hold_handle(inst, fileno(tmp), &hold_id)) != 0)) {
-        if (!err) err = -LINUX_ENOTSUP;
-    }
-    if (tmp) fclose(tmp);
-    uint64_t img_size = buf.size;
-    free(buf.data);
-
-    if (err) {
-        me->error = err;
-        snprintf(me->message, sizeof(me->message), "%s", save.message[0] ? save.message : "peer capture failed");
-        atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_FAILED, memory_order_release);
-        linux_coord_ring(inst);
-    } else {
-        me->image_handle_id = hold_id;
-        me->image_size = img_size;
-        atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_CAPTURED, memory_order_release);
-        linux_coord_ring(inst);
-    }
-
-    st = atomic_load_explicit(&coord->state, memory_order_acquire);
-    while (st == SNAPSHOT_COORD_CAPTURING) {
-        linux_coord_wait_step(inst, watch, blocker, -1);
-        st = atomic_load_explicit(&coord->state, memory_order_acquire);
-    }
-    if (st == SNAPSHOT_COORD_COMMIT) _exit(0);
-
-    kernel_snapshot_resume(&control);
-    kernel_current = NULL;
-    atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_DONE, memory_order_release);
-    linux_coord_ring(inst);
+static const char *linux_peer_prepare(void *opaque, KernelSnapshotSave *save, MmSpace *memory) {
+    WorkerProcess *self = opaque;
+    *memory = linux_memory_view(&self->space);
+    save->process = &self->process;
+    save->files = &self->kernel_files;
+    save->memory = memory;
+    save->brk_start = self->space.brk_start;
+    save->brk = self->space.brk;
+    save->cpu = &worker.cpu;
+    save->isa = &guest_isa;
+    save->proc = &worker.mounts.vfs.proc;
+    save->untouched = untouched_pages;
+    save->host = self;
+    save->thread_state = thread_state;
+    save->description_key = linux_description_key;
+    save->compress_blocks = 1;
+    return NULL;
 }
 
 static void *linux_peer_checkpoint_main(void *arg) {
     WorkerProcess *self = arg;
-    Instance *inst = self->process.instance;
-    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
-    if (!inst || !coord) return NULL;
-    KernelWakeWatch watch = {0};
-    KernelThreadBlocker blocker;
-    kernel_blocker_init(&blocker);
-    kernel_wake_watch(inst->wake, &watch, &coord->wake);
-
-    uint32_t seen_epoch = atomic_load_explicit(&coord->epoch, memory_order_acquire);
-    for (;;) {
-        uint32_t ep = atomic_load_explicit(&coord->epoch, memory_order_acquire);
-        uint32_t st = atomic_load_explicit(&coord->state, memory_order_acquire);
-        if (ep != seen_epoch && st == SNAPSHOT_COORD_FREEZING) {
-            seen_epoch = ep;
-            int32_t my_pid = self->process.pid;
-            unsigned count = coord->member_count;
-            if (count > SNAPSHOT_SESSION_LIMIT) count = SNAPSHOT_SESSION_LIMIT;
-            for (unsigned i = 1; i < count; ++i) {
-                if (coord->members[i].pid == my_pid) {
-                    linux_peer_participate(self, inst, coord, &watch, &blocker, i);
-                    break;
-                }
-            }
-            continue;
-        }
-        linux_coord_wait_step(inst, &watch, &blocker, -1);
-    }
+    const PosixSnapshotPeerOps ops = {
+        .after_freeze = linux_peer_after_freeze,
+        .prepare = linux_peer_prepare,
+    };
+    posix_snapshot_peer_serve(&self->process, &ops, self);
     return NULL;
 }
 
@@ -2147,7 +1979,7 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
     uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
     unsigned count = 1;
     if (inst && inst->processes) {
-        if (linux_collect_live_pids(inst, self->process.pid, pids, &count)) {
+        if (posix_snapshot_collect_live_pids(inst, self->process.pid, pids, &count)) {
             snprintf(message, capacity, "the instance has more than %u live processes", (unsigned)SNAPSHOT_SESSION_LIMIT);
             return -LINUX_ENOSPC;
         }
@@ -2160,86 +1992,16 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
 
     int multi = count > 1 && coord && inst->fetch_handle;
     int error = 0;
-    if (multi) {
-        KernelWakeWatch watch = {0};
-        KernelThreadBlocker blocker;
-        kernel_blocker_init(&blocker);
-        kernel_wake_watch(inst->wake, &watch, &coord->wake);
-
-        coord->same_cpu = (uint32_t)same_cpu;
-        coord->member_count = count;
-        for (unsigned i = 0; i < count; ++i) {
-            coord->members[i] = (KernelSnapshotCoordMember){
-                .pid = (int32_t)pids[i],
-                .role = i == 0 ? SNAPSHOT_SESSION_LEADER : SNAPSHOT_SESSION_PEER,
-                .image_handle_id = -1,
-            };
-            atomic_store_explicit(&coord->members[i].status,
-                                  i == 0 ? SNAPSHOT_MEMBER_FROZEN : SNAPSHOT_MEMBER_IDLE, memory_order_relaxed);
-        }
-        atomic_store_explicit(&coord->state, SNAPSHOT_COORD_FREEZING, memory_order_release);
-        atomic_fetch_add_explicit(&coord->epoch, 1, memory_order_acq_rel);
-        linux_coord_ring(inst);
-
-        int64_t deadline = kernel_clock_monotonic_ns() + INT64_C(10000000000);
-        for (;;) {
-            int all_frozen = 1;
-            for (unsigned i = 1; i < count; ++i) {
-                uint32_t st = atomic_load_explicit(&coord->members[i].status, memory_order_acquire);
-                if (st == SNAPSHOT_MEMBER_FAILED) {
-                    error = coord->members[i].error ? coord->members[i].error : -LINUX_EIO;
-                    snprintf(message, capacity, "%s",
-                             coord->members[i].message[0] ? coord->members[i].message : "peer freeze failed");
-                    break;
-                }
-                if (st != SNAPSHOT_MEMBER_FROZEN) all_frozen = 0;
-            }
-            if (error || all_frozen) break;
-            if (kernel_clock_monotonic_ns() >= deadline) {
-                error = -LINUX_ETIMEDOUT;
-                snprintf(message, capacity, "timed out waiting for peer processes to freeze");
-                break;
-            }
-            linux_coord_wait_step(inst, &watch, &blocker, deadline);
-        }
-
-        if (!error) {
-            atomic_store_explicit(&coord->state, SNAPSHOT_COORD_CAPTURING, memory_order_release);
-            linux_coord_ring(inst);
-            deadline = kernel_clock_monotonic_ns() + INT64_C(30000000000);
-            for (;;) {
-                int all_captured = 1;
-                for (unsigned i = 1; i < count; ++i) {
-                    uint32_t st = atomic_load_explicit(&coord->members[i].status, memory_order_acquire);
-                    if (st == SNAPSHOT_MEMBER_FAILED) {
-                        error = coord->members[i].error ? coord->members[i].error : -LINUX_EIO;
-                        snprintf(message, capacity, "%s",
-                                 coord->members[i].message[0] ? coord->members[i].message : "peer capture failed");
-                        break;
-                    }
-                    if (st != SNAPSHOT_MEMBER_CAPTURED) all_captured = 0;
-                }
-                if (error || all_captured) break;
-                if (kernel_clock_monotonic_ns() >= deadline) {
-                    error = -LINUX_ETIMEDOUT;
-                    snprintf(message, capacity, "timed out waiting for peer snapshot capture");
-                    break;
-                }
-                linux_coord_wait_step(inst, &watch, &blocker, deadline);
-            }
-        }
-        kernel_wake_unwatch(inst->wake, &watch);
-        kernel_blocker_destroy(&blocker);
-    }
+    if (multi) error = posix_snapshot_leader_prepare(inst, same_cpu, pids, count, message, capacity);
 
     if (!error) {
         LinuxSessionSaveCtx ctx = {
-            .leader = self, .control_task = control_task, .inst = inst, .coord = coord, .same_cpu = same_cpu,
+            .leader = self, .control_task = control_task, .inst = inst, .same_cpu = same_cpu,
         };
         const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb};
         error = kernel_snapshot_session_save(emit, context, pids, count, &ops, &ctx, message, capacity);
     }
-    if (error && multi) linux_abort_peers(inst, coord, count);
+    if (error && multi) posix_snapshot_leader_abort(inst, count);
     return error;
 }
 
@@ -2251,14 +2013,11 @@ static void resume_snapshot(void *host, int end) {
     int multi = coord && coord->member_count > 1 &&
                 atomic_load_explicit(&coord->state, memory_order_acquire) != SNAPSHOT_COORD_IDLE;
     if (end) {
-        if (multi) {
-            atomic_store_explicit(&coord->state, SNAPSHOT_COORD_COMMIT, memory_order_release);
-            linux_coord_ring(inst);
-        }
+        if (multi) posix_snapshot_leader_commit(inst);
         posix_control_release(&worker.control_name); // the in-process broker's name (take_name)
         _exit(0);
     }
-    if (multi) linux_abort_peers(inst, coord, coord->member_count);
+    if (multi) posix_snapshot_leader_abort(inst, coord->member_count);
     kernel_snapshot_resume(&self->control_task);
 }
 
@@ -2448,6 +2207,11 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 // Restores the snapshot at `path` into the empty process, and shows and holds the guest to the CPU
 // it recorded. --remap names the mounts that stand for the snapshot's whatever they are
 // (KernelSnapshotRestore.remap, which takes them as one list separated by commas).
+static void linux_restore_leader_ready(void *opaque) {
+    (void)opaque;
+    linux_reaper_watch(&worker.process_host);
+}
+
 static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineConfig *config) {
     int is_tcp = strncmp(path, "tcp://", 6) == 0;
     int is_http = strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0;
@@ -2572,26 +2336,13 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         if (!error && !self->restoring.count)
             error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
                                          "the snapshot member has no thread");
-        if (error) {
-            snapshot_coord_restore_signal_fail(coord, my_index);
-        } else if (my_index == 0) {
-            if (snapshot_coord_restore_leader_wait(coord, member_count, 15000, posix_snapshot_sleep_1ms) != 0) {
-                error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EIO,
-                                             "a peer member failed to restore");
-            } else {
-                kernel_snapshot_finish_session_tmpfs(restore.files);
-                posix_snapshot_release_shared_files(inst);
-                kernel_snapshot_restore_release(&restore);
-                linux_reaper_watch(&worker.process_host);
-                snapshot_coord_restore_leader_go(coord);
-            }
-        } else {
-            kernel_ptable_set_host(processes(), self->process.pid, getpid(), 0);
-            if (snapshot_coord_restore_peer_wait(coord, 15000, posix_snapshot_sleep_1ms) != 0)
-                _exit(EXIT_WORKER_FAILURE);
+        error = posix_snapshot_restore_member_barrier(inst, &restore, my_index, member_count, error,
+                                                      linux_restore_leader_ready, NULL);
+        if (!error && my_index > 0) {
             kernel_snapshot_restore_release(&restore);
             start_linux_peer_checkpoint_watcher(self);
         }
+        if (error && my_index > 0) _exit(EXIT_WORKER_FAILURE);
         snapshot_session_source_release(sess_src);
         free(sess_src);
         if (!error) {

@@ -31,6 +31,7 @@
 #include "host/posix/host_file.h"
 #include "host/posix/postcopy_tcp.h"
 #include "host/posix/snapshot_lazy.h"
+#include "host/posix/snapshot_session.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
 #include "core/util/debug_options.h"
@@ -1857,21 +1858,8 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
             restore.required_pid = (int32_t)span.pid;
             restore.source_base = span.offset;
             error = kernel_snapshot_restore_source(&restore, &member_src);
-            if (error || !threads.count) {
-                snapshot_coord_restore_signal_fail(coord, member_idx);
-            } else if (member_idx == 0) {
-                if (snapshot_coord_restore_leader_wait(coord, member_count, 15000, posix_snapshot_sleep_1ms) != 0) {
-                    error = -LINUX_EIO;
-                } else {
-                    kernel_snapshot_finish_session_tmpfs(restore.files);
-                    posix_snapshot_release_shared_files(inst);
-                    kernel_snapshot_restore_release(&restore);
-                    snapshot_coord_restore_leader_go(coord);
-                }
-            } else {
-                (void)kernel_ptable_set_host(inst->processes, darwin_guest_process()->pid, getpid(), 0);
-                if (snapshot_coord_restore_peer_wait(coord, 15000, posix_snapshot_sleep_1ms) != 0) error = -LINUX_EIO;
-            }
+            if (!error && !threads.count) error = -LINUX_EINVAL;
+            error = posix_snapshot_restore_member_barrier(inst, &restore, member_idx, member_count, error, NULL, NULL);
             snapshot_session_source_release(sess_src);
             free(sess_src);
         } else {

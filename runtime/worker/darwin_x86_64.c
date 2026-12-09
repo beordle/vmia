@@ -29,6 +29,7 @@
 #include "../engine/shadow/gdb_rsp.h"
 #include "host/posix/errno_map.h"
 #include "host/posix/host_file.h"
+#include "host/posix/snapshot_session.h"
 #include "core/instance/launch.h"
 #include "core/util/debug_options.h"
 #include "engine/shadow/x86_64.h"
@@ -636,27 +637,9 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
         restore.required_pid = (int32_t)span.pid;
         restore.source_base = span.offset;
         error = kernel_snapshot_restore_source(&restore, &member_src);
-
-        if (error || !threads->count) {
-            snapshot_coord_restore_signal_fail(coord, start->restore_member);
-        } else if (start->restore_member == 0) {
-            if (snapshot_coord_restore_leader_wait(coord, start->restore_member_count, 15000,
-                                                   posix_snapshot_sleep_1ms) != 0) {
-                error = -LINUX_EIO;
-                snprintf(restore.message, sizeof(restore.message), "a peer member failed to restore");
-            } else {
-                kernel_snapshot_finish_session_tmpfs(restore.files);
-                posix_snapshot_release_shared_files(inst);
-                kernel_snapshot_restore_release(&restore);
-                snapshot_coord_restore_leader_go(coord);
-            }
-        } else {
-            (void)kernel_ptable_set_host(inst->processes, darwin_guest_process()->pid, getpid(), 0);
-            if (snapshot_coord_restore_peer_wait(coord, 15000, posix_snapshot_sleep_1ms) != 0) {
-                error = -LINUX_EIO;
-                snprintf(restore.message, sizeof(restore.message), "session restore aborted");
-            }
-        }
+        if (!error && !threads->count) error = -LINUX_EINVAL;
+        error = posix_snapshot_restore_member_barrier(inst, &restore, start->restore_member,
+                                                      start->restore_member_count, error, NULL, NULL);
         snapshot_session_source_release(sess_src);
         free(sess_src);
     } else if (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) {
