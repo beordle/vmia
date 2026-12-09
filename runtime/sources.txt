@@ -10,8 +10,8 @@
 target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 ir ir-x86_64 softfloat3 shadow-common shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main archive fetch fetch-linux
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 windows-common windows-x64 cli cli-main archive fetch
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 cli cli-main archive fetch
-target darwin-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 macos-worker
-target darwin-launcher: core abi host-darwin macos-instance-control macos-launcher
+target darwin-worker: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 macos-worker
+target darwin-launcher: core abi host-darwin darwin-codesign macos-instance-control macos-launcher
 target darwin-cli: macos-instance-control macos-cli
 # Fetching on Darwin: no Darwin program links it until macOS's vmia is the shared command
 # (refactor/31-cli.md, section 6); check B compiles it.
@@ -510,6 +510,59 @@ worker/ios_aarch64.c
 
 # The launcher holds the guest's host directories as DirFs (host/darwin/rootfs.h), and is built with the
 # core section for them.
+# Cross-platform pure-C Mach-O code signature verifier (abi/darwin/codesign.h).
+[darwin-codesign]
+include third_party/mbedtls/vmia
+include third_party/mbedtls/include
+abi/darwin/codesign.c
+third_party/mbedtls/library/aes.c
+third_party/mbedtls/library/aesce.c
+third_party/mbedtls/library/aesni.c
+third_party/mbedtls/library/asn1parse.c
+third_party/mbedtls/library/asn1write.c
+third_party/mbedtls/library/base64.c
+third_party/mbedtls/library/bignum.c
+third_party/mbedtls/library/bignum_core.c
+third_party/mbedtls/library/chacha20.c
+third_party/mbedtls/library/chachapoly.c
+third_party/mbedtls/library/cipher.c
+third_party/mbedtls/library/cipher_wrap.c
+third_party/mbedtls/library/constant_time.c
+third_party/mbedtls/library/ctr_drbg.c
+third_party/mbedtls/library/ecdh.c
+third_party/mbedtls/library/ecdsa.c
+third_party/mbedtls/library/ecp.c
+third_party/mbedtls/library/ecp_curves.c
+third_party/mbedtls/library/entropy.c
+third_party/mbedtls/library/entropy_poll.c
+third_party/mbedtls/library/gcm.c
+third_party/mbedtls/library/md.c
+third_party/mbedtls/library/oid.c
+third_party/mbedtls/library/pem.c
+third_party/mbedtls/library/pk.c
+third_party/mbedtls/library/pk_ecc.c
+third_party/mbedtls/library/pk_wrap.c
+third_party/mbedtls/library/pkparse.c
+third_party/mbedtls/library/platform.c
+third_party/mbedtls/library/platform_util.c
+third_party/mbedtls/library/poly1305.c
+third_party/mbedtls/library/psa_crypto.c
+third_party/mbedtls/library/psa_crypto_aead.c
+third_party/mbedtls/library/psa_crypto_cipher.c
+third_party/mbedtls/library/psa_crypto_client.c
+third_party/mbedtls/library/psa_crypto_driver_wrappers_no_static.c
+third_party/mbedtls/library/psa_crypto_ecp.c
+third_party/mbedtls/library/psa_crypto_hash.c
+third_party/mbedtls/library/psa_crypto_mac.c
+third_party/mbedtls/library/psa_crypto_random.c
+third_party/mbedtls/library/psa_crypto_rsa.c
+third_party/mbedtls/library/psa_crypto_slot_management.c
+third_party/mbedtls/library/psa_util.c
+third_party/mbedtls/library/rsa.c
+third_party/mbedtls/library/rsa_alt_helpers.c
+third_party/mbedtls/library/sha256.c
+third_party/mbedtls/library/sha512.c
+
 [macos-launcher]
 abi/darwin/macho.c
 host/darwin/launcher.c

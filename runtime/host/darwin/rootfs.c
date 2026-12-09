@@ -1,6 +1,7 @@
 // The launcher's side of the guest's host directories (rootfs.h).
 
 #include "rootfs.h"
+#include "abi/darwin/codesign.h"
 #include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
 #include "abi/darwin/wire.h"
@@ -10,7 +11,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <removefile.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +18,6 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -51,92 +50,98 @@ static int write_dir_flags(int fd, uint32_t value) {
     return fremovexattr(fd, DIRECTORY_FLAGS_ATTRIBUTE, 0) && errno != ENOATTR ? failure() : 0;
 }
 
-enum { MAXIMUM_BOOT_CODE = 16 * 1024 * 1024 };
-static const char APPLE_PLATFORM_REQUIREMENT[] = "-R=anchor apple and !(platform = 0)";
+enum { MAXIMUM_BOOT_CODE = 16 * 1024 * 1024, CODE_CACHE_SLOTS = 256 };
+static const DarwinCodesignPolicy APPLE_PLATFORM_POLICY = {
+    .require_apple_anchor = 1,
+    .require_platform = 1,
+};
 
-static int copy_code(int source, int copy, size_t maximum, uint8_t *digest) {
-    struct stat status;
-    if (fstat(source, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0 ||
-        (uint64_t)status.st_size > maximum)
-        return -1;
-    Sha256 hash;
-    if (digest) sha256_init(&hash);
-    unsigned char bytes[16384];
-    size_t remaining = (size_t)status.st_size;
-    while (remaining) {
-        off_t offset = status.st_size - (off_t)remaining;
-        ssize_t count = pread(source, bytes, remaining < sizeof(bytes) ? remaining : sizeof(bytes), offset);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return -1;
-        for (size_t at = 0; at < (size_t)count;) {
-            ssize_t written = write(copy, bytes + at, (size_t)count - at);
-            if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) return -1;
-            at += (size_t)written;
-        }
-        if (digest) sha256_update(&hash, bytes, (size_t)count);
-        remaining -= (size_t)count;
-    }
-    if (digest) sha256_final(&hash, digest);
-    return 0;
-}
+typedef struct {
+    int occupied;
+    int valid;
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    uint8_t digest[SHA256_DIGEST_BYTES];
+} CodeVerifyCacheEntry;
 
-static int check_code_signature(char *path, const char *requirement) {
-    char *argv[] = {"/usr/bin/codesign", "--verify", "--strict", "--all-architectures", (char *)requirement,
-                    path, NULL};
-    char *env[] = {NULL};
-    posix_spawn_file_actions_t actions;
-    if (posix_spawn_file_actions_init(&actions)) return 0;
-    int error = posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
-    if (!error && !getenv("ELFRUN_TRACE"))
-        error = posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
-    pid_t child;
-    if (!error) error = posix_spawn(&child, argv[0], &actions, NULL, argv, env);
-    posix_spawn_file_actions_destroy(&actions);
-    if (error) return 0;
-    int status;
-    pid_t waited;
-    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
-    return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
+static CodeVerifyCacheEntry code_verify_cache[CODE_CACHE_SLOTS];
+static size_t code_verify_cache_next = 0;
 
 static int sealed_code_source(int fd);
 
-static int verify_open_code(const Rootfs *fs, int source, const char *requirement, size_t maximum, uint8_t *digest) {
-    if (!fs->scratch[0]) return 0;
-    // Validate the same private copy that we hash. The selected rootfs cannot race verification
-    // by changing the source between the signature check and the measurement.
-    char temporary[sizeof(fs->scratch) + sizeof("/code.XXXXXX")];
-    snprintf(temporary, sizeof(temporary), "%s/code.XXXXXX", fs->scratch);
-    int fd = mkstemp(temporary);
-    int valid = 0;
-    if (fd >= 0) {
-        int copied = copy_code(source, fd, maximum, digest);
-        if (!close(fd) && !copied) {
-            valid = check_code_signature(temporary, requirement);
-            // App/XPC/framework bundles bind Info.plist and CodeResources in their CodeDirectory,
-            // so a standalone copy cannot verify. On a read-only APFS-sealed volume the source path
-            // is immutable, so verifying the sealed path (matching st_dev/st_ino) is race-free.
-            if (!valid && sealed_code_source(source)) {
-                char sealed_path[PATH_MAX];
-                struct stat src_st, path_st;
-                if (fcntl(source, F_GETPATH, sealed_path) == 0 && !fstat(source, &src_st) &&
-                    !stat(sealed_path, &path_st) && src_st.st_dev == path_st.st_dev &&
-                    src_st.st_ino == path_st.st_ino)
-                    valid = check_code_signature(sealed_path, requirement);
+static int verify_open_code(const Rootfs *fs, int source, const DarwinCodesignPolicy *policy,
+                            size_t maximum, uint8_t *digest) {
+    (void)fs;
+    struct stat status;
+    if (fstat(source, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0 ||
+        (uint64_t)status.st_size > maximum)
+        return 0;
+    const size_t size = (size_t)status.st_size;
+    const int cacheable = (policy == &APPLE_PLATFORM_POLICY) && sealed_code_source(source);
+    if (cacheable) {
+        for (size_t i = 0; i < CODE_CACHE_SLOTS; ++i) {
+            const CodeVerifyCacheEntry *e = &code_verify_cache[i];
+            if (e->occupied && e->dev == status.st_dev && e->ino == status.st_ino && e->size == status.st_size) {
+                if (e->valid && digest) memcpy(digest, e->digest, SHA256_DIGEST_BYTES);
+                return e->valid;
             }
         }
-        unlink(temporary);
+    }
+
+    // For sealed read-only APFS volumes the bytes are immutable, so mmap is zero-copy and race-free.
+    // Otherwise read into a private buffer so signature verification and measurement hash the same bytes.
+    const uint8_t *bytes = NULL;
+    void *mapped = MAP_FAILED;
+    uint8_t *copied = NULL;
+    if (sealed_code_source(source)) {
+        mapped = mmap(NULL, size, PROT_READ, MAP_PRIVATE, source, 0);
+        if (mapped == MAP_FAILED) return 0;
+        bytes = (const uint8_t *)mapped;
+    } else {
+        copied = malloc(size);
+        if (!copied) return 0;
+        size_t at = 0;
+        while (at < size) {
+            ssize_t n = pread(source, copied + at, size - at, (off_t)at);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { free(copied); return 0; }
+            at += (size_t)n;
+        }
+        bytes = copied;
+    }
+
+    int valid = darwin_codesign_verify(bytes, size, policy, NULL, NULL, NULL);
+    uint8_t computed[SHA256_DIGEST_BYTES];
+    if (valid && (digest || cacheable)) {
+        Sha256 hash;
+        sha256_init(&hash);
+        sha256_update(&hash, bytes, size);
+        sha256_final(&hash, computed);
+        if (digest) memcpy(digest, computed, SHA256_DIGEST_BYTES);
+    }
+
+    if (mapped != MAP_FAILED) munmap(mapped, size);
+    free(copied);
+
+    if (cacheable) {
+        CodeVerifyCacheEntry *slot = &code_verify_cache[code_verify_cache_next++ % CODE_CACHE_SLOTS];
+        slot->occupied = 1;
+        slot->valid = valid;
+        slot->dev = status.st_dev;
+        slot->ino = status.st_ino;
+        slot->size = status.st_size;
+        if (valid) memcpy(slot->digest, computed, SHA256_DIGEST_BYTES);
     }
     return valid;
 }
 
-static int verify_boot_executable(Rootfs *fs, const char *path, const char *requirement,
+static int verify_boot_executable(Rootfs *fs, const char *path, const DarwinCodesignPolicy *policy,
                                   uint8_t digest[SHA256_DIGEST_BYTES]) {
     DirFs *lower = &fs->mounts[ROOT_MOUNT].dir;
     KernelOpened opened;
     if (dir_fs_ops.open(lower, dir_fs_root(lower), path, KOPEN_NOFOLLOW | KOPEN_NONBLOCK, 0, NULL, &opened)) return 0;
-    int valid = verify_open_code(fs, host_file_fd(&opened.resource), requirement, MAXIMUM_BOOT_CODE, digest);
+    int valid = verify_open_code(fs, host_file_fd(&opened.resource), policy, MAXIMUM_BOOT_CODE, digest);
     guest_resource_close(opened.resource);
     return valid;
 }
@@ -163,15 +168,21 @@ static int verify_library_text(const Rootfs *fs, int fd, uint64_t offset, size_t
     if (bytes == MAP_FAILED) return 0;
     int text = darwin_macho_library_text(bytes, size, offset, length);
     munmap(bytes, size);
-    return text && verify_open_code(fs, fd, APPLE_PLATFORM_REQUIREMENT, size, NULL);
+    return text && verify_open_code(fs, fd, &APPLE_PLATFORM_POLICY, size, NULL);
 }
 
 static int prepare_darwin_boot_code(Rootfs *fs) {
-    static const char requirement[] = "-R=identifier \"com.apple.dirhelper\" and anchor apple and "
-                                      "entitlement[\"com.apple.rootless.storage.folders\"] exists";
+    static const DarwinCodesignPolicy dirhelper_policy = {
+        .require_apple_anchor = 1,
+        .require_identifier = "com.apple.dirhelper",
+        .require_entitlement = "com.apple.rootless.storage.folders",
+    };
+    static const DarwinCodesignPolicy dyld_policy = {
+        .require_apple_anchor = 1,
+    };
     DarwinBootCode code = {0};
-    if (!verify_boot_executable(fs, "usr/libexec/dirhelper", requirement, code.dirhelper) ||
-        !verify_boot_executable(fs, "usr/lib/dyld", "-R=anchor apple", code.dyld)) return 0;
+    if (!verify_boot_executable(fs, "usr/libexec/dirhelper", &dirhelper_policy, code.dirhelper) ||
+        !verify_boot_executable(fs, "usr/lib/dyld", &dyld_policy, code.dyld)) return 0;
     code.verified = 1;
     fs->boot_code = code;
     return 1;
@@ -802,7 +813,7 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         if (node.mount != ROOT_MOUNT || fs->mounts[ROOT_MOUNT].writable || !sealed_code_source(node.fd))
             return -LINUX_EACCES;
         int verified = request->query == ROOTFS_MEASURE_PLATFORM_CODE
-            ? verify_open_code(fs, node.fd, APPLE_PLATFORM_REQUIREMENT, MAXIMUM_BOOT_CODE, reply->code_digest)
+            ? verify_open_code(fs, node.fd, &APPLE_PLATFORM_POLICY, MAXIMUM_BOOT_CODE, reply->code_digest)
             : verify_library_text(fs, node.fd, request->flags, request->mode);
         return verified ? 0 : -LINUX_EACCES;
     }
