@@ -10,8 +10,11 @@ typedef struct {
     uint8_t cdhash[DARWIN_CDHASH_BYTES];
     int has_cdhash;
     char identity[128];
+    char team_id[32];
     size_t der_entitlements_offset;
     uint32_t der_entitlements_size;
+    size_t xml_entitlements_offset;
+    uint32_t xml_entitlements_size;
 } DarwinExecutable;
 
 // A top-level boolean in the modern DER code signing entitlement blob.

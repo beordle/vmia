@@ -564,10 +564,14 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
         const DarwinExecutable *signature = &image->darwin_executable;
         uint32_t entitlement_size = image->darwin_platform_exec ? signature->der_entitlements_size : 0;
         const void *entitlements = entitlement_size ? image->exec.contents.data + signature->der_entitlements_offset : NULL;
+        uint32_t xml_size = image->darwin_platform_exec ? signature->xml_entitlements_size : 0;
+        const void *xml_entitlements = xml_size ? image->exec.contents.data + signature->xml_entitlements_offset : NULL;
         kernel_ptable_finish_darwin_exec(kernel_cred_table(process), process->pid, image->exec.darwin_release_policy,
                                          entitlements, entitlement_size,
+                                         xml_entitlements, xml_size,
                                          signature->has_cdhash ? signature->cdhash : NULL,
-                                         signature->identity[0] ? signature->identity : NULL);
+                                         signature->identity[0] ? signature->identity : NULL,
+                                         signature->team_id[0] ? signature->team_id : NULL);
         if (engine.darwin_image) {
             process->darwin.storage_folders = image->darwin_storage_folders;
             if (image->darwin_platform_exec)

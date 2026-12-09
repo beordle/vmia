@@ -1130,11 +1130,21 @@ static void darwin_audit_token(KernelTask *task, uint32_t token[8]) {
 }
 
 static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
-    enum { CS_OPS_STATUS = 0, CS_OPS_CDHASH = 5, CS_OPS_PIDOFFSET = 6, CS_OPS_IDENTITY = 11, CS_OPS_DER_ENTITLEMENTS_BLOB = 16 };
+    enum {
+        CS_OPS_STATUS = 0, CS_OPS_MARKINVALID = 1, CS_OPS_MARKHARD = 2, CS_OPS_MARKKILL = 3,
+        CS_OPS_CDHASH = 5, CS_OPS_PIDOFFSET = 6, CS_OPS_ENTITLEMENTS_BLOB = 7,
+        CS_OPS_MARKRESTRICT = 8, CS_OPS_SET_STATUS = 9, CS_OPS_IDENTITY = 11,
+        CS_OPS_CLEARINSTALLER = 12, CS_OPS_CLEARPLATFORM = 13, CS_OPS_TEAMID = 14,
+        CS_OPS_CLEAR_LV = 15, CS_OPS_DER_ENTITLEMENTS_BLOB = 16, CS_OPS_VALIDATION_CATEGORY = 17,
+    };
     unsigned operation = (uint32_t)args[1];
-    if (operation != CS_OPS_STATUS && operation != CS_OPS_CDHASH &&
-        operation != CS_OPS_PIDOFFSET && operation != CS_OPS_IDENTITY &&
-        operation != CS_OPS_DER_ENTITLEMENTS_BLOB)
+    if (operation == CS_OPS_MARKINVALID || operation == CS_OPS_MARKHARD || operation == CS_OPS_MARKKILL ||
+        operation == CS_OPS_MARKRESTRICT || operation == CS_OPS_SET_STATUS ||
+        operation == CS_OPS_CLEARINSTALLER || operation == CS_OPS_CLEARPLATFORM || operation == CS_OPS_CLEAR_LV)
+        return 0;
+    if (operation != CS_OPS_STATUS && operation != CS_OPS_CDHASH && operation != CS_OPS_PIDOFFSET &&
+        operation != CS_OPS_ENTITLEMENTS_BLOB && operation != CS_OPS_IDENTITY && operation != CS_OPS_TEAMID &&
+        operation != CS_OPS_DER_ENTITLEMENTS_BLOB && operation != CS_OPS_VALIDATION_CATEGORY)
         return -LINUX_ENOSYS;
     int32_t pid = (int32_t)args[0];
     if (!pid) pid = kernel_getpid(task);
@@ -1149,12 +1159,18 @@ static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
     }
     KernelProcessTable *table = kernel_cred_table(task->process);
     int32_t observer = task->process->pid;
-    int result = kernel_ptable_darwin_sandbox_codesign(table, observer, pid, operation == CS_OPS_DER_ENTITLEMENTS_BLOB);
+    int is_entitlements = operation == CS_OPS_DER_ENTITLEMENTS_BLOB || operation == CS_OPS_ENTITLEMENTS_BLOB;
+    int result = kernel_ptable_darwin_sandbox_codesign(table, observer, pid, is_entitlements);
     if (result) return result < 0 ? result : -LINUX_EPERM;
-    if (operation == CS_OPS_STATUS) {
-        uint32_t status;
+    if (operation == CS_OPS_STATUS || operation == CS_OPS_VALIDATION_CATEGORY) {
+        uint32_t status = 0;
         result = kernel_ptable_darwin_signature(table, observer, pid, version, &status, NULL);
         if (result || !args[2]) return result;
+        if (operation == CS_OPS_VALIDATION_CATEGORY) {
+            uint32_t cat = (status & 0x04000000u) ? 1u : 0u; // CS_VALIDATION_CATEGORY_PLATFORM
+            if (args[3] < sizeof(cat)) return -LINUX_ERANGE;
+            return guest_copy_out(memory, args[2], &cat, sizeof(cat));
+        }
         return guest_copy_out(memory, args[2], &status, sizeof(status));
     }
 
@@ -1172,10 +1188,11 @@ static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
         if (args[3] < sizeof(offset)) return -LINUX_ERANGE;
         return guest_copy_out(memory, args[2], &offset, sizeof(offset));
     }
-    if (operation == CS_OPS_IDENTITY) {
+    if (operation == CS_OPS_IDENTITY || operation == CS_OPS_TEAMID) {
         if (result) return result;
-        if (!entitlements.identity[0]) return -LINUX_ENOEXEC;
-        size_t id_len = strlen(entitlements.identity) + 1;
+        const char *str = operation == CS_OPS_IDENTITY ? entitlements.identity : entitlements.team_id;
+        if (!str[0]) return operation == CS_OPS_TEAMID ? -LINUX_ENOENT : -LINUX_ENOEXEC;
+        size_t id_len = strlen(str) + 1;
         uint32_t total = (uint32_t)(8 + id_len);
         uint32_t header[2] = {0, __builtin_bswap32(total)};
         if (args[3] < sizeof(header)) return -LINUX_ERANGE;
@@ -1185,16 +1202,18 @@ static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
         }
         uint8_t buf[8 + sizeof(entitlements.identity)];
         memcpy(buf, header, sizeof(header));
-        memcpy(buf + 8, entitlements.identity, id_len);
+        memcpy(buf + 8, str, id_len);
         return guest_copy_out(memory, args[2], buf, total);
     }
     if (result) return result;
-    uint32_t header[2] = {0, __builtin_bswap32(entitlements.size)};
+    const uint8_t *blob = operation == CS_OPS_ENTITLEMENTS_BLOB ? entitlements.xml_bytes : entitlements.bytes;
+    uint32_t blob_size = operation == CS_OPS_ENTITLEMENTS_BLOB ? entitlements.xml_size : entitlements.size;
+    uint32_t header[2] = {0, __builtin_bswap32(blob_size)};
     if (args[3] < sizeof(header)) return -LINUX_ERANGE;
-    if (entitlements.size && args[3] >= entitlements.size)
-        return guest_copy_out(memory, args[2], entitlements.bytes, entitlements.size);
+    if (blob_size && args[3] >= blob_size)
+        return guest_copy_out(memory, args[2], blob, blob_size);
     result = guest_copy_out(memory, args[2], header, sizeof(header));
-    return !result && entitlements.size ? -LINUX_ERANGE : result;
+    return !result && blob_size ? -LINUX_ERANGE : result;
 }
 
 static DarwinPort *darwin_port_at(DarwinAbiState *state, size_t index) {
@@ -4624,7 +4643,6 @@ static int darwin_private_text_remap(KernelProcess *process, const DarwinHost *d
     memcpy(updated.regions, memory->regions, bytes);
     int result = DARWIN_KERN_NO_SPACE;
     if (!mm_record_map(&updated, target, size, GUEST_READ | GUEST_EXEC)) {
-        kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_UNKNOWN);
         result = darwin->remap_private(memory, target, source, size);
     }
     if (result) {

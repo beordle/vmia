@@ -802,7 +802,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             .work = KERNEL_PID_WORK_NEW,
         };
         KernelDarwinEntitlements *entitlements = &records->darwin_entitlements[record - records->records];
-        entitlements->size = 0;
+        memset(entitlements, 0, sizeof(*entitlements));
         if (creator) {
             record->pgid = creator->pgid;
             record->group_identity = creator->group_identity;
@@ -817,9 +817,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->darwin_disk_policy = creator->darwin_disk_policy;
             record->darwin_bg_disk_policy = creator->darwin_bg_disk_policy;
             const KernelDarwinEntitlements *inherited = &records->darwin_entitlements[creator - records->records];
-            entitlements->size = inherited->size;
-            if (inherited->size && inherited->size <= sizeof(entitlements->bytes))
-                memcpy(entitlements->bytes, inherited->bytes, inherited->size);
+            *entitlements = *inherited;
             if (record->darwin_sandbox) ++records->darwin_sandbox_policies[record->darwin_sandbox - 1].references;
             memcpy(record->darwin_executable_uuid, creator->darwin_executable_uuid,
                    sizeof(record->darwin_executable_uuid));
@@ -2529,16 +2527,21 @@ int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, 
         const KernelDarwinEntitlements *source = &records->darwin_entitlements[process - records->records];
         if (status) {
             *status = process->darwin_platform_binary ? CS_VALID | CS_SIGNED | CS_PLATFORM_BINARY : 0;
-            if (*status && source->size && source->size <= sizeof(source->bytes)) *status |= CS_ENTITLEMENTS_VALIDATED;
+            if (*status && ((source->size && source->size <= sizeof(source->bytes)) ||
+                            (source->xml_size && source->xml_size <= sizeof(source->xml_bytes))))
+                *status |= CS_ENTITLEMENTS_VALIDATED;
             result = 0;
         } else if (!process->darwin_platform_binary) result = -LINUX_EINVAL;
         else if (source->size > sizeof(source->bytes)) result = -LINUX_EOVERFLOW;
         else {
             entitlements->size = source->size;
+            entitlements->xml_size = source->xml_size <= sizeof(source->xml_bytes) ? source->xml_size : 0;
             entitlements->has_cdhash = source->has_cdhash;
             memcpy(entitlements->cdhash, source->cdhash, sizeof(entitlements->cdhash));
             memcpy(entitlements->identity, source->identity, sizeof(entitlements->identity));
-            memcpy(entitlements->bytes, source->bytes, source->size);
+            memcpy(entitlements->team_id, source->team_id, sizeof(entitlements->team_id));
+            if (source->size) memcpy(entitlements->bytes, source->bytes, source->size);
+            if (entitlements->xml_size) memcpy(entitlements->xml_bytes, source->xml_bytes, entitlements->xml_size);
             result = 0;
         }
     }
@@ -2642,8 +2645,9 @@ int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, in
 }
 
 void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy,
-                                     const void *entitlements, uint32_t size, const uint8_t *cdhash,
-                                     const char *identity) {
+                                     const void *entitlements, uint32_t size,
+                                     const void *xml_entitlements, uint32_t xml_size,
+                                     const uint8_t *cdhash, const char *identity, const char *team_id) {
     if (!table) return;
     lock(table);
     KernelPidRecord *process = live_process(table->records, pid);
@@ -2652,17 +2656,23 @@ void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, ui
         process->darwin_platform_binary = 0;
         process->darwin_audit_version = kernel_darwin_pid_version(++table->records->last_identity);
         KernelDarwinEntitlements *record = &table->records->darwin_entitlements[process - table->records->records];
+        memset(record, 0, sizeof(*record));
         record->size = size;
+        record->xml_size = xml_size;
         record->has_cdhash = cdhash != NULL;
         if (cdhash) memcpy(record->cdhash, cdhash, sizeof(record->cdhash));
-        else memset(record->cdhash, 0, sizeof(record->cdhash));
-        memset(record->identity, 0, sizeof(record->identity));
         if (identity && identity[0]) {
             size_t len = strlen(identity);
             if (len >= sizeof(record->identity)) len = sizeof(record->identity) - 1;
             memcpy(record->identity, identity, len);
         }
+        if (team_id && team_id[0]) {
+            size_t len = strlen(team_id);
+            if (len >= sizeof(record->team_id)) len = sizeof(record->team_id) - 1;
+            memcpy(record->team_id, team_id, len);
+        }
         if (size && size <= sizeof(record->bytes)) memcpy(record->bytes, entitlements, size);
+        if (xml_size && xml_size <= sizeof(record->xml_bytes)) memcpy(record->xml_bytes, xml_entitlements, xml_size);
     }
     unlock(table);
 }
