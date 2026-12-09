@@ -238,13 +238,7 @@ export class Vmia {
     return this.#copyIn(new TextEncoder().encode(text + '\0'));
   }
 
-  // Registers a random-access snapshot source (e.g. local file or HTTP/COS Range Fetch Worker)
-  // before `vmia.run(['restore', '--lazy', ...])`. Pass `{ url, etag }` to enable zero-drain
-  // incremental snapshots (SNAPSHOT_BASE_REF + SNAPSHOT_PAGE_REF) when snapshotting again.
-  snapshotSource(size, readRange, options = {}) {
-    this.#snapshotSize = BigInt(size);
-    this.#snapshotRead = readRange;
-    this.#asyncSnapshot = null;
+  #setPrimaryRef(options = {}) {
     if (options.url && this.#exports.vmia_snapshot_primary_ref) {
       const u = new TextEncoder().encode(options.url);
       const e = new TextEncoder().encode(options.etag ?? '');
@@ -256,15 +250,63 @@ export class Vmia {
     }
   }
 
+  #createAsyncSource(size, asyncReadRange, options = {}) {
+    const total = Number(size);
+    const blockSize = Math.max(4096, options.blockSize ?? 4096);
+    const headBytes = Math.min(total, Math.max(blockSize, options.headBytes ?? (256 * 1024)));
+    return {
+      size: total,
+      readRange: asyncReadRange,
+      blockSize,
+      headBytes,
+      blocks: new Map(),   // blockIdx -> Uint8Array (up to blockSize)
+      inflight: new Map(), // blockIdx -> Promise<void>
+      error: null,
+      suspends: 0,
+    };
+  }
+
+  // Registers a random-access snapshot source (e.g. local file or HTTP/COS Range Fetch Worker)
+  // before `vmia.run(['restore', '--lazy', ...])`. Pass `{ url, etag }` to enable zero-drain
+  // incremental snapshots (SNAPSHOT_BASE_REF + SNAPSHOT_PAGE_REF) when snapshotting again.
+  snapshotSource(size, readRange, options = {}) {
+    this.#snapshotSize = BigInt(size);
+    this.#snapshotRead = readRange;
+    this.#asyncSnapshot = null;
+    this.#setPrimaryRef(options);
+  }
+
   // Registers a referenced base snapshot source (for restoring SNAPSHOT_BASE_REF / SNAPSHOT_PAGE_REF
   // incremental snapshots in Wasm).
   baseSource(url, size, readRange, etag = '') {
-    this.#baseSources.set(url, { size: BigInt(size), readRange, etag });
+    this.#baseSources.set(url, { size: BigInt(size), readRange, asyncSource: null, etag });
   }
 
-  // Optional dynamic opener `(url, etag) => { size, readRange }` for SNAPSHOT_BASE_REF URLs not
-  // pre-registered via `baseSource()`.
+  // Registers an asynchronous referenced base snapshot source (`async (offset, length) => Uint8Array`)
+  // for restoring incremental snapshots without SharedArrayBuffer / COOP-COEP.
+  baseSourceAsync(url, size, asyncReadRange, options = {}) {
+    const asyncSource = this.#createAsyncSource(size, asyncReadRange, options);
+    this.#baseSources.set(url, { size: BigInt(size), readRange: null, asyncSource, etag: options.etag ?? '' });
+  }
+
+  // Optional dynamic opener `(url, etag) => { size, readRange | asyncReadRange, etag?, blockSize? }`
+  // (may return a Promise when restoring via `snapshotSourceAsync`) for SNAPSHOT_BASE_REF URLs not
+  // pre-registered via `baseSource()` / `baseSourceAsync()`.
   onBaseSourceOpen(opener) { this.#baseOpener = opener; }
+
+  #registerOpenedBase(url, etag, opened) {
+    if (!opened) return null;
+    const entry = opened.asyncReadRange
+      ? {
+          size: BigInt(opened.size),
+          readRange: null,
+          asyncSource: this.#createAsyncSource(opened.size, opened.asyncReadRange, opened),
+          etag: opened.etag ?? etag,
+        }
+      : { size: BigInt(opened.size), readRange: opened.readRange, asyncSource: null, etag: opened.etag ?? etag };
+    this.#baseSources.set(url, entry);
+    return entry;
+  }
 
   #onSnapshotBaseOpen(urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) {
     const buf = (this.#memory ?? this.#exports.memory).buffer;
@@ -274,7 +316,7 @@ export class Vmia {
     let entry = this.#baseSources.get(url);
     if (!entry && this.#baseOpener) {
       const opened = this.#baseOpener(url, etag);
-      if (opened) entry = { size: BigInt(opened.size), readRange: opened.readRange, etag: opened.etag ?? etag };
+      if (opened && typeof opened.then !== 'function') entry = this.#registerOpenedBase(url, etag, opened);
     }
     if (!entry) return -2; // -LINUX_ENOENT
     if (etag && entry.etag && etag !== entry.etag) return -116; // -LINUX_ESTALE
@@ -287,9 +329,23 @@ export class Vmia {
 
   #onSnapshotBaseRead(handle, offset, length, dstPtr) {
     const entry = this.#openBases[handle];
-    if (!entry || !entry.readRange) return -5;
-    const dst = new Uint8Array((this.#memory ?? this.#exports.memory).buffer, dstPtr, length);
-    const r = entry.readRange(offset, length, dst);
+    if (!entry) return -5;
+    const len = length >>> 0;
+    const dst = new Uint8Array((this.#memory ?? this.#exports.memory).buffer, dstPtr >>> 0, len);
+    if (entry.asyncSource) {
+      const s = entry.asyncSource;
+      if (s.error) return -5; // -EIO
+      const off = Number(offset);
+      if (len === 0) return 0;
+      if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
+      const firstBlk = Math.floor(off / s.blockSize);
+      const lastBlk = Math.floor((off + len - 1) / s.blockSize);
+      s.suspends++;
+      void this.#fetchAsyncSourceBlocks(s, firstBlk, lastBlk).catch(() => {});
+      return -11; // -LINUX_EAGAIN -> cooperative INSTANCE_STEP_WAIT
+    }
+    if (!entry.readRange) return -5;
+    const r = entry.readRange(offset, len, dst);
     return typeof r === 'number' ? r : 0;
   }
 
@@ -297,31 +353,33 @@ export class Vmia {
   // that requires NO SharedArrayBuffer / Atomics.wait / COOP-COEP headers. Metadata and section
   // headers are primed asynchronously before vmia_main(); runtime lazy faults cooperatively yield
   // INSTANCE_STEP_WAIT until the async Range fetch resolves, then resume via vmia_lazy_resume().
+  // Pass `{ url, etag }` to enable zero-drain incremental snapshots when snapshotting again.
   snapshotSourceAsync(size, asyncReadRange, options = {}) {
-    const total = Number(size);
-    const blockSize = Math.max(4096, options.blockSize ?? 4096);
-    const headBytes = Math.min(total, Math.max(blockSize, options.headBytes ?? (256 * 1024)));
-    this.#snapshotSize = BigInt(total);
+    this.#snapshotSize = BigInt(Number(size));
     this.#snapshotRead = null;
-    this.#asyncSnapshot = {
-      size: total,
-      readRange: asyncReadRange,
-      blockSize,
-      headBytes,
-      blocks: new Map(),   // blockIdx -> Uint8Array (up to blockSize)
-      inflight: new Map(), // blockIdx -> Promise<void>
-      error: null,
-      suspends: 0,
-    };
+    this.#asyncSnapshot = this.#createAsyncSource(size, asyncReadRange, options);
+    this.#setPrimaryRef(options);
   }
 
   asyncSnapshotStats() {
-    if (!this.#asyncSnapshot) return {suspends: 0, cachedBlocks: 0};
-    return {suspends: this.#asyncSnapshot.suspends, cachedBlocks: this.#asyncSnapshot.blocks.size};
+    let baseSuspends = 0;
+    let baseCachedBlocks = 0;
+    for (const entry of this.#openBases) {
+      if (entry.asyncSource) {
+        baseSuspends += entry.asyncSource.suspends;
+        baseCachedBlocks += entry.asyncSource.blocks.size;
+      }
+    }
+    if (!this.#asyncSnapshot) return {suspends: 0, cachedBlocks: 0, baseSuspends, baseCachedBlocks};
+    return {
+      suspends: this.#asyncSnapshot.suspends,
+      cachedBlocks: this.#asyncSnapshot.blocks.size,
+      baseSuspends,
+      baseCachedBlocks,
+    };
   }
 
-  async #fetchAsyncBlocks(firstBlk, lastBlk) {
-    const s = this.#asyncSnapshot;
+  async #fetchAsyncSourceBlocks(s, firstBlk, lastBlk) {
     const missing = [];
     for (let b = firstBlk; b <= lastBlk; ++b) {
       if (!s.blocks.has(b) && !s.inflight.has(b)) missing.push(b);
@@ -355,8 +413,7 @@ export class Vmia {
     if (s.error) throw s.error;
   }
 
-  #readAsyncCached(off, len, dst) {
-    const s = this.#asyncSnapshot;
+  #readAsyncSourceCached(s, off, len, dst) {
     const firstBlk = Math.floor(off / s.blockSize);
     const lastBlk = Math.floor((off + len - 1) / s.blockSize);
     for (let b = firstBlk; b <= lastBlk; ++b) {
@@ -381,7 +438,7 @@ export class Vmia {
     const end = Math.min(s.size, off + len);
     const firstBlk = Math.floor(off / s.blockSize);
     const lastBlk = Math.floor((end - 1) / s.blockSize);
-    await this.#fetchAsyncBlocks(firstBlk, lastBlk);
+    await this.#fetchAsyncSourceBlocks(s, firstBlk, lastBlk);
   }
 
   async #primeAsyncSections(base, limit) {
@@ -390,7 +447,7 @@ export class Vmia {
     let pos = base + 16; // skip 16-byte VMIASNAP magic header
     while (pos + 16 <= limit) {
       await this.#ensureAsyncRange(pos, 4096);
-      this.#readAsyncCached(pos, 16, hdr);
+      this.#readAsyncSourceCached(this.#asyncSnapshot, pos, 16, hdr);
       const type = view.getUint32(0, true);
       const length = Number(view.getBigUint64(8, true));
       pos += 16;
@@ -399,11 +456,30 @@ export class Vmia {
       if (type === 5 || type === 22) {
         // SNAPSHOT_PAGES / SNAPSHOT_PAGES_COMPRESSED: prime only the 16-byte page header, skip cold payload.
         await this.#ensureAsyncRange(pos, Math.min(length, 16));
+      } else if (type === 23) {
+        // SNAPSHOT_BASE_REF: prime record and pre-open async base sources via onBaseSourceOpen if needed.
+        await this.#ensureAsyncRange(pos, length);
+        if (this.#baseOpener && length >= 12) {
+          const rec = new Uint8Array(length);
+          this.#readAsyncSourceCached(this.#asyncSnapshot, pos, length, rec);
+          const rv = new DataView(rec.buffer);
+          const urlLen = rv.getUint32(4, true);
+          if (8 + urlLen + 4 <= length) {
+            const url = new TextDecoder().decode(rec.subarray(8, 8 + urlLen));
+            const etagLen = rv.getUint32(8 + urlLen, true);
+            const etag = (8 + urlLen + 4 + etagLen <= length)
+              ? new TextDecoder().decode(rec.subarray(8 + urlLen + 4, 8 + urlLen + 4 + etagLen)) : '';
+            if (!this.#baseSources.has(url)) {
+              const opened = await this.#baseOpener(url, etag);
+              this.#registerOpenedBase(url, etag, opened);
+            }
+          }
+        }
       } else if (type === 16) {
         // SNAPSHOT_SESSION_MEMBER: prime member prefix + scan nested VMIASNAP headers.
         await this.#ensureAsyncRange(pos, Math.min(length, 64));
         const probe = new Uint8Array(Math.min(length, 64));
-        this.#readAsyncCached(pos, probe.length, probe);
+        this.#readAsyncSourceCached(this.#asyncSnapshot, pos, probe.length, probe);
         // Locate nested "VMIASNAP" magic inside the member record if present.
         let nested = -1;
         for (let i = 0; i + 8 <= probe.length; ++i) {
@@ -437,11 +513,11 @@ export class Vmia {
       if (s.error) return -5; // -EIO
       const off = Number(offset);
       if (len === 0) return 0;
-      if (this.#readAsyncCached(off, len, dst)) return 0;
+      if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;
-      void this.#fetchAsyncBlocks(firstBlk, lastBlk).catch(() => {});
+      void this.#fetchAsyncSourceBlocks(s, firstBlk, lastBlk).catch(() => {});
       return -11; // -LINUX_EAGAIN -> cooperative INSTANCE_STEP_WAIT
     }
     if (!this.#snapshotRead) return -5; // -EIO

@@ -75,6 +75,9 @@
 # R  Retired snapshot formats (tests/snapshot-compat): the Linux x86-64 worker and, under Wine,
 #    the Windows x64 shadow worker reject the historical corpus before running guest code.
 #    Runs after M with its workers. Without Wine, the Linux worker runs alone.
+# Z  Lazy / multi-process / live-migration snapshots (tests/snapshot-lazy/run_multiprocess.sh and
+#    tests/snapshot-lazy/run_live_migration.sh): runs on Apple Silicon macOS with Node and Zig;
+#    skipped on other hosts.
 # U  External conformance suites (tests/external): the vendored trees match their UPSTREAM.txt digests,
 #    and the smoke subsets of LTP and gVisor, built with zig, run on x86-64 linux-native (the
 #    oracle), the Linux worker and, where wine is present, the Windows x64 worker
@@ -201,6 +204,7 @@ tests/net/*                         LN
 tests/migrate/hosts.sh              L
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
+tests/snapshot-lazy/*               Z
 tests/external/*                    U
 tests/vdebug/*                      L
 tools/vtrace_darwin/*               -
@@ -839,6 +843,23 @@ check_U() {
     fi
 }
 
+check_Z() {
+    if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
+        skip Z 'requires Apple Silicon macOS (Rosetta + arm64 workers)'
+        return
+    fi
+    if ! command -v "${NODE:-node}" >/dev/null 2>&1; then
+        skip Z 'node not found'
+        return
+    fi
+    if sh "$runtime/../tests/snapshot-lazy/run_multiprocess.sh" >"$out/Z.log" 2>&1 &&
+       sh "$runtime/../tests/snapshot-lazy/run_live_migration.sh" >>"$out/Z.log" 2>&1; then
+        pass Z
+    else
+        fail Z "see $out/Z.log"
+    fi
+}
+
 # The checks run in stages, each check of a stage in parallel: first those that only build or
 # run unit tests, then those that run guest programs (L, K, S, N, M, U), so that the guests' timeouts do
 # not compete with the builds for the CPU, then R, which restores with M's workers, then the
@@ -893,8 +914,8 @@ run_stage A B G C D V E W X
 report_stage A B G C D V E W X
 run_stage L K S N M H
 report_stage L K S N M H
-run_stage R
-report_stage R
+run_stage R Z
+report_stage R Z
 run_stage P
 report_stage P
 run_stage T

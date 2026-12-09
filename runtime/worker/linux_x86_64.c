@@ -2445,23 +2445,6 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 // Restores the snapshot at `path` into the empty process, and shows and holds the guest to the CPU
 // it recorded. --remap names the mounts that stand for the snapshot's whatever they are
 // (KernelSnapshotRestore.remap, which takes them as one list separated by commas).
-typedef struct {
-    const SnapshotSource *parent;
-    uint64_t base;
-    uint64_t size;
-} LinuxSubSource;
-
-static int linux_sub_source_read(void *ctx, uint64_t offset, size_t length, void *out) {
-    const LinuxSubSource *s = ctx;
-    if (offset > s->size || length > s->size - offset) return -LINUX_EIO;
-    return s->parent->read(s->parent->context, s->base + offset, length, out);
-}
-
-static void linux_sleep_1ms(void) {
-    struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
-    nanosleep(&ts, NULL);
-}
-
 static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineConfig *config) {
     int is_tcp = strncmp(path, "tcp://", 6) == 0;
     int is_http = strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0;
@@ -2553,31 +2536,23 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
                 break;
             }
         }
-        if (my_index > 0) {
-            uint32_t lr = atomic_load_explicit(&coord->restore_leader_ready, memory_order_acquire);
-            unsigned waited_ms = 0;
-            while (lr == 0 && waited_ms < 15000) {
-                linux_sleep_1ms();
-                ++waited_ms;
-                lr = atomic_load_explicit(&coord->restore_leader_ready, memory_order_acquire);
+        if (my_index > 0 && snapshot_coord_restore_wait_leader(coord, 15000, posix_snapshot_sleep_1ms) != 0)
+            _exit(EXIT_WORKER_FAILURE);
+        if (is_tcp && my_index > 0) {
+            // Each forked child opens its own postcopy TCP connection so sockets aren't shared.
+            SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+            char pc_err[256] = {0};
+            if (!pc_src || posix_postcopy_connect_tcp(path, &self->lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+                fprintf(stderr, "vmia: %s\n", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+                _exit(EXIT_WORKER_FAILURE);
             }
-            if (lr != 1) _exit(EXIT_WORKER_FAILURE);
         }
         if (lazy_mode) {
             if (linux_snapshot_lazy_host_init(&self->lazy_host, &self->space.memory, &self->lazy_ops))
                 fail("cannot initialize lazy session snapshot pager");
             snapshot_lazy_init(&self->lazy, &self->space.memory, &self->lazy_source, &self->lazy_ops,
                                &self->lazy_host, 0);
-            if (is_tcp) {
-        SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
-        char pc_err[256] = {0};
-        if (!pc_src || posix_postcopy_connect_tcp(path, &self->lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
-            fprintf(stderr, "vmia: %s\n", pc_err[0] ? pc_err : "cannot connect to postcopy server");
-            _exit(EXIT_WORKER_FAILURE);
-        }
-        self->lazy_is_http = 0;
-        is_session = snapshot_session_read_source(&self->lazy_source, sess_src);
-    } else if (is_http) {
+            if (is_http) {
                 (void)snapshot_lazy_set_primary_ref(&self->lazy, path, self->lazy_http.etag);
                 snapshot_prefetch_sequential_init(&self->lazy_prefetch_state, UINT64_C(1) << 20, &self->lazy_prefetch);
                 snapshot_lazy_set_policies(&self->lazy, &self->lazy_prefetch, NULL);
@@ -2585,8 +2560,9 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             restore.lazy = &self->lazy;
         }
         SnapshotSessionMemberSpan span = sess_src->member_span[my_index];
-        LinuxSubSource sub = {.parent = &self->lazy_source, .base = span.offset, .size = span.size};
-        SnapshotSource member_src = {.size = span.size, .read = linux_sub_source_read, .context = &sub};
+        SnapshotSubSource sub;
+        SnapshotSource member_src;
+        snapshot_source_sub_init(&member_src, &sub, &self->lazy_source, span.offset, span.size);
         restore.session = &sess_src->session;
         restore.share_file = posix_snapshot_share_file;
         restore.required_pid = (int32_t)span.pid;
@@ -2599,40 +2575,21 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
                                          "the snapshot member has no thread");
         if (error) {
-            if (my_index == 0) atomic_store_explicit(&coord->restore_leader_ready, 2, memory_order_release);
-            else atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
+            snapshot_coord_restore_signal_fail(coord, my_index);
         } else if (my_index == 0) {
-            atomic_store_explicit(&coord->restore_leader_ready, 1, memory_order_release);
-            atomic_fetch_add_explicit(&coord->restore_arrived, 1, memory_order_acq_rel);
-            unsigned waited_ms = 0;
-            while (atomic_load_explicit(&coord->restore_arrived, memory_order_acquire) < member_count &&
-                   atomic_load_explicit(&coord->restore_go, memory_order_acquire) != 2 &&
-                   waited_ms < 15000) {
-                linux_sleep_1ms();
-                ++waited_ms;
-            }
-            if (atomic_load_explicit(&coord->restore_arrived, memory_order_acquire) < member_count ||
-                atomic_load_explicit(&coord->restore_go, memory_order_acquire) == 2) {
-                atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
+            if (snapshot_coord_restore_leader_wait(coord, member_count, 15000, posix_snapshot_sleep_1ms) != 0) {
                 error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EIO,
                                              "a peer member failed to restore");
             } else {
                 kernel_snapshot_finish_session_tmpfs(restore.files);
                 posix_snapshot_release_shared_files(inst);
                 kernel_snapshot_restore_release(&restore);
-                atomic_store_explicit(&coord->restore_go, 1, memory_order_release);
+                snapshot_coord_restore_leader_go(coord);
             }
         } else {
             kernel_ptable_set_host(processes(), self->process.pid, getpid(), 0);
-            atomic_fetch_add_explicit(&coord->restore_arrived, 1, memory_order_acq_rel);
-            uint32_t go = atomic_load_explicit(&coord->restore_go, memory_order_acquire);
-            unsigned waited_ms = 0;
-            while (go == 0 && waited_ms < 15000) {
-                linux_sleep_1ms();
-                ++waited_ms;
-                go = atomic_load_explicit(&coord->restore_go, memory_order_acquire);
-            }
-            if (go != 1) _exit(EXIT_WORKER_FAILURE);
+            if (snapshot_coord_restore_peer_wait(coord, 15000, posix_snapshot_sleep_1ms) != 0)
+                _exit(EXIT_WORKER_FAILURE);
             kernel_snapshot_restore_release(&restore);
             start_linux_peer_checkpoint_watcher(self);
         }

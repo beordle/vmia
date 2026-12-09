@@ -9,12 +9,18 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #endif
+
+void posix_snapshot_sleep_1ms(void) {
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000};
+    nanosleep(&ts, NULL);
+}
 
 // ---- Local file SnapshotSource (pread) ----------------------------------------------------------
 

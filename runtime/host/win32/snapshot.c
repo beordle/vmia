@@ -477,18 +477,6 @@ static int share_description(KernelSnapshotRestore *restore, unsigned id, GuestF
     return *file ? 1 : -LINUX_ENOMEM;
 }
 
-typedef struct {
-    const SnapshotSource *parent;
-    uint64_t base;
-    uint64_t size;
-} Win32SubSource;
-
-static int win32_sub_source_read(void *ctx, uint64_t offset, size_t length, void *out) {
-    const Win32SubSource *s = ctx;
-    if (offset > s->size || length > s->size - offset) return -LINUX_EIO;
-    return s->parent->read(s->parent->context, s->base + offset, length, out);
-}
-
 int windows_snapshot_machine(HANDLE file, const char *restore_url, unsigned index, GuestMachine *machine) {
     if (restore_url && !strncmp(restore_url, "tcp://", 6)) {
         SnapshotPostCopySource *pc = calloc(1, sizeof(*pc));
@@ -660,8 +648,9 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
 
         uint64_t m_offset = grouped ? sess_src->member_span[index].offset : 0;
         uint64_t m_size = grouped ? sess_src->member_span[index].size : src->size;
-        Win32SubSource sub = {.parent = src, .base = m_offset, .size = m_size};
-        SnapshotSource member_src = {.size = m_size, .read = win32_sub_source_read, .context = &sub};
+        SnapshotSubSource sub;
+        SnapshotSource member_src;
+        snapshot_source_sub_init(&member_src, &sub, src, m_offset, m_size);
         KernelSnapshotRestore restore = {
             .process = process->process, .files = process->files, .memory = &space, .proc = process->proc,
             .epolls = windows_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
