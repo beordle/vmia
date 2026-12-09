@@ -39,6 +39,8 @@ WASM_IMPORT("display_move") void display_move(uint32_t id, int32_t x, int32_t y)
 // the module's only during the call.
 WASM_IMPORT("display_present") void display_present(uint32_t id, const void *pixels, int32_t width, int32_t height,
                                                     int32_t stride, int32_t scale, int32_t alpha);
+WASM_IMPORT("display_present_gpu") void display_present_gpu(uint32_t id, uint32_t resource, int32_t width,
+                                                            int32_t height, int32_t scale, int32_t alpha);
 WASM_IMPORT("display_request") void display_request(uint32_t id, uint32_t what, uint32_t argument);
 WASM_IMPORT("display_clipboard") void display_clipboard(const char *text, uint32_t length);
 
@@ -86,6 +88,10 @@ static void win_present_argb(void *ctx, uint32_t id, const void *pixels, int32_t
                              int32_t scale, int has_alpha) {
     (void)ctx, display_present(id, pixels, width, height, stride, scale, has_alpha ? 1 : 0);
 }
+static void win_present_gpu(void *ctx, uint32_t id, uint32_t resource, int32_t width, int32_t height,
+                            int32_t scale, int has_alpha) {
+    (void)ctx, display_present_gpu(id, resource, width, height, scale, has_alpha ? 1 : 0);
+}
 static int32_t get_scale(void *ctx) { return (void)ctx, display.scale; }
 static void get_screen_size(void *ctx, int32_t *width, int32_t *height) {
     (void)ctx;
@@ -110,7 +116,8 @@ HostDisplayHal wasm_display_hal(void) {
         .win_create = win_create, .win_destroy = win_destroy, .win_set_title = win_set_title,
         .win_set_content_size = win_set_content_size, .win_set_position = win_set_position,
         .win_begin_move = win_begin_move, .win_begin_resize = win_begin_resize, .win_minimize = win_minimize,
-        .win_set_maximized = win_set_maximized, .win_set_fullscreen = win_set_fullscreen, .win_present_argb = win_present_argb, .get_scale = get_scale,
+        .win_set_maximized = win_set_maximized, .win_set_fullscreen = win_set_fullscreen, .win_present_argb = win_present_argb,
+        .win_present_gpu = win_present_gpu, .get_scale = get_scale,
         .get_screen_size = get_screen_size, .clipboard_set_text = clipboard_set_text,
         .clipboard_get_text = clipboard_get_text,
     };

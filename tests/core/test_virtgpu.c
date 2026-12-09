@@ -64,6 +64,7 @@ struct drm_virtgpu_get_caps { uint32_t cap_set_id, cap_set_ver; uint64_t addr; u
 
 static struct {
     int contexts, attached, resources, destroyed;
+    uint32_t last_capset;
     unsigned char *backing[8];
     unsigned char seen; // the first byte of the backing in the last transfer to the host
     char commands[64];
@@ -72,7 +73,11 @@ static struct {
 
 static int capset_info(void *ctx, uint32_t index, uint32_t *id, uint32_t *version, uint32_t *size) {
     (void)ctx;
-    if (index > 1) return -LINUX_EINVAL;
+    if (index == 2) {
+        *id = HOST_GPU_CAPSET_GLES, *version = 1, *size = 8;
+        return 0;
+    }
+    if (index > 2) return -LINUX_EINVAL;
     *id = index + 1, *version = index + 1, *size = 8;
     return 0;
 }
@@ -81,8 +86,9 @@ static int capset(void *ctx, uint32_t id, uint32_t version, void *out, uint32_t 
     memset(out, (int)(id * 16 + version), size);
     return 0;
 }
-static int context_create(void *ctx, uint32_t context, const char *name) {
+static int context_create(void *ctx, uint32_t context, uint32_t capset_id, const char *name) {
     (void)ctx, (void)context, (void)name;
+    fake.last_capset = capset_id;
     ++fake.contexts;
     return 0;
 }
@@ -186,7 +192,13 @@ static void test_queries(int fd) {
     CHECK_EQ(*value, 1);
     *param = (struct drm_virtgpu_getparam){3, at(value)}; // RESOURCE_BLOB
     CHECK_EQ(ioctl_fd(fd, GETPARAM, param), 0);
-    CHECK_EQ(*value, 0);
+    CHECK_EQ(*value, 1);
+    *param = (struct drm_virtgpu_getparam){6, at(value)}; // CONTEXT_INIT
+    CHECK_EQ(ioctl_fd(fd, GETPARAM, param), 0);
+    CHECK_EQ(*value, 1);
+    *param = (struct drm_virtgpu_getparam){7, at(value)}; // CAPSET_IDS
+    CHECK_EQ(ioctl_fd(fd, GETPARAM, param), 0);
+    CHECK_EQ(*value, (UINT64_C(1) << 1) | (UINT64_C(1) << 2) | (UINT64_C(1) << HOST_GPU_CAPSET_GLES));
     *param = (struct drm_virtgpu_getparam){99, at(value)};
     CHECK_EQ(ioctl_fd(fd, GETPARAM, param), -LINUX_EINVAL);
 
@@ -322,6 +334,37 @@ static void test_prime(int fd) {
     CHECK_EQ(fake.destroyed, destroyed + 1);
 }
 
+// VIRTGPU_CONTEXT_INIT with capset and VIRTGPU_RESOURCE_CREATE_BLOB (BLOB_MEM_GUEST).
+static void test_context_init_and_blob(void) {
+    int fd = open_node();
+    CHECK(fd >= 0);
+    struct { uint64_t param, value; } *params = (void *)(arena + 0x200);
+    params[0].param = 1; // VIRTGPU_CONTEXT_PARAM_CAPSET_ID
+    params[0].value = HOST_GPU_CAPSET_GLES;
+    struct { uint32_t num_params, pad; uint64_t ctx_set_params; } *ci = (void *)arena;
+    ci->num_params = 1;
+    ci->pad = 0;
+    ci->ctx_set_params = at(params);
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4b, 16), ci), 0);
+    CHECK_EQ(fake.last_capset, HOST_GPU_CAPSET_GLES);
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4b, 16), ci), -LINUX_EINVAL);
+
+    struct {
+        uint32_t blob_mem, blob_flags, bo_handle, res_handle;
+        uint64_t size;
+        uint32_t pad, cmd_size;
+        uint64_t cmd, blob_id;
+    } *blob = (void *)arena;
+    memset(blob, 0, sizeof(*blob));
+    blob->blob_mem = 1; // VIRTGPU_BLOB_MEM_GUEST
+    blob->blob_flags = 1; // MAPPABLE
+    blob->size = 8192;
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4a, 48), blob), 0);
+    CHECK(blob->bo_handle != 0);
+    CHECK(blob->res_handle != 0);
+    CHECK_EQ(guest_fd_close(&table, fd), 0);
+}
+
 int main(void) {
     region = (GuestRegion){.start = {at(arena)}, .size = sizeof(arena), .permissions = GUEST_READ | GUEST_WRITE};
     memory = (GuestMemory){.regions = &region, .region_count = 1, .page_size = 4096};
@@ -333,6 +376,7 @@ int main(void) {
     test_queries(fd);
     test_buffer(fd);
     test_prime(fd);
+    test_context_init_and_blob();
     uint32_t left = create(fd, 16, NULL); // a handle the file still has when it closes
     CHECK(left != 0);
     CHECK_EQ(guest_fd_close(&table, fd), 0);

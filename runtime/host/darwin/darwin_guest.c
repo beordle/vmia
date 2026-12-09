@@ -1159,6 +1159,16 @@ static int64_t map_managed_guest(const uint64_t args[6]) {
         return mm_map(&space, args, &copy);
     }
     int fd = darwin_file_mappable(resource);
+    uint64_t at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
+    if (fd < 0 && resource->ops && resource->ops->memory_object) {
+        int64_t handle;
+        uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
+        uint64_t capacity, identity;
+        int error = resource->ops->memory_object(resource->metadata, end, &at[5], &handle, &capacity, &identity);
+        if (error) return error;
+        MmSource source = {.host_file = handle, .writable = 1};
+        return mm_map(&space, at, &source);
+    }
     if (fd < 0) return -LINUX_ENODEV;
     struct stat status;
     if (fstat(fd, &status)) return -darwin_linux_errno(errno);

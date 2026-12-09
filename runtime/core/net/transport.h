@@ -112,6 +112,8 @@ enum {
     KERNEL_UNIX_RIGHT_FIFO = 6,
     // A file that is nothing but what it is and its status flags (core/fd/shared_status.h).
     KERNEL_UNIX_RIGHT_STATUS = 7,
+    // A virtio-gpu PRIME dma-buf fd (core/gpu/virtgpu.h): endpoint holds the GPU resource id.
+    KERNEL_UNIX_RIGHT_DMABUF = 8,
 };
 typedef struct {
     uint8_t kind;

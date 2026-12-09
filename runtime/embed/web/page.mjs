@@ -13,6 +13,7 @@
 // rendering on the worker's WebGL2.
 import {Terminal} from './vendor/xterm/xterm.mjs';
 import {FitAddon} from './vendor/xterm/addon-fit.mjs';
+import {WebAudioPlayer} from './audio.mjs';
 
 const status = document.getElementById('status');
 const pushBackBtn = document.getElementById('pushBackBtn');
@@ -32,7 +33,11 @@ const query = new URLSearchParams(location.search);
 const gui = query.has('gui')
   ? (query.get('gui') || '/usr/bin/weston --backend=wayland --renderer=pixman --fullscreen').split(' ').filter(Boolean)
   : null;
-const gpu = query.has('gpu');
+// ?gpu (auto: WebGPU -> WebGL2 fallback), ?gpu=webgpu, or ?gpu=webgl2.
+const gpu = query.has('gpu') ? (query.get('gpu') || 'auto') : null;
+const audio = query.has('audio');
+const audioPlayer = audio ? new WebAudioPlayer() : null;
+globalThis.vmiaAudio = audioPlayer;
 const restoreUrl = query.get('restore') || undefined;
 const fit = new FitAddon();
 terminal.loadAddon(fit);
@@ -128,6 +133,9 @@ worker.onmessage = ({data}) => {
     break;
   case 'error': say(data.text, true); break;
   case 'aot': globalThis.vmiaAot = data.aot; break;
+  case 'audio-open': audioPlayer?.open(data.id, data.rate, data.channels, data.bits); break;
+  case 'audio-write': audioPlayer?.write(data.id, data.pcm); break;
+  case 'audio-close': audioPlayer?.close(data.id); break;
   }
 };
 worker.onerror = event => say(`vmia: ${event.message || 'the worker failed to start'}`, true);
@@ -165,7 +173,7 @@ const settings = {isolated: self.crossOriginIsolated, wisp: relay, dns, aot: que
                   preload: query.get('preload'), translate: query.get('translate'),
                   restore: restoreUrl, lazyRoot: query.get('lazy-root')};
 if (gui) startDesktop();
-else worker.postMessage({type: 'start', gpu, cols: terminal.cols, rows: terminal.rows, ...settings});
+else worker.postMessage({type: 'start', gpu, audio, cols: terminal.cols, rows: terminal.rows, ...settings});
 
 // The desktop's canvas, handed to the worker, and the input on it.
 function startDesktop() {
@@ -182,7 +190,7 @@ function startDesktop() {
   const {width, height, ratio} = size();
   canvas.width = Math.round(width * ratio), canvas.height = Math.round(height * ratio);
   const prefer = query.get('screen') ? [query.get('screen'), 'webgpu', 'webgl2', '2d'] : undefined;
-  worker.postMessage({type: 'start', gui, gpu, canvas, width, height, ratio, prefer, ...settings}, [canvas]);
+  worker.postMessage({type: 'start', gui, gpu, audio, canvas, width, height, ratio, prefer, ...settings}, [canvas]);
   new ResizeObserver(() => worker.postMessage({type: 'screen', ...size()})).observe(element);
   const at = event => {
     const rect = element.getBoundingClientRect();

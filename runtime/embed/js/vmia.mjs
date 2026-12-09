@@ -128,6 +128,11 @@ export class Vmia {
   static async load(module, output = {}) {
     const vmia = new Vmia(output);
     const compiled = module instanceof WebAssembly.Module ? module : await WebAssembly.compile(module);
+    const needsSharedMem = WebAssembly.Module.imports(compiled).some(i => i.module === 'env' && i.name === 'memory');
+    if (needsSharedMem) {
+      vmia.#memory = new WebAssembly.Memory({initial: 256, maximum: 65535, shared: true});
+    }
+    const getMemory = () => vmia.#memory ?? vmia.#exports.memory;
     // The blocks' table: slot 0 is no block (arch/ir/wasm.h, IrWasmJump).
     vmia.#table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
     const trampoline = await WebAssembly.instantiate(AOT_TRAMPOLINE, {vmia: {table: vmia.#table}});
@@ -138,16 +143,26 @@ export class Vmia {
       snapshot_read: (offset, length, dstPtr) => vmia.#onSnapshotRead(offset, length, dstPtr),
       image_read: (offset, length, dstPtr) => vmia.#onImageRead(offset, length, dstPtr),
       ...vmia.#displayImports(),
-      ...netImports(output.network, () => vmia.#exports.memory.buffer, () => vmia.#poke()),
+      ...netImports(output.network, () => getMemory().buffer, () => vmia.#poke()),
     }};
-    imports.gl = output.gl?.imports(() => vmia.#exports.memory) ?? noGl(compiled);
+    if (vmia.#memory) imports.env = {memory: vmia.#memory};
+    const gpuWake = () => {
+      vmia.#exports?.vmia_gpu_wake?.();
+      vmia.#poke();
+    };
+    imports.gl = output.gl?.imports(() => getMemory(), gpuWake) ?? noGl(compiled);
     const instance = await WebAssembly.instantiate(compiled, imports);
     vmia.#exports = instance.exports;
     vmia.#exports._initialize();
+    if (needsSharedMem) {
+      await vmia.#startMtWorkers(compiled, output.workers);
+    }
     return vmia;
   }
 
   #exports;
+  #memory = null; // SharedArrayBuffer-backed WebAssembly.Memory for vmia-mt.wasm
+  #workers = [];  // M:N helper workers (Node worker_threads or browser Web Workers)
   #output;
   #table; // the blocks of the modules made ahead of time
   #aotLoaders = []; // aot()'s loads, by image
@@ -166,8 +181,43 @@ export class Vmia {
     this.#output = output;
   }
 
-  #bytes() { return new Uint8Array(this.#exports.memory.buffer); }
-  #view() { return new DataView(this.#exports.memory.buffer); }
+  #bytes() { return new Uint8Array((this.#memory ?? this.#exports.memory).buffer); }
+  #view() { return new DataView((this.#memory ?? this.#exports.memory).buffer); }
+
+  async #startMtWorkers(compiled, requestedWorkers) {
+    const defaultCount = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+      ? Math.min(4, navigator.hardwareConcurrency) : 4;
+    const count = Math.max(1, Math.min(16, requestedWorkers ?? defaultCount));
+    this.#exports.vmia_mt_set_workers?.(count);
+    if (count <= 1) return;
+    const stackSize = 256 * 1024;
+    const tlsSize = Math.max(64, this.#exports.__tls_size?.value ?? 1024);
+    const workerUrl = new URL('./mt_worker.mjs', import.meta.url);
+    const isNode = typeof process !== 'undefined' && !!process.versions?.node;
+    const NodeWorker = isNode ? (await import('node:worker_threads')).Worker : null;
+    for (let id = 1; id < count; ++id) {
+      const stackBase = this.#exports.vmia_mt_alloc(stackSize);
+      const stackTop = (stackBase + stackSize) & ~15;
+      const tlsBase = this.#exports.vmia_mt_alloc(tlsSize);
+      const payload = {module: compiled, memory: this.#memory, workerId: id, stackTop, tlsBase};
+      if (isNode) {
+        const w = new NodeWorker(workerUrl, {workerData: payload, execArgv: []});
+        w.on('message', () => this.#poke());
+        this.#workers.push(w);
+      } else if (typeof Worker === 'function') {
+        const w = new Worker(workerUrl, {type: 'module'});
+        w.onmessage = () => this.#poke();
+        w.postMessage(payload);
+        this.#workers.push(w);
+      }
+    }
+  }
+
+  async #stopMtWorkers() {
+    const list = this.#workers;
+    this.#workers = [];
+    await Promise.all(list.map(w => w.terminate?.()));
+  }
 
   // A copy of `bytes` in the module's memory, which the module keeps.
   #copyIn(bytes) {
@@ -534,7 +584,7 @@ export class Vmia {
     if (!load) return -1;
     const name = hex(this.#bytes().subarray(sha256, sha256 + 32));
     const imports = base => ({vmia: {
-      memory: this.#exports.memory, table: this.#table,
+      memory: this.#memory ?? this.#exports.memory, table: this.#table,
       base: new WebAssembly.Global({value: 'i32', mutable: false}, base),
       helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op, access: this.#exports.vmia_aot_access,
     }});
@@ -591,8 +641,17 @@ export class Vmia {
       display_request: (id, what, argument) => to('request', id, requests[what] ?? '', argument),
       display_clipboard: (at, length) => to('clipboard', text(at, length)),
       display_present: (id, pixels, width, height, stride, scale, alpha) =>
-        to('present', id, new Uint8Array(this.#exports.memory.buffer, pixels, stride * (height - 1) + width * 4),
+        to('present', id, new Uint8Array((this.#memory ?? this.#exports.memory).buffer, pixels, stride * (height - 1) + width * 4),
            {width, height, stride, scale, alpha: alpha !== 0}),
+      display_present_gpu: (id, resource, width, height, scale, alpha) =>
+        to('presentGpu', id, resource, {width, height, scale, alpha: alpha !== 0}),
+      audio_open: (rate, channels, bits) => this.#output.audio?.open?.(rate, channels, bits) ?? -1,
+      audio_write: (stream, ptr, bytes) => {
+        if (!this.#output.audio?.write) return -1;
+        const copy = this.#bytes().slice(ptr, ptr + bytes);
+        return this.#output.audio.write(stream, copy);
+      },
+      audio_close: stream => this.#output.audio?.close?.(stream),
     };
   }
 
@@ -705,24 +764,31 @@ export class Vmia {
     const started = this.#exports.vmia_main(words.length, argv);
     if (started) return started;
     const status = this.#exports.vmia_alloc(4);
-    for (;;) {
-      this.#feedInput();
-      const next = this.#exports.vmia_step(SLICE_NS, status);
-      if (next === STEP_DONE) return this.#view().getInt32(status, true);
-      if (next === 0n) {
-        await nextTurn();
-        continue;
-      }
-      // A reader that drained the pipe during the step takes more now.
-      if (this.#feedInput()) continue;
-      // Nothing to do until standard input comes, or the deadline (on the monotonic clock) passes.
-      await new Promise(resolve => {
-        this.#wake = resolve;
-        if (next !== STEP_WAIT) {
-          const ms = Number(next - monotonicNs()) / 1e6;
-          setTimeout(() => this.#poke(), Math.max(0, Math.ceil(ms)));
+    try {
+      for (;;) {
+        this.#feedInput();
+        const next = this.#exports.vmia_step(SLICE_NS, status);
+        if (next === STEP_DONE) return this.#view().getInt32(status, true);
+        if (next === 0n) {
+          await nextTurn();
+          continue;
         }
-      });
+        // A reader that drained the pipe during the step takes more now.
+        if (this.#feedInput()) continue;
+        // Nothing to do until standard input comes, or the deadline (on the monotonic clock) passes.
+        await new Promise(resolve => {
+          this.#wake = resolve;
+          if (next !== STEP_WAIT) {
+            const ms = Number(next - monotonicNs()) / 1e6;
+            setTimeout(() => this.#poke(), Math.max(0, Math.ceil(ms)));
+          } else if (this.#workers.length > 0) {
+            // Helper workers may wake a parked thread or finish the instance.
+            setTimeout(() => this.#poke(), 5);
+          }
+        });
+      }
+    } finally {
+      if (this.#workers.length > 0) await this.#stopMtWorkers();
     }
   }
 
@@ -780,8 +846,12 @@ export class Vmia {
       },
       random_get(at, length) {
         // getRandomValues fills at most 64 KiB at a time.
-        for (let done = 0; done < length; done += 65536)
-          crypto.getRandomValues(new Uint8Array(vmia.#exports.memory.buffer, at + done, Math.min(65536, length - done)));
+        for (let done = 0; done < length; done += 65536) {
+          const chunk = Math.min(65536, length - done);
+          const tmp = new Uint8Array(chunk);
+          crypto.getRandomValues(tmp);
+          vmia.#bytes().set(tmp, at + done);
+        }
         return ESUCCESS;
       },
       proc_exit(code) {
