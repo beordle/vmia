@@ -188,10 +188,13 @@ typedef struct {
 
 typedef struct {
     uint32_t size;
+    uint32_t xml_size;
     uint8_t has_cdhash;
     uint8_t cdhash[20];
     char identity[128];
+    char team_id[32];
     uint8_t bytes[KERNEL_DARWIN_ENTITLEMENTS_BYTES];
+    uint8_t xml_bytes[KERNEL_DARWIN_ENTITLEMENTS_BYTES];
 } KernelDarwinEntitlements;
 // A SIGCHLD published for a process (KernelProcessTableHost.child_signal_mailbox), and the thread
 // it is for: the child's parent thread (KernelPidRecord.parent_tid, or the leader), which Linux's
@@ -532,8 +535,9 @@ int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, in
                                      const struct DarwinSandboxFile *file, const char *subject_path,
                                      uint16_t *release_policy);
 void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy,
-                                     const void *entitlements, uint32_t size, const uint8_t *cdhash,
-                                     const char *identity);
+                                     const void *entitlements, uint32_t size,
+                                     const void *xml_entitlements, uint32_t xml_size,
+                                     const uint8_t *cdhash, const char *identity, const char *team_id);
 int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
                                   uint32_t *status, KernelDarwinEntitlements *entitlements);
 // A negative version selects a PID-only query. A NULL argument queries whether a policy is installed.

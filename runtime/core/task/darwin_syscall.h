@@ -34,7 +34,7 @@ typedef struct {
     uint64_t stack_bottom, pthread;
     uint64_t workloop;
     uint32_t self_port, special_reply_port, priority, voucher;
-    unsigned restart_pending;
+    unsigned restart_pending, event_manager;
 } DarwinAbiThread;
 
 typedef struct {
@@ -45,6 +45,8 @@ typedef struct {
     unsigned process_watch;
     KernelProcessLifecycle lifecycle;
     struct KernelThreadBlocker *sync_waiter;
+    int64_t timer_deadline_ns;
+    int64_t timer_interval_ns;
 } DarwinWorkqueueEvent;
 
 typedef struct {
@@ -94,6 +96,7 @@ typedef struct {
     int (*host_priorities)(int32_t result[8]);
     int (*timebase)(uint32_t result[2]);
     uint64_t (*absolute_ticks)(void); // Same clock and units as the guest's mach_absolute_time.
+    uint64_t (*continuous_ticks)(void); // Same clock and units as the guest's mach_continuous_time.
     void (*entropy)(void *data, size_t size);
     int (*register_signature)(const GuestMemory *memory, int fd, uint64_t address);
     int (*validate_library)(const GuestMemory *memory, int fd, uint64_t address);

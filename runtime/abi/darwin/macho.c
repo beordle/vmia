@@ -167,20 +167,22 @@ int darwin_macho_sandbox_collection(const unsigned char *bytes, size_t length,
 }
 
 static void code_signature(const unsigned char *data, size_t size, size_t file_offset, DarwinExecutable *executable) {
-    enum { CODE_DIRECTORY = 0xfade0c02u, EMBEDDED_SIGNATURE = 0xfade0cc0u, DER_ENTITLEMENTS = 0xfade7172u };
+    enum { CODE_DIRECTORY = 0xfade0c02u, EMBEDDED_SIGNATURE = 0xfade0cc0u,
+           XML_ENTITLEMENTS = 0xfade7171u, DER_ENTITLEMENTS = 0xfade7172u };
     enum { SUPER_HEADER = 12, SLOT_BYTES = 8, HASH_TYPE = 37, SHA256_HASH = 2, SHA256_TRUNCATED = 3,
-           DER_SLOT = 7, BLOB_HEADER = 8, DIRECTORY_HEADER = 44 };
+           XML_SLOT = 5, DER_SLOT = 7, BLOB_HEADER = 8, DIRECTORY_HEADER = 44 };
     if (size < SUPER_HEADER || __builtin_bswap32(word(data)) != EMBEDDED_SIGNATURE) return;
     uint32_t length = __builtin_bswap32(word(data + 4));
     uint32_t count = __builtin_bswap32(word(data + 8));
     if (length < SUPER_HEADER || length > size || count > (length - SUPER_HEADER) / SLOT_BYTES) return;
     const unsigned char *best = NULL;
-    uint32_t best_size = 0, der_offset = 0, der_size = 0;
-    unsigned der_slots = 0;
+    uint32_t best_size = 0, der_offset = 0, der_size = 0, xml_offset = 0, xml_size = 0;
+    unsigned der_slots = 0, xml_slots = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const unsigned char *slot = data + SUPER_HEADER + i * SLOT_BYTES;
         uint32_t type = __builtin_bswap32(word(slot)), offset = __builtin_bswap32(word(slot + 4));
         if (type == DER_SLOT) ++der_slots;
+        if (type == XML_SLOT) ++xml_slots;
         if (offset < SUPER_HEADER + count * SLOT_BYTES || !in_file(offset, BLOB_HEADER, length)) continue;
         const unsigned char *directory = data + offset;
         uint32_t directory_size = __builtin_bswap32(word(directory + 4));
@@ -189,6 +191,14 @@ static void code_signature(const unsigned char *data, size_t size, size_t file_o
                 directory_size >= BLOB_HEADER && in_file(offset, directory_size, length)) {
                 der_offset = offset;
                 der_size = directory_size;
+            }
+            continue;
+        }
+        if (type == XML_SLOT) {
+            if (__builtin_bswap32(word(directory)) == XML_ENTITLEMENTS &&
+                directory_size >= BLOB_HEADER && in_file(offset, directory_size, length)) {
+                xml_offset = offset;
+                xml_size = directory_size;
             }
             continue;
         }
@@ -215,17 +225,40 @@ static void code_signature(const unsigned char *data, size_t size, size_t file_o
                 executable->identity[len] = '\0';
             }
         }
+        uint32_t version = __builtin_bswap32(word(best + 8));
+        if (version >= 0x20200u && best_size >= 52) {
+            uint32_t team_offset = __builtin_bswap32(word(best + 48));
+            if (team_offset >= 52 && team_offset < best_size) {
+                size_t avail = best_size - team_offset;
+                const unsigned char *nul = memchr(best + team_offset, 0, avail);
+                size_t len = nul ? (size_t)(nul - (best + team_offset)) : 0;
+                if (len > 0 && len < sizeof(executable->team_id)) {
+                    memcpy(executable->team_id, best + team_offset, len);
+                    executable->team_id[len] = '\0';
+                }
+            }
+        }
     }
-    if (der_slots != 1 || !der_size || best_size < DIRECTORY_HEADER ||
-        __builtin_bswap32(word(best + 24)) < DER_SLOT) return;
+    if (best_size < DIRECTORY_HEADER) return;
     unsigned hash_size = best[HASH_TYPE] == SHA256_HASH ? SHA256_DIGEST_BYTES : DARWIN_CDHASH_BYTES;
     uint32_t hash_offset = __builtin_bswap32(word(best + 16));
-    if (best[36] != hash_size || hash_offset < DIRECTORY_HEADER + DER_SLOT * hash_size ||
-        hash_offset > best_size) return;
-    sha256(data + der_offset, der_size, digest);
-    if (!memcmp(best + hash_offset - DER_SLOT * hash_size, digest, hash_size)) {
-        executable->der_entitlements_offset = file_offset + der_offset;
-        executable->der_entitlements_size = der_size;
+    uint32_t special_slots = __builtin_bswap32(word(best + 24));
+    if (best[36] != hash_size || hash_offset > best_size) return;
+    if (der_slots == 1 && der_size && special_slots >= DER_SLOT &&
+        hash_offset >= DIRECTORY_HEADER + DER_SLOT * hash_size) {
+        sha256(data + der_offset, der_size, digest);
+        if (!memcmp(best + hash_offset - DER_SLOT * hash_size, digest, hash_size)) {
+            executable->der_entitlements_offset = file_offset + der_offset;
+            executable->der_entitlements_size = der_size;
+        }
+    }
+    if (xml_slots == 1 && xml_size && special_slots >= XML_SLOT &&
+        hash_offset >= DIRECTORY_HEADER + XML_SLOT * hash_size) {
+        sha256(data + xml_offset, xml_size, digest);
+        if (!memcmp(best + hash_offset - XML_SLOT * hash_size, digest, hash_size)) {
+            executable->xml_entitlements_offset = file_offset + xml_offset;
+            executable->xml_entitlements_size = xml_size;
+        }
     }
 }
 

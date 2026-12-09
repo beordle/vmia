@@ -521,6 +521,7 @@ const DarwinHost darwin_guest_primitives = {
     .host_priorities = host_priorities,
     .timebase = host_timebase,
     .absolute_ticks = mach_absolute_time,
+    .continuous_ticks = mach_continuous_time,
     .entropy = arc4random_buf,
     .register_signature = host_register_signature,
     .validate_library = host_validate_library,
