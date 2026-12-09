@@ -399,10 +399,10 @@ static int spawn_worker(KernelTask *parent, const DarwinHost *darwin, uint32_t j
     const uint64_t stack_tail = (PTHREAD_OFFSET + queue->pthread_size + page - 1) & ~(page - 1);
     const uint64_t size = page + WORKQ_STACK + stack_tail;
     GuestSyscall map = {.number = 222, .args = {0, size, 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-    int64_t base = linux_aarch64_syscall(parent, &map).value;
+    int64_t base = kernel_darwin_linux_syscall(parent, &map).value;
     if (base < 0) return (int)base;
     GuestSyscall guard = {.number = 226, .args = {(uint64_t)base, page, 0}};
-    int result = (int)linux_aarch64_syscall(parent, &guard).value;
+    int result = (int)kernel_darwin_linux_syscall(parent, &guard).value;
     DarwinAbiThread thread = {
         .stack_bottom = (uint64_t)base + page, .pthread = (uint64_t)base + page + WORKQ_STACK + PTHREAD_OFFSET,
     };
@@ -418,7 +418,7 @@ static int spawn_worker(KernelTask *parent, const DarwinHost *darwin, uint32_t j
     if (result) {
         kernel_darwin_discard_thread_port(state, thread.self_port);
         GuestSyscall unmap = {.number = 215, .args = {(uint64_t)base, size}};
-        linux_aarch64_syscall(parent, &unmap);
+        kernel_darwin_linux_syscall(parent, &unmap);
     } else {
         ++queue->workers;
     }
@@ -473,9 +473,9 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
         do {
             kernel_blocker_reset(&wait.blocker);
             int64_t deadline = next_timer_deadline(task->process);
-            darwin->unlock_before_wait();
+            kernel_darwin_wait_unlock(task, darwin);
             kernel_blocker_wait_until(&wait.blocker, deadline);
-            darwin->lock_after_wait();
+            kernel_darwin_wait_lock(task, darwin);
             event = pending_event(task->process);
             job = event ? 4 : take_job(queue);
         } while (!job);
@@ -538,9 +538,9 @@ static int change_sync_waiter(KernelTask *task, const DarwinHost *darwin, uint64
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
     slot->sync_waiter = &blocker;
-    darwin->unlock_before_wait();
+    kernel_darwin_wait_unlock(task, darwin);
     result = kernel_blocker_wait_interruptible(&blocker, -1);
-    darwin->lock_after_wait();
+    kernel_darwin_wait_lock(task, darwin);
     if (slot->sync_waiter == &blocker) slot->sync_waiter = NULL;
     kernel_blocker_destroy(&blocker);
     return result;

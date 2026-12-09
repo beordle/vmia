@@ -34,7 +34,7 @@ enum { SEED_OFFSET = 12, SURFACE_STATE_OFFSET = 128, SURFACE_CASTING_OFFSET = 0x
 
 static int64_t unmap_surface_range(KernelTask *task, uint64_t address, uint64_t size) {
     GuestSyscall unmap = {.number = 215, .args = {address, size}};
-    return linux_aarch64_syscall(task, &unmap).value;
+    return kernel_darwin_linux_syscall(task, &unmap).value;
 }
 
 static DarwinSurface *find_surface(const DarwinAbiState *state, uint32_t connection, uint32_t id) {

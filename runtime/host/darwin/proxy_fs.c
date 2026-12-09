@@ -370,7 +370,8 @@ const KernelHostfsLower proxy_fs_hostfs = {
 _Static_assert(ROOTFS_PREFIX_MAX == sizeof(((KernelMount *)0)->prefix), "a launcher mount's prefix is a mount table's");
 
 int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *instance, const KernelBlockHooks *block,
-                  const char *root_url, KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX]) {
+                  const char *root_url, KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX],
+                  DarwinBootCode *boot_code) {
     *plan = (KernelMountPlan){.dirs = dirs};
     unsigned count = 1;
     for (unsigned mount = 0; mount < count; ++mount) {
@@ -378,6 +379,7 @@ int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *in
         int received_fd = -1;
         RootfsRequest request = {.query = ROOTFS_MOUNTS, .nodes = {{-1, 0}, {-1, 0}}, .flags = mount};
         if (rootfs_call(channel, &request, &reply, &received_fd)) return -LINUX_EIO;
+        if (mount == 0 && boot_code) *boot_code = reply.mounts.boot_code;
         count = reply.mounts.count;
         if (!count || count > ROOTFS_MOUNT_MAX) {
             if (received_fd >= 0) close(received_fd);

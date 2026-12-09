@@ -45,7 +45,8 @@ extern const KernelHostfsLower proxy_fs_hostfs;
 // launcher says nothing changes it. A FIFO marker opens in `instance` (NULL: none, and the host's
 // own FIFOs stay). Returns 0 or a negative Linux errno.
 int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *instance, const KernelBlockHooks *block,
-                  const char *root_url, KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX]);
+                  const char *root_url, KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX],
+                  DarwinBootCode *boot_code);
 
 // What the sandbox leaves to the launcher on an open file `fd` of `fs`: its path inside the guest,
 // a snapshot of a directory's entries (rootfs.h, ROOTFS_LIST), and metadata changes. Each returns
