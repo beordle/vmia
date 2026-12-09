@@ -2092,6 +2092,45 @@ int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, 
     return 1;
 }
 
+int kernel_tmpfs_unlinked_create(Instance *instance, const void *bytes, size_t size, uint32_t mode,
+                                 unsigned flags, int64_t offset, GuestFdResource *out) {
+    if (!instance || !instance->tmpfs || !instance->tmpfs_rights_views || !instance->objects) return -LINUX_ENOSYS;
+    KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
+    lock(&view);
+    int mount = find_mount(&view, "/dev/shm", 1, 0, NULL), error = mount < 0 ? mount : 0;
+    KernelTmpFs *fs = error ? NULL : &instance->tmpfs_rights_views[mount];
+    if (fs && !fs->store) {
+        *fs = view;
+        fs->mount = (uint32_t)mount;
+    }
+    uint32_t index = error ? 0 : node_new(fs, (uint32_t)mount + 1, MODE_REGULAR | (mode & 07777), 0, NULL);
+    if (!error && !index) error = -LINUX_ENOSPC;
+    TmpFile *file = NULL;
+    if (!error) {
+        Node *node = node_at(fs, index);
+        node->memfd = 1;
+        node->seals = SEAL_SEAL;
+        node->entry = entry_new(fs, root_of(fs), "unlinked");
+        KernelOpened opened;
+        error = node->entry ? file_new(fs, index, 0, KOPEN_RDWR, &opened) : -LINUX_ENOSPC;
+        if (!error) file = opened.resource.metadata;
+        node_unref(fs, index);
+    }
+    int64_t written = file && size ? file_pwrite_locked(file, bytes, size, 0) : 0;
+    if (written < 0) error = (int)written;
+    if (file && !error) {
+        file->access_flags = flags & (KOPEN_ACCMODE | KOPEN_PATH);
+        file->state.flags = flags;
+        file->state.offset = offset;
+    }
+    GuestFdResource resource = file ? file_resource(file) : (GuestFdResource){0};
+    unlock(&view);
+    if (error && file) file_close(file);
+    if (error) return error;
+    *out = resource;
+    return 0;
+}
+
 // ---- System V shared memory -----------------------------------------------------------------------
 
 static uint32_t node_of_ino(const KernelTmpFs *fs, uint64_t ino);

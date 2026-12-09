@@ -257,6 +257,10 @@ int kernel_tmpfs_snapshot_restore(KernelTmpFs *fs, struct SnapshotReader *in);
 // The restore is over (its files are open again): the restored nodes no name leads to and no
 // file holds go.
 void kernel_tmpfs_snapshot_finish(KernelTmpFs *fs);
+// An unlinked, writable anonymous regular file in tmpfs (used to restore unlinked open host files
+// from a snapshot). Returns 0 on success or a negative Linux errno.
+int kernel_tmpfs_unlinked_create(struct Instance *instance, const void *bytes, size_t size, uint32_t mode,
+                                 unsigned flags, int64_t offset, GuestFdResource *out);
 
 // Whether `resource` is an open file of a tmpfs: its mount's name, its inode, its offset and its
 // open flags. 0, or -LINUX_ENOENT.

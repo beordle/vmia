@@ -468,6 +468,24 @@ tasks:
       - 'runtime/host/darwin/audio_aq.*'
       - 'tests/web/audio_beep.c'
 
+  live-darwin-snapshot-boundary:
+    script: |
+      set -eu
+      sh tests/matrix/snapshot_boundary.sh "$VMIA_MOON_OUT/macos-arm64/vmia" "$VMIA_MOON_OUT/rootfs-aarch64" aarch64 hv
+      sh tests/matrix/snapshot_boundary.sh "$VMIA_MOON_OUT/macos-arm64/vmia" "$VMIA_MOON_OUT/rootfs-aarch64" aarch64 shadow
+      sh tests/matrix/snapshot_boundary.sh "$VMIA_MOON_OUT/macos-x86_64" "$VMIA_MOON_OUT/rootfs-x86_64" x86_64
+      echo DARWIN_SNAPSHOT_BOUNDARY_ALL_OK
+    deps: ['build-darwin-arm64', 'build-darwin-rosetta', 'prepare-rootfs-aarch64', 'prepare-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/core/task/seccomp.*'
+      - 'runtime/core/net/unix_socket.*'
+      - 'runtime/core/fs/tmpfs.*'
+      - 'runtime/core/fd/sys_file.*'
+      - 'tests/matrix/snapshot_boundary*'
+
   live-darwin-gdb:
     script: |
       set -eu
@@ -960,7 +978,7 @@ tasks:
   live-macos:
     command: 'true'
     inputs: []
-    deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-images', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate']
+    deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-images', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate', 'live-darwin-snapshot-boundary']
 
   live-cross-migrate:
     command: 'true'
