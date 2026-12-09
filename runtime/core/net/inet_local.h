@@ -105,11 +105,13 @@ int kernel_inet_local_listen(KernelTransport *view, uint32_t ref, int backlog);
 // error stays for kernel_inet_local_connected, SO_ERROR or the next connect). -EALREADY while it
 // waits; -EISCONN once connect said it is connected; after a connection that failed, its error
 // once, then ECONNABORTED. With `listener` 0 it only answers for a socket that connected or tries
-// to: -ECONNREFUSED for one that has a connect to make.
+// to: 1 for one that has a connect to make.
 // A listener reference no endpoint answers to: a connect to a name nothing listens at.
 #define KERNEL_INET_NO_LISTENER UINT32_C(0xffff)
 int kernel_inet_local_connect(KernelTransport *view, uint32_t ref, uint32_t listener, const KernelNetSockaddr *local,
-                              const KernelNetSockaddr *peer);
+                              const KernelNetSockaddr *peer, int nonblock);
+// connect(2) with AF_UNSPEC: cancels a refused or active connection while preserving unread SO_ERROR.
+int kernel_inet_local_disconnect(KernelTransport *view, uint32_t ref);
 // What became of a connect that waits: 0 connected, -EAGAIN (*wait) still waiting, or its error.
 int kernel_inet_local_connected(KernelTransport *view, uint32_t ref, uint32_t *wait);
 // accept(2): the first connection on the accept queue, held once by this process, with its names

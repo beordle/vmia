@@ -102,6 +102,7 @@ typedef struct {
 
 void kernel_shared_epoll_reap(struct Instance *instance);
 void kernel_shared_epoll_host_closed(struct Instance *instance, KernelObjectId target);
+void kernel_shared_epoll_socket_local(struct Instance *instance, KernelObjectId target, uint32_t ref);
 // A shared queue changed after its lock was released. Zero direction refreshes readiness.
 void kernel_shared_epoll_fifo_changed(struct Instance *instance, KernelObjectId source, uint32_t direction,
                                       int broadcast);
