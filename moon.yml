@@ -533,6 +533,7 @@ tasks:
       OUT2="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/threads_test)"
       echo "$OUT2"
       echo "$OUT2" | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+      node tests/matrix/wasm_cross_migrate.mjs wasm-self "$WASM" "$PACK" | grep -q '^WASM_SELF_MIGRATE_OK$'
     deps: ['build-wasm', 'pack-rootfs-x86_64']
     inputs:
       - 'runtime/core/sched/**/*'
@@ -548,7 +549,7 @@ tasks:
   live-linux-x86_64-qemu:
     script: |
       set -eu
-      python3 tests/matrix/qemu_linux.py run x86_64 -- '
+      python3 tests/matrix/qemu_linux.py run --audio x86_64 -- '
       set -eu
       VMIA=/mnt/repo/.moon/cache/out/linux-x86_64/vmia
       ROOT=/mnt/repo/.moon/cache/out/rootfs-x86_64
@@ -562,6 +563,14 @@ tasks:
       "$VMIA" run --root "$PACK:ro" /bin/busybox sh -c "touch /ro_fail 2>&1 || echo RO_OK" | grep -q "^RO_OK$"
       OUT="$("$VMIA" run --gui=headless-once --root "$ROOT" /usr/bin/wl_window 2>&1)"
       echo "$OUT" | grep -q "240x160 pixel=0xff2060c0" && echo "$OUT" | grep -q "wl_window: done"
+      "$VMIA" run --audio --root "$ROOT" /usr/bin/audio_beep | grep -q "played 16800 frames"
+      "$VMIA" run --debug gdb=19441 --root "$ROOT" /bin/busybox cat /etc/alpine-release >/tmp/gdb.out 2>/tmp/gdb.err &
+      GP=$!
+      i=0; while [ "$i" -lt 60 ] && ! grep -q ":4BF1 " /proc/net/tcp 2>/dev/null; do sleep 0.05; i=$((i+1)); done
+      GDB_RSP="$( (printf "+"; sleep 0.1; printf "\$g#67"; sleep 0.1; printf "+\$s#73"; sleep 0.1; printf "+\$c#63"; sleep 0.3) | nc 127.0.0.1 19441 || true )"
+      wait "$GP"
+      echo "$GDB_RSP" | grep -q "T05" && echo "$GDB_RSP" | grep -q "W00"
+      grep -qx "3.21.3" /tmp/gdb.out
       "$VMIA" run -d --name lx1 --root "$PACK" /bin/busybox sleep 30 >/dev/null
       "$VMIA" ps | grep -q lx1
       "$VMIA" exec lx1 /bin/busybox sh -c "echo EXEC_OK" | grep -qx "EXEC_OK"
@@ -592,7 +601,7 @@ tasks:
   live-linux-aarch64-qemu:
     script: |
       set -eu
-      python3 tests/matrix/qemu_linux.py run aarch64 -- '
+      python3 tests/matrix/qemu_linux.py run --audio aarch64 -- '
       set -eu
       VMIA=/mnt/repo/.moon/cache/out/linux-aarch64/vmia
       PACK=/mnt/repo/.moon/cache/out/alpine-aarch64.pack
@@ -605,6 +614,14 @@ tasks:
       "$VMIA" run --root "$PACK:ro" /bin/busybox sh -c "touch /ro_fail 2>&1 || echo RO_OK" | grep -q "^RO_OK$"
       OUT="$("$VMIA" run --gui=headless-once --root "$PACK" /usr/bin/wl_window 2>&1)"
       echo "$OUT" | grep -q "240x160 pixel=0xff2060c0" && echo "$OUT" | grep -q "wl_window: done"
+      "$VMIA" run --audio --root "$PACK" /usr/bin/audio_beep | grep -q "played 16800 frames"
+      "$VMIA" run --debug gdb=19442 --root "$PACK" /bin/busybox cat /etc/alpine-release >/tmp/gdb.out 2>/tmp/gdb.err &
+      GP=$!
+      i=0; while [ "$i" -lt 60 ] && ! grep -q ":4BF2 " /proc/net/tcp 2>/dev/null; do sleep 0.05; i=$((i+1)); done
+      GDB_RSP="$( (printf "+"; sleep 0.1; printf "\$g#67"; sleep 0.1; printf "+\$s#73"; sleep 0.1; printf "+\$c#63"; sleep 0.3) | nc 127.0.0.1 19442 || true )"
+      wait "$GP"
+      echo "$GDB_RSP" | grep -q "T05" && echo "$GDB_RSP" | grep -q "W00"
+      grep -qx "3.21.3" /tmp/gdb.out
       "$VMIA" run -d --name la1 --root "$PACK" /bin/busybox sleep 30 >/dev/null
       "$VMIA" ps | grep -q la1
       "$VMIA" exec la1 /bin/busybox sh -c "echo EXEC_OK" | grep -qx "EXEC_OK"
@@ -668,6 +685,19 @@ tasks:
       - 'runtime/worker/linux_x86_64.c'
       - 'tests/matrix/cross_os_migrate.sh'
       - 'tests/matrix/qemu_linux.py'
+      - 'tests/matrix/counter.c'
+
+  live-cross-migrate-wasm:
+    command: 'node tests/matrix/wasm_cross_migrate.mjs wasm-rosetta $VMIA_MOON_OUT/wasm/vmia.wasm $VMIA_MOON_OUT/alpine-x86_64.pack $VMIA_MOON_OUT/macos-x86_64'
+    deps: ['build-wasm', 'build-darwin-rosetta', 'pack-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/worker/darwin_x86_64.c'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'tests/matrix/wasm_cross_migrate.mjs'
       - 'tests/matrix/counter.c'
 
   # ---- 4d. iOS arm64 static library (real Xcode SDK) & no-JIT Simulator live test -------------
@@ -782,7 +812,7 @@ tasks:
   live-cross-migrate:
     command: 'true'
     inputs: []
-    deps: ['live-cross-migrate-aarch64', 'live-cross-migrate-x86_64']
+    deps: ['live-cross-migrate-aarch64', 'live-cross-migrate-x86_64', 'live-cross-migrate-wasm']
 
   matrix-report:
     command: 'sh tests/matrix/run.sh $VMIA_MOON_OUT/matrix'

@@ -90,6 +90,10 @@ while IFS= read -r cmd; do
     if [ ! -e /mnt/repo/moon.yml ]; then
         mount -t 9p -o trans=virtio,version=9p2000.L,cache=none,msize=1048576 hostrepo /mnt/repo 2>/dev/null || true
     fi
+    if [ ! -e /dev/snd/pcmC0D0p ]; then
+        modprobe virtio_snd 2>/dev/null || true
+        i=0; while [ ! -e /dev/snd/pcmC0D0p ] && [ "$i" -lt 20 ]; do sleep 0.05; i=$((i + 1)); done
+    fi
     cd /mnt/repo 2>/dev/null || true
     sh -c "$cmd" 2>&1
     rc=$?
@@ -128,7 +132,7 @@ def build_initrd(base_initrd: Path, out_initrd: Path) -> None:
         out.write(overlay)
 
 
-def qemu_base_cmd(arch: str, cache_dir: Path, snap_img: Path, repo_root: Path, serial_sock: Path, mon_sock: Path, load_snap: bool) -> list[str]:
+def qemu_base_cmd(arch: str, cache_dir: Path, snap_img: Path, repo_root: Path, serial_sock: Path, mon_sock: Path, load_snap: bool, with_audio: bool = False) -> list[str]:
     vmlinuz = cache_dir / "vmlinuz-virt"
     initrd = cache_dir / "initrd-vmia.img"
     modloop = cache_dir / "modloop-virt"
@@ -167,6 +171,8 @@ def qemu_base_cmd(arch: str, cache_dir: Path, snap_img: Path, repo_root: Path, s
         "-serial", f"unix:{serial_sock},server=on,wait=off",
         "-monitor", f"unix:{mon_sock},server=on,wait=off",
     ]
+    if with_audio:
+        cmd += ["-audiodev", "none,id=snd0", "-device", "virtio-sound-pci,audiodev=snd0"]
     if load_snap:
         cmd += ["-loadvm", SNAP_NAME]
     return cmd
@@ -242,7 +248,8 @@ def prepare(arch: str, cache_dir: Path, repo_root: Path, force: bool) -> None:
     arch_dir.mkdir(parents=True, exist_ok=True)
     snap_img = arch_dir / "snap.qcow2"
     marker_file = arch_dir / ".ready"
-    if not force and snap_img.exists() and marker_file.exists():
+    ready_tag = f"{arch}-v2\n"
+    if not force and snap_img.exists() and marker_file.exists() and marker_file.read_text(encoding="utf-8") == ready_tag:
         return
 
     base_url = f"https://dl-cdn.alpinelinux.org/alpine/{ALPINE_VER}/releases/{arch}/netboot"
@@ -264,6 +271,8 @@ def prepare(arch: str, cache_dir: Path, repo_root: Path, force: bool) -> None:
         try:
             ser = wait_connect(serial_sock, proc, 15.0)
             mon = wait_connect(mon_sock, proc, 15.0)
+            monitor_cmd(mon, "", wait_sec=0.1)
+            monitor_cmd(mon, "device_add virtio-sound-pci,audiodev=snd0,id=vsnd", wait_sec=0.2)
             # Drain initial monitor banner
             monitor_cmd(mon, "", wait_sec=0.2)
             read_until(ser, READY_MARKER, timeout=60.0)
@@ -279,13 +288,15 @@ def prepare(arch: str, cache_dir: Path, repo_root: Path, force: bool) -> None:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-        marker_file.write_text(f"{arch}\n", encoding="utf-8")
+        marker_file.write_text(ready_tag, encoding="utf-8")
         print(f"[qemu] {arch} snapshot ready ({snap_img.stat().st_size // 1024} KiB)", file=sys.stderr, flush=True)
 
 
-def run_cmd(arch: str, cache_dir: Path, repo_root: Path, command: str, timeout: float) -> int:
+def run_cmd(arch: str, cache_dir: Path, repo_root: Path, command: str, timeout: float, with_audio: bool = False) -> int:
     arch_dir = cache_dir / arch
-    if not (arch_dir / ".ready").exists():
+    ready_tag = f"{arch}-v2\n"
+    marker = arch_dir / ".ready"
+    if not marker.exists() or marker.read_text(encoding="utf-8") != ready_tag:
         prepare(arch, cache_dir, repo_root, force=False)
 
     with tempfile.TemporaryDirectory(prefix="vmia-qrun-") as td:
@@ -293,11 +304,13 @@ def run_cmd(arch: str, cache_dir: Path, repo_root: Path, command: str, timeout: 
         mon_sock = Path(td) / "mon.sock"
         run_snap = Path(td) / "snap.qcow2"
         clone_snap(arch_dir / "snap.qcow2", run_snap)
-        cmd = qemu_base_cmd(arch, arch_dir, run_snap, repo_root, serial_sock, mon_sock, load_snap=True)
+        cmd = qemu_base_cmd(arch, arch_dir, run_snap, repo_root, serial_sock, mon_sock, load_snap=not with_audio, with_audio=with_audio)
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             ser = wait_connect(serial_sock, proc, 15.0)
             mon = wait_connect(mon_sock, proc, 15.0)
+            if with_audio:
+                read_until(ser, READY_MARKER, timeout=60.0)
             # Send command as a single base64-encoded line so newlines/quotes are preserved verbatim.
             b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
             wire = f"echo '{b64}' | base64 -d > /tmp/_vmia_cmd.sh && sh /tmp/_vmia_cmd.sh\n"
@@ -372,6 +385,7 @@ def main() -> int:
     p_run.add_argument("arch", choices=["x86_64", "aarch64"])
     p_run.add_argument("--cache-dir", default=".moon/cache/qemu")
     p_run.add_argument("--timeout", type=float, default=120.0)
+    p_run.add_argument("--audio", action="store_true")
     p_run.add_argument("cmd", nargs=argparse.REMAINDER)
 
     args = parser.parse_args()
@@ -389,7 +403,7 @@ def main() -> int:
         print("missing command after --", file=sys.stderr)
         return 2
     command = " ".join(cmd_parts)
-    return run_cmd(args.arch, cache_dir, repo_root, command, args.timeout)
+    return run_cmd(args.arch, cache_dir, repo_root, command, args.timeout, with_audio=args.audio)
 
 
 if __name__ == "__main__":
