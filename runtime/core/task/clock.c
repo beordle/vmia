@@ -41,11 +41,23 @@ static int64_t sleep_time_ns(KernelTimespec time) {
     return time.sec * NS_PER_SECOND + time.nsec;
 }
 
-static int sleep_clock_now(uint32_t clock, int64_t *now) {
+static int sleep_clock_now(KernelTask *task, uint32_t clock, int64_t *now) {
     if (clock == KERNEL_CLOCK_MONOTONIC) {
         *now = kernel_clock_monotonic_ns();
     } else if (clock == KERNEL_CLOCK_REALTIME) {
         *now = kernel_clock_realtime_ns();
+    } else if (clock == KERNEL_CLOCK_TAI) {
+        int64_t time[2];
+        if (!host_clock_sample(KERNEL_CLOCK_TAI, 0, time))
+            *now = sleep_time_ns((KernelTimespec){time[0], time[1]});
+        else
+            *now = kernel_clock_realtime_ns();
+    } else if (clock == KERNEL_CLOCK_PROCESS_CPUTIME_ID) {
+        int64_t time[2];
+        int error = kernel_cpu_clock(task, clock, 0, time);
+        if (error == -LINUX_ENOSYS) error = host_clock_sample(clock, 0, time);
+        if (error) return error;
+        *now = sleep_time_ns((KernelTimespec){time[0], time[1]});
     } else {
         // BOOTTIME follows the same host clock as the guest's clock_gettime, including suspend.
         int64_t time[2];
@@ -91,10 +103,10 @@ static int64_t sleep_guest(KernelTask *task, uint32_t clock, int absolute, uint6
     int64_t target = sleep_time_ns(time);
     if (!absolute && !target) return 0;
     if (absolute) remainder = 0;
-    else if (clock == KERNEL_CLOCK_REALTIME) clock = KERNEL_CLOCK_MONOTONIC;
+    else if (clock == KERNEL_CLOCK_REALTIME || clock == KERNEL_CLOCK_TAI) clock = KERNEL_CLOCK_MONOTONIC;
 
     int64_t now;
-    int result = sleep_clock_now(clock, &now);
+    int result = sleep_clock_now(task, clock, &now);
     if (result) return result;
     if (!absolute) target = now > INT64_MAX - target ? INT64_MAX : now + target;
     // Where the call may, it parks (core/event/park.h): a relative sleep ends when it first would
@@ -117,7 +129,7 @@ static int64_t sleep_guest(KernelTask *task, uint32_t clock, int absolute, uint6
     for (;;) {
         int64_t deadline = clock == KERNEL_CLOCK_MONOTONIC ? target : kernel_clock_recheck_deadline_ns(target, now);
         result = sleep_once(task, &blocker, deadline);
-        int error = sleep_clock_now(clock, &now);
+        int error = sleep_clock_now(task, clock, &now);
         // The time is up: the sleep is over, whatever ended the wait, as Linux's hrtimer sleep that
         // a signal finds expired returns 0. Otherwise a signal leaves target - now, more than zero.
         if (error || now >= target) {
@@ -141,10 +153,10 @@ int64_t kernel_clock_nanosleep_guest(KernelTask *task, const uint64_t args[4]) {
     case KERNEL_CLOCK_MONOTONIC:
     case KERNEL_CLOCK_REALTIME:
     case KERNEL_CLOCK_BOOTTIME:
-        return sleep_guest(task, clock, (args[1] & LINUX_TIMER_ABSTIME) != 0, args[2], args[3]);
-    // The clocks Linux cannot sleep on (no nsleep); and the process's CPU clock, which it can and
-    // the kernel does not yet (90-known-defects.md).
+    case KERNEL_CLOCK_TAI:
     case KERNEL_CLOCK_PROCESS_CPUTIME_ID:
+        return sleep_guest(task, clock, (args[1] & LINUX_TIMER_ABSTIME) != 0, args[2], args[3]);
+    // The clocks Linux cannot sleep on (no nsleep).
     case KERNEL_CLOCK_THREAD_CPUTIME_ID:
     case KERNEL_CLOCK_MONOTONIC_RAW:
     case KERNEL_CLOCK_MONOTONIC_COARSE:
@@ -333,6 +345,8 @@ int64_t kernel_clock_call(KernelTask *task, KernelClockCall call, const uint64_t
         // The calling thread's CPU clock (pthread_getcpuclockid of itself) is the host's of it.
         if ((int32_t)clock < 0 && (clock & 4) && !~((int32_t)clock >> 3)) clock = KERNEL_CLOCK_THREAD_CPUTIME_ID;
         error = host_clock_sample(clock, resolution, value);
+        if (error == -LINUX_EINVAL && clock == KERNEL_CLOCK_TAI)
+            error = host_clock_sample(KERNEL_CLOCK_REALTIME, resolution, value);
         if (!error && !resolution && kernel_clock_is_monotonic(clock) && kernel_clock_offset_ns()) {
             // The host's own clock; the guest's runs ahead of it by the offset.
             int64_t ns = value[0] * NS_PER_SECOND + value[1] + kernel_clock_offset_ns();
