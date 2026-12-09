@@ -87,6 +87,7 @@
 #include "../host/linux/syscall_filter.h"
 #include "core/instance/control.h"
 #include "core/instance/launch.h"
+#include "core/host_sandbox.h"
 #include "core/instance/run_spec.h"
 #include "core/util/debug_options.h"
 #include "core/instance/window_setting.h"
@@ -2604,9 +2605,53 @@ static const char *translation_cache(const RunSpec *spec, char *out, size_t size
     return snprintf(out, size, "%s/cache/translations", spec->state_dir) < (int)size ? out : NULL;
 }
 
+static void enter_linux_sandbox(const RunSpec *spec) {
+    if (spec->unsafe) return;
+    const char *read_paths[64];
+    const char *write_paths[64];
+    size_t rcount = 0, wcount = 0;
+    if (spec->root.host && *spec->root.host) {
+        if (spec->root.read_only || spec->root.immutable || spec->upper || spec->root_kind == RUN_ROOT_PACK) {
+            if (rcount < 64) read_paths[rcount++] = spec->root.host;
+        } else {
+            if (wcount < 64) write_paths[wcount++] = spec->root.host;
+        }
+    }
+    if (spec->upper && *spec->upper && wcount < 64) write_paths[wcount++] = spec->upper;
+    if (spec->state_dir && *spec->state_dir && wcount < 64) write_paths[wcount++] = spec->state_dir;
+    for (size_t i = 0; i < spec->mount_count; ++i) {
+        const char *h = spec->mounts[i].host;
+        if (!h || !*h) continue;
+        if (spec->mounts[i].read_only || spec->mounts[i].immutable) {
+            if (rcount < 64) read_paths[rcount++] = h;
+        } else {
+            if (wcount < 64) write_paths[wcount++] = h;
+        }
+    }
+    const HostSandboxPolicy policy = {
+        .read_paths = read_paths,
+        .read_count = rcount,
+        .write_paths = write_paths,
+        .write_count = wcount,
+        .allow_network = !spec->egress || strcmp(spec->egress, "deny") != 0,
+        .allow_hypervisor = false,
+    };
+    if (host_sandbox_enter(&policy)) fail("cannot enter the host sandbox");
+}
+
 int instance_run(const RunSpec *spec) {
     if (spec->engine && strcmp(spec->engine, "hv") == 0)
         fail("--engine hv is only supported on macOS Apple Silicon");
+    if (spec->unsafe && !debug_option("shadow-hybrid")) {
+        // --unsafe enables high-performance native/shadow hybrid mode on Linux x86-64 while
+        // preserving any --debug switches already passed on the command line.
+        const char **merged = malloc((spec->debug.count + 1) * sizeof(*merged));
+        if (merged) {
+            if (spec->debug.count) memcpy(merged, spec->debug.items, spec->debug.count * sizeof(*merged));
+            merged[spec->debug.count] = "shadow-hybrid";
+            (void)debug_options_set(merged, spec->debug.count + 1, instance_debug_options);
+        }
+    }
     // -d: the instance is the child's; this process waits until it runs (host/posix/detach.h).
     int detached;
     if (spec->detach) {
@@ -2644,6 +2689,7 @@ int instance_run(const RunSpec *spec) {
     }
     take_name();
     open_instance(self);
+    enter_linux_sandbox(spec);
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).
     if (!restore && kernel_process_start(&self->main_thread.task, getpid(), gettid(), NULL))
         fail("cannot enter the process table");
