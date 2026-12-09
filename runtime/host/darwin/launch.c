@@ -106,6 +106,7 @@ static int role_boot_darwin(int argc, char **argv) {
         }
     }
     if (!getenv("ELFRUN_GRAPHICS")) setenv("ELFRUN_GRAPHICS", "1", 0);
+    if (unsandboxed) setenv("ELFRUN_UNSANDBOXED", "1", 1);
     char worker[PATH_MAX];
     int error = worker_path(worker, unsandboxed);
     if (error) return fail("worker binary unavailable (%s)", strerror(error));
@@ -171,7 +172,7 @@ int instance_role(int argc, char **argv) {
         return INSTANCE_FAILED;
     }
     close(WORKER_START_FD);
-    if (!start.unsafe) {
+    if (!start.unsafe && !getenv("ELFRUN_UNSANDBOXED")) {
         int want_hv = 0;
 #if defined(__aarch64__)
         want_hv = !start.engine || strcmp(start.engine, "shadow") != 0;

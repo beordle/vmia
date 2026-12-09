@@ -4424,13 +4424,17 @@ static int darwin_map_named(KernelTask *task, const DarwinHost *darwin,
     if (instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle)) return DARWIN_KERN_INVALID_RIGHT;
     int64_t mapped = -1;
     if (request->copy) {
-        GuestSyscall call = {.number = 222, .args = {0, size, prot ? prot : 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
+        GuestSyscall call = {.number = 222, .args = {0, size, 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
         mapped = kernel_darwin_linux_syscall(task, &call).value;
         if (mapped >= 0) {
             void *view = host_memory_map(handle, request->offset + size);
             int cerr = !view || guest_copy_out(task->process->memory, (uint64_t)mapped,
                                                (const uint8_t *)view + request->offset, size);
             if (view) host_memory_unmap(view, request->offset + size);
+            if (!cerr && prot != 3) {
+                GuestSyscall mprot = {.number = 226, .args = {(uint64_t)mapped, size, prot}};
+                if (kernel_darwin_linux_syscall(task, &mprot).value < 0) cerr = 1;
+            }
             if (cerr) {
                 darwin_mach_unmap(task, (uint64_t)mapped, size);
                 mapped = -1;
