@@ -226,9 +226,11 @@ export class Vmia {
     await Promise.all(list.map(w => w.terminate?.()));
   }
 
+  #alloc(size) { return this.#exports.vmia_alloc(size) >>> 0; }
+
   // A copy of `bytes` in the module's memory, which the module keeps.
   #copyIn(bytes) {
-    const at = this.#exports.vmia_alloc(bytes.length);
+    const at = this.#alloc(bytes.length);
     if (!at) throw new Error('vmia: no memory in the module');
     this.#bytes().set(bytes, at);
     return at;
@@ -580,7 +582,7 @@ export class Vmia {
   // Takes a live snapshot of the running guest process (call between slices, e.g. from stdout
   // callback or timer). Returns a Uint8Array of VMIASNAP bytes, or null on failure.
   snapshot() {
-    const sizePtr = this.#exports.vmia_alloc(4);
+    const sizePtr = this.#alloc(4);
     if (!sizePtr) return null;
     const ptr = this.#exports.vmia_snapshot_take(sizePtr);
     const size = this.#view().getUint32(sizePtr, true);
@@ -603,7 +605,7 @@ export class Vmia {
   // made or left in JavaScript, where one would wait for the collector long after (refactor/
   // 34-wasm.md, section 4.0). `progress(done)`, when given, hears of each chunk.
   async imageFrom(name, chunks, size, progress) {
-    const at = this.#exports.vmia_alloc(size);
+    const at = this.#alloc(size);
     if (!at) throw new Error('vmia: no memory for the image');
     let done = 0;
     try {
@@ -643,7 +645,7 @@ export class Vmia {
 
   // The modules of image `number`: [{name, functions}], to fetch them before they are asked for.
   aotModules(number) {
-    const at = this.#exports.vmia_alloc(32), modules = [];
+    const at = this.#alloc(32), modules = [];
     for (let m = 0; ; ++m) {
       const functions = this.#exports.vmia_aot_module(number, m, at);
       if (functions < 0n) break;
@@ -656,7 +658,7 @@ export class Vmia {
   // The digest of this build's translator, hex: what every image it takes was made by, and what an
   // embedder keys the images and modules it keeps by (with their content's digests).
   translator() {
-    const at = this.#exports.vmia_alloc(32);
+    const at = this.#alloc(32);
     this.#exports.vmia_aot_translator(at);
     const digest = hex(this.#bytes().subarray(at, at + 32));
     this.#exports.vmia_free(at);
@@ -666,7 +668,7 @@ export class Vmia {
   // How many blocks ran in the images' code (`aot`) and in the interpreter (`interpreted`), how
   // many modules were put to use, and how many blocks the profile has (`recorded`).
   aotCounts() {
-    const at = this.#exports.vmia_alloc(32);
+    const at = this.#alloc(32);
     this.#exports.vmia_aot_counts(at);
     const view = this.#view();
     const counts = {aot: view.getBigUint64(at, true), interpreted: view.getBigUint64(at + 8, true),
@@ -685,7 +687,7 @@ export class Vmia {
   // aot-profile ...`), as text: vmia-aot-build's input.
   aotProfile() {
     const size = this.#exports.vmia_aot_profile(0, 0);
-    const at = this.#exports.vmia_alloc(size + 1);
+    const at = this.#alloc(size + 1);
     this.#exports.vmia_aot_profile(at, size + 1);
     const text = new TextDecoder().decode(this.#bytes().slice(at, at + size));
     this.#exports.vmia_free(at);
@@ -697,7 +699,7 @@ export class Vmia {
   // the profile's line that names the region (a key for it), the profile of those blocks, the
   // region's bytes as the guest maps them, and the CPU baseline: aotBuild's request. null when none.
   aotPending(atLeast = 1) {
-    const out = this.#exports.vmia_alloc(24);
+    const out = this.#alloc(24);
     try {
       if (!this.#exports.vmia_aot_pending(out, atLeast)) return null;
       const view = this.#view();
@@ -724,7 +726,7 @@ export class Vmia {
     const text = new TextEncoder().encode(request.profile);
     const profile = this.#copyIn(text), bytes = this.#copyIn(request.bytes);
     const cpu = request.cpu ? this.#string(request.cpu) : 0;
-    const built = this.#exports.vmia_aot_build(profile, text.length, bytes, request.bytes.length, cpu);
+    const built = this.#exports.vmia_aot_build(profile, text.length, bytes, request.bytes.length, cpu) >>> 0;
     this.#exports.vmia_free(profile);
     this.#exports.vmia_free(bytes);
     if (cpu) this.#exports.vmia_free(cpu);
@@ -752,7 +754,7 @@ export class Vmia {
   #aotLoad(number, sha256, functions, image) {
     const load = this.#aotLoaders[image];
     if (!load) return -1;
-    const name = hex(this.#bytes().subarray(sha256, sha256 + 32));
+    const name = hex(this.#bytes().subarray(sha256 >>> 0, (sha256 >>> 0) + 32));
     const imports = base => ({vmia: {
       memory: this.#memory ?? this.#exports.memory, table: this.#table,
       base: new WebAssembly.Global({value: 'i32', mutable: false}, base),
@@ -798,7 +800,7 @@ export class Vmia {
 
   // The imports display/display_wasm.c calls: the windows of the guest's compositor.
   #displayImports() {
-    const text = (at, length) => new TextDecoder().decode(this.#bytes().slice(at, at + length));
+    const text = (at, length) => new TextDecoder().decode(this.#bytes().slice(at >>> 0, (at >>> 0) + length));
     const to = (method, ...args) => this.#output.display?.[method]?.(...args);
     const requests = ['', 'move', 'resize', 'minimize', 'maximize', 'fullscreen'];
     return {
@@ -811,14 +813,14 @@ export class Vmia {
       display_request: (id, what, argument) => to('request', id, requests[what] ?? '', argument),
       display_clipboard: (at, length) => to('clipboard', text(at, length)),
       display_present: (id, pixels, width, height, stride, scale, alpha) =>
-        to('present', id, new Uint8Array((this.#memory ?? this.#exports.memory).buffer, pixels, stride * (height - 1) + width * 4),
+        to('present', id, new Uint8Array((this.#memory ?? this.#exports.memory).buffer, pixels >>> 0, stride * (height - 1) + width * 4),
            {width, height, stride, scale, alpha: alpha !== 0}),
       display_present_gpu: (id, resource, width, height, scale, alpha) =>
         to('presentGpu', id, resource, {width, height, scale, alpha: alpha !== 0}),
       audio_open: (rate, channels, bits) => this.#output.audio?.open?.(rate, channels, bits) ?? -1,
       audio_write: (stream, ptr, bytes) => {
         if (!this.#output.audio?.write) return -1;
-        const copy = this.#bytes().slice(ptr, ptr + bytes);
+        const copy = this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + bytes);
         return this.#output.audio.write(stream, copy);
       },
       audio_close: stream => this.#output.audio?.close?.(stream),
@@ -928,12 +930,12 @@ export class Vmia {
       if (this.#exports.vmia_snapshot_head_cap) this.#exports.vmia_snapshot_head_cap(this.#asyncSnapshot.headBytes);
       await this.#primeAsyncSnapshot();
     }
-    const argv = this.#exports.vmia_alloc(4 * words.length + 4);
+    const argv = this.#alloc(4 * words.length + 4);
     words.forEach((word, i) => this.#view().setUint32(argv + 4 * i, this.#string(word), true));
     this.#view().setUint32(argv + 4 * words.length, 0, true);
     const started = this.#exports.vmia_main(words.length, argv);
     if (started) return started;
-    const status = this.#exports.vmia_alloc(4);
+    const status = this.#alloc(4);
     try {
       for (;;) {
         this.#feedInput();
