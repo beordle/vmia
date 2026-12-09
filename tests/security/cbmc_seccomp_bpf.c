@@ -48,6 +48,7 @@ enum {
     LINUX_ENOSYS = 38u,
     LINUX_EACCES = 13u,
     LINUX_EPERM = 1u,
+    LINUX_EAFNOSUPPORT = 97u,
     LINUX_TIOCSTI = 0x5412u,
     LINUX_TIOCLINUX = 0x541cu,
 
@@ -490,6 +491,12 @@ int main(void) {
     ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
     ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_sync, 0, 1);
     ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_fsetxattr, 0, 1);
+    ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_fremovexattr, 0, 1);
+    ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_fchown, 0, 1);
+    ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
     ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_kill, 0, 5);
     ll[ln++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
     ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0u, 2, 0);
@@ -507,11 +514,14 @@ int main(void) {
     ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_EPERM);
     ll[ln++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
     if (deny_inet) {
+        ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_socket, 0, 1);
+        ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_EACCES);
+    } else {
         ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NR_socket, 0, 4);
         ll[ln++] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
-        ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 2u, 1, 0);
-        ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 10u, 0, 1);
-        ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_EACCES);
+        ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 2u, 2, 0);
+        ll[ln++] = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 10u, 1, 0);
+        ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LINUX_EAFNOSUPPORT);
     }
     ll[ln++] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
 
@@ -523,15 +533,17 @@ int main(void) {
     uint32_t l_ret = run_bpf_vm(ll, ln, &l_data);
     int l_guest_trap = ((uint32_t)(l_rip >> 32)) < MM_ARENA_END_HI;
     int l_kill = (l_nr == NR_pidfd_getfd || l_nr == NR_pidfd_send_signal || l_nr == NR_tkill || l_nr == NR_seccomp ||
-                  l_nr == NR_sync);
+                  l_nr == NR_sync || l_nr == NR_fsetxattr || l_nr == NR_fremovexattr || l_nr == NR_fchown);
     int l_eperm = (l_nr == NR_kill && (uint32_t)l_a1 != 0u && (uint32_t)l_a1 != 17u) ||
                   (l_nr == NR_tgkill && (uint32_t)l_a2 != 17u) ||
                   (l_nr == NR_rt_tgsigqueueinfo && (uint32_t)l_a2 != 28u);
-    int l_eacces = deny_inet && (l_nr == NR_socket) && (((uint32_t)l_a0 == 2u) || ((uint32_t)l_a0 == 10u));
+    int l_eacces = deny_inet && (l_nr == NR_socket);
+    int l_eafnosup = !deny_inet && (l_nr == NR_socket) && ((uint32_t)l_a0 != 2u) && ((uint32_t)l_a0 != 10u);
     if (l_guest_trap) __CPROVER_assert(l_ret == SECCOMP_RET_TRAP, "guest RIP<MM_ARENA_END MUST TRAP");
-    else if (l_kill) __CPROVER_assert(l_ret == SECCOMP_RET_KILL_PROCESS, "Landlock worker broker-only syscalls MUST KILL");
+    else if (l_kill) __CPROVER_assert(l_ret == SECCOMP_RET_KILL_PROCESS, "Landlock worker broker-only/xattr syscalls MUST KILL");
     else if (l_eperm) __CPROVER_assert(l_ret == (SECCOMP_RET_ERRNO | LINUX_EPERM), "Landlock worker fatal signals MUST EPERM");
-    else if (l_eacces) __CPROVER_assert(l_ret == (SECCOMP_RET_ERRNO | LINUX_EACCES), "Landlock worker deny_inet MUST EACCES");
+    else if (l_eacces) __CPROVER_assert(l_ret == (SECCOMP_RET_ERRNO | LINUX_EACCES), "Landlock worker deny_inet MUST EACCES all socket(2)");
+    else if (l_eafnosup) __CPROVER_assert(l_ret == (SECCOMP_RET_ERRNO | LINUX_EAFNOSUPPORT), "Landlock worker MUST block AF_UNIX/NETLINK/PACKET");
     else __CPROVER_assert(l_ret == SECCOMP_RET_ALLOW, "Landlock worker permitted syscalls MUST ALLOW");
     return 0;
 }
