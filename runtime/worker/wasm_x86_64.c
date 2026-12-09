@@ -1310,8 +1310,8 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             call_from_regs(t);
             uint64_t nr = t->call.number;
             end = system_call(t);
-            if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 30 || nr == 59 || nr == 67 ||
-                nr == 322)
+            if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 30 || nr == 56 || nr == 57 ||
+                nr == 58 || nr == 59 || nr == 67 || nr == 322)
                 invalidate(self, 0, 0);
         } else if (kind == X86_EXIT_TRAP) {
             int fault[2] = {(int)t->s.exit_info[0], (int32_t)t->s.exit_info[1]};
