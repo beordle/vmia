@@ -1666,6 +1666,12 @@ static const char *start_display(WasmProcess *self) {
         kernel_path_release(&path);
     }
     if (error && error != -LINUX_EEXIST) return "cannot make " RUN_DISPLAY_RUNTIME_DIR " for the display";
+    if (!kernel_path_resolve(names, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
+                             KERNEL_PATH_ENTRY, &path)) {
+        if (path.mount && path.mount->ops && path.mount->ops->unlink)
+            path.mount->ops->unlink(path.mount->fs, path.node, path.rest, 0);
+        kernel_path_release(&path);
+    }
     HostDisplayHal hal = wasm_display_hal();
     WaylandOptions options = {.debug = debug_option("wayland") != NULL};
     worker.display = wayland_kernel_create(&worker.instance.instance, names,
