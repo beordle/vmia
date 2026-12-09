@@ -71,6 +71,7 @@ enum {
 typedef struct {
     uint32_t width, height, bytes_per_element, bytes_per_row, pixel_format;
     uint64_t size;
+    uint8_t pixel_size_casting_allowed;
 } DarwinSurfaceLayout;
 
 // The stock framework accepts this fixed-size result for a packed pixel buffer.

@@ -1863,6 +1863,7 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
     if (!body) return DARWIN_KERN_NO_SPACE;
     memcpy(body, packet->body, padded);
     uint32_t imported[MACH_CHANNEL_DESCRIPTORS], imports = 0;
+    uint32_t imported_once[MACH_CHANNEL_DESCRIPTORS], imports_once = 0;
     uint32_t handles[MACH_CHANNEL_DESCRIPTORS];
     struct { uint32_t name, metadata; } received[MACH_CHANNEL_DESCRIPTORS];
     size_t receives = 0;
@@ -1962,7 +1963,9 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
             memcpy(at, &descriptor, sizeof(descriptor));
             continue;
         }
-        if (descriptor.type || (descriptor.disposition != MACH_MOVE_SEND && descriptor.disposition != MACH_MOVE_RECEIVE)) {
+        if (descriptor.type || (descriptor.disposition != MACH_MOVE_SEND &&
+                                descriptor.disposition != MACH_MOVE_SEND_ONCE &&
+                                descriptor.disposition != MACH_MOVE_RECEIVE)) {
             result = MACH_RECEIVE_INVALID_DATA;
             break;
         }
@@ -1987,6 +1990,16 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
             received[receives].name = name;
             received[receives++].metadata = descriptor.pad;
             descriptor.name = name;
+        } else if (descriptor.disposition == MACH_MOVE_SEND_ONCE && descriptor.name && descriptor.name != MACH_DEAD) {
+            if (kernel_channel_aborted(state->channels, descriptor.name)) descriptor.name = MACH_DEAD;
+            else {
+                descriptor.name = darwin_mach_import(state, descriptor.name, 1);
+                if (!descriptor.name) {
+                    result = DARWIN_KERN_NO_SPACE;
+                    break;
+                }
+                imported_once[imports_once++] = descriptor.name;
+            }
         } else if (descriptor.name && descriptor.name != MACH_DEAD) {
             if (kernel_channel_aborted(state->channels, descriptor.name)) descriptor.name = MACH_DEAD;
             else {
@@ -2011,6 +2024,10 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
     if (result) {
         while (imports) {
             uint64_t drop[6] = {DARWIN_TASK_SELF, imported[--imports], 0, UINT32_MAX};
+            darwin_port_mod_refs(state, darwin, drop);
+        }
+        while (imports_once) {
+            uint64_t drop[6] = {DARWIN_TASK_SELF, imported_once[--imports_once], 2, UINT32_MAX};
             darwin_port_mod_refs(state, darwin, drop);
         }
         for (size_t i = 0; i < receives; ++i) {
@@ -2118,9 +2135,10 @@ void kernel_darwin_poll_mach(KernelTask *task, const GuestHost *host, const Darw
 typedef struct {
     DarwinPort *receive[MACH_CHANNEL_DESCRIPTORS];
     DarwinPort *send[MACH_CHANNEL_DESCRIPTORS];
+    DarwinPort *send_once[MACH_CHANNEL_DESCRIPTORS];
     KernelChannelObjects objects;
     KernelObjectId ool_created[MACH_CHANNEL_DESCRIPTORS];
-    uint32_t receives, sends, ool_count;
+    uint32_t receives, sends, send_onces, ool_count;
 } DarwinMachMoves;
 
 static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination, unsigned destination_disposition,
@@ -2173,11 +2191,14 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
         memcpy(&descriptor, at, sizeof(descriptor));
         offset += sizeof(descriptor);
         const int moving_receive = descriptor.disposition == MACH_MOVE_RECEIVE;
-        if (descriptor.type || (!moving_receive && descriptor.disposition != MACH_COPY_SEND &&
+        const int making_send_once = descriptor.disposition == MACH_MAKE_SEND_ONCE;
+        const int moving_send_once = descriptor.disposition == MACH_MOVE_SEND_ONCE;
+        const int send_once = making_send_once || moving_send_once;
+        if (descriptor.type || (!moving_receive && !send_once && descriptor.disposition != MACH_COPY_SEND &&
                                 descriptor.disposition != MACH_MOVE_SEND && descriptor.disposition != MACH_MAKE_SEND))
             return MACH_SEND_INVALID_RIGHT;
         descriptor.pad = 0;
-        if (!moving_receive && ((descriptor.name == DARWIN_AUDIT_SESSION && state->audit_refs) ||
+        if (!moving_receive && !send_once && ((descriptor.name == DARWIN_AUDIT_SESSION && state->audit_refs) ||
             (descriptor.name && descriptor.name != UINT32_MAX &&
              darwin_port(state, descriptor.name) &&
              darwin_port(state, descriptor.name)->kind == DARWIN_PORT_AUDIT_SESSION))) {
@@ -2201,7 +2222,7 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
             memcpy(at, &descriptor, sizeof(descriptor));
             continue;
         }
-        if (!moving_receive && ((descriptor.name == DARWIN_TASK_SELF && msg_id != 70000) ||
+        if (!moving_receive && !send_once && ((descriptor.name == DARWIN_TASK_SELF && msg_id != 70000) ||
             (descriptor.name && descriptor.name != UINT32_MAX &&
              darwin_port(state, descriptor.name) &&
              darwin_port(state, descriptor.name)->kind == DARWIN_PORT_TASK_NAME))) {
@@ -2225,7 +2246,7 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
             memcpy(at, &descriptor, sizeof(descriptor));
             continue;
         }
-        if (!moving_receive && descriptor.name && descriptor.name != UINT32_MAX &&
+        if (!moving_receive && !send_once && descriptor.name && descriptor.name != UINT32_MAX &&
             darwin_port(state, descriptor.name) &&
             (darwin_port(state, descriptor.name)->kind == DARWIN_PORT_IOKIT ||
              (darwin_port(state, descriptor.name)->kind == DARWIN_PORT_SERVICE &&
@@ -2271,6 +2292,14 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
                     descriptor.pad |= MACH_CHANNEL_SERVICE_RECEIVE;
                     if (port->options & DARWIN_MPO_ENFORCE_REPLY_PORT) descriptor.pad |= MACH_CHANNEL_SERVICE_REPLY;
                 }
+            } else if (making_send_once) {
+                if (port->kind != DARWIN_PORT_RECEIVE) return MACH_SEND_INVALID_RIGHT;
+            } else if (moving_send_once) {
+                if (!port->send_once_refs || darwin_object_port(port)) return MACH_SEND_INVALID_RIGHT;
+                uint32_t used = 1 + (destination == port && destination_disposition == MACH_MOVE_SEND_ONCE);
+                for (uint32_t j = 0; j < moves->send_onces; ++j) used += moves->send_once[j] == port;
+                if (used > port->send_once_refs) return MACH_SEND_INVALID_RIGHT;
+                moves->send_once[moves->send_onces++] = port;
             } else if (descriptor.disposition == MACH_MAKE_SEND) {
                 if (port->kind != DARWIN_PORT_RECEIVE) return MACH_SEND_INVALID_RIGHT;
             } else if (!port->send_refs) return MACH_SEND_INVALID_RIGHT;
@@ -2290,7 +2319,8 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
                 descriptor.name = port->channel;
             }
         }
-        descriptor.disposition = moving_receive ? MACH_MOVE_RECEIVE : MACH_MOVE_SEND;
+        descriptor.disposition = moving_receive ? MACH_MOVE_RECEIVE :
+            send_once ? MACH_MOVE_SEND_ONCE : MACH_MOVE_SEND;
         descriptor.reserved = 0;
         memcpy(at, &descriptor, sizeof(descriptor));
     }
@@ -2409,6 +2439,7 @@ static int darwin_mach_send_channel(KernelTask *task, const GuestHost *host, con
         kernel_object_receipt_drop(state->channels->objects, moves.ool_created[i]);
     if (result) return result;
     for (uint32_t i = 0; i < moves.sends; ++i) --moves.send[i]->send_refs;
+    for (uint32_t i = 0; i < moves.send_onces; ++i) --moves.send_once[i]->send_once_refs;
     if (disposition == MACH_MOVE_SEND) --port->send_refs;
     if (disposition == MACH_MOVE_SEND_ONCE) --port->send_once_refs;
     for (uint32_t i = 0; i < moves.sends; ++i) {
@@ -2416,6 +2447,7 @@ static int darwin_mach_send_channel(KernelTask *task, const GuestHost *host, con
         if (darwin_object_port(moved) && !moved->send_refs) darwin_object_port_drop(state, moved);
         else darwin_mach_forget_unreferenced(state, moved);
     }
+    for (uint32_t i = 0; i < moves.send_onces; ++i) darwin_mach_forget_unreferenced(state, moves.send_once[i]);
     for (uint32_t i = 0; i < moves.receives; ++i) darwin_mach_finish_move(state, darwin, moves.receive[i]);
     if (port->kind == DARWIN_PORT_RECEIVE) kernel_darwin_poll_mach(task, host, darwin);
     darwin_mach_forget_unreferenced(state, port);
