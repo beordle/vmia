@@ -220,7 +220,7 @@ export class WebGPUGl {
   #bytes(ptr, len) { return new Uint8Array(this.#memory().buffer, ptr, len); }
   #u32(ptr, count) { return new Uint32Array(this.#memory().buffer, ptr, count); }
   #i32(ptr, count) { return new Int32Array(this.#memory().buffer, ptr, count); }
-  #str(ptr, len) { return new TextDecoder().decode(this.#bytes(ptr, len)); }
+  #str(ptr, len) { return new TextDecoder().decode(this.#bytes(ptr, len).slice()); }
 
   #currentTarget() {
     const fb = this.#framebuffers.get(this.#boundFb);
