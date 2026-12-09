@@ -2,12 +2,14 @@
 
 目标：向用户屏蔽底层引擎与 OS 原语差异（shadow / window / hybrid / hv / seccomp / Landlock / Seatbelt / AppContainer），只暴露**默认安全**与**显式 `--unsafe` 高性能**两档语义；在不需要管理员权限的前提下，为 Linux、macOS、Windows 和 WebAssembly 建立一致的默认拒绝（Deny-by-Default）纵深防御边界，同时完整保留跨机型命名 CPU 基线与 `SNAPSHOT_SESSION` 热迁移能力。
 
-## 1. 产品语义：极简两档
+## 1. 产品语义：极简两档（与窗口模式解耦）
 
-| 档位 | CLI 用法 | I/O 路径 | 安全边界 | 跨机热迁移 |
-| --- | --- | --- | --- | --- |
-| **默认安全档** | `vmia run ...` | 经**零信任 Broker** 代理文件/网络边界（阶段 1 先以 BPF 白名单 + Landlock / Seatbelt / AppContainer 兜底，阶段 2 全面收口为 Brokered I/O） | 强制启用平台默认拒绝非特权 OS 沙箱 + 安全执行路径；绝不静默降级 | 100% 支持（命名 CPU 基线） |
-| **不安全高性能档** | `vmia run --unsafe ...` | Worker **直接本地读写文件与网络**（零 broker IPC 开销） | 跳过可选 OS 沙箱，Linux 自动开启页级原生/Shadow 混合加速（`44-hybrid-native.md`） | 100% 支持（同命名基线，快照与安全档互通） |
+| 档位 | CLI 用法 | 典型场景 | I/O 路径 | 安全边界 | 跨机热迁移 |
+| --- | --- | --- | --- | --- | --- |
+| **默认安全档** | `vmia run ...` | 不可信 / 多租户 / Agent 代码 | 经**零信任 Broker** 裁决并回传 fd（阶段 1 以 BPF 白名单 + Landlock / Seatbelt / AppContainer 兜底，阶段 2 全面收口为 Brokered I/O） | 每客体独立宿主进程 + 零权限 OS 笼子 + 零信任 Broker；**不需要窗口模式**，计算照样跑高速路径 | 100% 支持（命名 CPU 基线） |
+| **不安全高性能档** | `vmia run --unsafe ...` | 用户自己的代码套快照 / 跨机热迁移 | Worker **直接本地读写文件与网络**（零 broker IPC 开销） | 跳过 OS 沙箱与 Broker 代理，计算与 I/O 全直通（Linux 自动启用 `shadow-hybrid`） | 100% 支持（同命名基线，快照与安全档互通） |
+
+> **Shadow 窗口模式定位**：专用于无法 `fork` 独立进程的单进程平台（如 iOS / no-MMU 场景），与上述两档安全模型正交解耦。
 
 ## 2. 四道纵深防御边界（威胁模型）
 
