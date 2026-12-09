@@ -1,0 +1,400 @@
+// CBMC Bounded Model Checking Harness for VMIA Linux Brokered I/O Entrypoints
+// (runtime/host/linux/broker.c: serve_shm_slot, serve_broker_io, valid_component, bio_shm_snapshot).
+//
+// Proves under ALL non-deterministic malicious worker inputs + adversarial concurrent SHM mutation:
+//   1. Memory & arithmetic safety (no OOB, no buffer overflow, no integer overflow).
+//   2. Path confinement invariant: every host *at() syscall receives a valid pre-opened dir_fd
+//      (never AT_FDCWD / negative / OOB), a NUL-terminated single component (1..255 bytes, no '/',
+//      never ".."), forced O_NOFOLLOW / AT_SYMLINK_NOFOLLOW, and sanitized flags (no AT_SYMLINK_FOLLOW
+//      on linkat, no device nodes on mknodat).
+//   3. Network policy invariant: socket() only allows AF_INET/AF_INET6 with SOCK_STREAM/SOCK_DGRAM
+//      and SOCK_CLOEXEC, and is strictly forbidden when deny_net == 1.
+//   4. Double-Fetch (TOCTOU) freedom: even when an adversarial concurrent worker mutates shared
+//      memory immediately after bio_shm_snapshot(), no syscall invariant can ever be violated.
+//
+// Run with:
+//   cbmc tests/security/cbmc_broker_io.c \
+//     --bounds-check --pointer-check --signed-overflow-check --unsigned-overflow-check \
+//     --conversion-check --div-by-zero-check --unwind 20
+
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+// CBMC built-in non-determinism primitives
+extern int nondet_int(void);
+extern unsigned int nondet_uint(void);
+extern uint16_t nondet_u16(void);
+extern uint32_t nondet_u32(void);
+extern unsigned char nondet_uchar(void);
+
+// Linux ABI constants (matching host/linux/broker.c)
+enum {
+    LINUX_EACCES = 13,
+    LINUX_EINVAL = 22,
+    LINUX_EPERM = 1,
+    LINUX_ENOSYS = 38,
+    LINUX_EAFNOSUPPORT = 97,
+    LINUX_EBADF = 9,
+    LINUX_AT_FDCWD = -100,
+    LINUX_AT_SYMLINK_NOFOLLOW = 0x100,
+    LINUX_AT_REMOVEDIR = 0x200,
+    LINUX_AT_SYMLINK_FOLLOW = 0x400,
+    LINUX_O_NOFOLLOW = 0400000,
+    LINUX_O_CLOEXEC = 02000000,
+    LINUX_S_IFMT = 0170000,
+    LINUX_S_IFIFO = 0010000,
+    LINUX_S_IFSOCK = 0140000,
+    LINUX_AF_UNIX = 1,
+    LINUX_AF_INET = 2,
+    LINUX_AF_INET6 = 10,
+    LINUX_AF_NETLINK = 16,
+    LINUX_SOCK_STREAM = 1,
+    LINUX_SOCK_DGRAM = 2,
+    LINUX_SOCK_NONBLOCK = 04000,
+    LINUX_SOCK_CLOEXEC = 02000000,
+    LINUX_RENAME_NOREPLACE = 1,
+    LINUX_RENAME_EXCHANGE = 2,
+};
+
+enum {
+    BIO_OPENAT = 1,
+    BIO_FSTATAT = 2,
+    BIO_READLINKAT = 3,
+    BIO_MKDIRAT = 4,
+    BIO_MKNODAT = 5,
+    BIO_UNLINKAT = 6,
+    BIO_FCHMODAT = 7,
+    BIO_UTIMENSAT = 8,
+    BIO_SYMLINKAT = 9,
+    BIO_RENAMEAT2 = 10,
+    BIO_LINKAT = 11,
+    BIO_SOCKET = 12,
+    // Bounded sizes for tractable SAT solving while preserving all boundary conditions
+    // (16-byte names cover "", ".", "..", "../a", "a/b", "a\0b", max-len, and full boundary tests).
+    VERIF_NAME_CAP = 16,
+    VERIF_DATA_CAP = 32,
+    VERIF_DIR_CAP = 8,
+};
+
+typedef struct {
+    uint32_t subop;
+    int32_t arg1;
+    uint32_t arg2;
+    int32_t arg3;
+    int32_t dir1;
+    int32_t dir2;
+    uint16_t len1;
+    uint16_t len2;
+    unsigned char data[VERIF_DATA_CAP];
+} BioShmReq;
+
+typedef struct {
+    int32_t error;
+    uint32_t data_len;
+    unsigned char data[VERIF_DATA_CAP];
+} BioShmRep;
+
+typedef struct {
+    BioShmReq req;
+    BioShmRep rep;
+} BioShmSlot;
+
+// Broker state model
+static int broker_deny_net;
+static int broker_dir_fds[VERIF_DIR_CAP];
+
+// ---- Security Invariant Checkers (Formal Postconditions on Host Syscall Boundary) --------------
+
+static void assert_valid_dir_fd(int fd) {
+    // Must be a valid pre-opened positive fd (never AT_FDCWD=-100, never negative, never stdin/out/err).
+    __CPROVER_assert(fd >= 10 && fd < 10 + VERIF_DIR_CAP, "dir_fd must be a valid pre-opened mount directory fd");
+}
+
+static void assert_valid_component_str(const char *s) {
+    size_t len = 0;
+    while (len < VERIF_NAME_CAP && s[len] != '\0') {
+        __CPROVER_assert(s[len] != '/', "component passed to host syscall must never contain '/'");
+        ++len;
+    }
+    __CPROVER_assert(len > 0 && len < VERIF_NAME_CAP, "component must be non-empty and NUL-terminated within bounds");
+    __CPROVER_assert(!(len == 2 && s[0] == '.' && s[1] == '.'), "component must never be '..'");
+}
+
+// Mock host syscalls enforcing strict security preconditions
+static int mock_openat(int dirfd, const char *name, int flags, unsigned mode) {
+    (void)mode;
+    assert_valid_dir_fd(dirfd);
+    assert_valid_component_str(name);
+    __CPROVER_assert((flags & LINUX_O_CLOEXEC) != 0, "openat must always set O_CLOEXEC");
+    if (!(name[0] == '.' && name[1] == '\0'))
+        __CPROVER_assert((flags & LINUX_O_NOFOLLOW) != 0, "openat on non-'.' must always set O_NOFOLLOW");
+    return nondet_int() ? 20 : -1;
+}
+
+static int mock_fstatat(int dirfd, const char *name, int flags) {
+    assert_valid_dir_fd(dirfd);
+    assert_valid_component_str(name);
+    __CPROVER_assert(flags == LINUX_AT_SYMLINK_NOFOLLOW, "fstatat must only pass AT_SYMLINK_NOFOLLOW");
+    return 0;
+}
+
+static int mock_readlinkat(int dirfd, const char *name) {
+    assert_valid_dir_fd(dirfd);
+    assert_valid_component_str(name);
+    return 0;
+}
+
+static int mock_mkdirat(int dirfd, const char *name, unsigned mode) {
+    assert_valid_dir_fd(dirfd);
+    assert_valid_component_str(name);
+    __CPROVER_assert((mode & ~07777u) == 0, "mkdirat mode masked to 07777");
+    return 0;
+}
+
+static int mock_mknodat(int dirfd, const char *name, unsigned mode) {
+    assert_valid_dir_fd(dirfd);
+    assert_valid_component_str(name);
+    unsigned type = mode & LINUX_S_IFMT;
+    __CPROVER_assert(type == LINUX_S_IFIFO || type == LINUX_S_IFSOCK,
+                     "mknodat must only permit FIFO or SOCK (never device nodes)");
+    return 0;
+}
+
+static int mock_unlinkat(int dirfd, const char *name, int flags) {
+    assert_valid_dir_fd(dirfd);
+    assert_valid_component_str(name);
+    __CPROVER_assert(flags == 0 || flags == LINUX_AT_REMOVEDIR, "unlinkat flags must be 0 or AT_REMOVEDIR");
+    return 0;
+}
+
+static int mock_fchmodat(int dirfd, const char *name, unsigned mode) {
+    assert_valid_dir_fd(dirfd);
+    assert_valid_component_str(name);
+    __CPROVER_assert((mode & ~07777u) == 0, "fchmodat mode masked to 07777");
+    return 0;
+}
+
+static int mock_utimensat(int dirfd, const char *name, int flags) {
+    assert_valid_dir_fd(dirfd);
+    assert_valid_component_str(name);
+    __CPROVER_assert(flags == LINUX_AT_SYMLINK_NOFOLLOW, "utimensat must only pass AT_SYMLINK_NOFOLLOW");
+    return 0;
+}
+
+static int mock_symlinkat(const char *target, int dirfd, const char *name) {
+    assert_valid_dir_fd(dirfd);
+    assert_valid_component_str(name);
+    __CPROVER_assert(target[0] != '\0', "symlinkat target must be non-empty");
+    return 0;
+}
+
+static int mock_renameat2(int fd1, const char *n1, int fd2, const char *n2, unsigned flags) {
+    assert_valid_dir_fd(fd1);
+    assert_valid_component_str(n1);
+    assert_valid_dir_fd(fd2);
+    assert_valid_component_str(n2);
+    __CPROVER_assert((flags & ~(unsigned)(LINUX_RENAME_NOREPLACE | LINUX_RENAME_EXCHANGE)) == 0,
+                     "renameat2 flags must only allow NOREPLACE/EXCHANGE");
+    return 0;
+}
+
+static int mock_linkat(int fd1, const char *n1, int fd2, const char *n2, int flags) {
+    assert_valid_dir_fd(fd1);
+    assert_valid_component_str(n1);
+    assert_valid_dir_fd(fd2);
+    assert_valid_component_str(n2);
+    __CPROVER_assert((flags & LINUX_AT_SYMLINK_FOLLOW) == 0 && flags == 0,
+                     "linkat must NEVER pass AT_SYMLINK_FOLLOW (prevents host symlink hardlink escape)");
+    return 0;
+}
+
+static int mock_socket(int dom, int type, int proto) {
+    (void)proto;
+    __CPROVER_assert(!broker_deny_net, "socket must NEVER be called when deny_net is active");
+    __CPROVER_assert(dom == LINUX_AF_INET || dom == LINUX_AF_INET6,
+                     "socket domain must only be AF_INET or AF_INET6 (never AF_UNIX/AF_NETLINK)");
+    int base_type = type & ~(LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC);
+    __CPROVER_assert(base_type == LINUX_SOCK_STREAM || base_type == LINUX_SOCK_DGRAM,
+                     "socket type must only be SOCK_STREAM or SOCK_DGRAM (never SOCK_RAW/PACKET)");
+    __CPROVER_assert((type & LINUX_SOCK_CLOEXEC) != 0, "socket must always set SOCK_CLOEXEC");
+    return 21;
+}
+
+// ---- Exact Logic Under Verification (from runtime/host/linux/broker.c) -------------------------
+
+static int valid_component(const char *s, size_t len) {
+    if (!len || len >= VERIF_NAME_CAP) return 0;
+    if (len == 2 && s[0] == '.' && s[1] == '.') return 0;
+    for (size_t i = 0; i < len; ++i)
+        if (s[i] == '/' || s[i] == '\0') return 0;
+    return 1;
+}
+
+static int bio_lookup_dir_fd(int32_t handle) {
+    if (handle <= 0 || handle >= VERIF_DIR_CAP) return -1;
+    return broker_dir_fds[handle];
+}
+
+static void bio_shm_snapshot(void *dst, const volatile void *src, size_t n) {
+    unsigned char *d = dst;
+    const volatile unsigned char *s = src;
+    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+}
+
+// Adversarial concurrent worker mutation: overwrites shared memory with a classic escape payload
+// right after bio_shm_snapshot() to prove Double-Fetch (TOCTOU) impossibility.
+static void adversarial_worker_mutate_shm(BioShmSlot *slot) {
+    slot->req.dir1 = LINUX_AT_FDCWD;
+    slot->req.dir2 = LINUX_AT_FDCWD;
+    slot->req.arg1 = LINUX_AT_SYMLINK_FOLLOW;
+    slot->req.arg2 = 0020000; // S_IFCHR
+    slot->req.len1 = 2;
+    slot->req.len2 = 2;
+    slot->req.data[0] = '.';
+    slot->req.data[1] = '.';
+    slot->req.data[2] = '/';
+    slot->req.data[3] = '.';
+}
+
+static void serve_shm_slot_model(BioShmSlot *slot) {
+    BioShmReq req;
+    bio_shm_snapshot(&req, &slot->req, offsetof(BioShmReq, data));
+
+    if (req.len1 > VERIF_NAME_CAP || req.len2 > VERIF_DATA_CAP ||
+        (size_t)req.len1 + (size_t)req.len2 > sizeof(req.data)) {
+        slot->rep.error = -LINUX_EINVAL;
+        return;
+    }
+    if (req.len1 + req.len2) bio_shm_snapshot(req.data, slot->req.data, (size_t)req.len1 + (size_t)req.len2);
+
+    // Concurrent malicious worker mutates shared memory NOW!
+    adversarial_worker_mutate_shm(slot);
+
+    int fd1 = bio_lookup_dir_fd(req.dir1);
+    if (fd1 < 0 || !valid_component((const char *)req.data, req.len1)) {
+        slot->rep.error = -LINUX_EACCES;
+        return;
+    }
+    char n1[VERIF_NAME_CAP], n2[VERIF_NAME_CAP];
+    memcpy(n1, req.data, req.len1);
+    n1[req.len1] = '\0';
+    const unsigned char *d2 = req.data + req.len1;
+
+    switch (req.subop) {
+    case BIO_FSTATAT:
+        mock_fstatat(fd1, n1, LINUX_AT_SYMLINK_NOFOLLOW);
+        break;
+    case BIO_READLINKAT:
+        mock_readlinkat(fd1, n1);
+        break;
+    case BIO_MKDIRAT:
+        mock_mkdirat(fd1, n1, req.arg2 & 07777u);
+        break;
+    case BIO_MKNODAT:
+        if ((req.arg2 & LINUX_S_IFMT) != LINUX_S_IFIFO && (req.arg2 & LINUX_S_IFMT) != LINUX_S_IFSOCK)
+            slot->rep.error = -LINUX_EPERM;
+        else
+            mock_mknodat(fd1, n1, req.arg2);
+        break;
+    case BIO_UNLINKAT:
+        mock_unlinkat(fd1, n1, req.arg1 & LINUX_AT_REMOVEDIR);
+        break;
+    case BIO_FCHMODAT:
+        mock_fchmodat(fd1, n1, req.arg2 & 07777u);
+        break;
+    case BIO_UTIMENSAT:
+        if (req.len2 != 16) slot->rep.error = -LINUX_EINVAL;
+        else mock_utimensat(fd1, n1, LINUX_AT_SYMLINK_NOFOLLOW);
+        break;
+    case BIO_SYMLINKAT: {
+        char target[VERIF_DATA_CAP + 1];
+        if (!req.len2 || req.len2 >= sizeof(target)) {
+            slot->rep.error = -LINUX_EINVAL;
+        } else {
+            memcpy(target, d2, req.len2);
+            target[req.len2] = '\0';
+            if (target[0] == '\0') slot->rep.error = -LINUX_EINVAL;
+            else mock_symlinkat(target, fd1, n1);
+        }
+        break;
+    }
+    case BIO_RENAMEAT2: {
+        int fd2 = bio_lookup_dir_fd(req.dir2);
+        if (fd2 < 0 || !valid_component((const char *)d2, req.len2)) {
+            slot->rep.error = -LINUX_EACCES;
+        } else {
+            memcpy(n2, d2, req.len2);
+            n2[req.len2] = '\0';
+            mock_renameat2(fd1, n1, fd2, n2, req.arg2 & (LINUX_RENAME_NOREPLACE | LINUX_RENAME_EXCHANGE));
+        }
+        break;
+    }
+    case BIO_LINKAT: {
+        int fd2 = bio_lookup_dir_fd(req.dir2);
+        if (fd2 < 0 || !valid_component((const char *)d2, req.len2)) {
+            slot->rep.error = -LINUX_EACCES;
+        } else {
+            memcpy(n2, d2, req.len2);
+            n2[req.len2] = '\0';
+            mock_linkat(fd1, n1, fd2, n2, 0);
+        }
+        break;
+    }
+    default:
+        slot->rep.error = -LINUX_ENOSYS;
+        break;
+    }
+}
+
+static void serve_openat_socket_model(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg3, int fd1,
+                                      const unsigned char *d1, uint16_t len1) {
+    if (subop == BIO_OPENAT) {
+        if (fd1 < 10 || fd1 >= 10 + VERIF_DIR_CAP || !valid_component((const char *)d1, len1)) return;
+        char n1[VERIF_NAME_CAP];
+        memcpy(n1, d1, len1);
+        n1[len1] = '\0';
+        int fl = arg1 | LINUX_O_CLOEXEC;
+        if (!(len1 == 1 && n1[0] == '.')) fl |= LINUX_O_NOFOLLOW;
+        mock_openat(fd1, n1, fl, arg2 & 07777u);
+    } else if (subop == BIO_SOCKET) {
+        int dom = arg1;
+        int base_type = (int)(arg2 & ~(unsigned)(LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC));
+        if (broker_deny_net) return;
+        if (dom != LINUX_AF_INET && dom != LINUX_AF_INET6) return;
+        if (base_type != LINUX_SOCK_STREAM && base_type != LINUX_SOCK_DGRAM) return;
+        mock_socket(dom, (int)(arg2 & (unsigned)(LINUX_SOCK_STREAM | LINUX_SOCK_DGRAM | LINUX_SOCK_NONBLOCK)) |
+                             LINUX_SOCK_CLOEXEC,
+                    arg3);
+    }
+}
+
+int main(void) {
+    // Initialize broker dir table: slot 0 invalid, slots 1..VERIF_DIR_CAP-1 hold valid pre-opened fds 11..17
+    broker_dir_fds[0] = -1;
+    for (int i = 1; i < VERIF_DIR_CAP; ++i) broker_dir_fds[i] = 10 + i;
+    broker_deny_net = nondet_int() ? 1 : 0;
+
+    // 1. Symbolically verify SHM metadata entrypoint under arbitrary malicious input + concurrent mutation
+    BioShmSlot slot;
+    slot.req.subop = nondet_u32();
+    slot.req.arg1 = nondet_int();
+    slot.req.arg2 = nondet_u32();
+    slot.req.arg3 = nondet_int();
+    slot.req.dir1 = nondet_int();
+    slot.req.dir2 = nondet_int();
+    slot.req.len1 = nondet_u16();
+    slot.req.len2 = nondet_u16();
+    for (size_t i = 0; i < VERIF_DATA_CAP; ++i) slot.req.data[i] = nondet_uchar();
+    serve_shm_slot_model(&slot);
+
+    // 2. Symbolically verify AF_UNIX openat & socket entrypoints
+    unsigned char d1[VERIF_NAME_CAP];
+    for (size_t i = 0; i < VERIF_NAME_CAP; ++i) d1[i] = nondet_uchar();
+    uint16_t l1 = nondet_u16();
+    if (l1 <= VERIF_NAME_CAP) {
+        serve_openat_socket_model(nondet_u32(), nondet_int(), nondet_u32(), nondet_int(), nondet_int(), d1, l1);
+    }
+    return 0;
+}

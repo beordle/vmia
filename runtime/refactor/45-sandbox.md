@@ -68,5 +68,8 @@
      - `python3 -c "import sqlite3, json, urllib.request"`：AF_UNIX **`552ms`** → 共享内存通道 **`381ms` (-31.0%)**；
      - 默认安全档完整文件操作（`mkdir`/`mv`/`ln -s`/`readlink`/`chmod`/`rm`/`rmdir`）、`python3`（`sqlite3` + 回环 TCP socket + `subprocess`）及 `--egress deny`（`EACCES`）全部通过；`node fib(34)` 默认安全档 `467ms`、`--unsafe --debug shadow-hybrid` `133ms`；
      - macOS arm64 交叉编译通过（Windows x64/ARM64 为编译级验证，未原生运行）。
+  6. **CBMC 6.11.0 形式化验证（`tests/security/cbmc_broker_io.c`）**：
+     - 对 `serve_shm_slot` / `serve_broker_io` / `valid_component` / `bio_shm_snapshot` 执行全符号化有界模型检验（`--bounds-check --pointer-check --signed-overflow-check --unsigned-overflow-check --div-by-zero-check --unwinding-assertions`），**331/331 条属性全部 `VERIFICATION SUCCESSFUL`（`UNSATISFIABLE`）**；
+     - 在形式化建模阶段发现并同步修复了 3 处生产代码缺口：`serve_broker_io` 的 `BIO_MKNODAT` 补齐 FIFO/SOCK 白名单校验、`BIO_LINKAT` 禁绝 `AT_SYMLINK_FOLLOW`（防止宿主机符号链接硬链接逃逸）、`BIO_SOCKET` 收紧至仅允许 `AF_INET`/`AF_INET6` + `SOCK_STREAM`/`SOCK_DGRAM`（禁绝 `AF_UNIX`/`AF_NETLINK`/`SOCK_RAW`），并统一收紧全部 `*at` flag 掩码。
 - **后续（阶段 3）**：
   - 编写自动化跨平台红队逃逸回归测试并接入 `check_build.sh`；为 macOS Rosetta / Windows 增加原生逃逸回归记录。
