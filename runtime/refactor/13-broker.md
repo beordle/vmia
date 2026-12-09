@@ -48,7 +48,7 @@ Three rules follow, and every host meets them:
 | Channel | an inherited `AF_UNIX` `SOCK_SEQPACKET` socketpair end, shared by all members; each request carries its own reply socket (`SCM_RIGHTS`) | a named pipe that each member opens for itself; its name (128 random bits) comes to the worker in its options and to a fork child in the fork snapshot; the pipe's DACL grants the instance's AppContainer SID, label low integrity | an inherited `SOCK_DGRAM` socketpair end (`BROKER_FD`), with a reply socket per request (`ipc_call_fds`) |
 | Sender authentication | `SO_PASSCRED` on the broker's end: the kernel attaches each message's sender pid (`SCM_CREDENTIALS`), which the sender cannot forge; then the descendancy check | `GetNamedPipeClientProcessId` on the member's own pipe instance, then `IsProcessInJob` | the channel is the capability (Darwin attaches no credentials to datagrams); `getpeereid` on the supervisor's control socket |
 | Lifetime | each member holds the read end of a pipe only the broker writes to, with `O_ASYNC` and `F_SETSIG` `SIGKILL`: the host kills the member when the broker's end closes | the job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and only the broker holds its handle: the host kills every member when the broker goes | the lifetime socketpair (`WORKER_LIFETIME_FD`) |
-| Services now | none (new) | none (new) | the guest's host directories (`rootfs_serve`), process groups, sessions and terminals (`instance_jobs_serve`), Unix socket names (`local_namespace`) |
+| Services now | none (new) | none (new) | the guest's host directories (`rootfs_serve`), process groups, sessions and terminals (`instance_jobs_serve`) |
 
 So macOS needs no second concept: its supervisor is the broker, its rootfs channel is the
 broker channel, and Linux uses the same channel shape (an inherited socket end plus a reply
@@ -412,9 +412,9 @@ inherits, and broker death ends members. What it lacks:
   task port (`task_for_pid`), which an unentitled process does not get. So macOS's
   `import_handle` stays NULL. It could become an *export* model (the source's kernel sends the
   descriptor to the broker when it registers it, e.g. at `FUSE_DEV_IOC_BACKING_OPEN`, and the
-  broker hands copies to importers), but macOS has neither `KernelInstanceShared` nor FUSE
-  (12-fuse.md), and its `AF_UNIX` sockets are host sockets whose `SCM_RIGHTS` the host already
-  carries. Nothing needs it on macOS now; this is recorded as a gap.
+  broker hands copies to importers). macOS's `AF_UNIX` sockets are the instance's now, and their
+  `SCM_RIGHTS` go through the broker's holds as on Linux; passthrough's backing files are what
+  still need an export model there; this is recorded as a gap.
 - **Request authentication.** Darwin datagrams carry no credentials; the channel is the
   capability. Acceptable under rule 1.
 - **The shared wire.** Phase 2 moves `macos/ipc.c` to `host/posix/ipc.c` (shared with the Linux
@@ -562,7 +562,7 @@ one test in `instance_run`). iOS has only the in-process transport.
   default action of the signal that killed it), and that is the instance's end. The exit status is
   pid 1's, as it was. The control name is removed as the process exits normally, at `stop` and at
   `snapshot-exit`; a host process killed by a signal leaves its socket, which the next
-  `linux_control_listen` and `vmia ps` remove, as they did a crashed broker's.
+  `posix_control_listen` and `vmia ps` remove, as they did a crashed broker's.
 - **Signals from outside.** The broker ignored the terminal's signals and forwarded `SIGTERM` and
   `SIGHUP` to pid 1. In-process the host process takes them itself, and window mode already routes
   them (22-single-process.md, section 15.3): the terminal's to the guest foreground group, the rest

@@ -4,6 +4,7 @@
 #include "core/linux_errno.h"
 #include "core/event/park.h"
 #include "core/event/waiter.h"
+#include "core/host.h"
 #include "core/task/task.h"
 
 #include <stdatomic.h>
@@ -40,7 +41,7 @@ static int64_t sleep_time_ns(KernelTimespec time) {
     return time.sec * NS_PER_SECOND + time.nsec;
 }
 
-static int sleep_clock_now(uint32_t clock, KernelClockSample sample, int64_t *now) {
+static int sleep_clock_now(uint32_t clock, int64_t *now) {
     if (clock == KERNEL_CLOCK_MONOTONIC) {
         *now = kernel_clock_monotonic_ns();
     } else if (clock == KERNEL_CLOCK_REALTIME) {
@@ -48,11 +49,28 @@ static int sleep_clock_now(uint32_t clock, KernelClockSample sample, int64_t *no
     } else {
         // BOOTTIME follows the same host clock as the guest's clock_gettime, including suspend.
         int64_t time[2];
-        int error = sample(clock, 0, time);
+        int error = host_clock_sample(clock, 0, time);
         if (error) return error;
         *now = sleep_time_ns((KernelTimespec){time[0], time[1]}) + kernel_clock_offset_ns();
     }
     return 0;
+}
+
+// Sleeps until the guest's monotonic clock reads `deadline`, or a signal the thread takes: 0 at the
+// deadline (or a little before: the caller looks at its clock again), -EINTR for a signal. Through
+// the host's own timed sleep where it has one (HostThread.sleep_until: a timer as precise as the
+// host's), else on a blocker that kernel_signal_post interrupts.
+static int sleep_once(KernelTask *task, KernelThreadBlocker *blocker, int64_t deadline) {
+    const Host *host = task->process->host;
+    if (host && host->thread && host->thread->sleep_until) {
+        if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
+        int result = host->thread->sleep_until(task, deadline);
+        // The host's sleep ends for any interrupt; only a signal this thread takes ends the call.
+        if (result == -LINUX_EINTR && !kernel_signal_deliverable(task)) result = 0;
+        return result;
+    }
+    int result = kernel_blocker_wait_interruptible(blocker, deadline);
+    return result == -LINUX_ETIMEDOUT ? 0 : result;
 }
 
 // A sleep's `result`: with EINTR, the time left of it (target - now) goes to `remainder`.
@@ -65,8 +83,7 @@ static int64_t interrupted(const GuestMemory *memory, int result, int64_t target
     return result;
 }
 
-static int64_t sleep_guest(KernelTask *task, uint32_t clock, int absolute, uint64_t request, uint64_t remainder,
-                           KernelClockSample sample) {
+static int64_t sleep_guest(KernelTask *task, uint32_t clock, int absolute, uint64_t request, uint64_t remainder) {
     const GuestMemory *memory = task->process->memory;
     KernelTimespec time;
     if (guest_copy_in(memory, request, &time, sizeof(time))) return -LINUX_EFAULT;
@@ -77,7 +94,7 @@ static int64_t sleep_guest(KernelTask *task, uint32_t clock, int absolute, uint6
     else if (clock == KERNEL_CLOCK_REALTIME) clock = KERNEL_CLOCK_MONOTONIC;
 
     int64_t now;
-    int result = sleep_clock_now(clock, sample, &now);
+    int result = sleep_clock_now(clock, &now);
     if (result) return result;
     if (!absolute) target = now > INT64_MAX - target ? INT64_MAX : now + target;
     // Where the call may, it parks (core/event/park.h): a relative sleep ends when it first would
@@ -97,33 +114,38 @@ static int64_t sleep_guest(KernelTask *task, uint32_t clock, int absolute, uint6
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
     kernel_block_begin(task);
-    do {
+    for (;;) {
         int64_t deadline = clock == KERNEL_CLOCK_MONOTONIC ? target : kernel_clock_recheck_deadline_ns(target, now);
-        result = kernel_blocker_wait_interruptible(&blocker, deadline);
-        if (result != -LINUX_ETIMEDOUT && result != -LINUX_EINTR) break;
-        int error = sleep_clock_now(clock, sample, &now);
+        result = sleep_once(task, &blocker, deadline);
+        int error = sleep_clock_now(clock, &now);
+        // The time is up: the sleep is over, whatever ended the wait, as Linux's hrtimer sleep that
+        // a signal finds expired returns 0. Otherwise a signal leaves target - now, more than zero.
         if (error || now >= target) {
             result = error;
             break;
         }
-    } while (result == -LINUX_ETIMEDOUT);
+        if (result) break;
+    }
     kernel_block_end(task);
     kernel_blocker_destroy(&blocker);
     return interrupted(memory, result, target, now, remainder);
 }
 
 int64_t kernel_nanosleep_guest(KernelTask *task, uint64_t request, uint64_t remainder) {
-    return sleep_guest(task, KERNEL_CLOCK_MONOTONIC, 0, request, remainder, NULL);
+    return sleep_guest(task, KERNEL_CLOCK_MONOTONIC, 0, request, remainder);
 }
 
-int64_t kernel_clock_nanosleep_guest(KernelTask *task, const uint64_t args[4], KernelClockSample sample) {
+int64_t kernel_clock_nanosleep_guest(KernelTask *task, const uint64_t args[4]) {
     uint32_t clock = (uint32_t)args[0];
     switch (clock) {
     case KERNEL_CLOCK_MONOTONIC:
     case KERNEL_CLOCK_REALTIME:
     case KERNEL_CLOCK_BOOTTIME:
-        return sleep_guest(task, clock, (args[1] & LINUX_TIMER_ABSTIME) != 0, args[2], args[3], sample);
+        return sleep_guest(task, clock, (args[1] & LINUX_TIMER_ABSTIME) != 0, args[2], args[3]);
+    // The clocks Linux cannot sleep on (no nsleep); and the process's CPU clock, which it can and
+    // the kernel does not yet (90-known-defects.md).
     case KERNEL_CLOCK_PROCESS_CPUTIME_ID:
+    case KERNEL_CLOCK_THREAD_CPUTIME_ID:
     case KERNEL_CLOCK_MONOTONIC_RAW:
     case KERNEL_CLOCK_MONOTONIC_COARSE:
     case KERNEL_CLOCK_REALTIME_COARSE:
@@ -298,4 +320,34 @@ int kernel_cpu_clock(KernelTask *task, uint32_t clock, int resolution, int64_t v
     value[0] = (int64_t)(ns / NS_PER_SECOND);
     value[1] = (int64_t)(ns % NS_PER_SECOND);
     return 0;
+}
+
+int64_t kernel_clock_call(KernelTask *task, KernelClockCall call, const uint64_t args[6]) {
+    const GuestMemory *memory = task->process->memory;
+    int timespec = call == KERNEL_CLOCK_GETTIME || call == KERNEL_CLOCK_GETRES;
+    uint32_t clock = timespec ? (uint32_t)args[0] : KERNEL_CLOCK_REALTIME; // time, gettimeofday
+    int resolution = call == KERNEL_CLOCK_GETRES;
+    int64_t value[2];
+    int error = timespec ? kernel_cpu_clock(task, clock, resolution, value) : -LINUX_ENOSYS;
+    if (error == -LINUX_ENOSYS) {
+        // The calling thread's CPU clock (pthread_getcpuclockid of itself) is the host's of it.
+        if ((int32_t)clock < 0 && (clock & 4) && !~((int32_t)clock >> 3)) clock = KERNEL_CLOCK_THREAD_CPUTIME_ID;
+        error = host_clock_sample(clock, resolution, value);
+        if (!error && !resolution && kernel_clock_is_monotonic(clock) && kernel_clock_offset_ns()) {
+            // The host's own clock; the guest's runs ahead of it by the offset.
+            int64_t ns = value[0] * NS_PER_SECOND + value[1] + kernel_clock_offset_ns();
+            value[0] = ns / NS_PER_SECOND;
+            value[1] = ns % NS_PER_SECOND;
+        }
+    }
+    if (error) return error;
+    uint64_t output = timespec ? args[1] : args[0];
+    size_t bytes = call == KERNEL_TIME ? sizeof(value[0]) : sizeof(value);
+    if (call == KERNEL_GETTIMEOFDAY) value[1] /= 1000;
+    uint64_t zone = call == KERNEL_GETTIMEOFDAY ? args[1] : 0;
+    const int32_t utc[2] = {0, 0};
+    // clock_getres(clock, NULL) only checks the clock; clock_gettime needs somewhere to write.
+    if ((output || call == KERNEL_CLOCK_GETTIME) && guest_copy_out(memory, output, value, bytes)) return -LINUX_EFAULT;
+    if (zone && guest_copy_out(memory, zone, utc, sizeof(utc))) return -LINUX_EFAULT;
+    return call == KERNEL_TIME ? value[0] : 0;
 }

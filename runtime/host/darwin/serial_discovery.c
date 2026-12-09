@@ -72,8 +72,8 @@ static int discover(const char *required, uint64_t *id) {
     return error;
 }
 
-static int still_present(const DarwinSerialPort *port) {
-    CFMutableDictionaryRef match = IORegistryEntryIDMatching(port->registry_id);
+static int still_present(const HostSerialPort *port) {
+    CFMutableDictionaryRef match = IORegistryEntryIDMatching(port->host_id);
     if (!match) return 0;
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, match);
     if (!service) return 0;
@@ -89,7 +89,7 @@ static int discover(const char *required, uint64_t *id) {
     (void)id;
     return ENOTSUP;
 }
-static int still_present(const DarwinSerialPort *port) { (void)port; return 0; }
+static int still_present(const HostSerialPort *port) { (void)port; return 0; }
 #endif
 
 int darwin_serial_list(void) { return discover(NULL, NULL); }
@@ -99,26 +99,14 @@ static int pseudo_terminal(const char *leaf) {
     return leaf[4 + strspn(leaf + 4, "0123456789")] == '\0';
 }
 
-int darwin_serial_authorize(DarwinSerialConfig *config, const char *host_path, const char *guest_path) {
-    if (strncmp(guest_path, "/dev/", 5) || strncmp(host_path, "/dev/", 5) ||
-        strchr(host_path + 5, '/') || !host_path[5]) return EINVAL;
-    unsigned port = kernel_serial_port(guest_path + 5);
-    if (!port) return EINVAL;
-    if (kernel_serial_has(config->ports, port)) return EEXIST;
-    DarwinSerialPort entry = {0};
-    if (strlen(host_path) >= sizeof(entry.path)) return ENAMETOOLONG;
+int darwin_serial_authorize(HostSerialConfig *config, const char *host_path, const char *guest_path) {
+    if (strncmp(host_path, "/dev/", 5) || strchr(host_path + 5, '/') || !host_path[5]) return EINVAL;
+    uint64_t registry_id = 0;
     if (!pseudo_terminal(host_path + 5)) {
-        int error = discover(host_path, &entry.registry_id);
+        int error = discover(host_path, &registry_id);
         if (error) return error;
     }
-    if (lstat(host_path, &entry.identity)) return errno;
-    if (!S_ISCHR(entry.identity.st_mode)) return ENOTTY;
-    for (unsigned i = 0; i < KERNEL_SERIAL_PORTS; ++i)
-        if (kernel_serial_has(config->ports, i + 1) && entry.identity.st_rdev == config->entries[i].identity.st_rdev)
-            return EEXIST;
-    strcpy(entry.path, host_path);
-    config->entries[port - 1] = entry;
-    config->ports |= UINT64_C(1) << (port - 1);
-    config->present = still_present;
-    return 0;
+    int error = host_serial_authorize(config, host_path, guest_path, registry_id);
+    if (!error) config->present = still_present;
+    return error;
 }

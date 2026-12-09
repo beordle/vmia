@@ -5,7 +5,6 @@
 #include "core/net/socket_options.h"
 #include "core/task/clock.h"
 
-enum GuestLocalOperation { GUEST_LOCAL_BIND, GUEST_LOCAL_CONNECT, GUEST_LOCAL_NAME };
 enum { GUEST_UNIX_PATH = 108, GUEST_SOCKET_IOV_MAX = 1024 };
 enum {
     LINUX_SO_LINGER = 13,
@@ -37,13 +36,6 @@ typedef struct GuestSockets {
     // receive drops them around the host's call, a blocking one or not.
     void (*unlock)(void);
     void (*lock)(void);
-    // Carry operations on a resolved guest pathname, an abstract name, or a returned host name:
-    // 0 or a positive Linux errno. NULL where the host has no Unix sockets of its own
-    // (AF_UNIX is core's then, core/net/unix_socket.c).
-    int (*local_path)(enum GuestLocalOperation op, int socket, const char *path, char *name,
-                      const struct KernelPath *resolved);
-    // Carry a native connection for a socket inode on a core-owned filesystem: 0 or a Linux errno.
-    int (*local_inode)(enum GuestLocalOperation op, int socket, const char *path, uint64_t device, uint64_t inode);
 } GuestSockets;
 
 // A NULL path denotes an endpoint with no filesystem name.
@@ -77,10 +69,8 @@ int guest_socket_local_endpoint(const GuestFdResource *resource, uint32_t *ref);
 // Whether a kernel file (GUEST_FILE_KERNEL) is a socket: a netlink socket, an end of a socketpair
 // that core keeps, a socket a snapshot restored closed. Its stat says S_IFSOCK.
 int guest_socket_kernel(GuestFdResource resource);
-int guest_socket_is_local(GuestFdResource resource);
 uintptr_t guest_socket_handle(GuestFdResource resource);
 int64_t guest_socket_export_native(GuestFdResource resource);
-int guest_socket_passcred(GuestFdResource resource);
 int guest_socket_import(const GuestSockets *sockets, uintptr_t handle, unsigned flags);
 int guest_socket_wrap_native(const GuestSockets *sockets, uintptr_t handle, unsigned flags, GuestFdResource *out);
 struct Instance;
@@ -101,9 +91,6 @@ int guest_socket_fcntl(GuestFdResource resource, unsigned command, uint64_t valu
 // sends through a proxy (core/net/egress.h) moves its handshake along here, and is not ready
 // until the proxy has answered.
 uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events);
-// Interpret the host's poll result (GUEST_EVENT_*, as KernelHostNet.poll reports it) of an AF_UNIX
-// socket sampled with other host descriptors.
-uint32_t guest_socket_poll_local_result(GuestFdResource resource, uint32_t events, uint32_t returned);
 // The host events (GUEST_EVENT_*) a wait for `requested` sleeps on with the socket's host handle:
 // `requested`, or while a proxy handshake goes on, what the handshake waits for.
 // With a recheck flag, guest-only thresholds can defer native read interest to a timed resample.
@@ -115,6 +102,13 @@ int64_t guest_socket_writev(const GuestSockets *sockets, GuestFdResource resourc
                             const GuestIOVec *vectors, size_t count);
 int64_t guest_socket_readv(const GuestSockets *sockets, GuestFdResource resource,
                            const GuestIOVec *vectors, size_t count);
-int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, const uint64_t args[6]);
+// The socket calls, by what guest_socket_operation does; Linux's arguments.
+typedef enum {
+    KSOCK_SOCKET, KSOCK_BIND, KSOCK_LISTEN, KSOCK_CONNECT, KSOCK_ACCEPT4, KSOCK_GETSOCKNAME,
+    KSOCK_GETPEERNAME, KSOCK_SENDTO, KSOCK_RECVFROM, KSOCK_SHUTDOWN, KSOCK_SETSOCKOPT, KSOCK_GETSOCKOPT,
+    KSOCK_SOCKETPAIR, KSOCK_SENDMSG, KSOCK_RECVMSG, KSOCK_RECVMMSG, KSOCK_SENDMMSG,
+} KernelSocketCall;
+
+int64_t guest_socket_operation(const GuestSockets *sockets, KernelSocketCall op, const uint64_t args[6]);
 
 #endif

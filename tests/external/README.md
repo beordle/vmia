@@ -407,7 +407,7 @@ Common rules for every bridge:
 beside it:
 
 - **`tests/elf-runtime/backends.py`** (new, extracted from `suite.py`): how to launch a guest ELF on
-  each backend: the native process, the macOS launcher, `elfrun.exe` on Windows, CrossOver, and two
+  each backend: the native process, `vmia` on macOS and Windows, CrossOver, and two
   backends `suite.py` lacks today: `linux-worker` (the Linux `vmia run --cpu`, as
   `tests/linux/run.sh` uses it) and `windows-wine` (the engine-test build of
   `tools/build_windows.sh` under wine, with `--engine`, as `runtime/tools/wine_smoke.sh` uses it). Both the

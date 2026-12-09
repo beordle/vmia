@@ -245,8 +245,14 @@ static int64_t file_read(void *object, void *buffer, size_t length, unsigned ope
 
 static int64_t file_lseek(void *object, int64_t offset, int whence) {
     ImageFile *file = object;
-    if (whence < 0 || whence > 2) return -LINUX_EINVAL;
+    if (whence < 0 || whence > KERNEL_SEEK_HOLE) return -LINUX_EINVAL;
     kernel_mutex_lock(&file->lock);
+    if (whence >= KERNEL_SEEK_DATA) {
+        int64_t found = kernel_seek_data_hole((int64_t)record_at(file->fs, file->entry.index).length, offset, whence);
+        if (found >= 0) file->position = found;
+        kernel_mutex_unlock(&file->lock);
+        return found;
+    }
     int64_t base = whence == 0 ? 0 : whence == 1 ? file->position
                                                  : (int64_t)record_at(file->fs, file->entry.index).length;
     int64_t next;
@@ -291,6 +297,18 @@ static int file_backing(void *object, int64_t *host_file, uint64_t *offset, uint
     return 0;
 }
 
+// The file's bytes in the image, where the image is in memory (KernelImageSource.bytes): the loader
+// of execve reads them there rather than a copy. Nothing to end: the bytes stay while the file is
+// open (imagefs.h).
+static const unsigned char *file_view(void *object, size_t size) {
+    const ImageFile *file = object;
+    if (!file->fs->source.bytes) return NULL;
+    Record record = record_at(file->fs, file->entry.index);
+    return size <= record.length ? file->fs->source.bytes + record.offset : NULL;
+}
+
+static void file_unview(const unsigned char *view, size_t size) { (void)view, (void)size; }
+
 static void file_close(void *object) {
     ImageFile *file = object;
     kernel_mutex_destroy(&file->lock);
@@ -308,6 +326,8 @@ static const KernelFileOps file_ops = {
     .time_granularity = file_time_granularity,
     .statfs = file_statfs,
     .backing = file_backing,
+    .view = file_view,
+    .unview = file_unview,
     .close = file_close,
     // The image's bytes never change, the position is under the file's lock, and the flags
     // change only under the tables alone (F_SETFL).
@@ -424,6 +444,39 @@ int kernel_imagefs_contents(const GuestFdResource *resource, const void **bytes,
     Record record = record_at(file->fs, file->entry.index);
     *bytes = file->fs->source.bytes + record.offset;
     *size = (size_t)record.length;
+    return 0;
+}
+
+int kernel_imagefs_is_file(const GuestFdResource *resource) {
+    if (!resource || resource->ops != &file_ops) return 0;
+    const ImageFile *file = resource->metadata;
+    return is_type(file->entry.mode, MODE_REGULAR) ? 1 : 0;
+}
+
+int kernel_imagefs_read_slice(const GuestFdResource *resource, uint64_t offset, size_t length,
+                              unsigned char **out_buf, size_t *out_len) {
+    if (!kernel_imagefs_is_file(resource) || !out_buf || !out_len) return -LINUX_EINVAL;
+    *out_buf = NULL;
+    *out_len = 0;
+    const ImageFile *file = resource->metadata;
+    Record record = record_at(file->fs, file->entry.index);
+    if (offset >= record.length || !length) return 0;
+    uint64_t avail = record.length - offset;
+    size_t want = (uint64_t)length < avail ? length : (size_t)avail;
+    unsigned char *buf = malloc(want);
+    if (!buf) return -LINUX_ENOMEM;
+    size_t done = 0;
+    while (done < want) {
+        int64_t got = file_ops.pread(resource->metadata, buf + done, want - done, (int64_t)(offset + done));
+        if (got < 0) {
+            free(buf);
+            return (int)got;
+        }
+        if (got == 0) break;
+        done += (size_t)got;
+    }
+    *out_buf = buf;
+    *out_len = done;
     return 0;
 }
 
@@ -544,4 +597,182 @@ void kernel_imagefs_destroy(KernelImageFs *fs) {
     kernel_indexfs_destroy(&fs->index);
     free(fs->copy);
     fs->copy = NULL;
+}
+
+// ---- Block-cached KernelImageSource (43-lazy-snapshot-cos.md) -----------------------------------
+
+static KernelImageBlockEntry *block_cache_find(KernelImageBlockCache *cache, uint64_t block_index) {
+    size_t lo = 0, hi = cache->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cache->entries[mid].block_index < block_index) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < cache->count && cache->entries[lo].block_index == block_index) return &cache->entries[lo];
+    return NULL;
+}
+
+static void block_cache_evict_lru(KernelImageBlockCache *cache, size_t incoming) {
+    if (!cache->max_bytes) return;
+    while (cache->count > 0 && cache->cached_bytes + incoming > cache->max_bytes) {
+        size_t victim = 0;
+        uint64_t oldest = cache->entries[0].stamp;
+        for (size_t i = 1; i < cache->count; ++i) {
+            if (cache->entries[i].stamp < oldest) {
+                oldest = cache->entries[i].stamp;
+                victim = i;
+            }
+        }
+        cache->cached_bytes -= cache->entries[victim].valid_bytes;
+        free(cache->entries[victim].data);
+        if (victim + 1 < cache->count) {
+            memmove(&cache->entries[victim], &cache->entries[victim + 1],
+                    (cache->count - victim - 1) * sizeof(KernelImageBlockEntry));
+        }
+        cache->count--;
+        cache->evictions++;
+    }
+}
+
+static int block_cache_insert(KernelImageBlockCache *cache, uint64_t block_index, unsigned char *data, size_t valid) {
+    block_cache_evict_lru(cache, valid);
+    size_t lo = 0, hi = cache->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cache->entries[mid].block_index < block_index) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < cache->count && cache->entries[lo].block_index == block_index) {
+        cache->entries[lo].stamp = ++cache->clock;
+        free(data);
+        return 0;
+    }
+    if (cache->count == cache->capacity) {
+        size_t cap = cache->capacity ? cache->capacity * 2 : 32;
+        KernelImageBlockEntry *grown = realloc(cache->entries, cap * sizeof(*grown));
+        if (!grown) {
+            free(data);
+            return -LINUX_ENOMEM;
+        }
+        cache->entries = grown;
+        cache->capacity = cap;
+    }
+    if (lo < cache->count) {
+        memmove(&cache->entries[lo + 1], &cache->entries[lo],
+                (cache->count - lo) * sizeof(KernelImageBlockEntry));
+    }
+    cache->entries[lo] = (KernelImageBlockEntry){
+        .block_index = block_index,
+        .data = data,
+        .valid_bytes = valid,
+        .stamp = ++cache->clock,
+    };
+    cache->count++;
+    cache->cached_bytes += valid;
+    return 0;
+}
+
+static int block_cache_read(void *context, uint64_t offset, void *out, size_t length) {
+    KernelImageBlockCache *cache = context;
+    if (!cache || !cache->read_range) return -LINUX_EIO;
+    if (offset > cache->size || length > cache->size - offset) return -LINUX_EINVAL;
+    unsigned char *dst = out;
+    size_t done = 0;
+    const size_t max_coalesce = 4u * 1024u * 1024u; // coalesce up to 4 MiB into 1 HTTP Range RTT
+    while (done < length) {
+        uint64_t pos = offset + done;
+        uint64_t blk = pos / cache->block_size;
+        size_t blk_off = (size_t)(pos % cache->block_size);
+        size_t want = cache->block_size - blk_off;
+        if (want > length - done) want = length - done;
+
+        kernel_mutex_lock(&cache->lock);
+        KernelImageBlockEntry *e = block_cache_find(cache, blk);
+        if (e) {
+            e->stamp = ++cache->clock;
+            memcpy(dst + done, e->data + blk_off, want);
+            kernel_mutex_unlock(&cache->lock);
+            done += want;
+            continue;
+        }
+        // Coalesce all contiguous missing blocks needed by [pos, offset + length) into ONE Range request.
+        uint64_t end_blk = (offset + length - 1) / cache->block_size;
+        uint64_t run_end = blk;
+        while (run_end < end_blk && (run_end - blk + 1) * cache->block_size < max_coalesce) {
+            if (block_cache_find(cache, run_end + 1)) break;
+            ++run_end;
+        }
+        kernel_mutex_unlock(&cache->lock);
+
+        uint64_t fetch_start = blk * cache->block_size;
+        uint64_t fetch_end = (run_end + 1) * cache->block_size;
+        if (fetch_end > cache->size) fetch_end = cache->size;
+        size_t fetch_len = (size_t)(fetch_end - fetch_start);
+        unsigned char *big = malloc(fetch_len);
+        if (!big) return -LINUX_ENOMEM;
+        int err = cache->read_range(cache->context, fetch_start, fetch_len, big);
+        if (err < 0) {
+            free(big);
+            return err;
+        }
+        // Copy requested slice and populate each 64 KiB block into the cache.
+        size_t run_want = (size_t)(fetch_end - pos);
+        if (run_want > length - done) run_want = length - done;
+        memcpy(dst + done, big + blk_off, run_want);
+        for (uint64_t b = blk; b <= run_end; ++b) {
+            size_t boff = (size_t)((b - blk) * cache->block_size);
+            size_t blen = cache->block_size;
+            if (boff + blen > fetch_len) blen = fetch_len - boff;
+            unsigned char *piece = malloc(blen);
+            if (!piece) {
+                free(big);
+                return -LINUX_ENOMEM;
+            }
+            memcpy(piece, big + boff, blen);
+            kernel_mutex_lock(&cache->lock);
+            err = block_cache_insert(cache, b, piece, blen);
+            kernel_mutex_unlock(&cache->lock);
+            if (err < 0) {
+                free(big);
+                return err;
+            }
+        }
+        free(big);
+        done += run_want;
+    }
+    return 0;
+}
+
+void kernel_image_block_cache_init(KernelImageBlockCache *cache, uint64_t total_size, size_t block_size,
+                                   int (*read_range)(void *context, uint64_t offset, size_t length, void *out),
+                                   void *context, KernelImageSource *out_source) {
+    memset(cache, 0, sizeof(*cache));
+    cache->read_range = read_range;
+    cache->context = context;
+    cache->size = total_size;
+    cache->block_size = block_size ? block_size : 65536u;
+    cache->max_bytes = KERNEL_IMAGE_CACHE_DEFAULT_MAX_BYTES;
+    kernel_mutex_init(&cache->lock);
+    *out_source = (KernelImageSource){
+        .read = block_cache_read,
+        .context = cache,
+        .bytes = NULL,
+        .size = total_size,
+    };
+}
+
+void kernel_image_block_cache_set_limit(KernelImageBlockCache *cache, size_t max_bytes) {
+    if (!cache) return;
+    kernel_mutex_lock(&cache->lock);
+    cache->max_bytes = max_bytes;
+    block_cache_evict_lru(cache, 0);
+    kernel_mutex_unlock(&cache->lock);
+}
+
+void kernel_image_block_cache_destroy(KernelImageBlockCache *cache) {
+    if (!cache) return;
+    for (size_t i = 0; i < cache->count; ++i) free(cache->entries[i].data);
+    free(cache->entries);
+    kernel_mutex_destroy(&cache->lock);
+    memset(cache, 0, sizeof(*cache));
 }

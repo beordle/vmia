@@ -7,20 +7,19 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 ir ir-x86_64 softfloat3 shadow-common shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main archive fetch fetch-linux
-target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 windows-common windows-x64 cli cli-main archive fetch
-target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 cli cli-main archive fetch
-target darwin-worker: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 macos-worker
-target darwin-launcher: core abi host-darwin darwin-codesign macos-instance-control macos-launcher
-target darwin-cli: macos-instance-control macos-cli
-# Fetching on Darwin: no Darwin program links it until macOS's vmia is the shared command
-# (refactor/31-cli.md, section 6); check B compiles it.
-target darwin-fetch: fetch fetch-darwin
-target darwin-x86_64-worker: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 abi-darwin darwin-guest macos-x86_64-worker
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 ir ir-x86_64 softfloat3 shadow-common shadow-debug shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
+target linux-aarch64-worker: core abi host-linux host-linux-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot linux-aarch64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
+target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
+target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
+# macOS's vmia (host/darwin/launch.c): the command, and the worker of its instances, whose copy in
+# ELFRuntimeWorker.app is signed into the App Sandbox (build.sh). The x86-64 one, which Rosetta runs,
+# is its own worker (build_rosetta_macos.sh).
+target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
+target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 abi-darwin darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
 # aarch64-ios.
-target ios-aarch64-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 ios-worker
+target ios-aarch64-worker: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 ios-worker gpu-gles-native gpu-ios display-kernel display-headless display-darwin fetch fetch-darwin
 # Optional: 32-bit (WoW64) code of that worker run on Unicorn, linked in only with VMIA_X86_COMPAT_UNICORN
 # (build_rosetta_macos.sh).
 target darwin-x86_64-compat: macos-x86_64-compat
@@ -30,7 +29,8 @@ target darwin-x86_64-compat: macos-x86_64-compat
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
-target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed
+target wasm32-x86_64-worker: core abi host-nommu host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
+target esp32-x86_64-worker: core abi host-nommu host-esp32 abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode esp32-x86_64
 # tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
@@ -43,7 +43,7 @@ target arch-aarch64-guest-tests: arch-aarch64 arch-aarch64-threaded abi shadow-c
 target leak-check-probe: host-linux-leak-check
 # tools/aot_build.sh: translations made ahead of time, by every translator (refactor/39-aot.md).
 target aot-build: arch-aarch64 abi shadow-common shadow-aarch64-aot ir ir-x86_64 softfloat3 x86_64-decode aot-x86_64-wasm aot-build-tool
-target arch-aarch64-engine-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot engine-test-support
+target arch-aarch64-engine-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot engine-test-support
 # tests/cli: the command line's syntax with the parts of core/ it fills in, and no host.
 target cli-tests: cli cli-test-support
 
@@ -51,6 +51,8 @@ target cli-tests: cli cli-test-support
 core/task/elf.c
 core/mm/guest_memory.c
 core/mm/guest_window.c
+core/mm/guest_paged.c
+core/mm/guest_paged_apart.c
 core/mm/pager.c
 core/task/exec_hooks.c
 core/syscall.c
@@ -60,6 +62,8 @@ core/sys_misc.c
 core/task/clock.c
 core/task/timer.c
 core/snapshot/snapshot.c
+core/snapshot/lazy.c
+core/snapshot/postcopy.c
 core/snapshot/session_format.c
 core/snapshot/snapshot_process_table.c
 core/sched/sched.c
@@ -88,6 +92,7 @@ core/task/signalfd.c
 core/task/vfork.c
 core/task/process_set.c
 core/task/inprocess.c
+core/task/guest_thread.c
 core/task/exec_record.c
 core/task/program.c
 core/fs/filemount.c
@@ -95,9 +100,11 @@ core/fs/namecodec.c
 core/util/sha256.c
 core/util/debug_options.c
 core/instance/run_spec.c
+core/instance/worker_start.c
 core/instance/window_setting.c
 core/instance/control.c
 core/fs/builtin.c
+core/fs/mount_plan.c
 core/fs/kernfs.c
 core/fs/listing.c
 core/fs/procfs.c
@@ -105,10 +112,13 @@ core/fs/proc_mem.c
 core/fs/proc_userns.c
 core/fs/devfs.c
 core/fs/camera.c
+core/audio/dsp.c
+core/gpu/virtgpu.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
 core/fs/hostfs.c
 core/fs/imagefs.c
+core/fs/root.c
 core/fs/indexfs.c
 core/fs/fuse/conn.c
 core/fs/fuse/dev.c
@@ -143,6 +153,7 @@ core/task/remote.c
 core/task/observe.c
 core/task/seccomp.c
 core/task/sys_exec.c
+core/task/execve.c
 core/task/sys_signal.c
 core/fd/fasync.c
 core/instance/lease.c
@@ -167,6 +178,7 @@ core/net/dialer.c
 core/net/dns_wire.c
 core/net/dns_map.c
 core/net/dns.c
+core/net/dns_cache.c
 core/instance/instance_local.c
 core/instance/broker.c
 core/instance/broker_role.c
@@ -194,7 +206,10 @@ include host/wasm
 [engine-test-support]
 include host/posix
 core/util/sha256.c
+host/posix/gdb_rsp_host.c
 core/mm/guest_memory.c
+core/mm/guest_paged.c
+core/mm/guest_paged_apart.c
 core/mm/guest_window.c
 core/util/debug_options.c
 
@@ -222,6 +237,8 @@ host/posix/host_net.c
 host/posix/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
+host/posix/snapshot_lazy.c
+host/posix/postcopy_tcp.c
 
 [host-linux]
 include host/posix
@@ -233,7 +250,13 @@ host/posix/host_net.c
 host/posix/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
+host/posix/snapshot_lazy.c
+host/posix/postcopy_tcp.c
 host/posix/host_file.c
+host/posix/snapshot_lazy.c
+host/posix/postcopy_tcp.c
+host/linux/snapshot_lazy.c
+host/posix/serial.c
 host/posix/host_events.c
 host/posix/usage.c
 host/posix/dir_fs.c
@@ -241,16 +264,33 @@ host/linux/unnamed.c
 host/posix/ipc.c
 host/posix/dialer_host.c
 
+[host-nommu]
+include host/nommu
+host/nommu/host_sync.c
+host/nommu/wake.c
+host/nommu/events.c
+host/nommu/guest_stdio.c
+host/nommu/snapshot_lazy.c
+host/nommu/host_memory.c
+host/nommu/host_system.c
+
 [host-wasm]
 include host/wasm
-host/wasm/host_sync.c
 host/wasm/memory.c
 host/wasm/host_net.c
-host/wasm/wake.c
-host/wasm/events.c
-host/wasm/guest_stdio.c
-host/wasm/host_memory.c
-host/wasm/host_system.c
+host/wasm/audio.c
+
+[host-esp32]
+include host/esp32
+host/esp32/memory.c
+host/esp32/host_net.c
+host/esp32/http_source.c
+
+[esp32-x86_64]
+worker/esp32_x86_64.c
+
+[embed-esp32]
+embed/esp32/main/main.c
 
 [host-win32]
 include host/win32
@@ -264,7 +304,7 @@ host/win32/gdb_rsp_host.c
 # and signals.
 [host-linux-services]
 host/linux/broker.c
-host/linux/control.c
+host/posix/control.c
 host/linux/host_process.c
 host/linux/syscall_filter.c
 host/linux/zygote.c
@@ -272,6 +312,8 @@ host/linux/zygote.c
 [host-win32-services]
 host/win32/nt.c
 host/win32/host_file.c
+host/win32/snapshot_lazy.c
+host/win32/postcopy_tcp.c
 host/win32/file_locks.c
 host/win32/dir_fs.c
 host/win32/unnamed.c
@@ -334,6 +376,7 @@ host/darwin/guest_services.c
 
 [macos-x86_64-worker]
 worker/darwin_x86_64.c
+host/darwin/worker_start.c
 host/darwin/program_x86_64.c
 host/darwin/memory_x86_64.c
 host/darwin/shadow_x86_64.c
@@ -341,6 +384,7 @@ host/darwin/shadow_x86_64.c
 # The IR, its checker, optimizer and interpreter (refactor/37-ir.md): no host, no guest.
 [ir]
 arch/ir/ir.c
+arch/ir/ir_cache.c
 arch/ir/ir_check.c
 arch/ir/ir_interp.c
 arch/ir/ir_print.c
@@ -357,9 +401,9 @@ arch/x86_64/sse.c
 arch/x86_64/x87.c
 arch/x86_64/x87_math.c
 
-# Berkeley SoftFloat 3e, the part the x87 uses (refactor/37-ir.md, "x87"): the 80-bit extended
-# format, binary128 for the transcendental functions, and their conversions. Every target of the
-# x86-64 IR front end has it.
+# Berkeley SoftFloat 3e, the part the x87 and SSE use (refactor/37-ir.md, "x87", "SSE"): the 80-bit
+# extended format, binary128 for the transcendental functions, binary32 and binary64 for SSE, and
+# their conversions. Every target of the x86-64 IR front end has it.
 [softfloat3]
 third_party/softfloat3/extF80_add.c
 third_party/softfloat3/extF80_div.c
@@ -385,14 +429,40 @@ third_party/softfloat3/f128_sqrt.c
 third_party/softfloat3/f128_sub.c
 third_party/softfloat3/f128_to_extF80.c
 third_party/softfloat3/f128_to_i64.c
+third_party/softfloat3/f32_add.c
+third_party/softfloat3/f32_div.c
+third_party/softfloat3/f32_mul.c
+third_party/softfloat3/f32_roundToInt.c
+third_party/softfloat3/f32_sqrt.c
+third_party/softfloat3/f32_sub.c
 third_party/softfloat3/f32_to_extF80.c
+third_party/softfloat3/f32_to_f64.c
+third_party/softfloat3/f32_to_i32.c
+third_party/softfloat3/f32_to_i32_r_minMag.c
+third_party/softfloat3/f32_to_i64.c
+third_party/softfloat3/f32_to_i64_r_minMag.c
+third_party/softfloat3/f64_add.c
+third_party/softfloat3/f64_div.c
+third_party/softfloat3/f64_mul.c
+third_party/softfloat3/f64_roundToInt.c
+third_party/softfloat3/f64_sqrt.c
+third_party/softfloat3/f64_sub.c
 third_party/softfloat3/f64_to_extF80.c
+third_party/softfloat3/f64_to_f32.c
+third_party/softfloat3/f64_to_i32.c
+third_party/softfloat3/f64_to_i32_r_minMag.c
+third_party/softfloat3/f64_to_i64.c
+third_party/softfloat3/f64_to_i64_r_minMag.c
 third_party/softfloat3/i32_to_f128.c
 third_party/softfloat3/i64_to_extF80.c
+third_party/softfloat3/i64_to_f32.c
+third_party/softfloat3/i64_to_f64.c
 third_party/softfloat3/s_add128.c
 third_party/softfloat3/s_add256M.c
 third_party/softfloat3/s_addMagsExtF80.c
 third_party/softfloat3/s_addMagsF128.c
+third_party/softfloat3/s_addMagsF32.c
+third_party/softfloat3/s_addMagsF64.c
 third_party/softfloat3/s_approxRecip32_1.c
 third_party/softfloat3/s_approxRecipSqrt32_1.c
 third_party/softfloat3/s_approxRecipSqrt_1Ks.c
@@ -418,12 +488,16 @@ third_party/softfloat3/s_mul64To128.c
 third_party/softfloat3/s_mulAddF128.c
 third_party/softfloat3/s_normRoundPackToExtF80.c
 third_party/softfloat3/s_normRoundPackToF128.c
+third_party/softfloat3/s_normRoundPackToF32.c
+third_party/softfloat3/s_normRoundPackToF64.c
 third_party/softfloat3/s_normSubnormalExtF80Sig.c
 third_party/softfloat3/s_normSubnormalF128Sig.c
 third_party/softfloat3/s_normSubnormalF32Sig.c
 third_party/softfloat3/s_normSubnormalF64Sig.c
 third_party/softfloat3/s_propagateNaNExtF80UI.c
 third_party/softfloat3/s_propagateNaNF128UI.c
+third_party/softfloat3/s_propagateNaNF32UI.c
+third_party/softfloat3/s_propagateNaNF64UI.c
 third_party/softfloat3/s_roundPackToExtF80.c
 third_party/softfloat3/s_roundPackToF128.c
 third_party/softfloat3/s_roundPackToF32.c
@@ -445,6 +519,8 @@ third_party/softfloat3/s_sub128.c
 third_party/softfloat3/s_sub256M.c
 third_party/softfloat3/s_subMagsExtF80.c
 third_party/softfloat3/s_subMagsF128.c
+third_party/softfloat3/s_subMagsF32.c
+third_party/softfloat3/s_subMagsF64.c
 third_party/softfloat3/softfloat_raiseFlags.c
 third_party/softfloat3/softfloat_state.c
 
@@ -466,22 +542,22 @@ host/darwin/host_abilities.c
 host/darwin/window_memory.c
 host/darwin/guest_advice.c
 host/darwin/darwin_guest.c
+host/darwin/snapshot_gate.c
 host/darwin/instance_shared.c
 host/darwin/darwin_file.c
 host/darwin/proxy_fs.c
 host/posix/host_events.c
-host/darwin/unix_message.c
 host/darwin/guest_futex.c
 host/darwin/shared_cache.c
 host/darwin/rootfs.c
 host/darwin/rootfs_ipc.c
-host/darwin/local_namespace.c
 host/posix/ipc.c
 host/posix/dialer_host.c
 host/darwin/instance_jobs.c
 host/darwin/instance_service.c
 host/darwin/tty_mode.c
-host/darwin/serial_broker.c
+host/darwin/serial_control.c
+host/posix/serial.c
 host/posix/host_file.c
 host/posix/usage.c
 host/posix/dir_fs.c
@@ -503,13 +579,13 @@ host/darwin/shadow_share.c
 # The macOS AArch64 worker: a process its instance's supervisor spawns.
 [macos-worker]
 worker/darwin_aarch64.c
+host/darwin/hv_aarch64.c
+host/darwin/worker_start.c
 
 # The iOS AArch64 worker: a library in an app's process, which creates no process.
 [ios-worker]
 worker/ios_aarch64.c
 
-# The launcher holds the guest's host directories as DirFs (host/darwin/rootfs.h), and is built with the
-# core section for them.
 # Cross-platform pure-C Mach-O code signature verifier (abi/darwin/codesign.h).
 [darwin-codesign]
 include third_party/mbedtls/vmia
@@ -563,29 +639,149 @@ third_party/mbedtls/library/rsa_alt_helpers.c
 third_party/mbedtls/library/sha256.c
 third_party/mbedtls/library/sha512.c
 
-[macos-launcher]
-abi/darwin/macho.c
-host/darwin/launcher.c
+# What starts and serves an instance on macOS (host/darwin/instance.h): vmia's part
+# (core/instance/launch.h), the supervisor, which holds the guest's host directories as DirFs
+# (host/darwin/rootfs.h), and the worker's start record.
+[macos-instance]
+host/darwin/launch.c
+host/darwin/worker_start.c
+host/posix/control.c
 host/darwin/instance.c
+host/darwin/instance_control.c
 host/darwin/process.c
 host/darwin/rootfs.c
 host/darwin/rootfs_ipc.c
-host/darwin/local_namespace.c
 host/darwin/instance_jobs.c
 host/darwin/instance_service.c
 host/darwin/tty_mode.c
-host/darwin/serial_broker.c
+host/darwin/serial_control.c
+host/posix/serial.c
 host/darwin/serial_discovery.c
 host/posix/dialer_host.c
 host/posix/host_file.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c
 
+# What Linux and macOS do alike for the command line (core/instance/launch.h): the state
+# directory's files (refactor/31-cli.md, section 6.1), and the commands that reach a running
+# instance through its control channel (host/posix/control.h).
+[launch-posix]
+host/posix/state_dir.c
+host/posix/launch_client.c
+host/posix/detach.c
+
 # The command line every host shares (cli/command.h, refactor/31-cli.md): its syntax alone, with no
 # host in it. tests/cli builds it with what of core/ it fills in.
 [cli]
 cli/command.c
 cli/environment.c
+
+# The GPU of the WebAssembly host (refactor/41-gpu.md): virglrenderer (third_party/virglrenderer,
+# vendored unchanged: UPSTREAM.txt) on the embedder's WebGL2. Each upstream unit is compiled through
+# one of vmia/units/, which includes vmia/port.h first; its headers find each other through the
+# include path, as upstream's meson gives it.
+[gpu-wasm]
+include third_party/virglrenderer/src
+include third_party/virglrenderer/vmia
+host/virgl/host_gpu_virgl.c
+host/gles/host_gles.c
+host/wasm/gl.c
+
+target gles-unit-tests: host-gles-core
+target win32-media-tests: gpu-gles-native gpu-win32
+
+[host-gles-core]
+host/gles/host_gles.c
+
+[gpu-gles-native]
+host/gles/host_gles.c
+host/gles/gles_loader.c
+
+[gpu-darwin]
+host/darwin/gles_cgl.c
+host/darwin/audio_aq.c
+
+[gpu-ios]
+host/darwin/gles_eagl.c
+host/darwin/audio_aq.c
+
+[gpu-linux]
+host/linux/gles_egl.c
+host/linux/audio_alsa.c
+
+[gpu-win32]
+host/win32/gles_wgl.c
+host/win32/audio_winmm.c
+
+target guest-glesv2: guest-glesv2
+target guest-egl: guest-egl
+
+[guest-glesv2]
+guest/gles/gles2.c
+
+[guest-egl]
+guest/gles/egl.c
+
+[virglrenderer]
+include third_party/virglrenderer
+include third_party/virglrenderer/vmia
+include third_party/virglrenderer/src
+include third_party/virglrenderer/src/gallium/include
+include third_party/virglrenderer/src/gallium/auxiliary
+include third_party/virglrenderer/src/gallium/auxiliary/util
+include third_party/virglrenderer/src/mesa
+include third_party/virglrenderer/src/mesa/pipe
+include third_party/virglrenderer/src/mesa/util
+include third_party/virglrenderer/src/mesa/compat
+include third_party/virglrenderer/src/venus
+include third_party/virglrenderer/src/drm
+include third_party/virglrenderer/src/proxy
+third_party/virglrenderer/vmia/units/cso_cache_cso_cache.c
+third_party/virglrenderer/vmia/units/cso_cache_cso_hash.c
+third_party/virglrenderer/vmia/units/iov.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_build.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_dump.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_info.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_iterate.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_parse.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_sanity.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_scan.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_strings.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_text.c
+third_party/virglrenderer/vmia/units/tgsi_tgsi_util.c
+third_party/virglrenderer/vmia/units/util_bitscan.c
+third_party/virglrenderer/vmia/units/util_hash_table.c
+third_party/virglrenderer/vmia/units/util_ralloc.c
+third_party/virglrenderer/vmia/units/util_u_cpu_detect.c
+third_party/virglrenderer/vmia/units/util_u_debug.c
+third_party/virglrenderer/vmia/units/util_u_debug_describe.c
+third_party/virglrenderer/vmia/units/util_u_format.c
+third_party/virglrenderer/vmia/units/util_u_format_table.c
+third_party/virglrenderer/vmia/units/util_u_hash_table.c
+third_party/virglrenderer/vmia/units/util_u_math.c
+third_party/virglrenderer/vmia/units/util_u_texture.c
+third_party/virglrenderer/vmia/units/virgl_context.c
+third_party/virglrenderer/vmia/units/virgl_fence.c
+third_party/virglrenderer/vmia/units/virgl_resource.c
+third_party/virglrenderer/vmia/units/virgl_util.c
+third_party/virglrenderer/vmia/units/virglrenderer.c
+third_party/virglrenderer/vmia/units/vrend_blitter.c
+third_party/virglrenderer/vmia/units/vrend_debug.c
+third_party/virglrenderer/vmia/units/vrend_decode.c
+third_party/virglrenderer/vmia/units/vrend_formats.c
+third_party/virglrenderer/vmia/units/vrend_object.c
+third_party/virglrenderer/vmia/units/vrend_renderer.c
+third_party/virglrenderer/vmia/units/vrend_shader.c
+third_party/virglrenderer/vmia/units/vrend_tweaks.c
+third_party/virglrenderer/vmia/units/vrend_winsys.c
+third_party/virglrenderer/vmia/epoxy.c
+
+# What WASI lacks of the platforms upstream knows (UPSTREAM.txt): POSIX threads for a module of
+# one thread, and Mesa's platform layer.
+[virglrenderer-wasi]
+include third_party/virglrenderer/vmia/wasi
+third_party/virglrenderer/vmia/wasi/wasi_threads.c
+third_party/virglrenderer/vmia/wasi/os_wasi.c
 
 # The archives a root file system comes in (core/util/archive.h, refactor/31-cli.md section 2.1):
 # tar, plain or compressed with zstd or gzip. The command line reads them to install an image.
@@ -607,6 +803,7 @@ core/fetch/url.c
 core/fetch/http.c
 core/fetch/tls.c
 core/fetch/fetch.c
+core/snapshot/http_source.c
 third_party/mbedtls/library/aes.c
 third_party/mbedtls/library/aesce.c
 third_party/mbedtls/library/aesni.c
@@ -691,13 +888,11 @@ cli/embed.c
 core/instance/run_spec.c
 core/util/debug_options.c
 
-[macos-cli]
-cli/vmia.c
-cli/images.c
-cli/instances.c
-cli/runtime_locate.c
-cli/gui.c
+# The macOS Wayland compositor (display/). No program links it since macOS's vmia became the shared
+# command: it comes back as --gui (RunSpec.gui; refactor/31-cli.md, section 4). Check B compiles it.
+[macos-display]
 display/wayland.c
+display/wayland_posix.c
 display/display_cocoa.m
 
 # Both Windows workers: the launcher (host/win32/worker.h, which a worker build's own windows_run_worker
@@ -713,14 +908,16 @@ host/win32/fd_events.c
 host/win32/control.c
 host/win32/snapshot.c
 host/win32/instance.c
+host/win32/guest.c
 
 # x86-64 worker on the x86-64 shadow engine (tools/build_windows.sh).
 [windows-x64]
-worker/win32_x86_64.c
+host/win32/shadow_x86_64.c
 
 # The x86-64 shadow engine's host-independent part (Windows x64 worker, Linux worker).
 [shadow-x86_64]
 engine/shadow/x86_64.c
+engine/shadow/x86_64_gdb.c
 engine/shadow/x86_64_system.c
 engine/shadow/x86_64_config.c
 engine/shadow/x86_64_syscall.c
@@ -733,10 +930,15 @@ engine/shadow/x86_64_syscall.c
 engine/shadow/watch.c
 engine/shadow/translation.c
 engine/shadow/code_space.c
-engine/shadow/gdb_rsp.c
 engine/shadow/share.c
 engine/shadow/share_cache.c
 engine/shadow/share_aot.c
+engine/shadow/switches.c
+
+# The GDB/LLDB remote serial protocol server of the shadow engines (engine/shadow/gdb_rsp.h), on
+# the host's TCP transport (core/host_rsp.h), which the program's host section brings.
+[shadow-debug]
+engine/shadow/gdb_rsp.c
 
 # What an engine keeps of the instance's shared translations (engine/shadow/share.h): the regions of
 # guest memory it may share, which needs the guest's memory map (core/mm).
@@ -772,11 +974,43 @@ tools/aot_build.c
 
 # AArch64 worker on the AArch64 shadow engine (tools/build_windows.sh --arch aarch64).
 [windows-arm64]
-worker/win32_aarch64.c
+host/win32/shadow_aarch64.c
 
 # The WebAssembly worker (tools/build_wasm.sh): the IR interpreter under the M:1 scheduler.
 [wasm-x86_64]
 worker/wasm_x86_64.c
+
+# The Wayland compositor on the instance's own AF_UNIX sockets (refactor/40-display.md), for a host
+# whose guests' sockets are core's: vmia.wasm.
+[display-kernel]
+display/wayland.c
+display/wayland_kernel.c
+
+# The WebAssembly host's display: windows and pixels to the embedder, input from it.
+[display-wasm]
+display/display_wasm.c
+
+# OS-independent offscreen display (--gui=headless / --gui=headless-once).
+[display-headless]
+display/display_headless.c
+
+# macOS --gui runner (display/gui_darwin.c) and native Cocoa display (display/display_cocoa.m,
+# linked on macOS builds with Xcode SDK).
+[display-darwin]
+display/gui_darwin.c
+
+[display-cocoa]
+display/display_cocoa.m
+
+# Linux --gui runner and dynamic X11 display (dlopen libX11.so.6, zero link dependency).
+[display-x11]
+display/display_x11.c
+display/gui_linux.c
+
+# Windows --gui runner and dynamic Win32 GDI/HWND display (user32.dll + gdi32.dll).
+[display-win32]
+display/display_win32.c
+display/gui_win32.c
 
 # The x86-64 decoder and instruction sets the lifter uses where no shadow engine is built
 # (arch-x86_64 lists them for it): vmia.wasm and the back end's tests.
@@ -788,7 +1022,6 @@ arch/x86_64/insn_isa.c
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.
 [linux-x86_64]
 worker/linux_x86_64.c
-host/posix/state_dir.c
 host/linux/memory.c
 host/linux/window_memory.c
 host/linux/process_table.c
@@ -797,6 +1030,16 @@ host/linux/thread.c
 host/linux/signals.c
 host/linux/shadow_x86_64.c
 host/linux/interp_x86_64.c
+
+[linux-aarch64]
+worker/linux_aarch64.c
+host/linux/memory.c
+host/linux/window_memory.c
+host/linux/process_table.c
+host/linux/program.c
+host/linux/thread.c
+host/linux/signals.c
+host/linux/shadow_aarch64.c
 
 # The Linux worker's leak check at a process's end, and what a fork child tells it
 # (host/linux/leak_check.h); without LeakSanitizer linked it does nothing.

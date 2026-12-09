@@ -5,6 +5,7 @@
 #include "core/instance/window_setting.h"
 
 #include <stddef.h>
+#include <string.h>
 
 static const uint64_t GIB = UINT64_C(1) << 30;
 
@@ -71,10 +72,35 @@ static void test_debug_switches(void) {
     CHECK_EQ(setting.kind, WINDOW_SETTING_NONE);
 }
 
+// A worker's command line with its switches in front (debug_options_take).
+static void test_command_line(void) {
+    static const DebugOptionInfo *const tables[] = {window_debug_options, NULL};
+    char name[] = "worker", first[] = "--debug=window=chunked", second[] = "--debug=window-fork=host",
+         program[] = "/bin/sh", flag[] = "--debug=window=linear";
+    char *args[] = {name, first, second, program, flag, NULL};
+    int argc = 5;
+    char **argv = args;
+    CHECK(debug_options_take(&argc, &argv, tables) == NULL);
+    CHECK_EQ(argc, 3);
+    CHECK(!strcmp(argv[0], "worker") && !strcmp(argv[1], "/bin/sh") && argv[2] == flag);
+    CHECK(!strcmp(debug_option("window"), "chunked") && !strcmp(debug_option("window-fork"), "host"));
+    char unknown[] = "--debug=no-such-switch";
+    char *refused[] = {name, unknown, program, NULL};
+    argc = 3;
+    argv = refused;
+    CHECK(!strcmp(debug_options_take(&argc, &argv, tables), "no-such-switch"));
+    char *none[] = {name, program, NULL};
+    argc = 2;
+    argv = none;
+    CHECK(debug_options_take(&argc, &argv, tables) == NULL && argc == 2 && argv == none);
+    CHECK(debug_option("window") == NULL);
+}
+
 int main(void) {
     test_kinds();
     test_refused();
     test_fork();
     test_debug_switches();
+    test_command_line();
     return check_result();
 }

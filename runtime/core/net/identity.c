@@ -313,11 +313,10 @@ static int accessible(const GuestMemory *memory, uint64_t address, size_t size, 
 
 static int64_t interface_list(const GuestMemory *memory, uint64_t argument) {
     if (!accessible(memory, argument, IFCONF_SIZE, GUEST_READ | GUEST_WRITE)) return -LINUX_EFAULT;
-    uint8_t *conf = guest_memory_data(memory, argument);
     int32_t capacity;
     uint64_t buffer;
-    memcpy(&capacity, conf, 4);
-    memcpy(&buffer, conf + 8, 8);
+    guest_memory_read(memory, argument, &capacity, 4);
+    guest_memory_read(memory, argument + 8, &buffer, 8);
     // The interfaces with an IPv4 address, one struct ifreq each; without a buffer, the size.
     int32_t used = 0;
     for (size_t i = 0; i < kernel_net_identity.interface_count; ++i) {
@@ -327,18 +326,16 @@ static int64_t interface_list(const GuestMemory *memory, uint64_t argument) {
             snprintf((char *)request, 16, "%s", interfaces[i].name);
             put_ipv4(request + 16, interfaces[i].ipv4);
             if (!accessible(memory, buffer + (uint64_t)used, IFREQ_SIZE, GUEST_WRITE)) return -LINUX_EFAULT;
-            memcpy(guest_memory_data(memory, buffer + (uint64_t)used), request, IFREQ_SIZE);
+            guest_memory_write(memory, buffer + (uint64_t)used, request, IFREQ_SIZE);
         }
         used += IFREQ_SIZE;
     }
-    memcpy(conf, &used, 4);
+    guest_memory_write(memory, argument, &used, 4);
     return 0;
 }
 
-int64_t kernel_net_ioctl(const GuestMemory *memory, uint32_t request, uint64_t argument, int hide_link_address) {
-    if (request == SIOCGIFCONF) return interface_list(memory, argument);
-    if (!accessible(memory, argument, IFREQ_SIZE, GUEST_READ | GUEST_WRITE)) return -LINUX_EFAULT;
-    uint8_t *ifreq = guest_memory_data(memory, argument);
+// A request about one interface, on its struct ifreq.
+static int64_t interface_request(uint32_t request, uint8_t *ifreq, int hide_link_address) {
     uint8_t *field = ifreq + 16;
     const KernelNetInterface *device;
     if (request == SIOCGIFNAME) {
@@ -389,4 +386,14 @@ int64_t kernel_net_ioctl(const GuestMemory *memory, uint32_t request, uint64_t a
     }
     memcpy(field, &value, 4);
     return 0;
+}
+
+int64_t kernel_net_ioctl(const GuestMemory *memory, uint32_t request, uint64_t argument, int hide_link_address) {
+    if (request == SIOCGIFCONF) return interface_list(memory, argument);
+    if (!accessible(memory, argument, IFREQ_SIZE, GUEST_READ | GUEST_WRITE)) return -LINUX_EFAULT;
+    uint8_t ifreq[IFREQ_SIZE];
+    guest_memory_read(memory, argument, ifreq, sizeof ifreq);
+    int64_t result = interface_request(request, ifreq, hide_link_address);
+    if (!result) guest_memory_write(memory, argument, ifreq, sizeof ifreq);
+    return result;
 }

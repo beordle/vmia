@@ -3,7 +3,13 @@
 # directory (runtime/tools/build_web.sh) from VMIA_TEST_ROOTFS, serves it with
 # runtime/embed/web/serve.mjs, cross-origin isolated and not, and drives it with Playwright
 # (tests/web/page.mjs): a login shell's prompt, `ls / | wc -l`, `printf %.3f`, ^C of `sleep 10`, a
-# paste, a resize, and a screenshot (BUILD_DIR/page.png, device scale factor 1).
+# paste, a resize, a screenshot (BUILD_DIR/page.png, device scale factor 1), and a fetch through a
+# Wisp relay (?wisp=; runtime/embed/wisp/server.mjs); then, not isolated, the code made ahead of
+# time (refactor/39-aot.md, section 10): two visits in one browser, the first fetching the shipped
+# image's modules and translating what the interpreter ran, the second taking all of it from
+# IndexedDB, and a busybox workload timed against the interpreter alone (?aot=off); then the desktop
+# with each renderer, a Wayland client of its own (tests/web/wl_window.c) in a copy of the root
+# file system (BUILD_DIR/root, with /usr/local/bin/wl_window).
 #
 #   sh tests/web/run.sh BUILD_DIR
 #
@@ -43,5 +49,10 @@ const path = chromium.executablePath();
 process.stdout.write(existsSync(path) ? path : "");' "$playwright/index.mjs" 2>/dev/null || :)
 [ -n "$chromium" ] || skip "no Chromium for Playwright (PLAYWRIGHT_BROWSERS_PATH)"
 
-sh "$repo/runtime/tools/build_web.sh" "$root" "$out/site"
+zig=${ZIG:-zig}
+rm -rf "$out/root"
+cp -a "$root" "$out/root"
+mkdir -p "$out/root/usr/local/bin"
+"$zig" cc -target x86_64-linux-musl -O1 -static -s "$repo/tests/web/wl_window.c" -o "$out/root/usr/local/bin/wl_window"
+ZIG=$zig sh "$repo/runtime/tools/build_web.sh" "$out/root" "$out/site"
 "$node" "$repo/tests/web/page.mjs" "$playwright" "$out/site" "$out"

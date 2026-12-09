@@ -289,14 +289,14 @@ need not be saved. Tests and single-process hosts can format the struct in priva
 
 ### Per-host needs
 
-| Need | Linux worker | Windows x64 worker | macOS, Windows ARM64 |
+| Need | Linux worker | Windows x64 worker (and ARM64, the same worker) | macOS |
 | --- | --- | --- | --- |
-| Shared memory | none new: `KernelInstanceShared` grows | none new: the section in `windows/children.c` grows | no `KernelInstanceShared` there yet: `open("/dev/fuse")` answers `ENODEV` |
-| Sleep until a 32-bit word changes, interruptibly | `KernelProcessTableHost.wait` (shared futex) | same member (per-process named event, re-check of the word) | — |
-| Uninterruptible variant | `wait` with `task == NULL` (a kick still returns early; the caller re-checks and sleeps again) | same | — |
-| Wake the process sleeping on a word | `KernelProcessTableHost.notify` with `signal = 0` | same (opens the waiter's named event) | — |
-| Liveness of a holder | `KernelProcessTableHost.alive` | same | — |
-| Report a dead process | reaper calls `kernel_instance_process_gone` | `windows/children.c` calls it | — |
+| Shared memory | none new: `KernelInstanceShared` grows | none new: the section in `windows/children.c` grows | none new: the instance's memory the launcher shares (`host/darwin/instance_shared.c`) grows |
+| Sleep until a 32-bit word changes, interruptibly | `KernelProcessTableHost.wait` (shared futex) | same member (per-process named event, re-check of the word) | `KernelProcessTableHost.wait` (`os_sync_wait_on_address`, shared) |
+| Uninterruptible variant | `wait` with `task == NULL` (a kick still returns early; the caller re-checks and sleeps again) | same | same |
+| Wake the process sleeping on a word | `KernelProcessTableHost.notify` with `signal = 0` | same (opens the waiter's named event) | `notify` (`os_sync_wake_by_address_all`, shared) |
+| Liveness of a holder | `KernelProcessTableHost.alive` | same | `alive` |
+| Report a dead process | reaper calls `kernel_instance_process_gone` | `windows/children.c` calls it | the supervisor calls it (`darwin_instance_shared_exited`) |
 
 So the host gains no new primitive: the process table's host interface already is "sleep on a
 shared word, wake a process, is a process alive". The design names it as such (a comment in
@@ -600,8 +600,8 @@ with both engines and under wine. The plan as it was written:
   `SYNCFS`, `TMPFILE`, `STATX` opcodes: never sent (the guest's operation falls back as it would
   for a daemon that answered ENOSYS: `fallocate` → `EOPNOTSUPP`, `copy_file_range` → read/write).
 - `/sys/fs/fuse/connections` (abort and waiting counts), `FUSE_DEV_IOC_CLONE` across instances.
-- Mount namespaces, bind mounts, remount, propagation; FUSE mounts on macOS and Windows ARM64
-  (no instance-shared memory there yet).
+- Mount namespaces, bind mounts, remount, propagation. FUSE on macOS and Windows ARM64 is compiled
+  (linked) only: neither has run `tests/linux/fuse.c`.
 - Blocking `poll`/`epoll` on `/dev/fuse` across processes: readiness (`poll_mask`) is exact, but a
   daemon sleeping in `epoll_wait` is woken by a request only when the client is in the same
   process; libfuse, go-fuse and rclone read `/dev/fuse` with blocking reads on worker threads.

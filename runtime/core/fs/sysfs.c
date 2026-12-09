@@ -7,6 +7,8 @@
 #include "core/perf/perf_abi.h"
 #include "core/task/task.h"
 #include "core/instance/camera.h"
+#include "core/instance/instance.h"
+#include "core/gpu/virtgpu.h"
 #include "../linux_errno.h"
 #include "../net/identity.h"
 
@@ -145,9 +147,48 @@ static const SysNode camera_nodes[] = {
     {KERNEL_CAMERA_SYSFS_PATH "/subsystem", "../../../../class/video4linux", 3406, KERNEL_DT_LNK},
     {"class/video4linux", NULL, 3407, KERNEL_DT_DIR},
     {"class/video4linux/video0", "../../" KERNEL_CAMERA_SYSFS_PATH, 3408, KERNEL_DT_LNK},
+    {"dev/char/81:0", "../../" KERNEL_CAMERA_SYSFS_PATH, 3411, KERNEL_DT_LNK},
+};
+
+// /sys/dev/char, where a character device's numbers lead to its directory: there while a device is.
+static const SysNode char_device_nodes[] = {
     {"dev", NULL, 3409, KERNEL_DT_DIR},
     {"dev/char", NULL, 3410, KERNEL_DT_DIR},
-    {"dev/char/81:0", "../../" KERNEL_CAMERA_SYSFS_PATH, 3411, KERNEL_DT_LNK},
+};
+
+// The GPU (core/gpu/virtgpu.h) as Linux's virtio-gpu over PCI shows it, as much as libdrm's
+// drmGetDevice2 reads to tell what the render node is: a virtio device on a PCI device, its DRM
+// minor, and the subsystems their links name.
+#define GPU_MINOR KERNEL_GPU_DEVICE "/drm/renderD128"
+static const SysNode gpu_nodes[] = {
+    {"devices/pci0000:00", NULL, 3440, KERNEL_DT_DIR},
+    {KERNEL_GPU_PCI, NULL, 3441, KERNEL_DT_DIR},
+    {KERNEL_GPU_PCI "/vendor", "0x1af4\n", 3442, KERNEL_DT_REG},
+    {KERNEL_GPU_PCI "/device", "0x1050\n", 3443, KERNEL_DT_REG},
+    {KERNEL_GPU_PCI "/revision", "0x01\n", 3444, KERNEL_DT_REG},
+    {KERNEL_GPU_PCI "/subsystem_vendor", "0x1af4\n", 3445, KERNEL_DT_REG},
+    {KERNEL_GPU_PCI "/subsystem_device", "0x1100\n", 3446, KERNEL_DT_REG},
+    {KERNEL_GPU_PCI "/class", "0x030000\n", 3447, KERNEL_DT_REG},
+    {KERNEL_GPU_PCI "/uevent",
+     "DRIVER=virtio-pci\nPCI_CLASS=30000\nPCI_ID=1AF4:1050\nPCI_SUBSYS_ID=1AF4:1100\nPCI_SLOT_NAME=0000:00:02.0\n"
+     "MODALIAS=pci:v00001AF4d00001050sv00001AF4sd00001100bc03sc00i00\n", 3448, KERNEL_DT_REG},
+    {KERNEL_GPU_PCI "/subsystem", "../../../bus/pci", 3449, KERNEL_DT_LNK},
+    {KERNEL_GPU_DEVICE, NULL, 3450, KERNEL_DT_DIR},
+    {KERNEL_GPU_DEVICE "/vendor", "0x1af4\n", 3451, KERNEL_DT_REG},
+    {KERNEL_GPU_DEVICE "/device", "0x0010\n", 3452, KERNEL_DT_REG},
+    {KERNEL_GPU_DEVICE "/uevent", "DRIVER=virtio_gpu\nMODALIAS=virtio:d00000010v00001AF4\n", 3453, KERNEL_DT_REG},
+    {KERNEL_GPU_DEVICE "/subsystem", "../../../../bus/virtio", 3454, KERNEL_DT_LNK},
+    {KERNEL_GPU_DEVICE "/drm", NULL, 3455, KERNEL_DT_DIR},
+    {GPU_MINOR, NULL, 3456, KERNEL_DT_DIR},
+    {GPU_MINOR "/dev", "226:128\n", 3457, KERNEL_DT_REG},
+    {GPU_MINOR "/uevent", "MAJOR=226\nMINOR=128\nDEVNAME=" KERNEL_GPU_NODE "\nDEVTYPE=drm_minor\n", 3458, KERNEL_DT_REG},
+    {GPU_MINOR "/device", "../../../virtio0", 3459, KERNEL_DT_LNK},
+    {GPU_MINOR "/subsystem", "../../../../../../class/drm", 3460, KERNEL_DT_LNK},
+    {"bus/pci", NULL, 3461, KERNEL_DT_DIR},
+    {"bus/virtio", NULL, 3462, KERNEL_DT_DIR},
+    {"class/drm", NULL, 3463, KERNEL_DT_DIR},
+    {"class/drm/renderD128", "../../" GPU_MINOR, 3464, KERNEL_DT_LNK},
+    {"dev/char/226:128", "../../" GPU_MINOR, 3465, KERNEL_DT_LNK},
 };
 
 // The sources of perf events (core/perf/perf.h), by the `type` their attributes name them with:
@@ -163,44 +204,61 @@ static const SysNode event_source_nodes[] = {
     {EVENT_SOURCES "/tracepoint/type", "2\n", 3426, KERNEL_DT_REG},
 };
 
-static bool camera_present(void) {
-    struct Instance *instance = kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
-    return kernel_camera_generation(instance) != 0;
+static struct Instance *current_instance(void) {
+    return kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
 }
+static bool camera_present(void) { return kernel_camera_generation(current_instance()) != 0; }
+static bool gpu_present(void) {
+    struct Instance *instance = current_instance();
+    return instance && instance->gpu;
+}
+static bool char_device_present(void) { return camera_present() || gpu_present(); }
 
-static const SysNode *find_node(const SysNode *nodes, size_t count, const char *path) {
-    for (size_t i = 0; i < count; ++i)
-        if (!strcmp(path, nodes[i].path)) return &nodes[i];
+// The tables of fixed nodes, each there while its device is (always, for NULL).
+#define TABLE(nodes, present) {nodes, sizeof(nodes) / sizeof(nodes[0]), present}
+static const struct {
+    const SysNode *nodes;
+    size_t count;
+    bool (*present)(void);
+} sys_tables[] = {
+    TABLE(event_source_nodes, NULL), TABLE(char_device_nodes, char_device_present), TABLE(camera_nodes, camera_present),
+    TABLE(gpu_nodes, gpu_present),
+};
+#undef TABLE
+enum { SYS_TABLES = sizeof(sys_tables) / sizeof(sys_tables[0]) };
+
+static bool table_present(size_t table) { return !sys_tables[table].present || sys_tables[table].present(); }
+
+// The fixed node at `path`, of a table that is there.
+static const SysNode *sys_node(const char *path) {
+    for (size_t table = 0; table < SYS_TABLES; ++table) {
+        if (!table_present(table)) continue;
+        for (size_t i = 0; i < sys_tables[table].count; ++i)
+            if (!strcmp(path, sys_tables[table].nodes[i].path)) return &sys_tables[table].nodes[i];
+    }
     return NULL;
 }
 
-// The fixed node at `path`, and the table it is in; the camera's only while there is one.
-static const SysNode *sys_node(const char *path, const SysNode **table, size_t *count) {
-    *table = event_source_nodes;
-    *count = sizeof(event_source_nodes) / sizeof(event_source_nodes[0]);
-    const SysNode *node = find_node(event_source_nodes, *count, path);
-    if (node) return node;
-    *table = camera_nodes;
-    *count = sizeof(camera_nodes) / sizeof(camera_nodes[0]);
-    node = find_node(camera_nodes, *count, path);
-    return node && camera_present() ? node : NULL;
-}
-
-static int node_listing(const SysNode *nodes, size_t count, const char *path, uint64_t ino, uint64_t kflags,
-                        KernelOpened *out) {
-    KernelDirEntry *entries = calloc(3 + count, sizeof(*entries));
+// A directory of fixed nodes: the children every table that is there has in it.
+static int node_listing(const char *path, uint64_t ino, uint64_t kflags, KernelOpened *out) {
+    size_t capacity = 3;
+    for (size_t table = 0; table < SYS_TABLES; ++table) capacity += sys_tables[table].count;
+    KernelDirEntry *entries = calloc(capacity, sizeof(*entries));
     if (!entries) return -LINUX_ENOMEM;
     size_t used = 0, prefix = strlen(path);
     entries[used++] = (KernelDirEntry){".", ino, KERNEL_DT_DIR};
     entries[used++] = (KernelDirEntry){"..", 3000, KERNEL_DT_DIR};
     if (!strcmp(path, "devices")) entries[used++] = (KernelDirEntry){"system", 3000, KERNEL_DT_DIR};
-    for (size_t i = 0; i < count; ++i) {
-        const SysNode *node = &nodes[i];
-        if (strncmp(node->path, path, prefix) || node->path[prefix] != '/') continue;
-        const char *child = node->path + prefix + 1;
-        if (strchr(child, '/')) continue;
-        entries[used] = (KernelDirEntry){.ino = node->ino, .type = node->type};
-        snprintf(entries[used++].name, sizeof(entries[0].name), "%s", child);
+    for (size_t table = 0; table < SYS_TABLES; ++table) {
+        if (!table_present(table)) continue;
+        for (size_t i = 0; i < sys_tables[table].count; ++i) {
+            const SysNode *node = &sys_tables[table].nodes[i];
+            if (strncmp(node->path, path, prefix) || node->path[prefix] != '/') continue;
+            const char *child = node->path + prefix + 1;
+            if (strchr(child, '/')) continue;
+            entries[used] = (KernelDirEntry){.ino = node->ino, .type = node->type};
+            snprintf(entries[used++].name, sizeof(entries[0].name), "%s", child);
+        }
     }
     return kernel_listing_open(&kernel_sysfs_ops, sys_entries, path, entries, used, ino, LINUX_SYSFS_MAGIC, kflags, out);
 }
@@ -246,6 +304,7 @@ static int net_listing(const char *path, const KernelNetInterface *device, uint6
     if (ino == 3100) {
         entries[used++] = (KernelDirEntry){"net", 3101, KERNEL_DT_DIR};
         if (camera_present()) entries[used++] = (KernelDirEntry){"video4linux", 3407, KERNEL_DT_DIR};
+        if (gpu_present()) entries[used++] = (KernelDirEntry){"drm", 3463, KERNEL_DT_DIR};
     } else if (!device) {
         for (size_t i = 0; i < identity->interface_count; ++i) {
             KernelDirEntry *entry = &entries[used++];
@@ -272,13 +331,10 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
     uint64_t ino;
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
-    const SysNode *nodes;
-    size_t count;
-    const SysNode *fixed = sys_node(full, &nodes, &count);
-    if (fixed || (!strcmp(full, "devices") && camera_present())) {
+    const SysNode *fixed = sys_node(full);
+    if (fixed || !strcmp(full, "devices")) {
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
-        if (!fixed || fixed->type == KERNEL_DT_DIR)
-            return node_listing(nodes, count, full, fixed ? fixed->ino : 3000, kflags, out);
+        if (!fixed || fixed->type == KERNEL_DT_DIR) return node_listing(full, fixed ? fixed->ino : 3000, kflags, out);
         if (fixed->type == KERNEL_DT_LNK) return -LINUX_ELOOP;
         size_t length;
         char *data = copy_text(fixed->value, &length);
@@ -309,9 +365,7 @@ static int sysfs_stat(void *fs, KernelFsNode dir, const char *path, int nofollow
     uint64_t ino;
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
-    const SysNode *nodes;
-    size_t count;
-    const SysNode *fixed = sys_node(full, &nodes, &count);
+    const SysNode *fixed = sys_node(full);
     if (fixed) {
         const uint32_t mode = fixed->type == KERNEL_DT_DIR ? 0040555u :
                               fixed->type == KERNEL_DT_LNK ? 0120777u : 0100444u;
@@ -347,9 +401,7 @@ static int64_t sysfs_readlink(void *fs, KernelFsNode dir, const char *path, char
     char full[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
-    const SysNode *nodes;
-    size_t count;
-    const SysNode *fixed = sys_node(full, &nodes, &count);
+    const SysNode *fixed = sys_node(full);
     if (!fixed) return -LINUX_ENOENT;
     if (fixed->type != KERNEL_DT_LNK) return -LINUX_EINVAL;
     size_t size = strlen(fixed->value);

@@ -4,7 +4,7 @@
 #include "host_abilities.h"
 #include "rootfs.h"
 #include "../../abi/guest_abi.h"
-#include "core/linux_errno.h"
+#include "host/posix/errno_map.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,28 +25,25 @@ int vmia_diag_fd(void) { return diagnostics.diagnostic_fd; }
 
 // Checks a program core/ prepared (core/task/program.h). Returns NULL, or what keeps it from running.
 static const char *check_program(const KernelProgram *program) {
+    const char *error = NULL;
     if (program->image.interpreter && (program->interpreter.fixed || program->interpreter.interpreter))
-        return "dynamic ELF requires an ET_DYN interpreter without PT_INTERP";
-    return NULL;
+        error = "dynamic ELF requires an ET_DYN interpreter without PT_INTERP";
+    if (error && diagnostics.trace)
+        dprintf(diagnostics.diagnostic_fd, "vmia exec %s: %s\n", program->exec.path, error);
+    return error;
 }
 
-// execve's (DarwinGuestEngine.exec): the running engine restarts itself on the new program, which
+// execve's DarwinGuestEngine.replace: the running engine restarts itself on the new program, which
 // starts once the system call returns, in the calling process's address space.
 static int replace_program(KernelProgram *program) {
-    const char *error = check_program(program);
-    if (error) {
-        if (diagnostics.trace) dprintf(diagnostics.diagnostic_fd, "elfrun exec %s: %s\n", program->exec.path, error);
-        return -LINUX_ENOEXEC;
-    }
     DarwinGuestSpace *space = fixed_native_space(kernel_current->process);
     fixed_native_reset(space);
-    darwin_guest_on_exec(&program->exec);
     GuestAddress sp = {0}, entry = {0};
-    error = fixed_native_install_program(space, program, &sp, &entry);
+    const char *error = fixed_native_install_program(space, program, &sp, &entry);
     if (error) {
-        // The old program is gone: the process cannot go on.
-        dprintf(diagnostics.diagnostic_fd, "elfrun: %s\n", error);
-        darwin_host_end(125);
+        // The old program is gone: the process cannot go on (core ends it with SIGSEGV).
+        dprintf(diagnostics.diagnostic_fd, "vmia: %s\n", error);
+        return -LINUX_ENOMEM;
     }
     fixed_native_set_pending_exec(sp, entry);
     return 0;
@@ -55,7 +52,7 @@ static int replace_program(KernelProgram *program) {
 static void fork_child(void) { fixed_native_fork_child(1); }
 
 const DarwinGuestEngine aarch64_guest_engine = {
-    .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64, .check = check_program, .exec = replace_program,
+    .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64, .check = check_program, .replace = replace_program,
     .forked = fork_child,
 };
 

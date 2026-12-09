@@ -36,10 +36,11 @@ typedef struct KernelProcess {
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
     const struct GuestAbi *abi;
     const Host *host;
-    // The worker's calls for the process (core/guest.h): what core/ asks of it outside a system call
-    // that hands it one (a tracee serving its tracer, core/task/ptrace.c). A vfork child's are its
-    // own (kernel_vfork_host). NULL where the worker sets none: those requests fail (EIO).
-    const GuestHost *guest_host;
+    // Its files: the descriptor table (files->table), the mount table, working directory and umask
+    // over it (core/fd/files.h), and its sockets over them (core/net/socket.h). A vfork child has
+    // its own (core/task/vfork.h). The worker keeps them; NULL files make the file calls ENOSYS.
+    struct KernelFiles *files;
+    const struct GuestSockets *sockets;
     // The instance whose process table has the process, and whose objects it shares.
     struct Instance *instance;
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
@@ -125,8 +126,8 @@ typedef struct KernelProcess {
     _Atomic uint32_t stop_sent[4];
     _Atomic uint32_t stops;
     _Atomic uint32_t continue_sent;
-    // The locks its system calls take (core/event/kernel_lock.h). Zeroed, they are in
-    // KERNEL_LOCKS_HOST mode: the worker locks for itself.
+    // The locks its system calls take (core/event/kernel_lock.h), kernel_locks_init before any of
+    // its threads runs.
     KernelLocks locks;
     // Its timers (core/task/timer.h): ITIMER_REAL and the POSIX timers, from their first use.
     struct KernelTimers *timers;
@@ -152,6 +153,51 @@ typedef struct KernelProcess {
 
 enum { KERNEL_PROCESS_END_SET = 1u << 31 };
 
+// What a thread has of ptrace's on its own side (core/task/ptrace.h): the stop it is in, and the
+// system call it is in as its tracer sees it. Only the thread itself reads or writes it.
+enum {
+    KERNEL_TRACE_SIGNAL, // a signal-delivery-stop
+    KERNEL_TRACE_ENTRY,  // a system call's entry (PTRACE_SYSCALL)
+    KERNEL_TRACE_EXIT,   // its exit
+    KERNEL_TRACE_EVENT,  // an event (PTRACE_EVENT_*)
+    KERNEL_TRACE_SECCOMP, // its seccomp filters' SECCOMP_RET_TRACE (PTRACE_EVENT_SECCOMP), before the call
+    KERNEL_TRACE_GROUP,  // where it parks for a job-control stop: the group-stop, or a trap there
+};
+enum {
+    KERNEL_TRACE_OUTSIDE, // out of a system call: delivery goes on
+    KERNEL_TRACE_BEFORE,  // in one that has not run: it runs again from its instruction, or is skipped
+    KERNEL_TRACE_AFTER,   // in one that returned: what else it stops for, then delivery
+};
+typedef struct KernelTraceStop {
+    // A stop the thread is in, of KERNEL_TRACE_* `point`, in a system call `where` says. Delivery,
+    // or the call, stopped there and returned to the host, which asks kernel_signal_hold, and goes
+    // on from where it stopped once the tracer restarts the thread. `syscall` is what orig_rax
+    // shows, as the tracer left it.
+    int stopped, point, where;
+    int64_t syscall;
+    // Where delivery goes on (core/task/sys_signal.c): a forced signal's (kernel_signal_fault) or
+    // deliver's, with its system call `number`, whether it was `interrupted` and how it restarts
+    // (GuestRestart).
+    int forced;
+    uint64_t number;
+    int interrupted;
+    int restart;
+    // The system call the thread is in, as its tracer saw it enter (kernel_ptrace_syscall_enter):
+    // its number and arguments, and whether its PTRACE_EVENT_EXIT (exit, exit_group) was made.
+    int in_call, exit_reported;
+    uint64_t call, args[6];
+    // The call has not run: it stops first, with `before_event` (0: its entry) and its message, or
+    // takes a signal (KERNEL_PTRACE_SIGNAL), then runs again (kernel_ptrace_before_call).
+    int before;
+    int32_t before_event;
+    uint64_t before_message;
+    // How its seccomp filters look at it as it runs again (KernelPtraceFilters, core/task/ptrace.h).
+    int filters;
+    // The job-control stop its process is in was reported to its tracer (a group-stop); and the
+    // tracer restarted it from it (PTRACE_CONT): it runs through the stop, as Linux's does.
+    int group_reported, group_left;
+} KernelTraceStop;
+
 typedef struct KernelTask {
     KernelProcess *process;
     DarwinAbiThread darwin;
@@ -172,8 +218,6 @@ typedef struct KernelTask {
     char comm[16];
     // During a system call, its GuestSyscall.regs: the guest's registers, or NULL.
     struct GuestContext *regs;
-    // The caller's active descriptor table and filesystem view during syscall dispatch.
-    const GuestHost *syscall_host;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
     // alternate stack. A call that runs with a temporary mask (sigsuspend, ppoll) keeps the
@@ -209,20 +253,8 @@ typedef struct KernelTask {
     // Stopped for a snapshot, with its registers in `regs` (kernel_signal_park). Under the
     // process lock.
     int parked;
-    // A signal-delivery-stop the thread is in (core/task/ptrace.h): delivery stopped there and
-    // returned to the host, which asks kernel_signal_hold, and goes on from where it stopped once
-    // the tracer restarts the thread. `stopped` and `syscall` (what orig_rax shows, as the tracer
-    // left it) are ptrace.c's; the rest is where delivery goes on (core/task/sys_signal.c): a
-    // forced signal's (kernel_signal_fault) or deliver's, with its system call `number`, whether it
-    // was `interrupted` and how it restarts (GuestRestart). Only the thread itself reads or writes it.
-    struct {
-        int stopped;
-        int64_t syscall;
-        int forced;
-        uint64_t number;
-        int interrupted;
-        int restart;
-    } trace_stop;
+    // Its own side of ptrace (core/task/ptrace.h, KernelTraceStop).
+    KernelTraceStop trace_stop;
     // The process's locks this thread holds (KERNEL_HELD_* of core/event/kernel_lock.h), the ones it
     // let go of for the sleep it is in, and how deeply kernel_block_begin calls nest. Only the
     // thread itself reads or writes them.
@@ -262,6 +294,10 @@ typedef struct KernelTask {
     // What the thread's system call in progress holds while it may sleep (core/task/call_memory.h),
     // for the same reason. Only the thread itself uses it; kernel_task_release frees it.
     struct KernelCallBlock *call_memory;
+    // Its tracer asked it to stop (PTRACE_INTERRUPT, an attach to a stopped thread): the trap is in
+    // its process table record; this makes it a signal to take (kernel_signal_deliverable), so that
+    // a wait ends and it gets to where it stops. Set by its process's relay (kernel_signal_trap).
+    _Atomic uint32_t trapped;
 } KernelTask;
 
 // Pending signals for this thread or its process that the thread does not block.

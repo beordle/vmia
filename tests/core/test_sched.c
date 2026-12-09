@@ -31,6 +31,7 @@
 #include "core/event/futex.h"
 #include "core/event/kernel_lock.h"
 #include "core/event/park.h"
+#include "core/fd/files.h"
 #include "core/linux_errno.h"
 #include "core/sched/sched.h"
 #include "core/task/clock.h"
@@ -43,8 +44,8 @@
 #include <string.h>
 #include <time.h>
 
-enum { PID = 300, MS = 1000000, HOST_FD = 7, SIGUSR1_ = 10 };
-enum { NR_SENDTO = 44, NR_RECVFROM = 45, NR_NANOSLEEP = 35, NR_EXECVE = 59, NR_FUTEX = 202 };
+enum { PID = 300, MS = 1000000, CHAN_FD = 0, HOST_FD = 1, SIGUSR1_ = 10 };
+enum { NR_READ = 0, NR_WRITE = 1, NR_NANOSLEEP = 35, NR_EXECVE = 59, NR_FUTEX = 202 };
 enum { NR_RT_SIGPROCMASK = 14, NR_PAUSE = 34, NR_SETITIMER = 38, NR_RT_SIGTIMEDWAIT = 128, NR_TIMER_CREATE = 222,
        NR_TIMER_SETTIME = 223, NR_TIMER_DELETE = 226 };
 enum { SIGUSR2_ = 12, SIGALRM_ = 14, SIG_BLOCK_ = 0, CLOCK_MONOTONIC_ = 1, SI_TIMER_ = -2 };
@@ -86,7 +87,8 @@ static void no_default(int signal) { (void)signal; }
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
                                        .interrupt = interrupt_task};
 static const HostProc host_proc = {.default_action = no_default};
-static const Host host = {.thread = &host_thread, .proc = &host_proc};
+static const HostTask host_task;
+static const Host host = {.thread = &host_thread, .proc = &host_proc, .task = &host_task};
 
 static void wait_native(KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker, int64_t deadline_ns) {
     (void)waits, (void)count, (void)blocker, (void)deadline_ns;
@@ -131,11 +133,10 @@ static struct {
     size_t used;
 } chan;
 
-// recvfrom(fd, buffer, size): the channel's bytes, or HOST_FD's (a host resource), parking until
+// read(2) of the channel (CHAN_FD) or of a host resource (HOST_FD): their bytes, parking until
 // there are some.
-static int64_t receive(KernelTask *task, const uint64_t args[6]) {
-    char *buffer = (char *)(uintptr_t)args[1];
-    if (args[0] == HOST_FD) {
+static int64_t receive(KernelTask *task, int fd, char *buffer, size_t size) {
+    if (fd == HOST_FD) {
         if (host_side.host_ready) {
             memcpy(buffer, "net", 3);
             return 3;
@@ -149,7 +150,7 @@ static int64_t receive(KernelTask *task, const uint64_t args[6]) {
     }
     for (;;) {
         if (chan.used) {
-            size_t count = chan.used < args[2] ? chan.used : (size_t)args[2];
+            size_t count = chan.used < size ? chan.used : size;
             memcpy(buffer, chan.data, count);
             memmove(chan.data, chan.data + count, chan.used - count);
             chan.used -= count;
@@ -165,10 +166,10 @@ static int64_t receive(KernelTask *task, const uint64_t args[6]) {
     }
 }
 
-static int64_t send(const uint64_t args[6]) {
+static int64_t send(const void *data, size_t size) {
     size_t room = sizeof(chan.data) - chan.used;
-    size_t count = args[2] < room ? (size_t)args[2] : room;
-    memcpy(chan.data + chan.used, (const char *)(uintptr_t)args[1], count);
+    size_t count = size < room ? size : room;
+    memcpy(chan.data + chan.used, data, count);
     chan.used += count;
     kernel_wq_notify(&chan.readers, 1);
     return (int64_t)count;
@@ -177,27 +178,32 @@ static int64_t send(const uint64_t args[6]) {
 static KernelFutexTable futexes;
 static int execs;
 
-static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
-    switch (op) {
-    case GUEST_RECVFROM: return receive(task, args);
-    case GUEST_SENDTO: return send(args);
-    case GUEST_FUTEX: return kernel_futex_op_tid(&futexes, &memory, args, NULL, (uint32_t)task->tid);
-    case GUEST_EXECVE: {
-        // Phase B (refactor/35-exec-phases.md): the other threads end first. C is the host's.
-        int64_t result = kernel_signal_stop_others(task, KERNEL_STOP_END);
-        if (!result) ++execs;
-        return result;
-    }
-    default: return -LINUX_ENOSYS;
-    }
+// The two descriptors, kernel files of the process (core/fd/files.h) that read and write as the
+// channel and the host resource do.
+static int64_t chan_read(void *obj, void *buf, size_t len, unsigned open_flags) {
+    (void)open_flags;
+    return receive(kernel_current, (int)(intptr_t)obj, buf, len);
 }
-
-static int clock_sample(uint32_t clock, int resolution, int64_t value[2]) {
-    (void)clock, (void)resolution, (void)value;
-    return -LINUX_EINVAL;
+static int64_t chan_write(void *obj, const void *buf, size_t len, unsigned open_flags) {
+    (void)obj, (void)open_flags;
+    return send(buf, len);
 }
+static const KernelFileOps chan_ops = {.scope = KSCOPE_PROCESS, .read = chan_read, .write = chan_write};
+static GuestFdTable table;
+static KernelFiles files;
 
-static const GuestHost guest_host = {.operation = operation, .clock = clock_sample};
+// The worker's tasks (core/host.h): futex on the test's table, and execve.
+static int64_t host_futex(KernelTask *task, const uint64_t args[6]) {
+    return kernel_futex_op_tid(&futexes, &memory, args, NULL, (uint32_t)task->tid);
+}
+static int64_t host_execve(KernelTask *task, const uint64_t args[6]) {
+    (void)args;
+    // Phase B (refactor/35-exec-phases.md): the other threads end first. C is the host's.
+    int64_t result = kernel_signal_stop_others(task, KERNEL_STOP_END);
+    if (!result) ++execs;
+    return result;
+}
+static const HostTask host_task = {.futex = host_futex, .execve = host_execve};
 
 // ---- Guests ---------------------------------------------------------------------------------------
 
@@ -292,7 +298,7 @@ static KernelSliceEnd run(void *context, KernelSchedThread *thread) {
     const Step *step = &g->steps[g->pc];
     GuestSyscall call = {.number = step->number, .regs = &g->regs};
     memcpy(call.args, step->args, sizeof(call.args));
-    GuestSyscallResult result = linux_x86_64_syscall(task, &guest_host, &call);
+    GuestSyscallResult result = linux_x86_64_syscall(task, &call);
     if (result.value == KERNEL_PARK && !result.exited) {
         CHECK_EQ(task->locks_held, 0); // a parked call holds nothing
         g->in_call = 1;
@@ -326,7 +332,14 @@ static void start(void) {
     test.process.machine = GUEST_X86_64;
     test.process.memory = &memory;
     test.process.sched = &sched; // its timers are the time queue's
-    kernel_locks_init(&test.process.locks, KERNEL_LOCKS_FINE);
+    kernel_locks_init(&test.process.locks);
+    guest_fd_table_init(&table);
+    CHECK_EQ(kernel_files_init(&files, &table, GUEST_X86_64, NULL), 0);
+    CHECK_EQ(guest_fd_add(&table, (GuestFdResource){.kind = GUEST_FILE_KERNEL, .ops = &chan_ops,
+                                                   .metadata = (void *)(intptr_t)CHAN_FD}, 0), CHAN_FD);
+    CHECK_EQ(guest_fd_add(&table, (GuestFdResource){.kind = GUEST_FILE_KERNEL, .ops = &chan_ops,
+                                                   .metadata = (void *)(intptr_t)HOST_FD}, 0), HOST_FD);
+    test.process.files = &files;
     kernel_futex_init(&futexes);
     kernel_wq_init(&chan.readers);
     chan.used = 0;
@@ -368,15 +381,15 @@ static void test_waits(void) {
     int64_t began = kernel_clock_monotonic_ns();
     memcpy(guest.out[0], "hi", 2);
     // A reads the channel before anyone wrote it.
-    Guest *a = guest_new((Step[]){call(NR_RECVFROM, 0, at(guest.in[0]), 8, 0)}, 1);
+    Guest *a = guest_new((Step[]){call(NR_READ, 0, at(guest.in[0]), 8, 0)}, 1);
     // B writes it after some guest code, then waits on words[0] until C wakes it.
-    Guest *b = guest_new((Step[]){spin(3), call(NR_SENDTO, 0, at(guest.out[0]), 2, 0),
+    Guest *b = guest_new((Step[]){spin(3), call(NR_WRITE, 0, at(guest.out[0]), 2, 0),
                                   futex(&guest.words[0], FUTEX_WAIT_, 0, NULL)}, 3);
     // C sleeps 30 ms, then wakes B.
     Guest *c = guest_new((Step[]){call(NR_NANOSLEEP, at(guest.sleep), 0, 0, 0),
                                   futex(&guest.words[0], FUTEX_WAKE_, 1, NULL)}, 2);
     // D waits for a host resource, which the idle primitive completes.
-    Guest *d = guest_new((Step[]){call(NR_RECVFROM, HOST_FD, at(guest.in[1]), 8, 0)}, 1);
+    Guest *d = guest_new((Step[]){call(NR_READ, HOST_FD, at(guest.in[1]), 8, 0)}, 1);
     // E's futex wait times out after 20 ms.
     Guest *e = guest_new((Step[]){futex(&guest.words[1], FUTEX_WAIT_, 0, guest.timeout)}, 1);
     // F waits on words[2] for good; G's signal, which F has a handler for, ends the wait.
@@ -439,14 +452,14 @@ static void test_freeze(void) {
     memcpy(guest.out[1], "x", 1);
     // P reads the channel; R waits on words[3]; Q runs guest code until the thaw, then writes the
     // channel and wakes R. The freeze comes while P and R are parked and Q runs.
-    Step receive_again = call(NR_RECVFROM, 0, at(guest.in[2]), 8, 0);
+    Step receive_again = call(NR_READ, 0, at(guest.in[2]), 8, 0);
     receive_again.restart = 1;
     Guest *p = guest_new(&receive_again, 1);
     Step wait_again = futex(&guest.words[3], FUTEX_WAIT_, 0, NULL);
     wait_again.restart = 1;
     Guest *r = guest_new(&wait_again, 1);
     Guest *q = guest_new((Step[]){{.kind = SPIN, .slices = -1, .until = &thawed},
-                                  call(NR_SENDTO, 0, at(guest.out[1]), 1, 0),
+                                  call(NR_WRITE, 0, at(guest.out[1]), 1, 0),
                                   futex(&guest.words[3], FUTEX_WAKE_, 1, NULL)}, 3);
     KernelSchedTimer timer = {0};
     kernel_sched_timer_add(&sched, &timer, kernel_clock_monotonic_ns() + 5 * MS, freeze_soon);
@@ -471,7 +484,7 @@ static void test_execve(void) {
     Guest *m = guest_new((Step[]){spin(2), call(NR_EXECVE, 0, 0, 0, 0)}, 2);
     Guest *s1 = guest_new((Step[]){spin(1000000)}, 1);                           // in guest code
     Guest *s2 = guest_new((Step[]){futex(&guest.words[4], FUTEX_WAIT_, 0, NULL)}, 1); // a futex wait
-    Guest *s3 = guest_new((Step[]){call(NR_RECVFROM, 0, at(guest.in[3]), 8, 0)}, 1);  // the channel
+    Guest *s3 = guest_new((Step[]){call(NR_READ, 0, at(guest.in[3]), 8, 0)}, 1);  // the channel
 
     kernel_sched_run(&sched);
 

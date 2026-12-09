@@ -151,8 +151,10 @@ The discard test keeps one restorable image while repeatedly unlinking other ima
 
 On a logged-in Apple Silicon Mac, run the Wayland protocol fixture through the CLI on both architectures. It verifies that the guest receives the runtime socket, completes a Wayland round trip and gets `ECONNREFUSED` for an unbound abstract socket. Set `ZIG` to the compiler path if it is outside `PATH`.
 
+These need `vmia run --gui`, which macOS's `vmia` does not have yet (`runtime/refactor/31-cli.md`,
+section 7, step 4); until then they fail.
+
 ```sh
-sh runtime/macos/build_cli.sh ./vmia
 sh tests/gui/e2e/wayland_cli.sh ./vmia linux/amd64 /path/to/alpine-x64
 sh tests/gui/e2e/wayland_cli.sh ./vmia linux/arm64 /path/to/alpine-arm64
 ```

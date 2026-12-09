@@ -11,13 +11,13 @@ root=$(CDPATH= cd -- "$here/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
-linker=${ELFRUN_ELF_LD:-ld.lld}
-if [ -z "${ELFRUN_ELF_LD:-}" ] && ! command -v "$linker" >/dev/null && command -v rustc >/dev/null; then
+linker=${VMIA_ELF_LD:-ld.lld}
+if [ -z "${VMIA_ELF_LD:-}" ] && ! command -v "$linker" >/dev/null && command -v rustc >/dev/null; then
     sysroot=$(rustc --print sysroot)
     linker="$sysroot/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/ld.lld"
 fi
 if ! command -v "$linker" >/dev/null; then
-    printf '%s\n' 'Set ELFRUN_ELF_LD to an ELF-capable LLD executable.' >&2
+    printf '%s\n' 'Set VMIA_ELF_LD to an ELF-capable LLD executable.' >&2
     exit 2
 fi
 
@@ -27,7 +27,7 @@ check_arm64() {
         "$out/arm64.o" -o "$out/arm64.elf" || return
     sh "$root/runtime/build.sh" "$out/arm64-worker" || return
     code=0
-    output=$("$out/arm64-worker/elfrun" run "$out/arm64.elf" ok) || code=$?
+    output=$("$out/arm64-worker/vmia" run --root "$out:ro" /arm64.elf ok) || code=$?
     if [ "$code" -ne 23 ] || [ "$output" != 'static entry ok' ]; then
         printf 'Linux arm64 smoke failed (status %s, stdout %s)\n' "$code" "$output" >&2
         return 1
@@ -41,6 +41,6 @@ check_arm64 || arm_status=$?
 
 amd_status=0
 printf '\n%s\n' 'Linux amd64'
-ELFRUN_ELF_LD="$linker" sh "$here/rosetta_smoke.sh" "$@" || amd_status=$?
+VMIA_ELF_LD="$linker" sh "$here/rosetta_smoke.sh" "$@" || amd_status=$?
 
 [ "$arm_status" -eq 0 ] && [ "$amd_status" -eq 0 ]

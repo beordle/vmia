@@ -29,6 +29,7 @@
 #include "core/host_sync.h"
 #include "core/instance/lease.h"
 #include "core/fs/mount_space.h"
+#include "core/net/dns_cache.h"
 #include "core/net/dns_map.h"
 #include "core/net/loopback.h"
 #include "core/net/socket_state.h"
@@ -39,6 +40,7 @@
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
 #include "core/tty/pty.h"
+#include "core/snapshot/session_coord.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -109,6 +111,11 @@ struct Instance {
     _Atomic uint64_t *darwin_display_mode; // width | (height << 16) | (scale << 32)
     KernelDarwinClipboard *darwin_clipboard;
     KernelDarwinHostPorts *darwin_host_ports;
+    // The GPU (core/gpu/virtgpu.h), host state of this process that the worker made: NULL where the
+    // instance has none, and then there is no /dev/dri.
+    struct KernelGpu *gpu;
+    // Audio playback device (/dev/dsp, core/audio/dsp.h): NULL where the instance has none.
+    struct KernelAudio *audio;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
     // One operation on the instance's loopback network (core/net/loopback.h), which the
@@ -123,6 +130,12 @@ struct Instance {
     // (core/net/dns_map.h), one operation at a time under its lock. The egress handler reaches it through what it was given (kernel_egress_attach), and a
     // snapshot saves it.
     const KernelDnsMapAccess *dns_map;
+    // The instance's answer cache (core/net/dns_cache.h), likewise under its lock, which the egress
+    // handler is given too; and the wake point rung when one of its pending exchanges settles, which
+    // a query that waits for an identical one in flight watches (core/net/socket.c). A snapshot
+    // saves neither.
+    const KernelDnsCacheAccess *dns_cache;
+    KernelWakePoint *dns_settled;
     // The instance's message channels (core/instance/channel.h), its mount namespace (core/fs/mount_space.h)
     // and the open files of its FUSE mounts (core/fs/fuse/conn.h): state its processes share, in
     // memory they all map.
@@ -157,8 +170,6 @@ struct Instance {
     // A native transport that can outlive any one worker. The returned lifetime
     // handle may be inherited. On its last close the broker drops the retained transport.
     int (*hold_guarded_handle)(Instance *instance, int64_t handle, int64_t *id, int64_t *lifetime);
-    int (*replace_guarded_handle)(Instance *instance, int64_t id, int64_t handle);
-    int (*reap_guarded_handles)(Instance *instance);
     // Makes `handle`, a host handle this process owns (what import_handle and fetch_handle give),
     // an open file of the host's own kind (GUEST_FILE_NATIVE) with open flags `kflags` (KOPEN_*:
     // the access mode and status flags): what FUSE passthrough does its I/O with
@@ -217,6 +228,8 @@ struct Instance {
     KernelSharedFifos *fifos;
     // Its pseudo-terminals (core/tty/pty.h).
     KernelPtyArea *ptys;
+    // Multi-host-process snapshot session coordinator (core/snapshot/session_coord.h).
+    KernelSnapshotCoord *snapshot_coord;
     // This process's view of the instance's perf events (core/perf/perf.h).
     KernelPerf *perf;
     const KernelFifoInodeOps *fifo_inodes;
@@ -271,8 +284,11 @@ typedef struct {
     KernelPidTable processes;
     _Atomic uint32_t loopback_lock;
     _Atomic uint32_t dns_lock;
+    _Atomic uint32_t dns_cache_lock;
     KernelLoopbackTable loopback;
     KernelDnsMap dns;
+    KernelDnsCache dns_cache;  // transient: no snapshot saves it
+    KernelWakePoint dns_settled; // transient, as the wake area
     KernelChannelArea channels;
     KernelMountSpace mounts;
     KernelFuseShared fuse;
@@ -305,6 +321,7 @@ typedef struct {
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
     KernelCodeShare code_share; // host state too: the engine's shared translations (core/instance/code_share.h)
     KernelSysvArea sysv;        // System V IPC (core/ipc/sysvipc.h)
+    KernelSnapshotCoord snapshot_coord; // transient: multi-host-process checkpoint/restore coordinator
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
     // Last so a Windows instance can commit everything before the pipe buffers at startup.
@@ -324,6 +341,7 @@ typedef struct {
     Instance instance;
     KernelInstanceShared *shared;
     KernelDnsMapAccess dns_map; // Instance.dns_map: shared->dns under shared->dns_lock
+    KernelDnsCacheAccess dns_cache; // Instance.dns_cache: shared->dns_cache under shared->dns_cache_lock
     KernelProcessTable processes;
     KernelChannels channels;
     KernelFuseDevices fuse_devices;

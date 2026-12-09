@@ -14,7 +14,7 @@
 //   x16, x17, x30 and SP (the host address of its stack, as translated code has it).
 // - aarch64_threaded_cas*, aarch64_threaded_load_pair64: compare-and-swap and a 16-byte atomic read,
 //   which the tier's exclusives and its LSE emulation are made of (decision 3 of the document:
-//   LDXR/STXR as a CAS, as QEMU does).
+//   LDXR/STXR as a CAS).
 
 #include "shadow_abi.h"
 

@@ -39,9 +39,9 @@ typedef struct {
     // Reserves (MEM_RESERVE) `size` bytes for a fixed-address image (ET_EXEC) whose first page is
     // guest address `low`: returns where that page is on the host, or NULL when the image cannot
     // be placed. An address other than `low` lies inside a reservation the worker owns, which
-    // GuestMemory.fixed_backing maps and which the image only decommits when it goes. Without the
-    // hook a fixed image is reserved at its own address.
-    unsigned char *(*place_fixed)(uint64_t low, size_t size);
+    // GuestMemory.fixed_backing of `memory`, the image's, maps and which the image only decommits
+    // when it goes. Without the hook a fixed image is reserved at its own address.
+    unsigned char *(*place_fixed)(GuestMemory *memory, uint64_t low, size_t size);
     // Fills in a new vDSO page (core/task/vdso.h), such as its clock, before it gets its protection.
     void (*prepare_vdso)(void *page, size_t size);
     // The instance whose processes share program images (core/task/image.h); NULL: each process
@@ -109,11 +109,12 @@ int windows_image_exec_overlaps(const KernelProgram *program, const WindowsImage
 // an image that windows_image_exec_build builds beside and windows_image_exec_commit replaces.
 void windows_image_exec_clear(WindowsImage *image);
 
-// execve's end, after the engine dropped what it derived from `image`: `candidate` replaces
-// `image`, `next` replaces `program` (/proc/self shows it in `vfs`, unless NULL), the descriptors marked
-// close-on-exec close, and the signal dispositions of `task`'s process reset.
+// execve's end (KernelExecHost.replace), after the engine dropped what it derived from `image`:
+// `candidate` replaces `image`, and `next`, taken (left empty), replaces `program` (/proc/self shows
+// it in `vfs`, unless NULL). What else execve does at its point of no return is core's
+// (core/task/execve.c).
 void windows_image_exec_commit(WindowsImage *image, WindowsImage *candidate, KernelProgram *program,
-                               KernelProgram *next, KernelBuiltinMounts *vfs, GuestFdTable *files, KernelTask *task);
+                               KernelProgram *next, KernelBuiltinMounts *vfs);
 
 // Frees everything `image` maps and its region table.
 void windows_image_release(WindowsImage *image);
@@ -125,19 +126,18 @@ void windows_image_release(WindowsImage *image);
 // mappings that loader asks for in it, which are already there; any other private file mapping is
 // a copy. The address or a negative Linux errno.
 // A shared mapping of open file `file` (mmap's `args`, the descriptor unused): what a shared
-// mmap of a descriptor maps, and what shmat maps (GuestHost.map_file).
+// mmap of a descriptor maps, and what shmat maps (HostMem.map_file).
 int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *file, const uint64_t args[6]);
 int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, GuestFdTable *files,
                            const uint64_t args[6]);
 
 // The program a worker starts with (WindowsWorkerOptions.argv, whose first word is its path in
-// the guest), opened in the working directory the options name, planned for the loader's machine
-// and shown in /proc/self. Returns 0, -LINUX_ENOTDIR when the working directory is none of the
-// guest's, or the errno of opening and planning the program; the caller releases `program`
-// either way.
-int windows_image_open_program(const WindowsLoader *loader, const WindowsWorkerOptions *options, KernelFiles *files,
-                               KernelBuiltinMounts *vfs, KernelProgram *program);
-// Why windows_image_open_program failed, for the user; `buffer` holds what has no words here.
+// the guest, looked up in its PATH), opened in the working directory the options name: its file,
+// whose ELF header says the guest's machine, not planned yet. Returns 0, -LINUX_ENOTDIR when the
+// working directory is none of the guest's, or the errno of opening the program; the caller
+// releases `program` either way.
+int windows_image_find_program(const WindowsWorkerOptions *options, KernelFiles *files, KernelProgram *program);
+// Why the first program could not start, for the user; `buffer` holds what has no words here.
 const char *windows_image_open_failure(int error, char buffer[48]);
 
 #endif

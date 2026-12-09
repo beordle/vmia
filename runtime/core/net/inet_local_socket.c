@@ -72,8 +72,13 @@ static int host_vectors(const KernelInetLocalData *data, size_t done, int writin
         if (!length) continue;
         if (guest_memory_prefix(data->memory, (GuestAddress){base}, (size_t)length, access) != length)
             return -LINUX_EFAULT;
-        host[pieces++] = (KernelTransportIovec){guest_memory_data(data->memory, base), (size_t)length};
-        bytes += (size_t)length;
+        // One host vector a piece of it that lies on the host in one piece.
+        for (uint64_t at = 0; at < length && pieces < VECTORS;) {
+            size_t piece = guest_memory_piece(data->memory, base + at, (size_t)(length - at));
+            host[pieces++] = (KernelTransportIovec){guest_memory_data(data->memory, base + at), piece};
+            bytes += piece;
+            at += piece;
+        }
     }
     *count = pieces;
     *total = bytes;

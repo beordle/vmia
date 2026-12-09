@@ -31,6 +31,11 @@ void darwin_x86_shadow_start(X86ThreadState *state, uint64_t rip, uint64_t rsp);
 int darwin_x86_shadow_thread_stacks(X86ThreadState *state, DarwinX86ThreadStacks *stacks);
 void darwin_x86_shadow_release_stacks(DarwinX86ThreadStacks *stacks);
 _Noreturn void darwin_x86_shadow_run_thread(X86ThreadState *state);
+// On a host thread a host signal interrupted at `context` (its ucontext_t), in the handler: the
+// thread stops at its next safe point, where the host's safe_point runs (engine/shadow/x86_64.h,
+// "Safe points"): at once at a block entry, single-stepped (the trap flag) through the rest of its
+// block otherwise. Async-signal-safe; does nothing on a thread that runs no guest code.
+void darwin_x86_shadow_interrupted(void *context);
 // The state the calling host thread runs, or NULL.
 X86ThreadState *darwin_x86_shadow_current(void);
 

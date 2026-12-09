@@ -1,5 +1,6 @@
 #include "core/tty/pty.h"
 #include "core/task/sys_process.h"
+#include "core/task/ptrace.h"
 #include "core/task/timer.h"
 #include "core/task/sys_cred.h"
 #include "core/task/signalfd.h"
@@ -100,6 +101,7 @@ void kernel_process_show(KernelProcess *process, const KernelExec *program) {
 
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread) {
     kernel_cpu_forked(task->process);
+    kernel_ptrace_forked(task);
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
     task->process->pid = table->self = pid;
@@ -111,6 +113,12 @@ void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t 
 // ---- clone --------------------------------------------------------------------------------------
 
 static void store_tid(const GuestMemory *memory, uint64_t address, int32_t tid) {
+    // Not a word that a futex waits on (it may lie across two pieces), or memory not the process's
+    // own yet that there is no memory to copy (which guest_memory_write does not survive).
+    if ((address & 3) || guest_memory_own(memory, address, sizeof tid)) {
+        guest_memory_write(memory, address, &tid, sizeof tid);
+        return;
+    }
     __atomic_store_n((uint32_t *)guest_memory_data(memory, address), (uint32_t)tid, __ATOMIC_RELEASE);
 }
 
@@ -140,6 +148,11 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
     int32_t id = thread ? kernel_ptable_add_thread(table, process->pid, 0)
                         : kernel_ptable_add_child(table, 0, task->tid, (int)(flags & KERNEL_CSIGNAL), 0, child_options);
     if (id < 0) return id;
+    // Traced from its start when the caller's tracer asks for the event (Linux's ptrace_init_task),
+    // which the caller stops with once the child is made.
+    int32_t parent_tid = task->tid;
+    int event = kernel_ptrace_clone_event(thread ? flags & ~(uint64_t)KERNEL_CSIGNAL : flags);
+    if (!kernel_ptrace_inherit(task, id, event)) event = 0;
     // The child's credentials are the calling thread's, which may differ from its process's.
     int error = kernel_ptable_set_cred(table, id, kernel_task_cred(task));
     if (!error && (flags & KERNEL_CLONE_NEWUSER)) {
@@ -174,7 +187,7 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
         kernel_pidfd_cloned(guest_fd_get(files, pidfd));
         // A vfork child runs now, with a copy of the table unless CLONE_FILES shares it.
         KernelVforkChild *child = (flags & KERNEL_CLONE_VM) ? kernel_vfork_child(task->process) : NULL;
-        if (child && child->host.files != files) guest_fd_close(child->host.files, pidfd);
+        if (child && child->kernel_files.table != files) guest_fd_close(child->kernel_files.table, pidfd);
         // The parent's word, written once the child's memory is its own, as Linux writes it: a fork
         // child finds the word as it was (kernel_clone_guest checked that it can be written).
         if (!thread) store_tid(memory, request->pidfd, pidfd);
@@ -193,6 +206,9 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
     } else {
         kernel_ptable_set_host(table, id, made, 0); // its first thread tells its own (kernel_process_forked)
     }
+    // A vfork's stop is made now: the thread runs the child first, and the tracer sees the parent
+    // stopped meanwhile, as Linux's does.
+    if (event) kernel_ptrace_cloned(task, parent_tid, id, event, (flags & KERNEL_CLONE_VM) && !thread);
     if (flags & KERNEL_CLONE_PARENT_SETTID) store_tid(memory, request->parent_tid, visible);
     if ((flags & KERNEL_CLONE_CHILD_SETTID) && (thread || (flags & KERNEL_CLONE_VM)))
         store_tid(memory, request->child_tid, visible);
@@ -251,9 +267,11 @@ void kernel_process_exec(KernelTask *task, const KernelExec *program) {
         return;
     }
     robust_exit(task); // in the old program's memory, still there
+    int32_t former = task->tid;
     kernel_ptable_exec(table, task->process->pid, task->tid, program->path);
     kernel_process_show(task->process, program);
     kernel_task_set_tid(task, task->process->pid);
+    kernel_ptrace_exec(task, former);
     exec_credentials(task, program);
     kernel_task_name_after(task, program);
 }
@@ -768,13 +786,13 @@ int kernel_terminal_signal_reaches(const KernelProcess *process, uint32_t termin
 
 // ---- A fork child in the host process that forks (refactor/22-single-process.md, section 15) -----
 
-int kernel_process_fork_state(KernelTask *task, const GuestHost *host, KernelProcess *child, KernelTask *child_task,
+int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask *child_task,
                               GuestFdTable *table, KernelFiles *files, uint64_t flags) {
     KernelProcess *parent = task->process;
     guest_fd_table_init(table);
-    int error = kernel_files_inherit(host->kernel_files, files, table, 0);
+    int error = kernel_files_inherit(parent->files, files, table, 0);
     if (error) return error;
-    guest_fd_table_copy(host->files, table);
+    guest_fd_table_copy(parent->files->table, table);
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
         if (kernel_pidfd_cloning(guest_fd_get(table, fd))) guest_fd_close(table, fd);
     kernel_signal_inherit_actions(child, parent);

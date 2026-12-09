@@ -12,8 +12,7 @@
 // sleep can never release a lock that was not taken, nor keep one that was.
 //
 // Hosts provide only the primitives (core/host_sync.h). The order in which the locks are taken
-// is the hierarchy of core/event/waiter.h: the host's own lock (level 1, KERNEL_LOCKS_HOST only),
-// then mm (level 2), then files (level 4), then signals.
+// is the hierarchy of core/event/waiter.h: mm (level 2), then files (level 4), then signals.
 
 #include <stdint.h>
 
@@ -24,7 +23,7 @@ struct KernelTask;
 struct KernelProcess;
 
 // What a system call needs to hold while it runs. The class says what the call touches, not
-// which lock covers it: KernelLocks.mode turns a class into locks.
+// which lock covers it: the table below turns a class into locks.
 typedef enum {
     KSYS_LOCK_NONE,     // nothing shared: ids, constants, sched_yield, exit; futex, whose word what
                         // reads it takes a lock for (core/syscall_table.c)
@@ -59,35 +58,23 @@ typedef enum {
 // errno is so large).
 enum { KERNEL_RESTART_EXCLUSIVE = -0x7fff };
 
-typedef enum {
-    // The host takes its own locks around system calls; the dispatcher takes none and
-    // kernel_block_begin releases nothing. A zeroed KernelProcess is in this mode, which is how
-    // the workers that have not adopted KernelLocks yet run (Windows ARM64, macOS).
-    KERNEL_LOCKS_HOST,
-    // Classes take, each for the whole call (the Linux x86-64 and Windows x64 workers):
-    //   mm       read for MM_READ and SIGNAL; write for MM_WRITE and ALL
-    //   files    read for PATH and FILE; write for FD, MM_WRITE and ALL
-    //   signals  SIGNAL and ALL
-    // `files` stands in for the read side of `mm`: everything that changes the address space
-    // holds it for writing too, so a call that holds `files` either way finds the address space
-    // as it is without taking `mm` (KERNEL_HELD_MEMORY). A path call then costs one lock, as the
-    // single process lock did, not two: two atomic operations fewer for each stat. Which calls
-    // exclude which is the same as with `mm` taken too.
-    // The host's mapping code takes no lock of its own: the dispatcher holds `mm` for writing.
-    KERNEL_LOCKS_FINE,
-} KernelLocksMode;
+// What each class takes, for the whole call:
+//   mm       read for MM_READ and SIGNAL; write for MM_WRITE and ALL
+//   files    read for PATH and FILE; write for FD, MM_WRITE and ALL
+//   signals  SIGNAL and ALL
+// `files` stands in for the read side of `mm`: everything that changes the address space holds it
+// for writing too, so a call that holds `files` either way finds the address space as it is
+// without taking `mm` (KERNEL_HELD_MEMORY). A path call then costs one lock, as a single process
+// lock would, not two: two atomic operations fewer for each stat. Which calls exclude which is the
+// same as with `mm` taken too. The host's mapping code takes no lock of its own: the dispatcher
+// holds `mm` for writing. Every worker locks this way; a host's own locks (an engine's) are leaves
+// after these.
 
 typedef struct KernelLocks {
-    KernelLocksMode mode;
     KernelRwLock mm;      // level 2 of core/event/waiter.h: the address space
     KernelRwLock files;   // level 4: the mount table, cwd, umask, and the descriptor table's
                           // contents (what a descriptor names; GuestFdTable.lock adds one)
     KernelMutex signals;  // after files: the signal dispositions and the thread list
-    // KERNEL_LOCKS_HOST: the host's own process lock, which its threads hold around every system
-    // call, as the hooks that let go of it and take it back (the ones it hands core/ objects that
-    // sleep). Optional; with it, a worker thread that runs no system call (a snapshot's control
-    // thread, kernel_snapshot_take) holds it as a tracked lock (kernel_lock_host).
-    const KernelBlockHooks *host;
 } KernelLocks;
 
 // The locks a task holds, as KernelTask.locks_held records them.
@@ -95,11 +82,10 @@ enum {
     KERNEL_HELD_MM_READ = 1u << 1,
     KERNEL_HELD_MM_WRITE = 1u << 2,
     KERNEL_HELD_FILES = 1u << 3, // for writing
-    KERNEL_HELD_HOST = 1u << 4,  // KernelLocks.host, at level 1
     KERNEL_HELD_FILES_READ = 1u << 5,
     KERNEL_HELD_SIGNALS = 1u << 6,
-    // Any of these keeps the address space as it is (KERNEL_LOCKS_FINE: whatever changes it holds
-    // `files` for writing too): a thread that holds one reads guest memory without taking `mm`.
+    // Any of these keeps the address space as it is (whatever changes it holds `files` for
+    // writing too): a thread that holds one reads guest memory without taking `mm`.
     KERNEL_HELD_MEMORY = KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_FILES_READ,
 };
 
@@ -108,8 +94,8 @@ enum {
 // KERNEL_RESTART_EXCLUSIVE.
 int kernel_lock_files_shared(const struct KernelTask *task);
 
-// Initializes the locks of a process in `mode`, before any of its threads runs.
-void kernel_locks_init(KernelLocks *locks, KernelLocksMode mode);
+// Initializes the locks of a process, before any of its threads runs.
+void kernel_locks_init(KernelLocks *locks);
 
 // In the child of a host fork, on the thread that forked: makes the process's locks new, since
 // one that another thread of the parent held (an engine reading guest code under mm) would stay
@@ -121,13 +107,6 @@ void kernel_locks_after_fork(struct KernelTask *task);
 // after the held ones in the hierarchy; anything else, such as making a held read lock a write
 // lock, is a bug and ends the process with a message.
 void kernel_lock_acquire(struct KernelTask *task, KernelLockClass cls);
-
-// In KERNEL_LOCKS_HOST mode with KernelLocks.host, for a thread outside the host's system calls
-// that must hold what they hold (the control thread that freezes the process): takes the host's
-// lock and records it, so that kernel_block_begin lets go of it while the thread sleeps and
-// kernel_lock_release releases it. Does nothing in the other modes, or when `task` holds a lock
-// already; the dispatcher never takes it (the host takes it itself around a system call).
-void kernel_lock_host(struct KernelTask *task);
 
 // For a call that needs more than it holds where the order forbids taking the rest now (a write
 // lock of what it holds for reading): lets go of what `task` holds and takes the locks of `cls`,
@@ -162,15 +141,6 @@ void kernel_lock_drop(KernelLockHold hold);
 // at once are done, so that a signal sent to a thread seen sleeping interrupts its wait.
 void kernel_block_begin(struct KernelTask *task);
 void kernel_block_end(struct KernelTask *task);
-
-// The sleep of a system call that parked (core/event/park.h), outside any object's hooks: the
-// dispatcher has let go of the locks it took, and in KERNEL_LOCKS_HOST this lets go of the host's
-// own lock too, which the host holds around the call untracked, through KernelLocks.host (as
-// unlock_before_sleep would); the engine hears of it first. Returns what kernel_block_call_end
-// takes back. A thread that holds the host's lock tracked (kernel_lock_host) lets go of it in
-// kernel_block_begin as before.
-int kernel_block_call_begin(struct KernelTask *task);
-void kernel_block_call_end(struct KernelTask *task, int host_released);
 
 // The same for the task whose system call this host thread runs (kernel_current), for hooks
 // that take no argument (GuestSockets.unlock and .lock).

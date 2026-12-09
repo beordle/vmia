@@ -38,6 +38,12 @@ int64_t kernel_clock_realtime_ns(void);
 // monotonic clock does not advance while the host is asleep.
 int64_t host_clock_monotonic_ns(void);
 int64_t host_clock_realtime_ns(void);
+// The host's reading of Linux clock `clock` (CLOCK_REALTIME to CLOCK_BOOTTIME, 0 to 7), or its
+// resolution when `resolution`: seconds and nanoseconds in value. The monotonic clocks are the
+// host's own, without the guest's offset (kernel_clock_offset_ns); the coarse ones as of the last
+// tick, at most a millisecond behind; CLOCK_BOOTTIME goes on while the host sleeps, where the host
+// has such a clock. 0, or a negative Linux errno (EINVAL for a clock it does not have).
+int host_clock_sample(uint32_t clock, int resolution, int64_t value[2]);
 // The CPU time the calling host thread has used, in nanoseconds, and the page faults the host took
 // for it (minor, major), as perf's software counters count them (core/perf/perf.h). A host that
 // does not count faults per thread leaves them 0.
@@ -60,15 +66,19 @@ int kernel_clock_is_monotonic(uint32_t clock);
 int64_t kernel_clock_recheck_deadline_ns(int64_t target, int64_t now);
 
 struct KernelTask;
-// The host's clock `clock` (a Linux clock id) as clock_gettime reads it, or its resolution: the
-// host's own time, without the guest's offset (GuestHost.clock). 0 or a negative Linux errno.
-typedef int (*KernelClockSample)(uint32_t clock, int resolution, int64_t value[2]);
-// nanosleep(req, rem) and clock_nanosleep(clock, flags, req, rem), as Linux's: a signal the thread
-// can take ends them with EINTR, the time left in rem for a relative sleep; an absolute one on
-// CLOCK_REALTIME follows a change of that clock. Where the call may park (core/event/park.h) they
-// park, the end of a relative one fixed when it first ran.
+// nanosleep(request, remainder) and clock_nanosleep(clock, flags, request, remainder) with Linux's
+// semantics, on the guest's clocks: a handler ends them with EINTR (the time left at `remainder`
+// for a relative sleep), a signal that runs none does not; an absolute one on CLOCK_REALTIME
+// follows a change of that clock; the clocks that cannot sleep are EOPNOTSUPP. Where the call may
+// park (core/event/park.h) it parks, the end of a relative one fixed when it first ran; otherwise
+// the thread sleeps through HostThread.sleep_until where the host has it.
 int64_t kernel_nanosleep_guest(struct KernelTask *task, uint64_t request, uint64_t remainder);
-int64_t kernel_clock_nanosleep_guest(struct KernelTask *task, const uint64_t args[4], KernelClockSample sample);
+int64_t kernel_clock_nanosleep_guest(struct KernelTask *task, const uint64_t args[4]);
+// clock_gettime, clock_getres, gettimeofday and time: the guest's clocks, from the host's
+// (host_clock_sample) with the monotonic ones ahead by the guest's offset, and the process's own
+// CPU clocks (kernel_cpu_clock), with Linux's arguments.
+typedef enum { KERNEL_CLOCK_GETTIME, KERNEL_CLOCK_GETRES, KERNEL_GETTIMEOFDAY, KERNEL_TIME } KernelClockCall;
+int64_t kernel_clock_call(struct KernelTask *task, KernelClockCall call, const uint64_t args[6]);
 
 typedef struct {
     int64_t sec, usec;
@@ -81,7 +91,7 @@ typedef struct KernelRusage {
     int64_t counters[14];
 } KernelRusage;
 enum { KERNEL_RUSAGE_SELF = 0, KERNEL_RUSAGE_CHILDREN = -1, KERNEL_RUSAGE_THREAD = 1 }; // Linux's `who`
-// The host's resource usage (GuestHost.usage) of the calling process (KERNEL_RUSAGE_SELF), its
+// The host's resource usage (HostTask.usage, core/host.h) of the calling process (KERNEL_RUSAGE_SELF), its
 // calling thread (KERNEL_RUSAGE_THREAD) or its children waited for (KERNEL_RUSAGE_CHILDREN). 0 or
 // a negative Linux errno.
 typedef int (*KernelHostUsage)(struct KernelTask *task, int who, KernelRusage *out);

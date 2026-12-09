@@ -12,6 +12,7 @@
 // the worker sends is inside the mount it names, and refuses to change a read-only mount.
 
 #include "../../core/types.h"
+#include "core/instance/run_spec.h"
 #include "core/task/program.h"
 #include "../../core/fd/owner.h"
 #include "../posix/dir_fs.h"
@@ -21,10 +22,9 @@
 #define ROOTFS_PATH_MAX KERNEL_PATH_MAX
 
 // What a request asks. The file system queries are KernelFsOps calls (core/fs/fs.h) and the calls on
-// an open file that the sandbox keeps from the worker; the socket queries serve the guest's Unix
-// socket names (local_namespace.h).
+// an open file that the sandbox keeps from the worker.
 enum RootfsQuery {
-    ROOTFS_MOUNTS,   // which mounts exist, which of them are writable, which immutable
+    ROOTFS_MOUNTS,   // flags: a mount's index; the reply says how many there are, and that one's prefix and flags
     ROOTFS_OPEN,     // node, path, flags (KOPEN_*), mode: the open file in the reply's descriptor
     ROOTFS_STAT,     // node, path, flags (nonzero: do not follow)
     ROOTFS_STATFS,   // node, path
@@ -46,6 +46,9 @@ enum RootfsQuery {
     // target in the reply's path).
     ROOTFS_OPEN_WHOLE,
     ROOTFS_STAT_WHOLE,
+    // KernelFsOps.lookup: node, path (one name), flags (nonzero: a directory comes back as the
+    // reply's descriptor).
+    ROOTFS_LOOKUP,
     // The metadata block of a file (core/fs/hostfs.h): RECORD_READ of node, path; RECORD_FD of node,
     // which may be any open file of the mount (a marker file the worker opened); RECORD_WRITE of
     // node, path, the request's owner (flags nonzero: remove it). CHOWN: node, path, the owner's uid
@@ -58,13 +61,6 @@ enum RootfsQuery {
     // request's owner (the record), stage. A regular file comes back as the reply's descriptor; the
     // reply's outcome is KERNEL_HOSTFS_STAGES when the launcher must stage and was not let.
     ROOTFS_CREATE,
-    ROOTFS_SOCKET_BIND,    // node, path, the socket
-    ROOTFS_SOCKET_CONNECT, // node, path, the socket
-    ROOTFS_SOCKET_UNLINK,  // node, path
-    ROOTFS_SOCKET_NAME,    // path: the host path a guest socket is bound to
-    ROOTFS_SOCKET_BIND_INODE,    // guest sockaddr, inode key, socket
-    ROOTFS_SOCKET_CONNECT_INODE, // guest sockaddr, inode key, socket
-    ROOTFS_LOOKUP,   // one component and, if requested, an owned directory node
     ROOTFS_ROOT_DEVICE_STATUS, // read-only boot volume query on the configured lower root
     ROOTFS_SET_DIR_ATTRIBUTE, // open upper directory node, attribute kind and value
     ROOTFS_CHOWN_FD, // open file node, guest owner and mode
@@ -75,9 +71,24 @@ enum RootfsQuery {
     ROOTFS_QUERY_COUNT,
 };
 
-enum { ROOT_MOUNT, HOME_MOUNT, TMP_MOUNT, VOLUME_MOUNT, ROOT_UPPER_MOUNT, ROOTFS_MOUNT_COUNT };
-// The longest guest path a mount of the launcher's is at (ProxyFs.prefix, with its NUL).
+// The launcher's mounts, in the order rootfs_config_from_spec makes them: the root, its upper layer
+// (--upper) when there is one, /tmp, then each -v. The worker mounts each at its prefix, but an
+// upper layer: it goes over the mount before it, which has the same prefix, as an overlay
+// (core/fs/overlayfs.h).
+enum { ROOT_MOUNT = 0, ROOTFS_MOUNT_MAX = 16 };
+// The longest guest path a mount of the launcher's is at (ProxyFs.prefix, with its NUL), as long
+// as a mount table's (KernelMount.prefix).
 enum { ROOTFS_PREFIX_MAX = 64 };
+// What a mount is (RootfsMount.flags, and the ROOTFS_MOUNTS reply).
+enum {
+    ROOTFS_WRITABLE = 1u << 0,
+    ROOTFS_IMMUTABLE = 1u << 1, // nothing changes it while the guest runs: the worker indexes it (core/fs/indexfs.h)
+    ROOTFS_UPPER = 1u << 2,     // the writable layer over the mount before it
+    ROOTFS_SCRATCH = 1u << 3,   // the launcher's own directory: a restore takes another (KernelFsSnapshot.rebind)
+    ROOTFS_PACK = 1u << 4,      // a read-only ELFROOT3 rootfs pack (core/fs/imagefs.h), fd passed to worker
+    ROOTFS_PACK_URL = 1u << 5,  // remote http(s):// ELFROOT3 rootfs pack URL (opened by worker via HTTP Range)
+    ROOTFS_EMPTY = 1u << 6,     // an empty in-memory tmpfs root (--root scratch / unnamed)
+};
 
 // A directory of one launcher mount: a host descriptor of it, or -1 for the mount's root. The
 // descriptor is borrowed for the request.
@@ -95,12 +106,10 @@ typedef struct {
     KernelTimespec times[2];
     KernelOwner owner; // ROOTFS_RECORD_WRITE, ROOTFS_CHOWN (uid and gid), ROOTFS_CREATE
     int stage;         // ROOTFS_CREATE (KERNEL_HOSTFS_STAGE_*)
-    int socket; // ROOTFS_SOCKET_BIND and ROOTFS_SOCKET_CONNECT; -1 otherwise
 } RootfsRequest;
 
 typedef struct {
-    // A Linux errno for the file system queries, a host errno for the socket queries (socket.c
-    // translates those itself), as a positive number; 0 on success.
+    // A Linux errno, as a positive number; 0 on success.
     int error;
     // ROOTFS_OPEN_WHOLE and ROOTFS_STAT_WHOLE without an error: 0 for the answer, else
     // KERNEL_FS_WALK or KERNEL_FS_LINK (the link's target in `path`). ROOTFS_CREATE: 0, or
@@ -112,21 +121,22 @@ typedef struct {
         uint64_t root_device_status;
         uint64_t xattr_size;
         uint8_t code_digest[SHA256_DIGEST_BYTES];
-        char path[ROOTFS_PATH_MAX]; // READLINK, DESCRIBE and SOCKET_NAME, NUL-terminated
+        char path[ROOTFS_PATH_MAX]; // READLINK and DESCRIBE, NUL-terminated
         struct {
             int has; // 1 with `owner`, 0 when the file has none
             KernelOwner owner;
         } record; // RECORD_READ, RECORD_FD
         struct {
-            unsigned present, writable, immutable; // one bit per mount
+            unsigned count; // how many mounts there are
+            unsigned flags; // the asked one's (ROOTFS_WRITABLE ...), when it is one
+            char prefix[ROOTFS_PREFIX_MAX];
             DarwinBootCode boot_code;
-            char volume[ROOTFS_PREFIX_MAX];        // where VOLUME_MOUNT is, when it is present
         } mounts;
     };
 } RootfsReply;
 
-// The host errno of a negative Linux errno from a path lookup, for the socket queries and the other
-// callers that speak the host's errnos. Linux and Darwin share the numbers up to ERANGE.
+// The host errno of a negative Linux errno from a path lookup, for the callers that speak the
+// host's errnos. Linux and Darwin share the numbers up to ERANGE.
 int rootfs_host_error(int error);
 
 // ---- The worker's side --------------------------------------------------------------------------
@@ -138,39 +148,40 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
 
 // ---- The launcher's side ------------------------------------------------------------------------
 
-typedef struct LocalNamespace LocalNamespace;
 typedef struct InstanceJobs InstanceJobs;
 
 typedef struct {
-    const char *prefix; // where the guest sees it
+    char prefix[ROOTFS_PREFIX_MAX]; // where the guest sees it
+    unsigned flags;                 // ROOTFS_WRITABLE ...
     DirFs dir;
-    int present, writable;
-    int immutable; // nothing changes it while the guest runs: the worker indexes it (core/fs/indexfs.h)
+    int pack_fd;                    // open pack file descriptor when ROOTFS_PACK is set, else -1
 } RootfsMount;
 
 typedef struct {
-    RootfsMount mounts[ROOTFS_MOUNT_COUNT];
+    RootfsMount mounts[ROOTFS_MOUNT_MAX];
+    unsigned count;
     DarwinBootCode boot_code;
     char scratch[64]; // broker-owned mounts, removed at teardown
-    char volume[ROOTFS_PREFIX_MAX]; // VOLUME_MOUNT's prefix
 } Rootfs;
 
-// What an instance's guest sees of the host's directories: its root, /root (NULL: none), and one
-// more directory at a guest path of its own (NULL: none).
+// What an instance's guest sees of the host's directories: each host directory, where, and how.
+// /tmp is not one of them: rootfs_init adds it.
 typedef struct {
-    const char *root, *home;
-    int writable_root; // also with ELFRUN_WRITABLE_ROOT=1
-    const char *volume, *volume_guest;
-    int volume_writable;
+    struct {
+        const char *host, *guest;
+        unsigned flags; // ROOTFS_WRITABLE, ROOTFS_IMMUTABLE, ROOTFS_UPPER
+    } mounts[ROOTFS_MOUNT_MAX - 1];
+    unsigned count;
     int boot_darwin;
     int external_darwin_root;
 } RootfsConfig;
+// The host directories of `spec` (--root, --upper, -v) as a Darwin instance holds them. 0, or
+// EINVAL with why in `message`.
+int rootfs_config_from_spec(const RunSpec *spec, RootfsConfig *config, char *message, size_t capacity);
 
-// Mount the guest root, optional /root and volume, and /tmp. ELFRUN_ROOT_UPPER names a
-// writable directory over the read-only root. A supplied scratch directory belongs
-// to the launcher. Otherwise the broker creates and removes its own scratch directory. The root
-// is writable only as `config` says; with ELFRUN_ROOT_CACHE=immutable instead, nothing changes
-// it while the guest runs. Returns 0, or -1 with errno set.
+// Opens the directories of `config`, and /tmp after the root and its upper layer. A supplied
+// scratch directory belongs to the launcher. Otherwise the broker creates and removes its own
+// scratch directory. Returns 0, or -1 with errno set.
 int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory);
 int rootfs_boot_darwin(Rootfs *fs, const char *root);
 unsigned rootfs_darwin_sandbox_schema(const Rootfs *fs);
@@ -181,15 +192,7 @@ int rootfs_answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
 // Whether directory `node` is one of mount node.mount, as rootfs_answer needs of the nodes it is
 // given. Returns 0 or a negative Linux errno.
 int rootfs_check_node(const Rootfs *fs, RootfsNode node);
-// The guest path a socket at `path` below `node` is known by: its parent directory as the mount
-// resolves it, and its name. Returns 0 or a host errno.
-int rootfs_socket_key(const Rootfs *fs, RootfsNode node, const char *path, char key[ROOTFS_PATH_MAX]);
-// Whether something is at `path` below `node`, not following a final symbolic link. Returns 0 or
-// a host errno.
-int rootfs_exists(const Rootfs *fs, RootfsNode node, const char *path);
-
-// Answers one request waiting on `channel`: a file system or socket query, or a job call
-// (instance_jobs.h).
-void rootfs_serve(const Rootfs *fs, int channel, LocalNamespace *local, InstanceJobs *jobs);
+// Answers one request waiting on `channel`: a file system query, or a job call (instance_jobs.h).
+void rootfs_serve(const Rootfs *fs, int channel, InstanceJobs *jobs);
 
 #endif

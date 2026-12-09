@@ -44,8 +44,8 @@ enum {
     TOTAL_BLOCKS = 262144, // what statfs reports: 1 GiB of 4096-byte blocks
     PAGE = 4096,
     VIEW_MIN = 64 * 1024,
-    // An object's first capacity where the host fixes it (Windows): what the file may grow to
-    // before its bytes move to a bigger object.
+    // An object's first capacity where the host fixes it but only reserves it (Windows): what the
+    // file may grow to before its bytes move to a bigger object.
     CAPACITY_MIN = 1 << 20,
     // A mount's identity in an inode identity (GuestRegion.object): above any inode number.
     IDENTITY_SHIFT = 48,
@@ -244,13 +244,33 @@ static int view_of(KernelTmpFs *fs, uint32_t index, uint64_t need, unsigned char
     return 0;
 }
 
+// The coherence of node `index`'s object with the guests' shared mappings of it (core/host_memory.h):
+// before reading [offset, offset + length) through a view, and after writing it. Under the lock.
+static void fetch(KernelTmpFs *fs, uint32_t index, uint64_t offset, uint64_t length) {
+    TmpCached *slot;
+    if (length && node_at(fs, index)->object && !handle_of(fs, index, &slot))
+        host_memory_fetch(slot->handle, offset, length);
+}
+
+static void publish(KernelTmpFs *fs, uint32_t index, uint64_t offset, uint64_t length) {
+    TmpCached *slot;
+    if (length && node_at(fs, index)->object && !handle_of(fs, index, &slot))
+        host_memory_publish(slot->handle, offset, length);
+}
+
 // A new object for node `index` that holds `size` bytes, with the bytes of the one it has (if any)
 // copied over, which goes.
 static int new_object(KernelTmpFs *fs, uint32_t index, uint64_t size) {
     Node *node = node_at(fs, index);
-    uint64_t want = size < CAPACITY_MIN ? CAPACITY_MIN : size;
-    // Twice what it needs, where the host fixes the capacity: a file that keeps growing moves seldom.
-    if (want <= UINT64_MAX / 2) want *= 2;
+    // Twice what it needs, where the host fixes the capacity but only reserves it: a file that keeps
+    // growing moves seldom. Where the capacity is memory taken at once (WebAssembly), what it needs:
+    // a small file costs its own size, not 2 MiB (reserve() grows by half again, so appends move
+    // seldom all the same).
+    uint64_t want = size;
+    if (!host_memory_capacity_committed()) {
+        if (want < CAPACITY_MIN) want = CAPACITY_MIN;
+        if (want <= UINT64_MAX / 2) want *= 2;
+    }
     uint64_t key = 0, capacity = host_memory_capacity(want);
     int64_t handle, id;
     int error = host_memory_create(want, &handle);
@@ -268,8 +288,10 @@ static int new_object(KernelTmpFs *fs, uint32_t index, uint64_t size) {
         if (!(fresh.view = host_memory_map(handle, fresh.length))) error = -LINUX_ENOSPC;
         if (!error) error = host_memory_grow(handle, fresh.view, 0, size);
         unsigned char *old;
-        if (!error && node->object && node->size && !(error = view_of(fs, index, node->size, &old)))
+        if (!error && node->object && node->size && !(error = view_of(fs, index, node->size, &old))) {
+            fetch(fs, index, 0, node->size);
             memcpy(fresh.view, old, node->size);
+        }
     }
     TmpCached *slot = error ? NULL : cached(fs, index);
     if (!slot) {
@@ -324,6 +346,7 @@ static int resize(KernelTmpFs *fs, uint32_t index, uint64_t size) {
         if (!error) error = view_of(fs, index, size, &view);
         if (error) return error;
         memset(view + node->size, 0, size - node->size);
+        publish(fs, index, node->size, size - node->size);
     } else if (size < node->size && node->object) {
         // Where the host can, what the file no longer holds goes back to it.
         TmpCached *slot;
@@ -832,6 +855,7 @@ static int64_t file_pread_locked(TmpFile *file, void *buffer, size_t length, int
     unsigned char *view;
     int error = view_of(fs, file->node, (uint64_t)offset + length, &view);
     if (error) return error;
+    fetch(fs, file->node, (uint64_t)offset, length);
     memcpy(buffer, view + offset, length);
     return (int64_t)length;
 }
@@ -852,8 +876,10 @@ static int64_t file_pwrite_locked(TmpFile *file, const void *buffer, size_t leng
     if (!error) error = view_of(fs, file->node, end, &view);
     if (error) return error;
     // What the write leaves between the old end and itself reads as zero.
+    uint64_t from = (uint64_t)offset < node->size ? (uint64_t)offset : node->size;
     if ((uint64_t)offset > node->size) memset(view + node->size, 0, (size_t)((uint64_t)offset - node->size));
     memcpy(view + offset, buffer, length);
+    publish(fs, file->node, from, end - from);
     if (end > node->size) node->size = end;
     changed(node);
     return (int64_t)length;
@@ -926,10 +952,7 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
     if (is_directory(node) && whence != SET && whence != CURRENT) {
         result = -LINUX_EINVAL;
     } else if (whence == DATA || whence == HOLE) {
-        // Every byte of a file is data, and a hole is at its end.
-        if (offset < 0) result = -LINUX_EINVAL;
-        else if (offset >= size) result = -LINUX_ENXIO;
-        else result = next = whence == DATA ? offset : size;
+        result = next = kernel_seek_data_hole(size, offset, whence);
     } else if (whence >= SET && whence <= END) {
         int64_t base = whence == SET ? 0 : whence == CURRENT ? state->offset : size;
         if (!__builtin_add_overflow(base, offset, &next) && next >= 0) result = next;
@@ -1106,7 +1129,9 @@ static int memory_object_locked(KernelTmpFs *fs, uint32_t index, uint64_t end, i
     return 0;
 }
 
-static int file_memory_object(void *object, uint64_t end, int64_t *handle, uint64_t *capacity, uint64_t *inode) {
+static int file_memory_object(void *object, uint64_t end, uint64_t *offset, int64_t *handle, uint64_t *capacity,
+                              uint64_t *inode) {
+    (void)offset; // the file's bytes are the object's
     TmpFile *file = object;
     if (is_path_only(file)) return -LINUX_EBADF;
     if (is_darwin_shm(file->fs)) return -LINUX_ENODEV;
@@ -2000,7 +2025,9 @@ int kernel_tmpfs_store_check(const KernelTmpStore *store) {
 
 // The mount named `name` of the store, made with an empty root when the store has none: its
 // index, or a negative Linux errno. Under the lock.
-static int find_mount(KernelTmpFs *fs, const char *name, int make, uint32_t device) {
+// The mount of the store named `name`; with `make`, made when there is none, its root `root`'s
+// owner, permissions and times if given (kernel_tmpfs_attach_as), else root's with mode 01777.
+static int find_mount(KernelTmpFs *fs, const char *name, int make, uint32_t device, const KernelStat *root_as) {
     KernelTmpStore *store = fs->store;
     int free_slot = -1;
     for (int index = 0; index < KERNEL_TMPFS_MOUNTS; ++index) {
@@ -2021,28 +2048,37 @@ static int find_mount(KernelTmpFs *fs, const char *name, int make, uint32_t devi
         mount->name[0] = 0;
         return -LINUX_ENOSPC;
     }
-    node_at(fs, root)->uid = node_at(fs, root)->gid = 0;
+    Node *top = node_at(fs, root);
+    top->uid = top->gid = 0;
+    if (root_as) {
+        top->uid = root_as->uid;
+        top->gid = root_as->gid;
+        top->mode = MODE_DIRECTORY | (root_as->mode & 07777);
+        top->atime = root_as->atime;
+        top->mtime = root_as->mtime;
+        top->ctime = root_as->ctime;
+    }
     mount->root = root; // the mount holds the root's reference
     return free_slot;
 }
 
 static int setup(KernelTmpFs *fs, KernelTmpStore *store, Instance *instance, KernelProcessTable *table,
-                 const char *name, uint32_t device) {
+                 const char *name, uint32_t device, const KernelStat *root_as) {
     *fs = (KernelTmpFs){.store = store, .table = table, .instance = instance};
     if (!table) kernel_mutex_init(&fs->lock);
     lock(fs);
-    int mount = find_mount(fs, name, 1, device);
+    int mount = find_mount(fs, name, 1, device, root_as);
     unlock(fs);
     if (mount < 0) return mount;
     fs->mount = (uint32_t)mount;
     return 0;
 }
 
-int kernel_tmpfs_init(KernelTmpFs *fs) {
+static int init_as(KernelTmpFs *fs, const KernelStat *root_as) {
     KernelTmpStore *store = calloc(1, sizeof(*store));
     if (!store) return -LINUX_ENOMEM;
     kernel_tmpfs_store_format(store);
-    int error = setup(fs, store, NULL, NULL, "tmpfs", next_device++);
+    int error = setup(fs, store, NULL, NULL, "tmpfs", next_device++, root_as);
     if (error) {
         free(store);
         return error;
@@ -2050,6 +2086,8 @@ int kernel_tmpfs_init(KernelTmpFs *fs) {
     fs->owns_store = 1;
     return 0;
 }
+
+int kernel_tmpfs_init(KernelTmpFs *fs) { return init_as(fs, NULL); }
 
 // Lets go of a tmpfs of the process's own that nothing is open on.
 static void leave(KernelTmpFs *fs) {
@@ -2075,13 +2113,17 @@ int kernel_tmpfs_destroy(KernelTmpFs *fs) {
 }
 
 int kernel_tmpfs_attach(KernelTmpFs *fs, Instance *instance, const char *name) {
+    return kernel_tmpfs_attach_as(fs, instance, name, NULL);
+}
+
+int kernel_tmpfs_attach_as(KernelTmpFs *fs, Instance *instance, const char *name, const KernelStat *root) {
     const KernelBlockHooks *block = fs->store ? fs->block : NULL;
     int shared = instance && instance->tmpfs && instance->processes;
-    if (fs->store && !shared) return 0;
+    if (fs->store && (!shared || fs->store == instance->tmpfs)) return 0; // as asked already
     // Its names are another store's now: the cache knows them by the same file system.
     int error = kernel_tmpfs_destroy(fs);
     if (error) return error;
-    error = shared ? setup(fs, instance->tmpfs, instance, instance->processes, name, 0) : kernel_tmpfs_init(fs);
+    error = shared ? setup(fs, instance->tmpfs, instance, instance->processes, name, 0, root) : init_as(fs, root);
     if (error) return error;
     if (!shared) snprintf(mount_of(fs)->name, sizeof(mount_of(fs)->name), "%s", name);
     fs->block = block;
@@ -2098,7 +2140,7 @@ int kernel_tmpfs_memfd_create(Instance *instance, GuestFdTable *files, const Gue
 
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
     lock(&view);
-    int mount = find_mount(&view, "/dev/shm", 1, 0);
+    int mount = find_mount(&view, "/dev/shm", 1, 0, NULL);
     GuestFdResource resource = {0};
     if (mount < 0) error = mount;
     else {
@@ -2130,7 +2172,7 @@ int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, 
     if (!instance || !instance->tmpfs || !instance->tmpfs_rights_views || !instance->objects) return 0;
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
     lock(&view);
-    int mount = find_mount(&view, "/dev/shm", 1, 0), error = mount < 0 ? mount : 0;
+    int mount = find_mount(&view, "/dev/shm", 1, 0, NULL), error = mount < 0 ? mount : 0;
     KernelTmpFs *fs = error ? NULL : &instance->tmpfs_rights_views[mount];
     if (fs && !fs->store) {
         *fs = view;
@@ -2184,7 +2226,7 @@ static KernelTmpFs *segment_fs(Instance *instance, KernelTmpFs *view, int mount,
     }
     *view = (KernelTmpFs){.store = instance->tmpfs, .table = instance->processes, .instance = instance};
     lock(view);
-    if (mount < 0) mount = find_mount(view, name, make, 0);
+    if (mount < 0) mount = find_mount(view, name, make, 0, NULL);
     else if (mount >= KERNEL_TMPFS_MOUNTS || !instance->tmpfs->mounts[mount].name[0]) mount = -LINUX_ENOENT;
     if (mount < 0) {
         *error = mount;
@@ -2329,7 +2371,10 @@ int kernel_tmpfs_segment_write(Instance *instance, uint32_t mount, uint64_t ino,
     error = !index ? -LINUX_ENOENT : offset > UINT64_MAX - size ? -LINUX_EINVAL
                                                                  : view_of(fs, index, offset + size, &target);
     if (!error && offset + size > node_at(fs, index)->size) error = -LINUX_EINVAL;
-    if (!error) memcpy(target + offset, bytes, (size_t)size);
+    if (!error) {
+        memcpy(target + offset, bytes, (size_t)size);
+        publish(fs, index, offset, size);
+    }
     unlock(&view);
     return error;
 }
@@ -2400,6 +2445,7 @@ static int put_node(KernelTmpFs *fs, SnapshotWriter *out, uint32_t index) {
     unsigned char *view = NULL;
     int error = node->size ? view_of(fs, index, node->size, &view) : 0;
     if (error) return error;
+    fetch(fs, index, 0, node->size);
     if (is_type(node, MODE_LINK)) {
         snapshot_put_bytes(out, view, (size_t)node->size);
         return 0;

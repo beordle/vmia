@@ -13,6 +13,8 @@
 //   Windows  a section of the paging file made with SEC_RESERVE, of a fixed capacity: its pages
 //            are committed as the object grows, through any view, and every view of every process
 //            sees them (host/win32/memory.h maps such a section as a guest's shared mapping).
+//   WebAssembly  a block of the module's memory, of a fixed capacity taken whole when the object
+//            is made: a wasm memory reserves nothing (host/wasm/host_memory.c).
 //
 // A handle is the host's: a file descriptor (close-on-exec) or a HANDLE (not inheritable). The
 // object holds `capacity` bytes at most; a caller that needs more makes a new object and copies.
@@ -24,6 +26,10 @@
 // The capacity an object made for `requested` bytes has: UINT64_MAX where an object grows as far
 // as it is asked to (POSIX hosts), else `requested` rounded up to the host's allocation granularity.
 uint64_t host_memory_capacity(uint64_t requested);
+// 1 where an object's whole capacity is memory taken when it is made (WebAssembly), so that a
+// caller asks for no more than it will use; 0 where capacity costs nothing until it is grown into
+// (Windows reserves it, POSIX hosts have no limit).
+int host_memory_capacity_committed(void);
 // A new object, holding nothing yet, of host_memory_capacity(capacity) bytes.
 int host_memory_create(uint64_t capacity, int64_t *handle);
 // Makes [from, to) of the object usable, `view` being a view of it in this process
@@ -37,5 +43,15 @@ int host_memory_trim(int64_t handle, uint64_t size);
 void *host_memory_map(int64_t handle, uint64_t length);
 void host_memory_unmap(void *view, uint64_t length);
 void host_memory_close(int64_t handle);
+
+// Coherence of a view with the guest's shared mappings, where they are not the same memory. On Linux,
+// macOS and Windows a guest's MAP_SHARED mapping of an object maps the object itself, and these do
+// nothing. On the WebAssembly host a guest's mapping is in the guest's own window and holds its own
+// copy of the bytes, which the host keeps coherent with the object (host/wasm/memory.h, "Shared
+// mappings"): before code reads [offset, offset + length) of the object through a view, it calls
+// host_memory_fetch, which brings there what a guest wrote through its mapping; after it wrote that
+// range through a view, host_memory_publish, which shows it to every guest mapping of it.
+void host_memory_fetch(int64_t handle, uint64_t offset, uint64_t length);
+void host_memory_publish(int64_t handle, uint64_t offset, uint64_t length);
 
 #endif

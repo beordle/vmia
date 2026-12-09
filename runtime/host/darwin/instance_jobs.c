@@ -1,4 +1,5 @@
 #include "instance_jobs.h"
+#include "host_abilities.h"
 #include "../posix/ipc.h"
 #include "abi/darwin/iokit.h"
 #include "../posix/dialer_host.h"
@@ -10,7 +11,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <libproc.h>
 #include <limits.h>
 #include <mach/mach_time.h>
 #include <os/os_sync_wait_on_address.h>
@@ -64,7 +64,7 @@ static void jobs_exit(InstanceJobs *instance, int32_t pid) {
     kernel_ptable_exit(&instance->table, pid, 0);
     kernel_ptable_discard(&instance->table, pid);
     ++instance->death_epoch;
-    if (instance->restoring == pid) instance->restoring = 0;
+    if (instance->restoring == pid || instance->restoring == -1) instance->restoring = 0;
 }
 
 int instance_job_call(int broker, JobRequest request, int argument, JobReply *reply, int *file) {
@@ -75,20 +75,7 @@ int instance_job_call(int broker, JobRequest request, int argument, JobReply *re
 }
 
 static int child_cpu_times(pid_t child, int include_children, DarwinChildCpuTimes *times) {
-    struct rusage_info_v1 sample;
-    if (proc_pid_rusage(child, RUSAGE_INFO_V1, (rusage_info_t *)&sample)) return errno;
-    mach_timebase_info_data_t scale;
-    if (mach_timebase_info(&scale) != KERN_SUCCESS || !scale.denom) return EIO;
-    // libproc reports CPU time in Mach absolute-time units, including for zombies.
-    __uint128_t user = sample.ri_user_time;
-    __uint128_t system = sample.ri_system_time;
-    if (include_children) {
-        user += sample.ri_child_user_time;
-        system += sample.ri_child_system_time;
-    }
-    *times = (DarwinChildCpuTimes){.user_ns = (uint64_t)(user * scale.numer / scale.denom),
-                                    .system_ns = (uint64_t)(system * scale.numer / scale.denom)};
-    return 0;
+    return darwin_host_child_cpu_times(child, include_children, &times->user_ns, &times->system_ns);
 }
 
 int darwin_child_cpu_times(int broker, pid_t child, DarwinChildCpuTimes *times) {
@@ -471,26 +458,12 @@ static int guard_hold(InstanceJobs *jobs, int64_t id, int64_t *lifetime) {
     return 0;
 }
 
-static int replace_guarded_hold(InstanceJobs *jobs, const KernelBrokerRequest *request, pid_t sender, int argument) {
-    if (request->version != KERNEL_BROKER_VERSION || request->reserved) return -LINUX_EINVAL;
-    if (request->process != sender || broker_member(jobs, sender)) return -LINUX_EPERM;
-    if (!*guarded_hold(jobs, request->handle)) return -LINUX_EBADF;
-    int64_t replacement;
-    int error = broker_take(jobs, sender, -1, argument, &replacement);
-    if (error) return error;
-    error = kernel_broker_hold_replace(jobs->holds, &broker_host, jobs, request->handle, replacement);
-    if (error) broker_drop(jobs, replacement);
-    return error;
-}
-
 void instance_jobs_broker(InstanceJobs *jobs, const KernelBrokerRequest *request, int reply, int argument) {
     KernelBrokerReply response = {.error = -LINUX_ENOSYS, .handle = -1};
     int64_t handle = -1;
     pid_t sender;
     socklen_t size = sizeof(sender);
     if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &size)) response.error = -LINUX_EPERM;
-    else if (request->operation == KERNEL_BROKER_REPLACE_GUARDED)
-        response.error = replace_guarded_hold(jobs, request, sender, argument);
     else if (request->operation != KERNEL_BROKER_IMPORT) {
         KernelBrokerRequest shared = *request;
         if (shared.operation == KERNEL_BROKER_HOLD_GUARDED) shared.operation = KERNEL_BROKER_HOLD;
@@ -557,7 +530,7 @@ void instance_jobs_reap(InstanceJobs *instance) {
 
 static int register_process(InstanceJobs *instance, pid_t host, int32_t guest, int32_t creator,
                              unsigned options, uint64_t identity, struct timeval started) {
-    if (host <= 1 || guest <= 1) return EEXIST;
+    if (host <= 1 || guest < 1) return EEXIST;
     if (identity && instance->exit_watch_count == KERNEL_PID_SLOTS) return EAGAIN;
     int32_t added = kernel_ptable_add_child(&instance->table, guest, creator, LINUX_SIGCHLD, host, options);
     if (added < 0) return darwin_error(added);
@@ -585,13 +558,18 @@ static int register_process(InstanceJobs *instance, pid_t host, int32_t guest, i
 }
 
 int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest) {
-    if (instance->restoring) return EBUSY;
-    if (guest) {
+    if (!guest && instance->restoring) return EBUSY;
+    if (guest && !instance->restoring) {
         int32_t member;
         if (kernel_ptable_list(&instance->table, 0, 0, &member, 1)) return EBUSY;
     }
-    int error = register_process(instance, host, guest ? guest : host, 0, 0, 0, (struct timeval){0});
-    if (!error && guest) instance->restoring = guest;
+    int error = register_process(instance, host, guest > 0 ? guest : host, 0, 0, 0, (struct timeval){0});
+    if (error == EEXIST && guest > 0 && instance->restoring) {
+        // Multi-process session restore: leader already restored SNAPSHOT_PROCESS_TABLE with this
+        // peer's PID; bind the peer's host PID directly.
+        error = darwin_error(kernel_ptable_set_host(&instance->table, guest, host, 0));
+    }
+    if (!error && guest && !instance->restoring) instance->restoring = guest;
     return error;
 }
 
@@ -726,26 +704,21 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         return 0;
     }
     if (request->operation == JOB_CHECKPOINT_RESTORED) {
-        if (instance->restoring != sender) return EINVAL;
         instance->restoring = 0;
-        instance->restored = 1;
         return 0;
     }
-    if (request->operation == JOB_CHECKPOINT_REJECTED) {
-        instance->capture_rejected = 1;
-        return 0;
-    }
+    if (request->operation == JOB_CHECKPOINT_REJECTED) return 0;
     switch (request->operation) {
     case JOB_SERIAL_LIST:
         reply->serial_ports = instance->serial ? instance->serial->ports : 0;
         return 0;
     case JOB_SERIAL_OPEN:
-        return darwin_serial_open(instance->serial, request->serial_port, (unsigned)request->argument, file);
+        return host_serial_open(instance->serial, request->serial_port, (unsigned)request->argument, file);
     case JOB_SERIAL_IDENTIFY:
-        reply->value = (int32_t)darwin_serial_identify(instance->serial, argument);
+        reply->value = (int32_t)host_serial_identify(instance->serial, argument);
         return 0;
     case JOB_SERIAL_CONTROL: {
-        unsigned port = darwin_serial_identify(instance->serial, argument);
+        unsigned port = host_serial_identify(instance->serial, argument);
         if (!port || port != request->serial_port) return ENOTTY;
         if ((uint32_t)request->argument == KERNEL_TCGETS) return darwin_tty_get_mode(argument, &reply->mode);
         return darwin_serial_control(argument, (uint32_t)request->argument, request->target, &reply->value);

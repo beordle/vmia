@@ -1,0 +1,22 @@
+# Every variable of the caller's environment the runtime reads, "FILE VARIABLE" a line (paths
+# relative to runtime/; VARIABLE is * where the name is not written at the call). Settings come
+# from the command line (AGENTS.md; refactor/31-cli.md, section 3): tools/check_layout.sh fails on
+# a getenv (secure_getenv, _wgetenv, GetEnvironmentVariable) without a line here, and on a line
+# that no longer has its call.
+#
+# Two kinds. A fact of the host, which no command line says, may be added with a reason here.
+# The rest is macOS's display (display/), which no command line starts until --gui comes to
+# macOS's (refactor/31-cli.md, section 7, step 4): remove those lines, never add them.
+
+# Facts of the host.
+cli/install.c *                  # HTTPS_PROXY, NO_PROXY, SSL_CERT_FILE, SSL_CERT_DIR (refactor/34-fetch.md)
+cli/main.c VMIA_HOME             # the state directory, before any command is parsed
+host/posix/host_memory.c TMPDIR  # where anonymous shared memory is backed
+host/posix/state_dir.c HOME      # the default VMIA_HOME, on Linux and macOS
+host/win32/launcher.c *          # VMIA_HOME and the proxy variables, made UTF-8 for cli/
+host/win32/launcher.c LOCALAPPDATA
+
+# macOS's display, until --gui comes to its command line (refactor/31-cli.md, section 7, step 4):
+# remove lines, never add them.
+display/display_cocoa.m VMIA_GUI_DUMP_PNG
+display/display_cocoa.m VMIA_SCALE

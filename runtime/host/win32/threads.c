@@ -89,7 +89,7 @@ void windows_thread_clear_tid(WindowsGuestThread *thread, KernelFutexTable *fute
     const GuestMemory *memory = thread->task.process->memory;
     uint64_t address = thread->clear_tid;
     if (!address || (address & 3) ||
-        guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_WRITE) != sizeof(uint32_t))
+        guest_memory_piece_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_WRITE) != sizeof(uint32_t))
         return;
     __atomic_store_n((uint32_t *)guest_memory_data(memory, address), 0, __ATOMIC_RELEASE);
     kernel_futex_wake_word(futex, memory, address, 1);

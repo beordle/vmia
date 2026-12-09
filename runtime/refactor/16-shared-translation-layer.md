@@ -22,10 +22,10 @@
 | 代码区（code bank） | `engine/shadow/x86_64.c:x86_shadow_allocate_bank`、`x86_shadow_commit`、`bank_for` | `macos/fixed_native.c:allocate_bank`、`windows/aarch64_worker.c:allocate_bank`，表头 `arch/aarch64/shadow_emit.c:aarch64_build_bank_header` | x86 | x86 按需提交、可接管 AOT 的 bank（`x86_shadow_adopt_bank`） |
 | 写监视和失效 | `engine/shadow/x86_64.c:watch_page_locked`、`x86_shadow_write_fault`、`invalidate_range_locked` | `macos/fixed_native.c:arm_watch`、`handle_write_watch_fault`、`fixed_native_invalidate`；`windows/aarch64_worker.c:arm_watch_locked`、`invalidate_range_locked` | x86 | 状态机相同：写保护、首次写入时撤销翻译、恢复可写 |
 | 自修改代码的再翻译 | 失效后重新翻译 | `arch/aarch64/shadow_emit.c:aarch64_page_same_source`：源码页的摘要不变就复用旧翻译 | aarch64 | x86 可借用：JIT 反复写同一页而内容不变时省去再翻译（见“后续”） |
-| 故障到精确的 guest pc | `engine/shadow/x86_64.c:x86_shadow_catch_fault`、`find_instruction`、`x86_shadow_catch_exception` | `arch/aarch64/shadow_emit.c:aarch64_shadow_guest_pc`（`offset_map`）；故障投递 `engine/shadow/aarch64.h:aarch64_shadow_trap_signal` | x86 | aarch64 的同步故障还不带 ESR（90-known-defects.md） |
+| 故障到精确的 guest pc | `engine/shadow/x86_64.c:x86_shadow_catch_fault`、`find_instruction`、`x86_shadow_catch_exception` | `arch/aarch64/shadow_emit.c:aarch64_shadow_guest_pc`（`offset_map`）；故障投递经 `AArch64ShadowHost.safe_point` 到 core 的 `kernel_thread_safe_point` | x86 | aarch64 的同步故障还不带 ESR（90-known-defects.md） |
 | 安全点、kick 和 steer | `engine/shadow/x86_64.c:x86_shadow_steer`、`x86_shadow_request_safe_point`；`windows/worker.c:kick_thread`、`linux/shadow.c:shadow_kick` | `arch/aarch64/shadow_emit.c:aarch64_shadow_guest_pc_exact`；`windows/aarch64_worker.c:kick_thread`；`macos/fixed_native.c:interrupt_guest`、`divert_to_signals` | x86 | aarch64 只在精确的指令起点改道（异步信号跳板），否则稍后重试 |
-| 安全点里的信号投递和停驻 | `windows/worker.c:shadow_safe_point`、`linux/shadow.c:safe_point` | `engine/shadow/aarch64.h:aarch64_shadow_safe_point`（两个 aarch64 worker 共用） | 相同 | 都是 `kernel_signal_deliver` 后 `kernel_signal_park` |
-| 冻结和停驻 | core 的 `kernel_signal_freeze`、`kernel_signal_park`；worker 在系统调用退出处停驻 | 同一套 core；Windows ARM64、macOS 在系统调用退出处停驻；HOST 锁模式下冻结者持 `KernelLocks.host`（`core/kernel_lock.c:kernel_lock_host`） | 相同 | 一份实现 |
+| 安全点里的信号投递和停驻 | `windows/worker.c:shadow_safe_point`、`linux/shadow.c:safe_point` | `AArch64ShadowHost.safe_point` → `core/task/guest_thread.h:kernel_thread_safe_point`（所有 worker 共用） | 相同 | 都是 core 的 `kernel_thread_safe_point` |
+| 冻结和停驻 | core 的 `kernel_signal_freeze`、`kernel_signal_park`；worker 在系统调用退出处停驻 | 同一套 core；Windows ARM64、macOS 在系统调用退出处停驻；冻结者持 SIGNAL 类的锁，等待时经 `kernel_block_begin` 放开 | 相同 | 一份实现 |
 | 系统调用跳板 | `windows/worker.c:x86_64_shadow_handle_syscall`、Linux 的同名函数 | `windows/aarch64_worker.c:aarch64_shadow_handle_syscall`、`macos/fixed_native.c:aarch64_shadow_handle_syscall` | 相同 | 汇编入口在 `arch/*/shadow_entry.S`，有意重复 |
 | 线程状态和上下文转换 | `engine/shadow/x86_64.c:x86_shadow_save_context`、`x86_shadow_load_context` | `engine/shadow/aarch64.h:aarch64_shadow_save_context`、`aarch64_shadow_load_context` | 相同 | 状态布局由汇编决定，有意重复 |
 | 快照恢复线程 | `engine/shadow/x86_64.c:x86_shadow_thread_restore`；`windows/worker.c:restore_thread`、`restore_guest` | `engine/shadow/aarch64.h:aarch64_shadow_thread_restore`；`windows/aarch64_worker.c:restore_thread`、`restore_guest` | x86 | 进程级部分共享（`windows/snapshot.c`、core） |
@@ -38,7 +38,7 @@
 | 领域 | x86-64 | aarch64 |
 | --- | --- | --- |
 | 快照恢复线程 | `engine/shadow/x86_64.c:x86_shadow_thread_restore` | `engine/shadow/aarch64.h:aarch64_shadow_thread_restore` |
-| 安全点 | `windows/worker.c:shadow_safe_point` | `engine/shadow/aarch64.h:aarch64_shadow_safe_point` |
+| 安全点 | `core/task/guest_thread.h:kernel_thread_safe_point` | 同左（经 `AArch64ShadowHost.safe_point`） |
 | steer 到精确 pc | `engine/shadow/x86_64.c:x86_shadow_steer` | `arch/aarch64/shadow_emit.c:aarch64_shadow_guest_pc_exact` |
 | kick | `windows/worker.c:kick_thread` | `windows/aarch64_worker.c:kick_thread` |
 | 恢复的线程 | `windows/worker.c:restore_thread` | `windows/aarch64_worker.c:restore_thread` |

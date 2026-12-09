@@ -2,6 +2,7 @@
 #define VMIA_CORE_DARWIN_SYSCALL_H
 
 #include "core/guest.h"
+#include "core/host.h"
 #include "core/instance/process_table.h"
 #include "abi/darwin/bootstrap.h"
 #include "abi/darwin/cache.h"
@@ -230,26 +231,26 @@ typedef struct {
     DarwinWorkqueue workqueue;
 } DarwinAbiState;
 
-GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task, const GuestHost *host,
+GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task,
                                         const DarwinHost *darwin,
                                         int64_t number, const uint64_t args[8], uint64_t *tls,
                                         uint64_t *second_result, DarwinThreadStart *continuation);
 int darwin_abi_errno(int error);
 int32_t kernel_darwin_wait_status(int32_t status);
-int kernel_darwin_spawn_apply(struct KernelTask *task, const GuestHost *host, const DarwinSpawnRequest *request);
+int kernel_darwin_spawn_apply(struct KernelTask *task, const DarwinSpawnRequest *request);
 uint64_t kernel_darwin_recover_pc(struct KernelTask *task, uint64_t pc);
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered);
 void kernel_darwin_fork(DarwinAbiState *state);
 void kernel_darwin_set_platform_code(struct KernelProcess *process, enum DarwinPlatformCode code);
-void kernel_darwin_poll_mach(struct KernelTask *task, const GuestHost *host, const DarwinHost *darwin);
+void kernel_darwin_poll_mach(struct KernelTask *task, const DarwinHost *darwin);
 uint32_t kernel_darwin_thread_port(DarwinAbiState *state);
 void kernel_darwin_discard_thread_port(DarwinAbiState *state, uint32_t name);
 int kernel_darwin_voucher_valid(DarwinAbiState *state, uint32_t name);
 DarwinPort *kernel_darwin_receive_port(DarwinAbiState *state, uint32_t name);
-int kernel_darwin_receive_message(struct KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+int kernel_darwin_receive_message(struct KernelTask *task, const DarwinHost *darwin,
                                    DarwinPort *port, uint64_t address,
                                    uint32_t capacity, uint32_t options, uint32_t *size);
-int kernel_darwin_ingest_mach(struct KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+int kernel_darwin_ingest_mach(struct KernelTask *task, const DarwinHost *darwin,
                               uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity);
 
 #endif

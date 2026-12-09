@@ -65,13 +65,13 @@ void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t 
 // parent's when the host gives none), becomes a copy of the process of `task` as Linux's fork makes
 // one, as kernel_vfork_start makes a vfork child's: the dispositions (cleared with
 // KERNEL_CLONE_CLEAR_SIGHAND), what the host ignores, the signal frames; a copy of the descriptor
-// table of `host` (the calls of `task`: its open file descriptions are shared, as fork shares them)
+// table of `task`'s process (its open file descriptions are shared, as fork shares them)
 // in `table`, without the pidfd the clone made (KERNEL_PIDFD_CLONING), and of its file state (working
 // directory, umask, mounts) in `files`. `child_task`, zeroed, becomes its first thread: the calling
 // thread's mask, credentials, seccomp filters, name and alternate stack; nothing pending, no timers.
 // The pid is the caller's to set (kernel_clone_task's). 0, or a negative Linux errno with nothing to
 // release.
-int kernel_process_fork_state(KernelTask *task, const GuestHost *host, KernelProcess *child, KernelTask *child_task,
+int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask *child_task,
                               GuestFdTable *table, KernelFiles *files, uint64_t flags);
 // What a fork child kernel_process_fork_state made holds, when it never ran or once it ended: its
 // file state, descriptor table and dispositions. The descriptors close first: what the child holds
@@ -198,7 +198,7 @@ int32_t kernel_current_pid(void);
 //   - every thread at once, as a signal's default action ends it (core/task/sys_signal.c), in the host's
 //     signal handler of the dying process, before the host's own default action; the Windows
 //     worker's SIGKILL is such a signal (it arrives through the process's mailbox), and so is a
-//     fatal fault of its engine or an exception nothing handles (worker/win32_x86_64.c);
+//     fatal fault of its engine or an exception nothing handles (host/win32/shadow_x86_64.c);
 //   - the process's keeper, for whatever the process left (SIGKILL on the Linux worker, a crash of
 //     the worker): a host process that shares the worker's address space, so the memory outlives
 //     the worker (host/linux/host_process.h). It walks once the worker is gone (kernel_process_robust_gone),

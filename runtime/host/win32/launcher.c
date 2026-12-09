@@ -11,11 +11,14 @@
 #include "dir_fs.h"
 #include "fork.h"
 #include "snapshot.h"
+#include "host/win32/postcopy_tcp.h"
+#include "core/snapshot/http_source.h"
 #include "core/linux_errno.h"
 #include "../../core/instance/launch.h"
 #include "../../core/net/dns.h"
 #include "../../core/net/egress.h"
 
+#include <limits.h>
 #include <objbase.h>
 #include <sddl.h>
 #include <userenv.h>
@@ -41,7 +44,7 @@ typedef enum { SANDBOX_APPCONTAINER, SANDBOX_NONE } SandboxMode;
 typedef struct {
     WindowsWorkerOptions worker;
     SandboxMode sandbox;
-    int network; // the AppContainer's network capabilities: unless the egress setting is deny
+    int network; // the AppContainer's network capabilities: unless the egress setting is deny and no port is published
     int audio;
     int audio_stats; // --debug shadow-stats: host audio reports its counters too
     WindowsSerialConfig serial;
@@ -199,10 +202,11 @@ static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launc
     const DWORD stream_names[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
     // The worker inherits these handles and no others: its options, the files and the instance they
     // name, and the standard streams.
-    HANDLE allowed[1 + 5 + WINDOWS_WORKER_MOUNTS + 3];
+    HANDLE allowed[1 + 6 + WINDOWS_WORKER_MOUNTS + 3];
     size_t count = 0;
     if (launch) {
-        const HANDLE named[] = {worker.rootfs, worker.instance, worker.snapshot, worker.control, worker.rootfs_upper};
+        const HANDLE named[] = {worker.rootfs, worker.instance, worker.snapshot, worker.control, worker.rootfs_upper,
+                                worker.ready};
         allowed[count++] = options;
         for (size_t index = 0; index < sizeof(named) / sizeof(named[0]); ++index)
             if (named[index] != INVALID_HANDLE_VALUE) allowed[count++] = named[index];
@@ -334,13 +338,44 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
             grouped = snapshot_session_read(data, size, &session);
             UnmapViewOfFile(data);
             if (grouped < 0) return report("invalid or unsupported snapshot format", ERROR_INVALID_DATA);
+        } else if (worker.start.restore_url && !strncmp(worker.start.restore_url, "tcp://", 6)) {
+            SnapshotPostCopySource *pc = calloc(1, sizeof(*pc));
+            SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
+            SnapshotSource src;
+            if (!pc || !sess_src || win32_postcopy_connect_tcp(worker.start.restore_url, &src, pc, NULL, 0) < 0) {
+                if (pc) snapshot_postcopy_client_destroy(pc);
+                free(pc); free(sess_src);
+                return report("connect to postcopy snapshot server", ERROR_INVALID_DATA);
+            }
+            grouped = snapshot_session_read_source(&src, sess_src);
+            if (grouped == 1) session = sess_src->session;
+            snapshot_session_source_release(sess_src);
+            snapshot_postcopy_client_destroy(pc);
+            free(sess_src); free(pc);
+            if (grouped < 0) return report("invalid or unsupported postcopy snapshot format", ERROR_INVALID_DATA);
+        } else if (worker.start.restore_url) {
+            SnapshotHttpSource *hsrc = calloc(1, sizeof(*hsrc));
+            SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
+            SnapshotSource src;
+            int allow_http = strncmp(worker.start.restore_url, "http://", 7) == 0;
+            if (!hsrc || !sess_src || snapshot_source_http_init(&src, hsrc, NULL, worker.start.restore_url, allow_http) < 0) {
+                if (hsrc) snapshot_source_http_destroy(hsrc);
+                free(hsrc); free(sess_src);
+                return report("open remote snapshot", ERROR_INVALID_DATA);
+            }
+            grouped = snapshot_session_read_source(&src, sess_src);
+            if (grouped == 1) session = sess_src->session;
+            snapshot_session_source_release(sess_src);
+            snapshot_source_http_destroy(hsrc);
+            free(sess_src); free(hsrc);
+            if (grouped < 0) return report("invalid or unsupported remote snapshot format", ERROR_INVALID_DATA);
         }
         DWORD error = windows_broker_open_with_serial(sid, &launch->serial);
         if (error) return report("make the instance's broker", error);
-        if ((error = windows_broker_set_egress(worker.egress))) return report("start the broker's dials", error);
+        if ((error = windows_broker_set_egress(worker.start.egress))) return report("start the broker's dials", error);
         // The broker makes every proxied connection with the setting's credentials; the worker
         // routes by the setting and keeps none.
-        if (worker.egress) kernel_egress_strip_credentials((char *)worker.egress);
+        if (worker.start.egress) kernel_egress_strip_credentials((char *)worker.start.egress);
         worker.instance = windows_broker_section();
         worker.broker = windows_broker_name();
     }
@@ -365,10 +400,15 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     int status = 0;
     for (unsigned i = 0; i < session.members && !status; ++i) {
         worker.snapshot_index = i;
-        if (i) worker.control = INVALID_HANDLE_VALUE;
+        if (i) {
+            // The first member has the instance's control channel, says when it runs and publishes its ports.
+            worker.control = worker.ready = INVALID_HANDLE_VALUE;
+            worker.start.ready = false;
+            worker.start.publish = (RunStrings){0};
+        }
         status = spawn_worker(sid, folder, program, launch, &worker, probe, &children[i]);
         if (!status) status = wait_restorer(children[i], &checkpoint->member[i]);
-        if (worker.trace) fprintf(stderr, "vmia: session member %u preparation status %d\n", i, status);
+        if (worker.start.trace) fprintf(stderr, "vmia: session member %u preparation status %d\n", i, status);
     }
     if (!status) {
         for (unsigned i = 0; i < SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
@@ -376,7 +416,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
             for (unsigned end = 0; end < 2; ++end) windows_broker_drop_lease(checkpoint->pipes[i].lease[end]);
         }
         InterlockedExchange(&checkpoint->phase, WIN_CHECKPOINT_RUN);
-        if (worker.trace) fputs("vmia: released the session\n", stderr);
+        if (worker.start.trace) fputs("vmia: released the session\n", stderr);
         if (!(status = serve_control(launch, children[0]))) status = wait_worker(children[0]);
         else windows_broker_end(125);
     } else {
@@ -482,6 +522,7 @@ static void close_request(Request *request) {
     for (size_t index = 0; index < worker->mount_count; ++index) close_handle(worker->mounts[index].root);
     close_handle(worker->snapshot);
     close_handle(worker->control);
+    close_handle(worker->ready);
     windows_control_release(&request->name);
     close_handle(request->launch.give);
     free(request->environment.items);
@@ -525,35 +566,25 @@ static int add_mount(WindowsWorkerOptions *worker, const RunMount *mount) {
     return 0;
 }
 
-// Whether the host path names a file rather than a directory.
-static int is_file(const char *path) {
-    wchar_t *wide = windows_wide_from_utf8(path);
-    DWORD attributes = wide ? GetFileAttributesW(wide) : INVALID_FILE_ATTRIBUTES;
-    free(wide);
-    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
-}
-
-// The guest's root (WindowsWorkerOptions). --root names a host directory, or on this host a file
-// that is a rootfs pack (core/fs/imagefs.h): the pack is never written, so what the guest changes
-// of it stays in memory and goes with the instance, or in the host directory --upper names; with
-// :ro the root is the pack alone. Of the images, this host has only `scratch` yet, an empty root
-// in memory.
+// The guest's root (WindowsWorkerOptions), as core puts it together (core/fs/root.h): a host
+// directory, handed to the worker as the host directory at "/"; a rootfs pack; or, for the image
+// `scratch` and a restore that names no root, nothing. --upper's directory takes what the guest
+// changes of either of the first two.
 static int set_root(WindowsWorkerOptions *worker, const RunSpec *spec) {
     if (run_spec_empty_root(spec)) return 0;
     const RunMount *root = &spec->root;
-    if (!is_file(root->host)) {
-        if (spec->upper) return fail("--upper over a directory is not available on this host yet: it goes with a rootfs pack");
-        return add_mount(worker, root);
-    }
-    if (root->immutable) return fail("--root %s: a rootfs pack never changes; :ro is the pack alone", root->host);
-    if (root->read_only && spec->upper) return fail("--upper takes what the guest changes of the root, which :ro forbids");
-    if ((worker->rootfs = open_host(root->host, 0)) == INVALID_HANDLE_VALUE)
-        return fail("cannot open the rootfs pack %s (0x%lx)", root->host, GetLastError());
-    if (!spec->upper) {
+    if (spec->root_kind == RUN_ROOT_DIRECTORY) {
+        if (add_mount(worker, root)) return -1;
+    } else if (!strncmp(root->host, "http://", 7) || !strncmp(root->host, "https://", 8)) {
+        worker->start.root_url = root->host;
         worker->rootfs_writable = !root->read_only;
-    } else if ((worker->rootfs_upper = open_host(spec->upper, 1)) == INVALID_HANDLE_VALUE) {
-        return fail("cannot open the upper directory %s (0x%lx)", spec->upper, GetLastError());
+    } else if ((worker->rootfs = open_host(root->host, 0)) == INVALID_HANDLE_VALUE) {
+        return fail("cannot open the rootfs pack %s (0x%lx)", root->host, GetLastError());
+    } else {
+        worker->rootfs_writable = !root->read_only;
     }
+    if (spec->upper && (worker->rootfs_upper = open_host(spec->upper, 1)) == INVALID_HANDLE_VALUE)
+        return fail("cannot open the upper directory %s (0x%lx)", spec->upper, GetLastError());
     return 0;
 }
 
@@ -562,7 +593,7 @@ static int set_root(WindowsWorkerOptions *worker, const RunSpec *spec) {
 static int set_dns(Request *request, const char *setting) {
     const char *path = kernel_dns_rules_file(setting);
     if (!path) {
-        request->launch.worker.dns = setting;
+        request->launch.worker.start.dns = setting;
         return 0;
     }
     HANDLE file = open_host(path, 0);
@@ -575,21 +606,22 @@ static int set_dns(Request *request, const char *setting) {
     const char *wrong = kernel_dns_rules_file_wrong(request->dns, read);
     if (wrong) return fail("--dns: cannot read the rules file %s: %s", path, wrong);
     request->dns[read] = 0;
-    request->launch.worker.dns = request->dns;
+    request->launch.worker.start.dns = request->dns;
     return 0;
 }
 
 // The egress setting (--egress), and with it the AppContainer's network capabilities, which the
-// setting alone decides (kernel_egress_reaches_outside), as it does on every host: the guest
-// reaches the network directly unless told otherwise, and deny keeps the worker off it as well. A
-// restore without --egress keeps the snapshot's setting, which the worker applies.
-static int set_egress(Request *request, const char *setting) {
+// setting decides (kernel_egress_reaches_outside), as it does on every host: the guest reaches the
+// network directly unless told otherwise, and deny keeps the worker off it as well, but for the
+// ports it publishes (-p), which host clients connect to. A restore without --egress keeps the
+// snapshot's setting, which the worker applies.
+static int set_egress(Request *request, const char *setting, int publishes) {
     if (setting && !(request->egress = _strdup(setting))) return fail("out of memory");
-    request->launch.worker.egress = request->egress;
+    request->launch.worker.start.egress = request->egress;
     KernelEgressConfig egress;
     const char *message = kernel_egress_parse(request->egress, &egress);
     if (message) return fail("--egress: %s", message);
-    request->launch.network = kernel_egress_reaches_outside(&egress);
+    request->launch.network = kernel_egress_reaches_outside(&egress) || publishes;
     SecureZeroMemory(&egress.proxy, sizeof(egress.proxy));
     return 0;
 }
@@ -615,50 +647,54 @@ static int read_spec(const RunSpec *spec, Request *request) {
     WindowsWorkerOptions *worker = &launch->worker;
     *worker = (WindowsWorkerOptions){
         .rootfs = INVALID_HANDLE_VALUE, .rootfs_upper = INVALID_HANDLE_VALUE, .instance = INVALID_HANDLE_VALUE,
-        .snapshot = INVALID_HANDLE_VALUE, .control = INVALID_HANDLE_VALUE,
+        .snapshot = INVALID_HANDLE_VALUE, .control = INVALID_HANDLE_VALUE, .ready = INVALID_HANDLE_VALUE,
     };
     request->name = (WindowsControlName){.pipe = INVALID_HANDLE_VALUE, .record = INVALID_HANDLE_VALUE};
     launch->give = INVALID_HANDLE_VALUE;
     launch->sandbox = strcmp(run_spec_sandbox(spec, &instance_host), "none") ? SANDBOX_APPCONTAINER : SANDBOX_NONE;
-    worker->debugc = spec->debug.count;
-    worker->debug = (char **)spec->debug.items;
+    // The instance's settings; the worker checks the ids (kernel_identity_setup), the instruction
+    // policy (x86_shadow_configure), the CPU against its own architecture's baselines and each port
+    // (kernel_loopback_parse_publish).
+    worker_start_of_instance(spec, &worker->start);
+    worker->start.publish = spec->publish;
+    worker->start.cwd = spec->cwd;
+    worker->start.user = spec->user;
     launch->audio = spec->audio;
     launch->audio_stats = debug_option("shadow-stats") != NULL;
 
     int error = set_root(worker, spec);
     for (size_t index = 0; !error && index < spec->mount_count; ++index) error = add_mount(worker, &spec->mounts[index]);
     if (!error) error = set_serials(launch, spec);
-    if (!error) error = set_egress(request, spec->egress);
+    if (!error) error = set_egress(request, spec->egress, spec->publish.count != 0);
     if (!error && spec->dns) error = set_dns(request, spec->dns);
     if (!error && run_spec_remap(spec, &request->remap)) error = fail("out of memory");
     if (error) return error;
-    worker->remap = request->remap;
+    worker->start.remap = request->remap;
     for (size_t index = 0; launch->audio && index < worker->mount_count; ++index) {
         const char *mount = worker->mounts[index].guest_path;
         if (!strcmp(mount, "/") || !strcmp(mount, "/tmp") || !strcmp(mount, "/tmp/.vmia-audio") ||
             !strncmp(mount, "/tmp/.vmia-audio/", sizeof("/tmp/.vmia-audio/") - 1))
             return fail("--audio needs the instance's own /tmp, which %s is in the place of", mount);
     }
-    worker->cwd = spec->cwd;
-    worker->trace = run_spec_trace(spec);
-    worker->user = spec->user; // the worker checks the ids (kernel_identity_setup)
-    worker->allow_setuid = spec->allow_setuid;
-    worker->insn_policy = spec->insn_policy; // and the policy (x86_shadow_configure)
 
     if (spec->restore) {
         // The snapshot has the program, its arguments, its environment and its CPU.
-        if ((worker->snapshot = open_host(spec->restore, 0)) == INVALID_HANDLE_VALUE)
+        worker->start.restore = true;
+        worker->start.restore_lazy = spec->restore_lazy;
+        worker->start.cpu = NULL;
+        if (strncmp(spec->restore, "http://", 7) == 0 || strncmp(spec->restore, "https://", 8) == 0 ||
+            strncmp(spec->restore, "tcp://", 6) == 0) {
+            worker->start.restore_url = spec->restore;
+            worker->snapshot = INVALID_HANDLE_VALUE;
+        } else if ((worker->snapshot = open_host(spec->restore, 0)) == INVALID_HANDLE_VALUE) {
             return fail("cannot open the snapshot %s (0x%lx)", spec->restore, GetLastError());
+        }
     } else {
-        // The worker checks the name, against its own architecture's baselines.
-        worker->cpu = spec->cpu;
         if (!(request->caller = caller_environment()) ||
             run_spec_environment(spec, request->caller, &request->environment))
             return fail("out of memory");
-        worker->argc = spec->argv.count;
-        worker->argv = (char **)spec->argv.items;
-        worker->envc = request->environment.count;
-        worker->environment = (char **)request->environment.items;
+        worker->start.argv = spec->argv;
+        worker->start.env = request->environment;
     }
     if (spec->name) {
         char message[CONTROL_MESSAGE_BYTES];
@@ -680,9 +716,116 @@ static int run_unsandboxed(const Launch *launch) {
     return launch_worker(NULL, NULL, program, launch, NULL);
 }
 
+// ---- vmia run -d (core/instance/launch.h) --------------------------------------------------------
+//
+// Windows has no fork: the process the instance stays with is a copy of this executable, started
+// as `vmia.exe --detached READY NAME WORD...` with the words of this command line, out of the
+// caller's console and process group, its standard input NUL and its output the log. READY is the
+// inherited write end of a pipe that the first worker says it runs on (WindowsWorkerOptions.ready);
+// NAME is the instance's, which the copy would otherwise choose anew (instance_detached_name).
+
+// In the copy: what its role's words said. INVALID_HANDLE_VALUE and NULL elsewhere.
+static struct {
+    HANDLE ready;
+    char *name;
+} detached = {INVALID_HANDLE_VALUE, NULL};
+// This command line's words, for the copy's.
+static int command_count;
+static wchar_t **command_words;
+
+const char *instance_detached_name(void) { return detached.name; }
+
+// What the copy wrote to the log, to this process's standard error.
+static void show_log(HANDLE log) {
+    char buffer[4096];
+    DWORD count;
+    if (SetFilePointer(log, 0, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) return;
+    while (ReadFile(log, buffer, sizeof(buffer), &count, NULL) && count) fwrite(buffer, 1, count, stderr);
+    fflush(stderr);
+}
+
+static int start_detached(const RunSpec *spec) {
+    SECURITY_ATTRIBUTES inherit = {.nLength = sizeof(inherit), .bInheritHandle = TRUE};
+    HANDLE wait_end = NULL, ready_end = NULL;
+    if (!CreatePipe(&wait_end, &ready_end, &inherit, 0) || !SetHandleInformation(wait_end, HANDLE_FLAG_INHERIT, 0))
+        return report("-d: make the pipe the instance says it runs on", GetLastError());
+    wchar_t *path = windows_wide_from_utf8(spec->log), *name = windows_wide_from_utf8(spec->name);
+    HANDLE log = path ? CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+                      : INVALID_HANDLE_VALUE;
+    DWORD error = path && name ? ERROR_SUCCESS : ERROR_NO_UNICODE_TRANSLATION;
+    if (!error && log == INVALID_HANDLE_VALUE) error = GetLastError();
+    HANDLE empty = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, NULL);
+    if (!error && empty == INVALID_HANDLE_VALUE) error = GetLastError();
+    CommandLine *command = calloc(1, sizeof(*command));
+    wchar_t program[ARGUMENT_LIMIT];
+    DWORD length = GetModuleFileNameW(NULL, program, ARGUMENT_LIMIT);
+    if (!error && (!length || length == ARGUMENT_LIMIT)) error = GetLastError();
+    int ok = !error && command && quote(command, program) && quote(command, L"--detached") &&
+             quote_handle(command, ready_end) && quote(command, name);
+    for (int index = 1; ok && index < command_count; ++index) ok = quote(command, command_words[index]);
+    if (!error && !ok) error = command ? ERROR_BUFFER_OVERFLOW : ERROR_NOT_ENOUGH_MEMORY;
+    // It inherits these handles and no others.
+    HANDLE allowed[] = {ready_end, log, empty};
+    STARTUPINFOEXW startup = {.StartupInfo = {.cb = sizeof(startup), .dwFlags = STARTF_USESTDHANDLES,
+                                              .hStdInput = empty, .hStdOutput = log, .hStdError = log}};
+    SIZE_T bytes = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &bytes);
+    startup.lpAttributeList = !error ? malloc(bytes) : NULL;
+    int initialized = startup.lpAttributeList && InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &bytes);
+    if (!error && (!initialized || !UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                          allowed, sizeof(allowed), NULL, NULL)))
+        error = GetLastError();
+    PROCESS_INFORMATION child = {0};
+    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    if (!error) {
+        // Out of the caller's job too, where it lets go (a terminal's job may end every process of it).
+        if (!CreateProcessW(program, command->value, NULL, NULL, TRUE, flags | CREATE_BREAKAWAY_FROM_JOB, NULL, NULL,
+                            &startup.StartupInfo, &child) &&
+            !CreateProcessW(program, command->value, NULL, NULL, TRUE, flags, NULL, NULL, &startup.StartupInfo, &child))
+            error = GetLastError();
+    }
+    if (initialized) DeleteProcThreadAttributeList(startup.lpAttributeList);
+    free(startup.lpAttributeList);
+    free(command);
+    free(path);
+    free(name);
+    CloseHandle(ready_end);
+    if (empty != INVALID_HANDLE_VALUE) CloseHandle(empty);
+    int status = 0;
+    if (error) {
+        status = report("-d: start the instance's process", error);
+    } else {
+        CloseHandle(child.hThread);
+        char byte;
+        DWORD count = 0;
+        if (ReadFile(wait_end, &byte, 1, &count, NULL) && count == 1) {
+            printf("%s\n", spec->name);
+        } else {
+            // It ended, or every process that held the pipe did, before it ran.
+            DWORD code = INSTANCE_FAILED;
+            WaitForSingleObject(child.hProcess, INFINITE);
+            GetExitCodeProcess(child.hProcess, &code);
+            show_log(log);
+            status = code ? (int)code : INSTANCE_FAILED;
+        }
+        CloseHandle(child.hProcess);
+    }
+    CloseHandle(wait_end);
+    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+    return status;
+}
+
 int instance_run(const RunSpec *spec) {
+    if (spec->detach && detached.ready == INVALID_HANDLE_VALUE) return start_detached(spec);
     Request request = {0};
     int result = read_spec(spec, &request);
+    // The copy -d started: its first worker says when it runs.
+    if (!result && detached.ready != INVALID_HANDLE_VALUE &&
+        !DuplicateHandle(GetCurrentProcess(), detached.ready, GetCurrentProcess(), &request.launch.worker.ready, 0, TRUE,
+                         DUPLICATE_SAME_ACCESS))
+        result = report("-d: hand the worker its pipe", GetLastError());
+    if (!result) request.launch.worker.start.ready = request.launch.worker.ready != INVALID_HANDLE_VALUE;
 #ifdef ELF_RUNTIME_ENGINE_TEST
     if (!result) result = run_unsandboxed(&request.launch);
 #else
@@ -730,11 +873,12 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
     free(caller);
     if (error) return fail("exec: %s", error == -LINUX_E2BIG ? "the arguments and environment are too long"
                                                              : "the request cannot be made");
-    // Without -i the process reads nothing: an empty standard input, as `docker exec` gives one.
-    HANDLE input = spec->interactive ? GetStdHandle(STD_INPUT_HANDLE)
-                                     : CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                                                   OPEN_EXISTING, 0, NULL);
-    if (!spec->interactive && input == INVALID_HANDLE_VALUE) {
+    // Without -i/-t the process reads nothing: an empty standard input.
+    bool take_stdin = spec->interactive || spec->tty;
+    HANDLE input = take_stdin ? GetStdHandle(STD_INPUT_HANDLE)
+                              : CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                            OPEN_EXISTING, 0, NULL);
+    if (!take_stdin && input == INVALID_HANDLE_VALUE) {
         free(request);
         return fail("exec: cannot open NUL (0x%lx)", GetLastError());
     }
@@ -742,13 +886,20 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
     char message[CONTROL_MESSAGE_BYTES + 64];
     int32_t status = 0;
     int result = windows_control_exec_request(state_dir, name, request, size, streams, &status, message, sizeof(message));
-    if (!spec->interactive) CloseHandle(input);
+    if (!take_stdin) CloseHandle(input);
     free(request);
     if (result == CONTROL_OK) return kernel_control_shell_status(status);
     return fail("%s", message);
 }
 
 int instance_list_devices(void) { return windows_audio_list_devices(); }
+
+// The workers are this executable, which wmain dispatches before the command line's main.
+int instance_role(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    return -1;
+}
 
 // %LOCALAPPDATA%\VMIA.
 const char *instance_default_state_dir(char *buffer, size_t size) {
@@ -786,6 +937,16 @@ int wmain(int argc, wchar_t **argv) {
         if (probe_file(argv[2])) return report("unsandboxed control cannot read marker", ERROR_ACCESS_DENIED);
         return run_sandbox(NULL, argv[2]);
     }
+    // The copy of `vmia run -d` (start_detached): its role's words, then the command's.
+    if (argc >= 4 && !wcscmp(argv[1], L"--detached")) {
+        if (!read_handle(argv[2], &detached.ready) || !(detached.name = windows_utf8_from_wide(argv[3])))
+            return report("invalid detached arguments", ERROR_INVALID_PARAMETER);
+        argv[3] = argv[0];
+        argv += 3;
+        argc -= 3;
+    }
+    command_count = argc;
+    command_words = argv;
     // The command (cli/main.c), whose words are UTF-8 on every host.
     char **words = calloc((size_t)argc + 1, sizeof(*words));
     for (int index = 0; words && index < argc; ++index)

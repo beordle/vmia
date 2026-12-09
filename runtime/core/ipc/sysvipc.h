@@ -27,28 +27,61 @@ struct SnapshotWriter;
 struct SnapshotReader;
 struct GuestMemory;
 
+#include "core/instance/instance_limits.h"
+
+#ifndef HOST_SYSV_MSGMNI
+#define HOST_SYSV_MSGMNI 32000
+#endif
+#ifndef HOST_SYSV_SEMMNI
+#define HOST_SYSV_SEMMNI 32000
+#endif
+#ifndef HOST_SYSV_SHMMNI
+#define HOST_SYSV_SHMMNI 4096
+#endif
+#ifndef HOST_SYSV_SEMS
+#define HOST_SYSV_SEMS (1 << 19)
+#endif
+#ifndef HOST_SYSV_UNDO_VALUES
+#define HOST_SYSV_UNDO_VALUES 65536
+#endif
+#ifndef HOST_SYSV_UNDOS
+#define HOST_SYSV_UNDOS 4096
+#endif
+#ifndef HOST_SYSV_MESSAGES
+#define HOST_SYSV_MESSAGES 65536
+#endif
+#ifndef HOST_SYSV_UNITS
+#define HOST_SYSV_UNITS 65536
+#endif
+#ifndef HOST_SYSV_WAITERS
+#define HOST_SYSV_WAITERS 1024
+#endif
+#ifndef HOST_SYSV_WAKES
+#define HOST_SYSV_WAKES 256
+#endif
+
 enum {
     // Linux's defaults (include/uapi/linux/{msg,sem,shm}.h): what IPC_INFO reports, and, but for
     // the pools below, what is enforced.
-    KERNEL_SYSV_MSGMNI = 32000,  // queues
+    KERNEL_SYSV_MSGMNI = HOST_SYSV_MSGMNI,  // queues
     KERNEL_SYSV_MSGMAX = 8192,   // bytes in one message
     KERNEL_SYSV_MSGMNB = 16384,  // a queue's default capacity in bytes (msg_qbytes)
-    KERNEL_SYSV_SEMMNI = 32000,  // semaphore sets
+    KERNEL_SYSV_SEMMNI = HOST_SYSV_SEMMNI,  // semaphore sets
     KERNEL_SYSV_SEMMSL = 32000,  // semaphores in a set
     KERNEL_SYSV_SEMOPM = 500,    // operations in one semop
     KERNEL_SYSV_SEMVMX = 32767,  // a semaphore's largest value
     KERNEL_SYSV_SEMAEM = 32767,  // the largest adjustment SEM_UNDO keeps
-    KERNEL_SYSV_SHMMNI = 4096,   // segments
+    KERNEL_SYSV_SHMMNI = HOST_SYSV_SHMMNI,   // segments
     // The pools: what this implementation holds at once, below Linux's limits. Beyond, semget
     // fails with ENOSPC, semop with SEM_UNDO with ENOMEM, and msgsnd waits as for a full queue.
-    KERNEL_SYSV_SEMS = 1 << 19,      // semaphores of every set (LTP's semget05 fills SEMMNI sets of 10)
-    KERNEL_SYSV_UNDO_VALUES = 65536, // SEM_UNDO adjustments of every (set, process)
-    KERNEL_SYSV_UNDOS = 4096,        // (set, process) pairs with SEM_UNDO adjustments
-    KERNEL_SYSV_MESSAGES = 65536,    // messages on every queue
+    KERNEL_SYSV_SEMS = HOST_SYSV_SEMS,      // semaphores of every set (LTP's semget05 fills SEMMNI sets of 10)
+    KERNEL_SYSV_UNDO_VALUES = HOST_SYSV_UNDO_VALUES, // SEM_UNDO adjustments of every (set, process)
+    KERNEL_SYSV_UNDOS = HOST_SYSV_UNDOS,        // (set, process) pairs with SEM_UNDO adjustments
+    KERNEL_SYSV_MESSAGES = HOST_SYSV_MESSAGES,    // messages on every queue
     KERNEL_SYSV_UNIT = 64,           // message bytes are kept in units of this many
-    KERNEL_SYSV_UNITS = 65536,       // 4 MiB of message bytes
-    KERNEL_SYSV_WAITERS = 1024,      // semop sleepers counted for GETNCNT and GETZCNT
-    KERNEL_SYSV_WAKES = 256,         // wake points, shared by the objects whose index they hash
+    KERNEL_SYSV_UNITS = HOST_SYSV_UNITS,       // 4 MiB of message bytes
+    KERNEL_SYSV_WAITERS = HOST_SYSV_WAITERS,      // semop sleepers counted for GETNCNT and GETZCNT
+    KERNEL_SYSV_WAKES = HOST_SYSV_WAKES,         // wake points, shared by the objects whose index they hash
     KERNEL_SYSV_MAGIC = 0x56535953,  // "SYSV"
     KERNEL_SYSV_VERSION = 1,
 };
@@ -209,7 +242,7 @@ static inline int32_t kernel_sysv_id(uint32_t index, uint16_t seq) {
 
 // The System V IPC system calls of `task`'s process, by the aarch64 numbers less 186 (msgget 0 ...
 // shmdt 11; core/syscall.c maps x86-64's onto them). `memory` is the guest's; shmat and shmdt map
-// through `map` (GuestHost.map_file) and `unmap` (munmap of the range). The result, or a negative
+// through `map` (HostMem.map_file) and `unmap` (munmap of the range). The result, or a negative
 // Linux errno.
 enum {
     KERNEL_SYSV_MSGGET, KERNEL_SYSV_MSGCTL, KERNEL_SYSV_MSGRCV, KERNEL_SYSV_MSGSND,

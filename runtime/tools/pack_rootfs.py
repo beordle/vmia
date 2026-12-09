@@ -2,7 +2,7 @@
 """Packs a directory or a tar archive into an ELFROOT3 rootfs image (runtime/core/fs/imagefs.h).
 
 pack_rootfs and pack_rootfs_tar are imported by tests/windows/fixtures.py, tools/wine_smoke.sh and
-tests/migrate/run.sh; cli/images.c writes the same format.
+tests/migrate/run.sh.
 """
 
 import os

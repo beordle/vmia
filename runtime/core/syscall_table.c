@@ -160,10 +160,11 @@
     BOTH(msync, 26, 227, MMR, 0)                                                   \
     BOTH(mincore, 27, 232, MMR, 0)                                                 \
     BOTH(madvise, 28, 233, MMW, 0)                                                 \
-    A64(mlock, 228, NONE, 0)                                                       \
-    A64(munlock, 229, NONE, 0)                                                     \
-    A64(mlockall, 230, NONE, 0)                                                    \
-    A64(munlockall, 231, NONE, 0)                                                  \
+    BOTH(mlock, 149, 228, MMW, 0)                                                  \
+    BOTH(munlock, 150, 229, MMW, 0)                                                \
+    BOTH(mlockall, 151, 230, MMW, 0)                                               \
+    BOTH(munlockall, 152, 231, MMW, 0)                                             \
+    BOTH(mlock2, 325, 284, MMW, 0)                                                 \
     BOTH(getrandom, 318, 278, MMR, BLOCK)                                          \
     /* Processes and threads */                                                    \
     BOTH(clone, 56, 220, ALL, 0)                                                   \

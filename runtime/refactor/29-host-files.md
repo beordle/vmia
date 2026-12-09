@@ -40,7 +40,7 @@
 | `/tmp` | 根目录的 | tmpfs，根是宿主目录时用根的（`mounts.c:122`） | 有实例时 launcher 的临时目录；没有实例时落在只读的根上 |
 | `/etc` 身份文件 | `KERNEL_BUILTIN_IDENTITY` | 同左 | 没有 |
 | `/dev` 回退 | 宿主 `/dev`（`linux_x86_64.c:1178`） | 无 | 根目录的 `dev/<name>` 加实例终端（`darwin_devices_ops`） |
-| 快照里的种类 | `dir`，按路径，可重新绑定 | `dir` | `darwin-dir`，身份是 `dev:ino`，只有 `/tmp` 可重新绑定（`proxy_fs.c:166`） |
+| 快照里的种类 | `dir`，按路径，可重新绑定 | `dir` | 原为 `darwin-dir`，身份是 `dev:ino`，只有 `/tmp` 可重新绑定；现在也是 `dir`，可重新绑定（第 6 节） |
 
 此外 macOS launcher 每个带目录节点的请求都用 `describe`（`F_GETPATH`）核对节点在挂载里（`rootfs_check_node`，`rootfs.c:75`），每个请求还要经 `SCM_RIGHTS` 传一次描述符。
 
@@ -277,7 +277,7 @@ launcher 的 `open` 照旧拒绝设备和 socket（`rootfs.c:97`–`98`，只交
 
 **列目录。** `read_entries` 每次一个请求，launcher 回一批（64 KiB，比本地的 8 KiB 大，摊薄往返）；`seek_entries(0)` 重新读，`rewinddir` 看到最新的内容。临时文件不要了。
 
-**并发。** 今天 `proxy_fs_ops` 没有 `concurrent`，每个文件系统调用都独占进程的表。客户端给每个线程一个请求槽（或带请求号的单通道），`hostfs` 就能是 `concurrent`。
+**并发。** `proxy_fs_ops` 现在是 `concurrent`：每个请求本来就带自己的应答 socketpair，broker 通道是 `SOCK_DGRAM`，所以线程可以同时发（31-cli.md"挂载"，为 `--upper` 的 overlay 而做）。
 
 **其余原语照搬。** `blob_get`/`blob_set` 让 macOS 有了 `chown`；`unnamed_create` 让它有了 `O_TMPFILE`；锁走实例锁表加 worker 里的宿主后备锁（4.1）。
 
@@ -296,7 +296,7 @@ launcher 的 `open` 照旧拒绝设备和 socket（`rootfs.c:97`–`98`，只交
 
 `locks=host` 这个选项不要了：后备锁默认就让宿主进程看见 guest 的锁。
 
-**没有实例的 worker**（Windows ARM64，`worker/win32_aarch64.c:330`；不带 `--instance` 的 macOS）：权威是进程内的锁表（`kernel_file_lock`，`file_lock.h:142`），单进程的 worker 只需要它；后备照样是原语表的 `lock`。Windows ARM64 的原语就是今天的 `file_locks.c`，所以它跨进程的锁原样保留。
+**没有实例的 worker**（Windows ARM64，`host/win32/shadow_aarch64.c:330`；不带 `--instance` 的 macOS）：权威是进程内的锁表（`kernel_file_lock`，`file_lock.h:142`），单进程的 worker 只需要它；后备照样是原语表的 `lock`。Windows ARM64 的原语就是今天的 `file_locks.c`，所以它跨进程的锁原样保留。
 
 ### 4.2 映射：`core` 选映射源，宿主只映射
 
@@ -409,7 +409,7 @@ typedef struct {
 | `runtime/host/darwin/launcher.c`（`--rootfs`、`--home` 的解析，216–246）、`host/darwin/rootfs.c:19`、`rootfs.h` | 同上，`ELFRUN_WRITABLE_ROOT`、`ELFRUN_ROOT_CACHE` | 交给 `core` 的解析 |
 | `runtime/worker/linux_x86_64.c`（`getenv("ELFRUN_ROOT…")`，1128–1150、1482） | 环境变量 | 命令行 |
 | `runtime/worker/darwin_x86_64.c:823`、`830`–`842`、`907` | `ELFRUN_ROOT`、`--bind-*`、`--rootfs*`、用法文字 | 新选项 |
-| `runtime/host/win32/launcher.c:523`（解析）、`634`、`656`–`669`（帮助文字）、`768`–`875`；`worker/win32_x86_64.c:1810`（注释）；`host/win32/mounts.h` | `--rootfs-writable`、`--rootfs-upper`、`--mount /=` | `--upper`、`--root` |
+| `runtime/host/win32/launcher.c:523`（解析）、`634`、`656`–`669`（帮助文字）、`768`–`875`；`host/win32/shadow_x86_64.c:1810`（注释）；`host/win32/mounts.h` | `--rootfs-writable`、`--rootfs-upper`、`--mount /=` | `--upper`、`--root` |
 | `runtime/tools/wine_smoke.sh:154`、`461`、`478`；`runtime/tools/wine_share.sh`；`tests/snapshot-compat/lib.sh:54`（`--mount '/=Z:\'`）、`add.sh` | `--mount '/=…'`、`--rootfs-writable`、`--rootfs-upper` | `--root`、`--upper tmpfs`、`--upper` |
 | `tests/linux/run.sh`（`ELFRUN_ROOT`、`ELFRUN_ROOT_CACHE`，554 起）、`tests/linux/smoke.c` | 环境变量 | 命令行 |
 | `tests/perf/runners.py`、`bench.py`、`README.md`；`tests/apps/apps.py`、`README.md`；`tests/migrate/run.sh` | `ELFRUN_ROOT*`、`--rootfs-upper` | 新选项 |
@@ -424,8 +424,8 @@ typedef struct {
 | | 之前 | 之后 |
 | --- | --- | --- |
 | 种类 | Linux、Windows `dir`；macOS `darwin-dir` | 全部 `dir`，`rebind = 1`，identity 是宿主路径（只用于消息） |
-| 恢复旧快照 | | `restore_mount` 把 `darwin-dir` 当 `dir` 接受（一张别名表）。旧 macOS 记录的 `rebind = 0`、identity 是 `dev:ino`，按 `dir` 处理会放宽挂载检查；但打开的文件仍逐个按 dev、ino 核对，所以换了目录的恢复仍会失败，除非用户 remap |
-| 跨宿主 | Linux ↔ Windows 已可（Windows `--remap`、Linux `ELFRUN_SNAPSHOT_REMAP`） | macOS 也可以；三处都是 `--remap` |
+| 恢复旧快照 | | 不接受：没有别名。macOS 以前记的 `darwin-dir` 只出现在没有公开过的快照里，恢复时照实报“不是 dir 种类”。macOS 的 identity 是根的 `device D, inode I`（worker 不知道启动器的宿主路径），只用于消息 |
+| 跨宿主 | Linux ↔ Windows 已可（Windows `--remap`、Linux `ELFRUN_SNAPSHOT_REMAP`） | macOS 也可以；三处都是 `--remap`（macOS 经 `WorkerSpec` 的 `remap=` 交给 worker）。**已做**（`host/darwin/proxy_fs.c` 的 `fs_snapshot`） |
 | 名字 | 快照只有 guest 路径，宿主编码与快照无关 | 不变 |
 
 **目录本身跨宿主。** 名字的编码由宿主卷的能力决定，但每个宿主都解码（2.4），所以一个在 Windows 上写的上层目录拷到 Linux 或 macOS 上名字仍对；在 Linux 上写的原样名字拿到 Windows 上靠"宿主建的名字"规则打开。元数据块跨宿主靠拷贝工具带不带 xattr/EA：`user.vmia.owner` 和 `VMIA.OWNER` 内容相同，名字不同，拷贝工具不转就丢属主和标记文件的类型（标记文件会变成内容是链接目标的普通文件）。这一点只写进文档，不做转换。
@@ -474,7 +474,7 @@ typedef struct {
 3. **overlayfs、indexfs 改成可并发**（各自的状态加自己的锁，与 tmpfs 一样），FUSE 的连接本来按请求排队，也标上。属于迁移的第 1 步之前的独立一步，各平台立刻受益。
 4. `io.walk-mt` 进性能门槛：4 线程每项的时间不得高于单线程 `io.walk` 的一半。
 
-做了的（第 1、3、4 条；第 2 条随迁移第 1 步）：`exclusive_mounts` 和 `kernel_files_concurrent` 删掉，分发器只看挂载命名空间是否过期（`kernel_files_current`）；解析器进入挂载点（根、cwd、dirfd、路径分量、`..`、链接目标）、按打开文件问挂载点（`node_of`、`describe_file`）和问挂载点的 fallback 时都经 `kernel_files_may_use`（`core/fd/files.h`），不可并发的才在改动任何东西之前返回 `KERNEL_RESTART_EXCLUSIVE`；`tests/core/test_resolve.c` 的 `test_shared_calls` 逐条核对。overlayfs 不加锁（层的调用可能放开进程的锁、期间可能 fork），共享的状态都是原子的一步，对上层的改动本来就要经得起共用上层的别的进程（`overlayfs.h` 的 "Threads"），层必须可并发；indexfs 本来就无锁发布，是否可并发取决于来源（`kernel_indexfs_ops_of`：macOS 的 `proxy_fs` 一个 IPC 通道，用不可并发的那一组）；imagefs 的文件和来源标上。FUSE 没有标：条目缓存把 lookup 分两步交给打开的文件（`lookup` 再 `take_lookup`，两次拿锁），中间别的线程会把它拿走，变成 ESTALE。第 4 条字面上在这台 4 核虚拟机上做不到：原生的 `io.walk-mt` 每项只比 `io.walk` 快约 1.2 倍（宿主的 dcache 上互相争），所以门槛要的是 2 倍和原生倍数里较小的那个，再除以门槛的噪声余量 1.25（`workloads.GATE_SCALING`，`tests/perf/README.md`）。
+做了的（第 1、3、4 条；第 2 条随迁移第 1 步）：`exclusive_mounts` 和 `kernel_files_concurrent` 删掉，分发器只看挂载命名空间是否过期（`kernel_files_current`）；解析器进入挂载点（根、cwd、dirfd、路径分量、`..`、链接目标）、按打开文件问挂载点（`node_of`、`describe_file`）和问挂载点的 fallback 时都经 `kernel_files_may_use`（`core/fd/files.h`），不可并发的才在改动任何东西之前返回 `KERNEL_RESTART_EXCLUSIVE`；`tests/core/test_resolve.c` 的 `test_shared_calls` 逐条核对。overlayfs 不加锁（层的调用可能放开进程的锁、期间可能 fork），共享的状态都是原子的一步，对上层的改动本来就要经得起共用上层的别的进程（`overlayfs.h` 的 "Threads"），层必须可并发；indexfs 本来就无锁发布，是否可并发取决于来源（`kernel_indexfs_ops_of`：macOS 的 `proxy_fs` 原来不可并发，用不可并发的那一组；它标上 `concurrent` 后用可并发的）；imagefs 的文件和来源标上。FUSE 没有标：条目缓存把 lookup 分两步交给打开的文件（`lookup` 再 `take_lookup`，两次拿锁），中间别的线程会把它拿走，变成 ESTALE。第 4 条字面上在这台 4 核虚拟机上做不到：原生的 `io.walk-mt` 每项只比 `io.walk` 快约 1.2 倍（宿主的 dcache 上互相争），所以门槛要的是 2 倍和原生倍数里较小的那个，再除以门槛的噪声余量 1.25（`workloads.GATE_SCALING`，`tests/perf/README.md`）。
 
 ### 7.2b ripgrep：整条路径的快路先落在 Linux，读不再经中转缓冲
 
@@ -569,7 +569,7 @@ typedef struct {
    | --- | --- | --- |
    | `worker/linux_x86_64.c:324` `map_open_file` | `host_file_fd(host)` | `kernel_file_host_handle(host)`（第 3 步再换成 `kernel_file_map_source`） |
    | `worker/linux_x86_64.c:834`（exec）、`1535`（新 worker 接手） | `&host_file_handoff` | 调用处不变：`kernel_handoff_put_files`/`kernel_handoff_get`（`core/task/exec_record.c`）先认 `hostfs` 的文件，用 `core` 自己的记录（新的记录标签：挂载前缀、句柄、描述 id、是否无名），其余照旧交给 `host->put`/`get`；`host_file.c:1307`–`1372` 的 `handoff_put` 里"有 owner 的文件"那一半删掉 |
-   | `host/win32/host_file.c:958` `windows_file_handoff`（`worker/win32_x86_64.c:1086` 的 `socket_handoff` 用） | Windows 的目录文件 | 同上，第 4 步：`core` 先认 `hostfs` 的文件 |
+   | `host/win32/host_file.c:958` `windows_file_handoff`（`host/win32/shadow_x86_64.c:1086` 的 `socket_handoff` 用） | Windows 的目录文件 | 同上，第 4 步：`core` 先认 `hostfs` 的文件 |
    | `host/darwin/rootfs.c:95` `open_entry` | `host_file_fd(&opened.resource)` | `kernel_file_host_handle(&opened.resource)`（第 5 步整个换成 `open` 原语） |
    | `host/darwin/memory_x86_64.c:326` | `host_file_fd(guest_resource_host_file(resource))` | `kernel_file_host_handle(guest_resource_host_file(resource))` |
    | `host/linux/signals.c:370` `async_host_fd`（O_ASYNC） | `host_file_fd(resource)` | `kernel_file_host_handle(resource)` |
@@ -595,7 +595,8 @@ typedef struct {
    | `tests/linux` 各处的 `/dev/tty`、`null`、`zero`、`full`、`urandom`、`std*`、`fd/`、`shm`、`fuse`、`net/tun` | 无：devfs 自己的 | 不变 |
    | `check_build.sh` L 的 LTP 和 gVisor 冒烟子集 | 可能有 `/dev/loop*`、`/dev/kmsg` 之类 | 这一步跑一遍；新失败的用例按名字列进已知失败表并写明原因，或在 runner 里加 `--host-dev` |
 
-   删除：`linux_x86_64.c` 的 `mount_file_systems`/`root_cache_policy`、`host/win32/mounts.c` 的大部分（留选项翻译）、`WindowsMountsRecord`、`darwin_guest.c` 的 `mount_file_systems`、`proxy_fs_mount`（第 5 步已删）、launcher 的 `ROOTFS_MOUNTS`。macOS 得到 `/etc` 身份文件。快照的 `darwin-dir` 别名在这一步加上。
+   删除：`linux_x86_64.c` 的 `mount_file_systems`/`root_cache_policy`、`host/win32/mounts.c` 的大部分（留选项翻译）、`WindowsMountsRecord`、`darwin_guest.c` 的 `mount_file_systems`、`proxy_fs_mount`（第 5 步已删）、launcher 的 `ROOTFS_MOUNTS`。macOS 得到 `/etc` 身份文件。（原计划这一步加快照的 `darwin-dir` 别名；后来定为不要别名，见第 6 节。）
+   **做了的一半：构建器。** `core/fs/mount_plan.{h,c}`：宿主把它打开的东西（宿主目录、镜像）作为 `KernelFsLayer` 放进 `KernelMountPlan`（根、上层、其余目录、`/dev` 下的宿主设备层），`kernel_mount_table_build` 按 5.1 的规则建其余的一切，四个入口（`worker/linux_x86_64.c`、`worker/wasm_x86_64.c`、`host/win32/mounts.c`、`host/darwin/darwin_guest.c` 加 `proxy_fs_open`）只剩打开来源。和 5.1 的声明不同的一点：声明里是 `KernelHostDirSource`（原语表加句柄），这里是已经打开的层，因为第 1 步的 `KernelHostDirOps` 还不存在（今天的 `hostfs` 包在各宿主的 `dir_fs` 上）；原语表落地之后，打开层这件事也可以挪进 `core`，计划的其余部分不变。规则现在对所有宿主一样：`/proc`、`/dev`（含 `/dev/shm` 和 core 的 `ptmx`、`pts/`）、`/sys`、`/sys/kernel/tracing`、`/etc` 身份文件永远挂；`/tmp` 在根是宿主目录（只读的也是，如同对它的绑定挂载）、或宿主在 `/tmp` 挂了目录时是那里的，根是镜像或空的时是实例的 tmpfs。这一条比 5.1 表里的"根可写且是宿主目录"窄：只读或 `immutable` 的根若换成 tmpfs，guest 看到的内容会随缓存方式变（`tests/linux/run.sh` 的 `shadow-immutable-walk-*` 要求 `immutable` 和 `trust` 两种根走出同一棵树）；`/run/udev` 在根里有这个目录时挂实例的 tmpfs；tmpfs 上层新建时取根的属主、模式和时间（`kernel_tmpfs_attach_as`）。因此 Windows 和 macOS 得到了 core 的伪终端（39-terminals.md 第 3 节），macOS 得到了 `/etc` 身份文件，wasm 得到了 tracefs 和 `/tmp` 的 tmpfs。没做的另一半：5.2 的统一选项和 `--host-dev`（Linux 的 `/dev` 仍默认回退到宿主），以及上面"删除"一句里的 `WindowsMountsRecord`、launcher 的 `ROOTFS_MOUNTS`。快照别名不做了：macOS 的宿主目录直接记为 `dir`（第 6 节）。
 7. **macOS 的 AF_UNIX 进 `core` 之后**（14-unix-sockets.md）：macOS 的 `/tmp` 改用规则里的 tmpfs，删除 launcher 的 `scratch`。
 
 要改的旧文档：

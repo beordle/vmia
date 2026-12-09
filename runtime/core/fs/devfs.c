@@ -6,7 +6,11 @@
 #include "../linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/shared_status.h"
+#include "core/host_sync.h"
+#include "core/audio/dsp.h"
+#include "core/gpu/virtgpu.h"
 #include "core/instance/camera.h"
+#include "core/instance/instance.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
 #include "core/tty/pty.h"
@@ -69,6 +73,20 @@ enum { FUSE_INO = 108 };
 
 static int fuse_path(const char *name) { return !strcmp(name, "fuse"); }
 
+// /dev/dri, the instance's GPU's (core/gpu/virtgpu.h) while it has one: 1 for the directory, 2 for
+// its render node.
+enum { DRI_DIRECTORY_INO = 111 };
+static int dri_path(const char *name) {
+    struct Instance *instance = current_instance();
+    if (!instance || !instance->gpu) return 0;
+    return !strcmp(name, "dri") ? 1 : !strcmp(name, KERNEL_GPU_NODE) ? 2 : 0;
+}
+
+static int dsp_path(const char *name) {
+    struct Instance *instance = current_instance();
+    return instance && instance->audio && !strcmp(name, KERNEL_AUDIO_NODE);
+}
+
 // /dev/tty is the caller's controlling terminal in the process table: one of the instance's
 // pseudo-terminals, or one the host opens (KernelDevFs.open_terminal); otherwise the host's own.
 static int tty_path(const KernelDevFs *fs, const char *name) {
@@ -98,7 +116,7 @@ static int pts_path(const KernelDevFs *fs, const char *name, uint32_t *number) {
 // them, are the host's devices.
 static int defines(const KernelDevFs *fs, const char *name) {
     uint32_t number;
-    return !*name || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) ||
+    return !*name || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || dri_path(name) ||
            (pts_path(fs, name, &number) && pts_path(fs, name, &number) != 3);
 }
 
@@ -129,9 +147,8 @@ static int64_t device_read(void *object, void *buffer, size_t length, unsigned o
         memset(buffer, 0, length);
         return (int64_t)length;
     case DEVICE_RANDOM: {
-        if (!device->fs->get_random) return -LINUX_EIO;
         size_t chunk = length > 256 * 1024 ? 256 * 1024 : length;
-        int error = device->fs->get_random(buffer, chunk);
+        int error = host_random_bytes(buffer, chunk);
         return error ? error : (int64_t)chunk;
     }
     }
@@ -202,6 +219,7 @@ static void device_close(void *object) {
 
 static const KernelFileOps device_ops = {
     .concurrent = 1,
+    .whole_transfers = 1,
     .scope = KSCOPE_PROCESS,
     .read = device_read,
     .write = device_write,
@@ -239,9 +257,11 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         unsigned serial_count = 0;
         for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port)
             serial_count += kernel_serial_has(fs->serial.ports, port);
-        bool camera = kernel_camera_generation(current_instance()) != 0;
-        KernelDirEntry *entries = malloc((count + serial_count + (unsigned)camera + (unsigned)pts +
-                                          (fs->write_console != NULL)) * sizeof(*entries));
+        bool camera = kernel_camera_generation(current_instance()) != 0, dri = dri_path("dri") != 0,
+             dsp = dsp_path(KERNEL_AUDIO_NODE) != 0;
+        KernelDirEntry *entries =
+            malloc((count + serial_count + (unsigned)camera + (unsigned)dri + (unsigned)dsp + (unsigned)pts +
+                    (fs->write_console != NULL)) * sizeof(*entries));
         if (!entries) return -LINUX_ENOMEM;
         memcpy(entries, fixed, sizeof(fixed));
         if (fs->write_console) entries[count++] = (KernelDirEntry){"console", 109, KERNEL_DT_CHR};
@@ -263,6 +283,12 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             kernel_camera_stat(&info);
             entries[count++] = (KernelDirEntry){"video0", info.ino, KERNEL_DT_CHR};
         }
+        if (dri) entries[count++] = (KernelDirEntry){"dri", DRI_DIRECTORY_INO, KERNEL_DT_DIR};
+        if (dsp) {
+            KernelStat info;
+            kernel_audio_stat(&info);
+            entries[count++] = (KernelDirEntry){KERNEL_AUDIO_NODE, info.ino, KERNEL_DT_CHR};
+        }
         return kernel_listing_open(&kernel_devfs_ops, fs, "", entries, count, 10, LINUX_TMPFS_MAGIC, kflags, out);
     }
     int fd = magic_link(name);
@@ -281,6 +307,30 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         return kernel_listing_open(&kernel_devfs_ops, fs, name, entries, 3, TUN_DIRECTORY_INO, LINUX_TMPFS_MAGIC, kflags, out);
     }
     if (tun_path(name) == 2) return -LINUX_ENODEV;
+    if (dri_path(name) == 1) {
+        KernelStat node;
+        kernel_gpu_stat(&node);
+        KernelDirEntry *entries = malloc(3 * sizeof(*entries));
+        if (!entries) return -LINUX_ENOMEM;
+        entries[0] = (KernelDirEntry){".", DRI_DIRECTORY_INO, KERNEL_DT_DIR};
+        entries[1] = (KernelDirEntry){"..", 10, KERNEL_DT_DIR};
+        entries[2] = (KernelDirEntry){"renderD128", node.ino, KERNEL_DT_CHR};
+        return kernel_listing_open(&kernel_devfs_ops, fs, name, entries, 3, DRI_DIRECTORY_INO, LINUX_TMPFS_MAGIC, kflags, out);
+    }
+    if (dri_path(name) == 2) {
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        if (kflags & KOPEN_PATH) return -LINUX_EOPNOTSUPP;
+        if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
+        *out = (KernelOpened){0};
+        return kernel_gpu_open(current_instance(), (unsigned)kflags, &out->resource);
+    }
+    if (dsp_path(name)) {
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        if (kflags & KOPEN_PATH) return -LINUX_EOPNOTSUPP;
+        if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
+        *out = (KernelOpened){0};
+        return kernel_audio_open(current_instance(), (unsigned)kflags, &out->resource);
+    }
     if (tty_path(fs, name)) {
         if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
         int64_t terminal = kernel_terminal_controlling(kernel_current);
@@ -407,6 +457,20 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
         out->rdev = ((uint64_t)out->rdev_major << 8) | out->rdev_minor;
         return 0;
     }
+    if (dri_path(name) == 1) {
+        out->ino = DRI_DIRECTORY_INO;
+        out->mode = 0040755u;
+        out->nlink = 2;
+        return 0;
+    }
+    if (dri_path(name) == 2) {
+        kernel_gpu_stat(out);
+        return 0;
+    }
+    if (dsp_path(name)) {
+        kernel_audio_stat(out);
+        return 0;
+    }
     if (fuse_path(name)) {
         out->ino = FUSE_INO;
         out->mode = 0020666u;
@@ -468,9 +532,9 @@ static int devfs_owns(void *instance, const GuestFdResource *file) {
 // A device file another process shared: the device its description names.
 static int devfs_adopt_description(void *fs_instance, struct Instance *instance, KernelObjectId id, uint64_t identity,
                                    GuestFdResource *out) {
+    const KernelDevFs *fs = fs_instance;
     // A directory has an identity (core/fs/kernfs.c); a device's description says which it is.
     if (identity) return kernel_generated_adopt(&kernel_devfs_ops, fs_instance, instance, id, identity, LINUX_TMPFS_MAGIC, out);
-    KernelDevFs *fs = fs_instance;
     Device *device = calloc(1, sizeof(*device));
     if (!device) return -LINUX_ENOMEM;
     int error = kernel_shared_status_adopt(&device->status, instance, id);

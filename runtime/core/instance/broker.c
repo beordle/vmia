@@ -166,7 +166,6 @@ int kernel_broker_hold_replace(KernelBrokerHolds *holds, const KernelBrokerHost 
     if (!error) host->drop(context, previous);
     return error;
 }
-
 // ---- Serving ------------------------------------------------------------------------------------
 
 static int32_t serve(const KernelBrokerHost *host, void *context, KernelBrokerHolds *holds, int64_t requester,

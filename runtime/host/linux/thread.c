@@ -74,6 +74,29 @@ long linux_host_call(const _Atomic uint32_t *interrupted, long number, const uin
     __attribute__((visibility("hidden")));
 extern const char linux_host_call_check[], linux_host_call_done[], linux_host_call_cancel[]
     __attribute__((visibility("hidden")));
+#if defined(__aarch64__)
+__asm__(".pushsection .text\n"
+        ".globl linux_host_call, linux_host_call_check, linux_host_call_done, linux_host_call_cancel\n"
+        ".hidden linux_host_call, linux_host_call_check, linux_host_call_done, linux_host_call_cancel\n"
+        ".type linux_host_call, @function\n"
+        "linux_host_call:\n"
+        "    mov x9, x0\n"
+        "    mov x8, x1\n"
+        "    mov x10, x2\n"
+        "    ldp x0, x1, [x10, #0]\n"
+        "    ldp x2, x3, [x10, #16]\n"
+        "    ldp x4, x5, [x10, #32]\n"
+        "linux_host_call_check:\n"
+        "    ldr w11, [x9]\n"
+        "    cbnz w11, linux_host_call_cancel\n"
+        "    svc #0\n"
+        "linux_host_call_done:\n"
+        "    ret\n"
+        "linux_host_call_cancel:\n"
+        "    mov x0, #-4\n"
+        "    ret\n"
+        ".popsection");
+#else
 __asm__(".pushsection .text\n"
         ".globl linux_host_call, linux_host_call_check, linux_host_call_done, linux_host_call_cancel\n"
         ".hidden linux_host_call, linux_host_call_check, linux_host_call_done, linux_host_call_cancel\n"
@@ -98,13 +121,20 @@ __asm__(".pushsection .text\n"
         "    mov $-4, %rax\n" // -EINTR
         "    ret\n"
         ".popsection");
+#endif
 
 long linux_thread_host_call(LinuxGuestThread *thread, long number, const uint64_t args[6]) {
     return linux_host_call(&thread->interrupted, number, args);
 }
 
 void linux_thread_steer_host_call(void *context) {
+#if defined(__aarch64__)
+    unsigned long *pc = &((ucontext_t *)context)->uc_mcontext.pc;
+    if ((uintptr_t)*pc >= (uintptr_t)linux_host_call_check && (uintptr_t)*pc < (uintptr_t)linux_host_call_done)
+        *pc = (unsigned long)(uintptr_t)linux_host_call_cancel;
+#else
     greg_t *pc = &((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP];
     if ((uintptr_t)*pc >= (uintptr_t)linux_host_call_check && (uintptr_t)*pc < (uintptr_t)linux_host_call_done)
         *pc = (greg_t)(uintptr_t)linux_host_call_cancel;
+#endif
 }

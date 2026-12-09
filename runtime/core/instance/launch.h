@@ -13,12 +13,28 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// What the program does when it is not the command line: a host whose workers are this same
+// executable, started anew (macOS: host/darwin/process.h), takes them here, before any word of the
+// command line is read. Returns the status a worker ended with, or -1 for the command line.
+int instance_role(int argc, char **argv);
+
 // Starts the instance `spec` describes, which run_spec_check passed, and stays with it: returns the status its first process
 // ended with, as a shell reports one (128 plus the signal for a death by signal), or does not
 // return and ends with that status. INSTANCE_FAILED when the instance could not start, with why
 // on stderr.
+//
+// With spec->detach (-d, refactor/31-cli.md section 5.2) the instance goes on without the caller:
+// in a session of its own, its standard input empty and its output and vmia's own in spec->log.
+// instance_run returns once the first process is about to run its program (or a restore its
+// snapshot) and the name answers, having printed the name on standard output, with 0; or, when
+// the instance could not start, what it wrote to the log on stderr, and its status.
 enum { INSTANCE_FAILED = 125 };
 int instance_run(const RunSpec *spec);
+
+// The name of the instance this process runs for -d, where the host started this process anew from
+// the command line (Windows: host/win32/launcher.c, start_detached), which the command line takes
+// over choosing one; NULL elsewhere.
+const char *instance_detached_name(void);
 
 // The same for a host whose embedder runs the instance from an event loop of its own, which may
 // not block (a WebAssembly module in a page, or in Node: refactor/34-wasm.md section 6):
@@ -71,8 +87,10 @@ const char *instance_default_state_dir(char *buffer, size_t size);
 // the host to keep the default environment of `vmia shell` under $VMIA_HOME. Each but the first returns 0, or
 // INSTANCE_FAILED with why on stderr.
 //
-// Whether there is a file or a directory at `path` (1) or not (0).
-int instance_path_exists(const char *path);
+// What is at `path`, a symbolic link followed: nothing, a directory, or something else (a file). The
+// command line tells a root that is a rootfs pack from one that is a directory by it (RUN_ROOT_PACK).
+typedef enum { INSTANCE_PATH_NONE, INSTANCE_PATH_FILE, INSTANCE_PATH_DIRECTORY } InstancePathKind;
+InstancePathKind instance_path_kind(const char *path);
 // Makes the directory `path` and the ones above it that are missing, private to this user.
 int instance_make_directory(const char *path);
 
@@ -115,5 +133,9 @@ extern const RunHost instance_host;
 // The debugging switches of this host's instances (core/util/debug_options.h). The command line
 // sets the ones the specification names before instance_run is called, in this process.
 extern const DebugOptionInfo *const instance_debug_options[];
+
+// Serves a captured snapshot file over Post-copy live migration (VMIAPC01) on `address` (e.g.
+// "tcp://127.0.0.1:19421") until the target finishes or disconnects. Returns 0 or negative errno.
+int instance_postcopy_serve(const char *address, const char *snapshot_file, char *message, size_t capacity);
 
 #endif

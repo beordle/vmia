@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_WINDOWS_SNAPSHOT_H
 
 // Snapshots on Windows (core/snapshot/snapshot.h, refactor/11-snapshot.md): what both Windows workers, the
-// x64 shadow worker (worker/win32_x86_64.c) and the ARM64 worker (worker/win32_aarch64.c), do alike.
+// x64 shadow worker (host/win32/shadow_x86_64.c) and the ARM64 worker (host/win32/shadow_aarch64.c), do alike.
 // Taking one goes through the control channel (host/win32/control.h): the channel's thread freezes
 // the process (kernel_snapshot_take) and the snapshot goes back to the client through the pipe.
 // Restoring one reads the snapshot the launcher opened (`--restore FILE`) into the worker's empty
@@ -78,8 +78,8 @@ typedef struct WindowsSnapshotProcess {
     KernelProgram *program;    // the program that runs, which a restore makes from the snapshot
     GuestCpuModel *cpu;        // what the guest is shown; a restore sets it to the snapshot's
     const GuestIsaPolicy *isa; // the instruction set the engine holds the guest to
-    // KernelSnapshotSave.thread_state: the TLS and clear_child_tid of a thread of the process.
-    void (*thread_state)(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid);
+    // KernelSnapshotSave.thread_state: the thread bases and clear_child_tid of a thread of the process.
+    void (*thread_state)(void *host, KernelTask *task, KernelSnapshotThread *thread);
     // Optional: why no snapshot can be taken now (a host process that runs other guest processes
     // beside this one, refactor/22-single-process.md, section 15), or NULL.
     const char *(*busy)(void);
@@ -98,7 +98,12 @@ int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process,
 // (KernelSnapshotRestore.thread) and adds it to `threads`, which must then hold one at least;
 // `translator` is the engine's (abi/isa_policy.h), and *isa the instruction set to hold the guest
 // to, as it was held. NULL, or what failed (in `message` when it is the snapshot's).
-const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const WindowsSnapshotProcess *process,
+// The guest machine of member `index` of the snapshot `file` (the only one of a snapshot of one
+// process), from its header, without restoring anything: what picks the worker's engine. The file
+// stays open. 0, or a negative errno.
+int windows_snapshot_machine(HANDLE file, const char *restore_url, unsigned index, GuestMachine *machine);
+const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url, int restore_lazy,
+                                     unsigned index, const WindowsSnapshotProcess *process,
                                      const char *remap, const GuestIsaTranslator *translator,
                                      int (*thread)(KernelSnapshotRestore *, const KernelSnapshotThreadRecord *, KernelTask **),
                                      const KernelSnapshotRestoredThreads *threads, GuestIsaPolicy *isa,

@@ -1,4 +1,6 @@
 // POSIX host TCP transport for the vdebug GDB/LLDB RSP server (macOS and Linux).
+#include "../../core/host_rsp.h"
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -80,6 +82,12 @@ void gdb_rsp_host_close_client(void) {
         close(g_client_fd);
         g_client_fd = -1;
     }
+}
+
+void gdb_rsp_host_forget(void) {
+    if (g_client_fd >= 0) close(g_client_fd);
+    if (g_listen_fd >= 0) close(g_listen_fd);
+    g_client_fd = g_listen_fd = -1;
 }
 
 _Noreturn void gdb_rsp_host_kill(void) {

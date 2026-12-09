@@ -1,69 +1,129 @@
 # VMIA
 
-**Run unmodified Linux programs on macOS, Windows and Linux as ordinary processes: no virtual machine, no Docker, no administrator rights.**
+**One user-mode Linux kernel, one snapshot format: freeze a live Linux process on macOS or Linux and lazily resume it over HTTP Range in a no-COOP browser tab, on another OS, or on an 8 MiB ESP32-S3 — no hypervisor, no container runtime, no root.**
 
-VMIA is a user-mode Linux runtime. A worker process translates the program's machine code and implements Linux's system calls itself on top of the host, so a Linux ELF, its dynamic linker and its whole root file system run as they are. Because the runtime owns all of the program's Linux state, a running process can be saved to a file and resumed elsewhere, including on another operating system.
+VMIA translates a guest's machine code and implements Linux's system calls itself on top of the host, so an unmodified Linux ELF, its dynamic linker, and its root file system run as an ordinary user process. Because VMIA owns the entire Linux state of the guest, a running process behaves like an **Actor**: freeze it into a snapshot at any time, store it on object storage (S3/COS), and lazily resume it page-by-page on another OS, inside a plain web page, or on an edge device.
 
-- **One file, nothing to install.** `vmia.exe` on Windows and `vmia` on Linux carry an Alpine root file system inside the executable and start a shell on first launch. On macOS the same thing is a signed `.app` that opens Linux GUI programs in native windows.
-- **Works where virtualization does not.** Nothing needs Hyper-V, WSL 2, a hypervisor entitlement or a driver. The worker is a normal process with the current user's permissions.
-- **Close to native where it matters.** CPU-bound code runs at 1.1–2× native and a system call costs about 2× (table below).
-- **Snapshots that cross hosts.** The Linux and Windows x64 workers write the same snapshot format and resume each other's processes. The packaged Linux build also restores a saved session lazily, page by page, from a local file or from S3.
-- **Linux's own interfaces, inside the guest.** An unmodified FUSE daemon runs as a guest process and serves a mount to the others, with no FUSE on the host (Linux and Windows x64 workers); `epoll`, `AF_UNIX` with descriptor passing, `/proc` and POSIX record locks follow Linux.
-- **Controlled egress.** One setting routes or denies all of an instance's network traffic and DNS.
+- **Zero hypervisor, zero privileges.** Runs as an ordinary process with the invoking user's permissions — works in locked-down environments, CI containers, AI agent sandboxes, and spot instances.
+- **Cross-host live handoff & lazy restore.** Snapshot a running Linux process (memory, registers, open files, `/dev/shm`, pipes, PTYs) and lazily fault pages over HTTP `206 Range` + `ETag` from S3/COS across hosts (`macOS Rosetta ↔ COS ↔ WebAssembly ↔ ESP32-S3`).
+- **Runs in any browser — even without COOP/COEP.** `vmia.wasm` runs an Alpine shell or Wayland desktop in a browser with optional Wasm AOT compilation and Wisp networking. Cooperative async lazy paging (`INSTANCE_STEP_WAIT`, `vmia.snapshotSourceAsync`) streams snapshots over plain `fetch(Range)` with **no `SharedArrayBuffer` or COOP/COEP headers** required.
+- **Scales down to 8 MiB PSRAM (ESP32-S3).** A shared no-MMU layer and compact kernel tables shrink the instance footprint to 1.6 MiB, running unmodified x86-64 Alpine binaries from Flash XIP with lwIP networking and COS lazy snapshot restore *(verified on QEMU 9.2.2 ESP32-S3; physical board pending)*.
+- **Close to native where it matters.** Same-arch Shadow JIT runs CPU-bound code at 1.1–2× native and system calls at ~2× native (benchmarks below).
+- **Real Linux interfaces & tooling.** Guest-side FUSE without host FUSE, `epoll`, `AF_UNIX` with FD passing, `/proc`, POSIX locks, `--egress` traffic/DNS control, `--serial` passthrough, and host-side remote GDB/LLDB debugging (`--debug gdb=PORT`).
 
-## Try it
+```text
+  Unmodified Linux ELF + RootFS (Alpine / Debian / ...)
+                         │
+            ┌────────────▼────────────┐
+            │   VMIA Core (core/)     │  Tasks, Signals, VFS/FUSE, epoll,
+            │   100% Host-Agnostic    │  Loopback/AF_UNIX, PTY, Lazy Snapshots
+            └────────────┬────────────┘
+                         │
+    ┌────────────────────┼────────────────────┬──────────────────┐
+    ▼                    ▼                    ▼                  ▼
+Linux / macOS       Windows x64/ARM64    WebAssembly         ESP32-S3
+Shadow JIT          Shadow JIT           IR Interp + AOT     IR Interp + Flash XIP
+(x86-64 / ARM64)    (VEH lazy pager)     (No-SAB async COS)  (8 MiB PSRAM + lwIP)
+```
 
-On an x86-64 Linux machine with a C compiler for musl (vmia is linked static against musl): zig
-0.15.2 (`pip install ziglang==0.15.2` or a release tarball; `ZIG=.../zig`), else Alpine's `cc` or
-musl-gcc (`apt install musl-tools`):
+## How to play
+
+Build once on x86-64 Linux (needs zig 0.15.2 via `pip install ziglang==0.15.2`, or Alpine's `cc` / `musl-gcc`; takes ~20s):
 
 ```sh
 sh runtime/tools/build_linux.sh /tmp/vmia
-curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz \
-  | (mkdir /tmp/alpine && tar -xz -C /tmp/alpine)
-/tmp/vmia/vmia run --root /tmp/alpine /bin/busybox cat /etc/alpine-release   # 3.21.3
-/tmp/vmia/vmia shell     # Alpine's login shell in /root; /root and installed packages persist in ~/.vmia
 ```
 
-`vmia shell` fetches and checks the Alpine minirootfs on first use; `vmia import /tmp/alpine.tar.gz` installs it from a file instead.
+### 1. Instant Linux shell — no Docker, no VM, no root
+```sh
+/tmp/vmia/vmia shell                    # downloads & verifies Alpine 3.21.3 on first run
+/tmp/vmia/vmia shell -- apk add tree    # packages persist in ~/.vmia
+/tmp/vmia/vmia shell tree --version
+```
+*(Offline? Run `/tmp/vmia/vmia import /tmp/alpine.tar.gz` first.)*
 
-The build takes about 20 seconds. Packaged builds for [macOS](#finder-app-on-apple-silicon-macos), [Windows](#standalone-alpine-on-windows-x86-64) and [Linux](#standalone-alpine-on-linux) are described below. Coding agents should start with [AGENTS.md](AGENTS.md), which also shows a snapshot and restore.
+### 2. Freeze a running process & teleport it over HTTP / S3 / COS
+```sh
+/tmp/vmia/vmia run --name app --root /tmp/alpine /bin/busybox sh -c \
+  'i=0; while :; do i=$((i+1)); [ $((i % 2000000)) = 0 ] && echo tick $i; done' &
+sleep 3
+/tmp/vmia/vmia snapshot --exit app /tmp/app.snap && wait
+/tmp/vmia/vmia restore --lazy --root /tmp/alpine /tmp/app.snap          # local lazy restore
+/tmp/vmia/vmia restore --lazy --root /tmp/alpine https://.../app.snap   # direct HTTP 206 Range restore
+```
+
+### 3. Turn any Linux rootfs (even with Wine / GUI apps) into a static Wasm web app — no COOP/COEP
+```sh
+ZIG=.../zig sh runtime/tools/build_web.sh /path/to/rootfs /tmp/web
+node runtime/embed/web/serve.mjs /tmp/web    # http://127.0.0.1:8080/ (?gui=COMMAND for Wayland desktop)
+```
+`build_web.sh` packs your rootfs (CLI tools, Go/Python apps, or a Wine + Windows app rootfs) with `vmia.wasm` into plain static files that run on any static host or `<iframe>` — **no `COOP`/`COEP` headers or `SharedArrayBuffer` required**. Pair it with `vmia.snapshotSourceAsync(size, async (off, len) => ...)` in [runtime/embed/js/vmia.mjs](runtime/embed/js/vmia.mjs) to stream snapshots lazily over plain `fetch(Range)`.
+
+### 4. Jail an AI agent or script with read-only root & locked egress
+```sh
+/tmp/vmia/vmia run --root /tmp/alpine:ro --upper /tmp/scratch \
+  --egress deny -v /path/to/workspace:/work -w /work /bin/sh
+```
+Swap `--egress deny` for `--egress socks5://127.0.0.1:1080` or `http://...` to route all guest TCP & DNS through a proxy.
+
+### 5. Debug a guest Linux binary from your host GDB / LLDB
+```sh
+/tmp/vmia/vmia run --debug gdb=1234 --root /tmp/alpine /bin/busybox ls
+# In another terminal:
+lldb -o "gdb-remote 127.0.0.1:1234"          # or: gdb -ex "target remote 127.0.0.1:1234"
+```
+
+### 6. Resume a 64-bit Linux snapshot on an 8 MiB PSRAM ESP32-S3
+Build [runtime/embed/esp32/](runtime/embed/esp32/) with ESP-IDF v5.3+ (`idf.py set-target esp32s3 && idf.py build`), pack Alpine into Flash XIP (`ELFROOT3`), and boot in QEMU 9.2.2 (`-machine esp32s3 -m 8M -nic user,model=open_eth`): the firmware lazily restores a Mac Rosetta snapshot over COS in ~100 ms and can immediately `fork + exec + wget` via lwIP.
+
+Packaged builds for [macOS](#finder-app-on-apple-silicon-macos), [Windows](#standalone-alpine-on-windows-x86-64) and [Linux](#standalone-alpine-on-linux) are described below. Contributors and coding agents should start with [AGENTS.md](AGENTS.md).
 
 ## Where it stands
 
-| Host | Guest programs | State |
+| Host | Guest | State |
 | --- | --- | --- |
-| macOS, Apple Silicon | Linux AArch64; x86-64 through Rosetta | The most complete host: shell, `apk`, GUI through Wayland, audio, app bundle |
-| Windows x64 | Linux x86-64 | Single-file Alpine with persistent home and packages. Regression results so far come from Wine and CrossOver, not from Windows itself |
-| Linux x86-64 | Linux x86-64 | The reference worker: snapshots, FUSE, the benchmark suite |
-| Windows ARM64 | Linux AArch64 | Builds; not yet run |
+| **Linux x86-64** | Linux x86-64 | Reference worker: Shadow JIT, snapshots, `userfaultfd` lazy restore, FUSE, GDB server, benchmark suite |
+| **macOS (Apple Silicon)** | Linux AArch64; x86-64 via Rosetta | Shell, `apk`, Wayland GUI, audio, `.app` bundle, Rosetta 47-bit lazy COS restore (`SIGBUS` + `vm_remap`) |
+| **WebAssembly (Browser / Node)** | Linux x86-64 | IR interpreter + Wasm AOT (47-bit dual-band), xterm.js shell & Wayland desktop, Wisp relay networking, multi-process `SNAPSHOT_SESSION` & **zero-SAB cooperative async lazy restore** *(tested in Node v24 & headless Chromium; Safari/iOS WebView verification pending)* |
+| **ESP32-S3 (8 MiB PSRAM)** | Linux x86-64 | Flash XIP `ELFROOT3` rootfs, lwIP BSD sockets (UDP DNS + TCP HTTP), COS lazy restore (`101 ms` restore, `fork+exec+wget` post-restore) *(verified on QEMU 9.2.2 ESP32-S3; physical board Wi-Fi/UART pending)* |
+| **Windows x64** | Linux x86-64 | Single-file Alpine with persistent home/packages & VEH lazy restore *(regression results so far from Wine/CrossOver; native Windows pending)* |
+| **Windows ARM64 / iOS** | Linux AArch64 | Compiles cleanly; not yet run on hardware |
 
-The [platform baseline](tests/elf-runtime/BASELINE.md) lists every capability by host. iOS and Android hosts are not implemented.
+The [platform baseline](tests/elf-runtime/BASELINE.md) lists per-capability results by host. Android host is not implemented.
 
 ## Performance
 
 Ratios to native on one x86-64 Linux host, median of 10 interleaved runs; lower is better. The host was a shared 4-CPU container, and the report marks most cells as noisy. [Full report with the machine, noise and every case](tests/perf/results/f457797-linux-x86_64.md) · [how to rerun it](tests/perf/README.md)
 
-| | VMIA | QEMU user mode | gVisor (systrap) |
-| --- | ---: | ---: | ---: |
-| CPU: recursive calls (`cpu.fib`) | 1.7× | 6.5× | 1.1× |
-| CPU: interpreter loop (`cpu.interp`) | 1.1× | 4.1× | 1.1× |
-| System call (`sys.getpid`) | 2.2× | 2.6× | 108× |
-| Start a dynamically linked program | 3.7× | 8.6× | 60× |
-| TCP round trip | 1.2× | 1.0× | 4.0× |
-| SQLite workload | 2.2× | 3.8× | 3.6× |
-| Python workload | 2.4× | 7.0× | 3.1× |
-| `git` workload | 2.8× | n/a | 22× |
-| Compile a C project | 4.6× | n/a | 7.9× |
+| Case | VMIA, × native |
+| --- | ---: |
+| CPU: recursive calls (`cpu.fib`) | 1.7× |
+| CPU: interpreter loop (`cpu.interp`) | 1.1× |
+| System call (`sys.getpid`) | 2.2× |
+| Start a dynamically linked program | 3.7× |
+| TCP round trip | 1.2× |
+| SQLite workload | 2.2× |
+| Python workload | 2.4× |
+| `git` workload | 2.8× |
+| Compile a C project | 4.6× |
 
-Process creation is the weak spot: `fork` costs about 10× native and `fork`+`exec` about 21×, which shell-heavy workloads feel. A four-way parallel compile did not finish within the suite's time limit in this run. There are no measurements against WSL 2 or Docker Desktop yet.
+Process creation is the weak spot: `fork` costs about 10× native and `fork`+`exec` about 21×, which shell-heavy workloads feel. A four-way parallel compile did not finish within the suite's time limit in this run.
+
+## Roadmap
+
+- **Hardware & OS verification:** physical ESP32-S3 board (Wi-Fi STA + UART interactive shell), native Windows x64/ARM64, Safari/iOS WebView, and iOS device (threaded tier).
+- **Compatibility suites:** expand coverage against `gVisor` Linux syscall tests, `pjdfstest`, `libuv`, and Go runtime tests.
+- **Cross-host migration:** Hot Bundle heat-sorting on Rosetta/Linux snapshots, multi-process `SNAPSHOT_SESSION` freeze on Darwin/Linux, reference-chained incremental snapshots, and post-copy live migration.
+- **Desktop & packaging:** Wayland popup/subsurface/multi-DPI polish, dual-arch `.vmia` app bundles, and GPU buffer sharing.
 
 ## Documentation
 
-- [AGENTS.md](AGENTS.md): build, run and change the runtime, in order
+- [AGENTS.md](AGENTS.md): build, run, and change the runtime
 - [Runtime build guide](runtime/README.md) and [architecture](runtime/refactor/ARCHITECTURE.md)
-- [ELF regression suite](tests/elf-runtime/README.md)
-- [Snapshots and cross-host migration](runtime/refactor/11-snapshot.md) · [FUSE in the guest](runtime/refactor/12-fuse.md) · [network egress](runtime/refactor/10-network.md)
+- [Cross-host lazy snapshots & COS architecture](runtime/refactor/43-lazy-snapshot-cos.md) · [Snapshots](runtime/refactor/11-snapshot.md)
+- [WebAssembly worker](runtime/refactor/34-wasm.md) · [AOT](runtime/refactor/39-aot.md) · [Wisp networking](runtime/refactor/40-wisp.md)
+- [Wayland display](runtime/refactor/40-display.md) · [Remote GDB/LLDB](runtime/refactor/40-vdebug.md) · [FUSE](runtime/refactor/12-fuse.md) · [Egress](runtime/refactor/10-network.md)
+- [ELF regression suite](tests/elf-runtime/README.md) · [Known defects](runtime/refactor/90-known-defects.md) · [Open TODOs](runtime/refactor/TODO.md)
 
 The packaged desktop builds and Linux checkpoint workflows below use the compatibility runtime under `runtime/legacy/`.
 
@@ -246,5 +306,3 @@ Use the same architecture-matched tar to target Windows x86-64. The compiler con
 - [ELF regression suite and application workloads](tests/elf-runtime/README.md)
 - [AArch64 trace compilation and recovery](runtime/legacy/TRACE_COMPILATION.md)
 - [Performance investigation and parallel tasks](runtime/PERFORMANCE_HANDOFF.md)
-- [Cross-platform Linux and Android runtime design](outputs/cross-platform-linux-android-runtime.md)
-- [Archived macOS native probe](experiments/macos-native-poc/)

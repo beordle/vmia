@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -91,6 +92,10 @@ typedef struct {
 
 static int map_piece(void *host, uint64_t guest, uint64_t size, void *context) {
     const MapPiece *map = context;
+    const MmSource *source = map->source;
+    // A file the host has no descriptor for (an image file): a copy of its bytes.
+    if (source && source->contents)
+        return linux_memory_copy_in(host, size, host_protection(map->access), source, map->offset + (guest - map->start));
     int map_flags = (map->flags & MM_SHARED ? MAP_SHARED : MAP_PRIVATE) | (map->source ? 0 : MAP_ANONYMOUS) | MAP_FIXED;
     void *result = mmap(host, (size_t)size, host_protection(map->access), map_flags,
                         map->source ? (int)map->source->host_file : -1, (off_t)(map->offset + (guest - map->start)));

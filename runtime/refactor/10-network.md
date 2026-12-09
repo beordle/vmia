@@ -83,12 +83,6 @@ acknowledges the failed attempt and returns `ECONNABORTED`. An acknowledged atte
 the description ready for a new connection. `connect(AF_UNSPEC)` can end the failed attempt
 explicitly. A refusal that has yet to be read remains available once, and subsequent reads on
 the disconnected socket report `ENOTCONN`. A new connection can begin immediately.
-An instance using host loopback also records its
-explicit, exclusive loopback binds until they start listening, initiate a host connection,
-enable address sharing, or lose the last reference. Core uses a live record to complete the
-same refusal for a bound port that has no listener. The host handles unmatched destinations
-and native data I/O. The reservation is keyed by the description generation, so another
-process in the instance can find it and a later listener can reuse the port.
 
 A private TCP bind takes a guest address lease owned by the open description. Core binds the
 host socket when it starts listening or finds a listener for an outgoing connection. A refusal
@@ -96,7 +90,7 @@ before that point releases the lease even when another process holds the descrip
 `getsockname` can still report the old address. Published ports bind the host at `bind` time.
 File aliases and socket settings stay with the description.
 
-For native loopback in a macOS instance, core moves a dormant TCP transport into a broker hold
+In a macOS instance, core moves a dormant TCP transport into a broker hold
 before native fork. Workers inherit the guard and borrow the transport for operations such as
 `bind`, `getsockname` and socket options. The broker can replace an exclusively retained
 transport after a synthetic refusal to release the real port. Connect, listen and native FD export
@@ -121,8 +115,7 @@ and EOF still determine when a read can finish. A sleeping receive wakes at the 
 even if a partially copied read needs fewer additional bytes. Both local readiness and the
 cross-process relay apply the same threshold to the host queue and continue to report EOF below
 it. The relay can sample the threshold without taking the description lock. The macOS ARM64
-instance promotes the socket description before a native fork, while keeping host loopback
-addresses. Both macOS ARM64 launch modes use the core poll and epoll implementation. The
+instance promotes the socket description before a native fork. Both macOS ARM64 launch modes use the core poll and epoll implementation. The
 instance provides shared descriptions and the cross-process readiness relay.
 
 `SO_DOMAIN` and `SO_PROTOCOL` read the Linux identity of the open socket. Internet
@@ -217,15 +210,6 @@ sender can close and its port can be reused while the packet still names its ori
 When the receiver closes, unread packets are reclaimed with that description's generation.
 Blocked receivers and epoll waiters can observe queue readiness through the instance relay.
 
-Darwin instances keep native loopback address and port binding. An exact UDP loopback
-bind without address or port reuse can also publish the native endpoint beside the receive
-queue's description. A guest sender in the same instance can deliver directly to that queue
-after acquiring its source port from the host. Admission rechecks the endpoint, description
-generation and peer under the queue lock. Wildcard, shared-port and host traffic can still
-use native delivery. Changes to a native binding or peer are made with its instance entry
-temporarily withdrawn. Enabling reuse retires the entry for that binding. Unread packets
-survive a peer change until consumed or reclaimed.
-
 Synthetic DNS answers keep slots of their own and are read before the loopback queue. Each
 loopback destination is bounded by its receive buffer as Linux bounds it (a datagram is dropped
 once what is charged exceeds `SO_RCVBUF`), and by the transport's chunks. Excess packets can
@@ -277,8 +261,7 @@ For each destination `route` answers one of:
   `CONNECT` (below), which has no way for datagrams: the configured handler refuses UDP through
   one (`ENETUNREACH`).
 - `KERNEL_EGRESS_REFUSE`: the call fails with `route.error`, a Linux errno the handler picks. The
-  configured `deny` uses `ENETUNREACH`, what a host with no route outside returns (Docker's
-  `--network none` does the same); a policy that wants the guest to see an administrative block
+  configured `deny` uses `ENETUNREACH`, what a host with no route outside returns; a policy that wants the guest to see an administrative block
   can use `EACCES` or `EPERM`, which `connect` documents.
 
 `route` may rewrite the destination: a proxied connection then asks the proxy for the rewritten one,
@@ -298,6 +281,9 @@ deny                                    every non-local destination refused (ENE
 socks5://[USER[:PASSWORD]@]HOST:PORT    every non-local destination through this server
 http://[USER[:PASSWORD]@]HOST:PORT      every non-local TCP destination through this HTTP proxy's
                                         CONNECT; UDP refused (ENETUNREACH)
+ws://HOST[:PORT]/[PATH], wss://...      every non-local TCP destination as a stream of this Wisp
+                                        relay; UDP refused (ENETUNREACH); the WebAssembly host's
+                                        only (40-wisp.md)
 ```
 
 `HOST` is a numeric IPv4 address or a bracketed IPv6 one; `USER` and `PASSWORD` may use `%XX`
@@ -312,7 +298,8 @@ AppContainer its network capabilities unless the setting is `deny`
 well as the handler refusing it. Every host reads the same variables, `ELFRUN_EGRESS` and
 `ELFRUN_DNS` (the Windows launcher's `--egress` and `--dns` take precedence over them), and
 without DNS rules a proxy setting gets the same default everywhere (`kernel_egress_set_dns`, DNS
-below): `localhost answer:127.0.0.1,::1; fake-ip`, so the proxy resolves the guest's names; `""`
+below): `localhost answer:127.0.0.1,::1; fake-ip`, so the proxy resolves the guest's names (a Wisp
+relay's default is `localhost answer:127.0.0.1,::1; remote:8.8.8.8/tcp`, 40-wisp.md section 4); `""`
 asks for no rules. A richer handler (per-destination rules) implements `KernelEgress` itself; nothing in
 `core/net/socket.c` assumes the configured one.
 
@@ -588,6 +575,119 @@ The rules are configuration, an immutable value every process reads alike; what 
 the table's, which the rules do not hold. So the rules can be replaced as a whole later (from the
 instance's control channel, the broker) while every mapping a guest may still use stays.
 
+### The answer cache
+
+musl keeps no answers, and every process of a pipeline resolves again; through a proxy each lookup
+that leaves costs a CONNECT and a TCP exchange (in the browser, a Wisp stream over a WebSocket on
+top). So the instance keeps the replies name servers gave (`core/net/dns_cache.h`) and answers the
+next identical query from them, in any of its processes.
+
+**What it holds.** Replies that came back from a name server outside: those of a `FORWARD`
+(`remote:`, `direct:`, a rewrite to another server) and of a `PASS` the handler routes (a query no
+rule decided, to a server that is not the guest's own loopback). Synthetic answers (fake-ip,
+`answer`, `nodata`, `nxdomain`, a hosts line) are local already and never go in. The cache works
+only where the handler has DNS rules, since without them there is no hook (a guest with no
+`--dns` and direct egress sends its queries as any datagram, untouched).
+
+**Key.** The question in lower case (name, type, class), the query flags that change the answer
+(RD, CD, whether it has EDNS, DO), and the upstream: the name server's address and port and the
+path to it (direct, or through the proxy). Two rules that send one name to different servers, or to
+one server by different paths, never share an entry; `remote:8.8.8.8` and `direct:8.8.8.8` are two
+entries. A query with EDNS options (a cookie, a client subnet) or other records (TSIG) is not
+cached: its answer depends on more than the key (`dig` sends a cookie and is always asked anew).
+
+**Ownership.** The instance's, as fake-ip's table: plain memory without pointers in
+`KernelInstanceShared` (`dns_cache`, zeroed is empty), one operation at a time under a lock word of
+its own (`dns_cache_lock`, `kernel_ptable_lock_word`), reached through `Instance.dns_cache`
+(`KernelDnsCacheAccess`), which each host gives the handler (`kernel_egress_attach`). The handler
+itself stays pure: the socket gives it the monotonic clock (`KernelEgressDns.now`).
+
+**Hits.** The stored reply with the guest's id, the guest's question byte for byte as it sent it (the
+letter case of a 0x20 resolver; the reply's own question has the same length, the names being equal
+but for case), and every record's TTL less the whole seconds it spent in the cache (an OPT record's
+TTL field is flags, left alone). Owner names that are compression pointers to the question read in
+the guest's case too; others keep the server's. A UDP client still gets the reply cut to its size,
+with TC (`kernel_dns_truncate`), and asks again over TCP, where the same entry answers whole. A hit
+is on the trace as `-> cache`.
+
+**Lifetimes.** Only `NOERROR` and `NXDOMAIN` replies whose question is the query's, without TC, are
+kept. A positive reply lives as long as the least TTL of its answer records (and of an SOA in its
+authority section, min(TTL, MINIMUM)), at most an hour (`KERNEL_DNS_CACHE_TTL_MAX`, 3600 s: a stub's
+cache should not outlive what a long-running guest expects of a change upstream; systemd-resolved
+and nscd cap alike). A negative reply (NXDOMAIN, or NOERROR without answer records: RFC 2308) lives
+min(SOA TTL, SOA MINIMUM), at most five minutes (`KERNEL_DNS_CACHE_NEGATIVE_MAX`, 300 s); without an
+SOA it is not kept (RFC 2308 section 5). A lifetime of 0 is not kept. `SERVFAIL`, `REFUSED`, the
+rest, and truncated replies are never kept, not even briefly: most of them are the transport's
+failure here (the `SERVFAIL` the kernel itself answers for a failed exchange among them), and the
+next query should try again.
+
+**Size.** At most 1024 entries (`KERNEL_DNS_CACHE_ENTRIES`), the replies in an arena of 1 MiB
+(8192 blocks of 128 bytes; a reply is a chain of blocks, by index), a reply of at most 1232 bytes
+(`KERNEL_DNS_CACHE_REPLY_MAX`, the EDNS size that needs no fragments); a larger one is not kept.
+An A or AAAA reply takes one block, so 1024 typical entries use an eighth of the arena; the arena
+bounds the worst case (819 replies of 1232 bytes). When either runs out, an expired entry goes,
+else the one used longest ago (LRU). With the entry headers the cache is about 1.4 MiB of the
+instance's shared memory, touched a page at a time as it fills.
+
+**Coalescing.** A miss claims a pending entry for the caller's exchange. When that is an exchange of
+the kernel's own over TCP (`remote:…/tcp`, `direct:…/tcp`, a query that came over TCP), an
+identical query of any process meanwhile is told `CACHE_BUSY`; the socket waits for the instance's
+wake point `dns_settled` (`KernelWakePoint` in the shared memory, as any shared object's; the
+socket keeps its watch, `dns_watch`), asking again each time it rings, at most `DNS_WAIT_MS` (5 s,
+kept across runs again), and then asks alone. A UDP query's send, which has done nothing yet,
+parks on it (core/event/park.h: its waiter stays on the watch's queue, and the run again asks
+anew), which an M:1 host (WebAssembly) needs, since the ring reaches a parked waiter as any wait
+queue's; the stream answer path, whose write took the guest's bytes already, waits in place with
+the locks dropped. The claimant's own exchange parks too (`DnsExchange`); its run again finds its
+own pending entry (the same id) still its claim, not `BUSY`, and settles nothing until it ends. The claimant settles the entry when its exchange ends (`KernelEgress.dns_reply`:
+the reply kept, or not kept, or the exchange failed) and rings the point. A claimant that never
+comes back (its process died) is forgotten after 10 s. musl's A and AAAA are two keys and go
+upstream side by side; musl's query to each name server of `resolv.conf` at once is one key when a
+rule names the server, and coalesces. A UDP query that goes on as a datagram is not held: its
+pending entry only says which reply to expect (the query's id), and a datagram from port 53 of
+that server with that id and question is kept (`dns_reply` with no query, from the socket's
+receive path, after copying it out of the guest's buffer); a reply nobody in the instance asked
+for is not.
+
+**Setting.** A statement of the rules, not a rule: `cache:N` keeps at most N entries (0..1024),
+`cache:off` (or `cache:0`) none; without it, 1024. It takes no pattern or type.
+`--dns 'cache:off; remote:8.8.8.8/tcp'`.
+
+**Snapshots.** Not saved, as the loopback table is not: lifetimes count on the monotonic clock of
+the live instance, and a restored instance asks again. It is in the shared memory's transient part
+(11-snapshot.md, "实例的共享状态").
+
+**Upstream connections.** Each exchange over TCP still opens its own connection (through a proxy:
+the CONNECT and its handshake). Keeping one connection to each upstream and pipelining queries on
+it (RFC 7766) is designed below ("Reusing the upstream connection") and not built. The query and
+its length prefix go out in one write (`DnsExchange.out`), so an exchange does not wait 40 ms for
+a delayed ACK (Nagle).
+
+### Reusing the upstream connection (designed, not built)
+
+What a reused connection needs, and why it is not part of the cache:
+
+- **Who owns it.** A connection is a host socket, and a host socket belongs to one host process.
+  Instance-wide, it would have to be the broker's (13-broker.md), which already makes every proxied
+  connection: a new broker request "exchange this DNS message on your connection to SERVER along
+  ROUTE" on each host (the Linux broker, the Windows launcher, the macOS supervisor), answered
+  asynchronously, with the broker reading replies and handing each to its asker by id. That is a
+  protocol of its own on three hosts and is the right place for it; it is not done here.
+- **Per process instead.** Without the broker, a process can keep one connection per (server,
+  route) in its own state: a fork child must forget it (the inherited descriptor is the parent's
+  stream, and two readers of one stream lose replies), exec drops it, and a snapshot does not
+  carry it (it is a proxied connection, `ECONNRESET` after restore). Threads of the process share
+  it: queries go out under a lock, each with an id of the connection's own (rewritten back to the
+  guest's), and whichever waiter reads a reply hands it to the waiter of its id; an idle timer
+  (30 s) closes it, a failure (reset, EOF, timeout) fails every query in flight once with a retry
+  on a new connection. Per process, the saving is for one long-lived process that resolves many
+  names; across a shell pipeline (new processes) it saves nothing that the answer cache does not
+  already save better. With the cache in place the gain is the first lookup of each name in a
+  process, so the per-process design waits for a measurement that needs it.
+- **Any proxy kind.** Either way the connection is made along `KernelEgressRoute`, as
+  `dns_exchange` makes it now (`kernel_dial` through the broker, or the in-process handshake), so a
+  new proxy kind (Wisp) serves it with no case of its own.
+
 ### Audit
 
 `KernelEgressConfig.audit` is an optional callback: it sees each query with its decision (the name,
@@ -613,7 +713,8 @@ rules:/path/to/dns.rules
 ```
 
 Statements are separated by newlines or `;`, `#` starts a comment, a statement is
-`[PATTERN] [type=TYPE[,TYPE]...] ACTION[:ARGUMENT]` or a hosts line. A pattern is a name, `.SUFFIX`
+`[PATTERN] [type=TYPE[,TYPE]...] ACTION[:ARGUMENT]`, a hosts line, or the answer cache's size
+(`cache:N`, `cache:off`; above). A pattern is a name, `.SUFFIX`
 (the name and every name below it), a glob with `*` and `?`, or none (`*`): every name. A rule that
 is wrong stops the worker with its line (status 125).
 
@@ -706,8 +807,13 @@ is gone.
   (`windows/children.c`), so parent and child are one loopback network, as on Linux. A direct
   TCP socket can be inherited before bind. A later private lease and listener are shared with
   the other holders of that description.
-- **macOS** uses `KernelLocalInstance` with native loopback addresses and ports. Eligible
-  intra-instance UDP datagrams use the shared receive queue.
+- **macOS** (and the iOS worker) uses `KernelLocalInstance` too, in the instance's shared
+  memory that the supervisor formats and every worker attaches, fork children included: the same
+  loopback table as Linux and Windows. Until this change macOS kept the host's own loopback
+  addresses and ports (`instance->loopback` was NULL), with exact TCP binds reserved and exact UDP
+  binds delivered through the shared receive queue on the side; core no longer has that path
+  (`native_loopback_instance`, the TCP reservations, the native UDP receivers). On a Mac this is
+  compiled only.
 
 TCP names follow the description's lifetime across `fork`. Closing the last reference frees its
 lease. When a process exits, conflicting binds and table sweeps can remove entries whose
@@ -715,20 +821,30 @@ description generation has retired. UDP cleanup can probe whether the host addre
 
 ### Published ports
 
-A launcher may publish ports, as `docker run -p` does: `[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]`
-(`kernel_loopback_parse_publish`; the address defaults to `0.0.0.0`). The Linux worker takes a
-comma-separated list in `ELFRUN_PUBLISH`; a setting it cannot use stops it before the guest runs
-(status 125). The Windows launcher has no option for it yet.
+`vmia run -p` publishes ports, as `docker run -p` does: `[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]`
+(`kernel_loopback_parse_publish`; the address defaults to `0.0.0.0`). `RunSpec.publish` carries
+them to the instance's first process, which enters each in the instance's loopback table
+(`KERNEL_LOOPBACK_PUBLISH`) before its program runs, and so before any fork; a restore publishes
+what its own command line names, since a snapshot keeps none. A setting it cannot use stops it
+before the guest runs (status 125). The Linux, Windows x64 and macOS workers do this alike. On
+Windows and macOS the ports travel in the start record of the instance's first worker
+(`WorkerStart.publish`, core/instance/worker_start.h), not of an exec'd one or another member of a
+restored session. The Windows launcher gives the AppContainer its network capabilities when any
+port is published, even with `--egress deny`, so that host clients can connect. Under wine
+`tests/net/run.sh` (`net-published`) checks it; on a real Windows it has not run, and whether a
+host client on `127.0.0.1` reaches a listener in an AppContainer without a loopback exemption is
+not known (`--sandbox none` does not ask). On macOS `darwin_guest_init` enters them; compiled only,
+not run on a Mac. The Windows ARM64 worker does not publish.
 
 A guest socket that binds a published guest port on an address the host reaches (the wildcard or
-eth0's address, not `127.0.0.1`, as with Docker) binds its host socket at the published host
+eth0's address, not `127.0.0.1`) binds its host socket at the published host
 address itself, so a host client connects straight to the guest's socket: no relay and no copy. Its
 connections come from the gateway, `10.0.2.2`, with the host client's port. Only these ports admit
 peers that are not the instance's.
 
 ### The gateway
 
-`10.0.2.2` is the host, as in QEMU's user network: a `connect` or `sendto` to it goes to the host's
+`10.0.2.2` is the host: a `connect` or `sendto` to it goes to the host's
 `127.0.0.1` at the same port, directly, never through the handler. `getpeername` reports
 `10.0.2.2`. A UDP socket that sent to the gateway admits datagrams from the host's loopback as from
 `10.0.2.2`. This is how a guest reaches a service on the host now that its own `127.0.0.1` is not
@@ -770,7 +886,7 @@ Every way the kernel tells the guest about its network answers from that one tab
 - `uname` (node and domain name);
 - `/etc/hosts` (`localhost`, and `elfrun` at `10.0.2.15`), `/etc/hostname` and `/etc/resolv.conf`,
   mounted read-only over the root file system's as a container runtime does
-  (`KERNEL_VFS_MOUNT_IDENTITY`: the Linux and Windows workers; macOS keeps its root's);
+  (`KERNEL_BUILTIN_IDENTITY`, which core's mount table has on every host, `core/fs/mount_plan.h`);
 - the names `core/net/socket.c` reports for sockets.
 
 Socket addresses follow it. A socket bound to `10.0.2.15` is in the instance's loopback network
@@ -827,7 +943,7 @@ Egress:
 - UDP associations are made synchronously (above). FRAG ≠ 0 datagrams are dropped.
 - A failed proxied TCP connection replaces the host socket; options set before are lost.
 - `AF_UNIX` sockets are the instance's own on the Linux and Windows workers, in its shared
-  memory, named in the guest's mounts (14-unix-sockets.md); macOS still uses host sockets.
+  memory, named in the guest's mounts (14-unix-sockets.md), on every worker, macOS included.
 - The macOS ARM64 worker accepts egress rules in instance mode. Its POSIX event adapter can
   wait for a SOCKS5 handshake through the core socket's readiness provider.
 - The Windows ARM64 worker has no `Instance` and no egress yet.
@@ -853,6 +969,9 @@ DNS:
   unable to reach it (`EHOSTUNREACH`). Fake addresses are IPv4 unless a pool for IPv6 is given.
 - The rules are fixed for the instance's life; replacing them at runtime (the broker) is designed
   for (the rules hold no state) but not built.
+- The answer cache serves only where there are DNS rules; it does not hold a UDP query that waits
+  for an identical one (only exchanges over TCP coalesce); an exchange over TCP opens a connection
+  of its own each time (no reuse of the upstream connection, above).
 - The audit callback is a core interface; no launcher sets one yet.
 - On macOS ARM64, DNS and egress settings require an instance. The Windows ARM64 worker
   still has no instance.

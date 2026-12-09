@@ -1,0 +1,821 @@
+# VMIA 3-axis automated test & build matrix (ISA x Host x Feature) for moon 2.6+.
+# Portable across local dev machines and CI (zero hardcoded user or /tmp paths).
+#
+# Common commands:
+#   moon run vmia:check-quick        # layout + core/gles ASan units + JS syntax + dual-arch guest drivers
+#   moon run vmia:build-all          # parallel cross-compile of all 6 host targets
+#   moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + 4-thread M:1)
+#   moon run vmia:live-macos         # macOS arm64 (shadow + hv + migrate) + Rosetta
+#   moon run vmia:live-cross-migrate # bidirectional Linux (QEMU) <-> macOS arm64/Rosetta snapshot/restore
+#   moon run vmia:matrix-report      # generate matrix.md + matrix.json with timestamps & branch@commit
+#   moon ci                          # run only affected tasks in CI
+
+layer: 'application'
+language: 'unknown'
+
+env:
+  VMIA_OBJECT_CACHE: 'off'
+  VMIA_MOON_OUT: '.moon/cache/out'
+
+tasks:
+  # ---- 1. Common / Static / Unit --------------------------------------------------------------
+  layout:
+    command: 'sh runtime/tools/check_layout.sh'
+    inputs:
+      - 'runtime/sources.txt'
+      - 'runtime/tools/layout_rules.txt'
+      - 'runtime/tools/globals.txt'
+      - 'runtime/tools/check_layout.sh'
+      - 'tests/matrix/run.sh'
+      - 'tests/matrix/prepare_rootfs.sh'
+
+  unit-host-gles:
+    script: |
+      set -eu
+      mkdir -p "$VMIA_MOON_OUT"
+      . runtime/tools/sources.sh
+      SRCS="$(runtime_target_sources runtime gles-unit-tests)"
+      # shellcheck disable=SC2086
+      cc -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+        -Iruntime tests/core/test_host_gles.c $SRCS -o "$VMIA_MOON_OUT/test_host_gles"
+      "$VMIA_MOON_OUT/test_host_gles"
+    inputs:
+      - 'runtime/host/gles/**/*'
+      - 'runtime/sources.txt'
+      - 'tests/core/test_host_gles.c'
+
+  unit-core:
+    script: |
+      set -eu
+      mkdir -p "$VMIA_MOON_OUT"
+      if [ "$(uname -s)" = "Linux" ]; then
+        sh tests/core/run.sh "$VMIA_MOON_OUT/unit-core"
+      else
+        . runtime/tools/sources.sh
+        SRCS="$(runtime_sources runtime core abi abi-x86_64 host-darwin)"
+        CFLAGS="$(runtime_cflags runtime host-darwin)"
+        # shellcheck disable=SC2086
+        cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
+          -fsanitize=address,undefined -fno-sanitize-recover=all \
+          -Iruntime -Iruntime/core -Itests/core $CFLAGS \
+          tests/core/test_sched.c $SRCS -lpthread -o "$VMIA_MOON_OUT/test_sched"
+        "$VMIA_MOON_OUT/test_sched"
+      fi
+    inputs:
+      - 'runtime/core/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/host/darwin/host_sync.c'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/sources.txt'
+      - 'tests/core/test_sched.c'
+      - 'tests/core/run.sh'
+
+  js-syntax:
+    command: 'node --check runtime/embed/js/vmia.mjs runtime/embed/web/webgpu_gl.mjs runtime/embed/web/gl.mjs runtime/embed/web/audio.mjs runtime/embed/web/screen.mjs runtime/embed/web/desktop.mjs runtime/embed/web/worker.mjs runtime/embed/web/page.mjs'
+    inputs:
+      - 'runtime/embed/js/vmia.mjs'
+      - 'runtime/embed/web/*.mjs'
+
+  # ---- 2. Dual-arch bare-syscall guest GLES/EGL drivers & portable rootfs fixtures ------------
+  guest-gles-x86_64:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_guest_gles.sh "$VMIA_MOON_OUT/guest-gles" x86_64
+    inputs:
+      - 'runtime/guest/gles/**/*'
+      - 'runtime/host/gles/gles_proto.h'
+      - 'runtime/tools/build_guest_gles.sh'
+
+  guest-gles-aarch64:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_guest_gles.sh "$VMIA_MOON_OUT/guest-gles" aarch64
+    inputs:
+      - 'runtime/guest/gles/**/*'
+      - 'runtime/host/gles/gles_proto.h'
+      - 'runtime/tools/build_guest_gles.sh'
+
+  prepare-rootfs-aarch64:
+    command: 'sh tests/matrix/prepare_rootfs.sh $VMIA_MOON_OUT aarch64'
+    deps: ['guest-gles-aarch64']
+    inputs:
+      - 'tests/matrix/prepare_rootfs.sh'
+      - 'tests/web/gl_triangle.c'
+      - 'tests/web/audio_beep.c'
+      - 'tests/matrix/counter.c'
+      - 'tests/matrix/threads_test.c'
+      - 'runtime/guest/gles/**/*'
+
+  prepare-rootfs-x86_64:
+    command: 'sh tests/matrix/prepare_rootfs.sh $VMIA_MOON_OUT x86_64'
+    deps: ['guest-gles-x86_64']
+    inputs:
+      - 'tests/matrix/prepare_rootfs.sh'
+      - 'tests/web/gl_triangle.c'
+      - 'tests/web/audio_beep.c'
+      - 'tests/matrix/counter.c'
+      - 'tests/matrix/threads_test.c'
+      - 'runtime/guest/gles/**/*'
+
+  pack-rootfs-aarch64:
+    script: |
+      set -eu
+      PYTHONPATH=runtime/tools python3 -c "from pathlib import Path; from pack_rootfs import pack_rootfs; pack_rootfs(Path('$VMIA_MOON_OUT/rootfs-aarch64'), Path('$VMIA_MOON_OUT/alpine-aarch64.pack').resolve(), ('.',))"
+    deps: ['prepare-rootfs-aarch64']
+    inputs:
+      - 'tests/matrix/prepare_rootfs.sh'
+      - 'tests/matrix/threads_test.c'
+      - 'runtime/tools/pack_rootfs.py'
+
+  pack-rootfs-x86_64:
+    script: |
+      set -eu
+      PYTHONPATH=runtime/tools python3 -c "from pathlib import Path; from pack_rootfs import pack_rootfs; pack_rootfs(Path('$VMIA_MOON_OUT/rootfs-x86_64'), Path('$VMIA_MOON_OUT/alpine-x86_64.pack').resolve(), ('.',))"
+    deps: ['prepare-rootfs-x86_64']
+    inputs:
+      - 'tests/matrix/prepare_rootfs.sh'
+      - 'tests/matrix/threads_test.c'
+      - 'runtime/tools/pack_rootfs.py'
+
+  # ---- 3. Cross-host builds (6 targets, run in parallel) --------------------------------------
+  build-wasm:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_wasm.sh "$VMIA_MOON_OUT/wasm"
+    inputs:
+      - 'runtime/core/**/*'
+      - 'runtime/host/wasm/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/sources.txt'
+
+  build-linux-x86_64:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_linux.sh "$VMIA_MOON_OUT/linux-x86_64"
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'runtime/sources.txt'
+
+  build-linux-aarch64:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_linux.sh "$VMIA_MOON_OUT/linux-aarch64" --arch aarch64
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'runtime/worker/linux_aarch64.c'
+      - 'runtime/sources.txt'
+
+  build-win32-x64:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_windows.sh "$VMIA_MOON_OUT/win-x64"
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/host/win32/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/sources.txt'
+
+  build-win32-arm64:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_windows.sh "$VMIA_MOON_OUT/win-arm64" --arch aarch64
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/host/win32/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/sources.txt'
+
+  build-darwin-arm64:
+    command: 'sh runtime/build.sh $VMIA_MOON_OUT/macos-arm64'
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/host/darwin/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/darwin_aarch64.c'
+      - 'runtime/build.sh'
+      - 'runtime/sources.txt'
+
+  build-darwin-rosetta:
+    command: 'sh runtime/build_rosetta_macos.sh $VMIA_MOON_OUT/macos-x86_64'
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/host/darwin/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/darwin_x86_64.c'
+      - 'runtime/build_rosetta_macos.sh'
+      - 'runtime/sources.txt'
+
+  # ---- 4. Live macOS arm64 (shadow + Apple Hypervisor + bidirectional migration) --------------
+  live-darwin-shadow-gpu:
+    command: '$VMIA_MOON_OUT/macos-arm64/vmia run --gpu --root $VMIA_MOON_OUT/rootfs-aarch64 /usr/bin/gl_triangle'
+    deps: ['build-darwin-arm64', 'prepare-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/gpu/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/host/darwin/gles_cgl.*'
+      - 'runtime/guest/gles/**/*'
+      - 'tests/web/gl_triangle.c'
+
+  live-darwin-shadow-audio:
+    command: '$VMIA_MOON_OUT/macos-arm64/vmia run --audio --root $VMIA_MOON_OUT/rootfs-aarch64 /usr/bin/audio_beep'
+    deps: ['build-darwin-arm64', 'prepare-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/audio/**/*'
+      - 'runtime/host/darwin/audio_aq.*'
+      - 'tests/web/audio_beep.c'
+
+  live-darwin-shadow-fork-exec:
+    script: |
+      set -eu
+      OUT="$("$VMIA_MOON_OUT/macos-arm64/vmia" run --root "$VMIA_MOON_OUT/rootfs-aarch64" /bin/busybox sh -c 'ls / | wc -l && /bin/busybox echo SH_FORK_EXEC_OK')"
+      echo "$OUT"
+      echo "$OUT" | grep -q '^SH_FORK_EXEC_OK$'
+    deps: ['build-darwin-arm64', 'prepare-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/host/darwin/fixed_native.*'
+      - 'runtime/host/darwin/darwin_guest.*'
+      - 'runtime/host/posix/host_sync_host.h'
+
+  live-darwin-shadow-threads:
+    command: '$VMIA_MOON_OUT/macos-arm64/vmia run --root $VMIA_MOON_OUT/rootfs-aarch64 /usr/bin/threads_test'
+    deps: ['build-darwin-arm64', 'prepare-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/host/darwin/fixed_native.*'
+      - 'runtime/host/darwin/darwin_guest.*'
+      - 'tests/matrix/threads_test.c'
+
+  live-darwin-hv-gpu:
+    command: '$VMIA_MOON_OUT/macos-arm64/vmia run --debug engine=hv --gpu --root $VMIA_MOON_OUT/rootfs-aarch64 /usr/bin/gl_triangle'
+    deps: ['build-darwin-arm64', 'prepare-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/gpu/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/host/darwin/hv_aarch64.*'
+      - 'runtime/host/darwin/gles_cgl.*'
+      - 'runtime/guest/gles/**/*'
+      - 'tests/web/gl_triangle.c'
+
+  live-darwin-hv-audio:
+    command: '$VMIA_MOON_OUT/macos-arm64/vmia run --debug engine=hv --audio --root $VMIA_MOON_OUT/rootfs-aarch64 /usr/bin/audio_beep'
+    deps: ['build-darwin-arm64', 'prepare-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/audio/**/*'
+      - 'runtime/host/darwin/hv_aarch64.*'
+      - 'runtime/host/darwin/audio_aq.*'
+      - 'tests/web/audio_beep.c'
+
+  live-darwin-hv-fork-exec:
+    script: |
+      set -eu
+      OUT="$("$VMIA_MOON_OUT/macos-arm64/vmia" run --debug engine=hv --root "$VMIA_MOON_OUT/rootfs-aarch64" /bin/busybox sh -c 'ls / | wc -l && /bin/busybox echo HV_FORK_EXEC_OK')"
+      echo "$OUT"
+      echo "$OUT" | grep -q HV_FORK_EXEC_OK
+    deps: ['build-darwin-arm64', 'prepare-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/host/darwin/hv_aarch64.*'
+      - 'runtime/host/darwin/fixed_native.*'
+      - 'runtime/host/darwin/darwin_guest.*'
+      - 'runtime/host/posix/host_sync_host.h'
+
+  live-darwin-hv-threads:
+    command: '$VMIA_MOON_OUT/macos-arm64/vmia run --debug engine=hv --root $VMIA_MOON_OUT/rootfs-aarch64 /usr/bin/threads_test'
+    deps: ['build-darwin-arm64', 'prepare-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/host/darwin/hv_aarch64.*'
+      - 'runtime/host/darwin/darwin_guest.*'
+      - 'tests/matrix/threads_test.c'
+
+  live-darwin-rosetta-core:
+    script: |
+      set -eu
+      "$VMIA_MOON_OUT/macos-x86_64" run --root "$VMIA_MOON_OUT/rootfs-x86_64" /bin/busybox cat /etc/alpine-release
+      OUT="$("$VMIA_MOON_OUT/macos-x86_64" run --root "$VMIA_MOON_OUT/rootfs-x86_64" /bin/busybox sh -c 'ls / | wc -l && echo ROSETTA_FORK_EXEC_OK')"
+      echo "$OUT"
+      echo "$OUT" | grep -q '^ROSETTA_FORK_EXEC_OK$'
+      OUT2="$("$VMIA_MOON_OUT/macos-x86_64" run --root "$VMIA_MOON_OUT/rootfs-x86_64" /usr/bin/threads_test)"
+      echo "$OUT2"
+      echo "$OUT2" | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+    deps: ['build-darwin-rosetta', 'prepare-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/host/darwin/**/*'
+      - 'runtime/worker/darwin_x86_64.c'
+      - 'tests/matrix/threads_test.c'
+
+  live-darwin-rosetta-gpu:
+    command: '$VMIA_MOON_OUT/macos-x86_64 run --gpu --root $VMIA_MOON_OUT/rootfs-x86_64 /usr/bin/gl_triangle'
+    deps: ['build-darwin-rosetta', 'prepare-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/gpu/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/host/darwin/gles_cgl.*'
+      - 'runtime/guest/gles/**/*'
+      - 'tests/web/gl_triangle.c'
+
+  live-darwin-rosetta-audio:
+    command: '$VMIA_MOON_OUT/macos-x86_64 run --audio --root $VMIA_MOON_OUT/rootfs-x86_64 /usr/bin/audio_beep'
+    deps: ['build-darwin-rosetta', 'prepare-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/audio/**/*'
+      - 'runtime/host/darwin/audio_aq.*'
+      - 'tests/web/audio_beep.c'
+
+  live-darwin-gdb:
+    script: |
+      set -eu
+      VMIA_ARM="$VMIA_MOON_OUT/macos-arm64/vmia"
+      VMIA_X64="$VMIA_MOON_OUT/macos-x86_64"
+      ROOT_ARM="$VMIA_MOON_OUT/rootfs-aarch64"
+      ROOT_X64="$VMIA_MOON_OUT/rootfs-x86_64"
+      python3 tests/matrix/test_gdb_rsp.py 19431 "$VMIA_ARM" run --debug gdb=19431 --root "$ROOT_ARM" /bin/busybox cat /etc/alpine-release
+      python3 tests/matrix/test_gdb_rsp.py 19432 "$VMIA_ARM" run --debug engine=hv --debug gdb=19432 --root "$ROOT_ARM" /bin/busybox cat /etc/alpine-release
+      python3 tests/matrix/test_gdb_rsp.py 19433 "$VMIA_X64" run --debug gdb=19433 --root "$ROOT_X64" /bin/busybox cat /etc/alpine-release
+      echo DARWIN_GDB_ALL_OK
+    deps: ['build-darwin-arm64', 'build-darwin-rosetta', 'prepare-rootfs-aarch64', 'prepare-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/engine/shadow/gdb_rsp.*'
+      - 'runtime/engine/shadow/aarch64.*'
+      - 'runtime/engine/shadow/x86_64*'
+      - 'runtime/host/darwin/hv_aarch64.*'
+      - 'runtime/host/darwin/fixed_native.*'
+      - 'tests/matrix/test_gdb_rsp.py'
+
+  live-darwin-gui:
+    script: |
+      set -eu
+      VMIA_ARM="$VMIA_MOON_OUT/macos-arm64/vmia"
+      VMIA_X64="$VMIA_MOON_OUT/macos-x86_64"
+      ROOT_ARM="$VMIA_MOON_OUT/rootfs-aarch64"
+      ROOT_X64="$VMIA_MOON_OUT/rootfs-x86_64"
+      OUT1="$("$VMIA_ARM" run --gui=headless-once --root "$ROOT_ARM" /usr/bin/wl_window 2>&1)"
+      echo "$OUT1" | grep -q '240x160 pixel=0xff2060c0' && echo "$OUT1" | grep -q 'wl_window: done'
+      OUT2="$("$VMIA_ARM" run --debug engine=hv --gui=headless-once --root "$ROOT_ARM" /usr/bin/wl_window 2>&1)"
+      echo "$OUT2" | grep -q '240x160 pixel=0xff2060c0' && echo "$OUT2" | grep -q 'wl_window: done'
+      OUT3="$("$VMIA_X64" run --gui=headless-once --root "$ROOT_X64" /usr/bin/wl_window 2>&1)"
+      echo "$OUT3" | grep -q '240x160 pixel=0xff2060c0' && echo "$OUT3" | grep -q 'wl_window: done'
+      echo DARWIN_GUI_ALL_OK
+    deps: ['build-darwin-arm64', 'build-darwin-rosetta', 'prepare-rootfs-aarch64', 'prepare-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/display/**/*'
+      - 'tests/web/wl_window.c'
+
+  live-darwin-pack:
+    script: |
+      set -eu
+      VMIA_ARM="$VMIA_MOON_OUT/macos-arm64/vmia"
+      VMIA_X64="$VMIA_MOON_OUT/macos-x86_64"
+      PACK_ARM="$VMIA_MOON_OUT/alpine-aarch64.pack"
+      PACK_X64="$VMIA_MOON_OUT/alpine-x86_64.pack"
+      "$VMIA_ARM" run --root "$PACK_ARM" /bin/busybox sh -c 'cat /etc/alpine-release && echo ok > /p && cat /p' | grep -q '^ok$'
+      "$VMIA_ARM" run --root "$PACK_ARM:ro" /bin/busybox sh -c 'touch /ro_fail 2>&1 || echo RO_OK' | grep -q '^RO_OK$'
+      "$VMIA_ARM" run --debug engine=hv --root "$PACK_ARM" /bin/busybox sh -c 'echo ok > /p && cat /p' | grep -q '^ok$'
+      "$VMIA_X64" run --root "$PACK_X64" /bin/busybox sh -c 'echo ok > /p && cat /p' | grep -q '^ok$'
+      echo DARWIN_PACK_ALL_OK
+    deps: ['build-darwin-arm64', 'build-darwin-rosetta', 'pack-rootfs-aarch64', 'pack-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/fs/imagefs.*'
+      - 'runtime/host/darwin/rootfs*'
+      - 'runtime/host/darwin/proxy_fs.*'
+      - 'runtime/host/darwin/darwin_guest.c'
+
+  live-darwin-detach-exec:
+    script: |
+      set -eu
+      VMIA_ARM="$VMIA_MOON_OUT/macos-arm64/vmia"
+      PACK_ARM="$VMIA_MOON_OUT/alpine-aarch64.pack"
+      H="$(mktemp -d "${TMPDIR:-/tmp}/vmia-dexec.XXXXXX")"
+      trap 'VMIA_HOME="$H" "$VMIA_ARM" stop dexec >/dev/null 2>&1 || true; rm -rf "$H"' EXIT
+      VMIA_HOME="$H" "$VMIA_ARM" run -d --name dexec --root "$PACK_ARM" /bin/busybox sleep 30 >/dev/null
+      VMIA_HOME="$H" "$VMIA_ARM" ps | grep -q dexec
+      VMIA_HOME="$H" "$VMIA_ARM" exec dexec /bin/busybox sh -c 'echo EXEC_OK && cat /etc/alpine-release' | grep -q '^EXEC_OK$'
+      VMIA_HOME="$H" "$VMIA_ARM" exec -t --tty-size 100x30 dexec /bin/busybox sh -c 'test -t 0 && test -t 1 && stty size' | tr -d '\r' | grep -qx '30 100'
+      printf 'echo EXEC_IT_OK\nexit 0\n' | VMIA_HOME="$H" "$VMIA_ARM" exec -it dexec /bin/busybox sh | tr -d '\r' | grep -q 'EXEC_IT_OK'
+      VMIA_HOME="$H" "$VMIA_ARM" stop dexec
+      echo DARWIN_DETACH_EXEC_OK
+    deps: ['build-darwin-arm64', 'pack-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/cli/main.c'
+      - 'runtime/host/darwin/launch.c'
+      - 'runtime/host/darwin/instance*'
+      - 'runtime/host/posix/control.*'
+      - 'runtime/host/posix/launch_client.c'
+      - 'runtime/host/posix/detach.*'
+
+  live-darwin-rosetta-migrate:
+    script: |
+      set -eu
+      VMIA_X64="$VMIA_MOON_OUT/macos-x86_64"
+      ROOT_X64="$VMIA_MOON_OUT/rootfs-x86_64"
+      H="$(mktemp -d "${TMPDIR:-/tmp}/vmia-rmig.XXXXXX")"
+      trap 'rm -rf "$H"' EXIT
+      SNAP="$H/rosetta.snap"
+      VMIA_HOME="$H" "$VMIA_X64" run --name r1 --root "$ROOT_X64" /usr/bin/counter >"$H/r1a.out" 2>&1 &
+      P=$!
+      i=0; while [ "$i" -lt 50 ] && ! grep -q '^tick 1$' "$H/r1a.out" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
+      VMIA_HOME="$H" "$VMIA_X64" snapshot --exit r1 "$SNAP"
+      wait "$P" || true
+      VMIA_HOME="$H" "$VMIA_X64" restore --root "$ROOT_X64" "$SNAP" | grep -q '^DONE$'
+      echo ROSETTA_MIGRATE_OK
+    deps: ['build-darwin-rosetta', 'prepare-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/worker/darwin_x86_64.c'
+      - 'tests/matrix/counter.c'
+
+  live-darwin-migrate:
+    script: |
+      set -eu
+      # macOS Unix domain socket paths are capped at 104 bytes; use a short temp dir for VMIA_HOME.
+      H="$(mktemp -d "${TMPDIR:-/tmp}/vmia-mig.XXXXXX")"
+      trap 'rm -rf "$H"' EXIT
+      S1="$H/hv2sh.snap"
+      S2="$H/sh2hv.snap"
+      ROOTFS="$VMIA_MOON_OUT/rootfs-aarch64"
+      VMIA="$VMIA_MOON_OUT/macos-arm64/vmia"
+      VMIA_HOME="$H" "$VMIA" run --name m1 --debug engine=hv --root "$ROOTFS" /usr/bin/counter >"$H/m1a.out" 2>&1 &
+      P=$!
+      i=0; while [ "$i" -lt 50 ] && ! grep -q '^tick 1$' "$H/m1a.out" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
+      VMIA_HOME="$H" "$VMIA" snapshot --exit m1 "$S1"
+      wait "$P" || true
+      VMIA_HOME="$H" "$VMIA" restore --root "$ROOTFS" "$S1" | grep -q DONE
+      VMIA_HOME="$H" "$VMIA" run --name m2 --root "$ROOTFS" /usr/bin/counter >"$H/m2a.out" 2>&1 &
+      P=$!
+      i=0; while [ "$i" -lt 50 ] && ! grep -q '^tick 1$' "$H/m2a.out" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
+      VMIA_HOME="$H" "$VMIA" snapshot --exit m2 "$S2"
+      wait "$P" || true
+      VMIA_HOME="$H" "$VMIA" restore --debug engine=hv --root "$ROOTFS" "$S2" | grep -q DONE
+      echo HV_SHADOW_BIDIRECTIONAL_MIGRATE_OK
+    deps: ['build-darwin-arm64', 'prepare-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/host/darwin/hv_aarch64.*'
+      - 'runtime/host/darwin/fixed_native.*'
+      - 'tests/matrix/counter.c'
+
+  # ---- 4b. Live WASM in Node (M:1 scheduler: smoke + fork+exec + threads) ---------------------
+  live-wasm-node:
+    script: |
+      set -eu
+      WASM="$VMIA_MOON_OUT/wasm/vmia.wasm"
+      PACK="$VMIA_MOON_OUT/alpine-x86_64.pack"
+      node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /bin/busybox cat /etc/alpine-release
+      OUT="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /bin/busybox sh -c 'ls / | wc -l && echo WASM_FORK_EXEC_OK')"
+      echo "$OUT"
+      echo "$OUT" | grep -q '^WASM_FORK_EXEC_OK$'
+      OUT2="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/threads_test)"
+      echo "$OUT2"
+      echo "$OUT2" | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+      node tests/matrix/wasm_cross_migrate.mjs wasm-self "$WASM" "$PACK" | grep -q '^WASM_SELF_MIGRATE_OK$'
+    deps: ['build-wasm', 'pack-rootfs-x86_64']
+    inputs:
+      - 'runtime/core/sched/**/*'
+      - 'runtime/core/event/**/*'
+      - 'runtime/core/task/**/*'
+      - 'runtime/host/wasm/**/*'
+      - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'runtime/embed/js/node.mjs'
+      - 'tests/matrix/threads_test.c'
+
+  # ---- 4c. Live Linux x86-64 via QEMU Alpine 3.21 snapshot (runs on any host with qemu) ------
+  live-linux-x86_64-qemu:
+    script: |
+      set -eu
+      python3 tests/matrix/qemu_linux.py run --audio x86_64 -- '
+      set -eu
+      VMIA=/mnt/repo/.moon/cache/out/linux-x86_64/vmia
+      ROOT=/mnt/repo/.moon/cache/out/rootfs-x86_64
+      PACK=/mnt/repo/.moon/cache/out/alpine-x86_64.pack
+      export VMIA_HOME=/tmp/vmia-linux-test
+      mkdir -p "$VMIA_HOME"
+      "$VMIA" run --root "$ROOT" /bin/busybox cat /etc/alpine-release | grep -qx "3.21.3"
+      "$VMIA" run --root "$ROOT" /bin/busybox sh -c "ls / | wc -l && echo LINUX_FORK_EXEC_OK" | grep -q "^LINUX_FORK_EXEC_OK$"
+      "$VMIA" run --root "$ROOT" /usr/bin/threads_test | grep -q "THREADS_AND_MM_OK sum=400000 threads=4"
+      "$VMIA" run --root "$PACK" /bin/busybox sh -c "echo ok > /p && cat /p" | grep -qx "ok"
+      "$VMIA" run --root "$PACK:ro" /bin/busybox sh -c "touch /ro_fail 2>&1 || echo RO_OK" | grep -q "^RO_OK$"
+      OUT="$("$VMIA" run --gui=headless-once --root "$ROOT" /usr/bin/wl_window 2>&1)"
+      echo "$OUT" | grep -q "240x160 pixel=0xff2060c0" && echo "$OUT" | grep -q "wl_window: done"
+      "$VMIA" run --audio --root "$ROOT" /usr/bin/audio_beep | grep -q "played 16800 frames"
+      "$VMIA" run --debug gdb=19441 --root "$ROOT" /bin/busybox cat /etc/alpine-release >/tmp/gdb.out 2>/tmp/gdb.err &
+      GP=$!
+      i=0; while [ "$i" -lt 60 ] && ! grep -q ":4BF1 " /proc/net/tcp 2>/dev/null; do sleep 0.05; i=$((i+1)); done
+      GDB_RSP="$( (printf "+"; sleep 0.1; printf "\$g#67"; sleep 0.1; printf "+\$s#73"; sleep 0.1; printf "+\$c#63"; sleep 0.3) | nc 127.0.0.1 19441 || true )"
+      wait "$GP"
+      echo "$GDB_RSP" | grep -q "T05" && echo "$GDB_RSP" | grep -q "W00"
+      grep -qx "3.21.3" /tmp/gdb.out
+      "$VMIA" run -d --name lx1 --root "$PACK" /bin/busybox sleep 30 >/dev/null
+      "$VMIA" ps | grep -q lx1
+      "$VMIA" exec lx1 /bin/busybox sh -c "echo EXEC_OK" | grep -qx "EXEC_OK"
+      "$VMIA" exec -t --tty-size 100x30 lx1 /bin/busybox sh -c "test -t 0 && test -t 1 && stty size" | tr -d "\r" | grep -qx "30 100"
+      printf "echo EXEC_IT_OK\nexit 0\n" | "$VMIA" exec -it lx1 /bin/busybox sh | tr -d "\r" | grep -q "EXEC_IT_OK"
+      "$VMIA" stop lx1
+      "$VMIA" run --name snap1 --root "$ROOT" /usr/bin/counter >/tmp/s1.out 2>&1 &
+      P=$!
+      i=0; while [ "$i" -lt 80 ] && ! grep -q "^tick 1$" /tmp/s1.out 2>/dev/null; do sleep 0.1; i=$((i+1)); done
+      "$VMIA" snapshot --exit snap1 /tmp/s1.snap
+      wait "$P" || true
+      "$VMIA" restore --root "$ROOT" /tmp/s1.snap | grep -q "^DONE$"
+      echo "ALL_LINUX_X86_64_QEMU_OK"
+      '
+    deps: ['build-linux-x86_64', 'pack-rootfs-x86_64']
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'tests/matrix/qemu_linux.py'
+      - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/counter.c'
+      - 'tests/web/wl_window.c'
+
+  live-linux-aarch64-qemu:
+    script: |
+      set -eu
+      python3 tests/matrix/qemu_linux.py run --audio aarch64 -- '
+      set -eu
+      VMIA=/mnt/repo/.moon/cache/out/linux-aarch64/vmia
+      PACK=/mnt/repo/.moon/cache/out/alpine-aarch64.pack
+      export VMIA_HOME=/tmp/vmia-linux-arm64-test
+      mkdir -p "$VMIA_HOME"
+      "$VMIA" run --root "$PACK" /bin/busybox cat /etc/alpine-release | grep -qx "3.21.3"
+      "$VMIA" run --root "$PACK" /bin/busybox sh -c "ls / | wc -l && echo LINUX_ARM64_FORK_EXEC_OK" | grep -q "^LINUX_ARM64_FORK_EXEC_OK$"
+      "$VMIA" run --root "$PACK" /usr/bin/threads_test | grep -q "THREADS_AND_MM_OK sum=400000 threads=4"
+      "$VMIA" run --root "$PACK" /bin/busybox sh -c "echo ok > /p && cat /p" | grep -qx "ok"
+      "$VMIA" run --root "$PACK:ro" /bin/busybox sh -c "touch /ro_fail 2>&1 || echo RO_OK" | grep -q "^RO_OK$"
+      OUT="$("$VMIA" run --gui=headless-once --root "$PACK" /usr/bin/wl_window 2>&1)"
+      echo "$OUT" | grep -q "240x160 pixel=0xff2060c0" && echo "$OUT" | grep -q "wl_window: done"
+      "$VMIA" run --audio --root "$PACK" /usr/bin/audio_beep | grep -q "played 16800 frames"
+      "$VMIA" run --debug gdb=19442 --root "$PACK" /bin/busybox cat /etc/alpine-release >/tmp/gdb.out 2>/tmp/gdb.err &
+      GP=$!
+      i=0; while [ "$i" -lt 60 ] && ! grep -q ":4BF2 " /proc/net/tcp 2>/dev/null; do sleep 0.05; i=$((i+1)); done
+      GDB_RSP="$( (printf "+"; sleep 0.1; printf "\$g#67"; sleep 0.1; printf "+\$s#73"; sleep 0.1; printf "+\$c#63"; sleep 0.3) | nc 127.0.0.1 19442 || true )"
+      wait "$GP"
+      echo "$GDB_RSP" | grep -q "T05" && echo "$GDB_RSP" | grep -q "W00"
+      grep -qx "3.21.3" /tmp/gdb.out
+      "$VMIA" run -d --name la1 --root "$PACK" /bin/busybox sleep 30 >/dev/null
+      "$VMIA" ps | grep -q la1
+      "$VMIA" exec la1 /bin/busybox sh -c "echo EXEC_OK" | grep -qx "EXEC_OK"
+      "$VMIA" exec -t --tty-size 100x30 la1 /bin/busybox sh -c "test -t 0 && test -t 1 && stty size" | tr -d "\r" | grep -qx "30 100"
+      printf "echo EXEC_IT_OK\nexit 0\n" | "$VMIA" exec -it la1 /bin/busybox sh | tr -d "\r" | grep -q "EXEC_IT_OK"
+      "$VMIA" stop la1
+      "$VMIA" run --name snap1 --root "$PACK" /usr/bin/counter >/tmp/s1.out 2>&1 &
+      P=$!
+      i=0; while [ "$i" -lt 80 ] && ! grep -q "^tick 1$" /tmp/s1.out 2>/dev/null; do sleep 0.1; i=$((i+1)); done
+      "$VMIA" snapshot --exit snap1 /tmp/s1.snap
+      wait "$P" || true
+      "$VMIA" restore --root "$PACK" /tmp/s1.snap | grep -q "^DONE$"
+      echo "ALL_LINUX_AARCH64_QEMU_OK"
+      '
+    deps: ['build-linux-aarch64', 'pack-rootfs-aarch64']
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'runtime/worker/linux_aarch64.c'
+      - 'tests/matrix/qemu_linux.py'
+      - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/counter.c'
+      - 'tests/web/wl_window.c'
+
+  # ---- 4c-2. Bidirectional cross-OS snapshot/restore (Linux QEMU <-> macOS arm64 / Rosetta) ---
+  live-cross-migrate-aarch64:
+    command: 'sh tests/matrix/cross_os_migrate.sh aarch64 $VMIA_MOON_OUT'
+    deps: ['build-darwin-arm64', 'build-linux-aarch64', 'pack-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/host/darwin/window_memory.*'
+      - 'runtime/host/darwin/fixed_native.*'
+      - 'runtime/host/darwin/hv_aarch64.*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/worker/darwin_aarch64.c'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'runtime/worker/linux_aarch64.c'
+      - 'tests/matrix/cross_os_migrate.sh'
+      - 'tests/matrix/qemu_linux.py'
+      - 'tests/matrix/counter.c'
+
+  live-cross-migrate-x86_64:
+    command: 'sh tests/matrix/cross_os_migrate.sh x86_64 $VMIA_MOON_OUT'
+    deps: ['build-darwin-rosetta', 'build-linux-x86_64', 'pack-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/host/darwin/memory_x86_64.*'
+      - 'runtime/host/darwin/program_x86_64.*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/worker/darwin_x86_64.c'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'tests/matrix/cross_os_migrate.sh'
+      - 'tests/matrix/qemu_linux.py'
+      - 'tests/matrix/counter.c'
+
+  live-cross-migrate-wasm:
+    command: 'node tests/matrix/wasm_cross_migrate.mjs wasm-rosetta $VMIA_MOON_OUT/wasm/vmia.wasm $VMIA_MOON_OUT/alpine-x86_64.pack $VMIA_MOON_OUT/macos-x86_64'
+    deps: ['build-wasm', 'build-darwin-rosetta', 'pack-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/worker/darwin_x86_64.c'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'tests/matrix/wasm_cross_migrate.mjs'
+      - 'tests/matrix/counter.c'
+
+  # ---- 4d. iOS arm64 static library (real Xcode SDK) & no-JIT Simulator live test -------------
+  build-ios-device:
+    command: 'sh runtime/tools/build_ios.sh $VMIA_MOON_OUT/ios-device --sdk iphoneos'
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/engine/shadow/**/*'
+      - 'runtime/host/darwin/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/worker/ios_aarch64.*'
+      - 'runtime/tools/build_ios.sh'
+      - 'runtime/sources.txt'
+
+  build-ios-sim:
+    command: 'sh runtime/tools/build_ios.sh $VMIA_MOON_OUT/ios-sim --sdk iphonesimulator'
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/engine/shadow/**/*'
+      - 'runtime/host/darwin/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/ios_aarch64.*'
+      - 'runtime/tools/build_ios.sh'
+      - 'runtime/sources.txt'
+
+  build-ios-xcframework:
+    command: 'sh runtime/tools/build_ios.sh $VMIA_MOON_OUT/ios-xcframework --xcframework'
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/engine/shadow/**/*'
+      - 'runtime/host/darwin/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/worker/ios_aarch64.*'
+      - 'runtime/tools/build_ios.sh'
+      - 'runtime/sources.txt'
+
+  live-ios-sim:
+    script: |
+      set -eu
+      SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+      CLANG="$(xcrun --sdk iphonesimulator --find clang)"
+      "$CLANG" -target arm64-apple-ios17.4-simulator -isysroot "$SDK_PATH" \
+        -std=c11 -O2 -Wall -Wextra -Werror \
+        -Iruntime tests/ios/smoke.c "$VMIA_MOON_OUT/ios-sim/libvmia_ios.a" \
+        -lpthread -lobjc -framework CoreFoundation -framework CFNetwork -framework Security \
+        -o "$VMIA_MOON_OUT/ios-sim/ios_smoke"
+      UDID="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone 16 \(/ { print $2; exit }')"
+      if [ -z "$UDID" ]; then
+        echo "SKIP: no available iPhone 16 simulator"
+        exit 0
+      fi
+      xcrun simctl boot "$UDID" 2>/dev/null || true
+      xcrun simctl bootstatus "$UDID" -b >/dev/null
+      BIN="$(pwd)/$VMIA_MOON_OUT/ios-sim/ios_smoke"
+      PACK="$(pwd)/$VMIA_MOON_OUT/alpine-aarch64.pack"
+      ROOT="$(pwd)/$VMIA_MOON_OUT/rootfs-aarch64"
+      STATE="$(mktemp -d "${TMPDIR:-/tmp}/vmia-ios.XXXXXX")"
+      trap 'rm -rf "$STATE"' EXIT
+      xcrun simctl spawn "$UDID" "$BIN" --threaded --root "$PACK" --state "$STATE" -- /bin/busybox cat /etc/alpine-release | grep -qx '3.21.3'
+      xcrun simctl spawn "$UDID" "$BIN" --threaded --root "$PACK" --state "$STATE" -- /bin/busybox sh -c 'ls / | wc -l && echo IOS_FORK_OK' | grep -q '^IOS_FORK_OK$'
+      xcrun simctl spawn "$UDID" "$BIN" --threaded --root "$PACK" --state "$STATE" -- /usr/bin/threads_test | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+      OUT="$(xcrun simctl spawn "$UDID" "$BIN" --tty --threaded --root "$PACK" --state "$STATE" -- /bin/busybox sh -c 'test -t 0 && test -t 1 && stty size && test -c /dev/ptmx && test -d /dev/pts && echo IOS_PTY_OK' | tr -d '\r')"
+      echo "$OUT" | grep -qx '30 100'
+      echo "$OUT" | grep -qx 'IOS_PTY_OK'
+      xcrun simctl spawn "$UDID" "$BIN" --threaded --audio --root "$ROOT" --state "$STATE" -- /usr/bin/audio_beep | grep -q 'played 16800 frames'
+      GL_OUT="$(xcrun simctl spawn "$UDID" "$BIN" --threaded --gpu --root "$ROOT" --state "$STATE" -- /usr/bin/gl_triangle 2>&1)"
+      echo "$GL_OUT" | grep -q 'vmia iOS EAGL' && echo "$GL_OUT" | grep -q '16,16: 255 0 0 255' && echo "$GL_OUT" | grep -q '48,48: 0 0 255 255'
+      GUI_OUT="$(xcrun simctl spawn "$UDID" "$BIN" --threaded --gui headless-once --root "$ROOT" --state "$STATE" -- /usr/bin/wl_window 2>&1)"
+      echo "$GUI_OUT" | grep -q '240x160 pixel=0xff2060c0' && echo "$GUI_OUT" | grep -q 'wl_window: done'
+      echo "ALL_IOS_SIM_NO_JIT_OK"
+    deps: ['build-ios-sim', 'pack-rootfs-aarch64', 'prepare-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/worker/ios_aarch64.*'
+      - 'runtime/core/tty/**/*'
+      - 'runtime/host/darwin/**/*'
+      - 'tests/ios/smoke.c'
+
+  # ---- 5. Convenience aggregate targets -------------------------------------------------------
+  check-quick:
+    command: 'true'
+    inputs: []
+    deps: ['layout', 'unit-host-gles', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
+
+  build-all:
+    command: 'true'
+    inputs: []
+    deps: ['build-wasm', 'build-linux-x86_64', 'build-linux-aarch64', 'build-win32-x64', 'build-win32-arm64', 'build-darwin-arm64', 'build-darwin-rosetta', 'build-ios-device', 'build-ios-sim']
+
+  live-macos:
+    command: 'true'
+    inputs: []
+    deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate']
+
+  live-cross-migrate:
+    command: 'true'
+    inputs: []
+    deps: ['live-cross-migrate-aarch64', 'live-cross-migrate-x86_64', 'live-cross-migrate-wasm']
+
+  matrix-report:
+    command: 'sh tests/matrix/run.sh $VMIA_MOON_OUT/matrix'
+    inputs: []
+    options:
+      cache: false

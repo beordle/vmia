@@ -54,7 +54,7 @@
 | 锁按对象分：fd 表一把读写锁，信号处置一把锁，`mm` 保留；挂载视图和 cwd 改成发布新版本的不可变对象。**已做**：`COARSE` 和 `big` 删掉，只留 `FINE`（Linux x86-64、Windows x64、macOS x86-64；另有 worker 自己加锁的 `HOST`）；信号处置有 `KernelLocks.signals`；fd 表有自己的自旋锁；挂载视图和 cwd 是 `files` 读写锁的读侧（偏离，没有做成不可变版本） | `KernelLocks` 变小；`KernelLocksMode` 的 `COARSE`、`FINE` 两档只留一种 | 1.2 |
 | 地址空间单独成对象：`KernelProcess.space` 指向它，`memory`、`MmSpace`、engine 的 `ShadowSpace` 都挂在上面 | 见第 5 节 | 1.4 |
 | `host` 从"宿主进程的能力"改成"这个地址空间提供者的能力" | `HostProc` 的 `default_action`、`route_signal` 收地址空间参数 | 1.4 |
-| `GuestHost`、`GuestOperation` 删除：worker 的 `operation` 里的 timerfd、时钟、socket、socketpair 由 core 回答，剩下的（内存、clone、fork、execve、`arch_prctl`、futex）进 `Host` 的子表 | `core/guest.h` | 1.3 |
+| `GuestHost`、`GuestOperation` 删除：worker 的 `operation` 里的 timerfd、时钟、socket、socketpair 由 core 回答，剩下的（内存、clone、fork、execve、`arch_prctl`、futex）进 `Host` 的子表（`HostMem`、`HostTask`，已完成） | `core/guest.h` | 1.3 |
 
 ## 4. 线程：`KernelTask`
 

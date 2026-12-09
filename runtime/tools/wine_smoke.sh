@@ -76,6 +76,7 @@ sh "$runtime/tools/build_windows.sh" "$out/build" --zig "$zig" --engine-test >"$
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/smoke.c" -o "$out/smoke_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$repository/tests/linux/smoke.c" -o "$out/smoke_fixed"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/timers.c" -o "$out/timers"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/clocks.c" -o "$out/clocks"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/ptrace.c" -o "$out/ptrace"
 
 # Wine sees the Linux file system as drive Z:.
@@ -272,6 +273,21 @@ if [ "$status" -ne 0 ] || ! cmp -s "$out/timers-native.out" "$out/timers.out"; t
     printf 'wine smoke: the timers differ from the host kernel'"'"'s (status %s):\n' "$status"
     diff "$out/timers-native.out" "$out/timers.out" | head -n 10 | sed 's/^/    /'
     grep -v '^Fontconfig' "$out/timers.err" | tail -n 5 | sed 's/^/    /'
+    problems=1
+fi
+
+# The clocks, sleeps, random bytes, pipe2, timerfd and sched_yield (tests/linux/clocks.c: core
+# answers them, the host gives the primitives), line for line as the host kernel answers them.
+"$out/clocks" >"$out/clocks-native.out"
+clocks_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+clocks_command="$clocks_command '$wine' '$worker' run $programs scratch /t/clocks"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$clocks_command") >"$out/clocks.raw" 2>"$out/clocks.err" </dev/null || status=$?
+tr -d '\r' <"$out/clocks.raw" >"$out/clocks.out"
+if [ "$status" -ne 0 ] || ! cmp -s "$out/clocks-native.out" "$out/clocks.out"; then
+    printf 'wine smoke: the clocks differ from the host kernel'"'"'s (status %s):\n' "$status"
+    diff "$out/clocks-native.out" "$out/clocks.out" | head -n 20 | sed 's/^/    /'
+    grep -v '^Fontconfig' "$out/clocks.err" | tail -n 5 | sed 's/^/    /'
     problems=1
 fi
 
@@ -548,6 +564,47 @@ for line in 'ppid 0' 'own session' 'status 7' hello 'no input 0' '/tmp bar 1000:
     problems=1
     break
 done
+
+# vmia run -d (refactor/31-cli.md, section 5.2), as tests/linux/run.sh's detached checks it: the
+# command prints the name and returns 0 once the first worker is about to run the program (a copy of
+# vmia.exe, out of the console, stays with the instance); the instance answers ps, exec and stop;
+# a program that is not there is the command's own failure, with the worker's message from the log.
+detached() {
+    on_named run -d --name detached -v "$(windows_path "$out"):/t" scratch /t/exec pause
+    echo "detached $?"
+    on_named ps | grep -q '^detached ' && echo listed
+    on_named exec detached /t/exec self 5
+    echo "exec $?"
+    on_named stop detached
+    echo "stop $?"
+    on_named run -d -v "$(windows_path "$out"):/t" scratch /t/does-not-exist
+    echo "missing $?"
+}
+status=0
+(cd "$out" && detached) >"$out/detached.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/detached.raw" >"$out/detached.out"
+for line in detached 'detached 0' listed 'exec 5' 'stop 0' \
+    'vmia: cannot run /t/does-not-exist: no such file in the guest' 'missing 125'; do
+    grep -qx -- "$line" "$out/detached.out" && continue
+    printf 'wine smoke: detached did not print "%s" (status %s):\n' "$line" "$status"
+    tail -n 20 "$out/detached.out" | sed 's/^/    /'
+    problems=1
+    break
+done
+
+# The engine is the first program's machine's (its ELF header, host/win32/guest.c choose_engine):
+# an AArch64 program, which an x64 host's build has no engine for, is the command's failure (125),
+# not x86-64 code run as if it were.
+"$zig" cc -target aarch64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/exec.c" -o "$out/exec-aarch64"
+status=0
+(cd "$out" && on_named run -v "$(windows_path "$out"):/t" scratch /t/exec-aarch64 self 3) >"$out/machine.raw" 2>&1 \
+    </dev/null || status=$?
+tr -d '\r' <"$out/machine.raw" >"$out/machine.out"
+if [ "$status" != 125 ] || ! grep -qx 'vmia: cannot run /t/exec-aarch64: not a program the guest can run' "$out/machine.out"; then
+    printf 'wine smoke: an AArch64 program ended with status %s:\n' "$status"
+    tail -n 20 "$out/machine.out" | sed 's/^/    /'
+    problems=1
+fi
 
 # Code space is reused once full (engine/shadow/x86_64.c, recycle_locked), as tests/linux/run.sh
 # checks with the Linux worker: here the thread that never makes a system call is kicked with

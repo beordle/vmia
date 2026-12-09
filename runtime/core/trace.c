@@ -3,19 +3,17 @@
 
 #include <stdatomic.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-static _Atomic int trace_initialized;
 static _Atomic unsigned trace_active_mask;
 
-unsigned linux_trace_parse_env(const char *env_value) {
+unsigned linux_trace_parse(const char *setting) {
     // Bare "1" is preserved for legacy worker.trace format; categorized names enable [trace:<cat>].
-    if (!env_value || !*env_value || !strcmp(env_value, "0") || !strcmp(env_value, "1")) return 0;
-    if (!strcmp(env_value, "all") || !strcmp(env_value, "*"))
+    if (!setting || !*setting || !strcmp(setting, "0") || !strcmp(setting, "1")) return 0;
+    if (!strcmp(setting, "all") || !strcmp(setting, "*"))
         return TRACE_CAT_ALL;
     unsigned mask = 0;
-    const char *p = env_value;
+    const char *p = setting;
     while (*p) {
         while (*p == ',' || *p == ' ' || *p == ':') ++p;
         if (!*p) break;
@@ -36,15 +34,10 @@ unsigned linux_trace_parse_env(const char *env_value) {
 
 void linux_trace_set_mask(unsigned mask) {
     atomic_store_explicit(&trace_active_mask, mask, memory_order_relaxed);
-    atomic_store_explicit(&trace_initialized, 1, memory_order_release);
 }
 
+// No trace until the worker sets one (--trace): the runtime reads no environment variable.
 unsigned linux_trace_mask(void) {
-    if (!atomic_load_explicit(&trace_initialized, memory_order_acquire)) {
-        unsigned m = linux_trace_parse_env(getenv("ELFRUN_TRACE"));
-        atomic_store_explicit(&trace_active_mask, m, memory_order_relaxed);
-        atomic_store_explicit(&trace_initialized, 1, memory_order_release);
-    }
     return atomic_load_explicit(&trace_active_mask, memory_order_relaxed);
 }
 

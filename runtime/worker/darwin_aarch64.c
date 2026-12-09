@@ -1,19 +1,32 @@
-// The macOS worker: one guest process in the App Sandbox, or, with guest windows (--debug window,
-// which its launcher still hands it as ELFRUN_WINDOW: window_from_environment), that one and the
-// guest processes its forks and vfork children's execve make, all in this host process
-// (refactor/22-single-process.md, section 15). Every guest instruction runs through the
-// shadow engine (engine/shadow/aarch64.c, hosted by fixed_native.c, with the translator in
-// arch/aarch64/); the kernel layer is darwin_guest.c over core/. What it shares with the iOS worker
-// is host/darwin/aarch64_guest.h; what is its own is that a supervisor started it (process.h), and
-// the settings it reads from its environment.
+// The macOS AArch64 worker: `vmia` (host/darwin/launch.c) started as a worker of an instance, in the
+// App Sandbox (its copy in ELFRuntimeWorker.app). One guest process, or, with guest windows
+// (--debug window), that one and the guest processes its forks and vfork children's execve make,
+// all in this host process (refactor/22-single-process.md, section 15). Every guest instruction
+// runs through the shadow engine (engine/shadow/aarch64.c, hosted by fixed_native.c, with the
+// translator in arch/aarch64/); the kernel layer is darwin_guest.c over core/. What it shares with
+// the iOS worker is host/darwin/aarch64_guest.h; what is its own is that a supervisor started it
+// (process.h), with its start record (worker_start.h).
 #include "../host/darwin/aarch64_guest.h"
 #include "../host/darwin/darwin_guest.h"
+#include "../host/darwin/audio_aq.h"
+#include "display/gui_darwin.h"
 #include "../host/darwin/fixed_native.h"
+#include "../host/darwin/gles_cgl.h"
+#include "../host/darwin/hv_aarch64.h"
+#include "../host/darwin/instance.h"
 #include "../host/darwin/process.h"
 #include "../host/darwin/rootfs.h"
 #include "../host/darwin/window_memory.h"
+#include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
+#include "../engine/shadow/gdb_rsp.h"
+#include "core/audio/dsp.h"
+#include "core/gpu/virtgpu.h"
+#include "core/instance/instance.h"
+#include "core/instance/launch.h"
 #include "core/instance/window_setting.h"
+#include "core/util/debug_options.h"
+#include "engine/shadow/aarch64.h"
 #include "core/task/cred.h"
 #include "core/task/inprocess.h"
 #include "core/task/sys_cred.h"
@@ -29,7 +42,6 @@
 #include <unistd.h>
 
 static DarwinGuestThread main_thread;
-static pthread_mutex_t process_lock;
 
 static struct {
     DarwinGuestSpace space; // the first guest process's address space and its memory (window_memory.h)
@@ -41,97 +53,104 @@ static struct {
 } execution;
 
 static int report(const char *what) {
-    fprintf(stderr, "elfrun: %s\n", what);
+    fprintf(stderr, "vmia: %s\n", what);
     return 125;
 }
 
-// The guest window (core/instance/window_setting.h), as the launcher's environment names it: the
-// one step of the window switch this worker has left (refactor/31-cli.md). The macOS command line
-// is not the shared one yet, and its launcher (host/darwin/process.c) passes ELFRUN_WINDOW and its
-// ELFRUN_WINDOW_* settings through to this worker; this makes of them the text of --debug window
-// and window-fork, which every other worker reads from its switches, and parses it as they do.
-// ELFRUN_WINDOW: "linear" (with ELFRUN_WINDOW_SIZE GiB), "chunked" or "1" (with
-// ELFRUN_WINDOW_ARENA GiB and chunks of 2^ELFRUN_WINDOW_SHIFT bytes), or a setting as --debug window
-// takes it; unset, "" or "0": none. ELFRUN_WINDOW_FORK: host or inprocess. Once this worker takes a
-// RunSpec, the switches replace this function. NULL, or what is wrong.
-static const char *window_from_environment(WindowSetting *setting) {
-    const char *window = getenv("ELFRUN_WINDOW"), *fork = getenv("ELFRUN_WINDOW_FORK");
-    const char *size = getenv("ELFRUN_WINDOW_SIZE"), *arena = getenv("ELFRUN_WINDOW_ARENA");
-    const char *shift = getenv("ELFRUN_WINDOW_SHIFT");
-    char text[96];
-    if (!window || !*window || !strcmp(window, "0")) window = NULL;
-    else if (!strcmp(window, "linear") && size)
-        window = snprintf(text, sizeof(text), "linear:%s", size) < (int)sizeof(text) ? text : "";
-    else if (!strcmp(window, "1") || (!strcmp(window, "chunked") && (arena || shift)))
-        window = snprintf(text, sizeof(text), "chunked%s%s%s%s", arena || shift ? ":" : "",
-                          arena ? arena : shift ? "64" : "", shift ? ":" : "", shift ? shift : "") < (int)sizeof(text)
-                     ? text
-                     : "";
-    return window_setting_parse(window, fork, setting);
-}
+// The debugging switches (core/util/debug_options.h): the engine's, its host's and the guest
+// window's (core/instance/window_setting.h).
+const DebugOptionInfo *const instance_debug_options[] = {
+    aarch64_shadow_debug_options, gdb_rsp_debug_options, fixed_native_debug_options, hv_aarch64_debug_options,
+    window_debug_options, NULL,
+};
+static const char *const sandboxes[] = {"app-sandbox", "none", NULL};
+const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true,
+                               .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
+                               .publish = true, .gui = true, .gpu = true, .audio = true};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
 // (refactor/22-single-process.md, sections 13 and 14), off by default: the process's memory in one
 // (arch/window.h), as a host process that holds several guest processes keeps each; a linear one of
-// 4 GiB holds every access the guest makes (AARCH64_WINDOW_LINEAR_4G). Without one, a process that
-// can be checkpointed is in the checkpoint reservation, any other in the host's own memory. A window
-// is checkpointed as the reservation is: a snapshot records guest addresses, and restores in either
-// where its mappings fit. NULL, or why the memory is not.
-static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *window, int checkpoint) {
+// 4 GiB holds every access the guest makes (AARCH64_WINDOW_LINEAR_4G). Without one, the process
+// and its program decide as it is installed (darwin_space_fit): a position-independent program of a
+// process that can be snapshotted (`snapshots`) goes in the checkpoint reservation, any other in the
+// host's own memory. A restore goes in the reservation. A window is snapshotted as the reservation is: a snapshot records
+// guest addresses, and restores in either where its mappings fit. NULL, or why the memory is not.
+static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *window, int restoring, int snapshots) {
     size_t page = guest_abi_aarch64.page_size;
     int error;
     switch (window->kind) {
     case WINDOW_SETTING_LINEAR: error = darwin_space_init_linear(space, page, window->bytes); break;
     case WINDOW_SETTING_CHUNKED: error = darwin_space_init_chunked(space, page, window->shift, window->bytes); break;
     default:
-        if (checkpoint < 0) darwin_space_init(space, page);
-        else if (darwin_space_init_reserved(space, page)) return "cannot reserve guest checkpoint memory";
+        if (restoring || hv_aarch64_selected()) {
+            if (darwin_space_init_reserved(space, page)) return "cannot reserve the snapshot's guest memory";
+            space->snapshots = 1;
+            return NULL;
+        }
+        darwin_space_init(space, page);
+        space->snapshots = snapshots;
         return NULL;
     }
+    space->snapshots = snapshots;
     return error ? "cannot reserve the guest window" : NULL;
 }
 
 // ---- Guest processes in this host process (refactor/22-single-process.md, section 15) ----------
 //
 // With a guest window, a fork makes the child in this host process (aarch64_guest_start_inprocess).
-// window-fork=host keeps the host's fork, for a comparison; a checkpointed or restored process forks
-// none in either way.
+// window-fork=host keeps the host's fork, for a comparison. A restored process forks as a host
+// process does (a snapshot holds one guest process, and no other of this host process).
 
-// Whether forks stay in this host process: with a guest window, unless window-fork=host, and not
-// for a process that can be checkpointed (it forks none) or is restored.
-static int inprocess_wanted(const DarwinGuestSpace *space, const WindowSetting *window, int checkpoint) {
-    return darwin_space_window(space) && checkpoint < 0 && !window->fork_host;
+// Whether forks stay in this host process: with a guest window, unless window-fork=host.
+static int inprocess_wanted(const DarwinGuestSpace *space, const WindowSetting *window) {
+    return darwin_space_window(space) && !window->fork_host;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2) return report("worker requires a guest program");
-    pthread_mutexattr_t lock_attributes;
-    if (pthread_mutexattr_init(&lock_attributes)) return report("cannot initialize guest process lock attributes");
-    int lock_error = pthread_mutexattr_setpolicy_np(&lock_attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
-    if (!lock_error) lock_error = pthread_mutex_init(&process_lock, &lock_attributes);
-    pthread_mutexattr_destroy(&lock_attributes);
-    if (lock_error) return report("cannot initialize fair guest process lock");
+static void say_ready(const void *start) { worker_start_ready(start); }
+
+int darwin_worker_main(const WorkerStart *start) {
     const char *page_error = guest_abi_check_host_page(&guest_abi_aarch64, (size_t)getpagesize());
     if (page_error) return report(page_error);
     // Every process is one of an instance (host/darwin/instance.c), whose supervisor started it.
     if (fcntl(WORKER_BROKER_FD, F_GETFD) < 0 || fcntl(WORKER_LIFETIME_FD, F_GETFD) < 0)
         return report("worker requires its instance");
     execution.broker = WORKER_BROKER_FD;
-    int checkpoint = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) < 0 ? -1 : WORKER_CHECKPOINT_FD;
-    int restoring = checkpoint >= 0 && argc == 2 && !strcmp(argv[1], "--restore");
-    if (checkpoint >= 0) darwin_guest_set_checkpointable();
+    int restoring = start->restore;
+    // The first process of an instance with a name can be snapshotted: it has the gate and the
+    // stream (snapshot_gate.h).
+    int snapshots = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) >= 0 && fcntl(WORKER_CHECKPOINT_CONTROL_FD, F_GETFD) >= 0;
+    if (restoring && !start->restore_url && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0)
+        return report("a restore needs its snapshot");
+    if (start->insn_policy) return report("this worker takes no instruction policy yet");
+    // A restored process is shown the CPU its snapshot recorded.
+    if (!restoring) {
+        const char *cpu_error = fixed_native_choose_cpu(start->cpu);
+        if (cpu_error) return report(cpu_error);
+    }
+    // The switches are set once, here, before any other thread runs; vmia checked them already.
+    if (debug_options_set(start->debug.items, start->debug.count, instance_debug_options))
+        return report("--debug: a switch this worker does not have");
+    linux_trace_set_mask(linux_trace_parse(start->trace));
+    static DarwinGuestSettings settings = {.streams = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}};
+    settings.egress = start->egress;
+    settings.dns = start->dns;
+    settings.remap = start->remap;
+    settings.root_url = start->root_url;
+    settings.publish = start->publish.items;
+    settings.publish_count = start->publish.count;
+    darwin_guest_set_settings(&settings);
     WindowSetting window;
-    const char *memory_error = window_from_environment(&window);
-    if (!memory_error) memory_error = start_memory(&execution.space, &window, checkpoint);
+    const char *memory_error = window_setting_from_debug(&window);
+    if (!memory_error) memory_error = start_memory(&execution.space, &window, restoring, snapshots);
     if (memory_error) return report(memory_error);
     // The instance's identity (refactor/15-credentials.md), which its process table keeps.
-    if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
-        return report("ELFRUN_USER is not UID or UID:GID");
-    const char *trace_env = getenv("ELFRUN_TRACE");
-    execution.trace = trace_env != NULL && !strcmp(trace_env, "1");
+    if (kernel_identity_setup(start->user, start->allow_setuid ? "1" : NULL))
+        return report("--user is not UID or UID:GID");
+    execution.trace = debug_option("shadow-trace") != NULL;
     execution.diagnostic_fd = STDERR_FILENO;
-    if (execution.trace || getenv("ELFRUN_SYSCALL_STATS") || getenv("ELFRUN_TRACE_PROC") ||
-        getenv("ELFRUN_OSLOG_STDERR")) {
+    if (execution.trace || debug_option("shadow-stats") || getenv("ELFRUN_SYSCALL_STATS") ||
+        getenv("ELFRUN_TRACE_PROC") || getenv("ELFRUN_OSLOG_STDERR")) {
         // Guest dup2 and close may replace standard error after a fork.
         int fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);
         if (fd >= 0) execution.diagnostic_fd = fd;
@@ -140,41 +159,60 @@ int main(int argc, char **argv) {
     main_thread = (DarwinGuestThread){.task = {.process = darwin_guest_process()}, .tid = (int32_t)getpid()};
     darwin_guest_thread_attach(&main_thread, pthread_self());
     darwin_guest_thread_enter(&main_thread);
-    pthread_mutex_lock(&process_lock);
     aarch64_guest_set_diagnostics(execution.diagnostic_fd, execution.trace);
-    if (darwin_guest_init(&execution.space.memory, &execution.space, execution.broker, &aarch64_guest_engine,
-                          &process_lock, restoring))
+    const DarwinGuestEngine *guest_engine = hv_aarch64_selected() ? &hv_aarch64_guest_engine : &aarch64_guest_engine;
+    if (darwin_guest_init(&execution.space.memory, &execution.space, execution.broker, guest_engine,
+                          restoring))
         return report("cannot initialize guest descriptors");
     int boot_darwin = getenv("ELFRUN_DARWIN_INIT") != NULL;
     if (!restoring) {
         KernelProcess *process = darwin_guest_process();
         KernelProcessTable *table = kernel_cred_table(process);
         if (!table || (boot_darwin ? kernel_ptable_darwin_start_init(table, process->pid)
-                                  : kernel_ptable_darwin_join_init(table, process->pid)))
+                                   : kernel_ptable_darwin_join_init(table, process->pid)))
             return report("cannot enter the Darwin boot PID namespace");
     }
-    if (!restoring && inprocess_wanted(&execution.space, &window, checkpoint))
+    if (start->gpu) {
+        char why[160] = "cannot initialize GPU";
+        DarwinGles *gles = darwin_gles_start(why, sizeof(why));
+        if (!gles) return report(why);
+        darwin_guest_process()->instance->gpu = kernel_gpu_new(darwin_gles_gpu(gles));
+        if (!darwin_guest_process()->instance->gpu) return report("cannot initialize virtio-gpu");
+    }
+    if (start->audio) {
+        char why[160] = "cannot initialize audio";
+        DarwinAudio *audio = darwin_audio_start(why, sizeof(why));
+        if (!audio) return report(why);
+        darwin_guest_process()->instance->audio = kernel_audio_new(darwin_audio_host(audio));
+        if (!darwin_guest_process()->instance->audio) return report("cannot initialize /dev/dsp");
+    }
+    if (start->gui) {
+        char why[160] = "cannot initialize display";
+        if (!darwin_gui_start(start->gui, darwin_guest_process()->instance, darwin_guest_process()->files,
+                              debug_option("wayland") != NULL, why, sizeof(why)))
+            return report(why);
+    }
+    if (hv_aarch64_selected())
+        hv_aarch64_start_inprocess(&execution.inprocess);
+    else if (!restoring && inprocess_wanted(&execution.space, &window))
         aarch64_guest_start_inprocess(&execution.inprocess);
     if (restoring) {
-        pthread_mutex_unlock(&process_lock);
-        return fixed_native_restore(&execution.space, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
+        if (hv_aarch64_selected())
+            return hv_aarch64_restore(&execution.space, execution.diagnostic_fd, execution.trace, WORKER_RESTORE_FD,
+                                      snapshots, say_ready, start);
+        return fixed_native_restore(&execution.space, execution.diagnostic_fd, execution.trace, WORKER_RESTORE_FD,
+                                    snapshots, say_ready, start);
     }
-    const char *host_term = getenv("TERM");
-    char term_env[128] = "TERM=xterm-256color";
-    if (host_term && *host_term && strlen(host_term) < sizeof(term_env) - 6)
-        snprintf(term_env, sizeof(term_env), "TERM=%s", host_term);
-    char *environment[] = {
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "HOME=/root",
-        "PWD=/",
-        term_env,
-    };
-    size_t envc = boot_darwin ? 0 : sizeof(environment) / sizeof(environment[0]);
+    if (start->cwd && darwin_guest_chdir(start->cwd)) return report("-w is not a directory of the guest");
     GuestAddress sp, entry;
     char message[256];
-    const char *error = aarch64_guest_first_program(&execution.space, (size_t)argc - 1, argv + 1, envc, environment,
+    const char *error = aarch64_guest_first_program(&execution.space, start->argv.count, (char *const *)start->argv.items,
+                                                    boot_darwin ? 0 : start->env.count, (char *const *)start->env.items,
                                                     &sp, &entry, message, sizeof(message));
-    pthread_mutex_unlock(&process_lock);
     if (error) return report(error);
-    return fixed_native_run(&execution.space, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
+    worker_start_ready(start);
+    if (hv_aarch64_selected())
+        return hv_aarch64_run(&execution.space, sp, entry, start->cpu, execution.diagnostic_fd, execution.trace,
+                              snapshots);
+    return fixed_native_run(&execution.space, sp, entry, execution.diagnostic_fd, execution.trace, snapshots);
 }

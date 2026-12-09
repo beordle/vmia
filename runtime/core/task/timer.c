@@ -200,13 +200,12 @@ static int pending_in(const KernelSignalQueue *queue, int signo) {
     return (kernel_signal_queue_pending(queue) & (UINT64_C(1) << (signo - 1))) != 0;
 }
 
-// Posts what expired, holding the process's SIGNAL locks (the host's lock where the host locks for
-// itself) as a system call would. Each is posted under the timers' lock, and only if its timer was
-// not set again since it expired: a timer stopped or deleted meanwhile posts nothing.
+// Posts what expired, holding the process's SIGNAL locks as a system call would. Each is posted
+// under the timers' lock, and only if its timer was not set again since it expired: a timer
+// stopped or deleted meanwhile posts nothing.
 static void post_all(KernelTimers *timers, const Firing *firings, size_t count) {
     KernelTask *self = &timers->service;
     KernelProcess *process = self->process;
-    kernel_lock_host(self);
     kernel_lock_acquire(self, KSYS_LOCK_SIGNAL);
     for (size_t index = 0; index < count; ++index) {
         const Firing *firing = &firings[index];

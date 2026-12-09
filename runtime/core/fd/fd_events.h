@@ -33,9 +33,9 @@ typedef struct {
     uint16_t events, revents;
 } GuestPollFd;
 
-// Each works on the descriptors of the calling process, `files` (GuestHost.files): where several
+// Each works on the descriptors of the calling process, `files` (its KernelProcess.files): where several
 // guest processes share a host process, they share these operations, not a descriptor table.
-typedef struct {
+typedef struct GuestFdEventOps {
     int64_t (*create)(GuestFdTable *files, unsigned flags);
     int64_t (*counter)(GuestFdTable *files, uint32_t initial, unsigned flags);
     int64_t (*control)(GuestFdTable *files, int queue, int operation, int fd, GuestFdEvent event);

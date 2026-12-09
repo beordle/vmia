@@ -14,7 +14,7 @@
 
 ## 1. 动机
 
-Windows 没有写时复制的 `fork`。今天的 Windows worker 用 `spawn_child`（`worker/win32_x86_64.c`）实现 `fork`：把 guest 的全部私有内存、寄存器、描述符和 worker 的状态写进一个可继承的 section（`host/win32/fork.c`），`CreateProcessW` 启动一个新的 worker，新 worker 读 section 把一切放回原处（`restore_fork`）。vfork 子进程的 `execve` 也走这条路（`exec_vfork_child`）：先拷贝整个内存造出子进程，子进程再重新执行一次 `execve`。
+Windows 没有写时复制的 `fork`。今天的 Windows worker 用 `spawn_child`（`host/win32/shadow_x86_64.c`）实现 `fork`：把 guest 的全部私有内存、寄存器、描述符和 worker 的状态写进一个可继承的 section（`host/win32/fork.c`），`CreateProcessW` 启动一个新的 worker，新 worker 读 section 把一切放回原处（`restore_fork`）。vfork 子进程的 `execve` 也走这条路（`exec_vfork_child`）：先拷贝整个内存造出子进程，子进程再重新执行一次 `execve`。
 
 ### 1.1 wine 下的测量
 
@@ -62,7 +62,7 @@ vfork 和推测的两点不同：vfork 子进程的写入父进程要看见（`p
 
 ### 3.2 vfork 子进程的 `execve` 今天拷贝内存
 
-`exec_guest`（`worker/win32_x86_64.c`）发现调用者是 vfork 子进程时，丢掉已经准备好的程序，转到 `exec_vfork_child`：把寄存器改成"重新执行系统调用 59"，用 `spawn_child` 把整个私有内存（包括 8 MiB 的栈区域，`MM_STACK_BYTES`）写进 section，新 worker 恢复内存后重新执行 `execve`。也就是说，`posix_spawn` 今天的代价是一次完整的 `fork` 加一次 `execve`。`execve` 需要的东西（路径、argv、envp）`kernel_exec_copy` 已经拷进了 `KernelProgram`，程序文件 `kernel_program_prepare` 已经打开读好，新进程不需要旧内存。
+`exec_guest`（`host/win32/shadow_x86_64.c`）发现调用者是 vfork 子进程时，丢掉已经准备好的程序，转到 `exec_vfork_child`：把寄存器改成"重新执行系统调用 59"，用 `spawn_child` 把整个私有内存（包括 8 MiB 的栈区域，`MM_STACK_BYTES`）写进 section，新 worker 恢复内存后重新执行 `execve`。也就是说，`posix_spawn` 今天的代价是一次完整的 `fork` 加一次 `execve`。`execve` 需要的东西（路径、argv、envp）`kernel_exec_copy` 已经拷进了 `KernelProgram`，程序文件 `kernel_program_prepare` 已经打开读好，新进程不需要旧内存。
 
 ### 3.3 停线程（`core/task/sys_signal.c`）
 
@@ -70,7 +70,7 @@ vfork 和推测的两点不同：vfork 子进程的写入父进程要看见（`p
 
 ### 3.4 写监视（`engine/shadow/x86_64.c`）
 
-影子引擎从可写内存翻译代码时把那一页设为只读（`X86ShadowHost.protect_page`），写入触发访问违例，`shadow_exception`（`worker/win32_x86_64.c`）先问 `x86_shadow_write_fault`：是被监视的页就丢掉从它翻译的块、把页设回可写、重试写入。这个处理对**任何线程**的写入都生效，包括 worker 自己的 C 代码。推测的写记录要和它共用同一个异常入口（第 5.1.3 节）。
+影子引擎从可写内存翻译代码时把那一页设为只读（`X86ShadowHost.protect_page`），写入触发访问违例，`shadow_exception`（`host/win32/shadow_x86_64.c`）先问 `x86_shadow_write_fault`：是被监视的页就丢掉从它翻译的块、把页设回可写、重试写入。这个处理对**任何线程**的写入都生效，包括 worker 自己的 C 代码。推测的写记录要和它共用同一个异常入口（第 5.1.3 节）。
 
 ## 4. 状态机
 
@@ -421,7 +421,7 @@ exec 记录不依赖池：没有池时，`spawn_exec` 用今天的 `CreateProces
 协调后的范围比第 11 节第 1 步大：exec 记录不是 Windows 的私有格式，而是 core 里宿主无关的东西，Linux 和 Windows 经同一个 `HostProc` 能力消费它。普通的 `fork`（不带 `execve`）不在这一步里。
 
 - **格式在 core**（`core/exec_record.{h,c}`）。记录是 `core/snapshot/snapshot.h` 的 TLV 流，有三种段：描述符（`HANDOFF_DESCRIPTOR`）、进程（`HANDOFF_PROCESS`：pid、`secure_exec`、信号掩码、umask、工作目录、64 个处理方式）、程序（`HANDOFF_PROGRAM`：`execve` 拿到的路径、ELF 文件的路径、argv、envp、文件本身）。凭据、rlimit、进程组、会话、ppid 不进记录：它们在实例共享的进程表里按 pid 存，父 worker 在不可返回点（`kernel_process_exec`）已经把 `execve` 给的凭据写进表，新 worker 用 `kernel_process_forked` 按 pid 认领（`kernel_cred_adopt`）。robust list 和 `clear_child_tid` 随旧程序结束（`kernel_process_exec` 走 robust list），与 Linux 相同，不必交接。待决信号放进进程表的信号队列，新 worker 启动时取走。`execve` 对处理方式的改动由新 worker 做（`kernel_signal_on_exec`）。
-- **描述符的交接也在 core**（`kernel_handoff_put_files`、`kernel_handoff_get_files`；`KernelHandoffFiles` 是宿主的那一份）：宿主文件（句柄在流旁边走：Linux 用 `SCM_RIGHTS`，Windows 的新进程继承）、实例的 tmpfs 文件（挂载名、inode、偏移）、实例的 `AF_UNIX` 套接字（端点；父进程先替子进程持有，`kernel_files_fork_prepare`）。共享同一个打开文件描述的描述符在新 worker 里仍然共享。Windows 的 fork 快照改用同一套代码，原来 `worker/win32_x86_64.c` 里的 `ForkFile`、`ForkTmpFile`、`ForkSocket` 删掉了。宿主可以限制一个流带多少句柄（`handle_limit`：Linux 是一条 `SCM_RIGHTS` 消息能带的 31 个，Windows 不限）。
+- **描述符的交接也在 core**（`kernel_handoff_put_files`、`kernel_handoff_get_files`；`KernelHandoffFiles` 是宿主的那一份）：宿主文件（句柄在流旁边走：Linux 用 `SCM_RIGHTS`，Windows 的新进程继承）、实例的 tmpfs 文件（挂载名、inode、偏移）、实例的 `AF_UNIX` 套接字（端点；父进程先替子进程持有，`kernel_files_fork_prepare`）。共享同一个打开文件描述的描述符在新 worker 里仍然共享。Windows 的 fork 快照改用同一套代码，原来 `host/win32/shadow_x86_64.c` 里的 `ForkFile`、`ForkTmpFile`、`ForkSocket` 删掉了。宿主可以限制一个流带多少句柄（`handle_limit`：Linux 是一条 `SCM_RIGHTS` 消息能带的 31 个，Windows 不限）。
 - **一个宿主能力**：`HostProc.start_exec(task, pid, record)`，"用这份 exec 记录起一个干净的 worker"，返回新 worker 的宿主身份。core 的 `kernel_exec_record_start` 是唯一的调用者：先写描述符和程序（这里失败返回负 errno，宿主可以走自己的老路），过不可返回点，关掉 close-on-exec 的描述符，写进程段，调 `start_exec`；之后的失败按 Linux 的 `execve` 处理，子进程以 `SIGSEGV` 结束。新 worker 一侧是 `kernel_exec_record_adopt`。
 - **程序文件和描述符一样以打开的文件交过去**（`PROGRAM_OPEN`），所以没有路径能指到它的文件也行（`/proc/self/exe`、已经删掉的文件）。交不过去的（例如不是宿主文件的镜像文件，或 Linux 上句柄已满）按路径重新打开并核对身份（设备、inode、大小、mtime、ctime，`PROGRAM_NAMED`），不一致返回 `ETXTBSY`，保证新 worker 运行的就是父 worker 按它给出凭据的那个文件。不传内容。解释器照 `execve` 的做法按路径读。
 - **Linux：zygote**（`host/linux/zygote.{h,c}`）。实例的第一个 worker 做完准备（实例、挂载、引擎配置、标准流、系统调用过滤器）、加载任何 guest 程序之前 fork 出 zygote；zygote 不运行 guest 代码，阻塞所有信号，按请求 fork 子进程，子进程从 zygote 被 fork 的那一点作为新 worker 继续，读 exec 记录运行程序。请求经所有 worker 继承的 `SOCK_SEQPACKET` 套接字送达（pid、记录大小，应答套接字和描述符在 `SCM_RIGHTS` 里），记录本身写在应答套接字上，应答是新 worker 的宿主 pid。zygote 用 worker 自己的 `fork_child` 来 fork（进程表拿到宿主 pid，reaper 回收它，`SIGCHLD` 照孤儿的办法发给 guest 父进程）。zygote 是必需的：起不来就是 worker 起不来，因为过了不可返回点就没有退路。描述符里有不能跨 worker 的（不是宿主文件、tmpfs 文件或 `AF_UNIX` 套接字的，例如 epoll；或句柄超过 31 个）时，Linux 在不可返回点之前退回原来的宿主 fork（`KERNEL_HANDOFF_EVERY`）。

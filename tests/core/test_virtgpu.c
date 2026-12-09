@@ -1,0 +1,388 @@
+// The instance's virtio-gpu (core/gpu/virtgpu.h) over a backend that records what it is asked:
+// the DRM ioctls Mesa's virgl driver makes, with Linux's structures (include/uapi/drm/drm.h,
+// virtgpu_drm.h) written out here; a buffer's backing mapped through the file's offset and seen by
+// the backend in a transfer; handles per file, PRIME export and import, and the lifetime of a
+// resource that a handle or an exported buffer holds.
+
+#include "check.h"
+#include "linux_errno.h"
+#include "core/gpu/virtgpu.h"
+#include "core/host_memory.h"
+#include "core/instance/instance.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+// ---- Linux's structures ----------------------------------------------------------------------
+
+#define IOC(direction, nr, size) (((uint32_t)(direction) << 30) | ((uint32_t)(size) << 16) | (0x64u << 8) | (nr))
+#define IOWR(nr, type) IOC(3, nr, sizeof(type))
+#define IOW(nr, type) IOC(1, nr, sizeof(type))
+
+struct drm_version {
+    int32_t major, minor, patchlevel;
+    uint64_t name_len, name, date_len, date, desc_len, desc;
+};
+struct drm_gem_close { uint32_t handle, pad; };
+struct drm_get_cap { uint64_t capability, value; };
+struct drm_prime_handle { uint32_t handle, flags; int32_t fd; };
+struct drm_virtgpu_map { uint64_t offset; uint32_t handle, pad; };
+struct drm_virtgpu_execbuffer {
+    uint32_t flags, size;
+    uint64_t command, bo_handles;
+    uint32_t num_bo_handles;
+    int32_t fence_fd;
+};
+struct drm_virtgpu_getparam { uint64_t param, value; };
+struct drm_virtgpu_resource_create {
+    uint32_t target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags, bo_handle,
+        res_handle, size, stride;
+};
+struct drm_virtgpu_resource_info { uint32_t bo_handle, res_handle, size, blob_mem; };
+struct drm_virtgpu_3d_transfer {
+    uint32_t bo_handle, x, y, z, w, h, d, level, offset, stride, layer_stride;
+};
+struct drm_virtgpu_3d_wait { uint32_t handle, flags; };
+struct drm_virtgpu_get_caps { uint32_t cap_set_id, cap_set_ver; uint64_t addr; uint32_t size, pad; };
+
+#define VERSION IOWR(0x00, struct drm_version)
+#define GEM_CLOSE IOW(0x09, struct drm_gem_close)
+#define GET_CAP IOWR(0x0c, struct drm_get_cap)
+#define PRIME_HANDLE_TO_FD IOWR(0x2d, struct drm_prime_handle)
+#define PRIME_FD_TO_HANDLE IOWR(0x2e, struct drm_prime_handle)
+#define MAP IOWR(0x41, struct drm_virtgpu_map)
+#define EXECBUFFER IOWR(0x42, struct drm_virtgpu_execbuffer)
+#define GETPARAM IOWR(0x43, struct drm_virtgpu_getparam)
+#define RESOURCE_CREATE IOWR(0x44, struct drm_virtgpu_resource_create)
+#define RESOURCE_INFO IOWR(0x45, struct drm_virtgpu_resource_info)
+#define TRANSFER_FROM_HOST IOWR(0x46, struct drm_virtgpu_3d_transfer)
+#define TRANSFER_TO_HOST IOWR(0x47, struct drm_virtgpu_3d_transfer)
+#define WAIT IOWR(0x48, struct drm_virtgpu_3d_wait)
+#define GET_CAPS IOWR(0x49, struct drm_virtgpu_get_caps)
+
+// ---- A backend that records ------------------------------------------------------------------
+
+static struct {
+    int contexts, attached, resources, destroyed;
+    uint32_t last_capset;
+    unsigned char *backing[8];
+    unsigned char seen; // the first byte of the backing in the last transfer to the host
+    char commands[64];
+    uint64_t fence;
+} fake;
+
+static int capset_info(void *ctx, uint32_t index, uint32_t *id, uint32_t *version, uint32_t *size) {
+    (void)ctx;
+    if (index == 2) {
+        *id = HOST_GPU_CAPSET_GLES, *version = 1, *size = 8;
+        return 0;
+    }
+    if (index > 2) return -LINUX_EINVAL;
+    *id = index + 1, *version = index + 1, *size = 8;
+    return 0;
+}
+static int capset(void *ctx, uint32_t id, uint32_t version, void *out, uint32_t size) {
+    (void)ctx;
+    memset(out, (int)(id * 16 + version), size);
+    return 0;
+}
+static int context_create(void *ctx, uint32_t context, uint32_t capset_id, const char *name) {
+    (void)ctx, (void)context, (void)name;
+    fake.last_capset = capset_id;
+    ++fake.contexts;
+    return 0;
+}
+static void context_destroy(void *ctx, uint32_t context) {
+    (void)ctx, (void)context;
+    --fake.contexts;
+}
+static int resource_create(void *ctx, uint32_t resource, const HostGpuResource *info, void *backing, uint64_t size) {
+    (void)ctx, (void)info, (void)size;
+    fake.backing[resource] = backing;
+    ++fake.resources;
+    return 0;
+}
+static void resource_destroy(void *ctx, uint32_t resource) {
+    (void)ctx;
+    fake.backing[resource] = NULL;
+    ++fake.destroyed;
+}
+static void context_attach(void *ctx, uint32_t context, uint32_t resource) {
+    (void)ctx, (void)context, (void)resource;
+    ++fake.attached;
+}
+static void context_detach(void *ctx, uint32_t context, uint32_t resource) {
+    (void)ctx, (void)context, (void)resource;
+    --fake.attached;
+}
+static int transfer(void *ctx, uint32_t context, uint32_t resource, int to_host, uint32_t level, const HostGpuBox *box,
+                    uint64_t offset, uint32_t stride, uint32_t layer_stride) {
+    (void)ctx, (void)context, (void)level, (void)box, (void)stride, (void)layer_stride;
+    if (to_host) fake.seen = fake.backing[resource][offset];
+    else fake.backing[resource][offset] = 0x77;
+    return 0;
+}
+static int submit(void *ctx, uint32_t context, const void *commands, uint32_t size, uint64_t fence) {
+    (void)ctx, (void)context;
+    memcpy(fake.commands, commands, size < sizeof(fake.commands) ? size : sizeof(fake.commands));
+    fake.fence = fence;
+    return 0;
+}
+static uint64_t retired(void *ctx) {
+    (void)ctx;
+    return fake.fence;
+}
+
+static const HostGpu backend = {
+    .capset_info = capset_info, .capset = capset, .context_create = context_create, .context_destroy = context_destroy,
+    .resource_create = resource_create, .resource_destroy = resource_destroy, .context_attach = context_attach,
+    .context_detach = context_detach, .transfer = transfer, .submit = submit, .retired = retired,
+};
+
+// ---- The device --------------------------------------------------------------------------------
+
+static unsigned char arena[1 << 16];
+static GuestRegion region;
+static GuestMemory memory;
+static GuestFdTable table;
+static Instance instance;
+
+static uint64_t at(const void *pointer) { return (uint64_t)(uintptr_t)pointer; }
+
+static int open_node(void) {
+    GuestFdResource file;
+    CHECK_EQ(kernel_gpu_open(&instance, KOPEN_RDWR, &file), 0);
+    CHECK(kernel_gpu_file(&file));
+    return guest_fd_add(&table, file, 0);
+}
+
+static int64_t ioctl_fd(int fd, uint32_t request, void *arg) {
+    GuestFileDescription *file = guest_fd_acquire(&table, fd);
+    if (!file) return -LINUX_EBADF;
+    int64_t result = kernel_gpu_ioctl(guest_file_resource(file), &memory, &table, request, at(arg));
+    guest_file_release(file);
+    return result;
+}
+
+static uint32_t create(int fd, uint32_t width, uint32_t *resource) {
+    struct drm_virtgpu_resource_create *create = (void *)(arena + 0x100);
+    *create = (struct drm_virtgpu_resource_create){.target = 2, .format = 1, .bind = 2, .width = width, .height = 1,
+                                                   .depth = 1, .array_size = 1, .size = width * 4};
+    CHECK_EQ(ioctl_fd(fd, RESOURCE_CREATE, create), 0);
+    if (resource) *resource = create->res_handle;
+    return create->bo_handle;
+}
+
+// What the driver asks before it renders: the device's name, its parameters and capability sets.
+static void test_queries(int fd) {
+    char *name = (char *)arena + 0x200;
+    memset(name, 0, 16);
+    struct drm_version *version = (void *)arena;
+    *version = (struct drm_version){.name_len = 4, .name = at(name)};
+    CHECK_EQ(ioctl_fd(fd, VERSION, version), 0);
+    CHECK_EQ(version->name_len, 10); // the whole length; four bytes copied
+    CHECK(!memcmp(name, "virt", 4) && !name[4]);
+    CHECK_EQ(version->major, 0);
+
+    uint64_t *value = (uint64_t *)(arena + 0x200);
+    *value = 7;
+    struct drm_virtgpu_getparam *param = (void *)arena;
+    *param = (struct drm_virtgpu_getparam){1, at(value)}; // 3D_FEATURES
+    CHECK_EQ(ioctl_fd(fd, GETPARAM, param), 0);
+    CHECK_EQ(*value, 1);
+    *param = (struct drm_virtgpu_getparam){3, at(value)}; // RESOURCE_BLOB
+    CHECK_EQ(ioctl_fd(fd, GETPARAM, param), 0);
+    CHECK_EQ(*value, 1);
+    *param = (struct drm_virtgpu_getparam){6, at(value)}; // CONTEXT_INIT
+    CHECK_EQ(ioctl_fd(fd, GETPARAM, param), 0);
+    CHECK_EQ(*value, 1);
+    *param = (struct drm_virtgpu_getparam){7, at(value)}; // CAPSET_IDS
+    CHECK_EQ(ioctl_fd(fd, GETPARAM, param), 0);
+    CHECK_EQ(*value, (UINT64_C(1) << 1) | (UINT64_C(1) << 2) | (UINT64_C(1) << HOST_GPU_CAPSET_GLES));
+    *param = (struct drm_virtgpu_getparam){99, at(value)};
+    CHECK_EQ(ioctl_fd(fd, GETPARAM, param), -LINUX_EINVAL);
+
+    unsigned char *caps = arena + 0x200;
+    memset(caps, 0, 16);
+    struct drm_virtgpu_get_caps *get = (void *)arena;
+    *get = (struct drm_virtgpu_get_caps){.cap_set_id = 2, .cap_set_ver = 2, .addr = at(caps), .size = 16};
+    CHECK_EQ(ioctl_fd(fd, GET_CAPS, get), 0);
+    CHECK_EQ(caps[0], 2 * 16 + 2);
+    CHECK_EQ(caps[7], 2 * 16 + 2);
+    CHECK_EQ(caps[8], 0); // no more than the set has
+    get->cap_set_ver = 3;
+    CHECK_EQ(ioctl_fd(fd, GET_CAPS, get), -LINUX_EINVAL);
+    get->cap_set_id = 5, get->cap_set_ver = 1;
+    CHECK_EQ(ioctl_fd(fd, GET_CAPS, get), -LINUX_EINVAL);
+
+    struct drm_get_cap *cap = (void *)arena;
+    *cap = (struct drm_get_cap){5, 0}; // DRM_CAP_PRIME
+    CHECK_EQ(ioctl_fd(fd, GET_CAP, cap), 0);
+    CHECK_EQ(cap->value, 3);
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x20, 8), arena), -LINUX_EINVAL); // a DRM ioctl the device has not
+    CHECK_EQ(ioctl_fd(fd, 0x5401, arena), -LINUX_ENOTTY);           // TCGETS
+}
+
+// A buffer the guest maps and writes, which the host then reads; and one the host writes.
+static void test_buffer(int fd) {
+    uint32_t resource;
+    uint32_t handle = create(fd, 1024, &resource);
+    CHECK_EQ(fake.contexts, 0); // made when the file renders
+    struct drm_virtgpu_resource_info *info = (void *)arena;
+    *info = (struct drm_virtgpu_resource_info){.bo_handle = handle};
+    CHECK_EQ(ioctl_fd(fd, RESOURCE_INFO, info), 0);
+    CHECK_EQ(info->res_handle, resource);
+    CHECK_EQ(info->size, 4096);
+
+    struct drm_virtgpu_map *map = (void *)arena;
+    *map = (struct drm_virtgpu_map){.handle = handle};
+    CHECK_EQ(ioctl_fd(fd, MAP, map), 0);
+    GuestFileDescription *file = guest_fd_acquire(&table, fd);
+    const GuestFdResource *node = guest_file_resource(file);
+    uint64_t offset = map->offset, capacity, inode;
+    int64_t object;
+    CHECK_EQ(node->ops->memory_object(node->metadata, offset + 4096, &offset, &object, &capacity, &inode), 0);
+    CHECK_EQ(offset, 0);
+    CHECK_EQ(capacity, 4096);
+    uint64_t beyond = map->offset;
+    CHECK_EQ(node->ops->memory_object(node->metadata, beyond + 8192, &beyond, &object, &capacity, &inode), -LINUX_EINVAL);
+    uint64_t other = (uint64_t)(resource + 1) << 32;
+    CHECK_EQ(node->ops->memory_object(node->metadata, other + 4096, &other, &object, &capacity, &inode), -LINUX_EACCES);
+    guest_file_release(file);
+
+    unsigned char *view = host_memory_map(object, capacity);
+    CHECK(view != NULL);
+    if (!view) return;
+    view[16] = 0x42;
+    host_memory_publish(object, 0, capacity);
+    struct drm_virtgpu_3d_transfer *transfer = (void *)arena;
+    *transfer = (struct drm_virtgpu_3d_transfer){.bo_handle = handle, .w = 4, .h = 1, .d = 1, .offset = 16};
+    CHECK_EQ(ioctl_fd(fd, TRANSFER_TO_HOST, transfer), 0);
+    CHECK_EQ(fake.contexts, 1);
+    CHECK_EQ(fake.attached, 1);
+    CHECK_EQ(fake.seen, 0x42);
+    *transfer = (struct drm_virtgpu_3d_transfer){.bo_handle = handle, .w = 4, .h = 1, .d = 1, .offset = 32};
+    CHECK_EQ(ioctl_fd(fd, TRANSFER_FROM_HOST, transfer), 0);
+    host_memory_fetch(object, 0, capacity);
+    CHECK_EQ(view[32], 0x77);
+    transfer->offset = 4096;
+    CHECK_EQ(ioctl_fd(fd, TRANSFER_TO_HOST, transfer), -LINUX_EINVAL);
+    host_memory_unmap(view, capacity);
+
+    char *commands = (char *)arena + 0x200;
+    strcpy(commands, "draw");
+    uint32_t *handles = (uint32_t *)(arena + 0x300);
+    handles[0] = handle;
+    struct drm_virtgpu_execbuffer *exec = (void *)arena;
+    *exec = (struct drm_virtgpu_execbuffer){.size = 5, .command = at(commands), .bo_handles = at(handles),
+                                            .num_bo_handles = 1, .fence_fd = -1};
+    CHECK_EQ(ioctl_fd(fd, EXECBUFFER, exec), 0);
+    CHECK(!strcmp(fake.commands, "draw"));
+    handles[0] = 99;
+    CHECK_EQ(ioctl_fd(fd, EXECBUFFER, exec), -LINUX_ENOENT);
+    exec->flags = 2; // a fence fd out: not with version 0.0
+    CHECK_EQ(ioctl_fd(fd, EXECBUFFER, exec), -LINUX_EINVAL);
+
+    struct drm_virtgpu_3d_wait *wait = (void *)arena;
+    *wait = (struct drm_virtgpu_3d_wait){.handle = handle, .flags = 1};
+    CHECK_EQ(ioctl_fd(fd, WAIT, wait), 0);
+    uint64_t done = fake.fence;
+    fake.fence = 0; // a backend that has not retired it yet
+    CHECK_EQ(ioctl_fd(fd, WAIT, wait), -LINUX_EBUSY);
+    fake.fence = done;
+
+    struct drm_gem_close *close = (void *)arena;
+    *close = (struct drm_gem_close){.handle = handle};
+    CHECK_EQ(ioctl_fd(fd, GEM_CLOSE, close), 0);
+    CHECK_EQ(ioctl_fd(fd, GEM_CLOSE, close), -LINUX_EINVAL);
+    CHECK_EQ(fake.attached, 0);
+    CHECK_EQ(fake.destroyed, 1);
+}
+
+// A buffer one file exports and another imports is one resource, until the last holder lets go.
+static void test_prime(int fd) {
+    int second = open_node();
+    uint32_t resource;
+    uint32_t handle = create(fd, 64, &resource);
+    struct drm_prime_handle *prime = (void *)arena;
+    *prime = (struct drm_prime_handle){.handle = handle, .flags = 02000000, .fd = -1};
+    CHECK_EQ(ioctl_fd(fd, PRIME_HANDLE_TO_FD, prime), 0);
+    int buffer = prime->fd;
+    CHECK(buffer > second);
+    CHECK_EQ(guest_fd_get_flags(&table, buffer), GUEST_FD_CLOEXEC);
+
+    *prime = (struct drm_prime_handle){.fd = buffer};
+    CHECK_EQ(ioctl_fd(fd, PRIME_FD_TO_HANDLE, prime), 0);
+    CHECK_EQ(prime->handle, handle); // the handle the file has already
+    *prime = (struct drm_prime_handle){.fd = buffer};
+    CHECK_EQ(ioctl_fd(second, PRIME_FD_TO_HANDLE, prime), 0);
+    uint32_t imported = prime->handle;
+    struct drm_virtgpu_resource_info *info = (void *)arena;
+    *info = (struct drm_virtgpu_resource_info){.bo_handle = imported};
+    CHECK_EQ(ioctl_fd(second, RESOURCE_INFO, info), 0);
+    CHECK_EQ(info->res_handle, resource);
+    *prime = (struct drm_prime_handle){.fd = fd}; // the node is no buffer
+    CHECK_EQ(ioctl_fd(second, PRIME_FD_TO_HANDLE, prime), -LINUX_EINVAL);
+
+    int destroyed = fake.destroyed;
+    struct drm_gem_close *close = (void *)arena;
+    *close = (struct drm_gem_close){.handle = handle};
+    CHECK_EQ(ioctl_fd(fd, GEM_CLOSE, close), 0);
+    CHECK_EQ(guest_fd_close(&table, second), 0);
+    CHECK_EQ(fake.destroyed, destroyed); // the exported buffer holds it
+    CHECK_EQ(guest_fd_close(&table, buffer), 0);
+    CHECK_EQ(fake.destroyed, destroyed + 1);
+}
+
+// VIRTGPU_CONTEXT_INIT with capset and VIRTGPU_RESOURCE_CREATE_BLOB (BLOB_MEM_GUEST).
+static void test_context_init_and_blob(void) {
+    int fd = open_node();
+    CHECK(fd >= 0);
+    struct { uint64_t param, value; } *params = (void *)(arena + 0x200);
+    params[0].param = 1; // VIRTGPU_CONTEXT_PARAM_CAPSET_ID
+    params[0].value = HOST_GPU_CAPSET_GLES;
+    struct { uint32_t num_params, pad; uint64_t ctx_set_params; } *ci = (void *)arena;
+    ci->num_params = 1;
+    ci->pad = 0;
+    ci->ctx_set_params = at(params);
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4b, 16), ci), 0);
+    CHECK_EQ(fake.last_capset, HOST_GPU_CAPSET_GLES);
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4b, 16), ci), -LINUX_EINVAL);
+
+    struct {
+        uint32_t blob_mem, blob_flags, bo_handle, res_handle;
+        uint64_t size;
+        uint32_t pad, cmd_size;
+        uint64_t cmd, blob_id;
+    } *blob = (void *)arena;
+    memset(blob, 0, sizeof(*blob));
+    blob->blob_mem = 1; // VIRTGPU_BLOB_MEM_GUEST
+    blob->blob_flags = 1; // MAPPABLE
+    blob->size = 8192;
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x4a, 48), blob), 0);
+    CHECK(blob->bo_handle != 0);
+    CHECK(blob->res_handle != 0);
+    CHECK_EQ(guest_fd_close(&table, fd), 0);
+}
+
+int main(void) {
+    region = (GuestRegion){.start = {at(arena)}, .size = sizeof(arena), .permissions = GUEST_READ | GUEST_WRITE};
+    memory = (GuestMemory){.regions = &region, .region_count = 1, .page_size = 4096};
+    guest_fd_table_init(&table);
+    instance.gpu = kernel_gpu_new(&backend);
+    CHECK(instance.gpu != NULL);
+    int fd = open_node();
+    CHECK(fd >= 0);
+    test_queries(fd);
+    test_buffer(fd);
+    test_prime(fd);
+    test_context_init_and_blob();
+    uint32_t left = create(fd, 16, NULL); // a handle the file still has when it closes
+    CHECK(left != 0);
+    CHECK_EQ(guest_fd_close(&table, fd), 0);
+    CHECK_EQ(fake.contexts, 0);
+    CHECK_EQ(fake.resources, fake.destroyed);
+    guest_fd_table_close_all(&table);
+    kernel_gpu_free(instance.gpu);
+    return check_result();
+}

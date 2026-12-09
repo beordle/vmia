@@ -12,32 +12,40 @@
 #include "rootfs.h"
 #include "core/fd/files.h"
 #include "../../core/fs/hostfs.h"
+#include "../../core/fs/imagefs.h"
 #include "../../core/fs/indexfs.h"
-#include "core/fs/overlayfs.h"
+#include "../../core/fs/mount_plan.h"
+#include "../../core/snapshot/http_source.h"
 
 struct Instance;
 
 typedef struct {
     int channel; // the broker channel; -1 for a worker without a root directory: everything is ENOENT
-    int mount;   // the launcher's mount (rootfs.h, ROOT_MOUNT ...)
+    int mount;   // the launcher's mount (rootfs.h): its index
+    unsigned flags; // the launcher's (ROOTFS_WRITABLE ...)
     int has_root_device;
     uint64_t root_device; // backing device of the guest's read-only lower root
     char prefix[ROOTFS_PREFIX_MAX];
     KernelHostfs host;   // what the guest sees of it (core/fs/hostfs.h)
     KernelIndexFs index; // what the guest sees of an immutable mount (core/fs/indexfs.h)
+    KernelImageFs image; // what the guest sees of a rootfs pack (core/fs/imagefs.h)
+    SnapshotHttpImageFs *http_image; // non-NULL when ROOTFS_PACK_URL is set
+    int pack_fd;
+    void *pack_bytes;
+    size_t pack_size;
 } ProxyFs;
 
 extern const KernelFsOps proxy_fs_ops;
 // What core/fs/hostfs.h puts over it: the records of its files, which the launcher reads and writes.
 extern const KernelHostfsLower proxy_fs_hostfs;
 
-// Mounts the launcher's mounts that exist into `files`, each at its place, through hostfs, read-only
-// where the launcher says so, through an index of it where the launcher says nothing changes it.
-// Without a channel, mounts an empty root. A FIFO marker opens in `instance` (NULL: none, and the
-// host's own FIFOs stay). When ROOT_UPPER_MOUNT is present and `overlay` is non-NULL, layers it over
-// the read-only root. Returns 0 or a negative Linux errno.
-int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files, struct Instance *instance,
-                   const KernelBlockHooks *block, KernelOverlayFs *overlay, DarwinBootCode *boot_code);
+// The launcher's mounts as `plan` (core/fs/mount_plan.h), which core's mount table builder mounts:
+// the first the root, an upper layer over it the plan's upper directory, each other one of `dirs`;
+// each through hostfs, read-only where the launcher says so, through an index of it where the
+// launcher says nothing changes it. A FIFO marker opens in `instance` (NULL: none, and the host's
+// own FIFOs stay). Returns 0 or a negative Linux errno.
+int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *instance, const KernelBlockHooks *block,
+                  const char *root_url, KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX]);
 
 // What the sandbox leaves to the launcher on an open file `fd` of `fs`: its path inside the guest,
 // a snapshot of a directory's entries (rootfs.h, ROOTFS_LIST), and metadata changes. Each returns

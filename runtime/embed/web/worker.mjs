@@ -1,34 +1,228 @@
 // The Web Worker of the page (page.mjs; refactor/39-terminals.md, section 6): fetches vmia.wasm
 // and rootfs.pack beside it, and runs `vmia run -t -w /root rootfs /bin/sh -l` through the
 // embedder every JavaScript host shares (vmia.mjs), with the guest's console as the terminal.
+// Or, for a desktop (refactor/40-display.md), `vmia run --gui -w /root rootfs COMMAND...` with the
+// page's canvas, which the worker draws on itself (desktop.mjs, screen.mjs). With `gpu`, the guest
+// has a GPU (--gpu) on this worker's WebGL2 (gl.mjs; refactor/41-gpu.md).
+//
+// With a Wisp relay (the page's ?wisp=wss://RELAY/; refactor/40-wisp.md), the shell runs with
+// `--egress` that relay, over the browser's WebSocket, and ?dns=RULES as its --dns; without one
+// nothing leaves the page.
+//
+// Code made ahead of time (refactor/39-aot.md, section 10): the image shipped beside the pack
+// (rootfs.aot, its modules in rootfs.aot.d/), whose modules are fetched and compiled, never on the
+// page's main thread, while the pack comes, and kept (store.mjs) so that the next visit neither
+// fetches nor translates them again; the images the page made before of what ran here; and what
+// the interpreter runs now that none of them has, which another worker (translator.mjs) translates
+// a region at a time, and which this instance takes as soon as it comes back. The page's query
+// `?aot=off` runs everything in the interpreter (`--debug aot=off`), to compare; `?preload=off` takes
+// the images but compiles a module only when a block of it is about to run (vmia.mjs, aot), not all
+// of them before the shell starts; `?translate=off` starts no translator.
 import {Vmia} from './vmia.mjs';
+import {AotStore} from './store.mjs';
+import {WispNetwork} from './wisp/client.mjs';
+import {WebGL2Gl} from './gl.mjs';
+import {WebGPUGl} from './webgpu_gl.mjs';
+import {Desktop} from './desktop.mjs';
+import {createScreen} from './screen.mjs';
 
-// The bytes of `name`, telling the page how far it got.
-async function fetchBytes(name, label) {
+const TRANSLATE_EVERY_MS = 1000; // how often the interpreter's new blocks go to the translator
+// How long the translator worker stays without a request before it ends. A wasm memory never
+// shrinks while its module lives, and the translator's instance grows with what it translated: a
+// worker that ends gives the browser all of it back, and the next request starts another (the
+// compiled vmia.wasm is shared; its instance is made again in a few milliseconds).
+const TRANSLATOR_IDLE_MS = 10000;
+
+// The module `name`, compiled as it comes where the server says it is WebAssembly (no copy of its
+// bytes is left in JavaScript), else from its bytes.
+async function fetchModule(name) {
   const response = await fetch(new URL(name, import.meta.url));
   if (!response.ok) throw new Error(`${name}: ${response.status} ${response.statusText}`);
-  const total = Number(response.headers.get('content-length')) || 0;
-  if (!response.body || !total) return new Uint8Array(await response.arrayBuffer());
-  const bytes = new Uint8Array(total);
+  if (WebAssembly.compileStreaming && response.headers.get('content-type')?.startsWith('application/wasm'))
+    return WebAssembly.compileStreaming(response);
+  return WebAssembly.compile(await response.arrayBuffer());
+}
+
+// The root file system, read as it comes from the start (so the download never waits for
+// vmia.wasm) and given to the instance chunk by chunk once it is there (Vmia.imageFrom): no copy
+// of the whole pack is made in JavaScript, where it would wait for the collector, the worker being
+// idle, as long as the shell runs. {size, chunks}: size null where the server gives no
+// Content-Length, and then the bytes instead.
+async function fetchPack(name, label) {
+  const response = await fetch(new URL(name, import.meta.url));
+  if (!response.ok) throw new Error(`${name}: ${response.status} ${response.statusText}`);
+  const size = Number(response.headers.get('content-length')) || 0;
+  if (!response.body || !size) return {size: null, bytes: new Uint8Array(await response.arrayBuffer())};
   const reader = response.body.getReader();
-  let done = 0, shown = -1;
-  for (;;) {
-    const {value, done: finished} = await reader.read();
-    if (finished) break;
-    if (done + value.length > total) throw new Error(`${name}: longer than its Content-Length`);
-    bytes.set(value, done);
-    done += value.length;
-    const percent = Math.floor((100 * done) / total);
-    if (percent !== shown) {
-      shown = percent;
-      postMessage({type: 'status', text: `Loading ${label}: ${(done / 1048576).toFixed(1)} of ${(total / 1048576).toFixed(1)} MiB`});
+  const queue = [];
+  let ended = false, failed = null, wake = null, came = 0, shown = -1;
+  (async () => {
+    try {
+      for (;;) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        queue.push(value);
+        came += value.length;
+        const percent = Math.floor((100 * Math.min(came, size)) / size);
+        if (percent !== shown) {
+          shown = percent;
+          postMessage({type: 'status', text: `Loading ${label}: ${(came / 1048576).toFixed(1)} of ${(size / 1048576).toFixed(1)} MiB`});
+        }
+        wake?.();
+      }
+    } catch (error) {
+      failed = error;
     }
+    ended = true;
+    wake?.();
+  })();
+  const chunks = {async *[Symbol.asyncIterator]() {
+    for (;;) {
+      while (queue.length) yield queue.shift();
+      if (failed) throw failed;
+      if (ended) return;
+      await new Promise(resolve => wake = resolve);
+      wake = null;
+    }
+  }};
+  return {size, chunks};
+}
+
+// The JSON of `name`, or null when the server has none.
+async function fetchJson(name) {
+  const response = await fetch(new URL(name, import.meta.url));
+  return response.ok ? response.json() : null;
+}
+
+// A step of the start, for the page's trail (page.mjs): `replace` takes the place of the last
+// `running:` step.
+const trail = (text, replace = false) => postMessage({type: 'trail', text, replace});
+
+// What happened to the code made ahead of time, for the page (and the test, tests/web).
+const aot = {
+  enabled: true,
+  shipped: 0, // modules of the shipped image
+  modules: {fromStore: 0, fetched: 0, failed: 0}, // modules compiled, of both kinds of image
+  made: {loaded: 0, built: 0, blocks: 0, failed: 0, translateMs: 0},
+  pending: false, // a request is with the translator
+  startMs: 0, // from the worker's start to the shell's start
+  takeMs: 0, // of that, from vmia.wasm's instance to every module compiled (the pack comes meanwhile)
+  counts: null, // Vmia.aotCounts
+};
+
+// A module's bytes compiled: as they stream where the browser can (a Response or a Blob, whose bytes
+// then never come into JavaScript, to wait there for the collector as long as the shell runs), else
+// from their bytes.
+async function compileFrom(source) {
+  if (source instanceof Blob) source = new Response(source, {headers: {'content-type': 'application/wasm'}});
+  if (!(source instanceof Response)) return WebAssembly.compile(source);
+  if (WebAssembly.compileStreaming) {
+    const streamed = await WebAssembly.compileStreaming(source.clone()).catch(() => null);
+    if (streamed) return streamed;
   }
-  return done === total ? bytes : bytes.subarray(0, done);
+  return WebAssembly.compile(await source.arrayBuffer());
+}
+
+// Subresource Integrity's form of a hex SHA-256: the browser checks what it fetched against it.
+const integrity = digest => `sha256-${btoa(String.fromCharCode(...digest.match(/../g).map(h => parseInt(h, 16))))}`;
+
+// The module named `name` (its SHA-256), compiled: from the store, or else fetched from `url` (the
+// browser checking its digest) and kept, as a Blob (store.mjs). One promise a name.
+function moduleLoader(store, url) {
+  const loading = new Map();
+  const load = async name => {
+    const kept = await store?.module(name).catch(() => undefined);
+    if (kept) {
+      ++aot.modules.fromStore;
+      trail(`module ${name.slice(0, 8)} from the store (${kept.module instanceof WebAssembly.Module ? 'compiled' : 'bytes'})`);
+      const module = kept.module instanceof WebAssembly.Module ? kept.module : await compileFrom(kept.bytes);
+      trail(`module ${name.slice(0, 8)} compiled`);
+      return module;
+    }
+    trail(`module ${name.slice(0, 8)} fetched`);
+    const response = await fetch(url(name), {integrity: integrity(name)});
+    if (!response.ok) throw new Error(`${name}: ${response.status}`);
+    const [module, blob] = await Promise.all([compileFrom(response.clone()), response.blob()]);
+    trail(`module ${name.slice(0, 8)} compiled (${blob.size} bytes)`);
+    ++aot.modules.fetched;
+    store?.putModule(name, blob, module).catch(() => {});
+    return module;
+  };
+  const compiled = new Map(); // what came: given as it is, so that the instance takes it at once
+  return name => {
+    if (compiled.has(name)) return compiled.get(name);
+    if (!loading.has(name)) loading.set(name, load(name).then(module => {
+      compiled.set(name, module);
+      return module;
+    }, error => {
+      ++aot.modules.failed;
+      throw error;
+    }));
+    return loading.get(name);
+  };
 }
 
 let vmia = null;
+let desktop = null;
 const early = []; // input and sizes that came before the instance started
+const rangeReaders = [];
+
+// Creates a synchronous HTTP 206 Range reader inside the Web Worker using synchronous
+// XMLHttpRequest (supported in Web Workers across Chrome, Safari, and Firefox without needing
+// nested Workers or SharedArrayBuffer/COOP/COEP).
+async function createCosRangeReader(rawUrl) {
+  const url = new URL(rawUrl, import.meta.url).href;
+  const head = await fetch(url, {method: 'HEAD', cache: 'no-store'});
+  if (!head.ok) throw new Error(`${rawUrl}: HTTP ${head.status}`);
+  const size = Number(head.headers.get('content-length')) || 0;
+  const etag = head.headers.get('etag') || '';
+  if (!size) throw new Error(`${rawUrl}: missing Content-Length`);
+
+  const stats = {reqs: 0, bytes: 0};
+  const readRangeSync = (offsetBig, length, dst) => {
+    try {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', url, false);
+      xhr.responseType = 'arraybuffer';
+      xhr.setRequestHeader('Range', `bytes=${offsetBig}-${offsetBig + BigInt(length) - 1n}`);
+      if (etag) xhr.setRequestHeader('If-Match', etag);
+      xhr.send(null);
+      if (xhr.status === 206) {
+        const bytes = new Uint8Array(xhr.response);
+        if (bytes.length !== length) return -5;
+        dst.set(bytes);
+        stats.reqs++;
+        stats.bytes += length;
+        return 0;
+      }
+      if (xhr.status === 412) return -116; // -ESTALE
+      return -5;
+    } catch {
+      return -5;
+    }
+  };
+  const reader = {size, etag, stats, readRangeSync, close: () => {}, lazy: true};
+  rangeReaders.push(reader);
+  return reader;
+}
+
+async function pushBackSnapshot(targetUrl) {
+  if (!vmia) return;
+  try {
+    const snap = vmia.snapshot();
+    if (!snap || !snap.length) {
+      postMessage({type: 'error', text: 'vmia: snapshot failed (process may have exited or have uncheckpointable fds)'});
+      return;
+    }
+    const url = new URL(targetUrl || '/cos/from-web.snap', import.meta.url).href;
+    const res = await fetch(url, {method: 'PUT', body: snap});
+    if (!res.ok) throw new Error(`PUT ${targetUrl}: HTTP ${res.status}`);
+    const info = await res.json().catch(() => ({}));
+    postMessage({type: 'pushed', url: targetUrl || '/cos/from-web.snap', size: snap.length, path: info.path || ''});
+  } catch (error) {
+    postMessage({type: 'error', text: `vmia: push back failed: ${error.message}`});
+  }
+}
 
 onmessage = async ({data}) => {
   if (data.type !== 'start') {
@@ -37,30 +231,259 @@ onmessage = async ({data}) => {
     return;
   }
   try {
-    const [wasm, pack] = await Promise.all([
-      fetchBytes('vmia.wasm', 'vmia.wasm').then(bytes => WebAssembly.compile(bytes)),
-      fetchBytes('rootfs.pack', 'the root file system'),
-    ]);
-    postMessage({type: 'status', text: 'Starting…'});
-    vmia = await Vmia.load(wasm, {
+    const began = performance.now();
+    aot.enabled = data.aot !== 'off';
+    aot.preload = data.preload !== 'off';
+    aot.translate = data.translate !== 'off';
+    // The pack comes while vmia.wasm is compiled and the code made ahead of time is taken.
+    const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1') && data.lazyRoot !== 'off';
+    const pack = useLazyRoot ? null : fetchPack('rootfs.pack', 'the root file system');
+    const manifest = aot.enabled && !data.restore ? fetchJson('rootfs.aot.json').catch(() => null) : null;
+    const canMt = typeof SharedArrayBuffer !== 'undefined' &&
+      (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
+    const wasm = canMt
+      ? await fetchModule('vmia-mt.wasm').catch(() => fetchModule('vmia.wasm'))
+      : await fetchModule('vmia.wasm');
+    trail(canMt ? 'vmia-mt.wasm (or fallback) compiled' : 'vmia.wasm compiled');
+    let nextAudioId = 1;
+    const output = {
       stdout: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
       stderr: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
-    });
-    vmia.image('rootfs', pack);
+      network: data.wisp ? new WispNetwork() : undefined,
+      audio: data.audio ? {
+        open: (rate, channels, bits) => {
+          const id = nextAudioId++;
+          postMessage({type: 'audio-open', id, rate, channels, bits});
+          return id;
+        },
+        write: (id, pcm) => {
+          const len = pcm.byteLength;
+          postMessage({type: 'audio-write', id, pcm}, [pcm.buffer]);
+          return len;
+        },
+        close: id => postMessage({type: 'audio-close', id}),
+      } : undefined,
+      aotModule: (name, functions, state) =>
+        trail(`module ${name.slice(0, 8)} ${state} (${functions} blocks)`, state === 'instantiated'),
+    };
+    const gpu = data.gpu ? ['--gpu'] : [];
+    const audio = data.audio ? ['--audio'] : [];
+    if (data.gui) return await startDesktop(wasm, pack, output, data, [...gpu, ...audio]);
+    let gpuBackend = '';
+    if (data.gpu) {
+      if (data.gpu !== 'webgl2') {
+        const wgpu = await WebGPUGl.create();
+        if (wgpu) {
+          output.gl = wgpu;
+          gpuBackend = ', GPU: WebGPU';
+        }
+      }
+      if (!output.gl) {
+        output.gl = new WebGL2Gl();
+        gpuBackend = data.gpu === 'webgpu' ? ', GPU: WebGL2 (WebGPU unavailable, downgraded)' : ', GPU: WebGL2';
+      }
+    }
+    vmia = await Vmia.load(wasm, output);
+    const taking = aot.enabled && !data.restore ? takeImages(wasm, manifest) : null;
+    trail('vmia.wasm instantiated');
+    if (useLazyRoot) {
+      const rootReader = await createCosRangeReader('rootfs.pack');
+      vmia.imageSource('rootfs', rootReader.size, rootReader.readRangeSync);
+      trail('lazy COS rootfs mounted (1 MiB Range blocks)');
+    } else {
+      await takeRoot(pack);
+    }
+    const images = await taking;
+    if (aot.enabled && !data.restore) trail(`code made ahead of time taken: ${aot.modules.fromStore + aot.modules.fetched} modules, ${aot.modules.failed} failed`);
     let size = {cols: data.cols, rows: data.rows};
     for (const message of early.splice(0)) {
       if (message.type === 'resize') size = {cols: message.cols, rows: message.rows};
       else apply(message);
     }
-    const running = vmia.run(['run', '-w', '/root', 'rootfs', '/bin/sh', '-l'], {terminal: size});
-    postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm${data.isolated ? '' : ' (not cross-origin isolated)'}`});
+    if (data.restore) {
+      postMessage({type: 'status', text: `Restoring ${data.restore} lazily over HTTP 206 Range…`});
+      const snapReader = await createCosRangeReader(data.restore);
+      vmia.snapshotSource(snapReader.size, snapReader.readRangeSync);
+      const restoreArgs = ['restore', '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'cos://snap'];
+      const running = vmia.run(restoreArgs, {stdin: true});
+      const ms = (performance.now() - began).toFixed(0);
+      postMessage({
+        type: 'ready',
+        text: `Live migrated from ${data.restore} (${(snapReader.size / 1024).toFixed(0)} KiB, ${snapReader.stats.reqs} Range reqs, ${ms}ms)`,
+      });
+      postMessage({type: 'exit', status: await running});
+      return;
+    }
+    const args = ['run', ...gpu, ...audio, ...egressOf(data), ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root',
+                  'rootfs', '/bin/sh', '-l'];
+    trail('starting the shell');
+    const running = vmia.run(args, {terminal: size});
+    trail('shell started');
+    aot.startMs = performance.now() - began;
+    if (images && aot.translate) setInterval(() => translateMore(images), TRANSLATE_EVERY_MS);
+    setInterval(report, 500);
+    report();
+    postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm${gpuBackend}${data.audio ? ', Audio: WebAudio' : ''}${networkOf(data)}${data.isolated ? '' : ' (not cross-origin isolated)'}` +
+      (aot.enabled ? '' : ', every block in the interpreter')});
     postMessage({type: 'exit', status: await running});
   } catch (error) {
     postMessage({type: 'error', text: `vmia: ${error.message}`});
   }
 };
 
+// The root file system that fetchPack brings, into the instance: in one piece, or as it came.
+async function takeRoot(pack) {
+  const root = await pack;
+  if (root.size === null) vmia.image('rootfs', root.bytes);
+  else await vmia.imageFrom('rootfs', root.chunks, root.size);
+  trail('root file system in');
+}
+
+// The guest's network (refactor/40-wisp.md): `--egress` the page's relay and its --dns, or none.
+const egressOf = data => (data.wisp ? ['--egress', data.wisp, ...(data.dns ? ['--dns', data.dns] : [])] : []);
+const networkOf = data => (data.wisp ? `, network through ${new URL(data.wisp).host}` : ', no network');
+
+// The desktop: the guest's windows on the page's canvas, the page's input to them.
+async function startDesktop(wasm, pack, output, data, gpu) {
+  const screen = await createScreen(data.canvas, data.prefer);
+  let gpuBackend = '';
+  if (data.gpu) {
+    if (data.gpu !== 'webgl2' && screen.kind === 'webgpu' && screen.device) {
+      output.gl = WebGPUGl.fromDevice(screen.device, screen.adapterInfo);
+      gpuBackend = ', GPU: WebGPU zero-copy';
+    } else if (data.gpu !== 'webgl2') {
+      const wgpu = await WebGPUGl.create();
+      if (wgpu) {
+        output.gl = wgpu;
+        gpuBackend = ', GPU: WebGPU';
+      }
+    }
+    if (!output.gl) {
+      output.gl = new WebGL2Gl();
+      gpuBackend = ', GPU: WebGL2';
+    }
+  }
+  let instance = null;
+  // The display's calls come while the module runs, so the desktop exists before it: it reaches
+  // the instance through `instance` once Vmia.load gave it.
+  const proxy = new Proxy({}, {get: (_, name) => (...args) => instance[name](...args)});
+  desktop = new Desktop(screen, proxy, output.gl);
+  vmia = instance = await Vmia.load(wasm, {...output, display: desktop});
+  await takeRoot(pack);
+  for (const message of early.splice(0)) desktop.input(message);
+  desktop.input({type: 'screen', width: data.width, height: data.height, ratio: data.ratio});
+  vmia.screen(data.width, data.height);
+  const running = vmia.run(['run', '--gui', ...gpu, ...egressOf(data), '-w', '/root', 'rootfs', ...data.gui]);
+  postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm: ${data.gui.join(' ')} (drawn with ${screen.kind}${gpuBackend})${networkOf(data)}`,
+               screen: screen.kind});
+  postMessage({type: 'exit', status: await running});
+}
+
+// The index of the shipped image the manifest names (build_web.sh), as kept by its digest or else
+// fetched (the browser checking its digest) and kept; null when there is none.
+async function shippedIndex(store, manifest) {
+  if (!manifest?.sha256) return null;
+  const kept = await store?.module(manifest.sha256).catch(() => undefined);
+  if (kept) return kept.bytes instanceof Blob ? new Uint8Array(await kept.bytes.arrayBuffer()) : kept.bytes;
+  const response = await fetch(new URL(manifest.index, import.meta.url), {integrity: integrity(manifest.sha256)})
+    .catch(() => null);
+  if (!response?.ok) return null;
+  const blob = await response.blob();
+  store?.putModule(manifest.sha256, blob).catch(() => {});
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+// The shipped image and the ones the page made, handed to the instance with their modules compiled
+// before it starts. What translateMore needs: vmia.wasm compiled, for the translator worker it starts
+// when it has a request, and each region's image's number.
+async function takeImages(wasm, manifest) {
+  const began = performance.now();
+  const store = await AotStore.open(vmia.translator());
+  const load = moduleLoader(store, name => new URL(`rootfs.aot.d/${name}.wasm`, import.meta.url));
+  const modules = [];
+  const index = await shippedIndex(store, await manifest);
+  if (index) {
+    const number = vmia.aot(index, load);
+    const names = number >= 0 ? vmia.aotModules(number).map(module => module.name) : [];
+    if (aot.preload) for (const name of names) modules.push(load(name));
+    aot.shipped = names.length;
+  }
+  const regions = new Map(); // a region's `region` line -> the number of the image the page made of it
+  for (const image of await store?.images().catch(() => []) ?? []) {
+    const number = vmia.aot(image.index, load);
+    if (number < 0) continue;
+    regions.set(image.region, number);
+    ++aot.made.loaded;
+    for (const {name} of vmia.aotModules(number)) if (aot.preload) modules.push(load(name));
+  }
+  await Promise.allSettled(modules);
+  aot.takeMs = performance.now() - began;
+  vmia.aotRecord();
+  return {wasm, regions, translator: null, idle: 0};
+}
+
+// The translator worker (translator.mjs), started for a request and ended when it has had none for
+// TRANSLATOR_IDLE_MS: its instance's memory then goes back to the browser.
+function translatorOf(images) {
+  clearTimeout(images.idle);
+  if (images.translator) return images.translator;
+  trail('translator started');
+  const translator = images.translator = new Worker(new URL('translator.mjs', import.meta.url), {type: 'module'});
+  translator.postMessage({type: 'start', module: images.wasm});
+  translator.onmessage = ({data}) => {
+    aot.pending = false;
+    images.idle = setTimeout(() => {
+      translator.terminate();
+      if (images.translator === translator) images.translator = null;
+    }, TRANSLATOR_IDLE_MS);
+    if (data.type !== 'built') {
+      ++aot.made.failed;
+      console.warn(`vmia: no translation of ${data.region}: ${data.text}`);
+      return;
+    }
+    trail(`translator built ${data.blocks} blocks of ${String(data.region ?? '').split(' ').pop()}`);
+    const compiled = new Map(data.modules.map(m => [m.name, m.module]));
+    const number = vmia.aot(data.index, name => compiled.get(name));
+    if (number < 0) return;
+    if (images.regions.has(data.region)) vmia.retire(images.regions.get(data.region));
+    images.regions.set(data.region, number);
+    ++aot.made.built;
+    aot.made.blocks += data.blocks;
+    aot.made.translateMs += data.ms;
+    report();
+  };
+  translator.onerror = event => {
+    console.warn(`vmia: the translator: ${event.message}`);
+    aot.pending = false;
+    translator.terminate();
+    if (images.translator === translator) images.translator = null;
+  };
+  return translator;
+}
+
+// What the interpreter ran since, of the region with the most of it, to the translator: one request
+// at a time.
+function translateMore(images) {
+  if (aot.pending) return;
+  const request = vmia.aotPending(1);
+  if (!request) return;
+  aot.pending = true;
+  trail(`to the translator: ${String(request.region ?? '').split(' ').pop()}`);
+  translatorOf(images).postMessage({type: 'build', request}, [request.bytes.buffer]);
+}
+
+function report() {
+  aot.counts = vmia.aotCounts();
+  trail(`running: ${aot.counts.aot} blocks ahead of time, ${aot.counts.interpreted} interpreted`, true);
+  postMessage({type: 'aot', aot});
+}
+
 function apply(message) {
+  if (message.type === 'push_back') {
+    pushBackSnapshot(message.url);
+    return;
+  }
+  if (desktop) return desktop.input(message);
   if (message.type === 'input') vmia.input(message.bytes);
   else if (message.type === 'resize') vmia.resize(message.cols, message.rows);
 }

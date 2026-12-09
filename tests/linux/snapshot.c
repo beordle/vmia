@@ -2,8 +2,9 @@
 // restored in another worker, where it must go on as if nothing had happened.
 //
 //   snapshot counter N      prints "ids PID TID", then "count I" every 20 ms for I < N, then
-//                           "ids PID TID" again, "user UID GID" and "done"; the monotonic clock
-//                           must never go back, and a restore keeps the pid and the tid
+//                           "ids PID TID" again, "user UID GID", "gs kept" and "done"; the
+//                           monotonic clock must never go back, a restore keeps the pid and the
+//                           tid, and the GS base arch_prctl set before the count
 //   snapshot state GO_FILE  sets up a pipe holding bytes, an eventfd, a timerfd, an epoll
 //                           instance and a thread blocked in read(), prints "ready", and waits
 //                           for GO_FILE; then checks each of them and prints "PASSED". The
@@ -111,8 +112,12 @@ static void pause_ms(int ms) {
     while (nanosleep(&delay, &delay) && errno == EINTR) {}
 }
 
+// The GS base the counter sets (arch_prctl ARCH_SET_GS), which no C library uses on x86-64.
+static unsigned char gs_target[64];
+
 static int counter(int count) {
     print_ids("ids");
+    syscall(SYS_arch_prctl, 0x1001 /* ARCH_SET_GS */, (unsigned long)gs_target);
     for (int i = 0; i < count; ++i) {
         check_monotonic();
         dprintf(1, "count %d\n", i);
@@ -129,6 +134,9 @@ static int counter(int count) {
     // Who the restored process is: the credentials its snapshot recorded, or, for a snapshot of a
     // build that recorded none, those the restoring worker gives a first process.
     dprintf(1, "user %d %d\n", (int)getuid(), (int)getgid());
+    unsigned long gs = 0;
+    syscall(SYS_arch_prctl, 0x1004 /* ARCH_GET_GS */, &gs);
+    dprintf(1, "gs %s\n", gs == (unsigned long)gs_target ? "kept" : "lost");
     dprintf(1, "done\n");
     return 0;
 }

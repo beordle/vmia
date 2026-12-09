@@ -52,9 +52,7 @@ typedef struct KernelInprocessOps {
     int (*load)(void *context, KernelInprocessChild *child, void *program);
     // Starts the child's first thread on a new host thread: at the program `load` loaded, or where
     // thread_fork left it. The thread takes the process's locks before it runs guest code, so it
-    // waits while the caller holds them (KERNEL_LOCKS_HOST: the host's own lock, which a host whose
-    // guest processes share one, macOS's, has the caller's system call hold). Its host thread's
-    // identity, or a negative Linux errno.
+    // waits while the caller holds them. Its host thread's identity, or a negative Linux errno.
     int64_t (*thread_start)(void *context, KernelInprocessChild *child, int at_program);
     // What the host holds of the child goes: its engine space (closed, for another to reuse), its
     // address space, the host's threads it had of its own, its object. Core let go of the rest.
@@ -75,12 +73,11 @@ void kernel_inprocess_init(KernelInprocess *inprocess, KernelProcess *root, cons
 // Whether `process` ends alone: a guest process of the host process other than the root.
 int kernel_inprocess_ends_alone(const KernelInprocess *inprocess, const KernelProcess *process);
 
-// fork without CLONE_VM of `task` (in its system call, holding KSYS_LOCK_ALL), whose calls use
-// `host`, for guest process `pid` (kernel_clone_task's): a copy of the caller's process and memory
+// fork without CLONE_VM of `task` (in its system call, holding KSYS_LOCK_ALL), for guest process `pid` (kernel_clone_task's): a copy of the caller's process and memory
 // with its first thread running. What kernel_clone_task's `create` returns: the host's identity, or
 // a negative Linux errno with nothing left.
-int64_t kernel_inprocess_fork(KernelInprocess *inprocess, KernelTask *task, const GuestHost *host,
-                              const KernelCloneArgs *request, int32_t pid);
+int64_t kernel_inprocess_fork(KernelInprocess *inprocess, KernelTask *task, const KernelCloneArgs *request,
+                              int32_t pid);
 
 // execve of the vfork child `task` runs (core/task/vfork.h), with the program checked (`exec`, and the
 // host's prepared `program`): the program starts in a new guest process of the host process, which
@@ -88,14 +85,13 @@ int64_t kernel_inprocess_fork(KernelInprocess *inprocess, KernelTask *task, cons
 // caller still has `program`, and the execve fails); else what kernel_vfork_join is to take: the
 // host's identity of the new process, or 0 when it could not start past the point of no return and
 // ended with SIGSEGV in the process table (kernel_vfork_exit).
-int64_t kernel_inprocess_exec(KernelInprocess *inprocess, KernelTask *task, const GuestHost *host,
-                              const KernelExec *exec, void *program);
+int64_t kernel_inprocess_exec(KernelInprocess *inprocess, KernelTask *task, const KernelExec *exec,
+                              void *program);
 
 // The last thread of `child`, which ends alone, ended and was let go of: the process leaves the host
 // process, its descriptors close, its parent hears of its end with the wait status asked for
 // (kernel_process_ending), else `exit_code`'s, and the host lets go of the rest (process_release).
-// With no lock held: this takes the process's locks (KERNEL_LOCKS_HOST: the host's own,
-// kernel_lock_host) and lets go of them before process_release.
+// With no lock held: this takes the process's locks and lets go of them before process_release.
 void kernel_inprocess_end(KernelInprocess *inprocess, KernelInprocessChild *child, int exit_code);
 
 // HostProc.end_alone for the host process's processes (kernel_process_end_request).

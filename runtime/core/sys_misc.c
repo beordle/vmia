@@ -1,6 +1,6 @@
 // System calls small enough to need no subsystem of their own: uname, sysinfo, prctl and the
-// process's name, sched_getaffinity, sched_getparam, getcpu, splice's answer, chroot, signalfd's
-// arguments, and inotify's stand-in (sys_misc.h).
+// process's name, sched_getaffinity, sched_getparam, getcpu, getrandom, splice's answer, chroot,
+// signalfd's arguments, and inotify's stand-in (sys_misc.h).
 #include "sys_misc.h"
 #include "abi/darwin/sandbox.h"
 #include "core/task/seccomp.h"
@@ -13,10 +13,37 @@
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_task.h"
+#include "core/host_sync.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+
+int64_t getrandom_guest(KernelTask *task, const uint64_t args[6]) {
+    enum { GRND_NONBLOCK = 1, GRND_RANDOM = 2, GRND_INSECURE = 4, CHUNK = 16384 };
+    const GuestMemory *memory = task->process->memory;
+    uint64_t flags = args[2];
+    if (flags & ~(uint64_t)(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE)) return -LINUX_EINVAL;
+    if ((flags & (GRND_RANDOM | GRND_INSECURE)) == (GRND_RANDOM | GRND_INSECURE)) return -LINUX_EINVAL;
+    // The host's generator is seeded once the host runs, so neither GRND_RANDOM nor GRND_NONBLOCK
+    // changes what it gives. Linux's MAX_RW_COUNT: INT_MAX rounded down to a page.
+    uint64_t limit = INT32_MAX & ~(uint64_t)(memory->page_size - 1);
+    uint64_t count = args[1] < limit ? args[1] : limit;
+    uint64_t done = 0;
+    unsigned char bytes[CHUNK];
+    while (done < count) {
+        // A long fill ends early for a signal, with what it gave so far, as Linux's does.
+        if (done && kernel_signal_deliverable(task)) break;
+        size_t part = count - done < CHUNK ? (size_t)(count - done) : CHUNK;
+        int error = host_random_bytes(bytes, part);
+        if (error) return done ? (int64_t)done : error;
+        size_t copied = guest_copy_out_prefix(memory, (GuestAddress){args[0] + done}, bytes, part);
+        done += copied;
+        if (copied < part) break; // memory the guest cannot write
+    }
+    memset(bytes, 0, sizeof(bytes));
+    return done || !count ? (int64_t)done : -LINUX_EFAULT;
+}
 
 int64_t uname_guest(KernelTask *task, GuestAddress address, const char *machine) {
     const GuestMemory *memory = task->process->memory;
@@ -34,7 +61,7 @@ int64_t uname_guest(KernelTask *task, GuestAddress address, const char *machine)
     memcpy(fields.machine, machine, strlen(machine) + 1);
     if (guest_memory_prefix(memory, address, sizeof(fields), GUEST_WRITE) != sizeof(fields))
         return -LINUX_EFAULT;
-    memcpy(guest_memory_data(memory, address.value), &fields, sizeof(fields));
+    guest_memory_write(memory, address.value, &fields, sizeof(fields));
     return 0;
 }
 
@@ -66,7 +93,7 @@ int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address) {
     info.mem_unit = 1;
     if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(info), GUEST_WRITE) != sizeof(info))
         return -LINUX_EFAULT;
-    memcpy(guest_memory_data(memory, address), &info, sizeof(info));
+    guest_memory_write(memory, address, &info, sizeof(info));
     return 0;
 }
 
@@ -94,7 +121,7 @@ static int64_t thread_name(KernelTask *task, int setting, uint64_t address) {
     if (!setting) {
         if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(task->comm), GUEST_WRITE) != sizeof(task->comm))
             return -LINUX_EFAULT;
-        memcpy(guest_memory_data(memory, address), task->comm, sizeof(task->comm));
+        guest_memory_write(memory, address, task->comm, sizeof(task->comm));
         return 0;
     }
     int32_t pid = task->process->pid;
@@ -104,7 +131,7 @@ static int64_t thread_name(KernelTask *task, int setting, uint64_t address) {
     char name[sizeof(task->comm)] = {0};
     size_t readable = guest_memory_prefix(memory, (GuestAddress){address}, sizeof(name) - 1, GUEST_READ);
     if (!readable) return -LINUX_EFAULT;
-    memcpy(name, guest_memory_data(memory, address), readable);
+    guest_memory_read(memory, address, name, readable);
     if (readable < sizeof(name) - 1 && !memchr(name, 0, readable)) return -LINUX_EFAULT; // runs off the mapping
     kernel_task_set_comm(task, name);
     return 0;
@@ -151,7 +178,7 @@ int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t args[6
         return -LINUX_EFAULT;
     int cpus = kernel_online_cpus();
     uint64_t mask = cpus >= 64 ? UINT64_MAX : (UINT64_C(1) << cpus) - 1;
-    memcpy(guest_memory_data(memory, args[2]), &mask, sizeof(mask));
+    guest_memory_write(memory, args[2], &mask, sizeof(mask));
     return (int64_t)sizeof(uint64_t);
 }
 
@@ -160,7 +187,7 @@ int64_t sched_getparam_guest(const GuestMemory *memory, uint64_t address) {
     int32_t zero = 0;
     if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
         return -LINUX_EFAULT;
-    memcpy(guest_memory_data(memory, address), &zero, sizeof(zero));
+    guest_memory_write(memory, address, &zero, sizeof(zero));
     return 0;
 }
 
@@ -172,7 +199,7 @@ int64_t getcpu_guest(const GuestMemory *memory, const uint64_t args[6]) {
         if (!args[i]) continue;
         if (guest_memory_prefix(memory, (GuestAddress){args[i]}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
             return -LINUX_EFAULT;
-        memcpy(guest_memory_data(memory, args[i]), &zero, sizeof(zero));
+        guest_memory_write(memory, args[i], &zero, sizeof(zero));
     }
     return 0;
 }
@@ -180,38 +207,39 @@ int64_t getcpu_guest(const GuestMemory *memory, const uint64_t args[6]) {
 // splice and tee: Linux's answer for descriptors it cannot splice (EINVAL), for every pair, after
 // EBADF. Callers then copy by read and write: Go's io.Copy between sockets tries splice first and
 // takes any error but EINVAL as the copy's own (ENOSYS broke every TCP proxy written in Go).
-int64_t splice_guest(const GuestHost *host, uint64_t fd_in, uint64_t fd_out) {
-    if (!guest_fd_get(host->files, (int)(uint32_t)fd_in) || !guest_fd_get(host->files, (int)(uint32_t)fd_out))
+int64_t splice_guest(KernelTask *task, uint64_t fd_in, uint64_t fd_out) {
+    GuestFdTable *files = kernel_process_fds(task->process);
+    if (!guest_fd_get(files, (int)(uint32_t)fd_in) || !guest_fd_get(files, (int)(uint32_t)fd_out))
         return -LINUX_EBADF;
     return -LINUX_EINVAL;
 }
 
-int64_t signalfd_guest(KernelTask *task, const GuestHost *host,
-                       const uint64_t args[6], int has_flags) {
+int64_t signalfd_guest(KernelTask *task, const uint64_t args[6], int has_flags) {
     const GuestMemory *memory = task->process->memory;
     if (args[2] != sizeof(uint64_t)) return -LINUX_EINVAL;
     uint64_t mask;
     if (guest_copy_in(memory, args[1], &mask, sizeof(mask))) return -LINUX_EFAULT;
-    return kernel_signalfd(host->files, task->process, (int)(int32_t)args[0], mask, has_flags ? (unsigned)args[3] : 0);
+    return kernel_signalfd(kernel_process_fds(task->process), task->process, (int)(int32_t)args[0], mask, has_flags ? (unsigned)args[3] : 0);
 }
 
-int64_t inotify_init_guest(const GuestHost *host, uint32_t flags) {
+int64_t inotify_init_guest(KernelTask *task, uint32_t flags) {
     if (flags & ~(uint32_t)(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC)) return -LINUX_EINVAL;
-    if (!host->events || !host->events->counter) return -LINUX_ENOSYS;
+    const GuestFdEventOps *events = task->process->host ? task->process->host->events : NULL;
+    if (!events || !events->counter) return -LINUX_ENOSYS;
     // Reuse a zero-count eventfd: pollable/epollable, read returns EAGAIN when nonblocking,
     // and cleanly satisfies Chromium's FilePathWatcher / DnsConfigServicePosix watch setup.
-    return host->events->counter(host->files, 0, flags);
+    return events->counter(kernel_process_fds(task->process), 0, flags);
 }
 
-int64_t inotify_add_watch_guest(const GuestHost *host, int fd) {
+int64_t inotify_add_watch_guest(KernelTask *task, int fd) {
     static _Atomic int next_wd = 1;
-    if (!guest_fd_get(host->files, fd)) return -LINUX_EBADF;
+    if (!guest_fd_get(kernel_process_fds(task->process), fd)) return -LINUX_EBADF;
     int wd = atomic_fetch_add_explicit(&next_wd, 1, memory_order_relaxed);
     if (wd <= 0) wd = 1;
     return wd;
 }
 
-int64_t inotify_rm_watch_guest(const GuestHost *host, int fd) {
-    if (!guest_fd_get(host->files, fd)) return -LINUX_EBADF;
+int64_t inotify_rm_watch_guest(KernelTask *task, int fd) {
+    if (!guest_fd_get(kernel_process_fds(task->process), fd)) return -LINUX_EBADF;
     return 0;
 }

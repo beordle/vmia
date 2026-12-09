@@ -69,11 +69,17 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
                 used += (size_t)snprintf(text + used, sizeof(text) - used, "%s%s", used ? ", " : "this host takes ", *known);
         if (!*known) return refuse(message, capacity, "--sandbox", text);
     }
+    if (spec->restore && !host->snapshot) return unavailable(message, capacity, "vmia restore");
+    if (spec->name && !host->names) return unavailable(message, capacity, "--name");
     if (spec->detach && !host->detach) return unavailable(message, capacity, "-d");
     if (spec->publish.count && !host->publish) return unavailable(message, capacity, "-p");
     if (spec->gui && !host->gui) return unavailable(message, capacity, "--gui");
+    if (spec->gpu && !host->gpu) return unavailable(message, capacity, "--gpu");
     if (spec->audio && !host->audio) return unavailable(message, capacity, "--audio");
     if (spec->serial_count && !host->serial) return unavailable(message, capacity, "--serial");
+    if (spec->egress && (!strncmp(spec->egress, "ws://", 5) || !strncmp(spec->egress, "wss://", 6)) &&
+        !host->relay_egress)
+        return refuse(message, capacity, "--egress", "a Wisp relay is the WebAssembly host's way out; this host's is direct, socks5:// or http://");
     if (!host->cache_policy) {
         if (spec->root_kind == RUN_ROOT_DIRECTORY && spec->root.cache != RUN_CACHE_DEFAULT)
             return unavailable(message, capacity, "--root with cache=");
@@ -82,7 +88,9 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
     }
     // The root. No host carries an image yet but the empty one, where it has that, and the images
     // by name of a host that has them.
-    if (spec->root_kind != RUN_ROOT_DIRECTORY && !(host->empty_root && run_spec_empty_root(spec)) &&
+    bool pack = spec->root_kind == RUN_ROOT_PACK;
+    if (pack && !host->pack_root) return unavailable(message, capacity, "--root with a rootfs pack");
+    if (spec->root_kind != RUN_ROOT_DIRECTORY && !pack && !(host->empty_root && run_spec_empty_root(spec)) &&
         !(host->images && spec->image && !spec->restore)) {
         if (spec->restore)
             return refuse(message, capacity, "", "a restore needs the root the guest ran in: name it with --root");
@@ -90,6 +98,12 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
             return refuse(message, capacity, "", "this vmia carries no default environment yet: name the guest's root with --root");
         return refuse(message, capacity, spec->image, "this vmia carries no images yet: name the guest's root with --root");
     }
+    if (pack && spec->root.immutable)
+        return refuse(message, capacity, "--root", "a rootfs pack never changes: :immutable is for a directory, :ro is the pack alone");
+    if (pack && spec->root.cache != RUN_CACHE_DEFAULT)
+        return refuse(message, capacity, "--root", "cache= is for a directory: a rootfs pack's names never change");
+    if (spec->upper && spec->root_kind != RUN_ROOT_DIRECTORY && !pack)
+        return refuse(message, capacity, "--upper", "it takes what the guest changes of the root --root names");
     // A snapshot has its program; nothing else that can be a root has a command of its own yet.
     if (!spec->restore && !spec->argv.count) return refuse(message, capacity, "", "name the program to run in the root");
     return 0;
@@ -103,8 +117,9 @@ const char *run_spec_sandbox(const RunSpec *spec, const RunHost *host) {
     return spec->sandbox ? spec->sandbox : host->sandboxes[0];
 }
 
-int run_spec_remap(const RunSpec *spec, char **out) {
-    const RunStrings *remap = &spec->remap;
+int run_spec_remap(const RunSpec *spec, char **out) { return run_strings_remap(&spec->remap, out); }
+
+int run_strings_remap(const RunStrings *remap, char **out) {
     *out = NULL;
     if (!remap->count) return 0;
     size_t size = 1;
@@ -150,6 +165,9 @@ int run_spec_environment(const RunSpec *spec, char *const *caller, RunStrings *o
         const char *term = lookup(caller, "TERM");
         if (term && !failed) failed = set(out, term);
     }
+    if (spec->gui && !failed) failed = set(out, "XDG_RUNTIME_DIR=" RUN_DISPLAY_RUNTIME_DIR);
+    if (spec->gui && !failed) failed = set(out, "WAYLAND_DISPLAY=" RUN_DISPLAY_WAYLAND);
+    if (spec->gpu && !failed) failed = set(out, "LD_LIBRARY_PATH=/usr/lib/vmia");
     for (size_t i = 0; i < spec->env.count && !failed; ++i) {
         const char *setting = spec->env.items[i];
         // A bare name passes the caller's value on, and is nothing when the caller has none.

@@ -47,7 +47,7 @@
 - **原语。** `open`（已配置：非阻塞、不被子进程继承、无 `SIGPIPE`，`AF_INET6` 双栈）、`configure`、`close`、`pair`、可选的 `move`（POSIX 的 `dup2`：guest 的宿主句柄不变）；`bind`、`connect`、`disconnect`、`listen`、`accept`、`name`、`shutdown`；`send`、`receive`（可带到达时间）；`get_option`、`set_option`、`apply`（`core/net/sockopt.c` 保管的选项落到宿主上）、`take_error`、可选的 `tcp_info`、`peer_owner`、`describe`；`poll`、`wait`（`KernelParkNativeWait`：停下的调用和原地睡的等待都用它）；队列的事实（`stream_queued`、`datagram_queued`、`stream_fin`、`stream_received_fin`、`stream_end`、`receive_capacity`）和几个设置（`set_linger`、`set_udp_receive_buffer`、`set_receive_timestamp`）。
 - **宿主的差异由 core 补，宿主只声明。** 宿主的 socket 和 Linux 的不同之处（复位只由取走它的那次接收或 `SO_ERROR` 报一次、`SO_ERROR` 不报复位、连接失败的错误读过还在、收发会取走挂着的错误、挂断只在读兴趣下可见、`SO_REUSEADDR` 的含义、fork 是否复制宿主 socket、poll 能否报 `POLLRDHUP`）写成 `quirks` 里的 `KERNEL_NET_*` 位；只有某个宿主才有的原语（Darwin 的 `stream_hangup_error`、`stream_close_wait`、`udp_poll`、`udp_has_input`）在别的宿主上为 NULL。`core/net/socket.c` 里没有 `_WIN32`、`__APPLE__`、`__linux__`，也不含宿主头文件。
 - **实现。** `host/posix/host_net.c`（Linux 和 macOS 共用；对端凭据 Linux 用 `SO_PEERCRED`，BSD 用 `getpeereid`）、`host/win32/host_net.c`（Winsock；`WSAStartup` 在这里，只做一次；没有 socketpair，`pair` 是宿主回环上的一条连接；`move` 为 NULL，换宿主 socket 时 core 关掉旧的、改登记）。第三种是浏览器的中继（34-wasm.md M4），接口已按它留好（句柄是中继那边的号，`wait` 是调度器的 native，缺的选项回 `-ENOPROTOOPT`），还没有写。
-- `GuestSockets.local_path`、`local_inode` 返回 Linux errno（Darwin 宿主在 `host/darwin/darwin_guest.c` 换算）。它们属于实例级的名字空间，改为经 `Instance.local_bind` 仍是阶段 7 的事。
+- 宿主自己的 `AF_UNIX` 已经没有了：每个宿主的 `AF_UNIX` 都是实例的（`core/net/unix_socket.c`），`GuestSockets.local_path`、`local_inode` 和 `KernelHostNet.peer_owner` 删了。
 - `core/net/socket.c` 回到 `sources.txt` 的 `[core]`，`[core-host-sockets]` 一节删除；它也按 wasm32 编译（检查 V）。
 
 **完成标准（已达到）。** `core/net/socket.c` 不包含 `<sys/socket.h>`、`<winsock2.h>`，`_WIN32` 计数为 0；`tools/layout_known.txt` 里它的条目已删。
@@ -75,7 +75,7 @@
 
 1. `host/linux/` 实现 `Host` 接口族。`HostClock`、`HostThread`、`HostNet`、`HostEvents` 大部分与 Darwin 共用 `host/posix/`；`HostMem` 用 `mmap`、`mprotect`、`madvise`；`HostProc` 用 `fork`、`waitpid`。
 2. 文件系统用 `host/posix/` 的目录文件系统：`KernelFsOps` 的每个函数是对 `openat`、`fstatat` 等的包装，根是一个目录 fd，用 `openat2` 的 `RESOLVE_IN_ROOT` 把解析限制在 rootfs 之内（内核低于 5.6 时退回逐级解析）。
-3. `worker/main.c`（阶段 5.3 产出）加上 Linux 的装配。不做沙箱和 launcher：Linux 宿主的用途是开发和验证，不是产品。这一点写进 `runtime/README.md`。
+3. `worker/main.c`（阶段 5.3 产出）加上 Linux 的装配。不做沙箱和 launcher：Linux 宿主当时的用途是开发和验证。（后来它成了与其他宿主同等的 `vmia`，见 [31-cli.md](31-cli.md)；它只跑可信程序。）这一点写进 `runtime/README.md`。
 4. `tests/elf-runtime/suite.py` 增加 `--backend linux-runtime`。
 5. CI 的 `check` 任务增加：在 Linux 上跑回归套件和 gVisor 测试。x86-64 的 CI 机器跑 x86-64 guest；aarch64 guest 需要 aarch64 的 CI 机器，没有的话只在本地跑。
 
@@ -86,7 +86,7 @@
 | 执行 | `linux/shadow.c`，`engine/shadow/` | 影子引擎（05-engine.md；AOT 模式已退役）。翻译器在 `syscall` 处结束块，经跳板交给 `linux_x86_64_syscall`。早先的原地引擎（Syscall User Dispatch + FSGSBASE）已退役，理由和测量见 05-engine.md |
 | 线程指针 | 同上 | FS 基址留给宿主，guest 的 FS 基址在 `X86ThreadState` 里，翻译后的代码从那里读。GS 基址指向线程块 `LinuxGuestThread`，形状同 Windows TEB |
 | 地址空间 | `linux/memory.c`，`core/mm/mm.c` 的 `mm_record_*`、`mm_find_free` | guest 地址就是宿主地址。宿主先改映射，再把结果记进 `GuestMemory`；区域记账是宿主无关的，有单元测试（`tests/core/test_mm.c`），以后 Windows 的 `memory.c` 也可以改用它。布局同 Linux：栈在顶端，PIE 主程序在 2/3 处，`brk` 在它上方增长，其他映射自顶向下 |
-| 进程 | `linux/worker.c` | `GuestHost` 的实现。标准流和管道是宿主描述符，阻塞调用（读写、futex、睡眠）把 guest 的指针直接交给宿主内核：地址相同，坏指针由宿主内核报 `EFAULT`，与 Linux 一致 |
+| 进程 | `linux/worker.c` | `Host.mem`、`Host.task` 的实现。标准流和管道是宿主描述符，阻塞调用（读写、futex、睡眠）把 guest 的指针直接交给宿主内核：地址相同，坏指针由宿主内核报 `EFAULT`，与 Linux 一致 |
 | 验证 | `tests/linux/run.sh`，`check_build.sh` 的检查 L | 同一个测试程序编成 `ET_EXEC` 和静态 PIE，先在宿主内核上原生运行确认预期就是 Linux 的行为，再经 worker 运行 |
 
 **根文件系统和动态链接（已完成）。** 第 2 条的目录文件系统是 `host/posix/dir_fs.c`，打开的宿主文件是 `host/posix/host_file.c`（`KernelFileOps`）；Linux 与 macOS 共用，现在只有 Linux worker 用它。没有用 `openat2` 的 `RESOLVE_IN_ROOT`：macOS 没有它，而且它把绝对符号链接解析到宿主目录本身，与挂载表无关。解析逐级进行：目录描述符组成栈，`..` 出栈而不问宿主，符号链接由这里读出展开，绝对目标回到根；起点被宿主移出根之外时，往上走之前先确认它仍在根内。根就是宿主 `/` 时不做逐级解析，整个路径交给宿主。
@@ -160,10 +160,9 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 | `sysctlbyname("hw.ncpu"、"hw.memsize"、"kern.clockrate")` | `fixed_native.c`、`host/posix/host_socket.c` | 共用 | iOS 允许 |
 | `sysctl.proc_translated`、`mach_vm_region_recurse` 等 | `shadow_x86_64.c`、`memory_x86_64.c` | 仅 macOS | x86-64（Rosetta）worker，不在 iOS 目标里 |
 | `/private/tmp/elfrun-tmp.XXXXXX`（guest 的 `/tmp`） | `rootfs.c` | 共用，路径由调用者给 | iOS worker 给 `<state_dir>/tmp` |
-| `/tmp/elfrun-sockets.XXXXXX`（guest 的 Unix socket 的宿主名字） | `local_namespace.c` | iOS 要替代 | iOS worker 给 `state_dir`；但 `sockaddr_un` 只有 104 字节，app 容器的路径约 80 字节，放不下时服务照常运行，只是 guest 不能把 socket 绑到路径上。要么相对路径的 bind（没有查 `bindat`、`connectat` 能否用），要么 core 的 Unix socket（Linux worker 用的 `core/net/unix.c`） |
 | `/private/tmp/elfrun-run.XXXXXX`（控制 socket） | `instance.c` | 仅 macOS | — |
 | `confstr(_CS_DARWIN_USER_TEMP_DIR)`（memfd 的文件）、`TMPDIR` | `darwin_guest.c`、`host/posix/host_memory.c` | 共用 | iOS 上都是容器的 `tmp/` |
-| IOKit（串口枚举）、串口 | `serial_discovery.c`、`serial_broker.c` | 仅 macOS | iOS worker 拒绝串口；`serial_broker.c` 在 `[darwin-guest]` 里，但 iOS 上没有端口 |
+| IOKit（串口枚举）、串口 | `serial_discovery.c`、`serial_control.c`（打开与认端口在 `host/posix/serial.c`，与 Linux 共用） | 仅 macOS | iOS worker 拒绝串口；`serial_control.c` 在 `[darwin-guest]` 里，但 iOS 上没有端口 |
 | sandbox 的 entitlements（`sandbox.plist`、`codesign`） | `build.sh` | 仅 macOS | iOS 的签名和权限是 app 外壳的 |
 | `getenv("ELFRUN_*")` | `fixed_native.c`、`rootfs.c`、`core/trace.c`、`darwin_guest.c` | 共用 | iOS worker 不设，取默认值；`darwin_guest_set_settings` 给出流和网络设置后，`darwin_guest.c` 不再读环境。其余调试开关等 macOS 的命令行改用 RunSpec 时（31-cli.md）一起换 |
 
@@ -177,12 +176,25 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 - 结束：`darwin_host_end` 的钩子记下状态；读输出的线程把剩下的输出读完后调 `exited`。
 - 两个 AArch64 worker 共用的部分（引擎在内核层眼中的样子、进程内操作、第一个程序）移到了 `host/darwin/aarch64_guest.{h,c}`；macOS worker 只剩它自己的：supervisor 给的描述符、从环境读的设置、窗口和宿主 fork 的选择、快照。
 - 给外壳的 C 接口（`worker/ios_aarch64.h`；`runtime/` 里没有 Objective-C 或 Swift）：`vmia_ios_start`（RunSpec 加回调，第一个程序装好后返回）、`vmia_ios_write`、`vmia_ios_close_input`、`vmia_ios_set_terminal_size`（`TIOCSWINSZ` 加 `SIGWINCH`，经 `darwin_guest_terminal_signal`）、`vmia_ios_signal`、`vmia_ios_stop`（SIGKILL）、`vmia_ios_wait`；输出和结束经 `VmiaIosCallbacks`。
-- 从 RunSpec 取：`--root`（只读与否）、`/root` 和另一个 `-v`、程序和参数、`-e`（没有调用者的环境可传；有终端时给 `TERM`）、`--user`、`--egress`、`--dns`、`--tty`、`state_dir`（容器里的短路径）。拒绝其余（`-w`、`--cpu`、`--upper`、快照、`-p`、显示、音频、串口、`--trace`、`--debug`、`--name`），各有一句原因。
+- 从 RunSpec 取：`--root`（只读与否）、`--upper`、`-v`（与 macOS 同一张挂载表，31-cli.md"挂载"）、`-w`、程序和参数、`-e`（没有调用者的环境可传；有终端时给 `TERM`）、`--user`、`--egress`、`--dns`、`--tty`、`state_dir`（容器里的短路径）。拒绝其余（`--cpu`、快照、`-p`、显示、音频、串口、`--trace`、`--debug`、`--name`），各有一句原因。
 - 代码生成：能力按探测。设备上没有 `MAP_JIT`，引擎走线程化层（32 号文档 M1）；它还没有安全点和快照（M2），速度是 M1 的通用 gadget（M3 之前）。模拟器里 `MAP_JIT` 可能可用，那时走今天的 JIT。
+
+### Darwin 的锁
+
+macOS 的两个 worker（AArch64 和 Rosetta 下的 x86-64）和 iOS worker 都用 core 的 `KERNEL_LOCKS_FINE`，和其他 worker 是同一个模型（`core/event/kernel_lock.h`，现在是唯一的模型）。原来的一把进程锁（worker 建、传给 `darwin_guest_init` 和 `fixed_native_run`，每个系统调用从头到尾持有，`fixed_native.c` 里它同时是引擎锁）删了。
+
+- **系统调用。** 分发器按 `core/syscall_table.c` 的类别拿锁，worker 在 `kernel_syscall_exit` 之后 `kernel_lock_release`。`fixed_native.c` 自己应答的几个调用自己拿：clone（线程和进程内 fork）按 ALL，`get_robust_list`、`sched_getaffinity`（线程表）按 SIGNAL，`sysinfo` 按 MM_READ。线程结束时放掉调用的锁、拿 SIGNAL（线程表、进程的线程数），再 `exit_thread`。vfork 子进程结束（退出、execve、被信号杀死）时把锁扩成 ALL（`kernel_lock_widen`），和 Linux worker 的 `end_killed_vfork` 一样。
+- **睡眠。** `darwin_guest.c` 的每个睡眠（socket、管道、futex、等子进程、vfork 子进程 exec 的等待）都经 `kernel_block_hooks` 或 `kernel_block_begin_current/end_current`，`guest_futex.c` 不再收锁参数。
+- **`darwin_guest.c` 自己的锁**，都是叶子，在 core 的锁之后拿：`children_lock`（宿主子进程表和子进程事件）、`threads_lock`（线程链表；改链表还要 SIGNAL，读它找信号接收者只要 `threads_lock`）、`limits_lock`（`setrlimit` 的交换）。顺序是 core → `children_lock` → `threads_lock`。宿主 fork 时 fork 的线程持有调用的 ALL，再拿 `children_lock`、`threads_lock` 跨过 `fork`；子进程里重建它们，并由 `kernel_locks_after_fork` 重建 core 的锁、拿回 fork 调用持有的那些。中继线程投递子进程的信号时按进程拿 SIGNAL（一个临时 `KernelTask` 记录），`darwin_guest_process_free` 等中继放下这个进程（`relaying`）。`instance_shared.c` 的导入有自己的锁（`import_lock`），fork 子进程里重建。
+- **引擎的锁。** `darwin_guest.c` 不拿引擎的锁。x86-64 引擎读 guest 代码时拿 `mm` 的读侧（`lock_memory`；线程已持有 `KERNEL_HELD_MEMORY` 时不拿），引擎状态在它自己的锁下。AArch64 引擎的宿主锁（`AArch64ShadowHost.lock`，`fixed_native.c` 的 `lock_engine`）是 `mm` 的读侧（同样，已持有地址空间时不拿）再加 `engine.lock`（公平互斥锁）。`engine.lock` 是叶子：在 core 的锁之后拿，持有它时不拿 core 的锁。只碰引擎状态、不读 guest 内存的地方（线程挂上和结束、`aarch64_shadow_reset`、结束的进程的引擎空间）只拿 `engine.lock`（`lock_engine_state`），因为调用者可能持有那个地址空间 `mm` 的写侧。等别的线程翻译（`AArch64ShadowHost.wait`）时整个宿主锁都放掉，`mm` 的读侧也放：留着它会挡住一个写者，而正在翻译的线程发布前要重新拿 `mm`，排在那个写者后面。
+- **安全点。** 引擎的两个入口（`aarch64_shadow_handle_async_signal`、`aarch64_shadow_handle_trap` 的信号路径）先在宿主锁下离开翻译代码（推迟的故障在这里算出 guest 地址），放掉宿主锁，把寄存器和故障交给 `AArch64ShadowHost.safe_point`：宿主在那里调用 core 的 `kernel_thread_safe_point`（`core/task/guest_thread.h`），由它拿 SIGNAL 类的锁投递信号、引发故障、为快照停驻、结束被结束的线程；回来后再拿宿主锁回到翻译代码。引擎自己不再碰内核的锁和信号。原来它们在宿主锁下做这些：`engine.lock` 是叶子以后不能这样，冻结时停在 `kernel_signal_park` 里的线程会一直挡住引擎。Windows ARM64 的引擎适配层（`host/win32/shadow_aarch64.c`）用的是同一个形状，见 6.5。
+- **引擎钩子。** `ExecHooks` 的四个（`invalidate`、`copy_out`、`host_block`、`host_unblock`）和写作用域（`host_enter`、`host_leave`）原来靠调用者持有进程锁，现在 `fixed_native.c` 在调用引擎前拿宿主锁。宿主信号处理里的写监视故障也一样。
+
+没有在 Mac 上跑过：检查 B 和 G 编译、链接，检查 D 链接 Windows ARM64（共用 AArch64 引擎）。
 
 ### 6.4.4 验证了什么、没验证什么
 
-- **编译**：检查 G 把 `ios-aarch64-worker` 的每个文件用 `zig cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror` 编译。zig 不带 iOS SDK（`-target aarch64-ios` 连 `stdio.h` 都找不到）：G 用 zig 自带的 Darwin（macOS）头文件（`lib/libc/include/any-darwin-any`）加 `tools/macos-sdk-stubs`，目标仍是 iOS，所以头文件里的 iOS 可用性标注生效（`pthread_jit_write_protect_np` 就是这样发现的，也是唯一一处），目标文件的 `LC_BUILD_VERSION` 是 iOS（platform 2，最低 18.0）。没有用"`-target aarch64-macos` 加一个宏"的退路。全部目标文件归档成 `libvmia-ios.a`。设了 `IOS_SDK` 时改用真的 SDK（这里没有，**没有跑过**）。
+- **编译**：检查 G 把 `ios-aarch64-worker` 的每个文件用 `zig cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror` 编译。zig 不带 iOS SDK（`-target aarch64-ios` 连 `stdio.h` 都找不到）：G 用 zig 自带的 Darwin（macOS）头文件（zig 0.15 的 `lib/libc/include/any-macos-any`，更新的版本叫 `any-darwin-any`，G 取存在的那个）加 `tools/macos-sdk-stubs`，目标是 `aarch64-ios.18.0`，所以头文件里的 iOS 可用性标注按 18.0 生效（`pthread_jit_write_protect_np` 就是这样发现的），目标文件的 `LC_BUILD_VERSION` 是 iOS（platform 2，最低 18.0）。最低版本写在目标里，不随 zig 的默认值变：zig 0.15.2 的默认值更低，`mkfifoat`（iOS 16）会因此报错。没有用"`-target aarch64-macos` 加一个宏"的退路。全部目标文件归档成 `libvmia-ios.a`。设了 `IOS_SDK` 时改用真的 SDK（这里没有，**没有跑过**）。
 - **链接**：zig 没有 iOS 的 libSystem，不能链接 iOS 可执行文件。G 把同一组文件加一个调用接口每个函数的 `main` 链接成 aarch64-macos 的可执行文件，证明库里不缺运行时自己的符号（不证明 iOS 的 libSystem 有库要的每个符号）。
 - **没有运行**：iOS 设备、模拟器、Mac 上都没有跑过任何一行。
 - **Linux 上的进程内配置**：Linux worker 的窗口模式（`ELFRUN_WINDOW=1`：分块窗口、进程内 fork 和 execve、进程内 broker 线程）就是 iOS 要的配置；`tests/linux/run.sh` 已有的窗口测试（`shadow-inprocess-window*`、`fork_file`、busybox sh 的管道和子 shell）在检查 L 里通过。为看共享的 core 还有哪些地方依赖"另一个宿主进程"，把整个 `tests/linux/run.sh` 在 `ELFRUN_WINDOW=1` 下跑了一部分（机器过载，跑到 118 个通过后停下，**不完整**），不通过的（不带窗口时检查 L 全部通过）：
@@ -201,6 +213,10 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 - **沙盒里的路径**：rootfs 放在 app 容器里（随 app 带的只读镜像在 bundle 里；可写的放 `Library/Application Support/`，并标记不进备份）；`state_dir` 用 `tmp/` 或 `Library/Caches/` 下尽量短的路径（guest 的 `/tmp` 和 Unix socket 的名字都在它下面，见 6.4.2 的长度限制）。
 - **信号和崩溃报告**：worker 捕获整个进程的全部信号（guest 的信号、写监视的 `SIGSEGV`、踢线程的 `SIGURG`）。外壳的崩溃报告工具要在实例启动前装好、之后不替换处理函数；app 自己不能再用这些信号。
 - **签名的代码**：没有 JIT；线程化层和 AOT 集合（32 号文档第 4.8 节）随 app 签名发布。App Store 的边界见 32 号文档第 4.9、8 节。
+- **地址空间和内存预算**（查的资料，没有在真机上验证）：默认约 7 GB 的虚拟地址空间，有 `com.apple.developer.kernel.extended-virtual-addressing` 后约 63 GB，iOS worker 的 8 GiB arena 不申请就放不下。物理内存没有公开的上限，各设备实测约 3–6 GB：guest 的总内存按 `os_proc_available_memory()` 定预算。
+- **故障走信号，不走 Mach 异常**：iOS 上进程内的 Mach 异常处理不可行，`SIGSEGV`/`SIGBUS` 的处理函数可用。Darwin worker 今天就走信号，以后也不要改成异常端口。
+- **privacy manifest**：`stat`、开机时间、磁盘空间是 required-reason API，要在 privacy manifest 里声明理由。
+- **挂起的时间**：切到后台约 5 秒就被挂起。
 
 ### 6.4.6 还没做的
 
@@ -208,11 +224,40 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 2. `__ulock_*` 换成 `os_sync_wait_on_address`（App Store 不收私有符号）。
 3. core 的伪终端，或确认 iOS 允许 `posix_openpt`。
 4. Unix socket 的宿主名字放不进容器路径（core 的 Unix socket，或相对路径的 bind）。
-5. 用真 iOS SDK 编译（`IOS_SDK`），特别是 `<libproc.h>`、`<mach/mach_vm.h>`、`<removefile.h>`。
+5. 用真 iOS SDK 编译（`IOS_SDK`），特别是 `<libproc.h>`、`<mach/mach_vm.h>`、`<removefile.h>`。 已知的一条：iOS SDK 里没有 `mach_vm_*`（`mach_vm.h` 直接 `#error`），`window_memory.c` 和 `fixed_native.c` 用的 `mach_vm_remap`、`mach_vm_copy` 要换成公开的 `vm_remap`、`vm_copy`、`vm_map`、`mach_make_memory_entry_64`。
 6. 拆掉一个实例而不结束进程（第二个实例）。
 7. 不建进程的宿主上直接挂 `DirFs`，省掉每个文件操作的一次 socket 往返（性能）。
 8. Darwin worker 取 RunSpec 的 `--cpu`、`--insn-policy`、`-w`（macOS 也没有）。
 9. 进程内配置下剩下的语义缺口（22 号文档第 15.6.2 节）：宿主文件的 POSIX 记录锁（等 34-wasm.md 第 7 节的 park 合并后在它上面做），Windows 的每线程 CPU 时间原语；在 Linux 的窗口模式下修，iOS 上同样得到。
+
+## 6.5 Windows：一个 worker，两个引擎
+
+Windows x64 和 Windows ARM64 是同一个宿主（`host/win32/`），差别只在 guest 的指令集：x64 上跑 x86-64 guest（x86-64 影子引擎，代码银行、VEH 和异常分流），ARM64 上跑 AArch64 guest（AArch64 影子引擎，可选的低地址窗口）。所以只有一个 Windows worker：
+
+- **`host/win32/guest.{h,c}`**：与引擎无关的部分。命令行之后的启动（`RunSpec`、实例、挂载、CPU 模型、vDSO、装载）、进程和线程（`KernelProcess`、线程表、clone、vfork、进程内 fork、execve、退出）、系统调用的入口（`windows_guest_syscall`：分发器按类别加锁，收尾交给 core 的 `kernel_thread_syscall_end`）、安全点（`windows_guest_safe_point`，即 core 的 `kernel_thread_safe_point`：信号、推迟的故障、被结束的线程）、快照和经快照的 fork（新 worker 进程）、踢线程。都在 core 的锁上。
+- **`WindowsGuestEngine`**（`guest.h`）：引擎适配层交给它的一张表：引擎空间的开、关、exec 时重置，线程的建立、clone、恢复、运行、结束、踢，fork 时线程寄存器的保存和装回，guest ABI（系统调用号、vDSO、`arch_prctl` 之类的 `operation`），CPU 和设置。快照部分不对齐，表里的记录是字节数组，适配层 memcpy 进对齐的局部变量。
+- **`host/win32/shadow_x86_64.c`**、**`host/win32/shadow_aarch64.c`**：两个适配层，各自只有引擎的事，表名是 `windows_guest_engine_x86_64` 和 `windows_guest_engine_aarch64`。
+- **按 ELF 头选引擎。** `guest.c` 有一张引擎表 `engines[]`：一个构建链接宿主处理器能运行其翻译代码的引擎（x64：x86-64；ARM64：AArch64），worker 按 guest 的机器从中取一个（`choose_engine`），之后的一切（引擎设置、页大小、窗口、装载器、vDSO）都是它的。机器从哪里来：新启动的 worker 是第一个程序的 ELF 头（core 的 `elf_machine`）。为了读到这个文件，挂载先以宿主自己的机器做，找到程序后再把进程的文件上下文和 /proc 设成程序的机器（`kernel_files_set_machine`、`kernel_builtin_set_machine`，如 Linux 在 execve 时设 personality）。恢复是快照头里的机器（`kernel_snapshot_machine`，`windows_snapshot_machine` 处理会话快照的成员）。fork、vfork 的 execve 和 `vmia exec` 起的 worker 用 fork 记录里父进程的机器（`ForkProcess.machine`）。表里没有的机器（ARM64 构建遇到 x86-64 程序，反过来也一样）是第一个程序的失败（125，"not a program the guest can run"），快照则拒绝恢复。哪天一个构建链接了两个引擎（跨架构翻译），选择不用改。
+
+**ARM64 的锁**和 macOS 的 AArch64 worker 一样（6.4 "Darwin 的锁"）：引擎的宿主锁是 `mm` 的读侧（线程已持有 `KERNEL_HELD_MEMORY` 时不拿）加引擎自己的 SRW 锁，引擎锁是叶子；等别的线程翻译时两把都放，用一个唤醒计数等；线程挂上、结束和 `aarch64_shadow_reset` 只拿引擎锁。引擎把安全点交给宿主（`AArch64ShadowHost.safe_point`），适配层在那里给 guest 窗口的 SIGSEGV 分出 `SEGV_ACCERR`、`SEGV_MAPERR`，再调用 `windows_guest_safe_point`。原来的一把进程锁（`KERNEL_LOCKS_HOST`，每个系统调用从头到尾持有，同时是引擎锁）和 `fd_events.c` 的 `LegacyLocks` 删了；之后没有 worker 再用 `KERNEL_LOCKS_HOST`，core 里这个模式连同 `KernelLocks.mode`、`KernelLocks.host`、`kernel_lock_host` 一起删了，`kernel_locks_init` 不再带模式。
+
+合并之后 ARM64 得到了原来只有 x64 有的：实例（`--name`、`vmia exec`、进程表）、vfork、execve（包括多线程进程的）、经快照的 fork。低地址窗口（固定地址的程序）下 fork 拒绝（`ENOSYS`），因为新 worker 进程里窗口的位置不能保证相同。x64 的 `/proc/cpuinfo` 现在列出 CPU 特性，和 Linux worker 相同。
+
+**验证**：x64 只在 wine 下跑过（检查 S、N、M）。ARM64 只链接过（检查 D），**没有运行过**。
+
+**execve** 走 core 的 `kernel_execve`（`core/task/execve.h`），和 Linux、macOS、WebAssembly worker 是同一段代码：`WorkerExec` 实现 `KernelExecHost` 的 `check`、`start_elsewhere`（多线程进程在进程内 exec，vfork 的子进程把 exec 记录交给新 worker）、`build`（`windows_image_exec_build`）和 `replace`。`replace` 提交新映像后用引擎表的 `thread_context` 把入口寄存器写进 `task->regs`，之后 execve 和别的系统调用一样经 `kernel_thread_syscall_end` 结束，适配层在系统调用后总是装回上下文。`first_safe_point`（可选）让第一个程序启动前已经可投递的信号在第一条指令前到达；x86-64 有，AArch64 还没有。gdb（`--debug gdb=PORT`，`core/vdebug/gdb_rsp`）两个引擎都接了：退出、线程结束、fork 出的 worker 都通知它。只编译过，wine 下没有跑 gdb。
+
+## 6.6 Android 宿主（未做）
+
+宿主是一个普通的 ARM64 APK。Android 就是 Linux 内核，所以这个宿主最大限度复用 `host/linux/` 和 `host/posix/`：差别在 libc（Bionic）和应用受的约束，不在内核接口。下面几条都要在设备上确认：
+
+- **页大小。** 设备有 4 KiB 和 16 KiB 两种页，写监视和映射布局两种都要处理（与 macOS 的 16 KiB 页同一套做法）。
+- **seccomp。** 应用进程带系统强制的过滤器；worker 自己用到的宿主系统调用必须都在允许的集合里。
+- **SELinux 的应用域。** 不能 `execve` 应用可写目录里的文件，所以 worker 只能作为 APK 里的原生库加载，guest 程序由我们自己的装载器读入（今天已是如此）。
+- **可执行的匿名内存。** 要确认是否允许、W^X 下怎样发布翻译；不允许时走线程化层（[32-no-jit.md](32-no-jit.md)），与 iOS 相同。
+- **x18。** Android 的 AArch64 平台把 x18 留给影子调用栈。6.3 节为 Linux aarch64 列的 `-ffixed-x18` 在这里更严：worker 调用的 Bionic 和系统库也不能依赖 x18 的值被保留。
+- **建进程。** 应用进程能否 fork 出子进程决定 `create_processes` 的取值；不能时沿用 iOS 的进程内配置（6.4 节，[22-single-process.md](22-single-process.md)）。
+- **生命周期。** 后台的应用可能被系统回收：实例在进入后台时拍快照（[11-snapshot.md](11-snapshot.md)），回来时恢复。
 
 ## 本阶段完成后的状态
 

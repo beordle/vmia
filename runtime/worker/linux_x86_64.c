@@ -6,7 +6,7 @@
 // which the command line filled in (cli/command.h). It reads no environment variable.
 //
 // A name (--name) puts the instance's control channel at STATE_DIR/run/NAME
-// (host/linux/control.h), on which it takes commands such as "snapshot"; a snapshot continues in
+// (host/posix/control.h), on which it takes commands such as "snapshot"; a snapshot continues in
 // another instance with `vmia restore` (see "Snapshots" below).
 //
 // --insn-policy sets what the engine does with host-revealing instructions
@@ -17,8 +17,8 @@
 // --egress is where the guest's network traffic goes (core/net/egress.h): direct (the
 // default), deny, or through a proxy, socks5://[USER[:PASSWORD]@]HOST:PORT or
 // http://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
-// own (core/net/loopback.h); each -p is a port the host reaches it at, as docker -p
-// takes them: [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]. --dns is what
+// own (core/net/loopback.h); each -p is a port the host reaches it at:
+// [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]. --dns is what
 // becomes of the guest's DNS queries (core/net/dns.h), for example
 // --dns '*.ads.example nxdomain; fake-ip:198.18.0.0/15', or rules:FILE; without it, the egress
 // setting's default (kernel_egress_set_dns: through a proxy, fake-ip; otherwise none), and empty,
@@ -82,7 +82,8 @@
 // at a system call (exit_thread) or a safe point (end_thread).
 
 #include "../host/linux/broker.h"
-#include "../host/linux/control.h"
+#include "../host/posix/control.h"
+#include "../host/posix/detach.h"
 #include "../host/linux/syscall_filter.h"
 #include "core/instance/control.h"
 #include "core/instance/launch.h"
@@ -90,6 +91,14 @@
 #include "core/util/debug_options.h"
 #include "core/instance/window_setting.h"
 #include "../host/linux/engine.h"
+#include "../host/linux/snapshot_lazy.h"
+#include "../host/posix/postcopy_tcp.h"
+#include "core/snapshot/http_source.h"
+#include "core/snapshot/session_coord.h"
+#include "core/event/shared_pipe.h"
+#include "core/event/waiter.h"
+#include "core/event/wake.h"
+#include "../engine/shadow/gdb_rsp.h"
 #include "../host/linux/host_process.h"
 #include "../host/linux/memory.h"
 #include "../host/linux/process_table.h"
@@ -97,18 +106,41 @@
 #include "../host/linux/signals.h"
 #include "../host/linux/zygote.h"
 #include "../abi/guest_abi.h"
+#if defined(__aarch64__)
+#include "../abi/aarch64/context.h"
+#include "../arch/aarch64/insn_isa.h"
+#define LINUX_GUEST_MACHINE GUEST_AARCH64
+#define LINUX_GUEST_ABI guest_abi_aarch64
+#define LINUX_GUEST_SYSCALL linux_aarch64_syscall
+#define LINUX_GUEST_PLATFORM "linux/arm64"
+#define LINUX_ISA_TRANSLATOR aarch64_isa_translator
+#else
 #include "../abi/x86_64/context.h"
+#define LINUX_GUEST_MACHINE GUEST_X86_64
+#define LINUX_GUEST_ABI guest_abi_x86_64
+#define LINUX_GUEST_SYSCALL linux_x86_64_syscall
+#define LINUX_GUEST_PLATFORM "linux/amd64"
+#define LINUX_ISA_TRANSLATOR x86_isa_translator
+#endif
 #include "../core/abi_wire.h"
 #include "core/task/clock.h"
 #include "core/event/epoll.h"
 #include "host/posix/errno_map.h"
 #include "core/task/exec_record.h"
+#include "core/task/execve.h"
 #include "core/fd/fasync.h"
 #include "../core/fs/indexfs.h"
-#include "../core/fs/overlayfs.h"
+#include "core/fs/mount_plan.h"
+#include "../core/fs/imagefs.h"
+#include "../core/fs/indexfs.h"
 #include "core/event/futex.h"
 #include "../core/guest.h"
+#include "core/audio/dsp.h"
+#include "core/gpu/virtgpu.h"
 #include "../core/host.h"
+#include "host/linux/audio_alsa.h"
+#include "display/gui_linux.h"
+#include "host/linux/gles_egl.h"
 #include "core/instance/instance.h"
 #include "core/task/image.h"
 #include "core/mm/mm.h"
@@ -123,6 +155,7 @@
 #include "core/task/seccomp.h"
 #include "core/task/sys_signal.h"
 #include "core/task/vfork.h"
+#include "core/task/guest_thread.h"
 #include "core/task/inprocess.h"
 #include "core/task/task.h"
 #include "core/task/timer.h"
@@ -135,6 +168,7 @@
 #include "host/posix/usage.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <linux/futex.h>
@@ -152,8 +186,8 @@
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/resource.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <termios.h>
@@ -195,6 +229,7 @@ typedef struct WorkerThread {
     // starts (LinuxEngine.restore). NULL otherwise.
     unsigned char *restored;
     size_t restored_size;
+    uint64_t restored_gs; // and its GS base
     // The first thread of a guest process this host process started for another's fork or a vfork
     // child's execve (refactor/22-single-process.md, section 15): it tells the process table its
     // host thread, and starts `start` when it is set (start_child).
@@ -218,12 +253,21 @@ struct WorkerVfork;
 typedef struct WorkerProcess {
     KernelProcess process;
     LinuxAddressSpace space;
+    PosixSnapshotFileSource lazy_file;
+    SnapshotHttpSource lazy_http;
+    SnapshotSequentialPrefetch lazy_prefetch_state;
+    SnapshotPrefetchPolicy lazy_prefetch;
+    SnapshotSource lazy_source;
+    LinuxSnapshotLazyHost lazy_host;
+    SnapshotLazyOps lazy_ops;
+    SnapshotLazy lazy;
+    int lazy_fd;
+    int lazy_is_http;
     LinuxEngineSpace *engine; // what the engine made of the code in `space` (LinuxEngine.open)
     GuestFdTable files;
     KernelFiles kernel_files;
-    // What its calls use (GuestHost: descriptors, file state, the worker's operations) and its
-    // sockets; a vfork child has its own copies (core/task/vfork.h).
-    GuestHost host;
+    // Its sockets, over its descriptors and file state (KernelProcess.files, .sockets); a vfork
+    // child has its own copies (core/task/vfork.h).
     GuestSockets sockets;
     LinuxSignals signals;
     WorkerThread main_thread;
@@ -263,13 +307,21 @@ static WorkerProcess *worker_process(const KernelProcess *process) {
 
 static struct {
     const LinuxEngine *engine;
-    KernelBuiltinMounts vfs;
+    KernelMountTable mounts; // the guest's mount table, core's (core/fs/mount_plan.h)
     KernelLocalInstance instance; // its process table is in memory every worker of the instance maps
     KernelEgressConfig egress; // where guest network traffic goes (instance.instance.egress)
     const RunSpec *spec; // what the instance was started with
-    DirFs root;    // the guest's root file system; with --upper, its lower layer
-    KernelIndexFs root_index; // an immutable root: what the guest sees of `root`
-    DirFs upper;   // --upper, the overlay's upper layer
+    // What this worker opened of the guest's root: a host directory (`root`, and what the guest sees
+    // of an immutable one) or a rootfs pack (`pack`, mapped at `pack_bytes`, as `image`), and
+    // --upper's directory.
+    DirFs root;
+    KernelIndexFs root_index;
+    int pack;
+    void *pack_bytes;
+    size_t pack_size;
+    SnapshotHttpImageFs http_image;
+    KernelImageFs image;
+    DirFs upper;
     KernelHostfs root_host, upper_host; // the two as the guest sees them (core/fs/hostfs.h)
     // -v: one host directory each, and what the guest sees of an immutable one.
     struct WorkerVolume {
@@ -277,14 +329,14 @@ static struct {
         KernelHostfs host;
         KernelIndexFs index;
     } *volumes;
-    KernelOverlayFs overlay;
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
+    HostSerialConfig serial; // --serial: the host's ports the guest has as its own (open_serial)
     GuestCpuModel cpu; // what the guest is shown of its CPU (configure_engine)
     GuestCpuAux cpu_aux;
     char cpu_features[1024];
-    LinuxControlName control_name; // --name, until the broker has it (take_name)
-    int test_hooks;        // --debug test-hooks: the test-only operation (GUEST_TEST_HANDLE) answers
+    PosixControlName control_name; // --name, until the broker has it (take_name)
+    int test_hooks;        // --debug test-hooks: the test-only operation (HostTask.test_handle) answers
     // The host's controlling terminal as the table knows it (kernel_terminal_inherit), whose
     // signals reach only its guest foreground group (linux_signals_catch); 0 when the guest does not have it.
     uint32_t host_terminal;
@@ -339,20 +391,13 @@ typedef struct WorkerVfork {
 
 static WorkerVfork *vfork_child(KernelProcess *process) { return (WorkerVfork *)kernel_vfork_child(process); }
 
-// What the calls of the process `task` runs for use: its descriptors, file state and sockets.
-static const GuestHost *host_of(const KernelTask *task) {
-    return kernel_vfork_host(task->process, &worker_process(task->process)->host);
-}
-static GuestFdTable *files_of(const KernelTask *task) { return host_of(task)->files; }
-static KernelFiles *kernel_files_of(const KernelTask *task) { return host_of(task)->kernel_files; }
-static const GuestSockets *sockets_of(const KernelTask *task) {
-    return kernel_vfork_sockets(task->process, &worker_process(task->process)->sockets);
-}
+// The descriptors of the process `task` runs for (KernelProcess.files: a vfork child's own).
+static GuestFdTable *files_of(const KernelTask *task) { return kernel_process_fds(task->process); }
 
 static int64_t host_result(int64_t result) { return result < 0 ? -(int64_t)errno : result; }
 
 static int writable(const GuestMemory *memory, uint64_t address, size_t size) {
-    return guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) == size;
+    return guest_memory_piece_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) == size;
 }
 
 // getrusage: the host's numbers for this worker, which is the guest process (its translation
@@ -392,6 +437,9 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 // mapping's bytes but not its identity, and processes that adopt translations of it then may run
 // what another process translated from the bytes before (x86_64.h, X86FileIdentity).
 static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
+#if defined(__aarch64__)
+    (void)self, (void)host, (void)address, (void)args;
+#else
     if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC || !host->ops->stat) return;
     if (!worker.engine || !worker.engine->mapped_file) return;
     struct timespec now;
@@ -402,15 +450,36 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
     X86FileIdentity file = {.dev = status.dev, .ino = status.ino, .size = (uint64_t)status.size,
                             .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
                             .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
-    uint64_t mask = guest_abi_x86_64.page_size - 1;
+    uint64_t mask = LINUX_GUEST_ABI.page_size - 1;
     if (worker.engine->mapped_file)
         worker.engine->mapped_file(self->engine, address, (args[1] + mask) & ~mask, args[5], &file);
+#endif
 }
 
 // mmap of open file `file` (args[4], its descriptor, unused here).
-static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, const uint64_t args[6]) {
+static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, const uint64_t given[6]) {
+    // The object's offset may be another than the file's (KernelFileOps.memory_object).
+    uint64_t args[6] = {given[0], given[1], given[2], given[3], given[4], given[5]};
     if (kernel_tmpfs_is_memfd(file) || kernel_tmpfs_is_darwin_shm(file))
         return kernel_tmpfs_object_map(file, args, map_memfd, &self->space);
+    // A file of a rootfs pack (core/fs/imagefs.h): its bytes, which never change, are copied.
+    const void *bytes;
+    size_t size;
+    if (!kernel_imagefs_contents(file, &bytes, &size)) {
+        MmSource copy = {.host_file = -1, .contents = bytes, .length = size};
+        return linux_memory_map(&self->space, args, &copy);
+    }
+    if (kernel_imagefs_is_file(file)) {
+        unsigned char *slice = NULL;
+        size_t slice_len = 0;
+        int err = kernel_imagefs_read_slice(file, args[5], (size_t)args[1], &slice, &slice_len);
+        if (err) return err;
+        uint64_t zero_off[6] = {args[0], args[1], args[2], args[3], args[4], 0};
+        MmSource copy = {.host_file = -1, .contents = slice, .length = slice_len};
+        int64_t res = linux_memory_map(&self->space, zero_off, &copy);
+        free(slice);
+        return res;
+    }
     // The host file holds the pages (a FUSE passthrough open's is its backing file).
     const GuestFdResource *host = guest_resource_host_file(file);
     MmSource source = {.host_file = host_file_fd(host)};
@@ -421,7 +490,7 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
         int64_t handle;
         uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
         uint64_t capacity, identity;
-        int error = file->ops->memory_object(file->metadata, end, &handle, &capacity, &identity);
+        int error = file->ops->memory_object(file->metadata, end, &args[5], &handle, &capacity, &identity);
         if (error) return error;
         source.host_file = handle;
         source.object = kernel_object_tmpfs_key(identity);
@@ -445,7 +514,7 @@ static int64_t map(WorkerProcess *self, GuestFdTable *table, const uint64_t args
     return result;
 }
 
-// GuestHost.map_file: shmat's mapping of a System V segment's file.
+// HostMem.map_file: shmat's mapping of a System V segment's file.
 static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uint64_t args[6]) {
     WorkerProcess *self = worker_process(task->process);
     int64_t result = map_open_file(self, file, args);
@@ -454,6 +523,7 @@ static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uin
 }
 
 
+#if !defined(__aarch64__)
 // Whether the host kernel keeps its clocks on the TSC: it found the TSC synchronized between CPUs
 // and steady, so the vDSO's clocks may read it too (x86_shadow_vdso_counter).
 static int host_keeps_time_on_tsc(void) {
@@ -463,14 +533,7 @@ static int host_keeps_time_on_tsc(void) {
     if (fd >= 0) close(fd);
     return count >= 3 && !strcmp(source, "tsc\n");
 }
-
-static int sample_clock(uint32_t clock, int resolution, int64_t value[2]) {
-    struct timespec time;
-    if ((resolution ? clock_getres : clock_gettime)((clockid_t)clock, &time)) return -errno;
-    value[0] = time.tv_sec;
-    value[1] = time.tv_nsec;
-    return 0;
-}
+#endif
 
 static WorkerThread *worker_thread(LinuxGuestThread *thread) { return (WorkerThread *)thread; }
 
@@ -581,18 +644,18 @@ static int host_word_wake(KernelFutexWords *words, const GuestMemory *memory, ui
 
 static KernelFutexWords host_words = {.wait = host_word_wait, .wake = host_word_wake, .interruptible = 1};
 
+
 // ---- The process table (core/instance/process_table.h) -------------------------------------------
 
 static int ends_alone(const WorkerProcess *self);
 static int open_window(WorkerProcess *self);
 static int end_alone_signal(KernelProcess *process, int signal);
-static _Noreturn void die(LinuxGuestThread *thread, int signal);
+static const KernelThreadHost thread_host;
 static int64_t fork_inprocess(KernelTask *task, const KernelCloneArgs *request, int32_t pid);
 static int64_t exec_inprocess(KernelTask *task, LinuxPreparedProgram *prepared);
 static void end_alone_process(struct WorkerProcess *self);
 static WorkerProcess *make_process(void);
 static const KernelInprocessOps inprocess_ops;
-static _Noreturn void end_thread(LinuxGuestThread *thread);
 static void set_process_info(WorkerProcess *self);
 
 // linux_process_fork for guest process `pid`, which `task` forks.
@@ -600,7 +663,7 @@ static pid_t fork_child(KernelTask *task, int32_t pid, uint64_t flags) {
     // The instance's holders of the files the child inherits count it first:
     // those of the process the task runs for, which is a vfork child's when one becomes a process;
     // and the holders of the objects its memory maps (core/instance/object.h).
-    KernelFiles *files = kernel_files_of(task);
+    KernelFiles *files = task->process->files;
     const GuestMemory *memory = task->process->memory;
     int prepared = kernel_files_fork_prepare(files, pid, 0);
     if (!prepared && (prepared = kernel_objects_fork(memory, pid, 0))) kernel_files_fork_prepare(files, pid, 1);
@@ -713,7 +776,7 @@ static void *thread_main(void *argument) {
     return NULL;
 }
 
-// A thread of this process (GUEST_CLONE_THREAD, with KernelCloneArgs and the guest tid): a host
+// A thread of this process (HostTask.clone_thread, with KernelCloneArgs and the guest tid): a host
 // thread that starts in a copy of the caller's guest state, whose host tid it returns. It waits for the process lock, which the caller holds
 // until its clone call is done, before it runs guest code.
 static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
@@ -770,11 +833,12 @@ static int64_t start_thread(WorkerThread *child) {
 // The process ends: what it holds of the instance's tmpfs goes first (a host exit closes no guest
 // file).
 static _Noreturn void exit_process(WorkerProcess *self, int status) {
+    gdb_rsp_on_exit(&self->process, (status & 0xff) << 8); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
     // The instance ends with its first process (host/linux/broker.h): what it shared is complete now.
     if (self->process.pid == 1) linux_shadow_share_keep();
     // The in-process broker's name goes with the host process (the broker process removes its own).
-    linux_control_release(&worker.control_name);
-    kernel_builtin_exit(&worker.vfs);
+    posix_control_release(&worker.control_name);
+    kernel_builtin_exit(&worker.mounts.vfs);
     kernel_tmpfs_rights_exit(&worker.instance.instance);
     host_leak_check(); // a leak-checking build's report (host/linux/leak_check.h)
     _exit(status);
@@ -840,8 +904,7 @@ static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
-    const GuestHost *parent_host = host_of(task);
-    int error = kernel_vfork_start(task, &child->child, parent_host, sockets_of(task), request->flags, NULL);
+    int error = kernel_vfork_start(task, &child->child, request->flags, NULL);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (error) {
         free(child);
@@ -872,29 +935,21 @@ static int64_t finish_vfork(KernelTask *task, int64_t pid) {
     return pid;
 }
 
-// A signal's default action ended the vfork child the thread runs (kernel_vfork_killed), as the
-// thread delivered it with the guest's registers at `regs`: the child becomes a host process only
-// to die of it, and the thread goes on as the parent, its clone returning the child's pid, with
-// its own signals delivered (and stopped for, kernel_signal_park). Called with the delivery's
-// locks held, which grow to all of them.
-static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
-    int signal = kernel_vfork_killed(task->process);
-    kernel_lock_release(task);
-    kernel_lock_acquire(task, KSYS_LOCK_ALL);
+// KernelThreadHost.vfork_end: the vfork child the thread runs ends with wait status `status`, as a
+// host process of its own that ends so, or in the table alone; the thread is the parent's again.
+static int64_t vfork_end(KernelTask *task, int32_t status) {
     int64_t pid = 0;
     if (worker.multi) {
-        kernel_vfork_exit(task, signal); // in the table alone (core/task/vfork.h)
+        kernel_vfork_exit(task, status); // in the table alone (core/task/vfork.h)
     } else {
         pid = fork_child(task, task->process->pid, 0);
-        if (!pid) linux_signals_die(signal);
+        if (!pid) {
+            if (status & 0x7f) linux_signals_die(status & 0x7f);
+            _exit((status >> 8) & 0xff);
+        }
         if (pid < 0) pid = -errno;
     }
-    task->regs = regs;
-    int64_t result = finish_vfork(task, pid);
-    task->process->abi->syscall_return(regs, result);
-    task->regs = regs;
-    kernel_signal_deliver(task);
-    kernel_signal_park(task, regs);
+    return finish_vfork(task, pid);
 }
 
 // In the host process a vfork child became: each vfork child of the chain (core/task/vfork.h,
@@ -939,6 +994,8 @@ static void forget_ending(WorkerProcess *self) {
     }
     self->ending = NULL;
 }
+
+static void start_linux_peer_checkpoint_watcher(WorkerProcess *self);
 
 // The calling thread is now the only one of a new host process, guest process `pid`, in the
 // middle of a system call whose locks it holds. A vfork child's process becomes the
@@ -991,9 +1048,10 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     receive_signals(&self->process);
     if (kernel_ptable_needs_child_receiver(processes(), pid) && linux_signals_watch_children(&self->process))
         fail("cannot watch the worker's children");
+    start_linux_peer_checkpoint_watcher(self);
 }
 
-// A new process (GUEST_FORK, with KernelCloneArgs and the guest pid): with CLONE_VM, a vfork child
+// A new process (HostTask.fork, with KernelCloneArgs and the guest pid): with CLONE_VM, a vfork child
 // (start_vfork); otherwise a host fork of this worker, in which the calling thread is the only one
 // and continues on `stack` when one is given. Returns the host pid in the parent.
 static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
@@ -1032,29 +1090,34 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
 
 static int ends_alone(const WorkerProcess *self) { return kernel_inprocess_ends_alone(worker.inprocess, &self->process); }
 
+__attribute__((noreturn)) static void thread_exit(KernelTask *task, int status) { exit_thread(&task_thread(task)->guest, status); }
+__attribute__((noreturn)) static void process_exit(KernelTask *task, int status) { exit_process(worker_process(task->process), status); }
+__attribute__((noreturn)) static void process_dies(KernelTask *task, int signal) {
+    (void)task;
+    linux_signals_die(signal);
+}
+
+// How a guest thread of this worker ends, or its process, between its runs of guest code
+// (core/task/guest_thread.h).
+static const KernelThreadHost thread_host = {.inprocess = &worker.inprocess,
+                                             .thread_exit = thread_exit,
+                                             .process_exit = process_exit,
+                                             .process_dies = process_dies,
+                                             .vfork_end = vfork_end,
+                                             .dying = gdb_rsp_on_exit};
+
 // A window of the kind the first process has (--debug window), for `self`. 0 or a negative errno.
 static int open_window(WorkerProcess *self) {
     if (worker.window.kind == WINDOW_SETTING_LINEAR)
-        return linux_memory_init_window(&self->space, guest_abi_x86_64.page_size, GUEST_BASE, worker.window.bytes,
+        return linux_memory_init_window(&self->space, LINUX_GUEST_ABI.page_size, GUEST_BASE, worker.window.bytes,
                                         &self->process.locks.mm);
-    return linux_memory_init_chunked(&self->space, guest_abi_x86_64.page_size, GUEST_BASE, worker.window.bytes,
+    return linux_memory_init_chunked(&self->space, LINUX_GUEST_ABI.page_size, GUEST_BASE, worker.window.bytes,
                                      worker.window.shift, &self->process.locks.mm);
 }
 
 // HostProc.end_alone (host/linux/signals.h).
 static int end_alone_signal(KernelProcess *process, int signal) {
     return kernel_inprocess_end_signal(worker.inprocess, process, signal);
-}
-
-// Ends the calling thread's guest process with `signal`, as Linux does when execve fails after the
-// old program is gone or a fault the guest cannot take: the host process with it, unless the
-// process ends alone. Called with the thread's locks held.
-static _Noreturn void die(LinuxGuestThread *thread, int signal) {
-    KernelTask *task = &worker_thread(thread)->task;
-    if (!ends_alone(worker_process(task->process))) linux_signals_die(signal);
-    kernel_process_end_request(task->process, signal);
-    kernel_process_end_apply(task->process);
-    end_thread(thread);
 }
 
 static KernelInprocessChild child_of(WorkerProcess *self) {
@@ -1143,13 +1206,13 @@ static const KernelInprocessOps inprocess_ops = {
 
 // fork without CLONE_VM (fork_process): the child, guest process `pid`, in this host process.
 static int64_t fork_inprocess(KernelTask *task, const KernelCloneArgs *request, int32_t pid) {
-    return kernel_inprocess_fork(worker.inprocess, task, host_of(task), request, pid);
+    return kernel_inprocess_fork(worker.inprocess, task, request, pid);
 }
 
 // execve of a vfork child (exec_program, with `prepared` checked and nothing ended yet): the clone's
 // result, as finish_vfork's.
 static int64_t exec_inprocess(KernelTask *task, LinuxPreparedProgram *prepared) {
-    int64_t started = kernel_inprocess_exec(worker.inprocess, task, host_of(task), &prepared->program.exec, prepared);
+    int64_t started = kernel_inprocess_exec(worker.inprocess, task, &prepared->program.exec, prepared);
     if (started < 0) {
         linux_program_release(prepared);
         return started;
@@ -1168,80 +1231,73 @@ static void end_alone_process(WorkerProcess *self) {
 // (core/fs/procfs.c).
 static void set_process_info(WorkerProcess *self) {
     if (worker.multi && &self->process != worker.inprocess_storage.set.root) return;
-    kernel_program_show(&worker.vfs, &self->current_program.program);
+    kernel_program_show(&worker.mounts.vfs, &self->current_program.program);
 }
 
-// A guest thread that another thread's execve ends (KernelTask.exiting) at a safe point, with the
-// process lock held. It goes without returning to the guest.
-static _Noreturn void end_thread(LinuxGuestThread *thread) {
-    kernel_lock_release(&worker_thread(thread)->task);
-    exit_thread(thread, 0);
-}
+// execve (HostTask.execve: path, argv, envp), in the phases of refactor/35-exec-phases.md.
+// execve is core's (core/task/execve.h); the worker says how a vfork child's program starts
+// elsewhere and how the image is replaced.
 
-// execve (GUEST_EXECVE: path, argv, envp), in the phases of refactor/35-exec-phases.md.
-// Everything that can fail is checked before the other threads end (kernel_exec_end_threads,
-// which may park; the call's run again takes back the program it prepared, kernel_exec_prepared)
-// and the old program is unmapped; after that, the call's registers become the new program's
-// start (LinuxEngine.start) and it returns 0 to the dispatcher like any other call, which goes on
-// into the new program. A vfork child is alone in the process it becomes. When another thread's
-// execve ends this one meanwhile, the dispatcher ends it as the call returns.
-static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
-    LinuxGuestThread *thread = &task_thread(task)->guest;
-    WorkerProcess *self = worker_process(task->process);
-    LinuxPreparedProgram prepared = {0};
-    KernelFiles *files = kernel_files_of(task);
-    int error = 0;
-    if (!kernel_exec_prepared(task, &prepared.program)) {
-        error = kernel_exec_copy(files, &self->space.memory, args[0], args[1], args[2], &prepared.program.exec);
-        if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &prepared.program);
+// KernelExecHost.start_elsewhere: in a new guest process of this host process when it runs
+// several; else a clean worker of the zygote's runs it; or, with a descriptor that cannot travel to
+// one, a host fork of this worker, which this thread then is.
+static int exec_elsewhere(void *context, KernelTask *task, KernelProgram *program, KernelFiles **files,
+                          int64_t *result) {
+    (void)context;
+    if (worker.multi) {
+        LinuxPreparedProgram prepared = {.program = *program};
+        *program = (KernelProgram){0};
+        *result = exec_inprocess(task, &prepared);
+        return 1;
     }
-    if (!error && kernel_vfork_active(task->process) && worker.multi) return exec_inprocess(task, &prepared);
-    if (!error && kernel_vfork_active(task->process)) {
-        // The vfork child becomes a clean worker of the zygote's, which runs the new program; or,
-        // with a descriptor that cannot travel to one, a host fork of this worker that runs it.
-        int64_t started = kernel_exec_record_start(task, &prepared.program, &host_file_handoff, KERNEL_HANDOFF_EVERY);
-        if (started >= 0) {
-            linux_program_release(&prepared);
-            return finish_vfork(task, started);
-        }
-        int32_t child = task->process->pid;
-        KernelItimerState real; // which execve keeps, and the host's fork does not (kernel_signal_on_fork)
-        kernel_timers_export_real(task->process, &real);
-        pid_t pid = fork_child(task, child, 0);
-        if (pid < 0) error = -errno;
-        else if (pid) {
-            linux_program_release(&prepared);
-            return finish_vfork(task, pid);
-        } else {
-            become_child_process(task, child);
-            kernel_timers_import_real(task->process, &real);
-        }
+    int64_t started = kernel_exec_record_start(task, program, &host_file_handoff, KERNEL_HANDOFF_EVERY);
+    if (started >= 0) {
+        *result = finish_vfork(task, started);
+        return 1;
     }
-    if (!error && !kernel_vfork_active(task->process)) error = kernel_exec_end_threads(task, &prepared.program);
-    if (error) {
-        linux_program_release(&prepared);
-        return error;
+    int32_t child = task->process->pid;
+    KernelItimerState real; // which execve keeps, and the host's fork does not (kernel_signal_on_fork)
+    kernel_timers_export_real(task->process, &real);
+    pid_t pid = fork_child(task, child, 0);
+    if (pid) {
+        *result = pid < 0 ? -errno : finish_vfork(task, pid);
+        return 1;
     }
-
-    kernel_process_exec(task, &prepared.program.exec);
-    worker.engine->exec(self->engine);
-    linux_memory_reset(&self->space);
-    guest_fd_close_on_exec(&self->files);
-    kernel_signal_on_exec(task);
-    thread->guest_fs = 0;
-    thread->clear_child_tid = 0;
-    linux_program_release(&self->current_program);
-    self->current_program = prepared;
-    LinuxProgram program;
-    if (linux_program_install(&self->space, &worker.instance.instance, &self->current_program, &worker.cpu_aux,
-                              &program))
-        die(thread, SIGSEGV);
-    set_process_info(self);
-    worker.engine->start(thread, &program, task->regs);
+    become_child_process(task, child);
+    kernel_timers_import_real(task->process, &real);
+    *files = task->process->files;
     return 0;
 }
 
-// Ports the host may reach the guest's sockets at (-p), as docker -p takes them:
+// KernelExecHost.replace: the engine forgets the old program's code, the address space its
+// mappings, and the new program is installed in it.
+static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
+    (void)context;
+    LinuxGuestThread *thread = &task_thread(task)->guest;
+    WorkerProcess *self = worker_process(task->process);
+    worker.engine->exec(self->engine);
+    linux_memory_reset(&self->space);
+    thread->guest_fs = 0;
+    thread->clear_child_tid = 0;
+    linux_program_release(&self->current_program);
+    self->current_program = (LinuxPreparedProgram){.program = *program};
+    *program = (KernelProgram){0};
+    LinuxProgram start;
+    int error = linux_program_install(&self->space, &worker.instance.instance, &self->current_program, &worker.cpu_aux,
+                                      &start);
+    if (error) return error;
+    set_process_info(self);
+    worker.engine->start(thread, &start, task->regs);
+    return 0;
+}
+
+static const KernelExecHost exec_host = {.start_elsewhere = exec_elsewhere, .replace = exec_replace};
+
+static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
+    return kernel_execve(task, task->process->files, task->process->memory, args, &exec_host, NULL);
+}
+
+// Ports the host may reach the guest's sockets at (-p):
 // "[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]".
 static void publish_ports(const RunStrings *ports) {
     for (size_t i = 0; i < ports->count; ++i) {
@@ -1270,123 +1326,91 @@ static int64_t test_handle(KernelTask *task, const uint64_t args[6]) {
     return error ? error : guest_fd_add(table, file, GUEST_FD_CLOEXEC);
 }
 
-static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t args[6]) {
-    LinuxGuestThread *thread = &task_thread(task)->guest;
-    WorkerProcess *self = worker_process(task->process);
-    GuestMemory *memory = &self->space.memory;
-    switch (op) {
-    case GUEST_MMAP: return map(self, files_of(task), args);
-    case GUEST_MUNMAP: return linux_memory_unmap(&self->space, args[0], args[1]);
-    case GUEST_MPROTECT: return linux_memory_protect(&self->space, args[0], args[1], args[2]);
-    case GUEST_MREMAP: return linux_memory_remap(&self->space, args);
-    case GUEST_MADVISE: return linux_memory_advise(&self->space, args[0], args[1], args[2]);
-    case GUEST_MINCORE: return linux_memory_mincore(&self->space, args[0], args[1], args[2]);
-    case GUEST_MSYNC: return linux_memory_sync(&self->space, args[0], args[1], args[2]);
-    case GUEST_BRK: return (int64_t)linux_memory_brk(&self->space, args[0]);
-    case GUEST_ARCH_PRCTL: return worker.engine->arch_prctl(thread, args[0], args[1]);
-    case GUEST_THREAD_BASES:
-        worker.engine->thread_bases(thread, (int)args[0], (uint64_t *)(uintptr_t)args[1]);
-        return 0;
-    case GUEST_SET_TID_ADDRESS: // core/ answers with the guest tid
-        thread->clear_child_tid = args[0];
-        return 0;
-    case GUEST_CLONE_THREAD: return clone_thread(thread, args);
-    case GUEST_FORK: return fork_process(task, args);
-    case GUEST_EXECVE: return exec_program(task, args);
-    case GUEST_PIPE:
-        return kernel_files_pipe(task->process->instance, files_of(task), memory, args[0], args[1]);
-    case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(files_of(task), (int)(uint32_t)args[0], (unsigned)args[1]);
-    case GUEST_TIMERFD_SET: return kernel_timerfd_settime_guest(files_of(task), memory, args);
-    case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(files_of(task), memory, args);
-    case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
-        return linux_clock_operation(memory, op, args, sample_clock);
-    case GUEST_FUTEX: return futex(task, args);
-    case GUEST_GETRANDOM: return blocking_pointers(task, SYS_getrandom, args, 1u << 0);
-    case GUEST_YIELD: return host_result(sched_yield());
-    case GUEST_TEST_HANDLE: return test_handle(task, args);
-    default:
-        if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(sockets_of(task), op, args);
-        return -LINUX_ENOSYS;
-    }
+// ---- The worker's part of its processes' Host (core/host.h) --------------------------------------
+
+static LinuxAddressSpace *space_of(KernelTask *task) { return &worker_process(task->process)->space; }
+
+static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
+    return map(worker_process(task->process), files_of(task), args);
+}
+static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
+    return linux_memory_unmap(space_of(task), address, size);
+}
+static int64_t mem_protect(KernelTask *task, uint64_t address, uint64_t size, uint64_t prot) {
+    return linux_memory_protect(space_of(task), address, size, prot);
+}
+static int64_t mem_remap(KernelTask *task, const uint64_t args[6]) { return linux_memory_remap(space_of(task), args); }
+static int64_t mem_advise(KernelTask *task, uint64_t address, uint64_t size, uint64_t advice) {
+    return linux_memory_advise(space_of(task), address, size, advice);
+}
+static int64_t mem_mincore(KernelTask *task, uint64_t address, uint64_t size, uint64_t vector) {
+    return linux_memory_mincore(space_of(task), address, size, vector);
+}
+static int64_t mem_sync(KernelTask *task, uint64_t address, uint64_t size, uint64_t flags) {
+    return linux_memory_sync(space_of(task), address, size, flags);
+}
+static uint64_t mem_brk(KernelTask *task, uint64_t address) { return linux_memory_brk(space_of(task), address); }
+
+static int64_t task_clone_thread(KernelTask *task, const uint64_t args[6]) {
+    return clone_thread(&task_thread(task)->guest, args);
+}
+static int64_t task_set_tid_address(KernelTask *task, uint64_t address) {
+    task_thread(task)->guest.clear_child_tid = address; // core/ answers with the guest tid
+    return 0;
+}
+static int64_t task_arch_prctl(KernelTask *task, uint64_t code, uint64_t address) {
+    return worker.engine->arch_prctl(&task_thread(task)->guest, code, address);
+}
+static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
+    worker.engine->thread_bases(&task_thread(task)->guest, set, bases);
 }
 
+static const HostMem host_mem = {
+    .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
+    .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .map_file = map_file,
+};
+static const HostTask host_task = {
+    .clone_thread = task_clone_thread, .fork = fork_process, .execve = exec_program, .futex = futex,
+    .set_tid_address = task_set_tid_address, .arch_prctl = task_arch_prctl, .thread_bases = task_thread_bases,
+    .usage = usage, .test_handle = test_handle, .clone_fs_vfork = 1,
+};
+
+
+#if !defined(__aarch64__)
 // Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then calls
 // exit(0) without touching it. The thread ends here instead of going back to the guest: an
 // engine that runs anything on the guest's stack on the way (a safe point that a kick or a signal
-// stops it at) would fault on the unmapped stack. As worker/win32_x86_64.c does.
+// stops it at) would fault on the unmapped stack. As host/win32/shadow_x86_64.c does.
 static int unmap_exits_thread(const GuestMemory *memory, const GuestSyscall *call) {
     static const unsigned char tail[] = {0x48, 0x31, 0xff, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05};
     size_t mask = memory->page_size - 1;
     size_t size = (call->args[1] + mask) & ~mask;
     uint64_t rip = call->regs->rip;
     return call->regs->rsp - call->args[0] < size &&
-           guest_memory_prefix(memory, (GuestAddress){rip}, sizeof(tail), GUEST_READ | GUEST_EXEC) == sizeof(tail) &&
+           guest_memory_piece_prefix(memory, (GuestAddress){rip}, sizeof(tail), GUEST_READ | GUEST_EXEC) == sizeof(tail) &&
            !memcmp(guest_memory_data(memory, rip), tail, sizeof(tail));
 }
+#endif
 
 // core takes the locks of the call's class and returns with them held; it also ends a thread
 // that another thread's execve ends (GUEST_EXIT_THREAD).
 static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     KernelTask *task = &worker_thread(thread)->task;
     guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
-    GuestSyscallResult result = linux_x86_64_syscall(task, host_of(task), call);
+    GuestSyscallResult result = LINUX_GUEST_SYSCALL(task, call);
+#if !defined(__aarch64__)
     if (call->number == 11 && result.value == 0 && !result.seccomp_blocked && !result.exited &&
         unmap_exits_thread(task->process->memory, call))
         result.exited = GUEST_EXIT_THREAD;
-    if (result.exited && kernel_vfork_active(task->process)) {
-        int64_t pid = 0;
-        if (worker.multi) { // it ends in the table alone (core/task/vfork.h)
-            kernel_vfork_exit(task, ((int32_t)result.value & 0xff) << 8);
-        } else { // a vfork child that exits becomes a process only to end with its status
-            pid = fork_child(task, task->process->pid, 0);
-            if (!pid) _exit((int)result.value);
-            if (pid < 0) pid = -errno;
-        }
-        result = (GuestSyscallResult){.value = finish_vfork(task, pid)};
-    }
-    if (!result.exited && kernel_syscall_exit(task, call->number, result.value)) {
-        // A tracer's stop, a snapshot being taken (take_snapshot), a job-control stop.
-        kernel_signal_park(task, call->regs);
-        if (kernel_vfork_killed(task->process)) end_killed_vfork(task, call->regs);
-        // A signal's default action ended this guest process alone (kernel_process_end_apply).
-        if (task->exiting) result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
-    }
-    kernel_lock_release(task);
-    if (result.exited == GUEST_EXIT_PROCESS && ends_alone(worker_process(task->process))) {
-        // exit_group of a guest process that ends alone: its other threads end as they reach the
-        // kernel, and this one now.
-        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-        kernel_process_end_request(task->process, ((int32_t)result.value & 0xff) << 8);
-        kernel_process_end_apply(task->process);
-        kernel_lock_release(task);
-        exit_thread(thread, (int)result.value);
-    }
-    if (result.exited == GUEST_EXIT_PROCESS) exit_process(worker_process(task->process), (int)result.value);
-    if (result.exited == GUEST_EXIT_THREAD) exit_thread(thread, (int)result.value);
+#endif
+    kernel_thread_syscall_end(&thread_host, task, call, result);
 }
 
 // A safe point of the guest thread (LinuxEngineConfig.safe_point): its pending signals delivered,
 // or the fault of its instruction; or its end, when another thread's execve ends it.
-static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const LinuxGuestFault *fault) {
-    KernelTask *task = &worker_thread(thread)->task;
-    // A fault the guest cannot handle: the engine has no guest registers to give its handler. It
-    // ends the process, or a vfork child alone.
-    int fatal = fault && !fault->precise;
-    if (fatal && !kernel_vfork_active(task->process) && !ends_alone(worker_process(task->process)))
-        linux_signals_die(fault->signal);
-    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-    if (task->exiting) end_thread(thread);
-    if (fatal && !kernel_vfork_active(task->process)) die(thread, fault->signal);
+static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const KernelGuestFault *fault) {
     atomic_store(&thread->interrupted, 0); // kicks that come from here on stop it again
-    task->regs = regs;
-    if (fatal) kernel_vfork_kill(task->process, fault->signal);
-    else if (fault) kernel_signal_fault(task, fault->signal, fault->code, fault->address);
-    else kernel_signal_deliver(task);
-    kernel_signal_park(task, regs); // a tracer's stop, a snapshot being taken (take_snapshot)
-    if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);
-    task->regs = NULL;
-    if (task->exiting) end_thread(thread); // a signal's default action ended its process alone
-    kernel_lock_release(task);
+    kernel_thread_safe_point(&thread_host, &worker_thread(thread)->task, regs, fault);
 }
 
 // The host thread's part in running a guest thread, on a dispatch stack inside its own stack, so
@@ -1411,6 +1435,8 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
                                       dispatch + sizeof(dispatch));
     if (!error && thread->restored) {
         error = worker.engine->restore(&thread->guest, thread->restored, thread->restored_size);
+        uint64_t bases[2] = {thread->guest.guest_fs, thread->restored_gs};
+        if (!error) worker.engine->thread_bases(&thread->guest, 1, bases);
         free(thread->restored);
         thread->restored = NULL;
     }
@@ -1429,6 +1455,9 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
     // thread waits likewise until its creator has listed it (start_child).
     kernel_lock_acquire(&thread->task, KSYS_LOCK_SIGNAL);
     kernel_lock_release(&thread->task);
+    // A new program looks at what it is to take before its first instruction, as Linux's return to
+    // user mode does: its tracer's stop (kernel_ptrace_program_started), signals sent meanwhile.
+    if (program && kernel_signal_deliverable(&thread->task)) atomic_store(&thread->guest.interrupted, 1);
     if (program) worker.engine->start(&thread->guest, program, NULL);
     worker.engine->resume(&thread->guest);
     abort(); // resume does not return
@@ -1475,6 +1504,14 @@ static void install_standard_streams(WorkerProcess *self) {
     }
 }
 
+// A serial port the instance gives the guest (KernelSerialDevices.open).
+static int open_serial(const void *context, unsigned port, uint64_t kflags, GuestFdResource *out) {
+    if ((kflags & KOPEN_ACCMODE) == KOPEN_ACCMODE) return -LINUX_EINVAL;
+    int fd, error = host_serial_open(context, port, (unsigned)kflags, &fd);
+    if (error) return -(int)linux_errno_from_posix(error);
+    return host_serial_file(fd, port, &kernel_block_hooks, out);
+}
+
 // /dev/tty (KernelDevFs.open_terminal): the guest's controlling terminal `terminal`, a device
 // number as file_terminal (host/posix/host_file.c) gives it. A pseudo-terminal replica opens by
 // its name; any other terminal only when it is the host's own controlling terminal.
@@ -1483,6 +1520,14 @@ static int open_terminal(uint32_t terminal, uint64_t kflags, KernelOpened *out) 
     unsigned major_number = (terminal >> 8) & 0xfff, minor_number = (terminal & 0xff) | ((terminal >> 12) & 0xfff00);
     int flags = host_open_flags(kflags);
     if (flags < 0) return -LINUX_EINVAL;
+    for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port) {
+        KernelStat status;
+        if (!kernel_serial_has(worker.serial.ports, port)) continue;
+        kernel_serial_stat(port, &status);
+        if (status.rdev != terminal) continue;
+        *out = (KernelOpened){0};
+        return open_serial(&worker.serial, port, kflags, &out->resource);
+    }
     int fd;
     if (major_number >= PTS_MAJOR && major_number < PTS_MAJOR + PTS_MAJORS) {
         char path[32];
@@ -1503,14 +1548,26 @@ static int open_terminal(uint32_t terminal, uint64_t kflags, KernelOpened *out) 
     return host_file_open(fd, NULL, &kernel_block_hooks, &out->resource);
 }
 
-static int random_bytes(void *buffer, size_t length) {
-    for (size_t done = 0; done < length;) {
-        ssize_t count = getrandom((unsigned char *)buffer + done, length - done, 0);
-        if (count < 0 && errno != EINTR) return -LINUX_EIO;
-        if (count > 0) done += (size_t)count;
+// --serial HOST GUEST: HOST may be a link to the device (/dev/serial/by-id/...); the port is the
+// device it names now, by its number (host/posix/serial.h).
+static void give_serial_ports(const RunSpec *spec) {
+    worker.serial.by_number = 1;
+    for (size_t i = 0; i < spec->serial_count; ++i) {
+        const RunSerial *serial = &spec->serials[i];
+        char device[PATH_MAX];
+        int error = realpath(serial->host, device) ? host_serial_authorize(&worker.serial, device, serial->guest, 0) : errno;
+        if (error) {
+            char what[2 * PATH_MAX];
+            snprintf(what, sizeof(what), "--serial %s %s", serial->host, serial->guest);
+            fail_setting(what, error == EINVAL ? "the guest's port is /dev/ttyUSBn or /dev/ttyACMn"
+                               : error == ENOTTY ? "is no character device"
+                               : error == EEXIST ? "the guest's port, or the host's device, is given already" : strerror(error));
+        }
     }
-    return 0;
+    host_file_set_serials(&worker.serial);
+    worker.mounts.vfs.dev.serial = (KernelSerialDevices){.ports = worker.serial.ports, .open = open_serial, .context = &worker.serial};
 }
+
 
 // The process /proc/self is: the calling thread's (a vfork child's on its thread), else this host
 // process's own.
@@ -1554,13 +1611,55 @@ static KernelFsLayer open_directory(const RunMount *mount, const char *option, D
     return layer;
 }
 
+// Maps the rootfs pack --root names, read-only, for as long as the worker runs, as the root's
+// layer (core/fs/imagefs.h): its descriptor is what the loader maps the pack's programs from
+// (KernelImageFs.host_file).
+static KernelFsLayer open_pack(const char *path) {
+    if (!strncmp(path, "http://", 7) || !strncmp(path, "https://", 8)) {
+        char err[256] = {0};
+        if (snapshot_http_imagefs_open(&worker.http_image, path, err, sizeof(err)))
+            fail_setting("--root", err[0] ? err : "cannot open remote rootfs pack");
+        return (KernelFsLayer){kernel_indexfs_ops_of(&worker.http_image.image.index),
+                               &worker.http_image.image.index,
+                               kernel_imagefs_root(&worker.http_image.image)};
+    }
+    struct stat status;
+    worker.pack = open(path, O_RDONLY | O_CLOEXEC);
+    if (worker.pack < 0 || fstat(worker.pack, &status) || !S_ISREG(status.st_mode) || !status.st_size)
+        fail_setting("--root", "cannot open the rootfs pack");
+    worker.pack_size = (size_t)status.st_size;
+    worker.pack_bytes = mmap(NULL, worker.pack_size, PROT_READ, MAP_PRIVATE, worker.pack, 0);
+    if (worker.pack_bytes == MAP_FAILED) fail_setting("--root", "cannot map the rootfs pack");
+    if (kernel_imagefs_init(&worker.image, worker.pack_bytes, worker.pack_size)) fail_setting("--root", "not a rootfs pack");
+    worker.image.host_file = worker.pack;
+    return (KernelFsLayer){kernel_indexfs_ops_of(&worker.image.index), &worker.image.index, kernel_imagefs_root(&worker.image)};
+}
+
+// The guest's mount table (core/fs/mount_plan.h): its root (a host directory, a rootfs pack, or
+// nothing), --upper over it, the -v directories, and the host's /dev below the kernel's.
 static void mount_file_systems(WorkerProcess *self) {
     const RunSpec *spec = worker.spec;
     KernelFiles *files = &self->kernel_files;
-    if (kernel_files_init(files, &self->files, GUEST_X86_64, &kernel_block_hooks))
+    if (kernel_files_init(files, &self->files, LINUX_GUEST_MACHINE, &kernel_block_hooks))
         fail("cannot allocate the filesystem context");
-    unsigned flags;
-    KernelFsLayer lower = open_directory(&spec->root, "--root", &worker.root, &worker.root_host, &worker.root_index, &flags);
+    KernelMountPlan plan = {0};
+    switch (spec->root_kind) {
+    case RUN_ROOT_DIRECTORY:
+        plan.root = open_directory(&spec->root, "--root", &worker.root, &worker.root_host, &worker.root_index,
+                                   &plan.root_flags);
+        plan.root_is_host = 1;
+        break;
+    case RUN_ROOT_PACK:
+        // The pack is never written: its changes go to --upper, or to a tmpfs of the instance's but
+        // with :ro, where the pack alone is the root.
+        plan.root = open_pack(spec->root.host);
+        plan.root_flags = KERNEL_MOUNT_READ_ONLY;
+        if (!spec->root.read_only) plan.upper = KERNEL_MOUNT_UPPER_TMPFS;
+        break;
+    default: // the empty root (run_spec_check let only that through): a tmpfs of the instance's
+        plan.upper = KERNEL_MOUNT_UPPER_TMPFS;
+        break;
+    }
     if (spec->upper) {
         if (dir_fs_init(&worker.upper, spec->upper, &kernel_block_hooks))
             fail_setting("--upper", "cannot open the host directory");
@@ -1568,44 +1667,37 @@ static void mount_file_systems(WorkerProcess *self) {
         worker.upper.cache = KERNEL_FS_CACHE_TRUST;
         kernel_hostfs_init(&worker.upper_host, &dir_fs_hostfs, &worker.upper, dir_fs_root(&worker.upper),
                            &worker.instance.instance, &kernel_block_hooks);
-        KernelFsLayer changes = {kernel_hostfs_ops(&worker.upper_host), &worker.upper_host, dir_fs_root(&worker.upper)};
-        if (kernel_overlayfs_init(&worker.overlay, changes, &lower, 1) ||
-            !kernel_files_mount(files, "/", &kernel_overlayfs_ops, &worker.overlay,
-                                kernel_overlayfs_root(&worker.overlay), 0))
-            fail_setting("--upper", "cannot mount the root overlay");
-    } else if (!kernel_files_mount(files, "/", lower.ops, lower.fs, lower.root, flags)) {
-        fail_setting("--root", "cannot mount the root directory");
+        plan.upper = KERNEL_MOUNT_UPPER_DIR;
+        plan.upper_dir = (KernelFsLayer){kernel_hostfs_ops(&worker.upper_host), &worker.upper_host,
+                                         dir_fs_root(&worker.upper)};
     }
     worker.volumes = spec->mount_count ? calloc(spec->mount_count, sizeof(*worker.volumes)) : NULL;
-    if (spec->mount_count && !worker.volumes) fail("cannot allocate the mounts");
+    KernelMountPlanDir *dirs = spec->mount_count ? calloc(spec->mount_count, sizeof(*dirs)) : NULL;
+    if (spec->mount_count && (!worker.volumes || !dirs)) fail("cannot allocate the mounts");
     for (size_t i = 0; i < spec->mount_count; ++i) {
         const RunMount *mount = &spec->mounts[i];
         struct WorkerVolume *volume = &worker.volumes[i];
-        KernelFsLayer layer = open_directory(mount, "-v", &volume->directory, &volume->host, &volume->index, &flags);
-        if (!kernel_files_mount(files, mount->guest, layer.ops, layer.fs, layer.root, flags))
-            fail_setting("-v", "cannot mount the host directory at its guest path");
+        dirs[i].path = mount->guest;
+        dirs[i].layer = open_directory(mount, "-v", &volume->directory, &volume->host, &volume->index, &dirs[i].flags);
     }
-    kernel_builtin_init(&worker.vfs, GUEST_X86_64,
-                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_PTS | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
-                            KERNEL_BUILTIN_IDENTITY,
-                        &self->space.memory, &self->files, random_bytes, process_id, parent_process_id);
-    worker.vfs.proc.instance = &worker.instance.instance;
-    worker.vfs.dev.open_terminal = open_terminal;
-    if (kernel_builtin_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
-    // /dev/shm is the instance's: every process of it sees the same files.
-    if (kernel_builtin_join(&worker.vfs, &worker.instance.instance)) fail("cannot mount /dev/shm");
+    plan.dirs = dirs;
+    plan.dir_count = spec->mount_count;
+    // Below the kernel's /dev, the host's.
     if (dir_fs_init(&worker.devices, "/dev", &kernel_block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){
         .prefix = "/dev", .ops = &dir_fs_ops, .fs = &worker.devices, .root = dir_fs_root(&worker.devices)};
-    for (unsigned i = 0; i < files->fs->mount_count; ++i) {
-        KernelMount *mount = &files->fs->mounts[i];
-        if (!strcmp(mount->prefix, "/")) mount->fallback = &worker.vfs.etc;
-        else if (!strcmp(mount->prefix, worker.host_devices.prefix)) mount->fallback = &worker.host_devices;
-    }
+    plan.devices = &worker.host_devices;
+    const KernelMountProcess process = {LINUX_GUEST_MACHINE, &self->space.memory, &self->files, process_id, parent_process_id};
+    const char *failed = kernel_mount_table_build(&worker.mounts, &plan, files, &process, &worker.instance.instance);
+    free(dirs);
+    if (failed) fail(failed);
+    worker.mounts.vfs.dev.open_terminal = open_terminal;
+    give_serial_ports(spec);
     // core/ applies the guest's umask to what the guest creates.
     umask(0);
     char directory[KERNEL_PATH_MAX];
-    if (!worker.root.confined && getcwd(directory, sizeof(directory))) kernel_files_chdir(files, directory);
+    if (spec->root_kind == RUN_ROOT_DIRECTORY && !worker.root.confined && getcwd(directory, sizeof(directory)))
+        kernel_files_chdir(files, directory);
 }
 
 // The text of a DNS rules file (--dns rules:FILE); fails the worker when it cannot be read.
@@ -1643,7 +1735,8 @@ static void configure_egress(void) {
     free(rules);
     if (!message) {
         line = 0;
-        message = kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map);
+        message = kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map,
+                                       worker.instance.instance.dns_cache);
     }
     if (message) {
         if (line) fprintf(stderr, "vmia: --dns%s%s, line %u: %s\n", path ? " " : "", path ? path : "", line, message);
@@ -1680,16 +1773,31 @@ static void show_cpu(KernelProcess *process);
 // it lacks, and emulates what of it the host lacks where it can (arch/x86_64/insn_isa.h). A
 // restored process is shown the CPU its snapshot recorded instead (restore_snapshot).
 static void configure_engine(KernelProcess *process, LinuxEngineConfig *config, int restore) {
+#if defined(__aarch64__)
+    if (worker.spec->insn_policy) fail("--insn-policy sets the x86-64 engine's policy");
+    int baseline = (!restore && worker.spec->cpu) ? guest_cpu_baseline_parse(GUEST_AARCH64, worker.spec->cpu)
+                                                  : (int)guest_cpu_default_baseline(GUEST_AARCH64);
+    if (baseline < 0) fail("unknown CPU baseline");
+    const char *message = guest_isa_choose(&aarch64_isa_translator, (GuestCpuBaseline)baseline, &config->cpu,
+                                           &config->isa, NULL);
+    if (message) fail(message);
+    worker.cpu = config->cpu;
+#else
     const char *message = x86_shadow_configure(worker.spec->insn_policy,
                                                restore ? NULL : worker.spec->cpu,
                                                &config->insn_policy, &worker.cpu);
     if (message) fail(message);
+#endif
     show_cpu(process);
 }
 
 // The engine: the shadow engine, or with --debug interp the IR's interpreter (refactor/37-ir.md).
 static const LinuxEngine *chosen_engine(void) {
+#if defined(__aarch64__)
+    return &linux_shadow_engine;
+#else
     return debug_option("interp") ? &linux_interp_engine : &linux_shadow_engine;
+#endif
 }
 
 // Starts the engine, and its engine of the process's memory, before the guest does.
@@ -1706,7 +1814,7 @@ static void show_cpu(KernelProcess *process) {
     if (kernel_signal_set_cpu(process, &worker.cpu)) fail("the guest's CPU has no signal frame layout");
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
-    worker.vfs.proc.cpu_features = worker.cpu_features;
+    worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
 }
 
 // ---- Snapshots (core/snapshot/snapshot.h, refactor/11-snapshot.md) ----------------------------------------
@@ -1730,14 +1838,271 @@ static int untouched_pages(void *host, uint64_t start, uint64_t size, unsigned c
     return linux_memory_untouched(&self->space, start, size, map);
 }
 
-static void thread_state(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid) {
+static void thread_state(void *host, KernelTask *task, KernelSnapshotThread *out) {
     (void)host;
     LinuxGuestThread *thread = &task_thread(task)->guest;
-    *tls = thread->guest_fs;
-    *clear_child_tid = thread->clear_child_tid;
+    uint64_t bases[2];
+    worker.engine->thread_bases(thread, 0, bases); // the thread is stopped: its state holds still
+    out->tls = bases[0];
+    out->gs_base = bases[1];
+    out->clear_child_tid = thread->clear_child_tid;
 }
 
-// ControlHost.take: stops the process and writes its snapshot through `emit`.
+static uint64_t linux_description_key(const GuestFdResource *file) {
+    return posix_snapshot_description_key(file);
+}
+
+static void linux_coord_wait_step(Instance *inst, KernelWakeWatch *watch, KernelThreadBlocker *blocker,
+                                  int64_t deadline_ns) {
+    int64_t now = kernel_clock_monotonic_ns();
+    int64_t cap = now + INT64_C(10000000);
+    int64_t until = (deadline_ns < 0 || deadline_ns > cap) ? cap : deadline_ns;
+    KernelWaiter waiter = {.blocker = blocker};
+    kernel_blocker_reset(blocker);
+    kernel_wake_arm(inst->wake, &inst->snapshot_coord->wake);
+    kernel_wq_add(&watch->queue, &waiter);
+    (void)kernel_blocker_wait_until(blocker, until);
+    kernel_wq_remove(&watch->queue, &waiter);
+}
+
+static void linux_coord_ring(Instance *inst) {
+    kernel_wake_notify(inst->wake, &inst->snapshot_coord->wake, GUEST_EVENT_IN);
+}
+
+static int linux_collect_live_pids(Instance *inst, int32_t leader_pid, uint32_t pids[SNAPSHOT_SESSION_LIMIT],
+                                   unsigned *count_out) {
+    KernelProcessTable *table = inst->processes;
+    int32_t listed[SNAPSHOT_SESSION_LIMIT + 1];
+    int n = kernel_ptable_list(table, 0, 0, listed, SNAPSHOT_SESSION_LIMIT + 1);
+    unsigned count = 0;
+    pids[count++] = (uint32_t)leader_pid;
+    for (int i = 0; i < n; ++i) {
+        if (listed[i] == leader_pid) continue;
+        KernelPidRecord rec;
+        if (kernel_ptable_get(table, listed[i], &rec) || rec.state == KERNEL_PID_ZOMBIE) continue;
+        if (count >= SNAPSHOT_SESSION_LIMIT) {
+            *count_out = count;
+            return -LINUX_ENOSPC;
+        }
+        pids[count++] = (uint32_t)listed[i];
+    }
+    *count_out = count;
+    return 0;
+}
+
+static int linux_read_fd_into_buf(int fd, uint64_t size, SnapshotBuffer *out_buf) {
+    if (size > SIZE_MAX) return -LINUX_EFBIG;
+    unsigned char *data = malloc(size ? (size_t)size : 1);
+    if (!data) return -LINUX_ENOMEM;
+    size_t done = 0;
+    while (done < (size_t)size) {
+        ssize_t n = pread(fd, data + done, (size_t)size - done, (off_t)done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            free(data);
+            return -LINUX_EIO;
+        }
+        done += (size_t)n;
+    }
+    out_buf->data = data;
+    out_buf->size = (size_t)size;
+    out_buf->capacity = size ? (size_t)size : 1;
+    return 0;
+}
+
+typedef struct {
+    WorkerProcess *leader;
+    KernelTask *control_task;
+    Instance *inst;
+    KernelSnapshotCoord *coord;
+    WorkerProcess *inproc[SNAPSHOT_SESSION_LIMIT];
+    KernelTask inproc_ctrl[SNAPSHOT_SESSION_LIMIT];
+    unsigned inproc_count;
+    int same_cpu;
+} LinuxSessionSaveCtx;
+
+static int linux_capture_member_cb(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
+                                   SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
+    (void)pid;
+    LinuxSessionSaveCtx *ctx = host;
+    if (index == 0 || ctx->inproc_count > 1) {
+        WorkerProcess *self = ctx->inproc_count > 1 ? ctx->inproc[index] : ctx->leader;
+        KernelTask *ctrl = ctx->inproc_count > 1 ? &ctx->inproc_ctrl[index] : ctx->control_task;
+        MmSpace space = linux_memory_view(&self->space);
+        KernelSnapshotSave save = {
+            .process = &self->process, .files = &self->kernel_files, .memory = &space,
+            .brk_start = self->space.brk_start, .brk = self->space.brk, .cpu = &worker.cpu,
+            .isa = &guest_isa, .same_cpu_only = ctx->same_cpu,
+            .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self,
+            .thread_state = thread_state, .session_member = role,
+            .description_key = role == SNAPSHOT_STANDALONE ? NULL : linux_description_key,
+            .compress_blocks = 1};
+        SnapshotWriter writer;
+        snapshot_writer_init(&writer, snapshot_collect, out_buf);
+        int err = kernel_snapshot_capture(ctrl, &save, &writer);
+        snapshot_writer_release(&writer);
+        if (err) {
+            snprintf(err_msg, err_cap, "%s", save.message[0] ? save.message : "member capture failed");
+            free(out_buf->data);
+            *out_buf = (SnapshotBuffer){0};
+        }
+        return err;
+    }
+    KernelSnapshotCoordMember *m = &ctx->coord->members[index];
+    int64_t fd64 = -1;
+    int err = ctx->inst->fetch_handle(ctx->inst, m->image_handle_id, 1, &fd64);
+    m->image_handle_id = -1;
+    if (err || fd64 < 0) {
+        snprintf(err_msg, err_cap, "cannot fetch snapshot of pid %d", (int)m->pid);
+        return err ? err : -LINUX_EIO;
+    }
+    err = linux_read_fd_into_buf((int)fd64, m->image_size, out_buf);
+    close((int)fd64);
+    if (err) snprintf(err_msg, err_cap, "cannot read snapshot of pid %d", (int)m->pid);
+    return err;
+}
+
+static void linux_abort_peers(Instance *inst, KernelSnapshotCoord *coord, unsigned count) {
+    KernelWakeWatch watch = {0};
+    KernelThreadBlocker blocker;
+    kernel_blocker_init(&blocker);
+    kernel_wake_watch(inst->wake, &watch, &coord->wake);
+    atomic_store_explicit(&coord->state, SNAPSHOT_COORD_ABORT, memory_order_release);
+    linux_coord_ring(inst);
+    int64_t deadline = kernel_clock_monotonic_ns() + INT64_C(2000000000);
+    while (kernel_clock_monotonic_ns() < deadline) {
+        int all_done = 1;
+        for (unsigned i = 1; i < count; ++i) {
+            uint32_t st = atomic_load_explicit(&coord->members[i].status, memory_order_acquire);
+            if (st != SNAPSHOT_MEMBER_DONE && st != SNAPSHOT_MEMBER_IDLE) all_done = 0;
+        }
+        if (all_done) break;
+        linux_coord_wait_step(inst, &watch, &blocker, deadline);
+    }
+    for (unsigned i = 1; i < count; ++i) {
+        if (coord->members[i].image_handle_id >= 0 && inst->release_handle)
+            (void)inst->release_handle(inst, coord->members[i].image_handle_id);
+        coord->members[i].image_handle_id = -1;
+    }
+    atomic_store_explicit(&coord->state, SNAPSHOT_COORD_IDLE, memory_order_release);
+    kernel_wake_unwatch(inst->wake, &watch);
+    kernel_blocker_destroy(&blocker);
+}
+
+static void linux_peer_participate(WorkerProcess *self, Instance *inst, KernelSnapshotCoord *coord,
+                                   KernelWakeWatch *watch, KernelThreadBlocker *blocker, unsigned slot) {
+    KernelSnapshotCoordMember *me = &coord->members[slot];
+    KernelTask control = {.process = &self->process};
+    kernel_current = &control;
+    kernel_snapshot_freeze(&control);
+    kernel_signal_receive_children(processes(), &self->process, NULL);
+    atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_FROZEN, memory_order_release);
+    linux_coord_ring(inst);
+
+    uint32_t st = atomic_load_explicit(&coord->state, memory_order_acquire);
+    while (st == SNAPSHOT_COORD_FREEZING) {
+        linux_coord_wait_step(inst, watch, blocker, -1);
+        st = atomic_load_explicit(&coord->state, memory_order_acquire);
+    }
+    if (st != SNAPSHOT_COORD_CAPTURING) {
+        kernel_snapshot_resume(&control);
+        kernel_current = NULL;
+        atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_DONE, memory_order_release);
+        linux_coord_ring(inst);
+        return;
+    }
+
+    MmSpace space = linux_memory_view(&self->space);
+    KernelSnapshotSave save = {
+        .process = &self->process, .files = &self->kernel_files, .memory = &space,
+        .brk_start = self->space.brk_start, .brk = self->space.brk, .cpu = &worker.cpu,
+        .isa = &guest_isa, .same_cpu_only = (int)coord->same_cpu,
+        .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self,
+        .thread_state = thread_state, .session_member = SNAPSHOT_SESSION_PEER,
+        .description_key = linux_description_key, .compress_blocks = 1};
+    SnapshotBuffer buf = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, snapshot_collect, &buf);
+    int err = kernel_snapshot_capture(&control, &save, &writer);
+    snapshot_writer_release(&writer);
+
+    FILE *tmp = err ? NULL : tmpfile();
+    if (!err && !tmp) err = -LINUX_ENOMEM;
+    if (!err && buf.size && fwrite(buf.data, 1, buf.size, tmp) != buf.size) err = -LINUX_EIO;
+    if (!err && fflush(tmp)) err = -LINUX_EIO;
+    int64_t hold_id = -1;
+    if (!err && (!inst->hold_handle || (err = inst->hold_handle(inst, fileno(tmp), &hold_id)) != 0)) {
+        if (!err) err = -LINUX_ENOTSUP;
+    }
+    if (tmp) fclose(tmp);
+    uint64_t img_size = buf.size;
+    free(buf.data);
+
+    if (err) {
+        me->error = err;
+        snprintf(me->message, sizeof(me->message), "%s", save.message[0] ? save.message : "peer capture failed");
+        atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_FAILED, memory_order_release);
+        linux_coord_ring(inst);
+    } else {
+        me->image_handle_id = hold_id;
+        me->image_size = img_size;
+        atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_CAPTURED, memory_order_release);
+        linux_coord_ring(inst);
+    }
+
+    st = atomic_load_explicit(&coord->state, memory_order_acquire);
+    while (st == SNAPSHOT_COORD_CAPTURING) {
+        linux_coord_wait_step(inst, watch, blocker, -1);
+        st = atomic_load_explicit(&coord->state, memory_order_acquire);
+    }
+    if (st == SNAPSHOT_COORD_COMMIT) _exit(0);
+
+    kernel_snapshot_resume(&control);
+    kernel_current = NULL;
+    atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_DONE, memory_order_release);
+    linux_coord_ring(inst);
+}
+
+static void *linux_peer_checkpoint_main(void *arg) {
+    WorkerProcess *self = arg;
+    Instance *inst = self->process.instance;
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    if (!inst || !coord) return NULL;
+    KernelWakeWatch watch = {0};
+    KernelThreadBlocker blocker;
+    kernel_blocker_init(&blocker);
+    kernel_wake_watch(inst->wake, &watch, &coord->wake);
+
+    uint32_t seen_epoch = atomic_load_explicit(&coord->epoch, memory_order_acquire);
+    for (;;) {
+        uint32_t ep = atomic_load_explicit(&coord->epoch, memory_order_acquire);
+        uint32_t st = atomic_load_explicit(&coord->state, memory_order_acquire);
+        if (ep != seen_epoch && st == SNAPSHOT_COORD_FREEZING) {
+            seen_epoch = ep;
+            int32_t my_pid = self->process.pid;
+            unsigned count = coord->member_count;
+            if (count > SNAPSHOT_SESSION_LIMIT) count = SNAPSHOT_SESSION_LIMIT;
+            for (unsigned i = 1; i < count; ++i) {
+                if (coord->members[i].pid == my_pid) {
+                    linux_peer_participate(self, inst, coord, &watch, &blocker, i);
+                    break;
+                }
+            }
+            continue;
+        }
+        linux_coord_wait_step(inst, &watch, &blocker, -1);
+    }
+    return NULL;
+}
+
+static void start_linux_peer_checkpoint_watcher(WorkerProcess *self) {
+    if (worker.multi || !self || !self->process.instance || !self->process.instance->snapshot_coord) return;
+    pthread_t th;
+    if (!pthread_create(&th, NULL, linux_peer_checkpoint_main, self)) pthread_detach(th);
+}
+
+// ControlHost.take: stops the process (and any peer host processes via KernelSnapshotCoord) and
+// writes its standalone or SNAPSHOT_SESSION image through `emit`.
 static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
                          void *context, char *message, size_t capacity) {
     WorkerProcess *self = host;
@@ -1746,37 +2111,152 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
         snprintf(message, capacity, "unplug the camera before taking a snapshot");
         return -LINUX_EBUSY;
     }
-    // As core's check of the process table says it (core/snapshot/snapshot.c), before the other
-    // processes of this host process are stopped with it.
-    int32_t other = worker.multi ? kernel_process_set_other(&worker.inprocess_storage.set, &self->process) : 0;
-    if (other) {
-        snprintf(message, capacity, "the instance has another process (pid %d): a snapshot holds one process, alone",
-                 (int)other);
-        return -LINUX_EBUSY;
+    if (worker.multi) {
+        LinuxSessionSaveCtx ctx = {.leader = self, .control_task = control_task, .same_cpu = same_cpu};
+        uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
+        ctx.inproc[0] = self;
+        ctx.inproc_ctrl[0] = *control_task;
+        pids[0] = (uint32_t)self->process.pid;
+        ctx.inproc_count = 1;
+        for (KernelProcess *kp = worker.inprocess_storage.set.first; kp; kp = kp->set_next) {
+            if (kp == &self->process || !kp->tasks) continue;
+            if (ctx.inproc_count >= SNAPSHOT_SESSION_LIMIT) {
+                snprintf(message, capacity, "the instance has more than %u live processes",
+                         (unsigned)SNAPSHOT_SESSION_LIMIT);
+                return -LINUX_ENOSPC;
+            }
+            ctx.inproc[ctx.inproc_count] = worker_process(kp);
+            ctx.inproc_ctrl[ctx.inproc_count] = (KernelTask){.process = kp};
+            pids[ctx.inproc_count++] = (uint32_t)kp->pid;
+        }
+        for (unsigned i = 0; i < ctx.inproc_count; ++i) {
+            kernel_snapshot_freeze(&ctx.inproc_ctrl[i]);
+            kernel_signal_receive_children(processes(), &ctx.inproc[i]->process, NULL);
+        }
+        *control_task = ctx.inproc_ctrl[0];
+        const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb};
+        int err = kernel_snapshot_session_save(emit, context, pids, ctx.inproc_count, &ops, &ctx, message, capacity);
+        for (unsigned i = 1; i < ctx.inproc_count; ++i) kernel_snapshot_resume(&ctx.inproc_ctrl[i]);
+        return err;
     }
-    MmSpace space = linux_memory_view(&self->space);
-    KernelSnapshotSave save = {
-        .process = &self->process, .files = &self->kernel_files, .memory = &space,
-        .brk_start = self->space.brk_start, .brk = self->space.brk, .cpu = &worker.cpu,
-        .isa = &guest_isa, .same_cpu_only = same_cpu,
-        .proc = &worker.vfs.proc, .untouched = untouched_pages, .host = self, .thread_state = thread_state};
-    SnapshotWriter writer;
-    snapshot_writer_init(&writer, emit, context);
+
+    Instance *inst = self->process.instance;
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
+    unsigned count = 1;
+    if (inst && inst->processes) {
+        if (linux_collect_live_pids(inst, self->process.pid, pids, &count)) {
+            snprintf(message, capacity, "the instance has more than %u live processes", (unsigned)SNAPSHOT_SESSION_LIMIT);
+            return -LINUX_ENOSPC;
+        }
+    } else {
+        pids[0] = (uint32_t)self->process.pid;
+    }
+
     kernel_snapshot_freeze(control_task);
     kernel_signal_receive_children(processes(), &self->process, NULL);
-    int error = kernel_snapshot_capture(control_task, &save, &writer);
-    snapshot_writer_release(&writer);
-    if (error) snprintf(message, capacity, "%s", save.message);
+
+    int multi = count > 1 && coord && inst->fetch_handle;
+    int error = 0;
+    if (multi) {
+        KernelWakeWatch watch = {0};
+        KernelThreadBlocker blocker;
+        kernel_blocker_init(&blocker);
+        kernel_wake_watch(inst->wake, &watch, &coord->wake);
+
+        coord->same_cpu = (uint32_t)same_cpu;
+        coord->member_count = count;
+        for (unsigned i = 0; i < count; ++i) {
+            coord->members[i] = (KernelSnapshotCoordMember){
+                .pid = (int32_t)pids[i],
+                .role = i == 0 ? SNAPSHOT_SESSION_LEADER : SNAPSHOT_SESSION_PEER,
+                .image_handle_id = -1,
+            };
+            atomic_store_explicit(&coord->members[i].status,
+                                  i == 0 ? SNAPSHOT_MEMBER_FROZEN : SNAPSHOT_MEMBER_IDLE, memory_order_relaxed);
+        }
+        atomic_store_explicit(&coord->state, SNAPSHOT_COORD_FREEZING, memory_order_release);
+        atomic_fetch_add_explicit(&coord->epoch, 1, memory_order_acq_rel);
+        linux_coord_ring(inst);
+
+        int64_t deadline = kernel_clock_monotonic_ns() + INT64_C(10000000000);
+        for (;;) {
+            int all_frozen = 1;
+            for (unsigned i = 1; i < count; ++i) {
+                uint32_t st = atomic_load_explicit(&coord->members[i].status, memory_order_acquire);
+                if (st == SNAPSHOT_MEMBER_FAILED) {
+                    error = coord->members[i].error ? coord->members[i].error : -LINUX_EIO;
+                    snprintf(message, capacity, "%s",
+                             coord->members[i].message[0] ? coord->members[i].message : "peer freeze failed");
+                    break;
+                }
+                if (st != SNAPSHOT_MEMBER_FROZEN) all_frozen = 0;
+            }
+            if (error || all_frozen) break;
+            if (kernel_clock_monotonic_ns() >= deadline) {
+                error = -LINUX_ETIMEDOUT;
+                snprintf(message, capacity, "timed out waiting for peer processes to freeze");
+                break;
+            }
+            linux_coord_wait_step(inst, &watch, &blocker, deadline);
+        }
+
+        if (!error) {
+            atomic_store_explicit(&coord->state, SNAPSHOT_COORD_CAPTURING, memory_order_release);
+            linux_coord_ring(inst);
+            deadline = kernel_clock_monotonic_ns() + INT64_C(30000000000);
+            for (;;) {
+                int all_captured = 1;
+                for (unsigned i = 1; i < count; ++i) {
+                    uint32_t st = atomic_load_explicit(&coord->members[i].status, memory_order_acquire);
+                    if (st == SNAPSHOT_MEMBER_FAILED) {
+                        error = coord->members[i].error ? coord->members[i].error : -LINUX_EIO;
+                        snprintf(message, capacity, "%s",
+                                 coord->members[i].message[0] ? coord->members[i].message : "peer capture failed");
+                        break;
+                    }
+                    if (st != SNAPSHOT_MEMBER_CAPTURED) all_captured = 0;
+                }
+                if (error || all_captured) break;
+                if (kernel_clock_monotonic_ns() >= deadline) {
+                    error = -LINUX_ETIMEDOUT;
+                    snprintf(message, capacity, "timed out waiting for peer snapshot capture");
+                    break;
+                }
+                linux_coord_wait_step(inst, &watch, &blocker, deadline);
+            }
+        }
+        kernel_wake_unwatch(inst->wake, &watch);
+        kernel_blocker_destroy(&blocker);
+    }
+
+    if (!error) {
+        LinuxSessionSaveCtx ctx = {
+            .leader = self, .control_task = control_task, .inst = inst, .coord = coord, .same_cpu = same_cpu,
+        };
+        const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb};
+        error = kernel_snapshot_session_save(emit, context, pids, count, &ops, &ctx, message, capacity);
+    }
+    if (error && multi) linux_abort_peers(inst, coord, count);
     return error;
 }
 
-// ControlHost.resume: lets the stopped process go on, or ends it once its snapshot is published.
+// ControlHost.resume: lets the stopped process(es) go on, or ends them once published.
 static void resume_snapshot(void *host, int end) {
     WorkerProcess *self = host;
+    Instance *inst = self->process.instance;
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    int multi = coord && coord->member_count > 1 &&
+                atomic_load_explicit(&coord->state, memory_order_acquire) != SNAPSHOT_COORD_IDLE;
     if (end) {
-        linux_control_release(&worker.control_name); // the in-process broker's name (take_name)
+        if (multi) {
+            atomic_store_explicit(&coord->state, SNAPSHOT_COORD_COMMIT, memory_order_release);
+            linux_coord_ring(inst);
+        }
+        posix_control_release(&worker.control_name); // the in-process broker's name (take_name)
         _exit(0);
     }
+    if (multi) linux_abort_peers(inst, coord, coord->member_count);
     kernel_snapshot_resume(&self->control_task);
 }
 
@@ -1784,7 +2264,7 @@ static void resume_snapshot(void *host, int end) {
 // as SIGKILL ends pid 1. The client has its answer.
 static void stop_instance(void *host) {
     (void)host;
-    linux_control_release(&worker.control_name);
+    posix_control_release(&worker.control_name);
     kill(getpid(), SIGKILL);
 }
 
@@ -1812,7 +2292,7 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
     void *request;
     size_t size;
     int streams[3];
-    int error = linux_control_take_request(client, &request, &size, streams);
+    int error = posix_control_take_request(client, &request, &size, streams);
     if (error) {
         snprintf(message, capacity, "cannot read the request (%d)", error);
         return error;
@@ -1844,8 +2324,8 @@ static void *control_main(void *argument) {
     for (;;) {
         int client;
         char line[CONTROL_LINE_BYTES];
-        if (linux_control_take(pair, &client, line)) return NULL;
-        ControlStream stream = linux_control_stream(&client);
+        if (posix_control_take(pair, &client, line)) return NULL;
+        ControlStream stream = posix_control_stream(&client);
         kernel_control_serve_command(&stream, line, &host);
         close(client);
     }
@@ -1855,10 +2335,10 @@ static void *control_main(void *argument) {
 // (host/linux/broker.h).
 static void take_name(void) {
     const RunSpec *spec = worker.spec;
-    worker.control_name = (LinuxControlName){.listener = -1, .directory = -1};
+    worker.control_name = (PosixControlName){.listener = -1, .directory = -1};
     if (!spec->name) return;
     char message[256];
-    if (linux_control_listen(spec->state_dir, spec->name, &worker.control_name, message, sizeof(message)))
+    if (posix_control_listen(spec->state_dir, spec->name, &worker.control_name, message, sizeof(message)))
         fail_setting("--name", message);
 }
 
@@ -1879,7 +2359,7 @@ static void *control_client_main(void *argument) {
     const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, self, exec_command};
     struct timeval patience = {.tv_sec = 30}, forever = {0};
     setsockopt(client.client, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
-    ControlStream stream = linux_control_stream(&client.client);
+    ControlStream stream = posix_control_stream(&client.client);
     char line[CONTROL_LINE_BYTES];
     if (!kernel_control_read_command(&stream, line)) {
         setsockopt(client.client, SOL_SOCKET, SO_RCVTIMEO, &forever, sizeof(forever));
@@ -1896,7 +2376,7 @@ static void *control_client_main(void *argument) {
 static void *control_listen_main(void *argument) {
     WorkerProcess *self = argument;
     for (;;) {
-        int fd = accept4(worker.control_name.listener, NULL, NULL, SOCK_CLOEXEC);
+        int fd = posix_control_accept(worker.control_name.listener);
         if (fd < 0) {
             if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN) continue;
             if (errno != EMFILE && errno != ENFILE) return NULL;
@@ -1940,7 +2420,7 @@ static void start_control(WorkerProcess *self) {
 
 static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {
     WorkerProcess *self = restore->host;
-    if (record->tls >= self->space.high) return -LINUX_EINVAL;
+    if (record->tls >= self->space.high || record->gs_base >= self->space.high) return -LINUX_EINVAL;
     WorkerThread **threads = realloc(self->restoring.threads, (self->restoring.count + 1) * sizeof(*threads));
     if (!threads) return -LINUX_ENOMEM;
     self->restoring.threads = threads;
@@ -1955,6 +2435,7 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
     thread->restored = regs;
     thread->restored_size = record->regs_size;
     thread->guest.guest_fs = record->tls;
+    thread->restored_gs = record->gs_base;
     thread->guest.clear_child_tid = record->clear_child_tid;
     thread->task = (KernelTask){.process = &self->process};
     threads[self->restoring.count++] = thread;
@@ -1965,33 +2446,213 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 // Restores the snapshot at `path` into the empty process, and shows and holds the guest to the CPU
 // it recorded. --remap names the mounts that stand for the snapshot's whatever they are
 // (KernelSnapshotRestore.remap, which takes them as one list separated by commas).
-static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolicy *policy) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    struct stat status;
-    void *data = fd < 0 || fstat(fd, &status) || !status.st_size ? MAP_FAILED :
-        mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (data == MAP_FAILED) {
-        fprintf(stderr, "vmia: cannot read %s\n", path);
-        _exit(EXIT_WORKER_FAILURE);
+static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineConfig *config) {
+    int is_tcp = strncmp(path, "tcp://", 6) == 0;
+    int is_http = strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0;
+    int fd = -1;
+    struct stat status = {0};
+    void *data = MAP_FAILED;
+    if (!is_http && !is_tcp) {
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+        data = fd < 0 || fstat(fd, &status) || !status.st_size ? MAP_FAILED :
+            mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (data == MAP_FAILED) {
+            fprintf(stderr, "vmia: cannot read %s\n", path);
+            _exit(EXIT_WORKER_FAILURE);
+        }
     }
     char *remap;
     if (run_spec_remap(worker.spec, &remap)) fail("cannot allocate the remapped mounts");
     GuestCpuModel host;
-    if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
+    if (guest_cpu_host(LINUX_GUEST_MACHINE, &host)) fail("cannot read the host CPU's features");
     MmSpace space = linux_memory_view(&self->space);
+    int lazy_mode = worker.spec && worker.spec->restore_lazy;
+
+    // Probe for multi-process SNAPSHOT_SESSION before loading any guest memory.
+    SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
+    if (!sess_src) fail("out of memory for session snapshot");
+    int is_session = 0;
+    if (is_tcp) {
+        SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+        char pc_err[256] = {0};
+        if (!pc_src || posix_postcopy_connect_tcp(path, &self->lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+            fprintf(stderr, "vmia: %s\n", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+            _exit(EXIT_WORKER_FAILURE);
+        }
+        self->lazy_is_http = 0;
+        is_session = snapshot_session_read_source(&self->lazy_source, sess_src);
+    } else if (is_http) {
+        int allow_http = strncmp(path, "http://", 7) == 0;
+        if (snapshot_source_http_init(&self->lazy_source, &self->lazy_http, NULL, path, allow_http) < 0) {
+            fprintf(stderr, "vmia: cannot open %s: %s\n", path,
+                    self->lazy_http.last_error[0] ? self->lazy_http.last_error : "HTTP error");
+            _exit(EXIT_WORKER_FAILURE);
+        }
+        self->lazy_is_http = 1;
+        is_session = snapshot_session_read_source(&self->lazy_source, sess_src);
+    } else {
+        self->lazy_fd = fd;
+        if (posix_snapshot_source_file_init(&self->lazy_source, &self->lazy_file, fd))
+            fail("cannot open snapshot source");
+        is_session = snapshot_session_read_source(&self->lazy_source, sess_src);
+    }
+    if (is_session < 0) {
+        fprintf(stderr, "vmia: cannot restore %s: invalid snapshot stream\n", path);
+        _exit(EXIT_WORKER_FAILURE);
+    }
+
     KernelSnapshotRestore restore = {
-        .process = &self->process, .files = &self->kernel_files, .memory = &space, .proc = &worker.vfs.proc,
+        .process = &self->process, .files = &self->kernel_files, .memory = &space, .proc = &worker.mounts.vfs.proc,
         .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
-        .translator = &x86_isa_translator,
+        .translator = &LINUX_ISA_TRANSLATOR,
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
-        .remap = remap, .thread = restore_thread, .host = self};
-    int error = kernel_snapshot_restore(&restore, data, (size_t)status.st_size);
+        .remap = remap, .thread = restore_thread, .host = self,
+        .open_base_source = snapshot_http_open_base_source};
+    int error = 0;
+
+    if (is_session == 1 && sess_src->session.members > 1) {
+        Instance *inst = self->process.instance;
+        KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+        if (!coord) fail("multi-process restore requires shared instance coordinator");
+        unsigned member_count = sess_src->session.members;
+        unsigned my_index = 0;
+        // Fork N-1 clean peer host processes while single-threaded and before any guest mapping.
+        for (unsigned i = 1; i < member_count; ++i) {
+            pid_t child = fork();
+            if (child < 0) fail("cannot fork peer process for multi-process snapshot restore");
+            if (child == 0) {
+                my_index = i;
+                linux_broker_watch();
+                linux_signals_forked(&self->signals);
+                guest_vdso_clock_forked();
+                kernel_local_instance_forked(&worker.instance);
+                break;
+            }
+        }
+        if (my_index > 0 && snapshot_coord_restore_wait_leader(coord, 15000, posix_snapshot_sleep_1ms) != 0)
+            _exit(EXIT_WORKER_FAILURE);
+        if (is_tcp && my_index > 0) {
+            // Each forked child opens its own postcopy TCP connection so sockets aren't shared.
+            SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+            char pc_err[256] = {0};
+            if (!pc_src || posix_postcopy_connect_tcp(path, &self->lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+                fprintf(stderr, "vmia: %s\n", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+                _exit(EXIT_WORKER_FAILURE);
+            }
+        }
+        if (lazy_mode) {
+            if (linux_snapshot_lazy_host_init(&self->lazy_host, &self->space.memory, &self->lazy_ops))
+                fail("cannot initialize lazy session snapshot pager");
+            snapshot_lazy_init(&self->lazy, &self->space.memory, &self->lazy_source, &self->lazy_ops,
+                               &self->lazy_host, 0);
+            if (is_http) {
+                (void)snapshot_lazy_set_primary_ref(&self->lazy, path, self->lazy_http.etag);
+                snapshot_prefetch_sequential_init(&self->lazy_prefetch_state, UINT64_C(1) << 20, &self->lazy_prefetch);
+                snapshot_lazy_set_policies(&self->lazy, &self->lazy_prefetch, NULL);
+            }
+            restore.lazy = &self->lazy;
+        }
+        SnapshotSessionMemberSpan span = sess_src->member_span[my_index];
+        SnapshotSubSource sub;
+        SnapshotSource member_src;
+        snapshot_source_sub_init(&member_src, &sub, &self->lazy_source, span.offset, span.size);
+        restore.session = &sess_src->session;
+        restore.share_file = posix_snapshot_share_file;
+        restore.required_pid = (int32_t)span.pid;
+        restore.source_base = span.offset;
+        error = kernel_snapshot_restore_source(&restore, &member_src);
+        if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, 1))
+            error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,
+                                         "cannot start lazy snapshot pager");
+        if (!error && !self->restoring.count)
+            error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
+                                         "the snapshot member has no thread");
+        if (error) {
+            snapshot_coord_restore_signal_fail(coord, my_index);
+        } else if (my_index == 0) {
+            if (snapshot_coord_restore_leader_wait(coord, member_count, 15000, posix_snapshot_sleep_1ms) != 0) {
+                error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EIO,
+                                             "a peer member failed to restore");
+            } else {
+                kernel_snapshot_finish_session_tmpfs(restore.files);
+                posix_snapshot_release_shared_files(inst);
+                kernel_snapshot_restore_release(&restore);
+                linux_reaper_watch(&worker.process_host);
+                snapshot_coord_restore_leader_go(coord);
+            }
+        } else {
+            kernel_ptable_set_host(processes(), self->process.pid, getpid(), 0);
+            if (snapshot_coord_restore_peer_wait(coord, 15000, posix_snapshot_sleep_1ms) != 0)
+                _exit(EXIT_WORKER_FAILURE);
+            kernel_snapshot_restore_release(&restore);
+            start_linux_peer_checkpoint_watcher(self);
+        }
+        snapshot_session_source_release(sess_src);
+        free(sess_src);
+        if (!error) {
+            worker.cpu = restore.cpu;
+#if defined(__aarch64__)
+            config->cpu = restore.cpu;
+            config->isa = restore.isa;
+#else
+            x86_insn_policy_set_cpu(&config->insn_policy, &worker.cpu, &restore.isa);
+#endif
+        }
+        if (error) {
+            fprintf(stderr, "vmia: cannot restore %s: %s\n", path, restore.message);
+            _exit(EXIT_WORKER_FAILURE);
+        }
+        free(remap);
+        if (data != MAP_FAILED) munmap(data, (size_t)status.st_size);
+        if (!is_http && !lazy_mode && fd >= 0) close(fd);
+        if (is_http && !lazy_mode) snapshot_source_http_destroy(&self->lazy_http);
+        self->space.brk_start = restore.brk_start;
+        self->space.brk = restore.brk;
+        show_cpu(&self->process);
+        return;
+    }
+
+    snapshot_session_source_release(sess_src);
+    free(sess_src);
+
+    if (is_tcp || is_http) {
+        if (lazy_mode) {
+            if (linux_snapshot_lazy_host_init(&self->lazy_host, &self->space.memory, &self->lazy_ops))
+                fail("cannot initialize lazy snapshot restore");
+            snapshot_lazy_init(&self->lazy, &self->space.memory, &self->lazy_source, &self->lazy_ops,
+                               &self->lazy_host, 0);
+            if (is_http) {
+                (void)snapshot_lazy_set_primary_ref(&self->lazy, path, self->lazy_http.etag);
+                snapshot_prefetch_sequential_init(&self->lazy_prefetch_state, UINT64_C(1) << 20, &self->lazy_prefetch);
+                snapshot_lazy_set_policies(&self->lazy, &self->lazy_prefetch, NULL);
+            }
+            restore.lazy = &self->lazy;
+        }
+        error = kernel_snapshot_restore_source(&restore, &self->lazy_source);
+    } else {
+        if (lazy_mode) {
+            if (linux_snapshot_lazy_host_init(&self->lazy_host, &self->space.memory, &self->lazy_ops))
+                fail("cannot initialize lazy snapshot restore");
+            snapshot_lazy_init(&self->lazy, &self->space.memory, &self->lazy_source, &self->lazy_ops,
+                               &self->lazy_host, 0);
+            restore.lazy = &self->lazy;
+        }
+        error = kernel_snapshot_restore(&restore, data, (size_t)status.st_size);
+    }
+    if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, 1))
+        error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,
+                                     "cannot start lazy snapshot pager");
     if (!error && !self->restoring.count) error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
                                                                  "the snapshot has no thread");
     if (!error) {
         worker.cpu = restore.cpu;
-        x86_insn_policy_set_cpu(policy, &worker.cpu, &restore.isa);
+#if defined(__aarch64__)
+        config->cpu = restore.cpu;
+        config->isa = restore.isa;
+#else
+        x86_insn_policy_set_cpu(&config->insn_policy, &worker.cpu, &restore.isa);
+#endif
     }
     if (error) {
         fprintf(stderr, "vmia: cannot restore %s: %s\n", path, restore.message);
@@ -1999,8 +2660,9 @@ static void restore_snapshot(WorkerProcess *self, const char *path, X86InsnPolic
     }
     kernel_snapshot_restore_release(&restore);
     free(remap);
-    munmap(data, (size_t)status.st_size);
-    close(fd);
+    if (data != MAP_FAILED) munmap(data, (size_t)status.st_size);
+    if (!is_http && !lazy_mode && fd >= 0) close(fd);
+    if (is_http && !lazy_mode) snapshot_source_http_destroy(&self->lazy_http);
     self->space.brk_start = restore.brk_start;
     self->space.brk = restore.brk;
     show_cpu(&self->process);
@@ -2045,13 +2707,14 @@ static void start_record(WorkerProcess *self, const LinuxZygoteStart *start, Lin
     int error = kernel_exec_record_adopt(start->record, start->size, task, &self->kernel_files, &host_file_handoff,
                                          start->handles, start->handle_count, &prepared->program.exec);
     kernel_files_after_fork(&self->kernel_files, 1);
-    if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &prepared->program);
+    if (!error) error = kernel_program_prepare(&self->kernel_files, LINUX_GUEST_MACHINE, &prepared->program);
     kernel_current = task; // the credentials and AT_SECURE the auxiliary vector shows
     if (!error)
         error = linux_program_install(&self->space, &worker.instance.instance, prepared, &worker.cpu_aux, program);
     kernel_current = NULL;
     if (error) linux_signals_die(SIGSEGV);
     free((void *)start->record);
+    start_linux_peer_checkpoint_watcher(self);
 }
 
 // A worker the zygote started for vmia exec (exec_command): guest process start->pid, which has no
@@ -2081,7 +2744,7 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
                                              sizeof(what));
     if (!error) snprintf(what, sizeof(what), "cannot run %s", exec.argv[0]);
     kernel_current = task; // the credentials that prepare and install the program
-    if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &prepared->program);
+    if (!error) error = kernel_program_prepare(&self->kernel_files, LINUX_GUEST_MACHINE, &prepared->program);
     if (!error) {
         kernel_process_show(&self->process, &prepared->program.exec);
         kernel_task_name_after(task, &prepared->program.exec);
@@ -2121,12 +2784,10 @@ static WorkerProcess *make_process(void) {
     WorkerProcess *self = calloc(1, sizeof(*self));
     if (!self) return NULL;
     self->process = (KernelProcess){
-        .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &self->space.memory,
-        .guest_host = &self->host};
-    kernel_locks_init(&self->process.locks, KERNEL_LOCKS_FINE);
-    self->host = (GuestHost){.files = &self->files, .usage = usage, .clock = sample_clock, .events = &host_events,
-                             .kernel_files = &self->kernel_files, .operation = operation, .clone_fs_vfork = 1,
-                             .map_file = map_file};
+        .machine = LINUX_GUEST_MACHINE, .abi = &LINUX_GUEST_ABI,
+        .host = linux_host_system(&host_mem, &host_task, &host_events), .memory = &self->space.memory,
+        .files = &self->kernel_files, .sockets = &self->sockets};
+    kernel_locks_init(&self->process.locks);
     self->sockets = (GuestSockets){.memory = &self->space.memory, .files = &self->files,
                                    .kernel_files = &self->kernel_files, .unlock = kernel_block_begin_current,
                                    .lock = kernel_block_end_current};
@@ -2150,76 +2811,31 @@ const DebugOptionInfo linux_worker_debug_options[] = {
 };
 
 const DebugOptionInfo *const instance_debug_options[] = {
-    x86_shadow_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_syscall_filter_debug_options,
+#if defined(__aarch64__)
+    aarch64_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_syscall_filter_debug_options,
+    host_file_debug_options, linux_worker_debug_options, window_debug_options, NULL,
+#else
+    x86_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_syscall_filter_debug_options,
     host_file_debug_options,  linux_worker_debug_options, window_debug_options, NULL,
+#endif
 };
 
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {
-    .platform = "linux/amd64", .sandboxes = sandboxes, .cache_policy = true, .publish = true, .exec = true,
+    .platform = LINUX_GUEST_PLATFORM, .sandboxes = sandboxes, .empty_root = true, .pack_root = true, .cache_policy = true,
+    .publish = true, .names = true, .detach = true,
+    .exec = true, .serial = true, .snapshot = true, .gui = true, .gpu = true, .audio = true,
 };
+
+// The worker is a fork of this process (host/linux/zygote.h), never this executable started anew.
+int instance_role(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    return -1;
+}
 
 int instance_list_devices(void) {
     fputs("vmia: this host has no devices to choose from\n", stderr);
-    return INSTANCE_FAILED;
-}
-
-const char *instance_default_state_dir(char *buffer, size_t size) {
-    const char *home = getenv("HOME");
-    return home && *home == '/' && snprintf(buffer, size, "%s/.vmia", home) < (int)size ? buffer : NULL;
-}
-
-typedef struct {
-    void (*each)(void *context, const InstanceListed *listed);
-    void *context;
-} Listing;
-
-static void list_one(void *context, const LinuxControlListed *listed) {
-    const Listing *listing = context;
-    listing->each(listing->context, &(InstanceListed){.name = listed->name, .pid = listed->pid});
-}
-
-int instance_list(const char *state_dir, void (*each)(void *context, const InstanceListed *listed), void *context) {
-    Listing listing = {each, context};
-    return linux_control_list(state_dir, list_one, &listing) ? CONTROL_BROKEN : CONTROL_OK;
-}
-
-int instance_request(const char *state_dir, const char *name, const char *command, const char *file, char *message,
-                     size_t capacity) {
-    return linux_control_request(state_dir, name, command, file, message, capacity);
-}
-
-int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) {
-    RunStrings environment;
-    if (run_spec_environment(spec, environ, &environment)) {
-        fputs("vmia: cannot allocate the process's environment\n", stderr);
-        return INSTANCE_FAILED;
-    }
-    const ControlExec exec = {.argv = spec->argv.items, .argc = spec->argv.count, .env = environment.items,
-                              .envc = environment.count, .cwd = spec->cwd, .user = spec->user};
-    unsigned char *request;
-    size_t size;
-    int error = kernel_control_exec_encode(&exec, &request, &size);
-    free(environment.items);
-    if (error) {
-        fprintf(stderr, "vmia: exec: %s\n", error == -LINUX_E2BIG ? "the arguments and environment are too long" : strerror(-error));
-        return INSTANCE_FAILED;
-    }
-    // Without -i the process reads nothing: an empty standard input, as `docker exec` gives one.
-    int input = spec->interactive ? STDIN_FILENO : open("/dev/null", O_RDONLY | O_CLOEXEC);
-    if (input < 0) {
-        free(request);
-        fprintf(stderr, "vmia: exec: cannot open /dev/null: %s\n", strerror(errno));
-        return INSTANCE_FAILED;
-    }
-    const int streams[3] = {input, STDOUT_FILENO, STDERR_FILENO};
-    char message[CONTROL_MESSAGE_BYTES + 64];
-    int32_t status = 0;
-    int result = linux_control_exec(state_dir, name, request, size, streams, &status, message, sizeof(message));
-    if (!spec->interactive) close(input);
-    free(request);
-    if (result == CONTROL_OK) return kernel_control_shell_status(status);
-    fprintf(stderr, "vmia: %s\n", message);
     return INSTANCE_FAILED;
 }
 
@@ -2231,16 +2847,22 @@ static const char *translation_cache(const RunSpec *spec, char *out, size_t size
 }
 
 int instance_run(const RunSpec *spec) {
+    // -d: the instance is the child's; this process waits until it runs (host/posix/detach.h).
+    int detached;
+    if (spec->detach) {
+        int ran = posix_detach(spec, &detached);
+        if (ran) return ran < 0 ? INSTANCE_FAILED : detached;
+    }
     int restore = spec->restore != NULL;
     worker.spec = spec;
-    linux_trace_set_mask(linux_trace_parse_env(run_spec_trace(spec)));
+    linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
     // Who the guest's first process is (--user), and whether execve honors set-ID bits; a restore
     // takes both from its snapshot instead (kernel_cred_adopt).
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) fail_setting("--user", "is not UID or UID:GID");
     // The window lies below every host mapping. It does not under Linux's legacy layout (an
     // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
     if (lowest_mapping() < MM_ARENA_END) fail("the worker must be a position-independent executable loaded above the guest arena");
-    const char *page_error = guest_abi_check_host_page(&guest_abi_x86_64, (size_t)sysconf(_SC_PAGESIZE));
+    const char *page_error = guest_abi_check_host_page(&LINUX_GUEST_ABI, (size_t)sysconf(_SC_PAGESIZE));
     if (page_error) fail(page_error);
     WorkerProcess *self = new_process();
     // The guest's address space. With --debug window, an experiment (refactor/22-single-process.md):
@@ -2253,7 +2875,7 @@ int instance_run(const RunSpec *spec) {
     if (worker.window.kind != WINDOW_SETTING_NONE) {
         if (open_window(self)) fail("cannot reserve the guest window");
     } else {
-        linux_memory_init(&self->space, guest_abi_x86_64.page_size, GUEST_BASE, guest_abi_x86_64.task_size,
+        linux_memory_init(&self->space, LINUX_GUEST_ABI.page_size, GUEST_BASE, LINUX_GUEST_ABI.task_size,
                           MM_ARENA_END, &self->process.locks.mm);
     }
     take_name();
@@ -2287,6 +2909,26 @@ int instance_run(const RunSpec *spec) {
     host_events_init(&self->files, &kernel_block_hooks);
     configure_egress();
     mount_file_systems(self);
+    if (spec->gpu) {
+        char why[160] = "cannot initialize GPU";
+        LinuxGles *gles = linux_gles_start(why, sizeof(why));
+        if (!gles) fail(why);
+        worker.instance.instance.gpu = kernel_gpu_new(linux_gles_gpu(gles));
+        if (!worker.instance.instance.gpu) fail("cannot initialize virtio-gpu");
+    }
+    if (spec->audio) {
+        char why[160] = "cannot initialize audio";
+        LinuxAudio *audio = linux_audio_start(why, sizeof(why));
+        if (!audio) fail(why);
+        worker.instance.instance.audio = kernel_audio_new(linux_audio_host(audio));
+        if (!worker.instance.instance.audio) fail("cannot initialize /dev/dsp");
+    }
+    if (spec->gui) {
+        char why[160] = "cannot initialize display";
+        if (!linux_gui_start(spec->gui, &worker.instance.instance, &self->kernel_files,
+                             debug_option("wayland") != NULL, why, sizeof(why)))
+            fail(why);
+    }
 
     LinuxEngineConfig config = {
         .handler = handle_syscall,
@@ -2298,7 +2940,11 @@ int instance_run(const RunSpec *spec) {
         .instance = &worker.instance.instance,
     };
     configure_engine(&self->process, &config, restore);
+#if defined(__aarch64__)
+    GuestVdsoCounter counter = {0};
+#else
     GuestVdsoCounter counter = x86_shadow_vdso_counter(&config.insn_policy, NULL, host_keeps_time_on_tsc());
+#endif
     guest_vdso_clock_setup(&counter);
     // Here a worker is clean, but for the first process's standard streams (and the terminal they
     // give it), which the zygote's workers close: the zygote is forked, and a worker it starts goes
@@ -2317,16 +2963,25 @@ int instance_run(const RunSpec *spec) {
         worker.multi ? NULL : linux_zygote_start(processes(), &worker.process_host, zygote_fork, self);
     if (started) restore = 0;
     if (restore) {
-        restore_snapshot(self, spec->restore, &config.insn_policy);
+        restore_snapshot(self, spec->restore, &config);
         keep_shared_memory(self);
+#if defined(__aarch64__)
+        guest_isa = config.isa;
+#else
         guest_isa = config.insn_policy.isa;
+#endif
         worker.engine = start_engine(self, &config);
         start_restored_threads(self);
         start_control(self);
+        posix_detach_ready();
         run_thread(&self->main_thread, NULL, NULL);
         pthread_exit(NULL);
     }
+#if defined(__aarch64__)
+    guest_isa = config.isa;
+#else
     guest_isa = config.insn_policy.isa;
+#endif
     LinuxProgram program;
     if (started) {
         if (started->spawn) start_spawn(self, started, &program);
@@ -2341,7 +2996,7 @@ int instance_run(const RunSpec *spec) {
         int error = kernel_exec_search(&self->kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,
                                      environment.count, (char *const *)environment.items, &prepared->program.exec);
         free(environment.items);
-        if (!error) error = kernel_program_prepare(&self->kernel_files, GUEST_X86_64, &prepared->program);
+        if (!error) error = kernel_program_prepare(&self->kernel_files, LINUX_GUEST_MACHINE, &prepared->program);
         if (error) {
             fprintf(stderr, "vmia: cannot run %s: %s\n", path, strerror(-error));
             _exit(EXIT_WORKER_FAILURE);
@@ -2353,6 +3008,7 @@ int instance_run(const RunSpec *spec) {
             fprintf(stderr, "vmia: cannot load %s: %s\n", path, strerror(-error));
             _exit(EXIT_WORKER_FAILURE);
         }
+        posix_detach_ready();
     }
     set_process_info(self);
     worker.engine = start_engine(self, &config);

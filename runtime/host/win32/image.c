@@ -39,12 +39,12 @@ DWORD windows_image_data_protection(unsigned permissions) {
 // own guest address, anything else where core/mm/mm.h's layout puts it (`hint`: MM_ARENA_PROGRAMS
 // for the program, 0 for the rest). *placed is set when the host
 // address is not the guest address (WindowsLoader.place_fixed).
-static unsigned char *reserve_image(const WindowsLoader *loader, const WindowsImage *image, const ElfImage *plan,
+static unsigned char *reserve_image(const WindowsLoader *loader, WindowsImage *image, const ElfImage *plan,
                                     uint64_t hint, uint64_t low, size_t size, unsigned char **placed) {
     *placed = NULL;
     if (!plan->fixed) return windows_guest_alloc(&image->memory, hint, size, MEM_RESERVE, PAGE_NOACCESS);
     unsigned char *host = loader->place_fixed
-        ? loader->place_fixed(low, size)
+        ? loader->place_fixed(&image->memory, low, size)
         : VirtualAlloc((void *)(uintptr_t)low, size, MEM_RESERVE, PAGE_NOACCESS);
     if (host && (uintptr_t)host != low) {
         if (!loader->place_fixed) {
@@ -228,7 +228,7 @@ int windows_image_exec_build(const WindowsLoader *loader, KernelProgram *program
     unsigned char *stack = calloc(1, (size_t)memory->stack.size);
     int error = stack ? windows_image_build(loader, program, candidate, stack, entry, sp) : -LINUX_ENOMEM;
     if (error) windows_image_release(candidate);
-    else memcpy(guest_memory_data(memory, memory->stack.start.value), stack, (size_t)memory->stack.size);
+    else guest_memory_write(memory, memory->stack.start.value, stack, (size_t)memory->stack.size);
     free(stack);
     return error;
 }
@@ -273,14 +273,13 @@ void windows_image_exec_clear(WindowsImage *image) {
 }
 
 void windows_image_exec_commit(WindowsImage *image, WindowsImage *candidate, KernelProgram *program,
-                               KernelProgram *next, KernelBuiltinMounts *vfs, GuestFdTable *files, KernelTask *task) {
+                               KernelProgram *next, KernelBuiltinMounts *vfs) {
     windows_image_release(image);
     *image = *candidate;
     kernel_program_release(program);
     *program = *next;
+    *next = (KernelProgram){0};
     if (vfs) kernel_program_show(vfs, program);
-    guest_fd_close_on_exec(files);
-    kernel_signal_on_exec(task);
 }
 
 void windows_image_release(WindowsImage *image) {
@@ -450,11 +449,11 @@ int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *fil
         if ((open_flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EACCES;
         uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
         MmSource object = {.writable = (open_flags & KOPEN_ACCMODE) == KOPEN_RDWR};
-        uint64_t identity;
-        int error = file->ops->memory_object(file->metadata, end, &object.host_file, &object.length, &identity);
+        uint64_t identity, at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
+        int error = file->ops->memory_object(file->metadata, end, &at[5], &object.host_file, &object.length, &identity);
         if (error) return error;
         object.object = kernel_object_tmpfs_key(identity);
-        return windows_mmap_file(&image->memory, &image->allocations, args, &object);
+        return windows_mmap_file(&image->memory, &image->allocations, at, &object);
     }
     // The host file behind the open file: itself, or a FUSE passthrough open's backing file.
     const GuestFdResource *host = guest_resource_host_file(file);
@@ -501,14 +500,11 @@ int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, Gue
 
 // ---- The first program --------------------------------------------------------------------------
 
-int windows_image_open_program(const WindowsLoader *loader, const WindowsWorkerOptions *options, KernelFiles *files,
-                               KernelBuiltinMounts *vfs, KernelProgram *program) {
-    if (options->cwd && kernel_files_chdir(files, options->cwd)) return -LINUX_ENOTDIR;
-    int error = kernel_exec_search(files, options->argv[0], options->argc, options->argv, options->envc,
-                                 options->environment, &program->exec);
-    if (!error) error = kernel_program_prepare(files, loader->machine, program);
-    if (!error) kernel_program_show(vfs, program);
-    return error;
+int windows_image_find_program(const WindowsWorkerOptions *options, KernelFiles *files, KernelProgram *program) {
+    const WorkerStart *start = &options->start;
+    if (start->cwd && kernel_files_chdir(files, start->cwd)) return -LINUX_ENOTDIR;
+    return kernel_exec_search(files, start->argv.items[0], start->argv.count, (char *const *)start->argv.items,
+                              start->env.count, (char *const *)start->env.items, &program->exec);
 }
 
 const char *windows_image_open_failure(int error, char buffer[48]) {

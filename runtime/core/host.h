@@ -2,7 +2,8 @@
 #define ELF_RUNTIME_CORE_HOST_H
 
 // What core/ asks of the host system (refactor/ARCHITECTURE.md, "host"): tables of primitives,
-// one per domain, hung off KernelProcess.host. Members join as the system calls that need them
+// one per domain, hung off KernelProcess.host. The worker assembles its Host from its host's
+// tables (host/<os>/) and its own (mem, task). Members join as the system calls that need them
 // move into core/; a host leaves out what it cannot do, and core/ then answers as Linux does
 // without it (usually ENOSYS).
 
@@ -14,6 +15,8 @@ struct KernelProcess;
 struct KernelTask;
 struct GuestFdResource;
 struct KernelHandoff;
+struct KernelRusage;
+struct GuestFdEventOps;
 struct KernelExecStart;
 
 typedef struct HostThread {
@@ -52,6 +55,14 @@ typedef struct HostThread {
     // process's CPU time from it (core/task/clock.h, kernel_process_cpu); without it, the host's
     // count of its whole process is the guest process's.
     int (*cpu_time)(struct KernelTask *task, uint64_t *user_ns, uint64_t *system_ns);
+    // Optional. Sleeps the calling thread, which runs `task`, until the guest's monotonic clock
+    // (kernel_clock_monotonic_ns) reads `deadline_ns`, as precisely as the host's best timer can:
+    // 0 then (or a little before; the kernel looks at its clock again), or -EINTR as soon as an
+    // interrupt (above) comes for `task`, also one that came before it began to sleep. Called with
+    // no lock of the process held (kernel_block_begin). The kernel's sleeps (nanosleep,
+    // clock_nanosleep: core/task/clock.h) use it; without it, they wait on a blocker, as precise as
+    // the host's condition variables.
+    int (*sleep_until)(struct KernelTask *task, int64_t deadline_ns);
 } HostThread;
 
 typedef enum {
@@ -127,10 +138,78 @@ typedef struct HostAsync {
     int (*watch)(struct KernelProcess *process, const struct GuestFdResource *resource, int async);
 } HostAsync;
 
+// The address space's mappings, which the worker keeps with the execution backend's view of them
+// (KernelProcess.memory): mmap(2) and its kin, with Linux's arguments, for `task` of the process.
+// Each returns what the system call returns, or a negative Linux errno. Called with the locks of
+// the call's class held (core/syscall_table.h). A member left out makes its calls ENOSYS.
+typedef struct HostMem {
+    int64_t (*map)(struct KernelTask *task, const uint64_t args[6]);
+    int64_t (*unmap)(struct KernelTask *task, uint64_t address, uint64_t size);
+    // For a debugger's store into code too (core/task/remote.c): then `task` may be a stand-in of
+    // the process that has nothing but `process`, and the worker reads nothing else of it.
+    int64_t (*protect)(struct KernelTask *task, uint64_t address, uint64_t size, uint64_t prot);
+    int64_t (*remap)(struct KernelTask *task, const uint64_t args[6]);
+    int64_t (*advise)(struct KernelTask *task, uint64_t address, uint64_t size, uint64_t advice);
+    int64_t (*mincore)(struct KernelTask *task, uint64_t address, uint64_t size, uint64_t vector);
+    int64_t (*sync)(struct KernelTask *task, uint64_t address, uint64_t size, uint64_t flags);
+    // The program break (brk(2)): the new one, or the old one when `address` cannot be it.
+    uint64_t (*brk)(struct KernelTask *task, uint64_t address);
+    // Maps open file `file` as mmap(2) (`args`, whose descriptor is unused) maps a descriptor's:
+    // what shmat does with a System V segment's file (core/ipc/sysvipc.h). Called with the address
+    // space locked for writing.
+    int64_t (*map_file)(struct KernelTask *task, const struct GuestFdResource *file, const uint64_t args[6]);
+    // Whether x86-64's mmap with MAP_FIXED_NOREPLACE at `args` would land on a mapping the host
+    // keeps that the guest's regions do not show. Called with the address space read-locked.
+    int (*noreplace_collision)(struct KernelTask *task, const uint64_t args[6]);
+    // memfd_create(2) where the instance keeps no tmpfs of its own (core/fs/tmpfs.h).
+    int64_t (*memfd_create)(struct KernelTask *task, uint64_t name, uint64_t flags);
+} HostMem;
+
+// What makes and changes the worker's guest tasks: their host threads and processes, the
+// engine's registers that a GuestContext does not hold, and what the host keeps per thread. With
+// Linux's arguments, for `task`, the calling thread; each returns what the system call returns, or
+// a negative Linux errno. A member left out makes its calls ENOSYS.
+typedef struct HostTask {
+    // A new thread (KernelCloneArgs in `args`, core/task/sys_task.h) or process: core/ checks the
+    // request, writes the tids and keeps the process table (kernel_clone_task).
+    int64_t (*clone_thread)(struct KernelTask *task, const uint64_t args[6]);
+    int64_t (*fork)(struct KernelTask *task, const uint64_t args[6]);
+    int64_t (*execve)(struct KernelTask *task, const uint64_t args[6]);
+    // futex(2), but for the PI commands where core/ keeps the futex words (core/event/futex.h).
+    int64_t (*futex)(struct KernelTask *task, const uint64_t args[6]);
+    // set_tid_address(2)'s word, which the worker clears and wakes as the thread ends; core/
+    // answers the tid.
+    int64_t (*set_tid_address)(struct KernelTask *task, uint64_t address);
+    // arch_prctl(2), x86-64's.
+    int64_t (*arch_prctl)(struct KernelTask *task, uint64_t code, uint64_t address);
+    // The thread pointer registers of `task` that a GuestContext does not hold, x86-64's FS and GS
+    // bases: read into `bases`, or set from them (core/task/ptrace.c).
+    void (*thread_bases)(struct KernelTask *task, int set, uint64_t bases[2]);
+    // prlimit64(2) of the calling process (pid 0 or its own), for a worker that keeps limits of
+    // its own; without it core/ answers as Linux's defaults.
+    int64_t (*prlimit)(struct KernelTask *task, const uint64_t args[6]);
+    // The host's resource usage (KernelHostUsage, core/task/clock.h): what getrusage(2) and
+    // times(2) report. Without it they fail with ENOSYS.
+    int (*usage)(struct KernelTask *task, int who, struct KernelRusage *out);
+    // Test-only (core/guest.h, GUEST_TEST_IOCTL_*): args[0] GUEST_TEST_HOST_HANDLE answers the host
+    // handle of descriptor args[1]; GUEST_TEST_IMPORT imports host handle args[3] of guest process
+    // args[2] (Instance.import_handle) as a new descriptor. A worker that does not enable it leaves
+    // it out or answers -ENOSYS, and the ioctl goes to the file as any other.
+    int64_t (*test_handle)(struct KernelTask *task, const uint64_t args[6]);
+    // This worker can run a synchronous child sharing its filesystem context (CLONE_VFORK with
+    // CLONE_VM, CLONE_FS: core/task/vfork.h).
+    int clone_fs_vfork;
+} HostTask;
+
 typedef struct Host {
     const HostThread *thread;
     const HostProc *proc;
-    const HostAsync *async; // optional
+    const HostAsync *async;           // optional
+    const HostMem *mem;               // the worker's
+    const HostTask *task;             // the worker's
+    // poll, select, epoll, eventfd and inotify over the process's descriptors (core/fd/fd_events.h).
+    // Each member optional: a NULL one makes its calls ENOSYS.
+    const struct GuestFdEventOps *events;
 } Host;
 
 #endif

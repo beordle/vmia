@@ -55,7 +55,9 @@ static void test_mapping(KernelTmpFs *fs) {
     CHECK_EQ(file.ops->ftruncate(file.metadata, 8192), 0);
     int64_t handle;
     uint64_t capacity, inode;
-    CHECK_EQ(file.ops->memory_object(file.metadata, 8192, &handle, &capacity, &inode), 0);
+    uint64_t offset = 0;
+    CHECK_EQ(file.ops->memory_object(file.metadata, 8192, &offset, &handle, &capacity, &inode), 0);
+    CHECK_EQ(offset, 0);
     CHECK(inode != 0 && capacity >= 8192);
     unsigned char *view = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, (int)handle, 0);
     CHECK(view != MAP_FAILED);

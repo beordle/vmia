@@ -23,8 +23,11 @@
 #include "abi/guest_abi.h"
 #include "arch/x86_64/shadow_abi.h"
 #include "host/posix/errno_map.h"
+#include "core/util/debug_options.h"
 #include "core/event/kernel_lock.h"
+#include "core/host_sync.h"
 #include "core/host.h"
+#include "core/snapshot/lazy.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 #include "engine/shadow/x86_64_internal.h"
@@ -175,21 +178,42 @@ static int protect_page(void *context, uint64_t page, int writable) {
 static _Noreturn void fault(void *context, uint64_t rip, X86ShadowFault kind) {
     (void)context;
     int signal = kind == X86_SHADOW_FAULT_ILLEGAL ? SIGILL : SIGSEGV;
-    fprintf(stderr, "elfrun: x86_64 guest fault (%s) at 0x%llx\n",
+    fprintf(stderr, "vmia: x86_64 guest fault (%s) at 0x%llx\n",
             kind == X86_SHADOW_FAULT_INTERNAL ? "translation failed" : kind == X86_SHADOW_FAULT_ILLEGAL
                 ? "illegal instruction" : "invalid execution address", (unsigned long long)rip);
     _exit(kind == X86_SHADOW_FAULT_INTERNAL ? 126 : 128 + signal);
 }
 
 static _Noreturn void unsupported_compat_mode(uint64_t rip) {
-    fprintf(stderr, "elfrun: 32-bit x86 compatibility mode is unavailable (guest RIP %#llx)\n",
+    fprintf(stderr, "vmia: 32-bit x86 compatibility mode is unavailable (guest RIP %#llx)\n",
             (unsigned long long)rip);
     _exit(126);
 }
 
-static int random_bytes(void *buffer, size_t size) {
-    arc4random_buf(buffer, size);
-    return 0;
+// The general registers of a thread a host signal interrupted, as the engine names them, and back.
+static void host_registers(GuestContext *regs, const _STRUCT_X86_THREAD_STATE64 *ts) {
+    *regs = (GuestContext){.r8 = ts->__r8, .r9 = ts->__r9, .r10 = ts->__r10, .r11 = ts->__r11,
+        .r12 = ts->__r12, .r13 = ts->__r13, .r14 = ts->__r14, .r15 = ts->__r15,
+        .rdi = ts->__rdi, .rsi = ts->__rsi, .rbp = ts->__rbp, .rbx = ts->__rbx, .rdx = ts->__rdx,
+        .rax = ts->__rax, .rcx = ts->__rcx, .rsp = ts->__rsp, .rip = ts->__rip, .rflags = ts->__rflags};
+}
+
+static void set_host_registers(_STRUCT_X86_THREAD_STATE64 *ts, const GuestContext *regs) {
+    ts->__r8 = regs->r8; ts->__r9 = regs->r9; ts->__r10 = regs->r10; ts->__r11 = regs->r11;
+    ts->__r12 = regs->r12; ts->__r13 = regs->r13; ts->__r14 = regs->r14; ts->__r15 = regs->r15;
+    ts->__rdi = regs->rdi; ts->__rsi = regs->rsi; ts->__rbp = regs->rbp; ts->__rbx = regs->rbx;
+    ts->__rdx = regs->rdx; ts->__rax = regs->rax; ts->__rcx = regs->rcx; ts->__rsp = regs->rsp;
+    ts->__rip = regs->rip; ts->__rflags = regs->rflags;
+}
+
+void darwin_x86_shadow_interrupted(void *context) {
+    X86ThreadState *current = pthread_getspecific(state_key);
+    if (!current) return;
+    x86_shadow_request_safe_point(current);
+    _STRUCT_X86_THREAD_STATE64 *ts = &((ucontext_t *)context)->uc_mcontext->__ss;
+    GuestContext regs;
+    host_registers(&regs, ts);
+    if (x86_shadow_steer(current, &regs)) set_host_registers(ts, &regs);
 }
 
 static void on_fault(int signal_number, siginfo_t *info, void *context) {
@@ -197,6 +221,21 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
     _STRUCT_X86_THREAD_STATE64 *ts = &uc->uc_mcontext->__ss;
     X86ThreadState *current = pthread_getspecific(state_key);
     if (!current) goto fatal;
+    if ((signal_number == SIGSEGV || signal_number == SIGBUS) && current->engine &&
+        current->engine->host.memory && snapshot_lazy_active(current->engine->host.memory->lazy)) {
+        if (snapshot_lazy_fault(current->engine->host.memory->lazy, (uintptr_t)info->si_addr) == 1)
+            return;
+    }
+    if (signal_number == SIGTRAP && (info->si_code == TRAP_TRACE || (ts->__rflags & 0x100))) {
+        // A step toward a safe point (darwin_x86_shadow_interrupted). On Rosetta 2, a TF
+        // single-step trap can arrive with si_code != TRAP_TRACE while RFLAGS.TF is set.
+        // The guest itself cannot single-step here: a trap flag it set is dropped, as on Linux.
+        GuestContext regs;
+        host_registers(&regs, ts);
+        if (!x86_shadow_steer(current, &regs)) regs.rflags &= ~(uint64_t)0x100; // RFLAGS.TF
+        set_host_registers(ts, &regs);
+        return;
+    }
     int write_bus = signal_number == SIGBUS && uc->uc_mcontext->__es.__trapno == 14 &&
                     (uc->uc_mcontext->__es.__err & 2);
     if ((signal_number == SIGSEGV && info->si_code == SEGV_ACCERR) || write_bus) {
@@ -220,10 +259,8 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
         if (watched) return;
     }
     private_retry_pc = 0;
-    GuestContext regs = {.r8 = ts->__r8, .r9 = ts->__r9, .r10 = ts->__r10, .r11 = ts->__r11,
-        .r12 = ts->__r12, .r13 = ts->__r13, .r14 = ts->__r14, .r15 = ts->__r15,
-        .rdi = ts->__rdi, .rsi = ts->__rsi, .rbp = ts->__rbp, .rbx = ts->__rbx, .rdx = ts->__rdx,
-        .rax = ts->__rax, .rcx = ts->__rcx, .rsp = ts->__rsp, .rip = ts->__rip, .rflags = ts->__rflags};
+    GuestContext regs;
+    host_registers(&regs, ts);
     X86ShadowSignal event = {.signal = darwin_darwin_to_linux_sig(signal_number), .code = info->si_code,
         .address = (uintptr_t)info->si_addr, .after = signal_number == SIGTRAP};
     // The x86 exception record, where Rosetta gives one that fits the signal (it may omit it).
@@ -237,11 +274,7 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
         event.error = uc->uc_mcontext->__es.__err;
     }
     if (x86_shadow_catch_fault(current, &regs, &event)) {
-        ts->__r8 = regs.r8; ts->__r9 = regs.r9; ts->__r10 = regs.r10; ts->__r11 = regs.r11;
-        ts->__r12 = regs.r12; ts->__r13 = regs.r13; ts->__r14 = regs.r14; ts->__r15 = regs.r15;
-        ts->__rdi = regs.rdi; ts->__rsi = regs.rsi; ts->__rbp = regs.rbp; ts->__rbx = regs.rbx;
-        ts->__rdx = regs.rdx; ts->__rax = regs.rax; ts->__rcx = regs.rcx; ts->__rsp = regs.rsp;
-        ts->__rip = regs.rip; ts->__rflags = regs.rflags;
+        set_host_registers(ts, &regs);
         return;
     }
 fatal:;
@@ -286,8 +319,8 @@ const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *pol
         .unlock_memory = host_of->unlock_memory,
         .plain_xsave = plain_xsave,
         .policy = *policy,
-        .insn = {.random = random_bytes},
-        .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
+        .insn = {.random = host_random_bytes},
+        .trace = debug_option("shadow-trace") != NULL,
     };
     if (!(shadow = x86_shadow_init(&host))) return "cannot start the x86_64 shadow engine";
     *engine = shadow;

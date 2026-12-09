@@ -403,6 +403,13 @@ __attribute__((used)) static _Noreturn void run(const uintptr_t *stack) {
     CHECK(stack[0] == 3, 21);
     const char *mode = (const void *)stack[2];
     const char *path = (const void *)stack[3];
+    if (*mode == 'h') {
+        // hold: the first process of a named instance (tests/elf-runtime/backends.py,
+        // MacosInstance), until its standard input ends.
+        char byte;
+        while (CALL(READ, 0, P(&byte), 1) > 0) {}
+        stop(0);
+    }
     if (*mode == 'f') {
         long child = invoke(CLONE, 17, 0, 0, 0);
         CHECK(child >= 0, 22);

@@ -236,7 +236,7 @@ overlay 根（`ELFRUN_ROOT` 为 lower，`ELFRUN_ROOT_UPPER` 为空的 upper）�
 - `core/fs/listing.c`：`kernel_fs_list`、`kernel_fs_list_open`，overlay 读各层和索引填目录共用。
 - Linux（`worker/linux_x86_64.c`）：`ELFRUN_ROOT_CACHE=immutable` 用 `kernel_indexfs_init_layer` 包住 `ELFRUN_ROOT` 的 `dir_fs`；`host/posix/dir_fs.c` 加 `open_whole`。
 - Windows（`host/win32/mounts.c`）：`--mount ...:immutable` 经 `OPTION_MOUNT_IMMUTABLE` 和挂载记录传给 worker 和 fork 的子进程，用索引包住 `windows_dir_fs`。
-- macOS（`host/darwin/rootfs.c`、`proxy_fs.c`）：launcher 在 `ROOTFS_MOUNTS` 的回答里加 `immutable` 位，worker 用索引包住根的 `proxy_fs`，名字和 stat 不再每次经 broker 往返。这样的根里不能 bind 或 connect guest 的 Unix socket（本来也是只读的）。只编译检查过（检查 G）。
+- macOS（`host/darwin/rootfs.c`、`proxy_fs.c`）：launcher 在 `ROOTFS_MOUNTS` 的回答里加 `immutable` 位（后来成了每个挂载的 `ROOTFS_IMMUTABLE` 标志，31-cli.md"挂载"），worker 用索引包住根的 `proxy_fs`，名字和 stat 不再每次经 broker 往返。这样的根里不能 bind 或 connect guest 的 Unix socket（本来也是只读的）。只编译检查过（检查 G）。
 
 ### 测试
 

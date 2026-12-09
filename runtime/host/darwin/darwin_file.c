@@ -243,8 +243,8 @@ static int64_t terminal_ioctl(DarwinFile *file, uint32_t request, void *argument
         if ((kflags & KOPEN_ACCMODE) != KOPEN_WRONLY && !(kflags & KOPEN_NOCTTY))
             kernel_terminal_opened(kernel_current, &peer);
         // The calling process's table (several guest processes may run in this host process).
-        GuestFdTable *table =
-            kernel_current && kernel_current->syscall_host ? kernel_current->syscall_host->files : host.table;
+        GuestFdTable *table = kernel_current ? kernel_process_fds(kernel_current->process) : NULL;
+        if (!table) table = host.table;
         return guest_fd_add(table, peer, kflags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
     }
     // TIOCSCTTY, TIOCNOTTY, TIOCGPGRP, TIOCSPGRP and TIOCGSID are the process table's
@@ -665,9 +665,7 @@ int darwin_stream_file(int fd, GuestFdResource *out) {
     return wrap(fd, NULL, GUEST_FILE_STREAM, out);
 }
 
-int darwin_standard_file(int stream, GuestFdResource *out) {
-    int fd = fcntl(stream, F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);
-    if (fd < 0) return failure();
+int darwin_standard_file(int fd, int stream, GuestFdResource *out) {
     int error = darwin_stream_file(fd, out);
     if (!error) ((DarwinFile *)out->metadata)->standard = stream;
     return error;
@@ -685,23 +683,16 @@ static int wrap_pipe_end(int fd, uint64_t id, int write_end, GuestFdResource *ou
     return error;
 }
 
-int darwin_pipe_files(const int ends[2], GuestFdResource resources[2]) {
-    if (last_pipe == INT64_MAX) { close(ends[0]); close(ends[1]); return -LINUX_EOVERFLOW; }
-    uint64_t id = ++last_pipe;
-    int error = wrap_pipe_end(ends[0], id, 0, &resources[0]);
-    if (error) { close(ends[1]); return error; }
-    error = wrap_pipe_end(ends[1], id, 1, &resources[1]);
-    if (error) guest_resource_close(resources[0]);
-    return error;
-}
-
 static int restore_standard(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
                             GuestFdResource *out) {
     (void)restore;
     KernelSnapshotHostStream stream;
     int error = kernel_snapshot_get_host_stream(in, version, &stream);
     if (error) return error;
-    error = darwin_standard_file((int)stream.stream, out);
+    // The restored worker's own stream stays: each guest file of it has a copy.
+    int fd = stream.stream <= 2 ? fcntl((int)stream.stream, F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD) : -1;
+    if (fd < 0) return stream.stream <= 2 ? failure() : -LINUX_EINVAL;
+    error = darwin_standard_file(fd, (int)stream.stream, out);
     if (!error) {
         error = file_set_flags(out->metadata, stream.flags);
         if (error) guest_resource_close(*out);

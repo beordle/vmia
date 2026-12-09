@@ -3,6 +3,7 @@
 #include "core/task/inprocess.h"
 #include "core/linux_errno.h"
 #include "core/instance/instance.h"
+#include "core/task/ptrace.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/timer.h"
@@ -31,12 +32,12 @@ int kernel_inprocess_end_signal(KernelInprocess *inprocess, KernelProcess *proce
 
 // A new process for `task` (its pid `pid`): the host's empty one, with a copy of the state of the
 // process `task` runs for. 0 or a negative errno with nothing left.
-static int new_child(KernelInprocess *inprocess, KernelTask *task, const GuestHost *host, int32_t pid, uint64_t flags,
+static int new_child(KernelInprocess *inprocess, KernelTask *task, int32_t pid, uint64_t flags,
                      KernelInprocessChild *child) {
     const KernelInprocessOps *ops = inprocess->ops;
     int error = ops->process_new(inprocess->context, task, child);
     if (error) return error;
-    error = kernel_process_fork_state(task, host, child->process, child->task, child->files, child->kernel_files, flags);
+    error = kernel_process_fork_state(task, child->process, child->task, child->files, child->kernel_files, flags);
     if (error) {
         ops->process_release(inprocess->context, child);
         return error;
@@ -66,11 +67,11 @@ static int64_t start(KernelInprocess *inprocess, KernelInprocessChild *child, in
     return thread;
 }
 
-int64_t kernel_inprocess_fork(KernelInprocess *inprocess, KernelTask *task, const GuestHost *host,
-                              const KernelCloneArgs *request, int32_t pid) {
+int64_t kernel_inprocess_fork(KernelInprocess *inprocess, KernelTask *task, const KernelCloneArgs *request,
+                              int32_t pid) {
     const KernelInprocessOps *ops = inprocess->ops;
     KernelInprocessChild child = {0};
-    int error = new_child(inprocess, task, host, pid, request->flags, &child);
+    int error = new_child(inprocess, task, pid, request->flags, &child);
     if (error) return error;
     MmSpace from = ops->space(inprocess->context, task->process), to = ops->space(inprocess->context, child.process);
     error = mm_fork_copy(&to, &from);
@@ -88,17 +89,19 @@ int64_t kernel_inprocess_fork(KernelInprocess *inprocess, KernelTask *task, cons
     return inprocess->host;
 }
 
-int64_t kernel_inprocess_exec(KernelInprocess *inprocess, KernelTask *task, const GuestHost *host,
-                              const KernelExec *exec, void *program) {
+int64_t kernel_inprocess_exec(KernelInprocess *inprocess, KernelTask *task, const KernelExec *exec,
+                              void *program) {
     const KernelInprocessOps *ops = inprocess->ops;
     KernelInprocessChild child = {0};
-    int error = new_child(inprocess, task, host, task->process->pid, 0, &child);
+    int error = new_child(inprocess, task, task->process->pid, 0, &child);
     if (error) return error;
     // Past the point of no return: the new program replaces the vfork child's.
     KernelItimerState real; // which execve keeps
     kernel_timers_export_real(task->process, &real);
     kernel_cpu_carry(child.process, task->process); // what the vfork child used is the program's
+    kernel_ptrace_take_over(child.task, task); // its execve, which the event carries on
     kernel_process_exec(child.task, exec);
+    kernel_ptrace_program_started(child.task);
     guest_fd_close_on_exec(child.files);
     kernel_signal_on_exec(child.task);
     kernel_timers_import_real(child.process, &real);
@@ -123,9 +126,6 @@ void kernel_inprocess_end(KernelInprocess *inprocess, KernelInprocessChild *chil
     KernelTask *caller = kernel_current;
     kernel_current = &holder;
     kernel_lock_acquire(&holder, KSYS_LOCK_ALL);
-    // A host whose own lock is the process's (KERNEL_LOCKS_HOST: macOS, one for the host process)
-    // takes it here: the dispatcher's classes take none there. Nothing in the other modes.
-    kernel_lock_host(&holder);
     KernelProcessTable *table = kernel_process_table(process);
     if (table) kernel_ptable_begin_exit(table, process->pid);
     kernel_process_fork_release(process, child->files, child->kernel_files); // its descriptors first
