@@ -30,9 +30,12 @@ enum {
     EGL_HEIGHT_VAL = 0x3056,
     EGL_CONTEXT_CLIENT_VERSION_VAL = 0x3098,
     EGL_OPENGL_ES_API_VAL = 0x30A0,
+    EGL_PLATFORM_SURFACELESS_MESA_VAL = 0x31DD,
 };
 
 typedef EGLDisplay (*EglGetDisplayFn)(void *);
+typedef EGLDisplay (*EglGetPlatformDisplayFn)(EGLenum, void *, const intptr_t *);
+typedef EGLDisplay (*EglGetPlatformDisplayExtFn)(EGLenum, void *, const EGLint *);
 typedef EGLBoolean (*EglInitializeFn)(EGLDisplay, EGLint *, EGLint *);
 typedef EGLBoolean (*EglTerminateFn)(EGLDisplay);
 typedef EGLBoolean (*EglBindAPIFn)(EGLenum);
@@ -120,9 +123,23 @@ LinuxGles *linux_gles_start(char *why, size_t why_cap) {
     l->dpy = l->get_display(NULL);
     EGLint maj = 0, min = 0;
     if (!l->dpy || !l->initialize(l->dpy, &maj, &min)) {
-        if (why && why_cap) snprintf(why, why_cap, "eglInitialize failed on host display");
-        linux_gles_stop(l);
-        return NULL;
+        // Headless fallback: try EGL_PLATFORM_SURFACELESS_MESA (Mesa llvmpipe / software / headless DRM).
+        l->dpy = NULL;
+        EglGetPlatformDisplayFn get_plat = NULL;
+        void *gp = dlsym(egl, "eglGetPlatformDisplay");
+        if (gp) memcpy(&get_plat, &gp, sizeof(gp));
+        if (get_plat) l->dpy = get_plat(EGL_PLATFORM_SURFACELESS_MESA_VAL, NULL, NULL);
+        if (!l->dpy && l->get_proc) {
+            EglGetPlatformDisplayExtFn get_plat_ext = NULL;
+            void *gpe = l->get_proc("eglGetPlatformDisplayEXT");
+            if (gpe) memcpy(&get_plat_ext, &gpe, sizeof(gpe));
+            if (get_plat_ext) l->dpy = get_plat_ext(EGL_PLATFORM_SURFACELESS_MESA_VAL, NULL, NULL);
+        }
+        if (!l->dpy || !l->initialize(l->dpy, &maj, &min)) {
+            if (why && why_cap) snprintf(why, why_cap, "eglInitialize failed on host display");
+            linux_gles_stop(l);
+            return NULL;
+        }
     }
     l->bind_api(EGL_OPENGL_ES_API_VAL);
     EGLint cfg_attrs[] = {
@@ -132,12 +149,22 @@ LinuxGles *linux_gles_start(char *why, size_t why_cap) {
         EGL_NONE_VAL,
     };
     EGLint ncfg = 0;
+    int has_pbuf = 1;
     if (!l->choose_config(l->dpy, cfg_attrs, &l->cfg, 1, &ncfg) || ncfg < 1) {
-        if (why && why_cap) snprintf(why, why_cap, "eglChooseConfig failed");
-        linux_gles_stop(l);
-        return NULL;
+        // Surfaceless contexts (EGL_KHR_surfaceless_context) do not require PBUFFER_BIT.
+        EGLint sl_attrs[] = {
+            EGL_RENDERABLE_TYPE_VAL, EGL_OPENGL_ES3_BIT_VAL,
+            EGL_RED_SIZE_VAL, 8, EGL_GREEN_SIZE_VAL, 8, EGL_BLUE_SIZE_VAL, 8, EGL_ALPHA_SIZE_VAL, 8,
+            EGL_NONE_VAL,
+        };
+        has_pbuf = 0;
+        if (!l->choose_config(l->dpy, sl_attrs, &l->cfg, 1, &ncfg) || ncfg < 1) {
+            if (why && why_cap) snprintf(why, why_cap, "eglChooseConfig failed");
+            linux_gles_stop(l);
+            return NULL;
+        }
     }
-    if (l->create_pbuf) {
+    if (has_pbuf && l->create_pbuf) {
         EGLint pb_attrs[] = {EGL_WIDTH_VAL, 1, EGL_HEIGHT_VAL, 1, EGL_NONE_VAL};
         l->pbuf = l->create_pbuf(l->dpy, l->cfg, pb_attrs);
     }

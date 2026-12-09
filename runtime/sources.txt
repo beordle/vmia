@@ -13,7 +13,7 @@ target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 a
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 # macOS's vmia (host/darwin/launch.c): the command, and the worker of its instances, whose copy in
 # ELFRuntimeWorker.app is signed into the App Sandbox (build.sh). The x86-64 one, which Rosetta runs,
-# is its own worker (build_rosetta_macos.sh).
+# is its own worker (build_macos_rosetta.sh).
 target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
 target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 abi-darwin darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
@@ -21,7 +21,7 @@ target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-ser
 # aarch64-ios.
 target ios-aarch64-worker: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 ios-worker gpu-gles-native gpu-ios display-kernel display-headless display-darwin fetch fetch-darwin
 # Optional: 32-bit (WoW64) code of that worker run on Unicorn, linked in only with VMIA_X86_COMPAT_UNICORN
-# (build_rosetta_macos.sh).
+# (build_macos_rosetta.sh).
 target darwin-x86_64-compat: macos-x86_64-compat
 
 # Tests: tests/linux (the instance broker, the system call filter), tests/windows (the Windows host
@@ -206,7 +206,7 @@ include host/wasm
 [engine-test-support]
 include host/posix
 core/util/sha256.c
-host/posix/gdb_rsp_host.c
+host/common/gdb_rsp_host.c
 core/mm/guest_memory.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
@@ -234,12 +234,13 @@ host/darwin/host_sync.c
 host/posix/kernel_thread.c
 host/posix/host_memory.c
 host/posix/host_net.c
-host/posix/gdb_rsp_host.c
+host/common/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/pty_bridge.c
 host/posix/snapshot_lazy.c
-host/posix/postcopy_tcp.c
+host/posix/snapshot_session.c
+host/common/postcopy_tcp.c
 
 [host-linux]
 include host/posix
@@ -248,15 +249,14 @@ host/posix/kernel_thread.c
 host/linux/host_wake.c
 host/posix/host_memory.c
 host/posix/host_net.c
-host/posix/gdb_rsp_host.c
+host/common/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
 host/posix/snapshot_lazy.c
-host/posix/postcopy_tcp.c
+host/posix/snapshot_session.c
+host/common/postcopy_tcp.c
 host/posix/host_file.c
 host/posix/pty_bridge.c
-host/posix/snapshot_lazy.c
-host/posix/postcopy_tcp.c
 host/linux/snapshot_lazy.c
 host/posix/serial.c
 host/posix/host_events.c
@@ -275,6 +275,9 @@ host/nommu/guest_stdio.c
 host/nommu/snapshot_lazy.c
 host/nommu/host_memory.c
 host/nommu/host_system.c
+host/nommu/map_file.c
+host/nommu/mem_ops.c
+host/nommu/paged_space.c
 
 [host-wasm]
 include host/wasm
@@ -299,7 +302,7 @@ include host/win32
 host/win32/host_sync.c
 host/win32/host_memory.c
 host/win32/host_net.c
-host/win32/gdb_rsp_host.c
+host/common/gdb_rsp_host.c
 
 # A host's services that need no engine, which its tests (tests/linux, tests/windows) build with
 # core/ alone: the instance broker (and the audio it serves), host processes, files, pipes, threads
@@ -308,6 +311,7 @@ host/win32/gdb_rsp_host.c
 host/linux/broker.c
 host/posix/control.c
 host/linux/host_process.c
+host/linux/sandbox.c
 host/linux/syscall_filter.c
 host/linux/zygote.c
 
@@ -315,7 +319,7 @@ host/linux/zygote.c
 host/win32/nt.c
 host/win32/host_file.c
 host/win32/snapshot_lazy.c
-host/win32/postcopy_tcp.c
+host/common/postcopy_tcp.c
 host/win32/file_locks.c
 host/win32/dir_fs.c
 host/win32/unnamed.c
@@ -646,6 +650,7 @@ third_party/mbedtls/library/sha512.c
 # (host/darwin/rootfs.h), and the worker's start record.
 [macos-instance]
 host/darwin/launch.c
+host/darwin/sandbox.c
 host/darwin/worker_start.c
 host/posix/control.c
 host/darwin/instance.c

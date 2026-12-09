@@ -2,6 +2,7 @@
 #define VMIA_CORE_NET_UEVENT_H
 
 #include "core/event/wake.h"
+#include "core/instance/slot_pool.h"
 #include "core/instance/instance_limits.h"
 #include "core/types.h"
 
@@ -68,7 +69,8 @@ typedef struct {
     uint32_t packets_used; // never used beyond
     uint32_t next_port;   // the last port autobind handed out
     uint32_t reserved;
-    KernelNetlinkRecord records[KERNEL_OBJECTS];
+    KERNEL_SLOT_POOL_STORAGE(record_pool, KERNEL_NETLINK_SOCKETS);
+    KernelNetlinkRecord records[KERNEL_NETLINK_SOCKETS];
     KernelNetlinkPacket packets[KERNEL_NETLINK_PACKETS];
 } KernelNetlinkShared;
 

@@ -39,10 +39,12 @@ const audio = query.has('audio');
 const audioPlayer = audio ? new WebAudioPlayer() : null;
 globalThis.vmiaAudio = audioPlayer;
 const restoreUrl = query.get('restore') || undefined;
+const postcopyUrl = query.get('postcopy') || undefined;
+const liveMigrated = Boolean(restoreUrl || postcopyUrl);
 const fit = new FitAddon();
 terminal.loadAddon(fit);
 terminal.open(document.getElementById('terminal'));
-if (restoreUrl) terminal.options.convertEol = true;
+if (liveMigrated) terminal.options.convertEol = true;
 fit.fit();
 
 const worker = new Worker(new URL('worker.mjs', import.meta.url), {type: 'module'});
@@ -53,7 +55,7 @@ const encoder = new TextEncoder();
 // translate CR to LF and locally echo lines to the terminal.
 let pipeLine = '';
 terminal.onData(text => {
-  if (!restoreUrl) {
+  if (!liveMigrated) {
     worker.postMessage({type: 'input', bytes: encoder.encode(text)});
     return;
   }
@@ -171,7 +173,7 @@ if (pushBackBtn) {
 
 const settings = {isolated: self.crossOriginIsolated, wisp: relay, dns, aot: query.get('aot'),
                   preload: query.get('preload'), translate: query.get('translate'),
-                  restore: restoreUrl, lazyRoot: query.get('lazy-root')};
+                  restore: restoreUrl, postcopy: postcopyUrl, lazyRoot: query.get('lazy-root')};
 if (gui) startDesktop();
 else worker.postMessage({type: 'start', gpu, audio, cols: terminal.cols, rows: terminal.rows, ...settings});
 

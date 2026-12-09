@@ -196,3 +196,19 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
   在满时仍然就地等（34 第 13.1 节）。
 - 快照：描述符是 core 伪终端的进程不能快照（`vmia snapshot` 说 `descriptor N (/dev/pts/M) cannot be saved`），行规程的状态还没有存的格式。
 - `stat` 的时间是 0。
+
+## 7. 单文件 HTML 分发（`VMIAHTML1`）
+
+`runtime/tools/build_html.py`（也可经由 `sh runtime/tools/build_web.sh --single-file OUT.html` 调用）把 `vmia.wasm`、`vmia.mjs`、`WispNetwork`、`xterm.js` 与可选的 `rootfs.pack` / `VMIASNAP` 快照打成一个零外部依赖、固定 4 KiB 对齐偏移的单文件 HTML5，供离线 `file://` 双击（无 COOP/COEP、零 HTTP 服务器）或 HTTPS 静态托管复用：
+
+| 槽位 | 固定偏移 | 对齐/大小 | 内容 |
+| --- | --- | --- | --- |
+| `shell` | `0x00000000` | 固定 512 KiB | HTML5 + CSS + `xterm.js` + `vmia.mjs` + `WispNetwork` + Blob Worker 引导（带主线程降级、Load/拖拽 `.snap`、Snapshot 导出与 Wisp 开关） |
+| `wasm` | `0x00080000` | 固定 1.5 MiB | `<script id="vmia-wasm">` gzip+base64 的 stripped `vmia.wasm` |
+| `rootfs` | `0x00200000` | 4 KiB 对齐（可选） | `<script id="vmia-rootfs">` gzip+base64 的 `ELFROOT3` `rootfs.pack`；省略并传 `--rootfs-url` 时产出 ~2.0 MiB 轻壳（经 CORS HTTP 拉取远程镜像与 `--snap-url` 懒快照） |
+| `snap` | `rootfs` 后 4 KiB 对齐 | 4 KiB 对齐（可选） | `<script id="vmia-snap">` gzip+base64 的内嵌 `VMIASNAP` 内存快照 |
+| `footer` | `EOF - 256` | 固定 256 B | `<!-- VMIAHTML1 {"v":1,...} -->` JSON 偏移与 SHA-256 目录 |
+
+- 槽位之间用合法 HTML 注释（`<!-- ... -->`）占位填充；`--patch-rootfs FILE.html NEW.pack` 在 `0x00200000` 原地替换 `rootfs`，前 2 MiB（`shell` + `wasm`）字节级不变。
+- `file://` 下浏览器发出的 WebSocket `Origin` 为 `null`；`runtime/embed/wisp/cloudflare/wrangler.jsonc` 默认 `ALLOWED_ORIGINS` 为 `https://wisp.me,null`，离线双击的 HTML 可直连 `wss://proxy.wisp.me/` 出网。
+- 回归测试：`tests/web/test_single_html.sh`（H1 固定偏移与 `--patch-rootfs`、H2 离线厚包 Chrome `file://` 启动、H3 2.0 MiB 轻壳 `file://` + 远程 CORS `--rootfs-url`、H4 页面内 Snapshot → Load `.snap` 闭环）。未验项：iOS 文件 App 无法以 Safari 打开本地 `.html`（需走 HTTPS 链接或 iOS App `WKWebView`）；桌面 Safari 实机已手动确认可打开，自动化测试目前跑在 headless Chrome。

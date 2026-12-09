@@ -7,7 +7,7 @@
 # beside it rootfs.aot and rootfs.aot.d/, the code made ahead of time of it for this vmia.wasm
 # (tools/aot_wasm_image.sh; refactor/39-aot.md, sections 7 and 10).
 #
-#   sh runtime/tools/build_web.sh [--wisp wss://RELAY/] ROOTFS OUT_DIR
+#   sh runtime/tools/build_web.sh [--wisp wss://RELAY/] [--single-file OUT.html] ROOTFS OUT_DIR
 #
 # --wisp names the site's default relay (site.json): the page's guest has a network without
 # ?wisp=, and ?wisp=off turns it off. Without --wisp there is no site.json and no default.
@@ -20,16 +20,28 @@
 set -eu
 
 relay=
-if [ "${1:-}" = --wisp ] && [ "$#" -ge 2 ]; then
-    relay=$2
-    shift 2
-    case $relay in
-        ws://*|wss://*) ;;
-        *) printf 'build_web: --wisp takes a ws:// or wss:// URL, not %s\n' "$relay" >&2; exit 2 ;;
+single_file=
+while [ "$#" -gt 0 ]; do
+    case "${1:-}" in
+        --wisp)
+            [ "$#" -ge 2 ] || { printf '%s\n' 'build_web: --wisp requires a URL' >&2; exit 2; }
+            relay=$2
+            shift 2
+            case $relay in
+                ws://*|wss://*) ;;
+                *) printf 'build_web: --wisp takes a ws:// or wss:// URL, not %s\n' "$relay" >&2; exit 2 ;;
+            esac
+            ;;
+        --single-file)
+            [ "$#" -ge 2 ] || { printf '%s\n' 'build_web: --single-file requires an output path' >&2; exit 2; }
+            single_file=$2
+            shift 2
+            ;;
+        *) break ;;
     esac
-fi
+done
 if [ "$#" -ne 2 ]; then
-    printf '%s\n' 'usage: sh runtime/tools/build_web.sh [--wisp wss://RELAY/] ROOTFS OUT_DIR' >&2
+    printf '%s\n' 'usage: sh runtime/tools/build_web.sh [--wisp wss://RELAY/] [--single-file OUT.html] ROOTFS OUT_DIR' >&2
     exit 2
 fi
 rootfs=$1
@@ -71,6 +83,7 @@ cp "$runtime/embed/web/index.html" "$runtime/embed/web/page.mjs" "$runtime/embed
     "$runtime/embed/web/desktop.mjs" "$runtime/embed/web/screen.mjs" "$runtime/embed/web/keys.mjs" \
     "$runtime/embed/web/gl.mjs" "$runtime/embed/web/webgpu_gl.mjs" "$runtime/embed/web/audio.mjs" \
     "$runtime/embed/web/translator.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/js/vmia.mjs" \
+    "$runtime/embed/js/postcopy.mjs" \
     "$runtime/embed/js/mt_worker.mjs" "$runtime/embed/js/net.mjs" "$out/"
 if [ -n "$relay" ]; then
     python3 -c 'import json, sys; print(json.dumps({"wisp": sys.argv[1]}))' "$relay" >"$out/site.json"
@@ -88,3 +101,7 @@ cp "$runtime/third_party/xterm/xterm.mjs" "$runtime/third_party/xterm/xterm.css"
     "$runtime/third_party/xterm/LICENSE-addon-fit" "$out/vendor/xterm/"
 printf 'build_web: %s (vmia.wasm %s KiB, rootfs.pack %s KiB)\n' "$out" \
     "$(($(wc -c <"$out/vmia.wasm") / 1024))" "$(($(wc -c <"$out/rootfs.pack") / 1024))"
+if [ -n "$single_file" ]; then
+    python3 "$runtime/tools/build_html.py" --wasm "$out/vmia.wasm" --rootfs "$out/rootfs.pack" \
+        ${relay:+--wisp "$relay"} -o "$single_file"
+fi

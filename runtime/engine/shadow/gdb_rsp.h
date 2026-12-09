@@ -81,7 +81,7 @@ void gdb_rsp_translate_params(uint64_t unit, const uint64_t **breakpoints, size_
                               int *single_step, uint64_t *single_step_pc);
 
 // The thread that stops or steps is `task` (its process's KernelTask; NULL for an engine without
-// tasks, such as the engine tests and tools/vtrace_darwin, whose one thread is thread 1). A thread
+// tasks, such as the engine tests and runtime/tools/vtrace_darwin, whose one thread is thread 1). A thread
 // of another guest process than the session's (the first that stopped; a fork in a guest window
 // makes the child in the same host process) neither stops nor steps.
 

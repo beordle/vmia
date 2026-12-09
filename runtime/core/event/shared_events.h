@@ -5,6 +5,7 @@
 #include "core/event/host_ready.h"
 #include "core/fd/fd_events.h"
 #include "core/instance/instance_limits.h"
+#include "core/instance/slot_pool.h"
 
 enum { KERNEL_EVENT_COUNTER = 1, KERNEL_EVENT_TIMER, KERNEL_EVENT_EPOLL };
 enum { KERNEL_EPOLL_EVENT, KERNEL_EPOLL_HOST, KERNEL_EPOLL_FIFO, KERNEL_EPOLL_UNIX };
@@ -58,6 +59,8 @@ typedef struct {
     KernelEpollObservation delivered;
     KernelEpollObservation nested; // Readiness reported to enclosing epolls.
     KernelObjectId epoll;  // the epoll it belongs to
+    uint32_t epoll_slot;   // 1-based slot of `epoll` in KernelSharedEvents.records
+    uint32_t target_slot;  // 1-based slot of `target` in KernelSharedEvents.records (for KERNEL_EPOLL_EVENT)
     KernelObjectId source; // the list it is on (KernelEpollSourceList): for a FIFO the queue, else the target
     uint32_t source_prev, source_next;
     uint8_t armed, initial_edge, exclusive, target_kind;
@@ -92,7 +95,9 @@ typedef struct {
     uint64_t host_poll_epoch;
     uint32_t watches_used, watches_free;
     uint32_t waits_used, waits_free;
-    KernelEventRecord records[KERNEL_OBJECTS];
+    uint32_t host_ready_used; // high-water mark + 1 of host_ready[] indices touched
+    KERNEL_SLOT_POOL_STORAGE(record_pool, KERNEL_EVENTS);
+    KernelEventRecord records[KERNEL_EVENTS];
     KernelHostReady host_ready[KERNEL_OBJECTS];
     KernelEpollFifoSource fifo_sources[KERNEL_INSTANCE_FIFOS];
     KernelEpollTargetSource unix_sources[KERNEL_UNIX_ENDPOINTS]; // by endpoint
@@ -103,6 +108,7 @@ typedef struct {
 
 void kernel_shared_epoll_reap(struct Instance *instance);
 void kernel_shared_epoll_host_closed(struct Instance *instance, KernelObjectId target);
+void kernel_shared_epoll_socket_local(struct Instance *instance, KernelObjectId target, uint32_t ref);
 // A shared queue changed after its lock was released. Zero direction refreshes readiness.
 void kernel_shared_epoll_fifo_changed(struct Instance *instance, KernelObjectId source, uint32_t direction,
                                       int broadcast);

@@ -91,8 +91,6 @@ typedef struct {
     KernelWakeWatch dns_watch;
     Instance *dns_watching;
     KernelWaiterQueue tcp_waiters;
-    int64_t tcp_lifetime;
-    _Atomic int tcp_attached;
     _Atomic uint32_t dial_taken; // the dial whose connection this process's host socket is (KernelSocketDial)
     // A TCP socket on the instance's loopback: what this process has of its endpoint (state->lo),
     // made at its first use; `lo_ref` is the endpoint it is of, 0 before.
@@ -118,10 +116,8 @@ int guest_socket_kernel(GuestFdResource resource) {
            !resource.ops->stat(resource.metadata, &stat) && (stat.mode & 0170000u) == 0140000u;
 }
 static int tcp_sync_transport(SocketObject *socket);
-static int tcp_activate_transport(SocketObject *socket);
 static int replace_handle(SocketObject *object, NativeSocket fresh);
 static int replace_handle_in(SocketObject *object, NativeSocket fresh, int relay_locked);
-static int tcp_park_transport(SocketObject *socket);
 
 uintptr_t guest_socket_handle(GuestFdResource resource) {
     SocketObject *socket = resource.metadata;
@@ -142,8 +138,7 @@ static void socket_state_unlock(const SocketObject *socket) {
 int64_t guest_socket_export_native(GuestFdResource resource) {
     SocketObject *socket = resource.metadata;
     socket_state_lock(socket);
-    int error = tcp_activate_transport(socket);
-    if (!error && socket->type == LINUX_STREAM) socket->state->tcp_native_exported = 1;
+    int error = tcp_sync_transport(socket);
     socket_state_unlock(socket);
     return error < 0 ? (int64_t)error : (int64_t)socket->handle;
 }
@@ -184,12 +179,10 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     SocketObject *socket = resource.metadata;
     socket_state_lock(socket);
     KernelInetNames names = socket->state->net;
-    int64_t tcp_hold = socket->state->tcp_native_hold;
     int pinned = socket->state->pin_attempted;
     uint32_t lo = atomic_load(&socket->state->lo);
     int may_linger = explicit_close && socket_is_tcp(socket) &&
                      socket->state->linger.enabled && socket->state->linger.seconds > 0;
-    if (tcp_hold && may_linger) (void)tcp_sync_transport(socket);
     socket_state_unlock(socket);
     Instance *instance = socket->instance;
     // The host process's hold goes with its last wrapper (guest_description_put): a right the host
@@ -201,18 +194,10 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     if (socket_is_tcp(socket)) kernel_wq_destroy(&socket->tcp_waiters);
     kernel_host_ready_unregister(&socket->readiness);
     egress_free(socket);
-    // The broker's hold keeps the transport alive past this description: drop the description
-    // first, so that the hold is released only once nothing in the instance has it.
-    if (tcp_hold)
-        guest_description_put(wrappers, socket->description_objects, socket->description, socket->file);
-    if (tcp_hold && !kernel_object_live(socket->description_objects, socket->description))
-        instance->release_handle(instance, tcp_hold);
-    if (socket->tcp_lifetime >= 0) close_socket((NativeSocket)socket->tcp_lifetime);
     if (may_linger) kernel_block_begin_current();
     kernel_host_net.close(socket->handle);
     if (may_linger) kernel_block_end_current();
-    if (!tcp_hold)
-        guest_description_put(wrappers, socket->description_objects, socket->description, socket->file);
+    guest_description_put(wrappers, socket->description_objects, socket->description, socket->file);
     kernel_shared_epoll_host_closed(instance, socket->description);
     if (!socket->description_objects || !kernel_object_live(socket->description_objects, socket->description)) {
         int64_t dialed = socket->status ? atomic_exchange(&socket->state->dial.hold, 0) : 0;
@@ -419,7 +404,6 @@ static int apply_tcp_options(const SocketObject *socket, NativeSocket handle) {
 static int inet_protocol(unsigned type) { return type == LINUX_DGRAM ? LINUX_UDP : LINUX_TCP; }
 
 static uint32_t filter_stream_readiness(uintptr_t native, uint32_t ready, void *context);
-static int tcp_attach_transport(void *context);
 static int tcp_prepare_transport(void *context);
 
 static uint32_t udp_shutdown_ready(const KernelSocketState *state) {
@@ -509,8 +493,16 @@ static int publish_socket_state(SocketObject *socket, Instance *instance) {
     socket->local_state.inode = socket->inode;
     socket->local_state.family = socket->family;
     socket->local_state.type = socket->type;
-    kernel_socket_state_init(instance, socket->description, &socket->local_state);
-    socket->state = &instance->inet_sockets->records[socket->description.index];
+    KernelSocketState *shared = kernel_socket_state_init(instance, socket->description, &socket->local_state);
+    if (!shared) {
+        kernel_object_put(instance->objects, socket->description);
+        socket->description = (KernelObjectId){0};
+        socket->status = NULL;
+        socket->description_objects = NULL;
+        socket->instance = NULL;
+        return -LINUX_ENFILE;
+    }
+    socket->state = shared;
     if (socket->file) socket_description_created(socket, socket->file);
     socket_watch_ready(socket, socket_ready_kind(socket));
     return 1;
@@ -528,12 +520,7 @@ int guest_socket_prepare_native_fork(GuestFdResource resource) {
     SocketObject *socket = resource.metadata;
     if (!socket_is_tcp(socket)) return share_socket(socket);
     KernelTask *task = kernel_current;
-    int shared = publish_socket_state(socket, task && task->process ? task->process->instance : NULL);
-    if (shared <= 0 || !socket->instance->hold_guarded_handle) return shared;
-    socket_state_lock(socket);
-    int error = tcp_park_transport(socket);
-    socket_state_unlock(socket);
-    return error ? error : shared;
+    return publish_socket_state(socket, task && task->process ? task->process->instance : NULL);
 }
 
 static int socket_fork_prepare(void *obj, int32_t child, int undo) {
@@ -583,7 +570,9 @@ static int adopt_socket(const GuestSockets *sockets, Instance *instance, uintptr
     KernelObjects *objects = instance ? instance->objects : NULL;
     KernelDescriptionStatus *status = kernel_description_status(objects, state.description);
     int error = 0;
-    if (!error && (!status || !instance->inet_sockets ||
+    KernelSocketState *shared_state =
+        (!error && status && instance->inet_sockets) ? kernel_socket_state_of(instance, state.description) : NULL;
+    if (!error && (!status || !shared_state ||
                    (state.family != LINUX_AF_INET && state.family != LINUX_AF_INET6) ||
                    (state.type != LINUX_STREAM && state.type != LINUX_DGRAM))) error = -LINUX_ESTALE;
     SocketObject *socket = error ? NULL : calloc(1, sizeof(*socket));
@@ -594,9 +583,9 @@ static int adopt_socket(const GuestSockets *sockets, Instance *instance, uintptr
     }
     *socket = (SocketObject){.handle = handle, .inode = state.inode, .waits = socket_waits(sockets),
                              .family = state.family, .type = state.type,
-                             .instance = instance, .tcp_lifetime = -1,
+                             .instance = instance,
                              .description_objects = objects, .description = state.description, .status = status,
-                             .state = &instance->inet_sockets->records[state.description.index]};
+                             .state = shared_state};
     if (socket_is_tcp(socket)) kernel_wq_init(&socket->tcp_waiters);
     socket_state_lock(socket);
     configure_udp_timestamp(socket);
@@ -661,7 +650,11 @@ static int right_install_adopting(const GuestSockets *sockets, Instance *instanc
     KernelObjects *objects = instance->objects;
     int error = kernel_object_hold(objects, description, objects->processes->self, 0);
     if (error) return error;
-    const KernelSocketState *shared = &instance->inet_sockets->records[description.index];
+    const KernelSocketState *shared = kernel_socket_state_of(instance, description);
+    if (!shared) {
+        kernel_object_put(objects, description);
+        return -LINUX_ESTALE;
+    }
     SocketHandoffState state = {.description = description, .inode = shared->inode,
                                 .family = shared->family, .type = shared->type};
     uintptr_t native;
@@ -682,7 +675,7 @@ static int wrap_socket(const GuestSockets *sockets, NativeSocket handle, unsigne
     SocketObject *object = malloc(sizeof(*object));
     if (!object) { close_socket(handle); return -12; }
     *object = (SocketObject){.handle = handle, .inode = (uint64_t)handle, .waits = socket_waits(sockets), .flags = flags,
-                             .family = family, .type = type, .state = &object->local_state, .tcp_lifetime = -1};
+                             .family = family, .type = type, .state = &object->local_state};
     kernel_inet_options_init(&object->local_state.options);
     if (socket_is_tcp(object)) kernel_wq_init(&object->tcp_waiters);
     configure_udp_timestamp(object);
@@ -1345,8 +1338,11 @@ static int kernel_dial(const GuestSockets *sockets, SocketObject *socket, unsign
     if (error) return error;
     KernelSocketState initial = {.family = family, .type = LINUX_STREAM,
                                  .dial = {.serial = 1, .state = KERNEL_SOCKET_DIAL_PENDING}};
-    kernel_socket_state_init(instance, id, &initial);
-    KernelSocketState *state = &instance->inet_sockets->records[id.index];
+    KernelSocketState *state = kernel_socket_state_init(instance, id, &initial);
+    if (!state) {
+        kernel_object_put(instance->objects, id);
+        return -LINUX_ENFILE;
+    }
     KernelWakeWatch watch = {0};
     kernel_wake_watch(instance->wake, &watch, &state->changed);
     error = instance->dial(instance, id, 1, KERNEL_SOCKS5_CONNECT, family, destination);
@@ -2438,83 +2434,14 @@ static int replace_handle_in(SocketObject *object, NativeSocket fresh, int relay
 
 static int replace_handle(SocketObject *object, NativeSocket fresh) { return replace_handle_in(object, fresh, 0); }
 
-// A TCP socket that has yet to listen or connect is kept at the broker across fork, so that no
-// process's copy of the host socket holds its port by itself; the process that listens or connects
-// first takes it back (tcp_activate_transport). Only where the host can move a socket in place of
-// another (KernelHostNet.move) and the instance keeps guarded holds (macOS).
-static int tcp_park_transport(SocketObject *socket) {
-    if (!kernel_host_net.move) return 0;
-    KernelSocketState *state = socket->state;
-    if (state->tcp_native_hold) return tcp_sync_transport(socket);
-    if (state->listening || state->connecting || state->connected_stream || socket->egress || egress_handler() ||
-        state->tcp_native_exported || !kernel_object_exclusive(socket->description_objects, socket->description))
-        return 0;
-    NativeSocket placeholder;
-    int error = open_inet_handle(socket->family, LINUX_STREAM, &placeholder);
-    if (error) return error;
-    int64_t hold = 0, lifetime = -1;
-    Instance *instance = socket->instance;
-    error = instance->hold_guarded_handle(instance, socket->handle, &hold, &lifetime);
-    if (!error) error = kernel_host_net.move(placeholder, socket->handle);
-    close_socket(placeholder);
-    if (error) {
-        if (hold) instance->release_handle(instance, hold);
-        if (lifetime >= 0) close_socket((NativeSocket)lifetime);
-        return error;
-    }
-    socket->tcp_lifetime = lifetime;
-    state->tcp_native_hold = hold;
-    return 0;
-}
-
 // The relay's KernelHostReadyPrepare of a TCP socket (socket_watch_ready).
 static int tcp_prepare_transport(void *context) {
-    SocketObject *socket = context;
-    int taken = dial_replace(socket, 1);
-    if (taken < 0) return taken;
-    return socket->instance->hold_guarded_handle ? tcp_attach_transport(socket) : 0;
-}
-
-static int tcp_attach_transport(void *context) {
-    SocketObject *socket = context;
-    if (kernel_host_net.move && atomic_load(&socket->state->tcp_native_active) && !atomic_load(&socket->tcp_attached)) {
-        Instance *instance = socket->instance;
-        int64_t native;
-        int error = instance->fetch_handle(instance, socket->state->tcp_native_hold, 0, &native);
-        if (error) return error;
-        error = kernel_host_net.move((NativeSocket)native, socket->handle);
-        close_socket((NativeSocket)native);
-        if (error) return error;
-        atomic_store(&socket->tcp_attached, 1);
-    }
-    return 0;
+    int taken = dial_replace(context, 1);
+    return taken < 0 ? taken : 0;
 }
 
 static int tcp_sync_transport(SocketObject *socket) {
-    if (dial_state(socket) == KERNEL_SOCKET_DIAL_READY) {
-        int error = dial_take(socket);
-        if (error) return error;
-    }
-    if (!atomic_load(&socket->state->tcp_native_active) || atomic_load(&socket->tcp_attached)) return 0;
-    return socket->readiness.local ? kernel_host_ready_prepare(&socket->readiness) : tcp_attach_transport(socket);
-}
-
-static int tcp_activate_transport(SocketObject *socket) {
-    if (!socket->state->tcp_native_hold) return 0;
-    atomic_store(&socket->state->tcp_native_active, 1);
-    return tcp_sync_transport(socket);
-}
-
-// The description lock serializes short operations on a dormant transport with its activation.
-// Callers close borrowed handles before unlocking.
-static int tcp_borrow_transport(SocketObject *socket, NativeSocket *handle) {
-    *handle = socket->handle;
-    int64_t hold = socket->state->tcp_native_hold;
-    if (!hold || atomic_load(&socket->state->tcp_native_active)) return tcp_sync_transport(socket);
-    int64_t native;
-    int error = socket->instance->fetch_handle(socket->instance, hold, 0, &native);
-    if (!error) *handle = (NativeSocket)native;
-    return error;
+    return dial_state(socket) == KERNEL_SOCKET_DIAL_READY ? dial_take(socket) : 0;
 }
 
 // Two connected host stream sockets, configured.
@@ -3511,15 +3438,20 @@ static int local_listen(SocketObject *socket, int backlog, uint32_t *out) {
     return error;
 }
 
-// A connect that failed lets go of the port it bound for itself, as Linux's tcp_set_state(TCP_CLOSE).
+// A connect that failed lets go of its port lease (even when explicitly bound), while keeping
+// `net.local` so getsockname still reports the old address, as Linux's tcp_set_state(TCP_CLOSE).
 static void local_refused(SocketObject *socket, Instance *instance) {
     KernelSocketState *state = socket->state;
     state->net.connected = 0;
     state->connected_stream = 0;
-    if (state->net.explicit_bind || !state->net.id) return;
+    if (!state->net.id) return;
     KernelLoopbackName name = {.id = state->net.id};
     loopback_call(instance, KERNEL_LOOPBACK_UNBIND, &name, NULL);
-    state->net = (KernelInetNames){.options = state->net.options};
+    state->net.id = 0;
+    state->net.bound = 0;
+    state->net.published = 0;
+    state->net.unhashed = 1;
+    state->net.host = (KernelNetSockaddr){0};
 }
 
 // connect(2) to the listener `target` (the loopback table's): description locked, let go while
@@ -3532,6 +3464,7 @@ static int local_connect(SocketObject *socket, Instance *instance, const KernelN
         int error = local_endpoint(socket, &ref);
         if (error) return error;
         atomic_store(&state->lo, ref);
+        kernel_shared_epoll_socket_local(instance, socket->description, ref);
     }
     KernelInetLocalFile *file = socket_local_file(socket, 1);
     if (!file) return -LINUX_ENOMEM;
@@ -3545,7 +3478,9 @@ static int local_connect(SocketObject *socket, Instance *instance, const KernelN
     socket_state_unlock(socket);
     int error = kernel_inet_local_file_connect(file, target->endpoint, &local, destination, &how);
     socket_state_lock(socket);
-    if (error == -LINUX_ECONNREFUSED) local_refused(socket, instance);
+    if (error == -LINUX_ECONNREFUSED ||
+        (error == -LINUX_EINPROGRESS && target->endpoint == KERNEL_INET_NO_LISTENER))
+        local_refused(socket, instance);
     return error;
 }
 
@@ -3662,14 +3597,24 @@ static int64_t local_operation(const GuestSockets *sockets, SocketObject *socket
     switch (op) {
     case KSOCK_BIND: return -LINUX_EINVAL;
     case KSOCK_CONNECT: {
+        uint16_t family = 0;
+        if (args[2] >= sizeof(family) && !read_value(sockets, args[1], &family, sizeof(family)) && family == 0) {
+            int error = kernel_inet_local_disconnect(file->view, file->ref);
+            if (!error) {
+                socket_state_lock(socket);
+                local_refused(socket, socket->instance);
+                socket_state_unlock(socket);
+            }
+            return error;
+        }
         // One that connected, or waits to: Linux's answer. One that has a connect to make (its
         // last one failed) makes it as any other socket.
-        int error = kernel_inet_local_connect(file->view, file->ref, 0, NULL, NULL);
+        int error = kernel_inet_local_connect(file->view, file->ref, 0, NULL, NULL, 0);
         if (error == -LINUX_EALREADY) { // a blocking one waits for it (one a signal cut, run again)
             KernelInetLocalWait how = local_wait(socket, 1, 0);
             if (!how.nonblock) error = kernel_inet_local_file_connect(file, 0, NULL, NULL, &how);
         }
-        return error == -LINUX_ECONNREFUSED ? LOCAL_PASS : error;
+        return error == 1 ? LOCAL_PASS : error;
     }
     case KSOCK_LISTEN: {
         socket_state_lock(socket);
@@ -4118,11 +4063,23 @@ static int loopback_bind_transport(SocketObject *socket, KernelLoopbackName *nam
     return kernel_host_net.bind(socket->handle, &native, size);
 }
 
+static int is_ipv4_multicast(const KernelNetSockaddr *destination) {
+    return kernel_net_is_ipv4(&destination->address) && (destination->address.bytes[12] & 0xF0u) == 0xE0u;
+}
+
+static uint32_t ipv4_group_key(const uint8_t bytes[4]) {
+    uint32_t key;
+    memcpy(&key, bytes, sizeof(key));
+    return key;
+}
+
 // A private TCP bind reserves a guest name. Attach a host address when a
 // connection or listener needs a transport. UDP and published ports bind now.
 static int loopback_bind(SocketObject *socket, Instance *instance, KernelNetSockaddr wanted) {
     if (socket->state->net.bound) return -LINUX_EINVAL;
-    if (kernel_net_classify(&wanted.address) == KERNEL_NET_OUTSIDE) return -LINUX_EADDRNOTAVAIL;
+    if (kernel_net_classify(&wanted.address) == KERNEL_NET_OUTSIDE &&
+        !(loopback_protocol(socket) == KERNEL_LOOPBACK_UDP && is_ipv4_multicast(&wanted)))
+        return -LINUX_EADDRNOTAVAIL;
     if (socket->family == LINUX_AF_INET && !kernel_net_is_ipv4(&wanted.address)) return -LINUX_EAFNOSUPPORT;
     uint8_t protocol = loopback_protocol(socket);
     if (!socket->status) {
@@ -4134,6 +4091,8 @@ static int loopback_bind(SocketObject *socket, Instance *instance, KernelNetSock
     if (socket->family == LINUX_AF_INET || kernel_net_is_ipv4(&wanted.address)) options &= ~KERNEL_LOOPBACK_V6ONLY;
     KernelLoopbackName name = {.protocol = protocol, .flags = (uint8_t)options, .guest = wanted,
                                .family = (uint8_t)socket->family, .description = socket->description};
+    for (unsigned i = 0; i < socket->state->options.mcast_count && i < KERNEL_LOOPBACK_MCAST_MAX; ++i)
+        name.mcast_groups[name.mcast_count++] = socket->state->options.mcast_groups[i];
     int result = (int)loopback_claim(instance, KERNEL_LOOPBACK_BIND, &name);
     if (result) return result;
     if (name.flags & KERNEL_LOOPBACK_PUBLISHED) {
@@ -4220,7 +4179,10 @@ static int loopback_listen(SocketObject *socket, Instance *instance, int backlog
         if (result) return (int)result;
         socket->state->dual_listener = (uint8_t)published;
         atomic_store(&socket->state->lo, lo);
-        if (!published) return 0;
+        if (!published) {
+            kernel_shared_epoll_socket_local(instance, socket->description, lo);
+            return 0;
+        }
         // Connections this listener accepts inherit it, so that their TIME_WAIT does not keep the
         // published host address taken once it closes.
         if (kernel_host_net.quirks & KERNEL_NET_REUSEADDR_LINUX)
@@ -4385,6 +4347,39 @@ static int loopback_broadcast(SocketObject *socket, Instance *instance, const Ke
     return LOOPBACK_QUEUED;
 }
 
+// In-instance IPv4 multicast loopback (refactor/38-loopback.md, section 5): delivers to every
+// UDP socket on destination->port that joined the group (or bound it directly) when
+// IP_MULTICAST_LOOP is enabled, with zero overhead on unicast traffic.
+static int loopback_multicast(SocketObject *socket, Instance *instance, const KernelNetSockaddr *destination,
+                              const void *bytes, size_t length) {
+    int local_only = socket->state->options.multicast_ttl == 0 || socket->state->options.multicast_if[0] == 127;
+    if (!socket->state->options.multicast_loop) return local_only ? LOOPBACK_QUEUED : LOOPBACK_OUTSIDE;
+    if (length > 65507u) return -LINUX_EMSGSIZE;
+    if (!socket->state->net.bound) {
+        int error = loopback_bind(socket, instance, (KernelNetSockaddr){.address = wildcard(socket->family)});
+        if (error) return error;
+    }
+    uint32_t group = ipv4_group_key(destination->address.bytes + 12);
+    KernelSocketPeer sender = {.address = socket->state->net.local};
+    sender.address.address = source_for(&sender.address.address, &destination->address);
+    int delivered = 0;
+    KernelLoopbackName cursor = {0}, name;
+    while (!loopback_call(instance, KERNEL_LOOPBACK_NEXT, &cursor, &name)) {
+        cursor.id = name.id;
+        if (name.protocol != KERNEL_LOOPBACK_UDP || name.guest.port != destination->port ||
+            !kernel_object_valid(name.description))
+            continue;
+        int member = kernel_net_address_equal(&name.guest.address, &destination->address);
+        for (unsigned i = 0; !member && i < name.mcast_count && i < KERNEL_LOOPBACK_MCAST_MAX; ++i)
+            if (name.mcast_groups[i] == group) member = 1;
+        if (!member) continue;
+        sender.family = name.family;
+        (void)kernel_udp_loopback_enqueue(instance, name.description, sender, bytes, length, udp_arrival());
+        delivered = 1;
+    }
+    return (delivered || local_only) ? LOOPBACK_QUEUED : LOOPBACK_OUTSIDE;
+}
+
 // Admit an instance datagram to the destination queue. Native forwarding covers the host
 // gateway and instances without a queue for the destination. Outside traffic goes to egress.
 static int loopback_destination(SocketObject *socket, KernelSockaddr *peer, SocketLength *size,
@@ -4396,6 +4391,7 @@ static int loopback_destination(SocketObject *socket, KernelSockaddr *peer, Sock
         unsigned family = sockaddr_of(peer, &destination);
         if (family != socket->family) return socket->family == LINUX_AF_INET ? -LINUX_EAFNOSUPPORT : -LINUX_EINVAL;
         if (is_limited_broadcast(&destination)) return loopback_broadcast(socket, instance, &destination, bytes, length);
+        if (is_ipv4_multicast(&destination)) return loopback_multicast(socket, instance, &destination, bytes, length);
         KernelNetClass where = kernel_net_classify(&destination.address);
         if (where == KERNEL_NET_OUTSIDE || where == KERNEL_NET_HOST) {
             if (socket->state->net.id && kernel_net_classify(&socket->state->net.local.address) == KERNEL_NET_LOOPBACK)
@@ -4789,10 +4785,39 @@ static int inet_option(const GuestSockets *sockets, SocketObject *socket, Native
         return 0;
     *result = (int)outcome;
     if (!outcome && apply.what != KERNEL_SOCKOPT_APPLY_NONE) {
+        int mcast_op = apply.what == KERNEL_SOCKOPT_APPLY_IP_ADD_MEMBERSHIP ||
+                       apply.what == KERNEL_SOCKOPT_APPLY_IP_DROP_MEMBERSHIP;
         int error = host_apply(handle, &apply);
-        if (error && apply.strict) {
+        if (error && apply.strict && !(mcast_op && loopback_of(socket))) {
             socket->state->options = kept;
             *result = error;
+        } else if (mcast_op) {
+            uint32_t group = ipv4_group_key(apply.group);
+            KernelInetOptions *opt = &socket->state->options;
+            if (apply.what == KERNEL_SOCKOPT_APPLY_IP_ADD_MEMBERSHIP) {
+                int has = 0;
+                for (unsigned i = 0; i < opt->mcast_count; ++i)
+                    if (opt->mcast_groups[i] == group) has = 1;
+                if (!has && opt->mcast_count < 8) opt->mcast_groups[opt->mcast_count++] = group;
+            } else {
+                for (unsigned i = 0; i < opt->mcast_count; ++i) {
+                    if (opt->mcast_groups[i] == group) {
+                        opt->mcast_groups[i] = opt->mcast_groups[--opt->mcast_count];
+                        opt->mcast_groups[opt->mcast_count] = 0;
+                        break;
+                    }
+                }
+            }
+            Instance *inst = loopback_of(socket);
+            if (inst && socket->state->net.id) {
+                KernelLoopbackName mname = {.id = socket->state->net.id};
+                mname.mcast_groups[0] = group;
+                (void)loopback_call(inst,
+                                    apply.what == KERNEL_SOCKOPT_APPLY_IP_ADD_MEMBERSHIP
+                                        ? KERNEL_LOOPBACK_MCAST_JOIN
+                                        : KERNEL_LOOPBACK_MCAST_LEAVE,
+                                    &mname, NULL);
+            }
         }
     }
     return 1;
@@ -5092,11 +5117,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
             if (error != LOOPBACK_OUTSIDE) return error;
         }
         if (op == KSOCK_CONNECT) {
-            if (socket_is_tcp(object)) {
-                error = tcp_activate_transport(object);
-                if (error) return error;
-                return connect_guest(sockets, resource, &address, size);
-            }
+            if (socket_is_tcp(object)) return connect_guest(sockets, resource, &address, size);
             if (!socket_is_udp(object)) return connect_guest(sockets, resource, &address, size);
             KernelNetSockaddr peer;
             if (sockaddr_of(&address, &peer) == object->family && !peer.port) {
@@ -5124,8 +5145,6 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
             object->state->listening = 1;
             return 0;
         }
-        error = tcp_activate_transport(object);
-        if (error) return error;
         if ((error = kernel_host_net.listen(handle, (int)(uint32_t)args[1]))) return error;
         object->state->listening = 1;
         kernel_host_ready_refresh(&object->readiness);
@@ -5612,13 +5631,8 @@ int64_t guest_socket_operation(const GuestSockets *sockets, KernelSocketCall op,
         if (!data) socket_state_lock(socket);
         int set_socket_option = op == KSOCK_SETSOCKOPT && args[1] == LINUX_SOL_SOCKET;
         NativeSocket handle = socket->handle;
-        if (op == KSOCK_BIND || op == KSOCK_GETSOCKNAME || op == KSOCK_SETSOCKOPT || op == KSOCK_GETSOCKOPT)
-            result = tcp_borrow_transport(socket, &handle);
-        else
-            result = data ? 0 : tcp_sync_transport(socket);
-        int borrowed = handle != socket->handle;
+        result = data ? 0 : tcp_sync_transport(socket);
         if (!result) result = socket_operation(sockets, resource, handle, op, args);
-        if (borrowed) close_socket(handle);
         if (socket_is_udp(socket) &&
             (op == KSOCK_CONNECT || (!result && set_socket_option && args[2] == 8)))
             udp_update_ingress(socket);

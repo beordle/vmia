@@ -1,0 +1,188 @@
+#include "host/nommu/map_file.h"
+#include "core/fs/imagefs.h"
+#include "core/fs/tmpfs.h"
+#include "core/linux_errno.h"
+#include "host/nommu/memory_object.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    NOMMU_BACKING_LASTING = 1,
+    NOMMU_BACKING_OBJECT = 2,
+};
+
+typedef struct {
+    unsigned kind;
+    const unsigned char *bytes;
+    uint64_t length;
+    WasmObject *object;
+} NommuBacking;
+
+static int64_t map_memfd_cb(void *context, const uint64_t args[6], const MmSource *source) {
+    return mm_map((const MmSpace *)context, args, source);
+}
+
+static int64_t map_file_pread(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6],
+                              int shared_no_write) {
+    enum { LINUX_PROT_EXEC = 4 };
+    if (!file->ops || !file->ops->pread || !file->ops->stat) return -LINUX_ENODEV;
+    KernelStat status;
+    int error = file->ops->stat(file->metadata, &status);
+    if (error) return error;
+    uint64_t file_size = status.size > 0 ? (uint64_t)status.size : 0;
+    // Executable mappings need the whole file's content identity for AOT matching (watch_map).
+    int whole = (args[2] & LINUX_PROT_EXEC) && file_size <= (64u << 20);
+    uint64_t off = whole ? 0 : args[5];
+    uint64_t avail = off < file_size ? file_size - off : 0;
+    uint64_t length = whole || args[1] > avail ? avail : args[1];
+    unsigned char *copy = malloc(length ? (size_t)length : 1);
+    if (!copy) return -LINUX_ENOMEM;
+    for (uint64_t done = 0; done < length;) {
+        int64_t count = file->ops->pread(file->metadata, copy + done, (size_t)(length - done), (int64_t)(off + done));
+        if (count <= 0) {
+            length = done;
+            break;
+        }
+        done += (uint64_t)count;
+    }
+    uint64_t at[6] = {args[0], args[1], args[2], args[3], args[4], whole ? args[5] : 0};
+    MmSource source = {.host_file = -1, .contents = copy, .length = length, .shared_no_write = shared_no_write};
+    int64_t address = mm_map(view, at, &source);
+    free(copy);
+    return address;
+}
+
+static int64_t map_shared_file(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6]) {
+    enum { LINUX_PROT_WRITE = 2 };
+    if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd_cb, (void *)view);
+    const void *bytes;
+    size_t size;
+    if (!kernel_imagefs_contents(file, &bytes, &size)) {
+        if (args[2] & LINUX_PROT_WRITE) return -LINUX_EACCES;
+        MmSource source = {
+            .host_file = -1, .contents = bytes, .length = size, .lasting = 1, .shared_no_write = 1,
+        };
+        return mm_map(view, args, &source);
+    }
+    if (file->ops && file->ops->memory_object) {
+        int64_t handle;
+        uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
+        uint64_t capacity, identity, at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
+        int error = file->ops->memory_object(file->metadata, end, &at[5], &handle, &capacity, &identity);
+        if (error) return error;
+        MmSource source = {.host_file = handle, .length = capacity, .object = kernel_object_tmpfs_key(identity)};
+        return mm_map(view, at, &source);
+    }
+    if (args[2] & LINUX_PROT_WRITE) return -LINUX_ENODEV;
+    return map_file_pread(view, file, args, 1);
+}
+
+int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6]) {
+    enum { MAP_TYPE = 0xf, MAP_PRIVATE = 2 };
+    if ((args[3] & MAP_TYPE) != MAP_PRIVATE) return map_shared_file(view, file, args);
+
+    const void *bytes;
+    size_t size;
+    if (!kernel_imagefs_contents(file, &bytes, &size)) {
+        NommuBacking backing = {
+            .kind = NOMMU_BACKING_LASTING,
+            .bytes = (const unsigned char *)bytes,
+            .length = (uint64_t)size,
+        };
+        MmSource source = {
+            .host_file = (int64_t)(uintptr_t)&backing,
+            .contents = bytes,
+            .length = size,
+            .lasting = 1,
+        };
+        return mm_map(view, args, &source);
+    }
+
+    if (file->ops && file->ops->memory_object) {
+        int64_t handle;
+        uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
+        uint64_t capacity, identity, at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
+        if (!file->ops->memory_object(file->metadata, end, &at[5], &handle, &capacity, &identity)) {
+            WasmObject *object = wasm_object(handle);
+            NommuBacking backing = {
+                .kind = NOMMU_BACKING_OBJECT,
+                .object = object,
+            };
+            MmSource source = {
+                .host_file = (int64_t)(uintptr_t)&backing,
+                .contents = object->bytes,
+                .length = object->capacity,
+                .lasting = 0,
+            };
+            return mm_map(view, at, &source);
+        }
+    }
+
+    return map_file_pread(view, file, args, 0);
+}
+
+int nommu_file_keep(int64_t host_file, int64_t *handle, uint64_t identity[2]) {
+    if (host_file <= 0) return -LINUX_EINVAL;
+    const NommuBacking *src = (const NommuBacking *)(uintptr_t)host_file;
+    NommuBacking *copy = malloc(sizeof(*copy));
+    if (!copy) return -LINUX_ENOMEM;
+    *copy = *src;
+    if (copy->kind == NOMMU_BACKING_OBJECT && copy->object) {
+        wasm_object_hold(copy->object);
+        identity[0] = NOMMU_BACKING_OBJECT;
+        identity[1] = (uint64_t)(uintptr_t)copy->object;
+    } else if (copy->kind == NOMMU_BACKING_LASTING) {
+        identity[0] = NOMMU_BACKING_LASTING;
+        identity[1] = (uint64_t)(uintptr_t)copy->bytes;
+    } else {
+        free(copy);
+        return -LINUX_EINVAL;
+    }
+    *handle = (int64_t)(uintptr_t)copy;
+    return 0;
+}
+
+void nommu_file_drop(int64_t handle) {
+    if (handle <= 0) return;
+    NommuBacking *backing = (NommuBacking *)(uintptr_t)handle;
+    if (backing->kind == NOMMU_BACKING_OBJECT && backing->object)
+        wasm_object_give(backing->object);
+    free(backing);
+}
+
+int nommu_file_unwritten(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
+    (void)space, (void)start;
+    memset(map, 0, (size_t)(size / space->memory->page_size));
+    return 0;
+}
+
+int nommu_advise_discard(const MmSpace *view, uint64_t start, uint64_t size, unsigned kind,
+                         NommuZeroFn zero_fn, NommuFillFn fill_fn) {
+    int error = zero_fn(view, start, size);
+    if (error || kind != MM_DISCARD_FILE) return error;
+    size_t index;
+    if (!mm_find_region(view->memory, start, &index)) return 0;
+    const GuestRegion *region = &view->memory->regions[index];
+    if (!region->file || region->file->drop != nommu_file_drop) return 0;
+    const NommuBacking *backing = (const NommuBacking *)(uintptr_t)region->file->handle;
+    if (!backing) return 0;
+    uint64_t file_offset = region->file_offset + (start - region->start.value);
+    const unsigned char *bytes = NULL;
+    uint64_t total = 0;
+    int lasting = 0;
+    if (backing->kind == NOMMU_BACKING_LASTING) {
+        bytes = backing->bytes;
+        total = backing->length;
+        lasting = 1;
+    } else if (backing->kind == NOMMU_BACKING_OBJECT && backing->object) {
+        bytes = backing->object->bytes;
+        total = backing->object->capacity;
+        lasting = 0;
+    }
+    if (bytes && file_offset < total) {
+        uint64_t length = total - file_offset < size ? total - file_offset : size;
+        return fill_fn(view, start, length, bytes + file_offset, lasting);
+    }
+    return 0;
+}

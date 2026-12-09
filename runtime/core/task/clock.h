@@ -28,6 +28,7 @@ enum {
     KERNEL_CLOCK_REALTIME_COARSE = 5,
     KERNEL_CLOCK_MONOTONIC_COARSE = 6,
     KERNEL_CLOCK_BOOTTIME = 7,
+    KERNEL_CLOCK_TAI = 11,
 };
 
 // Nanoseconds of the guest's monotonic clock, and of the realtime clock (the host's).

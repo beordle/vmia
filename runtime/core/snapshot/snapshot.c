@@ -300,6 +300,9 @@ static void put_signal_queue(SnapshotWriter *out, const KernelSignalQueue *queue
     kernel_signal_queue_each(queue, put_signal_entry, out);
 }
 
+static uint32_t read_le32(const unsigned char *p);
+static uint64_t read_le64(const unsigned char *p);
+
 typedef struct {
     uint64_t order;
     LinuxSignalfdSiginfo info;
@@ -363,6 +366,9 @@ static int get_cpu(SnapshotReader *in, uint32_t version, GuestCpuModel *cpu) {
 // What a socket is after a restore: connections do not survive one, so the descriptor stays (the
 // guest's numbering does not change under it) and everything it does fails as on a connection the
 // peer reset. Polls report it ready with an error, so that a guest waiting on it finds out.
+
+static uint32_t read_le32(const unsigned char *p);
+static uint64_t read_le64(const unsigned char *p);
 
 typedef struct {
     unsigned open_flags;
@@ -672,6 +678,9 @@ void snapshot_heat_static_init(SnapshotStaticHeat *heat, const KernelSnapshotSav
     policy->context = heat;
 }
 
+static uint32_t read_le32(const unsigned char *p);
+static uint64_t read_le64(const unsigned char *p);
+
 typedef struct {
     const char *urls[SNAPSHOT_LAZY_MAX_BASES];
     const char *etags[SNAPSHOT_LAZY_MAX_BASES];
@@ -871,16 +880,101 @@ static int mapped_file_digest(const GuestFdResource *file, uint64_t size, uint64
     return 0;
 }
 
-static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
+static uint32_t read_le32(const unsigned char *p);
+static uint64_t read_le64(const unsigned char *p);
+
+typedef struct {
+    uint64_t start;
+    uint32_t raw_len;
+    uint32_t comp_len;
+    uint64_t rel_off;
+    uint8_t codec;
+    uint8_t shared;
+} LazyTocEntry;
+
+static int region_is_shared_for_addr(const GuestMemory *memory, uint64_t addr) {
+    for (size_t i = 0; i < memory->region_count; ++i) {
+        GuestRegion r = memory->regions[i];
+        if (addr >= r.start.value && addr < r.start.value + r.size) return (r.permissions & GUEST_SHARED) != 0;
+    }
+    return 0;
+}
+
+static int emit_lazy_toc_and_cold(KernelSnapshotSave *save, SnapshotWriter *out, const SnapshotBuffer *cold) {
+    if (cold->size <= 16) return 0;
     const GuestMemory *memory = save->memory->memory;
-    SaveBaseRefTable base_refs = {0};
-    SaveBaseRefTable *base_refs_ptr = snapshot_lazy_has_remote_ref(memory->lazy) ? &base_refs : NULL;
+    size_t count = 0, cap = 64;
+    LazyTocEntry *entries = malloc(cap * sizeof(*entries));
+    if (!entries) return -LINUX_ENOMEM;
+    size_t pos = 16;
+    while (pos + 16 <= cold->size) {
+        const unsigned char *hdr = cold->data + pos;
+        uint32_t type = read_le32(hdr);
+        uint64_t len = read_le64(hdr + 8);
+        pos += 16;
+        if (len > cold->size - pos) {
+            free(entries);
+            return -LINUX_EINVAL;
+        }
+        const unsigned char *body = cold->data + pos;
+        if ((type == SNAPSHOT_PAGES_COMPRESSED && len >= 16) || (type == SNAPSHOT_PAGES && len >= 8)) {
+            if (count == cap) {
+                size_t ncap = cap * 2;
+                LazyTocEntry *grown = realloc(entries, ncap * sizeof(*grown));
+                if (!grown) {
+                    free(entries);
+                    return -LINUX_ENOMEM;
+                }
+                entries = grown;
+                cap = ncap;
+            }
+            LazyTocEntry e = {0};
+            e.start = read_le64(body);
+            e.shared = (uint8_t)region_is_shared_for_addr(memory, e.start);
+            if (type == SNAPSHOT_PAGES_COMPRESSED) {
+                e.raw_len = read_le32(body + 8);
+                e.codec = body[12];
+                e.comp_len = (uint32_t)(len - 16);
+                e.rel_off = (uint64_t)pos + 16;
+            } else {
+                e.raw_len = (uint32_t)(len - 8);
+                e.comp_len = e.raw_len;
+                e.codec = SNAPSHOT_LAZY_CODEC_RAW;
+                e.rel_off = (uint64_t)pos + 8;
+            }
+            entries[count++] = e;
+        }
+        pos += (size_t)len;
+    }
+    if (count > 0) {
+        snapshot_begin(out, SNAPSHOT_LAZY_TOC, 0);
+        snapshot_put_u32(out, (uint32_t)count);
+        for (size_t i = 0; i < count; ++i) {
+            snapshot_put_u64(out, entries[i].start);
+            snapshot_put_u32(out, entries[i].raw_len);
+            snapshot_put_u32(out, entries[i].comp_len);
+            snapshot_put_u64(out, entries[i].rel_off);
+            snapshot_put_u8(out, entries[i].codec);
+            snapshot_put_u8(out, entries[i].shared);
+        }
+        snapshot_end(out);
+    }
+    free(entries);
+    snapshot_begin(out, SNAPSHOT_COLD_BLOB, 0);
+    snapshot_put_bytes(out, cold->data, cold->size);
+    snapshot_end(out);
+    return out->error;
+}
+
+static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, KernelSnapshotSave *tier_save,
+                              SaveBaseRefTable *base_refs_ptr) {
+    const GuestMemory *memory = save->memory->memory;
     SnapshotStaticHeat default_heat;
     SnapshotHeatPolicy default_policy;
-    KernelSnapshotSave tier_save = *save;
+    *tier_save = *save;
     if (save->compress_blocks && !save->heat) {
         snapshot_heat_static_init(&default_heat, save, &default_policy);
-        tier_save.heat = &default_policy;
+        tier_save->heat = &default_policy;
     }
     for (size_t i = 0; i <= memory->region_count; ++i) {
         int stack = i == memory->region_count;
@@ -895,9 +989,10 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
         uint64_t ino = 0;
         KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
         // A System V attach is a shared mapping of its segment's tmpfs file (core/ipc/sysvipc.h).
-        bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs;
-        if ((region.permissions & GUEST_SHARED) && !tmpfs && !external &&
-            save->session_member != SNAPSHOT_STANDALONE)
+        bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs &&
+                        (save->mapped_file || (region.permissions & GUEST_WRITE) || region.object.generation);
+        if ((region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == (GUEST_SHARED | GUEST_ANONYMOUS) &&
+            !tmpfs && !external && save->session_member != SNAPSHOT_STANDALONE)
             return FAIL(save, -LINUX_ENOTSUP, "a shared anonymous mapping at 0x%llx has no snapshot backing",
                         (unsigned long long)region.start.value);
         char path[KERNEL_PATH_MAX];
@@ -946,40 +1041,64 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
         }
         snapshot_end(out);
         if (tmpfs || external) continue;
-        if (!tier_save.heat) {
+        if (!tier_save->heat) {
             int error = put_pages(save, out, region, base_refs_ptr);
             if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
-        }
-    }
-    if (tier_save.heat) {
-        // Physically reorder SNAPSHOT_PAGES by heat tier: Tier 0 (Hot Bundle), Tier 1 (Warm), Tier 2 (Cold).
-        for (int tier = 0; tier <= 2; ++tier) {
-            uint64_t tier_pages = 0;
-            for (size_t i = 0; i <= memory->region_count; ++i) {
-                int stack = i == memory->region_count;
-                GuestRegion region = stack ? memory->stack : memory->regions[i];
-                if (!region.size) continue;
-                uint64_t ino = 0;
-                KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
-                bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs;
-                if (tmpfs || external) continue;
-                int error = put_pages_tier(&tier_save, out, region, tier, &tier_pages, base_refs_ptr);
-                if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
-            }
-            if (tier == 0 && tier_pages > 0) {
-                // Optional (non-required) marker so lazy restorers can prefetch Tier 0 in 1 Range RTT.
-                snapshot_begin(out, SNAPSHOT_HOT_BOUNDARY, 0);
-                snapshot_put_u64(out, tier_pages);
-                snapshot_end(out);
-            }
         }
     }
     return 0;
 }
 
-static void put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
+static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, KernelSnapshotSave *tier_save,
+                            SaveBaseRefTable *base_refs_ptr) {
+    if (!tier_save->heat) return 0;
+    const GuestMemory *memory = save->memory->memory;
+    SnapshotBuffer cold_buf = {0};
+    SnapshotWriter cold_writer;
+    snapshot_writer_init(&cold_writer, snapshot_collect, &cold_buf);
+    int error = 0;
+    // Physically reorder SNAPSHOT_PAGES by heat tier: Tier 0 (Hot Bundle) at head, Tier 1 & 2 in SNAPSHOT_COLD_BLOB at tail.
+    for (int tier = 0; tier <= 2; ++tier) {
+        uint64_t tier_pages = 0;
+        SnapshotWriter *dst = tier == 0 ? out : &cold_writer;
+        for (size_t i = 0; i <= memory->region_count; ++i) {
+            int stack = i == memory->region_count;
+            GuestRegion region = stack ? memory->stack : memory->regions[i];
+            if (!region.size) continue;
+            uint64_t ino = 0;
+            KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
+            bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs &&
+                    (save->mapped_file || (region.permissions & GUEST_WRITE) || region.object.generation);
+            if (tmpfs || external) continue;
+            error = put_pages_tier(tier_save, dst, region, tier, &tier_pages, base_refs_ptr);
+            if (error) {
+                FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
+                goto done;
+            }
+        }
+        if (tier == 0 && tier_pages > 0) {
+            // Optional (non-required) marker so lazy restorers can prefetch Tier 0 in 1 Range RTT.
+            snapshot_begin(out, SNAPSHOT_HOT_BOUNDARY, 0);
+            snapshot_put_u64(out, tier_pages);
+            snapshot_end(out);
+        }
+    }
+    if (!error && cold_buf.size) error = emit_lazy_toc_and_cold(save, out, &cold_buf);
+done:
+    snapshot_writer_release(&cold_writer);
+    free(cold_buf.data);
+    return error;
+}
+
+static int put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
     KernelProcess *process = save->process;
     KernelFiles *files = save->files;
+    char root_path[KERNEL_PATH_MAX] = "";
+    if (files->fs->root.mount) {
+        if (!files->fs->root_file ||
+            kernel_files_describe_file(files, guest_file_resource(files->fs->root_file), root_path, sizeof(root_path)))
+            return FAIL(save, -LINUX_ENOTSUP, "the changed filesystem root cannot be named for snapshot");
+    }
     begin_section(out, SNAPSHOT_PROCESS);
     snapshot_put_u32(out, (uint32_t)process->pid);
     snapshot_put_u64(out, process->vdso_sigreturn);
@@ -1014,7 +1133,10 @@ static void put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
     // Grown: the permissions every later mapping gets (GuestMemory.default_flags: GUEST_LOCKED after
     // mlockall(MCL_FUTURE)); a writer without it had none.
     snapshot_put_u32(out, save->memory->memory->default_flags);
+    // Grown: chroot directory path in the unchrooted mount table (empty when not chrooted).
+    snapshot_put_string(out, root_path);
     snapshot_end(out);
+    return out->error;
 }
 
 // The process table (core/snapshot/snapshot_process_table.h): its processes and threads, record by record.
@@ -1105,17 +1227,54 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
 
 static const char deleted_suffix[] = " (deleted)";
 
+static int put_unlinked_file(KernelSnapshotSave *save, SnapshotWriter *out, const GuestFdResource *file,
+                             const KernelStat *identity) {
+    const KernelFileOps *ops = file->ops;
+    if (!ops || !ops->pread || identity->size < 0) return -LINUX_ENOTSUP;
+    int64_t flags = ops->get_flags ? ops->get_flags(file->metadata) : KOPEN_RDWR;
+    int64_t offset = ops->lseek ? ops->lseek(file->metadata, 0, LINUX_SEEK_CUR) : 0;
+    uint64_t total = (uint64_t)identity->size;
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_UNLINKED);
+    snapshot_put_u64(out, flags < 0 ? KOPEN_RDWR : (uint64_t)flags);
+    snapshot_put_u64(out, (uint64_t)(offset < 0 ? 0 : offset));
+    snapshot_put_u32(out, identity->mode);
+    snapshot_put_u64(out, total);
+    unsigned char chunk[16384];
+    uint64_t pos = 0;
+    while (pos < total) {
+        size_t want = total - pos > sizeof(chunk) ? sizeof(chunk) : (size_t)(total - pos);
+        int64_t got = ops->pread(file->metadata, chunk, want, pos);
+        if (got < 0) return (int)got;
+        if (got == 0) {
+            memset(chunk, 0, want);
+            snapshot_put_bytes(out, chunk, want);
+            pos += want;
+            continue;
+        }
+        snapshot_put_bytes(out, chunk, (size_t)got);
+        pos += (uint64_t)got;
+    }
+    (void)save;
+    return out->error;
+}
+
 // A file a mount names: its path, open flags and offset (-1 where it has none).
 static int put_path_file(KernelSnapshotSave *save, SnapshotWriter *out, const GuestFdResource *file) {
     char path[KERNEL_PATH_MAX];
     if (kernel_files_describe_file(save->files, file, path, sizeof(path))) return -LINUX_ENOENT;
-    size_t length = strlen(path);
-    if (length >= sizeof(deleted_suffix) - 1 && !strcmp(path + length - (sizeof(deleted_suffix) - 1), deleted_suffix))
-        return FAIL(save, -LINUX_ENOTSUP, "%s is open but no longer has a name", path);
     const KernelFileOps *ops = file->ops;
     KernelStat identity;
     if (!ops || !ops->stat || ops->stat(file->metadata, &identity))
         return FAIL(save, -LINUX_ENOTSUP, "cannot identify the open file %s", path);
+    size_t length = strlen(path);
+    int deleted = (length >= sizeof(deleted_suffix) - 1 &&
+                   !strcmp(path + length - (sizeof(deleted_suffix) - 1), deleted_suffix)) ||
+                  ((identity.mode & STAT_TYPE) == 0100000 && identity.nlink == 0);
+    if (deleted) {
+        if ((identity.mode & STAT_TYPE) == 0100000 && !put_unlinked_file(save, out, file, &identity))
+            return 0;
+        return FAIL(save, -LINUX_ENOTSUP, "%s is open but no longer has a name", path);
+    }
     int64_t flags = ops->get_flags ? ops->get_flags(file->metadata) : KOPEN_RDONLY;
     int64_t offset = ops->lseek ? ops->lseek(file->metadata, 0, LINUX_SEEK_CUR) : -1;
     snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_PATH);
@@ -1268,6 +1427,8 @@ static int put_threads(KernelSnapshotSave *save, SnapshotWriter *out) {
              kernel_clock_monotonic_ns() < task->park.timeout_ns) ? 1 : 0;
         snapshot_put_u8(out, has_park_timeout);
         if (has_park_timeout) snapshot_put_u64(out, (uint64_t)task->park.timeout_ns);
+        // Grown: per-thread seccomp-BPF filter chain (u32 count + filters oldest -> newest).
+        kernel_seccomp_snapshot_save(task, out);
         snapshot_end(out);
     }
     return out->error;
@@ -1288,12 +1449,9 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     // again (refactor/perf-events.md).
     if (kernel_perf_busy(process))
         return FAIL(save, -LINUX_EBUSY, "perf events are open in the instance: close them before taking a snapshot");
-    for (KernelTask *task = process->tasks; task; task = task->next_task)
-        if (kernel_seccomp_mode(task))
-            return FAIL(save, -LINUX_ENOTSUP, "the snapshot format cannot save seccomp filters");
     const KernelFsContext *context = save->files ? save->files->fs : NULL;
-    if (context && (context->root.mount || context->root_unavailable))
-        return FAIL(save, -LINUX_ENOTSUP, "the snapshot format cannot save a changed filesystem root");
+    if (context && context->root_unavailable)
+        return FAIL(save, -LINUX_ENOTSUP, "the process's changed filesystem root is unavailable");
     if (!save->cpu || (save->cpu->baseline == GUEST_CPU_HOST && !save->same_cpu_only))
         return FAIL(save, -LINUX_ENOTSUP,
                     "the guest sees the host's own CPU: start it with a named CPU baseline, or allow a snapshot that "
@@ -1321,15 +1479,21 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         else snapshot_end(out);
         if (error) FAIL(save, error, "cannot save the System V IPC namespace");
     }
-    if (!error) error = put_memory(save, out);
-    if (!error) {
-        put_process(save, out);
-        if (save->session_member != SNAPSHOT_SESSION_PEER) error = put_process_table(save, out);
-    }
+    SaveBaseRefTable base_refs = {0};
+    SaveBaseRefTable *base_refs_ptr = snapshot_lazy_has_remote_ref(save->memory->memory->lazy) ? &base_refs : NULL;
+    KernelSnapshotSave tier_save = *save;
+    if (!error) error = put_memory_regions(save, out, &tier_save, base_refs_ptr);
+    if (!error) error = put_process(save, out);
+    if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_process_table(save, out);
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_dns_map(save, out);
     if (!error) error = put_mounts(save, out);
     if (!error) error = put_files(save, out);
     if (!error) error = put_threads(save, out);
+    if (!error && save->extra_save) {
+        error = save->extra_save(save->host, out);
+        if (error && !save->message[0]) FAIL(save, error, "cannot save extra worker state");
+    }
+    if (!error) error = put_memory_pages(save, out, &tier_save, base_refs_ptr);
     if (!error) error = snapshot_writer_finish(out);
     if (hold_camera) kernel_camera_checkpoint_end(process->instance);
     if (error && !save->message[0]) FAIL(save, error, "cannot write the snapshot: %s", out->error ? "output failed" : "error");
@@ -1457,6 +1621,9 @@ void kernel_snapshot_restore_release(KernelSnapshotRestore *restore) {
 
 // What a restore keeps while it reads: the descriptions made so far, with their records for the
 // second pass (KernelSnapshotFileKind.link), and the mappings, whose protection comes last.
+static uint32_t read_le32(const unsigned char *p);
+static uint64_t read_le64(const unsigned char *p);
+
 typedef struct {
     GuestFileDescription *file;
     const KernelSnapshotFileKind *kind;
@@ -1465,6 +1632,9 @@ typedef struct {
     KernelHeldLock *locks; // what it held (SNAPSHOT_FILE_LOCK), taken again once every file is in
     size_t lock_count;
 } RestoredFile;
+
+static uint32_t read_le32(const unsigned char *p);
+static uint64_t read_le64(const unsigned char *p);
 
 typedef struct {
     RestoredFile *files;
@@ -1497,6 +1667,9 @@ typedef struct {
         void (*close)(void *handle);
     } eager_bases[SNAPSHOT_LAZY_MAX_BASES];
     bool rebound[KERNEL_MOUNT_MAX];
+    char root_path[KERNEL_PATH_MAX]; // deferred chroot path, applied after all files are reopened
+    LazyTocEntry *lazy_toc;
+    size_t lazy_toc_count;
 } RestoreState;
 
 static int grow(void **array, size_t *capacity, size_t count, size_t element) {
@@ -1886,6 +2059,8 @@ static int restore_process(KernelSnapshotRestore *restore, RestoreState *state, 
         vdso_version = snapshot_get_u32(in);
     }
     if (snapshot_more(in)) default_flags = snapshot_get_u32(in) & GUEST_LOCKED;
+    state->root_path[0] = 0;
+    if (snapshot_more(in)) snapshot_get_string(in, state->root_path, sizeof(state->root_path));
     if (error || in->error) return FAIL(restore, error ? error : in->error, "the snapshot's process record is damaged");
     if (restore->memory) restore->memory->memory->default_flags = default_flags;
     // The memory is back: a page of a version this build keeps is kept again (it is off until then).
@@ -2061,9 +2236,28 @@ static int tmpfs_file_restore(KernelSnapshotRestore *restore, uint32_t version, 
 
 static const KernelSnapshotFileKind tmpfs_file_kind = {KERNEL_SNAPSHOT_FILE_TMPFS, 0, tmpfs_file_restore, NULL};
 
+static int unlinked_file_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
+                                 GuestFdResource *out) {
+    (void)version;
+    uint64_t flags = snapshot_get_u64(in);
+    uint64_t offset = snapshot_get_u64(in);
+    uint32_t mode = snapshot_get_u32(in);
+    uint64_t size = snapshot_get_u64(in);
+    if (in->error || size > in->size - in->position) return -LINUX_EINVAL;
+    const void *bytes = size ? snapshot_get_view(in, (size_t)size) : NULL;
+    if (in->error) return in->error;
+    return kernel_tmpfs_unlinked_create(restore->process->instance, bytes, (size_t)size, mode,
+                                        (unsigned)flags, (int64_t)offset, out);
+}
+
+static const KernelSnapshotFileKind unlinked_file_kind = {
+    KERNEL_SNAPSHOT_FILE_UNLINKED, 0, unlinked_file_restore, NULL,
+};
+
 static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *restore, uint32_t id) {
     static const KernelSnapshotFileKind *const core_kinds[] = {
-        &closed_kind, &tmpfs_file_kind, &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
+        &closed_kind, &tmpfs_file_kind, &unlinked_file_kind, &kernel_unix_snapshot_kind,
+        &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
         &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind, &kernel_camera_snapshot_kind,
         &kernel_uevent_snapshot_kind, &kernel_proc_fdinfo_snapshot_kind, &kernel_shared_pipe_snapshot_kind,
         &kernel_pidfd_snapshot_kind, &kernel_pty_snapshot_kind,
@@ -2279,6 +2473,10 @@ static int finish_files(KernelSnapshotRestore *restore, RestoreState *state) {
         guest_file_release(restored->file);
     }
     state->file_count = 0;
+    if (!error && state->root_path[0]) {
+        error = kernel_files_chroot_path(restore->files, state->root_path);
+        if (error) return FAIL(restore, error, "cannot restore chroot root %s", state->root_path);
+    }
     return error;
 }
 
@@ -2327,6 +2525,10 @@ static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, u
         task->park.timeout_ns = park_timeout_ns;
         task->park.has_timeout = 1;
         task->park.redo = 1;
+    }
+    if (snapshot_more(in)) {
+        if ((error = kernel_seccomp_snapshot_restore(task, in)))
+            return FAIL(restore, error, "cannot restore a thread's seccomp filters");
     }
     return 0;
 }
@@ -2453,6 +2655,52 @@ static int restore_page_ref(KernelSnapshotRestore *restore, RestoreState *state,
     return err ? FAIL(restore, err, "cannot materialize referenced page at 0x%llx", (unsigned long long)start) : 0;
 }
 
+static int restore_lazy_toc(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
+    (void)version;
+    uint32_t count = snapshot_get_u32(in);
+    if (in->error) return FAIL(restore, in->error, "cannot read lazy TOC");
+    free(state->lazy_toc);
+    state->lazy_toc = NULL;
+    state->lazy_toc_count = 0;
+    if (!count) return 0;
+    LazyTocEntry *entries = malloc((size_t)count * sizeof(*entries));
+    if (!entries) return FAIL(restore, -LINUX_ENOMEM, "out of memory");
+    for (uint32_t i = 0; i < count; ++i) {
+        entries[i].start = snapshot_get_u64(in);
+        entries[i].raw_len = snapshot_get_u32(in);
+        entries[i].comp_len = snapshot_get_u32(in);
+        entries[i].rel_off = snapshot_get_u64(in);
+        entries[i].codec = snapshot_get_u8(in);
+        entries[i].shared = snapshot_get_u8(in);
+    }
+    if (in->error) {
+        free(entries);
+        return FAIL(restore, in->error, "damaged lazy TOC");
+    }
+    state->lazy_toc = entries;
+    state->lazy_toc_count = count;
+    return 0;
+}
+
+static int restore_cold_blob(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
+    (void)version;
+    size_t pos = 16;
+    while (pos + 16 <= in->size) {
+        const unsigned char *hdr = in->data + pos;
+        uint32_t type = read_le32(hdr);
+        uint64_t len = read_le64(hdr + 8);
+        pos += 16;
+        if (len > in->size - pos) return FAIL(restore, -LINUX_EINVAL, "damaged cold blob");
+        SnapshotReader sub = {.data = in->data + pos, .size = (size_t)len};
+        int err = 0;
+        if (type == SNAPSHOT_PAGES) err = restore_pages(restore, state, 0, &sub);
+        else if (type == SNAPSHOT_PAGES_COMPRESSED) err = restore_pages_compressed(restore, state, 0, &sub);
+        if (err) return err;
+        pos += (size_t)len;
+    }
+    return 0;
+}
+
 static const struct {
     uint32_t type;
     uint32_t version;
@@ -2480,6 +2728,8 @@ static const struct {
     {SNAPSHOT_CAMERA, 1, "camera slot", restore_camera},
     {SNAPSHOT_SYSV_IPC, 1, "System V IPC namespace", restore_sysv},
     {SNAPSHOT_FILE_LOCK, 0, "file locks", restore_file_lock},
+    {SNAPSHOT_LAZY_TOC, 0, "lazy TOC", restore_lazy_toc},
+    {SNAPSHOT_COLD_BLOB, 0, "cold pages", restore_cold_blob},
 };
 
 static int section_index(uint32_t type) {
@@ -2550,6 +2800,7 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     free(state.tmpfs);
     if (!error) error = finish_memory(restore, &state);
     if (!error) kernel_process_sigchld_changed(restore->process);
+    free(state.lazy_toc);
     free(state.files);
     free(state.regions);
     free(state.gaps);
@@ -2564,6 +2815,9 @@ static uint32_t read_le32(const unsigned char *p) {
 static uint64_t read_le64(const unsigned char *p) {
     return (uint64_t)read_le32(p) | ((uint64_t)read_le32(p + 4) << 32);
 }
+
+static uint32_t read_le32(const unsigned char *p);
+static uint64_t read_le64(const unsigned char *p);
 
 typedef struct {
     const SnapshotSource *source;
@@ -2691,8 +2945,23 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
         int index = section_index(type);
         uint32_t version = snapshot_version_of(flags);
         if (index < 0) {
-            if (flags & SNAPSHOT_REQUIRED)
+            if (restore->extra_section) {
+                unsigned char *ebuf = length ? malloc((size_t)length) : NULL;
+                if (length && !ebuf) {
+                    error = FAIL(restore, -LINUX_ENOMEM, "out of memory");
+                    break;
+                }
+                error = length ? source_buf_read(&sb, pos, (size_t)length, ebuf) : 0;
+                if (!error) {
+                    SnapshotReader er = {.data = ebuf, .size = (size_t)length};
+                    error = restore->extra_section(restore, type, flags, &er);
+                    if (error && !restore->message[0]) FAIL(restore, error, "cannot restore section %u", type);
+                }
+                free(ebuf);
+                if (error) break;
+            } else if (flags & SNAPSHOT_REQUIRED) {
                 error = FAIL(restore, -LINUX_ENOTSUP, "the snapshot has a section (%u) this worker does not know", type);
+            }
             pos += length;
             continue;
         }
@@ -2700,6 +2969,24 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
             error = FAIL(restore, -LINUX_ENOTSUP, "the snapshot's %s section is of version %u, newer than this worker reads (%u)",
                          sections[index].name, version, sections[index].version);
             break;
+        }
+        if (type == SNAPSHOT_COLD_BLOB && restore->lazy && state.lazy_toc) {
+            uint64_t blob_base = restore->source_base + pos;
+            for (size_t i = 0; i < state.lazy_toc_count; ++i) {
+                const LazyTocEntry *e = &state.lazy_toc[i];
+                error = snapshot_lazy_add(restore->lazy, e->start, e->raw_len, blob_base + e->rel_off,
+                                          e->comp_len, e->codec, e->shared, NULL);
+                if (error) {
+                    error = FAIL(restore, error, "cannot register lazy TOC memory at 0x%llx",
+                                 (unsigned long long)e->start);
+                    break;
+                }
+            }
+            free(state.lazy_toc);
+            state.lazy_toc = NULL;
+            state.lazy_toc_count = 0;
+            pos += length;
+            continue;
         }
         if (type == SNAPSHOT_PAGES_COMPRESSED && restore->lazy && length >= 16) {
             unsigned char cbuf[16];
@@ -2820,6 +3107,7 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
     for (unsigned i = 0; i < SNAPSHOT_LAZY_MAX_BASES; ++i)
         if (state.eager_bases[i].active && state.eager_bases[i].close)
             state.eager_bases[i].close(state.eager_bases[i].handle);
+    free(state.lazy_toc);
     free(state.files);
     free(state.regions);
     free(state.gaps);

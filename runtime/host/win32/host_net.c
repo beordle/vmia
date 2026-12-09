@@ -14,6 +14,7 @@
 #include <string.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include "host/common/socket_addr.h"
 
 static int failure(void) { return -linux_errno_from_wsa(WSAGetLastError()); }
 
@@ -38,47 +39,11 @@ static int winsock(void) {
 // ---- Addresses ----------------------------------------------------------------------------------
 
 static int to_native(const KernelSockaddr *in, uint32_t size, struct sockaddr_storage *out) {
-    memset(out, 0, sizeof(*out));
-    if (in->family == LINUX_AF_INET) {
-        if (size < KERNEL_SOCKADDR_IN_SIZE) return -LINUX_EINVAL;
-        struct sockaddr_in *address = (void *)out;
-        address->sin_family = AF_INET;
-        memcpy(&address->sin_port, in->in.port, 2);
-        memcpy(&address->sin_addr, in->in.address, 4);
-        return sizeof(*address);
-    }
-    if (in->family == LINUX_AF_INET6) {
-        if (size < KERNEL_SOCKADDR_IN6_SIZE) return -LINUX_EINVAL;
-        struct sockaddr_in6 *address = (void *)out;
-        address->sin6_family = AF_INET6;
-        memcpy(&address->sin6_port, in->in6.port, 2);
-        address->sin6_flowinfo = in->in6.flowinfo;
-        memcpy(&address->sin6_addr, in->in6.address, 16);
-        address->sin6_scope_id = in->in6.scope_id;
-        return sizeof(*address);
-    }
-    return -LINUX_EAFNOSUPPORT;
+    return host_sockaddr_to_native(in, size, out);
 }
 
 static uint32_t from_native(const struct sockaddr_storage *in, KernelSockaddr *out) {
-    memset(out, 0, sizeof(*out));
-    if (in->ss_family == AF_INET) {
-        const struct sockaddr_in *address = (const void *)in;
-        out->family = LINUX_AF_INET;
-        memcpy(out->in.port, &address->sin_port, 2);
-        memcpy(out->in.address, &address->sin_addr, 4);
-        return KERNEL_SOCKADDR_IN_SIZE;
-    }
-    if (in->ss_family == AF_INET6) {
-        const struct sockaddr_in6 *address = (const void *)in;
-        out->family = LINUX_AF_INET6;
-        memcpy(out->in6.port, &address->sin6_port, 2);
-        out->in6.flowinfo = address->sin6_flowinfo;
-        memcpy(out->in6.address, &address->sin6_addr, 16);
-        out->in6.scope_id = address->sin6_scope_id;
-        return KERNEL_SOCKADDR_IN6_SIZE;
-    }
-    return 0;
+    return host_sockaddr_from_native(in, out);
 }
 
 // ---- Life -------------------------------------------------------------------------------------

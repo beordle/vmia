@@ -158,14 +158,10 @@ static const DarwinGuestSettings *given;
 void darwin_guest_set_settings(const DarwinGuestSettings *settings) { given = settings; }
 
 static int configure_egress(Instance *instance) {
-    const char *rules = given ? given->dns : NULL;
-    const char *error = kernel_egress_parse(given ? given->egress : NULL, &darwin_egress);
     unsigned line = 0;
-    if (!error) error = kernel_egress_set_dns(&darwin_egress, rules, &line);
-    if (!error) error = kernel_egress_attach(&darwin_egress, instance->dns_map, instance->dns_cache);
-    // The supervisor read the same setting and makes every proxied connection (Instance.dial):
-    // the proxy's credentials are its alone.
-    if (!error && instance->dial) kernel_egress_forget_credentials(&darwin_egress);
+    const char *error = kernel_egress_setup(&darwin_egress, given ? given->egress : NULL, given ? given->dns : NULL,
+                                            instance->dns_map, instance->dns_cache, instance->dial != NULL, NULL,
+                                            &line);
     if (error) {
         if (line) fprintf(stderr, "vmia: --dns rule %u: %s\n", line, error);
         else fprintf(stderr, "vmia: --egress: %s\n", error);
@@ -195,7 +191,7 @@ static int publish_ports(Instance *instance) {
 static int64_t unix_host_handle(const GuestFdResource *resource) {
     switch (resource->kind) {
     case GUEST_FILE_SOCKET: return guest_socket_export_native(*resource);
-    case GUEST_FILE_NATIVE: case GUEST_FILE_STREAM: case GUEST_FILE_PTY_SLAVE:
+    case GUEST_FILE_NATIVE: case GUEST_FILE_DIRECTORY: case GUEST_FILE_STREAM: case GUEST_FILE_PTY_SLAVE:
         return (int64_t)resource->handle;
     default: return -1;
     }
@@ -212,6 +208,7 @@ static int open_held_handle(Instance *instance, int64_t handle, uint64_t flags, 
     }
     if (S_ISSOCK(info.st_mode)) return guest_socket_wrap_native(&current()->sockets, (uintptr_t)fd, (unsigned)flags, out);
     if (S_ISREG(info.st_mode)) return darwin_native_file(fd, out);
+    if (S_ISDIR(info.st_mode)) return darwin_proxy_file(fd, NULL, 0, out);
     if (S_ISFIFO(info.st_mode)) return darwin_stream_file(fd, out);
     if (S_ISCHR(info.st_mode)) return darwin_character_file(fd, out);
     close(fd);
@@ -2281,7 +2278,8 @@ int64_t darwin_guest_fork(KernelTask *task, const uint64_t args[6]) {
                                 KERNEL_CLONE_CHILD_CLEARTID | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID |
                                 KERNEL_CSIGNAL | KERNEL_CLONE_PARENT | KERNEL_CLONE_CLEAR_SIGHAND;
     if (args[0] & ~fork_flags) return -LINUX_EINVAL;
-    if (args[1] && ((args[1] & 15) || args[1] < 16 ||
+    uint64_t align_mask = task->process->machine == GUEST_AARCH64 ? 15 : 7;
+    if (args[1] && ((args[1] & align_mask) || args[1] < 16 ||
         guest_memory_prefix(current()->memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16))
         return -LINUX_EFAULT;
     // The child in this host process (refactor/22-single-process.md, section 15), the pid core made

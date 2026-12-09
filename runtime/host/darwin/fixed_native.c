@@ -37,6 +37,7 @@
 #include "host/posix/host_file.h"
 #include "host/posix/postcopy_tcp.h"
 #include "host/posix/snapshot_lazy.h"
+#include "host/posix/snapshot_session.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
 #include "core/util/debug_options.h"
@@ -591,7 +592,11 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
             memory->fixed_backing = NULL;
         }
         uint64_t prog_bias = 0;
-        uint64_t prog_hint = !program->fixed && darwin_space_identity(space) ? MM_ARENA_PROGRAMS : 0;
+        uint64_t prog_hint = !program->fixed &&
+                                     (darwin_space_identity(space) ||
+                                      (space->kind == DARWIN_SPACE_CHUNKED && space->snapshots))
+                                 ? MM_ARENA_PROGRAMS
+                                 : 0;
         const char *err = load_interpreter_segments(self, program, program_file, page, regions, &prog_bias,
                                                     program->fixed, prog_hint);
         if (err) { free(regions); return err; }
@@ -2593,6 +2598,12 @@ static int start_snapshot_gate(int snapshots) {
     return darwin_snapshot_gate_start(&snapshot_engine);
 }
 
+const DarwinSnapshotEngine *fixed_native_snapshot_engine(void) {
+    snapshot_engine.inprocess = engine.inprocess;
+    snapshot_engine.diagnostic_fd = engine.diagnostic_fd;
+    return &snapshot_engine;
+}
+
 int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry, int diagnostic_fd, int trace,
                      int snapshots) {
     if (start_engine(space, diagnostic_fd, trace)) return 125;
@@ -2732,7 +2743,9 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
                 posix_snapshot_lazy_host_init(lazy_host, &memory_space->memory, lazy_ops) < 0)
                 return 125;
             snapshot_lazy_init(lazy, &memory_space->memory, lazy_source, lazy_ops, lazy_host, 0);
-            if (restore_url && strncmp(restore_url, "tcp://", 6) != 0) {
+            if (restore_url && !strncmp(restore_url, "tcp://", 6)) {
+                snapshot_lazy_set_on_drained(lazy, snapshot_postcopy_on_drained, lazy_source->context);
+            } else if (restore_url) {
                 (void)snapshot_lazy_set_primary_ref(lazy, restore_url, lazy_http ? lazy_http->etag : "");
                 lazy_prefetch_state = calloc(1, sizeof(*lazy_prefetch_state));
                 lazy_prefetch = calloc(1, sizeof(*lazy_prefetch));
@@ -2756,21 +2769,8 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
             restore.required_pid = (int32_t)span.pid;
             restore.source_base = span.offset;
             error = kernel_snapshot_restore_source(&restore, &member_src);
-            if (error || !threads.count) {
-                snapshot_coord_restore_signal_fail(coord, member_idx);
-            } else if (member_idx == 0) {
-                if (snapshot_coord_restore_leader_wait(coord, member_count, 15000, posix_snapshot_sleep_1ms) != 0) {
-                    error = -LINUX_EIO;
-                } else {
-                    kernel_snapshot_finish_session_tmpfs(restore.files);
-                    posix_snapshot_release_shared_files(inst);
-                    kernel_snapshot_restore_release(&restore);
-                    snapshot_coord_restore_leader_go(coord);
-                }
-            } else {
-                (void)kernel_ptable_set_host(inst->processes, darwin_guest_process()->pid, getpid(), 0);
-                if (snapshot_coord_restore_peer_wait(coord, 15000, posix_snapshot_sleep_1ms) != 0) error = -LINUX_EIO;
-            }
+            if (!error && !threads.count) error = -LINUX_EINVAL;
+            error = posix_snapshot_restore_member_barrier(inst, &restore, member_idx, member_count, error, NULL, NULL);
             snapshot_session_source_release(sess_src);
             free(sess_src);
         } else {
@@ -2778,8 +2778,9 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
             error = kernel_snapshot_restore_source(&restore, lazy_source);
         }
         if (!error && lazy) {
+            int bg = (restore_url && !strncmp(restore_url, "tcp://", 6)) ? 1 : 0;
             engine.lazy_host = lazy_host;
-            if (posix_snapshot_lazy_start(lazy_host, lazy, 0) < 0) error = -LINUX_EAGAIN;
+            if (posix_snapshot_lazy_start(lazy_host, lazy, bg) < 0) error = -LINUX_EAGAIN;
         }
     } else {
         struct stat status;

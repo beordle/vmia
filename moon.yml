@@ -1,12 +1,17 @@
 # VMIA 3-axis automated test & build matrix (ISA x Host x Feature) for moon 2.6+.
 # Portable across local dev machines and CI (zero hardcoded user or /tmp paths).
 #
-# Common commands:
+# Common commands (unified for both local dev and GitHub Actions CI):
 #   moon run vmia:check-quick        # layout + core/gles ASan units + JS syntax + dual-arch guest drivers
-#   moon run vmia:build-all          # parallel cross-compile of all 6 host targets
-#   moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + 4-thread M:1)
-#   moon run vmia:live-macos         # macOS arm64 (shadow + hv + migrate) + Rosetta
+#   moon run vmia:build-all          # parallel cross-compile of all host targets (incl. vmia-mt.wasm)
+#   moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + 4-thread M:1 + self-migrate)
+#   moon run vmia:live-wasm-mt-node  # vmia-mt.wasm in Node worker_threads (nproc>1 + fork+exec + 4-thread M:N)
+#   moon run vmia:live-macos         # macOS arm64 (shadow + hv + migrate) + Rosetta (full local suite)
 #   moon run vmia:live-cross-migrate # bidirectional Linux (QEMU) <-> macOS arm64/Rosetta snapshot/restore
+#   moon run vmia:ci-linux           # GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + wasm/wasm-mt)
+#   moon run vmia:ci-macos           # GitHub Actions macOS CI suite (headless shadow/rosetta + wasm/wasm-mt)
+#   moon run vmia:ci-wine            # GitHub Actions Wine suite (S, N, M)
+#   moon run vmia:ci-go              # GitHub Actions Go preemption & stress suite (U)
 #   moon run vmia:matrix-report      # generate matrix.md + matrix.json with timestamps & branch@commit
 #   moon ci                          # run only affected tasks in CI
 
@@ -71,10 +76,82 @@ tasks:
       - 'tests/core/run.sh'
 
   js-syntax:
-    command: 'node --check runtime/embed/js/vmia.mjs runtime/embed/web/webgpu_gl.mjs runtime/embed/web/gl.mjs runtime/embed/web/audio.mjs runtime/embed/web/screen.mjs runtime/embed/web/desktop.mjs runtime/embed/web/worker.mjs runtime/embed/web/page.mjs'
+    command: 'node --check runtime/embed/js/vmia.mjs runtime/embed/js/postcopy.mjs runtime/embed/js/net.mjs runtime/embed/js/mt_worker.mjs runtime/embed/js/node.mjs runtime/embed/web/webgpu_gl.mjs runtime/embed/web/gl.mjs runtime/embed/web/audio.mjs runtime/embed/web/screen.mjs runtime/embed/web/desktop.mjs runtime/embed/web/worker.mjs runtime/embed/web/page.mjs'
     inputs:
-      - 'runtime/embed/js/vmia.mjs'
+      - 'runtime/embed/js/*.mjs'
       - 'runtime/embed/web/*.mjs'
+
+  unit-core-clang:
+    command: 'CC=clang sh tests/core/run.sh $VMIA_MOON_OUT/unit-clang'
+    options:
+      os: 'linux'
+    inputs:
+      - 'runtime/core/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/sources.txt'
+      - 'tests/core/**/*'
+
+  unit-core-asan:
+    script: |
+      set -eu
+      CC=gcc CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' sh tests/core/run.sh "$VMIA_MOON_OUT/unit-asan"
+    options:
+      os: 'linux'
+    inputs:
+      - 'runtime/core/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/sources.txt'
+      - 'tests/core/**/*'
+
+  unit-core-tsan:
+    script: |
+      set -eu
+      CC=gcc CFLAGS='-fsanitize=thread' sh tests/core/run.sh "$VMIA_MOON_OUT/unit-tsan"
+    options:
+      os: 'linux'
+    inputs:
+      - 'runtime/core/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/sources.txt'
+      - 'tests/core/**/*'
+
+  check-linux-quick:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/check_build.sh --all-quick "$VMIA_MOON_OUT/check"
+    options:
+      os: 'linux'
+      cache: false
+
+  check-linux-leak:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      LEAK_CC="${LEAK_CC:-clang-18}" sh runtime/tools/check_build.sh --only K "$VMIA_MOON_OUT/leaks"
+    options:
+      os: 'linux'
+      cache: false
+
+  check-wine:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/check_build.sh --only S,N,M "$VMIA_MOON_OUT/wine"
+    options:
+      os: 'linux'
+      cache: false
+
+  check-go:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/check_build.sh --only U "${VMIA_GO_OUT:-$VMIA_MOON_OUT/go-regression}"
+    options:
+      cache: false
 
   # ---- 2. Dual-arch bare-syscall guest GLES/EGL drivers & portable rootfs fixtures ------------
   guest-gles-x86_64:
@@ -148,6 +225,21 @@ tasks:
     inputs:
       - 'runtime/core/**/*'
       - 'runtime/host/wasm/**/*'
+      - 'runtime/host/nommu/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/sources.txt'
+
+  build-wasm-mt:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_wasm.sh "$VMIA_MOON_OUT/wasm-mt" --mt
+    inputs:
+      - 'runtime/core/**/*'
+      - 'runtime/host/wasm/**/*'
+      - 'runtime/host/nommu/**/*'
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
       - 'runtime/worker/wasm_x86_64.c'
@@ -184,6 +276,49 @@ tasks:
       - 'runtime/worker/linux_aarch64.c'
       - 'runtime/sources.txt'
 
+  build-linux-x86_64-dyn:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_linux.sh "$VMIA_MOON_OUT/linux-x86_64-dyn" --dynamic
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'runtime/tools/build_linux.sh'
+      - 'runtime/sources.txt'
+
+  build-linux-aarch64-dyn:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_linux.sh "$VMIA_MOON_OUT/linux-aarch64-dyn" --arch aarch64 --dynamic
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/**/*'
+      - 'runtime/host/linux/**/*'
+      - 'runtime/host/posix/**/*'
+      - 'runtime/host/gles/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'runtime/worker/linux_aarch64.c'
+      - 'runtime/tools/build_linux.sh'
+      - 'runtime/sources.txt'
+
+  prepare-mesa-x86_64:
+    command: 'python3 tests/matrix/prepare_mesa_linux.py $VMIA_MOON_OUT/mesa-linux-x86_64 x86_64'
+    inputs:
+      - 'tests/matrix/prepare_mesa_linux.py'
+
+  prepare-mesa-aarch64:
+    command: 'python3 tests/matrix/prepare_mesa_linux.py $VMIA_MOON_OUT/mesa-linux-aarch64 aarch64'
+    inputs:
+      - 'tests/matrix/prepare_mesa_linux.py'
+
   build-win32-x64:
     script: |
       set -eu
@@ -211,7 +346,7 @@ tasks:
       - 'runtime/sources.txt'
 
   build-darwin-arm64:
-    command: 'sh runtime/build.sh $VMIA_MOON_OUT/macos-arm64'
+    command: 'sh runtime/tools/build_macos.sh $VMIA_MOON_OUT/macos-arm64'
     options:
       os: 'macos'
     inputs:
@@ -222,11 +357,11 @@ tasks:
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
       - 'runtime/worker/darwin_aarch64.c'
-      - 'runtime/build.sh'
+      - 'runtime/tools/build_macos.sh'
       - 'runtime/sources.txt'
 
   build-darwin-rosetta:
-    command: 'sh runtime/build_rosetta_macos.sh $VMIA_MOON_OUT/macos-x86_64'
+    command: 'sh runtime/tools/build_macos_rosetta.sh $VMIA_MOON_OUT/macos-x86_64'
     options:
       os: 'macos'
     inputs:
@@ -237,7 +372,7 @@ tasks:
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
       - 'runtime/worker/darwin_x86_64.c'
-      - 'runtime/build_rosetta_macos.sh'
+      - 'runtime/tools/build_macos_rosetta.sh'
       - 'runtime/sources.txt'
 
   # ---- 4. Live macOS arm64 (shadow + Apple Hypervisor + bidirectional migration) --------------
@@ -314,7 +449,7 @@ tasks:
   live-darwin-hv-fork-exec:
     script: |
       set -eu
-      OUT="$("$VMIA_MOON_OUT/macos-arm64/vmia" run --debug engine=hv --root "$VMIA_MOON_OUT/rootfs-aarch64" /bin/busybox sh -c 'ls / | wc -l && /bin/busybox echo HV_FORK_EXEC_OK')"
+      OUT="$("$VMIA_MOON_OUT/macos-arm64/vmia" run --engine hv --root "$VMIA_MOON_OUT/rootfs-aarch64" /bin/busybox sh -c 'ls / | wc -l && /bin/busybox echo HV_FORK_EXEC_OK')"
       echo "$OUT"
       echo "$OUT" | grep -q HV_FORK_EXEC_OK
     deps: ['build-darwin-arm64', 'prepare-rootfs-aarch64']
@@ -327,7 +462,7 @@ tasks:
       - 'runtime/host/posix/host_sync_host.h'
 
   live-darwin-hv-threads:
-    command: '$VMIA_MOON_OUT/macos-arm64/vmia run --debug engine=hv --root $VMIA_MOON_OUT/rootfs-aarch64 /usr/bin/threads_test'
+    command: '$VMIA_MOON_OUT/macos-arm64/vmia run --engine hv --root $VMIA_MOON_OUT/rootfs-aarch64 /usr/bin/threads_test'
     deps: ['build-darwin-arm64', 'prepare-rootfs-aarch64']
     options:
       os: 'macos'
@@ -376,6 +511,24 @@ tasks:
       - 'runtime/host/darwin/audio_aq.*'
       - 'tests/web/audio_beep.c'
 
+  live-darwin-snapshot-boundary:
+    script: |
+      set -eu
+      sh tests/matrix/snapshot_boundary.sh "$VMIA_MOON_OUT/macos-arm64/vmia" "$VMIA_MOON_OUT/rootfs-aarch64" aarch64 hv
+      sh tests/matrix/snapshot_boundary.sh "$VMIA_MOON_OUT/macos-arm64/vmia" "$VMIA_MOON_OUT/rootfs-aarch64" aarch64 shadow
+      sh tests/matrix/snapshot_boundary.sh "$VMIA_MOON_OUT/macos-x86_64" "$VMIA_MOON_OUT/rootfs-x86_64" x86_64
+      echo DARWIN_SNAPSHOT_BOUNDARY_ALL_OK
+    deps: ['build-darwin-arm64', 'build-darwin-rosetta', 'prepare-rootfs-aarch64', 'prepare-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/core/task/seccomp.*'
+      - 'runtime/core/net/unix_socket.*'
+      - 'runtime/core/fs/tmpfs.*'
+      - 'runtime/core/fd/sys_file.*'
+      - 'tests/matrix/snapshot_boundary*'
+
   live-darwin-gdb:
     script: |
       set -eu
@@ -386,6 +539,7 @@ tasks:
       python3 tests/matrix/test_gdb_rsp.py 19431 "$VMIA_ARM" run --debug gdb=19431 --root "$ROOT_ARM" /bin/busybox cat /etc/alpine-release
       python3 tests/matrix/test_gdb_rsp.py 19432 "$VMIA_ARM" run --debug engine=hv --debug gdb=19432 --root "$ROOT_ARM" /bin/busybox cat /etc/alpine-release
       python3 tests/matrix/test_gdb_rsp.py 19433 "$VMIA_X64" run --debug gdb=19433 --root "$ROOT_X64" /bin/busybox cat /etc/alpine-release
+      python3 tests/matrix/test_gdb_rsp.py 19434 "$VMIA_ARM" run --debug gdb=19434 --root "$ROOT_ARM" /usr/bin/threads_test
       echo DARWIN_GDB_ALL_OK
     deps: ['build-darwin-arm64', 'build-darwin-rosetta', 'prepare-rootfs-aarch64', 'prepare-rootfs-x86_64']
     options:
@@ -465,6 +619,50 @@ tasks:
       - 'runtime/host/posix/launch_client.c'
       - 'runtime/host/posix/detach.*'
 
+  live-darwin-tcp-refusal:
+    script: |
+      set -eu
+      ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      VMIA_ARM="$VMIA_MOON_OUT/macos-arm64/vmia"
+      T="$(mktemp -d "${TMPDIR:-/tmp}/vmia-tcp-refusal.XXXXXX")"
+      trap 'rm -rf "$T"' EXIT
+      "$ZIG" cc -target aarch64-linux-musl -static -O2 -UNDEBUG -Wall \
+        tests/elf-runtime/fixtures/tcp_connect_refusal.c -o "$T/tcp_connect_refusal"
+      "$VMIA_ARM" run --engine shadow --root "$T" /tcp_connect_refusal < /dev/null
+      for mode in lifecycle inherited inherited-listener inherited-death inherited-kill disconnect release; do
+        "$VMIA_ARM" run --engine shadow --root "$T" /tcp_connect_refusal "$mode" < /dev/null
+      done
+      echo DARWIN_TCP_REFUSAL_ALL_OK
+    deps: ['build-darwin-arm64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/net/inet_local*'
+      - 'runtime/core/net/socket.c'
+      - 'runtime/core/event/epoll.c'
+      - 'tests/elf-runtime/fixtures/tcp_connect_refusal.c'
+
+  live-darwin-images:
+    script: |
+      set -eu
+      VMIA_ARM="$VMIA_MOON_OUT/macos-arm64/vmia"
+      PACK_ARM="$VMIA_MOON_OUT/alpine-aarch64.pack"
+      H="$(mktemp -d "${TMPDIR:-/tmp}/vmia-img.XXXXXX")"
+      trap 'rm -rf "$H"' EXIT
+      [ -z "$(VMIA_HOME="$H" "$VMIA_ARM" images)" ]
+      VMIA_HOME="$H" "$VMIA_ARM" import "$PACK_ARM" alpine
+      VMIA_HOME="$H" "$VMIA_ARM" images | grep -qx 'alpine	pack'
+      VMIA_HOME="$H" "$VMIA_ARM" run alpine /bin/busybox cat /etc/alpine-release | grep -qx '3.21.3'
+      VMIA_HOME="$H" "$VMIA_ARM" rm alpine
+      [ -z "$(VMIA_HOME="$H" "$VMIA_ARM" images)" ]
+      echo DARWIN_IMAGES_OK
+    deps: ['build-darwin-arm64', 'pack-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/host/posix/state_dir.c'
+
   live-darwin-rosetta-migrate:
     script: |
       set -eu
@@ -533,15 +731,47 @@ tasks:
       OUT2="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/threads_test)"
       echo "$OUT2"
       echo "$OUT2" | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+      OUT3="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/nommu_mmap_test)"
+      echo "$OUT3"
+      echo "$OUT3" | grep -q '^NOMMU_MMAP_ALL_OK$'
       node tests/matrix/wasm_cross_migrate.mjs wasm-self "$WASM" "$PACK" | grep -q '^WASM_SELF_MIGRATE_OK$'
     deps: ['build-wasm', 'pack-rootfs-x86_64']
     inputs:
       - 'runtime/core/sched/**/*'
       - 'runtime/core/event/**/*'
       - 'runtime/core/task/**/*'
+      - 'runtime/host/nommu/**/*'
       - 'runtime/host/wasm/**/*'
       - 'runtime/worker/wasm_x86_64.c'
       - 'runtime/embed/js/vmia.mjs'
+      - 'runtime/embed/js/node.mjs'
+      - 'tests/matrix/threads_test.c'
+      - 'tests/wasm/nommu_mmap_test.c'
+
+  live-wasm-mt-node:
+    script: |
+      set -eu
+      WASM="$VMIA_MOON_OUT/wasm-mt/vmia-mt.wasm"
+      PACK="$VMIA_MOON_OUT/alpine-x86_64.pack"
+      CPUS="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /bin/busybox nproc | tr -d '\r\n ')"
+      echo "WASM_MT_NPROC=$CPUS"
+      test "$CPUS" -gt 1
+      OUT="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /bin/busybox sh -c 'ls / | wc -l && echo WASM_MT_FORK_EXEC_OK')"
+      echo "$OUT"
+      echo "$OUT" | grep -q '^WASM_MT_FORK_EXEC_OK$'
+      OUT2="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/threads_test)"
+      echo "$OUT2"
+      echo "$OUT2" | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+    deps: ['build-wasm-mt', 'pack-rootfs-x86_64']
+    inputs:
+      - 'runtime/core/sched/**/*'
+      - 'runtime/core/event/**/*'
+      - 'runtime/core/task/**/*'
+      - 'runtime/host/wasm/**/*'
+      - 'runtime/host/nommu/**/*'
+      - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'runtime/embed/js/mt_worker.mjs'
       - 'runtime/embed/js/node.mjs'
       - 'tests/matrix/threads_test.c'
 
@@ -564,6 +794,12 @@ tasks:
       OUT="$("$VMIA" run --gui=headless-once --root "$ROOT" /usr/bin/wl_window 2>&1)"
       echo "$OUT" | grep -q "240x160 pixel=0xff2060c0" && echo "$OUT" | grep -q "wl_window: done"
       "$VMIA" run --audio --root "$ROOT" /usr/bin/audio_beep | grep -q "played 16800 frames"
+      MESA=/mnt/repo/.moon/cache/out/mesa-linux-x86_64
+      VMIA_DYN=/mnt/repo/.moon/cache/out/linux-x86_64-dyn/vmia
+      GPU_OUT="$(LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless LIBGL_DRIVERS_PATH="$MESA/usr/lib/xorg/modules/dri:$MESA/usr/lib/dri" \
+        "$MESA/lib/ld-musl-x86_64.so.1" --library-path "$MESA/lib:$MESA/usr/lib" \
+        "$VMIA_DYN" run --gpu --root "$PACK" -e LD_LIBRARY_PATH=/usr/lib/vmia /usr/bin/gl_triangle)"
+      echo "$GPU_OUT" | grep -q "16,16: 255 0 0 255" && echo "$GPU_OUT" | grep -q "48,48: 0 0 255 255"
       "$VMIA" run --debug gdb=19441 --root "$ROOT" /bin/busybox cat /etc/alpine-release >/tmp/gdb.out 2>/tmp/gdb.err &
       GP=$!
       i=0; while [ "$i" -lt 60 ] && ! grep -q ":4BF1 " /proc/net/tcp 2>/dev/null; do sleep 0.05; i=$((i+1)); done
@@ -585,7 +821,7 @@ tasks:
       "$VMIA" restore --root "$ROOT" /tmp/s1.snap | grep -q "^DONE$"
       echo "ALL_LINUX_X86_64_QEMU_OK"
       '
-    deps: ['build-linux-x86_64', 'pack-rootfs-x86_64']
+    deps: ['build-linux-x86_64', 'build-linux-x86_64-dyn', 'prepare-mesa-x86_64', 'pack-rootfs-x86_64']
     inputs:
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
@@ -615,6 +851,12 @@ tasks:
       OUT="$("$VMIA" run --gui=headless-once --root "$PACK" /usr/bin/wl_window 2>&1)"
       echo "$OUT" | grep -q "240x160 pixel=0xff2060c0" && echo "$OUT" | grep -q "wl_window: done"
       "$VMIA" run --audio --root "$PACK" /usr/bin/audio_beep | grep -q "played 16800 frames"
+      MESA=/mnt/repo/.moon/cache/out/mesa-linux-aarch64
+      VMIA_DYN=/mnt/repo/.moon/cache/out/linux-aarch64-dyn/vmia
+      GPU_OUT="$(LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless LIBGL_DRIVERS_PATH="$MESA/usr/lib/xorg/modules/dri:$MESA/usr/lib/dri" \
+        "$MESA/lib/ld-musl-aarch64.so.1" --library-path "$MESA/lib:$MESA/usr/lib" \
+        "$VMIA_DYN" run --gpu --root "$PACK" -e LD_LIBRARY_PATH=/usr/lib/vmia /usr/bin/gl_triangle)"
+      echo "$GPU_OUT" | grep -q "16,16: 255 0 0 255" && echo "$GPU_OUT" | grep -q "48,48: 0 0 255 255"
       "$VMIA" run --debug gdb=19442 --root "$PACK" /bin/busybox cat /etc/alpine-release >/tmp/gdb.out 2>/tmp/gdb.err &
       GP=$!
       i=0; while [ "$i" -lt 60 ] && ! grep -q ":4BF2 " /proc/net/tcp 2>/dev/null; do sleep 0.05; i=$((i+1)); done
@@ -634,9 +876,14 @@ tasks:
       "$VMIA" snapshot --exit snap1 /tmp/s1.snap
       wait "$P" || true
       "$VMIA" restore --root "$PACK" /tmp/s1.snap | grep -q "^DONE$"
+      "$VMIA" import "$PACK" alpine
+      "$VMIA" images | grep -qx "alpine	pack"
+      "$VMIA" run alpine /bin/busybox cat /etc/alpine-release | grep -qx "3.21.3"
+      "$VMIA" rm alpine
+      [ -z "$("$VMIA" images)" ]
       echo "ALL_LINUX_AARCH64_QEMU_OK"
       '
-    deps: ['build-linux-aarch64', 'pack-rootfs-aarch64']
+    deps: ['build-linux-aarch64', 'build-linux-aarch64-dyn', 'prepare-mesa-aarch64', 'pack-rootfs-aarch64']
     inputs:
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
@@ -653,7 +900,7 @@ tasks:
   # ---- 4c-2. Bidirectional cross-OS snapshot/restore (Linux QEMU <-> macOS arm64 / Rosetta) ---
   live-cross-migrate-aarch64:
     command: 'sh tests/matrix/cross_os_migrate.sh aarch64 $VMIA_MOON_OUT'
-    deps: ['build-darwin-arm64', 'build-linux-aarch64', 'pack-rootfs-aarch64']
+    deps: ['build-darwin-arm64', 'build-linux-aarch64', 'pack-rootfs-aarch64', 'live-ios-sim']
     options:
       os: 'macos'
     inputs:
@@ -787,6 +1034,10 @@ tasks:
       echo "$GL_OUT" | grep -q 'vmia iOS EAGL' && echo "$GL_OUT" | grep -q '16,16: 255 0 0 255' && echo "$GL_OUT" | grep -q '48,48: 0 0 255 255'
       GUI_OUT="$(xcrun simctl spawn "$UDID" "$BIN" --threaded --gui headless-once --root "$ROOT" --state "$STATE" -- /usr/bin/wl_window 2>&1)"
       echo "$GUI_OUT" | grep -q '240x160 pixel=0xff2060c0' && echo "$GUI_OUT" | grep -q 'wl_window: done'
+      IOS_SNAP="$STATE/ios-counter.snap"
+      xcrun simctl spawn "$UDID" "$BIN" --threaded --snapshot-on-tick1 "$IOS_SNAP" --root "$PACK" --state "$STATE" -- /usr/bin/counter | grep -q '^tick 1$'
+      IOS_POST="$(xcrun simctl spawn "$UDID" "$BIN" --threaded --restore "$IOS_SNAP" --root "$PACK" --state "$STATE")"
+      echo "$IOS_POST" | grep -q '^tick 2$' && echo "$IOS_POST" | grep -q '^DONE$'
       echo "ALL_IOS_SIM_NO_JIT_OK"
     deps: ['build-ios-sim', 'pack-rootfs-aarch64', 'prepare-rootfs-aarch64']
     options:
@@ -797,6 +1048,77 @@ tasks:
       - 'runtime/host/darwin/**/*'
       - 'tests/ios/smoke.c'
 
+  live-snapshot-multiprocess:
+    script: |
+      set -eu
+      VMIA_ROSETTA_BIN="$(pwd)/$VMIA_MOON_OUT/macos-x86_64" \
+      VMIA_WASM_BIN="$(pwd)/$VMIA_MOON_OUT/wasm/vmia.wasm" \
+      VMIA_TEST_PACK="$(pwd)/$VMIA_MOON_OUT/alpine-x86_64.pack" \
+      VMIA_TEST_ROOTFS="$(pwd)/$VMIA_MOON_OUT/rootfs-x86_64" \
+        sh tests/snapshot-lazy/run_multiprocess.sh "$VMIA_MOON_OUT/mp-snap"
+    deps: ['build-darwin-rosetta', 'build-wasm', 'pack-rootfs-x86_64', 'prepare-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/host/posix/snapshot_lazy.*'
+      - 'runtime/worker/darwin_x86_64.c'
+      - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'tests/snapshot-lazy/run_multiprocess.sh'
+
+  live-postcopy-migration:
+    script: |
+      set -eu
+      VMIA_ROSETTA_BIN="$(pwd)/$VMIA_MOON_OUT/macos-x86_64" \
+      VMIA_WASM_BIN="$(pwd)/$VMIA_MOON_OUT/wasm/vmia.wasm" \
+      VMIA_TEST_PACK="$(pwd)/$VMIA_MOON_OUT/alpine-x86_64.pack" \
+        sh tests/snapshot-lazy/run_live_migration.sh "$VMIA_MOON_OUT/live-mig"
+    deps: ['build-darwin-rosetta', 'build-wasm', 'pack-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/host/posix/postcopy_tcp.*'
+      - 'runtime/host/posix/snapshot_lazy.*'
+      - 'runtime/worker/darwin_x86_64.c'
+      - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'runtime/embed/js/postcopy.mjs'
+      - 'runtime/embed/web/serve.mjs'
+      - 'tests/snapshot-lazy/run_live_migration.sh'
+
+  live-linux-snapshot-qemu:
+    script: |
+      set -eu
+      LINUX_VMIA_BIN="$(pwd)/$VMIA_MOON_OUT/linux-x86_64/vmia" \
+      ALPINE_PACK="$(pwd)/$VMIA_MOON_OUT/alpine-x86_64.pack" \
+        sh tests/snapshot-lazy/run_linux_qemu.sh
+    deps: ['build-linux-x86_64', 'build-linux-x86_64-dyn', 'prepare-mesa-x86_64', 'pack-rootfs-x86_64']
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/host/linux/process_table.*'
+      - 'runtime/host/linux/snapshot_lazy.*'
+      - 'runtime/host/posix/postcopy_tcp.*'
+      - 'runtime/worker/linux_x86_64.c'
+      - 'tests/snapshot-lazy/run_linux_qemu.sh'
+
+  live-esp32-qemu:
+    script: |
+      set -eu
+      ROSETTA_BIN="$(pwd)/$VMIA_MOON_OUT/macos-x86_64" \
+      ALPINE_PACK="$(pwd)/$VMIA_MOON_OUT/alpine-x86_64.pack" \
+        sh tests/snapshot-lazy/run_esp32_qemu.sh
+    deps: ['build-darwin-rosetta', 'pack-rootfs-x86_64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/core/snapshot/**/*'
+      - 'runtime/host/esp32/**/*'
+      - 'runtime/embed/esp32/**/*'
+      - 'runtime/worker/esp32_*'
+      - 'tests/snapshot-lazy/run_esp32_qemu.sh'
+
   # ---- 5. Convenience aggregate targets -------------------------------------------------------
   check-quick:
     command: 'true'
@@ -806,17 +1128,42 @@ tasks:
   build-all:
     command: 'true'
     inputs: []
-    deps: ['build-wasm', 'build-linux-x86_64', 'build-linux-aarch64', 'build-win32-x64', 'build-win32-arm64', 'build-darwin-arm64', 'build-darwin-rosetta', 'build-ios-device', 'build-ios-sim']
+    deps: ['build-wasm', 'build-wasm-mt', 'build-linux-x86_64', 'build-linux-aarch64', 'build-win32-x64', 'build-win32-arm64', 'build-darwin-arm64', 'build-darwin-rosetta', 'build-ios-device', 'build-ios-sim']
 
   live-macos:
     command: 'true'
     inputs: []
-    deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate']
+    deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-tcp-refusal', 'live-darwin-images', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate', 'live-darwin-snapshot-boundary']
 
   live-cross-migrate:
     command: 'true'
     inputs: []
-    deps: ['live-cross-migrate-aarch64', 'live-cross-migrate-x86_64', 'live-cross-migrate-wasm']
+    deps: ['live-cross-migrate-aarch64', 'live-cross-migrate-x86_64', 'live-cross-migrate-wasm', 'live-snapshot-multiprocess', 'live-postcopy-migration']
+
+  live-snapshot-matrix:
+    command: 'true'
+    inputs: []
+    deps: ['live-snapshot-multiprocess', 'live-postcopy-migration', 'live-linux-snapshot-qemu', 'live-esp32-qemu']
+
+  ci-linux:
+    command: 'true'
+    inputs: []
+    deps: ['check-quick', 'check-linux-quick', 'unit-core-clang', 'unit-core-asan', 'unit-core-tsan', 'check-linux-leak', 'live-wasm-node', 'live-wasm-mt-node']
+
+  ci-macos:
+    command: 'true'
+    inputs: []
+    deps: ['check-quick', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node']
+
+  ci-wine:
+    command: 'true'
+    inputs: []
+    deps: ['check-wine']
+
+  ci-go:
+    command: 'true'
+    inputs: []
+    deps: ['check-go']
 
   matrix-report:
     command: 'sh tests/matrix/run.sh $VMIA_MOON_OUT/matrix'

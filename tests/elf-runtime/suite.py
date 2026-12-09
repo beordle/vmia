@@ -1491,7 +1491,7 @@ def main():
     parser.add_argument('--desktop-checkpoint-bundle', type=lambda path: Path(path).resolve(),
                         help='signed VMIA.app with the shared Darwin worker, Qt Wayland and eudev')
     parser.add_argument('--desktop-checkpoint-fixture', type=lambda path: Path(path).resolve(),
-                        help='Alpine ARM64 executable built from tests/gui/e2e/udev_camera_qt.cpp')
+                        help='Alpine ARM64 executable built from the archived udev_camera_qt.cpp fixture (legacy-archive tag)')
     parser.add_argument('--go-fixtures', type=lambda path: Path(path).resolve(),
                         help='static PIE Go ELFs from go_fixtures.py, shared by all backends')
     parser.add_argument('--crossover-wine', type=lambda path: Path(path).resolve(),

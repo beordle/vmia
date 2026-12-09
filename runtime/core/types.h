@@ -55,6 +55,7 @@ enum {
     KERNEL_TIOCSETD = 0x5423u,
     KERNEL_TIOCGETD = 0x5424u,
     KERNEL_TCSBRKP = 0x5425u,
+    KERNEL_TIOCPKT = 0x5420u,
     KERNEL_TIOCSBRK = 0x5427u,
     KERNEL_TIOCCBRK = 0x5428u,
     KERNEL_TIOCGSID = 0x5429u,
@@ -64,6 +65,7 @@ enum {
     KERNEL_FIOASYNC = 0x5452u,
     KERNEL_TIOCGPTN = 0x80045430u,
     KERNEL_TIOCSPTLCK = 0x40045431u,
+    KERNEL_TIOCGPKT = 0x80045438u,
     KERNEL_TIOCGPTLCK = 0x80045439u,
     // /dev/fuse (core/fs/fuse/dev.c). CLONE's argument, a descriptor, is read although _IOR says
     // otherwise, as Linux does.

@@ -31,6 +31,7 @@ const char vmia_usage[] =
     "  --user UID[:GID], --allow-setuid\n"
     "  --platform linux/amd64|linux/arm64\n"
     "  --cpu BASELINE|host         the CPU the guest is shown\n"
+    "  --engine auto|hv|shadow     execution engine (default: auto)\n"
     "  --insn-policy POLICY        what becomes of instructions that reveal the host\n"
     "  --egress direct|deny|socks5://HOST:PORT|http://HOST:PORT|wss://WISP_RELAY/\n"
     "  --dns RULES                 what becomes of the guest's DNS queries\n"
@@ -80,6 +81,7 @@ static const Option options[] = {
     {"--allow-setuid", FOR_RUN, 0, false},
     {"--platform", FOR_RUN, 1, false},
     {"--cpu", FOR_RUN, 1, false},
+    {"--engine", FOR_RUN | FOR_RESTORE, 1, false},
     {"--insn-policy", FOR_RUN | FOR_RESTORE, 1, false},
     {"--egress", FOR_RUN | FOR_RESTORE, 1, false},
     {"--dns", FOR_RUN | FOR_RESTORE, 1, false},
@@ -89,6 +91,7 @@ static const Option options[] = {
     {"--audio", FOR_RUN | FOR_RESTORE, 0, false},
     {"--serial", FOR_RUN | FOR_RESTORE, 2, false},
     {"--sandbox", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--unsafe", FOR_RUN | FOR_RESTORE, 0, false},
     {"--trace", FOR_RUN | FOR_RESTORE, 1, true},
     {"--debug", FOR_RUN | FOR_RESTORE, 1, false},
     {"--remap", FOR_RESTORE, 1, false},
@@ -197,6 +200,11 @@ static int apply(const Report *report, const Option *option, char **values, RunS
             return wrong(report, "--platform must be linux/amd64 or linux/arm64");
         spec->platform = value;
     } else if (!strcmp(name, "--cpu")) spec->cpu = value;
+    else if (!strcmp(name, "--engine")) {
+        if (strcmp(value, "auto") && strcmp(value, "hv") && strcmp(value, "shadow"))
+            return wrong(report, "--engine must be auto, hv, or shadow");
+        spec->engine = value;
+    }
     else if (!strcmp(name, "--insn-policy")) spec->insn_policy = value;
     else if (!strcmp(name, "--egress")) spec->egress = value;
     else if (!strcmp(name, "--dns")) spec->dns = value;
@@ -206,6 +214,7 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     else if (!strcmp(name, "--audio")) spec->audio = true;
     else if (!strcmp(name, "--serial")) failed = run_spec_add_serial(spec, &(RunSerial){values[0], values[1]});
     else if (!strcmp(name, "--sandbox")) spec->sandbox = value;
+    else if (!strcmp(name, "--unsafe")) spec->unsafe = true;
     else if (!strcmp(name, "--trace")) spec->trace = value ? value : "";
     else if (!strcmp(name, "--debug")) {
         if (!strcmp(value, "help")) command->debug_help = true;

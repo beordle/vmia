@@ -27,6 +27,7 @@
 
 #include "host/posix/errno_map.h"
 #include "core/instance/control.h"
+#include "core/host_sandbox.h"
 #include "core/instance/launch.h"
 
 #include <errno.h>
@@ -170,6 +171,26 @@ int instance_role(int argc, char **argv) {
         return INSTANCE_FAILED;
     }
     close(WORKER_START_FD);
+    if (!start.unsafe) {
+        int want_hv = 0;
+#if defined(__aarch64__)
+        want_hv = !start.engine || strcmp(start.engine, "shadow") != 0;
+#endif
+        const HostSandboxPolicy policy = {
+            .read_paths = NULL,
+            .read_count = 0,
+            .write_paths = NULL,
+            .write_count = 0,
+            .allow_network = !start.egress || strcmp(start.egress, "deny") != 0,
+            .allow_hypervisor = want_hv,
+        };
+        if (host_sandbox_enter(&policy)) {
+            fprintf(stderr, "vmia: cannot enter macOS Seatbelt sandbox (%s)\n", strerror(errno));
+            worker_start_free(&start);
+            free(bytes);
+            return INSTANCE_FAILED;
+        }
+    }
     int status = darwin_worker_main(&start);
     worker_start_free(&start);
     free(bytes);
@@ -714,7 +735,12 @@ int instance_run(const RunSpec *spec) {
         if (error) return fail("--serial %s:%s: %s", spec->serials[i].host, spec->serials[i].guest, strerror(error));
     }
     const InstanceSettings settings = {.egress = spec->egress, .serial = &serial};
-    int unsandboxed = strcmp(run_spec_sandbox(spec, &instance_host), "none") == 0;
+#if !defined(__aarch64__)
+    if (spec->engine && strcmp(spec->engine, "hv") == 0)
+        return fail("--engine hv is only supported on macOS Apple Silicon");
+#endif
+    int unsandboxed = spec->unsafe || strcmp(run_spec_sandbox(spec, &instance_host), "none") == 0;
+    if (spec->engine && strcmp(spec->engine, "hv") == 0) unsandboxed = 1;
     for (size_t di = 0; di < spec->debug.count && !unsandboxed; ++di)
         if (strcmp(spec->debug.items[di], "engine=hv") == 0) unsandboxed = 1;
     char worker[PATH_MAX];

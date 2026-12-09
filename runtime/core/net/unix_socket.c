@@ -21,6 +21,7 @@
 #include "core/event/shared_pipe.h"
 #include "core/net/socket.h"
 #include "core/net/transport_wait.h"
+#include "core/snapshot/snapshot.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 #include "core/task/call_memory.h"
@@ -487,11 +488,315 @@ static int unix_lock_description(void *obj, KernelObjectId *id) {
     return 1;
 }
 
-// Not saved yet (refactor/14-unix-sockets.md, section 10): the snapshot refuses, naming it.
-static int unix_snapshot(void *obj, struct SnapshotWriter *out) {
-    (void)obj, (void)out;
-    return -LINUX_ENOTSUP;
+static uint64_t unix_snapshot_key(uint32_t old_ref) {
+    return (UINT64_C(0x554e4958) << 32) | old_ref;
 }
+
+typedef struct {
+    uint32_t new_ref;
+    uint32_t old_peer;
+    uint8_t state;
+    uint8_t shutdown;
+} RestoredUnix;
+
+static void put_unix_creds(SnapshotWriter *out, const KernelUnixCredentials *c) {
+    snapshot_put_u32(out, (uint32_t)c->pid);
+    snapshot_put_u32(out, c->uid);
+    snapshot_put_u32(out, c->gid);
+}
+
+static void get_unix_creds(SnapshotReader *in, KernelUnixCredentials *c) {
+    c->pid = (int32_t)snapshot_get_u32(in);
+    c->uid = snapshot_get_u32(in);
+    c->gid = snapshot_get_u32(in);
+}
+
+static int unix_snapshot(void *obj, struct SnapshotWriter *out) {
+    UnixFile *file = obj;
+    KernelUnix *view = file->view;
+    if (!view || !view->area || !view->data) return -LINUX_ENOTSUP;
+    KernelTransportOp op;
+    kernel_transport_begin(&op, view);
+    KernelTransportEndpoint *ep = kernel_transport_open(&op, file->ref);
+    if (!ep) {
+        kernel_transport_end(&op);
+        return -LINUX_EBADF;
+    }
+    if (ep->state != KERNEL_TRANSPORT_UNCONNECTED && ep->state != KERNEL_TRANSPORT_LISTENING &&
+        ep->state != KERNEL_TRANSPORT_CONNECTED) {
+        kernel_transport_end(&op);
+        return -LINUX_ENOTSUP;
+    }
+    if (ep->accept_count > 0) {
+        kernel_transport_end(&op);
+        return -LINUX_ENOTSUP;
+    }
+    for (uint32_t idx = ep->head; idx; idx = op.area->messages[idx - 1].next) {
+        if (op.area->messages[idx - 1].right_count > 0) {
+            kernel_transport_end(&op);
+            return -LINUX_ENOTSUP;
+        }
+    }
+
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_UNIX, 0));
+    snapshot_put_u32(out, file->ref);
+    snapshot_put_u32(out, atomic_load(&file->flags));
+    snapshot_put_u8(out, ep->type);
+    snapshot_put_u8(out, ep->state);
+    snapshot_put_u8(out, ep->shutdown);
+    snapshot_put_u8(out, ep->passcred);
+    snapshot_put_u32(out, (uint32_t)ep->error);
+    snapshot_put_u32(out, ep->peer);
+    snapshot_put_u32(out, ep->backlog);
+    snapshot_put_u32(out, ep->peercred);
+    put_unix_creds(out, &ep->peer_credentials);
+    put_unix_creds(out, &ep->credentials);
+    snapshot_put_u32(out, ep->sndbuf);
+    snapshot_put_u32(out, ep->rcvbuf);
+    snapshot_put_u32(out, (uint32_t)ep->receive_low_water);
+    snapshot_put_u32(out, (uint32_t)ep->linger.enabled);
+    snapshot_put_u32(out, (uint32_t)ep->linger.seconds);
+    snapshot_put_u64(out, (uint64_t)ep->receive_timeout.sec);
+    snapshot_put_u64(out, (uint64_t)ep->receive_timeout.usec);
+    snapshot_put_u64(out, (uint64_t)ep->send_timeout.sec);
+    snapshot_put_u64(out, (uint64_t)ep->send_timeout.usec);
+
+    snapshot_put_u8(out, ep->name.kind);
+    snapshot_put_u8(out, ep->name.length);
+    snapshot_put_u64(out, ep->name.device);
+    snapshot_put_u64(out, ep->name.inode);
+    if (ep->name.length) snapshot_put_bytes(out, ep->name.bytes, ep->name.length);
+
+    snapshot_put_u32(out, ep->queue_count);
+    for (uint32_t idx = ep->head; idx && !out->error; idx = op.area->messages[idx - 1].next) {
+        KernelTransportMessage *msg = &op.area->messages[idx - 1];
+        uint32_t rem = msg->length > msg->offset ? msg->length - msg->offset : 0;
+        snapshot_put_u32(out, rem);
+        snapshot_put_u32(out, msg->has_credentials);
+        put_unix_creds(out, &msg->credentials);
+        if (rem) {
+            unsigned char *buf = malloc(rem);
+            if (!buf) {
+                out->error = -LINUX_ENOMEM;
+                break;
+            }
+            KernelTransportIovec iov = {.base = buf, .length = rem};
+            KernelTransportCursor cursor = {0, 0};
+            kernel_transport_copy_out(&op, msg, 0, &iov, 1, &cursor, rem, 0);
+            snapshot_put_bytes(out, buf, rem);
+            free(buf);
+        }
+    }
+
+    kernel_transport_end(&op);
+    return out->error;
+}
+
+typedef struct {
+    uint32_t old_ref, open_flags;
+    uint8_t type, state, shutdown, passcred;
+    int32_t error;
+    uint32_t old_peer, backlog, peercred;
+    KernelUnixCredentials peer_credentials, credentials;
+    uint32_t sndbuf, rcvbuf;
+    int32_t receive_low_water;
+    KernelSocketLinger linger;
+    KernelTimeval receive_timeout, send_timeout;
+    KernelUnixName name;
+} UnixSnapshotHeader;
+
+static int read_unix_header(SnapshotReader *in, UnixSnapshotHeader *h) {
+    *h = (UnixSnapshotHeader){0};
+    h->old_ref = snapshot_get_u32(in);
+    h->open_flags = snapshot_get_u32(in);
+    h->type = snapshot_get_u8(in);
+    h->state = snapshot_get_u8(in);
+    h->shutdown = snapshot_get_u8(in);
+    h->passcred = snapshot_get_u8(in);
+    h->error = (int32_t)snapshot_get_u32(in);
+    h->old_peer = snapshot_get_u32(in);
+    h->backlog = snapshot_get_u32(in);
+    h->peercred = snapshot_get_u32(in);
+    get_unix_creds(in, &h->peer_credentials);
+    get_unix_creds(in, &h->credentials);
+    h->sndbuf = snapshot_get_u32(in);
+    h->rcvbuf = snapshot_get_u32(in);
+    h->receive_low_water = (int32_t)snapshot_get_u32(in);
+    h->linger.enabled = (int32_t)snapshot_get_u32(in);
+    h->linger.seconds = (int32_t)snapshot_get_u32(in);
+    h->receive_timeout.sec = (int64_t)snapshot_get_u64(in);
+    h->receive_timeout.usec = (int64_t)snapshot_get_u64(in);
+    h->send_timeout.sec = (int64_t)snapshot_get_u64(in);
+    h->send_timeout.usec = (int64_t)snapshot_get_u64(in);
+    h->name.kind = snapshot_get_u8(in);
+    h->name.length = snapshot_get_u8(in);
+    h->name.device = snapshot_get_u64(in);
+    h->name.inode = snapshot_get_u64(in);
+    if (h->name.length > KERNEL_UNIX_PATH) return -LINUX_EINVAL;
+    if (h->name.length) {
+        snapshot_get_bytes(in, h->name.bytes, h->name.length);
+        h->name.bytes[h->name.length] = 0;
+    }
+    return in->error;
+}
+
+static int unix_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
+                                 GuestFdResource *out) {
+    (void)version;
+    UnixSnapshotHeader h;
+    int error = read_unix_header(in, &h);
+    if (error) return error;
+    if (h.type != KERNEL_UNIX_STREAM && h.type != KERNEL_UNIX_DGRAM && h.type != KERNEL_UNIX_SEQPACKET)
+        return -LINUX_EINVAL;
+    Instance *instance = restore->process->instance;
+    if (!instance || !instance->unix_sockets) return -LINUX_ENODEV;
+    KernelUnix *view = instance->unix_sockets;
+
+    uint32_t new_ref = 0;
+    error = kernel_unix_open(view, h.type, &new_ref);
+    if (error) return error;
+
+    if (h.name.kind == KERNEL_UNIX_NAME_PATH && h.name.length > 0 && restore->files) {
+        // Re-stat the pathname socket on the restored filesystem so connect() finds its current (dev, ino).
+        KernelPath resolved;
+        if (!kernel_path_resolve(restore->files, KERNEL_AT_FDCWD, h.name.bytes, 0, &resolved)) {
+            KernelStat st;
+            if (resolved.mount->ops->stat &&
+                !resolved.mount->ops->stat(resolved.mount->fs, resolved.node, resolved.rest, 0, &st)) {
+                h.name.device = st.dev;
+                h.name.inode = st.ino;
+            }
+            kernel_path_release(&resolved);
+        }
+    }
+    if ((h.state != KERNEL_TRANSPORT_CONNECTED || h.type == KERNEL_UNIX_DGRAM) &&
+        (h.name.kind == KERNEL_UNIX_NAME_ABSTRACT || h.name.kind == KERNEL_UNIX_NAME_PATH)) {
+        error = kernel_unix_bind(view, new_ref, &h.name);
+        if (error) {
+            kernel_unix_drop(view, new_ref, view->table->self);
+            return error;
+        }
+    }
+    if (h.state == KERNEL_TRANSPORT_LISTENING) {
+        error = kernel_unix_listen(view, new_ref, (int)h.backlog, &h.credentials);
+        if (error) {
+            kernel_unix_drop(view, new_ref, view->table->self);
+            return error;
+        }
+    }
+
+    KernelTransportOp op;
+    kernel_transport_begin(&op, view);
+    KernelTransportEndpoint *ep = kernel_transport_open(&op, new_ref);
+    if (ep) {
+        if (h.state == KERNEL_TRANSPORT_CONNECTED && h.type != KERNEL_UNIX_DGRAM) ep->name = h.name;
+        ep->shutdown = h.shutdown;
+        ep->passcred = h.passcred;
+        ep->error = h.error;
+        ep->peercred = h.peercred;
+        ep->peer_credentials = h.peer_credentials;
+        ep->credentials = h.credentials;
+        ep->sndbuf = h.sndbuf;
+        ep->rcvbuf = h.rcvbuf;
+        ep->receive_low_water = h.receive_low_water;
+        ep->linger = h.linger;
+        ep->receive_timeout = h.receive_timeout;
+        ep->send_timeout = h.send_timeout;
+    }
+    kernel_transport_end(&op);
+
+    RestoredUnix *kept = calloc(1, sizeof(*kept));
+    if (!kept) {
+        kernel_unix_drop(view, new_ref, view->table->self);
+        return -LINUX_ENOMEM;
+    }
+    *kept = (RestoredUnix){.new_ref = new_ref, .old_peer = h.old_peer, .state = h.state, .shutdown = h.shutdown};
+    error = kernel_snapshot_keep(restore, unix_snapshot_key(h.old_ref), kept, free);
+    if (error) {
+        free(kept);
+        kernel_unix_drop(view, new_ref, view->table->self);
+        return error;
+    }
+
+    error = make_file(view, new_ref, h.open_flags, out);
+    if (error) {
+        kernel_unix_drop(view, new_ref, view->table->self);
+        return error;
+    }
+    return 0;
+}
+
+static int unix_snapshot_link(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, int fd) {
+    (void)version, (void)fd;
+    UnixSnapshotHeader h;
+    int error = read_unix_header(in, &h);
+    if (error) return error;
+    Instance *instance = restore->process->instance;
+    if (!instance || !instance->unix_sockets) return -LINUX_ENODEV;
+    KernelUnix *view = instance->unix_sockets;
+
+    RestoredUnix *self_kept = kernel_snapshot_object(restore, unix_snapshot_key(h.old_ref));
+    if (!self_kept) return -LINUX_EINVAL;
+    RestoredUnix *peer_kept = h.old_peer ? kernel_snapshot_object(restore, unix_snapshot_key(h.old_peer)) : NULL;
+
+    uint32_t queue_count = snapshot_get_u32(in);
+    if (in->error) return in->error;
+
+    KernelTransportOp op;
+    kernel_transport_begin(&op, view);
+    KernelTransportEndpoint *ep = kernel_transport_open(&op, self_kept->new_ref);
+    KernelTransportEndpoint *peer_ep = peer_kept ? kernel_transport_open(&op, peer_kept->new_ref) : NULL;
+    if (!ep) {
+        kernel_transport_end(&op);
+        return -LINUX_EBADF;
+    }
+    if (h.state == KERNEL_TRANSPORT_CONNECTED) {
+        ep->state = KERNEL_TRANSPORT_CONNECTED;
+        if (peer_ep) {
+            ep->peer = peer_kept->new_ref;
+        } else {
+            ep->peer = 0;
+            ep->shutdown |= KERNEL_UNIX_SHUT_WR;
+        }
+    }
+    for (uint32_t i = 0; i < queue_count; ++i) {
+        uint32_t rem = snapshot_get_u32(in);
+        uint32_t has_creds = snapshot_get_u32(in);
+        KernelUnixCredentials creds;
+        get_unix_creds(in, &creds);
+        const void *bytes = rem ? snapshot_get_view(in, rem) : NULL;
+        if (in->error) {
+            error = in->error;
+            break;
+        }
+        KernelTransportEndpoint *charger = peer_ep ? peer_ep : ep;
+        uint32_t msg_index = 0;
+        KernelTransportMessage *msg = kernel_transport_new_message(&op, charger, &msg_index);
+        if (!msg) {
+            error = -LINUX_ENOMEM;
+            break;
+        }
+        msg->has_credentials = has_creds;
+        msg->credentials = creds;
+        if (rem) {
+            KernelTransportIovec iov = {.base = (void *)bytes, .length = rem};
+            KernelTransportCursor cursor = {0, 0};
+            size_t wrote = kernel_transport_append(&op, charger, msg, &iov, 1, &cursor, rem);
+            if (wrote != rem) {
+                kernel_transport_free_message(&op, msg_index);
+                error = -LINUX_ENOMEM;
+                break;
+            }
+        }
+        kernel_transport_enqueue(&op, ep, msg_index);
+    }
+    kernel_transport_end(&op);
+    return error;
+}
+
+const KernelSnapshotFileKind kernel_unix_snapshot_kind = {
+    KERNEL_SNAPSHOT_FILE_UNIX, 0, unix_snapshot_restore, unix_snapshot_link,
+};
 
 static void unix_close(void *obj) {
     UnixFile *file = obj;
@@ -1564,4 +1869,87 @@ int64_t kernel_unix_service_receive(const KernelUnixService *service, int fd, vo
     }
     guest_file_release(description);
     return result;
+}
+
+int kernel_unix_service_snapshot_save(const KernelUnixService *service, int fd, SnapshotWriter *out) {
+    if (!service || !service->files || !out) return -LINUX_EINVAL;
+    GuestFileDescription *description;
+    UnixFile *file = service_file(service, fd, &description);
+    if (!file) return -LINUX_ENOTSOCK;
+    int error = unix_snapshot(file, out);
+    guest_file_release(description);
+    return error;
+}
+
+int kernel_unix_service_snapshot_restore(const KernelUnixService *service,
+                                         struct KernelSnapshotObject **shared_objects,
+                                         SnapshotReader *in, int *out_fd) {
+    if (!service || !service->instance || !service->files || !in || !out_fd) return -LINUX_EINVAL;
+    *out_fd = -1;
+    uint32_t kind = snapshot_get_u32(in);
+    if (in->error) return in->error;
+    if ((kind & 0xffffu) != KERNEL_SNAPSHOT_FILE_UNIX) return -LINUX_EINVAL;
+    uint32_t version = kind >> 16;
+    size_t body_pos = in->position;
+
+    KernelProcess proc = {.instance = service->instance};
+    KernelSnapshotRestore fake = {
+        .process = &proc,
+        .objects = shared_objects ? *shared_objects : NULL,
+    };
+    GuestFdResource res = {0};
+    int error = unix_snapshot_restore(&fake, version, in, &res);
+    if (error) {
+        if (shared_objects) *shared_objects = fake.objects;
+        else kernel_snapshot_objects_release(&fake.objects);
+        return error;
+    }
+    int fd = guest_fd_add(service->files, res, 0);
+    if (fd < 0) {
+        if (res.ops && res.ops->close) res.ops->close(res.metadata);
+        if (shared_objects) *shared_objects = fake.objects;
+        else kernel_snapshot_objects_release(&fake.objects);
+        return fd;
+    }
+    in->position = body_pos;
+    error = unix_snapshot_link(&fake, version, in, fd);
+    if (!error) {
+        in->position = body_pos;
+        UnixSnapshotHeader h;
+        if (!read_unix_header(in, &h) && h.state == KERNEL_TRANSPORT_CONNECTED && h.old_peer) {
+            RestoredUnix *self_kept = kernel_snapshot_object(&fake, unix_snapshot_key(h.old_ref));
+            RestoredUnix *peer_kept = kernel_snapshot_object(&fake, unix_snapshot_key(h.old_peer));
+            if (self_kept && peer_kept) {
+                KernelTransportOp op;
+                kernel_transport_begin(&op, service->view);
+                KernelTransportEndpoint *peer_ep = kernel_transport_open(&op, peer_kept->new_ref);
+                if (peer_ep && peer_ep->state == KERNEL_TRANSPORT_CONNECTED && !peer_ep->peer) {
+                    peer_ep->peer = self_kept->new_ref;
+                    peer_ep->shutdown &= (uint8_t)~KERNEL_UNIX_SHUT_WR;
+                }
+                kernel_transport_end(&op);
+            }
+        }
+        // Advance `in` to the end of this unix record.
+        in->position = body_pos;
+        UnixSnapshotHeader skip_h;
+        if (!read_unix_header(in, &skip_h)) {
+            uint32_t qcount = snapshot_get_u32(in);
+            for (uint32_t i = 0; i < qcount && !in->error; ++i) {
+                uint32_t rem = snapshot_get_u32(in);
+                snapshot_get_u32(in);
+                KernelUnixCredentials creds;
+                get_unix_creds(in, &creds);
+                if (rem) snapshot_get_view(in, rem);
+            }
+        }
+    }
+    if (shared_objects) *shared_objects = fake.objects;
+    else kernel_snapshot_objects_release(&fake.objects);
+    if (error) {
+        guest_fd_close(service->files, fd);
+        return error;
+    }
+    *out_fd = fd;
+    return 0;
 }

@@ -15,6 +15,7 @@
 #include "core/task/task.h"
 #include "core/task/vfork.h"
 #include "core/task/process_set.h"
+#include "core/util/debug_options.h"
 #include "../posix/host_file.h"
 
 #include <errno.h>
@@ -49,6 +50,7 @@ void linux_signals_open(LinuxSignals *signals, KernelProcess *process, GuestFdTa
 
 // The engine's own: faults in guest code, which it handles (host/linux/shadow_x86_64.c).
 static int engine_signal(int signal) {
+    if (signal == SIGSYS && debug_option("shadow-hybrid")) return 1;
     return signal == SIGSEGV || signal == SIGBUS || signal == SIGILL || signal == SIGFPE || signal == SIGTRAP;
 }
 
@@ -188,12 +190,20 @@ static void host_sigaction(int signal, const HostSigaction *update, HostSigactio
     syscall(SYS_rt_sigaction, signal, update ? &action : NULL, previous, sizeof(uint64_t));
 }
 
+#if defined(__x86_64__)
+void linux_hybrid_signals_catch_asm(int signal, siginfo_t *info, void *context) __attribute__((visibility("hidden")));
+#endif
+
 static void route_signal(int signal, HostSignalRoute route) {
     // SIGKILL and SIGSTOP have no disposition; the engine's signals stay the engine's.
     if (signal == SIGKILL || signal == SIGSTOP || engine_signal(signal)) return;
     // No SA_RESTART: a host call it interrupts returns EINTR, and the kernel decides. Kicks are
     // caught whatever the guest does with its signal 64, which the kernel then drops.
-    HostSigaction action = {.handler = (void *)linux_signals_catch, .flags = SA_SIGINFO | SA_ONSTACK, .mask = ~UINT64_C(0)};
+    void *catch_fn = (void *)linux_signals_catch;
+#if defined(__x86_64__)
+    if (debug_option("shadow-hybrid")) catch_fn = (void *)linux_hybrid_signals_catch_asm;
+#endif
+    HostSigaction action = {.handler = catch_fn, .flags = SA_SIGINFO | SA_ONSTACK, .mask = ~UINT64_C(0)};
     // Nor SIGCHLD: ignored, the host would reap the worker's children itself (reap_host_children).
     // Nor where the host process runs several guest processes: one's disposition is not another's.
     if (route == HOST_SIGNAL_IGNORE && signal != LINUX_KICK_SIGNAL && signal != SIGCHLD && !host->set)

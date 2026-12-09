@@ -248,8 +248,8 @@ _Static_assert(sizeof(ShadowShareEntry) == 24, "an entry");
 
 typedef struct {
     ShadowShareRegionKey key;
-    uint32_t next; // the next region of its bucket (0: none)
-    uint32_t reserved;
+    uint32_t next;       // the next region of its bucket (0: none)
+    uint32_t entry_head; // the first published entry of this region (1-based; 0: none)
 } ShadowShareRegion;
 
 // The layout of KernelCodeShare.area. Numbers of regions, fingerprints and entries count from 1;
@@ -275,6 +275,9 @@ typedef struct {
     uint32_t entry_heads[SHADOW_SHARE_ENTRY_BUCKETS];
     uint32_t page_heads[SHADOW_SHARE_PAGES];
     ShadowShareEntry entries[SHADOW_SHARE_ENTRIES];
+    // Per-region singly-linked list next pointers (1-based, 0: none), parallel to entries[].
+    // Touched lazily as entries are published, enabling O(blocks-in-region) bulk table prefill.
+    uint32_t region_next[SHADOW_SHARE_ENTRIES];
 } ShadowShareArea;
 
 // How an engine lays a shared bank out: its code from SHADOW_SHARED_HEADER_BYTES up to code_end at
@@ -309,6 +312,11 @@ int shadow_share_unchanged(const ShadowShareArea *area, uint32_t region, uint64_
 const ShadowShareEntry *shadow_share_publish(ShadowShareArea *area, uint64_t rip, const ShadowShareEntry *entry);
 // The guest address of `entry`'s code.
 uint64_t shadow_share_rip(const ShadowShareArea *area, const ShadowShareEntry *entry);
+// Without the lock: head (1-based entry index, 0: none) and next pointer of a region's published entries.
+uint32_t shadow_share_region_head(const ShadowShareArea *area, uint32_t region);
+static inline uint32_t shadow_share_region_next(const ShadowShareArea *area, uint32_t index) {
+    return area->region_next[index - 1];
+}
 // Without the lock: the entry whose code holds `offset` (from the first bank's address), of at most
 // `max_code_bytes` (ShadowShareLayout), NULL when none does.
 const ShadowShareEntry *shadow_share_entry_at(const ShadowShareArea *area, uint32_t offset, uint32_t max_code_bytes);
@@ -363,6 +371,8 @@ typedef struct {
     uint32_t region;          // its number in the index once the process joined it, 0 before
     int refused;              // it cannot be joined (the index is full, or it is not as recorded)
     uint32_t aot_region;      // its number in the image made ahead of time once joined; 0: none
+    uint8_t prefilled;        // 1 once this engine bulk-prefilled this region's entries into its table
+    uint8_t adopt_hits;       // on-demand lookups in this region before triggering bulk prefill
 } ShadowShareRecord;
 
 // What the engine of one guest address space keeps of the instance's shared translations: every
@@ -459,6 +469,14 @@ typedef struct {
     uint64_t rip;
     int fixed;
 } ShadowShareHit;
+
+// Callback for shadow_share_prefill_region: invoked for each published entry of the joined region
+// matching this engine's fingerprint and [start, end) bounds.
+typedef void (*ShadowSharePrefillFn)(void *context, uint32_t region, const ShadowShareHit *hit);
+// Once on-demand lookups in the joined region containing `rip` reach the prefill threshold, walks
+// every published entry of that region (once per engine) and invokes `fn`. Returns the number of
+// entries visited (0 if not yet triggered or already prefilled).
+size_t shadow_share_prefill_region(ShadowShare *share, uint64_t rip, ShadowSharePrefillFn fn, void *context);
 
 // Without the lock: the translation of the code at `rip` of `region` (shadow_share_target) in the
 // sources, the image made ahead of time first, 0 when there is none; and in *head the head of the

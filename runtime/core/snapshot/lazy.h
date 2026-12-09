@@ -219,6 +219,9 @@ typedef struct SnapshotLazy {
     char *primary_etag;                     // optional ETag of source_index 0
     SnapshotLazyBaseSource bases[SNAPSHOT_LAZY_MAX_BASES];
     unsigned base_count;
+    void (*on_drained)(void *context); // optional callback fired once when missing_count reaches 0
+    void *on_drained_ctx;
+    atomic_int drained_notified;
     SnapshotLazyStats stats;
 } SnapshotLazy;
 
@@ -247,6 +250,10 @@ int snapshot_lazy_has_remote_ref(SnapshotLazy *lazy);
 // Attaches optional pluggable prefetch and/or budget policies (either may be NULL).
 void snapshot_lazy_set_policies(SnapshotLazy *lazy, const SnapshotPrefetchPolicy *prefetch,
                                 const SnapshotBudgetPolicy *budget);
+
+// Attaches a one-shot callback invoked (outside the lazy lock) once all missing chunks have been
+// filled (used by Post-copy clients to send OP_DONE and release the source deterministically).
+void snapshot_lazy_set_on_drained(SnapshotLazy *lazy, void (*callback)(void *context), void *context);
 
 // Initializes a lazy restore controller. `chunk_size` == 0 uses SNAPSHOT_LAZY_DEFAULT_CHUNK.
 void snapshot_lazy_init(SnapshotLazy *lazy, const GuestMemory *memory,

@@ -6,6 +6,7 @@
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
+#include "core/snapshot/snapshot.h"
 
 #include <stdlib.h>
 
@@ -349,4 +350,71 @@ int kernel_seccomp_check(KernelTask *task, GuestMachine machine, const GuestSysc
     // An inline vfork child records the fatal signal and the worker returns to its parent.
     *result = (GuestSyscallResult){.value = -LINUX_ENOSYS};
     return 1;
+}
+
+void kernel_seccomp_snapshot_save(const KernelTask *task, SnapshotWriter *out) {
+    const KernelSeccompFilter *head = atomic_load_explicit(&task->seccomp, memory_order_acquire);
+    uint32_t count = 0;
+    for (const KernelSeccompFilter *f = head; f; f = f->parent) ++count;
+    snapshot_put_u32(out, count);
+    if (!count) return;
+    const KernelSeccompFilter **chain = calloc(count, sizeof(*chain));
+    if (!chain) { out->error = -LINUX_ENOMEM; return; }
+    uint32_t index = count;
+    for (const KernelSeccompFilter *f = head; f; f = f->parent) chain[--index] = f;
+    // Emit oldest -> newest so restore rebuilds the exact parent chain.
+    for (uint32_t i = 0; i < count; ++i) {
+        const KernelSeccompFilter *f = chain[i];
+        snapshot_put_u16(out, (uint16_t)f->length);
+        for (unsigned j = 0; j < f->length; ++j) {
+            snapshot_put_u16(out, f->insns[j].code);
+            snapshot_put_u8(out, f->insns[j].jt);
+            snapshot_put_u8(out, f->insns[j].jf);
+            snapshot_put_u32(out, f->insns[j].k);
+        }
+    }
+    free(chain);
+}
+
+int kernel_seccomp_snapshot_restore(KernelTask *task, SnapshotReader *in) {
+    uint32_t count = snapshot_get_u32(in);
+    if (in->error) return in->error;
+    if (!count) return 0;
+    if (count > MAX_FILTER_PATH / STACK_COST) return -LINUX_EINVAL;
+    KernelSeccompFilter *head = NULL;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint16_t length = snapshot_get_u16(in);
+        if (in->error || !length || length > MAX_INSNS) {
+            kernel_seccomp_release(head);
+            return -LINUX_EINVAL;
+        }
+        unsigned path_length = (head ? head->path_length : 0) + length + STACK_COST;
+        if (path_length > MAX_FILTER_PATH) {
+            kernel_seccomp_release(head);
+            return -LINUX_EINVAL;
+        }
+        KernelSeccompFilter *f = malloc(sizeof(*f) + (size_t)length * sizeof(FilterInsn));
+        if (!f) {
+            kernel_seccomp_release(head);
+            return -LINUX_ENOMEM;
+        }
+        atomic_init(&f->refs, 1);
+        f->parent = head;
+        f->length = length;
+        f->path_length = path_length;
+        for (unsigned j = 0; j < length; ++j) {
+            f->insns[j].code = snapshot_get_u16(in);
+            f->insns[j].jt = snapshot_get_u8(in);
+            f->insns[j].jf = snapshot_get_u8(in);
+            f->insns[j].k = snapshot_get_u32(in);
+        }
+        if (in->error || !verify(f->insns, length)) {
+            kernel_seccomp_release(f);
+            return -LINUX_EINVAL;
+        }
+        head = f;
+    }
+    kernel_seccomp_clear(task);
+    atomic_store_explicit(&task->seccomp, head, memory_order_release);
+    return 0;
 }

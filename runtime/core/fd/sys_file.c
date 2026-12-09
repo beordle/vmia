@@ -1460,6 +1460,21 @@ static int64_t sys_chdir(KernelFiles *files, const GuestMemory *memory, const ui
     return error ? error : kernel_files_chdir(files, name);
 }
 
+int kernel_files_chroot_path(KernelFiles *files, const char *name) {
+    if (!files || !name || !name[0]) return -LINUX_EINVAL;
+    KernelPath path;
+    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, name, KERNEL_PATH_FOLLOW, &path);
+    if (error) return error;
+    KernelStat status;
+    error = stat_resolved(&path, 0, &status);
+    if (!error && !is_directory(&status)) error = -LINUX_ENOTDIR;
+    KernelOpened opened;
+    if (!error) error = open_resolved(&path, KOPEN_PATH | KOPEN_DIRECTORY, &opened);
+    const KernelMount *mount = path.mount;
+    kernel_path_release(&path);
+    return error ? error : kernel_files_set_root(files, mount, &opened);
+}
+
 int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint64_t address) {
     if (!files) return -LINUX_ENOSYS;
     char name[KERNEL_PATH_MAX];
@@ -2052,6 +2067,7 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         {KERNEL_TIOCSCTTY, 0, 0},  {KERNEL_TIOCNOTTY, 0, 0},  {KERNEL_TIOCGPTPEER, 0, 0},
         {KERNEL_TCSBRK, 0, 0},     {KERNEL_TCSBRKP, 0, 0},    {KERNEL_TCXONC, 0, 0},
         {KERNEL_TIOCGETD, 4, 1},   {KERNEL_TIOCSETD, 4, 0},   {KERNEL_TIOCGPTLCK, 4, 1},
+        {KERNEL_TIOCPKT, 4, 0},    {KERNEL_TIOCGPKT, 4, 1},
         {LINUX_PERF_IOC_ENABLE, 0, 0}, {LINUX_PERF_IOC_DISABLE, 0, 0},
         {LINUX_PERF_IOC_RESET, 0, 0}, {LINUX_PERF_IOC_SET_OUTPUT, 0, 0},
         {LINUX_PERF_IOC_SET_FILTER, 0, 0}, {LINUX_PERF_IOC_ID, 8, 1},
