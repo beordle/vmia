@@ -275,6 +275,7 @@ host/nommu/snapshot_lazy.c
 host/nommu/host_memory.c
 host/nommu/host_system.c
 host/nommu/map_file.c
+host/nommu/mem_ops.c
 host/nommu/paged_space.c
 
 [host-wasm]
