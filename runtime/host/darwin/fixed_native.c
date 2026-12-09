@@ -9,6 +9,7 @@
 #include "core/task/exec_hooks.h"
 #include "core/task/image.h"
 #include "core/task/darwin_workqueue.h"
+#include "core/task/clock.h"
 #include "host/posix/errno_map.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_process.h"
@@ -1074,6 +1075,204 @@ static void darwin_thread_upcall(AArch64ThreadState *arch, const DarwinThreadSta
     arch->ret_top = 0;
 }
 
+static const char *darwin_syscall_name(int64_t number) {
+    switch (number) {
+    case -10: return "mach_vm_allocate";
+    case -12: return "mach_vm_deallocate";
+    case -14: return "mach_vm_protect";
+    case -15: return "mach_vm_map";
+    case -18: return "mach_port_deallocate";
+    case -21: return "mach_port_insert_right";
+    case -24: return "mach_port_construct";
+    case -26: return "mach_port_destruct";
+    case -29: return "host_self_trap";
+    case -33: return "semaphore_signal_trap";
+    case -34: return "semaphore_signal_all_trap";
+    case -36: return "semaphore_wait_trap";
+    case -38: return "semaphore_timedwait_trap";
+    case -41: return "mach_port_guard";
+    case -47: return "mach_msg2_trap";
+    case -50: return "mach_port_allocate";
+    case -77: return "mach_port_type";
+    case 2:   return "fork";
+    case 3:   return "read";
+    case 4:   return "write";
+    case 5:   return "open";
+    case 6:   return "close";
+    case 73:  return "munmap";
+    case 74:  return "mprotect";
+    case 75:  return "madvise";
+    case 92:  return "fcntl";
+    case 197: return "mmap";
+    case 202: return "sysctl";
+    case 220: return "getattrlist";
+    case 244: return "posix_spawn";
+    case 336: return "proc_info";
+    case 338: return "stat64";
+    case 340: return "lstat64";
+    case 360: return "bsdthread_create";
+    case 366: return "bsdthread_register";
+    case 367: return "workq_open";
+    case 368: return "workq_kernreturn";
+    case 372: return "thread_selfid";
+    case 374: return "kevent_qos";
+    case 375: return "kevent_id";
+    case 381: return "mac_syscall";
+    case 398: return "open_nocancel";
+    case 478: return "bsdthread_ctl";
+    case 515: return "ulock_wait";
+    case 516: return "ulock_wake";
+    case 544: return "ulock_wait2";
+    default:  return "syscall";
+    }
+}
+
+static void dump_darwin_process_state(KernelProcess *process, int fd) {
+    if (!process || fd < 0) return;
+    int64_t now_ns = kernel_clock_monotonic_ns();
+    const DarwinWorkqueue *wq = &process->darwin.workqueue;
+    uint64_t pjobs = 0;
+    for (unsigned o = 0; o < 2; ++o)
+        for (unsigned q = 1; q <= 6; ++q) pjobs += wq->pending[o][q];
+    dprintf(fd, "=== VMIA DARWIN INSPECT host_pid=%d guest_pid=%d ===\n",
+            getpid(), process->pid);
+    dprintf(fd, "  WQ workers=%u has_idle=%d pending_jobs=%llu\n",
+            wq->workers, wq->idle != NULL, (unsigned long long)pjobs);
+    for (KernelTask *t = process->tasks; t; t = t->next_task) {
+        const DarwinAbiThread *dt = &t->darwin;
+        if (dt->trace_in_syscall) {
+            int64_t ms = dt->trace_enter_ns ? (now_ns - dt->trace_enter_ns) / 1000000 : 0;
+            dprintf(fd, "  TASK tid=%d port=%#x wl=%#llx mgr=%u BLOCKED %lldms in %s(%lld)(%#llx,%#llx) pc=%#llx\n",
+                    t->tid, dt->self_port, (unsigned long long)dt->workloop, dt->event_manager,
+                    (long long)ms, darwin_syscall_name(dt->trace_syscall), (long long)dt->trace_syscall,
+                    (unsigned long long)dt->trace_arg0, (unsigned long long)dt->trace_arg1,
+                    (unsigned long long)dt->trace_pc);
+            if (dt->trace_syscall == -47 && dt->trace_arg0 >= 0x10000) {
+                uint32_t hdr[6] = {0};
+                if (!guest_copy_in(process->memory, dt->trace_arg0, hdr, sizeof(hdr)))
+                    dprintf(fd, "    MSG id=%#x(%u) remote=%#x local=%#x bits=%#x size=%u\n",
+                            hdr[5], hdr[5], hdr[2], hdr[3], hdr[0], hdr[1]);
+            }
+            if (dt->trace_syscall != 368 && dt->trace_fp) {
+                uint64_t fp = dt->trace_fp;
+                dprintf(fd, "    BT:");
+                for (int f = 0; f < 10 && fp >= 0x10000 && !(fp & 7); ++f) {
+                    uint64_t pair[2] = {0, 0};
+                    if (guest_copy_in(process->memory, fp, pair, sizeof(pair))) break;
+                    uint64_t lr = pair[1] & UINT64_C(0x0000ffffffffffff);
+                    dprintf(fd, " %#llx", (unsigned long long)lr);
+                    if (pair[0] <= fp) break;
+                    fp = pair[0];
+                }
+                dprintf(fd, "\n");
+            }
+        } else {
+            dprintf(fd, "  TASK tid=%d port=%#x wl=%#llx mgr=%u USERSPACE last=%s(%lld) pc=%#llx\n",
+                    t->tid, dt->self_port, (unsigned long long)dt->workloop, dt->event_manager,
+                    darwin_syscall_name(dt->trace_syscall), (long long)dt->trace_syscall,
+                    (unsigned long long)dt->trace_pc);
+        }
+    }
+    for (size_t i = 0; i < sizeof(wq->events) / sizeof(wq->events[0]); ++i) {
+        const DarwinWorkqueueEvent *e = &wq->events[i];
+        if (!e->event.filter) continue;
+        if (e->pending || e->dispatching || e->sync_waiter || !e->enabled ||
+            e->event.filter == -8 || e->event.filter == -7) {
+            int64_t dl_ms = e->timer_deadline_ns > 0 ? (e->timer_deadline_ns - now_ns) / 1000000 : 0;
+            dprintf(fd, "  EV[%zu] f=%d id=%#llx wl=%#llx en=%u pend=%u disp=%u sw=%d dl_ms=%lld\n",
+                    i, e->event.filter, (unsigned long long)e->event.ident,
+                    (unsigned long long)e->workloop, e->enabled, e->pending, e->dispatching,
+                    e->sync_waiter != NULL, (long long)dl_ms);
+        }
+    }
+    for (size_t pg = 0; pg < DARWIN_PORT_PAGES; ++pg) {
+        const DarwinPort *page = process->darwin.port_pages[pg];
+        if (!page) continue;
+        for (size_t i = 0; i < DARWIN_PORT_PAGE; ++i) {
+            const DarwinPort *p = &page[i];
+            if (p->name && (p->message_count || p->waiters))
+                dprintf(fd, "  PORT name=%u(%#x) msgs=%u sem_count=%d waiters=%d\n",
+                        p->name, p->name, p->message_count, p->count, p->waiters != NULL);
+        }
+    }
+    for (size_t i = 0; i < DARWIN_WORKQ_WORKLOOPS_MAX; ++i) {
+        const DarwinWorkloop *wl = &wq->workloops[i];
+        if (!wl->id) continue;
+        uint64_t dq_state = 0, label_ptr = 0, head_ptr = 0;
+        char label[64] = "";
+        if (wl->dq_addr)
+            (void)guest_copy_in(process->memory, wl->dq_addr, &dq_state, sizeof(dq_state));
+        (void)guest_copy_in(process->memory, wl->id + 0x58, &head_ptr, sizeof(head_ptr));
+        (void)guest_copy_in(process->memory, wl->id + 0x48, &label_ptr, sizeof(label_ptr));
+        if (label_ptr > 0x100000000ULL) {
+            (void)guest_copy_in(process->memory, label_ptr, label, sizeof(label) - 1);
+            label[sizeof(label) - 1] = 0;
+        }
+        dprintf(fd, "  WL[%zu] id=%#llx sp=%u dq_state=%#llx head=%#llx label='%s'\n",
+                i, (unsigned long long)wl->id, wl->spawning,
+                (unsigned long long)dq_state, (unsigned long long)head_ptr, label);
+    }
+    dprintf(fd, "=== END INSPECT ===\n");
+}
+
+static int siginfo_pipe[2] = {-1, -1};
+
+static void siginfo_handler(int signo) {
+    (void)signo;
+    int saved = errno;
+    if (siginfo_pipe[1] >= 0) {
+        char b = '!';
+        ssize_t r = write(siginfo_pipe[1], &b, 1);
+        (void)r;
+    }
+    errno = saved;
+}
+
+static void *siginfo_watcher(void *arg) {
+    (void)arg;
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, SIGINFO);
+    pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
+    char buf[32];
+    for (;;) {
+        ssize_t n = read(siginfo_pipe[0], buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        KernelProcess *proc = engine.root.process ? engine.root.process : darwin_guest_process();
+        char path[128];
+        snprintf(path, sizeof(path), "/tmp/vmia-inspect-%d.txt", getpid());
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            dump_darwin_process_state(proc, fd);
+            close(fd);
+            dprintf(engine.diagnostic_fd, "vmia: SIGINFO snapshot written to %s\n", path);
+        }
+    }
+    return NULL;
+}
+
+static void start_siginfo_inspector(void) {
+    if (siginfo_pipe[0] >= 0) { close(siginfo_pipe[0]); siginfo_pipe[0] = -1; }
+    if (siginfo_pipe[1] >= 0) { close(siginfo_pipe[1]); siginfo_pipe[1] = -1; }
+    if (pipe(siginfo_pipe) != 0) return;
+    fcntl(siginfo_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(siginfo_pipe[1], F_SETFD, FD_CLOEXEC);
+    fcntl(siginfo_pipe[1], F_SETFL, O_NONBLOCK);
+    struct sigaction sa = {.sa_handler = siginfo_handler, .sa_flags = SA_RESTART};
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINFO, &sa, NULL);
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    (void)pthread_create(&th, &attr, siginfo_watcher, NULL);
+    pthread_attr_destroy(&attr);
+}
+
 static void trace_kevents(const GuestMemory *memory, uint64_t address, uint64_t count) {
     for (uint64_t i = 0; i < count && i < 16; ++i) {
         DarwinKevent event;
@@ -1301,6 +1500,7 @@ void fixed_native_fork_child(int host_writes) {
     darwin_snapshot_gate_forked();
     darwin_guest_after_fork_ready();
     (void)darwin_snapshot_gate_start_peer(NULL);
+    start_siginfo_inspector();
 }
 
 // ---- The end of a thread, and of a process --------------------------------------------------------
@@ -1470,10 +1670,11 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 (unsigned)task->darwin.self_port, message_id, (unsigned)arch->saved_x[3],
                 (unsigned)(arch->saved_x[3] >> 32), (unsigned)(arch->saved_x[5] >> 32),
                 (unsigned long long)arch->saved_x[1], getpid());
-    if (engine.trace && (number == -36 || number == -38))
-        dprintf(engine.diagnostic_fd, "elfrun sem_wait enter tid=%u num=%lld port=%#llx worker=%d\n",
-                (unsigned)task->darwin.self_port, (long long)number,
+    if (engine.trace && (number == -36 || number == -38)) {
+        dprintf(engine.diagnostic_fd, "elfrun sem_wait enter tid=%d(p=%#x) num=%lld port=%#llx worker=%d\n",
+                task->tid, (unsigned)task->darwin.self_port, (long long)number,
                 (unsigned long long)arch->saved_x[0], getpid());
+    }
     if (engine.trace && number == -47 && (message_id & 0xff000000u) == 0x40000000u)
         dprintf(engine.diagnostic_fd, "elfrun XPC msg2 begin id=%#x destination=%u reply=%u worker=%d\n",
                 message_id, (unsigned)arch->saved_x[3], (unsigned)(arch->saved_x[3] >> 32), getpid());
@@ -1481,9 +1682,23 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     GuestSyscallResult result = {.value = -LINUX_EOPNOTSUPP};
     uint64_t second_result = arch->saved_x[1];
     enum DarwinPlatformCode old_platform_code = task->process->darwin.platform_code;
+    task->darwin.trace_syscall = number;
+    task->darwin.trace_arg0 = arch->saved_x[0];
+    task->darwin.trace_arg1 = arch->saved_x[1];
+    task->darwin.trace_pc = next_pc - 4;
+    task->darwin.trace_fp = arch->saved_x[29];
+    task->darwin.trace_enter_ns = kernel_clock_monotonic_ns();
+    task->darwin.trace_in_syscall = 1;
+    if (engine.trace && engine.darwin_image && number == 328 && arch->saved_x[1] == 6) {
+        dprintf(engine.diagnostic_fd, "elfrun Darwin abort tid=%d pc=%#llx lr=%#llx cache=%#llx worker=%d\n",
+                task->tid, (unsigned long long)(next_pc - 4), (unsigned long long)arch->saved_x[30],
+                (unsigned long long)task->process->darwin.shared_cache_base, getpid());
+        trace_darwin_frames(task->process->memory, "abort", arch->saved_x[29]);
+    }
     if (number != 59 || fixed_native_exec_ready())
         result = kernel_darwin_syscall(task, &darwin_guest_primitives,
                                       number, arch->saved_x, &arch->tls, &second_result, &continuation);
+    task->darwin.trace_in_syscall = 0;
     if (engine.trace && old_platform_code != task->process->darwin.platform_code)
         dprintf(engine.diagnostic_fd, "elfrun Darwin platform identity verified=%d syscall=%lld worker=%d\n",
                 task->process->darwin.platform_code == DARWIN_PLATFORM_CODE_VERIFIED, (long long)number, getpid());
@@ -1648,10 +1863,12 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     }
     if (engine.trace)
         dprintf(engine.diagnostic_fd,
-                "elfrun Darwin syscall %lld(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) pc=%#llx -> %lld worker=%d\n",
-                (long long)number, (unsigned long long)arch->saved_x[0], (unsigned long long)arch->saved_x[1],
+                "elfrun Darwin %s(%lld)(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) tid=%d(p=%#x) pc=%#llx -> %lld worker=%d\n",
+                darwin_syscall_name(number), (long long)number,
+                (unsigned long long)arch->saved_x[0], (unsigned long long)arch->saved_x[1],
                 (unsigned long long)arch->saved_x[2], (unsigned long long)arch->saved_x[3],
                 (unsigned long long)arch->saved_x[4], (unsigned long long)arch->saved_x[5],
+                task->tid, (unsigned)task->darwin.self_port,
                 (unsigned long long)(next_pc - 4), (long long)result.value, getpid());
     if (state->exec_pending) return enter_exec(self, state);
     if (result.exited == GUEST_EXIT_THREAD) exit_thread(state, (int)result.value);
@@ -2539,6 +2756,7 @@ static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
     const int fault_sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP};
     for (size_t i = 0; i < sizeof(fault_sigs) / sizeof(fault_sigs[0]); ++i)
         if (sigaction(fault_sigs[i], &sa, NULL)) return 125;
+    start_siginfo_inspector();
     return 0;
 }
 

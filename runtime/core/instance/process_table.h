@@ -108,6 +108,17 @@ typedef struct {
     char name[32];
 } KernelDarwinCoalition;
 
+typedef struct {
+    _Atomic uint32_t state; // 0=free, 1=pending, 2=done, 3=in_progress, 4=filling
+    int32_t target_pid;
+    KernelObjectId object;
+    uint64_t address, size, mask, offset;
+    uint32_t flags, copy, protection, maximum, inheritance;
+    int32_t result;
+} KernelDarwinRemoteMap;
+
+enum { KERNEL_DARWIN_REMOTE_MAPS = 8 };
+
 enum {
     KERNEL_PID_EXECED = 1,       // called execve: its parent may no longer move it to a group
     KERNEL_PID_SUBREAPER = 2,    // PR_SET_CHILD_SUBREAPER: orphans below it come to it
@@ -394,6 +405,8 @@ typedef struct {
     unsigned darwin_sandbox_schema;
     int32_t darwin_init;
     uint64_t darwin_init_identity;
+    _Atomic uint32_t darwin_remote_map_pending;
+    KernelDarwinRemoteMap darwin_remote_maps[KERNEL_DARWIN_REMOTE_MAPS];
     KernelDarwinSandboxPolicy darwin_sandbox_policies[KERNEL_DARWIN_SANDBOX_SLOTS];
     KernelDarwinEntitlements darwin_entitlements[KERNEL_PID_SLOTS]; // indexed by process record slot
     // Signals sent to processes, by the slot of the receiver's process record, from a pool:

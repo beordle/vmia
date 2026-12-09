@@ -15,6 +15,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#ifdef __APPLE__
+#include <sys/xattr.h>
+#endif
 #include <unistd.h>
 #include <sys/syscall.h>
 
@@ -932,6 +935,38 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
     return 0;
 }
 
+static int fs_set_dir_attribute(void *opaque, KernelFsNode dir, unsigned attribute, uint32_t value) {
+    (void)opaque;
+#ifdef __APPLE__
+    static const char DIRECTORY_FLAGS_ATTR[] = "user.vmia.dirflags";
+    static const char STORAGE_LABEL_ATTR[] = "user.vmia.rootless";
+    int fd = (int)dir.handle;
+    if (fd < 0) return -LINUX_EBADF;
+    struct stat status;
+    if (fstat(fd, &status)) return failure();
+    if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
+    if (!status.st_nlink) return -LINUX_ENOENT;
+    if (attribute == KERNEL_DIR_FILE_FLAGS) {
+        if (value & ~(KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT)) return -LINUX_EINVAL;
+        if (value) return fsetxattr(fd, DIRECTORY_FLAGS_ATTR, &value, sizeof(value), 0, 0) ? failure() : 0;
+        if (fgetxattr(fd, STORAGE_LABEL_ATTR, NULL, 0, 0, 0) >= 0) return -LINUX_EPERM;
+        if (errno != ENOATTR) return failure();
+        return fremovexattr(fd, DIRECTORY_FLAGS_ATTR, 0) && errno != ENOATTR ? failure() : 0;
+    }
+    if (attribute == KERNEL_DIR_STORAGE_LABEL &&
+        (value == KERNEL_STORAGE_LABEL_FOLDERS || value == KERNEL_STORAGE_LABEL_DATAVAULT)) {
+        const char *label = value == KERNEL_STORAGE_LABEL_FOLDERS ? "folders" : "datavault";
+        return fsetxattr(fd, STORAGE_LABEL_ATTR, label, strlen(label), 0, 0) ? failure() : 0;
+    }
+    return -LINUX_EOPNOTSUPP;
+#else
+    (void)dir;
+    (void)attribute;
+    (void)value;
+    return -LINUX_EOPNOTSUPP;
+#endif
+}
+
 const KernelFsOps dir_fs_ops = {
     .concurrent = 1,
     .open = fs_open,
@@ -957,6 +992,7 @@ const KernelFsOps dir_fs_ops = {
     .chmod = fs_chmod,
     .chown = fs_chown,
     .utimens = fs_utimens,
+    .set_dir_attribute = fs_set_dir_attribute,
     .describe = fs_describe,
     .describe_file = fs_describe_file,
     .node_of = fs_node_of,

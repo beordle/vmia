@@ -38,12 +38,18 @@ typedef struct {
     uint64_t workloop;
     uint32_t self_port, special_reply_port, priority, voucher;
     unsigned restart_pending, event_manager;
+    // Live diagnostic snapshot fields (read by host SIGINFO inspector).
+    int64_t trace_syscall;
+    int64_t trace_enter_ns;
+    uint64_t trace_arg0, trace_arg1, trace_pc, trace_fp;
+    unsigned trace_in_syscall;
 } DarwinAbiThread;
 
 enum { DARWIN_WORKQ_WORKLOOPS_MAX = 128 };
 
 typedef struct {
     uint64_t id;
+    uint64_t dq_addr;
     unsigned spawning;
 } DarwinWorkloop;
 

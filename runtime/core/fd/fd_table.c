@@ -98,6 +98,7 @@ void guest_fd_table_init(GuestFdTable *table) {
 }
 
 void guest_fd_table_after_fork(GuestFdTable *table) {
+    __atomic_store_n(&table->lock, 0, __ATOMIC_RELAXED);
     table->posix_lock_pid = 0;
     table->shared_owner_pid = 0;
 }
@@ -492,6 +493,7 @@ void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy) {
 }
 
 void guest_fd_table_forked(GuestFdTable *table) {
+    __atomic_store_n(&table->lock, 0, __ATOMIC_RELAXED);
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
         kernel_mutex_init(&table->entries[fd].file->position);
 }
