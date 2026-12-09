@@ -1,5 +1,6 @@
 #include "snapshot.h"
 #include "snapshot_lazy.h"
+#include "host/win32/postcopy_tcp.h"
 #include "core/snapshot/http_source.h"
 #include "core/snapshot/lazy.h"
 #include "control.h"
@@ -489,6 +490,31 @@ static int win32_sub_source_read(void *ctx, uint64_t offset, size_t length, void
 }
 
 int windows_snapshot_machine(HANDLE file, const char *restore_url, unsigned index, GuestMachine *machine) {
+    if (restore_url && !strncmp(restore_url, "tcp://", 6)) {
+        SnapshotPostCopySource *pc = calloc(1, sizeof(*pc));
+        SnapshotSource src;
+        int error = -LINUX_EIO;
+        if (pc && win32_postcopy_connect_tcp(restore_url, &src, pc, NULL, 0) == 0) {
+            SnapshotSessionSource *sess = calloc(1, sizeof(*sess));
+            int grouped = sess ? snapshot_session_read_source(&src, sess) : -LINUX_ENOMEM;
+            uint64_t offset = 0, msize = src.size;
+            if (grouped == 1 && index < sess->session.members) {
+                offset = sess->member_span[index].offset;
+                msize = sess->member_span[index].size;
+            }
+            if (grouped >= 0 && (!grouped || index < sess->session.members)) {
+                size_t probe = msize < 512 ? (size_t)msize : 512;
+                unsigned char buf[512];
+                if (probe >= 32 && src.read(src.context, offset, probe, buf) == 0)
+                    error = kernel_snapshot_machine(buf, probe, machine);
+            }
+            snapshot_session_source_release(sess);
+            free(sess);
+            snapshot_postcopy_client_destroy(pc);
+        }
+        free(pc);
+        return error;
+    }
     if (restore_url) {
         SnapshotHttpSource *hsrc = calloc(1, sizeof(*hsrc));
         SnapshotSource src;
@@ -549,13 +575,24 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
         SnapshotSource *src = calloc(1, sizeof(*src));
         SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
         SnapshotHttpSource *hsrc = NULL;
+        SnapshotPostCopySource *pcsrc = NULL;
         Win32SnapshotFileSource *fsrc = NULL;
         if (!src || !sess_src) {
             free(src); free(sess_src);
             if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
             return "out of memory for snapshot restore";
         }
-        if (restore_url) {
+        if (restore_url && !strncmp(restore_url, "tcp://", 6)) {
+            pcsrc = calloc(1, sizeof(*pcsrc));
+            char pc_err[256] = {0};
+            if (!pcsrc || win32_postcopy_connect_tcp(restore_url, src, pcsrc, pc_err, sizeof(pc_err)) < 0) {
+                snprintf(message, capacity, "%s", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+                free(pcsrc); free(src); free(sess_src);
+                if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+                return message;
+            }
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        } else if (restore_url) {
             hsrc = calloc(1, sizeof(*hsrc));
             int allow_http = strncmp(restore_url, "http://", 7) == 0;
             if (!hsrc || snapshot_source_http_init(src, hsrc, NULL, restore_url, allow_http) < 0) {
@@ -580,6 +617,7 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
             snapshot_session_source_release(sess_src);
             free(sess_src);
             if (hsrc) { snapshot_source_http_destroy(hsrc); free(hsrc); }
+            if (pcsrc) { snapshot_postcopy_client_destroy(pcsrc); free(pcsrc); }
             if (fsrc) { CloseHandle(fsrc->handle); free(fsrc); }
             free(src);
             return "invalid session snapshot or unsupported snapshot format";
@@ -606,7 +644,7 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
                 return "cannot initialize Win32 lazy snapshot pager";
             }
             snapshot_lazy_init(lazy, &image->memory, src, lazy_ops, lazy_host, 0);
-            if (restore_url) {
+            if (restore_url && strncmp(restore_url, "tcp://", 6) != 0) {
                 (void)snapshot_lazy_set_primary_ref(lazy, restore_url, hsrc ? hsrc->etag : "");
                 ps = calloc(1, sizeof(*ps));
                 pp = calloc(1, sizeof(*pp));
@@ -663,6 +701,7 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
             if (lazy_host) { win32_snapshot_lazy_host_destroy(lazy_host); free(lazy_host); }
             free(lazy_ops); free(ps); free(pp);
             if (hsrc) { snapshot_source_http_destroy(hsrc); free(hsrc); }
+            if (pcsrc) { snapshot_postcopy_client_destroy(pcsrc); free(pcsrc); }
             if (fsrc) { CloseHandle(fsrc->handle); free(fsrc); }
             free(src);
         }

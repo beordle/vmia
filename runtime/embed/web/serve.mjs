@@ -9,6 +9,7 @@
 //
 // Listens on 127.0.0.1:8080 by default. Only for development: it serves every file below DIR.
 import {createServer} from 'node:http';
+import {createConnection} from 'node:net';
 import {createHash} from 'node:crypto';
 import {createReadStream, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync} from 'node:fs';
 import {basename, extname, join, resolve, sep} from 'node:path';
@@ -165,6 +166,82 @@ const server = createServer((request, response) => {
   return serveFileWithRange(request, response, headers, file, stat,
                             types[extname(file)] || 'application/octet-stream');
 });
+
+// Minimal RFC 6455 binary WebSocket <-> TCP bridge for Post-copy Live Migration:
+//   ws://HOST:PORT/postcopy?target=127.0.0.1:19421
+function wsEncodeBinary(payload) {
+  const len = payload.length;
+  let hdr;
+  if (len < 126) {
+    hdr = Buffer.from([0x82, len]);
+  } else if (len < 65536) {
+    hdr = Buffer.alloc(4);
+    hdr[0] = 0x82; hdr[1] = 126; hdr.writeUInt16BE(len, 2);
+  } else {
+    hdr = Buffer.alloc(10);
+    hdr[0] = 0x82; hdr[1] = 127; hdr.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([hdr, payload]);
+}
+
+server.on('upgrade', (request, socket) => {
+  const url = new URL(request.url, 'http://host');
+  if (url.pathname !== '/postcopy') return socket.destroy();
+  const target = url.searchParams.get('target') || '';
+  const m = target.match(/^([^:]+):(\d+)$/);
+  const key = request.headers['sec-websocket-key'];
+  if (!m || !key) return socket.destroy();
+  const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+    'Upgrade: websocket\r\n' +
+    'Connection: Upgrade\r\n' +
+    `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+  );
+  const tcp = createConnection({host: m[1], port: Number(m[2])});
+  tcp.setNoDelay(true);
+  tcp.on('data', (chunk) => {
+    if (!socket.destroyed) socket.write(wsEncodeBinary(chunk));
+  });
+  tcp.on('close', () => socket.end());
+  tcp.on('error', () => socket.destroy());
+
+  let wsBuf = Buffer.alloc(0);
+  socket.on('data', (chunk) => {
+    wsBuf = wsBuf.length ? Buffer.concat([wsBuf, chunk]) : chunk;
+    while (wsBuf.length >= 2) {
+      const op = wsBuf[0] & 0x0f;
+      const masked = (wsBuf[1] & 0x80) !== 0;
+      let len = wsBuf[1] & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (wsBuf.length < 4) return;
+        len = wsBuf.readUInt16BE(2);
+        off = 4;
+      } else if (len === 127) {
+        if (wsBuf.length < 10) return;
+        len = Number(wsBuf.readBigUInt64BE(2));
+        off = 10;
+      }
+      const need = off + (masked ? 4 : 0) + len;
+      if (wsBuf.length < need) return;
+      let payload = wsBuf.subarray(off + (masked ? 4 : 0), need);
+      if (masked) {
+        const mask = wsBuf.subarray(off, off + 4);
+        const unmasked = Buffer.allocUnsafe(len);
+        for (let i = 0; i < len; ++i) unmasked[i] = payload[i] ^ mask[i & 3];
+        payload = unmasked;
+      }
+      wsBuf = wsBuf.subarray(need);
+      if (op === 8) { tcp.end(); socket.end(); return; }
+      if (op === 9) { socket.write(Buffer.from([0x8a, 0])); continue; }
+      if ((op === 2 || op === 0) && payload.length) tcp.write(payload);
+    }
+  });
+  socket.on('close', () => tcp.destroy());
+  socket.on('error', () => tcp.destroy());
+});
+
 server.listen(port, host, () => {
   const {port: bound} = server.address();
   process.stdout.write(`vmia: serving ${root} (cos: ${cosDir}) at http://${host}:${bound}/${isolation ? '' : ' (not cross-origin isolated)'}\n`);
