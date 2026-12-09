@@ -2639,6 +2639,7 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
     // (0 IPC for filesystem ops). Route socket() and fchmod() uniformly through broker and stack
     // worker hardening (kills SYS_socket, SYS_fchmod, SYS_mlock, pidfd_getfd, tkill, seccomp, etc.).
     if (linux_sandbox_landlock_active()) {
+        host_file_set_caged(1);
         posix_host_net_set_socket_broker(linux_broker_socket);
         host_file_set_fchmod_broker(linux_broker_fchmod);
         if (linux_syscall_filter_harden_landlock_worker())
