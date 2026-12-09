@@ -465,6 +465,27 @@ tasks:
       - 'runtime/host/posix/launch_client.c'
       - 'runtime/host/posix/detach.*'
 
+  live-darwin-images:
+    script: |
+      set -eu
+      VMIA_ARM="$VMIA_MOON_OUT/macos-arm64/vmia"
+      PACK_ARM="$VMIA_MOON_OUT/alpine-aarch64.pack"
+      H="$(mktemp -d "${TMPDIR:-/tmp}/vmia-img.XXXXXX")"
+      trap 'rm -rf "$H"' EXIT
+      [ -z "$(VMIA_HOME="$H" "$VMIA_ARM" images)" ]
+      VMIA_HOME="$H" "$VMIA_ARM" import "$PACK_ARM" alpine
+      VMIA_HOME="$H" "$VMIA_ARM" images | grep -qx 'alpine	pack'
+      VMIA_HOME="$H" "$VMIA_ARM" run alpine /bin/busybox cat /etc/alpine-release | grep -qx '3.21.3'
+      VMIA_HOME="$H" "$VMIA_ARM" rm alpine
+      [ -z "$(VMIA_HOME="$H" "$VMIA_ARM" images)" ]
+      echo DARWIN_IMAGES_OK
+    deps: ['build-darwin-arm64', 'pack-rootfs-aarch64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/host/posix/state_dir.c'
+
   live-darwin-rosetta-migrate:
     script: |
       set -eu
@@ -634,6 +655,11 @@ tasks:
       "$VMIA" snapshot --exit snap1 /tmp/s1.snap
       wait "$P" || true
       "$VMIA" restore --root "$PACK" /tmp/s1.snap | grep -q "^DONE$"
+      "$VMIA" import "$PACK" alpine
+      "$VMIA" images | grep -qx "alpine	pack"
+      "$VMIA" run alpine /bin/busybox cat /etc/alpine-release | grep -qx "3.21.3"
+      "$VMIA" rm alpine
+      [ -z "$("$VMIA" images)" ]
       echo "ALL_LINUX_AARCH64_QEMU_OK"
       '
     deps: ['build-linux-aarch64', 'pack-rootfs-aarch64']
@@ -653,7 +679,7 @@ tasks:
   # ---- 4c-2. Bidirectional cross-OS snapshot/restore (Linux QEMU <-> macOS arm64 / Rosetta) ---
   live-cross-migrate-aarch64:
     command: 'sh tests/matrix/cross_os_migrate.sh aarch64 $VMIA_MOON_OUT'
-    deps: ['build-darwin-arm64', 'build-linux-aarch64', 'pack-rootfs-aarch64']
+    deps: ['build-darwin-arm64', 'build-linux-aarch64', 'pack-rootfs-aarch64', 'live-ios-sim']
     options:
       os: 'macos'
     inputs:
@@ -783,6 +809,10 @@ tasks:
       echo "$GL_OUT" | grep -q 'vmia iOS EAGL' && echo "$GL_OUT" | grep -q '16,16: 255 0 0 255' && echo "$GL_OUT" | grep -q '48,48: 0 0 255 255'
       GUI_OUT="$(xcrun simctl spawn "$UDID" "$BIN" --threaded --gui headless-once --root "$ROOT" --state "$STATE" -- /usr/bin/wl_window 2>&1)"
       echo "$GUI_OUT" | grep -q '240x160 pixel=0xff2060c0' && echo "$GUI_OUT" | grep -q 'wl_window: done'
+      IOS_SNAP="$STATE/ios-counter.snap"
+      xcrun simctl spawn "$UDID" "$BIN" --threaded --snapshot-on-tick1 "$IOS_SNAP" --root "$PACK" --state "$STATE" -- /usr/bin/counter | grep -q '^tick 1$'
+      IOS_POST="$(xcrun simctl spawn "$UDID" "$BIN" --threaded --restore "$IOS_SNAP" --root "$PACK" --state "$STATE")"
+      echo "$IOS_POST" | grep -q '^tick 2$' && echo "$IOS_POST" | grep -q '^DONE$'
       echo "ALL_IOS_SIM_NO_JIT_OK"
     deps: ['build-ios-sim', 'pack-rootfs-aarch64', 'prepare-rootfs-aarch64']
     options:
@@ -807,7 +837,7 @@ tasks:
   live-macos:
     command: 'true'
     inputs: []
-    deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate']
+    deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-images', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate']
 
   live-cross-migrate:
     command: 'true'

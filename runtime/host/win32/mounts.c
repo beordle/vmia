@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const char *guest_path(const char *path, char out[WINDOWS_MOUNTS_PATH]) {

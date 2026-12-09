@@ -18,6 +18,7 @@
 #include "core/task/task.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -596,4 +597,138 @@ void darwin_snapshot_gate_forked(void) {
         close(WORKER_CHECKPOINT_CONTROL_FD);
         gate_is_leader = 0;
     }
+}
+
+static int write_fd(void *opaque, const void *data, size_t size) {
+    int fd = *(const int *)opaque;
+    const unsigned char *p = data;
+    while (size) {
+        ssize_t n = write(fd, p, size);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -linux_errno_from_posix(errno);
+        }
+        if (n == 0) return -LINUX_EIO;
+        p += (size_t)n;
+        size -= (size_t)n;
+    }
+    return 0;
+}
+
+int darwin_snapshot_capture_file(const DarwinSnapshotEngine *engine, const char *path, int same_cpu, char *message,
+                                 size_t capacity) {
+    char unused[1];
+    if (!message || !capacity) message = unused, capacity = sizeof(unused);
+    *message = 0;
+    if (!engine || !engine->prepare || !path || !*path) {
+        snprintf(message, capacity, "invalid snapshot arguments");
+        return EINVAL;
+    }
+    KernelSnapshotSave save = {.same_cpu_only = same_cpu};
+    darwin_guest_checkpoint_save(&save);
+    MmSpace memory;
+    const char *why = engine->prepare(&save, &memory);
+    if (why) {
+        snprintf(message, capacity, "%s", why);
+        return ENOTSUP;
+    }
+    save.memory = &memory;
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        int err = errno;
+        snprintf(message, capacity, "cannot open %s: %s", path, strerror(err));
+        return err;
+    }
+
+    KernelProcess *inprocs[SNAPSHOT_SESSION_LIMIT] = {0};
+    uint32_t inproc_pids[SNAPSHOT_SESSION_LIMIT] = {0};
+    unsigned inproc_count = 0;
+    if (engine->inprocess && engine->prepare_process) {
+        inprocs[inproc_count] = save.process;
+        inproc_pids[inproc_count++] = (uint32_t)save.process->pid;
+        for (KernelProcess *kp = engine->inprocess->set.first; kp; kp = kp->set_next) {
+            if (kp == save.process || !kp->tasks) continue;
+            if (inproc_count >= SNAPSHOT_SESSION_LIMIT) {
+                close(fd);
+                unlink(path);
+                snprintf(message, capacity, "the instance has more than %u live processes",
+                         (unsigned)SNAPSHOT_SESSION_LIMIT);
+                return ENOSPC;
+            }
+            inprocs[inproc_count] = kp;
+            inproc_pids[inproc_count++] = (uint32_t)kp->pid;
+        }
+    } else {
+        inprocs[0] = save.process;
+        inproc_pids[0] = (uint32_t)save.process->pid;
+        inproc_count = 1;
+    }
+
+    KernelTask ctrls[SNAPSHOT_SESSION_LIMIT];
+    memset(ctrls, 0, sizeof(ctrls));
+    for (unsigned i = 0; i < inproc_count; ++i) {
+        ctrls[i].process = inprocs[i];
+        kernel_current = &ctrls[i];
+        kernel_snapshot_freeze(&ctrls[i]);
+    }
+    kernel_current = &ctrls[0];
+
+    int err = 0;
+    if (inproc_count == 1) {
+        SnapshotWriter writer;
+        snapshot_writer_init(&writer, write_fd, &fd);
+        err = kernel_snapshot_capture(&ctrls[0], &save, &writer);
+        snapshot_writer_release(&writer);
+        if (err) snprintf(message, capacity, "%s", save.message[0] ? save.message : "snapshot capture failed");
+    } else {
+        SnapshotBuffer bufs[SNAPSHOT_SESSION_LIMIT] = {0};
+        SnapshotMember members[SNAPSHOT_SESSION_LIMIT] = {0};
+        for (unsigned i = 0; i < inproc_count && !err; ++i) {
+            KernelSnapshotSave msave = {.same_cpu_only = same_cpu};
+            darwin_guest_checkpoint_save_process(inprocs[i], &msave);
+            MmSpace mm;
+            const char *mwhy = engine->prepare_process(inprocs[i], &msave, &mm);
+            if (mwhy) {
+                snprintf(message, capacity, "%s", mwhy);
+                err = -LINUX_ENOTSUP;
+                break;
+            }
+            msave.memory = &mm;
+            msave.session_member = i == 0 ? SNAPSHOT_SESSION_LEADER : SNAPSHOT_SESSION_PEER;
+            msave.description_key = darwin_description_key;
+            SnapshotWriter writer;
+            snapshot_writer_init(&writer, snapshot_collect, &bufs[i]);
+            kernel_current = &ctrls[i];
+            err = kernel_snapshot_capture(&ctrls[i], &msave, &writer);
+            snapshot_writer_release(&writer);
+            if (err) {
+                snprintf(message, capacity, "%s", msave.message[0] ? msave.message : "snapshot capture failed");
+                break;
+            }
+            members[i] = (SnapshotMember){.pid = inproc_pids[i], .image = {.data = bufs[i].data, .size = bufs[i].size}};
+        }
+        kernel_current = &ctrls[0];
+        if (!err) {
+            SnapshotWriter sw;
+            snapshot_writer_init(&sw, write_fd, &fd);
+            err = snapshot_session_write(&sw, members, inproc_count);
+            snapshot_writer_release(&sw);
+            if (err) snprintf(message, capacity, "cannot write session snapshot");
+        }
+        for (unsigned i = 0; i < inproc_count; ++i) free(bufs[i].data);
+    }
+
+    for (unsigned i = 0; i < inproc_count; ++i) {
+        kernel_current = &ctrls[i];
+        kernel_snapshot_resume(&ctrls[i]);
+    }
+    kernel_current = NULL;
+
+    close(fd);
+    if (err) {
+        unlink(path);
+        return EIO;
+    }
+    return 0;
 }

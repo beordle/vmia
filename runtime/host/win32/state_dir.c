@@ -388,3 +388,74 @@ int instance_tree_commit(InstanceTree *tree) {
 }
 
 void instance_tree_abort(InstanceTree *tree) { tree_free(tree); }
+
+int instance_list_dir(const char *directory, void (*each)(const char *name, void *context), void *context) {
+    char pattern[4096];
+    if (snprintf(pattern, sizeof(pattern), "%s\\*", directory) >= (int)sizeof(pattern)) return INSTANCE_FAILED;
+    wchar_t *wide = windows_wide_from_utf8(pattern);
+    if (!wide) return INSTANCE_FAILED;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wide, &fd);
+    free(wide);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return 0;
+        fprintf(stderr, "vmia: cannot read %s (error %lu)\n", directory, (unsigned long)err);
+        return INSTANCE_FAILED;
+    }
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        char utf8[1024];
+        int n = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, utf8, (int)sizeof(utf8), NULL, NULL);
+        if (n > 0) each(utf8, context);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return 0;
+}
+
+static int win32_remove_wide(const wchar_t *path) {
+    DWORD attr = GetFileAttributesW(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) return 0;
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY) || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        if (attr & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(path, attr & ~FILE_ATTRIBUTE_READONLY);
+        return (attr & FILE_ATTRIBUTE_DIRECTORY) ? (RemoveDirectoryW(path) ? 0 : -1) : (DeleteFileW(path) ? 0 : -1);
+    }
+    size_t len = wcslen(path);
+    wchar_t *pattern = malloc((len + 3) * sizeof(wchar_t));
+    if (!pattern) return -1;
+    memcpy(pattern, path, len * sizeof(wchar_t));
+    pattern[len] = L'\\';
+    pattern[len + 1] = L'*';
+    pattern[len + 2] = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    free(pattern);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            size_t clen = wcslen(fd.cFileName);
+            wchar_t *child = malloc((len + 1 + clen + 1) * sizeof(wchar_t));
+            if (!child) { FindClose(h); return -1; }
+            memcpy(child, path, len * sizeof(wchar_t));
+            child[len] = L'\\';
+            memcpy(child + len + 1, fd.cFileName, (clen + 1) * sizeof(wchar_t));
+            int err = win32_remove_wide(child);
+            free(child);
+            if (err) { FindClose(h); return -1; }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return RemoveDirectoryW(path) ? 0 : -1;
+}
+
+int instance_remove_tree(const char *path) {
+    wchar_t *wide = windows_wide_from_utf8(path);
+    if (!wide) return INSTANCE_FAILED;
+    int err = win32_remove_wide(wide);
+    free(wide);
+    if (err) {
+        fprintf(stderr, "vmia: cannot remove %s\n", path);
+        return INSTANCE_FAILED;
+    }
+    return 0;
+}

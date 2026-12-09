@@ -114,13 +114,31 @@ if [ "$ARCH" = "aarch64" ]; then
     VMIA_HOME="$MAC_HOME" "$MAC_VMIA" snapshot --exit mhv "$SHARE_HOST/mac-hv.snap"
     wait "$P" || true
 
-    # 3. Single QEMU Linux aarch64 session: restore both macOS snapshots + freeze Linux snapshot
+    # 2b. Freeze on iOS Simulator (no-JIT threaded) when ios_smoke + simulator are available
+    IOS_BIN="$REPO_ROOT/$OUT_REL/ios-sim/ios_smoke"
+    IOS_UDID="$(xcrun simctl list devices available 2>/dev/null | awk -F '[()]' '/iPhone 16 \(/ { print $2; exit }' || true)"
+    HAS_IOS=0
+    if [ -x "$IOS_BIN" ] && [ -n "$IOS_UDID" ]; then
+        HAS_IOS=1
+        xcrun simctl boot "$IOS_UDID" 2>/dev/null || true
+        xcrun simctl bootstatus "$IOS_UDID" -b >/dev/null
+        xcrun simctl spawn "$IOS_UDID" "$IOS_BIN" --threaded --snapshot-on-tick1 "$SHARE_HOST/ios-sim.snap" \
+            --root "$PACK_HOST" --state "$MAC_HOME" -- /usr/bin/counter \
+            >"$SHARE_HOST/pre-ios-sim.out" 2>"$SHARE_HOST/pre-ios-sim.err"
+    fi
+
+    # 3. Single QEMU Linux aarch64 session: restore macOS + iOS snapshots + freeze Linux snapshot
+    IOS_LINUX_RESTORE=""
+    if [ "$HAS_IOS" -eq 1 ]; then
+        IOS_LINUX_RESTORE="\"$LINUX_VMIA\" restore --root \"$PACK_GUEST\" \"$SHARE_GUEST/ios-sim.snap\" >\"$SHARE_GUEST/post-ios-to-linux.out\""
+    fi
     python3 tests/matrix/qemu_linux.py run aarch64 -- "
 set -eu
 export VMIA_HOME=/tmp/vmia-xmig-linux
 mkdir -p \"\$VMIA_HOME\"
 \"$LINUX_VMIA\" restore --root \"$PACK_GUEST\" \"$SHARE_GUEST/mac-shadow.snap\" >\"$SHARE_GUEST/post-mac-shadow-to-linux.out\"
 \"$LINUX_VMIA\" restore --root \"$PACK_GUEST\" \"$SHARE_GUEST/mac-hv.snap\" >\"$SHARE_GUEST/post-mac-hv-to-linux.out\"
+$IOS_LINUX_RESTORE
 \"$LINUX_VMIA\" run --name lx --root \"$PACK_GUEST\" /usr/bin/counter >\"$SHARE_GUEST/pre-linux.out\" 2>\"$SHARE_GUEST/pre-linux.err\" &
 P=\$!
 i=0
@@ -142,6 +160,22 @@ wait \"\$P\" || true
     check_ticks "macOS arm64 (hv)     -> Linux aarch64" "$SHARE_HOST/pre-mac-hv.out" "$SHARE_HOST/post-mac-hv-to-linux.out"
     check_ticks "Linux aarch64        -> macOS arm64 (shadow)" "$SHARE_HOST/pre-linux.out" "$SHARE_HOST/post-linux-to-mac-shadow.out"
     check_ticks "Linux aarch64        -> macOS arm64 (hv)" "$SHARE_HOST/pre-linux.out" "$SHARE_HOST/post-linux-to-mac-hv.out"
+
+    if [ "$HAS_IOS" -eq 1 ]; then
+        VMIA_HOME="$MAC_HOME" "$MAC_VMIA" restore --root "$PACK_HOST" "$SHARE_HOST/ios-sim.snap" \
+            >"$SHARE_HOST/post-ios-to-mac-shadow.out"
+        VMIA_HOME="$MAC_HOME" "$MAC_VMIA" restore --debug engine=hv --root "$PACK_HOST" "$SHARE_HOST/ios-sim.snap" \
+            >"$SHARE_HOST/post-ios-to-mac-hv.out"
+        xcrun simctl spawn "$IOS_UDID" "$IOS_BIN" --threaded --restore "$SHARE_HOST/mac-shadow.snap" \
+            --root "$PACK_HOST" --state "$MAC_HOME" >"$SHARE_HOST/post-mac-shadow-to-ios.out"
+        xcrun simctl spawn "$IOS_UDID" "$IOS_BIN" --threaded --restore "$SHARE_HOST/linux-arm64.snap" \
+            --root "$PACK_HOST" --state "$MAC_HOME" >"$SHARE_HOST/post-linux-to-ios.out"
+        check_ticks "iOS Sim (threaded)   -> macOS arm64 (shadow)" "$SHARE_HOST/pre-ios-sim.out" "$SHARE_HOST/post-ios-to-mac-shadow.out"
+        check_ticks "iOS Sim (threaded)   -> macOS arm64 (hv)" "$SHARE_HOST/pre-ios-sim.out" "$SHARE_HOST/post-ios-to-mac-hv.out"
+        check_ticks "iOS Sim (threaded)   -> Linux aarch64" "$SHARE_HOST/pre-ios-sim.out" "$SHARE_HOST/post-ios-to-linux.out"
+        check_ticks "macOS arm64 (shadow) -> iOS Sim (threaded)" "$SHARE_HOST/pre-mac-shadow.out" "$SHARE_HOST/post-mac-shadow-to-ios.out"
+        check_ticks "Linux aarch64        -> iOS Sim (threaded)" "$SHARE_HOST/pre-linux.out" "$SHARE_HOST/post-linux-to-ios.out"
+    fi
     printf 'CROSS_OS_MIGRATE_AARCH64_OK\n'
 else
     MAC_VMIA="$REPO_ROOT/$OUT_REL/macos-x86_64"

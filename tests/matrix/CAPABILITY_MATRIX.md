@@ -20,15 +20,15 @@
 | **4. 多线程 (`pthread`/TLS/`mprotect`)** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ (M:N `hv_vcpu` 池) | ✅ | ✅ (iOS Sim 4 线程) | 🟡 (Wine `S` ✅) | 🟡 | ⚠️ (M:1 单核分片) | `threads` (`threads_test.c`) |
 | **5. Rootfs Pack (`--root *.pack` / `:ro`)** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ | ✅ | ✅ (iOS Sim) | 🟡 | 🟡 | ✅ | `live-darwin-pack` / `live-linux-*-qemu` / `live-ios-sim` |
 | **6. 空根 (`--empty-root`)** | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 | 🟡 | 🟡 | ❌ | `RunHost.empty_root` |
-| **7. 同机 Snapshot / Restore** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ (`sh`↔`hv`) | ✅ (`hv`↔`sh`) | ✅ | ❌ | 🟡 (Wine `M` ✅) | 🟡 | ✅ (Node `wasm-self`) | `live-darwin-migrate` / `live-darwin-rosetta-migrate` / `live-wasm-node` |
-| **8. 跨 OS 双向热迁移** | ✅ (↔ Rosetta) | ✅ (↔ macOS `sh`/`hv`) | ✅ (↔ Linux arm64) | ✅ (↔ Linux arm64) | ✅ (↔ Linux / WASM) | ❌ | 🟡 (47-bit 布局对齐) | 🟡 | ✅ (↔ Rosetta `core-layout`) | `moon run vmia:live-cross-migrate` |
+| **7. 同机 Snapshot / Restore** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ (`sh`↔`hv`) | ✅ (`hv`↔`sh`) | ✅ | ✅ (iOS Sim `vmia_ios_snapshot`) | 🟡 (Wine `M` ✅) | 🟡 | ✅ (Node `wasm-self`) | `live-darwin-migrate` / `live-ios-sim` / `live-wasm-node` |
+| **8. 跨 OS 双向热迁移** | ✅ (↔ Rosetta) | ✅ (↔ macOS / iOS) | ✅ (↔ Linux / iOS) | ✅ (↔ Linux / iOS) | ✅ (↔ Linux / WASM) | ✅ (iOS Sim ↔ macOS / Linux) | 🟡 (47-bit 布局对齐) | 🟡 | ✅ (↔ Rosetta `core-layout`) | `moon run vmia:live-cross-migrate` |
 | **9. GPU (`--gpu`, `capset 25`)** | 🟡 (`gles_egl.c`) | 🟡 (`gles_egl.c`) | ✅ (`gles_cgl.c`) | ✅ (`gles_cgl.c`) | ✅ (`gles_cgl.c`) | ✅ (iOS Sim `gles_eagl.c`) | ✅ (Wine `gles_wgl.c`) | 🟡 (`gles_wgl.c`) | ✅ (WebGPU/WebGL2) | `gl_triangle.c` |
 | **10. Audio (`--audio`, `/dev/dsp`)** | ✅ (QEMU `virtio_snd` 直连 ALSA) | ✅ (QEMU `virtio_snd` 直连 ALSA) | ✅ (`audio_aq.c`) | ✅ (`audio_aq.c`) | ✅ (`audio_aq.c`) | ✅ (iOS Sim `audio_aq.c`) | ✅ (Wine `audio_winmm.c`) | 🟡 (`audio_winmm.c`) | ✅ (WebAudio) | `audio_beep.c` |
 | **11. Display / Wayland (`--gui`)** | ✅ (`headless` QEMU / `display_x11` 🟡) | ✅ (`headless` QEMU / `display_x11` 🟡) | ✅ (`display_cocoa`+headless) | ✅ (`display_cocoa`+headless) | ✅ (`display_cocoa`+headless) | ✅ (iOS Sim `gui_darwin`+`VmiaIosCallbacks.display_hal`) | 🟡 (`display_win32`+headless) | 🟡 (`display_win32`+headless) | ✅ (`?gui=` Canvas) | `wl_window.c` |
 | **12. Network (`--egress` / `-p`)** | 🟡 (Linux `L` ✅) | 🟡 | ✅ (直连/代理) | ✅ (直连/代理) | ✅ | 🟡 (`CFNetwork`/socket) | 🟡 (Wine `N` ✅) | 🟡 | ⚠️ (Wisp TCP+DNS, 无通用 UDP) | `tests/net/run.sh` / `wisp` |
 | **13. GDB/LLDB (`--debug gdb=`)** | ✅ (QEMU `$g`/`$s`/`$c`) | ✅ (QEMU `$g`/`$s`/`$c`) | ✅ (`shadow` RSP) | ✅ (HW single-step) | ✅ (`rosetta` RSP) | ❌ | 🟡 (`x86_shadow`) | 🟡 (`aarch64_shadow`) | ❌ | `live-darwin-gdb` / `live-linux-*-qemu` |
 | **14. `run -d` / `vmia exec [-i] [-t]`** | ✅ (QEMU `exec -t`/`-it`) | ✅ (QEMU `exec -t`/`-it`) | ✅ (`run -d`+`ps`+`exec -t/-it`+`stop`) | ✅ | ✅ | ✅ (`core/tty` 沙盒 PTY) | 🟡 (Wine 仅测) | 🟡 | ❌ (单实例) | `live-darwin-detach-exec` / `live-linux-*-qemu` / `live-ios-sim` |
-| **15. 默认镜像拉取 (`vmia shell` / `import`)** | ✅ (`core/fetch`) | ✅ (`core/fetch`) | ✅ | ✅ | ✅ | 🟡 (`core/fetch` 已链入) | ✅ (Wine `import`→`ELFROOT3` ✅) | 🟡 (`ELFROOT3`) | ❌ (外部传 pack) | `core/fetch` / `win32` `import` |
+| **15. 多镜像管理 (`images`/`import`/`pull`/`rm`/`run <img\>`)** | ✅ (`core/fetch`+CLI) | ✅ (QEMU 实测) | ✅ (`live-darwin-images`) | ✅ | ✅ | 🟡 (`core/fetch` 已链入) | 🟡 (`ELFROOT3` compiled) | 🟡 (`ELFROOT3` compiled) | ❌ (外部传 pack) | `live-darwin-images` / `live-linux-aarch64-qemu` |
 
 ---
 
