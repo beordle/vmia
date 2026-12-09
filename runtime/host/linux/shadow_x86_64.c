@@ -53,6 +53,11 @@
 
 _Static_assert(offsetof(LinuxGuestThread, engine_state) == X86_THREAD_BLOCK_STATE, "thread block: state");
 _Static_assert(offsetof(LinuxGuestThread, self) == X86_THREAD_BLOCK_SELF, "thread block: self");
+_Static_assert(offsetof(LinuxGuestThread, hybrid_r11) == 0x20, "thread block: hybrid_r11");
+_Static_assert(offsetof(LinuxGuestThread, hybrid_target) == 0x38, "thread block: hybrid_target");
+_Static_assert(offsetof(LinuxGuestThread, hybrid_rax) == 0x40, "thread block: hybrid_rax");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_RIP]) == 168, "ucontext: REG_RIP");
+_Static_assert((MM_ARENA_END >> 32) == 0x5000, "MM_ARENA_END >> 32");
 
 enum {
     PAGE_BYTES = 4096,
@@ -75,6 +80,7 @@ static struct {
     // --debug shadow-stats: the engine's statistics go to stderr when the guest calls exit_group.
     int print_stats;
     int write_guest; // whether write_guest works here (write_guest_works)
+    uint32_t has_fsgsbase; // kernel-enabled user-space WRFSBASE/RDFSBASE (AT_HWCAP2 bit 1)
     // The engines of the address spaces this process holds, in the order they were opened: only
     // ever added to.
     LinuxEngineSpace *spaces;
@@ -900,7 +906,139 @@ static X86ThreadState *thread_state(LinuxGuestThread *thread) {
     return thread ? (X86ThreadState *)thread->engine_state : NULL;
 }
 
-static void on_fault(int signal, siginfo_t *info, void *context) {
+void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) __attribute__((visibility("hidden")));
+void linux_hybrid_on_sigsys_c(int signal, siginfo_t *info, void *context) __attribute__((visibility("hidden")));
+void linux_hybrid_enter_native_fsgsbase(void) __attribute__((visibility("hidden")));
+void linux_hybrid_enter_native_syscall(void) __attribute__((visibility("hidden")));
+void linux_hybrid_on_fault_asm(int signal, siginfo_t *info, void *context) __attribute__((visibility("hidden")));
+void linux_hybrid_on_sigsys_asm(int signal, siginfo_t *info, void *context) __attribute__((visibility("hidden")));
+void linux_hybrid_signals_catch_asm(int signal, siginfo_t *info, void *context) __attribute__((visibility("hidden")));
+
+__asm__(
+    ".pushsection .text\n"
+    ".p2align 4\n"
+    ".globl linux_hybrid_enter_native_fsgsbase\n"
+    ".type linux_hybrid_enter_native_fsgsbase, @function\n"
+    "linux_hybrid_enter_native_fsgsbase:\n"
+    "    mov %r11, %gs:0x38\n"
+    "    mov %rax, %gs:0x40\n"
+    "    mov %gs:0x28, %rax\n"
+    "    mov 0(%rax), %r11\n"
+    "    movl $1, 3496(%rax)\n"
+    "linux_hybrid_fs_window_start:\n"
+    "    wrfsbase %r11\n"
+    "    mov %gs:0x20, %r11\n"
+    "    mov %gs:0x40, %rax\n"
+    "    jmp *%gs:0x38\n"
+    "\n"
+    ".p2align 4\n"
+    ".globl linux_hybrid_enter_native_syscall\n"
+    ".type linux_hybrid_enter_native_syscall, @function\n"
+    "linux_hybrid_enter_native_syscall:\n"
+    "    mov %r11, %gs:0x38\n"
+    "    mov %rax, %gs:0x40\n"
+    "    mov %gs:0x28, %rax\n"
+    "    mov %rcx, 3504(%rax)\n"
+    "    mov %rdi, 3512(%rax)\n"
+    "    mov %rsi, 3520(%rax)\n"
+    "    mov 0(%rax), %rsi\n"
+    "    mov $0x1002, %edi\n"
+    "    movl $1, 3496(%rax)\n"
+    "    mov $158, %eax\n"
+    "    syscall\n"
+    "    mov %gs:0x28, %rax\n"
+    "    mov 3504(%rax), %rcx\n"
+    "    mov 3512(%rax), %rdi\n"
+    "    mov 3520(%rax), %rsi\n"
+    "    mov %gs:0x20, %r11\n"
+    "    mov %gs:0x40, %rax\n"
+    "    jmp *%gs:0x38\n"
+    "\n"
+    ".p2align 4\n"
+    "linux_hybrid_sig_return_native:\n"
+    "    movl $1, 3496(%r12)\n"
+    "    mov 0(%r12), %rsi\n"
+    "    cmpl $0, 3500(%r12)\n"
+    "    je 1f\n"
+    "    wrfsbase %rsi\n"
+    "    jmp 2f\n"
+    "1:\n"
+    "    mov $158, %eax\n"
+    "    mov $0x1002, %edi\n"
+    "    syscall\n"
+    "2:\n"
+    "    pop %r13\n"
+    "    pop %r12\n"
+    "    pop %rbx\n"
+    "    ret\n"
+    "linux_hybrid_fs_window_end:\n"
+    "\n"
+    ".macro linux_hybrid_sig_shell name, target\n"
+    ".p2align 4\n"
+    ".globl \\name\n"
+    ".type \\name, @function\n"
+    "\\name:\n"
+    "    mov 168(%rdx), %r10\n"
+    "    mov %r10, %rax\n"
+    "    shr $32, %rax\n"
+    "    cmp $0x5000, %rax\n"
+    "    jb 1f\n"
+    "    lea linux_hybrid_fs_window_start(%rip), %rax\n"
+    "    sub %rax, %r10\n"
+    "    cmp $(linux_hybrid_fs_window_end - linux_hybrid_fs_window_start), %r10\n"
+    "    jae \\target\n"
+    "1:\n"
+    "    push %rbx\n"
+    "    push %r12\n"
+    "    push %r13\n"
+    "    mov %rdx, %rbx\n"
+    "    mov %gs:0x28, %r12\n"
+    "    test %r12, %r12\n"
+    "    jz 2f\n"
+    "    cmpl $0, 3496(%r12)\n"
+    "    je 2f\n"
+    "    movl $0, 3496(%r12)\n"
+    "    mov 3488(%r12), %r13\n"
+    "    cmpl $0, 3500(%r12)\n"
+    "    je 10f\n"
+    "    wrfsbase %r13\n"
+    "    jmp 2f\n"
+    "10:\n"
+    "    push %rdi\n"
+    "    push %rsi\n"
+    "    mov $158, %eax\n"
+    "    mov $0x1002, %edi\n"
+    "    mov %r13, %rsi\n"
+    "    syscall\n"
+    "    pop %rsi\n"
+    "    pop %rdi\n"
+    "    mov %rbx, %rdx\n"
+    "2:\n"
+    "    call \\target\n"
+    "    test %r12, %r12\n"
+    "    jz 3f\n"
+    "    mov 168(%rbx), %r10\n"
+    "    mov %r10, %rax\n"
+    "    shr $32, %rax\n"
+    "    cmp $0x5000, %rax\n"
+    "    jb linux_hybrid_sig_return_native\n"
+    "    lea linux_hybrid_fs_window_start(%rip), %rax\n"
+    "    sub %rax, %r10\n"
+    "    cmp $(linux_hybrid_fs_window_end - linux_hybrid_fs_window_start), %r10\n"
+    "    jb linux_hybrid_sig_return_native\n"
+    "3:\n"
+    "    pop %r13\n"
+    "    pop %r12\n"
+    "    pop %rbx\n"
+    "    ret\n"
+    ".endm\n"
+    "linux_hybrid_sig_shell linux_hybrid_on_fault_asm, linux_hybrid_on_fault_c\n"
+    "linux_hybrid_sig_shell linux_hybrid_on_sigsys_asm, linux_hybrid_on_sigsys_c\n"
+    "linux_hybrid_sig_shell linux_hybrid_signals_catch_asm, linux_signals_catch\n"
+    ".popsection\n"
+);
+
+void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
     enum { RFLAGS_TF = 0x100, RFLAGS_AC = 0x40000 };
     // A page of a chunked window's tables that translated code reads first: made, and the read goes
     // again (arch/window.h).
@@ -992,10 +1130,14 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     struct sigaction action = {.sa_handler = SIG_DFL};
     sigemptyset(&action.sa_mask);
     sigaction(signal, &action, NULL);
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, signal);
+    sigprocmask(SIG_UNBLOCK, &unblock, NULL);
     raise(signal);
 }
 
-static void on_sigsys(int signal, siginfo_t *info, void *context) {
+void linux_hybrid_on_sigsys_c(int signal, siginfo_t *info, void *context) {
     (void)signal;
     (void)info;
     X86ThreadState *state = thread_state(linux_thread_current());
@@ -1010,6 +1152,10 @@ static void on_sigsys(int signal, siginfo_t *info, void *context) {
     struct sigaction action = {.sa_handler = SIG_DFL};
     sigemptyset(&action.sa_mask);
     sigaction(SIGSYS, &action, NULL);
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, SIGSYS);
+    sigprocmask(SIG_UNBLOCK, &unblock, NULL);
     raise(SIGSYS);
 }
 
@@ -1168,6 +1314,9 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .protect_page = protect_page,
         .protect_exec = debug_option("shadow-hybrid") && !guest_window_active(&space->window.view) ? protect_exec : NULL,
         .hybrid_arena_end = MM_ARENA_END,
+        .hybrid_enter_tramp = engine.has_fsgsbase ? (uintptr_t)linux_hybrid_enter_native_fsgsbase
+                                                  : (uintptr_t)linux_hybrid_enter_native_syscall,
+        .hybrid_all = debug_option("shadow-hybrid") && !strcmp(debug_option("shadow-hybrid"), "all"),
         .write_guest = engine.write_guest ? write_guest : NULL,
         .fault = fault,
         .safe_point = engine.safe_point ? safe_point : NULL,
@@ -1197,6 +1346,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.insn_policy = config->insn_policy;
     engine.print_stats = debug_option("shadow-stats") != NULL;
     engine.write_guest = write_guest_works();
+    engine.has_fsgsbase = (getauxval(AT_HWCAP2) & 2UL) != 0;
     const char *variant = debug_option("window-variant");
     if (variant && !strcmp(variant, "slot")) engine.window_variant = VARIANT_SLOT;
     else if (variant && !strcmp(variant, "reg")) engine.window_variant = VARIANT_REG;
@@ -1213,17 +1363,23 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     // registration).
     if (pthread_atfork(forking, NULL, NULL) || pthread_atfork(fork_prepare, fork_parent, fork_child))
         return "cannot register the engine's fork handlers";
-    struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    int hybrid = debug_option("shadow-hybrid") != NULL;
+    struct sigaction action = {.sa_sigaction = hybrid ? linux_hybrid_on_fault_asm : linux_hybrid_on_fault_c,
+                               .sa_flags = SA_SIGINFO | SA_ONSTACK};
     // A kick waits until the fault is dealt with: it must see where the thread goes on.
-    sigemptyset(&action.sa_mask);
-    sigaddset(&action.sa_mask, LINUX_KICK_SIGNAL);
+    // In hybrid mode, mask all async signals so the FS switch shell + rt_sigreturn is atomic.
+    if (hybrid) {
+        sigfillset(&action.sa_mask);
+    } else {
+        sigemptyset(&action.sa_mask);
+        sigaddset(&action.sa_mask, LINUX_KICK_SIGNAL);
+    }
     const int caught[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
     for (size_t i = 0; i < sizeof(caught) / sizeof(caught[0]); ++i)
         if (sigaction(caught[i], &action, NULL)) return "cannot install the engine's signal handlers";
-    if (debug_option("shadow-hybrid")) {
-        struct sigaction sys_action = {.sa_sigaction = on_sigsys, .sa_flags = SA_SIGINFO | SA_ONSTACK};
-        sigemptyset(&sys_action.sa_mask);
-        sigaddset(&sys_action.sa_mask, LINUX_KICK_SIGNAL);
+    if (hybrid) {
+        struct sigaction sys_action = {.sa_sigaction = linux_hybrid_on_sigsys_asm, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+        sigfillset(&sys_action.sa_mask);
         if (sigaction(SIGSYS, &sys_action, NULL)) return "cannot install the hybrid SIGSYS handler";
     }
     return NULL;
@@ -1278,6 +1434,10 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
     shadow->space = space;
     shadow->state.dispatch_sp = dispatch_top;
     shadow->state.task = thread->task;
+    unsigned long host_fs = 0;
+    if (syscall(SYS_arch_prctl, ARCH_GET_FS, &host_fs) == 0) shadow->state.host_fs = (uint64_t)host_fs;
+    shadow->state.in_native_fs = 0;
+    shadow->state.has_fsgsbase = engine.has_fsgsbase;
     thread->engine_state = &shadow->state;
     return 0;
 }
