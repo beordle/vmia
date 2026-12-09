@@ -13,6 +13,10 @@ typedef struct {
     // The process can be snapshotted (snapshot_gate.h): its stack goes in the arena, where a restore
     // finds it free (program_x86_64.c). Its worker's to set, after darwin_x86_memory_init.
     int snapshots;
+    // Set while kernel_image_load maps an ELF image: private file mappings use native MAP_PRIVATE
+    // (hardware COW) instead of live-file MAP_SHARED+VM_PROT_COPY emulation so loader .bss zeroing
+    // and data-segment writes do not fault into the private-write signal path.
+    int loading_image;
 } DarwinX86Memory;
 
 int darwin_x86_memory_init(DarwinX86Memory *address_space, GuestMemory *memory);

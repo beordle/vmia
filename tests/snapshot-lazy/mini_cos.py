@@ -72,6 +72,16 @@ def make_handler(store: MiniCosStore):
             self.send_header("Connection", "close")
             self.end_headers()
 
+        def end_headers(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, PUT, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Range, If-Match, Content-Type")
+            self.send_header("Access-Control-Expose-Headers", "Content-Range, Content-Length, ETag, Accept-Ranges")
+            super().end_headers()
+
+        def do_OPTIONS(self):
+            self._send_empty(204)
+
         def do_PUT(self):
             parsed = urllib.parse.urlsplit(self.path)
             length = int(self.headers.get("Content-Length", "0"))

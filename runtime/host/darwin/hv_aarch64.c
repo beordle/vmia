@@ -144,15 +144,10 @@ typedef struct {
 // ---- Debug Options ------------------------------------------------------------------------------
 
 const DebugOptionInfo hv_aarch64_debug_options[] = {
-    {"engine", "VALUE", "execution engine on macOS arm64: shadow (default) or hv (Apple Hypervisor.framework)"},
+    {"engine", "VALUE", "alias for --engine (auto, shadow, or hv)"},
     {"hv-vcpus", "N", "maximum hardware vCPUs in the hv M:N pool (default: min(host CPUs, 16))"},
     {NULL, NULL, NULL},
 };
-
-int hv_aarch64_selected(void) {
-    const char *e = debug_option("engine");
-    return e && strcmp(e, "hv") == 0;
-}
 
 // ---- Stage-1 Page Table & IPA Layout (16 KiB granule, 40-bit VA/IPA) ----------------------------
 //
@@ -268,9 +263,21 @@ static struct {
 
     GuestCpuModel cpu;
     GuestIsaPolicy isa;
+    const char *engine;
     int diagnostic_fd;
     int trace;
 } hv;
+
+void hv_aarch64_set_engine(const char *engine) { hv.engine = engine; }
+
+int hv_aarch64_selected(void) {
+    if (hv.engine) {
+        if (strcmp(hv.engine, "hv") == 0) return 1;
+        if (strcmp(hv.engine, "shadow") == 0) return 0;
+    }
+    const char *e = debug_option("engine");
+    return e && strcmp(e, "hv") == 0;
+}
 
 static __thread HvWorker *current_worker;
 
