@@ -82,6 +82,12 @@ typedef struct IrInterpCode {
     uint8_t cold;               // the block has cold operations: leaving early recovers them
 } IrInterpCode;
 
+typedef struct IrInterpTlb {
+    uint64_t page;   // (guest & ~0xfff) | 1; 0 when empty
+    uintptr_t read;  // host 4 KiB page base for read, or 0
+    uintptr_t write; // host 4 KiB page base for write, or 0
+} IrInterpTlb;
+
 // The interpreter's own memory: the values of a block while it runs. One per thread.
 typedef struct IrInterp {
     uint64_t *values;
@@ -89,10 +95,14 @@ typedef struct IrInterp {
     volatile uint32_t at;        // the operation of the block that accesses memory now (IrMemory, direct path)
     const IrInterpCode *running; // what ir_interp_exec ran last, for ir_interp_abandon
     IrInterpCode scratch;        // ir_interp_run's
+    const GuestWindow *tlb_window;
+    uint64_t tlb_gen;
+    IrInterpTlb tlb[32];
 } IrInterp;
 
 void ir_interp_init(IrInterp *in);
 void ir_interp_destroy(IrInterp *in);
+static inline void ir_interp_invalidate(IrInterp *in) { in->tlb_window = NULL; }
 
 // Prepares block `b` (well formed: ir_check) into `code` (zeroed, or prepared before: its memory is
 // used again), which refers to `b` from then on. 0, or -1 without memory.
