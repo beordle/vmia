@@ -123,6 +123,8 @@ typedef struct X86Block {
     int forgotten; // on the list of forgotten blocks (forget_block), its code kept until its bank is reused
     // A transient block of one instruction (X86ThreadState.single_rip).
     int single;
+    // A Native Trampoline Block (--debug shadow-hybrid) that enters native guest code directly.
+    int hybrid_tramp;
     // A block of a shared bank (x86_64.h, X86SharedBanks), of the instance's region `region`
     // (share.h): every process that has the region may run it, so the engine never empties
     // its key, and links into it only from its region's blocks ("Shared translations").

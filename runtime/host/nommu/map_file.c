@@ -23,6 +23,33 @@ static int64_t map_memfd_cb(void *context, const uint64_t args[6], const MmSourc
     return mm_map((const MmSpace *)context, args, source);
 }
 
+static int64_t map_file_pread(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6],
+                              int shared_no_write) {
+    if (!file->ops || !file->ops->pread || !file->ops->stat) return -LINUX_ENODEV;
+    KernelStat status;
+    int error = file->ops->stat(file->metadata, &status);
+    if (error) return error;
+    uint64_t file_size = status.size > 0 ? (uint64_t)status.size : 0;
+    uint64_t off = args[5];
+    uint64_t avail = off < file_size ? file_size - off : 0;
+    uint64_t length = avail < args[1] ? avail : args[1];
+    unsigned char *copy = malloc(length ? (size_t)length : 1);
+    if (!copy) return -LINUX_ENOMEM;
+    for (uint64_t done = 0; done < length;) {
+        int64_t count = file->ops->pread(file->metadata, copy + done, (size_t)(length - done), (int64_t)(off + done));
+        if (count <= 0) {
+            length = done;
+            break;
+        }
+        done += (uint64_t)count;
+    }
+    uint64_t at[6] = {args[0], args[1], args[2], args[3], args[4], 0};
+    MmSource source = {.host_file = -1, .contents = copy, .length = length, .shared_no_write = shared_no_write};
+    int64_t address = mm_map(view, at, &source);
+    free(copy);
+    return address;
+}
+
 static int64_t map_shared_file(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6]) {
     enum { LINUX_PROT_WRITE = 2 };
     if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd_cb, (void *)view);
@@ -35,14 +62,17 @@ static int64_t map_shared_file(const MmSpace *view, const GuestFdResource *file,
         };
         return mm_map(view, args, &source);
     }
-    if (!file->ops || !file->ops->memory_object) return -LINUX_ENODEV;
-    int64_t handle;
-    uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
-    uint64_t capacity, identity, at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
-    int error = file->ops->memory_object(file->metadata, end, &at[5], &handle, &capacity, &identity);
-    if (error) return error;
-    MmSource source = {.host_file = handle, .length = capacity, .object = kernel_object_tmpfs_key(identity)};
-    return mm_map(view, at, &source);
+    if (file->ops && file->ops->memory_object) {
+        int64_t handle;
+        uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
+        uint64_t capacity, identity, at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
+        int error = file->ops->memory_object(file->metadata, end, &at[5], &handle, &capacity, &identity);
+        if (error) return error;
+        MmSource source = {.host_file = handle, .length = capacity, .object = kernel_object_tmpfs_key(identity)};
+        return mm_map(view, at, &source);
+    }
+    if (args[2] & LINUX_PROT_WRITE) return -LINUX_ENODEV;
+    return map_file_pread(view, file, args, 1);
 }
 
 int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6]) {
@@ -86,25 +116,7 @@ int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, co
         }
     }
 
-    if (!file->ops || !file->ops->pread || !file->ops->stat) return -LINUX_ENODEV;
-    KernelStat status;
-    int error = file->ops->stat(file->metadata, &status);
-    if (error) return error;
-    uint64_t length = status.size > 0 ? (uint64_t)status.size : 0;
-    unsigned char *copy = malloc(length ? (size_t)length : 1);
-    if (!copy) return -LINUX_ENOMEM;
-    for (uint64_t done = 0; done < length;) {
-        int64_t count = file->ops->pread(file->metadata, copy + done, (size_t)(length - done), (int64_t)done);
-        if (count <= 0) {
-            length = done;
-            break;
-        }
-        done += (uint64_t)count;
-    }
-    MmSource source = {.host_file = -1, .contents = copy, .length = length};
-    int64_t address = mm_map(view, args, &source);
-    free(copy);
-    return address;
+    return map_file_pread(view, file, args, 0);
 }
 
 int nommu_file_keep(int64_t host_file, int64_t *handle, uint64_t identity[2]) {
