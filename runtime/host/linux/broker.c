@@ -768,7 +768,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     }
     case BIO_FSTATAT: {
         struct stat st;
-        if (fstatat(fds[1], n1, &st, req.arg1 | AT_SYMLINK_NOFOLLOW)) {
+        if (fstatat(fds[1], n1, &st, AT_SYMLINK_NOFOLLOW)) {
             err = -errno;
         } else {
             memcpy(rep.data, &st, sizeof(st));
@@ -786,10 +786,11 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         if (mkdirat(fds[1], n1, (mode_t)(req.arg2 & 07777))) err = -errno;
         break;
     case BIO_MKNODAT:
-        if (mknodat(fds[1], n1, (mode_t)req.arg2, 0)) err = -errno;
+        if (!S_ISFIFO(req.arg2) && !S_ISSOCK(req.arg2)) err = -LINUX_EPERM;
+        else if (mknodat(fds[1], n1, (mode_t)req.arg2, 0)) err = -errno;
         break;
     case BIO_UNLINKAT:
-        if (unlinkat(fds[1], n1, req.arg1)) err = -errno;
+        if (unlinkat(fds[1], n1, req.arg1 & AT_REMOVEDIR)) err = -errno;
         break;
     case BIO_FCHMODAT:
         if (fchmodat(fds[1], n1, (mode_t)(req.arg2 & 07777), 0)) err = -errno;
@@ -800,7 +801,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
             err = -LINUX_EINVAL;
         } else {
             memcpy(ts, d2, sizeof(ts));
-            if (utimensat(fds[1], n1, ts, req.arg1 | AT_SYMLINK_NOFOLLOW)) err = -errno;
+            if (utimensat(fds[1], n1, ts, AT_SYMLINK_NOFOLLOW)) err = -errno;
         }
         break;
     }
@@ -811,7 +812,8 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         } else {
             memcpy(target, d2, req.len2);
             target[req.len2] = '\0';
-            if (symlinkat(target, fds[1], n1)) err = -errno;
+            if (!target[0]) err = -LINUX_EINVAL;
+            else if (symlinkat(target, fds[1], n1)) err = -errno;
         }
         break;
     }
@@ -821,9 +823,10 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         } else {
             memcpy(n2, d2, req.len2);
             n2[req.len2] = '\0';
-            if (req.arg2) {
+            unsigned rflags = req.arg2 & 3u; // RENAME_NOREPLACE | RENAME_EXCHANGE
+            if (rflags) {
 #ifdef SYS_renameat2
-                if (syscall(SYS_renameat2, fds[1], n1, fds[2], n2, req.arg2)) err = -errno;
+                if (syscall(SYS_renameat2, fds[1], n1, fds[2], n2, rflags)) err = -errno;
 #else
                 err = -LINUX_ENOSYS;
 #endif
@@ -838,17 +841,22 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         } else {
             memcpy(n2, d2, req.len2);
             n2[req.len2] = '\0';
-            if (linkat(fds[1], n1, fds[2], n2, req.arg1)) err = -errno;
+            // Never pass AT_SYMLINK_FOLLOW: prevents hard-linking host files via symlinks.
+            if (linkat(fds[1], n1, fds[2], n2, 0)) err = -errno;
         }
         break;
     case BIO_SOCKET: {
         int dom = req.arg1;
-        if (broker.deny_net && (dom == AF_INET || dom == AF_INET6)) {
+        int base_type = (int)(req.arg2 & ~(unsigned)(SOCK_NONBLOCK | SOCK_CLOEXEC));
+        if (broker.deny_net) {
             err = -LINUX_EACCES;
-        } else if (dom != AF_INET && dom != AF_INET6 && dom != AF_UNIX && dom != AF_NETLINK) {
+        } else if (dom != AF_INET && dom != AF_INET6) {
             err = -LINUX_EAFNOSUPPORT;
+        } else if (base_type != SOCK_STREAM && base_type != SOCK_DGRAM) {
+            err = -LINUX_EPERM;
         } else {
-            out_fd = socket(dom, (int)req.arg2 | SOCK_CLOEXEC, req.arg3);
+            int stype = (int)(req.arg2 & (unsigned)(SOCK_STREAM | SOCK_DGRAM | SOCK_NONBLOCK)) | SOCK_CLOEXEC;
+            out_fd = socket(dom, stype, req.arg3);
             if (out_fd < 0) err = -errno;
         }
         break;
@@ -941,7 +949,7 @@ static void serve_shm_slot(BioShmSlot *slot) {
     switch (req.subop) {
     case BIO_FSTATAT: {
         struct stat st;
-        if (fstatat(fd1, n1, &st, req.arg1 | AT_SYMLINK_NOFOLLOW)) {
+        if (fstatat(fd1, n1, &st, AT_SYMLINK_NOFOLLOW)) {
             err = -errno;
         } else {
             memcpy(out, &st, sizeof(st));
@@ -963,7 +971,7 @@ static void serve_shm_slot(BioShmSlot *slot) {
         else if (mknodat(fd1, n1, (mode_t)req.arg2, 0)) err = -errno;
         break;
     case BIO_UNLINKAT:
-        if (unlinkat(fd1, n1, req.arg1)) err = -errno;
+        if (unlinkat(fd1, n1, req.arg1 & AT_REMOVEDIR)) err = -errno;
         break;
     case BIO_FCHMODAT:
         if (fchmodat(fd1, n1, (mode_t)(req.arg2 & 07777), 0)) err = -errno;
@@ -974,7 +982,7 @@ static void serve_shm_slot(BioShmSlot *slot) {
         } else {
             struct timespec ts[2];
             memcpy(ts, d2, sizeof(ts));
-            if (utimensat(fd1, n1, ts, req.arg1 | AT_SYMLINK_NOFOLLOW)) err = -errno;
+            if (utimensat(fd1, n1, ts, AT_SYMLINK_NOFOLLOW)) err = -errno;
         }
         break;
     case BIO_SYMLINKAT: {
@@ -984,7 +992,8 @@ static void serve_shm_slot(BioShmSlot *slot) {
         } else {
             memcpy(target, d2, req.len2);
             target[req.len2] = '\0';
-            if (symlinkat(target, fd1, n1)) err = -errno;
+            if (!target[0]) err = -LINUX_EINVAL;
+            else if (symlinkat(target, fd1, n1)) err = -errno;
         }
         break;
     }
@@ -995,9 +1004,10 @@ static void serve_shm_slot(BioShmSlot *slot) {
         } else {
             memcpy(n2, d2, req.len2);
             n2[req.len2] = '\0';
-            if (req.arg2) {
+            unsigned rflags = req.arg2 & 3u; // RENAME_NOREPLACE | RENAME_EXCHANGE
+            if (rflags) {
 #ifdef SYS_renameat2
-                if (syscall(SYS_renameat2, fd1, n1, fd2, n2, req.arg2)) err = -errno;
+                if (syscall(SYS_renameat2, fd1, n1, fd2, n2, rflags)) err = -errno;
 #else
                 err = -LINUX_ENOSYS;
 #endif
@@ -1014,7 +1024,8 @@ static void serve_shm_slot(BioShmSlot *slot) {
         } else {
             memcpy(n2, d2, req.len2);
             n2[req.len2] = '\0';
-            if (linkat(fd1, n1, fd2, n2, req.arg1)) err = -errno;
+            // Never pass AT_SYMLINK_FOLLOW: prevents hard-linking host files via symlinks.
+            if (linkat(fd1, n1, fd2, n2, 0)) err = -errno;
         }
         break;
     }
