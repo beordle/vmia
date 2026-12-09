@@ -2,6 +2,7 @@
 #include "vtrace.h"
 #include "abi/aarch64/context.h"
 #include "arch/aarch64/shadow_abi.h"
+#include "core/task/sys_signal.h"
 #include "engine/shadow/gdb_rsp.h"
 
 #include <libkern/OSCacheControl.h>
@@ -32,6 +33,22 @@ static struct {
 } g_dbt = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
 };
+
+// Standalone stubs for gdb_rsp.c (vtrace_darwin does not link core/task).
+int kernel_debug_stop_others(KernelTask *task, GuestContext *regs) {
+    (void)task;
+    (void)regs;
+    return -1;
+}
+
+void kernel_debug_threads(KernelTask *task, void (*each)(void *context, KernelTask *thread, GuestContext *regs),
+                          void *context) {
+    (void)task;
+    (void)each;
+    (void)context;
+}
+
+void kernel_debug_resume_others(KernelTask *task) { (void)task; }
 
 static size_t table_index(uint64_t guest_pc) {
     return (size_t)((guest_pc >> FN_CODE_SHIFT) & (FN_TABLE_SIZE - 1));
