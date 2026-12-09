@@ -4,10 +4,10 @@
 
 ## 1. 核心机制
 
-1. **3 条 `seccomp-bpf` 指令（全版本 Linux 3.5+ 通吃）**
+1. **3 条 `seccomp-bpf` 指令 + 宿主域高危系统调用封杀表（全版本 Linux 3.5+ 非特权通吃）**
    - Linux x86-64 worker 的客体地址空间严格在 `< MM_ARENA_END`（`0x5000_0000_0000`），而静态链接 musl 的 worker 自身与 Shadow Bank 严格在 `>= MM_ARENA_END`。
-   - 开启 `--debug shadow-hybrid` 时，在 `host/linux/syscall_filter.c` 的现有过滤器尾部加入 3 条 BPF 指令：检查 `seccomp_data.instruction_pointer` 高 32 位，`< (MM_ARENA_END >> 32)` 则返回 `SECCOMP_RET_TRAP`（`SIGSYS`），否则 `SECCOMP_RET_ALLOW`。
-   - `on_sigsys` 调用 `x86_shadow_catch_syscall()`，通过 `stop_at()` 重定向到 `x86_64_shadow_interrupt_trampoline` 在正常 `dispatch_sp` 上执行 `x86_shadow_host_syscall()`（避免信号栈重入，完整支持 `fork`/`clone`/`execve`/`rt_sigreturn`/阻塞系统调用）。
+   - 开启 `--debug shadow-hybrid` 时，在 `host/linux/syscall_filter.c` 中先用 3 条 BPF 指令拦截客体域：`seccomp_data.instruction_pointer` 高 32 位 `< (MM_ARENA_END >> 32)` 则返回 `SECCOMP_RET_TRAP`（`SIGSYS`），由 `on_sigsys` 经 `x86_shadow_catch_syscall()` 切到 `dispatch_sp` 执行 `x86_shadow_host_syscall()`（完整支持 `fork`/`clone`/`execve`/`rt_sigreturn`/阻塞调用）。
+   - 对所有宿主域系统调用（`RIP >= MM_ARENA_END`，以及默认模式与 AArch64），`syscall_filter.c` 进一步按 `nr` 封杀 broker 与 worker 永不使用的宿主高危调用（`SECCOMP_RET_KILL_PROCESS`）：`execve`/`execveat`、`ptrace`/`process_vm_readv`/`process_vm_writev`/`kcmp`、`bpf`/`io_uring_*`/`userfaultfd`/`perf_event_open`、`unshare`/`setns`/`mount`/`umount2`/`pivot_root`/`chroot`、`kexec_*`/`*_module`/`keyctl`/`add_key`/`request_key`/`reboot`/`swapon`/`swapoff`/`acct`/`quotactl`/`sethostname`/`setdomainname`/`settimeofday`/`clock_settime`/`adjtimex`/`modify_ldt`/`ioperm`/`iopl`。全程仅依赖 Linux 3.5+ 非特权 `seccomp-bpf` + `PR_SET_NO_NEW_PRIVS`，容器与老内核（如 5.4）均 100% 可用。
 
 2. **`fs_base` 信号汇编壳与双路径原生入口跳板**
    - 硬件 `FS` 在 Shadow 引擎、C 代码与信号处理函数里始终保持 `host_fs`（musl TLS），仅在进入原生域（`RIP < MM_ARENA_END`）及原子过渡窗 `[linux_hybrid_fs_window_start, linux_hybrid_fs_window_end)` 内切换为客体 `state->fs_base`（同步置位 `state->in_native_fs = 1`）。
