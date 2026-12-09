@@ -154,11 +154,11 @@ int win32_postcopy_serve_file_tcp(const char *bind_addr, const char *path,
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(lfd, &rfds);
-        struct timeval tv = {.tv_sec = 0, .tv_usec = (s >= (LONG)expected && a == 0) ? 50000 : 200000};
+        struct timeval tv = {.tv_sec = 0, .tv_usec = (s > 0 && a == 0) ? 50000 : 200000};
         int r = select(0, &rfds, NULL, NULL, &tv);
         if (r < 0) break;
         if (r == 0) {
-            if (s >= (LONG)expected && a == 0) idle_ms += 50;
+            if (s > 0 && a == 0) idle_ms += 50;
             continue;
         }
         SOCKET cfd = accept(lfd, NULL, NULL);

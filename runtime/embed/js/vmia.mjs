@@ -523,8 +523,14 @@ export class Vmia {
             break;
           }
         }
-        if (nested >= 0) await this.#primeAsyncSections(pos + nested, pos + length);
-        else await this.#ensureAsyncRange(pos, length);
+        if (nested >= 0) {
+          // Prime the member's eager head buffer (kernel_snapshot_restore_source reads up to
+          // head_cap = 256 KiB at offset 0 of each member) before walking its sections.
+          await this.#ensureAsyncRange(pos + nested, Math.min(length - nested, this.#asyncSnapshot.headBytes));
+          await this.#primeAsyncSections(pos + nested, pos + length);
+        } else {
+          await this.#ensureAsyncRange(pos, length);
+        }
       } else {
         await this.#ensureAsyncRange(pos, length);
       }
