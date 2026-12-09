@@ -215,7 +215,7 @@ runtime/embed/esp32/*               Q
 runtime/worker/esp32_*              Q
 tests/external/*                    U
 tests/vdebug/*                      L
-tools/vtrace_darwin/*               -
+runtime/tools/vtrace_darwin/*       -
 '
 
 # The default level: the letters that the changes since the merge base with CHECK_BASE (default:

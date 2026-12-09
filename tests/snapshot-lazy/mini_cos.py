@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import http.server
 import json
+import socketserver
 import sys
 import threading
 import urllib.parse
@@ -204,7 +205,12 @@ def main():
         with open(path, "rb") as f:
             store.put(key, f.read())
 
-    server = http.server.ThreadingHTTPServer((args.host, args.port), make_handler(store))
+    server_cls = getattr(http.server, "ThreadingHTTPServer", None)
+    if server_cls is None:
+        class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+        server_cls = _ThreadingHTTPServer
+    server = server_cls((args.host, args.port), make_handler(store))
     port = server.server_address[1]
     print(f"READY http://{args.host}:{port}", flush=True)
     try:
