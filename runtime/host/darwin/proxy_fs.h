@@ -12,6 +12,7 @@
 #include "rootfs.h"
 #include "core/fd/files.h"
 #include "../../core/fs/hostfs.h"
+#include "../../core/fs/imagefs.h"
 #include "../../core/fs/indexfs.h"
 #include "../../core/fs/mount_plan.h"
 
@@ -24,6 +25,10 @@ typedef struct {
     char prefix[ROOTFS_PREFIX_MAX];
     KernelHostfs host;   // what the guest sees of it (core/fs/hostfs.h)
     KernelIndexFs index; // what the guest sees of an immutable mount (core/fs/indexfs.h)
+    KernelImageFs image; // what the guest sees of a ROOTFS_PACK mount (core/fs/imagefs.h)
+    int pack_fd;
+    void *pack_bytes;
+    size_t pack_size;
 } ProxyFs;
 
 extern const KernelFsOps proxy_fs_ops;

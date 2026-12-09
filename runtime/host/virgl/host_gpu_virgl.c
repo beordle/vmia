@@ -86,8 +86,8 @@ static int capset(void *ctx, uint32_t id, uint32_t version, void *out, uint32_t 
     return 0;
 }
 
-static int context_create(void *ctx, uint32_t context, const char *name) {
-    (void)ctx;
+static int context_create(void *ctx, uint32_t context, uint32_t capset, const char *name) {
+    (void)ctx, (void)capset;
     return linux_error(virgl_renderer_context_create(context, (uint32_t)strlen(name), name));
 }
 

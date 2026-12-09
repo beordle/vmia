@@ -1,4 +1,5 @@
 #include "instance_jobs.h"
+#include "host_abilities.h"
 #include "../posix/ipc.h"
 #include "../posix/dialer_host.h"
 #include "core/net/egress.h"
@@ -9,7 +10,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <libproc.h>
 #include <limits.h>
 #include <mach/mach_time.h>
 #include <os/os_sync_wait_on_address.h>
@@ -74,20 +74,7 @@ int instance_job_call(int broker, JobRequest request, int argument, JobReply *re
 }
 
 static int child_cpu_times(pid_t child, int include_children, DarwinChildCpuTimes *times) {
-    struct rusage_info_v1 sample;
-    if (proc_pid_rusage(child, RUSAGE_INFO_V1, (rusage_info_t *)&sample)) return errno;
-    mach_timebase_info_data_t scale;
-    if (mach_timebase_info(&scale) != KERN_SUCCESS || !scale.denom) return EIO;
-    // libproc reports CPU time in Mach absolute-time units, including for zombies.
-    __uint128_t user = sample.ri_user_time;
-    __uint128_t system = sample.ri_system_time;
-    if (include_children) {
-        user += sample.ri_child_user_time;
-        system += sample.ri_child_system_time;
-    }
-    *times = (DarwinChildCpuTimes){.user_ns = (uint64_t)(user * scale.numer / scale.denom),
-                                    .system_ns = (uint64_t)(system * scale.numer / scale.denom)};
-    return 0;
+    return darwin_host_child_cpu_times(child, include_children, &times->user_ns, &times->system_ns);
 }
 
 int darwin_child_cpu_times(int broker, pid_t child, DarwinChildCpuTimes *times) {
@@ -418,7 +405,7 @@ void instance_jobs_reap(InstanceJobs *instance) {
 
 static int register_process(InstanceJobs *instance, pid_t host, int32_t guest, int32_t creator,
                              unsigned options, uint64_t identity, struct timeval started) {
-    if (host <= 1 || guest <= 1) return EEXIST;
+    if (host <= 1 || guest < 1) return EEXIST;
     if (identity && instance->exit_watch_count == KERNEL_PID_SLOTS) return EAGAIN;
     int32_t added = kernel_ptable_add_child(&instance->table, guest, creator, LINUX_SIGCHLD, host, options);
     if (added < 0) return darwin_error(added);

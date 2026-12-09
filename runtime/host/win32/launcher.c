@@ -831,11 +831,12 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
     free(caller);
     if (error) return fail("exec: %s", error == -LINUX_E2BIG ? "the arguments and environment are too long"
                                                              : "the request cannot be made");
-    // Without -i the process reads nothing: an empty standard input.
-    HANDLE input = spec->interactive ? GetStdHandle(STD_INPUT_HANDLE)
-                                     : CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                                                   OPEN_EXISTING, 0, NULL);
-    if (!spec->interactive && input == INVALID_HANDLE_VALUE) {
+    // Without -i/-t the process reads nothing: an empty standard input.
+    bool take_stdin = spec->interactive || spec->tty;
+    HANDLE input = take_stdin ? GetStdHandle(STD_INPUT_HANDLE)
+                              : CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                            OPEN_EXISTING, 0, NULL);
+    if (!take_stdin && input == INVALID_HANDLE_VALUE) {
         free(request);
         return fail("exec: cannot open NUL (0x%lx)", GetLastError());
     }
@@ -843,7 +844,7 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
     char message[CONTROL_MESSAGE_BYTES + 64];
     int32_t status = 0;
     int result = windows_control_exec_request(state_dir, name, request, size, streams, &status, message, sizeof(message));
-    if (!spec->interactive) CloseHandle(input);
+    if (!take_stdin) CloseHandle(input);
     free(request);
     if (result == CONTROL_OK) return kernel_control_shell_status(status);
     return fail("%s", message);

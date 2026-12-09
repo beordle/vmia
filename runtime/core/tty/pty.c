@@ -30,6 +30,7 @@ typedef struct {
     KernelObjectId id;
     uint32_t index; // the terminal's
     int master;
+    int host_pinned; // process-independent hold (kernel_pty_console): released in pty_close
     KernelWakeWatch watch;
     GuestFileDescription *wrapper;
 } PtyFile;
@@ -431,6 +432,7 @@ static void pty_close(void *object) {
     PtyFile *file = object;
     struct Instance *instance = file->instance;
     kernel_wake_unwatch(instance->wake, &file->watch);
+    if (file->host_pinned) kernel_object_inflight_drop(instance->objects, file->id);
     guest_description_put(file->wrapper ? instance->description_files : NULL, instance->objects, file->id,
                           file->wrapper);
     kernel_pty_reap(instance);
@@ -627,6 +629,14 @@ int kernel_pty_console(struct KernelTask *task, GuestFdTable *table, unsigned co
     if (!own) return -LINUX_ENOMEM;
     const GuestFdResource *opened = guest_file_resource(own);
     PtyFile *file = opened->metadata;
+    // The console master belongs to the host embedder, not to the guest process: hold a
+    // process-independent reference so guest exit (kernel_objects_process_gone) does not reap
+    // and flush unread output before the host drains and releases `master`.
+    if (kernel_object_inflight_take(instance->objects, file->id)) {
+        guest_file_release(own);
+        return -LINUX_ENOMEM;
+    }
+    file->host_pinned = 1;
     lock(instance);
     pty_of(file)->locked = 0;
     unlock(instance);

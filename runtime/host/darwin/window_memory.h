@@ -10,11 +10,11 @@
 // - the host's own memory (darwin_space_init): guest addresses are the host's, and the guest's
 //   memory is outside core/mm (darwin_guest.c's own calls). No snapshot, no --debug window. Where a
 //   fixed-address program runs without a window: its addresses are low, where macOS keeps its own;
-// - the checkpoint reservation (darwin_space_init_reserved): 8 GiB at 0x8000000000, where guest
-//   addresses are the host's (an identity window, which translated code needs no conversion for).
-//   Where a position-independent program of a process that can be snapshotted runs without
-//   --debug window. It is at one address on every Mac, so that a snapshot's addresses are the same
-//   everywhere: a host process has at most one.
+// - the checkpoint arena (darwin_space_init_reserved): [MM_ARENA, MM_ARENA_END) (16 TiB to 80 TiB),
+//   where guest addresses are the host's (an identity window, which translated code needs no
+//   conversion for) and matches core/mm's cross-host layout so snapshots migrate across Linux and
+//   macOS. Where a position-independent program of a process that can be snapshotted runs without
+//   --debug window. A host process has at most one.
 //   Which of these two a process is in follows the process (DarwinGuestSpace.snapshots) and its
 //   program (darwin_space_fit), at its start and at each execve;
 // - a linear guest window (darwin_space_init_linear) and a chunked one (darwin_space_init_chunked,
@@ -27,10 +27,9 @@
 // darwin_space_mm, piece by piece where the window lays the guest's memory out on the host
 // (guest_window_each_piece; an identity window is one piece), and a snapshot is taken and restored
 // through that MmSpace: it records guest addresses, so it restores in any configuration whose guest
-// address space holds its mappings (the checkpoint reservation's [0x8000000000, +8 GiB), a linear
+// address space holds its mappings (the checkpoint arena's [MM_ARENA, MM_ARENA_END), a linear
 // window's [64 KiB, size), a chunked window's whole 47 bits), and core refuses one that does not
 // fit, saying where. The changes of a space are made one at a time: under the host process's lock.
-// Compiled only: nothing here has run on a Mac yet.
 
 #include "guest_advice.h"
 #include "core/mm/guest_window.h"

@@ -29,7 +29,7 @@
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
+#include "darwin_vm.h"
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -337,7 +337,7 @@ static void fill_segment(DarwinGuestSpace *space, uint64_t guest, const ElfImage
 // its pages and *bias with its load bias.
 static const char *load_interpreter_segments(DarwinGuestSpace *space, const ElfImage *image,
                                              const KernelImageFile *file, size_t page, GuestRegion *regions,
-                                             uint64_t *bias, int fixed) {
+                                             uint64_t *bias, int fixed, uint64_t hint) {
     GuestMemory *memory = &space->memory;
     uint64_t mask = page - 1;
     uint64_t bottom = UINT64_MAX, top = 0;
@@ -354,7 +354,8 @@ static const char *load_interpreter_segments(DarwinGuestSpace *space, const ElfI
     }
     if (top <= bottom) return "invalid interpreter segment range";
     // `storage` is the guest's address, `host` where the host has it.
-    unsigned char *storage = darwin_space_map(space, fixed ? (void *)(uintptr_t)bottom : NULL, top - bottom, PROT_NONE,
+    void *want = fixed ? (void *)(uintptr_t)bottom : (hint ? (void *)(uintptr_t)hint : NULL);
+    unsigned char *storage = darwin_space_map(space, want, top - bottom, PROT_NONE,
                                               MAP_PRIVATE | MAP_ANON | (fixed ? MAP_FIXED : 0), -1, 0);
     if (storage == MAP_FAILED) return "cannot reserve interpreter backing";
     if ((uintptr_t)storage < bottom || (fixed && (uintptr_t)storage != bottom)) {
@@ -494,8 +495,9 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
         img_end = memory->fixed_end;
     } else {
         uint64_t prog_bias = 0;
+        uint64_t prog_hint = !program->fixed && darwin_space_identity(space) ? MM_ARENA_PROGRAMS : 0;
         const char *err = load_interpreter_segments(space, program, program_file, page, regions, &prog_bias,
-                                                    program->fixed);
+                                                    program->fixed, prog_hint);
         if (err) { free(regions); return err; }
         prog_view.entry.value += prog_bias;
         prog_view.phdr.value += prog_bias;
@@ -515,7 +517,7 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
     uint64_t loader_bias = 0;
     if (interpreter_file) {
         const char *err = load_interpreter_segments(space, interpreter, interpreter_file, page,
-                                                    regions + program->region_count, &loader_bias, 0);
+                                                    regions + program->region_count, &loader_bias, 0, 0);
         if (err) return err;
     }
 
@@ -1680,6 +1682,29 @@ int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entr
     darwin_guest_thread_attach(&main_thread->thread, pthread_self());
     if (start_snapshot_gate(snapshots)) return 125;
     run_main(main_thread, entry.value);
+}
+
+int fixed_native_run_from_context(DarwinGuestSpace *space, const GuestContext *regs, uint64_t tls,
+                                  uint64_t clear_tid, int diagnostic_fd, int trace) {
+    if (start_engine(space, diagnostic_fd, trace)) return 125;
+    DarwinThread *main_thread = NULL;
+    if (allocate_thread_state(&engine.root, &main_thread)) {
+        dprintf(diagnostic_fd, "vmia: cannot allocate fixed_native thread state after hv fork\n");
+        return 125;
+    }
+    if (regs->v) memcpy(main_thread->arch.saved_v, regs->v, GUEST_AARCH64_VECTOR_BYTES);
+    uint64_t start_pc = aarch64_shadow_load_context(&main_thread->arch, regs);
+    main_thread->arch.tls = tls;
+    main_thread->clear_tid = clear_tid;
+    main_thread->thread.tid = darwin_guest_process()->pid;
+    DarwinGuestThread *previous = darwin_guest_thread_current();
+    if (previous) {
+        main_thread->thread.task = previous->task;
+        kernel_seccomp_retain(atomic_load(&main_thread->thread.task.seccomp));
+        darwin_guest_thread_detach(previous);
+    }
+    darwin_guest_thread_attach(&main_thread->thread, pthread_self());
+    run_main(main_thread, start_pc);
 }
 
 static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {

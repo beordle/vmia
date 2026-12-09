@@ -71,15 +71,20 @@ async function webgpuScreen(canvas) {
     primitive: {topology: 'triangle-strip'},
   });
   const sampler = device.createSampler({magFilter: 'nearest', minFilter: 'nearest'});
-  const textures = new Map(); // id -> {texture, uniform, group, width, height}
+  const textures = new Map(); // id -> {texture, uniform, group, width, height, owned}
+  const adapterInfo = adapter.info
+    ? [adapter.info.vendor, adapter.info.architecture, adapter.info.description].filter(Boolean).join(' ')
+    : 'WebGPU';
 
   return {
     kind: 'webgpu',
     adapter, // held: Chromium loses the device once nothing holds its adapter
+    device,
+    adapterInfo,
     upload(id, pixels, width, height, stride, alpha) {
       let entry = textures.get(id);
-      if (!entry || entry.width !== width || entry.height !== height) {
-        entry?.texture.destroy();
+      if (!entry || !entry.owned || entry.width !== width || entry.height !== height) {
+        if (entry?.owned) entry.texture.destroy();
         const texture = device.createTexture({
           size: [width, height], format: 'bgra8unorm',
           usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
@@ -88,16 +93,31 @@ async function webgpuScreen(canvas) {
         const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [
           {binding: 0, resource: {buffer: uniform}}, {binding: 1, resource: texture.createView()}, {binding: 2, resource: sampler},
         ]});
-        entry = {texture, uniform, group, width, height};
+        entry = {texture, uniform, group, width, height, owned: true};
         textures.set(id, entry);
       }
       entry.alpha = alpha;
       device.queue.writeTexture({texture: entry.texture}, pixels, {bytesPerRow: stride, rowsPerImage: height}, [width, height]);
     },
+    presentGpuTexture(id, texture, width, height, alpha) {
+      let entry = textures.get(id);
+      if (!entry || entry.texture !== texture) {
+        if (entry?.owned) entry.texture.destroy();
+        const uniform = entry?.uniform ?? device.createBuffer({size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+        const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [
+          {binding: 0, resource: {buffer: uniform}}, {binding: 1, resource: texture.createView()}, {binding: 2, resource: sampler},
+        ]});
+        entry = {texture, uniform, group, width, height, owned: false};
+        textures.set(id, entry);
+      }
+      entry.width = width;
+      entry.height = height;
+      entry.alpha = alpha;
+    },
     remove(id) {
       const entry = textures.get(id);
       if (!entry) return;
-      entry.texture.destroy();
+      if (entry.owned) entry.texture.destroy();
       entry.uniform.destroy();
       textures.delete(id);
     },

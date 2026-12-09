@@ -5,6 +5,7 @@
 #include "wayland_kernel.h"
 
 #include "core/fd/fd_table.h"
+#include "core/gpu/virtgpu.h"
 #include "core/fs/tmpfs.h"
 #include "core/event/shared_pipe.h"
 #include "core/host_memory.h"
@@ -115,6 +116,15 @@ static void io_fetch(void *ctx, int64_t file, size_t offset, size_t length) {
     if (view) host_memory_fetch(view->handle, view->offset + offset, length);
 }
 
+static uint32_t io_dmabuf_resource(void *ctx, int64_t file) {
+    WaylandKernel *self = ctx;
+    GuestFileDescription *description = guest_fd_acquire(&self->files, (int)file);
+    if (!description) return 0;
+    uint32_t res = kernel_gpu_dmabuf_resource(guest_file_resource(description));
+    guest_file_release(description);
+    return res;
+}
+
 static int64_t io_memory_file(void *ctx, const void *bytes, size_t size) {
     WaylandKernel *self = ctx;
     GuestFdResource resource;
@@ -180,7 +190,8 @@ WaylandKernel *wayland_kernel_create(struct Instance *instance, struct KernelFil
     self->listener = (int)listener;
     WaylandIo io = {
         .ctx = self, .receive = io_receive, .send = io_send, .close = io_close, .map = io_map, .unmap = io_unmap,
-        .fetch = io_fetch, .memory_file = io_memory_file, .pipe = io_pipe, .read = io_read, .write = io_write,
+        .fetch = io_fetch, .dmabuf_resource = io_dmabuf_resource, .memory_file = io_memory_file,
+        .pipe = io_pipe, .read = io_read, .write = io_write,
     };
     self->comp = wayland_compositor_new(hal, &io, options);
     if (!self->comp) {

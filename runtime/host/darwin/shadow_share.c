@@ -3,7 +3,7 @@
 #include "shadow_share.h"
 
 #include <libkern/OSCacheControl.h>
-#include <mach/mach_vm.h>
+#include "darwin_vm.h"
 #include <string.h>
 #include <sys/mman.h>
 

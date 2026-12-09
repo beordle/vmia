@@ -126,7 +126,7 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
 // darwin_guest_init; `settings` must stay valid.
 typedef struct {
     int streams[3];
-    const char *egress, *dns;
+    const char *egress, *dns, *remap;
     const char *const *publish;
     size_t publish_count;
 } DarwinGuestSettings;
@@ -154,6 +154,7 @@ int darwin_guest_chdir(const char *path);
 // The engine that runs guest code from now on (at start, or execve into another); `engine` must
 // stay valid.
 void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine);
+void darwin_guest_set_engine(const DarwinGuestEngine *engine);
 
 // `thread` (its task and tid set) is one of its process's, run by host thread `host`, from now
 // until it is detached. Attach with the creator's clone holding the process's ALL locks, detach with

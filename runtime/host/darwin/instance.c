@@ -270,7 +270,7 @@ static int snapshot_pid(int fd, pid_t *pid) {
         while (snapshot_next(&reader, &type, &flags, &section) > 0) {
             if (type != SNAPSHOT_PROCESS) continue;
             uint32_t recorded = snapshot_get_u32(&section);
-            if (!section.error && recorded > 1 && recorded <= INT32_MAX) { *pid = (pid_t)recorded; error = 0; }
+            if (!section.error && recorded >= 1 && recorded <= INT32_MAX) { *pid = (pid_t)recorded; error = 0; }
             break;
         }
     }
