@@ -20,7 +20,6 @@
 ## 2. 要补的代码
 
 - **macOS 把 TCP 传输停在 broker 上的那套机制**（要 Mac）。涉及 `tcp_park_transport`、`tcp_attach_transport`、`tcp_borrow_transport`、`KernelSocketState.tcp_native_hold`，以及 `Instance.hold_guarded_handle` 和 `KERNEL_BROKER_HOLD_GUARDED`。需先在 Mac 上确认已绑定、未监听的 TCP socket 在 fork 后的行为，再决定删除或保留。
-- **AArch64 引擎测试里的调试器全停测试**（本机）。`tests/arch/aarch64/engine_debugger.h` 仍将全停打成桩，`kernel_debug_stop_others` 在 AArch64 引擎上尚未有专项单测。
 - **Rosetta `program_x86_64.c` 直接映射 ELF 文件页**（要 Mac）。目前仍把 ELF 整份复制到内存（90-known-defects.md）；改走 `kernel_image_load` 时需处理 `.bss` 尾部清零与 `VM_PROT_COPY` 私有写时复制的交互。
 - **WebAssembly 内存的三项缺口**（本机；34-wasm.md 4.0 节）：
   - 块池满时把冷块换出到 OPFS 或 IndexedDB，`slot` 置 0，访问时读回；
@@ -36,8 +35,6 @@
 ## 4. 还没有的功能
 
 - `ptrace` 第 4 步：单步、调试寄存器、`NT_X86_XSTATE`（32-ptrace.md 第 5 节）。
-- `CLOCK_PROCESS_CPUTIME_ID` 和 `CLOCK_TAI` 上的 `clock_nanosleep`（90-known-defects.md）。
-- 实例内的组播回送（38-loopback.md 第 5 节）。
 
 ## 5. 要部署的
 

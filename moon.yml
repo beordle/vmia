@@ -478,6 +478,7 @@ tasks:
       python3 tests/matrix/test_gdb_rsp.py 19431 "$VMIA_ARM" run --debug gdb=19431 --root "$ROOT_ARM" /bin/busybox cat /etc/alpine-release
       python3 tests/matrix/test_gdb_rsp.py 19432 "$VMIA_ARM" run --debug engine=hv --debug gdb=19432 --root "$ROOT_ARM" /bin/busybox cat /etc/alpine-release
       python3 tests/matrix/test_gdb_rsp.py 19433 "$VMIA_X64" run --debug gdb=19433 --root "$ROOT_X64" /bin/busybox cat /etc/alpine-release
+      python3 tests/matrix/test_gdb_rsp.py 19434 "$VMIA_ARM" run --debug gdb=19434 --root "$ROOT_ARM" /usr/bin/threads_test
       echo DARWIN_GDB_ALL_OK
     deps: ['build-darwin-arm64', 'build-darwin-rosetta', 'prepare-rootfs-aarch64', 'prepare-rootfs-x86_64']
     options:
