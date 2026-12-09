@@ -271,10 +271,10 @@ static const KernelBrokerHost broker_host = {
 
 void instance_jobs_pointer(InstanceJobs *jobs, uint32_t x, uint32_t y, uint32_t buttons) {
     if (x > DARWIN_HID_POINTER_AXIS_MAX || y > DARWIN_HID_POINTER_AXIS_MAX ||
-        (buttons & ~DARWIN_HID_POINTER_BUTTONS)) return;
+        ((buttons & 0xffu) & ~DARWIN_HID_POINTER_BUTTONS)) return;
     KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
     if (!shared) return;
-    atomic_store(&shared->darwin_pointer, x | ((uint64_t)y << 16) | ((uint64_t)buttons << 32));
+    atomic_store(&shared->darwin_pointer, x | ((uint64_t)y << 16) | ((uint64_t)(buttons & 0xffffffu) << 32));
     host_memory_unmap(shared, sizeof(*shared));
 }
 
@@ -282,6 +282,57 @@ void instance_jobs_keyboard(InstanceJobs *jobs, uint64_t report) {
     KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
     if (!shared) return;
     atomic_store(&shared->darwin_keyboard, report);
+    host_memory_unmap(shared, sizeof(*shared));
+}
+
+void instance_jobs_clipboard_set(InstanceJobs *jobs, const char *utf8, uint32_t length) {
+    if (length > KERNEL_DARWIN_CLIPBOARD_MAX) length = KERNEL_DARWIN_CLIPBOARD_MAX;
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    if (!shared) return;
+    KernelProcessTable table;
+    attach_shared_table(jobs, shared, &table);
+    KernelDarwinClipboard *cb = &shared->darwin_clipboard;
+    kernel_ptable_lock_word(&table, &cb->lock);
+    if (length && utf8) memcpy(cb->text, utf8, length);
+    cb->length = length;
+    cb->origin = 1; // host
+    atomic_store(&cb->serial, atomic_load(&cb->serial) + 1);
+    kernel_ptable_unlock_word(&cb->lock);
+    host_memory_unmap(shared, sizeof(*shared));
+}
+
+int instance_jobs_clipboard_get(InstanceJobs *jobs, uint64_t previous, DarwinInstanceClipboardReply *reply,
+                                char *buf, size_t cap) {
+    *reply = (DarwinInstanceClipboardReply){0};
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    if (!shared) { reply->error = ENOMEM; return ENOMEM; }
+    KernelProcessTable table;
+    attach_shared_table(jobs, shared, &table);
+    KernelDarwinClipboard *cb = &shared->darwin_clipboard;
+    kernel_ptable_lock_word(&table, &cb->lock);
+    uint64_t serial = atomic_load(&cb->serial);
+    if (!serial || serial == previous) {
+        reply->error = EAGAIN;
+    } else {
+        uint32_t len = cb->length;
+        if (len > KERNEL_DARWIN_CLIPBOARD_MAX) len = KERNEL_DARWIN_CLIPBOARD_MAX;
+        if (len > cap) len = (uint32_t)cap;
+        if (len && buf) memcpy(buf, cb->text, len);
+        reply->serial = serial;
+        reply->length = len;
+        reply->origin = cb->origin;
+    }
+    kernel_ptable_unlock_word(&cb->lock);
+    host_memory_unmap(shared, sizeof(*shared));
+    return reply->error;
+}
+
+void instance_jobs_display_resize(InstanceJobs *jobs, uint32_t width, uint32_t height, uint32_t scale) {
+    if (width < 320 || width > 7680 || height < 240 || height > 4320) return;
+    if (scale < 1 || scale > 4) scale = 1;
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    if (!shared) return;
+    atomic_store(&shared->darwin_display_mode, (uint64_t)width | ((uint64_t)height << 16) | ((uint64_t)scale << 32));
     host_memory_unmap(shared, sizeof(*shared));
 }
 

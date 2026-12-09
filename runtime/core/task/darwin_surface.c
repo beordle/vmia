@@ -194,12 +194,21 @@ uint32_t kernel_darwin_surface_create(KernelTask *task, const DarwinHost *darwin
     return status;
 }
 
-static DarwinSurfaceLayout scanout_layout(uint64_t page) {
-    const uint32_t row = DARWIN_FRAMEBUFFER_WIDTH * 4;
+static DarwinSurfaceLayout scanout_layout_for(const Instance *instance, uint64_t page) {
+    uint32_t width = DARWIN_FRAMEBUFFER_WIDTH, height = DARWIN_FRAMEBUFFER_HEIGHT;
+    if (instance && instance->darwin_display_mode) {
+        uint64_t mode = atomic_load(instance->darwin_display_mode);
+        uint32_t mw = (uint32_t)(mode & 0xffffu), mh = (uint32_t)((mode >> 16) & 0xffffu);
+        if (mw >= 320 && mw <= DARWIN_SURFACE_MAX_DIMENSION && mh >= 240 && mh <= DARWIN_SURFACE_MAX_DIMENSION) {
+            width = mw;
+            height = mh;
+        }
+    }
+    const uint32_t row = width * 4;
     return (DarwinSurfaceLayout){
-        .width = DARWIN_FRAMEBUFFER_WIDTH, .height = DARWIN_FRAMEBUFFER_HEIGHT, .bytes_per_element = 4,
+        .width = width, .height = height, .bytes_per_element = 4,
         .bytes_per_row = row, .pixel_format = UINT32_C(0x42475241), // BGRA
-        .size = (row * DARWIN_FRAMEBUFFER_HEIGHT + page - 1) & ~(page - 1),
+        .size = ((uint64_t)row * height + page - 1) & ~(page - 1),
         .pixel_size_casting_allowed = 1,
     };
 }
@@ -208,7 +217,7 @@ static uint32_t copy_frame_backing(KernelTask *task, KernelObjectId source, cons
                                    KernelObjectId *copy) {
     Instance *instance = task->process->instance;
     uint64_t page = task->process->memory->page_size;
-    DarwinSurfaceLayout layout = scanout_layout(page);
+    DarwinSurfaceLayout layout = scanout_layout_for(instance, page);
     KernelObjectKey key;
     int64_t source_handle;
     if (kernel_object_key(instance->objects, source, &key) || key.kind != KERNEL_OBJECT_DARWIN_SURFACE ||
@@ -241,7 +250,7 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
         if (surface_id(surface) == id && surface->users) break;
     if (!surface) return DARWIN_IO_RETURN_NOT_FOUND;
     const DarwinSurfaceLayout *layout = &surface->layout;
-    const DarwinSurfaceLayout display = scanout_layout(task->process->memory->page_size);
+    const DarwinSurfaceLayout display = scanout_layout_for(instance, task->process->memory->page_size);
     if (layout->width != display.width || layout->height != display.height ||
         layout->bytes_per_element != display.bytes_per_element || layout->pixel_format != display.pixel_format ||
         layout->bytes_per_row < display.bytes_per_row || layout->size < (uint64_t)layout->bytes_per_row * layout->height)
@@ -309,7 +318,7 @@ uint32_t kernel_darwin_scanout_copy(KernelTask *task, KernelObjectId *copy) {
     kernel_ptable_unlock_word(&scanout->lock);
     if (status) return status;
 
-    DarwinSurfaceLayout layout = scanout_layout(task->process->memory->page_size);
+    DarwinSurfaceLayout layout = scanout_layout_for(instance, task->process->memory->page_size);
     status = copy_frame_backing(task, source, &layout, copy);
     kernel_object_receipt_drop(instance->objects, source);
     kernel_instance_reap_darwin_backings(instance);

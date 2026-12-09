@@ -110,6 +110,8 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .camera = &shared->camera, .uevents = &shared->uevents,
                      .darwin_scanout = &shared->darwin_scanout, .darwin_pointer = &shared->darwin_pointer,
                      .darwin_keyboard = &shared->darwin_keyboard,
+                     .darwin_display_mode = &shared->darwin_display_mode,
+                     .darwin_clipboard = &shared->darwin_clipboard,
                      .darwin_host_ports = &shared->darwin_host_ports,
                      .netlink = &shared->netlink},
         .shared = shared,

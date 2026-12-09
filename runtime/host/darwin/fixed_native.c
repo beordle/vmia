@@ -133,6 +133,7 @@ static struct {
     int diagnostic_fd, trace, seccomp_trace, active, watch_enabled;
     int darwin_image;
     dispatch_source_t memory_pressure_source;
+    int forked_child;
     // Guest processes in this host process (fixed_native_set_inprocess), or NULL.
     KernelInprocess *inprocess;
     // The engine spaces of guest processes that ended, closed, for the next ones (aarch64_shadow_close,
@@ -955,6 +956,7 @@ static void relay_memory_pressure(void *context) {
 }
 
 int fixed_native_subscribe_memory_pressure(void) {
+    if (engine.forked_child) return 0; // Host libdispatch is unsafe after fork() without exec().
     dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
         DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
         dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
@@ -1106,6 +1108,7 @@ void fixed_native_fork_child(int host_writes) {
     // process that runs several guest processes forks none).
     // The inherited dispatch source belongs to the parent's libdispatch queues.
     engine.memory_pressure_source = NULL;
+    engine.forked_child = 1;
     pthread_mutex_init(engine.lock, NULL);
     pthread_cond_init(&engine.translated, NULL);
     pthread_mutex_lock(engine.lock);

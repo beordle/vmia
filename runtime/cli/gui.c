@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -153,6 +154,7 @@ typedef struct {
     _Atomic int closed;
     _Atomic uint64_t extent; // width in the low word and height in the high word
     uint32_t pointer_x, pointer_y, pointer_buttons; // Cocoa thread only
+    uint8_t scroll_v, scroll_h;                     // Cocoa thread only (wrapping 8-bit wheel counters)
     uint8_t key_mods, keys[6];                      // Cocoa thread only (USB HID boot keyboard report)
     int pointer_error;
 } InstanceDisplay;
@@ -168,7 +170,8 @@ static int instance_display_disconnected(int error) {
 }
 
 static void instance_display_pointer_send(InstanceDisplay *viewer, int button_changed) {
-    int error = darwin_instance_pointer(viewer->control, viewer->pointer_x, viewer->pointer_y, viewer->pointer_buttons);
+    uint32_t packed = (viewer->pointer_buttons & 7u) | ((uint32_t)viewer->scroll_v << 8) | ((uint32_t)viewer->scroll_h << 16);
+    int error = darwin_instance_pointer(viewer->control, viewer->pointer_x, viewer->pointer_y, packed);
     if (error && (!button_changed && (error == EAGAIN || error == ENOBUFS))) return;
     if (instance_display_disconnected(error)) {
         atomic_store(&viewer->closed, 1);
@@ -210,6 +213,21 @@ static void instance_display_button(void *context, uint32_t window, uint32_t but
     if (buttons == viewer->pointer_buttons) return;
     viewer->pointer_buttons = buttons;
     instance_display_pointer_send(viewer, 1);
+}
+
+static void instance_display_axis(void *context, uint32_t window, uint32_t axis, double value, uint32_t time_ms) {
+    (void)window;
+    (void)time_ms;
+    InstanceDisplay *viewer = context;
+    int32_t delta = (int32_t)(value / 8.0);
+    if (!delta && value != 0.0) delta = value > 0.0 ? 1 : -1;
+    if (delta > 64) delta = 64;
+    if (delta < -64) delta = -64;
+    if (!delta) return;
+    if (axis == DISPLAY_AXIS_VERTICAL) viewer->scroll_v = (uint8_t)(viewer->scroll_v + (uint8_t)delta);
+    else if (axis == DISPLAY_AXIS_HORIZONTAL) viewer->scroll_h = (uint8_t)(viewer->scroll_h + (uint8_t)delta);
+    else return;
+    instance_display_pointer_send(viewer, 0);
 }
 
 // Standard Linux evdev keycode -> USB HID Usage ID (Page 0x07), cross-platform across all hosts.
@@ -293,10 +311,37 @@ static void instance_display_key(void *context, uint32_t window, uint32_t linux_
     }
 }
 
+static void instance_display_sync_clipboard(InstanceDisplay *viewer) {
+    if (!viewer->hal.clipboard_get_text) return;
+    size_t len = 0;
+    char *text = viewer->hal.clipboard_get_text(viewer->hal.ctx, &len);
+    if (!text) return;
+    darwin_instance_clipboard_set(viewer->control, text, len);
+    free(text);
+}
+
+static void instance_display_clipboard_changed(void *context) {
+    instance_display_sync_clipboard(context);
+}
+
+static void instance_display_configure(void *context, uint32_t window, int32_t width, int32_t height,
+                                       int maximized, int resizing) {
+    (void)window; (void)maximized; (void)resizing;
+    InstanceDisplay *viewer = context;
+    if (width < 320 || height < 240) return;
+    int32_t scale = viewer->hal.get_scale ? viewer->hal.get_scale(viewer->hal.ctx) : 1;
+    if (scale < 1) scale = 1;
+    atomic_store(&viewer->extent, (uint32_t)width | ((uint64_t)(uint32_t)height << 32));
+    darwin_instance_display_resize(viewer->control, (uint32_t)width, (uint32_t)height, (uint32_t)scale);
+}
+
 static void instance_display_focus(void *context, uint32_t window, int focused) {
     (void)window;
     InstanceDisplay *viewer = context;
-    if (focused) return;
+    if (focused) {
+        instance_display_sync_clipboard(viewer);
+        return;
+    }
     if (viewer->pointer_buttons) {
         viewer->pointer_buttons = 0;
         instance_display_pointer_send(viewer, 1);
@@ -330,7 +375,8 @@ static int present_instance_frame(InstanceDisplay *viewer, int file, const Darwi
     HostDisplayHal *hal = &viewer->hal;
     if (first) atomic_store(&viewer->extent, frame->width | ((uint64_t)frame->height << 32));
     if (first && hal->win_create(hal->ctx, 1, (int32_t)frame->width, (int32_t)frame->height,
-                                "VMIA macOS", 0, (HostPopupPlacement){0}, (HostWindowPolicy){0})) {
+                                "VMIA macOS", 0, (HostPopupPlacement){0},
+                                (HostWindowPolicy){.native_resize = 1})) {
         munmap((void *)view, size);
         return EIO;
     }
@@ -342,7 +388,8 @@ static int present_instance_frame(InstanceDisplay *viewer, int file, const Darwi
 
 static void *instance_display_run(void *context) {
     InstanceDisplay *viewer = context;
-    uint64_t previous = 0;
+    uint64_t previous = 0, cb_serial = 0;
+    unsigned cb_ticks = 0;
     const struct timespec refresh_interval = {.tv_nsec = 33000000};
     while (!atomic_load(&viewer->closed)) {
         DarwinInstanceFrame frame;
@@ -357,6 +404,19 @@ static void *instance_display_run(void *context) {
         if (error && error != EAGAIN && error != ENOBUFS) {
             viewer->error = error;
             break;
+        }
+        if (++cb_ticks >= 6) {
+            cb_ticks = 0;
+            char cb_buf[4096];
+            uint64_t next_serial = cb_serial;
+            uint32_t origin = 0;
+            size_t cb_len = 0;
+            if (!darwin_instance_clipboard_get(viewer->control, cb_serial, &next_serial, &origin,
+                                               cb_buf, sizeof(cb_buf), &cb_len)) {
+                cb_serial = next_serial;
+                if (origin == 2 && viewer->hal.clipboard_set_text)
+                    viewer->hal.clipboard_set_text(viewer->hal.ctx, cb_buf, cb_len);
+            }
         }
         nanosleep(&refresh_interval, NULL);
     }
@@ -376,6 +436,8 @@ int cmd_display(int argc, char **argv) {
     InstanceDisplay viewer = {.display = display, .hal = cocoa_display_hal(display), .control = control};
     HostDisplayCallbacks callbacks = {.ctx = &viewer, .on_close = instance_display_close,
         .on_pointer_motion = instance_display_motion, .on_pointer_button = instance_display_button,
+        .on_pointer_axis = instance_display_axis, .on_configure = instance_display_configure,
+        .on_clipboard_changed = instance_display_clipboard_changed,
         .on_key = instance_display_key, .on_focus = instance_display_focus};
     cocoa_display_set_callbacks(display, &callbacks);
     pthread_t thread;

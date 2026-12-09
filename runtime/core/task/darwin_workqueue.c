@@ -823,6 +823,7 @@ static int64_t workqueue_kevent(KernelTask *task, const GuestHost *host, const D
                                 int64_t number, const uint64_t args[8]) {
     DarwinWorkqueue *queue = &task->process->darwin.workqueue;
     uint64_t options = args[7], workloop = number == 375 ? args[0] : 0;
+    if (workloop == UINT64_C(0xfffffffffffffffc)) workloop = 0; // DISPATCH_WLH_ANON
     uint64_t allowed = KEVENT_IMMEDIATE | KEVENT_ERROR_EVENTS | KEVENT_STACK_DATA;
     allowed |= workloop ? KEVENT_WORKLOOP | KEVENT_MUST_EXIST | KEVENT_MUST_NOT_EXIST : KEVENT_WORKQ;
     if (!queue->opened || !darwin->thread_start || (number == 375 && (!workloop || workloop == UINT64_MAX)) ||

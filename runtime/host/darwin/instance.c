@@ -304,6 +304,9 @@ static void request_member(int control, const char *worker, int broker, Member *
         DarwinInstanceFrameRequest frame;
         DarwinInstancePointerRequest pointer;
         DarwinInstanceKeyboardRequest keyboard;
+        DarwinInstanceClipboardSetRequest clipboard_set;
+        DarwinInstanceClipboardGetRequest clipboard_get;
+        DarwinInstanceResizeRequest resize;
     } packet = {0};
     int fds[START_FDS];
     size_t count;
@@ -316,7 +319,7 @@ static void request_member(int control, const char *worker, int broker, Member *
         return;
     }
     DarwinInstanceRequest request = packet.request;
-    if (size == sizeof(packet) && request.magic == DARWIN_INSTANCE_MAGIC &&
+    if (size == sizeof(packet.frame) && request.magic == DARWIN_INSTANCE_MAGIC &&
         request.operation == DARWIN_INSTANCE_DISPLAY_FRAME && count == 1 && !request.options && !packet.frame.reserved) {
         DarwinInstanceFrame frame = {0};
         int file;
@@ -335,6 +338,40 @@ static void request_member(int control, const char *worker, int broker, Member *
     if (size == sizeof(packet.keyboard) && request.magic == DARWIN_INSTANCE_MAGIC &&
         request.operation == DARWIN_INSTANCE_KEYBOARD && count == 1 && !request.options && !packet.keyboard.reserved) {
         instance_jobs_keyboard(jobs, packet.keyboard.report);
+        close(fds[0]);
+        return;
+    }
+    if (size == sizeof(packet.clipboard_set) && request.magic == DARWIN_INSTANCE_MAGIC &&
+        request.operation == DARWIN_INSTANCE_CLIPBOARD_SET && count == 1 && !request.options) {
+        uint32_t len = packet.clipboard_set.length;
+        if (len <= DARWIN_INSTANCE_CLIPBOARD_MAX) {
+            char buf[DARWIN_INSTANCE_CLIPBOARD_MAX];
+            size_t got = 0;
+            while (got < len) {
+                ssize_t n = read(fds[0], buf + got, len - got);
+                if (n <= 0) { if (n < 0 && errno == EINTR) continue; break; }
+                got += (size_t)n;
+            }
+            if (got == len) instance_jobs_clipboard_set(jobs, buf, len);
+        }
+        char ack = 0;
+        (void)write(fds[0], &ack, 1);
+        close(fds[0]);
+        return;
+    }
+    if (size == sizeof(packet.clipboard_get) && request.magic == DARWIN_INSTANCE_MAGIC &&
+        request.operation == DARWIN_INSTANCE_CLIPBOARD_GET && count == 1 && !request.options && !packet.clipboard_get.reserved) {
+        char buf[DARWIN_INSTANCE_CLIPBOARD_MAX];
+        DarwinInstanceClipboardReply reply = {0};
+        instance_jobs_clipboard_get(jobs, packet.clipboard_get.previous, &reply, buf, sizeof(buf));
+        (void)write(fds[0], &reply, sizeof(reply));
+        if (!reply.error && reply.length) (void)write(fds[0], buf, reply.length);
+        close(fds[0]);
+        return;
+    }
+    if (size == sizeof(packet.resize) && request.magic == DARWIN_INSTANCE_MAGIC &&
+        request.operation == DARWIN_INSTANCE_DISPLAY_RESIZE && count == 1 && !request.options) {
+        instance_jobs_display_resize(jobs, packet.resize.width, packet.resize.height, packet.resize.scale);
         close(fds[0]);
         return;
     }
