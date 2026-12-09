@@ -13,12 +13,15 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -246,17 +249,6 @@ static void close_socket(uintptr_t socket) { close((int)socket); }
 
 // ---- The broker process -------------------------------------------------------------------------
 
-static struct {
-    KernelLocalInstance instance; // the shared memory, which the broker reports deaths into
-    pid_t first;                  // guest pid 1's host process
-    PosixControlName control;     // the instance's name, which the broker answers at
-    int caged;                    // worker-side flag: seccomp cage active
-    int deny_net;                 // broker-side flag: --egress deny active
-} broker;
-
-void linux_broker_set_caged(int caged) { broker.caged = caged; }
-int linux_broker_is_caged(void) { return broker.caged; }
-
 // ---- Zero-trust Brokered I/O (refactor/45-sandbox.md, Phase 2) ----------------------------------
 
 enum {
@@ -274,8 +266,93 @@ enum {
     BIO_LINKAT = 11,
     BIO_SOCKET = 12,
     BIO_FDPATH = 13,
+    BIO_REGDIR = 14,
     BIO_MAX_PAYLOAD = 4352,
+    BIO_SHM_SLOTS = 16,
+    BIO_SLOT_FREE = 0,
+    BIO_SLOT_CLAIMED = 1,
+    BIO_SLOT_READY = 2,
+    BIO_SLOT_DONE = 3,
+    BIO_DIR_TABLE_CAP = 4096,
 };
+
+typedef struct {
+    uint32_t subop;
+    int32_t arg1;
+    uint32_t arg2;
+    int32_t arg3;
+    int32_t dir1;
+    int32_t dir2;
+    uint16_t len1;
+    uint16_t len2;
+    unsigned char data[4096];
+} BioShmReq;
+
+typedef struct {
+    int32_t error;
+    uint32_t data_len;
+    unsigned char data[4096];
+} BioShmRep;
+
+typedef struct {
+    _Atomic uint32_t state;
+    _Atomic uint32_t worker_sleeping;
+    BioShmReq req;
+    BioShmRep rep;
+} BioShmSlot;
+
+typedef struct {
+    _Atomic uint32_t doorbell;
+    _Atomic uint32_t broker_sleeping;
+    _Atomic uint32_t shutdown;
+    BioShmSlot slots[BIO_SHM_SLOTS];
+} BioShm;
+
+static struct {
+    KernelLocalInstance instance; // the shared memory, which the broker reports deaths into
+    pid_t first;                  // guest pid 1's host process
+    PosixControlName control;     // the instance's name, which the broker answers at
+    int caged;                    // worker-side flag: seccomp cage active
+    int deny_net;                 // broker-side flag: --egress deny active
+    BioShm *shm;                  // MAP_SHARED metadata channel between broker and all workers
+    // Broker-side dir_handle table (1..BIO_DIR_TABLE_CAP-1), deduplicated by (dev, ino).
+    _Atomic int dir_fds[BIO_DIR_TABLE_CAP];
+    dev_t dir_dev[BIO_DIR_TABLE_CAP];
+    ino_t dir_ino[BIO_DIR_TABLE_CAP];
+    uint32_t dir_count;
+    // Worker-side direct-mapped dir_fd -> dir_handle cache (handle == 0 means empty).
+    struct {
+        int fd;
+        int32_t handle;
+    } wdirs[256];
+} broker;
+
+void linux_broker_set_caged(int caged) { broker.caged = caged; }
+int linux_broker_is_caged(void) { return broker.caged; }
+
+void linux_broker_forget_dir(int dir_fd) {
+    if (dir_fd < 0) return;
+    unsigned idx = (unsigned)dir_fd & 255u;
+    if (broker.wdirs[idx].handle && broker.wdirs[idx].fd == dir_fd) broker.wdirs[idx].handle = 0;
+}
+
+static inline void bio_cpu_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#endif
+}
+
+// Single-read copy from shared memory into broker private stack memory to prevent Double-Fetch
+// (TOCTOU): even if a malicious worker mutates shared memory concurrently during copy, all
+// subsequent validation and syscalls read exclusively from the frozen private stack snapshot.
+static void bio_shm_snapshot(void *dst, const volatile void *src, size_t n) {
+    unsigned char *d = dst;
+    const volatile unsigned char *s = src;
+    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    atomic_signal_fence(memory_order_acquire);
+}
 
 typedef struct {
     KernelBrokerRequest base;
@@ -345,13 +422,109 @@ static int bio_call(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg3, c
     return 0;
 }
 
+static int32_t bio_resolve_dir(int dir_fd) {
+    if (!broker.shm || dir_fd < 0) return 0;
+    unsigned idx = (unsigned)dir_fd & 255u;
+    if (broker.wdirs[idx].handle && broker.wdirs[idx].fd == dir_fd) return broker.wdirs[idx].handle;
+    BrokerIoReply rep;
+    if (bio_call(BIO_REGDIR, 0, 0, 0, NULL, 0, NULL, 0, &dir_fd, 1, &rep, offsetof(BrokerIoReply, data), NULL))
+        return 0;
+    int32_t h = (int32_t)rep.base.handle;
+    if (h > 0) {
+        broker.wdirs[idx].fd = dir_fd;
+        broker.wdirs[idx].handle = h;
+    }
+    return h;
+}
+
+// Fast shared-memory RPC for non-fd metadata operations (0 socketpair, 0 SCM_RIGHTS, 0 futex in bursts).
+// Returns 0 on success, -1 with errno set on error, or -2 if SHM is unavailable (caller falls back to AF_UNIX).
+static int bio_shm_call(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg3, int dir1_fd, int dir2_fd,
+                        const void *d1, size_t l1, const void *d2, size_t l2, void *out_buf, size_t out_cap,
+                        uint32_t *out_len) {
+    BioShm *shm = broker.shm;
+    if (!shm || l1 + l2 > 4096) return -2;
+    int32_t h1 = bio_resolve_dir(dir1_fd);
+    if (h1 <= 0) return -2;
+    int32_t h2 = dir2_fd >= 0 ? bio_resolve_dir(dir2_fd) : 0;
+    if (dir2_fd >= 0 && h2 <= 0) return -2;
+
+    BioShmSlot *slot = NULL;
+    for (unsigned tries = 0; tries < 64 && !slot; ++tries) {
+        for (unsigned i = 0; i < BIO_SHM_SLOTS; ++i) {
+            uint32_t expected = BIO_SLOT_FREE;
+            if (atomic_compare_exchange_strong_explicit(&shm->slots[i].state, &expected, BIO_SLOT_CLAIMED,
+                                                        memory_order_acquire, memory_order_relaxed)) {
+                slot = &shm->slots[i];
+                break;
+            }
+        }
+        if (!slot) bio_cpu_pause();
+    }
+    if (!slot) return -2;
+
+    slot->req.subop = subop;
+    slot->req.arg1 = arg1;
+    slot->req.arg2 = arg2;
+    slot->req.arg3 = arg3;
+    slot->req.dir1 = h1;
+    slot->req.dir2 = h2;
+    slot->req.len1 = (uint16_t)l1;
+    slot->req.len2 = (uint16_t)l2;
+    if (l1) memcpy(slot->req.data, d1, l1);
+    if (l2) memcpy(slot->req.data + l1, d2, l2);
+    atomic_store_explicit(&slot->worker_sleeping, 0, memory_order_relaxed);
+    atomic_store_explicit(&slot->state, BIO_SLOT_READY, memory_order_release);
+
+    atomic_fetch_add_explicit(&shm->doorbell, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&shm->broker_sleeping, memory_order_seq_cst))
+        syscall(SYS_futex, &shm->doorbell, FUTEX_WAKE, 1, NULL, NULL, 0);
+
+    for (unsigned spin = 0; spin < 4000; ++spin) {
+        if (atomic_load_explicit(&slot->state, memory_order_acquire) == BIO_SLOT_DONE) goto done;
+        bio_cpu_pause();
+    }
+    while (atomic_load_explicit(&slot->state, memory_order_acquire) != BIO_SLOT_DONE) {
+        atomic_store_explicit(&slot->worker_sleeping, 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&slot->state, memory_order_acquire) == BIO_SLOT_DONE) break;
+        syscall(SYS_futex, &slot->state, FUTEX_WAIT, BIO_SLOT_READY, NULL, NULL, 0);
+    }
+done:
+    atomic_store_explicit(&slot->worker_sleeping, 0, memory_order_relaxed);
+    int32_t err = slot->rep.error;
+    uint32_t dlen = slot->rep.data_len;
+    if (err == 0 && out_buf && dlen) {
+        size_t n = dlen < out_cap ? dlen : out_cap;
+        memcpy(out_buf, slot->rep.data, n);
+    }
+    if (out_len) *out_len = dlen;
+    atomic_store_explicit(&slot->state, BIO_SLOT_FREE, memory_order_release);
+    if (err < 0) {
+        errno = -err;
+        return -1;
+    }
+    return 0;
+}
+
 int linux_broker_openat(int dir_fd, const char *name, int flags, unsigned mode) {
     int out = -1;
     if (bio_call(BIO_OPENAT, flags, mode, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, &out)) return -1;
+    linux_broker_forget_dir(out);
     return out;
 }
 
 int linux_broker_fstatat(int dir_fd, const char *name, void *stat_buf, size_t stat_size, int flags) {
+    uint32_t dlen = 0;
+    int rc = bio_shm_call(BIO_FSTATAT, flags, 0, 0, dir_fd, -1, name, strlen(name), NULL, 0, stat_buf, stat_size,
+                          &dlen);
+    if (rc != -2) {
+        if (rc < 0) return -1;
+        if (dlen != stat_size) {
+            errno = EIO;
+            return -1;
+        }
+        return 0;
+    }
     BrokerIoReply rep;
     if (bio_call(BIO_FSTATAT, flags, 0, 0, name, strlen(name), NULL, 0, &dir_fd, 1, &rep,
                  offsetof(BrokerIoReply, data) + sizeof(struct stat), NULL))
@@ -365,6 +538,9 @@ int linux_broker_fstatat(int dir_fd, const char *name, void *stat_buf, size_t st
 }
 
 ssize_t linux_broker_readlinkat(int dir_fd, const char *name, char *out, size_t cap) {
+    uint32_t dlen = 0;
+    int rc = bio_shm_call(BIO_READLINKAT, 0, 0, 0, dir_fd, -1, name, strlen(name), NULL, 0, out, cap, &dlen);
+    if (rc != -2) return rc < 0 ? -1 : (ssize_t)(dlen < cap ? dlen : cap);
     BrokerIoReply rep;
     if (bio_call(BIO_READLINKAT, 0, 0, 0, name, strlen(name), NULL, 0, &dir_fd, 1, &rep, sizeof(rep), NULL)) return -1;
     size_t n = rep.data_len < cap ? rep.data_len : cap;
@@ -373,36 +549,56 @@ ssize_t linux_broker_readlinkat(int dir_fd, const char *name, char *out, size_t 
 }
 
 int linux_broker_mkdirat(int dir_fd, const char *name, unsigned mode) {
+    int rc = bio_shm_call(BIO_MKDIRAT, 0, mode, 0, dir_fd, -1, name, strlen(name), NULL, 0, NULL, 0, NULL);
+    if (rc != -2) return rc;
     return bio_call(BIO_MKDIRAT, 0, mode, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, NULL);
 }
 
 int linux_broker_mknodat(int dir_fd, const char *name, unsigned mode) {
+    int rc = bio_shm_call(BIO_MKNODAT, 0, mode, 0, dir_fd, -1, name, strlen(name), NULL, 0, NULL, 0, NULL);
+    if (rc != -2) return rc;
     return bio_call(BIO_MKNODAT, 0, mode, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, NULL);
 }
 
 int linux_broker_unlinkat(int dir_fd, const char *name, int flags) {
+    int rc = bio_shm_call(BIO_UNLINKAT, flags, 0, 0, dir_fd, -1, name, strlen(name), NULL, 0, NULL, 0, NULL);
+    if (rc != -2) return rc;
     return bio_call(BIO_UNLINKAT, flags, 0, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, NULL);
 }
 
 int linux_broker_fchmodat(int dir_fd, const char *name, unsigned mode) {
+    int rc = bio_shm_call(BIO_FCHMODAT, 0, mode, 0, dir_fd, -1, name, strlen(name), NULL, 0, NULL, 0, NULL);
+    if (rc != -2) return rc;
     return bio_call(BIO_FCHMODAT, 0, mode, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, NULL);
 }
 
 int linux_broker_utimensat(int dir_fd, const char *name, const void *times_buf, size_t times_size, int flags) {
+    int rc = bio_shm_call(BIO_UTIMENSAT, flags, 0, 0, dir_fd, -1, name, strlen(name), times_buf, times_size, NULL, 0,
+                          NULL);
+    if (rc != -2) return rc;
     return bio_call(BIO_UTIMENSAT, flags, 0, 0, name, strlen(name), times_buf, times_size, &dir_fd, 1, NULL, 0, NULL);
 }
 
 int linux_broker_symlinkat(const char *target, int dir_fd, const char *name) {
+    int rc = bio_shm_call(BIO_SYMLINKAT, 0, 0, 0, dir_fd, -1, name, strlen(name), target, strlen(target), NULL, 0,
+                          NULL);
+    if (rc != -2) return rc;
     return bio_call(BIO_SYMLINKAT, 0, 0, 0, name, strlen(name), target, strlen(target), &dir_fd, 1, NULL, 0, NULL);
 }
 
 int linux_broker_renameat2(int from_dir, const char *from_name, int to_dir, const char *to_name, unsigned flags) {
+    int rc = bio_shm_call(BIO_RENAMEAT2, 0, flags, 0, from_dir, to_dir, from_name, strlen(from_name), to_name,
+                          strlen(to_name), NULL, 0, NULL);
+    if (rc != -2) return rc;
     int fds[2] = {from_dir, to_dir};
     return bio_call(BIO_RENAMEAT2, 0, flags, 0, from_name, strlen(from_name), to_name, strlen(to_name), fds, 2, NULL, 0,
                     NULL);
 }
 
 int linux_broker_linkat(int from_dir, const char *from_name, int to_dir, const char *to_name, int flags) {
+    int rc = bio_shm_call(BIO_LINKAT, flags, 0, 0, from_dir, to_dir, from_name, strlen(from_name), to_name,
+                          strlen(to_name), NULL, 0, NULL);
+    if (rc != -2) return rc;
     int fds[2] = {from_dir, to_dir};
     return bio_call(BIO_LINKAT, flags, 0, 0, from_name, strlen(from_name), to_name, strlen(to_name), fds, 2, NULL, 0,
                     NULL);
@@ -553,7 +749,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     const unsigned char *d1 = msg + sizeof(req);
     const unsigned char *d2 = d1 + req.len1;
     char n1[256], n2[256];
-    if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH) {
+    if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR) {
         if (count < 2 || !valid_component((const char *)d1, req.len1)) {
             rep.base.error = -LINUX_EACCES;
             goto send;
@@ -669,6 +865,39 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         }
         break;
     }
+    case BIO_REGDIR: {
+        struct stat st;
+        if (count < 2 || fstat(fds[1], &st) || !S_ISDIR(st.st_mode)) {
+            err = -LINUX_ENOTDIR;
+            break;
+        }
+        int32_t found = 0;
+        for (uint32_t i = 1; i <= broker.dir_count; ++i) {
+            if (broker.dir_dev[i] == st.st_dev && broker.dir_ino[i] == st.st_ino) {
+                found = (int32_t)i;
+                break;
+            }
+        }
+        if (!found) {
+            if (broker.dir_count + 1 >= BIO_DIR_TABLE_CAP) {
+                err = -LINUX_EMFILE;
+                break;
+            }
+            int dup_fd = fcntl(fds[1], F_DUPFD_CLOEXEC, 0);
+            if (dup_fd < 0) {
+                err = -errno;
+                break;
+            }
+            uint32_t idx = broker.dir_count + 1;
+            broker.dir_dev[idx] = st.st_dev;
+            broker.dir_ino[idx] = st.st_ino;
+            atomic_store_explicit(&broker.dir_fds[idx], dup_fd, memory_order_release);
+            broker.dir_count = idx;
+            found = (int32_t)idx;
+        }
+        rep.base.handle = found;
+        break;
+    }
     default:
         err = -LINUX_ENOSYS;
         break;
@@ -677,6 +906,182 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
 send:;
     ipc_send(fds[0], &rep, rep_size, &out_fd, out_fd >= 0, MSG_DONTWAIT);
     if (out_fd >= 0) close(out_fd);
+}
+
+static int bio_lookup_dir_fd(int32_t handle) {
+    if (handle <= 0 || handle >= BIO_DIR_TABLE_CAP) return -1;
+    return atomic_load_explicit(&broker.dir_fds[handle], memory_order_acquire);
+}
+
+static void serve_shm_slot(BioShmSlot *slot) {
+    // 1. Single-read snapshot of fixed header into broker private stack (prevents Double-Fetch).
+    BioShmReq req;
+    bio_shm_snapshot(&req, &slot->req, offsetof(BioShmReq, data));
+    int32_t err = 0;
+    uint32_t dlen = 0;
+    unsigned char out[4096];
+
+    if (req.len1 > 256 || req.len2 > 3840 || (size_t)req.len1 + req.len2 > sizeof(req.data)) {
+        err = -LINUX_EINVAL;
+        goto reply;
+    }
+    if (req.len1 + req.len2) bio_shm_snapshot(req.data, slot->req.data, (size_t)req.len1 + req.len2);
+
+    // From this line on, `slot->req` is NEVER read again — only frozen stack `req`.
+    int fd1 = bio_lookup_dir_fd(req.dir1);
+    if (fd1 < 0 || !valid_component((const char *)req.data, req.len1)) {
+        err = -LINUX_EACCES;
+        goto reply;
+    }
+    char n1[256], n2[256];
+    memcpy(n1, req.data, req.len1);
+    n1[req.len1] = '\0';
+    const unsigned char *d2 = req.data + req.len1;
+
+    switch (req.subop) {
+    case BIO_FSTATAT: {
+        struct stat st;
+        if (fstatat(fd1, n1, &st, req.arg1 | AT_SYMLINK_NOFOLLOW)) {
+            err = -errno;
+        } else {
+            memcpy(out, &st, sizeof(st));
+            dlen = (uint32_t)sizeof(st);
+        }
+        break;
+    }
+    case BIO_READLINKAT: {
+        ssize_t n = readlinkat(fd1, n1, (char *)out, sizeof(out));
+        if (n < 0) err = -errno;
+        else dlen = (uint32_t)n;
+        break;
+    }
+    case BIO_MKDIRAT:
+        if (mkdirat(fd1, n1, (mode_t)(req.arg2 & 07777))) err = -errno;
+        break;
+    case BIO_MKNODAT:
+        if (!S_ISFIFO(req.arg2) && !S_ISSOCK(req.arg2)) err = -LINUX_EPERM;
+        else if (mknodat(fd1, n1, (mode_t)req.arg2, 0)) err = -errno;
+        break;
+    case BIO_UNLINKAT:
+        if (unlinkat(fd1, n1, req.arg1)) err = -errno;
+        break;
+    case BIO_FCHMODAT:
+        if (fchmodat(fd1, n1, (mode_t)(req.arg2 & 07777), 0)) err = -errno;
+        break;
+    case BIO_UTIMENSAT:
+        if (req.len2 != sizeof(struct timespec) * 2) {
+            err = -LINUX_EINVAL;
+        } else {
+            struct timespec ts[2];
+            memcpy(ts, d2, sizeof(ts));
+            if (utimensat(fd1, n1, ts, req.arg1 | AT_SYMLINK_NOFOLLOW)) err = -errno;
+        }
+        break;
+    case BIO_SYMLINKAT: {
+        char target[4096];
+        if (!req.len2 || req.len2 >= sizeof(target)) {
+            err = -LINUX_EINVAL;
+        } else {
+            memcpy(target, d2, req.len2);
+            target[req.len2] = '\0';
+            if (symlinkat(target, fd1, n1)) err = -errno;
+        }
+        break;
+    }
+    case BIO_RENAMEAT2: {
+        int fd2 = bio_lookup_dir_fd(req.dir2);
+        if (fd2 < 0 || !valid_component((const char *)d2, req.len2)) {
+            err = -LINUX_EACCES;
+        } else {
+            memcpy(n2, d2, req.len2);
+            n2[req.len2] = '\0';
+            if (req.arg2) {
+#ifdef SYS_renameat2
+                if (syscall(SYS_renameat2, fd1, n1, fd2, n2, req.arg2)) err = -errno;
+#else
+                err = -LINUX_ENOSYS;
+#endif
+            } else if (renameat(fd1, n1, fd2, n2)) {
+                err = -errno;
+            }
+        }
+        break;
+    }
+    case BIO_LINKAT: {
+        int fd2 = bio_lookup_dir_fd(req.dir2);
+        if (fd2 < 0 || !valid_component((const char *)d2, req.len2)) {
+            err = -LINUX_EACCES;
+        } else {
+            memcpy(n2, d2, req.len2);
+            n2[req.len2] = '\0';
+            if (linkat(fd1, n1, fd2, n2, req.arg1)) err = -errno;
+        }
+        break;
+    }
+    default:
+        err = -LINUX_ENOSYS;
+        break;
+    }
+
+reply:
+    slot->rep.error = err;
+    slot->rep.data_len = dlen;
+    if (dlen) memcpy(slot->rep.data, out, dlen);
+    atomic_store_explicit(&slot->state, BIO_SLOT_DONE, memory_order_release);
+    if (atomic_load_explicit(&slot->worker_sleeping, memory_order_seq_cst))
+        syscall(SYS_futex, &slot->state, FUTEX_WAKE, 1, NULL, NULL, 0);
+}
+
+static void *serve_shm_thread(void *argument) {
+    (void)argument;
+    BioShm *shm = broker.shm;
+    unsigned idle = 0;
+    while (!atomic_load_explicit(&shm->shutdown, memory_order_acquire)) {
+        int work = 0;
+        for (unsigned i = 0; i < BIO_SHM_SLOTS; ++i) {
+            if (atomic_load_explicit(&shm->slots[i].state, memory_order_acquire) == BIO_SLOT_READY) {
+                serve_shm_slot(&shm->slots[i]);
+                work = 1;
+            }
+        }
+        if (work) {
+            idle = 0;
+            continue;
+        }
+        if (++idle < 4000) {
+            bio_cpu_pause();
+            continue;
+        }
+        uint32_t db = atomic_load_explicit(&shm->doorbell, memory_order_acquire);
+        atomic_store_explicit(&shm->broker_sleeping, 1, memory_order_seq_cst);
+        // Re-check once after setting broker_sleeping to eliminate lost wakeups.
+        int any = 0;
+        for (unsigned i = 0; i < BIO_SHM_SLOTS; ++i)
+            if (atomic_load_explicit(&shm->slots[i].state, memory_order_acquire) == BIO_SLOT_READY) any = 1;
+        if (!any && !atomic_load_explicit(&shm->shutdown, memory_order_acquire) &&
+            atomic_load_explicit(&shm->doorbell, memory_order_acquire) == db) {
+            syscall(SYS_futex, &shm->doorbell, FUTEX_WAIT, db, NULL, NULL, 0);
+        }
+        atomic_store_explicit(&shm->broker_sleeping, 0, memory_order_relaxed);
+        idle = 0;
+    }
+    return NULL;
+}
+
+static void start_shm_thread(void) {
+    if (!broker.shm) return;
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
+    pthread_attr_t attributes;
+    pthread_t thread;
+    if (!pthread_attr_init(&attributes)) {
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attributes, 128 << 10);
+        (void)pthread_create(&thread, &attributes, serve_shm_thread, NULL);
+        pthread_attr_destroy(&attributes);
+    }
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
 }
 
 // One request from the channel: answered on the reply socket that came with it.
@@ -744,6 +1149,11 @@ static void kill_member(void *context, int64_t host) {
 static _Noreturn void end_instance(int status) {
     // Nothing answers at the name from here on.
     posix_control_release(&broker.control);
+    if (broker.shm) {
+        atomic_store_explicit(&broker.shm->shutdown, 1, memory_order_release);
+        atomic_fetch_add_explicit(&broker.shm->doorbell, 1, memory_order_seq_cst);
+        syscall(SYS_futex, &broker.shm->doorbell, FUTEX_WAKE, 1, NULL, NULL, 0);
+    }
     close(watch);
     close(channel);
     kernel_broker_end_members(&role, kill_member, NULL);
@@ -928,6 +1338,9 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
         fail("cannot install the system call filter (--debug no-seccomp runs without it)");
     int realtime = watch_realtime();
     if (realtime >= 0) kernel_timerfd_monitor_realtime(&broker.instance.instance);
+    void *shm = mmap(NULL, sizeof(BioShm), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    broker.shm = shm == MAP_FAILED ? NULL : shm;
+    for (unsigned i = 0; i < BIO_DIR_TABLE_CAP; ++i) atomic_store_explicit(&broker.dir_fds[i], -1, memory_order_relaxed);
     fflush(NULL);
     pid_t first = fork();
     if (first < 0) fail("cannot start the first process");
@@ -956,6 +1369,7 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     watch = watched[1];
     broker.first = first;
     role.first = first;
+    start_shm_thread();
     // The setting is read: its text, which may hold credentials, leaves this process's memory
     // (and its command line, where the text is).
     if (egress) memset(egress, 0, strlen(egress));

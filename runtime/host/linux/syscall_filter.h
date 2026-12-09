@@ -26,5 +26,12 @@ int linux_syscall_filter_install(void);
 // (open/openat/openat2/stat/unlinkat/renameat2/...) and socket(2), killing any unauthorized call.
 int linux_syscall_filter_install_worker_cage(void);
 
+// Stacks a 0-IPC BPF rule denying socket(AF_INET/AF_INET6, ...) with EACCES (--egress deny on
+// Linux 5.13+ where Landlock handles filesystem confinement directly).
+int linux_syscall_filter_deny_inet(void);
+
+// Returns 1 if Landlock LSM ruleset was successfully enforced by host_sandbox_enter().
+int linux_sandbox_landlock_active(void);
+
 // The filter's debugging switch (core/util/debug_options.h).
 extern const DebugOptionInfo linux_syscall_filter_debug_options[];

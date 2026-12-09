@@ -152,17 +152,22 @@ typedef struct {
 
 static int walk_top(const Walk *walk) { return walk->fds[walk->depth]; }
 
+static void close_dir_fd(int fd) {
+    if (dir_fs_broker && dir_fs_broker->forget_dir) dir_fs_broker->forget_dir(fd);
+    close(fd);
+}
+
 static void walk_reset(const DirFs *fs, Walk *walk) {
-    while (walk->depth) close(walk->fds[walk->depth--]);
-    if (walk->bottom_owned) close(walk->fds[0]);
+    while (walk->depth) close_dir_fd(walk->fds[walk->depth--]);
+    if (walk->bottom_owned) close_dir_fd(walk->fds[0]);
     walk->fds[0] = fs->root;
     walk->bottom_owned = 0;
     walk->bottom_is_root = 1;
 }
 
 static void walk_close(Walk *walk) {
-    while (walk->depth) close(walk->fds[walk->depth--]);
-    if (walk->bottom_owned) close(walk->fds[0]);
+    while (walk->depth) close_dir_fd(walk->fds[walk->depth--]);
+    if (walk->bottom_owned) close_dir_fd(walk->fds[0]);
     walk->bottom_owned = 0;
 }
 
@@ -889,7 +894,7 @@ static int fs_adopt(void *opaque, int64_t handle, uint64_t kflags, GuestFdResour
 }
 
 static void fs_node_release(void *opaque, KernelFsNode node) {
-    if ((int)node.handle != ((DirFs *)opaque)->root) close((int)node.handle);
+    if ((int)node.handle != ((DirFs *)opaque)->root) close_dir_fd((int)node.handle);
 }
 
 // What core/ may keep of this directory's names (core/fs/dcache.h): what the worker set.
@@ -1160,8 +1165,8 @@ int dir_fs_init(DirFs *fs, const char *host_path, const KernelBlockHooks *block)
 
 void dir_fs_destroy(DirFs *fs) {
     int staging = atomic_exchange(&fs->staging, -1);
-    if (staging >= 0) close(staging);
-    if (fs->root >= 0) close(fs->root);
+    if (staging >= 0) close_dir_fd(staging);
+    if (fs->root >= 0) close_dir_fd(fs->root);
     fs->root = -1;
 }
 

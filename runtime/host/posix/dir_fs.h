@@ -68,6 +68,7 @@ typedef struct {
     int (*renameat2)(int from_dir, const char *from_name, int to_dir, const char *to_name, unsigned flags);
     int (*linkat)(int from_dir, const char *from_name, int to_dir, const char *to_name, int flags);
     ssize_t (*fdpath)(int fd, char *out, size_t cap);
+    void (*forget_dir)(int dir_fd);
 } DirFsBrokerOps;
 
 void dir_fs_set_broker(const DirFsBrokerOps *ops);

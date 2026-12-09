@@ -2619,12 +2619,22 @@ static const DirFsBrokerOps linux_dir_fs_broker = {
     .renameat2 = linux_broker_renameat2,
     .linkat = linux_broker_linkat,
     .fdpath = linux_broker_fdpath,
+    .forget_dir = linux_broker_forget_dir,
 };
 
 static void enter_worker_cage(const RunSpec *spec, int restore) {
     if (spec->unsafe || worker.multi || restore || spec->gpu || spec->gui || spec->audio ||
         debug_option("no-seccomp"))
         return;
+    // Linux 5.13+ with Landlock LSM active: the kernel enforces directory confinement directly
+    // (0 IPC for filesystem ops). Enforce --egress deny in BPF (0 IPC) and skip Brokered I/O.
+    if (linux_sandbox_landlock_active()) {
+        if (spec->egress && strcmp(spec->egress, "deny") == 0 && linux_syscall_filter_deny_inet())
+            fail("cannot install network deny filter (--debug no-seccomp or --unsafe runs without it)");
+        return;
+    }
+    // Pre-5.13 Linux (no Landlock): fall back to zero-trust Brokered I/O (SHM metadata channel +
+    // SCM_RIGHTS fd channel) + minimal worker seccomp-bpf cage (zero direct path/socket syscalls).
     dir_fs_set_broker(&linux_dir_fs_broker);
     host_file_set_caged(1);
     posix_host_net_set_socket_broker(linux_broker_socket);
