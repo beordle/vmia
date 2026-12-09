@@ -1108,10 +1108,11 @@ static void relay_memory_pressure(void *context) {
     uint32_t notes = (uint32_t)dispatch_source_get_data(source);
     KernelProcess *proc = darwin_guest_process();
     kernel_darwin_abi_lock(proc);
-    KernelTask *task = proc->tasks;
-    if (task && engine.memory_pressure_source == source) {
-        kernel_current = task;
-        kernel_darwin_memory_pressure(task, &darwin_guest_primitives, notes);
+    if (proc->tasks && engine.memory_pressure_source == source) {
+        KernelTask holder = {.process = proc};
+        holder.work = &holder.own_work;
+        kernel_current = &holder;
+        kernel_darwin_memory_pressure(&holder, &darwin_guest_primitives, notes);
         kernel_current = NULL;
     }
     kernel_darwin_abi_unlock(proc);
@@ -1133,12 +1134,14 @@ int fixed_native_subscribe_memory_pressure(void) {
 void fixed_native_poll_mach_locked(void) {
     if (!engine.active || !engine.darwin_image) return;
     KernelProcess *proc = darwin_guest_process();
-    if (!kernel_darwin_abi_trylock(proc)) return;
-    KernelTask *task = proc->tasks;
-    if (task && engine.active && engine.darwin_image) {
-        kernel_current = task;
-        kernel_darwin_poll_mach(task, &darwin_guest_primitives);
-        kernel_darwin_workqueue_proc_ready(task, &darwin_guest_primitives);
+    if (!proc->darwin.abi_lock_ready) return;
+    kernel_darwin_abi_lock(proc);
+    if (proc->tasks && engine.active && engine.darwin_image) {
+        KernelTask holder = {.process = proc};
+        holder.work = &holder.own_work;
+        kernel_current = &holder;
+        kernel_darwin_poll_mach(&holder, &darwin_guest_primitives);
+        kernel_darwin_workqueue_proc_ready(&holder, &darwin_guest_primitives);
         kernel_current = NULL;
     }
     kernel_darwin_abi_unlock(proc);
@@ -1149,10 +1152,11 @@ int fixed_native_ingest_mach(uint32_t name, uintptr_t receiver, const void *mess
     if (!engine.darwin_image) return 0;
     KernelProcess *proc = darwin_guest_process();
     kernel_darwin_abi_lock(proc);
-    KernelTask *task = proc->tasks;
-    if (task && engine.darwin_image) {
-        kernel_current = task;
-        accepted = kernel_darwin_ingest_mach(task, &darwin_guest_primitives,
+    if (proc->tasks && engine.darwin_image) {
+        KernelTask holder = {.process = proc};
+        holder.work = &holder.own_work;
+        kernel_current = &holder;
+        accepted = kernel_darwin_ingest_mach(&holder, &darwin_guest_primitives,
                                             name, receiver, message, capacity);
         kernel_current = NULL;
     }
@@ -2413,7 +2417,7 @@ static void protect_shared(uint64_t guest_address, size_t size, int writable) {
 
 int fixed_native_darwin_futex_wait_until(const GuestMemory *memory, uint64_t address, uint32_t expected,
                                         const KernelTimespec *deadline, uint32_t tid) {
-    return darwin_futex_wait_until(memory, &engine.lock, address, expected, deadline, tid);
+    return darwin_futex_wait_until(memory, NULL, address, expected, deadline, tid);
 }
 
 static KernelTask *task_of_state(AArch64ThreadState *state) { return &((DarwinThread *)state)->thread.task; }

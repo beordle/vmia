@@ -21,7 +21,7 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-enum { INSTANCE_DIRECT_LIMIT = 32 };
+enum { INSTANCE_DIRECT_LIMIT = 256 };
 
 typedef struct InstanceService {
     Rootfs root;
