@@ -113,7 +113,7 @@ int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, co
                 .host_file = (int64_t)(uintptr_t)&backing,
                 .contents = object->bytes,
                 .length = object->capacity,
-                .lasting = 0,
+                .lasting = 1,
             };
             return mm_map(view, at, &source);
         }
@@ -178,7 +178,7 @@ int nommu_advise_discard(const MmSpace *view, uint64_t start, uint64_t size, uns
     } else if (backing->kind == NOMMU_BACKING_OBJECT && backing->object) {
         bytes = backing->object->bytes;
         total = backing->object->capacity;
-        lasting = 0;
+        lasting = 1;
     }
     if (bytes && file_offset < total) {
         uint64_t length = total - file_offset < size ? total - file_offset : size;
