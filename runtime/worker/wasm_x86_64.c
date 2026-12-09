@@ -142,6 +142,7 @@ typedef struct WasmThread {
     IrInterp interp;
     // The system call the last slice parked in (its registers in `regs`), made again next.
     int parked;
+    int lazy_retry;    // syscall touched a missing async lazy page; replay once JS fetch finishes
     GuestSyscall call;
     GuestContext regs;
     int held;          // the last slice held at a safe point (kernel_signal_hold): asks again next
@@ -207,6 +208,8 @@ static struct {
     WasmSnapshotLazyHost lazy_host;
     WasmSnapshotImportSource lazy_src;
     int lazy_active;
+    int lazy_pending; // async snapshot_read returned -LINUX_EAGAIN; yield INSTANCE_STEP_WAIT until JS resumes
+    size_t lazy_head_cap; // optional cap for kernel_snapshot_restore_source offset-0 read (0 = 1 MiB default)
 } worker;
 
 static WasmThread *thread_of(KernelTask *task) {
@@ -883,7 +886,10 @@ static void aot_finish(void) {
 
 static size_t read_code(WasmProcess *self, uint64_t pc, unsigned char *out, size_t max) {
     size_t n = guest_memory_prefix(&self->space.memory, (GuestAddress){pc}, max, GUEST_EXEC);
-    if (n) guest_memory_read(&self->space.memory, pc, out, n);
+    if (n) {
+        if (guest_memory_ready(&self->space.memory, pc, n) < 0 && worker.lazy_pending) return 0;
+        guest_memory_read(&self->space.memory, pc, out, n);
+    }
     return n;
 }
 
@@ -916,7 +922,7 @@ static const ExecHooks exec_hooks = {.invalidate = invalidate, .host_block = no_
 static int lift(void *ctx, IrBlock *b, uint64_t pc) {
     X86LiftSource source = {ctx, fetch};
     X86LiftOptions options = {.policy = &worker.isa, .superblock = 1};
-    if (x86_lift_block(b, pc, &source, &options)) return -1;
+    if (x86_lift_block(b, pc, &source, &options) || worker.lazy_pending) return -1;
     // The profile has where each run of its code starts: where a block of the image (made
     // ahead of time, one block a run) would.
     if (aot.profiling)
@@ -950,14 +956,20 @@ static int access_fault(const GuestMemory *memory, uint64_t addr, size_t size, u
 static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
     const GuestMemory *memory = &((WasmProcess *)ctx)->space.memory;
     int fault = access_fault(memory, addr, size, GUEST_READ);
-    if (!fault) guest_memory_read(memory, addr, out, size);
+    if (!fault) {
+        if (guest_memory_ready(memory, addr, size) < 0 && worker.lazy_pending) return IR_FAULT_BUS;
+        guest_memory_read(memory, addr, out, size);
+    }
     return fault;
 }
 
 static int memory_write(void *ctx, uint64_t addr, const void *in, size_t size) {
     const GuestMemory *memory = &((WasmProcess *)ctx)->space.memory;
     int fault = access_fault(memory, addr, size, GUEST_WRITE);
-    if (!fault) guest_memory_write(memory, addr, in, size);
+    if (!fault) {
+        if (guest_memory_ready(memory, addr, size) < 0 && worker.lazy_pending) return IR_FAULT_BUS;
+        guest_memory_write(memory, addr, in, size);
+    }
     return fault;
 }
 
@@ -1047,6 +1059,11 @@ static void call_from_regs(WasmThread *t) {
 static int system_call(WasmThread *t) {
     KernelTask *task = &t->task;
     GuestSyscallResult result = linux_x86_64_syscall(task, &t->call);
+    if (worker.lazy_pending && !result.exited) {
+        kernel_lock_release(task);
+        t->lazy_retry = 1;
+        return KERNEL_SLICE_YIELD;
+    }
     if (result.value == KERNEL_PARK && !result.exited) {
         t->parked = 1;
         return KERNEL_SLICE_PARKED;
@@ -1112,24 +1129,33 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     WasmThread *t = (WasmThread *)thread;
     WasmProcess *self = t->process;
     kernel_current = &t->task;
+    if (worker.lazy_pending) {
+        kernel_current = NULL;
+        return KERNEL_SLICE_YIELD;
+    }
     int64_t began = kernel_clock_monotonic_ns();
     int end = -1;
-    if (t->parked) end = system_call(t);
+    if (t->lazy_retry) {
+        t->lazy_retry = 0;
+        end = system_call(t);
+    } else if (t->parked) end = system_call(t);
     else if (t->held || wasm_host_kicked(&t->host) || t->task.exiting) end = safe_point(t, NULL, 0);
     // GuestPaged marks unmaterialized lazy chunks with GUEST_WINDOW_PAGE_LAZY (load[c]=store[c]=0),
     // so hot/filled chunks stay on the direct-table & AOT fast path even while cold chunks remain on COS.
     const IrMemory memory = {self, 0, 0, memory_read, memory_write, &self->space.paged.view};
-    for (int blocks = 0; end < 0 && blocks < SLICE_BLOCKS && !worker.finished; ++blocks) {
+    for (int blocks = 0; end < 0 && blocks < SLICE_BLOCKS && !worker.finished && !worker.lazy_pending; ++blocks) {
         uint32_t function = (aot.image_count && !aot.off) ? aot_function(self, t->s.rip) : 0;
         int kind = AOT_INTERPRET;
         if (function) {
             int ran = 1;
             kind = aot_run(t, function, SLICE_BLOCKS - blocks, &ran);
             blocks += ran > 0 ? ran - 1 : 0;
+            if (worker.lazy_pending) break;
         }
         if (kind == AOT_INTERPRET) {
             const IrInterpCode *code = block_at(self, t->s.rip);
             if (!code) {
+                if (worker.lazy_pending) break;
                 fprintf(stderr, "vmia: no memory for the interpreter's block at %#llx\n", (unsigned long long)t->s.rip);
                 abort();
             }
@@ -1137,6 +1163,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             IrExit exit;
             kind = ir_interp_exec(&t->interp, code, &t->s, &memory, &exit);
             if (kind == 0) kind = x86_cpu_exit(&t->s, &exit);
+            if (worker.lazy_pending) break;
         }
         if (kind == X86_EXIT_SYSCALL) {
             save_regs(t);
@@ -1830,8 +1857,13 @@ WASM_IMPORT("snapshot_read") int32_t wasm_snapshot_read_import(uint64_t offset, 
 
 static int wasm_snapshot_import_read_cb(void *ctx, uint64_t offset, size_t length, void *out) {
     (void)ctx;
-    return wasm_snapshot_read_import(offset, (uint32_t)length, out);
+    int err = wasm_snapshot_read_import(offset, (uint32_t)length, out);
+    if (err == -LINUX_EAGAIN) worker.lazy_pending = 1;
+    return err;
 }
+
+WASM_EXPORT("vmia_lazy_resume") void vmia_lazy_resume(void) { worker.lazy_pending = 0; }
+WASM_EXPORT("vmia_snapshot_head_cap") void vmia_snapshot_head_cap(uint32_t cap) { worker.lazy_head_cap = cap; }
 
 static int wasm_stdio_snapshot_restore_cb(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
                                           GuestFdResource *out) {
@@ -2128,8 +2160,10 @@ static int restore_one_wasm_member(WasmProcess *proc, const RunSpec *spec, const
         .host = &ctx,
         .lazy = lazy,
         .source_base = source_base,
+        .head_read_cap = worker.lazy_head_cap,
     };
     int err = kernel_snapshot_restore_source(&restore, member_source);
+    worker.lazy_pending = 0; // optional Hot Bundle prefetch during restore may yield -EAGAIN; runtime faults re-trigger cleanly
     if (err || !ctx.threads.count) {
         fprintf(stderr, "vmia: restore failed (%d): %s\n", err, restore.message);
         kernel_snapshot_threads_release(&ctx.threads);
@@ -2179,7 +2213,10 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
     if (!snap_size) return fail("restore requires vmia.snapshotSource(size, readRange)");
     wasm_snapshot_source_import_init(&worker.lazy_source, &worker.lazy_src, snap_size, wasm_snapshot_import_read_cb, NULL);
     const SnapshotSource *snap_source = &worker.lazy_source;
-    if (snapshot_block_cache_init(&worker.lazy_cache, &worker.lazy_source, 0, 0) == 0) {
+    // In cooperative async mode (lazy_head_cap > 0), the JS embedder maintains its own block cache
+    // and primes 4 KiB section-header blocks; skip the 64 KiB SnapshotBlockCache wrapper so
+    // metadata scans never over-fetch cold 64 KiB page payloads.
+    if (!worker.lazy_head_cap && snapshot_block_cache_init(&worker.lazy_cache, &worker.lazy_source, 0, 0) == 0) {
         worker.lazy_cache_ready = 1;
         snap_source = &worker.lazy_cache.source;
     }
@@ -2391,12 +2428,14 @@ static int dispatch_display(int64_t *deadline) {
 }
 
 int64_t instance_step(int64_t budget_ns, int *status) {
+    if (worker.lazy_pending) return INSTANCE_STEP_WAIT;
     int64_t until = kernel_clock_monotonic_ns() + budget_ns;
     for (;;) {
         int64_t deadline = -1;
         int ran = worker.finished ? -1 : kernel_sched_step(&worker.sched, &deadline);
         let_go();
         int moved = wasm_stdio_flush(&worker.stdio);
+        if (worker.lazy_pending) return INSTANCE_STEP_WAIT;
         if (!worker.finished && ran >= 0) moved |= dispatch_display(&deadline);
         if (worker.finished || ran < 0) {
             wasm_stdio_flush(&worker.stdio);

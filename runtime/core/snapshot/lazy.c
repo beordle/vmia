@@ -295,7 +295,7 @@ static int fetch_and_fill_locked(SnapshotLazy *lazy, size_t idx, int reason, int
                 why = "source read failed";
             }
             if (!err) break;
-            if (err == -LINUX_ESTALE || err == -LINUX_ENOTSUP || err == -LINUX_EINVAL) break;
+            if (err == -LINUX_EAGAIN || err == -LINUX_ESTALE || err == -LINUX_ENOTSUP || err == -LINUX_EINVAL) break;
             if (attempt < SNAPSHOT_LAZY_RETRIES) ++retries;
         }
     }
@@ -318,10 +318,10 @@ static int fetch_and_fill_locked(SnapshotLazy *lazy, size_t idx, int reason, int
 
     if (err) {
         lazy->chunks[cur_idx].state = SNAPSHOT_CHUNK_MISSING;
-        lazy->stats.errors++;
+        if (err != -LINUX_EAGAIN) lazy->stats.errors++;
         free(buf);
         lazy_wake(lazy);
-        if (report_fatal && lazy->ops && lazy->ops->fatal) {
+        if (err != -LINUX_EAGAIN && report_fatal && lazy->ops && lazy->ops->fatal) {
             char msg[128];
             snprintf(msg, sizeof(msg), "lost the snapshot's memory at 0x%llx: %s",
                      (unsigned long long)target_start, why);
