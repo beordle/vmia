@@ -226,7 +226,8 @@ int shadow_aot_writer_add(ShadowAotWriter *writer, uint32_t fingerprint, uint32_
         !guest_bytes || guest_bytes > UINT16_MAX || code_bytes > size)
         goto fail;
     const ShadowShareEntry *last = writer->entry_count ? &writer->entries[writer->entry_count - 1] : NULL;
-    if (last && !entry_before(last->fingerprint, last->region, last->offset, fingerprint, region, (uint32_t)offset))
+    if (!writer->module_count && last &&
+        !entry_before(last->fingerprint, last->region, last->offset, fingerprint, region, (uint32_t)offset))
         goto fail;
     size_t at = writer->code_end, end = (at + size + 15u) & ~(size_t)15u;
     if (end - SHADOW_SHARED_HEADER_BYTES > SHADOW_AOT_MAX_CODE) goto fail;
@@ -282,7 +283,8 @@ int shadow_aot_writer_add_function(ShadowAotWriter *writer, uint32_t fingerprint
         guest_bytes > UINT16_MAX || last_module->entry_count > UINT16_MAX)
         goto fail;
     const ShadowShareEntry *last = writer->entry_count ? &writer->entries[writer->entry_count - 1] : NULL;
-    if (last && !entry_before(last->fingerprint, last->region, last->offset, fingerprint, region, (uint32_t)offset))
+    if (!writer->module_count && last &&
+        !entry_before(last->fingerprint, last->region, last->offset, fingerprint, region, (uint32_t)offset))
         goto fail;
     if (entry_room(writer)) goto fail;
     writer->entries[writer->entry_count++] = (ShadowShareEntry){
@@ -300,10 +302,19 @@ unsigned char *shadow_aot_writer_at(ShadowAotWriter *writer, size_t offset) {
     return offset >= SHADOW_SHARED_HEADER_BYTES && offset < writer->code_end ? writer->code + offset : NULL;
 }
 
+static int entry_cmp(const void *x, const void *y) {
+    const ShadowShareEntry *a = x, *b = y;
+    if (a->fingerprint != b->fingerprint) return a->fingerprint < b->fingerprint ? -1 : 1;
+    if (a->region != b->region) return a->region < b->region ? -1 : 1;
+    return a->offset < b->offset ? -1 : a->offset > b->offset;
+}
+
 int shadow_aot_writer_finish(ShadowAotWriter *writer, unsigned char **out, size_t *size) {
     *out = NULL;
     *size = 0;
     if (writer->failed) return -1;
+    if (writer->module_count && writer->entry_count > 1)
+        qsort(writer->entries, writer->entry_count, sizeof(writer->entries[0]), entry_cmp);
     size_t index = sizeof(ShadowAotHeader) + writer->fingerprint_count * sizeof(ShadowShareFingerprint) +
                    writer->region_count * sizeof(ShadowShareRegionKey) + writer->entry_count * sizeof(ShadowShareEntry) +
                    writer->module_count * sizeof(ShadowAotModule);

@@ -14,31 +14,47 @@ void ir_interp_destroy(IrInterp *in) {
     memset(in, 0, sizeof *in);
 }
 
-// A paged window's host address of an access its table (load or store) allows, else what its
-// pages allow (arch/window.h), else NULL.
-static inline void *paged_direct(const GuestWindow *w, const uintptr_t *table, uint64_t addr, unsigned size,
-                                 unsigned need) {
+// A paged window's host address of an access its table (load or store) allows, else the
+// interpreter's 4 KiB page TLB, else what its pages allow (arch/window.h), else NULL.
+static inline void *paged_direct(IrInterp *in, const GuestWindow *w, const uintptr_t *table, uint64_t addr,
+                                 unsigned size, unsigned need) {
     uint64_t chunk = addr >> w->shift, mask = (UINT64_C(1) << w->shift) - 1;
     if (addr < w->size) {
         uintptr_t slot = table[chunk];
         if (slot && (addr & mask) <= mask + 1 - size) return (void *)(slot + (uintptr_t)(addr & mask));
+    }
+    if ((addr & 0xfffu) <= 4096u - size) {
+        IrInterpTlb *t = &in->tlb[(addr >> 12) & 31];
+        uint64_t page = (addr & ~UINT64_C(0xfff)) | 1u;
+        if (t->page == page) {
+            uintptr_t h = (need & GUEST_WINDOW_PAGE_WRITE) ? t->write : t->read;
+            if (h) return (void *)(h + (uintptr_t)(addr & 0xfffu));
+        }
+        uintptr_t host = guest_window_paged_access(w, addr, size, need);
+        if (host) {
+            uintptr_t hpage = host - (uintptr_t)(addr & 0xfffu);
+            if (t->page != page) t->page = page, t->read = 0, t->write = 0;
+            if (need & GUEST_WINDOW_PAGE_WRITE) t->write = hpage, t->read = hpage;
+            else t->read = hpage;
+        }
+        return (void *)host;
     }
     return (void *)guest_window_paged_access(w, addr, size, need);
 }
 
 // The direct path's host address of `size` bytes at `addr`, for a read (or, `write`, a write too),
 // or NULL.
-static void *direct(const IrMemory *mem, uint64_t addr, unsigned size, int write) {
+static void *direct(IrInterp *in, const IrMemory *mem, uint64_t addr, unsigned size, int write) {
     if (mem->paged)
-        return write ? paged_direct(mem->paged, mem->paged->store, addr, size,
+        return write ? paged_direct(in, mem->paged, mem->paged->store, addr, size,
                                     GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE)
-                     : paged_direct(mem->paged, mem->paged->load, addr, size, GUEST_WINDOW_PAGE_READ);
+                     : paged_direct(in, mem->paged, mem->paged->load, addr, size, GUEST_WINDOW_PAGE_READ);
     if (addr < mem->limit && mem->limit - addr >= size) return (void *)(uintptr_t)(addr + mem->delta);
     return NULL;
 }
 
-static int mem_read(const IrMemory *mem, uint64_t addr, unsigned char *out, unsigned size) {
-    void *p = direct(mem, addr, size, 0);
+static int mem_read(IrInterp *in, const IrMemory *mem, uint64_t addr, unsigned char *out, unsigned size) {
+    void *p = direct(in, mem, addr, size, 0);
     if (p) {
         memcpy(out, p, size);
         return 0;
@@ -46,10 +62,10 @@ static int mem_read(const IrMemory *mem, uint64_t addr, unsigned char *out, unsi
     return mem->read ? mem->read(mem->ctx, addr, out, size) : IR_FAULT_MAPERR;
 }
 
-static int mem_write(const IrMemory *mem, uint64_t addr, const unsigned char *in, unsigned size) {
-    unsigned char *p = direct(mem, addr, size, 1);
+static int mem_write(IrInterp *in, const IrMemory *mem, uint64_t addr, const unsigned char *in_bytes, unsigned size) {
+    unsigned char *p = direct(in, mem, addr, size, 1);
     if (p && mem->paged) { // the window's pages allow all of it
-        memcpy(p, in, size);
+        memcpy(p, in_bytes, size);
         return 0;
     }
     if (p) {
@@ -61,14 +77,14 @@ static int mem_write(const IrMemory *mem, uint64_t addr, const unsigned char *in
         if (first < size) {
             volatile unsigned char *probe = p;
             *probe = *probe;
-            memcpy(p + first, in + first, size - first);
-            memcpy(p, in, first);
+            memcpy(p + first, in_bytes + first, size - first);
+            memcpy(p, in_bytes, first);
         } else {
-            memcpy(p, in, size);
+            memcpy(p, in_bytes, size);
         }
         return 0;
     }
-    return mem->write ? mem->write(mem->ctx, addr, in, size) : IR_FAULT_MAPERR;
+    return mem->write ? mem->write(mem->ctx, addr, in_bytes, size) : IR_FAULT_MAPERR;
 }
 
 // An atomic read-modify-write at p, naturally aligned for `size`: the old value, or 0 with *done
@@ -416,11 +432,11 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
             if (!fault) {
                 if (sty == IR_V128) ir_v128_bytes(vb, buf);
                 else ir_store_le(buf, vb.lo, size);
-                fault = mem_write(mem, a, buf, size);
+                fault = mem_write(in, mem, a, buf, size);
             }
             if (!fault) return 0;
         } else {
-            void *p = op->op != IR_LOAD && !fault ? direct(mem, a, size, 1) : NULL;
+            void *p = op->op != IR_LOAD && !fault ? direct(in, mem, a, size, 1) : NULL;
             if (p) {
                 int done;
                 uint64_t old = op->op == IR_CMPXCHG ? atomic_rmw(p, size, IR_CMPXCHG, IR_RMW_XCHG, vc.lo, vb.lo, &done)
@@ -430,7 +446,7 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
                     return 0;
                 }
             }
-            if (!fault) fault = mem_read(mem, a, buf, size), write = 0;
+            if (!fault) fault = mem_read(in, mem, a, buf, size), write = 0;
             if (!fault && op->op == IR_LOAD) {
                 set_value(code, r, k, mty == IR_V128 ? ir_v128_from(buf) : to_v128(mty, ir_load_le(buf, size)));
                 return 0;
@@ -440,7 +456,7 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
                 uint64_t next = op->op == IR_CMPXCHG ? (old == vb.lo ? vc.lo : old) : rmw((IrRmw)op->imm, mty, old, vb.lo);
                 ir_store_le(buf, next, size);
                 write = 1;
-                fault = mem_write(mem, a, buf, size);
+                fault = mem_write(in, mem, a, buf, size);
                 if (!fault) {
                     set_value(code, r, k, to_v128(mty, old));
                     return 0;
@@ -456,7 +472,7 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
         int write = op->op == IR_STORE_STATE, fault;
         if (write && op->b != IR_NONE && !vb.lo) return 0;
         in->at = k;
-        fault = write ? mem_write(mem, va.lo, at, size) : mem_read(mem, va.lo, at, size);
+        fault = write ? mem_write(in, mem, va.lo, at, size) : mem_read(in, mem, va.lo, at, size);
         if (!fault) return 0;
         leave_fault(code, r, st, k, fault, write, va.lo, exit);
         return 1;
@@ -605,10 +621,10 @@ h_PUT128:
 // a linear window stays within one page; anything else runs as the IR has it (`slow`), at that address.
 #define IR_DIRECT(bytes) (addr < limit && limit - addr >= (bytes))
 #define IR_LOAD_AT(bytes)                                                                          \
-    (paged ? paged_direct(paged, paged->load, addr, (bytes), GUEST_WINDOW_PAGE_READ)                \
+    (paged ? paged_direct(in, paged, paged->load, addr, (bytes), GUEST_WINDOW_PAGE_READ)                \
            : IR_DIRECT(bytes) ? (void *)(uintptr_t)(addr + delta) : NULL)
 #define IR_STORE_AT(bytes)                                                                         \
-    (paged ? paged_direct(paged, paged->store, addr, (bytes), GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE) \
+    (paged ? paged_direct(in, paged, paged->store, addr, (bytes), GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE) \
            : IR_DIRECT(bytes) && (addr & 4095) <= 4096 - (bytes) ? (void *)(uintptr_t)(addr + delta) : NULL)
 #define IR_MEMORY_HANDLERS(bits)                                                                   \
     h_LOAD##bits : addr = A + ip->imm;                                                             \
@@ -979,6 +995,10 @@ void ir_interp_code_destroy(IrInterpCode *code) {
 int ir_interp_exec(IrInterp *in, const IrInterpCode *code, void *state, const IrMemory *mem, IrExit *exit) {
     if (code->nslots > in->capacity && grow((void **)&in->values, &in->capacity, code->nslots, sizeof *in->values))
         return -1;
+    if (mem->paged != in->tlb_window) {
+        memset(in->tlb, 0, sizeof in->tlb);
+        in->tlb_window = mem->paged;
+    }
     memset(exit, 0, sizeof *exit);
     return run(in, code, state, mem, exit, NULL);
 }

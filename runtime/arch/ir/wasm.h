@@ -56,7 +56,7 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 5,             // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 6,             // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
@@ -70,6 +70,14 @@ typedef struct IrWasmBand {
     uint32_t store; // band's GuestWindow.store (1024 entries)
 } IrWasmBand;
 _Static_assert(sizeof(IrWasmBand) == 16, "IrWasmBand layout is the blocks'");
+
+// Direct-mapped 4 KiB page TLB for mixed-permission (APART) chunks and high-band misses.
+typedef struct IrWasmTlb {
+    uint64_t page;  // (guest & ~0xfff) | 1; 0 when empty
+    uint32_t read;  // host chunk base for read, or 0
+    uint32_t write; // host chunk base for write, or 0
+} IrWasmTlb;
+_Static_assert(sizeof(IrWasmTlb) == 16, "IrWasmTlb layout is the blocks'");
 
 // What a block's context pointer points at, in the module's memory (the layout is wasm32's: an
 // address is 4 bytes). Written by who calls a block, but for `exit`, which the block writes as it
@@ -91,9 +99,10 @@ typedef struct IrWasmContext {
         uint32_t insn; // IrExit.insn, of the block that left
         uint64_t info; // IR_EXIT_TRAP: its info; IR_EXIT_FAULT: the address
     } exit;
-    IrWasmBand bands[2]; // inline 64 MiB high-address band caches (0: data/code, 1: stack/mmap)
+    IrWasmBand bands[8]; // direct-mapped 64 MiB high-address band caches ((base >> 26) & 7)
+    IrWasmTlb tlb[64];   // direct-mapped 4 KiB page TLB ((guest >> 12) & 63)
 } IrWasmContext;
-_Static_assert(sizeof(IrWasmContext) == 80, "the context's layout is the blocks'");
+_Static_assert(sizeof(IrWasmContext) == 1200, "the context's layout is the blocks'");
 
 enum { IR_WASM_EXIT_WRITE = 1, IR_WASM_EXIT_STACK = 2 };
 

@@ -127,7 +127,7 @@ enum {
     // never shrinks, and apk's blocks alone came to 38 MiB without one; for one process 4, 8 and
     // 16 MiB ran apk, a shell loop and awk as fast as no limit (refactor/34-wasm.md, 4.5.1).
     CACHE_BUDGET = 16 << 20,
-    JUMP_SLOTS = 1 << 12,  // a process's jump cache of blocks made ahead of time (IrWasmJump)
+    JUMP_SLOTS = 1 << 15,  // a process's jump cache of blocks made ahead of time (IrWasmJump, 512 KiB)
     XSAVE_BYTES = 512 + 64, // the legacy area and the XSAVE header: x87 and SSE
     XSAVE_X87_SSE = 3,
     USER_CS = 0x33,
@@ -176,6 +176,9 @@ struct WasmProcess {
     struct AotMapping *aot_maps;
     size_t aot_map_count, aot_map_capacity;
     IrWasmJump *jumps;
+    IrWasmContext aot_ctx;
+    uint64_t aot_ctx_gen;
+    int aot_ctx_valid;
     WasmThread main_thread;
     unsigned live_threads;
     KernelProgram program; // the program it runs, prepared, until loaded
@@ -335,6 +338,8 @@ static struct {
     size_t region_count;
     uint64_t blocks, misses; // blocks entered in the images' code, and how often the interpreter ran instead
     uint64_t loaded;         // modules put into the blocks' table
+    uint32_t jit_threshold;  // 0: record on first lift; >0: record after this many interpreter hits
+    uint8_t jit_hits[4096];  // saturating per-block hit counter for runtime JIT
 } aot;
 
 // The embedder's: asks for module `module` (`sha256`, its file's name; `functions` blocks) of image
@@ -448,8 +453,7 @@ static void aot_cache_band(IrWasmContext *wasm, const WasmSpace *space, uint64_t
     uint64_t base = 0;
     const uintptr_t *load = NULL, *store = NULL;
     if (!wasm_space_find_high_band(space, address, &base, &load, &store)) return;
-    // Slot 1 holds stack/mmap near MM_ARENA_END (0x4fff...), slot 0 holds program/data.
-    unsigned slot = base >= UINT64_C(0x4f0000000000) ? 1 : 0;
+    unsigned slot = (unsigned)((base >> IR_WASM_BAND_SHIFT) & 7);
     wasm->bands[slot].base = base;
     wasm->bands[slot].load = (uint32_t)(uintptr_t)load;
     wasm->bands[slot].store = (uint32_t)(uintptr_t)store;
@@ -466,6 +470,22 @@ WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64
         const GuestMemory *memory = &aot_running->space.memory;
         if (guest_memory_prefix(memory, (GuestAddress){address}, bytes, GUEST_READ | GUEST_WRITE) == bytes)
             host = ir_wasm_access(wasm, address, size);
+    }
+    if (host && (address & 0xfffu) <= 4096u - bytes) {
+        IrWasmTlb *t = &wasm->tlb[(address >> 12) & 63];
+        uint64_t page = (address & ~UINT64_C(0xfff)) | 1u;
+        uint32_t base = host - (uint32_t)(address & 0xffffu);
+        if (t->page != page) {
+            t->page = page;
+            t->read = 0;
+            t->write = 0;
+        }
+        if (size & IR_WASM_ACCESS_STORE) {
+            t->write = base;
+            t->read = base; // write permission implies read permission
+        } else {
+            t->read = base;
+        }
     }
     if (host && aot_running && address >= WASM_SPACE_BYTES)
         aot_cache_band(wasm, &aot_running->space, address);
@@ -486,6 +506,12 @@ WASM_EXPORT("vmia_aot_counts") void vmia_aot_counts(uint64_t *out) {
 
 // Records the blocks the interpreter runs that no image has, from now on (as --debug aot-profile).
 WASM_EXPORT("vmia_aot_record") void vmia_aot_record(void) { aot.profiling = 1; }
+
+// Enables block-level runtime JIT recording with a hotness threshold (0: default 16 hits).
+WASM_EXPORT("vmia_aot_jit") void vmia_aot_jit(uint32_t threshold) {
+    aot.profiling = 1;
+    aot.jit_threshold = threshold ? threshold : 16;
+}
 
 static int in_image(const void *contents, uint64_t length);
 
@@ -626,10 +652,51 @@ static int unit_set_has(const AotProfileRegion *region, uint32_t offset) {
     return 0;
 }
 
+// Registers an anonymous/JIT executable region so its hot blocks can be compiled by AOT/JIT.
+static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc) {
+    size_t idx = 0;
+    const GuestMemory *memory = &self->space.memory;
+    if (!mm_find_region(memory, pc, &idx)) return NULL;
+    const GuestRegion *r = &memory->regions[idx];
+    uint64_t size = r->size;
+    if (!(r->permissions & GUEST_EXEC) || !size || size > (UINT64_C(16) << 20)) return NULL;
+    unsigned char *copy = malloc((size_t)size);
+    if (!copy) return NULL;
+    guest_memory_read(memory, r->start.value, copy, (size_t)size);
+    ShadowContentIdentity content = {.size = size};
+    sha256(copy, (size_t)size, content.sha256);
+    AotMapping mapping = {.key = shadow_share_content_key(&content, r->start.value, size, 0),
+                          .generation = aot.generation - 1};
+    AotProfileRegion *region = profile_region(&mapping.key);
+    if (!region && (region = profile_region_add(&mapping.key))) {
+        region->copy = copy;
+        region->source = copy;
+        region->source_size = size;
+    } else {
+        free(copy);
+    }
+    if (!region) return NULL;
+    mapping.source = region->source;
+    mapping.source_size = region->source_size;
+    if (self->aot_map_count == self->aot_map_capacity) {
+        size_t capacity = self->aot_map_capacity ? 2 * self->aot_map_capacity : 8;
+        AotMapping *grown = realloc(self->aot_maps, capacity * sizeof(*grown));
+        if (!grown) return NULL;
+        self->aot_maps = grown, self->aot_map_capacity = capacity;
+    }
+    self->aot_maps[self->aot_map_count++] = mapping;
+    return mapping_at(self, pc);
+}
+
 // A block at `pc` the interpreter is to run, for the profile: unless an image has it.
 static void profile_block(WasmProcess *self, uint64_t pc) {
+    if (aot.jit_threshold) {
+        uint8_t *h = &aot.jit_hits[(pc >> 2) & 4095];
+        if (*h < 255) ++*h;
+        if (*h < aot.jit_threshold) return;
+    }
     AotMapping *m = mapping_at(self, pc);
-    if (!m) return;
+    if (!m && !(m = jit_register_region(self, pc))) return;
     for (size_t k = 0; k < m->found_count; ++k) {
         AotImage *im;
         if (image_entry(m, pc, k, &im)) return;
@@ -798,9 +865,36 @@ WASM_EXPORT("vmia_aot_build_free") void vmia_aot_build_free(AotBuilt *built) {
     free(built);
 }
 
+// Bulk-populates empty jump-cache slots for ready modules in `region` of `im` (refactor/30 / 6e6a94af).
+static void aot_prefill_region(WasmProcess *self, const AotImage *im, uint32_t region) {
+    if (!region || region > im->image.header->region_count) return;
+    const ShadowShareRegionKey *key = &im->image.regions[region - 1];
+    const ShadowShareEntry *entries = im->image.entries;
+    size_t n = im->image.header->entry_count;
+    size_t low = 0, high = n;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        const ShadowShareEntry *e = &entries[mid];
+        if (e->fingerprint < im->fingerprint || (e->fingerprint == im->fingerprint && e->region < region))
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    for (size_t i = low; i < n; ++i) {
+        const ShadowShareEntry *e = &entries[i];
+        if (e->fingerprint != im->fingerprint || e->region != region) break;
+        if (e->code >= im->module_count || im->modules[e->code].state != MODULE_READY) continue;
+        uint64_t epc = key->start + e->offset;
+        uint32_t idx = ir_wasm_jump_slot(epc, JUMP_SLOTS - 1);
+        if (self->jumps[idx].pc == ir_wasm_jump_empty(idx))
+            self->jumps[idx] = (IrWasmJump){.pc = epc, .function = im->modules[e->code].base + e->code_bytes};
+    }
+}
+
 // The table's function of an image's block at `pc`, or 0: none, or not loaded yet.
 static uint32_t aot_function(WasmProcess *self, uint64_t pc) {
-    IrWasmJump *slot = &self->jumps[ir_wasm_jump_slot(pc, JUMP_SLOTS - 1)];
+    uint32_t idx = ir_wasm_jump_slot(pc, JUMP_SLOTS - 1);
+    IrWasmJump *slot = &self->jumps[idx];
     if (slot->pc == pc) return slot->function;
     AotMapping *m = mapping_at(self, pc);
     if (!m) return 0;
@@ -816,6 +910,7 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc) {
             if (base) vmia_aot_ready(im->first_module + module, base > 0 ? (uint32_t)base : 0);
         }
         if (im->modules[module].state != MODULE_READY) continue; // another image may have it now
+        if (slot->pc == ir_wasm_jump_empty(idx)) aot_prefill_region(self, im, m->found[k].region);
         *slot = (IrWasmJump){.pc = pc, .function = im->modules[module].base + entry->code_bytes};
         return slot->function;
     }
@@ -828,6 +923,12 @@ static void aot_start(void) {
     aot.off = setting && !strcmp(setting, "off");
     aot.stats = setting && !strcmp(setting, "stats");
     aot.profiling |= debug_option("aot-profile") != NULL;
+    const char *jit = debug_option("aot-jit");
+    if (jit) {
+        aot.profiling = 1;
+        unsigned long n = *jit ? strtoul(jit, NULL, 10) : 16;
+        aot.jit_threshold = n ? (uint32_t)n : 16;
+    }
     aot.started = 1;
     for (size_t i = 0; i < aot.image_count; ++i) aot_image_fingerprint(&aot.images[i]);
     ++aot.generation;
@@ -859,6 +960,7 @@ static int aot_process_forked(WasmProcess *self, const WasmProcess *from) {
     free(self->aot_maps);
     self->aot_maps = maps;
     self->aot_map_count = self->aot_map_capacity = from->aot_map_count;
+    self->aot_ctx_valid = 0;
     return 0;
 }
 
@@ -872,31 +974,50 @@ enum { AOT_INTERPRET = -2 };
 static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
     WasmProcess *self = t->process;
     const GuestWindow *window = &self->space.paged.view;
-    IrWasmContext context = {
-        .state = (uint32_t)(uintptr_t)&t->s, .load = (uint32_t)(uintptr_t)window->load,
-        .store = (uint32_t)(uintptr_t)window->store, .window = (uint32_t)(uintptr_t)window,
-        .jumps = (uint32_t)(uintptr_t)self->jumps, .jump_mask = JUMP_SLOTS - 1,
-    };
-    if (self->space.full_64bit) {
-        for (size_t i = 0; i < 4; ++i) {
-            uint64_t b = 0;
-            const uintptr_t *ld = NULL, *st = NULL;
-            if (!wasm_space_high_band_at(&self->space, i, &b, &ld, &st)) break;
-            unsigned slot = b >= UINT64_C(0x4f0000000000) ? 1 : 0;
-            if (!context.bands[slot].base) {
-                context.bands[slot].base = b;
-                context.bands[slot].load = (uint32_t)(uintptr_t)ld;
-                context.bands[slot].store = (uint32_t)(uintptr_t)st;
+    uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
+    if (!self->aot_ctx_valid || self->aot_ctx_gen != gen) {
+        memset(&self->aot_ctx, 0, sizeof(self->aot_ctx));
+        self->aot_ctx.load = (uint32_t)(uintptr_t)window->load;
+        self->aot_ctx.store = (uint32_t)(uintptr_t)window->store;
+        self->aot_ctx.window = (uint32_t)(uintptr_t)window;
+        self->aot_ctx.jumps = (uint32_t)(uintptr_t)self->jumps;
+        self->aot_ctx.jump_mask = JUMP_SLOTS - 1;
+        if (self->space.full_64bit) {
+            for (size_t i = 0; i < 8; ++i) {
+                uint64_t b = 0;
+                const uintptr_t *ld = NULL, *st = NULL;
+                if (!wasm_space_high_band_at(&self->space, i, &b, &ld, &st)) break;
+                unsigned slot = (unsigned)((b >> IR_WASM_BAND_SHIFT) & 7);
+                if (!self->aot_ctx.bands[slot].base) {
+                    self->aot_ctx.bands[slot].base = b;
+                    self->aot_ctx.bands[slot].load = (uint32_t)(uintptr_t)ld;
+                    self->aot_ctx.bands[slot].store = (uint32_t)(uintptr_t)st;
+                }
             }
         }
+        self->aot_ctx_gen = gen;
+        self->aot_ctx_valid = 1;
     }
+    self->aot_ctx.state = (uint32_t)(uintptr_t)&t->s;
+    *ran = 0;
     aot_running = self;
-    aot_call_import(function, &context, fuel);
+    for (;;) {
+        self->aot_ctx.fuel = 0;
+        aot_call_import(function, &self->aot_ctx, fuel);
+        int used = fuel - self->aot_ctx.fuel;
+        *ran += used;
+        aot.blocks += (uint64_t)used;
+        fuel = self->aot_ctx.fuel;
+        if (self->aot_ctx.exit.kind != IR_EXIT_JUMP || fuel <= 0 || worker.lazy_pending) break;
+        function = aot_function(self, t->s.rip);
+        if (!function) {
+            aot_running = NULL;
+            return AOT_INTERPRET;
+        }
+    }
     aot_running = NULL;
     IrExit exit;
-    ir_wasm_exit(&context, t->s.rip, &exit);
-    *ran = fuel - context.fuel;
-    aot.blocks += (uint64_t)*ran;
+    ir_wasm_exit(&self->aot_ctx, t->s.rip, &exit);
     if (exit.kind == IR_EXIT_FAULT) return AOT_INTERPRET;
     return x86_cpu_exit(&t->s, &exit);
 }
@@ -950,7 +1071,7 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
     if (x86_lift_block(b, pc, &source, &options) || worker.lazy_pending) return -1;
     // The profile has where each run of its code starts: where a block of the image (made
     // ahead of time, one block a run) would.
-    if (aot.profiling)
+    if (aot.profiling && !aot.jit_threshold)
         for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc);
     return 0;
 }
@@ -1173,6 +1294,12 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 abort();
             }
             ++aot.misses;
+            if (aot.profiling && aot.jit_threshold) profile_block(self, t->s.rip);
+            uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
+            if (t->interp.tlb_gen != gen) {
+                ir_interp_invalidate(&t->interp);
+                t->interp.tlb_gen = gen;
+            }
             IrExit exit;
             kind = ir_interp_exec(&t->interp, code, &t->s, &memory, &exit);
             if (kind == 0) kind = x86_cpu_exit(&t->s, &exit);
@@ -2477,6 +2604,7 @@ const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes
 static const DebugOptionInfo wasm_debug_options[] = {
     {"aot", "off|stats", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each"},
     {"aot-profile", NULL, "record which blocks of which files the interpreter ran that no image made ahead of time has, for vmia-aot-build (vmia_aot_profile)"},
+    {"aot-jit", "[N]", "record hot blocks after N interpreter executions (default 16), including anonymous executable pages"},
     {"core-layout", NULL, "use 47-bit core address layout (MM_ARENA..MM_ARENA_END) for 64-bit snapshot compatibility"},
     {"wayland", NULL, "with --gui: trace the display's Wayland requests on stderr"},
     {NULL, NULL, NULL},

@@ -706,6 +706,16 @@ static void string_op(Lift *l, uint8_t op) {
         go = bin(l, IR_AND, go, l->rep == 0xf3 ? zf : not1(l, zf));
     }
     flush(l); // the instruction's writes, then where it goes
+    if (l->asz == 8 && ((op & ~1u) == 0xaa || ((op & ~1u) == 0xa4 && !l->d.has_fs && !l->d.has_gs))) {
+        l->b->bulk = (IrBulkRep){
+            .kind = (op & ~1u) == 0xaa ? IR_BULK_FILL : IR_BULK_COPY,
+            .size = (uint8_t)size,
+            .df_off = (uint16_t)X86_SLOT_DF,
+            .count_off = (uint16_t)gpr(X86_RCX),
+            .dst_off = (uint16_t)gpr(X86_RDI),
+            .src_off = (uint16_t)gpr((op & ~1u) == 0xaa ? X86_RAX : X86_RSI),
+        };
+    }
     ir_term_branch(l->b, go, l->pc, l->next);
     l->ended = 1;
 }

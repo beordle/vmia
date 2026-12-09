@@ -148,11 +148,21 @@ int x86_64_wasm_accepts(const ShadowAotImage *image) {
 typedef struct {
     size_t region; // in the regions given
     uint64_t offset;
+    uint32_t order;
+    uint32_t freq;
 } Wanted;
 
 static int wanted_order(const void *x, const void *y) {
     const Wanted *a = x, *b = y;
     if (a->region != b->region) return a->region < b->region ? -1 : 1;
+    return a->offset < b->offset ? -1 : a->offset > b->offset;
+}
+
+static int wanted_hot_order(const void *x, const void *y) {
+    const Wanted *a = x, *b = y;
+    if (a->region != b->region) return a->region < b->region ? -1 : 1;
+    if (a->freq != b->freq) return a->freq > b->freq ? -1 : 1;
+    if (a->order != b->order) return a->order < b->order ? -1 : 1;
     return a->offset < b->offset ? -1 : a->offset > b->offset;
 }
 
@@ -246,12 +256,19 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
             ++stats->missing;
             continue;
         }
-        wanted[count++] = (Wanted){r, units[u].offset};
+        wanted[count++] = (Wanted){r, units[u].offset, (uint32_t)u, 1};
     }
     qsort(wanted, count, sizeof(*wanted), wanted_order);
     size_t distinct = 0;
-    for (size_t i = 0; i < count; ++i)
-        if (!distinct || wanted_order(&wanted[distinct - 1], &wanted[i])) wanted[distinct++] = wanted[i];
+    for (size_t i = 0; i < count; ++i) {
+        if (!distinct || wanted_order(&wanted[distinct - 1], &wanted[i])) {
+            wanted[distinct++] = wanted[i];
+        } else {
+            wanted[distinct - 1].freq += wanted[i].freq;
+            if (wanted[i].order < wanted[distinct - 1].order) wanted[distinct - 1].order = wanted[i].order;
+        }
+    }
+    qsort(wanted, distinct, sizeof(*wanted), wanted_hot_order);
     stats->units = distinct;
 
     unsigned char translator[32];

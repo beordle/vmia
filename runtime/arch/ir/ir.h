@@ -212,6 +212,18 @@ typedef struct IrGuest {
 
 enum { IR_BLOCK_RANGES = 8 };
 
+enum { IR_BULK_NONE = 0, IR_BULK_FILL = 1, IR_BULK_COPY = 2 };
+
+// Optional bulk-memory fast-path hint for self-looping string blocks (e.g. REP STOS/MOVS).
+typedef struct IrBulkRep {
+    uint8_t kind;       // IR_BULK_*
+    uint8_t size;       // element size in bytes (1, 2, 4, 8)
+    uint16_t df_off;    // i32 direction flag offset in guest state (0 = forward)
+    uint16_t count_off; // i64 iteration count offset in guest state
+    uint16_t dst_off;   // i64 destination address offset in guest state
+    uint16_t src_off;   // i64 source address (COPY) or fill value (FILL) offset in guest state
+} IrBulkRep;
+
 typedef struct IrBlock {
     const IrGuest *guest;
     uint64_t pc;      // the guest address of the first instruction
@@ -228,6 +240,7 @@ typedef struct IrBlock {
     IrOp *ops;
     uint32_t nops;
     IrTerm term;
+    IrBulkRep bulk;
     uint32_t op_cap, insn_cap;
     int oom; // an allocation failed: the block is not usable
 } IrBlock;
