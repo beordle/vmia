@@ -401,9 +401,6 @@ int linux_syscall_filter_install(void) {
 #ifdef SYS_msync
         SYS_msync,
 #endif
-#ifdef SYS_mlock
-        SYS_mlock,
-#endif
 #ifdef SYS_munlock
         SYS_munlock,
 #endif
@@ -1032,9 +1029,6 @@ int linux_syscall_filter_install_worker_cage(void) {
 #ifdef SYS_msync
         SYS_msync,
 #endif
-#ifdef SYS_mlock
-        SYS_mlock,
-#endif
 #ifdef SYS_munlock
         SYS_munlock,
 #endif
@@ -1285,7 +1279,7 @@ int linux_syscall_filter_install_worker_cage(void) {
     return install_allowlist(allowed, sizeof(allowed) / sizeof(allowed[0]), 1);
 }
 
-int linux_syscall_filter_harden_landlock_worker(int deny_inet) {
+int linux_syscall_filter_harden_landlock_worker(void) {
     if (debug_option("no-seccomp")) return 0;
     struct sock_filter filter[64];
     size_t n = 0;
@@ -1333,6 +1327,14 @@ int linux_syscall_filter_harden_landlock_worker(int deny_inet) {
     filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fchown, 0, 1);
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
 #endif
+#ifdef SYS_fchmod
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fchmod, 0, 1);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+#endif
+#ifdef SYS_mlock
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mlock, 0, 1);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+#endif
     // 2. Restrict kill/tgkill/rt_tgsigqueueinfo to POSIX-Ign signals only (0, SIGCHLD=17, SIGWINCH=28)
 #ifdef SYS_kill
     filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_kill, 0, 5);
@@ -1356,19 +1358,11 @@ int linux_syscall_filter_harden_landlock_worker(int deny_inet) {
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
 #endif
-    // 3. Restrict socket(2): block ALL host AF_UNIX (prevents abstract Unix socket bypass of
-    // Landlock v1..v5), AF_NETLINK, AF_PACKET, etc. When deny_inet is set, deny all socket(2).
+    // 3. Kill SYS_socket unconditionally: all socket creation routes through broker BIO_SOCKET
+    // (enforcing --egress deny, AF_INET/AF_INET6, SOCK_STREAM/SOCK_DGRAM, and 0/TCP/UDP uniformly).
 #ifdef SYS_socket
-    if (deny_inet) {
-        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 1);
-        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES);
-    } else {
-        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 4);
-        filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
-        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 2u /* AF_INET */, 2, 0);
-        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 10u /* AF_INET6 */, 1, 0);
-        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EAFNOSUPPORT);
-    }
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 1);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
 #endif
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
 
