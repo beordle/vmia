@@ -262,10 +262,25 @@ static uint64_t aot_fast_syscall(WasmA64Thread *t, uint64_t next_pc) {
     if (!t || wasm_host_kicked(&t->host) || t->task.exiting) return 0;
     if (atomic_load_explicit(&t->process->generation, memory_order_acquire) != t->aot_ctx_gen) return 0;
     uint64_t nr = t->s.x[8];
-    // lseek(62), clock_gettime(113), getpid(172), getppid(173), getuid(174),
-    // geteuid(175), getgid(176), getegid(177), gettid(178)
-    if (nr != 62 && nr != 113 && (nr < 172 || nr > 178)) return 0;
     if (atomic_load_explicit(&t->task.seccomp, memory_order_relaxed) != NULL) return 0;
+    // Try-Fast uncontended FUTEX_WAIT / FUTEX_WAIT_BITSET: if *uaddr != val, return -EAGAIN directly.
+    if (nr == 98 && ((t->s.x[1] & 0x7fu) == 0u || (t->s.x[1] & 0x7fu) == 9u) && (t->s.x[0] & 3u) == 0) {
+        uint32_t cur = 0;
+        if (guest_copy_in(&t->process->space.memory, t->s.x[0], &cur, 4) == 0 && cur != (uint32_t)t->s.x[2]) {
+            t->s.x[0] = (uint64_t)(int64_t)-11; // -EAGAIN
+            t->s.pc = next_pc;
+            return 1;
+        }
+        return 0;
+    }
+    int rootfs_fd = 0;
+#ifndef __wasm_atomics__
+    if (nr >= 63 && nr <= 66) {
+        const GuestFdResource *res = guest_fd_get(&t->process->files, (int)(int32_t)t->s.x[0]);
+        rootfs_fd = (res && res->kind == GUEST_FILE_ROOTFS);
+    }
+#endif
+    if (!wasm_aot_fast_syscall_ok_aarch64(nr, t->s.x[1], t->s.x[3], rootfs_fd)) return 0;
     GuestSyscall call = {
         .number = nr,
         .args = {t->s.x[0], t->s.x[1], t->s.x[2], t->s.x[3], t->s.x[4], t->s.x[5]},

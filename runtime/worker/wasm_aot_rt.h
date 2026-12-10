@@ -113,4 +113,201 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, void *
 void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, void *ctx, const WasmAotLiftOps *ops,
                                uint64_t *total_modules);
 
+// Returns 1 if a 64-bit Linux x86-64 syscall is strictly non-blocking (never returns KERNEL_PARK,
+// never alters VMA/page tables, never exits) and safe for in-module zero-exit dispatch (id=0x2000).
+// `rootfs_fd` is nonzero when arg0 is known to refer to a synchronous GUEST_FILE_ROOTFS regular file.
+static inline int wasm_aot_fast_syscall_ok_x86_64(uint64_t nr, uint64_t arg1, uint64_t arg2, uint64_t arg3,
+                                                  int rootfs_fd) {
+    switch (nr) {
+    case 0:   // read (regular rootfs file only)
+    case 1:   // write (regular rootfs file only)
+    case 19:  // readv (regular rootfs file only)
+    case 20:  // writev (regular rootfs file only)
+        return rootfs_fd != 0;
+    case 7:   // poll (timeout == 0 pure non-blocking check)
+        return (int32_t)arg2 == 0;
+    case 232: // epoll_wait (timeout == 0 pure non-blocking check)
+    case 281: // epoll_pwait (timeout == 0 pure non-blocking check)
+        return (int32_t)arg3 == 0;
+    case 3:   // close
+    case 4:   // stat
+    case 5:   // fstat
+    case 6:   // lstat
+    case 8:   // lseek
+    case 17:  // pread64
+    case 18:  // pwrite64
+    case 21:  // access
+    case 22:  // pipe
+    case 32:  // dup
+    case 33:  // dup2
+    case 36:  // getitimer
+    case 39:  // getpid
+    case 41:  // socket
+    case 48:  // shutdown
+    case 49:  // bind
+    case 50:  // listen
+    case 51:  // getsockname
+    case 52:  // getpeername
+    case 53:  // socketpair
+    case 54:  // setsockopt
+    case 55:  // getsockopt
+    case 63:  // uname
+    case 78:  // getdents
+    case 79:  // getcwd
+    case 89:  // readlink
+    case 95:  // umask
+    case 96:  // gettimeofday
+    case 97:  // getrlimit
+    case 98:  // getrusage
+    case 99:  // sysinfo
+    case 100: // times
+    case 102: // getuid
+    case 104: // getgid
+    case 107: // geteuid
+    case 108: // getegid
+    case 110: // getppid
+    case 111: // getpgrp
+    case 115: // getgroups
+    case 118: // getresuid
+    case 120: // getresgid
+    case 121: // getpgid
+    case 124: // getsid
+    case 125: // capget
+    case 137: // statfs
+    case 138: // fstatfs
+    case 140: // getpriority
+    case 143: // sched_getparam
+    case 145: // sched_getscheduler
+    case 146: // sched_get_priority_max
+    case 147: // sched_get_priority_min
+    case 186: // gettid
+    case 201: // time
+    case 204: // sched_getaffinity
+    case 213: // epoll_create
+    case 217: // getdents64
+    case 221: // fadvise64
+    case 224: // timer_gettime
+    case 225: // timer_getoverrun
+    case 228: // clock_gettime
+    case 229: // clock_getres
+    case 233: // epoll_ctl
+    case 262: // newfstatat
+    case 267: // readlinkat
+    case 269: // faccessat
+    case 274: // get_robust_list
+    case 283: // timerfd_create
+    case 284: // eventfd
+    case 286: // timerfd_settime
+    case 287: // timerfd_gettime
+    case 290: // eventfd2
+    case 291: // epoll_create1
+    case 292: // dup3
+    case 293: // pipe2
+    case 302: // prlimit64
+    case 309: // getcpu
+    case 318: // getrandom
+    case 324: // membarrier
+    case 332: // statx
+    case 334: // rseq
+    case 439: // faccessat2
+        return 1;
+    case 72:  // fcntl (all non-blocking cmds: exclude F_SETLKW=7 and F_OFD_SETLKW=38)
+        return arg1 != 7u && arg1 != 38u;
+    case 202: // futex (FUTEX_WAKE / FUTEX_WAKE_PRIVATE only)
+        return (arg1 & 0x7fu) == 1u;
+    default:
+        return 0;
+    }
+}
+
+// Same strictly non-blocking zero-exit syscall classifier for Linux AArch64 (asm-generic/unistd.h).
+static inline int wasm_aot_fast_syscall_ok_aarch64(uint64_t nr, uint64_t arg1, uint64_t arg3, int rootfs_fd) {
+    switch (nr) {
+    case 63:  // read (regular rootfs file only)
+    case 64:  // write (regular rootfs file only)
+    case 65:  // readv (regular rootfs file only)
+    case 66:  // writev (regular rootfs file only)
+        return rootfs_fd != 0;
+    case 22:  // epoll_pwait (timeout == 0 pure non-blocking check)
+        return (int32_t)arg3 == 0;
+    case 17:  // getcwd
+    case 19:  // eventfd2
+    case 20:  // epoll_create1
+    case 21:  // epoll_ctl
+    case 23:  // dup
+    case 24:  // dup3
+    case 43:  // statfs
+    case 44:  // fstatfs
+    case 48:  // faccessat
+    case 57:  // close
+    case 59:  // pipe2
+    case 61:  // getdents64
+    case 62:  // lseek
+    case 67:  // pread64
+    case 68:  // pwrite64
+    case 78:  // readlinkat
+    case 79:  // newfstatat
+    case 80:  // fstat
+    case 85:  // timerfd_create
+    case 86:  // timerfd_settime
+    case 87:  // timerfd_gettime
+    case 90:  // capget
+    case 100: // get_robust_list
+    case 102: // getitimer
+    case 108: // timer_gettime
+    case 109: // timer_getoverrun
+    case 113: // clock_gettime
+    case 114: // clock_getres
+    case 120: // sched_getscheduler
+    case 121: // sched_getparam
+    case 123: // sched_getaffinity
+    case 125: // sched_get_priority_max
+    case 126: // sched_get_priority_min
+    case 141: // getpriority
+    case 148: // getresuid
+    case 150: // getresgid
+    case 153: // times
+    case 155: // getpgid
+    case 156: // getsid
+    case 158: // getgroups
+    case 160: // uname
+    case 163: // getrlimit
+    case 165: // getrusage
+    case 166: // umask
+    case 168: // getcpu
+    case 169: // gettimeofday
+    case 172: // getpid
+    case 173: // getppid
+    case 174: // getuid
+    case 175: // geteuid
+    case 176: // getgid
+    case 177: // getegid
+    case 178: // gettid
+    case 179: // sysinfo
+    case 198: // socket
+    case 199: // socketpair
+    case 200: // bind
+    case 201: // listen
+    case 204: // getsockname
+    case 205: // getpeername
+    case 208: // setsockopt
+    case 209: // getsockopt
+    case 210: // shutdown
+    case 223: // fadvise64
+    case 261: // prlimit64
+    case 278: // getrandom
+    case 283: // membarrier
+    case 291: // statx
+    case 293: // rseq
+    case 439: // faccessat2
+        return 1;
+    case 25:  // fcntl (all non-blocking cmds: exclude F_SETLKW=7 and F_OFD_SETLKW=38)
+        return arg1 != 7u && arg1 != 38u;
+    case 98:  // futex (FUTEX_WAKE / FUTEX_WAKE_PRIVATE only)
+        return (arg1 & 0x7fu) == 1u;
+    default:
+        return 0;
+    }
+}
+
 #endif
