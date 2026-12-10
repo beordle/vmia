@@ -491,7 +491,17 @@ static int spawn_worker(KernelTask *parent, const DarwinHost *darwin, uint32_t j
         else {
             DarwinThreadStart start;
             result = workqueue_entry(parent, darwin, queue, &thread, job, 0, event, &start);
-            if (!result) result = darwin->thread_start(parent, &start, &thread);
+            if (!result) {
+                // Ensure newly spawned workqueue workers inherit the process's real credentials
+                // even when spawn_worker is driven by a synthetic relay/holder KernelTask.
+                KernelTask *cred_parent = parent;
+                if (!cred_parent->has_cred) {
+                    for (KernelTask *t = parent->process->tasks; t; t = t->next_task) {
+                        if (t->has_cred) { cred_parent = t; break; }
+                    }
+                }
+                result = darwin->thread_start(cred_parent, &start, &thread);
+            }
         }
     }
     if (result) {

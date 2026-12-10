@@ -1455,14 +1455,31 @@ int fixed_native_start_darwin_thread(KernelTask *parent, const DarwinThreadStart
     return result;
 }
 
+// A synthetic KernelTask used by host relay/dispatch callbacks (Mach polling, memory pressure,
+// Mach ingest) when no guest thread is currently on the stack. Inherit the process's credentials
+// from an existing guest thread so workqueue workers spawned from relay callbacks run with the
+// process's real UID/GID rather than falling back to kernel_cred_initial() (root).
+static void init_holder_task(KernelTask *holder, KernelProcess *proc) {
+    *holder = (KernelTask){.process = proc};
+    holder->work = &holder->own_work;
+    for (KernelTask *t = proc->tasks; t; t = t->next_task) {
+        if (t->has_cred) {
+            holder->cred = t->cred;
+            holder->has_cred = 1;
+            holder->secure_exec = t->secure_exec;
+            break;
+        }
+    }
+}
+
 static void relay_memory_pressure(void *context) {
     dispatch_source_t source = context;
     uint32_t notes = (uint32_t)dispatch_source_get_data(source);
     KernelProcess *proc = darwin_guest_process();
     kernel_darwin_abi_lock(proc);
     if (proc->tasks && engine.memory_pressure_source == source) {
-        KernelTask holder = {.process = proc};
-        holder.work = &holder.own_work;
+        KernelTask holder;
+        init_holder_task(&holder, proc);
         kernel_current = &holder;
         kernel_darwin_memory_pressure(&holder, &darwin_guest_primitives, notes);
         kernel_current = NULL;
@@ -1489,8 +1506,8 @@ void fixed_native_poll_mach_locked(void) {
     if (!proc->darwin.abi_lock_ready) return;
     kernel_darwin_abi_lock(proc);
     if (proc->tasks && engine.active && engine.darwin_image) {
-        KernelTask holder = {.process = proc};
-        holder.work = &holder.own_work;
+        KernelTask holder;
+        init_holder_task(&holder, proc);
         kernel_current = &holder;
         kernel_darwin_poll_mach(&holder, &darwin_guest_primitives);
         kernel_darwin_workqueue_proc_ready(&holder, &darwin_guest_primitives);
@@ -1505,8 +1522,8 @@ int fixed_native_ingest_mach(uint32_t name, uintptr_t receiver, const void *mess
     KernelProcess *proc = darwin_guest_process();
     kernel_darwin_abi_lock(proc);
     if (proc->tasks && engine.darwin_image) {
-        KernelTask holder = {.process = proc};
-        holder.work = &holder.own_work;
+        KernelTask holder;
+        init_holder_task(&holder, proc);
         kernel_current = &holder;
         accepted = kernel_darwin_ingest_mach(&holder, &darwin_guest_primitives,
                                             name, receiver, message, capacity);

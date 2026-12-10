@@ -10359,7 +10359,19 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     default: break;
     }
-    if (call.number) result = kernel_darwin_linux_syscall(task, &call);
+    if (call.number) {
+        result = kernel_darwin_linux_syscall(task, &call);
+        // XNU credentials (p_ucred) are process-wide; Linux setuid/setgid/setreuid/setregid/setgroups
+        // only update the calling task, so propagate them to all sibling threads on Darwin.
+        if (result.value == 0 &&
+            (number == 23 || number == 80 || number == 126 || number == 127 || number == 181 || number == 243)) {
+            KernelCredentials cred = *kernel_task_cred(task);
+            for (KernelTask *thread = task->process->tasks; thread; thread = thread->next_task) {
+                if (thread != task) kernel_cred_commit(thread, &cred);
+                thread->secure_exec = task->secure_exec;
+            }
+        }
+    }
     {
         uint32_t pos = task->darwin.trace_ring_pos++;
         int64_t enter_ns = task->darwin.trace_enter_ns;
