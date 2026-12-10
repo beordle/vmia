@@ -44,10 +44,14 @@ const IrGuest x86_ir_guest = {
     .slot_name = slot_name,
     .scratch_offset = X86_SLOT_XTMP,
     .scratch_size = sizeof(((X86CpuState *)0)->xtmp) + sizeof(((X86CpuState *)0)->scratch),
+    .flags_offset = X86_SLOT_CF,
+    .flags_size = 6u * sizeof(uint32_t),
     .helpers = x86_ir_helpers,
     .helper_count = X86_HELPER_COUNT,
 };
 _Static_assert(offsetof(X86CpuState, scratch) == offsetof(X86CpuState, xtmp) + 16, "the scratch is one span");
+_Static_assert(X86_SLOT_OF + sizeof(uint32_t) == X86_SLOT_CF + 6u * sizeof(uint32_t),
+               "x86 arithmetic flag slots are one contiguous span");
 
 void x86_cpu_state_init(X86CpuState *s, const X86CpuEnv *env) {
     memset(s, 0, sizeof *s);

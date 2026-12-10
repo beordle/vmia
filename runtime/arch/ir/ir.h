@@ -208,6 +208,10 @@ typedef struct IrGuest {
     // the precise-state order: what a front end passes to its helpers, and what LOAD_STATE fills
     // and STORE_STATE stores from for memory operands of more than 8 bytes.
     uint32_t scratch_offset, scratch_size;
+    // Arithmetic condition-flag slots (e.g. AArch64 N/Z/C/V, x86-64 CF..OF): cross-block liveness
+    // (ir_optimize_module) preserves their liveness across IR_LOAD/IR_STORE instead of treating
+    // memory accesses as flag reads. Zero size disables this.
+    uint32_t flags_offset, flags_size;
     // A name for the slot at `offset` (for ir_print), or NULL.
     const char *(*slot_name)(uint32_t offset);
     // Every helper its front end calls, helpers[h->id] == h (NULL where no helper has the number).
