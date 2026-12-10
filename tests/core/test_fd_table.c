@@ -110,6 +110,11 @@ int main(void) {
     assert(closes == 1 && last_closed == 1 && finalizers == 1);
     assert(guest_fd_dup_exact(&files, 0, 1, GUEST_FD_CLOEXEC) == 1);
     assert(guest_fd_get(&files, 1) == guest_fd_get(&files, 0) && closes == 1);
+    assert(!guest_file_nosigpipe(guest_fd_file(&files, 0)));
+    guest_file_set_nosigpipe(guest_fd_file(&files, 0), 1);
+    assert(guest_file_nosigpipe(guest_fd_file(&files, 0)) && guest_file_nosigpipe(guest_fd_file(&files, 1)));
+    guest_file_set_nosigpipe(guest_fd_file(&files, 1), 0);
+    assert(!guest_file_nosigpipe(guest_fd_file(&files, 0)));
     guest_fd_close_on_exec(&files);
     assert(!guest_fd_get(&files, 0) && !guest_fd_get(&files, 1));
     assert(guest_fd_get(&files, 5) && closes == 1 && finalizers == 1);
