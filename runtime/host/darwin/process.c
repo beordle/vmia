@@ -99,10 +99,13 @@ int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int s
     }
     // Everything the worker runs with is in its start record; only optional Darwin/diagnostic flags pass through.
     char *argv[] = {(char *)worker, WORKER_ROLE, NULL};
-    char *environment[10];
+    char *environment[12];
     char trace_env[256];
     char oslog_env[256];
     size_t envc = 0;
+    // Forked guest workers (e.g. launchd -> WindowServer) may initialize the host Metal.framework
+    // virtual GPU backend after fork() without exec(); set before libobjc's _objc_init() runs.
+    environment[envc++] = "OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES";
     if (getenv("ELFRUN_GRAPHICS")) environment[envc++] = "ELFRUN_GRAPHICS=1";
     if (getenv("ELFRUN_UNSANDBOXED")) environment[envc++] = "ELFRUN_UNSANDBOXED=1";
     if (cache_read_fd >= 0) environment[envc++] = "ELFRUN_SHADOW_CACHE_READ=1";

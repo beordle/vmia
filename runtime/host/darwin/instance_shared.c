@@ -18,7 +18,7 @@
 #include <sys/wait.h>
 
 // The broker channel is inherited by fork, and each call has its own reply socket.
-static int broker_channel;
+static int broker_channel = -1;
 static uint32_t death_epoch;
 
 static int member_job(unsigned operation, pid_t target, JobReply *reply) {
@@ -302,5 +302,17 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
 
 void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t host, int status) {
     kernel_instance_process_gone(&local->instance, host, status, 0, 0);
+}
+
+int darwin_instance_gpu_connect(void) {
+    if (broker_channel < 0) return -1;
+    JobReply reply;
+    int file = -1;
+    int error = instance_job_call(broker_channel, (JobRequest){.operation = JOB_GPU_CONNECT}, -1, &reply, &file);
+    if (error || file < 0) {
+        if (file >= 0) close(file);
+        return -1;
+    }
+    return file;
 }
 

@@ -29,11 +29,13 @@ cflags="$(runtime_target_cflags "$source_dir" darwin-vmia) ${EXTRA_CFLAGS:-}"
 cocoa_src=$(runtime_sources "$source_dir" display-cocoa)
 cocoa_obj="$build_dir/display_cocoa.o"
 xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -c $cocoa_src -o "$cocoa_obj"
+gpu_metal_obj="$build_dir/gpu_metal.o"
+xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -c "$source_dir/host/darwin/gpu_metal.m" -o "$gpu_metal_obj"
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
-xcrun clang -O2 -Wall -Wextra -Werror -DVMIA_HAS_COCOA -I "$source_dir" $cflags $sources "$cocoa_obj" \
+xcrun clang -O2 -Wall -Wextra -Werror -DVMIA_HAS_COCOA -I "$source_dir" $cflags $sources "$cocoa_obj" "$gpu_metal_obj" \
     -framework IOKit -framework CoreFoundation -framework CFNetwork -framework Security \
-    -framework Cocoa -framework QuartzCore -framework IOSurface -framework ImageIO -o "$build_dir/vmia"
-rm -f "$cocoa_obj"
+    -framework Cocoa -framework QuartzCore -framework IOSurface -framework ImageIO -framework Metal -o "$build_dir/vmia"
+rm -f "$cocoa_obj" "$gpu_metal_obj"
 cp "$build_dir/vmia" "$bundle/Contents/MacOS/ELFRuntimeWorker"
 codesign --force --sign - --entitlements "$source_dir/host/darwin/hv.plist" "$build_dir/vmia"
 # The sandbox grants the network on every build: whether the guest has one is the instance's egress
@@ -49,7 +51,7 @@ codesign --verify --strict "$bundle"
 metal_bundle="$build_dir/VMIAMetal.bundle"
 mkdir -p "$metal_bundle/Contents/MacOS"
 cp "$source_dir/guest/darwin/VMIAMetal/Info.plist" "$metal_bundle/Contents/Info.plist"
-xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -bundle -I "$source_dir" \
+xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -bundle -arch arm64 -arch arm64e -I "$source_dir" \
     "$source_dir/guest/darwin/VMIAMetal/VMIAMetal.m" \
     -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
     -o "$metal_bundle/Contents/MacOS/VMIAMetal"

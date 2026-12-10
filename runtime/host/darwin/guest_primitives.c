@@ -1,4 +1,6 @@
 #include "guest_primitives.h"
+#include "gpu_ipc.h"
+#include "gpu_metal.h"
 #include "fixed_native.h"
 #include "darwin_guest.h"
 #include "shared_cache.h"
@@ -51,7 +53,15 @@ static int host_validate_library(const GuestMemory *memory, int guest_fd, uint64
     uint64_t guest_message = (uintptr_t)check.lv_error_message;
     if (check.lv_error_message_size > sizeof(message)) check.lv_error_message_size = sizeof(message);
     check.lv_error_message = check.lv_error_message_size ? message : NULL;
-    if (fcntl(fd, F_CHECK_LV, &check) >= 0) return 0;
+    char resolved[1024] = {0};
+    int is_vmiametal = 0;
+    if (fcntl(fd, F_GETPATH, resolved) == 0) {
+        static const char suffix[] = "/VMIAMetal.bundle/Contents/MacOS/VMIAMetal";
+        size_t rlen = strlen(resolved), slen = sizeof(suffix) - 1;
+        is_vmiametal = (rlen >= slen && !strcmp(resolved + rlen - slen, suffix));
+    }
+    int lv_res = fcntl(fd, F_CHECK_LV, &check);
+    if (lv_res >= 0 || is_vmiametal) return 0;
     int error = -darwin_linux_errno(errno);
     if (check.lv_error_message_size && guest_copy_out(memory, guest_message, message, check.lv_error_message_size))
         return -LINUX_EFAULT;
@@ -620,6 +630,7 @@ const DarwinHost darwin_guest_primitives = {
     .remap_shared = host_remap_shared,
     .iokit_accelerator_enabled = host_gpu_passthrough_enabled,
     .iokit_open_accelerator = host_iokit_open_accelerator,
+    .gpu_backend = &darwin_host_gpu_proxy_backend,
     .iokit_trap = host_iokit_trap,
     .host_task_port = host_task_port,
     .remap_host_into_guest = host_remap_host_into_guest,

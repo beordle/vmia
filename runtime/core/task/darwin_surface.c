@@ -54,6 +54,32 @@ KernelObjectId kernel_darwin_surface_find(const DarwinAbiState *state, uint32_t 
     return surface && surface->users ? surface->object : (KernelObjectId){0};
 }
 
+int kernel_darwin_surface_backing_fd(KernelTask *task, uint64_t guest_va,
+                                     int *out_fd, uint64_t *out_offset, uint64_t *out_total_size) {
+    if (!task || !guest_va || !out_fd || !out_offset || !out_total_size) return -1;
+    Instance *instance = task->process->instance;
+    if (!instance || !instance->objects || !instance->fetch_handle) return -1;
+    uint64_t page = task->process->memory->page_size;
+    for (const DarwinSurface *s = task->process->darwin.surfaces; s; s = s->next) {
+        if (!s->users) continue;
+        uint64_t pixels_start = s->mapping + page;
+        uint64_t pixels_end = s->mapping + s->length;
+        if (guest_va >= pixels_start && guest_va < pixels_end) {
+            KernelObjectKey key;
+            int64_t handle = -1;
+            if (kernel_object_key(instance->objects, s->object, &key) ||
+                key.kind != KERNEL_OBJECT_DARWIN_SURFACE ||
+                instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle))
+                return -1;
+            *out_fd = (int)handle;
+            *out_offset = 2 * page + (guest_va - pixels_start);
+            *out_total_size = key.key[1];
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static void surface_info(const GuestMemory *memory, const DarwinSurface *surface, DarwinSurfaceInfo *info) {
     const DarwinSurfaceLayout *layout = &surface->layout;
     uint32_t id = surface_id(surface);
