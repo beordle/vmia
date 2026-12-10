@@ -26,6 +26,7 @@ typedef struct Lift {
     uint8_t direct; // the terminator is a direct jump or conditional branch (jump, branch): a superblock may go on
     uint8_t legacy; // guest_isa_action said GUEST_ISA_LEGACY (LZCNT and TZCNT run as BSR and BSF)
     uint8_t inline_float; // X86LiftOptions.inline_float
+    uint8_t compat; // 32-bit compatibility mode (CS 0x23)
     // What the current instruction writes to the state, put when it ends (the precise-state
     // order, ir.h), and what the block's earlier ones left in a slot: reads of a slot see both.
     // Each slot is always accessed with one type (a register i64, a flag i32, an XMM register v128).

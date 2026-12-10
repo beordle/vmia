@@ -185,9 +185,10 @@ typedef enum {
 typedef enum { IR_HINT_NONE, IR_HINT_CALL, IR_HINT_RETURN } IrJumpHint;
 
 typedef struct IrTerm {
-    uint8_t kind; // IrTermKind
-    uint8_t hint; // IrJumpHint
-    uint8_t trap; // IrTrapKind
+    uint8_t kind;     // IrTermKind
+    uint8_t hint;     // IrJumpHint
+    uint8_t trap;     // IrTrapKind
+    uint8_t no_chain; // 1 when the exit may change execution mode (far jump / IRETQ)
     uint32_t insn;
     IrValue cond, target;
     uint64_t pc, pc_false, info;
@@ -242,6 +243,7 @@ typedef struct IrBlock {
     IrTerm term;
     IrBulkRep bulk;
     uint32_t op_cap, insn_cap;
+    uint8_t compat; // 1 when guest addresses are 32-bit (< 4 GiB)
     int oom; // an allocation failed: the block is not usable
 } IrBlock;
 
