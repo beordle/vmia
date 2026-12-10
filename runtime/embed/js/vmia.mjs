@@ -139,6 +139,7 @@ export class Vmia {
     const imports = {wasi_snapshot_preview1: vmia.#wasi(), vmia: {
       aot_load: (number, sha256, functions, image) => vmia.#aotLoad(number, sha256, functions, image),
       aot_call: trampoline.instance.exports.call,
+      aot_jit: (ptr, len, functions) => vmia.#aotJit(ptr, len, functions),
       snapshot_size: () => vmia.#snapshotSize,
       snapshot_read: (offset, length, dstPtr) => vmia.#onSnapshotRead(offset, length, dstPtr),
       snapshot_base_open: (urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) =>
@@ -905,6 +906,26 @@ export class Vmia {
         refused: word(6)};
     } finally {
       this.#exports.vmia_aot_build_free(built);
+    }
+  }
+
+  // Direct in-worker JIT: compiles a Wasm module emitted by arch/ir/wasm.c into #table and
+  // returns its base table slot (or 0 if compilation/instantiation fails).
+  #aotJit(ptr, len, functions) {
+    if (!len || !functions) return 0;
+    const bytes = this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + (len >>> 0));
+    const imports = base => ({vmia: {
+      memory: this.#memory ?? this.#exports.memory, table: this.#table,
+      base: new WebAssembly.Global({value: 'i32', mutable: false}, base),
+      helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op, access: this.#exports.vmia_aot_access,
+    }});
+    try {
+      const compiled = new WebAssembly.Module(bytes);
+      const base = this.#table.grow(functions);
+      new WebAssembly.Instance(compiled, imports(base));
+      return base;
+    } catch {
+      return 0;
     }
   }
 
