@@ -1564,6 +1564,20 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 }
                 return;
             }
+            // Apple Silicon EL0 system registers used by Darwin dyld/libSystem:
+            // S3_4_C15_C10_6 (monotonic timebase) and S3_6_C15_C1_5 (APRR/TPRO).
+            if (sysop == 0xd53cfac0u || sysop == 0xd53ef1a0u) {
+                RegPlan plan = {0};
+                plan_add(&plan, 0, raw_rd, RU_WRITE);
+                emit_wrapped_plain(c, insn, &plan);
+                return;
+            }
+            if (sysop == 0xd51ef1a0u) {
+                RegPlan plan = {0};
+                plan_add(&plan, 0, raw_rd, RU_READ);
+                emit_wrapped_plain(c, insn, &plan);
+                return;
+            }
         }
     }
     AArch64Decoded d;
