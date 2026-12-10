@@ -2614,10 +2614,19 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 save_regs(t);
                 call_from_regs(t);
                 uint64_t nr = t->call.number;
-                end = system_call(t);
-                if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 28 || nr == 30 || nr == 56 ||
-                    nr == 57 || nr == 58 || nr == 59 || nr == 67 || nr == 322)
-                    invalidate(self, 0, 0);
+                if (tls_worker_id != 0 && worker.instance.instance.gpu &&
+                    (nr == 16 || nr == 3 || nr == 60 || nr == 231)) {
+                    // Worker 0 owns the browser's WebGPU/WebGL2 handles; migrate this thread to
+                    // Worker 0 and re-execute the syscall there so GPU ioctl/close/exit hit real GL/VK.
+                    t->s.rip -= 2;
+                    t->sched.pin_worker0 = 1;
+                    end = KERNEL_SLICE_YIELD;
+                } else {
+                    end = system_call(t);
+                    if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 28 || nr == 30 || nr == 56 ||
+                        nr == 57 || nr == 58 || nr == 59 || nr == 67 || nr == 322)
+                        invalidate(self, 0, 0);
+                }
             }
         } else if (kind == X86_EXIT_TRAP) {
             int fault[2] = {(int)t->s.exit_info[0], (int32_t)t->s.exit_info[1]};
@@ -3756,7 +3765,7 @@ int instance_start(const RunSpec *spec) {
     if (ir_cache_init(&worker.cache, CACHE_BITS, CACHE_BUDGET)) return fail("no memory for the block cache");
     if (spec->gpu != RUN_GPU_OFF) {
         int want_force = spec->gpu == RUN_GPU_ON;
-        if (want_force || wasm_gl_available()) {
+        if (want_force || wasm_gl_available() || wasm_vk_available()) {
             const char *gpu_error = start_gpu();
             if (gpu_error && want_force) {
                 fprintf(stderr, "vmia: --gpu: %s\n", gpu_error);

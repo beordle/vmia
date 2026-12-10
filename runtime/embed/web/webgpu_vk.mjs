@@ -464,14 +464,16 @@ export class WebGPUVk {
       const range = Number(b.range) || (buf.size - off);
       entries.push({binding: b.binding, resource: {buffer: buf.gpu, offset: off, size: range}});
     }
-    const group = this.#device.createBindGroup({
-      layout: p.pipeline.getBindGroupLayout(0),
-      entries,
-    });
     const enc = this.#device.createCommandEncoder();
     const pass = enc.beginComputePass();
     pass.setPipeline(p.pipeline);
-    pass.setBindGroup(0, group);
+    if (entries.length > 0) {
+      const group = this.#device.createBindGroup({
+        layout: p.pipeline.getBindGroupLayout(0),
+        entries,
+      });
+      pass.setBindGroup(0, group);
+    }
     pass.dispatchWorkgroups(gx, gy, gz);
     pass.end();
     this.#device.queue.submit([enc.finish()]);
@@ -543,7 +545,7 @@ export class WebGPUVk {
       },
       vk_destroy_shader: id => this.destroyShader(id >>> 0),
       vk_create_compute_pipeline: (pipeId, shaderId, entryPtr, entryLen) => {
-        const entry = UTF8_DECODER.decode(u8().subarray(entryPtr >>> 0, (entryPtr >>> 0) + (entryLen >>> 0))) || 'main';
+        const entry = UTF8_DECODER.decode(u8().slice(entryPtr >>> 0, (entryPtr >>> 0) + (entryLen >>> 0))) || 'main';
         return this.createComputePipeline(pipeId >>> 0, shaderId >>> 0, entry);
       },
       vk_destroy_pipeline: id => this.destroyPipeline(id >>> 0),

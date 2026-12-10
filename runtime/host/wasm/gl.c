@@ -56,7 +56,8 @@ const HostGlContexts *wasm_gl_contexts(void) {
 }
 
 int wasm_gl_available(void) {
-    uint32_t probe = gl_context_create(3, 0, 0);
+    // Pass shared=1 so WebGPUGl (which returns 0 for shared=0 virgl probes) reports available.
+    uint32_t probe = gl_context_create(3, 0, 1);
     if (!probe) return 0;
     gl_context_destroy(probe);
     return 1;
