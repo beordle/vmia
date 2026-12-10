@@ -1511,6 +1511,7 @@ static void darwin_mach_pop(DarwinAbiState *state, const DarwinHost *darwin, Dar
     port->messages = packet->next;
     if (!port->messages) port->last_message = NULL;
     --port->message_count;
+    if (port->channel_owner) state->mach_poll_dirty = 1;
     darwin_mach_release_objects(state, &packet->objects);
     if (packet->forwarded) {
         darwin->display_discard(packet->forwarded);
@@ -2167,6 +2168,7 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
         if (guest_copy_out(memory, args[6], &previous, sizeof(previous))) return DARWIN_KERN_INVALID_ADDRESS;
         if (msgid == MACH_NOTIFY_DEAD_NAME) {
             port->dead_name_notify = notify;
+            if (notify) state->mach_poll_dirty = 1;
             if (notify && (port->kind == DARWIN_PORT_DEAD ||
                            (port->kind == DARWIN_PORT_REMOTE && port->channel && state->channels &&
                             kernel_channel_is_dead(state->channels, port->channel))))
@@ -2174,6 +2176,7 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
         } else if (msgid == MACH_NOTIFY_NO_SENDERS) {
             port->no_senders_notify = notify;
             port->no_senders_sync = (uint32_t)args[3];
+            if (notify) state->mach_poll_dirty = 1;
             uint32_t mscount = 0;
             if (notify && !port->send_refs && !port->message_count && port->channel && state->channels &&
                 !kernel_channel_ready(state->channels, port->channel) &&
@@ -2574,13 +2577,19 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
     if (!state->channels) return;
     if (state->polling_mach) {
         state->poll_mach_again = 1;
+        state->mach_poll_dirty = 1;
         return;
     }
+    uint64_t seq = kernel_channels_activity_seq(state->channels) + 1;
+    if (!state->mach_poll_dirty && seq == state->last_mach_poll_seq) return;
     state->polling_mach = 1;
     unsigned char *message = NULL;
     size_t capacity = sizeof(DarwinMachEnvelope) + MACH_MESSAGE_MAX;
     do {
         state->poll_mach_again = 0;
+        seq = kernel_channels_activity_seq(state->channels) + 1;
+        state->mach_poll_dirty = 0;
+        state->last_mach_poll_seq = seq;
         for (size_t i = 0; i < state->port_slots; ++i) {
             DarwinPort *port = darwin_port_at(state, i);
             if (port->dead_name_notify && port->kind == DARWIN_PORT_REMOTE && port->channel &&
@@ -3121,7 +3130,10 @@ static int darwin_mach_send_channel(KernelTask *task, const DarwinHost *darwin,
         else darwin_mach_forget_unreferenced(state, moved);
     }
     for (uint32_t i = 0; i < moves.send_onces; ++i) darwin_mach_forget_unreferenced(state, moves.send_once[i]);
-    for (uint32_t i = 0; i < moves.receives; ++i) darwin_mach_finish_move(state, darwin, moves.receive[i]);
+    for (uint32_t i = 0; i < moves.receives; ++i) {
+        darwin_mach_finish_move(state, darwin, moves.receive[i]);
+        state->mach_poll_dirty = 1;
+    }
     if (port->kind == DARWIN_PORT_RECEIVE) kernel_darwin_poll_mach(task, darwin);
     darwin_mach_forget_unreferenced(state, port);
     Instance *instance = task->process->instance;
@@ -3153,7 +3165,10 @@ static int darwin_mach_send_wait(KernelTask *task, const DarwinHost *darwin,
     // immediately on full queues (e.g. non-blocking os_log) instead of stalling callers;
     // when MACH_SEND_NOTIFY (0x80) is set, arm MACH_NOTIFY_SEND_POSSIBLE on the port.
     if ((options & MACH_SEND_TIMEOUT) && !timeout) {
-        if ((options & 0x80u) && port->send_possible_notify) port->send_possible_armed = 1;
+        if ((options & 0x80u) && port->send_possible_notify) {
+            port->send_possible_armed = 1;
+            task->process->darwin.mach_poll_dirty = 1;
+        }
         goto out;
     }
     const int64_t deadline = options & MACH_SEND_TIMEOUT ? kernel_clock_monotonic_ns() + (int64_t)timeout * 1000000 : -1;
@@ -3835,7 +3850,10 @@ static int darwin_port_set_attributes(KernelTask *task, const DarwinHost *darwin
     if (!reply.result && request.flavor == MACH_PORT_LIMITS_INFO) {
         // Lowering the limit constrains future sends. It never discards already queued messages.
         port->queue_limit = request.limit;
-        if (port->channel_owner) kernel_darwin_poll_mach(task, darwin);
+        if (port->channel_owner) {
+            task->process->darwin.mach_poll_dirty = 1;
+            kernel_darwin_poll_mach(task, darwin);
+        }
     }
     return DARWIN_KERN_SUCCESS;
 }

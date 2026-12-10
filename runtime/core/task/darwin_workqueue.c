@@ -161,14 +161,113 @@ static uint32_t take_job(DarwinWorkqueue *queue) {
     return 0;
 }
 
-static inline void event_note_used(DarwinWorkqueue *queue, const DarwinWorkqueueEvent *slot) {
-    size_t idx = (size_t)(slot - queue->events);
-    if (idx + 1 > queue->event_high_water) queue->event_high_water = idx + 1;
+static inline size_t event_hash_bucket(uint64_t workloop, int16_t filter, uint64_t ident) {
+    uint64_t h = workloop ^ ((uint64_t)(uint16_t)filter * UINT64_C(0x9e3779b97f4a7c15)) ^
+                 (ident * UINT64_C(0xbf58476d1ce4e5b9));
+    h ^= h >> 30;
+    h *= UINT64_C(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    return (size_t)(h & (DARWIN_WORKQ_HASH_SIZE - 1));
+}
+
+static inline size_t mach_hash_bucket(uint64_t ident) {
+    uint64_t h = ident * UINT64_C(0x9e3779b97f4a7c15);
+    h ^= h >> 32;
+    return (size_t)(h & (DARWIN_WORKQ_HASH_SIZE - 1));
+}
+
+static inline void hash_insert(uint16_t table[DARWIN_WORKQ_HASH_SIZE], size_t bucket, uint16_t val) {
+    const size_t mask = DARWIN_WORKQ_HASH_SIZE - 1;
+    for (size_t i = bucket;; i = (i + 1) & mask) {
+        if (!table[i] || table[i] == val) {
+            table[i] = val;
+            return;
+        }
+    }
+}
+
+static void event_hash_remove(DarwinWorkqueue *queue, uint16_t val, size_t bucket) {
+    const size_t mask = DARWIN_WORKQ_HASH_SIZE - 1;
+    size_t i = bucket;
+    while (queue->event_hash[i] && queue->event_hash[i] != val) i = (i + 1) & mask;
+    if (queue->event_hash[i] != val) return;
+    size_t hole = i;
+    for (size_t next = (hole + 1) & mask; queue->event_hash[next]; next = (next + 1) & mask) {
+        const DarwinWorkqueueEvent *ev = &queue->events[queue->event_hash[next] - 1];
+        size_t ideal = event_hash_bucket(ev->workloop, ev->event.filter, ev->event.ident);
+        if (((next - ideal) & mask) >= ((next - hole) & mask)) {
+            queue->event_hash[hole] = queue->event_hash[next];
+            hole = next;
+        }
+    }
+    queue->event_hash[hole] = 0;
+}
+
+static void mach_hash_remove(DarwinWorkqueue *queue, uint16_t val, size_t bucket) {
+    const size_t mask = DARWIN_WORKQ_HASH_SIZE - 1;
+    size_t i = bucket;
+    while (queue->mach_hash[i] && queue->mach_hash[i] != val) i = (i + 1) & mask;
+    if (queue->mach_hash[i] != val) return;
+    size_t hole = i;
+    for (size_t next = (hole + 1) & mask; queue->mach_hash[next]; next = (next + 1) & mask) {
+        const DarwinWorkqueueEvent *ev = &queue->events[queue->mach_hash[next] - 1];
+        size_t ideal = mach_hash_bucket(ev->event.ident);
+        if (((next - ideal) & mask) >= ((next - hole) & mask)) {
+            queue->mach_hash[hole] = queue->mach_hash[next];
+            hole = next;
+        }
+    }
+    queue->mach_hash[hole] = 0;
 }
 
 static inline void event_trim_high_water(DarwinWorkqueue *queue) {
     while (queue->event_high_water && !queue->events[queue->event_high_water - 1].event.filter)
         --queue->event_high_water;
+}
+
+static DarwinWorkqueueEvent *event_alloc_slot(DarwinWorkqueue *queue) {
+    while (queue->free_count) {
+        uint16_t idx = queue->free_slots[--queue->free_count];
+        if (idx < DARWIN_WORKQ_EVENTS_MAX && !queue->events[idx].event.filter)
+            return &queue->events[idx];
+    }
+    if (queue->event_high_water < DARWIN_WORKQ_EVENTS_MAX)
+        return &queue->events[queue->event_high_water];
+    return NULL;
+}
+
+static void event_index_add(DarwinWorkqueue *queue, const DarwinWorkqueueEvent *slot) {
+    uint16_t idx = (uint16_t)(slot - queue->events);
+    uint16_t val = (uint16_t)(idx + 1);
+    if ((size_t)idx + 1 > queue->event_high_water) queue->event_high_water = (size_t)idx + 1;
+    hash_insert(queue->event_hash, event_hash_bucket(slot->workloop, slot->event.filter, slot->event.ident), val);
+    if (slot->event.filter == EVFILT_MACHPORT)
+        hash_insert(queue->mach_hash, mach_hash_bucket(slot->event.ident), val);
+}
+
+static void event_clear_slot(DarwinWorkqueue *queue, DarwinWorkqueueEvent *slot) {
+    if (!slot->event.filter) return;
+    uint16_t idx = (uint16_t)(slot - queue->events);
+    uint16_t val = (uint16_t)(idx + 1);
+    event_hash_remove(queue, val, event_hash_bucket(slot->workloop, slot->event.filter, slot->event.ident));
+    if (slot->event.filter == EVFILT_MACHPORT)
+        mach_hash_remove(queue, val, mach_hash_bucket(slot->event.ident));
+    *slot = (DarwinWorkqueueEvent){0};
+    if (queue->free_count < DARWIN_WORKQ_EVENTS_MAX)
+        queue->free_slots[queue->free_count++] = idx;
+    event_trim_high_water(queue);
+}
+
+static DarwinWorkqueueEvent *event_hash_find(DarwinWorkqueue *queue, uint64_t workloop,
+                                             int16_t filter, uint64_t ident, uint64_t udata) {
+    const size_t mask = DARWIN_WORKQ_HASH_SIZE - 1;
+    for (size_t i = event_hash_bucket(workloop, filter, ident); queue->event_hash[i]; i = (i + 1) & mask) {
+        DarwinWorkqueueEvent *slot = &queue->events[queue->event_hash[i] - 1];
+        if (slot->workloop == workloop && slot->event.filter == filter && slot->event.ident == ident &&
+            (!(slot->event.flags & EV_UDATA_SPECIFIC) || slot->event.udata == udata))
+            return slot;
+    }
+    return NULL;
 }
 
 static void refresh_process_watch(KernelProcess *process, DarwinWorkqueueEvent *event) {
@@ -180,8 +279,7 @@ static void refresh_process_watch(KernelProcess *process, DarwinWorkqueueEvent *
     event->pending = pending.events != 0;
     if (pending.ended && !pending.events) {
         kernel_ptable_unwatch(table, process->pid, event->process_watch);
-        *event = (DarwinWorkqueueEvent){0};
-        event_trim_high_water(&process->darwin.workqueue);
+        event_clear_slot(&process->darwin.workqueue, event);
     }
 }
 
@@ -456,16 +554,14 @@ static void consume_event(KernelProcess *process, DarwinWorkqueueEvent *event) {
         KernelProcessTable *table = kernel_cred_table(process);
         if (event->lifecycle.ended || (event->event.flags & EV_ONESHOT)) {
             kernel_ptable_unwatch(table, process->pid, event->process_watch);
-            *event = (DarwinWorkqueueEvent){0};
-            event_trim_high_water(&process->darwin.workqueue);
+            event_clear_slot(&process->darwin.workqueue, event);
             return;
         }
         kernel_ptable_ack_process_events(table, process->pid, event->process_watch, event->lifecycle.revision);
         event->pending = 0;
     }
     if (event->event.flags & EV_ONESHOT) {
-        *event = (DarwinWorkqueueEvent){0};
-        event_trim_high_water(&process->darwin.workqueue);
+        event_clear_slot(&process->darwin.workqueue, event);
     } else {
         if ((event->event.flags & EV_CLEAR) || event->event.filter == EVFILT_MEMORYSTATUS ||
             event->event.filter == EVFILT_WORKLOOP)
@@ -655,8 +751,7 @@ static int change_sync_waiter(KernelTask *task, const DarwinHost *darwin, uint64
     if (event->flags & EV_DELETE) {
         if (!slot) return -LINUX_ENOENT;
         if (slot->sync_waiter) kernel_blocker_signal(slot->sync_waiter, 0);
-        *slot = (DarwinWorkqueueEvent){0};
-        event_trim_high_water(&task->process->darwin.workqueue);
+        event_clear_slot(&task->process->darwin.workqueue, slot);
         workloop_gc(task->process);
         return 0;
     }
@@ -667,7 +762,7 @@ static int change_sync_waiter(KernelTask *task, const DarwinHost *darwin, uint64
         if (!empty) return -LINUX_ENOSPC;
         slot = empty;
         *slot = (DarwinWorkqueueEvent){.event = *event, .workloop = workloop};
-        event_note_used(&task->process->darwin.workqueue, slot);
+        event_index_add(&task->process->darwin.workqueue, slot);
     }
     if (!wait) {
         slot->event.fflags |= NOTE_WL_SYNC_WAKE;
@@ -754,26 +849,14 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
     } else if (event.filter != EVFILT_USER && event.filter != EVFILT_MEMORYSTATUS) {
         return -LINUX_EOPNOTSUPP;
     }
-    DarwinWorkqueueEvent *found = NULL, *empty = NULL;
-    for (size_t i = 0; i < queue->event_high_water; ++i) {
-        DarwinWorkqueueEvent *slot = &queue->events[i];
-        if (!slot->event.filter) {
-            if (!empty) empty = slot;
-        } else if (slot->workloop == workloop && slot->event.filter == event.filter && slot->event.ident == event.ident &&
-                   (!(slot->event.flags & EV_UDATA_SPECIFIC) || slot->event.udata == event.udata)) {
-            found = slot;
-            break;
-        }
-    }
-    if (!found && !empty && queue->event_high_water < sizeof(queue->events) / sizeof(queue->events[0]))
-        empty = &queue->events[queue->event_high_water];
+    DarwinWorkqueueEvent *found = event_hash_find(queue, workloop, event.filter, event.ident, event.udata);
+    DarwinWorkqueueEvent *empty = found ? NULL : event_alloc_slot(queue);
     if (sync) return change_sync_waiter(task, darwin, workloop, &event, found, empty);
     if (event.flags & EV_DELETE) {
         if (!found) return workloop && (event.flags & EV_ADD) ? 0 : -LINUX_ENOENT;
         if (found->process_watch)
             kernel_ptable_unwatch(kernel_cred_table(task->process), task->process->pid, found->process_watch);
-        *found = (DarwinWorkqueueEvent){0};
-        event_trim_high_water(queue);
+        event_clear_slot(queue, found);
         if (workloop) workloop_gc(task->process);
         return 0;
     }
@@ -802,7 +885,7 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         found->event.flags &= EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC;
         if (event.filter == EVFILT_USER) found->event.fflags = user_notes;
         found->enabled = 1;
-        event_note_used(queue, found);
+        event_index_add(queue, found);
     }
     if (!found) return -LINUX_ENOENT;
     if (event.flags & EV_ENABLE) found->enabled = 1;
@@ -974,18 +1057,31 @@ void kernel_darwin_workqueue_proc_reset(KernelProcess *process) {
 void kernel_darwin_workqueue_mach_ready(KernelTask *task, const DarwinHost *darwin,
                                        uint32_t name) {
     DarwinWorkqueue *queue = &task->process->darwin.workqueue;
-    for (size_t i = 0; i < queue->event_high_water; ++i)
-        if (queue->events[i].event.filter == EVFILT_MACHPORT && queue->events[i].event.ident == name)
-            queue->events[i].pending = 1;
+    const size_t mask = DARWIN_WORKQ_HASH_SIZE - 1;
+    for (size_t i = mach_hash_bucket(name); queue->mach_hash[i]; i = (i + 1) & mask) {
+        DarwinWorkqueueEvent *slot = &queue->events[queue->mach_hash[i] - 1];
+        if (slot->event.filter == EVFILT_MACHPORT && slot->event.ident == name)
+            slot->pending = 1;
+    }
     dispatch_pending_event(task, darwin);
 }
 
 void kernel_darwin_workqueue_mach_removed(DarwinAbiState *state, uint32_t name) {
     DarwinWorkqueue *queue = &state->workqueue;
-    for (size_t i = 0; i < queue->event_high_water; ++i)
-        if (queue->events[i].event.filter == EVFILT_MACHPORT && queue->events[i].event.ident == name)
-            queue->events[i] = (DarwinWorkqueueEvent){0};
-    event_trim_high_water(queue);
+    const size_t mask = DARWIN_WORKQ_HASH_SIZE - 1;
+    const size_t start = mach_hash_bucket(name);
+    for (;;) {
+        DarwinWorkqueueEvent *match = NULL;
+        for (size_t i = start; queue->mach_hash[i]; i = (i + 1) & mask) {
+            DarwinWorkqueueEvent *slot = &queue->events[queue->mach_hash[i] - 1];
+            if (slot->event.filter == EVFILT_MACHPORT && slot->event.ident == name) {
+                match = slot;
+                break;
+            }
+        }
+        if (!match) break;
+        event_clear_slot(queue, match);
+    }
 }
 
 void kernel_darwin_memory_pressure(KernelTask *task, const DarwinHost *darwin,
