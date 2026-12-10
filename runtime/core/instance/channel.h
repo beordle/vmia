@@ -267,6 +267,8 @@ int kernel_channel_is_dead(KernelChannels *channels, uint32_t channel);
 void kernel_channel_sender_add(KernelChannels *channels, uint32_t channel);
 void kernel_channel_sender_drop(KernelChannels *channels, uint32_t channel);
 int kernel_channel_no_senders(const KernelChannels *channels, uint32_t channel, uint32_t *mscount);
+// O(1) lock-free check: whether a non-blocking send to `channel` currently has room.
+int kernel_channel_can_send(const KernelChannels *channels, uint32_t channel);
 // This process's listener, told after a thread of this process queued a message on any channel
 // (and after an abort or shut): a receiver's poll in this process wakes from it.
 void kernel_channel_listen(KernelChannels *channels, void (*listener)(void *context, uint32_t channel),

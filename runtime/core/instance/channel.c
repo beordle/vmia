@@ -525,7 +525,7 @@ static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint6
     int error = 0;
     kernel_channel_lock(channels);
     if (kind == MESSAGE_ONE_WAY && nonblock) {
-        const unsigned max_per_channel = KERNEL_CHANNEL_SLOTS >= 1024 ? 128 : 64;
+        const unsigned max_per_channel = KERNEL_CHANNEL_SLOTS >= 2048 ? 512 : KERNEL_CHANNEL_SLOTS >= 1024 ? 128 : 64;
         const unsigned global_slot_reserve = KERNEL_CHANNEL_SLOTS >= 256 ? 64 : 1;
         KernelChannel *ch = channel_of(channels, handle);
         unsigned per_chan = ch ? atomic_load_explicit(&ch->queued_count, memory_order_relaxed) : 0;
@@ -997,6 +997,22 @@ int kernel_channel_no_senders(const KernelChannels *channels, uint32_t handle, u
     if (atomic_load_explicit(&ch->send_count, memory_order_acquire) != 0) return 0;
     if (mscount) *mscount = made;
     return 1;
+}
+
+int kernel_channel_can_send(const KernelChannels *channels, uint32_t handle) {
+    if (!channels || !handle) return 1;
+    uint32_t index = (handle & HANDLE_INDEX_MASK) - 1;
+    if (index >= KERNEL_CHANNELS) return 0;
+    const KernelChannel *ch = &channels->area->channels[index];
+    if (atomic_load_explicit(&ch->state, memory_order_acquire) != KERNEL_CHANNEL_OPEN ||
+        ch->generation != (handle >> HANDLE_INDEX_BITS))
+        return 0;
+    const unsigned max_per_channel = KERNEL_CHANNEL_SLOTS >= 2048 ? 512 : KERNEL_CHANNEL_SLOTS >= 1024 ? 128 : 64;
+    const unsigned global_slot_reserve = KERNEL_CHANNEL_SLOTS >= 256 ? 64 : 1;
+    unsigned per_chan = atomic_load_explicit(&ch->queued_count, memory_order_relaxed);
+    unsigned used = atomic_load_explicit(&channels->area->used_slots, memory_order_relaxed);
+    unsigned free_slots = used < KERNEL_CHANNEL_SLOTS ? KERNEL_CHANNEL_SLOTS - used : 0;
+    return per_chan < max_per_channel && free_slots > global_slot_reserve;
 }
 
 void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t host) {
