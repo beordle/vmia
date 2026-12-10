@@ -1193,6 +1193,7 @@ export class AotTier2Scheduler {
   #byOwner = new Map();     // owner -> Map(region header -> {region, profile, bytes, cpu, owner})
   #superByOwner = new Map(); // owner -> {imageNumber, units}
   #unitsByOwner = new Map(); // owner -> approximate recorded units
+  #t1CountByOwner = new Map(); // owner -> number of Tier-1 images recorded
   #dirtyOwners = new Set();
   #prevBlocks = 0;
   #prevCross = 0;
@@ -1213,15 +1214,17 @@ export class AotTier2Scheduler {
     regs.set(request.region, {...request, profile, owner});
     const added = (request.profile.match(/^unit /gm) ?? []).length;
     this.#unitsByOwner.set(owner, (this.#unitsByOwner.get(owner) ?? 0) + added);
+    this.#t1CountByOwner.set(owner, (this.#t1CountByOwner.get(owner) ?? 0) + 1);
     this.#dirtyOwners.add(owner);
   }
 
   #ownerReady(owner) {
-    if (!this.#dirtyOwners.has(owner) || (this.#byOwner.get(owner)?.size ?? 0) < 2) return false;
+    if (!this.#dirtyOwners.has(owner) || (this.#t1CountByOwner.get(owner) ?? 0) < 2) return false;
     const cur = this.#unitsByOwner.get(owner) ?? 0;
     const prev = this.#superByOwner.get(owner)?.units ?? 0;
-    // First Super-Module builds immediately; subsequent rebuilds require >= 25% growth to prevent thrashing.
-    return prev === 0 || cur >= prev + Math.max(256, Math.floor(prev / 4));
+    // First Super-Module builds immediately; subsequent rebuilds require >= 25% growth (min 32,
+    // max 2048 blocks) so both small static binaries and 50k-block desktop apps keep consolidating.
+    return prev === 0 || cur >= prev + Math.max(32, Math.min(2048, Math.floor(prev / 4)));
   }
 
   #pickOwner(vmia) {

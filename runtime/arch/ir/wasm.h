@@ -56,7 +56,7 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 7,             // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 8,             // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
@@ -90,7 +90,7 @@ typedef struct IrWasmContext {
     uint32_t jumps;     // the jump cache's address: jump_mask + 1 IrWasmJump
     uint32_t jump_mask; // a power of two less one
     int32_t fuel;       // written as a block leaves: the fuel it had left (blocks not run)
-    uint32_t reserved;
+    uint32_t page_gen;  // nonzero process+mapping generation; 0 forces cache invalidation on entry
     struct {
         uint8_t kind;  // IrExitKind
         uint8_t code;  // IR_EXIT_TRAP: IrTrapKind; IR_EXIT_FAULT: IrFault

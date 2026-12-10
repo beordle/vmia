@@ -120,6 +120,7 @@ static const unsigned lane_shr_u[4] = {0x6d, 0x8d, 0xad, 0xcd};
 enum {
     FN_HELPER = 0, FN_OP = 1, FN_ACCESS = 2, IMPORTED_FUNCTIONS = 3,
     TYPE_BLOCK = 0, TYPE_HELPER = 1, TYPE_OP = 2, TYPE_ACCESS = 3, TYPE_LEAVE = 4, TYPE_INTERNAL = 5,
+    TYPE_PC_LOOKUP = 6,
 };
 
 // ---- A block's function --------------------------------------------------------------------------------
@@ -712,18 +713,34 @@ enum {
     G_RAS_FN0 = 2,
     G_RAS_PC1 = 3,
     G_RAS_FN1 = 4,
-    G_STK_CHUNK = 5,
-    G_STK_BASE = 6,
-    G_TLS_CHUNK = 7,
-    G_TLS_BASE = 8,
+    G_RAS_PC2 = 5,
+    G_RAS_FN2 = 6,
+    G_RAS_PC3 = 7,
+    G_RAS_FN3 = 8,
+    G_STK_CHUNK = 9,
+    G_STK_BASE = 10,
+    G_TLS_CHUNK = 11,
+    G_TLS_BASE = 12,
+    G_PAGE_GEN = 13,
     STACK_SLOW_TLS = 1 << 17,
+    PC_LOOKUP_LEAF = 64,
 };
 
-// Pushes an intra-module return address onto the 2-deep module-private Wasm Global RAS.
+static uint64_t fn_pc_lookup(const Fn *f) { return IMPORTED_FUNCTIONS + 2 * (uint64_t)f->count + 3; }
+
+// Pushes an intra-module return address onto the 4-deep module-private Wasm Global RAS.
 static void ras_push(Fn *f, uint64_t ret_pc) {
     if (!f->nhot || !ret_pc) return;
     int64_t ret_idx = block_at(f, ret_pc);
     if (ret_idx < 0) return;
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_PC2);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC3);
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_FN2);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN3);
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_PC1);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC2);
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_FN1);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN2);
     op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_PC0);
     op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC1);
     op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_FN0);
@@ -734,7 +751,7 @@ static void ras_push(Fn *f, uint64_t ret_pc) {
     op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN0);
 }
 
-// Fast-path RET via the 2-deep module-private Global RAS (zero linear-memory loads on hit).
+// Fast-path RET via the 4-deep module-private Global RAS (zero linear-memory loads on hit).
 static void ras_return(Fn *f, uint32_t pc) {
     if (!f->nhot) return;
     uint32_t slot = f->t32[0];
@@ -750,10 +767,18 @@ static void ras_return(Fn *f, uint32_t pc) {
     op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC0);
     op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_FN1);
     op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN0);
-    i64c(f, ~UINT64_C(0));
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_PC2);
     op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC1);
-    i32c(f, -1);
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_FN2);
     op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN1);
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_PC3);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC2);
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_FN3);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN2);
+    i64c(f, ~UINT64_C(0));
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC3);
+    i32c(f, -1);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN3);
     get(f, L_CONTEXT);
     get(f, L_FUEL);
     for (uint32_t k = 0; k < f->nhot; ++k) get(f, 2u + k);
@@ -790,6 +815,27 @@ static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) 
         }
     }
     lookup(f, target);
+    if (f->nhot) {
+        // Collision-free intra-module fallback: even when jumps[] collides or misses, resolve any
+        // target block in this module via pc_lookup(target) -> private table 1, keeping hot regs
+        // and stack/TLS caches live with zero module exit.
+        uint32_t slot = f->t32[0];
+        get(f, target);
+        op(f, OP_CALL);
+        uleb(f->b, fn_pc_lookup(f));
+        tee(f, slot);
+        i32c(f, -1);
+        op(f, OP_I32_NE);
+        if_(f, T_EMPTY);
+        get(f, L_CONTEXT);
+        get(f, L_FUEL);
+        for (uint32_t k = 0; k < f->nhot; ++k) get(f, 2u + k);
+        get(f, slot);
+        op(f, OP_RETURN_CALL_INDIRECT);
+        uleb(f->b, TYPE_INTERNAL);
+        uleb(f->b, 1); // private table 1: same module only (Safari/JSC safe)
+        op(f, OP_END);
+    }
     hot_flush(f, f->hot_dirty);
     exit_jump(f, target, hint, insn);
 }
@@ -2262,16 +2308,27 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
 }
 
 // Entry stub for block `index` when `nhot > 0`: loads the hot guest slots into parameters and
-// tail-calls the internal block function (`IMPORTED_FUNCTIONS + count + 1 + index`).
+// tail-calls the internal block function (`IMPORTED_FUNCTIONS + count + 3 + index`).
 static void stub_function(size_t count, size_t index, const uint32_t *hot, uint32_t nhot, Buffer *out) {
     Fn f = {.b = out};
     uleb(out, 1);
-    uleb(out, 1), put(out, T_I32); // local 2: state
-    // Invalidate cross-function stack & TLS chunk caches on every entry from C (safe across COW/mprotect/threads).
-    i64c(&f, ~UINT64_C(0));
-    op(&f, OP_GLOBAL_SET), uleb(out, G_STK_CHUNK);
-    i64c(&f, ~UINT64_C(0));
-    op(&f, OP_GLOBAL_SET), uleb(out, G_TLS_CHUNK);
+    uleb(out, 2), put(out, T_I32); // local 2: state, local 3: page_gen
+    // Preserve cross-function stack/TLS/RAS caches across cross-module jumps within the same
+    // process & mapping generation; invalidate whenever page_gen == 0 or changed (process switch,
+    // COW, munmap, mprotect).
+    get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, page_gen)), tee(&f, 3);
+    op(&f, OP_I32_EQZ);
+    get(&f, 3), op(&f, OP_GLOBAL_GET), uleb(out, G_PAGE_GEN), op(&f, OP_I32_NE);
+    op(&f, OP_I32_OR);
+    if_(&f, T_EMPTY);
+    i64c(&f, ~UINT64_C(0)), op(&f, OP_GLOBAL_SET), uleb(out, G_STK_CHUNK);
+    i64c(&f, ~UINT64_C(0)), op(&f, OP_GLOBAL_SET), uleb(out, G_TLS_CHUNK);
+    i32c(&f, -1), op(&f, OP_GLOBAL_SET), uleb(out, G_RAS_FN0);
+    i32c(&f, -1), op(&f, OP_GLOBAL_SET), uleb(out, G_RAS_FN1);
+    i32c(&f, -1), op(&f, OP_GLOBAL_SET), uleb(out, G_RAS_FN2);
+    i32c(&f, -1), op(&f, OP_GLOBAL_SET), uleb(out, G_RAS_FN3);
+    get(&f, 3), op(&f, OP_GLOBAL_SET), uleb(out, G_PAGE_GEN);
+    op(&f, OP_END);
     get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, state)), set(&f, 2);
     get(&f, L_CONTEXT);
     get(&f, L_FUEL);
@@ -2449,6 +2506,65 @@ static void stack_slow(size_t count, Buffer *out) {
     op(&f, OP_END);
 }
 
+// Emits a balanced binary decision tree over sorted blocks[order[lo..hi-1]] returning the private
+// table 1 slot (order[k]) for param 0 (i64 pc), or -1 when absent.
+static void emit_pc_tree(Fn *f, const IrBlock *const *blocks, const uint32_t *order, size_t lo, size_t hi) {
+    if (lo >= hi) {
+        i32c(f, -1);
+        return;
+    }
+    if (lo + 1 == hi) {
+        get(f, 0), i64c(f, blocks[order[lo]]->pc), op(f, OP_I64_EQ);
+        if_(f, T_I32);
+        i32c(f, (int32_t)order[lo]);
+        op(f, OP_ELSE);
+        i32c(f, -1);
+        op(f, OP_END);
+        return;
+    }
+    size_t mid = lo + (hi - lo) / 2;
+    get(f, 0), i64c(f, blocks[order[mid]]->pc), op(f, OP_I64_LT_U);
+    if_(f, T_I32);
+    emit_pc_tree(f, blocks, order, lo, mid);
+    op(f, OP_ELSE);
+    emit_pc_tree(f, blocks, order, mid, hi);
+    op(f, OP_END);
+}
+
+static void emit_pc_chunk_dispatch(Fn *f, const IrBlock *const *blocks, const uint32_t *order,
+                                   size_t count, size_t lo, size_t hi, uint64_t leaf_base) {
+    if (lo + 1 == hi) {
+        get(f, 0);
+        op(f, OP_RETURN_CALL);
+        uleb(f->b, leaf_base + (uint64_t)lo);
+        return;
+    }
+    size_t mid = lo + (hi - lo) / 2;
+    size_t mid_idx = mid * PC_LOOKUP_LEAF;
+    if (mid_idx >= count) mid_idx = count - 1;
+    get(f, 0), i64c(f, blocks[order[mid_idx]]->pc), op(f, OP_I64_LT_U);
+    if_(f, T_I32);
+    emit_pc_chunk_dispatch(f, blocks, order, count, lo, mid, leaf_base);
+    op(f, OP_ELSE);
+    emit_pc_chunk_dispatch(f, blocks, order, count, mid, hi, leaf_base);
+    op(f, OP_END);
+}
+
+static void pc_lookup_leaf(const IrBlock *const *blocks, const uint32_t *order, size_t lo, size_t hi, Buffer *out) {
+    Fn f = {.b = out};
+    uleb(out, 0); // no locals
+    emit_pc_tree(&f, blocks, order, lo, hi);
+    op(&f, OP_END);
+}
+
+static void pc_lookup_top(const IrBlock *const *blocks, const uint32_t *order, size_t count,
+                          size_t nchunks, uint64_t leaf_base, Buffer *out) {
+    Fn f = {.b = out};
+    uleb(out, 0); // no locals
+    emit_pc_chunk_dispatch(&f, blocks, order, count, 0, nchunks, leaf_base);
+    op(&f, OP_END);
+}
+
 // ---- The module -------------------------------------------------------------------------------------------
 
 // A block's place in the module, sorted by its guest address: the key carries the address, so the
@@ -2494,8 +2610,11 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
     static const unsigned char magic[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
     put_bytes(&module, magic, sizeof(magic));
 
-    // Types: the block's, the helper's, the operation's, the access's, leave's[, internal].
-    uleb(&body, nhot ? 6 : 5);
+    size_t nchunks = nhot ? (count + PC_LOOKUP_LEAF - 1) / PC_LOOKUP_LEAF : 0;
+    size_t nlookup = nhot ? (nchunks == 1 ? 1 : (1 + nchunks)) : 0;
+
+    // Types: the block's, the helper's, the operation's, the access's, leave's[, internal, pc_lookup].
+    uleb(&body, nhot ? 7 : 5);
     put(&body, 0x60), uleb(&body, 2), put(&body, T_I32), put(&body, T_I32), uleb(&body, 1), put(&body, T_I32);
     put(&body, 0x60), uleb(&body, 5), put(&body, T_I32), put(&body, T_I32), put(&body, T_I64), put(&body, T_I64),
         put(&body, T_I64), uleb(&body, 1), put(&body, T_I64);
@@ -2509,6 +2628,7 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
         put(&body, 0x60), uleb(&body, 2 + nhot), put(&body, T_I32), put(&body, T_I32);
         for (uint32_t k = 0; k < nhot; ++k) put(&body, T_I64);
         uleb(&body, 1), put(&body, T_I32);
+        put(&body, 0x60), uleb(&body, 1), put(&body, T_I64), uleb(&body, 1), put(&body, T_I32);
     }
     section(&module, 1, &body);
 
@@ -2524,13 +2644,14 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
     section(&module, 2, &body);
 
     body.size = 0;
-    uleb(&body, nhot ? (2 * count + 3) : (count + 2));
+    uleb(&body, nhot ? (2 * count + 3 + nlookup) : (count + 2));
     for (size_t i = 0; i < count; ++i) uleb(&body, TYPE_BLOCK);
     uleb(&body, TYPE_LEAVE);
     uleb(&body, TYPE_ACCESS);
     if (nhot) {
         uleb(&body, TYPE_ACCESS); // stack_slow
         for (size_t i = 0; i < count; ++i) uleb(&body, TYPE_INTERNAL);
+        for (size_t i = 0; i < nlookup; ++i) uleb(&body, TYPE_PC_LOOKUP);
     }
     section(&module, 3, &body);
 
@@ -2542,17 +2663,19 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
         put(&body, T_FUNCREF), put(&body, 0x01), uleb(&body, count), uleb(&body, count);
         section(&module, 4, &body);
 
-        // Section 6: 8 module-private mutable globals: 2-deep RAS (pc0, fn0, pc1, fn1) +
-        // cross-function stack chunk cache (stk_chunk, stk_base) + TLS chunk cache (tls_chunk, tls_base).
+        // Section 6: 13 module-private mutable globals: 4-deep RAS (pc0..3, fn0..3) +
+        // cross-function stack chunk cache (stk_chunk, stk_base) + TLS chunk cache (tls_chunk, tls_base)
+        // + page_gen guard (page_gen).
         body.size = 0;
-        uleb(&body, 8);
-        put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
-        put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, -1), put(&body, OP_END);
-        put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
-        put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, -1), put(&body, OP_END);
+        uleb(&body, 13);
+        for (int r = 0; r < 4; ++r) {
+            put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
+            put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, -1), put(&body, OP_END);
+        }
         put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
         put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
         put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
+        put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
         put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
         section(&module, 6, &body);
     }
@@ -2576,7 +2699,7 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
     section(&module, 9, &body);
 
     body.size = 0;
-    uleb(&body, nhot ? (2 * count + 3) : (count + 2));
+    uleb(&body, nhot ? (2 * count + 3 + nlookup) : (count + 2));
     Buffer fn = {0};
     int failed = 0;
     if (nhot) {
@@ -2630,6 +2753,30 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
             uleb(&body, fn.size);
             put_bytes(&body, fn.bytes, fn.size);
             if (fn.failed) failed = 1;
+        }
+        if (!failed && nchunks == 1) {
+            fn.size = 0;
+            pc_lookup_leaf(blocks, order, 0, count, &fn);
+            uleb(&body, fn.size);
+            put_bytes(&body, fn.bytes, fn.size);
+            if (fn.failed) failed = 1;
+        } else if (!failed && nchunks > 1) {
+            uint64_t leaf_base = IMPORTED_FUNCTIONS + 2 * (uint64_t)count + 4;
+            fn.size = 0;
+            pc_lookup_top(blocks, order, count, nchunks, leaf_base, &fn);
+            uleb(&body, fn.size);
+            put_bytes(&body, fn.bytes, fn.size);
+            if (fn.failed) failed = 1;
+            for (size_t c = 0; c < nchunks && !failed; ++c) {
+                size_t lo = c * PC_LOOKUP_LEAF;
+                size_t hi = lo + PC_LOOKUP_LEAF;
+                if (hi > count) hi = count;
+                fn.size = 0;
+                pc_lookup_leaf(blocks, order, lo, hi, &fn);
+                uleb(&body, fn.size);
+                put_bytes(&body, fn.bytes, fn.size);
+                if (fn.failed) failed = 1;
+            }
         }
     }
     section(&module, 10, &body);
