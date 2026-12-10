@@ -387,6 +387,13 @@ uint32_t ir_optimize_module(IrBlock *blocks, size_t count) {
 
     for (size_t b = 0; b < count; ++b) {
         const IrBlock *blk = &blocks[b];
+        if (blk->native_fn) {
+            succ0[b] = -1;
+            succ1[b] = -1;
+            use[b] = all_mask;
+            def[b] = 0;
+            continue;
+        }
         if (blk->term.kind == IR_TERM_JUMP) {
             succ0[b] = mod_find_pc(order, count, blk->term.pc);
             succ1[b] = succ0[b];

@@ -405,6 +405,7 @@ static void leave_term(const IrInterpCode *code, const uint64_t *r, unsigned cha
         break;
     default: // IR_TERM_JUMP (ir_check refuses a block without a terminator)
         exit->kind = IR_EXIT_JUMP;
+        exit->hint = t->hint;
         exit->pc = t->pc;
         break;
     }
@@ -561,7 +562,7 @@ h_GENERIC:
     if (generic(in, code, (uint32_t)ip->imm, st, mem, exit, 0, 0)) return 0;
     NEXT();
 h_JUMP:
-    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = ip->a, .pc = ip->imm};
+    *exit = (IrExit){.kind = IR_EXIT_JUMP, .hint = (uint8_t)ip->b, .insn = ip->a, .pc = ip->imm};
     set_pc(code->block, st, ip->imm);
     return 0;
 h_BRANCH: {
@@ -1161,7 +1162,7 @@ int ir_interp_prepare(IrInterpCode *code, const IrBlock *b) {
     }
     free(uses);
     if (t->kind == IR_TERM_JUMP && t->insn <= 65535)
-        *out = (IrInterpInsn){.h = H_JUMP, .a = (uint16_t)t->insn, .imm = t->pc};
+        *out = (IrInterpInsn){.h = H_JUMP, .a = (uint16_t)t->insn, .b = t->hint, .imm = t->pc};
     else if (t->kind == IR_TERM_BRANCH && code->slot[t->cond] <= 65535)
         *out = (IrInterpInsn){.h = H_BRANCH, .a = (uint16_t)code->slot[t->cond]};
     else

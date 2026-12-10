@@ -730,6 +730,8 @@ static void ras_return(Fn *f, uint32_t pc) {
     get(f, pc);
     op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_PC0);
     op(f, OP_I64_EQ);
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_FN0);
+    i32c(f, -1), op(f, OP_I32_NE), op(f, OP_I32_AND);
     if_(f, T_EMPTY);
     op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_FN0);
     set(f, slot);
@@ -739,6 +741,8 @@ static void ras_return(Fn *f, uint32_t pc) {
     op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN0);
     i64c(f, ~UINT64_C(0));
     op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC1);
+    i32c(f, -1);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN1);
     get(f, L_CONTEXT);
     get(f, L_FUEL);
     for (uint32_t k = 0; k < f->nhot; ++k) get(f, 2u + k);
@@ -1470,6 +1474,7 @@ static int operation(Fn *f, uint32_t i) {
             value_as(f, o->a, IR_I64);
             set(f, 2u + k);
             f->hot_dirty |= 1u << k;
+            state_invalidate(f, (uint32_t)o->imm, bytes);
             return 0;
         }
         if (hm == 0 && (sty == IR_I8 || sty == IR_I16 || sty == IR_I32) && o->a != IR_NONE &&
@@ -1713,6 +1718,12 @@ static int operation(Fn *f, uint32_t i) {
     case IR_LOAD_STATE: case IR_STORE_STATE: {
         uint32_t address = f->t64[0], offset = ir_state_span_offset(o->imm), bytes = ir_state_span_bytes(o->imm);
         int write = o->op == IR_STORE_STATE, conditional = write && o->b != IR_NONE;
+        def_flush_overlap(f, offset, bytes);
+        uint32_t ov = hot_overlap_mask(f, offset, bytes);
+        if (ov & f->hot_dirty) {
+            hot_flush(f, ov & f->hot_dirty);
+            f->hot_dirty &= ~ov;
+        }
         if (conditional) {
             value_as(f, o->b, IR_I32);
             if_(f, T_EMPTY);
@@ -1730,6 +1741,10 @@ static int operation(Fn *f, uint32_t i) {
         }
         i32c(f, bytes);
         put(f->b, OP_PREFIX_FC), uleb(f->b, FC_MEMORY_COPY), put(f->b, 0), put(f->b, 0);
+        if (!write) {
+            if (ov) hot_reload(f, ov);
+            state_invalidate(f, offset, bytes);
+        }
         if (conditional) op(f, OP_END);
         return 0;
     }
@@ -1909,7 +1924,7 @@ static int cfg_index_of(const Fn *f, uint64_t pc) {
 static void cfg_jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn, uint32_t extra_depth) {
     int k = cfg_index_of(f, pc);
     if (k >= 0) {
-        def_flush(f, 1);
+        def_flush(f, 0);
         i32c(f, k);
         set(f, f->cfg_pc);
         op(f, OP_BR);
@@ -1975,7 +1990,7 @@ static size_t build_loop_cfg(const Fn *f, size_t index, const IrBlock *out[CFG_M
             int64_t to = block_at(f, succs[s]);
             if (to < 0) continue;
             const IrBlock *nb = f->blocks[to];
-            if (nb->bulk.kind != IR_BULK_NONE) continue;
+            if (nb->bulk.kind != IR_BULK_NONE || nb->native_fn) continue;
             int seen = 0;
             for (size_t j = 0; j < ncand; ++j)
                 if (cand[j] == nb) seen = 1;
@@ -2139,9 +2154,9 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             op(&f, OP_END); // end block B_t -> target of br_table entry t
             f.block = trace[t];
             f.local = local + off_l;
-            prepare_block_syms(&f);
             f.state_n = 0;
             f.ndef = 0;
+            f.hot_dirty = f.nhot ? ((1u << f.nhot) - 1u) : 0;
             prepare_block_syms(&f);
             f.cfg_depth = (uint32_t)(f.cfg_count - 1 - t);
             get(&f, L_FUEL), op(&f, OP_I32_EQZ);
@@ -2510,9 +2525,9 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
         body.size = 0;
         uleb(&body, 6);
         put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
-        put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
+        put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, -1), put(&body, OP_END);
         put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
-        put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
+        put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, -1), put(&body, OP_END);
         put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
         put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
         section(&module, 6, &body);
