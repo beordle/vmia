@@ -580,6 +580,7 @@ static uint64_t exit_word(IrExitKind kind, unsigned code, unsigned hint, unsigne
 
 static uint32_t fn_leave(const Fn *f) { return IMPORTED_FUNCTIONS + (uint32_t)f->count; }
 static uint32_t fn_mem_slow(const Fn *f) { return IMPORTED_FUNCTIONS + (uint32_t)f->count + 1; }
+static uint32_t fn_stack_slow(const Fn *f) { return IMPORTED_FUNCTIONS + (uint32_t)f->count + 2; }
 
 // A jump leaves, to the guest address in i64 local `target`: written in the block, not by `leave`.
 // Going to another module's block is the most frequent way out, and a call more on it slows a loop
@@ -689,7 +690,7 @@ static void jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn) {
         if (f->nhot) {
             for (uint32_t k = 0; k < f->nhot; ++k) get(f, 2u + k);
             op(f, OP_RETURN_CALL);
-            uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)f->count + 2 + (uint64_t)to);
+            uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)f->count + 3 + (uint64_t)to);
         } else {
             op(f, OP_RETURN_CALL);
             uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)to);
@@ -705,7 +706,7 @@ static void jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn) {
     exit_jump(f, target, hint, insn);
 }
 
-enum { G_BASE = 0, G_RAS_PC0 = 1, G_RAS_FN0 = 2, G_RAS_PC1 = 3, G_RAS_FN1 = 4 };
+enum { G_BASE = 0, G_RAS_PC0 = 1, G_RAS_FN0 = 2, G_RAS_PC1 = 3, G_RAS_FN1 = 4, G_STK_CHUNK = 5, G_STK_BASE = 6 };
 
 // Pushes an intra-module return address onto the 2-deep module-private Wasm Global RAS.
 static void ras_push(Fn *f, uint64_t ret_pc) {
@@ -765,7 +766,7 @@ static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) 
             if (f->nhot) {
                 for (uint32_t k = 0; k < f->nhot; ++k) get(f, 2u + k);
                 op(f, OP_RETURN_CALL);
-                uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)f->count + 2 + (uint64_t)pred);
+                uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)f->count + 3 + (uint64_t)pred);
             } else {
                 op(f, OP_RETURN_CALL);
                 uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)pred);
@@ -987,6 +988,41 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
                     .root = s.root, .off0 = s.off, .slot = sl, .width = s.width, .writable = store ? 1 : 0};
             }
         }
+    }
+
+    // Cross-function stack page Global cache (G_STK_CHUNK / G_STK_BASE): eliminates 3 memory loads
+    // + 4 branches on 64-bit (>= 4 GiB) stack accesses and shrinks stack host_address ~4x.
+    // G_STK_CHUNK is reset to -1 on every stub_function() entry so fork/COW/mprotect/thread switches
+    // are 100% sound.
+    if (f->nhot && (o->aux & IR_MEM_STACK)) {
+        get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(f, OP_I32_AND);
+        set(f, f->off);
+        get(f, address), i64c(f, ~((UINT64_C(1) << IR_WASM_CHUNK_SHIFT) - 1)), op(f, OP_I64_AND);
+        op(f, OP_GLOBAL_GET), uleb(f->b, G_STK_CHUNK);
+        op(f, OP_I64_EQ);
+        if (size > 1)
+            get(f, f->off), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - (int64_t)size), op(f, OP_I32_LE_U), op(f, OP_I32_AND);
+        if_(f, T_I32);
+        if (record_slot >= 0) {
+            op(f, OP_GLOBAL_GET), uleb(f->b, G_STK_BASE), set(f, f->addr_base[record_slot]);
+            get(f, f->off), set(f, f->addr_off[record_slot]);
+        }
+        op(f, OP_GLOBAL_GET), uleb(f->b, G_STK_BASE), get(f, f->off), op(f, OP_I32_ADD);
+        op(f, OP_ELSE);
+        if (record_slot >= 0) i32c(f, 0x100000), set(f, f->addr_off[record_slot]);
+        get(f, L_CONTEXT);
+        get(f, address);
+        i32c(f, (int32_t)(size | (store ? IR_WASM_ACCESS_STORE : 0)));
+        op(f, OP_CALL);
+        uleb(f->b, fn_stack_slow(f));
+        tee(f, f->slot);
+        op(f, OP_I32_EQZ);
+        if_(f, T_EMPTY);
+        fault(f, o, IR_FAULT_MAPERR, write_outside, address);
+        op(f, OP_END);
+        get(f, f->slot);
+        op(f, OP_END);
+        return;
     }
 
     // off = address & mask
@@ -2180,6 +2216,9 @@ static void stub_function(size_t count, size_t index, const uint32_t *hot, uint3
     Fn f = {.b = out};
     uleb(out, 1);
     uleb(out, 1), put(out, T_I32); // local 2: state
+    // Invalidate cross-function stack chunk cache on every entry from C (safe across fork/COW/mprotect/threads).
+    i64c(&f, ~UINT64_C(0));
+    op(&f, OP_GLOBAL_SET), uleb(out, G_STK_CHUNK);
     get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, state)), set(&f, 2);
     get(&f, L_CONTEXT);
     get(&f, L_FUEL);
@@ -2188,7 +2227,7 @@ static void stub_function(size_t count, size_t index, const uint32_t *hot, uint3
         mem(&f, OP_I64_LOAD, hot[k]);
     }
     op(&f, OP_RETURN_CALL);
-    uleb(out, IMPORTED_FUNCTIONS + (uint64_t)count + 2 + (uint64_t)index);
+    uleb(out, IMPORTED_FUNCTIONS + (uint64_t)count + 3 + (uint64_t)index);
     op(&f, OP_END);
 }
 
@@ -2292,6 +2331,64 @@ static void mem_slow(Buffer *out) {
     op(&f, OP_END);
 }
 
+// stack_slow, of type (i32 context, i64 addr, i32 size_and_store) -> i32 host_addr:
+// Looks up `addr` in the writable `store` chunk table (< 4 GiB flat table or 64 MiB bands[]).
+// On hit, caches (chunk, slot) into module-private globals G_STK_CHUNK / G_STK_BASE so all
+// subsequent stack accesses across every block/function hit in 0 memory loads. On miss (COW,
+// APART, unmapped, chunk crossing), tail-calls mem_slow (intra-module: Safari/JSC safe).
+static void stack_slow(size_t count, Buffer *out) {
+    Fn f = {.b = out};
+    enum { CONTEXT = 0, ADDR = 1, FLAGS = 2, OFF = 3, SLOT = 4, SZ = 5, BAND_PTR = 6, CHUNK = 7 };
+    uleb(out, 2);
+    uleb(out, 4), put(out, T_I32); // OFF, SLOT, SZ, BAND_PTR
+    uleb(out, 1), put(out, T_I64); // CHUNK
+    get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE - 1), op(&f, OP_I32_AND), set(&f, SZ);
+    get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(&f, OP_I32_AND), set(&f, OFF);
+    get(&f, ADDR), i64c(&f, ~((UINT64_C(1) << IR_WASM_CHUNK_SHIFT) - 1)), op(&f, OP_I64_AND), set(&f, CHUNK);
+
+    get(&f, ADDR), i64c(&f, 32), op(&f, OP_I64_SHR_U), op(&f, OP_I64_EQZ);
+    if_(&f, T_EMPTY);
+    get(&f, CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, store));
+    get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, IR_WASM_CHUNK_SHIFT), op(&f, OP_I32_SHR_U);
+    i32c(&f, 2), op(&f, OP_I32_SHL), op(&f, OP_I32_ADD);
+    mem(&f, OP_I32_LOAD, 0), set(&f, SLOT);
+    op(&f, OP_ELSE);
+    get(&f, CONTEXT);
+    get(&f, ADDR), i64c(&f, IR_WASM_BAND_SHIFT - 4), op(&f, OP_I64_SHR_U), op(&f, OP_I32_WRAP_I64);
+    i32c(&f, 0x70), op(&f, OP_I32_AND), op(&f, OP_I32_ADD), tee(&f, BAND_PTR);
+    mem(&f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, bands[0].base));
+    get(&f, ADDR), i64c(&f, ~((UINT64_C(1) << IR_WASM_BAND_SHIFT) - 1)), op(&f, OP_I64_AND);
+    op(&f, OP_I64_EQ);
+    if_(&f, T_EMPTY);
+    get(&f, BAND_PTR), mem(&f, OP_I32_LOAD, (uint32_t)(offsetof(IrWasmContext, bands[0]) + offsetof(IrWasmBand, store)));
+    tee(&f, BAND_PTR);
+    if_(&f, T_EMPTY);
+    get(&f, BAND_PTR);
+    get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, IR_WASM_CHUNK_SHIFT), op(&f, OP_I32_SHR_U);
+    i32c(&f, (1 << (IR_WASM_BAND_SHIFT - IR_WASM_CHUNK_SHIFT)) - 1), op(&f, OP_I32_AND);
+    i32c(&f, 2), op(&f, OP_I32_SHL), op(&f, OP_I32_ADD);
+    mem(&f, OP_I32_LOAD, 0), set(&f, SLOT);
+    op(&f, OP_END);
+    op(&f, OP_END);
+    op(&f, OP_END);
+
+    get(&f, SLOT);
+    if_(&f, T_EMPTY);
+    get(&f, CHUNK), op(&f, OP_GLOBAL_SET), uleb(out, G_STK_CHUNK);
+    get(&f, SLOT), op(&f, OP_GLOBAL_SET), uleb(out, G_STK_BASE);
+    get(&f, OFF), i32c(&f, 1 << IR_WASM_CHUNK_SHIFT), get(&f, SZ), op(&f, OP_I32_SUB), op(&f, OP_I32_LE_U);
+    if_(&f, T_EMPTY);
+    get(&f, SLOT), get(&f, OFF), op(&f, OP_I32_ADD);
+    op(&f, OP_RETURN);
+    op(&f, OP_END);
+    op(&f, OP_END);
+
+    get(&f, CONTEXT), get(&f, ADDR), get(&f, FLAGS);
+    op(&f, OP_RETURN_CALL);
+    uleb(out, IMPORTED_FUNCTIONS + (uint64_t)count + 1); // mem_slow (same module)
+    op(&f, OP_END);
+}
+
 // ---- The module -------------------------------------------------------------------------------------------
 
 // A block's place in the module, sorted by its guest address: the key carries the address, so the
@@ -2367,12 +2464,14 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
     section(&module, 2, &body);
 
     body.size = 0;
-    uleb(&body, nhot ? (2 * count + 2) : (count + 2));
+    uleb(&body, nhot ? (2 * count + 3) : (count + 2));
     for (size_t i = 0; i < count; ++i) uleb(&body, TYPE_BLOCK);
     uleb(&body, TYPE_LEAVE);
     uleb(&body, TYPE_ACCESS);
-    if (nhot)
+    if (nhot) {
+        uleb(&body, TYPE_ACCESS); // stack_slow
         for (size_t i = 0; i < count; ++i) uleb(&body, TYPE_INTERNAL);
+    }
     section(&module, 3, &body);
 
     if (nhot) {
@@ -2383,9 +2482,12 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
         put(&body, T_FUNCREF), put(&body, 0x01), uleb(&body, count), uleb(&body, count);
         section(&module, 4, &body);
 
-        // Section 6: 4 module-private mutable globals for the 2-deep in-module RAS (pc0, fn0, pc1, fn1).
+        // Section 6: 6 module-private mutable globals: 2-deep RAS (pc0, fn0, pc1, fn1) +
+        // cross-function stack chunk cache (stk_chunk, stk_base).
         body.size = 0;
-        uleb(&body, 4);
+        uleb(&body, 6);
+        put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
+        put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
         put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
         put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
         put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
@@ -2407,12 +2509,12 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
         put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
         put(&body, 0x00); // elemkind: funcref
         uleb(&body, count);
-        for (size_t i = 0; i < count; ++i) uleb(&body, IMPORTED_FUNCTIONS + (uint64_t)count + 2 + i);
+        for (size_t i = 0; i < count; ++i) uleb(&body, IMPORTED_FUNCTIONS + (uint64_t)count + 3 + i);
     }
     section(&module, 9, &body);
 
     body.size = 0;
-    uleb(&body, nhot ? (2 * count + 2) : (count + 2));
+    uleb(&body, nhot ? (2 * count + 3) : (count + 2));
     Buffer fn = {0};
     int failed = 0;
     if (nhot) {
@@ -2445,6 +2547,13 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
     if (!failed) {
         fn.size = 0;
         mem_slow(&fn);
+        uleb(&body, fn.size);
+        put_bytes(&body, fn.bytes, fn.size);
+        if (fn.failed) failed = 1;
+    }
+    if (nhot && !failed) {
+        fn.size = 0;
+        stack_slow(count, &fn);
         uleb(&body, fn.size);
         put_bytes(&body, fn.bytes, fn.size);
         if (fn.failed) failed = 1;
