@@ -854,7 +854,7 @@ export class Vmia {
     try {
       const m = this.#bytes();
       const end = m.indexOf(0, p);
-      return new TextDecoder().decode(m.subarray(p, end >= 0 ? end : p));
+      return new TextDecoder().decode(m.slice(p, end >= 0 ? end : p));
     } finally {
       this.#exports.vmia_free(p);
     }

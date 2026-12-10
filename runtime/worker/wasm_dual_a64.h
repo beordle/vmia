@@ -5,6 +5,7 @@
 // Kept in its own translation unit so abi/aarch64/context.h and abi/x86_64/context.h never
 // collide on `struct GuestContext`.
 
+#include "abi/cpu_model.h"
 #include "arch/ir/ir.h"
 #include "arch/ir/ir_interp.h"
 #include "core/guest.h"
@@ -32,6 +33,7 @@ void wasm_dual_a64_free(WasmDualA64 *a);
 void wasm_dual_a64_env_init(uint64_t (*cntvct)(void *));
 
 const struct GuestAbi *wasm_dual_a64_abi(void);
+const GuestCpuModel *wasm_dual_a64_cpu_model(void);
 const IrGuest *wasm_dual_a64_ir_guest(void);
 void *wasm_dual_a64_cpu_state(WasmDualA64 *a);
 struct GuestContext *wasm_dual_a64_regs(WasmDualA64 *a);

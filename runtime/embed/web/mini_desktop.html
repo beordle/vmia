@@ -3,111 +3,295 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>VMIA Linux — Terminal + Dual-ISA (amd64/arm64) + Wine 11.8 + 3D</title>
+<title>VMIA Classic — Dual-ISA Linux · Wine 11.8 · WebGPU 3D</title>
+<link rel="stylesheet" href="./vendor/xterm/xterm.css">
 <style>
+  :root {
+    --desk-bg-1: #1e1c1a;
+    --desk-bg-2: #121110;
+    --mac-body-top: #ece5d5;
+    --mac-body-mid: #dfd7c4;
+    --mac-body-bot: #cbc1ab;
+    --mac-bezel-hi: #f7f3e8;
+    --mac-bezel-lo: #a99e86;
+    --mac-recess: #1c1b18;
+    --crt-bg: #0c1012;
+    --crt-fg: #e2f1e8;
+    --amber: #f0b35a;
+    --led-green: #4cd964;
+  }
   * { box-sizing: border-box; }
   html, body {
     margin: 0; width: 100%; height: 100%; overflow: hidden;
-    background: #0b0e14; color: #e6edf3;
-    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    background:
+      radial-gradient(ellipse 90% 70% at 50% 18%, rgba(255, 241, 214, 0.08), transparent 65%),
+      linear-gradient(180deg, var(--desk-bg-1) 0%, var(--desk-bg-2) 100%);
+    font: 13px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+    display: flex; align-items: center; justify-content: center;
+    padding: 16px;
+    user-select: none;
+  }
+
+  /* Sculpted 1984 Macintosh Classic Chassis */
+  .mac-chassis {
+    position: relative;
+    width: min(980px, 100%);
+    height: min(740px, 100%);
+    border-radius: 26px 26px 18px 18px;
+    background: linear-gradient(180deg, var(--mac-body-top) 0%, var(--mac-body-mid) 58%, var(--mac-body-bot) 100%);
+    box-shadow:
+      inset 0 2px 1px var(--mac-bezel-hi),
+      inset 0 -3px 6px rgba(72, 62, 44, 0.35),
+      inset 3px 0 4px rgba(255, 255, 255, 0.45),
+      inset -3px 0 5px rgba(84, 73, 52, 0.25),
+      0 32px 80px rgba(0, 0, 0, 0.72),
+      0 8px 20px rgba(0, 0, 0, 0.45);
+    padding: 22px 26px 18px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+
+  /* Subtle top cooling vents */
+  .mac-vents {
+    position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 6px; opacity: 0.42;
+  }
+  .mac-vents span {
+    width: 18px; height: 3px; border-radius: 2px;
+    background: #8c826d;
+    box-shadow: inset 0 1px 1px rgba(0,0,0,0.45), 0 1px 0 rgba(255,255,255,0.6);
+  }
+
+  /* Recessed CRT Bezel */
+  .crt-well {
+    flex: 1; min-height: 0;
+    border-radius: 18px;
+    padding: 12px;
+    background: linear-gradient(180deg, #b8ae97 0%, #cfc6b2 45%, #e6dfd0 100%);
+    box-shadow:
+      inset 0 3px 8px rgba(45, 38, 26, 0.55),
+      inset 0 -1px 2px rgba(255, 255, 255, 0.75),
+      0 1px 0 rgba(255, 255, 255, 0.65);
     display: flex; flex-direction: column;
   }
-  #topbar {
-    height: 44px; flex: 0 0 auto;
-    background: #111622; border-bottom: 1px solid #232b3a;
-    display: flex; align-items: center; gap: 8px; padding: 0 12px;
-    flex-wrap: nowrap; overflow-x: auto;
-  }
-  .brand { font-weight: 700; color: #79c0ff; white-space: nowrap; }
-  .pill {
-    font-size: 11px; padding: 3px 9px; border-radius: 999px;
-    border: 1px solid #2a3447; background: #161d2d; color: #c9d1d9;
-    cursor: pointer; white-space: nowrap; font-family: ui-monospace, Menlo, monospace;
-    transition: background .12s, border-color .12s;
-  }
-  .pill:hover { background: #1f2b42; border-color: #58a6ff; color: #fff; }
-  .pill.amd64 { border-color: #1f6feb; color: #79c0ff; }
-  .pill.arm64 { border-color: #238636; color: #7ee787; }
-  .pill.gpu3d { border-color: #8957e5; color: #d2a8ff; }
-  .pill.wine { border-color: #d29922; color: #f2cc60; }
-  #status {
-    margin-left: auto; font-size: 11px; color: #8b949e;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 340px;
-  }
-  .btn {
-    background: #238636; color: #fff; border: none; border-radius: 6px;
-    padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
-  }
-  .btn:hover { background: #2ea043; }
-  #main {
-    flex: 1; min-height: 0; position: relative;
-    display: flex; flex-direction: column; padding: 10px 12px 12px;
-  }
-  #term-wrap {
-    flex: 1; min-height: 0; display: flex; flex-direction: column;
-    background: #0d1117; border: 1px solid #21262d; border-radius: 10px; overflow: hidden;
-  }
-  #term-out {
-    flex: 1; min-height: 0; margin: 0; padding: 12px 14px; overflow: auto;
-    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    color: #e6edf3; white-space: pre-wrap; word-break: break-word;
-  }
-  #term-in-bar {
-    display: flex; align-items: center; gap: 8px; padding: 8px 12px;
-    border-top: 1px solid #21262d; background: #161b22;
-  }
-  #term-in-bar span { color: #58a6ff; font: 600 13px ui-monospace, monospace; }
-  #cmd-input {
-    flex: 1; background: #0d1117; color: #e6edf3; border: 1px solid #30363d;
-    border-radius: 6px; padding: 6px 10px; font: 13px ui-monospace, monospace; outline: none;
-  }
-  #cmd-input:focus { border-color: #58a6ff; }
 
-  /* On-demand floating Wayland GUI window (hidden until a 3D or Wine app opens a surface) */
+  .crt-frame {
+    position: relative;
+    flex: 1; min-height: 0;
+    border-radius: 12px;
+    background: var(--crt-bg);
+    box-shadow:
+      inset 0 0 0 2px #050708,
+      inset 0 0 28px rgba(0, 0, 0, 0.85),
+      0 0 1px rgba(255, 255, 255, 0.15);
+    overflow: hidden;
+    display: flex; flex-direction: column;
+  }
+
+  /* Subtle glass curvature reflection + razor-fine CRT texture */
+  .crt-frame::after {
+    content: "";
+    position: absolute; inset: 0; pointer-events: none; z-index: 25;
+    border-radius: 12px;
+    background:
+      linear-gradient(135deg, rgba(255, 255, 255, 0.045) 0%, transparent 28%, transparent 78%, rgba(255, 255, 255, 0.02) 100%),
+      repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.08) 0px, rgba(0, 0, 0, 0.08) 1px, transparent 1px, transparent 3px);
+    box-shadow: inset 0 0 36px rgba(0, 0, 0, 0.55);
+  }
+
+  /* Real xterm.js PTY container */
+  #terminal {
+    flex: 1; min-height: 0; width: 100%; height: 100%;
+    padding: 10px 12px;
+    user-select: text;
+  }
+  #terminal .xterm { height: 100%; }
+  #terminal .xterm-viewport { background: transparent !important; }
+
+  /* On-demand floating Classic Mac Wayland/WebGPU Window inside CRT */
   #gui-overlay {
-    position: absolute; top: 28px; right: 28px;
-    width: 680px; height: 500px; max-width: calc(100% - 40px); max-height: calc(100% - 40px);
-    background: #161b22; border: 1px solid #3b4a62; border-radius: 12px;
-    box-shadow: 0 24px 64px rgba(0,0,0,.72);
-    display: none; flex-direction: column; overflow: hidden; z-index: 30;
+    position: absolute;
+    top: 18px; left: 50%; transform: translateX(-50%);
+    width: min(650px, calc(100% - 28px));
+    height: min(460px, calc(100% - 28px));
+    background: #f4f1ea;
+    border: 2px solid #141414;
+    border-radius: 4px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.82), 3px 3px 0 rgba(0, 0, 0, 0.55);
+    display: none; flex-direction: column; overflow: hidden; z-index: 20;
   }
   #gui-overlay.open { display: flex; }
   #gui-titlebar {
-    height: 34px; flex: 0 0 auto; padding: 0 12px;
-    background: #1c2333; border-bottom: 1px solid #2b364a;
-    display: flex; align-items: center; gap: 8px; cursor: move; user-select: none;
+    height: 26px; flex: 0 0 auto; padding: 0 8px;
+    background:
+      repeating-linear-gradient(
+        180deg,
+        #181818 0px, #181818 1px,
+        #f4f1ea 1px, #f4f1ea 3px
+      );
+    border-bottom: 2px solid #141414;
+    display: flex; align-items: center; justify-content: center;
+    position: relative; cursor: move;
   }
-  .dot { width: 10px; height: 10px; border-radius: 50%; }
-  .dot.r { background: #ff5f56; cursor: pointer; }
-  .dot.y { background: #ffbd2e; }
-  .dot.g { background: #27c93f; }
-  #gui-title { flex: 1; font-size: 12px; color: #c9d1d9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #gui-close {
-    background: #30363d; color: #e6edf3; border: none; border-radius: 5px;
-    padding: 2px 8px; font-size: 11px; cursor: pointer;
+    position: absolute; left: 7px; top: 50%; transform: translateY(-50%);
+    width: 14px; height: 14px; padding: 0;
+    background: #f4f1ea; border: 1.5px solid #141414;
+    box-shadow: 0 0 0 2px #f4f1ea;
+    cursor: pointer; display: flex; align-items: center; justify-content: center;
   }
-  #gui-close:hover { background: #da3633; color: #fff; }
+  #gui-close:hover { background: #141414; }
+  #gui-title {
+    background: #f4f1ea; color: #141414;
+    padding: 0 10px; font: 700 12px/1.2 "Geneva", "Helvetica Neue", system-ui, sans-serif;
+    letter-spacing: 0.01em; max-width: 75%;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   #gui-canvas {
     flex: 1; width: 100%; height: 100%; min-height: 0;
     background: #000; display: block; outline: none;
   }
 
+  /* Lower Macintosh Front Faceplate */
+  .mac-chin {
+    flex: 0 0 auto;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    padding: 2px 4px 0;
+  }
+
+  /* Left: Rainbow Badge + Model Name + Status */
+  .mac-brand {
+    display: flex; align-items: center; gap: 11px; min-width: 0;
+  }
+  .rainbow-badge {
+    width: 24px; height: 28px; flex: 0 0 auto;
+    border-radius: 5px;
+    background: linear-gradient(180deg,
+      #61bb46 0%, #61bb46 16.6%,
+      #fdb827 16.6%, #fdb827 33.3%,
+      #f5821f 33.3%, #f5821f 50%,
+      #e03a3e 50%, #e03a3e 66.6%,
+      #963d97 66.6%, #963d97 83.3%,
+      #009ddc 83.3%, #009ddc 100%);
+    box-shadow:
+      inset 0 1px 1px rgba(255,255,255,0.45),
+      inset 0 -1px 2px rgba(0,0,0,0.3),
+      0 1px 2px rgba(0,0,0,0.22);
+    position: relative;
+  }
+  .rainbow-badge::after {
+    content: "";
+    position: absolute; inset: 4px;
+    border: 1.5px solid rgba(255,255,255,0.55);
+    border-radius: 2px;
+  }
+  .brand-text { display: flex; flex-direction: column; min-width: 0; }
+  .brand-title {
+    font: 700 14px/1.15 "Times New Roman", "Georgia", serif;
+    color: #3a3428; letter-spacing: 0.04em;
+    text-shadow: 0 1px 0 rgba(255,255,255,0.65);
+  }
+  .brand-sub {
+    font: 500 10.5px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #6f6654; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    max-width: 250px;
+  }
+
+  /* Center: Tactile Molded Keycaps for Quick Demos */
+  .mac-keys {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center;
+  }
+  .keycap {
+    appearance: none;
+    background: linear-gradient(180deg, #f3ede0 0%, #dfd6c3 100%);
+    color: #2f2a20;
+    border: 1px solid #9e937c;
+    border-bottom: 3px solid #8a7f69;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    cursor: pointer;
+    box-shadow:
+      inset 0 1px 0 rgba(255,255,255,0.85),
+      0 2px 3px rgba(0,0,0,0.18);
+    transition: transform .06s, border-bottom-width .06s, background .12s;
+  }
+  .keycap:hover { background: linear-gradient(180deg, #faf6ed 0%, #e8e0cf 100%); color: #111; }
+  .keycap:active { transform: translateY(2px); border-bottom-width: 1px; }
+  .keycap.accent { border-color: #6b7f9e; color: #1e3a5f; }
+  .keycap.wine { border-color: #9e7e4f; color: #5c3d10; }
+
+  /* Right: Interactive 3.5" Floppy Drive Slot (Drag/Click to insert ELF/EXE) */
+  .floppy-drive {
+    flex: 0 0 auto;
+    display: flex; flex-direction: column; align-items: flex-end; gap: 4px;
+    cursor: pointer;
+  }
+  .floppy-slot-wrap {
+    display: flex; align-items: center; gap: 8px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: linear-gradient(180deg, #c6bda7 0%, #d8d0bc 100%);
+    box-shadow:
+      inset 0 1px 3px rgba(60,52,36,0.38),
+      0 1px 0 rgba(255,255,255,0.65);
+  }
+  .floppy-led {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: #4e4739;
+    box-shadow: inset 0 1px 2px rgba(0,0,0,0.6);
+    transition: background .15s, box-shadow .15s;
+  }
+  .floppy-led.on {
+    background: var(--led-green);
+    box-shadow: 0 0 8px var(--led-green), inset 0 1px 1px rgba(255,255,255,0.7);
+  }
+  .floppy-led.busy {
+    background: var(--amber);
+    box-shadow: 0 0 10px var(--amber);
+  }
+  .floppy-slot {
+    width: 122px; height: 9px; border-radius: 3px;
+    background: #1a1815;
+    box-shadow:
+      inset 0 2px 3px rgba(0,0,0,0.9),
+      0 1px 0 rgba(255,255,255,0.55);
+    position: relative;
+  }
+  .floppy-slot::after {
+    content: "";
+    position: absolute; right: 14px; top: -2px;
+    width: 18px; height: 13px; border-radius: 2px;
+    background: #1a1815;
+  }
+  .floppy-label {
+    font: 600 9.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #6b624f; letter-spacing: 0.04em; text-transform: uppercase;
+  }
+
+  /* Drag-and-drop overlay */
   #drop-overlay {
-    position: fixed; inset: 0; background: rgba(13, 17, 23, 0.86);
-    backdrop-filter: blur(6px); display: none; align-items: center; justify-content: center;
-    z-index: 50; pointer-events: none;
+    position: fixed; inset: 0;
+    background: rgba(18, 17, 16, 0.84);
+    backdrop-filter: blur(6px);
+    display: none; align-items: center; justify-content: center;
+    z-index: 60; pointer-events: none;
   }
   #drop-overlay.show { display: flex; }
   #drop-box {
-    border: 2px dashed #58a6ff; border-radius: 16px; padding: 36px 52px;
-    text-align: center; background: rgba(22, 27, 34, 0.94);
+    border: 2px dashed #e6d8b8; border-radius: 16px;
+    padding: 34px 48px; text-align: center;
+    background: rgba(34, 31, 27, 0.94);
+    color: #f3ede0;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.7);
   }
-  #drop-box h2 { margin: 0 0 8px; color: #79c0ff; font-size: 20px; }
-  #drop-box p { margin: 0; color: #8b949e; }
+  #drop-box h2 { margin: 0 0 8px; font: 700 19px/1.2 "Georgia", serif; color: #f6e7c5; }
+  #drop-box p { margin: 0; color: #b5ab96; font-size: 13px; }
+
   #toast {
-    position: fixed; right: 16px; bottom: 16px; z-index: 60;
-    background: #1f6feb; color: #fff; padding: 8px 14px; border-radius: 8px;
-    font-size: 12px; box-shadow: 0 8px 24px rgba(0,0,0,.45);
+    position: fixed; bottom: 18px; right: 20px; z-index: 70;
+    background: #23201b; color: #f3ede0; border: 1px solid #59503f;
+    padding: 8px 14px; border-radius: 8px; font: 500 12px ui-monospace, Menlo, monospace;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.55);
     opacity: 0; transform: translateY(8px); transition: opacity .18s, transform .18s;
     pointer-events: none;
   }
@@ -115,53 +299,68 @@
 </style>
 </head>
 <body>
-<div id="topbar">
-  <span class="brand">VMIA Linux</span>
-  <button class="pill amd64" data-cmd="./hello.amd64">./hello.amd64</button>
-  <button class="pill arm64" data-cmd="./hello.arm64">./hello.arm64</button>
-  <button class="pill gpu3d" data-cmd="./3d_game">./3d_game (3D)</button>
-  <button class="pill wine" data-cmd="notepad">notepad (Wine 11)</button>
-  <button class="pill wine" data-cmd="winemine">winemine (扫雷)</button>
-  <span id="status">Booting unified dual-ISA vmia.wasm...</span>
-  <button class="btn" id="btn-pick">拖入 / 选择 ELF·EXE</button>
-  <input id="file-picker" type="file" multiple hidden>
-</div>
+<div class="mac-chassis">
+  <div class="mac-vents" aria-hidden="true">
+    <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+  </div>
 
-<div id="main">
-  <div id="term-wrap">
-    <pre id="term-out"></pre>
-    <div id="term-in-bar">
-      <span>#</span>
-      <input id="cmd-input" type="text" autocomplete="off"
-             placeholder="输入命令（./hello.amd64 / ./hello.arm64 / ./3d_game / notepad / winemine），或直接拖入 ELF / EXE…">
+  <div class="crt-well">
+    <div class="crt-frame">
+      <div id="terminal"></div>
+
+      <!-- On-demand Classic Mac Wayland/WebGPU floating window -->
+      <div id="gui-overlay">
+        <div id="gui-titlebar">
+          <button id="gui-close" title="关闭窗口 (Ctrl+C)"></button>
+          <span id="gui-title">VMIA Wayland</span>
+        </div>
+        <canvas id="gui-canvas" width="646" height="430" tabindex="0"></canvas>
+      </div>
     </div>
   </div>
 
-  <!-- On-demand floating Wayland GUI window: pops up automatically when 3D or Wine draws -->
-  <div id="gui-overlay">
-    <div id="gui-titlebar">
-      <span class="dot r" id="gui-dot-close" title="关闭窗口"></span>
-      <span class="dot y"></span>
-      <span class="dot g"></span>
-      <span id="gui-title">VMIA Wayland Window</span>
-      <button id="gui-close">关闭</button>
+  <div class="mac-chin">
+    <div class="mac-brand">
+      <div class="rainbow-badge" title="VMIA Classic Dual-ISA"></div>
+      <div class="brand-text">
+        <span class="brand-title">VMIA Classic</span>
+        <span class="brand-sub" id="status">Booting dual-ISA vmia.wasm…</span>
+      </div>
     </div>
-    <canvas id="gui-canvas" width="680" height="466" tabindex="0"></canvas>
+
+    <div class="mac-keys">
+      <button class="keycap" data-cmd="./hello.amd64">hello.amd64</button>
+      <button class="keycap" data-cmd="./hello.arm64">hello.arm64</button>
+      <button class="keycap accent" data-cmd="./3d_game">3d_game</button>
+      <button class="keycap wine" data-cmd="notepad">notepad</button>
+      <button class="keycap wine" data-cmd="winemine">winemine</button>
+    </div>
+
+    <div class="floppy-drive" id="floppy-btn" title="点击或直接拖入 ELF / EXE 到软驱执行">
+      <div class="floppy-slot-wrap">
+        <span class="floppy-led" id="floppy-led"></span>
+        <div class="floppy-slot"></div>
+      </div>
+      <span class="floppy-label">Drop ELF · EXE</span>
+      <input id="file-picker" type="file" multiple hidden>
+    </div>
   </div>
 </div>
 
 <div id="drop-overlay">
   <div id="drop-box">
-    <h2>松开即在 VMIA Linux 中执行</h2>
-    <p>amd64 / arm64 ELF 原生执行 · Windows EXE 经 Wine 11.8 (Wayland) 弹窗运行</p>
+    <h2>Insert Disk into VMIA Classic</h2>
+    <p>amd64 / arm64 ELF 原生执行 · Windows EXE 经 Wine 11.8 自动弹窗</p>
   </div>
 </div>
 <div id="toast"></div>
 
 <script type="module">
-const outEl = document.getElementById('term-out');
-const cmdInput = document.getElementById('cmd-input');
+import {Terminal} from './vendor/xterm/xterm.mjs';
+import {FitAddon} from './vendor/xterm/addon-fit.mjs';
+
 const statusEl = document.getElementById('status');
+const floppyLed = document.getElementById('floppy-led');
 const dropOverlay = document.getElementById('drop-overlay');
 const filePicker = document.getElementById('file-picker');
 const toastEl = document.getElementById('toast');
@@ -171,69 +370,106 @@ const guiCanvas = document.getElementById('gui-canvas');
 const guiTitlebar = document.getElementById('gui-titlebar');
 
 const enc = new TextEncoder();
-const dec = new TextDecoder();
 let toastTimer = null;
-
 function showToast(msg) {
   toastEl.textContent = msg;
   toastEl.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 3200);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 3000);
+}
+function pulseLed() {
+  floppyLed.classList.add('busy');
+  setTimeout(() => floppyLed.classList.remove('busy'), 700);
 }
 
-function appendTerm(chunk) {
-  const clean = chunk.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r/g, '');
-  outEl.textContent += clean;
-  if (outEl.textContent.length > 80000) outEl.textContent = outEl.textContent.slice(-60000);
-  outEl.scrollTop = outEl.scrollHeight;
-}
+// Real interactive xterm.js PTY
+const term = new Terminal({
+  cursorBlink: true,
+  cursorStyle: 'block',
+  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+  fontSize: 13.5,
+  lineHeight: 1.32,
+  scrollback: 5000,
+  theme: {
+    background: '#0c1012',
+    foreground: '#e2f1e8',
+    cursor: '#f0b35a',
+    cursorAccent: '#0c1012',
+    selectionBackground: 'rgba(240, 179, 90, 0.28)',
+    black: '#1c2326', red: '#e06c75', green: '#7ee787', yellow: '#f0b35a',
+    blue: '#79c0ff', magenta: '#d2a8ff', cyan: '#56d4dd', white: '#e2f1e8',
+    brightBlack: '#65737e', brightRed: '#ff7b72', brightGreen: '#98f5a1', brightYellow: '#ffd280',
+    brightBlue: '#a5d6ff', brightMagenta: '#e2c5ff', brightCyan: '#7ce8f0', brightWhite: '#ffffff',
+  },
+});
+const fit = new FitAddon();
+term.loadAddon(fit);
+term.open(document.getElementById('terminal'));
+fit.fit();
+term.focus();
+window.__vmiaTerm = term;
 
 const worker = new Worker(new URL('./worker.mjs', import.meta.url), {type: 'module'});
 window.__vmiaWorker = worker;
 
 function sendCmd(cmd) {
   worker.postMessage({type: 'input', bytes: enc.encode(cmd + '\n')});
+  term.focus();
 }
 window.__vmiaSendCmd = sendCmd;
 
 async function dropBytes(name, uint8) {
+  pulseLed();
   const copy = uint8.slice();
   worker.postMessage({type: 'drop_file', name, bytes: copy.buffer, autoRun: true}, [copy.buffer]);
 }
 window.__vmiaDropBytes = dropBytes;
 
+// PTY keyboard + resize forwarding
+term.onData(str => {
+  const bytes = enc.encode(str);
+  worker.postMessage({type: 'input', bytes}, [bytes.buffer]);
+});
+term.onBinary(str => {
+  const bytes = Uint8Array.from(str, ch => ch.charCodeAt(0) & 0xff);
+  worker.postMessage({type: 'input', bytes}, [bytes.buffer]);
+});
+new ResizeObserver(() => {
+  fit.fit();
+  worker.postMessage({type: 'resize', cols: term.cols, rows: term.rows});
+}).observe(document.getElementById('terminal'));
+
 worker.onmessage = ({data}) => {
   if (data.type === 'output') {
-    appendTerm(dec.decode(new Uint8Array(data.bytes), {stream: true}));
+    term.write(new Uint8Array(data.bytes));
   } else if (data.type === 'ready') {
-    statusEl.textContent = data.text;
-    appendTerm('\n[VMIA Ready] 预置命令: ./hello.amd64 | ./hello.arm64 | ./3d_game | notepad | winemine\n');
+    floppyLed.classList.add('on');
+    statusEl.textContent = data.text.replace('Alpine Linux in vmia.wasm, ', '');
     sendCmd('ls -l /root');
   } else if (data.type === 'gui_window') {
     if (data.open) {
       guiOverlay.classList.add('open');
-      guiTitle.textContent = data.title || 'VMIA Wayland Window';
+      guiTitle.textContent = data.title || 'VMIA Wayland';
       guiCanvas.focus();
     } else {
       guiOverlay.classList.remove('open');
-      cmdInput.focus();
+      term.focus();
     }
   } else if (data.type === 'dropped') {
-    showToast(`已拖入 ${data.kind}: ${data.path} (${data.size} B)`);
+    showToast(`Floppy: ${data.kind} -> ${data.path} (${data.size} B)`);
   } else if (data.type === 'error') {
     statusEl.textContent = data.text;
-    appendTerm(`\n[ERROR] ${data.text}\n`);
+    term.writeln(`\r\n\x1b[31m[ERROR] ${data.text}\x1b[0m`);
   }
 };
 
-// Transfer OffscreenCanvas for silent background Wayland + WebGPU/WebGL2 rendering
+// OffscreenCanvas for silent background Wayland + WebGPU zero-copy
 const ratio = devicePixelRatio || 1;
-const initW = 680, initH = 466;
+const initW = 646, initH = 430;
 const offscreen = guiCanvas.transferControlToOffscreen();
 offscreen.width = Math.round(initW * ratio);
 offscreen.height = Math.round(initH * ratio);
 
-// Auto-detect rootfs-wine11.pack (lazy HTTP 206 Range) vs minimal rootfs.pack
 const query = new URLSearchParams(location.search);
 let rootfsUrl = query.get('rootfs') || '';
 let lazyRoot = query.get('lazy') || '';
@@ -249,9 +485,8 @@ if (!rootfsUrl) {
 
 worker.postMessage({
   type: 'start',
-  cols: 100, rows: 30,
+  cols: term.cols, rows: term.rows,
   gpu: 'auto',
-  aot: 'off',
   rootfsUrl,
   lazyRoot,
   canvas: offscreen,
@@ -262,11 +497,13 @@ worker.postMessage({
   isolated: Boolean(self.crossOriginIsolated),
 }, [offscreen]);
 
-// Forward pointer & keyboard events on the floating GUI canvas to Wayland
+// Floating Classic Mac window pointer & keyboard forwarding
 const at = ev => {
   const r = guiCanvas.getBoundingClientRect();
-  return {x: (ev.clientX - r.left) * (initW / Math.max(1, r.width)),
-          y: (ev.clientY - r.top) * (initH / Math.max(1, r.height))};
+  return {
+    x: (ev.clientX - r.left) * (initW / Math.max(1, r.width)),
+    y: (ev.clientY - r.top) * (initH / Math.max(1, r.height)),
+  };
 };
 guiCanvas.onpointermove = ev => worker.postMessage({type: 'pointer', ...at(ev)});
 guiCanvas.onpointerleave = () => worker.postMessage({type: 'leave'});
@@ -284,58 +521,50 @@ guiCanvas.addEventListener('wheel', ev => {
 }, {passive: false});
 const sendGuiKey = pressed => ev => {
   ev.preventDefault();
-  worker.postMessage({type: 'key', code: ev.code, pressed, shift: ev.shiftKey, ctrl: ev.ctrlKey, alt: ev.altKey, meta: ev.metaKey, capsLock: ev.getModifierState('CapsLock')});
+  worker.postMessage({
+    type: 'key', code: ev.code, pressed,
+    shift: ev.shiftKey, ctrl: ev.ctrlKey, alt: ev.altKey, meta: ev.metaKey,
+    capsLock: ev.getModifierState('CapsLock'),
+  });
 };
 guiCanvas.onkeydown = sendGuiKey(true);
 guiCanvas.onkeyup = sendGuiKey(false);
 
-// Draggable floating GUI window titlebar + close button (sends Ctrl+C to foreground app)
+// Draggable Classic Mac titlebar + close box
 let drag = null;
 guiTitlebar.onpointerdown = ev => {
-  if (ev.target.closest('button,.dot.r')) return;
+  if (ev.target.closest('#gui-close')) return;
   const r = guiOverlay.getBoundingClientRect();
-  drag = {dx: ev.clientX - r.left, dy: ev.clientY - r.top};
+  const pr = guiOverlay.parentElement.getBoundingClientRect();
+  guiOverlay.style.transform = 'none';
+  guiOverlay.style.left = (r.left - pr.left) + 'px';
+  guiOverlay.style.top = (r.top - pr.top) + 'px';
+  drag = {dx: ev.clientX - r.left, dy: ev.clientY - r.top, pr};
   guiTitlebar.setPointerCapture(ev.pointerId);
 };
 guiTitlebar.onpointermove = ev => {
   if (!drag) return;
-  guiOverlay.style.right = 'auto';
-  guiOverlay.style.left = Math.max(0, ev.clientX - drag.dx) + 'px';
-  guiOverlay.style.top = Math.max(0, ev.clientY - drag.dy) + 'px';
+  guiOverlay.style.left = Math.max(0, ev.clientX - drag.pr.left - drag.dx) + 'px';
+  guiOverlay.style.top = Math.max(0, ev.clientY - drag.pr.top - drag.dy) + 'px';
 };
 guiTitlebar.onpointerup = () => { drag = null; };
 
-const closeGui = () => {
+document.getElementById('gui-close').onclick = () => {
   worker.postMessage({type: 'input', bytes: new Uint8Array([3])}); // Ctrl+C
   guiOverlay.classList.remove('open');
-  cmdInput.focus();
+  term.focus();
 };
-document.getElementById('gui-close').onclick = closeGui;
-document.getElementById('gui-dot-close').onclick = closeGui;
 
-// Quick-launch pills
-for (const btn of document.querySelectorAll('.pill[data-cmd]')) {
+// Tactile hardware keycaps
+for (const btn of document.querySelectorAll('.keycap[data-cmd]')) {
   btn.onclick = () => {
-    const cmd = btn.dataset.cmd;
-    sendCmd(cmd);
-    showToast(`执行: ${cmd}`);
+    pulseLed();
+    sendCmd(btn.dataset.cmd);
   };
 }
 
-// Terminal command input
-cmdInput.addEventListener('keydown', ev => {
-  if (ev.key === 'Enter') {
-    const line = cmdInput.value;
-    cmdInput.value = '';
-    sendCmd(line);
-  } else if (ev.key === 'c' && ev.ctrlKey) {
-    ev.preventDefault();
-    worker.postMessage({type: 'input', bytes: new Uint8Array([3])});
-  }
-});
-
-// File picker & full-screen drag-and-drop
-document.getElementById('btn-pick').onclick = () => filePicker.click();
+// Floppy drive click & full-window drag-and-drop
+document.getElementById('floppy-btn').onclick = () => filePicker.click();
 filePicker.onchange = async () => {
   for (const f of filePicker.files) await dropBytes(f.name, new Uint8Array(await f.arrayBuffer()));
   filePicker.value = '';
