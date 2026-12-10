@@ -1883,12 +1883,7 @@ static int new_images_touch_process(const WasmProcess *self, uint32_t since) {
 }
 
 static int aot_ensure_jumps(WasmProcess *self) {
-#ifdef __wasm_atomics__
-    // Under MT, allocate the full table once so helper workers never observe a freed jumps[] buffer.
     uint32_t want = JUMP_SLOTS;
-#else
-    uint32_t want = aot.image_count >= 16 ? JUMP_SLOTS : JUMP_SLOTS_INIT;
-#endif
     if (self->jumps && self->jump_slots >= want) return 0;
     IrWasmJump *grown = malloc(want * sizeof(*grown));
     if (!grown) return self->jumps ? 0 : -1;
@@ -2138,6 +2133,11 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
             aot_running = NULL;
             aot_running_thread = NULL;
             return AOT_INTERPRET;
+        }
+        if (t->aot_jumps_gen != self->jumps_alloc_gen) {
+            t->aot_ctx.jumps = (uint32_t)(uintptr_t)self->jumps;
+            t->aot_ctx.jump_mask = self->jump_slots - 1;
+            t->aot_jumps_gen = self->jumps_alloc_gen;
         }
         if (tls_worker_id == 0) {
             ++aot.cross_jumps;
@@ -2506,7 +2506,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
         }
         if (kind == X86_EXIT_SYSCALL) {
             uint8_t op2[2] = {0};
-            if (t->s.compat && t->s.rip >= 2 && guest_copy_in(&self->space.memory, t->s.rip - 2, op2, 2) == 0 &&
+            if (t->s.rip >= 2 && guest_copy_in(&self->space.memory, t->s.rip - 2, op2, 2) == 0 &&
                 op2[0] == 0xcd && op2[1] == 0x80) {
                 uint32_t nr32 = (uint32_t)t->s.gpr[0];
                 if (nr32 == 243) { // IA-32 set_thread_area
