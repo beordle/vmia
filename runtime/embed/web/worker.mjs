@@ -203,7 +203,7 @@ async function createCosRangeReader(rawUrl) {
       return -5;
     }
   };
-  const reader = {size, etag, stats, readRangeSync, close: () => {}, lazy: true};
+  const reader = {url, size, etag, stats, readRangeSync, close: () => {}, lazy: true};
   rangeReaders.push(reader);
   return reader;
 }
@@ -313,7 +313,7 @@ onmessage = async ({data}) => {
     trail('vmia.wasm instantiated');
     if (useLazyRoot) {
       const rootReader = await createCosRangeReader(rootfsPath);
-      vmia.imageSource('rootfs', rootReader.size, rootReader.readRangeSync);
+      vmia.imageSource('rootfs', rootReader.size, rootReader.readRangeSync, rootReader.url);
       trail(`lazy COS rootfs mounted (${rootfsPath}, 1 MiB Range blocks)`);
     } else {
       await takeRoot(pack);
