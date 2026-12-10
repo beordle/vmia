@@ -1,6 +1,6 @@
 # VMIA Darwin 实验交接与沉淀
 
-实验分支是 `codex/darwin-abi-experiment`，当前基线已推进至 `b345c2e6`。验证环境是 Apple Silicon，使用 macOS 26.0.1（`25A362`）原版系统卷，以全新空 upper 目录冷启动原版 Apple 用户态。
+实验分支是 `codex/darwin-abi-experiment`，当前基线已推进至 `fb2442d0`（已合入最新 `origin/main`）。验证环境是 Apple Silicon，使用 macOS 26.0.1（`25A362`）原版系统卷，以全新空 upper 目录冷启动原版 Apple 用户态。
 
 目标是给 VMIA 一个 macOS rootfs 路径，由现有 ARM64 引擎和用户态内核启动原版 Apple 用户态。最终验收是在同一实例中由原版 WindowServer 驱动显示和输入，完整渲染登录界面 / 桌面，并支持 Linux 父进程 `fork` 后 `exec` 原版 AppKit Mach-O、真实鼠标键盘交互与 `wait` 退出状态回收。
 
@@ -45,6 +45,8 @@
 | `e347ec26` | Workloop / Syscall 530 | 在 `darwin_workqueue.c` / `darwin_syscall.c` 实现 `kqueue_workloop_ctl`（syscall `530`，`KQWL_CTL_ALLOC` / `KQWL_CTL_DESTROY`） | 根治 `WindowServer` 因 `-ENOSYS` 回退到 `_dispatch_workloop_activate_simulator_fallback` 而在第 5 分钟必现的 `_dispatch_source_invoke + 1980` `SIGSEGV (fault_addr=0x2c)`（已验证持续运行 10+ 分钟零崩溃） |
 | `ac19eedd` | Workqueue 并发事件校验 | `darwin_workqueue.c` 的 `spawn_worker` 在 `mmap`/`mprotect` 释放 `abi_lock` 后重新校验 `event->dispatching`/`filter`/`ident`/`workloop`，若已被并发 `EV_DELETE` 清除则中止派生 | 根治 `opendirectoryd` 在 `_dispatch_kevent_merge + 32` 收到被清零 kevent 导致的 `SIGSEGV (fault_addr=0)` |
 | `b345c2e6` | Darwin 进程级凭据模型 | 1) `fixed_native.c` 的合成 `KernelTask holder`（`fixed_native_poll_mach_locked` / `relay_memory_pressure` / `fixed_native_ingest_mach`）及 `darwin_workqueue.c` `spawn_worker` 继承进程真实 `cred`；2) `darwin_syscall.c` 在 Darwin `setuid`/`setgid`/`setreuid`/`setregid`/`setgroups`/`initgroups` 成功后全进程广播 `p_ucred` | 根治非 root 守护进程（如 UID 282 的 `trustd`）由 Mach 回调派生的 workqueue worker 以 UID 0（root）运行、创建 UID 0 `0700` 目录导致主线程 SQLite dotlock `mkdir` 永久 `-EACCES` 死循环阻塞 `MobileInstallationHelperService → appinstalld → lsd → loginwindow` 整条链 |
+| `2579c8f6` | Mach 无发送者通知 / Workqueue | 1) `channel.c` 维护 O(1) 无锁 `send_count`/`make_send_count`，在 `darwin_syscall.c` 实现 `MACH_NOTIFY_NO_SENDERS`（ID `70`）；2) `DarwinWorkqueue.events` 扩至 `8192`、`DARWIN_WORKQ_WORKLOOPS_MAX` 扩至 `1024`；3) 增加 `VMIA_DIAG_DIR` 门控的 `rpc-errors.log` 诊断日志 | 根治 `opendirectoryd` 在 `EV=2048` 撞 `BUG IN LIBDISPATCH: Unexpected error from kevent` 崩溃 |
+| `d48a694f` | FD 表并发安全 | `files.c`（`descriptions_with` / `kernel_files_fork_prepare` / `kernel_files_after_fork`）与 `darwin_guest.c`（`prepare_fork_poll_descriptions`）改用 `guest_fd_acquire` + 可扩容数组 + `guest_file_release`，消除无锁遍历期间并发 `open`/`close` 导致的空指针解引用、越界写与 UAF | 根治多线程 `launchd` 在 `posix_spawn(244)` 期间触发 `kernel_files_fork_prepare + 100` 宿主 `SIGSEGV (fault_addr=0x18)` |
 
 ## 诊断与排查规范（沉淀工具链）
 
@@ -65,12 +67,10 @@
 
 ## 当前剩余收尾项
 
-`WindowServer` 5 分钟必现 `SIGSEGV` 与致命信号漏发 `MACH_NOTIFY_SEND_ONCE` 已全部根治。当前仅剩最后两处待推进：
+核心守护进程（`launchd`、`configd`、`opendirectoryd`、`tccd`、`trustd`、`coreservicesd`、`lsd`、`loginwindow`、`ViewBridgeAuxiliary`、`authd`、`WindowServer`、`SecurityAgent`）均已实现零崩溃运行。当前收尾聚焦：
 
-1. **冷启动链路提速与 `trustd` / `MobileInstallationHelperService` 权限**：
-   - 本次冷启动中 `trustd`（UID 282）对 `/private/var/protected/trustd/private/FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000` 反复 `mkdir = -EACCES` 拖慢 `MobileInstallationHelperService` → `appinstalld` → `lsd` → `loginwindow`；需核查该目录在 `trustd` 多用户路径下的属主建模。
-2. **登录界面像素呈现**：
-   - 在 `WindowServer` 零崩溃不重启的前提下，待 `loginwindow` 跑完 `lsd` → `ViewBridgeAuxiliary` → `authd` → `SecurityAgent`（`LUI2PasswordViewController` + `RenderBox` + `AGXMetal`），用全像素扫描验证登录界面完整像素输出。
+1. **登录界面像素呈现**：
+   - 在合入最新 `origin/main` 与 `d48a694f`（`files.c` 并发修复）后，以全新空 upper 验证 `SecurityAgent`（`LUI2PasswordViewController` + `RenderBox` + `AGXMetal`）向原版零崩溃 `WindowServer` 提交的完整登录界面像素输出。
 
 ## 本机复现
 
