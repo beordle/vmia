@@ -429,7 +429,7 @@ static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelSta
     struct stat status;
     if (sys_fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW)) return failure();
     host_stat_to_kernel(&status, out);
-    host_owner_apply_at(parent, name, 1, out);
+    if (status.st_uid == getuid()) host_owner_apply_at(parent, name, 1, out);
     if (child && S_ISDIR(status.st_mode)) {
         // One name below a directory of the file system, not a link: still inside the root.
         int fd = sys_openat(parent, name, DIRECTORY_FLAGS | O_NOFOLLOW, 0);
@@ -586,7 +586,7 @@ static int fs_stat_whole(void *opaque, KernelFsNode dir, const char *path, int n
         error = read_link(parent, last, link);
     } else {
         host_stat_to_kernel(&status, out);
-        host_owner_apply_at(parent, last, 1, out);
+        if (status.st_uid == getuid()) host_owner_apply_at(parent, last, 1, out);
     }
     close_parent(dir, parent);
     return error;
@@ -640,7 +640,7 @@ static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollo
     }
     if (!error) {
         host_stat_to_kernel(&status, out);
-        host_owner_apply_at(walk_top(&walk), walk.name, walk.nofollow, out);
+        if (status.st_uid == getuid()) host_owner_apply_at(walk_top(&walk), walk.name, walk.nofollow, out);
     }
     walk_close(&walk);
     return error;

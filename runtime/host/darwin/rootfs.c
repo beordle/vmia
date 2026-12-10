@@ -1111,10 +1111,14 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
 }
 
 int rootfs_answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *reply, int *file) {
-    // A DirFs creates with the modes it is given: the worker's core/ applied the guest's umask.
+    // Only creation queries depend on umask; skipping umask() on read-only queries avoids
+    // serializing all VFS shard threads on the host kernel's process umask lock.
+    int needs_umask = request->query == ROOTFS_MKDIR || request->query == ROOTFS_MKNOD ||
+                      request->query == ROOTFS_CREATE || request->query == ROOTFS_SYMLINK;
+    if (!needs_umask) return answer(fs, request, reply, file);
     mode_t mask = umask(0);
     int error = answer(fs, request, reply, file);
-    umask(mask);
+    if (mask) umask(mask);
     return error;
 }
 
