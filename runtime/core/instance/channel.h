@@ -108,6 +108,8 @@ typedef struct {
     uint32_t generation;  // part of the handle, so a stale handle is not another channel's
     _Atomic uint32_t event; // receivers sleep on it
     _Atomic uint32_t queued_count; // number of KERNEL_SLOT_QUEUED slots for this channel
+    _Atomic uint32_t send_count; // active remote Mach send-right holders + in-flight send rights
+    _Atomic uint32_t make_send_count; // cumulative remote send rights created on this channel
     uint32_t references;  // holds that are not processes (a FUSE mount)
     int32_t shut_error;   // what receive answers once shut or aborted and empty; 0 while open
     uint32_t receive_in;  // carrier channel while a message holds this channel's receive right
@@ -262,6 +264,9 @@ int kernel_channel_reply(KernelChannels *channels, uint32_t channel, uint64_t id
 // Whether a receive would not sleep: a message is queued, or the channel is shut or aborted.
 int kernel_channel_ready(KernelChannels *channels, uint32_t channel);
 int kernel_channel_is_dead(KernelChannels *channels, uint32_t channel);
+void kernel_channel_sender_add(KernelChannels *channels, uint32_t channel);
+void kernel_channel_sender_drop(KernelChannels *channels, uint32_t channel);
+int kernel_channel_no_senders(const KernelChannels *channels, uint32_t channel, uint32_t *mscount);
 // This process's listener, told after a thread of this process queued a message on any channel
 // (and after an abort or shut): a receiver's poll in this process wakes from it.
 void kernel_channel_listen(KernelChannels *channels, void (*listener)(void *context, uint32_t channel),

@@ -959,6 +959,46 @@ int kernel_channel_is_dead(KernelChannels *channels, uint32_t handle) {
     return st != KERNEL_CHANNEL_OPEN || ch->generation != (handle >> HANDLE_INDEX_BITS) || ch->shut_error != 0;
 }
 
+void kernel_channel_sender_add(KernelChannels *channels, uint32_t handle) {
+    if (!channels || !handle) return;
+    uint32_t index = (handle & HANDLE_INDEX_MASK) - 1;
+    if (index >= KERNEL_CHANNELS) return;
+    KernelChannel *ch = &channels->area->channels[index];
+    if (atomic_load_explicit(&ch->state, memory_order_acquire) != KERNEL_CHANNEL_OPEN ||
+        ch->generation != (handle >> HANDLE_INDEX_BITS)) return;
+    atomic_fetch_add_explicit(&ch->make_send_count, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&ch->send_count, 1, memory_order_release);
+}
+
+void kernel_channel_sender_drop(KernelChannels *channels, uint32_t handle) {
+    if (!channels || !handle) return;
+    uint32_t index = (handle & HANDLE_INDEX_MASK) - 1;
+    if (index >= KERNEL_CHANNELS) return;
+    KernelChannel *ch = &channels->area->channels[index];
+    if (atomic_load_explicit(&ch->state, memory_order_acquire) != KERNEL_CHANNEL_OPEN ||
+        ch->generation != (handle >> HANDLE_INDEX_BITS)) return;
+    uint32_t cur = atomic_load_explicit(&ch->send_count, memory_order_acquire);
+    while (cur > 0) {
+        if (atomic_compare_exchange_weak_explicit(&ch->send_count, &cur, cur - 1,
+                                                  memory_order_acq_rel, memory_order_acquire))
+            break;
+    }
+}
+
+int kernel_channel_no_senders(const KernelChannels *channels, uint32_t handle, uint32_t *mscount) {
+    if (!channels || !handle) return 0;
+    uint32_t index = (handle & HANDLE_INDEX_MASK) - 1;
+    if (index >= KERNEL_CHANNELS) return 0;
+    const KernelChannel *ch = &channels->area->channels[index];
+    if (atomic_load_explicit(&ch->state, memory_order_acquire) != KERNEL_CHANNEL_OPEN ||
+        ch->generation != (handle >> HANDLE_INDEX_BITS)) return 0;
+    uint32_t made = atomic_load_explicit(&ch->make_send_count, memory_order_acquire);
+    if (!made) return 0;
+    if (atomic_load_explicit(&ch->send_count, memory_order_acquire) != 0) return 0;
+    if (mscount) *mscount = made;
+    return 1;
+}
+
 void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t host) {
     if (pid <= 0) return;
     Wakeups wakeups = {0};

@@ -557,6 +557,24 @@ static void coalition_write_notice(uint64_t id, uint64_t threshold_bytes) {
     if (size > 0 && (size_t)size < sizeof(message)) fixed_native_console_write(message, (size_t)size);
 }
 
+static void host_diag_log(const char *tag, int64_t a, int64_t b, int64_t c) {
+    const char *dir = getenv("VMIA_DIAG_DIR");
+    if (!dir || !*dir) return;
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/rpc-errors.log", dir);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    KernelProcess *proc = darwin_guest_process();
+    const char *comm = proc && proc->tasks && proc->tasks->comm[0] ? proc->tasks->comm : "?";
+    dprintf(fd, "host_pid=%d guest_pid=%d comm=%s %s a=%lld(%#llx) b=%lld(%#llx) c=%lld(%#llx)\n",
+            getpid(), proc ? proc->pid : -1, comm,
+            tag, (long long)a, (unsigned long long)a,
+            (long long)b, (unsigned long long)b,
+            (long long)c, (unsigned long long)c);
+    close(fd);
+}
+
 const DarwinHost darwin_guest_primitives = {
     .spawn = darwin_guest_spawn,
     .coalition_write_limit_exceeded = coalition_write_notice,
@@ -603,4 +621,5 @@ const DarwinHost darwin_guest_primitives = {
     .thread_rendezvous = fixed_native_darwin_rendezvous,
     .futex_wait_until = fixed_native_darwin_futex_wait_until,
     .memory_pressure_subscribe = fixed_native_subscribe_memory_pressure,
+    .diag_log = host_diag_log,
 };
