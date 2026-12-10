@@ -176,6 +176,37 @@ static size_t region_fetch(void *ctx, uint64_t pc, unsigned char *out, size_t ma
     return n;
 }
 
+// Folds IR_LOADs from constant addresses inside the immutable executable AotRegion (e.g. RIP-relative
+// constant pools or jump-table entries in .text) directly into IR_CONST, eliminating software-MMU
+// lookups and enabling downstream constant folding via ir_optimize().
+static void fold_ro_loads(IrBlock *block, const AotRegion *region) {
+    if (!region->bytes || region->key.end <= region->key.start) return;
+    uint64_t start = region->key.start;
+    uint64_t limit = region->key.end - start;
+    int folded = 0;
+    for (uint32_t i = 0; i < block->nops; ++i) {
+        IrOp *o = &block->ops[i];
+        if (o->op != IR_LOAD || o->a == IR_NONE || o->a >= i) continue;
+        IrType ty = (IrType)o->ty;
+        if (ty < IR_I8 || ty > IR_I64) continue;
+        const IrOp *addr_op = &block->ops[o->a];
+        if (addr_op->op != IR_CONST) continue;
+        uint32_t bytes = ir_type_bytes(ty);
+        uint64_t addr = addr_op->imm;
+        if ((o->aux & IR_MEM_ALIGNED) && (addr & (bytes - 1))) continue;
+        if (addr < start || addr - start > limit || bytes > limit - (addr - start)) continue;
+        const unsigned char *p = region->bytes + (addr - start);
+        uint64_t val = 0;
+        for (uint32_t b = 0; b < bytes; ++b) val |= (uint64_t)p[b] << (8u * b);
+        o->op = IR_CONST;
+        o->a = o->b = o->c = IR_NONE;
+        o->aux = 0;
+        o->imm = val;
+        folded = 1;
+    }
+    if (folded) ir_optimize(block);
+}
+
 // Whether the block can be made ahead of time: all of it in its region, its every byte read.
 static int whole(const IrBlock *block, const AotRegion *region) {
     if (block->pc + block->len > region->key.end) return 0;
@@ -340,6 +371,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
             ++stats->refused;
             continue;
         }
+        fold_ro_loads(block, region);
         if (wanted[i].ic_target && block->term.kind == IR_TERM_JUMP_IND && block->term.hint != IR_HINT_RETURN)
             block->term.ic_target = region->key.start + wanted[i].ic_target;
         if (!held) {
