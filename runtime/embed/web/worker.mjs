@@ -307,6 +307,38 @@ onmessage = async ({data}) => {
       if (message.type === 'resize') size = {cols: message.cols, rows: message.rows};
       else apply(message);
     }
+    if (data.webrtcPort) {
+      postMessage({type: 'status', text: 'Restoring via WebRTC P2P Post-copy…'});
+      const port = data.webrtcPort;
+      let reqId = 1;
+      const pending = new Map();
+      port.onmessage = ({data: msg}) => {
+        const p = pending.get(msg.id);
+        if (!p) return;
+        pending.delete(msg.id);
+        if (msg.ok) p.resolve(msg.bytes);
+        else p.reject(new Error(msg.error || 'webrtc read failed'));
+      };
+      const readRange = (offset, length) => new Promise((resolve, reject) => {
+        const id = reqId++;
+        pending.set(id, {resolve, reject});
+        port.postMessage({type: 'read', id, offset, length});
+      });
+      vmia.snapshotSourceAsync(data.webrtcSize, readRange, {headBytes: data.webrtcHeadSize});
+      const restoreArgs = ['restore', '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'postcopy://snap'];
+      const running = vmia.run(restoreArgs, {stdin: true});
+      const stopDrain = vmia.startBackgroundDrain(() => port.postMessage({type: 'finish'}));
+      const ms = (performance.now() - began).toFixed(0);
+      postMessage({
+        type: 'ready',
+        text: `WebRTC P2P Post-copy live migrated (${(data.webrtcSize / 1024).toFixed(0)} KiB, eager head ${(data.webrtcHeadSize / 1024).toFixed(0)} KiB, ${ms}ms)`,
+      });
+      const status = await running;
+      stopDrain();
+      port.postMessage({type: 'finish'});
+      postMessage({type: 'exit', status});
+      return;
+    }
     if (data.postcopy) {
       postMessage({type: 'status', text: `Connecting to Post-copy live migration ${data.postcopy}…`});
       const pc = await connectPostCopyWs(data.postcopy);
@@ -351,6 +383,14 @@ onmessage = async ({data}) => {
         type: 'ready',
         text: `Live migrated from ${data.restore} (${(snapSize / 1024).toFixed(0)} KiB${reqLabel}, ${ms}ms)`,
       });
+      postMessage({type: 'exit', status: await running});
+      return;
+    }
+    if (Array.isArray(data.command) && data.command.length) {
+      const args = ['run', ...gpu, ...audio, ...egressOf(data), ...(aot.enabled ? [] : ['--debug', 'aot=off']),
+                    '-w', '/root', 'rootfs', ...data.command];
+      const running = vmia.run(args, {stdin: true});
+      postMessage({type: 'ready', text: `Running ${data.command[0]}${gpuBackend}`});
       postMessage({type: 'exit', status: await running});
       return;
     }
@@ -579,6 +619,15 @@ function report() {
 }
 
 function apply(message) {
+  if (message.type === 'snapshot') {
+    const snap = vmia.snapshot();
+    if (!snap || !snap.length) {
+      postMessage({type: 'error', text: 'vmia: snapshot failed (process may have exited or have uncheckpointable fds)'});
+    } else {
+      postMessage({type: 'snapshot', bytes: snap}, [snap.buffer]);
+    }
+    return;
+  }
   if (message.type === 'push_back') {
     pushBackSnapshot(message.url);
     return;
