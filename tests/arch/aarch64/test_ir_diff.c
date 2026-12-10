@@ -893,6 +893,68 @@ static void gen_simd(int count) {
     }
 }
 
+// 13. Extended AdvSIMD: TBL/TBX, shift-by-imm (SHL/USHR/SSHR/USHLL/SSHLL), XTN/XTN2, USHL/SSHL, LD1..LD4/ST1..ST4
+static void gen_simd_extra(int count) {
+    for (int i = 0; i < count; ++i) {
+        unsigned q = rng_u32() & 1u;
+        unsigned rn = rng_vreg();
+        unsigned rm = rng_vreg();
+        unsigned rd = rng_vreg();
+        unsigned kind = rng_u32() % 6u;
+        if (kind == 0) { // TBL / TBX (1..4 table registers within v0..v3)
+            unsigned tlen = rng_u32() & 3u;
+            unsigned base_rn = rng_u32() % (4u - tlen);
+            unsigned is_tbx = rng_u32() & 1u;
+            uint32_t insn = (q << 30) | 0x0e000000u | (rm << 16) | (tlen << 13) | (is_tbx << 12) | (base_rn << 5) | rd;
+            run_diff_one("simd_tbl_tbx", insn, 0, 0, 0);
+        } else if (kind == 1) { // SHL / USHR / SSHR (shift by immediate)
+            unsigned log2 = rng_u32() & 3u;
+            if (log2 == 3) q = 1;
+            unsigned ebits = 8u << log2;
+            unsigned mode = rng_u32() % 3u; // 0=SHL, 1=USHR, 2=SSHR
+            unsigned u = (mode == 1) ? 1u : 0u;
+            unsigned op = (mode == 0) ? 10u : 0u;
+            unsigned shift = (mode == 0) ? (rng_u32() % ebits) : (1u + (rng_u32() % ebits));
+            unsigned imm = (mode == 0) ? (ebits + shift) : (2u * ebits - shift);
+            uint32_t insn = (q << 30) | (u << 29) | 0x0f000400u | (imm << 16) | (op << 11) | (rn << 5) | rd;
+            run_diff_one("simd_shift_imm", insn, 0, 0, 0);
+        } else if (kind == 2) { // USHLL / SSHLL / USHLL2 / SSHLL2
+            unsigned log2 = rng_u32() % 3u; // 0=B->H, 1=H->S, 2=S->D
+            unsigned ebits = 8u << log2;
+            unsigned u = rng_u32() & 1u;
+            unsigned shift = rng_u32() % ebits;
+            unsigned imm = ebits + shift;
+            uint32_t insn = (q << 30) | (u << 29) | 0x0f00a400u | (imm << 16) | (rn << 5) | rd;
+            run_diff_one("simd_ushll_sshll", insn, 0, 0, 0);
+        } else if (kind == 3) { // XTN / XTN2
+            unsigned size = rng_u32() % 3u;
+            uint32_t insn = (q << 30) | 0x0e212800u | (size << 22) | (rn << 5) | rd;
+            run_diff_one("simd_xtn", insn, 0, 0, 0);
+        } else if (kind == 4) { // USHL / SSHL (three-same variable shift)
+            unsigned size = rng_u32() & 3u;
+            if (size == 3) q = 1;
+            unsigned u = rng_u32() & 1u;
+            uint32_t insn = (q << 30) | (u << 29) | 0x0e204400u | (size << 22) | (rm << 16) | (rn << 5) | rd;
+            run_diff_one("simd_ushl_sshl", insn, 0, 0, 0);
+        } else { // LD1..LD4 / ST1..ST4 (no-offset & post-index imm)
+            static const unsigned opcodes[] = {0x0, 0x2, 0x4, 0x6, 0x7, 0x8, 0xa};
+            static const unsigned nregs_of[] = {4, 4, 3, 3, 1, 2, 2};
+            unsigned pick = rng_u32() % 7u;
+            unsigned op = opcodes[pick];
+            unsigned nregs = nregs_of[pick];
+            unsigned base_rd = rng_u32() % (5u - nregs);
+            unsigned L = rng_u32() & 1u;
+            unsigned post = rng_u32() & 1u;
+            unsigned size = rng_u32() & 3u;
+            int interleave = (op == 0x0 || op == 0x4 || op == 0x8);
+            if (interleave && size == 3) q = 1;
+            uint32_t insn = (q << 30) | 0x0c000000u | (post << 23) | (L << 22) |
+                            (post ? (31u << 16) : 0u) | (op << 12) | (size << 10) | (7u << 5) | base_rd;
+            run_diff_one("simd_ld_st_multi", insn, 0, 0, 1);
+        }
+    }
+}
+
 int main(void) {
     const char *seed_env = getenv("IR_DIFF_SEED");
     if (seed_env) rng_state = strtoull(seed_env, NULL, 0);
@@ -924,6 +986,7 @@ int main(void) {
     gen_loads_stores(count);
     gen_scalar_fp(count);
     gen_simd(count);
+    gen_simd_extra(count);
 
     printf("test_ir_diff (aarch64): %" PRIu64 " passed, %" PRIu64 " failed, %" PRIu64 " skipped (seed=%#" PRIx64 ")\n",
            total_passed, total_failed, total_skipped, rng_state);
