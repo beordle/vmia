@@ -1053,6 +1053,23 @@ int64_t kernel_darwin_workqueue(KernelTask *task, const DarwinHost *darwin,
     if (!queue->pthread_size) return -LINUX_EINVAL;
     if (number == 478) return set_thread_self(task, darwin, args);
     if (number == 374 || number == 375) return workqueue_kevent(task, darwin, number, args);
+    if (number == 530) { // kqueue_workloop_ctl(cmd, options, addr, sz)
+        enum { KQWL_CTL_ALLOC = 1, KQWL_CTL_DESTROY = 2 };
+        uint64_t cmd = args[0], addr = args[2], sz = args[3];
+        if (!addr || sz < 16) return -LINUX_EINVAL;
+        struct { uint32_t version, flags; uint64_t id; } params;
+        if (guest_copy_in(task->process->memory, addr, &params, sizeof(params))) return -LINUX_EFAULT;
+        if (!params.id) return -LINUX_EINVAL;
+        if (cmd == KQWL_CTL_ALLOC) {
+            if (sz < 36) return -LINUX_EINVAL;
+            return workloop_get(task->process, params.id) ? 0 : -LINUX_ENOMEM;
+        }
+        if (cmd == KQWL_CTL_DESTROY) {
+            workloop_gc(task->process);
+            return 0;
+        }
+        return -LINUX_EINVAL;
+    }
     if (number == 367) {
         if (!darwin->thread_start) return -LINUX_ENOSYS;
         queue->opened = 1;

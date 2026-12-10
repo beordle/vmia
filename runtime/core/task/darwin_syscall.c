@@ -9295,7 +9295,7 @@ static int darwin_syscall_needs_abi_lock(int64_t number) {
     case 306: case 307: case 308: case 309: // psynch mutex / cond / rwlock
     case 334: case 423: // __semwait_signal, __semwait_signal_nocancel
     case 358: case 428: case 429: case 430: case 431: case 432: // setaudit_addr, audit_session_*, fileport_*
-    case 360: case 361: case 366: case 367: case 368: case 374: case 375: case 478: // bsdthread / workq / kevent_qos / kevent_id
+    case 360: case 361: case 366: case 367: case 368: case 374: case 375: case 478: case 530: // bsdthread / workq / kevent_qos / kevent_id / kqueue_workloop_ctl
     case 381: // __mac_syscall
     case 499: // work_interval_ctl
     case 515: case 516: case 544: // ulock_wait, ulock_wake, ulock_wait2
@@ -10241,7 +10241,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 230: case 417: result.value = darwin_poll(task, args); break; // poll, poll_nocancel
     case 362: call = (GuestSyscall){.number = 20, .args = {0}}; break; // kqueue -> epoll_create1(0)
     case 363: case 369: result.value = darwin_kevent(task, args, number == 369); break; // kevent, kevent64
-    case 360: case 366: case 367: case 368: case 374: case 375: case 478:
+    case 360: case 366: case 367: case 368: case 374: case 375: case 478: case 530:
         result.value = kernel_darwin_workqueue(task, darwin, number, args, continuation);
         break;
     case 373: { // ledger
