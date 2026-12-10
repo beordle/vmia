@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 enum {
-    AARCH64_LIFT_MAX_INSNS = 64,
+    AARCH64_LIFT_MAX_INSNS = 96,
     AARCH64_LIFT_PAGE = 4096,
 };
 

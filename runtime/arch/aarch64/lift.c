@@ -549,7 +549,8 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
     return 0;
 }
 
-static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uint64_t *next_pc, FlagHint *fh) {
+static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uint64_t *next_pc, FlagHint *fh,
+                     uint64_t *inline_lr) {
     unsigned rd = insn & 31u;
     unsigned rn = (insn >> 5) & 31u;
     unsigned rm = (insn >> 16) & 31u;
@@ -721,10 +722,15 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
             uint64_t target = pc + (uint64_t)off;
             if (sf) put_reg(b, 30, 1, 0, ir_const(b, IR_I64, pc + 4u));
             if (superblock) {
+                if (sf && inline_lr) *inline_lr = (*inline_lr == 0) ? (pc + 4u) : 0;
                 *next_pc = target;
                 return 2;
             }
             ir_term_jump(b, target);
+            if (sf) {
+                b->term.hint = IR_HINT_CALL;
+                b->term.pc_false = pc + 4u;
+            }
             return 1;
         }
         // Compare and branch (immediate): CBZ / CBNZ
@@ -785,6 +791,12 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
         // Unconditional branch (register): BR, BLR, RET
         if ((insn & 0xfe1ffc1fu) == 0xd61f0000u) {
             unsigned op = (insn >> 21) & 3u;
+            if (op == 2 && rn == 30 && superblock && inline_lr && *inline_lr != 0) {
+                // Leaf BL + RET inlining: X30 is statically known to equal *inline_lr.
+                *next_pc = *inline_lr;
+                *inline_lr = 0;
+                return 2;
+            }
             IrValue target = get_reg(b, rn, 1, 0);
             if (op == 1) put_reg(b, 30, 1, 0, ir_const(b, IR_I64, pc + 4u)); // BLR
             IrJumpHint hint = (op == 1) ? IR_HINT_CALL : (op == 2 ? IR_HINT_RETURN : IR_HINT_NONE);
@@ -1497,6 +1509,7 @@ int aarch64_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, co
     b->ranges[0].len = 0;
 
     uint64_t cur = pc;
+    uint64_t inline_lr = 0;
     FlagHint fh = {.kind = FH_NONE};
     for (unsigned count = 0; count < max_insns; ++count) {
         if ((cur & 3u) != 0) {
@@ -1532,7 +1545,21 @@ int aarch64_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, co
         }
 
         uint64_t next_pc = cur + 4u;
-        int res = lift_insn(b, cur, insn, superblock && b->nranges < IR_BLOCK_RANGES, &next_pc, &fh);
+        uint32_t op_start = b->nops;
+        uint64_t prev_lr = inline_lr;
+        int res = lift_insn(b, cur, insn, superblock && b->nranges < IR_BLOCK_RANGES, &next_pc, &fh, &inline_lr);
+        // Invalidate inline_lr if any non-BL instruction wrote X30 or called a state-writing helper.
+        if (prev_lr && inline_lr == prev_lr) {
+            for (uint32_t oi = op_start; oi < b->nops; ++oi) {
+                const IrOp *op = &b->ops[oi];
+                if ((op->op == IR_PUT && op->imm == AARCH64_SLOT_X(30)) ||
+                    ((op->op == IR_CALL || op->op == IR_CALL_IF) && op->imm &&
+                     (((const IrHelper *)(uintptr_t)op->imm)->effects & IR_HELPER_WRITES_STATE))) {
+                    inline_lr = 0;
+                    break;
+                }
+            }
+        }
         if (res == 1) break;
         if (res == 2) {
             // Superblock direct jump: avoid looping back to an already-lifted PC in the same block.
