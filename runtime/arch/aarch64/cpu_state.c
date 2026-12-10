@@ -788,6 +788,90 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
         return 0;
     }
 
+    // AdvSIMD scalar DUP (element): MOV Bd/Hd/Sd/Dd, Vn.<Ts>[idx] (0x5e000400)
+    if ((insn & 0xffe0fc00u) == 0x5e000400u) {
+        unsigned imm5 = (insn >> 16) & 0x1fu;
+        if (imm5) {
+            unsigned tz = (unsigned)__builtin_ctz(imm5);
+            if (tz <= 3u) {
+                unsigned esize = 1u << tz;
+                unsigned idx = imm5 >> (tz + 1u);
+                if ((idx + 1u) * esize <= 16u) {
+                    memcpy(dst, s->vreg[rn] + idx * esize, esize);
+                    memcpy(s->vreg[rd], dst, 16);
+                    return 0;
+                }
+            }
+        }
+    }
+
+    // AdvSIMD scalar/vector SCVTF (U=0) / UCVTF (U=1): int32->f32 (sz=0), int64->f64 (sz=1)
+    if ((insn & 0xdfbffc00u) == 0x5e21d800u || (insn & 0x9fbffc00u) == 0x0e21d800u) {
+        unsigned is_scalar = (insn >> 28) & 1u;
+        unsigned u = (insn >> 29) & 1u;
+        unsigned sz = (insn >> 22) & 1u;
+        unsigned lanes = is_scalar ? 1u : (sz ? 2u : (q ? 4u : 2u));
+        if (sz) {
+            for (unsigned i = 0; i < lanes; ++i) {
+                uint64_t iv;
+                memcpy(&iv, s->vreg[rn] + i * 8u, 8);
+                double dv = u ? (double)iv : (double)(int64_t)iv;
+                memcpy(dst + i * 8u, &dv, 8);
+            }
+        } else {
+            for (unsigned i = 0; i < lanes; ++i) {
+                uint32_t iv;
+                memcpy(&iv, s->vreg[rn] + i * 4u, 4);
+                float fv = u ? (float)iv : (float)(int32_t)iv;
+                memcpy(dst + i * 4u, &fv, 4);
+            }
+        }
+        memcpy(s->vreg[rd], dst, 16);
+        return 0;
+    }
+
+    // AdvSIMD vector/scalar x indexed element: FMLA (op=1), FMLS (op=5), FMUL (op=9)
+    if ((insn & 0xbf800400u) == 0x0f800000u || (insn & 0xff800400u) == 0x5f800000u) {
+        unsigned is_scalar = (insn >> 28) & 1u;
+        unsigned sz = (insn >> 22) & 1u;
+        unsigned l = (insn >> 21) & 1u;
+        unsigned m_bit = (insn >> 20) & 1u;
+        unsigned em = (m_bit << 4) | ((insn >> 16) & 0xfu);
+        unsigned opcode = (insn >> 12) & 0xfu;
+        unsigned h = (insn >> 11) & 1u;
+        if (opcode == 1 || opcode == 5 || opcode == 9) {
+            unsigned idx = sz ? h : ((h << 1) | l);
+            unsigned lanes = is_scalar ? 1u : (sz ? 2u : (q ? 4u : 2u));
+            if (sz) {
+                double e;
+                memcpy(&e, s->vreg[em] + idx * 8u, 8);
+                for (unsigned i = 0; i < lanes; ++i) {
+                    double a, acc, r;
+                    memcpy(&a, s->vreg[rn] + i * 8u, 8);
+                    memcpy(&acc, s->vreg[rd] + i * 8u, 8);
+                    if (opcode == 1) r = fma(a, e, acc);
+                    else if (opcode == 5) r = fma(-a, e, acc);
+                    else r = a * e;
+                    memcpy(dst + i * 8u, &r, 8);
+                }
+            } else {
+                float e;
+                memcpy(&e, s->vreg[em] + idx * 4u, 4);
+                for (unsigned i = 0; i < lanes; ++i) {
+                    float a, acc, r;
+                    memcpy(&a, s->vreg[rn] + i * 4u, 4);
+                    memcpy(&acc, s->vreg[rd] + i * 4u, 4);
+                    if (opcode == 1) r = fmaf(a, e, acc);
+                    else if (opcode == 5) r = fmaf(-a, e, acc);
+                    else r = a * e;
+                    memcpy(dst + i * 4u, &r, 4);
+                }
+            }
+            memcpy(s->vreg[rd], dst, 16);
+            return 0;
+        }
+    }
+
     return 0;
 }
 
