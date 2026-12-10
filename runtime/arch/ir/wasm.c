@@ -100,7 +100,7 @@ enum {
     OP_F64_REINTERPRET_I64 = 0xbf,
     OP_PREFIX_FC = 0xfc, FC_I32_TRUNC_SAT_F32_S = 0, FC_MEMORY_COPY = 10, FC_MEMORY_FILL = 11,
     OP_PREFIX_SIMD = 0xfd,
-    V_LOAD = 0x00, V_STORE = 0x0b, V_CONST = 0x0c, V_SHUFFLE = 0x0d, V_I64X2_SPLAT = 0x12, V_I64X2_EXTRACT_LANE = 0x1d,
+    V_LOAD = 0x00, V_STORE = 0x0b, V_CONST = 0x0c, V_SHUFFLE = 0x0d, V_SWIZZLE = 0x0e, V_I64X2_SPLAT = 0x12, V_I64X2_EXTRACT_LANE = 0x1d,
     V_I64X2_REPLACE_LANE = 0x1e, V_NOT = 0x4d, V_AND = 0x4e, V_ANDNOT = 0x4f, V_OR = 0x50, V_XOR = 0x51,
     V_BITSELECT = 0x52, V_ANY_TRUE = 0x53, V_I8X16_BITMASK = 0x64, V_I64X2_LT_S = 0xd8,
 };
@@ -1498,6 +1498,12 @@ static int vector(Fn *f, const IrOp *o) {
         return 0;
     case IR_VSHLI: case IR_VSHRI: case IR_VSARI: {
         unsigned bits = 8 * size;
+        if (o->b < f->block->nops && f->block->ops[o->b].op == IR_CONST && f->block->ops[o->b].imm < bits) {
+            value(f, o->a);
+            i32c(f, (int32_t)f->block->ops[o->b].imm);
+            op_simd(f, (o->op == IR_VSHLI ? lane_shl : o->op == IR_VSHRI ? lane_shr_u : lane_shr_s)[log2]);
+            return 0;
+        }
         uint32_t n = f->t64[0];
         value_as(f, o->b, IR_I64), set(f, n);
         if (o->op == IR_VSARI) {
@@ -1549,6 +1555,10 @@ static int vector(Fn *f, const IrOp *o) {
         shuffle(f, lanes);
         return 0;
     }
+    case IR_VSWIZZLE:
+        value(f, o->a), value(f, o->b);
+        op_simd(f, V_SWIZZLE);
+        return 0;
     case IR_VMOVMSK8:
         value(f, o->a);
         op_simd(f, V_I8X16_BITMASK);
@@ -1898,7 +1908,7 @@ static int operation(Fn *f, uint32_t i) {
     case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VEXTMUL: case IR_VSPLAT:
     case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU: case IR_VSHLI: case IR_VSHRI:
     case IR_VSARI: case IR_VBSHL: case IR_VBSHR: case IR_VSHUF32: case IR_VUNPCKL: case IR_VUNPCKH:
-    case IR_VMOVMSK8:
+    case IR_VSWIZZLE: case IR_VMOVMSK8:
         if (vector(f, o)) return -1;
         break;
     case IR_CALL: {
