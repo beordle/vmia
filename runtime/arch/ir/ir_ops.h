@@ -375,6 +375,14 @@ static inline IrV128 ir_op_vunpack(IrOpcode op, unsigned size, IrV128 a, IrV128 
     return r;
 }
 
+static inline IrV128 ir_op_vswizzle(IrV128 a, IrV128 b) {
+    unsigned char tab[16], idx[16], out[16];
+    ir_v128_bytes(a, tab);
+    ir_v128_bytes(b, idx);
+    for (unsigned i = 0; i < 16; ++i) out[i] = idx[i] < 16u ? tab[idx[i]] : 0u;
+    return ir_v128_from(out);
+}
+
 static inline uint64_t ir_op_vmovmsk8(IrV128 a) {
     uint64_t m = 0;
     for (unsigned i = 0; i < 8; ++i) {

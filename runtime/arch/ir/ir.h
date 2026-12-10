@@ -80,6 +80,7 @@ typedef uint32_t IrValue;
     X(VBSHL) X(VBSHR) /* v128 by imm bytes                                                        */ \
     X(VSHUF32)      /* v128: lane i of 4 bytes is lane (imm >> 2i) & 3 of a                      */ \
     X(VUNPCKL) X(VUNPCKH) /* v128: lanes of 2^aux bytes of the low (high) halves interleaved, a first */ \
+    X(VSWIZZLE)     /* v128: byte i is a[b[i]] when b[i] < 16, else 0 (Wasm i8x16.swizzle / ARM TBL) */ \
     X(VMOVMSK8)     /* i32: the top bit of each byte of a                                        */ \
     X(CALL)         /* ty: helper imm (const IrHelper *) of a, b, c                               */ \
     X(EXIT_IF)      /* a (i32): leave the block, aux = IrTrapKind (IR_TRAP_NONE: go on at imm), imm the info */ \

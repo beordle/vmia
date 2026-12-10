@@ -312,6 +312,46 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
         return 1;
     }
 
+    // 1b. Single-register TBL: Vd.{8B,16B}, {Vn.16B}, Vm.{8B,16B} -> native Wasm i8x16.swizzle
+    if ((insn & 0xbf20fc00u) == 0x0e000000u) {
+        IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+        IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
+        IrValue res = ir_vec(b, IR_VSWIZZLE, 0, vn, vm);
+        if (q) {
+            ir_put(b, AARCH64_SLOT_VREG(rd), res);
+        } else {
+            ir_put(b, AARCH64_SLOT_VREG(rd), ir_conv(b, IR_TRUNC, IR_I64, res));
+            ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+        }
+        return 1;
+    }
+
+    // 1c. Shift by immediate: SHL (op=10,u=0), SSHR (op=0,u=0), USHR (op=0,u=1) -> native IR_VSHLI/VSARI/VSHRI
+    if ((insn & 0x9f800400u) == 0x0f000400u) {
+        unsigned immh = (insn >> 19) & 0xfu;
+        if (immh) {
+            unsigned u = (insn >> 29) & 1u;
+            unsigned immb = (insn >> 16) & 7u;
+            unsigned opcode = (insn >> 11) & 0x1fu;
+            unsigned log2 = (immh & 8u) ? 3u : (immh & 4u) ? 2u : (immh & 2u) ? 1u : 0u;
+            if ((log2 < 3u || q) && ((opcode == 10u && u == 0u) || opcode == 0u)) {
+                unsigned ebits = 8u << log2;
+                unsigned imm = (immh << 3) | immb;
+                unsigned shift = (opcode == 10u) ? (imm - ebits) : (2u * ebits - imm);
+                IrOpcode iop = (opcode == 10u) ? IR_VSHLI : (u ? IR_VSHRI : IR_VSARI);
+                IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+                IrValue res = ir_vec(b, iop, log2, vn, ir_const(b, IR_I64, shift));
+                if (q) {
+                    ir_put(b, AARCH64_SLOT_VREG(rd), res);
+                } else {
+                    ir_put(b, AARCH64_SLOT_VREG(rd), ir_conv(b, IR_TRUNC, IR_I64, res));
+                    ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+                }
+                return 1;
+            }
+        }
+    }
+
     // 2. Three-same: Bitwise (AND/BIC/ORR/EOR), ADD/SUB, MUL/MLA/MLS (32-bit lanes)
     if ((insn & 0x9f200400u) == 0x0e200400u) {
         unsigned u = (insn >> 29) & 1u;
