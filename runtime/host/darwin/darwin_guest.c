@@ -1926,11 +1926,16 @@ static int prepare_fork_poll_descriptions(GuestFdTable *files) {
     // A host fork copies the wrappers. Promote pipe and socket descriptions before copying
     // the wrappers so both processes use the identity that receives the child's hold.
     for (int fd = guest_fd_next(files, 0); fd >= 0; fd = guest_fd_next(files, fd + 1)) {
-        const GuestFdResource *file = guest_fd_get(files, fd);
-        if (!file || (file->ops != &darwin_file_ops && !guest_socket_resource(*file))) continue;
-        KernelObjectId id;
-        int error = guest_socket_resource(*file) ? guest_socket_prepare_native_fork(*file)
-                                                : file->ops->poll_description(file->metadata, 1, &id);
+        GuestFileDescription *desc = guest_fd_acquire(files, fd);
+        if (!desc) continue;
+        const GuestFdResource *file = guest_file_resource(desc);
+        int error = 0;
+        if (file && (file->ops == &darwin_file_ops || guest_socket_resource(*file))) {
+            KernelObjectId id;
+            error = guest_socket_resource(*file) ? guest_socket_prepare_native_fork(*file)
+                                                 : file->ops->poll_description(file->metadata, 1, &id);
+        }
+        guest_file_release(desc);
         if (error < 0) return error;
     }
     return 0;
