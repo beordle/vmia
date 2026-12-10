@@ -2151,6 +2151,11 @@ void darwin_guest_terminal_signal(int signal) { kernel_signal_from_terminal(&roo
 void darwin_guest_on_exit(int status) {
     static int exit_ran = 0;
     if (__atomic_exchange_n(&exit_ran, 1, __ATOMIC_ACQ_REL)) return;
+    // Mark all sibling threads exiting before tearing down Mach ports, so any thread woken
+    // from mach_msg_receive with MACH_RECEIVE_PORT_DIED exits cleanly instead of returning
+    // to userspace and trapping (e.g. CFRunLoop BRK turning clean exit(0) into SIGTRAP).
+    for (KernelTask *task = root.process.tasks; task; task = task->next_task)
+        __atomic_store_n(&task->exiting, 1, __ATOMIC_RELEASE);
     kernel_darwin_reset(&root.process.darwin, &darwin_guest_primitives, 0);
     kernel_builtin_exit(&mounts.vfs);
     kernel_tmpfs_rights_exit(root.process.instance);

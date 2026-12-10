@@ -103,6 +103,10 @@ typedef struct DarwinThread {
     // A fault the guest cannot take, of a process that ends alone: it ends the process at the safe
     // point it was left for (safe_point).
     int fault_fatal;
+    // Published by the creator after darwin_guest_thread_attach and thread-count update complete,
+    // so fn_thread_start never enters guest code with tid=0 / unlinked task (e.g. Darwin workqueue
+    // threads created under abi_lock rather than KSYS_LOCK_ALL).
+    _Atomic int started;
     // Where the guest goes on after the system call the thread is in (a fork child's first thread
     // starts there).
     uint64_t syscall_pc;
@@ -131,7 +135,7 @@ typedef struct FixedProcess {
     size_t reservation_size;
     uintptr_t fixed_bias;
     unsigned fixed_window_bits;
-    unsigned threads;     // its live threads
+    _Atomic unsigned threads; // its live threads
     DarwinThread *first;  // a process made here: its first thread, which core knows as its first task
     KernelProcess *process;
     GuestFdTable *files;  // a process made here: its descriptors and file state (darwin_guest.c's)
@@ -1036,6 +1040,7 @@ static void enter_thread(DarwinThread *st) {
 
 static void *fn_thread_start(void *opaque) {
     DarwinThread *st = opaque;
+    while (!atomic_load_explicit(&st->started, memory_order_acquire)) sched_yield();
     KernelTask *task = &st->thread.task;
     enter_thread(st);
     kernel_current = task;
@@ -1081,7 +1086,8 @@ static int start_guest_thread(FixedProcess *self, DarwinThread *child, const Ker
     }
     child->joinable = 1;
     darwin_guest_thread_attach(&child->thread, thread);
-    ++self->threads;
+    atomic_fetch_add_explicit(&self->threads, 1, memory_order_acq_rel);
+    atomic_store_explicit(&child->started, 1, memory_order_release);
     return 0;
 }
 
@@ -2444,6 +2450,7 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
         divert_to_signals(state, uc, guest_pc);
         return;
     }
+    write_darwin_crash_report(linux_sig, guest_pc, guest_addr, "host_fault");
     terminate_by_signal(linux_sig);
 }
 
@@ -3175,7 +3182,8 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
         if (darwin_guest_create_host_thread(&host_thread, fn_thread_start, thread)) return 125;
         thread->joinable = 1;
         darwin_guest_thread_attach(&thread->thread, host_thread);
-        ++engine.root.threads;
+        atomic_fetch_add_explicit(&engine.root.threads, 1, memory_order_acq_rel);
+        atomic_store_explicit(&thread->started, 1, memory_order_release);
     }
     kernel_snapshot_threads_release(&threads);
     if (darwin_guest_checkpoint_restored()) return 125;
@@ -3288,7 +3296,8 @@ int64_t fixed_native_thread_start(KernelInprocessChild *child, int at_program) {
     if (error) return -darwin_linux_errno(error);
     first->joinable = 1;
     darwin_guest_thread_attach(&first->thread, host);
-    ++self->threads;
+    atomic_fetch_add_explicit(&self->threads, 1, memory_order_acq_rel);
+    atomic_store_explicit(&first->started, 1, memory_order_release);
     return child->task->tid;
 }
 
