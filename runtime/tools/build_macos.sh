@@ -46,3 +46,11 @@ if [ "${ELFRUN_BUILD_SHARED_CODE:-0}" = "1" ]; then
 fi
 codesign --force --sign - --options runtime --entitlements "$entitlements" "$bundle"
 codesign --verify --strict "$bundle"
+metal_bundle="$build_dir/VMIAMetal.bundle"
+mkdir -p "$metal_bundle/Contents/MacOS"
+cp "$source_dir/guest/darwin/VMIAMetal/Info.plist" "$metal_bundle/Contents/Info.plist"
+xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -bundle -I "$source_dir" \
+    "$source_dir/guest/darwin/VMIAMetal/VMIAMetal.m" \
+    -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
+    -o "$metal_bundle/Contents/MacOS/VMIAMetal"
+codesign --force --sign - "$metal_bundle"

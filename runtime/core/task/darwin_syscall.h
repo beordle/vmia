@@ -1,6 +1,7 @@
 #ifndef VMIA_CORE_DARWIN_SYSCALL_H
 #define VMIA_CORE_DARWIN_SYSCALL_H
 
+#include "core/gpu/gpu.h"
 #include "core/guest.h"
 #include "core/host.h"
 #include "core/host_sync.h"
@@ -163,6 +164,7 @@ typedef struct {
                         uint32_t *maximum);
     int (*iokit_accelerator_enabled)(void);
     int (*iokit_open_accelerator)(uint32_t *endpoint);
+    const KernelGpuBackend *gpu_backend;
     uint32_t (*iokit_trap)(uint32_t endpoint, uint32_t index, uint64_t p1, uint64_t p2,
                            uint64_t p3, uint64_t p4, uint64_t p5, uint64_t p6);
     uint32_t (*host_task_port)(void);
@@ -263,6 +265,8 @@ typedef struct {
     uint32_t last_activity_id;
     struct Instance *memory_instance;
     struct DarwinSurface *surfaces;
+    KernelGpuContext gpu;
+    int gpu_ready;
     struct {
         uint32_t wake_port;
         uint32_t queue_size;
