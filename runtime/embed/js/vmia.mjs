@@ -674,7 +674,13 @@ export class Vmia {
     const counts = {aot: view.getBigUint64(at, true), interpreted: view.getBigUint64(at + 8, true),
       modules: view.getBigUint64(at + 16, true), recorded: view.getBigUint64(at + 24, true)};
     this.#exports.vmia_free(at);
-    return Object.fromEntries(Object.entries(counts).map(([k, v]) => [k, Number(v)]));
+    const out = Object.fromEntries(Object.entries(counts).map(([k, v]) => [k, Number(v)]));
+    if (this.#exports.vmia_aot_cross_jumps) out.crossJumps = Number(this.#exports.vmia_aot_cross_jumps());
+    return out;
+  }
+
+  aotHotReset() {
+    this.#exports.vmia_aot_hot_reset?.();
   }
 
   // Records, from now on, the blocks the interpreter runs that no image has (as `run --debug

@@ -346,11 +346,37 @@ static struct {
     AotProfileRegion *regions; // the profile
     size_t region_count;
     uint64_t blocks, misses; // blocks entered in the images' code, and how often the interpreter ran instead
-    uint64_t calls, accesses, helpers, ops; // diagnostic counters when aot.stats is set
+    uint64_t calls, cross_jumps, accesses, helpers, ops; // diagnostic & adaptive JIT counters
     uint64_t loaded;         // modules put into the blocks' table
     uint32_t jit_threshold;  // 0: record on first lift; >0: record after this many interpreter hits
     uint8_t jit_hits[4096];  // saturating per-block hit counter for runtime JIT
+    // Zero-overhead hot working-set seeds sampled at cross-module jumps (+2) and fuel expiry (+1).
+    struct {
+        uint64_t pc;
+        uint32_t score;
+        uint8_t compat;
+    } seeds[256];
 } aot;
+
+static void aot_seed_record(uint64_t pc, int compat, uint32_t weight) {
+    if (!pc) return;
+    uint32_t slot = (uint32_t)((pc ^ (pc >> 12)) & 255u);
+    if (aot.seeds[slot].pc == pc && aot.seeds[slot].compat == (uint8_t)compat) {
+        if (aot.seeds[slot].score < UINT32_MAX - weight) aot.seeds[slot].score += weight;
+    } else if (aot.seeds[slot].score <= weight) {
+        aot.seeds[slot].pc = pc;
+        aot.seeds[slot].score = weight;
+        aot.seeds[slot].compat = (uint8_t)compat;
+    } else {
+        aot.seeds[slot].score -= weight;
+    }
+}
+
+WASM_EXPORT("vmia_aot_cross_jumps") uint64_t vmia_aot_cross_jumps(void) { return aot.cross_jumps; }
+
+WASM_EXPORT("vmia_aot_hot_reset") void vmia_aot_hot_reset(void) {
+    memset(aot.seeds, 0, sizeof(aot.seeds));
+}
 
 // The embedder's: asks for module `module` (`sha256`, its file's name; `functions` blocks) of image
 // `image` (vmia_aot_index's number) to be put into the blocks' table. Returns where its function 0
@@ -1185,19 +1211,27 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
     aot_running = self;
     for (;;) {
         if (aot.stats) ++aot.calls;
+        uint64_t entry_pc = t->s.rip;
         self->aot_ctx.fuel = 0;
         aot_call_import(function, &self->aot_ctx, fuel);
         int used = fuel - self->aot_ctx.fuel;
         *ran += used;
         aot.blocks += (uint64_t)used;
         fuel = self->aot_ctx.fuel;
-        if (self->aot_ctx.exit.kind != IR_EXIT_JUMP || fuel <= 0 || worker.lazy_pending) break;
+        if (self->aot_ctx.exit.kind != IR_EXIT_JUMP || worker.lazy_pending) break;
         if (t->s.compat) t->s.rip = (uint32_t)t->s.rip;
+        if (fuel <= 0) {
+            aot_seed_record(t->s.rip, t->s.compat != 0, 1);
+            break;
+        }
         function = aot_function(self, t->s.rip, t->s.compat != 0);
         if (!function) {
             aot_running = NULL;
             return AOT_INTERPRET;
         }
+        ++aot.cross_jumps;
+        aot_seed_record(entry_pc, t->s.compat != 0, 2);
+        aot_seed_record(t->s.rip, t->s.compat != 0, 2);
     }
     aot_running = NULL;
     IrExit exit;
@@ -1209,9 +1243,10 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
 static void aot_finish(void) {
     if (aot.stats)
         fprintf(stderr, "vmia: aot: %llu blocks run made ahead of time, %llu in the interpreter"
-                        " (calls=%llu access=%llu helpers=%llu ops=%llu)\n",
+                        " (calls=%llu cross=%llu access=%llu helpers=%llu ops=%llu)\n",
                 (unsigned long long)aot.blocks, (unsigned long long)aot.misses,
-                (unsigned long long)aot.calls, (unsigned long long)aot.accesses,
+                (unsigned long long)aot.calls, (unsigned long long)aot.cross_jumps,
+                (unsigned long long)aot.accesses,
                 (unsigned long long)aot.helpers, (unsigned long long)aot.ops);
 }
 
