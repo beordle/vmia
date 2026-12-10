@@ -152,6 +152,7 @@ typedef struct {
     uint32_t order;
     uint32_t freq;
     uint8_t compat;
+    uint8_t native_fn;
 } Wanted;
 
 static int wanted_order(const void *x, const void *y) {
@@ -371,7 +372,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
             continue;
         }
         wanted[count++] = (Wanted){r, units[u].offset, units[u].ic_target, (uint32_t)u, 1,
-                                   regions[r].key.identity[5] != 0 ? 1 : 0};
+                                   regions[r].key.identity[5] != 0 ? 1 : 0, units[u].native_fn};
     }
     qsort(wanted, count, sizeof(*wanted), wanted_order);
     size_t distinct = 0;
@@ -383,6 +384,8 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
             if (wanted[i].order < wanted[distinct - 1].order) wanted[distinct - 1].order = wanted[i].order;
             if (!wanted[distinct - 1].ic_target && wanted[i].ic_target)
                 wanted[distinct - 1].ic_target = wanted[i].ic_target;
+            if (!wanted[distinct - 1].native_fn && wanted[i].native_fn)
+                wanted[distinct - 1].native_fn = wanted[i].native_fn;
         }
     }
     qsort(wanted, distinct, sizeof(*wanted), wanted_hot_order);
@@ -453,6 +456,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
                 continue;
             }
             fold_ro_loads(block, regions, region_count, held_compat, ro_used);
+            block->native_fn = wanted[idx].native_fn;
             if (wanted[idx].ic_target && block->term.kind == IR_TERM_JUMP_IND && block->term.hint != IR_HINT_RETURN)
                 block->term.ic_target = region->key.start + wanted[idx].ic_target;
             if (!region_numbers[wanted[idx].region]) {
