@@ -9,6 +9,7 @@
 // (darwin_file.h).
 
 #include "darwin_guest.h"
+#include "guest_primitives.h"
 #include "window_memory.h"
 #include "darwin_file.h"
 #include "fixed_native.h"
@@ -1071,6 +1072,8 @@ static void receive_child_signals(DarwinGuestProcess *self) {
     kernel_signal_receive_children(&shared_instance.processes, &self->process, recipient);
 }
 
+static _Atomic int has_spawned_children;
+
 void darwin_guest_collect_children(void) {
     pthread_mutex_lock(&children_lock);
     collect_host_children();
@@ -1090,7 +1093,8 @@ void darwin_guest_receive_child_signals(void) {
 
 // The doorbell's relay: for each guest process of the host process, under its SIGNAL locks.
 void darwin_guest_service_children(void) {
-    darwin_guest_collect_children();
+    if (shared_instance.processes.self == 1 || atomic_load(&has_spawned_children))
+        darwin_guest_collect_children();
     // A process that leaves the list meanwhile is not freed before this pass ends
     // (darwin_guest_process_free waits for `relaying`).
     pthread_mutex_lock(&threads_lock);
@@ -1945,6 +1949,7 @@ static int64_t fork_host(KernelTask *caller, const uint64_t args[6]) {
     sigset_t previous;
     pid_t child = fork_host_child(&previous);
     if (!child) {
+        atomic_store(&has_spawned_children, 0);
         close(ready[1]);
         char byte;
         ssize_t received;
@@ -1979,6 +1984,7 @@ static int64_t fork_host(KernelTask *caller, const uint64_t args[6]) {
                                        .fork_options = flags & KERNEL_CLONE_PARENT ? JOB_FORK_INHERIT_PARENT : 0},
                           -1, NULL);
     if (!result) {
+        atomic_store(&has_spawned_children, 1);
         char byte = 0;
         ssize_t written;
         do { written = send(ready[1], &byte, sizeof(byte), MSG_NOSIGNAL); } while (written < 0 && errno == EINTR);
@@ -2140,6 +2146,7 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
 void darwin_guest_terminal_signal(int signal) { kernel_signal_from_terminal(&root.process, 0, signal); }
 
 void darwin_guest_on_exit(int status) {
+    kernel_darwin_reset(&root.process.darwin, &darwin_guest_primitives, 0);
     kernel_builtin_exit(&mounts.vfs);
     kernel_tmpfs_rights_exit(root.process.instance);
     posix_pty_bridge_flush();

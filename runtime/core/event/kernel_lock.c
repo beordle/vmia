@@ -19,11 +19,10 @@ static unsigned class_locks(KernelLockClass cls) {
     switch (cls) {
     case KSYS_LOCK_NONE: return 0;
     case KSYS_LOCK_MM_READ: return KERNEL_HELD_MM_READ;
-    // What changes the address space holds `files` too, so that `files` held either way keeps the
-    // address space as it is: the classes that need both take that one lock only.
-    case KSYS_LOCK_MM_WRITE: return KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES;
-    case KSYS_LOCK_PATH: case KSYS_LOCK_FILE: return KERNEL_HELD_FILES_READ;
-    case KSYS_LOCK_FD: return KERNEL_HELD_FILES;
+    case KSYS_LOCK_MM_WRITE: return KERNEL_HELD_MM_WRITE;
+    case KSYS_LOCK_MM_FILE: return KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES_READ;
+    case KSYS_LOCK_PATH: case KSYS_LOCK_FILE: return KERNEL_HELD_MM_READ | KERNEL_HELD_FILES_READ;
+    case KSYS_LOCK_FD: return KERNEL_HELD_MM_READ | KERNEL_HELD_FILES;
     case KSYS_LOCK_SIGNAL: return KERNEL_HELD_MM_READ | KERNEL_HELD_SIGNALS;
     case KSYS_LOCK_ALL: return KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS;
     }
@@ -80,9 +79,8 @@ void kernel_lock_acquire(KernelTask *task, KernelLockClass cls) {
     unsigned held = task->locks_held;
     if (task->block_depth) lock_bug("acquire while blocked", held, cls);
     unsigned wanted = class_locks(cls);
-    // The write side of a lock covers what its read side would; `files` either way covers the
-    // read side of `mm` (class_locks).
-    if (held & (KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_FILES_READ)) wanted &= ~KERNEL_HELD_MM_READ;
+    // The write side of a lock covers what its read side would.
+    if (held & KERNEL_HELD_MM_WRITE) wanted &= ~KERNEL_HELD_MM_READ;
     if (held & KERNEL_HELD_FILES) wanted &= ~KERNEL_HELD_FILES_READ;
     unsigned missing = wanted & ~held;
     if (!missing) return;

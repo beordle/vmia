@@ -29,6 +29,7 @@ typedef enum {
                         // reads it takes a lock for (core/syscall_table.c)
     KSYS_LOCK_MM_READ,  // reads or writes guest memory; the address space must not change
     KSYS_LOCK_MM_WRITE, // changes the address space (mprotect, munmap, brk, mremap, madvise)
+    KSYS_LOCK_MM_FILE,  // changes the address space while reading the descriptor table (mmap)
     KSYS_LOCK_FD,       // guest memory, and the descriptor table, mount table, cwd or umask
     KSYS_LOCK_SIGNAL,   // guest memory, and the signal dispositions and thread list (rt_sigaction,
                         // delivery)
@@ -84,9 +85,8 @@ enum {
     KERNEL_HELD_FILES = 1u << 3, // for writing
     KERNEL_HELD_FILES_READ = 1u << 5,
     KERNEL_HELD_SIGNALS = 1u << 6,
-    // Any of these keeps the address space as it is (whatever changes it holds `files` for
-    // writing too): a thread that holds one reads guest memory without taking `mm`.
-    KERNEL_HELD_MEMORY = KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_FILES_READ,
+    // Either side of `mm` keeps the address space as it is while held.
+    KERNEL_HELD_MEMORY = KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE,
 };
 
 // Whether the task's system call holds the descriptor table and mount table only for reading
