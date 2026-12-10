@@ -79,6 +79,7 @@ enum VmiaGpuCmdOp {
     VMIA_GPU_CMD_BLIT_COPY_TEX_TO_BUF = 33,
     VMIA_GPU_CMD_SET_BLEND_COLOR = 34,
     VMIA_GPU_CMD_SET_STENCIL_REF = 35,
+    VMIA_GPU_CMD_MEMORY_BARRIER = 36,
 };
 
 // Fixed-width wire structure returned by VMIA_GPU_OP_GET_CAPS.
@@ -134,7 +135,10 @@ typedef struct {
 typedef struct {
     uint32_t library;
     uint32_t const_count;
+    uint32_t options;
+    uint32_t reserved;
     char name[VMIA_GPU_NAME_MAX];
+    char specialized_name[VMIA_GPU_NAME_MAX];
     // followed by const_count * VmiaGpuFuncConst
 } VmiaGpuFunctionDesc;
 
@@ -172,6 +176,9 @@ typedef struct {
     uint32_t alpha_to_coverage;
     uint32_t alpha_to_one;
     uint32_t rasterization_enabled;
+    uint32_t linked_function_count;
+    uint32_t linked_is_private_mask;
+    uint32_t linked_functions[16];
 } VmiaGpuRenderPipelineDesc;
 
 typedef struct {
@@ -201,8 +208,21 @@ typedef struct {
 } VmiaGpuSamplerDesc;
 
 typedef struct {
+    uint32_t enabled;
+    uint32_t stencil_compare;
+    uint32_t stencil_failure_op;
+    uint32_t depth_failure_op;
+    uint32_t depth_stencil_pass_op;
+    uint32_t read_mask;
+    uint32_t write_mask;
+    uint32_t reserved;
+} VmiaGpuStencilDesc;
+
+typedef struct {
     uint32_t depth_compare;
     uint32_t depth_write_enabled;
+    VmiaGpuStencilDesc front_stencil;
+    VmiaGpuStencilDesc back_stencil;
 } VmiaGpuDepthStencilDesc;
 
 // Command stream wire structures (all 8-byte aligned).
@@ -217,7 +237,9 @@ typedef struct {
     uint32_t store_action;
     uint32_t level;
     uint32_t slice;
-    uint32_t reserved;
+    uint32_t resolve_texture;
+    uint32_t resolve_level;
+    uint32_t resolve_slice;
     double clear_r, clear_g, clear_b, clear_a;
 } VmiaGpuPassColorAttachment;
 
@@ -228,8 +250,20 @@ typedef struct {
     uint32_t depth_load_action;
     uint32_t depth_store_action;
     double clear_depth;
+    uint32_t stencil_texture;
+    uint32_t stencil_load_action;
+    uint32_t stencil_store_action;
+    uint32_t clear_stencil;
     VmiaGpuPassColorAttachment colors[VMIA_GPU_MAX_COLOR_ATTACHMENTS];
 } VmiaGpuCmdBeginRenderPass;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t scope;
+    uint32_t after_stages;
+    uint32_t before_stages;
+    uint32_t reserved;
+} VmiaGpuCmdBarrier;
 
 typedef struct {
     VmiaGpuCmdHeader hdr;
