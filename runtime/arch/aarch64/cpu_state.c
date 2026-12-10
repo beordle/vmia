@@ -510,6 +510,20 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                     int64_t s1 = esize == 1 ? (int8_t)p1 : esize == 2 ? (int16_t)p1 : esize == 4 ? (int32_t)p1 : (int64_t)p1;
                     r = (uint64_t)((opcode == 20) ? (s0 > s1 ? s0 : s1) : (s0 < s1 ? s0 : s1));
                 }
+            } else if (opcode == 8) { // SSHL (u=0) / USHL (u=1)
+                int sh = (int)(int8_t)(bv & 0xffu);
+                int ebits = (int)(esize * 8u);
+                if (sh >= 0) {
+                    r = (sh >= ebits) ? 0 : (a << sh);
+                } else {
+                    int rsh = -sh;
+                    if (u) {
+                        r = (rsh >= ebits) ? 0 : (a >> rsh);
+                    } else {
+                        int64_t sa = esize == 1 ? (int8_t)a : esize == 2 ? (int16_t)a : esize == 4 ? (int32_t)a : (int64_t)a;
+                        r = (uint64_t)(rsh >= ebits ? (sa >> 63) : (sa >> rsh));
+                    }
+                }
             } else if (opcode == 19) { // MUL
                 r = a * bv;
             }
@@ -631,6 +645,16 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
             memcpy(s->vreg[rd], dst, 16);
             return 0;
         }
+        if (opcode == 18 && u == 0 && size <= 2) { // XTN / XTN2
+            unsigned src_esize = esize * 2u;
+            unsigned nlanes = 8u / esize;
+            if (q) memcpy(dst, s->vreg[rd], 8);
+            unsigned base = q ? 8u : 0u;
+            for (unsigned i = 0; i < nlanes; ++i)
+                memcpy(dst + base + i * esize, s->vreg[rn] + i * src_esize, esize);
+            memcpy(s->vreg[rd], dst, 16);
+            return 0;
+        }
         if (opcode == 0 || opcode == 1) { // REV64 (u=0,op=0), REV32 (u=1,op=0), REV16 (u=0,op=1)
             unsigned csize = (opcode == 1) ? 2u : (u ? 4u : 8u);
             for (unsigned off = 0; off < nbytes; off += csize) {
@@ -652,6 +676,24 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
             unsigned esize = (immh & 8u) ? 8u : (immh & 4u) ? 4u : (immh & 2u) ? 2u : 1u;
             unsigned ebits = esize * 8u;
             unsigned imm = (immh << 3) | immb;
+            if (opcode == 20 && immh < 8) { // SSHLL/SSHLL2 (u=0) / USHLL/USHLL2 (u=1)
+                unsigned dst_esize = esize * 2u;
+                unsigned shift = imm - ebits;
+                unsigned nlanes = 8u / esize;
+                unsigned src_base = q ? 8u : 0u;
+                for (unsigned i = 0; i < nlanes; ++i) {
+                    uint64_t v = 0;
+                    memcpy(&v, s->vreg[rn] + src_base + i * esize, esize);
+                    if (!u) {
+                        int64_t sv = esize == 1 ? (int8_t)v : esize == 2 ? (int16_t)v : (int32_t)v;
+                        v = (uint64_t)sv;
+                    }
+                    uint64_t r = v << shift;
+                    memcpy(dst + i * dst_esize, &r, dst_esize);
+                }
+                memcpy(s->vreg[rd], dst, 16);
+                return 0;
+            }
             if (opcode == 16 && u == 1 && immh < 8) { // SHRN (narrowing right shift)
                 unsigned src_esize = esize * 2u;
                 unsigned shift = src_esize * 8u - imm;
@@ -687,6 +729,23 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
             memcpy(s->vreg[rd], dst, 16);
             return 0;
         }
+    }
+
+    // AdvSIMD TBL / TBX: 0x0e000000
+    if ((insn & 0xbf209c00u) == 0x0e000000u) {
+        unsigned tlen = ((insn >> 13) & 3u) + 1u;
+        unsigned is_tbx = (insn >> 12) & 1u;
+        unsigned char table[64];
+        for (unsigned r = 0; r < tlen; ++r)
+            memcpy(table + r * 16u, s->vreg[(rn + r) & 31u], 16);
+        unsigned limit = tlen * 16u;
+        for (unsigned i = 0; i < nbytes; ++i) {
+            unsigned idx = s->vreg[rm][i];
+            if (idx < limit) dst[i] = table[idx];
+            else dst[i] = is_tbx ? s->vreg[rd][i] : 0u;
+        }
+        memcpy(s->vreg[rd], dst, 16);
+        return 0;
     }
 
     // AdvSIMD EXT: 0x2e000000
