@@ -30,6 +30,7 @@ target darwin-x86_64-compat: macos-x86_64-compat
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
 target wasm32-x86_64-worker: core abi host-nommu host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
+target wasm32-aarch64-worker: core abi host-nommu host-wasm abi-aarch64 ir ir-aarch64 wasm-aarch64 cli cli-embed display-kernel display-wasm
 target esp32-x86_64-worker: core abi host-nommu host-esp32 abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode esp32-x86_64
 # tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
@@ -401,6 +402,11 @@ arch/x86_64/lift_x87.c
 arch/x86_64/sse.c
 arch/x86_64/x87.c
 arch/x86_64/x87_math.c
+
+# The AArch64 front end of the IR: guest state, lifter, and FP/AdvSIMD helpers.
+[ir-aarch64]
+arch/aarch64/cpu_state.c
+arch/aarch64/lift.c
 
 # Berkeley SoftFloat 3e, the part the x87 and SSE use (refactor/37-ir.md, "x87", "SSE"): the 80-bit
 # extended format, binary128 for the transcendental functions, binary32 and binary64 for SSE, and
@@ -937,7 +943,14 @@ host/win32/shadow_aarch64.c
 
 # The WebAssembly worker (tools/build_wasm.sh): the IR interpreter under the M:1 scheduler.
 [wasm-x86_64]
+worker/wasm_aot_rt.c
+worker/wasm_fast_path.c
 worker/wasm_x86_64.c
+
+[wasm-aarch64]
+worker/wasm_aot_rt.c
+worker/wasm_fast_path.c
+worker/wasm_aarch64.c
 
 # The Wayland compositor on the instance's own AF_UNIX sockets (refactor/40-display.md), for a host
 # whose guests' sockets are core's: vmia.wasm.
