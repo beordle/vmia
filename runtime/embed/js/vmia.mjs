@@ -581,8 +581,12 @@ export class Vmia {
   }
 
   // Registers a lazy ELFROOT3 rootfs image backed by random-access reads (e.g. COS HTTP 206 Range).
-  imageSource(name, size, readRange) {
+  imageSource(name, size, readRange, url = '') {
     this.#imageRead = readRange;
+    const rangeUrl = url || readRange?.url || '';
+    if (rangeUrl && this.#workers.length) {
+      for (const w of this.#workers) w.postMessage({type: 'image_source', url: rangeUrl, size});
+    }
     if (this.#exports.vmia_image_source(this.#string(name), BigInt(size)))
       throw new Error('vmia: no memory for the lazy image');
   }
