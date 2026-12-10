@@ -127,7 +127,8 @@ enum {
     // never shrinks, and apk's blocks alone came to 38 MiB without one; for one process 4, 8 and
     // 16 MiB ran apk, a shell loop and awk as fast as no limit (refactor/34-wasm.md, 4.5.1).
     CACHE_BUDGET = 16 << 20,
-    JUMP_SLOTS = 1 << 17,  // a process's jump cache of blocks made ahead of time (IrWasmJump, 2 MiB)
+    JUMP_SLOTS_INIT = 1 << 12, // lazy initial jump cache (64 KiB; avoids 2 MiB memset on short fork())
+    JUMP_SLOTS = 1 << 17,      // full jump cache for large multi-DLL processes (2 MiB)
     XSAVE_BYTES = 512 + 64, // the legacy area and the XSAVE header: x87 and SSE
     XSAVE_X87_SSE = 3,
     USER_CS = 0x33,
@@ -177,6 +178,7 @@ struct WasmProcess {
     struct AotMapping *aot_maps;
     size_t aot_map_count, aot_map_capacity;
     IrWasmJump *jumps;
+    uint32_t jump_slots;
     uint32_t jumps_gen, jumps_retire_gen, jumps_images;
     uint8_t jumps_compat;
     IrWasmContext aot_ctx;
@@ -603,6 +605,35 @@ WASM_EXPORT("vmia_aot_ready") void vmia_aot_ready(uint32_t module, uint32_t base
 }
 
 static WasmProcess *aot_running; // the process whose code runs now (aot_run)
+static WasmThread *aot_running_thread; // the thread whose code runs now (aot_run)
+
+// In-module zero-exit syscall fast path (Wasm FN_HELPER id=0x2000):
+// Dispatches pure non-blocking 64-bit syscalls directly through core/'s linux_x86_64_syscall()
+// without exiting the Wasm module or reloading hot registers / G_STK / G_TLS / G_RAS.
+// Returns 1 on in-place completion (rax + rip updated), or 0 to fall back to IR_EXIT_SYSCALL.
+static uint64_t aot_fast_syscall(WasmThread *t, uint64_t next_pc) {
+    if (!t || t->s.compat || worker.lazy_pending || wasm_host_kicked(&t->host) || t->task.exiting)
+        return 0;
+    uint64_t nr = t->s.gpr[0];
+    if (nr != 0 && nr != 1 && nr != 8 && nr != 39 && nr != 102 && nr != 104 &&
+        nr != 107 && nr != 108 && nr != 110 && nr != 186 && nr != 228)
+        return 0;
+    if (atomic_load_explicit(&t->task.seccomp, memory_order_relaxed) != NULL) return 0;
+    GuestSyscall call = {
+        .number = nr,
+        .args = {t->s.gpr[7], t->s.gpr[6], t->s.gpr[2], t->s.gpr[10], t->s.gpr[8], t->s.gpr[9]},
+    };
+    GuestSyscallResult result = linux_x86_64_syscall(&t->task, &call);
+    if (worker.lazy_pending || result.exited || result.value == KERNEL_PARK) {
+        if (!result.exited && result.value != KERNEL_PARK) kernel_lock_release(&t->task);
+        return 0;
+    }
+    if (kernel_syscall_exit(&t->task, nr, result.value)) atomic_store(&t->host.kicked, 1);
+    kernel_lock_release(&t->task);
+    t->s.gpr[0] = (uint64_t)result.value;
+    t->s.rip = next_pc;
+    return 1;
+}
 
 // Fallback-safe host native intrinsics for libc/msvcrt memcpy, memset, memmove, memcmp, strlen.
 // Returns 1 if completed (RAX/EAX, RSP/ESP, RIP updated), or 0 without modifying guest state/memory
@@ -819,6 +850,7 @@ static uint64_t aot_native_intrinsic(WasmProcess *self, X86CpuState *s, uint32_t
 // The modules' imports "vmia" "helper", "vmia" "op" and "vmia" "access" (arch/ir/wasm.h).
 WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c) {
     if (aot.stats) ++aot.helpers;
+    if (id == 0x2000) return aot_fast_syscall(aot_running_thread, a);
     if (id >= 0x1000 && id < 0x1010)
         return aot_native_intrinsic(aot_running, (X86CpuState *)(uintptr_t)state, id - 0x1000, (unsigned)a);
     const IrHelper *helper = id < x86_ir_guest.helper_count ? x86_ir_guest.helpers[id] : NULL;
@@ -1152,7 +1184,8 @@ static void code_changed(void *context, uint64_t start, uint64_t size) {
     self->aot_map_count = kept;
     if (ro_hit) ++self->ro_gen;
     if (self->jumps)
-        for (size_t i = 0; i < JUMP_SLOTS; ++i) self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
+        for (size_t i = 0; i < self->jump_slots; ++i)
+            self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
 }
 
 static const WasmCodeWatch code_watch = {.mapped = code_mapped, .changed = code_changed};
@@ -1809,7 +1842,7 @@ static void aot_prefill_region(WasmProcess *self, AotImage *im, uint32_t region)
         }
         if (!ok) continue;
         uint64_t epc = key->start + e->offset;
-        uint32_t idx = ir_wasm_jump_slot(epc, JUMP_SLOTS - 1);
+        uint32_t idx = ir_wasm_jump_slot(epc, self->jump_slots - 1);
         if (self->jumps[idx].pc == ir_wasm_jump_empty(idx))
             self->jumps[idx] = (IrWasmJump){.pc = epc, .function = im->modules[e->code].base + e->code_bytes};
     }
@@ -1826,14 +1859,28 @@ static int new_images_touch_process(const WasmProcess *self, uint32_t since) {
     return 0;
 }
 
+static int aot_ensure_jumps(WasmProcess *self) {
+    uint32_t want = aot.image_count >= 16 ? JUMP_SLOTS : JUMP_SLOTS_INIT;
+    if (self->jumps && self->jump_slots >= want) return 0;
+    IrWasmJump *grown = malloc(want * sizeof(*grown));
+    if (!grown) return self->jumps ? 0 : -1;
+    for (uint32_t i = 0; i < want; ++i) grown[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
+    free(self->jumps);
+    self->jumps = grown;
+    self->jump_slots = want;
+    self->aot_ctx_valid = 0;
+    return 0;
+}
+
 // The table's function of an image's block at `pc`, or 0: none, or not loaded yet.
 static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
+    if (aot_ensure_jumps(self)) return 0;
     if (self->jumps_compat != (uint8_t)compat || self->jumps_gen != aot.generation) {
         int must_clear = self->jumps_compat != (uint8_t)compat ||
                          self->jumps_retire_gen != aot.retire_gen ||
                          new_images_touch_process(self, self->jumps_images);
         if (must_clear) {
-            for (size_t i = 0; i < JUMP_SLOTS; ++i)
+            for (size_t i = 0; i < self->jump_slots; ++i)
                 self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
         }
         self->jumps_compat = (uint8_t)compat;
@@ -1841,7 +1888,7 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
         self->jumps_retire_gen = aot.retire_gen;
         self->jumps_images = (uint32_t)aot.image_count;
     }
-    uint32_t idx = ir_wasm_jump_slot(pc, JUMP_SLOTS - 1);
+    uint32_t idx = ir_wasm_jump_slot(pc, self->jump_slots - 1);
     IrWasmJump *slot = &self->jumps[idx];
     if (slot->pc == pc) return slot->function;
     AotMapping *m = mapping_at(self, pc, compat);
@@ -1885,9 +1932,13 @@ static void aot_start(void) {
 }
 
 static int aot_process_init(WasmProcess *self) {
-    self->jumps = malloc(JUMP_SLOTS * sizeof(*self->jumps));
-    if (!self->jumps) return -1;
-    for (size_t i = 0; i < JUMP_SLOTS; ++i) self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
+    // Lazy jumps[] allocation: short-lived fork()+exit() children pay 0 bytes / 0 memset.
+    self->jumps = NULL;
+    self->jump_slots = 0;
+    self->jumps_gen = 0;
+    self->jumps_retire_gen = 0;
+    self->jumps_images = 0;
+    self->jumps_compat = 0;
     self->space.watch = &code_watch;
     self->space.watch_context = self;
     return 0;
@@ -1898,7 +1949,7 @@ static void aot_process_destroy(WasmProcess *self) {
     self->space.watch = NULL;
     free(self->aot_maps);
     free(self->jumps);
-    self->aot_maps = NULL, self->jumps = NULL;
+    self->aot_maps = NULL, self->jumps = NULL, self->jump_slots = 0;
     self->aot_map_count = self->aot_map_capacity = 0;
 }
 
@@ -1932,7 +1983,7 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
         self->aot_ctx.store = (uint32_t)(uintptr_t)window->store;
         self->aot_ctx.window = (uint32_t)(uintptr_t)window;
         self->aot_ctx.jumps = (uint32_t)(uintptr_t)self->jumps;
-        self->aot_ctx.jump_mask = JUMP_SLOTS - 1;
+        self->aot_ctx.jump_mask = self->jump_slots - 1;
         if (++aot.page_gen_seq == 0) ++aot.page_gen_seq;
         self->aot_ctx.page_gen = aot.page_gen_seq;
         if (self->space.full_64bit) {
@@ -1954,6 +2005,7 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
     self->aot_ctx.state = (uint32_t)(uintptr_t)&t->s;
     *ran = 0;
     aot_running = self;
+    aot_running_thread = t;
     aot.last_process = self;
     for (;;) {
         if (aot.stats) ++aot.calls;
@@ -1973,6 +2025,7 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
         function = aot_function(self, t->s.rip, t->s.compat != 0);
         if (!function) {
             aot_running = NULL;
+            aot_running_thread = NULL;
             return AOT_INTERPRET;
         }
         ++aot.cross_jumps;
@@ -1980,6 +2033,7 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
         aot_seed_record(t->process->serial, t->s.rip, t->s.compat != 0, 2);
     }
     aot_running = NULL;
+    aot_running_thread = NULL;
     IrExit exit;
     ir_wasm_exit(&self->aot_ctx, t->s.rip, &exit);
     if (exit.kind == IR_EXIT_FAULT) return AOT_INTERPRET;
@@ -2339,7 +2393,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
         }
         if (kind == X86_EXIT_SYSCALL) {
             uint8_t op2[2] = {0};
-            if (t->s.rip >= 2 && guest_copy_in(&self->space.memory, t->s.rip - 2, op2, 2) == 0 &&
+            if (t->s.compat && t->s.rip >= 2 && guest_copy_in(&self->space.memory, t->s.rip - 2, op2, 2) == 0 &&
                 op2[0] == 0xcd && op2[1] == 0x80) {
                 uint32_t nr32 = (uint32_t)t->s.gpr[0];
                 if (nr32 == 243) { // IA-32 set_thread_area

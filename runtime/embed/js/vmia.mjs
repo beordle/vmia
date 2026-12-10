@@ -1190,9 +1190,10 @@ export class Vmia {
 // workloads (e.g. Wine) never mix regions from different processes, and preserving single-region
 // Tier-1 images as fallback for other processes.
 export class AotTier2Scheduler {
-  #byOwner = new Map();     // owner -> Map(region header -> {region, profile, bytes, cpu, owner})
-  #superByOwner = new Map(); // owner -> {imageNumber, units}
-  #unitsByOwner = new Map(); // owner -> approximate recorded units
+  #byOwner = new Map();       // owner -> Map(region header -> {region, profile, bytes, cpu, owner})
+  #sharedByRegion = new Map(); // region header -> merged profile across all processes sharing this read-only ELF/DLL
+  #superByOwner = new Map();  // owner -> {imageNumber, units}
+  #unitsByOwner = new Map();  // owner -> approximate recorded units
   #t1CountByOwner = new Map(); // owner -> number of Tier-1 images recorded
   #dirtyOwners = new Set();
   #prevBlocks = 0;
@@ -1209,9 +1210,10 @@ export class AotTier2Scheduler {
       regs = new Map();
       this.#byOwner.set(owner, regs);
     }
-    const prev = regs.get(request.region);
-    const profile = prev ? prev.profile + request.profile : request.profile;
-    regs.set(request.region, {...request, profile, owner});
+    const prevShared = this.#sharedByRegion.get(request.region);
+    const sharedProfile = prevShared ? prevShared + request.profile : request.profile;
+    this.#sharedByRegion.set(request.region, sharedProfile);
+    regs.set(request.region, {...request, profile: sharedProfile, owner});
     const added = (request.profile.match(/^unit /gm) ?? []).length;
     this.#unitsByOwner.set(owner, (this.#unitsByOwner.get(owner) ?? 0) + added);
     this.#t1CountByOwner.set(owner, (this.#t1CountByOwner.get(owner) ?? 0) + 1);
