@@ -2143,6 +2143,39 @@ static uint64_t read_tsc(void *ctx) {
     return (uint64_t)kernel_clock_monotonic_ns();
 }
 
+static void wasm_host_cpuid(void *ctx, uint32_t leaf, uint32_t subleaf, uint32_t regs[4]) {
+    (void)ctx;
+    switch (leaf) {
+    case 0:
+        regs[0] = 7;
+        regs[1] = 0x756e6547u; // "Genu"
+        regs[3] = 0x49656e69u; // "ineI"
+        regs[2] = 0x6c65746eu; // "ntel"
+        break;
+    case 1:
+        regs[0] = 0x000306c3u;
+        regs[1] = 0x00010800u;
+        regs[2] = 0xffffffffu;
+        regs[3] = 0xffffffffu;
+        break;
+    case 7:
+        if (subleaf == 0) {
+            regs[0] = 0;
+            regs[1] = 0xffffffffu;
+            regs[2] = 0xffffffffu;
+            regs[3] = 0xffffffffu;
+        }
+        break;
+    case 0x80000000u: regs[0] = 0x80000008u; break;
+    case 0x80000001u:
+        regs[2] = 0xffffffffu;
+        regs[3] = 0xffffffffu;
+        break;
+    case 0x80000008u: regs[0] = 0x00003028u; break;
+    default: break;
+    }
+}
+
 // ---- Registers ------------------------------------------------------------------------------------
 
 static void save_regs(WasmThread *t) {
@@ -3714,7 +3747,7 @@ int instance_start(const RunSpec *spec) {
     if (message) return fail(message);
     guest_isa_policy_init(&worker.isa, &worker.cpu, &worker.cpu, &x86_isa_translator);
     aot_start();
-    worker.env = (X86CpuEnv){.cpu = &worker.cpu, .tsc = read_tsc};
+    worker.env = (X86CpuEnv){.cpu = &worker.cpu, .host_cpuid = wasm_host_cpuid, .tsc = read_tsc};
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
     wasm_dual_a64_env_init(read_tsc);
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));

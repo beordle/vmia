@@ -238,8 +238,9 @@ onmessage = async ({data}) => {
     aot.preload = data.preload !== 'off';
     aot.translate = data.translate !== 'off';
     // The pack comes while vmia.wasm is compiled and the code made ahead of time is taken.
-    const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1') && data.lazyRoot !== 'off';
-    const pack = useLazyRoot ? null : fetchPack('rootfs.pack', 'the root file system');
+    const rootfsPath = data.rootfsUrl || 'rootfs.pack';
+    const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1' || data.lazyRoot === true) && data.lazyRoot !== 'off';
+    const pack = useLazyRoot ? null : fetchPack(rootfsPath, 'the root file system');
     const manifest = aot.enabled && !data.restore ? fetchJson('rootfs.aot.json').catch(() => null) : null;
     const canMt = typeof SharedArrayBuffer !== 'undefined' &&
       (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
@@ -272,8 +273,14 @@ onmessage = async ({data}) => {
     const audio = data.audio ? ['--audio'] : [];
     if (data.gui) return await startDesktop(wasm, pack, output, data, [...gpu, ...audio]);
     let gpuBackend = '';
+    let overlayScreen = null;
+    if (data.canvas) overlayScreen = await createScreen(data.canvas, data.prefer);
     if (data.gpu) {
-      if (data.gpu !== 'webgl2') {
+      if (data.gpu !== 'webgl2' && overlayScreen && overlayScreen.kind === 'webgpu' && overlayScreen.device) {
+        output.gl = WebGPUGl.fromDevice(overlayScreen.device, overlayScreen.adapterInfo);
+        output.vk = WebGPUVk.fromDevice(overlayScreen.device, overlayScreen.adapterInfo);
+        gpuBackend = ', GPU: WebGPU zero-copy (GLES + Vulkan)';
+      } else if (data.gpu !== 'webgl2') {
         const wgpu = await WebGPUGl.create();
         if (wgpu) {
           output.gl = wgpu;
@@ -290,13 +297,24 @@ onmessage = async ({data}) => {
         }
       }
     }
+    let guiOverlayArgs = [];
+    if (overlayScreen) {
+      const proxy = new Proxy({}, {get: (_, name) => (...args) => vmia[name](...args)});
+      desktop = new Desktop(overlayScreen, proxy, output.gl ?? null, info => postMessage({type: 'gui_window', ...info}));
+      output.display = desktop;
+      guiOverlayArgs = ['--gui'];
+    }
     vmia = await Vmia.load(wasm, output);
+    if (desktop && data.width && data.height) {
+      desktop.input({type: 'screen', width: data.width, height: data.height, ratio: data.ratio || 1});
+      vmia.screen(data.width, data.height);
+    }
     const taking = aot.enabled && !data.restore && !data.postcopy ? takeImages(wasm, manifest) : null;
     trail('vmia.wasm instantiated');
     if (useLazyRoot) {
-      const rootReader = await createCosRangeReader('rootfs.pack');
+      const rootReader = await createCosRangeReader(rootfsPath);
       vmia.imageSource('rootfs', rootReader.size, rootReader.readRangeSync);
-      trail('lazy COS rootfs mounted (1 MiB Range blocks)');
+      trail(`lazy COS rootfs mounted (${rootfsPath}, 1 MiB Range blocks)`);
     } else {
       await takeRoot(pack);
     }
@@ -394,7 +412,8 @@ onmessage = async ({data}) => {
       postMessage({type: 'exit', status: await running});
       return;
     }
-    const args = ['run', ...gpu, ...audio, ...egressOf(data), ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root',
+    const args = ['run', ...guiOverlayArgs, ...gpu, ...audio, ...egressOf(data),
+                  ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root',
                   'rootfs', '/bin/sh', '-l'];
     trail('starting the shell');
     const running = vmia.run(args, {terminal: size});
@@ -636,7 +655,7 @@ function apply(message) {
       // With binfmt_misc registered (:DOSWin:M::MZ::/usr/bin/wine:), both ELF and EXE execute
       // uniformly via execve("/tmp/<name>").
       const cmd = isExe
-        ? `if [ -x /usr/bin/wine ]; then /tmp/${safeName}; else echo "[EXE detected: /tmp/${safeName} (${bytes.byteLength} bytes)] binfmt_misc -> /usr/bin/wine (Wine not installed in minimal Alpine image)"; fi\n`
+        ? `W=$(command -v wine || echo ""); if [ -n "$W" ]; then /tmp/${safeName}; else echo "[EXE detected: /tmp/${safeName} (${bytes.byteLength} bytes)] binfmt_misc -> wine (Wine not installed in this image)"; fi\n`
         : `/tmp/${safeName}\n`;
       vmia.input(new TextEncoder().encode(cmd));
     }
@@ -655,7 +674,7 @@ function apply(message) {
     pushBackSnapshot(message.url);
     return;
   }
-  if (desktop) return desktop.input(message);
   if (message.type === 'input') vmia.input(message.bytes);
   else if (message.type === 'resize') vmia.resize(message.cols, message.rows);
+  else if (desktop) desktop.input(message);
 }
