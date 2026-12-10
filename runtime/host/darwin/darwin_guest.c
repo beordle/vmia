@@ -417,6 +417,8 @@ static void route_signal(int signal, HostSignalRoute route) {
 // was to stop it. Async-signal-safe.
 extern void darwin_host_crash_report(int linux_sig) __attribute__((weak));
 
+static void darwin_guest_on_exit_locked(int status, int signal_lock_held);
+
 static void default_action(int signal) {
     if (darwin_host_crash_report) darwin_host_crash_report(signal);
     int host = darwin_linux_to_darwin_sig(signal);
@@ -427,11 +429,11 @@ static void default_action(int signal) {
         darwin_host_end(128 + signal);
     }
     if (!host) {
-        darwin_guest_on_exit(128 + signal);
+        darwin_guest_on_exit_locked(128 + signal, 1);
         _exit(128 + signal);
     }
     if (signal < 19 || signal > 22)
-        darwin_guest_on_exit(128 + signal);
+        darwin_guest_on_exit_locked(128 + signal, 1);
     struct sigaction action = {.sa_handler = SIG_DFL}, previous;
     sigemptyset(&action.sa_mask);
     sigaction(host, &action, &previous);
@@ -2158,7 +2160,7 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
 
 void darwin_guest_terminal_signal(int signal) { kernel_signal_from_terminal(&root.process, 0, signal); }
 
-void darwin_guest_on_exit(int status) {
+static void darwin_guest_on_exit_locked(int status, int signal_lock_held) {
     static int exit_ran = 0;
     if (__atomic_exchange_n(&exit_ran, 1, __ATOMIC_ACQ_REL)) return;
     // Mark all sibling threads exiting before tearing down Mach ports, so any thread woken
@@ -2173,10 +2175,11 @@ void darwin_guest_on_exit(int status) {
     kernel_wake_set_receiver(&shared_instance.wake, NULL, NULL);
     kernel_wake_service_arm(&shared_instance.wake, 0);
     stop_relay(&root);
-    int held_signal = kernel_current && kernel_current->process == &root.process &&
-                      (kernel_current->locks_held & KERNEL_HELD_SIGNALS);
+    int held_signal = signal_lock_held ||
+                      (kernel_current && kernel_current->process == &root.process &&
+                       (kernel_current->locks_held & KERNEL_HELD_SIGNALS));
     if (held_signal) {
-        root.process.host = NULL;
+        __atomic_store_n(&root.process.host, NULL, __ATOMIC_RELEASE);
     } else {
         KernelTask sync = {.process = &root.process};
         kernel_lock_acquire(&sync, KSYS_LOCK_SIGNAL);
@@ -2199,6 +2202,8 @@ void darwin_guest_on_exit(int status) {
     }
     darwin_instance_shared_exited(&shared_instance, getpid(), (status & 255) << 8);
 }
+
+void darwin_guest_on_exit(int status) { darwin_guest_on_exit_locked(status, 0); }
 
 static int64_t guest_msync(uint64_t start, uint64_t length, uint64_t flags) {
     // Linux: MS_ASYNC=1, MS_INVALIDATE=2, MS_SYNC=4
