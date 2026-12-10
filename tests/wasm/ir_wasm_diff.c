@@ -103,6 +103,8 @@ static const IrGuest small_guest = {
     .pc_offset = 0,
     .scratch_offset = SCRATCH,
     .scratch_size = STATE - SCRATCH,
+    .flags_offset = 104,
+    .flags_size = 24,
     .helpers = small_helpers,
     .helper_count = 3,
 };
@@ -253,7 +255,19 @@ static void random_op(IrBlock *b, const uint64_t *pcs, unsigned npcs) {
         v = rn(5) ? ir_bin(b, PICK(ops), value(b, IR_V128), value(b, IR_V128)) : ir_un(b, IR_NOT, value(b, IR_V128));
         break;
     }
-    case 15: v = ir_vec(b, PICK(lanes), rn(4), value(b, IR_V128), value(b, IR_V128)); break;
+    case 15:
+        switch (rn(5)) {
+        case 0: v = ir_vec(b, IR_VSWIZZLE, 0, value(b, IR_V128), value(b, IR_V128)); break;
+        case 1: v = ir_vec(b, IR_VMUL, 1 + rn(3), value(b, IR_V128), value(b, IR_V128)); break;
+        case 2: v = ir_vec(b, IR_VEXTMUL, rn(3) | (rn(2) << 2) | (rn(2) << 3), value(b, IR_V128), value(b, IR_V128)); break;
+        case 3: {
+            unsigned log2 = rn(4);
+            v = ir_vec(b, IR_VSPLAT, log2, value(b, log2 == 3 ? IR_I64 : IR_I32), IR_NONE);
+            break;
+        }
+        default: v = ir_vec(b, PICK(lanes), rn(4), value(b, IR_V128), value(b, IR_V128)); break;
+        }
+        break;
     case 16: {
         IrValue n = rn(3) ? ir_const(b, IR_I64, rn(70)) : value(b, IR_I64);
         v = ir_vec(b, PICK(vshifts), rn(4), value(b, IR_V128), n);
@@ -691,12 +705,18 @@ static void cfg_block(IrBlock *b, const uint64_t *pcs, unsigned npcs, unsigned i
             unsigned sub_off = 8 + 8 * rn(8) + rn(8 - ir_type_bytes(sub_ty) + 1);
             ir_put(b, sub_off, ir_conv(b, IR_TRUNC, sub_ty, res));
         }
-        // 4-byte flag slots (def[] deferred writes).
+        // 4-byte flag slots (def[] deferred writes & ir_optimize_module flag liveness).
         IrValue zf = ir_cmp(b, IR_EQ, ir_bin(b, IR_AND, res, ir_const(b, IR_I64, 3)), ir_const(b, IR_I64, 0));
         IrValue sf = ir_cmp(b, IR_LTS, res, ir_const(b, IR_I64, 0));
         ir_put(b, 104 + 4 * rn(6), zf);
         ir_put(b, 104 + 4 * rn(6), sf);
         last_cond = zf;
+        // Occasional intra-module IR_EXIT_IF in its own insn (fuzzes ir_optimize_module exit_t/exit_undef liveness).
+        if (k + 1 < insns && rn(6) == 0) {
+            ir_begin_insn(b, pcs[index] + 4 * k + 2);
+            IrValue ec = ir_cmp(b, IR_EQ, ir_bin(b, IR_AND, res, ir_const(b, IR_I64, 7)), ir_const(b, IR_I64, 5));
+            ir_exit_if(b, ec, IR_TRAP_NONE, pcs[rn(npcs)]);
+        }
         // Intra-block state-mutating helper calls (clears hot_dirty and flushes def[]).
         if (rn(5) == 0) {
             IrValue hv = ir_call(b, &bump_helper, IR_I64, res, ir_const(b, IR_I64, rn(8)), IR_NONE);
