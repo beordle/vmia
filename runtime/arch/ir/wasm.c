@@ -2243,8 +2243,44 @@ static size_t build_loop_cfg(const Fn *f, size_t index, const IrBlock *out[CFG_M
     return n >= 2 ? n : 0;
 }
 
-// The body of block `index`'s function into `out`: either a multi-block loop CFG (OP_LOOP +
-// OP_BR_TABLE) or up to TRACE_MAX fused intra-module JUMP blocks.
+// Detects a 2-level reducible nested loop rooted at `blocks[index]` (B0 -> B1(self) -> B2 -> B0)
+// that can be emitted as true structured nested OP_LOOP without any br_table state machine.
+// Returns 1 if B0 ends in JUMP->B1, 2 if B0 ends in BRANCH(B1, B2), or 0 if not a nested loop.
+static int detect_nested_loop(const Fn *f, size_t index, const IrBlock *out[3]) {
+    const IrBlock *b0 = f->blocks[index];
+    if (b0->bulk.kind != IR_BULK_NONE || b0->native_fn) return 0;
+    uint64_t b1_pc = 0, b2_hint = 0;
+    int kind = 0;
+    if (b0->term.kind == IR_TERM_JUMP && b0->term.hint != IR_HINT_CALL) {
+        b1_pc = b0->term.pc;
+        kind = 1;
+    } else if (b0->term.kind == IR_TERM_BRANCH) {
+        b1_pc = b0->term.pc;
+        b2_hint = b0->term.pc_false;
+        kind = 2;
+    } else {
+        return 0;
+    }
+    int64_t i1 = block_at(f, b1_pc);
+    if (i1 < 0) return 0;
+    const IrBlock *b1 = f->blocks[i1];
+    if (b1 == b0 || b1->bulk.kind != IR_BULK_NONE || b1->native_fn) return 0;
+    if (b1->term.kind != IR_TERM_BRANCH || b1->term.pc != b1->pc) return 0;
+    if (kind == 2 && b1->term.pc_false != b2_hint) return 0;
+    int64_t i2 = block_at(f, b1->term.pc_false);
+    if (i2 < 0) return 0;
+    const IrBlock *b2 = f->blocks[i2];
+    if (b2 == b0 || b2 == b1 || b2->bulk.kind != IR_BULK_NONE || b2->native_fn) return 0;
+    if (b2->term.kind != IR_TERM_BRANCH || b2->term.pc != b0->pc) return 0;
+    if ((size_t)b0->nops + b1->nops + b2->nops > CFG_MAX_OPS) return 0;
+    out[0] = b0;
+    out[1] = b1;
+    out[2] = b2;
+    return kind;
+}
+
+// The body of block `index`'s function into `out`: either a structured 2-level nested OP_LOOP,
+// a multi-block loop CFG (OP_LOOP + OP_BR_TABLE), or up to TRACE_MAX fused intra-module JUMP blocks.
 static int function(const IrBlock *const *blocks, const uint32_t *order, size_t count, size_t index,
                     const uint32_t *hot, const uint8_t *hot_is32, uint32_t nhot,
                     Buffer *out, const char **why) {
@@ -2257,25 +2293,30 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     }
     const IrBlock *trace[TRACE_MAX];
     size_t ntrace = 1, total_nops = 0;
-    size_t ncfg = build_loop_cfg(&f, index, f.cfg);
-    if (ncfg >= 2) {
-        f.cfg_count = ncfg;
-        ntrace = ncfg;
-        for (size_t t = 0; t < ncfg; ++t) trace[t] = f.cfg[t];
+    int nested_loop = detect_nested_loop(&f, index, trace);
+    if (nested_loop) {
+        ntrace = 3;
     } else {
-        trace[0] = blocks[index];
-        while (ntrace < TRACE_MAX) {
-            const IrBlock *last = trace[ntrace - 1];
-            if (last->term.kind != IR_TERM_JUMP || last->bulk.kind != IR_BULK_NONE || last->native_fn) break;
-            int64_t to = block_at(&f, last->term.pc);
-            if (to < 0) break;
-            const IrBlock *next = blocks[to];
-            if (next->bulk.kind != IR_BULK_NONE || next->native_fn) break;
-            int seen = 0;
-            for (size_t t = 0; t < ntrace; ++t)
-                if (trace[t] == next) seen = 1;
-            if (seen) break;
-            trace[ntrace++] = next;
+        size_t ncfg = build_loop_cfg(&f, index, f.cfg);
+        if (ncfg >= 2) {
+            f.cfg_count = ncfg;
+            ntrace = ncfg;
+            for (size_t t = 0; t < ncfg; ++t) trace[t] = f.cfg[t];
+        } else {
+            trace[0] = blocks[index];
+            while (ntrace < TRACE_MAX) {
+                const IrBlock *last = trace[ntrace - 1];
+                if (last->term.kind != IR_TERM_JUMP || last->bulk.kind != IR_BULK_NONE || last->native_fn) break;
+                int64_t to = block_at(&f, last->term.pc);
+                if (to < 0) break;
+                const IrBlock *next = blocks[to];
+                if (next->bulk.kind != IR_BULK_NONE || next->native_fn) break;
+                int seen = 0;
+                for (size_t t = 0; t < ntrace; ++t)
+                    if (trace[t] == next) seen = 1;
+                if (seen) break;
+                trace[ntrace++] = next;
+            }
         }
     }
     for (size_t t = 0; t < ntrace; ++t) total_nops += trace[t]->nops;
@@ -2284,7 +2325,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         *why = "out of memory";
         return -1;
     }
-    int self_loop = !f.cfg_count && trace[ntrace - 1]->term.kind == IR_TERM_BRANCH &&
+    int self_loop = !nested_loop && !f.cfg_count && trace[ntrace - 1]->term.kind == IR_TERM_BRANCH &&
                     trace[ntrace - 1]->term.pc == trace[0]->pc;
     f.self_loop = self_loop;
     uint32_t load_ops = (self_loop && trace[0]->bulk.kind == IR_BULK_COPY) ? 1u : 0u;
@@ -2306,7 +2347,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     // Wasm locals across OP_LOOP so tight loops keep all live registers in hardware CPU registers.
     uint32_t nloop_hot = 0;
     uint32_t loop_written_mask = 0;
-    if (self_loop || f.cfg_count >= 2) {
+    if (self_loop || nested_loop || f.cfg_count >= 2) {
         struct { uint32_t off, hits; uint8_t written; } lcand[64];
         uint32_t nlc = 0;
         uint32_t pc_off = (uint32_t)trace[0]->guest->pc_offset;
@@ -2347,11 +2388,11 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             ++nloop_hot;
         }
     }
-    int has_loop_tlb = (self_loop || f.cfg_count >= 2) && (uses_load || uses_store);
+    int has_loop_tlb = (self_loop || nested_loop || f.cfg_count >= 2) && (uses_load || uses_store);
     f.has_loop_tlb = has_loop_tlb;
     uint32_t loop_ld_slots = has_loop_tlb ? (load_ops >= 2 ? 2u : 1u) : 0u;
     f.loop_ld_slots = loop_ld_slots;
-    int has_arena = (uses_load || uses_store) && (self_loop || f.cfg_count >= 2 || load_ops + store_ops >= 2);
+    int has_arena = (uses_load || uses_store) && (self_loop || nested_loop || f.cfg_count >= 2 || load_ops + store_ops >= 2);
     f.has_arena = has_arena;
     uint32_t addr_slots = (load_ops + store_ops >= 2) ? ADDR_CACHE : 0;
     uint32_t n32 = 5 + (f.cfg_count ? 1u : 0u) + (has_loop_tlb ? (loop_ld_slots + 1u) : 0u) + (has_arena ? 1u : 0u) + 2u * addr_slots + TEMP32;
@@ -2432,7 +2473,85 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     }
 
     int failed = 0;
-    if (f.cfg_count >= 2) {
+    if (nested_loop) {
+        // True structured 2-level nested OP_LOOP (B0 -> B1(self) -> B2 -> B0), zero br_table.
+        size_t off0 = 0, off1 = trace[0]->nops, off2 = off1 + trace[1]->nops;
+        get(&f, L_FUEL), op(&f, OP_I32_EQZ);
+        if_(&f, T_EMPTY);
+        exit_begin(&f, trace[0]->pc, 0, 0);
+        i64c(&f, 0);
+        exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+        op(&f, OP_END);
+        op(&f, OP_LOOP), put(out, T_EMPTY); // outer loop
+        // Emit B0 (outer header)
+        f.block = trace[0], f.local = local + off0, f.state_n = 0, f.ndef = 0;
+        prepare_block_syms(&f);
+        for (uint32_t i = 0; i < trace[0]->nops && !failed; ++i) failed = operation(&f, i) != 0;
+        if (!failed) {
+            def_flush(&f, 1);
+            if (nested_loop == 2) {
+                value_as(&f, trace[0]->term.cond, IR_I32);
+                if_(&f, T_EMPTY);
+            }
+            get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), tee(&f, L_FUEL);
+            op(&f, OP_I32_EQZ);
+            if_(&f, T_EMPTY);
+            exit_begin(&f, trace[1]->pc, 0, 0);
+            i64c(&f, 0);
+            exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+            op(&f, OP_END);
+            // Emit B1 (inner self-loop)
+            op(&f, OP_LOOP), put(out, T_EMPTY);
+            f.block = trace[1], f.local = local + off1, f.state_n = 0, f.ndef = 0;
+            prepare_block_syms(&f);
+            for (uint32_t i = 0; i < trace[1]->nops && !failed; ++i) failed = operation(&f, i) != 0;
+            if (!failed) {
+                def_flush(&f, 1);
+                get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), tee(&f, L_FUEL);
+                i32c(&f, 0), op(&f, OP_I32_NE);
+                value_as(&f, trace[1]->term.cond, IR_I32), tee(&f, f.t32[0]);
+                op(&f, OP_I32_AND);
+                op(&f, OP_BR_IF), uleb(out, 0);
+                op(&f, OP_END); // end inner OP_LOOP
+                get(&f, f.t32[0]);
+                if_(&f, T_EMPTY);
+                exit_begin(&f, trace[1]->pc, 0, 0);
+                i64c(&f, 0);
+                exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+                op(&f, OP_END);
+            }
+            if (nested_loop == 2) op(&f, OP_END); // end if(cond0)
+        }
+        // Emit B2 (outer latch)
+        if (!failed) {
+            get(&f, L_FUEL), op(&f, OP_I32_EQZ);
+            if_(&f, T_EMPTY);
+            exit_begin(&f, trace[2]->pc, 0, 0);
+            i64c(&f, 0);
+            exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+            op(&f, OP_END);
+            f.block = trace[2], f.local = local + off2, f.state_n = 0, f.ndef = 0;
+            prepare_block_syms(&f);
+            for (uint32_t i = 0; i < trace[2]->nops && !failed; ++i) failed = operation(&f, i) != 0;
+            if (!failed) {
+                def_flush(&f, 1);
+                get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), tee(&f, L_FUEL);
+                i32c(&f, 0), op(&f, OP_I32_NE);
+                value_as(&f, trace[2]->term.cond, IR_I32), tee(&f, f.t32[0]);
+                op(&f, OP_I32_AND);
+                op(&f, OP_BR_IF), uleb(out, 0);
+                op(&f, OP_END); // end outer OP_LOOP
+                get(&f, f.t32[0]);
+                if_(&f, T_EMPTY);
+                exit_begin(&f, trace[0]->pc, 0, 0);
+                i64c(&f, 0);
+                exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+                op(&f, OP_END);
+                jump_to(&f, trace[2]->term.pc_false, IR_HINT_NONE, trace[2]->term.insn);
+                op(&f, OP_END); // end function
+            }
+        }
+    } else if (f.cfg_count >= 2) {
         // Multi-block loop CFG: loop { block B_{n-1} { ... block B_0 { get cfg_pc; br_table 0..n-1 0 } ... } }
         i32c(&f, 0), set(&f, f.cfg_pc);
         op(&f, OP_LOOP), put(out, T_EMPTY);
