@@ -1446,7 +1446,8 @@ WASM_EXPORT("vmia_aot_build_super") AotBuilt *vmia_aot_build_super(
         ++nreg;
     }
     for (size_t k = 0; k < ro_count; ++k)
-        regions[nreg++] = (AotRegion){.key = ro_keys[k], .bytes = (const unsigned char *)(uintptr_t)ro_bytes[k]};
+        regions[nreg++] = (AotRegion){
+            .key = ro_keys[k], .bytes = (const unsigned char *)(uintptr_t)ro_bytes[k], .read_only = 1};
     AotOptions options = {.cpu = cpu, .window = NULL};
     AotOutput made = {0};
     AotStats stats = {0};

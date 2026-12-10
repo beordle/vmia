@@ -198,7 +198,7 @@ static void fold_ro_loads(IrBlock *block, const AotRegion *regions, size_t regio
         if ((o->aux & IR_MEM_ALIGNED) && (addr & (bytes - 1))) continue;
         for (size_t r = 0; r < region_count; ++r) {
             const AotRegion *reg = &regions[r];
-            if (!reg->bytes || reg->key.end <= reg->key.start) continue;
+            if (!reg->read_only || !reg->bytes || reg->key.end <= reg->key.start) continue;
             if ((reg->key.identity[5] != 0 ? 1 : 0) != compat) continue;
             uint64_t start = reg->key.start;
             uint64_t limit = reg->key.end - start;
