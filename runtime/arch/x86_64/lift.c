@@ -116,6 +116,13 @@ void lift_general(Lift *l) { trap(l, IR_TRAP_GENERAL, l->pc, 0); }
 static uint32_t gpr(unsigned r) { return X86_SLOT_GPR(r); }
 
 IrValue lift_read_reg(Lift *l, unsigned reg, unsigned size) {
+    if (l->compat) {
+        if (reg >= 16) {
+            IrValue v = lift_get(l, IR_I32, gpr(reg - 16));
+            return lift_zext(l, bin(l, IR_SHR, v, C32(l, 8)), IR_I8);
+        }
+        return lift_zext(l, lift_get(l, IR_I32, gpr(reg)), lift_type(size));
+    }
     if (reg >= 16) {
         IrValue v = lift_get(l, IR_I64, gpr(reg - 16));
         return lift_zext(l, bin(l, IR_SHR, v, C64(l, 8)), IR_I8);
@@ -124,6 +131,18 @@ IrValue lift_read_reg(Lift *l, unsigned reg, unsigned size) {
 }
 
 void lift_write_reg(Lift *l, unsigned reg, unsigned size, IrValue v) {
+    if (l->compat) {
+        if (size == 4) {
+            lift_put(l, gpr(reg), lift_zext(l, v, IR_I32));
+            return;
+        }
+        unsigned r = reg >= 16 ? reg - 16 : reg, shift = reg >= 16 ? 8 : 0;
+        uint32_t mask = (size == 1 ? 0xffu : 0xffffu) << shift;
+        IrValue old = lift_get(l, IR_I32, gpr(r));
+        IrValue part = bin(l, IR_SHL, lift_zext(l, v, IR_I32), C32(l, shift));
+        lift_put(l, gpr(r), bin(l, IR_OR, bin(l, IR_AND, old, C32(l, ~mask)), part));
+        return;
+    }
     if (size == 8 || size == 4) {
         lift_put(l, gpr(reg), lift_zext(l, v, IR_I64));
         return;
@@ -179,6 +198,27 @@ static IrValue effective_address(Lift *l, int lea) {
     IrValue a;
     if (d->is_rip_rel) {
         a = C64(l, l->next + disp);
+    } else if (l->asz == 4) {
+        unsigned mod = d->modrm >> 6;
+        int base = -1, index = -1, scale = 0;
+        if (d->has_sib) {
+            unsigned b = (d->sib & 7u) | ((d->ext & 1u) << 3), x = ((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2);
+            if (!((d->sib & 7u) == 5 && mod == 0)) base = (int)b;
+            if (x != 4) index = (int)x;
+            scale = d->sib >> 6;
+        } else {
+            unsigned rm = (unsigned)modrm_rm(l);
+            if (!(l->compat && mod == 0 && (d->modrm & 7u) == 5u)) base = (int)rm;
+        }
+        a = C32(l, (uint32_t)disp);
+        if (base >= 0) a = bin(l, IR_ADD, lift_read_reg(l, (unsigned)base, 4), a);
+        if (index >= 0) {
+            IrValue x = lift_read_reg(l, (unsigned)index, 4);
+            if (scale) x = bin(l, IR_SHL, x, C32(l, (uint64_t)scale));
+            a = bin(l, IR_ADD, a, x);
+        }
+        a = lift_zext(l, a, IR_I64);
+        return lea ? a : segment(l, a);
     } else {
         unsigned mod = d->modrm >> 6;
         int base = -1, index = -1, scale = 0;
