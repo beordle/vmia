@@ -59,8 +59,37 @@ static CloudChunk *chunk_clone_writable(const CloudChunk *src, size_t min_cap) {
     return c;
 }
 
-static void file_clear_chunks(CloudFile *f) {
-    for (size_t i = 0; i < f->chunk_count; ++i) chunk_put(f->chunks[i]);
+static void evict_clean_chunks_locked(KernelCloudFs *fs) {
+    if (!fs->clean_mem_limit) return;
+    while (fs->clean_mem_bytes > fs->clean_mem_limit) {
+        CloudChunk *victim = NULL;
+        for (size_t i = 0; i < fs->file_count; ++i) {
+            CloudFile *f = &fs->files[i];
+            if (f->deleted) continue;
+            for (size_t j = 0; j < f->chunk_count; ++j) {
+                CloudChunk *c = f->chunks[j];
+                if (!c || c->dirty || !c->has_data || !c->has_key || c->refcount > 1) continue;
+                if (!victim || c->last_access < victim->last_access) victim = c;
+            }
+        }
+        if (!victim) break;
+        free(victim->data);
+        victim->data = NULL;
+        victim->has_data = 0;
+        if (fs->clean_mem_bytes >= victim->len) fs->clean_mem_bytes -= victim->len;
+        else fs->clean_mem_bytes = 0;
+    }
+}
+
+static void file_clear_chunks(KernelCloudFs *fs, CloudFile *f) {
+    for (size_t i = 0; i < f->chunk_count; ++i) {
+        CloudChunk *c = f->chunks[i];
+        if (c && !c->dirty && c->has_data && c->refcount == 1) {
+            if (fs->clean_mem_bytes >= c->len) fs->clean_mem_bytes -= c->len;
+            else fs->clean_mem_bytes = 0;
+        }
+        chunk_put(c);
+    }
     free(f->chunks);
     f->chunks = NULL;
     f->chunk_count = 0;
@@ -78,7 +107,7 @@ static CloudFile *get_or_create_file_locked(KernelCloudFs *fs, const char *path)
     CloudFile *f = find_file_locked(fs, path);
     if (f) {
         if (f->deleted) {
-            file_clear_chunks(f);
+            file_clear_chunks(fs, f);
             f->size = 0;
             f->deleted = 0;
             f->write_gen++;
@@ -146,8 +175,9 @@ static int fetch_blob_bytes(KernelCloudFs *fs, const char *key, uint8_t **out_bu
 //     <64-hex-chunk-key> <chunk-len>\n
 //     ...
 static int parse_manifest_locked(KernelCloudFs *fs, const char *text, size_t len) {
-    for (size_t i = 0; i < fs->file_count; ++i) file_clear_chunks(&fs->files[i]);
+    for (size_t i = 0; i < fs->file_count; ++i) file_clear_chunks(fs, &fs->files[i]);
     fs->file_count = 0;
+    fs->clean_mem_bytes = 0;
     if (!text || len == 0) return 0;
 
     const char *p = text;
@@ -216,15 +246,47 @@ int kernel_cloudfs_init(KernelCloudFs *fs, const char *ws_id, const char *lease,
         memcpy(fs->salt, tenant_salt, fs->salt_len);
     }
     fs->chunk_size = chunk_size ? chunk_size : CLOUDFS_DEFAULT_CHUNK_SIZE;
+    fs->clean_mem_limit = 64ull * 1024ull * 1024ull;    // 64 MiB default RAM window
+    fs->virtual_quota = 1ull << 50;                     // 1 PiB virtual capacity
     if (cache) { fs->cache = *cache; fs->has_cache = 1; }
     if (transport) { fs->transport = *transport; fs->has_transport = 1; }
     return 0;
 }
 
+void kernel_cloudfs_set_memory_limit(KernelCloudFs *fs, uint64_t clean_mem_limit_bytes) {
+    if (!fs) return;
+    kernel_mutex_lock(&fs->lock);
+    fs->clean_mem_limit = clean_mem_limit_bytes;
+    evict_clean_chunks_locked(fs);
+    kernel_mutex_unlock(&fs->lock);
+}
+
+void kernel_cloudfs_set_quota(KernelCloudFs *fs, uint64_t virtual_quota_bytes) {
+    if (!fs) return;
+    kernel_mutex_lock(&fs->lock);
+    fs->virtual_quota = virtual_quota_bytes;
+    kernel_mutex_unlock(&fs->lock);
+}
+
+void kernel_cloudfs_statfs(KernelCloudFs *fs, uint64_t *out_total_bytes,
+                           uint64_t *out_used_bytes, uint64_t *out_avail_bytes) {
+    if (!fs) return;
+    kernel_mutex_lock(&fs->lock);
+    uint64_t used = 0;
+    for (size_t i = 0; i < fs->file_count; ++i)
+        if (!fs->files[i].deleted) used += fs->files[i].size;
+    uint64_t total = fs->virtual_quota;
+    uint64_t avail = total > used ? total - used : 0;
+    kernel_mutex_unlock(&fs->lock);
+    if (out_total_bytes) *out_total_bytes = total;
+    if (out_used_bytes) *out_used_bytes = used;
+    if (out_avail_bytes) *out_avail_bytes = avail;
+}
+
 void kernel_cloudfs_destroy(KernelCloudFs *fs) {
     if (!fs) return;
     kernel_mutex_lock(&fs->lock);
-    for (size_t i = 0; i < fs->file_count; ++i) file_clear_chunks(&fs->files[i]);
+    for (size_t i = 0; i < fs->file_count; ++i) file_clear_chunks(fs, &fs->files[i]);
     free(fs->files);
     fs->files = NULL;
     fs->file_count = 0;
@@ -356,11 +418,13 @@ int64_t kernel_cloudfs_write(KernelCloudFs *fs, const char *path, uint64_t offse
             c->has_data = 1;
         }
         size_t old_len = c->dirty ? c->len : 0;
+        if (!c->dirty && c->has_data && fs->clean_mem_bytes >= c->len) fs->clean_mem_bytes -= c->len;
         memcpy(c->data + coff, src + written, take);
         if (need_len > c->len) c->len = need_len;
         if (!c->dirty) fs->dirty_bytes += c->len;
         else if (c->len > old_len) fs->dirty_bytes += (c->len - old_len);
         c->dirty = 1;
+        c->last_access = ++fs->access_seq;
         c->has_key = 0;
         if (pos + take > f->size) f->size = pos + take;
         f->write_gen++;
@@ -401,6 +465,7 @@ int64_t kernel_cloudfs_read(KernelCloudFs *fs, const char *path, uint64_t offset
         }
         CloudChunk *c = f->chunks[ci];
         if (c->has_data) {
+            c->last_access = ++fs->access_seq;
             size_t avail = coff < c->len ? c->len - coff : 0;
             size_t copy = avail < take ? avail : take;
             if (copy > 0) memcpy(dst + done, c->data + coff, copy);
@@ -436,6 +501,11 @@ int64_t kernel_cloudfs_read(KernelCloudFs *fs, const char *path, uint64_t offset
             f->chunks[ci]->data = fetched;
             f->chunks[ci]->len = fetched_len;
             f->chunks[ci]->has_data = 1;
+            f->chunks[ci]->last_access = ++fs->access_seq;
+            if (!f->chunks[ci]->dirty) {
+                fs->clean_mem_bytes += fetched_len;
+                evict_clean_chunks_locked(fs);
+            }
             fetched = NULL;
         }
         kernel_mutex_unlock(&fs->lock);
@@ -450,7 +520,7 @@ int kernel_cloudfs_unlink(KernelCloudFs *fs, const char *path) {
     kernel_mutex_lock(&fs->lock);
     CloudFile *f = find_file_locked(fs, path);
     if (!f || f->deleted) { kernel_mutex_unlock(&fs->lock); return -LINUX_ENOENT; }
-    file_clear_chunks(f);
+    file_clear_chunks(fs, f);
     f->size = 0;
     f->deleted = 1;
     f->write_gen++;
@@ -707,9 +777,13 @@ int kernel_cloudfs_push_step(KernelCloudFs *fs, CloudCommitJob *job, size_t max_
             c->dirty = 0;
             if (fs->dirty_bytes >= c->len) fs->dirty_bytes -= c->len;
             else fs->dirty_bytes = 0;
+            if (c->has_data) fs->clean_mem_bytes += c->len;
             if (fs->has_cache && fs->cache.unpin) fs->cache.unpin(fs->cache.ctx, c->key);
         }
     }
+    // Temporarily release job's extra refcount eligibility by running eviction after job_free,
+    // or evict any other clean chunks already at refcount == 1.
+    evict_clean_chunks_locked(fs);
     kernel_mutex_unlock(&fs->lock);
     return result_code;
 }
@@ -721,5 +795,10 @@ int kernel_cloudfs_commit(KernelCloudFs *fs, const char *memory_blob,
     if (err < 0) return err;
     err = kernel_cloudfs_push_step(fs, job, 0 /* all chunks */, conflict_ws_out, conflict_ws_cap);
     kernel_cloudfs_job_free(job);
+    if (err >= 0) {
+        kernel_mutex_lock(&fs->lock);
+        evict_clean_chunks_locked(fs);
+        kernel_mutex_unlock(&fs->lock);
+    }
     return err;
 }
