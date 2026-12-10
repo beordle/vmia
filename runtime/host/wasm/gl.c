@@ -55,6 +55,13 @@ const HostGlContexts *wasm_gl_contexts(void) {
     return &contexts;
 }
 
+int wasm_gl_available(void) {
+    uint32_t probe = gl_context_create(3, 0, 0);
+    if (!probe) return 0;
+    gl_context_destroy(probe);
+    return 1;
+}
+
 // ---- Strings: GL keeps them as long as the context; these are kept for good ----------------------
 
 static const char *kept_string(GLenum name, int index) {

@@ -209,7 +209,7 @@ static struct Instance *current_instance(void) {
 static bool camera_present(void) { return kernel_camera_generation(current_instance()) != 0; }
 static bool gpu_present(void) {
     struct Instance *instance = current_instance();
-    return instance && instance->gpu;
+    return instance && kernel_gpu_online(instance->gpu);
 }
 static bool char_device_present(void) { return camera_present() || gpu_present(); }
 

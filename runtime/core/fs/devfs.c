@@ -77,7 +77,7 @@ static int fuse_path(const char *name) { return !strcmp(name, "fuse"); }
 enum { DRI_DIRECTORY_INO = 111 };
 static int dri_path(const char *name) {
     struct Instance *instance = current_instance();
-    if (!instance || !instance->gpu) return 0;
+    if (!instance || !kernel_gpu_online(instance->gpu)) return 0;
     return !strcmp(name, "dri") ? 1 : !strcmp(name, KERNEL_GPU_NODE) ? 2 : 0;
 }
 

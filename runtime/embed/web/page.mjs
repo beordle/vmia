@@ -33,8 +33,10 @@ const query = new URLSearchParams(location.search);
 const gui = query.has('gui')
   ? (query.get('gui') || '/usr/bin/weston --backend=wayland --renderer=pixman --fullscreen').split(' ').filter(Boolean)
   : null;
-// ?gpu (auto: WebGPU -> WebGL2 fallback), ?gpu=webgpu, or ?gpu=webgl2.
-const gpu = query.has('gpu') ? (query.get('gpu') || 'auto') : null;
+// Auto-detect GPU by default (WebGPU -> WebGL2 -> none). ?gpu=0 or ?gpu=off disables it;
+// ?gpu=webgpu or ?gpu=webgl2 pins the backend.
+const gpuParam = query.get('gpu');
+const gpu = (gpuParam === '0' || gpuParam === 'off' || gpuParam === 'false') ? null : (gpuParam || 'auto');
 const audio = query.has('audio');
 const audioPlayer = audio ? new WebAudioPlayer() : null;
 globalThis.vmiaAudio = audioPlayer;

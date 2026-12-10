@@ -87,7 +87,8 @@ static const Option options[] = {
     {"--dns", FOR_RUN | FOR_RESTORE, 1, false},
     {"-p", FOR_RUN | FOR_RESTORE, 1, false},
     {"--gui", FOR_RUN | FOR_RESTORE, 1, true},
-    {"--gpu", FOR_RUN, 0, false},
+    {"--gpu", FOR_RUN | FOR_RESTORE, 0, false},
+    {"--no-gpu", FOR_RUN | FOR_RESTORE, 0, false},
     {"--audio", FOR_RUN | FOR_RESTORE, 0, false},
     {"--serial", FOR_RUN | FOR_RESTORE, 2, false},
     {"--sandbox", FOR_RUN | FOR_RESTORE, 1, false},
@@ -210,7 +211,8 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     else if (!strcmp(name, "--dns")) spec->dns = value;
     else if (!strcmp(name, "-p")) failed = run_strings_add(&spec->publish, value);
     else if (!strcmp(name, "--gui")) spec->gui = value ? value : "";
-    else if (!strcmp(name, "--gpu")) spec->gpu = true;
+    else if (!strcmp(name, "--gpu")) spec->gpu = RUN_GPU_ON;
+    else if (!strcmp(name, "--no-gpu")) spec->gpu = RUN_GPU_OFF;
     else if (!strcmp(name, "--audio")) spec->audio = true;
     else if (!strcmp(name, "--serial")) failed = run_spec_add_serial(spec, &(RunSerial){values[0], values[1]});
     else if (!strcmp(name, "--sandbox")) spec->sandbox = value;

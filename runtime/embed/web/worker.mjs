@@ -267,7 +267,7 @@ onmessage = async ({data}) => {
       aotModule: (name, functions, state) =>
         trail(`module ${name.slice(0, 8)} ${state} (${functions} blocks)`, state === 'instantiated'),
     };
-    const gpu = data.gpu ? ['--gpu'] : [];
+    const gpu = !data.gpu ? ['--no-gpu'] : data.gpu === 'auto' ? [] : ['--gpu'];
     const audio = data.audio ? ['--audio'] : [];
     if (data.gui) return await startDesktop(wasm, pack, output, data, [...gpu, ...audio]);
     let gpuBackend = '';
@@ -280,8 +280,12 @@ onmessage = async ({data}) => {
         }
       }
       if (!output.gl) {
-        output.gl = new WebGL2Gl();
-        gpuBackend = data.gpu === 'webgpu' ? ', GPU: WebGL2 (WebGPU unavailable, downgraded)' : ', GPU: WebGL2';
+        try {
+          output.gl = new WebGL2Gl();
+          gpuBackend = data.gpu === 'webgpu' ? ', GPU: WebGL2 (WebGPU unavailable, downgraded)' : ', GPU: WebGL2';
+        } catch {
+          if (data.gpu !== 'auto') throw new Error('WebGL2 unavailable');
+        }
       }
     }
     vmia = await Vmia.load(wasm, output);

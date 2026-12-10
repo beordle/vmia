@@ -295,6 +295,7 @@ enum {
     KERNEL_SNAPSHOT_FILE_PTY = 14,       // a pseudo-terminal master or replica end (core/tty/pty.c)
     KERNEL_SNAPSHOT_FILE_UNLINKED = 15,  // an unlinked regular file: flags, offset, mode, size, bytes
     KERNEL_SNAPSHOT_FILE_UNIX = 16,      // an AF_UNIX socket endpoint (core/net/unix_socket.c)
+    KERNEL_SNAPSHOT_FILE_GPU = 17,       // a retired GPU render-node descriptor (core/gpu/virtgpu.c)
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on
     KERNEL_SNAPSHOT_FILE_HOST_STREAM = 64, // a standard stream of the worker (host/posix/host_file.c)
     KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds
