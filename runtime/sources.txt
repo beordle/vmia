@@ -629,10 +629,18 @@ host/gles/host_gles.c
 host/wasm/gl.c
 
 target gles-unit-tests: host-gles-core
+target vulkan-unit-tests: host-vulkan-core
+target guest-vulkan: guest-vulkan
 target win32-media-tests: gpu-gles-native gpu-win32
 
 [host-gles-core]
 host/gles/host_gles.c
+
+[host-vulkan-core]
+host/vulkan/host_vk.c
+
+[guest-vulkan]
+guest/vulkan/vk_icd.c
 
 [gpu-gles-native]
 host/gles/host_gles.c
