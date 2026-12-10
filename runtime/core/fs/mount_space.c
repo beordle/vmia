@@ -6,6 +6,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/task/task.h"
 #include "core/fs/fuse/fusefs.h"
+#include "core/fs/binfmt_misc.h"
 #include "core/instance/instance.h"
 
 #include <stdatomic.h>
@@ -13,7 +14,7 @@
 
 // ---- The registry -------------------------------------------------------------------------------
 
-static const KernelFsType *const types[] = {&kernel_fuse_fs_type};
+static const KernelFsType *const types[] = {&kernel_fuse_fs_type, &kernel_binfmt_fs_type};
 enum { TYPE_COUNT = sizeof(types) / sizeof(types[0]) };
 
 const KernelFsType *kernel_fs_type_named(const char *name, uint32_t *index) {
