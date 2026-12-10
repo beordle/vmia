@@ -256,9 +256,35 @@ int kernel_cloudfs_load(KernelCloudFs *fs) {
     return err;
 }
 
+void kernel_cloudfs_set_sync_mode(KernelCloudFs *fs, CloudSyncMode mode,
+                                  uint64_t dirty_soft_bytes, uint64_t dirty_hard_bytes) {
+    if (!fs) return;
+    kernel_mutex_lock(&fs->lock);
+    fs->sync_mode = mode;
+    fs->dirty_soft_bytes = dirty_soft_bytes;
+    fs->dirty_hard_bytes = dirty_hard_bytes;
+    kernel_mutex_unlock(&fs->lock);
+}
+
+int kernel_cloudfs_dirty_status(KernelCloudFs *fs, uint64_t *out_dirty_bytes) {
+    if (!fs) return 0;
+    kernel_mutex_lock(&fs->lock);
+    uint64_t d = fs->dirty_bytes;
+    int over_soft = (fs->sync_mode == CLOUDFS_SYNC_WRITEBACK && fs->dirty_soft_bytes > 0 && d >= fs->dirty_soft_bytes);
+    kernel_mutex_unlock(&fs->lock);
+    if (out_dirty_bytes) *out_dirty_bytes = d;
+    return over_soft;
+}
+
 int64_t kernel_cloudfs_write(KernelCloudFs *fs, const char *path, uint64_t offset, const void *data, size_t len) {
     if (!fs || !path || !path[0]) return -LINUX_EINVAL;
     if (len == 0) return 0;
+    // Cloud intranet WRITEBACK mode: apply hard-watermark backpressure to prevent OOM.
+    kernel_mutex_lock(&fs->lock);
+    int backpressure = (fs->sync_mode == CLOUDFS_SYNC_WRITEBACK && fs->dirty_hard_bytes > 0 &&
+                        fs->dirty_bytes >= fs->dirty_hard_bytes);
+    kernel_mutex_unlock(&fs->lock);
+    if (backpressure) return -LINUX_EAGAIN;
     const uint8_t *src = data;
     size_t written = 0;
 
@@ -329,8 +355,11 @@ int64_t kernel_cloudfs_write(KernelCloudFs *fs, const char *path, uint64_t offse
             c->data = nb;
             c->has_data = 1;
         }
+        size_t old_len = c->dirty ? c->len : 0;
         memcpy(c->data + coff, src + written, take);
         if (need_len > c->len) c->len = need_len;
+        if (!c->dirty) fs->dirty_bytes += c->len;
+        else if (c->len > old_len) fs->dirty_bytes += (c->len - old_len);
         c->dirty = 1;
         c->has_key = 0;
         if (pos + take > f->size) f->size = pos + take;
@@ -445,7 +474,7 @@ int kernel_cloudfs_stat(KernelCloudFs *fs, const char *path, uint64_t *out_size,
     return 0;
 }
 
-// ---- Two-phase crash-consistent commit -------------------------------------------------------------
+// ---- Rsync-style two-stage asynchronous commit -----------------------------------------------------
 
 typedef struct {
     char path[CLOUDFS_PATH_MAX];
@@ -453,6 +482,32 @@ typedef struct {
     size_t chunk_count;
     CloudChunk **chunks; // retained COW references
 } CutFile;
+
+typedef struct {
+    CloudChunk *chunk;
+    uint8_t uploaded;
+} PendingUpload;
+
+struct CloudCommitJob {
+    char ws_id[CLOUDFS_ID_MAX];
+    char lease[CLOUDFS_ID_MAX];
+    char memory_blob[CLOUDFS_KEY_LEN + 1];
+    uint64_t base_rev;
+
+    CutFile *cut;
+    size_t ncut;
+
+    PendingUpload *uploads;
+    size_t nuploads;
+    size_t uploaded_chunks;
+    uint64_t uploaded_bytes;
+    uint64_t total_bytes;
+
+    char *manifest;
+    size_t manifest_len;
+    char manifest_key[CLOUDFS_KEY_LEN + 1];
+    uint8_t manifest_uploaded;
+};
 
 static void free_cut(CutFile *cut, size_t ncut) {
     for (size_t i = 0; i < ncut; ++i) {
@@ -462,37 +517,61 @@ static void free_cut(CutFile *cut, size_t ncut) {
     free(cut);
 }
 
-int kernel_cloudfs_commit(KernelCloudFs *fs, const char *memory_blob,
-                          char *conflict_ws_out, size_t conflict_ws_cap) {
-    if (!fs || !fs->has_transport || !fs->transport.blob_put || !fs->transport.manifest_commit)
-        return -LINUX_EINVAL;
+void kernel_cloudfs_job_free(CloudCommitJob *job) {
+    if (!job) return;
+    free_cut(job->cut, job->ncut);
+    free(job->uploads);
+    free(job->manifest);
+    free(job);
+}
 
-    // Phase 1: O(1) COW snapshot cut under lock (only bumps refcounts & marks cow_frozen).
+void kernel_cloudfs_job_progress(const CloudCommitJob *job, uint64_t *uploaded_bytes, uint64_t *total_bytes,
+                                 size_t *uploaded_chunks, size_t *total_chunks) {
+    if (!job) return;
+    if (uploaded_bytes) *uploaded_bytes = job->uploaded_bytes;
+    if (total_bytes) *total_bytes = job->total_bytes;
+    if (uploaded_chunks) *uploaded_chunks = job->uploaded_chunks;
+    if (total_chunks) *total_chunks = job->nuploads;
+}
+
+int kernel_cloudfs_cut_commit(KernelCloudFs *fs, const char *memory_blob, CloudCommitJob **out_job) {
+    if (!fs || !out_job || !fs->has_transport || !fs->transport.blob_put || !fs->transport.manifest_commit)
+        return -LINUX_EINVAL;
+    *out_job = NULL;
+
+    CloudCommitJob *job = calloc(1, sizeof(*job));
+    if (!job) return -LINUX_ENOMEM;
+
+    // Stage 1: O(1) COW snapshot cut under lock (only bumps refcounts & marks cow_frozen).
     kernel_mutex_lock(&fs->lock);
-    uint64_t base_rev = fs->head_rev;
-    char ws_id[CLOUDFS_ID_MAX];
-    char lease[CLOUDFS_ID_MAX];
-    memcpy(ws_id, fs->ws_id, sizeof(ws_id));
-    memcpy(lease, fs->lease, sizeof(lease));
+    job->base_rev = fs->head_rev;
+    memcpy(job->ws_id, fs->ws_id, sizeof(job->ws_id));
+    memcpy(job->lease, fs->lease, sizeof(job->lease));
+    if (memory_blob) snprintf(job->memory_blob, sizeof(job->memory_blob), "%s", memory_blob);
 
     size_t nlive = 0;
     for (size_t i = 0; i < fs->file_count; ++i)
         if (!fs->files[i].deleted) nlive++;
-    CutFile *cut = nlive ? calloc(nlive, sizeof(*cut)) : NULL;
-    if (nlive && !cut) { kernel_mutex_unlock(&fs->lock); return -LINUX_ENOMEM; }
+    job->cut = nlive ? calloc(nlive, sizeof(*job->cut)) : NULL;
+    if (nlive && !job->cut) {
+        kernel_mutex_unlock(&fs->lock);
+        kernel_cloudfs_job_free(job);
+        return -LINUX_ENOMEM;
+    }
+    job->ncut = nlive;
 
-    size_t idx = 0;
+    size_t idx = 0, dirty_total = 0;
     for (size_t i = 0; i < fs->file_count; ++i) {
         CloudFile *f = &fs->files[i];
         if (f->deleted) continue;
-        memcpy(cut[idx].path, f->path, sizeof(cut[idx].path));
-        cut[idx].size = f->size;
-        cut[idx].chunk_count = f->chunk_count;
+        memcpy(job->cut[idx].path, f->path, sizeof(job->cut[idx].path));
+        job->cut[idx].size = f->size;
+        job->cut[idx].chunk_count = f->chunk_count;
         if (f->chunk_count > 0) {
-            cut[idx].chunks = calloc(f->chunk_count, sizeof(CloudChunk *));
-            if (!cut[idx].chunks) {
+            job->cut[idx].chunks = calloc(f->chunk_count, sizeof(CloudChunk *));
+            if (!job->cut[idx].chunks) {
                 kernel_mutex_unlock(&fs->lock);
-                free_cut(cut, idx + 1);
+                kernel_cloudfs_job_free(job);
                 return -LINUX_ENOMEM;
             }
             for (size_t j = 0; j < f->chunk_count; ++j) {
@@ -500,7 +579,8 @@ int kernel_cloudfs_commit(KernelCloudFs *fs, const char *memory_blob,
                 if (c) {
                     c->cow_frozen = 1;
                     c->refcount++;
-                    cut[idx].chunks[j] = c;
+                    job->cut[idx].chunks[j] = c;
+                    if (c->dirty) dirty_total++;
                 }
             }
         }
@@ -508,19 +588,24 @@ int kernel_cloudfs_commit(KernelCloudFs *fs, const char *memory_blob,
     }
     kernel_mutex_unlock(&fs->lock);
 
-    // Phase 2: Hash, pin locally, and upload all dirty immutable chunks + manifest blob to R2.
+    // Hash dirty chunks, pin locally, build manifest, and collect upload list.
     size_t mcap = 4096 + nlive * 384;
-    for (size_t i = 0; i < nlive; ++i) mcap += cut[i].chunk_count * 96;
-    char *manifest = malloc(mcap);
-    if (!manifest) { free_cut(cut, nlive); return -LINUX_ENOMEM; }
-    size_t mlen = (size_t)snprintf(manifest, mcap, "VMIAWS01\n");
+    for (size_t i = 0; i < nlive; ++i) mcap += job->cut[i].chunk_count * 96;
+    job->manifest = malloc(mcap);
+    if (!job->manifest) { kernel_cloudfs_job_free(job); return -LINUX_ENOMEM; }
+    job->manifest_len = (size_t)snprintf(job->manifest, mcap, "VMIAWS01\n");
 
-    int err = 0;
-    for (size_t i = 0; i < nlive && !err; ++i) {
-        mlen += (size_t)snprintf(manifest + mlen, mcap - mlen, "F %llu %zu %s\n",
-                                 (unsigned long long)cut[i].size, cut[i].chunk_count, cut[i].path);
-        for (size_t j = 0; j < cut[i].chunk_count && !err; ++j) {
-            CloudChunk *c = cut[i].chunks[j];
+    if (dirty_total > 0) {
+        job->uploads = calloc(dirty_total, sizeof(*job->uploads));
+        if (!job->uploads) { kernel_cloudfs_job_free(job); return -LINUX_ENOMEM; }
+    }
+
+    for (size_t i = 0; i < nlive; ++i) {
+        job->manifest_len += (size_t)snprintf(job->manifest + job->manifest_len, mcap - job->manifest_len,
+                                              "F %llu %zu %s\n", (unsigned long long)job->cut[i].size,
+                                              job->cut[i].chunk_count, job->cut[i].path);
+        for (size_t j = 0; j < job->cut[i].chunk_count; ++j) {
+            CloudChunk *c = job->cut[i].chunks[j];
             if (!c) continue;
             if (!c->has_key) {
                 kernel_cloudfs_blob_key(fs->salt, fs->salt_len, c->data, c->len, c->key);
@@ -529,47 +614,79 @@ int kernel_cloudfs_commit(KernelCloudFs *fs, const char *memory_blob,
             if (c->dirty) {
                 if (fs->has_cache && fs->cache.put)
                     fs->cache.put(fs->cache.ctx, c->key, c->data, c->len, 1 /* pinned_dirty */);
-                err = fs->transport.blob_put(fs->transport.ctx, c->key, c->data, c->len);
-                if (err < 0) break;
+                job->uploads[job->nuploads++].chunk = c;
+                job->total_bytes += c->len;
             }
-            mlen += (size_t)snprintf(manifest + mlen, mcap - mlen, "  %s %zu\n", c->key, c->len);
+            job->manifest_len += (size_t)snprintf(job->manifest + job->manifest_len, mcap - job->manifest_len,
+                                                  "  %s %zu\n", c->key, c->len);
         }
     }
+    kernel_cloudfs_blob_key(fs->salt, fs->salt_len, job->manifest, job->manifest_len, job->manifest_key);
 
-    char manifest_key[CLOUDFS_KEY_LEN + 1];
-    if (!err) {
-        kernel_cloudfs_blob_key(fs->salt, fs->salt_len, manifest, mlen, manifest_key);
-        err = fs->transport.blob_put(fs->transport.ctx, manifest_key, manifest, mlen);
-    }
-    free(manifest);
-    if (err < 0) {
-        // Atomic rollback: remote head_rev was never flipped; local chunks remain dirty & pinned.
-        free_cut(cut, nlive);
-        return err;
+    // Optional rsync-style batch dedup probe (POST /api/blobs/have): skip blobs R2 already holds!
+    if (job->nuploads > 0 && fs->transport.blobs_have) {
+        const char **keys = malloc(job->nuploads * sizeof(*keys));
+        uint8_t *have = calloc(job->nuploads, 1);
+        if (keys && have) {
+            for (size_t i = 0; i < job->nuploads; ++i) keys[i] = job->uploads[i].chunk->key;
+            if (fs->transport.blobs_have(fs->transport.ctx, keys, job->nuploads, have) == 0) {
+                for (size_t i = 0; i < job->nuploads; ++i) {
+                    if (have[i]) {
+                        job->uploads[i].uploaded = 1;
+                        job->uploaded_chunks++;
+                        job->uploaded_bytes += job->uploads[i].chunk->len;
+                    }
+                }
+            }
+        }
+        free(keys);
+        free(have);
     }
 
-    // Phase 3: Single atomic pointer flip in D1 (with 409 Conflict auto-fork protection).
+    *out_job = job;
+    return 0;
+}
+
+int kernel_cloudfs_push_step(KernelCloudFs *fs, CloudCommitJob *job, size_t max_chunks,
+                             char *conflict_ws_out, size_t conflict_ws_cap) {
+    if (!fs || !job || !fs->has_transport) return -LINUX_EINVAL;
+
+    size_t sent = 0;
+    for (size_t i = 0; i < job->nuploads; ++i) {
+        if (job->uploads[i].uploaded) continue;
+        if (max_chunks > 0 && sent >= max_chunks) return 2; // more chunks remain
+        CloudChunk *c = job->uploads[i].chunk;
+        int err = fs->transport.blob_put(fs->transport.ctx, c->key, c->data, c->len);
+        if (err < 0) return err; // resumable: previously uploaded chunks stay marked uploaded=1!
+        job->uploads[i].uploaded = 1;
+        job->uploaded_chunks++;
+        job->uploaded_bytes += c->len;
+        sent++;
+    }
+
+    if (!job->manifest_uploaded) {
+        int err = fs->transport.blob_put(fs->transport.ctx, job->manifest_key, job->manifest, job->manifest_len);
+        if (err < 0) return err;
+        job->manifest_uploaded = 1;
+    }
+
+    // Stage 3: Single atomic pointer flip in D1 (with 409 Conflict auto-fork protection).
     uint64_t new_rev = 0;
     int result_code = 0;
-    err = fs->transport.manifest_commit(fs->transport.ctx, ws_id, base_rev, lease,
-                                        manifest_key, memory_blob, &new_rev);
+    const char *mem = job->memory_blob[0] ? job->memory_blob : NULL;
+    int err = fs->transport.manifest_commit(fs->transport.ctx, job->ws_id, job->base_rev, job->lease,
+                                            job->manifest_key, mem, &new_rev);
     if (err == -LINUX_EEXIST && fs->transport.workspace_fork) {
         char fork_ws[CLOUDFS_ID_MAX];
         char fork_lease[CLOUDFS_ID_MAX];
         memset(fork_ws, 0, sizeof(fork_ws));
         memset(fork_lease, 0, sizeof(fork_lease));
-        int ferr = fs->transport.workspace_fork(fs->transport.ctx, ws_id, base_rev,
+        int ferr = fs->transport.workspace_fork(fs->transport.ctx, job->ws_id, job->base_rev,
                                                 fork_ws, sizeof(fork_ws), fork_lease, sizeof(fork_lease));
-        if (ferr < 0) {
-            free_cut(cut, nlive);
-            return ferr;
-        }
-        err = fs->transport.manifest_commit(fs->transport.ctx, fork_ws, base_rev, fork_lease,
-                                            manifest_key, memory_blob, &new_rev);
-        if (err < 0) {
-            free_cut(cut, nlive);
-            return err;
-        }
+        if (ferr < 0) return ferr;
+        err = fs->transport.manifest_commit(fs->transport.ctx, fork_ws, job->base_rev, fork_lease,
+                                            job->manifest_key, mem, &new_rev);
+        if (err < 0) return err;
         kernel_mutex_lock(&fs->lock);
         snprintf(fs->ws_id, sizeof(fs->ws_id), "%s", fork_ws);
         snprintf(fs->lease, sizeof(fs->lease), "%s", fork_lease);
@@ -577,24 +694,32 @@ int kernel_cloudfs_commit(KernelCloudFs *fs, const char *memory_blob,
         if (conflict_ws_out && conflict_ws_cap) snprintf(conflict_ws_out, conflict_ws_cap, "%s", fork_ws);
         result_code = 1;
     } else if (err < 0) {
-        free_cut(cut, nlive);
         return err;
     }
 
-    // Commit succeeded: update head_rev and clear dirty / unpin committed chunks.
+    // Commit succeeded: update head_rev, clear dirty flags, unpin local cache, recompute dirty_bytes.
     kernel_mutex_lock(&fs->lock);
     fs->head_rev = new_rev;
-    if (memory_blob) snprintf(fs->memory_blob, sizeof(fs->memory_blob), "%s", memory_blob);
-    for (size_t i = 0; i < nlive; ++i) {
-        for (size_t j = 0; j < cut[i].chunk_count; ++j) {
-            CloudChunk *c = cut[i].chunks[j];
-            if (c && c->dirty) {
-                c->dirty = 0;
-                if (fs->has_cache && fs->cache.unpin) fs->cache.unpin(fs->cache.ctx, c->key);
-            }
+    if (mem) snprintf(fs->memory_blob, sizeof(fs->memory_blob), "%s", mem);
+    for (size_t i = 0; i < job->nuploads; ++i) {
+        CloudChunk *c = job->uploads[i].chunk;
+        if (c && c->dirty) {
+            c->dirty = 0;
+            if (fs->dirty_bytes >= c->len) fs->dirty_bytes -= c->len;
+            else fs->dirty_bytes = 0;
+            if (fs->has_cache && fs->cache.unpin) fs->cache.unpin(fs->cache.ctx, c->key);
         }
     }
     kernel_mutex_unlock(&fs->lock);
-    free_cut(cut, nlive);
     return result_code;
+}
+
+int kernel_cloudfs_commit(KernelCloudFs *fs, const char *memory_blob,
+                          char *conflict_ws_out, size_t conflict_ws_cap) {
+    CloudCommitJob *job = NULL;
+    int err = kernel_cloudfs_cut_commit(fs, memory_blob, &job);
+    if (err < 0) return err;
+    err = kernel_cloudfs_push_step(fs, job, 0 /* all chunks */, conflict_ws_out, conflict_ws_cap);
+    kernel_cloudfs_job_free(job);
+    return err;
 }

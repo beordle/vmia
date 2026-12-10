@@ -143,14 +143,13 @@ typedef struct {
 
 ## 6. 分阶段实施路线与当前状态
 
-- **状态**：设计已完成，**尚未编写实现代码**。
-- **Phase 1（Core + 本地闭环验证）**：
-  - 实现 `core/fs/cloudfs.{h,c}` + ASan 单元测试（覆盖 COW 切点并发、脏块防淘汰 LRU、模拟断网提交回滚、`409 Conflict` 自动 Fork）；
-  - 在 `runtime/embed/web/serve.mjs` 增加本地模拟 `/api/ws/*` + `/api/blobs/*` 网关与浏览器端 `OPFS → IndexedDB → Memory` 适配器；
-  - 编写端到端断言页：写文件 → 5s 事务提交 → 模拟强杀/刷新恢复 → O(1) Fork → Rollback 回滚。
-- **Phase 2（`wisp.me` 生产上线）**：
+- **Phase 1（已完成并验证）**：
+  - `core/fs/cloudfs.{h,c}` + ASan 单元测试 `tests/core/test_cloudfs.c`：已落地租户加盐 SHA-256 不可变块、O(1) COW 切点、两阶段原子提交、`409 Conflict` 自动分支、**`blobs_have` 批量去重**、**rsync 式可断点续传 `cut_commit` + `push_step`**，以及 **`CLOUDFS_SYNC_EXPLICIT`（端侧弱网）与 `CLOUDFS_SYNC_WRITEBACK`（云端内网双水位反压）** 双模式。
+  - `/dev/vmia`（`core/fs/vmia_ctl.{h,c}`）与 1.8 KiB 零 libc 双架构静态命令 `/usr/bin/vmia`（`guest/ctl/vmia.c`）+ ASan 单测 `tests/core/test_vmia_dev.c` + `vmia.wasm` 端到端实跑通过。
+  - `runtime/embed/web/serve.mjs` 本地模拟 `/api/blobs/have`、`/api/blobs/:key`、`/api/ws/:id/(manifest|fork|rollback)` 网关 + 浏览器端三级缓存 `workspace_store.mjs`（**OPFS → IndexedDB → Memory** + `pushCommit` 并发去重上传）端到端通过。
+- **Phase 2（待落地，`wisp.me` 生产上线）**：
   - 将 `/wisp`（白名单+流量审计）、`/api/ws/*`（D1 事务）、`/api/blobs/*`（R2 CAS）合入 `wisp.me` Cloudflare Worker；
   - 接入 Turnstile + Better Auth (`anonymous()` 转正)。
-- **Phase 3（原生端与增量内存 Fork）**：
+- **Phase 3（待落地，原生端与增量内存 Fork）**：
   - 接入 macOS / Linux / Windows 原生 `core/fetch/` + `$VMIA_HOME/cache/blobs/` 适配器（`--workspace` CLI 参数）；
   - 为 `vmia.snapshot()` 补齐相对父快照的 64 KiB 脏页增量上传，与 Workspace 版本强绑定。

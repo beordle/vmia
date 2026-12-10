@@ -129,6 +129,22 @@ const server = createServer((request, response) => {
     return fail(400, 'bad path');
   }
 
+  // Batch dedup probe: POST /api/blobs/have { keys: [...] } -> { have: [true, false, ...] }.
+  if (path === '/api/blobs/have') {
+    if (request.method !== 'POST') return fail(405, 'POST');
+    const chunks = [];
+    request.on('data', c => chunks.push(c));
+    request.on('end', () => {
+      let body = {};
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {}
+      const keys = Array.isArray(body.keys) ? body.keys : [];
+      const have = keys.map(k => typeof k === 'string' && casBlobs.has(k));
+      response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+      response.end(JSON.stringify({have}));
+    });
+    return;
+  }
+
   // Local R2 CAS blob store simulator: PUT/GET /api/blobs/:key (immutable content-addressed).
   const blobMatch = /^\/api\/blobs\/([0-9a-f]{64})$/.exec(path);
   if (blobMatch) {

@@ -34,6 +34,13 @@ typedef struct {
     void (*unpin)(void *ctx, const char *key);
 } HostLocalCache;
 
+typedef enum {
+    CLOUDFS_SYNC_EXPLICIT = 0,  // Edge weak network: instant COW cut + rsync-style resumable push
+    CLOUDFS_SYNC_WRITEBACK = 1, // Cloud intranet: dual-watermark backpressure + background flush
+} CloudSyncMode;
+
+typedef struct CloudCommitJob CloudCommitJob;
+
 // Host primitive 2: remote CAS blob & atomic workspace manifest transport (R2 + D1 Worker).
 typedef struct {
     void *ctx;
@@ -49,6 +56,8 @@ typedef struct {
     int (*workspace_fork)(void *ctx, const char *src_ws_id, uint64_t src_rev,
                           char *out_new_ws, size_t new_ws_cap,
                           char *out_lease, size_t lease_cap);
+    // Optional batch dedup probe (POST /api/blobs/have): sets out_have[i] = 1 if remote has keys[i].
+    int (*blobs_have)(void *ctx, const char *const *keys, size_t count, uint8_t *out_have);
     int (*blob_get)(void *ctx, const char *key, void *out, size_t cap, size_t *out_len);
     int (*blob_put)(void *ctx, const char *key, const void *data, size_t len);
 } HostWorkspaceTransport;
@@ -83,6 +92,10 @@ typedef struct KernelCloudFs {
     size_t salt_len;
     size_t chunk_size;
     uint64_t head_rev;
+    CloudSyncMode sync_mode;
+    uint64_t dirty_soft_bytes; // WRITEBACK: trigger async flush above this threshold
+    uint64_t dirty_hard_bytes; // WRITEBACK: backpressure (-LINUX_EAGAIN) above this threshold
+    uint64_t dirty_bytes;      // current uncommitted dirty byte count
 
     HostLocalCache cache;
     int has_cache;
@@ -112,12 +125,25 @@ int64_t kernel_cloudfs_read(KernelCloudFs *fs, const char *path, uint64_t offset
 int kernel_cloudfs_unlink(KernelCloudFs *fs, const char *path);
 int kernel_cloudfs_stat(KernelCloudFs *fs, const char *path, uint64_t *out_size, int *out_dirty);
 
-// Two-phase crash-consistent commit:
-// 1. O(1) COW cut of all dirty chunks under fs->lock.
-// 2. Upload all dirty blobs + manifest blob to remote transport (atomic failure: remote untouched).
-// 3. Atomic head_rev flip; on 409 Conflict (-LINUX_EEXIST), automatically forks a conflict branch
-//    workspace, commits there, and writes its id to `conflict_ws_out` (if non-NULL).
-// Returns 0 on normal commit, 1 if committed to an auto-forked conflict branch, or < 0 errno.
+// Configures sync mode and optional dual-watermark backpressure thresholds (WRITEBACK mode).
+void kernel_cloudfs_set_sync_mode(KernelCloudFs *fs, CloudSyncMode mode,
+                                  uint64_t dirty_soft_bytes, uint64_t dirty_hard_bytes);
+
+// Returns current dirty byte count; returns 1 if WRITEBACK soft watermark is exceeded, 0 otherwise.
+int kernel_cloudfs_dirty_status(KernelCloudFs *fs, uint64_t *out_dirty_bytes);
+
+// Rsync-style two-stage asynchronous commit:
+// Stage 1: O(1) COW cut + local hash/pin + optional batch blobs_have dedup. Returns immediately.
+int kernel_cloudfs_cut_commit(KernelCloudFs *fs, const char *memory_blob, CloudCommitJob **out_job);
+// Stage 2: Uploads up to `max_chunks` missing blobs (0 = all). Resumable after transient errors.
+// Returns: 2 = more chunks remain, 0 = committed cleanly, 1 = committed to auto-forked conflict ws, < 0 = error.
+int kernel_cloudfs_push_step(KernelCloudFs *fs, CloudCommitJob *job, size_t max_chunks,
+                             char *conflict_ws_out, size_t conflict_ws_cap);
+void kernel_cloudfs_job_progress(const CloudCommitJob *job, uint64_t *uploaded_bytes, uint64_t *total_bytes,
+                                 size_t *uploaded_chunks, size_t *total_chunks);
+void kernel_cloudfs_job_free(CloudCommitJob *job);
+
+// Convenience synchronous wrapper: cut_commit + push_step(all) + job_free.
 int kernel_cloudfs_commit(KernelCloudFs *fs, const char *memory_blob,
                           char *conflict_ws_out, size_t conflict_ws_cap);
 

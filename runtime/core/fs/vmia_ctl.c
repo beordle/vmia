@@ -55,8 +55,12 @@ static void dispatch_cmd(VmiaCtlHandle *h, char *cmd) {
         KernelCloudFs *ws = h->instance ? h->instance->workspace : NULL;
         char buf[384];
         if (ws) {
-            snprintf(buf, sizeof(buf), "OK ws=%s rev=%llu gpu=%s\n",
-                     ws->ws_id, (unsigned long long)ws->head_rev, gpu_on ? "online" : "offline");
+            uint64_t dirty = 0;
+            kernel_cloudfs_dirty_status(ws, &dirty);
+            snprintf(buf, sizeof(buf), "OK ws=%s rev=%llu dirty=%llu mode=%s gpu=%s\n",
+                     ws->ws_id, (unsigned long long)ws->head_rev, (unsigned long long)dirty,
+                     ws->sync_mode == CLOUDFS_SYNC_WRITEBACK ? "writeback" : "explicit",
+                     gpu_on ? "online" : "offline");
         } else {
             snprintf(buf, sizeof(buf), "OK ws=none rev=0 gpu=%s\n", gpu_on ? "online" : "offline");
         }
