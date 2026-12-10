@@ -56,7 +56,7 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 8,             // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 9,             // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
@@ -99,10 +99,15 @@ typedef struct IrWasmContext {
         uint32_t insn; // IrExit.insn, of the block that left
         uint64_t info; // IR_EXIT_TRAP: its info; IR_EXIT_FAULT: the address
     } exit;
+    // Contiguous RW arena direct-map window: when (uint64_t)(addr - arena_va) < arena_limit,
+    // host_addr = (uint32_t)addr + arena_delta with zero soft-TLB lookup. arena_limit == 0 disables.
+    uint64_t arena_va;
+    uint32_t arena_limit;
+    uint32_t arena_delta;
     IrWasmBand bands[8]; // direct-mapped 64 MiB high-address band caches ((base >> 26) & 7)
     IrWasmTlb tlb[256];  // direct-mapped 4 KiB page TLB (((guest >> 12) ^ (guest >> 20)) & 255)
 } IrWasmContext;
-_Static_assert(sizeof(IrWasmContext) == 4272, "the context's layout is the blocks'");
+_Static_assert(sizeof(IrWasmContext) == 4288, "the context's layout is the blocks'");
 
 static inline uint32_t ir_wasm_tlb_slot(uint64_t addr) { return (uint32_t)(((addr >> 12) ^ (addr >> 20)) & 255u); }
 

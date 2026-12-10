@@ -2048,6 +2048,64 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
                 }
             }
         }
+        // Discover the largest strictly contiguous RW arena (store[c] == load[c] != 0 and
+        // host[c+1] == host[c] + 65536) for zero-TLB direct heap/data mapping.
+        uint64_t best_va = 0;
+        uint32_t best_chunks = 0, best_host = 0;
+        if (window->store && window->load && window->shift) {
+            size_t nchunks = (size_t)(window->size >> window->shift);
+            if (nchunks > 65536) nchunks = 65536;
+            size_t c = 0;
+            while (c < nchunks) {
+                uintptr_t h0 = window->store[c];
+                if (!h0 || window->load[c] != h0) {
+                    ++c;
+                    continue;
+                }
+                size_t len = 1;
+                while (c + len < nchunks && len < 16384) {
+                    uintptr_t expect = h0 + (len << IR_WASM_CHUNK_SHIFT);
+                    if (window->store[c + len] != expect || window->load[c + len] != expect) break;
+                    ++len;
+                }
+                if (len > best_chunks) {
+                    best_chunks = (uint32_t)len;
+                    best_va = (uint64_t)c << IR_WASM_CHUNK_SHIFT;
+                    best_host = (uint32_t)h0;
+                }
+                c += len;
+            }
+        }
+        for (size_t s = 0; s < 8; ++s) {
+            if (!t->aot_ctx.bands[s].base || !t->aot_ctx.bands[s].store || !t->aot_ctx.bands[s].load) continue;
+            const uintptr_t *st = (const uintptr_t *)(uintptr_t)t->aot_ctx.bands[s].store;
+            const uintptr_t *ld = (const uintptr_t *)(uintptr_t)t->aot_ctx.bands[s].load;
+            size_t c = 0;
+            while (c < 1024) {
+                uintptr_t h0 = st[c];
+                if (!h0 || ld[c] != h0) {
+                    ++c;
+                    continue;
+                }
+                size_t len = 1;
+                while (c + len < 1024) {
+                    uintptr_t expect = h0 + (len << IR_WASM_CHUNK_SHIFT);
+                    if (st[c + len] != expect || ld[c + len] != expect) break;
+                    ++len;
+                }
+                if (len > best_chunks) {
+                    best_chunks = (uint32_t)len;
+                    best_va = t->aot_ctx.bands[s].base + ((uint64_t)c << IR_WASM_CHUNK_SHIFT);
+                    best_host = (uint32_t)h0;
+                }
+                c += len;
+            }
+        }
+        if (best_chunks > 0) {
+            t->aot_ctx.arena_va = best_va;
+            t->aot_ctx.arena_limit = (best_chunks << IR_WASM_CHUNK_SHIFT) - 16u;
+            t->aot_ctx.arena_delta = best_host - (uint32_t)best_va;
+        }
         t->aot_ctx_gen = gen;
         t->aot_jumps_gen = self->jumps_alloc_gen;
         t->aot_ctx_valid = 1;
