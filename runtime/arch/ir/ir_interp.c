@@ -72,13 +72,33 @@ static void *direct(IrInterp *in, const IrMemory *mem, uint64_t addr, unsigned s
     return NULL;
 }
 
+static void paged_tlb_invalidate_range(IrInterp *in, const GuestWindow *w, uint64_t addr, unsigned size) {
+    if (!size) return;
+    uint64_t chunk_bytes = UINT64_C(1) << w->shift;
+    uint64_t start = addr & ~(chunk_bytes - 1);
+    uint64_t last = (addr + size - 1) & ~(chunk_bytes - 1);
+    for (uint64_t c = start;; c += chunk_bytes) {
+        for (uint64_t off = 0; off < chunk_bytes; off += 4096) {
+            uint64_t p = c + off;
+            IrInterpTlb *t = &in->tlb[(p >> 12) & (IR_INTERP_TLB - 1)];
+            uint64_t tag = p | 1u;
+            if (t->rtag == tag) t->rtag = 0;
+            if (t->wtag == tag) t->wtag = 0;
+        }
+        if (c == last) break;
+    }
+}
+
 static int mem_read(IrInterp *in, const IrMemory *mem, uint64_t addr, unsigned char *out, unsigned size) {
     void *p = direct(in, mem, addr, size, 0);
     if (p) {
         memcpy(out, p, size);
         return 0;
     }
-    return mem->read ? mem->read(mem->ctx, addr, out, size) : IR_FAULT_MAPERR;
+    if (!mem->read) return IR_FAULT_MAPERR;
+    int fault = mem->read(mem->ctx, addr, out, size);
+    if (!fault && mem->paged) paged_tlb_invalidate_range(in, mem->paged, addr, size);
+    return fault;
 }
 
 static int mem_write(IrInterp *in, const IrMemory *mem, uint64_t addr, const unsigned char *in_bytes, unsigned size) {
@@ -103,7 +123,10 @@ static int mem_write(IrInterp *in, const IrMemory *mem, uint64_t addr, const uns
         }
         return 0;
     }
-    return mem->write ? mem->write(mem->ctx, addr, in_bytes, size) : IR_FAULT_MAPERR;
+    if (!mem->write) return IR_FAULT_MAPERR;
+    int fault = mem->write(mem->ctx, addr, in_bytes, size);
+    if (!fault && mem->paged) paged_tlb_invalidate_range(in, mem->paged, addr, size);
+    return fault;
 }
 
 // An atomic read-modify-write at p, naturally aligned for `size`: the old value, or 0 with *done

@@ -919,8 +919,28 @@ WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64
     uint32_t host = ir_wasm_access(wasm, address, size);
     if (!host && (size & IR_WASM_ACCESS_STORE) && aot_running) {
         const GuestMemory *memory = &aot_running->space.memory;
-        if (guest_memory_prefix(memory, (GuestAddress){address}, bytes, GUEST_READ | GUEST_WRITE) == bytes)
+        if (guest_memory_prefix(memory, (GuestAddress){address}, bytes, GUEST_READ | GUEST_WRITE) == bytes) {
             host = ir_wasm_access(wasm, address, size);
+            if (host) {
+                // COW promotion replaced the 64 KiB chunk's host backing: drop any stale read TLB
+                // entries for all 16 pages in the promoted chunk(s) and notify other threads/interp.
+                uint64_t start = address & ~UINT64_C(0xffff);
+                uint64_t last = (address + (bytes ? bytes - 1 : 0)) & ~UINT64_C(0xffff);
+                for (uint64_t c = start;; c += 0x10000u) {
+                    for (uint64_t off = 0; off < 0x10000u; off += 4096u) {
+                        uint64_t p = c + off;
+                        IrWasmTlb *te = &wasm->tlb[ir_wasm_tlb_slot(p)];
+                        if (te->page == (p | 1u)) {
+                            te->page = 0;
+                            te->read = 0;
+                            te->write = 0;
+                        }
+                    }
+                    if (c == last) break;
+                }
+                atomic_fetch_add_explicit(&aot_running->generation, 1, memory_order_release);
+            }
+        }
     }
     if (host && (address & 0xfffu) <= 4096u - bytes) {
         IrWasmTlb *t = &wasm->tlb[ir_wasm_tlb_slot(address)];
@@ -2294,11 +2314,14 @@ static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
 }
 
 static int memory_write(void *ctx, uint64_t addr, const void *in, size_t size) {
-    const GuestMemory *memory = &((WasmProcess *)ctx)->space.memory;
+    WasmProcess *self = (WasmProcess *)ctx;
+    const GuestMemory *memory = &self->space.memory;
     int fault = nommu_x86_access_fault(memory, addr, size, GUEST_WRITE);
     if (!fault) {
         if (guest_memory_ready(memory, addr, size) < 0 && worker.lazy_pending) return IR_FAULT_BUS;
         guest_memory_write(memory, addr, in, size);
+        // Slow-path writes may have promoted a COW/zero chunk: notify AOT TLBs and sibling threads.
+        atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
     }
     return fault;
 }
