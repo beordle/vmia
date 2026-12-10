@@ -2066,6 +2066,27 @@ static void darwin_deliver_no_senders(KernelTask *task, const DarwinHost *darwin
     darwin_mach_enqueue(task, darwin, target, packet);
 }
 
+static void darwin_deliver_send_possible(KernelTask *task, const DarwinHost *darwin, DarwinPort *port) {
+    if (!port || !port->send_possible_notify) return;
+    DarwinAbiState *state = &task->process->darwin;
+    uint32_t notify = port->send_possible_notify;
+    port->send_possible_notify = 0;
+    port->send_possible_armed = 0;
+    DarwinPort *target = darwin_port(state, notify);
+    if (!target || target->kind != DARWIN_PORT_RECEIVE) return;
+    DarwinMachPacket *packet = calloc(1, sizeof(*packet) + 12);
+    if (!packet) return;
+    packet->header = (DarwinMachHeader){
+        .bits = MACH_MOVE_SEND_ONCE << 8,
+        .size = sizeof(DarwinMachHeader) + 12,
+        .local_port = target->name,
+        .id = 66, // MACH_NOTIFY_SEND_POSSIBLE
+    };
+    packet->body[4] = 1; // NDR_record
+    memcpy(packet->body + 8, &port->name, sizeof(port->name));
+    darwin_mach_enqueue(task, darwin, target, packet);
+}
+
 static void darwin_deliver_dead_name(KernelTask *task, const DarwinHost *darwin, DarwinPort *port) {
     if (!port || !port->dead_name_notify) return;
     DarwinAbiState *state = &task->process->darwin;
@@ -2119,7 +2140,9 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
     if (msgid != MACH_NOTIFY_PORT_DESTROYED && msgid != MACH_NOTIFY_SEND_POSSIBLE &&
         msgid != MACH_NOTIFY_NO_SENDERS && msgid != MACH_NOTIFY_DEAD_NAME)
         return DARWIN_KERN_NOT_SUPPORTED;
-    if (msgid != MACH_NOTIFY_NO_SENDERS && msgid != MACH_NOTIFY_DEAD_NAME && (uint32_t)args[3]) return KERN_INVALID_VALUE;
+    if (msgid != MACH_NOTIFY_NO_SENDERS && msgid != MACH_NOTIFY_DEAD_NAME &&
+        msgid != MACH_NOTIFY_SEND_POSSIBLE && (uint32_t)args[3])
+        return KERN_INVALID_VALUE;
     uint32_t notify = (uint32_t)args[4], name = (uint32_t)args[1], disposition = (uint32_t)args[5];
     if (disposition != MACH_MAKE_SEND_ONCE && disposition != MACH_MOVE_SEND_ONCE)
         return DARWIN_MACH_SEND_INVALID_DEST;
@@ -2139,7 +2162,8 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
             (disposition == MACH_MAKE_SEND_ONCE ? target->kind != DARWIN_PORT_RECEIVE : !target->send_once_refs)))
             return DARWIN_KERN_INVALID_RIGHT;
         const uint32_t previous = msgid == MACH_NOTIFY_DEAD_NAME ? port->dead_name_notify
-            : msgid == MACH_NOTIFY_NO_SENDERS ? port->no_senders_notify : 0;
+            : msgid == MACH_NOTIFY_NO_SENDERS ? port->no_senders_notify
+            : port->send_possible_notify;
         if (guest_copy_out(memory, args[6], &previous, sizeof(previous))) return DARWIN_KERN_INVALID_ADDRESS;
         if (msgid == MACH_NOTIFY_DEAD_NAME) {
             port->dead_name_notify = notify;
@@ -2155,6 +2179,12 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
                 !kernel_channel_ready(state->channels, port->channel) &&
                 kernel_channel_no_senders(state->channels, port->channel, &mscount))
                 darwin_deliver_no_senders(task, darwin, port, mscount);
+        } else if (msgid == MACH_NOTIFY_SEND_POSSIBLE) {
+            port->send_possible_notify = notify;
+            port->send_possible_armed = 0;
+            if (notify && (uint32_t)args[3] &&
+                (!port->channel || !state->channels || kernel_channel_can_send(state->channels, port->channel)))
+                darwin_deliver_send_possible(task, darwin, port);
         }
         if (target && disposition == MACH_MOVE_SEND_ONCE) {
             --target->send_once_refs;
@@ -2557,6 +2587,10 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                 kernel_channel_is_dead(state->channels, port->channel)) {
                 darwin_deliver_dead_name(task, darwin, port);
                 continue;
+            }
+            if (port->send_possible_notify && port->send_possible_armed &&
+                (!port->channel || kernel_channel_can_send(state->channels, port->channel))) {
+                darwin_deliver_send_possible(task, darwin, port);
             }
             uint32_t mscount = 0;
             if (port->no_senders_notify && port->kind == DARWIN_PORT_RECEIVE && !port->send_refs &&
@@ -3115,11 +3149,14 @@ static int darwin_mach_send_wait(KernelTask *task, const DarwinHost *darwin,
     if (!instance || !instance->events || !instance->wake || !darwin->unlock_before_wait || !darwin->lock_after_wait)
         goto out;
 
-    // libxpc uses MACH_SEND_TIMEOUT with timeout=0 and relies on MACH_NOTIFY_SEND_POSSIBLE
-    // to retry when MACH_SEND_TIMED_OUT is returned. Wait briefly on channel_space so a
-    // transient global pool dip does not deadlock libxpc waiting for SEND_POSSIBLE.
-    const uint32_t effective_timeout = (options & MACH_SEND_TIMEOUT) && !timeout ? 500u : timeout;
-    const int64_t deadline = options & MACH_SEND_TIMEOUT ? kernel_clock_monotonic_ns() + (int64_t)effective_timeout * 1000000 : -1;
+    // XNU semantics: MACH_SEND_TIMEOUT with timeout=0 returns MACH_SEND_TIMED_OUT
+    // immediately on full queues (e.g. non-blocking os_log) instead of stalling callers;
+    // when MACH_SEND_NOTIFY (0x80) is set, arm MACH_NOTIFY_SEND_POSSIBLE on the port.
+    if ((options & MACH_SEND_TIMEOUT) && !timeout) {
+        if ((options & 0x80u) && port->send_possible_notify) port->send_possible_armed = 1;
+        goto out;
+    }
+    const int64_t deadline = options & MACH_SEND_TIMEOUT ? kernel_clock_monotonic_ns() + (int64_t)timeout * 1000000 : -1;
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
     KernelWaiter waiter = {.blocker = &blocker, .interest_mask = GUEST_EVENT_OUT};
@@ -3756,7 +3793,7 @@ static int darwin_port_set_attributes(KernelTask *task, const DarwinHost *darwin
     enum {
         MACH_PORT_LIMITS_INFO = 1, MACH_PORT_DNREQUESTS_SIZE = 3,
         MACH_PORT_TEMPOWNER = 4, MACH_PORT_IMPORTANCE_RECEIVER = 5,
-        MACH_PORT_DENAP_RECEIVER = 6,
+        MACH_PORT_DENAP_RECEIVER = 6, MACH_PORT_SERVICE_THROTTLED = 9,
         KERN_INVALID_VALUE = 18, MAX_INFO_WORDS = 17,
     };
     struct PortLimitsRequest {
@@ -3788,7 +3825,8 @@ static int darwin_port_set_attributes(KernelTask *task, const DarwinHost *darwin
     } else if (request.flavor == MACH_PORT_DNREQUESTS_SIZE ||
                request.flavor == MACH_PORT_TEMPOWNER ||
                request.flavor == MACH_PORT_IMPORTANCE_RECEIVER ||
-               request.flavor == MACH_PORT_DENAP_RECEIVER) {
+               request.flavor == MACH_PORT_DENAP_RECEIVER ||
+               request.flavor == MACH_PORT_SERVICE_THROTTLED) {
         reply.result = DARWIN_KERN_SUCCESS;
     } else {
         reply.result = DARWIN_KERN_NOT_SUPPORTED;

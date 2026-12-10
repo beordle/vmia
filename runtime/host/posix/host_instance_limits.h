@@ -13,7 +13,7 @@
 #define HOST_INET_CHUNKS 65536u
 // Cross-process objects and decoupled subsystem pools (demand-paged shared memory).
 #define HOST_CHANNELS 16384
-#define HOST_CHANNEL_SLOTS 2048
+#define HOST_CHANNEL_SLOTS 4096
 #define HOST_WAKE_DOORBELLS 4096
 #define HOST_OBJECTS 8192
 #define HOST_OBJECT_HOLDS 32768

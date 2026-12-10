@@ -207,6 +207,8 @@ typedef struct {
     uint32_t dead_name_notify; // MACH_NOTIFY_DEAD_NAME target port name in this task
     uint32_t no_senders_notify; // MACH_NOTIFY_NO_SENDERS target port name in this task
     uint32_t no_senders_sync;
+    uint32_t send_possible_notify; // MACH_NOTIFY_SEND_POSSIBLE target port name in this task
+    uint8_t send_possible_armed;
     uint8_t counted_sender; // 1 if this remote port incremented channel->send_count
 } DarwinPort;
 
