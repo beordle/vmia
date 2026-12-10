@@ -126,7 +126,22 @@ enum {
 
 enum { L_CONTEXT = 0, L_FUEL = 1 };
 enum { TEMP32 = 4, TEMP64 = 8, TEMP128 = 2, STATE_CACHE = 32, HOT_REGS = 12, DEF_SLOTS = 16, TRACE_MAX = 8,
-       CFG_MAX = 8, CFG_MAX_OPS = 256 };
+       CFG_MAX = 8, CFG_MAX_OPS = 256, ADDR_CACHE = 4 };
+
+typedef struct {
+    uint32_t root;
+    int64_t off;
+    uint8_t width; // 4 or 8
+    uint8_t valid;
+} SymAddr;
+
+typedef struct {
+    uint32_t root;
+    int64_t off0;
+    uint32_t slot;
+    uint8_t width;
+    uint8_t writable;
+} AddrSlot;
 
 typedef struct {
     uint32_t off;
@@ -164,6 +179,13 @@ typedef struct {
     uint32_t state_n;
     DefSlot def[DEF_SLOTS];
     uint32_t ndef;
+    // Intra-block Software-TLB CSE (reuses 64 KiB chunk base across same-base accesses).
+    uint32_t addr_slots;
+    uint32_t addr_base[ADDR_CACHE], addr_off[ADDR_CACHE];
+    AddrSlot addr_cache[ADDR_CACHE];
+    uint32_t addr_n;
+    SymAddr *sym;
+    uint16_t *root_uses;
     const char *why;
 } Fn;
 
@@ -767,12 +789,145 @@ static void fault(Fn *f, const IrOp *o, IrFault kind, int write, uint32_t addres
     exit_end(f, IR_EXIT_FAULT, kind, 0, fault_flags(o, write), o->insn);
 }
 
+// Pre-analyzes a single block to trace symbolic (base, const_offset) chains through IR_GET/IR_PUT,
+// IR_ADD/IR_SUB with constants, and IR_ZEXT(i32->i64), and counts how many memory ops share each root.
+static void prepare_block_syms(Fn *f) {
+    f->addr_n = 0;
+    if (!f->addr_slots || !f->sym || !f->root_uses) return;
+    const IrBlock *b = f->block;
+    uint32_t n = b->nops;
+    memset(f->sym, 0, n * sizeof(f->sym[0]));
+    memset(f->root_uses, 0, n * sizeof(f->root_uses[0]));
+    typedef struct {
+        uint32_t off;
+        uint32_t bytes;
+        SymAddr sym;
+    } RegSym;
+    RegSym reg_sym[16];
+    uint32_t reg_n = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const IrOp *o = &b->ops[i];
+        switch ((IrOpcode)o->op) {
+        case IR_GET: {
+            IrType ty = (IrType)o->ty;
+            if (ty == IR_I64 || (b->compat && ty == IR_I32)) {
+                uint32_t off = (uint32_t)o->imm, bytes = state_bytes(ty);
+                int found = 0;
+                for (uint32_t k = 0; k < reg_n; ++k) {
+                    if (reg_sym[k].off == off && reg_sym[k].bytes == bytes) {
+                        f->sym[i] = reg_sym[k].sym;
+                        found = 1;
+                        break;
+                    }
+                }
+                if (!found) {
+                    SymAddr s = {.root = i, .off = 0, .width = (uint8_t)bytes, .valid = 1};
+                    f->sym[i] = s;
+                    if (reg_n == 16) {
+                        memmove(&reg_sym[0], &reg_sym[1], 15 * sizeof(reg_sym[0]));
+                        reg_n = 15;
+                    }
+                    reg_sym[reg_n++] = (RegSym){off, bytes, s};
+                }
+            }
+            break;
+        }
+        case IR_PUT: {
+            uint32_t off = (uint32_t)o->imm, bytes = state_bytes((IrType)o->sty);
+            uint32_t kept = 0;
+            for (uint32_t k = 0; k < reg_n; ++k)
+                if (reg_sym[k].off + reg_sym[k].bytes <= off || off + bytes <= reg_sym[k].off)
+                    reg_sym[kept++] = reg_sym[k];
+            reg_n = kept;
+            if ((bytes == 8 || (b->compat && bytes == 4)) && o->a < i) {
+                SymAddr s = f->sym[o->a].valid ? f->sym[o->a]
+                                               : (SymAddr){.root = o->a, .off = 0, .width = (uint8_t)bytes, .valid = 1};
+                if (s.width == bytes) {
+                    if (reg_n == 16) {
+                        memmove(&reg_sym[0], &reg_sym[1], 15 * sizeof(reg_sym[0]));
+                        reg_n = 15;
+                    }
+                    reg_sym[reg_n++] = (RegSym){off, bytes, s};
+                }
+            }
+            break;
+        }
+        case IR_ADD: case IR_SUB: {
+            IrType ty = (IrType)o->ty;
+            if ((ty == IR_I64 || ty == IR_I32) && o->a < i && o->b < i) {
+                uint8_t w = (ty == IR_I64) ? 8 : 4;
+                IrValue bv = IR_NONE;
+                int64_t c = 0;
+                int has_c = 0;
+                if (b->ops[o->b].op == IR_CONST) {
+                    bv = o->a;
+                    c = (w == 4) ? (int64_t)(int32_t)b->ops[o->b].imm : (int64_t)b->ops[o->b].imm;
+                    if (o->op == IR_SUB) {
+                        if (c != INT64_MIN) c = -c, has_c = 1;
+                    } else {
+                        has_c = 1;
+                    }
+                } else if (o->op == IR_ADD && b->ops[o->a].op == IR_CONST) {
+                    bv = o->b;
+                    c = (w == 4) ? (int64_t)(int32_t)b->ops[o->a].imm : (int64_t)b->ops[o->a].imm;
+                    has_c = 1;
+                }
+                if (has_c && c >= -65536 && c <= 65536) {
+                    SymAddr base = f->sym[bv].valid ? f->sym[bv]
+                                                    : (SymAddr){.root = bv, .off = 0, .width = w, .valid = 1};
+                    if (base.width == w && base.off >= -65536 && base.off <= 65536)
+                        f->sym[i] = (SymAddr){.root = base.root, .off = base.off + c, .width = w, .valid = 1};
+                }
+            }
+            break;
+        }
+        case IR_ZEXT:
+            if (o->sty == IR_I32 && o->ty == IR_I64 && o->a < i) {
+                SymAddr s = f->sym[o->a].valid ? f->sym[o->a] : (SymAddr){.root = o->a, .off = 0, .width = 4, .valid = 1};
+                if (s.width == 4) f->sym[i] = s;
+            }
+            break;
+        case IR_LOAD_STATE: {
+            uint32_t off = ir_state_span_offset(o->imm), bytes = ir_state_span_bytes(o->imm);
+            uint32_t kept = 0;
+            for (uint32_t k = 0; k < reg_n; ++k)
+                if (reg_sym[k].off + reg_sym[k].bytes <= off || off + bytes <= reg_sym[k].off)
+                    reg_sym[kept++] = reg_sym[k];
+            reg_n = kept;
+            if (o->a < i) {
+                if (!f->sym[o->a].valid && (b->ops[o->a].ty == IR_I64 || b->ops[o->a].ty == IR_I32))
+                    f->sym[o->a] = (SymAddr){.root = o->a, .off = 0, .width = (b->ops[o->a].ty == IR_I64 ? 8 : 4), .valid = 1};
+                if (f->sym[o->a].valid && f->root_uses[f->sym[o->a].root] < UINT16_MAX)
+                    ++f->root_uses[f->sym[o->a].root];
+            }
+            break;
+        }
+        case IR_CALL: {
+            const IrHelper *helper = (const IrHelper *)(uintptr_t)o->imm;
+            if (helper && (helper->effects & IR_HELPER_WRITES_STATE)) reg_n = 0;
+            break;
+        }
+        case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG: case IR_STORE_STATE:
+            if (o->op == IR_STORE_STATE && o->b != IR_NONE) break;
+            if (o->a < i) {
+                if (!f->sym[o->a].valid && (b->ops[o->a].ty == IR_I64 || b->ops[o->a].ty == IR_I32))
+                    f->sym[o->a] = (SymAddr){.root = o->a, .off = 0, .width = (b->ops[o->a].ty == IR_I64 ? 8 : 4), .valid = 1};
+                if (f->sym[o->a].valid && f->root_uses[f->sym[o->a].root] < UINT16_MAX)
+                    ++f->root_uses[f->sym[o->a].root];
+            }
+            break;
+        default: break;
+        }
+    }
+}
+
 // The host address of `size` bytes at the guest address in i64 local `address`, on the stack, for a
 // read (or, `store`, a write too), after the checks that fault: misalignment (IR_MEM_ALIGNED), then
+// intra-block Software-TLB CSE reuse if the same base was already resolved in this block, else
 // the paged window's (wasm.h, "Memory"): the chunk's entry in the load table (the store table), an
 // access within the chunk, and else the import "access", whose 0 faults.
-static void host_address(Fn *f, const IrOp *o, uint32_t address, uint32_t size, int aligned, int write_misaligned,
-                         int write_outside, int store) {
+static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_val, uint32_t size, int aligned,
+                         int write_misaligned, int write_outside, int store, int can_cache) {
     if (aligned && size > 1) {
         get(f, address);
         i64c(f, size - 1);
@@ -783,6 +938,57 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, uint32_t size, 
         fault(f, o, IR_FAULT_GENERAL, write_misaligned, address);
         op(f, OP_END);
     }
+
+    int record_slot = -1;
+    AddrSlot *upgrade = NULL;
+    if (can_cache && f->addr_slots && f->sym && addr_val < f->block->nops && f->sym[addr_val].valid) {
+        SymAddr s = f->sym[addr_val];
+        for (uint32_t k = 0; k < f->addr_n; ++k) {
+            AddrSlot *e = &f->addr_cache[k];
+            if (e->root != s.root || e->width != s.width) continue;
+            if (!store || e->writable) {
+                int64_t delta = s.off - e->off0;
+                if (delta >= -32768 && delta <= 32767) {
+                    get(f, f->addr_off[e->slot]);
+                    if (delta != 0) i32c(f, delta), op(f, OP_I32_ADD);
+                    tee(f, f->off);
+                    i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - (int64_t)size);
+                    op(f, OP_I32_LE_U);
+                    if_(f, T_I32);
+                    get(f, f->addr_base[e->slot]), get(f, f->off), op(f, OP_I32_ADD);
+                    op(f, OP_ELSE);
+                    get(f, L_CONTEXT);
+                    get(f, address);
+                    i32c(f, (int32_t)(size | (store ? IR_WASM_ACCESS_STORE : 0)));
+                    op(f, OP_CALL);
+                    uleb(f->b, fn_mem_slow(f));
+                    tee(f, f->slot);
+                    op(f, OP_I32_EQZ);
+                    if_(f, T_EMPTY);
+                    fault(f, o, IR_FAULT_MAPERR, write_outside, address);
+                    op(f, OP_END);
+                    get(f, f->slot);
+                    op(f, OP_END);
+                    return;
+                }
+            } else {
+                upgrade = e;
+            }
+        }
+        if (f->root_uses[s.root] >= 2) {
+            if (upgrade) {
+                record_slot = (int)upgrade->slot;
+                upgrade->off0 = s.off;
+                upgrade->writable = 1;
+            } else if (f->addr_n < f->addr_slots) {
+                uint32_t sl = f->addr_n;
+                record_slot = (int)sl;
+                f->addr_cache[f->addr_n++] = (AddrSlot){
+                    .root = s.root, .off0 = s.off, .slot = sl, .width = s.width, .writable = store ? 1 : 0};
+            }
+        }
+    }
+
     // off = address & mask
     get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(f, OP_I32_AND);
     set(f, f->off);
@@ -837,6 +1043,7 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, uint32_t size, 
     if (size > 1) // a byte cannot run past its chunk
         get(f, f->off), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - (int64_t)size), op(f, OP_I32_GT_U), op(f, OP_I32_OR);
     if_(f, T_I32);
+    if (record_slot >= 0) i32c(f, 0x100000), set(f, f->addr_off[record_slot]);
     get(f, L_CONTEXT);
     get(f, address);
     i32c(f, (int32_t)(size | (store ? IR_WASM_ACCESS_STORE : 0)));
@@ -849,6 +1056,10 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, uint32_t size, 
     op(f, OP_END);
     get(f, f->slot);
     op(f, OP_ELSE);
+    if (record_slot >= 0) {
+        get(f, f->slot), set(f, f->addr_base[record_slot]);
+        get(f, f->off), set(f, f->addr_off[record_slot]);
+    }
     get(f, f->slot), get(f, f->off), op(f, OP_I32_ADD);
     op(f, OP_END);
 }
@@ -1421,14 +1632,14 @@ static int operation(Fn *f, uint32_t i) {
     case IR_LOAD: {
         uint32_t address = f->t64[0];
         value_as(f, o->a, IR_I64), set(f, address);
-        host_address(f, o, address, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 0, 0, 0);
+        host_address(f, o, address, o->a, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 0, 0, 0, 1);
         load(f, ty);
         break;
     }
     case IR_STORE: {
         uint32_t address = f->t64[0];
         value_as(f, o->a, IR_I64), set(f, address);
-        host_address(f, o, address, ir_type_bytes(sty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 1, 1);
+        host_address(f, o, address, o->a, ir_type_bytes(sty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 1, 1, 1);
         value_as(f, o->b, sty);
         store(f, sty);
         return 0;
@@ -1438,7 +1649,7 @@ static int operation(Fn *f, uint32_t i) {
         // write's, as the interpreter has them.
         uint32_t address = f->t64[0], host = f->t32[0];
         value_as(f, o->a, IR_I64), set(f, address);
-        host_address(f, o, address, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 0, 1);
+        host_address(f, o, address, o->a, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 0, 1, 1);
         tee(f, host);
         load(f, ty);
         set(f, f->local[i]);
@@ -1472,11 +1683,11 @@ static int operation(Fn *f, uint32_t i) {
         }
         value_as(f, o->a, IR_I64), set(f, address);
         if (write) {
-            host_address(f, o, address, bytes, 0, 1, 1, 1);
+            host_address(f, o, address, o->a, bytes, 0, 1, 1, 1, !conditional);
             get(f, f->state), i32c(f, offset), op(f, OP_I32_ADD);
         } else {
             uint32_t host = f->t32[0];
-            host_address(f, o, address, bytes, 0, 0, 0, 0);
+            host_address(f, o, address, o->a, bytes, 0, 0, 0, 0, 1);
             set(f, host);
             get(f, f->state), i32c(f, offset), op(f, OP_I32_ADD);
             get(f, host);
@@ -1825,11 +2036,14 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     int uses_store = store_ops > 0;
 
     // Locals: the parameters (context, fuel, hot[0..nhot-1]), then the i32s (state, load, store,
-    // slot, off, [cfg_pc], temporaries, values), the i64s (temporaries, values), the v128s.
-    uint32_t n32 = 5 + (f.cfg_count ? 1u : 0u) + TEMP32;
+    // slot, off, [cfg_pc], [addr_base/off], temporaries, values), the i64s (temporaries, values), the v128s.
+    uint32_t addr_slots = (load_ops + store_ops >= 2) ? ADDR_CACHE : 0;
+    uint32_t n32 = 5 + (f.cfg_count ? 1u : 0u) + 2u * addr_slots + TEMP32;
     uint32_t n64 = TEMP64;
     uint32_t n128 = TEMP128;
+    uint32_t max_nops = 0;
     for (size_t t = 0; t < ntrace; ++t) {
+        if (trace[t]->nops > max_nops) max_nops = trace[t]->nops;
         for (uint32_t i = 0; i < trace[t]->nops; ++i) {
             IrType ty = (IrType)trace[t]->ops[i].ty;
             if (ty == IR_VOID) continue;
@@ -1841,6 +2055,20 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     uint32_t next32 = 2 + nhot, next64 = 2 + nhot + n32, next128 = 2 + nhot + n32 + n64;
     f.state = next32++, f.load = next32++, f.store = next32++, f.slot = next32++, f.off = next32++;
     if (f.cfg_count) f.cfg_pc = next32++;
+    f.addr_slots = addr_slots;
+    for (uint32_t s = 0; s < addr_slots; ++s) {
+        f.addr_base[s] = next32++;
+        f.addr_off[s] = next32++;
+    }
+    if (addr_slots && max_nops) {
+        f.sym = malloc(max_nops * sizeof(*f.sym));
+        f.root_uses = malloc(max_nops * sizeof(*f.root_uses));
+        if (!f.sym || !f.root_uses) {
+            free(f.sym), free(f.root_uses), free(local);
+            *why = "out of memory";
+            return -1;
+        }
+    }
     for (int t = 0; t < TEMP32; ++t) f.t32[t] = next32++;
     for (int t = 0; t < TEMP64; ++t) f.t64[t] = next64++;
     for (int t = 0; t < TEMP128; ++t) f.t128[t] = next128++;
@@ -1875,8 +2103,10 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             op(&f, OP_END); // end block B_t -> target of br_table entry t
             f.block = trace[t];
             f.local = local + off_l;
+            prepare_block_syms(&f);
             f.state_n = 0;
             f.ndef = 0;
+            prepare_block_syms(&f);
             f.cfg_depth = (uint32_t)(f.cfg_count - 1 - t);
             get(&f, L_FUEL), op(&f, OP_I32_EQZ);
             if_(&f, T_EMPTY);
@@ -1901,6 +2131,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         for (size_t t = 0, off_l = 0; t < ntrace && !failed; off_l += trace[t]->nops, ++t) {
             f.block = trace[t];
             f.local = local + off_l;
+            prepare_block_syms(&f);
             // Fuel: check once at trace entry (and every backedge of a self-loop).
             if (t == 0) {
                 if (ntrace == 1) {
@@ -1936,6 +2167,8 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             op(&f, OP_END);
         }
     }
+    free(f.sym);
+    free(f.root_uses);
     free(local);
     if (failed) *why = f.why ? f.why : "an operation the WebAssembly back end has no code for";
     return failed ? -1 : 0;
