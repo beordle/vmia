@@ -217,8 +217,6 @@ typedef struct IrGuest {
     // Every helper its front end calls, helpers[h->id] == h (NULL where no helper has the number).
     const IrHelper *const *helpers;
     uint32_t helper_count;
-    // Optional per-guest op budget for multi-block Wasm CFG loops (0: backend default 256).
-    uint16_t cfg_max_ops;
 } IrGuest;
 
 enum { IR_BLOCK_RANGES = 8 };
