@@ -1956,7 +1956,7 @@ static int darwin_port_request_notification(KernelTask *task, const uint64_t arg
     if (msgid != MACH_NOTIFY_PORT_DESTROYED && msgid != MACH_NOTIFY_SEND_POSSIBLE &&
         msgid != MACH_NOTIFY_NO_SENDERS && msgid != MACH_NOTIFY_DEAD_NAME)
         return DARWIN_KERN_NOT_SUPPORTED;
-    if (msgid != MACH_NOTIFY_NO_SENDERS && (uint32_t)args[3]) return KERN_INVALID_VALUE;
+    if (msgid != MACH_NOTIFY_NO_SENDERS && msgid != MACH_NOTIFY_DEAD_NAME && (uint32_t)args[3]) return KERN_INVALID_VALUE;
     uint32_t notify = (uint32_t)args[4], name = (uint32_t)args[1], disposition = (uint32_t)args[5];
     if (disposition != MACH_MAKE_SEND_ONCE && disposition != MACH_MOVE_SEND_ONCE)
         return DARWIN_MACH_SEND_INVALID_DEST;
