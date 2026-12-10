@@ -8037,7 +8037,7 @@ static int darwin_mac_syscall(KernelTask *task, const DarwinHost *darwin,
         uint64_t out_flags = 0x1ff;
         return guest_copy_out(memory, req.output_ptr, &out_flags, sizeof(out_flags)) ? -LINUX_EFAULT : 0;
     }
-    if (!strcmp(policy, "Quarantine") && (args[1] == 87 || args[1] == 181)) return 0;
+    if (!strcmp(policy, "Quarantine") && (args[1] == 84 || args[1] == 87 || args[1] == 181)) return 0;
     if (strcmp(policy, "Quarantine") || args[1] != RESPONSIBILITY_GET) return -LINUX_ENOSYS;
     struct { int64_t pid; uint64_t out_pid, out_identity, reserved[2]; } query;
     if (guest_copy_in(memory, args[2], &query, sizeof(query))) return -LINUX_EFAULT;
