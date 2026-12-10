@@ -1,6 +1,6 @@
 # VMIA Darwin 实验交接与沉淀
 
-实验分支是 `codex/darwin-abi-experiment`，当前基线已推进至 `833599b8`（已合入最新 `origin/main`）。验证环境是 Apple Silicon，使用 macOS 26.0.1（`25A362`）原版系统卷，以原版 Apple 用户态端到端启动完整桌面并已点亮真实锁屏 / 登录界面（`1280×720`, `921600/921600` 全屏像素渲染）。
+实验分支是 `codex/darwin-abi-experiment`，当前基线已推进至 `658fa75f`（已合入最新 `origin/main`）。验证环境是 Apple Silicon，使用 macOS 26.0.1（`25A362`）原版系统卷，默认**彻底隔离宿主原生 `IOAccelerator` / `IOSurfaceRoot` 直通**（杜绝宿主屏幕 GPU MMU fault 死机），改为自研 **100% 宿主安全、零拷贝的跨进程虚拟 Metal GPU 栈**（`VMIAMetal.bundle` → 跨平台 `runtime/core/gpu/` → 独立 supervisor `AF_UNIX` Metal 服务 → 宿主官方 `Metal.framework`）。
 
 目标是给 VMIA 一个 macOS rootfs 路径，由现有 ARM64 引擎和用户态内核启动原版 Apple 用户态。最终验收是在同一实例中由原版 WindowServer 驱动显示和输入，完整渲染登录界面 / 桌面，并支持 Linux 父进程 `fork` 后 `exec` 原版 AppKit Mach-O、真实鼠标键盘交互与 `wait` 退出状态回收。
 
@@ -52,6 +52,10 @@
 | `1021f0dd` | Workqueue 扫描复杂度 | `DarwinWorkqueue` 维护 `event_high_water`，消除 11 处 `8192` 槽（~1MB）全表线性扫描 | 显著降低高频 IPC 守护进程（`diagnosticd`、`opendirectoryd`、`WindowServer`）CPU 占用 |
 | `4c753663` + `0db9606a` | Workloop 事件消费模型 | 1) `consume_event()` 派发 `EVFILT_WORKLOOP`（`NOTE_WL_REQUEST`）后按 XNU 语义清零 `event->pending`，消除无 `EV_ONESHOT`/`EV_CLEAR` 时的无限重复派发；2) `pending_event()` 校验 `dq_state` 守卫位 `0x600000001`（`DISPATCH_QUEUE_ROLE_MASK \| DISPATCH_QUEUE_ENQUEUED`） | 根治 `opendirectoryd` 在高并发下触发 `libdispatch` `_dispatch_root_queue_drain_deferred_wlh.cold.4`（`Invalid wlh state`）BRK 崩溃 |
 | `833599b8` | 翻译缓存 FD 接管边界 | `process.c` 仅在真正打开翻译缓存文件时传递 `ELFRUN_SHADOW_CACHE_READ=1`/`ELFRUN_SHADOW_CACHE_WRITE=1`，`fixed_native.c` 必须校验环境变量才接管 `WORKER_CACHE_READ_FD(10)`/`WORKER_CACHE_WRITE_FD(11)` | 根治未开 `--cache` 时 `darwin_shared_cache_load()` 误劫持分配到宿主 FD 11 的 `vmia-tmpfs` 共享内存（`/apple.shm.notification_center`），在进程退出时 `ftruncate(11, 0)` 引发全机 100+ 守护进程同时 `SIGBUS (notify_check)` 的致命事故 |
+| `bf1826dc` | HID 握手与宿主 GPU 默认隔离 | 1) 补齐 `IOHIDEventService`、`IOCFPlugInTypes`、`'esuc'` 及 MIG `2882` 扁平属性匹配 + `instance_jobs_wake_host_requests`；2) 默认关闭宿主原始 `IOAccelerator` / `IOSurfaceRoot` 直通（仅 `VMIA_DARWIN_HOST_GPU=1` 显式开启） | 打通 `WindowServer` HID 握手，彻底隔离宿主屏幕免受 guest 原始 AGX MMU fault 影响（宿主 `0` 条 `gpuEvent`） |
+| `5fb0be8d` + `804fdc6d` | 跨平台虚拟 Metal GPU 栈 | 1) `runtime/core/gpu/gpu.{h,c}` 跨平台虚拟 GPU 协议与句柄管理（含 256 MB `.metallib`、`MTLFunctionConstantValues` 特化、`MTLVertexDescriptor`、零拷贝共享 `MTLBuffer` 与 `IOSurface` 纹理）；2) `gpu_server.c`/`gpu_proxy.c`/`gpu_metal.m` 将宿主官方 `Metal.framework` 隔离在干净非 `fork` 的 `boot-darwin` 进程中执行（规避 macOS `fork`-without-`exec` 的 `libdispatch` 崩溃），通过 `MAP_SHARED` FD + `newBufferWithBytesNoCopy:` + GPU 硬件 blit 实现真零拷贝；3) `VMIAMetal.bundle` 完整审计对齐 macOS 26 `Metal.framework` 643+ SPI 方法；4) 修 `darwin_guest.c` `map_guest_backing` 匿名共享映射 `-EINVAL` | `WindowServer` + `QuartzCore`（122 MB `default.metallib`）通过 `VMIAMetal.bundle` 完整加载 shader、编译管线并输出实时帧缓冲，全程 **0 宿主 `gpuEvent`** |
+| `4d602edc` | GPU IPC 监听套接字 / Binary Archive | 1) `JOB_GPU_CONNECT` 从嵌套 `SCM_RIGHTS` `socketpair` 改为 supervisor `AF_UNIX` 监听套接字（`/tmp/vmia-gpu-<pid>.sock` + `accept()`），彻底规避高并发下 XNU `unp_gc` / `sorflush` 将在途 Unix socket 标为 `SS_CANTRCVMORE` 导致客户端 `EOF` + 服务端 `SCM_RIGHTS` `EINVAL(22)`；2) `VMIAMetalDevice` 覆写 `newBinaryArchiveWithDescriptor:error:` 与 `newPipelineLibraryWithFilePath:error:` 返回 `nil` | 根治多进程并发连接 GPU 的偶发断连、`RenderBox` `MTLLoader sliceIDForDevice:` `MTLReportFailure` 及 `unable to create index buffer` |
+| `6ae86a27` + `658fa75f` | IOKit `IORegistryEntryID` 匹配与 `_deviceWrapper` | 1) `iokit.{h,c}` + `darwin_syscall.c` 支持 `IORegistryEntryIDMatching()`；2) `VMIAMetalDevice` 从 `IORegistryEntryGetRegistryEntryID` 读取真实 `registryID` 并实现 `-_deviceWrapper` 返回 `self` | 打通 `MTLCopyDeviceForRegistryID()`，根治 `SecurityAgent`（`LUI2UserView` → `AvatarKit` → `VFX`）空指针崩溃，实现 `WindowServer` + `loginwindow` + `SecurityAgent` 全程零崩溃共存 |
 
 ## 诊断与排查规范（沉淀工具链）
 
