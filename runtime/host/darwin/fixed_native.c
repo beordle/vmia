@@ -2706,8 +2706,10 @@ static void darwin_shared_cache_keep(void) {
 
 static void darwin_shared_cache_load(void *area) {
     if (darwin_worker_build(shared_cache_build) != 0) return;
-    if (fcntl(WORKER_CACHE_READ_FD, F_GETFD) >= 0) shared_cache_read_fd = WORKER_CACHE_READ_FD;
-    if (fcntl(WORKER_CACHE_WRITE_FD, F_GETFD) >= 0) shared_cache_write_fd = WORKER_CACHE_WRITE_FD;
+    if (getenv("ELFRUN_SHADOW_CACHE_READ") && fcntl(WORKER_CACHE_READ_FD, F_GETFD) >= 0)
+        shared_cache_read_fd = WORKER_CACHE_READ_FD;
+    if (getenv("ELFRUN_SHADOW_CACHE_WRITE") && fcntl(WORKER_CACHE_WRITE_FD, F_GETFD) >= 0)
+        shared_cache_write_fd = WORKER_CACHE_WRITE_FD;
     if (shared_cache_read_fd >= 0) {
         struct stat st;
         if (fstat(shared_cache_read_fd, &st) == 0 && st.st_size > 0) {
