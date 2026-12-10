@@ -641,13 +641,26 @@ static uint64_t aot_fast_syscall(WasmThread *t, uint64_t next_pc) {
     if (atomic_load_explicit(&t->process->generation, memory_order_acquire) != t->aot_ctx_gen)
         return 0;
     uint64_t nr = t->s.gpr[0];
-    // Strictly non-blocking syscalls that never return KERNEL_PARK or re-enter the scheduler:
-    // read(0) and write(1) may park on pipes/sockets (e.g. wineserver IPC), and falling back to
-    // IR_EXIT_SYSCALL after KERNEL_PARK would double-invoke linux_x86_64_syscall().
-    if (nr != 8 && nr != 39 && nr != 102 && nr != 104 &&
-        nr != 107 && nr != 108 && nr != 110 && nr != 186 && nr != 228)
-        return 0;
     if (atomic_load_explicit(&t->task.seccomp, memory_order_relaxed) != NULL) return 0;
+    // Try-Fast uncontended FUTEX_WAIT / FUTEX_WAIT_BITSET: if *uaddr != val, return -EAGAIN directly.
+    if (nr == 202 && ((t->s.gpr[6] & 0x7fu) == 0u || (t->s.gpr[6] & 0x7fu) == 9u) && (t->s.gpr[7] & 3u) == 0) {
+        uint32_t cur = 0;
+        if (guest_copy_in(&t->process->space.memory, t->s.gpr[7], &cur, 4) == 0 && !worker.lazy_pending &&
+            cur != (uint32_t)t->s.gpr[2]) {
+            t->s.gpr[0] = (uint64_t)(int64_t)-11; // -EAGAIN
+            t->s.rip = next_pc;
+            return 1;
+        }
+        return 0;
+    }
+    int rootfs_fd = 0;
+#ifndef __wasm_atomics__
+    if (nr == 0 || nr == 1 || nr == 19 || nr == 20) {
+        const GuestFdResource *res = guest_fd_get(&t->process->files, (int)(int32_t)t->s.gpr[7]);
+        rootfs_fd = (res && res->kind == GUEST_FILE_ROOTFS);
+    }
+#endif
+    if (!wasm_aot_fast_syscall_ok_x86_64(nr, t->s.gpr[6], t->s.gpr[2], t->s.gpr[10], rootfs_fd)) return 0;
     GuestSyscall call = {
         .number = nr,
         .args = {t->s.gpr[7], t->s.gpr[6], t->s.gpr[2], t->s.gpr[10], t->s.gpr[8], t->s.gpr[9]},
