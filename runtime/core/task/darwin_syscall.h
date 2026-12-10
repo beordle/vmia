@@ -87,7 +87,7 @@ typedef struct {
     uint32_t pending[2][7];
     struct DarwinWorkqueueWait *idle;
     DarwinWorkloop workloops[DARWIN_WORKQ_WORKLOOPS_MAX];
-    DarwinWorkqueueEvent events[1024];
+    DarwinWorkqueueEvent events[2048];
 } DarwinWorkqueue;
 
 typedef struct {
