@@ -627,6 +627,8 @@ include third_party/virglrenderer/vmia
 host/virgl/host_gpu_virgl.c
 host/gles/host_gles.c
 host/wasm/gl.c
+host/vulkan/host_vk.c
+host/wasm/vk.c
 
 target gles-unit-tests: host-gles-core
 target vulkan-unit-tests: host-vulkan-core
@@ -645,6 +647,8 @@ guest/vulkan/vk_icd.c
 [gpu-gles-native]
 host/gles/host_gles.c
 host/gles/gles_loader.c
+host/vulkan/host_vk.c
+host/vulkan/host_vk_native.c
 
 [gpu-darwin]
 host/darwin/gles_cgl.c

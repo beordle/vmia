@@ -24,6 +24,7 @@ import {AotStore} from './store.mjs';
 import {WispNetwork} from './wisp/client.mjs';
 import {WebGL2Gl} from './gl.mjs';
 import {WebGPUGl} from './webgpu_gl.mjs';
+import {WebGPUVk} from './webgpu_vk.mjs';
 import {Desktop} from './desktop.mjs';
 import {createScreen} from './screen.mjs';
 
@@ -276,7 +277,8 @@ onmessage = async ({data}) => {
         const wgpu = await WebGPUGl.create();
         if (wgpu) {
           output.gl = wgpu;
-          gpuBackend = ', GPU: WebGPU';
+          output.vk = WebGPUVk.fromDevice(wgpu.device, wgpu.adapterInfo);
+          gpuBackend = ', GPU: WebGPU (GLES + Vulkan)';
         }
       }
       if (!output.gl) {
@@ -410,12 +412,14 @@ async function startDesktop(wasm, pack, output, data, gpu) {
   if (data.gpu) {
     if (data.gpu !== 'webgl2' && screen.kind === 'webgpu' && screen.device) {
       output.gl = WebGPUGl.fromDevice(screen.device, screen.adapterInfo);
-      gpuBackend = ', GPU: WebGPU zero-copy';
+      output.vk = WebGPUVk.fromDevice(screen.device, screen.adapterInfo);
+      gpuBackend = ', GPU: WebGPU zero-copy (GLES + Vulkan)';
     } else if (data.gpu !== 'webgl2') {
       const wgpu = await WebGPUGl.create();
       if (wgpu) {
         output.gl = wgpu;
-        gpuBackend = ', GPU: WebGPU';
+        output.vk = WebGPUVk.fromDevice(wgpu.device, wgpu.adapterInfo);
+        gpuBackend = ', GPU: WebGPU (GLES + Vulkan)';
       }
     }
     if (!output.gl) {

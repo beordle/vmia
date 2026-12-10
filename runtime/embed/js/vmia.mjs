@@ -91,6 +91,12 @@ function noGl(module) {
   for (const {module: from, name} of WebAssembly.Module.imports(module)) if (from === 'gl') commands[name] = () => 0;
   return commands;
 }
+
+function noVk(module) {
+  const commands = {};
+  for (const {module: from, name} of WebAssembly.Module.imports(module)) if (from === 'vk') commands[name] = () => 0;
+  return commands;
+}
 // Bytes as lower-case hex: the name of a module, a digest.
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 
@@ -155,6 +161,7 @@ export class Vmia {
       vmia.#poke();
     };
     imports.gl = output.gl?.imports(() => getMemory(), gpuWake) ?? noGl(compiled);
+    imports.vk = output.vk?.imports(() => getMemory(), gpuWake) ?? noVk(compiled);
     const instance = await WebAssembly.instantiate(compiled, imports);
     vmia.#exports = instance.exports;
     vmia.#exports._initialize();
