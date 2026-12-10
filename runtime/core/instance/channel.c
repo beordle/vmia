@@ -506,7 +506,8 @@ static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint6
     int error = 0;
     kernel_channel_lock(channels);
     if (kind == MESSAGE_ONE_WAY && nonblock) {
-        enum { MAX_PER_CHANNEL_QUEUED = 64, GLOBAL_SLOT_RESERVE = 64 };
+        const unsigned max_per_channel = KERNEL_CHANNEL_SLOTS >= 256 ? KERNEL_CHANNEL_SLOTS / 4 : 64;
+        const unsigned global_slot_reserve = KERNEL_CHANNEL_SLOTS >= 256 ? 64 : 1;
         unsigned per_chan = 0, free_slots = 0;
         for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) {
             uint32_t st = channels->area->slots[i].state;
@@ -516,7 +517,7 @@ static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint6
                 ++per_chan;
             }
         }
-        if (per_chan >= MAX_PER_CHANNEL_QUEUED || free_slots <= GLOBAL_SLOT_RESERVE) {
+        if (per_chan >= max_per_channel || free_slots <= global_slot_reserve) {
             kernel_channel_unlock(channels);
             return -LINUX_EAGAIN;
         }
