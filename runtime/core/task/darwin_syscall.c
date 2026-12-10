@@ -108,12 +108,15 @@ static int64_t darwin_open(KernelTask *task, GuestSyscall *call, uint64_t guard)
     int error = darwin_open_flags(call->args[2], &call->args[2]);
     if (error) return error;
     int64_t fd;
-    if (guard)
-        fd = kernel_files_openat_guarded(task->process->files, task->process->memory, call->args,
-                                         flags, guard, GUEST_FD_GUARD_ALL);
-    else if (flags)
-        fd = kernel_files_openat(task->process->files, task->process->memory, call->args, flags);
-    else {
+    if (guard || flags) {
+        DarwinAbiState *state = &task->process->darwin;
+        int relock = state->abi_lock_ready;
+        if (relock) kernel_mutex_unlock(&state->abi_lock);
+        fd = guard ? kernel_files_openat_guarded(task->process->files, task->process->memory, call->args,
+                                                 flags, guard, GUEST_FD_GUARD_ALL)
+                   : kernel_files_openat(task->process->files, task->process->memory, call->args, flags);
+        if (relock) kernel_mutex_lock(&state->abi_lock);
+    } else {
         call->number = 56;
         fd = kernel_darwin_linux_syscall(task, call).value;
     }
@@ -8072,7 +8075,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
     KernelProcessTable *table = kernel_cred_table(task->process);
     enum { BOOTARGS, OSRELEASE, OSVERSION, OSPRODUCTVERSION, OSRELEASETYPE, IOSSUPPORTVERSION,
            PAGE_SIZE, MAXPROC, HOSTNAME, BOOTTIME, BOOTSESSIONUUID, WQ_MAX_THREADS, NETBOOT, MEMPATH,
-           MEMSIZE, HW_NCPU, HW_MODEL, HW_MACHINE, SANDBOX_SENTINEL };
+           MEMSIZE, HW_NCPU, HW_MODEL, HW_MACHINE, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED };
     static const int guest_mibs[][2] = {
         [PAGE_SIZE] = {6, 7}, // CTL_HW, HW_PAGESIZE
         [MAXPROC] = {1, 6},   // CTL_KERN, KERN_MAXPROC
@@ -8081,6 +8084,8 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [BOOTSESSIONUUID] = {1, 0x10001}, // VMIA's number for kern.bootsessionuuid
         [WQ_MAX_THREADS] = {1, 0x10002},  // VMIA's number for kern.wq_max_threads
         [SANDBOX_SENTINEL] = {1, 0x10003}, // VMIA's number for security.mac.sandbox.sentinel
+        [PRNG_RESEED] = {1, 0x10004}, // VMIA's number for kern.prng.user_reseed_count
+        [PRNG_SCHED_RESEED] = {1, 0x10005}, // VMIA's number for kern.prng.scheduled_reseed_count
         [NETBOOT] = {1, 40},  // CTL_KERN, KERN_NETBOOT
         [MEMPATH] = {6, 0x10000}, // VMIA's number for the dynamically assigned hw.mempath
         [MEMSIZE] = {6, 24},  // CTL_HW, HW_MEMSIZE
@@ -8102,6 +8107,8 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [HW_MODEL] = "hw.model",
         [HW_MACHINE] = "hw.machine",
         [SANDBOX_SENTINEL] = "security.mac.sandbox.sentinel",
+        [PRNG_RESEED] = "kern.prng.user_reseed_count",
+        [PRNG_SCHED_RESEED] = "kern.prng.scheduled_reseed_count",
     };
     int mib[DARWIN_CTL_MAXNAME];
     size_t count = (size_t)args[1];
@@ -8190,10 +8197,12 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
             memcpy(output, sentinel, length);
         } else if (i == BOOTARGS) {
             length = 1;
-        } else if (i == PAGE_SIZE || i == MAXPROC || i == WQ_MAX_THREADS || i == NETBOOT) {
+        } else if (i == PAGE_SIZE || i == MAXPROC || i == WQ_MAX_THREADS || i == NETBOOT ||
+                   i == PRNG_RESEED || i == PRNG_SCHED_RESEED) {
             int value = i == PAGE_SIZE ? (int)memory->page_size :
                 i == MAXPROC ? KERNEL_PID_SLOTS :
-                i == WQ_MAX_THREADS ? 512 : kernel_ptable_darwin_external_root(table);
+                i == WQ_MAX_THREADS ? 512 :
+                (i == PRNG_RESEED || i == PRNG_SCHED_RESEED) ? 1 : kernel_ptable_darwin_external_root(table);
             length = sizeof(value);
             memcpy(output, &value, length);
         } else {
@@ -8745,11 +8754,31 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
                                         uint64_t *second_result, DarwinThreadStart *continuation) {
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = &task->process->darwin;
-    darwin_abi_lock_ensure(state);
-    kernel_mutex_lock(&state->abi_lock);
     GuestSyscall call = {0};
     memcpy(call.args, args, sizeof(call.args));
     GuestSyscallResult result = {.value = -LINUX_ENOSYS};
+    // Pure BSD stat/dir/madvise syscalls never touch DarwinAbiState (ports/workqueue)
+    // and never call kernel_darwin_linux_syscall(); run them without state->abi_lock.
+    switch (number) {
+    case 75: // madvise
+        result.value = darwin_madvise(memory, args[0], args[1], (int)args[2]);
+        return result;
+    case 220: // getattrlist
+        result.value = darwin_getattrlist(task, darwin, memory, args);
+        return result;
+    case 338: case 339: case 340: case 470: // stat64, fstat64, lstat64, fstatat64
+        result.value = darwin_stat(task, memory, call.args, number);
+        return result;
+    case 344: // getdirentries64
+        result.value = darwin_getdirentries64(task, memory, args);
+        return result;
+    case 461: // getattrlistbulk
+        result.value = darwin_getattrlistbulk(task, memory, args);
+        return result;
+    default: break;
+    }
+    darwin_abi_lock_ensure(state);
+    kernel_mutex_lock(&state->abi_lock);
     switch (number) {
     case -16: // mach_port_allocate
         result.value = args[0] != DARWIN_TASK_SELF ? DARWIN_MACH_SEND_INVALID_DEST :
@@ -9817,6 +9846,11 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     darwin_sandbox_references_clear(state);
     for (size_t i = 0; i < state->port_slots; ++i) {
         DarwinPort *port = darwin_port_at(state, i);
+        if (port->kind == DARWIN_PORT_REMOTE && port->send_once_refs) {
+            for (uint32_t r = 0; r < port->send_once_refs; ++r)
+                darwin_mach_send_once_notify(state, port);
+            port->send_once_refs = 0;
+        }
         if (port->channel_owner || port->messages || port->receiver || port->receivers || port->members || port->sets)
             darwin_mach_clear(state, darwin, port);
         if (port->kind == DARWIN_PORT_SERVICE && port->endpoint && darwin->service_release)
@@ -9828,4 +9862,6 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     darwin_restore_registered(state, state->channels, handles);
     state->bootstrap = bootstrap;
     state->task_access_channel = access;
+    kernel_mutex_init_fair(&state->abi_lock);
+    state->abi_lock_ready = 1;
 }

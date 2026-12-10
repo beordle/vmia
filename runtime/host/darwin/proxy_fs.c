@@ -2,6 +2,7 @@
 
 #include "proxy_fs.h"
 #include "darwin_file.h"
+#include "../../core/event/kernel_lock.h"
 #include "../posix/host_file.h"
 #include "host/posix/errno_map.h"
 
@@ -18,13 +19,23 @@ static RootfsNode node_at(const ProxyFs *fs, KernelFsNode node) {
     return (RootfsNode){.fd = (int)(intptr_t)node.handle, .mount = fs->mount};
 }
 
+static int proxy_rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, int *file) {
+    // Only drop locks around blocking supervisor IPC when the caller holds shared
+    // (read-only) locks; never drop an exclusive KSYS_LOCK_FD write lock mid-mutation.
+    int shared = kernel_lock_files_shared(kernel_current);
+    if (shared) kernel_block_begin_current();
+    int error = rootfs_call(channel, request, reply, file);
+    if (shared) kernel_block_end_current();
+    return error;
+}
+
 // One request about `path` below `dir`; the reply's descriptor, if any, in *file.
 static int call(const ProxyFs *fs, enum RootfsQuery query, KernelFsNode dir, const char *path, uint64_t flags,
                 uint32_t mode, RootfsReply *reply, int *file) {
     RootfsRequest request = {.query = query, .nodes = {node_at(fs, dir), {-1, fs->mount}}, .paths = {path, ""},
                              .flags = flags, .mode = mode};
     int unused;
-    return -rootfs_call(fs->channel, &request, reply, file ? file : &unused);
+    return -proxy_rootfs_call(fs->channel, &request, reply, file ? file : &unused);
 }
 
 static int opened_file(const ProxyFs *fs, int fd, uint64_t kflags, KernelOpened *out);
