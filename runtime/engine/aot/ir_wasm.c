@@ -178,13 +178,11 @@ static size_t region_fetch(void *ctx, uint64_t pc, unsigned char *out, size_t ma
     return n;
 }
 
-// Folds IR_LOADs from constant addresses inside the immutable executable AotRegion (e.g. RIP-relative
-// constant pools or jump-table entries in .text) directly into IR_CONST, eliminating software-MMU
-// lookups and enabling downstream constant folding via ir_optimize().
-static void fold_ro_loads(IrBlock *block, const AotRegion *region) {
-    if (!region->bytes || region->key.end <= region->key.start) return;
-    uint64_t start = region->key.start;
-    uint64_t limit = region->key.end - start;
+// Folds IR_LOADs from constant addresses inside any immutable AotRegion (including .text and
+// adjacent read-only data/RELRO .got/PE .rdata regions when provided) directly into IR_CONST.
+// Followed by ir_optimize(), folded GOT/IAT indirect calls automatically devirtualize into direct
+// IR_TERM_JUMP edges so Cross-Region BFS Closure can walk straight across library boundaries.
+static void fold_ro_loads(IrBlock *block, const AotRegion *regions, size_t region_count, uint8_t compat) {
     int folded = 0;
     for (uint32_t i = 0; i < block->nops; ++i) {
         IrOp *o = &block->ops[i];
@@ -196,17 +194,60 @@ static void fold_ro_loads(IrBlock *block, const AotRegion *region) {
         uint32_t bytes = ir_type_bytes(ty);
         uint64_t addr = addr_op->imm;
         if ((o->aux & IR_MEM_ALIGNED) && (addr & (bytes - 1))) continue;
-        if (addr < start || addr - start > limit || bytes > limit - (addr - start)) continue;
-        const unsigned char *p = region->bytes + (addr - start);
-        uint64_t val = 0;
-        for (uint32_t b = 0; b < bytes; ++b) val |= (uint64_t)p[b] << (8u * b);
-        o->op = IR_CONST;
-        o->a = o->b = o->c = IR_NONE;
-        o->aux = 0;
-        o->imm = val;
-        folded = 1;
+        for (size_t r = 0; r < region_count; ++r) {
+            const AotRegion *reg = &regions[r];
+            if (!reg->bytes || reg->key.end <= reg->key.start) continue;
+            if ((reg->key.identity[5] != 0 ? 1 : 0) != compat) continue;
+            uint64_t start = reg->key.start;
+            uint64_t limit = reg->key.end - start;
+            if (addr < start || addr - start > limit || bytes > limit - (addr - start)) continue;
+            const unsigned char *p = reg->bytes + (addr - start);
+            uint64_t val = 0;
+            for (uint32_t b = 0; b < bytes; ++b) val |= (uint64_t)p[b] << (8u * b);
+            o->op = IR_CONST;
+            o->a = o->b = o->c = IR_NONE;
+            o->aux = 0;
+            o->imm = val;
+            folded = 1;
+            break;
+        }
     }
     if (folded) ir_optimize(block);
+}
+
+typedef struct {
+    uint64_t pc;
+    uint32_t idx;
+    uint8_t compat;
+} WantedPc;
+
+static int wanted_pc_order(const void *x, const void *y) {
+    const WantedPc *a = x, *b = y;
+    if (a->compat != b->compat) return a->compat < b->compat ? -1 : 1;
+    if (a->pc != b->pc) return a->pc < b->pc ? -1 : 1;
+    return a->idx < b->idx ? -1 : a->idx > b->idx;
+}
+
+static int64_t find_wanted_pc(const WantedPc *by_pc, size_t n, uint8_t compat, uint64_t pc) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (by_pc[mid].compat < compat || (by_pc[mid].compat == compat && by_pc[mid].pc < pc)) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < n && by_pc[lo].compat == compat && by_pc[lo].pc == pc) return (int64_t)by_pc[lo].idx;
+    return -1;
+}
+
+static int region_disjoint_from_mod(const AotRegion *regions, const size_t *mod_regions, size_t mod_region_count,
+                                    size_t cand_region) {
+    const AotRegion *cand = &regions[cand_region];
+    for (size_t m = 0; m < mod_region_count; ++m) {
+        if (mod_regions[m] == cand_region) return 1;
+        const AotRegion *prev = &regions[mod_regions[m]];
+        if (!(cand->key.end <= prev->key.start || prev->key.end <= cand->key.start)) return 0;
+    }
+    return 1;
 }
 
 // Whether the block can be made ahead of time: all of it in its region, its every byte read.
@@ -358,72 +399,104 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     uint32_t *block_regions = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*block_regions));
     uint32_t *region_numbers = calloc(region_count ? region_count : 1, sizeof(*region_numbers));
     size_t *mod_regions = malloc((region_count ? region_count : 1) * sizeof(*mod_regions));
-    int failed = !blocks || !list || !block_regions || !region_numbers || !mod_regions || !fingerprint_number;
+    WantedPc *by_pc = malloc((distinct ? distinct : 1) * sizeof(*by_pc));
+    uint8_t *queued = calloc(distinct ? distinct : 1, sizeof(*queued));
+    uint32_t *bfs_q = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*bfs_q));
+    int failed = !blocks || !list || !block_regions || !region_numbers || !mod_regions || !by_pc || !queued ||
+                 !bfs_q || !fingerprint_number;
     if (failed) *why = "out of memory";
     for (size_t i = 0; blocks && i < IR_WASM_MODULE_BLOCKS; ++i) ir_block_init(&blocks[i], &x86_ir_guest);
-    size_t held = 0;            // blocks lifted for the module being made
-    size_t mod_region_count = 0;
-    uint8_t held_compat = 0;
-    for (size_t i = 0; i <= distinct && !failed; ++i) {
-        int flush = 0;
-        if (held) {
-            if (i == distinct || held == IR_WASM_MODULE_BLOCKS) {
-                flush = 1;
-            } else if (wanted[i].compat != held_compat) {
-                flush = 1;
-            } else {
-                // Multi-Region Super-Module: allow packing distinct regions together as long as
-                // their virtual address ranges [start, end) are strictly disjoint.
-                const AotRegion *cand = &regions[wanted[i].region];
-                for (size_t m = 0; m < mod_region_count; ++m) {
-                    if (mod_regions[m] == wanted[i].region) break;
-                    const AotRegion *prev = &regions[mod_regions[m]];
-                    if (!(cand->key.end <= prev->key.start || prev->key.end <= cand->key.start)) {
-                        flush = 1;
-                        break;
-                    }
+    if (!failed) {
+        for (size_t i = 0; i < distinct; ++i)
+            by_pc[i] = (WantedPc){
+                .pc = regions[wanted[i].region].key.start + wanted[i].offset,
+                .idx = (uint32_t)i,
+                .compat = wanted[i].compat,
+            };
+        if (distinct > 1) qsort(by_pc, distinct, sizeof(*by_pc), wanted_pc_order);
+    }
+    // Single-pass Cross-Region Call-Graph BFS Closure:
+    // Start each 4096-block Super-Module from the hottest/earliest unqueued seed and expand along
+    // direct jumps, call return continuations (pc_false), branches, and profiled IC targets across
+    // all disjoint same-compat regions so callers, callees, and loop bodies stay in one module.
+    size_t seed_cursor = 0;
+    while (!failed) {
+        while (seed_cursor < distinct && queued[seed_cursor]) ++seed_cursor;
+        if (seed_cursor >= distinct) break;
+        size_t held = 0, mod_region_count = 0;
+        uint8_t held_compat = wanted[seed_cursor].compat;
+        size_t qhead = 0, qtail = 0, scan = seed_cursor;
+        while (held < IR_WASM_MODULE_BLOCKS && !failed) {
+            if (qhead == qtail) {
+                qhead = qtail = 0;
+                while (scan < distinct &&
+                       (queued[scan] || wanted[scan].compat != held_compat ||
+                        !region_disjoint_from_mod(regions, mod_regions, mod_region_count, wanted[scan].region)))
+                    ++scan;
+                if (scan >= distinct) break;
+                queued[scan] = 1;
+                bfs_q[qtail++] = (uint32_t)scan++;
+            }
+            uint32_t idx = bfs_q[qhead++];
+            const AotRegion *region = &regions[wanted[idx].region];
+            X86LiftSource source = {(void *)region, region_fetch};
+            X86LiftOptions block_lift = lift;
+            block_lift.compat = held_compat != 0;
+            IrBlock *block = &blocks[held];
+            char problem[160];
+            if (x86_lift_block(block, region->key.start + wanted[idx].offset, &source, &block_lift) ||
+                ir_check(block, problem, sizeof(problem)) || !whole(block, region)) {
+                ++stats->refused;
+                continue;
+            }
+            fold_ro_loads(block, regions, region_count, held_compat);
+            if (wanted[idx].ic_target && block->term.kind == IR_TERM_JUMP_IND && block->term.hint != IR_HINT_RETURN)
+                block->term.ic_target = region->key.start + wanted[idx].ic_target;
+            if (!region_numbers[wanted[idx].region]) {
+                region_numbers[wanted[idx].region] = shadow_aot_writer_region(&writer, &region->key);
+                if (!region_numbers[wanted[idx].region]) {
+                    failed = 1;
+                    *why = "out of memory";
+                    break;
                 }
             }
+            int seen_region = 0;
+            for (size_t m = 0; m < mod_region_count; ++m)
+                if (mod_regions[m] == wanted[idx].region) {
+                    seen_region = 1;
+                    break;
+                }
+            if (!seen_region) mod_regions[mod_region_count++] = wanted[idx].region;
+            block_regions[held++] = region_numbers[wanted[idx].region];
+
+            // Enqueue outgoing call-graph neighbors (direct jumps/calls, call return continuation,
+            // branches, and monomorphic IC targets) into the same Super-Module.
+            uint64_t next_pcs[3];
+            size_t nnext = 0;
+            const IrTerm *tm = &block->term;
+            if (tm->kind == IR_TERM_JUMP) {
+                next_pcs[nnext++] = tm->pc;
+                if (tm->hint == IR_HINT_CALL && tm->pc_false) next_pcs[nnext++] = tm->pc_false;
+            } else if (tm->kind == IR_TERM_BRANCH) {
+                next_pcs[nnext++] = tm->pc;
+                next_pcs[nnext++] = tm->pc_false;
+            } else if (tm->kind == IR_TERM_JUMP_IND) {
+                if (tm->ic_target) next_pcs[nnext++] = tm->ic_target;
+                if (tm->hint == IR_HINT_CALL && tm->pc_false) next_pcs[nnext++] = tm->pc_false;
+            }
+            for (size_t e = 0; e < nnext && qtail < IR_WASM_MODULE_BLOCKS; ++e) {
+                int64_t to = find_wanted_pc(by_pc, distinct, held_compat, next_pcs[e]);
+                if (to < 0 || queued[to]) continue;
+                if (!region_disjoint_from_mod(regions, mod_regions, mod_region_count, wanted[to].region)) continue;
+                queued[to] = 1;
+                bfs_q[qtail++] = (uint32_t)to;
+            }
         }
-        if (flush) {
+        if (held && !failed) {
             ir_optimize_module(blocks, held);
             for (size_t k = 0; k < held; ++k) list[k] = &blocks[k];
             if (add_module(&writer, fingerprint_number, block_regions, list, held, out, stats, why)) failed = 1;
-            held = 0;
-            mod_region_count = 0;
         }
-        if (i == distinct || failed) break;
-        const AotRegion *region = &regions[wanted[i].region];
-        X86LiftSource source = {(void *)region, region_fetch};
-        X86LiftOptions block_lift = lift;
-        block_lift.compat = region->key.identity[5] != 0;
-        IrBlock *block = &blocks[held];
-        char problem[160];
-        if (x86_lift_block(block, region->key.start + wanted[i].offset, &source, &block_lift) ||
-            ir_check(block, problem, sizeof(problem)) || !whole(block, region)) {
-            ++stats->refused;
-            continue;
-        }
-        fold_ro_loads(block, region);
-        if (wanted[i].ic_target && block->term.kind == IR_TERM_JUMP_IND && block->term.hint != IR_HINT_RETURN)
-            block->term.ic_target = region->key.start + wanted[i].ic_target;
-        if (!region_numbers[wanted[i].region]) {
-            region_numbers[wanted[i].region] = shadow_aot_writer_region(&writer, &region->key);
-            if (!region_numbers[wanted[i].region]) {
-                failed = 1;
-                *why = "out of memory";
-                break;
-            }
-        }
-        if (!held) held_compat = wanted[i].compat;
-        int seen_region = 0;
-        for (size_t m = 0; m < mod_region_count; ++m)
-            if (mod_regions[m] == wanted[i].region) {
-                seen_region = 1;
-                break;
-            }
-        if (!seen_region) mod_regions[mod_region_count++] = wanted[i].region;
-        block_regions[held++] = region_numbers[wanted[i].region];
     }
     if (blocks)
         for (size_t i = 0; i < IR_WASM_MODULE_BLOCKS; ++i) ir_block_destroy(&blocks[i]);
@@ -432,6 +505,9 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     free(block_regions);
     free(region_numbers);
     free(mod_regions);
+    free(by_pc);
+    free(queued);
+    free(bfs_q);
     free(wanted);
     if (!failed && shadow_aot_writer_finish(&writer, &out->image, &out->image_size)) {
         failed = 1;

@@ -92,6 +92,12 @@ static void simplify(IrBlock *b) {
     }
     if (b->term.cond != IR_NONE && b->term.cond < b->nops) b->term.cond = same[b->term.cond];
     if (b->term.target != IR_NONE && b->term.target < b->nops) b->term.target = same[b->term.target];
+    if (b->term.kind == IR_TERM_JUMP_IND && !b->term.no_chain && b->term.target != IR_NONE &&
+        b->term.target < b->nops && b->ops[b->term.target].op == IR_CONST) {
+        b->term.kind = IR_TERM_JUMP;
+        b->term.pc = b->ops[b->term.target].imm;
+        b->term.target = IR_NONE;
+    }
     free(same);
 }
 
