@@ -100,6 +100,8 @@
 #include "host/nommu/mem_ops.h"
 #include "host/nommu/memory_object.h"
 #include "worker/nommu_x86_64.h"
+#include "worker/wasm_aot_rt.h"
+#include "worker/wasm_fast_path.h"
 #include "host/nommu/host_system.h"
 #include "host/wasm/net_look.h"
 
@@ -164,6 +166,7 @@ typedef struct WasmThread {
     uint64_t aot_ctx_gen;
     uint32_t aot_jumps_gen;
     int aot_ctx_valid;
+    uint8_t aot_ctx_live;
     struct WasmThread *next_gone;
 } WasmThread;
 
@@ -187,6 +190,8 @@ struct WasmProcess {
     uint32_t jumps_alloc_gen;
     uint32_t jumps_gen, jumps_retire_gen, jumps_images;
     uint8_t jumps_compat;
+    WasmAotJumps live_jumps;
+    WasmAotLiveState live_aot;
     WasmThread main_thread;
     unsigned live_threads;
     KernelProgram program; // the program it runs, prepared, until loaded
@@ -214,6 +219,7 @@ static struct {
     GuestIsaPolicy isa;
     X86CpuEnv env;
     WasmProcess *first;
+    WasmAotHitTable live_hits;
     WasmThread *gone; // threads whose last slice ended them, let go of after the step
     WaylandKernel *display; // --gui: the compositor, on the instance's sockets
     HostGles *gles; // --gpu: GLES 3.0 command-stream forwarding (WebGL2 / WebGPU)
@@ -653,13 +659,26 @@ static uint64_t aot_fast_syscall(WasmThread *t, uint64_t next_pc) {
     if (atomic_load_explicit(&t->process->generation, memory_order_acquire) != t->aot_ctx_gen)
         return 0;
     uint64_t nr = t->s.gpr[0];
-    // Strictly non-blocking syscalls that never return KERNEL_PARK or re-enter the scheduler:
-    // read(0) and write(1) may park on pipes/sockets (e.g. wineserver IPC), and falling back to
-    // IR_EXIT_SYSCALL after KERNEL_PARK would double-invoke linux_x86_64_syscall().
-    if (nr != 8 && nr != 39 && nr != 102 && nr != 104 &&
-        nr != 107 && nr != 108 && nr != 110 && nr != 186 && nr != 228)
-        return 0;
     if (atomic_load_explicit(&t->task.seccomp, memory_order_relaxed) != NULL) return 0;
+    // Try-Fast uncontended FUTEX_WAIT / FUTEX_WAIT_BITSET: if *uaddr != val, return -EAGAIN directly.
+    if (nr == 202 && ((t->s.gpr[6] & 0x7fu) == 0u || (t->s.gpr[6] & 0x7fu) == 9u) && (t->s.gpr[7] & 3u) == 0) {
+        uint32_t cur = 0;
+        if (guest_copy_in(&t->process->space.memory, t->s.gpr[7], &cur, 4) == 0 && !worker.lazy_pending &&
+            cur != (uint32_t)t->s.gpr[2]) {
+            t->s.gpr[0] = (uint64_t)(int64_t)-11; // -EAGAIN
+            t->s.rip = next_pc;
+            return 1;
+        }
+        return 0;
+    }
+    int rootfs_fd = 0;
+#ifndef __wasm_atomics__
+    if (nr == 0 || nr == 1 || nr == 19 || nr == 20) {
+        const GuestFdResource *res = guest_fd_get(&t->process->files, (int)(int32_t)t->s.gpr[7]);
+        rootfs_fd = (res && res->kind == GUEST_FILE_ROOTFS);
+    }
+#endif
+    if (!wasm_aot_fast_syscall_ok_x86_64(nr, t->s.gpr[6], t->s.gpr[2], t->s.gpr[10], rootfs_fd)) return 0;
     GuestSyscall call = {
         .number = nr,
         .args = {t->s.gpr[7], t->s.gpr[6], t->s.gpr[2], t->s.gpr[10], t->s.gpr[8], t->s.gpr[9]},
@@ -703,185 +722,8 @@ static uint64_t aot_native_intrinsic(WasmProcess *self, X86CpuState *s, uint32_t
     }
 
     uint64_t ret_val = a0;
-    switch (kind) {
-    case IR_NATIVE_MEMCPY:
-    case IR_NATIVE_MEMMOVE: {
-        uint64_t dst = a0, src = a1, n = a2;
-        if (n > (UINT64_C(64) << 20)) return 0;
-        if (n && dst != src) {
-            if (guest_memory_prefix(mm, (GuestAddress){dst}, (size_t)n, GUEST_READ | GUEST_WRITE) != (size_t)n ||
-                guest_memory_prefix(mm, (GuestAddress){src}, (size_t)n, GUEST_READ) != (size_t)n || worker.lazy_pending)
-                return 0;
-            if (dst < src || dst >= src + n) {
-                for (size_t done = 0; done < (size_t)n;) {
-                    size_t pd = guest_memory_piece(mm, dst + done, (size_t)n - done);
-                    size_t ps = guest_memory_piece(mm, src + done, (size_t)n - done);
-                    size_t chunk = pd < ps ? pd : ps;
-                    if (!chunk) return 0;
-                    memmove(guest_memory_data(mm, dst + done), guest_memory_data(mm, src + done), chunk);
-                    done += chunk;
-                }
-            } else {
-                for (size_t rem = (size_t)n; rem > 0;) {
-                    size_t off_d = (size_t)((dst + rem - 1) & 0xfffu) + 1;
-                    size_t off_s = (size_t)((src + rem - 1) & 0xfffu) + 1;
-                    size_t step = off_d < off_s ? off_d : off_s;
-                    if (step > rem) step = rem;
-                    size_t at = rem - step;
-                    size_t pd = guest_memory_piece(mm, dst + at, step);
-                    size_t ps = guest_memory_piece(mm, src + at, step);
-                    if (pd < step || ps < step) return 0;
-                    memmove(guest_memory_data(mm, dst + at), guest_memory_data(mm, src + at), step);
-                    rem = at;
-                }
-            }
-        }
-        ret_val = dst;
-        break;
-    }
-    case IR_NATIVE_MEMSET: {
-        uint64_t dst = a0, n = a2;
-        int ch = (int)(a1 & 0xffu);
-        if (n > (UINT64_C(64) << 20)) return 0;
-        if (n) {
-            if (guest_memory_prefix(mm, (GuestAddress){dst}, (size_t)n, GUEST_READ | GUEST_WRITE) != (size_t)n ||
-                worker.lazy_pending)
-                return 0;
-            for (size_t done = 0; done < (size_t)n;) {
-                size_t chunk = guest_memory_piece(mm, dst + done, (size_t)n - done);
-                if (!chunk) return 0;
-                memset(guest_memory_data(mm, dst + done), ch, chunk);
-                done += chunk;
-            }
-        }
-        ret_val = dst;
-        break;
-    }
-    case IR_NATIVE_MEMCMP: {
-        uint64_t p1 = a0, p2 = a1, n = a2;
-        if (n > (UINT64_C(64) << 20)) return 0;
-        int diff = 0;
-        if (n && p1 != p2) {
-            if (guest_memory_prefix(mm, (GuestAddress){p1}, (size_t)n, GUEST_READ) != (size_t)n ||
-                guest_memory_prefix(mm, (GuestAddress){p2}, (size_t)n, GUEST_READ) != (size_t)n || worker.lazy_pending)
-                return 0;
-            for (size_t done = 0; done < (size_t)n;) {
-                size_t l1 = guest_memory_piece(mm, p1 + done, (size_t)n - done);
-                size_t l2 = guest_memory_piece(mm, p2 + done, (size_t)n - done);
-                size_t chunk = l1 < l2 ? l1 : l2;
-                if (!chunk) return 0;
-                diff = memcmp(guest_memory_data(mm, p1 + done), guest_memory_data(mm, p2 + done), chunk);
-                if (diff) break;
-                done += chunk;
-            }
-        }
-        ret_val = (uint64_t)(int64_t)diff;
-        break;
-    }
-    case IR_NATIVE_STRLEN: {
-        uint64_t p = a0;
-        size_t len = 0;
-        int found = 0;
-        while (len < (16u << 20)) {
-            size_t avail = guest_memory_piece_prefix(mm, (GuestAddress){p + len}, 65536, GUEST_READ);
-            if (!avail || worker.lazy_pending) return 0;
-            const unsigned char *h = guest_memory_data(mm, p + len);
-            const unsigned char *nul = memchr(h, 0, avail);
-            if (nul) {
-                len += (size_t)(nul - h);
-                found = 1;
-                break;
-            }
-            len += avail;
-        }
-        if (!found) return 0;
-        ret_val = len;
-        break;
-    }
-    case IR_NATIVE_WCSLEN: {
-        // Windows PE (Win64/cdecl32) uses 2-byte UTF-16 wchar_t; Linux ELF (SysV64) uses 4-byte UTF-32.
-        uint64_t p = a0;
-        size_t elem = (abi == (IR_NATIVE_ABI_SYSV64 >> 4)) ? 4u : 2u;
-        if (p & (elem - 1)) return 0;
-        size_t chars = 0;
-        int found = 0;
-        while (chars < (4u << 20)) {
-            size_t avail = guest_memory_piece_prefix(mm, (GuestAddress){p + chars * elem}, 65536, GUEST_READ);
-            if (avail < elem || worker.lazy_pending) return 0;
-            size_t count = avail / elem;
-            const unsigned char *h = guest_memory_data(mm, p + chars * elem);
-            if (elem == 2u) {
-                for (size_t i = 0; i < count; ++i) {
-                    if (h[2 * i] == 0 && h[2 * i + 1] == 0) {
-                        chars += i;
-                        found = 1;
-                        break;
-                    }
-                }
-            } else {
-                for (size_t i = 0; i < count; ++i) {
-                    if ((h[4 * i] | h[4 * i + 1] | h[4 * i + 2] | h[4 * i + 3]) == 0) {
-                        chars += i;
-                        found = 1;
-                        break;
-                    }
-                }
-            }
-            if (found) break;
-            chars += count;
-        }
-        if (!found) return 0;
-        ret_val = chars;
-        break;
-    }
-    case IR_NATIVE_MEMCHR: {
-        uint64_t p = a0, n = a2;
-        int ch = (int)(a1 & 0xffu);
-        if (n > (UINT64_C(64) << 20)) return 0;
-        ret_val = 0;
-        for (size_t done = 0; done < (size_t)n;) {
-            size_t avail = guest_memory_piece_prefix(mm, (GuestAddress){p + done}, (size_t)n - done, GUEST_READ);
-            if (!avail || worker.lazy_pending) return 0;
-            const unsigned char *h = guest_memory_data(mm, p + done);
-            const unsigned char *hit = memchr(h, ch, avail);
-            if (hit) {
-                ret_val = p + done + (size_t)(hit - h);
-                break;
-            }
-            done += avail;
-        }
-        break;
-    }
-    case IR_NATIVE_STRCMP: {
-        uint64_t p1 = a0, p2 = a1;
-        int diff = 0;
-        if (p1 != p2) {
-            size_t done = 0;
-            int ended = 0;
-            while (done < (16u << 20)) {
-                size_t l1 = guest_memory_piece_prefix(mm, (GuestAddress){p1 + done}, 65536, GUEST_READ);
-                size_t l2 = guest_memory_piece_prefix(mm, (GuestAddress){p2 + done}, 65536, GUEST_READ);
-                size_t chunk = l1 < l2 ? l1 : l2;
-                if (!chunk || worker.lazy_pending) return 0;
-                const unsigned char *h1 = guest_memory_data(mm, p1 + done);
-                const unsigned char *h2 = guest_memory_data(mm, p2 + done);
-                for (size_t i = 0; i < chunk; ++i) {
-                    if (h1[i] != h2[i] || h1[i] == 0) {
-                        diff = (int)h1[i] - (int)h2[i];
-                        ended = 1;
-                        break;
-                    }
-                }
-                if (ended) break;
-                done += chunk;
-            }
-            if (!ended) return 0;
-        }
-        ret_val = (uint64_t)(int64_t)diff;
-        break;
-    }
-    default: return 0;
-    }
+    size_t wchar_bytes = (abi == (IR_NATIVE_ABI_SYSV64 >> 4)) ? 4u : 2u;
+    if (!wasm_native_intrinsic_eval(mm, kind, a0, a1, a2, wchar_bytes, &worker.lazy_pending, &ret_val)) return 0;
     s->gpr[0] = (abi == (IR_NATIVE_ABI_CDECL32 >> 4)) ? (uint32_t)ret_val : ret_val;
     s->gpr[4] = new_sp;
     s->rip = ret_pc;
@@ -901,70 +743,11 @@ WASM_EXPORT("vmia_aot_op") uint64_t vmia_aot_op(uint32_t opcode, uint64_t a, uin
     if (aot.stats) ++aot.ops;
     return ir_wasm_op(opcode, a, b, c);
 }
-static void aot_cache_band(IrWasmContext *wasm, const WasmSpace *space, uint64_t address) {
-    uint64_t base = 0;
-    const uintptr_t *load = NULL, *store = NULL;
-    if (!wasm_space_find_high_band(space, address, &base, &load, &store)) return;
-    unsigned slot = (unsigned)((base >> IR_WASM_BAND_SHIFT) & 7);
-    wasm->bands[slot].base = base;
-    wasm->bands[slot].load = (uint32_t)(uintptr_t)load;
-    wasm->bands[slot].store = (uint32_t)(uintptr_t)store;
-}
-
 WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64_t address, uint32_t size) {
     if (aot.stats) ++aot.accesses;
-    IrWasmContext *wasm = (IrWasmContext *)(uintptr_t)context;
-    size_t bytes = size & ~(uint32_t)IR_WASM_ACCESS_STORE;
-    if (aot_running && snapshot_lazy_active(aot_running->space.memory.lazy)) {
-        if (guest_memory_ready(&aot_running->space.memory, address, bytes) < 0) return 0;
-    }
-    uint32_t host = ir_wasm_access(wasm, address, size);
-    if (!host && (size & IR_WASM_ACCESS_STORE) && aot_running) {
-        const GuestMemory *memory = &aot_running->space.memory;
-        if (guest_memory_prefix(memory, (GuestAddress){address}, bytes, GUEST_READ | GUEST_WRITE) == bytes) {
-            host = ir_wasm_access(wasm, address, size);
-            if (host) {
-                // COW promotion replaced the 64 KiB chunk's host backing: drop any stale read TLB
-                // entries for all 16 pages in the promoted chunk(s) and notify other threads/interp.
-                uint64_t start = address & ~UINT64_C(0xffff);
-                uint64_t last = (address + (bytes ? bytes - 1 : 0)) & ~UINT64_C(0xffff);
-                for (uint64_t c = start;; c += 0x10000u) {
-                    for (uint64_t off = 0; off < 0x10000u; off += 4096u) {
-                        uint64_t p = c + off;
-                        IrWasmTlb *te = &wasm->tlb[ir_wasm_tlb_slot(p)];
-                        if (te->page == (p | 1u)) {
-                            te->page = 0;
-                            te->read = 0;
-                            te->write = 0;
-                        }
-                    }
-                    if (c == last) break;
-                }
-                atomic_fetch_add_explicit(&aot_running->generation, 1, memory_order_release);
-            }
-        }
-    }
-    if (host && (address & 0xfffu) <= 4096u - bytes) {
-        IrWasmTlb *t = &wasm->tlb[ir_wasm_tlb_slot(address)];
-        uint64_t page = (address & ~UINT64_C(0xfff)) | 1u;
-        uint32_t base = host - (uint32_t)(address & 0xffffu);
-        if (t->page != page) {
-            t->page = page;
-            t->read = 0;
-            t->write = 0;
-        }
-        if (size & IR_WASM_ACCESS_STORE) {
-            t->write = base;
-            t->read = base; // write permission implies read permission
-        } else {
-            t->read = base;
-            if (!t->write && ir_wasm_access(wasm, address, (uint32_t)(bytes | IR_WASM_ACCESS_STORE)) == host)
-                t->write = base;
-        }
-    }
-    if (host && aot_running && address >= WASM_SPACE_BYTES)
-        aot_cache_band(wasm, &aot_running->space, address);
-    return host;
+    return wasm_aot_access_common((IrWasmContext *)(uintptr_t)context,
+                                  aot_running ? &aot_running->space : NULL,
+                                  aot_running ? &aot_running->generation : NULL, address, size);
 }
 
 // The translator's digest (engine/aot/ir_wasm.h) into `out` (32 bytes): what an image this module
@@ -2058,6 +1841,7 @@ static void aot_process_destroy(WasmProcess *self) {
     self->space.watch = NULL;
     free(self->aot_maps);
     free(self->jumps);
+    wasm_aot_jumps_destroy(&self->live_jumps);
     self->aot_maps = NULL, self->jumps = NULL, self->jump_slots = 0;
     self->aot_map_count = self->aot_map_capacity = 0;
 }
@@ -2086,7 +1870,7 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
     WasmProcess *self = t->process;
     const GuestWindow *window = &self->space.paged.view;
     uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
-    if (!t->aot_ctx_valid || t->aot_ctx_gen != gen || t->aot_jumps_gen != self->jumps_alloc_gen) {
+    if (!t->aot_ctx_valid || t->aot_ctx_live || t->aot_ctx_gen != gen || t->aot_jumps_gen != self->jumps_alloc_gen) {
         memset(&t->aot_ctx, 0, sizeof(t->aot_ctx));
         t->aot_ctx.load = (uint32_t)(uintptr_t)window->load;
         t->aot_ctx.store = (uint32_t)(uintptr_t)window->store;
@@ -2170,6 +1954,7 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
         t->aot_ctx_gen = gen;
         t->aot_jumps_gen = self->jumps_alloc_gen;
         t->aot_ctx_valid = 1;
+        t->aot_ctx_live = 0;
     }
     t->aot_ctx.state = (uint32_t)(uintptr_t)&t->s;
     *ran = 0;
@@ -2255,8 +2040,9 @@ static int writable(void *ctx, uint64_t pc, size_t len) {
 // Core changed what is mapped, or its permissions (core/task/exec_hooks.h): the kept blocks are
 // compared with their code again before they run (arch/ir/ir_cache.h).
 static void invalidate(void *backend, uint64_t start, size_t size) {
-    (void)start, (void)size;
-    atomic_fetch_add_explicit(&((WasmProcess *)backend)->generation, 1, memory_order_release);
+    WasmProcess *self = (WasmProcess *)backend;
+    if (start || size) wasm_aot_jumps_clear(&self->live_jumps);
+    atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
 }
 
 static void no_op(void *backend) { (void)backend; }
@@ -2489,6 +2275,48 @@ static int safe_point(WasmThread *t, const int fault[2], uint64_t address) {
 }
 
 // KernelSchedRun: one slice of the thread.
+static const WasmAotLiftOps x86_live_lift_ops = {
+    .guest = &x86_ir_guest,
+    .lift = lift,
+    .writable = writable,
+    .align_mask = 0u,
+};
+
+static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran) {
+    WasmProcess *self = t->process;
+    const GuestWindow *window = &self->space.paged.view;
+    uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
+    if (!t->aot_ctx_valid || !t->aot_ctx_live || t->aot_ctx_gen != gen || t->aot_jumps_gen != self->live_jumps.alloc_gen) {
+        wasm_aot_ctx_prepare(&t->aot_ctx, &t->s, window, self->live_jumps.entries, self->live_jumps.mask, gen, self->serial);
+        t->aot_ctx_gen = gen;
+        t->aot_jumps_gen = self->live_jumps.alloc_gen;
+        t->aot_ctx_valid = 1;
+        t->aot_ctx_live = 1;
+    }
+    t->aot_ctx.fuel = fuel;
+    if (aot.stats && tls_worker_id == 0) ++aot.calls;
+    aot_running = self;
+    aot_running_thread = t;
+    wasm_aot_call(fn, &t->aot_ctx, fuel);
+    aot_running = NULL;
+    aot_running_thread = NULL;
+    int used = fuel - t->aot_ctx.fuel;
+    *ran = used > 0 ? used : 1;
+    if (tls_worker_id == 0) aot.blocks += (uint64_t)*ran;
+    IrExit exit;
+    ir_wasm_exit(&t->aot_ctx, t->s.rip, &exit);
+    if (exit.kind == IR_EXIT_FAULT) {
+        t->aot_ctx_valid = 0;
+        return AOT_INTERPRET;
+    }
+    if (exit.kind == IR_EXIT_JUMP && t->aot_ctx.fuel > 0 && wasm_aot_jumps_lookup(&self->live_jumps, t->s.rip) != 0) {
+        if (++self->live_aot.cross_exits >= WASM_AOT_CROSS_TRIGGER &&
+            self->live_jumps.count <= IR_WASM_MODULE_BLOCKS)
+            wasm_aot_live_consolidate(&self->live_jumps, &self->live_aot, self, &x86_live_lift_ops, &aot.loaded);
+    }
+    return exit.kind == IR_EXIT_JUMP ? X86_EXIT_MISS : x86_cpu_exit(&t->s, &exit);
+}
+
 static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     (void)context;
     WasmThread *t = (WasmThread *)thread;
@@ -2523,6 +2351,14 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             kind = aot_run(t, function, SLICE_BLOCKS - blocks, &ran);
             blocks += ran > 0 ? ran - 1 : 0;
             if (worker.lazy_pending) break;
+        } else if (!aot.off && !compat && tls_worker_id == 0 && !aot.profiling) {
+            uint32_t live_fn = wasm_aot_jumps_lookup(&self->live_jumps, t->s.rip);
+            if (live_fn) {
+                int ran = 1;
+                kind = live_aot_run(t, live_fn, WASM_AOT_SLICE_BLOCKS, &ran);
+                blocks += ran > 0 ? (ran < SLICE_BLOCKS ? ran - 1 : SLICE_BLOCKS - 1) : 0;
+                if (worker.lazy_pending) break;
+            }
         }
         if (kind == AOT_INTERPRET) {
             compat = t->s.compat != 0;
@@ -2570,11 +2406,16 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 }
             }
             int chain_fuel = SLICE_BLOCKS - blocks;
-            if (aot.profiling && aot.jit_threshold && chain_fuel > 16) chain_fuel = 16;
+            int live_eligible = !aot.off && !compat && tls_worker_id == 0 && !aot.profiling;
+            if (((aot.profiling && aot.jit_threshold) || live_eligible) && chain_fuel > 16) chain_fuel = 16;
             IrExit exit;
             int ran = 1;
             kind = ir_interp_exec_chain(&t->interp, code, &t->s, &memory, &exit, chain_fuel, &ran);
-            if (aot.profiling && kind == 0 && exit.kind == IR_EXIT_JUMP && ran == 1 &&
+            if (live_eligible &&
+                wasm_aot_hit_bump(&worker.live_hits, self->serial, pc, 0u) == WASM_AOT_JIT_THRESHOLD)
+                wasm_aot_live_compile_hot(&self->live_jumps, &self->live_aot, self, &x86_live_lift_ops, pc,
+                                          &aot.loaded, NULL);
+            if (tls_worker_id == 0 && aot.profiling && kind == 0 && exit.kind == IR_EXIT_JUMP && ran == 1 &&
                 code->block->term.kind == IR_TERM_JUMP_IND && code->block->term.hint != IR_HINT_RETURN) {
                 aot_mt_lock();
                 profile_ic(self, pc, exit.pc, compat);
@@ -2740,6 +2581,7 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     (void)context;
     WasmThread *t = thread_of(task);
     WasmProcess *self = t->process;
+    wasm_aot_jumps_clear(&self->live_jumps);
     wasm_space_reset(&self->space);
     if (self->fork_lazy) {
         snapshot_lazy_destroy(self->fork_lazy);
