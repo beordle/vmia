@@ -218,17 +218,21 @@ static void *metal_function_create(void *vctx, const KernelGpuContext *gctx,
     HostMetalLibrary *hl = kernel_gpu_lookup(gctx, desc->library, VMIA_GPU_OBJ_LIBRARY);
     if (!hl || !hl->library) return NULL;
     char fname[VMIA_GPU_NAME_MAX];
+    char sname[VMIA_GPU_NAME_MAX];
     memcpy(fname, desc->name, sizeof(fname));
     fname[VMIA_GPU_NAME_MAX - 1] = '\0';
+    memcpy(sname, desc->specialized_name, sizeof(sname));
+    sname[VMIA_GPU_NAME_MAX - 1] = '\0';
     if (!fname[0]) return NULL;
     @autoreleasepool {
         NSString *ns = [NSString stringWithUTF8String:fname];
         if (!ns) return NULL;
         id<MTLFunction> fn = nil;
         NSError *err = nil;
+        MTLFunctionConstantValues *cv = nil;
         uint32_t cc = desc->const_count;
         if (cc > 0 && sizeof(*desc) + (size_t)cc * sizeof(VmiaGpuFuncConst) <= desc_bytes) {
-            MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+            cv = [MTLFunctionConstantValues new];
             const VmiaGpuFuncConst *consts = (const VmiaGpuFuncConst *)((const uint8_t *)desc + sizeof(*desc));
             for (uint32_t i = 0; i < cc; ++i) {
                 VmiaGpuFuncConst c;
@@ -241,6 +245,21 @@ static void *metal_function_create(void *vctx, const KernelGpuContext *gctx,
                     [cv setConstantValue:c.data type:(MTLDataType)c.data_type atIndex:c.index];
                 }
             }
+        }
+        if (sname[0] || desc->options) {
+            MTLFunctionDescriptor *fd = [MTLFunctionDescriptor functionDescriptor];
+            fd.name = ns;
+            if (sname[0]) fd.specializedName = [NSString stringWithUTF8String:sname];
+            if (cv) fd.constantValues = cv;
+            fd.options = (MTLFunctionOptions)desc->options;
+            @try {
+                fn = [hl->library newFunctionWithDescriptor:fd error:&err];
+            } @catch (NSException *ex) {
+                (void)ex;
+                fn = nil;
+            }
+        }
+        if (!fn && cv) {
             @try {
                 fn = [hl->library newFunctionWithName:ns constantValues:cv error:&err];
             } @catch (NSException *ex) {
@@ -291,6 +310,7 @@ static void *metal_render_pipeline_create(void *vctx, const KernelGpuContext *gc
         uint32_t cc = desc->color_count;
         if (cc > VMIA_GPU_MAX_COLOR_ATTACHMENTS) cc = VMIA_GPU_MAX_COLOR_ATTACHMENTS;
         for (uint32_t i = 0; i < cc; ++i) {
+            if (!desc->colors[i].pixel_format) continue;
             MTLRenderPipelineColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
             ca.pixelFormat = (MTLPixelFormat)desc->colors[i].pixel_format;
             ca.blendingEnabled = desc->colors[i].blending_enabled != 0;
@@ -302,7 +322,7 @@ static void *metal_render_pipeline_create(void *vctx, const KernelGpuContext *gc
                 ca.sourceAlphaBlendFactor = (MTLBlendFactor)desc->colors[i].src_alpha_factor;
                 ca.destinationAlphaBlendFactor = (MTLBlendFactor)desc->colors[i].dst_alpha_factor;
             }
-            if (desc->colors[i].write_mask) ca.writeMask = (MTLColorWriteMask)desc->colors[i].write_mask;
+            ca.writeMask = (MTLColorWriteMask)desc->colors[i].write_mask;
         }
         if (desc->depth_format) rpd.depthAttachmentPixelFormat = (MTLPixelFormat)desc->depth_format;
         if (desc->stencil_format) rpd.stencilAttachmentPixelFormat = (MTLPixelFormat)desc->stencil_format;
@@ -330,6 +350,24 @@ static void *metal_render_pipeline_create(void *vctx, const KernelGpuContext *gc
                 vd.layouts[idx].stepRate = desc->vertex_layouts[i].step_rate;
             }
             rpd.vertexDescriptor = vd;
+        }
+        if (desc->linked_function_count > 0) {
+            NSMutableArray<id<MTLFunction>> *visFns = [NSMutableArray array];
+            NSMutableArray<id<MTLFunction>> *privFns = [NSMutableArray array];
+            uint32_t lfc = desc->linked_function_count < 16 ? desc->linked_function_count : 16;
+            for (uint32_t i = 0; i < lfc; ++i) {
+                HostMetalFunction *hf = kernel_gpu_lookup(gctx, desc->linked_functions[i], VMIA_GPU_OBJ_FUNCTION);
+                if (!hf || !hf->function) continue;
+                if (desc->linked_is_private_mask & (1u << i)) [privFns addObject:hf->function];
+                else [visFns addObject:hf->function];
+            }
+            if (visFns.count > 0 || privFns.count > 0) {
+                MTLLinkedFunctions *lf = [MTLLinkedFunctions linkedFunctions];
+                if (visFns.count > 0) lf.functions = visFns;
+                if (privFns.count > 0) lf.privateFunctions = privFns;
+                rpd.fragmentLinkedFunctions = lf;
+                rpd.vertexLinkedFunctions = lf;
+            }
         }
         NSError *err = nil;
         id<MTLRenderPipelineState> pso = nil;
@@ -417,6 +455,26 @@ static void *metal_depth_stencil_create(void *vctx, const VmiaGpuDepthStencilDes
         MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
         dsd.depthCompareFunction = (desc->depth_compare <= 7u) ? (MTLCompareFunction)desc->depth_compare : MTLCompareFunctionAlways;
         dsd.depthWriteEnabled = desc->depth_write_enabled != 0;
+        if (desc->front_stencil.enabled) {
+            MTLStencilDescriptor *s = [MTLStencilDescriptor new];
+            s.stencilCompareFunction = (MTLCompareFunction)desc->front_stencil.stencil_compare;
+            s.stencilFailureOperation = (MTLStencilOperation)desc->front_stencil.stencil_failure_op;
+            s.depthFailureOperation = (MTLStencilOperation)desc->front_stencil.depth_failure_op;
+            s.depthStencilPassOperation = (MTLStencilOperation)desc->front_stencil.depth_stencil_pass_op;
+            s.readMask = desc->front_stencil.read_mask;
+            s.writeMask = desc->front_stencil.write_mask;
+            dsd.frontFaceStencil = s;
+        }
+        if (desc->back_stencil.enabled) {
+            MTLStencilDescriptor *s = [MTLStencilDescriptor new];
+            s.stencilCompareFunction = (MTLCompareFunction)desc->back_stencil.stencil_compare;
+            s.stencilFailureOperation = (MTLStencilOperation)desc->back_stencil.stencil_failure_op;
+            s.depthFailureOperation = (MTLStencilOperation)desc->back_stencil.depth_failure_op;
+            s.depthStencilPassOperation = (MTLStencilOperation)desc->back_stencil.depth_stencil_pass_op;
+            s.readMask = desc->back_stencil.read_mask;
+            s.writeMask = desc->back_stencil.write_mask;
+            dsd.backFaceStencil = s;
+        }
         id<MTLDepthStencilState> dss = [ctx->device newDepthStencilStateWithDescriptor:dsd];
         if (!dss) return NULL;
         HostMetalDepthStencil *hds = calloc(1, sizeof(*hds));
@@ -607,6 +665,16 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                     ca.storeAction = (MTLStoreAction)rp.colors[i].store_action;
                     ca.clearColor = MTLClearColorMake(rp.colors[i].clear_r, rp.colors[i].clear_g,
                                                       rp.colors[i].clear_b, rp.colors[i].clear_a);
+                    if (rp.colors[i].resolve_texture) {
+                        HostMetalTexture *rt = kernel_gpu_lookup(gctx, rp.colors[i].resolve_texture, VMIA_GPU_OBJ_TEXTURE);
+                        if (rt && rt->texture) {
+                            ca.resolveTexture = rt->texture;
+                            ca.resolveLevel = rp.colors[i].resolve_level;
+                            ca.resolveSlice = rp.colors[i].resolve_slice;
+                            if (rt->backing_buffer && written_count < 16)
+                                written_surfaces[written_count++] = rt;
+                        }
+                    }
                     if (ht->backing_buffer && written_count < 16)
                         written_surfaces[written_count++] = ht;
                 }
@@ -617,6 +685,15 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                         rpd.depthAttachment.loadAction = (MTLLoadAction)rp.depth_load_action;
                         rpd.depthAttachment.storeAction = (MTLStoreAction)rp.depth_store_action;
                         rpd.depthAttachment.clearDepth = rp.clear_depth;
+                    }
+                }
+                if (rp.stencil_texture) {
+                    HostMetalTexture *st = kernel_gpu_lookup(gctx, rp.stencil_texture, VMIA_GPU_OBJ_TEXTURE);
+                    if (st && st->texture) {
+                        rpd.stencilAttachment.texture = st->texture;
+                        rpd.stencilAttachment.loadAction = (MTLLoadAction)rp.stencil_load_action;
+                        rpd.stencilAttachment.storeAction = (MTLStoreAction)rp.stencil_store_action;
+                        rpd.stencilAttachment.clearStencil = rp.clear_stencil;
                     }
                 }
                 renc = [cb renderCommandEncoderWithDescriptor:rpd];
@@ -755,7 +832,24 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 if (!renc || hdr.size < sizeof(VmiaGpuCmdU32)) break;
                 VmiaGpuCmdU32 sr;
                 memcpy(&sr, cmd, sizeof(sr));
-                [renc setStencilReferenceValue:sr.value];
+                if (sr.reserved & 0x80000000u)
+                    [renc setStencilFrontReferenceValue:sr.value backReferenceValue:(sr.reserved & 0x7fffffffu)];
+                else
+                    [renc setStencilReferenceValue:sr.value];
+                break;
+            }
+            case VMIA_GPU_CMD_MEMORY_BARRIER: {
+                if (!renc || hdr.size < sizeof(VmiaGpuCmdBarrier)) break;
+                VmiaGpuCmdBarrier mb;
+                memcpy(&mb, cmd, sizeof(mb));
+                if (mb.scope)
+                    [renc memoryBarrierWithScope:(MTLBarrierScope)mb.scope
+                                     afterStages:(MTLRenderStages)mb.after_stages
+                                    beforeStages:(MTLRenderStages)mb.before_stages];
+                else
+                    [renc memoryBarrierWithScope:MTLBarrierScopeRenderTargets
+                                     afterStages:MTLRenderStageFragment
+                                    beforeStages:MTLRenderStageFragment];
                 break;
             }
             case VMIA_GPU_CMD_DRAW_PRIMITIVES: {
@@ -943,6 +1037,110 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
         [cb commit];
         ctx->last_cmd = cb;
         ctx->last_fence = fence_out ? *fence_out : ctx->last_fence + 1;
+        static int trace_gpu = -1;
+        static int trace_dump_count = 0;
+        static int trace_ws_big_count = 0;
+        if (trace_gpu < 0) trace_gpu = getenv("VMIA_GPU_TRACE") ? 1 : 0;
+        if (trace_gpu && written_count > 0) {
+            [cb waitUntilCompleted];
+            int is_ws_big = (written_surfaces[0] && written_surfaces[0]->width == 1280 && cmd_len > 2000);
+            for (uint32_t i = 0; i < written_count; ++i) {
+                HostMetalTexture *ht = written_surfaces[i];
+                if (!ht || !ht->backing_buffer) continue;
+                const uint32_t *px = (const uint32_t *)[ht->backing_buffer contents];
+                uint32_t nb = 0, total = ht->width * ht->height;
+                if (px && ht->pixels_size >= (uint64_t)total * 4) {
+                    for (uint32_t p = 0; p < total; ++p) if (px[p] & 0x00ffffffu) ++nb;
+                } else if (px && ht->pixels_size > 0) {
+                    const uint8_t *bp = (const uint8_t *)px;
+                    for (uint64_t p = 0; p < ht->pixels_size; ++p) if (bp[p]) ++nb;
+                }
+                fprintf(stderr, "[vmia-gpu-trace] submit cmd_len=%zu written %ux%u fmt=%u nb=%u/%u err=%s\n",
+                        cmd_len, ht->width, ht->height, (unsigned)ht->texture.pixelFormat, nb, total,
+                        cb.error ? cb.error.localizedDescription.UTF8String : "ok");
+            }
+            if (trace_dump_count < 4 || (is_ws_big && trace_ws_big_count < 2)) {
+                if (is_ws_big) trace_ws_big_count++; else trace_dump_count++;
+                const uint8_t *dp = (const uint8_t *)cmd_bytes;
+                size_t doff = 0;
+                while (dp && doff + sizeof(VmiaGpuCmdHeader) <= cmd_len) {
+                    VmiaGpuCmdHeader dh;
+                    memcpy(&dh, dp + doff, sizeof(dh));
+                    if (dh.size < sizeof(dh) || doff + dh.size > cmd_len) break;
+                    fprintf(stderr, "  cmd op=%u sz=%u", dh.op, dh.size);
+                    if (dh.op == VMIA_GPU_CMD_BEGIN_RENDER_PASS && dh.size >= sizeof(VmiaGpuCmdBeginRenderPass)) {
+                        VmiaGpuCmdBeginRenderPass rp; memcpy(&rp, dp + doff, sizeof(rp));
+                        HostMetalTexture *ct = rp.color_count ? kernel_gpu_lookup(gctx, rp.colors[0].texture, VMIA_GPU_OBJ_TEXTURE) : NULL;
+                        uint32_t c0_nz = 0;
+                        if (ct && ct->texture && ct->texture.storageMode == MTLStorageModeShared && ct->width <= 512 && ct->height <= 512) {
+                            size_t bpp = (ct->texture.pixelFormat == 25 || ct->texture.pixelFormat == 30) ? 2 : 4;
+                            size_t rbytes = ct->width * bpp;
+                            uint8_t *tmp = calloc(1, rbytes * ct->height);
+                            if (tmp) {
+                                @try {
+                                    [ct->texture getBytes:tmp bytesPerRow:rbytes fromRegion:MTLRegionMake2D(0, 0, ct->width, ct->height) mipmapLevel:0];
+                                    for (size_t bi = 0; bi < rbytes * ct->height; ++bi) if (tmp[bi]) ++c0_nz;
+                                } @catch (NSException *ex) { (void)ex; }
+                                free(tmp);
+                            }
+                        }
+                        fprintf(stderr, " rp(cc=%u c0=%u(%ux%u fmt=%u sc=%u ld=%u st=%u res=%u nz=%u) c1=%u d=%u s=%u)",
+                                rp.color_count, rp.colors[0].texture, ct ? ct->width : 0, ct ? ct->height : 0,
+                                ct && ct->texture ? (unsigned)ct->texture.pixelFormat : 0,
+                                ct && ct->texture ? (unsigned)ct->texture.sampleCount : 0,
+                                rp.colors[0].load_action, rp.colors[0].store_action, rp.colors[0].resolve_texture,
+                                c0_nz, rp.color_count > 1 ? rp.colors[1].texture : 0,
+                                rp.depth_texture, rp.stencil_texture);
+                    } else if (dh.op == VMIA_GPU_CMD_SET_VIEWPORT && dh.size >= sizeof(VmiaGpuCmdViewport)) {
+                        VmiaGpuCmdViewport v; memcpy(&v, dp + doff, sizeof(v));
+                        fprintf(stderr, " vp=(%.1f,%.1f %.1fx%.1f z=%.2f..%.2f)", v.origin_x, v.origin_y, v.width, v.height, v.znear, v.zfar);
+                    } else if (dh.op == VMIA_GPU_CMD_SET_SCISSOR && dh.size >= sizeof(VmiaGpuCmdScissor)) {
+                        VmiaGpuCmdScissor s; memcpy(&s, dp + doff, sizeof(s));
+                        fprintf(stderr, " sc=(%u,%u %ux%u)", s.x, s.y, s.width, s.height);
+                    } else if (dh.op == VMIA_GPU_CMD_DRAW_PRIMITIVES && dh.size >= sizeof(VmiaGpuCmdDrawPrimitives)) {
+                        VmiaGpuCmdDrawPrimitives d; memcpy(&d, dp + doff, sizeof(d));
+                        fprintf(stderr, " draw(type=%u start=%u cnt=%u inst=%u)", d.primitive_type, d.vertex_start, d.vertex_count, d.instance_count);
+                    } else if (dh.op == VMIA_GPU_CMD_DRAW_INDEXED && dh.size >= sizeof(VmiaGpuCmdDrawIndexed)) {
+                        VmiaGpuCmdDrawIndexed d; memcpy(&d, dp + doff, sizeof(d));
+                        HostMetalBuffer *ib = kernel_gpu_lookup(gctx, d.index_buffer, VMIA_GPU_OBJ_BUFFER);
+                        uint16_t idx4[4] = {0};
+                        if (ib && ib->buffer && d.index_buffer_offset + 8 <= ib->length)
+                            memcpy(idx4, (const uint8_t *)[ib->buffer contents] + d.index_buffer_offset, 8);
+                        fprintf(stderr, " drawIdx(type=%u cnt=%u it=%u ib=%u off=%llu inst=%u bv=%d idx=[%u,%u,%u,%u])",
+                                d.primitive_type, d.index_count, d.index_type, d.index_buffer, (unsigned long long)d.index_buffer_offset,
+                                d.instance_count, d.base_vertex, idx4[0], idx4[1], idx4[2], idx4[3]);
+                    } else if (dh.op == VMIA_GPU_CMD_SET_RENDER_PIPELINE && dh.size >= sizeof(VmiaGpuCmdHandle)) {
+                        VmiaGpuCmdHandle h; memcpy(&h, dp + doff, sizeof(h));
+                        fprintf(stderr, " pipe=%u", h.handle);
+                    } else if ((dh.op == VMIA_GPU_CMD_SET_VERTEX_BUFFER || dh.op == VMIA_GPU_CMD_SET_FRAGMENT_BUFFER) && dh.size >= sizeof(VmiaGpuCmdBindBuffer)) {
+                        VmiaGpuCmdBindBuffer b; memcpy(&b, dp + doff, sizeof(b));
+                        HostMetalBuffer *hb = kernel_gpu_lookup(gctx, b.handle, VMIA_GPU_OBJ_BUFFER);
+                        uint32_t w4[4] = {0};
+                        if (hb && hb->buffer && b.offset + 16 <= hb->length)
+                            memcpy(w4, (const uint8_t *)[hb->buffer contents] + b.offset, 16);
+                        fprintf(stderr, " buf=%u idx=%u off=%llu w=[%08x,%08x,%08x,%08x]", b.handle, b.index, (unsigned long long)b.offset, w4[0], w4[1], w4[2], w4[3]);
+                    } else if ((dh.op == VMIA_GPU_CMD_SET_VERTEX_BUFFER_OFFSET || dh.op == VMIA_GPU_CMD_SET_FRAGMENT_BUFFER_OFFSET) && dh.size >= sizeof(VmiaGpuCmdBindBuffer)) {
+                        VmiaGpuCmdBindBuffer b; memcpy(&b, dp + doff, sizeof(b));
+                        fprintf(stderr, " boff idx=%u off=%llu", b.index, (unsigned long long)b.offset);
+                    } else if ((dh.op == VMIA_GPU_CMD_SET_FRAGMENT_TEXTURE || dh.op == VMIA_GPU_CMD_SET_VERTEX_TEXTURE) && dh.size >= sizeof(VmiaGpuCmdBindSlot)) {
+                        VmiaGpuCmdBindSlot b; memcpy(&b, dp + doff, sizeof(b));
+                        HostMetalTexture *ht = kernel_gpu_lookup(gctx, b.handle, VMIA_GPU_OBJ_TEXTURE);
+                        uint32_t snb = 0;
+                        if (ht && ht->backing_buffer) {
+                            const uint32_t *spx = (const uint32_t *)[ht->backing_buffer contents];
+                            uint32_t stot = ht->width * ht->height;
+                            if (spx && ht->pixels_size >= (uint64_t)stot * 4) {
+                                for (uint32_t sp = 0; sp < stot; ++sp) if (spx[sp] & 0x00ffffffu) ++snb;
+                            }
+                        }
+                        fprintf(stderr, " tex=%u(%ux%u surf=%d nb=%u) idx=%u", b.handle, ht ? ht->width : 0, ht ? ht->height : 0, ht && ht->backing_buffer ? 1 : 0, snb, b.index);
+                    }
+                    fprintf(stderr, "\n");
+                    doff += dh.size;
+                }
+            }
+            fflush(stderr);
+        }
         return 0;
         } @catch (NSException *ex) {
             (void)ex;

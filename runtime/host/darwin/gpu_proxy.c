@@ -346,6 +346,10 @@ static void *proxy_render_pipeline_create(void *vctx, const KernelGpuContext *gc
     translated.fragment_library = srv_handle(gctx, desc->fragment_library, VMIA_GPU_OBJ_LIBRARY);
     translated.vertex_function_handle = srv_handle(gctx, desc->vertex_function_handle, VMIA_GPU_OBJ_FUNCTION);
     translated.fragment_function_handle = srv_handle(gctx, desc->fragment_function_handle, VMIA_GPU_OBJ_FUNCTION);
+    uint32_t lfc = desc->linked_function_count < 16 ? desc->linked_function_count : 16;
+    translated.linked_function_count = lfc;
+    for (uint32_t i = 0; i < lfc; ++i)
+        translated.linked_functions[i] = srv_handle(gctx, desc->linked_functions[i], VMIA_GPU_OBJ_FUNCTION);
     GpuIpcReq req = {
         .magic = GPU_IPC_MAGIC,
         .op = GPU_IPC_CREATE_RENDER_PIPELINE,
@@ -434,9 +438,12 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
             if (hdr.size >= sizeof(VmiaGpuCmdBeginRenderPass)) {
                 VmiaGpuCmdBeginRenderPass rp;
                 memcpy(&rp, cmd, sizeof(rp));
-                for (uint32_t i = 0; i < rp.color_count && i < VMIA_GPU_MAX_COLOR_ATTACHMENTS; ++i)
+                for (uint32_t i = 0; i < rp.color_count && i < VMIA_GPU_MAX_COLOR_ATTACHMENTS; ++i) {
                     rp.colors[i].texture = srv_handle(gctx, rp.colors[i].texture, VMIA_GPU_OBJ_TEXTURE);
+                    rp.colors[i].resolve_texture = srv_handle(gctx, rp.colors[i].resolve_texture, VMIA_GPU_OBJ_TEXTURE);
+                }
                 rp.depth_texture = srv_handle(gctx, rp.depth_texture, VMIA_GPU_OBJ_TEXTURE);
+                rp.stencil_texture = srv_handle(gctx, rp.stencil_texture, VMIA_GPU_OBJ_TEXTURE);
                 memcpy(cmd, &rp, sizeof(rp));
             }
             break;
