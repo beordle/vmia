@@ -59,6 +59,25 @@ static int exclusive_receiver(const KernelChannel *channel, int32_t pid) {
            channel->holders[0].pid == pid && channel->holders[0].count == 1 && holders_of(channel) == 1;
 }
 
+static void set_slot_state(KernelChannels *channels, KernelChannelSlot *slot, uint32_t next_state) {
+    uint32_t prev = slot->state;
+    if (prev == next_state) return;
+    if (prev == KERNEL_SLOT_FREE)
+        atomic_fetch_add_explicit(&channels->area->used_slots, 1, memory_order_relaxed);
+    else if (next_state == KERNEL_SLOT_FREE)
+        atomic_fetch_sub_explicit(&channels->area->used_slots, 1, memory_order_relaxed);
+    if (prev == KERNEL_SLOT_QUEUED || next_state == KERNEL_SLOT_QUEUED) {
+        KernelChannel *ch = channel_of(channels, slot->channel);
+        if (ch) {
+            if (prev == KERNEL_SLOT_QUEUED)
+                atomic_fetch_sub_explicit(&ch->queued_count, 1, memory_order_release);
+            if (next_state == KERNEL_SLOT_QUEUED)
+                atomic_fetch_add_explicit(&ch->queued_count, 1, memory_order_release);
+        }
+    }
+    slot->state = next_state;
+}
+
 static uint32_t handle_of(const KernelChannels *channels, const KernelChannel *channel) {
     return (channel->generation << HANDLE_INDEX_BITS) | ((uint32_t)(channel - channels->area->channels) + 1);
 }
@@ -241,9 +260,9 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
         case KERNEL_SLOT_TAKEN:
             drop_slot_objects(channels, slot);
             if (slot->one_way || slot->abandoned) {
-                slot->state = KERNEL_SLOT_FREE;
+                set_slot_state(channels, slot, KERNEL_SLOT_FREE);
             } else {
-                slot->state = KERNEL_SLOT_REPLIED;
+                set_slot_state(channels, slot, KERNEL_SLOT_REPLIED);
                 slot->error = -LINUX_ENOTCONN;
                 slot->length = 0;
                 wake(wakeups, slot->sender, slot->sender_host, &slot->event);
@@ -469,7 +488,7 @@ enum { MESSAGE_CALL, MESSAGE_ONE_WAY, MESSAGE_POSTED };
 static int queue_message(KernelChannels *channels, uint32_t handle, KernelChannelSlot *slot, uint64_t id,
                          uint32_t priority, int kind, const KernelChannelPart *parts, size_t count, size_t length) {
     KernelChannelArea *area = channels->area;
-    slot->state = KERNEL_SLOT_FILLING;
+    set_slot_state(channels, slot, KERNEL_SLOT_FILLING);
     slot->channel = handle;
     slot->id = id;
     slot->priority = priority;
@@ -487,12 +506,12 @@ static int queue_message(KernelChannels *channels, uint32_t handle, KernelChanne
     KernelChannel *channel = channel_of(channels, handle);
     int error = 0;
     if (!channel || channel->state == KERNEL_CHANNEL_ABORTED) {
-        slot->state = KERNEL_SLOT_FREE;
+        set_slot_state(channels, slot, KERNEL_SLOT_FREE);
         wake_slot_waiters(&wakeups, area);
         error = channel ? -LINUX_ENOTCONN : -LINUX_EBADF;
     } else {
         slot->sequence = ++area->sequence;
-        slot->state = KERNEL_SLOT_QUEUED;
+        set_slot_state(channels, slot, KERNEL_SLOT_QUEUED);
         wake_receivers(&wakeups, channel, handle);
     }
     unlock_and_wake(channels, &wakeups);
@@ -508,15 +527,10 @@ static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint6
     if (kind == MESSAGE_ONE_WAY && nonblock) {
         const unsigned max_per_channel = KERNEL_CHANNEL_SLOTS >= 1024 ? 128 : 64;
         const unsigned global_slot_reserve = KERNEL_CHANNEL_SLOTS >= 256 ? 64 : 1;
-        unsigned per_chan = 0, free_slots = 0;
-        for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) {
-            uint32_t st = channels->area->slots[i].state;
-            if (st == KERNEL_SLOT_FREE) {
-                ++free_slots;
-            } else if (st == KERNEL_SLOT_QUEUED && channels->area->slots[i].channel == handle) {
-                ++per_chan;
-            }
-        }
+        KernelChannel *ch = channel_of(channels, handle);
+        unsigned per_chan = ch ? atomic_load_explicit(&ch->queued_count, memory_order_relaxed) : 0;
+        unsigned used = atomic_load_explicit(&channels->area->used_slots, memory_order_relaxed);
+        unsigned free_slots = used < KERNEL_CHANNEL_SLOTS ? KERNEL_CHANNEL_SLOTS - used : 0;
         if (per_chan >= max_per_channel || free_slots <= global_slot_reserve) {
             kernel_channel_unlock(channels);
             return -LINUX_EAGAIN;
@@ -571,7 +585,7 @@ int64_t kernel_channel_call(KernelChannels *channels, uint32_t handle, uint64_t 
         if (slot->state == KERNEL_SLOT_QUEUED) {
             // Not received yet: withdrawn, as Linux takes back a request the daemon has not read.
             Wakeups wakeups = {0};
-            slot->state = KERNEL_SLOT_FREE;
+            set_slot_state(channels, slot, KERNEL_SLOT_FREE);
             wake_slot_waiters(&wakeups, channels->area);
             unlock_and_wake(channels, &wakeups);
             return -LINUX_EINTR;
@@ -585,12 +599,12 @@ int64_t kernel_channel_call(KernelChannels *channels, uint32_t handle, uint64_t 
         }
     }
     int64_t result = slot->error ? slot->error : (int64_t)slot->length;
-    slot->state = KERNEL_SLOT_TAKING; // ours until the copy is done
+    set_slot_state(channels, slot, KERNEL_SLOT_TAKING); // ours until the copy is done
     kernel_channel_unlock(channels);
     if (result > 0 && reply) memcpy(reply, payload_of(channels, slot), (size_t)result < capacity ? (size_t)result : capacity);
     Wakeups wakeups = {0};
     kernel_channel_lock(channels);
-    slot->state = KERNEL_SLOT_FREE;
+    set_slot_state(channels, slot, KERNEL_SLOT_FREE);
     wake_slot_waiters(&wakeups, channels->area);
     unlock_and_wake(channels, &wakeups);
     return result;
@@ -620,7 +634,7 @@ static void queue_move_message(KernelChannels *channels, KernelChannelSlot *slot
     slot->length = (uint32_t)parts_length(message.parts, message.count);
     gather(payload_of(channels, slot), message.parts, message.count);
     slot->sequence = ++channels->area->sequence;
-    slot->state = KERNEL_SLOT_QUEUED;
+    set_slot_state(channels, slot, KERNEL_SLOT_QUEUED);
 }
 
 static void move_queue_after_prefix(KernelChannelArea *area, uint32_t handle, uint64_t previous_sequence) {
@@ -780,10 +794,10 @@ static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *
                 drop_slot_objects(channels, slot);
                 // As Linux: the request fails with EIO, the read with EINVAL.
                 if (slot->one_way || slot->abandoned) {
-                    slot->state = KERNEL_SLOT_FREE;
+                    set_slot_state(channels, slot, KERNEL_SLOT_FREE);
                     wake_slot_waiters(&wakeups, channels->area);
                 } else {
-                    slot->state = KERNEL_SLOT_REPLIED;
+                    set_slot_state(channels, slot, KERNEL_SLOT_REPLIED);
                     slot->error = -LINUX_EIO;
                     wake(&wakeups, slot->sender, slot->sender_host, &slot->event);
                 }
@@ -801,7 +815,7 @@ static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *
                 // queued references owned by a worker that might exit during the copy.
                 memcpy(buffer, payload_of(channels, slot), length);
             } else {
-                slot->state = KERNEL_SLOT_TAKING;
+                set_slot_state(channels, slot, KERNEL_SLOT_TAKING);
                 kernel_channel_unlock(channels);
                 memcpy(buffer, payload_of(channels, slot), length);
                 kernel_channel_lock(channels);
@@ -809,14 +823,14 @@ static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *
             // A posted message (abandoned from the start) waits for its reply like a call, unless
             // the channel was aborted meanwhile.
             if (slot->one_way || (slot->abandoned && channel->state == KERNEL_CHANNEL_ABORTED)) {
-                slot->state = KERNEL_SLOT_FREE;
+                set_slot_state(channels, slot, KERNEL_SLOT_FREE);
                 wake_slot_waiters(&wakeups, channels->area);
             } else if (channel->state == KERNEL_CHANNEL_ABORTED) {
-                slot->state = KERNEL_SLOT_REPLIED;
+                set_slot_state(channels, slot, KERNEL_SLOT_REPLIED);
                 slot->error = -LINUX_ENOTCONN;
                 wake(&wakeups, slot->sender, slot->sender_host, &slot->event);
             } else {
-                slot->state = KERNEL_SLOT_TAKEN;
+                set_slot_state(channels, slot, KERNEL_SLOT_TAKEN);
             }
             unlock_and_wake(channels, &wakeups);
             return (int64_t)length;
@@ -866,16 +880,16 @@ int kernel_channel_reply(KernelChannels *channels, uint32_t handle, uint64_t id,
         kernel_channel_unlock(channels);
         return -LINUX_ENOENT;
     }
-    slot->state = KERNEL_SLOT_REPLYING;
+    set_slot_state(channels, slot, KERNEL_SLOT_REPLYING);
     kernel_channel_unlock(channels);
     gather(payload_of(channels, slot), parts, count);
     Wakeups wakeups = {0};
     kernel_channel_lock(channels);
     if (slot->abandoned) {
-        slot->state = KERNEL_SLOT_FREE;
+        set_slot_state(channels, slot, KERNEL_SLOT_FREE);
         wake_slot_waiters(&wakeups, channels->area);
     } else {
-        slot->state = KERNEL_SLOT_REPLIED;
+        set_slot_state(channels, slot, KERNEL_SLOT_REPLIED);
         slot->length = (uint32_t)length;
         wake(&wakeups, slot->sender, slot->sender_host, &slot->event);
     }
@@ -918,10 +932,20 @@ int kernel_channel_wait_user(KernelChannels *channels, uint32_t handle, int (*re
 }
 
 int kernel_channel_ready(KernelChannels *channels, uint32_t handle) {
+    uint32_t index = (handle & HANDLE_INDEX_MASK) - 1;
+    if (index < KERNEL_CHANNELS) {
+        KernelChannel *ch = &channels->area->channels[index];
+        if (atomic_load_explicit(&ch->state, memory_order_acquire) == KERNEL_CHANNEL_OPEN &&
+            ch->generation == (handle >> HANDLE_INDEX_BITS) &&
+            !atomic_load_explicit(&ch->queued_count, memory_order_acquire) &&
+            !ch->pending_backups && !ch->shut_error && !ch->receive_in)
+            return 0;
+    }
     kernel_channel_lock(channels);
     KernelChannel *channel = channel_of(channels, handle);
     int ready = !channel || (!channel->receive_in &&
-                             (channel->shut_error || channel->pending_backups || next_queued(channels, handle)));
+                             (channel->shut_error || channel->pending_backups ||
+                              atomic_load_explicit(&channel->queued_count, memory_order_relaxed) > 0));
     kernel_channel_unlock(channels);
     return ready;
 }
@@ -936,7 +960,7 @@ void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t 
         KernelChannelSlot *slot = &area->slots[index];
         if (slot->state == KERNEL_SLOT_FREE || slot->one_way || slot->sender != pid) continue;
         if (slot->state == KERNEL_SLOT_QUEUED || slot->state == KERNEL_SLOT_REPLIED) {
-            slot->state = KERNEL_SLOT_FREE;
+            set_slot_state(channels, slot, KERNEL_SLOT_FREE);
             freed = 1;
         } else {
             slot->abandoned = 1;
