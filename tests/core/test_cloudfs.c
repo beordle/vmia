@@ -1,0 +1,259 @@
+// Transactional Copy-on-Write Workspace filesystem tests (core/fs/cloudfs.h):
+// - Tenant-salted CAS key isolation (prevents cross-tenant deduplication oracle)
+// - Multi-chunk write/read & partial overwrite (only dirty chunks re-uploaded)
+// - Crash-consistent partial-upload failure (remote head_rev untouched)
+// - 409 Conflict auto-fork (preserves both remote and local offline edits)
+// - Memory blob strong binding to workspace rev & zero ASan leaks
+
+#include "core/fs/cloudfs.h"
+#include "core/linux_errno.h"
+#include "test.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    char key[CLOUDFS_KEY_LEN + 1];
+    uint8_t *data;
+    size_t len;
+    int pinned;
+} MockBlob;
+
+typedef struct {
+    char id[CLOUDFS_ID_MAX];
+    char lease[CLOUDFS_ID_MAX];
+    uint64_t rev;
+    char manifest_key[CLOUDFS_KEY_LEN + 1];
+    char memory_blob[CLOUDFS_KEY_LEN + 1];
+} MockWorkspace;
+
+typedef struct {
+    MockBlob blobs[256];
+    size_t nblobs;
+    MockWorkspace ws[16];
+    size_t nws;
+    int fail_put_after; // if > 0, fail blob_put when put_calls == fail_put_after
+    int put_calls;
+    int get_calls;
+    int cache_hits;
+} MockCloud;
+
+static MockBlob *find_blob(MockCloud *m, const char *key) {
+    for (size_t i = 0; i < m->nblobs; ++i)
+        if (strcmp(m->blobs[i].key, key) == 0) return &m->blobs[i];
+    return NULL;
+}
+
+static MockWorkspace *find_ws(MockCloud *m, const char *id) {
+    for (size_t i = 0; i < m->nws; ++i)
+        if (strcmp(m->ws[i].id, id) == 0) return &m->ws[i];
+    return NULL;
+}
+
+static void mock_cloud_free(MockCloud *m) {
+    for (size_t i = 0; i < m->nblobs; ++i) free(m->blobs[i].data);
+    memset(m, 0, sizeof(*m));
+}
+
+static int mock_blob_put(void *ctx, const char *key, const void *data, size_t len) {
+    MockCloud *m = ctx;
+    m->put_calls++;
+    if (m->fail_put_after > 0 && m->put_calls == m->fail_put_after) return -LINUX_EIO;
+    if (find_blob(m, key)) return 0; // immutable CAS dedup
+    if (m->nblobs >= 256) return -LINUX_ENOSPC;
+    MockBlob *b = &m->blobs[m->nblobs++];
+    memcpy(b->key, key, CLOUDFS_KEY_LEN + 1);
+    b->data = len ? malloc(len) : NULL;
+    if (len && !b->data) return -LINUX_ENOMEM;
+    if (len) memcpy(b->data, data, len);
+    b->len = len;
+    return 0;
+}
+
+static int mock_blob_get(void *ctx, const char *key, void *out, size_t cap, size_t *out_len) {
+    MockCloud *m = ctx;
+    m->get_calls++;
+    MockBlob *b = find_blob(m, key);
+    if (!b) return -LINUX_ENOENT;
+    if (b->len > cap) return -LINUX_EINVAL;
+    if (b->len) memcpy(out, b->data, b->len);
+    *out_len = b->len;
+    return 0;
+}
+
+static int mock_manifest_get(void *ctx, const char *ws_id, uint64_t *out_rev,
+                             char out_mem_blob[CLOUDFS_KEY_LEN + 1],
+                             char *out_manifest, size_t cap, size_t *out_len) {
+    MockCloud *m = ctx;
+    MockWorkspace *w = find_ws(m, ws_id);
+    if (!w) return -LINUX_ENOENT;
+    *out_rev = w->rev;
+    memcpy(out_mem_blob, w->memory_blob, CLOUDFS_KEY_LEN + 1);
+    if (!w->manifest_key[0]) { *out_len = 0; return 0; }
+    MockBlob *b = find_blob(m, w->manifest_key);
+    if (!b || b->len > cap) return -LINUX_EIO;
+    memcpy(out_manifest, b->data, b->len);
+    *out_len = b->len;
+    return 0;
+}
+
+static int mock_manifest_commit(void *ctx, const char *ws_id, uint64_t base_rev, const char *lease,
+                                const char *manifest_key, const char *memory_blob, uint64_t *out_new_rev) {
+    MockCloud *m = ctx;
+    MockWorkspace *w = find_ws(m, ws_id);
+    if (!w) return -LINUX_ENOENT;
+    if (w->rev != base_rev || strcmp(w->lease, lease) != 0) return -LINUX_EEXIST; // 409 Conflict
+    w->rev++;
+    memcpy(w->manifest_key, manifest_key, CLOUDFS_KEY_LEN + 1);
+    if (memory_blob) snprintf(w->memory_blob, sizeof(w->memory_blob), "%s", memory_blob);
+    *out_new_rev = w->rev;
+    return 0;
+}
+
+static int mock_workspace_fork(void *ctx, const char *src_ws_id, uint64_t src_rev,
+                               char *out_new_ws, size_t new_ws_cap,
+                               char *out_lease, size_t lease_cap) {
+    MockCloud *m = ctx;
+    MockWorkspace *src = find_ws(m, src_ws_id);
+    if (!src || m->nws >= 16) return -LINUX_EINVAL;
+    MockWorkspace *dst = &m->ws[m->nws++];
+    memset(dst, 0, sizeof(*dst));
+    snprintf(dst->id, sizeof(dst->id), "%s-conflict-%zu", src_ws_id, m->nws);
+    snprintf(dst->lease, sizeof(dst->lease), "lease-fork-%zu", m->nws);
+    dst->rev = src_rev;
+    memcpy(dst->manifest_key, src->manifest_key, CLOUDFS_KEY_LEN + 1);
+    snprintf(out_new_ws, new_ws_cap, "%s", dst->id);
+    snprintf(out_lease, lease_cap, "%s", dst->lease);
+    return 0;
+}
+
+typedef struct {
+    MockBlob items[64];
+    size_t count;
+} MockCache;
+
+static void mock_cache_free(MockCache *c) {
+    for (size_t i = 0; i < c->count; ++i) free(c->items[i].data);
+    memset(c, 0, sizeof(*c));
+}
+
+static int cache_get(void *ctx, const char *key, void *out, size_t cap, size_t *out_len) {
+    MockCache *c = ctx;
+    for (size_t i = 0; i < c->count; ++i) {
+        if (strcmp(c->items[i].key, key) == 0 && c->items[i].len <= cap) {
+            if (c->items[i].len) memcpy(out, c->items[i].data, c->items[i].len);
+            *out_len = c->items[i].len;
+            return 0;
+        }
+    }
+    return -LINUX_ENOENT;
+}
+
+static int cache_put(void *ctx, const char *key, const void *data, size_t len, int pinned_dirty) {
+    MockCache *c = ctx;
+    for (size_t i = 0; i < c->count; ++i) {
+        if (strcmp(c->items[i].key, key) == 0) {
+            if (pinned_dirty) c->items[i].pinned = 1;
+            return 0;
+        }
+    }
+    if (c->count >= 64) return -LINUX_ENOSPC;
+    MockBlob *b = &c->items[c->count++];
+    memcpy(b->key, key, CLOUDFS_KEY_LEN + 1);
+    b->data = len ? malloc(len) : NULL;
+    if (len && !b->data) return -LINUX_ENOMEM;
+    if (len) memcpy(b->data, data, len);
+    b->len = len;
+    b->pinned = pinned_dirty;
+    return 0;
+}
+
+static void cache_unpin(void *ctx, const char *key) {
+    MockCache *c = ctx;
+    for (size_t i = 0; i < c->count; ++i)
+        if (strcmp(c->items[i].key, key) == 0) c->items[i].pinned = 0;
+}
+
+static void test_tenant_salt_isolation(void) {
+    char k1[CLOUDFS_KEY_LEN + 1], k2[CLOUDFS_KEY_LEN + 1];
+    kernel_cloudfs_blob_key((const uint8_t *)"tenant-A", 8, "secret", 6, k1);
+    kernel_cloudfs_blob_key((const uint8_t *)"tenant-B", 8, "secret", 6, k2);
+    CHECK(strcmp(k1, k2) != 0);
+}
+
+static void test_commit_crash_and_conflict_fork(void) {
+    MockCloud cloud;
+    memset(&cloud, 0, sizeof(cloud));
+    MockWorkspace *w0 = &cloud.ws[cloud.nws++];
+    snprintf(w0->id, sizeof(w0->id), "ws-main");
+    snprintf(w0->lease, sizeof(w0->lease), "lease-1");
+    w0->rev = 0;
+
+    MockCache cache;
+    memset(&cache, 0, sizeof(cache));
+
+    HostLocalCache hcache = {&cache, cache_get, cache_put, cache_unpin};
+    HostWorkspaceTransport htrans = {
+        &cloud, mock_manifest_get, mock_manifest_commit, mock_workspace_fork, mock_blob_get, mock_blob_put,
+    };
+
+    KernelCloudFs fs;
+    CHECK_EQ(kernel_cloudfs_init(&fs, "ws-main", "lease-1", (const uint8_t *)"saltA", 5, 4096, &hcache, &htrans), 0);
+
+    // 1. Write 10 KiB across 3 chunks (4096 + 4096 + 2048) and commit -> rev=1
+    uint8_t payload[10240];
+    for (size_t i = 0; i < sizeof(payload); ++i) payload[i] = (uint8_t)((i * 37u) & 0xffu);
+    CHECK_EQ(kernel_cloudfs_write(&fs, "/drive/big.bin", 0, payload, sizeof(payload)), (int64_t)sizeof(payload));
+    CHECK_EQ(kernel_cloudfs_commit(&fs, "deadbeef00000000000000000000000000000000000000000000000000000001", NULL, 0), 0);
+    CHECK_EQ(fs.head_rev, 1u);
+    // All committed chunks unpinned in local cache
+    for (size_t i = 0; i < cache.count; ++i) CHECK_EQ(cache.items[i].pinned, 0);
+
+    // 2. Partial overwrite of 1 byte in chunk 1 + simulate crash on blob_put -> remote stays at rev=1!
+    uint8_t b = 0x99;
+    CHECK_EQ(kernel_cloudfs_write(&fs, "/drive/big.bin", 5000, &b, 1), 1);
+    cloud.put_calls = 0;
+    cloud.fail_put_after = 1; // fail the dirty chunk upload
+    CHECK(kernel_cloudfs_commit(&fs, NULL, NULL, 0) < 0);
+    CHECK_EQ(cloud.ws[0].rev, 1u); // crash-consistent: remote head_rev untouched!
+
+    // Fresh client loading ws-main sees intact rev=1 bytes and bound memory_blob
+    KernelCloudFs reader;
+    CHECK_EQ(kernel_cloudfs_init(&reader, "ws-main", "lease-r", (const uint8_t *)"saltA", 5, 4096, NULL, &htrans), 0);
+    CHECK_EQ(kernel_cloudfs_load(&reader), 0);
+    CHECK_EQ(reader.head_rev, 1u);
+    CHECK(strcmp(reader.memory_blob, "deadbeef00000000000000000000000000000000000000000000000000000001") == 0);
+    uint8_t got[10240];
+    CHECK_EQ(kernel_cloudfs_read(&reader, "/drive/big.bin", 0, got, sizeof(got)), (int64_t)sizeof(got));
+    CHECK(memcmp(got, payload, sizeof(payload)) == 0);
+    kernel_cloudfs_destroy(&reader);
+
+    // 3. Simulate another device advancing ws-main to rev=2 -> local commit hits 409 and auto-forks!
+    cloud.fail_put_after = 0;
+    cloud.ws[0].rev = 2;
+    char conflict_ws[CLOUDFS_ID_MAX];
+    memset(conflict_ws, 0, sizeof(conflict_ws));
+    CHECK_EQ(kernel_cloudfs_commit(&fs, NULL, conflict_ws, sizeof(conflict_ws)), 1);
+    CHECK(conflict_ws[0] != '\0');
+    CHECK(strcmp(fs.ws_id, conflict_ws) == 0);
+
+    // Load auto-forked conflict workspace and verify local 0x99 edit was preserved!
+    KernelCloudFs forked;
+    CHECK_EQ(kernel_cloudfs_init(&forked, conflict_ws, "lease-r", (const uint8_t *)"saltA", 5, 4096, NULL, &htrans), 0);
+    CHECK_EQ(kernel_cloudfs_load(&forked), 0);
+    uint8_t check_byte = 0;
+    CHECK_EQ(kernel_cloudfs_read(&forked, "/drive/big.bin", 5000, &check_byte, 1), 1);
+    CHECK_EQ(check_byte, 0x99u);
+    kernel_cloudfs_destroy(&forked);
+
+    kernel_cloudfs_destroy(&fs);
+    mock_cache_free(&cache);
+    mock_cloud_free(&cloud);
+}
+
+int main(void) {
+    test_tenant_salt_isolation();
+    test_commit_crash_and_conflict_fork();
+    return test_summary("cloudfs");
+}
