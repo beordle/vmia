@@ -364,6 +364,9 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     end_freeze_locked(sched);
     wake_ready_locked(sched);
     KernelSchedThread *thread = sched->runnable;
+    if (worker_id != 0) {
+        while (thread && thread->pin_worker0) thread = thread->next;
+    }
     if (!thread) {
         *deadline_ns = sched->timers ? sched->timers->deadline_ns : -1;
         // A word that moved since the look (a callback's change of another's): the host only looks.

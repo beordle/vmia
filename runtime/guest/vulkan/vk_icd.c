@@ -174,7 +174,7 @@ static int transport_open(VkTransport *t) {
         sys_close(t->fd);
         return -1;
     }
-    struct { uint32_t handle, pad; uint64_t offset; } m = {blob.bo_handle, 0, 0};
+    struct { uint64_t offset; uint32_t handle, pad; } m = {0, blob.bo_handle, 0};
     if (sys_ioctl(t->fd, IOCTL_VIRTGPU_MAP, &m) < 0) {
         sys_close(t->fd);
         return -1;

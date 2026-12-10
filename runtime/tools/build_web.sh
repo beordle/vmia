@@ -81,7 +81,7 @@ else
 fi
 cp "$runtime/embed/web/index.html" "$runtime/embed/web/page.mjs" "$runtime/embed/web/worker.mjs" \
     "$runtime/embed/web/desktop.mjs" "$runtime/embed/web/screen.mjs" "$runtime/embed/web/keys.mjs" \
-    "$runtime/embed/web/gl.mjs" "$runtime/embed/web/webgpu_gl.mjs" "$runtime/embed/web/audio.mjs" \
+    "$runtime/embed/web/gl.mjs" "$runtime/embed/web/webgpu_gl.mjs" "$runtime/embed/web/webgpu_vk.mjs" "$runtime/embed/web/audio.mjs" \
     "$runtime/embed/web/translator.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/js/vmia.mjs" \
     "$runtime/embed/js/postcopy.mjs" \
     "$runtime/embed/js/mt_worker.mjs" "$runtime/embed/js/net.mjs" "$out/"

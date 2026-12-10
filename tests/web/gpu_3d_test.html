@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>VMIA Alpine 3D Neon Cube — Vulkan &amp; GLES3 Assertion Test</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px; min-height: 100vh;
+    background: #0b1020; color: #e2e8f0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    border-bottom: 1px solid #1e293b; padding-bottom: 12px;
+  }
+  h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
+  .pill {
+    padding: 4px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: #1e293b; color: #94a3b8;
+  }
+  .pill.pass { background: #064e3b; color: #34d399; }
+  .pill.fail { background: #7f1d1d; color: #fca5a5; }
+  main {
+    display: grid; grid-template-columns: 640px 1fr; gap: 20px; align-items: start;
+  }
+  @media (max-width: 1024px) { main { grid-template-columns: 1fr; } }
+  .stage {
+    background: #070b17; border: 1px solid #1e293b; border-radius: 10px;
+    padding: 12px; display: flex; flex-direction: column; gap: 10px;
+  }
+  canvas {
+    width: 640px; height: 480px; max-width: 100%; border-radius: 6px;
+    background: #050814; display: block; outline: none;
+  }
+  .hint { font-size: 12px; color: #94a3b8; display: flex; justify-content: space-between; }
+  .panel {
+    background: #0f172a; border: 1px solid #1e293b; border-radius: 10px;
+    padding: 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .panel h2 { margin: 0; font-size: 14px; color: #cbd5e1; }
+  .check {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 10px; border-radius: 6px; background: #1e293b66; font-size: 13px;
+  }
+  .badge {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 4px;
+    background: #334155; color: #cbd5e1;
+  }
+  .badge.pass { background: #065f46; color: #6ee7b7; }
+  .badge.fail { background: #991b1b; color: #fecaca; }
+  .badge.skip { background: #78350f; color: #fde68a; }
+  pre#log {
+    margin: 0; padding: 10px; background: #020617; border: 1px solid #1e293b;
+    border-radius: 6px; font-size: 11.5px; line-height: 1.45; color: #94a3b8;
+    max-height: 220px; overflow: auto; white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <h1>VMIA Alpine Linux 3D Neon Cube — GPU / Vulkan 端到端断言页</h1>
+    <div id="overall" class="pill">RUNNING…</div>
+  </header>
+
+  <main>
+    <div class="stage">
+      <canvas id="screen" width="640" height="480" tabindex="0"></canvas>
+      <div class="hint">
+        <span>操作：点击画布后按 <b>WASD / 方向键</b> 移动 3D 立方体，<b>空格</b> 加速旋转</span>
+        <span id="status">正在加载 vmia.wasm…</span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>实时断言检查（Assertions）</h2>
+      <div class="check"><span>A1. Alpine Linux + vmia.wasm 启动</span><span id="c-boot" class="badge">WAIT</span></div>
+      <div class="check"><span>A2. Vulkan ICD 清单与 libvulkan_vmia.so 自动挂载</span><span id="c-icd" class="badge">WAIT</span></div>
+      <div class="check"><span>A3. Vulkan 1.1 设备枚举与 SPIR-V 计算管线</span><span id="c-vk" class="badge">WAIT</span></div>
+      <div class="check"><span>A4. EGL + GLES 3.0 3D 着色器管线初始化</span><span id="c-gles" class="badge">WAIT</span></div>
+      <div class="check"><span>A5. Wayland 零拷贝 dma-buf 3D 帧呈现 (≥10 帧)</span><span id="c-wl" class="badge">WAIT</span></div>
+      <h2>Guest 输出日志</h2>
+      <pre id="log"></pre>
+    </div>
+  </main>
+
+<script type="module">
+import {evdevKey} from './keys.mjs';
+
+const canvas = document.getElementById('screen');
+const logEl = document.getElementById('log');
+const statusEl = document.getElementById('status');
+const overallEl = document.getElementById('overall');
+
+const checks = {
+  boot: 'WAIT',
+  icd: 'WAIT',
+  vk: 'WAIT',
+  gles: 'WAIT',
+  wl: 'WAIT',
+};
+const meta = { vkDevice: '', glesRenderer: '', backend: '', frames: 0, errors: [] };
+
+function updateUI() {
+  for (const [k, v] of Object.entries(checks)) {
+    const el = document.getElementById(`c-${k}`);
+    if (!el) continue;
+    el.textContent = v;
+    el.className = 'badge ' + (v === 'PASS' ? 'pass' : v.startsWith('SKIP') ? 'skip' : v === 'WAIT' ? '' : 'fail');
+  }
+  const vals = Object.values(checks);
+  const failed = vals.filter(v => v.startsWith('FAIL')).length;
+  const done = vals.every(v => v !== 'WAIT');
+  const allPassed = done && failed === 0;
+  if (failed > 0) {
+    overallEl.textContent = `FAIL (${failed} failed)`;
+    overallEl.className = 'pill fail';
+  } else if (allPassed) {
+    overallEl.textContent = 'ALL ASSERTIONS PASSED';
+    overallEl.className = 'pill pass';
+  }
+  window.__VMIA_3D_ASSERT__ = {
+    done,
+    allPassed,
+    failed,
+    checks: {...checks},
+    meta: {...meta},
+  };
+}
+updateUI();
+
+let lineBuf = '';
+const dec = new TextDecoder();
+function handleLine(line) {
+  logEl.textContent += line + '\n';
+  logEl.scrollTop = logEl.scrollHeight;
+  if (line === 'ASSERT_ALPINE_BOOT=PASS') checks.boot = 'PASS';
+  else if (line === 'ASSERT_VK_ICD_JSON=PASS') checks.icd = 'PASS';
+  else if (line.startsWith('ASSERT_VK_ICD_JSON=')) checks.icd = line.split('=')[1];
+  else if (line.startsWith('ASSERT_VK_DEVICE=')) meta.vkDevice = line.slice('ASSERT_VK_DEVICE='.length);
+  else if (line === 'ASSERT_VK_COMPUTE=PASS') checks.vk = 'PASS';
+  else if (line.startsWith('ASSERT_VK_COMPUTE=')) checks.vk = line.split('=')[1];
+  else if (line.startsWith('ASSERT_GLES_RENDERER=')) meta.glesRenderer = line.slice('ASSERT_GLES_RENDERER='.length);
+  else if (line === 'ASSERT_GLES_3D_RENDER=PASS') checks.gles = 'PASS';
+  else if (line.startsWith('ASSERT_GLES_3D_RENDER=')) checks.gles = line.split('=')[1];
+  else if (line === 'ASSERT_FRAME_COUNT=10') { meta.frames = 10; checks.wl = 'PASS'; }
+  else if (line.startsWith('ASSERT_WAYLAND_DMABUF=FAIL')) checks.wl = line.split('=')[1];
+  updateUI();
+}
+
+const worker = new Worker('./worker.mjs', {type: 'module'});
+worker.onmessage = ({data}) => {
+  if (data.type === 'output') {
+    lineBuf += dec.decode(data.bytes, {stream: true});
+    const parts = lineBuf.split('\n');
+    lineBuf = parts.pop();
+    for (const p of parts) if (p.trim()) handleLine(p.trim());
+  } else if (data.type === 'status') {
+    statusEl.textContent = data.text;
+    meta.backend = data.text;
+    updateUI();
+  } else if (data.type === 'error') {
+    meta.errors.push(data.text);
+    handleLine('ERROR: ' + data.text);
+  }
+};
+worker.onerror = e => {
+  meta.errors.push(e.message || String(e));
+  handleLine('WORKER_ERROR: ' + (e.message || e));
+};
+
+const offscreen = canvas.transferControlToOffscreen();
+worker.postMessage({
+  type: 'start',
+  gui: ['/usr/bin/vk_3d_game'],
+  gpu: 'auto',
+  aot: 'off',
+  canvas: offscreen,
+  width: 640,
+  height: 480,
+  ratio: 1,
+}, [offscreen]);
+
+// Forward keyboard controls (WASD / Arrows / Space) to the Wayland 3D game
+for (const ev of ['keydown', 'keyup']) {
+  canvas.addEventListener(ev, e => {
+    const code = evdevKey(e.code);
+    if (!code) return;
+    e.preventDefault();
+    worker.postMessage({type: 'key', code, down: ev === 'keydown'});
+  });
+}
+canvas.focus();
+</script>
+</body>
+</html>
