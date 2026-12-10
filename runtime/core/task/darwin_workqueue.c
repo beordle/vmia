@@ -364,15 +364,16 @@ static DarwinWorkqueueEvent *pending_event(KernelProcess *process) {
             uint64_t workloop = queue->events[i].workloop;
             if (mgr_busy && is_event_manager_event(&queue->events[i].event, workloop)) continue;
             if (workloop_is_busy(process, workloop)) continue;
-            if (queue->events[i].event.filter == EVFILT_WORKLOOP && queue->events[i].event.ext[1] &&
-                (queue->events[i].event.ext[2] & queue->events[i].event.ext[3] & UINT64_C(1))) {
+            if (queue->events[i].event.filter == EVFILT_WORKLOOP && queue->events[i].event.ext[1]) {
+                uint64_t guard = queue->events[i].event.ext[2] & UINT64_C(0x600000001);
                 uint64_t current = 0;
-                if (!guest_copy_in(process->memory, queue->events[i].event.ext[1], &current, sizeof(current)) &&
-                    !(current & UINT64_C(1))) {
-                    // DISPATCH_QUEUE_ENQUEUED (bit 0) was already cleared in userspace;
-                    // dispatching a servicer now would trip libdispatch "Invalid wlh state".
-                    // Other dq_state bits (QoS override, waiter, owner) may legitimately change
-                    // while bit 0 remains set, so only drop when bit 0 is clear.
+                if (guard &&
+                    !guest_copy_in(process->memory, queue->events[i].event.ext[1], &current, sizeof(current)) &&
+                    ((current ^ queue->events[i].event.ext[3]) & guard)) {
+                    // DISPATCH_QUEUE_ENQUEUED (bit 0) or DISPATCH_QUEUE_ROLE_MASK (bits 37-38)
+                    // changed in userspace since NOTE_WL_REQUEST was registered; dispatching a
+                    // servicer now would trip libdispatch "Invalid wlh state".
+                    // Other dq_state bits (QoS override, waiter, owner) may legitimately change.
                     queue->events[i].pending = 0;
                     continue;
                 }
@@ -466,7 +467,9 @@ static void consume_event(KernelProcess *process, DarwinWorkqueueEvent *event) {
         *event = (DarwinWorkqueueEvent){0};
         event_trim_high_water(&process->darwin.workqueue);
     } else {
-        if (event->event.flags & EV_CLEAR || event->event.filter == EVFILT_MEMORYSTATUS) event->pending = 0;
+        if ((event->event.flags & EV_CLEAR) || event->event.filter == EVFILT_MEMORYSTATUS ||
+            event->event.filter == EVFILT_WORKLOOP)
+            event->pending = 0;
         if (event->event.filter == EVFILT_MEMORYSTATUS) event->event.fflags = 0;
         if (event->event.filter == EVFILT_MACHPORT) {
             const DarwinPort *port = kernel_darwin_receive_port(&process->darwin, (uint32_t)event->event.ident);
