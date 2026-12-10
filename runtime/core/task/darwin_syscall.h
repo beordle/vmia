@@ -65,6 +65,7 @@ typedef struct {
     uint64_t id;
     uint64_t dq_addr;
     unsigned spawning;
+    uint32_t event_count;
 } DarwinWorkloop;
 
 typedef struct {
