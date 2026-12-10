@@ -111,18 +111,19 @@ const server = createServer((request, response) => {
     return fail(400, 'bad path');
   }
 
-  // Minimal WebRTC signaling endpoint: PUT/GET /signal/:room/(offer|answer).
-  const sigMatch = /^\/signal\/([A-Za-z0-9_-]{1,64})\/(offer|answer)$/.exec(path);
+  // Minimal WebRTC signaling endpoint: PUT/GET /signal/:room/(offer|answer|ice-src|ice-dst).
+  const sigMatch = /^\/signal\/([A-Za-z0-9_-]{1,64})\/(offer|answer|ice-src|ice-dst)$/.exec(path);
   if (sigMatch) {
     const [, room, slot] = sigMatch;
-    if (request.method === 'PUT') {
+    if (request.method === 'PUT' || request.method === 'POST') {
       const chunks = [];
       request.on('data', c => chunks.push(c));
       request.on('end', () => {
         const body = Buffer.concat(chunks).toString('utf8');
         let entry = signalRooms.get(room);
-        if (!entry || slot === 'offer') entry = {offer: null, answer: null, ts: Date.now()};
-        entry[slot] = body;
+        if (!entry || slot === 'offer') entry = {offer: null, answer: null, 'ice-src': [], 'ice-dst': [], ts: Date.now()};
+        if (slot === 'ice-src' || slot === 'ice-dst') entry[slot].push(JSON.parse(body));
+        else entry[slot] = body;
         entry.ts = Date.now();
         signalRooms.set(room, entry);
         response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
@@ -132,11 +133,18 @@ const server = createServer((request, response) => {
     }
     if (request.method === 'GET') {
       const entry = signalRooms.get(room);
-      if (!entry || !entry[slot]) return fail(404, 'waiting');
+      if (slot === 'ice-src' || slot === 'ice-dst') {
+        response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+        return response.end(JSON.stringify(entry ? entry[slot] : []));
+      }
+      if (!entry || !entry[slot]) {
+        response.writeHead(204, headers);
+        return response.end();
+      }
       response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
       return response.end(entry[slot]);
     }
-    return fail(405, 'GET or PUT');
+    return fail(405, 'GET, POST, or PUT');
   }
 
   // Built-in /cos/* object store endpoint for live snapshot migration (PUT, GET/HEAD with 206 Range + ETag).

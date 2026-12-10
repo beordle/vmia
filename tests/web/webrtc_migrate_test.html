@@ -126,70 +126,100 @@ function updateUI() {
 }
 updateUI();
 
+const autoRun = new URLSearchParams(location.search).get('auto') === '1';
 const dec = new TextDecoder();
 function appendLog(el, line) {
   el.textContent += line + '\n';
   el.scrollTop = el.scrollHeight;
 }
 
-// 1. Start Source Worker running /usr/bin/mig_counter
-const srcWorker = new Worker('./worker.mjs', {type: 'module'});
-let srcBuf = '';
-srcWorker.onmessage = ({data}) => {
-  if (data.type === 'output') {
-    srcBuf += dec.decode(data.bytes, {stream: true});
-    const parts = srcBuf.split('\n');
-    srcBuf = parts.pop();
-    for (const raw of parts) {
-      const line = raw.trim();
-      if (!line) continue;
-      appendLog(srcLog, line);
-      const im = /^INIT_CHECKSUM=([0-9a-f]+)/.exec(line);
-      if (im) expectedChecksum = im[1];
-      const tm = /^TICK=(\d+)\s+CHECKSUM=([0-9a-f]+)\s+OK=1/.exec(line);
-      if (tm) {
-        srcLastTick = Number(tm[1]);
-        if (srcLastTick >= 2 && checks.m1 === 'WAIT') {
-          checks.m1 = 'PASS';
-          btnMigrate.disabled = false;
-          updateUI();
-          // Auto-trigger live WebRTC P2P migration at tick 3 for automated verification!
-          if (!migrated) triggerMigration();
+let srcWorker = null;
+let dstWorker = null;
+
+function startSource() {
+  if (srcWorker) { try { srcWorker.terminate(); } catch {} }
+  if (dstWorker) { try { dstWorker.terminate(); } catch {} }
+  if (rtcServer) { try { rtcServer.close(); } catch {} rtcServer = null; }
+  srcLog.textContent = '';
+  dstLog.textContent = '';
+  srcStatus.textContent = '启动中…';
+  dstStatus.textContent = '等待点击「立即 WebRTC 热迁移」…';
+  metricsEl.textContent = '源端 Alpine 进程运行中，随时点击右上角按钮触发 WebRTC P2P 热迁移';
+  expectedChecksum = '';
+  srcLastTick = 0;
+  snapTick = 0;
+  migrated = false;
+  snapBytes = null;
+  for (const k of Object.keys(checks)) checks[k] = 'WAIT';
+  overallEl.textContent = 'RUNNING…';
+  overallEl.className = 'pill';
+  btnMigrate.textContent = '⚡ 立即 WebRTC 热迁移';
+  btnMigrate.disabled = true;
+  updateUI();
+
+  srcWorker = new Worker('./worker.mjs', {type: 'module'});
+  let srcBuf = '';
+  srcWorker.onerror = e => appendLog(srcLog, 'WORKER_ERROR: ' + (e.message || e));
+  srcWorker.onmessage = ({data}) => {
+    if (data.type === 'output') {
+      srcBuf += dec.decode(data.bytes, {stream: true});
+      const parts = srcBuf.split('\n');
+      srcBuf = parts.pop();
+      for (const raw of parts) {
+        const line = raw.trim();
+        if (!line) continue;
+        appendLog(srcLog, line);
+        const im = /^INIT_CHECKSUM=([0-9a-f]+)/.exec(line);
+        if (im) expectedChecksum = im[1];
+        const tm = /^TICK=(\d+)\s+CHECKSUM=([0-9a-f]+)\s+OK=1/.exec(line);
+        if (tm) {
+          srcLastTick = Number(tm[1]);
+          if (srcLastTick >= 1 && checks.m1 === 'WAIT') {
+            checks.m1 = 'PASS';
+            btnMigrate.disabled = false;
+            updateUI();
+            if (autoRun && !migrated) triggerMigration();
+          }
         }
       }
+    } else if (data.type === 'status' || data.type === 'ready') {
+      srcStatus.textContent = data.text;
+    } else if (data.type === 'snapshot') {
+      snapBytes = data.bytes;
+      snapTick = srcLastTick;
+      srcWorker.terminate(); // Source VM hands off execution cleanly to Target VM
+      checks.m2 = 'PASS';
+      srcStatus.textContent = `已冻结快照 @ tick=${snapTick} (${(snapBytes.byteLength / 1024).toFixed(1)} KiB)`;
+      updateUI();
+      startWebRTCMigration(snapBytes);
+    } else if (data.type === 'error') {
+      appendLog(srcLog, 'ERROR: ' + data.text);
+      if (checks.m2 === 'WAIT') checks.m2 = 'FAIL';
+      updateUI();
     }
-  } else if (data.type === 'status' || data.type === 'ready') {
-    srcStatus.textContent = data.text;
-  } else if (data.type === 'snapshot') {
-    snapBytes = data.bytes;
-    snapTick = srcLastTick;
-    srcWorker.terminate(); // Source VM hands off execution cleanly to Target VM
-    checks.m2 = 'PASS';
-    srcStatus.textContent = `已冻结快照 @ tick=${snapTick} (${(snapBytes.byteLength / 1024).toFixed(1)} KiB)`;
-    updateUI();
-    startWebRTCMigration(snapBytes);
-  } else if (data.type === 'error') {
-    appendLog(srcLog, 'ERROR: ' + data.text);
-    if (checks.m2 === 'WAIT') checks.m2 = 'FAIL';
-    updateUI();
-  }
-};
+  };
 
-srcWorker.postMessage({
-  type: 'start',
-  gpu: false,
-  aot: 'off',
-  command: ['/usr/bin/mig_counter'],
-});
+  srcWorker.postMessage({
+    type: 'start',
+    gpu: false,
+    aot: 'off',
+    command: ['/usr/bin/mig_counter'],
+  });
+}
 
 function triggerMigration() {
-  if (migrated) return;
+  if (migrated) {
+    startSource();
+    return;
+  }
   migrated = true;
   btnMigrate.disabled = true;
+  btnMigrate.textContent = '迁移中…';
   srcStatus.textContent = `正在冻结快照 (tick=${srcLastTick})…`;
   srcWorker.postMessage({type: 'snapshot'});
 }
 btnMigrate.addEventListener('click', triggerMigration);
+startSource();
 
 async function startWebRTCMigration(bytes) {
   const room = 'mig-' + Math.random().toString(36).slice(2, 8);
@@ -224,7 +254,8 @@ async function startWebRTCMigration(bytes) {
     const ch = new MessageChannel();
     client.attachPort(ch.port1);
 
-    const dstWorker = new Worker('./worker.mjs', {type: 'module'});
+    dstWorker = new Worker('./worker.mjs', {type: 'module'});
+    dstWorker.onerror = e => appendLog(dstLog, 'WORKER_ERROR: ' + (e.message || e));
     let dstBuf = '';
     dstWorker.onmessage = ({data}) => {
       if (data.type === 'output') {
@@ -245,6 +276,8 @@ async function startWebRTCMigration(bytes) {
               const st = client.stats();
               if (st.fetchOps > 0) checks.m4 = 'PASS';
               dstStatus.textContent = `续跑成功！tick=${dstTick} (从 tick=${snapTick} 无缝接管, ${dt}ms)`;
+              btnMigrate.textContent = '🔄 重新开始新一轮迁移';
+              btnMigrate.disabled = false;
               metricsEl.textContent =
                 `WebRTC P2P (${st.iceType}) · 房间 ${room} · 快照 ${(st.totalSize / 1024).toFixed(0)} KiB · ` +
                 `首包 ${(st.headSize / 1024).toFixed(0)} KiB · P2P 按需拉页 ${st.fetchOps} 次 (${(st.fetchBytes / 1024).toFixed(0)} KiB) · 耗时 ${dt}ms`;

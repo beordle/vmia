@@ -23,19 +23,38 @@ function readLe64(buf, offset) {
   return new DataView(buf.buffer, buf.byteOffset + offset, 8).getBigUint64(0, true);
 }
 
-async function waitIceComplete(pc, timeoutMs = 2000) {
-  if (pc.iceGatheringState === 'complete') return;
-  await new Promise(resolve => {
-    const timer = setTimeout(resolve, timeoutMs);
-    const onState = () => {
-      if (pc.iceGatheringState === 'complete') {
-        clearTimeout(timer);
-        pc.removeEventListener('icegatheringstatechange', onState);
-        resolve();
-      }
-    };
-    pc.addEventListener('icegatheringstatechange', onState);
+function startTrickleIce(pc, signalBase, room, localSlot, remoteSlot) {
+  pc.addEventListener('icecandidate', ev => {
+    if (!ev.candidate) return;
+    fetch(`${signalBase}/${encodeURIComponent(room)}/${localSlot}`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(ev.candidate),
+    }).catch(() => {});
   });
+  let seen = 0;
+  let stopped = false;
+  (async () => {
+    while (!stopped && pc.connectionState !== 'connected' && pc.connectionState !== 'closed') {
+      try {
+        const res = await fetch(`${signalBase}/${encodeURIComponent(room)}/${remoteSlot}`);
+        if (res.ok) {
+          const list = await res.json();
+          while (seen < list.length) {
+            const cand = list[seen++];
+            if (pc.remoteDescription) {
+              try { await pc.addIceCandidate(cand); } catch {}
+            } else {
+              seen--;
+              break;
+            }
+          }
+        }
+      } catch {}
+      await new Promise(r => setTimeout(r, 100));
+    }
+  })();
+  return () => { stopped = true; };
 }
 
 async function sendChunked(dc, bytes) {
@@ -51,7 +70,7 @@ async function pollSignal(url, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const res = await fetch(url);
-    if (res.ok) return await res.json();
+    if (res.status === 200) return await res.json();
     await new Promise(r => setTimeout(r, 120));
   }
   throw new Error(`WebRTC signaling timeout waiting for ${url}`);
@@ -163,8 +182,8 @@ export async function servePostCopyWebRTC(snapshotBytes, {
     }
   };
 
+  const stopIce = startTrickleIce(pc, signalBase, room, 'ice-src', 'ice-dst');
   await pc.setLocalDescription(await pc.createOffer());
-  await waitIceComplete(pc);
 
   const offerRes = await fetch(`${signalBase}/${encodeURIComponent(room)}/offer`, {
     method: 'PUT',
@@ -182,7 +201,7 @@ export async function servePostCopyWebRTC(snapshotBytes, {
     room,
     done,
     stats: () => ({fetchOps, fetchBytes, iceType, total, headLen}),
-    close: () => { try { dc.close(); } catch {} try { pc.close(); } catch {} },
+    close: () => { stopIce(); try { dc.close(); } catch {} try { pc.close(); } catch {} },
   };
 }
 
@@ -222,9 +241,9 @@ export async function connectPostCopyWebRTC({
     };
   });
 
+  const stopIce = startTrickleIce(pc, signalBase, room, 'ice-dst', 'ice-src');
   await pc.setRemoteDescription(offer);
   await pc.setLocalDescription(await pc.createAnswer());
-  await waitIceComplete(pc);
 
   const ansRes = await fetch(`${signalBase}/${encodeURIComponent(room)}/answer`, {
     method: 'PUT',
@@ -234,6 +253,7 @@ export async function connectPostCopyWebRTC({
   if (!ansRes.ok) throw new Error(`signaling PUT answer failed: HTTP ${ansRes.status}`);
 
   const dc = await dcPromise;
+  stopIce();
   if (dc.readyState !== 'open') {
     await new Promise((res, rej) => {
       dc.addEventListener('open', res, {once: true});
