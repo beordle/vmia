@@ -154,6 +154,7 @@ core/task/ptrace.c
 core/task/remote.c
 core/task/observe.c
 core/task/seccomp.c
+core/fs/binfmt_misc.c
 core/task/sys_exec.c
 core/task/execve.c
 core/task/sys_signal.c

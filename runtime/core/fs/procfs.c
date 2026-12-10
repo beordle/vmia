@@ -591,9 +591,10 @@ static size_t sys_names(const char **names) {
     for (size_t i = 0; i < sizeof(identity_files) / sizeof(identity_files[0]); ++i)
         if (!strncmp(identity_files[i].name, "sys/", 4)) names[count++] = identity_files[i].name;
     names[count++] = "sys/fs/lease-break-time";
+    names[count++] = "sys/fs/binfmt_misc/status";
     return count;
 }
-enum { SYS_NAMES = sizeof(fixed_files) / sizeof(fixed_files[0]) + sizeof(identity_files) / sizeof(identity_files[0]) + 1 };
+enum { SYS_NAMES = sizeof(fixed_files) / sizeof(fixed_files[0]) + sizeof(identity_files) / sizeof(identity_files[0]) + 2 };
 
 // The name below `directory` that `name` starts with, as its length, or 0 when it is not below.
 static size_t below(const char *directory, const char *name) {
