@@ -847,6 +847,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
         // System instructions: NOP/HINT, DMB/DSB/ISB/CLREX, DC ZVA, IC IVAU, MRS, MSR
         if ((insn & 0xffc00000u) == 0xd5000000u) {
             // Hints (NOP, YIELD, WFE, WFI, SEV, SEVL, BTI, PACIASP/AUTIASP hints) & Barriers (CLREX, DSB, DMB, ISB)
+            if (insn == 0xd503203fu || insn == 0xd503205fu || insn == 0xd503207fu) b->spin_hint = 1; // YIELD/WFE/WFI
             if ((insn & 0xfffff01fu) == 0xd503201fu || (insn & 0xfffff000u) == 0xd5033000u) return 0;
             // IC IVAU / DC CVAU / DC CIVAC -> NOP in IR interpreter
             if ((insn & 0xffffffe0u) == 0xd50b7520u || (insn & 0xffffffe0u) == 0xd50b7b20u ||

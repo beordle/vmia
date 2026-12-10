@@ -269,6 +269,7 @@ typedef struct IrBlock {
     uint32_t op_cap, insn_cap;
     uint8_t compat;    // 1 when guest addresses are 32-bit (< 4 GiB)
     uint8_t native_fn; // IR_NATIVE_* | IR_NATIVE_ABI_* for libc/msvcrt intrinsic fast path
+    uint8_t spin_hint; // 1 when the block contains an explicit spin-wait hint (PAUSE / YIELD / WFE)
     int oom; // an allocation failed: the block is not usable
 } IrBlock;
 

@@ -1002,6 +1002,8 @@ static void lift_insn(Lift *l) {
             IrValue a = lift_read_reg(l, X86_RAX, v), b = lift_read_reg(l, 8, v);
             lift_write_reg(l, X86_RAX, v, b);
             lift_write_reg(l, 8, v, a);
+        } else if (l->rep == 0xf3u) { // PAUSE
+            l->b->spin_hint = 1;
         }
         return; // NOP, PAUSE
     case 0x98:
