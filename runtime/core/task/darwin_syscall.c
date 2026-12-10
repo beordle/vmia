@@ -1960,6 +1960,8 @@ static void darwin_mach_forget_unreferenced(DarwinAbiState *state, DarwinPort *p
     if (port->kind != DARWIN_PORT_REMOTE || port->send_refs || port->send_once_refs) return;
     for (size_t i = 0; i < 3; ++i)
         if (state->registered_ports[i] == port->name) return;
+    if (port->counted_sender && port->channel && state->channels)
+        kernel_channel_sender_drop(state->channels, port->channel);
     *port = (DarwinPort){0};
 }
 
@@ -1986,7 +1988,14 @@ static uint32_t darwin_mach_import_send(DarwinAbiState *state, uint32_t channel)
         return port->name;
     }
     uint32_t name = darwin_mach_import(state, channel, 0);
-    if (name) darwin_port(state, name)->send_refs = 1;
+    if (name) {
+        DarwinPort *p = darwin_port(state, name);
+        p->send_refs = 1;
+        if (state->channels) {
+            p->counted_sender = 1;
+            kernel_channel_sender_add(state->channels, channel);
+        }
+    }
     return name;
 }
 
@@ -2036,11 +2045,36 @@ static const uint32_t MACH_CHANNEL_SERVICE_RECEIVE = UINT32_C(0x80000000);
 static const uint32_t MACH_CHANNEL_SERVICE_REPLY = UINT32_C(0x40000000);
 static const uint32_t MACH_CHANNEL_SERVICE_RETURN = UINT32_C(0x20000000);
 
+static void darwin_deliver_no_senders(KernelTask *task, const DarwinHost *darwin,
+                                      DarwinPort *port, uint32_t mscount) {
+    if (!port || !port->no_senders_notify) return;
+    DarwinAbiState *state = &task->process->darwin;
+    uint32_t notify = port->no_senders_notify;
+    port->no_senders_notify = 0;
+    DarwinPort *target = darwin_port(state, notify);
+    if (!target || target->kind != DARWIN_PORT_RECEIVE) return;
+    DarwinMachPacket *packet = calloc(1, sizeof(*packet) + 12);
+    if (!packet) return;
+    packet->header = (DarwinMachHeader){
+        .bits = MACH_MOVE_SEND_ONCE << 8,
+        .size = sizeof(DarwinMachHeader) + 12,
+        .local_port = target->name,
+        .id = 70, // MACH_NOTIFY_NO_SENDERS
+    };
+    packet->body[4] = 1; // NDR_record
+    memcpy(packet->body + 8, &mscount, sizeof(mscount));
+    darwin_mach_enqueue(task, darwin, target, packet);
+}
+
 static void darwin_deliver_dead_name(KernelTask *task, const DarwinHost *darwin, DarwinPort *port) {
     if (!port || !port->dead_name_notify) return;
     DarwinAbiState *state = &task->process->darwin;
     uint32_t notify = port->dead_name_notify;
     port->dead_name_notify = 0;
+    if (port->counted_sender && port->channel && state->channels) {
+        kernel_channel_sender_drop(state->channels, port->channel);
+        port->counted_sender = 0;
+    }
     if (port->kind == DARWIN_PORT_REMOTE) port->kind = DARWIN_PORT_DEAD;
     DarwinPort *target = darwin_port(state, notify);
     if (!target) return;
@@ -2104,7 +2138,8 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
         if (notify && (!target ||
             (disposition == MACH_MAKE_SEND_ONCE ? target->kind != DARWIN_PORT_RECEIVE : !target->send_once_refs)))
             return DARWIN_KERN_INVALID_RIGHT;
-        const uint32_t previous = msgid == MACH_NOTIFY_DEAD_NAME ? port->dead_name_notify : 0;
+        const uint32_t previous = msgid == MACH_NOTIFY_DEAD_NAME ? port->dead_name_notify
+            : msgid == MACH_NOTIFY_NO_SENDERS ? port->no_senders_notify : 0;
         if (guest_copy_out(memory, args[6], &previous, sizeof(previous))) return DARWIN_KERN_INVALID_ADDRESS;
         if (msgid == MACH_NOTIFY_DEAD_NAME) {
             port->dead_name_notify = notify;
@@ -2112,6 +2147,14 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
                            (port->kind == DARWIN_PORT_REMOTE && port->channel && state->channels &&
                             kernel_channel_is_dead(state->channels, port->channel))))
                 darwin_deliver_dead_name(task, darwin, port);
+        } else if (msgid == MACH_NOTIFY_NO_SENDERS) {
+            port->no_senders_notify = notify;
+            port->no_senders_sync = (uint32_t)args[3];
+            uint32_t mscount = 0;
+            if (notify && !port->send_refs && !port->message_count && port->channel && state->channels &&
+                !kernel_channel_ready(state->channels, port->channel) &&
+                kernel_channel_no_senders(state->channels, port->channel, &mscount))
+                darwin_deliver_no_senders(task, darwin, port, mscount);
         }
         if (target && disposition == MACH_MOVE_SEND_ONCE) {
             --target->send_once_refs;
@@ -2513,6 +2556,14 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
             if (port->dead_name_notify && port->kind == DARWIN_PORT_REMOTE && port->channel &&
                 kernel_channel_is_dead(state->channels, port->channel)) {
                 darwin_deliver_dead_name(task, darwin, port);
+                continue;
+            }
+            uint32_t mscount = 0;
+            if (port->no_senders_notify && port->kind == DARWIN_PORT_RECEIVE && !port->send_refs &&
+                !port->message_count && port->channel &&
+                !kernel_channel_ready(state->channels, port->channel) &&
+                kernel_channel_no_senders(state->channels, port->channel, &mscount)) {
+                darwin_deliver_no_senders(task, darwin, port, mscount);
                 continue;
             }
             // XNU allows send-once replies to bypass MACH_PORT_QLIMIT_ZERO (0).
@@ -4823,8 +4874,11 @@ static int darwin_make_entry_rpc(KernelTask *task, const DarwinHost *darwin,
     const uint32_t allowed_perm = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY | VM_PROT_IS_MASK |
                                   MAP_MEM_NAMED_CREATE | MAP_MEM_PURGABLE |
                                   MAP_MEM_USE_DATA_ADDR | MAP_MEM_VM_COPY | MAP_MEM_VM_SHARE | MAP_MEM_LEDGER_TAGGED;
-    if (request.parent.name || (request.permission & ~allowed_perm))
+    if (request.parent.name || (request.permission & ~allowed_perm)) {
+        if (darwin && darwin->diag_log)
+            darwin->diag_log("make_entry_unsup", request.permission, request.parent.name, (int64_t)request.size);
         return darwin_vm_status(memory, response_address, header, DARWIN_KERN_NOT_SUPPORTED);
+    }
     const uint64_t mask = memory->page_size - 1;
     Instance *instance = task->process->instance;
     if (!instance || !request.size || request.size > UINT64_MAX - mask)
@@ -4991,6 +5045,8 @@ static void darwin_process_remote_maps(KernelTask *task, const DarwinHost *darwi
         } else {
             kernel_object_inflight_drop(instance->objects, slot->object);
         }
+        if (darwin && darwin->diag_log && err)
+            darwin->diag_log("process_remote_map_err", my_pid, err, (int64_t)slot->size);
         slot->address = mapped;
         slot->result = err;
         atomic_store(&slot->state, 2u);
@@ -5076,7 +5132,11 @@ static int darwin_remote_map_rpc(KernelTask *task, const DarwinHost *darwin, con
                    .local_port = local, .id = request.header.id + 100},
         .ndr = {[4] = 1}, .result = res, .address = mapped, .trailer_size = 8,
     };
-    if (res) return darwin_vm_status(memory, response_address, reply.header, res);
+    if (res) {
+        if (darwin && darwin->diag_log)
+            darwin->diag_log("remote_map_err", server->watch_pid, res, st);
+        return darwin_vm_status(memory, response_address, reply.header, res);
+    }
     return guest_copy_out(memory, response_address, &reply, sizeof(reply)) ?
            DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
 }
@@ -7102,6 +7162,8 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
             return darwin_task_identity_token_rpc(task, server, args[0], local, id, sent, capacity);
         if (id == 4811)
             return darwin_remote_map_rpc(task, darwin, server, send_address, receive_address, local, sent, capacity);
+        if (darwin && darwin->diag_log)
+            darwin->diag_log("task_name_unsupported_mig", id, server->watch_pid, sent);
         return DARWIN_KERN_NOT_SUPPORTED;
     }
     if (destination == DARWIN_TASK_SELF && id == 3207)
@@ -10459,6 +10521,10 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     darwin_sandbox_references_clear(state);
     for (size_t i = 0; i < state->port_slots; ++i) {
         DarwinPort *port = darwin_port_at(state, i);
+        if (port->counted_sender && port->channel && state->channels) {
+            kernel_channel_sender_drop(state->channels, port->channel);
+            port->counted_sender = 0;
+        }
         if (port->kind == DARWIN_PORT_REMOTE && port->send_once_refs) {
             for (uint32_t r = 0; r < port->send_once_refs; ++r)
                 darwin_mach_send_once_notify(state, port);

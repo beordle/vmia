@@ -59,7 +59,7 @@ typedef struct {
     int abi_lock_held;
 } DarwinAbiThread;
 
-enum { DARWIN_WORKQ_WORKLOOPS_MAX = 512 };
+enum { DARWIN_WORKQ_WORKLOOPS_MAX = 1024 };
 
 typedef struct {
     uint64_t id;
@@ -87,7 +87,7 @@ typedef struct {
     uint32_t pending[2][7];
     struct DarwinWorkqueueWait *idle;
     DarwinWorkloop workloops[DARWIN_WORKQ_WORKLOOPS_MAX];
-    DarwinWorkqueueEvent events[2048];
+    DarwinWorkqueueEvent events[8192];
 } DarwinWorkqueue;
 
 typedef struct {
@@ -174,6 +174,7 @@ typedef struct {
     int (*futex_wait_until)(const GuestMemory *memory, uint64_t address, uint32_t expected,
                             const KernelTimespec *deadline, uint32_t tid);
     int (*memory_pressure_subscribe)(void);
+    void (*diag_log)(const char *tag, int64_t a, int64_t b, int64_t c);
 } DarwinHost;
 
 // The guest name and rights are owned by VMIA. Only service entries carry an opaque host endpoint.
@@ -204,6 +205,9 @@ typedef struct {
     struct DarwinMachWait *receivers;
     unsigned message_count, make_send_count;
     uint32_t dead_name_notify; // MACH_NOTIFY_DEAD_NAME target port name in this task
+    uint32_t no_senders_notify; // MACH_NOTIFY_NO_SENDERS target port name in this task
+    uint32_t no_senders_sync;
+    uint8_t counted_sender; // 1 if this remote port incremented channel->send_count
 } DarwinPort;
 
 typedef struct {
