@@ -1,4 +1,5 @@
 #include "instance_jobs.h"
+#include "gpu_ipc.h"
 #include "host_abilities.h"
 #include "../posix/ipc.h"
 #include "abi/darwin/iokit.h"
@@ -601,6 +602,17 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         if (!port || port != request->serial_port) return ENOTTY;
         if ((uint32_t)request->argument == KERNEL_TCGETS) return darwin_tty_get_mode(argument, &reply->mode);
         return darwin_serial_control(argument, (uint32_t)request->argument, request->target, &reply->value);
+    }
+    case JOB_GPU_CONNECT: {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return errno;
+        if (darwin_gpu_server_start(sv[0]) != 0) {
+            close(sv[0]);
+            close(sv[1]);
+            return ENOMEM;
+        }
+        *file = sv[1];
+        return 0;
     }
     default:
         return EINVAL;

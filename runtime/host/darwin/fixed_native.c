@@ -44,6 +44,7 @@
 #include "core/util/debug_options.h"
 
 #include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <dispatch/dispatch.h>
@@ -1367,6 +1368,12 @@ static void write_darwin_crash_report(int linux_sig, uint64_t guest_pc, uint64_t
     dprintf(fd, "=== VMIA DARWIN CRASH sig=%d reason=%s host_pid=%d guest_pid=%d comm=%s ===\n",
             linux_sig, reason ? reason : "signal", (int)getpid(), proc ? proc->pid : -1,
             engine.exec_comm[0] ? engine.exec_comm : "?");
+    void *hframes[16];
+    int hn = backtrace(hframes, 16);
+    if (hn > 0) {
+        dprintf(fd, "  HOST_BT:\n");
+        backtrace_symbols_fd(hframes, hn, fd);
+    }
     dprintf(fd, "  cache=%#llx pc=%#llx pc_off=%#llx fault_addr=%#llx lr=%#llx\n",
             (unsigned long long)cache, (unsigned long long)pc,
             (unsigned long long)(cache && pc >= cache ? pc - cache : 0),

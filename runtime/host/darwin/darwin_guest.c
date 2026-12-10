@@ -1546,7 +1546,7 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
         if (!cache_probe && (!readonly || proxy_fs_verify_platform_text(lower, res, mapping.offset, size)))
             kernel_darwin_set_platform_code(&current()->process, DARWIN_PLATFORM_CODE_UNKNOWN);
     }
-    if (source && is_shared && current()->memory->objects) {
+    if (source && is_shared && current()->memory->objects && source->object.kind != KERNEL_OBJECT_NONE) {
         int error = kernel_object_get(current()->memory->objects, &source->object, &mapping.object);
         if (error) return error;
     }

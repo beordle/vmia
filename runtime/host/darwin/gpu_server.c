@@ -1,0 +1,451 @@
+#include "gpu_ipc.h"
+#include "gpu_metal.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+typedef struct {
+    void *ptr;
+    size_t size;
+} ServerBacking;
+
+static int send_all_fd(int sock, const void *buf, size_t len, int fd) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        struct iovec iov = {.iov_base = (void *)(p + sent), .iov_len = len - sent};
+        struct msghdr msg = {0};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        union {
+            char buf[CMSG_SPACE(sizeof(int))];
+            struct cmsghdr align;
+        } cbuf;
+        if (fd >= 0 && sent == 0) {
+            memset(&cbuf, 0, sizeof(cbuf));
+            msg.msg_control = cbuf.buf;
+            msg.msg_controllen = sizeof(cbuf.buf);
+            struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+            cmsg->cmsg_level = SOL_SOCKET;
+            cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
+        }
+        ssize_t n = sendmsg(sock, &msg, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static int recv_all_fd(int sock, void *buf, size_t len, int *out_fd) {
+    if (out_fd) *out_fd = -1;
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        struct iovec iov = {.iov_base = p + got, .iov_len = len - got};
+        struct msghdr msg = {0};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        union {
+            char buf[CMSG_SPACE(sizeof(int))];
+            struct cmsghdr align;
+        } cbuf;
+        if (out_fd && *out_fd < 0) {
+            msg.msg_control = cbuf.buf;
+            msg.msg_controllen = sizeof(cbuf.buf);
+        }
+        ssize_t n = recvmsg(sock, &msg, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        if (out_fd && *out_fd < 0 && msg.msg_controllen > 0) {
+            for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+                if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+                    c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                    int fd = -1;
+                    memcpy(&fd, CMSG_DATA(c), sizeof(int));
+                    *out_fd = fd;
+                }
+            }
+        }
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+static uint32_t server_alloc_handle(KernelGpuContext *gctx, uint32_t kind, uint64_t size, void *bobj) {
+    if (!gctx->objects) {
+        gctx->objects = calloc(VMIA_GPU_MAX_HANDLES, sizeof(KernelGpuObject));
+        if (!gctx->objects) return 0;
+        gctx->capacity = VMIA_GPU_MAX_HANDLES;
+    }
+    for (uint32_t i = 1; i < gctx->capacity; ++i) {
+        if (gctx->objects[i].kind == VMIA_GPU_OBJ_NONE) {
+            gctx->objects[i] = (KernelGpuObject){
+                .kind = kind,
+                .size = size,
+                .backend_obj = bobj,
+            };
+            return i;
+        }
+    }
+    return 0;
+}
+
+static int create_shared_backing(uint64_t length, int *out_fd, void **out_ptr, size_t *out_size) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (!page) page = 16384;
+    size_t aligned = ((size_t)length + page - 1) & ~(page - 1);
+    if (!aligned) aligned = page;
+    char tmpl[] = "/tmp/vmia-gpu-XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return -1;
+    unlink(tmpl);
+    if (ftruncate(fd, (off_t)aligned) != 0) {
+        close(fd);
+        return -1;
+    }
+    void *ptr = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        close(fd);
+        return -1;
+    }
+    *out_fd = fd;
+    *out_ptr = ptr;
+    *out_size = aligned;
+    return 0;
+}
+
+static void *gpu_server_thread(void *arg) {
+    int sock = (int)(intptr_t)arg;
+    KernelGpuContext gctx;
+    kernel_gpu_context_init(&gctx, &darwin_host_metal_backend);
+    ServerBacking *backings = calloc(VMIA_GPU_MAX_HANDLES, sizeof(ServerBacking));
+
+    for (;;) {
+        GpuIpcReq req;
+        int in_fd = -1;
+        if (recv_all_fd(sock, &req, sizeof(req), &in_fd) != 0) break;
+        if (req.magic != GPU_IPC_MAGIC || req.payload_len > GPU_IPC_MAX_PAYLOAD) {
+            if (in_fd >= 0) close(in_fd);
+            break;
+        }
+        uint8_t *payload = NULL;
+        if (req.payload_len > 0) {
+            payload = malloc(req.payload_len);
+            if (!payload || recv_all_fd(sock, payload, req.payload_len, NULL) != 0) {
+                free(payload);
+                if (in_fd >= 0) close(in_fd);
+                break;
+            }
+        }
+
+        GpuIpcResp resp = {.magic = GPU_IPC_MAGIC, .status = -1};
+        int out_fd = -1;
+        uint8_t out_buf[sizeof(VmiaGpuCaps)];
+        size_t out_len = 0;
+
+        const KernelGpuBackend *be = gctx.backend;
+        void *bctx = gctx.backend_ctx;
+
+        switch (req.op) {
+        case GPU_IPC_GET_CAPS: {
+            VmiaGpuCaps caps;
+            memset(&caps, 0, sizeof(caps));
+            caps.protocol_version = VMIA_GPU_PROTOCOL_VERSION;
+            caps.flags = 3u;
+            if (be && be->get_caps && bctx) be->get_caps(bctx, &caps);
+            memcpy(out_buf, &caps, sizeof(caps));
+            out_len = sizeof(caps);
+            resp.status = 0;
+            resp.payload_len = (uint32_t)out_len;
+            break;
+        }
+        case GPU_IPC_CREATE_BUFFER_SHARED: {
+            uint64_t length = req.arg0;
+            uint32_t options = (uint32_t)req.arg1;
+            int fd = -1;
+            void *ptr = NULL;
+            size_t mapped = 0;
+            if (be && be->buffer_create && bctx && backings &&
+                create_shared_backing(length, &fd, &ptr, &mapped) == 0) {
+                void *bobj = be->buffer_create(bctx, ptr, length, options);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_BUFFER, length, bobj) : 0;
+                if (h) {
+                    backings[h] = (ServerBacking){.ptr = ptr, .size = mapped};
+                    resp.status = 0;
+                    resp.res0 = h;
+                    resp.res1 = mapped;
+                    out_fd = fd;
+                } else {
+                    if (bobj && be->object_destroy) be->object_destroy(bctx, VMIA_GPU_OBJ_BUFFER, bobj);
+                    munmap(ptr, mapped);
+                    close(fd);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_CREATE_BUFFER_MEM: {
+            uint64_t length = req.arg0;
+            uint32_t options = (uint32_t)req.arg1;
+            if (be && be->buffer_create && bctx) {
+                void *bobj = be->buffer_create(bctx, NULL, length, options);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_BUFFER, length, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_BUFFER, bobj);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_CREATE_TEXTURE_SHARED: {
+            if (payload && req.payload_len >= sizeof(VmiaGpuTextureDesc) && in_fd >= 0 &&
+                be && be->texture_create && bctx && backings) {
+                VmiaGpuTextureDesc desc;
+                memcpy(&desc, payload, sizeof(desc));
+                uint64_t fd_offset = req.arg0;
+                uint64_t fd_total = req.arg1;
+                if (fd_total > fd_offset && fd_total <= UINT64_C(512) * 1024 * 1024) {
+                    void *ptr = mmap(NULL, (size_t)fd_total, PROT_READ | PROT_WRITE, MAP_SHARED, in_fd, 0);
+                    if (ptr != MAP_FAILED) {
+                        void *bobj = be->texture_create(bctx, &desc, (uint8_t *)ptr + fd_offset);
+                        uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_TEXTURE, desc.pixels_size, bobj) : 0;
+                        if (h) {
+                            backings[h] = (ServerBacking){.ptr = ptr, .size = (size_t)fd_total};
+                            resp.status = 0;
+                            resp.res0 = h;
+                        } else {
+                            if (bobj && be->object_destroy) be->object_destroy(bctx, VMIA_GPU_OBJ_TEXTURE, bobj);
+                            munmap(ptr, (size_t)fd_total);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case GPU_IPC_CREATE_TEXTURE_MEM: {
+            if (payload && req.payload_len >= sizeof(VmiaGpuTextureDesc) && be && be->texture_create && bctx) {
+                VmiaGpuTextureDesc desc;
+                memcpy(&desc, payload, sizeof(desc));
+                void *bobj = be->texture_create(bctx, &desc, NULL);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_TEXTURE, desc.pixels_size, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_TEXTURE, bobj);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_CREATE_LIBRARY: {
+            if (payload && req.payload_len > 0 && be && be->library_create && bctx) {
+                void *bobj = be->library_create(bctx, payload, req.payload_len, req.arg0 != 0);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_LIBRARY, req.payload_len, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_LIBRARY, bobj);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_GET_FUNCTION_TYPE: {
+            void *lib = kernel_gpu_lookup(&gctx, (uint32_t)req.arg0, VMIA_GPU_OBJ_LIBRARY);
+            if (lib && payload && req.payload_len > 0 && be && be->get_function_type && bctx) {
+                char name[VMIA_GPU_NAME_MAX];
+                size_t n = req.payload_len < sizeof(name) - 1 ? req.payload_len : sizeof(name) - 1;
+                memcpy(name, payload, n);
+                name[n] = '\0';
+                resp.res0 = be->get_function_type(bctx, lib, name);
+                resp.status = 0;
+            }
+            break;
+        }
+        case GPU_IPC_CREATE_FUNCTION: {
+            if (payload && req.payload_len >= sizeof(VmiaGpuFunctionDesc) && be && be->function_create && bctx) {
+                uint32_t ftype = 0;
+                void *bobj = be->function_create(bctx, &gctx, (const VmiaGpuFunctionDesc *)payload,
+                                                 req.payload_len, &ftype);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_FUNCTION, 0, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                    resp.res1 = ftype;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_FUNCTION, bobj);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_CREATE_RENDER_PIPELINE: {
+            if (payload && req.payload_len >= sizeof(VmiaGpuRenderPipelineDesc) &&
+                be && be->render_pipeline_create && bctx) {
+                VmiaGpuRenderPipelineDesc desc;
+                memcpy(&desc, payload, sizeof(desc));
+                desc.vertex_function[VMIA_GPU_NAME_MAX - 1] = '\0';
+                desc.fragment_function[VMIA_GPU_NAME_MAX - 1] = '\0';
+                void *bobj = be->render_pipeline_create(bctx, &gctx, &desc);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_RENDER_PIPELINE, 0, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_RENDER_PIPELINE, bobj);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_CREATE_COMPUTE_PIPELINE: {
+            if (payload && req.payload_len >= sizeof(VmiaGpuComputePipelineDesc) &&
+                be && be->compute_pipeline_create && bctx) {
+                VmiaGpuComputePipelineDesc desc;
+                memcpy(&desc, payload, sizeof(desc));
+                desc.function_name[VMIA_GPU_NAME_MAX - 1] = '\0';
+                void *bobj = be->compute_pipeline_create(bctx, &gctx, &desc);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_COMPUTE_PIPELINE, 0, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_COMPUTE_PIPELINE, bobj);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_CREATE_SAMPLER: {
+            if (payload && req.payload_len >= sizeof(VmiaGpuSamplerDesc) && be && be->sampler_create && bctx) {
+                VmiaGpuSamplerDesc desc;
+                memcpy(&desc, payload, sizeof(desc));
+                void *bobj = be->sampler_create(bctx, &desc);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_SAMPLER, 0, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_SAMPLER, bobj);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_CREATE_DEPTH_STENCIL: {
+            if (payload && req.payload_len >= sizeof(VmiaGpuDepthStencilDesc) &&
+                be && be->depth_stencil_create && bctx) {
+                VmiaGpuDepthStencilDesc desc;
+                memcpy(&desc, payload, sizeof(desc));
+                void *bobj = be->depth_stencil_create(bctx, &desc);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_DEPTH_STENCIL, 0, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_DEPTH_STENCIL, bobj);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_DESTROY_OBJECT: {
+            uint64_t h = req.arg0;
+            if (gctx.objects && h > 0 && h < gctx.capacity) {
+                KernelGpuObject *obj = &gctx.objects[h];
+                if (obj->kind != VMIA_GPU_OBJ_NONE) {
+                    if (obj->backend_obj && be && be->object_destroy && bctx)
+                        be->object_destroy(bctx, obj->kind, obj->backend_obj);
+                    *obj = (KernelGpuObject){0};
+                }
+                if (backings && backings[h].ptr) {
+                    munmap(backings[h].ptr, backings[h].size);
+                    backings[h] = (ServerBacking){0};
+                }
+            }
+            resp.status = 0;
+            break;
+        }
+        case GPU_IPC_SUBMIT: {
+            uint64_t fence = gctx.next_fence++;
+            if (be && be->submit && bctx) {
+                resp.status = be->submit(bctx, &gctx, payload, req.payload_len, &fence);
+                resp.res0 = fence;
+            } else {
+                resp.status = 0;
+                resp.res0 = fence;
+            }
+            break;
+        }
+        case GPU_IPC_WAIT_FENCE: {
+            if (be && be->wait_fence && bctx)
+                resp.status = be->wait_fence(bctx, req.arg0);
+            else
+                resp.status = 0;
+            break;
+        }
+        case GPU_IPC_WRITE_BUFFER: {
+            void *bobj = kernel_gpu_lookup(&gctx, (uint32_t)req.arg0, VMIA_GPU_OBJ_BUFFER);
+            if (bobj && payload && req.payload_len > 0)
+                resp.status = darwin_host_metal_write_buffer(bobj, payload, req.payload_len);
+            break;
+        }
+        case GPU_IPC_UPLOAD_TEXTURE: {
+            if (payload && req.payload_len > sizeof(VmiaGpuTexUploadDesc) &&
+                be && be->texture_upload && bctx) {
+                VmiaGpuTexUploadDesc desc;
+                memcpy(&desc, payload, sizeof(desc));
+                void *tobj = kernel_gpu_lookup(&gctx, desc.texture, VMIA_GPU_OBJ_TEXTURE);
+                if (tobj)
+                    resp.status = be->texture_upload(bctx, tobj, &desc, payload + sizeof(desc));
+            }
+            break;
+        }
+        default:
+            break;
+        }
+
+        if (in_fd >= 0) close(in_fd);
+        free(payload);
+
+        int send_err = send_all_fd(sock, &resp, sizeof(resp), out_fd);
+        if (out_fd >= 0) close(out_fd);
+        if (send_err != 0) break;
+        if (out_len > 0 && send_all_fd(sock, out_buf, out_len, -1) != 0) break;
+    }
+
+    kernel_gpu_context_destroy(&gctx);
+    if (backings) {
+        for (uint32_t i = 1; i < VMIA_GPU_MAX_HANDLES; ++i) {
+            if (backings[i].ptr) munmap(backings[i].ptr, backings[i].size);
+        }
+        free(backings);
+    }
+    close(sock);
+    return NULL;
+}
+
+int darwin_gpu_server_start(int sock_fd) {
+    int one = 1;
+    setsockopt(sock_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    pthread_t th;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return -1;
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int err = pthread_create(&th, &attr, gpu_server_thread, (void *)(intptr_t)sock_fd);
+    pthread_attr_destroy(&attr);
+    return err == 0 ? 0 : -1;
+}

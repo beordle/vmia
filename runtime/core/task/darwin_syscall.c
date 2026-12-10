@@ -5941,7 +5941,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
         .planes = {{"IOService:/IOResources/IOHIDSystem", 0, 1u << IO_RESOURCES}},
     },
     [IO_ACCELERATOR] = {
-        .name = "VMIAAccelerator", .class = "VMIAAccelerator", .superclass = "IOAccelerator",
+        .name = "IOAccelVMIA", .class = "IOAccelVMIA", .superclass = "IOAccelerator",
         .planes = {{"IOService:/IOAccelerator", 0, 1u << IO_PLATFORM}},
         .properties = darwin_io_accelerator_properties,
         .property_count = sizeof(darwin_io_accelerator_properties) / sizeof(DarwinIOProperty),
@@ -6190,9 +6190,9 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
         };
         static const char *const pm_services[] = {"IOPMrootDomain", "IOService", NULL};
         static const char *const accel_classes[] = {
-            "VMIAAcceleratorUserClient", "IOAccelSharedUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
+            "IOAccelSharedUserClient", "VMIAAcceleratorUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
         };
-        static const char *const accel_services[] = {"VMIAAccelerator", "IOAccelerator", "IOService", NULL};
+        static const char *const accel_services[] = {"IOAccelerator", "VMIAAccelerator", "IOService", NULL};
         DarwinSandboxIOClient client = {client_classes, service_classes};
         if (object == IO_FRAMEBUFFER) client = (DarwinSandboxIOClient){framebuffer_classes, framebuffer_services};
         if (object == IO_POINTER) client = (DarwinSandboxIOClient){hid_classes, hid_services};
@@ -6970,7 +6970,44 @@ static int darwin_hid_system_client_rpc(KernelTask *task, DarwinPort *port, uint
     return darwin_iokit_reply(memory, address, capacity, header, 0, body, offset);
 }
 
-static int darwin_gpu_client_rpc(KernelTask *task, DarwinPort *port, uint64_t address, uint32_t capacity,
+typedef struct {
+    KernelTask *task;
+    const DarwinHost *darwin;
+} DarwinGpuResolveCtx;
+
+static void *darwin_gpu_resolve_guest(void *resolve_ctx, uint64_t guest_addr, size_t size) {
+    const DarwinGpuResolveCtx *rctx = (const DarwinGpuResolveCtx *)resolve_ctx;
+    const GuestMemory *memory = rctx && rctx->task ? rctx->task->process->memory : NULL;
+    if (!memory || !guest_addr || !size) return NULL;
+    // Verify the guest range is readable in the guest address space before exposing the host pointer.
+    uint8_t first = 0, last = 0;
+    if (guest_copy_in(memory, guest_addr, &first, 1) ||
+        guest_copy_in(memory, guest_addr + size - 1, &last, 1))
+        return NULL;
+    return guest_memory_data(memory, guest_addr);
+}
+
+static int darwin_gpu_resolve_surface_fd(void *resolve_ctx, uint64_t guest_addr,
+                                         int *out_fd, uint64_t *out_offset, uint64_t *out_total_size) {
+    const DarwinGpuResolveCtx *rctx = (const DarwinGpuResolveCtx *)resolve_ctx;
+    if (!rctx || !rctx->task) return -1;
+    return kernel_darwin_surface_backing_fd(rctx->task, guest_addr, out_fd, out_offset, out_total_size);
+}
+
+static uint64_t darwin_gpu_map_shared_fd(void *resolve_ctx, int fd, uint64_t size) {
+    const DarwinGpuResolveCtx *rctx = (const DarwinGpuResolveCtx *)resolve_ctx;
+    if (!rctx || !rctx->darwin || !rctx->darwin->map_shared_object || fd < 0 || !size) return 0;
+    const MmSource source = {.host_file = (int64_t)fd, .writable = 1};
+    int64_t addr = rctx->darwin->map_shared_object(&source, 0, size, DARWIN_PROT_DEFAULT);
+    return addr > 0 ? (uint64_t)addr : 0;
+}
+
+static void darwin_gpu_close_fd(void *resolve_ctx, int fd) {
+    (void)resolve_ctx;
+    if (fd >= 0) host_memory_close((int64_t)fd);
+}
+
+static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *port, uint64_t address, uint32_t capacity,
                                  DarwinMachHeader header, uint32_t id, const uint8_t *args, size_t arg_size) {
     const GuestMemory *memory = task->process->memory;
     if (id == DARWIN_IO_SERVICE_CLOSE && !arg_size) {
@@ -6989,7 +7026,16 @@ static int darwin_gpu_client_rpc(KernelTask *task, DarwinPort *port, uint64_t ad
     uint32_t out_scalar_count = request.output_scalars;
     uint8_t out_struct[1024] = {0};
     size_t out_struct_size = request.output_size;
+    DarwinGpuResolveCtx rctx = {.task = task, .darwin = darwin};
+    KernelGpuResolveOps rops = {
+        .ctx = &rctx,
+        .resolve_guest = darwin_gpu_resolve_guest,
+        .resolve_surface_fd = darwin_gpu_resolve_surface_fd,
+        .map_shared_fd = darwin_gpu_map_shared_fd,
+        .close_fd = darwin_gpu_close_fd,
+    };
     int err = kernel_gpu_dispatch(&task->process->darwin.gpu, request.selector,
+                                  &rops,
                                   in_scalars, request.scalar_count,
                                   request.input, request.input_size,
                                   out_scalars, &out_scalar_count,
@@ -7109,7 +7155,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
         object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT)
         return darwin_hid_system_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     if (object == IO_ACCELERATOR_CLIENT)
-        return darwin_gpu_client_rpc(task, port, address, capacity, header, id, args, arg_size);
+        return darwin_gpu_client_rpc(task, darwin, port, address, capacity, header, id, args, arg_size);
     uint32_t status = DARWIN_IO_RETURN_BAD_ARGUMENT;
     if (object == IO_MAIN) {
         if (id == DARWIN_IO_GET_ROOT_ENTRY && sent == HEADER)
