@@ -17,6 +17,7 @@ struct DarwinMachWait;
 struct KernelChannels;
 struct KernelProcess;
 struct DarwinMutexWait;
+struct DarwinRwlockWait;
 struct DarwinSurface;
 struct DarwinSandboxReference;
 struct MmSource;
@@ -26,26 +27,39 @@ enum { DARWIN_PORT_PAGE = 64, DARWIN_PORT_PAGES = 64, DARWIN_PORTS = DARWIN_PORT
 enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
     DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE, DARWIN_PORT_DEAD,
-    DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME, DARWIN_PORT_AUDIT_SESSION,
+    DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME, DARWIN_PORT_AUDIT_SESSION, DARWIN_PORT_FILEPORT,
 };
 
 typedef struct {
     uint64_t pc, sp, tls, registers[6];
 } DarwinThreadStart;
 
+enum { DARWIN_TRACE_RING = 32 };
+
+typedef struct {
+    int64_t number;
+    int64_t ret;
+    int64_t enter_ns;
+    int64_t dur_ns;
+    uint64_t arg0, arg1, pc;
+} DarwinTraceEntry;
+
 typedef struct {
     uint64_t stack_bottom, pthread;
     uint64_t workloop;
     uint32_t self_port, special_reply_port, priority, voucher;
     unsigned restart_pending, event_manager;
-    // Live diagnostic snapshot fields (read by host SIGINFO inspector).
+    // Live diagnostic snapshot & per-thread lock-free syscall flight recorder.
     int64_t trace_syscall;
     int64_t trace_enter_ns;
     uint64_t trace_arg0, trace_arg1, trace_pc, trace_fp;
     unsigned trace_in_syscall;
+    uint32_t trace_ring_pos;
+    DarwinTraceEntry trace_ring[DARWIN_TRACE_RING];
+    int abi_lock_held;
 } DarwinAbiThread;
 
-enum { DARWIN_WORKQ_WORKLOOPS_MAX = 128 };
+enum { DARWIN_WORKQ_WORKLOOPS_MAX = 512 };
 
 typedef struct {
     uint64_t id;
@@ -73,7 +87,7 @@ typedef struct {
     uint32_t pending[2][7];
     struct DarwinWorkqueueWait *idle;
     DarwinWorkloop workloops[DARWIN_WORKQ_WORKLOOPS_MAX];
-    DarwinWorkqueueEvent events[512];
+    DarwinWorkqueueEvent events[1024];
 } DarwinWorkqueue;
 
 typedef struct {
@@ -203,6 +217,15 @@ typedef struct {
     uint32_t lword, sword, preposts;
 } DarwinCondQueue;
 
+typedef struct {
+    uint64_t address;
+    struct DarwinRwlockWait *waiters;
+    uint32_t useq;
+    uint32_t writer_lseq;
+    int has_useq;
+    int writer_active;
+} DarwinRwlockQueue;
+
 enum DarwinPlatformCode {
     DARWIN_PLATFORM_CODE_UNKNOWN, DARWIN_PLATFORM_CODE_EXEC, DARWIN_PLATFORM_CODE_VERIFIED,
 };
@@ -230,12 +253,13 @@ typedef struct {
     DarwinRestartableRange restartable[64];
     DarwinMutexQueue mutexes[64];
     DarwinCondQueue conds[64];
+    DarwinRwlockQueue rwlocks[64];
     struct {
         int kq;
         int16_t filter;
         uint16_t active;
         uint64_t ident, udata;
-    } kevents[64];
+    } kevents[256];
     struct {
         uint64_t host_base, guest_base, size;
     } host_remaps[128];

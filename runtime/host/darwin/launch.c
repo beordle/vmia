@@ -30,8 +30,10 @@
 #include "core/host_sandbox.h"
 #include "core/instance/launch.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <poll.h>
@@ -145,9 +147,109 @@ static int role_exec_darwin(int argc, char **argv) {
     return (status & 0x7f) ? 128 + (status & 0x7f) : ((status >> 8) & 0xff);
 }
 
+static int role_inspect_darwin(int argc, char **argv) {
+    int crashes_only = 0;
+    const char *filter = NULL;
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            fputs("usage: vmia inspect-darwin [--crashes] [COMM_OR_PID]\n"
+                  "  Triggers live SIGINFO flight-recorder snapshots for all Darwin workers\n"
+                  "  (or lists recorded crash reports with --crashes) from $VMIA_DIAG_DIR (/tmp/vmia-diag).\n",
+                  stdout);
+            return 0;
+        }
+        if (!strcmp(argv[i], "--crashes")) crashes_only = 1;
+        else if (!filter) filter = argv[i];
+        else {
+            fprintf(stderr, "vmia: inspect-darwin: unexpected argument '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    const char *dir = getenv("VMIA_DIAG_DIR");
+    if (!dir || !*dir) dir = "/tmp/vmia-diag";
+    if (!crashes_only) {
+        // Remove stale inspect files and signal all live vmia workers.
+        DIR *d = opendir(dir);
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d))) {
+                if (!strncmp(ent->d_name, "inspect-", 8)) {
+                    char path[PATH_MAX];
+                    snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+                    unlink(path);
+                }
+            }
+            closedir(d);
+        }
+        int n = proc_listallpids(NULL, 0);
+        if (n > 0) {
+            pid_t *pids = calloc((size_t)n, sizeof(*pids));
+            if (pids) {
+                int count = proc_listallpids(pids, n * (int)sizeof(*pids));
+                char self_path[PATH_MAX] = "";
+                uint32_t self_len = sizeof(self_path);
+                (void)_NSGetExecutablePath(self_path, &self_len);
+                const char *self_base = strrchr(self_path, '/');
+                self_base = self_base ? self_base + 1 : self_path;
+                for (int i = 0; i < count; ++i) {
+                    if (pids[i] <= 1 || pids[i] == getpid()) continue;
+                    char ppath[PROC_PIDPATHINFO_MAXSIZE] = "";
+                    if (proc_pidpath(pids[i], ppath, sizeof(ppath)) <= 0) continue;
+                    const char *base = strrchr(ppath, '/');
+                    base = base ? base + 1 : ppath;
+                    if (!strcmp(base, self_base) || !strcmp(base, "vmia") || !strcmp(base, "ELFRuntimeWorker"))
+                        (void)kill(pids[i], SIGINFO);
+                }
+                free(pids);
+            }
+        }
+        usleep(300000);
+    }
+    const char *prefix = crashes_only ? "crash-" : "inspect-";
+    size_t plen = strlen(prefix);
+    DIR *d = opendir(dir);
+    if (!d) {
+        fprintf(stderr, "vmia: inspect-darwin: cannot open %s: %s\n", dir, strerror(errno));
+        return 1;
+    }
+    int shown = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d))) {
+        if (strncmp(ent->d_name, prefix, plen)) continue;
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        char header[512] = "";
+        if (!fgets(header, sizeof(header), f)) {
+            fclose(f);
+            continue;
+        }
+        if (filter && !strstr(ent->d_name, filter) && !strstr(header, filter)) {
+            fclose(f);
+            continue;
+        }
+        ++shown;
+        if (!filter && !crashes_only) {
+            // Compact one-line summary per process when no filter is given.
+            fputs(header, stdout);
+        } else {
+            fputs(header, stdout);
+            char line[1024];
+            while (fgets(line, sizeof(line), f)) fputs(line, stdout);
+            fputc('\n', stdout);
+        }
+        fclose(f);
+    }
+    closedir(d);
+    if (!shown) printf("(no %s reports matching %s in %s)\n", crashes_only ? "crash" : "inspect", filter ? filter : "*", dir);
+    return 0;
+}
+
 int instance_role(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "boot-darwin")) return role_boot_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "exec-darwin")) return role_exec_darwin(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "inspect-darwin")) return role_inspect_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "stop-darwin")) {
         if (argc != 3) {
             fputs("usage: vmia stop-darwin CONTROL_SOCKET\n", stderr);

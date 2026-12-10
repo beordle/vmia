@@ -55,6 +55,7 @@ enum {
     KERNEL_OBJECT_PTY_END = 12, // a pseudo-terminal end's open description, indexed in KernelPtyArea (core/tty/pty.h)
     KERNEL_OBJECT_DARWIN_SURFACE = 13, // key[0] is the broker's backing hold, key[1] its allocated size
     KERNEL_OBJECT_DARWIN_MEMORY = 14, // the same key for a shareable anonymous Mach mapping
+    KERNEL_OBJECT_DARWIN_FILEPORT = 15, // Darwin fileport_makeport/makefd (unix endpoint or broker handle)
 };
 
 typedef struct {

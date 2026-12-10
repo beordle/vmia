@@ -415,7 +415,10 @@ static void route_signal(int signal, HostSignalRoute route) {
 // Darwin's default action of the signal, raised on this thread; Darwin has no real-time signals,
 // whose default action ends the process. Returns once the process is continued, when the action
 // was to stop it. Async-signal-safe.
+extern void darwin_host_crash_report(int linux_sig) __attribute__((weak));
+
 static void default_action(int signal) {
+    if (darwin_host_crash_report) darwin_host_crash_report(signal);
     int host = darwin_linux_to_darwin_sig(signal);
     if (!darwin_host_abilities()->owns_process) {
         // The host process is not the instance's (an app's): the instance ends with the signal, and
@@ -2146,6 +2149,8 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
 void darwin_guest_terminal_signal(int signal) { kernel_signal_from_terminal(&root.process, 0, signal); }
 
 void darwin_guest_on_exit(int status) {
+    static int exit_ran = 0;
+    if (__atomic_exchange_n(&exit_ran, 1, __ATOMIC_ACQ_REL)) return;
     kernel_darwin_reset(&root.process.darwin, &darwin_guest_primitives, 0);
     kernel_builtin_exit(&mounts.vfs);
     kernel_tmpfs_rights_exit(root.process.instance);
