@@ -67,7 +67,7 @@ static uint32_t handle_of(const KernelChannels *channels, const KernelChannel *c
 
 // At most one wake-up for each process a change concerns, sent once the lock is released.
 typedef struct {
-    KernelPidNotice notices[KERNEL_CHANNEL_SLOTS + KERNEL_CHANNEL_HOLDERS + KERNEL_CHANNEL_SLOT_WAITERS];
+    KernelPidNotice notices[256];
     unsigned count;
     uint32_t listened; // the channel this process's listener is told of, or 0
     int space_changed;
@@ -505,6 +505,22 @@ static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint6
     if (length > KERNEL_CHANNEL_PAYLOAD) return -LINUX_EMSGSIZE;
     int error = 0;
     kernel_channel_lock(channels);
+    if (kind == MESSAGE_ONE_WAY && nonblock) {
+        enum { MAX_PER_CHANNEL_QUEUED = 64, GLOBAL_SLOT_RESERVE = 64 };
+        unsigned per_chan = 0, free_slots = 0;
+        for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) {
+            uint32_t st = channels->area->slots[i].state;
+            if (st == KERNEL_SLOT_FREE) {
+                ++free_slots;
+            } else if (st == KERNEL_SLOT_QUEUED && channels->area->slots[i].channel == handle) {
+                ++per_chan;
+            }
+        }
+        if (per_chan >= MAX_PER_CHANNEL_QUEUED || free_slots <= GLOBAL_SLOT_RESERVE) {
+            kernel_channel_unlock(channels);
+            return -LINUX_EAGAIN;
+        }
+    }
     KernelChannelSlot *slot = take_free_slot(channels, handle, NULL, nonblock, &error);
     if (!slot) {
         kernel_channel_unlock(channels);

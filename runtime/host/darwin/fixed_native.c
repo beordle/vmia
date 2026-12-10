@@ -165,6 +165,7 @@ static struct {
     int darwin_image;
     dispatch_source_t memory_pressure_source;
     int forked_child;
+    char exec_comm[64];
     // Guest processes in this host process (fixed_native_set_inprocess), or NULL.
     KernelInprocess *inprocess;
     // The engine spaces of guest processes that ended, closed, for the next ones (aarch64_shadow_close,
@@ -704,6 +705,10 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
                 kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_EXEC);
             kernel_ptable_darwin_responsibility_on_exec(kernel_cred_table(process), process->pid, 0);
         }
+        if (path && *path) {
+            const char *base = strrchr(path, '/');
+            snprintf(engine.exec_comm, sizeof(engine.exec_comm), "%s", base ? base + 1 : path);
+        }
         const char *trace_proc = getenv("ELFRUN_TRACE_PROC");
         if (trace_proc && *trace_proc && path && strstr(path, trace_proc)) engine.trace = 1;
         if (engine.darwin_image && engine.trace)
@@ -881,18 +886,31 @@ static const KernelThreadHost thread_host;
 
 // The guest cannot go on (AArch64ShadowHost.fatal, called without the engine's lock): the process dies
 // as of `linux_sig`, the host process with it unless the process ends alone.
+static void write_darwin_crash_report(int linux_sig, uint64_t guest_pc, uint64_t fault_addr, const char *reason);
+
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) __attribute__((noreturn));
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) {
-    dprintf(engine.diagnostic_fd, "vmia: translated ARM64 stopped at %#llx (address %#llx): %s\n",
-            (unsigned long long)guest_pc, (unsigned long long)fault_addr, reason);
+    KernelProcess *gp = darwin_guest_process();
     DarwinThread *state = running_thread();
+    uint64_t sc_base = gp ? gp->darwin.shared_cache_base : 0;
+    write_darwin_crash_report(linux_sig, guest_pc, fault_addr, reason);
+    dprintf(engine.diagnostic_fd,
+            "vmia: translated ARM64 stopped at %#llx (address %#llx): %s (pid=%d comm=%s cache=%#llx pc_off=%#llx lr=%#llx)\n",
+            (unsigned long long)guest_pc, (unsigned long long)fault_addr, reason,
+            gp ? gp->pid : -1, engine.exec_comm[0] ? engine.exec_comm : "?",
+            (unsigned long long)sc_base,
+            (unsigned long long)(sc_base && guest_pc >= sc_base ? guest_pc - sc_base : 0),
+            (unsigned long long)(state ? state->arch.saved_x[30] : 0));
+    if (engine.darwin_image && state) {
+        const GuestMemory *memory = &running_process()->space->memory;
+        trace_darwin_frames(memory, "stop", state->arch.saved_x[29]);
+    }
     if (engine.trace && engine.darwin_image) {
         const GuestMemory *memory = &running_process()->space->memory;
         if (state) {
             dprintf(engine.diagnostic_fd, "elfrun Darwin stop tid=%d lr=%#llx tls=%#llx cache=%#llx worker=%d\n",
                     state->thread.tid, (unsigned long long)state->arch.saved_x[30], (unsigned long long)state->arch.tls,
                     (unsigned long long)darwin_guest_process()->darwin.shared_cache_base, getpid());
-            trace_darwin_frames(memory, "stop", state->arch.saved_x[29]);
         }
         uint32_t instruction;
         if (!guest_copy_in(memory, guest_pc, &instruction, sizeof(instruction)))
@@ -902,6 +920,7 @@ static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_s
         kernel_lock_acquire(&state->thread.task, KSYS_LOCK_SIGNAL);
         kernel_thread_die(&thread_host, &state->thread.task, linux_sig);
     }
+    darwin_guest_on_exit(128 + linux_sig);
     report_stats();
     darwin_host_end(128 + linux_sig);
 }
@@ -1107,23 +1126,97 @@ static const char *darwin_syscall_name(int64_t number) {
     case 202: return "sysctl";
     case 220: return "getattrlist";
     case 244: return "posix_spawn";
+    case 294: return "shared_region_check_np";
+    case 297: return "psynch_rw_longrdlock";
+    case 298: return "psynch_rw_yieldwrlock";
+    case 299: return "psynch_rw_downgrade";
+    case 300: return "psynch_rw_upgrade";
+    case 301: return "psynch_mutexwait";
+    case 302: return "psynch_mutexdrop";
+    case 303: return "psynch_cvbroad";
+    case 304: return "psynch_cvsignal";
+    case 305: return "psynch_cvwait";
+    case 306: return "psynch_rw_rdlock";
+    case 307: return "psynch_rw_wrlock";
+    case 308: return "psynch_rw_unlock";
+    case 309: return "psynch_rw_unlock2";
+    case 328: return "__pthread_kill";
+    case 334: return "__semwait_signal";
     case 336: return "proc_info";
     case 338: return "stat64";
+    case 339: return "fstat64";
     case 340: return "lstat64";
     case 360: return "bsdthread_create";
+    case 362: return "kqueue";
+    case 363: return "kevent";
     case 366: return "bsdthread_register";
     case 367: return "workq_open";
     case 368: return "workq_kernreturn";
+    case 369: return "kevent64";
     case 372: return "thread_selfid";
     case 374: return "kevent_qos";
     case 375: return "kevent_id";
     case 381: return "mac_syscall";
     case 398: return "open_nocancel";
+    case 410: return "__sigsuspend_nocancel";
+    case 430: return "fileport_makeport";
+    case 431: return "fileport_makefd";
+    case 441: return "guarded_open_np";
+    case 442: return "guarded_close_np";
+    case 443: return "guarded_kqueue_np";
+    case 444: return "change_fdguard_np";
+    case 454: return "system_override";
+    case 469: return "fstatat";
+    case 470: return "fstatat64";
     case 478: return "bsdthread_ctl";
+    case 483: return "csr_check";
+    case 484: return "guarded_open_dprotected_np";
     case 515: return "ulock_wait";
     case 516: return "ulock_wake";
+    case 536: return "shared_region_map_and_slide_2_np";
     case 544: return "ulock_wait2";
     default:  return "syscall";
+    }
+}
+
+static int diag_open_file(const char *kind, const char *comm) {
+    const char *dir = getenv("VMIA_DIAG_DIR");
+    if (!dir || !*dir) dir = "/tmp/vmia-diag";
+    (void)mkdir(dir, 0755);
+    char safe[64] = "";
+    if (comm && *comm) {
+        size_t j = 0;
+        for (size_t i = 0; comm[i] && j + 1 < sizeof(safe); ++i) {
+            char c = comm[i];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')
+                safe[j++] = c;
+            else
+                safe[j++] = '_';
+        }
+        safe[j] = 0;
+    }
+    char path[256];
+    if (safe[0])
+        snprintf(path, sizeof(path), "%s/%s-%d-%s.txt", dir, kind, (int)getpid(), safe);
+    else
+        snprintf(path, sizeof(path), "%s/%s-%d.txt", dir, kind, (int)getpid());
+    return open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+}
+
+static void dump_darwin_trace_ring(const DarwinAbiThread *dt, int fd, int max_entries) {
+    uint32_t total = dt->trace_ring_pos;
+    if (!total) return;
+    int count = (int)(total < DARWIN_TRACE_RING ? total : DARWIN_TRACE_RING);
+    if (count > max_entries) count = max_entries;
+    for (int i = count; i >= 1; --i) {
+        uint32_t idx = (total - (uint32_t)i) & (DARWIN_TRACE_RING - 1);
+        const DarwinTraceEntry *e = &dt->trace_ring[idx];
+        dprintf(fd, "    RING[-%d] %s(%lld)(%#llx,%#llx) = %lld (%lldus) pc=%#llx\n",
+                i, darwin_syscall_name(e->number), (long long)e->number,
+                (unsigned long long)e->arg0, (unsigned long long)e->arg1,
+                (long long)e->ret, (long long)(e->dur_ns / 1000),
+                (unsigned long long)e->pc);
     }
 }
 
@@ -1134,8 +1227,9 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
     uint64_t pjobs = 0;
     for (unsigned o = 0; o < 2; ++o)
         for (unsigned q = 1; q <= 6; ++q) pjobs += wq->pending[o][q];
-    dprintf(fd, "=== VMIA DARWIN INSPECT host_pid=%d guest_pid=%d ===\n",
-            getpid(), process->pid);
+    dprintf(fd, "=== VMIA DARWIN INSPECT host_pid=%d guest_pid=%d comm=%s cache=%#llx ===\n",
+            getpid(), process->pid, engine.exec_comm[0] ? engine.exec_comm : "?",
+            (unsigned long long)process->darwin.shared_cache_base);
     dprintf(fd, "  WQ workers=%u has_idle=%d pending_jobs=%llu\n",
             wq->workers, wq->idle != NULL, (unsigned long long)pjobs);
     for (KernelTask *t = process->tasks; t; t = t->next_task) {
@@ -1172,6 +1266,8 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
                     darwin_syscall_name(dt->trace_syscall), (long long)dt->trace_syscall,
                     (unsigned long long)dt->trace_pc);
         }
+        if (dt->trace_syscall != 368 || !dt->trace_in_syscall)
+            dump_darwin_trace_ring(dt, fd, 8);
     }
     for (size_t i = 0; i < sizeof(wq->events) / sizeof(wq->events[0]); ++i) {
         const DarwinWorkqueueEvent *e = &wq->events[i];
@@ -1243,16 +1339,62 @@ static void *siginfo_watcher(void *arg) {
         }
         if (n == 0) break;
         KernelProcess *proc = engine.root.process ? engine.root.process : darwin_guest_process();
-        char path[128];
-        snprintf(path, sizeof(path), "/tmp/vmia-inspect-%d.txt", getpid());
-        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        int fd = diag_open_file("inspect", engine.exec_comm);
         if (fd >= 0) {
             dump_darwin_process_state(proc, fd);
             close(fd);
-            dprintf(engine.diagnostic_fd, "vmia: SIGINFO snapshot written to %s\n", path);
         }
     }
     return NULL;
+}
+
+static void write_darwin_crash_report(int linux_sig, uint64_t guest_pc, uint64_t fault_addr, const char *reason) {
+    static _Atomic int crash_reported = 0;
+    if (atomic_exchange(&crash_reported, 1)) return;
+    int fd = diag_open_file("crash", engine.exec_comm);
+    if (fd < 0) return;
+    KernelProcess *proc = engine.root.process ? engine.root.process : darwin_guest_process();
+    DarwinThread *rt = running_thread();
+    uint64_t cache = proc ? proc->darwin.shared_cache_base : 0;
+    uint64_t pc = guest_pc ? guest_pc : (rt ? rt->thread.task.darwin.trace_pc : 0);
+    uint64_t lr = rt ? (rt->arch.saved_x[30] & UINT64_C(0x0000ffffffffffff)) : 0;
+    dprintf(fd, "=== VMIA DARWIN CRASH sig=%d reason=%s host_pid=%d guest_pid=%d comm=%s ===\n",
+            linux_sig, reason ? reason : "signal", (int)getpid(), proc ? proc->pid : -1,
+            engine.exec_comm[0] ? engine.exec_comm : "?");
+    dprintf(fd, "  cache=%#llx pc=%#llx pc_off=%#llx fault_addr=%#llx lr=%#llx\n",
+            (unsigned long long)cache, (unsigned long long)pc,
+            (unsigned long long)(cache && pc >= cache ? pc - cache : 0),
+            (unsigned long long)fault_addr, (unsigned long long)lr);
+    if (rt) {
+        KernelTask *t = &rt->thread.task;
+        uint64_t fp = rt->arch.saved_x[29] ? rt->arch.saved_x[29] : t->darwin.trace_fp;
+        dprintf(fd, "  tid=%d last_sc=%s(%lld) fp=%#llx\n",
+                t->tid, darwin_syscall_name(t->darwin.trace_syscall),
+                (long long)t->darwin.trace_syscall, (unsigned long long)fp);
+        if (proc && proc->memory && fp >= 0x10000 && !(fp & 7)) {
+            dprintf(fd, "  BT:");
+            for (int d = 0; d < 16 && fp >= 0x10000 && !(fp & 7); ++d) {
+                uint64_t pair[2] = {0, 0};
+                if (guest_copy_in(proc->memory, fp, pair, sizeof(pair))) break;
+                uint64_t frame_lr = pair[1] & UINT64_C(0x0000ffffffffffff);
+                dprintf(fd, " %#llx", (unsigned long long)frame_lr);
+                if (cache && frame_lr >= cache)
+                    dprintf(fd, "(+%#llx)", (unsigned long long)(frame_lr - cache));
+                if (pair[0] <= fp) break;
+                fp = pair[0];
+            }
+            dprintf(fd, "\n");
+        }
+        dprintf(fd, "  RECENT SYSCALLS (flight recorder):\n");
+        dump_darwin_trace_ring(&t->darwin, fd, DARWIN_TRACE_RING);
+    }
+    if (proc) dump_darwin_process_state(proc, fd);
+    close(fd);
+}
+
+void darwin_host_crash_report(int linux_sig) {
+    if (linux_sig == 4 || linux_sig == 5 || linux_sig == 6 || linux_sig == 7 || linux_sig == 11)
+        write_darwin_crash_report(linux_sig, 0, 0, "default_action");
 }
 
 static void start_siginfo_inspector(void) {
@@ -1401,6 +1543,7 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
 
 // Ends the process as killed by Linux signal `signal`, as the host's default action does.
 static _Noreturn void terminate_by_signal(int signal) {
+    darwin_host_crash_report(signal);
     report_stats();
     darwin_guest_process()->host->proc->default_action(signal);
     darwin_host_end(128 + signal);
