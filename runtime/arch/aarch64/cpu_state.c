@@ -731,8 +731,8 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
         }
     }
 
-    // AdvSIMD TBL / TBX: 0x0e000000
-    if ((insn & 0xbf209c00u) == 0x0e000000u) {
+    // AdvSIMD TBL / TBX: 0x0e000000 (bit 12 is is_tbx, bits [14:13] are len)
+    if ((insn & 0xbf208c00u) == 0x0e000000u) {
         unsigned tlen = ((insn >> 13) & 3u) + 1u;
         unsigned is_tbx = (insn >> 12) & 1u;
         unsigned char table[64];
