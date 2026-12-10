@@ -2710,7 +2710,11 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
     name(&body, "vmia"), name(&body, "helper"), put(&body, 0x00), uleb(&body, TYPE_HELPER);
     name(&body, "vmia"), name(&body, "op"), put(&body, 0x00), uleb(&body, TYPE_OP);
     name(&body, "vmia"), name(&body, "access"), put(&body, 0x00), uleb(&body, TYPE_ACCESS);
+#ifdef __wasm_atomics__
+    name(&body, "vmia"), name(&body, "memory"), put(&body, 0x02), put(&body, 0x03), uleb(&body, 0), uleb(&body, 65535);
+#else
     name(&body, "vmia"), name(&body, "memory"), put(&body, 0x02), put(&body, 0x00), uleb(&body, 0);
+#endif
     name(&body, "vmia"), name(&body, "table"), put(&body, 0x01), put(&body, T_FUNCREF), put(&body, 0x00),
         uleb(&body, 0);
     name(&body, "vmia"), name(&body, "base"), put(&body, 0x03), put(&body, T_I32), put(&body, 0x00);

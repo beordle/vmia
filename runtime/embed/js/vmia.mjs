@@ -167,6 +167,7 @@ export class Vmia {
   #exports;
   #memory = null; // SharedArrayBuffer-backed WebAssembly.Memory for vmia-mt.wasm
   #workers = [];  // M:N helper workers (Node worker_threads or browser Web Workers)
+  #workerAotAcks = new Map(); // module number -> {remaining, resolve}
   #output;
   #table; // the blocks of the modules made ahead of time
   #aotLoaders = []; // aot()'s loads, by image
@@ -204,6 +205,17 @@ export class Vmia {
     const workerUrl = new URL('./mt_worker.mjs', import.meta.url);
     const isNode = typeof process !== 'undefined' && !!process.versions?.node;
     const NodeWorker = isNode ? (await import('node:worker_threads')).Worker : null;
+    const onWorkerMsg = msg => {
+      if (msg && msg.type === 'aot_ack') {
+        const entry = this.#workerAotAcks.get(msg.number);
+        if (entry && --entry.remaining <= 0) {
+          this.#workerAotAcks.delete(msg.number);
+          entry.resolve();
+        }
+        return;
+      }
+      this.#poke();
+    };
     for (let id = 1; id < count; ++id) {
       const stackBase = this.#exports.vmia_mt_alloc(stackSize);
       const stackTop = (stackBase + stackSize) & ~15;
@@ -211,11 +223,11 @@ export class Vmia {
       const payload = {module: compiled, memory: this.#memory, workerId: id, stackTop, tlsBase};
       if (isNode) {
         const w = new NodeWorker(workerUrl, {workerData: payload, execArgv: []});
-        w.on('message', () => this.#poke());
+        w.on('message', onWorkerMsg);
         this.#workers.push(w);
       } else if (typeof Worker === 'function') {
         const w = new Worker(workerUrl, {type: 'module'});
-        w.onmessage = () => this.#poke();
+        w.onmessage = ev => onWorkerMsg(ev.data);
         w.postMessage(payload);
         this.#workers.push(w);
       }
@@ -910,16 +922,26 @@ export class Vmia {
     }});
     // Instantiated at once where that is allowed (not on a page's main thread, for a large module).
     const told = state => this.#output.aotModule?.(name, functions, state);
+    const broadcastMt = (compiled, base) => {
+      if (!this.#workers.length) return base;
+      const done = new Promise(resolve => {
+        this.#workerAotAcks.set(number, {remaining: this.#workers.length, resolve});
+      });
+      for (const w of this.#workers) w.postMessage({type: 'aot_module', number, compiled, base, functions});
+      this.#exports.vmia_mt_request_sync?.();
+      return done.then(() => base);
+    };
     const place = compiled => {
       const base = this.#table.grow(functions);
       try {
         told('instantiating');
         new WebAssembly.Instance(compiled, imports(base));
         told('instantiated');
-        return base;
+        return broadcastMt(compiled, base);
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
-        return WebAssembly.instantiate(compiled, imports(base)).then(() => (told('instantiated'), base));
+        return WebAssembly.instantiate(compiled, imports(base))
+          .then(() => (told('instantiated'), broadcastMt(compiled, base)));
       }
     };
     const ready = base => this.#exports.vmia_aot_ready(number, base);
@@ -931,7 +953,10 @@ export class Vmia {
       const got = load(name);
       // Compile large modules (> 64 KiB, e.g. big Tier-1 and Tier-2 Super-Modules) asynchronously
       // on V8/JSC background compiler threads so the main execution loop never stalls.
-      if (got instanceof WebAssembly.Module || (got instanceof Uint8Array && got.byteLength <= 65536)) {
+      // Under MT (helper workers > 0), also broadcast the compiled WebAssembly.Module to every
+      // worker before marking the module ready.
+      if (!this.#workers.length &&
+          (got instanceof WebAssembly.Module || (got instanceof Uint8Array && got.byteLength <= 65536))) {
         try {
           const base = place(got instanceof WebAssembly.Module ? got : new WebAssembly.Module(got));
           if (typeof base === 'number') return base;

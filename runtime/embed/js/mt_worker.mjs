@@ -1,13 +1,28 @@
 // M:N helper worker for vmia-mt.wasm (runs in Node worker_threads or browser Web Worker).
 // Shares the same WebAssembly.Module and SharedArrayBuffer-backed WebAssembly.Memory as Worker 0,
-// initializes its own C stack (__stack_pointer) and TLS (__wasm_init_tls), and enters
-// vmia_mt_worker_run(workerId) to pull guest threads from core/sched/sched.h in parallel.
+// initializes its own C stack (__stack_pointer) and TLS (__wasm_init_tls), maintains its own
+// per-worker AOT WebAssembly.Table + WebAssembly.Instance(aotModule) (sharing V8/JSC compiled
+// machine code while isolating per-worker G_RAS / G_STK / G_TLS globals), and pulls guest threads
+// from core/sched/sched.h in parallel via vmia_mt_worker_step(workerId).
 
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
 const monotonicNs = () => BigInt(Math.round(performance.now() * 1e6));
 const realtimeNs = () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6));
 
-function makeStubs(compiled, memory) {
+const AOT_TRAMPOLINE = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x0e, 0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f,
+  0x02, 0x10, 0x01, 0x04, 0x76, 0x6d, 0x69, 0x61, 0x05, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x01, 0x70, 0x00, 0x00,
+  0x03, 0x02, 0x01, 0x01,
+  0x07, 0x08, 0x01, 0x04, 0x63, 0x61, 0x6c, 0x6c, 0x00, 0x00,
+  0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b,
+]);
+
+const nextTurn = typeof setImmediate === 'function'
+  ? () => new Promise(resolve => setImmediate(resolve))
+  : () => new Promise(resolve => setTimeout(resolve, 0));
+
+function makeStubs(compiled, memory, aotCall) {
   const bytes = () => new Uint8Array(memory.buffer);
   const view = () => new DataView(memory.buffer);
   const wasi = {
@@ -41,7 +56,7 @@ function makeStubs(compiled, memory) {
     environ_get: () => ESUCCESS,
     proc_exit: () => {},
   };
-  const vmia = {};
+  const vmia = {aot_call: aotCall};
   const gl = {};
   for (const {module: from, name} of WebAssembly.Module.imports(compiled)) {
     if (from === 'wasi_snapshot_preview1' && !(name in wasi)) wasi[name] = () => 0;
@@ -51,20 +66,78 @@ function makeStubs(compiled, memory) {
   return {env: {memory}, wasi_snapshot_preview1: wasi, vmia, gl};
 }
 
-async function runHelper({module, memory, workerId, stackTop, tlsBase}, postDone) {
-  const instance = await WebAssembly.instantiate(module, makeStubs(module, memory));
+async function runHelper({module, memory, workerId, stackTop, tlsBase}, postMsg, onMsg) {
+  const table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
+  const trampoline = await WebAssembly.instantiate(AOT_TRAMPOLINE, {vmia: {table}});
+  const instance = await WebAssembly.instantiate(module, makeStubs(module, memory, trampoline.instance.exports.call));
   const exports = instance.exports;
   if (exports.__stack_pointer) exports.__stack_pointer.value = stackTop;
   if (exports.__wasm_init_tls && tlsBase) exports.__wasm_init_tls(tlsBase);
-  exports.vmia_mt_worker_run(workerId);
-  postDone({done: true, workerId});
+
+  const pendingAot = [];
+  let wake = null;
+  const poke = () => { if (wake) { const r = wake; wake = null; r(); } };
+  const drainAot = () => {
+    while (pendingAot.length) {
+      const msg = pendingAot.shift();
+      const need = msg.base + msg.functions;
+      if (table.length < need) table.grow(need - table.length);
+      try {
+        new WebAssembly.Instance(msg.compiled, {vmia: {
+          memory,
+          table,
+          base: new WebAssembly.Global({value: 'i32', mutable: false}, msg.base),
+          helper: exports.vmia_aot_helper,
+          op: exports.vmia_aot_op,
+          access: exports.vmia_aot_access,
+        }});
+      } catch {
+        // Ignore instantiation errors on helper; Worker 0 handles readiness.
+      }
+      postMsg({type: 'aot_ack', number: msg.number, workerId});
+    }
+  };
+
+  onMsg(msg => {
+    if (msg && msg.type === 'aot_module') {
+      pendingAot.push(msg);
+      poke();
+    }
+  });
+
+  if (exports.vmia_mt_worker_step) {
+    for (;;) {
+      drainAot();
+      const st = exports.vmia_mt_worker_step(workerId);
+      drainAot();
+      if (st === 1) break;
+      if (st === 2) {
+        await new Promise(resolve => {
+          wake = resolve;
+          setTimeout(() => { if (wake === resolve) { wake = null; resolve(); } }, 1);
+        });
+      } else {
+        await nextTurn();
+      }
+    }
+  } else {
+    exports.vmia_mt_worker_run(workerId);
+  }
+  postMsg({done: true, workerId});
 }
 
 if (typeof process !== 'undefined' && process.versions?.node) {
   const {parentPort, workerData} = await import('node:worker_threads');
-  await runHelper(workerData, msg => parentPort.postMessage(msg));
+  await runHelper(workerData, msg => parentPort.postMessage(msg), fn => parentPort.on('message', fn));
 } else {
+  let msgHandler = null;
+  let started = false;
   self.onmessage = async (ev) => {
-    await runHelper(ev.data, msg => self.postMessage(msg));
+    if (!started) {
+      started = true;
+      await runHelper(ev.data, msg => self.postMessage(msg), fn => { msgHandler = fn; });
+    } else if (msgHandler) {
+      msgHandler(ev.data);
+    }
   };
 }
