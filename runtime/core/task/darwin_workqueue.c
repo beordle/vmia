@@ -353,12 +353,15 @@ static DarwinWorkqueueEvent *pending_event(KernelProcess *process) {
             uint64_t workloop = queue->events[i].workloop;
             if (mgr_busy && is_event_manager_event(&queue->events[i].event, workloop)) continue;
             if (workloop_is_busy(process, workloop)) continue;
-            if (queue->events[i].event.filter == EVFILT_WORKLOOP && queue->events[i].event.ext[1]) {
+            if (queue->events[i].event.filter == EVFILT_WORKLOOP && queue->events[i].event.ext[1] &&
+                (queue->events[i].event.ext[2] & queue->events[i].event.ext[3] & UINT64_C(1))) {
                 uint64_t current = 0;
                 if (!guest_copy_in(process->memory, queue->events[i].event.ext[1], &current, sizeof(current)) &&
-                    ((current ^ queue->events[i].event.ext[3]) & queue->events[i].event.ext[2]) != 0) {
-                    // Stale NOTE_WL_REQUEST: dq_state already moved on in userspace;
-                    // dispatching a servicer would trip libdispatch "Invalid wlh state".
+                    !(current & UINT64_C(1))) {
+                    // DISPATCH_QUEUE_ENQUEUED (bit 0) was already cleared in userspace;
+                    // dispatching a servicer now would trip libdispatch "Invalid wlh state".
+                    // Other dq_state bits (QoS override, waiter, owner) may legitimately change
+                    // while bit 0 remains set, so only drop when bit 0 is clear.
                     queue->events[i].pending = 0;
                     continue;
                 }
