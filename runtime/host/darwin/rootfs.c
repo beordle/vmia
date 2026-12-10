@@ -428,7 +428,18 @@ static int seed_darwin_dslocal(DirFs *lower_dir, int upper) {
 }
 
 static int ensure_upper_dir(int upper, const char *path, mode_t mode) {
-    return mkdirat(upper, path, mode) && errno != EEXIST ? -1 : 0;
+    if (mkdirat(upper, path, mode)) {
+        if (errno != EEXIST) return -1;
+        return 0;
+    }
+    (void)fchmodat(upper, path, mode, 0);
+    return 0;
+}
+
+static void inherit_lower_owner(DirFs *lower_dir, int upper, const char *path, mode_t mode) {
+    KernelStat st;
+    if (!dir_fs_ops.stat(lower_dir, dir_fs_root(lower_dir), path, 1, &st) && (st.uid || st.gid))
+        (void)host_owner_chown_at(upper, path, 1, st.uid, st.gid, (uint32_t)(mode & 07777));
 }
 
 static int ensure_upper_marker(int upper, const char *path) {
@@ -449,6 +460,7 @@ static int seed_opaque_if_inaccessible(DirFs *lower_dir, int upper, const char *
     for (size_t i = 0; i < nparents; ++i)
         if (ensure_upper_dir(upper, parents[i], 0755)) return -1;
     if (ensure_upper_dir(upper, target, 0755)) return -1;
+    inherit_lower_owner(lower_dir, upper, target, 0755);
     char marker_path[ROOTFS_PATH_MAX];
     snprintf(marker_path, sizeof(marker_path), "%s/.wh..wh..opq", target);
     return ensure_upper_marker(upper, marker_path);
@@ -523,13 +535,17 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
     // Isolate /private/var/protected/{trustd,sfanalytics} so guest trustd (uid 282) creates its own
     // SQLite caches instead of blocking on host live trustd's WAL locks or SIP-protected private/.
     if (ensure_upper_dir(upper, "private/var/protected", 0755) ||
-        ensure_upper_dir(upper, "private/var/protected/trustd", 0777) ||
+        ensure_upper_dir(upper, "private/var/protected/trustd", 0755) ||
         ensure_upper_dir(upper, "private/var/protected/trustd/private", 0777) ||
         ensure_upper_dir(upper, "private/var/protected/trustd/SupplementalsAssets", 0777) ||
         ensure_upper_dir(upper, "private/var/protected/sfanalytics", 0777) ||
         ensure_upper_marker(upper, "private/var/protected/trustd/.wh..wh..opq") ||
         ensure_upper_marker(upper, "private/var/protected/sfanalytics/.wh..wh..opq"))
         return -1;
+    inherit_lower_owner(lower_dir, upper, "private/var/protected/trustd", 0755);
+    inherit_lower_owner(lower_dir, upper, "private/var/protected/trustd/private", 0777);
+    inherit_lower_owner(lower_dir, upper, "private/var/protected/trustd/SupplementalsAssets", 0777);
+    inherit_lower_owner(lower_dir, upper, "private/var/protected/sfanalytics", 0777);
     // Isolate host /private/var/db/{diagnostics,uuidtext} so guest logd does not scan thousands of
     // live host log archives on every boot.
     if (ensure_upper_dir(upper, "private/var/db/diagnostics", 0755) ||
