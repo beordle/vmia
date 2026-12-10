@@ -171,6 +171,18 @@ static int64_t darwin_ioctl(KernelTask *task, const GuestMemory *memory, const u
         uint64_t id = 1;
         return guest_copy_out(memory, args[2], &id, sizeof(id)) ? -LINUX_EFAULT : 0;
     }
+    case 0x40046501u: { // SIOCGKEVID (_IOR('e', 1, uint32_t))
+        uint32_t id = 1;
+        return guest_copy_out(memory, args[2], &id, sizeof(id)) ? -LINUX_EFAULT : 0;
+    }
+    case 0x800c6502u: { // SIOCSKEVFILT (_IOW('e', 2, struct kev_request))
+        uint32_t req[3];
+        return guest_copy_in(memory, args[2], req, sizeof(req)) ? -LINUX_EFAULT : 0;
+    }
+    case 0x400c6503u: { // SIOCGKEVFILT (_IOR('e', 3, struct kev_request))
+        uint32_t req[3] = {0, 0, 0};
+        return guest_copy_out(memory, args[2], req, sizeof(req)) ? -LINUX_EFAULT : 0;
+    }
     default: break;
     }
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
@@ -1726,6 +1738,88 @@ static int darwin_port_get_refs(KernelTask *task, uint64_t address, uint32_t loc
         return guest_copy_out(memory, address, &error, sizeof(error)) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
     }
     }
+    return guest_copy_out(memory, address, &reply, sizeof(reply)) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+}
+
+static int darwin_port_extract_right(KernelTask *task, uint64_t address, uint32_t local,
+                                     uint32_t sent, uint32_t capacity) {
+#pragma pack(push, 4)
+    struct { DarwinMachHeader header; uint8_t ndr[8]; uint32_t name, msgt_name; } request;
+    struct {
+        DarwinMachHeader header;
+        uint32_t descriptor_count;
+        uint32_t port_name;
+        uint32_t pad1;
+        uint16_t pad2;
+        uint8_t disposition;
+        uint8_t type;
+        uint32_t trailer_type, trailer_size;
+    } reply = {0};
+#pragma pack(pop)
+    const GuestMemory *memory = task->process->memory;
+    if (sent != sizeof(request) || capacity < sizeof(reply)) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (guest_copy_in(memory, address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
+    DarwinAbiState *state = &task->process->darwin;
+    DarwinPort *port = darwin_port(state, request.name);
+    int32_t err = 0;
+    uint8_t out_disp = 0;
+    if (!port) {
+        err = DARWIN_KERN_INVALID_NAME;
+    } else {
+        switch (request.msgt_name) {
+        case MACH_MAKE_SEND_ONCE:
+            if (port->kind != DARWIN_PORT_RECEIVE || port->send_once_refs == UINT16_MAX)
+                err = DARWIN_KERN_INVALID_RIGHT;
+            else { ++port->send_once_refs; out_disp = MACH_MOVE_SEND_ONCE; }
+            break;
+        case MACH_MAKE_SEND:
+            if (port->kind != DARWIN_PORT_RECEIVE || port->send_refs == UINT16_MAX)
+                err = DARWIN_KERN_INVALID_RIGHT;
+            else { ++port->send_refs; out_disp = MACH_MOVE_SEND; }
+            break;
+        case MACH_COPY_SEND:
+            if (!port->send_refs || port->send_refs == UINT16_MAX)
+                err = DARWIN_KERN_INVALID_RIGHT;
+            else { ++port->send_refs; out_disp = MACH_MOVE_SEND; }
+            break;
+        case MACH_MOVE_SEND:
+            if (!port->send_refs) err = DARWIN_KERN_INVALID_RIGHT;
+            else out_disp = MACH_MOVE_SEND;
+            break;
+        case MACH_MOVE_SEND_ONCE:
+            if (!port->send_once_refs) err = DARWIN_KERN_INVALID_RIGHT;
+            else out_disp = MACH_MOVE_SEND_ONCE;
+            break;
+        case MACH_MOVE_RECEIVE:
+            if (port->kind != DARWIN_PORT_RECEIVE) err = DARWIN_KERN_INVALID_RIGHT;
+            else out_disp = MACH_MOVE_RECEIVE;
+            break;
+        default:
+            err = DARWIN_KERN_INVALID_ARGUMENT;
+            break;
+        }
+    }
+    if (err) {
+        DarwinMachStatusReply error = {
+            .header = {.bits = 18u << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
+                       .local_port = local, .id = 3315},
+            .ndr = {[4] = 1},
+            .result = err,
+            .trailer_size = 8,
+        };
+        return guest_copy_out(memory, address, &error, sizeof(error)) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+    }
+    reply.header = (DarwinMachHeader){
+        .bits = UINT32_C(0x80000000) | (18u << 8),
+        .size = sizeof(reply) - 8,
+        .local_port = local,
+        .id = 3315,
+    };
+    reply.descriptor_count = 1;
+    reply.port_name = request.name;
+    reply.disposition = out_disp;
+    reply.type = 0; // MACH_MSG_PORT_DESCRIPTOR
+    reply.trailer_size = 8;
     return guest_copy_out(memory, address, &reply, sizeof(reply)) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
 }
 
@@ -6959,6 +7053,8 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
     }
     if (destination == DARWIN_TASK_SELF && id == 3207)
         return darwin_port_get_refs(task, args[0], local, sent, capacity);
+    if (destination == DARWIN_TASK_SELF && id == 3215)
+        return darwin_port_extract_right(task, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3218)
         return darwin_port_set_attributes(task, darwin, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3228)
@@ -8774,6 +8870,18 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
     switch (number) {
     case 97: // socket
         call.number = 198;
+        if ((int)args[0] == 32 /* PF_SYSTEM */ && (int)args[2] == 1 /* SYSPROTO_EVENT */) {
+            call.args[0] = 16; // LINUX_AF_NETLINK
+            call.args[1] = 3;  // SOCK_RAW
+            call.args[2] = 15; // LINUX_NETLINK_KOBJECT_UEVENT
+            return kernel_darwin_linux_syscall(task, &call).value;
+        }
+        if ((int)args[0] == 17 /* PF_ROUTE */) {
+            call.args[0] = 16; // LINUX_AF_NETLINK
+            call.args[1] = 3;  // SOCK_RAW
+            call.args[2] = 0;  // LINUX_NETLINK_ROUTE
+            return kernel_darwin_linux_syscall(task, &call).value;
+        }
         call.args[0] = (uint64_t)(int64_t)darwin_sock_domain((int)args[0]);
         return kernel_darwin_linux_syscall(task, &call).value;
     case 135: // socketpair

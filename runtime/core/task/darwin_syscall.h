@@ -260,7 +260,7 @@ typedef struct {
         int16_t filter;
         uint16_t active;
         uint64_t ident, udata;
-    } kevents[256];
+    } kevents[1024];
     struct {
         uint64_t host_base, guest_base, size;
     } host_remaps[128];
