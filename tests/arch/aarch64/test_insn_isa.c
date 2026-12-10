@@ -386,6 +386,8 @@ static void test_shadow_isolation(void) {
         0xd51bd060u, // msr tpidrro_el0, x0
         0xd508781cu, // at s1e1r, x28 (unallowed SYS touching x28)
         0xd5381000u, // mrs x0, sctlr_el1
+        0xf83fd01cu, // ld64b x28, [x0] (FEAT_LS64 8-reg access)
+        0x00000000u, // udf #0 (unallocated op0 space)
     };
     for (size_t i = 0; i < sizeof(must_trap) / sizeof(must_trap[0]); ++i) {
         AArch64TranslateResult r = translate(must_trap[i], NULL, NULL, 0, &code, &count);
@@ -414,6 +416,14 @@ static void test_shadow_isolation(void) {
     r = translate(0xd53b441cu, NULL, NULL, 0, &code, &count);
     CHECK(!contains(code, r.code_bytes / 4, 0xffffffffu, 0xd53b441cu));
     CHECK(contains(code, count, 0xffffffffu, 0xd53b4409u)); // mrs x9, fpcr
+    CHECK(contains(code, count, 0xffffffffu, 0xf9000f89u)); // str x9, [x28, #24]
+    release(&r);
+
+    // PACIA x28, x0 -> ldr x9, [x28, #24]; pacia x9, x0; str x9, [x28, #24] (RU_RW, not RU_WRITE!)
+    r = translate(0xdac1001cu, NULL, NULL, 0, &code, &count);
+    CHECK(!contains(code, r.code_bytes / 4, 0xffffffffu, 0xdac1001cu));
+    CHECK(contains(code, count, 0xffffffffu, 0xf9400f89u)); // ldr x9, [x28, #24]
+    CHECK(contains(code, count, 0xffffffffu, 0xdac10009u)); // pacia x9, x0
     CHECK(contains(code, count, 0xffffffffu, 0xf9000f89u)); // str x9, [x28, #24]
     release(&r);
 }

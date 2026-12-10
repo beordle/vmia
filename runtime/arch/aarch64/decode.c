@@ -199,7 +199,8 @@ static void decode_dp_register(uint32_t insn, AArch64Decoded *d) {
     } else if ((insn & 0x1fe00c10u) == 0x1a400800u) {
         plan_add(plan, 5, rn, RU_READ);
     } else if ((insn & 0x5fe00000u) == 0x5ac00000u) {
-        plan_add(plan, 0, rd, RU_WRITE);
+        // 1-source PAuth (PACIA/AUTIA/XPACI, 0xdac1xxxx) reads AND writes Rd.
+        plan_add(plan, 0, rd, (insn & 0xffff8000u) == 0xdac10000u ? RU_RW : RU_WRITE);
         plan_add(plan, 5, rn, RU_READ);
     } else if ((insn & 0x1f000000u) == 0x1b000000u) {
         plan_add(plan, 0, rd, RU_WRITE);
@@ -325,9 +326,12 @@ static void decode_load_store(uint32_t insn, uint64_t pc, AArch64Decoded *d) {
         return mem(d, WINDOW_PLAIN, 0);
     }
     if ((insn & 0x3f200c00u) == 0x38200000u) {
+        unsigned o3 = (insn >> 15) & 1u, opc = (insn >> 12) & 7u;
+        int is_ldapr = (insn & 0x3ffffc00u) == 0x38bfc000u;
+        if (o3 && opc != 0u && !is_ldapr) return set(d, AARCH64_DECODED_ILLEGAL); // FEAT_LS64 (8-reg) / unallocated
         plan_add(plan, 5, rn, RU_READ);
         plan_add(plan, 0, rd, RU_WRITE);
-        if ((insn & 0x3ffffc00u) != 0x38bfc000u) plan_add(plan, 16, rm, RU_READ);
+        if (!is_ldapr) plan_add(plan, 16, rm, RU_READ);
         return mem(d, WINDOW_PLAIN, 0);
     }
     if ((insn & 0x3f200c00u) == 0x19000000u) {
@@ -372,5 +376,6 @@ void aarch64_decode(uint32_t insn, uint64_t pc, const GuestIsaPolicy *isa, const
     if ((op0 & 0x5u) == 0x4u) return decode_load_store(insn, pc, d);
     // SVE and SME, whose loads and stores a window would have to rewrite ("Guest windows").
     if (op0 == 2 || (op0 == 0 && insn >> 31)) return set(d, AARCH64_DECODED_SVE_SME);
-    set(d, AARCH64_DECODED_COPY);
+    // Unallocated op0 space (UDF, 0001, 0011): trap cleanly as illegal rather than raw COPY.
+    set(d, AARCH64_DECODED_ILLEGAL);
 }
