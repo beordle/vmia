@@ -236,13 +236,24 @@ static DarwinWorkqueueEvent *event_alloc_slot(DarwinWorkqueue *queue) {
     return NULL;
 }
 
-static void event_index_add(DarwinWorkqueue *queue, const DarwinWorkqueueEvent *slot) {
+static DarwinWorkloop *workloop_find(DarwinWorkqueue *queue, uint64_t id) {
+    if (!id) return NULL;
+    for (size_t i = 0; i < DARWIN_WORKQ_WORKLOOPS_MAX; ++i)
+        if (queue->workloops[i].id == id) return &queue->workloops[i];
+    return NULL;
+}
+
+static void event_index_add(DarwinWorkqueue *queue, const DarwinWorkqueueEvent *slot, int is_new) {
     uint16_t idx = (uint16_t)(slot - queue->events);
     uint16_t val = (uint16_t)(idx + 1);
     if ((size_t)idx + 1 > queue->event_high_water) queue->event_high_water = (size_t)idx + 1;
     hash_insert(queue->event_hash, event_hash_bucket(slot->workloop, slot->event.filter, slot->event.ident), val);
     if (slot->event.filter == EVFILT_MACHPORT)
         hash_insert(queue->mach_hash, mach_hash_bucket(slot->event.ident), val);
+    if (is_new && slot->workloop) {
+        DarwinWorkloop *wl = workloop_find(queue, slot->workloop);
+        if (wl) ++wl->event_count;
+    }
 }
 
 static void event_clear_slot(DarwinWorkqueue *queue, DarwinWorkqueueEvent *slot) {
@@ -252,6 +263,10 @@ static void event_clear_slot(DarwinWorkqueue *queue, DarwinWorkqueueEvent *slot)
     event_hash_remove(queue, val, event_hash_bucket(slot->workloop, slot->event.filter, slot->event.ident));
     if (slot->event.filter == EVFILT_MACHPORT)
         mach_hash_remove(queue, val, mach_hash_bucket(slot->event.ident));
+    if (slot->workloop) {
+        DarwinWorkloop *wl = workloop_find(queue, slot->workloop);
+        if (wl && wl->event_count) --wl->event_count;
+    }
     *slot = (DarwinWorkqueueEvent){0};
     if (queue->free_count < DARWIN_WORKQ_EVENTS_MAX)
         queue->free_slots[queue->free_count++] = idx;
@@ -398,25 +413,25 @@ static uint32_t thread_name(const KernelTask *task) {
     return task->darwin.self_port ? task->darwin.self_port : DARWIN_THREAD_SELF;
 }
 
-static DarwinWorkloop *workloop_find(DarwinWorkqueue *queue, uint64_t id) {
-    if (!id) return NULL;
-    for (size_t i = 0; i < DARWIN_WORKQ_WORKLOOPS_MAX; ++i)
-        if (queue->workloops[i].id == id) return &queue->workloops[i];
-    return NULL;
-}
-
 static void workloop_gc(KernelProcess *process) {
     DarwinWorkqueue *queue = &process->darwin.workqueue;
     for (size_t i = 0; i < DARWIN_WORKQ_WORKLOOPS_MAX; ++i) {
         DarwinWorkloop *wl = &queue->workloops[i];
-        if (!wl->id || wl->spawning) continue;
+        if (!wl->id || wl->spawning || wl->event_count) continue;
         int in_use = 0;
         for (KernelTask *t = process->tasks; t; t = t->next_task)
             if (t->darwin.workloop == wl->id) { in_use = 1; break; }
-        for (size_t j = 0; !in_use && j < queue->event_high_water; ++j)
-            if (queue->events[j].event.filter && queue->events[j].workloop == wl->id) { in_use = 1; break; }
         if (!in_use) *wl = (DarwinWorkloop){0};
     }
+}
+
+static void workloop_gc_one(KernelProcess *process, uint64_t id) {
+    if (!id) return;
+    DarwinWorkloop *wl = workloop_find(&process->darwin.workqueue, id);
+    if (!wl || wl->spawning || wl->event_count) return;
+    for (KernelTask *t = process->tasks; t; t = t->next_task)
+        if (t->darwin.workloop == id) return;
+    *wl = (DarwinWorkloop){0};
 }
 
 static DarwinWorkloop *workloop_get(KernelProcess *process, uint64_t id) {
@@ -752,7 +767,7 @@ static int change_sync_waiter(KernelTask *task, const DarwinHost *darwin, uint64
         if (!slot) return -LINUX_ENOENT;
         if (slot->sync_waiter) kernel_blocker_signal(slot->sync_waiter, 0);
         event_clear_slot(&task->process->darwin.workqueue, slot);
-        workloop_gc(task->process);
+        workloop_gc_one(task->process, workloop);
         return 0;
     }
     if ((event->flags & (EV_ADD | EV_DISABLE)) != (EV_ADD | EV_DISABLE)) return -LINUX_EINVAL;
@@ -762,7 +777,8 @@ static int change_sync_waiter(KernelTask *task, const DarwinHost *darwin, uint64
         if (!empty) return -LINUX_ENOSPC;
         slot = empty;
         *slot = (DarwinWorkqueueEvent){.event = *event, .workloop = workloop};
-        event_index_add(&task->process->darwin.workqueue, slot);
+        if (workloop) (void)workloop_get(task->process, workloop);
+        event_index_add(&task->process->darwin.workqueue, slot, 1);
     }
     if (!wait) {
         slot->event.fflags |= NOTE_WL_SYNC_WAKE;
@@ -857,10 +873,11 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         if (found->process_watch)
             kernel_ptable_unwatch(kernel_cred_table(task->process), task->process->pid, found->process_watch);
         event_clear_slot(queue, found);
-        if (workloop) workloop_gc(task->process);
+        if (workloop) workloop_gc_one(task->process, workloop);
         return 0;
     }
     if (event.flags & EV_ADD) {
+        int is_new = !found;
         if (!found) found = empty;
         if (!found) return -LINUX_ENOSPC;
         if (event.filter == EVFILT_PROC) {
@@ -885,7 +902,8 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         found->event.flags &= EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC;
         if (event.filter == EVFILT_USER) found->event.fflags = user_notes;
         found->enabled = 1;
-        event_index_add(queue, found);
+        if (is_new && workloop) (void)workloop_get(task->process, workloop);
+        event_index_add(queue, found, is_new);
     }
     if (!found) return -LINUX_ENOENT;
     if (event.flags & EV_ENABLE) found->enabled = 1;
@@ -1034,7 +1052,7 @@ void kernel_darwin_workqueue_thread_exit(KernelTask *task, const DarwinHost *dar
     thread->workloop = 0;
     thread->event_manager = 0;
     if (thread->stack_bottom && queue->workers) --queue->workers;
-    if (prev_workloop) workloop_gc(task->process);
+    if (prev_workloop) workloop_gc_one(task->process, prev_workloop);
     if (queue->opened && darwin->thread_start) (void)dispatch_pending_event(task, darwin);
 }
 
@@ -1188,7 +1206,7 @@ static int64_t set_thread_self(KernelTask *task, const DarwinHost *darwin, const
         unsigned prev_mgr = task->darwin.event_manager;
         task->darwin.workloop = 0;
         task->darwin.event_manager = 0;
-        if (prev_workloop) workloop_gc(task->process);
+        if (prev_workloop) workloop_gc_one(task->process, prev_workloop);
         if (prev_workloop || prev_mgr) {
             kernel_darwin_poll_mach(task, darwin);
             (void)dispatch_pending_event(task, darwin);
