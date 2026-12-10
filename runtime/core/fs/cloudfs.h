@@ -68,6 +68,7 @@ typedef struct CloudChunk {
     uint8_t cow_frozen;  // shared with an in-flight commit cut; next write must copy
     uint8_t has_data;    // data buffer is materialized in memory
     uint8_t has_key;     // key holds valid tenant-salted SHA-256
+    uint64_t last_access;
     char key[CLOUDFS_KEY_LEN + 1];
     size_t len;
     uint8_t *data;
@@ -96,6 +97,10 @@ typedef struct KernelCloudFs {
     uint64_t dirty_soft_bytes; // WRITEBACK: trigger async flush above this threshold
     uint64_t dirty_hard_bytes; // WRITEBACK: backpressure (-LINUX_EAGAIN) above this threshold
     uint64_t dirty_bytes;      // current uncommitted dirty byte count
+    uint64_t clean_mem_limit;  // max RAM for clean materialized chunks (0 = unlimited; default 64 MiB)
+    uint64_t clean_mem_bytes;  // current RAM held by clean materialized chunks
+    uint64_t virtual_quota;    // virtual statfs capacity (default 1 PiB)
+    uint64_t access_seq;       // monotonic LRU clock for clean-chunk eviction
 
     HostLocalCache cache;
     int has_cache;
@@ -124,6 +129,12 @@ int64_t kernel_cloudfs_write(KernelCloudFs *fs, const char *path, uint64_t offse
 int64_t kernel_cloudfs_read(KernelCloudFs *fs, const char *path, uint64_t offset, void *out, size_t len);
 int kernel_cloudfs_unlink(KernelCloudFs *fs, const char *path);
 int kernel_cloudfs_stat(KernelCloudFs *fs, const char *path, uint64_t *out_size, int *out_dirty);
+
+// Configures clean-chunk RAM window (for virtually infinite disks) and virtual statfs quota.
+void kernel_cloudfs_set_memory_limit(KernelCloudFs *fs, uint64_t clean_mem_limit_bytes);
+void kernel_cloudfs_set_quota(KernelCloudFs *fs, uint64_t virtual_quota_bytes);
+void kernel_cloudfs_statfs(KernelCloudFs *fs, uint64_t *out_total_bytes,
+                           uint64_t *out_used_bytes, uint64_t *out_avail_bytes);
 
 // Configures sync mode and optional dual-watermark backpressure thresholds (WRITEBACK mode).
 void kernel_cloudfs_set_sync_mode(KernelCloudFs *fs, CloudSyncMode mode,

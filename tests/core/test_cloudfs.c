@@ -329,9 +329,50 @@ static void test_rsync_resumable_and_backpressure(void) {
     mock_cloud_free(&cloud);
 }
 
+static void test_infinite_disk_eviction_and_statfs(void) {
+    MockCloud cloud;
+    memset(&cloud, 0, sizeof(cloud));
+    MockWorkspace *w0 = &cloud.ws[cloud.nws++];
+    snprintf(w0->id, sizeof(w0->id), "ws-inf");
+    snprintf(w0->lease, sizeof(w0->lease), "lease-inf");
+
+    HostWorkspaceTransport htrans = {
+        &cloud, mock_manifest_get, mock_manifest_commit, mock_workspace_fork, mock_blobs_have, mock_blob_get, mock_blob_put,
+    };
+    KernelCloudFs fs;
+    CHECK_EQ(kernel_cloudfs_init(&fs, "ws-inf", "lease-inf", (const uint8_t *)"s", 1, 4096, NULL, &htrans), 0);
+    // Cap clean-chunk RAM at 8 KiB (2 chunks) while reporting 1 PiB virtual disk!
+    kernel_cloudfs_set_memory_limit(&fs, 8192);
+
+    uint8_t data[20480]; // 5 chunks of 4096 bytes
+    for (size_t i = 0; i < sizeof(data); ++i) data[i] = (uint8_t)((i * 13u + 7u) & 0xffu);
+    CHECK_EQ(kernel_cloudfs_write(&fs, "/drive/huge.bin", 0, data, sizeof(data)), (int64_t)sizeof(data));
+    CHECK_EQ(kernel_cloudfs_commit(&fs, NULL, NULL, 0), 0);
+    CHECK(fs.clean_mem_bytes <= 8192u);
+
+    // Reading all 20 KiB back lazily faults evicted chunks from R2 while keeping RAM <= 8 KiB!
+    uint8_t got[20480];
+    cloud.get_calls = 0;
+    CHECK_EQ(kernel_cloudfs_read(&fs, "/drive/huge.bin", 0, got, sizeof(got)), (int64_t)sizeof(got));
+    CHECK(memcmp(got, data, sizeof(data)) == 0);
+    CHECK(cloud.get_calls >= 3); // evicted chunks were transparently faulted back from remote
+    CHECK(fs.clean_mem_bytes <= 8192u);
+
+    // Virtual statfs reports 1 PiB total capacity
+    uint64_t total = 0, used = 0, avail = 0;
+    kernel_cloudfs_statfs(&fs, &total, &used, &avail);
+    CHECK_EQ(total, (1ull << 50));
+    CHECK_EQ(used, 20480u);
+    CHECK_EQ(avail, (1ull << 50) - 20480u);
+
+    kernel_cloudfs_destroy(&fs);
+    mock_cloud_free(&cloud);
+}
+
 int main(void) {
     test_tenant_salt_isolation();
     test_commit_crash_and_conflict_fork();
     test_rsync_resumable_and_backpressure();
+    test_infinite_disk_eviction_and_statfs();
     return test_summary("cloudfs");
 }
