@@ -105,6 +105,7 @@ core/instance/worker_start.c
 core/instance/window_setting.c
 core/instance/control.c
 core/fs/builtin.c
+core/fs/gpu_driver.c
 core/fs/mount_plan.c
 core/fs/kernfs.c
 core/fs/listing.c
