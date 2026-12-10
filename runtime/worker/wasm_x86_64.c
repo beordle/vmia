@@ -340,11 +340,13 @@ typedef struct {
     } ic[64]; // monomorphic indirect-call/jump target feedback
     AotIntrinsic intrinsics[8];
     uint8_t intrinsic_count;
+    uint64_t owner_serial; // process serial that recorded this region (prevents cross-process super-module mixing)
 } AotProfileRegion;
 
 static struct {
     int off, stats, profiling, started, has_ro_deps;
     WasmProcess *last_process;
+    uint64_t last_pending_owner;
     AotImage *images;
     size_t image_count;
     uint32_t module_count; // of every image
@@ -386,6 +388,12 @@ static void aot_seed_record(uint64_t pc, int compat, uint32_t weight) {
 }
 
 WASM_EXPORT("vmia_aot_cross_jumps") uint64_t vmia_aot_cross_jumps(void) { return aot.cross_jumps; }
+
+WASM_EXPORT("vmia_aot_active_process") uint64_t vmia_aot_active_process(void) {
+    return aot.last_process ? aot.last_process->serial : 0;
+}
+
+WASM_EXPORT("vmia_aot_pending_owner") uint64_t vmia_aot_pending_owner(void) { return aot.last_pending_owner; }
 
 WASM_EXPORT("vmia_aot_hot_reset") void vmia_aot_hot_reset(void) {
     memset(aot.seeds, 0, sizeof(aot.seeds));
@@ -1062,6 +1070,7 @@ static void profile_block(WasmProcess *self, uint64_t pc, int compat) {
     AotProfileRegion *region = profile_region(&m->key);
     if (!region && !(region = profile_region_add(&m->key))) return;
     if (!region->source) region->source = m->source, region->source_size = m->source_size;
+    region->owner_serial = self->serial;
     if (!region->intrinsic_count && m->intrinsic_count) {
         memcpy(region->intrinsics, m->intrinsics, m->intrinsic_count * sizeof(m->intrinsics[0]));
         region->intrinsic_count = m->intrinsic_count;
@@ -1187,6 +1196,7 @@ WASM_EXPORT("vmia_aot_pending") int vmia_aot_pending(uint32_t *out, uint32_t at_
     if (!text) return 0;
     best->handed = best->count;
     best->hits = 0;
+    aot.last_pending_owner = best->owner_serial;
     out[0] = (uint32_t)(uintptr_t)text;
     out[1] = (uint32_t)length;
     out[2] = (uint32_t)(uintptr_t)best->source;
