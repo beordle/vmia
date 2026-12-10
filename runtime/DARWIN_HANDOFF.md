@@ -1,6 +1,6 @@
 # VMIA Darwin 实验交接与沉淀
 
-实验分支是 `codex/darwin-abi-experiment`，当前基线已推进至 `e347ec26`。验证环境是 Apple Silicon，使用 macOS 26.0.1（`25A362`）原版系统卷，以全新空 upper 目录冷启动原版 Apple 用户态。
+实验分支是 `codex/darwin-abi-experiment`，当前基线已推进至 `b345c2e6`。验证环境是 Apple Silicon，使用 macOS 26.0.1（`25A362`）原版系统卷，以全新空 upper 目录冷启动原版 Apple 用户态。
 
 目标是给 VMIA 一个 macOS rootfs 路径，由现有 ARM64 引擎和用户态内核启动原版 Apple 用户态。最终验收是在同一实例中由原版 WindowServer 驱动显示和输入，完整渲染登录界面 / 桌面，并支持 Linux 父进程 `fork` 后 `exec` 原版 AppKit Mach-O、真实鼠标键盘交互与 `wait` 退出状态回收。
 
@@ -42,7 +42,9 @@
 | `c1ca8823` | Open File Description / Signal | 在 `GuestFileDescription` 上建模原子 `nosigpipe` 标志（跨 `dup`/`dup2` 共享），打通 `SO_NOSIGPIPE`（`setsockopt`/`getsockopt`）、`F_SETNOSIGPIPE`/`F_GETNOSIGPIPE`（`fcntl`），并在 `write`/`writev`/`pwrite`/`sendto`/`sendmsg` 抑制 `kernel_signal_broken_pipe` | 根治 `WindowServer` 写已关闭连接被 `SIGPIPE` 误杀 |
 | `9a8c9c63` | Mach 端口死亡通知 | 在 `KernelChannels` 增加 O(1) 无锁 `kernel_channel_is_dead()`，在 `DarwinPort` 记录 `dead_name_notify`，在注册、轮询及发送失败路径投递 `MACH_NOTIFY_DEAD_NAME`（ID `72`） | 对端服务死亡后客户端可即时感知并重连 |
 | `93e0e2ea` | 致命信号进程清理 | `darwin_guest.c` 的 `default_action` 在 `raise(host)` 终止前执行 `darwin_guest_on_exit()` / `kernel_darwin_reset()` | 崩溃服务端在退场前发完 `MACH_NOTIFY_SEND_ONCE`（`71`）并排空在途 channel，根治客户端（`tccd` / `loginwindow`）同步 `mach_msg` 永久挂死 |
-| `e347ec26` | Workloop / Syscall 530 | 在 `darwin_workqueue.c` / `darwin_syscall.c` 实现 `kqueue_workloop_ctl`（syscall `530`，`KQWL_CTL_ALLOC` / `KQWL_CTL_DESTROY`） | 根治 `WindowServer` 因 `-ENOSYS` 回退到 `_dispatch_workloop_activate_simulator_fallback` 而在第 5 分钟必现的 `_dispatch_source_invoke + 1980` `SIGSEGV (fault_addr=0x2c)`（已验证持续运行 7+ 分钟零崩溃） |
+| `e347ec26` | Workloop / Syscall 530 | 在 `darwin_workqueue.c` / `darwin_syscall.c` 实现 `kqueue_workloop_ctl`（syscall `530`，`KQWL_CTL_ALLOC` / `KQWL_CTL_DESTROY`） | 根治 `WindowServer` 因 `-ENOSYS` 回退到 `_dispatch_workloop_activate_simulator_fallback` 而在第 5 分钟必现的 `_dispatch_source_invoke + 1980` `SIGSEGV (fault_addr=0x2c)`（已验证持续运行 10+ 分钟零崩溃） |
+| `ac19eedd` | Workqueue 并发事件校验 | `darwin_workqueue.c` 的 `spawn_worker` 在 `mmap`/`mprotect` 释放 `abi_lock` 后重新校验 `event->dispatching`/`filter`/`ident`/`workloop`，若已被并发 `EV_DELETE` 清除则中止派生 | 根治 `opendirectoryd` 在 `_dispatch_kevent_merge + 32` 收到被清零 kevent 导致的 `SIGSEGV (fault_addr=0)` |
+| `b345c2e6` | Darwin 进程级凭据模型 | 1) `fixed_native.c` 的合成 `KernelTask holder`（`fixed_native_poll_mach_locked` / `relay_memory_pressure` / `fixed_native_ingest_mach`）及 `darwin_workqueue.c` `spawn_worker` 继承进程真实 `cred`；2) `darwin_syscall.c` 在 Darwin `setuid`/`setgid`/`setreuid`/`setregid`/`setgroups`/`initgroups` 成功后全进程广播 `p_ucred` | 根治非 root 守护进程（如 UID 282 的 `trustd`）由 Mach 回调派生的 workqueue worker 以 UID 0（root）运行、创建 UID 0 `0700` 目录导致主线程 SQLite dotlock `mkdir` 永久 `-EACCES` 死循环阻塞 `MobileInstallationHelperService → appinstalld → lsd → loginwindow` 整条链 |
 
 ## 诊断与排查规范（沉淀工具链）
 
