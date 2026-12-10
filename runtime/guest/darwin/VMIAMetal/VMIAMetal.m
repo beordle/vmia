@@ -1750,6 +1750,16 @@ VMIA_CATCH_MISSING(_vmiaDevice ? _vmiaDevice->_connect : 0)
 - (BOOL)supportsPipelineLibraries { return NO; }
 - (BOOL)supportsBinaryArchives { return NO; }
 - (BOOL)supportsBinaryLibraries { return NO; }
+- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor error:(NSError **)error {
+    (void)descriptor;
+    if (error) *error = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure userInfo:nil];
+    return nil;
+}
+- (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)error {
+    (void)filepath;
+    if (error) *error = [NSError errorWithDomain:@"VMIAMetal" code:-1 userInfo:nil];
+    return nil;
+}
 - (BOOL)supportsDeadlineProfile { return NO; }
 - (BOOL)supportsMemorylessRenderTargets { return YES; }
 - (BOOL)supportsTileShaders { return YES; }
