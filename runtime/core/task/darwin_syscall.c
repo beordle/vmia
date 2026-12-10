@@ -8915,7 +8915,25 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
             case 0x1006: opt = 20; break; // SO_RCVTIMEO
             case 0x1007: opt = 4; break;  // SO_ERROR
             case 0x1008: opt = 3; break;  // SO_TYPE
-            case 0x1022: return 0;        // SO_NOSIGPIPE
+            case 0x1022: { // SO_NOSIGPIPE
+                GuestFdTable *table = task->process->files ? task->process->files->table : NULL;
+                GuestFileDescription *fd_desc = table ? guest_fd_file(table, (int)args[0]) : NULL;
+                if (!fd_desc) return -LINUX_EBADF;
+                if (number == 105) { // setsockopt
+                    int32_t val = 0;
+                    if (args[4] < sizeof(val)) return -LINUX_EINVAL;
+                    if (guest_copy_in(memory, args[3], &val, sizeof(val))) return -LINUX_EFAULT;
+                    guest_file_set_nosigpipe(fd_desc, val != 0);
+                    return 0;
+                } else { // getsockopt
+                    uint32_t len = 0;
+                    if (guest_copy_in(memory, args[4], &len, sizeof(len))) return -LINUX_EFAULT;
+                    int32_t val = guest_file_nosigpipe(fd_desc) ? 1 : 0;
+                    uint32_t out_len = len < sizeof(val) ? len : (uint32_t)sizeof(val);
+                    if (out_len && guest_copy_out(memory, args[3], &val, out_len)) return -LINUX_EFAULT;
+                    return guest_copy_out(memory, args[4], &out_len, sizeof(out_len)) ? -LINUX_EFAULT : 0;
+                }
+            }
             default: return -LINUX_ENOPROTOOPT;
             }
         }
@@ -8933,9 +8951,11 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
             call.args[3] = (uint64_t)(int64_t)darwin_sock_flags((int)args[3]);
             // On XNU, AF_UNIX SOCK_DGRAM sendto() never blocks on a full peer buffer (e.g. /var/run/syslog);
             // it immediately returns ENOBUFS instead of parking the sender (which can self-deadlock launchd).
-            if (!(call.args[3] & 0x40u) && task->process->files && task->process->files->table) {
+            if (task->process->files && task->process->files->table) {
                 GuestFileDescription *fd_desc = guest_fd_file(task->process->files->table, (int)args[0]);
-                if (fd_desc && kernel_unix_is_dgram(guest_file_resource(fd_desc))) {
+                if (fd_desc && guest_file_nosigpipe(fd_desc))
+                    call.args[3] |= 0x4000u; // LINUX_MSG_NOSIGNAL
+                if (!(call.args[3] & 0x40u) && fd_desc && kernel_unix_is_dgram(guest_file_resource(fd_desc))) {
                     call.args[3] |= 0x40u; // LINUX_MSG_DONTWAIT
                     unix_dgram_noblock = 1;
                 }
@@ -9000,6 +9020,10 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
         } LinuxMsghdr;
         _Static_assert(sizeof(DarwinMsghdr) == 48 && sizeof(LinuxMsghdr) == 56, "msghdr ABI");
         int is_send = number == 28 || number == 402;
+        if (is_send && task->process->files && task->process->files->table) {
+            GuestFileDescription *fd_desc = guest_fd_file(task->process->files->table, (int)args[0]);
+            if (fd_desc && guest_file_nosigpipe(fd_desc)) call.args[2] |= 0x4000u; // LINUX_MSG_NOSIGNAL
+        }
         DarwinMsghdr dm;
         if (guest_copy_in(memory, args[1], &dm, sizeof(dm))) return -LINUX_EFAULT;
         if (dm.iovlen < 0) return -LINUX_EINVAL;
@@ -9397,8 +9421,12 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         if (guest_file_guard_flags(guest_fd_file((task->process->files ? task->process->files->table : NULL), (int)args[0])) & GUEST_FD_GUARD_WRITE)
             result.value = -LINUX_EPERM;
         else {
+            GuestFileDescription *wdesc = task->process->files ? guest_fd_file(task->process->files->table, (int)args[0]) : NULL;
+            uint8_t prev_nosigpipe = task->suppress_sigpipe;
+            if (guest_file_nosigpipe(wdesc)) task->suppress_sigpipe = 1;
             call.number = number == 4 || number == 397 ? 64 : number == 121 || number == 412 ? 66 : 68;
             result = kernel_darwin_linux_syscall(task, &call);
+            task->suppress_sigpipe = prev_nosigpipe;
             call.number = 0;
             if (result.value > 0 && !result.exited) {
                 darwin_charge_write(task, darwin, (int)args[0], (uint64_t)result.value);
@@ -9859,6 +9887,16 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         } else if (call.args[1] == 63) {       // F_GETPROTECTIONCLASS
             int64_t f = guest_fd_get_flags((task->process->files ? task->process->files->table : NULL), (int)call.args[0]);
             result.value = f < 0 ? f : 4;      // PROTECTION_CLASS_D
+        } else if (call.args[1] == 73 || call.args[1] == 74) { // F_SETNOSIGPIPE, F_GETNOSIGPIPE
+            GuestFdTable *table = task->process->files ? task->process->files->table : NULL;
+            GuestFileDescription *fd_desc = table ? guest_fd_file(table, (int)call.args[0]) : NULL;
+            if (!fd_desc) result.value = -LINUX_EBADF;
+            else if (call.args[1] == 73) {
+                guest_file_set_nosigpipe(fd_desc, call.args[2] != 0);
+                result.value = 0;
+            } else {
+                result.value = guest_file_nosigpipe(fd_desc) ? 1 : 0;
+            }
         } else if (call.args[1] == 42 || call.args[1] == 44 || call.args[1] == 45 || call.args[1] == 48 ||
                    call.args[1] == 64 || call.args[1] == 76 || call.args[1] == 101) {
             // F_PREALLOCATE, F_RDADVISE, F_RDAHEAD, F_NOCACHE, F_SETPROTECTIONCLASS, F_SINGLE_WRITER, F_SPECULATIVE_READ

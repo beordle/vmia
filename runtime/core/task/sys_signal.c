@@ -687,7 +687,7 @@ void kernel_signal_relay(void *argument) {
 }
 
 void kernel_signal_broken_pipe(KernelTask *task) {
-    if (!task || !task->process || !task->process->host) return;
+    if (!task || task->suppress_sigpipe || !task->process || !task->process->host) return;
     LinuxSignalfdSiginfo info = {.ssi_signo = SIGPIPE_, .ssi_code = LINUX_SI_USER,
                                 .ssi_pid = (uint32_t)task->process->pid, .ssi_uid = guest_effective_uid()};
     kernel_signal_post(task->process, task, HOST_SIGNAL_THREAD, &info);
