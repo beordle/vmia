@@ -486,6 +486,15 @@ uint32_t ir_optimize_module(IrBlock *blocks, size_t count) {
     }
     if (!nslots) return 0;
     uint32_t all_mask = nslots == 32 ? ~0u : ((1u << nslots) - 1u);
+    uint32_t flag_mask = 0;
+    if (blocks[0].guest->flags_size) {
+        uint32_t f_off = blocks[0].guest->flags_offset;
+        uint32_t f_end = f_off + blocks[0].guest->flags_size;
+        for (uint32_t s = 0; s < nslots; ++s) {
+            if (slots[s].off >= f_off && slots[s].off + slots[s].bytes <= f_end)
+                flag_mask |= 1u << s;
+        }
+    }
 
     ModBlockOrder *order = malloc(count * sizeof(*order));
     uint32_t *use = calloc(count, sizeof(*use));
@@ -528,6 +537,10 @@ uint32_t ir_optimize_module(IrBlock *blocks, size_t count) {
         uint32_t u = 0, d = 0;
         for (uint32_t i = 0; i < blk->nops; ++i) {
             const IrOp *op = &blk->ops[i];
+            if (flag_mask && (op->op == IR_LOAD || op->op == IR_STORE)) {
+                u |= (~d) & (all_mask & ~flag_mask);
+                continue;
+            }
             if (ir_op_exits(op) || ((op->op == IR_CALL || op->op == IR_CALL_IF) && helper_reads_state(op))) {
                 u |= (~d) & all_mask;
                 break;
@@ -573,6 +586,11 @@ uint32_t ir_optimize_module(IrBlock *blocks, size_t count) {
         uint32_t killed = 0;
         for (uint32_t i = blk->nops; i-- > 0;) {
             IrOp *op = &blk->ops[i];
+            if (flag_mask && (op->op == IR_LOAD || op->op == IR_STORE)) {
+                live |= (all_mask & ~flag_mask);
+                if (live == all_mask) break;
+                continue;
+            }
             if (ir_op_exits(op) || ((op->op == IR_CALL || op->op == IR_CALL_IF) && helper_reads_state(op))) break;
             if (op->op != IR_GET && op->op != IR_PUT) continue;
             uint32_t off = (uint32_t)op->imm;

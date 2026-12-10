@@ -751,9 +751,13 @@ const IrGuest aarch64_ir_guest = {
     .slot_name = slot_name,
     .scratch_offset = AARCH64_SLOT_SCRATCH,
     .scratch_size = sizeof(((AArch64CpuState *)0)->scratch),
+    .flags_offset = AARCH64_SLOT_N,
+    .flags_size = 4u * sizeof(uint32_t),
     .helpers = aarch64_ir_helpers,
     .helper_count = AARCH64_HELPER_COUNT,
 };
+_Static_assert(AARCH64_SLOT_V + sizeof(uint32_t) == AARCH64_SLOT_N + 4u * sizeof(uint32_t),
+               "NZCV flag slots are one contiguous span");
 
 void aarch64_cpu_state_init(AArch64CpuState *s, const AArch64CpuEnv *env) {
     memset(s, 0, sizeof *s);
