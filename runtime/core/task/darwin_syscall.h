@@ -88,6 +88,7 @@ typedef struct {
     struct DarwinWorkqueueWait *idle;
     DarwinWorkloop workloops[DARWIN_WORKQ_WORKLOOPS_MAX];
     DarwinWorkqueueEvent events[8192];
+    size_t event_high_water;
 } DarwinWorkqueue;
 
 typedef struct {

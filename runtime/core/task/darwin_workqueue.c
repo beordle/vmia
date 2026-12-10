@@ -161,6 +161,16 @@ static uint32_t take_job(DarwinWorkqueue *queue) {
     return 0;
 }
 
+static inline void event_note_used(DarwinWorkqueue *queue, const DarwinWorkqueueEvent *slot) {
+    size_t idx = (size_t)(slot - queue->events);
+    if (idx + 1 > queue->event_high_water) queue->event_high_water = idx + 1;
+}
+
+static inline void event_trim_high_water(DarwinWorkqueue *queue) {
+    while (queue->event_high_water && !queue->events[queue->event_high_water - 1].event.filter)
+        --queue->event_high_water;
+}
+
 static void refresh_process_watch(KernelProcess *process, DarwinWorkqueueEvent *event) {
     if (!event->process_watch) return;
     KernelProcessTable *table = kernel_cred_table(process);
@@ -171,6 +181,7 @@ static void refresh_process_watch(KernelProcess *process, DarwinWorkqueueEvent *
     if (pending.ended && !pending.events) {
         kernel_ptable_unwatch(table, process->pid, event->process_watch);
         *event = (DarwinWorkqueueEvent){0};
+        event_trim_high_water(&process->darwin.workqueue);
     }
 }
 
@@ -269,7 +280,7 @@ static void refresh_timer(DarwinWorkqueueEvent *event, int64_t now_mono) {
 static int64_t next_timer_deadline(const KernelProcess *process) {
     const DarwinWorkqueue *queue = &process->darwin.workqueue;
     int64_t earliest = -1;
-    for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i) {
+    for (size_t i = 0; i < queue->event_high_water; ++i) {
         const DarwinWorkqueueEvent *event = &queue->events[i];
         if (event->event.filter != EVFILT_TIMER || !event->enabled || event->pending) continue;
         if (event->timer_deadline_ns > 0 && (earliest < 0 || event->timer_deadline_ns < earliest))
@@ -304,7 +315,7 @@ static void workloop_gc(KernelProcess *process) {
         int in_use = 0;
         for (KernelTask *t = process->tasks; t; t = t->next_task)
             if (t->darwin.workloop == wl->id) { in_use = 1; break; }
-        for (size_t j = 0; !in_use && j < sizeof(queue->events) / sizeof(queue->events[0]); ++j)
+        for (size_t j = 0; !in_use && j < queue->event_high_water; ++j)
             if (queue->events[j].event.filter && queue->events[j].workloop == wl->id) { in_use = 1; break; }
         if (!in_use) *wl = (DarwinWorkloop){0};
     }
@@ -342,11 +353,11 @@ static DarwinWorkqueueEvent *pending_event(KernelProcess *process) {
     int mgr_busy = 0;
     for (KernelTask *thread = process->tasks; thread; thread = thread->next_task)
         if (thread->darwin.event_manager) { mgr_busy = 1; break; }
-    for (size_t i = 0; !mgr_busy && i < sizeof(queue->events) / sizeof(queue->events[0]); ++i)
+    for (size_t i = 0; !mgr_busy && i < queue->event_high_water; ++i)
         if (queue->events[i].dispatching &&
             is_event_manager_event(&queue->events[i].event, queue->events[i].workloop))
             mgr_busy = 1;
-    for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i) {
+    for (size_t i = 0; i < queue->event_high_water; ++i) {
         refresh_process_watch(process, &queue->events[i]);
         refresh_timer(&queue->events[i], now_mono);
         if (queue->events[i].enabled && queue->events[i].pending && !queue->events[i].dispatching) {
@@ -445,13 +456,16 @@ static void consume_event(KernelProcess *process, DarwinWorkqueueEvent *event) {
         if (event->lifecycle.ended || (event->event.flags & EV_ONESHOT)) {
             kernel_ptable_unwatch(table, process->pid, event->process_watch);
             *event = (DarwinWorkqueueEvent){0};
+            event_trim_high_water(&process->darwin.workqueue);
             return;
         }
         kernel_ptable_ack_process_events(table, process->pid, event->process_watch, event->lifecycle.revision);
         event->pending = 0;
     }
-    if (event->event.flags & EV_ONESHOT) *event = (DarwinWorkqueueEvent){0};
-    else {
+    if (event->event.flags & EV_ONESHOT) {
+        *event = (DarwinWorkqueueEvent){0};
+        event_trim_high_water(&process->darwin.workqueue);
+    } else {
         if (event->event.flags & EV_CLEAR || event->event.filter == EVFILT_MEMORYSTATUS) event->pending = 0;
         if (event->event.filter == EVFILT_MEMORYSTATUS) event->event.fflags = 0;
         if (event->event.filter == EVFILT_MACHPORT) {
@@ -639,6 +653,7 @@ static int change_sync_waiter(KernelTask *task, const DarwinHost *darwin, uint64
         if (!slot) return -LINUX_ENOENT;
         if (slot->sync_waiter) kernel_blocker_signal(slot->sync_waiter, 0);
         *slot = (DarwinWorkqueueEvent){0};
+        event_trim_high_water(&task->process->darwin.workqueue);
         workloop_gc(task->process);
         return 0;
     }
@@ -649,6 +664,7 @@ static int change_sync_waiter(KernelTask *task, const DarwinHost *darwin, uint64
         if (!empty) return -LINUX_ENOSPC;
         slot = empty;
         *slot = (DarwinWorkqueueEvent){.event = *event, .workloop = workloop};
+        event_note_used(&task->process->darwin.workqueue, slot);
     }
     if (!wait) {
         slot->event.fflags |= NOTE_WL_SYNC_WAKE;
@@ -736,7 +752,7 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         return -LINUX_EOPNOTSUPP;
     }
     DarwinWorkqueueEvent *found = NULL, *empty = NULL;
-    for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i) {
+    for (size_t i = 0; i < queue->event_high_water; ++i) {
         DarwinWorkqueueEvent *slot = &queue->events[i];
         if (!slot->event.filter) {
             if (!empty) empty = slot;
@@ -746,12 +762,15 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
             break;
         }
     }
+    if (!found && !empty && queue->event_high_water < sizeof(queue->events) / sizeof(queue->events[0]))
+        empty = &queue->events[queue->event_high_water];
     if (sync) return change_sync_waiter(task, darwin, workloop, &event, found, empty);
     if (event.flags & EV_DELETE) {
         if (!found) return workloop && (event.flags & EV_ADD) ? 0 : -LINUX_ENOENT;
         if (found->process_watch)
             kernel_ptable_unwatch(kernel_cred_table(task->process), task->process->pid, found->process_watch);
         *found = (DarwinWorkqueueEvent){0};
+        event_trim_high_water(queue);
         if (workloop) workloop_gc(task->process);
         return 0;
     }
@@ -780,6 +799,7 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         found->event.flags &= EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC;
         if (event.filter == EVFILT_USER) found->event.fflags = user_notes;
         found->enabled = 1;
+        event_note_used(queue, found);
     }
     if (!found) return -LINUX_ENOENT;
     if (event.flags & EV_ENABLE) found->enabled = 1;
@@ -934,7 +954,7 @@ void kernel_darwin_workqueue_thread_exit(KernelTask *task, const DarwinHost *dar
 
 void kernel_darwin_workqueue_proc_ready(KernelTask *task, const DarwinHost *darwin) {
     DarwinWorkqueue *queue = &task->process->darwin.workqueue;
-    for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i)
+    for (size_t i = 0; i < queue->event_high_water; ++i)
         if (queue->events[i].process_watch) {
             dispatch_pending_event(task, darwin);
             break;
@@ -943,7 +963,7 @@ void kernel_darwin_workqueue_proc_ready(KernelTask *task, const DarwinHost *darw
 
 void kernel_darwin_workqueue_proc_reset(KernelProcess *process) {
     DarwinWorkqueue *queue = &process->darwin.workqueue;
-    for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i)
+    for (size_t i = 0; i < queue->event_high_water; ++i)
         if (queue->events[i].process_watch)
             kernel_ptable_unwatch(kernel_cred_table(process), process->pid, queue->events[i].process_watch);
 }
@@ -951,7 +971,7 @@ void kernel_darwin_workqueue_proc_reset(KernelProcess *process) {
 void kernel_darwin_workqueue_mach_ready(KernelTask *task, const DarwinHost *darwin,
                                        uint32_t name) {
     DarwinWorkqueue *queue = &task->process->darwin.workqueue;
-    for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i)
+    for (size_t i = 0; i < queue->event_high_water; ++i)
         if (queue->events[i].event.filter == EVFILT_MACHPORT && queue->events[i].event.ident == name)
             queue->events[i].pending = 1;
     dispatch_pending_event(task, darwin);
@@ -959,15 +979,16 @@ void kernel_darwin_workqueue_mach_ready(KernelTask *task, const DarwinHost *darw
 
 void kernel_darwin_workqueue_mach_removed(DarwinAbiState *state, uint32_t name) {
     DarwinWorkqueue *queue = &state->workqueue;
-    for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i)
+    for (size_t i = 0; i < queue->event_high_water; ++i)
         if (queue->events[i].event.filter == EVFILT_MACHPORT && queue->events[i].event.ident == name)
             queue->events[i] = (DarwinWorkqueueEvent){0};
+    event_trim_high_water(queue);
 }
 
 void kernel_darwin_memory_pressure(KernelTask *task, const DarwinHost *darwin,
                                    uint32_t notes) {
     DarwinWorkqueue *queue = &task->process->darwin.workqueue;
-    for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i) {
+    for (size_t i = 0; i < queue->event_high_water; ++i) {
         DarwinWorkqueueEvent *event = &queue->events[i];
         uint32_t ready = notes & event->subscribed_notes;
         if (event->event.filter != EVFILT_MEMORYSTATUS || !ready) continue;
@@ -990,7 +1011,7 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
         int exists = 0;
         for (KernelTask *thread = task->process->tasks; thread; thread = thread->next_task)
             if (thread->darwin.workloop == workloop) { exists = 1; break; }
-        for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i)
+        for (size_t i = 0; i < queue->event_high_water; ++i)
             if (queue->events[i].workloop == workloop) { exists = 1; break; }
         if (exists && (options & KEVENT_MUST_NOT_EXIST)) return -LINUX_EEXIST;
         if (!exists && (options & KEVENT_MUST_EXIST)) return -LINUX_ENOENT;
@@ -1004,7 +1025,7 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
     if (polling && !changes) {
         const GuestMemory *memory = task->process->memory;
         int64_t now_mono = kernel_clock_monotonic_ns();
-        for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i) {
+        for (size_t i = 0; i < queue->event_high_water; ++i) {
             DarwinWorkqueueEvent *pending = &queue->events[i];
             refresh_process_watch(task->process, pending);
             refresh_timer(pending, now_mono);
