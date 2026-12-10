@@ -97,7 +97,44 @@ typedef enum {
     X86_SYSTEM_FAR_CALL_PTR,   // CALL ptr16:32 (9A)
     X86_SYSTEM_FAR_JMP_PTR,    // JMP ptr16:32 (EA)
     X86_SYSTEM_COMPAT,         // what 64-bit mode lacks (X86_COMPAT_EMULATED), and ENTER with nesting
+    X86_SYSTEM_FORBIDDEN,      // user-mode interrupt / MSR instructions (UINTR CLUI/STUI/UIRET/TESTUI, SENDUIPI, USER_MSR)
 } X86SystemOp;
+
+// Byte-offset sweep across `page_bytes` (with `max_scan >= page_bytes` bytes readable, extending up
+// to 15 bytes into the next contiguous executable page when present) for all multi-byte unprivileged
+// cross-machine / timer / core-ID / perf-counter / syscall-escape / user-MSR / segment-base opcodes.
+// Also rejects trailing 0x0F / 0xCD at the page boundary whenever `max_scan` cannot inspect the
+// completion bytes on the next page, preventing cross-page opcode stitching across separate mmaps.
+static inline int x86_hybrid_has_forbidden_bytes(const unsigned char *bytes, size_t page_bytes, size_t max_scan) {
+    for (size_t i = 0; i < page_bytes; ++i) {
+        unsigned char b0 = bytes[i];
+        if (b0 == 0x0fu) {
+            if (i + 1 >= max_scan) return 1;
+            unsigned char b1 = bytes[i + 1];
+            if (b1 == 0xa2u || b1 == 0x31u || b1 == 0x33u || b1 == 0x34u || b1 == 0x35u || b1 == 0x07u) return 1;
+            if (b1 == 0x01u) {
+                if (i + 2 >= max_scan) return 1;
+                unsigned char b2 = bytes[i + 2];
+                if (b2 == 0xd0u || b2 == 0xd4u || b2 == 0xd7u || (b2 >= 0xecu && b2 <= 0xefu) ||
+                    (b2 >= 0xf9u && b2 <= 0xfbu) || b2 == 0xfdu)
+                    return 1;
+            } else if (b1 == 0x38u) {
+                if (i + 2 >= max_scan) return 1;
+                if (bytes[i + 2] == 0xf8u) return 1; // Intel USER_MSR (URDMSR/UWRMSR) & ENQCMD
+            } else if (b1 == 0xaeu) {
+                if (i + 2 >= max_scan) return 1;
+                unsigned char b2 = bytes[i + 2];
+                if ((b2 >= 0xc0u && b2 <= 0xdfu) || (b2 >= 0xf0u && b2 <= 0xf7u)) return 1;
+            } else if (b1 == 0xc7u) {
+                if (i + 2 >= max_scan) return 1;
+                if (bytes[i + 2] >= 0xf0u) return 1; // SENDUIPI, RDPID, RDRAND/RDSEED
+            }
+        } else if (b0 == 0xcdu) {
+            if (i + 1 >= max_scan || bytes[i + 1] == 0x80u) return 1;
+        }
+    }
+    return 0;
+}
 
 // The system instruction the translator decoded, or X86_SYSTEM_NONE.
 X86SystemOp x86_insn_system(const X86Decoded *d);

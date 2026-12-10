@@ -207,6 +207,9 @@ static int host_map(const MmSpace *view, uint64_t start, uint64_t size, unsigned
         changed(view, start, size);
         return map_object(space, start, size, page_access(access), wasm_object(source->host_file), offset);
     }
+    MmSource kept;
+    if (source && !source->contents && !(flags & MM_SHARED) && !nommu_file_source(source->host_file, &kept))
+        source = &kept;
     if (source && !source->contents) return -LINUX_ENODEV;
     if (source && (flags & MM_SHARED)) {
         if (!source->shared_no_write) return -LINUX_ENODEV;
@@ -400,6 +403,12 @@ int nommu_space_high_band_at(const NommuSpace *space, size_t index, uint64_t *ba
     if (load) *load = space->high_bands[index].paged.view.load;
     if (store) *store = space->high_bands[index].paged.view.store;
     return 1;
+}
+
+GuestPaged *nommu_space_high_paged_at(NommuSpace *space, size_t index, uint64_t *base) {
+    if (!space || index >= space->high_band_count) return NULL;
+    if (base) *base = space->high_bands[index].base;
+    return &space->high_bands[index].paged;
 }
 
 MmSpace nommu_space_view(NommuSpace *space) {

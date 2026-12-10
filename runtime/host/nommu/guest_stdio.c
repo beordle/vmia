@@ -193,6 +193,7 @@ int wasm_stdio_flush(WasmStdio *stdio) {
         while ((count = kernel_file_read(*file, buffer, sizeof(buffer), NULL)) > 0) {
             moved = 1;
             write_all(1 + stream, buffer, (size_t)count); // nowhere to tell a failure to: dropped
+            if (stdio->on_output) stdio->on_output(stdio->on_output_ctx, 1 + stream, buffer, (size_t)count);
         }
     }
     return moved;

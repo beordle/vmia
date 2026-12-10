@@ -57,6 +57,8 @@ static size_t mapped_prefix(const GuestMemory *memory, GuestAddress start, size_
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t requested,
                            unsigned required) {
     size_t mapped = mapped_prefix(memory, start, requested, required);
+    if (memory->swap && memory->swap->ready && mapped)
+        (void)memory->swap->ready(memory->swap_context, start.value, mapped);
     if (!(required & GUEST_WRITE) || !memory->paged || !mapped) return mapped;
     return (size_t)guest_paged_own(memory->paged, start.value, mapped);
 }

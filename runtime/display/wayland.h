@@ -95,6 +95,10 @@ int wayland_compositor_snapshot_save(const WaylandCompositor *comp, struct Snaps
 int wayland_compositor_snapshot_restore(WaylandCompositor *comp, struct SnapshotReader *in,
                                         const WaylandSnapshotOps *ops);
 
+// A headless HostDisplayHal: win_create succeeds as a no-op so surface window state survives
+// migration through a headless host and can be re-created on a GUI host later.
+HostDisplayHal wayland_null_display_hal(void);
+
 #ifdef __cplusplus
 }
 #endif

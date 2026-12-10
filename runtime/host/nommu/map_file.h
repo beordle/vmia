@@ -26,6 +26,7 @@ int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, co
 // MmHost.file_keep / file_drop / unwritten hooks for no-MMU hosts.
 int nommu_file_keep(int64_t host_file, int64_t *handle, uint64_t identity[2]);
 void nommu_file_drop(int64_t handle);
+int nommu_file_source(int64_t handle, MmSource *out);
 int nommu_file_unwritten(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map);
 
 // Discards [start, start + size) for MADV_DONTNEED / MADV_FREE:

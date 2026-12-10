@@ -27,6 +27,8 @@ typedef struct {
     GuestFileDescription *output[2];      // the read ends of standard output's and error's
     GuestFileDescription *guest_inner[3]; // retained guest-side pipe ends so multi-process restore shares them
     GuestFileDescription *console;        // or the terminal's master
+    void (*on_output)(void *ctx, int stream, const char *data, size_t size);
+    void *on_output_ctx;
 } WasmStdio;
 
 // Makes the pipes and installs their guest ends as descriptors 0, 1 and 2 of `table`. 0 or a

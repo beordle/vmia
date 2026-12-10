@@ -62,6 +62,7 @@ core/sys_misc.c
 core/task/clock.c
 core/task/timer.c
 core/snapshot/snapshot.c
+core/snapshot/device.c
 core/snapshot/lazy.c
 core/snapshot/postcopy.c
 core/snapshot/session_format.c
@@ -104,6 +105,7 @@ core/instance/worker_start.c
 core/instance/window_setting.c
 core/instance/control.c
 core/fs/builtin.c
+core/fs/gpu_driver.c
 core/fs/mount_plan.c
 core/fs/kernfs.c
 core/fs/listing.c
@@ -288,6 +290,7 @@ host/wasm/audio.c
 [host-esp32]
 include host/esp32
 host/esp32/memory.c
+host/esp32/swap.c
 host/esp32/host_net.c
 host/esp32/http_source.c
 
@@ -1025,6 +1028,7 @@ display/gui_win32.c
 [x86_64-decode]
 arch/x86_64/decode.c
 arch/x86_64/insn_isa.c
+arch/x86_64/compat.c
 
 # Linux x86-64 worker on the x86-64 shadow engine (tools/build_linux.sh), built together with
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.

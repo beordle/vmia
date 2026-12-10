@@ -8,37 +8,72 @@
 
 void ir_interp_init(IrInterp *in) { memset(in, 0, sizeof *in); }
 
+void ir_interp_links_clear(IrInterp *in) { memset(in->links, 0, sizeof in->links); }
+
 void ir_interp_destroy(IrInterp *in) {
     free(in->values);
     ir_interp_code_destroy(&in->scratch);
     memset(in, 0, sizeof *in);
 }
 
-// A paged window's host address of an access its table (load or store) allows, else what its
-// pages allow (arch/window.h), else NULL.
-static inline void *paged_direct(const GuestWindow *w, const uintptr_t *table, uint64_t addr, unsigned size,
-                                 unsigned need) {
-    uint64_t chunk = addr >> w->shift, mask = (UINT64_C(1) << w->shift) - 1;
+#if defined(__GNUC__) || defined(__clang__)
+#define IR_NOINLINE __attribute__((noinline))
+#else
+#define IR_NOINLINE
+#endif
+
+static IR_NOINLINE void *paged_tlb_fill(IrInterp *in, const GuestWindow *w, uint64_t addr, unsigned size,
+                                        unsigned need) {
+    uintptr_t host = 0;
+    const uintptr_t *table = (need & GUEST_WINDOW_PAGE_WRITE) ? w->store : w->load;
+    uint64_t mask = (UINT64_C(1) << w->shift) - 1;
     if (addr < w->size) {
-        uintptr_t slot = table[chunk];
-        if (slot && (addr & mask) <= mask + 1 - size) return (void *)(slot + (uintptr_t)(addr & mask));
+        uintptr_t slot = table[addr >> w->shift];
+        if (slot && (addr & mask) <= mask + 1 - size) host = slot + (uintptr_t)(addr & mask);
     }
-    return (void *)guest_window_paged_access(w, addr, size, need);
+    if (!host) host = guest_window_paged_access(w, addr, size, need);
+    if (host && (addr & 0xfffu) <= 4096u - size) {
+        IrInterpTlb *t = &in->tlb[(addr >> 12) & (IR_INTERP_TLB - 1)];
+        uint64_t page = (addr & ~UINT64_C(0xfff)) | 1u;
+        uintptr_t delta = host - (uintptr_t)addr;
+        t->rtag = page;
+        t->rdelta = delta;
+        if (need & GUEST_WINDOW_PAGE_WRITE) {
+            t->wtag = page;
+            t->wdelta = delta;
+        } else if (t->wtag == page) {
+            t->wdelta = delta;
+        }
+    }
+    return (void *)host;
+}
+
+// A paged window's host address: checks the interpreter's 256-entry 4 KiB page TLB first, else
+// fills it from the chunk table or guest_window_paged_access (arch/window.h), else NULL.
+static inline void *paged_direct(IrInterp *in, const GuestWindow *w, uint64_t addr, unsigned size, int write) {
+    if ((addr & 0xfffu) <= 4096u - size) {
+        const IrInterpTlb *t = &in->tlb[(addr >> 12) & (IR_INTERP_TLB - 1)];
+        uint64_t page = (addr & ~UINT64_C(0xfff)) | 1u;
+        if (write) {
+            if (t->wtag == page) return (void *)((uintptr_t)addr + t->wdelta);
+        } else {
+            if (t->rtag == page) return (void *)((uintptr_t)addr + t->rdelta);
+        }
+    }
+    return paged_tlb_fill(in, w, addr, size,
+                          write ? (GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE) : GUEST_WINDOW_PAGE_READ);
 }
 
 // The direct path's host address of `size` bytes at `addr`, for a read (or, `write`, a write too),
 // or NULL.
-static void *direct(const IrMemory *mem, uint64_t addr, unsigned size, int write) {
-    if (mem->paged)
-        return write ? paged_direct(mem->paged, mem->paged->store, addr, size,
-                                    GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE)
-                     : paged_direct(mem->paged, mem->paged->load, addr, size, GUEST_WINDOW_PAGE_READ);
+static void *direct(IrInterp *in, const IrMemory *mem, uint64_t addr, unsigned size, int write) {
+    if (mem->paged) return paged_direct(in, mem->paged, addr, size, write);
     if (addr < mem->limit && mem->limit - addr >= size) return (void *)(uintptr_t)(addr + mem->delta);
     return NULL;
 }
 
-static int mem_read(const IrMemory *mem, uint64_t addr, unsigned char *out, unsigned size) {
-    void *p = direct(mem, addr, size, 0);
+static int mem_read(IrInterp *in, const IrMemory *mem, uint64_t addr, unsigned char *out, unsigned size) {
+    void *p = direct(in, mem, addr, size, 0);
     if (p) {
         memcpy(out, p, size);
         return 0;
@@ -46,10 +81,10 @@ static int mem_read(const IrMemory *mem, uint64_t addr, unsigned char *out, unsi
     return mem->read ? mem->read(mem->ctx, addr, out, size) : IR_FAULT_MAPERR;
 }
 
-static int mem_write(const IrMemory *mem, uint64_t addr, const unsigned char *in, unsigned size) {
-    unsigned char *p = direct(mem, addr, size, 1);
+static int mem_write(IrInterp *in, const IrMemory *mem, uint64_t addr, const unsigned char *in_bytes, unsigned size) {
+    unsigned char *p = direct(in, mem, addr, size, 1);
     if (p && mem->paged) { // the window's pages allow all of it
-        memcpy(p, in, size);
+        memcpy(p, in_bytes, size);
         return 0;
     }
     if (p) {
@@ -61,14 +96,14 @@ static int mem_write(const IrMemory *mem, uint64_t addr, const unsigned char *in
         if (first < size) {
             volatile unsigned char *probe = p;
             *probe = *probe;
-            memcpy(p + first, in + first, size - first);
-            memcpy(p, in, first);
+            memcpy(p + first, in_bytes + first, size - first);
+            memcpy(p, in_bytes, first);
         } else {
-            memcpy(p, in, size);
+            memcpy(p, in_bytes, size);
         }
         return 0;
     }
-    return mem->write ? mem->write(mem->ctx, addr, in, size) : IR_FAULT_MAPERR;
+    return mem->write ? mem->write(mem->ctx, addr, in_bytes, size) : IR_FAULT_MAPERR;
 }
 
 // An atomic read-modify-write at p, naturally aligned for `size`: the old value, or 0 with *done
@@ -133,7 +168,7 @@ static uint64_t rmw(IrRmw op, IrType ty, uint64_t old, uint64_t v) {
 
 typedef struct IrInterpInsn {
     uintptr_t h;         // the handler: a label's address (IR_THREADED), else its number
-    uint32_t d, a, b, c;
+    uint16_t d, a, b, c;
     uint64_t imm;
 } IrInterpInsn;
 
@@ -153,7 +188,11 @@ typedef struct IrInterpInsn {
 #define IR_HANDLERS(X)                                                                             \
     X(GENERIC) X(JUMP) X(BRANCH) X(TERM) X(EXIT_IF) X(CONST) X(MOV) X(SELECT) X(PARITY8) X(UMULH)  \
     X(SMULH) X(AND) X(ANDI) X(OR) X(ORI) X(XOR) X(XORI) X(ANDN) X(GET128) X(PUT128) X(LOAD128)      \
-    X(STORE128) IR_TYPED(X, GET) IR_TYPED(X, PUT) IR_TYPED(X, PUTI) IR_TYPED(X, LOAD)               \
+    X(STORE128) X(FADD64) X(FSUB64) X(FMUL64) X(FDIV64) X(FEQ64) X(FLT64) X(FLE64)                 \
+    X(ST_MOV64) X(ST_ADDI64) X(GET_ADDI64) X(LOAD64_ST) X(LOAD64_PUT) X(LOAD64_ST_PUT)             \
+    X(STORE64_STVAL) X(BR_EQI64) X(BR_NEI64) X(BR_EQ64) X(BR_NE64) X(BR_LTU64) X(BR_LTS64)         \
+    X(EXIT_EQI64) X(EXIT_NEI64)                                                                    \
+    IR_TYPED(X, GET) IR_TYPED(X, PUT) IR_TYPED(X, PUTI) IR_TYPED(X, LOAD)                          \
     IR_TYPED(X, STORE) IR_TYPED(X, ADD) IR_TYPED(X, ADDI) IR_TYPED(X, SUB) IR_TYPED(X, SUBI)        \
     IR_TYPED(X, MUL) IR_TYPED(X, MULI) IR_TYPED(X, SHL) IR_TYPED(X, SHLI) IR_TYPED(X, SHR)          \
     IR_TYPED(X, SHRI) IR_TYPED(X, SAR) IR_TYPED(X, SARI) IR_TYPED(X, ROL) IR_TYPED(X, ROLI)         \
@@ -309,6 +348,7 @@ static void leave_fault(const IrInterpCode *code, uint64_t *r, unsigned char *st
                         uint64_t addr, IrExit *exit) {
     const IrBlock *b = code->block;
     const IrOp *op = &b->ops[k];
+    memset(exit, 0, sizeof *exit);
     exit->kind = IR_EXIT_FAULT;
     exit->fault = (uint8_t)fault;
     exit->write = (uint8_t)write;
@@ -323,6 +363,7 @@ static void leave_fault(const IrInterpCode *code, uint64_t *r, unsigned char *st
 static void leave_exit_if(const IrInterpCode *code, uint64_t *r, unsigned char *st, uint32_t k, IrExit *exit) {
     const IrBlock *b = code->block;
     const IrOp *op = &b->ops[k];
+    memset(exit, 0, sizeof *exit);
     if (op->aux == IR_TRAP_NONE) {
         exit->kind = IR_EXIT_JUMP;
         exit->pc = op->imm;
@@ -340,6 +381,7 @@ static void leave_exit_if(const IrInterpCode *code, uint64_t *r, unsigned char *
 static void leave_term(const IrInterpCode *code, const uint64_t *r, unsigned char *st, IrExit *exit) {
     const IrBlock *b = code->block;
     const IrTerm *t = &b->term;
+    memset(exit, 0, sizeof *exit);
     exit->insn = t->insn;
     switch ((IrTermKind)t->kind) {
     case IR_TERM_BRANCH:
@@ -363,6 +405,7 @@ static void leave_term(const IrInterpCode *code, const uint64_t *r, unsigned cha
         break;
     default: // IR_TERM_JUMP (ir_check refuses a block without a terminator)
         exit->kind = IR_EXIT_JUMP;
+        exit->hint = t->hint;
         exit->pc = t->pc;
         break;
     }
@@ -416,11 +459,11 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
             if (!fault) {
                 if (sty == IR_V128) ir_v128_bytes(vb, buf);
                 else ir_store_le(buf, vb.lo, size);
-                fault = mem_write(mem, a, buf, size);
+                fault = mem_write(in, mem, a, buf, size);
             }
             if (!fault) return 0;
         } else {
-            void *p = op->op != IR_LOAD && !fault ? direct(mem, a, size, 1) : NULL;
+            void *p = op->op != IR_LOAD && !fault ? direct(in, mem, a, size, 1) : NULL;
             if (p) {
                 int done;
                 uint64_t old = op->op == IR_CMPXCHG ? atomic_rmw(p, size, IR_CMPXCHG, IR_RMW_XCHG, vc.lo, vb.lo, &done)
@@ -430,7 +473,7 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
                     return 0;
                 }
             }
-            if (!fault) fault = mem_read(mem, a, buf, size), write = 0;
+            if (!fault) fault = mem_read(in, mem, a, buf, size), write = 0;
             if (!fault && op->op == IR_LOAD) {
                 set_value(code, r, k, mty == IR_V128 ? ir_v128_from(buf) : to_v128(mty, ir_load_le(buf, size)));
                 return 0;
@@ -440,7 +483,7 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
                 uint64_t next = op->op == IR_CMPXCHG ? (old == vb.lo ? vc.lo : old) : rmw((IrRmw)op->imm, mty, old, vb.lo);
                 ir_store_le(buf, next, size);
                 write = 1;
-                fault = mem_write(mem, a, buf, size);
+                fault = mem_write(in, mem, a, buf, size);
                 if (!fault) {
                     set_value(code, r, k, to_v128(mty, old));
                     return 0;
@@ -456,7 +499,7 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
         int write = op->op == IR_STORE_STATE, fault;
         if (write && op->b != IR_NONE && !vb.lo) return 0;
         in->at = k;
-        fault = write ? mem_write(mem, va.lo, at, size) : mem_read(mem, va.lo, at, size);
+        fault = write ? mem_write(in, mem, va.lo, at, size) : mem_read(in, mem, va.lo, at, size);
         if (!fault) return 0;
         leave_fault(code, r, st, k, fault, write, va.lo, exit);
         return 1;
@@ -468,8 +511,8 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
 // ---- Running ------------------------------------------------------------------------------------
 
 // Runs `code`; with `labels`, only says where the handlers are (IR_THREADED).
-static int run(IrInterp *in, const IrInterpCode *code, unsigned char *st, const IrMemory *mem, IrExit *exit,
-               const void *const **labels) {
+static IR_NOINLINE int run(IrInterp *in, const IrInterpCode *code, unsigned char *st, const IrMemory *mem,
+                           IrExit *exit, const void *const **labels) {
 #if IR_THREADED
 #define IR_HANDLER_LABEL(name) &&h_##name,
     static const void *const table[H_COUNT] = {IR_HANDLERS(IR_HANDLER_LABEL)};
@@ -479,22 +522,21 @@ static int run(IrInterp *in, const IrInterpCode *code, unsigned char *st, const 
         return 0;
     }
 #define DISPATCH() goto *(const void *)ip->h
-#else
-    (void)labels;
-#define IR_HANDLER_CASE(name) case H_##name: goto h_##name;
-#define DISPATCH()                                                                                 \
-    do {                                                                                           \
-        switch (ip->h) {                                                                           \
-            IR_HANDLERS(IR_HANDLER_CASE)                                                           \
-        default: goto h_GENERIC;                                                                   \
-        }                                                                                          \
-    } while (0)
-#endif
 #define NEXT()                                                                                     \
     do {                                                                                           \
         ++ip;                                                                                      \
         DISPATCH();                                                                                \
     } while (0)
+#else
+    (void)labels;
+#define IR_HANDLER_CASE(name) case H_##name: goto h_##name;
+#define DISPATCH() goto dispatch
+#define NEXT()                                                                                     \
+    do {                                                                                           \
+        ++ip;                                                                                      \
+        goto dispatch;                                                                             \
+    } while (0)
+#endif
 #define D r[ip->d]
 #define A r[ip->a]
 #define B r[ip->b]
@@ -506,23 +548,29 @@ static int run(IrInterp *in, const IrInterpCode *code, unsigned char *st, const 
     uint64_t addr = 0;
     void *host;
     in->running = code;
+#if !IR_THREADED
+dispatch:
+    switch (ip->h) {
+        IR_HANDLERS(IR_HANDLER_CASE)
+    default: goto h_GENERIC;
+    }
+#else
     DISPATCH();
+#endif
 
 h_GENERIC:
     if (generic(in, code, (uint32_t)ip->imm, st, mem, exit, 0, 0)) return 0;
     NEXT();
 h_JUMP:
-    exit->kind = IR_EXIT_JUMP;
-    exit->insn = ip->a;
-    exit->pc = ip->imm;
+    *exit = (IrExit){.kind = IR_EXIT_JUMP, .hint = (uint8_t)ip->b, .insn = ip->a, .pc = ip->imm};
     set_pc(code->block, st, ip->imm);
     return 0;
-h_BRANCH:
-    exit->kind = IR_EXIT_JUMP;
-    exit->insn = code->block->term.insn;
-    exit->pc = A ? code->block->term.pc : code->block->term.pc_false;
-    set_pc(code->block, st, exit->pc);
+h_BRANCH: {
+    uint64_t npc = A ? code->block->term.pc : code->block->term.pc_false;
+    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
+    set_pc(code->block, st, npc);
     return 0;
+}
 h_TERM:
     leave_term(code, r, st, exit);
     return 0;
@@ -572,6 +620,94 @@ h_XORI:
 h_ANDN:
     D = ~A & B;
     NEXT();
+h_FADD64:
+    D = ir_f64_bits(ir_f64_of(A) + ir_f64_of(B));
+    NEXT();
+h_FSUB64:
+    D = ir_f64_bits(ir_f64_of(A) - ir_f64_of(B));
+    NEXT();
+h_FMUL64:
+    D = ir_f64_bits(ir_f64_of(A) * ir_f64_of(B));
+    NEXT();
+h_FDIV64:
+    D = ir_f64_bits(ir_f64_of(A) / ir_f64_of(B));
+    NEXT();
+h_FEQ64:
+    D = ir_f64_of(A) == ir_f64_of(B);
+    NEXT();
+h_FLT64:
+    D = ir_f64_of(A) < ir_f64_of(B);
+    NEXT();
+h_FLE64:
+    D = ir_f64_of(A) <= ir_f64_of(B);
+    NEXT();
+h_ST_MOV64: {
+    uint64_t x;
+    memcpy(&x, st + ip->a, 8);
+    memcpy(st + ip->b, &x, 8);
+    NEXT();
+}
+h_ST_ADDI64: {
+    uint64_t x;
+    memcpy(&x, st + ip->a, 8);
+    x += ip->imm;
+    memcpy(st + ip->b, &x, 8);
+    NEXT();
+}
+h_GET_ADDI64: {
+    uint64_t x;
+    memcpy(&x, st + ip->a, 8);
+    D = x + ip->imm;
+    NEXT();
+}
+h_BR_EQI64: {
+    uint64_t npc = (A == ip->imm) ? code->block->term.pc : code->block->term.pc_false;
+    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
+    set_pc(code->block, st, npc);
+    return 0;
+}
+h_BR_NEI64: {
+    uint64_t npc = (A != ip->imm) ? code->block->term.pc : code->block->term.pc_false;
+    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
+    set_pc(code->block, st, npc);
+    return 0;
+}
+h_BR_EQ64: {
+    uint64_t npc = (A == B) ? code->block->term.pc : code->block->term.pc_false;
+    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
+    set_pc(code->block, st, npc);
+    return 0;
+}
+h_BR_NE64: {
+    uint64_t npc = (A != B) ? code->block->term.pc : code->block->term.pc_false;
+    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
+    set_pc(code->block, st, npc);
+    return 0;
+}
+h_BR_LTU64: {
+    uint64_t npc = (A < B) ? code->block->term.pc : code->block->term.pc_false;
+    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
+    set_pc(code->block, st, npc);
+    return 0;
+}
+h_BR_LTS64: {
+    uint64_t npc = ((int64_t)A < (int64_t)B) ? code->block->term.pc : code->block->term.pc_false;
+    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
+    set_pc(code->block, st, npc);
+    return 0;
+}
+h_EXIT_EQI64:
+    if (A == ip->imm) {
+        leave_exit_if(code, r, st, ip->c, exit);
+        return 0;
+    }
+    NEXT();
+h_EXIT_NEI64:
+    if (A != ip->imm) {
+        leave_exit_if(code, r, st, ip->c, exit);
+        return 0;
+    }
+    NEXT();
 // GET and PUT: b is the offset in the state; PUTI puts imm.
 h_GET128:
     memcpy(&D, st + ip->b, 16);
@@ -605,16 +741,16 @@ h_PUT128:
 // a linear window stays within one page; anything else runs as the IR has it (`slow`), at that address.
 #define IR_DIRECT(bytes) (addr < limit && limit - addr >= (bytes))
 #define IR_LOAD_AT(bytes)                                                                          \
-    (paged ? paged_direct(paged, paged->load, addr, (bytes), GUEST_WINDOW_PAGE_READ)                \
+    (paged ? paged_direct(in, paged, addr, (bytes), 0)                                             \
            : IR_DIRECT(bytes) ? (void *)(uintptr_t)(addr + delta) : NULL)
 #define IR_STORE_AT(bytes)                                                                         \
-    (paged ? paged_direct(paged, paged->store, addr, (bytes), GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE) \
+    (paged ? paged_direct(in, paged, addr, (bytes), 1)                                             \
            : IR_DIRECT(bytes) && (addr & 4095) <= 4096 - (bytes) ? (void *)(uintptr_t)(addr + delta) : NULL)
 #define IR_MEMORY_HANDLERS(bits)                                                                   \
     h_LOAD##bits : addr = A + ip->imm;                                                             \
     if ((host = IR_LOAD_AT(bits / 8))) {                                                           \
         uint##bits##_t x;                                                                          \
-        in->at = ip->c;                                                                            \
+        if (!paged) in->at = ip->c;                                                                \
         memcpy(&x, host, sizeof x);                                                                \
         D = x;                                                                                     \
         NEXT();                                                                                    \
@@ -623,7 +759,7 @@ h_PUT128:
     h_STORE##bits : addr = A + ip->imm;                                                            \
     if ((host = IR_STORE_AT(bits / 8))) {                                                          \
         uint##bits##_t x = (uint##bits##_t)B;                                                      \
-        in->at = ip->c;                                                                            \
+        if (!paged) in->at = ip->c;                                                                \
         memcpy(host, &x, sizeof x);                                                                \
         NEXT();                                                                                    \
     }                                                                                              \
@@ -635,7 +771,7 @@ h_PUT128:
 h_LOAD128:
     addr = A + ip->imm;
     if (!(addr & ip->b) && (host = IR_LOAD_AT(16))) {
-        in->at = ip->c;
+        if (!paged) in->at = ip->c;
         memcpy(&D, host, 16);
         NEXT();
     }
@@ -643,10 +779,61 @@ h_LOAD128:
 h_STORE128:
     addr = A + ip->imm;
     if (!(addr & ip->d) && (host = IR_STORE_AT(16))) {
-        in->at = ip->c;
+        if (!paged) in->at = ip->c;
         memcpy(host, &B, 16);
         NEXT();
     }
+    goto slow;
+h_LOAD64_ST: {
+    uint64_t base;
+    memcpy(&base, st + ip->a, 8);
+    addr = base + ip->imm;
+    if ((host = IR_LOAD_AT(8))) {
+        uint64_t x;
+        if (!paged) in->at = ip->c;
+        memcpy(&x, host, 8);
+        D = x;
+        NEXT();
+    }
+    goto slow;
+}
+h_LOAD64_PUT:
+    addr = A + ip->imm;
+    if ((host = IR_LOAD_AT(8))) {
+        uint64_t x;
+        if (!paged) in->at = ip->c;
+        memcpy(&x, host, 8);
+        memcpy(st + ip->d, &x, 8);
+        NEXT();
+    }
+    if (generic(in, code, ip->c, st, mem, exit, addr, 1)) return 0;
+    memcpy(st + ip->d, &r[code->slot[ip->c]], 8);
+    NEXT();
+h_LOAD64_ST_PUT: {
+    uint64_t base;
+    memcpy(&base, st + ip->a, 8);
+    addr = base + ip->imm;
+    if ((host = IR_LOAD_AT(8))) {
+        uint64_t x;
+        if (!paged) in->at = ip->c;
+        memcpy(&x, host, 8);
+        memcpy(st + ip->d, &x, 8);
+        NEXT();
+    }
+    if (generic(in, code, ip->c, st, mem, exit, addr, 1)) return 0;
+    memcpy(st + ip->d, &r[code->slot[ip->c]], 8);
+    NEXT();
+}
+h_STORE64_STVAL:
+    addr = A + ip->imm;
+    if ((host = IR_STORE_AT(8))) {
+        uint64_t x;
+        memcpy(&x, st + ip->b, 8);
+        if (!paged) in->at = ip->c;
+        memcpy(host, &x, 8);
+        NEXT();
+    }
+    memcpy(&r[code->slot[code->block->ops[ip->c].b]], st + ip->b, 8);
     goto slow;
 slow:
     if (generic(in, code, ip->c, st, mem, exit, addr, 1)) return 0;
@@ -763,7 +950,9 @@ static unsigned form(const IrInterpCode *code, uint32_t i, IrInterpInsn *out, Ir
     int t = ir_type_index(ty), st = ir_type_index(sty);
     *base = IR_NONE;
     *out = (IrInterpInsn){.h = H_GENERIC, .imm = i};
-    uint32_t d = ty != IR_VOID ? slot[i] : 0, a = op->a != IR_NONE ? slot[op->a] : 0, bs = op->b != IR_NONE ? slot[op->b] : 0;
+    if (code->nslots > 65535 || b->nops > 65535 || (b->guest && b->guest->state_size > 65535)) return 0;
+    uint16_t d = ty != IR_VOID ? (uint16_t)slot[i] : 0, a = op->a != IR_NONE ? (uint16_t)slot[op->a] : 0,
+             bs = op->b != IR_NONE ? (uint16_t)slot[op->b] : 0;
     // A binary operation of an integer type: H_<name><bits>, or with a constant b H_<name>I<bits>.
 #define IR_BINARY(name, index)                                                                     \
     do {                                                                                           \
@@ -844,7 +1033,28 @@ static unsigned form(const IrInterpCode *code, uint32_t i, IrInterpInsn *out, Ir
     case IR_PARITY8: *out = (IrInterpInsn){.h = H_PARITY8, .d = d, .a = a}; return 0;
     case IR_UMULH: *out = (IrInterpInsn){.h = H_UMULH, .d = d, .a = a, .b = bs}; return 0;
     case IR_SMULH: *out = (IrInterpInsn){.h = H_SMULH, .d = d, .a = a, .b = bs}; return 0;
-    case IR_EXIT_IF: *out = (IrInterpInsn){.h = H_EXIT_IF, .a = a, .c = i}; return 0;
+    case IR_FADD:
+        if (ty == IR_I64) *out = (IrInterpInsn){.h = H_FADD64, .d = d, .a = a, .b = bs};
+        return 0;
+    case IR_FSUB:
+        if (ty == IR_I64) *out = (IrInterpInsn){.h = H_FSUB64, .d = d, .a = a, .b = bs};
+        return 0;
+    case IR_FMUL:
+        if (ty == IR_I64) *out = (IrInterpInsn){.h = H_FMUL64, .d = d, .a = a, .b = bs};
+        return 0;
+    case IR_FDIV:
+        if (ty == IR_I64) *out = (IrInterpInsn){.h = H_FDIV64, .d = d, .a = a, .b = bs};
+        return 0;
+    case IR_FEQ:
+        if (sty == IR_I64) *out = (IrInterpInsn){.h = H_FEQ64, .d = d, .a = a, .b = bs};
+        return 0;
+    case IR_FLT:
+        if (sty == IR_I64) *out = (IrInterpInsn){.h = H_FLT64, .d = d, .a = a, .b = bs};
+        return 0;
+    case IR_FLE:
+        if (sty == IR_I64) *out = (IrInterpInsn){.h = H_FLE64, .d = d, .a = a, .b = bs};
+        return 0;
+    case IR_EXIT_IF: *out = (IrInterpInsn){.h = H_EXIT_IF, .a = a, .c = (uint16_t)i}; return 0;
     case IR_LOAD: case IR_STORE: {
         IrType mty = op->op == IR_LOAD ? ty : sty;
         unsigned bytes = ir_type_bytes(mty);
@@ -936,21 +1146,82 @@ int ir_interp_prepare(IrInterpCode *code, const IrBlock *b) {
 #else
 #define IR_HANDLER(h) ((uintptr_t)(h))
 #endif
+    uint8_t *single = calloc(emitted + 1, 1);
+    if (!single) {
+        free(uses);
+        return -1;
+    }
     IrInterpInsn *out = code->insns;
     for (uint32_t i = 0; i < n; ++i) {
         const IrOp *op = &b->ops[i];
         if (!uses[i] || (op->flags & IR_OP_COLD)) continue;
         IrValue base;
         form(code, i, out, &base);
-        out->h = IR_HANDLER(out->h);
+        single[out - code->insns] = uses[i] == 1;
         ++out;
     }
     free(uses);
-    if (t->kind == IR_TERM_JUMP) *out = (IrInterpInsn){.h = IR_HANDLER(H_JUMP), .a = t->insn, .imm = t->pc};
-    else if (t->kind == IR_TERM_BRANCH) *out = (IrInterpInsn){.h = IR_HANDLER(H_BRANCH), .a = code->slot[t->cond]};
-    else *out = (IrInterpInsn){.h = IR_HANDLER(H_TERM)};
+    if (t->kind == IR_TERM_JUMP && t->insn <= 65535)
+        *out = (IrInterpInsn){.h = H_JUMP, .a = (uint16_t)t->insn, .b = t->hint, .imm = t->pc};
+    else if (t->kind == IR_TERM_BRANCH && code->slot[t->cond] <= 65535)
+        *out = (IrInterpInsn){.h = H_BRANCH, .a = (uint16_t)code->slot[t->cond]};
+    else
+        *out = (IrInterpInsn){.h = H_TERM};
+    uint32_t raw_n = (uint32_t)(out - code->insns) + 1;
+    // Peephole fusion of adjacent single-use instructions into super-instructions.
+    uint32_t w = 0;
+    for (uint32_t r = 0; r < raw_n; ++r) {
+        IrInterpInsn cur = code->insns[r];
+        if (r + 1 < raw_n && single[r]) {
+            const IrInterpInsn *nx = &code->insns[r + 1];
+            if (cur.h == H_GET64 && nx->h == H_PUT64 && nx->a == cur.d) {
+                cur = (IrInterpInsn){.h = H_ST_MOV64, .a = cur.b, .b = nx->b};
+                ++r;
+            } else if (cur.h == H_GET64 && nx->h == H_ADDI64 && nx->a == cur.d) {
+                if (r + 2 < raw_n && single[r + 1] && code->insns[r + 2].h == H_PUT64 &&
+                    code->insns[r + 2].a == nx->d) {
+                    cur = (IrInterpInsn){.h = H_ST_ADDI64, .a = cur.b, .b = code->insns[r + 2].b, .imm = nx->imm};
+                    r += 2;
+                } else {
+                    cur = (IrInterpInsn){.h = H_GET_ADDI64, .d = nx->d, .a = cur.b, .imm = nx->imm};
+                    ++r;
+                }
+            } else if (cur.h == H_GET64 && nx->h == H_LOAD64 && nx->a == cur.d) {
+                if (r + 2 < raw_n && single[r + 1] && code->insns[r + 2].h == H_PUT64 &&
+                    code->insns[r + 2].a == nx->d) {
+                    cur = (IrInterpInsn){.h = H_LOAD64_ST_PUT, .d = code->insns[r + 2].b, .a = cur.b, .c = nx->c,
+                                         .imm = nx->imm};
+                    r += 2;
+                } else {
+                    cur = (IrInterpInsn){.h = H_LOAD64_ST, .d = nx->d, .a = cur.b, .c = nx->c, .imm = nx->imm};
+                    ++r;
+                }
+            } else if (cur.h == H_LOAD64 && nx->h == H_PUT64 && nx->a == cur.d) {
+                cur = (IrInterpInsn){.h = H_LOAD64_PUT, .d = nx->b, .a = cur.a, .c = cur.c, .imm = cur.imm};
+                ++r;
+            } else if (cur.h == H_GET64 && nx->h == H_STORE64 && nx->b == cur.d && nx->a != cur.d) {
+                cur = (IrInterpInsn){.h = H_STORE64_STVAL, .a = nx->a, .b = cur.b, .c = nx->c, .imm = nx->imm};
+                ++r;
+            } else if (nx->h == H_BRANCH && nx->a == cur.d) {
+                if (cur.h == H_EQI64) cur = (IrInterpInsn){.h = H_BR_EQI64, .a = cur.a, .imm = cur.imm}, ++r;
+                else if (cur.h == H_NEI64) cur = (IrInterpInsn){.h = H_BR_NEI64, .a = cur.a, .imm = cur.imm}, ++r;
+                else if (cur.h == H_EQ64) cur = (IrInterpInsn){.h = H_BR_EQ64, .a = cur.a, .b = cur.b}, ++r;
+                else if (cur.h == H_NE64) cur = (IrInterpInsn){.h = H_BR_NE64, .a = cur.a, .b = cur.b}, ++r;
+                else if (cur.h == H_LTU64) cur = (IrInterpInsn){.h = H_BR_LTU64, .a = cur.a, .b = cur.b}, ++r;
+                else if (cur.h == H_LTS64) cur = (IrInterpInsn){.h = H_BR_LTS64, .a = cur.a, .b = cur.b}, ++r;
+            } else if (nx->h == H_EXIT_IF && nx->a == cur.d) {
+                if (cur.h == H_EQI64)
+                    cur = (IrInterpInsn){.h = H_EXIT_EQI64, .a = cur.a, .c = nx->c, .imm = cur.imm}, ++r;
+                else if (cur.h == H_NEI64)
+                    cur = (IrInterpInsn){.h = H_EXIT_NEI64, .a = cur.a, .c = nx->c, .imm = cur.imm}, ++r;
+            }
+        }
+        cur.h = IR_HANDLER(cur.h);
+        code->insns[w++] = cur;
+    }
+    free(single);
 #undef IR_HANDLER
-    code->ninsns = (uint32_t)(out - code->insns) + 1;
+    code->ninsns = w;
     return 0;
 }
 
@@ -976,11 +1247,33 @@ void ir_interp_code_destroy(IrInterpCode *code) {
     memset(code, 0, sizeof *code);
 }
 
+int ir_interp_exec_chain(IrInterp *in, const IrInterpCode *code, void *state, const IrMemory *mem, IrExit *exit,
+                         int fuel, int *ran) {
+    if (mem->paged != in->tlb_window) {
+        memset(in->tlb, 0, sizeof in->tlb);
+        in->tlb_window = mem->paged;
+    }
+    if (fuel < 1) fuel = 1;
+    int executed = 0;
+    for (;;) {
+        if (code->nslots > in->capacity && grow((void **)&in->values, &in->capacity, code->nslots, sizeof *in->values)) {
+            if (ran) *ran = executed;
+            return -1;
+        }
+        run(in, code, state, mem, exit, NULL);
+        ++executed;
+        if (executed >= fuel || exit->kind != IR_EXIT_JUMP || code->block->term.no_chain) break;
+        uint64_t npc = exit->pc;
+        const IrInterpLink *lk = &in->links[(npc ^ (npc >> 12)) & (IR_INTERP_LINKS - 1)];
+        if (!lk->code || !lk->code->block || lk->pc != npc || lk->code->block->pc != npc) break;
+        code = lk->code;
+    }
+    if (ran) *ran = executed;
+    return 0;
+}
+
 int ir_interp_exec(IrInterp *in, const IrInterpCode *code, void *state, const IrMemory *mem, IrExit *exit) {
-    if (code->nslots > in->capacity && grow((void **)&in->values, &in->capacity, code->nslots, sizeof *in->values))
-        return -1;
-    memset(exit, 0, sizeof *exit);
-    return run(in, code, state, mem, exit, NULL);
+    return ir_interp_exec_chain(in, code, state, mem, exit, 1, NULL);
 }
 
 int ir_interp_run(IrInterp *in, const IrBlock *b, void *state, const IrMemory *mem, IrExit *exit) {

@@ -113,7 +113,7 @@ int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, co
                 .host_file = (int64_t)(uintptr_t)&backing,
                 .contents = object->bytes,
                 .length = object->capacity,
-                .lasting = 0,
+                .lasting = 1,
             };
             return mm_map(view, at, &source);
         }
@@ -151,6 +151,34 @@ void nommu_file_drop(int64_t handle) {
     free(backing);
 }
 
+static int backing_view(const NommuBacking *backing, const unsigned char **bytes, uint64_t *total, int *lasting) {
+    if (!backing) return 0;
+    if (backing->kind == NOMMU_BACKING_LASTING) {
+        *bytes = backing->bytes;
+        *total = backing->length;
+        *lasting = 1;
+        return 1;
+    }
+    if (backing->kind == NOMMU_BACKING_OBJECT && backing->object) {
+        *bytes = backing->object->bytes;
+        *total = backing->object->capacity;
+        *lasting = 1;
+        return 1;
+    }
+    return 0;
+}
+
+int nommu_file_source(int64_t handle, MmSource *out) {
+    if (handle <= 0) return -LINUX_ENODEV;
+    const NommuBacking *backing = (const NommuBacking *)(uintptr_t)handle;
+    const unsigned char *bytes = NULL;
+    uint64_t total = 0;
+    int lasting = 0;
+    if (!backing_view(backing, &bytes, &total, &lasting) || !bytes) return -LINUX_ENODEV;
+    *out = (MmSource){.host_file = handle, .contents = bytes, .length = total, .lasting = lasting};
+    return 0;
+}
+
 int nommu_file_unwritten(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
     (void)space, (void)start;
     memset(map, 0, (size_t)(size / space->memory->page_size));
@@ -166,21 +194,11 @@ int nommu_advise_discard(const MmSpace *view, uint64_t start, uint64_t size, uns
     const GuestRegion *region = &view->memory->regions[index];
     if (!region->file || region->file->drop != nommu_file_drop) return 0;
     const NommuBacking *backing = (const NommuBacking *)(uintptr_t)region->file->handle;
-    if (!backing) return 0;
-    uint64_t file_offset = region->file_offset + (start - region->start.value);
     const unsigned char *bytes = NULL;
     uint64_t total = 0;
     int lasting = 0;
-    if (backing->kind == NOMMU_BACKING_LASTING) {
-        bytes = backing->bytes;
-        total = backing->length;
-        lasting = 1;
-    } else if (backing->kind == NOMMU_BACKING_OBJECT && backing->object) {
-        bytes = backing->object->bytes;
-        total = backing->object->capacity;
-        lasting = 0;
-    }
-    if (bytes && file_offset < total) {
+    if (backing_view(backing, &bytes, &total, &lasting) && bytes && region->file_offset + (start - region->start.value) < total) {
+        uint64_t file_offset = region->file_offset + (start - region->start.value);
         uint64_t length = total - file_offset < size ? total - file_offset : size;
         return fill_fn(view, start, length, bytes + file_offset, lasting);
     }

@@ -85,6 +85,9 @@ enum {
     SNAPSHOT_LAZY_TOC = 26,
     // Contiguous cold-tier page sections skipped in O(1) during --lazy restore when SNAPSHOT_LAZY_TOC is present.
     SNAPSHOT_COLD_BLOB = 27,
+    // Generic virtual device state section (core/snapshot/device.h): device_type, instance_name,
+    // format_version, flags (REQUIRED/OPTIONAL), and device-owned TLV stream.
+    SNAPSHOT_DEVICE = 28,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
@@ -226,7 +229,7 @@ typedef struct KernelSnapshotSessionRestoreOps {
     int (*finish_member)(void *host, unsigned index, uint32_t pid, int is_leader,
                          struct KernelSnapshotRestore *restore, char *err_msg, size_t err_cap);
     // Optional: called once after all members restored, before shared_objects & tmpfs staging drop.
-    void (*after_all)(void *host, struct KernelSnapshotObject **shared_objects);
+    int (*after_all)(void *host, struct KernelSnapshotObject **shared_objects, char *err_msg, size_t err_cap);
     // Optional: custom cross-process description sharing (multi-host-process hosts).
     // When NULL, core manages an in-process GuestFileDescription* sharing table automatically.
     int (*share_file)(struct KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file);
@@ -517,8 +520,9 @@ struct KernelSnapshotRestore {
     struct KernelSnapshotObject *objects;
     struct KernelSnapshotObject **shared_objects;
     void *session_share_ctx; // internal to kernel_snapshot_session_restore
-    // Optional: handles worker/subsystem sections (e.g. SNAPSHOT_WAYLAND) not in core's table.
+    // Optional: handles worker/subsystem sections (e.g. SNAPSHOT_DEVICE) not in core's table.
     int (*extra_section)(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags, SnapshotReader *in);
+    void *extra_section_ctx;
     char message[256]; // why the restore failed
 };
 

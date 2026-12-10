@@ -18,6 +18,7 @@
 #include "host_file.h"
 #include "../../abi/isa_policy.h"
 #include "core/task/program.h"
+#include "core/snapshot/device.h"
 #include "core/snapshot/snapshot.h"
 #include "core/instance/instance.h"
 
@@ -83,6 +84,9 @@ typedef struct WindowsSnapshotProcess {
     // Optional: why no snapshot can be taken now (a host process that runs other guest processes
     // beside this one, refactor/22-single-process.md, section 15), or NULL.
     const char *(*busy)(void);
+    // Optional: save/restore virtual devices (SNAPSHOT_DEVICE).
+    int (*extra_save)(void *host, SnapshotWriter *out);
+    int (*restore_devices)(const KernelSnapshotDeviceInbox *inbox, KernelSnapshotRestore *restore);
 } WindowsSnapshotProcess;
 
 // Answers the commands the launcher hands this worker from the control channel of an instance

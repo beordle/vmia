@@ -2167,6 +2167,16 @@ void darwin_guest_on_exit(int status) {
     for (KernelTask *task = root.process.tasks; task; task = task->next_task)
         __atomic_store_n(&task->exiting, 1, __ATOMIC_RELEASE);
     kernel_darwin_reset(&root.process.darwin, &darwin_guest_primitives, 0);
+    // Disarm the doorbell receiver and stop this process's signal relay before flushing the
+    // console PTY master so closing the master (kernel_pty_reap -> SIGHUP) cannot race with
+    // _exit() and kill the exiting worker.
+    kernel_wake_set_receiver(&shared_instance.wake, NULL, NULL);
+    kernel_wake_service_arm(&shared_instance.wake, 0);
+    stop_relay(&root);
+    KernelTask sync = {.process = &root.process};
+    kernel_lock_acquire(&sync, KSYS_LOCK_SIGNAL);
+    root.process.host = NULL;
+    kernel_lock_release(&sync);
     kernel_builtin_exit(&mounts.vfs);
     kernel_tmpfs_rights_exit(root.process.instance);
     posix_pty_bridge_flush();

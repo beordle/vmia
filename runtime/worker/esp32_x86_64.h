@@ -21,8 +21,16 @@ int vmia_esp32_run(const void *rootfs_pack, size_t rootfs_size, int argc, const 
 int vmia_esp32_run_console(const void *rootfs_pack, size_t rootfs_size, int argc, const char *const *argv,
                            unsigned cols, unsigned rows, VmiaEsp32InputRead input_read, void *input_ctx);
 
-// Restores a 64-bit (47-bit core layout) snapshot from an HTTP COS URL via 206 Range + ETag
+// Restores a 64-bit (47-bit core layout) snapshot from an HTTP/HTTPS COS URL via 206 Range + ETag
 // lazily on ESP32-S3 (8 MiB PSRAM) and runs it to completion.
 int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const char *snapshot_url, int lazy);
+
+// Configures automatic snapshot-and-upload (HTTP/HTTPS PUT) when guest stdout emits `trigger`.
+// Once triggered, ESP32 pauses at the next safe point, saves a compressed VMIASNAP session snapshot,
+// uploads it to `put_url`, and exits cleanly with status 0 (for bidirectional live migration).
+void vmia_esp32_set_snapshot_out(const char *put_url, const char *trigger);
+
+// Requests an immediate live snapshot & HTTP/HTTPS PUT upload at the next scheduler safe point.
+void vmia_esp32_request_snapshot(const char *put_url);
 
 #endif

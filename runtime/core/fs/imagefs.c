@@ -357,7 +357,7 @@ static int source_fill(void *instance, const char *path, uint64_t cookie, Kernel
         const char *target = NULL;
         size_t length = 0;
         char link_target[KERNEL_PATH_MAX];
-        if (is_type(child.entry.mode, MODE_LINK)) {
+        if (is_type(child.entry.mode, MODE_LINK) && fs->source.bytes) {
             Record link = record_at(fs, child.entry.index); // shorter than KERNEL_PATH_MAX (valid_record)
             int error = read_data(fs, link.offset, link_target, (size_t)link.length);
             if (error) return error;
@@ -441,6 +441,20 @@ static int source_snapshot(void *instance, KernelFsSnapshot *out) {
     return 0;
 }
 
+static int64_t source_readlink(void *instance, uint64_t cookie, char *out, size_t cap) {
+    const KernelImageFs *fs = instance;
+    Entry entry = entry_of(cookie, MODE_LINK);
+    if (entry.index >= fs->count) return -LINUX_EINVAL;
+    Record link = record_at(fs, entry.index);
+    if (!is_type(link.mode, MODE_LINK)) return -LINUX_EINVAL;
+    if (!link.length || link.length >= KERNEL_PATH_MAX) return -LINUX_EINVAL;
+    size_t len = link.length < cap ? (size_t)link.length : cap;
+    int error = len ? read_data(fs, link.offset, out, len) : 0;
+    if (error) return error;
+    if (len == link.length && memchr(out, 0, len)) return -LINUX_EINVAL;
+    return (int64_t)len;
+}
+
 static const KernelIndexSource image_source = {
     .root = source_root,
     .fill = source_fill,
@@ -448,6 +462,7 @@ static const KernelIndexSource image_source = {
     .statfs = source_statfs,
     .describe_file = source_describe_file,
     .snapshot = source_snapshot,
+    .readlink = source_readlink,
     .concurrent = 1, // it only reads the image, which never changes
 };
 
@@ -530,7 +545,8 @@ static int valid_record(const KernelImageFs *fs, Record record, uint64_t strings
     case MODE_DIRECTORY: if (record.length) return 0; break;
     case MODE_LINK:
         if (!record.length || record.length >= KERNEL_PATH_MAX) return 0;
-        if (read_data(fs, record.offset, target, (size_t)record.length) || memchr(target, 0, (size_t)record.length))
+        if (fs->source.bytes &&
+            (read_data(fs, record.offset, target, (size_t)record.length) || memchr(target, 0, (size_t)record.length)))
             return 0;
         break;
     default: return 0;

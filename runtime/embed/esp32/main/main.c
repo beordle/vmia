@@ -8,6 +8,8 @@
 #include "esp_netif_sntp.h"
 #include "esp_partition.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
+#include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
@@ -15,6 +17,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
 #include <unistd.h>
 
 static size_t esp32_uart_read(void *ctx, void *buf, size_t max_bytes) {
@@ -24,7 +27,43 @@ static size_t esp32_uart_read(void *ctx, void *buf, size_t max_bytes) {
 }
 
 #ifndef VMIA_COS_SNAPSHOT_URL
+#ifdef CONFIG_VMIA_COS_SNAPSHOT_URL
+#define VMIA_COS_SNAPSHOT_URL CONFIG_VMIA_COS_SNAPSHOT_URL
+#else
 #define VMIA_COS_SNAPSHOT_URL "http://10.0.2.2:18080/bucket/rosetta.snap"
+#endif
+#endif
+
+#ifndef VMIA_COS_SNAPSHOT_PUT_URL
+#ifdef CONFIG_VMIA_COS_SNAPSHOT_PUT_URL
+#define VMIA_COS_SNAPSHOT_PUT_URL CONFIG_VMIA_COS_SNAPSHOT_PUT_URL
+#else
+#define VMIA_COS_SNAPSHOT_PUT_URL "http://10.0.2.2:18080/bucket/esp32_out.snap"
+#endif
+#endif
+
+#ifndef VMIA_COS_SNAPSHOT_TRIGGER
+#ifdef CONFIG_VMIA_COS_SNAPSHOT_TRIGGER
+#define VMIA_COS_SNAPSHOT_TRIGGER CONFIG_VMIA_COS_SNAPSHOT_TRIGGER
+#else
+#define VMIA_COS_SNAPSHOT_TRIGGER "ESP32_MIGRATE_OUT"
+#endif
+#endif
+
+#ifndef VMIA_WIFI_SSID
+#ifdef CONFIG_VMIA_WIFI_SSID
+#define VMIA_WIFI_SSID CONFIG_VMIA_WIFI_SSID
+#else
+#define VMIA_WIFI_SSID ""
+#endif
+#endif
+
+#ifndef VMIA_WIFI_PASSWORD
+#ifdef CONFIG_VMIA_WIFI_PASSWORD
+#define VMIA_WIFI_PASSWORD CONFIG_VMIA_WIFI_PASSWORD
+#else
+#define VMIA_WIFI_PASSWORD ""
+#endif
 #endif
 
 #ifndef VMIA_SNTP_ENABLE
@@ -54,13 +93,52 @@ static void start_sntp_async(void) {
 static void on_got_ip(void *arg, esp_event_base_t base, int32_t id, void *data) {
     (void)arg; (void)base; (void)id;
     ip_event_got_ip_t *ev = data;
-    printf("[vmia-esp32] eth got IP: " IPSTR "\n", IP2STR(&ev->ip_info.ip));
+    printf("[vmia-esp32] net got IP: " IPSTR "\n", IP2STR(&ev->ip_info.ip));
     fflush(stdout);
     start_sntp_async();
     xEventGroupSetBits(net_events, NET_GOT_IP_BIT);
 }
 
-static int start_openeth(void) {
+static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
+    (void)arg; (void)base; (void)data;
+    if (id == WIFI_EVENT_STA_START || id == WIFI_EVENT_STA_DISCONNECTED) {
+        esp_wifi_connect();
+    }
+}
+
+static int start_wifi_sta(const char *ssid, const char *pass) {
+    if (!ssid || !ssid[0]) return 0;
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        if (nvs_flash_erase() != ESP_OK || nvs_flash_init() != ESP_OK) return 0;
+    } else if (ret != ESP_OK) {
+        return 0;
+    }
+    net_events = xEventGroupCreate();
+    if (esp_netif_init() != ESP_OK) return 0;
+    if (esp_event_loop_create_default() != ESP_OK) return 0;
+    if (!esp_netif_create_default_wifi_sta()) return 0;
+
+    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    if (esp_wifi_init(&init_cfg) != ESP_OK) return 0;
+    esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_got_ip, NULL);
+
+    wifi_config_t wifi_cfg = {0};
+    snprintf((char *)wifi_cfg.sta.ssid, sizeof(wifi_cfg.sta.ssid), "%s", ssid);
+    if (pass && pass[0]) snprintf((char *)wifi_cfg.sta.password, sizeof(wifi_cfg.sta.password), "%s", pass);
+    if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK) return 0;
+    if (esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg) != ESP_OK) return 0;
+    if (esp_wifi_start() != ESP_OK) return 0;
+
+    printf("[vmia-esp32] connecting Wi-Fi STA ssid=%s ...\n", ssid);
+    fflush(stdout);
+    EventBits_t bits = xEventGroupWaitBits(net_events, NET_GOT_IP_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(15000));
+    return (bits & NET_GOT_IP_BIT) != 0;
+}
+
+static int start_network(void) {
+    if (VMIA_WIFI_SSID[0] != '\0') return start_wifi_sta(VMIA_WIFI_SSID, VMIA_WIFI_PASSWORD);
 #if CONFIG_ETH_USE_OPENETH
     net_events = xEventGroupCreate();
     if (esp_netif_init() != ESP_OK) return 0;
@@ -127,9 +205,13 @@ void app_main(void) {
     printf("[vmia-esp32] rootfs mapped via Flash XIP at %p (%u KiB)\n", rootfs, (unsigned)(part->size / 1024));
     fflush(stdout);
 
-    int has_net = start_openeth();
+    int has_net = start_network();
     int64_t t0 = esp_timer_get_time();
     int status = 125;
+
+    if (has_net && VMIA_COS_SNAPSHOT_PUT_URL[0] && VMIA_COS_SNAPSHOT_TRIGGER[0]) {
+        vmia_esp32_set_snapshot_out(VMIA_COS_SNAPSHOT_PUT_URL, VMIA_COS_SNAPSHOT_TRIGGER);
+    }
 
     if (has_net) {
         printf("[vmia-esp32] trying COS lazy restore from %s\n", VMIA_COS_SNAPSHOT_URL);

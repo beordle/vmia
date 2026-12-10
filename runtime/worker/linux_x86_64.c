@@ -357,6 +357,8 @@ static struct {
     int multi;
     KernelInprocess inprocess_storage;
     KernelInprocess *inprocess; // &inprocess_storage with `multi`, else NULL
+    LinuxGui *gui;
+    KernelSnapshotDeviceInbox dev_inbox;
 } worker;
 
 static KernelProcessTable *processes(void) { return &worker.instance.processes; }
@@ -1870,6 +1872,50 @@ typedef struct {
     int same_cpu;
 } LinuxSessionSaveCtx;
 
+static int linux_extra_save_cb(void *host, SnapshotWriter *out) {
+    (void)host;
+    if (!worker.gui) return 0;
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    KernelSnapshotDevice gui_dev = linux_gui_snapshot_device(worker.gui);
+    int err = kernel_snapshot_devices_add(&devs, &gui_dev);
+    if (!err) err = kernel_snapshot_devices_save(&devs, out);
+    kernel_snapshot_devices_destroy(&devs);
+    return err;
+}
+
+static int linux_extra_section_cb(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags,
+                                  SnapshotReader *in) {
+    (void)restore;
+    (void)flags;
+    if (type != SNAPSHOT_DEVICE || !in->size) return 0;
+    return kernel_snapshot_device_inbox_push(&worker.dev_inbox, in);
+}
+
+static int linux_restore_devices(WorkerProcess *self, KernelSnapshotRestore *restore) {
+    if (!worker.dev_inbox.count) return 0;
+    if (!worker.gui && kernel_snapshot_device_inbox_has_type(&worker.dev_inbox, "display.wayland")) {
+        char why[160] = "cannot initialize headless display";
+        worker.gui = linux_gui_start("headless", &worker.instance.instance, &self->kernel_files,
+                                     debug_option("wayland") != NULL, why, sizeof(why));
+    }
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    int err = 0;
+    if (worker.gui) {
+        KernelSnapshotDevice gui_dev = linux_gui_snapshot_device(worker.gui);
+        err = kernel_snapshot_devices_add(&devs, &gui_dev);
+    }
+    if (!err) {
+        err = kernel_snapshot_device_inbox_restore_all(&worker.dev_inbox, &devs, &self->kernel_files,
+                                                       &restore->objects, restore->message,
+                                                       sizeof(restore->message));
+    }
+    kernel_snapshot_devices_destroy(&devs);
+    kernel_snapshot_device_inbox_destroy(&worker.dev_inbox);
+    return err;
+}
+
 static int linux_capture_member_cb(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
                                    SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
     (void)pid;
@@ -1885,6 +1931,7 @@ static int linux_capture_member_cb(void *host, unsigned index, uint32_t pid, Sna
             .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self,
             .thread_state = thread_state, .session_member = role,
             .description_key = role == SNAPSHOT_STANDALONE ? NULL : linux_description_key,
+            .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.gui) ? linux_extra_save_cb : NULL,
             .compress_blocks = 1};
         SnapshotWriter writer;
         snapshot_writer_init(&writer, snapshot_collect, out_buf);
@@ -2279,6 +2326,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .remap = remap, .thread = restore_thread, .host = self,
+        .extra_section = linux_extra_section_cb,
         .open_base_source = snapshot_http_open_base_source};
     int error = 0;
 
@@ -2343,6 +2391,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
                                          "the snapshot member has no thread");
         error = posix_snapshot_restore_member_barrier(inst, &restore, my_index, member_count, error,
                                                       linux_restore_leader_ready, NULL);
+        if (!error && my_index == 0) error = linux_restore_devices(self, &restore);
         if (!error && my_index > 0) {
             kernel_snapshot_restore_release(&restore);
             start_linux_peer_checkpoint_watcher(self);
@@ -2407,6 +2456,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
                                      "cannot start lazy snapshot pager");
     if (!error && !self->restoring.count) error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
                                                                  "the snapshot has no thread");
+    if (!error) error = linux_restore_devices(self, &restore);
     if (!error) {
         worker.cpu = restore.cpu;
 #if defined(__aarch64__)
@@ -2636,25 +2686,20 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
     if (spec->unsafe || worker.multi || restore || spec->gpu || spec->gui || spec->audio ||
         debug_option("no-seccomp"))
         return;
-    // Linux 5.13+ with Landlock LSM active: the kernel enforces directory confinement directly
-    // (0 IPC for filesystem ops). Route socket() and fchmod() uniformly through broker and stack
-    // worker hardening (kills SYS_socket, SYS_fchmod, SYS_mlock, pidfd_getfd, tkill, seccomp, etc.).
-    if (linux_sandbox_landlock_active()) {
-        host_file_set_caged(1);
-        posix_host_net_set_socket_broker(linux_broker_socket);
-        host_file_set_fchmod_broker(linux_broker_fchmod);
-        if (linux_syscall_filter_harden_landlock_worker())
-            fail("cannot install Landlock worker filter (--debug no-seccomp or --unsafe runs without it)");
-        return;
-    }
-    // Pre-5.13 Linux (no Landlock): fall back to zero-trust Brokered I/O (SHM metadata channel +
-    // SCM_RIGHTS fd channel) + minimal worker seccomp-bpf cage (zero direct path/socket syscalls).
-    dir_fs_set_broker(&linux_dir_fs_broker);
+    // Both Linux 5.13+ (Landlock) and pre-5.13 Linux (Brokered I/O) route socket() and fchmod()
+    // through the broker and enforce the same pure-additive worker allowlist + graylist with
+    // default SECCOMP_RET_KILL_PROCESS (host/linux/syscall_policy.h).
     host_file_set_caged(1);
     host_file_set_fchmod_broker(linux_broker_fchmod);
     posix_host_net_set_socket_broker(linux_broker_socket);
+    if (linux_sandbox_landlock_active()) {
+        if (linux_syscall_filter_install_worker(1))
+            fail("cannot install Landlock worker allowlist (--debug no-seccomp or --unsafe runs without it)");
+        return;
+    }
+    dir_fs_set_broker(&linux_dir_fs_broker);
     linux_broker_set_caged(1);
-    if (linux_syscall_filter_install_worker_cage())
+    if (linux_syscall_filter_install_worker(0))
         fail("cannot install worker seccomp cage (--debug no-seccomp or --unsafe runs without it)");
 }
 
@@ -2792,9 +2837,9 @@ int instance_run(const RunSpec *spec) {
     }
     if (spec->gui) {
         char why[160] = "cannot initialize display";
-        if (!linux_gui_start(spec->gui, &worker.instance.instance, &self->kernel_files,
-                             debug_option("wayland") != NULL, why, sizeof(why)))
-            fail(why);
+        worker.gui = linux_gui_start(spec->gui, &worker.instance.instance, &self->kernel_files,
+                                     debug_option("wayland") != NULL, why, sizeof(why));
+        if (!worker.gui) fail(why);
     }
 
     LinuxEngineConfig config = {

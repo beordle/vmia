@@ -73,6 +73,9 @@ const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountP
     kernel_builtin_init(&table->vfs, process->machine, builtins, instance, process->memory, process->files,
                         process->get_pid, process->get_ppid);
     if (kernel_builtin_mount(&table->vfs, files)) return "cannot mount the kernel's file systems";
+    if (plan->gpu_driver && plan->gpu_driver->egl_bytes && plan->gpu_driver->glesv2_bytes &&
+        kernel_gpu_driver_mount(&table->gpu_driver, plan->gpu_driver, instance, files))
+        return "cannot mount the guest GPU driver";
     if (instance && kernel_mount_table_join(table, instance)) return "cannot join the instance's file systems";
     // The table is complete: its entries stay where they are.
     KernelMount *root = find(files, "/"), *dev = find(files, "/dev");
@@ -86,6 +89,7 @@ const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountP
 
 int kernel_mount_table_join(KernelMountTable *table, struct Instance *instance) {
     int error = kernel_builtin_join(&table->vfs, instance);
+    if (!error) error = kernel_gpu_driver_join(&table->gpu_driver, instance);
     if (!error && table->upper.store)
         error = kernel_tmpfs_attach_as(&table->upper, instance, "/", table->has_root_status ? &table->root_status : NULL);
     table->vfs.proc.instance = instance;

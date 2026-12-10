@@ -172,9 +172,14 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
     while (pos < max_len) {
         uint8_t b = buf[pos];
         if (x86_is_legacy_prefix(b)) {
-            if (b == 0x26 || b == 0x2e || b == 0x36 || b == 0x3e || b == 0x64 || b == 0x65) {
+            if (b == 0x64 || b == 0x65) {
                 d->has_fs = b == 0x64;
                 d->has_gs = b == 0x65;
+            } else if (compat && (b == 0x26 || b == 0x2e || b == 0x36 || b == 0x3e)) {
+                // In 32-bit compatibility mode CS/DS/ES/SS override a preceding FS/GS prefix;
+                // in 64-bit mode they are null prefixes and leave FS/GS active (Intel SDM Vol. 2A 2.1.1).
+                d->has_fs = 0;
+                d->has_gs = 0;
             }
             if (b == 0x66) d->has_66 = 1;
             if (b == 0x67) d->has_67 = 1;
