@@ -104,6 +104,7 @@ typedef enum {
 enum {
     IR_MEM_ALIGNED = 1, // the address must be a multiple of the size, or the access faults (IR_FAULT_GENERAL)
     IR_MEM_STACK = 2,   // the guest's stack (x86's SS): its faults may be of another kind (IrExit.stack)
+    IR_MEM_TLS = 4,     // thread-local storage (x86 FS/GS segment): enables cross-function TLS chunk cache
 };
 
 typedef enum { IR_RMW_XCHG, IR_RMW_ADD, IR_RMW_AND, IR_RMW_OR, IR_RMW_XOR } IrRmw;
@@ -223,6 +224,9 @@ enum {
     IR_NATIVE_MEMMOVE = 3,
     IR_NATIVE_MEMCMP = 4,
     IR_NATIVE_STRLEN = 5,
+    IR_NATIVE_WCSLEN = 6,
+    IR_NATIVE_MEMCHR = 7,
+    IR_NATIVE_STRCMP = 8,
     IR_NATIVE_ABI_SYSV64 = 0 << 4,
     IR_NATIVE_ABI_CDECL32 = 1 << 4,
     IR_NATIVE_ABI_WIN64 = 2 << 4,

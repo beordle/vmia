@@ -170,6 +170,8 @@ export class Vmia {
   #output;
   #table; // the blocks of the modules made ahead of time
   #aotLoaders = []; // aot()'s loads, by image
+  #regionCache = new Map(); // region header -> {ptr, size} kept in translator Wasm linear memory
+  #regionCacheBytes = 0;
   #started = false;
   #wake = null; // resolves the wait of a step that had nothing to do
   #input = []; // standard input not yet taken
@@ -700,11 +702,41 @@ export class Vmia {
     return text;
   }
 
+  // Keeps a region's bytes cached in this translator instance's Wasm linear memory (LRU up to
+  // 128 MiB) so repeated Tier-1 / Tier-2 builds of the same DLL copy 0 bytes across JS/Wasm.
+  #regionPtr(region, bytes) {
+    if (region) {
+      const hit = this.#regionCache.get(region);
+      if (hit) {
+        // Refresh LRU order.
+        this.#regionCache.delete(region);
+        this.#regionCache.set(region, hit);
+        return hit;
+      }
+    }
+    if (!bytes) throw new Error(`vmia: missing bytes for uncached region ${region ?? ''}`);
+    const ptr = this.#copyIn(bytes);
+    const entry = {ptr, size: bytes.length, cached: Boolean(region)};
+    if (region) {
+      const MAX_CACHE = 128 * 1024 * 1024;
+      while (this.#regionCacheBytes + bytes.length > MAX_CACHE && this.#regionCache.size > 0) {
+        const [oldKey, oldVal] = this.#regionCache.entries().next().value;
+        this.#regionCache.delete(oldKey);
+        this.#regionCacheBytes -= oldVal.size;
+        this.#exports.vmia_free(oldVal.ptr);
+      }
+      this.#regionCache.set(region, entry);
+      this.#regionCacheBytes += bytes.length;
+    }
+    return entry;
+  }
+
   // What to have translated next (refactor/39-aot.md, section 10): the region with the most blocks
   // recorded since the last call, if it has `atLeast` of them, as {region, profile, bytes, cpu}:
   // the profile's line that names the region (a key for it), the profile of those blocks, the
-  // region's bytes as the guest maps them, and the CPU baseline: aotBuild's request. null when none.
-  aotPending(atLeast = 1) {
+  // region's bytes as the guest maps them (null when already in `knownRegions`), and the CPU
+  // baseline: aotBuild's request. null when none.
+  aotPending(atLeast = 1, knownRegions = null) {
     const out = this.#alloc(24);
     try {
       if (!this.#exports.vmia_aot_pending(out, atLeast)) return null;
@@ -713,29 +745,33 @@ export class Vmia {
       const memory = this.#bytes();
       const profile = new TextDecoder().decode(memory.slice(word(0), word(0) + word(1)));
       this.#exports.vmia_free(word(0));
-      const bytes = new Uint8Array(word(4));
-      bytes.set(memory.subarray(word(2), word(2) + Math.min(word(3), word(4))));
+      const region = profile.split('\n').find(line => line.startsWith('region '));
+      let bytes = null;
+      if (!knownRegions || !region || !knownRegions.has(region)) {
+        bytes = new Uint8Array(word(4));
+        bytes.set(memory.subarray(word(2), word(2) + Math.min(word(3), word(4))));
+        if (knownRegions && region) knownRegions.add(region);
+      }
       const cpuEnd = memory.indexOf(0, word(5));
       const cpu = new TextDecoder().decode(memory.slice(word(5), cpuEnd));
       const owner = this.#exports.vmia_aot_pending_owner ? Number(this.#exports.vmia_aot_pending_owner()) : 0;
-      return {region: profile.split('\n').find(line => line.startsWith('region ')), profile, bytes, cpu, owner};
+      return {region, profile, bytes, cpu, owner};
     } finally {
       this.#exports.vmia_free(out);
     }
   }
 
   // Translates in this module, with the translator vmia-aot-build has, `request.profile` (text, of
-  // one region: aotPending's, several joined) of the region whose bytes are `request.bytes`, for
-  // `request.cpu`: {index, modules: [{name, bytes}], units, translated, refused}, an image for aot().
-  // The module need not run anything; a page has one in a worker of its own do this. Throws when
-  // nothing could be made.
+  // one region: aotPending's, several joined) of the region whose bytes are `request.bytes` (or
+  // already cached by `request.region`), for `request.cpu`: {index, modules, units, translated, refused}.
   aotBuild(request) {
     const text = new TextEncoder().encode(request.profile);
-    const profile = this.#copyIn(text), bytes = this.#copyIn(request.bytes);
+    const profile = this.#copyIn(text);
+    const reg = this.#regionPtr(request.region, request.bytes);
     const cpu = request.cpu ? this.#string(request.cpu) : 0;
-    const built = this.#exports.vmia_aot_build(profile, text.length, bytes, request.bytes.length, cpu) >>> 0;
+    const built = this.#exports.vmia_aot_build(profile, text.length, reg.ptr, reg.size, cpu) >>> 0;
     this.#exports.vmia_free(profile);
-    this.#exports.vmia_free(bytes);
+    if (!reg.cached) this.#exports.vmia_free(reg.ptr);
     if (cpu) this.#exports.vmia_free(cpu);
     if (!built) throw new Error('vmia: no memory for the translation');
     const view = this.#view(), memory = this.#bytes();
@@ -787,21 +823,34 @@ export class Vmia {
 
   // Translates multiple region requests (from aotPending()) together into Multi-Region Super-Modules
   // so hot cross-library calls (e.g. app <-> libc / DLLs) stay inside one Wasm module.
+  aotHotProfile(owner = 0) {
+    if (!this.#exports.vmia_aot_hot_profile) return '';
+    const p = this.#exports.vmia_aot_hot_profile(BigInt(owner ?? 0)) >>> 0;
+    if (!p) return '';
+    try {
+      const m = this.#bytes();
+      const end = m.indexOf(0, p);
+      return new TextDecoder().decode(m.subarray(p, end >= 0 ? end : p));
+    } finally {
+      this.#exports.vmia_free(p);
+    }
+  }
+
   // Optional `roRegions` (from aotRoRegions()) enables folding .rodata / RELRO .got / PE .rdata loads.
-  aotBuildMulti(requests, roRegions = []) {
+  aotBuildMulti(requests, roRegions = [], hotProfile = '') {
     if (!requests || !requests.length) throw new Error('vmia: empty multi-region build request');
     if (requests.length === 1 && (!roRegions || !roRegions.length)) return this.aotBuild(requests[0]);
-    const joined = requests.map(r => r.profile).join('');
+    const joined = requests.map(r => r.profile).join('') + (hotProfile || '');
     const text = new TextEncoder().encode(joined);
     const profile = this.#copyIn(text);
     const ptrs = this.#alloc(4 * requests.length);
     const sizes = this.#alloc(4 * requests.length);
     const copied = [];
     for (let i = 0; i < requests.length; ++i) {
-      const p = this.#copyIn(requests[i].bytes);
-      copied.push(p);
-      this.#view().setUint32(ptrs + 4 * i, p, true);
-      this.#view().setUint32(sizes + 4 * i, requests[i].bytes.length, true);
+      const reg = this.#regionPtr(requests[i].region, requests[i].bytes);
+      if (!reg.cached) copied.push(reg.ptr);
+      this.#view().setUint32(ptrs + 4 * i, reg.ptr, true);
+      this.#view().setUint32(sizes + 4 * i, reg.size, true);
     }
     const cpu = requests[0].cpu ? this.#string(requests[0].cpu) : 0;
     let built = 0;
@@ -880,7 +929,9 @@ export class Vmia {
       .then(ready, () => ready(0));
     try {
       const got = load(name);
-      if (got instanceof WebAssembly.Module || got instanceof Uint8Array) {
+      // Compile large modules (> 64 KiB, e.g. big Tier-1 and Tier-2 Super-Modules) asynchronously
+      // on V8/JSC background compiler threads so the main execution loop never stalls.
+      if (got instanceof WebAssembly.Module || (got instanceof Uint8Array && got.byteLength <= 65536)) {
         try {
           const base = place(got instanceof WebAssembly.Module ? got : new WebAssembly.Module(got));
           if (typeof base === 'number') return base;
@@ -1190,7 +1241,7 @@ export class AotTier2Scheduler {
     // Only consolidate when cross-module jumps are genuinely significant (>= 0.2% of blocks)
     // and the 10% compilation amortization budget has elapsed since the previous Tier-2 build.
     if (dCross * 500 < dBlocks) return false;
-    const budgetMs = Math.max(500, 10 * this.#lastBuildMs);
+    const budgetMs = Math.max(500, 4 * this.#lastBuildMs);
     return (now - this.#lastBuildAt) >= budgetMs;
   }
 
@@ -1201,11 +1252,13 @@ export class AotTier2Scheduler {
     this.#busy = true;
     const began = performance.now();
     const requests = [...this.#byOwner.get(owner).values()];
-    const roRegions = vmia.aotActiveProcess() === owner ? vmia.aotRoRegions() : [];
+    const isActive = vmia.aotActiveProcess() === owner;
+    const roRegions = isActive ? vmia.aotRoRegions() : [];
+    const hotProfile = vmia.aotHotProfile(owner);
     const prevSuper = this.#superByOwner.get(owner)?.imageNumber;
     const units = this.#unitsByOwner.get(owner) ?? 0;
     try {
-      const built = await buildFn(requests, roRegions);
+      const built = await buildFn(requests, roRegions, hotProfile);
       const ms = performance.now() - began;
       this.#lastBuildMs = ms;
       this.#lastBuildAt = performance.now();

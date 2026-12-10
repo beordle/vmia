@@ -425,10 +425,18 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     // Start each 4096-block Super-Module from the hottest/earliest unqueued seed and expand along
     // direct jumps, call return continuations (pc_false), branches, and profiled IC targets across
     // all disjoint same-compat regions so callers, callees, and loop bodies stay in one module.
+    // When building a multi-region Super-Module that has sampled hot seeds (freq > 1), pack all
+    // hot closures (up to 4 Super-Modules = 16,384 hot blocks) so large desktop apps (70+ DLLs)
+    // keep their entire hot working set clustered, while leaving 1-shot cold init code in Tier-1.
+    enum { MAX_HOT_SUPER_MODULES = 4 };
+    int has_hot_seeds = (region_count > 1 && distinct > IR_WASM_MODULE_BLOCKS && wanted[0].freq > 1);
     size_t seed_cursor = 0;
     while (!failed) {
         while (seed_cursor < distinct && queued[seed_cursor]) ++seed_cursor;
         if (seed_cursor >= distinct) break;
+        if (has_hot_seeds && out->module_count > 0 &&
+            (out->module_count >= MAX_HOT_SUPER_MODULES || wanted[seed_cursor].freq <= 1))
+            break;
         size_t held = 0, mod_region_count = 0;
         uint8_t held_compat = wanted[seed_cursor].compat;
         size_t qhead = 0, qtail = 0, scan = seed_cursor;
