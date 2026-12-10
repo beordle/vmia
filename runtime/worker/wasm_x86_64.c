@@ -491,6 +491,18 @@ static void aot_image_fingerprint(AotImage *im) {
 // The image of modules of `size` bytes at `bytes` (vmia_alloc's, which the module keeps), before
 // `vmia run` or while it runs: its number (for vmia_aot_retire), or -1 when it is not an image this
 // build made (said on stderr; nothing of it is used then) or without memory.
+static inline void aot_mt_lock(void) {
+#ifdef __wasm_atomics__
+    kernel_mutex_lock(&worker.aot_lock);
+#endif
+}
+
+static inline void aot_mt_unlock(void) {
+#ifdef __wasm_atomics__
+    kernel_mutex_unlock(&worker.aot_lock);
+#endif
+}
+
 WASM_EXPORT("vmia_aot_index") int vmia_aot_index(void *bytes, size_t size) {
     const char *why = NULL;
     ShadowAotImage image;
@@ -499,14 +511,21 @@ WASM_EXPORT("vmia_aot_index") int vmia_aot_index(void *bytes, size_t size) {
                 why ? why : "");
         return -1;
     }
+    aot_mt_lock();
     AotImage *grown = realloc(aot.images, (aot.image_count + 1) * sizeof(*grown));
-    if (!grown) return -1;
+    if (!grown) {
+        aot_mt_unlock();
+        return -1;
+    }
     aot.images = grown;
     AotImage *im = &aot.images[aot.image_count];
     *im = (AotImage){.image = image, .bytes = bytes, .first_module = aot.module_count,
                      .module_count = image.header->module_count};
     im->modules = calloc(im->module_count ? im->module_count : 1, sizeof(*im->modules));
-    if (!im->modules) return -1;
+    if (!im->modules) {
+        aot_mt_unlock();
+        return -1;
+    }
     // Detect multi-region super-modules, precompute per-module region lists, and mark RO deps.
     if (image.header->region_count) {
         uint8_t *has_entries = calloc(image.header->region_count, sizeof(*has_entries));
@@ -545,14 +564,20 @@ WASM_EXPORT("vmia_aot_index") int vmia_aot_index(void *bytes, size_t size) {
     if (aot.started) aot_image_fingerprint(im);
     aot.module_count += im->module_count;
     ++aot.generation;
-    return (int)aot.image_count++;
+    int id = (int)aot.image_count++;
+    aot_mt_unlock();
+    return id;
 }
 
 // The embedder replaced image `number` (with one that has all of it and more): nothing more is
 // looked up in it, and its bytes are freed. Code of it already in the blocks' table stays there,
 // and runs where the jump caches have it: it is the same code.
 WASM_EXPORT("vmia_aot_retire") void vmia_aot_retire(int number) {
-    if (number < 0 || (size_t)number >= aot.image_count || aot.images[number].retired) return;
+    aot_mt_lock();
+    if (number < 0 || (size_t)number >= aot.image_count || aot.images[number].retired) {
+        aot_mt_unlock();
+        return;
+    }
     AotImage *im = &aot.images[number];
     im->retired = 1;
     im->image = (ShadowAotImage){0};
@@ -563,6 +588,7 @@ WASM_EXPORT("vmia_aot_retire") void vmia_aot_retire(int number) {
     im->has_ro_deps = 0;
     ++aot.retire_gen;
     ++aot.generation;
+    aot_mt_unlock();
 }
 
 // The image module `module` (of every image's) is of, or NULL.
@@ -603,22 +629,11 @@ static void aot_module_set_ready(AotImage *im, uint32_t local, uint32_t base, in
 }
 
 WASM_EXPORT("vmia_aot_ready") void vmia_aot_ready(uint32_t module, uint32_t base) {
+    aot_mt_lock();
     uint32_t local;
     AotImage *im = image_of_module(module, &local);
-    if (!im) return;
-    aot_module_set_ready(im, local, base, 1);
-}
-
-static inline void aot_mt_lock(void) {
-#ifdef __wasm_atomics__
-    kernel_mutex_lock(&worker.aot_lock);
-#endif
-}
-
-static inline void aot_mt_unlock(void) {
-#ifdef __wasm_atomics__
-    kernel_mutex_unlock(&worker.aot_lock);
-#endif
+    if (im) aot_module_set_ready(im, local, base, 1);
+    aot_mt_unlock();
 }
 
 static _Thread_local WasmProcess *aot_running; // the process whose code runs now (aot_run)
