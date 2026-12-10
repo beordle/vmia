@@ -80,14 +80,12 @@ int shadow_aot_open(ShadowAotImage *image, const void *bytes, size_t size, const
         goto out;
     }
     uint64_t code_end = SHADOW_SHARED_HEADER_BYTES;
-    uint32_t module = 0;
     for (uint32_t e = 0; e < header->entry_count; ++e) {
         const ShadowShareEntry *entry = &image->entries[e];
         const ShadowShareEntry *before = e ? &image->entries[e - 1] : NULL;
         int in_code;
         if (modules) {
-            while (e >= image->modules[module].first_entry + image->modules[module].entry_count) ++module;
-            in_code = entry->code == module && entry->code_bytes == e - image->modules[module].first_entry;
+            in_code = entry->code < header->module_count && entry->code_bytes < image->modules[entry->code].entry_count;
         } else {
             in_code = entry->code_bytes && entry->code >= code_end &&
                       (uint64_t)entry->code + entry->code_bytes <= SHADOW_SHARED_HEADER_BYTES + header->code_bytes;

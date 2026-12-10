@@ -176,6 +176,7 @@ struct WasmProcess {
     struct AotMapping *aot_maps;
     size_t aot_map_count, aot_map_capacity;
     IrWasmJump *jumps;
+    uint32_t jumps_gen;
     uint8_t jumps_compat;
     IrWasmContext aot_ctx;
     uint64_t aot_ctx_gen;
@@ -827,7 +828,8 @@ WASM_EXPORT("vmia_aot_pending") int vmia_aot_pending(uint32_t *out, uint32_t at_
     ShadowAotProfileUnit *units = malloc(count * sizeof(*units));
     if (!units) return 0;
     region_units(best, best->handed, best->count, units);
-    qsort(units, count, sizeof(*units), unit_order);
+    // Preserve temporal discovery order (best->units) so ir_wasm.c packs co-executed caller/callee
+    // blocks into the same 4096-block Wasm module rather than scattering them by virtual address.
     size_t length = shadow_aot_profile_format(units, count, NULL, 0);
     char *text = malloc(length + 1);
     if (text) shadow_aot_profile_format(units, count, text, length + 1);
@@ -948,17 +950,19 @@ static void aot_prefill_region(WasmProcess *self, const AotImage *im, uint32_t r
 
 // The table's function of an image's block at `pc`, or 0: none, or not loaded yet.
 static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
-    if (self->jumps_compat != (uint8_t)compat) {
+    if (self->jumps_compat != (uint8_t)compat || self->jumps_gen != aot.generation) {
         for (size_t i = 0; i < JUMP_SLOTS; ++i)
             self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
         self->jumps_compat = (uint8_t)compat;
+        self->jumps_gen = aot.generation;
     }
     uint32_t idx = ir_wasm_jump_slot(pc, JUMP_SLOTS - 1);
     IrWasmJump *slot = &self->jumps[idx];
     if (slot->pc == pc) return slot->function;
     AotMapping *m = mapping_at(self, pc, compat);
     if (!m) return 0;
-    for (size_t k = 0; k < m->found_count; ++k) {
+    // Prefer newest images first so consolidated Tier-2 modules immediately supersede older fragments.
+    for (size_t k = m->found_count; k-- > 0;) {
         AotImage *im;
         const ShadowShareEntry *entry = image_entry(m, pc, k, &im);
         if (!entry) continue;
