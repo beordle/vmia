@@ -755,8 +755,8 @@ static uint64_t cpuid_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
     X86CpuState *s = state;
     uint32_t regs[4] = {0, 0, 0, 0};
     uint32_t leaf = (uint32_t)s->gpr[X86_RAX], subleaf = (uint32_t)s->gpr[X86_RCX];
+    if (s->env && s->env->host_cpuid) s->env->host_cpuid(s->env->ctx, leaf, subleaf, regs);
     if (s->env && s->env->cpu) guest_cpu_x86_cpuid(s->env->cpu, leaf, subleaf, regs);
-    else if (s->env && s->env->host_cpuid) s->env->host_cpuid(s->env->ctx, leaf, subleaf, regs);
     s->gpr[X86_RAX] = regs[0], s->gpr[X86_RBX] = regs[1], s->gpr[X86_RCX] = regs[2], s->gpr[X86_RDX] = regs[3];
     return 0;
 }
