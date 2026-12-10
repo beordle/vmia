@@ -352,7 +352,18 @@ static DarwinWorkqueueEvent *pending_event(KernelProcess *process) {
         if (queue->events[i].enabled && queue->events[i].pending && !queue->events[i].dispatching) {
             uint64_t workloop = queue->events[i].workloop;
             if (mgr_busy && is_event_manager_event(&queue->events[i].event, workloop)) continue;
-            if (!workloop_is_busy(process, workloop)) return &queue->events[i];
+            if (workloop_is_busy(process, workloop)) continue;
+            if (queue->events[i].event.filter == EVFILT_WORKLOOP && queue->events[i].event.ext[1]) {
+                uint64_t current = 0;
+                if (!guest_copy_in(process->memory, queue->events[i].event.ext[1], &current, sizeof(current)) &&
+                    ((current ^ queue->events[i].event.ext[3]) & queue->events[i].event.ext[2]) != 0) {
+                    // Stale NOTE_WL_REQUEST: dq_state already moved on in userspace;
+                    // dispatching a servicer would trip libdispatch "Invalid wlh state".
+                    queue->events[i].pending = 0;
+                    continue;
+                }
+            }
+            return &queue->events[i];
         }
     }
     return NULL;

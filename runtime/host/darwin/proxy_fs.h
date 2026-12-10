@@ -25,6 +25,8 @@ typedef struct {
     unsigned flags; // the launcher's (ROOTFS_WRITABLE ...)
     int has_root_device;
     uint64_t root_device; // backing device of the guest's read-only lower root
+    int is_direct;        // nonzero when mounted in-process via DirFs (--unsandboxed)
+    DirFs direct;
     char prefix[ROOTFS_PREFIX_MAX];
     KernelHostfs host;   // what the guest sees of it (core/fs/hostfs.h)
     KernelIndexFs index; // what the guest sees of an immutable mount (core/fs/indexfs.h)

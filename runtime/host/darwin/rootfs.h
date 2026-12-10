@@ -130,6 +130,7 @@ typedef struct {
             unsigned count; // how many mounts there are
             unsigned flags; // the asked one's (ROOTFS_WRITABLE ...), when it is one
             char prefix[ROOTFS_PREFIX_MAX];
+            char host_path[ROOTFS_PATH_MAX]; // backing host directory for unsandboxed direct DirFs
             DarwinBootCode boot_code;
         } mounts;
     };
