@@ -169,6 +169,7 @@ static struct {
     int aot_off;
     int aot_stats;
     WasmAotHitTable hits;
+    WasmAotGlobalCache gcache;
     SnapshotSource snap_source;
     WasmSnapshotImportSource snap_src;
     SnapshotBlockCache snap_cache;
@@ -252,6 +253,7 @@ static const WasmAotLiftOps a64_lift_ops = {
     .guest = &aarch64_ir_guest,
     .lift = lift_a64,
     .writable = writable_code,
+    .fetch = fetch_code,
     .align_mask = 3u,
 };
 
@@ -365,7 +367,7 @@ static int writable_code(void *ctx, uint64_t pc, size_t len) {
 
 static void invalidate(void *backend, uint64_t start, size_t size) {
     WasmA64Process *self = backend;
-    if (start || size) wasm_aot_jumps_clear(&self->jumps);
+    if (start || size) wasm_aot_jumps_invalidate_range(&self->jumps, start, size);
     atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
 }
 
@@ -517,9 +519,11 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 worker.aot_ran += (uint64_t)ran;
                 blocks += ran - 1;
                 if (exit.kind == IR_EXIT_JUMP && t->aot_ctx.fuel > 0 && wasm_aot_jumps_lookup(&self->jumps, t->s.pc) != 0) {
-                    if (++self->aot_live.cross_exits >= WASM_AOT_CROSS_TRIGGER &&
-                        self->jumps.count <= IR_WASM_MODULE_BLOCKS)
-                        wasm_aot_live_consolidate(&self->jumps, &self->aot_live, self, &a64_lift_ops, &worker.aot_modules);
+                    uint32_t cstride = self->aot_live.cross_stride ? self->aot_live.cross_stride : WASM_AOT_CROSS_TRIGGER;
+                    if (++self->aot_live.cross_exits >= cstride &&
+                        self->jumps.count <= WASM_AOT_SUPER_MAX_BLOCKS)
+                        wasm_aot_live_consolidate(&self->jumps, &self->aot_live, &worker.gcache, self, &a64_lift_ops,
+                                                  &worker.aot_modules);
                 }
             } else {
                 // Slow-path fault (COW page split, cross-chunk access, or real fault):
@@ -566,9 +570,12 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             worker.interpreted += (uint64_t)(ran > 0 ? ran : 1);
             blocks += ran > 0 ? ran - 1 : 0;
             if (kind == 0) kind = exit.kind == IR_EXIT_JUMP ? AARCH64_EXIT_MISS : aarch64_cpu_exit(&t->s, &exit);
-            if (use_aot && wasm_aot_hit_bump(&worker.hits, self->serial, pc, 2u) == WASM_AOT_JIT_THRESHOLD)
-                wasm_aot_live_compile_hot(&self->jumps, &self->aot_live, self, &a64_lift_ops, pc, &worker.aot_modules,
-                                          &worker.aot_compiled);
+            if (use_aot) {
+                uint64_t hit_serial = self->serial ^ ((uint64_t)self->jumps.alloc_gen << 24);
+                if (wasm_aot_hit_bump(&worker.hits, hit_serial, pc, 2u) == WASM_AOT_JIT_THRESHOLD)
+                    wasm_aot_live_compile_hot(&self->jumps, &self->aot_live, &worker.gcache, self, &a64_lift_ops, pc,
+                                              &worker.aot_modules, &worker.aot_compiled);
+            }
         }
 
         if (kind == AARCH64_EXIT_SYSCALL) {
@@ -678,6 +685,8 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     *program = (KernelProgram){0};
     int error = install_program(self, t);
     if (error) return error;
+    self->aot_live = (WasmAotLiveState){0};
+    if (!worker.aot_off) wasm_aot_global_preload(&worker.gcache, &self->jumps, self, &a64_lift_ops);
     show_program(self);
     t->s.tpidr_el0 = 0;
     save_regs(t);
@@ -740,7 +749,14 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
     (void)context;
     WasmA64Process *child = make_process();
     if (!child) return -LINUX_ENOMEM;
-    if (creator && thread_of(creator)->process->space.full_64bit) wasm_space_enable_64bit(&child->space);
+    if (creator) {
+        WasmA64Process *parent = thread_of(creator)->process;
+        if (parent->space.full_64bit) wasm_space_enable_64bit(&child->space);
+        if (!worker.aot_off) {
+            wasm_aot_jumps_clone(&child->jumps, &parent->jumps);
+            child->aot_live = parent->aot_live;
+        }
+    }
     *out = child_of(child);
     return 0;
 }

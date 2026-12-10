@@ -219,6 +219,7 @@ static struct {
     X86CpuEnv env;
     WasmProcess *first;
     WasmAotHitTable live_hits;
+    WasmAotGlobalCache live_gcache;
     WasmThread *gone; // threads whose last slice ended them, let go of after the step
     WaylandKernel *display; // --gui: the compositor, on the instance's sockets
     HostGles *gles; // --gpu: GLES 3.0 command-stream forwarding (WebGL2 / WebGPU)
@@ -1998,7 +1999,7 @@ static int writable(void *ctx, uint64_t pc, size_t len) {
 // compared with their code again before they run (arch/ir/ir_cache.h).
 static void invalidate(void *backend, uint64_t start, size_t size) {
     WasmProcess *self = (WasmProcess *)backend;
-    if (start || size) wasm_aot_jumps_clear(&self->live_jumps);
+    if (start || size) wasm_aot_jumps_invalidate_range(&self->live_jumps, start, size);
     atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
 }
 
@@ -2227,6 +2228,7 @@ static const WasmAotLiftOps x86_live_lift_ops = {
     .guest = &x86_ir_guest,
     .lift = lift,
     .writable = writable,
+    .fetch = fetch,
     .align_mask = 0u,
 };
 
@@ -2258,9 +2260,11 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran) {
         return AOT_INTERPRET;
     }
     if (exit.kind == IR_EXIT_JUMP && t->aot_ctx.fuel > 0 && wasm_aot_jumps_lookup(&self->live_jumps, t->s.rip) != 0) {
-        if (++self->live_aot.cross_exits >= WASM_AOT_CROSS_TRIGGER &&
-            self->live_jumps.count <= IR_WASM_MODULE_BLOCKS)
-            wasm_aot_live_consolidate(&self->live_jumps, &self->live_aot, self, &x86_live_lift_ops, &aot.loaded);
+        uint32_t cstride = self->live_aot.cross_stride ? self->live_aot.cross_stride : WASM_AOT_CROSS_TRIGGER;
+        if (++self->live_aot.cross_exits >= cstride &&
+            self->live_jumps.count <= WASM_AOT_SUPER_MAX_BLOCKS)
+            wasm_aot_live_consolidate(&self->live_jumps, &self->live_aot, &worker.live_gcache, self, &x86_live_lift_ops,
+                                      &aot.loaded);
     }
     return exit.kind == IR_EXIT_JUMP ? X86_EXIT_MISS : x86_cpu_exit(&t->s, &exit);
 }
@@ -2353,10 +2357,12 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             IrExit exit;
             int ran = 1;
             kind = ir_interp_exec_chain(&t->interp, code, &t->s, &memory, &exit, chain_fuel, &ran);
-            if (live_eligible &&
-                wasm_aot_hit_bump(&worker.live_hits, self->serial, pc, 0u) == WASM_AOT_JIT_THRESHOLD)
-                wasm_aot_live_compile_hot(&self->live_jumps, &self->live_aot, self, &x86_live_lift_ops, pc,
-                                          &aot.loaded, NULL);
+            if (live_eligible) {
+                uint64_t hit_serial = self->serial ^ ((uint64_t)self->live_jumps.alloc_gen << 24);
+                if (wasm_aot_hit_bump(&worker.live_hits, hit_serial, pc, 0u) == WASM_AOT_JIT_THRESHOLD)
+                    wasm_aot_live_compile_hot(&self->live_jumps, &self->live_aot, &worker.live_gcache, self,
+                                              &x86_live_lift_ops, pc, &aot.loaded, NULL);
+            }
             if (tls_worker_id == 0 && aot.profiling && kind == 0 && exit.kind == IR_EXIT_JUMP && ran == 1 &&
                 code->block->term.kind == IR_TERM_JUMP_IND && code->block->term.hint != IR_HINT_RETURN)
                 profile_ic(self, pc, exit.pc, compat);
@@ -2524,6 +2530,9 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     *program = (KernelProgram){0};
     int error = install_program(self, t);
     if (error) return error;
+    self->live_aot = (WasmAotLiveState){0};
+    if (!aot.off && !aot.profiling)
+        wasm_aot_global_preload(&worker.live_gcache, &self->live_jumps, self, &x86_live_lift_ops);
     show_program(self);
     t->s.fs_base = t->s.gs_base = 0;
     save_regs(t);
@@ -2588,8 +2597,14 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
     (void)context;
     WasmProcess *child = make_process();
     if (!child) return -LINUX_ENOMEM;
-    if (creator && thread_of(creator)->process->space.full_64bit)
-        wasm_space_enable_64bit(&child->space);
+    if (creator) {
+        WasmProcess *parent = thread_of(creator)->process;
+        if (parent->space.full_64bit) wasm_space_enable_64bit(&child->space);
+        if (!aot.off && !aot.profiling) {
+            wasm_aot_jumps_clone(&child->live_jumps, &parent->live_jumps);
+            child->live_aot = parent->live_aot;
+        }
+    }
     *out = child_of(child);
     return 0;
 }
