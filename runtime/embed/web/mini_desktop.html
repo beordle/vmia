@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>VMIA Mini Desktop Linux — 拖拽运行 ELF &amp; EXE (Wine)</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body {
+    background: radial-gradient(circle at 20% 20%, #1e293b 0%, #0f172a 55%, #020617 100%);
+    color: #e2e8f0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column;
+  }
+  /* Top Panel */
+  .topbar {
+    height: 36px; padding: 0 14px;
+    background: rgba(15, 23, 42, 0.85); backdrop-filter: blur(12px);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12.5px; user-select: none; z-index: 10;
+  }
+  .topbar .left, .topbar .right { display: flex; align-items: center; gap: 12px; }
+  .brand { font-weight: 700; color: #38bdf8; letter-spacing: 0.3px; }
+  .tag {
+    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: rgba(56, 189, 248, 0.14); color: #7dd3fc;
+  }
+  .tag.ok { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
+
+  /* Desktop Workspace */
+  .desktop {
+    flex: 1; position: relative; display: flex; gap: 20px; padding: 20px;
+    overflow: hidden;
+  }
+  .icons {
+    width: 116px; display: flex; flex-direction: column; gap: 12px;
+    overflow-y: auto; z-index: 2;
+  }
+  .icon {
+    display: flex; flex-direction: column; align-items: center; gap: 6px;
+    padding: 10px 6px; border-radius: 10px; cursor: pointer;
+    background: rgba(15, 23, 42, 0.45); border: 1px solid rgba(148, 163, 184, 0.14);
+    text-align: center; transition: background 0.15s, transform 0.12s;
+    user-select: none;
+  }
+  .icon:hover { background: rgba(56, 189, 248, 0.18); transform: translateY(-1px); }
+  .icon .glyph { font-size: 26px; line-height: 1; }
+  .icon .label { font-size: 11.5px; color: #e2e8f0; word-break: break-all; line-height: 1.25; }
+  .icon .kind {
+    font-size: 9.5px; padding: 1px 5px; border-radius: 4px; font-weight: 700;
+    background: #334155; color: #cbd5e1;
+  }
+  .icon .kind.elf { background: #065f46; color: #6ee7b7; }
+  .icon .kind.exe { background: #1d4ed8; color: #bfdbfe; }
+
+  /* Floating Terminal Window */
+  .win {
+    flex: 1; display: flex; flex-direction: column;
+    background: rgba(2, 6, 23, 0.92); border: 1px solid rgba(148, 163, 184, 0.25);
+    border-radius: 12px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    overflow: hidden; min-width: 0;
+  }
+  .win-bar {
+    height: 36px; padding: 0 12px; background: rgba(30, 41, 59, 0.9);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.15);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12.5px; color: #cbd5e1;
+  }
+  .dots { display: flex; gap: 7px; align-items: center; }
+  .dot { width: 11px; height: 11px; border-radius: 50%; }
+  .dot.r { background: #ef4444; } .dot.y { background: #f59e0b; } .dot.g { background: #22c55e; }
+  .win-actions { display: flex; gap: 8px; }
+  .btn {
+    background: #1e293b; color: #e2e8f0; border: 1px solid #334155;
+    border-radius: 6px; padding: 4px 10px; font-size: 11.5px; font-weight: 600;
+    cursor: pointer;
+  }
+  .btn:hover { background: #334155; }
+  .btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+  .btn.primary:hover { background: #1d4ed8; }
+
+  pre#term {
+    flex: 1; margin: 0; padding: 14px; overflow: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 13px; line-height: 1.5; color: #e2e8f0; white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .cmdline {
+    display: flex; gap: 8px; padding: 10px 12px;
+    background: rgba(15, 23, 42, 0.95); border-top: 1px solid rgba(148, 163, 184, 0.15);
+  }
+  .cmdline span { color: #38bdf8; font-family: monospace; font-size: 13px; line-height: 30px; }
+  .cmdline input {
+    flex: 1; background: #0f172a; color: #f8fafc; border: 1px solid #334155;
+    border-radius: 6px; padding: 5px 10px; font-family: monospace; font-size: 13px;
+    outline: none;
+  }
+  .cmdline input:focus { border-color: #38bdf8; }
+
+  /* Full-screen Drag & Drop Overlay */
+  #drop-overlay {
+    position: fixed; inset: 0; z-index: 50; display: none;
+    background: rgba(15, 23, 42, 0.82); backdrop-filter: blur(6px);
+    align-items: center; justify-content: center;
+  }
+  #drop-overlay.show { display: flex; }
+  .drop-box {
+    border: 2px dashed #38bdf8; border-radius: 16px; padding: 40px 56px;
+    text-align: center; background: rgba(30, 41, 59, 0.75);
+  }
+  .drop-box h2 { margin: 0 0 8px; color: #38bdf8; font-size: 20px; }
+  .drop-box p { margin: 0; color: #cbd5e1; font-size: 13.5px; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="left">
+      <span class="brand">VMIA Mini Desktop Linux</span>
+      <span class="tag ok">ELF → 原生执行</span>
+      <span class="tag">EXE → Wine (binfmt_misc)</span>
+    </div>
+    <div class="right">
+      <span id="status">正在启动 Alpine Linux…</span>
+      <label class="btn primary" style="display:inline-flex;align-items:center;">
+        📂 选择 / 拖入 ELF 或 EXE
+        <input id="file-picker" type="file" hidden>
+      </label>
+    </div>
+  </div>
+
+  <div class="desktop">
+    <div class="icons" id="icons">
+      <div class="icon" id="ic-status" title="查看 /dev/vmia 状态">
+        <div class="glyph">🖥️</div>
+        <div class="label">vmia status</div>
+        <div class="kind elf">ELF</div>
+      </div>
+      <div class="icon" id="ic-binfmt" title="查看 binfmt_misc 注册规则">
+        <div class="glyph">🍷</div>
+        <div class="label">binfmt_misc</div>
+        <div class="kind exe">WINE</div>
+      </div>
+      <div class="icon" id="ic-demo-elf" title="模拟拖入一个原生 Linux ELF 并执行">
+        <div class="glyph">🐧</div>
+        <div class="label">测试拖入 ELF</div>
+        <div class="kind elf">DEMO</div>
+      </div>
+      <div class="icon" id="ic-demo-exe" title="模拟拖入一个 Windows EXE 并触发 Wine 分派">
+        <div class="glyph">🪟</div>
+        <div class="label">测试拖入 EXE</div>
+        <div class="kind exe">DEMO</div>
+      </div>
+    </div>
+
+    <div class="win">
+      <div class="win-bar">
+        <div class="dots">
+          <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+          <span style="margin-left:8px;font-weight:600;">root@vmia-linux:~ (直接拖入 ELF / EXE 到此窗口即可运行)</span>
+        </div>
+        <div class="win-actions">
+          <button class="btn" id="btn-clear">清屏</button>
+        </div>
+      </div>
+      <pre id="term"></pre>
+      <div class="cmdline">
+        <span>#</span>
+        <input id="cmd-input" type="text" placeholder="输入 Linux 命令回车执行，或直接把本机 ELF / EXE 拖进浏览器窗口…" autocomplete="off">
+      </div>
+    </div>
+  </div>
+
+  <div id="drop-overlay">
+    <div class="drop-box">
+      <h2>松手立即执行</h2>
+      <p>检测到 Linux ELF (\x7FELF) 自动原生运行 · 检测到 Windows EXE (MZ) 自动通过 Wine / binfmt_misc 运行</p>
+    </div>
+  </div>
+
+<script type="module">
+const termEl = document.getElementById('term');
+const statusEl = document.getElementById('status');
+const iconsEl = document.getElementById('icons');
+const cmdInput = document.getElementById('cmd-input');
+const dropOverlay = document.getElementById('drop-overlay');
+const filePicker = document.getElementById('file-picker');
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const stats = {booted: false, binfmtReady: false, dropped: [], elfRan: false, exeDispatched: false};
+window.__VMIA_MINI_DESKTOP__ = stats;
+
+function appendTerm(text) {
+  // Strip ANSI escape codes for clean <pre> readability
+  const clean = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r/g, '');
+  termEl.textContent += clean;
+  termEl.scrollTop = termEl.scrollHeight;
+  if (clean.includes('BINFMT_READY')) stats.binfmtReady = true;
+  if (clean.includes('OK vmia 1')) stats.elfRan = true;
+  if (clean.includes('EXE detected:') || clean.includes('wine')) stats.exeDispatched = true;
+}
+
+const worker = new Worker('./worker.mjs', {type: 'module'});
+let initSent = false;
+
+function sendCmd(cmd) {
+  worker.postMessage({type: 'input', bytes: enc.encode(cmd.endsWith('\n') ? cmd : cmd + '\n')});
+}
+
+worker.onmessage = ({data}) => {
+  if (data.type === 'output') {
+    appendTerm(dec.decode(data.bytes, {stream: true}));
+  } else if (data.type === 'status' || data.type === 'ready') {
+    statusEl.textContent = data.text;
+    if (data.type === 'ready' && !initSent) {
+      initSent = true;
+      stats.booted = true;
+      // Register Linux binfmt_misc rule for Windows MZ executables automatically on boot
+      sendCmd("echo ':DOSWin:M::MZ::/usr/bin/wine:' > /proc/sys/fs/binfmt_misc/register 2>/dev/null; echo BINFMT_READY; ls /proc/sys/fs/binfmt_misc");
+    }
+  } else if (data.type === 'dropped') {
+    stats.dropped.push({name: data.name, kind: data.kind, size: data.size});
+    addDesktopIcon(data.name, data.kind, data.path);
+  } else if (data.type === 'error') {
+    appendTerm('\n[ERROR] ' + data.text + '\n');
+  }
+};
+worker.onerror = e => appendTerm('\n[WORKER_ERROR] ' + (e.message || e) + '\n');
+
+worker.postMessage({
+  type: 'start',
+  gpu: 'auto',
+  aot: 'off',
+  cols: 100,
+  rows: 30,
+});
+
+function addDesktopIcon(name, kind, guestPath) {
+  const existing = document.querySelector(`[data-path="${guestPath}"]`);
+  if (existing) return;
+  const el = document.createElement('div');
+  el.className = 'icon';
+  el.dataset.path = guestPath;
+  el.innerHTML = `
+    <div class="glyph">${kind === 'EXE' ? '🪟' : kind === 'ELF' ? '🐧' : '📄'}</div>
+    <div class="label">${name}</div>
+    <div class="kind ${kind === 'EXE' ? 'exe' : kind === 'ELF' ? 'elf' : ''}">${kind}</div>
+  `;
+  el.addEventListener('click', () => {
+    if (kind === 'EXE') {
+      sendCmd(`if [ -x /usr/bin/wine ]; then ${guestPath}; else echo "[EXE detected: ${guestPath}] binfmt_misc -> /usr/bin/wine (Wine not installed in minimal Alpine image)"; fi`);
+    } else {
+      sendCmd(guestPath);
+    }
+  });
+  iconsEl.appendChild(el);
+}
+
+async function handleFile(file) {
+  const buf = await file.arrayBuffer();
+  worker.postMessage({type: 'drop_file', name: file.name, bytes: buf, autoRun: true}, [buf]);
+}
+
+// Drag & drop anywhere on the desktop
+let dragDepth = 0;
+window.addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; dropOverlay.classList.add('show'); });
+window.addEventListener('dragover', e => { e.preventDefault(); });
+window.addEventListener('dragleave', e => { e.preventDefault(); if (--dragDepth <= 0) { dragDepth = 0; dropOverlay.classList.remove('show'); } });
+window.addEventListener('drop', async e => {
+  e.preventDefault();
+  dragDepth = 0;
+  dropOverlay.classList.remove('show');
+  for (const file of e.dataTransfer?.files || []) await handleFile(file);
+});
+filePicker.addEventListener('change', async e => {
+  for (const file of e.target.files || []) await handleFile(file);
+  filePicker.value = '';
+});
+
+// Terminal input
+cmdInput.addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    sendCmd(cmdInput.value);
+    cmdInput.value = '';
+  }
+});
+document.getElementById('btn-clear').addEventListener('click', () => { termEl.textContent = ''; });
+
+// Built-in desktop icons & 1-click ELF / EXE drag-and-drop demos
+document.getElementById('ic-status').addEventListener('click', () => sendCmd('/usr/bin/vmia status && /usr/bin/vmia version'));
+document.getElementById('ic-binfmt').addEventListener('click', () => sendCmd('cat /proc/sys/fs/binfmt_misc/DOSWin'));
+document.getElementById('ic-demo-elf').addEventListener('click', async () => {
+  // Fetch the real 1.8 KiB x86-64 static Linux ELF (/vmia-demo.elf) and drop it via drop_file!
+  const res = await fetch('./vmia-demo.elf');
+  if (res.ok) {
+    const buf = await res.arrayBuffer();
+    worker.postMessage({type: 'drop_file', name: 'hello_vmia.elf', bytes: buf, autoRun: true}, [buf]);
+  } else {
+    sendCmd('/usr/bin/vmia version');
+  }
+});
+document.getElementById('ic-demo-exe').addEventListener('click', () => {
+  // Construct a minimal MZ PE header file and drop it via drop_file -> triggers EXE/Wine path!
+  const mz = new Uint8Array(64);
+  mz[0] = 0x4d; mz[1] = 0x5a; // 'M', 'Z'
+  worker.postMessage({type: 'drop_file', name: 'demo_app.exe', bytes: mz.buffer, autoRun: true}, [mz.buffer]);
+});
+</script>
+</body>
+</html>

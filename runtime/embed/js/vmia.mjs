@@ -1041,6 +1041,20 @@ export class Vmia {
     this.#poke();
   }
 
+  // Write a file directly into the guest's /tmp tmpfs (zero-copy fast path for drag-and-drop).
+  writeTmpFile(name, bytes, mode = 0o755) {
+    if (!this.#exports?.vmia_tmp_write) return -38; // -ENOSYS
+    const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const namePtr = this.#string(String(name));
+    const dataPtr = raw.length > 0 ? this.#copyIn(raw) : 0;
+    try {
+      return this.#exports.vmia_tmp_write(namePtr, dataPtr, raw.length, mode >>> 0);
+    } finally {
+      if (dataPtr) this.#exports.vmia_free(dataPtr);
+      this.#exports.vmia_free(namePtr);
+    }
+  }
+
   // What is typed at the terminal (run's `terminal`): taken as the guest's terminal takes it.
   input(bytes) {
     this.stdin(bytes);
