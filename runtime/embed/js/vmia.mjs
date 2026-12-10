@@ -717,7 +717,8 @@ export class Vmia {
       bytes.set(memory.subarray(word(2), word(2) + Math.min(word(3), word(4))));
       const cpuEnd = memory.indexOf(0, word(5));
       const cpu = new TextDecoder().decode(memory.slice(word(5), cpuEnd));
-      return {region: profile.split('\n').find(line => line.startsWith('region ')), profile, bytes, cpu};
+      const owner = this.#exports.vmia_aot_pending_owner ? Number(this.#exports.vmia_aot_pending_owner()) : 0;
+      return {region: profile.split('\n').find(line => line.startsWith('region ')), profile, bytes, cpu, owner};
     } finally {
       this.#exports.vmia_free(out);
     }
@@ -752,6 +753,10 @@ export class Vmia {
     } finally {
       this.#exports.vmia_aot_build_free(built);
     }
+  }
+
+  aotActiveProcess() {
+    return this.#exports.vmia_aot_active_process ? Number(this.#exports.vmia_aot_active_process()) : 0;
   }
 
   // Exports immutable read-only data regions (.rodata / RELRO .got / PE .rdata) adjacent to
@@ -1130,27 +1135,43 @@ export class Vmia {
 
 // Self-tuning Tier-2 Multi-Region Super-Module scheduler driven by actual runtime cross-module
 // jump pressure (counts.crossJumps / counts.aot) and a 10% compilation amortization budget
-// (elapsed >= 10 * lastBuildMs), automatically attaching read-only data regions (.rodata/GOT/IAT).
+// (elapsed >= 10 * lastBuildMs), grouped strictly per guest process (owner) so multi-process
+// workloads (e.g. Wine) never mix regions from different processes, and preserving single-region
+// Tier-1 images as fallback for other processes.
 export class AotTier2Scheduler {
-  #regions = new Map(); // region header -> {region, profile, bytes, cpu}
-  #activeImages = [];   // image numbers currently active in vmia (retired on consolidation)
+  #byOwner = new Map();     // owner -> Map(region header -> {region, profile, bytes, cpu, owner})
+  #superByOwner = new Map(); // owner -> previous Tier-2 super-module imageNumber
+  #dirtyOwners = new Set();
   #prevBlocks = 0;
   #prevCross = 0;
   #lastBuildAt = 0;
   #lastBuildMs = 0;
-  #dirty = false;
   #busy = false;
 
   recordTier1(request, imageNumber) {
-    const prev = this.#regions.get(request.region);
+    void imageNumber;
+    const owner = request.owner ?? 0;
+    let regs = this.#byOwner.get(owner);
+    if (!regs) {
+      regs = new Map();
+      this.#byOwner.set(owner, regs);
+    }
+    const prev = regs.get(request.region);
     const profile = prev ? prev.profile + request.profile : request.profile;
-    this.#regions.set(request.region, {...request, profile});
-    if (imageNumber >= 0) this.#activeImages.push(imageNumber);
-    this.#dirty = true;
+    regs.set(request.region, {...request, profile, owner});
+    this.#dirtyOwners.add(owner);
+  }
+
+  #pickOwner(vmia) {
+    const active = vmia.aotActiveProcess();
+    if (this.#dirtyOwners.has(active) && (this.#byOwner.get(active)?.size ?? 0) >= 2) return active;
+    for (const owner of this.#dirtyOwners)
+      if ((this.#byOwner.get(owner)?.size ?? 0) >= 2) return owner;
+    return null;
   }
 
   shouldConsolidate(vmia, now = performance.now()) {
-    if (this.#busy || !this.#dirty || this.#regions.size < 1 || this.#activeImages.length < 2) return false;
+    if (this.#busy || this.#pickOwner(vmia) === null) return false;
     const c = vmia.aotCounts();
     const dBlocks = c.aot - this.#prevBlocks;
     const dCross = (c.crossJumps ?? 0) - this.#prevCross;
@@ -1164,11 +1185,13 @@ export class AotTier2Scheduler {
 
   async consolidate(vmia, buildFn) {
     if (this.#busy) return null;
+    const owner = this.#pickOwner(vmia);
+    if (owner === null) return null;
     this.#busy = true;
     const began = performance.now();
-    const requests = [...this.#regions.values()];
-    const roRegions = vmia.aotRoRegions();
-    const prevImages = this.#activeImages.slice();
+    const requests = [...this.#byOwner.get(owner).values()];
+    const roRegions = vmia.aotActiveProcess() === owner ? vmia.aotRoRegions() : [];
+    const prevSuper = this.#superByOwner.get(owner);
     try {
       const built = await buildFn(requests, roRegions);
       const ms = performance.now() - began;
@@ -1178,12 +1201,11 @@ export class AotTier2Scheduler {
       this.#prevBlocks = c.aot;
       this.#prevCross = c.crossJumps ?? 0;
       if (built && built.imageNumber >= 0) {
-        for (const old of prevImages) vmia.retire(old);
-        this.#activeImages = this.#activeImages.filter(n => !prevImages.includes(n));
-        this.#activeImages.push(built.imageNumber);
-        this.#dirty = false;
+        if (prevSuper !== undefined && prevSuper >= 0) vmia.retire(prevSuper);
+        this.#superByOwner.set(owner, built.imageNumber);
+        this.#dirtyOwners.delete(owner);
       }
-      return {...built, ms, regions: requests.length, roRegions: roRegions.length};
+      return {...built, ms, owner, regions: requests.length, roRegions: roRegions.length};
     } finally {
       this.#busy = false;
     }
