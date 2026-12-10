@@ -192,6 +192,7 @@ typedef struct IrTerm {
     uint32_t insn;
     IrValue cond, target;
     uint64_t pc, pc_false, info;
+    uint64_t ic_target; // optional runtime-profiled monomorphic target for IR_TERM_JUMP_IND
 } IrTerm;
 
 // The guest state's layout, as its front end defines it.

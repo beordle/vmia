@@ -399,7 +399,11 @@ size_t shadow_aot_profile_format(const ShadowAotProfileUnit *units, size_t count
                          (unsigned long long)unit->key.end);
             last = &unit->key;
         }
-        n += snprintf(line + n, sizeof(line) - (size_t)n, "unit %llx\n", (unsigned long long)unit->offset);
+        if (unit->ic_target)
+            n += snprintf(line + n, sizeof(line) - (size_t)n, "unit %llx %llx\n",
+                          (unsigned long long)unit->offset, (unsigned long long)unit->ic_target);
+        else
+            n += snprintf(line + n, sizeof(line) - (size_t)n, "unit %llx\n", (unsigned long long)unit->offset);
     }
     if (out && size && length >= size) out[0] = 0;
     return length;
@@ -477,16 +481,20 @@ int shadow_aot_profile_parse(const char *text, size_t size, ShadowAotProfileUnit
             else if (n != 0) goto bad;
             have_region = 1;
         } else if (n == 4 && !memcmp(word, "unit", 4) && have_region) {
-            uint64_t offset;
+            uint64_t offset, ic_target = 0;
             n = next_word(line, length, &at, &word);
             if (parse_number(word, n, 16, &offset) || offset >= key.end - key.start) goto bad;
+            n = next_word(line, length, &at, &word);
+            if (n) {
+                if (parse_number(word, n, 16, &ic_target) || ic_target >= key.end - key.start) goto bad;
+            }
             if (used == capacity) {
                 capacity = capacity ? 2 * capacity : 256;
                 ShadowAotProfileUnit *grown = realloc(list, capacity * sizeof(*grown));
                 if (!grown) goto bad;
                 list = grown;
             }
-            list[used++] = (ShadowAotProfileUnit){.key = key, .offset = offset};
+            list[used++] = (ShadowAotProfileUnit){.key = key, .offset = offset, .ic_target = ic_target};
         } else {
             goto bad;
         }

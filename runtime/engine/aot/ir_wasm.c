@@ -148,6 +148,7 @@ int x86_64_wasm_accepts(const ShadowAotImage *image) {
 typedef struct {
     size_t region; // in the regions given
     uint64_t offset;
+    uint64_t ic_target;
     uint32_t order;
     uint32_t freq;
 } Wanted;
@@ -286,7 +287,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
             ++stats->missing;
             continue;
         }
-        wanted[count++] = (Wanted){r, units[u].offset, (uint32_t)u, 1};
+        wanted[count++] = (Wanted){r, units[u].offset, units[u].ic_target, (uint32_t)u, 1};
     }
     qsort(wanted, count, sizeof(*wanted), wanted_order);
     size_t distinct = 0;
@@ -296,6 +297,8 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
         } else {
             wanted[distinct - 1].freq += wanted[i].freq;
             if (wanted[i].order < wanted[distinct - 1].order) wanted[distinct - 1].order = wanted[i].order;
+            if (!wanted[distinct - 1].ic_target && wanted[i].ic_target)
+                wanted[distinct - 1].ic_target = wanted[i].ic_target;
         }
     }
     qsort(wanted, distinct, sizeof(*wanted), wanted_hot_order);
@@ -337,6 +340,8 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
             ++stats->refused;
             continue;
         }
+        if (wanted[i].ic_target && block->term.kind == IR_TERM_JUMP_IND && block->term.hint != IR_HINT_RETURN)
+            block->term.ic_target = region->key.start + wanted[i].ic_target;
         if (!held) {
             held_region = wanted[i].region;
             region_number = shadow_aot_writer_region(&writer, &region->key);
