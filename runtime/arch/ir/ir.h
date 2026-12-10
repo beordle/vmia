@@ -330,5 +330,8 @@ int ir_op_cold_put_applies(const IrBlock *b, uint32_t put, uint32_t at);
 // nothing uses, and compacts the block; then marks the cold operations (IR_OP_COLD). Returns how
 // many operations it removed.
 uint32_t ir_optimize(IrBlock *b);
+// Inter-block dead state-PUT elimination across a module's blocks (especially dead x86 flags across
+// branches/jumps); returns total dead PUTs killed.
+uint32_t ir_optimize_module(IrBlock *blocks, size_t count);
 
 #endif

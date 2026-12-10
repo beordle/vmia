@@ -1264,7 +1264,7 @@ int ir_interp_exec_chain(IrInterp *in, const IrInterpCode *code, void *state, co
         if (executed >= fuel || exit->kind != IR_EXIT_JUMP || code->block->term.no_chain) break;
         uint64_t npc = exit->pc;
         const IrInterpLink *lk = &in->links[(npc ^ (npc >> 12)) & (IR_INTERP_LINKS - 1)];
-        if (!lk->code || lk->pc != npc || lk->code->block->pc != npc) break;
+        if (!lk->code || !lk->code->block || lk->pc != npc || lk->code->block->pc != npc) break;
         code = lk->code;
     }
     if (ran) *ran = executed;

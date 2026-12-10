@@ -715,6 +715,7 @@ int x86_shadow_thread_restore(X86ShadowSpace *engine, X86ThreadState *state, voi
     int error = guest_abi_x86_64.context_decode(&regs, record, size);
     if (error) return error;
     x86_shadow_load_context(state, &regs);
+    memcpy(state->compat_tls, regs.compat_tls, sizeof(state->compat_tls));
     state->fs_base = fs_base;
     return 0;
 }
@@ -4013,6 +4014,7 @@ void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state) {
         .compat_mode = 1,
         .xsave = x86_xsave_area(state), .xsave_size = X86_XSAVE_BYTES, .xsave_features = state->xsave_mask,
     };
+    memcpy(regs->compat_tls, state->compat_tls, sizeof(regs->compat_tls));
 }
 
 void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
@@ -4039,6 +4041,9 @@ void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
     state->guest_tf = (regs->rflags & RFLAGS_TF) != 0;
     state->saved_rflags = regs->rflags & ~(uint64_t)RFLAGS_TF;
     if (regs->cs) state->segment_selectors[1] = regs->cs;
+    if (regs->ss) state->segment_selectors[2] = regs->ss;
+    state->segment_selectors[4] = regs->fs;
+    state->segment_selectors[5] = regs->gs;
     if (state->segment_selectors[1] == X86_USER32_CS) memcpy(state->compat_high, &regs->r8, sizeof(state->compat_high));
 }
 

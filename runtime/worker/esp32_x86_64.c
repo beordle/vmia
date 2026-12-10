@@ -36,6 +36,7 @@
 #include "core/task/sys_task.h"
 #include "core/task/vdso.h"
 #include "core/task/vfork.h"
+#include "core/snapshot/device.h"
 #include "core/snapshot/snapshot.h"
 #include "core/tty/pty.h"
 #include "host/esp32/http_source.h"
@@ -985,7 +986,30 @@ typedef struct {
     Esp32Process *procs[SNAPSHOT_SESSION_LIMIT];
     MmSpace spaces[SNAPSHOT_SESSION_LIMIT];
     Esp32RestoreCtx ctxs[SNAPSHOT_SESSION_LIMIT];
+    KernelSnapshotDeviceInbox dev_inbox;
 } Esp32SessionRestoreHost;
+
+static int esp32_extra_section_cb(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags,
+                                  SnapshotReader *in) {
+    (void)flags;
+    if (type != SNAPSHOT_DEVICE || !in->size || !restore->extra_section_ctx) return 0;
+    return kernel_snapshot_device_inbox_push((KernelSnapshotDeviceInbox *)restore->extra_section_ctx, in);
+}
+
+static int esp32_after_all_cb(void *host, struct KernelSnapshotObject **shared_objects,
+                              char *err_msg, size_t err_cap) {
+    Esp32SessionRestoreHost *h = host;
+    if (!h->dev_inbox.count) return 0;
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    // ESP32 is currently headless/device-less: OPTIONAL devices are skipped cleanly;
+    // REQUIRED devices (e.g. display.wayland) fail fast with a clear diagnostic.
+    int err = kernel_snapshot_device_inbox_restore_all(&h->dev_inbox, &devs, &h->leader->kernel_files,
+                                                       shared_objects, err_msg, err_cap);
+    kernel_snapshot_devices_destroy(&devs);
+    kernel_snapshot_device_inbox_destroy(&h->dev_inbox);
+    return err;
+}
 
 static const KernelSnapshotFileKind esp32_host_kinds[] = {
     {KERNEL_SNAPSHOT_FILE_HOST_STREAM, 0, esp32_stdio_snapshot_restore_cb, NULL},
@@ -1053,6 +1077,8 @@ static int esp32_prepare_member_cb(void *host, unsigned index, uint32_t pid, int
         .remap = "/,/tmp",
         .thread = esp32_restore_thread_cb,
         .host = &h->ctxs[index],
+        .extra_section = esp32_extra_section_cb,
+        .extra_section_ctx = &h->dev_inbox,
         .lazy = lazy,
         .head_read_cap = ESP32_SNAP_HEAD_CAP,
     };
@@ -1168,12 +1194,14 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
     const KernelSnapshotSessionRestoreOps sops = {
         .prepare_member = esp32_prepare_member_cb,
         .finish_member = esp32_finish_member_cb,
+        .after_all = esp32_after_all_cb,
     };
 
     int64_t t_init = host_clock_monotonic_ns();
     int err = kernel_snapshot_session_restore(&worker.lazy_source, &sops, sh, err_msg, sizeof(err_msg));
     if (!err && !worker.stdio.console)
         (void)kernel_pty_attach_console(&worker.instance.instance, &self->files, &worker.stdio.console);
+    kernel_snapshot_device_inbox_destroy(&sh->dev_inbox);
     free(sh);
     if (err) {
         fprintf(stderr, "vmia-esp32: restore failed (%d): %s\n", err, err_msg[0] ? err_msg : "error");

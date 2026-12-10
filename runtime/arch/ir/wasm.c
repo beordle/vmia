@@ -70,7 +70,8 @@ static void name(Buffer *b, const char *text) {
 
 enum {
     T_I32 = 0x7f, T_I64 = 0x7e, T_V128 = 0x7b, T_FUNCREF = 0x70, T_EMPTY = 0x40,
-    OP_UNREACHABLE = 0x00, OP_LOOP = 0x03, OP_IF = 0x04, OP_ELSE = 0x05, OP_END = 0x0b, OP_BR = 0x0c, OP_BR_IF = 0x0d,
+    OP_UNREACHABLE = 0x00, OP_BLOCK = 0x02, OP_LOOP = 0x03, OP_IF = 0x04, OP_ELSE = 0x05, OP_END = 0x0b,
+    OP_BR = 0x0c, OP_BR_IF = 0x0d, OP_BR_TABLE = 0x0e,
     OP_RETURN = 0x0f, OP_CALL = 0x10,
     OP_RETURN_CALL = 0x12, OP_RETURN_CALL_INDIRECT = 0x13, OP_DROP = 0x1a, OP_SELECT = 0x1b, OP_SELECT_T = 0x1c,
     OP_LOCAL_GET = 0x20, OP_LOCAL_SET = 0x21, OP_LOCAL_TEE = 0x22, OP_GLOBAL_GET = 0x23,
@@ -124,7 +125,8 @@ enum {
 // ---- A block's function --------------------------------------------------------------------------------
 
 enum { L_CONTEXT = 0, L_FUEL = 1 };
-enum { TEMP32 = 4, TEMP64 = 8, TEMP128 = 2, STATE_CACHE = 32, HOT_REGS = 8, DEF_SLOTS = 16, TRACE_MAX = 8 };
+enum { TEMP32 = 4, TEMP64 = 8, TEMP128 = 2, STATE_CACHE = 32, HOT_REGS = 12, DEF_SLOTS = 16, TRACE_MAX = 8,
+       CFG_MAX = 8, CFG_MAX_OPS = 256 };
 
 typedef struct {
     uint32_t off;
@@ -153,6 +155,11 @@ typedef struct {
     const uint32_t *hot;
     uint32_t nhot, hot_dirty;
     int self_loop;
+    // Multi-block CFG loop state (when cfg_count > 1):
+    const IrBlock *cfg[CFG_MAX];
+    size_t cfg_count;
+    uint32_t cfg_pc;    // i32 local holding current block index inside cfg[]
+    uint32_t cfg_depth; // relative br depth to OP_LOOP from current block body
     StateSlot state_cache[STATE_CACHE];
     uint32_t state_n;
     DefSlot def[DEF_SLOTS];
@@ -1579,26 +1586,153 @@ static void terminator(Fn *f) {
     }
 }
 
-// The body of block `index`'s function into `out`, fusing up to TRACE_MAX intra-module JUMP blocks.
+static int cfg_index_of(const Fn *f, uint64_t pc) {
+    for (size_t i = 0; i < f->cfg_count; ++i)
+        if (f->cfg[i]->pc == pc) return (int)i;
+    return -1;
+}
+
+static void cfg_jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn, uint32_t extra_depth) {
+    int k = cfg_index_of(f, pc);
+    if (k >= 0) {
+        def_flush(f, 1);
+        i32c(f, k);
+        set(f, f->cfg_pc);
+        op(f, OP_BR);
+        uleb(f->b, f->cfg_depth + extra_depth);
+        return;
+    }
+    jump_to(f, pc, hint, insn);
+}
+
+static void cfg_terminator(Fn *f) {
+    const IrTerm *t = &f->block->term;
+    switch ((IrTermKind)t->kind) {
+    case IR_TERM_BRANCH:
+        value_as(f, t->cond, IR_I32);
+        if_(f, T_EMPTY);
+        cfg_jump_to(f, t->pc, IR_HINT_NONE, t->insn, 1);
+        op(f, OP_END);
+        cfg_jump_to(f, t->pc_false, IR_HINT_NONE, t->insn, 0);
+        break;
+    case IR_TERM_JUMP_IND: {
+        uint32_t target = f->t64[1];
+        value_as(f, t->target, IR_I64), set(f, target);
+        jump_indirect(f, target, t->hint, t->insn);
+        break;
+    }
+    case IR_TERM_SYSCALL:
+        exit_begin(f, t->pc, 0, 0);
+        i64c(f, 0);
+        exit_end(f, IR_EXIT_SYSCALL, 0, 0, 0, t->insn);
+        break;
+    case IR_TERM_TRAP:
+        exit_begin(f, t->pc, 0, 0);
+        i64c(f, t->info);
+        exit_end(f, IR_EXIT_TRAP, t->trap, 0, 0, t->insn);
+        break;
+    default: // IR_TERM_JUMP
+        cfg_jump_to(f, t->pc, IR_HINT_NONE, t->insn, 0);
+        break;
+    }
+}
+
+// Discovers a compact multi-block loop rooted at `blocks[index]` (2..CFG_MAX blocks, total ops <=
+// CFG_MAX_OPS) where every kept block can reach `blocks[index]` along intra-module edges.
+static size_t build_loop_cfg(const Fn *f, size_t index, const IrBlock *out[CFG_MAX]) {
+    const IrBlock *root = f->blocks[index];
+    if (root->bulk.kind != IR_BULK_NONE) return 0;
+    // Single-block self-loop is already emitted tighter without br_table.
+    if (root->term.kind == IR_TERM_BRANCH && root->term.pc == root->pc) return 0;
+
+    const IrBlock *cand[CFG_MAX];
+    size_t ncand = 1;
+    size_t ops = root->nops;
+    cand[0] = root;
+    for (size_t q = 0; q < ncand; ++q) {
+        const IrTerm *tm = &cand[q]->term;
+        uint64_t succs[2];
+        size_t nsucc = 0;
+        if (tm->kind == IR_TERM_JUMP) succs[nsucc++] = tm->pc;
+        else if (tm->kind == IR_TERM_BRANCH) succs[nsucc++] = tm->pc, succs[nsucc++] = tm->pc_false;
+        for (size_t s = 0; s < nsucc && ncand < CFG_MAX; ++s) {
+            int64_t to = block_at(f, succs[s]);
+            if (to < 0) continue;
+            const IrBlock *nb = f->blocks[to];
+            if (nb->bulk.kind != IR_BULK_NONE) continue;
+            int seen = 0;
+            for (size_t j = 0; j < ncand; ++j)
+                if (cand[j] == nb) seen = 1;
+            if (seen) continue;
+            if (ops + nb->nops > CFG_MAX_OPS) continue;
+            cand[ncand++] = nb;
+            ops += nb->nops;
+        }
+    }
+    if (ncand < 2) return 0;
+
+    // Backwards reachability to cand[0]: keep only blocks that actually lie on a cycle to cand[0].
+    uint32_t reach = 0;
+    for (size_t i = 1; i < ncand; ++i) {
+        const IrTerm *tm = &cand[i]->term;
+        if ((tm->kind == IR_TERM_JUMP && tm->pc == root->pc) ||
+            (tm->kind == IR_TERM_BRANCH && (tm->pc == root->pc || tm->pc_false == root->pc)))
+            reach |= 1u << i;
+    }
+    if (!reach) return 0;
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (size_t i = 1; i < ncand; ++i) {
+            if (reach & (1u << i)) continue;
+            const IrTerm *tm = &cand[i]->term;
+            for (size_t j = 1; j < ncand; ++j) {
+                if (!(reach & (1u << j))) continue;
+                uint64_t tpc = cand[j]->pc;
+                if ((tm->kind == IR_TERM_JUMP && tm->pc == tpc) ||
+                    (tm->kind == IR_TERM_BRANCH && (tm->pc == tpc || tm->pc_false == tpc))) {
+                    reach |= 1u << i;
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+    }
+    size_t n = 0;
+    out[n++] = cand[0];
+    for (size_t i = 1; i < ncand; ++i)
+        if (reach & (1u << i)) out[n++] = cand[i];
+    return n >= 2 ? n : 0;
+}
+
+// The body of block `index`'s function into `out`: either a multi-block loop CFG (OP_LOOP +
+// OP_BR_TABLE) or up to TRACE_MAX fused intra-module JUMP blocks.
 static int function(const IrBlock *const *blocks, const uint32_t *order, size_t count, size_t index,
                     const uint32_t *hot, uint32_t nhot, Buffer *out, const char **why) {
     Fn f = {.b = out, .block = blocks[index], .blocks = blocks, .order = order, .count = count,
             .hot = hot, .nhot = nhot, .hot_dirty = nhot ? ((1u << nhot) - 1u) : 0};
     const IrBlock *trace[TRACE_MAX];
     size_t ntrace = 1, total_nops = 0;
-    trace[0] = blocks[index];
-    while (ntrace < TRACE_MAX) {
-        const IrBlock *last = trace[ntrace - 1];
-        if (last->term.kind != IR_TERM_JUMP || last->bulk.kind != IR_BULK_NONE) break;
-        int64_t to = block_at(&f, last->term.pc);
-        if (to < 0) break;
-        const IrBlock *next = blocks[to];
-        if (next->bulk.kind != IR_BULK_NONE) break;
-        int seen = 0;
-        for (size_t t = 0; t < ntrace; ++t)
-            if (trace[t] == next) seen = 1;
-        if (seen) break;
-        trace[ntrace++] = next;
+    size_t ncfg = build_loop_cfg(&f, index, f.cfg);
+    if (ncfg >= 2) {
+        f.cfg_count = ncfg;
+        ntrace = ncfg;
+        for (size_t t = 0; t < ncfg; ++t) trace[t] = f.cfg[t];
+    } else {
+        trace[0] = blocks[index];
+        while (ntrace < TRACE_MAX) {
+            const IrBlock *last = trace[ntrace - 1];
+            if (last->term.kind != IR_TERM_JUMP || last->bulk.kind != IR_BULK_NONE) break;
+            int64_t to = block_at(&f, last->term.pc);
+            if (to < 0) break;
+            const IrBlock *next = blocks[to];
+            if (next->bulk.kind != IR_BULK_NONE) break;
+            int seen = 0;
+            for (size_t t = 0; t < ntrace; ++t)
+                if (trace[t] == next) seen = 1;
+            if (seen) break;
+            trace[ntrace++] = next;
+        }
     }
     for (size_t t = 0; t < ntrace; ++t) total_nops += trace[t]->nops;
     uint32_t *local = malloc((total_nops ? total_nops : 1) * sizeof(*local));
@@ -1606,9 +1740,26 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         *why = "out of memory";
         return -1;
     }
+    int self_loop = !f.cfg_count && trace[ntrace - 1]->term.kind == IR_TERM_BRANCH &&
+                    trace[ntrace - 1]->term.pc == trace[0]->pc;
+    f.self_loop = self_loop;
+    uint32_t load_ops = (self_loop && trace[0]->bulk.kind == IR_BULK_COPY) ? 1u : 0u;
+    uint32_t store_ops = (self_loop && trace[0]->bulk.kind != IR_BULK_NONE) ? 1u : 0u;
+    for (size_t t = 0; t < ntrace; ++t) {
+        for (uint32_t i = 0; i < trace[t]->nops; ++i) {
+            IrOpcode k = (IrOpcode)trace[t]->ops[i].op;
+            if (k == IR_LOAD || k == IR_LOAD_STATE || k == IR_ATOMIC_RMW || k == IR_CMPXCHG) ++load_ops;
+            if (k == IR_STORE || k == IR_STORE_STATE || k == IR_ATOMIC_RMW || k == IR_CMPXCHG) ++store_ops;
+        }
+    }
+    int uses_load = load_ops > 0;
+    int uses_store = store_ops > 0;
+
     // Locals: the parameters (context, fuel, hot[0..nhot-1]), then the i32s (state, load, store,
-    // slot, off, temporaries, values), the i64s (temporaries, values), the v128s (temporaries, values).
-    uint32_t n32 = 5 + TEMP32, n64 = TEMP64, n128 = TEMP128;
+    // slot, off, [cfg_pc], temporaries, values), the i64s (temporaries, values), the v128s.
+    uint32_t n32 = 5 + (f.cfg_count ? 1u : 0u) + TEMP32;
+    uint32_t n64 = TEMP64;
+    uint32_t n128 = TEMP128;
     for (size_t t = 0; t < ntrace; ++t) {
         for (uint32_t i = 0; i < trace[t]->nops; ++i) {
             IrType ty = (IrType)trace[t]->ops[i].ty;
@@ -1620,6 +1771,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     }
     uint32_t next32 = 2 + nhot, next64 = 2 + nhot + n32, next128 = 2 + nhot + n32 + n64;
     f.state = next32++, f.load = next32++, f.store = next32++, f.slot = next32++, f.off = next32++;
+    if (f.cfg_count) f.cfg_pc = next32++;
     for (int t = 0; t < TEMP32; ++t) f.t32[t] = next32++;
     for (int t = 0; t < TEMP64; ++t) f.t64[t] = next64++;
     for (int t = 0; t < TEMP128; ++t) f.t128[t] = next128++;
@@ -1633,58 +1785,85 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     uleb(out, n32), put(out, T_I32);
     uleb(out, n64), put(out, T_I64);
     uleb(out, n128), put(out, T_V128);
-    int self_loop = trace[ntrace - 1]->term.kind == IR_TERM_BRANCH && trace[ntrace - 1]->term.pc == trace[0]->pc;
-    f.self_loop = self_loop;
-    int uses_load = (self_loop && trace[0]->bulk.kind == IR_BULK_COPY);
-    int uses_store = (self_loop && trace[0]->bulk.kind != IR_BULK_NONE);
-    for (size_t t = 0; t < ntrace && (!uses_load || !uses_store); ++t) {
-        for (uint32_t i = 0; i < trace[t]->nops; ++i) {
-            IrOpcode k = (IrOpcode)trace[t]->ops[i].op;
-            if (k == IR_LOAD || k == IR_LOAD_STATE || k == IR_ATOMIC_RMW || k == IR_CMPXCHG) uses_load = 1;
-            if (k == IR_STORE || k == IR_STORE_STATE || k == IR_ATOMIC_RMW || k == IR_CMPXCHG) uses_store = 1;
-        }
-    }
     get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, state)), set(&f, f.state);
     if (uses_load)
         get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, load)), set(&f, f.load);
     if (uses_store)
         get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, store)), set(&f, f.store);
-    if (self_loop) op(&f, OP_LOOP), put(out, T_EMPTY);
+
     int failed = 0;
-    for (size_t t = 0, off_l = 0; t < ntrace && !failed; off_l += trace[t]->nops, ++t) {
-        f.block = trace[t];
-        f.local = local + off_l;
-        // Fuel: check once at trace entry (and every backedge of a self-loop).
-        if (t == 0) {
-            if (ntrace == 1) {
-                get(&f, L_FUEL), op(&f, OP_I32_EQZ);
-                if_(&f, T_EMPTY);
-                exit_begin(&f, trace[0]->pc, 0, 0);
-                i64c(&f, 0);
-                exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
-                op(&f, OP_END);
-                if (self_loop && trace[0]->bulk.kind != IR_BULK_NONE) emit_bulk_rep(&f, &trace[0]->bulk);
-                get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
-            } else {
-                get(&f, L_FUEL), i32c(&f, (int32_t)ntrace), op(&f, OP_I32_LT_S);
-                if_(&f, T_EMPTY);
-                get(&f, L_FUEL), op(&f, OP_I32_EQZ);
-                if_(&f, T_EMPTY);
-                exit_begin(&f, trace[0]->pc, 0, 0);
-                i64c(&f, 0);
-                exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
-                op(&f, OP_END);
-                i32c(&f, (int32_t)ntrace), set(&f, L_FUEL);
-                op(&f, OP_END);
-                get(&f, L_FUEL), i32c(&f, (int32_t)ntrace), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+    if (f.cfg_count >= 2) {
+        // Multi-block loop CFG: loop { block B_{n-1} { ... block B_0 { get cfg_pc; br_table 0..n-1 0 } ... } }
+        i32c(&f, 0), set(&f, f.cfg_pc);
+        op(&f, OP_LOOP), put(out, T_EMPTY);
+        for (size_t b = 0; b < f.cfg_count; ++b) op(&f, OP_BLOCK), put(out, T_EMPTY);
+        get(&f, f.cfg_pc);
+        op(&f, OP_BR_TABLE);
+        uleb(out, f.cfg_count);
+        for (size_t b = 0; b < f.cfg_count; ++b) uleb(out, b);
+        uleb(out, 0); // default target
+        for (size_t t = 0, off_l = 0; t < f.cfg_count && !failed; off_l += trace[t]->nops, ++t) {
+            op(&f, OP_END); // end block B_t -> target of br_table entry t
+            f.block = trace[t];
+            f.local = local + off_l;
+            f.state_n = 0;
+            f.ndef = 0;
+            f.cfg_depth = (uint32_t)(f.cfg_count - 1 - t);
+            get(&f, L_FUEL), op(&f, OP_I32_EQZ);
+            if_(&f, T_EMPTY);
+            exit_begin(&f, trace[t]->pc, 0, 0);
+            i64c(&f, 0);
+            exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+            op(&f, OP_END);
+            get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+            for (uint32_t i = 0; i < trace[t]->nops && !failed; ++i) failed = operation(&f, i) != 0;
+            if (!failed) {
+                cfg_terminator(&f);
+                op(&f, OP_UNREACHABLE);
             }
         }
-        for (uint32_t i = 0; i < trace[t]->nops && !failed; ++i) failed = operation(&f, i) != 0;
-    }
-    if (!failed) {
-        terminator(&f);
-        op(&f, OP_UNREACHABLE); // every way out returns
-        op(&f, OP_END);
+        if (!failed) {
+            op(&f, OP_END); // end OP_LOOP
+            op(&f, OP_UNREACHABLE);
+            op(&f, OP_END); // end function
+        }
+    } else {
+        if (self_loop) op(&f, OP_LOOP), put(out, T_EMPTY);
+        for (size_t t = 0, off_l = 0; t < ntrace && !failed; off_l += trace[t]->nops, ++t) {
+            f.block = trace[t];
+            f.local = local + off_l;
+            // Fuel: check once at trace entry (and every backedge of a self-loop).
+            if (t == 0) {
+                if (ntrace == 1) {
+                    get(&f, L_FUEL), op(&f, OP_I32_EQZ);
+                    if_(&f, T_EMPTY);
+                    exit_begin(&f, trace[0]->pc, 0, 0);
+                    i64c(&f, 0);
+                    exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+                    op(&f, OP_END);
+                    if (self_loop && trace[0]->bulk.kind != IR_BULK_NONE) emit_bulk_rep(&f, &trace[0]->bulk);
+                    get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+                } else {
+                    get(&f, L_FUEL), i32c(&f, (int32_t)ntrace), op(&f, OP_I32_LT_S);
+                    if_(&f, T_EMPTY);
+                    get(&f, L_FUEL), op(&f, OP_I32_EQZ);
+                    if_(&f, T_EMPTY);
+                    exit_begin(&f, trace[0]->pc, 0, 0);
+                    i64c(&f, 0);
+                    exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+                    op(&f, OP_END);
+                    i32c(&f, (int32_t)ntrace), set(&f, L_FUEL);
+                    op(&f, OP_END);
+                    get(&f, L_FUEL), i32c(&f, (int32_t)ntrace), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+                }
+            }
+            for (uint32_t i = 0; i < trace[t]->nops && !failed; ++i) failed = operation(&f, i) != 0;
+        }
+        if (!failed) {
+            terminator(&f);
+            op(&f, OP_UNREACHABLE); // every way out returns
+            op(&f, OP_END);
+        }
     }
     free(local);
     if (failed) *why = f.why ? f.why : "an operation the WebAssembly back end has no code for";

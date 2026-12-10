@@ -176,6 +176,7 @@ struct WasmProcess {
     struct AotMapping *aot_maps;
     size_t aot_map_count, aot_map_capacity;
     IrWasmJump *jumps;
+    uint8_t jumps_compat;
     IrWasmContext aot_ctx;
     uint64_t aot_ctx_gen;
     int aot_ctx_valid;
@@ -278,7 +279,7 @@ static void finish(int status) {
 // at a time (vmia_aot_pending, then vmia_aot_build in a module that need not run anything).
 
 enum {
-    AOT_MAPPING_IMAGES = 16, // the images a mapping looks in: base + incremental JIT chunks
+    AOT_MAPPING_IMAGES = 256, // the images a mapping looks in: base + incremental JIT chunks
 };
 
 typedef struct AotMapping {
@@ -317,6 +318,7 @@ typedef struct {
     unsigned char *copy; // the source, when it is the module's copy
     uint32_t *units;
     size_t count, capacity, handed;
+    uint32_t hits; // runtime interpreter heat since last JIT handoff
     uint32_t *set; // open addressing: offset + 1, 0 empty; set_mask + 1 slots
     size_t set_mask;
 } AotProfileRegion;
@@ -620,10 +622,13 @@ static void code_changed(void *context, uint64_t start, uint64_t size) {
 static const WasmCodeWatch code_watch = {.mapped = code_mapped, .changed = code_changed};
 
 // The mapping at `pc`, with the images that have its region as they are now.
-static AotMapping *mapping_at(WasmProcess *self, uint64_t pc) {
+static AotMapping *mapping_at(WasmProcess *self, uint64_t pc, int compat) {
+    uint64_t want = compat ? 1 : 0;
     AotMapping *m = NULL;
     for (size_t i = 0; i < self->aot_map_count && !m; ++i)
-        if (pc >= self->aot_maps[i].key.start && pc < self->aot_maps[i].key.end) m = &self->aot_maps[i];
+        if (pc >= self->aot_maps[i].key.start && pc < self->aot_maps[i].key.end &&
+            self->aot_maps[i].key.identity[5] == want)
+            m = &self->aot_maps[i];
     if (!m || m->generation == aot.generation) return m;
     m->generation = aot.generation;
     m->found_count = 0;
@@ -659,7 +664,7 @@ static int unit_set_has(const AotProfileRegion *region, uint32_t offset) {
 }
 
 // Registers an anonymous/JIT executable region so its hot blocks can be compiled by AOT/JIT.
-static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc) {
+static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc, int compat) {
     size_t idx = 0;
     const GuestMemory *memory = &self->space.memory;
     if (!mm_find_region(memory, pc, &idx)) return NULL;
@@ -673,6 +678,7 @@ static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc) {
     sha256(copy, (size_t)size, content.sha256);
     AotMapping mapping = {.key = shadow_share_content_key(&content, r->start.value, size, 0),
                           .generation = aot.generation - 1};
+    mapping.key.identity[5] = compat ? 1 : 0;
     AotProfileRegion *region = profile_region(&mapping.key);
     if (!region && (region = profile_region_add(&mapping.key))) {
         region->copy = copy;
@@ -691,18 +697,18 @@ static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc) {
         self->aot_maps = grown, self->aot_map_capacity = capacity;
     }
     self->aot_maps[self->aot_map_count++] = mapping;
-    return mapping_at(self, pc);
+    return mapping_at(self, pc, compat);
 }
 
 // A block at `pc` the interpreter is to run, for the profile: unless an image has it.
-static void profile_block(WasmProcess *self, uint64_t pc) {
+static void profile_block(WasmProcess *self, uint64_t pc, int compat) {
     if (aot.jit_threshold) {
         uint8_t *h = &aot.jit_hits[(pc >> 2) & 4095];
         if (*h < 255) ++*h;
         if (*h < aot.jit_threshold) return;
     }
-    AotMapping *m = mapping_at(self, pc);
-    if (!m && !(m = jit_register_region(self, pc))) return;
+    AotMapping *m = mapping_at(self, pc, compat);
+    if (!m && !(m = jit_register_region(self, pc, compat))) return;
     for (size_t k = 0; k < m->found_count; ++k) {
         AotImage *im;
         if (image_entry(m, pc, k, &im)) return;
@@ -711,6 +717,7 @@ static void profile_block(WasmProcess *self, uint64_t pc) {
     AotProfileRegion *region = profile_region(&m->key);
     if (!region && !(region = profile_region_add(&m->key))) return;
     if (!region->source) region->source = m->source, region->source_size = m->source_size;
+    ++region->hits;
     if (unit_set_has(region, offset)) return;
     if (region->count == region->capacity) {
         size_t capacity = region->capacity ? 2 * region->capacity : 256;
@@ -767,11 +774,19 @@ WASM_EXPORT("vmia_aot_profile") size_t vmia_aot_profile(char *out, size_t size) 
 // size, and the name of the CPU baseline the instance runs (vmia_aot_build's `cpu`). They count as
 // handed over. 1, or 0 when no region has that many.
 WASM_EXPORT("vmia_aot_pending") int vmia_aot_pending(uint32_t *out, uint32_t at_least) {
+    uint32_t min_batch = at_least ? at_least : 1;
     AotProfileRegion *best = NULL;
     for (size_t r = 0; r < aot.region_count; ++r) {
         AotProfileRegion *region = &aot.regions[r];
-        if (region->source && region->count - region->handed >= (at_least ? at_least : 1) &&
-            (!best || region->count - region->handed > best->count - best->handed))
+        if (!region->source) continue;
+        size_t pending = region->count - region->handed;
+        if (!pending) continue;
+        // Hot-first JIT: compile immediately if either batch threshold is reached OR a smaller
+        // set of hot blocks (>= 16) has accumulated significant runtime heat (>= 2048 hits).
+        int ready = (pending >= min_batch) || (pending >= 16 && region->hits >= 2048);
+        if (!ready) continue;
+        if (!best || region->hits > best->hits ||
+            (region->hits == best->hits && pending > best->count - best->handed))
             best = region;
     }
     if (!best) return 0;
@@ -786,6 +801,7 @@ WASM_EXPORT("vmia_aot_pending") int vmia_aot_pending(uint32_t *out, uint32_t at_
     free(units);
     if (!text) return 0;
     best->handed = best->count;
+    best->hits = 0;
     out[0] = (uint32_t)(uintptr_t)text;
     out[1] = (uint32_t)length;
     out[2] = (uint32_t)(uintptr_t)best->source;
@@ -898,11 +914,16 @@ static void aot_prefill_region(WasmProcess *self, const AotImage *im, uint32_t r
 }
 
 // The table's function of an image's block at `pc`, or 0: none, or not loaded yet.
-static uint32_t aot_function(WasmProcess *self, uint64_t pc) {
+static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
+    if (self->jumps_compat != (uint8_t)compat) {
+        for (size_t i = 0; i < JUMP_SLOTS; ++i)
+            self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
+        self->jumps_compat = (uint8_t)compat;
+    }
     uint32_t idx = ir_wasm_jump_slot(pc, JUMP_SLOTS - 1);
     IrWasmJump *slot = &self->jumps[idx];
     if (slot->pc == pc) return slot->function;
-    AotMapping *m = mapping_at(self, pc);
+    AotMapping *m = mapping_at(self, pc, compat);
     if (!m) return 0;
     for (size_t k = 0; k < m->found_count; ++k) {
         AotImage *im;
@@ -1017,7 +1038,7 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
         fuel = self->aot_ctx.fuel;
         if (self->aot_ctx.exit.kind != IR_EXIT_JUMP || fuel <= 0 || worker.lazy_pending) break;
         if (t->s.compat) t->s.rip = (uint32_t)t->s.rip;
-        function = aot_function(self, t->s.rip);
+        function = aot_function(self, t->s.rip, t->s.compat != 0);
         if (!function) {
             aot_running = NULL;
             return AOT_INTERPRET;
@@ -1083,7 +1104,7 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
     // The profile has where each run of its code starts: where a block of the image (made
     // ahead of time, one block a run) would.
     if (aot.profiling && !aot.jit_threshold)
-        for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc);
+        for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, 0);
     return 0;
 }
 
@@ -1092,7 +1113,7 @@ static int lift_compat(void *ctx, IrBlock *b, uint64_t pc) {
     X86LiftOptions options = {.policy = &worker.isa, .superblock = 1, .compat = 1};
     if (x86_lift_block(b, pc, &source, &options) || worker.lazy_pending) return -1;
     if (aot.profiling && !aot.jit_threshold)
-        for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc);
+        for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, 1);
     return 0;
 }
 
@@ -1142,6 +1163,14 @@ static uint64_t read_tsc(void *ctx) {
 static void save_regs(WasmThread *t) {
     nommu_x86_save_regs(&t->s, t->xsave, &t->regs);
     t->regs.cs = t->s.compat ? 0x23 : 0x33;
+    memset(t->regs.compat_tls, 0, sizeof(t->regs.compat_tls));
+    for (int i = 0; i < 3; ++i) {
+        if (t->s.gdt_tls[i]) {
+            t->regs.compat_tls[i][0] = t->s.gdt_tls[i];
+            t->regs.compat_tls[i][1] = 0xfffffu;
+            t->regs.compat_tls[i][2] = 0x51u; // 32-bit, limit_in_pages, useable
+        }
+    }
 }
 static void load_regs(WasmThread *t) {
     nommu_x86_load_regs(&t->s, &t->regs);
@@ -1312,7 +1341,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
         }
         int compat = t->s.compat != 0;
         if (compat) t->s.rip = (uint32_t)t->s.rip;
-        uint32_t function = (aot.image_count && !aot.off) ? aot_function(self, t->s.rip) : 0;
+        uint32_t function = (aot.image_count && !aot.off) ? aot_function(self, t->s.rip, compat) : 0;
         int kind = AOT_INTERPRET;
         if (function) {
             int ran = 1;
@@ -1330,7 +1359,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 fprintf(stderr, "vmia: no memory for the interpreter's block at %#llx\n", (unsigned long long)pc);
                 abort();
             }
-            if (aot.profiling && aot.jit_threshold) profile_block(self, pc);
+            if (aot.profiling && aot.jit_threshold) profile_block(self, pc, compat);
             uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
             if (t->interp.tlb_gen != gen) {
                 ir_interp_invalidate(&t->interp);
@@ -1399,8 +1428,8 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 call_from_regs(t);
                 uint64_t nr = t->call.number;
                 end = system_call(t);
-                if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 30 || nr == 56 || nr == 57 ||
-                    nr == 58 || nr == 59 || nr == 67 || nr == 322)
+                if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 28 || nr == 30 || nr == 56 ||
+                    nr == 57 || nr == 58 || nr == 59 || nr == 67 || nr == 322)
                     invalidate(self, 0, 0);
             }
         } else if (kind == X86_EXIT_TRAP) {
@@ -2030,10 +2059,12 @@ static uint64_t wasm_snapshot_description_key(const GuestFdResource *file) {
 static int wasm_extra_save_cb(void *host, SnapshotWriter *out) {
     (void)host;
     if (!worker.display) return 0;
-    snapshot_begin(out, SNAPSHOT_WAYLAND, 0);
-    int err = wayland_kernel_snapshot_save(worker.display, out);
-    if (err) snapshot_cancel(out);
-    else snapshot_end(out);
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    KernelSnapshotDevice wl_dev = wayland_kernel_snapshot_device(worker.display, RUN_DISPLAY_WAYLAND);
+    int err = kernel_snapshot_devices_add(&devs, &wl_dev);
+    if (!err) err = kernel_snapshot_devices_save(&devs, out);
+    kernel_snapshot_devices_destroy(&devs);
     return err;
 }
 
@@ -2234,8 +2265,7 @@ struct WasmSessionRestoreHost {
     MmSpace spaces[SNAPSHOT_SESSION_LIMIT];
     WasmRestoreCtx ctxs[SNAPSHOT_SESSION_LIMIT];
     unsigned restored_count;
-    unsigned char *wayland_buf;
-    size_t wayland_size;
+    KernelSnapshotDeviceInbox dev_inbox;
 };
 
 static const KernelSnapshotFileKind wasm_host_kinds[] = {
@@ -2245,29 +2275,33 @@ static const KernelSnapshotFileKind wasm_host_kinds[] = {
 
 static int wasm_extra_section_cb(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags, SnapshotReader *in) {
     (void)flags;
-    if (type != SNAPSHOT_WAYLAND) return 0;
+    if (type != SNAPSHOT_DEVICE) return 0;
     WasmRestoreCtx *ctx = restore->host;
     WasmSessionRestoreHost *h = ctx ? ctx->session_host : NULL;
-    if (!h || h->wayland_buf || !in->size) return 0;
-    h->wayland_buf = malloc(in->size);
-    if (!h->wayland_buf) return -LINUX_ENOMEM;
-    memcpy(h->wayland_buf, in->data, in->size);
-    h->wayland_size = in->size;
-    return 0;
+    if (!h || !in->size) return 0;
+    return kernel_snapshot_device_inbox_push(&h->dev_inbox, in);
 }
 
-static void wasm_after_all_cb(void *host, struct KernelSnapshotObject **shared_objects) {
+static int wasm_after_all_cb(void *host, struct KernelSnapshotObject **shared_objects,
+                             char *err_msg, size_t err_cap) {
     WasmSessionRestoreHost *h = host;
-    if (!h->wayland_buf || !h->wayland_size) return;
-    if (!worker.display) (void)start_display(h->leader);
+    if (!h->dev_inbox.count) return 0;
+    if (!worker.display && kernel_snapshot_device_inbox_has_type(&h->dev_inbox, "display.wayland"))
+        (void)start_display(h->leader);
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    int err = 0;
     if (worker.display) {
-        SnapshotReader wr = {.data = h->wayland_buf, .size = h->wayland_size};
-        int werr = wayland_kernel_snapshot_restore(worker.display, &h->leader->kernel_files, shared_objects, &wr);
-        if (werr) fprintf(stderr, "vmia: wayland restore warning (%d)\n", werr);
+        KernelSnapshotDevice wl_dev = wayland_kernel_snapshot_device(worker.display, RUN_DISPLAY_WAYLAND);
+        err = kernel_snapshot_devices_add(&devs, &wl_dev);
     }
-    free(h->wayland_buf);
-    h->wayland_buf = NULL;
-    h->wayland_size = 0;
+    if (!err) {
+        err = kernel_snapshot_device_inbox_restore_all(&h->dev_inbox, &devs, &h->leader->kernel_files,
+                                                       shared_objects, err_msg, err_cap);
+    }
+    kernel_snapshot_devices_destroy(&devs);
+    kernel_snapshot_device_inbox_destroy(&h->dev_inbox);
+    return err;
 }
 
 static int wasm_prepare_member_cb(void *host, unsigned index, uint32_t pid, int is_leader,
@@ -2372,6 +2406,9 @@ static int wasm_finish_member_cb(void *host, unsigned index, uint32_t pid, int i
             snprintf(err_msg, err_cap, "cannot decode snapshot thread registers");
             return dec_err;
         }
+        if ((t->regs.cs & 0xffff) == 0x23 || (t->regs.cs & 0xffff) == 0x33)
+            t->s.compat = (t->regs.cs & 0xffff) == 0x23;
+        for (int g = 0; g < 3; ++g) t->s.gdt_tls[g] = t->regs.compat_tls[g][0];
         proc->live_threads++;
         kernel_task_link(&t->task);
         kernel_sched_add(&worker.sched, &t->sched, &t->task);
@@ -2427,7 +2464,7 @@ static int restore_wasm_snapshot(WasmProcess *self, const RunSpec *spec) {
             }
         }
     }
-    free(h->wayland_buf);
+    kernel_snapshot_device_inbox_destroy(&h->dev_inbox);
     free(h);
     free(remap);
     if (err) {

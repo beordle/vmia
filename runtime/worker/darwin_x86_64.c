@@ -95,6 +95,8 @@ static struct {
     PosixSnapshotLazyHost *lazy_host;
     PosixSnapshotFileSource *lazy_file;
     SnapshotHttpSource *lazy_http;
+    DarwinGui *gui;
+    KernelSnapshotDeviceInbox dev_inbox;
 } worker;
 
 static _Alignas(64) X86Thread main_thread;
@@ -495,6 +497,51 @@ static void thread_state(void *host, KernelTask *task, KernelSnapshotThread *out
     out->clear_child_tid = thread->clear_tid;
 }
 
+static int darwin_extra_save_cb(void *host, SnapshotWriter *out) {
+    (void)host;
+    if (!worker.gui) return 0;
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    KernelSnapshotDevice gui_dev = darwin_gui_snapshot_device(worker.gui);
+    int err = kernel_snapshot_devices_add(&devs, &gui_dev);
+    if (!err) err = kernel_snapshot_devices_save(&devs, out);
+    kernel_snapshot_devices_destroy(&devs);
+    return err;
+}
+
+static int darwin_extra_section_cb(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags,
+                                   SnapshotReader *in) {
+    (void)restore;
+    (void)flags;
+    if (type != SNAPSHOT_DEVICE || !in->size) return 0;
+    return kernel_snapshot_device_inbox_push(&worker.dev_inbox, in);
+}
+
+static int darwin_restore_devices(KernelSnapshotRestore *restore) {
+    if (!worker.dev_inbox.count) return 0;
+    KernelProcess *process = darwin_guest_process();
+    if (!worker.gui && kernel_snapshot_device_inbox_has_type(&worker.dev_inbox, "display.wayland")) {
+        char why[160] = "cannot initialize headless display";
+        worker.gui = darwin_gui_start("headless", process->instance, process->files,
+                                      debug_option("wayland") != NULL, why, sizeof(why));
+    }
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    int err = 0;
+    if (worker.gui) {
+        KernelSnapshotDevice gui_dev = darwin_gui_snapshot_device(worker.gui);
+        err = kernel_snapshot_devices_add(&devs, &gui_dev);
+    }
+    if (!err) {
+        err = kernel_snapshot_device_inbox_restore_all(&worker.dev_inbox, &devs, process->files,
+                                                       &restore->objects, restore->message,
+                                                       sizeof(restore->message));
+    }
+    kernel_snapshot_devices_destroy(&devs);
+    kernel_snapshot_device_inbox_destroy(&worker.dev_inbox);
+    return err;
+}
+
 // DarwinSnapshotEngine.prepare.
 static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
     *memory = darwin_x86_memory_view(&worker.space);
@@ -504,6 +551,7 @@ static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
     save->brk = worker.space.brk;
     save->thread_state = thread_state;
     save->read_file_page = darwin_guest_read_page;
+    save->extra_save = worker.gui ? darwin_extra_save_cb : NULL;
     save->compress_blocks = 1;
     return NULL;
 }
@@ -539,6 +587,7 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
     MmSpace memory = darwin_x86_memory_view(&worker.space);
     KernelSnapshotRestore restore = {.memory = &memory, .host_cpu = &host, .translator = &x86_isa_translator,
                                     .remap = start->remap, .thread = restore_thread, .host = threads,
+                                    .extra_section = darwin_extra_section_cb,
                                     .open_base_source = snapshot_http_open_base_source};
     int multi = start->restore_member_count > 1;
     Instance *inst = darwin_guest_process()->instance;
@@ -749,7 +798,10 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
         error = kernel_snapshot_restore(&restore, data, size);
         munmap(data, size);
     }
+    if (!error && threads->count && (!multi || start->restore_member == 0))
+        error = darwin_restore_devices(&restore);
     if (error || !threads->count) {
+        kernel_snapshot_device_inbox_destroy(&worker.dev_inbox);
         if (worker.lazy) {
             snapshot_lazy_destroy(worker.lazy);
             posix_snapshot_lazy_host_destroy(worker.lazy_host);
@@ -900,9 +952,9 @@ int darwin_worker_main(const WorkerStart *start) {
     }
     if (start->gui) {
         char why[160] = "cannot initialize display";
-        if (!darwin_gui_start(start->gui, process->instance, process->files,
-                              debug_option("wayland") != NULL, why, sizeof(why)))
-            return report(why);
+        worker.gui = darwin_gui_start(start->gui, process->instance, process->files,
+                                      debug_option("wayland") != NULL, why, sizeof(why));
+        if (!worker.gui) return report(why);
     }
     if (restoring) return restore_main(start, snapshots);
     if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");

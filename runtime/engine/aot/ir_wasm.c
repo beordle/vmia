@@ -320,6 +320,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     for (size_t i = 0; i <= distinct && !failed; ++i) {
         // A module ends with its region, or when it is full.
         if (held && (i == distinct || wanted[i].region != held_region || held == IR_WASM_MODULE_BLOCKS)) {
+            ir_optimize_module(blocks, held);
             for (size_t k = 0; k < held; ++k) list[k] = &blocks[k];
             if (add_module(&writer, fingerprint_number, region_number, list, held, out, stats, why)) failed = 1;
             held = 0;
@@ -328,6 +329,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
         const AotRegion *region = &regions[wanted[i].region];
         X86LiftSource source = {(void *)region, region_fetch};
         X86LiftOptions block_lift = lift;
+        block_lift.compat = region->key.identity[5] != 0;
         IrBlock *block = &blocks[held];
         char problem[160];
         if (x86_lift_block(block, region->key.start + wanted[i].offset, &source, &block_lift) ||
