@@ -2912,12 +2912,16 @@ static int darwin_mach_send_wait(KernelTask *task, const DarwinHost *darwin,
     }
     void *body = complex ? memcpy(original + length, original, length) : original;
     int result = darwin_mach_send_channel(task, darwin, port, header, body, length);
-    if (result != -LINUX_EAGAIN || ((options & MACH_SEND_TIMEOUT) && !timeout)) goto out;
+    if (result != -LINUX_EAGAIN) goto out;
     Instance *instance = task->process->instance;
     if (!instance || !instance->events || !instance->wake || !darwin->unlock_before_wait || !darwin->lock_after_wait)
         goto out;
 
-    const int64_t deadline = options & MACH_SEND_TIMEOUT ? kernel_clock_monotonic_ns() + (int64_t)timeout * 1000000 : -1;
+    // libxpc uses MACH_SEND_TIMEOUT with timeout=0 and relies on MACH_NOTIFY_SEND_POSSIBLE
+    // to retry when MACH_SEND_TIMED_OUT is returned. Wait briefly on channel_space so a
+    // transient global pool dip does not deadlock libxpc waiting for SEND_POSSIBLE.
+    const uint32_t effective_timeout = (options & MACH_SEND_TIMEOUT) && !timeout ? 500u : timeout;
+    const int64_t deadline = options & MACH_SEND_TIMEOUT ? kernel_clock_monotonic_ns() + (int64_t)effective_timeout * 1000000 : -1;
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
     KernelWaiter waiter = {.blocker = &blocker, .interest_mask = GUEST_EVENT_OUT};
