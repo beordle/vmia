@@ -56,6 +56,12 @@ static void mock_cloud_free(MockCloud *m) {
     memset(m, 0, sizeof(*m));
 }
 
+static int mock_blobs_have(void *ctx, const char *const *keys, size_t count, uint8_t *out_have) {
+    MockCloud *m = ctx;
+    for (size_t i = 0; i < count; ++i) out_have[i] = find_blob(m, keys[i]) ? 1 : 0;
+    return 0;
+}
+
 static int mock_blob_put(void *ctx, const char *key, const void *data, size_t len) {
     MockCloud *m = ctx;
     m->put_calls++;
@@ -195,7 +201,7 @@ static void test_commit_crash_and_conflict_fork(void) {
 
     HostLocalCache hcache = {&cache, cache_get, cache_put, cache_unpin};
     HostWorkspaceTransport htrans = {
-        &cloud, mock_manifest_get, mock_manifest_commit, mock_workspace_fork, mock_blob_get, mock_blob_put,
+        &cloud, mock_manifest_get, mock_manifest_commit, mock_workspace_fork, mock_blobs_have, mock_blob_get, mock_blob_put,
     };
 
     KernelCloudFs fs;
@@ -252,8 +258,80 @@ static void test_commit_crash_and_conflict_fork(void) {
     mock_cloud_free(&cloud);
 }
 
+static void test_rsync_resumable_and_backpressure(void) {
+    MockCloud cloud;
+    memset(&cloud, 0, sizeof(cloud));
+    MockWorkspace *w0 = &cloud.ws[cloud.nws++];
+    snprintf(w0->id, sizeof(w0->id), "ws-rsync");
+    snprintf(w0->lease, sizeof(w0->lease), "lease-r");
+
+    HostWorkspaceTransport htrans = {
+        &cloud, mock_manifest_get, mock_manifest_commit, mock_workspace_fork, mock_blobs_have, mock_blob_get, mock_blob_put,
+    };
+    KernelCloudFs fs;
+    CHECK_EQ(kernel_cloudfs_init(&fs, "ws-rsync", "lease-r", (const uint8_t *)"s", 1, 4096, NULL, &htrans), 0);
+
+    // 1. Test WRITEBACK dual-watermark backpressure (soft=4096, hard=8192)
+    kernel_cloudfs_set_sync_mode(&fs, CLOUDFS_SYNC_WRITEBACK, 4096, 8192);
+    uint8_t blk[4096];
+    memset(blk, 0x41, sizeof(blk));
+    CHECK_EQ(kernel_cloudfs_write(&fs, "/drive/a.bin", 0, blk, 4096), 4096);
+    uint64_t dirty = 0;
+    CHECK_EQ(kernel_cloudfs_dirty_status(&fs, &dirty), 1); // over soft watermark
+    CHECK_EQ(dirty, 4096u);
+
+    memset(blk, 0x42, sizeof(blk));
+    CHECK_EQ(kernel_cloudfs_write(&fs, "/drive/a.bin", 4096, blk, 4096), 4096);
+    // Now dirty_bytes == 8192 == hard watermark -> next write returns -LINUX_EAGAIN (backpressure!)
+    CHECK_EQ(kernel_cloudfs_write(&fs, "/drive/a.bin", 8192, blk, 16), -LINUX_EAGAIN);
+
+    // 2. Test rsync-style cut_commit + resumable push_step across transient network drop
+    kernel_cloudfs_set_sync_mode(&fs, CLOUDFS_SYNC_EXPLICIT, 0, 0);
+    memset(blk, 0x43, sizeof(blk));
+    CHECK_EQ(kernel_cloudfs_write(&fs, "/drive/a.bin", 8192, blk, 4096), 4096);
+
+    CloudCommitJob *job = NULL;
+    CHECK_EQ(kernel_cloudfs_cut_commit(&fs, NULL, &job), 0);
+    CHECK(job != NULL);
+
+    // Step 1: upload only 1 chunk -> returns 2 (more remain)
+    cloud.put_calls = 0;
+    CHECK_EQ(kernel_cloudfs_push_step(&fs, job, 1, NULL, 0), 2);
+    CHECK_EQ(cloud.put_calls, 1);
+    size_t up_c = 0, tot_c = 0;
+    kernel_cloudfs_job_progress(job, NULL, NULL, &up_c, &tot_c);
+    CHECK_EQ(up_c, 1u);
+    CHECK_EQ(tot_c, 3u);
+
+    // Step 2: simulate transient network failure on chunk 2 -> remote rev still 0!
+    cloud.put_calls = 0;
+    cloud.fail_put_after = 1;
+    CHECK(kernel_cloudfs_push_step(&fs, job, 2, NULL, 0) < 0);
+    CHECK_EQ(cloud.ws[0].rev, 0u);
+
+    // Step 3: resume -> uploads ONLY chunks 2 & 3 + manifest (3 puts, never re-uploads chunk 1!)
+    cloud.fail_put_after = 0;
+    cloud.put_calls = 0;
+    CHECK_EQ(kernel_cloudfs_push_step(&fs, job, 0, NULL, 0), 0);
+    CHECK_EQ(cloud.put_calls, 3); // chunk 2 + chunk 3 + manifest
+    CHECK_EQ(fs.head_rev, 1u);
+    CHECK_EQ(fs.dirty_bytes, 0u);
+    kernel_cloudfs_job_free(job);
+
+    // 3. Test blobs_have batch dedup: writing identical bytes to a new file skips blob_put!
+    memset(blk, 0x41, sizeof(blk));
+    CHECK_EQ(kernel_cloudfs_write(&fs, "/drive/dup.bin", 0, blk, 4096), 4096);
+    cloud.put_calls = 0;
+    CHECK_EQ(kernel_cloudfs_commit(&fs, NULL, NULL, 0), 0);
+    CHECK_EQ(cloud.put_calls, 1); // ONLY the new manifest was uploaded; dup chunk skipped via blobs_have!
+
+    kernel_cloudfs_destroy(&fs);
+    mock_cloud_free(&cloud);
+}
+
 int main(void) {
     test_tenant_salt_isolation();
     test_commit_crash_and_conflict_fork();
+    test_rsync_resumable_and_backpressure();
     return test_summary("cloudfs");
 }

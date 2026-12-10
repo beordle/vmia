@@ -177,6 +177,61 @@ export class WorkspaceClient {
     return key;
   }
 
+  async blobsHave(keys) {
+    if (!keys.length) return [];
+    const res = await fetch(`${this.#apiBase}/blobs/have`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({keys}),
+    });
+    if (!res.ok) return keys.map(() => false);
+    const data = await res.json();
+    return Array.isArray(data.have) ? data.have : keys.map(() => false);
+  }
+
+  // Rsync-style resumable chunked commit: hashes all chunks, probes /api/blobs/have to skip
+  // existing remote blobs, uploads only missing chunks with bounded concurrency + progress callback,
+  // and atomically flips workspace head_rev only after all chunks succeed.
+  async pushCommit(chunkList, manifestBytes, {memoryBlob = undefined, concurrency = 4, onProgress = null} = {}) {
+    const items = [];
+    let totalBytes = 0;
+    for (const bytes of chunkList) {
+      const key = await saltedSha256Hex(this.#salt, bytes);
+      await this.#cache?.put(key, bytes, {pinnedDirty: true});
+      items.push({key, bytes, uploaded: false});
+      totalBytes += bytes.byteLength;
+    }
+    const have = await this.blobsHave(items.map(it => it.key));
+    let uploadedBytes = 0, skipped = 0;
+    for (let i = 0; i < items.length; ++i) {
+      if (have[i]) {
+        items[i].uploaded = true;
+        uploadedBytes += items[i].bytes.byteLength;
+        skipped++;
+      }
+    }
+    onProgress?.({uploadedBytes, totalBytes, skipped, totalChunks: items.length});
+
+    let nextIdx = 0;
+    const worker = async () => {
+      while (nextIdx < items.length) {
+        const cur = items[nextIdx++];
+        if (cur.uploaded) continue;
+        const res = await fetch(`${this.#apiBase}/blobs/${cur.key}`, {method: 'PUT', body: cur.bytes});
+        if (!res.ok) throw new Error(`blob PUT ${cur.key} failed: HTTP ${res.status}`);
+        cur.uploaded = true;
+        uploadedBytes += cur.bytes.byteLength;
+        onProgress?.({uploadedBytes, totalBytes, skipped, totalChunks: items.length});
+      }
+    };
+    const nWorkers = Math.max(1, Math.min(concurrency, items.length));
+    await Promise.all(Array.from({length: nWorkers}, worker));
+
+    const commitRes = await this.commit(manifestBytes, {memoryBlob});
+    for (const it of items) this.#cache?.unpin(it.key);
+    return {...commitRes, skipped, uploadedChunks: items.length - skipped, totalBytes};
+  }
+
   // Two-phase atomic commit with automatic 409 Conflict branch fork.
   async commit(manifestBytes, {memoryBlob = undefined} = {}) {
     const manifestKey = await this.putBlob(manifestBytes);
