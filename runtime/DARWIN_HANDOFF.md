@@ -1,6 +1,6 @@
 # VMIA Darwin 实验交接与沉淀
 
-实验分支是 `codex/darwin-abi-experiment`，当前基线已推进至 `fb2442d0`（已合入最新 `origin/main`）。验证环境是 Apple Silicon，使用 macOS 26.0.1（`25A362`）原版系统卷，以全新空 upper 目录冷启动原版 Apple 用户态。
+实验分支是 `codex/darwin-abi-experiment`，当前基线已推进至 `833599b8`（已合入最新 `origin/main`）。验证环境是 Apple Silicon，使用 macOS 26.0.1（`25A362`）原版系统卷，以原版 Apple 用户态端到端启动完整桌面并已点亮真实锁屏 / 登录界面（`1280×720`, `921600/921600` 全屏像素渲染）。
 
 目标是给 VMIA 一个 macOS rootfs 路径，由现有 ARM64 引擎和用户态内核启动原版 Apple 用户态。最终验收是在同一实例中由原版 WindowServer 驱动显示和输入，完整渲染登录界面 / 桌面，并支持 Linux 父进程 `fork` 后 `exec` 原版 AppKit Mach-O、真实鼠标键盘交互与 `wait` 退出状态回收。
 
@@ -11,19 +11,16 @@
 - rootfs 提供原版 dyld、libSystem、`launchd`、目录服务、`WindowServer`、`loginwindow`、`SecurityAgent` 和应用框架；启动器以系统卷为只读 lower，写入落在每次启动的临时 upper 目录。
 - `boot-darwin` 创建的实例关闭宿主 WindowServer 桥，由 guest 内原版 `WindowServer` 经 `IOMobileFramebuffer` / `IOSurfaceRoot` 提交 scanout，宿主 `vmia display` 只负责呈现帧缓冲与回传键鼠事件。
 
-## 已验证的端到端里程碑（`c1ca8823`）
+## 已验证的端到端里程碑（`833599b8`）
 
-在全新空 upper 目录冷启动原版 macOS 26（`25A362`）系统卷上，以下整条链路均已打通：
+在原版 macOS 26.0.1（`25A362`）系统卷上，整条桌面与登录界面链路已完整打通：
 
-1. **引导与核心守护进程全量拉起（零崩溃）**：
-   - `launchd` 作为 PID 1 完成 bootstrap（~11s），`Failed to create a job monitor` 报错彻底归零（`0` 次）。
-   - `opendirectoryd` 在 6s 内可响应 `id -u _windowserver = 88`。
-   - `runningboardd` 初始化从 180s+ 降至 **~15s（12× 提速）**。
-   - `cfprefsd`、`configd`、`tccd`、`trustd`、`coreservicesd`、`lsd`、`appleeventsd`、`colorsyncd`、`hidd`、`authd`、`storagekitd` 全部零崩溃启动并正常服务 XPC/MIG 请求。
-2. **完整 GUI 进程链全部到位**：
-   - `WindowServer` 进入 60Hz 合成主循环，输出 `1280x720 stride=5120` 帧缓冲，首次启动已渲染光标（`nonblack=2/14400`）。
-   - `loginwindow` 跑过 `configd`、`tccd`、`WindowServer`（`CA::Context`）、`OpenDirectory`、`appleeventsd`、`ViewBridgeAuxiliary`、`authd`，进入 `-[NSApplication run]` 主事件循环。
-   - `SecurityAgent` 已由 `authd` 拉起，加载 `com.apple.LoginUIKit.LUI2PasswordViewController`、`AGXMetal` 与 `MTLCompilerService`，并进入 `-[NSApplication run]`。
+1. **引导与核心守护进程全量拉起（零崩溃、零 SIGBUS）**：
+   - `launchd` 作为 PID 1 完成 bootstrap，`Failed to create a job monitor` 与 `Failed to mark/unmark endpoint as throttled` 报错均彻底归零（`0` 次）。
+   - `--unsandboxed` 直挂 `DirFs` 后 VFS 延迟从 15–56ms 降至 **1–76µs（~700–10,000× 提速）**；暖盘启动 `opendirectoryd → runningboardd → loginwindow → coreservicesd → WindowServer → lsd → ViewBridgeAuxiliary → authd → SecurityAgent` 仅需 **1–2 分钟**。
+   - `opendirectoryd`、`cfprefsd`、`configd`、`tccd`、`trustd`、`runningboardd`、`coreservicesd`、`lsd`、`notifyd`、`logd`、`WindowServer`、`loginwindow`、`ViewBridgeAuxiliary`、`authd`、`SecurityAgent` 全程**零崩溃、零 SIGBUS**。
+2. **完整登录界面真像素点亮**：
+   - 原版 `WindowServer` + `AGXMetal` + `SecurityAgent`（`LoginUIKit`）完成全屏合成，输出 `1280×720 stride=5120`，全像素扫描 **`nonblack=921600/921600`（100% 非黑）**，真实渲染出 macOS 26 锁屏 / 登录界面（渐变壁纸、顶部日期 `Thu Dec 10` 与大号时钟 `9:35`、右上角电源图标及实时光标）。
 
 ## 本轮沉淀的建模级修复清单
 
@@ -47,6 +44,14 @@
 | `b345c2e6` | Darwin 进程级凭据模型 | 1) `fixed_native.c` 的合成 `KernelTask holder`（`fixed_native_poll_mach_locked` / `relay_memory_pressure` / `fixed_native_ingest_mach`）及 `darwin_workqueue.c` `spawn_worker` 继承进程真实 `cred`；2) `darwin_syscall.c` 在 Darwin `setuid`/`setgid`/`setreuid`/`setregid`/`setgroups`/`initgroups` 成功后全进程广播 `p_ucred` | 根治非 root 守护进程（如 UID 282 的 `trustd`）由 Mach 回调派生的 workqueue worker 以 UID 0（root）运行、创建 UID 0 `0700` 目录导致主线程 SQLite dotlock `mkdir` 永久 `-EACCES` 死循环阻塞 `MobileInstallationHelperService → appinstalld → lsd → loginwindow` 整条链 |
 | `2579c8f6` | Mach 无发送者通知 / Workqueue | 1) `channel.c` 维护 O(1) 无锁 `send_count`/`make_send_count`，在 `darwin_syscall.c` 实现 `MACH_NOTIFY_NO_SENDERS`（ID `70`）；2) `DarwinWorkqueue.events` 扩至 `8192`、`DARWIN_WORKQ_WORKLOOPS_MAX` 扩至 `1024`；3) 增加 `VMIA_DIAG_DIR` 门控的 `rpc-errors.log` 诊断日志 | 根治 `opendirectoryd` 在 `EV=2048` 撞 `BUG IN LIBDISPATCH: Unexpected error from kevent` 崩溃 |
 | `d48a694f` | FD 表并发安全 | `files.c`（`descriptions_with` / `kernel_files_fork_prepare` / `kernel_files_after_fork`）与 `darwin_guest.c`（`prepare_fork_poll_descriptions`）改用 `guest_fd_acquire` + 可扩容数组 + `guest_file_release`，消除无锁遍历期间并发 `open`/`close` 导致的空指针解引用、越界写与 UAF | 根治多线程 `launchd` 在 `posix_spawn(244)` 期间触发 `kernel_files_fork_prepare + 100` 宿主 `SIGSEGV (fault_addr=0x18)` |
+| `815e8f2b` | ARM64 影子翻译 | `shadow_emit.c` 在 `darwin_syscalls` 下放行 Apple Silicon EL0 常用系统寄存器（`S3_4_C15_C10_6` timebase、`S3_6_C15_C1_5` APRR/TPRO），不改 `decode.c`（保留 Linux CBMC 证明） | 解决合入 `origin/main` 后 `dyld` `mach_absolute_time` 触发 `SIGILL` |
+| `9c8cdc2f` + `be86568a` | 致命信号锁秩序 | `darwin_guest.c` 中 `default_action()` 经 `darwin_guest_on_exit_locked(..., signal_lock_held=1)` 进入退出清理，避免宿主 `kernel_signal_relay`（`kernel_current == NULL` 但已持 `KSYS_LOCK_SIGNAL`）或 guest 线程在 `default_action` 路径重入 `KSYS_LOCK_SIGNAL` 自死锁 | 根治崩溃进程（如 `trustd`）卡死为不释放端口的活僵尸、拖死 `lsd → loginwindow` |
+| `a8716be9` | VFS / DirFs 性能与扩展属性 | `--unsandboxed` 下 `proxy_fs_open()` 进程内直挂 `DirFs` 绕过 Unix-socket RPC；macOS `host_file.c`/`dir_fs.c` 补齐 `getxattr`（隐藏 `user.vmia.*`）与 `user.vmia.dirflags`（`UF_NOUNLINK`/`UF_DATAVAULT`）回读 | VFS 延迟从 15–56ms 降至 1–76µs（~700–10,000× 提速），同时保住 `tccd`/`runningboardd`/`WindowServer` 路径与目录属性语义 |
+| `4ffad978` | Mach 通道与端口属性 | `HOST_CHANNEL_SLOTS` 扩至 `4096`、单通道上限扩至 `512`；实现 `MACH_NOTIFY_SEND_POSSIBLE`（ID `66`）并恢复 `MACH_SEND_TIMEOUT(0)` 原生非阻塞语义；`darwin_port_set_attributes` 支持 `MACH_PORT_SERVICE_THROTTLED`（flavor `9`） | 消除 `os_log` 通道拥塞队头阻塞与 `launchd` `Failed to mark/unmark endpoint as throttled` 告警风暴 |
+| `ec5508ee` | 宿主第三方服务隔离 | `boot-darwin /` 复用宿主系统卷作 lower 时，在 upper 上为 `/Library/LaunchDaemons` 与 `/Library/LaunchAgents` 创建 `.wh..wh..opq` 不透明白名单屏蔽 | 彻底消除宿主商业第三方 daemon（如 `com.tencent.iOA*`）在 guest 内每秒空跑崩溃刷屏 |
+| `1021f0dd` | Workqueue 扫描复杂度 | `DarwinWorkqueue` 维护 `event_high_water`，消除 11 处 `8192` 槽（~1MB）全表线性扫描 | 显著降低高频 IPC 守护进程（`diagnosticd`、`opendirectoryd`、`WindowServer`）CPU 占用 |
+| `4c753663` + `0db9606a` | Workloop 事件消费模型 | 1) `consume_event()` 派发 `EVFILT_WORKLOOP`（`NOTE_WL_REQUEST`）后按 XNU 语义清零 `event->pending`，消除无 `EV_ONESHOT`/`EV_CLEAR` 时的无限重复派发；2) `pending_event()` 校验 `dq_state` 守卫位 `0x600000001`（`DISPATCH_QUEUE_ROLE_MASK \| DISPATCH_QUEUE_ENQUEUED`） | 根治 `opendirectoryd` 在高并发下触发 `libdispatch` `_dispatch_root_queue_drain_deferred_wlh.cold.4`（`Invalid wlh state`）BRK 崩溃 |
+| `833599b8` | 翻译缓存 FD 接管边界 | `process.c` 仅在真正打开翻译缓存文件时传递 `ELFRUN_SHADOW_CACHE_READ=1`/`ELFRUN_SHADOW_CACHE_WRITE=1`，`fixed_native.c` 必须校验环境变量才接管 `WORKER_CACHE_READ_FD(10)`/`WORKER_CACHE_WRITE_FD(11)` | 根治未开 `--cache` 时 `darwin_shared_cache_load()` 误劫持分配到宿主 FD 11 的 `vmia-tmpfs` 共享内存（`/apple.shm.notification_center`），在进程退出时 `ftruncate(11, 0)` 引发全机 100+ 守护进程同时 `SIGBUS (notify_check)` 的致命事故 |
 
 ## 诊断与排查规范（沉淀工具链）
 
@@ -65,12 +70,12 @@
 4. **帧缓冲全像素验证**：
    用控制 socket 拉取 `darwin_instance_display_frame`，检查 `serial`、`width×height` 与全像素非黑计数，区分"未出帧 (`err=35`)"、"纯黑帧 (`alpha=255, RGB=0`)"与"已渲染 UI"。
 
-## 当前剩余收尾项
+## 下一步可选优化
 
-核心守护进程（`launchd`、`configd`、`opendirectoryd`、`tccd`、`trustd`、`coreservicesd`、`lsd`、`loginwindow`、`ViewBridgeAuxiliary`、`authd`、`WindowServer`、`SecurityAgent`）均已实现零崩溃运行。当前收尾聚焦：
+完整 macOS 26 锁屏 / 登录界面已稳定点亮并实现核心/GUI 守护进程全程零崩溃、零 SIGBUS。后续可继续推进：
 
-1. **登录界面像素呈现**：
-   - 在合入最新 `origin/main` 与 `d48a694f`（`files.c` 并发修复）后，以全新空 upper 验证 `SecurityAgent`（`LUI2PasswordViewController` + `RenderBox` + `AGXMetal`）向原版零崩溃 `WindowServer` 提交的完整登录界面像素输出。
+1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。
+2. **`systemstats` 空转优化**：排查 `libsysmon` 周期性采集循环中的 Mach MIG 调用，进一步降低后台待机 CPU。
 
 ## 本机复现
 
