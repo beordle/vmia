@@ -398,6 +398,28 @@ int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match, 
             match->unmatched = 1;
             continue;
         }
+        if (!strcmp(key, "IORegistryEntryID")) {
+            const uint8_t *saved_bytes = bytes;
+            size_t saved_size = size;
+            if (size >= 12) {
+                uint32_t vtag;
+                memcpy(&vtag, bytes, 4);
+                if ((vtag & ~(END | LENGTH)) == NUMBER && (vtag & END) == (i + 1 == count ? END : 0)) {
+                    uint64_t id = 0;
+                    memcpy(&id, bytes + 4, 8);
+                    bytes += 12;
+                    size -= 12;
+                    match->entry_id = id;
+                    continue;
+                }
+            }
+            bytes = saved_bytes;
+            size = saved_size;
+            if (!skip_binary_value(&bytes, &size, 0, &tag)) return 0;
+            if ((tag & END) != (i + 1 == count ? END : 0)) return 0;
+            match->unmatched = 1;
+            continue;
+        }
         char *output = NULL;
         if (!strcmp(key, "IOProviderClass")) output = match->provider_class;
         else if (!strcmp(key, "IOResourceMatch")) output = match->resource;
