@@ -391,9 +391,12 @@ size_t shadow_aot_profile_format(const ShadowAotProfileUnit *units, size_t count
                 digest[2 * b + 1] = hex_digits[byte & 15];
             }
             digest[64] = 0;
-            n = snprintf(line, sizeof(line), "region %s %llu %llx %llx %llx\n", digest,
-                         (unsigned long long)unit->key.identity[0], (unsigned long long)unit->key.origin,
-                         (unsigned long long)unit->key.start, (unsigned long long)unit->key.end);
+            n = snprintf(line, sizeof(line),
+                         unit->key.identity[5] ? "region %s %llu %llx %llx %llx compat\n"
+                                               : "region %s %llu %llx %llx %llx\n",
+                         digest, (unsigned long long)unit->key.identity[0],
+                         (unsigned long long)unit->key.origin, (unsigned long long)unit->key.start,
+                         (unsigned long long)unit->key.end);
             last = &unit->key;
         }
         n += snprintf(line + n, sizeof(line) - (size_t)n, "unit %llx\n", (unsigned long long)unit->offset);
@@ -469,6 +472,9 @@ int shadow_aot_profile_parse(const char *text, size_t size, ShadowAotProfileUnit
             if (parse_number(word, n, 16, &key.start)) goto bad;
             n = next_word(line, length, &at, &word);
             if (parse_number(word, n, 16, &key.end) || key.end <= key.start) goto bad;
+            n = next_word(line, length, &at, &word);
+            if (n == 6 && !memcmp(word, "compat", 6)) key.identity[5] = 1;
+            else if (n != 0) goto bad;
             have_region = 1;
         } else if (n == 4 && !memcmp(word, "unit", 4) && have_region) {
             uint64_t offset;

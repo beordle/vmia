@@ -134,6 +134,7 @@ static struct {
     int started; // the host process's first engine started (engine->start)
     KernelInprocess inprocess_storage;
     KernelInprocess *inprocess; // &inprocess_storage with `multi`, else NULL
+    Win32Gui *gui;
 } worker;
 
 WindowsThread *windows_guest_active(void) { return active; }
@@ -1560,11 +1561,46 @@ static const char *snapshot_busy(void) {
 // The root as its snapshots see it, which a restore fills.
 static WindowsSnapshotProcess snapshot_process;
 
+static int win32_extra_save_cb(void *host, SnapshotWriter *out) {
+    (void)host;
+    if (!worker.gui) return 0;
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    KernelSnapshotDevice gui_dev = win32_gui_snapshot_device(worker.gui);
+    int err = kernel_snapshot_devices_add(&devs, &gui_dev);
+    if (!err) err = kernel_snapshot_devices_save(&devs, out);
+    kernel_snapshot_devices_destroy(&devs);
+    return err;
+}
+
+static int win32_restore_devices_cb(const KernelSnapshotDeviceInbox *inbox, KernelSnapshotRestore *restore) {
+    if (!inbox || !inbox->count) return 0;
+    if (!worker.gui && kernel_snapshot_device_inbox_has_type(inbox, "display.wayland")) {
+        char why[160] = "cannot initialize headless display";
+        worker.gui = win32_gui_start("headless", &worker.instance.local.instance, restore->files,
+                                     debug_option("wayland") != NULL, why, sizeof(why));
+    }
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    int err = 0;
+    if (worker.gui) {
+        KernelSnapshotDevice gui_dev = win32_gui_snapshot_device(worker.gui);
+        err = kernel_snapshot_devices_add(&devs, &gui_dev);
+    }
+    if (!err) {
+        err = kernel_snapshot_device_inbox_restore_all(inbox, &devs, restore->files, &restore->objects,
+                                                       restore->message, sizeof(restore->message));
+    }
+    kernel_snapshot_devices_destroy(&devs);
+    return err;
+}
+
 static const WindowsSnapshotProcess *snapshot_of(WorkerProcess *self) {
     snapshot_process = (WindowsSnapshotProcess){
         .process = &self->process, .files = &self->kernel_files, .image = &self->image,
         .proc = &worker.mounts.table.vfs.proc, .program = &self->program, .cpu = &worker.cpu, .isa = engine->isa(),
-        .thread_state = thread_state, .busy = snapshot_busy};
+        .thread_state = thread_state, .busy = snapshot_busy,
+        .extra_save = win32_extra_save_cb, .restore_devices = win32_restore_devices_cb};
     return &snapshot_process;
 }
 
@@ -1967,9 +2003,9 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     }
     if (options->start.gui) {
         char why[160] = "cannot initialize display";
-        if (!win32_gui_start(options->start.gui, &worker.instance.local.instance, &self->kernel_files,
-                             debug_option("wayland") != NULL, why, sizeof(why)))
-            return reject(why);
+        worker.gui = win32_gui_start(options->start.gui, &worker.instance.local.instance, &self->kernel_files,
+                                     debug_option("wayland") != NULL, why, sizeof(why));
+        if (!worker.gui) return reject(why);
     }
     if (!restoring) {
         if (options->start.tty) {

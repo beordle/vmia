@@ -62,6 +62,7 @@ core/sys_misc.c
 core/task/clock.c
 core/task/timer.c
 core/snapshot/snapshot.c
+core/snapshot/device.c
 core/snapshot/lazy.c
 core/snapshot/postcopy.c
 core/snapshot/session_format.c

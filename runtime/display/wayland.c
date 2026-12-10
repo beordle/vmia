@@ -5,6 +5,7 @@
 
 #include "wayland.h"
 #include "core/linux_errno.h"
+#include "core/snapshot/device.h"
 #include "core/snapshot/snapshot.h"
 
 #include <math.h>
@@ -123,6 +124,9 @@ enum {
     GLOBAL_DMABUF = 13,
 };
 
+#ifdef OBJ_REGION
+#undef OBJ_REGION
+#endif
 typedef enum {
     OBJ_NONE = 0,
     OBJ_DISPLAY,
@@ -2630,187 +2634,602 @@ static WlRect get_rect(SnapshotReader *in) {
     return r;
 }
 
+typedef struct {
+    WlObjKind kind;
+    const char *iface;
+    uint32_t max_version;
+} WlObjIfaceSpec;
+
+static const WlObjIfaceSpec kWlObjIfaces[] = {
+    {OBJ_DISPLAY,              "wl_display",                      1},
+    {OBJ_REGISTRY,             "wl_registry",                     1},
+    {OBJ_CALLBACK,             "wl_callback",                     1},
+    {OBJ_COMPOSITOR,           "wl_compositor",                   4},
+    {OBJ_SURFACE,              "wl_surface",                      4},
+    {OBJ_REGION,               "wl_region",                       1},
+    {OBJ_SHM,                  "wl_shm",                          1},
+    {OBJ_SHM_POOL,             "wl_shm_pool",                     1},
+    {OBJ_BUFFER,               "wl_buffer",                       1},
+    {OBJ_XDG_WM_BASE,          "xdg_wm_base",                     3},
+    {OBJ_XDG_POSITIONER,       "xdg_positioner",                  3},
+    {OBJ_XDG_SURFACE,          "xdg_surface",                     3},
+    {OBJ_XDG_TOPLEVEL,         "xdg_toplevel",                    3},
+    {OBJ_XDG_POPUP,            "xdg_popup",                       3},
+    {OBJ_SEAT,                 "wl_seat",                         5},
+    {OBJ_POINTER,              "wl_pointer",                      5},
+    {OBJ_KEYBOARD,             "wl_keyboard",                     5},
+    {OBJ_TOUCH,                "wl_touch",                        5},
+    {OBJ_OUTPUT,               "wl_output",                       3},
+    {OBJ_SUBCOMPOSITOR,        "wl_subcompositor",                1},
+    {OBJ_SUBSURFACE,           "wl_subsurface",                   1},
+    {OBJ_DATA_MGR,             "wl_data_device_manager",          3},
+    {OBJ_DATA_DEVICE,          "wl_data_device",                  3},
+    {OBJ_DATA_SOURCE,          "wl_data_source",                  3},
+    {OBJ_DATA_OFFER,           "wl_data_offer",                   3},
+    {OBJ_DECORATION_MGR,       "zxdg_decoration_manager_v1",      1},
+    {OBJ_DECORATION,           "zxdg_toplevel_decoration_v1",     1},
+    {OBJ_VIEWPORTER,           "wp_viewporter",                   1},
+    {OBJ_VIEWPORT,             "wp_viewport",                     1},
+    {OBJ_TEXT_INPUT_MGR_V3,    "zwp_text_input_manager_v3",       1},
+    {OBJ_TEXT_INPUT_V3,        "zwp_text_input_v3",               1},
+    {OBJ_POINTER_CONSTRAINTS,  "zwp_pointer_constraints_v1",      1},
+    {OBJ_POINTER_CONSTRAINT,   "zwp_pointer_constraint_v1",       1},
+    {OBJ_RELATIVE_POINTER_MGR, "zwp_relative_pointer_manager_v1", 1},
+    {OBJ_RELATIVE_POINTER,     "zwp_relative_pointer_v1",         1},
+    {OBJ_DMABUF,               "zwp_linux_dmabuf_v1",             3},
+    {OBJ_DMABUF_PARAMS,        "zwp_linux_buffer_params_v1",      3},
+};
+
+static const WlObjIfaceSpec *wl_iface_by_kind(WlObjKind kind) {
+    for (size_t i = 0; i < sizeof(kWlObjIfaces) / sizeof(kWlObjIfaces[0]); ++i)
+        if (kWlObjIfaces[i].kind == kind) return &kWlObjIfaces[i];
+    return NULL;
+}
+
+static const WlObjIfaceSpec *wl_iface_by_name(const char *iface) {
+    if (!iface || !iface[0]) return NULL;
+    for (size_t i = 0; i < sizeof(kWlObjIfaces) / sizeof(kWlObjIfaces[0]); ++i)
+        if (strcmp(kWlObjIfaces[i].iface, iface) == 0) return &kWlObjIfaces[i];
+    return NULL;
+}
+
+enum {
+    // Top-level compositor TLVs
+    WL_TAG_COMP_HEADER = 1,
+    WL_TAG_CLIENT = 2,
+
+    // Per-client TLVs
+    WL_CTAG_CONN = 1,
+    WL_CTAG_BUFFERS = 2,
+    WL_CTAG_IN_FDS = 3,
+    WL_CTAG_INPUT_STATE = 4,
+    WL_CTAG_OBJECT = 5,
+    WL_CTAG_POPUP_PRESS = SNAPSHOT_TLV_SKIPPABLE | 1,
+
+    // Per-object TLVs
+    WL_OTAG_META = 1,
+    WL_OTAG_SHM_POOL = 2,
+    WL_OTAG_BUFFER = 3,
+    WL_OTAG_SURFACE = 4,
+    WL_OTAG_POSITIONER = 5,
+    WL_OTAG_DATA_SOURCE = 6,
+    WL_OTAG_TEXT_INPUT = 7,
+    WL_OTAG_DMABUF_PARAMS = 8,
+    WL_OTAG_LAST_FRAME = SNAPSHOT_TLV_SKIPPABLE | 2,
+};
+
 int wayland_compositor_snapshot_save(const WaylandCompositor *comp, SnapshotWriter *out,
                                      const WaylandSnapshotOps *ops) {
     if (!comp || !out || !ops || !ops->save_conn || !ops->save_file) return -LINUX_EINVAL;
+
+    size_t hdr = snapshot_tlv_open(out, WL_TAG_COMP_HEADER);
     snapshot_put_u32(out, comp->next_win_id);
     snapshot_put_u32(out, comp->next_serial);
     snapshot_put_u32(out, comp->next_server_id);
-    uint32_t client_count = 0;
-    for (size_t i = 0; i < WL_MAX_CLIENTS; ++i)
-        if (comp->clients[i] && !comp->clients[i]->dead) ++client_count;
-    snapshot_put_u32(out, client_count);
+    snapshot_tlv_close(out, hdr);
+
     for (size_t i = 0; i < WL_MAX_CLIENTS; ++i) {
         const WlClient *c = comp->clients[i];
         if (!c || c->dead) continue;
+
+        size_t cl_rec = snapshot_tlv_open(out, WL_TAG_CLIENT);
+
+        size_t conn_rec = snapshot_tlv_open(out, WL_CTAG_CONN);
         int err = ops->save_conn(ops->ctx, c->conn, out);
         if (err) return err;
+        snapshot_tlv_close(out, conn_rec);
+
+        size_t buf_rec = snapshot_tlv_open(out, WL_CTAG_BUFFERS);
         snapshot_put_u32(out, (uint32_t)c->in_len);
         if (c->in_len) snapshot_put_bytes(out, c->in_buf, c->in_len);
         snapshot_put_u32(out, (uint32_t)c->out_len);
         if (c->out_len) snapshot_put_bytes(out, c->out_buf, c->out_len);
         snapshot_put_u32(out, c->next_server_id);
+        snapshot_tlv_close(out, buf_rec);
+
+        if (c->in_fd_count > 0) {
+            size_t fds_rec = snapshot_tlv_open(out, WL_CTAG_IN_FDS);
+            snapshot_put_u32(out, (uint32_t)c->in_fd_count);
+            for (size_t k = 0; k < c->in_fd_count; ++k) {
+                int64_t f = c->in_fds[(c->in_fd_head + k) % WL_FD_QUEUE];
+                int ferr = ops->save_file(ops->ctx, f, out);
+                if (ferr) return ferr;
+            }
+            snapshot_tlv_close(out, fds_rec);
+        }
+
+        size_t inp_rec = snapshot_tlv_open(out, WL_CTAG_INPUT_STATE);
         snapshot_put_u32(out, c->pointer_focus_surface);
         snapshot_put_u64(out, f64_bits(c->pointer_x));
         snapshot_put_u64(out, f64_bits(c->pointer_y));
         snapshot_put_u32(out, c->resize_press_window);
         snapshot_put_u32(out, c->resize_press_serial);
-        snapshot_put_u32(out, c->popup_press.surface_id);
-        snapshot_put_u32(out, c->popup_press.win_id);
-        snapshot_put_u32(out, c->popup_press.time_ms);
-        snapshot_put_u64(out, f64_bits(c->popup_press.x));
-        snapshot_put_u64(out, f64_bits(c->popup_press.y));
         snapshot_put_u32(out, c->keyboard_focus_surface);
         put_u32_array(out, c->pointer_ids, c->pointer_count);
         put_u32_array(out, c->keyboard_ids, c->keyboard_count);
         put_u32_array(out, c->text_input_ids, c->text_input_count);
         put_u32_array(out, c->data_device_ids, c->data_device_count);
         put_u32_array(out, c->output_ids, c->output_count);
-        snapshot_put_u32(out, (uint32_t)c->object_count);
+        snapshot_tlv_close(out, inp_rec);
+
+        if (c->popup_press.surface_id || c->popup_press.win_id) {
+            size_t pp_rec = snapshot_tlv_open(out, WL_CTAG_POPUP_PRESS);
+            snapshot_put_u32(out, c->popup_press.surface_id);
+            snapshot_put_u32(out, c->popup_press.win_id);
+            snapshot_put_u32(out, c->popup_press.time_ms);
+            snapshot_put_u64(out, f64_bits(c->popup_press.x));
+            snapshot_put_u64(out, f64_bits(c->popup_press.y));
+            snapshot_tlv_close(out, pp_rec);
+        }
+
         for (size_t j = 0; j < c->object_count; ++j) {
             const WlObject *o = &c->objects[j];
+            const WlObjIfaceSpec *spec = wl_iface_by_kind(o->kind);
+            if (!spec) return -LINUX_ENOTSUP;
+
+            size_t obj_rec = snapshot_tlv_open(out, WL_CTAG_OBJECT);
+
+            size_t meta_rec = snapshot_tlv_open(out, WL_OTAG_META);
             snapshot_put_u32(out, o->id);
-            snapshot_put_u32(out, (uint32_t)o->kind);
+            snapshot_put_string(out, spec->iface);
             snapshot_put_u32(out, o->version);
             snapshot_put_u32(out, o->aux_id);
-            snapshot_put_u8(out, o->data != NULL ? 1 : 0);
-            if (!o->data) continue;
-            if (o->kind == OBJ_SHM_POOL) {
-                const WlShmPool *p = o->data;
-                snapshot_put_u64(out, (uint64_t)p->size);
-                snapshot_put_u32(out, (uint32_t)p->refcount);
-                int ferr = ops->save_file(ops->ctx, p->file, out);
-                if (ferr) return ferr;
-            } else if (o->kind == OBJ_BUFFER) {
-                const WlBuffer *b = o->data;
-                uint32_t pool_id = 0;
-                for (size_t k = 0; k < c->object_count; ++k) {
-                    if (c->objects[k].kind == OBJ_SHM_POOL && c->objects[k].data == b->pool) {
-                        pool_id = c->objects[k].id;
-                        break;
+            snapshot_tlv_close(out, meta_rec);
+
+            if (o->data) {
+                if (o->kind == OBJ_SHM_POOL) {
+                    const WlShmPool *p = o->data;
+                    size_t rec = snapshot_tlv_open(out, WL_OTAG_SHM_POOL);
+                    snapshot_put_u64(out, (uint64_t)p->size);
+                    snapshot_put_u32(out, (uint32_t)p->refcount);
+                    int ferr = ops->save_file(ops->ctx, p->file, out);
+                    if (ferr) return ferr;
+                    snapshot_tlv_close(out, rec);
+                } else if (o->kind == OBJ_BUFFER) {
+                    const WlBuffer *b = o->data;
+                    uint32_t pool_id = 0;
+                    for (size_t k = 0; k < c->object_count; ++k) {
+                        if (c->objects[k].kind == OBJ_SHM_POOL && c->objects[k].data == b->pool) {
+                            pool_id = c->objects[k].id;
+                            break;
+                        }
                     }
+                    size_t rec = snapshot_tlv_open(out, WL_OTAG_BUFFER);
+                    snapshot_put_u32(out, pool_id);
+                    snapshot_put_u32(out, b->gpu_resource);
+                    snapshot_put_u32(out, (uint32_t)b->offset);
+                    snapshot_put_u32(out, (uint32_t)b->width);
+                    snapshot_put_u32(out, (uint32_t)b->height);
+                    snapshot_put_u32(out, (uint32_t)b->stride);
+                    snapshot_put_u32(out, b->format);
+                    snapshot_put_u32(out, b->obj_id);
+                    snapshot_tlv_close(out, rec);
+                } else if (o->kind == OBJ_SURFACE) {
+                    const WlSurface *s = o->data;
+                    size_t rec = snapshot_tlv_open(out, WL_OTAG_SURFACE);
+                    snapshot_put_u32(out, s->obj_id);
+                    snapshot_put_u32(out, s->win_id);
+                    uint32_t flags = 0;
+                    if (s->has_window) flags |= 1u << 0;
+                    if (s->is_xdg) flags |= 1u << 1;
+                    if (s->is_popup) flags |= 1u << 2;
+                    if (s->is_csd) flags |= 1u << 3;
+                    if (s->maximized) flags |= 1u << 4;
+                    if (s->fullscreen) flags |= 1u << 5;
+                    if (s->activated) flags |= 1u << 6;
+                    if (s->minimized) flags |= 1u << 7;
+                    if (s->minimize_on_map) flags |= 1u << 8;
+                    if (s->resizing) flags |= 1u << 9;
+                    if (s->is_subsurface) flags |= 1u << 10;
+                    if (s->sub_desync) flags |= 1u << 11;
+                    if (s->is_cursor) flags |= 1u << 12;
+                    if (s->xdg_configured) flags |= 1u << 13;
+                    if (s->has_pending_buffer) flags |= 1u << 14;
+                    if (s->title_set) flags |= 1u << 15;
+                    if (s->wine_app) flags |= 1u << 16;
+                    snapshot_put_u32(out, flags);
+                    snapshot_put_u32(out, s->parent_surface_id);
+                    snapshot_put_u32(out, (uint32_t)s->sub_x);
+                    snapshot_put_u32(out, (uint32_t)s->sub_y);
+                    snapshot_put_u32(out, (uint32_t)s->sub_pending_x);
+                    snapshot_put_u32(out, (uint32_t)s->sub_pending_y);
+                    snapshot_put_u32(out, s->xdg_surface_id);
+                    snapshot_put_u32(out, s->xdg_toplevel_id);
+                    snapshot_put_u32(out, s->resize_serial);
+                    snapshot_put_u32(out, s->pending_ack);
+                    snapshot_put_u32(out, s->xdg_popup_id);
+                    snapshot_put_u32(out, s->popup_parent_id);
+                    put_rect(out, s->popup_rect);
+                    snapshot_put_u32(out, s->pending_buffer_id);
+                    snapshot_put_u32(out, s->pending_frame_cb);
+                    snapshot_put_u32(out, s->last_frame_ms);
+                    snapshot_put_u32(out, (uint32_t)s->buffer_scale);
+                    put_rect(out, s->vp_source);
+                    snapshot_put_u32(out, (uint32_t)s->vp_dst_w);
+                    snapshot_put_u32(out, (uint32_t)s->vp_dst_h);
+                    snapshot_put_u32(out, (uint32_t)s->width);
+                    snapshot_put_u32(out, (uint32_t)s->height);
+                    snapshot_put_u32(out, (uint32_t)s->frame_width);
+                    snapshot_put_u32(out, (uint32_t)s->frame_height);
+                    put_rect(out, s->geometry);
+                    put_rect(out, s->pending_geometry);
+                    snapshot_put_u32(out, (uint32_t)s->size_limits.min_width);
+                    snapshot_put_u32(out, (uint32_t)s->size_limits.min_height);
+                    snapshot_put_u32(out, (uint32_t)s->size_limits.max_width);
+                    snapshot_put_u32(out, (uint32_t)s->size_limits.max_height);
+                    snapshot_put_u32(out, (uint32_t)s->pending_size_limits.min_width);
+                    snapshot_put_u32(out, (uint32_t)s->pending_size_limits.min_height);
+                    snapshot_put_u32(out, (uint32_t)s->pending_size_limits.max_width);
+                    snapshot_put_u32(out, (uint32_t)s->pending_size_limits.max_height);
+                    snapshot_put_u32(out, (uint32_t)s->host_policy.limits.min_width);
+                    snapshot_put_u32(out, (uint32_t)s->host_policy.limits.min_height);
+                    snapshot_put_u32(out, (uint32_t)s->host_policy.limits.max_width);
+                    snapshot_put_u32(out, (uint32_t)s->host_policy.limits.max_height);
+                    snapshot_put_u8(out, (uint8_t)(s->host_policy.native_resize != 0));
+                    snapshot_put_string(out, s->title);
+                    snapshot_put_string(out, s->app_id);
+                    snapshot_tlv_close(out, rec);
+
+                    if (s->has_window && s->last_pixels && s->last_w > 0 && s->last_h > 0 &&
+                        s->last_stride > 0) {
+                        size_t fbytes = (size_t)s->last_stride * (size_t)s->last_h;
+                        size_t frec = snapshot_tlv_open(out, WL_OTAG_LAST_FRAME);
+                        snapshot_put_u32(out, (uint32_t)s->last_w);
+                        snapshot_put_u32(out, (uint32_t)s->last_h);
+                        snapshot_put_u32(out, (uint32_t)s->last_stride);
+                        snapshot_put_u32(out, (uint32_t)s->last_scale);
+                        snapshot_put_u8(out, (uint8_t)(s->last_alpha != 0));
+                        snapshot_put_bytes(out, s->last_pixels, fbytes);
+                        snapshot_tlv_close(out, frec);
+                    }
+                } else if (o->kind == OBJ_XDG_POSITIONER) {
+                    const WlPositioner *pos = o->data;
+                    size_t rec = snapshot_tlv_open(out, WL_OTAG_POSITIONER);
+                    put_rect(out, pos->size);
+                    put_rect(out, pos->anchor_rect);
+                    snapshot_put_u32(out, pos->anchor);
+                    snapshot_put_u32(out, pos->gravity);
+                    snapshot_tlv_close(out, rec);
+                } else if (o->kind == OBJ_DATA_SOURCE) {
+                    const WlDataSource *ds = o->data;
+                    size_t rec = snapshot_tlv_open(out, WL_OTAG_DATA_SOURCE);
+                    snapshot_put_u32(out, ds->obj_id);
+                    snapshot_put_u32(out, (uint32_t)ds->mime_count);
+                    for (size_t k = 0; k < ds->mime_count; ++k) snapshot_put_string(out, ds->mimes[k]);
+                    snapshot_tlv_close(out, rec);
+                } else if (o->kind == OBJ_TEXT_INPUT_V3) {
+                    const WlTextInput *ti = o->data;
+                    size_t rec = snapshot_tlv_open(out, WL_OTAG_TEXT_INPUT);
+                    snapshot_put_u32(out, ti->obj_id);
+                    snapshot_put_u8(out, (uint8_t)ti->enabled);
+                    snapshot_put_u8(out, (uint8_t)ti->pending_enabled);
+                    snapshot_put_u32(out, ti->commit_serial);
+                    snapshot_put_u32(out, ti->focused_surface);
+                    snapshot_put_u32(out, (uint32_t)ti->cursor_x);
+                    snapshot_put_u32(out, (uint32_t)ti->cursor_y);
+                    snapshot_put_u32(out, (uint32_t)ti->cursor_w);
+                    snapshot_put_u32(out, (uint32_t)ti->cursor_h);
+                    snapshot_put_u8(out, (uint8_t)ti->has_cursor_rect);
+                    snapshot_tlv_close(out, rec);
+                } else if (o->kind == OBJ_DMABUF_PARAMS) {
+                    const WlDmabufParams *dp = o->data;
+                    size_t rec = snapshot_tlv_open(out, WL_OTAG_DMABUF_PARAMS);
+                    snapshot_put_u32(out, dp->gpu_resource);
+                    snapshot_put_u32(out, (uint32_t)dp->stride);
+                    snapshot_put_u32(out, (uint32_t)dp->offset);
+                    snapshot_tlv_close(out, rec);
                 }
-                snapshot_put_u32(out, pool_id);
-                snapshot_put_u32(out, b->gpu_resource);
-                snapshot_put_u32(out, (uint32_t)b->offset);
-                snapshot_put_u32(out, (uint32_t)b->width);
-                snapshot_put_u32(out, (uint32_t)b->height);
-                snapshot_put_u32(out, (uint32_t)b->stride);
-                snapshot_put_u32(out, b->format);
-                snapshot_put_u32(out, b->obj_id);
-            } else if (o->kind == OBJ_SURFACE) {
-                const WlSurface *s = o->data;
-                snapshot_put_u32(out, s->obj_id);
-                snapshot_put_u32(out, s->win_id);
-                uint32_t flags = 0;
-                if (s->has_window) flags |= 1u << 0;
-                if (s->is_xdg) flags |= 1u << 1;
-                if (s->is_popup) flags |= 1u << 2;
-                if (s->is_csd) flags |= 1u << 3;
-                if (s->maximized) flags |= 1u << 4;
-                if (s->fullscreen) flags |= 1u << 5;
-                if (s->activated) flags |= 1u << 6;
-                if (s->minimized) flags |= 1u << 7;
-                if (s->minimize_on_map) flags |= 1u << 8;
-                if (s->resizing) flags |= 1u << 9;
-                if (s->is_subsurface) flags |= 1u << 10;
-                if (s->sub_desync) flags |= 1u << 11;
-                if (s->is_cursor) flags |= 1u << 12;
-                if (s->xdg_configured) flags |= 1u << 13;
-                if (s->has_pending_buffer) flags |= 1u << 14;
-                if (s->title_set) flags |= 1u << 15;
-                if (s->wine_app) flags |= 1u << 16;
-                snapshot_put_u32(out, flags);
-                snapshot_put_u32(out, s->parent_surface_id);
-                snapshot_put_u32(out, (uint32_t)s->sub_x);
-                snapshot_put_u32(out, (uint32_t)s->sub_y);
-                snapshot_put_u32(out, (uint32_t)s->sub_pending_x);
-                snapshot_put_u32(out, (uint32_t)s->sub_pending_y);
-                snapshot_put_u32(out, s->xdg_surface_id);
-                snapshot_put_u32(out, s->xdg_toplevel_id);
-                snapshot_put_u32(out, s->resize_serial);
-                snapshot_put_u32(out, s->pending_ack);
-                snapshot_put_u32(out, s->xdg_popup_id);
-                snapshot_put_u32(out, s->popup_parent_id);
-                put_rect(out, s->popup_rect);
-                snapshot_put_u32(out, s->pending_buffer_id);
-                snapshot_put_u32(out, s->pending_frame_cb);
-                snapshot_put_u32(out, s->last_frame_ms);
-                snapshot_put_u32(out, (uint32_t)s->buffer_scale);
-                put_rect(out, s->vp_source);
-                snapshot_put_u32(out, (uint32_t)s->vp_dst_w);
-                snapshot_put_u32(out, (uint32_t)s->vp_dst_h);
-                snapshot_put_u32(out, (uint32_t)s->width);
-                snapshot_put_u32(out, (uint32_t)s->height);
-                snapshot_put_u32(out, (uint32_t)s->frame_width);
-                snapshot_put_u32(out, (uint32_t)s->frame_height);
-                put_rect(out, s->geometry);
-                put_rect(out, s->pending_geometry);
-                snapshot_put_u32(out, (uint32_t)s->size_limits.min_width);
-                snapshot_put_u32(out, (uint32_t)s->size_limits.min_height);
-                snapshot_put_u32(out, (uint32_t)s->size_limits.max_width);
-                snapshot_put_u32(out, (uint32_t)s->size_limits.max_height);
-                snapshot_put_u32(out, (uint32_t)s->pending_size_limits.min_width);
-                snapshot_put_u32(out, (uint32_t)s->pending_size_limits.min_height);
-                snapshot_put_u32(out, (uint32_t)s->pending_size_limits.max_width);
-                snapshot_put_u32(out, (uint32_t)s->pending_size_limits.max_height);
-                snapshot_put_u32(out, (uint32_t)s->host_policy.limits.min_width);
-                snapshot_put_u32(out, (uint32_t)s->host_policy.limits.min_height);
-                snapshot_put_u32(out, (uint32_t)s->host_policy.limits.max_width);
-                snapshot_put_u32(out, (uint32_t)s->host_policy.limits.max_height);
-                snapshot_put_u8(out, (uint8_t)(s->host_policy.native_resize != 0));
-                snapshot_put_string(out, s->title);
-                snapshot_put_string(out, s->app_id);
-                if (s->has_window && s->last_pixels && s->last_w > 0 && s->last_h > 0 && s->last_stride > 0) {
-                    size_t fbytes = (size_t)s->last_stride * (size_t)s->last_h;
-                    snapshot_put_u8(out, 1);
-                    snapshot_put_u32(out, (uint32_t)s->last_w);
-                    snapshot_put_u32(out, (uint32_t)s->last_h);
-                    snapshot_put_u32(out, (uint32_t)s->last_stride);
-                    snapshot_put_u32(out, (uint32_t)s->last_scale);
-                    snapshot_put_u8(out, (uint8_t)(s->last_alpha != 0));
-                    snapshot_put_bytes(out, s->last_pixels, fbytes);
-                } else {
-                    snapshot_put_u8(out, 0);
-                }
-            } else if (o->kind == OBJ_XDG_POSITIONER) {
-                const WlPositioner *pos = o->data;
-                put_rect(out, pos->size);
-                put_rect(out, pos->anchor_rect);
-                snapshot_put_u32(out, pos->anchor);
-                snapshot_put_u32(out, pos->gravity);
-            } else if (o->kind == OBJ_DATA_SOURCE) {
-                const WlDataSource *ds = o->data;
-                snapshot_put_u32(out, ds->obj_id);
-                snapshot_put_u32(out, (uint32_t)ds->mime_count);
-                for (size_t k = 0; k < ds->mime_count; ++k) snapshot_put_string(out, ds->mimes[k]);
-            } else if (o->kind == OBJ_TEXT_INPUT_V3) {
-                const WlTextInput *ti = o->data;
-                snapshot_put_u32(out, ti->obj_id);
-                snapshot_put_u8(out, (uint8_t)ti->enabled);
-                snapshot_put_u8(out, (uint8_t)ti->pending_enabled);
-                snapshot_put_u32(out, ti->commit_serial);
-                snapshot_put_u32(out, ti->focused_surface);
-                snapshot_put_u32(out, (uint32_t)ti->cursor_x);
-                snapshot_put_u32(out, (uint32_t)ti->cursor_y);
-                snapshot_put_u32(out, (uint32_t)ti->cursor_w);
-                snapshot_put_u32(out, (uint32_t)ti->cursor_h);
-                snapshot_put_u8(out, (uint8_t)ti->has_cursor_rect);
-            } else if (o->kind == OBJ_DMABUF_PARAMS) {
-                const WlDmabufParams *dp = o->data;
-                snapshot_put_u32(out, dp->gpu_resource);
-                snapshot_put_u32(out, (uint32_t)dp->stride);
-                snapshot_put_u32(out, (uint32_t)dp->offset);
             }
+
+            snapshot_tlv_end(out);
+            snapshot_tlv_close(out, obj_rec);
         }
+
+        snapshot_tlv_end(out);
+        snapshot_tlv_close(out, cl_rec);
     }
-    return 0;
+
+    snapshot_tlv_end(out);
+    return out->error;
 }
 
 static WlSurface *find_surface_by_id(WlClient *c, uint32_t id) {
     if (!id) return NULL;
     WlObject *o = obj_find(c, id);
     return (o && o->kind == OBJ_SURFACE) ? o->data : NULL;
+}
+
+static int restore_wl_object(WlClient *c, SnapshotReader *in, const WaylandSnapshotOps *ops,
+                             uint32_t *out_buffer_pool_id) {
+    if (c->object_count >= WL_MAX_OBJECTS) return -LINUX_ENOSPC;
+    WlObject *o = &c->objects[c->object_count++];
+    memset(o, 0, sizeof(*o));
+    int saw_meta = 0;
+
+    uint16_t tag = 0;
+    SnapshotReader val;
+    int rc;
+    while ((rc = snapshot_tlv_next(in, &tag, &val)) > 0) {
+        if (tag == WL_OTAG_META) {
+            o->id = snapshot_get_u32(&val);
+            char iface[64];
+            snapshot_get_string(&val, iface, sizeof(iface));
+            o->version = snapshot_get_u32(&val);
+            o->aux_id = snapshot_get_u32(&val);
+            if (val.error) return val.error;
+            const WlObjIfaceSpec *spec = wl_iface_by_name(iface);
+            if (!spec || o->version > spec->max_version) return -LINUX_ENOTSUP;
+            o->kind = spec->kind;
+            saw_meta = 1;
+        } else if (tag == WL_OTAG_SHM_POOL) {
+            if (!saw_meta || o->kind != OBJ_SHM_POOL) return -LINUX_EINVAL;
+            WlShmPool *p = calloc(1, sizeof(*p));
+            if (!p) return -LINUX_ENOMEM;
+            p->size = (size_t)snapshot_get_u64(&val);
+            p->refcount = (int)snapshot_get_u32(&val);
+            p->file = -1;
+            o->data = p;
+            int ferr = ops->restore_file(ops->ctx, &val, &p->file);
+            if (ferr) return ferr;
+            if (val.error) return val.error;
+            if (p->file >= 0 && p->size > 0 && c->comp->io.map)
+                p->mapped = c->comp->io.map(c->comp->io.ctx, p->file, p->size);
+        } else if (tag == WL_OTAG_BUFFER) {
+            if (!saw_meta || o->kind != OBJ_BUFFER) return -LINUX_EINVAL;
+            WlBuffer *b = calloc(1, sizeof(*b));
+            if (!b) return -LINUX_ENOMEM;
+            *out_buffer_pool_id = snapshot_get_u32(&val);
+            b->gpu_resource = snapshot_get_u32(&val);
+            b->offset = (int32_t)snapshot_get_u32(&val);
+            b->width = (int32_t)snapshot_get_u32(&val);
+            b->height = (int32_t)snapshot_get_u32(&val);
+            b->stride = (int32_t)snapshot_get_u32(&val);
+            b->format = snapshot_get_u32(&val);
+            b->obj_id = snapshot_get_u32(&val);
+            o->data = b;
+            if (val.error) return val.error;
+        } else if (tag == WL_OTAG_SURFACE) {
+            if (!saw_meta || o->kind != OBJ_SURFACE) return -LINUX_EINVAL;
+            WlSurface *s = calloc(1, sizeof(*s));
+            if (!s) return -LINUX_ENOMEM;
+            s->obj_id = snapshot_get_u32(&val);
+            s->win_id = snapshot_get_u32(&val);
+            uint32_t flags = snapshot_get_u32(&val);
+            s->has_window = (flags & (1u << 0)) != 0;
+            s->is_xdg = (flags & (1u << 1)) != 0;
+            s->is_popup = (flags & (1u << 2)) != 0;
+            s->is_csd = (flags & (1u << 3)) != 0;
+            s->maximized = (flags & (1u << 4)) != 0;
+            s->fullscreen = (flags & (1u << 5)) != 0;
+            s->activated = (flags & (1u << 6)) != 0;
+            s->minimized = (flags & (1u << 7)) != 0;
+            s->minimize_on_map = (flags & (1u << 8)) != 0;
+            s->resizing = (flags & (1u << 9)) != 0;
+            s->is_subsurface = (flags & (1u << 10)) != 0;
+            s->sub_desync = (flags & (1u << 11)) != 0;
+            s->is_cursor = (flags & (1u << 12)) != 0;
+            s->xdg_configured = (flags & (1u << 13)) != 0;
+            s->has_pending_buffer = (flags & (1u << 14)) != 0;
+            s->title_set = (flags & (1u << 15)) != 0;
+            s->wine_app = (flags & (1u << 16)) != 0;
+            s->parent_surface_id = snapshot_get_u32(&val);
+            s->sub_x = (int32_t)snapshot_get_u32(&val);
+            s->sub_y = (int32_t)snapshot_get_u32(&val);
+            s->sub_pending_x = (int32_t)snapshot_get_u32(&val);
+            s->sub_pending_y = (int32_t)snapshot_get_u32(&val);
+            s->xdg_surface_id = snapshot_get_u32(&val);
+            s->xdg_toplevel_id = snapshot_get_u32(&val);
+            s->resize_serial = snapshot_get_u32(&val);
+            s->pending_ack = snapshot_get_u32(&val);
+            s->xdg_popup_id = snapshot_get_u32(&val);
+            s->popup_parent_id = snapshot_get_u32(&val);
+            s->popup_rect = get_rect(&val);
+            s->pending_buffer_id = snapshot_get_u32(&val);
+            s->pending_frame_cb = snapshot_get_u32(&val);
+            s->last_frame_ms = snapshot_get_u32(&val);
+            s->buffer_scale = (int32_t)snapshot_get_u32(&val);
+            s->vp_source = get_rect(&val);
+            s->vp_dst_w = (int32_t)snapshot_get_u32(&val);
+            s->vp_dst_h = (int32_t)snapshot_get_u32(&val);
+            s->width = (int32_t)snapshot_get_u32(&val);
+            s->height = (int32_t)snapshot_get_u32(&val);
+            s->frame_width = (int32_t)snapshot_get_u32(&val);
+            s->frame_height = (int32_t)snapshot_get_u32(&val);
+            s->geometry = get_rect(&val);
+            s->pending_geometry = get_rect(&val);
+            s->size_limits.min_width = (int32_t)snapshot_get_u32(&val);
+            s->size_limits.min_height = (int32_t)snapshot_get_u32(&val);
+            s->size_limits.max_width = (int32_t)snapshot_get_u32(&val);
+            s->size_limits.max_height = (int32_t)snapshot_get_u32(&val);
+            s->pending_size_limits.min_width = (int32_t)snapshot_get_u32(&val);
+            s->pending_size_limits.min_height = (int32_t)snapshot_get_u32(&val);
+            s->pending_size_limits.max_width = (int32_t)snapshot_get_u32(&val);
+            s->pending_size_limits.max_height = (int32_t)snapshot_get_u32(&val);
+            s->host_policy.limits.min_width = (int32_t)snapshot_get_u32(&val);
+            s->host_policy.limits.min_height = (int32_t)snapshot_get_u32(&val);
+            s->host_policy.limits.max_width = (int32_t)snapshot_get_u32(&val);
+            s->host_policy.limits.max_height = (int32_t)snapshot_get_u32(&val);
+            s->host_policy.native_resize = snapshot_get_u8(&val) != 0;
+            snapshot_get_string(&val, s->title, sizeof(s->title));
+            snapshot_get_string(&val, s->app_id, sizeof(s->app_id));
+            o->data = s;
+            if (val.error) return val.error;
+        } else if (tag == WL_OTAG_LAST_FRAME) {
+            if (!saw_meta || o->kind != OBJ_SURFACE || !o->data) continue;
+            WlSurface *s = o->data;
+            s->last_w = (int32_t)snapshot_get_u32(&val);
+            s->last_h = (int32_t)snapshot_get_u32(&val);
+            s->last_stride = (int32_t)snapshot_get_u32(&val);
+            s->last_scale = (int32_t)snapshot_get_u32(&val);
+            s->last_alpha = snapshot_get_u8(&val) != 0;
+            if (!val.error && s->last_w > 0 && s->last_h > 0 && s->last_stride > 0 &&
+                (size_t)s->last_stride <= SIZE_MAX / (size_t)s->last_h) {
+                size_t fbytes = (size_t)s->last_stride * (size_t)s->last_h;
+                s->last_pixels = malloc(fbytes);
+                if (!s->last_pixels) return -LINUX_ENOMEM;
+                snapshot_get_bytes(&val, s->last_pixels, fbytes);
+            }
+            if (val.error) return val.error;
+        } else if (tag == WL_OTAG_POSITIONER) {
+            if (!saw_meta || o->kind != OBJ_XDG_POSITIONER) return -LINUX_EINVAL;
+            WlPositioner *pos = calloc(1, sizeof(*pos));
+            if (!pos) return -LINUX_ENOMEM;
+            pos->size = get_rect(&val);
+            pos->anchor_rect = get_rect(&val);
+            pos->anchor = snapshot_get_u32(&val);
+            pos->gravity = snapshot_get_u32(&val);
+            o->data = pos;
+            if (val.error) return val.error;
+        } else if (tag == WL_OTAG_DATA_SOURCE) {
+            if (!saw_meta || o->kind != OBJ_DATA_SOURCE) return -LINUX_EINVAL;
+            WlDataSource *ds = calloc(1, sizeof(*ds));
+            if (!ds) return -LINUX_ENOMEM;
+            ds->obj_id = snapshot_get_u32(&val);
+            uint32_t mc = snapshot_get_u32(&val);
+            ds->mime_count = mc < 16 ? mc : 16;
+            for (uint32_t k = 0; k < mc; ++k) {
+                char tmp[64];
+                snapshot_get_string(&val, tmp, sizeof(tmp));
+                if (k < 16) memcpy(ds->mimes[k], tmp, sizeof(ds->mimes[k]));
+            }
+            o->data = ds;
+            if (val.error) return val.error;
+        } else if (tag == WL_OTAG_TEXT_INPUT) {
+            if (!saw_meta || o->kind != OBJ_TEXT_INPUT_V3) return -LINUX_EINVAL;
+            WlTextInput *ti = calloc(1, sizeof(*ti));
+            if (!ti) return -LINUX_ENOMEM;
+            ti->obj_id = snapshot_get_u32(&val);
+            ti->enabled = snapshot_get_u8(&val) != 0;
+            ti->pending_enabled = snapshot_get_u8(&val) != 0;
+            ti->commit_serial = snapshot_get_u32(&val);
+            ti->focused_surface = snapshot_get_u32(&val);
+            ti->cursor_x = (int32_t)snapshot_get_u32(&val);
+            ti->cursor_y = (int32_t)snapshot_get_u32(&val);
+            ti->cursor_w = (int32_t)snapshot_get_u32(&val);
+            ti->cursor_h = (int32_t)snapshot_get_u32(&val);
+            ti->has_cursor_rect = snapshot_get_u8(&val) != 0;
+            o->data = ti;
+            if (val.error) return val.error;
+        } else if (tag == WL_OTAG_DMABUF_PARAMS) {
+            if (!saw_meta || o->kind != OBJ_DMABUF_PARAMS) return -LINUX_EINVAL;
+            WlDmabufParams *dp = calloc(1, sizeof(*dp));
+            if (!dp) return -LINUX_ENOMEM;
+            dp->gpu_resource = snapshot_get_u32(&val);
+            dp->stride = (int32_t)snapshot_get_u32(&val);
+            dp->offset = (int32_t)snapshot_get_u32(&val);
+            o->data = dp;
+            if (val.error) return val.error;
+        } else {
+            int uerr = snapshot_tlv_unknown(tag);
+            if (uerr) return uerr;
+        }
+    }
+    if (rc < 0) return rc;
+    return saw_meta ? 0 : -LINUX_EINVAL;
+}
+
+static int restore_wl_client(WaylandCompositor *comp, size_t slot, SnapshotReader *in,
+                             const WaylandSnapshotOps *ops) {
+    WlClient *c = calloc(1, sizeof(*c));
+    if (!c) return -LINUX_ENOMEM;
+    c->comp = comp;
+    c->conn = -1;
+    comp->clients[slot] = c;
+
+    uint32_t buffer_pool_ids[WL_MAX_OBJECTS];
+    memset(buffer_pool_ids, 0, sizeof(buffer_pool_ids));
+
+    uint16_t tag = 0;
+    SnapshotReader val;
+    int rc;
+    while ((rc = snapshot_tlv_next(in, &tag, &val)) > 0) {
+        if (tag == WL_CTAG_CONN) {
+            int err = ops->restore_conn(ops->ctx, &val, &c->conn);
+            if (err) return err;
+            if (val.error) return val.error;
+        } else if (tag == WL_CTAG_BUFFERS) {
+            uint32_t in_len = snapshot_get_u32(&val);
+            if (in_len > sizeof(c->in_buf)) return -LINUX_EINVAL;
+            c->in_len = in_len;
+            if (in_len) snapshot_get_bytes(&val, c->in_buf, in_len);
+            uint32_t out_len = snapshot_get_u32(&val);
+            if (out_len > sizeof(c->out_buf)) return -LINUX_EINVAL;
+            c->out_len = out_len;
+            if (out_len) snapshot_get_bytes(&val, c->out_buf, out_len);
+            c->next_server_id = snapshot_get_u32(&val);
+            if (val.error) return val.error;
+        } else if (tag == WL_CTAG_IN_FDS) {
+            uint32_t count = snapshot_get_u32(&val);
+            if (val.error || count > WL_FD_QUEUE) return val.error ? val.error : -LINUX_EINVAL;
+            c->in_fd_head = 0;
+            c->in_fd_count = 0;
+            for (uint32_t k = 0; k < count; ++k) {
+                int64_t f = -1;
+                int ferr = ops->restore_file(ops->ctx, &val, &f);
+                if (ferr) return ferr;
+                c->in_fds[c->in_fd_count++] = f;
+            }
+            if (val.error) return val.error;
+        } else if (tag == WL_CTAG_INPUT_STATE) {
+            c->pointer_focus_surface = snapshot_get_u32(&val);
+            c->pointer_x = f64_from_bits(snapshot_get_u64(&val));
+            c->pointer_y = f64_from_bits(snapshot_get_u64(&val));
+            c->resize_press_window = snapshot_get_u32(&val);
+            c->resize_press_serial = snapshot_get_u32(&val);
+            c->keyboard_focus_surface = snapshot_get_u32(&val);
+            get_u32_array(&val, c->pointer_ids, 8, &c->pointer_count);
+            get_u32_array(&val, c->keyboard_ids, 8, &c->keyboard_count);
+            get_u32_array(&val, c->text_input_ids, 8, &c->text_input_count);
+            get_u32_array(&val, c->data_device_ids, 8, &c->data_device_count);
+            get_u32_array(&val, c->output_ids, 4, &c->output_count);
+            if (val.error) return val.error;
+        } else if (tag == WL_CTAG_POPUP_PRESS) {
+            c->popup_press.surface_id = snapshot_get_u32(&val);
+            c->popup_press.win_id = snapshot_get_u32(&val);
+            c->popup_press.time_ms = snapshot_get_u32(&val);
+            c->popup_press.x = f64_from_bits(snapshot_get_u64(&val));
+            c->popup_press.y = f64_from_bits(snapshot_get_u64(&val));
+            if (val.error) return val.error;
+        } else if (tag == WL_CTAG_OBJECT) {
+            size_t oi = c->object_count;
+            int oerr = restore_wl_object(c, &val, ops, &buffer_pool_ids[oi]);
+            if (oerr) return oerr;
+        } else {
+            int uerr = snapshot_tlv_unknown(tag);
+            if (uerr) return uerr;
+        }
+    }
+    if (rc < 0) return rc;
+    if (c->conn < 0) return -LINUX_EINVAL;
+
+    for (size_t oi = 0; oi < c->object_count; ++oi) {
+        if (c->objects[oi].kind == OBJ_BUFFER && c->objects[oi].data && buffer_pool_ids[oi]) {
+            WlBuffer *b = c->objects[oi].data;
+            WlObject *po = obj_find(c, buffer_pool_ids[oi]);
+            if (po && po->kind == OBJ_SHM_POOL) b->pool = po->data;
+        }
+    }
+    return 0;
 }
 
 int wayland_compositor_snapshot_restore(WaylandCompositor *comp, SnapshotReader *in,
@@ -2822,220 +3241,27 @@ int wayland_compositor_snapshot_restore(WaylandCompositor *comp, SnapshotReader 
             comp->clients[i] = NULL;
         }
     }
-    comp->next_win_id = snapshot_get_u32(in);
-    comp->next_serial = snapshot_get_u32(in);
-    comp->next_server_id = snapshot_get_u32(in);
-    uint32_t client_count = snapshot_get_u32(in);
-    if (in->error || client_count > WL_MAX_CLIENTS) return in->error ? in->error : -LINUX_EINVAL;
 
-    for (uint32_t ci = 0; ci < client_count; ++ci) {
-        int64_t conn = -1;
-        int err = ops->restore_conn(ops->ctx, in, &conn);
-        if (err) return err;
-        WlClient *c = calloc(1, sizeof(*c));
-        if (!c) {
-            comp->io.close(comp->io.ctx, conn);
-            return -LINUX_ENOMEM;
-        }
-        c->comp = comp;
-        c->conn = conn;
-        comp->clients[ci] = c;
-
-        uint32_t in_len = snapshot_get_u32(in);
-        if (in_len > sizeof(c->in_buf)) return -LINUX_EINVAL;
-        c->in_len = in_len;
-        if (in_len) snapshot_get_bytes(in, c->in_buf, in_len);
-        uint32_t out_len = snapshot_get_u32(in);
-        if (out_len > sizeof(c->out_buf)) return -LINUX_EINVAL;
-        c->out_len = out_len;
-        if (out_len) snapshot_get_bytes(in, c->out_buf, out_len);
-        c->next_server_id = snapshot_get_u32(in);
-        c->pointer_focus_surface = snapshot_get_u32(in);
-        c->pointer_x = f64_from_bits(snapshot_get_u64(in));
-        c->pointer_y = f64_from_bits(snapshot_get_u64(in));
-        c->resize_press_window = snapshot_get_u32(in);
-        c->resize_press_serial = snapshot_get_u32(in);
-        c->popup_press.surface_id = snapshot_get_u32(in);
-        c->popup_press.win_id = snapshot_get_u32(in);
-        c->popup_press.time_ms = snapshot_get_u32(in);
-        c->popup_press.x = f64_from_bits(snapshot_get_u64(in));
-        c->popup_press.y = f64_from_bits(snapshot_get_u64(in));
-        c->keyboard_focus_surface = snapshot_get_u32(in);
-        get_u32_array(in, c->pointer_ids, 8, &c->pointer_count);
-        get_u32_array(in, c->keyboard_ids, 8, &c->keyboard_count);
-        get_u32_array(in, c->text_input_ids, 8, &c->text_input_count);
-        get_u32_array(in, c->data_device_ids, 8, &c->data_device_count);
-        get_u32_array(in, c->output_ids, 4, &c->output_count);
-        uint32_t obj_count = snapshot_get_u32(in);
-        if (in->error || obj_count > WL_MAX_OBJECTS) return in->error ? in->error : -LINUX_EINVAL;
-
-        uint32_t buffer_pool_ids[WL_MAX_OBJECTS];
-        memset(buffer_pool_ids, 0, sizeof(buffer_pool_ids));
-
-        for (uint32_t oi = 0; oi < obj_count; ++oi) {
-            uint32_t id = snapshot_get_u32(in);
-            WlObjKind kind = (WlObjKind)snapshot_get_u32(in);
-            uint32_t version = snapshot_get_u32(in);
-            uint32_t aux_id = snapshot_get_u32(in);
-            int has_data = snapshot_get_u8(in) != 0;
-            if (in->error) return in->error;
-            WlObject *o = &c->objects[c->object_count++];
-            *o = (WlObject){.id = id, .kind = kind, .version = version, .aux_id = aux_id};
-            if (!has_data) continue;
-            if (kind == OBJ_SHM_POOL) {
-                WlShmPool *p = calloc(1, sizeof(*p));
-                if (!p) return -LINUX_ENOMEM;
-                p->size = (size_t)snapshot_get_u64(in);
-                p->refcount = (int)snapshot_get_u32(in);
-                p->file = -1;
-                o->data = p;
-                int ferr = ops->restore_file(ops->ctx, in, &p->file);
-                if (ferr) return ferr;
-                if (p->file >= 0 && p->size > 0 && comp->io.map)
-                    p->mapped = comp->io.map(comp->io.ctx, p->file, p->size);
-            } else if (kind == OBJ_BUFFER) {
-                WlBuffer *b = calloc(1, sizeof(*b));
-                if (!b) return -LINUX_ENOMEM;
-                buffer_pool_ids[oi] = snapshot_get_u32(in);
-                b->gpu_resource = snapshot_get_u32(in);
-                b->offset = (int32_t)snapshot_get_u32(in);
-                b->width = (int32_t)snapshot_get_u32(in);
-                b->height = (int32_t)snapshot_get_u32(in);
-                b->stride = (int32_t)snapshot_get_u32(in);
-                b->format = snapshot_get_u32(in);
-                b->obj_id = snapshot_get_u32(in);
-                o->data = b;
-            } else if (kind == OBJ_SURFACE) {
-                WlSurface *s = calloc(1, sizeof(*s));
-                if (!s) return -LINUX_ENOMEM;
-                s->obj_id = snapshot_get_u32(in);
-                s->win_id = snapshot_get_u32(in);
-                uint32_t flags = snapshot_get_u32(in);
-                s->has_window = (flags & (1u << 0)) != 0;
-                s->is_xdg = (flags & (1u << 1)) != 0;
-                s->is_popup = (flags & (1u << 2)) != 0;
-                s->is_csd = (flags & (1u << 3)) != 0;
-                s->maximized = (flags & (1u << 4)) != 0;
-                s->fullscreen = (flags & (1u << 5)) != 0;
-                s->activated = (flags & (1u << 6)) != 0;
-                s->minimized = (flags & (1u << 7)) != 0;
-                s->minimize_on_map = (flags & (1u << 8)) != 0;
-                s->resizing = (flags & (1u << 9)) != 0;
-                s->is_subsurface = (flags & (1u << 10)) != 0;
-                s->sub_desync = (flags & (1u << 11)) != 0;
-                s->is_cursor = (flags & (1u << 12)) != 0;
-                s->xdg_configured = (flags & (1u << 13)) != 0;
-                s->has_pending_buffer = (flags & (1u << 14)) != 0;
-                s->title_set = (flags & (1u << 15)) != 0;
-                s->wine_app = (flags & (1u << 16)) != 0;
-                s->parent_surface_id = snapshot_get_u32(in);
-                s->sub_x = (int32_t)snapshot_get_u32(in);
-                s->sub_y = (int32_t)snapshot_get_u32(in);
-                s->sub_pending_x = (int32_t)snapshot_get_u32(in);
-                s->sub_pending_y = (int32_t)snapshot_get_u32(in);
-                s->xdg_surface_id = snapshot_get_u32(in);
-                s->xdg_toplevel_id = snapshot_get_u32(in);
-                s->resize_serial = snapshot_get_u32(in);
-                s->pending_ack = snapshot_get_u32(in);
-                s->xdg_popup_id = snapshot_get_u32(in);
-                s->popup_parent_id = snapshot_get_u32(in);
-                s->popup_rect = get_rect(in);
-                s->pending_buffer_id = snapshot_get_u32(in);
-                s->pending_frame_cb = snapshot_get_u32(in);
-                s->last_frame_ms = snapshot_get_u32(in);
-                s->buffer_scale = (int32_t)snapshot_get_u32(in);
-                s->vp_source = get_rect(in);
-                s->vp_dst_w = (int32_t)snapshot_get_u32(in);
-                s->vp_dst_h = (int32_t)snapshot_get_u32(in);
-                s->width = (int32_t)snapshot_get_u32(in);
-                s->height = (int32_t)snapshot_get_u32(in);
-                s->frame_width = (int32_t)snapshot_get_u32(in);
-                s->frame_height = (int32_t)snapshot_get_u32(in);
-                s->geometry = get_rect(in);
-                s->pending_geometry = get_rect(in);
-                s->size_limits.min_width = (int32_t)snapshot_get_u32(in);
-                s->size_limits.min_height = (int32_t)snapshot_get_u32(in);
-                s->size_limits.max_width = (int32_t)snapshot_get_u32(in);
-                s->size_limits.max_height = (int32_t)snapshot_get_u32(in);
-                s->pending_size_limits.min_width = (int32_t)snapshot_get_u32(in);
-                s->pending_size_limits.min_height = (int32_t)snapshot_get_u32(in);
-                s->pending_size_limits.max_width = (int32_t)snapshot_get_u32(in);
-                s->pending_size_limits.max_height = (int32_t)snapshot_get_u32(in);
-                s->host_policy.limits.min_width = (int32_t)snapshot_get_u32(in);
-                s->host_policy.limits.min_height = (int32_t)snapshot_get_u32(in);
-                s->host_policy.limits.max_width = (int32_t)snapshot_get_u32(in);
-                s->host_policy.limits.max_height = (int32_t)snapshot_get_u32(in);
-                s->host_policy.native_resize = snapshot_get_u8(in) != 0;
-                snapshot_get_string(in, s->title, sizeof(s->title));
-                snapshot_get_string(in, s->app_id, sizeof(s->app_id));
-                o->data = s;
-                if (snapshot_get_u8(in)) {
-                    s->last_w = (int32_t)snapshot_get_u32(in);
-                    s->last_h = (int32_t)snapshot_get_u32(in);
-                    s->last_stride = (int32_t)snapshot_get_u32(in);
-                    s->last_scale = (int32_t)snapshot_get_u32(in);
-                    s->last_alpha = snapshot_get_u8(in) != 0;
-                    if (s->last_w > 0 && s->last_h > 0 && s->last_stride > 0 &&
-                        (size_t)s->last_stride <= SIZE_MAX / (size_t)s->last_h) {
-                        size_t fbytes = (size_t)s->last_stride * (size_t)s->last_h;
-                        s->last_pixels = malloc(fbytes);
-                        if (!s->last_pixels) return -LINUX_ENOMEM;
-                        snapshot_get_bytes(in, s->last_pixels, fbytes);
-                    }
-                }
-            } else if (kind == OBJ_XDG_POSITIONER) {
-                WlPositioner *pos = calloc(1, sizeof(*pos));
-                if (!pos) return -LINUX_ENOMEM;
-                pos->size = get_rect(in);
-                pos->anchor_rect = get_rect(in);
-                pos->anchor = snapshot_get_u32(in);
-                pos->gravity = snapshot_get_u32(in);
-                o->data = pos;
-            } else if (kind == OBJ_DATA_SOURCE) {
-                WlDataSource *ds = calloc(1, sizeof(*ds));
-                if (!ds) return -LINUX_ENOMEM;
-                ds->obj_id = snapshot_get_u32(in);
-                uint32_t mc = snapshot_get_u32(in);
-                ds->mime_count = mc < 16 ? mc : 16;
-                for (uint32_t k = 0; k < mc; ++k) {
-                    char tmp[64];
-                    snapshot_get_string(in, tmp, sizeof(tmp));
-                    if (k < 16) memcpy(ds->mimes[k], tmp, sizeof(ds->mimes[k]));
-                }
-                o->data = ds;
-            } else if (kind == OBJ_TEXT_INPUT_V3) {
-                WlTextInput *ti = calloc(1, sizeof(*ti));
-                if (!ti) return -LINUX_ENOMEM;
-                ti->obj_id = snapshot_get_u32(in);
-                ti->enabled = snapshot_get_u8(in) != 0;
-                ti->pending_enabled = snapshot_get_u8(in) != 0;
-                ti->commit_serial = snapshot_get_u32(in);
-                ti->focused_surface = snapshot_get_u32(in);
-                ti->cursor_x = (int32_t)snapshot_get_u32(in);
-                ti->cursor_y = (int32_t)snapshot_get_u32(in);
-                ti->cursor_w = (int32_t)snapshot_get_u32(in);
-                ti->cursor_h = (int32_t)snapshot_get_u32(in);
-                ti->has_cursor_rect = snapshot_get_u8(in) != 0;
-                o->data = ti;
-            } else if (kind == OBJ_DMABUF_PARAMS) {
-                WlDmabufParams *dp = calloc(1, sizeof(*dp));
-                if (!dp) return -LINUX_ENOMEM;
-                dp->gpu_resource = snapshot_get_u32(in);
-                dp->stride = (int32_t)snapshot_get_u32(in);
-                dp->offset = (int32_t)snapshot_get_u32(in);
-                o->data = dp;
-            }
-            if (in->error) return in->error;
-        }
-
-        for (uint32_t oi = 0; oi < obj_count; ++oi) {
-            if (c->objects[oi].kind == OBJ_BUFFER && c->objects[oi].data && buffer_pool_ids[oi]) {
-                WlBuffer *b = c->objects[oi].data;
-                WlObject *po = obj_find(c, buffer_pool_ids[oi]);
-                if (po && po->kind == OBJ_SHM_POOL) b->pool = po->data;
-            }
+    size_t client_slot = 0;
+    uint16_t tag = 0;
+    SnapshotReader val;
+    int rc;
+    while ((rc = snapshot_tlv_next(in, &tag, &val)) > 0) {
+        if (tag == WL_TAG_COMP_HEADER) {
+            comp->next_win_id = snapshot_get_u32(&val);
+            comp->next_serial = snapshot_get_u32(&val);
+            comp->next_server_id = snapshot_get_u32(&val);
+            if (val.error) return val.error;
+        } else if (tag == WL_TAG_CLIENT) {
+            if (client_slot >= WL_MAX_CLIENTS) return -LINUX_ENOSPC;
+            int cerr = restore_wl_client(comp, client_slot++, &val, ops);
+            if (cerr) return cerr;
+        } else {
+            int uerr = snapshot_tlv_unknown(tag);
+            if (uerr) return uerr;
         }
     }
+    if (rc < 0) return rc;
 
     // Reconstruct host windows & present their latest frames.
     for (size_t ci = 0; ci < WL_MAX_CLIENTS; ++ci) {
@@ -3085,4 +3311,51 @@ int wayland_compositor_snapshot_restore(WaylandCompositor *comp, SnapshotReader 
         }
     }
     return in->error ? in->error : 0;
+}
+
+static int null_hal_win_create(void *ctx, uint32_t win_id, int32_t w, int32_t h, const char *title,
+                               int borderless, HostPopupPlacement popup,
+                               HostWindowPolicy policy) {
+    (void)ctx;
+    (void)win_id;
+    (void)w;
+    (void)h;
+    (void)title;
+    (void)borderless;
+    (void)popup;
+    (void)policy;
+    return 0;
+}
+
+static void null_hal_win_destroy(void *ctx, uint32_t win_id) {
+    (void)ctx;
+    (void)win_id;
+}
+
+static void null_hal_win_present_argb(void *ctx, uint32_t win_id, const void *pixels,
+                                      int32_t w, int32_t h, int32_t stride, int32_t scale,
+                                      int has_alpha) {
+    (void)ctx;
+    (void)win_id;
+    (void)pixels;
+    (void)w;
+    (void)h;
+    (void)stride;
+    (void)scale;
+    (void)has_alpha;
+}
+
+static void null_hal_get_screen_size(void *ctx, int32_t *w, int32_t *h) {
+    (void)ctx;
+    if (w) *w = 1280;
+    if (h) *h = 720;
+}
+
+HostDisplayHal wayland_null_display_hal(void) {
+    return (HostDisplayHal){
+        .win_create = null_hal_win_create,
+        .win_destroy = null_hal_win_destroy,
+        .win_present_argb = null_hal_win_present_argb,
+        .get_screen_size = null_hal_get_screen_size,
+    };
 }
