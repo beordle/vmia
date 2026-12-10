@@ -2192,35 +2192,19 @@ static size_t build_loop_cfg(const Fn *f, size_t index, const IrBlock *out[CFG_M
     return n >= 2 ? n : 0;
 }
 
-static void emit_fuel_step(Fn *f, uint64_t pc) {
-    get(f, L_FUEL), op(f, OP_I32_EQZ);
-    if_(f, T_EMPTY);
-    exit_begin(f, pc, 0, 0);
-    i64c(f, 0);
-    exit_end(f, IR_EXIT_JUMP, 0, 0, 0, 0);
-    op(f, OP_END);
-    get(f, L_FUEL), i32c(f, 1), op(f, OP_I32_SUB), set(f, L_FUEL);
-}
-
 // The body of block `index`'s function into `out`: either a multi-block loop CFG (OP_LOOP +
-// OP_BR_TABLE), a structured if/else triangle or diamond (OP_IF / OP_ELSE), or up to TRACE_MAX
-// fused intra-module JUMP blocks.
+// OP_BR_TABLE) or up to TRACE_MAX fused intra-module JUMP blocks.
 static int function(const IrBlock *const *blocks, const uint32_t *order, size_t count, size_t index,
                     const uint32_t *hot, const uint8_t *hot_is32, uint32_t nhot,
                     Buffer *out, const char **why) {
     Fn f = {.b = out, .block = blocks[index], .blocks = blocks, .order = order, .count = count,
             .hot = hot, .hot_is32 = hot_is32, .nhot = nhot, .hot_dirty = nhot ? ((1u << nhot) - 1u) : 0};
-    const IrBlock *trace[TRACE_MAX + 3];
-    size_t ntrace = 1, nlinear = 1, total_nops = 0;
-    // Structured acyclic diamond/triangle fusion after trace[nlinear-1]:
-    // diamond_kind: 0 = none, 1 = if (c) { T } M, 2 = if (!c) { F } M, 3 = if (c) { T } else { F } M.
-    int diamond_kind = 0;
-    const IrBlock *d_then = NULL, *d_else = NULL, *d_merge = NULL;
+    const IrBlock *trace[TRACE_MAX];
+    size_t ntrace = 1, total_nops = 0;
     size_t ncfg = build_loop_cfg(&f, index, f.cfg);
     if (ncfg >= 2) {
         f.cfg_count = ncfg;
         ntrace = ncfg;
-        nlinear = ncfg;
         for (size_t t = 0; t < ncfg; ++t) trace[t] = f.cfg[t];
     } else {
         trace[0] = blocks[index];
@@ -2237,58 +2221,6 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             if (seen) break;
             trace[ntrace++] = next;
         }
-        nlinear = ntrace;
-        // Detect compact structured acyclic if/else triangle or diamond at the end of a non-self-loop
-        // trace (tight op budget keeps Wasm function bodies small for fast V8 TurboFan tier-up).
-        const IrBlock *br = trace[nlinear - 1];
-        if (br->term.kind == IR_TERM_BRANCH && br->term.pc != trace[0]->pc && br->term.pc_false != trace[0]->pc &&
-            br->term.pc != br->term.pc_false && br->bulk.kind == IR_BULK_NONE && !br->native_fn && br->nops <= 40) {
-            int64_t ti = block_at(&f, br->term.pc), fi = block_at(&f, br->term.pc_false);
-            if (ti >= 0 && fi >= 0) {
-                const IrBlock *tb = blocks[ti], *fb = blocks[fi];
-                int t_ok = tb->bulk.kind == IR_BULK_NONE && !tb->native_fn && tb->nops <= 24;
-                int f_ok = fb->bulk.kind == IR_BULK_NONE && !fb->native_fn && fb->nops <= 24;
-                for (size_t t = 0; t < nlinear; ++t) {
-                    if (trace[t] == tb) t_ok = 0;
-                    if (trace[t] == fb) f_ok = 0;
-                }
-                if (t_ok && f_ok && tb->term.kind == IR_TERM_JUMP && tb->term.hint != IR_HINT_CALL &&
-                    tb->term.pc == fb->pc && br->nops + tb->nops + fb->nops <= 80) {
-                    diamond_kind = 1;
-                    d_then = tb;
-                    d_merge = fb;
-                    trace[ntrace++] = tb;
-                    trace[ntrace++] = fb;
-                } else if (t_ok && f_ok && fb->term.kind == IR_TERM_JUMP && fb->term.hint != IR_HINT_CALL &&
-                           fb->term.pc == tb->pc && br->nops + tb->nops + fb->nops <= 80) {
-                    diamond_kind = 2;
-                    d_else = fb;
-                    d_merge = tb;
-                    trace[ntrace++] = fb;
-                    trace[ntrace++] = tb;
-                } else if (t_ok && f_ok && tb->term.kind == IR_TERM_JUMP && tb->term.hint != IR_HINT_CALL &&
-                           fb->term.kind == IR_TERM_JUMP && fb->term.hint != IR_HINT_CALL &&
-                           tb->term.pc == fb->term.pc) {
-                    int64_t mi = block_at(&f, tb->term.pc);
-                    if (mi >= 0) {
-                        const IrBlock *mb = blocks[mi];
-                        int m_ok = mb->bulk.kind == IR_BULK_NONE && !mb->native_fn && mb->nops <= 24 &&
-                                   mb != tb && mb != fb && br->nops + tb->nops + fb->nops + mb->nops <= 96;
-                        for (size_t t = 0; t < nlinear; ++t)
-                            if (trace[t] == mb) m_ok = 0;
-                        if (m_ok) {
-                            diamond_kind = 3;
-                            d_then = tb;
-                            d_else = fb;
-                            d_merge = mb;
-                            trace[ntrace++] = tb;
-                            trace[ntrace++] = fb;
-                            trace[ntrace++] = mb;
-                        }
-                    }
-                }
-            }
-        }
     }
     for (size_t t = 0; t < ntrace; ++t) total_nops += trace[t]->nops;
     uint32_t *local = malloc((total_nops ? total_nops : 1) * sizeof(*local));
@@ -2296,8 +2228,8 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         *why = "out of memory";
         return -1;
     }
-    int self_loop = !f.cfg_count && !diamond_kind && trace[nlinear - 1]->term.kind == IR_TERM_BRANCH &&
-                    trace[nlinear - 1]->term.pc == trace[0]->pc;
+    int self_loop = !f.cfg_count && trace[ntrace - 1]->term.kind == IR_TERM_BRANCH &&
+                    trace[ntrace - 1]->term.pc == trace[0]->pc;
     f.self_loop = self_loop;
     uint32_t load_ops = (self_loop && trace[0]->bulk.kind == IR_BULK_COPY) ? 1u : 0u;
     uint32_t store_ops = (self_loop && trace[0]->bulk.kind != IR_BULK_NONE) ? 1u : 0u;
@@ -2429,15 +2361,14 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             op(&f, OP_END); // end function
         }
     } else {
-        size_t off_l = 0;
         if (self_loop) op(&f, OP_LOOP), put(out, T_EMPTY);
-        for (size_t t = 0; t < nlinear && !failed; off_l += trace[t]->nops, ++t) {
+        for (size_t t = 0, off_l = 0; t < ntrace && !failed; off_l += trace[t]->nops, ++t) {
             f.block = trace[t];
             f.local = local + off_l;
             prepare_block_syms(&f);
             // Fuel: check once at trace entry (and every backedge of a self-loop).
             if (t == 0) {
-                if (nlinear == 1) {
+                if (ntrace == 1) {
                     get(&f, L_FUEL), op(&f, OP_I32_EQZ);
                     if_(&f, T_EMPTY);
                     exit_begin(&f, trace[0]->pc, 0, 0);
@@ -2470,7 +2401,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                         op(&f, OP_END);
                     }
                 } else {
-                    get(&f, L_FUEL), i32c(&f, (int32_t)nlinear), op(&f, OP_I32_LT_S);
+                    get(&f, L_FUEL), i32c(&f, (int32_t)ntrace), op(&f, OP_I32_LT_S);
                     if_(&f, T_EMPTY);
                     get(&f, L_FUEL), op(&f, OP_I32_EQZ);
                     if_(&f, T_EMPTY);
@@ -2478,55 +2409,14 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                     i64c(&f, 0);
                     exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
                     op(&f, OP_END);
-                    i32c(&f, (int32_t)nlinear), set(&f, L_FUEL);
+                    i32c(&f, (int32_t)ntrace), set(&f, L_FUEL);
                     op(&f, OP_END);
-                    get(&f, L_FUEL), i32c(&f, (int32_t)nlinear), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+                    get(&f, L_FUEL), i32c(&f, (int32_t)ntrace), op(&f, OP_I32_SUB), set(&f, L_FUEL);
                 }
             }
             for (uint32_t i = 0; i < trace[t]->nops && !failed; ++i) failed = operation(&f, i) != 0;
-            if (!failed && t + 1 < nlinear && trace[t]->term.hint == IR_HINT_CALL)
+            if (!failed && t + 1 < ntrace && trace[t]->term.hint == IR_HINT_CALL)
                 ras_push(&f, trace[t]->term.pc_false);
-        }
-        if (!failed && diamond_kind) {
-            def_flush(&f, 0);
-            value_as(&f, f.block->term.cond, IR_I32);
-            if (diamond_kind == 2) op(&f, OP_I32_EQZ);
-            if_(&f, T_EMPTY);
-            const IrBlock *b_arm1 = (diamond_kind == 2) ? d_else : d_then;
-            f.block = b_arm1;
-            f.local = local + off_l;
-            off_l += b_arm1->nops;
-            f.state_n = 0;
-            f.ndef = 0;
-            f.hot_dirty = f.nhot ? ((1u << f.nhot) - 1u) : 0;
-            prepare_block_syms(&f);
-            emit_fuel_step(&f, b_arm1->pc);
-            for (uint32_t i = 0; i < b_arm1->nops && !failed; ++i) failed = operation(&f, i) != 0;
-            if (!failed) def_flush(&f, 0);
-            if (!failed && diamond_kind == 3) {
-                op(&f, OP_ELSE);
-                f.block = d_else;
-                f.local = local + off_l;
-                off_l += d_else->nops;
-                f.state_n = 0;
-                f.ndef = 0;
-                f.hot_dirty = f.nhot ? ((1u << f.nhot) - 1u) : 0;
-                prepare_block_syms(&f);
-                emit_fuel_step(&f, d_else->pc);
-                for (uint32_t i = 0; i < d_else->nops && !failed; ++i) failed = operation(&f, i) != 0;
-                if (!failed) def_flush(&f, 0);
-            }
-            if (!failed) {
-                op(&f, OP_END);
-                f.block = d_merge;
-                f.local = local + off_l;
-                f.state_n = 0;
-                f.ndef = 0;
-                f.hot_dirty = f.nhot ? ((1u << f.nhot) - 1u) : 0;
-                prepare_block_syms(&f);
-                emit_fuel_step(&f, d_merge->pc);
-                for (uint32_t i = 0; i < d_merge->nops && !failed; ++i) failed = operation(&f, i) != 0;
-            }
         }
         if (!failed) {
             terminator(&f);
