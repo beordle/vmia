@@ -1140,7 +1140,8 @@ export class Vmia {
 // Tier-1 images as fallback for other processes.
 export class AotTier2Scheduler {
   #byOwner = new Map();     // owner -> Map(region header -> {region, profile, bytes, cpu, owner})
-  #superByOwner = new Map(); // owner -> previous Tier-2 super-module imageNumber
+  #superByOwner = new Map(); // owner -> {imageNumber, units}
+  #unitsByOwner = new Map(); // owner -> approximate recorded units
   #dirtyOwners = new Set();
   #prevBlocks = 0;
   #prevCross = 0;
@@ -1159,14 +1160,24 @@ export class AotTier2Scheduler {
     const prev = regs.get(request.region);
     const profile = prev ? prev.profile + request.profile : request.profile;
     regs.set(request.region, {...request, profile, owner});
+    const added = (request.profile.match(/^unit /gm) ?? []).length;
+    this.#unitsByOwner.set(owner, (this.#unitsByOwner.get(owner) ?? 0) + added);
     this.#dirtyOwners.add(owner);
+  }
+
+  #ownerReady(owner) {
+    if (!this.#dirtyOwners.has(owner) || (this.#byOwner.get(owner)?.size ?? 0) < 2) return false;
+    const cur = this.#unitsByOwner.get(owner) ?? 0;
+    const prev = this.#superByOwner.get(owner)?.units ?? 0;
+    // First Super-Module builds immediately; subsequent rebuilds require >= 25% growth to prevent thrashing.
+    return prev === 0 || cur >= prev + Math.max(256, Math.floor(prev / 4));
   }
 
   #pickOwner(vmia) {
     const active = vmia.aotActiveProcess();
-    if (this.#dirtyOwners.has(active) && (this.#byOwner.get(active)?.size ?? 0) >= 2) return active;
+    if (this.#ownerReady(active)) return active;
     for (const owner of this.#dirtyOwners)
-      if ((this.#byOwner.get(owner)?.size ?? 0) >= 2) return owner;
+      if (this.#ownerReady(owner)) return owner;
     return null;
   }
 
@@ -1179,7 +1190,7 @@ export class AotTier2Scheduler {
     // Only consolidate when cross-module jumps are genuinely significant (>= 0.2% of blocks)
     // and the 10% compilation amortization budget has elapsed since the previous Tier-2 build.
     if (dCross * 500 < dBlocks) return false;
-    const budgetMs = Math.max(200, 10 * this.#lastBuildMs);
+    const budgetMs = Math.max(500, 10 * this.#lastBuildMs);
     return (now - this.#lastBuildAt) >= budgetMs;
   }
 
@@ -1191,7 +1202,8 @@ export class AotTier2Scheduler {
     const began = performance.now();
     const requests = [...this.#byOwner.get(owner).values()];
     const roRegions = vmia.aotActiveProcess() === owner ? vmia.aotRoRegions() : [];
-    const prevSuper = this.#superByOwner.get(owner);
+    const prevSuper = this.#superByOwner.get(owner)?.imageNumber;
+    const units = this.#unitsByOwner.get(owner) ?? 0;
     try {
       const built = await buildFn(requests, roRegions);
       const ms = performance.now() - began;
@@ -1202,7 +1214,7 @@ export class AotTier2Scheduler {
       this.#prevCross = c.crossJumps ?? 0;
       if (built && built.imageNumber >= 0) {
         if (prevSuper !== undefined && prevSuper >= 0) vmia.retire(prevSuper);
-        this.#superByOwner.set(owner, built.imageNumber);
+        this.#superByOwner.set(owner, {imageNumber: built.imageNumber, units});
         this.#dirtyOwners.delete(owner);
       }
       return {...built, ms, owner, regions: requests.length, roRegions: roRegions.length};
