@@ -38,13 +38,16 @@ static inline uint32_t wasm_aot_jit_import(const unsigned char *bytes, uint32_t 
 #endif
 
 enum {
-    WASM_AOT_JUMP_INIT = 32768,
+    WASM_AOT_JUMP_INIT = 65536,
+    WASM_AOT_JUMP_MAX = 262144,
     WASM_AOT_HITS_SLOTS = 8192,
     WASM_AOT_JIT_THRESHOLD = 16,
     WASM_AOT_BFS_MAX = 512,
-    WASM_AOT_SUPER_TRIGGER = 4,
-    WASM_AOT_CROSS_TRIGGER = 64,
+    WASM_AOT_SUPER_TRIGGER = 8,
+    WASM_AOT_SUPER_MAX_BLOCKS = 2048,
+    WASM_AOT_CROSS_TRIGGER = 256,
     WASM_AOT_SLICE_BLOCKS = 65536,
+    WASM_AOT_GLOBAL_MAX_MODS = 128,
 };
 
 typedef struct WasmAotJumps {
@@ -52,6 +55,8 @@ typedef struct WasmAotJumps {
     uint32_t mask;
     uint32_t count;
     uint32_t alloc_gen;
+    uint64_t min_pc;
+    uint64_t max_pc;
 } WasmAotJumps;
 
 typedef struct WasmAotHitTable {
@@ -62,7 +67,9 @@ typedef struct WasmAotHitTable {
 typedef struct WasmAotLiveState {
     uint32_t modules;
     uint32_t super_mods;
+    uint32_t super_stride;
     uint32_t cross_exits;
+    uint32_t cross_stride;
     uint64_t compiled_blocks;
 } WasmAotLiveState;
 
@@ -70,8 +77,25 @@ typedef struct WasmAotLiftOps {
     const IrGuest *guest;
     int (*lift)(void *ctx, IrBlock *b, uint64_t pc);
     int (*writable)(void *ctx, uint64_t pc, size_t len);
+    size_t (*fetch)(void *ctx, uint64_t pc, unsigned char *out, size_t max);
     uint32_t align_mask; // 3 for AArch64, 0 for x86-64
 } WasmAotLiftOps;
+
+typedef struct WasmAotCachedMod {
+    uint64_t *pcs;
+    uint32_t base;
+    uint32_t nblocks;
+    uint64_t first_pc;
+    uint64_t first_bytes;
+    uint64_t full_hash;
+    uint8_t is_super;
+} WasmAotCachedMod;
+
+typedef struct WasmAotGlobalCache {
+    WasmAotCachedMod mods[WASM_AOT_GLOBAL_MAX_MODS];
+    uint32_t count;
+    uint32_t next_slot;
+} WasmAotGlobalCache;
 
 static inline uint32_t wasm_aot_jumps_lookup(const WasmAotJumps *j, uint64_t pc) {
     if (!j->entries) return 0;
@@ -91,8 +115,13 @@ static inline uint32_t wasm_aot_hit_bump(WasmAotHitTable *ht, uint64_t serial, u
 }
 
 void wasm_aot_jumps_clear(WasmAotJumps *j);
+void wasm_aot_jumps_invalidate_range(WasmAotJumps *j, uint64_t start, uint64_t size);
+void wasm_aot_jumps_clone(WasmAotJumps *dst, const WasmAotJumps *src);
 void wasm_aot_jumps_destroy(WasmAotJumps *j);
 void wasm_aot_jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn);
+
+void wasm_aot_global_destroy(WasmAotGlobalCache *gc);
+void wasm_aot_global_preload(const WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops);
 
 // Populates IrWasmContext fields and scans contiguous RW chunks (flat table + 64 MiB high bands)
 // for zero-TLB Arena direct-mapping.
@@ -106,12 +135,14 @@ uint32_t wasm_aot_access_common(IrWasmContext *wasm, WasmSpace *space, _Atomic u
 
 // Discovers up to WASM_AOT_BFS_MAX reachable read-only blocks from `seed_pc`, runs per-block and
 // inter-block optimization (ir_optimize_module), compiles to Wasm, and registers in `jumps`.
-void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, void *ctx, const WasmAotLiftOps *ops,
-                               uint64_t seed_pc, uint64_t *total_modules, uint64_t *total_compiled);
+// When `gcache` is non-NULL, checks for a matching read-only module across processes before compiling.
+void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAotGlobalCache *gcache, void *ctx,
+                               const WasmAotLiftOps *ops, uint64_t seed_pc, uint64_t *total_modules,
+                               uint64_t *total_compiled);
 
 // Consolidates all hot blocks in `jumps` into one single Super-Module for zero cross-module exits.
-void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, void *ctx, const WasmAotLiftOps *ops,
-                               uint64_t *total_modules);
+void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAotGlobalCache *gcache, void *ctx,
+                               const WasmAotLiftOps *ops, uint64_t *total_modules);
 
 // Returns 1 if a 64-bit Linux x86-64 syscall is strictly non-blocking (never returns KERNEL_PARK,
 // never alters VMA/page tables, never exits) and safe for in-module zero-exit dispatch (id=0x2000).

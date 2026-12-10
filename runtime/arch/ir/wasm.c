@@ -2051,7 +2051,7 @@ static void terminator(Fn *f) {
                 int32_t step = f->spin_loop ? SPIN_FUEL_STEP : 1;
                 get(f, L_FUEL), i32c(f, step), op(f, OP_I32_SUB), tee(f, L_FUEL);
                 i32c(f, 0), op(f, step > 1 ? OP_I32_GT_S : OP_I32_NE);
-                value_as(f, t->cond, IR_I32), tee(f, f->t32[0]);
+                value_as(f, t->cond, IR_I32), i32c(f, 0), op(f, OP_I32_NE), tee(f, f->t32[0]);
                 op(f, OP_I32_AND);
                 op(f, OP_BR_IF);
                 uleb(f->b, 0);
@@ -2422,7 +2422,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                 def_flush(&f, 1);
                 get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), tee(&f, L_FUEL);
                 i32c(&f, 0), op(&f, OP_I32_NE);
-                value_as(&f, trace[1]->term.cond, IR_I32), tee(&f, f.t32[0]);
+                value_as(&f, trace[1]->term.cond, IR_I32), i32c(&f, 0), op(&f, OP_I32_NE), tee(&f, f.t32[0]);
                 op(&f, OP_I32_AND);
                 op(&f, OP_BR_IF), uleb(out, 0);
                 op(&f, OP_END); // end inner OP_LOOP
@@ -2450,7 +2450,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                 def_flush(&f, 1);
                 get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), tee(&f, L_FUEL);
                 i32c(&f, 0), op(&f, OP_I32_NE);
-                value_as(&f, trace[2]->term.cond, IR_I32), tee(&f, f.t32[0]);
+                value_as(&f, trace[2]->term.cond, IR_I32), i32c(&f, 0), op(&f, OP_I32_NE), tee(&f, f.t32[0]);
                 op(&f, OP_I32_AND);
                 op(&f, OP_BR_IF), uleb(out, 0);
                 op(&f, OP_END); // end outer OP_LOOP
@@ -2665,30 +2665,53 @@ static void leave(const IrGuest *guest, Buffer *out) {
 }
 
 // mem_slow, of type (i32 context, i64 addr, i32 size_and_store) -> i32 host_addr: checks the
-// 64-entry 4 KiB page TLB first, else calls the imported `vmia.access` (OP_CALL, never
-// OP_RETURN_CALL across instances: Safari/JSC safe). Shared by every block in the module.
+// 2-way set-associative 4 KiB page TLB (128 sets x 2 ways) first, else calls the imported
+// `vmia.access` (OP_CALL, never OP_RETURN_CALL across instances: Safari/JSC safe). Shared by
+// every block in the module.
 static void mem_slow(Buffer *out) {
     Fn f = {.b = out};
-    enum { CONTEXT = 0, ADDR = 1, FLAGS = 2, TLB_PTR = 3, SLOT = 4, SZ = 5 };
-    uleb(out, 1);
+    enum { CONTEXT = 0, ADDR = 1, FLAGS = 2, TLB_PTR = 3, SLOT = 4, SZ = 5, PAGE = 6 };
+    uleb(out, 2);
     uleb(out, 3), put(out, T_I32); // TLB_PTR, SLOT, SZ
+    uleb(out, 1), put(out, T_I64); // PAGE
     get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE - 1), op(&f, OP_I32_AND), set(&f, SZ);
     get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, 0xfff), op(&f, OP_I32_AND);
     i32c(&f, 4096), get(&f, SZ), op(&f, OP_I32_SUB), op(&f, OP_I32_LE_U);
     if_(&f, T_EMPTY);
+    // TLB_PTR = context + ((((addr >> 12) ^ (addr >> 19)) & 127) << 5)
     get(&f, CONTEXT);
-    get(&f, ADDR), i64c(&f, 8), op(&f, OP_I64_SHR_U), op(&f, OP_I32_WRAP_I64);
-    get(&f, ADDR), i64c(&f, 16), op(&f, OP_I64_SHR_U), op(&f, OP_I32_WRAP_I64), op(&f, OP_I32_XOR);
-    i32c(&f, 0xff0), op(&f, OP_I32_AND), op(&f, OP_I32_ADD), tee(&f, TLB_PTR);
+    get(&f, ADDR), i64c(&f, 7), op(&f, OP_I64_SHR_U), op(&f, OP_I32_WRAP_I64);
+    get(&f, ADDR), i64c(&f, 14), op(&f, OP_I64_SHR_U), op(&f, OP_I32_WRAP_I64), op(&f, OP_I32_XOR);
+    i32c(&f, 0xfe0), op(&f, OP_I32_AND), op(&f, OP_I32_ADD), tee(&f, TLB_PTR);
+    // PAGE = (addr & ~0xfff) | 1
+    get(&f, ADDR), i64c(&f, ~UINT64_C(0xfff)), op(&f, OP_I64_AND), i64c(&f, 1), op(&f, OP_I64_OR), set(&f, PAGE);
+    // Way 0
     mem(&f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, tlb[0].page));
-    get(&f, ADDR), i64c(&f, ~UINT64_C(0xfff)), op(&f, OP_I64_AND), i64c(&f, 1), op(&f, OP_I64_OR);
-    op(&f, OP_I64_EQ);
+    get(&f, PAGE), op(&f, OP_I64_EQ);
     if_(&f, T_EMPTY);
     get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE), op(&f, OP_I32_AND);
     if_(&f, T_I32);
     get(&f, TLB_PTR), mem(&f, OP_I32_LOAD, (uint32_t)(offsetof(IrWasmContext, tlb[0]) + offsetof(IrWasmTlb, write)));
     op(&f, OP_ELSE);
     get(&f, TLB_PTR), mem(&f, OP_I32_LOAD, (uint32_t)(offsetof(IrWasmContext, tlb[0]) + offsetof(IrWasmTlb, read)));
+    op(&f, OP_END);
+    tee(&f, SLOT);
+    if_(&f, T_EMPTY);
+    get(&f, SLOT);
+    get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(&f, OP_I32_AND);
+    op(&f, OP_I32_ADD);
+    op(&f, OP_RETURN);
+    op(&f, OP_END);
+    op(&f, OP_END);
+    // Way 1
+    get(&f, TLB_PTR), mem(&f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, tlb[1].page));
+    get(&f, PAGE), op(&f, OP_I64_EQ);
+    if_(&f, T_EMPTY);
+    get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE), op(&f, OP_I32_AND);
+    if_(&f, T_I32);
+    get(&f, TLB_PTR), mem(&f, OP_I32_LOAD, (uint32_t)(offsetof(IrWasmContext, tlb[1]) + offsetof(IrWasmTlb, write)));
+    op(&f, OP_ELSE);
+    get(&f, TLB_PTR), mem(&f, OP_I32_LOAD, (uint32_t)(offsetof(IrWasmContext, tlb[1]) + offsetof(IrWasmTlb, read)));
     op(&f, OP_END);
     tee(&f, SLOT);
     if_(&f, T_EMPTY);

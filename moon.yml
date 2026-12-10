@@ -850,6 +850,28 @@ tasks:
       - 'runtime/embed/js/node.mjs'
       - 'tests/wasm/run_aarch64.sh'
 
+  live-wasm-mixed-node:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh tests/wasm/run_mixed.sh \
+        --wasm-a64 "$VMIA_MOON_OUT/wasm-aarch64/vmia-aarch64.wasm" \
+        --wasm-x64 "$VMIA_MOON_OUT/wasm/vmia.wasm"
+    deps: ['build-wasm-aarch64', 'build-wasm']
+    inputs:
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/arch/x86_64/**/*'
+      - 'runtime/arch/ir/**/*'
+      - 'runtime/worker/wasm_aarch64.c'
+      - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/worker/wasm_aot_rt.*'
+      - 'runtime/worker/wasm_fast_path.*'
+      - 'runtime/third_party/zstd/**/*'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'runtime/embed/js/node.mjs'
+      - 'tests/wasm/mixed_guest.c'
+      - 'tests/wasm/run_mixed.sh'
+
   unit-aarch64-ir-diff:
     script: |
       set -eu
