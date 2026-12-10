@@ -65,30 +65,151 @@ static IrValue identity(const IrBlock *b, const IrOp *op) {
     }
 }
 
-// Forwards: folds the integer operations of constants into constants and has the uses of an
-// operation equal to one of its operands use that operand; what is left unused is for
-// remove_dead_values.
+static int cse_pure(IrOpcode k) {
+    switch (k) {
+    case IR_CONST: case IR_ADD: case IR_SUB: case IR_MUL:
+    case IR_AND: case IR_OR: case IR_XOR: case IR_ANDN:
+    case IR_SHL: case IR_SHR: case IR_SAR: case IR_ROL: case IR_ROR:
+    case IR_NOT: case IR_NEG: case IR_ZEXT: case IR_SEXT: case IR_TRUNC:
+    case IR_EQ: case IR_NE: case IR_LTU: case IR_LTS: case IR_LEU: case IR_LES:
+        return 1;
+    default: return 0;
+    }
+}
+
+static int cse_commutes(IrOpcode k) {
+    return k == IR_ADD || k == IR_MUL || k == IR_AND || k == IR_OR || k == IR_XOR || k == IR_EQ || k == IR_NE;
+}
+
+static uint32_t opt_state_bytes(IrType ty) {
+    switch (ty) {
+    case IR_I8: return 1;
+    case IR_I16: return 2;
+    case IR_I32: return 4;
+    case IR_I64: return 8;
+    default: return 16;
+    }
+}
+
+// Forwards: folds integer operations of constants into constants, eliminates identities, performs
+// intra-block Local CSE (value numbering) for pure integer ops and state GET/PUT forwarding so
+// repeated base+index address expressions (e.g. rbp + r8*4) collapse into one SSA root; what is
+// left unused is for remove_dead_values.
 static void simplify(IrBlock *b) {
     IrValue *same = malloc((b->nops ? b->nops : 1) * sizeof *same);
     if (!same) return;
+    enum { CSE_SLOTS = 256, REG_SLOTS = 24 };
+    IrValue cse_tab[CSE_SLOTS];
+    memset(cse_tab, 0xff, sizeof(cse_tab)); // IR_NONE
+    typedef struct {
+        uint32_t off;
+        uint32_t bytes;
+        uint8_t ty;
+        IrValue val;
+    } RegVal;
+    RegVal regs[REG_SLOTS];
+    uint32_t nregs = 0;
+
     for (uint32_t i = 0; i < b->nops; ++i) {
         IrOp *op = &b->ops[i];
         same[i] = i;
         if (op->a != IR_NONE && op->a < i) op->a = same[op->a];
         if (op->b != IR_NONE && op->b < i) op->b = same[op->b];
         if (op->c != IR_NONE && op->c < i) op->c = same[op->c];
-        if (!integer((IrType)op->ty) || op->a == IR_NONE || op->a >= i || op->c != IR_NONE ||
-            (op->b != IR_NONE && op->b >= i))
-            continue;
-        const IrOp *x = &b->ops[op->a], *y = op->b != IR_NONE ? &b->ops[op->b] : NULL;
-        uint64_t value;
-        if (x->op == IR_CONST && integer((IrType)x->ty) && (!y || (y->op == IR_CONST && integer((IrType)y->ty))) &&
-            fold(op, x->imm & ir_mask((IrType)x->ty), y ? y->imm & ir_mask((IrType)y->ty) : 0, &value)) {
-            op->op = IR_CONST, op->imm = value, op->a = op->b = IR_NONE, op->aux = 0;
+
+        // State GET/PUT value forwarding (exact offset + type match; invalidated on overlap/helper).
+        if (op->op == IR_GET) {
+            uint32_t off = (uint32_t)op->imm, bytes = opt_state_bytes((IrType)op->ty);
+            int hit = 0;
+            for (uint32_t r = 0; r < nregs; ++r) {
+                if (regs[r].off == off && regs[r].ty == op->ty) {
+                    same[i] = regs[r].val;
+                    hit = 1;
+                    break;
+                }
+            }
+            if (!hit) {
+                if (nregs == REG_SLOTS) {
+                    memmove(&regs[0], &regs[1], (REG_SLOTS - 1) * sizeof(regs[0]));
+                    nregs = REG_SLOTS - 1;
+                }
+                regs[nregs++] = (RegVal){off, bytes, op->ty, i};
+            }
             continue;
         }
-        IrValue v = identity(b, op);
-        if (v != IR_NONE) same[i] = v;
+        if (op->op == IR_PUT) {
+            uint32_t off = (uint32_t)op->imm, bytes = opt_state_bytes((IrType)op->sty);
+            uint32_t kept = 0;
+            for (uint32_t r = 0; r < nregs; ++r)
+                if (regs[r].off + regs[r].bytes <= off || off + bytes <= regs[r].off) regs[kept++] = regs[r];
+            nregs = kept;
+            if (op->a < i && integer((IrType)op->sty) && b->ops[op->a].ty == op->sty) {
+                if (nregs == REG_SLOTS) {
+                    memmove(&regs[0], &regs[1], (REG_SLOTS - 1) * sizeof(regs[0]));
+                    nregs = REG_SLOTS - 1;
+                }
+                regs[nregs++] = (RegVal){off, bytes, op->sty, op->a};
+            }
+            continue;
+        }
+        if (op->op == IR_LOAD_STATE) {
+            uint32_t off = ir_state_span_offset(op->imm), bytes = ir_state_span_bytes(op->imm);
+            uint32_t kept = 0;
+            for (uint32_t r = 0; r < nregs; ++r)
+                if (regs[r].off + regs[r].bytes <= off || off + bytes <= regs[r].off) regs[kept++] = regs[r];
+            nregs = kept;
+            continue;
+        }
+        if (op->op == IR_CALL || op->op == IR_CALL_IF) {
+            const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
+            if (!helper || (helper->effects & IR_HELPER_WRITES_STATE)) nregs = 0;
+            continue;
+        }
+
+        if (integer((IrType)op->ty) && op->a != IR_NONE && op->a < i && op->c == IR_NONE &&
+            (op->b == IR_NONE || op->b < i)) {
+            const IrOp *x = &b->ops[op->a], *y = op->b != IR_NONE ? &b->ops[op->b] : NULL;
+            uint64_t value;
+            if (x->op == IR_CONST && integer((IrType)x->ty) &&
+                (!y || (y->op == IR_CONST && integer((IrType)y->ty))) &&
+                fold(op, x->imm & ir_mask((IrType)x->ty), y ? y->imm & ir_mask((IrType)y->ty) : 0, &value)) {
+                op->op = IR_CONST, op->imm = value, op->a = op->b = IR_NONE, op->aux = 0;
+            } else {
+                IrValue v = identity(b, op);
+                if (v != IR_NONE) {
+                    same[i] = v;
+                    continue;
+                }
+            }
+        }
+
+        // Local CSE (direct-mapped value numbering) for pure integer ops and constants.
+        if (integer((IrType)op->ty) && op->c == IR_NONE && cse_pure((IrOpcode)op->op)) {
+            IrValue ka = op->a, kb = op->b;
+            if (cse_commutes((IrOpcode)op->op) && kb != IR_NONE && ka > kb) {
+                IrValue tmp = ka;
+                ka = kb, kb = tmp;
+            }
+            uint64_t h = (uint64_t)op->op * 2654435761u ^ ((uint64_t)op->ty << 8) ^ ((uint64_t)op->sty << 16);
+            if (op->op == IR_CONST) h ^= op->imm ^ (op->imm >> 32);
+            else h ^= (uint64_t)ka * 2246822519u ^ (uint64_t)kb * 3266489917u;
+            uint32_t slot = (uint32_t)((h ^ (h >> 8) ^ (h >> 16)) & (CSE_SLOTS - 1));
+            IrValue prev = cse_tab[slot];
+            if (prev != IR_NONE && prev < i) {
+                const IrOp *p = &b->ops[prev];
+                IrValue pa = p->a, pb = p->b;
+                if (cse_commutes((IrOpcode)p->op) && pb != IR_NONE && pa > pb) {
+                    IrValue tmp = pa;
+                    pa = pb, pb = tmp;
+                }
+                if (p->op == op->op && p->ty == op->ty && p->sty == op->sty &&
+                    (op->op == IR_CONST ? p->imm == op->imm : (pa == ka && pb == kb))) {
+                    same[i] = prev;
+                    continue;
+                }
+            }
+            cse_tab[slot] = i;
+        }
     }
     if (b->term.cond != IR_NONE && b->term.cond < b->nops) b->term.cond = same[b->term.cond];
     if (b->term.target != IR_NONE && b->term.target < b->nops) b->term.target = same[b->term.target];
