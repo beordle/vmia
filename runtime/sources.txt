@@ -955,6 +955,7 @@ display/gui_win32.c
 [x86_64-decode]
 arch/x86_64/decode.c
 arch/x86_64/insn_isa.c
+arch/x86_64/compat.c
 
 # Linux x86-64 worker on the x86-64 shadow engine (tools/build_linux.sh), built together with
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.

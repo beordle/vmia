@@ -278,7 +278,7 @@ static void finish(int status) {
 // at a time (vmia_aot_pending, then vmia_aot_build in a module that need not run anything).
 
 enum {
-    AOT_MAPPING_IMAGES = 4, // the images a mapping looks in: the shipped one, and the page's of it
+    AOT_MAPPING_IMAGES = 16, // the images a mapping looks in: base + incremental JIT chunks
 };
 
 typedef struct AotMapping {
@@ -337,6 +337,7 @@ static struct {
     AotProfileRegion *regions; // the profile
     size_t region_count;
     uint64_t blocks, misses; // blocks entered in the images' code, and how often the interpreter ran instead
+    uint64_t calls, accesses, helpers, ops; // diagnostic counters when aot.stats is set
     uint64_t loaded;         // modules put into the blocks' table
     uint32_t jit_threshold;  // 0: record on first lift; >0: record after this many interpreter hits
     uint8_t jit_hits[4096];  // saturating per-block hit counter for runtime JIT
@@ -440,10 +441,12 @@ WASM_EXPORT("vmia_aot_ready") void vmia_aot_ready(uint32_t module, uint32_t base
 
 // The modules' imports "vmia" "helper", "vmia" "op" and "vmia" "access" (arch/ir/wasm.h).
 WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c) {
+    if (aot.stats) ++aot.helpers;
     const IrHelper *helper = id < x86_ir_guest.helper_count ? x86_ir_guest.helpers[id] : NULL;
     return helper ? helper->fn((void *)(uintptr_t)state, a, b, c) : 0;
 }
 WASM_EXPORT("vmia_aot_op") uint64_t vmia_aot_op(uint32_t opcode, uint64_t a, uint64_t b, uint64_t c) {
+    if (aot.stats) ++aot.ops;
     return ir_wasm_op(opcode, a, b, c);
 }
 // A write to memory that is not the process's own yet (copy on write) is made its own here, and the
@@ -460,6 +463,7 @@ static void aot_cache_band(IrWasmContext *wasm, const WasmSpace *space, uint64_t
 }
 
 WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64_t address, uint32_t size) {
+    if (aot.stats) ++aot.accesses;
     IrWasmContext *wasm = (IrWasmContext *)(uintptr_t)context;
     size_t bytes = size & ~(uint32_t)IR_WASM_ACCESS_STORE;
     if (aot_running && snapshot_lazy_active(aot_running->space.memory.lazy)) {
@@ -472,7 +476,7 @@ WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64
             host = ir_wasm_access(wasm, address, size);
     }
     if (host && (address & 0xfffu) <= 4096u - bytes) {
-        IrWasmTlb *t = &wasm->tlb[(address >> 12) & 63];
+        IrWasmTlb *t = &wasm->tlb[ir_wasm_tlb_slot(address)];
         uint64_t page = (address & ~UINT64_C(0xfff)) | 1u;
         uint32_t base = host - (uint32_t)(address & 0xffffu);
         if (t->page != page) {
@@ -485,6 +489,8 @@ WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64
             t->read = base; // write permission implies read permission
         } else {
             t->read = base;
+            if (!t->write && ir_wasm_access(wasm, address, (uint32_t)(bytes | IR_WASM_ACCESS_STORE)) == host)
+                t->write = base;
         }
     }
     if (host && aot_running && address >= WASM_SPACE_BYTES)
@@ -1002,6 +1008,7 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
     *ran = 0;
     aot_running = self;
     for (;;) {
+        if (aot.stats) ++aot.calls;
         self->aot_ctx.fuel = 0;
         aot_call_import(function, &self->aot_ctx, fuel);
         int used = fuel - self->aot_ctx.fuel;
@@ -1009,6 +1016,7 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
         aot.blocks += (uint64_t)used;
         fuel = self->aot_ctx.fuel;
         if (self->aot_ctx.exit.kind != IR_EXIT_JUMP || fuel <= 0 || worker.lazy_pending) break;
+        if (t->s.compat) t->s.rip = (uint32_t)t->s.rip;
         function = aot_function(self, t->s.rip);
         if (!function) {
             aot_running = NULL;
@@ -1024,8 +1032,11 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
 
 static void aot_finish(void) {
     if (aot.stats)
-        fprintf(stderr, "vmia: aot: %llu blocks run made ahead of time, %llu in the interpreter\n",
-                (unsigned long long)aot.blocks, (unsigned long long)aot.misses);
+        fprintf(stderr, "vmia: aot: %llu blocks run made ahead of time, %llu in the interpreter"
+                        " (calls=%llu access=%llu helpers=%llu ops=%llu)\n",
+                (unsigned long long)aot.blocks, (unsigned long long)aot.misses,
+                (unsigned long long)aot.calls, (unsigned long long)aot.accesses,
+                (unsigned long long)aot.helpers, (unsigned long long)aot.ops);
 }
 
 // ---- Code ----------------------------------------------------------------------------------------
@@ -1076,9 +1087,19 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
     return 0;
 }
 
+static int lift_compat(void *ctx, IrBlock *b, uint64_t pc) {
+    X86LiftSource source = {ctx, fetch};
+    X86LiftOptions options = {.policy = &worker.isa, .superblock = 1, .compat = 1};
+    if (x86_lift_block(b, pc, &source, &options) || worker.lazy_pending) return -1;
+    if (aot.profiling && !aot.jit_threshold)
+        for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc);
+    return 0;
+}
+
 // The block at `pc`, kept while its code is unchanged (arch/ir/ir_cache.h). NULL without memory.
-static const IrInterpCode *block_at(WasmProcess *self, uint64_t pc) {
-    const IrCacheHost host = {self, &x86_ir_guest, fetch, NULL, lift, &self->generation, writable, self->serial};
+static const IrInterpCode *block_at(WasmProcess *self, uint64_t pc, int compat) {
+    const IrCacheHost host = {self, &x86_ir_guest, fetch, NULL, compat ? lift_compat : lift, &self->generation,
+                              writable, self->serial | (compat ? (UINT64_C(1) << 63) : 0)};
     uint32_t wid = tls_worker_id;
     IrCache *c = (wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid])
                      ? &worker.helper_caches[wid]
@@ -1118,8 +1139,19 @@ static uint64_t read_tsc(void *ctx) {
 
 // ---- Registers ------------------------------------------------------------------------------------
 
-static void save_regs(WasmThread *t) { nommu_x86_save_regs(&t->s, t->xsave, &t->regs); }
-static void load_regs(WasmThread *t) { nommu_x86_load_regs(&t->s, &t->regs); }
+static void save_regs(WasmThread *t) {
+    nommu_x86_save_regs(&t->s, t->xsave, &t->regs);
+    t->regs.cs = t->s.compat ? 0x23 : 0x33;
+}
+static void load_regs(WasmThread *t) {
+    nommu_x86_load_regs(&t->s, &t->regs);
+    if ((t->regs.cs & 0xffff) == 0x23 || (t->regs.cs & 0xffff) == 0x33)
+        t->s.compat = (t->regs.cs & 0xffff) == 0x23;
+    if (t->s.compat) {
+        t->s.rip = (uint32_t)t->s.rip;
+        t->s.gpr[X86_RSP] = (uint32_t)t->s.gpr[X86_RSP];
+    }
+}
 
 // ---- Threads ending -------------------------------------------------------------------------------
 
@@ -1278,6 +1310,8 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             atomic_store_explicit(&worker.preempt[wid], 0, memory_order_relaxed);
             break;
         }
+        int compat = t->s.compat != 0;
+        if (compat) t->s.rip = (uint32_t)t->s.rip;
         uint32_t function = (aot.image_count && !aot.off) ? aot_function(self, t->s.rip) : 0;
         int kind = AOT_INTERPRET;
         if (function) {
@@ -1287,32 +1321,88 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             if (worker.lazy_pending) break;
         }
         if (kind == AOT_INTERPRET) {
-            const IrInterpCode *code = block_at(self, t->s.rip);
+            compat = t->s.compat != 0;
+            if (compat) t->s.rip = (uint32_t)t->s.rip;
+            uint64_t pc = t->s.rip;
+            const IrInterpCode *code = block_at(self, pc, compat);
             if (!code) {
                 if (worker.lazy_pending) break;
-                fprintf(stderr, "vmia: no memory for the interpreter's block at %#llx\n", (unsigned long long)t->s.rip);
+                fprintf(stderr, "vmia: no memory for the interpreter's block at %#llx\n", (unsigned long long)pc);
                 abort();
             }
-            ++aot.misses;
-            if (aot.profiling && aot.jit_threshold) profile_block(self, t->s.rip);
+            if (aot.profiling && aot.jit_threshold) profile_block(self, pc);
             uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
             if (t->interp.tlb_gen != gen) {
                 ir_interp_invalidate(&t->interp);
                 t->interp.tlb_gen = gen;
             }
+            uint64_t aged = (wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid])
+                                ? worker.helper_caches[wid].aged
+                                : worker.cache.aged;
+            uint64_t link_gen = (gen + 1) ^ ((uint64_t)aot.generation << 20) ^ ((uint64_t)aged << 36) ^
+                                ((uint64_t)self->serial << 48);
+            if (!link_gen) link_gen = 1;
+            if (t->interp.link_gen != link_gen || t->interp.link_compat != (uint8_t)compat) {
+                ir_interp_links_clear(&t->interp);
+                t->interp.link_gen = link_gen;
+                t->interp.link_compat = (uint8_t)compat;
+            }
+            const IrInterpLink *cur_lk = &t->interp.links[(pc ^ (pc >> 12)) & (IR_INTERP_LINKS - 1)];
+            if (cur_lk->pc != pc || cur_lk->code != code) {
+                if (!writable(self, pc, code->block->len)) {
+                    int ro = 1;
+                    for (uint32_t r = 1; r < code->block->nranges; ++r)
+                        if (writable(self, code->block->ranges[r].pc, code->block->ranges[r].len)) {
+                            ro = 0;
+                            break;
+                        }
+                    if (ro) ir_interp_link(&t->interp, pc, code);
+                }
+            }
+            int chain_fuel = SLICE_BLOCKS - blocks;
+            if (aot.profiling && aot.jit_threshold && chain_fuel > 16) chain_fuel = 16;
             IrExit exit;
-            kind = ir_interp_exec(&t->interp, code, &t->s, &memory, &exit);
-            if (kind == 0) kind = x86_cpu_exit(&t->s, &exit);
+            int ran = 1;
+            kind = ir_interp_exec_chain(&t->interp, code, &t->s, &memory, &exit, chain_fuel, &ran);
+            aot.misses += (uint64_t)(ran > 0 ? ran : 1);
+            blocks += ran > 0 ? ran - 1 : 0;
+            if (kind == 0) kind = exit.kind == IR_EXIT_JUMP ? X86_EXIT_MISS : x86_cpu_exit(&t->s, &exit);
             if (worker.lazy_pending) break;
         }
         if (kind == X86_EXIT_SYSCALL) {
-            save_regs(t);
-            call_from_regs(t);
-            uint64_t nr = t->call.number;
-            end = system_call(t);
-            if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 30 || nr == 56 || nr == 57 ||
-                nr == 58 || nr == 59 || nr == 67 || nr == 322)
-                invalidate(self, 0, 0);
+            uint8_t op2[2] = {0};
+            if (t->s.rip >= 2 && guest_copy_in(&self->space.memory, t->s.rip - 2, op2, 2) == 0 &&
+                op2[0] == 0xcd && op2[1] == 0x80) {
+                uint32_t nr32 = (uint32_t)t->s.gpr[0];
+                if (nr32 == 243) { // IA-32 set_thread_area
+                    uint32_t desc[4] = {0};
+                    uint64_t uaddr = (uint32_t)t->s.gpr[3];
+                    if (guest_copy_in(&self->space.memory, uaddr, desc, sizeof(desc))) {
+                        t->s.gpr[0] = (uint64_t)(int64_t)-LINUX_EFAULT;
+                    } else {
+                        int32_t entry = (int32_t)desc[0];
+                        if (entry == -1) entry = 12;
+                        if (entry < 12 || entry >= 15) {
+                            t->s.gpr[0] = (uint64_t)(int64_t)-LINUX_EINVAL;
+                        } else {
+                            t->s.gdt_tls[entry - 12] = desc[1];
+                            desc[0] = (uint32_t)entry;
+                            guest_copy_out(&self->space.memory, uaddr, desc, sizeof(desc));
+                            t->s.gpr[0] = 0;
+                        }
+                    }
+                } else {
+                    t->s.gpr[0] = (uint64_t)(int64_t)-LINUX_ENOSYS;
+                }
+            } else {
+                save_regs(t);
+                call_from_regs(t);
+                uint64_t nr = t->call.number;
+                end = system_call(t);
+                if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 30 || nr == 56 || nr == 57 ||
+                    nr == 58 || nr == 59 || nr == 67 || nr == 322)
+                    invalidate(self, 0, 0);
+            }
         } else if (kind == X86_EXIT_TRAP) {
             int fault[2] = {(int)t->s.exit_info[0], (int32_t)t->s.exit_info[1]};
             end = safe_point(t, fault, t->s.exit_info[2]);
@@ -2395,6 +2485,9 @@ int instance_start(const RunSpec *spec) {
     if (!worker.shared) return fail("no memory for the instance");
     if (kernel_local_instance_init(&worker.instance, worker.shared, 1, &table_host, kernel_wake_host(), NULL))
         return fail("cannot make the instance");
+#ifndef __wasm_atomics__
+    worker.instance.processes.transfers = NULL; // M:1 cannot wait in place for remote calls
+#endif
     worker.instance.instance.hold_handle = wasm_hold_handle;
     worker.instance.instance.fetch_handle = wasm_fetch_handle;
     worker.instance.instance.release_handle = wasm_release_handle;

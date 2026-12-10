@@ -184,12 +184,42 @@ static int whole(const IrBlock *block, const AotRegion *region) {
     return 1;
 }
 
+// Recursively filters `blocks[l..r)` into `kept`, refusing only blocks the backend rejects.
+static void filter_supported(const IrBlock *const *blocks, size_t l, size_t r, const IrBlock **kept, size_t *nkept,
+                             AotStats *stats) {
+    if (l >= r) return;
+    unsigned char *bytes = NULL;
+    size_t size = 0;
+    const char *refused = NULL;
+    if (!ir_wasm_module(blocks + l, r - l, &bytes, &size, &refused)) {
+        free(bytes);
+        for (size_t i = l; i < r; ++i) kept[(*nkept)++] = blocks[i];
+        return;
+    }
+    if (r - l == 1) {
+        ++stats->refused;
+        return;
+    }
+    size_t mid = l + (r - l) / 2;
+    filter_supported(blocks, l, mid, kept, nkept, stats);
+    filter_supported(blocks, mid, r, kept, nkept, stats);
+}
+
 // The module of `count` blocks (of region number `region`), into the writer and *out.
 static int add_module(ShadowAotWriter *writer, uint32_t fingerprint, uint32_t region, const IrBlock *const *blocks,
                       size_t count, AotOutput *out, AotStats *stats, const char **why) {
     unsigned char *bytes = NULL;
     size_t size = 0;
-    if (ir_wasm_module(blocks, count, &bytes, &size, why)) return -1;
+    const IrBlock **emit_blocks = (const IrBlock **)blocks;
+    const IrBlock *filtered[IR_WASM_MODULE_BLOCKS];
+    if (ir_wasm_module(blocks, count, &bytes, &size, why)) {
+        size_t nkept = 0;
+        filter_supported(blocks, 0, count, filtered, &nkept, stats);
+        if (!nkept) return 0;
+        emit_blocks = filtered;
+        count = nkept;
+        if (ir_wasm_module(emit_blocks, count, &bytes, &size, why)) return -1;
+    }
     AotModule *grown = realloc(out->modules, (out->module_count + 1) * sizeof(*grown));
     if (!grown) {
         free(bytes);
@@ -203,7 +233,7 @@ static int add_module(ShadowAotWriter *writer, uint32_t fingerprint, uint32_t re
     sha256(bytes, size, module->sha256);
     int64_t number = shadow_aot_writer_module(writer, module->sha256, size);
     for (size_t i = 0; number >= 0 && i < count; ++i)
-        if (shadow_aot_writer_add_function(writer, fingerprint, region, blocks[i]->pc, blocks[i]->len,
+        if (shadow_aot_writer_add_function(writer, fingerprint, region, emit_blocks[i]->pc, emit_blocks[i]->len,
                                            (uint32_t)number))
             number = -1;
     if (number < 0) {
@@ -297,24 +327,14 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
         if (i == distinct || failed) break;
         const AotRegion *region = &regions[wanted[i].region];
         X86LiftSource source = {(void *)region, region_fetch};
+        X86LiftOptions block_lift = lift;
         IrBlock *block = &blocks[held];
         char problem[160];
-        if (x86_lift_block(block, region->key.start + wanted[i].offset, &source, &lift) ||
+        if (x86_lift_block(block, region->key.start + wanted[i].offset, &source, &block_lift) ||
             ir_check(block, problem, sizeof(problem)) || !whole(block, region)) {
             ++stats->refused;
             continue;
         }
-        // Each block alone first: an operation the back end has no code for refuses the block, not
-        // its module.
-        unsigned char *alone = NULL;
-        size_t alone_size = 0;
-        const IrBlock *one = block;
-        const char *refused = NULL;
-        if (ir_wasm_module(&one, 1, &alone, &alone_size, &refused)) {
-            ++stats->refused;
-            continue;
-        }
-        free(alone);
         if (!held) {
             held_region = wanted[i].region;
             region_number = shadow_aot_writer_region(&writer, &region->key);
