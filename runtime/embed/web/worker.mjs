@@ -619,6 +619,29 @@ function report() {
 }
 
 function apply(message) {
+  if (message.type === 'drop_file') {
+    const safeName = String(message.name || 'dropped.bin').replace(/[^A-Za-z0-9._-]/g, '_');
+    const bytes = new Uint8Array(message.bytes);
+    const rc = vmia.writeTmpFile(safeName, bytes, 0o755);
+    if (rc < 0) {
+      postMessage({type: 'error', text: `vmia: failed to write /tmp/${safeName} (${rc})`});
+      return;
+    }
+    const isElf = bytes.length >= 4 && bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46;
+    const isExe = bytes.length >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a;
+    const isScript = bytes.length >= 2 && bytes[0] === 0x23 && bytes[1] === 0x21;
+    const kind = isElf ? 'ELF' : isExe ? 'EXE' : isScript ? 'SCRIPT' : 'FILE';
+    postMessage({type: 'dropped', name: safeName, path: `/tmp/${safeName}`, kind, size: bytes.byteLength});
+    if (message.autoRun !== false && (isElf || isExe || isScript)) {
+      // With binfmt_misc registered (:DOSWin:M::MZ::/usr/bin/wine:), both ELF and EXE execute
+      // uniformly via execve("/tmp/<name>").
+      const cmd = isExe
+        ? `if [ -x /usr/bin/wine ]; then /tmp/${safeName}; else echo "[EXE detected: /tmp/${safeName} (${bytes.byteLength} bytes)] binfmt_misc -> /usr/bin/wine (Wine not installed in minimal Alpine image)"; fi\n`
+        : `/tmp/${safeName}\n`;
+      vmia.input(new TextEncoder().encode(cmd));
+    }
+    return;
+  }
   if (message.type === 'snapshot') {
     const snap = vmia.snapshot();
     if (!snap || !snap.length) {

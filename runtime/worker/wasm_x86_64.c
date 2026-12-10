@@ -3023,6 +3023,28 @@ WASM_EXPORT("vmia_stdin") int vmia_stdin(const void *data, size_t size) {
 // The end of standard input (nothing with a terminal, at which an end of file is typed).
 WASM_EXPORT("vmia_stdin_end") void vmia_stdin_end(void) { wasm_stdio_close_input(&worker.stdio); }
 
+// Writes `size` bytes directly into the guest's /tmp/<name> (e.g. drag-and-drop ELF/EXE from browser).
+WASM_EXPORT("vmia_tmp_write") int vmia_tmp_write(const char *name, const void *data, size_t size, uint32_t mode) {
+    if (!name || !name[0] || strchr(name, '/')) return -LINUX_EINVAL;
+    KernelOpened opened;
+    int err = kernel_tmpfs_ops.open(&worker.mounts.vfs.tmp, (KernelFsNode){0}, name,
+                                    KOPEN_WRONLY | KOPEN_CREAT | KOPEN_TRUNC, mode ? mode : 0755u, NULL, &opened);
+    if (err) return err;
+    size_t written = 0;
+    const uint8_t *src = data;
+    while (written < size) {
+        int64_t n = opened.resource.ops->pwrite(opened.resource.metadata, src + written,
+                                                size - written, (int64_t)written);
+        if (n <= 0) {
+            err = n < 0 ? (int)n : -LINUX_EIO;
+            break;
+        }
+        written += (size_t)n;
+    }
+    kernel_opened_release(&opened);
+    return err;
+}
+
 // With a terminal (-t): its window's new size, which its foreground group hears of (SIGWINCH).
 // 0, or a negative Linux errno (-ENOTTY without a terminal).
 WASM_EXPORT("vmia_resize") int vmia_resize(unsigned cols, unsigned rows) {
