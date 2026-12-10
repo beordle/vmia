@@ -444,6 +444,10 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
                 bfs_q[qtail++] = (uint32_t)scan++;
             }
             uint32_t idx = bfs_q[qhead++];
+            if (!region_disjoint_from_mod(regions, mod_regions, mod_region_count, wanted[idx].region)) {
+                queued[idx] = 0;
+                continue;
+            }
             const AotRegion *region = &regions[wanted[idx].region];
             X86LiftSource source = {(void *)region, region_fetch};
             X86LiftOptions block_lift = lift;
