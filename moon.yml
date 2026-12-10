@@ -229,6 +229,8 @@ tasks:
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
       - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/worker/wasm_aot_rt.*'
+      - 'runtime/worker/wasm_fast_path.*'
       - 'runtime/sources.txt'
 
   build-wasm-mt:
@@ -243,6 +245,46 @@ tasks:
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
       - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/worker/wasm_aot_rt.*'
+      - 'runtime/worker/wasm_fast_path.*'
+      - 'runtime/sources.txt'
+
+  build-wasm-aarch64:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_wasm.sh "$VMIA_MOON_OUT/wasm-aarch64" --arch aarch64
+    inputs:
+      - 'runtime/core/**/*'
+      - 'runtime/abi/aarch64/**/*'
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/arch/ir/**/*'
+      - 'runtime/host/wasm/**/*'
+      - 'runtime/host/nommu/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/wasm_aarch64.c'
+      - 'runtime/worker/wasm_aot_rt.*'
+      - 'runtime/worker/wasm_fast_path.*'
+      - 'runtime/worker/nommu_aarch64.h'
+      - 'runtime/sources.txt'
+
+  build-wasm-aarch64-mt:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/build_wasm.sh "$VMIA_MOON_OUT/wasm-aarch64-mt" --mt --arch aarch64
+    inputs:
+      - 'runtime/core/**/*'
+      - 'runtime/abi/aarch64/**/*'
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/arch/ir/**/*'
+      - 'runtime/host/wasm/**/*'
+      - 'runtime/host/nommu/**/*'
+      - 'runtime/display/**/*'
+      - 'runtime/worker/wasm_aarch64.c'
+      - 'runtime/worker/wasm_aot_rt.*'
+      - 'runtime/worker/wasm_fast_path.*'
+      - 'runtime/worker/nommu_aarch64.h'
       - 'runtime/sources.txt'
 
   build-linux-x86_64:
@@ -775,6 +817,59 @@ tasks:
       - 'runtime/embed/js/node.mjs'
       - 'tests/matrix/threads_test.c'
 
+  live-wasm-aarch64-node:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh tests/wasm/run_aarch64.sh "$VMIA_MOON_OUT/wasm-aarch64/vmia-aarch64.wasm"
+    deps: ['build-wasm-aarch64']
+    inputs:
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/arch/ir/**/*'
+      - 'runtime/worker/wasm_aarch64.c'
+      - 'runtime/worker/wasm_aot_rt.*'
+      - 'runtime/worker/wasm_fast_path.*'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'runtime/embed/js/node.mjs'
+      - 'tests/wasm/run_aarch64.sh'
+
+  live-wasm-aarch64-mt-node:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh tests/wasm/run_aarch64.sh "$VMIA_MOON_OUT/wasm-aarch64-mt/vmia-aarch64-mt.wasm" --mt
+    deps: ['build-wasm-aarch64-mt']
+    inputs:
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/arch/ir/**/*'
+      - 'runtime/worker/wasm_aarch64.c'
+      - 'runtime/worker/wasm_aot_rt.*'
+      - 'runtime/worker/wasm_fast_path.*'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'runtime/embed/js/mt_worker.mjs'
+      - 'runtime/embed/js/node.mjs'
+      - 'tests/wasm/run_aarch64.sh'
+
+  unit-aarch64-ir-diff:
+    script: |
+      set -eu
+      arch="$(uname -m)"
+      if [ "$arch" != "arm64" ] && [ "$arch" != "aarch64" ]; then
+        echo "unit-aarch64-ir-diff: skipped (requires arm64/aarch64 host, got $arch)"
+        exit 0
+      fi
+      mkdir -p "$VMIA_MOON_OUT/unit"
+      cc -O2 -Wall -Wextra -Werror -Iruntime -Iruntime/host/posix \
+        tests/arch/aarch64/test_ir_diff.c \
+        runtime/arch/aarch64/lift.c runtime/arch/aarch64/cpu_state.c \
+        runtime/arch/ir/ir.c runtime/arch/ir/ir_check.c runtime/arch/ir/opt.c runtime/arch/ir/ir_interp.c \
+        -lm -o "$VMIA_MOON_OUT/unit/test_ir_diff"
+      IR_DIFF_COUNT="${IR_DIFF_COUNT:-500}" "$VMIA_MOON_OUT/unit/test_ir_diff"
+    inputs:
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/arch/ir/**/*'
+      - 'tests/arch/aarch64/test_ir_diff.c'
+
   # ---- 4c. Live Linux x86-64 via QEMU Alpine 3.21 snapshot (runs on any host with qemu) ------
   live-linux-x86_64-qemu:
     script: |
@@ -1128,7 +1223,7 @@ tasks:
   build-all:
     command: 'true'
     inputs: []
-    deps: ['build-wasm', 'build-wasm-mt', 'build-linux-x86_64', 'build-linux-aarch64', 'build-win32-x64', 'build-win32-arm64', 'build-darwin-arm64', 'build-darwin-rosetta', 'build-ios-device', 'build-ios-sim']
+    deps: ['build-wasm', 'build-wasm-mt', 'build-wasm-aarch64', 'build-wasm-aarch64-mt', 'build-linux-x86_64', 'build-linux-aarch64', 'build-win32-x64', 'build-win32-arm64', 'build-darwin-arm64', 'build-darwin-rosetta', 'build-ios-device', 'build-ios-sim']
 
   live-macos:
     command: 'true'
@@ -1148,12 +1243,12 @@ tasks:
   ci-linux:
     command: 'true'
     inputs: []
-    deps: ['check-quick', 'check-linux-quick', 'unit-core-clang', 'unit-core-asan', 'unit-core-tsan', 'check-linux-leak', 'live-wasm-node', 'live-wasm-mt-node']
+    deps: ['check-quick', 'check-linux-quick', 'unit-core-clang', 'unit-core-asan', 'unit-core-tsan', 'check-linux-leak', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
 
   ci-macos:
     command: 'true'
     inputs: []
-    deps: ['check-quick', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node']
+    deps: ['check-quick', 'unit-aarch64-ir-diff', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
 
   ci-wine:
     command: 'true'
