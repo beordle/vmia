@@ -2683,12 +2683,14 @@ static int install_program(WasmProcess *self, WasmThread *t) {
         self->process.machine = GUEST_AARCH64;
         self->process.abi = wasm_dual_a64_abi();
         self->kernel_files.machine = GUEST_AARCH64;
+        (void)kernel_signal_set_cpu(&self->process, wasm_dual_a64_cpu_model());
         return wasm_dual_a64_install_program(t->a64, &self->space, &worker.instance.instance, &self->program,
                                              MM_STACK_BYTES);
     }
     self->process.machine = GUEST_X86_64;
     self->process.abi = &guest_abi_x86_64;
     self->kernel_files.machine = GUEST_X86_64;
+    (void)kernel_signal_set_cpu(&self->process, &worker.cpu);
     return nommu_x86_install_program(&self->space, &worker.instance.instance, &self->program, MM_STACK_BYTES,
                                      &worker.cpu_aux, &worker.env, &t->s);
 }
@@ -3796,7 +3798,9 @@ int instance_start(const RunSpec *spec) {
 
     WasmProcess *self = make_process();
     if (!self) return fail("no memory for the first process");
-    if (debug_option("core-layout")) wasm_space_enable_64bit(&self->space);
+    // Full 48-bit guest address space enabled by default so Wine 11.8 preloader high-band
+    // reservations (0x7ffffe000000..0x7fffffff0000) work out of the box without any --debug flag.
+    wasm_space_enable_64bit(&self->space);
     worker.first = self;
     if (kernel_signal_set_cpu(&self->process, &worker.cpu)) return fail("the guest's CPU has no signal frame layout");
     if (kernel_process_start(&self->main_thread.task, HOST_PROCESS, 1, NULL))

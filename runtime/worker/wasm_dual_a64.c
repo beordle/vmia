@@ -39,6 +39,7 @@ WasmDualA64 *wasm_dual_a64_new(void) {
 void wasm_dual_a64_free(WasmDualA64 *a) { free(a); }
 
 const struct GuestAbi *wasm_dual_a64_abi(void) { return &guest_abi_aarch64; }
+const GuestCpuModel *wasm_dual_a64_cpu_model(void) { return &dual_a64_cpu; }
 const IrGuest *wasm_dual_a64_ir_guest(void) { return &aarch64_ir_guest; }
 void *wasm_dual_a64_cpu_state(WasmDualA64 *a) { return &a->s; }
 struct GuestContext *wasm_dual_a64_regs(WasmDualA64 *a) { return &a->regs; }
