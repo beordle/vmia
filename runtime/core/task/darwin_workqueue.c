@@ -462,6 +462,9 @@ static int spawn_worker(KernelTask *parent, const DarwinHost *darwin, uint32_t j
                         const DarwinWorkqueueEvent *event) {
     DarwinAbiState *state = &parent->process->darwin;
     DarwinWorkqueue *queue = &state->workqueue;
+    const int16_t saved_filter = event ? event->event.filter : 0;
+    const uint64_t saved_ident = event ? event->event.ident : 0;
+    const uint64_t saved_workloop = event ? event->workloop : 0;
     ++queue->workers;
     const uint64_t page = parent->process->memory->page_size;
     const uint64_t stack_tail = (PTHREAD_OFFSET + queue->pthread_size + page - 1) & ~(page - 1);
@@ -474,6 +477,11 @@ static int spawn_worker(KernelTask *parent, const DarwinHost *darwin, uint32_t j
     }
     GuestSyscall guard = {.number = 226, .args = {(uint64_t)base, page, 0}};
     int result = (int)kernel_darwin_linux_syscall(parent, &guard).value;
+    // mmap/mprotect release abi_lock; if EV_DELETE cleared or replaced this event concurrently,
+    // abort the spawn rather than delivering a zeroed/stale kevent (which faults in _dispatch_kevent_merge).
+    if (!result && event && (!event->dispatching || event->event.filter != saved_filter ||
+                             event->event.ident != saved_ident || event->workloop != saved_workloop))
+        result = -LINUX_ENOENT;
     DarwinAbiThread thread = {
         .stack_bottom = (uint64_t)base + page, .pthread = (uint64_t)base + page + WORKQ_STACK + PTHREAD_OFFSET,
     };
@@ -883,7 +891,7 @@ static int dispatch_pending_event(KernelTask *task, const DarwinHost *darwin) {
             event->pending = saved_pending;
             consume_event(task->process, event);
             if (concurrent_pending && event->event.filter == saved_filter) event->pending = 1;
-        } else if (error) {
+        } else if (error && error != -LINUX_ENOENT) {
             return error;
         }
     }
