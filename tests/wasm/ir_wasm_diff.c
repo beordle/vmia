@@ -671,9 +671,10 @@ static void cfg_block(IrBlock *b, const uint64_t *pcs, unsigned npcs, unsigned i
             a = ir_bin(b, IR_XOR, a, ext);
         }
         IrValue res = ir_bin(b, rn(3) == 0 ? IR_ADD : rn(2) ? IR_SUB : IR_XOR, a, c);
-        // Same-base multi-access memory ops (tests G_STK_CHUNK + 3A Soft-TLB CSE).
+        // Same-base multi-access memory ops (tests G_STK_CHUNK, G_TLS_CHUNK + 3A Soft-TLB CSE).
         if (rn(2) == 0) {
-            unsigned flags = rn(2) ? IR_MEM_STACK : 0;
+            unsigned rflags = rn(3);
+            unsigned flags = rflags == 0 ? IR_MEM_STACK : rflags == 1 ? IR_MEM_TLS : 0;
             IrValue base = ir_bin(b, IR_AND, a, ir_const(b, IR_I64, 0x7fc0));
             base = ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, 0x1000));
             IrValue ld0 = ir_load(b, IR_I64, base, flags);

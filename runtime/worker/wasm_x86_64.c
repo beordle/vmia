@@ -171,12 +171,13 @@ struct WasmProcess {
     KernelFutexTable futexes; // its private futexes
     uint64_t serial;          // which process it is to the block cache (IrCacheHost.owner)
     _Atomic uint64_t generation; // the changes of its mappings (exec_invalidate), for the blocks kept
+    uint64_t ro_gen;          // bumped only when a mapping change overlaps an active RO dependency
     // Its code that the image made ahead of time has (or a profile records): mappings of files
     // known by their content, and where the blocks of the image are in the table (the jump cache).
     struct AotMapping *aot_maps;
     size_t aot_map_count, aot_map_capacity;
     IrWasmJump *jumps;
-    uint32_t jumps_gen;
+    uint32_t jumps_gen, jumps_retire_gen, jumps_images;
     uint8_t jumps_compat;
     IrWasmContext aot_ctx;
     uint64_t aot_ctx_gen;
@@ -294,7 +295,7 @@ typedef struct AotMapping {
     // the embedder handed over, or a copy): `source_size` of them, zeros after. NULL: not known.
     const unsigned char *source;
     uint64_t source_size;
-    AotIntrinsic intrinsics[8];
+    AotIntrinsic intrinsics[16];
     uint8_t intrinsic_count;
     // The images that have it (as of aot.generation): which, and its region's number there.
     uint32_t generation, found_count;
@@ -313,11 +314,18 @@ typedef struct {
     int retired;      // replaced by the embedder (vmia_aot_retire): nothing is looked up in it
     uint8_t has_ro_deps; // 1 when image.regions[] contains 0-entry read-only data dependencies
     uint8_t *ro_region_flags; // [region_count]: 1 for read-only data regions (0 code entries)
-    uint64_t ro_ok_serial, ro_ok_gen; // cached (process.serial, process.generation) after RO SHA-256 check
+    struct {
+        uint64_t serial;
+        uint64_t gen;
+        uint8_t ok;
+    } ro_cache[16]; // per-process (positive & negative) cache for RO SHA-256 validation
     struct {
         uint8_t state;
         uint8_t multi_region; // 1 when module packs blocks from >1 distinct regions
-        uint32_t base; // MODULE_READY: where its function 0 is in the blocks' table
+        uint8_t region_count; // distinct code regions referenced by this module (<= 32)
+        uint8_t region_overflow;
+        uint32_t base;        // MODULE_READY: where its function 0 is in the blocks' table
+        uint32_t regions[32]; // precomputed distinct 1-based region indices for O(1) mapping checks
     } *modules;
 } AotImage;
 
@@ -338,7 +346,7 @@ typedef struct {
         uint32_t target_off;
         uint32_t hits;
     } ic[64]; // monomorphic indirect-call/jump target feedback
-    AotIntrinsic intrinsics[8];
+    AotIntrinsic intrinsics[16];
     uint8_t intrinsic_count;
     uint64_t owner_serial; // process serial that recorded this region (prevents cross-process super-module mixing)
 } AotProfileRegion;
@@ -351,6 +359,7 @@ static struct {
     size_t image_count;
     uint32_t module_count; // of every image
     uint32_t generation;   // bumped when an image comes or goes: mappings look again
+    uint32_t retire_gen;   // bumped only on retire: forces jump-cache clear across processes
     // Digests of files mapped as code, by their bytes (an image's files stay where they are).
     struct {
         const void *contents;
@@ -365,20 +374,22 @@ static struct {
     uint64_t loaded;         // modules put into the blocks' table
     uint32_t jit_threshold;  // 0: record on first lift; >0: record after this many interpreter hits
     uint8_t jit_hits[4096];  // saturating per-block hit counter for runtime JIT
-    // Zero-overhead hot working-set seeds sampled at cross-module jumps (+2) and fuel expiry (+1).
+    // Zero-overhead per-process hot working-set seeds sampled at cross-module jumps (+2) and fuel expiry (+1).
     struct {
+        uint64_t owner;
         uint64_t pc;
         uint32_t score;
         uint8_t compat;
-    } seeds[256];
+    } seeds[2048];
 } aot;
 
-static void aot_seed_record(uint64_t pc, int compat, uint32_t weight) {
-    if (!pc) return;
-    uint32_t slot = (uint32_t)((pc ^ (pc >> 12)) & 255u);
-    if (aot.seeds[slot].pc == pc && aot.seeds[slot].compat == (uint8_t)compat) {
+static void aot_seed_record(uint64_t owner, uint64_t pc, int compat, uint32_t weight) {
+    if (!pc || !owner) return;
+    uint32_t slot = (uint32_t)((pc ^ (pc >> 12) ^ (owner * UINT64_C(0x9e3779b97f4a7c15))) & 2047u);
+    if (aot.seeds[slot].owner == owner && aot.seeds[slot].pc == pc && aot.seeds[slot].compat == (uint8_t)compat) {
         if (aot.seeds[slot].score < UINT32_MAX - weight) aot.seeds[slot].score += weight;
     } else if (aot.seeds[slot].score <= weight) {
+        aot.seeds[slot].owner = owner;
         aot.seeds[slot].pc = pc;
         aot.seeds[slot].score = weight;
         aot.seeds[slot].compat = (uint8_t)compat;
@@ -397,6 +408,50 @@ WASM_EXPORT("vmia_aot_pending_owner") uint64_t vmia_aot_pending_owner(void) { re
 
 WASM_EXPORT("vmia_aot_hot_reset") void vmia_aot_hot_reset(void) {
     memset(aot.seeds, 0, sizeof(aot.seeds));
+}
+
+// Formats sampled cross-module hot seeds (score >= 2) belonging to `owner` (or active process
+// when 0) into profile lines so Tier-2 Super-Module builds prioritize hot call-graph closures.
+WASM_EXPORT("vmia_aot_hot_profile") char *vmia_aot_hot_profile(uint64_t owner) {
+    uint64_t want_owner = owner ? owner : (aot.last_process ? aot.last_process->serial : 0);
+    if (!want_owner || !aot.region_count) return NULL;
+    enum { MAX_SEED_UNITS = 1024 };
+    ShadowAotProfileUnit *units = malloc(MAX_SEED_UNITS * sizeof(*units));
+    if (!units) return NULL;
+    size_t n = 0;
+    for (size_t i = 0; i < 2048 && n < MAX_SEED_UNITS; ++i) {
+        if (aot.seeds[i].owner != want_owner || aot.seeds[i].score < 2 || !aot.seeds[i].pc) continue;
+        uint64_t pc = aot.seeds[i].pc;
+        uint64_t want = aot.seeds[i].compat ? 1 : 0;
+        for (size_t r = 0; r < aot.region_count; ++r) {
+            if (aot.regions[r].owner_serial != want_owner) continue;
+            const ShadowShareRegionKey *k = &aot.regions[r].key;
+            if (pc >= k->start && pc < k->end && k->identity[5] == want) {
+                uint64_t off = pc - k->start;
+                uint32_t reps = aot.seeds[i].score >= 32 ? 4 : aot.seeds[i].score >= 8 ? 3 : 2;
+                for (uint32_t rep = 0; rep < reps && n < MAX_SEED_UNITS; ++rep)
+                    units[n++] = (ShadowAotProfileUnit){.key = *k, .offset = off};
+                break;
+            }
+        }
+    }
+    if (!n) {
+        free(units);
+        return NULL;
+    }
+    size_t need = shadow_aot_profile_format(units, n, NULL, 0);
+    if (!need) {
+        free(units);
+        return NULL;
+    }
+    char *text = malloc(need + 1);
+    if (!text) {
+        free(units);
+        return NULL;
+    }
+    shadow_aot_profile_format(units, n, text, need + 1);
+    free(units);
+    return text;
 }
 
 // The embedder's: asks for module `module` (`sha256`, its file's name; `functions` blocks) of image
@@ -444,18 +499,28 @@ WASM_EXPORT("vmia_aot_index") int vmia_aot_index(void *bytes, size_t size) {
                      .module_count = image.header->module_count};
     im->modules = calloc(im->module_count ? im->module_count : 1, sizeof(*im->modules));
     if (!im->modules) return -1;
-    // Detect multi-region super-modules and 0-entry read-only data region dependencies.
+    // Detect multi-region super-modules, precompute per-module region lists, and mark RO deps.
     if (image.header->region_count) {
         uint8_t *has_entries = calloc(image.header->region_count, sizeof(*has_entries));
-        uint32_t *first_reg = im->module_count ? calloc(im->module_count, sizeof(*first_reg)) : NULL;
         if (has_entries) {
             for (uint32_t e = 0; e < image.header->entry_count; ++e) {
                 uint32_t m = (uint32_t)image.entries[e].code;
                 uint32_t r = image.entries[e].region;
                 if (r && r <= image.header->region_count) has_entries[r - 1] = 1;
-                if (first_reg && m < im->module_count) {
-                    if (!first_reg[m]) first_reg[m] = r;
-                    else if (first_reg[m] != r) im->modules[m].multi_region = 1;
+                if (m < im->module_count && r) {
+                    uint8_t rc = im->modules[m].region_count;
+                    int seen = 0;
+                    for (uint8_t c = 0; c < rc; ++c)
+                        if (im->modules[m].regions[c] == r) {
+                            seen = 1;
+                            break;
+                        }
+                    if (!seen) {
+                        if (rc < 32) im->modules[m].regions[im->modules[m].region_count++] = r;
+                        else im->modules[m].region_overflow = 1;
+                        if (im->modules[m].region_count > 1 || im->modules[m].region_overflow)
+                            im->modules[m].multi_region = 1;
+                    }
                 }
             }
             for (uint32_t r = 0; r < image.header->region_count; ++r) {
@@ -468,7 +533,6 @@ WASM_EXPORT("vmia_aot_index") int vmia_aot_index(void *bytes, size_t size) {
             }
             free(has_entries);
         }
-        free(first_reg);
     }
     if (aot.started) aot_image_fingerprint(im);
     aot.module_count += im->module_count;
@@ -489,6 +553,7 @@ WASM_EXPORT("vmia_aot_retire") void vmia_aot_retire(int number) {
     free(im->ro_region_flags);
     im->ro_region_flags = NULL;
     im->has_ro_deps = 0;
+    ++aot.retire_gen;
     ++aot.generation;
 }
 
@@ -539,7 +604,8 @@ static uint64_t aot_native_intrinsic(WasmProcess *self, X86CpuState *s, uint32_t
         new_sp = s->gpr[4] + 8;
     } else if (abi == (IR_NATIVE_ABI_CDECL32 >> 4)) {
         uint32_t stk[4] = {0};
-        size_t need = (kind == IR_NATIVE_STRLEN) ? 8 : 16;
+        size_t need = (kind == IR_NATIVE_STRLEN || kind == IR_NATIVE_WCSLEN) ? 8
+                    : (kind == IR_NATIVE_STRCMP) ? 12 : 16;
         if (guest_copy_in(mm, (uint32_t)s->gpr[4], stk, need)) return 0;
         ret_pc = stk[0], a0 = stk[1], a1 = stk[2], a2 = stk[3];
         new_sp = (uint32_t)(s->gpr[4] + 4);
@@ -647,6 +713,88 @@ static uint64_t aot_native_intrinsic(WasmProcess *self, X86CpuState *s, uint32_t
         ret_val = len;
         break;
     }
+    case IR_NATIVE_WCSLEN: {
+        // Windows PE (Win64/cdecl32) uses 2-byte UTF-16 wchar_t; Linux ELF (SysV64) uses 4-byte UTF-32.
+        uint64_t p = a0;
+        size_t elem = (abi == (IR_NATIVE_ABI_SYSV64 >> 4)) ? 4u : 2u;
+        if (p & (elem - 1)) return 0;
+        size_t chars = 0;
+        int found = 0;
+        while (chars < (4u << 20)) {
+            size_t avail = guest_memory_piece_prefix(mm, (GuestAddress){p + chars * elem}, 65536, GUEST_READ);
+            if (avail < elem || worker.lazy_pending) return 0;
+            size_t count = avail / elem;
+            const unsigned char *h = guest_memory_data(mm, p + chars * elem);
+            if (elem == 2u) {
+                for (size_t i = 0; i < count; ++i) {
+                    if (h[2 * i] == 0 && h[2 * i + 1] == 0) {
+                        chars += i;
+                        found = 1;
+                        break;
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < count; ++i) {
+                    if ((h[4 * i] | h[4 * i + 1] | h[4 * i + 2] | h[4 * i + 3]) == 0) {
+                        chars += i;
+                        found = 1;
+                        break;
+                    }
+                }
+            }
+            if (found) break;
+            chars += count;
+        }
+        if (!found) return 0;
+        ret_val = chars;
+        break;
+    }
+    case IR_NATIVE_MEMCHR: {
+        uint64_t p = a0, n = a2;
+        int ch = (int)(a1 & 0xffu);
+        if (n > (UINT64_C(64) << 20)) return 0;
+        ret_val = 0;
+        for (size_t done = 0; done < (size_t)n;) {
+            size_t avail = guest_memory_piece_prefix(mm, (GuestAddress){p + done}, (size_t)n - done, GUEST_READ);
+            if (!avail || worker.lazy_pending) return 0;
+            const unsigned char *h = guest_memory_data(mm, p + done);
+            const unsigned char *hit = memchr(h, ch, avail);
+            if (hit) {
+                ret_val = p + done + (size_t)(hit - h);
+                break;
+            }
+            done += avail;
+        }
+        break;
+    }
+    case IR_NATIVE_STRCMP: {
+        uint64_t p1 = a0, p2 = a1;
+        int diff = 0;
+        if (p1 != p2) {
+            size_t done = 0;
+            int ended = 0;
+            while (done < (16u << 20)) {
+                size_t l1 = guest_memory_piece_prefix(mm, (GuestAddress){p1 + done}, 65536, GUEST_READ);
+                size_t l2 = guest_memory_piece_prefix(mm, (GuestAddress){p2 + done}, 65536, GUEST_READ);
+                size_t chunk = l1 < l2 ? l1 : l2;
+                if (!chunk || worker.lazy_pending) return 0;
+                const unsigned char *h1 = guest_memory_data(mm, p1 + done);
+                const unsigned char *h2 = guest_memory_data(mm, p2 + done);
+                for (size_t i = 0; i < chunk; ++i) {
+                    if (h1[i] != h2[i] || h1[i] == 0) {
+                        diff = (int)h1[i] - (int)h2[i];
+                        ended = 1;
+                        break;
+                    }
+                }
+                if (ended) break;
+                done += chunk;
+            }
+            if (!ended) return 0;
+        }
+        ret_val = (uint64_t)(int64_t)diff;
+        break;
+    }
     default: return 0;
     }
     s->gpr[0] = (abi == (IR_NATIVE_ABI_CDECL32 >> 4)) ? (uint32_t)ret_val : ret_val;
@@ -658,7 +806,7 @@ static uint64_t aot_native_intrinsic(WasmProcess *self, X86CpuState *s, uint32_t
 // The modules' imports "vmia" "helper", "vmia" "op" and "vmia" "access" (arch/ir/wasm.h).
 WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c) {
     if (aot.stats) ++aot.helpers;
-    if (id >= 0x1000 && id < 0x1008)
+    if (id >= 0x1000 && id < 0x1010)
         return aot_native_intrinsic(aot_running, (X86CpuState *)(uintptr_t)state, id - 0x1000, (unsigned)a);
     const IrHelper *helper = id < x86_ir_guest.helper_count ? x86_ir_guest.helpers[id] : NULL;
     return helper ? helper->fn((void *)(uintptr_t)state, a, b, c) : 0;
@@ -798,6 +946,9 @@ static uint8_t match_intrinsic_name(const char *name) {
     if (!strcmp(name, "memcmp") || !strcmp(name, "__memcmp_sse2") || !strcmp(name, "__memcmp_sse4_1"))
         return IR_NATIVE_MEMCMP;
     if (!strcmp(name, "strlen") || !strcmp(name, "__strlen_sse2")) return IR_NATIVE_STRLEN;
+    if (!strcmp(name, "wcslen")) return IR_NATIVE_WCSLEN;
+    if (!strcmp(name, "memchr") || !strcmp(name, "__memchr_sse2")) return IR_NATIVE_MEMCHR;
+    if (!strcmp(name, "strcmp") || !strcmp(name, "__strcmp_sse2_unaligned")) return IR_NATIVE_STRCMP;
     return IR_NATIVE_NONE;
 }
 
@@ -833,7 +984,7 @@ static void scan_native_intrinsics(const unsigned char *f, uint64_t flen, uint64
             uint64_t str_off = rd_u64(str_sh + 24), str_sz = rd_u64(str_sh + 32);
             if (str_off + str_sz > flen) continue;
             const char *strs = (const char *)(f + str_off);
-            for (uint64_t pos = 0; pos + 24 <= sym_sz && mapping->intrinsic_count < 8; pos += entsz) {
+            for (uint64_t pos = 0; pos + 24 <= sym_sz && mapping->intrinsic_count < 16; pos += entsz) {
                 const unsigned char *sym = f + sym_off + pos;
                 uint32_t name_off = rd_u32(sym);
                 uint8_t info = sym[4];
@@ -888,7 +1039,7 @@ static void scan_native_intrinsics(const unsigned char *f, uint64_t flen, uint64
         }
         if (!f_off || !n_off || !o_off || n_off + (uint64_t)nnames * 4 > flen || o_off + (uint64_t)nnames * 2 > flen)
             return;
-        for (uint32_t i = 0; i < nnames && mapping->intrinsic_count < 8; ++i) {
+        for (uint32_t i = 0; i < nnames && mapping->intrinsic_count < 16; ++i) {
             uint32_t nm_rva = rd_u32(f + n_off + (uint64_t)i * 4);
             uint64_t nm_off = 0;
             for (uint16_t s = 0; s < nsec; ++s) {
@@ -959,14 +1110,34 @@ static void code_mapped(void *context, uint64_t start, uint64_t size, const void
 
 static void code_changed(void *context, uint64_t start, uint64_t size) {
     WasmProcess *self = context;
+    uint64_t end = start + size;
     size_t kept = 0;
     for (size_t i = 0; i < self->aot_map_count; ++i) {
         const AotMapping *m = &self->aot_maps[i];
-        if (m->key.end <= start || m->key.start >= start + size) self->aot_maps[kept++] = *m;
+        if (m->key.end <= start || m->key.start >= end) self->aot_maps[kept++] = *m;
     }
-    if (kept == self->aot_map_count && !aot.has_ro_deps) return;
+    int code_hit = kept != self->aot_map_count;
+    int ro_hit = 0;
+    if (aot.has_ro_deps) {
+        size_t cs = (size_t)(self->serial & 15u);
+        for (size_t i = 0; i < aot.image_count; ++i) {
+            AotImage *im = &aot.images[i];
+            if (im->retired || !im->has_ro_deps || !im->ro_region_flags) continue;
+            if (im->ro_cache[cs].serial != self->serial) continue;
+            for (uint32_t r = 0; r < im->image.header->region_count; ++r) {
+                if (!im->ro_region_flags[r]) continue;
+                const ShadowShareRegionKey *rk = &im->image.regions[r];
+                if (!(rk->end <= start || rk->start >= end)) {
+                    im->ro_cache[cs].serial = 0;
+                    ro_hit = 1;
+                    break;
+                }
+            }
+        }
+    }
+    if (!code_hit && !ro_hit) return;
     self->aot_map_count = kept;
-    if (aot.has_ro_deps) atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
+    if (ro_hit) ++self->ro_gen;
     if (self->jumps)
         for (size_t i = 0; i < JUMP_SLOTS; ++i) self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
 }
@@ -1300,7 +1471,8 @@ WASM_EXPORT("vmia_aot_build_multi") AotBuilt *vmia_aot_build_multi(const char *p
         size_t r = 0;
         while (r < nreg && memcmp(&regions[r].key, &units[u].key, sizeof(units[u].key))) ++r;
         if (r < nreg) continue;
-        if (nreg >= region_count || region_sizes[nreg] != units[u].key.end - units[u].key.start) {
+        if (nreg >= region_count) continue; // extra hot-seed unit for a region not in this batch
+        if (region_sizes[nreg] != units[u].key.end - units[u].key.start) {
             free(regions), free(units);
             built->why = (uint32_t)(uintptr_t)"region bytes do not match the profile's regions";
             return built;
@@ -1437,7 +1609,8 @@ WASM_EXPORT("vmia_aot_build_super") AotBuilt *vmia_aot_build_super(
         size_t r = 0;
         while (r < nreg && memcmp(&regions[r].key, &units[u].key, sizeof(units[u].key))) ++r;
         if (r < nreg) continue;
-        if (nreg >= region_count || region_sizes[nreg] != units[u].key.end - units[u].key.start) {
+        if (nreg >= region_count) continue; // extra hot-seed unit for a region not in this batch
+        if (region_sizes[nreg] != units[u].key.end - units[u].key.start) {
             free(regions), free(units);
             built->why = (uint32_t)(uintptr_t)"region bytes do not match the profile's regions";
             return built;
@@ -1494,20 +1667,33 @@ WASM_EXPORT("vmia_aot_build_free") void vmia_aot_build_free(AotBuilt *built) {
 static int module_regions_mapped(const WasmProcess *self, AotImage *im, uint32_t module) {
     if (module >= im->module_count) return 0;
     if (im->has_ro_deps && im->ro_region_flags) {
-        uint64_t gen = atomic_load_explicit(&((WasmProcess *)self)->generation, memory_order_acquire);
-        if (im->ro_ok_serial != self->serial || im->ro_ok_gen != gen) {
+        uint64_t gen = self->ro_gen;
+        size_t cs = (size_t)(self->serial & 15u);
+        if (im->ro_cache[cs].serial == self->serial && im->ro_cache[cs].gen == gen) {
+            if (!im->ro_cache[cs].ok) return 0;
+        } else {
             const GuestMemory *mm = &self->space.memory;
+            int all_ok = 1;
             for (uint32_t r = 0; r < im->image.header->region_count; ++r) {
                 if (!im->ro_region_flags[r]) continue;
                 const ShadowShareRegionKey *rk = &im->image.regions[r];
                 size_t idx = 0;
-                if (!mm_find_region(mm, rk->start, &idx)) return 0;
+                if (!mm_find_region(mm, rk->start, &idx)) {
+                    all_ok = 0;
+                    break;
+                }
                 const GuestRegion *mr = &mm->regions[idx];
-                if (mr->start.value > rk->start || mr->start.value + mr->size < rk->end) return 0;
-                if ((mr->permissions & (GUEST_READ | GUEST_WRITE | GUEST_SHARED)) != GUEST_READ) return 0;
+                if (mr->start.value > rk->start || mr->start.value + mr->size < rk->end ||
+                    (mr->permissions & (GUEST_READ | GUEST_WRITE | GUEST_SHARED)) != GUEST_READ) {
+                    all_ok = 0;
+                    break;
+                }
                 size_t len = (size_t)(rk->end - rk->start);
                 unsigned char *buf = malloc(len);
-                if (!buf) return 0;
+                if (!buf) {
+                    all_ok = 0;
+                    break;
+                }
                 int bad = guest_copy_in(mm, rk->start, buf, len) != 0;
                 if (!bad) {
                     ShadowContentIdentity id = {.size = len};
@@ -1517,13 +1703,37 @@ static int module_regions_mapped(const WasmProcess *self, AotImage *im, uint32_t
                     bad = memcmp(cur.identity, rk->identity, sizeof(cur.identity)) != 0;
                 }
                 free(buf);
-                if (bad) return 0;
+                if (bad) {
+                    all_ok = 0;
+                    break;
+                }
             }
-            im->ro_ok_serial = self->serial;
-            im->ro_ok_gen = gen;
+            im->ro_cache[cs].serial = self->serial;
+            im->ro_cache[cs].gen = gen;
+            im->ro_cache[cs].ok = (uint8_t)all_ok;
+            if (!all_ok) return 0;
         }
     }
     if (!im->modules[module].multi_region) return 1;
+    if (!im->modules[module].region_overflow) {
+        uint8_t rc = im->modules[module].region_count;
+        for (uint8_t c = 0; c < rc; ++c) {
+            uint32_t r = im->modules[module].regions[c];
+            if (!r || r > im->image.header->region_count) return 0;
+            const ShadowShareRegionKey *rk = &im->image.regions[r - 1];
+            int mapped = 0;
+            for (size_t m = 0; m < self->aot_map_count; ++m) {
+                const ShadowShareRegionKey *mk = &self->aot_maps[m].key;
+                if (mk->kind == rk->kind && mk->start == rk->start && mk->end == rk->end && mk->origin == rk->origin &&
+                    !memcmp(mk->identity, rk->identity, sizeof(mk->identity))) {
+                    mapped = 1;
+                    break;
+                }
+            }
+            if (!mapped) return 0;
+        }
+        return 1;
+    }
     uint32_t checked[32];
     size_t nchecked = 0;
     size_t n = im->image.header->entry_count;
@@ -1570,11 +1780,20 @@ static void aot_prefill_region(WasmProcess *self, AotImage *im, uint32_t region)
         else
             high = mid;
     }
+    int8_t mod_ok[64];
+    memset(mod_ok, -1, sizeof(mod_ok));
     for (size_t i = low; i < n; ++i) {
         const ShadowShareEntry *e = &entries[i];
         if (e->fingerprint != im->fingerprint || e->region != region) break;
         if (e->code >= im->module_count || im->modules[e->code].state != MODULE_READY) continue;
-        if (!module_regions_mapped(self, im, (uint32_t)e->code)) continue;
+        int ok;
+        if (e->code < 64) {
+            if (mod_ok[e->code] < 0) mod_ok[e->code] = (int8_t)module_regions_mapped(self, im, (uint32_t)e->code);
+            ok = mod_ok[e->code];
+        } else {
+            ok = module_regions_mapped(self, im, (uint32_t)e->code);
+        }
+        if (!ok) continue;
         uint64_t epc = key->start + e->offset;
         uint32_t idx = ir_wasm_jump_slot(epc, JUMP_SLOTS - 1);
         if (self->jumps[idx].pc == ir_wasm_jump_empty(idx))
@@ -1582,13 +1801,31 @@ static void aot_prefill_region(WasmProcess *self, AotImage *im, uint32_t region)
     }
 }
 
+// Returns 1 if any newly loaded image in [since .. aot.image_count) contains a region mapped in `self`.
+static int new_images_touch_process(const WasmProcess *self, uint32_t since) {
+    for (size_t i = since; i < aot.image_count; ++i) {
+        const AotImage *im = &aot.images[i];
+        if (im->retired || !im->fingerprint) continue;
+        for (size_t m = 0; m < self->aot_map_count; ++m)
+            if (shadow_aot_region(&im->image, &self->aot_maps[m].key)) return 1;
+    }
+    return 0;
+}
+
 // The table's function of an image's block at `pc`, or 0: none, or not loaded yet.
 static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
     if (self->jumps_compat != (uint8_t)compat || self->jumps_gen != aot.generation) {
-        for (size_t i = 0; i < JUMP_SLOTS; ++i)
-            self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
+        int must_clear = self->jumps_compat != (uint8_t)compat ||
+                         self->jumps_retire_gen != aot.retire_gen ||
+                         new_images_touch_process(self, self->jumps_images);
+        if (must_clear) {
+            for (size_t i = 0; i < JUMP_SLOTS; ++i)
+                self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
+        }
         self->jumps_compat = (uint8_t)compat;
         self->jumps_gen = aot.generation;
+        self->jumps_retire_gen = aot.retire_gen;
+        self->jumps_images = (uint32_t)aot.image_count;
     }
     uint32_t idx = ir_wasm_jump_slot(pc, JUMP_SLOTS - 1);
     IrWasmJump *slot = &self->jumps[idx];
@@ -1714,7 +1951,7 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
         if (self->aot_ctx.exit.kind != IR_EXIT_JUMP || worker.lazy_pending) break;
         if (t->s.compat) t->s.rip = (uint32_t)t->s.rip;
         if (fuel <= 0) {
-            aot_seed_record(t->s.rip, t->s.compat != 0, 1);
+            aot_seed_record(t->process->serial, t->s.rip, t->s.compat != 0, 1);
             break;
         }
         function = aot_function(self, t->s.rip, t->s.compat != 0);
@@ -1723,8 +1960,8 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
             return AOT_INTERPRET;
         }
         ++aot.cross_jumps;
-        aot_seed_record(entry_pc, t->s.compat != 0, 2);
-        aot_seed_record(t->s.rip, t->s.compat != 0, 2);
+        aot_seed_record(t->process->serial, entry_pc, t->s.compat != 0, 2);
+        aot_seed_record(t->process->serial, t->s.rip, t->s.compat != 0, 2);
     }
     aot_running = NULL;
     IrExit exit;

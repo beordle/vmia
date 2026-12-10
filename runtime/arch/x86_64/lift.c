@@ -207,7 +207,8 @@ static IrValue effective_address(Lift *l, int lea) {
 // non-canonical address there is #SS (SIGBUS), elsewhere #GP (SIGSEGV).
 static unsigned stack_segment(const Lift *l) {
     const X86Decoded *d = &l->d;
-    if (d->is_rip_rel || d->has_fs || d->has_gs) return 0;
+    if (d->has_fs || d->has_gs) return IR_MEM_TLS;
+    if (d->is_rip_rel) return 0;
     unsigned mod = d->modrm >> 6, base;
     if (d->has_sib) {
         if ((d->sib & 7u) == 5 && mod == 0) return 0;

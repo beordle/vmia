@@ -541,21 +541,25 @@ function translatorOf(images) {
 // at a time.
 function translateMore(images) {
   if (aot.pending) return;
-  const request = vmia.aotPending(1);
+  if (!images.knownRegions) images.knownRegions = new Set();
+  const request = vmia.aotPending(1, images.knownRegions);
   if (request) {
     aot.pending = true;
-    // Keep a copy of bytes for Tier-2 consolidation before transferring the buffer.
-    images.lastReq = {...request, bytes: request.bytes.slice()};
+    // Translator caches region bytes in Wasm linear memory, so main worker keeps only metadata + profile.
+    images.lastReq = {region: request.region, profile: request.profile, bytes: null, cpu: request.cpu, owner: request.owner};
     trail(`to the translator: ${String(request.region ?? '').split(' ').pop()}`);
-    translatorOf(images).postMessage({type: 'build', request}, [request.bytes.buffer]);
+    if (request.bytes)
+      translatorOf(images).postMessage({type: 'build', request}, [request.bytes.buffer]);
+    else
+      translatorOf(images).postMessage({type: 'build', request});
     return;
   }
   if (images.tier2.shouldConsolidate(vmia)) {
     aot.pending = true;
-    void images.tier2.consolidate(vmia, (requests, roRegions) => new Promise(resolve => {
+    void images.tier2.consolidate(vmia, (requests, roRegions, hotProfile) => new Promise(resolve => {
       images.superResolve = resolve;
       trail(`to the translator: Tier-2 super-module (${requests.length} regions, ${roRegions.length} RO)`);
-      translatorOf(images).postMessage({type: 'build_super', requests, roRegions});
+      translatorOf(images).postMessage({type: 'build_super', requests, roRegions, hotProfile});
     }));
   }
 }
