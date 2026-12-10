@@ -104,9 +104,10 @@ enum {
 };
 
 typedef struct {
-    uint32_t state;
+    _Atomic uint32_t state;
     uint32_t generation;  // part of the handle, so a stale handle is not another channel's
     _Atomic uint32_t event; // receivers sleep on it
+    _Atomic uint32_t queued_count; // number of KERNEL_SLOT_QUEUED slots for this channel
     uint32_t references;  // holds that are not processes (a FUSE mount)
     int32_t shut_error;   // what receive answers once shut or aborted and empty; 0 while open
     uint32_t receive_in;  // carrier channel while a message holds this channel's receive right
@@ -122,6 +123,7 @@ typedef struct {
     // Moves when a slot is freed or a user record changes (kernel_channel_user_changed): callers
     // waiting for a free slot, or for their user's record, sleep on it.
     _Atomic uint32_t change_event;
+    _Atomic uint32_t used_slots; // number of slots with state != KERNEL_SLOT_FREE
     uint64_t sequence;
     KernelChannel channels[KERNEL_CHANNELS];
     // Only the channels opened with a user record consume this space (core/fs/fuse/conn.h).
