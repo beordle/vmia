@@ -92,6 +92,24 @@ const serveFileWithRange = (request, response, headers, file, stat, contentType)
 };
 
 const signalRooms = new Map(); // room -> { offer, answer, ts }
+const casBlobs = new Map();    // key -> Buffer (immutable CAS blobs simulating R2)
+const workspaces = new Map();  // id -> { id, head_rev, head_manifest, memory_blob, lease_token, revs: [] }
+
+function getOrCreateWs(id) {
+  let ws = workspaces.get(id);
+  if (!ws) {
+    ws = {
+      id,
+      head_rev: 0,
+      head_manifest: '',
+      memory_blob: '',
+      lease_token: `lease-${Math.random().toString(36).slice(2, 10)}`,
+      revs: [],
+    };
+    workspaces.set(id, ws);
+  }
+  return ws;
+}
 
 const server = createServer((request, response) => {
   const headers = {'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff'};
@@ -109,6 +127,99 @@ const server = createServer((request, response) => {
     path = decodeURIComponent(new URL(request.url, 'http://host').pathname);
   } catch {
     return fail(400, 'bad path');
+  }
+
+  // Local R2 CAS blob store simulator: PUT/GET /api/blobs/:key (immutable content-addressed).
+  const blobMatch = /^\/api\/blobs\/([0-9a-f]{64})$/.exec(path);
+  if (blobMatch) {
+    const key = blobMatch[1];
+    if (request.method === 'PUT') {
+      const chunks = [];
+      request.on('data', c => chunks.push(c));
+      request.on('end', () => {
+        if (!casBlobs.has(key)) casBlobs.set(key, Buffer.concat(chunks));
+        response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+        response.end(JSON.stringify({ok: true, key, size: casBlobs.get(key).length}));
+      });
+      return;
+    }
+    if (request.method === 'GET') {
+      const buf = casBlobs.get(key);
+      if (!buf) return fail(404, 'blob not found');
+      response.writeHead(200, {
+        ...headers,
+        'Content-Type': 'application/octet-stream',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'Content-Length': buf.length,
+      });
+      return response.end(buf);
+    }
+    return fail(405, 'GET or PUT');
+  }
+
+  // Local D1 transactional workspace metadata simulator: /api/ws/:id/(manifest|fork|rollback).
+  const wsMatch = /^\/api\/ws\/([A-Za-z0-9_-]{1,64})\/(manifest|fork|rollback)$/.exec(path);
+  if (wsMatch) {
+    const [, wsId, action] = wsMatch;
+    if (action === 'manifest' && request.method === 'GET') {
+      const ws = getOrCreateWs(wsId);
+      response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+      return response.end(JSON.stringify({
+        id: ws.id, head_rev: ws.head_rev, head_manifest: ws.head_manifest,
+        memory_blob: ws.memory_blob, lease_token: ws.lease_token,
+      }));
+    }
+    if (request.method === 'POST') {
+      const chunks = [];
+      request.on('data', c => chunks.push(c));
+      request.on('end', () => {
+        let body = {};
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {}
+        const ws = getOrCreateWs(wsId);
+        if (action === 'manifest') {
+          if (body.base_rev !== ws.head_rev || (ws.lease_token && body.lease_token !== ws.lease_token)) {
+            response.writeHead(409, {...headers, 'Content-Type': 'application/json'});
+            return response.end(JSON.stringify({error: 'conflict', head_rev: ws.head_rev}));
+          }
+          ws.head_rev += 1;
+          ws.head_manifest = String(body.manifest_key || '');
+          if (body.memory_blob !== undefined) ws.memory_blob = String(body.memory_blob || '');
+          ws.revs.push({rev: ws.head_rev, manifest_key: ws.head_manifest, memory_blob: ws.memory_blob, ts: Date.now()});
+          response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+          return response.end(JSON.stringify({ok: true, head_rev: ws.head_rev}));
+        }
+        if (action === 'fork') {
+          const newId = body.new_id || `${wsId}-fork-${Math.random().toString(36).slice(2, 7)}`;
+          const base = Number.isInteger(body.rev) ? ws.revs.find(r => r.rev === body.rev) : null;
+          const forked = {
+            id: newId,
+            head_rev: base ? base.rev : ws.head_rev,
+            head_manifest: base ? base.manifest_key : ws.head_manifest,
+            memory_blob: body.include_memory ? (base ? base.memory_blob : ws.memory_blob) : '',
+            lease_token: `lease-${Math.random().toString(36).slice(2, 10)}`,
+            revs: [{rev: base ? base.rev : ws.head_rev, manifest_key: base ? base.manifest_key : ws.head_manifest, memory_blob: '', ts: Date.now()}],
+          };
+          workspaces.set(newId, forked);
+          response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+          return response.end(JSON.stringify({
+            ok: true, id: forked.id, head_rev: forked.head_rev,
+            head_manifest: forked.head_manifest, lease_token: forked.lease_token,
+          }));
+        }
+        if (action === 'rollback') {
+          const target = ws.revs.find(r => r.rev === Number(body.rev));
+          if (!target) return fail(404, 'rev not found');
+          ws.head_rev += 1;
+          ws.head_manifest = target.manifest_key;
+          ws.memory_blob = target.memory_blob;
+          ws.revs.push({rev: ws.head_rev, manifest_key: ws.head_manifest, memory_blob: ws.memory_blob, ts: Date.now()});
+          response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+          return response.end(JSON.stringify({ok: true, head_rev: ws.head_rev, head_manifest: ws.head_manifest}));
+        }
+      });
+      return;
+    }
+    return fail(405, 'GET or POST');
   }
 
   // Minimal WebRTC signaling endpoint: PUT/GET /signal/:room/(offer|answer|ice-src|ice-dst).

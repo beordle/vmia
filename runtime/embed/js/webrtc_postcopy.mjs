@@ -23,14 +23,18 @@ function readLe64(buf, offset) {
   return new DataView(buf.buffer, buf.byteOffset + offset, 8).getBigUint64(0, true);
 }
 
-function startTrickleIce(pc, signalBase, room, localSlot, remoteSlot) {
+function startTrickleIce(pc, signalBase, room, localSlot, remoteSlot, onLog) {
   pc.addEventListener('icecandidate', ev => {
-    if (!ev.candidate) return;
+    if (!ev.candidate) { onLog?.(`${localSlot}: gathering complete`); return; }
+    onLog?.(`${localSlot} cand: ${ev.candidate.candidate}`);
     fetch(`${signalBase}/${encodeURIComponent(room)}/${localSlot}`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(ev.candidate),
     }).catch(() => {});
+  });
+  pc.addEventListener('iceconnectionstatechange', () => {
+    onLog?.(`${localSlot} iceState=${pc.iceConnectionState}`);
   });
   let seen = 0;
   let stopped = false;
@@ -43,7 +47,7 @@ function startTrickleIce(pc, signalBase, room, localSlot, remoteSlot) {
           while (seen < list.length) {
             const cand = list[seen++];
             if (pc.remoteDescription) {
-              try { await pc.addIceCandidate(cand); } catch {}
+              try { await pc.addIceCandidate(cand); } catch (e) { onLog?.(`${localSlot} addIce err: ${e.message}`); }
             } else {
               seen--;
               break;
@@ -182,7 +186,7 @@ export async function servePostCopyWebRTC(snapshotBytes, {
     }
   };
 
-  const stopIce = startTrickleIce(pc, signalBase, room, 'ice-src', 'ice-dst');
+  const stopIce = startTrickleIce(pc, signalBase, room, 'ice-src', 'ice-dst', msg => onProgress?.({stage: 'log', msg}));
   await pc.setLocalDescription(await pc.createOffer());
 
   const offerRes = await fetch(`${signalBase}/${encodeURIComponent(room)}/offer`, {
@@ -241,7 +245,7 @@ export async function connectPostCopyWebRTC({
     };
   });
 
-  const stopIce = startTrickleIce(pc, signalBase, room, 'ice-dst', 'ice-src');
+  const stopIce = startTrickleIce(pc, signalBase, room, 'ice-dst', 'ice-src', msg => onProgress?.({stage: 'log', msg}));
   await pc.setRemoteDescription(offer);
   await pc.setLocalDescription(await pc.createAnswer());
 

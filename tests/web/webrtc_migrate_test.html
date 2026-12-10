@@ -231,6 +231,7 @@ async function startWebRTCMigration(bytes) {
       room,
       headBytes: 65536, // 64 KiB eager head -> forces real P2P demand paging for the 2 MiB heap!
       onProgress: info => {
+        if (info.stage === 'log') { appendLog(dstLog, '[ICE] ' + info.msg); return; }
         if (info.stage === 'connected') {
           checks.m3 = 'PASS';
           updateUI();
@@ -245,7 +246,10 @@ async function startWebRTCMigration(bytes) {
       },
     });
     // Target side connects over WebRTC P2P
-    const client = await connectPostCopyWebRTC({room});
+    const client = await connectPostCopyWebRTC({
+      room,
+      onProgress: info => { if (info.stage === 'log') appendLog(dstLog, '[ICE] ' + info.msg); },
+    });
     rtcServer = await servePromise;
     checks.m3 = 'PASS';
     updateUI();
