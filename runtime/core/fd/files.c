@@ -1099,19 +1099,39 @@ static void close_file(GuestFdTable *table, const GuestFileDescription *file) {
 static GuestFileDescription **descriptions_with(GuestFdTable *table, int prepare, size_t *count) {
     size_t used = 0;
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) ++used;
-    GuestFileDescription **found = malloc((used ? used : 1) * sizeof(*found));
+    size_t cap = used ? used : 1;
+    GuestFileDescription **found = malloc(cap * sizeof(*found));
     if (!found) return NULL;
     size_t total = 0;
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
-        GuestFileDescription *file = guest_fd_file(table, fd);
+        GuestFileDescription *file = guest_fd_acquire(table, fd);
+        if (!file) continue;
         const GuestFdResource *resource = guest_file_resource(file);
         const KernelFileOps *ops = resource ? resource->ops : NULL;
-        if (ops && (prepare ? ops->fork_prepare != NULL : ops->after_fork != NULL)) found[total++] = file;
+        if (!ops || !(prepare ? ops->fork_prepare != NULL : ops->after_fork != NULL)) {
+            guest_file_release(file);
+            continue;
+        }
+        if (total == cap) {
+            size_t next_cap = cap * 2;
+            GuestFileDescription **grown = realloc(found, next_cap * sizeof(*found));
+            if (!grown) {
+                guest_file_release(file);
+                for (size_t i = 0; i < total; ++i) guest_file_release(found[i]);
+                free(found);
+                return NULL;
+            }
+            found = grown;
+            cap = next_cap;
+        }
+        found[total++] = file;
     }
     qsort(found, total, sizeof(*found), by_address);
     size_t unique = 0;
-    for (size_t index = 0; index < total; ++index)
+    for (size_t index = 0; index < total; ++index) {
         if (!unique || found[unique - 1] != found[index]) found[unique++] = found[index];
+        else guest_file_release(found[index]);
+    }
     *count = unique;
     return found;
 }
@@ -1124,12 +1144,16 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo) {
         // Rollback must work under memory pressure too. Visit each description by its first fd.
         GuestFdTable *table = files->table;
         for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
-            GuestFileDescription *file = guest_fd_file(table, fd);
+            GuestFileDescription *file = guest_fd_acquire(table, fd);
+            if (!file) continue;
             const GuestFdResource *resource = guest_file_resource(file);
-            if (!resource->ops || !resource->ops->fork_prepare) continue;
-            int first = guest_fd_next(table, 0);
-            while (guest_fd_file(table, first) != file) first = guest_fd_next(table, first + 1);
-            if (first == fd) resource->ops->fork_prepare(resource->metadata, child, 1);
+            if (resource && resource->ops && resource->ops->fork_prepare) {
+                int first = guest_fd_next(table, 0);
+                while (first >= 0 && first < fd && guest_fd_file(table, first) != file)
+                    first = guest_fd_next(table, first + 1);
+                if (first == fd) resource->ops->fork_prepare(resource->metadata, child, 1);
+            }
+            guest_file_release(file);
         }
         return 0;
     }
@@ -1148,6 +1172,7 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo) {
         const GuestFdResource *resource = guest_file_resource(found[index]);
         resource->ops->fork_prepare(resource->metadata, child, 1);
     }
+    for (size_t i = 0; i < count; ++i) guest_file_release(found[i]);
     free(found);
     return error;
 }
@@ -1163,6 +1188,7 @@ void kernel_files_after_fork(KernelFiles *files, int in_child) {
             const GuestFdResource *resource = guest_file_resource(file);
             if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child) close_file(table, file);
         }
+        for (size_t i = 0; i < count; ++i) guest_file_release(found[i]);
         free(found);
     }
     if (in_child) guest_fd_close_on_fork(table);
