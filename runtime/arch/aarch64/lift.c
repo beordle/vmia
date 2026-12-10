@@ -258,8 +258,8 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
     unsigned rn = (insn >> 5) & 31u;
     unsigned rd = insn & 31u;
 
-    // 1. Modified immediate: MOVI / MVNI / ORR imm / BIC imm
-    if ((insn & 0x9f800400u) == 0x0f000400u) {
+    // 1. Modified immediate: MOVI / MVNI / ORR imm / BIC imm (immh == 0, bits [22:19] == 0)
+    if ((insn & 0x9ff80400u) == 0x0f000400u) {
         unsigned op = (insn >> 29) & 1u;
         unsigned cmode = (insn >> 12) & 0xfu;
         uint64_t abc = (insn >> 16) & 7u;
@@ -1132,30 +1132,86 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
             return 0;
         }
 
-        // 3f. AdvSIMD LD1/ST1 multiple (1-register form: opcode == 0x7)
-        if ((insn & 0xbf9ffc00u) == 0x0c007000u || (insn & 0xbf80fc00u) == 0x0c807000u) {
+        // 3f. AdvSIMD load/store multiple structures (LD1..LD4 / ST1..ST4, no-offset & post-index)
+        if ((insn & 0xbf9f0000u) == 0x0c000000u || (insn & 0xbfa00000u) == 0x0c800000u) {
             unsigned q = (insn >> 30) & 1u;
-            unsigned L = (insn >> 22) & 1u;
             unsigned post = (insn >> 23) & 1u;
-            unsigned eb = q ? 16u : 8u;
-            IrType mty = q ? IR_V128 : IR_I64;
-            IrValue base = get_reg(b, rn, 1, 1);
-            unsigned fl = mem_flags(rn);
-            IrValue wb_addr = IR_NONE;
-            if (post) {
-                IrValue inc = (rm == 31) ? ir_const(b, IR_I64, eb) : get_reg(b, rm, 1, 0);
-                wb_addr = ir_bin(b, IR_ADD, base, inc);
+            unsigned L = (insn >> 22) & 1u;
+            unsigned opcode = (insn >> 12) & 0xfu;
+            unsigned size = (insn >> 10) & 3u;
+            unsigned nregs = 0, interleave = 0;
+            switch (opcode) {
+            case 0x0: nregs = 4; interleave = 4; break; // LD4/ST4
+            case 0x2: nregs = 4; interleave = 1; break; // LD1/ST1 (4 regs)
+            case 0x4: nregs = 3; interleave = 3; break; // LD3/ST3
+            case 0x6: nregs = 3; interleave = 1; break; // LD1/ST1 (3 regs)
+            case 0x7: nregs = 1; interleave = 1; break; // LD1/ST1 (1 reg)
+            case 0x8: nregs = 2; interleave = 2; break; // LD2/ST2
+            case 0xa: nregs = 2; interleave = 1; break; // LD1/ST1 (2 regs)
+            default: break;
             }
-            if (L) {
-                IrValue v = ir_load(b, mty, base, fl);
-                if (post) put_reg(b, rn, 1, 1, wb_addr);
-                put_vreg_scalar(b, rd, eb, v);
-            } else {
-                IrValue v = ir_get(b, mty, AARCH64_SLOT_VREG(rd));
-                ir_store(b, base, v, fl);
-                if (post) put_reg(b, rn, 1, 1, wb_addr);
+            if (nregs && !(interleave > 1 && size == 3 && !q)) {
+                unsigned reg_bytes = q ? 16u : 8u;
+                IrValue base = get_reg(b, rn, 1, 1);
+                unsigned fl = mem_flags(rn);
+                IrValue wb_addr = IR_NONE;
+                if (post) {
+                    IrValue inc = (rm == 31) ? ir_const(b, IR_I64, (uint64_t)nregs * reg_bytes) : get_reg(b, rm, 1, 0);
+                    wb_addr = ir_bin(b, IR_ADD, base, inc);
+                }
+                if (interleave == 1) {
+                    IrType mty = q ? IR_V128 : IR_I64;
+                    if (L) {
+                        IrValue vals[4];
+                        for (unsigned r = 0; r < nregs; ++r) {
+                            IrValue addr = r ? ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, (uint64_t)r * reg_bytes)) : base;
+                            vals[r] = ir_load(b, mty, addr, fl);
+                        }
+                        if (post) put_reg(b, rn, 1, 1, wb_addr);
+                        for (unsigned r = 0; r < nregs; ++r) put_vreg_scalar(b, (rd + r) & 31u, reg_bytes, vals[r]);
+                    } else {
+                        for (unsigned r = 0; r < nregs; ++r) {
+                            IrValue addr = r ? ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, (uint64_t)r * reg_bytes)) : base;
+                            IrValue v = ir_get(b, mty, AARCH64_SLOT_VREG((rd + r) & 31u));
+                            ir_store(b, addr, v, fl);
+                        }
+                        if (post) put_reg(b, rn, 1, 1, wb_addr);
+                    }
+                } else {
+                    unsigned eb = 1u << size;
+                    unsigned lanes = reg_bytes / eb;
+                    IrType ety = eb == 1 ? IR_I8 : (eb == 2 ? IR_I16 : (eb == 4 ? IR_I32 : IR_I64));
+                    if (L) {
+                        IrValue vals[64];
+                        for (unsigned lane = 0; lane < lanes; ++lane) {
+                            for (unsigned r = 0; r < nregs; ++r) {
+                                uint64_t off = (uint64_t)(lane * nregs + r) * eb;
+                                IrValue addr = off ? ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, off)) : base;
+                                vals[lane * nregs + r] = ir_load(b, ety, addr, fl);
+                            }
+                        }
+                        if (post) put_reg(b, rn, 1, 1, wb_addr);
+                        for (unsigned r = 0; r < nregs; ++r) {
+                            unsigned vreg = (rd + r) & 31u;
+                            if (!q) ir_put(b, AARCH64_SLOT_VREG(vreg) + 8u, ir_const(b, IR_I64, 0));
+                            for (unsigned lane = 0; lane < lanes; ++lane)
+                                ir_put(b, AARCH64_SLOT_VREG(vreg) + lane * eb, vals[lane * nregs + r]);
+                        }
+                    } else {
+                        for (unsigned lane = 0; lane < lanes; ++lane) {
+                            for (unsigned r = 0; r < nregs; ++r) {
+                                unsigned vreg = (rd + r) & 31u;
+                                uint64_t off = (uint64_t)(lane * nregs + r) * eb;
+                                IrValue addr = off ? ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, off)) : base;
+                                IrValue v = ir_get(b, ety, AARCH64_SLOT_VREG(vreg) + lane * eb);
+                                ir_store(b, addr, v, fl);
+                            }
+                        }
+                        if (post) put_reg(b, rn, 1, 1, wb_addr);
+                    }
+                }
+                return 0;
             }
-            return 0;
         }
     }
 
