@@ -131,18 +131,6 @@ IrValue lift_read_reg(Lift *l, unsigned reg, unsigned size) {
 }
 
 void lift_write_reg(Lift *l, unsigned reg, unsigned size, IrValue v) {
-    if (l->compat) {
-        if (size == 4) {
-            lift_put(l, gpr(reg), lift_zext(l, v, IR_I32));
-            return;
-        }
-        unsigned r = reg >= 16 ? reg - 16 : reg, shift = reg >= 16 ? 8 : 0;
-        uint32_t mask = (size == 1 ? 0xffu : 0xffffu) << shift;
-        IrValue old = lift_get(l, IR_I32, gpr(r));
-        IrValue part = bin(l, IR_SHL, lift_zext(l, v, IR_I32), C32(l, shift));
-        lift_put(l, gpr(r), bin(l, IR_OR, bin(l, IR_AND, old, C32(l, ~mask)), part));
-        return;
-    }
     if (size == 8 || size == 4) {
         lift_put(l, gpr(reg), lift_zext(l, v, IR_I64));
         return;
