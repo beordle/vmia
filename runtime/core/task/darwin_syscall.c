@@ -5821,6 +5821,14 @@ static const uint64_t darwin_io_hid_vendor = 0x1234;
 static const uint64_t darwin_io_ptr_product_id = 1;
 static const uint64_t darwin_io_kbd_product_id = 2;
 static const uint64_t darwin_io_hid_builtin = 1;
+static const DarwinIOProperty darwin_io_hid_plugin_types[] = {
+    {"0B842ADD-C395-4352-95F6-6585EB515623", "IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin",
+     DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin") - 1},
+    {"7DDEECA8-A7B4-11DA-8A0E-0014519758EF", "IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin",
+     DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin") - 1},
+    {"FA12FA38-6F1A-11D4-BA0C-0005028F18D5", "IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin",
+     DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin") - 1},
+};
 static const DarwinIOProperty darwin_io_pointer_properties[] = {
     {"ReportDescriptor", darwin_io_pointer_descriptor, DARWIN_IO_PROPERTY_DATA, sizeof(darwin_io_pointer_descriptor)},
     {"PrimaryUsagePage", &darwin_io_hid_usage_page, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_usage_page)},
@@ -5830,8 +5838,11 @@ static const DarwinIOProperty darwin_io_pointer_properties[] = {
     {"Built-In", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_builtin)},
     {"Transport", "Virtual", DARWIN_IO_PROPERTY_STRING, sizeof("Virtual") - 1},
     {"Product", "VMIAAbsolutePointer", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAAbsolutePointer") - 1},
+    {"HIDServiceSupport", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_BOOL, 0},
     {"IOUserClientClass", "IOHIDEventServiceUserClient", DARWIN_IO_PROPERTY_STRING,
      sizeof("IOHIDEventServiceUserClient") - 1},
+    {"IOCFPlugInTypes", darwin_io_hid_plugin_types, DARWIN_IO_PROPERTY_DICT,
+     sizeof(darwin_io_hid_plugin_types) / sizeof(DarwinIOProperty)},
 };
 // Standard 8-byte USB HID Boot Keyboard report: 1 modifier byte, 1 reserved byte, 6 key usage bytes.
 static const uint8_t darwin_io_keyboard_descriptor[] = {
@@ -5852,8 +5863,11 @@ static const DarwinIOProperty darwin_io_keyboard_properties[] = {
     {"Built-In", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_builtin)},
     {"Transport", "Virtual", DARWIN_IO_PROPERTY_STRING, sizeof("Virtual") - 1},
     {"Product", "VMIAKeyboard", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAKeyboard") - 1},
+    {"HIDServiceSupport", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_BOOL, 0},
     {"IOUserClientClass", "IOHIDEventServiceUserClient", DARWIN_IO_PROPERTY_STRING,
      sizeof("IOHIDEventServiceUserClient") - 1},
+    {"IOCFPlugInTypes", darwin_io_hid_plugin_types, DARWIN_IO_PROPERTY_DICT,
+     sizeof(darwin_io_hid_plugin_types) / sizeof(DarwinIOProperty)},
 };
 
 // This describes the VMIA registry. Driver objects and per-host presentation are separate.
@@ -6124,7 +6138,8 @@ static int darwin_iokit_open(KernelTask *task, uint64_t address, uint32_t sent, 
         memcmp(request.property_ndr, darwin_iokit_ndr, sizeof(request.property_ndr))) {
         status = DARWIN_IO_RETURN_BAD_ARGUMENT;
     } else if ((object == IO_POINTER || object == IO_KEYBOARD) ?
-               (request.type != DARWIN_HID_CONNECT_MANAGER && request.type != 0) :
+               (request.type != DARWIN_HID_CONNECT_MANAGER &&
+                request.type != DARWIN_HID_CONNECT_EVENT_SERVICE && request.type != 0) :
                object == IO_HID_SYSTEM ? request.type > 1 :
                ((object != IO_SURFACE_ROOT && object != IO_FRAMEBUFFER && object != IO_PM_ROOT_DOMAIN) || request.type)) {
         status = DARWIN_IO_RETURN_UNSUPPORTED;
@@ -6636,22 +6651,46 @@ static int darwin_iokit_property_rpc(KernelTask *task, uint64_t address, uint32_
     return DARWIN_KERN_INVALID_ADDRESS;
 }
 
-static int darwin_iokit_matching_entries(const uint8_t *bytes, uint32_t length, uint16_t *matches) {
+static int darwin_iokit_matching_entries(const DarwinHost *darwin, const uint8_t *bytes, uint32_t length,
+                                         int flat_properties, uint16_t *matches) {
     DarwinIOMatch match;
-    if (!darwin_iokit_match(bytes, length, &match)) return 0;
+    if (!darwin_iokit_match(bytes, length, &match, flat_properties)) return 0;
     *matches = 0;
     if (match.unmatched) return 1;
     for (unsigned object = IO_PLATFORM; object < IO_REGISTRY_END; ++object) {
+        if (object == IO_ACCELERATOR &&
+            (!darwin || !darwin->iokit_accelerator_enabled || !darwin->iokit_accelerator_enabled()))
+            continue;
         const DarwinRegistryEntry *entry = &darwin_io_registry[object];
         if (*match.provider_class && !darwin_iokit_conforms(object, match.provider_class)) continue;
         if (*match.name && strcmp(match.name, entry->name)) continue;
         if (*match.resource && (object != IO_RESOURCES || !darwin_iokit_find_property(entry, match.resource))) continue;
+        int props_ok = 1;
+        for (uint32_t p = 0; p < match.prop_count; ++p) {
+            const DarwinIOProperty *prop = darwin_iokit_find_property(entry, match.props[p].key);
+            if (!prop) { props_ok = 0; break; }
+            if (match.props[p].type == DARWIN_IO_PROPERTY_BOOL) {
+                if ((prop->type != DARWIN_IO_PROPERTY_BOOL && prop->type != DARWIN_IO_PROPERTY_NUMBER) || !prop->value ||
+                    ((*(const uint64_t *)prop->value != 0) != (match.props[p].number != 0))) { props_ok = 0; break; }
+            } else if (match.props[p].type == DARWIN_IO_PROPERTY_NUMBER) {
+                if (prop->type != DARWIN_IO_PROPERTY_NUMBER || !prop->value ||
+                    *(const uint64_t *)prop->value != match.props[p].number) { props_ok = 0; break; }
+            } else if (match.props[p].type == DARWIN_IO_PROPERTY_STRING) {
+                size_t slen = strlen(match.props[p].string);
+                if (prop->type != DARWIN_IO_PROPERTY_STRING || !prop->value ||
+                    prop->size != slen || memcmp(prop->value, match.props[p].string, slen)) { props_ok = 0; break; }
+            } else {
+                props_ok = 0;
+                break;
+            }
+        }
+        if (!props_ok) continue;
         *matches |= (uint16_t)(1u << object);
     }
     return 1;
 }
 
-static int darwin_iokit_matching_notification(KernelTask *task, uint64_t address, uint32_t capacity,
+static int darwin_iokit_matching_notification(KernelTask *task, const DarwinHost *darwin, uint64_t address, uint32_t capacity,
                                             DarwinMachHeader header, const uint8_t *args, size_t size) {
     typedef struct {
         DarwinMachHeader header;
@@ -6684,7 +6723,7 @@ static int darwin_iokit_matching_notification(KernelTask *task, uint64_t address
     const int is_terminate = !strcmp(kind, "IOServiceTerminate") || !strcmp(kind, "IOServiceWillTerminate");
     if ((!is_terminate && strcmp(kind, "IOServiceFirstMatch") && strcmp(kind, "IOServiceMatched") &&
          strcmp(kind, "IOServicePublish") && strcmp(kind, "IOServiceFirstPublish")) ||
-        !darwin_iokit_matching_entries(args + 4, match_size, &matches))
+        !darwin_iokit_matching_entries(darwin, args + 4, match_size, 0, &matches))
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
     if (is_terminate) matches = 0;
     // A fixed registry has only the initially matched services to drain.
@@ -6919,7 +6958,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
     if (id == DARWIN_IO_SERVICE_OPEN_EXTENDED)
         return darwin_iokit_open(task, address, sent, capacity, header, object, request);
     if (id == DARWIN_IO_ADD_MATCH_NOTIFICATION_BIN && object == IO_MAIN)
-        return darwin_iokit_matching_notification(task, address, capacity, header, request, sent);
+        return darwin_iokit_matching_notification(task, darwin, address, capacity, header, request, sent);
     if (id == DARWIN_IO_ADD_INTEREST_NOTIFICATION_64 && object >= IO_REGISTRY_ROOT && object < IO_REGISTRY_END)
         return darwin_iokit_interest_notification(task, address, capacity, header, request, sent);
     if (id == DARWIN_IO_CONNECT_ASYNC_METHOD &&
@@ -7012,12 +7051,16 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
         if (id == DARWIN_IO_ENTRY_FROM_PATH) {
             const char *path = darwin_iokit_string(args, arg_size, DARWIN_IO_PATH_MAX);
             if (path) {
-                for (unsigned entry = IO_PLATFORM; entry < IO_REGISTRY_END; ++entry)
+                for (unsigned entry = IO_PLATFORM; entry < IO_REGISTRY_END; ++entry) {
+                    if (entry == IO_ACCELERATOR &&
+                        (!darwin || !darwin->iokit_accelerator_enabled || !darwin->iokit_accelerator_enabled()))
+                        continue;
                     for (unsigned plane = 0; plane < IO_PLANE_COUNT; ++plane) {
                         const char *entry_path = darwin_io_registry[entry].planes[plane].path;
                         if (entry_path && !strcmp(path, entry_path))
                             return darwin_iokit_port_reply(task, darwin, address, capacity, header, entry, 0);
                     }
+                }
                 status = DARWIN_IO_RETURN_NO_DEVICE;
             }
         }
@@ -7026,7 +7069,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             memcpy(&count, args, 4);
             if (count <= DARWIN_IO_INBAND_MAX && ((count + 3) & ~3u) == arg_size - 4) {
                 uint16_t matches;
-                if (!darwin_iokit_matching_entries(args + 4, count, &matches)) status = DARWIN_IO_RETURN_UNSUPPORTED;
+                if (!darwin_iokit_matching_entries(darwin, args + 4, count, 0, &matches)) status = DARWIN_IO_RETURN_UNSUPPORTED;
                 else {
                     if (id == DARWIN_IO_MATCH_SERVICE_BIN && matches)
                         return darwin_iokit_port_reply(task, darwin, address, capacity, header, (unsigned)__builtin_ctz(matches), 0);
@@ -7094,6 +7137,19 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             if (class) {
                 uint32_t matches = (uint32_t)darwin_iokit_conforms(object, class);
                 return darwin_iokit_reply(memory, address, capacity, header, 0, &matches, sizeof(matches));
+            }
+        }
+        if (id == DARWIN_IO_MATCH_PROPERTY_TABLE_BIN && arg_size >= 4) {
+            uint32_t count;
+            memcpy(&count, args, 4);
+            if (count <= DARWIN_IO_INBAND_MAX && ((count + 3) & ~3u) == arg_size - 4) {
+                uint16_t matches = 0;
+                if (!darwin_iokit_matching_entries(darwin, args + 4, count, 1, &matches))
+                    status = DARWIN_IO_RETURN_UNSUPPORTED;
+                else {
+                    uint32_t matched = (matches & (1u << object)) ? 1u : 0u;
+                    return darwin_iokit_reply(memory, address, capacity, header, 0, &matched, sizeof(matched));
+                }
             }
         }
         if (id == DARWIN_IO_ENTRY_GET_PROPERTIES_BIN_BUF || id == DARWIN_IO_ENTRY_GET_PROPERTY_BIN_BUF)

@@ -19,7 +19,8 @@ enum {
     DARWIN_IO_CONNECT_ASYNC_METHOD = 2866, DARWIN_IO_CONNECT_SET_NOTIFICATION_PORT = 2867,
     DARWIN_IO_ADD_INTEREST_NOTIFICATION_64 = 2869,
     DARWIN_IO_SERVER_VERSION = 2877, DARWIN_IO_MATCH_SERVICE_BIN = 2880,
-    DARWIN_IO_MATCH_SERVICES_BIN = 2881, DARWIN_IO_ADD_MATCH_NOTIFICATION_BIN = 2884,
+    DARWIN_IO_MATCH_SERVICES_BIN = 2881, DARWIN_IO_MATCH_PROPERTY_TABLE_BIN = 2882,
+    DARWIN_IO_ADD_MATCH_NOTIFICATION_BIN = 2884,
     DARWIN_IO_ENTRY_GET_PROPERTIES_BIN_BUF = 2888,
     DARWIN_IO_ENTRY_GET_PROPERTY_BIN_BUF = 2889,
     DARWIN_IO_RETURN_NO_MEMORY = 0xe00002bdu, DARWIN_IO_RETURN_NO_DEVICE = 0xe00002c0u,
@@ -31,10 +32,21 @@ enum {
     DARWIN_IO_NAME_MAX = 128, DARWIN_IO_PATH_MAX = 512, DARWIN_IO_INBAND_MAX = 4096,
 };
 
+enum { DARWIN_IO_PROP_MATCH_MAX = 8 };
+
+typedef struct {
+    char key[DARWIN_IO_NAME_MAX];
+    uint32_t type;
+    uint64_t number;
+    char string[DARWIN_IO_NAME_MAX];
+} DarwinIOPropMatch;
+
 typedef struct {
     char provider_class[DARWIN_IO_NAME_MAX];
     char resource[DARWIN_IO_NAME_MAX];
     char name[DARWIN_IO_NAME_MAX];
+    DarwinIOPropMatch props[DARWIN_IO_PROP_MATCH_MAX];
+    uint32_t prop_count;
     int unmatched;
 } DarwinIOMatch;
 
@@ -44,8 +56,9 @@ typedef struct {
     uint32_t type, size;
 } DarwinIOProperty;
 
-enum { DARWIN_IO_PROPERTY_NUMBER = 0x04000000u, DARWIN_IO_PROPERTY_STRING = 0x09000000u,
-       DARWIN_IO_PROPERTY_DATA = 0x0a000000u };
+enum { DARWIN_IO_PROPERTY_DICT = 0x01000000u, DARWIN_IO_PROPERTY_NUMBER = 0x04000000u,
+       DARWIN_IO_PROPERTY_STRING = 0x09000000u, DARWIN_IO_PROPERTY_DATA = 0x0a000000u,
+       DARWIN_IO_PROPERTY_BOOL = 0x0b000000u };
 enum {
     DARWIN_FRAMEBUFFER_SWAP_BEGIN = 4, DARWIN_FRAMEBUFFER_SWAP_END = 5,
     DARWIN_FRAMEBUFFER_SWAP_WAIT = 6, DARWIN_FRAMEBUFFER_GET_DISPLAY_SIZE = 8,
@@ -55,6 +68,7 @@ enum {
 
 enum {
     DARWIN_HID_CONNECT_MANAGER = 0x00484944,
+    DARWIN_HID_CONNECT_EVENT_SERVICE = 0x65737563, // 'esuc' (kIOHIDEventServiceUserClientType)
     DARWIN_HID_OPEN = 1, DARWIN_HID_CLOSE = 2, DARWIN_HID_GET_REPORT = 12,
     DARWIN_HID_POINTER_AXIS_MAX = 32767, DARWIN_HID_POINTER_BUTTONS = 7,
 };
@@ -109,7 +123,7 @@ typedef struct {
 _Static_assert(sizeof(DarwinSurfacePlaneInfo) == 152, "Darwin IOSurface plane info");
 _Static_assert(sizeof(DarwinSurfaceInfo) == DARWIN_SURFACE_INFO_SIZE, "Darwin IOSurface create reply");
 
-int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match);
+int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match, int flat_properties);
 int darwin_iokit_method(const uint8_t *bytes, size_t size, DarwinIOMethod *method);
 uint32_t darwin_iokit_framebuffer_swap(const uint8_t *bytes, size_t size, uint32_t swap, uint32_t *surface);
 uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t page, DarwinSurfaceLayout *out);

@@ -225,6 +225,18 @@ static const KernelBrokerHost broker_host = {
     .member = broker_member, .take = broker_take, .give = broker_give, .drop = broker_drop,
 };
 
+static void instance_jobs_wake_host_requests(InstanceJobs *jobs, KernelInstanceShared *shared) {
+    static const KernelWakeHost wake_host = {.wake = camera_wake};
+    static const KernelProcessTableHost process_host = {.yield = shared_table_yield, .alive = shared_table_alive};
+    KernelProcessTable table;
+    KernelWake wake;
+    kernel_ptable_attach(&table, &shared->processes, &process_host, jobs);
+    table.lock_host = getpid();
+    kernel_wake_init(&wake, &shared->wake, &table, &wake_host, NULL);
+    kernel_wake_notify(&wake, &shared->events.host_requests, GUEST_EVENT_IN);
+    kernel_wake_destroy(&wake);
+}
+
 void instance_jobs_pointer(InstanceJobs *jobs, uint32_t x, uint32_t y, uint32_t buttons) {
     if (x > DARWIN_HID_POINTER_AXIS_MAX || y > DARWIN_HID_POINTER_AXIS_MAX ||
         ((buttons & 0xffu) & ~DARWIN_HID_POINTER_BUTTONS)) return;
@@ -232,6 +244,7 @@ void instance_jobs_pointer(InstanceJobs *jobs, uint32_t x, uint32_t y, uint32_t 
     if (!shared) return;
     atomic_store(&shared->darwin_pointer, x | ((uint64_t)y << 16) | ((uint64_t)(buttons & 0xffffffu) << 32));
     atomic_fetch_add_explicit(&shared->channels.activity_seq, 1, memory_order_release);
+    instance_jobs_wake_host_requests(jobs, shared);
     host_memory_unmap(shared, sizeof(*shared));
 }
 
@@ -240,6 +253,7 @@ void instance_jobs_keyboard(InstanceJobs *jobs, uint64_t report) {
     if (!shared) return;
     atomic_store(&shared->darwin_keyboard, report);
     atomic_fetch_add_explicit(&shared->channels.activity_seq, 1, memory_order_release);
+    instance_jobs_wake_host_requests(jobs, shared);
     host_memory_unmap(shared, sizeof(*shared));
 }
 
