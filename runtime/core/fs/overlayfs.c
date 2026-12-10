@@ -1283,7 +1283,9 @@ static int overlay_statfs(void *instance, KernelFsNode node, const char *path, K
     int error = resolve_existing(fs, node, path, 0, &at, &found);
     if (error) return error;
     done(fs, &at, &found);
-    return statfs_upper(fs, out);
+    error = statfs_upper(fs, out);
+    if (!error) out->f_fsid[0] = (int32_t)fs->device;
+    return error;
 }
 
 static int64_t overlay_readlink(void *instance, KernelFsNode node, const char *path, char *out, size_t cap) {

@@ -350,11 +350,16 @@ static int darwin_fchflags(KernelTask *task, int fd, uint32_t flags) {
 
 static int darwin_put_statfs(const GuestMemory *memory, uint64_t output, const KernelMount *mount,
                              const char *mounted_on, const KernelStatfs *status) {
-    enum { MNT_RDONLY = 1, MNT_ROOTFS = 0x4000 };
+    enum { MNT_RDONLY = 1, MNT_LOCAL = 0x1000, MNT_ROOTFS = 0x4000 };
+    int32_t fsid0 = status->f_fsid[0];
+    if (mount && mount->ops == &kernel_overlayfs_ops)
+        fsid0 = (int32_t)((const KernelOverlayFs *)mount->fs)->device;
     DarwinStatfs64 result = {
-        .block_size = (uint32_t)status->f_bsize, .io_size = (int32_t)status->f_frsize,
+        .block_size = status->f_bsize ? (uint32_t)status->f_bsize : 4096u,
+        .io_size = status->f_frsize ? (int32_t)status->f_frsize : 4096,
         .blocks = status->f_blocks, .blocks_free = status->f_bfree, .blocks_available = status->f_bavail,
-        .files = status->f_files, .files_free = status->f_ffree, .fsid = {status->f_fsid[0], status->f_fsid[1]},
+        .files = status->f_files, .files_free = status->f_ffree, .fsid = {fsid0, status->f_fsid[1]},
+        .flags = MNT_LOCAL,
     };
     if (mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) result.flags |= MNT_RDONLY;
     if (mounted_on && !strcmp(mounted_on, "/")) result.flags |= MNT_ROOTFS;
@@ -9751,7 +9756,8 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             call.number = 25;
         }
         break;
-    case 116: { // gettimeofday
+    case 116: { // gettimeofday(tp, tzp, mach_absolute_time)
+        uint64_t ticks = darwin && darwin->absolute_ticks ? darwin->absolute_ticks() : (uint64_t)kernel_clock_monotonic_ns();
         int64_t ns = kernel_clock_realtime_ns();
         struct { int64_t sec; int32_t usec; int32_t pad; } tv = {ns / 1000000000LL, (int32_t)((ns % 1000000000LL) / 1000LL), 0};
         if (args[0] && guest_copy_out(memory, args[0], &tv, sizeof(tv))) { result.value = -LINUX_EFAULT; break; }
@@ -9759,6 +9765,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             int32_t tz[2] = {0, 0};
             if (guest_copy_out(memory, args[1], tz, sizeof(tz))) { result.value = -LINUX_EFAULT; break; }
         }
+        if (args[2] && guest_copy_out(memory, args[2], &ticks, sizeof(ticks))) { result.value = -LINUX_EFAULT; break; }
         result.value = 0;
         break;
     }
