@@ -1959,6 +1959,8 @@ static int operation(Fn *f, uint32_t i) {
     return 0;
 }
 
+static void emit_fast_syscall(Fn *f, const IrTerm *t, int in_cfg);
+
 static void terminator(Fn *f) {
     const IrTerm *t = &f->block->term;
     switch ((IrTermKind)t->kind) {
@@ -1986,9 +1988,7 @@ static void terminator(Fn *f) {
         break;
     }
     case IR_TERM_SYSCALL:
-        exit_begin(f, t->pc, 0, 0);
-        i64c(f, 0);
-        exit_end(f, IR_EXIT_SYSCALL, 0, 0, 0, t->insn);
+        emit_fast_syscall(f, t, 0);
         break;
     case IR_TERM_TRAP:
         exit_begin(f, t->pc, 0, 0);
@@ -2021,6 +2021,40 @@ static void cfg_jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn, uint32
     jump_to(f, pc, hint, insn);
 }
 
+static void emit_fast_syscall(Fn *f, const IrTerm *t, int in_cfg) {
+    if (f->nhot && !f->block->compat) {
+        def_flush(f, 0);
+        hot_flush(f, f->hot_dirty);
+        f->hot_dirty = 0;
+        i32c(f, 0x2000);
+        get(f, f->state);
+        i64c(f, t->pc);
+        i64c(f, 0);
+        i64c(f, 0);
+        op(f, OP_CALL);
+        uleb(f->b, FN_HELPER);
+        op(f, OP_I64_EQZ);
+        op(f, OP_I32_EQZ);
+        if_(f, T_EMPTY);
+        // Syscall completed in-place: only reload rax (offset 0) if hot; all other hot regs,
+        // G_STK, G_TLS, and G_RAS stay live without exiting the Wasm module.
+        for (uint32_t k = 0; k < f->nhot; ++k) {
+            if (f->hot[k] == 0) {
+                get(f, f->state);
+                mem(f, OP_I64_LOAD, 0);
+                set(f, 2u + k);
+                break;
+            }
+        }
+        if (in_cfg) cfg_jump_to(f, t->pc, IR_HINT_NONE, t->insn, 1);
+        else jump_to(f, t->pc, IR_HINT_NONE, t->insn);
+        op(f, OP_END);
+    }
+    exit_begin(f, t->pc, 0, 0);
+    i64c(f, 0);
+    exit_end(f, IR_EXIT_SYSCALL, 0, 0, 0, t->insn);
+}
+
 static void cfg_terminator(Fn *f) {
     const IrTerm *t = &f->block->term;
     switch ((IrTermKind)t->kind) {
@@ -2039,9 +2073,7 @@ static void cfg_terminator(Fn *f) {
         break;
     }
     case IR_TERM_SYSCALL:
-        exit_begin(f, t->pc, 0, 0);
-        i64c(f, 0);
-        exit_end(f, IR_EXIT_SYSCALL, 0, 0, 0, t->insn);
+        emit_fast_syscall(f, t, 1);
         break;
     case IR_TERM_TRAP:
         exit_begin(f, t->pc, 0, 0);
