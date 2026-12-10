@@ -88,6 +88,8 @@ struct Instance {
     struct KernelGpu *gpu;
     // Audio playback device (/dev/dsp, core/audio/dsp.h): NULL where the instance has none.
     struct KernelAudio *audio;
+    // Transactional cloud workspace (core/fs/cloudfs.h): NULL where none is attached.
+    struct KernelCloudFs *workspace;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
     // One operation on the instance's loopback network (core/net/loopback.h), which the

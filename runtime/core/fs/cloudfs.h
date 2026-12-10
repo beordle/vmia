@@ -74,7 +74,7 @@ typedef struct {
     CloudChunk **chunks;
 } CloudFile;
 
-typedef struct {
+typedef struct KernelCloudFs {
     KernelMutex lock;
     char ws_id[CLOUDFS_ID_MAX];
     char lease[CLOUDFS_ID_MAX];
