@@ -622,67 +622,8 @@ body.dragover #terminal::after{{content:'Drop ELF / EXE to execute, or .snap to 
   window.__vmiaTakeSnapshot = () => activeWorker?.postMessage({{ type: 'snapshot' }});
 
   let mainThreadVmia = null;
-  let arm64Worker = null;
-  let arm64Ready = null;
-  let cachedWasmArm64 = null;
-  let cachedRootfsArm64 = null;
-
-  async function ensureArm64Worker() {{
-    if (arm64Ready) return arm64Ready;
-    arm64Ready = (async () => {{
-      if (!cachedWasmArm64) {{
-        const [w, r] = await Promise.all([
-          decodeSlot('vmia-wasm-aarch64'),
-          decodeSlot('vmia-rootfs-aarch64'),
-        ]);
-        cachedWasmArm64 = w;
-        cachedRootfsArm64 = r;
-      }}
-      if (!cachedWasmArm64 || !cachedRootfsArm64) return null;
-      say('Starting embedded AArch64 engine...');
-      const blob = new Blob([WORKER_SRC], {{ type: 'text/javascript' }});
-      const w = new Worker(URL.createObjectURL(blob));
-      arm64Worker = w;
-      return new Promise((resolve, reject) => {{
-        w.onmessage = ({{ data }}) => {{
-          if (data.type === 'output') term.write(data.bytes);
-          else if (data.type === 'ready') {{ say(data.text.replace('Ready', 'AArch64 Ready')); resolve(w); }}
-          else if (data.type === 'status') say(data.text, !!data.failed);
-        }};
-        w.onerror = e => reject(new Error(e.message || 'arm64 worker error'));
-        const wCopy = cachedWasmArm64.slice();
-        const rCopy = cachedRootfsArm64.slice();
-        w.postMessage({{
-          type: 'start',
-          wasmBytes: wCopy.buffer,
-          rootfsBytes: rCopy.buffer,
-          cmd: ['/bin/sh', '-l'],
-          cols: term.cols,
-          rows: term.rows,
-          wisp: wispUrl,
-        }}, [wCopy.buffer, rCopy.buffer]);
-      }});
-    }})();
-    return arm64Ready;
-  }}
-
-  async function dropHostFile(name, bytes) {{
+  function dropHostFile(name, bytes) {{
     const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    const isElf = raw.length >= 20 && raw[0] === 0x7f && raw[1] === 0x45 && raw[2] === 0x4c && raw[3] === 0x46;
-    const eMachine = isElf ? (raw[18] | (raw[19] << 8)) : 0;
-    if (isElf && eMachine === 183) {{
-      const w = await ensureArm64Worker();
-      if (!w) {{
-        term.write(`\\r\\n[arm64 ELF detected: ${{name}}, but this bundle was built without --wasm-aarch64]\\r\\n`);
-        say(`arm64 ELF ${{name}} requires --wasm-aarch64 bundle`, true);
-        return;
-      }}
-      term.write(`\\r\\n\\x1b[36m[arm64 engine] executing /tmp/${{name}} (${{raw.length}} B)\\x1b[0m\\r\\n`);
-      const copy = raw.slice();
-      w.postMessage({{ type: 'drop_file', name, bytes: copy, run: true }}, [copy.buffer]);
-      say(`Dropped arm64 ELF ${{name}} (${{raw.length}} B) -> AArch64 /tmp/${{name}}`);
-      return;
-    }}
     if (activeWorker) {{
       const copy = raw.slice();
       activeWorker.postMessage({{ type: 'drop_file', name, bytes: copy, run: true }}, [copy.buffer]);
@@ -691,6 +632,7 @@ body.dragover #terminal::after{{content:'Drop ELF / EXE to execute, or .snap to 
       const safeName = String(name || 'dropped.bin').replace(/[^A-Za-z0-9._-]/g, '_');
       const rc = mainThreadVmia.writeTmpFile(safeName, raw, 0o755);
       if (rc !== 0) {{ say(`Drop failed (${{rc}})`, true); return; }}
+      const isElf = raw.length >= 4 && raw[0] === 0x7f && raw[1] === 0x45 && raw[2] === 0x4c && raw[3] === 0x46;
       const isExe = raw.length >= 2 && raw[0] === 0x4d && raw[1] === 0x5a;
       const cmd = isElf ? `/tmp/${{safeName}}\\n` : isExe
         ? `[ -e /proc/sys/fs/binfmt_misc/DOSWin ] || echo ':DOSWin:M::MZ::/usr/bin/wine:' > /proc/sys/fs/binfmt_misc/register 2>/dev/null; if [ -x /usr/bin/wine ]; then /tmp/${{safeName}}; else echo "[EXE detected: /tmp/${{safeName}} (${{raw.length}} bytes)] binfmt_misc -> /usr/bin/wine (Wine not installed in this image)"; fi\\n`
@@ -818,7 +760,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         rootfs_meta = [rootfs_off, rootfs_slot_len, len(rootfs_raw), rootfs_sha]
         cursor = rootfs_off + rootfs_slot_len
 
-    # Optional slot 3: snapshot.snap [cursor, ...] (4 KiB aligned)
+    # Optional slot 3: snapshot.snap [cursor, footer_off) (4 KiB aligned)
     snap_slot = b""
     snap_meta = None
     if snap_raw is not None:
@@ -826,23 +768,6 @@ def cmd_build(args: argparse.Namespace) -> None:
         snap_slot_len = align_up(len(snap_block), PAGE)
         snap_slot = pad_html_comment(snap_block, snap_slot_len)
         snap_meta = [cursor, snap_slot_len, len(snap_raw), snap_sha]
-        cursor += snap_slot_len
-
-    # Optional slots 4 & 5: dual-arch AArch64 wasm + rootfs (4 KiB aligned)
-    arm64_wasm_slot = b""
-    arm64_rootfs_slot = b""
-    if args.wasm_aarch64:
-        a_wasm_raw = Path(args.wasm_aarch64).read_bytes()
-        a_wasm_blk, a_wasm_gz, _ = encode_slot("vmia-wasm-aarch64", a_wasm_raw)
-        a_wasm_len = align_up(len(a_wasm_blk), PAGE)
-        arm64_wasm_slot = pad_html_comment(a_wasm_blk, a_wasm_len)
-        cursor += a_wasm_len
-    if args.rootfs_aarch64:
-        a_root_raw = Path(args.rootfs_aarch64).read_bytes()
-        a_root_blk, a_root_gz, _ = encode_slot("vmia-rootfs-aarch64", a_root_raw)
-        a_root_len = align_up(len(a_root_blk), PAGE)
-        arm64_rootfs_slot = pad_html_comment(a_root_blk, a_root_len)
-        cursor += a_root_len
 
     meta = {
         "v": 1,
@@ -862,8 +787,6 @@ def cmd_build(args: argparse.Namespace) -> None:
         f.write(wasm_slot)
         f.write(rootfs_slot)
         f.write(snap_slot)
-        f.write(arm64_wasm_slot)
-        f.write(arm64_rootfs_slot)
         f.write(footer)
 
     total = out_path.stat().st_size
@@ -911,8 +834,6 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Build fixed-offset single-file VMIA HTML5 bundle (VMIAHTML1)")
     ap.add_argument("--wasm", help="path to stripped vmia.wasm")
     ap.add_argument("--rootfs", help="path to ELFROOT3 rootfs.pack (embedded offline mode)")
-    ap.add_argument("--wasm-aarch64", default="", help="optional stripped vmia-aarch64.wasm for dual-arch ELF drag-and-drop")
-    ap.add_argument("--rootfs-aarch64", default="", help="optional ELFROOT3 alpine-aarch64.pack for dual-arch ELF drag-and-drop")
     ap.add_argument("--rootfs-url", default="", help="remote CORS URL for rootfs.pack (thin ~2 MiB mode)")
     ap.add_argument("--aot-url", default="", help="optional remote CORS URL for rootfs.aot (expects .d/<hash>.wasm beside it)")
     ap.add_argument("--snapshot", help="optional embedded VMIASNAP snapshot")
