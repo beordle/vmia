@@ -474,9 +474,10 @@ const query = new URLSearchParams(location.search);
 let rootfsUrl = query.get('rootfs') || '';
 let lazyRoot = query.get('lazy') || '';
 if (!rootfsUrl) {
-  const probe = await fetch('./rootfs-wine11.pack', {method: 'HEAD'}).catch(() => null);
+  const probe = await fetch('./rootfs-wine11.pack', {method: 'HEAD', cache: 'no-store'}).catch(() => null);
   if (probe && probe.ok) {
-    rootfsUrl = 'rootfs-wine11.pack';
+    const ver = encodeURIComponent(probe.headers.get('etag') || probe.headers.get('last-modified') || Date.now());
+    rootfsUrl = `rootfs-wine11.pack?v=${ver}`;
     lazyRoot = '1';
   } else {
     rootfsUrl = 'rootfs.pack';
