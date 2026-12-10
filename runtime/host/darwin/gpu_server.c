@@ -171,6 +171,9 @@ static void *gpu_server_thread(void *arg) {
             memset(&caps, 0, sizeof(caps));
             caps.protocol_version = VMIA_GPU_PROTOCOL_VERSION;
             caps.flags = 3u;
+            caps.registry_id = UINT64_C(0x100000100);
+            caps.max_buffer_length = UINT64_C(256) * 1024 * 1024;
+            caps.recommended_max_working_set_size = UINT64_C(2) * 1024 * 1024 * 1024;
             strlcpy(caps.name, "VMIA Virtual GPU", sizeof(caps.name));
             if (be && be->get_caps && bctx) be->get_caps(bctx, &caps);
             memcpy(out_buf, &caps, sizeof(caps));
