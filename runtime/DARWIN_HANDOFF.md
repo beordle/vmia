@@ -1,6 +1,6 @@
 # VMIA Darwin 实验交接与沉淀
 
-实验分支是 `codex/darwin-abi-experiment`，当前基线已推进至 `c1ca8823`。验证环境是 Apple Silicon，使用 macOS 26.0.1（`25A362`）原版系统卷，以全新空 upper 目录冷启动原版 Apple 用户态。
+实验分支是 `codex/darwin-abi-experiment`，当前基线已推进至 `e347ec26`。验证环境是 Apple Silicon，使用 macOS 26.0.1（`25A362`）原版系统卷，以全新空 upper 目录冷启动原版 Apple 用户态。
 
 目标是给 VMIA 一个 macOS rootfs 路径，由现有 ARM64 引擎和用户态内核启动原版 Apple 用户态。最终验收是在同一实例中由原版 WindowServer 驱动显示和输入，完整渲染登录界面 / 桌面，并支持 Linux 父进程 `fork` 后 `exec` 原版 AppKit Mach-O、真实鼠标键盘交互与 `wait` 退出状态回收。
 
@@ -40,6 +40,9 @@
 | `26e27a31` | 实例通道性能 | `KernelChannel` 增加 `_Atomic uint32_t queued_count`、`KernelChannelArea` 增加 `_Atomic uint32_t used_slots`，统一经 `set_slot_state()` 维护；`kernel_channel_ready()` 与 `send_without_waiting()` 改为 O(1) 无锁 | 彻底消除 `logd` `kernel_darwin_poll_mach` 的 `1800 ports × 2048 slots` 全局锁扫描（`os_log` 从 5.3s 降至微秒级，`runningboardd` 180s→15s） |
 | `f149f856` | Darwin Socket / Mach MIG / Kqueue | 1) `darwin_socket_call` 支持 `PF_SYSTEM`（`SYSPROTO_EVENT` → `NETLINK_KOBJECT_UEVENT`）与 `PF_ROUTE`（→ `NETLINK_ROUTE`），`darwin_ioctl` 支持 `SIOCSKEVFILT` / `SIOCGKEVID` / `SIOCGKEVFILT`；2) 实现 `mach_port_extract_right`（MIG `3215` → `3315`）；3) `DarwinAbiState.kevents` 扩至 `1024` | 根治 `configd` `KernelEventMonitor` `SIGSEGV (fault_addr=0x54)`；根治 `launchd` `Failed to create a job monitor (ENOMEM)` |
 | `c1ca8823` | Open File Description / Signal | 在 `GuestFileDescription` 上建模原子 `nosigpipe` 标志（跨 `dup`/`dup2` 共享），打通 `SO_NOSIGPIPE`（`setsockopt`/`getsockopt`）、`F_SETNOSIGPIPE`/`F_GETNOSIGPIPE`（`fcntl`），并在 `write`/`writev`/`pwrite`/`sendto`/`sendmsg` 抑制 `kernel_signal_broken_pipe` | 根治 `WindowServer` 写已关闭连接被 `SIGPIPE` 误杀 |
+| `9a8c9c63` | Mach 端口死亡通知 | 在 `KernelChannels` 增加 O(1) 无锁 `kernel_channel_is_dead()`，在 `DarwinPort` 记录 `dead_name_notify`，在注册、轮询及发送失败路径投递 `MACH_NOTIFY_DEAD_NAME`（ID `72`） | 对端服务死亡后客户端可即时感知并重连 |
+| `93e0e2ea` | 致命信号进程清理 | `darwin_guest.c` 的 `default_action` 在 `raise(host)` 终止前执行 `darwin_guest_on_exit()` / `kernel_darwin_reset()` | 崩溃服务端在退场前发完 `MACH_NOTIFY_SEND_ONCE`（`71`）并排空在途 channel，根治客户端（`tccd` / `loginwindow`）同步 `mach_msg` 永久挂死 |
+| `e347ec26` | Workloop / Syscall 530 | 在 `darwin_workqueue.c` / `darwin_syscall.c` 实现 `kqueue_workloop_ctl`（syscall `530`，`KQWL_CTL_ALLOC` / `KQWL_CTL_DESTROY`） | 根治 `WindowServer` 因 `-ENOSYS` 回退到 `_dispatch_workloop_activate_simulator_fallback` 而在第 5 分钟必现的 `_dispatch_source_invoke + 1980` `SIGSEGV (fault_addr=0x2c)`（已验证持续运行 7+ 分钟零崩溃） |
 
 ## 诊断与排查规范（沉淀工具链）
 
@@ -58,16 +61,14 @@
 4. **帧缓冲全像素验证**：
    用控制 socket 拉取 `darwin_instance_display_frame`，检查 `serial`、`width×height` 与全像素非黑计数，区分"未出帧 (`err=35`)"、"纯黑帧 (`alpha=255, RGB=0`)"与"已渲染 UI"。
 
-## 当前剩余的最后两处收尾项
+## 当前剩余收尾项
 
-`WindowServer`、`loginwindow`、`SecurityAgent`（含 `LUI2PasswordViewController` 和 `AGXMetal`）都已跑到主循环，距离完整可见登录界面只剩两处待定位：
+`WindowServer` 5 分钟必现 `SIGSEGV` 与致命信号漏发 `MACH_NOTIFY_SEND_ONCE` 已全部根治。当前仅剩最后两处待推进：
 
-1. **`WindowServer` 偶发 `libdispatch` `_dispatch_source_invoke + 1980` 段错误（`fault_addr=0x2c`）**：
-   - 现场：`pc_off=0x327944`（`_dispatch_source_invoke + 1980`），指令序列为 `mrs x8, TPIDRRO_EL0; ldr x8, [x8, #0xd8]; ldr x0, [x8, #0x30]`，因 `x8 == (void*)-4`（`DISPATCH_WLH_ANON`）而访问 `-4 + 0x30 = 0x2c` 触发 `SIGSEGV`。
-   - 线索：崩溃线程是普通 pthread workqueue 线程（`_pthread_start` → `_dispatch_worker_thread` → `_dispatch_root_queue_drain` → `_dispatch_lane_serial_drain` → `_dispatch_source_invoke`），需排查为何带有 `0x100000`（timer/workloop drain）标志的 `dispatch_source` 在 `DISPATCH_WLH_ANON` 线程上执行。
-2. **首次 `WindowServer` `exit(0)` 与重启后黑屏（`nonblack=0/921600, alpha=255`）**：
-   - `WindowServer` 重启后，原 `loginwindow` 未因旧 `WindowServer` 退出而重建会话，导致新 `WindowServer` 虽在 60Hz 合成（`serial` 持续递增）但画面保持纯黑（疑似 display fade / brightness 未解除，或 `SecurityAgent` 的 `IOSurface` 尚未被新 `WindowServer` 合成）。
-   - 下一步：先定位首次 `WindowServer` 为何主动 `exit(0)`（查其退出前最后 32 条 syscall 或 `os_log`），确保首个 `WindowServer` 不断连，即可让 `loginwindow` 与 `SecurityAgent` 直接渲染到已激活的会话上。
+1. **冷启动链路提速与 `trustd` / `MobileInstallationHelperService` 权限**：
+   - 本次冷启动中 `trustd`（UID 282）对 `/private/var/protected/trustd/private/FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000` 反复 `mkdir = -EACCES` 拖慢 `MobileInstallationHelperService` → `appinstalld` → `lsd` → `loginwindow`；需核查该目录在 `trustd` 多用户路径下的属主建模。
+2. **登录界面像素呈现**：
+   - 在 `WindowServer` 零崩溃不重启的前提下，待 `loginwindow` 跑完 `lsd` → `ViewBridgeAuxiliary` → `authd` → `SecurityAgent`（`LUI2PasswordViewController` + `RenderBox` + `AGXMetal`），用全像素扫描验证登录界面完整像素输出。
 
 ## 本机复现
 
