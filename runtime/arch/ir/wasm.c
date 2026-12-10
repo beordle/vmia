@@ -108,6 +108,9 @@ enum {
 // The lane operations by lane size (bytes 1, 2, 4, 8): 0 where WebAssembly has none.
 static const unsigned lane_add[4] = {0x6e, 0x8e, 0xae, 0xce};
 static const unsigned lane_sub[4] = {0x71, 0x91, 0xb1, 0xd1};
+static const unsigned lane_mul[4] = {0, 0x95, 0xb5, 0xd5};
+static const unsigned lane_splat[4] = {0x0f, 0x10, 0x11, 0x12};
+static const unsigned lane_extmul_base[3] = {0x9c, 0xbc, 0xdc};
 static const unsigned lane_eq[4] = {0x23, 0x2d, 0x37, 0xd6};
 static const unsigned lane_min_u[4] = {0x77, 0x97, 0xb7, 0};
 static const unsigned lane_max_u[4] = {0x79, 0x99, 0xb9, 0};
@@ -126,7 +129,8 @@ enum {
 // ---- A block's function --------------------------------------------------------------------------------
 
 enum { L_CONTEXT = 0, L_FUEL = 1 };
-enum { TEMP32 = 4, TEMP64 = 8, TEMP128 = 2, STATE_CACHE = 32, HOT_REGS = 12, DEF_SLOTS = 16, TRACE_MAX = 8,
+enum { TEMP32 = 4, TEMP64 = 8, TEMP128 = 2, STATE_CACHE = 32, HOT_REGS = 12, LOOP_HOT_REGS = 16,
+       HOT_TOTAL = HOT_REGS + LOOP_HOT_REGS, DEF_SLOTS = 16, TRACE_MAX = 8,
        CFG_MAX = 8, CFG_MAX_OPS = 256, ADDR_CACHE = 4 };
 
 typedef struct {
@@ -168,9 +172,10 @@ typedef struct {
     uint32_t *local; // each operation's value's local
     uint32_t state, load, store, slot, off; // locals: the state, the window's tables, host_address's
     uint32_t t32[TEMP32], t64[TEMP64], t128[TEMP128];
-    const uint32_t *hot;
-    const uint8_t *hot_is32;
-    uint32_t nhot, hot_dirty;
+    uint32_t hot[HOT_TOTAL];
+    uint8_t hot_is32[HOT_TOTAL];
+    uint32_t hot_loc[HOT_TOTAL];
+    uint32_t nhot, mod_nhot, hot_dirty, loop_hot_mask;
     int self_loop;
     // Multi-block CFG loop state (when cfg_count > 1):
     const IrBlock *cfg[CFG_MAX];
@@ -282,7 +287,7 @@ static void load_state_i64(Fn *f, uint32_t off) {
     uint32_t k = 0;
     int hm = hot_match(f, off, 8, &k);
     if (hm > 0) {
-        get(f, 2u + k);
+        get(f, f->hot_loc[k]);
         return;
     }
     if (hm < 0) {
@@ -298,7 +303,7 @@ static void store_state_i64(Fn *f, uint32_t off, uint32_t val_local) {
     int hm = hot_match(f, off, 8, &k);
     if (hm > 0) {
         get(f, val_local);
-        set(f, 2u + k);
+        set(f, f->hot_loc[k]);
         f->hot_dirty |= 1u << k;
         return;
     }
@@ -471,9 +476,14 @@ static void hot_flush(Fn *f, uint32_t mask) {
     for (uint32_t k = 0; k < f->nhot; ++k) {
         if (!(mask & (1u << k))) continue;
         get(f, f->state);
-        get(f, 2u + k);
+        get(f, f->hot_loc[k]);
         mem(f, f->hot_is32[k] ? OP_I32_STORE : OP_I64_STORE, f->hot[k]);
     }
+}
+
+static void hot_flush_loop(Fn *f) {
+    uint32_t m = f->hot_dirty & f->loop_hot_mask;
+    if (m) hot_flush(f, m);
 }
 
 static void hot_reload(Fn *f, uint32_t mask) {
@@ -481,7 +491,7 @@ static void hot_reload(Fn *f, uint32_t mask) {
         if (!(mask & (1u << k))) continue;
         get(f, f->state);
         mem(f, f->hot_is32[k] ? OP_I32_LOAD : OP_I64_LOAD, f->hot[k]);
-        set(f, 2u + k);
+        set(f, f->hot_loc[k]);
     }
 }
 
@@ -675,8 +685,8 @@ static void lookup(Fn *f, uint32_t pc) {
     if_(f, T_EMPTY);
     get(f, L_CONTEXT);
     get(f, L_FUEL);
-    if (f->nhot) {
-        for (uint32_t k = 0; k < f->nhot; ++k) get(f, 2u + k);
+    if (f->mod_nhot) {
+        for (uint32_t k = 0; k < f->mod_nhot; ++k) get(f, 2u + k);
         get(f, slot);
         op(f, OP_RETURN_CALL_INDIRECT);
         uleb(f->b, TYPE_INTERNAL);
@@ -710,10 +720,11 @@ static void jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn) {
     int64_t to = block_at(f, pc);
     if (to >= 0) {
         def_flush(f, 0);
+        hot_flush_loop(f);
         get(f, L_CONTEXT);
         get(f, L_FUEL);
-        if (f->nhot) {
-            for (uint32_t k = 0; k < f->nhot; ++k) get(f, 2u + k);
+        if (f->mod_nhot) {
+            for (uint32_t k = 0; k < f->mod_nhot; ++k) get(f, 2u + k);
             op(f, OP_RETURN_CALL);
             uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)f->count + 3 + (uint64_t)to);
         } else {
@@ -726,8 +737,9 @@ static void jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn) {
     i64c(f, pc);
     set(f, target);
     def_flush(f, 0);
+    hot_flush_loop(f);
     lookup(f, target);
-    hot_flush(f, f->hot_dirty);
+    hot_flush(f, f->hot_dirty & ~f->loop_hot_mask);
     exit_jump(f, target, hint, insn);
 }
 
@@ -754,7 +766,7 @@ static uint64_t fn_pc_lookup(const Fn *f) { return IMPORTED_FUNCTIONS + 2 * (uin
 
 // Pushes an intra-module return address onto the 4-deep module-private Wasm Global RAS.
 static void ras_push(Fn *f, uint64_t ret_pc) {
-    if (!f->nhot || !ret_pc) return;
+    if (!f->mod_nhot || !ret_pc) return;
     int64_t ret_idx = block_at(f, ret_pc);
     if (ret_idx < 0) return;
     op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_PC2);
@@ -777,7 +789,7 @@ static void ras_push(Fn *f, uint64_t ret_pc) {
 
 // Fast-path RET via the 4-deep module-private Global RAS (zero linear-memory loads on hit).
 static void ras_return(Fn *f, uint32_t pc) {
-    if (!f->nhot) return;
+    if (!f->mod_nhot) return;
     uint32_t slot = f->t32[0];
     get(f, pc);
     op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_PC0);
@@ -805,7 +817,7 @@ static void ras_return(Fn *f, uint32_t pc) {
     op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN3);
     get(f, L_CONTEXT);
     get(f, L_FUEL);
-    for (uint32_t k = 0; k < f->nhot; ++k) get(f, 2u + k);
+    for (uint32_t k = 0; k < f->mod_nhot; ++k) get(f, 2u + k);
     get(f, slot);
     op(f, OP_RETURN_CALL_INDIRECT);
     uleb(f->b, TYPE_INTERNAL);
@@ -816,6 +828,7 @@ static void ras_return(Fn *f, uint32_t pc) {
 // Goes on at the guest address in i64 local `target`.
 static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) {
     def_flush(f, 0);
+    hot_flush_loop(f);
     if (hint == IR_HINT_RETURN) {
         ras_return(f, target);
     } else if (f->block->term.ic_target) {
@@ -827,8 +840,8 @@ static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) 
             if_(f, T_EMPTY);
             get(f, L_CONTEXT);
             get(f, L_FUEL);
-            if (f->nhot) {
-                for (uint32_t k = 0; k < f->nhot; ++k) get(f, 2u + k);
+            if (f->mod_nhot) {
+                for (uint32_t k = 0; k < f->mod_nhot; ++k) get(f, 2u + k);
                 op(f, OP_RETURN_CALL);
                 uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)f->count + 3 + (uint64_t)pred);
             } else {
@@ -839,7 +852,7 @@ static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) 
         }
     }
     lookup(f, target);
-    if (f->nhot) {
+    if (f->mod_nhot) {
         // Collision-free intra-module fallback: even when jumps[] collides or misses, resolve any
         // target block in this module via pc_lookup(target) -> private table 1, keeping hot regs
         // and stack/TLS caches live with zero module exit.
@@ -853,14 +866,14 @@ static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) 
         if_(f, T_EMPTY);
         get(f, L_CONTEXT);
         get(f, L_FUEL);
-        for (uint32_t k = 0; k < f->nhot; ++k) get(f, 2u + k);
+        for (uint32_t k = 0; k < f->mod_nhot; ++k) get(f, 2u + k);
         get(f, slot);
         op(f, OP_RETURN_CALL_INDIRECT);
         uleb(f->b, TYPE_INTERNAL);
         uleb(f->b, 1); // private table 1: same module only (Safari/JSC safe)
         op(f, OP_END);
     }
-    hot_flush(f, f->hot_dirty);
+    hot_flush(f, f->hot_dirty & ~f->loop_hot_mask);
     exit_jump(f, target, hint, insn);
 }
 
@@ -1078,7 +1091,7 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
     // Cross-function stack/TLS page Global cache (G_STK_* / G_TLS_*): eliminates 3 memory loads
     // + 4 branches on 64-bit (>= 4 GiB) stack and FS/GS TEB/TLS accesses.
     // Both chunk globals are reset to -1 on every stub_function() entry (safe across COW/mprotect/threads).
-    if (f->nhot && (o->aux & (IR_MEM_STACK | IR_MEM_TLS))) {
+    if (f->mod_nhot && (o->aux & (IR_MEM_STACK | IR_MEM_TLS))) {
         int is_tls = (o->aux & IR_MEM_STACK) == 0;
         uint32_t g_chunk = is_tls ? G_TLS_CHUNK : G_STK_CHUNK;
         uint32_t g_base = is_tls ? G_TLS_BASE : G_STK_BASE;
@@ -1455,9 +1468,19 @@ static void shuffle(Fn *f, const unsigned char lanes[16]) {
 static int vector(Fn *f, const IrOp *o) {
     unsigned log2 = o->aux & 3, size = 1u << log2;
     switch (o->op) {
-    case IR_VADD: case IR_VSUB: case IR_VCMPEQ:
+    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ:
         value(f, o->a), value(f, o->b);
-        op_simd(f, (o->op == IR_VADD ? lane_add : o->op == IR_VSUB ? lane_sub : lane_eq)[log2]);
+        op_simd(f, (o->op == IR_VADD ? lane_add : o->op == IR_VSUB ? lane_sub : o->op == IR_VMUL ? lane_mul : lane_eq)[log2]);
+        return 0;
+    case IR_VEXTMUL: {
+        unsigned is_u = (o->aux >> 2) & 1u, is_hi = (o->aux >> 3) & 1u;
+        value(f, o->a), value(f, o->b);
+        op_simd(f, lane_extmul_base[log2] + (is_u ? 2u : 0u) + (is_hi ? 1u : 0u));
+        return 0;
+    }
+    case IR_VSPLAT:
+        value_as(f, o->a, log2 == 3 ? IR_I64 : IR_I32);
+        op_simd(f, lane_splat[log2]);
         return 0;
     case IR_VMINU: case IR_VMAXU:
         if (size < 8) {
@@ -1538,6 +1561,8 @@ static int vector(Fn *f, const IrOp *o) {
 // ---- One operation ------------------------------------------------------------------------------------------
 
 // Operation `i` of the block: its value left in its local. -1 for one the back end cannot do.
+static void cfg_jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn, uint32_t extra_depth);
+
 static int operation(Fn *f, uint32_t i) {
     const IrOp *o = &f->block->ops[i];
     IrType ty = (IrType)o->ty, sty = (IrType)o->sty;
@@ -1559,7 +1584,7 @@ static int operation(Fn *f, uint32_t i) {
         uint32_t k = 0;
         int hm = hot_match(f, (uint32_t)o->imm, state_bytes(ty), &k);
         if (hm > 0) {
-            get(f, 2u + k);
+            get(f, f->hot_loc[k]);
             break;
         }
         if (hm < 0) {
@@ -1596,7 +1621,7 @@ static int operation(Fn *f, uint32_t i) {
         int hm = hot_match(f, (uint32_t)o->imm, bytes, &k);
         if (hm > 0) {
             value_as(f, o->a, f->hot_is32[k] ? IR_I32 : IR_I64);
-            set(f, 2u + k);
+            set(f, f->hot_loc[k]);
             f->hot_dirty |= 1u << k;
             state_invalidate(f, (uint32_t)o->imm, bytes);
             return 0;
@@ -1872,7 +1897,8 @@ static int operation(Fn *f, uint32_t i) {
         if (conditional) op(f, OP_END);
         return 0;
     }
-    case IR_VADD: case IR_VSUB: case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU: case IR_VSHLI: case IR_VSHRI:
+    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VEXTMUL: case IR_VSPLAT:
+    case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU: case IR_VSHLI: case IR_VSHRI:
     case IR_VSARI: case IR_VBSHL: case IR_VBSHR: case IR_VSHUF32: case IR_VUNPCKL: case IR_VUNPCKH:
     case IR_VMOVMSK8:
         if (vector(f, o)) return -1;
@@ -1974,7 +2000,8 @@ static int operation(Fn *f, uint32_t i) {
         value_as(f, o->a, IR_I32);
         if_(f, T_EMPTY);
         if (o->aux == IR_TRAP_NONE) {
-            jump_to(f, o->imm, IR_HINT_NONE, o->insn);
+            if (f->cfg_count >= 2) cfg_jump_to(f, o->imm, IR_HINT_NONE, o->insn, 1);
+            else jump_to(f, o->imm, IR_HINT_NONE, o->insn);
         } else {
             exit_begin(f, f->block->insn_pc[o->insn], 0, 0);
             i64c(f, o->imm);
@@ -2079,7 +2106,7 @@ static void emit_fast_syscall(Fn *f, const IrTerm *t, int in_cfg) {
             if (f->hot[k] == 0) {
                 get(f, f->state);
                 mem(f, f->hot_is32[k] ? OP_I32_LOAD : OP_I64_LOAD, 0);
-                set(f, 2u + k);
+                set(f, f->hot_loc[k]);
                 break;
             }
         }
@@ -2132,6 +2159,7 @@ static size_t build_loop_cfg(const Fn *f, size_t index, const IrBlock *out[CFG_M
     // Single-block self-loop is already emitted tighter without br_table.
     if (root->term.kind == IR_TERM_BRANCH && root->term.pc == root->pc) return 0;
 
+    size_t max_ops = (root->guest && root->guest->cfg_max_ops) ? root->guest->cfg_max_ops : CFG_MAX_OPS;
     const IrBlock *cand[CFG_MAX];
     size_t ncand = 1;
     size_t ops = root->nops;
@@ -2151,7 +2179,7 @@ static size_t build_loop_cfg(const Fn *f, size_t index, const IrBlock *out[CFG_M
             for (size_t j = 0; j < ncand; ++j)
                 if (cand[j] == nb) seen = 1;
             if (seen) continue;
-            if (ops + nb->nops > CFG_MAX_OPS) continue;
+            if (ops + nb->nops > max_ops) continue;
             cand[ncand++] = nb;
             ops += nb->nops;
         }
@@ -2198,7 +2226,12 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                     const uint32_t *hot, const uint8_t *hot_is32, uint32_t nhot,
                     Buffer *out, const char **why) {
     Fn f = {.b = out, .block = blocks[index], .blocks = blocks, .order = order, .count = count,
-            .hot = hot, .hot_is32 = hot_is32, .nhot = nhot, .hot_dirty = nhot ? ((1u << nhot) - 1u) : 0};
+            .nhot = nhot, .mod_nhot = nhot, .hot_dirty = nhot ? ((1u << nhot) - 1u) : 0};
+    for (uint32_t k = 0; k < nhot; ++k) {
+        f.hot[k] = hot[k];
+        f.hot_is32[k] = hot_is32[k];
+        f.hot_loc[k] = 2u + k;
+    }
     const IrBlock *trace[TRACE_MAX];
     size_t ntrace = 1, total_nops = 0;
     size_t ncfg = build_loop_cfg(&f, index, f.cfg);
@@ -2246,13 +2279,58 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     // Locals: the parameters (context, fuel, hot[0..nhot-1]), then the i32s (state, load, store,
     // slot, off, [cfg_pc], [loop_tlb bases], [addr_base/off], temporaries, values), the i64s
     // ([loop_tlb chunks], temporaries, values), the v128s.
+    // Promote additional loop-local i64 state slots (e.g. AArch64 x13..x28) into function-private
+    // Wasm locals across OP_LOOP so tight loops keep all live registers in hardware CPU registers.
+    uint32_t nloop_hot = 0;
+    uint32_t loop_written_mask = 0;
+    if (self_loop || f.cfg_count >= 2) {
+        struct { uint32_t off, hits; uint8_t written; } lcand[64];
+        uint32_t nlc = 0;
+        uint32_t pc_off = (uint32_t)trace[0]->guest->pc_offset;
+        for (size_t t = 0; t < ntrace; ++t) {
+            for (uint32_t i = 0; i < trace[t]->nops; ++i) {
+                const IrOp *o = &trace[t]->ops[i];
+                if (!((o->op == IR_GET && o->ty == IR_I64) || (o->op == IR_PUT && o->sty == IR_I64))) continue;
+                uint32_t off = (uint32_t)o->imm;
+                if (off == pc_off || (off < pc_off + 8 && off + 8 > pc_off)) continue;
+                if (hot_overlap_mask(&f, off, 8)) continue;
+                uint32_t j = 0;
+                for (; j < nlc; ++j)
+                    if (lcand[j].off == off) {
+                        ++lcand[j].hits;
+                        if (o->op == IR_PUT) lcand[j].written = 1;
+                        break;
+                    }
+                if (j == nlc && nlc < 64) {
+                    lcand[nlc].off = off;
+                    lcand[nlc].hits = 1;
+                    lcand[nlc].written = (o->op == IR_PUT);
+                    ++nlc;
+                }
+            }
+        }
+        while (nloop_hot < LOOP_HOT_REGS && f.nhot < HOT_TOTAL) {
+            int best = -1;
+            for (uint32_t j = 0; j < nlc; ++j) {
+                if (hot_overlap_mask(&f, lcand[j].off, 8)) continue;
+                if (best < 0 || lcand[j].hits > lcand[best].hits) best = (int)j;
+            }
+            if (best < 0) break;
+            uint32_t k = f.nhot++;
+            f.hot[k] = lcand[best].off;
+            f.hot_is32[k] = 0;
+            f.loop_hot_mask |= 1u << k;
+            if (lcand[best].written) loop_written_mask |= 1u << k;
+            ++nloop_hot;
+        }
+    }
     int has_loop_tlb = (self_loop || f.cfg_count >= 2) && (uses_load || uses_store);
     f.has_loop_tlb = has_loop_tlb;
     int has_arena = (uses_load || uses_store) && (self_loop || f.cfg_count >= 2 || load_ops + store_ops >= 2);
     f.has_arena = has_arena;
     uint32_t addr_slots = (load_ops + store_ops >= 2) ? ADDR_CACHE : 0;
     uint32_t n32 = 5 + (f.cfg_count ? 1u : 0u) + (has_loop_tlb ? 2u : 0u) + (has_arena ? 1u : 0u) + 2u * addr_slots + TEMP32;
-    uint32_t n64 = (has_loop_tlb ? 2u : 0u) + (has_arena ? 2u : 0u) + TEMP64;
+    uint32_t n64 = nloop_hot + (has_loop_tlb ? 2u : 0u) + (has_arena ? 2u : 0u) + TEMP64;
     uint32_t n128 = TEMP128;
     uint32_t max_nops = 0;
     for (size_t t = 0; t < ntrace; ++t) {
@@ -2266,6 +2344,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         }
     }
     uint32_t next32 = 2 + nhot, next64 = 2 + nhot + n32, next128 = 2 + nhot + n32 + n64;
+    for (uint32_t k = f.mod_nhot; k < f.nhot; ++k) f.hot_loc[k] = next64++;
     f.state = next32++, f.load = next32++, f.store = next32++, f.slot = next32++, f.off = next32++;
     if (f.cfg_count) f.cfg_pc = next32++;
     if (has_loop_tlb) {
@@ -2320,6 +2399,11 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, arena_limit)),
             op(&f, OP_I64_EXTEND_I32_U), set(&f, f.arena_limit);
         get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, arena_delta)), set(&f, f.arena_delta);
+    }
+
+    if (f.loop_hot_mask) {
+        hot_reload(&f, f.loop_hot_mask);
+        f.hot_dirty |= loop_written_mask;
     }
 
     int failed = 0;

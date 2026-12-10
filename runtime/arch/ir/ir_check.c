@@ -138,6 +138,18 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
         case IR_VADD: case IR_VSUB: case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU: case IR_VUNPCKL: case IR_VUNPCKH:
             if (ty != IR_V128 || ta != IR_V128 || tb != IR_V128 || op->aux > 3) bad = "two v128 and a lane size";
             break;
+        case IR_VMUL:
+            if (ty != IR_V128 || ta != IR_V128 || tb != IR_V128 || op->aux < 1 || op->aux > 3)
+                bad = "two v128 and a lane size 1..3";
+            break;
+        case IR_VEXTMUL:
+            if (ty != IR_V128 || ta != IR_V128 || tb != IR_V128 || (op->aux & 3) > 2 || op->aux >= 16)
+                bad = "two v128 and extmul aux";
+            break;
+        case IR_VSPLAT:
+            if (ty != IR_V128 || op->aux > 3 || (op->aux == 3 ? ta != IR_I64 : ta != IR_I32))
+                bad = "scalar and lane size for splat";
+            break;
         case IR_VSHLI: case IR_VSHRI: case IR_VSARI:
             if (ty != IR_V128 || ta != IR_V128 || tb != IR_I64 || op->aux > 3) bad = "a v128, an i64 count and a lane size";
             break;

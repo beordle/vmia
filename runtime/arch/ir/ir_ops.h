@@ -293,12 +293,40 @@ static inline IrV128 ir_op_vlanes(IrOpcode op, unsigned size, IrV128 a, IrV128 b
         switch (op) {
         case IR_VADD: z = ir_op_add(t, x, y); break;
         case IR_VSUB: z = ir_op_sub(t, x, y); break;
+        case IR_VMUL: z = ir_op_mul(t, x, y); break;
         case IR_VCMPEQ: z = x == y ? ir_mask(t) : 0; break;
         case IR_VMINU: z = x < y ? x : y; break;
         default: z = x > y ? x : y; break; // IR_VMAXU
         }
         ir_v128_set_lane(&r, size, i, z);
     }
+    return r;
+}
+
+// VEXTMUL: widening multiply of 8/src_size lanes (aux = src_log2 | (unsigned<<2) | (high<<3)).
+static inline IrV128 ir_op_vextmul(unsigned aux, IrV128 a, IrV128 b) {
+    unsigned ssize = 1u << (aux & 3u);
+    unsigned dsize = ssize * 2u;
+    unsigned lanes = 8u / ssize;
+    unsigned is_u = (aux >> 2) & 1u;
+    unsigned base = ((aux >> 3) & 1u) ? lanes : 0u;
+    IrType st = ir_lane_type(ssize), dt = ir_lane_type(dsize);
+    IrV128 r = {0, 0};
+    for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t x = ir_v128_lane(a, ssize, base + i);
+        uint64_t y = ir_v128_lane(b, ssize, base + i);
+        if (!is_u) x = ir_op_sext(st, dt, x), y = ir_op_sext(st, dt, y);
+        ir_v128_set_lane(&r, dsize, i, ir_op_mul(dt, x, y));
+    }
+    return r;
+}
+
+// VSPLAT: replicate low `size` bytes of scalar `a` across all 16/size lanes.
+static inline IrV128 ir_op_vsplat(unsigned size, uint64_t a) {
+    IrV128 r = {0, 0};
+    uint64_t m = ir_mask(ir_lane_type(size));
+    uint64_t v = a & m;
+    for (unsigned i = 0; i < 16u / size; ++i) ir_v128_set_lane(&r, size, i, v);
     return r;
 }
 
