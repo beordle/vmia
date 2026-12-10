@@ -635,7 +635,10 @@ static uint64_t aot_fast_syscall(WasmThread *t, uint64_t next_pc) {
     if (atomic_load_explicit(&t->process->generation, memory_order_acquire) != t->aot_ctx_gen)
         return 0;
     uint64_t nr = t->s.gpr[0];
-    if (nr != 0 && nr != 1 && nr != 8 && nr != 39 && nr != 102 && nr != 104 &&
+    // Strictly non-blocking syscalls that never return KERNEL_PARK or re-enter the scheduler:
+    // read(0) and write(1) may park on pipes/sockets (e.g. wineserver IPC), and falling back to
+    // IR_EXIT_SYSCALL after KERNEL_PARK would double-invoke linux_x86_64_syscall().
+    if (nr != 8 && nr != 39 && nr != 102 && nr != 104 &&
         nr != 107 && nr != 108 && nr != 110 && nr != 186 && nr != 228)
         return 0;
     if (atomic_load_explicit(&t->task.seccomp, memory_order_relaxed) != NULL) return 0;
