@@ -182,7 +182,8 @@ static size_t region_fetch(void *ctx, uint64_t pc, unsigned char *out, size_t ma
 // adjacent read-only data/RELRO .got/PE .rdata regions when provided) directly into IR_CONST.
 // Followed by ir_optimize(), folded GOT/IAT indirect calls automatically devirtualize into direct
 // IR_TERM_JUMP edges so Cross-Region BFS Closure can walk straight across library boundaries.
-static void fold_ro_loads(IrBlock *block, const AotRegion *regions, size_t region_count, uint8_t compat) {
+static void fold_ro_loads(IrBlock *block, const AotRegion *regions, size_t region_count, uint8_t compat,
+                          uint8_t *ro_used) {
     int folded = 0;
     for (uint32_t i = 0; i < block->nops; ++i) {
         IrOp *o = &block->ops[i];
@@ -208,6 +209,7 @@ static void fold_ro_loads(IrBlock *block, const AotRegion *regions, size_t regio
             o->a = o->b = o->c = IR_NONE;
             o->aux = 0;
             o->imm = val;
+            if (ro_used) ro_used[r] = 1;
             folded = 1;
             break;
         }
@@ -398,12 +400,13 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     const IrBlock **list = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*list));
     uint32_t *block_regions = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*block_regions));
     uint32_t *region_numbers = calloc(region_count ? region_count : 1, sizeof(*region_numbers));
+    uint8_t *ro_used = calloc(region_count ? region_count : 1, sizeof(*ro_used));
     size_t *mod_regions = malloc((region_count ? region_count : 1) * sizeof(*mod_regions));
     WantedPc *by_pc = malloc((distinct ? distinct : 1) * sizeof(*by_pc));
     uint8_t *queued = calloc(distinct ? distinct : 1, sizeof(*queued));
     uint32_t *bfs_q = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*bfs_q));
-    int failed = !blocks || !list || !block_regions || !region_numbers || !mod_regions || !by_pc || !queued ||
-                 !bfs_q || !fingerprint_number;
+    int failed = !blocks || !list || !block_regions || !region_numbers || !ro_used || !mod_regions || !by_pc ||
+                 !queued || !bfs_q || !fingerprint_number;
     if (failed) *why = "out of memory";
     for (size_t i = 0; blocks && i < IR_WASM_MODULE_BLOCKS; ++i) ir_block_init(&blocks[i], &x86_ir_guest);
     if (!failed) {
@@ -449,7 +452,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
                 ++stats->refused;
                 continue;
             }
-            fold_ro_loads(block, regions, region_count, held_compat);
+            fold_ro_loads(block, regions, region_count, held_compat, ro_used);
             if (wanted[idx].ic_target && block->term.kind == IR_TERM_JUMP_IND && block->term.hint != IR_HINT_RETURN)
                 block->term.ic_target = region->key.start + wanted[idx].ic_target;
             if (!region_numbers[wanted[idx].region]) {
@@ -498,12 +501,23 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
             if (add_module(&writer, fingerprint_number, block_regions, list, held, out, stats, why)) failed = 1;
         }
     }
+    // Persist any read-only data regions (.rodata / RELRO .got / PE .rdata) that were actually folded
+    // so the runtime validates their mapping & SHA-256 before executing the image.
+    for (size_t r = 0; !failed && r < region_count; ++r) {
+        if (ro_used[r] && !region_numbers[r]) {
+            if (!shadow_aot_writer_region(&writer, &regions[r].key)) {
+                failed = 1;
+                *why = "out of memory";
+            }
+        }
+    }
     if (blocks)
         for (size_t i = 0; i < IR_WASM_MODULE_BLOCKS; ++i) ir_block_destroy(&blocks[i]);
     free(blocks);
     free(list);
     free(block_regions);
     free(region_numbers);
+    free(ro_used);
     free(mod_regions);
     free(by_pc);
     free(queued);

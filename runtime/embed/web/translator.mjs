@@ -25,6 +25,9 @@ onmessage = ({data}) => {
   } else if (data.type === 'build') {
     last = last.then(() => started).then(() => build(data.request))
       .catch(error => postMessage({type: 'failed', region: data.request.region, text: error.message}));
+  } else if (data.type === 'build_super') {
+    last = last.then(() => started).then(() => buildSuper(data.requests, data.roRegions))
+      .catch(error => postMessage({type: 'failed', region: 'super-module', text: error.message}));
   }
 };
 
@@ -44,5 +47,23 @@ async function build(request) {
       units: built.units, ms, modules: modules.map(({name, module}) => ({name, module}))});
   } catch (error) {
     postMessage({type: 'failed', region: request.region, text: error.message});
+  }
+}
+
+async function buildSuper(requests, roRegions) {
+  try {
+    const began = performance.now();
+    const merged = await Promise.all(requests.map(async req => {
+      const before = await store?.image(req.region);
+      return {...req, profile: (before?.profile ?? '') + req.profile};
+    }));
+    const built = vmia.aotBuildMulti(merged, roRegions ?? []);
+    const ms = performance.now() - began;
+    const modules = await Promise.all(built.modules.map(async m =>
+      ({name: m.name, module: await WebAssembly.compile(m.bytes)})));
+    postMessage({type: 'built_super', index: built.index, blocks: built.translated,
+      units: built.units, ms, modules});
+  } catch (error) {
+    postMessage({type: 'failed', region: 'super-module', text: error.message});
   }
 }

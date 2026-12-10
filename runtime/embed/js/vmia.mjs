@@ -754,11 +754,38 @@ export class Vmia {
     }
   }
 
+  // Exports immutable read-only data regions (.rodata / RELRO .got / PE .rdata) adjacent to
+  // executable AOT mappings of the active process for cross-segment constant folding.
+  aotRoRegions() {
+    if (!this.#exports.vmia_aot_ro_regions) return [];
+    const list = this.#exports.vmia_aot_ro_regions() >>> 0;
+    if (!list) return [];
+    const view = this.#view(), memory = this.#bytes();
+    try {
+      const count = view.getUint32(list, true);
+      const itemSize = view.getUint32(list + 4, true);
+      const keySize = view.getUint32(list + 8, true);
+      const items = view.getUint32(list + 12, true);
+      const out = [];
+      for (let i = 0; i < count; ++i) {
+        const at = items + i * itemSize;
+        const key = memory.slice(at, at + keySize);
+        const bytesPtr = view.getUint32(at + keySize, true);
+        const size = view.getUint32(at + keySize + 4, true);
+        out.push({key, bytes: memory.slice(bytesPtr, bytesPtr + size)});
+      }
+      return out;
+    } finally {
+      this.#exports.vmia_aot_ro_regions_free(list);
+    }
+  }
+
   // Translates multiple region requests (from aotPending()) together into Multi-Region Super-Modules
   // so hot cross-library calls (e.g. app <-> libc / DLLs) stay inside one Wasm module.
-  aotBuildMulti(requests) {
+  // Optional `roRegions` (from aotRoRegions()) enables folding .rodata / RELRO .got / PE .rdata loads.
+  aotBuildMulti(requests, roRegions = []) {
     if (!requests || !requests.length) throw new Error('vmia: empty multi-region build request');
-    if (requests.length === 1) return this.aotBuild(requests[0]);
+    if (requests.length === 1 && (!roRegions || !roRegions.length)) return this.aotBuild(requests[0]);
     const joined = requests.map(r => r.profile).join('');
     const text = new TextEncoder().encode(joined);
     const profile = this.#copyIn(text);
@@ -772,7 +799,26 @@ export class Vmia {
       this.#view().setUint32(sizes + 4 * i, requests[i].bytes.length, true);
     }
     const cpu = requests[0].cpu ? this.#string(requests[0].cpu) : 0;
-    const built = this.#exports.vmia_aot_build_multi(profile, text.length, ptrs, sizes, requests.length, cpu) >>> 0;
+    let built = 0;
+    if (roRegions && roRegions.length && this.#exports.vmia_aot_build_super) {
+      const keySize = roRegions[0].key.length;
+      const roKeys = this.#alloc(keySize * roRegions.length);
+      const roPtrs = this.#alloc(4 * roRegions.length);
+      const roCopied = [];
+      for (let i = 0; i < roRegions.length; ++i) {
+        this.#bytes().set(roRegions[i].key, roKeys + i * keySize);
+        const p = this.#copyIn(roRegions[i].bytes);
+        roCopied.push(p);
+        this.#view().setUint32(roPtrs + 4 * i, p, true);
+      }
+      built = this.#exports.vmia_aot_build_super(
+        profile, text.length, ptrs, sizes, requests.length, roKeys, roPtrs, roRegions.length, cpu) >>> 0;
+      this.#exports.vmia_free(roKeys);
+      this.#exports.vmia_free(roPtrs);
+      for (const p of roCopied) this.#exports.vmia_free(p);
+    } else {
+      built = this.#exports.vmia_aot_build_multi(profile, text.length, ptrs, sizes, requests.length, cpu) >>> 0;
+    }
     this.#exports.vmia_free(profile);
     this.#exports.vmia_free(ptrs);
     this.#exports.vmia_free(sizes);
@@ -1079,5 +1125,67 @@ export class Vmia {
         throw new Exit(code);
       },
     };
+  }
+}
+
+// Self-tuning Tier-2 Multi-Region Super-Module scheduler driven by actual runtime cross-module
+// jump pressure (counts.crossJumps / counts.aot) and a 10% compilation amortization budget
+// (elapsed >= 10 * lastBuildMs), automatically attaching read-only data regions (.rodata/GOT/IAT).
+export class AotTier2Scheduler {
+  #regions = new Map(); // region header -> {region, profile, bytes, cpu}
+  #activeImages = [];   // image numbers currently active in vmia (retired on consolidation)
+  #prevBlocks = 0;
+  #prevCross = 0;
+  #lastBuildAt = 0;
+  #lastBuildMs = 0;
+  #dirty = false;
+  #busy = false;
+
+  recordTier1(request, imageNumber) {
+    const prev = this.#regions.get(request.region);
+    const profile = prev ? prev.profile + request.profile : request.profile;
+    this.#regions.set(request.region, {...request, profile});
+    if (imageNumber >= 0) this.#activeImages.push(imageNumber);
+    this.#dirty = true;
+  }
+
+  shouldConsolidate(vmia, now = performance.now()) {
+    if (this.#busy || !this.#dirty || this.#regions.size < 1 || this.#activeImages.length < 2) return false;
+    const c = vmia.aotCounts();
+    const dBlocks = c.aot - this.#prevBlocks;
+    const dCross = (c.crossJumps ?? 0) - this.#prevCross;
+    if (dBlocks <= 0 || dCross <= 0) return false;
+    // Only consolidate when cross-module jumps are genuinely significant (>= 0.2% of blocks)
+    // and the 10% compilation amortization budget has elapsed since the previous Tier-2 build.
+    if (dCross * 500 < dBlocks) return false;
+    const budgetMs = Math.max(200, 10 * this.#lastBuildMs);
+    return (now - this.#lastBuildAt) >= budgetMs;
+  }
+
+  async consolidate(vmia, buildFn) {
+    if (this.#busy) return null;
+    this.#busy = true;
+    const began = performance.now();
+    const requests = [...this.#regions.values()];
+    const roRegions = vmia.aotRoRegions();
+    const prevImages = this.#activeImages.slice();
+    try {
+      const built = await buildFn(requests, roRegions);
+      const ms = performance.now() - began;
+      this.#lastBuildMs = ms;
+      this.#lastBuildAt = performance.now();
+      const c = vmia.aotCounts();
+      this.#prevBlocks = c.aot;
+      this.#prevCross = c.crossJumps ?? 0;
+      if (built && built.imageNumber >= 0) {
+        for (const old of prevImages) vmia.retire(old);
+        this.#activeImages = this.#activeImages.filter(n => !prevImages.includes(n));
+        this.#activeImages.push(built.imageNumber);
+        this.#dirty = false;
+      }
+      return {...built, ms, regions: requests.length, roRegions: roRegions.length};
+    } finally {
+      this.#busy = false;
+    }
   }
 }
