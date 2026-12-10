@@ -2173,10 +2173,16 @@ void darwin_guest_on_exit(int status) {
     kernel_wake_set_receiver(&shared_instance.wake, NULL, NULL);
     kernel_wake_service_arm(&shared_instance.wake, 0);
     stop_relay(&root);
-    KernelTask sync = {.process = &root.process};
-    kernel_lock_acquire(&sync, KSYS_LOCK_SIGNAL);
-    root.process.host = NULL;
-    kernel_lock_release(&sync);
+    int held_signal = kernel_current && kernel_current->process == &root.process &&
+                      (kernel_current->locks_held & KERNEL_HELD_SIGNALS);
+    if (held_signal) {
+        root.process.host = NULL;
+    } else {
+        KernelTask sync = {.process = &root.process};
+        kernel_lock_acquire(&sync, KSYS_LOCK_SIGNAL);
+        root.process.host = NULL;
+        kernel_lock_release(&sync);
+    }
     kernel_builtin_exit(&mounts.vfs);
     kernel_tmpfs_rights_exit(root.process.instance);
     posix_pty_bridge_flush();
