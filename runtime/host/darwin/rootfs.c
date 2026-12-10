@@ -67,6 +67,7 @@ typedef struct {
 
 static CodeVerifyCacheEntry code_verify_cache[CODE_CACHE_SLOTS];
 static size_t code_verify_cache_next = 0;
+static pthread_mutex_t code_verify_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int sealed_code_source(int fd);
 
@@ -80,13 +81,17 @@ static int verify_open_code(const Rootfs *fs, int source, const DarwinCodesignPo
     const size_t size = (size_t)status.st_size;
     const int cacheable = (policy == &APPLE_PLATFORM_POLICY) && sealed_code_source(source);
     if (cacheable) {
+        pthread_mutex_lock(&code_verify_cache_lock);
         for (size_t i = 0; i < CODE_CACHE_SLOTS; ++i) {
             const CodeVerifyCacheEntry *e = &code_verify_cache[i];
             if (e->occupied && e->dev == status.st_dev && e->ino == status.st_ino && e->size == status.st_size) {
-                if (e->valid && digest) memcpy(digest, e->digest, SHA256_DIGEST_BYTES);
-                return e->valid;
+                int cached_valid = e->valid;
+                if (cached_valid && digest) memcpy(digest, e->digest, SHA256_DIGEST_BYTES);
+                pthread_mutex_unlock(&code_verify_cache_lock);
+                return cached_valid;
             }
         }
+        pthread_mutex_unlock(&code_verify_cache_lock);
     }
 
     // For sealed read-only APFS volumes the bytes are immutable, so mmap is zero-copy and race-free.
@@ -125,6 +130,7 @@ static int verify_open_code(const Rootfs *fs, int source, const DarwinCodesignPo
     free(copied);
 
     if (cacheable) {
+        pthread_mutex_lock(&code_verify_cache_lock);
         CodeVerifyCacheEntry *slot = &code_verify_cache[code_verify_cache_next++ % CODE_CACHE_SLOTS];
         slot->occupied = 1;
         slot->valid = valid;
@@ -132,6 +138,7 @@ static int verify_open_code(const Rootfs *fs, int source, const DarwinCodesignPo
         slot->ino = status.st_ino;
         slot->size = status.st_size;
         if (valid) memcpy(slot->digest, computed, SHA256_DIGEST_BYTES);
+        pthread_mutex_unlock(&code_verify_cache_lock);
     }
     return valid;
 }
