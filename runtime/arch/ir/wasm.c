@@ -2051,7 +2051,7 @@ static void terminator(Fn *f) {
                 int32_t step = f->spin_loop ? SPIN_FUEL_STEP : 1;
                 get(f, L_FUEL), i32c(f, step), op(f, OP_I32_SUB), tee(f, L_FUEL);
                 i32c(f, 0), op(f, step > 1 ? OP_I32_GT_S : OP_I32_NE);
-                value_as(f, t->cond, IR_I32), tee(f, f->t32[0]);
+                value_as(f, t->cond, IR_I32), i32c(f, 0), op(f, OP_I32_NE), tee(f, f->t32[0]);
                 op(f, OP_I32_AND);
                 op(f, OP_BR_IF);
                 uleb(f->b, 0);
@@ -2422,7 +2422,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                 def_flush(&f, 1);
                 get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), tee(&f, L_FUEL);
                 i32c(&f, 0), op(&f, OP_I32_NE);
-                value_as(&f, trace[1]->term.cond, IR_I32), tee(&f, f.t32[0]);
+                value_as(&f, trace[1]->term.cond, IR_I32), i32c(&f, 0), op(&f, OP_I32_NE), tee(&f, f.t32[0]);
                 op(&f, OP_I32_AND);
                 op(&f, OP_BR_IF), uleb(out, 0);
                 op(&f, OP_END); // end inner OP_LOOP
@@ -2450,7 +2450,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                 def_flush(&f, 1);
                 get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), tee(&f, L_FUEL);
                 i32c(&f, 0), op(&f, OP_I32_NE);
-                value_as(&f, trace[2]->term.cond, IR_I32), tee(&f, f.t32[0]);
+                value_as(&f, trace[2]->term.cond, IR_I32), i32c(&f, 0), op(&f, OP_I32_NE), tee(&f, f.t32[0]);
                 op(&f, OP_I32_AND);
                 op(&f, OP_BR_IF), uleb(out, 0);
                 op(&f, OP_END); // end outer OP_LOOP
