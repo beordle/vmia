@@ -950,6 +950,15 @@ int kernel_channel_ready(KernelChannels *channels, uint32_t handle) {
     return ready;
 }
 
+int kernel_channel_is_dead(KernelChannels *channels, uint32_t handle) {
+    if (!channels || !handle) return 1;
+    uint32_t index = (handle & HANDLE_INDEX_MASK) - 1;
+    if (index >= KERNEL_CHANNELS) return 1;
+    KernelChannel *ch = &channels->area->channels[index];
+    uint32_t st = atomic_load_explicit(&ch->state, memory_order_acquire);
+    return st != KERNEL_CHANNEL_OPEN || ch->generation != (handle >> HANDLE_INDEX_BITS) || ch->shut_error != 0;
+}
+
 void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t host) {
     if (pid <= 0) return;
     Wakeups wakeups = {0};

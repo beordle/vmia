@@ -261,6 +261,7 @@ int kernel_channel_reply(KernelChannels *channels, uint32_t channel, uint64_t id
                          size_t count);
 // Whether a receive would not sleep: a message is queued, or the channel is shut or aborted.
 int kernel_channel_ready(KernelChannels *channels, uint32_t channel);
+int kernel_channel_is_dead(KernelChannels *channels, uint32_t channel);
 // This process's listener, told after a thread of this process queued a message on any channel
 // (and after an abort or shut): a receiver's poll in this process wakes from it.
 void kernel_channel_listen(KernelChannels *channels, void (*listener)(void *context, uint32_t channel),
