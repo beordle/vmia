@@ -121,7 +121,7 @@ const server = createServer((request, response) => {
       request.on('end', () => {
         const body = Buffer.concat(chunks).toString('utf8');
         let entry = signalRooms.get(room);
-        if (!entry || slot === 'offer') entry = {offer: null, answer: null, 'ice-src': [], 'ice-dst': [], ts: Date.now()};
+        if (!entry) entry = {offer: null, answer: null, 'ice-src': [], 'ice-dst': [], ts: Date.now()};
         if (slot === 'ice-src' || slot === 'ice-dst') entry[slot].push(JSON.parse(body));
         else entry[slot] = body;
         entry.ts = Date.now();
