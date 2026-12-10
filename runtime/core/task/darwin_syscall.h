@@ -161,6 +161,7 @@ typedef struct {
     int (*remap_private)(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size);
     int (*remap_shared)(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size,
                         uint32_t *maximum);
+    int (*iokit_accelerator_enabled)(void);
     int (*iokit_open_accelerator)(uint32_t *endpoint);
     uint32_t (*iokit_trap)(uint32_t endpoint, uint32_t index, uint64_t p1, uint64_t p2,
                            uint64_t p3, uint64_t p4, uint64_t p5, uint64_t p6);

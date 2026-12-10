@@ -95,7 +95,15 @@ static int host_remap_shared(const GuestMemory *memory, uint64_t target, uint64_
     return result;
 }
 
+// Host physical GPU (IOAccelerator) and global IOSurfaceRoot passthrough are OFF by default
+// to isolate the host display/GPU from guest command-buffer MMU faults. Opt-in via VMIA_DARWIN_HOST_GPU=1.
+static int host_gpu_passthrough_enabled(void) {
+    const char *v = getenv("VMIA_DARWIN_HOST_GPU");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
 static int host_iokit_open_accelerator(uint32_t *endpoint) {
+    if (!host_gpu_passthrough_enabled()) return DARWIN_KERN_FAILURE;
     CFMutableDictionaryRef matching = IOServiceMatching("IOAccelerator");
     if (!matching) return DARWIN_KERN_NO_SPACE;
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, matching);
@@ -106,6 +114,7 @@ static int host_iokit_open_accelerator(uint32_t *endpoint) {
 
 static uint32_t host_iokit_trap(uint32_t endpoint, uint32_t index, uint64_t p1, uint64_t p2,
                                 uint64_t p3, uint64_t p4, uint64_t p5, uint64_t p6) {
+    if (!host_gpu_passthrough_enabled()) return DARWIN_IO_RETURN_UNSUPPORTED;
     return (uint32_t)IOConnectTrap6(endpoint, index, (uintptr_t)p1, (uintptr_t)p2,
                                     (uintptr_t)p3, (uintptr_t)p4, (uintptr_t)p5, (uintptr_t)p6);
 }
@@ -126,6 +135,7 @@ static int host_remap_host_into_guest(const GuestMemory *memory, uint64_t target
 }
 
 static int host_query_iokit_region(uint64_t host_address, uint64_t *region_base, uint64_t *region_size) {
+    if (!host_gpu_passthrough_enabled()) return 0;
     if (host_address < UINT64_C(0x100000000) || host_address >= UINT64_C(0x7000000000)) return 0;
     mach_vm_address_t addr = (mach_vm_address_t)host_address;
     mach_vm_size_t size = 0;
@@ -181,6 +191,7 @@ static io_connect_t host_surface_root_connect(void) {
 
 static int host_surface_create(DarwinSurfaceLayout *layout,
                                uint32_t *host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size) {
+    if (!host_gpu_passthrough_enabled()) return -1;
     io_connect_t conn = host_surface_root_connect();
     if (!conn || !layout) return -1;
     char fmt_tag[64] = "";
@@ -272,6 +283,7 @@ static int host_surface_create(DarwinSurfaceLayout *layout,
 }
 
 static int host_surface_lookup(uint32_t host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size) {
+    if (!host_gpu_passthrough_enabled()) return -1;
     io_connect_t conn = host_surface_root_connect();
     if (!conn || !host_id) return -1;
     uint64_t scalar = host_id;
@@ -606,6 +618,7 @@ const DarwinHost darwin_guest_primitives = {
     .release_guard_at = host_release_guard_at,
     .remap_private = host_remap_private,
     .remap_shared = host_remap_shared,
+    .iokit_accelerator_enabled = host_gpu_passthrough_enabled,
     .iokit_open_accelerator = host_iokit_open_accelerator,
     .iokit_trap = host_iokit_trap,
     .host_task_port = host_task_port,
