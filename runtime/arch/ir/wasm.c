@@ -177,6 +177,7 @@ typedef struct {
     uint32_t hot_loc[HOT_TOTAL];
     uint32_t nhot, mod_nhot, hot_dirty, loop_hot_mask;
     int self_loop;
+    int tight_loop; // self_loop with fuel exit hoisted outside OP_LOOP
     // Multi-block CFG loop state (when cfg_count > 1):
     const IrBlock *cfg[CFG_MAX];
     size_t cfg_count;
@@ -192,8 +193,10 @@ typedef struct {
     AddrSlot addr_cache[ADDR_CACHE];
     uint32_t addr_n;
     // Loop-invariant Software-TLB cache (hoisted before OP_LOOP for self_loop & build_loop_cfg).
+    // Two independent load slots when load_ops >= 2 eliminate 2-stream thrashing (e.g. A[i] + B[j]).
     int has_loop_tlb;
-    uint32_t loop_ld_chunk, loop_ld_base;
+    uint32_t loop_ld_slots, loop_ld_seen;
+    uint32_t loop_ld_chunk[2], loop_ld_base[2];
     uint32_t loop_st_chunk, loop_st_base;
     // Contiguous RW arena direct-map locals (hoisted at function entry for zero-TLB heap/data access).
     int has_arena;
@@ -1146,9 +1149,10 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
     set(f, f->off);
 
     // Loop-invariant Software-TLB fast path (hoisted locals before OP_LOOP: 0 memory loads on hit).
+    uint32_t ld_slot = (!store && f->has_loop_tlb && f->loop_ld_slots == 2) ? (f->loop_ld_seen++ & 1u) : 0u;
     if (f->has_loop_tlb) {
-        uint32_t l_chunk = store ? f->loop_st_chunk : f->loop_ld_chunk;
-        uint32_t l_base = store ? f->loop_st_base : f->loop_ld_base;
+        uint32_t l_chunk = store ? f->loop_st_chunk : f->loop_ld_chunk[ld_slot];
+        uint32_t l_base = store ? f->loop_st_base : f->loop_ld_base[ld_slot];
         get(f, address), i64c(f, ~((UINT64_C(1) << IR_WASM_CHUNK_SHIFT) - 1)), op(f, OP_I64_AND);
         get(f, l_chunk), op(f, OP_I64_EQ);
         if (size > 1)
@@ -1226,8 +1230,8 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
     get(f, f->slot);
     op(f, OP_ELSE);
     if (f->has_loop_tlb) {
-        uint32_t l_chunk = store ? f->loop_st_chunk : f->loop_ld_chunk;
-        uint32_t l_base = store ? f->loop_st_base : f->loop_ld_base;
+        uint32_t l_chunk = store ? f->loop_st_chunk : f->loop_ld_chunk[ld_slot];
+        uint32_t l_base = store ? f->loop_st_base : f->loop_ld_base[ld_slot];
         get(f, address), i64c(f, ~((UINT64_C(1) << IR_WASM_CHUNK_SHIFT) - 1)), op(f, OP_I64_AND), set(f, l_chunk);
         get(f, f->slot), set(f, l_base);
     }
@@ -2031,6 +2035,25 @@ static void terminator(Fn *f) {
     case IR_TERM_BRANCH:
         if (f->self_loop) {
             def_flush(f, 1);
+            if (f->tight_loop) {
+                // Single back-edge branch: continue while (cond && --fuel > 0); fuel==0 exit is
+                // hoisted out of OP_LOOP so no cold hot_flush/leave path pollutes the hot loop.
+                get(f, L_FUEL), i32c(f, 1), op(f, OP_I32_SUB), tee(f, L_FUEL);
+                i32c(f, 0), op(f, OP_I32_NE);
+                value_as(f, t->cond, IR_I32), tee(f, f->t32[0]);
+                op(f, OP_I32_AND);
+                op(f, OP_BR_IF);
+                uleb(f->b, 0);
+                op(f, OP_END); // end OP_LOOP
+                get(f, f->t32[0]);
+                if_(f, T_EMPTY);
+                exit_begin(f, t->pc, 0, 0);
+                i64c(f, 0);
+                exit_end(f, IR_EXIT_JUMP, 0, 0, 0, 0);
+                op(f, OP_END);
+                jump_to(f, t->pc_false, IR_HINT_NONE, t->insn);
+                break;
+            }
             value_as(f, t->cond, IR_I32);
             op(f, OP_BR_IF);
             uleb(f->b, 0);
@@ -2326,11 +2349,13 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     }
     int has_loop_tlb = (self_loop || f.cfg_count >= 2) && (uses_load || uses_store);
     f.has_loop_tlb = has_loop_tlb;
+    uint32_t loop_ld_slots = has_loop_tlb ? (load_ops >= 2 ? 2u : 1u) : 0u;
+    f.loop_ld_slots = loop_ld_slots;
     int has_arena = (uses_load || uses_store) && (self_loop || f.cfg_count >= 2 || load_ops + store_ops >= 2);
     f.has_arena = has_arena;
     uint32_t addr_slots = (load_ops + store_ops >= 2) ? ADDR_CACHE : 0;
-    uint32_t n32 = 5 + (f.cfg_count ? 1u : 0u) + (has_loop_tlb ? 2u : 0u) + (has_arena ? 1u : 0u) + 2u * addr_slots + TEMP32;
-    uint32_t n64 = nloop_hot + (has_loop_tlb ? 2u : 0u) + (has_arena ? 2u : 0u) + TEMP64;
+    uint32_t n32 = 5 + (f.cfg_count ? 1u : 0u) + (has_loop_tlb ? (loop_ld_slots + 1u) : 0u) + (has_arena ? 1u : 0u) + 2u * addr_slots + TEMP32;
+    uint32_t n64 = nloop_hot + (has_loop_tlb ? (loop_ld_slots + 1u) : 0u) + (has_arena ? 2u : 0u) + TEMP64;
     uint32_t n128 = TEMP128;
     uint32_t max_nops = 0;
     for (size_t t = 0; t < ntrace; ++t) {
@@ -2348,9 +2373,9 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     f.state = next32++, f.load = next32++, f.store = next32++, f.slot = next32++, f.off = next32++;
     if (f.cfg_count) f.cfg_pc = next32++;
     if (has_loop_tlb) {
-        f.loop_ld_base = next32++;
+        for (uint32_t s = 0; s < loop_ld_slots; ++s) f.loop_ld_base[s] = next32++;
         f.loop_st_base = next32++;
-        f.loop_ld_chunk = next64++;
+        for (uint32_t s = 0; s < loop_ld_slots; ++s) f.loop_ld_chunk[s] = next64++;
         f.loop_st_chunk = next64++;
     }
     if (has_arena) {
@@ -2391,7 +2416,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     if (uses_store)
         get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, store)), set(&f, f.store);
     if (has_loop_tlb) {
-        i64c(&f, ~UINT64_C(0)), set(&f, f.loop_ld_chunk);
+        for (uint32_t s = 0; s < loop_ld_slots; ++s) i64c(&f, ~UINT64_C(0)), set(&f, f.loop_ld_chunk[s]);
         i64c(&f, ~UINT64_C(0)), set(&f, f.loop_st_chunk);
     }
     if (has_arena) {
@@ -2445,13 +2470,23 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             op(&f, OP_END); // end function
         }
     } else {
+        int tight_loop = self_loop && ntrace == 1 && trace[0]->bulk.kind == IR_BULK_NONE && !trace[0]->native_fn;
+        f.tight_loop = tight_loop;
+        if (tight_loop) {
+            get(&f, L_FUEL), op(&f, OP_I32_EQZ);
+            if_(&f, T_EMPTY);
+            exit_begin(&f, trace[0]->pc, 0, 0);
+            i64c(&f, 0);
+            exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+            op(&f, OP_END);
+        }
         if (self_loop) op(&f, OP_LOOP), put(out, T_EMPTY);
         for (size_t t = 0, off_l = 0; t < ntrace && !failed; off_l += trace[t]->nops, ++t) {
             f.block = trace[t];
             f.local = local + off_l;
             prepare_block_syms(&f);
-            // Fuel: check once at trace entry (and every backedge of a self-loop).
-            if (t == 0) {
+            // Fuel: check once at trace entry (hoisted before OP_LOOP for tight_loop).
+            if (t == 0 && !tight_loop) {
                 if (ntrace == 1) {
                     get(&f, L_FUEL), op(&f, OP_I32_EQZ);
                     if_(&f, T_EMPTY);
