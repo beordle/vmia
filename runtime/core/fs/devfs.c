@@ -15,6 +15,7 @@
 #include "core/task/task.h"
 #include "core/tty/pty.h"
 #include "fuse/dev.h"
+#include "vmia_ctl.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,6 +72,7 @@ static int tun_path(const char *name) { return !strcmp(name, "net") ? 1 : !strcm
 enum { FUSE_INO = 108 };
 
 static int fuse_path(const char *name) { return !strcmp(name, "fuse"); }
+static int vmia_ctl_path(const char *name) { return !strcmp(name, "vmia"); }
 
 // /dev/dri, the instance's GPU's (core/gpu/virtgpu.h) while it has one: 1 for the directory, 2 for
 // its render node.
@@ -115,7 +117,7 @@ static int pts_path(const KernelDevFs *fs, const char *name, uint32_t *number) {
 // them, are the host's devices.
 static int defines(const KernelDevFs *fs, const char *name) {
     uint32_t number;
-    return !*name || device_index(name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || dri_path(name) ||
+    return !*name || device_index(name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || vmia_ctl_path(name) || dri_path(name) ||
            (pts_path(fs, name, &number) && pts_path(fs, name, &number) != 3);
 }
 
@@ -247,6 +249,7 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             {"zero", 101, KERNEL_DT_CHR},   {"full", 102, KERNEL_DT_CHR},    {"urandom", 103, KERNEL_DT_CHR},
             {"random", 104, KERNEL_DT_CHR}, {"shm", 105, KERNEL_DT_DIR},     {"net", TUN_DIRECTORY_INO, KERNEL_DT_DIR},
             {"fuse", FUSE_INO, KERNEL_DT_CHR},
+            {"vmia", KERNEL_VMIA_CTL_INO, KERNEL_DT_CHR},
         };
         size_t count = sizeof(fixed) / sizeof(fixed[0]);
         int pts = fs->pseudo_terminals ? 2 : 0;
@@ -374,6 +377,9 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         KernelTask *task = kernel_current;
         return kernel_fuse_device_open(task && task->process ? task->process->instance : NULL, fs->files, kflags, out);
     }
+    if (vmia_ctl_path(name)) {
+        return kernel_vmia_ctl_open(current_instance(), kflags, out);
+    }
     if (!strcmp(name, "video0")) {
         if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
         if (kflags & KOPEN_PATH) return -LINUX_EOPNOTSUPP;
@@ -471,6 +477,10 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
         out->rdev_major = KERNEL_FUSE_DEVICE_MAJOR;
         out->rdev_minor = KERNEL_FUSE_DEVICE_MINOR;
         out->rdev = ((uint64_t)out->rdev_major << 8) | out->rdev_minor;
+        return 0;
+    }
+    if (vmia_ctl_path(name)) {
+        kernel_vmia_ctl_stat(out);
         return 0;
     }
     if (!strcmp(name, "video0") && kernel_camera_generation(current_instance())) {

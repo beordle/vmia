@@ -156,6 +156,7 @@ core/task/observe.c
 core/task/seccomp.c
 core/fs/binfmt_misc.c
 core/fs/cloudfs.c
+core/fs/vmia_ctl.c
 core/task/sys_exec.c
 core/task/execve.c
 core/task/sys_signal.c
@@ -634,6 +635,7 @@ host/wasm/vk.c
 target gles-unit-tests: host-gles-core
 target vulkan-unit-tests: host-vulkan-core
 target guest-vulkan: guest-vulkan
+target guest-vmia: guest-vmia
 target win32-media-tests: gpu-gles-native gpu-win32
 
 [host-gles-core]
@@ -644,6 +646,9 @@ host/vulkan/host_vk.c
 
 [guest-vulkan]
 guest/vulkan/vk_icd.c
+
+[guest-vmia]
+guest/ctl/vmia.c
 
 [gpu-gles-native]
 host/gles/host_gles.c
