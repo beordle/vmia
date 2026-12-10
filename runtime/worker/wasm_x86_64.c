@@ -306,6 +306,7 @@ typedef struct {
     int retired;      // replaced by the embedder (vmia_aot_retire): nothing is looked up in it
     struct {
         uint8_t state;
+        uint8_t multi_region; // 1 when module packs blocks from >1 distinct regions
         uint32_t base; // MODULE_READY: where its function 0 is in the blocks' table
     } *modules;
 } AotImage;
@@ -396,6 +397,20 @@ WASM_EXPORT("vmia_aot_index") int vmia_aot_index(void *bytes, size_t size) {
                      .module_count = image.header->module_count};
     im->modules = calloc(im->module_count ? im->module_count : 1, sizeof(*im->modules));
     if (!im->modules) return -1;
+    // Detect multi-region super-modules so aot_function can verify all referenced regions are mapped.
+    if (im->module_count && image.header->region_count > 1) {
+        uint32_t *first_reg = calloc(im->module_count, sizeof(*first_reg));
+        if (first_reg) {
+            for (uint32_t e = 0; e < image.header->entry_count; ++e) {
+                uint32_t m = (uint32_t)image.entries[e].code;
+                uint32_t r = image.entries[e].region;
+                if (m >= im->module_count) continue;
+                if (!first_reg[m]) first_reg[m] = r;
+                else if (first_reg[m] != r) im->modules[m].multi_region = 1;
+            }
+            free(first_reg);
+        }
+    }
     if (aot.started) aot_image_fingerprint(im);
     aot.module_count += im->module_count;
     ++aot.generation;
@@ -913,6 +928,73 @@ WASM_EXPORT("vmia_aot_build") AotBuilt *vmia_aot_build(const char *profile, size
     return built;
 }
 
+// Builds a Multi-Region Super-Module image from `region_count` regions whose profiles are joined
+// in `profile` and whose bytes are in `region_bytes[0..region_count-1]` (`region_sizes[k]` bytes
+// each, matching the order of distinct regions as they first appear in `profile`).
+WASM_EXPORT("vmia_aot_build_multi") AotBuilt *vmia_aot_build_multi(const char *profile, size_t profile_size,
+                                                                   const uint32_t *region_bytes,
+                                                                   const uint32_t *region_sizes, size_t region_count,
+                                                                   const char *cpu) {
+    AotBuilt *built = calloc(1, sizeof(*built));
+    if (!built) return NULL;
+    ShadowAotProfileUnit *units = NULL;
+    size_t count = 0, line = 0;
+    if (shadow_aot_profile_parse(profile, profile_size, &units, &count, &line) || !count || !region_count) {
+        free(units);
+        built->why = (uint32_t)(uintptr_t)"not a profile, or an empty one";
+        return built;
+    }
+    AotRegion *regions = calloc(region_count, sizeof(*regions));
+    if (!regions) {
+        free(units);
+        built->why = (uint32_t)(uintptr_t)"out of memory";
+        return built;
+    }
+    size_t nreg = 0;
+    for (size_t u = 0; u < count; ++u) {
+        size_t r = 0;
+        while (r < nreg && memcmp(&regions[r].key, &units[u].key, sizeof(units[u].key))) ++r;
+        if (r < nreg) continue;
+        if (nreg >= region_count || region_sizes[nreg] != units[u].key.end - units[u].key.start) {
+            free(regions), free(units);
+            built->why = (uint32_t)(uintptr_t)"region bytes do not match the profile's regions";
+            return built;
+        }
+        regions[nreg] = (AotRegion){.key = units[u].key, .bytes = (const unsigned char *)(uintptr_t)region_bytes[nreg]};
+        ++nreg;
+    }
+    AotOptions options = {.cpu = cpu, .window = NULL};
+    AotOutput made = {0};
+    AotStats stats = {0};
+    const char *why = NULL;
+    int status = x86_64_wasm_aot.build(&options, regions, nreg, units, count, &made, &stats, &why);
+    free(regions);
+    free(units);
+    built->units = (uint32_t)stats.units, built->translated = (uint32_t)stats.translated;
+    built->refused = (uint32_t)stats.refused;
+    if (status != AOT_BUILT) {
+        built->why = (uint32_t)(uintptr_t)(why ? why : "the translator failed");
+        return built;
+    }
+    AotBuiltModule *modules = calloc(made.module_count ? made.module_count : 1, sizeof(*modules));
+    if (!modules) {
+        aot_output_destroy(&made);
+        built->why = (uint32_t)(uintptr_t)"out of memory";
+        return built;
+    }
+    for (size_t m = 0; m < made.module_count; ++m) {
+        memcpy(modules[m].sha256, made.modules[m].sha256, 32);
+        modules[m].bytes = (uint32_t)(uintptr_t)made.modules[m].bytes;
+        modules[m].size = (uint32_t)made.modules[m].size;
+    }
+    built->image = (uint32_t)(uintptr_t)made.image;
+    built->image_size = (uint32_t)made.image_size;
+    built->module_count = (uint32_t)made.module_count;
+    built->modules = (uint32_t)(uintptr_t)modules;
+    free(made.modules);
+    return built;
+}
+
 WASM_EXPORT("vmia_aot_build_free") void vmia_aot_build_free(AotBuilt *built) {
     if (!built) return;
     AotBuiltModule *modules = (AotBuiltModule *)(uintptr_t)built->modules;
@@ -920,6 +1002,40 @@ WASM_EXPORT("vmia_aot_build_free") void vmia_aot_build_free(AotBuilt *built) {
     free(modules);
     free((void *)(uintptr_t)built->image);
     free(built);
+}
+
+// Verifies that every region referenced by a Multi-Region Super-Module is currently mapped in `self`.
+static int module_regions_mapped(const WasmProcess *self, const AotImage *im, uint32_t module) {
+    if (module >= im->module_count || !im->modules[module].multi_region) return 1;
+    uint32_t checked[32];
+    size_t nchecked = 0;
+    size_t n = im->image.header->entry_count;
+    for (size_t i = 0; i < n; ++i) {
+        const ShadowShareEntry *e = &im->image.entries[i];
+        if (e->code != module) continue;
+        uint32_t r = e->region;
+        int seen = 0;
+        for (size_t c = 0; c < nchecked; ++c)
+            if (checked[c] == r) {
+                seen = 1;
+                break;
+            }
+        if (seen) continue;
+        if (!r || r > im->image.header->region_count) return 0;
+        const ShadowShareRegionKey *rk = &im->image.regions[r - 1];
+        int mapped = 0;
+        for (size_t m = 0; m < self->aot_map_count; ++m) {
+            const ShadowShareRegionKey *mk = &self->aot_maps[m].key;
+            if (mk->kind == rk->kind && mk->start == rk->start && mk->end == rk->end && mk->origin == rk->origin &&
+                !memcmp(mk->identity, rk->identity, sizeof(mk->identity))) {
+                mapped = 1;
+                break;
+            }
+        }
+        if (!mapped) return 0;
+        if (nchecked < 32) checked[nchecked++] = r;
+    }
+    return 1;
 }
 
 // Bulk-populates empty jump-cache slots for ready modules in `region` of `im` (refactor/30 / 6e6a94af).
@@ -941,6 +1057,7 @@ static void aot_prefill_region(WasmProcess *self, const AotImage *im, uint32_t r
         const ShadowShareEntry *e = &entries[i];
         if (e->fingerprint != im->fingerprint || e->region != region) break;
         if (e->code >= im->module_count || im->modules[e->code].state != MODULE_READY) continue;
+        if (!module_regions_mapped(self, im, (uint32_t)e->code)) continue;
         uint64_t epc = key->start + e->offset;
         uint32_t idx = ir_wasm_jump_slot(epc, JUMP_SLOTS - 1);
         if (self->jumps[idx].pc == ir_wasm_jump_empty(idx))
@@ -967,6 +1084,7 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
         const ShadowShareEntry *entry = image_entry(m, pc, k, &im);
         if (!entry) continue;
         uint32_t module = entry->code;
+        if (!module_regions_mapped(self, im, module)) continue;
         if (im->modules[module].state == MODULE_NONE) {
             im->modules[module].state = MODULE_LOADING;
             int32_t base = aot_load_import(im->first_module + module, im->image.modules[module].sha256,

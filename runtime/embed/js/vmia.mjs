@@ -748,6 +748,48 @@ export class Vmia {
     }
   }
 
+  // Translates multiple region requests (from aotPending()) together into Multi-Region Super-Modules
+  // so hot cross-library calls (e.g. app <-> libc / DLLs) stay inside one Wasm module.
+  aotBuildMulti(requests) {
+    if (!requests || !requests.length) throw new Error('vmia: empty multi-region build request');
+    if (requests.length === 1) return this.aotBuild(requests[0]);
+    const joined = requests.map(r => r.profile).join('');
+    const text = new TextEncoder().encode(joined);
+    const profile = this.#copyIn(text);
+    const ptrs = this.#alloc(4 * requests.length);
+    const sizes = this.#alloc(4 * requests.length);
+    const copied = [];
+    for (let i = 0; i < requests.length; ++i) {
+      const p = this.#copyIn(requests[i].bytes);
+      copied.push(p);
+      this.#view().setUint32(ptrs + 4 * i, p, true);
+      this.#view().setUint32(sizes + 4 * i, requests[i].bytes.length, true);
+    }
+    const cpu = requests[0].cpu ? this.#string(requests[0].cpu) : 0;
+    const built = this.#exports.vmia_aot_build_multi(profile, text.length, ptrs, sizes, requests.length, cpu) >>> 0;
+    this.#exports.vmia_free(profile);
+    this.#exports.vmia_free(ptrs);
+    this.#exports.vmia_free(sizes);
+    for (const p of copied) this.#exports.vmia_free(p);
+    if (cpu) this.#exports.vmia_free(cpu);
+    if (!built) throw new Error('vmia: no memory for the translation');
+    const view = this.#view(), memory = this.#bytes();
+    const word = i => view.getUint32(built + 4 * i, true);
+    try {
+      if (word(7)) throw new Error(`vmia: ${new TextDecoder().decode(memory.slice(word(7), memory.indexOf(0, word(7))))}`);
+      const modules = [];
+      for (let m = 0; m < word(2); ++m) {
+        const at = word(3) + 40 * m;
+        const start = view.getUint32(at + 32, true), size = view.getUint32(at + 36, true);
+        modules.push({name: hex(memory.subarray(at, at + 32)), bytes: memory.slice(start, start + size)});
+      }
+      return {index: memory.slice(word(0), word(0) + word(1)), modules, units: word(4), translated: word(5),
+        refused: word(6)};
+    } finally {
+      this.#exports.vmia_aot_build_free(built);
+    }
+  }
+
   // The import "aot_load": module `number` of image `image`, whose name is the SHA-256 at `sha256`,
   // of `functions` blocks, into the blocks' table. Where its first block went, or 0 when it comes
   // later (vmia_aot_ready), or -1.
