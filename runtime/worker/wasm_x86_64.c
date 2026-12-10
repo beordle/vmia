@@ -321,6 +321,11 @@ typedef struct {
     uint32_t hits; // runtime interpreter heat since last JIT handoff
     uint32_t *set; // open addressing: offset + 1, 0 empty; set_mask + 1 slots
     size_t set_mask;
+    struct {
+        uint32_t site_off;
+        uint32_t target_off;
+        uint32_t hits;
+    } ic[64]; // monomorphic indirect-call/jump target feedback
 } AotProfileRegion;
 
 static struct {
@@ -739,9 +744,37 @@ static void profile_block(WasmProcess *self, uint64_t pc, int compat) {
     unit_set_add(region, offset);
 }
 
+static void profile_ic(WasmProcess *self, uint64_t site_pc, uint64_t target_pc, int compat) {
+    AotMapping *m = mapping_at(self, site_pc, compat);
+    if (!m || target_pc < m->key.start || target_pc >= m->key.end) return;
+    AotProfileRegion *region = profile_region(&m->key);
+    if (!region) return;
+    uint32_t site_off = (uint32_t)(site_pc - m->key.start);
+    uint32_t target_off = (uint32_t)(target_pc - m->key.start);
+    if (!target_off) return;
+    uint32_t slot = (site_off >> 2) & 63u;
+    if (region->ic[slot].site_off == site_off && region->ic[slot].target_off == target_off) {
+        if (region->ic[slot].hits < 255) ++region->ic[slot].hits;
+    } else if (region->ic[slot].site_off == site_off) {
+        // Polymorphic site: clear specialization
+        region->ic[slot].target_off = 0;
+        region->ic[slot].hits = 0;
+    } else if (region->ic[slot].hits < 4) {
+        region->ic[slot].site_off = site_off;
+        region->ic[slot].target_off = target_off;
+        region->ic[slot].hits = 1;
+    }
+}
+
 // The profile's units [from, to) of `region` into `out`: how many.
 static size_t region_units(const AotProfileRegion *region, size_t from, size_t to, ShadowAotProfileUnit *out) {
-    for (size_t i = from; i < to; ++i) out[i - from] = (ShadowAotProfileUnit){.key = region->key, .offset = region->units[i]};
+    for (size_t i = from; i < to; ++i) {
+        uint32_t off = region->units[i];
+        uint32_t slot = (off >> 2) & 63u;
+        uint64_t ic_target =
+            (region->ic[slot].site_off == off && region->ic[slot].hits >= 4) ? region->ic[slot].target_off : 0;
+        out[i - from] = (ShadowAotProfileUnit){.key = region->key, .offset = off, .ic_target = ic_target};
+    }
     return to - from;
 }
 
@@ -1393,6 +1426,9 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             IrExit exit;
             int ran = 1;
             kind = ir_interp_exec_chain(&t->interp, code, &t->s, &memory, &exit, chain_fuel, &ran);
+            if (aot.profiling && kind == 0 && exit.kind == IR_EXIT_JUMP && ran == 1 &&
+                code->block->term.kind == IR_TERM_JUMP_IND && code->block->term.hint != IR_HINT_RETURN)
+                profile_ic(self, pc, exit.pc, compat);
             aot.misses += (uint64_t)(ran > 0 ? ran : 1);
             blocks += ran > 0 ? ran - 1 : 0;
             if (kind == 0) kind = exit.kind == IR_EXIT_JUMP ? X86_EXIT_MISS : x86_cpu_exit(&t->s, &exit);

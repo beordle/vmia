@@ -74,7 +74,7 @@ enum {
     OP_BR = 0x0c, OP_BR_IF = 0x0d, OP_BR_TABLE = 0x0e,
     OP_RETURN = 0x0f, OP_CALL = 0x10,
     OP_RETURN_CALL = 0x12, OP_RETURN_CALL_INDIRECT = 0x13, OP_DROP = 0x1a, OP_SELECT = 0x1b, OP_SELECT_T = 0x1c,
-    OP_LOCAL_GET = 0x20, OP_LOCAL_SET = 0x21, OP_LOCAL_TEE = 0x22, OP_GLOBAL_GET = 0x23,
+    OP_LOCAL_GET = 0x20, OP_LOCAL_SET = 0x21, OP_LOCAL_TEE = 0x22, OP_GLOBAL_GET = 0x23, OP_GLOBAL_SET = 0x24,
     OP_I32_LOAD = 0x28, OP_I64_LOAD = 0x29, OP_I32_LOAD8_U = 0x2d, OP_I32_LOAD16_U = 0x2f,
     OP_I32_STORE = 0x36, OP_I64_STORE = 0x37, OP_I32_STORE8 = 0x3a, OP_I32_STORE16 = 0x3b,
     OP_I32_CONST = 0x41, OP_I64_CONST = 0x42,
@@ -683,9 +683,74 @@ static void jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn) {
     exit_jump(f, target, hint, insn);
 }
 
+enum { G_BASE = 0, G_RAS_PC0 = 1, G_RAS_FN0 = 2, G_RAS_PC1 = 3, G_RAS_FN1 = 4 };
+
+// Pushes an intra-module return address onto the 2-deep module-private Wasm Global RAS.
+static void ras_push(Fn *f, uint64_t ret_pc) {
+    if (!f->nhot || !ret_pc) return;
+    int64_t ret_idx = block_at(f, ret_pc);
+    if (ret_idx < 0) return;
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_PC0);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC1);
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_FN0);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN1);
+    i64c(f, ret_pc);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC0);
+    i32c(f, (int32_t)ret_idx);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN0);
+}
+
+// Fast-path RET via the 2-deep module-private Global RAS (zero linear-memory loads on hit).
+static void ras_return(Fn *f, uint32_t pc) {
+    if (!f->nhot) return;
+    uint32_t slot = f->t32[0];
+    get(f, pc);
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_PC0);
+    op(f, OP_I64_EQ);
+    if_(f, T_EMPTY);
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_FN0);
+    set(f, slot);
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_PC1);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC0);
+    op(f, OP_GLOBAL_GET), uleb(f->b, G_RAS_FN1);
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_FN0);
+    i64c(f, ~UINT64_C(0));
+    op(f, OP_GLOBAL_SET), uleb(f->b, G_RAS_PC1);
+    get(f, L_CONTEXT);
+    get(f, L_FUEL);
+    for (uint32_t k = 0; k < f->nhot; ++k) get(f, 2u + k);
+    get(f, slot);
+    op(f, OP_RETURN_CALL_INDIRECT);
+    uleb(f->b, TYPE_INTERNAL);
+    uleb(f->b, 1); // private table 1: same module only (Safari/JSC safe)
+    op(f, OP_END);
+}
+
 // Goes on at the guest address in i64 local `target`.
 static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) {
     def_flush(f, 0);
+    if (hint == IR_HINT_RETURN) {
+        ras_return(f, target);
+    } else if (f->block->term.ic_target) {
+        int64_t pred = block_at(f, f->block->term.ic_target);
+        if (pred >= 0) {
+            get(f, target);
+            i64c(f, f->block->term.ic_target);
+            op(f, OP_I64_EQ);
+            if_(f, T_EMPTY);
+            get(f, L_CONTEXT);
+            get(f, L_FUEL);
+            if (f->nhot) {
+                for (uint32_t k = 0; k < f->nhot; ++k) get(f, 2u + k);
+                op(f, OP_RETURN_CALL);
+                uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)f->count + 2 + (uint64_t)pred);
+            } else {
+                op(f, OP_RETURN_CALL);
+                uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)pred);
+            }
+            op(f, OP_END);
+        }
+    }
     lookup(f, target);
     hot_flush(f, f->hot_dirty);
     exit_jump(f, target, hint, insn);
@@ -1567,6 +1632,7 @@ static void terminator(Fn *f) {
     case IR_TERM_JUMP_IND: {
         uint32_t target = f->t64[1];
         value_as(f, t->target, IR_I64), set(f, target);
+        if (t->hint == IR_HINT_CALL) ras_push(f, t->pc_false);
         jump_indirect(f, target, t->hint, t->insn);
         break;
     }
@@ -1581,7 +1647,8 @@ static void terminator(Fn *f) {
         exit_end(f, IR_EXIT_TRAP, t->trap, 0, 0, t->insn);
         break;
     default: // IR_TERM_JUMP
-        jump_to(f, t->pc, IR_HINT_NONE, t->insn);
+        if (t->hint == IR_HINT_CALL) ras_push(f, t->pc_false);
+        jump_to(f, t->pc, t->hint, t->insn);
         break;
     }
 }
@@ -1618,6 +1685,7 @@ static void cfg_terminator(Fn *f) {
     case IR_TERM_JUMP_IND: {
         uint32_t target = f->t64[1];
         value_as(f, t->target, IR_I64), set(f, target);
+        if (t->hint == IR_HINT_CALL) ras_push(f, t->pc_false);
         jump_indirect(f, target, t->hint, t->insn);
         break;
     }
@@ -1632,7 +1700,8 @@ static void cfg_terminator(Fn *f) {
         exit_end(f, IR_EXIT_TRAP, t->trap, 0, 0, t->insn);
         break;
     default: // IR_TERM_JUMP
-        cfg_jump_to(f, t->pc, IR_HINT_NONE, t->insn, 0);
+        if (t->hint == IR_HINT_CALL) ras_push(f, t->pc_false);
+        cfg_jump_to(f, t->pc, t->hint, t->insn, 0);
         break;
     }
 }
@@ -1858,6 +1927,8 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                 }
             }
             for (uint32_t i = 0; i < trace[t]->nops && !failed; ++i) failed = operation(&f, i) != 0;
+            if (!failed && t + 1 < ntrace && trace[t]->term.hint == IR_HINT_CALL)
+                ras_push(&f, trace[t]->term.pc_false);
         }
         if (!failed) {
             terminator(&f);
@@ -2078,6 +2149,15 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
         uleb(&body, 1);
         put(&body, T_FUNCREF), put(&body, 0x01), uleb(&body, count), uleb(&body, count);
         section(&module, 4, &body);
+
+        // Section 6: 4 module-private mutable globals for the 2-deep in-module RAS (pc0, fn0, pc1, fn1).
+        body.size = 0;
+        uleb(&body, 4);
+        put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
+        put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
+        put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
+        put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
+        section(&module, 6, &body);
     }
 
     // Elements: the blocks into table 0 from the imported global's place; and when nhot > 0,

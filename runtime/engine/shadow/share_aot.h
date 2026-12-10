@@ -159,7 +159,8 @@ void shadow_aot_writer_destroy(ShadowAotWriter *writer);
 // Only regions known by their content (SHADOW_SHARE_CONTENT) are in a profile.
 typedef struct {
     ShadowShareRegionKey key;
-    uint64_t offset; // of the unit, from key.start
+    uint64_t offset;    // of the unit, from key.start
+    uint64_t ic_target; // optional monomorphic indirect-jump target offset from key.start (0: none)
 } ShadowAotProfileUnit;
 
 // Writes the profile of `units` into `out` when it has room for it (`size` bytes, its NUL

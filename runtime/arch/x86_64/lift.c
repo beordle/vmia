@@ -767,6 +767,7 @@ static void jump(Lift *l, uint64_t target) {
 static void jump_ind(Lift *l, IrValue target, IrJumpHint hint) {
     flush(l); // the instruction's writes, then where it goes
     ir_term_jump_ind(l->b, target, hint);
+    if (hint == IR_HINT_CALL) l->b->term.pc_false = l->next;
     l->ended = 1;
 }
 
@@ -1122,6 +1123,8 @@ static void lift_insn(Lift *l) {
     case 0xe8:
         push(l, C64(l, l->next));
         jump(l, l->next + imm(l));
+        l->b->term.hint = IR_HINT_CALL;
+        l->b->term.pc_false = l->next;
         return;
     case 0xe9: case 0xeb:
         jump(l, l->next + imm(l));
