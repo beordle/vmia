@@ -29,7 +29,7 @@ target darwin-x86_64-compat: macos-x86_64-compat
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
-target wasm32-x86_64-worker: core abi host-nommu host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
+target wasm32-x86_64-worker: core abi host-nommu host-wasm abi-x86_64 abi-aarch64 ir ir-x86_64 ir-aarch64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
 target wasm32-aarch64-worker: core abi host-nommu host-wasm abi-aarch64 ir ir-aarch64 wasm-aarch64 cli cli-embed display-kernel display-wasm
 target esp32-x86_64-worker: core abi host-nommu host-esp32 abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode esp32-x86_64
 # tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
@@ -945,6 +945,7 @@ host/win32/shadow_aarch64.c
 [wasm-x86_64]
 worker/wasm_aot_rt.c
 worker/wasm_fast_path.c
+worker/wasm_dual_a64.c
 worker/wasm_x86_64.c
 
 [wasm-aarch64]

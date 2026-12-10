@@ -9,6 +9,15 @@
 
 int kernel_program_prepare(KernelFiles *files, GuestMachine machine, KernelProgram *program) {
     KernelExec *exec = &program->exec;
+    if (machine == GUEST_ANY) {
+        if (exec->contents.size < 20 || exec->contents.data[0] != 0x7f || exec->contents.data[1] != 'E' ||
+            exec->contents.data[2] != 'L' || exec->contents.data[3] != 'F')
+            return -LINUX_ENOEXEC;
+        uint16_t em = (uint16_t)exec->contents.data[18] | ((uint16_t)exec->contents.data[19] << 8);
+        if (em != GUEST_X86_64 && em != GUEST_AARCH64) return -LINUX_ENOEXEC;
+        machine = (GuestMachine)em;
+    }
+    program->machine = machine;
     if (elf_plan_executable(exec->contents.data, exec->contents.size, machine, &program->image)) return -LINUX_ENOEXEC;
     if (!program->image.interpreter) return 0;
     int error = kernel_files_load(files, program->image.interpreter, &program->interpreter_contents,

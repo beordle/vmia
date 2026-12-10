@@ -17,7 +17,7 @@ int64_t kernel_execve(KernelTask *task, KernelFiles *files, const GuestMemory *m
     // A: prepared now, or taken back from B's park.
     if (!kernel_exec_prepared(task, &program)) {
         error = kernel_exec_copy(files, memory, args[0], args[1], args[2], &program.exec);
-        if (!error) error = kernel_program_prepare(files, task->process->machine, &program);
+        if (!error) error = kernel_program_prepare(files, task->process->dual_isa ? GUEST_ANY : task->process->machine, &program);
         if (!error && host->check) error = host->check(context, &program);
     }
     if (!error && kernel_vfork_active(task->process)) {
@@ -41,6 +41,10 @@ int64_t kernel_execve(KernelTask *task, KernelFiles *files, const GuestMemory *m
     guest_fd_close_on_exec(files->table);
     kernel_signal_on_exec(task);
     task->process->vdso_sigreturn = 0; // the new program's vDSO's, which the host sets
+    if (task->process->dual_isa && program.machine) {
+        task->process->machine = program.machine;
+        files->machine = program.machine;
+    }
     error = host->replace(context, task, &program);
     kernel_program_release(&program);
     // The old program is gone and the new one is not there: the process ends, as Linux's force_sigsegv
