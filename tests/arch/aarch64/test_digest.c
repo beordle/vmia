@@ -96,12 +96,12 @@ typedef struct {
 } Kind;
 
 static Kind kinds[] = {
-    {"immutable", 1, 0, 0, 0, 0x3a166b36f272a0d1u, AARCH64_WINDOW_NONE},
-    {"mutable", 0, 0, 0, 0, 0xf2da61a58a6b9427u, AARCH64_WINDOW_NONE},
-    {"low-window", 1, 1, 0, 0, 0xfe3245f564cf139bu, AARCH64_WINDOW_NONE},
+    {"immutable", 1, 0, 0, 0, 0x9129feb71e3fbfc9u, AARCH64_WINDOW_NONE},
+    {"mutable", 0, 0, 0, 0, 0xcaec97bf74dfb39fu, AARCH64_WINDOW_NONE},
+    {"low-window", 1, 1, 0, 0, 0xfba49b9e438a38f7u, AARCH64_WINDOW_NONE},
     {"emulated-lse", 1, 0, 0, 1, 0xc06e7a2a956d908au, AARCH64_WINDOW_NONE},
-    {"ahead-of-time", 1, 0, 1, 0, 0x4311d8c41956c400u, AARCH64_WINDOW_NONE},
-    {"window", 1, 0, 0, 0, 0x731d6f2e274b5809u, AARCH64_WINDOW_LINEAR},
+    {"ahead-of-time", 1, 0, 1, 0, 0xec5d921d78a97c9eu, AARCH64_WINDOW_NONE},
+    {"window", 1, 0, 0, 0, 0x624fde1e701b3520u, AARCH64_WINDOW_LINEAR},
     {"window-4g", 0, 0, 0, 1, 0x05fe05c9ce039e93u, AARCH64_WINDOW_LINEAR_4G},
     {"window-chunked", 1, 0, 0, 1, 0x707773f5be365cfau, AARCH64_WINDOW_CHUNKED},
 };

@@ -49,12 +49,18 @@ const char *guest_cpu_model_check(const GuestCpuModel *m, const GuestCpuModel *h
 #include "../../runtime/arch/aarch64/insn_isa.c"
 #include "../../runtime/arch/aarch64/decode.c"
 
-static int plan_remaps_rd(const RegPlan *p, unsigned rd) {
+static int plan_remaps_rd_access(const RegPlan *p, unsigned rd, unsigned need_access) {
     if (rd == 31u) return 1;
-    for (unsigned i = 0; i < p->count; ++i)
-        if (p->fields[i].shift == 0u && p->fields[i].reg == rd && p->fields[i].access != 0u) return 1;
+    for (unsigned i = 0; i < p->count; ++i) {
+        if (p->fields[i].shift == 0u && p->fields[i].reg == rd) {
+            if (need_access ? ((p->fields[i].access & need_access) == need_access) : (p->fields[i].access != 0u))
+                return 1;
+        }
+    }
     return 0;
 }
+
+static int plan_remaps_rd(const RegPlan *p, unsigned rd) { return plan_remaps_rd_access(p, rd, 0u); }
 
 int main(void) {
     uint32_t insn = nondet_u32();
@@ -134,6 +140,24 @@ int main(void) {
     // 5. Throughout ALL of Group B (op0 = 101x), NOTHING outside 0xd5000000..0xd53fffff may return COPY or PLAIN!
     if (((insn >> 25) & 0xeu) == 0xau && (insn & 0xffc00000u) != 0xd5000000u) {
         __CPROVER_assert(!raw_exec, "Group B non-system space MUST NEVER return COPY or PLAIN");
+    }
+
+    // 6. 1-source PAuth (PACIA/AUTIA/XPACI, 0xdac1xxxx) MUST mark Rd as RU_RW (both read and write).
+    if (!enforced && (insn & 0xffff8000u) == 0xdac10000u) {
+        __CPROVER_assert(d.kind == AARCH64_DECODED_PLAIN && plan_remaps_rd_access(&d.plan, d.rd, RU_RW),
+                         "1-source PAuth MUST remap Rd as RU_RW");
+    }
+
+    // 7. FEAT_LS64 (LD64B/ST64B) & unallocated op0 (0 with bit31=0, 1, 3) MUST trap ILLEGAL.
+    if (!enforced && (insn & 0x3f200c00u) == 0x38200000u) {
+        unsigned o3 = (insn >> 15) & 1u, opc = (insn >> 12) & 7u;
+        if (o3 && opc != 0u && (insn & 0x3ffffc00u) != 0x38bfc000u) {
+            __CPROVER_assert(d.kind == AARCH64_DECODED_ILLEGAL, "FEAT_LS64 8-reg op MUST trap ILLEGAL");
+        }
+    }
+    unsigned op0 = (insn >> 25) & 0xfu;
+    if (!enforced && ((op0 == 0u && !(insn >> 31)) || op0 == 1u || op0 == 3u)) {
+        __CPROVER_assert(d.kind == AARCH64_DECODED_ILLEGAL, "Unallocated op0 (UDF/0001/0011) MUST trap ILLEGAL");
     }
 
     return 0;
