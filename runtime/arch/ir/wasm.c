@@ -1957,7 +1957,7 @@ static void cfg_terminator(Fn *f) {
 // CFG_MAX_OPS) where every kept block can reach `blocks[index]` along intra-module edges.
 static size_t build_loop_cfg(const Fn *f, size_t index, const IrBlock *out[CFG_MAX]) {
     const IrBlock *root = f->blocks[index];
-    if (root->bulk.kind != IR_BULK_NONE) return 0;
+    if (root->bulk.kind != IR_BULK_NONE || root->native_fn) return 0;
     // Single-block self-loop is already emitted tighter without br_table.
     if (root->term.kind == IR_TERM_BRANCH && root->term.pc == root->pc) return 0;
 
@@ -2038,11 +2038,11 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         trace[0] = blocks[index];
         while (ntrace < TRACE_MAX) {
             const IrBlock *last = trace[ntrace - 1];
-            if (last->term.kind != IR_TERM_JUMP || last->bulk.kind != IR_BULK_NONE) break;
+            if (last->term.kind != IR_TERM_JUMP || last->bulk.kind != IR_BULK_NONE || last->native_fn) break;
             int64_t to = block_at(&f, last->term.pc);
             if (to < 0) break;
             const IrBlock *next = blocks[to];
-            if (next->bulk.kind != IR_BULK_NONE) break;
+            if (next->bulk.kind != IR_BULK_NONE || next->native_fn) break;
             int seen = 0;
             for (size_t t = 0; t < ntrace; ++t)
                 if (trace[t] == next) seen = 1;
@@ -2179,6 +2179,29 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                     op(&f, OP_END);
                     if (self_loop && trace[0]->bulk.kind != IR_BULK_NONE) emit_bulk_rep(&f, &trace[0]->bulk);
                     get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+                    if (trace[0]->native_fn) {
+                        // Fallback-safe host native intrinsic (memcpy/memset/memmove/memcmp/strlen):
+                        // Helper returns 1 if handled (RAX/RSP/RIP updated in state), else 0 to fall
+                        // through to exact original x86 instructions (faults / COW / edge cases).
+                        hot_flush(&f, f.hot_dirty);
+                        f.hot_dirty = 0;
+                        i32c(&f, 0x1000 + (trace[0]->native_fn & 0x0f));
+                        get(&f, f.state);
+                        i64c(&f, (uint64_t)(trace[0]->native_fn >> 4));
+                        i64c(&f, 0);
+                        i64c(&f, 0);
+                        op(&f, OP_CALL);
+                        uleb(out, FN_HELPER);
+                        op(&f, OP_I64_EQZ);
+                        op(&f, OP_I32_EQZ);
+                        if_(&f, T_EMPTY);
+                        if (f.nhot) hot_reload(&f, (1u << f.nhot) - 1), f.hot_dirty = 0;
+                        get(&f, f.state);
+                        mem(&f, OP_I64_LOAD, trace[0]->guest->pc_offset);
+                        set(&f, f.t64[1]);
+                        jump_indirect(&f, f.t64[1], IR_HINT_RETURN, 0);
+                        op(&f, OP_END);
+                    }
                 } else {
                     get(&f, L_FUEL), i32c(&f, (int32_t)ntrace), op(&f, OP_I32_LT_S);
                     if_(&f, T_EMPTY);

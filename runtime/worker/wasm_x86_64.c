@@ -283,12 +283,19 @@ enum {
     AOT_MAPPING_IMAGES = 256, // the images a mapping looks in: base + incremental JIT chunks
 };
 
+typedef struct {
+    uint32_t off;
+    uint8_t native_fn;
+} AotIntrinsic;
+
 typedef struct AotMapping {
     ShadowShareRegionKey key;
     // Its bytes as the guest maps them, where they stay unchanged while the instance runs (an image
     // the embedder handed over, or a copy): `source_size` of them, zeros after. NULL: not known.
     const unsigned char *source;
     uint64_t source_size;
+    AotIntrinsic intrinsics[8];
+    uint8_t intrinsic_count;
     // The images that have it (as of aot.generation): which, and its region's number there.
     uint32_t generation, found_count;
     struct {
@@ -331,6 +338,8 @@ typedef struct {
         uint32_t target_off;
         uint32_t hits;
     } ic[64]; // monomorphic indirect-call/jump target feedback
+    AotIntrinsic intrinsics[8];
+    uint8_t intrinsic_count;
 } AotProfileRegion;
 
 static struct {
@@ -507,9 +516,142 @@ WASM_EXPORT("vmia_aot_ready") void vmia_aot_ready(uint32_t module, uint32_t base
     aot.loaded += base != 0;
 }
 
+static WasmProcess *aot_running; // the process whose code runs now (aot_run)
+
+// Fallback-safe host native intrinsics for libc/msvcrt memcpy, memset, memmove, memcmp, strlen.
+// Returns 1 if completed (RAX/EAX, RSP/ESP, RIP updated), or 0 without modifying guest state/memory
+// so the caller falls through to the exact original x86 instructions on any fault/COW/edge case.
+static uint64_t aot_native_intrinsic(WasmProcess *self, X86CpuState *s, uint32_t kind, unsigned abi) {
+    if (!self || !s || worker.lazy_pending) return 0;
+    const GuestMemory *mm = &self->space.memory;
+    uint64_t a0 = 0, a1 = 0, a2 = 0, ret_pc = 0, new_sp = 0;
+    if (abi == (IR_NATIVE_ABI_SYSV64 >> 4)) {
+        a0 = s->gpr[7], a1 = s->gpr[6], a2 = s->gpr[2];
+        if (guest_copy_in(mm, s->gpr[4], &ret_pc, 8)) return 0;
+        new_sp = s->gpr[4] + 8;
+    } else if (abi == (IR_NATIVE_ABI_CDECL32 >> 4)) {
+        uint32_t stk[4] = {0};
+        size_t need = (kind == IR_NATIVE_STRLEN) ? 8 : 16;
+        if (guest_copy_in(mm, (uint32_t)s->gpr[4], stk, need)) return 0;
+        ret_pc = stk[0], a0 = stk[1], a1 = stk[2], a2 = stk[3];
+        new_sp = (uint32_t)(s->gpr[4] + 4);
+    } else if (abi == (IR_NATIVE_ABI_WIN64 >> 4)) {
+        a0 = s->gpr[1], a1 = s->gpr[2], a2 = s->gpr[8];
+        if (guest_copy_in(mm, s->gpr[4], &ret_pc, 8)) return 0;
+        new_sp = s->gpr[4] + 8;
+    } else {
+        return 0;
+    }
+
+    uint64_t ret_val = a0;
+    switch (kind) {
+    case IR_NATIVE_MEMCPY:
+    case IR_NATIVE_MEMMOVE: {
+        uint64_t dst = a0, src = a1, n = a2;
+        if (n > (UINT64_C(64) << 20)) return 0;
+        if (n && dst != src) {
+            if (guest_memory_prefix(mm, (GuestAddress){dst}, (size_t)n, GUEST_READ | GUEST_WRITE) != (size_t)n ||
+                guest_memory_prefix(mm, (GuestAddress){src}, (size_t)n, GUEST_READ) != (size_t)n || worker.lazy_pending)
+                return 0;
+            if (dst < src || dst >= src + n) {
+                for (size_t done = 0; done < (size_t)n;) {
+                    size_t pd = guest_memory_piece(mm, dst + done, (size_t)n - done);
+                    size_t ps = guest_memory_piece(mm, src + done, (size_t)n - done);
+                    size_t chunk = pd < ps ? pd : ps;
+                    if (!chunk) return 0;
+                    memmove(guest_memory_data(mm, dst + done), guest_memory_data(mm, src + done), chunk);
+                    done += chunk;
+                }
+            } else {
+                for (size_t rem = (size_t)n; rem > 0;) {
+                    size_t off_d = (size_t)((dst + rem - 1) & 0xfffu) + 1;
+                    size_t off_s = (size_t)((src + rem - 1) & 0xfffu) + 1;
+                    size_t step = off_d < off_s ? off_d : off_s;
+                    if (step > rem) step = rem;
+                    size_t at = rem - step;
+                    size_t pd = guest_memory_piece(mm, dst + at, step);
+                    size_t ps = guest_memory_piece(mm, src + at, step);
+                    if (pd < step || ps < step) return 0;
+                    memmove(guest_memory_data(mm, dst + at), guest_memory_data(mm, src + at), step);
+                    rem = at;
+                }
+            }
+        }
+        ret_val = dst;
+        break;
+    }
+    case IR_NATIVE_MEMSET: {
+        uint64_t dst = a0, n = a2;
+        int ch = (int)(a1 & 0xffu);
+        if (n > (UINT64_C(64) << 20)) return 0;
+        if (n) {
+            if (guest_memory_prefix(mm, (GuestAddress){dst}, (size_t)n, GUEST_READ | GUEST_WRITE) != (size_t)n ||
+                worker.lazy_pending)
+                return 0;
+            for (size_t done = 0; done < (size_t)n;) {
+                size_t chunk = guest_memory_piece(mm, dst + done, (size_t)n - done);
+                if (!chunk) return 0;
+                memset(guest_memory_data(mm, dst + done), ch, chunk);
+                done += chunk;
+            }
+        }
+        ret_val = dst;
+        break;
+    }
+    case IR_NATIVE_MEMCMP: {
+        uint64_t p1 = a0, p2 = a1, n = a2;
+        if (n > (UINT64_C(64) << 20)) return 0;
+        int diff = 0;
+        if (n && p1 != p2) {
+            if (guest_memory_prefix(mm, (GuestAddress){p1}, (size_t)n, GUEST_READ) != (size_t)n ||
+                guest_memory_prefix(mm, (GuestAddress){p2}, (size_t)n, GUEST_READ) != (size_t)n || worker.lazy_pending)
+                return 0;
+            for (size_t done = 0; done < (size_t)n;) {
+                size_t l1 = guest_memory_piece(mm, p1 + done, (size_t)n - done);
+                size_t l2 = guest_memory_piece(mm, p2 + done, (size_t)n - done);
+                size_t chunk = l1 < l2 ? l1 : l2;
+                if (!chunk) return 0;
+                diff = memcmp(guest_memory_data(mm, p1 + done), guest_memory_data(mm, p2 + done), chunk);
+                if (diff) break;
+                done += chunk;
+            }
+        }
+        ret_val = (uint64_t)(int64_t)diff;
+        break;
+    }
+    case IR_NATIVE_STRLEN: {
+        uint64_t p = a0;
+        size_t len = 0;
+        int found = 0;
+        while (len < (16u << 20)) {
+            size_t avail = guest_memory_piece_prefix(mm, (GuestAddress){p + len}, 65536, GUEST_READ);
+            if (!avail || worker.lazy_pending) return 0;
+            const unsigned char *h = guest_memory_data(mm, p + len);
+            const unsigned char *nul = memchr(h, 0, avail);
+            if (nul) {
+                len += (size_t)(nul - h);
+                found = 1;
+                break;
+            }
+            len += avail;
+        }
+        if (!found) return 0;
+        ret_val = len;
+        break;
+    }
+    default: return 0;
+    }
+    s->gpr[0] = (abi == (IR_NATIVE_ABI_CDECL32 >> 4)) ? (uint32_t)ret_val : ret_val;
+    s->gpr[4] = new_sp;
+    s->rip = ret_pc;
+    return 1;
+}
+
 // The modules' imports "vmia" "helper", "vmia" "op" and "vmia" "access" (arch/ir/wasm.h).
 WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c) {
     if (aot.stats) ++aot.helpers;
+    if (id >= 0x1000 && id < 0x1008)
+        return aot_native_intrinsic(aot_running, (X86CpuState *)(uintptr_t)state, id - 0x1000, (unsigned)a);
     const IrHelper *helper = id < x86_ir_guest.helper_count ? x86_ir_guest.helpers[id] : NULL;
     return helper ? helper->fn((void *)(uintptr_t)state, a, b, c) : 0;
 }
@@ -517,9 +659,6 @@ WASM_EXPORT("vmia_aot_op") uint64_t vmia_aot_op(uint32_t opcode, uint64_t a, uin
     if (aot.stats) ++aot.ops;
     return ir_wasm_op(opcode, a, b, c);
 }
-// A write to memory that is not the process's own yet (copy on write) is made its own here, and the
-// access then goes on, without leaving the image's code.
-static WasmProcess *aot_running; // the process whose code runs now (aot_run)
 static void aot_cache_band(IrWasmContext *wasm, const WasmSpace *space, uint64_t address) {
     uint64_t base = 0;
     const uintptr_t *load = NULL, *store = NULL;
@@ -632,6 +771,143 @@ static AotProfileRegion *profile_region_add(const ShadowShareRegionKey *key) {
     return region;
 }
 
+static uint16_t rd_u16(const unsigned char *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t rd_u32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t rd_u64(const unsigned char *p) { return (uint64_t)rd_u32(p) | ((uint64_t)rd_u32(p + 4) << 32); }
+
+static uint8_t match_intrinsic_name(const char *name) {
+    if (!strcmp(name, "memcpy") || !strcmp(name, "__memcpy_sse2_unaligned") ||
+        !strcmp(name, "__memcpy_sse2_unaligned_erms"))
+        return IR_NATIVE_MEMCPY;
+    if (!strcmp(name, "memset") || !strcmp(name, "__memset_sse2_unaligned") ||
+        !strcmp(name, "__memset_sse2_unaligned_erms"))
+        return IR_NATIVE_MEMSET;
+    if (!strcmp(name, "memmove") || !strcmp(name, "__memmove_sse2_unaligned") ||
+        !strcmp(name, "__memmove_sse2_unaligned_erms"))
+        return IR_NATIVE_MEMMOVE;
+    if (!strcmp(name, "memcmp") || !strcmp(name, "__memcmp_sse2") || !strcmp(name, "__memcmp_sse4_1"))
+        return IR_NATIVE_MEMCMP;
+    if (!strcmp(name, "strlen") || !strcmp(name, "__strlen_sse2")) return IR_NATIVE_STRLEN;
+    return IR_NATIVE_NONE;
+}
+
+// Scans ELF64 .dynsym or PE32/PE32+ Export Directory in a mapped file to locate standard libc/msvcrt
+// memcpy/memset/memmove/memcmp/strlen entry points inside [start, start + size).
+static void scan_native_intrinsics(const unsigned char *f, uint64_t flen, uint64_t start, uint64_t size,
+                                   uint64_t offset, AotMapping *mapping) {
+    if (!f || flen < 64) return;
+    if (f[0] == 0x7f && f[1] == 'E' && f[2] == 'L' && f[3] == 'F' && f[4] == 2 && f[5] == 1 && rd_u16(f + 18) == 62) {
+        // ELF64 x86-64: compute load bias from PT_LOAD containing `offset`, then scan SHT_DYNSYM.
+        uint64_t phoff = rd_u64(f + 32), shoff = rd_u64(f + 40);
+        uint16_t phent = rd_u16(f + 54), phnum = rd_u16(f + 56), shent = rd_u16(f + 58), shnum = rd_u16(f + 60);
+        if (!shoff || shent < 64 || shoff + (uint64_t)shnum * shent > flen) return;
+        uint64_t bias = start - offset;
+        if (phoff && phent >= 56 && phoff + (uint64_t)phnum * phent <= flen) {
+            for (uint16_t i = 0; i < phnum; ++i) {
+                const unsigned char *ph = f + phoff + (uint64_t)i * phent;
+                if (rd_u32(ph) != 1) continue; // PT_LOAD
+                uint64_t po = rd_u64(ph + 8), pv = rd_u64(ph + 16), pf = rd_u64(ph + 32);
+                if (offset >= po && offset < po + pf) {
+                    bias = start - (pv + (offset - po));
+                    break;
+                }
+            }
+        }
+        for (uint16_t i = 0; i < shnum; ++i) {
+            const unsigned char *sh = f + shoff + (uint64_t)i * shent;
+            if (rd_u32(sh + 4) != 11) continue; // SHT_DYNSYM
+            uint64_t sym_off = rd_u64(sh + 24), sym_sz = rd_u64(sh + 32), entsz = rd_u64(sh + 56);
+            uint32_t link = rd_u32(sh + 40);
+            if (!entsz || entsz < 24 || sym_off + sym_sz > flen || link >= shnum) continue;
+            const unsigned char *str_sh = f + shoff + (uint64_t)link * shent;
+            uint64_t str_off = rd_u64(str_sh + 24), str_sz = rd_u64(str_sh + 32);
+            if (str_off + str_sz > flen) continue;
+            const char *strs = (const char *)(f + str_off);
+            for (uint64_t pos = 0; pos + 24 <= sym_sz && mapping->intrinsic_count < 8; pos += entsz) {
+                const unsigned char *sym = f + sym_off + pos;
+                uint32_t name_off = rd_u32(sym);
+                uint8_t info = sym[4];
+                uint64_t val = rd_u64(sym + 8);
+                if ((info & 0xf) != 2 || !val || name_off >= str_sz) continue; // STT_FUNC
+                if (!memchr(strs + name_off, 0, (size_t)(str_sz - name_off))) continue;
+                uint8_t kind = match_intrinsic_name(strs + name_off);
+                if (!kind) continue;
+                uint64_t pc = bias + val;
+                if (pc >= start && pc < start + size) {
+                    mapping->intrinsics[mapping->intrinsic_count++] =
+                        (AotIntrinsic){.off = (uint32_t)(pc - start), .native_fn = (uint8_t)(kind | IR_NATIVE_ABI_SYSV64)};
+                }
+            }
+        }
+        return;
+    }
+    if (f[0] == 'M' && f[1] == 'Z') {
+        // PE32 / PE32+: parse Export Directory and map RVAs to guest addresses.
+        uint32_t pe = rd_u32(f + 0x3c);
+        if (pe + 24 > flen || memcmp(f + pe, "PE\0\0", 4) != 0) return;
+        uint16_t machine = rd_u16(f + pe + 4), nsec = rd_u16(f + pe + 6), optsz = rd_u16(f + pe + 20);
+        uint8_t abi = (machine == 0x014c) ? IR_NATIVE_ABI_CDECL32
+                    : (machine == 0x8664) ? IR_NATIVE_ABI_WIN64
+                                          : 0xff;
+        if (abi == 0xff || pe + 24 + optsz + (uint64_t)nsec * 40 > flen) return;
+        uint32_t opt = pe + 24;
+        uint16_t magic = rd_u16(f + opt);
+        uint32_t exp_dd = (magic == 0x10b) ? (opt + 96) : (magic == 0x20b) ? (opt + 112) : 0;
+        if (!exp_dd || exp_dd + 8 > opt + optsz) return;
+        uint32_t exp_rva = rd_u32(f + exp_dd);
+        if (!exp_rva) return;
+        const unsigned char *secs = f + opt + optsz;
+        uint64_t bias = start - offset;
+        uint64_t exp_foff = 0;
+        for (uint16_t i = 0; i < nsec; ++i) {
+            const unsigned char *sc = secs + (uint64_t)i * 40;
+            uint32_t va = rd_u32(sc + 12), rsz = rd_u32(sc + 16), raw = rd_u32(sc + 20);
+            if (offset >= raw && offset < (uint64_t)raw + rsz) bias = start - ((uint64_t)va + (offset - raw));
+            if (exp_rva >= va && exp_rva < va + rsz) exp_foff = (uint64_t)raw + (exp_rva - va);
+        }
+        if (!exp_foff || exp_foff + 40 > flen) return;
+        uint32_t nnames = rd_u32(f + exp_foff + 24), f_rva = rd_u32(f + exp_foff + 28),
+                 n_rva = rd_u32(f + exp_foff + 32), o_rva = rd_u32(f + exp_foff + 36);
+        uint64_t f_off = 0, n_off = 0, o_off = 0;
+        for (uint16_t i = 0; i < nsec; ++i) {
+            const unsigned char *sc = secs + (uint64_t)i * 40;
+            uint32_t va = rd_u32(sc + 12), rsz = rd_u32(sc + 16), raw = rd_u32(sc + 20);
+            if (f_rva >= va && f_rva < va + rsz) f_off = (uint64_t)raw + (f_rva - va);
+            if (n_rva >= va && n_rva < va + rsz) n_off = (uint64_t)raw + (n_rva - va);
+            if (o_rva >= va && o_rva < va + rsz) o_off = (uint64_t)raw + (o_rva - va);
+        }
+        if (!f_off || !n_off || !o_off || n_off + (uint64_t)nnames * 4 > flen || o_off + (uint64_t)nnames * 2 > flen)
+            return;
+        for (uint32_t i = 0; i < nnames && mapping->intrinsic_count < 8; ++i) {
+            uint32_t nm_rva = rd_u32(f + n_off + (uint64_t)i * 4);
+            uint64_t nm_off = 0;
+            for (uint16_t s = 0; s < nsec; ++s) {
+                const unsigned char *sc = secs + (uint64_t)s * 40;
+                uint32_t va = rd_u32(sc + 12), rsz = rd_u32(sc + 16), raw = rd_u32(sc + 20);
+                if (nm_rva >= va && nm_rva < va + rsz) {
+                    nm_off = (uint64_t)raw + (nm_rva - va);
+                    break;
+                }
+            }
+            if (!nm_off || nm_off >= flen) continue;
+            const char *nm = (const char *)(f + nm_off);
+            if (!memchr(nm, 0, (size_t)(flen - nm_off))) continue;
+            uint8_t kind = match_intrinsic_name(nm);
+            if (!kind) continue;
+            uint16_t ord = rd_u16(f + o_off + (uint64_t)i * 2);
+            if (f_off + (uint64_t)ord * 4 + 4 > flen) continue;
+            uint32_t fn_rva = rd_u32(f + f_off + (uint64_t)ord * 4);
+            uint64_t pc = bias + fn_rva;
+            if (pc >= start && pc < start + size) {
+                mapping->intrinsics[mapping->intrinsic_count++] =
+                    (AotIntrinsic){.off = (uint32_t)(pc - start), .native_fn = (uint8_t)(kind | abi)};
+            }
+        }
+    }
+}
+
 static void code_mapped(void *context, uint64_t start, uint64_t size, const void *contents, uint64_t length,
                         uint64_t offset) {
     WasmProcess *self = context;
@@ -644,6 +920,7 @@ static void code_mapped(void *context, uint64_t start, uint64_t size, const void
     digest_of(contents, length, content.sha256);
     AotMapping mapping = {.key = shadow_share_content_key(&content, start, size, offset),
                           .generation = aot.generation - 1};
+    scan_native_intrinsics((const unsigned char *)contents, length, start, size, offset, &mapping);
     // Its bytes, for a translation of it made while the instance runs: an image's stay where they are;
     // another file's are copied, once a content and place (a file of the upper layer may change).
     if (aot.profiling) {
@@ -785,6 +1062,10 @@ static void profile_block(WasmProcess *self, uint64_t pc, int compat) {
     AotProfileRegion *region = profile_region(&m->key);
     if (!region && !(region = profile_region_add(&m->key))) return;
     if (!region->source) region->source = m->source, region->source_size = m->source_size;
+    if (!region->intrinsic_count && m->intrinsic_count) {
+        memcpy(region->intrinsics, m->intrinsics, m->intrinsic_count * sizeof(m->intrinsics[0]));
+        region->intrinsic_count = m->intrinsic_count;
+    }
     ++region->hits;
     if (unit_set_has(region, offset)) return;
     if (region->count == region->capacity) {
@@ -836,7 +1117,14 @@ static size_t region_units(const AotProfileRegion *region, size_t from, size_t t
         uint32_t slot = (off >> 2) & 63u;
         uint64_t ic_target =
             (region->ic[slot].site_off == off && region->ic[slot].hits >= 4) ? region->ic[slot].target_off : 0;
-        out[i - from] = (ShadowAotProfileUnit){.key = region->key, .offset = off, .ic_target = ic_target};
+        uint8_t native_fn = 0;
+        for (uint8_t k = 0; k < region->intrinsic_count; ++k)
+            if (region->intrinsics[k].off == off) {
+                native_fn = region->intrinsics[k].native_fn;
+                break;
+            }
+        out[i - from] = (ShadowAotProfileUnit){
+            .key = region->key, .offset = off, .ic_target = ic_target, .native_fn = native_fn};
     }
     return to - from;
 }

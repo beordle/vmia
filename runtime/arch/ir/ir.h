@@ -216,6 +216,18 @@ enum { IR_BLOCK_RANGES = 8 };
 
 enum { IR_BULK_NONE = 0, IR_BULK_FILL = 1, IR_BULK_COPY = 2 };
 
+enum {
+    IR_NATIVE_NONE = 0,
+    IR_NATIVE_MEMCPY = 1,
+    IR_NATIVE_MEMSET = 2,
+    IR_NATIVE_MEMMOVE = 3,
+    IR_NATIVE_MEMCMP = 4,
+    IR_NATIVE_STRLEN = 5,
+    IR_NATIVE_ABI_SYSV64 = 0 << 4,
+    IR_NATIVE_ABI_CDECL32 = 1 << 4,
+    IR_NATIVE_ABI_WIN64 = 2 << 4,
+};
+
 // Optional bulk-memory fast-path hint for self-looping string blocks (e.g. REP STOS/MOVS).
 typedef struct IrBulkRep {
     uint8_t kind;       // IR_BULK_*
@@ -244,7 +256,8 @@ typedef struct IrBlock {
     IrTerm term;
     IrBulkRep bulk;
     uint32_t op_cap, insn_cap;
-    uint8_t compat; // 1 when guest addresses are 32-bit (< 4 GiB)
+    uint8_t compat;    // 1 when guest addresses are 32-bit (< 4 GiB)
+    uint8_t native_fn; // IR_NATIVE_* | IR_NATIVE_ABI_* for libc/msvcrt intrinsic fast path
     int oom; // an allocation failed: the block is not usable
 } IrBlock;
 
