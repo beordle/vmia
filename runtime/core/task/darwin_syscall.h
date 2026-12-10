@@ -262,6 +262,13 @@ typedef struct {
     uint32_t last_activity_id;
     struct Instance *memory_instance;
     struct DarwinSurface *surfaces;
+    struct {
+        uint32_t wake_port;
+        uint32_t queue_size;
+        uint64_t queue_addr;
+        uint64_t last_raw;
+        int has_last;
+    } hid_queues[2]; // [0] = pointer, [1] = keyboard
     struct DarwinSandboxReference *sandbox_references;
     uint64_t last_sandbox_reference;
     unsigned sandbox_reference_count;

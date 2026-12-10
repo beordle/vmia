@@ -231,6 +231,7 @@ void instance_jobs_pointer(InstanceJobs *jobs, uint32_t x, uint32_t y, uint32_t 
     KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
     if (!shared) return;
     atomic_store(&shared->darwin_pointer, x | ((uint64_t)y << 16) | ((uint64_t)(buttons & 0xffffffu) << 32));
+    atomic_fetch_add_explicit(&shared->channels.activity_seq, 1, memory_order_release);
     host_memory_unmap(shared, sizeof(*shared));
 }
 
@@ -238,6 +239,7 @@ void instance_jobs_keyboard(InstanceJobs *jobs, uint64_t report) {
     KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
     if (!shared) return;
     atomic_store(&shared->darwin_keyboard, report);
+    atomic_fetch_add_explicit(&shared->channels.activity_seq, 1, memory_order_release);
     host_memory_unmap(shared, sizeof(*shared));
 }
 
