@@ -423,8 +423,29 @@ static int walk_again(const DirFs *fs, KernelFsNode dir, const char *path, Walk 
 
 // ---- File system operations -----------------------------------------------------------------
 
+#ifdef __APPLE__
+static void apply_dir_flags_fd(int fd, KernelStat *out) {
+    uint32_t value = 0;
+    ssize_t got = fgetxattr(fd, "user.vmia.dirflags", &value, sizeof(value), 0, 0);
+    if (got == (ssize_t)sizeof(value))
+        out->file_flags = value & (KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT);
+}
+
+static void apply_dir_flags_at(int parent, const char *name, int nofollow, KernelStat *out) {
+    if (!strcmp(name, ".")) {
+        apply_dir_flags_fd(parent, out);
+        return;
+    }
+    int fd = sys_openat(parent, name, DIRECTORY_FLAGS | (nofollow ? O_NOFOLLOW : 0), 0);
+    if (fd >= 0) {
+        apply_dir_flags_fd(fd, out);
+        close(fd);
+    }
+}
+#endif
+
 static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
-    (void)opaque;
+    DirFs *fs = opaque;
     int parent = (int)dir.handle;
     struct stat status;
     if (sys_fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW)) return failure();
@@ -434,8 +455,17 @@ static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelSta
         // One name below a directory of the file system, not a link: still inside the root.
         int fd = sys_openat(parent, name, DIRECTORY_FLAGS | O_NOFOLLOW, 0);
         if (fd < 0) return failure();
+#ifdef __APPLE__
+        if (fs->confined) apply_dir_flags_fd(fd, out);
+#endif
         *child = (KernelFsNode){.handle = (uintptr_t)fd};
     }
+#ifdef __APPLE__
+    else if (fs->confined && S_ISDIR(status.st_mode)) {
+        apply_dir_flags_at(parent, name, 1, out);
+    }
+#endif
+    (void)fs;
     return 0;
 }
 
@@ -641,6 +671,10 @@ static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollo
     if (!error) {
         host_stat_to_kernel(&status, out);
         if (status.st_uid == getuid()) host_owner_apply_at(walk_top(&walk), walk.name, walk.nofollow, out);
+#ifdef __APPLE__
+        if (fs->confined && S_ISDIR(status.st_mode))
+            apply_dir_flags_at(walk_top(&walk), walk.name, walk.nofollow, out);
+#endif
     }
     walk_close(&walk);
     return error;

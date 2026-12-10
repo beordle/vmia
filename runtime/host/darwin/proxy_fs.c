@@ -384,6 +384,8 @@ int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *in
                   const char *root_url, KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX],
                   DarwinBootCode *boot_code) {
     *plan = (KernelMountPlan){.dirs = dirs};
+    int direct = getenv("ELFRUN_UNSANDBOXED") != NULL;
+    if (direct) umask(0);
     unsigned count = 1;
     for (unsigned mount = 0; mount < count; ++mount) {
         RootfsReply reply = {0};
@@ -471,15 +473,32 @@ int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *in
         }
         if (received_fd >= 0) close(received_fd);
         unsigned flags = given & ROOTFS_WRITABLE ? 0 : KERNEL_MOUNT_READ_ONLY;
-        if (mount == 0 && (flags & KERNEL_MOUNT_READ_ONLY)) {
-            KernelStat status;
-            if (!fs_stat(&fs[mount], ROOT_NODE, "", 0, &status)) {
-                fs[mount].has_root_device = 1;
-                fs[mount].root_device = status.dev;
+        KernelFsLayer layer;
+        if (direct && reply.mounts.host_path[0] &&
+            !dir_fs_init(&fs[mount].direct, reply.mounts.host_path, block)) {
+            fs[mount].is_direct = 1;
+            KernelFsNode root = dir_fs_root(&fs[mount].direct);
+            if (mount == 0 && (flags & KERNEL_MOUNT_READ_ONLY)) {
+                KernelStat status;
+                if (!dir_fs_ops.stat(&fs[mount].direct, root, "", 0, &status)) {
+                    fs[mount].has_root_device = 1;
+                    fs[mount].root_device = status.dev;
+                }
             }
+            kernel_hostfs_init(&fs[mount].host, &dir_fs_hostfs, &fs[mount].direct, root, instance, block);
+            fs[mount].direct.hostfs = &fs[mount].host;
+            layer = (KernelFsLayer){kernel_hostfs_ops(&fs[mount].host), &fs[mount].host, root};
+        } else {
+            if (mount == 0 && (flags & KERNEL_MOUNT_READ_ONLY)) {
+                KernelStat status;
+                if (!fs_stat(&fs[mount], ROOT_NODE, "", 0, &status)) {
+                    fs[mount].has_root_device = 1;
+                    fs[mount].root_device = status.dev;
+                }
+            }
+            kernel_hostfs_init(&fs[mount].host, &proxy_fs_hostfs, &fs[mount], ROOT_NODE, instance, block);
+            layer = (KernelFsLayer){kernel_hostfs_ops(&fs[mount].host), &fs[mount].host, ROOT_NODE};
         }
-        kernel_hostfs_init(&fs[mount].host, &proxy_fs_hostfs, &fs[mount], ROOT_NODE, instance, block);
-        KernelFsLayer layer = {kernel_hostfs_ops(&fs[mount].host), &fs[mount].host, ROOT_NODE};
         if (given & ROOTFS_IMMUTABLE) {
             int error = kernel_indexfs_init_layer(&fs[mount].index, layer);
             if (error) return error;

@@ -848,8 +848,26 @@ static int file_stat(void *object, KernelStat *out) {
     } else {
         host_owner_apply_at(fd, ".", 0, out);
     }
+#ifdef __APPLE__
+    if (S_ISDIR(host.st_mode)) {
+        uint32_t dirflags = 0;
+        ssize_t got = fgetxattr(fd, "user.vmia.dirflags", &dirflags, sizeof(dirflags), 0, 0);
+        if (got == (ssize_t)sizeof(dirflags))
+            out->file_flags = dirflags & (KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT);
+    }
+#endif
     return 0;
 }
+
+#ifdef __APPLE__
+static int64_t file_getxattr(void *object, const char *name, void *out, size_t size) {
+    const HostFile *file = object;
+    if (!name || !*name || strlen(name) > XATTR_MAXNAMELEN) return -LINUX_EINVAL;
+    if (!strncmp(name, "user.vmia.", sizeof("user.vmia.") - 1)) return -LINUX_ENODATA;
+    ssize_t got = fgetxattr(file->fd, name, size ? out : NULL, size, 0, 0);
+    return got < 0 ? -linux_errno_from_posix(errno) : (int64_t)got;
+}
+#endif
 
 #ifdef __linux__
 static int file_is_anon_pipe(const HostFile *file) {
@@ -1497,6 +1515,9 @@ const KernelFileOps host_file_ops = {
     .chmod = file_chmod,
     .chown = file_chown,
     .utimens = file_utimens,
+#ifdef __APPLE__
+    .getxattr = file_getxattr,
+#endif
     .flock = file_flock,
     .lock = file_lock,
     .held_locks = file_held_locks,

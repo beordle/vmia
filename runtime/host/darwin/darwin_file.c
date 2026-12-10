@@ -13,6 +13,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -658,7 +659,12 @@ int darwin_memfd_file(int fd, const char *name, uint32_t seals, GuestFdResource 
 }
 
 const void *darwin_file_owner(const GuestFdResource *file) {
-    return file->ops == &darwin_file_ops ? proxy_of(file->metadata) : NULL;
+    if (file->ops == &darwin_file_ops) return proxy_of(file->metadata);
+    if (file->ops == &host_file_ops) {
+        const void *dir = host_file_owner(file);
+        if (dir) return (const char *)dir - offsetof(ProxyFs, direct);
+    }
+    return NULL;
 }
 
 int darwin_file_poll_fd(const GuestFdResource *file) {
@@ -666,6 +672,7 @@ int darwin_file_poll_fd(const GuestFdResource *file) {
 }
 
 int darwin_file_mappable(const GuestFdResource *file) {
+    if (file->ops == &host_file_ops) return host_file_fd(file);
     if (file->ops != &darwin_file_ops || path_only(file->metadata)) return -1;
     return file->kind == GUEST_FILE_NATIVE || file->kind == GUEST_FILE_STREAM ? (int)file->handle : -1;
 }

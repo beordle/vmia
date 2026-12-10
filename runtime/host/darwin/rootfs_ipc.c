@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -285,6 +286,8 @@ static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes
         if (request.flags < fs->count) {
             reply->mounts.flags = fs->mounts[request.flags].flags;
             strcpy(reply->mounts.prefix, fs->mounts[request.flags].prefix);
+            snprintf(reply->mounts.host_path, sizeof(reply->mounts.host_path), "%s",
+                     fs->mounts[request.flags].dir.host_path);
             if ((fs->mounts[request.flags].flags & ROOTFS_PACK) && fs->mounts[request.flags].pack_fd >= 0) {
                 int duped = fcntl(fs->mounts[request.flags].pack_fd, F_DUPFD_CLOEXEC, 0);
                 if (duped < 0) return linux_errno_from_posix(errno);
