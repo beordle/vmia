@@ -105,6 +105,19 @@ static int role_boot_darwin(int argc, char **argv) {
                 int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
                 if (fd >= 0) close(fd);
             }
+            // Isolate host-installed third-party LaunchDaemons/LaunchAgents when reusing host /
+            // as read-only lower (keeps /System/Library/Launch* intact).
+            if (snprintf(path, sizeof(path), "%s/Library", upper) < (int)sizeof(path)) (void)mkdir(path, 0755);
+            const char *host_launch_dirs[2] = {"LaunchDaemons", "LaunchAgents"};
+            for (int d = 0; d < 2; ++d) {
+                if (snprintf(path, sizeof(path), "%s/Library/%s", upper, host_launch_dirs[d]) < (int)sizeof(path))
+                    (void)mkdir(path, 0755);
+                if (snprintf(path, sizeof(path), "%s/Library/%s/.wh..wh..opq", upper, host_launch_dirs[d]) <
+                    (int)sizeof(path)) {
+                    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+                    if (fd >= 0) close(fd);
+                }
+            }
         }
     }
     if (!getenv("ELFRUN_GRAPHICS")) setenv("ELFRUN_GRAPHICS", "1", 0);
