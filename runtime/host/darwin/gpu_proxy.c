@@ -527,6 +527,16 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
                 memcpy(cmd, &bt, sizeof(bt));
             }
             break;
+        case VMIA_GPU_CMD_BLIT_COPY_BUF_TO_TEX:
+        case VMIA_GPU_CMD_BLIT_COPY_TEX_TO_BUF:
+            if (hdr.size >= sizeof(VmiaGpuCmdBlitBufTex)) {
+                VmiaGpuCmdBlitBufTex bt;
+                memcpy(&bt, cmd, sizeof(bt));
+                bt.buffer = srv_handle(gctx, bt.buffer, VMIA_GPU_OBJ_BUFFER);
+                bt.texture = srv_handle(gctx, bt.texture, VMIA_GPU_OBJ_TEXTURE);
+                memcpy(cmd, &bt, sizeof(bt));
+            }
+            break;
         default:
             break;
         }

@@ -72,6 +72,13 @@ enum VmiaGpuCmdOp {
     VMIA_GPU_CMD_DISPATCH_THREADGROUPS = 26,
     VMIA_GPU_CMD_SET_VERTEX_TEXTURE = 27,
     VMIA_GPU_CMD_SET_VERTEX_SAMPLER = 28,
+    VMIA_GPU_CMD_SET_VERTEX_BUFFER_OFFSET = 29,
+    VMIA_GPU_CMD_SET_FRAGMENT_BUFFER_OFFSET = 30,
+    VMIA_GPU_CMD_SET_COMPUTE_BUFFER_OFFSET = 31,
+    VMIA_GPU_CMD_BLIT_COPY_BUF_TO_TEX = 32,
+    VMIA_GPU_CMD_BLIT_COPY_TEX_TO_BUF = 33,
+    VMIA_GPU_CMD_SET_BLEND_COLOR = 34,
+    VMIA_GPU_CMD_SET_STENCIL_REF = 35,
 };
 
 // Fixed-width wire structure returned by VMIA_GPU_OP_GET_CAPS.
@@ -272,6 +279,8 @@ typedef struct {
     uint32_t vertex_start;
     uint32_t vertex_count;
     uint32_t instance_count;
+    uint32_t base_instance;
+    uint32_t reserved;
 } VmiaGpuCmdDrawPrimitives;
 
 typedef struct {
@@ -282,6 +291,8 @@ typedef struct {
     uint32_t index_buffer;
     uint64_t index_buffer_offset;
     uint32_t instance_count;
+    int32_t base_vertex;
+    uint32_t base_instance;
     uint32_t reserved;
 } VmiaGpuCmdDrawIndexed;
 
@@ -307,7 +318,24 @@ typedef struct {
     uint32_t src_texture;
     uint32_t dst_texture;
     uint32_t src_x, src_y, dst_x, dst_y, width, height;
+    uint32_t src_level, src_slice, dst_level, dst_slice;
 } VmiaGpuCmdBlitCopyTex;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t buffer;
+    uint32_t texture;
+    uint64_t buffer_offset;
+    uint32_t bytes_per_row;
+    uint32_t bytes_per_image;
+    uint32_t x, y, width, height;
+    uint32_t level, slice;
+} VmiaGpuCmdBlitBufTex;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    float r, g, b, a;
+} VmiaGpuCmdBlendColor;
 
 typedef struct {
     VmiaGpuCmdHeader hdr;
