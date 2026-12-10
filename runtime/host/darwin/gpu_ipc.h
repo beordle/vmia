@@ -53,6 +53,10 @@ typedef struct {
 // serving requests over `sock_fd` (takes ownership of `sock_fd`).
 int darwin_gpu_server_start(int sock_fd);
 
+// Ensures the supervisor's AF_UNIX GPU listener (/tmp/vmia-gpu-<pid>.sock) is running.
+// Returns 0 on success, -1 on failure.
+int darwin_gpu_server_ensure_listener(void);
+
 // Worker-side KernelGpuBackend: proxies to the clean supervisor GPU server over
 // JOB_GPU_CONNECT when running inside boot-darwin, or falls back to in-process
 // darwin_host_metal_backend for standalone `vmia run`.

@@ -604,14 +604,8 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         return darwin_serial_control(argument, (uint32_t)request->argument, request->target, &reply->value);
     }
     case JOB_GPU_CONNECT: {
-        int sv[2];
-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return errno;
-        if (darwin_gpu_server_start(sv[0]) != 0) {
-            close(sv[0]);
-            close(sv[1]);
-            return ENOMEM;
-        }
-        *file = sv[1];
+        if (darwin_gpu_server_ensure_listener() != 0) return EIO;
+        reply->value = (int64_t)getpid();
         return 0;
     }
     default:

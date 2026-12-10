@@ -11,8 +11,13 @@
 #include <errno.h>
 #include <os/os_sync_wait_on_address.h>
 #include <sched.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -309,10 +314,19 @@ int darwin_instance_gpu_connect(void) {
     JobReply reply;
     int file = -1;
     int error = instance_job_call(broker_channel, (JobRequest){.operation = JOB_GPU_CONNECT}, -1, &reply, &file);
-    if (error || file < 0) {
-        if (file >= 0) close(file);
+    if (file >= 0) close(file);
+    if (error || reply.value <= 0) return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/vmia-gpu-%d.sock", (int)reply.value);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
         return -1;
     }
-    return file;
+    return fd;
 }
 

@@ -10,6 +10,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 typedef struct {
@@ -169,6 +171,7 @@ static void *gpu_server_thread(void *arg) {
             memset(&caps, 0, sizeof(caps));
             caps.protocol_version = VMIA_GPU_PROTOCOL_VERSION;
             caps.flags = 3u;
+            strlcpy(caps.name, "VMIA Virtual GPU", sizeof(caps.name));
             if (be && be->get_caps && bctx) be->get_caps(bctx, &caps);
             memcpy(out_buf, &caps, sizeof(caps));
             out_len = sizeof(caps);
@@ -439,6 +442,7 @@ static void *gpu_server_thread(void *arg) {
 }
 
 int darwin_gpu_server_start(int sock_fd) {
+    fcntl(sock_fd, F_SETFD, FD_CLOEXEC);
     int one = 1;
     setsockopt(sock_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     pthread_t th;
@@ -448,4 +452,74 @@ int darwin_gpu_server_start(int sock_fd) {
     int err = pthread_create(&th, &attr, gpu_server_thread, (void *)(intptr_t)sock_fd);
     pthread_attr_destroy(&attr);
     return err == 0 ? 0 : -1;
+}
+
+static char g_gpu_listen_path[104];
+
+static void gpu_listener_cleanup(void) {
+    if (g_gpu_listen_path[0]) unlink(g_gpu_listen_path);
+}
+
+static void *gpu_accept_thread(void *arg) {
+    int listen_fd = (int)(intptr_t)arg;
+    for (;;) {
+        int client_fd = accept(listen_fd, NULL, NULL);
+        if (client_fd < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EBADF || errno == EINVAL) break;
+            continue;
+        }
+        if (darwin_gpu_server_start(client_fd) != 0) close(client_fd);
+    }
+    return NULL;
+}
+
+int darwin_gpu_server_ensure_listener(void) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static int listen_fd = -1;
+    pthread_mutex_lock(&mu);
+    if (listen_fd >= 0) {
+        pthread_mutex_unlock(&mu);
+        return 0;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        pthread_mutex_unlock(&mu);
+        return -1;
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/vmia-gpu-%d.sock", (int)getpid());
+    unlink(addr.sun_path);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        listen(fd, 128) != 0) {
+        close(fd);
+        pthread_mutex_unlock(&mu);
+        return -1;
+    }
+    chmod(addr.sun_path, 0600);
+    strlcpy(g_gpu_listen_path, addr.sun_path, sizeof(g_gpu_listen_path));
+    atexit(gpu_listener_cleanup);
+    pthread_t th;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        close(fd);
+        unlink(addr.sun_path);
+        pthread_mutex_unlock(&mu);
+        return -1;
+    }
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int err = pthread_create(&th, &attr, gpu_accept_thread, (void *)(intptr_t)fd);
+    pthread_attr_destroy(&attr);
+    if (err != 0) {
+        close(fd);
+        unlink(addr.sun_path);
+        pthread_mutex_unlock(&mu);
+        return -1;
+    }
+    listen_fd = fd;
+    pthread_mutex_unlock(&mu);
+    return 0;
 }
