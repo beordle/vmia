@@ -126,6 +126,7 @@ typedef struct {
     // waiting for a free slot, or for their user's record, sleep on it.
     _Atomic uint32_t change_event;
     _Atomic uint32_t used_slots; // number of slots with state != KERNEL_SLOT_FREE
+    _Atomic uint64_t activity_seq; // bumped on any queue/abort/space/no-senders change
     uint64_t sequence;
     KernelChannel channels[KERNEL_CHANNELS];
     // Only the channels opened with a user record consume this space (core/fs/fuse/conn.h).
@@ -269,6 +270,8 @@ void kernel_channel_sender_drop(KernelChannels *channels, uint32_t channel);
 int kernel_channel_no_senders(const KernelChannels *channels, uint32_t channel, uint32_t *mscount);
 // O(1) lock-free check: whether a non-blocking send to `channel` currently has room.
 int kernel_channel_can_send(const KernelChannels *channels, uint32_t channel);
+// O(1) lock-free monotonic counter bumped on any channel queue/abort/space/no-senders change.
+uint64_t kernel_channels_activity_seq(const KernelChannels *channels);
 // This process's listener, told after a thread of this process queued a message on any channel
 // (and after an abort or shut): a receiver's poll in this process wakes from it.
 void kernel_channel_listen(KernelChannels *channels, void (*listener)(void *context, uint32_t channel),

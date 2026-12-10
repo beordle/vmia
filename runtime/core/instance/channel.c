@@ -74,6 +74,7 @@ static void set_slot_state(KernelChannels *channels, KernelChannelSlot *slot, ui
             if (next_state == KERNEL_SLOT_QUEUED)
                 atomic_fetch_add_explicit(&ch->queued_count, 1, memory_order_release);
         }
+        atomic_fetch_add_explicit(&channels->area->activity_seq, 1, memory_order_release);
     }
     slot->state = next_state;
 }
@@ -110,6 +111,7 @@ static void wake_receivers(Wakeups *wakeups, KernelChannel *channel, uint32_t ha
 static void wake_slot_waiters(Wakeups *wakeups, KernelChannelArea *area) {
     wakeups->space_changed = 1;
     atomic_fetch_add_explicit(&area->change_event, 1, memory_order_release);
+    atomic_fetch_add_explicit(&area->activity_seq, 1, memory_order_release);
     for (unsigned i = 0; i < KERNEL_CHANNEL_SLOT_WAITERS; ++i)
         if (area->slot_waiters[i].count && wakeups->count < sizeof(wakeups->notices) / sizeof(wakeups->notices[0]))
             wakeups->notices[wakeups->count++] =
@@ -980,8 +982,11 @@ void kernel_channel_sender_drop(KernelChannels *channels, uint32_t handle) {
     uint32_t cur = atomic_load_explicit(&ch->send_count, memory_order_acquire);
     while (cur > 0) {
         if (atomic_compare_exchange_weak_explicit(&ch->send_count, &cur, cur - 1,
-                                                  memory_order_acq_rel, memory_order_acquire))
+                                                  memory_order_acq_rel, memory_order_acquire)) {
+            if (cur == 1)
+                atomic_fetch_add_explicit(&channels->area->activity_seq, 1, memory_order_release);
             break;
+        }
     }
 }
 
@@ -997,6 +1002,12 @@ int kernel_channel_no_senders(const KernelChannels *channels, uint32_t handle, u
     if (atomic_load_explicit(&ch->send_count, memory_order_acquire) != 0) return 0;
     if (mscount) *mscount = made;
     return 1;
+}
+
+uint64_t kernel_channels_activity_seq(const KernelChannels *channels) {
+    return channels && channels->area
+               ? atomic_load_explicit(&channels->area->activity_seq, memory_order_acquire)
+               : 0;
 }
 
 int kernel_channel_can_send(const KernelChannels *channels, uint32_t handle) {
