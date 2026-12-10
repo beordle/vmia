@@ -625,9 +625,11 @@ static int change_sync_waiter(KernelTask *task, const DarwinHost *darwin, uint64
     }
     if (slot->event.fflags & NOTE_WL_SYNC_WAKE) return 0;
     if (slot->sync_waiter || !darwin->unlock_before_wait || !darwin->lock_after_wait) return -LINUX_EOPNOTSUPP;
-    kernel_darwin_poll_mach(task, darwin);
-    int result = dispatch_pending_event(task, darwin);
-    if (result) return result;
+    int result = 0;
+    if (pending_event(task->process)) {
+        result = dispatch_pending_event(task, darwin);
+        if (result) return result;
+    }
     // dispatch_pending_event -> spawn_worker releases abi_lock around mmap/mprotect.
     // Re-check whether a concurrent NOTE_WL_SYNC_WAKE or EV_DELETE already completed this wait.
     if (slot->event.filter != EVFILT_WORKLOOP || slot->workloop != workloop || slot->event.ident != event->ident ||
@@ -785,7 +787,7 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
 
 static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
                              uint64_t workloop, uint64_t changes, uint64_t count,
-                             uint64_t receipts, uint64_t capacity) {
+                             uint64_t receipts, uint64_t capacity, int *touched_non_sync) {
     if (count > 256 || capacity > INT32_MAX ||
         !guest_user_range((GuestAddress){changes}, count * sizeof(DarwinKevent)) ||
         !guest_user_range((GuestAddress){receipts}, capacity * sizeof(DarwinKevent)))
@@ -795,6 +797,12 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
         DarwinKevent event;
         if (guest_copy_in(task->process->memory, changes + i * sizeof(event), &event, sizeof(event)))
             return -LINUX_EFAULT;
+        if (touched_non_sync) {
+            uint32_t cmd = event.fflags & NOTE_WL_COMMANDS;
+            int is_sync = event.filter == EVFILT_WORKLOOP &&
+                          (cmd == NOTE_WL_SYNC_WAIT || cmd == NOTE_WL_SYNC_WAKE || cmd == NOTE_WL_SYNC_IPC);
+            if (!is_sync) *touched_non_sync = 1;
+        }
         int result = workqueue_event_change(task, darwin, workloop, &event);
         if (!result && !(event.flags & EV_RECEIPT)) continue;
         if ((uint64_t)written == capacity) return result ? result : -LINUX_ENOMEM;
@@ -814,7 +822,7 @@ static int return_with_changes(KernelTask *task, const DarwinHost *darwin, const
     if (!thread->pthread || ((args[0] == WORKQ_WORKLOOP_RETURN) != (workloop != 0)) ||
         args[2] > WORKQ_MAX_EVENTS) return -LINUX_EINVAL;
     uint64_t address = (thread->pthread - WORKQ_MAX_EVENTS * sizeof(DarwinKevent)) & ~UINT64_C(15);
-    int count = workqueue_changes(task, darwin, workloop, args[1], args[2], address, WORKQ_MAX_EVENTS);
+    int count = workqueue_changes(task, darwin, workloop, args[1], args[2], address, WORKQ_MAX_EVENTS, NULL);
     kernel_darwin_poll_mach(task, darwin);
     if (count <= 0) return count ? count : return_worker(task, darwin, continuation);
     (void)dispatch_pending_event(task, darwin);
@@ -957,9 +965,10 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
     }
     const int polling = workloop && args[4] && !(options & KEVENT_ERROR_EVENTS);
     if (polling && task->darwin.workloop != workloop) return -LINUX_EXDEV;
-    int changes = workqueue_changes(task, darwin, workloop, args[1], args[2], args[3], args[4]);
+    int touched_non_sync = 0;
+    int changes = workqueue_changes(task, darwin, workloop, args[1], args[2], args[3], args[4], &touched_non_sync);
     if (changes < 0) return changes;
-    kernel_darwin_poll_mach(task, darwin);
+    if (polling || touched_non_sync) kernel_darwin_poll_mach(task, darwin);
     if (polling && !changes) {
         const GuestMemory *memory = task->process->memory;
         int64_t now_mono = kernel_clock_monotonic_ns();
@@ -989,8 +998,7 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
             return 1;
         }
     }
-    kernel_darwin_poll_mach(task, darwin);
-    int result = dispatch_pending_event(task, darwin);
+    int result = (polling || touched_non_sync) ? dispatch_pending_event(task, darwin) : 0;
     return result ? result : changes;
 }
 

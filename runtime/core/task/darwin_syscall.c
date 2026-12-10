@@ -7236,6 +7236,7 @@ static void darwin_rwlock_dispatch(DarwinRwlockQueue *queue) {
             queue->waiters = head->next;
             head->next = NULL;
             queue->writer_active = 1;
+            queue->read_mode = 0;
             queue->writer_lseq = head->lseq;
             head->result = RWL_KBIT | RWL_EBIT;
             kernel_blocker_signal(&head->blocker, 0);
@@ -7245,6 +7246,7 @@ static void darwin_rwlock_dispatch(DarwinRwlockQueue *queue) {
             DarwinRwlockWait *r = queue->waiters;
             queue->waiters = r->next;
             r->next = NULL;
+            queue->read_mode = 1;
             r->result = RWL_KBIT;
             kernel_blocker_signal(&r->blocker, 0);
         }
@@ -7268,6 +7270,8 @@ static int64_t darwin_rwlock_op(KernelTask *task, const DarwinHost *darwin,
 
     if (number == 308 || number == 309 || number == 299) { // unlock, unlock2, downgrade
         queue->writer_active = 0;
+        if (number == 299) queue->read_mode = 1;
+        else if (queue->has_useq && (int32_t)(queue->useq - lseq) >= 0) queue->read_mode = 0;
         darwin_rwlock_dispatch(queue);
         return 0;
     }
@@ -7281,6 +7285,7 @@ static int64_t darwin_rwlock_op(KernelTask *task, const DarwinHost *darwin,
         if (!queue->writer_active && !earlier_waiter &&
             queue->has_useq && (int32_t)(queue->useq - (lseq - RWL_INC)) >= 0) {
             queue->writer_active = 1;
+            queue->read_mode = 0;
             queue->writer_lseq = lseq;
             return (int64_t)(RWL_KBIT | RWL_EBIT);
         }
@@ -7293,8 +7298,9 @@ static int64_t darwin_rwlock_op(KernelTask *task, const DarwinHost *darwin,
             }
         }
         if (!queue->writer_active && !earlier_writer &&
-            ((!(lgen & (RWL_EBIT | RWL_WBIT))) ||
+            (queue->read_mode || !(lgen & (RWL_EBIT | RWL_WBIT)) ||
              (queue->has_useq && (int32_t)(queue->useq - (lseq - RWL_INC)) >= 0))) {
+            queue->read_mode = 1;
             return (int64_t)RWL_KBIT;
         }
     }

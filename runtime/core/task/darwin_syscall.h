@@ -22,7 +22,7 @@ struct DarwinSurface;
 struct DarwinSandboxReference;
 struct MmSource;
 struct KernelThreadBlocker;
-enum { DARWIN_PORT_PAGE = 64, DARWIN_PORT_PAGES = 64, DARWIN_PORTS = DARWIN_PORT_PAGE * DARWIN_PORT_PAGES,
+enum { DARWIN_PORT_PAGE = 64, DARWIN_PORT_PAGES = 256, DARWIN_PORTS = DARWIN_PORT_PAGE * DARWIN_PORT_PAGES,
        DARWIN_PORT_WORDS = DARWIN_PORTS / 64 };
 enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
@@ -224,6 +224,7 @@ typedef struct {
     uint32_t writer_lseq;
     int has_useq;
     int writer_active;
+    int read_mode;
 } DarwinRwlockQueue;
 
 enum DarwinPlatformCode {
