@@ -116,13 +116,6 @@ void lift_general(Lift *l) { trap(l, IR_TRAP_GENERAL, l->pc, 0); }
 static uint32_t gpr(unsigned r) { return X86_SLOT_GPR(r); }
 
 IrValue lift_read_reg(Lift *l, unsigned reg, unsigned size) {
-    if (l->compat) {
-        if (reg >= 16) {
-            IrValue v = lift_get(l, IR_I32, gpr(reg - 16));
-            return lift_zext(l, bin(l, IR_SHR, v, C32(l, 8)), IR_I8);
-        }
-        return lift_zext(l, lift_get(l, IR_I32, gpr(reg)), lift_type(size));
-    }
     if (reg >= 16) {
         IrValue v = lift_get(l, IR_I64, gpr(reg - 16));
         return lift_zext(l, bin(l, IR_SHR, v, C64(l, 8)), IR_I8);

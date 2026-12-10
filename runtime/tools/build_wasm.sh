@@ -37,19 +37,20 @@ objects_init "$runtime"
 # The same language as the Linux build (build_linux.sh): C11 with the C library's extensions;
 # wasi-libc keeps clock() behind _WASI_EMULATED_PROCESS_CLOCKS (host_thread_cpu_ns).
 target="-target wasm32-wasi"
+wasm_features="-msimd128 -mbulk-memory"
 mt_cflags=""
 mt_ldflags=""
 obj_dir="$build_dir/obj"
 out_wasm="$build_dir/vmia.wasm"
 if [ "$mt" -eq 1 ]; then
-    mt_cflags="-pthread -matomics -mbulk-memory"
+    mt_cflags="-pthread -matomics"
     mt_ldflags="-Wl,--import-memory,--shared-memory,--export=__wasm_init_tls,--export=__tls_base,--export=__tls_size,--export=__tls_align,--export=__stack_pointer"
     obj_dir="$build_dir/obj-mt"
     out_wasm="$build_dir/vmia-mt.wasm"
 fi
 status=0
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
-objects=$(objects_compile "$obj_dir" "$zig" cc $target $mt_cflags -std=c11 -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -O2 \
+objects=$(objects_compile "$obj_dir" "$zig" cc $target $wasm_features $mt_cflags -std=c11 -D_GNU_SOURCE -D_WASI_EMULATED_PROCESS_CLOCKS -O2 \
     -Wall -Wextra -Werror -I "$runtime" $cflags -- $sources) || status=1
 total=$(printf '%s\n' $sources | wc -l)
 compiled=$(printf '%s\n' $objects | grep -c . || :)
@@ -69,7 +70,7 @@ python3 "$runtime/tools/embed_guest_gles.py" \
     "$build_dir/guest_gles_embed.c"
 mkdir -p "$obj_dir"
 # shellcheck disable=SC2086
-"$zig" cc $target $mt_cflags -std=c11 -O2 -Wall -Wextra -Werror -c \
+"$zig" cc $target $wasm_features $mt_cflags -std=c11 -O2 -Wall -Wextra -Werror -c \
     "$build_dir/guest_gles_embed.c" -o "$obj_dir/guest_gles_embed.o"
 
 # The link. Each guest process's address space is a block of the module's memory
@@ -77,7 +78,7 @@ mkdir -p "$obj_dir"
 # the linker's 32-bit setting cannot name. The module's own stack, which the interpreter and core's
 # system calls run on, is 8 MiB.
 # shellcheck disable=SC2086
-if ! "$zig" cc $target $mt_cflags -mexec-model=reactor -O2 -o "$out_wasm" $objects "$obj_dir/guest_gles_embed.o" \
+if ! "$zig" cc $target $wasm_features $mt_cflags -mexec-model=reactor -O2 -o "$out_wasm" $objects "$obj_dir/guest_gles_embed.o" \
     -lwasi-emulated-process-clocks -lwasi-emulated-signal $mt_ldflags -Wl,--max-memory=4294901760 -Wl,-z,stack-size=8388608; then
     printf '%s\n' 'wasm32: the link failed' >&2
     exit 1
