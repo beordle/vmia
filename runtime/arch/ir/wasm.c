@@ -78,7 +78,7 @@ enum {
     OP_I32_LOAD = 0x28, OP_I64_LOAD = 0x29, OP_I32_LOAD8_U = 0x2d, OP_I32_LOAD16_U = 0x2f,
     OP_I32_STORE = 0x36, OP_I64_STORE = 0x37, OP_I32_STORE8 = 0x3a, OP_I32_STORE16 = 0x3b,
     OP_I32_CONST = 0x41, OP_I64_CONST = 0x42,
-    OP_I32_EQZ = 0x45, OP_I32_EQ = 0x46, OP_I32_NE = 0x47, OP_I32_LT_S = 0x48, OP_I32_LT_U = 0x49,
+    OP_I32_EQZ = 0x45, OP_I32_EQ = 0x46, OP_I32_NE = 0x47, OP_I32_LT_S = 0x48, OP_I32_LT_U = 0x49, OP_I32_GT_S = 0x4a,
     OP_I32_LE_S = 0x4c, OP_I32_LE_U = 0x4d, OP_I32_GE_U = 0x4f,
     OP_I64_EQZ = 0x50, OP_I64_EQ = 0x51, OP_I64_NE = 0x52, OP_I64_LT_S = 0x53, OP_I64_LT_U = 0x54,
     OP_I64_GT_U = 0x56, OP_I64_LE_S = 0x57, OP_I64_LE_U = 0x58, OP_I64_GE_U = 0x5a,
@@ -178,6 +178,7 @@ typedef struct {
     uint32_t nhot, mod_nhot, hot_dirty, loop_hot_mask;
     int self_loop;
     int tight_loop; // self_loop with fuel exit hoisted outside OP_LOOP
+    int spin_loop;  // spin-wait loop (PAUSE/YIELD/WFE or read-only wait): accelerate fuel burn
     StateSlot state_cache[STATE_CACHE];
     uint32_t state_n;
     DefSlot def[DEF_SLOTS];
@@ -2041,13 +2042,25 @@ static void terminator(Fn *f) {
             if (f->tight_loop) {
                 // Single back-edge branch: continue while (cond && --fuel > 0); fuel==0 exit is
                 // hoisted out of OP_LOOP so no cold hot_flush/leave path pollutes the hot loop.
-                get(f, L_FUEL), i32c(f, 1), op(f, OP_I32_SUB), tee(f, L_FUEL);
-                i32c(f, 0), op(f, OP_I32_NE);
+                // Spin-wait loops burn a larger fuel stride (M:1 yields almost immediately; M:N spins briefly).
+#ifdef __wasm_atomics__
+                enum { SPIN_FUEL_STEP = 256 };
+#else
+                enum { SPIN_FUEL_STEP = 16384 };
+#endif
+                int32_t step = f->spin_loop ? SPIN_FUEL_STEP : 1;
+                get(f, L_FUEL), i32c(f, step), op(f, OP_I32_SUB), tee(f, L_FUEL);
+                i32c(f, 0), op(f, step > 1 ? OP_I32_GT_S : OP_I32_NE);
                 value_as(f, t->cond, IR_I32), tee(f, f->t32[0]);
                 op(f, OP_I32_AND);
                 op(f, OP_BR_IF);
                 uleb(f->b, 0);
                 op(f, OP_END); // end OP_LOOP
+                if (step > 1) {
+                    // Clamp L_FUEL >= 0 so negative fuel never leaks out of the loop.
+                    get(f, L_FUEL), i32c(f, 0), get(f, L_FUEL), i32c(f, 0), op(f, OP_I32_GT_S), op(f, OP_SELECT),
+                        set(f, L_FUEL);
+                }
                 get(f, f->t32[0]);
                 if_(f, T_EMPTY);
                 exit_begin(f, t->pc, 0, 0);
@@ -2161,6 +2174,31 @@ static int detect_nested_loop(const Fn *f, size_t index, const IrBlock *out[3]) 
     return kind;
 }
 
+// Detects a spin-wait loop: either explicit PAUSE/YIELD/WFE (spin_hint), or a pure read-only
+// self-loop waiting on shared memory (load/atomic, no store/call, no GPR induction-variable update).
+static int is_spin_wait_trace(const IrBlock *const *trace, size_t ntrace, int self_loop) {
+    for (size_t t = 0; t < ntrace; ++t)
+        if (trace[t]->spin_hint) return 1;
+    if (!self_loop || ntrace != 1 || trace[0]->bulk.kind != IR_BULK_NONE || trace[0]->native_fn) return 0;
+    const IrBlock *b = trace[0];
+    int has_mem_read = 0;
+    uint32_t f_off = b->guest ? b->guest->flags_offset : 0;
+    uint32_t f_end = f_off + (b->guest ? b->guest->flags_size : 0);
+    for (uint32_t i = 0; i < b->nops; ++i) {
+        const IrOp *o = &b->ops[i];
+        if (o->op == IR_STORE || o->op == IR_STORE_STATE || o->op == IR_CALL || o->op == IR_CALL_IF) return 0;
+        if (o->op == IR_LOAD || o->op == IR_ATOMIC_RMW || o->op == IR_CMPXCHG) has_mem_read = 1;
+        if (o->op == IR_PUT && o->a < b->nops) {
+            uint32_t off = (uint32_t)o->imm;
+            if (f_end > f_off && off >= f_off && off < f_end) continue;
+            IrOpcode src = (IrOpcode)b->ops[o->a].op;
+            if (src == IR_ADD || src == IR_SUB || src == IR_MUL || src == IR_SHL || src == IR_SHR || src == IR_SAR)
+                return 0; // loop-carried induction variable / counter -> not a pure spin-wait
+        }
+    }
+    return has_mem_read;
+}
+
 // The body of block `index`'s function into `out`: either a structured 2-level nested OP_LOOP,
 // a multi-block loop CFG (OP_LOOP + OP_BR_TABLE), or up to TRACE_MAX fused intra-module JUMP blocks.
 static int function(const IrBlock *const *blocks, const uint32_t *order, size_t count, size_t index,
@@ -2203,6 +2241,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     int self_loop = !nested_loop && trace[ntrace - 1]->term.kind == IR_TERM_BRANCH &&
                     trace[ntrace - 1]->term.pc == trace[0]->pc;
     f.self_loop = self_loop;
+    f.spin_loop = is_spin_wait_trace(trace, ntrace, self_loop);
     uint32_t load_ops = (self_loop && trace[0]->bulk.kind == IR_BULK_COPY) ? 1u : 0u;
     uint32_t store_ops = (self_loop && trace[0]->bulk.kind != IR_BULK_NONE) ? 1u : 0u;
     for (size_t t = 0; t < ntrace; ++t) {
@@ -2443,7 +2482,13 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             prepare_block_syms(&f);
             // Fuel: check once at trace entry (hoisted before OP_LOOP for tight_loop).
             if (t == 0 && !tight_loop) {
-                if (ntrace == 1) {
+#ifdef __wasm_atomics__
+                enum { SPIN_BLOCK_STEP = 256 };
+#else
+                enum { SPIN_BLOCK_STEP = 16384 };
+#endif
+                int32_t step = f.spin_loop ? SPIN_BLOCK_STEP : (int32_t)ntrace;
+                if (step == 1) {
                     get(&f, L_FUEL), op(&f, OP_I32_EQZ);
                     if_(&f, T_EMPTY);
                     exit_begin(&f, trace[0]->pc, 0, 0);
@@ -2476,7 +2521,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                         op(&f, OP_END);
                     }
                 } else {
-                    get(&f, L_FUEL), i32c(&f, (int32_t)ntrace), op(&f, OP_I32_LT_S);
+                    get(&f, L_FUEL), i32c(&f, step), op(&f, OP_I32_LT_S);
                     if_(&f, T_EMPTY);
                     get(&f, L_FUEL), op(&f, OP_I32_EQZ);
                     if_(&f, T_EMPTY);
@@ -2484,9 +2529,9 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                     i64c(&f, 0);
                     exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
                     op(&f, OP_END);
-                    i32c(&f, (int32_t)ntrace), set(&f, L_FUEL);
+                    i32c(&f, step), set(&f, L_FUEL);
                     op(&f, OP_END);
-                    get(&f, L_FUEL), i32c(&f, (int32_t)ntrace), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+                    get(&f, L_FUEL), i32c(&f, step), op(&f, OP_I32_SUB), set(&f, L_FUEL);
                 }
             }
             for (uint32_t i = 0; i < trace[t]->nops && !failed; ++i) failed = operation(&f, i) != 0;
