@@ -1212,10 +1212,10 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
                         for (unsigned r = 0; r < nregs; ++r) put_vreg_scalar(b, (rd + r) & 31u, reg_bytes, vals[r]);
                     } else {
                         for (unsigned r = 0; r < nregs; ++r) {
-                            IrValue addr = r ? ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, (uint64_t)r * reg_bytes)) : base;
                             IrValue v = ir_get(b, mty, AARCH64_SLOT_VREG((rd + r) & 31u));
-                            ir_store(b, addr, v, fl);
+                            ir_put(b, AARCH64_SLOT_SCRATCH + r * reg_bytes, v);
                         }
+                        ir_store_state(b, base, AARCH64_SLOT_SCRATCH, nregs * reg_bytes, IR_NONE, fl);
                         if (post) put_reg(b, rn, 1, 1, wb_addr);
                     }
                 } else {
@@ -1242,12 +1242,12 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
                         for (unsigned lane = 0; lane < lanes; ++lane) {
                             for (unsigned r = 0; r < nregs; ++r) {
                                 unsigned vreg = (rd + r) & 31u;
-                                uint64_t off = (uint64_t)(lane * nregs + r) * eb;
-                                IrValue addr = off ? ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, off)) : base;
+                                uint32_t off = (lane * nregs + r) * eb;
                                 IrValue v = ir_get(b, ety, AARCH64_SLOT_VREG(vreg) + lane * eb);
-                                ir_store(b, addr, v, fl);
+                                ir_put(b, AARCH64_SLOT_SCRATCH + off, v);
                             }
                         }
+                        ir_store_state(b, base, AARCH64_SLOT_SCRATCH, nregs * reg_bytes, IR_NONE, fl);
                         if (post) put_reg(b, rn, 1, 1, wb_addr);
                     }
                 }
