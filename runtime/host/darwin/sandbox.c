@@ -71,6 +71,7 @@ int host_sandbox_enter(const HostSandboxPolicy *policy) {
                       "(allow file-read-metadata)\n"
                       "(allow file-read* (literal \"/dev/null\") (literal \"/dev/urandom\") (literal \"/dev/random\"))\n"
                       "(allow file-write* (literal \"/dev/null\"))\n"
+                      "(allow file-read* file-write* (regex #\"^/(private/)?tmp/vmia-tmpfs\\.\"))\n"
                       "(allow file-read* (subpath \"/System/Library\") (subpath \"/usr/lib\") (subpath \"/Library/Apple\"))\n"
                       "(allow file-ioctl)\n");
     if (policy->allow_hypervisor) {
