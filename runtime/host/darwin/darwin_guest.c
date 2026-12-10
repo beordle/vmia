@@ -426,7 +426,12 @@ static void default_action(int signal) {
         if (signal >= 19 && signal <= 22) return; // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
         darwin_host_end(128 + signal);
     }
-    if (!host) _exit(128 + signal);
+    if (!host) {
+        darwin_guest_on_exit(128 + signal);
+        _exit(128 + signal);
+    }
+    if (signal < 19 || signal > 22)
+        darwin_guest_on_exit(128 + signal);
     struct sigaction action = {.sa_handler = SIG_DFL}, previous;
     sigemptyset(&action.sa_mask);
     sigaction(host, &action, &previous);
