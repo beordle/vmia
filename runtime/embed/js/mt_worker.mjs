@@ -108,12 +108,14 @@ function makeStubs(compiled, memory, aotCall, getImageRead) {
     },
   };
   const gl = {};
+  const vk = {};
   for (const {module: from, name} of WebAssembly.Module.imports(compiled)) {
     if (from === 'wasi_snapshot_preview1' && !(name in wasi)) wasi[name] = () => 0;
     else if (from === 'vmia' && !(name in vmia)) vmia[name] = () => 0;
     else if (from === 'gl' && !(name in gl)) gl[name] = () => 0;
+    else if (from === 'vk' && !(name in vk)) vk[name] = () => 0;
   }
-  return {env: {memory}, wasi_snapshot_preview1: wasi, vmia, gl};
+  return {env: {memory}, wasi_snapshot_preview1: wasi, vmia, gl, vk};
 }
 
 async function runHelper({module, memory, workerId, stackTop, tlsBase}, postMsg, onMsg) {
