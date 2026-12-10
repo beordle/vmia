@@ -73,7 +73,9 @@ typedef uint32_t IrValue;
     X(CMPXCHG)      /* ty: the old value at a; a gets c when it was b, else keeps it (a write)   */ \
     X(LOAD_STATE)   /* the bytes at address a into the state's scratch (IrGuest); imm IR_STATE_SPAN */ \
     X(STORE_STATE)  /* the state's bytes at address a, when b (i32, optional) is not 0; imm a span */ \
-    X(VADD) X(VSUB) X(VCMPEQ) X(VMINU) X(VMAXU) /* v128 by lanes of 2^aux bytes                  */ \
+    X(VADD) X(VSUB) X(VMUL) X(VCMPEQ) X(VMINU) X(VMAXU) /* v128 by lanes of 2^aux bytes           */ \
+    X(VEXTMUL)      /* v128: widening mul; aux = src_log2(0..2) | (unsigned<<2) | (high<<3)      */ \
+    X(VSPLAT)       /* v128: splat scalar a (i32 for aux 0..2, i64 for aux 3) to 2^aux lanes     */ \
     X(VSHLI) X(VSHRI) X(VSARI) /* v128 lanes of 2^aux bytes by count b (i64); past the lane: 0 or sign */ \
     X(VBSHL) X(VBSHR) /* v128 by imm bytes                                                        */ \
     X(VSHUF32)      /* v128: lane i of 4 bytes is lane (imm >> 2i) & 3 of a                      */ \
@@ -211,6 +213,8 @@ typedef struct IrGuest {
     // Every helper its front end calls, helpers[h->id] == h (NULL where no helper has the number).
     const IrHelper *const *helpers;
     uint32_t helper_count;
+    // Optional per-guest op budget for multi-block Wasm CFG loops (0: backend default 256).
+    uint16_t cfg_max_ops;
 } IrGuest;
 
 enum { IR_BLOCK_RANGES = 8 };
