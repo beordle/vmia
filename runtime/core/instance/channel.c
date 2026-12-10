@@ -506,7 +506,7 @@ static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint6
     int error = 0;
     kernel_channel_lock(channels);
     if (kind == MESSAGE_ONE_WAY && nonblock) {
-        const unsigned max_per_channel = KERNEL_CHANNEL_SLOTS >= 256 ? KERNEL_CHANNEL_SLOTS / 4 : 64;
+        const unsigned max_per_channel = KERNEL_CHANNEL_SLOTS >= 1024 ? 128 : 64;
         const unsigned global_slot_reserve = KERNEL_CHANNEL_SLOTS >= 256 ? 64 : 1;
         unsigned per_chan = 0, free_slots = 0;
         for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) {
