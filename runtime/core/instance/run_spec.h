@@ -50,6 +50,12 @@ typedef struct {
     size_t count;
 } RunStrings;
 
+enum {
+    RUN_GPU_AUTO = 0, // auto-detect host GPU (default)
+    RUN_GPU_ON = 1,   // --gpu: require host GPU
+    RUN_GPU_OFF = -1, // --no-gpu: disable GPU
+};
+
 typedef struct {
     // The name other commands find the instance by (vmia exec, snapshot, stop); NULL for an
     // instance that only its own caller can reach.
@@ -102,7 +108,7 @@ typedef struct {
     bool remove;      // the instance's writable layer goes when it ends
 
     const char *gui; // NULL without a display; "" or the display's settings with one
-    bool gpu;        // the guest has a GPU: /dev/dri/renderD128 on the host's (refactor/41-gpu.md)
+    int gpu;         // RUN_GPU_AUTO / RUN_GPU_ON / RUN_GPU_OFF (refactor/41-gpu.md)
     bool audio;
     RunSerial *serials;
     size_t serial_count;

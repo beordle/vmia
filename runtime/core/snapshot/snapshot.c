@@ -25,6 +25,7 @@
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
 #include "core/tty/pty.h"
+#include "core/gpu/virtgpu.h"
 #include "core/task/sys_task.h"
 #include "core/task/sys_signal.h"
 #include "core/task/vdso.h"
@@ -2265,7 +2266,7 @@ static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *rest
         &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
         &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind, &kernel_camera_snapshot_kind,
         &kernel_uevent_snapshot_kind, &kernel_proc_fdinfo_snapshot_kind, &kernel_shared_pipe_snapshot_kind,
-        &kernel_pidfd_snapshot_kind, &kernel_pty_snapshot_kind,
+        &kernel_pidfd_snapshot_kind, &kernel_pty_snapshot_kind, &kernel_gpu_snapshot_kind,
     };
     for (size_t i = 0; i < sizeof(core_kinds) / sizeof(core_kinds[0]); ++i)
         if (core_kinds[i]->id == id) return core_kinds[i];

@@ -365,6 +365,66 @@ static void test_context_init_and_blob(void) {
     CHECK_EQ(guest_fd_close(&table, fd), 0);
 }
 
+static int buf_emit(void *ctx, const void *data, size_t size) {
+    struct { unsigned char *buf; size_t len, cap; } *w = ctx;
+    if (w->len + size > w->cap) return -LINUX_ENOSPC;
+    memcpy(w->buf + w->len, data, size);
+    w->len += size;
+    return 0;
+}
+
+static void test_hotplug_and_snapshot(void) {
+    int fd = open_node();
+    CHECK(fd >= 0);
+
+    // Snapshot an open GPU render-node descriptor as a retired handle (no host VRAM state).
+    unsigned char raw[64] = {0};
+    struct { unsigned char *buf; size_t len, cap; } sink = {raw, 0, sizeof(raw)};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, buf_emit, &sink);
+    GuestFileDescription *desc = guest_fd_acquire(&table, fd);
+    CHECK(desc != NULL);
+    const GuestFdResource *res = guest_file_resource(desc);
+    CHECK(res->ops->snapshot != NULL);
+    CHECK_EQ(res->ops->snapshot(res->metadata, &writer), 0);
+    guest_file_release(desc);
+
+    // Restore the retired descriptor: ioctl returns -ENODEV, poll returns ERR|HUP, close is clean.
+    SnapshotReader reader = {.data = raw + 16, .size = sink.len - 16};
+    uint32_t kind = snapshot_get_u32(&reader);
+    CHECK_EQ(kind, (uint32_t)KERNEL_SNAPSHOT_FILE_GPU);
+    GuestFdResource retired = {0};
+    CHECK_EQ(kernel_gpu_snapshot_kind.restore(NULL, 0, &reader, &retired), 0);
+    int rfd = guest_fd_add(&table, retired, 0);
+    CHECK(rfd >= 0);
+    struct { uint64_t cap, val; } *gc = (void *)arena;
+    gc->cap = 1;
+    CHECK_EQ(ioctl_fd(rfd, IOC(3, 0x0c, 16), gc), -LINUX_ENODEV);
+    CHECK_EQ(guest_fd_close(&table, rfd), 0);
+
+    // Hot-unplug: existing open fd returns -ENODEV and new opens return -ENOENT.
+    KernelGpu *old_gpu = instance.gpu;
+    kernel_gpu_unplug(&instance);
+    CHECK_EQ(kernel_gpu_online(old_gpu), 0);
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x0c, 16), gc), -LINUX_ENODEV);
+    GuestFdResource nope = {0};
+    CHECK_EQ(kernel_gpu_open(&instance, 0, &nope), -LINUX_ENOENT);
+
+    // Hot-replug: new GPU comes online, new open succeeds, old fd still returns -ENODEV.
+    KernelGpu *fresh = kernel_gpu_new(&backend);
+    CHECK(fresh != NULL);
+    kernel_gpu_replug(&instance, fresh);
+    CHECK_EQ(kernel_gpu_online(instance.gpu), 1);
+    CHECK_EQ(ioctl_fd(fd, IOC(3, 0x0c, 16), gc), -LINUX_ENODEV);
+    int fd2 = open_node();
+    CHECK(fd2 >= 0);
+    CHECK_EQ(ioctl_fd(fd2, IOC(3, 0x0c, 16), gc), 0);
+
+    CHECK_EQ(guest_fd_close(&table, fd), 0);
+    CHECK_EQ(guest_fd_close(&table, fd2), 0);
+    kernel_gpu_free(old_gpu);
+}
+
 int main(void) {
     region = (GuestRegion){.start = {at(arena)}, .size = sizeof(arena), .permissions = GUEST_READ | GUEST_WRITE};
     memory = (GuestMemory){.regions = &region, .region_count = 1, .page_size = 4096};
@@ -380,6 +440,7 @@ int main(void) {
     uint32_t left = create(fd, 16, NULL); // a handle the file still has when it closes
     CHECK(left != 0);
     CHECK_EQ(guest_fd_close(&table, fd), 0);
+    test_hotplug_and_snapshot();
     CHECK_EQ(fake.contexts, 0);
     CHECK_EQ(fake.resources, fake.destroyed);
     guest_fd_table_close_all(&table);

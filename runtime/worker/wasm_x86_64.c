@@ -3060,7 +3060,7 @@ static const char *mount_file_systems(WasmProcess *self) {
     const KernelMountPlan plan = {
         .root = {kernel_indexfs_ops_of(&worker.image.index), &worker.image.index, kernel_imagefs_root(&worker.image)},
         .upper = KERNEL_MOUNT_UPPER_TMPFS,
-        .gpu_driver = worker.spec->gpu ? &gpu_blobs : NULL,
+        .gpu_driver = worker.instance.instance.gpu ? &gpu_blobs : NULL,
     };
     const KernelMountProcess process = {GUEST_X86_64, &self->space.memory, &self->files, process_id, parent_process_id};
     const char *failed =
@@ -3739,11 +3739,14 @@ int instance_start(const RunSpec *spec) {
     kernel_wake_use_sched(&worker.instance.wake, &worker.sched);
 
     if (ir_cache_init(&worker.cache, CACHE_BITS, CACHE_BUDGET)) return fail("no memory for the block cache");
-    if (spec->gpu) {
-        const char *gpu_error = start_gpu();
-        if (gpu_error) {
-            fprintf(stderr, "vmia: --gpu: %s\n", gpu_error);
-            return INSTANCE_FAILED;
+    if (spec->gpu != RUN_GPU_OFF) {
+        int want_force = spec->gpu == RUN_GPU_ON;
+        if (want_force || wasm_gl_available()) {
+            const char *gpu_error = start_gpu();
+            if (gpu_error && want_force) {
+                fprintf(stderr, "vmia: --gpu: %s\n", gpu_error);
+                return INSTANCE_FAILED;
+            }
         }
     }
     if (spec->audio) {
@@ -3781,7 +3784,7 @@ int instance_start(const RunSpec *spec) {
     if (run_spec_environment(spec, no_environment, &environment)) return fail("no memory for the environment");
     // Isolate guest GLES/EGL driver in /usr/lib/vmia so package managers never overwrite or conflict with it.
     char *gpu_ld_alloc = NULL;
-    if (spec->gpu) {
+    if (worker.instance.instance.gpu) {
         int found = 0;
         for (size_t i = 0; i < environment.count; ++i) {
             if (strncmp(environment.items[i], "LD_LIBRARY_PATH=", 16) == 0) {

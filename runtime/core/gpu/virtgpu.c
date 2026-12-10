@@ -12,13 +12,17 @@
 
 #include "core/event/park.h"
 #include "core/event/waiter.h"
+#include "core/fd/fd_events.h"
 #include "core/host_memory.h"
 #include "core/host_sync.h"
 #include "core/instance/instance.h"
 #include "core/linux_errno.h"
+#include "core/net/uevent.h"
+#include "core/snapshot/snapshot.h"
 #include "core/task/task.h"
 #include "core/types.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,15 +72,18 @@ struct KernelGpu {
     HostGpu host;
     KernelMutex lock;
     KernelWaiterQueue fence_waiters;
+    _Atomic int unplugged;
+    uint64_t generation;
     Resource **resources; // by id - 1
     uint32_t resource_count;
     uint32_t next_context;
     uint64_t next_fence;
 };
 
-// An open file of the render node: a DRM file.
+// An open file of the render node: a DRM file (or a retired handle with gpu == NULL after restore).
 typedef struct {
     KernelGpu *gpu;
+    uint64_t generation;
     unsigned flags;
     uint32_t context; // 0 until it renders or VIRTGPU_CONTEXT_INIT
     uint32_t capset;  // 0 for legacy implicit context, or VIRTGPU_CONTEXT_INIT capset id
@@ -87,18 +94,78 @@ typedef struct {
 // A buffer a PRIME export made: holds its resource.
 typedef struct {
     KernelGpu *gpu;
+    uint64_t generation;
     uint32_t resource;
 } GpuBuffer;
 
 static const KernelFileOps gpu_file_ops, gpu_buffer_ops;
 
+static int gpu_file_online(const GpuFile *file) {
+    return file && file->gpu && !atomic_load_explicit(&file->gpu->unplugged, memory_order_acquire) &&
+           file->generation == file->gpu->generation;
+}
+
+static int gpu_buffer_online(const GpuBuffer *buffer) {
+    return buffer && buffer->gpu && !atomic_load_explicit(&buffer->gpu->unplugged, memory_order_acquire) &&
+           buffer->generation == buffer->gpu->generation;
+}
+
+int kernel_gpu_online(const KernelGpu *gpu) {
+    return gpu != NULL && !atomic_load_explicit(&gpu->unplugged, memory_order_acquire);
+}
+
+static void emit_drm_uevent(Instance *instance, const char *action) {
+    if (!instance || !instance->uevents || !instance->processes) return;
+    KernelUevents *queue = instance->uevents;
+    char msg[512];
+    int n = snprintf(msg, sizeof(msg),
+                     "%s@/" KERNEL_GPU_DEVICE "/drm/renderD128%c"
+                     "ACTION=%s%c"
+                     "DEVPATH=/" KERNEL_GPU_DEVICE "/drm/renderD128%c"
+                     "SUBSYSTEM=drm%c"
+                     "DEVNAME=" KERNEL_GPU_NODE "%c"
+                     "MAJOR=%d%c"
+                     "MINOR=%d%c",
+                     action, 0, action, 0, 0, 0, 0, KERNEL_GPU_MAJOR, 0, KERNEL_GPU_MINOR, 0);
+    if (n <= 0 || (size_t)n > KERNEL_UDEV_MESSAGE_MAX) return;
+    kernel_ptable_lock_word(instance->processes, &queue->lock);
+    KernelUdevPacket *pkt = &queue->packets[queue->head % KERNEL_UDEV_PACKETS];
+    pkt->port = 0;
+    pkt->pid = 0;
+    pkt->destination = 1; // NETLINK_KOBJECT_UEVENT kernel group
+    pkt->length = (uint32_t)n;
+    memcpy(pkt->bytes, msg, (size_t)n);
+    ++queue->head;
+    kernel_ptable_unlock_word(&queue->lock);
+    if (instance->wake) kernel_wake_notify(instance->wake, &queue->changed, GUEST_EVENT_IN);
+}
+
 KernelGpu *kernel_gpu_new(const HostGpu *host) {
     KernelGpu *gpu = calloc(1, sizeof(*gpu));
     if (!gpu) return NULL;
     gpu->host = *host;
+    gpu->generation = 1;
+    atomic_init(&gpu->unplugged, 0);
     kernel_mutex_init(&gpu->lock);
     kernel_wq_init(&gpu->fence_waiters);
     return gpu;
+}
+
+void kernel_gpu_unplug(Instance *instance) {
+    if (!instance || !instance->gpu) return;
+    KernelGpu *gpu = instance->gpu;
+    if (atomic_exchange_explicit(&gpu->unplugged, 1, memory_order_acq_rel)) return;
+    kernel_wq_notify(&gpu->fence_waiters, GUEST_EVENT_IN | GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP);
+    emit_drm_uevent(instance, "remove");
+}
+
+void kernel_gpu_replug(Instance *instance, KernelGpu *replacement) {
+    if (!instance || !replacement) return;
+    uint64_t next_gen = instance->gpu ? instance->gpu->generation + 1 : 1;
+    replacement->generation = next_gen;
+    atomic_store_explicit(&replacement->unplugged, 0, memory_order_release);
+    instance->gpu = replacement;
+    emit_drm_uevent(instance, "add");
 }
 
 void kernel_gpu_fence_signal(KernelGpu *gpu) {
@@ -246,20 +313,22 @@ static int gpu_file_set_flags(void *object, unsigned flags) {
     return 0;
 }
 
-// A DRM file is readable when it has events (none: no vblank, no fence events) and always writable.
+// A DRM file is readable when it has events (none: no vblank, no fence events) and always writable;
+// once unplugged or retired across a snapshot, it signals POLLERR | POLLHUP.
 static uint32_t gpu_file_poll(void *object) {
-    (void)object;
-    return GUEST_EVENT_OUT;
+    return gpu_file_online((const GpuFile *)object) ? GUEST_EVENT_OUT : (GUEST_EVENT_ERR | GUEST_EVENT_HUP);
 }
 
 static void gpu_file_close(void *object) {
     GpuFile *file = object;
     KernelGpu *gpu = file->gpu;
-    kernel_mutex_lock(&gpu->lock);
-    for (uint32_t handle = 1; handle <= file->handle_count; ++handle)
-        if (file->handles[handle - 1]) handle_close(file, handle);
-    if (file->context) gpu->host.context_destroy(gpu->host.ctx, file->context);
-    kernel_mutex_unlock(&gpu->lock);
+    if (gpu) {
+        kernel_mutex_lock(&gpu->lock);
+        for (uint32_t handle = 1; handle <= file->handle_count; ++handle)
+            if (file->handles[handle - 1]) handle_close(file, handle);
+        if (file->context) gpu->host.context_destroy(gpu->host.ctx, file->context);
+        kernel_mutex_unlock(&gpu->lock);
+    }
     free(file->handles);
     free(file);
 }
@@ -268,6 +337,7 @@ static void gpu_file_close(void *object) {
 static int gpu_file_memory_object(void *object, uint64_t end, uint64_t *offset, int64_t *handle, uint64_t *capacity,
                                   uint64_t *inode) {
     GpuFile *file = object;
+    if (!gpu_file_online(file)) return -LINUX_ENODEV;
     KernelGpu *gpu = file->gpu;
     uint32_t id = (uint32_t)(*offset >> MAP_SHIFT);
     uint64_t at = *offset & ((UINT64_C(1) << MAP_SHIFT) - 1);
@@ -289,21 +359,51 @@ static int gpu_file_describe(void *object, char *out, size_t capacity) {
     return snprintf(out, capacity, "/dev/" KERNEL_GPU_NODE) < (int)capacity ? 0 : -LINUX_ENAMETOOLONG;
 }
 
+static int gpu_file_snapshot(void *object, SnapshotWriter *out) {
+    GpuFile *file = object;
+    // Serialize as a retired DRM render-node descriptor (no host VRAM state); after restore on any
+    // target host, ioctls on this fd return -ENODEV (EGL_CONTEXT_LOST) until the guest reopens
+    // /dev/dri/renderD128 on the target host's GPU.
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_GPU);
+    snapshot_put_u32(out, file->flags);
+    return out->error;
+}
+
 static const KernelFileOps gpu_file_ops = {
     .scope = KSCOPE_PROCESS, .poll_mask = gpu_file_poll, .get_flags = gpu_file_get_flags,
     .set_flags = gpu_file_set_flags, .stat = gpu_file_stat, .memory_object = gpu_file_memory_object,
-    .describe = gpu_file_describe, .close = gpu_file_close,
+    .describe = gpu_file_describe, .snapshot = gpu_file_snapshot, .close = gpu_file_close,
 };
 
 int kernel_gpu_open(Instance *instance, unsigned flags, GuestFdResource *out) {
-    if (!instance || !instance->gpu) return -LINUX_ENOENT;
+    if (!instance || !kernel_gpu_online(instance->gpu)) return -LINUX_ENOENT;
     GpuFile *file = calloc(1, sizeof(*file));
     if (!file) return -LINUX_ENOMEM;
     file->gpu = instance->gpu;
+    file->generation = instance->gpu->generation;
     file->flags = flags & (KOPEN_ACCMODE | KOPEN_NONBLOCK);
     *out = (GuestFdResource){.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &gpu_file_ops};
     return 0;
 }
+
+static int gpu_file_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
+                            GuestFdResource *out) {
+    (void)restore;
+    (void)version;
+    unsigned flags = snapshot_get_u32(in);
+    if (in->error || (flags & ~(KOPEN_ACCMODE | KOPEN_NONBLOCK)) || (flags & KOPEN_ACCMODE) > KOPEN_RDWR)
+        return -LINUX_EINVAL;
+    GpuFile *file = calloc(1, sizeof(*file));
+    if (!file) return -LINUX_ENOMEM;
+    // Retired descriptor: keeps its fd number, returns -ENODEV on ioctl/mmap until closed.
+    file->gpu = NULL;
+    file->generation = 0;
+    file->flags = flags;
+    *out = (GuestFdResource){.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &gpu_file_ops};
+    return 0;
+}
+
+const KernelSnapshotFileKind kernel_gpu_snapshot_kind = {KERNEL_SNAPSHOT_FILE_GPU, 0, gpu_file_restore, NULL};
 
 // ---- Exported buffers (dma-bufs) ----------------------------------------------------------------
 
@@ -316,6 +416,7 @@ static int gpu_buffer_stat(void *object, KernelStat *status) {
 static int gpu_buffer_memory_object(void *object, uint64_t end, uint64_t *offset, int64_t *handle, uint64_t *capacity,
                                     uint64_t *inode) {
     GpuBuffer *buffer = object;
+    if (!gpu_buffer_online(buffer)) return -LINUX_ENODEV;
     KernelGpu *gpu = buffer->gpu;
     kernel_mutex_lock(&gpu->lock);
     Resource *resource = resource_of(gpu, buffer->resource);
@@ -370,7 +471,7 @@ int kernel_gpu_dmabuf_install_right(Instance *instance, GuestFdTable *table,
         kernel_mutex_unlock(&gpu->lock);
         return -LINUX_ENOMEM;
     }
-    *buffer = (GpuBuffer){gpu, resource->id};
+    *buffer = (GpuBuffer){gpu, gpu->generation, resource->id};
     ++resource->refs;
     kernel_mutex_unlock(&gpu->lock);
     GuestFdResource opened = {.metadata = buffer, .kind = GUEST_FILE_KERNEL, .ops = &gpu_buffer_ops};
@@ -581,6 +682,7 @@ static int64_t resource_wait(GpuFile *file, const unsigned char *arg) {
     int error = context_of(file);
     if (error) return error;
     for (;;) {
+        if (!gpu_file_online(file)) return -LINUX_ENODEV;
         if (gpu->host.retired(gpu->host.ctx) >= resource->busy) {
             host_memory_publish(resource->handle, 0, resource->size);
             return 0;
@@ -613,7 +715,7 @@ static int prime_export(GpuFile *file, GuestFdTable *table, unsigned char *arg) 
     if (flags & ~(uint32_t)(DRM_CLOEXEC | DRM_RDWR)) return -LINUX_EINVAL;
     GpuBuffer *buffer = malloc(sizeof(*buffer));
     if (!buffer) return -LINUX_ENOMEM;
-    *buffer = (GpuBuffer){file->gpu, resource->id};
+    *buffer = (GpuBuffer){file->gpu, file->generation, resource->id};
     ++resource->refs;
     GuestFdResource opened = {.metadata = buffer, .kind = GUEST_FILE_KERNEL, .ops = &gpu_buffer_ops};
     int fd = guest_fd_add(table, opened, flags & DRM_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
@@ -651,6 +753,7 @@ static int prime_import(GpuFile *file, GuestFdTable *table, unsigned char *arg) 
 }
 
 static int64_t file_ioctl(GpuFile *file, const GuestMemory *memory, GuestFdTable *table, uint32_t nr, unsigned char *arg) {
+    if (!gpu_file_online(file)) return -LINUX_ENODEV;
     KernelGpu *gpu = file->gpu;
     switch (nr) {
     case NR_VERSION: return drm_version(memory, arg);
