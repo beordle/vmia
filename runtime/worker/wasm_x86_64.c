@@ -3956,11 +3956,22 @@ int64_t instance_step(int64_t budget_ns, int *status) {
             return INSTANCE_STEP_DONE;
         }
         if (ran == 0 && !moved && !sockets_moved()) {
-            if (deadline < 0) return INSTANCE_STEP_WAIT;
-            // Convert guest monotonic deadline (which carries restored SNAPSHOT_CLOCK offset) to
-            // the host's WASI monotonic clock so the JS embedder computes the right setTimeout.
-            int64_t wait_ns = deadline - kernel_clock_monotonic_ns();
-            if (wait_ns <= 0) return 0;
+            int64_t wait_ns;
+#ifdef __wasm_atomics__
+            int mt_active = atomic_load_explicit(&worker.mt_ready, memory_order_relaxed) != 0;
+#else
+            int mt_active = 0;
+#endif
+            if (deadline < 0) {
+                if (!mt_active) return INSTANCE_STEP_WAIT;
+                wait_ns = 5 * INT64_C(1000000);
+            } else {
+                // Convert guest monotonic deadline (which carries restored SNAPSHOT_CLOCK offset) to
+                // the host's WASI monotonic clock so the JS embedder computes the right setTimeout.
+                wait_ns = deadline - kernel_clock_monotonic_ns();
+                if (wait_ns <= 0) return 0;
+                if (mt_active && wait_ns > 5 * INT64_C(1000000)) wait_ns = 5 * INT64_C(1000000);
+            }
             struct timespec host_now;
             clock_gettime(CLOCK_MONOTONIC, &host_now);
             return (int64_t)host_now.tv_sec * INT64_C(1000000000) + host_now.tv_nsec + wait_ns;
