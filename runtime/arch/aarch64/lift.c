@@ -1512,7 +1512,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
             IrValue unord = ir_bin(b, IR_XOR, ord, ir_const(b, IR_I32, 1));
             // ARMv8 FCMP NZCV: eq->0110, lt->1000, gt->0010, unord->0011
             ir_put(b, AARCH64_SLOT_N, lt);
-            ir_put(b, AARCH64_SLOT_Z, ir_bin(b, IR_OR, eq, unord));
+            ir_put(b, AARCH64_SLOT_Z, eq);
             ir_put(b, AARCH64_SLOT_C, ir_bin(b, IR_XOR, lt, ir_const(b, IR_I32, 1)));
             ir_put(b, AARCH64_SLOT_V, unord);
             if (fh) fh->kind = FH_NONE;
