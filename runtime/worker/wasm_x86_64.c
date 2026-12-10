@@ -127,7 +127,7 @@ enum {
     // never shrinks, and apk's blocks alone came to 38 MiB without one; for one process 4, 8 and
     // 16 MiB ran apk, a shell loop and awk as fast as no limit (refactor/34-wasm.md, 4.5.1).
     CACHE_BUDGET = 16 << 20,
-    JUMP_SLOTS = 1 << 15,  // a process's jump cache of blocks made ahead of time (IrWasmJump, 512 KiB)
+    JUMP_SLOTS = 1 << 17,  // a process's jump cache of blocks made ahead of time (IrWasmJump, 2 MiB)
     XSAVE_BYTES = 512 + 64, // the legacy area and the XSAVE header: x87 and SSE
     XSAVE_X87_SSE = 3,
     USER_CS = 0x33,
@@ -372,6 +372,7 @@ static struct {
     uint64_t blocks, misses; // blocks entered in the images' code, and how often the interpreter ran instead
     uint64_t calls, cross_jumps, accesses, helpers, ops; // diagnostic & adaptive JIT counters
     uint64_t loaded;         // modules put into the blocks' table
+    uint32_t page_gen_seq;   // monotonic nonzero (process, mapping-gen) token for Wasm stub cache persistence
     uint32_t jit_threshold;  // 0: record on first lift; >0: record after this many interpreter hits
     uint8_t jit_hits[4096];  // saturating per-block hit counter for runtime JIT
     // Zero-overhead per-process hot working-set seeds sampled at cross-module jumps (+2) and fuel expiry (+1).
@@ -580,13 +581,25 @@ WASM_EXPORT("vmia_aot_module") int64_t vmia_aot_module(int number, uint32_t modu
 }
 
 // The embedder has put module `module` into the blocks' table at `base` (0: it could not).
+static void aot_module_set_ready(AotImage *im, uint32_t local, uint32_t base, int async_ready) {
+    im->modules[local].state = base ? MODULE_READY : MODULE_FAILED;
+    im->modules[local].base = base;
+    if (base) {
+        ++aot.loaded;
+        if (async_ready) {
+            // Async WebAssembly.compile() finished after jumps[] may have been refilled with older
+            // Tier-1 fragments: bump generation + retire_gen so the new Tier-2 module takes over.
+            ++aot.generation;
+            ++aot.retire_gen;
+        }
+    }
+}
+
 WASM_EXPORT("vmia_aot_ready") void vmia_aot_ready(uint32_t module, uint32_t base) {
     uint32_t local;
     AotImage *im = image_of_module(module, &local);
     if (!im) return;
-    im->modules[local].state = base ? MODULE_READY : MODULE_FAILED;
-    im->modules[local].base = base;
-    aot.loaded += base != 0;
+    aot_module_set_ready(im, local, base, 1);
 }
 
 static WasmProcess *aot_running; // the process whose code runs now (aot_run)
@@ -1155,7 +1168,8 @@ static AotMapping *mapping_at(WasmProcess *self, uint64_t pc, int compat) {
     if (!m || m->generation == aot.generation) return m;
     m->generation = aot.generation;
     m->found_count = 0;
-    for (size_t i = 0; i < aot.image_count && m->found_count < AOT_MAPPING_IMAGES; ++i) {
+    // Populate newest images first so consolidated Tier-2 modules are never evicted by >256 older T1 fragments.
+    for (size_t i = aot.image_count; i-- > 0 && m->found_count < AOT_MAPPING_IMAGES;) {
         if (aot.images[i].retired || !aot.images[i].fingerprint) continue;
         uint32_t region = shadow_aot_region(&aot.images[i].image, &m->key);
         if (region) m->found[m->found_count++].image = (uint32_t)i, m->found[m->found_count - 1].region = region;
@@ -1832,8 +1846,8 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
     if (slot->pc == pc) return slot->function;
     AotMapping *m = mapping_at(self, pc, compat);
     if (!m) return 0;
-    // Prefer newest images first so consolidated Tier-2 modules immediately supersede older fragments.
-    for (size_t k = m->found_count; k-- > 0;) {
+    // m->found[] is ordered newest-first so consolidated Tier-2 modules supersede older fragments.
+    for (size_t k = 0; k < m->found_count; ++k) {
         AotImage *im;
         const ShadowShareEntry *entry = image_entry(m, pc, k, &im);
         if (!entry) continue;
@@ -1843,7 +1857,7 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
             im->modules[module].state = MODULE_LOADING;
             int32_t base = aot_load_import(im->first_module + module, im->image.modules[module].sha256,
                                            im->image.modules[module].entry_count, m->found[k].image);
-            if (base) vmia_aot_ready(im->first_module + module, base > 0 ? (uint32_t)base : 0);
+            if (base) aot_module_set_ready(im, module, base > 0 ? (uint32_t)base : 0, 0);
         }
         if (im->modules[module].state != MODULE_READY) continue; // another image may have it now
         if (slot->pc == ir_wasm_jump_empty(idx)) aot_prefill_region(self, im, m->found[k].region);
@@ -1919,6 +1933,8 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
         self->aot_ctx.window = (uint32_t)(uintptr_t)window;
         self->aot_ctx.jumps = (uint32_t)(uintptr_t)self->jumps;
         self->aot_ctx.jump_mask = JUMP_SLOTS - 1;
+        if (++aot.page_gen_seq == 0) ++aot.page_gen_seq;
+        self->aot_ctx.page_gen = aot.page_gen_seq;
         if (self->space.full_64bit) {
             for (size_t i = 0; i < 8; ++i) {
                 uint64_t b = 0;
