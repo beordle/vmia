@@ -919,6 +919,27 @@ WASM_EXPORT("vmia_resize") int vmia_resize(unsigned cols, unsigned rows) {
     return wasm_stdio_resize(&worker.stdio, cols, rows);
 }
 
+WASM_EXPORT("vmia_tmp_write") int vmia_tmp_write(const char *name, const void *data, size_t size, uint32_t mode) {
+    if (!name || !name[0] || strchr(name, '/')) return -LINUX_EINVAL;
+    KernelOpened opened;
+    int err = kernel_tmpfs_ops.open(&worker.mounts.vfs.tmp, (KernelFsNode){0}, name,
+                                    KOPEN_WRONLY | KOPEN_CREAT | KOPEN_TRUNC, mode ? mode : 0755u, NULL, &opened);
+    if (err) return err;
+    size_t written = 0;
+    const uint8_t *src = data;
+    while (written < size) {
+        int64_t n = opened.resource.ops->pwrite(opened.resource.metadata, src + written,
+                                                size - written, (int64_t)written);
+        if (n <= 0) {
+            err = n < 0 ? (int)n : -LINUX_EIO;
+            break;
+        }
+        written += (size_t)n;
+    }
+    kernel_opened_release(&opened);
+    return err;
+}
+
 WASM_EXPORT("vmia_aot_counts") void vmia_aot_counts(uint64_t *out) {
     out[0] = worker.aot_ran;
     out[1] = worker.interpreted;
