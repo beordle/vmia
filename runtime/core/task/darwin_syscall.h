@@ -203,6 +203,7 @@ typedef struct {
     struct DarwinMachPacket *messages, *last_message;
     struct DarwinMachWait *receivers;
     unsigned message_count, make_send_count;
+    uint32_t dead_name_notify; // MACH_NOTIFY_DEAD_NAME target port name in this task
 } DarwinPort;
 
 typedef struct {
