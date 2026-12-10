@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>VMIA WebRTC P2P Post-Copy 热迁移断言测试页</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px; min-height: 100vh;
+    background: #0b1020; color: #e2e8f0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    border-bottom: 1px solid #1e293b; padding-bottom: 12px;
+  }
+  h1 { margin: 0; font-size: 18px; }
+  .pill {
+    padding: 4px 12px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    background: #1e293b; color: #94a3b8;
+  }
+  .pill.pass { background: #064e3b; color: #34d399; }
+  .pill.fail { background: #7f1d1d; color: #fca5a5; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: #0f172a; border: 1px solid #1e293b; border-radius: 10px;
+    padding: 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .card h2 { margin: 0; font-size: 14px; color: #cbd5e1; display: flex; justify-content: space-between; }
+  .sub { font-size: 12px; color: #94a3b8; }
+  pre {
+    margin: 0; padding: 10px; background: #020617; border: 1px solid #1e293b;
+    border-radius: 6px; font-size: 12px; line-height: 1.45; color: #94a3b8;
+    height: 190px; overflow: auto; white-space: pre-wrap;
+  }
+  .checks { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px; }
+  .check {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border-radius: 6px; background: #1e293b66; font-size: 12.5px;
+  }
+  .badge {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 4px;
+    background: #334155; color: #cbd5e1;
+  }
+  .badge.pass { background: #065f46; color: #6ee7b7; }
+  .badge.fail { background: #991b1b; color: #fecaca; }
+  button {
+    background: #2563eb; color: #fff; border: none; border-radius: 6px;
+    padding: 7px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .metrics { font-size: 12px; color: #38bdf8; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+</style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>VMIA WebRTC P2P Post-Copy 热迁移 — 端到端断言页</h1>
+      <div id="metrics" class="metrics">STUN + RTCPeerConnection + RTCDataChannel (VMIAPC01) 准备中…</div>
+    </div>
+    <div style="display:flex; gap:10px; align-items:center;">
+      <button id="btn-migrate" disabled>⚡ 立即 WebRTC 热迁移</button>
+      <div id="overall" class="pill">RUNNING…</div>
+    </div>
+  </header>
+
+  <div class="checks">
+    <div class="check"><span>M1. 源端 Alpine 进程运行并初始化 2 MiB 内存校验</span><span id="c-m1" class="badge">WAIT</span></div>
+    <div class="check"><span>M2. 源端 vmia.snapshot() 冻结生成快照</span><span id="c-m2" class="badge">WAIT</span></div>
+    <div class="check"><span>M3. WebRTC ICE + RTCDataChannel P2P 握手成功</span><span id="c-m3" class="badge">WAIT</span></div>
+    <div class="check"><span>M4. Post-Copy (VMIAPC01) P2P 按需拉页传输</span><span id="c-m4" class="badge">WAIT</span></div>
+    <div class="check"><span>M5. 目标端无缝续跑且 2 MiB 内存校验完全一致</span><span id="c-m5" class="badge">WAIT</span></div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2><span>源端 VM（Source Browser Worker）</span><span id="src-status" class="sub">启动中…</span></h2>
+      <pre id="src-log"></pre>
+    </div>
+    <div class="card">
+      <h2><span>目标端 VM（Target Browser Worker）</span><span id="dst-status" class="sub">等待 WebRTC 迁移…</span></h2>
+      <pre id="dst-log"></pre>
+    </div>
+  </div>
+
+<script type="module">
+import {servePostCopyWebRTC, connectPostCopyWebRTC} from './webrtc_postcopy.mjs';
+
+const srcLog = document.getElementById('src-log');
+const dstLog = document.getElementById('dst-log');
+const srcStatus = document.getElementById('src-status');
+const dstStatus = document.getElementById('dst-status');
+const metricsEl = document.getElementById('metrics');
+const overallEl = document.getElementById('overall');
+const btnMigrate = document.getElementById('btn-migrate');
+
+const checks = {m1: 'WAIT', m2: 'WAIT', m3: 'WAIT', m4: 'WAIT', m5: 'WAIT'};
+let expectedChecksum = '';
+let srcLastTick = 0;
+let snapTick = 0;
+let migrated = false;
+let snapBytes = null;
+let rtcServer = null;
+
+function updateUI() {
+  for (const [k, v] of Object.entries(checks)) {
+    const el = document.getElementById(`c-${k}`);
+    if (!el) continue;
+    el.textContent = v;
+    el.className = 'badge ' + (v === 'PASS' ? 'pass' : v === 'WAIT' ? '' : 'fail');
+  }
+  const vals = Object.values(checks);
+  const failed = vals.filter(v => v.startsWith('FAIL')).length;
+  const done = vals.every(v => v !== 'WAIT');
+  if (failed > 0) {
+    overallEl.textContent = `FAIL (${failed})`;
+    overallEl.className = 'pill fail';
+  } else if (done) {
+    overallEl.textContent = 'ALL 5 P2P MIGRATION ASSERTIONS PASSED';
+    overallEl.className = 'pill pass';
+  }
+  window.__VMIA_WEBRTC_ASSERT__ = {done, allPassed: done && failed === 0, checks: {...checks}, srcLastTick, expectedChecksum};
+}
+updateUI();
+
+const dec = new TextDecoder();
+function appendLog(el, line) {
+  el.textContent += line + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+
+// 1. Start Source Worker running /usr/bin/mig_counter
+const srcWorker = new Worker('./worker.mjs', {type: 'module'});
+let srcBuf = '';
+srcWorker.onmessage = ({data}) => {
+  if (data.type === 'output') {
+    srcBuf += dec.decode(data.bytes, {stream: true});
+    const parts = srcBuf.split('\n');
+    srcBuf = parts.pop();
+    for (const raw of parts) {
+      const line = raw.trim();
+      if (!line) continue;
+      appendLog(srcLog, line);
+      const im = /^INIT_CHECKSUM=([0-9a-f]+)/.exec(line);
+      if (im) expectedChecksum = im[1];
+      const tm = /^TICK=(\d+)\s+CHECKSUM=([0-9a-f]+)\s+OK=1/.exec(line);
+      if (tm) {
+        srcLastTick = Number(tm[1]);
+        if (srcLastTick >= 2 && checks.m1 === 'WAIT') {
+          checks.m1 = 'PASS';
+          btnMigrate.disabled = false;
+          updateUI();
+          // Auto-trigger live WebRTC P2P migration at tick 3 for automated verification!
+          if (!migrated) triggerMigration();
+        }
+      }
+    }
+  } else if (data.type === 'status' || data.type === 'ready') {
+    srcStatus.textContent = data.text;
+  } else if (data.type === 'snapshot') {
+    snapBytes = data.bytes;
+    snapTick = srcLastTick;
+    srcWorker.terminate(); // Source VM hands off execution cleanly to Target VM
+    checks.m2 = 'PASS';
+    srcStatus.textContent = `已冻结快照 @ tick=${snapTick} (${(snapBytes.byteLength / 1024).toFixed(1)} KiB)`;
+    updateUI();
+    startWebRTCMigration(snapBytes);
+  } else if (data.type === 'error') {
+    appendLog(srcLog, 'ERROR: ' + data.text);
+    if (checks.m2 === 'WAIT') checks.m2 = 'FAIL';
+    updateUI();
+  }
+};
+
+srcWorker.postMessage({
+  type: 'start',
+  gpu: false,
+  aot: 'off',
+  command: ['/usr/bin/mig_counter'],
+});
+
+function triggerMigration() {
+  if (migrated) return;
+  migrated = true;
+  btnMigrate.disabled = true;
+  srcStatus.textContent = `正在冻结快照 (tick=${srcLastTick})…`;
+  srcWorker.postMessage({type: 'snapshot'});
+}
+btnMigrate.addEventListener('click', triggerMigration);
+
+async function startWebRTCMigration(bytes) {
+  const room = 'mig-' + Math.random().toString(36).slice(2, 8);
+  const t0 = performance.now();
+  try {
+    metricsEl.textContent = `房间 ${room}: 正在通过 STUN + /signal/${room} 建立 WebRTC P2P 通道…`;
+    // Source side serves VMIAPC01 over RTCDataChannel
+    const servePromise = servePostCopyWebRTC(bytes, {
+      room,
+      headBytes: 65536, // 64 KiB eager head -> forces real P2P demand paging for the 2 MiB heap!
+      onProgress: info => {
+        if (info.stage === 'connected') {
+          checks.m3 = 'PASS';
+          updateUI();
+        }
+        if (info.fetchOps > 0) {
+          checks.m4 = 'PASS';
+          metricsEl.textContent =
+            `WebRTC P2P (${info.iceType}) · 房间 ${room} · 快照 ${(bytes.byteLength / 1024).toFixed(0)} KiB · ` +
+            `Post-Copy 按需拉页 ${info.fetchOps} 次 (${(info.fetchBytes / 1024).toFixed(0)} KiB)`;
+          updateUI();
+        }
+      },
+    });
+    // Target side connects over WebRTC P2P
+    const client = await connectPostCopyWebRTC({room});
+    rtcServer = await servePromise;
+    checks.m3 = 'PASS';
+    updateUI();
+
+    // Bridge RTCDataChannel readRange to Target Worker via MessageChannel
+    const ch = new MessageChannel();
+    client.attachPort(ch.port1);
+
+    const dstWorker = new Worker('./worker.mjs', {type: 'module'});
+    let dstBuf = '';
+    dstWorker.onmessage = ({data}) => {
+      if (data.type === 'output') {
+        dstBuf += dec.decode(data.bytes, {stream: true});
+        const parts = dstBuf.split('\n');
+        dstBuf = parts.pop();
+        for (const raw of parts) {
+          const line = raw.trim();
+          if (!line) continue;
+          appendLog(dstLog, line);
+          const tm = /^TICK=(\d+)\s+CHECKSUM=([0-9a-f]+)\s+OK=1/.exec(line);
+          if (tm) {
+            const dstTick = Number(tm[1]);
+            const dstSum = tm[2];
+            if (dstTick >= snapTick && dstSum === expectedChecksum) {
+              checks.m5 = 'PASS';
+              const dt = (performance.now() - t0).toFixed(0);
+              const st = client.stats();
+              if (st.fetchOps > 0) checks.m4 = 'PASS';
+              dstStatus.textContent = `续跑成功！tick=${dstTick} (从 tick=${snapTick} 无缝接管, ${dt}ms)`;
+              metricsEl.textContent =
+                `WebRTC P2P (${st.iceType}) · 房间 ${room} · 快照 ${(st.totalSize / 1024).toFixed(0)} KiB · ` +
+                `首包 ${(st.headSize / 1024).toFixed(0)} KiB · P2P 按需拉页 ${st.fetchOps} 次 (${(st.fetchBytes / 1024).toFixed(0)} KiB) · 耗时 ${dt}ms`;
+              updateUI();
+            }
+          }
+        }
+      } else if (data.type === 'status' || data.type === 'ready') {
+        dstStatus.textContent = data.text;
+      } else if (data.type === 'error') {
+        appendLog(dstLog, 'ERROR: ' + data.text);
+        checks.m5 = 'FAIL';
+        updateUI();
+      }
+    };
+
+    dstWorker.postMessage({
+      type: 'start',
+      gpu: false,
+      aot: 'off',
+      webrtcPort: ch.port2,
+      webrtcSize: client.size,
+      webrtcHeadSize: client.headSize,
+    }, [ch.port2]);
+  } catch (err) {
+    appendLog(dstLog, 'MIGRATION ERROR: ' + (err.message || err));
+    if (checks.m3 === 'WAIT') checks.m3 = 'FAIL';
+    else checks.m5 = 'FAIL';
+    updateUI();
+  }
+}
+</script>
+</body>
+</html>
