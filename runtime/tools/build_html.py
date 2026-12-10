@@ -174,6 +174,32 @@ self.onmessage = async ({ data }) => {
     if (data.type === 'screen') vmia?.screen(data.width, data.height);
     return;
   }
+  if (data.type === 'drop_file') {
+    const raw = data.bytes instanceof Uint8Array ? data.bytes : new Uint8Array(data.bytes);
+    const safeName = String(data.name || 'dropped.bin').replace(/[^A-Za-z0-9._-]/g, '_');
+    const rc = vmia?.writeTmpFile(safeName, raw, 0o755);
+    if (rc !== 0) {
+      self.postMessage({ type: 'status', text: `Drop failed (${rc}): /tmp/${safeName}`, failed: true });
+      return;
+    }
+    const isElf = raw.length >= 4 && raw[0] === 0x7f && raw[1] === 0x45 && raw[2] === 0x4c && raw[3] === 0x46;
+    const isExe = raw.length >= 2 && raw[0] === 0x4d && raw[1] === 0x5a;
+    const isScript = raw.length >= 2 && raw[0] === 0x23 && raw[1] === 0x21;
+    const kind = isElf ? 'elf' : isExe ? 'exe' : isScript ? 'script' : 'file';
+    self.postMessage({ type: 'dropped', path: `/tmp/${safeName}`, name: safeName, kind, size: raw.length });
+    if (data.run !== false) {
+      let cmd = '';
+      if (isElf || isScript) {
+        cmd = `/tmp/${safeName}\n`;
+      } else if (isExe) {
+        cmd = `[ -e /proc/sys/fs/binfmt_misc/DOSWin ] || echo ':DOSWin:M::MZ::/usr/bin/wine:' > /proc/sys/fs/binfmt_misc/register 2>/dev/null; if [ -x /usr/bin/wine ]; then /tmp/${safeName}; else echo "[EXE detected: /tmp/${safeName} (${raw.length} bytes)] binfmt_misc -> /usr/bin/wine (Wine not installed in this image)"; fi\n`;
+      } else {
+        cmd = `ls -lh /tmp/${safeName}\n`;
+      }
+      vmia?.input(new TextEncoder().encode(cmd));
+    }
+    return;
+  }
   if (data.type === 'snapshot') {
     const snap = vmia?.snapshot();
     if (snap) self.postMessage({ type: 'snapshot', bytes: snap }, [snap.buffer]);
@@ -344,16 +370,18 @@ button:hover{{background:#3c3c3c}}
 #screen{{display:none;flex:1;width:100%;min-height:0;background:#000;outline:none}}
 body.desktop #screen{{display:block}}
 body.desktop #terminal{{flex:0 0 140px;border-top:1px solid #2d2d2d}}
-body.dragover #terminal::after{{content:'Drop .snap file to restore immediately';position:absolute;inset:8px;border:2px dashed #4ec9b0;background:rgba(16,16,16,0.88);color:#4ec9b0;display:flex;align-items:center;justify-content:center;font-size:16px;pointer-events:none;z-index:10}}
+body.dragover #terminal::after{{content:'Drop ELF / EXE to execute, or .snap to restore';position:absolute;inset:8px;border:2px dashed #4ec9b0;background:rgba(16,16,16,0.88);color:#4ec9b0;display:flex;align-items:center;justify-content:center;font-size:16px;pointer-events:none;z-index:10}}
 </style>
 </head>
 <body>
 <div id="bar">
   <span id="title">{title}</span>
   <span id="status">Booting VMIA single-file HTML...</span>
+  <button id="runFileBtn" title="Pick a local Linux ELF or Windows EXE to run inside VMIA">Run ELF/EXE</button>
   <button id="wispBtn" title="Configure Wisp WebSocket relay URL">Net</button>
   <button id="loadBtn" title="Restore a local .snap memory snapshot (or drag & drop)">Load .snap</button>
   <button id="snapBtn" title="Save live process memory snapshot (.snap)">Snapshot</button>
+  <input id="runFileInput" type="file" hidden>
   <input id="snapFile" type="file" accept=".snap,application/octet-stream" hidden>
 </div>
 <canvas id="screen" tabindex="0"></canvas>
@@ -377,6 +405,8 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
   let canvasTransferred = false;
 
   const statusEl = document.getElementById('status');
+  const runFileBtn = document.getElementById('runFileBtn');
+  const runFileInput = document.getElementById('runFileInput');
   const snapBtn = document.getElementById('snapBtn');
   const loadBtn = document.getElementById('loadBtn');
   const wispBtn = document.getElementById('wispBtn');
@@ -551,6 +581,7 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
       stderr: b => term.write(b),
       network: wispUrl ? new WispNetwork() : undefined,
     }});
+    mainThreadVmia = vmia;
     vmia.image('alpine', rootfs);
     snapBtn.onclick = () => {{
       const snap = vmia.snapshot();
@@ -590,6 +621,35 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
   window.__vmiaLoadSnapshot = (bytes) => loadSnapshotBytes(new Uint8Array(bytes), 'in-memory.snap');
   window.__vmiaTakeSnapshot = () => activeWorker?.postMessage({{ type: 'snapshot' }});
 
+  let mainThreadVmia = null;
+  function dropHostFile(name, bytes) {{
+    const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (activeWorker) {{
+      const copy = raw.slice();
+      activeWorker.postMessage({{ type: 'drop_file', name, bytes: copy, run: true }}, [copy.buffer]);
+      say(`Dropped ${{name}} (${{raw.length}} B) -> /tmp/${{name}}`);
+    }} else if (mainThreadVmia) {{
+      const safeName = String(name || 'dropped.bin').replace(/[^A-Za-z0-9._-]/g, '_');
+      const rc = mainThreadVmia.writeTmpFile(safeName, raw, 0o755);
+      if (rc !== 0) {{ say(`Drop failed (${{rc}})`, true); return; }}
+      const isElf = raw.length >= 4 && raw[0] === 0x7f && raw[1] === 0x45 && raw[2] === 0x4c && raw[3] === 0x46;
+      const isExe = raw.length >= 2 && raw[0] === 0x4d && raw[1] === 0x5a;
+      const cmd = isElf ? `/tmp/${{safeName}}\\n` : isExe
+        ? `[ -e /proc/sys/fs/binfmt_misc/DOSWin ] || echo ':DOSWin:M::MZ::/usr/bin/wine:' > /proc/sys/fs/binfmt_misc/register 2>/dev/null; if [ -x /usr/bin/wine ]; then /tmp/${{safeName}}; else echo "[EXE detected: /tmp/${{safeName}} (${{raw.length}} bytes)] binfmt_misc -> /usr/bin/wine (Wine not installed in this image)"; fi\\n`
+        : `ls -lh /tmp/${{safeName}}\\n`;
+      mainThreadVmia.input(enc.encode(cmd));
+      say(`Dropped ${{safeName}} (${{raw.length}} B) -> /tmp/${{safeName}}`);
+    }}
+  }}
+  window.__vmiaDropFile = dropHostFile;
+
+  runFileBtn.onclick = () => runFileInput.click();
+  runFileInput.onchange = async () => {{
+    const f = runFileInput.files?.[0];
+    if (!f) return;
+    runFileInput.value = '';
+    dropHostFile(f.name, new Uint8Array(await f.arrayBuffer()));
+  }};
   snapBtn.onclick = () => activeWorker?.postMessage({{ type: 'snapshot' }});
   loadBtn.onclick = () => snapFile.click();
   snapFile.onchange = async () => {{
@@ -606,7 +666,7 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
     startInstance(null, snapUrl);
   }};
 
-  // Drag & drop any .snap file directly onto the window to restore immediately.
+  // Drag & drop .snap to restore, or any ELF / EXE / script to write into /tmp and run immediately.
   window.addEventListener('dragover', e => {{ e.preventDefault(); document.body.classList.add('dragover'); }});
   window.addEventListener('dragleave', e => {{ if (e.target === document.documentElement || e.target === document.body) document.body.classList.remove('dragover'); }});
   window.addEventListener('drop', async e => {{
@@ -614,7 +674,11 @@ body.dragover #terminal::after{{content:'Drop .snap file to restore immediately'
     document.body.classList.remove('dragover');
     const f = e.dataTransfer?.files?.[0];
     if (!f) return;
-    await loadSnapshotBytes(new Uint8Array(await f.arrayBuffer()), f.name);
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    const isSnap = f.name.toLowerCase().endsWith('.snap') ||
+      (bytes.length >= 4 && bytes[0] === 0x56 && bytes[1] === 0x4d && bytes[2] === 0x49 && bytes[3] === 0x41);
+    if (isSnap) await loadSnapshotBytes(bytes, f.name);
+    else dropHostFile(f.name, bytes);
   }});
 
   async function boot() {{
