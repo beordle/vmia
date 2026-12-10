@@ -310,7 +310,7 @@ typedef struct AotMapping {
     } found[AOT_MAPPING_IMAGES];
 } AotMapping;
 
-enum { MODULE_NONE = 0, MODULE_LOADING, MODULE_READY, MODULE_FAILED };
+enum { MODULE_NONE = 0, MODULE_WANT, MODULE_LOADING, MODULE_READY, MODULE_FAILED };
 
 typedef struct {
     ShadowAotImage image;
@@ -379,6 +379,7 @@ static struct {
     uint64_t calls, cross_jumps, accesses, helpers, ops; // diagnostic & adaptive JIT counters
     uint64_t loaded;         // modules put into the blocks' table
     _Atomic uint32_t page_gen_seq; // monotonic nonzero (process, mapping-gen) token for Wasm stub cache persistence
+    _Atomic uint32_t mt_want_loads; // helper workers requested Worker 0 to instantiate AOT modules
     uint32_t jit_threshold;  // 0: record on first lift; >0: record after this many interpreter hits
     uint8_t jit_hits[4096];  // saturating per-block hit counter for runtime JIT
     // Zero-overhead per-process hot working-set seeds sampled at cross-module jumps (+2) and fuel expiry (+1).
@@ -1408,6 +1409,7 @@ WASM_EXPORT("vmia_aot_profile") size_t vmia_aot_profile(char *out, size_t size) 
 // size, and the name of the CPU baseline the instance runs (vmia_aot_build's `cpu`). They count as
 // handed over. 1, or 0 when no region has that many.
 WASM_EXPORT("vmia_aot_pending") int vmia_aot_pending(uint32_t *out, uint32_t at_least) {
+    aot_mt_lock();
     uint32_t min_batch = at_least ? at_least : 1;
     AotProfileRegion *best = NULL;
     for (size_t r = 0; r < aot.region_count; ++r) {
@@ -1423,10 +1425,16 @@ WASM_EXPORT("vmia_aot_pending") int vmia_aot_pending(uint32_t *out, uint32_t at_
             (region->hits == best->hits && pending > best->count - best->handed))
             best = region;
     }
-    if (!best) return 0;
+    if (!best) {
+        aot_mt_unlock();
+        return 0;
+    }
     size_t count = best->count - best->handed;
     ShadowAotProfileUnit *units = malloc(count * sizeof(*units));
-    if (!units) return 0;
+    if (!units) {
+        aot_mt_unlock();
+        return 0;
+    }
     region_units(best, best->handed, best->count, units);
     // Preserve temporal discovery order (best->units) so ir_wasm.c packs co-executed caller/callee
     // blocks into the same 4096-block Wasm module rather than scattering them by virtual address.
@@ -1434,7 +1442,10 @@ WASM_EXPORT("vmia_aot_pending") int vmia_aot_pending(uint32_t *out, uint32_t at_
     char *text = malloc(length + 1);
     if (text) shadow_aot_profile_format(units, count, text, length + 1);
     free(units);
-    if (!text) return 0;
+    if (!text) {
+        aot_mt_unlock();
+        return 0;
+    }
     best->handed = best->count;
     best->hits = 0;
     aot.last_pending_owner = best->owner_serial;
@@ -1444,6 +1455,7 @@ WASM_EXPORT("vmia_aot_pending") int vmia_aot_pending(uint32_t *out, uint32_t at_
     out[3] = (uint32_t)best->source_size;
     out[4] = (uint32_t)(best->key.end - best->key.start);
     out[5] = (uint32_t)(uintptr_t)guest_cpu_baseline_name((GuestCpuBaseline)worker.cpu.baseline);
+    aot_mt_unlock();
     return 1;
 }
 
@@ -1897,13 +1909,13 @@ static int aot_ensure_jumps(WasmProcess *self) {
 
 // The table's function of an image's block at `pc`, or 0: none, or not loaded yet.
 static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
-    // Lock-free fast path: under MT, jumps[] is allocated once (JUMP_SLOTS) and never reallocated,
-    // so steady-state lookups across all 4 cores take zero locks.
+#ifndef __wasm_atomics__
     if (self->jumps && self->jumps_compat == (uint8_t)compat && self->jumps_gen == aot.generation) {
         uint32_t idx = ir_wasm_jump_slot(pc, self->jump_slots - 1);
         IrWasmJump *slot = &self->jumps[idx];
         if (slot->pc == pc) return slot->function;
     }
+#endif
     aot_mt_lock();
     if (aot_ensure_jumps(self)) {
         aot_mt_unlock();
@@ -1941,12 +1953,26 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
         if (!entry) continue;
         uint32_t module = entry->code;
         if (!module_regions_mapped(self, im, module)) continue;
-        if (im->modules[module].state == MODULE_NONE) {
+        if (im->modules[module].state == MODULE_NONE || im->modules[module].state == MODULE_WANT) {
             // Only Worker 0 compiles & broadcasts AOT modules to helper workers.
-            if (tls_worker_id != 0) continue;
+            if (tls_worker_id != 0) {
+                if (im->modules[module].state == MODULE_NONE) {
+                    im->modules[module].state = MODULE_WANT;
+                    atomic_fetch_add_explicit(&aot.mt_want_loads, 1, memory_order_release);
+                }
+                continue;
+            }
             im->modules[module].state = MODULE_LOADING;
-            int32_t base = aot_load_import(im->first_module + module, im->image.modules[module].sha256,
-                                           im->image.modules[module].entry_count, m->found[k].image);
+            uint32_t mod_id = im->first_module + module;
+            unsigned char sha[32];
+            memcpy(sha, im->image.modules[module].sha256, 32);
+            uint32_t entry_count = im->image.modules[module].entry_count;
+            int found_img = m->found[k].image;
+            // Release aot_mt_lock before calling into JS (which may wait for helper workers
+            // to yield and acknowledge the broadcasted WebAssembly.Module).
+            aot_mt_unlock();
+            int32_t base = aot_load_import(mod_id, sha, entry_count, found_img);
+            aot_mt_lock();
             if (base) aot_module_set_ready(im, module, base > 0 ? (uint32_t)base : 0, 0);
         }
         if (im->modules[module].state != MODULE_READY) continue; // another image may have it now
@@ -2206,8 +2232,11 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
     if (x86_lift_block(b, pc, &source, &options) || worker.lazy_pending) return -1;
     // The profile has where each run of its code starts: where a block of the image (made
     // ahead of time, one block a run) would.
-    if (aot.profiling && !aot.jit_threshold)
+    if (aot.profiling && !aot.jit_threshold) {
+        aot_mt_lock();
         for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, 0);
+        aot_mt_unlock();
+    }
     return 0;
 }
 
@@ -2215,8 +2244,11 @@ static int lift_compat(void *ctx, IrBlock *b, uint64_t pc) {
     X86LiftSource source = {ctx, fetch};
     X86LiftOptions options = {.policy = &worker.isa, .superblock = 1, .compat = 1};
     if (x86_lift_block(b, pc, &source, &options) || worker.lazy_pending) return -1;
-    if (aot.profiling && !aot.jit_threshold)
+    if (aot.profiling && !aot.jit_threshold) {
+        aot_mt_lock();
         for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, 1);
+        aot_mt_unlock();
+    }
     return 0;
 }
 
@@ -2462,7 +2494,11 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 fprintf(stderr, "vmia: no memory for the interpreter's block at %#llx\n", (unsigned long long)pc);
                 abort();
             }
-            if (tls_worker_id == 0 && aot.profiling && aot.jit_threshold) profile_block(self, pc, compat);
+            if (aot.profiling && aot.jit_threshold) {
+                aot_mt_lock();
+                profile_block(self, pc, compat);
+                aot_mt_unlock();
+            }
             uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
             if (t->interp.tlb_gen != gen) {
                 ir_interp_invalidate(&t->interp);
@@ -2471,8 +2507,10 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             uint64_t aged = (wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid])
                                 ? worker.helper_caches[wid].aged
                                 : worker.cache.aged;
+            // Include `wid` so a thread migrating between worker 0 and a helper worker never
+            // follows cached IrInterpCode* pointers belonging to another worker's private IrCache.
             uint64_t link_gen = (gen + 1) ^ ((uint64_t)aot.generation << 20) ^ ((uint64_t)aged << 36) ^
-                                ((uint64_t)self->serial << 48);
+                                ((uint64_t)(self->serial & 0xfffu) << 48) ^ ((uint64_t)(wid + 1) << 56);
             if (!link_gen) link_gen = 1;
             if (t->interp.link_gen != link_gen || t->interp.link_compat != (uint8_t)compat) {
                 ir_interp_links_clear(&t->interp);
@@ -2496,9 +2534,12 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             IrExit exit;
             int ran = 1;
             kind = ir_interp_exec_chain(&t->interp, code, &t->s, &memory, &exit, chain_fuel, &ran);
-            if (tls_worker_id == 0 && aot.profiling && kind == 0 && exit.kind == IR_EXIT_JUMP && ran == 1 &&
-                code->block->term.kind == IR_TERM_JUMP_IND && code->block->term.hint != IR_HINT_RETURN)
+            if (aot.profiling && kind == 0 && exit.kind == IR_EXIT_JUMP && ran == 1 &&
+                code->block->term.kind == IR_TERM_JUMP_IND && code->block->term.hint != IR_HINT_RETURN) {
+                aot_mt_lock();
                 profile_ic(self, pc, exit.pc, compat);
+                aot_mt_unlock();
+            }
             aot.misses += (uint64_t)(ran > 0 ? ran : 1);
             blocks += ran > 0 ? ran - 1 : 0;
             if (kind == 0) kind = exit.kind == IR_EXIT_JUMP ? X86_EXIT_MISS : x86_cpu_exit(&t->s, &exit);
@@ -3858,10 +3899,34 @@ static int dispatch_display(int64_t *deadline) {
     return moved;
 }
 
+static void aot_drain_wanted_loads(void) {
+    if (!atomic_exchange_explicit(&aot.mt_want_loads, 0, memory_order_acq_rel)) return;
+    aot_mt_lock();
+    for (size_t i = 0; i < aot.image_count; ++i) {
+        AotImage *im = &aot.images[i];
+        if (im->retired) continue;
+        for (uint32_t mod = 0; mod < im->module_count; ++mod) {
+            if (im->modules[mod].state != MODULE_WANT) continue;
+            im->modules[mod].state = MODULE_LOADING;
+            uint32_t mod_id = im->first_module + mod;
+            unsigned char sha[32];
+            memcpy(sha, im->image.modules[mod].sha256, 32);
+            uint32_t entry_count = im->image.modules[mod].entry_count;
+            aot_mt_unlock();
+            int32_t base = aot_load_import(mod_id, sha, entry_count, (int)i);
+            aot_mt_lock();
+            if (base) aot_module_set_ready(im, mod, base > 0 ? (uint32_t)base : 0, 0);
+            im = &aot.images[i];
+        }
+    }
+    aot_mt_unlock();
+}
+
 int64_t instance_step(int64_t budget_ns, int *status) {
     if (worker.lazy_pending) return INSTANCE_STEP_WAIT;
     int64_t until = kernel_clock_monotonic_ns() + budget_ns;
     for (;;) {
+        if (atomic_load_explicit(&aot.mt_want_loads, memory_order_acquire)) aot_drain_wanted_loads();
         int64_t deadline = -1;
         int done = atomic_load_explicit(&worker.finished, memory_order_acquire);
         int ran = done ? -1 : kernel_sched_step_worker(&worker.sched, 0, &deadline);
