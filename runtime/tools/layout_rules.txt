@@ -72,8 +72,12 @@ from embed/esp32: embed/esp32 worker/esp32_x86_64.h host/esp32/memory.h
 from host/virgl: host/virgl core/host_gpu.h third_party/virglrenderer/src
 # Host-independent GLES 3.0 command-stream decoder (refactor/42-gles.md).
 from host/gles: host/gles core/host_gpu.h core/linux_errno.h
+# Host-independent Vulkan command-stream decoder (HOST_GPU_CAPSET_VULKAN).
+from host/vulkan: host/vulkan core/host_gpu.h core/linux_errno.h
 # Bare-syscall guest GLES/EGL driver (refactor/42-gles.md): only itself and the wire protocol.
 from guest/gles: guest/gles host/gles/gles_proto.h
+# Bare-syscall guest Vulkan ICD: only itself, bare Linux syscall wrappers, and the Vulkan wire protocol.
+from guest/vulkan: guest/vulkan guest/gles/sys_linux.h host/vulkan/vk_proto.h
 from host/win32: host/win32 host/common host/gles display core abi arch engine
 # A worker assembles the display a host has from the compositor and the host's part of it.
 from worker: worker host core abi arch engine display
