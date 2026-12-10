@@ -185,6 +185,10 @@ typedef struct {
     uint32_t addr_base[ADDR_CACHE], addr_off[ADDR_CACHE];
     AddrSlot addr_cache[ADDR_CACHE];
     uint32_t addr_n;
+    // Loop-invariant Software-TLB cache (hoisted before OP_LOOP for self_loop & build_loop_cfg).
+    int has_loop_tlb;
+    uint32_t loop_ld_chunk, loop_ld_base;
+    uint32_t loop_st_chunk, loop_st_base;
     SymAddr *sym;
     uint16_t *root_uses;
     const char *why;
@@ -1092,6 +1096,23 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
     get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(f, OP_I32_AND);
     set(f, f->off);
 
+    // Loop-invariant Software-TLB fast path (hoisted locals before OP_LOOP: 0 memory loads on hit).
+    if (f->has_loop_tlb) {
+        uint32_t l_chunk = store ? f->loop_st_chunk : f->loop_ld_chunk;
+        uint32_t l_base = store ? f->loop_st_base : f->loop_ld_base;
+        get(f, address), i64c(f, ~((UINT64_C(1) << IR_WASM_CHUNK_SHIFT) - 1)), op(f, OP_I64_AND);
+        get(f, l_chunk), op(f, OP_I64_EQ);
+        if (size > 1)
+            get(f, f->off), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - (int64_t)size), op(f, OP_I32_LE_U), op(f, OP_I32_AND);
+        if_(f, T_I32);
+        if (record_slot >= 0) {
+            get(f, l_base), set(f, f->addr_base[record_slot]);
+            get(f, f->off), set(f, f->addr_off[record_slot]);
+        }
+        get(f, l_base), get(f, f->off), op(f, OP_I32_ADD);
+        op(f, OP_ELSE);
+    }
+
     // Fast path: 32-bit compat addresses are strictly < 4 GiB and use the flat table directly;
     // 64-bit checks < 4 GiB for the flat table, else the 8-slot direct-mapped 64 MiB band cache.
     if (f->block->compat) {
@@ -1155,12 +1176,19 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
     op(f, OP_END);
     get(f, f->slot);
     op(f, OP_ELSE);
+    if (f->has_loop_tlb) {
+        uint32_t l_chunk = store ? f->loop_st_chunk : f->loop_ld_chunk;
+        uint32_t l_base = store ? f->loop_st_base : f->loop_ld_base;
+        get(f, address), i64c(f, ~((UINT64_C(1) << IR_WASM_CHUNK_SHIFT) - 1)), op(f, OP_I64_AND), set(f, l_chunk);
+        get(f, f->slot), set(f, l_base);
+    }
     if (record_slot >= 0) {
         get(f, f->slot), set(f, f->addr_base[record_slot]);
         get(f, f->off), set(f, f->addr_off[record_slot]);
     }
     get(f, f->slot), get(f, f->off), op(f, OP_I32_ADD);
     op(f, OP_END);
+    if (f->has_loop_tlb) op(f, OP_END);
 }
 
 static void load(Fn *f, IrType ty) {
@@ -2146,10 +2174,13 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     int uses_store = store_ops > 0;
 
     // Locals: the parameters (context, fuel, hot[0..nhot-1]), then the i32s (state, load, store,
-    // slot, off, [cfg_pc], [addr_base/off], temporaries, values), the i64s (temporaries, values), the v128s.
+    // slot, off, [cfg_pc], [loop_tlb bases], [addr_base/off], temporaries, values), the i64s
+    // ([loop_tlb chunks], temporaries, values), the v128s.
+    int has_loop_tlb = (self_loop || f.cfg_count >= 2) && (uses_load || uses_store);
+    f.has_loop_tlb = has_loop_tlb;
     uint32_t addr_slots = (load_ops + store_ops >= 2) ? ADDR_CACHE : 0;
-    uint32_t n32 = 5 + (f.cfg_count ? 1u : 0u) + 2u * addr_slots + TEMP32;
-    uint32_t n64 = TEMP64;
+    uint32_t n32 = 5 + (f.cfg_count ? 1u : 0u) + (has_loop_tlb ? 2u : 0u) + 2u * addr_slots + TEMP32;
+    uint32_t n64 = (has_loop_tlb ? 2u : 0u) + TEMP64;
     uint32_t n128 = TEMP128;
     uint32_t max_nops = 0;
     for (size_t t = 0; t < ntrace; ++t) {
@@ -2165,6 +2196,12 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     uint32_t next32 = 2 + nhot, next64 = 2 + nhot + n32, next128 = 2 + nhot + n32 + n64;
     f.state = next32++, f.load = next32++, f.store = next32++, f.slot = next32++, f.off = next32++;
     if (f.cfg_count) f.cfg_pc = next32++;
+    if (has_loop_tlb) {
+        f.loop_ld_base = next32++;
+        f.loop_st_base = next32++;
+        f.loop_ld_chunk = next64++;
+        f.loop_st_chunk = next64++;
+    }
     f.addr_slots = addr_slots;
     for (uint32_t s = 0; s < addr_slots; ++s) {
         f.addr_base[s] = next32++;
@@ -2197,6 +2234,10 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, load)), set(&f, f.load);
     if (uses_store)
         get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, store)), set(&f, f.store);
+    if (has_loop_tlb) {
+        i64c(&f, ~UINT64_C(0)), set(&f, f.loop_ld_chunk);
+        i64c(&f, ~UINT64_C(0)), set(&f, f.loop_st_chunk);
+    }
 
     int failed = 0;
     if (f.cfg_count >= 2) {
