@@ -189,6 +189,9 @@ typedef struct {
     int has_loop_tlb;
     uint32_t loop_ld_chunk, loop_ld_base;
     uint32_t loop_st_chunk, loop_st_base;
+    // Contiguous RW arena direct-map locals (hoisted at function entry for zero-TLB heap/data access).
+    int has_arena;
+    uint32_t arena_va, arena_limit, arena_delta;
     SymAddr *sym;
     uint16_t *root_uses;
     const char *why;
@@ -1092,6 +1095,22 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
         return;
     }
 
+    // Contiguous RW arena direct-map fast path: (uint64_t)(addr - arena_va) < arena_limit
+    // -> host_addr = (i32)addr + arena_delta (0 memory loads, spans multi-MiB heaps/dictionaries).
+    if (f->has_arena) {
+        get(f, address), get(f, f->arena_va), op(f, OP_I64_SUB);
+        get(f, f->arena_limit), op(f, OP_I64_LT_U);
+        if_(f, T_I32);
+        if (record_slot >= 0) {
+            get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(f, OP_I32_AND),
+                set(f, f->addr_off[record_slot]);
+            get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, -(1 << IR_WASM_CHUNK_SHIFT)), op(f, OP_I32_AND),
+                get(f, f->arena_delta), op(f, OP_I32_ADD), set(f, f->addr_base[record_slot]);
+        }
+        get(f, address), op(f, OP_I32_WRAP_I64), get(f, f->arena_delta), op(f, OP_I32_ADD);
+        op(f, OP_ELSE);
+    }
+
     // off = address & mask
     get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(f, OP_I32_AND);
     set(f, f->off);
@@ -1189,6 +1208,7 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
     get(f, f->slot), get(f, f->off), op(f, OP_I32_ADD);
     op(f, OP_END);
     if (f->has_loop_tlb) op(f, OP_END);
+    if (f->has_arena) op(f, OP_END);
 }
 
 static void load(Fn *f, IrType ty) {
@@ -2210,9 +2230,11 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     // ([loop_tlb chunks], temporaries, values), the v128s.
     int has_loop_tlb = (self_loop || f.cfg_count >= 2) && (uses_load || uses_store);
     f.has_loop_tlb = has_loop_tlb;
+    int has_arena = (uses_load || uses_store) && (self_loop || f.cfg_count >= 2 || load_ops + store_ops >= 2);
+    f.has_arena = has_arena;
     uint32_t addr_slots = (load_ops + store_ops >= 2) ? ADDR_CACHE : 0;
-    uint32_t n32 = 5 + (f.cfg_count ? 1u : 0u) + (has_loop_tlb ? 2u : 0u) + 2u * addr_slots + TEMP32;
-    uint32_t n64 = (has_loop_tlb ? 2u : 0u) + TEMP64;
+    uint32_t n32 = 5 + (f.cfg_count ? 1u : 0u) + (has_loop_tlb ? 2u : 0u) + (has_arena ? 1u : 0u) + 2u * addr_slots + TEMP32;
+    uint32_t n64 = (has_loop_tlb ? 2u : 0u) + (has_arena ? 2u : 0u) + TEMP64;
     uint32_t n128 = TEMP128;
     uint32_t max_nops = 0;
     for (size_t t = 0; t < ntrace; ++t) {
@@ -2233,6 +2255,11 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         f.loop_st_base = next32++;
         f.loop_ld_chunk = next64++;
         f.loop_st_chunk = next64++;
+    }
+    if (has_arena) {
+        f.arena_delta = next32++;
+        f.arena_va = next64++;
+        f.arena_limit = next64++;
     }
     f.addr_slots = addr_slots;
     for (uint32_t s = 0; s < addr_slots; ++s) {
@@ -2269,6 +2296,12 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     if (has_loop_tlb) {
         i64c(&f, ~UINT64_C(0)), set(&f, f.loop_ld_chunk);
         i64c(&f, ~UINT64_C(0)), set(&f, f.loop_st_chunk);
+    }
+    if (has_arena) {
+        get(&f, L_CONTEXT), mem(&f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, arena_va)), set(&f, f.arena_va);
+        get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, arena_limit)),
+            op(&f, OP_I64_EXTEND_I32_U), set(&f, f.arena_limit);
+        get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, arena_delta)), set(&f, f.arena_delta);
     }
 
     int failed = 0;
