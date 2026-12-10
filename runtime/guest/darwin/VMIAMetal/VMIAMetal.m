@@ -1254,6 +1254,9 @@ VMIA_CATCH_MISSING(_vmiaDevice ? _vmiaDevice->_connect : 0)
     }
     _caps.name[sizeof(_caps.name) - 1] = '\0';
     _name = [NSString stringWithUTF8String:_caps.name];
+    uint64_t entryID = 0;
+    if (IORegistryEntryGetRegistryEntryID(port, &entryID) == KERN_SUCCESS && entryID != 0)
+        _caps.registry_id = entryID;
     return self;
 }
 
@@ -1297,6 +1300,7 @@ VMIA_CATCH_MISSING(_vmiaDevice ? _vmiaDevice->_connect : 0)
 - (unsigned long long)featureProfile { return 8; }
 - (NSString *)name { return _name ?: @"VMIA Virtual GPU"; }
 - (uint64_t)registryID { return _caps.registry_id ? _caps.registry_id : 0x100000100ull; }
+- (id)_deviceWrapper { return self; }
 - (BOOL)hasUnifiedMemory { return (_caps.flags & 2u) != 0; }
 - (BOOL)isLowPower { return YES; }
 - (BOOL)isHeadless { return NO; }

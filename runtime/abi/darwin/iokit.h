@@ -47,6 +47,7 @@ typedef struct {
     char name[DARWIN_IO_NAME_MAX];
     DarwinIOPropMatch props[DARWIN_IO_PROP_MATCH_MAX];
     uint32_t prop_count;
+    uint64_t entry_id;
     int unmatched;
 } DarwinIOMatch;
 

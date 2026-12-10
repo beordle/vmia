@@ -6692,6 +6692,7 @@ static int darwin_iokit_matching_entries(const DarwinHost *darwin, const uint8_t
     if (match.unmatched) return 1;
     for (unsigned object = IO_PLATFORM; object < IO_REGISTRY_END; ++object) {
         const DarwinRegistryEntry *entry = &darwin_io_registry[object];
+        if (match.entry_id && ((UINT64_C(1) << 32) | (uint64_t)object) != match.entry_id) continue;
         if (*match.provider_class && !darwin_iokit_conforms(object, match.provider_class)) continue;
         if (*match.name && strcmp(match.name, entry->name)) continue;
         if (*match.resource && (object != IO_RESOURCES || !darwin_iokit_find_property(entry, match.resource))) continue;
