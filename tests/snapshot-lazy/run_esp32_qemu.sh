@@ -144,6 +144,139 @@ if [ -x "$ROSETTA" ]; then
     wait "$COS_PID" 2>/dev/null || true
     COS_PID=
     echo "ESP1 (Rosetta -> COS -> ESP32-S3 QEMU lazy restore): PASS"
+
+    # ---- ESP3: Bidirectional Rosetta -> COS -> ESP32-S3 QEMU -> HTTP PUT -> COS -> Rosetta ----
+    VMIA_HOME="$OUT/home3" "$ROSETTA" run --cpu x86-64-v2 --name esp3 --root "$PACK" /bin/busybox sh -c '
+        MEM_TAG="from-rosetta"
+        echo "stage1:rosetta" > /dev/shm/esp3.txt
+        echo ESP3_READY
+        sleep 1
+        MEM_TAG="${MEM_TAG}+esp32"
+        echo "stage2:esp32" >> /dev/shm/esp3.txt
+        echo ESP32_MIGRATE_OUT
+        i=0; while [ $i -lt 200 ]; do i=$((i + 1)); done
+        MEM_TAG="${MEM_TAG}+rosetta"
+        echo "stage3:rosetta" >> /dev/shm/esp3.txt
+        joined=""
+        while IFS= read -r line; do
+            if [ -z "$joined" ]; then joined="$line"; else joined="${joined}|${line}"; fi
+        done < /dev/shm/esp3.txt
+        echo "FINAL_MEM=$MEM_TAG"
+        echo "FINAL_FILE=$joined"
+    ' >"$OUT/esp3_rosetta1.out" 2>&1 &
+    RPID=$!
+    for _ in $(seq 1 60); do grep -q ESP3_READY "$OUT/esp3_rosetta1.out" 2>/dev/null && break; sleep 0.05; done
+    sleep 0.1
+    VMIA_HOME="$OUT/home3" "$ROSETTA" snapshot --exit esp3 "$OUT/esp3_leg1.snap"
+    wait "$RPID" || true
+
+    python3 "$REPO/tests/snapshot-lazy/mini_cos.py" --host 127.0.0.1 --port 18080 --seed /bucket/rosetta.snap "$OUT/esp3_leg1.snap" >"$OUT/cos3.log" 2>&1 &
+    COS_PID=$!
+    sleep 0.4
+
+    if ! run_qemu "$OUT/esp3.log" "guest exited with status=" 90; then
+        echo "ESP3 FAILED (timeout waiting for ESP32-S3 QEMU):" >&2
+        tail -n 40 "$OUT/esp3.log" >&2
+        exit 1
+    fi
+    if ! grep -q "snapshot uploaded:" "$OUT/esp3.log" || ! grep -q "guest exited with status=0" "$OUT/esp3.log"; then
+        echo "ESP3 FAILED (ESP32 did not upload snapshot):" >&2
+        tail -n 40 "$OUT/esp3.log" >&2
+        exit 1
+    fi
+    curl -fsS -o "$OUT/esp3_from_esp32.snap" "http://127.0.0.1:18080/bucket/esp32_out.snap"
+    kill "$COS_PID" 2>/dev/null || true
+    wait "$COS_PID" 2>/dev/null || true
+    COS_PID=
+
+    VMIA_HOME="$OUT/home3" "$ROSETTA" restore --remap / --root "$PACK" "$OUT/esp3_from_esp32.snap" >"$OUT/esp3_rosetta2.out" 2>&1
+    if ! grep -q "^FINAL_MEM=from-rosetta+esp32+rosetta$" "$OUT/esp3_rosetta2.out" || \
+       ! grep -q "^FINAL_FILE=stage1:rosetta|stage2:esp32|stage3:rosetta$" "$OUT/esp3_rosetta2.out"; then
+        echo "ESP3 FAILED (Rosetta restore of ESP32 snapshot mismatch):" >&2
+        cat "$OUT/esp3_rosetta2.out" >&2
+        exit 1
+    fi
+    echo "ESP3 (Bidirectional Rosetta -> COS -> ESP32-S3 QEMU -> HTTP PUT -> Rosetta): PASS"
+
+    # ---- ESP4: Cold-Page Eviction & 2-Tier Swap (ZRAM-LZ4 + SPI Flash) 3.5 MiB Stress Test ----
+    ZIG_BIN="${ZIG:-$HOME/.local/bin/zig}"
+    if [ -x "$ZIG_BIN" ]; then
+        cat > "$OUT/swap_stress.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <unistd.h>
+int main(void) {
+    // 2.0 MiB compressible + 1.5 MiB incompressible = 3.5 MiB working set (> 1.5 MiB PSRAM soft cap)
+    size_t comp_pages = 512, rand_pages = 384;
+    size_t total = (comp_pages + rand_pages) * 4096;
+    printf("SWAP_READY\n");
+    fflush(stdout);
+    sleep(1);
+    unsigned char *buf = malloc(total);
+    if (!buf) { printf("SWAP_ALLOC_FAIL\n"); return 2; }
+    uint64_t expected = 0;
+    for (size_t p = 0; p < comp_pages; ++p) {
+        unsigned char *pg = buf + p * 4096;
+        uint8_t tag = (uint8_t)(p * 13 + 7);
+        for (size_t i = 0; i < 4096; ++i) {
+            uint8_t v = (i < 64) ? (uint8_t)(tag ^ (uint8_t)i) : tag;
+            pg[i] = v;
+            expected = expected * 131 + v;
+        }
+    }
+    uint32_t rng = 0x13579bdfu;
+    for (size_t p = 0; p < rand_pages; ++p) {
+        unsigned char *pg = buf + (comp_pages + p) * 4096;
+        for (size_t i = 0; i < 4096; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            uint8_t v = (uint8_t)(rng >> 24);
+            pg[i] = v;
+            expected = expected * 131 + v;
+        }
+    }
+    uint64_t actual = 0;
+    for (size_t i = 0; i < total; ++i) actual = actual * 131 + buf[i];
+    if (actual != expected) {
+        printf("SWAP_CORRUPT expected=%llu actual=%llu\n", (unsigned long long)expected, (unsigned long long)actual);
+        return 3;
+    }
+    printf("SWAP_STRESS_PASS bytes=%zu hash=%llu\n", total, (unsigned long long)actual);
+    fflush(stdout);
+    free(buf);
+    return 0;
+}
+EOF
+        "$ZIG_BIN" cc -target x86_64-linux-musl -O2 -static -fPIE -pie "$OUT/swap_stress.c" -o "$OUT/swap_stress"
+        VMIA_HOME="$OUT/home4" "$ROSETTA" run --cpu x86-64-v2 --name esp4 --root "$PACK" /bin/busybox sh -c '
+            cat > /dev/shm/swap_stress && chmod +x /dev/shm/swap_stress && exec /dev/shm/swap_stress
+        ' < "$OUT/swap_stress" >"$OUT/esp4_rosetta.out" 2>&1 &
+        RPID=$!
+        for _ in $(seq 1 60); do grep -q SWAP_READY "$OUT/esp4_rosetta.out" 2>/dev/null && break; sleep 0.05; done
+        sleep 0.1
+        VMIA_HOME="$OUT/home4" "$ROSETTA" snapshot --exit esp4 "$OUT/esp4.snap"
+        wait "$RPID" || true
+
+        python3 "$REPO/tests/snapshot-lazy/mini_cos.py" --host 127.0.0.1 --port 18080 --seed /bucket/rosetta.snap "$OUT/esp4.snap" >"$OUT/cos4.log" 2>&1 &
+        COS_PID=$!
+        sleep 0.4
+
+        if ! run_qemu "$OUT/esp4.log" "guest exited with status=" 180; then
+            echo "ESP4 FAILED (timeout waiting for ESP32-S3 QEMU):" >&2
+            tail -n 40 "$OUT/esp4.log" >&2
+            exit 1
+        fi
+        kill "$COS_PID" 2>/dev/null || true
+        wait "$COS_PID" 2>/dev/null || true
+        COS_PID=
+        if ! grep -q "SWAP_STRESS_PASS" "$OUT/esp4.log" || ! grep -q "guest exited with status=0" "$OUT/esp4.log"; then
+            echo "ESP4 FAILED (swap stress did not pass):" >&2
+            tail -n 40 "$OUT/esp4.log" >&2
+            exit 1
+        fi
+        grep "swap stats:" "$OUT/esp4.log" || true
+        echo "ESP4 (ESP32-S3 3.5 MiB Working-Set ZRAM-LZ4 + SPI Flash Swap): PASS"
+    fi
 else
     echo "ESP1: skipped (no Rosetta binary on this host)"
 fi

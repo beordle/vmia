@@ -1,0 +1,33 @@
+menu "VMIA ESP32-S3 Configuration"
+
+config VMIA_WIFI_SSID
+    string "Wi-Fi SSID (leave empty for QEMU open_eth)"
+    default ""
+    help
+        Real ESP32-S3 hardware Wi-Fi STA SSID. Leave empty when running under QEMU open_eth.
+
+config VMIA_WIFI_PASSWORD
+    string "Wi-Fi Password"
+    default ""
+    help
+        Real ESP32-S3 hardware Wi-Fi STA password.
+
+config VMIA_COS_SNAPSHOT_URL
+    string "Initial Snapshot Restore URL (http:// or https://)"
+    default "http://10.0.2.2:18080/bucket/rosetta.snap"
+    help
+        Snapshot URL lazily restored on boot via HTTP/HTTPS 206 Range + ETag.
+
+config VMIA_COS_SNAPSHOT_PUT_URL
+    string "Outbound Snapshot PUT URL (http:// or https://)"
+    default "http://10.0.2.2:18080/bucket/esp32_out.snap"
+    help
+        URL where ESP32 uploads a live snapshot when VMIA_COS_SNAPSHOT_TRIGGER appears on guest stdout.
+
+config VMIA_COS_SNAPSHOT_TRIGGER
+    string "Stdout trigger string for outbound live migration"
+    default "ESP32_MIGRATE_OUT"
+    help
+        When guest stdout emits this substring, ESP32 snapshots and uploads to VMIA_COS_SNAPSHOT_PUT_URL.
+
+endmenu

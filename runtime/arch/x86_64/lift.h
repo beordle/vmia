@@ -3,9 +3,9 @@
 
 // The x86-64 front end of the IR (refactor/37-ir.md): guest code, decoded by decode.c, to an IR
 // block (arch/ir/ir.h) over the state of cpu_state.h. The integer instructions, memory, control
-// flow, the flags, the string instructions (lift.c) and SSE to SSE4.2 (lift_sse.c, sse.c), which is
-// the x86-64-v2 baseline but x87, MMX and SSE4.2's string comparisons (refactor/37-ir.md lists what
-// is left); anything else ends the block with a trap that raises SIGILL (IR_TRAP_UNIMPLEMENTED),
+// flow, the flags, the string instructions (lift.c), x87 (lift_x87.c), MMX and SSE to SSE4.2
+// (lift_sse.c, sse.c), covering the x86-64-v2 baseline; anything else ends the block with a trap
+// that raises SIGILL (IR_TRAP_UNIMPLEMENTED),
 // and an instruction the guest's CPU model lacks with IR_TRAP_ILLEGAL, as the shadow translator
 // does (insn_isa.h).
 //
@@ -42,6 +42,7 @@ typedef struct X86LiftOptions {
     // which leave it by an EXIT_IF to their target; across pages too. Its code is then several
     // runs (IrBlock.ranges), up to max_insns instructions in all, and no instruction twice.
     int superblock;
+    int compat;                   // 32-bit compatibility mode (CS 0x23)
     // Scalar SSE floating point as IR operations behind guards, the exact helper behind them
     // (lift_sse.c): for a tier that compiles the IR, where it is many times faster than the
     // helper's call; an interpreter runs the one call faster than the guards' operations.

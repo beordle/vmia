@@ -43,6 +43,7 @@ static size_t *generation_bytes(IrCache *cache, uint32_t epoch) { return &cache-
 // The blocks made or last used before generation `before` go, and their entries are as
 // ir_cache_init left them.
 static void drop_blocks(IrCache *cache, uint32_t before) {
+    int dropped = 0;
     for (size_t i = 0; i < (size_t)1 << cache->bits; ++i) {
         IrCacheBlock *held = cache->entries[i].held;
         if (!held || (int32_t)(held->epoch - before) >= 0) continue;
@@ -53,7 +54,9 @@ static void drop_blocks(IrCache *cache, uint32_t before) {
         free(held->code);
         free(held);
         memset(&cache->entries[i], 0, sizeof cache->entries[i]);
+        dropped = 1;
     }
+    if (dropped) ++cache->aged;
 }
 
 void ir_cache_destroy(IrCache *cache) {

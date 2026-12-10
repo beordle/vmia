@@ -51,6 +51,7 @@ X86CompatKind x86_compat_kind(const X86Decoded *d) {
     case 0xff:
         switch (modrm_reg_field(d)) {
         case 2: return sixteen ? X86_COMPAT_INVALID : X86_COMPAT_CALL_RM;
+        case 3: case 5: return has_memory_operand(d) ? X86_COMPAT_SYSTEM : X86_COMPAT_PLAIN;
         case 4: return sixteen ? X86_COMPAT_INVALID : X86_COMPAT_JMP_RM;
         case 6:
             if (sixteen) return X86_COMPAT_INVALID;

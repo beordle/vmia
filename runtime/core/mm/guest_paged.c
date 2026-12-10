@@ -484,6 +484,7 @@ int guest_paged_map_bytes(GuestPaged *window, uint64_t start, uint64_t size, uns
 void guest_paged_borrow(GuestPaged *window, uint64_t start, uintptr_t bytes) {
     uint64_t chunk = start >> window->view.shift;
     if (window->slot[chunk]) let_go(window, window->slot[chunk]);
+    if (bytes && bytes != window->host->zero) window->host->hold(window->host->context, bytes);
     window->slot[chunk] = bytes;
     settle(window, chunk);
 }

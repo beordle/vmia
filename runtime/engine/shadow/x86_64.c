@@ -715,6 +715,7 @@ int x86_shadow_thread_restore(X86ShadowSpace *engine, X86ThreadState *state, voi
     int error = guest_abi_x86_64.context_decode(&regs, record, size);
     if (error) return error;
     x86_shadow_load_context(state, &regs);
+    memcpy(state->compat_tls, regs.compat_tls, sizeof(state->compat_tls));
     state->fs_base = fs_base;
     return 0;
 }
@@ -1185,68 +1186,17 @@ static void hybrid_demote_all_locked(X86ShadowSpace *engine) {
     }
 }
 
-// Byte-offset sweep across the entire 4 KiB page for all known multi-byte unprivileged
-// cross-machine / timer / core-ID / perf-counter / syscall-escape / user-MSR / segment-base
-// opcodes audited against the full uops.info x86-64 ISA specification (22,276 forms, Intel up
-// to Xeon 6 / Arrow Lake and AMD up to Zen 5 Turin):
-//   - cpuid (0f a2), rdtsc (0f 31), rdpmc (0f 33), sysenter (0f 34), int 0x80 (cd 80)
-//   - xgetbv (0f 01 d0), vmfunc (0f 01 d4), enclu (0f 01 d7),
-//     uiret/testui/rdpkru/clui/wrpkru/stui (0f 01 ec..ef),
-//     rdtscp (0f 01 f9), AMD monitorx/mwaitx (0f 01 fa..fb), AMD rdpru (0f 01 fd)
-//   - rdfsbase/rdgsbase/wrfsbase/wrgsbase (0f ae c0..df), Intel umwait/tpause/umonitor (0f ae f0..f7)
-//   - senduipi/rdpid (0f c7 f0..ff, also covers rdrand/rdseed register forms)
-//   - Intel user_msr urdmsr/uwrmsr & enqcmd (0f 38 f8)
-static int hybrid_page_has_forbidden_bytes(const X86ShadowSpace *engine, const unsigned char *bytes) {
-    (void)engine;
-    for (size_t i = 0; i + 1 < X86_PAGE_SIZE; ++i) {
-        unsigned char b0 = bytes[i], b1 = bytes[i + 1];
-        if (b0 == 0x0fu) {
-            if (b1 == 0xa2u || b1 == 0x31u || b1 == 0x33u || b1 == 0x34u) return 1;
-            if (b1 == 0x01u && i + 2 < X86_PAGE_SIZE) {
-                unsigned char b2 = bytes[i + 2];
-                if (b2 == 0xd0u || b2 == 0xd4u || b2 == 0xd7u || (b2 >= 0xecu && b2 <= 0xefu) ||
-                    (b2 >= 0xf9u && b2 <= 0xfbu) || b2 == 0xfdu)
-                    return 1;
-            } else if (b1 == 0x38u && i + 2 < X86_PAGE_SIZE) {
-                // Intel USER_MSR (URDMSR/UWRMSR) & ENQCMD (0f 38 f8).
-                if (bytes[i + 2] == 0xf8u) return 1;
-            } else if (b1 == 0xaeu && i + 2 < X86_PAGE_SIZE) {
-                unsigned char b2 = bytes[i + 2];
-                // RDFSBASE/RDGSBASE/WRFSBASE/WRGSBASE (c0..df) and WAITPKG TPAUSE/UMWAIT/UMONITOR (f0..f7).
-                if ((b2 >= 0xc0u && b2 <= 0xdfu) || (b2 >= 0xf0u && b2 <= 0xf7u)) return 1;
-            } else if (b1 == 0xc7u && i + 2 < X86_PAGE_SIZE) {
-                // SENDUIPI (f0..f7), RDPID (f8..ff), and RDRAND/RDSEED register forms (f0..ff).
-                if (bytes[i + 2] >= 0xf0u) return 1;
-            }
-        } else if (b0 == 0xcdu && b1 == 0x80u) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-// Scans from entry_offset inside a 4 KiB page (avoiding V8/ELF non-code headers before the
-// function body, skipping int3 padding runs to inspect subsequent code on the same page too).
-// `max_scan` may extend up to X86_LONGEST_INSN bytes into the next contiguous page of the same
-// region so an instruction straddling the 4 KiB boundary decodes cleanly instead of truncating.
-static int hybrid_scan_page_bytes(X86ShadowSpace *engine, const unsigned char *bytes, size_t max_scan,
-                                  size_t start_off) {
-    if (hybrid_page_has_forbidden_bytes(engine, bytes)) {
-        ++engine->stats.hybrid_forbid_rejects;
-        return 0;
-    }
+static int hybrid_decode_page_from(X86ShadowSpace *engine, const unsigned char *bytes, size_t max_scan,
+                                   size_t start_off) {
     size_t pos = start_off;
     size_t insns = 0;
     while (pos < X86_PAGE_SIZE) {
         if (bytes[pos] == 0xccu) {
             while (pos < X86_PAGE_SIZE && bytes[pos] == 0xccu) ++pos;
-            break;
+            continue;
         }
         X86Decoded d;
-        if (x86_decode(bytes + pos, max_scan - pos, &d)) {
-            ++engine->stats.hybrid_decode_rejects;
-            return 0;
-        }
+        if (x86_decode(bytes + pos, max_scan - pos, &d)) return 0;
         if (d.has_gs || (d.has_fs && !engine->host.hybrid_enter_tramp)) {
             ++engine->stats.hybrid_fs_rejects;
             return 0;
@@ -1275,6 +1225,27 @@ static int hybrid_scan_page_bytes(X86ShadowSpace *engine, const unsigned char *b
     return insns > 0;
 }
 
+// Scans a 4 KiB page for native hybrid execution:
+//   1. `x86_hybrid_has_forbidden_bytes` sweeps ALL 4,096 byte offsets (and cross-page boundary bytes)
+//      regardless of entry offset or alignment.
+//   2. Decodes instructions from offset 0 across the entire page (continuing past 0xCC int3 padding
+//      runs between functions!). Only when offset 0 holds an ELF file header (\x7fELF) or a writable
+//      JIT page's non-code metadata header (e.g. V8 MemoryChunk) does it fall back to `start_off`.
+static int hybrid_scan_page_bytes(X86ShadowSpace *engine, const unsigned char *bytes, size_t max_scan,
+                                  size_t start_off, int writable_jit) {
+    if (x86_hybrid_has_forbidden_bytes(bytes, X86_PAGE_SIZE, max_scan)) {
+        ++engine->stats.hybrid_forbid_rejects;
+        return 0;
+    }
+    int is_elf_hdr = bytes[0] == 0x7fu && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F';
+    if (!is_elf_hdr && hybrid_decode_page_from(engine, bytes, max_scan, 0)) return 1;
+    if (start_off > 0 && (writable_jit || is_elf_hdr) &&
+        hybrid_decode_page_from(engine, bytes, max_scan, start_off))
+        return 1;
+    ++engine->stats.hybrid_decode_rejects;
+    return 0;
+}
+
 static int hybrid_check_page_locked(X86ShadowSpace *engine, uint64_t page, uint64_t guest_rip) {
     HybridPage **slot = hybrid_page_slot(engine, page);
     if (*slot) return (*slot)->state == HYBRID_STATE_NATIVE;
@@ -1287,7 +1258,8 @@ static int hybrid_check_page_locked(X86ShadowSpace *engine, uint64_t page, uint6
     if (!bytes) return 0;
     size_t max_scan = r->start.value + r->size - page;
     if (max_scan > X86_PAGE_SIZE + 15) max_scan = X86_PAGE_SIZE + 15;
-    int ok = hybrid_scan_page_bytes(engine, bytes, max_scan, (size_t)(guest_rip - page));
+    int ok = hybrid_scan_page_bytes(engine, bytes, max_scan, (size_t)(guest_rip - page),
+                                    (r->permissions & GUEST_WRITE) != 0);
     if (ok && engine->host.protect_exec(engine->host.context, page, 1)) ok = 0;
     HybridPage *hp = new_record(engine, sizeof(*hp));
     if (!hp) {
@@ -4042,6 +4014,7 @@ void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state) {
         .compat_mode = 1,
         .xsave = x86_xsave_area(state), .xsave_size = X86_XSAVE_BYTES, .xsave_features = state->xsave_mask,
     };
+    memcpy(regs->compat_tls, state->compat_tls, sizeof(regs->compat_tls));
 }
 
 void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
@@ -4068,6 +4041,9 @@ void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
     state->guest_tf = (regs->rflags & RFLAGS_TF) != 0;
     state->saved_rflags = regs->rflags & ~(uint64_t)RFLAGS_TF;
     if (regs->cs) state->segment_selectors[1] = regs->cs;
+    if (regs->ss) state->segment_selectors[2] = regs->ss;
+    state->segment_selectors[4] = regs->fs;
+    state->segment_selectors[5] = regs->gs;
     if (state->segment_selectors[1] == X86_USER32_CS) memcpy(state->compat_high, &regs->r8, sizeof(state->compat_high));
 }
 

@@ -412,7 +412,7 @@ int kernel_snapshot_session_restore(const SnapshotSource *source,
         if (err && err_msg && err_cap && !err_msg[0])
             kernel_snapshot_fail(err_msg, err_cap, err, "%s", restore.message[0] ? restore.message : "restore failed");
         if (!err) err = ops->finish_member(host, 0, 0, 1, &restore, err_msg, err_cap);
-        if (!err && ops->after_all) ops->after_all(host, &restore.objects);
+        if (!err && ops->after_all) err = ops->after_all(host, &restore.objects, err_msg, err_cap);
         kernel_snapshot_restore_release(&restore);
         return err;
     }
@@ -457,7 +457,7 @@ int kernel_snapshot_session_restore(const SnapshotSource *source,
     }
 
     if (!err) {
-        if (ops->after_all) ops->after_all(host, &sstate->shared_objects);
+        if (ops->after_all) err = ops->after_all(host, &sstate->shared_objects, err_msg, err_cap);
         if (leader_files) kernel_snapshot_finish_session_tmpfs(leader_files);
     }
 

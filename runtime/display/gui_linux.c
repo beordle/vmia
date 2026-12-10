@@ -20,6 +20,8 @@ struct LinuxGui {
     HeadlessDisplay *headless;
     X11Display *x11;
     pthread_t pump_thread;
+    pthread_mutex_t lock;
+    int lock_init;
     _Atomic int stop;
     int pump_started;
 };
@@ -29,7 +31,9 @@ static void *linux_gui_pump(void *arg) {
     while (!atomic_load(&g->stop)) {
         if (g->x11) x11_display_poll(g->x11);
         int moved = 0;
+        pthread_mutex_lock(&g->lock);
         int ms = wayland_kernel_dispatch(g->wk, &moved);
+        pthread_mutex_unlock(&g->lock);
         if (moved) continue;
         int wait_ms = (ms >= 0 && ms < 8) ? ms : 8;
         if (wait_ms <= 0) wait_ms = 1;
@@ -99,6 +103,8 @@ LinuxGui *linux_gui_start(const char *mode, struct Instance *instance, struct Ke
     if (g->headless) headless_display_set_callbacks(g->headless, &cb);
     if (g->x11) x11_display_set_callbacks(g->x11, &cb);
 
+    pthread_mutex_init(&g->lock, NULL);
+    g->lock_init = 1;
     if (pthread_create(&g->pump_thread, NULL, linux_gui_pump, g) != 0) {
         snprintf(why, why_size, "cannot start Wayland dispatch thread");
         linux_gui_stop(g);
@@ -112,8 +118,37 @@ void linux_gui_stop(LinuxGui *g) {
     if (!g) return;
     atomic_store(&g->stop, 1);
     if (g->pump_started) pthread_join(g->pump_thread, NULL);
+    if (g->lock_init) pthread_mutex_destroy(&g->lock);
     if (g->wk) wayland_kernel_destroy(g->wk);
     if (g->headless) headless_display_destroy(g->headless);
     if (g->x11) x11_display_destroy(g->x11);
     free(g);
+}
+
+static int linux_gui_dev_save(void *ctx, SnapshotWriter *out) {
+    LinuxGui *g = ctx;
+    if (!g || !g->wk) return -LINUX_EINVAL;
+    pthread_mutex_lock(&g->lock);
+    int err = wayland_kernel_snapshot_save(g->wk, out);
+    pthread_mutex_unlock(&g->lock);
+    return err;
+}
+
+static int linux_gui_dev_restore(void *ctx, uint16_t format_version, const struct KernelFiles *files,
+                                 struct KernelSnapshotObject **shared_objects, SnapshotReader *in) {
+    LinuxGui *g = ctx;
+    if (!g || !g->wk) return -LINUX_EINVAL;
+    if (format_version != 1) return -LINUX_ENOTSUP;
+    pthread_mutex_lock(&g->lock);
+    int err = wayland_kernel_snapshot_restore(g->wk, files, shared_objects, in);
+    pthread_mutex_unlock(&g->lock);
+    return err;
+}
+
+KernelSnapshotDevice linux_gui_snapshot_device(LinuxGui *gui) {
+    KernelSnapshotDevice dev = wayland_kernel_snapshot_device(gui ? gui->wk : NULL, RUN_DISPLAY_WAYLAND);
+    dev.ctx = gui;
+    dev.save = linux_gui_dev_save;
+    dev.restore = linux_gui_dev_restore;
+    return dev;
 }

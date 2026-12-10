@@ -18,7 +18,7 @@
 // `?aot=off` runs everything in the interpreter (`--debug aot=off`), to compare; `?preload=off` takes
 // the images but compiles a module only when a block of it is about to run (vmia.mjs, aot), not all
 // of them before the shell starts; `?translate=off` starts no translator.
-import {Vmia} from './vmia.mjs';
+import {Vmia, AotTier2Scheduler} from './vmia.mjs';
 import {connectPostCopyWs} from './postcopy.mjs';
 import {AotStore} from './store.mjs';
 import {WispNetwork} from './wisp/client.mjs';
@@ -475,7 +475,7 @@ async function takeImages(wasm, manifest) {
   await Promise.allSettled(modules);
   aot.takeMs = performance.now() - began;
   vmia.aotRecord();
-  return {wasm, regions, translator: null, idle: 0};
+  return {wasm, regions, tier2: new AotTier2Scheduler(), lastReq: null, superResolve: null, translator: null, idle: 0};
 }
 
 // The translator worker (translator.mjs), started for a request and ended when it has had none for
@@ -492,9 +492,25 @@ function translatorOf(images) {
       translator.terminate();
       if (images.translator === translator) images.translator = null;
     }, TRANSLATOR_IDLE_MS);
+    if (data.type === 'built_super') {
+      const compiled = new Map(data.modules.map(m => [m.name, m.module]));
+      const number = vmia.aot(data.index, name => compiled.get(name));
+      trail(`translator built Tier-2 super-module (${data.blocks} blocks, ${data.modules.length} mod, ${data.ms.toFixed(0)}ms)`);
+      ++aot.made.built;
+      aot.made.blocks += data.blocks;
+      aot.made.translateMs += data.ms;
+      const resolve = images.superResolve;
+      images.superResolve = null;
+      resolve?.({imageNumber: number, blocks: data.blocks, modules: data.modules.length});
+      report();
+      return;
+    }
     if (data.type !== 'built') {
       ++aot.made.failed;
       console.warn(`vmia: no translation of ${data.region}: ${data.text}`);
+      const resolve = images.superResolve;
+      images.superResolve = null;
+      resolve?.(null);
       return;
     }
     trail(`translator built ${data.blocks} blocks of ${String(data.region ?? '').split(' ').pop()}`);
@@ -503,6 +519,10 @@ function translatorOf(images) {
     if (number < 0) return;
     if (images.regions.has(data.region)) vmia.retire(images.regions.get(data.region));
     images.regions.set(data.region, number);
+    if (images.lastReq && images.lastReq.region === data.region) {
+      images.tier2.recordTier1(images.lastReq, number);
+      images.lastReq = null;
+    }
     ++aot.made.built;
     aot.made.blocks += data.blocks;
     aot.made.translateMs += data.ms;
@@ -521,11 +541,27 @@ function translatorOf(images) {
 // at a time.
 function translateMore(images) {
   if (aot.pending) return;
-  const request = vmia.aotPending(1);
-  if (!request) return;
-  aot.pending = true;
-  trail(`to the translator: ${String(request.region ?? '').split(' ').pop()}`);
-  translatorOf(images).postMessage({type: 'build', request}, [request.bytes.buffer]);
+  if (!images.knownRegions) images.knownRegions = new Set();
+  const request = vmia.aotPending(1, images.knownRegions);
+  if (request) {
+    aot.pending = true;
+    // Translator caches region bytes in Wasm linear memory, so main worker keeps only metadata + profile.
+    images.lastReq = {region: request.region, profile: request.profile, bytes: null, cpu: request.cpu, owner: request.owner};
+    trail(`to the translator: ${String(request.region ?? '').split(' ').pop()}`);
+    if (request.bytes)
+      translatorOf(images).postMessage({type: 'build', request}, [request.bytes.buffer]);
+    else
+      translatorOf(images).postMessage({type: 'build', request});
+    return;
+  }
+  if (images.tier2.shouldConsolidate(vmia)) {
+    aot.pending = true;
+    void images.tier2.consolidate(vmia, (requests, roRegions, hotProfile) => new Promise(resolve => {
+      images.superResolve = resolve;
+      trail(`to the translator: Tier-2 super-module (${requests.length} regions, ${roRegions.length} RO)`);
+      translatorOf(images).postMessage({type: 'build_super', requests, roRegions, hotProfile});
+    }));
+  }
 }
 
 function report() {

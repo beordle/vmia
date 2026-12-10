@@ -29,11 +29,11 @@ cflags=$(runtime_target_cflags "$runtime" wasm32-ir-tests)
 objects_init "$runtime"
 target="-target wasm32-wasi"
 objects=$(objects_compile "$out/obj" "$zig" cc $target -std=c11 -D_GNU_SOURCE -O2 -msimd128 \
-    -Wall -Wextra -Werror -I "$runtime" $cflags -- $sources) || {
+    -Wall -Wextra -Werror -I "$runtime" -I "$runtime/host/nommu" $cflags -- $sources) || {
     objects_failed "$out/obj" $sources >&2
     exit 1
 }
-"$zig" cc $target -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -I "$runtime" $cflags \
+"$zig" cc $target -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -I "$runtime" -I "$runtime/host/nommu" $cflags \
     -o "$out/ir_wasm_diff.wasm" "$repo/tests/wasm/ir_wasm_diff.c" $objects \
     -Wl,--import-table -Wl,-z,stack-size=1048576
 
@@ -47,6 +47,7 @@ run() {
 }
 seed=1
 while [ "$seed" -le "$seeds" ]; do
+    run cfg "$seed" "$cases"
     run ir "$seed" "$cases"
     seed=$((seed + 1))
 done

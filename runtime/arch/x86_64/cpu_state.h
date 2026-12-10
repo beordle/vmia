@@ -80,6 +80,8 @@ typedef struct X86CpuState {
     uint32_t preempt;                   // nonzero: stop between blocks
     uint64_t exit_info[4];
     const X86CpuEnv *env;
+    uint64_t gdt_tls[3];
+    uint32_t compat;
 } X86CpuState;
 
 enum {
@@ -104,7 +106,11 @@ enum {
 #define X86_SLOT_RFLAGS_REST ((uint32_t)offsetof(X86CpuState, rflags_rest))
 #define X86_SLOT_FS_BASE ((uint32_t)offsetof(X86CpuState, fs_base))
 #define X86_SLOT_GS_BASE ((uint32_t)offsetof(X86CpuState, gs_base))
+#define X86_SLOT_GDT_TLS(i) ((uint32_t)(offsetof(X86CpuState, gdt_tls) + 8u * (unsigned)(i)))
+#define X86_SLOT_COMPAT ((uint32_t)offsetof(X86CpuState, compat))
 #define X86_SLOT_MXCSR ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_MXCSR))
+#define X86_SLOT_FTW ((uint32_t)(offsetof(X86CpuState, fx) + 4u))
+#define X86_SLOT_MM(r) ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_ST + 16u * ((unsigned)(r) & 7u)))
 #define X86_SLOT_XMM(r) ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_XMM + 16u * (unsigned)(r)))
 #define X86_SLOT_XTMP ((uint32_t)offsetof(X86CpuState, xtmp))
 #define X86_SLOT_SCRATCH ((uint32_t)offsetof(X86CpuState, scratch))

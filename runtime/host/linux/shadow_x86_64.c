@@ -1142,14 +1142,17 @@ void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
     raise(signal);
 }
 
+#ifndef SYS_SECCOMP
+#define SYS_SECCOMP 1
+#endif
+
 void linux_hybrid_on_sigsys_c(int signal, siginfo_t *info, void *context) {
     (void)signal;
-    (void)info;
     X86ThreadState *state = thread_state(linux_thread_current());
-    if (state) {
+    if (state && info && info->si_code == SYS_SECCOMP) {
         GuestContext regs;
         host_registers(&regs, context);
-        if (x86_shadow_catch_syscall(state, &regs)) {
+        if (regs.rip < MM_ARENA_END && x86_shadow_catch_syscall(state, &regs)) {
             set_host_registers(context, &regs);
             return;
         }

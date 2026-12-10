@@ -1110,12 +1110,12 @@ enum { COPY_ALL, COPY_TOUCHED, COPY_WRITTEN };
 // [start, start + size), in one piece on the host in both memories, but the pages `kind` leaves out.
 static void copy_piece(const MmSpace *parent, const GuestMemory *child, uint64_t start, uint64_t size, int kind) {
     enum { BATCH = 512 };
-    unsigned char *to = guest_memory_data(child, start), *from = guest_memory_data(parent->memory, start);
+    const unsigned char *from = guest_memory_data(parent->memory, start);
     uint64_t page = parent->memory->page_size;
     int (*which)(const MmSpace *, uint64_t, uint64_t, unsigned char *) =
         kind == COPY_TOUCHED ? parent->host->untouched : kind == COPY_WRITTEN ? parent->host->unwritten : NULL;
     if (!which || (kind == COPY_TOUCHED && size < 2 * page)) {
-        memcpy(to, from, (size_t)size);
+        guest_memory_write(child, start, from, (size_t)size);
         return;
     }
     unsigned char map[BATCH];
@@ -1129,7 +1129,7 @@ static void copy_piece(const MmSpace *parent, const GuestMemory *child, uint64_t
             }
             uint64_t run = i;
             while (run < pages && !map[run]) ++run;
-            memcpy(to + done + i * page, from + done + i * page, (size_t)((run - i) * page));
+            guest_memory_write(child, start + done + i * page, from + done + i * page, (size_t)((run - i) * page));
             i = run;
         }
         done += pages * page;

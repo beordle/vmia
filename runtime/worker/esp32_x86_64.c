@@ -36,11 +36,13 @@
 #include "core/task/sys_task.h"
 #include "core/task/vdso.h"
 #include "core/task/vfork.h"
+#include "core/snapshot/device.h"
 #include "core/snapshot/snapshot.h"
 #include "core/tty/pty.h"
 #include "host/esp32/http_source.h"
 #include "host/esp32/memory.h"
 #include "host/esp32/net_wait.h"
+#include "host/esp32/swap.h"
 #include "host/nommu/events.h"
 #include "host/nommu/guest_stdio.h"
 #include "host/nommu/map_file.h"
@@ -54,12 +56,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
 
 enum {
     HOST_PROCESS = 1,
     SLICE_BLOCKS = 64,
     CACHE_BITS = 11,                   // 2048 IR cache entries
-    CACHE_BUDGET = 2 * 1024 * 1024,    // 2 MiB max IR cache in PSRAM
+    CACHE_BUDGET = 1536 * 1024,        // 1.5 MiB max IR cache in PSRAM (leaves headroom for swap/TLS/snap)
+    ESP32_RECLAIM_SOFT_CHUNKS = 384,   // 1.5 MiB active guest RAM soft cap before ZRAM/Flash eviction
     ESP32_SNAP_HEAD_CAP = 64 * 1024,   // 64 KiB initial COS metadata read (avoids 1 MiB cold prefetch)
     ESP32_STACK_BYTES = 256 * 1024,
     USER_CS = 0x33,
@@ -89,6 +95,7 @@ typedef struct Esp32Thread {
 struct Esp32Process {
     KernelProcess process;
     Esp32Space space;
+    Esp32Swap swap;
     GuestFdTable files;
     KernelFiles kernel_files;
     GuestSockets sockets;
@@ -134,6 +141,12 @@ static struct {
     uint64_t blocks_run;
     VmiaEsp32InputRead input_read;
     void *input_ctx;
+    char snap_out_url[384];
+    char snap_out_trigger[128];
+    char snap_out_tail[256];
+    size_t snap_out_tail_len;
+    int snap_requested;
+    int snap_done;
     int finished;
     int status;
 } worker;
@@ -141,6 +154,21 @@ static struct {
 void vmia_esp32_set_input(VmiaEsp32InputRead read_cb, void *ctx) {
     worker.input_read = read_cb;
     worker.input_ctx = ctx;
+}
+
+void vmia_esp32_set_snapshot_out(const char *put_url, const char *trigger) {
+    if (put_url && put_url[0]) snprintf(worker.snap_out_url, sizeof(worker.snap_out_url), "%s", put_url);
+    else worker.snap_out_url[0] = '\0';
+    if (trigger && trigger[0]) snprintf(worker.snap_out_trigger, sizeof(worker.snap_out_trigger), "%s", trigger);
+    else worker.snap_out_trigger[0] = '\0';
+    worker.snap_out_tail_len = 0;
+    worker.snap_requested = 0;
+    worker.snap_done = 0;
+}
+
+void vmia_esp32_request_snapshot(const char *put_url) {
+    if (put_url && put_url[0]) snprintf(worker.snap_out_url, sizeof(worker.snap_out_url), "%s", put_url);
+    if (worker.snap_out_url[0]) worker.snap_requested = 1;
 }
 
 static Esp32Process *process_of(KernelProcess *p) { return (Esp32Process *)p; }
@@ -332,6 +360,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     // keeping filled/hot chunks on the direct-table fast path even while cold chunks stay on COS.
     const IrMemory memory = {self, 0, 0, memory_read, memory_write, &self->space.paged.view};
     for (int blocks = 0; end < 0 && blocks < SLICE_BLOCKS && !worker.finished; ++blocks) {
+        esp32_swap_set_pins(&self->swap, t->s.rip, t->s.gpr[X86_RSP]);
         const IrInterpCode *code = block_at(self, t->s.rip);
         if (!code) {
             fprintf(stderr, "vmia-esp32: out of memory lifting block at %#llx\n", (unsigned long long)t->s.rip);
@@ -414,13 +443,297 @@ static void pump_console_input(void) {
     if (n > 0) (void)wasm_stdio_push(&worker.stdio, buf, n);
 }
 
+static size_t esp32_worker_reclaim(void *ctx, size_t target_chunks) {
+    (void)ctx;
+    size_t freed = 0;
+    if (worker.first) freed += esp32_swap_reclaim(&worker.first->swap, target_chunks);
+    for (KernelProcess *kp = worker.inprocess.set.first; kp && freed < target_chunks; kp = kp->set_next) {
+        if (worker.first && kp == &worker.first->process) continue;
+        freed += esp32_swap_reclaim(&process_of(kp)->swap, target_chunks - freed);
+    }
+    return freed;
+}
+
+static void on_guest_output(void *ctx, int stream, const char *data, size_t size) {
+    (void)ctx;
+    if (stream != 1 || !worker.snap_out_url[0] || !worker.snap_out_trigger[0] || worker.snap_done || worker.snap_requested)
+        return;
+    size_t tlen = strlen(worker.snap_out_trigger);
+    for (size_t i = 0; i < size; ++i) {
+        if (worker.snap_out_tail_len + 1 >= sizeof(worker.snap_out_tail)) {
+            size_t keep = tlen < sizeof(worker.snap_out_tail) / 2 ? tlen : sizeof(worker.snap_out_tail) / 2;
+            memmove(worker.snap_out_tail, worker.snap_out_tail + worker.snap_out_tail_len - keep, keep);
+            worker.snap_out_tail_len = keep;
+        }
+        worker.snap_out_tail[worker.snap_out_tail_len++] = data[i];
+        worker.snap_out_tail[worker.snap_out_tail_len] = '\0';
+        if (worker.snap_out_tail_len >= tlen && strstr(worker.snap_out_tail, worker.snap_out_trigger)) {
+            worker.snap_requested = 1;
+            break;
+        }
+    }
+}
+
+enum { ESP32_SNAP_SLAB_BYTES = 32768 };
+
+typedef struct {
+    Esp32HttpSlab *head;
+    Esp32HttpSlab *tail;
+    size_t total;
+} Esp32SlabBuf;
+
+static void esp32_slab_buf_free(Esp32SlabBuf *b) {
+    Esp32HttpSlab *s = b->head;
+    while (s) {
+        Esp32HttpSlab *next = s->next;
+        free(s);
+        s = next;
+    }
+    b->head = b->tail = NULL;
+    b->total = 0;
+}
+
+static int esp32_slab_collect(void *context, const void *data, size_t size) {
+    Esp32SlabBuf *b = context;
+    const unsigned char *p = data;
+    while (size > 0) {
+        if (!b->tail || b->tail->len == ESP32_SNAP_SLAB_BYTES) {
+            Esp32HttpSlab *s = malloc(sizeof(*s) + ESP32_SNAP_SLAB_BYTES);
+            if (!s) {
+                esp32_worker_reclaim(NULL, 64);
+                s = malloc(sizeof(*s) + ESP32_SNAP_SLAB_BYTES);
+                if (!s) {
+                    fprintf(stderr, "vmia-esp32: slab alloc failed at total=%zu\n", b->total);
+                    return -LINUX_ENOMEM;
+                }
+            }
+            s->next = NULL;
+            s->len = 0;
+            if (b->tail) b->tail->next = s;
+            else b->head = s;
+            b->tail = s;
+        }
+        size_t room = ESP32_SNAP_SLAB_BYTES - b->tail->len;
+        size_t take = size < room ? size : room;
+        memcpy(b->tail->data + b->tail->len, p, take);
+        b->tail->len += take;
+        b->total += take;
+        p += take;
+        size -= take;
+    }
+    return 0;
+}
+
+static int esp32_snapshot_collect(void *context, const void *data, size_t size) {
+    SnapshotBuffer *buf = context;
+    if (!size) return 0;
+    if (buf->size + size > buf->capacity) {
+        size_t need = buf->size + size;
+        size_t next = (need + 65535u) & ~(size_t)65535u;
+        unsigned char *grown = realloc(buf->data, next);
+        if (!grown) {
+            esp32_worker_reclaim(NULL, 256);
+            grown = realloc(buf->data, next);
+            if (!grown) {
+                fprintf(stderr, "vmia-esp32: snapshot_collect realloc(%zu) failed (size=%zu)\n", next, buf->size);
+                return -LINUX_ENOMEM;
+            }
+        }
+        buf->data = grown;
+        buf->capacity = next;
+    }
+    memcpy(buf->data + buf->size, data, size);
+    buf->size += size;
+    return 0;
+}
+
+static uint64_t esp32_snapshot_description_key(const GuestFdResource *file) {
+    KernelObjectId id;
+    if (kernel_shared_fifo_file_id(file, &id)) return ((uint64_t)id.generation << 32) | id.index;
+    if (kernel_event_file_id(file, &id)) return ((uint64_t)id.generation << 32) | id.index;
+    if (kernel_tmpfs_share_file(file, NULL, 0, &id) > 0) return ((uint64_t)id.generation << 32) | id.index;
+    return (uint64_t)(uintptr_t)file->metadata;
+}
+
+static uint32_t esp32_all_hot_tier(void *ctx, uint64_t address, const GuestRegion *region) {
+    (void)ctx; (void)address; (void)region;
+    return 0; // stream all LZ4-compressed blocks directly into 32 KiB slabs (0 bytes in cold_buf)
+}
+
+static int save_one_esp32_process_write(Esp32Process *self, SnapshotMemberRole role,
+                                        uint64_t (*desc_key)(const GuestFdResource *),
+                                        int (*write_fn)(void *, const void *, size_t), void *write_ctx,
+                                        char *err_msg, size_t err_cap) {
+    if (snapshot_lazy_active(self->space.memory.lazy)) {
+        if (snapshot_lazy_drain(self->space.memory.lazy) < 0) {
+            snprintf(err_msg, err_cap, "cannot drain lazy memory of pid %d", (int)self->process.pid);
+            return -LINUX_EIO;
+        }
+        if (self->space.memory.lazy == &worker.lazy) {
+            self->space.memory.lazy = NULL;
+            snapshot_lazy_destroy(&worker.lazy);
+            worker.lazy_active = 0;
+        }
+    }
+    size_t count = 0;
+    for (KernelTask *tk = self->process.tasks; tk; tk = tk->next_task) ++count;
+    if (!count) {
+        snprintf(err_msg, err_cap, "pid %d has no live thread", (int)self->process.pid);
+        return -LINUX_ESRCH;
+    }
+    KernelSnapshotThread *threads = calloc(count, sizeof(*threads));
+    if (!threads) return -LINUX_ENOMEM;
+    size_t idx = 0;
+    for (KernelTask *tk = self->process.tasks; tk; tk = tk->next_task) {
+        Esp32Thread *t = thread_of(tk);
+        save_regs(t);
+        if (t->parked) kernel_snapshot_prepare_parked(tk, self->process.abi, &t->regs, t->call.number);
+        threads[idx++] = (KernelSnapshotThread){
+            .task = tk,
+            .regs = &t->regs,
+            .tls = t->s.fs_base,
+            .gs_base = t->s.gs_base,
+            .clear_child_tid = t->clear_child_tid,
+        };
+    }
+    SnapshotHeatPolicy esp32_heat = {.tier = esp32_all_hot_tier};
+    MmSpace mm = esp32_space_view(&self->space);
+    KernelSnapshotSave save = {
+        .process = &self->process,
+        .memory = &mm,
+        .files = &self->kernel_files,
+        .proc = &worker.mounts.vfs.proc,
+        .cpu = &worker.cpu,
+        .isa = &worker.isa,
+        .brk_start = self->space.brk_start,
+        .brk = self->space.brk,
+        .threads = threads,
+        .thread_count = count,
+        .host = self,
+        .session_member = role,
+        .description_key = desc_key,
+        .compress_blocks = 1,
+        .heat = &esp32_heat,
+    };
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, write_fn, write_ctx);
+    int err = kernel_snapshot_save(&save, &writer);
+    snapshot_writer_release(&writer);
+    free(threads);
+    if (err) snprintf(err_msg, err_cap, "%s", save.message[0] ? save.message : "save failed");
+    return err;
+}
+
+static int save_one_esp32_process(Esp32Process *self, SnapshotMemberRole role,
+                                  uint64_t (*desc_key)(const GuestFdResource *), SnapshotBuffer *out_buf,
+                                  char *err_msg, size_t err_cap) {
+    int err = save_one_esp32_process_write(self, role, desc_key, esp32_snapshot_collect, out_buf, err_msg, err_cap);
+    if (err) {
+        free(out_buf->data);
+        *out_buf = (SnapshotBuffer){0};
+    }
+    return err;
+}
+
+typedef struct {
+    Esp32Process *procs[SNAPSHOT_SESSION_LIMIT];
+} Esp32SessionSaveCtx;
+
+static int esp32_capture_member_cb(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
+                                   SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
+    (void)pid;
+    Esp32SessionSaveCtx *ctx = host;
+    return save_one_esp32_process(ctx->procs[index], role,
+                                  role == SNAPSHOT_STANDALONE ? NULL : esp32_snapshot_description_key,
+                                  out_buf, err_msg, err_cap);
+}
+
+static int esp32_snapshot_take_and_upload(void) {
+    worker.snap_requested = 0;
+    worker.snap_done = 1;
+    if (!worker.first || !worker.snap_out_url[0]) return -LINUX_EINVAL;
+
+    Esp32SessionSaveCtx ctx = {0};
+    uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
+    unsigned proc_count = 0;
+    if (worker.first->process.tasks && !worker.first->ended) {
+        ctx.procs[proc_count] = worker.first;
+        pids[proc_count++] = (uint32_t)worker.first->process.pid;
+    }
+    for (KernelProcess *kp = worker.inprocess.set.first; kp; kp = kp->set_next) {
+        if (kp == &worker.first->process || !kp->tasks || process_of(kp)->ended) continue;
+        if (proc_count >= SNAPSHOT_SESSION_LIMIT) break;
+        ctx.procs[proc_count] = process_of(kp);
+        pids[proc_count++] = (uint32_t)kp->pid;
+    }
+    if (!proc_count) return -LINUX_ESRCH;
+
+    // We are migrating out and exiting: release the 1.5 MiB IR cache and reclaim cold pages
+    // first so PSRAM has ample headroom for multi-process snapshot buffers and TLS/HTTP PUT.
+    ir_cache_destroy(&worker.cache);
+    esp32_worker_reclaim(NULL, 256);
+
+    int64_t t0 = host_clock_monotonic_ns();
+    char err_msg[256] = {0};
+    Esp32SlabBuf slabs = {0};
+    int err;
+    if (proc_count == 1) {
+        // Standalone VMIASNAP into 32 KiB slabs: zero large contiguous reallocs in fragmented PSRAM.
+        err = save_one_esp32_process_write(ctx.procs[0], SNAPSHOT_STANDALONE, NULL,
+                                           esp32_slab_collect, &slabs, err_msg, sizeof(err_msg));
+    } else {
+        const KernelSnapshotSessionSaveOps ops = {.capture_member = esp32_capture_member_cb};
+        err = kernel_snapshot_session_save(esp32_slab_collect, &slabs, pids, proc_count, &ops, &ctx,
+                                           err_msg, sizeof(err_msg));
+    }
+    if (err || !slabs.head) {
+#ifdef ESP_PLATFORM
+        fprintf(stderr, "vmia-esp32: snapshot save failed (%d) slabs=%zu chunks=%zu psram_free=%zu psram_max=%zu sram_free=%zu sram_max=%zu: %s\n",
+                err, slabs.total, esp32_memory_active_chunks(),
+                heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+                heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                err_msg[0] ? err_msg : "error");
+#else
+        fprintf(stderr, "vmia-esp32: snapshot save failed (%d) slabs_total=%zu chunks=%zu: %s\n",
+                err, slabs.total, esp32_memory_active_chunks(), err_msg[0] ? err_msg : "error");
+#endif
+        esp32_slab_buf_free(&slabs);
+        return err ? err : -LINUX_EIO;
+    }
+    int64_t t_saved = host_clock_monotonic_ns();
+    char put_err[128] = {0};
+    int perr = esp32_http_put_slabs(worker.snap_out_url, slabs.head, slabs.total, put_err, sizeof(put_err));
+    int64_t t_put = host_clock_monotonic_ns();
+    size_t snap_bytes = slabs.total;
+    esp32_slab_buf_free(&slabs);
+    if (perr) {
+        fprintf(stderr, "vmia-esp32: snapshot upload failed (%d): %s\n", perr, put_err[0] ? put_err : "error");
+        return perr;
+    }
+    printf("[vmia-esp32] snapshot uploaded: %zu bytes -> %s (save=%lldms put=%lldms)\n",
+           snap_bytes, worker.snap_out_url,
+           (long long)((t_saved - t0) / 1000000),
+           (long long)((t_put - t_saved) / 1000000));
+    fflush(stdout);
+    finish(0);
+    return 0;
+}
+
 static void run_sched_loop(void) {
+    worker.stdio.on_output = on_guest_output;
+    worker.stdio.on_output_ctx = NULL;
     while (!worker.finished) {
         pump_console_input();
         int64_t deadline = -1;
         int ran = kernel_sched_step(&worker.sched, &deadline);
         let_go();
         wasm_stdio_flush(&worker.stdio);
+        if (worker.snap_requested && !worker.finished) {
+            if (esp32_snapshot_take_and_upload() != 0) finish(125);
+            break;
+        }
         if (worker.finished || ran < 0) break;
         if (!ran) {
             size_t ncount = 0;
@@ -479,6 +792,11 @@ static Esp32Process *make_process(void) {
         free(self);
         return NULL;
     }
+    if (esp32_swap_init(&self->swap, &self->space)) {
+        esp32_space_destroy(&self->space);
+        free(self);
+        return NULL;
+    }
     self->serial = ++worker.processes_made;
     self->space.memory.objects = worker.instance.instance.objects;
     exec_hooks_set(&self->space.memory, &exec_hooks, self);
@@ -505,6 +823,7 @@ static void free_process(Esp32Process *self) {
         free(self->peer_lazy);
         self->peer_lazy = NULL;
     }
+    esp32_swap_destroy(&self->swap);
     esp32_space_destroy(&self->space);
     kernel_program_release(&self->program);
     free(self);
@@ -527,6 +846,7 @@ static MmSpace process_space(void *ctx, KernelProcess *process) {
 static void space_forked(void *ctx, KernelInprocessChild *child, KernelProcess *parent) {
     (void)ctx;
     Esp32Process *self = child->host, *from = process_of(parent);
+    (void)esp32_swap_fault_all(&from->swap);
     self->space.brk_start = from->space.brk_start;
     self->space.brk = from->space.brk;
 }
@@ -666,7 +986,30 @@ typedef struct {
     Esp32Process *procs[SNAPSHOT_SESSION_LIMIT];
     MmSpace spaces[SNAPSHOT_SESSION_LIMIT];
     Esp32RestoreCtx ctxs[SNAPSHOT_SESSION_LIMIT];
+    KernelSnapshotDeviceInbox dev_inbox;
 } Esp32SessionRestoreHost;
+
+static int esp32_extra_section_cb(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags,
+                                  SnapshotReader *in) {
+    (void)flags;
+    if (type != SNAPSHOT_DEVICE || !in->size || !restore->extra_section_ctx) return 0;
+    return kernel_snapshot_device_inbox_push((KernelSnapshotDeviceInbox *)restore->extra_section_ctx, in);
+}
+
+static int esp32_after_all_cb(void *host, struct KernelSnapshotObject **shared_objects,
+                              char *err_msg, size_t err_cap) {
+    Esp32SessionRestoreHost *h = host;
+    if (!h->dev_inbox.count) return 0;
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    // ESP32 is currently headless/device-less: OPTIONAL devices are skipped cleanly;
+    // REQUIRED devices (e.g. display.wayland) fail fast with a clear diagnostic.
+    int err = kernel_snapshot_device_inbox_restore_all(&h->dev_inbox, &devs, &h->leader->kernel_files,
+                                                       shared_objects, err_msg, err_cap);
+    kernel_snapshot_devices_destroy(&devs);
+    kernel_snapshot_device_inbox_destroy(&h->dev_inbox);
+    return err;
+}
 
 static const KernelSnapshotFileKind esp32_host_kinds[] = {
     {KERNEL_SNAPSHOT_FILE_HOST_STREAM, 0, esp32_stdio_snapshot_restore_cb, NULL},
@@ -734,6 +1077,8 @@ static int esp32_prepare_member_cb(void *host, unsigned index, uint32_t pid, int
         .remap = "/,/tmp",
         .thread = esp32_restore_thread_cb,
         .host = &h->ctxs[index],
+        .extra_section = esp32_extra_section_cb,
+        .extra_section_ctx = &h->dev_inbox,
         .lazy = lazy,
         .head_read_cap = ESP32_SNAP_HEAD_CAP,
     };
@@ -783,9 +1128,15 @@ static int esp32_finish_member_cb(void *host, unsigned index, uint32_t pid, int 
 int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const char *snapshot_url, int lazy) {
     VmiaEsp32InputRead saved_input = worker.input_read;
     void *saved_ctx = worker.input_ctx;
+    char saved_put_url[sizeof(worker.snap_out_url)];
+    char saved_trigger[sizeof(worker.snap_out_trigger)];
+    memcpy(saved_put_url, worker.snap_out_url, sizeof(saved_put_url));
+    memcpy(saved_trigger, worker.snap_out_trigger, sizeof(saved_trigger));
     memset(&worker, 0, sizeof(worker));
     worker.input_read = saved_input;
     worker.input_ctx = saved_ctx;
+    memcpy(worker.snap_out_url, saved_put_url, sizeof(saved_put_url));
+    memcpy(worker.snap_out_trigger, saved_trigger, sizeof(saved_trigger));
     kernel_clock_set_offset_ns(0);
     if (!rootfs_pack || !rootfs_size || !snapshot_url) return 125;
 
@@ -843,12 +1194,14 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
     const KernelSnapshotSessionRestoreOps sops = {
         .prepare_member = esp32_prepare_member_cb,
         .finish_member = esp32_finish_member_cb,
+        .after_all = esp32_after_all_cb,
     };
 
     int64_t t_init = host_clock_monotonic_ns();
     int err = kernel_snapshot_session_restore(&worker.lazy_source, &sops, sh, err_msg, sizeof(err_msg));
     if (!err && !worker.stdio.console)
         (void)kernel_pty_attach_console(&worker.instance.instance, &self->files, &worker.stdio.console);
+    kernel_snapshot_device_inbox_destroy(&sh->dev_inbox);
     free(sh);
     if (err) {
         fprintf(stderr, "vmia-esp32: restore failed (%d): %s\n", err, err_msg[0] ? err_msg : "error");
@@ -859,8 +1212,10 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
     uint32_t http_restore_reqs = worker.lazy_http.range_requests;
     uint64_t http_restore_bytes = worker.lazy_http.bytes_read;
 
+    esp32_memory_set_reclaim(esp32_worker_reclaim, NULL, ESP32_RECLAIM_SOFT_CHUNKS);
     int64_t t_run0 = host_clock_monotonic_ns();
     run_sched_loop();
+    esp32_memory_set_reclaim(NULL, NULL, 0);
     int64_t t_end = host_clock_monotonic_ns();
     wasm_stdio_flush(&worker.stdio);
     esp32_http_source_close(&worker.lazy_http);
@@ -899,6 +1254,14 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
            (unsigned long long)worker.lazy_http.total_size,
            (unsigned)worker.lazy_http.range_requests,
            (unsigned long long)worker.lazy_http.bytes_read);
+    printf("[vmia-esp32] swap stats: evicted(zero=%llu zram=%llu flash=%llu) faulted_in=%llu peak_zram=%zuB peak_flash=%u peak_chunks=%zu\n",
+           (unsigned long long)self->swap.evicted_zero,
+           (unsigned long long)self->swap.evicted_zram,
+           (unsigned long long)self->swap.evicted_flash,
+           (unsigned long long)self->swap.faulted_in,
+           self->swap.peak_zram_bytes,
+           (unsigned)self->swap.peak_flash_used,
+           esp32_memory_peak_chunks());
     fflush(stdout);
     return worker.status;
 }
@@ -906,9 +1269,15 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
 static int vmia_esp32_run_internal(const void *rootfs_pack, size_t rootfs_size, int argc, const char *const *argv,
                                    int tty, unsigned cols, unsigned rows, VmiaEsp32InputRead input_read,
                                    void *input_ctx) {
+    char saved_put_url[sizeof(worker.snap_out_url)];
+    char saved_trigger[sizeof(worker.snap_out_trigger)];
+    memcpy(saved_put_url, worker.snap_out_url, sizeof(saved_put_url));
+    memcpy(saved_trigger, worker.snap_out_trigger, sizeof(saved_trigger));
     memset(&worker, 0, sizeof(worker));
     worker.input_read = input_read;
     worker.input_ctx = input_ctx;
+    memcpy(worker.snap_out_url, saved_put_url, sizeof(saved_put_url));
+    memcpy(worker.snap_out_trigger, saved_trigger, sizeof(saved_trigger));
     kernel_clock_set_offset_ns(0);
     if (!rootfs_pack || !rootfs_size || argc <= 0 || !argv || !argv[0]) return 125;
 
@@ -990,8 +1359,19 @@ static int vmia_esp32_run_internal(const void *rootfs_pack, size_t rootfs_size, 
     kernel_task_link(&self->main_thread.task);
     kernel_sched_add(&worker.sched, &self->main_thread.sched, &self->main_thread.task);
 
+    esp32_memory_set_reclaim(esp32_worker_reclaim, NULL, ESP32_RECLAIM_SOFT_CHUNKS);
     run_sched_loop();
+    esp32_memory_set_reclaim(NULL, NULL, 0);
     wasm_stdio_flush(&worker.stdio);
+    printf("[vmia-esp32] swap stats: evicted(zero=%llu zram=%llu flash=%llu) faulted_in=%llu peak_zram=%zuB peak_flash=%u peak_chunks=%zu\n",
+           (unsigned long long)self->swap.evicted_zero,
+           (unsigned long long)self->swap.evicted_zram,
+           (unsigned long long)self->swap.evicted_flash,
+           (unsigned long long)self->swap.faulted_in,
+           self->swap.peak_zram_bytes,
+           (unsigned)self->swap.peak_flash_used,
+           esp32_memory_peak_chunks());
+    fflush(stdout);
     return worker.status;
 }
 

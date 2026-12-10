@@ -747,7 +747,8 @@ static int open_section(WindowsAllocation *view, const MmSource *source, uint64_
                                            (DWORD)(view->mapped >> 32), (DWORD)view->mapped, NULL);
         return view->section ? 0 : -LINUX_ENOMEM;
     }
-    if (source->object.kind == KERNEL_OBJECT_TMPFS_NODE || view->copy) {
+    if (source->object.kind == KERNEL_OBJECT_TMPFS_NODE ||
+        (view->copy && source->object.kind == KERNEL_OBJECT_NONE)) {
         // A memory object's section (a tmpfs file's, a program image's): a copy of the handle,
         // which fork children inherit; its pages are committed as far as the file reaches
         // (core/host_memory.h).
@@ -771,7 +772,7 @@ static int open_section(WindowsAllocation *view, const MmSource *source, uint64_
     view->offset = offset;
     view->section_size = size;
     view->mapped = lesser(view->mapped, available);
-    view->access = source->writable ? GUEST_READ | GUEST_WRITE | GUEST_EXEC : GUEST_READ | GUEST_EXEC;
+    view->access = source->writable || view->copy ? GUEST_READ | GUEST_WRITE | GUEST_EXEC : GUEST_READ | GUEST_EXEC;
     if (!view->mapped) return 0;
     // The file's handle may not execute (Windows asks for that; wine does not).
     DWORD protection = source->writable ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
@@ -784,7 +785,7 @@ static int open_section(WindowsAllocation *view, const MmSource *source, uint64_
         int error = -linux_errno_from_win32(GetLastError());
         return error == -LINUX_EIO ? -LINUX_EACCES : error;
     }
-    if (source->writable && !(view->file = inheritable_copy(file))) return -LINUX_ENOMEM;
+    if (source->writable && !view->copy && !(view->file = inheritable_copy(file))) return -LINUX_ENOMEM;
     return 0;
 }
 

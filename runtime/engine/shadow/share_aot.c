@@ -80,14 +80,12 @@ int shadow_aot_open(ShadowAotImage *image, const void *bytes, size_t size, const
         goto out;
     }
     uint64_t code_end = SHADOW_SHARED_HEADER_BYTES;
-    uint32_t module = 0;
     for (uint32_t e = 0; e < header->entry_count; ++e) {
         const ShadowShareEntry *entry = &image->entries[e];
         const ShadowShareEntry *before = e ? &image->entries[e - 1] : NULL;
         int in_code;
         if (modules) {
-            while (e >= image->modules[module].first_entry + image->modules[module].entry_count) ++module;
-            in_code = entry->code == module && entry->code_bytes == e - image->modules[module].first_entry;
+            in_code = entry->code < header->module_count && entry->code_bytes < image->modules[entry->code].entry_count;
         } else {
             in_code = entry->code_bytes && entry->code >= code_end &&
                       (uint64_t)entry->code + entry->code_bytes <= SHADOW_SHARED_HEADER_BYTES + header->code_bytes;
@@ -226,7 +224,8 @@ int shadow_aot_writer_add(ShadowAotWriter *writer, uint32_t fingerprint, uint32_
         !guest_bytes || guest_bytes > UINT16_MAX || code_bytes > size)
         goto fail;
     const ShadowShareEntry *last = writer->entry_count ? &writer->entries[writer->entry_count - 1] : NULL;
-    if (last && !entry_before(last->fingerprint, last->region, last->offset, fingerprint, region, (uint32_t)offset))
+    if (!writer->module_count && last &&
+        !entry_before(last->fingerprint, last->region, last->offset, fingerprint, region, (uint32_t)offset))
         goto fail;
     size_t at = writer->code_end, end = (at + size + 15u) & ~(size_t)15u;
     if (end - SHADOW_SHARED_HEADER_BYTES > SHADOW_AOT_MAX_CODE) goto fail;
@@ -282,7 +281,8 @@ int shadow_aot_writer_add_function(ShadowAotWriter *writer, uint32_t fingerprint
         guest_bytes > UINT16_MAX || last_module->entry_count > UINT16_MAX)
         goto fail;
     const ShadowShareEntry *last = writer->entry_count ? &writer->entries[writer->entry_count - 1] : NULL;
-    if (last && !entry_before(last->fingerprint, last->region, last->offset, fingerprint, region, (uint32_t)offset))
+    if (!writer->module_count && last &&
+        !entry_before(last->fingerprint, last->region, last->offset, fingerprint, region, (uint32_t)offset))
         goto fail;
     if (entry_room(writer)) goto fail;
     writer->entries[writer->entry_count++] = (ShadowShareEntry){
@@ -300,10 +300,19 @@ unsigned char *shadow_aot_writer_at(ShadowAotWriter *writer, size_t offset) {
     return offset >= SHADOW_SHARED_HEADER_BYTES && offset < writer->code_end ? writer->code + offset : NULL;
 }
 
+static int entry_cmp(const void *x, const void *y) {
+    const ShadowShareEntry *a = x, *b = y;
+    if (a->fingerprint != b->fingerprint) return a->fingerprint < b->fingerprint ? -1 : 1;
+    if (a->region != b->region) return a->region < b->region ? -1 : 1;
+    return a->offset < b->offset ? -1 : a->offset > b->offset;
+}
+
 int shadow_aot_writer_finish(ShadowAotWriter *writer, unsigned char **out, size_t *size) {
     *out = NULL;
     *size = 0;
     if (writer->failed) return -1;
+    if (writer->module_count && writer->entry_count > 1)
+        qsort(writer->entries, writer->entry_count, sizeof(writer->entries[0]), entry_cmp);
     size_t index = sizeof(ShadowAotHeader) + writer->fingerprint_count * sizeof(ShadowShareFingerprint) +
                    writer->region_count * sizeof(ShadowShareRegionKey) + writer->entry_count * sizeof(ShadowShareEntry) +
                    writer->module_count * sizeof(ShadowAotModule);
@@ -380,12 +389,23 @@ size_t shadow_aot_profile_format(const ShadowAotProfileUnit *units, size_t count
                 digest[2 * b + 1] = hex_digits[byte & 15];
             }
             digest[64] = 0;
-            n = snprintf(line, sizeof(line), "region %s %llu %llx %llx %llx\n", digest,
-                         (unsigned long long)unit->key.identity[0], (unsigned long long)unit->key.origin,
-                         (unsigned long long)unit->key.start, (unsigned long long)unit->key.end);
+            n = snprintf(line, sizeof(line),
+                         unit->key.identity[5] ? "region %s %llu %llx %llx %llx compat\n"
+                                               : "region %s %llu %llx %llx %llx\n",
+                         digest, (unsigned long long)unit->key.identity[0],
+                         (unsigned long long)unit->key.origin, (unsigned long long)unit->key.start,
+                         (unsigned long long)unit->key.end);
             last = &unit->key;
         }
-        n += snprintf(line + n, sizeof(line) - (size_t)n, "unit %llx\n", (unsigned long long)unit->offset);
+        if (unit->native_fn)
+            n += snprintf(line + n, sizeof(line) - (size_t)n, "unit %llx %llx %x\n",
+                          (unsigned long long)unit->offset, (unsigned long long)unit->ic_target,
+                          (unsigned)unit->native_fn);
+        else if (unit->ic_target)
+            n += snprintf(line + n, sizeof(line) - (size_t)n, "unit %llx %llx\n",
+                          (unsigned long long)unit->offset, (unsigned long long)unit->ic_target);
+        else
+            n += snprintf(line + n, sizeof(line) - (size_t)n, "unit %llx\n", (unsigned long long)unit->offset);
     }
     if (out && size && length >= size) out[0] = 0;
     return length;
@@ -458,18 +478,28 @@ int shadow_aot_profile_parse(const char *text, size_t size, ShadowAotProfileUnit
             if (parse_number(word, n, 16, &key.start)) goto bad;
             n = next_word(line, length, &at, &word);
             if (parse_number(word, n, 16, &key.end) || key.end <= key.start) goto bad;
+            n = next_word(line, length, &at, &word);
+            if (n == 6 && !memcmp(word, "compat", 6)) key.identity[5] = 1;
+            else if (n != 0) goto bad;
             have_region = 1;
         } else if (n == 4 && !memcmp(word, "unit", 4) && have_region) {
-            uint64_t offset;
+            uint64_t offset, ic_target = 0, native_fn = 0;
             n = next_word(line, length, &at, &word);
             if (parse_number(word, n, 16, &offset) || offset >= key.end - key.start) goto bad;
+            n = next_word(line, length, &at, &word);
+            if (n) {
+                if (parse_number(word, n, 16, &ic_target) || ic_target >= key.end - key.start) goto bad;
+                n = next_word(line, length, &at, &word);
+                if (n && (parse_number(word, n, 16, &native_fn) || native_fn > 0xff)) goto bad;
+            }
             if (used == capacity) {
                 capacity = capacity ? 2 * capacity : 256;
                 ShadowAotProfileUnit *grown = realloc(list, capacity * sizeof(*grown));
                 if (!grown) goto bad;
                 list = grown;
             }
-            list[used++] = (ShadowAotProfileUnit){.key = key, .offset = offset};
+            list[used++] = (ShadowAotProfileUnit){
+                .key = key, .offset = offset, .ic_target = ic_target, .native_fn = (uint8_t)native_fn};
         } else {
             goto bad;
         }

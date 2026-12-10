@@ -25,7 +25,7 @@ idf_component_register(
         "${VMIA_RUNTIME}/host/esp32"
         "${VMIA_RUNTIME}/host/nommu"
         "${VMIA_RUNTIME}"
-    REQUIRES spi_flash esp_psram esp_partition esp_timer esp_eth esp_netif esp_event lwip
+    REQUIRES spi_flash esp_psram esp_partition esp_timer esp_eth esp_wifi nvs_flash esp_netif esp_event lwip esp-tls mbedtls
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE

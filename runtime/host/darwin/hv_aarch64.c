@@ -1138,6 +1138,7 @@ static void hv_thread_finish(HvThread *t) {
             kernel_inprocess_end(hv.inprocess, &child, proc->exit_code);
             kernel_sched_notify(&hv.sched);
         } else {
+            if (proc->process == darwin_guest_process()) darwin_guest_on_exit(proc->exit_code);
             _exit(proc->exit_code);
         }
     }
@@ -1545,7 +1546,7 @@ int hv_aarch64_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,
         return 125;
     }
     kernel_sched_run_worker(&hv.sched, 0);
-    posix_pty_bridge_flush();
+    darwin_guest_on_exit(hv.root.exit_code);
     if (gdb_rsp_active()) gdb_rsp_on_exit(darwin_guest_process(), (hv.root.exit_code & 0xff) << 8);
     return hv.root.exit_code;
 }
@@ -1651,7 +1652,7 @@ int hv_aarch64_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int tr
     current_worker = w0;
     if (hv_worker_init_vcpu(w0) != 0) return 125;
     kernel_sched_run_worker(&hv.sched, 0);
-    posix_pty_bridge_flush();
+    darwin_guest_on_exit(hv.root.exit_code);
     if (gdb_rsp_active()) gdb_rsp_on_exit(darwin_guest_process(), (hv.root.exit_code & 0xff) << 8);
     return hv.root.exit_code;
 }

@@ -304,3 +304,25 @@ int wayland_kernel_snapshot_restore(WaylandKernel *self, const struct KernelFile
     WaylandSnapshotOps ops = {.ctx = &ctx, .restore_conn = wk_restore_conn, .restore_file = wk_restore_file};
     return wayland_compositor_snapshot_restore(self->comp, in, &ops);
 }
+
+static int wk_dev_save(void *ctx, SnapshotWriter *out) {
+    return wayland_kernel_snapshot_save((WaylandKernel *)ctx, out);
+}
+
+static int wk_dev_restore(void *ctx, uint16_t format_version, const struct KernelFiles *files,
+                          struct KernelSnapshotObject **shared_objects, SnapshotReader *in) {
+    if (format_version != 1) return -LINUX_ENOTSUP;
+    return wayland_kernel_snapshot_restore((WaylandKernel *)ctx, files, shared_objects, in);
+}
+
+KernelSnapshotDevice wayland_kernel_snapshot_device(WaylandKernel *self, const char *instance_name) {
+    return (KernelSnapshotDevice){
+        .device_type = "display.wayland",
+        .instance_name = instance_name && instance_name[0] ? instance_name : "wayland-0",
+        .format_version = 1,
+        .flags = SNAPSHOT_DEV_REQUIRED,
+        .ctx = self,
+        .save = wk_dev_save,
+        .restore = wk_dev_restore,
+    };
+}

@@ -72,7 +72,7 @@ static KernelSnapshotSave capture_state(const WindowsSnapshotProcess *process, c
         .process = process->process, .files = process->files, .memory = memory,
         .brk_start = process->image->brk_start, .brk = process->image->brk, .cpu = process->cpu,
         .isa = process->isa, .proc = process->proc, .untouched = untouched_pages, .host = &process->image->memory,
-        .thread_state = process->thread_state, .compress_blocks = 1};
+        .thread_state = process->thread_state, .extra_save = process->extra_save, .compress_blocks = 1};
 }
 
 static uint64_t description_key(const GuestFdResource *file) {
@@ -88,6 +88,7 @@ static void capture_member(unsigned slot, KernelTask *task) {
     if (windows_checkpoint->count > 1) {
         save.session_member = slot ? SNAPSHOT_SESSION_PEER : SNAPSHOT_SESSION_LEADER;
         save.description_key = description_key;
+        if (slot) save.extra_save = NULL;
     }
     SnapshotBuffer bytes = {0};
     SnapshotWriter writer;
@@ -401,6 +402,13 @@ int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process,
 
 // The program, as a fork child takes it: its path, its open file and its arguments, which the
 // restore gave /proc/self. NULL, or what failed.
+static int win32_extra_section_cb(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags,
+                                  SnapshotReader *in) {
+    (void)flags;
+    if (type != SNAPSHOT_DEVICE || !in->size || !restore->extra_section_ctx) return 0;
+    return kernel_snapshot_device_inbox_push((KernelSnapshotDeviceInbox *)restore->extra_section_ctx, in);
+}
+
 static const char *adopt_program(const KernelProcFs *proc, KernelExec *exec) {
     snprintf(exec->path, sizeof(exec->path), "%s", proc->exe_path);
     snprintf(exec->program, sizeof(exec->program), "%s", proc->exe_path);
@@ -653,6 +661,8 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
         SnapshotSubSource sub;
         SnapshotSource member_src;
         snapshot_source_sub_init(&member_src, &sub, src, m_offset, m_size);
+        KernelSnapshotDeviceInbox dev_inbox;
+        kernel_snapshot_device_inbox_init(&dev_inbox);
         KernelSnapshotRestore restore = {
             .process = process->process, .files = process->files, .memory = &space, .proc = process->proc,
             .epolls = windows_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
@@ -664,6 +674,8 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
             .process_host = GetCurrentProcessId(),
             .required_pid = grouped ? (int32_t)sess_src->member_span[index].pid : 0,
             .open_base_source = snapshot_http_open_base_source,
+            .extra_section = win32_extra_section_cb,
+            .extra_section_ctx = &dev_inbox,
             .lazy = lazy, .source_base = m_offset};
         int error = 0;
         if (grouped && index) {
@@ -680,6 +692,9 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
                                          "cannot start Win32 lazy snapshot pager");
         if (!error && !threads->count)
             error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL, "the snapshot has no thread");
+        if (!error && (!grouped || index == 0) && process->restore_devices)
+            error = process->restore_devices(&dev_inbox, &restore);
+        kernel_snapshot_device_inbox_destroy(&dev_inbox);
         if (!error) {
             *process->cpu = restore.cpu;
             *isa = restore.isa;
@@ -719,6 +734,8 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
         return "invalid session snapshot or unsupported snapshot format";
     }
     SnapshotReader member_image = grouped ? session.member[index].image : (SnapshotReader){.data = data, .size = size};
+    KernelSnapshotDeviceInbox dev_inbox;
+    kernel_snapshot_device_inbox_init(&dev_inbox);
     KernelSnapshotRestore restore = {
         .process = process->process, .files = process->files, .memory = &space, .proc = process->proc,
         .epolls = windows_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
@@ -729,10 +746,13 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
         .host = grouped ? windows_checkpoint : NULL,
         .process_host = GetCurrentProcessId(),
         .open_base_source = snapshot_http_open_base_source,
+        .extra_section = win32_extra_section_cb,
+        .extra_section_ctx = &dev_inbox,
         .required_pid = grouped ? (int32_t)session.member[index].pid : 0};
     if (grouped && index) {
         KernelProcessTable *table = kernel_process_table(process->process);
         if (!table || kernel_ptable_set_host(table, restore.required_pid, restore.process_host, 0)) {
+            kernel_snapshot_device_inbox_destroy(&dev_inbox);
             UnmapViewOfFile(data);
             return "cannot bind the session member to its worker";
         }
@@ -741,6 +761,9 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
     int error = kernel_snapshot_restore(&restore, member_image.data, member_image.size);
     if (!error && !threads->count)
         error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL, "the snapshot has no thread");
+    if (!error && (!grouped || index == 0) && process->restore_devices)
+        error = process->restore_devices(&dev_inbox, &restore);
+    kernel_snapshot_device_inbox_destroy(&dev_inbox);
     if (!error) {
         *process->cpu = restore.cpu;
         *isa = restore.isa;

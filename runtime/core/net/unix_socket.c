@@ -1049,10 +1049,19 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, Instance 
         } else if (kernel_gpu_dmabuf_resource(resource)) {
             rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_DMABUF,
                                               .endpoint = kernel_gpu_dmabuf_resource(resource)};
-        } else {
-            error = instance && instance->description_files && self->view == instance->unix_sockets
-                        ? collect_description(sockets, resource, &rights[index]) : -LINUX_EOPNOTSUPP;
+        } else if (instance && instance->description_files && self->view == instance->unix_sockets) {
+            error = collect_description(sockets, resource, &rights[index]);
+            if (error == -LINUX_EOPNOTSUPP && !instance->open_handle) {
+                error = 0;
+                guest_file_retain(description);
+                rights[index] = (KernelUnixRight){
+                    .kind = KERNEL_UNIX_RIGHT_LOCAL_DESC,
+                    .hold = (int64_t)(uintptr_t)description,
+                };
+            }
             if (!error) source_files[index] = description;
+        } else {
+            error = -LINUX_EOPNOTSUPP;
         }
         if (!source_files[index]) guest_file_release(description);
         if (error) break;
@@ -1060,17 +1069,22 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, Instance 
     if (error) {
         for (unsigned taken = 0; taken < index; ++taken) {
             if (source_files[taken]) guest_file_release(source_files[taken]);
-            else if (rights[taken].kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
+            if (rights[taken].kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
                 instance->release_handle(instance, rights[taken].hold);
+            else if (rights[taken].kind == KERNEL_UNIX_RIGHT_LOCAL_DESC)
+                guest_file_release((GuestFileDescription *)(uintptr_t)rights[taken].hold);
         }
     }
     return error;
 }
 
 static void release_rights(Instance *instance, const KernelUnixRight *rights, unsigned count) {
-    for (unsigned index = 0; index < count; ++index)
+    for (unsigned index = 0; index < count; ++index) {
         if (rights[index].kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
             instance->release_handle(instance, rights[index].hold);
+        else if (rights[index].kind == KERNEL_UNIX_RIGHT_LOCAL_DESC)
+            guest_file_release((GuestFileDescription *)(uintptr_t)rights[index].hold);
+    }
 }
 
 // This process's file of a received description, from its kind of right; the process holds the
@@ -1185,6 +1199,11 @@ static int install_right(UnixFile *self, const GuestSockets *sockets, Instance *
         case KERNEL_UNIX_RIGHT_DMABUF:
             fd = kernel_gpu_dmabuf_install_right(instance, sockets->files, right->endpoint, flags);
             break;
+        case KERNEL_UNIX_RIGHT_LOCAL_DESC: {
+            GuestFileDescription *desc = (GuestFileDescription *)(uintptr_t)right->hold;
+            fd = desc ? guest_fd_add_file(sockets->files, guest_file_retain(desc), flags) : -LINUX_EBADF;
+            break;
+        }
         default:
             fd = instance && instance->description_files
                      ? install_description(sockets, instance, right, flags) : -LINUX_EOPNOTSUPP;

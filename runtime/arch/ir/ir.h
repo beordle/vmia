@@ -104,6 +104,7 @@ typedef enum {
 enum {
     IR_MEM_ALIGNED = 1, // the address must be a multiple of the size, or the access faults (IR_FAULT_GENERAL)
     IR_MEM_STACK = 2,   // the guest's stack (x86's SS): its faults may be of another kind (IrExit.stack)
+    IR_MEM_TLS = 4,     // thread-local storage (x86 FS/GS segment): enables cross-function TLS chunk cache
 };
 
 typedef enum { IR_RMW_XCHG, IR_RMW_ADD, IR_RMW_AND, IR_RMW_OR, IR_RMW_XOR } IrRmw;
@@ -185,12 +186,14 @@ typedef enum {
 typedef enum { IR_HINT_NONE, IR_HINT_CALL, IR_HINT_RETURN } IrJumpHint;
 
 typedef struct IrTerm {
-    uint8_t kind; // IrTermKind
-    uint8_t hint; // IrJumpHint
-    uint8_t trap; // IrTrapKind
+    uint8_t kind;     // IrTermKind
+    uint8_t hint;     // IrJumpHint
+    uint8_t trap;     // IrTrapKind
+    uint8_t no_chain; // 1 when the exit may change execution mode (far jump / IRETQ)
     uint32_t insn;
     IrValue cond, target;
     uint64_t pc, pc_false, info;
+    uint64_t ic_target; // optional runtime-profiled monomorphic target for IR_TERM_JUMP_IND
 } IrTerm;
 
 // The guest state's layout, as its front end defines it.
@@ -212,6 +215,33 @@ typedef struct IrGuest {
 
 enum { IR_BLOCK_RANGES = 8 };
 
+enum { IR_BULK_NONE = 0, IR_BULK_FILL = 1, IR_BULK_COPY = 2 };
+
+enum {
+    IR_NATIVE_NONE = 0,
+    IR_NATIVE_MEMCPY = 1,
+    IR_NATIVE_MEMSET = 2,
+    IR_NATIVE_MEMMOVE = 3,
+    IR_NATIVE_MEMCMP = 4,
+    IR_NATIVE_STRLEN = 5,
+    IR_NATIVE_WCSLEN = 6,
+    IR_NATIVE_MEMCHR = 7,
+    IR_NATIVE_STRCMP = 8,
+    IR_NATIVE_ABI_SYSV64 = 0 << 4,
+    IR_NATIVE_ABI_CDECL32 = 1 << 4,
+    IR_NATIVE_ABI_WIN64 = 2 << 4,
+};
+
+// Optional bulk-memory fast-path hint for self-looping string blocks (e.g. REP STOS/MOVS).
+typedef struct IrBulkRep {
+    uint8_t kind;       // IR_BULK_*
+    uint8_t size;       // element size in bytes (1, 2, 4, 8)
+    uint16_t df_off;    // i32 direction flag offset in guest state (0 = forward)
+    uint16_t count_off; // i64 iteration count offset in guest state
+    uint16_t dst_off;   // i64 destination address offset in guest state
+    uint16_t src_off;   // i64 source address (COPY) or fill value (FILL) offset in guest state
+} IrBulkRep;
+
 typedef struct IrBlock {
     const IrGuest *guest;
     uint64_t pc;      // the guest address of the first instruction
@@ -228,7 +258,10 @@ typedef struct IrBlock {
     IrOp *ops;
     uint32_t nops;
     IrTerm term;
+    IrBulkRep bulk;
     uint32_t op_cap, insn_cap;
+    uint8_t compat;    // 1 when guest addresses are 32-bit (< 4 GiB)
+    uint8_t native_fn; // IR_NATIVE_* | IR_NATIVE_ABI_* for libc/msvcrt intrinsic fast path
     int oom; // an allocation failed: the block is not usable
 } IrBlock;
 
@@ -315,5 +348,8 @@ int ir_op_cold_put_applies(const IrBlock *b, uint32_t put, uint32_t at);
 // nothing uses, and compacts the block; then marks the cold operations (IR_OP_COLD). Returns how
 // many operations it removed.
 uint32_t ir_optimize(IrBlock *b);
+// Inter-block dead state-PUT elimination across a module's blocks (especially dead x86 flags across
+// branches/jumps); returns total dead PUTs killed.
+uint32_t ir_optimize_module(IrBlock *blocks, size_t count);
 
 #endif

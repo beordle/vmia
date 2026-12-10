@@ -24,6 +24,8 @@ struct DarwinGui {
     CocoaDisplay *cocoa;
 #endif
     pthread_t pump_thread;
+    pthread_mutex_t lock;
+    int lock_init;
     _Atomic int stop;
     int pump_started;
 };
@@ -32,7 +34,9 @@ static void *gui_pump_main(void *arg) {
     DarwinGui *g = arg;
     while (!atomic_load(&g->stop)) {
         int moved = 0;
+        pthread_mutex_lock(&g->lock);
         int ms = wayland_kernel_dispatch(g->wk, &moved);
+        pthread_mutex_unlock(&g->lock);
         if (moved) continue;
         int wait_ms = (ms >= 0 && ms < 8) ? ms : 8;
         if (wait_ms <= 0) wait_ms = 1;
@@ -80,6 +84,8 @@ static DarwinGui *start_with_hal(DarwinGui *g, const HostDisplayHal *hal, struct
 #endif
     if (out_callbacks) *out_callbacks = cb;
 
+    pthread_mutex_init(&g->lock, NULL);
+    g->lock_init = 1;
     if (pthread_create(&g->pump_thread, NULL, gui_pump_main, g) != 0) {
         snprintf(why, why_size, "cannot start Wayland dispatch thread");
         darwin_gui_stop(g);
@@ -146,6 +152,7 @@ void darwin_gui_stop(DarwinGui *g) {
     if (!g) return;
     atomic_store(&g->stop, 1);
     if (g->pump_started) pthread_join(g->pump_thread, NULL);
+    if (g->lock_init) pthread_mutex_destroy(&g->lock);
     if (g->wk) wayland_kernel_destroy(g->wk);
     if (g->headless) headless_display_destroy(g->headless);
 #ifdef VMIA_HAS_COCOA
@@ -155,4 +162,32 @@ void darwin_gui_stop(DarwinGui *g) {
     }
 #endif
     free(g);
+}
+
+static int darwin_gui_dev_save(void *ctx, SnapshotWriter *out) {
+    DarwinGui *g = ctx;
+    if (!g || !g->wk) return -LINUX_EINVAL;
+    pthread_mutex_lock(&g->lock);
+    int err = wayland_kernel_snapshot_save(g->wk, out);
+    pthread_mutex_unlock(&g->lock);
+    return err;
+}
+
+static int darwin_gui_dev_restore(void *ctx, uint16_t format_version, const struct KernelFiles *files,
+                                  struct KernelSnapshotObject **shared_objects, SnapshotReader *in) {
+    DarwinGui *g = ctx;
+    if (!g || !g->wk) return -LINUX_EINVAL;
+    if (format_version != 1) return -LINUX_ENOTSUP;
+    pthread_mutex_lock(&g->lock);
+    int err = wayland_kernel_snapshot_restore(g->wk, files, shared_objects, in);
+    pthread_mutex_unlock(&g->lock);
+    return err;
+}
+
+KernelSnapshotDevice darwin_gui_snapshot_device(DarwinGui *gui) {
+    KernelSnapshotDevice dev = wayland_kernel_snapshot_device(gui ? gui->wk : NULL, RUN_DISPLAY_WAYLAND);
+    dev.ctx = gui;
+    dev.save = darwin_gui_dev_save;
+    dev.restore = darwin_gui_dev_restore;
+    return dev;
 }

@@ -27,5 +27,14 @@ static inline int64_t esp32_space_map_stack(Esp32Space *space, size_t size) { re
 
 // Diagnostics: active 4 KiB guest RAM chunks currently allocated in PSRAM.
 size_t esp32_memory_active_chunks(void);
+size_t esp32_memory_peak_chunks(void);
+
+// Returns 1 iff `addr` is a private 4 KiB PSRAM chunk owned solely by one window (holders == 1).
+int esp32_memory_is_owned_chunk(uintptr_t addr);
+
+// Registers a cold-page reclaim callback invoked when active_chunks reaches `soft_limit_chunks`
+// or when PSRAM allocation fails. Pass NULL to unregister.
+typedef size_t (*Esp32ReclaimFn)(void *ctx, size_t target_chunks);
+void esp32_memory_set_reclaim(Esp32ReclaimFn fn, void *ctx, size_t soft_limit_chunks);
 
 #endif

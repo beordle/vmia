@@ -77,7 +77,16 @@ typedef struct GuestMemory {
     unsigned default_flags;
     // Active lazy-restore pager (core/snapshot/lazy.h), or NULL when memory is eagerly populated.
     struct SnapshotLazy *lazy;
+    // Optional host page-reclaim/swap pager (e.g. ESP32 ZRAM-LZ4 + Flash swap), NULL on desktop.
+    const struct GuestSwapOps *swap;
+    void *swap_context;
 } GuestMemory;
+
+typedef struct GuestSwapOps {
+    int (*ready)(void *context, uint64_t start, size_t size);
+    void (*drop)(void *context, uint64_t start, uint64_t size);
+    void (*drop_all)(void *context);
+} GuestSwapOps;
 
 typedef struct {
     GuestAddress entry;
@@ -215,16 +224,21 @@ void guest_memory_lazy_drop_slow(const GuestMemory *memory, uint64_t start, uint
 void guest_memory_lazy_drop_all_slow(GuestMemory *memory);
 void guest_memory_lazy_rearm_slow(const GuestMemory *memory, uint64_t start, uint64_t size);
 static inline int guest_memory_ready(const GuestMemory *memory, uint64_t start, size_t size) {
-    if (!memory || !memory->lazy || !size) return 0;
-    return guest_memory_ready_slow(memory, start, size);
+    if (!memory || !size) return 0;
+    int err = memory->lazy ? guest_memory_ready_slow(memory, start, size) : 0;
+    if (!err && memory->swap && memory->swap->ready)
+        err = memory->swap->ready(memory->swap_context, start, size);
+    return err;
 }
 static inline void guest_memory_lazy_drop(const GuestMemory *memory, uint64_t start, uint64_t size) {
-    if (!memory || !memory->lazy || !size) return;
-    guest_memory_lazy_drop_slow(memory, start, size);
+    if (!memory || !size) return;
+    if (memory->lazy) guest_memory_lazy_drop_slow(memory, start, size);
+    if (memory->swap && memory->swap->drop) memory->swap->drop(memory->swap_context, start, size);
 }
 static inline void guest_memory_lazy_drop_all(GuestMemory *memory) {
-    if (!memory || !memory->lazy) return;
-    guest_memory_lazy_drop_all_slow(memory);
+    if (!memory) return;
+    if (memory->lazy) guest_memory_lazy_drop_all_slow(memory);
+    if (memory->swap && memory->swap->drop_all) memory->swap->drop_all(memory->swap_context);
 }
 static inline void guest_memory_lazy_rearm(const GuestMemory *memory, uint64_t start, uint64_t size) {
     if (!memory || !memory->lazy || !size) return;

@@ -22,6 +22,8 @@ struct Win32Gui {
     Win32Display *w32;
     HANDLE thread;
     HANDLE ready;
+    CRITICAL_SECTION lock;
+    int lock_init;
     _Atomic int stop;
     int init_ok;
     int use_headless;
@@ -74,7 +76,9 @@ static DWORD WINAPI win32_gui_pump(LPVOID arg) {
     while (!atomic_load(&g->stop)) {
         if (g->w32) win32_display_poll(g->w32);
         int moved = 0;
+        EnterCriticalSection(&g->lock);
         int ms = wayland_kernel_dispatch(g->wk, &moved);
+        LeaveCriticalSection(&g->lock);
         if (moved) continue;
         DWORD wait_ms = (ms >= 0 && ms < 8) ? (DWORD)ms : 8;
         if (wait_ms == 0) wait_ms = 1;
@@ -114,6 +118,8 @@ Win32Gui *win32_gui_start(const char *mode, struct Instance *instance, struct Ke
     g->files = files;
     g->why = why;
     g->why_size = why_size;
+    InitializeCriticalSection(&g->lock);
+    g->lock_init = 1;
     g->ready = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!g->ready) {
         free(g);
@@ -141,8 +147,37 @@ void win32_gui_stop(Win32Gui *g) {
         CloseHandle(g->thread);
     }
     if (g->ready) CloseHandle(g->ready);
+    if (g->lock_init) DeleteCriticalSection(&g->lock);
     if (g->wk) wayland_kernel_destroy(g->wk);
     if (g->headless) headless_display_destroy(g->headless);
     if (g->w32) win32_display_destroy(g->w32);
     free(g);
+}
+
+static int win32_gui_dev_save(void *ctx, SnapshotWriter *out) {
+    Win32Gui *g = ctx;
+    if (!g || !g->wk) return -LINUX_EINVAL;
+    EnterCriticalSection(&g->lock);
+    int err = wayland_kernel_snapshot_save(g->wk, out);
+    LeaveCriticalSection(&g->lock);
+    return err;
+}
+
+static int win32_gui_dev_restore(void *ctx, uint16_t format_version, const struct KernelFiles *files,
+                                 struct KernelSnapshotObject **shared_objects, SnapshotReader *in) {
+    Win32Gui *g = ctx;
+    if (!g || !g->wk) return -LINUX_EINVAL;
+    if (format_version != 1) return -LINUX_ENOTSUP;
+    EnterCriticalSection(&g->lock);
+    int err = wayland_kernel_snapshot_restore(g->wk, files, shared_objects, in);
+    LeaveCriticalSection(&g->lock);
+    return err;
+}
+
+KernelSnapshotDevice win32_gui_snapshot_device(Win32Gui *gui) {
+    KernelSnapshotDevice dev = wayland_kernel_snapshot_device(gui ? gui->wk : NULL, RUN_DISPLAY_WAYLAND);
+    dev.ctx = gui;
+    dev.save = win32_gui_dev_save;
+    dev.restore = win32_gui_dev_restore;
+    return dev;
 }
