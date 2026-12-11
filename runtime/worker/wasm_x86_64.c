@@ -2250,6 +2250,7 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran) {
         t->aot_ctx_live = 1;
     }
     t->aot_ctx.fuel = fuel;
+    t->aot_ctx.cross_depth = 0;
     if (aot.stats && tls_worker_id == 0) ++aot.calls;
     aot_running = self;
     aot_running_thread = t;

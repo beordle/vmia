@@ -341,6 +341,7 @@ static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *ex
         t->aot_ctx_valid = 1;
     }
     t->aot_ctx.fuel = fuel;
+    t->aot_ctx.cross_depth = 0;
     ++worker.aot_calls;
     aot_running = self;
     aot_running_thread = t;
