@@ -27,6 +27,15 @@ Shadow JIT /         Shadow JIT           vmia-mt.wasm (M:N) /  IR Interp + Flas
 Apple HV (M:N)       (VEH lazy pager)     vmia.wasm (no-COOP)   (8 MiB PSRAM + lwIP)
 ```
 
+## What you can build with VMIA
+
+- **Zero-Docker Linux CLI across desktop OSes**: Run unmodified Alpine/Debian ELF binaries (and 64-bit Wine on macOS Rosetta) with read-only `.pack` roots, copy-on-write `--upper` overlays, host directory mounts (`-v`), port forwarding (`-p`), and serial passthrough (`--serial`) — no hypervisor daemon or root required.
+- **Zero-backend Linux in the browser & mobile WebView**: Run Alpine Linux, Python 3.12, SQLite, Zstd, or custom CLI tools inside a static web page or a single offline HTML5 file (`build_html.py`), with optional TCP/DNS egress over a Wisp relay (`Node` / Cloudflare Worker) and verified compatibility across Chrome/V8 and iOS Safari/WebKit.
+- **Cross-OS live handoff & spot-instance migration**: Freeze a live Linux process into a portable snapshot and lazily resume it on another OS, across cloud providers, or inside a browser tab — ideal for resumable compute, instant rollback, and stateful edge handoff.
+- **AI agent & tool-use sandbox**: Boot a fresh Linux environment in ~200 ms with a read-only rootfs, ephemeral scratch overlay, locked network egress (`--egress deny` or proxy), and millisecond snapshot/restore for safe experimentation.
+- **Linux GUI, GPU & Audio without a VM**: Run unmodified Wayland apps with OpenGL ES 3.0 (`--gpu`) and PCM audio (`--audio`) rendered natively on macOS Cocoa, browser WebGPU/WebGL2 Canvas (`?gui=`), or iOS Simulator.
+- **Unprivileged binary debugging & tracing**: Attach host `gdb` or `lldb` (`--debug gdb=PORT`) and inspect categorized syscalls (`--trace=fs,net,mem,proc,sig,sync`) without root or disabling macOS SIP.
+
 ## Quick start
 
 Prerequisites: Zig 0.15.2 (`pip install ziglang==0.15.2`, or `ZIG=/path/to/zig`), plus Xcode Command Line Tools on macOS.
@@ -110,12 +119,16 @@ curl -fsSL https://moonrepo.dev/install/moon.sh | bash -s -- 2.6.8
 
 moon run vmia:check-quick        # layout + core/gles ASan unit tests + JS syntax + dual-arch guest GLES
 moon run vmia:build-all          # parallel cross-compile of all host targets (incl. vmia-mt.wasm)
-moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + threads + self-migrate)
+moon run vmia:live-wasm-node     # vmia.wasm (x86-64) in Node (smoke + fork+exec + threads + migrate)
+moon run vmia:live-wasm-aarch64-node # vmia-aarch64.wasm in Node (smoke + fork+exec + threads + migrate)
 moon run vmia:live-wasm-mt-node  # vmia-mt.wasm in Node worker_threads (nproc>1 + fork+exec + 4-thread M:N)
+moon run vmia:live-wasm-mixed-node # dual-arch Wasm E2E (Python 3.12, SQLite, Zstd, CPU/crypto)
 moon run vmia:live-macos         # full macOS Apple Silicon suite (shadow + hv + Rosetta + GPU/Audio/GUI/GDB/migrate)
 moon run vmia:ci-linux           # exact GitHub Actions Linux CI suite
 moon run vmia:ci-macos           # exact GitHub Actions macOS CI suite
 ```
+
+**Conformance & stress testing:** In addition to unit tests (ASan/TSan) and LeakSanitizer CI, VMIA tracks compatibility against external Linux conformance suites under [tests/external/](tests/external/) (gVisor syscall tests and LTP syscall regressions), Go runtime preemption/stress tests (`moon run vmia:ci-go`), and dual-arch QEMU + WebAssembly end-to-end suites.
 
 ## Where it stands
 
@@ -169,7 +182,8 @@ Single cold-start runs with unmodified Alpine 3.21 ELF binaries (no warmup, incl
 
 ## Documentation
 
-- [AGENTS.md](AGENTS.md): contributor & coding-agent guide (layout rules, checks, conventions)
+- [CONTRIBUTING.md](CONTRIBUTING.md): prerequisites, verification loop, and contribution rules
+- [AGENTS.md](AGENTS.md): architecture layout rules, checks, and coding-agent guide
 - [Runtime developer guide](runtime/README.md) · [Architecture](runtime/refactor/ARCHITECTURE.md) *(design notes under `runtime/refactor/` are primarily in Chinese)*
 - [Snapshots](runtime/refactor/11-snapshot.md) · [Cross-host lazy snapshots & COS](runtime/refactor/43-lazy-snapshot-cos.md)
 - [WebAssembly worker](runtime/refactor/34-wasm.md) · [AOT](runtime/refactor/39-aot.md) · [Wisp networking](runtime/refactor/40-wisp.md)

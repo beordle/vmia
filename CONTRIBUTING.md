@@ -21,8 +21,8 @@ moon run vmia:check-quick
 moon run vmia:build-all
 
 # Host-specific live suites
-moon run vmia:live-wasm-node vmia:live-wasm-mt-node   # Node.js Wasm & Wasm-MT
-moon run vmia:live-macos                              # macOS Apple Silicon (shadow, hv, Rosetta)
+moon run vmia:live-wasm-node vmia:live-wasm-aarch64-node vmia:live-wasm-mt-node   # Node.js Wasm (x86-64 / AArch64 / MT)
+moon run vmia:live-macos                                                          # macOS Apple Silicon (shadow, hv, Rosetta)
 ```
 
 ## Architecture & Coding Rules
