@@ -1769,7 +1769,7 @@ static int darwin_port_get_refs(KernelTask *task, uint64_t address, uint32_t loc
     case 1: reply.refs = port->kind == DARWIN_PORT_RECEIVE ? 1 : 0; break; // MACH_PORT_RIGHT_RECEIVE
     case 2: reply.refs = port->send_once_refs; break; // MACH_PORT_RIGHT_SEND_ONCE
     case 3: reply.refs = port->kind == DARWIN_PORT_SET ? 1 : 0; break; // MACH_PORT_RIGHT_PORT_SET
-    case 4: reply.refs = 0; break; // MACH_PORT_RIGHT_DEAD_NAME
+    case 4: reply.refs = port->kind == DARWIN_PORT_DEAD ? port->dead_refs : 0; break; // MACH_PORT_RIGHT_DEAD_NAME
     default: {
         DarwinMachStatusReply error = {.header = reply.header, .ndr = {[4] = 1}, .trailer_size = 8};
         error.header.size = offsetof(DarwinMachStatusReply, trailer_type);
@@ -2126,21 +2126,16 @@ static void darwin_deliver_send_possible(KernelTask *task, const DarwinHost *dar
     darwin_mach_enqueue(task, darwin, target, packet);
 }
 
-static void darwin_deliver_dead_name(KernelTask *task, const DarwinHost *darwin, DarwinPort *port) {
-    if (!port || !port->dead_name_notify) return;
+static void darwin_send_dead_name_msg(KernelTask *task, const DarwinHost *darwin, DarwinPort *port, uint32_t notify) {
+    if (!port || !notify) return;
     DarwinAbiState *state = &task->process->darwin;
-    uint32_t notify = port->dead_name_notify;
-    port->dead_name_notify = 0;
-    if (port->counted_sender && port->channel && state->channels) {
-        kernel_channel_sender_drop(state->channels, port->channel);
-        port->counted_sender = 0;
-    }
-    if (port->kind == DARWIN_PORT_REMOTE) port->kind = DARWIN_PORT_DEAD;
     DarwinPort *target = darwin_port(state, notify);
     if (!target) return;
     if (target->kind == DARWIN_PORT_RECEIVE) {
         DarwinMachPacket *packet = calloc(1, sizeof(*packet) + 12);
         if (!packet) return;
+        // XNU ipc_notify_dead_name grants +1 dead-name uref for each local dead-name notification.
+        if (port->kind == DARWIN_PORT_DEAD && port->dead_refs < UINT16_MAX) ++port->dead_refs;
         packet->header = (DarwinMachHeader){
             .bits = MACH_MOVE_SEND_ONCE << 8,
             .size = sizeof(DarwinMachHeader) + 12,
@@ -2163,6 +2158,29 @@ static void darwin_deliver_dead_name(KernelTask *task, const DarwinHost *darwin,
         KernelChannelPart part = {&msg, sizeof(msg)};
         (void)kernel_channel_try_send(state->channels, target->channel, &part, 1);
     }
+}
+
+static void darwin_deliver_dead_name(KernelTask *task, const DarwinHost *darwin, DarwinPort *port) {
+    if (!port || (!port->dead_name_notify && !port->send_possible_notify)) return;
+    DarwinAbiState *state = &task->process->darwin;
+    uint32_t dead_notify = port->dead_name_notify;
+    uint32_t sp_notify = port->send_possible_notify;
+    port->dead_name_notify = 0;
+    port->send_possible_notify = 0;
+    port->send_possible_armed = 0;
+    if (port->counted_sender && port->channel && state->channels) {
+        kernel_channel_sender_drop(state->channels, port->channel);
+        port->counted_sender = 0;
+    }
+    if (port->kind == DARWIN_PORT_REMOTE) {
+        port->kind = DARWIN_PORT_DEAD;
+        uint32_t converted = port->send_refs + port->send_once_refs;
+        port->dead_refs += converted ? converted : 1;
+        port->send_refs = 0;
+        port->send_once_refs = 0;
+    }
+    if (dead_notify) darwin_send_dead_name_msg(task, darwin, port, dead_notify);
+    if (sp_notify && sp_notify != dead_notify) darwin_send_dead_name_msg(task, darwin, port, sp_notify);
 }
 
 static int darwin_port_request_notification(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]) {
@@ -2226,9 +2244,18 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
         } else if (msgid == MACH_NOTIFY_SEND_POSSIBLE) {
             port->send_possible_notify = notify;
             port->send_possible_armed = 0;
-            if (notify && (uint32_t)args[3] &&
-                (!port->channel || !state->channels || kernel_channel_can_send(state->channels, port->channel)))
+            if (notify) {
+                ++state->notify_watch_count;
+                state->mach_poll_dirty = 1;
+            }
+            if (notify && (port->kind == DARWIN_PORT_DEAD ||
+                           (port->kind == DARWIN_PORT_REMOTE && port->channel && state->channels &&
+                            kernel_channel_is_dead(state->channels, port->channel)))) {
+                darwin_deliver_dead_name(task, darwin, port);
+            } else if (notify && (uint32_t)args[3] &&
+                       (!port->channel || !state->channels || kernel_channel_can_send(state->channels, port->channel))) {
                 darwin_deliver_send_possible(task, darwin, port);
+            }
         }
         if (target && disposition == MACH_MOVE_SEND_ONCE) {
             --target->send_once_refs;
@@ -2642,7 +2669,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
         for (size_t i = 0; i < state->port_slots; ++i) {
             DarwinPort *port = darwin_port_at(state, i);
             if (!port->channel && !port->send_possible_armed) continue;
-            if (port->dead_name_notify && port->kind == DARWIN_PORT_REMOTE && port->channel) {
+            if ((port->dead_name_notify || port->send_possible_notify) && port->kind == DARWIN_PORT_REMOTE && port->channel) {
                 if (kernel_channel_is_dead(state->channels, port->channel)) {
                     darwin_deliver_dead_name(task, darwin, port);
                     continue;
@@ -3183,7 +3210,7 @@ static int darwin_mach_send_channel(KernelTask *task, const DarwinHost *darwin,
     for (uint32_t i = 0; i < moves.ool_count; ++i)
         kernel_object_receipt_drop(state->channels->objects, moves.ool_created[i]);
     if (result) {
-        if (result == DARWIN_MACH_SEND_INVALID_DEST && port->dead_name_notify &&
+        if (result == DARWIN_MACH_SEND_INVALID_DEST && (port->dead_name_notify || port->send_possible_notify) &&
             kernel_channel_is_dead(state->channels, port->channel))
             darwin_deliver_dead_name(task, darwin, port);
         return result;
@@ -8258,7 +8285,11 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         return darwin_mach_receive_wait(task, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
     }
     DarwinPort *server = darwin_port(state, destination);
-    if ((options & MACH_SEND) && server && server->kind == DARWIN_PORT_DEAD) return DARWIN_MACH_SEND_INVALID_DEST;
+    if ((options & MACH_SEND) && server && server->kind == DARWIN_PORT_DEAD) {
+        if (server->dead_name_notify || server->send_possible_notify)
+            darwin_deliver_dead_name(task, darwin, server);
+        return DARWIN_MACH_SEND_INVALID_DEST;
+    }
     if ((options & MACH_SEND) && server && server->kind == DARWIN_PORT_REMOTE) {
         DarwinMachHeader header = {.bits = bits, .size = sent, .remote_port = destination,
                                     .local_port = local, .voucher = (uint32_t)args[4], .id = (int32_t)id};
@@ -9351,6 +9382,16 @@ static int darwin_sandbox_check(KernelTask *task, uint64_t address) {
             if (!strncmp(operation_name, "iokit-", 6)) {
                 uint64_t decision = 0;
                 return guest_copy_out(memory, request.decision, &decision, sizeof(decision));
+            }
+            if (!by_reference) {
+                int32_t version = request.flags & DARWIN_SANDBOX_CHECK_AUDIT ? (int32_t)request.pid_version : -1;
+                int sandboxed = kernel_ptable_check_darwin_sandbox(kernel_cred_table(task->process),
+                    task->process->pid, (int32_t)request.pid, version, 0, 0, NULL, NULL);
+                if (sandboxed < 0) return sandboxed;
+                if (sandboxed == 0) {
+                    uint64_t decision = 0;
+                    return guest_copy_out(memory, request.decision, &decision, sizeof(decision));
+                }
             }
             return -LINUX_ENOSYS;
         } else if (request.filter != DARWIN_SANDBOX_NO_FILTER) {
