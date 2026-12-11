@@ -464,23 +464,18 @@ static int shared_prepare_code(uintptr_t address, size_t size) {
 // Pages of cells this process wrote are its own (anonymous) copies of the template's, which
 // /proc/self/pagemap tells from the template's own pages (a file's) and from pages never touched.
 static int shared_written_cells(uintptr_t address, size_t pages, unsigned char *written) {
-    if (linux_broker_is_caged()) return -1;
     enum { PRESENT = 63, SWAPPED = 62, FILE_OR_SHARED = 61, BATCH = 512 };
-    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
     int error = 0;
     uint64_t entries[BATCH];
     for (size_t done = 0; done < pages && !error;) {
         size_t count = pages - done < BATCH ? pages - done : BATCH;
-        off_t at = (off_t)((address / PAGE_BYTES + done) * sizeof(uint64_t));
-        error = pread(fd, entries, count * sizeof(uint64_t), at) != (ssize_t)(count * sizeof(uint64_t));
+        error = linux_memory_pagemap(address / PAGE_BYTES + done, count, entries) != 0;
         for (size_t i = 0; i < count && !error; ++i) {
             uint64_t e = entries[i];
             written[done + i] = (e >> SWAPPED & 1) || ((e >> PRESENT & 1) && !(e >> FILE_OR_SHARED & 1));
         }
         done += count;
     }
-    close(fd);
     return error ? -1 : 0;
 }
 

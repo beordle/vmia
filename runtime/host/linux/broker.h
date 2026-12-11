@@ -95,6 +95,12 @@ ssize_t linux_broker_fdpath(int fd, char *out, size_t cap);
 int linux_broker_socket(int domain, int type, int protocol);
 void linux_broker_forget_dir(int dir_fd);
 int linux_broker_fchmod(int fd, unsigned mode);
+// `count` (at most 512) of the worker's own /proc pagemap entries from page `first_page`, their
+// flags alone (no frame numbers): 0, or -1 with errno. For a caged worker, which opens no /proc path.
+int linux_broker_pagemap(uint64_t first_page, size_t count, uint64_t *entries);
+// The "lock:" lines of the worker's descriptor `fd`'s /proc fdinfo (what a snapshot lists of its
+// locks), NUL-terminated in `out`: their length, or -1 with errno (ENOSPC: more than fit).
+ssize_t linux_broker_fd_locks(int fd, char *out, size_t cap);
 // futimens(fd, times) of an open file: BIO_UTIMENSAT of its "." (the file itself).
 int linux_broker_futimens(int fd, const struct timespec times[2]);
 // The owner calls of host/posix/host_file.h (HostOwnerBroker), made by the broker for a caged worker.

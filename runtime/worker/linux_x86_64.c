@@ -2698,13 +2698,15 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
     if (spec->unsafe || worker.multi || restore || spec->gpu || spec->gui || spec->audio ||
         debug_option("no-seccomp"))
         return;
-    // Both Linux 5.13+ (Landlock) and pre-5.13 Linux (Brokered I/O) route socket(), fchmod() and
-    // futimens() through the broker (which refuses the last two on a read-only mount) and enforce the same pure-additive worker allowlist + graylist with
+    // Both Linux 5.13+ (Landlock) and pre-5.13 Linux (Brokered I/O) route socket(), fchmod(),
+    // futimens() (the broker refuses these two on a read-only mount) and a descriptor's locks
+    // (its /proc fdinfo, which no Landlock rule opens) through the broker and enforce the same pure-additive worker allowlist + graylist with
     // default SECCOMP_RET_KILL_PROCESS (host/linux/syscall_policy.h).
     host_file_set_caged(1);
     // Owner records (core/fd/owner.h): the cage has no attribute calls, so the broker keeps them.
     host_file_set_owner_broker(linux_broker_owner);
     host_file_set_futimens_broker(linux_broker_futimens);
+    host_file_set_fd_locks_broker(linux_broker_fd_locks);
     host_file_set_fchmod_broker(linux_broker_fchmod);
     posix_host_net_set_socket_broker(linux_broker_socket);
     if (linux_sandbox_landlock_active()) {
