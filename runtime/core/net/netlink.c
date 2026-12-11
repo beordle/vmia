@@ -6,6 +6,7 @@
 #include "core/event/waiter.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
+#include "core/task/sys_cred.h"
 #include "core/task/task.h"
 
 #include <inttypes.h>
@@ -17,7 +18,18 @@ enum {
     NLMSG_NOOP    = 1,
     NLMSG_ERROR   = 2,
     NLMSG_DONE    = 3,
+    NLM_F_REQUEST = 1,
     NLM_F_MULTI   = 2,
+    NLM_F_ACK     = 4,
+    NLM_F_CAPPED  = 0x100,
+    NFLOG_CONFIG  = 0x0401,
+    NFLOG_CMD     = 1,
+    NFLOG_MODE    = 2,
+    NFLOG_BIND    = 1,
+    NFLOG_UNBIND  = 2,
+    NFLOG_PF_BIND = 3,
+    NFLOG_PF_UNBIND = 4,
+    NFPROTO_COUNT = 13,
     RTM_NEWLINK   = 16,
     RTM_GETLINK   = 18,
     RTM_NEWADDR   = 20,
@@ -345,6 +357,105 @@ static void notify_readers(NetlinkSocket *nl) {
     kernel_wake_notify(nl->instance->wake, &nl->record->readable, GUEST_EVENT_IN);
 }
 
+// NFLOG group assignments belong to the shared socket. The instance currently
+// has no packet-filter rules that produce log records.
+static int nflog_config(NetlinkSocket *nl, const unsigned char *bytes, size_t length) {
+    if (length < 4 || bytes[1] != 0) return -LINUX_EINVAL;
+    unsigned family = bytes[0];
+    uint32_t group = (uint32_t)((bytes[2] << 8) | bytes[3]) + 1;
+    unsigned command = 0, mode = 0;
+    uint32_t range = 0;
+    bool set_mode = false;
+
+    size_t offset = 4;
+    while (offset < length) {
+        LinuxRtAttr attr;
+        size_t left = length - offset;
+        if (left < sizeof(attr)) return -LINUX_EINVAL;
+        memcpy(&attr, bytes + offset, sizeof(attr));
+        if (attr.rta_len < sizeof(attr) || attr.rta_len > left) return -LINUX_EINVAL;
+        const unsigned char *value = bytes + offset + sizeof(attr);
+        size_t size = attr.rta_len - sizeof(attr);
+        if (attr.rta_type == NFLOG_CMD && size == 1) command = value[0];
+        else if (attr.rta_type == NFLOG_MODE && size >= 5) {
+            range = (uint32_t)value[0] << 24 | (uint32_t)value[1] << 16 | (uint32_t)value[2] << 8 | value[3];
+            mode = value[4];
+            if (mode > 2) return -LINUX_EINVAL;
+            set_mode = true;
+        } else if (attr.rta_type == NFLOG_CMD || attr.rta_type == NFLOG_MODE) {
+            return -LINUX_EINVAL;
+        } else {
+            return -LINUX_EOPNOTSUPP;
+        }
+        offset += nl_align4(attr.rta_len);
+    }
+
+    if (command == NFLOG_PF_BIND || command == NFLOG_PF_UNBIND) {
+        if (family >= NFPROTO_COUNT) return command == NFLOG_PF_BIND ? -LINUX_EINVAL : 0;
+        uint32_t bit = UINT32_C(1) << family;
+        if (command == NFLOG_PF_BIND) nl->table->nflog_families |= bit;
+        else nl->table->nflog_families &= ~bit;
+        return 0;
+    }
+    KernelNflogGroup *binding = NULL, *available = NULL;
+    for (uint32_t slot = nl->table->used; slot; slot = nl->table->records[slot - 1].next_used) {
+        KernelNetlinkRecord *record = &nl->table->records[slot - 1];
+        if (record->protocol != LINUX_NETLINK_NETFILTER) continue;
+        for (unsigned i = 0; i < KERNEL_NFLOG_GROUPS_PER_SOCKET; ++i) {
+            KernelNflogGroup *candidate = &record->nflog[i];
+            if (candidate->number == group) {
+                if (record != nl->record) return -LINUX_EPERM;
+                binding = candidate;
+            }
+            if (record == nl->record && !candidate->number && !available) available = candidate;
+        }
+    }
+    switch (command) {
+        case NFLOG_BIND:
+            if (binding) return -LINUX_EBUSY;
+            if (!available) return -LINUX_ENOBUFS;
+            binding = available;
+            *binding = (KernelNflogGroup){.number = group, .copy_mode = 2, .copy_range = UINT16_MAX};
+            break;
+        case NFLOG_UNBIND:
+            if (!binding) return -LINUX_ENODEV;
+            *binding = (KernelNflogGroup){0};
+            return 0;
+        case 0:
+            if (!binding) return -LINUX_ENODEV;
+            break;
+        default: return -LINUX_EOPNOTSUPP;
+    }
+    if (set_mode) {
+        binding->copy_range = range;
+        binding->copy_mode = (uint8_t)mode;
+    }
+    return 0;
+}
+
+static void nfnetlink_request(NetlinkSocket *nl, const LinuxNlMsgHdr *request, const void *buf, size_t len) {
+    if (!(request->nlmsg_flags & NLM_F_REQUEST)) return;
+    if (request->nlmsg_len < sizeof(*request) || request->nlmsg_len > len) return;
+    int result = -LINUX_EPERM;
+    if (kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_NET_ADMIN)) {
+        result = request->nlmsg_type == NFLOG_CONFIG
+            ? nflog_config(nl, (const unsigned char *)buf + sizeof(*request), request->nlmsg_len - sizeof(*request))
+            : -LINUX_EOPNOTSUPP;
+    }
+    if (!result && !(request->nlmsg_flags & NLM_F_ACK)) return;
+    struct {
+        LinuxNlMsgHdr header;
+        int32_t error;
+        LinuxNlMsgHdr request;
+    } ack = {
+        .header = {.nlmsg_len = sizeof(ack), .nlmsg_type = NLMSG_ERROR, .nlmsg_flags = NLM_F_CAPPED,
+                   .nlmsg_seq = request->nlmsg_seq, .nlmsg_pid = nl->record->port},
+        .error = result,
+        .request = *request,
+    };
+    nl_enqueue(nl, &ack, sizeof(ack));
+}
+
 static int nl_handle_request(NetlinkSocket *nl, const void *buf, size_t len) {
     if (len < sizeof(LinuxNlMsgHdr)) return -LINUX_EINVAL;
     LinuxNlMsgHdr req;
@@ -356,7 +467,9 @@ static int nl_handle_request(NetlinkSocket *nl, const void *buf, size_t len) {
     KernelNetlinkRecord *record = nl->record;
     uint32_t pid = record->port, tail = record->tail;
     nl->overflow = 0;
-    if (record->protocol == LINUX_NETLINK_ROUTE) {
+    if (record->protocol == LINUX_NETLINK_NETFILTER) {
+        nfnetlink_request(nl, &req, buf, len);
+    } else if (record->protocol == LINUX_NETLINK_ROUTE) {
         // The family a dump asks for (struct rtgen_family, or the first byte of the message
         // that takes its place); AF_UNSPEC is every family.
         uint8_t family = len > sizeof(req) ? ((const uint8_t *)buf)[sizeof(req)] : 0;
@@ -568,6 +681,13 @@ static int nl_sendto(void *obj, const void *buf, size_t len, uint32_t flags,
                      const void *addr, uint32_t addrlen) {
     (void)flags;
     NetlinkSocket *nl = obj;
+    if (nl->record->protocol == LINUX_NETLINK_NETFILTER && addr) {
+        LinuxSockaddrNl target;
+        if (addrlen < sizeof(target)) return -LINUX_EINVAL;
+        memcpy(&target, addr, sizeof(target));
+        if (target.nl_family != LINUX_AF_NETLINK) return -LINUX_EAFNOSUPPORT;
+        if (target.nl_pid || target.nl_groups) return -LINUX_ECONNREFUSED;
+    }
     return nl->record->protocol == LINUX_NETLINK_KOBJECT_UEVENT ? udev_publish(nl, buf, len, addr, addrlen)
                                                                : nl_handle_request(nl, buf, len);
 }
@@ -843,7 +963,8 @@ static int uevent_restore(KernelSnapshotRestore *restore, uint32_t version, Snap
 const KernelSnapshotFileKind kernel_uevent_snapshot_kind = {KERNEL_SNAPSHOT_FILE_UEVENT, 0, uevent_restore, NULL};
 
 int kernel_netlink_create(GuestFdTable *table, int protocol, unsigned open_flags) {
-    if (protocol != LINUX_NETLINK_ROUTE && protocol != LINUX_NETLINK_KOBJECT_UEVENT)
+    if (protocol != LINUX_NETLINK_ROUTE && protocol != LINUX_NETLINK_KOBJECT_UEVENT &&
+        protocol != LINUX_NETLINK_NETFILTER)
         return -LINUX_EPROTONOSUPPORT;
     GuestFdResource resource;
     int error = nl_open(kernel_current->process->instance, protocol, open_flags, 0, 0, 0, &resource);
