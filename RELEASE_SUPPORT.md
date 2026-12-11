@@ -2,10 +2,12 @@
 
 ## Before tagging a release
 
-1. Check **Release baseline** in the [release preflight workflow](.github/workflows/release-preflight.yml). It runs on pull requests targeting `main` and pushes to `main`. The baseline covers layout, core and CLI checks, download index updates, and a locally built release archive on Linux x86-64 and Apple Silicon macOS.
+1. Check **Release baseline** in the [release preflight workflow](.github/workflows/release-preflight.yml). It runs on pull requests targeting `main` and pushes to `main`. The baseline checks layout, the CLI, the download index, and native release archives on Linux x86-64 and Apple Silicon macOS. Linux also runs core unit tests for archives, memory, scheduling, signals, tasks, and snapshots.
 2. Run the [release workflow](.github/workflows/release.yml) manually on the candidate ref. Use the intended version label in the `tag` input. Verify that both runner jobs pass and that the combined workflow artifact contains all seven archives and `SHA256SUMS.txt`. A manual run stops at the workflow artifact.
 
 Run the same baseline locally with `moon run vmia:release-preflight` on either release-tested host. It needs Moon, Zig 0.15.2, Python 3.12 or later, Node.js, and the host C toolchain. The native archive test uses a compiled ELF fixture and a temporary state directory.
+
+Run `moon run vmia:unit-core` on Linux for the full core unit suite.
 
 ## Release-tested configurations
 
