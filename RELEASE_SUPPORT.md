@@ -22,7 +22,7 @@ Linux AArch64, macOS Rosetta, Windows x64 and ARM64, and the WebAssembly modules
 
 ## Archives and checksums
 
-Each archive includes `BUILD-INFO`, the VMIA license, the security policy, [third-party notices](THIRD_PARTY_NOTICES.md), and the license texts of the bundled runtime components. The GitHub Release provides `SHA256SUMS.txt` for the archives. Published tags are prereleases during Alpha.
+Each archive includes a Quick Start, `BUILD-INFO`, the VMIA license, the security policy, [third-party notices](THIRD_PARTY_NOTICES.md), and the license texts of the bundled runtime components. The GitHub Release provides `SHA256SUMS.txt` for the archives. Packaged Quick Starts link to source documentation at the release tag. Dry-run bundles use their build commit when there is no matching tag. Published tags are prereleases during Alpha.
 
 A version tag builds the archives, verifies the uploaded bytes on both runners, and publishes an Alpha prerelease only after verification passes. A manual release workflow dispatch exercises the same build and verification steps and uploads workflow artifacts.
 

@@ -4,10 +4,12 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = {
@@ -21,11 +23,47 @@ NATIVE = {
 GUEST = {"linux-x86_64": ("x86_64-linux-musl", "4096"), "macos-arm64": ("aarch64-linux-musl", "16384")}
 
 
-def verify_contents(package, target, version_line):
+def verify_docs(package, target, version, commit):
+    tag = subprocess.run(["git", "rev-parse", "--quiet", "--verify", f"refs/tags/{version}^{{commit}}"],
+                         cwd=ROOT, capture_output=True, text=True)
+    ref = version if tag.stdout.strip() == commit else commit
+    repo = "https://github.com/beordle/vmia/blob/"
+    source_docs = f"{repo}{ref}/"
+    source_files = set(subprocess.check_output(["git", "ls-tree", "-r", "--name-only", commit],
+                                               cwd=ROOT, text=True).splitlines())
+    package = package.resolve()
+    quick_start = (package / "README.md").read_text()
+    if not quick_start.startswith(f"# VMIA Quick Start\n\nVMIA Alpha `{version}` for `{target}`.\n"):
+        raise RuntimeError("README.md is missing the release Quick Start")
+    if f"]({source_docs}README.md)" not in quick_start:
+        raise RuntimeError("Quick Start must link to the source README at the release ref")
+
+    for name in ("THIRD_PARTY_NOTICES.md", "RELEASE_SUPPORT.md"):
+        packaged = (package / name).read_text().replace(f"]({source_docs}", "](")
+        if packaged != (ROOT / name).read_text():
+            raise RuntimeError(f"unexpected changes to release document: {name}")
+
+    for md in sorted(package.glob("*.md")):
+        for link in re.findall(r"\]\(([^)\s]+)", md.read_text()):
+            if link.startswith(repo):
+                path = unquote(urlsplit(link).path)
+                if not link.startswith(source_docs) or path.removeprefix(urlsplit(source_docs).path) not in source_files:
+                    raise RuntimeError(f"{md.name}: invalid versioned source link: {link}")
+                continue
+            url = urlsplit(link)
+            if url.scheme or url.netloc or not url.path:
+                continue
+            local = (md.parent / unquote(url.path)).resolve()
+            if not local.is_relative_to(package) or not local.exists():
+                raise RuntimeError(f"{md.name}: broken package link: {link}")
+
+
+def verify_contents(package, target, version, commit, version_line):
     notices = (ROOT / "runtime/tools/release_notices.txt").read_text().splitlines()
-    for name in ["LICENSE", "README.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md", "RELEASE_SUPPORT.md", *notices]:
+    for name in ["LICENSE", "SECURITY.md", *notices]:
         if (package / name).read_bytes() != (ROOT / name).read_bytes():
             raise RuntimeError(f"missing or incorrect release document: {name}")
+    verify_docs(package, target, version, commit)
     if (package / "BUILD-INFO").read_text() != version_line + "\n":
         raise RuntimeError("BUILD-INFO does not match the requested version and commit")
     if target == "wasm":
@@ -75,12 +113,12 @@ def main():
             else:
                 shutil.unpack_archive(args.archive, work, "gztar", filter="data")
             package = work / f"vmia-{args.target}"
-            verify_contents(package, args.target, version_line)
+            verify_contents(package, args.target, args.version, args.commit, version_line)
             if args.target in GUEST and not args.inspect_only:
                 smoke(package, args.target, version_line, work)
-                print(f"{args.target}: archive, version and ELF checkpoint acceptance passed", flush=True)
+                print(f"{args.target}: archive, documentation links, version and ELF checkpoint acceptance passed", flush=True)
             else:
-                print(f"{args.target}: archive contents verified (execution unchecked)", flush=True)
+                print(f"{args.target}: archive contents and documentation links verified (execution unchecked)", flush=True)
     except (OSError, RuntimeError, ValueError, shutil.ReadError, subprocess.SubprocessError) as error:
         print(f"{args.target}: {error}", file=sys.stderr)
         return 1
