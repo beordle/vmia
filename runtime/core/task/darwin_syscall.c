@@ -5866,7 +5866,8 @@ typedef struct {
     const DarwinIOProperty *properties;
     size_t property_count;
     DarwinDevicePropertyTable (*properties_fn)(void);
-    const DarwinIOProperty *(*find_property_fn)(const char *key);
+    const DarwinIOProperty *(*find_property_fn)(const KernelDarwinDevices *dev, const char *key,
+                                                DarwinIOProperty *storage);
     int (*conforms_fn)(const char *class_name);
 } DarwinRegistryEntry;
 
@@ -6139,6 +6140,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
             [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/arm-io/backlight", 0, 1u << IO_ARM_IO},
         },
         .properties_fn = darwin_device_backlight_properties,
+        .find_property_fn = darwin_device_backlight_get,
         .conforms_fn = darwin_device_backlight_conforms,
     },
     [IO_ALS] = {
@@ -6215,26 +6217,28 @@ static int darwin_iokit_plane(const char *name) {
     return -1;
 }
 
-static const DarwinIOProperty *darwin_iokit_find_property(unsigned object, const char *key) {
+static const DarwinIOProperty *darwin_iokit_find_property(const KernelDarwinDevices *dev, unsigned object,
+                                                          const char *key, DarwinIOProperty *storage) {
     const DarwinRegistryEntry *entry = &darwin_io_registry[object];
-    if (entry->find_property_fn) return entry->find_property_fn(key);
+    if (entry->find_property_fn) return entry->find_property_fn(dev, key, storage);
     DarwinDevicePropertyTable table = darwin_iokit_entry_properties(object);
     for (size_t i = 0; i < table.count; ++i)
         if (!strcmp(table.properties[i].key, key)) return &table.properties[i];
     return NULL;
 }
 
-static const DarwinIOProperty *darwin_iokit_search_property(unsigned object, const char *key,
-                                                            int plane, uint32_t options) {
+static const DarwinIOProperty *darwin_iokit_search_property(const KernelDarwinDevices *dev, unsigned object,
+                                                            const char *key, int plane, uint32_t options,
+                                                            DarwinIOProperty *storage) {
     enum { RECURSIVE = 1, PARENTS = 2 };
     const DarwinRegistryEntry *entry = &darwin_io_registry[object];
-    const DarwinIOProperty *property = darwin_iokit_find_property(object, key);
+    const DarwinIOProperty *property = darwin_iokit_find_property(dev, object, key, storage);
     if (property || !(options & RECURSIVE) || plane < 0) return property;
     const DarwinRegistryPlaneEntry *location = &entry->planes[plane];
     uint32_t links = options & PARENTS ? location->parents : location->children;
     for (unsigned index = IO_REGISTRY_ROOT; index < IO_REGISTRY_END; ++index) {
         if (!(links & (1u << index))) continue;
-        property = darwin_iokit_search_property(index, key, plane, options);
+        property = darwin_iokit_search_property(dev, index, key, plane, options, storage);
         if (property) return property;
     }
     return NULL;
@@ -6898,7 +6902,8 @@ static int darwin_smc_client_rpc(KernelTask *task, DarwinPort *port, uint64_t ad
     size_t out_struct_size = 0;
     uint64_t out_scalars[16] = {0};
     uint32_t out_scalar_count = 0;
-    uint32_t status = darwin_device_smc_call_method(&request, out_struct, sizeof(out_struct), &out_struct_size,
+    KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
+    uint32_t status = darwin_device_smc_call_method(dev, &request, out_struct, sizeof(out_struct), &out_struct_size,
                                                     out_scalars, &out_scalar_count);
     if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
     uint8_t body[1280] = {0};
@@ -6933,8 +6938,9 @@ static int darwin_backlight_client_rpc(KernelTask *task, DarwinPort *port, uint6
     size_t out_struct_size = 0;
     uint64_t out_scalars[16] = {0};
     uint32_t out_scalar_count = 0;
-    uint32_t status = darwin_device_backlight_call_method(&request, out_struct, sizeof(out_struct), &out_struct_size,
-                                                          out_scalars, &out_scalar_count);
+    KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
+    uint32_t status = darwin_device_backlight_call_method(dev, &request, out_struct, sizeof(out_struct),
+                                                          &out_struct_size, out_scalars, &out_scalar_count);
     if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
     uint8_t body[1280] = {0};
     uint32_t sz = (uint32_t)out_struct_size;
@@ -6964,12 +6970,13 @@ static int darwin_virtio_sound_client_rpc(KernelTask *task, DarwinPort *port, ui
     DarwinIOMethod request;
     if (!darwin_iokit_method(args, size, &request) || request.output_scalars > 16 || request.output_size > 1024)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+    KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
     const HostAudio *audio = task->process->instance ? kernel_audio_host(task->process->instance->audio) : NULL;
     uint8_t out_struct[1024] = {0};
     size_t out_struct_size = 0;
     uint64_t out_scalars[16] = {0};
     uint32_t out_scalar_count = 0;
-    uint32_t status = darwin_device_virtio_sound_call_method(audio, &request, out_struct, sizeof(out_struct),
+    uint32_t status = darwin_device_virtio_sound_call_method(dev, audio, &request, out_struct, sizeof(out_struct),
                                                              &out_struct_size, out_scalars, &out_scalar_count);
     if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
     uint8_t body[1280] = {0};
@@ -6993,12 +7000,14 @@ static int darwin_iokit_property_rpc(KernelTask *task, uint64_t address, uint32_
     const GuestMemory *memory = task->process->memory;
     KernelProcessTable *table = kernel_cred_table(task->process);
     int32_t pid = task->process->pid;
+    const KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
     DarwinIOProperty nvram_props[40];
+    DarwinIOProperty dynamic_prop = {0};
     DarwinDevicePropertyTable ptable = darwin_iokit_entry_properties(object);
     const DarwinIOProperty *properties = ptable.properties;
     size_t count = ptable.count;
     if (dictionary && object == IO_NVRAM) {
-        count = darwin_device_nvram_list(nvram_props, sizeof(nvram_props) / sizeof(nvram_props[0]));
+        count = darwin_device_nvram_list(dev, nvram_props, sizeof(nvram_props) / sizeof(nvram_props[0]));
         properties = nvram_props;
     }
     uint32_t status = 0;
@@ -7015,7 +7024,7 @@ static int darwin_iokit_property_rpc(KernelTask *task, uint64_t address, uint32_
             memcpy(&options, args, sizeof(options));
             args += sizeof(options);
             arg_size -= sizeof(options);
-            properties = darwin_iokit_search_property(object, key, darwin_iokit_plane(plane), options);
+            properties = darwin_iokit_search_property(dev, object, key, darwin_iokit_plane(plane), options, &dynamic_prop);
             status = properties ? 0 : DARWIN_IO_RETURN_NOT_FOUND;
             count = 1;
         }
@@ -7079,10 +7088,11 @@ static int darwin_iokit_matching_entries(const DarwinHost *darwin, const uint8_t
         if (match.entry_id && ((UINT64_C(1) << 32) | (uint64_t)object) != match.entry_id) continue;
         if (*match.provider_class && !darwin_iokit_conforms(object, match.provider_class)) continue;
         if (*match.name && strcmp(match.name, entry->name)) continue;
-        if (*match.resource && (object != IO_RESOURCES || !darwin_iokit_find_property(object, match.resource))) continue;
+        DarwinIOProperty dynamic_prop = {0};
+        if (*match.resource && (object != IO_RESOURCES || !darwin_iokit_find_property(NULL, object, match.resource, &dynamic_prop))) continue;
         int props_ok = 1;
         for (uint32_t p = 0; p < match.prop_count; ++p) {
-            const DarwinIOProperty *prop = darwin_iokit_find_property(object, match.props[p].key);
+            const DarwinIOProperty *prop = darwin_iokit_find_property(NULL, object, match.props[p].key, &dynamic_prop);
             if (!prop) { props_ok = 0; break; }
             if (match.props[p].type == DARWIN_IO_PROPERTY_BOOL) {
                 if ((prop->type != DARWIN_IO_PROPERTY_BOOL && prop->type != DARWIN_IO_PROPERTY_NUMBER) || !prop->value ||
@@ -7508,12 +7518,13 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
         if (object == IO_SURFACE_CLIENT && mreq.selector == 40)
             return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
         if (object == IO_VIRTIO_SOUND_CLIENT) {
+            KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
             const HostAudio *audio = task->process->instance ? kernel_audio_host(task->process->instance->audio) : NULL;
             uint8_t out_struct[1024] = {0};
             size_t out_struct_size = 0;
             uint64_t out_scalars[16] = {0};
             uint32_t out_scalar_count = 0;
-            uint32_t st = darwin_device_virtio_sound_call_method(audio, &mreq, out_struct, sizeof(out_struct),
+            uint32_t st = darwin_device_virtio_sound_call_method(dev, audio, &mreq, out_struct, sizeof(out_struct),
                                                                  &out_struct_size, out_scalars, &out_scalar_count);
             if (st) return darwin_iokit_reply(memory, address, capacity, header, st, NULL, 0);
             // Deliver standard IOKit OSNotificationHeader64 (kOSAsyncCompleteMessageID = 53)

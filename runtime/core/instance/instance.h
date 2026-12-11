@@ -95,6 +95,43 @@ typedef struct {
     _Atomic uint32_t channels[KERNEL_DARWIN_HOST_PORTS];
 } KernelDarwinHostPorts;
 
+enum {
+    KERNEL_DARWIN_NVRAM_MAX = 32,
+    KERNEL_DARWIN_NVRAM_KEY_MAX = 64,
+    KERNEL_DARWIN_NVRAM_VAL_MAX = 256,
+    KERNEL_DARWIN_SMC_KEYS_MAX = 24,
+    KERNEL_DARWIN_VSND_STREAMS = 2,
+};
+
+typedef struct {
+    uint8_t used;
+    uint8_t pad[3];
+    uint32_t type;
+    uint32_t size;
+    char key[KERNEL_DARWIN_NVRAM_KEY_MAX];
+    uint8_t value[KERNEL_DARWIN_NVRAM_VAL_MAX];
+} KernelDarwinNvramEntry;
+
+typedef struct {
+    uint32_t sample_rate; // 0 = default (48000)
+    uint32_t channels;    // 0 = default (2)
+    uint32_t host_stream;
+    int32_t running;
+} KernelDarwinVsndStream;
+
+// Pointer-free, zero-initialized = default mutable state for virtual Darwin IOKit devices
+// (AppleARMBacklight, AppleVirtIOSound, IODTNVRAM, AppleSMC), shared across all guest processes.
+typedef struct KernelDarwinDevices {
+    _Atomic uint32_t lock;
+    uint32_t bl_initialized; // 0 = defaults (brightness=512, nits=300)
+    uint64_t bl_brightness;
+    uint64_t bl_nits_current;
+    KernelDarwinVsndStream vsnd_streams[KERNEL_DARWIN_VSND_STREAMS];
+    KernelDarwinNvramEntry nvram[KERNEL_DARWIN_NVRAM_MAX];
+    uint8_t smc_override_valid[KERNEL_DARWIN_SMC_KEYS_MAX];
+    uint8_t smc_override_value[KERNEL_DARWIN_SMC_KEYS_MAX][8];
+} KernelDarwinDevices;
+
 // What a process sees of its instance. Every process of every worker has one
 // (kernel_local_instance_init): the members that are the instance's shared state are always set;
 // the host's functions are NULL where no broker serves them, and the loopback network and egress
@@ -112,6 +149,7 @@ struct Instance {
     _Atomic uint64_t *darwin_display_mode; // width | (height << 16) | (scale << 32)
     KernelDarwinClipboard *darwin_clipboard;
     KernelDarwinHostPorts *darwin_host_ports;
+    KernelDarwinDevices *darwin_devices;
     // The GPU (core/gpu/virtgpu.h), host state of this process that the worker made: NULL where the
     // instance has none, and then there is no /dev/dri.
     struct KernelGpu *gpu;
@@ -318,6 +356,7 @@ typedef struct {
     _Atomic uint64_t darwin_display_mode; // transient requested display mode (w, h, scale)
     KernelDarwinClipboard darwin_clipboard; // transient bidirectional host<->guest clipboard
     KernelDarwinHostPorts darwin_host_ports; // transient Mach names resolved via instance channels
+    KernelDarwinDevices darwin_devices; // virtual IOKit device mutable state (backlight, audio, NVRAM, SMC)
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
