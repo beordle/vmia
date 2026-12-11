@@ -167,4 +167,4 @@ if [ "$arch" = "x86_64" ]; then
 fi
 # shellcheck disable=SC2086
 # -fPIE again at the link: zig cc links -static-pie as a fixed-address executable without it.
-"$cc" -fPIE $link $objects -lpthread -o "$build_dir/vmia"
+"$cc" -fPIE $link $objects -lpthread -lm -o "$build_dir/vmia"

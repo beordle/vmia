@@ -102,16 +102,24 @@ void oci_default_image_name(const char *ref, char *out, size_t cap) {
     out[o] = 0;
 }
 
+// `text` into `out`, whole: -1 when it does not fit, so that a reference is never cut short.
+static int copy_text(char *out, size_t cap, const char *text) {
+    size_t length = strlen(text);
+    if (length >= cap) return -1;
+    memcpy(out, text, length + 1);
+    return 0;
+}
+
 static int oci_parse_ref(const char *input, OciRef *out) {
     memset(out, 0, sizeof(*out));
     char buf[1024];
-    if (snprintf(buf, sizeof(buf), "%s", input) >= (int)sizeof(buf)) return -1;
+    if (copy_text(buf, sizeof(buf), input)) return -1;
 
     char *at = strchr(buf, '@');
     char digest[256] = {0};
     if (at) {
         *at = 0;
-        snprintf(digest, sizeof(digest), "%s", at + 1);
+        if (copy_text(digest, sizeof(digest), at + 1)) return -1;
     }
 
     char *first_slash = strchr(buf, '/');
@@ -129,31 +137,29 @@ static int oci_parse_ref(const char *input, OciRef *out) {
     }
     if (has_registry) {
         *first_slash = 0;
-        snprintf(out->registry, sizeof(out->registry), "%s", buf);
+        if (copy_text(out->registry, sizeof(out->registry), buf)) return -1;
         rest = first_slash + 1;
     } else {
-        snprintf(out->registry, sizeof(out->registry), "registry-1.docker.io");
+        (void)copy_text(out->registry, sizeof(out->registry), "registry-1.docker.io");
     }
     if (!strcmp(out->registry, "docker.io") || !strcmp(out->registry, "index.docker.io"))
-        snprintf(out->registry, sizeof(out->registry), "registry-1.docker.io");
+        (void)copy_text(out->registry, sizeof(out->registry), "registry-1.docker.io");
 
     char repo_buf[512];
-    snprintf(repo_buf, sizeof(repo_buf), "%s", rest);
+    if (copy_text(repo_buf, sizeof(repo_buf), rest)) return -1;
     char tag[256] = "latest";
     if (!digest[0]) {
         char *last_colon = strrchr(repo_buf, ':');
         char *last_slash = strrchr(repo_buf, '/');
         if (last_colon && (!last_slash || last_colon > last_slash)) {
             *last_colon = 0;
-            snprintf(tag, sizeof(tag), "%s", last_colon + 1);
+            if (copy_text(tag, sizeof(tag), last_colon + 1)) return -1;
         }
     }
-    if (!strcmp(out->registry, "registry-1.docker.io") && !strchr(repo_buf, '/'))
-        snprintf(out->repo, sizeof(out->repo), "library/%s", repo_buf);
-    else
-        snprintf(out->repo, sizeof(out->repo), "%s", repo_buf);
-
-    snprintf(out->ref, sizeof(out->ref), "%s", digest[0] ? digest : tag);
+    int official = !strcmp(out->registry, "registry-1.docker.io") && !strchr(repo_buf, '/');
+    if (snprintf(out->repo, sizeof(out->repo), "%s%s", official ? "library/" : "", repo_buf) >= (int)sizeof(out->repo))
+        return -1;
+    if (copy_text(out->ref, sizeof(out->ref), digest[0] ? digest : tag)) return -1;
     return out->repo[0] && out->ref[0] ? 0 : -1;
 }
 
@@ -321,7 +327,10 @@ static int oci_fetch_bearer_token(OciClient *c, const char *www, char *message, 
 static int oci_get(OciClient *c, const char *path, const char *accept, const ByteSink *sink,
                    uint64_t max_bytes, char *message, size_t cap) {
     char url[1536];
-    snprintf(url, sizeof(url), "%s://%s%s", c->scheme, c->host, path);
+    if (snprintf(url, sizeof(url), "%s://%s%s", c->scheme, c->host, path) >= (int)sizeof(url)) {
+        snprintf(message, cap, "OCI request URL too long");
+        return -1;
+    }
     FetchSettings settings;
     environment_fetch_settings(&settings, max_bytes);
 
@@ -340,7 +349,9 @@ static int oci_get(OciClient *c, const char *path, const char *accept, const Byt
             if (oci_fetch_bearer_token(c, resp.www_authenticate, message, cap) != 0) return -1;
             continue;
         }
-        if (!message[0]) snprintf(message, cap, "HTTP %d for %s", resp.status, url);
+        // The status leads; a URL longer than the message ends with "...".
+        if (!message[0] && snprintf(message, cap, "HTTP %d for %s", resp.status, url) >= (int)cap && cap > 4)
+            memcpy(message + cap - 4, "...", 4);
         return -1;
     }
     return -1;
