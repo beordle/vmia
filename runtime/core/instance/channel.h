@@ -134,6 +134,8 @@ typedef struct {
     _Atomic uint64_t notify_seq;   // bumped on channel abort (dead_name) or slot free (send_possible)
     _Atomic uint64_t pid_activity_seq[KERNEL_CHANNEL_PID_BUCKETS]; // per-pid bucket queue/no-senders seq
     uint64_t sequence;
+    uint32_t free_hint;
+    uint64_t queued_bitmap[(KERNEL_CHANNEL_SLOTS + 63) / 64];
     KernelChannel channels[KERNEL_CHANNELS];
     // Only the channels opened with a user record consume this space (core/fs/fuse/conn.h).
     uint64_t users[KERNEL_CHANNEL_USER_SLOTS][KERNEL_CHANNEL_USER / 8];
@@ -183,7 +185,7 @@ typedef struct {
     size_t count;
 } KernelChannelMove;
 
-enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 8 }; // "KCHN"
+enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 9 }; // "KCHN"
 enum {
     KERNEL_CHANNEL_HANDLE_INDEX_BITS = 15,
     KERNEL_CHANNEL_HANDLE_INDEX_MASK = (1u << KERNEL_CHANNEL_HANDLE_INDEX_BITS) - 1,

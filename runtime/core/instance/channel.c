@@ -78,6 +78,12 @@ static void set_slot_state(KernelChannels *channels, KernelChannelSlot *slot, ui
     else if (next_state == KERNEL_SLOT_FREE)
         atomic_fetch_sub_explicit(&channels->area->used_slots, 1, memory_order_relaxed);
     if (prev == KERNEL_SLOT_QUEUED || next_state == KERNEL_SLOT_QUEUED) {
+        size_t sidx = (size_t)(slot - channels->area->slots);
+        if (sidx < KERNEL_CHANNEL_SLOTS) {
+            uint64_t bit = UINT64_C(1) << (sidx & 63);
+            if (next_state == KERNEL_SLOT_QUEUED) channels->area->queued_bitmap[sidx >> 6] |= bit;
+            else channels->area->queued_bitmap[sidx >> 6] &= ~bit;
+        }
         KernelChannel *ch = channel_of(channels, slot->channel);
         if (ch) {
             if (prev == KERNEL_SLOT_QUEUED)
@@ -494,8 +500,14 @@ static KernelChannelSlot *take_free_slot(KernelChannels *channels, uint32_t hand
         if (!channel) *error = -LINUX_EBADF;
         else if (channel->state == KERNEL_CHANNEL_ABORTED) *error = -LINUX_ENOTCONN;
         else {
-            for (unsigned index = 0; index < KERNEL_CHANNEL_SLOTS && !found; ++index)
-                if (area->slots[index].state == KERNEL_SLOT_FREE) found = &area->slots[index];
+            unsigned start = area->free_hint % KERNEL_CHANNEL_SLOTS;
+            for (unsigned n = 0; n < KERNEL_CHANNEL_SLOTS && !found; ++n) {
+                unsigned index = (start + n) % KERNEL_CHANNEL_SLOTS;
+                if (area->slots[index].state == KERNEL_SLOT_FREE) {
+                    found = &area->slots[index];
+                    area->free_hint = (index + 1) % KERNEL_CHANNEL_SLOTS;
+                }
+            }
             if (!found) *error = nonblock ? -LINUX_EAGAIN : 0;
         }
         if (found || *error) {
@@ -665,13 +677,27 @@ int64_t kernel_channel_call(KernelChannels *channels, uint32_t handle, uint64_t 
 
 // The next message of a channel: highest priority, then oldest. Under the lock.
 static KernelChannelSlot *next_queued(KernelChannels *channels, uint32_t handle) {
+    KernelChannel *ch = channel_of(channels, handle);
+    unsigned queued = ch ? atomic_load_explicit(&ch->queued_count, memory_order_relaxed) : 0;
+    if (!queued) return NULL;
+    KernelChannelArea *area = channels->area;
     KernelChannelSlot *best = NULL;
-    for (unsigned index = 0; index < KERNEL_CHANNEL_SLOTS; ++index) {
-        KernelChannelSlot *slot = &channels->area->slots[index];
-        if (slot->state != KERNEL_SLOT_QUEUED || slot->channel != handle) continue;
-        if (!best || slot->priority > best->priority ||
-            (slot->priority == best->priority && slot->sequence < best->sequence))
-            best = slot;
+    unsigned seen = 0;
+    const size_t words = (KERNEL_CHANNEL_SLOTS + 63) / 64;
+    for (size_t w = 0; w < words && seen < queued; ++w) {
+        uint64_t bits = area->queued_bitmap[w];
+        while (bits) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            unsigned index = (unsigned)((w << 6) | bit);
+            if (index >= KERNEL_CHANNEL_SLOTS) break;
+            KernelChannelSlot *slot = &area->slots[index];
+            if (slot->state != KERNEL_SLOT_QUEUED || slot->channel != handle) continue;
+            ++seen;
+            if (!best || slot->priority > best->priority ||
+                (slot->priority == best->priority && slot->sequence < best->sequence))
+                best = slot;
+        }
     }
     return best;
 }
@@ -1220,12 +1246,15 @@ int kernel_channels_snapshot_restore(SnapshotReader *in, KernelChannels *channel
     uint32_t active_slots = snapshot_get_u32(in);
     if (active_slots > KERNEL_CHANNEL_SLOTS) return -LINUX_EINVAL;
     atomic_store_explicit(&area->used_slots, active_slots, memory_order_relaxed);
+    memset(area->queued_bitmap, 0, sizeof(area->queued_bitmap));
+    area->free_hint = 0;
     for (uint32_t n = 0; n < active_slots; ++n) {
         uint32_t idx = snapshot_get_u32(in);
         if (idx >= KERNEL_CHANNEL_SLOTS || in->error) return -LINUX_EINVAL;
         KernelChannelSlot *s = &area->slots[idx];
         memset(s, 0, sizeof(*s));
         s->state = snapshot_get_u32(in);
+        if (s->state == KERNEL_SLOT_QUEUED) area->queued_bitmap[idx >> 6] |= UINT64_C(1) << (idx & 63);
         s->channel = snapshot_get_u32(in);
         s->id = snapshot_get_u64(in);
         s->sequence = snapshot_get_u64(in);

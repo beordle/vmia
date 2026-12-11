@@ -322,6 +322,7 @@ typedef struct {
     uint32_t clock_refs[2];
     uint32_t registered_ports[3];
     struct KernelChannels *channels;
+    unsigned char *poll_mach_buf;
     unsigned polling_mach, poll_mach_again, mach_poll_dirty;
     uint64_t last_mach_poll_seq;
     uint64_t last_mach_notify_seq;
