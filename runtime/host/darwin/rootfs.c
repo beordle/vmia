@@ -648,27 +648,34 @@ int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_dire
     int has_config_upper = config->count >= 2 && (config->mounts[1].flags & ROOTFS_UPPER);
     const char *upper_host = has_config_upper ? config->mounts[1].host : NULL;
     char guest_tmp[sizeof(fs->scratch) + sizeof("/tmp")];
+    char guest_var_run[sizeof(fs->scratch) + sizeof("/var_run")];
     char guest_upper[sizeof(fs->scratch) + sizeof("/upper")];
     const char *auto_upper = NULL;
-    if (boot_darwin && !has_config_upper) {
-        if (env_upper && *env_upper) {
-            auto_upper = env_upper;
-        } else {
-            strcpy(fs->scratch, "/private/tmp/elfrun-tmp.XXXXXX");
-            if (!mkdtemp(fs->scratch)) {
-                fs->scratch[0] = 0;
-                return -1;
-            }
-            if (!scratch_directory || !*scratch_directory) {
-                snprintf(guest_tmp, sizeof(guest_tmp), "%s/tmp", fs->scratch);
-                if (mkdir(guest_tmp, 0700) || chmod(guest_tmp, 01777)) goto failed;
-                scratch_directory = guest_tmp;
-            }
-            snprintf(guest_upper, sizeof(guest_upper), "%s/upper", fs->scratch);
-            if (mkdir(guest_upper, 0755)) goto failed;
-            auto_upper = guest_upper;
+    const char *var_run_dir = NULL;
+    if (boot_darwin) {
+        strcpy(fs->scratch, "/private/tmp/elfrun-tmp.XXXXXX");
+        if (!mkdtemp(fs->scratch)) {
+            fs->scratch[0] = 0;
+            return -1;
         }
-        upper_host = auto_upper;
+        snprintf(guest_var_run, sizeof(guest_var_run), "%s/var_run", fs->scratch);
+        if (mkdir(guest_var_run, 0755)) goto failed;
+        var_run_dir = guest_var_run;
+        if (!has_config_upper) {
+            if (env_upper && *env_upper) {
+                auto_upper = env_upper;
+            } else {
+                if (!scratch_directory || !*scratch_directory) {
+                    snprintf(guest_tmp, sizeof(guest_tmp), "%s/tmp", fs->scratch);
+                    if (mkdir(guest_tmp, 0700) || chmod(guest_tmp, 01777)) goto failed;
+                    scratch_directory = guest_tmp;
+                }
+                snprintf(guest_upper, sizeof(guest_upper), "%s/upper", fs->scratch);
+                if (mkdir(guest_upper, 0755)) goto failed;
+                auto_upper = guest_upper;
+            }
+            upper_host = auto_upper;
+        }
     }
     // Mount an explicit scratch /tmp only when the caller asks for one on a host-directory root.
     // Otherwise core/fs/mount_plan.c matches Linux and Windows: pack/empty roots get builtin tmpfs
@@ -685,12 +692,17 @@ int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_dire
             if (fs->count >= ROOTFS_MOUNT_MAX) error = EINVAL;
             else error = add_mount(fs, auto_upper, "/", ROOTFS_WRITABLE | ROOTFS_UPPER);
         }
-        // /tmp after the root and its upper layer.
+        // /tmp and per-boot ephemeral /private/var/run after the root and its upper layer.
         int root_done = i + 1 == config->count || !(config->mounts[i + 1].flags & ROOTFS_UPPER);
         if (!error && i <= 1 && tmp && root_done) {
             if (fs->count >= ROOTFS_MOUNT_MAX) error = EINVAL;
             else error = add_mount(fs, scratch_directory, "/tmp", ROOTFS_WRITABLE | ROOTFS_SCRATCH);
             tmp = 0;
+        }
+        if (!error && i <= 1 && var_run_dir && root_done) {
+            if (fs->count >= ROOTFS_MOUNT_MAX) error = EINVAL;
+            else error = add_mount(fs, var_run_dir, "/private/var/run", ROOTFS_WRITABLE | ROOTFS_SCRATCH);
+            var_run_dir = NULL;
         }
     }
     if (error) {

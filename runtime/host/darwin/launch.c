@@ -97,25 +97,6 @@ static int role_boot_darwin(int argc, char **argv) {
         setenv("ELFRUN_ROOT_UPPER", upper, 1);
         if (!strcmp(rootfs, "/")) {
             char path[PATH_MAX];
-            if (snprintf(path, sizeof(path), "%s/private", upper) < (int)sizeof(path)) (void)mkdir(path, 0755);
-            if (snprintf(path, sizeof(path), "%s/private/var", upper) < (int)sizeof(path)) (void)mkdir(path, 0755);
-            if (snprintf(path, sizeof(path), "%s/private/var/run", upper) < (int)sizeof(path)) (void)mkdir(path, 0755);
-            // Make /private/var/run opaque so host .didRunThisBoot / .pid / .socket files never leak in,
-            // and clear stale guest .didRunThisBoot markers from previous boots so logind spawns loginwindow.
-            if (snprintf(path, sizeof(path), "%s/private/var/run/.wh..wh..opq", upper) < (int)sizeof(path)) {
-                int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-                if (fd >= 0) close(fd);
-            }
-            const char *stale_boot_markers[] = {
-                "com.apple.logind.didRunThisBoot",
-                "com.apple.loginwindow.didRunThisBoot",
-                "com.apple.WindowServer.didRunThisBoot",
-            };
-            for (size_t m = 0; m < sizeof(stale_boot_markers) / sizeof(stale_boot_markers[0]); ++m) {
-                if (snprintf(path, sizeof(path), "%s/private/var/run/%s", upper, stale_boot_markers[m]) <
-                    (int)sizeof(path))
-                    (void)unlink(path);
-            }
             // Isolate host-installed third-party LaunchDaemons/LaunchAgents/helpers, host /Users,
             // and host /Volumes when reusing host / as read-only lower (keeps /System/* intact).
             const char *opaque_dirs[] = {
