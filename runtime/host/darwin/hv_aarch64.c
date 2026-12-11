@@ -1482,7 +1482,9 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
         uint32_t ec = (uint32_t)((esr >> 26) & 0x3F);
 
         if (ec == 0x20 || ec == 0x24) {
-            unsigned access = ec == 0x20 ? GUEST_EXEC : esr & (1ULL << 6) ? GUEST_WRITE : GUEST_READ;
+            // DC cache maintenance sets WnR even when operating on a read-only code view.
+            bool write = (esr & (1ULL << 6)) && !(esr & (1ULL << 8));
+            unsigned access = ec == 0x20 ? GUEST_EXEC : write ? GUEST_WRITE : GUEST_READ;
             int fault = hv_proc_demand_map(proc, far, access);
             if (!fault) {
                 hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_BASE + 0x408);
