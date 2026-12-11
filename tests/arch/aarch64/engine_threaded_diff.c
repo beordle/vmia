@@ -1,9 +1,9 @@
 // The threaded tier (arch/aarch64/threaded.h; refactor/32-no-jit.md, M1) against the translator,
 // through the whole engine, on an aarch64 CPU (run.sh runs it under qemu-aarch64 as cortex-a57,
-// neoverse-n1 and max): in each of the four window modes (none, linear, linear 4 GiB, chunked) the
-// same guest memory is set up twice, once for an engine that translates and once for one whose host
-// cannot generate code (AArch64ShadowHost.allocate_code NULL), and the same guests run in both from
-// the same registers. Every run must end alike: the same general, SIMD&FP and system registers
+// neoverse-n1 and max): in each window configuration (none, linear, linear 4 GiB, and chunked at
+// shifts 24 and 40) the same guest memory is set up twice, once for an engine that translates
+// and once for one whose host cannot generate code (AArch64ShadowHost.allocate_code NULL).
+// The same guests run in both from the same registers. Every run must end alike: the same general, SIMD&FP and system registers
 // (NZCV, FPSR), SP the guest's, the same guest memory (data and stack), and the same fault (signal,
 // guest address, the registers at the faulting instruction).
 //
@@ -435,12 +435,14 @@ static void run_mode(Mode m, int threaded) {
         Result *out = &results[threaded][m][i];
         memset(out, 0, sizeof(*out));
         run(code_at(cases[i].entry), cases[i].x0, cases[i].x1, cases[i].x2, &out->base);
+        if (cases[i].entry == ew_sp) check_sp_case(&out->base, threaded);
         out->stack_sum = sum_of(STACK, STACK_BYTES);
     }
     for (size_t i = 0; i < RANDOM_SLOTS; ++i) {
         if (getenv("DIFF_TRACE")) fprintf(stderr, "case %zu %s %08x\n", i, what[i], programs[i][0]);
         run_from(WCODE + RANDOM_BASE + i * SLOT_WORDS * 4, &starts[i], &results[threaded][m][32 + i]);
     }
+    if (m == CHUNKED_40) test_chunk_edge();
     char line[1024];
     aarch64_shadow_format_stats(engine, line, sizeof(line));
     printf("%s, %s: %s\n", mode_names[m], threaded ? "threaded" : "translated", line);
@@ -459,6 +461,8 @@ int main(void) {
     sigemptyset(&action.sa_mask);
     if (sigaltstack(&stack, NULL) || sigaction(SIGSEGV, &action, NULL) || sigaction(SIGBUS, &action, NULL))
         unexpected("signal setup");
+    probe_sp_alignment();
+    if (!host_checks_sp) puts("Host omits SP alignment faults: checking the SP case in each tier separately");
     make_cases();
     for (size_t i = 0; i < RANDOM_SLOTS; ++i) {
         size_t count = random_instruction(programs[i], &what[i]);
@@ -474,7 +478,7 @@ int main(void) {
         for (size_t i = 0; i < case_count + RANDOM_SLOTS; ++i) {
             int fixed = i < case_count;
             size_t at = fixed ? i : 32 + (i - case_count);
-            if (fixed && skipped(&cases[i], m)) continue;
+            if (fixed && (skipped(&cases[i], m) || (cases[i].entry == ew_sp && !host_checks_sp))) continue;
             const Result *a = &results[0][m][at], *b = &results[1][m][at];
             ++compared;
             if (a->base.stopped == STOPPED_FAULT) ++faulted;
@@ -497,8 +501,8 @@ int main(void) {
     unlock();
     CHECK_EQ(entry, (uintptr_t)aarch64_threaded_entry);
 
-    printf("engine_threaded_diff: %u runs compared in 4 window modes (%u faulted alike), %u differences; "
-           "%u random instructions per mode\n",
-           compared, faulted, differences, (unsigned)RANDOM_SLOTS);
+    printf("engine_threaded_diff: %u runs compared in %u window configurations (%u faulted alike), %u differences; "
+           "%u random instructions per configuration\n",
+           compared, (unsigned)MODES, faulted, differences, (unsigned)RANDOM_SLOTS);
     return check_result();
 }

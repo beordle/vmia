@@ -409,7 +409,9 @@ AOT 构建的步骤：在 Mac 或 Linux 上，用与 app 同一个构建的 work
 **做了的**（提交按顺序：前端拆分；线程化后端和引擎；测试；本文）：第 4.10 节。
 
 **验收**（qemu-aarch64 8.2，cortex-a57、neoverse-n1、max，本机 x86-64）：
-- `engine_threaded_diff.c`：每种窗口模式（无、线性、线性 4 GiB、分块）各建两次同样的 guest 内存，一个翻译的引擎、一个 `allocate_code` 为空的引擎，跑 `engine_window.c` 的全部程序（含故障、写监视、告知和不告知的改代码）和 256 条随机单指令（整数、浮点、AdvSIMD、AES、各种寻址的加载存储、对、结构、独占、获取释放、LSE、DC ZVA、空洞上的故障），比较通用、SIMD&FP 寄存器、NZCV、FPSR、SP、数据和栈内存、故障的信号和 guest 地址：四种模式全部一致（每种 CPU 1103 次比较，其中约 70 次是两边同样的故障）；还检查 `--debug engine=threaded` 让能生成代码的宿主也走线程化层。故意改坏一个 gadget 时它报出差异（手工验证过一次）。
+- `engine_threaded_diff.c`：每种窗口配置（无、线性、线性 4 GiB、分块 shift 24 和 40）各建两次同样的 guest 内存，一个翻译的引擎、一个 `allocate_code` 为空的引擎，跑 `engine_window.c` 的全部程序（含故障、写监视、告知和不告知的改代码）和 256 条随机单指令（整数、浮点、AdvSIMD、AES、各种寻址的加载存储、对、结构、独占、获取释放、LSE、DC ZVA、空洞上的故障），比较通用、SIMD&FP 寄存器、NZCV、FPSR、SP、数据和栈内存、故障的信号和 guest 地址：原四种配置 1103 次比较，shift 40 再加 278 次；还检查 `--debug engine=threaded` 让能生成代码的宿主也走线程化层。故意改坏一个 gadget 时它报出差异（手工验证过一次）。
+- ARM64 分块窗口在算正向表索引时忽略地址的最高字节，与 Linux 的普通数据访存一致。JIT 用一条 `UBFX` 取从 shift 开始、最多 32 位且不超过 bit 55 的索引。超出窗口上界的地址仍会进入 guard。shift 40 的用例覆盖最后一个合法块、带标签的访存和真正越界的地址。
+- threaded 的分块表查询用独立的带索引加载，免去通用 gadget 的客体寄存器帧。表页缺失仍走原来的异常处理。
 - 线程化变体全部通过：`engine_control_flow_diff`、`engine_fork`、`engine_jit_control_flow_diff`、`engine_jit_thread_diff`、`engine_share`、`engine_sync`、`engine_threads`、`engine_window`，`guest_isa`、`guest_advsimd_diff`（60480 个对原生的用例）、`guest_load_store_diff`（92930 个）、`guest_window`（每种窗口 1500 个随机用例）。测试里只看翻译器内部的检查（直接分支的链接数、共享的采用数）在线程化变体里跳过；`engine_share` 的线程化变体只比结果，因为线程化的引擎不共享（M4）。
 - 不适用、没有线程化变体的：`guest_branch_dispatch`（bank 头的桩）、`guest_store_decode`（只测 store 的解码器）、`guest_call_return`（翻译器的返回栈和内联目标点；它的程序结果由引擎级的测试覆盖）；`guest_safe_point` 是 M2 的。
 - JIT 路径：`test_digest` 不变；JIT 的全部 `engine_*`、`guest_*` 照旧通过。

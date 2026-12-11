@@ -52,6 +52,27 @@ static int has_slot(const GuestWindowTables *window, uint64_t chunk) {
     return delta_of(window, chunk) != GUEST_WINDOW_NO_CHUNK;
 }
 
+// Only these host addresses have entries in the reverse table.
+static const uint64_t host_limit = UINT64_C(1) << GUEST_WINDOW_HOST_BITS;
+
+static int fits_host_window(uint64_t at, uint64_t size) {
+    return at && at < host_limit && size <= host_limit - at;
+}
+
+static uintptr_t reserve_chunked(const GuestWindowHost *host, uint64_t size, uint64_t alignment) {
+    if (size >= host_limit) return 0;
+    uintptr_t at = host->reserve(size, alignment);
+    if (!at || fits_host_window(at, size)) return at;
+    host->release(at, size);
+
+    // The host's default mmap range can be wider than the reverse table. Try aligned reservations
+    // below its limit, without replacing any existing host mappings.
+    uint64_t stride = (size + alignment - 1) & ~(alignment - 1);
+    for (uint64_t candidate = alignment; fits_host_window(candidate, size); candidate += stride)
+        if (!host->reserve_at((uintptr_t)candidate, size)) return (uintptr_t)candidate;
+    return 0;
+}
+
 static void give_slot(GuestWindowTables *window, uint64_t chunk, uintptr_t host) {
     int64_t delta = (int64_t)host - (int64_t)(chunk << window->view.shift);
     int64_t *reverse = &window->reverse[host >> window->view.shift], *forward = &window->delta[chunk];
@@ -66,17 +87,29 @@ int guest_window_chunked_init(GuestWindowTables *window, const GuestWindowHost *
     size_t page = host->page_size;
     if (shift < 21 || shift > 40 || !page || (page & (page - 1))) return -LINUX_EINVAL;
     uint64_t chunk = UINT64_C(1) << shift, chunks = UINT64_C(1) << (GUEST_WINDOW_ADDRESS_BITS - shift);
-    if (take_kept(window, host, shift, (arena + chunk - 1) & ~(chunk - 1))) return 0;
+    uint64_t guest_limit = UINT64_C(1) << GUEST_WINDOW_ADDRESS_BITS;
+    if (arena > guest_limit - chunk) return -LINUX_EINVAL;
+    arena = (arena + chunk - 1) & ~(chunk - 1);
+    if (take_kept(window, host, shift, arena)) return 0;
     uint64_t reverse_bytes = UINT64_C(8) << (GUEST_WINDOW_HOST_BITS - shift);
     uint64_t table_bytes = (reverse_bytes + (chunks + 1) * 8 + page - 1) & ~(uint64_t)(page - 1);
+    uint64_t table_reservation = reverse_bytes + GUEST_WINDOW_DELTA_ENTRIES * 8;
     // Every page of the tables, and the delta table's guard, not made: they fault until they are.
-    uintptr_t tables = host->reserve(reverse_bytes + GUEST_WINDOW_DELTA_ENTRIES * 8, page);
+    uintptr_t tables = host->reserve(table_reservation, page);
+    if (!tables) return -LINUX_ENOMEM;
+    uintptr_t arena_host = reserve_chunked(host, arena + chunk, chunk);
+    if (!arena_host) {
+        host->release(tables, table_reservation);
+        return -LINUX_ENOMEM;
+    }
     uint8_t *ready = host->zeroed(table_bytes / page);
-    arena = (arena + chunk - 1) & ~(chunk - 1);
-    uintptr_t arena_host = host->reserve(arena + chunk, chunk);
-    if (!tables || !ready || !arena_host) return -LINUX_ENOMEM;
+    if (!ready) {
+        host->release(arena_host, arena + chunk);
+        host->release(tables, table_reservation);
+        return -LINUX_ENOMEM;
+    }
     *window = (GuestWindowTables){
-        .view = {.size = UINT64_C(1) << GUEST_WINDOW_ADDRESS_BITS, .delta = (const int64_t *)(tables + reverse_bytes),
+        .view = {.size = guest_limit, .delta = (const int64_t *)(tables + reverse_bytes),
                  .reverse = (const int64_t *)tables, .ready = ready,
                  .page_shift = (unsigned)__builtin_ctzll(page), .shift = shift},
         .host = host,
@@ -93,10 +126,10 @@ int guest_window_chunked_init(GuestWindowTables *window, const GuestWindowHost *
 
 int guest_window_give_slots(GuestWindowTables *window, uint64_t start, uint64_t size) {
     if (!guest_window_chunked(&window->view) || !size) return 0;
+    if (start >= window->view.size || size > window->view.size - start) return -LINUX_ENOMEM;
     uint64_t last = (start + size - 1) >> window->view.shift, chunks = chunk_count(window);
     uint64_t chunk = chunk_bytes(window);
     uint64_t group = window->host->group_bytes > chunk ? window->host->group_bytes >> window->view.shift : 1;
-    if (last >= chunks) return -LINUX_ENOMEM;
     for (uint64_t c = start >> window->view.shift; c <= last; ++c) {
         if (has_slot(window, c)) continue;
         // The chunks of c's group without a slot around it, and those of the range past the group.
@@ -104,12 +137,13 @@ int guest_window_give_slots(GuestWindowTables *window, uint64_t start, uint64_t 
         while (first > (c & ~(group - 1)) && !has_slot(window, first - 1)) --first;
         while (end < chunks && !has_slot(window, end) && (end < ((c | (group - 1)) + 1) || end <= last)) ++end;
         uint64_t count = end - first + (end < chunks && !has_slot(window, end) ? 1 : 0);
+        uint64_t bytes = count * chunk;
         uintptr_t host = 0;
         if (first && has_slot(window, first - 1)) { // after the chunk before them, at its delta
-            uintptr_t want = (uintptr_t)(delta_of(window, first - 1) + (int64_t)(first << window->view.shift));
-            if (!window->host->reserve_at(want, count * chunk)) host = want;
+            uint64_t want = (uint64_t)(delta_of(window, first - 1) + (int64_t)(first << window->view.shift));
+            if (fits_host_window(want, bytes) && !window->host->reserve_at((uintptr_t)want, bytes)) host = (uintptr_t)want;
         }
-        if (!host && !(host = window->host->reserve(count * chunk, chunk))) return -LINUX_ENOMEM;
+        if (!host && !(host = reserve_chunked(window->host, bytes, chunk))) return -LINUX_ENOMEM;
         for (uint64_t i = 0; i < count; ++i) give_slot(window, first + i, host + i * chunk);
         c = end - 1;
     }
