@@ -114,9 +114,16 @@ static void take(int same_cpu) {
     // When running multiple guest processes in-process (--debug window without window-fork=host),
     // freeze and capture all live in-process guests directly via kernel_snapshot_session_save().
     if (gate_engine->inprocess && gate_engine->prepare_process) {
-        KernelProcess *inprocs[SNAPSHOT_SESSION_LIMIT] = {0};
-        KernelTask ctrls[SNAPSHOT_SESSION_LIMIT] = {0};
-        uint32_t inproc_pids[SNAPSHOT_SESSION_LIMIT] = {0};
+        KernelProcess **inprocs = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*inprocs));
+        KernelTask *ctrls = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*ctrls));
+        uint32_t *inproc_pids = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*inproc_pids));
+        SnapshotBuffer *bufs = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*bufs));
+        SnapshotMember *members = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*members));
+        if (!inprocs || !ctrls || !inproc_pids || !bufs || !members) {
+            free(inprocs); free(ctrls); free(inproc_pids); free(bufs); free(members);
+            refuse("out of memory preparing snapshot");
+            return;
+        }
         unsigned inproc_count = 1;
         inprocs[0] = save.process;
         ctrls[0] = (KernelTask){.process = save.process};
@@ -124,7 +131,8 @@ static void take(int same_cpu) {
         for (KernelProcess *kp = gate_engine->inprocess->set.first; kp; kp = kp->set_next) {
             if (kp == save.process || !kp->tasks) continue;
             if (inproc_count >= SNAPSHOT_SESSION_LIMIT) {
-                refuse("the instance has more than 16 live processes");
+                free(inprocs); free(ctrls); free(inproc_pids); free(bufs); free(members);
+                refuse("the instance has too many live processes");
                 return;
             }
             inprocs[inproc_count] = kp;
@@ -143,8 +151,6 @@ static void take(int same_cpu) {
             int same_cpu;
         } ictx = {.procs = inprocs, .ctrls = ctrls, .count = inproc_count, .same_cpu = same_cpu};
         char err_msg[256] = {0};
-        SnapshotBuffer bufs[SNAPSHOT_SESSION_LIMIT] = {0};
-        SnapshotMember members[SNAPSHOT_SESSION_LIMIT] = {0};
         int err = 0;
         for (unsigned i = 0; i < inproc_count && !err; ++i) {
             KernelSnapshotSave msave = {.same_cpu_only = ictx.same_cpu};
@@ -199,6 +205,7 @@ static void take(int same_cpu) {
             kernel_snapshot_resume(&ctrls[i]);
         }
         kernel_current = NULL;
+        free(inprocs); free(ctrls); free(inproc_pids); free(bufs); free(members);
         return;
     }
 
@@ -206,7 +213,7 @@ static void take(int same_cpu) {
     unsigned count = 1;
     if (inst && inst->processes) {
         if (posix_snapshot_collect_live_pids(inst, save.process->pid, pids, &count)) {
-            refuse("the instance has more than 16 live processes");
+            refuse("the instance has too many live processes");
             return;
         }
     } else {
@@ -221,7 +228,13 @@ static void take(int same_cpu) {
     char err_msg[256] = {0};
     int error = 0;
 
-    if (multi) error = posix_snapshot_leader_prepare(inst, same_cpu, pids, count, err_msg, sizeof(err_msg));
+    if (multi) {
+        error = posix_snapshot_leader_prepare(inst, same_cpu, pids, count, err_msg, sizeof(err_msg));
+        if (!error) {
+            count = coord->member_count;
+            for (unsigned i = 0; i < count; ++i) pids[i] = (uint32_t)coord->members[i].pid;
+        }
+    }
 
     if (!error) {
         DarwinSessionSaveCtx ctx = {.inst = inst, .control = &control, .leader_save = &save};
@@ -367,8 +380,16 @@ int darwin_snapshot_capture_file(const DarwinSnapshotEngine *engine, const char 
         return err;
     }
 
-    KernelProcess *inprocs[SNAPSHOT_SESSION_LIMIT] = {0};
-    uint32_t inproc_pids[SNAPSHOT_SESSION_LIMIT] = {0};
+    KernelProcess **inprocs = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*inprocs));
+    uint32_t *inproc_pids = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*inproc_pids));
+    KernelTask *ctrls = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*ctrls));
+    if (!inprocs || !inproc_pids || !ctrls) {
+        free(inprocs); free(inproc_pids); free(ctrls);
+        close(fd);
+        unlink(path);
+        snprintf(message, capacity, "out of memory preparing snapshot");
+        return ENOMEM;
+    }
     unsigned inproc_count = 0;
     if (engine->inprocess && engine->prepare_process) {
         inprocs[inproc_count] = save.process;
@@ -376,6 +397,7 @@ int darwin_snapshot_capture_file(const DarwinSnapshotEngine *engine, const char 
         for (KernelProcess *kp = engine->inprocess->set.first; kp; kp = kp->set_next) {
             if (kp == save.process || !kp->tasks) continue;
             if (inproc_count >= SNAPSHOT_SESSION_LIMIT) {
+                free(inprocs); free(inproc_pids); free(ctrls);
                 close(fd);
                 unlink(path);
                 snprintf(message, capacity, "the instance has more than %u live processes",
@@ -391,8 +413,6 @@ int darwin_snapshot_capture_file(const DarwinSnapshotEngine *engine, const char 
         inproc_count = 1;
     }
 
-    KernelTask ctrls[SNAPSHOT_SESSION_LIMIT];
-    memset(ctrls, 0, sizeof(ctrls));
     for (unsigned i = 0; i < inproc_count; ++i) {
         ctrls[i].process = inprocs[i];
         kernel_current = &ctrls[i];
@@ -408,8 +428,12 @@ int darwin_snapshot_capture_file(const DarwinSnapshotEngine *engine, const char 
         snapshot_writer_release(&writer);
         if (err) snprintf(message, capacity, "%s", save.message[0] ? save.message : "snapshot capture failed");
     } else {
-        SnapshotBuffer bufs[SNAPSHOT_SESSION_LIMIT] = {0};
-        SnapshotMember members[SNAPSHOT_SESSION_LIMIT] = {0};
+        SnapshotBuffer *bufs = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*bufs));
+        SnapshotMember *members = calloc(SNAPSHOT_SESSION_LIMIT, sizeof(*members));
+        if (!bufs || !members) {
+            err = -LINUX_ENOMEM;
+            snprintf(message, capacity, "out of memory preparing session snapshot");
+        }
         for (unsigned i = 0; i < inproc_count && !err; ++i) {
             KernelSnapshotSave msave = {.same_cpu_only = same_cpu};
             darwin_guest_checkpoint_save_process(inprocs[i], &msave);
@@ -442,7 +466,11 @@ int darwin_snapshot_capture_file(const DarwinSnapshotEngine *engine, const char 
             snapshot_writer_release(&sw);
             if (err) snprintf(message, capacity, "cannot write session snapshot");
         }
-        for (unsigned i = 0; i < inproc_count; ++i) free(bufs[i].data);
+        if (bufs) {
+            for (unsigned i = 0; i < inproc_count; ++i) free(bufs[i].data);
+        }
+        free(bufs);
+        free(members);
     }
 
     for (unsigned i = 0; i < inproc_count; ++i) {
@@ -450,6 +478,7 @@ int darwin_snapshot_capture_file(const DarwinSnapshotEngine *engine, const char 
         kernel_snapshot_resume(&ctrls[i]);
     }
     kernel_current = NULL;
+    free(inprocs); free(inproc_pids); free(ctrls);
 
     close(fd);
     if (err) {

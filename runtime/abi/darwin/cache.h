@@ -34,8 +34,12 @@ int darwin_cache_text_mapping(const CacheMapping *request, const DarwinCacheFile
                                size_t count, uint64_t signature_offset);
 
 typedef uint64_t (*DarwinCacheSign)(uint64_t address, uint64_t modifier, int data_key);
+typedef unsigned char *(*DarwinCachePageAt)(void *ctx, uint64_t byte_offset);
 
 int darwin_cache_rebase_v5(unsigned char *segment, size_t size, const unsigned char *info, size_t info_size,
                            uint64_t first, uintptr_t mapped, uint64_t span, DarwinCacheSign sign);
+int darwin_cache_rebase_v5_pages(DarwinCachePageAt page_at, void *ctx, size_t size,
+                                 const unsigned char *info, size_t info_size,
+                                 uint64_t first, uintptr_t mapped, uint64_t span, DarwinCacheSign sign);
 
 #endif

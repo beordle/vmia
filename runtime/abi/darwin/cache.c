@@ -32,13 +32,12 @@ int darwin_cache_text_mapping(const CacheMapping *request, const DarwinCacheFile
     return 0;
 }
 
-int darwin_cache_rebase_v5(unsigned char *segment, size_t size, const unsigned char *info, size_t info_size,
-                          uint64_t first, uintptr_t mapped, uint64_t span,
-                           DarwinCacheSign sign) {
+int darwin_cache_rebase_v5_pages(DarwinCachePageAt page_at, void *ctx, size_t size,
+                                 const unsigned char *info, size_t info_size,
+                                 uint64_t first, uintptr_t mapped, uint64_t span, DarwinCacheSign sign) {
     CacheSlideV5 header;
     const size_t prefix = offsetof(CacheSlideV5, page_start);
     if (info_size < prefix) return -LINUX_ENOEXEC;
-    // Apple packs the successive slide records at two-byte boundaries in __LINKEDIT.
     memcpy(&header, info, prefix);
     if (header.version != 5 || (header.page_size != 4096 && header.page_size != 16384) ||
         header.page_count > (info_size - prefix) / sizeof(uint16_t) ||
@@ -50,7 +49,8 @@ int darwin_cache_rebase_v5(unsigned char *segment, size_t size, const unsigned c
         memcpy(&start_offset, info + prefix + page * sizeof(start_offset), sizeof(start_offset));
         if (start_offset == UINT16_MAX) continue;
         size_t offset = start_offset;
-        unsigned char *start = segment + (size_t)page * header.page_size;
+        unsigned char *start = page_at(ctx, (uint64_t)page * header.page_size);
+        if (!start) return -LINUX_EFAULT;
         for (;;) {
             if (offset > header.page_size - sizeof(uint64_t)) return -LINUX_ENOEXEC;
             unsigned char *location = start + offset;
@@ -75,4 +75,14 @@ int darwin_cache_rebase_v5(unsigned char *segment, size_t size, const unsigned c
         }
     }
     return 0;
+}
+
+static unsigned char *linear_page_at(void *ctx, uint64_t byte_offset) {
+    return (unsigned char *)ctx + byte_offset;
+}
+
+int darwin_cache_rebase_v5(unsigned char *segment, size_t size, const unsigned char *info, size_t info_size,
+                           uint64_t first, uintptr_t mapped, uint64_t span,
+                           DarwinCacheSign sign) {
+    return darwin_cache_rebase_v5_pages(linear_page_at, segment, size, info, info_size, first, mapped, span, sign);
 }

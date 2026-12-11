@@ -39,7 +39,7 @@
 #include "core/instance/process_table.h"
 #include "core/snapshot/snapshot.h"
 
-enum { SNAPSHOT_PROCESS_TABLE_VERSION = 6 };
+enum { SNAPSHOT_PROCESS_TABLE_VERSION = 7 };
 
 // Tables that have never held a user namespace can still be read by a version 1 worker.
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table);

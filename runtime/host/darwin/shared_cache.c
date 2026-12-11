@@ -1,6 +1,7 @@
 #include "shared_cache.h"
 #include "abi/darwin/cache.h"
 #include "darwin_guest.h"
+#include "window_memory.h"
 #include "host/posix/errno_map.h"
 
 #include <dlfcn.h>
@@ -183,6 +184,74 @@ static int map_segments(const GuestMemory *memory, const CacheSegment *segments,
     return 0;
 }
 
+static int copy_guest_to_window(const GuestMemory *memory, DarwinGuestSpace *space, uint64_t src_guest,
+                                uint64_t dst_guest, uint64_t size) {
+    unsigned char buf[16384];
+    uint64_t off = 0;
+    while (off < size) {
+        uint64_t chunk = size - off < sizeof(buf) ? size - off : (uint64_t)sizeof(buf);
+        if (guest_copy_in(memory, src_guest + off, buf, (size_t)chunk)) return -LINUX_EFAULT;
+        void *dst = darwin_space_at(space, dst_guest + off);
+        if (!dst) return -LINUX_EFAULT;
+        uint64_t piece = guest_window_piece(&space->window.view, dst_guest + off, chunk);
+        if (piece < chunk) chunk = piece;
+        if (!chunk) return -LINUX_EFAULT;
+        memcpy(dst, buf, (size_t)chunk);
+        off += chunk;
+    }
+    return 0;
+}
+
+static int map_segments_window(DarwinGuestSpace *space, const GuestMemory *memory, const CacheSegment *segments,
+                               size_t count, uint64_t guest_base, uint64_t first, uint64_t span) {
+    for (size_t i = 0; i < count; ++i) {
+        const CacheMapping *map = &segments[i].mapping;
+        int prot = host_permissions(map->init_prot) | ((map->slide_size || segments[i].fd < 0) ? PROT_WRITE : 0);
+        int flags = MAP_FIXED | MAP_PRIVATE | (segments[i].fd < 0 ? MAP_ANON : 0);
+        uint64_t seg_guest = guest_base + (map->address - first);
+        off_t offset = segments[i].fd < 0 ? 0 : (off_t)map->file_offset;
+        if (darwin_space_map(space, (void *)(uintptr_t)seg_guest, map->size, prot, flags,
+                             segments[i].fd, offset) == MAP_FAILED)
+            return -darwin_linux_errno(errno);
+        if (segments[i].fd < 0) {
+            int err = copy_guest_to_window(memory, space, map->file_offset, seg_guest, map->size);
+            if (err) return err;
+        }
+    }
+    MmSpace mm = darwin_space_mm(space);
+    for (size_t i = 0; i < count; ++i) {
+        const CacheMapping *map = &segments[i].mapping;
+        uint64_t seg_guest = guest_base + (map->address - first);
+        if (map->slide_size) {
+            int info_mapped = 0;
+            for (size_t j = 0; j < count; ++j) {
+                const CacheMapping *file = &segments[j].mapping;
+                if (segments[j].fd >= 0 && (file->init_prot & VM_PROT_READ) &&
+                    map->slide_address >= file->address && map->slide_size <= file->size &&
+                    map->slide_address - file->address <= file->size - map->slide_size) {
+                    info_mapped = 1;
+                    break;
+                }
+            }
+            if (!info_mapped) return -LINUX_ENOEXEC;
+            uint64_t info_guest = guest_base + (map->slide_address - first);
+            if (guest_window_piece(&space->window.view, seg_guest, map->size) < map->size ||
+                guest_window_piece(&space->window.view, info_guest, map->slide_size) < map->slide_size)
+                return -LINUX_ENOMEM;
+            unsigned char *target = (unsigned char *)darwin_space_at(space, seg_guest);
+            const unsigned char *info = (const unsigned char *)darwin_space_at(space, info_guest);
+            int error = darwin_cache_rebase_v5(target, map->size, info, map->slide_size,
+                                               first, guest_base, span, sign_cache_pointer);
+            if (error) return error;
+        }
+        if ((map->slide_size || segments[i].fd < 0)) {
+            int error = mm.host->protect(&mm, seg_guest, map->size, guest_permissions(map->init_prot));
+            if (error) return error;
+        }
+    }
+    return 0;
+}
+
 int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t file_count,
                             uint64_t mappings, size_t count, uint64_t *base, int *protected_code) {
     CacheSegment *segments = calloc(count, sizeof(*segments));
@@ -191,8 +260,10 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
     CacheProvenance provenance = {.enforcing = (protected_code || trace >= 0) && host_protects_system_files()};
     int error = read_segments(memory, files, file_count, mappings, count, segments, &provenance);
     unsigned char *mapping = MAP_FAILED;
+    uint64_t guest_base = 0;
     uint64_t first = 0, span = 0;
     GuestRegion *regions = NULL;
+    DarwinGuestSpace *window_space = memory->window ? (DarwinGuestSpace *)memory : NULL;
     if (!error) {
         first = segments[0].mapping.address;
         const CacheMapping *last = &segments[count - 1].mapping;
@@ -205,14 +276,25 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
         }
     }
     if (!error) {
-        // Keep the guest cache separate from the worker's own library mappings. The guest dyld
-        // learns the resulting slide through shared_region_check_np.
-        mapping = mmap((void *)UINT64_C(0x3000000000), span, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (mapping == MAP_FAILED) error = -darwin_linux_errno(errno);
-        else error = map_segments(memory, segments, count, mapping, first, span);
+        if (window_space) {
+            // Deterministic 4 GiB-aligned guest VA inside the unified 47-bit GuestWindow
+            // (well above xzone_malloc 16..63 GiB and below MM_ARENA/stack).
+            guest_base = UINT64_C(0x3000000000);
+            error = map_segments_window(window_space, memory, segments, count, guest_base, first, span);
+        } else {
+            // Keep the guest cache separate from the worker's own library mappings. The guest dyld
+            // learns the resulting slide through shared_region_check_np.
+            mapping = mmap((void *)UINT64_C(0x3000000000), span, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (mapping == MAP_FAILED) error = -darwin_linux_errno(errno);
+            else {
+                guest_base = (uintptr_t)mapping;
+                error = map_segments(memory, segments, count, mapping, first, span);
+            }
+        }
     }
     if (error) {
-        if (mapping != MAP_FAILED) munmap(mapping, span);
+        if (window_space && guest_base) darwin_space_unmap(window_space, (void *)(uintptr_t)guest_base, span);
+        else if (mapping != MAP_FAILED) munmap(mapping, span);
         free(regions);
     } else {
         size_t used = memory->region_count;
@@ -221,23 +303,61 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
         for (size_t i = 0; i < count; ++i) {
             const CacheMapping *map = &segments[i].mapping;
             if (map->address > next)
-                regions[used++] = (GuestRegion){.start = {(uintptr_t)mapping + next - first},
+                regions[used++] = (GuestRegion){.start = {guest_base + next - first},
                                                .size = map->address - next};
-            regions[used++] = (GuestRegion){.start = {(uintptr_t)mapping + map->address - first},
+            regions[used++] = (GuestRegion){.start = {guest_base + map->address - first},
                                            .size = map->size, .permissions = guest_permissions(map->init_prot)};
             next = map->address + map->size;
         }
         free(memory->regions);
         memory->regions = regions;
         memory->region_count = used;
+        KernelProcess *proc = darwin_guest_process();
+        if (proc) proc->darwin.cache_backing_count = 0;
         for (size_t i = 0; i < count; ++i) {
             const CacheMapping *map = &segments[i].mapping;
             unsigned perms = guest_permissions(map->init_prot);
             if ((perms & (GUEST_EXEC | GUEST_WRITE)) == GUEST_EXEC && segments[i].fd >= 0)
-                darwin_guest_notify_mapped_file(memory, (uintptr_t)mapping + map->address - first, map->size,
+                darwin_guest_notify_mapped_file(memory, guest_base + map->address - first, map->size,
                                                 map->file_offset, segments[i].fd);
+            if (proc && !(perms & GUEST_WRITE) && segments[i].fd >= 0 &&
+                proc->darwin.cache_backing_count < DARWIN_CACHE_BACKINGS_MAX) {
+                char fpath[1024] = "";
+                if (fcntl(segments[i].fd, F_GETPATH, fpath) == 0 && fpath[0] == '/' && strlen(fpath) < 256) {
+                    DarwinCacheBacking *b = &proc->darwin.cache_backings[proc->darwin.cache_backing_count];
+                    memset(b, 0, sizeof(*b));
+                    b->guest_start = guest_base + map->address - first;
+                    b->size = map->size;
+                    b->file_offset = map->file_offset;
+                    snprintf(b->path, sizeof(b->path), "%s", fpath);
+                    int ok = 1;
+                    if (map->slide_size) {
+                        ok = 0;
+                        for (size_t j = 0; j < count; ++j) {
+                            const CacheMapping *file = &segments[j].mapping;
+                            if (segments[j].fd >= 0 && (file->init_prot & VM_PROT_READ) &&
+                                map->slide_address >= file->address && map->slide_size <= file->size &&
+                                map->slide_address - file->address <= file->size - map->slide_size) {
+                                char spath[1024] = "";
+                                if (fcntl(segments[j].fd, F_GETPATH, spath) == 0 && spath[0] == '/' &&
+                                    strlen(spath) < 256) {
+                                    b->slide_info_offset = file->file_offset + (map->slide_address - file->address);
+                                    b->slide_info_size = map->slide_size;
+                                    b->cache_first = first;
+                                    b->cache_guest_base = guest_base;
+                                    b->cache_span = span;
+                                    snprintf(b->slide_info_path, sizeof(b->slide_info_path), "%s", spath);
+                                    ok = 1;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if (ok) proc->darwin.cache_backing_count++;
+                }
+            }
         }
-        *base = (uintptr_t)mapping;
+        *base = guest_base;
         if (protected_code)
             *protected_code = provenance.has_text && provenance.files == provenance.protected_files;
         if (trace >= 0)

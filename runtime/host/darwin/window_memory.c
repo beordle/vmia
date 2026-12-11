@@ -355,6 +355,12 @@ static int window_map(const MmSpace *space, uint64_t start, uint64_t size, unsig
                       const MmSource *source, uint64_t offset) {
     int fd = source ? (int)source->host_file : -1;
     if (source && fd < 0) return -LINUX_ENOTSUP;
+    // Lazy chunk-slot allocation for PROT_NONE anonymous reservations in a chunked window:
+    // unbacked chunks already fault on access (zero host VA / RAM), while any already-backed
+    // sub-range is reset to PROT_NONE via unmap_range(). Promoting to readable/writable via
+    // window_protect() or overwriting via MAP_FIXED allocates chunk slots on demand.
+    if (!access && fd < 0 && !(flags & MM_SHARED) && owner(space)->kind == DARWIN_SPACE_CHUNKED)
+        return unmap_range(owner(space), start, size);
     int native = (flags & MM_SHARED ? MAP_SHARED : MAP_PRIVATE) | (fd < 0 ? MAP_ANON : 0);
     return map_range(owner(space), start, size, host_protection(access), native, fd, (off_t)offset);
 }
@@ -364,8 +370,13 @@ static int window_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
 }
 
 static int window_protect(const MmSpace *space, uint64_t start, uint64_t size, unsigned access) {
+    DarwinGuestSpace *self = owner(space);
+    if (access && self->kind == DARWIN_SPACE_CHUNKED) {
+        int error = guest_window_give_slots(&self->window, start, size);
+        if (error) return error;
+    }
     int protection = host_protection(access);
-    return guest_window_each_piece(&owner(space)->window.view, start, size, protect_piece, &protection);
+    return guest_window_each_piece(&self->window.view, start, size, protect_piece, &protection);
 }
 
 static int window_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64_t flags) {
@@ -407,15 +418,38 @@ static int window_share(const MmSpace *space, uint64_t start, uint64_t size, uns
 static int window_untouched(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
     enum { MOST = 1024 };
     uint64_t page = space->memory->page_size, host_page = window_host.page_size;
-    uintptr_t host = guest_window_host(&owner(space)->window.view, start);
-    uintptr_t first = host & ~(uintptr_t)(host_page - 1);
-    uintptr_t end = (host + (uintptr_t)size + (uintptr_t)host_page - 1) & ~(uintptr_t)(host_page - 1);
+    if (!page || !host_page) return -LINUX_EINVAL;
     char vector[MOST];
-    if (!page || (end - first) / host_page > MOST) return -LINUX_EINVAL; // the caller copies every page
-    if (mincore((void *)first, end - first, vector)) return -linux_errno_from_posix(errno);
-    for (uint64_t i = 0; i < size / page; ++i) {
-        char state = vector[(host + i * page - first) / host_page];
-        map[i] = !(state & (MINCORE_INCORE | MINCORE_PAGED_OUT));
+    uint64_t total_pages = size / page;
+    uint64_t done = 0;
+    while (done < total_pages) {
+        uint64_t guest = start + done * page;
+        uint64_t piece_bytes = guest_window_piece(&owner(space)->window.view, guest, (total_pages - done) * page);
+        uint64_t piece_pages = piece_bytes / page;
+        if (!piece_pages) {
+            // Unbacked chunk in DARWIN_SPACE_CHUNKED: guaranteed untouched.
+            uint64_t step = total_pages - done;
+            uint64_t chunk_sz = owner(space)->shift ? (UINT64_C(1) << owner(space)->shift) : page;
+            uint64_t to_boundary = (chunk_sz - (guest & (chunk_sz - 1))) / page;
+            if (to_boundary && to_boundary < step) step = to_boundary;
+            memset(map + done, 1, (size_t)step);
+            done += step;
+            continue;
+        }
+        uint64_t batch = piece_pages < MOST ? piece_pages : MOST;
+        uintptr_t host = guest_window_host(&owner(space)->window.view, guest);
+        uintptr_t first = host & ~(uintptr_t)(host_page - 1);
+        uintptr_t end = (host + (uintptr_t)(batch * page) + (uintptr_t)host_page - 1) & ~(uintptr_t)(host_page - 1);
+        while ((end - first) / host_page > MOST && batch > 1) {
+            batch /= 2;
+            end = (host + (uintptr_t)(batch * page) + (uintptr_t)host_page - 1) & ~(uintptr_t)(host_page - 1);
+        }
+        if (mincore((void *)first, end - first, vector)) return -linux_errno_from_posix(errno);
+        for (uint64_t i = 0; i < batch; ++i) {
+            char state = vector[(host + i * page - first) / host_page];
+            map[done + i] = !(state & (MINCORE_INCORE | MINCORE_PAGED_OUT));
+        }
+        done += batch;
     }
     return 0;
 }

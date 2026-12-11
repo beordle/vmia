@@ -515,6 +515,7 @@ enum {
 };
 unsigned guest_file_guard_flags(const GuestFileDescription *file);
 uint64_t guest_file_guard(const GuestFileDescription *file);
+void guest_file_set_guard(GuestFileDescription *file, uint64_t guard, unsigned flags);
 int guest_file_nosigpipe(const GuestFileDescription *file);
 void guest_file_set_nosigpipe(GuestFileDescription *file, int enabled);
 int guest_fd_add_guarded(GuestFdTable *table, GuestFdResource resource, uint64_t guard, unsigned guard_flags);

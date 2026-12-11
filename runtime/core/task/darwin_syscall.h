@@ -259,8 +259,25 @@ enum DarwinPlatformCode {
     DARWIN_PLATFORM_CODE_UNKNOWN, DARWIN_PLATFORM_CODE_EXEC, DARWIN_PLATFORM_CODE_VERIFIED,
 };
 
+enum { DARWIN_CACHE_BACKINGS_MAX = 256 };
+
+typedef struct {
+    uint64_t guest_start;
+    uint64_t size;
+    uint64_t file_offset;
+    uint64_t slide_info_offset;
+    uint64_t slide_info_size;
+    uint64_t cache_first;
+    uint64_t cache_guest_base;
+    uint64_t cache_span;
+    char path[256];
+    char slide_info_path[256];
+} DarwinCacheBacking;
+
 typedef struct {
     uint64_t shared_cache_base;
+    DarwinCacheBacking cache_backings[DARWIN_CACHE_BACKINGS_MAX];
+    uint32_t cache_backing_count;
     enum DarwinPlatformCode platform_code;
     uint32_t next_port, host_refs, bootstrap_refs;
     DarwinBootstrapPort bootstrap;
@@ -341,6 +358,7 @@ int kernel_darwin_ingest_mach(struct KernelTask *task, const DarwinHost *darwin,
                               uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity);
 void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue);
 void kernel_darwin_snapshot_save(struct SnapshotWriter *out, const struct KernelProcess *process);
-int kernel_darwin_snapshot_restore(struct SnapshotReader *in, struct KernelProcess *process);
+int kernel_darwin_snapshot_restore(struct SnapshotReader *in, struct KernelProcess *process,
+                                   struct KernelTask *const *tasks, size_t task_count);
 
 #endif

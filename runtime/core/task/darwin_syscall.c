@@ -3444,10 +3444,12 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
         int64_t sleep_at = wake_at;
         int64_t poll_at = kernel_clock_monotonic_ns() + 5000000LL;
         if (sleep_at < 0 || poll_at < sleep_at) sleep_at = poll_at;
+        if (atomic_load_explicit(&task->process->freezing, memory_order_acquire)) {
+            result = -LINUX_ERESTARTNOINTR;
+            break;
+        }
         kernel_darwin_wait_unlock(kernel_current, darwin);
-        int woke = (options & 0x400u)
-            ? kernel_blocker_wait_interruptible(&wait.blocker, sleep_at)
-            : kernel_blocker_wait_until(&wait.blocker, sleep_at);
+        int woke = kernel_blocker_wait_interruptible(&wait.blocker, sleep_at);
         kernel_darwin_wait_lock(kernel_current, darwin);
         darwin_process_remote_maps(task, darwin);
         if (wait.result) { result = wait.result; break; }
@@ -3457,11 +3459,17 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
             result = kernel_darwin_receive_message(task, darwin, ready, address, capacity, options, &size);
             break;
         }
+        if (atomic_load_explicit(&task->process->freezing, memory_order_acquire)) {
+            result = -LINUX_ERESTARTNOINTR;
+            break;
+        }
         if (woke == -LINUX_ETIMEDOUT && deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) {
             result = MACH_RECEIVE_TIMED_OUT;
             break;
         }
-        if (woke && woke != -LINUX_ETIMEDOUT) { result = MACH_RECEIVE_INTERRUPTED; break; }
+        if (woke && woke != -LINUX_ETIMEDOUT) {
+            if (options & 0x400u) { result = MACH_RECEIVE_INTERRUPTED; break; }
+        }
     }
     if (wait.result != MACH_RECEIVE_PORT_DIED) {
         DarwinMachWait **entry = &port->receivers;
@@ -3656,7 +3664,10 @@ static int darwin_semaphore_wait(const DarwinHost *darwin, DarwinPort *port, int
         DarwinSemaphoreWait **entry = &port->waiters;
         while (*entry != &wait) entry = &(*entry)->next;
         *entry = wait.next;
-        wait.result = status == -LINUX_ETIMEDOUT ? DARWIN_KERN_OPERATION_TIMED_OUT : DARWIN_KERN_ABORTED;
+        wait.result = status == -LINUX_ETIMEDOUT ? DARWIN_KERN_OPERATION_TIMED_OUT
+                    : (kernel_current && atomic_load_explicit(&kernel_current->process->freezing, memory_order_acquire))
+                          ? -LINUX_ERESTARTNOINTR
+                          : DARWIN_KERN_ABORTED;
     }
     kernel_blocker_destroy(&wait.blocker);
     return wait.result;
@@ -4850,14 +4861,14 @@ static int darwin_map_anonymous(KernelTask *task, const DarwinHost *darwin,
         return DARWIN_KERN_INVALID_ADDRESS;
     uint64_t address = request->address;
     if (!flags && !mm_range_free(memory, address, size)) return DARWIN_KERN_NO_SPACE;
-    const int exact = !flags && darwin->reserve_guard_at && darwin->release_guard_at;
+    const int exact = !flags && !memory->window && darwin->reserve_guard_at && darwin->release_guard_at;
     if (exact) {
         int result = darwin->reserve_guard_at(memory, address, size);
         if (result) return result;
     } else {
         // With a hint, a host can return a different address without replacing any mapping.
-        GuestSyscall map = {.number = 222, .args = {address, size, 0,
-                                                  2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
+        uint64_t map_flags = 2 | LINUX_MAP_ANONYMOUS | (!flags && memory->window ? DARWIN_MAP_FIXED : 0);
+        GuestSyscall map = {.number = 222, .args = {address, size, 0, map_flags, UINT64_MAX, 0}};
         int64_t mapped = kernel_darwin_linux_syscall(task, &map).value;
         if (mapped < 0) return DARWIN_KERN_NO_SPACE;
         if (!flags && (uint64_t)mapped != address) {
@@ -10989,20 +11000,9 @@ static void darwin_inherit_registered(DarwinAbiState *state, uint32_t handles[3]
 }
 
 static void darwin_restore_registered(DarwinAbiState *state, KernelChannels *channels, const uint32_t handles[3]) {
-    // After a host fork, free the child's copied wrappers without releasing
-    // receive holds or display attachments owned by the parent.
-    for (size_t i = 0; i < state->port_slots; ++i) {
-        DarwinPort *port = darwin_port_at(state, i);
-        free(port->members);
-        while (port->messages) {
-            DarwinMachPacket *packet = port->messages;
-            port->messages = packet->next;
-            free(packet->forwarded);
-            free(packet);
-        }
-    }
-    for (size_t i = 0; i < (state->port_slots + DARWIN_PORT_PAGE - 1) / DARWIN_PORT_PAGE; ++i)
-        free(state->port_pages[i]);
+    // After a multithreaded host fork, never call free() on the parent's copied port_pages or
+    // packets (not async-signal-safe and can abort/deadlock on host malloc locks). Drop the
+    // copied pointers cleanly without touching parent-owned channels or host malloc.
     kernel_darwin_surface_forget(state, 0);
     *state = (DarwinAbiState){.channels = channels};
     for (size_t i = 0; i < 3; ++i)
@@ -11222,7 +11222,8 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
     snapshot_end(out);
 }
 
-int kernel_darwin_snapshot_restore(SnapshotReader *in, KernelProcess *process) {
+int kernel_darwin_snapshot_restore(SnapshotReader *in, KernelProcess *process,
+                                   KernelTask *const *tasks, size_t task_count) {
     if (!in || !process) return 0;
     DarwinAbiState *st = &process->darwin;
     kernel_darwin_abi_init(process);
@@ -11361,6 +11362,10 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, KernelProcess *process) {
         uint32_t idx = snapshot_get_u32(in);
         if (idx >= DARWIN_WORKQ_EVENTS_MAX || in->error) return -LINUX_EINVAL;
         snapshot_get_bytes(in, &wq->events[idx], sizeof(wq->events[idx]));
+        if (wq->events[idx].event.filter == -8) { // EVFILT_MACHPORT: resync pending with restored queue
+            const DarwinPort *port = kernel_darwin_receive_port(st, (uint32_t)wq->events[idx].event.ident);
+            wq->events[idx].pending = (port && port->message_count) ? 1u : 0u;
+        }
     }
     kernel_darwin_workqueue_rebuild_index(wq);
     uint32_t tcount = snapshot_get_u32(in);
@@ -11375,19 +11380,31 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, KernelProcess *process) {
         uint32_t vch = snapshot_get_u32(in);
         uint32_t rp = snapshot_get_u32(in);
         uint32_t em = snapshot_get_u32(in);
-        for (KernelTask *t = process->tasks; t; t = t->next_task) {
-            if (t->tid == tid) {
-                t->darwin.stack_bottom = sb;
-                t->darwin.pthread = pt;
-                t->darwin.workloop = wl;
-                t->darwin.self_port = sp;
-                t->darwin.special_reply_port = srp;
-                t->darwin.priority = prio;
-                t->darwin.voucher = vch;
-                t->darwin.restart_pending = rp;
-                t->darwin.event_manager = em;
+        KernelTask *matched = NULL;
+        for (size_t j = 0; j < task_count; ++j) {
+            if (tasks[j] && tasks[j]->tid == tid) {
+                matched = tasks[j];
                 break;
             }
+        }
+        if (!matched) {
+            for (KernelTask *t = process->tasks; t; t = t->next_task) {
+                if (t->tid == tid) {
+                    matched = t;
+                    break;
+                }
+            }
+        }
+        if (matched) {
+            matched->darwin.stack_bottom = sb;
+            matched->darwin.pthread = pt;
+            matched->darwin.workloop = wl;
+            matched->darwin.self_port = sp;
+            matched->darwin.special_reply_port = srp;
+            matched->darwin.priority = prio;
+            matched->darwin.voucher = vch;
+            matched->darwin.restart_pending = rp;
+            matched->darwin.event_manager = em;
         }
     }
     st->mach_poll_dirty = 1;

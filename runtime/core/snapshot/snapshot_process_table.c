@@ -58,13 +58,30 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
         snapshot_put_u32(out, (uint32_t)record->darwin_responsible_pid);
         snapshot_put_u64(out, record->darwin_responsible_identity);
     }
-    if (record->parent_tid || record->leader_exited || record->children_user_ns || record->children_system_ns) {
+    if (version >= 7) {
         snapshot_put_u32(out, (uint32_t)record->parent_tid);
         snapshot_put_u32(out, record->leader_exited);
-    }
-    if (record->children_user_ns || record->children_system_ns) {
         snapshot_put_u64(out, record->children_user_ns);
         snapshot_put_u64(out, record->children_system_ns);
+        snapshot_put_u32(out, record->pid_namespace);
+        for (size_t d = 0; d < KERNEL_PID_NS_DEPTH; ++d) {
+            snapshot_put_u16(out, record->ns_pid[d]);
+            snapshot_put_u16(out, record->ns_pgid[d]);
+            snapshot_put_u16(out, record->ns_sid[d]);
+        }
+        snapshot_put_bytes(out, &record->darwin_coalitions, sizeof(record->darwin_coalitions));
+        snapshot_put_u16(out, record->darwin_sandbox);
+        snapshot_put_u8(out, record->darwin_platform_binary);
+        snapshot_put_bytes(out, record->darwin_executable_uuid, sizeof(record->darwin_executable_uuid));
+    } else {
+        if (record->parent_tid || record->leader_exited || record->children_user_ns || record->children_system_ns) {
+            snapshot_put_u32(out, (uint32_t)record->parent_tid);
+            snapshot_put_u32(out, record->leader_exited);
+        }
+        if (record->children_user_ns || record->children_system_ns) {
+            snapshot_put_u64(out, record->children_user_ns);
+            snapshot_put_u64(out, record->children_system_ns);
+        }
     }
     snapshot_close_record(out, opened);
 }
@@ -108,6 +125,10 @@ static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces 
 }
 
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
+    if ((table->flags & KERNEL_PID_TABLE_DARWIN_BOOT) || table->darwin_init || table->last_darwin_coalition)
+        return 7;
+    for (size_t i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i)
+        if (table->darwin_sandbox_policies[i].references) return 7;
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (table->records[i].darwin_responsible_identity) return 6;
     if (table->darwin_mempath[0]) return 5;
@@ -118,15 +139,10 @@ uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
 }
 
 void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable *table) {
-    if (table->last_darwin_coalition || user_namespace_references(table)) {
+    if (user_namespace_references(table)) {
         out->error = -LINUX_ENOTSUP;
         return;
     }
-    for (size_t i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i)
-        if (table->darwin_sandbox_policies[i].references) {
-            out->error = -LINUX_ENOTSUP;
-            return;
-        }
     uint32_t version = kernel_snapshot_process_table_version(table);
     snapshot_put_u32(out, table->standard_uid);
     snapshot_put_u32(out, table->standard_gid);
@@ -157,6 +173,15 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
     }
     if (version >= 5) snapshot_put_string(out, table->darwin_mempath);
     if (version >= 2) put_user_namespaces(out, &table->user_namespaces);
+    if (version >= 7) {
+        snapshot_put_u32(out, (uint32_t)table->darwin_init);
+        snapshot_put_u64(out, table->darwin_init_identity);
+        snapshot_put_u32(out, table->darwin_sandbox_schema);
+        snapshot_put_u64(out, table->last_darwin_coalition);
+        snapshot_put_bytes(out, table->pid_namespaces, sizeof(table->pid_namespaces));
+        snapshot_put_bytes(out, table->darwin_coalitions, sizeof(table->darwin_coalitions));
+        snapshot_put_bytes(out, table->darwin_sandbox_policies, sizeof(table->darwin_sandbox_policies));
+    }
 }
 
 // A string of at most `capacity - 1` bytes into a fixed field of `capacity`, NUL-padded.
@@ -223,13 +248,30 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
                 !!record->darwin_responsible_pid != !!record->darwin_responsible_identity)
                 in->error = -LINUX_EINVAL;
         }
-        if (snapshot_more(in)) {
+        if (version >= 7) {
             record->parent_tid = (int32_t)snapshot_get_u32(in);
             record->leader_exited = snapshot_get_u32(in);
-        }
-        if (snapshot_more(in)) {
             record->children_user_ns = snapshot_get_u64(in);
             record->children_system_ns = snapshot_get_u64(in);
+            record->pid_namespace = snapshot_get_u32(in);
+            for (size_t d = 0; d < KERNEL_PID_NS_DEPTH; ++d) {
+                record->ns_pid[d] = snapshot_get_u16(in);
+                record->ns_pgid[d] = snapshot_get_u16(in);
+                record->ns_sid[d] = snapshot_get_u16(in);
+            }
+            snapshot_get_bytes(in, &record->darwin_coalitions, sizeof(record->darwin_coalitions));
+            record->darwin_sandbox = snapshot_get_u16(in);
+            record->darwin_platform_binary = snapshot_get_u8(in);
+            snapshot_get_bytes(in, record->darwin_executable_uuid, sizeof(record->darwin_executable_uuid));
+        } else {
+            if (snapshot_more(in)) {
+                record->parent_tid = (int32_t)snapshot_get_u32(in);
+                record->leader_exited = snapshot_get_u32(in);
+            }
+            if (snapshot_more(in)) {
+                record->children_user_ns = snapshot_get_u64(in);
+                record->children_system_ns = snapshot_get_u64(in);
+            }
         }
     }
 }
@@ -484,7 +526,7 @@ static int get_user_namespaces(SnapshotReader *in, KernelPidTable *table) {
         get_id_map(in, &ns.gid_map);
         if (in->error || ns.id > last || ns.id <= store->last || kernel_userns_import(store, &ns)) return -LINUX_EINVAL;
     }
-    if (in->error || snapshot_more(in)) return -LINUX_EINVAL;
+    if (in->error) return -LINUX_EINVAL;
     store->last = last;
     return user_namespace_references(table);
 }
@@ -504,6 +546,24 @@ int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, Kern
         if ((error = in->error)) *why = "the guest Jetsam properties path is damaged";
     }
     if (!error && version >= 2 && (error = get_user_namespaces(in, table))) *why = "user namespaces are damaged";
+    if (!error && version >= 7) {
+        table->darwin_init = (int32_t)snapshot_get_u32(in);
+        table->darwin_init_identity = snapshot_get_u64(in);
+        table->darwin_sandbox_schema = snapshot_get_u32(in);
+        table->last_darwin_coalition = snapshot_get_u64(in);
+        snapshot_get_bytes(in, table->pid_namespaces, sizeof(table->pid_namespaces));
+        snapshot_get_bytes(in, table->darwin_coalitions, sizeof(table->darwin_coalitions));
+        snapshot_get_bytes(in, table->darwin_sandbox_policies, sizeof(table->darwin_sandbox_policies));
+        uint32_t max_ns = 0;
+        for (size_t ns = 0; ns < KERNEL_PID_NAMESPACES; ++ns)
+            if (table->pid_namespaces[ns].id > max_ns) max_ns = table->pid_namespaces[ns].id;
+        __atomic_store_n(&table->last_pid_namespace, max_ns, __ATOMIC_RELEASE);
+        if ((error = in->error)) *why = "the Darwin boot process table state is damaged";
+    }
+    if (!error && snapshot_more(in)) {
+        *why = "trailing bytes in process table";
+        return -LINUX_EINVAL;
+    }
     if (error) return error;
     error = kernel_ptable_restore_identities(table);
     if (error) *why = "its process identity counter is invalid";
