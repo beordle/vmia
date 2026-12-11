@@ -255,7 +255,6 @@ static int ready(KernelSchedThread *thread) {
 static void stop_locked(KernelSched *sched, KernelSchedThread *thread, KernelThreadState state) {
     KernelTask *task = thread->task;
     thread->state = state;
-    thread->signals_seen = signal_events(task);
     thread->due = 0;
     int64_t deadline = state == KERNEL_THREAD_HELD ? thread->hold.deadline_ns : task->park.deadline_ns;
     if (deadline >= 0) timer_add_locked(sched, &thread->timer, deadline, thread_due);
@@ -397,6 +396,8 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
         thread->blocked = 0;
     }
     atomic_fetch_add_explicit(&sched->slices, 1, memory_order_relaxed);
+    // Catch a signal arriving after a syscall checks for it but before the thread joins the wait list.
+    thread->signals_seen = signal_events(task);
     KernelSliceEnd end = sched->run(sched->run_context, thread);
     if ((end == KERNEL_SLICE_PARKED || end == KERNEL_SLICE_HELD) && !thread->blocked) {
         kernel_block_begin(task);
