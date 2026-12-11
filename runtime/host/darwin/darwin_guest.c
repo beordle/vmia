@@ -306,6 +306,10 @@ DarwinGuestThread *darwin_guest_thread_find(int32_t tid) {
 }
 
 void darwin_guest_kick(DarwinGuestThread *thread) {
+    if (signal_engine && signal_engine->kick) {
+        signal_engine->kick(thread);
+        return;
+    }
     darwin_futex_interrupt_tid((uint32_t)thread->tid);
     if (!atomic_exchange_explicit(&thread->kicked, 1, memory_order_acq_rel)) pthread_kill(thread->host, SIGURG);
 }
