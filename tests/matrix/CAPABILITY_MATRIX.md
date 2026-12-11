@@ -14,10 +14,10 @@ Legend:
 
 | Capability | Linux amd64 | Linux arm64 | macOS arm64 (`shadow`) | macOS arm64 (`hv`) | macOS Rosetta (`amd64`) | iOS arm64 (`threaded`) | Windows x64 (`amd64`) | Windows arm64 (`arm64`) | WASM (`amd64`) | WASM (`arm64`) | Verification Task (`moon.yml`) |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | --- |
-| **1. Build & Link (`-Werror`)** | ✅ (`build_linux.sh`) | ✅ (`--arch aarch64`) | ✅ (`build_macos.sh`) | ✅ (`build_macos.sh` + `hv.plist`) | ✅ (`build_macos_rosetta.sh`) | ✅ (`build_ios.sh --xcframework`) | ✅ (`build_windows.sh`) | 🟡 (`--arch aarch64`) | ✅ (`build_wasm.sh`) | ✅ (`--arch aarch64`) | `moon run vmia:build-all vmia:build-ios-xcframework` |
+| **1. Build & Link (`-Werror`)** | ✅ (`build_linux.sh`) | ✅ (`--arch aarch64`) | ✅ (`build_macos.sh`) | ✅ (`build_macos.sh` + `hv.plist`) | ✅ (`build_macos_rosetta.sh`) | ✅ (`build_ios.sh --xcframework`) | ✅ (`build_windows.sh`) | 🟡 (`--arch aarch64`) | ✅ (`vmia.wasm` unified) | ✅ (`vmia.wasm` unified) | `moon run vmia:build-all vmia:build-ios-xcframework` |
 | **2. Smoke (`busybox` ELF)** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ | ✅ | ✅ (iOS Sim no-JIT; device 🟡) | 🟡 (Wine `S` ✅) | 🟡 | ✅ (Node/Browser) | ✅ (Node/Browser) | `live-linux-*-qemu` / `live-macos` / `live-ios-sim` / `live-wasm*-node` |
 | **3. `fork` + `pipe` + `execve`** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ (multi-`TTBR0_EL1`) | ✅ | ✅ (iOS Sim in-proc) | 🟡 (Wine `S` ✅) | 🟡 | ✅ (in-proc) | ✅ (in-proc) | `fork+exec` / `live-wasm*-node` |
-| **4. Threads (`pthread`/TLS/`mprotect`)** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ (M:N `hv_vcpu` pool) | ✅ | ✅ (iOS Sim 4 threads) | 🟡 (Wine `S` ✅) | 🟡 | ✅ (`vmia-mt` M:N; `vmia` ⚠️ M:1) | ✅ (`vmia-aarch64-mt` M:N; `vmia-aarch64` ⚠️ M:1) | `threads` / `live-wasm*-mt-node` |
+| **4. Threads (`pthread`/TLS/`mprotect`)** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ (M:N `hv_vcpu` pool) | ✅ | ✅ (iOS Sim 4 threads) | 🟡 (Wine `S` ✅) | 🟡 | ✅ (`vmia-mt` M:N; `vmia` ⚠️ M:1) | ✅ (`vmia-mt` M:N; `vmia` ⚠️ M:1) | `threads` / `live-wasm*-mt-node` |
 | **5. Rootfs Pack (`--root *.pack` / `:ro`)** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ | ✅ | ✅ (iOS Sim) | 🟡 | 🟡 | ✅ | ✅ | `live-darwin-pack` / `live-linux-*-qemu` / `live-ios-sim` |
 | **6. Empty Root (`--empty-root`)** | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 | 🟡 | 🟡 | ❌ | ❌ | `RunHost.empty_root` |
 | **7. Local Snapshot / Restore** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ (`sh`↔`hv`) | ✅ (`hv`↔`sh`) | ✅ | ✅ (iOS Sim `vmia_ios_snapshot`) | 🟡 (Wine `M` ✅) | 🟡 | ✅ (Node `wasm-self`) | ✅ (Node `wasm-self`) | `live-darwin-migrate` / `live-ios-sim` / `live-wasm*-node` |
@@ -44,8 +44,8 @@ Legend:
    - Both `live-linux-x86_64-qemu` and `live-linux-aarch64-qemu` pass `--audio` (`audio_beep` 16,800 frames via `/dev/snd/pcmC0D0p` ioctl), `--gpu` (`build_linux.sh --dynamic` + `gles_egl.c` headless `EGL_PLATFORM_SURFACELESS_MESA` + Mesa 24.2.8 `llvmpipe`, exact pixel verification), and `--debug gdb=PORT` (`$g`/`$s`/`$c`, `$T05`, `$W00`).
 4. **Apple Silicon `hv_aarch64` Hardware M:N Scheduler & Per-Process `TTBR0_EL1`**:
    - Preemptive M:N `hv_vcpu` pool with in-process `fork`, in-place `execve`, hardware single-step GDB-RSP, and bidirectional live migration across `hv ↔ shadow ↔ Linux aarch64`.
-5. **Dual-Arch WebAssembly Online JIT & Cross-Module `table 0` Dispatch**:
-   - Both `vmia.wasm` (`x86-64`) and `vmia-aarch64.wasm` (`aarch64`), plus their `SharedArrayBuffer` multi-threaded variants (`-mt`), share an online Wasm JIT with cross-`fork+exec` AOT caching, 2-way 4 KiB software TLB, cross-module `return_call_indirect` on V8/Firefox, and a 10-deep bounded non-tail `call_indirect` fallback for WebKit/iOS Safari.
+5. **Unified Dual-ISA WebAssembly Online JIT & Cross-Module `table 0` Dispatch**:
+   - A single `vmia.wasm` (and `vmia-mt.wasm` over `SharedArrayBuffer`) executes both `x86-64` and `AArch64` ELF binaries automatically by inspecting `e_machine`, sharing an online Wasm JIT with cross-`fork+exec` AOT caching, 2-way 4 KiB software TLB, cross-module `return_call_indirect` on V8/Firefox, and a 10-deep bounded non-tail `call_indirect` fallback for WebKit/iOS Safari.
 6. **iOS `arm64` No-JIT Static Library & `VMIA.xcframework`**:
    - Built with the Xcode SDK as a dual-slice `XCFramework` (`ios-arm64` + `ios-arm64-simulator`); verified on iOS Simulator across smoke, `fork+exec`, 4-thread `pthread`, `core/tty` PTY, CoreAudio, EAGL GLES 3.0 (exact RGBA pixel check), and Wayland.
 

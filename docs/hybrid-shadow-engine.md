@@ -69,7 +69,7 @@ On macOS Apple Silicon, passing `--engine hv` activates [`runtime/host/darwin/hv
 
 ## 4. Tier 3: WebAssembly Online-JIT & IR Engine
 
-WebAssembly has no raw writable executable memory, so VMIA's browser/Node workers ([`wasm_x86_64.c`](../runtime/worker/wasm_x86_64.c), [`wasm_aarch64.c`](../runtime/worker/wasm_aarch64.c)) pair a shared dual-arch IR with an online Wasm JIT:
+WebAssembly has no raw writable executable memory, so VMIA's browser/Node worker ([`wasm_x86_64.c`](../runtime/worker/wasm_x86_64.c) + [`wasm_dual_a64.c`](../runtime/worker/wasm_dual_a64.c)) unifies **both x86-64 and AArch64 guest execution inside a single `vmia.wasm`** (inspecting ELF `e_machine` on initial load and `execve`) and pairs a shared dual-arch IR with an online Wasm JIT:
 
 ```text
 Guest x86-64 / AArch64 machine code
@@ -91,7 +91,7 @@ Key mechanisms behind its steady-state performance:
   - On V8 (Chrome/Node) and Firefox, VMIA emits native Wasm tail calls (`return_call_indirect`) for unbounded cross-module chaining.
   - On WebKit / iOS Safari (where cross-instance `return_call_indirect` triggers a JSC pinned-register crash at depth ≥ 2), VMIA automatically switches to a **10-deep bounded non-tail `call_indirect`** fallback that returns cleanly to C when depth hits 10 — zero crashes on real iOS devices while cutting C boundary exits by >11×.
 - **Zero-exit try-fast syscalls ([`wasm_fast_path.c`](../runtime/worker/wasm_fast_path.c)).** High-frequency, non-blocking syscalls (clock/metadata queries, uncontended `futex` checks, ready I/O) complete directly inside the hot path and fall back with zero side effects if blocking or rescheduling is needed.
-- **Transparent multi-threading.** `vmia-mt.wasm` / `vmia-aarch64-mt.wasm` run an M:N scheduler across Web Workers over `SharedArrayBuffer` when `COOP`/`COEP` is present, and fall back seamlessly to single-threaded `vmia.wasm` on plain static hosting or `<iframe>`s.
+- **Transparent multi-threading.** `vmia-mt.wasm` runs an M:N scheduler across Web Workers over `SharedArrayBuffer` when `COOP`/`COEP` is present, and falls back seamlessly to single-threaded `vmia.wasm` on plain static hosting or `<iframe>`s.
 
 ---
 
