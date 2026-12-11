@@ -19,6 +19,11 @@
 // A host without an instance (no shared FIFOs) keeps the host's own FIFOs where it has them
 // (KernelHostfsLower.native_fifo), so that two processes still meet on one.
 //
+// Where no record can be written (a host file system without user attributes, or a worker caged
+// without them, host/posix/host_file.c), a socket's name is the host's own socket node where the
+// host has them (KernelHostfsLower.native_socket): still no host socket is bound to it, and core
+// knows the guest's socket by the node's dev and ino as it knows a marker's.
+//
 // A file is its owner's from the moment it has a name (KernelNewOwner, core/fs/fs.h): one whose owner
 // needs a record (anyone but the standard user, or special bits) is made with it in one step
 // (KernelHostfsLower.create), never named first and given its owner after, which another process
@@ -74,6 +79,8 @@ typedef struct KernelHostfsLower {
     unsigned full_mode : 1;
     // The host has FIFOs of its own (mknod), for a process without an instance.
     unsigned native_fifo : 1;
+    // The host has socket nodes of its own (mknod S_IFSOCK), for a mount that cannot hold markers.
+    unsigned native_socket : 1;
     // Optional: tells file system `fs` which hostfs is over it, for its directories' listings to ask
     // kernel_hostfs_markers_possible before they read records (core/fs/listing.h).
     void (*attach)(void *fs, struct KernelHostfs *hostfs);
