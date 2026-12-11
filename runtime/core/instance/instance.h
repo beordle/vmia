@@ -41,6 +41,7 @@
 #include "core/event/wake.h"
 #include "core/tty/pty.h"
 #include "core/snapshot/session_coord.h"
+#include "core/fs/binfmt_misc.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -116,6 +117,8 @@ struct Instance {
     struct KernelGpu *gpu;
     // Audio playback device (/dev/dsp, core/audio/dsp.h): NULL where the instance has none.
     struct KernelAudio *audio;
+    // Transactional cloud workspace (core/fs/cloudfs.h): NULL where none is attached.
+    struct KernelCloudFs *workspace;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
     // One operation on the instance's loopback network (core/net/loopback.h), which the
@@ -141,6 +144,7 @@ struct Instance {
     // memory they all map.
     KernelChannels *channels;
     KernelMountSpace *mounts;
+    KernelBinfmtMisc *binfmt;
     KernelFuseShared *fuse;
     // This process's opens of /dev/fuse (core/fs/fuse/dev.h), which the listener of its view of
     // the channels wakes. NULL: the device does not open.
@@ -288,6 +292,7 @@ typedef struct {
     KernelWakePoint dns_settled; // transient, as the wake area
     KernelChannelArea channels;
     KernelMountSpace mounts;
+    KernelBinfmtMisc binfmt;
     KernelFuseShared fuse;
     KernelWakeArea wake;
     KernelWakePoint task_exits; // transient, as the wake area

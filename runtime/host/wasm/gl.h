@@ -9,5 +9,7 @@
 
 const HostGlContexts *wasm_gl_contexts(void);
 const HostGlesApi *wasm_gles_api(void);
+// Returns 1 if the JS embedder supplied a live WebGPU/WebGL2 backend, 0 in headless Node.
+int wasm_gl_available(void);
 
 #endif

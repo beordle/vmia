@@ -24,6 +24,7 @@ import {AotStore} from './store.mjs';
 import {WispNetwork} from './wisp/client.mjs';
 import {WebGL2Gl} from './gl.mjs';
 import {WebGPUGl} from './webgpu_gl.mjs';
+import {WebGPUVk} from './webgpu_vk.mjs';
 import {Desktop} from './desktop.mjs';
 import {createScreen} from './screen.mjs';
 
@@ -202,7 +203,7 @@ async function createCosRangeReader(rawUrl) {
       return -5;
     }
   };
-  const reader = {size, etag, stats, readRangeSync, close: () => {}, lazy: true};
+  const reader = {url, size, etag, stats, readRangeSync, close: () => {}, lazy: true};
   rangeReaders.push(reader);
   return reader;
 }
@@ -237,8 +238,9 @@ onmessage = async ({data}) => {
     aot.preload = data.preload !== 'off';
     aot.translate = data.translate !== 'off';
     // The pack comes while vmia.wasm is compiled and the code made ahead of time is taken.
-    const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1') && data.lazyRoot !== 'off';
-    const pack = useLazyRoot ? null : fetchPack('rootfs.pack', 'the root file system');
+    const rootfsPath = data.rootfsUrl || 'rootfs.pack';
+    const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1' || data.lazyRoot === true) && data.lazyRoot !== 'off';
+    const pack = useLazyRoot ? null : fetchPack(rootfsPath, 'the root file system');
     const manifest = aot.enabled && !data.restore ? fetchJson('rootfs.aot.json').catch(() => null) : null;
     const canMt = typeof SharedArrayBuffer !== 'undefined' &&
       (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
@@ -267,30 +269,52 @@ onmessage = async ({data}) => {
       aotModule: (name, functions, state) =>
         trail(`module ${name.slice(0, 8)} ${state} (${functions} blocks)`, state === 'instantiated'),
     };
-    const gpu = data.gpu ? ['--gpu'] : [];
+    const gpu = !data.gpu ? ['--no-gpu'] : data.gpu === 'auto' ? [] : ['--gpu'];
     const audio = data.audio ? ['--audio'] : [];
     if (data.gui) return await startDesktop(wasm, pack, output, data, [...gpu, ...audio]);
     let gpuBackend = '';
+    let overlayScreen = null;
+    if (data.canvas) overlayScreen = await createScreen(data.canvas, data.prefer);
     if (data.gpu) {
-      if (data.gpu !== 'webgl2') {
+      if (data.gpu !== 'webgl2' && overlayScreen && overlayScreen.kind === 'webgpu' && overlayScreen.device) {
+        output.gl = WebGPUGl.fromDevice(overlayScreen.device, overlayScreen.adapterInfo);
+        output.vk = WebGPUVk.fromDevice(overlayScreen.device, overlayScreen.adapterInfo);
+        gpuBackend = ', GPU: WebGPU zero-copy (GLES + Vulkan)';
+      } else if (data.gpu !== 'webgl2') {
         const wgpu = await WebGPUGl.create();
         if (wgpu) {
           output.gl = wgpu;
-          gpuBackend = ', GPU: WebGPU';
+          output.vk = WebGPUVk.fromDevice(wgpu.device, wgpu.adapterInfo);
+          gpuBackend = ', GPU: WebGPU (GLES + Vulkan)';
         }
       }
       if (!output.gl) {
-        output.gl = new WebGL2Gl();
-        gpuBackend = data.gpu === 'webgpu' ? ', GPU: WebGL2 (WebGPU unavailable, downgraded)' : ', GPU: WebGL2';
+        try {
+          output.gl = new WebGL2Gl();
+          gpuBackend = data.gpu === 'webgpu' ? ', GPU: WebGL2 (WebGPU unavailable, downgraded)' : ', GPU: WebGL2';
+        } catch {
+          if (data.gpu !== 'auto') throw new Error('WebGL2 unavailable');
+        }
       }
     }
+    let guiOverlayArgs = [];
+    if (overlayScreen) {
+      const proxy = new Proxy({}, {get: (_, name) => (...args) => vmia[name](...args)});
+      desktop = new Desktop(overlayScreen, proxy, output.gl ?? null, info => postMessage({type: 'gui_window', ...info}));
+      output.display = desktop;
+      guiOverlayArgs = ['--gui'];
+    }
     vmia = await Vmia.load(wasm, output);
+    if (desktop && data.width && data.height) {
+      desktop.input({type: 'screen', width: data.width, height: data.height, ratio: data.ratio || 1});
+      vmia.screen(data.width, data.height);
+    }
     const taking = aot.enabled && !data.restore && !data.postcopy ? takeImages(wasm, manifest) : null;
     trail('vmia.wasm instantiated');
     if (useLazyRoot) {
-      const rootReader = await createCosRangeReader('rootfs.pack');
-      vmia.imageSource('rootfs', rootReader.size, rootReader.readRangeSync);
-      trail('lazy COS rootfs mounted (1 MiB Range blocks)');
+      const rootReader = await createCosRangeReader(rootfsPath);
+      vmia.imageSource('rootfs', rootReader.size, rootReader.readRangeSync, rootReader.url);
+      trail(`lazy COS rootfs mounted (${rootfsPath}, 1 MiB Range blocks)`);
     } else {
       await takeRoot(pack);
     }
@@ -300,6 +324,38 @@ onmessage = async ({data}) => {
     for (const message of early.splice(0)) {
       if (message.type === 'resize') size = {cols: message.cols, rows: message.rows};
       else apply(message);
+    }
+    if (data.webrtcPort) {
+      postMessage({type: 'status', text: 'Restoring via WebRTC P2P Post-copy…'});
+      const port = data.webrtcPort;
+      let reqId = 1;
+      const pending = new Map();
+      port.onmessage = ({data: msg}) => {
+        const p = pending.get(msg.id);
+        if (!p) return;
+        pending.delete(msg.id);
+        if (msg.ok) p.resolve(msg.bytes);
+        else p.reject(new Error(msg.error || 'webrtc read failed'));
+      };
+      const readRange = (offset, length) => new Promise((resolve, reject) => {
+        const id = reqId++;
+        pending.set(id, {resolve, reject});
+        port.postMessage({type: 'read', id, offset, length});
+      });
+      vmia.snapshotSourceAsync(data.webrtcSize, readRange, {headBytes: data.webrtcHeadSize});
+      const restoreArgs = ['restore', '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'postcopy://snap'];
+      const running = vmia.run(restoreArgs, {stdin: true});
+      const stopDrain = vmia.startBackgroundDrain(() => port.postMessage({type: 'finish'}));
+      const ms = (performance.now() - began).toFixed(0);
+      postMessage({
+        type: 'ready',
+        text: `WebRTC P2P Post-copy live migrated (${(data.webrtcSize / 1024).toFixed(0)} KiB, eager head ${(data.webrtcHeadSize / 1024).toFixed(0)} KiB, ${ms}ms)`,
+      });
+      const status = await running;
+      stopDrain();
+      port.postMessage({type: 'finish'});
+      postMessage({type: 'exit', status});
+      return;
     }
     if (data.postcopy) {
       postMessage({type: 'status', text: `Connecting to Post-copy live migration ${data.postcopy}…`});
@@ -348,7 +404,16 @@ onmessage = async ({data}) => {
       postMessage({type: 'exit', status: await running});
       return;
     }
-    const args = ['run', ...gpu, ...audio, ...egressOf(data), ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root',
+    if (Array.isArray(data.command) && data.command.length) {
+      const args = ['run', ...gpu, ...audio, ...egressOf(data), ...(aot.enabled ? [] : ['--debug', 'aot=off']),
+                    '-w', '/root', 'rootfs', ...data.command];
+      const running = vmia.run(args, {stdin: true});
+      postMessage({type: 'ready', text: `Running ${data.command[0]}${gpuBackend}`});
+      postMessage({type: 'exit', status: await running});
+      return;
+    }
+    const args = ['run', ...guiOverlayArgs, ...gpu, ...audio, ...egressOf(data),
+                  ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root',
                   'rootfs', '/bin/sh', '-l'];
     trail('starting the shell');
     const running = vmia.run(args, {terminal: size});
@@ -406,12 +471,14 @@ async function startDesktop(wasm, pack, output, data, gpu) {
   if (data.gpu) {
     if (data.gpu !== 'webgl2' && screen.kind === 'webgpu' && screen.device) {
       output.gl = WebGPUGl.fromDevice(screen.device, screen.adapterInfo);
-      gpuBackend = ', GPU: WebGPU zero-copy';
+      output.vk = WebGPUVk.fromDevice(screen.device, screen.adapterInfo);
+      gpuBackend = ', GPU: WebGPU zero-copy (GLES + Vulkan)';
     } else if (data.gpu !== 'webgl2') {
       const wgpu = await WebGPUGl.create();
       if (wgpu) {
         output.gl = wgpu;
-        gpuBackend = ', GPU: WebGPU';
+        output.vk = WebGPUVk.fromDevice(wgpu.device, wgpu.adapterInfo);
+        gpuBackend = ', GPU: WebGPU (GLES + Vulkan)';
       }
     }
     if (!output.gl) {
@@ -571,11 +638,43 @@ function report() {
 }
 
 function apply(message) {
+  if (message.type === 'drop_file') {
+    const safeName = String(message.name || 'dropped.bin').replace(/[^A-Za-z0-9._-]/g, '_');
+    const bytes = new Uint8Array(message.bytes);
+    const rc = vmia.writeTmpFile(safeName, bytes, 0o755);
+    if (rc < 0) {
+      postMessage({type: 'error', text: `vmia: failed to write /tmp/${safeName} (${rc})`});
+      return;
+    }
+    const isElf = bytes.length >= 4 && bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46;
+    const isExe = bytes.length >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a;
+    const isScript = bytes.length >= 2 && bytes[0] === 0x23 && bytes[1] === 0x21;
+    const kind = isElf ? 'ELF' : isExe ? 'EXE' : isScript ? 'SCRIPT' : 'FILE';
+    postMessage({type: 'dropped', name: safeName, path: `/tmp/${safeName}`, kind, size: bytes.byteLength});
+    if (message.autoRun !== false && (isElf || isExe || isScript)) {
+      // With binfmt_misc registered (:DOSWin:M::MZ::/usr/bin/wine:), both ELF and EXE execute
+      // uniformly via execve("/tmp/<name>").
+      const cmd = isExe
+        ? `W=$(command -v wine || echo ""); if [ -n "$W" ]; then /tmp/${safeName}; else echo "[EXE detected: /tmp/${safeName} (${bytes.byteLength} bytes)] binfmt_misc -> wine (Wine not installed in this image)"; fi\n`
+        : `/tmp/${safeName}\n`;
+      vmia.input(new TextEncoder().encode(cmd));
+    }
+    return;
+  }
+  if (message.type === 'snapshot') {
+    const snap = vmia.snapshot();
+    if (!snap || !snap.length) {
+      postMessage({type: 'error', text: 'vmia: snapshot failed (process may have exited or have uncheckpointable fds)'});
+    } else {
+      postMessage({type: 'snapshot', bytes: snap}, [snap.buffer]);
+    }
+    return;
+  }
   if (message.type === 'push_back') {
     pushBackSnapshot(message.url);
     return;
   }
-  if (desktop) return desktop.input(message);
   if (message.type === 'input') vmia.input(message.bytes);
   else if (message.type === 'resize') vmia.resize(message.cols, message.rows);
+  else if (desktop) desktop.input(message);
 }

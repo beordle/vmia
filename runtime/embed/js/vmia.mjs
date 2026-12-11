@@ -91,6 +91,12 @@ function noGl(module) {
   for (const {module: from, name} of WebAssembly.Module.imports(module)) if (from === 'gl') commands[name] = () => 0;
   return commands;
 }
+
+function noVk(module) {
+  const commands = {};
+  for (const {module: from, name} of WebAssembly.Module.imports(module)) if (from === 'vk') commands[name] = () => 0;
+  return commands;
+}
 // Bytes as lower-case hex: the name of a module, a digest.
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 
@@ -139,6 +145,7 @@ export class Vmia {
     const imports = {wasi_snapshot_preview1: vmia.#wasi(), vmia: {
       aot_load: (number, sha256, functions, image) => vmia.#aotLoad(number, sha256, functions, image),
       aot_call: trampoline.instance.exports.call,
+      aot_jit: (ptr, len, functions) => vmia.#aotJit(ptr, len, functions),
       snapshot_size: () => vmia.#snapshotSize,
       snapshot_read: (offset, length, dstPtr) => vmia.#onSnapshotRead(offset, length, dstPtr),
       snapshot_base_open: (urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) =>
@@ -155,9 +162,15 @@ export class Vmia {
       vmia.#poke();
     };
     imports.gl = output.gl?.imports(() => getMemory(), gpuWake) ?? noGl(compiled);
+    imports.vk = output.vk?.imports(() => getMemory(), gpuWake) ?? noVk(compiled);
     const instance = await WebAssembly.instantiate(compiled, imports);
     vmia.#exports = instance.exports;
     vmia.#exports._initialize();
+    // Cross-instance return_call_indirect crashes iOS WebKit/JSC (refactor/39-aot.md §10.7);
+    // enable on V8 (Node/Chrome/Edge) and SpiderMonkey (Firefox).
+    const ua = globalThis.navigator?.userAgent ?? '';
+    const isWebKit = /AppleWebKit\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|OPR\/|Firefox\/|FxiOS\//.test(ua);
+    vmia.#exports.vmia_aot_set_cross_tail?.(isWebKit ? 0 : 1);
     if (needsSharedMem) {
       await vmia.#startMtWorkers(compiled, output.workers);
     }
@@ -581,8 +594,12 @@ export class Vmia {
   }
 
   // Registers a lazy ELFROOT3 rootfs image backed by random-access reads (e.g. COS HTTP 206 Range).
-  imageSource(name, size, readRange) {
+  imageSource(name, size, readRange, url = '') {
     this.#imageRead = readRange;
+    const rangeUrl = url || readRange?.url || '';
+    if (rangeUrl && this.#workers.length) {
+      for (const w of this.#workers) w.postMessage({type: 'image_source', url: rangeUrl, size});
+    }
     if (this.#exports.vmia_image_source(this.#string(name), BigInt(size)))
       throw new Error('vmia: no memory for the lazy image');
   }
@@ -842,7 +859,7 @@ export class Vmia {
     try {
       const m = this.#bytes();
       const end = m.indexOf(0, p);
-      return new TextDecoder().decode(m.subarray(p, end >= 0 ? end : p));
+      return new TextDecoder().decode(m.slice(p, end >= 0 ? end : p));
     } finally {
       this.#exports.vmia_free(p);
     }
@@ -905,6 +922,26 @@ export class Vmia {
         refused: word(6)};
     } finally {
       this.#exports.vmia_aot_build_free(built);
+    }
+  }
+
+  // Direct in-worker JIT: compiles a Wasm module emitted by arch/ir/wasm.c into #table and
+  // returns its base table slot (or 0 if compilation/instantiation fails).
+  #aotJit(ptr, len, functions) {
+    if (!len || !functions) return 0;
+    const bytes = this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + (len >>> 0));
+    const imports = base => ({vmia: {
+      memory: this.#memory ?? this.#exports.memory, table: this.#table,
+      base: new WebAssembly.Global({value: 'i32', mutable: false}, base),
+      helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op, access: this.#exports.vmia_aot_access,
+    }});
+    try {
+      const compiled = new WebAssembly.Module(bytes);
+      const base = this.#table.grow(functions);
+      new WebAssembly.Instance(compiled, imports(base));
+      return base;
+    } catch {
+      return 0;
     }
   }
 
@@ -1028,6 +1065,20 @@ export class Vmia {
     if (this.#inputEnded) return;
     this.#input.push(bytes);
     this.#poke();
+  }
+
+  // Write a file directly into the guest's /tmp tmpfs (zero-copy fast path for drag-and-drop).
+  writeTmpFile(name, bytes, mode = 0o755) {
+    if (!this.#exports?.vmia_tmp_write) return -38; // -ENOSYS
+    const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const namePtr = this.#string(String(name));
+    const dataPtr = raw.length > 0 ? this.#copyIn(raw) : 0;
+    try {
+      return this.#exports.vmia_tmp_write(namePtr, dataPtr, raw.length, mode >>> 0);
+    } finally {
+      if (dataPtr) this.#exports.vmia_free(dataPtr);
+      this.#exports.vmia_free(namePtr);
+    }
   }
 
   // What is typed at the terminal (run's `terminal`): taken as the guest's terminal takes it.

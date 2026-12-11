@@ -23,11 +23,15 @@ typedef struct {
     size_t egl_size;
     const uint8_t *glesv2_bytes;
     size_t glesv2_size;
+    // Optional bare-syscall Khronos Vulkan 1.1 ICD (libvulkan_vmia.so).
+    const uint8_t *vulkan_icd_bytes;
+    size_t vulkan_icd_size;
 } KernelGpuDriverBlobs;
 
 typedef struct {
     KernelTmpFs lib_dir;
     KernelFileMount glvnd_json;
+    KernelFileMount vulkan_icd_json;
     KernelGpuDriverBlobs blobs;
     int mounted;
 } KernelGpuDriverMount;

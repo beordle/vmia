@@ -40,6 +40,7 @@ enum {
 
 struct VmiaGlesCtx {
     int fd;
+    int lost;
     uint32_t reply_bo;
     uint32_t reply_res;
     unsigned char *reply;
@@ -101,12 +102,24 @@ static int submit_cmds(VmiaGlesCtx *c, int wait_reply) {
     eb.fence_fd = -1;
     long r = sys_ioctl(c->fd, IOCTL_VIRTGPU_EXECBUFFER, &eb);
     c->cmd_len = 0;
-    if (r < 0) return -1;
+    if (r < 0) {
+        if (r == -19) c->lost = 1; // -ENODEV: GPU hot-unplugged or retired across migration
+        return -1;
+    }
     if (wait_reply) {
         struct { uint32_t handle, flags; } w = {c->reply_bo, 0};
-        if (sys_ioctl(c->fd, IOCTL_VIRTGPU_WAIT, &w) < 0) return -1;
+        long wr = sys_ioctl(c->fd, IOCTL_VIRTGPU_WAIT, &w);
+        if (wr < 0) {
+            if (wr == -19) c->lost = 1;
+            return -1;
+        }
     }
     return 0;
+}
+
+GL_EXPORT int vmia_gles_ctx_lost(void) {
+    VmiaGlesCtx *c = current_ctx();
+    return c ? c->lost : 0;
 }
 
 static unsigned char *begin_cmd(VmiaGlesCtx *c, uint32_t op, size_t payload_bytes) {

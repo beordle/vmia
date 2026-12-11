@@ -72,13 +72,33 @@ static void *direct(IrInterp *in, const IrMemory *mem, uint64_t addr, unsigned s
     return NULL;
 }
 
+static void paged_tlb_invalidate_range(IrInterp *in, const GuestWindow *w, uint64_t addr, unsigned size) {
+    if (!size) return;
+    uint64_t chunk_bytes = UINT64_C(1) << w->shift;
+    uint64_t start = addr & ~(chunk_bytes - 1);
+    uint64_t last = (addr + size - 1) & ~(chunk_bytes - 1);
+    for (uint64_t c = start;; c += chunk_bytes) {
+        for (uint64_t off = 0; off < chunk_bytes; off += 4096) {
+            uint64_t p = c + off;
+            IrInterpTlb *t = &in->tlb[(p >> 12) & (IR_INTERP_TLB - 1)];
+            uint64_t tag = p | 1u;
+            if (t->rtag == tag) t->rtag = 0;
+            if (t->wtag == tag) t->wtag = 0;
+        }
+        if (c == last) break;
+    }
+}
+
 static int mem_read(IrInterp *in, const IrMemory *mem, uint64_t addr, unsigned char *out, unsigned size) {
     void *p = direct(in, mem, addr, size, 0);
     if (p) {
         memcpy(out, p, size);
         return 0;
     }
-    return mem->read ? mem->read(mem->ctx, addr, out, size) : IR_FAULT_MAPERR;
+    if (!mem->read) return IR_FAULT_MAPERR;
+    int fault = mem->read(mem->ctx, addr, out, size);
+    if (!fault && mem->paged) paged_tlb_invalidate_range(in, mem->paged, addr, size);
+    return fault;
 }
 
 static int mem_write(IrInterp *in, const IrMemory *mem, uint64_t addr, const unsigned char *in_bytes, unsigned size) {
@@ -103,7 +123,12 @@ static int mem_write(IrInterp *in, const IrMemory *mem, uint64_t addr, const uns
         }
         return 0;
     }
-    return mem->write ? mem->write(mem->ctx, addr, in_bytes, size) : IR_FAULT_MAPERR;
+    if (!mem->write) return IR_FAULT_MAPERR;
+    int fault = mem->write(mem->ctx, addr, in_bytes, size);
+    // A slow-path paged store can split a copy-on-write chunk, moving the host backing of every
+    // page in that chunk; drop cached read translations so subsequent loads see the new slot.
+    if (!fault && mem->paged) ir_interp_invalidate(in);
+    return fault;
 }
 
 // An atomic read-modify-write at p, naturally aligned for `size`: the old value, or 0 with *done
@@ -302,12 +327,15 @@ static IrV128 pure_value(const IrOp *op, IrV128 va, IrV128 vb, IrV128 vc) {
         return to_v128(sty, a); // to an integer or to v128: zero above
     case IR_SEXT: r = ir_op_sext(sty, ty, a); break;
     case IR_TRUNC: r = ir_op_trunc(ty, a); break; // from v128 too: its low lane
-    case IR_VADD: case IR_VSUB: case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU:
+    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU:
         return ir_op_vlanes((IrOpcode)op->op, 1u << op->aux, va, vb);
+    case IR_VEXTMUL: return ir_op_vextmul(op->aux, va, vb);
+    case IR_VSPLAT: return ir_op_vsplat(1u << op->aux, a);
     case IR_VSHLI: case IR_VSHRI: case IR_VSARI: return ir_op_vshift((IrOpcode)op->op, 1u << op->aux, va, bb);
     case IR_VBSHL: case IR_VBSHR: return ir_op_vbshift((IrOpcode)op->op, va, op->imm);
     case IR_VSHUF32: return ir_op_vshuf32(va, op->imm);
     case IR_VUNPCKL: case IR_VUNPCKH: return ir_op_vunpack((IrOpcode)op->op, 1u << op->aux, va, vb);
+    case IR_VSWIZZLE: return ir_op_vswizzle(va, vb);
     case IR_VMOVMSK8: r = ir_op_vmovmsk8(va); break;
     case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: r = ir_op_farith((IrOpcode)op->op, ty, a, bb); break;
     case IR_FSQRT: r = ir_op_fsqrt(ty, a); break;

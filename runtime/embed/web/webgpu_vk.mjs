@@ -1,0 +1,569 @@
+// Browser WebGPU backend for VMIA's Vulkan Compute forwarding (HOST_GPU_CAPSET_VULKAN = 26).
+// Shares the same GPUDevice as WebGPUGl / screen.mjs when available, implementing HostVkApi
+// buffer, SPIR-V compute shader -> WGSL translation, pipeline, and dispatch primitives directly
+// on WebGPU.
+
+const SPIRV_MAGIC = 0x07230203;
+const UTF8_DECODER = new TextDecoder();
+const UTF8_ENCODER = new TextEncoder();
+
+function decodeSpvString(words, start, end) {
+  const bytes = [];
+  for (let i = start; i < end; i++) {
+    const w = words[i];
+    for (let s = 0; s < 32; s += 8) {
+      const b = (w >>> s) & 0xff;
+      if (b === 0) return UTF8_DECODER.decode(new Uint8Array(bytes));
+      bytes.push(b);
+    }
+  }
+  return UTF8_DECODER.decode(new Uint8Array(bytes));
+}
+
+function spvStringWordCount(words, start, end) {
+  for (let i = start; i < end; i++) {
+    const w = words[i];
+    if ((w & 0xff) === 0 || ((w >>> 8) & 0xff) === 0 || ((w >>> 16) & 0xff) === 0 || ((w >>> 24) & 0xff) === 0) {
+      return i - start + 1;
+    }
+  }
+  return end - start;
+}
+
+// Lightweight SPIR-V 1.0-1.5 Compute -> WGSL translator for storage-buffer compute shaders.
+// If the input does not start with SPIRV_MAGIC, treats it as UTF-8 WGSL source directly.
+export function spirvToWgsl(bytes) {
+  if (bytes.byteLength < 20) return UTF8_DECODER.decode(bytes);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0, true) !== SPIRV_MAGIC) {
+    return UTF8_DECODER.decode(bytes).replace(/\0+$/, '');
+  }
+  const nwords = bytes.byteLength >>> 2;
+  const words = new Uint32Array(nwords);
+  for (let i = 0; i < nwords; i++) words[i] = view.getUint32(i * 4, true);
+
+  let entryFunc = 0;
+  let entryName = 'main';
+  const localSize = [1, 1, 1];
+  const dec = new Map();       // id -> { set, binding, builtin, block, bufferBlock }
+  const memberDec = new Map(); // `${id}:${member}` -> { offset, builtin }
+  const types = new Map();     // id -> type descriptor
+  const consts = new Map();    // id -> { type, val, expr }
+  const vars = new Map();      // id -> { ptrType, storageClass, name }
+  const names = new Map();
+  let glslExtId = 0;
+
+  const getDec = id => {
+    let d = dec.get(id);
+    if (!d) { d = {}; dec.set(id, d); }
+    return d;
+  };
+
+  // Pass 1: declarations, types, constants, decorations, global variables.
+  const bodyOps = [];
+  let inFunc = 0;
+  for (let pc = 5; pc < nwords;) {
+    const head = words[pc];
+    const op = head & 0xffff;
+    const wc = head >>> 16;
+    if (wc === 0 || pc + wc > nwords) break;
+    const end = pc + wc;
+
+    if (op === 11) { // OpExtInstImport
+      const id = words[pc + 1];
+      const name = decodeSpvString(words, pc + 2, end);
+      if (name === 'GLSL.std.450') glslExtId = id;
+    } else if (op === 5) { // OpName
+      names.set(words[pc + 1], decodeSpvString(words, pc + 2, end));
+    } else if (op === 15) { // OpEntryPoint
+      if (words[pc + 1] === 5) { // GLCompute
+        entryFunc = words[pc + 2];
+        entryName = decodeSpvString(words, pc + 3, end) || 'main';
+      }
+    } else if (op === 16) { // OpExecutionMode
+      if (words[pc + 2] === 17 && wc >= 6) { // LocalSize
+        localSize[0] = words[pc + 3];
+        localSize[1] = words[pc + 4];
+        localSize[2] = words[pc + 5];
+      }
+    } else if (op === 71) { // OpDecorate
+      const id = words[pc + 1], d = words[pc + 2];
+      const info = getDec(id);
+      if (d === 34) info.set = words[pc + 3];
+      else if (d === 33) info.binding = words[pc + 3];
+      else if (d === 11) info.builtin = words[pc + 3];
+      else if (d === 2) info.block = true;
+      else if (d === 3) info.bufferBlock = true;
+    } else if (op === 72) { // OpMemberDecorate
+      const key = `${words[pc + 1]}:${words[pc + 2]}`;
+      const m = memberDec.get(key) || {};
+      if (words[pc + 3] === 35) m.offset = words[pc + 4];
+      else if (words[pc + 3] === 11) m.builtin = words[pc + 4];
+      memberDec.set(key, m);
+    } else if (op === 19) types.set(words[pc + 1], {kind: 'void'});
+    else if (op === 20) types.set(words[pc + 1], {kind: 'bool'});
+    else if (op === 21) types.set(words[pc + 1], {kind: 'int', width: words[pc + 2], signed: words[pc + 3] !== 0});
+    else if (op === 22) types.set(words[pc + 1], {kind: 'float', width: words[pc + 2]});
+    else if (op === 23) types.set(words[pc + 1], {kind: 'vec', elem: words[pc + 2], count: words[pc + 3]});
+    else if (op === 28) types.set(words[pc + 1], {kind: 'array', elem: words[pc + 2], lenId: words[pc + 3]});
+    else if (op === 29) types.set(words[pc + 1], {kind: 'rarray', elem: words[pc + 2]});
+    else if (op === 30) {
+      const members = [];
+      for (let i = pc + 2; i < end; i++) members.push(words[i]);
+      types.set(words[pc + 1], {kind: 'struct', members});
+    } else if (op === 32) {
+      types.set(words[pc + 1], {kind: 'ptr', storage: words[pc + 2], pointee: words[pc + 3]});
+    } else if (op === 41) { // OpConstantTrue
+      consts.set(words[pc + 2], {type: words[pc + 1], val: true, expr: 'true'});
+    } else if (op === 42) { // OpConstantFalse
+      consts.set(words[pc + 2], {type: words[pc + 1], val: false, expr: 'false'});
+    } else if (op === 43 || op === 50) { // OpConstant / OpSpecConstant
+      const tid = words[pc + 1], id = words[pc + 2];
+      const t = types.get(tid);
+      if (t?.kind === 'float') {
+        const dv = new DataView(new ArrayBuffer(4));
+        dv.setUint32(0, words[pc + 3], true);
+        const f = dv.getFloat32(0, true);
+        const s = Number.isInteger(f) ? `${f}.0` : `${f}`;
+        consts.set(id, {type: tid, val: f, expr: `f32(${s})`});
+      } else if (t?.kind === 'int' && t.signed) {
+        const iv = words[pc + 3] | 0;
+        consts.set(id, {type: tid, val: iv, expr: `i32(${iv})`});
+      } else {
+        const uv = words[pc + 3] >>> 0;
+        consts.set(id, {type: tid, val: uv, expr: `u32(${uv})`});
+      }
+    } else if (op === 54) { // OpFunction
+      inFunc = words[pc + 2];
+    } else if (op === 56) { // OpFunctionEnd
+      inFunc = 0;
+    } else if (op === 59 && !inFunc) { // Module-scope OpVariable
+      const ptrType = words[pc + 1], id = words[pc + 2], storage = words[pc + 3];
+      vars.set(id, {ptrType, storage, name: `v${id}`});
+    } else if (inFunc === entryFunc && entryFunc !== 0) {
+      bodyOps.push({op, args: words.slice(pc + 1, end)});
+    }
+    pc = end;
+  }
+
+  const wgslType = tid => {
+    const t = types.get(tid);
+    if (!t) return 'u32';
+    switch (t.kind) {
+    case 'bool': return 'bool';
+    case 'int': return t.signed ? 'i32' : 'u32';
+    case 'float': return 'f32';
+    case 'vec': return `vec${t.count}<${wgslType(t.elem)}>`;
+    case 'rarray': return `array<${wgslType(t.elem)}>`;
+    case 'array': {
+      const c = consts.get(t.lenId);
+      return `array<${wgslType(t.elem)}, ${c ? c.val : 1}>`;
+    }
+    case 'struct': return `S${tid}`;
+    case 'ptr': return wgslType(t.pointee);
+    default: return 'u32';
+    }
+  };
+
+  const out = [];
+  // Emit structs referenced by storage/uniform buffers.
+  for (const [tid, t] of types) {
+    if (t.kind !== 'struct') continue;
+    const fields = t.members.map((m, idx) => `  m${idx}: ${wgslType(m)},`).join('\n');
+    out.push(`struct S${tid} {\n${fields}\n}`);
+  }
+
+  // Emit storage/uniform/workgroup variables and collect built-in params.
+  const builtinParams = [];
+  const builtinNames = new Map();
+  const BUILTIN_MAP = {
+    24: ['num_workgroups', 'vec3<u32>'],
+    26: ['workgroup_id', 'vec3<u32>'],
+    27: ['local_invocation_id', 'vec3<u32>'],
+    28: ['global_invocation_id', 'vec3<u32>'],
+    29: ['local_invocation_index', 'u32'],
+  };
+
+  for (const [id, v] of vars) {
+    const d = dec.get(id) || {};
+    const pt = types.get(v.ptrType);
+    const pointee = pt ? pt.pointee : 0;
+    if (d.builtin !== undefined && BUILTIN_MAP[d.builtin]) {
+      const [bname, btype] = BUILTIN_MAP[d.builtin];
+      builtinParams.push(`@builtin(${bname}) b_${id}: ${btype}`);
+      builtinNames.set(id, `b_${id}`);
+    } else if (d.binding !== undefined) {
+      const set = d.set ?? 0;
+      const isUniform = v.storage === 2 && !dec.get(pointee)?.bufferBlock;
+      const qual = isUniform ? 'var<uniform>' : 'var<storage, read_write>';
+      out.push(`@group(${set}) @binding(${d.binding}) ${qual} ${v.name}: ${wgslType(pointee)};`);
+    } else if (v.storage === 4) { // Workgroup
+      out.push(`var<workgroup> ${v.name}: ${wgslType(pointee)};`);
+    }
+  }
+
+  // Translate entry function SSA values.
+  const exprs = new Map();
+  const ptrExprs = new Map();
+  for (const [id, c] of consts) exprs.set(id, c.expr);
+  for (const [id, v] of vars) {
+    ptrExprs.set(id, builtinNames.get(id) || v.name);
+    if (builtinNames.has(id)) exprs.set(id, builtinNames.get(id));
+  }
+
+  const lines = [];
+  const val = id => exprs.get(id) ?? `t${id}`;
+
+  const BINOPS = {
+    128: '+', 129: '+', 130: '-', 131: '-', 132: '*', 133: '*', 134: '/', 135: '/', 136: '/',
+    137: '%', 138: '%', 194: '>>', 195: '>>', 196: '<<', 197: '|', 198: '^', 199: '&',
+    170: '==', 171: '!=', 172: '>', 173: '>', 174: '>=', 175: '>=', 176: '<', 177: '<',
+    178: '<=', 179: '<=', 180: '==', 182: '!=', 184: '<', 186: '>', 188: '<=', 190: '>=',
+    167: '&&', 166: '||',
+  };
+  const GLSL_FN = {
+    4: 'abs', 27: 'exp', 28: 'log', 26: 'pow', 31: 'sqrt', 37: 'min', 40: 'max', 43: 'clamp',
+    13: 'sin', 14: 'cos', 21: 'tanh', 50: 'fma',
+  };
+
+  for (const {op, args} of bodyOps) {
+    if (op === 59) { // Function-local OpVariable
+      const pt = types.get(args[0]);
+      lines.push(`  var v${args[1]}: ${wgslType(pt ? pt.pointee : 0)};`);
+      ptrExprs.set(args[1], `v${args[1]}`);
+    } else if (op === 65 || op === 66) { // OpAccessChain / OpInBoundsAccessChain
+      const id = args[1], base = args[2];
+      let cur = ptrExprs.get(base) || `v${base}`;
+      let curType = types.get(vars.get(base)?.ptrType)?.pointee ?? 0;
+      for (let i = 3; i < args.length; i++) {
+        const idxId = args[i];
+        const ct = types.get(curType);
+        if (ct?.kind === 'struct') {
+          const mIdx = consts.get(idxId)?.val ?? 0;
+          cur = `${cur}.m${mIdx}`;
+          curType = ct.members[mIdx];
+        } else if (ct?.kind === 'vec') {
+          const mIdx = consts.get(idxId)?.val ?? 0;
+          cur = `${cur}[${mIdx}]`;
+          curType = ct.elem;
+        } else {
+          cur = `${cur}[${val(idxId)}]`;
+          if (ct?.elem) curType = ct.elem;
+        }
+      }
+      ptrExprs.set(id, cur);
+    } else if (op === 61) { // OpLoad
+      const id = args[1], ptr = args[2];
+      const p = ptrExprs.get(ptr) || val(ptr);
+      lines.push(`  let t${id} = ${p};`);
+      exprs.set(id, `t${id}`);
+    } else if (op === 62) { // OpStore
+      const ptr = args[0], obj = args[1];
+      const p = ptrExprs.get(ptr) || `v${ptr}`;
+      lines.push(`  ${p} = ${val(obj)};`);
+    } else if (op === 81) { // OpCompositeExtract
+      const id = args[1], comp = args[2], idx = args[3];
+      lines.push(`  let t${id} = ${val(comp)}[${idx}];`);
+      exprs.set(id, `t${id}`);
+    } else if (op === 80) { // OpCompositeConstruct
+      const tid = args[0], id = args[1];
+      const elems = [];
+      for (let i = 2; i < args.length; i++) elems.push(val(args[i]));
+      lines.push(`  let t${id} = ${wgslType(tid)}(${elems.join(', ')});`);
+      exprs.set(id, `t${id}`);
+    } else if (op === 126 || op === 127) { // OpSNegate / OpFNegate
+      lines.push(`  let t${args[1]} = -(${val(args[2])});`);
+      exprs.set(args[1], `t${args[1]}`);
+    } else if (op === 168) { // OpLogicalNot
+      lines.push(`  let t${args[1]} = !(${val(args[2])});`);
+      exprs.set(args[1], `t${args[1]}`);
+    } else if (op === 169) { // OpSelect
+      lines.push(`  let t${args[1]} = select(${val(args[4])}, ${val(args[3])}, ${val(args[2])});`);
+      exprs.set(args[1], `t${args[1]}`);
+    } else if (op === 109 || op === 110 || op === 111 || op === 112) { // Numeric casts
+      lines.push(`  let t${args[1]} = ${wgslType(args[0])}(${val(args[2])});`);
+      exprs.set(args[1], `t${args[1]}`);
+    } else if (op === 124) { // OpBitcast
+      lines.push(`  let t${args[1]} = bitcast<${wgslType(args[0])}>(${val(args[2])});`);
+      exprs.set(args[1], `t${args[1]}`);
+    } else if (op === 12 && args[2] === glslExtId) { // OpExtInst GLSL.std.450
+      const fn = GLSL_FN[args[3]];
+      if (fn) {
+        const fargs = [];
+        for (let i = 4; i < args.length; i++) fargs.push(val(args[i]));
+        lines.push(`  let t${args[1]} = ${fn}(${fargs.join(', ')});`);
+        exprs.set(args[1], `t${args[1]}`);
+      }
+    } else if (BINOPS[op]) {
+      lines.push(`  let t${args[1]} = (${val(args[2])} ${BINOPS[op]} ${val(args[3])});`);
+      exprs.set(args[1], `t${args[1]}`);
+    } else if (op === 253) { // OpReturn
+      lines.push('  return;');
+    }
+  }
+
+  out.push(`@compute @workgroup_size(${localSize[0]}, ${localSize[1]}, ${localSize[2]})`);
+  out.push(`fn ${entryName}(${builtinParams.join(', ')}) {`);
+  out.push(lines.join('\n'));
+  out.push('}');
+  return out.join('\n');
+}
+
+export class WebGPUVk {
+  #device;
+  #adapterInfo;
+  #buffers = new Map();   // id -> { gpu: GPUBuffer, size: number, shadow: Uint8Array }
+  #shaders = new Map();   // id -> { module: GPUShaderModule, wgsl: string }
+  #pipelines = new Map(); // id -> { pipeline: GPUComputePipeline }
+  #pendingReads = 0;
+
+  constructor(device, adapterInfo = null) {
+    this.#device = device;
+    this.#adapterInfo = adapterInfo;
+  }
+
+  static async create() {
+    if (typeof navigator === 'undefined' || !navigator.gpu) return null;
+    try {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) return null;
+      const device = await adapter.requestDevice();
+      return new WebGPUVk(device, adapter.info ?? null);
+    } catch {
+      return null;
+    }
+  }
+
+  static fromDevice(device, adapterInfo = null) {
+    return device ? new WebGPUVk(device, adapterInfo) : null;
+  }
+
+  deviceInfo() {
+    const limits = this.#device.limits;
+    const desc = typeof this.#adapterInfo === 'string'
+      ? this.#adapterInfo
+      : (this.#adapterInfo?.description || 'WebGPU');
+    return {
+      apiVersion: (1 << 22) | (1 << 12), // Vulkan 1.1
+      vendorId: 0x1af4,
+      deviceId: 0x1050,
+      deviceType: 3, // VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU
+      maxWorkgroupCount: [
+        limits.maxComputeWorkgroupsPerDimension,
+        limits.maxComputeWorkgroupsPerDimension,
+        limits.maxComputeWorkgroupsPerDimension,
+      ],
+      maxWorkgroupSize: [
+        limits.maxComputeWorkgroupSizeX,
+        limits.maxComputeWorkgroupSizeY,
+        limits.maxComputeWorkgroupSizeZ,
+      ],
+      maxWorkgroupInvocations: limits.maxComputeInvocationsPerWorkgroup,
+      maxPushConstantSize: 256,
+      memoryHeapSize: Math.min(limits.maxStorageBufferBindingSize || 134217728, 512 * 1024 * 1024),
+      deviceName: `VMIA WebGPU Vulkan (${desc})`,
+    };
+  }
+
+  createBuffer(id, size) {
+    const aligned = Math.max(4, (Number(size) + 3) & ~3);
+    const gpu = this.#device.createBuffer({
+      size: aligned,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    this.#buffers.set(id, {gpu, size: aligned, shadow: new Uint8Array(aligned)});
+    return 0;
+  }
+
+  destroyBuffer(id) {
+    const b = this.#buffers.get(id);
+    if (b) { b.gpu.destroy(); this.#buffers.delete(id); }
+  }
+
+  writeBuffer(id, offset, bytes) {
+    const b = this.#buffers.get(id);
+    if (!b) return -22;
+    const off = Number(offset);
+    if (off + bytes.byteLength <= b.shadow.byteLength) b.shadow.set(bytes, off);
+    const alignedLen = (bytes.byteLength + 3) & ~3;
+    if (alignedLen === bytes.byteLength && (off & 3) === 0) {
+      this.#device.queue.writeBuffer(b.gpu, off, bytes);
+    } else {
+      const aOff = off & ~3;
+      const end = Math.min(b.size, (off + bytes.byteLength + 3) & ~3);
+      this.#device.queue.writeBuffer(b.gpu, aOff, b.shadow.subarray(aOff, end));
+    }
+    return 0;
+  }
+
+  async readBuffer(id, offset, length) {
+    const b = this.#buffers.get(id);
+    if (!b) return null;
+    const aligned = (length + 3) & ~3;
+    const stage = this.#device.createBuffer({
+      size: aligned,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const enc = this.#device.createCommandEncoder();
+    enc.copyBufferToBuffer(b.gpu, Number(offset) & ~3, stage, 0, aligned);
+    this.#device.queue.submit([enc.finish()]);
+    await stage.mapAsync(GPUMapMode.READ);
+    const copy = new Uint8Array(stage.getMappedRange(0, length)).slice();
+    stage.unmap();
+    stage.destroy();
+    return copy;
+  }
+
+  copyBuffer(srcId, dstId, srcOff, dstOff, size) {
+    const s = this.#buffers.get(srcId), d = this.#buffers.get(dstId);
+    if (!s || !d) return -22;
+    const len = Number(size);
+    if (srcOff + len <= s.shadow.byteLength && dstOff + len <= d.shadow.byteLength) {
+      d.shadow.set(s.shadow.subarray(srcOff, srcOff + len), dstOff);
+    }
+    const enc = this.#device.createCommandEncoder();
+    enc.copyBufferToBuffer(s.gpu, Number(srcOff), d.gpu, Number(dstOff), len);
+    this.#device.queue.submit([enc.finish()]);
+    return 0;
+  }
+
+  createShaderWGSL(id, wgslCode) {
+    const module = this.#device.createShaderModule({code: wgslCode});
+    this.#shaders.set(id, {module, wgsl: wgslCode});
+    return 0;
+  }
+
+  createShaderSPIRV(id, spirvBytes) {
+    const wgsl = spirvToWgsl(spirvBytes);
+    return this.createShaderWGSL(id, wgsl);
+  }
+
+  destroyShader(id) { this.#shaders.delete(id); }
+
+  createComputePipeline(id, shaderId, entryPoint = 'main') {
+    const sh = this.#shaders.get(shaderId);
+    if (!sh) return -22;
+    const pipeline = this.#device.createComputePipeline({
+      layout: 'auto',
+      compute: {module: sh.module, entryPoint},
+    });
+    this.#pipelines.set(id, {pipeline});
+    return 0;
+  }
+
+  destroyPipeline(id) { this.#pipelines.delete(id); }
+
+  dispatch(pipeId, gx, gy, gz, bindings, wake = null) {
+    const p = this.#pipelines.get(pipeId);
+    if (!p) return -22;
+    const entries = [];
+    for (const b of bindings) {
+      const buf = this.#buffers.get(b.bufId);
+      if (!buf) continue;
+      const off = Number(b.offset);
+      const range = Number(b.range) || (buf.size - off);
+      entries.push({binding: b.binding, resource: {buffer: buf.gpu, offset: off, size: range}});
+    }
+    const enc = this.#device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    pass.setPipeline(p.pipeline);
+    if (entries.length > 0) {
+      const group = this.#device.createBindGroup({
+        layout: p.pipeline.getBindGroupLayout(0),
+        entries,
+      });
+      pass.setBindGroup(0, group);
+    }
+    pass.dispatchWorkgroups(gx, gy, gz);
+    pass.end();
+    this.#device.queue.submit([enc.finish()]);
+
+    // Refresh shadow copies asynchronously so subsequent host readbacks observe GPU output.
+    for (const b of bindings) {
+      const buf = this.#buffers.get(b.bufId);
+      if (!buf) continue;
+      this.#pendingReads++;
+      this.readBuffer(b.bufId, 0, buf.size).then(data => {
+        if (data && buf.shadow.byteLength >= data.byteLength) buf.shadow.set(data, 0);
+      }).catch(() => {}).finally(() => {
+        this.#pendingReads--;
+        if (this.#pendingReads === 0 && wake) wake();
+      });
+    }
+    return 0;
+  }
+
+  async waitIdle() {
+    await this.#device.queue.onSubmittedWorkDone();
+    return 0;
+  }
+
+  // Wasm import module "vk" consumed by runtime/host/wasm/vk.c.
+  imports(getMemory, wake) {
+    const u8 = () => new Uint8Array(getMemory().buffer);
+    const dv = () => new DataView(getMemory().buffer);
+    return {
+      vk_available: () => 1,
+      vk_get_device_info: outPtr => {
+        const info = this.deviceInfo();
+        const view = dv();
+        view.setUint32(outPtr + 0, info.apiVersion, true);
+        view.setUint32(outPtr + 4, info.vendorId, true);
+        view.setUint32(outPtr + 8, info.deviceId, true);
+        view.setUint32(outPtr + 12, info.deviceType, true);
+        for (let i = 0; i < 3; i++) view.setUint32(outPtr + 16 + i * 4, info.maxWorkgroupCount[i], true);
+        for (let i = 0; i < 3; i++) view.setUint32(outPtr + 28 + i * 4, info.maxWorkgroupSize[i], true);
+        view.setUint32(outPtr + 40, info.maxWorkgroupInvocations, true);
+        view.setUint32(outPtr + 44, info.maxPushConstantSize, true);
+        view.setBigUint64(outPtr + 48, BigInt(info.memoryHeapSize), true);
+        const nameBytes = UTF8_ENCODER.encode(info.deviceName).subarray(0, 255);
+        u8().fill(0, outPtr + 56, outPtr + 56 + 256);
+        u8().set(nameBytes, outPtr + 56);
+        return 1;
+      },
+      vk_create_buffer: (id, sizeLo, sizeHi) => this.createBuffer(id >>> 0, (sizeHi >>> 0) * 0x100000000 + (sizeLo >>> 0)),
+      vk_destroy_buffer: id => this.destroyBuffer(id >>> 0),
+      vk_write_buffer: (id, offLo, offHi, dataPtr, len) => {
+        const off = (offHi >>> 0) * 0x100000000 + (offLo >>> 0);
+        const slice = u8().slice(dataPtr >>> 0, (dataPtr >>> 0) + (len >>> 0));
+        return this.writeBuffer(id >>> 0, off, slice);
+      },
+      vk_read_buffer: (id, offLo, offHi, outPtr, len) => {
+        const b = this.#buffers.get(id >>> 0);
+        if (!b) return -22;
+        const off = (offHi >>> 0) * 0x100000000 + (offLo >>> 0);
+        const n = len >>> 0;
+        if (off + n > b.shadow.byteLength) return -22;
+        u8().set(b.shadow.subarray(off, off + n), outPtr >>> 0);
+        return 0;
+      },
+      vk_copy_buffer: (srcId, dstId, srcOff, dstOff, size) =>
+        this.copyBuffer(srcId >>> 0, dstId >>> 0, srcOff >>> 0, dstOff >>> 0, size >>> 0),
+      vk_create_shader: (id, codePtr, codeBytes) => {
+        const slice = u8().slice(codePtr >>> 0, (codePtr >>> 0) + (codeBytes >>> 0));
+        return this.createShaderSPIRV(id >>> 0, slice);
+      },
+      vk_destroy_shader: id => this.destroyShader(id >>> 0),
+      vk_create_compute_pipeline: (pipeId, shaderId, entryPtr, entryLen) => {
+        const entry = UTF8_DECODER.decode(u8().slice(entryPtr >>> 0, (entryPtr >>> 0) + (entryLen >>> 0))) || 'main';
+        return this.createComputePipeline(pipeId >>> 0, shaderId >>> 0, entry);
+      },
+      vk_destroy_pipeline: id => this.destroyPipeline(id >>> 0),
+      vk_dispatch: (pipeId, gx, gy, gz, bindPtr, nbind) => {
+        const view = dv();
+        const bindings = [];
+        for (let i = 0; i < (nbind >>> 0); i++) {
+          const base = (bindPtr >>> 0) + i * 24; // sizeof(VkWireBinding) = 24
+          bindings.push({
+            binding: view.getUint32(base + 0, true),
+            bufId: view.getUint32(base + 4, true),
+            offset: Number(view.getBigUint64(base + 8, true)),
+            range: Number(view.getBigUint64(base + 16, true)),
+          });
+        }
+        return this.dispatch(pipeId >>> 0, gx >>> 0, gy >>> 0, gz >>> 0, bindings, wake);
+      },
+      vk_wait_idle: () => 0,
+    };
+  }
+}

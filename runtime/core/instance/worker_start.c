@@ -99,7 +99,7 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     pair(&out, "restore", start->restore ? "1" : NULL);
     pair(&out, "restore-lazy", start->restore_lazy ? "1" : NULL);
     pair(&out, "ready", start->ready ? "1" : NULL);
-    pair(&out, "gpu", start->gpu ? "1" : NULL);
+    pair(&out, "gpu", start->gpu == RUN_GPU_ON ? "1" : start->gpu == RUN_GPU_OFF ? "0" : NULL);
     pair(&out, "audio", start->audio ? "1" : NULL);
     pair(&out, "unsafe", start->unsafe ? "1" : NULL);
     if (start->tty) {
@@ -182,7 +182,11 @@ int worker_start_decode(const char *data, size_t size, WorkerStart *start) {
         else if (!strcmp(key, "restore")) error = flag(&start->restore, value);
         else if (!strcmp(key, "restore-lazy")) error = flag(&start->restore_lazy, value);
         else if (!strcmp(key, "ready")) error = flag(&start->ready, value);
-        else if (!strcmp(key, "gpu")) error = flag(&start->gpu, value);
+        else if (!strcmp(key, "gpu")) {
+            if (!strcmp(value, "1")) start->gpu = RUN_GPU_ON;
+            else if (!strcmp(value, "0")) start->gpu = RUN_GPU_OFF;
+            else error = -LINUX_EINVAL;
+        }
         else if (!strcmp(key, "audio")) error = flag(&start->audio, value);
         else if (!strcmp(key, "unsafe")) error = flag(&start->unsafe, value);
         else if (!strcmp(key, "tty")) {

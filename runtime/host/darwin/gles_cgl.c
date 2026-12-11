@@ -3,6 +3,7 @@
 // without deprecation warnings and degrades gracefully where CGL is absent (e.g. iOS).
 #include "host/darwin/gles_cgl.h"
 #include "host/gles/gles_loader.h"
+#include "host/vulkan/host_vk_native.h"
 
 #include <dlfcn.h>
 #include <stdio.h>
@@ -37,6 +38,7 @@ struct DarwinGles {
     CGLPixelFormatObj pix;
     GlesNativeLoader *loader;
     HostGles *host_gles;
+    HostVkNative *host_vk;
 };
 
 static uintptr_t cgl_context_create(void *ctx, int major, int minor, int shared) {
@@ -113,11 +115,13 @@ DarwinGles *darwin_gles_start(char *why, size_t why_cap) {
     if (!d->loader) { darwin_gles_stop(d); return NULL; }
     d->host_gles = host_gles_new(&api, NULL);
     if (!d->host_gles) { darwin_gles_stop(d); return NULL; }
+    d->host_vk = host_vk_native_new(host_gles_gpu(d->host_gles));
     return d;
 }
 
 void darwin_gles_stop(DarwinGles *d) {
     if (!d) return;
+    if (d->host_vk) host_vk_native_free(d->host_vk);
     if (d->host_gles) host_gles_free(d->host_gles);
     if (d->loader) gles_native_loader_free(d->loader);
     if (d->pix && d->destroy_pf) d->destroy_pf(d->pix);
@@ -126,5 +130,7 @@ void darwin_gles_stop(DarwinGles *d) {
 }
 
 const HostGpu *darwin_gles_gpu(DarwinGles *d) {
-    return d && d->host_gles ? host_gles_gpu(d->host_gles) : NULL;
+    if (!d) return NULL;
+    if (d->host_vk) return host_vk_native_gpu(d->host_vk);
+    return d->host_gles ? host_gles_gpu(d->host_gles) : NULL;
 }

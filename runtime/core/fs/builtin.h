@@ -40,6 +40,7 @@ typedef struct {
     KernelTmpFs shm; // /dev/shm (KERNEL_BUILTIN_DEV)
     KernelTmpFs darwin_shm;
     KernelTmpFs udev; // /run/udev (KERNEL_BUILTIN_UDEV)
+    struct KernelBinfmtMisc *binfmt; // /proc/sys/fs/binfmt_misc (instance-wide, KERNEL_BUILTIN_PROC)
     // The default /etc files, as the fallback of a root file system (KernelMount.fallback).
     KernelMount etc;
     // The identity files, each a file mount (KERNEL_BUILTIN_IDENTITY).

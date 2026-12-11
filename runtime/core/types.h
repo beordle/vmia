@@ -11,7 +11,7 @@ typedef struct { int32_t value; } GuestPid;
 typedef struct { uint32_t value; } GuestUid;
 typedef struct { uint32_t value; } GuestGid;
 
-typedef enum { GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
+typedef enum { GUEST_ANY = 0, GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
 
 // A kernel object's number in its instance's object table (core/instance/object.h), the same in every
 // process: `index` names a record, `generation` the use of it. {0, 0}: no object.

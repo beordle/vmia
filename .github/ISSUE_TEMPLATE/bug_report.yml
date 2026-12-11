@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a bug, crash, or Linux ABI mismatch in VMIA
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened vs. what you expected (native Linux behavior is the oracle).
+    validations:
+      required: true
+
+  - type: dropdown
+    id: host
+    attributes:
+      label: Host Platform
+      options:
+        - Linux x86-64
+        - Linux AArch64
+        - macOS Apple Silicon (shadow)
+        - macOS Apple Silicon (--engine hv)
+        - macOS Rosetta (x86-64)
+        - WebAssembly (Browser)
+        - WebAssembly (Node.js)
+        - Windows x64 / ARM64
+        - iOS
+        - ESP32-S3
+    validations:
+      required: true
+
+  - type: dropdown
+    id: guest
+    attributes:
+      label: Guest Architecture
+      options:
+        - Linux x86-64
+        - Linux AArch64
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Exact command, rootfs/image, and minimal reproducer.
+      placeholder: |
+        vmia run --root /path/to/alpine /bin/busybox ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Trace Output
+      description: Relevant stderr, `--trace` output, or commit hash (`git rev-parse --short HEAD`).
+      render: shell

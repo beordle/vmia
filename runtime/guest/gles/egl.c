@@ -24,6 +24,7 @@ enum {
     EGL_NOT_INITIALIZED = 0x3001,
     EGL_BAD_ATTRIBUTE = 0x3004,
     EGL_BAD_CONTEXT = 0x3006,
+    EGL_CONTEXT_LOST = 0x300E,
     EGL_BAD_DISPLAY = 0x3008,
     EGL_BAD_PARAMETER = 0x300c,
     EGL_VENDOR = 0x3053,
@@ -196,6 +197,10 @@ EGL_EXPORT EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface
 
 EGL_EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     (void)dpy, (void)surface;
+    if (vmia_gles_ctx_lost()) {
+        last_error = EGL_CONTEXT_LOST;
+        return EGL_FALSE;
+    }
     last_error = EGL_SUCCESS;
     return EGL_TRUE;
 }

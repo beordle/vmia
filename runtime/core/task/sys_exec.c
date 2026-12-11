@@ -1,4 +1,7 @@
 #include "core/task/sys_exec.h"
+#include "core/fs/binfmt_misc.h"
+#include "core/task/task.h"
+#include "core/instance/instance.h"
 #include "core/instance/instance_limits.h"
 #include "core/linux_errno.h"
 #include "core/fd/sys_file.h"
@@ -116,8 +119,15 @@ static int load(KernelFiles *files, KernelExec *exec) {
                                   sizeof(exec->program), NULL))
             return -LINUX_ENAMETOOLONG;
         char interpreter[256], argument[256];
-        int has_argument;
-        if (!kernel_exec_shebang((const char *)exec->contents.data, exec->contents.size, interpreter, argument,
+        int has_argument = 0;
+        uint32_t bm_flags = 0;
+        KernelBinfmtMisc *bm = (kernel_current && kernel_current->process && kernel_current->process->instance)
+                                   ? kernel_current->process->instance->binfmt
+                                   : NULL;
+        int matched_bm = bm && kernel_binfmt_match(bm, current, exec->contents.data, exec->contents.size,
+                                                   interpreter, &bm_flags);
+        if (!matched_bm &&
+            !kernel_exec_shebang((const char *)exec->contents.data, exec->contents.size, interpreter, argument,
                                  &has_argument)) {
             exec->darwin_release_policy = release_policy;
             // A file opened here is named as Linux names it, by the path its links lead to: that of
@@ -128,12 +138,14 @@ static int load(KernelFiles *files, KernelExec *exec) {
             return 0;
         }
         if (depth == SCRIPT_DEPTH) return -LINUX_ELOOP;
-        // argv[0] gives way to the interpreter, its argument and the script's path.
+        // argv[0] gives way to the interpreter, its argument (for #!) and the target path,
+        // unless binfmt_misc 'P' (preserve argv[0]) is set.
         char *front[3] = {interpreter};
         size_t count = 1;
-        if (has_argument) front[count++] = argument;
+        if (!matched_bm && has_argument) front[count++] = argument;
         front[count++] = current;
-        if ((error = prepend(exec, count, front, 1))) return error;
+        size_t drop = (matched_bm && (bm_flags & KERNEL_BINFMT_PRESERVE_ARGV0)) ? 0 : 1;
+        if ((error = prepend(exec, count, front, drop))) return error;
         kernel_file_bytes_release(&exec->contents);
         guest_file_release(exec->file);
         exec->file = NULL;

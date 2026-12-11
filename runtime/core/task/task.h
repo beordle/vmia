@@ -28,6 +28,7 @@ struct KernelSignalDispositions;
 
 typedef struct KernelProcess {
     GuestMachine machine;
+    uint8_t dual_isa; // 1 when the worker can execute both GUEST_X86_64 and GUEST_AARCH64 ELFs
     // The guest's pid: what getpid returns, and the sender of the signals it sends. It comes from
     // the instance's process table (core/task/sys_process.h).
     int32_t pid;

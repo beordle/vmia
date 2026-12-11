@@ -186,12 +186,16 @@ int darwin_worker_main(const WorkerStart *start) {
             posix_pty_bridge_start(&main_thread.task, table, in_dup, out_dup, -1, start->tty_cols, start->tty_rows))
             return report("cannot allocate the exec pseudo-terminal");
     }
-    if (start->gpu) {
+    if (start->gpu != RUN_GPU_OFF) {
         char why[160] = "cannot initialize GPU";
         DarwinGles *gles = darwin_gles_start(why, sizeof(why));
-        if (!gles) return report(why);
-        darwin_guest_process()->instance->gpu = kernel_gpu_new(darwin_gles_gpu(gles));
-        if (!darwin_guest_process()->instance->gpu) return report("cannot initialize virtio-gpu");
+        if (!gles) {
+            if (start->gpu == RUN_GPU_ON) return report(why);
+        } else {
+            darwin_guest_process()->instance->gpu = kernel_gpu_new(darwin_gles_gpu(gles));
+            if (!darwin_guest_process()->instance->gpu && start->gpu == RUN_GPU_ON)
+                return report("cannot initialize virtio-gpu");
+        }
     }
     if (start->audio) {
         char why[160] = "cannot initialize audio";

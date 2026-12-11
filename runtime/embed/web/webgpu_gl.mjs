@@ -188,6 +188,9 @@ export class WebGPUGl {
     this.#vaos.set(0, {attribs: new Map()});
   }
 
+  get device() { return this.#device; }
+  get adapterInfo() { return this.#adapterInfo; }
+
   static fromDevice(device, adapterInfo) {
     return new WebGPUGl(device, adapterInfo || 'WebGPU');
   }

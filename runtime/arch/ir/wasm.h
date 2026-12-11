@@ -56,11 +56,12 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 9,             // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 11,            // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
     IR_WASM_MODULE_BLOCKS = 4096, // the most blocks a module holds (refactor/39-aot.md, section 3)
+    IR_WASM_CROSS_DEPTH_MAX = 10, // max non-tail cross-module call_indirect depth (WebKit/JSC safe)
 };
 
 // Cached 64 MiB high-address band for inline 47-bit paged lookup (base == 0: empty).
@@ -105,11 +106,16 @@ typedef struct IrWasmContext {
     uint32_t arena_limit;
     uint32_t arena_delta;
     IrWasmBand bands[8]; // direct-mapped 64 MiB high-address band caches ((base >> 26) & 7)
-    IrWasmTlb tlb[256];  // direct-mapped 4 KiB page TLB (((guest >> 12) ^ (guest >> 20)) & 255)
+    IrWasmTlb tlb[256];  // 2-way set-associative 4 KiB page TLB (128 sets x 2 ways)
+    uint32_t cross_depth; // current non-tail cross-module call_indirect depth (WebKit/JSC fallback)
+    uint32_t cross_pad;
 } IrWasmContext;
-_Static_assert(sizeof(IrWasmContext) == 4288, "the context's layout is the blocks'");
+_Static_assert(sizeof(IrWasmContext) == 4296, "the context's layout is the blocks'");
 
-static inline uint32_t ir_wasm_tlb_slot(uint64_t addr) { return (uint32_t)(((addr >> 12) ^ (addr >> 20)) & 255u); }
+// Base index (way 0) of the 2-way set for `addr`; way 1 is at +1.
+static inline uint32_t ir_wasm_tlb_set(uint64_t addr) {
+    return (uint32_t)((((addr >> 12) ^ (addr >> 19)) & 127u) << 1);
+}
 
 enum { IR_WASM_EXIT_WRITE = 1, IR_WASM_EXIT_STACK = 2 };
 
@@ -153,6 +159,12 @@ void ir_wasm_exit(const IrWasmContext *context, uint64_t pc, IrExit *exit);
 // A jump to the pc of another of them is a tail call to it. 0 with the module's bytes in *out
 // (malloc'ed, *size), or -1 (*why says why: an operation the back end has no code for, too many
 // blocks, no memory).
+enum {
+    IR_WASM_F_CROSS_TAIL = 1u << 0, // allow cross-instance return_call_indirect via table 0 (non-WebKit hosts)
+};
+
+int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t flags, unsigned char **out, size_t *size,
+                         const char **why);
 int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **out, size_t *size, const char **why);
 
 #endif
