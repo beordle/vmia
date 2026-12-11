@@ -5865,6 +5865,9 @@ typedef struct {
     DarwinRegistryPlaneEntry planes[IO_PLANE_COUNT];
     const DarwinIOProperty *properties;
     size_t property_count;
+    DarwinDevicePropertyTable (*properties_fn)(void);
+    const DarwinIOProperty *(*find_property_fn)(const char *key);
+    int (*conforms_fn)(const char *class_name);
 } DarwinRegistryEntry;
 
 static const DarwinIOProperty darwin_io_resources_properties[] = {
@@ -6022,6 +6025,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
                     (1u << IO_STORAGE_DEVICE) | (1u << IO_USB_CONTROLLER) | (1u << IO_BLUETOOTH) | (1u << IO_MEDIA_KEYS),
                     1u << IO_REGISTRY_ROOT},
                    {"IODeviceTree:/", (1u << IO_ARM_IO) | (1u << IO_NVRAM), 1u << IO_REGISTRY_ROOT}},
+        .properties_fn = darwin_device_platform_properties,
     },
     [IO_RESOURCES] = {
         .name = "IOResources", .class = "IOResources",
@@ -6090,6 +6094,9 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
             [IO_SERVICE_PLANE] = {"IOService:/options", 0, 1u << IO_PLATFORM},
             [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/options", 0, 1u << IO_PLATFORM},
         },
+        .properties_fn = darwin_device_nvram_properties,
+        .find_property_fn = darwin_device_nvram_get,
+        .conforms_fn = darwin_device_nvram_conforms,
     },
     [IO_POWER_SOURCE] = {
         .name = "AppleSmartBattery", .class = "AppleSmartBattery", .superclass = "IOPMPowerSource",
@@ -6097,6 +6104,8 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
             [IO_SERVICE_PLANE] = {"IOService:/IOPMrootDomain/AppleSmartBattery", 0, 1u << IO_PM_ROOT_DOMAIN},
             [IO_POWER_PLANE] = {"IOPower:/IOPowerConnection/IOPMrootDomain/AppleSmartBattery", 0, 1u << IO_PM_ROOT_DOMAIN},
         },
+        .properties_fn = darwin_device_power_source_properties,
+        .conforms_fn = darwin_device_power_source_conforms,
     },
     [IO_SMC] = {
         .name = "AppleSMC", .class = "AppleSMC", .superclass = "AppleSMCKeys",
@@ -6104,18 +6113,24 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
             [IO_SERVICE_PLANE] = {"IOService:/AppleSMC", 0, 1u << IO_PLATFORM},
             [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/arm-io/smc", 0, 1u << IO_ARM_IO},
         },
+        .properties_fn = darwin_device_smc_properties,
+        .conforms_fn = darwin_device_smc_conforms,
     },
     [IO_NET_CONTROLLER] = {
         .name = "VMIAEthernet", .class = "VMIAEthernetController", .superclass = "IOEthernetController",
         .planes = {
             [IO_SERVICE_PLANE] = {"IOService:/VMIAEthernet", 1u << IO_NET_INTERFACE, 1u << IO_PLATFORM},
         },
+        .properties_fn = darwin_device_net_controller_properties,
+        .conforms_fn = darwin_device_net_controller_conforms,
     },
     [IO_NET_INTERFACE] = {
         .name = "en0", .class = "IOEthernetInterface", .superclass = "IONetworkInterface",
         .planes = {
             [IO_SERVICE_PLANE] = {"IOService:/VMIAEthernet/en0", 0, 1u << IO_NET_CONTROLLER},
         },
+        .properties_fn = darwin_device_net_interface_properties,
+        .conforms_fn = darwin_device_net_interface_conforms,
     },
     [IO_BACKLIGHT] = {
         .name = "AppleARMBacklight", .class = "AppleARMBacklight", .superclass = "IODisplayParameterHandler",
@@ -6123,69 +6138,73 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
             [IO_SERVICE_PLANE] = {"IOService:/arm-io/display/AppleARMBacklight", 0, 1u << IO_DISPLAY_CONTROLLER},
             [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/arm-io/backlight", 0, 1u << IO_ARM_IO},
         },
+        .properties_fn = darwin_device_backlight_properties,
+        .conforms_fn = darwin_device_backlight_conforms,
     },
     [IO_ALS] = {
         .name = "VMIAAmbientLightSensor", .class = "VMIAAmbientLightSensor", .superclass = "IOHIDDevice",
         .planes = {
             [IO_SERVICE_PLANE] = {"IOService:/VMIAAmbientLightSensor", 0, 1u << IO_PLATFORM},
         },
+        .properties_fn = darwin_device_als_properties,
+        .conforms_fn = darwin_device_als_conforms,
     },
     [IO_VIRTIO_SOUND] = {
         .name = "AppleVirtIOSound", .class = "AppleVirtIOSound", .superclass = "IOService",
         .planes = {
             [IO_SERVICE_PLANE] = {"IOService:/AppleVirtIOSound", 0, 1u << IO_PLATFORM},
         },
+        .properties_fn = darwin_device_virtio_sound_properties,
+        .conforms_fn = darwin_device_virtio_sound_conforms,
     },
     [IO_STORAGE_DEVICE] = {
         .name = "VMIAVirtIOBlock", .class = "VMIAVirtIOBlock", .superclass = "IOBlockStorageDevice",
         .planes = {
             [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock", 1u << IO_MEDIA, 1u << IO_PLATFORM},
         },
+        .properties_fn = darwin_device_storage_device_properties,
+        .conforms_fn = darwin_device_storage_device_conforms,
     },
     [IO_MEDIA] = {
         .name = "disk1s1", .class = "AppleAPFSVolume", .superclass = "IOMedia",
         .planes = {
             [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock/disk1s1", 0, 1u << IO_STORAGE_DEVICE},
         },
+        .properties_fn = darwin_device_media_properties,
+        .conforms_fn = darwin_device_media_conforms,
     },
     [IO_USB_CONTROLLER] = {
         .name = "VMIAUSBHostController", .class = "VMIAUSBHostController", .superclass = "IOUSBHostController",
         .planes = {
             [IO_SERVICE_PLANE] = {"IOService:/VMIAUSBHostController", 0, 1u << IO_PLATFORM},
         },
+        .properties_fn = darwin_device_usb_controller_properties,
+        .conforms_fn = darwin_device_usb_controller_conforms,
     },
     [IO_BLUETOOTH] = {
         .name = "VMIABluetoothHCI", .class = "VMIABluetoothHCI", .superclass = "IOBluetoothHCIController",
         .planes = {
             [IO_SERVICE_PLANE] = {"IOService:/VMIABluetoothHCI", 0, 1u << IO_PLATFORM},
         },
+        .properties_fn = darwin_device_bluetooth_properties,
+        .conforms_fn = darwin_device_bluetooth_conforms,
     },
     [IO_MEDIA_KEYS] = {
         .name = "VMIAConsumerHID", .class = "VMIAConsumerHID", .superclass = "IOHIDDevice",
         .planes = {
             [IO_SERVICE_PLANE] = {"IOService:/VMIAConsumerHID", 0, 1u << IO_PLATFORM},
         },
+        .properties_fn = darwin_device_consumer_hid_properties,
+        .conforms_fn = darwin_device_consumer_hid_conforms,
     },
 };
 
 static DarwinDevicePropertyTable darwin_iokit_entry_properties(unsigned object) {
-    if (object == IO_PLATFORM) return darwin_device_platform_properties();
-    if (object == IO_NVRAM) return darwin_device_nvram_properties();
-    if (object == IO_POWER_SOURCE) return darwin_device_power_source_properties();
-    if (object == IO_SMC) return darwin_device_smc_properties();
-    if (object == IO_NET_CONTROLLER) return darwin_device_net_controller_properties();
-    if (object == IO_NET_INTERFACE) return darwin_device_net_interface_properties();
-    if (object == IO_BACKLIGHT) return darwin_device_backlight_properties();
-    if (object == IO_ALS) return darwin_device_als_properties();
-    if (object == IO_VIRTIO_SOUND) return darwin_device_virtio_sound_properties();
-    if (object == IO_STORAGE_DEVICE) return darwin_device_storage_device_properties();
-    if (object == IO_MEDIA) return darwin_device_media_properties();
-    if (object == IO_USB_CONTROLLER) return darwin_device_usb_controller_properties();
-    if (object == IO_BLUETOOTH) return darwin_device_bluetooth_properties();
-    if (object == IO_MEDIA_KEYS) return darwin_device_consumer_hid_properties();
+    const DarwinRegistryEntry *entry = &darwin_io_registry[object];
+    if (entry->properties_fn) return entry->properties_fn();
     return (DarwinDevicePropertyTable){
-        .properties = darwin_io_registry[object].properties,
-        .count = darwin_io_registry[object].property_count,
+        .properties = entry->properties,
+        .count = entry->property_count,
     };
 }
 
@@ -6197,7 +6216,8 @@ static int darwin_iokit_plane(const char *name) {
 }
 
 static const DarwinIOProperty *darwin_iokit_find_property(unsigned object, const char *key) {
-    if (object == IO_NVRAM) return darwin_device_nvram_get(key);
+    const DarwinRegistryEntry *entry = &darwin_io_registry[object];
+    if (entry->find_property_fn) return entry->find_property_fn(key);
     DarwinDevicePropertyTable table = darwin_iokit_entry_properties(object);
     for (size_t i = 0; i < table.count; ++i)
         if (!strcmp(table.properties[i].key, key)) return &table.properties[i];
@@ -6224,20 +6244,8 @@ static int darwin_iokit_conforms(unsigned object, const char *class) {
     if (!strcmp(class, "OSObject")) return 1;
     if (object == IO_ITERATOR) return !strcmp(class, "OSIterator");
     if ((object == IO_POINTER || object == IO_KEYBOARD) && !strcmp(class, "IOHIDEventService")) return 1;
-    if (object == IO_NVRAM) return darwin_device_nvram_conforms(class);
-    if (object == IO_POWER_SOURCE) return darwin_device_power_source_conforms(class);
-    if (object == IO_SMC) return darwin_device_smc_conforms(class);
-    if (object == IO_NET_CONTROLLER) return darwin_device_net_controller_conforms(class);
-    if (object == IO_NET_INTERFACE) return darwin_device_net_interface_conforms(class);
-    if (object == IO_BACKLIGHT) return darwin_device_backlight_conforms(class);
-    if (object == IO_ALS) return darwin_device_als_conforms(class);
-    if (object == IO_VIRTIO_SOUND) return darwin_device_virtio_sound_conforms(class);
-    if (object == IO_STORAGE_DEVICE) return darwin_device_storage_device_conforms(class);
-    if (object == IO_MEDIA) return darwin_device_media_conforms(class);
-    if (object == IO_USB_CONTROLLER) return darwin_device_usb_controller_conforms(class);
-    if (object == IO_BLUETOOTH) return darwin_device_bluetooth_conforms(class);
-    if (object == IO_MEDIA_KEYS) return darwin_device_consumer_hid_conforms(class);
     const DarwinRegistryEntry *entry = &darwin_io_registry[object];
+    if (entry->conforms_fn) return entry->conforms_fn(class);
     return !strcmp(class, entry->class) || (entry->superclass && !strcmp(class, entry->superclass)) ||
            !strcmp(class, "IORegistryEntry") ||
            (object != IO_REGISTRY_ROOT && !strcmp(class, "IOService"));
@@ -11825,18 +11833,10 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
             uint32_t obj_gen = snapshot_get_u32(in);
             if (obj_idx && process->instance && process->instance->objects && process->instance->snapshot_coord &&
                 (p->kind == DARWIN_PORT_MEMORY_ENTRY || p->kind == DARWIN_PORT_SURFACE)) {
-                const KernelSnapshotCoord *coord = process->instance->snapshot_coord;
-                uint32_t bcount = coord->darwin_backing_count;
-                if (bcount > SNAPSHOT_DARWIN_BACKINGS_MAX) bcount = SNAPSHOT_DARWIN_BACKINGS_MAX;
-                for (uint32_t bi = 0; bi < bcount; ++bi) {
-                    if (coord->darwin_backings[bi].old_index == obj_idx &&
-                        coord->darwin_backings[bi].old_generation == obj_gen) {
-                        KernelObjectId new_id = coord->darwin_backings[bi].new_id;
-                        if (kernel_object_darwin_backing_attach(process->instance->objects, new_id) == 0)
-                            p->object = new_id;
-                        break;
-                    }
-                }
+                const KernelSnapshotDarwinBacking *b =
+                    snapshot_coord_find_darwin_backing(process->instance->snapshot_coord, obj_idx, obj_gen);
+                if (b && kernel_object_darwin_backing_attach(process->instance->objects, b->new_id) == 0)
+                    p->object = b->new_id;
             }
         } else {
             p->iokit_matches = snapshot_get_u16(in);
