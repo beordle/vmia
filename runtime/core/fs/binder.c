@@ -11,6 +11,7 @@
 #include "core/instance/instance.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
+#include "core/net/unix_socket.h"
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"
 
@@ -48,7 +49,7 @@ enum {
     BINDER_BUFFER_HAS_PARENT = 1,
     TF_ONE_WAY = 1, TF_ACCEPT_FDS = 0x10, TF_CLEAR_BUF = 0x20, FLAT_ACCEPTS_FDS = 0x100,
     TX_QUEUED = 1, TX_DELIVERED, TX_REPLIED,
-    RIGHT_TMPFS = 1, RIGHT_HOST,
+    RIGHT_TMPFS = 1, RIGHT_HOST, RIGHT_UNIX,
     PROC_MAPPED = 1,
     BINDER_MAP_MAX = 4 * 1024 * 1024,
 };
@@ -181,6 +182,8 @@ static int add_ref(KernelBinder *binder, uint32_t proc, uint32_t id) {
 static void release_right(Instance *instance, const KernelBinderFd *right) {
     if (right->kind == RIGHT_TMPFS) kernel_object_inflight_drop(instance->objects, right->description);
     if (right->kind == RIGHT_HOST) instance->release_handle(instance, right->broker_hold);
+    if (right->kind == RIGHT_UNIX)
+        kernel_unix_drop(instance->unix_sockets, right->endpoint, KERNEL_TRANSPORT_OWNER_PID);
 }
 
 static void release_rights(Instance *instance, KernelBinderTransaction *tx) {
@@ -196,8 +199,16 @@ static int hold_fd(BinderFile *file, KernelBinderTransaction *tx, uint32_t offse
     const GuestFdResource *resource = guest_file_resource(description);
     Instance *instance = file->instance;
     KernelBinderFd right = {.offset = offset};
-    int status = kernel_tmpfs_share_file(resource, NULL, 0, &right.description);
-    if (status > 0) {
+    uint32_t endpoint;
+    unsigned open_flags;
+    int unix_socket = instance->unix_sockets && kernel_unix_file(resource, &endpoint, &open_flags);
+    int status = unix_socket ? 0 : kernel_tmpfs_share_file(resource, NULL, 0, &right.description);
+    if (unix_socket) {
+        right.kind = RIGHT_UNIX;
+        right.endpoint = endpoint;
+        right.flags = open_flags;
+        status = kernel_unix_hold(instance->unix_sockets, endpoint, KERNEL_TRANSPORT_OWNER_PID);
+    } else if (status > 0) {
         right.kind = RIGHT_TMPFS;
         status = kernel_object_inflight_take(instance->objects, right.description);
     } else if (!status) {
@@ -564,6 +575,8 @@ static int receive_fd(BinderFile *file, const KernelBinderFd *right) {
     GuestFdTable *table = kernel_process_fds(kernel_current->process);
     if (right->kind == RIGHT_TMPFS)
         return kernel_tmpfs_install_right(instance, table, right->description, GUEST_FD_CLOEXEC);
+    if (right->kind == RIGHT_UNIX)
+        return kernel_unix_install_right(instance->unix_sockets, table, right->endpoint, right->flags, 1);
     int64_t handle;
     int error = instance->fetch_handle(instance, right->broker_hold, 0, &handle);
     if (error) return error;

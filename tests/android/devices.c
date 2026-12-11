@@ -10,6 +10,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -156,6 +157,17 @@ static void binder(void) {
         binder_receive(fd, BR_REPLY, &tx);
         CHECK(tx.data_size == 0);
         binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+        tx = (struct binder_transaction_data){.code = 19, .flags = TF_ACCEPT_FDS};
+        binder_send(fd, BC_TRANSACTION, &tx, sizeof(tx));
+        binder_receive(fd, BR_REPLY, &tx);
+        CHECK(tx.data_size == sizeof(struct binder_fd_object));
+        const struct binder_fd_object *endpoint = (const void *)(uintptr_t)tx.data.ptr.buffer;
+        CHECK(endpoint->hdr.type == BINDER_TYPE_FD && fcntl(endpoint->fd, F_GETFD) == FD_CLOEXEC);
+        CHECK((fcntl(endpoint->fd, F_GETFL) & O_NONBLOCK) == O_NONBLOCK);
+        char event[8];
+        CHECK(read(endpoint->fd, event, sizeof(event)) == sizeof("vsync") && !strcmp(event, "vsync"));
+        CHECK(!close(endpoint->fd));
+        binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
         _exit(0);
     }
     binder_send(fd, BC_ENTER_LOOPER, NULL, 0);
@@ -188,6 +200,20 @@ static void binder(void) {
     binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
     tx = (struct binder_transaction_data){0};
     binder_send(fd, BC_REPLY, &tx, sizeof(tx));
+    CHECK(poll(&pfd, 1, 5000) == 1 && (pfd.revents & POLLIN));
+    binder_receive(fd, BR_TRANSACTION, &tx);
+    CHECK(tx.code == 19 && !tx.data_size);
+    binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+    int tube[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, tube));
+    CHECK(write(tube[1], "vsync", sizeof("vsync")) == sizeof("vsync"));
+    const struct binder_fd_object endpoint = {.hdr.type = BINDER_TYPE_FD, .fd = (uint32_t)tube[0]};
+    const binder_size_t endpoint_offset = 0;
+    tx = (struct binder_transaction_data){.data_size = sizeof(endpoint), .offsets_size = sizeof(endpoint_offset),
+                                          .data.ptr.buffer = (uintptr_t)&endpoint,
+                                          .data.ptr.offsets = (uintptr_t)&endpoint_offset};
+    binder_send(fd, BC_REPLY, &tx, sizeof(tx));
+    CHECK(!close(tube[0]) && !close(tube[1]));
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
     close(fd);

@@ -50,7 +50,10 @@ typedef struct {
 } KernelBinderRef;
 
 typedef struct {
-    int64_t broker_hold;
+    union {
+        int64_t broker_hold;
+        uint32_t endpoint;
+    };
     KernelObjectId description;
     uint32_t offset, flags;
     uint8_t kind;

@@ -27,6 +27,9 @@ int kernel_unix_file(const GuestFdResource *resource, uint32_t *ref, unsigned *o
 // An open file of endpoint `ref`, which this process already holds (a Windows fork child's copy
 // of its parent's, whose hold the parent took for it before it ran).
 int kernel_unix_file_adopt(KernelUnix *view, uint32_t ref, unsigned open_flags, GuestFdResource *out);
+// Install a new descriptor while the transport keeps the endpoint alive in flight.
+int kernel_unix_install_right(KernelUnix *view, GuestFdTable *files, uint32_t ref, unsigned open_flags,
+                              int cloexec);
 
 // A fork child whose memory the host's fork copied: the module's process-local state, which a
 // thread of the parent may have held at the fork.
