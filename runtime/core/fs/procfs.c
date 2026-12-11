@@ -5,6 +5,7 @@
 #include "core/fd/shared_status.h"
 #include "core/fs/proc_mem.h"
 #include "core/fs/proc_userns.h"
+#include "core/fs/binder.h"
 #include "../abi_wire.h"
 #include "../linux_errno.h"
 #include "core/event/kernel_lock.h"
@@ -748,6 +749,14 @@ static int descriptor_number(const char *text) {
 // 0 when there is none.
 static char *generate(const KernelProcFs *fs, const char *path, size_t *length, uint64_t *ino) {
     *ino = 0;
+    if (!strcmp(path, "binder/trace")) {
+        *ino = 1501;
+        return kernel_binder_trace_render(fs->instance, 1, length);
+    }
+    if (!strcmp(path, "binder/stats")) {
+        *ino = 1502;
+        return kernel_binder_trace_render(fs->instance, 0, length);
+    }
     for (size_t i = 0; i < sizeof(fixed_files) / sizeof(fixed_files[0]); ++i)
         if (!strcmp(path, fixed_files[i].name)) {
             *ino = fixed_files[i].ino;
@@ -881,7 +890,7 @@ static int root_entries(const KernelProcFs *fs, KernelDirEntry **entries, size_t
         {"cpuinfo", 1001, KERNEL_DT_REG}, {"meminfo", 1002, KERNEL_DT_REG},
         {"uptime", 1003, KERNEL_DT_REG}, {"version", 1004, KERNEL_DT_REG}, {"loadavg", 1005, KERNEL_DT_REG},
         {"stat", 1006, KERNEL_DT_REG}, {"net", 1200, KERNEL_DT_DIR}, {"sys", 1300, KERNEL_DT_DIR},
-        {"sysvipc", 1400, KERNEL_DT_DIR},
+        {"sysvipc", 1400, KERNEL_DT_DIR}, {"binder", 1500, KERNEL_DT_DIR},
     };
     *count = sizeof(root) / sizeof(root[0]);
     if (!(*entries = malloc(sizeof(root)))) return -LINUX_ENOMEM;
@@ -1392,6 +1401,10 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             {".", 1400, KERNEL_DT_DIR}, {"..", 1000, KERNEL_DT_DIR}, {"msg", 1401, KERNEL_DT_REG},
             {"sem", 1402, KERNEL_DT_REG}, {"shm", 1403, KERNEL_DT_REG},
         };
+        static const KernelDirEntry binder[] = {
+            {".", 1500, KERNEL_DT_DIR}, {"..", 1000, KERNEL_DT_DIR},
+            {"trace", 1501, KERNEL_DT_REG}, {"stats", 1502, KERNEL_DT_REG},
+        };
         if (!*path) {
             error = root_entries(fs, &entries, &count);
         } else if (!strcmp(path, "sysvipc")) {
@@ -1403,6 +1416,11 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             ino = 1200;
             count = sizeof(net) / sizeof(net[0]);
             if ((entries = malloc(sizeof(net)))) memcpy(entries, net, sizeof(net));
+            else error = -LINUX_ENOMEM;
+        } else if (!strcmp(path, "binder")) {
+            ino = 1500;
+            count = sizeof(binder) / sizeof(binder[0]);
+            if ((entries = malloc(sizeof(binder)))) memcpy(entries, binder, sizeof(binder));
             else error = -LINUX_ENOMEM;
         } else if (sys_directory(fs, path)) {
             ino = sys_ino(path);
@@ -1525,6 +1543,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         return procfs_stat(instance, (KernelFsNode){0}, "self/mounts", 0, out);
     }
     if (!strcmp(path, "sysvipc")) return directory_stat(out, 1400, 0040555u, 2), 0;
+    if (!strcmp(path, "binder")) return directory_stat(out, 1500, 0040555u, 2), 0;
     if (sys_directory(fs, path)) return directory_stat(out, sys_ino(path), 0040555u, 2), 0;
     int setting = proc_sysctl_find(fs, path);
     if (setting >= 0) return proc_sysctl_status((unsigned)setting, out), 0;

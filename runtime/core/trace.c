@@ -28,6 +28,7 @@ unsigned linux_trace_parse(const char *setting) {
         else if (len == 4 && !memcmp(start, "proc", 4)) mask |= TRACE_CAT_PROC;
         else if (len == 3 && !memcmp(start, "sig", 3)) mask |= TRACE_CAT_SIG;
         else if (len == 4 && !memcmp(start, "sync", 4)) mask |= TRACE_CAT_SYNC;
+        else if (len == 6 && !memcmp(start, "binder", 6)) mask |= TRACE_CAT_BINDER;
     }
     return mask;
 }
