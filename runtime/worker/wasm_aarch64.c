@@ -341,6 +341,7 @@ static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *ex
         t->aot_ctx_valid = 1;
     }
     t->aot_ctx.fuel = fuel;
+    t->aot_ctx.cross_depth = 0;
     ++worker.aot_calls;
     aot_running = self;
     aot_running_thread = t;
@@ -572,9 +573,11 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             if (kind == 0) kind = exit.kind == IR_EXIT_JUMP ? AARCH64_EXIT_MISS : aarch64_cpu_exit(&t->s, &exit);
             if (use_aot) {
                 uint64_t hit_serial = self->serial ^ ((uint64_t)self->jumps.alloc_gen << 24);
-                if (wasm_aot_hit_bump(&worker.hits, hit_serial, pc, 2u) == WASM_AOT_JIT_THRESHOLD)
+                uint32_t hits = wasm_aot_hit_bump(&worker.hits, hit_serial, pc, 2u);
+                if (hits == WASM_AOT_JIT_THRESHOLD || hits == WASM_AOT_JIT_FLUSH_THRESHOLD)
                     wasm_aot_live_compile_hot(&self->jumps, &self->aot_live, &worker.gcache, self, &a64_lift_ops, pc,
-                                              &worker.aot_modules, &worker.aot_compiled);
+                                              hits == WASM_AOT_JIT_FLUSH_THRESHOLD, &worker.aot_modules,
+                                              &worker.aot_compiled);
             }
         }
 
@@ -881,6 +884,12 @@ static const HostTask host_task = {
 };
 
 // ---- Wasm embedder exports ------------------------------------------------------------------------
+
+WASM_EXPORT("vmia_aot_set_cross_tail")
+void vmia_aot_set_cross_tail(uint32_t on) {
+    if (on) worker.gcache.wasm_flags |= IR_WASM_F_CROSS_TAIL;
+    else worker.gcache.wasm_flags &= ~(uint32_t)IR_WASM_F_CROSS_TAIL;
+}
 
 typedef struct WasmImage {
     char *name;

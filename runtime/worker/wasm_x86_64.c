@@ -419,6 +419,12 @@ static void aot_seed_record(uint64_t owner, uint64_t pc, int compat, uint32_t we
     }
 }
 
+WASM_EXPORT("vmia_aot_set_cross_tail")
+void vmia_aot_set_cross_tail(uint32_t on) {
+    if (on) worker.live_gcache.wasm_flags |= IR_WASM_F_CROSS_TAIL;
+    else worker.live_gcache.wasm_flags &= ~(uint32_t)IR_WASM_F_CROSS_TAIL;
+}
+
 WASM_EXPORT("vmia_aot_cross_jumps") uint64_t vmia_aot_cross_jumps(void) { return aot.cross_jumps; }
 
 WASM_EXPORT("vmia_aot_active_process") uint64_t vmia_aot_active_process(void) {
@@ -2382,6 +2388,7 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
         t->aot_ctx_live = 1;
     }
     t->aot_ctx.fuel = fuel;
+    t->aot_ctx.cross_depth = 0;
     if (aot.stats && tls_worker_id == 0) ++aot.calls;
     aot_running = self;
     aot_running_thread = t;
@@ -2511,10 +2518,11 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                                         &memory, &exit, chain_fuel, &ran);
             if (live_eligible) {
                 uint64_t hit_serial = self->serial ^ ((uint64_t)self->live_jumps.alloc_gen << 24) ^ ((uint64_t)a64 << 62);
-                if (wasm_aot_hit_bump(&worker.live_hits, hit_serial, pc, a64 ? 3u : 0u) == WASM_AOT_JIT_THRESHOLD) {
+                uint32_t hits = wasm_aot_hit_bump(&worker.live_hits, hit_serial, pc, a64 ? 3u : 0u);
+                if (hits == WASM_AOT_JIT_THRESHOLD || hits == WASM_AOT_JIT_FLUSH_THRESHOLD) {
                     WasmAotLiftOps ops = a64 ? a64_live_lift_ops() : x86_live_lift_ops;
                     wasm_aot_live_compile_hot(&self->live_jumps, &self->live_aot, &worker.live_gcache, self, &ops, pc,
-                                              &aot.loaded, NULL);
+                                              hits == WASM_AOT_JIT_FLUSH_THRESHOLD, &aot.loaded, NULL);
                 }
             }
             if (!a64 && tls_worker_id == 0 && aot.profiling && kind == 0 && exit.kind == IR_EXIT_JUMP && ran == 1 &&

@@ -853,12 +853,12 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
             if ((insn & 0xffffffe0u) == 0xd50b7520u || (insn & 0xffffffe0u) == 0xd50b7b20u ||
                 (insn & 0xffffffe0u) == 0xd50b7e20u)
                 return 0;
-            // DC ZVA Xt: zero 64-byte block at Xt & ~63
+            // DC ZVA Xt: atomically zero 64-byte block at Xt & ~63 via scratch + IR_STORE_STATE
             if ((insn & 0xffffffe0u) == 0xd50b7420u) {
                 IrValue base = ir_bin(b, IR_AND, get_reg(b, rd, 1, 0), ir_const(b, IR_I64, ~UINT64_C(63)));
                 IrValue z64 = ir_const(b, IR_I64, 0);
-                for (uint64_t off = 0; off < 64; off += 8)
-                    ir_store(b, off ? ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, off)) : base, z64, 0);
+                for (uint32_t off = 0; off < 64u; off += 8u) ir_put(b, AARCH64_SLOT_SCRATCH + off, z64);
+                ir_store_state(b, base, AARCH64_SLOT_SCRATCH, 64u, IR_NONE, 0);
                 return 0;
             }
             // MRS Xt, sysreg (bit 21 = 1) / MSR sysreg, Xt (bit 21 = 0)
@@ -1570,6 +1570,11 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
             if (opcode == 2 && rmode == 0 && ftype <= 1) { // SCVTF
                 put_vreg_scalar(b, rd, ftype == 0 ? 4u : 8u,
                                 ir_conv(b, IR_SITOF, ftype == 0 ? IR_I32 : IR_I64, get_reg(b, rn, sf, 0)));
+                return 0;
+            }
+            if (opcode == 3 && rmode == 0 && ftype <= 1 && !sf) { // UCVTF Sd/Dd, Wn (zero-extend to i64 >= 0 -> SITOF)
+                IrValue z = ir_conv(b, IR_ZEXT, IR_I64, get_reg(b, rn, 0, 0));
+                put_vreg_scalar(b, rd, ftype == 0 ? 4u : 8u, ir_conv(b, IR_SITOF, ftype == 0 ? IR_I32 : IR_I64, z));
                 return 0;
             }
             if (opcode == 0 && rmode == 3 && ftype <= 1) { // FCVTZS

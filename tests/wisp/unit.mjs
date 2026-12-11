@@ -53,14 +53,14 @@ async function until(condition, ms = 5000) {
 // ---- The Cloudflare Worker's admission ----------------------------------------------------------
 {
   const request = (url, headers = {}) => new Request(url, {headers: {Upgrade: 'websocket', ...headers}});
-  const env = {ALLOWED_ORIGINS: 'https://wisp.me'};
+  const env = {ALLOWED_ORIGINS: 'https://example.com'};
   const status = (r, e) => admit(r, e)?.status ?? 101;
   check('worker admission', status(new Request('https://relay/'), env) === 426 &&
-        status(request('https://relay/', {Origin: 'https://wisp.me'}), env) === 101 &&
+        status(request('https://relay/', {Origin: 'https://example.com'}), env) === 101 &&
         status(request('https://relay/', {Origin: 'https://other.example'}), env) === 403 &&
         status(request('https://relay/'), env) === 403 &&
-        status(request('https://relay/?token=t', {Origin: 'https://wisp.me'}), {...env, WISP_TOKEN: 't'}) === 101 &&
-        status(request('https://relay/', {Origin: 'https://wisp.me'}), {...env, WISP_TOKEN: 't'}) === 401 &&
+        status(request('https://relay/?token=t', {Origin: 'https://example.com'}), {...env, WISP_TOKEN: 't'}) === 101 &&
+        status(request('https://relay/', {Origin: 'https://example.com'}), {...env, WISP_TOKEN: 't'}) === 401 &&
         status(request('https://relay/?token=x'), {...env, WISP_TOKEN: 't'}) === 401 &&
         status(request('https://relay/?token=t'), {...env, WISP_TOKEN: 't'}) === 101 &&
         status(request('https://relay/', {Origin: 'https://any.example'}), {ALLOWED_ORIGINS: '*'}) === 101);
@@ -118,7 +118,7 @@ async function until(condition, ms = 5000) {
 const listening = server => new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 const echo = createServer(socket => socket.pipe(socket));
 const echoPort = await listening(echo);
-const relay = await startServer({port: 0, token: 'tok', origins: ['https://wisp.me'], allow: ['127.0.0.1'], maxStreams: 3,
+const relay = await startServer({port: 0, token: 'tok', origins: ['https://example.com'], allow: ['127.0.0.1'], maxStreams: 3,
                                  map: {'echo.test': '127.0.0.1'}});
 const url = `${relay.url}?token=tok`;
 const network = new WispNetwork();
@@ -175,7 +175,7 @@ network.wake = () => ++woken;
       ws.onerror = () => resolve(false);
     });
   };
-  check('origins', await opens({Origin: 'https://wisp.me'}) && !await opens({Origin: 'https://evil.example'}) &&
+  check('origins', await opens({Origin: 'https://example.com'}) && !await opens({Origin: 'https://evil.example'}) &&
         await opens({}));
 }
 {
