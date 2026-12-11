@@ -69,7 +69,7 @@
 | `O_APPEND` 写 | 描述加 inode | 宿主，是 | `FILE_WRITE_TO_END_OF_FILE`，原子，是（码） | 宿主，是 | — |
 | tmpfs 普通文件的偏移和状态标志 | 描述 | fork、vfork + exec 和 SCM_RIGHTS 均共享实例描述的偏移及状态标志 | 同左，接收进程按描述号接入 | macOS 的 tmpfs 是进程自己的整棵树（2.6） | TMPFS 记录含挂载名、inode、偏移、打开标志；快照仍按单进程格式保存 |
 | `F_SETOWN`/`O_ASYNC` | 描述 | core 管道把订阅、接收者及注册凭据存进实例共享打开描述。实例进程表按编号和生命周期身份匹配接收者。宿主文件由 `HostAsync` 观察 | core 管道同左，宿主文件没有 `HostAsync` | 进程内描述 | 实例共享匿名管道使用 PIPE 第 4 版 |
-| `AF_UNIX` socket（含 `socketpair`） | 描述（端点） | 实例共享内存，是（`tests/linux/unix.c`） | 同左，是 | 宿主 socket，是（码） | 拍摄拒绝（"AF_UNIX sockets are not saved"） |
+| `AF_UNIX` socket（含 `socketpair`） | 描述（端点） | 实例共享内存，是（`tests/linux/unix.c`） | 同左，是 | 宿主 socket，是（码） | 连同排队的消息保存（`unix_snapshot`）；带着传递中的描述符或有未 accept 的连接时拒绝 |
 | 宿主 TCP/UDP socket | 描述 | 宿主 fd，`fork` 共享，是（`tcp-listener-fork`）；`SCM_RIGHTS` 拒绝（`tcp-listener-scm`） | TCP listener、已连接的 TCP 和 UDP 随 fork 和 vfork + exec 继承，含 UDP 代理关联和 DNS 合成应答；这些 socket 也可经 `AF_UNIX SCM_RIGHTS` 按实例描述号传递 | 宿主 fd，是（码） | CLOSED：连接不跨恢复（设计如此） |
 
 ### 2.3 管道和事件对象

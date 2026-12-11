@@ -1658,6 +1658,47 @@ for program in snapshot snapshot_dynamic; do
         failed="$failed $test_name-continued"
     fi
 done
+# Under a root of its own the worker is confined (refactor/45-sandbox.md: Landlock where the kernel
+# has it, which `--root /` turns off): a restore reads the snapshot it names all the same, a lazy
+# one pages it in, and the worker's seccomp filter lets the kernel go on with a sleep a stop
+# interrupted (restart_syscall: ^Z then fg).
+confined=$out/confined-root
+mkdir -p "$confined"
+cp "$out/snapshot" "$confined/counter"
+test_name=shadow-snapshot-confined
+snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root "$confined" /counter counter 60
+expect "$test_name" 0 $restore --root "$confined" "$out/$test_name.snap"
+expect_line "$test_name" stdout 'count 59'
+expect_line "$test_name" stdout done
+test_name=shadow-snapshot-confined-lazy
+expect "$test_name" 0 $restore --lazy --root "$confined" "$out/shadow-snapshot-confined.snap"
+expect_line "$test_name" stdout 'count 59'
+expect_line "$test_name" stdout done
+# The host processes of a run: the first and all its descendants.
+host_tree() { # pid
+    printf '%s\n' "$1"
+    for child in $(cat /proc/"$1"/task/*/children 2>/dev/null); do host_tree "$child"; done
+}
+test_name=shadow-stop-continue
+if selected "$test_name"; then
+    : >"$out/$test_name.out"
+    $run --cpu x86-64-v2 --root "$confined" /counter counter 100 >"$out/$test_name.out" 2>"$out/$test_name.err" </dev/null &
+    guest=$!
+    if wait_line "$out/$test_name.out" 'count 10'; then
+        tree=$(host_tree "$guest")
+        # shellcheck disable=SC2086 # one pid per word
+        kill -STOP $tree 2>/dev/null || :
+        sleep 0.3
+        # shellcheck disable=SC2086
+        kill -CONT $tree 2>/dev/null || :
+    fi
+    status=0
+    wait "$guest" || status=$?
+    if [ "$status" != 0 ] || ! grep -qx done "$out/$test_name.out"; then
+        printf '%s: FAILED (status %s after a stop and a continue)\n' "$test_name" "$status"
+        failed="$failed $test_name"
+    fi
+fi
 # A snapshot holds the guest's state only, never how its memory lies on the host: one taken without
 # a guest window, in a linear one or in a chunked one (refactor/22-single-process.md, --debug
 # window) goes on in each of the three, from where it was, but one taken without a window in a
@@ -1865,10 +1906,12 @@ if [ -n "${VMIA_TEST_PYROOTFS:-}" ]; then
         expect_line "shadow-unix-python" stdout "$line"
     done
 fi
-# A snapshot refuses an AF_UNIX socket rather than lose what is queued in it.
+# An AF_UNIX pair is saved with what is queued in it (refactor/14-unix-sockets.md, section 10):
+# the restored process reads the bytes written before the snapshot.
 test_name=snapshot-unix
 snapshot_run "$test_name" holding --cpu x86-64-v2 --root / "$out/unix" hold
-expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: descriptor [0-9]* (socket:\[[0-9]*\]) is an AF_UNIX socket: .*'
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout 'queued kept'
 
 # A snapshot refuses while a FUSE mount exists (here one whose daemon is gone, in the instance's
 # only process), and the guest goes on.

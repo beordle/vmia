@@ -12,6 +12,7 @@
 //   stores to a frame (FN_TFRAME_*), the guest's NZCV, FPCR and FPSR the host's around it.
 // - aarch64_threaded_exec_hint runs a hint (HINT #imm: PAC's, BTI, YIELD, ...) with the guest's
 //   x16, x17, x30 and SP (the host address of its stack, as translated code has it).
+// - aarch64_threaded_load_delta reads the guarded chunk delta table without a guest register frame.
 // - aarch64_threaded_cas*, aarch64_threaded_load_pair64: compare-and-swap and a 16-byte atomic read,
 //   which the tier's exclusives and its LSE emulation are made of (decision 3 of the document:
 //   LDXR/STXR as a CAS).
@@ -135,6 +136,17 @@ FN_SYM(aarch64_threaded_exec_hint):
     str x30, [x19, #16]
     ldp x19, x28, [sp, #16]
     ldp x29, x30, [sp], #32
+    ret
+
+// uint64_t aarch64_threaded_load_delta(uintptr_t table, uint32_t index,
+//                                     AArch64ThreadState *state)
+.p2align 3
+.globl FN_SYM(aarch64_threaded_load_delta)
+FN_SYM(aarch64_threaded_load_delta):
+    mov x9, x28
+    mov x28, x2
+    ldr x0, [x0, w1, uxtw #3]
+    mov x28, x9
     ret
 
 // uint64_t aarch64_threaded_casN(uintptr_t host, uint64_t expected, uint64_t desired,

@@ -17,6 +17,13 @@
 
 enum { EXIT_USAGE = 2 };
 
+#ifndef VMIA_BUILD_VERSION
+#define VMIA_BUILD_VERSION "dev"
+#endif
+#ifndef VMIA_BUILD_COMMIT
+#define VMIA_BUILD_COMMIT "unknown"
+#endif
+
 // Where this user's instances keep their state: VMIA_HOME, or the host's place for it.
 static const char *state_directory(char *buffer, size_t size) {
     const char *home = getenv("VMIA_HOME");
@@ -128,6 +135,10 @@ static int carry_out(int argc, char **argv) {
     }
     if (command.kind == VMIA_HELP) {
         fputs(vmia_usage, stdout);
+        return 0;
+    }
+    if (command.kind == VMIA_VERSION) {
+        puts("vmia " VMIA_BUILD_VERSION " (" VMIA_BUILD_COMMIT ")");
         return 0;
     }
     if (command.debug_help) {

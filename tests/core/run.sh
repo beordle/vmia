@@ -1,10 +1,11 @@
 #!/bin/sh
 # Builds runtime/core/ for the Linux host and runs every tests/core/test_*.c against it.
 #
-#   sh tests/core/run.sh [OUT_DIR]
+#   sh tests/core/run.sh [OUT_DIR [TEST ...]]
 #
 # Each test is its own executable: exit status 0 means it passed. Tests include
 # "check.h" for assertions that keep going after a failure and report values.
+# TEST is a source basename without .c, such as test_snapshot_process_table.
 # CC selects the compiler (default: cc); CFLAGS adds flags, e.g. CFLAGS=-fsanitize=address,undefined.
 set -eu
 
@@ -21,6 +22,25 @@ else
 fi
 out=$(CDPATH= cd -- "$out" && pwd)
 
+tests=
+if [ "$#" -eq 0 ]; then
+    for test in "$here"/test_*.c; do tests="$tests $test"; done
+else
+    for name in "$@"; do
+        case "$name" in
+            *[!A-Za-z0-9_]*) printf 'Invalid core test name: %s\n' "$name" >&2; exit 2 ;;
+            test_*) ;;
+            *) printf 'Invalid core test name: %s\n' "$name" >&2; exit 2 ;;
+        esac
+        test="$here/$name.c"
+        if [ ! -f "$test" ]; then
+            printf 'Unknown core test: %s\n' "$name" >&2
+            exit 2
+        fi
+        tests="$tests $test"
+    done
+fi
+
 . "$runtime/tools/sources.sh"
 
 # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
@@ -34,8 +54,8 @@ set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} 
 objects_init "$runtime"
 # Every file of core/ and abi/, on purpose not a target's: all of them must build.
 # And the archive and fetch sections (core/util/archive.h, core/fetch/fetch.h), whose zstd and
-# Mbed TLS lie outside core/, with Linux's part of fetching: once each.
-sources="$({ find "$runtime/core" "$runtime/abi" -type f -name '*.c'; runtime_sources "$runtime" host-linux archive fetch fetch-linux | tr ' ' '\n'; } | grep . | LC_ALL=C sort -u | tr '\n' ' ')"
+# Mbed TLS lie outside core/, with Linux's part of fetching and the GLES test backend.
+sources="$({ find "$runtime/core" "$runtime/abi" -type f -name '*.c'; runtime_sources "$runtime" host-linux archive fetch fetch-linux host-gles-core | tr ' ' '\n'; } | grep . | LC_ALL=C sort -u | tr '\n' ' ')"
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
 if ! objects=$(objects_compile "$out/obj" "$cc" "$@" -- $sources); then
     # shellcheck disable=SC2086
@@ -47,8 +67,6 @@ rm -f "$out/libcore.a"
 # shellcheck disable=SC2086
 ar rcs "$out/libcore.a" $objects
 
-tests=
-for name in "$here"/test_*.c; do tests="$tests $name"; done
 # shellcheck disable=SC2086
 objects_compile "$out/tests" "$cc" "$@" -- $tests >/dev/null || :
 for test in $tests; do

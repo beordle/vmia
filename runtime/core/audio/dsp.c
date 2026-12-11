@@ -88,6 +88,7 @@ static int64_t dsp_write(void *object, const void *buffer, size_t count, unsigne
     (void)flags;
     DspFile *f = object;
     KernelAudio *a = f->audio;
+    if (!a) return -LINUX_ENODEV;
     if (!count) return 0;
     kernel_mutex_lock(&a->lock);
     if (!f->stream) {
@@ -104,26 +105,33 @@ static int64_t dsp_write(void *object, const void *buffer, size_t count, unsigne
 }
 
 static int64_t dsp_read(void *object, void *buffer, size_t count, unsigned flags) {
-    (void)object; (void)buffer; (void)count; (void)flags;
-    return -LINUX_EPERM;
+    (void)buffer; (void)count; (void)flags;
+    return ((DspFile *)object)->audio ? -LINUX_EPERM : -LINUX_ENODEV;
 }
 
 static void dsp_close(void *object) {
     DspFile *f = object;
     KernelAudio *a = f->audio;
-    kernel_mutex_lock(&a->lock);
-    if (f->stream) {
+    if (a && f->stream) {
+        kernel_mutex_lock(&a->lock);
         if (a->host.drain) a->host.drain(a->host.ctx, f->stream);
         a->host.close(a->host.ctx, f->stream);
-        f->stream = 0;
+        kernel_mutex_unlock(&a->lock);
     }
-    kernel_mutex_unlock(&a->lock);
     free(f);
 }
 
 static int dsp_describe(void *object, char *out, size_t capacity) {
     (void)object;
     return snprintf(out, capacity, "/dev/%s", KERNEL_AUDIO_NODE) < (int)capacity ? 0 : -LINUX_ENAMETOOLONG;
+}
+
+static int dsp_after_fork(void *object, int in_child) {
+    DspFile *f = object;
+    // The inherited backend may hold the parent's audio connection and locks.
+    // Retain the descriptor in the child, with its host stream detached.
+    if (in_child) f->audio = NULL;
+    return 0;
 }
 
 static const KernelFileOps dsp_file_ops = {
@@ -134,6 +142,7 @@ static const KernelFileOps dsp_file_ops = {
     .read = dsp_read,
     .write = dsp_write,
     .describe = dsp_describe,
+    .after_fork = dsp_after_fork,
     .close = dsp_close,
 };
 
@@ -159,6 +168,7 @@ int64_t kernel_audio_ioctl(const GuestFdResource *file, const GuestMemory *memor
     if (!kernel_audio_file(file) || !file->metadata) return -LINUX_ENOTTY;
     DspFile *f = file->metadata;
     KernelAudio *a = f->audio;
+    if (!a) return -LINUX_ENODEV;
     switch (request) {
     case OSS_SNDCTL_DSP_RESET:
         return 0;

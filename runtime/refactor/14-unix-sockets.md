@@ -366,11 +366,15 @@ removes the defect that the daemon's descriptor was the backing file.
 
 ## 10. Snapshot
 
-A single-process snapshot refuses while the process holds an `AF_UNIX` socket, with a message
-naming the descriptor, instead of restoring it as a reset socket and losing queued data. The area
-is pointer-free and saving it is planned as for the process table: the records and the chunks in
-use, endpoint references in the descriptor records, path bindings re-identified by their path at
-restore, and a refusal while a host file is in flight (its broker copy does not survive).
+A single-process snapshot saves each `AF_UNIX` socket the process holds (`unix_snapshot`,
+core/net/unix_socket.c, since 274880a9): its endpoint (type, state, shutdown, peer, credentials,
+buffer sizes, timeouts, its name) and the messages queued to it, and the restore makes them anew in
+the instance's area. It refuses, with a message naming the descriptor, what it cannot carry: a
+message that holds descriptors in flight, a listening socket with connections not yet accepted, and
+an endpoint in any other state than unconnected, listening or connected. check L `snapshot-unix`:
+a `socketpair` with bytes queued in it, restored under the Linux worker, reads them (run on Linux
+6.18 x86-64, 2026-12-11). Not covered by a check: datagram and seqpacket sockets, a pair whose two
+ends are both held, path bindings.
 
 ## 11. Tests
 

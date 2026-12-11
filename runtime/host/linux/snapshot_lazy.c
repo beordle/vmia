@@ -202,7 +202,10 @@ void linux_snapshot_lazy_stop(LinuxSnapshotLazyHost *host) {
     if (!host->uffd_running) return;
     if (host->posix.lazy) snapshot_lazy_stop(host->posix.lazy);
     char byte = 1;
-    (void)write(host->wake_pipe[1], &byte, 1);
+    // The fault thread wakes on this byte, and the join below waits for it: a write a signal
+    // interrupts is made again.
+    while (write(host->wake_pipe[1], &byte, 1) < 0 && errno == EINTR) {
+    }
     pthread_join(host->uffd_thread, NULL);
     host->uffd_running = 0;
 }

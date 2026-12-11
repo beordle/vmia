@@ -86,8 +86,10 @@ void kernel_thread_safe_point(const KernelThreadHost *host, KernelTask *task, Gu
     if (fatal && !kernel_vfork_active(task->process)) kernel_thread_die(host, task, fault->signal);
     task->regs = regs;
     if (fatal) kernel_vfork_kill(task->process, fault->signal);
-    else if (fault) kernel_signal_fault(task, fault->signal, fault->code, fault->address);
-    else kernel_signal_deliver(task);
+    else if (fault) {
+        task->fault_esr = fault->esr;
+        kernel_signal_fault(task, fault->signal, fault->code, fault->address);
+    } else kernel_signal_deliver(task);
     kernel_signal_park(task, regs); // a tracer's stop, a frozen process (kernel_signal_freeze)
     if (kernel_vfork_killed(task->process)) end_killed_vfork(host, task, regs);
     task->regs = NULL;

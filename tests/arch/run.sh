@@ -105,6 +105,8 @@ for test in $guests; do
     engine_*)
         sources=$(runtime_target_sources "$runtime" "arch-$arch-engine-tests")
         flags=$(runtime_target_cflags "$runtime" "arch-$arch-engine-tests")
+        # Keep the memory paths the engine calls when linking core's lazy-memory support.
+        flags="$flags -ffunction-sections -fdata-sections -Wl,--gc-sections"
         ;;
     esac
     qemu_flags=

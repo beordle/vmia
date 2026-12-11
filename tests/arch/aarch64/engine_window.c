@@ -4,9 +4,8 @@
 // through the whole engine without a window (guest memory at the guest's own addresses on the
 // host) and in each window mode, the windows made by core/mm/guest_window.c on a host of this
 // test's (as a worker's window provider gives them): a linear one of 64 GiB, one of 4 GiB (whose
-// code keeps the low 32 bits of each address), and a chunked one (chunks of 16 MiB, an arena of
-// 2 GiB that holds the low regions, slots given as the guest's high region is mapped). Every run
-// must end alike: the same registers (SP the guest's, from the host address translated code keeps
+// code keeps the low 32 bits of each address), and chunked windows with 16 MiB and 1 TiB chunks.
+// Every run must end alike: the same registers (SP the guest's, from the host address translated code keeps
 // it at), the same guest memory, and the same faults at the same guest addresses, with the same
 // registers there.
 //
@@ -110,24 +109,34 @@ __asm__(
     "   b.ne 4b\n"
     "   ldp x29, x30, [sp], #16\n"
     "   svc #0\n"
-    // SP set from values and read as one; a literal
+    // Literal loads and SP as a value, then a post-indexed LDR with a misaligned SP.
     "   .globl ew_sp\n   .hidden ew_sp\n"
     "ew_sp:\n"
+    "   ldr x14, 5f\n"
+    "   adr x15, 5f\n"
+    "   ldr w16, 5f\n"
     "   mov x9, sp\n"
     "   sub x10, x9, #4096\n"
     "   and sp, x10, #0xffffffffffffff00\n"
     "   str x9, [sp, #8]!\n"
-    "   ldr x11, [sp], #8\n"
+    "   .globl ew_sp_fault\n   .hidden ew_sp_fault\n"
+    "ew_sp_fault: ldr x11, [sp], #8\n"
     "   mov x12, sp\n"
     "   cmp sp, x9\n"
     "   cset x13, lo\n"
     "   add sp, x9, #0\n"
-    "   ldr x14, 5f\n"
-    "   adr x15, 5f\n"
-    "   ldr w16, 5f\n"
     "   svc #0\n"
     "   .balign 8\n"
     "5: .quad 0x1122334455667788\n"
+    "   .globl ew_tagged_sp\n   .hidden ew_tagged_sp\n"
+    "ew_tagged_sp:\n"
+    "   sub x9, sp, #64\n"
+    "   orr x9, x9, #0x8000000000000000\n"
+    "   mov sp, x9\n"
+    "   stp x0, xzr, [sp, #-16]!\n"
+    "   ldp x10, x11, [sp], #16\n"
+    "   mov x12, sp\n"
+    "   svc #0\n"
     // x0 = data, 16-byte aligned: exclusives, acquire and release, LSE atomics, a pair
     "   .globl ew_atomic\n   .hidden ew_atomic\n"
     "ew_atomic:\n"
@@ -231,7 +240,7 @@ __asm__(
     "ew_code_end:\n"
     "   .balign 4096\n");
 
-extern const unsigned char ew_code[], ew_code_end[], ew_sum[], ew_fib[], ew_calls[], ew_sp[], ew_atomic[],
+extern const unsigned char ew_code[], ew_code_end[], ew_sum[], ew_fib[], ew_calls[], ew_sp[], ew_sp_fault[], ew_tagged_sp[], ew_atomic[],
     ew_smc_told[], ew_smc[], ew_load[], ew_pair[], ew_store[], ew_vector[], ew_exclusive[], ew_f0[], ew_f1[],
     ew_f2[], ew_f3[];
 
@@ -241,7 +250,7 @@ enum {
     PAGE = FN_PAGE_SIZE,
     CODE_BYTES = 64 << 10, WCODE_BYTES = 16 << 10, DATA_BYTES = 64 << 10, STACK_BYTES = 64 << 10,
     HIGH_BYTES = 64 << 10,
-    CHUNK_SHIFT = 24,
+    CHUNK_SHIFT = 24, MAX_CHUNK_SHIFT = 40,
 };
 static const uint64_t CODE = UINT64_C(0x40000000);  // read and run
 static const uint64_t WCODE = UINT64_C(0x40010000); // read, write and run
@@ -253,8 +262,10 @@ static const uint64_t FAR = UINT64_C(0x500000000000);  // beyond the linear wind
 static const uint64_t HOST_ONLY = UINT64_C(0x600000000000); // the host's memory, no chunk of the guest's
 static const uint64_t LINEAR_BYTES = UINT64_C(64) << 30, ARENA_BYTES = UINT64_C(2) << 30;
 
-typedef enum { NORMAL, LINEAR, LINEAR_4G, CHUNKED, MODES } Mode;
-static const char *const mode_names[MODES] = {"normal", "linear", "linear 4 GiB", "chunked"};
+typedef enum { NORMAL, LINEAR, LINEAR_4G, CHUNKED, CHUNKED_40, MODES } Mode;
+static const char *const mode_names[MODES] = {
+    "normal", "linear", "linear 4 GiB", "chunked (shift 24)", "chunked (shift 40)",
+};
 
 static GuestRegion regions[5];
 static GuestMemory memory = {.page_size = PAGE};
@@ -290,9 +301,10 @@ static void host_make_page(uintptr_t at, size_t size, int64_t fill) {
     if (mremap(fresh, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)at) == MAP_FAILED) _exit(70);
 }
 static void host_yield(void) { sched_yield(); }
+static void host_release(uintptr_t at, uint64_t size) { munmap((void *)at, (size_t)size); }
 static const GuestWindowHost window_host = {
     .reserve = host_reserve, .reserve_at = host_reserve_at, .zeroed = host_zeroed, .make_page = host_make_page,
-    .yield = host_yield, .page_size = PAGE, .group_bytes = UINT64_C(1) << 30,
+    .yield = host_yield, .release = host_release, .page_size = PAGE, .group_bytes = UINT64_C(1) << 30,
 };
 
 static __attribute__((noreturn)) void unexpected(const char *what) {
@@ -403,7 +415,7 @@ int kernel_object_key(KernelObjects *view, KernelObjectId id, KernelObjectKey *o
 enum { STOPPED_SVC = 1, STOPPED_FAULT = 2 };
 
 typedef struct {
-    int stopped, signal;
+    int stopped, signal, signal_code;
     uint64_t address, pc, x[31], sp, nzcv, data_sum, high_sum;
     uint64_t context_sp; // SP as the engine hands it to the kernel (aarch64_shadow_save_context)
 } Outcome;
@@ -442,19 +454,40 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *state, uint64_t next
 // ends the run there, with the registers the thread has at the faulting instruction. No lock is
 // held.
 static void on_safe_point(AArch64ThreadState *state, GuestContext *regs, const KernelGuestFault *fault) {
-    (void)regs;
     if (!fault) unexpected("safe point");
-    through_context(state, 0);
+    through_context(state, regs->pc);
+    thread.out->pc = regs->pc;
     thread.out->signal = fault->signal;
+    thread.out->signal_code = fault->code;
     thread.out->address = fault->address;
     siglongjmp(thread.back, STOPPED_FAULT);
 }
+
+// QEMU's software CPU can omit SP alignment faults. Check the host so its JIT result is only
+// used as an alignment oracle where the host enforces it. The threaded check always runs.
+extern void probe_sp_alignment(void);
+extern const unsigned char probe_sp_fault[], probe_sp_resume[];
+__asm__(".text\n.globl probe_sp_alignment, probe_sp_fault, probe_sp_resume\n"
+        "probe_sp_alignment:\n"
+        "   sub sp, sp, #16\n"
+        "   mov x9, sp\n"
+        "   str x9, [sp, #8]!\n"
+        "probe_sp_fault: ldr x11, [sp], #8\n"
+        "probe_sp_resume: mov sp, x9\n"
+        "   add sp, sp, #16\n"
+        "   ret\n");
+static volatile sig_atomic_t host_checks_sp;
 
 // The host's fault handler, as a worker's: a page of a chunked window's tables made, a write to a
 // page the engine watches (at the guest's address), or the guest's fault, deferred to the safe point.
 static void on_host_fault(int signal, siginfo_t *info, void *context) {
     ucontext_t *uc = context;
     uintptr_t address = (uintptr_t)info->si_addr, pc = (uintptr_t)uc->uc_mcontext.pc;
+    if (signal == SIGBUS && pc == (uintptr_t)probe_sp_fault) {
+        host_checks_sp = 1;
+        uc->uc_mcontext.pc = (uintptr_t)probe_sp_resume;
+        return;
+    }
     if (memory.window && guest_window_table_fault(&tables, address)) return;
     uint64_t guest_pc;
     if (!aarch64_shadow_find(engine, pc, &guest_pc)) {
@@ -464,10 +497,12 @@ static void on_host_fault(int signal, siginfo_t *info, void *context) {
     }
     const GuestWindow *window = memory.window;
     uint64_t guest = window && guest_window_holds(window, address) ? guest_window_guest(window, address) : address;
-    lock();
-    int written = aarch64_shadow_write_fault(engine, guest, NULL);
-    unlock();
-    if (written) return; // the store again, on a page writable again
+    if (signal == SIGSEGV) {
+        lock();
+        int written = aarch64_shadow_write_fault(engine, guest, NULL);
+        unlock();
+        if (written) return; // the store again, on a page writable again
+    }
     aarch64_shadow_defer_fault(&thread.state, signal, info->si_code, address);
     thread.state.trap_arg = guest_pc;
     uc->uc_mcontext.pc = (uintptr_t)aarch64_shadow_async_signal_trampoline;
@@ -564,8 +599,9 @@ static void set_up(Mode m) {
         if (guest_window_linear(&tables, &window_host, m == LINEAR ? LINEAR_BYTES : GUEST_WINDOW_ALIGN))
             unexpected("linear window");
         memory.window = &tables.view;
-    } else if (m == CHUNKED) {
-        if (guest_window_chunked_init(&tables, &window_host, CHUNK_SHIFT, ARENA_BYTES)) unexpected("chunked window");
+    } else if (m == CHUNKED || m == CHUNKED_40) {
+        unsigned shift = m == CHUNKED ? CHUNK_SHIFT : MAX_CHUNK_SHIFT;
+        if (guest_window_chunked_init(&tables, &window_host, shift, ARENA_BYTES)) unexpected("chunked window");
         memory.window = &tables.view;
     }
     size_t count = 0;
@@ -598,7 +634,7 @@ static void set_up(Mode m) {
     aarch64_shadow_thread_attach(engine, &thread.state);
     if (m != NORMAL) {
         CHECK(thread.state.window == memory.window);
-        CHECK_EQ(thread.state.fixed_bias, m == CHUNKED ? (uintptr_t)tables.view.delta : tables.view.base);
+        CHECK_EQ(thread.state.fixed_bias, tables.view.delta ? (uintptr_t)tables.view.delta : tables.view.base);
     }
 }
 
@@ -606,6 +642,20 @@ static void set_up(Mode m) {
 // addresses are free of it, as they need not be.
 static void tear_down_normal(void) {
     for (size_t i = 0; i < memory.region_count; ++i) unmap_guest(regions[i].start.value, regions[i].size);
+}
+
+static void check_sp_case(const Outcome *out, int threaded) {
+    CHECK_EQ(out->x[14], 0x1122334455667788); // the literal
+    if (!threaded && !host_checks_sp) {
+        CHECK_EQ(out->stopped, STOPPED_SVC);
+        return;
+    }
+    CHECK_EQ(out->stopped, STOPPED_FAULT);
+    CHECK_EQ(out->signal, SIGBUS);
+    CHECK_EQ(out->signal_code, BUS_ADRALN);
+    CHECK_EQ(out->pc, code_at(ew_sp_fault));
+    CHECK_EQ(out->sp, STACK + STACK_BYTES - 4096 + 8);
+    CHECK_EQ(out->address, out->sp);
 }
 
 static void report(const Case *c, const char *what, const Outcome *a, const Outcome *b) {
@@ -648,6 +698,47 @@ static void test_host_only(void) {
     munmap(mine, PAGE);
 }
 
+// The last valid chunk is readable through a tagged pointer, but tag bits must not hide
+// either the first bit beyond the window's limit or bit 55.
+static void test_chunk_edge(void) {
+    const uint64_t limit = UINT64_C(1) << GUEST_WINDOW_ADDRESS_BITS;
+    const uint64_t last_page = limit - PAGE;
+    const uint64_t value = UINT64_C(0xfedcba9876543210);
+    const uint64_t tag = UINT64_C(0x80) << 56;
+    map_guest(last_page, PAGE);
+    *(uint64_t *)host_of(last_page) = value;
+    Outcome out;
+    const uint64_t tags[] = {0, UINT64_C(1) << 56, tag, UINT64_C(0xff) << 56};
+    for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); ++i) {
+        uint64_t addr = last_page | tags[i];
+        run(code_at(ew_load), 0, addr, 0, &out);
+        CHECK_EQ(out.stopped, STOPPED_SVC);
+        CHECK_EQ(out.x[0], value);
+        CHECK_EQ(out.x[1], addr);
+    }
+
+    run(code_at(ew_store), 0, last_page | tag, 0, &out);
+    CHECK_EQ(out.stopped, STOPPED_SVC);
+    CHECK_EQ(*(uint64_t *)host_of(last_page + 8), 7);
+
+    const uint64_t outside[] = {limit, limit | tag, last_page | (UINT64_C(1) << 55) | tag};
+    for (size_t i = 0; i < sizeof(outside) / sizeof(outside[0]); ++i) {
+        run(code_at(ew_load), 0, outside[i], 0, &out);
+        CHECK_EQ(out.stopped, STOPPED_FAULT);
+        CHECK_EQ(out.signal, SIGSEGV);
+        CHECK_EQ(out.address, outside[i]);
+    }
+
+    run(code_at(ew_tagged_sp), value, 0, 0, &out);
+    uint64_t tagged_sp = (STACK + STACK_BYTES - 64) | tag;
+    CHECK_EQ(out.stopped, STOPPED_SVC);
+    CHECK_EQ(out.x[10], value);
+    CHECK_EQ(out.x[11], 0);
+    CHECK_EQ(out.x[12], tagged_sp);
+    CHECK_EQ(out.context_sp, tagged_sp);
+    CHECK_EQ(out.sp, tagged_sp);
+}
+
 int main(void) {
     engine_tier_start();
     if (guest_cpu_host(GUEST_AARCH64, &host_cpu)) unexpected("host CPU");
@@ -661,6 +752,7 @@ int main(void) {
     sigemptyset(&action.sa_mask);
     if (sigaltstack(&stack, NULL) || sigaction(SIGSEGV, &action, NULL) || sigaction(SIGBUS, &action, NULL))
         unexpected("signal setup");
+    probe_sp_alignment();
     make_cases();
 
     for (Mode m = NORMAL; m < MODES; ++m) {
@@ -670,11 +762,13 @@ int main(void) {
             if (skipped(&cases[i], m)) continue;
             Outcome *out = &outcomes[m][i];
             run(code_at(cases[i].entry), cases[i].x0, cases[i].x1, cases[i].x2, out);
+            if (cases[i].entry == ew_sp) check_sp_case(out, ENGINE_THREADED);
             ++ran;
             if (out->stopped == STOPPED_FAULT) ++faulted;
             if (m != NORMAL) compare(&cases[i], &outcomes[NORMAL][i], out);
         }
-        if (m == CHUNKED) test_host_only();
+        if (m == CHUNKED || m == CHUNKED_40) test_host_only();
+        if (m == CHUNKED_40) test_chunk_edge();
         char line[1024];
         aarch64_shadow_format_stats(engine, line, sizeof(line));
         printf("%s: %u programs, %u faulted; %s\n", mode_names[m], ran, faulted, line);
@@ -682,7 +776,6 @@ int main(void) {
             // What the cases must give, as the normal run shows them.
             CHECK_EQ(outcomes[NORMAL][2].x[0], 610);                      // fib(15)
             CHECK_EQ(outcomes[NORMAL][2].x[4], STACK + STACK_BYTES);       // SP back where it was
-            CHECK_EQ(outcomes[NORMAL][5].x[14], 0x1122334455667788);       // the literal
             CHECK_EQ(outcomes[NORMAL][10].x[0], 103);                      // the code as last written
             CHECK_EQ(outcomes[NORMAL][13].x[0], 203);
             CHECK_EQ(outcomes[NORMAL][14].stopped, STOPPED_FAULT);

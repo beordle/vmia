@@ -9,6 +9,7 @@
 #include "host/posix/snapshot_lazy.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
@@ -372,6 +373,18 @@ typedef struct {
     atomic_int requests;
 } LoopbackRangeServer;
 
+static int range_reply(int fd, const void *data, size_t size) {
+    const unsigned char *bytes = data;
+    while (size) {
+        ssize_t sent = send(fd, bytes, size, MSG_NOSIGNAL);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) return -1;
+        bytes += sent;
+        size -= (size_t)sent;
+    }
+    return 0;
+}
+
 static void *range_server_main(void *arg) {
     LoopbackRangeServer *srv = arg;
     while (!atomic_load(&srv->stop)) {
@@ -394,7 +407,7 @@ static void *range_server_main(void *arg) {
             size_t ilen = eol ? (size_t)(eol - im) : strlen(im);
             if (ilen != strlen(srv->etag) || memcmp(im, srv->etag, ilen) != 0) {
                 const char *resp412 = "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                (void)write(cfd, resp412, strlen(resp412));
+                range_reply(cfd, resp412, strlen(resp412));
                 close(cfd);
                 continue;
             }
@@ -413,11 +426,11 @@ static void *range_server_main(void *arg) {
                                 "ETag: %s\r\n"
                                 "Connection: close\r\n\r\n",
                                 s, e, srv->size, len, srv->etag);
-            (void)write(cfd, hdr, (size_t)hlen);
-            (void)write(cfd, srv->data + s, len);
+            if (hlen > 0 && (size_t)hlen < sizeof(hdr) && !range_reply(cfd, hdr, (size_t)hlen))
+                range_reply(cfd, srv->data + s, len);
         } else {
             const char *resp400 = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            (void)write(cfd, resp400, strlen(resp400));
+            range_reply(cfd, resp400, strlen(resp400));
         }
         close(cfd);
     }

@@ -177,6 +177,24 @@ static void safe_point_cb(AArch64ThreadState *state, GuestContext *regs, const K
 
 // ---- Fault & async signal handlers --------------------------------------------------------------
 
+static uint64_t fault_syndrome(const ucontext_t *uc) {
+    const unsigned char *records = (const unsigned char *)uc->uc_mcontext.__reserved;
+    size_t size = sizeof(uc->uc_mcontext.__reserved);
+    enum { LINUX_ESR_MAGIC = 0x45535201, LINUX_ESR_SIZE = 16 };
+    struct { uint32_t magic, size; } header;
+    for (size_t at = 0; at + sizeof(header) <= size;) {
+        memcpy(&header, records + at, sizeof(header));
+        if (header.size < sizeof(header) || header.size > size - at) break;
+        if (header.magic == LINUX_ESR_MAGIC && header.size == LINUX_ESR_SIZE) {
+            uint64_t esr;
+            memcpy(&esr, records + at + sizeof(header), sizeof(esr));
+            return esr;
+        }
+        at += header.size;
+    }
+    return 0;
+}
+
 static void on_fault(int signal, siginfo_t *info, void *context) {
     LinuxGuestThread *cur = linux_thread_current();
     ShadowThread *st = cur ? shadow_of(cur) : NULL;
@@ -209,6 +227,8 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
         if (aarch64_shadow_find(space->shadow, (uintptr_t)uc->uc_mcontext.pc, &guest_pc)) {
             AArch64ThreadState *state = (AArch64ThreadState *)(uintptr_t)uc->uc_mcontext.regs[28];
             aarch64_shadow_defer_fault(state, signal, info->si_code, (uintptr_t)info->si_addr);
+            if (signal == SIGBUS && info->si_code == BUS_ADRALN && fault_syndrome(uc) == FN_ESR_SP_ALIGNMENT)
+                state->fault_esr = FN_ESR_SP_ALIGNMENT;
             state->trap_arg = guest_pc;
             uc->uc_mcontext.pc = (unsigned long long)(uintptr_t)aarch64_shadow_async_signal_trampoline;
             return;

@@ -158,6 +158,7 @@ typedef struct {
     // Whether the engine has the guest's registers at the instruction. When not, the guest
     // cannot handle it, and its process ends with it (a vfork child alone).
     int precise;
+    uint64_t esr;     // AArch64 signal frame syndrome, when known
 } KernelGuestFault;
 
 enum { GUEST_EXIT_PROCESS = 1, GUEST_EXIT_THREAD = 2 };
