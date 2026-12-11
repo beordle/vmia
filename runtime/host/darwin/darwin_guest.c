@@ -667,6 +667,8 @@ static void measure_platform_code(KernelProgram *program) {
 
 static int prepare_program(KernelFiles *files, KernelProgram *program) {
     int error = kernel_program_prepare_darwin(files, program);
+    if (!error && program->exec.file && darwin_host_immutable_code(guest_file_resource(program->exec.file)))
+        kernel_program_verify_darwin_signer(program);
     if (!error && task.boot_code.verified && system_root_file(program->exec.file) &&
         system_root_file(program->interpreter_file))
         kernel_program_verify_darwin_storage(program, &task.boot_code);

@@ -68,6 +68,12 @@ static int host_validate_library(const GuestMemory *memory, int guest_fd, uint64
     return error;
 }
 
+int darwin_host_immutable_code(const GuestFdResource *file) {
+    int fd = darwin_file_mappable(file);
+    struct statfs fs;
+    return fd >= 0 && !fstatfs(fd, &fs) && (fs.f_flags & MNT_RDONLY);
+}
+
 static int host_remap_private(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size) {
     mach_vm_address_t destination = (uintptr_t)guest_memory_data(memory, target);
     mach_vm_address_t origin = (uintptr_t)guest_memory_data(memory, source);
@@ -609,6 +615,7 @@ const DarwinHost darwin_guest_primitives = {
     .entropy = arc4random_buf,
     .register_signature = host_register_signature,
     .validate_library = host_validate_library,
+    .immutable_code = darwin_host_immutable_code,
     .file_volume = host_file_volume,
     .root_device_status = darwin_guest_root_device_status,
     .sandbox_builtin = darwin_guest_sandbox_builtin,

@@ -15,6 +15,8 @@ typedef struct {
     int valid;
     int apple_platform;
     uint8_t cdhash[32];
+    // SHA-256 of the leaf certificate that authenticated the selected CodeDirectory.
+    uint8_t signer[32];
     char identifier[128];
 } DarwinCodesignResult;
 
@@ -30,5 +32,9 @@ int darwin_codesign_verify(const uint8_t *image, size_t size,
                            const DarwinCodesignPolicy *policy,
                            DarwinCodesignReadFile read_bundle_file, void *ctx,
                            DarwinCodesignResult *out);
+
+// Validate the ARM64 slice at the file offset used by Darwin's library-validation request.
+int darwin_codesign_verify_arm64_at(const uint8_t *image, size_t size, uint64_t offset,
+                                    DarwinCodesignResult *out);
 
 #endif

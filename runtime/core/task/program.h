@@ -26,6 +26,8 @@ typedef struct {
     int darwin_macho; // Darwin exec adapter supplies the image and initial stack.
     int darwin_storage_folders;
     int darwin_platform_exec;
+    uint8_t darwin_signer[SHA256_DIGEST_BYTES];
+    int darwin_signer_verified;
     DarwinExecutable darwin_executable;
     KernelExec exec;  // the program file, argv and envp (sys_exec.h)
     ElfImage image;   // planned from exec.contents
@@ -48,6 +50,7 @@ static inline KernelImageFile kernel_program_interpreter_image(const KernelProgr
 // interpreter, or the errno of reading it. The caller releases `program` either way.
 int kernel_program_prepare(KernelFiles *files, GuestMachine machine, KernelProgram *program);
 int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program);
+void kernel_program_verify_darwin_signer(KernelProgram *program);
 int kernel_program_matches_darwin_code(const KernelProgram *program,
                                       const uint8_t executable[SHA256_DIGEST_BYTES],
                                       const uint8_t interpreter[SHA256_DIGEST_BYTES]);

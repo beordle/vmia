@@ -528,6 +528,10 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
     kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_UNKNOWN);
     kernel_darwin_workqueue_proc_reset(process);
     kernel_darwin_reset(&process->darwin, &darwin_guest_primitives, engine.darwin_image);
+    if (image && image->darwin_signer_verified) {
+        memcpy(process->darwin.executable_signer, image->darwin_signer, sizeof(process->darwin.executable_signer));
+        process->darwin.executable_signer_verified = 1;
+    }
     if (image && engine.darwin_image)
         memcpy(process->darwin.executable_uuid, image->darwin_executable.uuid,
                sizeof(image->darwin_executable.uuid));
