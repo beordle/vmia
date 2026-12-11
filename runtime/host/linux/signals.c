@@ -16,6 +16,7 @@
 #include "core/task/vfork.h"
 #include "core/task/process_set.h"
 #include "core/util/debug_options.h"
+#include "syscall_filter.h"
 #include "../posix/host_file.h"
 
 #include <errno.h>
@@ -221,7 +222,9 @@ static void default_action(int signal) {
     host_sigaction(signal, &action, &previous);
     uint64_t unblock = UINT64_C(1) << (signal - 1), mask;
     syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &unblock, &mask, sizeof(mask));
-    syscall(SYS_tgkill, getpid(), gettid(), signal);
+    // Through the worker's filter (linux_signal_self). Should nothing end the process, it ends as
+    // a shell reports a death by this signal rather than run on as if never signalled.
+    if (linux_signal_self(signal)) syscall(SYS_exit_group, 128 + signal);
     syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, NULL, sizeof(mask));
     host_sigaction(signal, &previous, NULL);
 }
@@ -324,7 +327,7 @@ void linux_signals_stop_host(void) {
     // call returns, and goes on when it is continued.
     uint64_t unblock = UINT64_C(1) << (SIGTSTP - 1), mask;
     syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &unblock, &mask, sizeof(mask));
-    syscall(SYS_tgkill, getpid(), gettid(), SIGTSTP);
+    linux_signal_self(SIGTSTP);
     syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, NULL, sizeof(mask));
     host_sigaction(SIGTSTP, &previous, NULL);
 }

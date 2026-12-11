@@ -80,10 +80,24 @@ static inline int vmia_bpf_emit_allow_bst(struct sock_filter *out, size_t cap, s
 //       * kill(pid, sig): allow ONLY sig == 0 or SIGCHLD (17), else EPERM
 //       * tgkill(tgid, tid, sig): allow ONLY SIGCHLD (17), else EPERM
 //       * rt_tgsigqueueinfo(tgid, tid, sig, info): allow ONLY SIGWINCH (28 = LINUX_KICK_SIGNAL), else EPERM
+//       * pidfd_send_signal(pidfd, sig, info, flags): allow ONLY pidfd == PIDFD_SELF_THREAD, else EPERM.
+//         The one way a caged worker signals itself, which it must to end by its host's default
+//         action or stop as a job (host/linux/signals.c, linux_signals_raise_self): cBPF cannot
+//         tell a tgkill to the caller from one to another process (the filter is inherited across
+//         fork, so no pid is a constant), but this target is a constant. A kernel without the
+//         sentinel answers EBADF, which signals nobody.
 //   - clone3: return ENOSYS so glibc falls back to clone.
+//   - userfaultfd: return ENOSYS, as a host with vm.unprivileged_userfaultfd=0 refuses it, so a lazy
+//     restore takes its fault-driven path (host/posix/snapshot_lazy.c) instead of the process being
+//     killed. It stays off the allowlist: it is a common primitive of kernel exploits.
+// The thread that makes the call, as pidfd_send_signal's first argument (Linux's PIDFD_SELF_THREAD,
+// <linux/pidfd.h>; spelled out, as the C libraries' headers do not all have it).
+#define VMIA_PIDFD_SELF_THREAD (-10000)
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the filter reads 64-bit arguments as two little-endian words");
+
 static inline int vmia_bpf_emit_graylist(struct sock_filter *filter, size_t cap, size_t *pos, int restrict_signals) {
     size_t n = *pos;
-    if (n + 32 > cap) return -1;
+    if (n + 40 > cap) return -1;
 #ifdef SYS_ioctl
     filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 0, 5);
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
@@ -115,9 +129,23 @@ static inline int vmia_bpf_emit_graylist(struct sock_filter *filter, size_t cap,
         filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
         filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
 #endif
+#ifdef SYS_pidfd_send_signal
+        // args[0] is 64 bits wide: its low word, then its high word (little-endian hosts alone).
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_pidfd_send_signal, 0, 6);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)VMIA_PIDFD_SELF_THREAD, 0, 3);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]) + 4);
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0xffffffffu, 0, 1);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+#endif
     }
 #ifdef SYS_clone3
     filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+#endif
+#ifdef SYS_userfaultfd
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_userfaultfd, 0, 1);
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
 #endif
     *pos = n;
@@ -220,6 +248,11 @@ static inline size_t vmia_worker_allowlist(uint32_t *out, size_t cap, int landlo
 #endif
 #ifdef SYS_rt_sigreturn
         SYS_rt_sigreturn,
+#endif
+        // The kernel goes on with a sleep or a wait a stop interrupted (SIGSTOP and SIGCONT, a
+        // debugger attaching) through restart_syscall: without it ^Z then fg kills the process.
+#ifdef SYS_restart_syscall
+        SYS_restart_syscall,
 #endif
 #ifdef SYS_rt_sigpending
         SYS_rt_sigpending,
