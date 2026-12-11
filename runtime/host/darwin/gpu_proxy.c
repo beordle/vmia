@@ -242,35 +242,41 @@ static int proxy_buffer_create_shared(void *vctx, uint64_t length, uint32_t opti
     return 0;
 }
 
-static void *proxy_texture_create(void *vctx, const VmiaGpuTextureDesc *desc, void *shared_pixels_host_va) {
+static void *proxy_texture_create(void *vctx, const KernelGpuContext *gctx, const VmiaGpuTextureDesc *desc, void *shared_pixels_host_va) {
     GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
     if (!pctx || !desc) return NULL;
     if (pctx->sock < 0)
-        return darwin_host_metal_backend.texture_create(pctx->direct_ctx, desc, shared_pixels_host_va);
-    GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_CREATE_TEXTURE_MEM, .payload_len = sizeof(*desc)};
+        return darwin_host_metal_backend.texture_create(pctx->direct_ctx, gctx, desc, shared_pixels_host_va);
+    VmiaGpuTextureDesc xdesc = *desc;
+    if (xdesc.backing_buffer) xdesc.backing_buffer = srv_handle(gctx, xdesc.backing_buffer, VMIA_GPU_OBJ_BUFFER);
+    if (xdesc.parent_texture) xdesc.parent_texture = srv_handle(gctx, xdesc.parent_texture, VMIA_GPU_OBJ_TEXTURE);
+    GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_CREATE_TEXTURE_MEM, .payload_len = sizeof(xdesc)};
     GpuIpcResp resp = {0};
-    if (proxy_rpc(pctx, &req, desc, -1, &resp, NULL, 0, NULL) != 0 || !resp.res0) return NULL;
+    if (proxy_rpc(pctx, &req, &xdesc, -1, &resp, NULL, 0, NULL) != 0 || !resp.res0) return NULL;
     return (void *)(uintptr_t)resp.res0;
 }
 
-static void *proxy_texture_create_shared(void *vctx, const VmiaGpuTextureDesc *desc,
+static void *proxy_texture_create_shared(void *vctx, const KernelGpuContext *gctx, const VmiaGpuTextureDesc *desc,
                                          int fd, uint64_t fd_offset, uint64_t fd_total_size) {
     GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
     if (!pctx || !desc || fd < 0) return NULL;
     if (pctx->sock < 0) {
         void *ptr = mmap(NULL, (size_t)fd_total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (ptr == MAP_FAILED) return NULL;
-        return darwin_host_metal_backend.texture_create(pctx->direct_ctx, desc, (uint8_t *)ptr + fd_offset);
+        return darwin_host_metal_backend.texture_create(pctx->direct_ctx, gctx, desc, (uint8_t *)ptr + fd_offset);
     }
+    VmiaGpuTextureDesc xdesc = *desc;
+    if (xdesc.backing_buffer) xdesc.backing_buffer = srv_handle(gctx, xdesc.backing_buffer, VMIA_GPU_OBJ_BUFFER);
+    if (xdesc.parent_texture) xdesc.parent_texture = srv_handle(gctx, xdesc.parent_texture, VMIA_GPU_OBJ_TEXTURE);
     GpuIpcReq req = {
         .magic = GPU_IPC_MAGIC,
         .op = GPU_IPC_CREATE_TEXTURE_SHARED,
-        .payload_len = sizeof(*desc),
+        .payload_len = sizeof(xdesc),
         .arg0 = fd_offset,
         .arg1 = fd_total_size,
     };
     GpuIpcResp resp = {0};
-    if (proxy_rpc(pctx, &req, desc, fd, &resp, NULL, 0, NULL) != 0 || !resp.res0) return NULL;
+    if (proxy_rpc(pctx, &req, &xdesc, fd, &resp, NULL, 0, NULL) != 0 || !resp.res0) return NULL;
     return (void *)(uintptr_t)resp.res0;
 }
 
@@ -493,6 +499,7 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
             break;
         case VMIA_GPU_CMD_SET_VERTEX_SAMPLER:
         case VMIA_GPU_CMD_SET_FRAGMENT_SAMPLER:
+        case VMIA_GPU_CMD_SET_COMPUTE_SAMPLER:
             if (hdr.size >= sizeof(VmiaGpuCmdBindSlot)) {
                 VmiaGpuCmdBindSlot bs;
                 memcpy(&bs, cmd, sizeof(bs));
@@ -542,6 +549,14 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
                 bt.buffer = srv_handle(gctx, bt.buffer, VMIA_GPU_OBJ_BUFFER);
                 bt.texture = srv_handle(gctx, bt.texture, VMIA_GPU_OBJ_TEXTURE);
                 memcpy(cmd, &bt, sizeof(bt));
+            }
+            break;
+        case VMIA_GPU_CMD_BLIT_GENERATE_MIPMAPS:
+            if (hdr.size >= sizeof(VmiaGpuCmdHandle)) {
+                VmiaGpuCmdHandle ch;
+                memcpy(&ch, cmd, sizeof(ch));
+                ch.handle = srv_handle(gctx, ch.handle, VMIA_GPU_OBJ_TEXTURE);
+                memcpy(cmd, &ch, sizeof(ch));
             }
             break;
         default:

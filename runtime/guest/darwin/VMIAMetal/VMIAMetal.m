@@ -274,14 +274,41 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 - (uint64_t)gpuAddress { return (uint64_t)(uintptr_t)_bytes; }
 - (void)didModifyRange:(NSRange)range { (void)range; }
 - (NSUInteger)allocatedSize { return _length; }
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow {
+    if (!desc || !_device || !_device->_connect || !_handle) return nil;
+    VmiaGpuTextureDesc td = {
+        .texture_type = (uint32_t)desc.textureType,
+        .pixel_format = (uint32_t)desc.pixelFormat,
+        .width = (uint32_t)desc.width,
+        .height = (uint32_t)desc.height,
+        .depth = (uint32_t)desc.depth,
+        .mipmap_level_count = (uint32_t)desc.mipmapLevelCount,
+        .sample_count = (uint32_t)desc.sampleCount,
+        .array_length = (uint32_t)desc.arrayLength,
+        .usage = (uint32_t)desc.usage,
+        .storage_mode = (uint32_t)desc.storageMode,
+        .bytes_per_row = (uint32_t)bytesPerRow,
+        .backing_buffer = _handle,
+        .buffer_offset = offset,
+    };
+    uint64_t handle = 0;
+    uint32_t outC = 1;
+    if (IOConnectCallMethod(_device->_connect, VMIA_GPU_OP_CREATE_TEXTURE, NULL, 0, &td, sizeof(td), &handle, &outC, NULL, NULL) != KERN_SUCCESS || !handle)
+        return [(id<MTLDevice>)_device newTextureWithDescriptor:desc];
+    VMIAMetalTexture *tex = [VMIAMetalTexture new];
+    tex->_device = _device;
+    tex->_handle = (uint32_t)handle;
+    tex->_desc = [desc copy];
+    tex->_bytesPerRow = bytesPerRow;
+    return (id<MTLTexture>)tex;
+}
 // MTLBufferSPI
 - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage {
-    (void)offset; (void)bytesPerRow; (void)bytesPerImage;
-    return [(id<MTLDevice>)_device newTextureWithDescriptor:desc];
+    (void)bytesPerImage;
+    return [self newTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow];
 }
 - (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow {
-    (void)offset; (void)bytesPerRow;
-    return [(id<MTLDevice>)_device newTextureWithDescriptor:desc];
+    return [self newTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow];
 }
 - (IOSurfaceRef)iosurface { return NULL; }
 - (IOSurfaceRef)_aneIOSurface { return NULL; }
@@ -310,8 +337,41 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 - (BOOL)isFramebufferOnly { return NO; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow {
-    (void)level;
+    [self replaceRegion:region mipmapLevel:level slice:0 withBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:0];
+}
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage {
+    (void)bytesPerImage;
     if (!pixelBytes) return;
+    NSUInteger bpp = 4;
+    switch (_desc.pixelFormat) {
+    case MTLPixelFormatA8Unorm:
+    case MTLPixelFormatR8Unorm:
+    case MTLPixelFormatR8Unorm_sRGB:
+    case MTLPixelFormatR8Snorm:
+    case MTLPixelFormatR8Uint:
+    case MTLPixelFormatR8Sint: bpp = 1; break;
+    case MTLPixelFormatR16Unorm:
+    case MTLPixelFormatR16Snorm:
+    case MTLPixelFormatR16Uint:
+    case MTLPixelFormatR16Sint:
+    case MTLPixelFormatR16Float:
+    case MTLPixelFormatRG8Unorm:
+    case MTLPixelFormatRG8Unorm_sRGB:
+    case MTLPixelFormatRG8Snorm:
+    case MTLPixelFormatRG8Uint:
+    case MTLPixelFormatRG8Sint: bpp = 2; break;
+    case MTLPixelFormatRGBA16Unorm:
+    case MTLPixelFormatRGBA16Snorm:
+    case MTLPixelFormatRGBA16Uint:
+    case MTLPixelFormatRGBA16Sint:
+    case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatRG32Float: bpp = 8; break;
+    case MTLPixelFormatRGBA32Float:
+    case MTLPixelFormatRGBA32Uint:
+    case MTLPixelFormatRGBA32Sint: bpp = 16; break;
+    default: bpp = 4; break;
+    }
+    NSUInteger effBpr = bytesPerRow ? bytesPerRow : region.size.width * bpp;
     uint8_t *dst = NULL;
     NSUInteger dstBpr = _bytesPerRow;
     if (_surface) {
@@ -321,60 +381,31 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
     } else {
         dst = (uint8_t *)_pixels;
     }
-    if (dst && dstBpr && bytesPerRow && region.size.width && region.size.height) {
-        NSUInteger bpp = 4;
-        switch (_desc.pixelFormat) {
-        case MTLPixelFormatA8Unorm:
-        case MTLPixelFormatR8Unorm:
-        case MTLPixelFormatR8Unorm_sRGB:
-        case MTLPixelFormatR8Snorm:
-        case MTLPixelFormatR8Uint:
-        case MTLPixelFormatR8Sint: bpp = 1; break;
-        case MTLPixelFormatR16Unorm:
-        case MTLPixelFormatR16Snorm:
-        case MTLPixelFormatR16Uint:
-        case MTLPixelFormatR16Sint:
-        case MTLPixelFormatR16Float:
-        case MTLPixelFormatRG8Unorm:
-        case MTLPixelFormatRG8Unorm_sRGB:
-        case MTLPixelFormatRG8Snorm:
-        case MTLPixelFormatRG8Uint:
-        case MTLPixelFormatRG8Sint: bpp = 2; break;
-        case MTLPixelFormatRGBA16Unorm:
-        case MTLPixelFormatRGBA16Snorm:
-        case MTLPixelFormatRGBA16Uint:
-        case MTLPixelFormatRGBA16Sint:
-        case MTLPixelFormatRGBA16Float:
-        case MTLPixelFormatRG32Float: bpp = 8; break;
-        case MTLPixelFormatRGBA32Float:
-        case MTLPixelFormatRGBA32Uint:
-        case MTLPixelFormatRGBA32Sint: bpp = 16; break;
-        default: bpp = 4; break;
-        }
+    if (dst && dstBpr && effBpr && region.size.width && region.size.height && slice == 0 && level == 0) {
         NSUInteger rowBytes = region.size.width * bpp;
-        if (rowBytes > bytesPerRow) rowBytes = bytesPerRow;
+        if (rowBytes > effBpr) rowBytes = effBpr;
         NSUInteger xOff = region.origin.x * bpp;
         if (xOff < dstBpr) {
             if (xOff + rowBytes > dstBpr) rowBytes = dstBpr - xOff;
             for (NSUInteger row = 0; row < region.size.height && region.origin.y + row < _desc.height; ++row) {
                 memcpy(dst + (region.origin.y + row) * dstBpr + xOff,
-                       (const uint8_t *)pixelBytes + row * bytesPerRow, rowBytes);
+                       (const uint8_t *)pixelBytes + row * effBpr, rowBytes);
             }
         }
     }
     if (_surface) IOSurfaceUnlock(_surface, 0, NULL);
-    if (!_surface && _handle && _device && _device->_connect && pixelBytes && bytesPerRow && region.size.width && region.size.height) {
+    if (!_surface && _handle && _device && _device->_connect && pixelBytes && effBpr && region.size.width && region.size.height) {
         VmiaGpuTexUploadDesc ud = {
             .texture = _handle,
             .x = (uint32_t)region.origin.x,
             .y = (uint32_t)region.origin.y,
             .width = (uint32_t)region.size.width,
             .height = (uint32_t)region.size.height,
-            .bytes_per_row = (uint32_t)bytesPerRow,
+            .bytes_per_row = (uint32_t)effBpr,
             .level = (uint32_t)level,
-            .slice = 0,
+            .slice = (uint32_t)slice,
             .guest_pixels_addr = (uint64_t)(uintptr_t)pixelBytes,
-            .pixels_size = (uint64_t)bytesPerRow * (uint64_t)region.size.height,
+            .pixels_size = (uint64_t)effBpr * (uint64_t)region.size.height,
         };
         IOConnectCallMethod(_device->_connect, VMIA_GPU_OP_UPLOAD_TEXTURE, NULL, 0, &ud, sizeof(ud), NULL, NULL, NULL, NULL);
     }
@@ -417,17 +448,58 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 - (BOOL)isShareable { return _surface != NULL; }
 - (BOOL)allowGPUOptimizedContents { return YES; }
 - (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
-- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat { (void)pixelFormat; return (id<MTLTexture>)self; }
+- (id<MTLTexture>)createViewWithFormat:(MTLPixelFormat)pixelFormat type:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange swizzle:(const MTLTextureSwizzleChannels *)swizzle {
+    if (!_device || !_device->_connect || !_handle) return (id<MTLTexture>)self;
+    VmiaGpuTextureDesc td = {
+        .texture_type = (uint32_t)textureType,
+        .pixel_format = (uint32_t)pixelFormat,
+        .width = (uint32_t)_desc.width,
+        .height = (uint32_t)_desc.height,
+        .parent_texture = _handle,
+        .base_level = (uint32_t)levelRange.location,
+        .level_count = (uint32_t)levelRange.length,
+        .base_slice = (uint32_t)sliceRange.location,
+        .slice_count = (uint32_t)sliceRange.length,
+    };
+    if (swizzle) {
+        td.has_swizzle = 1;
+        td.swizzle[0] = (uint8_t)swizzle->red;
+        td.swizzle[1] = (uint8_t)swizzle->green;
+        td.swizzle[2] = (uint8_t)swizzle->blue;
+        td.swizzle[3] = (uint8_t)swizzle->alpha;
+    }
+    uint64_t handle = 0;
+    uint32_t outC = 1;
+    if (IOConnectCallMethod(_device->_connect, VMIA_GPU_OP_CREATE_TEXTURE, NULL, 0, &td, sizeof(td), &handle, &outC, NULL, NULL) != KERN_SUCCESS || !handle)
+        return (id<MTLTexture>)self;
+    VMIAMetalTexture *tex = [VMIAMetalTexture new];
+    tex->_device = _device;
+    tex->_handle = (uint32_t)handle;
+    MTLTextureDescriptor *vd = [_desc copy];
+    vd.pixelFormat = pixelFormat;
+    vd.textureType = textureType;
+    if (levelRange.length) vd.mipmapLevelCount = levelRange.length;
+    if (sliceRange.length) vd.arrayLength = sliceRange.length;
+    tex->_desc = vd;
+    if (_surface) tex->_surface = (IOSurfaceRef)CFRetain(_surface);
+    tex->_plane = _plane;
+    tex->_bytesPerRow = _bytesPerRow;
+    tex->_pixelsSize = _pixelsSize;
+    return (id<MTLTexture>)tex;
+}
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat {
+    return [self createViewWithFormat:pixelFormat type:_desc.textureType levels:NSMakeRange(0, _desc.mipmapLevelCount) slices:NSMakeRange(0, _desc.arrayLength) swizzle:NULL];
+}
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange {
-    (void)pixelFormat; (void)textureType; (void)levelRange; (void)sliceRange; return (id<MTLTexture>)self;
+    return [self createViewWithFormat:pixelFormat type:textureType levels:levelRange slices:sliceRange swizzle:NULL];
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange swizzle:(MTLTextureSwizzleChannels)swizzle {
-    (void)pixelFormat; (void)textureType; (void)levelRange; (void)sliceRange; (void)swizzle; return (id<MTLTexture>)self;
+    return [self createViewWithFormat:pixelFormat type:textureType levels:levelRange slices:sliceRange swizzle:&swizzle];
 }
-- (id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)desc { (void)desc; return (id<MTLTexture>)self; }
-- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage {
-    (void)slice; (void)bytesPerImage;
-    [self replaceRegion:region mipmapLevel:level withBytes:pixelBytes bytesPerRow:bytesPerRow];
+- (id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)desc {
+    if (!desc) return (id<MTLTexture>)self;
+    MTLTextureSwizzleChannels sw = desc.swizzle;
+    return [self createViewWithFormat:desc.pixelFormat type:desc.textureType levels:desc.levelRange slices:desc.sliceRange swizzle:&sw];
 }
 - (void)getBytes:(void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
     (void)bytesPerImage; (void)slice;
@@ -716,6 +788,7 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
 - (NSUInteger)threadExecutionWidth { return 32; }
 - (NSUInteger)staticThreadgroupMemoryLength { return 0; }
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dims { return dims.width * dims.height * 16; }
 @end
 
 @implementation VMIAMetalSamplerState
@@ -949,20 +1022,26 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
         if (samplers[i]) [self setFragmentSamplerState:samplers[i] atIndex:range.location + i];
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)idx {
-    (void)lo; (void)hi;
-    [self setFragmentSamplerState:s atIndex:idx];
+    if (![s isKindOfClass:[VMIAMetalSamplerState class]]) return;
+    [_cb retainResource:s];
+    VmiaGpuCmdSamplerLod cmd = {{VMIA_GPU_CMD_SET_FRAGMENT_SAMPLER, sizeof(cmd)},
+                                ((VMIAMetalSamplerState *)s)->_handle, (uint32_t)idx, lo, hi, 1u, 0u};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
 }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])s lodMinClamps:(const float [__nonnull])lo lodMaxClamps:(const float [__nonnull])hi withRange:(NSRange)r {
-    (void)lo; (void)hi;
-    [self setFragmentSamplerStates:s withRange:r];
+    for (NSUInteger i = 0; i < r.length; ++i)
+        if (s[i]) [self setFragmentSamplerState:s[i] lodMinClamp:lo[i] lodMaxClamp:hi[i] atIndex:r.location + i];
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)idx {
-    (void)lo; (void)hi;
-    [self setVertexSamplerState:s atIndex:idx];
+    if (![s isKindOfClass:[VMIAMetalSamplerState class]]) return;
+    [_cb retainResource:s];
+    VmiaGpuCmdSamplerLod cmd = {{VMIA_GPU_CMD_SET_VERTEX_SAMPLER, sizeof(cmd)},
+                                ((VMIAMetalSamplerState *)s)->_handle, (uint32_t)idx, lo, hi, 1u, 0u};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])s lodMinClamps:(const float [__nonnull])lo lodMaxClamps:(const float [__nonnull])hi withRange:(NSRange)r {
-    (void)lo; (void)hi;
-    [self setVertexSamplerStates:s withRange:r];
+    for (NSUInteger i = 0; i < r.length; ++i)
+        if (s[i]) [self setVertexSamplerState:s[i] lodMinClamp:lo[i] lodMaxClamp:hi[i] atIndex:r.location + i];
 }
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
     if (count > 0 && viewports) [self setViewport:viewports[0]];
@@ -1102,7 +1181,12 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
     (void)opts;
     [self copyFromTexture:src sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:sz toBuffer:dst destinationOffset:dso destinationBytesPerRow:bpr destinationBytesPerImage:bpi];
 }
-- (void)generateMipmapsForTexture:(id<MTLTexture>)t { (void)t; }
+- (void)generateMipmapsForTexture:(id<MTLTexture>)t {
+    if (![t isKindOfClass:[VMIAMetalTexture class]]) return;
+    [_cb retainResource:t];
+    VmiaGpuCmdHandle cmd = {{VMIA_GPU_CMD_BLIT_GENERATE_MIPMAPS, sizeof(cmd)}, ((VMIAMetalTexture *)t)->_handle, 0};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
 @end
 
 @implementation VMIAMetalComputeEncoder
@@ -1147,10 +1231,10 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
 }
 VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _cb->_vmiaQueue->_vmiaDevice->_connect : 0)
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tptg {
-    NSUInteger gx = tptg.width ? (threads.width + tptg.width - 1) / tptg.width : 1;
-    NSUInteger gy = tptg.height ? (threads.height + tptg.height - 1) / tptg.height : 1;
-    NSUInteger gz = tptg.depth ? (threads.depth + tptg.depth - 1) / tptg.depth : 1;
-    [self dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:tptg];
+    VmiaGpuCmdDispatch cmd = {{VMIA_GPU_CMD_DISPATCH_THREADS, sizeof(cmd)},
+                              (uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth,
+                              (uint32_t)tptg.width, (uint32_t)tptg.height, (uint32_t)tptg.depth};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
 }
 - (void)setBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers offsets:(const NSUInteger [__nonnull])offsets withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i)
@@ -1164,21 +1248,56 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
     VmiaGpuCmdBindBuffer cmd = {{VMIA_GPU_CMD_SET_COMPUTE_BUFFER_OFFSET, sizeof(cmd)}, 0, (uint32_t)idx, offset};
     [_cb appendCmd:&cmd length:sizeof(cmd)];
 }
-- (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)idx { (void)s; (void)idx; }
-- (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])s withRange:(NSRange)r { (void)s; (void)r; }
-- (void)setSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)idx { (void)s; (void)lo; (void)hi; (void)idx; }
-- (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])s lodMinClamps:(const float [__nonnull])lo lodMaxClamps:(const float [__nonnull])hi withRange:(NSRange)r { (void)s; (void)lo; (void)hi; (void)r; }
-- (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)idx { (void)len; (void)idx; }
-- (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h { (void)w; (void)h; }
-- (void)setStageInRegion:(MTLRegion)region { (void)region; }
+- (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)idx {
+    if (![s isKindOfClass:[VMIAMetalSamplerState class]]) return;
+    [_cb retainResource:s];
+    VmiaGpuCmdSamplerLod cmd = {{VMIA_GPU_CMD_SET_COMPUTE_SAMPLER, sizeof(cmd)},
+                                ((VMIAMetalSamplerState *)s)->_handle, (uint32_t)idx, 0.0f, 1000.0f, 0u, 0u};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])s withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; ++i)
+        if (s[i]) [self setSamplerState:s[i] atIndex:r.location + i];
+}
+- (void)setSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)idx {
+    if (![s isKindOfClass:[VMIAMetalSamplerState class]]) return;
+    [_cb retainResource:s];
+    VmiaGpuCmdSamplerLod cmd = {{VMIA_GPU_CMD_SET_COMPUTE_SAMPLER, sizeof(cmd)},
+                                ((VMIAMetalSamplerState *)s)->_handle, (uint32_t)idx, lo, hi, 1u, 0u};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])s lodMinClamps:(const float [__nonnull])lo lodMaxClamps:(const float [__nonnull])hi withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; ++i)
+        if (s[i]) [self setSamplerState:s[i] lodMinClamp:lo[i] lodMaxClamp:hi[i] atIndex:r.location + i];
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)idx {
+    VmiaGpuCmdU32Pair cmd = {{VMIA_GPU_CMD_SET_THREADGROUP_MEM, sizeof(cmd)}, (uint32_t)len, (uint32_t)idx};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
+- (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h {
+    VmiaGpuCmdU32Pair cmd = {{VMIA_GPU_CMD_SET_IMAGEBLOCK_SIZE, sizeof(cmd)}, (uint32_t)w, (uint32_t)h};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
+- (void)setStageInRegion:(MTLRegion)region {
+    VmiaGpuCmdRegion cmd = {{VMIA_GPU_CMD_SET_STAGE_IN_REGION, sizeof(cmd)},
+                            (uint32_t)region.origin.x, (uint32_t)region.origin.y, (uint32_t)region.origin.z,
+                            (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)region.size.depth};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u { (void)r; (void)u; }
 - (void)useResources:(const id<MTLResource> __nonnull [__nonnull])r count:(NSUInteger)c usage:(MTLResourceUsage)u { (void)r; (void)c; (void)u; }
 - (void)useHeap:(id<MTLHeap>)h { (void)h; }
 - (void)useHeaps:(const id<MTLHeap> __nonnull [__nonnull])h count:(NSUInteger)c { (void)h; (void)c; }
 - (void)updateFence:(id<MTLFence>)f { (void)f; }
 - (void)waitForFence:(id<MTLFence>)f { (void)f; }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)s { (void)s; }
-- (void)memoryBarrierWithResources:(const id<MTLResource> __nonnull [__nonnull])r count:(NSUInteger)c { (void)r; (void)c; }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)s {
+    VmiaGpuCmdU32 cmd = {{VMIA_GPU_CMD_COMPUTE_BARRIER, sizeof(cmd)}, (uint32_t)s, 0};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> __nonnull [__nonnull])r count:(NSUInteger)c {
+    (void)r; (void)c;
+    [self memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)];
+}
 - (void)pushDebugGroup:(NSString *)s { (void)s; }
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)s { (void)s; }
