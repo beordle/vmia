@@ -584,8 +584,11 @@ static int hv_init_vm(void) {
     hv.el1_page = mmap(NULL, HV_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (hv.el1_page == MAP_FAILED) return -1;
     uint32_t *el1 = (uint32_t *)hv.el1_page;
-    // VBAR_EL1 + 0x400: Lower EL (AArch64) synchronous exception -> HVC #0 (traps to VMM)
-    el1[0x400 / 4] = 0xD4000002u; // hvc #0
+    // Use a private HVC immediate. HVC #0 can be treated as a firmware call using
+    // the guest's x0 as a function ID, corrupting it before the VMM handles the fault.
+    const uint32_t forward_exception = 0xD4000022u; // hvc #1
+    // VBAR_EL1 + 0x400: Lower EL (AArch64) synchronous exception.
+    el1[0x400 / 4] = forward_exception;
     el1[0x404 / 4] = 0xD69F03E0u; // eret
     // VBAR_EL1 + 0x408: TLB flush + eret (used after demand-map / mprotect / munmap / execve)
     el1[0x408 / 4] = 0xD5033A9Fu; // dsb ishst
@@ -593,10 +596,10 @@ static int hv_init_vm(void) {
     el1[0x410 / 4] = 0xD5033B9Fu; // dsb ish
     el1[0x414 / 4] = 0xD5033FDFu; // isb
     el1[0x418 / 4] = 0xD69F03E0u; // eret
-    // VBAR_EL1 + 0x480 / 0x500 / 0x580: IRQ / FIQ / SError from Lower EL -> HVC #0
-    el1[0x480 / 4] = 0xD4000002u;
-    el1[0x500 / 4] = 0xD4000002u;
-    el1[0x580 / 4] = 0xD4000002u;
+    // VBAR_EL1 + 0x480 / 0x500 / 0x580: IRQ / FIQ / SError from Lower EL.
+    el1[0x480 / 4] = forward_exception;
+    el1[0x500 / 4] = forward_exception;
+    el1[0x580 / 4] = forward_exception;
 
     if (hv.api.vm_map(hv.el1_page, HV_EL1_BASE, HV_PAGE_SIZE, HV_MEM_READ | HV_MEM_EXEC) != HV_OK) {
         dprintf(hv.diagnostic_fd, "vmia: hv_vm_map EL1 page failed\n");

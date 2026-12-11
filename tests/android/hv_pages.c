@@ -164,6 +164,20 @@ static int check_sleep_preemption(void) {
     return !woke;
 }
 
+static int check_fault_registers(void) {
+    // This register value is significant to the host's firmware call dispatcher.
+    const uint64_t value = UINT64_C(0x695c16be720);
+    void *page = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(page != MAP_FAILED);
+    register uint64_t x0 __asm__("x0") = value;
+    uint64_t loaded;
+    // Touch the new page while x0 holds guest data, as an ELF linker does on entry.
+    __asm__ volatile("ldr %1, [%2]" : "+r"(x0), "=&r"(loaded) : "r"(page) : "memory");
+    CHECK(x0 == value && loaded == 0);
+    CHECK(!munmap(page, PAGE));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         // Use the ABI without SA_RESTORER so the handler returns via this image's vDSO.
@@ -179,6 +193,7 @@ int main(int argc, char **argv) {
     if (getpid() == 1) CHECK(!check_init_sigpipe());
     CHECK(!check_interrupted_read(0) && !check_interrupted_read(SA_RESTART));
     CHECK(!check_syscall_preemption() && !check_sleep_preemption());
+    CHECK(!check_fault_registers());
     CHECK(getauxval(AT_CLKTCK) == 100 && sysconf(_SC_CLK_TCK) == 100);
     struct rlimit limit;
     CHECK(!getrlimit(RLIMIT_STACK, &limit) && limit.rlim_cur);
