@@ -21,7 +21,9 @@ A version tag builds the archives, verifies the uploaded bytes on both runners, 
 
 Tags such as `v0.1.0` publish the verified archives under `https://wisp.me/downloads/v0.1.0/`. The release job downloads each archive over its public URL and checks its bytes before publishing `SHA256SUMS.txt`. The Actions summary lists the public file links. The GitHub prerelease follows successful publication on wisp.me. Published filenames are bound to their version tag. Use a new tag for a different build.
 
-To enable the download service, create a private R2 bucket named `vmia-downloads` and deploy the Worker for `wisp.me/downloads/*`.
+The wisp.me home page links to the [download index](https://wisp.me/downloads/). The index uses the most recently published checksum manifest in R2, so the version, package links, and SHA-256 hashes update as each verified release finishes uploading.
+
+To enable the download service, create a private R2 bucket named `vmia-downloads` and deploy the Worker. It adds the link to the existing home page and serves the download index and archives.
 
 ```sh
 npx wrangler r2 bucket create vmia-downloads
