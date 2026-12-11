@@ -263,7 +263,37 @@ enum DarwinPlatformCode {
     DARWIN_PLATFORM_CODE_UNKNOWN, DARWIN_PLATFORM_CODE_EXEC, DARWIN_PLATFORM_CODE_VERIFIED,
 };
 
-enum { DARWIN_CACHE_BACKINGS_MAX = 256 };
+enum {
+    DARWIN_CACHE_BACKINGS_MAX = 256,
+    DARWIN_SHARED_EVENTS_MAX = 64,
+    DARWIN_SHARED_EVENT_LISTENERS_MAX = 32,
+    DARWIN_SHARED_EVENT_WAITERS_MAX = 64,
+};
+
+typedef struct {
+    uint32_t active;
+    uint32_t port_name;
+    uint32_t options;
+    uint32_t reserved;
+    uint64_t trace_id;
+    uint64_t value_va;
+} DarwinSharedEvent;
+
+typedef struct {
+    uint32_t active;
+    uint32_t wake_port;
+    uint64_t listener_obj;
+    uint64_t refs[8];
+} DarwinSharedEventListener;
+
+typedef struct {
+    uint32_t active;
+    uint32_t event_port;
+    uint64_t listener_obj;
+    uint64_t event_obj;
+    uint64_t block_copy;
+    uint64_t target_value;
+} DarwinSharedEventWaiter;
 
 typedef struct {
     uint64_t guest_start;
@@ -310,6 +340,11 @@ typedef struct {
         uint64_t last_raw;
         int has_last;
     } hid_queues[2]; // [0] = pointer, [1] = keyboard
+    uint64_t shared_event_page;
+    uint64_t shared_event_next_trace_id;
+    DarwinSharedEvent shared_events[DARWIN_SHARED_EVENTS_MAX];
+    DarwinSharedEventListener shared_event_listeners[DARWIN_SHARED_EVENT_LISTENERS_MAX];
+    DarwinSharedEventWaiter shared_event_waiters[DARWIN_SHARED_EVENT_WAITERS_MAX];
     struct DarwinSandboxReference *sandbox_references;
     uint64_t last_sandbox_reference;
     unsigned sandbox_reference_count;

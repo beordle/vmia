@@ -6574,6 +6574,85 @@ static int darwin_surface_export_rpc(KernelTask *task, const DarwinHost *darwin,
     return result;
 }
 
+static void darwin_iokit_send_async_complete(KernelTask *task, const DarwinHost *darwin,
+                                             uint32_t wake_port_name, const uint64_t refs[8],
+                                             uint32_t async_result,
+                                             const uint64_t *async_args, uint32_t async_arg_count) {
+    DarwinPort *wake_target = darwin_port(&task->process->darwin, wake_port_name);
+    if (!wake_target || wake_target->kind != DARWIN_PORT_RECEIVE) return;
+    if (async_arg_count > 16) async_arg_count = 16;
+    uint32_t content_sz = 4u + async_arg_count * (uint32_t)sizeof(uint64_t);
+    uint32_t body_bytes = 72u + content_sz;
+    uint32_t aligned_body = (body_bytes + 3u) & ~3u;
+    DarwinMachPacket *pkt = calloc(1, sizeof(*pkt) + aligned_body);
+    if (!pkt) return;
+    pkt->header = (DarwinMachHeader){
+        .bits = MACH_MOVE_SEND << 8,
+        .size = (uint32_t)sizeof(DarwinMachHeader) + aligned_body,
+        .local_port = wake_target->name,
+        .id = 53, // kOSNotificationMessageID (OSNotificationHeader64)
+    };
+    uint32_t msg_type = 150; // kIOAsyncCompletionNotificationType
+    memcpy(pkt->body + 0, &content_sz, 4);
+    memcpy(pkt->body + 4, &msg_type, 4);
+    memcpy(pkt->body + 8, refs, 8 * sizeof(uint64_t));
+    memcpy(pkt->body + 72, &async_result, 4);
+    if (async_arg_count && async_args)
+        memcpy(pkt->body + 76, async_args, (size_t)async_arg_count * sizeof(uint64_t));
+    darwin_mach_enqueue(task, darwin, wake_target, pkt);
+}
+
+static DarwinSharedEvent *darwin_shared_event_find(DarwinAbiState *state, uint32_t event_port) {
+    if (!event_port) return NULL;
+    for (size_t i = 0; i < DARWIN_SHARED_EVENTS_MAX; ++i)
+        if (state->shared_events[i].active && state->shared_events[i].port_name == event_port)
+            return &state->shared_events[i];
+    return NULL;
+}
+
+static DarwinSharedEventListener *darwin_shared_event_listener_find(DarwinAbiState *state, uint64_t listener_obj) {
+    if (!listener_obj) return NULL;
+    for (size_t i = 0; i < DARWIN_SHARED_EVENT_LISTENERS_MAX; ++i)
+        if (state->shared_event_listeners[i].active &&
+            state->shared_event_listeners[i].listener_obj == listener_obj)
+            return &state->shared_event_listeners[i];
+    return NULL;
+}
+
+static uint32_t darwin_shared_event_signal(KernelTask *task, const DarwinHost *darwin,
+                                           uint32_t event_port, uint64_t new_value) {
+    DarwinAbiState *state = &task->process->darwin;
+    const GuestMemory *memory = task->process->memory;
+    DarwinSharedEvent *ev = darwin_shared_event_find(state, event_port);
+    if (ev && ev->value_va) {
+        if (guest_copy_out(memory, ev->value_va, &new_value, sizeof(new_value)))
+            return DARWIN_IO_RETURN_VM_ERROR;
+    }
+    for (size_t i = 0; i < DARWIN_SHARED_EVENT_WAITERS_MAX; ++i) {
+        DarwinSharedEventWaiter *w = &state->shared_event_waiters[i];
+        if (!w->active || w->event_port != event_port || new_value < w->target_value) continue;
+        DarwinSharedEventListener *l = darwin_shared_event_listener_find(state, w->listener_obj);
+        if (l) {
+            uint64_t args[3] = {w->block_copy, w->event_obj, new_value};
+            darwin_iokit_send_async_complete(task, darwin, l->wake_port, l->refs, 0, args, 3);
+        }
+        w->active = 0;
+    }
+    return 0;
+}
+
+static uint32_t darwin_shared_event_wait(KernelTask *task, uint32_t event_port,
+                                         uint64_t target_value, uint64_t timeout_ms) {
+    (void)timeout_ms;
+    DarwinAbiState *state = &task->process->darwin;
+    const GuestMemory *memory = task->process->memory;
+    DarwinSharedEvent *ev = darwin_shared_event_find(state, event_port);
+    if (!ev || !ev->value_va) return 0;
+    uint64_t cur = 0;
+    if (guest_copy_in(memory, ev->value_va, &cur, sizeof(cur))) return DARWIN_IO_RETURN_VM_ERROR;
+    return cur >= target_value ? 0 : 0xe00002d6u; // kIOReturnTimeout
+}
+
 static int darwin_surface_client_rpc(KernelTask *task, const DarwinHost *darwin,
                                      DarwinPort *port, uint64_t address,
                                      uint32_t capacity, DarwinMachHeader header, uint32_t id,
@@ -6598,6 +6677,121 @@ static int darwin_surface_client_rpc(KernelTask *task, const DarwinHost *darwin,
         return darwin_surface_info_rpc(task, darwin, port->name, address, capacity, header, &request);
     if (request.selector == DARWIN_SURFACE_EXPORT_PORT)
         return darwin_surface_export_rpc(task, darwin, port->name, address, capacity, header, &request);
+    if (request.selector == 36) { // IOSurfaceSharedEventCreate
+        if (request.output_scalars < 2 || request.output_scalars > 16)
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+        DarwinAbiState *state = &task->process->darwin;
+        size_t slot = DARWIN_SHARED_EVENTS_MAX;
+        for (size_t i = 0; i < DARWIN_SHARED_EVENTS_MAX; ++i) {
+            if (!state->shared_events[i].active) { slot = i; break; }
+        }
+        if (slot == DARWIN_SHARED_EVENTS_MAX)
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_MEMORY, NULL, 0);
+        if (!state->shared_event_page) {
+            int64_t page_va = darwin_map_shareable(task, darwin, memory->page_size);
+            if (page_va < 0)
+                return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_MEMORY, NULL, 0);
+            state->shared_event_page = (uint64_t)page_va;
+        }
+        uint32_t ev_port = darwin_receive_port(state, 0x10u, 1, 0); // MPO_INSERT_SEND_RIGHT
+        if (!ev_port)
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_MEMORY, NULL, 0);
+        uint64_t options = 0;
+        if (request.scalar_count >= 1 && request.scalars) memcpy(&options, request.scalars, sizeof(options));
+        uint64_t value_va = state->shared_event_page + slot * 64u;
+        uint64_t zero = 0;
+        (void)guest_copy_out(memory, value_va, &zero, sizeof(zero));
+        state->shared_events[slot] = (DarwinSharedEvent){
+            .active = 1,
+            .port_name = ev_port,
+            .options = (uint32_t)options,
+            .trace_id = ++state->shared_event_next_trace_id,
+            .value_va = value_va,
+        };
+        uint64_t out_scalars[16] = {0};
+        out_scalars[0] = ev_port;
+        out_scalars[1] = value_va;
+        uint8_t out_body[256] = {0};
+        uint32_t out_sz = 0, out_sc = request.output_scalars;
+        memcpy(out_body, &out_sz, 4);
+        memcpy(out_body + 4, &out_sc, 4);
+        memcpy(out_body + 8, out_scalars, (size_t)out_sc * sizeof(uint64_t));
+        return darwin_iokit_reply(memory, address, capacity, header, 0, out_body,
+                                  8 + (size_t)out_sc * sizeof(uint64_t) + 8);
+    }
+    if (request.selector == 38) { // IOSurfaceSharedEventGetInfo
+        if (request.scalar_count < 1 || !request.scalars || request.output_scalars > 16)
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+        uint64_t ev_port = 0;
+        memcpy(&ev_port, request.scalars, sizeof(ev_port));
+        DarwinSharedEvent *ev = darwin_shared_event_find(&task->process->darwin, (uint32_t)ev_port);
+        uint64_t out_scalars[16] = {0};
+        if (ev) {
+            out_scalars[2] = ev->trace_id;
+            out_scalars[3] = (ev->options & 1u) ? 1u : 0u;
+        }
+        uint8_t out_body[256] = {0};
+        uint32_t out_sz = 0, out_sc = request.output_scalars;
+        memcpy(out_body, &out_sz, 4);
+        memcpy(out_body + 4, &out_sc, 4);
+        if (out_sc) memcpy(out_body + 8, out_scalars, (size_t)out_sc * sizeof(uint64_t));
+        return darwin_iokit_reply(memory, address, capacity, header, 0, out_body,
+                                  8 + (size_t)out_sc * sizeof(uint64_t) + 8);
+    }
+    if (request.selector == 39) { // IOSurfaceSharedEventNotifyEventListener
+        if (request.scalar_count < 5 || !request.scalars)
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+        uint64_t in[5];
+        memcpy(in, request.scalars, sizeof(in));
+        uint32_t ev_port = (uint32_t)in[0];
+        uint64_t listener_obj = in[1], event_obj = in[2], block_copy = in[3], target_value = in[4];
+        DarwinAbiState *state = &task->process->darwin;
+        DarwinSharedEventListener *l = darwin_shared_event_listener_find(state, listener_obj);
+        if (!l) return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NOT_FOUND, NULL, 0);
+        DarwinSharedEvent *ev = darwin_shared_event_find(state, ev_port);
+        uint64_t cur_val = target_value;
+        int already_signaled = 1;
+        if (ev && ev->value_va && !guest_copy_in(memory, ev->value_va, &cur_val, sizeof(cur_val)))
+            already_signaled = (cur_val >= target_value);
+        if (already_signaled) {
+            uint64_t cb_args[3] = {block_copy, event_obj, cur_val};
+            darwin_iokit_send_async_complete(task, darwin, l->wake_port, l->refs, 0, cb_args, 3);
+        } else {
+            size_t slot = DARWIN_SHARED_EVENT_WAITERS_MAX;
+            for (size_t i = 0; i < DARWIN_SHARED_EVENT_WAITERS_MAX; ++i) {
+                if (!state->shared_event_waiters[i].active) { slot = i; break; }
+            }
+            if (slot == DARWIN_SHARED_EVENT_WAITERS_MAX)
+                return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_MEMORY, NULL, 0);
+            state->shared_event_waiters[slot] = (DarwinSharedEventWaiter){
+                .active = 1,
+                .event_port = ev_port,
+                .listener_obj = listener_obj,
+                .event_obj = event_obj,
+                .block_copy = block_copy,
+                .target_value = target_value,
+            };
+        }
+        uint8_t out_body[16] = {0};
+        return darwin_iokit_reply(memory, address, capacity, header, 0, out_body, sizeof(out_body));
+    }
+    if (request.selector == 41) { // IOSurfaceSharedEventRemoveEventListener
+        if (request.scalar_count < 1 || !request.scalars)
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+        uint64_t listener_obj = 0;
+        memcpy(&listener_obj, request.scalars, sizeof(listener_obj));
+        DarwinAbiState *state = &task->process->darwin;
+        for (size_t i = 0; i < DARWIN_SHARED_EVENT_LISTENERS_MAX; ++i)
+            if (state->shared_event_listeners[i].active &&
+                state->shared_event_listeners[i].listener_obj == listener_obj)
+                state->shared_event_listeners[i].active = 0;
+        for (size_t i = 0; i < DARWIN_SHARED_EVENT_WAITERS_MAX; ++i)
+            if (state->shared_event_waiters[i].active &&
+                state->shared_event_waiters[i].listener_obj == listener_obj)
+                state->shared_event_waiters[i].active = 0;
+        uint8_t out_body[16] = {0};
+        return darwin_iokit_reply(memory, address, capacity, header, 0, out_body, sizeof(out_body));
+    }
     if (request.selector == 57) { // kIOSurfaceMethodSetCoreVideoBridgedKeys
         if (request.output_scalars > 16 || request.output_size > 1024)
             return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
@@ -7515,10 +7709,35 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
         if (!darwin_iokit_method(request + moff, sent - moff, &mreq) ||
             mreq.output_scalars > 16 || mreq.output_size > 1024)
             return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
-        // Do not claim success for IOSurfaceSharedEventAddEventListener (40) until wake_port delivery is wired,
-        // otherwise Metal/CoreAnimation callers wait indefinitely on wake_port.
-        if (object == IO_SURFACE_CLIENT && mreq.selector == 40)
-            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
+        if (object == IO_SURFACE_CLIENT && mreq.selector == 40) {
+            // IOSurfaceSharedEventAddEventListener: register (listener_obj = refs[2], wake_port, refs[0..7]).
+            DarwinMachPortDescriptor wake_desc;
+            memcpy(&wake_desc, request + HEADER + 4, sizeof(wake_desc));
+            uint64_t refs[8] = {0};
+            if (ref_count) memcpy(refs, request + ASYNC_PREFIX + NDR + 4, (size_t)ref_count * sizeof(uint64_t));
+            uint64_t listener_obj = refs[2]; // kIOAsyncCalloutRefconIndex
+            DarwinAbiState *state = &task->process->darwin;
+            size_t slot = DARWIN_SHARED_EVENT_LISTENERS_MAX;
+            for (size_t i = 0; i < DARWIN_SHARED_EVENT_LISTENERS_MAX; ++i) {
+                if (state->shared_event_listeners[i].active &&
+                    state->shared_event_listeners[i].listener_obj == listener_obj) {
+                    slot = i;
+                    break;
+                }
+                if (slot == DARWIN_SHARED_EVENT_LISTENERS_MAX && !state->shared_event_listeners[i].active)
+                    slot = i;
+            }
+            if (slot == DARWIN_SHARED_EVENT_LISTENERS_MAX)
+                return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_MEMORY, NULL, 0);
+            state->shared_event_listeners[slot] = (DarwinSharedEventListener){
+                .active = 1,
+                .wake_port = wake_desc.name,
+                .listener_obj = listener_obj,
+            };
+            memcpy(state->shared_event_listeners[slot].refs, refs, sizeof(refs));
+            uint8_t out_body[16] = {0};
+            return darwin_iokit_reply(memory, address, capacity, header, 0, out_body, sizeof(out_body));
+        }
         if (object == IO_VIRTIO_SOUND_CLIENT) {
             KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
             const HostAudio *audio = task->process->instance ? kernel_audio_host(task->process->instance->audio) : NULL;
@@ -7529,31 +7748,11 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             uint32_t st = darwin_device_virtio_sound_call_method(dev, audio, &mreq, out_struct, sizeof(out_struct),
                                                                  &out_struct_size, out_scalars, &out_scalar_count);
             if (st) return darwin_iokit_reply(memory, address, capacity, header, st, NULL, 0);
-            // Deliver standard IOKit OSNotificationHeader64 (kOSAsyncCompleteMessageID = 53)
-            // to wake_port so AppleVirtIOSound.driver's async completion block fires.
             DarwinMachPortDescriptor wake_desc;
             memcpy(&wake_desc, request + HEADER + 4, sizeof(wake_desc));
-            DarwinPort *wake_target = darwin_port(&task->process->darwin, wake_desc.name);
-            if (wake_target && wake_target->kind == DARWIN_PORT_RECEIVE) {
-                enum { OS_ASYNC_COMPLETE_MSG_ID = 53, OS_ASYNC_BODY_BYTES = 76 };
-                DarwinMachPacket *pkt = calloc(1, sizeof(*pkt) + OS_ASYNC_BODY_BYTES);
-                if (pkt) {
-                    pkt->header = (DarwinMachHeader){
-                        .bits = MACH_MOVE_SEND << 8,
-                        .size = sizeof(DarwinMachHeader) + OS_ASYNC_BODY_BYTES,
-                        .local_port = wake_target->name,
-                        .id = OS_ASYNC_COMPLETE_MSG_ID,
-                    };
-                    uint32_t content_sz = 4, msg_type = 0, async_res = st;
-                    uint64_t refs[8] = {0};
-                    if (ref_count) memcpy(refs, request + ASYNC_PREFIX + NDR + 4, (size_t)ref_count * sizeof(uint64_t));
-                    memcpy(pkt->body + 0, &content_sz, 4);
-                    memcpy(pkt->body + 4, &msg_type, 4);
-                    memcpy(pkt->body + 8, refs, sizeof(refs));
-                    memcpy(pkt->body + 72, &async_res, 4);
-                    darwin_mach_enqueue(task, darwin, wake_target, pkt);
-                }
-            }
+            uint64_t refs[8] = {0};
+            if (ref_count) memcpy(refs, request + ASYNC_PREFIX + NDR + 4, (size_t)ref_count * sizeof(uint64_t));
+            darwin_iokit_send_async_complete(task, darwin, wake_desc.name, refs, st, NULL, 0);
             uint8_t out_body[1280] = {0};
             uint32_t out_sz = (uint32_t)out_struct_size;
             memcpy(out_body, &out_sz, 4);
@@ -10520,10 +10719,17 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         if (port && port->send_refs && port->kind == DARWIN_PORT_SERVICE && darwin->iokit_trap) {
             result.value = darwin->iokit_trap(port->endpoint, (uint32_t)args[1],
                                               args[2], args[3], args[4], args[5], args[6], args[7]);
+        } else if (port && port->send_refs && port->kind == DARWIN_PORT_IOKIT &&
+                   port->iokit_object == IO_SURFACE_CLIENT) {
+            uint32_t trap_sel = (uint32_t)args[1];
+            if (trap_sel == 6)
+                result.value = darwin_shared_event_wait(task, (uint32_t)args[2], args[3], args[4]);
+            else if (trap_sel == 7)
+                result.value = darwin_shared_event_signal(task, darwin, (uint32_t)args[2], args[3]);
+            else
+                result.value = kernel_darwin_surface_trap(task, port->name, args);
         } else {
-            result.value = port && port->send_refs && port->kind == DARWIN_PORT_IOKIT &&
-                           port->iokit_object == IO_SURFACE_CLIENT ?
-                           kernel_darwin_surface_trap(task, port->name, args) : DARWIN_IO_RETURN_NOT_PERMITTED;
+            result.value = DARWIN_IO_RETURN_NOT_PERMITTED;
         }
         break;
     }
