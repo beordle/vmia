@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Check that the counter really continued across a checkpoint."""
+
+import argparse
+import os
+import platform
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def counter_lines(path):
+    return [line for line in path.read_text().splitlines() if line.startswith("tick ") or line == "DONE"]
+
+
+def check_ticks(label, before, after):
+    pre, post = counter_lines(before), counter_lines(after)
+    expected = [f"tick {tick}" for tick in range(1, 13)] + ["DONE"]
+    if not pre or not post or pre[-1] == "DONE" or pre + post != expected:
+        raise RuntimeError(f"{label}: counter did not continue: before={pre}, after={post}")
+    print(f"{label}: {pre[-1]} -> {post[0]} ... DONE", flush=True)
+
+
+def run_local(vmia, rootfs, source, target):
+    host = platform.system().replace("Darwin", "macOS")
+    label = f"{host} {source} -> {target}"
+    with tempfile.TemporaryDirectory(prefix="vmia-mig.", dir="/tmp") as tmp:
+        work = Path(tmp)
+        env = dict(os.environ, VMIA_HOME=tmp)
+        before, after = work / "before.log", work / "after.log"
+        snapshot, save_log = work / "counter.snap", work / "snapshot.log"
+
+        def command(args, log):
+            with log.open("w") as output:
+                subprocess.run([vmia, *args], env=env, stdin=subprocess.DEVNULL,
+                               stdout=output, stderr=subprocess.STDOUT, check=True, timeout=30)
+
+        with before.open("w") as output:
+            guest = subprocess.Popen([vmia, "run", "--name", "source", "--engine", source,
+                                      "--root", rootfs, "/usr/bin/counter"], env=env,
+                                     stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 10
+            while "tick 1" not in counter_lines(before):
+                if guest.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError(f"{label}: source did not reach tick 1")
+                time.sleep(0.02)
+            command(["snapshot", "--exit", "source", snapshot], save_log)
+            if guest.wait(timeout=10) != 0:
+                raise RuntimeError(f"{label}: source exited with status {guest.returncode}")
+            command(["restore", "--name", "target", "--engine", target, "--root", rootfs, snapshot], after)
+            check_ticks(label, before, after)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            for log in (before, save_log, after):
+                if log.exists():
+                    print(f"{log.name}:\n{log.read_text(errors='replace')}", file=sys.stderr, end="")
+            for name in ("source", "target"):
+                try:
+                    subprocess.run([vmia, "stop", name], env=env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            raise
+        finally:
+            if guest.poll() is None:
+                guest.kill()
+                guest.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    check = actions.add_parser("check")
+    check.add_argument("label")
+    check.add_argument("before", type=Path)
+    check.add_argument("after", type=Path)
+    local = actions.add_parser("local", aliases=["darwin"])
+    local.add_argument("vmia")
+    local.add_argument("rootfs")
+    local.add_argument("source", choices=("shadow", "hv"))
+    local.add_argument("target", choices=("shadow", "hv"))
+    args = parser.parse_args()
+    try:
+        if args.action == "check":
+            check_ticks(args.label, args.before, args.after)
+        else:
+            run_local(args.vmia, args.rootfs, args.source, args.target)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

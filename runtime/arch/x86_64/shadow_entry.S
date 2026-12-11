@@ -75,6 +75,11 @@
 // check reads the state again from the start, so a request that arrives later can send the thread
 // back to the check (x86_shadow_steer) until the guest's RFLAGS are loaded; after that, guest
 // registers are live and the engine single-steps the thread into the block's entry.
+#ifdef __APPLE__
+// Branches from other Mach-O atoms need a symbol relocation for this entry.
+#define L_x86_restore_and_go X86_SYM(x86_64_shadow_restore_and_go)
+.private_extern L_x86_restore_and_go
+#endif
 .p2align 4
 L_x86_restore_and_go:
     mov [rbx + X86_SCRATCH3], rax        // target shadow_pc

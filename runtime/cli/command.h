@@ -10,6 +10,7 @@
 
 typedef enum {
     VMIA_HELP,
+    VMIA_VERSION,
     VMIA_RUN,      // also `vmia shell`, and `vmia` alone: see VmiaCommand.shell
     VMIA_EXEC,     // one more process in a running instance
     VMIA_PS,

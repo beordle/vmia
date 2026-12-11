@@ -10,6 +10,7 @@
 #include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
 #include "core/task/image.h"
+#include "core/task/elf_format.h"
 #include "core/mm/mm.h"
 
 #include <fcntl.h>
@@ -159,13 +160,23 @@ static Loaded load_as(const char *path, Instance *with, int change_after_read, i
         close_fd(fd);
     }
     ElfImage plan = {0};
-    CHECK(elf_plan_executable(bytes.data, bytes.size, GUEST_X86_64, &plan) == NULL);
+    const char *elf_error = elf_plan_executable(bytes.data, bytes.size, GUEST_X86_64, &plan);
+    CHECK(elf_error == NULL);
+    if (elf_error) goto release;
     uint64_t low, high;
-    CHECK_EQ(kernel_image_span(&plan, guest.page_size, &low, &high), 0);
+    int error = kernel_image_span(&plan, guest.page_size, &low, &high);
+    CHECK_EQ(error, 0);
+    if (error) goto release;
     int64_t base = mm_place(&space, 0, high - low, RW, 0);
     CHECK(base > 0);
+    if (base <= 0) goto release;
     KernelImageFile image = {.bytes = &bytes, .file = file};
-    CHECK_EQ(kernel_image_fill(&space, with, &image, &plan, (uint64_t)base), 0);
+    error = kernel_image_fill(&space, with, &image, &plan, (uint64_t)base);
+    CHECK_EQ(error, 0);
+    if (error) {
+        mm_unmap(&space, (uint64_t)base, high - low);
+        goto release;
+    }
     const unsigned char *memory = (const unsigned char *)(uintptr_t)base;
     uint64_t at = 0;
     for (size_t i = 0; i < plan.region_count; ++i) {
@@ -184,13 +195,16 @@ static Loaded load_as(const char *path, Instance *with, int change_after_read, i
     }
     for (; at < high - low; ++at) CHECK_EQ(memory[at], 0);
     size_t index;
-    CHECK(mm_find_region(&guest, (uint64_t)base, &index));
+    int region_found = mm_find_region(&guest, (uint64_t)base, &index);
+    CHECK(region_found);
+    if (!region_found) goto release;
     int64_t changed = nanoseconds(bytes.status.ctime) > nanoseconds(bytes.status.mtime) ? nanoseconds(bytes.status.ctime)
                                                                                          : nanoseconds(bytes.status.mtime);
     const GuestFdResource *resource = guest_file_resource(file);
     loaded = (Loaded){.base = (uint64_t)base, .span = high - low, .object = guest.regions[index].object,
                       .age = bytes.read_ns - changed,
                       .tick = resource->ops->time_granularity ? resource->ops->time_granularity(resource->metadata) : -1};
+release:
     elf_plan_destroy(&plan);
     kernel_file_bytes_release(&bytes);
     guest_file_release(file);
@@ -355,31 +369,40 @@ int main(void) {
         guest_file_release(file);
     }
 
-    // An image file system's file, its bytes at 64 KiB into the pack and room after them
-    // (runtime/tools/pack_rootfs.py), through a host that maps files only in granules of 64 KiB: one
-    // view of the pack from the file's start, the segments out of place copied in (ls's writable
-    // data lies a page further in memory than in the file, as linkers lay it out).
-    KernelFileBytes program;
-    CHECK_EQ(kernel_files_load(&files, "/ls", &program, NULL), 0);
-    enum { DATA = 65536 };
-    size_t room = (program.size + 2 * DATA) & ~(size_t)(DATA - 1), pack_size = DATA + room;
+    // With 64 KiB host mapping granules, map the pack once from its file's start.
+    // The writable segment is one page ahead of its file offset, so copy it into place.
+    enum { DATA = 65536, PAGE = 4096, PAYLOAD = 16 };
+    const ElfHeader header_elf = {
+        .ident = "\177ELF\2\1\1", .type = ELF_DYN, .machine = GUEST_X86_64, .version = 1,
+        .entry = 512, .phoff = sizeof(ElfHeader), .ehsize = sizeof(ElfHeader),
+        .phentsize = sizeof(ElfProgramHeader), .phnum = 2,
+    };
+    const ElfProgramHeader segments[] = {
+        {.type = PT_LOAD, .flags = GUEST_READ | GUEST_EXEC, .filesz = PAGE, .memsz = PAGE, .align = PAGE},
+        {.type = PT_LOAD, .flags = GUEST_READ | GUEST_WRITE, .offset = PAGE, .vaddr = 2 * PAGE,
+         .filesz = PAYLOAD, .memsz = PAGE, .align = PAGE},
+    };
+    const size_t pack_size = 2 * DATA;
     unsigned char *pack = calloc(1, pack_size);
-    static const char name[] = "/ls";
+    CHECK(pack != NULL);
+    if (!pack) return check_result();
+    static const char name[] = "/program";
     memcpy(pack, "ELFROOT3", 8);
     uint64_t header[2] = {1, 24 + 40 + sizeof(name)};
     memcpy(pack + 8, header, sizeof(header));
-    uint64_t record[3] = {24 + 40, DATA, program.size};
+    uint64_t record[3] = {24 + 40, DATA, PAGE + PAYLOAD};
     uint32_t record_mode[4] = {0100755, 0, 0, 0};
     memcpy(pack + 24, record, sizeof(record));
     memcpy(pack + 48, record_mode, sizeof(record_mode));
     memcpy(pack + 64, name, sizeof(name));
-    memcpy(pack + DATA, program.data, program.size);
+    memcpy(pack + DATA, &header_elf, sizeof(header_elf));
+    memcpy(pack + DATA + sizeof(header_elf), segments, sizeof(segments));
+    memset(pack + DATA + PAGE, 0x5a, PAYLOAD);
     char pack_path[64];
     snprintf(pack_path, sizeof(pack_path), "%s.pack", scratch_directory);
     int pack_fd = open(pack_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
     CHECK(pack_fd >= 0 && write(pack_fd, pack, pack_size) == (ssize_t)pack_size);
     free(pack);
-    kernel_file_bytes_release(&program);
     unlink(pack_path);
     const unsigned char *pack_view = mmap(NULL, pack_size, PROT_READ, MAP_SHARED, pack_fd, 0);
     static KernelImageFs image_fs;
@@ -390,7 +413,7 @@ int main(void) {
     space.host = &granule_mappings;
     before = views;
     held = holds;
-    Loaded packed = load_as("/pack/ls", instance, 0, 1);
+    Loaded packed = load_as("/pack/program", instance, 0, 1);
     CHECK_EQ(views, before + 1);
     CHECK_EQ(holds, held);
     CHECK(file_pages_at(packed.base));
@@ -403,7 +426,7 @@ int main(void) {
     // Without the pack's handle, the file is copied.
     image_fs.host_file = -1;
     before = views;
-    Loaded unmapped = load_as("/pack/ls", instance, 0, 0);
+    Loaded unmapped = load_as("/pack/program", instance, 0, 0);
     CHECK(!file_pages_at(unmapped.base));
     CHECK_EQ(mm_unmap(&space, unmapped.base, unmapped.span), 0);
     space.host = &mappings;
