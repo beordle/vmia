@@ -2366,9 +2366,11 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             kind = ir_interp_exec_chain(&t->interp, code, &t->s, &memory, &exit, chain_fuel, &ran);
             if (live_eligible) {
                 uint64_t hit_serial = self->serial ^ ((uint64_t)self->live_jumps.alloc_gen << 24);
-                if (wasm_aot_hit_bump(&worker.live_hits, hit_serial, pc, 0u) == WASM_AOT_JIT_THRESHOLD)
+                uint32_t hits = wasm_aot_hit_bump(&worker.live_hits, hit_serial, pc, 0u);
+                if (hits == WASM_AOT_JIT_THRESHOLD || hits == WASM_AOT_JIT_FLUSH_THRESHOLD)
                     wasm_aot_live_compile_hot(&self->live_jumps, &self->live_aot, &worker.live_gcache, self,
-                                              &x86_live_lift_ops, pc, &aot.loaded, NULL);
+                                              &x86_live_lift_ops, pc, hits == WASM_AOT_JIT_FLUSH_THRESHOLD,
+                                              &aot.loaded, NULL);
             }
             if (tls_worker_id == 0 && aot.profiling && kind == 0 && exit.kind == IR_EXIT_JUMP && ran == 1 &&
                 code->block->term.kind == IR_TERM_JUMP_IND && code->block->term.hint != IR_HINT_RETURN)

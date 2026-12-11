@@ -42,10 +42,13 @@ enum {
     WASM_AOT_JUMP_MAX = 262144,
     WASM_AOT_HITS_SLOTS = 8192,
     WASM_AOT_JIT_THRESHOLD = 16,
-    WASM_AOT_BFS_MAX = 512,
-    WASM_AOT_SUPER_TRIGGER = 8,
-    WASM_AOT_SUPER_MAX_BLOCKS = 2048,
-    WASM_AOT_CROSS_TRIGGER = 256,
+    WASM_AOT_JIT_FLUSH_THRESHOLD = 32,
+    WASM_AOT_BFS_MAX = 256,
+    WASM_AOT_BATCH_MIN_BLOCKS = 16,
+    WASM_AOT_BATCH_SEEDS = 16,
+    WASM_AOT_SUPER_TRIGGER = 16,
+    WASM_AOT_SUPER_MAX_BLOCKS = 512,
+    WASM_AOT_CROSS_TRIGGER = 512,
     WASM_AOT_SLICE_BLOCKS = 65536,
     WASM_AOT_GLOBAL_MAX_MODS = 128,
 };
@@ -70,6 +73,8 @@ typedef struct WasmAotLiveState {
     uint32_t super_stride;
     uint32_t cross_exits;
     uint32_t cross_stride;
+    uint32_t pending_count;
+    uint64_t pending_pcs[WASM_AOT_BATCH_SEEDS];
     uint64_t compiled_blocks;
 } WasmAotLiveState;
 
@@ -134,11 +139,12 @@ void wasm_aot_ctx_prepare(IrWasmContext *ctx, void *guest_state, const GuestWind
 uint32_t wasm_aot_access_common(IrWasmContext *wasm, WasmSpace *space, _Atomic uint64_t *generation,
                                 uint64_t address, uint32_t size);
 
-// Discovers up to WASM_AOT_BFS_MAX reachable read-only blocks from `seed_pc`, runs per-block and
-// inter-block optimization (ir_optimize_module), compiles to Wasm, and registers in `jumps`.
-// When `gcache` is non-NULL, checks for a matching read-only module across processes before compiling.
+// Discovers up to WASM_AOT_BFS_MAX reachable read-only blocks from `seed_pc` (plus any batched
+// pending seeds), runs ir_optimize_module, compiles to Wasm, and registers in `jumps`.
+// When `force == 0` and fewer than WASM_AOT_BATCH_MIN_BLOCKS new blocks are found, queues `seed_pc`
+// until WASM_AOT_BATCH_SEEDS accumulate (or `force != 0` on a hot tight loop) to avoid tiny module storms.
 void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAotGlobalCache *gcache, void *ctx,
-                               const WasmAotLiftOps *ops, uint64_t seed_pc, uint64_t *total_modules,
+                               const WasmAotLiftOps *ops, uint64_t seed_pc, int force, uint64_t *total_modules,
                                uint64_t *total_compiled);
 
 // Consolidates all hot blocks in `jumps` into one single Super-Module for zero cross-module exits.
