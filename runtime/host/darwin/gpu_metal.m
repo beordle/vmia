@@ -1,12 +1,30 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #include "host/darwin/gpu_metal.h"
+
+static void gpu_diag_log(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+    (void)write(STDERR_FILENO, buf, len);
+    int fd = open("/tmp/vmia-gpu-diag.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        (void)write(fd, buf, len);
+        close(fd);
+    }
+}
 
 typedef struct {
     id<MTLDevice> device;
@@ -187,8 +205,7 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
                     view = [pt->texture newTextureViewWithPixelFormat:fmt textureType:ttype levels:lvls slices:slcs];
                 }
             } @catch (NSException *ex) {
-                fprintf(stderr, "[vmia-gpu] texView exception: %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
-                fflush(stderr);
+                gpu_diag_log("[vmia-gpu] texView exception: %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
                 view = nil;
             }
             if (!view) return NULL;
@@ -238,11 +255,10 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
                                                         offset:(NSUInteger)desc->buffer_offset
                                                    bytesPerRow:desc->bytes_per_row];
                 } @catch (NSException *ex) {
-                    fprintf(stderr, "[vmia-gpu] linearTex exception (fmt=%u %ux%u off=%llu bpr=%u bufLen=%llu): %s: %s\n",
-                            desc->pixel_format, desc->width, desc->height, (unsigned long long)desc->buffer_offset,
-                            desc->bytes_per_row, (unsigned long long)hb->length,
-                            ex.name.UTF8String, ex.reason.UTF8String);
-                    fflush(stderr);
+                    gpu_diag_log("[vmia-gpu] linearTex exception (fmt=%u %ux%u off=%llu bpr=%u bufLen=%llu): %s: %s\n",
+                                 desc->pixel_format, desc->width, desc->height, (unsigned long long)desc->buffer_offset,
+                                 desc->bytes_per_row, (unsigned long long)hb->length,
+                                 ex.name.UTF8String, ex.reason.UTF8String);
                     tex = nil;
                 }
             }
@@ -1013,7 +1029,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
         // Pre-pass: GPU hardware blit IN for any IOSurface-backed textures sampled by this command buffer
         // (e.g. client windows written by loginwindow/SecurityAgent/Finder into shared IOSurface pages).
         {
-            HostMetalTexture *read_surfaces[32] = {0};
+            HostMetalTexture *read_surfaces[128] = {0};
             uint32_t read_count = 0;
             const uint8_t *sp = (const uint8_t *)cmd_bytes;
             size_t soff = 0;
@@ -1022,11 +1038,12 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 memcpy(&sh, sp + soff, sizeof(sh));
                 if (sh.size < sizeof(sh) || soff + sh.size > cmd_len) break;
                 if ((sh.op == VMIA_GPU_CMD_SET_FRAGMENT_TEXTURE || sh.op == VMIA_GPU_CMD_SET_VERTEX_TEXTURE ||
-                     sh.op == VMIA_GPU_CMD_SET_COMPUTE_TEXTURE) && sh.size >= sizeof(VmiaGpuCmdBindSlot)) {
+                     sh.op == VMIA_GPU_CMD_SET_COMPUTE_TEXTURE || sh.op == VMIA_GPU_CMD_SET_TILE_TEXTURE) &&
+                    sh.size >= sizeof(VmiaGpuCmdBindSlot)) {
                     VmiaGpuCmdBindSlot bs;
                     memcpy(&bs, sp + soff, sizeof(bs));
                     HostMetalTexture *ht = kernel_gpu_lookup(gctx, bs.handle, VMIA_GPU_OBJ_TEXTURE);
-                    if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 32) {
+                    if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 128) {
                         int dup = 0;
                         for (uint32_t k = 0; k < read_count; ++k) if (read_surfaces[k] == ht) { dup = 1; break; }
                         if (!dup) read_surfaces[read_count++] = ht;
@@ -1038,7 +1055,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                     for (uint32_t i = 0; i < cc; ++i) {
                         if (rp.colors[i].load_action != MTLLoadActionLoad) continue;
                         HostMetalTexture *ht = kernel_gpu_lookup(gctx, rp.colors[i].texture, VMIA_GPU_OBJ_TEXTURE);
-                        if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 32) {
+                        if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 128) {
                             int dup = 0;
                             for (uint32_t k = 0; k < read_count; ++k) if (read_surfaces[k] == ht) { dup = 1; break; }
                             if (!dup) read_surfaces[read_count++] = ht;
@@ -1048,7 +1065,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                     VmiaGpuCmdBlitCopyTex bt;
                     memcpy(&bt, sp + soff, sizeof(bt));
                     HostMetalTexture *ht = kernel_gpu_lookup(gctx, bt.src_texture, VMIA_GPU_OBJ_TEXTURE);
-                    if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 32) {
+                    if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 128) {
                         int dup = 0;
                         for (uint32_t k = 0; k < read_count; ++k) if (read_surfaces[k] == ht) { dup = 1; break; }
                         if (!dup) read_surfaces[read_count++] = ht;
@@ -1057,7 +1074,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                     VmiaGpuCmdBlitBufTex bt;
                     memcpy(&bt, sp + soff, sizeof(bt));
                     HostMetalTexture *ht = kernel_gpu_lookup(gctx, bt.texture, VMIA_GPU_OBJ_TEXTURE);
-                    if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 32) {
+                    if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 128) {
                         int dup = 0;
                         for (uint32_t k = 0; k < read_count; ++k) if (read_surfaces[k] == ht) { dup = 1; break; }
                         if (!dup) read_surfaces[read_count++] = ht;
@@ -1066,7 +1083,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                     VmiaGpuCmdHandle ch;
                     memcpy(&ch, sp + soff, sizeof(ch));
                     HostMetalTexture *ht = kernel_gpu_lookup(gctx, ch.handle, VMIA_GPU_OBJ_TEXTURE);
-                    if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 32) {
+                    if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 128) {
                         int dup = 0;
                         for (uint32_t k = 0; k < read_count; ++k) if (read_surfaces[k] == ht) { dup = 1; break; }
                         if (!dup) read_surfaces[read_count++] = ht;
@@ -1092,7 +1109,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
             }
         }
 
-        HostMetalTexture *written_surfaces[16] = {0};
+        HostMetalTexture *written_surfaces[64] = {0};
         uint32_t written_count = 0;
 
         const uint8_t *p = (const uint8_t *)cmd_bytes;
@@ -2185,8 +2202,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
         }
         return 0;
         } @catch (NSException *ex) {
-            fprintf(stderr, "[vmia-gpu] submit exception: %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
-            fflush(stderr);
+            gpu_diag_log("[vmia-gpu] submit exception: %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
             if (renc) { [renc endEncoding]; renc = nil; }
             if (cenc) { [cenc endEncoding]; cenc = nil; }
             return -1;
@@ -2236,10 +2252,9 @@ static int metal_texture_upload(void *vctx, void *tex_obj, const VmiaGpuTexUploa
                          bytesPerImage:desc->bytes_per_image];
             return 0;
         } @catch (NSException *ex) {
-            fprintf(stderr, "[vmia-gpu] texUpload exception (fmt=%u %ux%u bpr=%u): %s: %s\n",
-                    (unsigned)ht->texture.pixelFormat, desc->width, desc->height, desc->bytes_per_row,
-                    ex.name.UTF8String, ex.reason.UTF8String);
-            fflush(stderr);
+            gpu_diag_log("[vmia-gpu] texUpload exception (fmt=%u %ux%u bpr=%u): %s: %s\n",
+                         (unsigned)ht->texture.pixelFormat, desc->width, desc->height, desc->bytes_per_row,
+                         ex.name.UTF8String, ex.reason.UTF8String);
             return -1;
         }
     }
@@ -2265,10 +2280,9 @@ static int metal_texture_read(void *vctx, void *tex_obj, const VmiaGpuTexUploadD
                             slice:desc->slice];
             return 0;
         } @catch (NSException *ex) {
-            fprintf(stderr, "[vmia-gpu] texUpload exception (fmt=%u %ux%u bpr=%u): %s: %s\n",
-                    (unsigned)ht->texture.pixelFormat, desc->width, desc->height, desc->bytes_per_row,
-                    ex.name.UTF8String, ex.reason.UTF8String);
-            fflush(stderr);
+            gpu_diag_log("[vmia-gpu] texUpload exception (fmt=%u %ux%u bpr=%u): %s: %s\n",
+                         (unsigned)ht->texture.pixelFormat, desc->width, desc->height, desc->bytes_per_row,
+                         ex.name.UTF8String, ex.reason.UTF8String);
             return -1;
         }
     }
