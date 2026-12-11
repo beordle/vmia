@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/nsfs.h>
@@ -41,7 +42,27 @@ static int is_shared_mount(const char *path) {
     return shared;
 }
 
+static void check_cpu_inventory(void) {
+    cpu_set_t affinity;
+    CHECK(!sched_getaffinity(0, sizeof(affinity), &affinity) && CPU_COUNT(&affinity) > 0);
+    DIR *cpus = opendir("/sys/devices/system/cpu");
+    CHECK(cpus);
+    struct dirent *entry;
+    int online_directories = 0;
+    while ((entry = readdir(cpus))) {
+        if (strncmp(entry->d_name, "cpu", 3) || entry->d_name[3] < '0' || entry->d_name[3] > '9') continue;
+        char *end;
+        unsigned long cpu = strtoul(entry->d_name + 3, &end, 10);
+        if (*end || cpu >= CPU_SETSIZE || !CPU_ISSET((int)cpu, &affinity)) continue;
+        struct stat status;
+        CHECK(!fstatat(dirfd(cpus), entry->d_name, &status, 0) && S_ISDIR(status.st_mode));
+        ++online_directories;
+    }
+    CHECK(!closedir(cpus) && online_directories == CPU_COUNT(&affinity));
+}
+
 int main(void) {
+    check_cpu_inventory();
     int nsfd = open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC);
     CHECK(nsfd >= 0 && ioctl(nsfd, NS_GET_NSTYPE) == CLONE_NEWNS);
     char ns_link[64] = {0};
