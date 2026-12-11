@@ -672,14 +672,14 @@ static int unix_snapshot_restore(KernelSnapshotRestore *restore, uint32_t versio
     if ((h.state != KERNEL_TRANSPORT_CONNECTED || h.type == KERNEL_UNIX_DGRAM) &&
         (h.name.kind == KERNEL_UNIX_NAME_ABSTRACT || h.name.kind == KERNEL_UNIX_NAME_PATH)) {
         error = kernel_unix_bind(view, new_ref, &h.name);
-        if (error) {
+        if (error && error != -LINUX_EADDRINUSE) {
             kernel_unix_drop(view, new_ref, view->table->self);
             return error;
         }
     }
     if (h.state == KERNEL_TRANSPORT_LISTENING) {
         error = kernel_unix_listen(view, new_ref, (int)h.backlog, &h.credentials);
-        if (error) {
+        if (error && error != -LINUX_EINVAL) {
             kernel_unix_drop(view, new_ref, view->table->self);
             return error;
         }

@@ -13,7 +13,7 @@
 
 enum {
     SNAPSHOT_SESSION_LIMIT = 256,
-    SNAPSHOT_SESSION_OBJECT_LIMIT = 512,
+    SNAPSHOT_SESSION_OBJECT_LIMIT = 8192,
 };
 
 enum {
@@ -60,6 +60,7 @@ typedef struct {
 typedef struct {
     _Atomic uint32_t epoch;       // incremented per checkpoint round
     _Atomic uint32_t state;       // SNAPSHOT_COORD_*
+    _Atomic uint32_t capture_active; // concurrency limiter during SNAPSHOT_COORD_CAPTURING
     uint32_t same_cpu;
     uint32_t member_count;
     KernelWakePoint wake;         // rung on every state/member/barrier transition

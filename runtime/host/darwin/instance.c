@@ -716,6 +716,7 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
         int streams[] = {-1, -1, -1};
         for (int fd = 0; fd < 3; ++fd)
             if (fcntl(fd, F_GETFD) >= 0) streams[fd] = fd;
+        static const char *const darwin_window_debug[] = {"window=chunked:8", "window-fork=host"};
         if (restore_path) {
             restore_fd = open(restore_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
             if (restore_fd < 0) {
@@ -727,6 +728,7 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
                 if (!error && member_count > MEMBER_LIMIT) error = E2BIG;
                 for (uint32_t i = 0; !error && i < member_count; ++i) {
                     WorkerStart start = {
+                        .debug = {.items = (const char **)darwin_window_debug, .count = 2},
                         .user = "0:0",
                         .allow_setuid = true,
                         .gpu = RUN_GPU_OFF,
@@ -744,12 +746,21 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
                         .restore_remote = 0,
                     };
                     error = start_boot_worker(&members[i], worker, service.broker[1], &start, streams, &opt, &service.jobs);
+                    if (!error) {
+                        static struct pollfd drain[1 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS];
+                        for (int pass = 0; pass < 4; ++pass) {
+                            size_t n = instance_service_waits(&service, drain, 1 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS);
+                            if (poll(drain, (nfds_t)n, 0) <= 0) break;
+                            instance_service_step(&service, drain, n);
+                        }
+                    }
                 }
             }
         } else {
             const char *argv_init[] = {"/sbin/launchd"};
             WorkerStart start = {
                 .argv = {.items = argv_init, .count = 1},
+                .debug = {.items = (const char **)darwin_window_debug, .count = 2},
                 .user = "0:0",
                 .allow_setuid = true,
                 .gpu = RUN_GPU_OFF,

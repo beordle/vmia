@@ -138,6 +138,11 @@ const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
 
 unsigned guest_file_guard_flags(const GuestFileDescription *file) { return file ? file->guard_flags : 0; }
 uint64_t guest_file_guard(const GuestFileDescription *file) { return file ? file->guard : 0; }
+void guest_file_set_guard(GuestFileDescription *file, uint64_t guard, unsigned flags) {
+    if (!file) return;
+    file->guard = guard;
+    file->guard_flags = flags;
+}
 int guest_file_nosigpipe(const GuestFileDescription *file) {
     return file ? __atomic_load_n(&file->nosigpipe, __ATOMIC_RELAXED) != 0 : 0;
 }

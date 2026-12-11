@@ -13,6 +13,7 @@
 #include "core/snapshot/lazy.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -34,6 +35,7 @@ typedef struct PosixSnapshotLazyHost {
     int mem_fd;           // Linux /proc/self/mem (-1 if unavailable or on macOS)
     int req_pipe[2];      // async-signal-safe fault request channel -> service thread
     int ack_pipe[2];      // service thread -> faulting thread reply channel
+    atomic_flag pipe_lock; // serializes concurrent signal handlers on req_pipe/ack_pipe
     pthread_t service;
     pid_t service_pid;    // host PID that owns `service` and `mem_fd` (detects post-fork child)
     int service_running;
@@ -59,6 +61,7 @@ void posix_snapshot_lazy_stop(PosixSnapshotLazyHost *host);
 // Returns 1 if `fault_addr` was a missing chunk (now filled; retry instruction),
 // 0 if not a missing chunk, or < 0 on fatal error.
 int posix_snapshot_lazy_fault(PosixSnapshotLazyHost *host, uint64_t fault_addr);
+int posix_snapshot_lazy_chunk_ready(PosixSnapshotLazyHost *host, uint64_t fault_addr);
 
 // Sleeps 1 ms (passed to snapshot_coord_restore_* barrier helpers).
 void posix_snapshot_sleep_1ms(void);

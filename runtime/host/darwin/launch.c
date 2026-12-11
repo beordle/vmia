@@ -206,8 +206,10 @@ static int role_exec_darwin(int argc, char **argv) {
         fputs("usage: vmia exec-darwin CONTROL_SOCKET [--user UID:GID] COMMAND [ARGS...]\n", stderr);
         return 2;
     }
+    static const char *const exec_debug[] = {"window=chunked:8", "window-fork=host"};
     WorkerStart start = {
         .argv = {.items = (const char **)&argv[cmd_idx], .count = (size_t)(argc - cmd_idx)},
+        .debug = {.items = (const char **)exec_debug, .count = 2},
         .user = user,
         .allow_setuid = true,
         .gpu = RUN_GPU_OFF,

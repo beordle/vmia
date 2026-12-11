@@ -1075,7 +1075,7 @@ void kernel_channels_rebind_host(KernelChannels *channels, int32_t pid, int64_t 
 void kernel_channels_snapshot_save(SnapshotWriter *out, const KernelChannels *channels) {
     if (!out || !channels || !channels->area) return;
     const KernelChannelArea *area = channels->area;
-    snapshot_begin(out, SNAPSHOT_DARWIN_CHANNELS, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1));
+    snapshot_begin(out, SNAPSHOT_DARWIN_CHANNELS, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(2));
     snapshot_put_u64(out, area->sequence);
     uint32_t active_ch = 0;
     for (unsigned i = 0; i < KERNEL_CHANNELS; ++i)
@@ -1107,6 +1107,7 @@ void kernel_channels_snapshot_save(SnapshotWriter *out, const KernelChannels *ch
         snapshot_put_u32(out, hcount);
         for (unsigned h = 0; h < KERNEL_CHANNEL_HOLDERS; ++h) {
             if (ch->holders[h].pid > 0 && ch->holders[h].count > 0) {
+                snapshot_put_u32(out, h);
                 snapshot_put_u32(out, (uint32_t)ch->holders[h].pid);
                 snapshot_put_u32(out, ch->holders[h].count);
             }
@@ -1163,10 +1164,12 @@ int kernel_channels_snapshot_restore(SnapshotReader *in, KernelChannels *channel
         if (ch->backup_length) snapshot_get_bytes(in, ch->backup_message, ch->backup_length);
         uint32_t hcount = snapshot_get_u32(in);
         if (hcount > KERNEL_CHANNEL_HOLDERS) return -LINUX_EINVAL;
-        for (uint32_t h = 0; h < hcount; ++h) {
-            ch->holders[h].pid = (int32_t)snapshot_get_u32(in);
-            ch->holders[h].count = snapshot_get_u32(in);
-            ch->holders[h].host = 0; // rebound on member restore barrier
+        for (uint32_t hi = 0; hi < hcount; ++hi) {
+            uint32_t slot = snapshot_get_u32(in);
+            if (slot >= KERNEL_CHANNEL_HOLDERS || in->error) return -LINUX_EINVAL;
+            ch->holders[slot].pid = (int32_t)snapshot_get_u32(in);
+            ch->holders[slot].count = snapshot_get_u32(in);
+            ch->holders[slot].host = 0; // rebound on member restore barrier
         }
     }
     uint32_t active_slots = snapshot_get_u32(in);

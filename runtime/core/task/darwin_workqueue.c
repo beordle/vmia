@@ -782,14 +782,23 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
         DarwinWorkqueueWait wait = {.next = queue->idle};
         kernel_blocker_init(&wait.blocker);
         queue->idle = &wait;
+        int frozen_out = 0;
         do {
             wait.woken = 0;
             kernel_blocker_reset(&wait.blocker);
+            if (atomic_load_explicit(&task->process->freezing, memory_order_acquire) || task->exiting) {
+                frozen_out = 1;
+                break;
+            }
             int64_t deadline = next_timer_deadline(task->process);
             kernel_darwin_wait_unlock(task, darwin);
-            kernel_blocker_wait_until(&wait.blocker, deadline);
+            kernel_blocker_wait_interruptible(&wait.blocker, deadline);
             kernel_darwin_wait_lock(task, darwin);
             wait.woken = 1;
+            if (atomic_load_explicit(&task->process->freezing, memory_order_acquire) || task->exiting) {
+                frozen_out = 1;
+                break;
+            }
             event = pending_event(task->process);
             job = event ? 4 : take_job(queue);
         } while (!job);
@@ -797,6 +806,7 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
         while (*entry != &wait) entry = &(*entry)->next;
         *entry = wait.next;
         kernel_blocker_destroy(&wait.blocker);
+        if (frozen_out) return -LINUX_ERESTARTNOINTR;
     }
     thread->voucher = 0;
     int result = workqueue_entry(task, darwin, queue, thread, job, WORKQ_THREAD_REUSE, event, continuation);
