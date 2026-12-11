@@ -379,9 +379,10 @@ static int darwin_put_statfs(const GuestMemory *memory, uint64_t output, const K
     };
     if (mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) result.flags |= MNT_RDONLY;
     if (mounted_on && !strcmp(mounted_on, "/")) result.flags |= MNT_ROOTFS;
-    strcpy(result.type_name, mount && mount->ops == &kernel_overlayfs_ops ? "overlay" : "vmia");
+    const int is_apfs = mount && (mount->ops == &kernel_overlayfs_ops || (mounted_on && !strcmp(mounted_on, "/")));
+    strcpy(result.type_name, is_apfs ? "apfs" : "vmia");
     if (mounted_on) strcpy(result.mounted_on, mounted_on);
-    if (mount) strcpy(result.mounted_from, result.type_name);
+    if (mount) strcpy(result.mounted_from, is_apfs ? "/dev/disk1s1" : result.type_name);
     return guest_copy_out(memory, output, &result, sizeof(result));
 }
 
@@ -8431,13 +8432,26 @@ static int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[
 // Darwin numbers indexed by the corresponding signal in VMIA's common signal tables.
 static const uint8_t darwin_signal_numbers[32] = {
     0, 1, 2, 3, 4, 5, 6, 10, 8, 9, 30, 11, 31, 13, 14, 15,
-    0, 20, 19, 17, 18, 21, 22, 16, 24, 25, 26, 27, 28, 23, 0, 12,
+    7, 20, 19, 17, 18, 21, 22, 16, 24, 25, 26, 27, 28, 23, 29, 12,
 };
 
 int32_t kernel_darwin_wait_status(int32_t status) {
     unsigned signal = (unsigned)status & 0x7fu;
     if (signal < sizeof(darwin_signal_numbers)) return (status & ~0x7f) | darwin_signal_numbers[signal];
     return status;
+}
+
+void kernel_darwin_drain_pending_signals(KernelTask *task) {
+    if (!task || !task->process) return;
+    uint64_t deliverable = kernel_signal_deliverable(task);
+    uint64_t keep = (UINT64_C(1) << (KERNEL_SIGKILL - 1)) | (UINT64_C(1) << (KERNEL_SIGSTOP - 1));
+    uint64_t drain = deliverable & ~keep;
+    if (!drain) return;
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    LinuxSignalfdSiginfo info;
+    while (kernel_signal_queue_take(&task->pending, drain, &info) > 0) {}
+    while (kernel_signal_queue_take(&task->process->shared_pending, drain, &info) > 0) {}
+    kernel_lock_release(task);
 }
 
 static uint64_t darwin_signal_mask(uint64_t value, int encode) {
@@ -10271,6 +10285,11 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             task->darwin.special_reply_port = darwin_receive_port(state, 0, 1, 0);
         result.value = task->darwin.special_reply_port;
         break;
+    case -59: // swtch_pri
+    case -60: // swtch
+    case -61: // thread_switch
+        call.number = 124; // sched_yield
+        break;
     case -70: result.value = darwin_task_voucher(memory, state, args); break;
     case -76: result.value = darwin_port_type(memory, state, args); break;
     case -77: result.value = darwin_port_request_notification(task, darwin, args); break;
@@ -10905,9 +10924,11 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     }
     case 323: // process_policy
     case 332: // __pthread_markcancel
-    case 333: // __pthread_canceled
     case 354: // setauid
         result.value = 0;
+        break;
+    case 333: // __pthread_canceled(action): 0 = check pending cancel (EINVAL if not canceled)
+        result.value = args[0] == 0 ? -LINUX_EINVAL : 0;
         break;
     case 194: case 195:                       // getrlimit, setrlimit
         result.value = darwin_resource_limit(task, &call, number == 195);
