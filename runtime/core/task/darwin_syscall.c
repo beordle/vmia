@@ -4,6 +4,7 @@
 #include "abi/darwin/iokit.h"
 #include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
+#include "core/task/darwin_devices.h"
 #include "core/task/darwin_surface.h"
 #include "core/task/darwin_workqueue.h"
 #include "core/linux_errno.h"
@@ -5827,18 +5828,18 @@ static int darwin_task_qos(KernelTask *task, uint64_t address, uint32_t local, u
 
 enum { IO_MAIN, IO_ITERATOR, IO_REGISTRY_ROOT, IO_PLATFORM, IO_RESOURCES, IO_SURFACE_ROOT,
        IO_ARM_IO, IO_DISPLAY_CONTROLLER, IO_FRAMEBUFFER, IO_POINTER, IO_KEYBOARD, IO_HID_SYSTEM, IO_ACCELERATOR,
-       IO_DIAGNOSTIC_DATA, IO_PM_ROOT_DOMAIN,
+       IO_DIAGNOSTIC_DATA, IO_PM_ROOT_DOMAIN, IO_BACKLIGHT, IO_ALS,
        IO_REGISTRY_END, IO_SURFACE_CLIENT = IO_REGISTRY_END, IO_FRAMEBUFFER_CLIENT, IO_CLOSED_CLIENT,
        IO_HID_CLIENT, IO_HID_OPEN_CLIENT, IO_HID_KBD_CLIENT, IO_HID_KBD_OPEN_CLIENT,
        IO_HID_EVENT_POINTER_CLIENT, IO_HID_EVENT_KBD_CLIENT,
-       IO_HID_SYSTEM_CLIENT, IO_PM_ROOT_DOMAIN_CLIENT, IO_ACCELERATOR_CLIENT };
+       IO_HID_SYSTEM_CLIENT, IO_PM_ROOT_DOMAIN_CLIENT, IO_ACCELERATOR_CLIENT, IO_BACKLIGHT_CLIENT };
 enum { IO_SERVICE_PLANE, IO_DEVICE_TREE_PLANE, IO_POWER_PLANE, IO_PLANE_COUNT };
 
-_Static_assert(IO_REGISTRY_END <= 16, "registry entries fit in the iterator mask");
+_Static_assert(IO_REGISTRY_END <= 32, "registry entries fit in the iterator mask");
 
 typedef struct {
     const char *path;
-    uint16_t children, parents;
+    uint32_t children, parents;
 } DarwinRegistryPlaneEntry;
 
 typedef struct {
@@ -6000,7 +6001,10 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
                           .planes = {{.children = 1u << IO_PLATFORM}, {.children = 1u << IO_PLATFORM}}},
     [IO_PLATFORM] = {
         .name = "VMIA", .class = "IOPlatformExpertDevice",
-        .planes = {{"IOService:/", (1u << IO_RESOURCES) | (1u << IO_ARM_IO) | (1u << IO_POINTER) | (1u << IO_KEYBOARD) | (1u << IO_ACCELERATOR) | (1u << IO_PM_ROOT_DOMAIN), 1u << IO_REGISTRY_ROOT},
+        .planes = {{"IOService:/",
+                    (1u << IO_RESOURCES) | (1u << IO_ARM_IO) | (1u << IO_POINTER) | (1u << IO_KEYBOARD) |
+                    (1u << IO_ACCELERATOR) | (1u << IO_PM_ROOT_DOMAIN) | (1u << IO_ALS),
+                    1u << IO_REGISTRY_ROOT},
                    {"IODeviceTree:/", 1u << IO_ARM_IO, 1u << IO_REGISTRY_ROOT}},
         .properties = darwin_io_platform_properties,
         .property_count = sizeof(darwin_io_platform_properties) / sizeof(DarwinIOProperty),
@@ -6018,11 +6022,11 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_ARM_IO] = {
         .name = "arm-io", .class = "IOPlatformDevice",
         .planes = {{"IOService:/arm-io", 1u << IO_DISPLAY_CONTROLLER, 1u << IO_PLATFORM},
-                   {"IODeviceTree:/arm-io", 1u << IO_DISPLAY_CONTROLLER, 1u << IO_PLATFORM}},
+                   {"IODeviceTree:/arm-io", (1u << IO_DISPLAY_CONTROLLER) | (1u << IO_BACKLIGHT), 1u << IO_PLATFORM}},
     },
     [IO_DISPLAY_CONTROLLER] = {
         .name = "display", .class = "IOPlatformDevice",
-        .planes = {{"IOService:/arm-io/display", 1u << IO_FRAMEBUFFER, 1u << IO_ARM_IO},
+        .planes = {{"IOService:/arm-io/display", (1u << IO_FRAMEBUFFER) | (1u << IO_BACKLIGHT), 1u << IO_ARM_IO},
                    {"IODeviceTree:/arm-io/display", 0, 1u << IO_ARM_IO}},
         .properties = darwin_io_display_properties,
         .property_count = sizeof(darwin_io_display_properties) / sizeof(DarwinIOProperty),
@@ -6066,7 +6070,29 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
             [IO_POWER_PLANE] = {"IOPower:/IOPowerConnection/IOPMrootDomain", 0, 1u << IO_PLATFORM},
         },
     },
+    [IO_BACKLIGHT] = {
+        .name = "AppleARMBacklight", .class = "AppleARMBacklight", .superclass = "IODisplayParameterHandler",
+        .planes = {
+            [IO_SERVICE_PLANE] = {"IOService:/arm-io/display/AppleARMBacklight", 0, 1u << IO_DISPLAY_CONTROLLER},
+            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/arm-io/backlight", 0, 1u << IO_ARM_IO},
+        },
+    },
+    [IO_ALS] = {
+        .name = "VMIAAmbientLightSensor", .class = "VMIAAmbientLightSensor", .superclass = "IOHIDDevice",
+        .planes = {
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAAmbientLightSensor", 0, 1u << IO_PLATFORM},
+        },
+    },
 };
+
+static DarwinDevicePropertyTable darwin_iokit_entry_properties(unsigned object) {
+    if (object == IO_BACKLIGHT) return darwin_device_backlight_properties();
+    if (object == IO_ALS) return darwin_device_als_properties();
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_io_registry[object].properties,
+        .count = darwin_io_registry[object].property_count,
+    };
+}
 
 static int darwin_iokit_plane(const char *name) {
     if (!strcmp(name, "IOService")) return IO_SERVICE_PLANE;
@@ -6075,9 +6101,10 @@ static int darwin_iokit_plane(const char *name) {
     return -1;
 }
 
-static const DarwinIOProperty *darwin_iokit_find_property(const DarwinRegistryEntry *entry, const char *key) {
-    for (size_t i = 0; i < entry->property_count; ++i)
-        if (!strcmp(entry->properties[i].key, key)) return &entry->properties[i];
+static const DarwinIOProperty *darwin_iokit_find_property(unsigned object, const char *key) {
+    DarwinDevicePropertyTable table = darwin_iokit_entry_properties(object);
+    for (size_t i = 0; i < table.count; ++i)
+        if (!strcmp(table.properties[i].key, key)) return &table.properties[i];
     return NULL;
 }
 
@@ -6085,10 +6112,10 @@ static const DarwinIOProperty *darwin_iokit_search_property(unsigned object, con
                                                             int plane, uint32_t options) {
     enum { RECURSIVE = 1, PARENTS = 2 };
     const DarwinRegistryEntry *entry = &darwin_io_registry[object];
-    const DarwinIOProperty *property = darwin_iokit_find_property(entry, key);
+    const DarwinIOProperty *property = darwin_iokit_find_property(object, key);
     if (property || !(options & RECURSIVE) || plane < 0) return property;
     const DarwinRegistryPlaneEntry *location = &entry->planes[plane];
-    uint16_t links = options & PARENTS ? location->parents : location->children;
+    uint32_t links = options & PARENTS ? location->parents : location->children;
     for (unsigned index = IO_REGISTRY_ROOT; index < IO_REGISTRY_END; ++index) {
         if (!(links & (1u << index))) continue;
         property = darwin_iokit_search_property(index, key, plane, options);
@@ -6101,6 +6128,8 @@ static int darwin_iokit_conforms(unsigned object, const char *class) {
     if (!strcmp(class, "OSObject")) return 1;
     if (object == IO_ITERATOR) return !strcmp(class, "OSIterator");
     if ((object == IO_POINTER || object == IO_KEYBOARD) && !strcmp(class, "IOHIDEventService")) return 1;
+    if (object == IO_BACKLIGHT) return darwin_device_backlight_conforms(class);
+    if (object == IO_ALS) return darwin_device_als_conforms(class);
     const DarwinRegistryEntry *entry = &darwin_io_registry[object];
     return !strcmp(class, entry->class) || (entry->superclass && !strcmp(class, entry->superclass)) ||
            !strcmp(class, "IORegistryEntry") ||
@@ -6111,7 +6140,7 @@ static int darwin_iokit_reply(const GuestMemory *memory, uint64_t address, uint3
                               DarwinMachHeader header, uint32_t status, const void *data, size_t size);
 
 static int darwin_iokit_port_reply(KernelTask *task, const DarwinHost *darwin, uint64_t address, uint32_t capacity,
-                                  DarwinMachHeader header, unsigned object, uint16_t matches) {
+                                  DarwinMachHeader header, unsigned object, uint32_t matches) {
     if (capacity < sizeof(DarwinMachPortReply)) return 0x10004004; // MACH_RCV_TOO_LARGE
     DarwinAbiState *state = &task->process->darwin;
     if (object == IO_ACCELERATOR && darwin && darwin->iokit_accelerator_enabled &&
@@ -6270,7 +6299,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
                 request.type != DARWIN_HID_CONNECT_EVENT_SERVICE && request.type != 0) :
                object == IO_HID_SYSTEM ? request.type > 1 :
                ((object != IO_SURFACE_ROOT && object != IO_FRAMEBUFFER && object != IO_PM_ROOT_DOMAIN &&
-                 object != IO_ACCELERATOR) || request.type)) {
+                 object != IO_ACCELERATOR && object != IO_BACKLIGHT) || request.type)) {
         status = DARWIN_IO_RETURN_UNSUPPORTED;
     } else if ((object == IO_POINTER || object == IO_KEYBOARD) &&
                kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 &&
@@ -6303,6 +6332,10 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
             "IOAccelSharedUserClient", "VMIAAcceleratorUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
         };
         static const char *const accel_services[] = {"IOAccelerator", "VMIAAccelerator", "IOService", NULL};
+        static const char *const bl_classes[] = {
+            "AppleARMBacklightUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
+        };
+        static const char *const bl_services[] = {"AppleARMBacklight", "IODisplayParameterHandler", "IOService", NULL};
         DarwinSandboxIOClient client = {client_classes, service_classes};
         if (object == IO_FRAMEBUFFER) client = (DarwinSandboxIOClient){framebuffer_classes, framebuffer_services};
         if (object == IO_POINTER) client = (DarwinSandboxIOClient){hid_classes, hid_services};
@@ -6310,6 +6343,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
         if (object == IO_HID_SYSTEM) client = (DarwinSandboxIOClient){hid_system_classes, hid_system_services};
         if (object == IO_PM_ROOT_DOMAIN) client = (DarwinSandboxIOClient){pm_classes, pm_services};
         if (object == IO_ACCELERATOR) client = (DarwinSandboxIOClient){accel_classes, accel_services};
+        if (object == IO_BACKLIGHT) client = (DarwinSandboxIOClient){bl_classes, bl_services};
         if (kernel_ptable_darwin_sandbox_iokit_open(kernel_cred_table(task->process), task->process->pid, &client))
             status = DARWIN_IO_RETURN_NOT_PERMITTED;
     }
@@ -6328,6 +6362,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
         port->iokit_object = request.type == DARWIN_HID_CONNECT_MANAGER ? IO_HID_KBD_CLIENT : IO_HID_EVENT_KBD_CLIENT;
     if (object == IO_HID_SYSTEM) port->iokit_object = IO_HID_SYSTEM_CLIENT;
     if (object == IO_PM_ROOT_DOMAIN) port->iokit_object = IO_PM_ROOT_DOMAIN_CLIENT;
+    if (object == IO_BACKLIGHT) port->iokit_object = IO_BACKLIGHT_CLIENT;
     if (object == IO_ACCELERATOR) {
         port->iokit_object = IO_ACCELERATOR_CLIENT;
         if (!state->gpu_ready) {
@@ -6718,15 +6753,50 @@ typedef struct {
 
 _Static_assert(sizeof(DarwinIOPropertyReply) == 72, "Darwin IOKit property reply");
 
+static int darwin_backlight_client_rpc(KernelTask *task, DarwinPort *port, uint64_t address, uint32_t capacity,
+                                       DarwinMachHeader header, uint32_t id, const uint8_t *args, size_t size) {
+    const GuestMemory *memory = task->process->memory;
+    if (id == DARWIN_IO_SERVICE_CLOSE && !size) {
+        int result = darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
+        if (!result) port->iokit_object = IO_CLOSED_CLIENT;
+        return result;
+    }
+    if (id != DARWIN_IO_CONNECT_METHOD)
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
+    DarwinIOMethod request;
+    if (!darwin_iokit_method(args, size, &request) || request.output_scalars > 16 || request.output_size > 1024)
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+    uint8_t out_struct[1024] = {0};
+    size_t out_struct_size = 0;
+    uint64_t out_scalars[16] = {0};
+    uint32_t out_scalar_count = 0;
+    uint32_t status = darwin_device_backlight_call_method(&request, out_struct, sizeof(out_struct), &out_struct_size,
+                                                          out_scalars, &out_scalar_count);
+    if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
+    uint8_t body[1280] = {0};
+    uint32_t sz = (uint32_t)out_struct_size;
+    memcpy(body, &sz, 4);
+    if (sz) memcpy(body + 4, out_struct, sz);
+    size_t off = 4 + ((sz + 3u) & ~3u);
+    memcpy(body + off, &out_scalar_count, 4);
+    off += 4;
+    if (out_scalar_count) {
+        memcpy(body + off, out_scalars, (size_t)out_scalar_count * sizeof(uint64_t));
+        off += (size_t)out_scalar_count * sizeof(uint64_t);
+    }
+    off += 8;
+    return darwin_iokit_reply(memory, address, capacity, header, 0, body, off);
+}
+
 static int darwin_iokit_property_rpc(KernelTask *task, uint64_t address, uint32_t capacity,
                                      DarwinMachHeader header, unsigned object, const uint8_t *args, size_t arg_size,
                                      int dictionary) {
     const GuestMemory *memory = task->process->memory;
-    const DarwinRegistryEntry *entry = &darwin_io_registry[object];
     KernelProcessTable *table = kernel_cred_table(task->process);
     int32_t pid = task->process->pid;
-    const DarwinIOProperty *properties = entry->properties;
-    size_t count = entry->property_count;
+    DarwinDevicePropertyTable ptable = darwin_iokit_entry_properties(object);
+    const DarwinIOProperty *properties = ptable.properties;
+    size_t count = ptable.count;
     uint32_t status = 0;
     struct { uint64_t address, size; } buffer;
     if (!dictionary) {
@@ -6794,7 +6864,7 @@ static int darwin_iokit_property_rpc(KernelTask *task, uint64_t address, uint32_
 }
 
 static int darwin_iokit_matching_entries(const DarwinHost *darwin, const uint8_t *bytes, uint32_t length,
-                                         int flat_properties, uint16_t *matches) {
+                                         int flat_properties, uint32_t *matches) {
     (void)darwin;
     DarwinIOMatch match;
     if (!darwin_iokit_match(bytes, length, &match, flat_properties)) return 0;
@@ -6805,10 +6875,10 @@ static int darwin_iokit_matching_entries(const DarwinHost *darwin, const uint8_t
         if (match.entry_id && ((UINT64_C(1) << 32) | (uint64_t)object) != match.entry_id) continue;
         if (*match.provider_class && !darwin_iokit_conforms(object, match.provider_class)) continue;
         if (*match.name && strcmp(match.name, entry->name)) continue;
-        if (*match.resource && (object != IO_RESOURCES || !darwin_iokit_find_property(entry, match.resource))) continue;
+        if (*match.resource && (object != IO_RESOURCES || !darwin_iokit_find_property(object, match.resource))) continue;
         int props_ok = 1;
         for (uint32_t p = 0; p < match.prop_count; ++p) {
-            const DarwinIOProperty *prop = darwin_iokit_find_property(entry, match.props[p].key);
+            const DarwinIOProperty *prop = darwin_iokit_find_property(object, match.props[p].key);
             if (!prop) { props_ok = 0; break; }
             if (match.props[p].type == DARWIN_IO_PROPERTY_BOOL) {
                 if ((prop->type != DARWIN_IO_PROPERTY_BOOL && prop->type != DARWIN_IO_PROPERTY_NUMBER) || !prop->value ||
@@ -6826,7 +6896,7 @@ static int darwin_iokit_matching_entries(const DarwinHost *darwin, const uint8_t
             }
         }
         if (!props_ok) continue;
-        *matches |= (uint16_t)(1u << object);
+        *matches |= (1u << object);
     }
     return 1;
 }
@@ -6860,7 +6930,7 @@ static int darwin_iokit_matching_notification(KernelTask *task, const DarwinHost
     memcpy(&refs, args + 4 + padded, sizeof(refs));
     if (refs > 8 || size - padded - 8 != refs * sizeof(uint64_t)) return DARWIN_KERN_INVALID_ARGUMENT;
 
-    uint16_t matches = 0;
+    uint32_t matches = 0;
     const int is_terminate = !strcmp(kind, "IOServiceTerminate") || !strcmp(kind, "IOServiceWillTerminate");
     if ((!is_terminate && strcmp(kind, "IOServiceFirstMatch") && strcmp(kind, "IOServiceMatched") &&
          strcmp(kind, "IOServicePublish") && strcmp(kind, "IOServiceFirstPublish")) ||
@@ -7246,7 +7316,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
          object == IO_HID_KBD_CLIENT || object == IO_HID_KBD_OPEN_CLIENT ||
          object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT ||
          object == IO_SURFACE_CLIENT ||
-         object == IO_PM_ROOT_DOMAIN_CLIENT)) {
+         object == IO_PM_ROOT_DOMAIN_CLIENT || object == IO_BACKLIGHT_CLIENT)) {
         if ((object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT) && sent >= 40) {
             DarwinMachPortDescriptor wake;
             memcpy(&wake, request + HEADER + 4, sizeof(wake));
@@ -7292,6 +7362,8 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
         return darwin_hid_system_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     if (object == IO_ACCELERATOR_CLIENT)
         return darwin_gpu_client_rpc(task, darwin, port, address, capacity, header, id, args, arg_size);
+    if (object == IO_BACKLIGHT_CLIENT)
+        return darwin_backlight_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     uint32_t status = DARWIN_IO_RETURN_BAD_ARGUMENT;
     if (object == IO_MAIN) {
         if (id == DARWIN_IO_GET_ROOT_ENTRY && sent == HEADER)
@@ -7316,7 +7388,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             uint32_t count;
             memcpy(&count, args, 4);
             if (count <= DARWIN_IO_INBAND_MAX && ((count + 3) & ~3u) == arg_size - 4) {
-                uint16_t matches;
+                uint32_t matches;
                 if (!darwin_iokit_matching_entries(darwin, args + 4, count, 0, &matches)) status = DARWIN_IO_RETURN_UNSUPPORTED;
                 else {
                     if (id == DARWIN_IO_MATCH_SERVICE_BIN && matches)
@@ -7332,7 +7404,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             for (unsigned entry = IO_REGISTRY_ROOT; entry < IO_REGISTRY_END; ++entry) {
                 if (!(port->iokit_remaining & (1u << entry))) continue;
                 int result = darwin_iokit_port_reply(task, darwin, address, capacity, header, entry, 0);
-                if (!result) port->iokit_remaining &= (uint16_t)~(1u << entry);
+                if (!result) port->iokit_remaining &= ~(1u << entry);
                 return result;
             }
             status = DARWIN_IO_RETURN_NO_DEVICE;
@@ -7357,7 +7429,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             if (index >= 0) {
                 const DarwinRegistryPlaneEntry *location = &entry->planes[index];
                 if (id == DARWIN_IO_ENTRY_GET_CHILDREN || id == DARWIN_IO_ENTRY_GET_PARENTS) {
-                    uint16_t links = id == DARWIN_IO_ENTRY_GET_CHILDREN ? location->children : location->parents;
+                    uint32_t links = id == DARWIN_IO_ENTRY_GET_CHILDREN ? location->children : location->parents;
                     return darwin_iokit_port_reply(task, darwin, address, capacity, header, IO_ITERATOR, links);
                 }
                 if (location->path) {
@@ -7391,7 +7463,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             uint32_t count;
             memcpy(&count, args, 4);
             if (count <= DARWIN_IO_INBAND_MAX && ((count + 3) & ~3u) == arg_size - 4) {
-                uint16_t matches = 0;
+                uint32_t matches = 0;
                 if (!darwin_iokit_matching_entries(darwin, args + 4, count, 1, &matches))
                     status = DARWIN_IO_RETURN_UNSUPPORTED;
                 else {
@@ -11238,8 +11310,8 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
         snapshot_put_u64(out, (uint64_t)p->timer_deadline);
         snapshot_put_u32(out, (uint32_t)p->service);
         snapshot_put_u16(out, p->iokit_object);
-        snapshot_put_u16(out, p->iokit_matches);
-        snapshot_put_u16(out, p->iokit_remaining);
+        snapshot_put_u32(out, p->iokit_matches);
+        snapshot_put_u32(out, p->iokit_remaining);
         snapshot_put_u32(out, (uint32_t)p->count);
         snapshot_put_u32(out, p->make_send_count);
         snapshot_put_u32(out, p->dead_name_notify);
@@ -11390,8 +11462,8 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, KernelProcess *process,
         p->timer_deadline = (int64_t)snapshot_get_u64(in);
         p->service = (enum DarwinDisplayService)snapshot_get_u32(in);
         p->iokit_object = snapshot_get_u16(in);
-        p->iokit_matches = snapshot_get_u16(in);
-        p->iokit_remaining = snapshot_get_u16(in);
+        p->iokit_matches = snapshot_get_u32(in);
+        p->iokit_remaining = snapshot_get_u32(in);
         p->count = (int32_t)snapshot_get_u32(in);
         p->make_send_count = snapshot_get_u32(in);
         p->dead_name_notify = snapshot_get_u32(in);
