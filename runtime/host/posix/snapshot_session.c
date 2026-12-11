@@ -509,14 +509,8 @@ int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore 
                 }
             }
         }
-        if (restore->memory && restore->memory->memory && coord->darwin_backing_count) {
-            uint32_t bcount = coord->darwin_backing_count;
-            if (bcount > SNAPSHOT_DARWIN_BACKINGS_MAX) bcount = SNAPSHOT_DARWIN_BACKINGS_MAX;
-            for (uint32_t bi = 0; bi < bcount; ++bi)
-                kernel_objects_unlisted(restore->memory->memory, coord->darwin_backings[bi].new_id);
-            coord->darwin_backing_count = 0;
-            kernel_instance_reap_darwin_backings(inst);
-        }
+        if (restore->memory)
+            kernel_snapshot_finish_darwin_backings(inst, restore->memory->memory);
         kernel_snapshot_restore_release(restore);
         if (on_leader_ready) on_leader_ready(opaque);
         snapshot_coord_restore_leader_go(coord);

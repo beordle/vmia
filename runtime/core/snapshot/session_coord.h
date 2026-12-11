@@ -86,6 +86,19 @@ typedef struct {
 } KernelSnapshotCoord;
 
 // Shared multi-worker restore barrier helpers (used by Darwin AArch64/x86-64 and Linux x86-64).
+static inline const KernelSnapshotDarwinBacking *snapshot_coord_find_darwin_backing(
+    const KernelSnapshotCoord *coord, uint32_t old_index, uint32_t old_generation) {
+    if (!coord || !old_index) return NULL;
+    uint32_t count = coord->darwin_backing_count;
+    if (count > SNAPSHOT_DARWIN_BACKINGS_MAX) count = SNAPSHOT_DARWIN_BACKINGS_MAX;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (coord->darwin_backings[i].old_index == old_index &&
+            coord->darwin_backings[i].old_generation == old_generation)
+            return &coord->darwin_backings[i];
+    }
+    return NULL;
+}
+
 static inline int snapshot_coord_restore_wait_leader(KernelSnapshotCoord *coord, unsigned timeout_ms,
                                                      void (*sleep_1ms)(void)) {
     uint32_t lr = atomic_load_explicit(&coord->restore_leader_ready, memory_order_acquire);

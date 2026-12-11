@@ -246,6 +246,7 @@ int kernel_snapshot_session_restore(const struct SnapshotSource *source,
                                     char *err_msg, size_t err_cap);
 // The leader drops staging references after every member has imported its tmpfs files and mappings.
 void kernel_snapshot_finish_session_tmpfs(const KernelFiles *files);
+void kernel_snapshot_finish_darwin_backings(struct Instance *inst, struct GuestMemory *memory);
 void snapshot_get_bytes(SnapshotReader *reader, void *out, size_t size);
 // `size` bytes in place, or NULL past the end.
 const void *snapshot_get_view(SnapshotReader *reader, size_t size);
