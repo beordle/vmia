@@ -17,6 +17,10 @@ typedef struct HostAudio {
     void (*drain)(void *ctx, uint32_t stream);
     // Closes `stream`.
     void (*close)(void *ctx, uint32_t stream);
+    // Optional full-duplex capture (microphone / audio input, S16LE PCM).
+    int64_t (*open_input)(void *ctx, uint32_t sample_rate, uint32_t channels, uint32_t bits);
+    int64_t (*read)(void *ctx, uint32_t stream, void *pcm, size_t bytes);
+    void (*close_input)(void *ctx, uint32_t stream);
 } HostAudio;
 
 #endif
