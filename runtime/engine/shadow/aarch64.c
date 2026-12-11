@@ -1228,7 +1228,7 @@ static uintptr_t lookup_unlocked(AArch64ShadowSpace *engine, AArch64ThreadState 
 }
 
 // SIGSEGV, SIGILL and SIGTRAP, as the guest knows them.
-enum { LINUX_SIGILL_ = 4, LINUX_SIGTRAP_ = 5, LINUX_SIGSEGV_ = 11 };
+enum { LINUX_SIGILL_ = 4, LINUX_SIGTRAP_ = 5, LINUX_SIGBUS_ = 7, LINUX_SIGSEGV_ = 11 };
 
 // The threaded tier's lookup (arch/aarch64/threaded.h): resolve_indirect's, of an operation. The
 // thread leaves the array it came from for good, so it says it runs code of the current epoch
@@ -1423,7 +1423,11 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
     if (fault.signal) {
         state->fault_signal = 0;
         fault.code = state->fault_code;
-        fault.address = aarch64_shadow_fault_address(engine, state, guest_pc, state->fault_address);
+        fault.esr = state->fault_esr;
+        if (fault.signal == LINUX_SIGBUS_ && fault.esr == FN_ESR_SP_ALIGNMENT)
+            fault.address = aarch64_guest_sp(state);
+        else
+            fault.address = aarch64_shadow_fault_address(engine, state, guest_pc, state->fault_address);
         fault.precise = 1;
     }
     int fault_sig = gdb_rsp_take_fault();
@@ -1455,15 +1459,16 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
                                            engine->host->task(state));
         pc = guest_pc;
         resumes = 1;
-    } else if (kind == FN_TRAP_ILLEGAL) {
-        // An instruction the guest's CPU model lacks: SIGILL with ILL_ILLOPN and si_addr at it, its
-        // handler entered with the registers as they were before it, as Linux's force_sig_fault
-        // does for an undefined instruction.
-        enum { ILL_ILLOPN_ = 2 };
+    } else if (kind == FN_TRAP_ILLEGAL || kind == FN_TRAP_SP_ALIGNMENT) {
+        // Enter the signal handler with the registers as they were at the instruction.
+        enum { ILL_ILLOPN_ = 2, BUS_ADRALN_ = 1 };
         unlock_engine(engine);
         GuestContext regs;
         aarch64_shadow_save_context(&regs, state, guest_pc);
         KernelGuestFault fault = {.signal = LINUX_SIGILL_, .code = ILL_ILLOPN_, .address = guest_pc, .precise = 1};
+        if (kind == FN_TRAP_SP_ALIGNMENT)
+            fault = (KernelGuestFault){.signal = LINUX_SIGBUS_, .code = BUS_ADRALN_, .address = regs.sp,
+                                       .esr = FN_ESR_SP_ALIGNMENT, .precise = 1};
         engine->host->safe_point(state, &regs, &fault);
         pc = aarch64_shadow_load_context(state, &regs);
         lock_engine(engine);
@@ -1479,7 +1484,8 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
     engine->host->unlock();
     if (shadow) return shadow;
     if (kind == FN_TRAP_SYNC) engine->host->fatal(guest_pc + 4, guest_pc + 4, LINUX_SIGSEGV_, "invalid instruction fetch");
-    if (kind == FN_TRAP_ILLEGAL) engine->host->fatal(pc, pc, LINUX_SIGSEGV_, "invalid signal handler PC");
+    if (kind == FN_TRAP_ILLEGAL || kind == FN_TRAP_SP_ALIGNMENT)
+        engine->host->fatal(pc, pc, LINUX_SIGSEGV_, "invalid signal handler PC");
     if (kind == FN_TRAP_RAW_SVC) engine->host->fatal(guest_pc, 0, LINUX_SIGILL_, "expected Linux SVC");
     if (kind == FN_TRAP_BRK) engine->host->fatal(guest_pc, guest_pc, LINUX_SIGTRAP_, "guest BRK");
     engine->host->fatal(guest_pc, guest_pc, LINUX_SIGILL_, "unsupported instruction");

@@ -14,8 +14,13 @@
 
 enum { SHIFT = 24 };
 static const uint64_t CHUNK = UINT64_C(1) << SHIFT;
+static const uint64_t HOST_LIMIT = UINT64_C(1) << GUEST_WINDOW_HOST_BITS;
+static uint64_t rejected_bytes;
+static uintptr_t crossing_candidate;
 
 static uintptr_t reserve(uint64_t size, uint64_t alignment) {
+    // For the first arena reservation, simulate a host that chose a range crossing the limit.
+    if (alignment == CHUNK && crossing_candidate && !rejected_bytes) return crossing_candidate;
     size_t span = (size_t)(size + alignment);
     unsigned char *at = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (at == MAP_FAILED) return 0;
@@ -27,7 +32,9 @@ static uintptr_t reserve(uint64_t size, uint64_t alignment) {
 static int reserve_at(uintptr_t at, uint64_t size) {
     void *got = mmap((void *)at, (size_t)size, PROT_NONE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    return got == (void *)at ? 0 : -1;
+    if (got == (void *)at) return 0;
+    if (got != MAP_FAILED) munmap(got, (size_t)size);
+    return -1;
 }
 static void *zeroed(uint64_t size) {
     void *at = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -43,6 +50,10 @@ static void make_page(uintptr_t at, size_t size, int64_t fill) {
 static void yield(void) { sched_yield(); }
 static uint64_t released_bytes;
 static void release(uintptr_t at, uint64_t size) {
+    if (at == crossing_candidate) {
+        rejected_bytes += size;
+        return;
+    }
     munmap((void *)at, (size_t)size);
     released_bytes += size;
 }
@@ -71,7 +82,10 @@ int main(void) {
     struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO};
     sigaction(SIGSEGV, &action, NULL);
     const uint64_t arena = 4 * CHUNK;
+    crossing_candidate = (uintptr_t)(HOST_LIMIT - CHUNK);
     CHECK_EQ(guest_window_chunked_init(&window, &host, SHIFT, arena), 0);
+    CHECK_EQ(rejected_bytes, arena + CHUNK);
+    crossing_candidate = 0;
     const GuestWindow *view = &window.view;
 
     // The arena, and the chunk after it, in one piece from the start; only their pages are made.
@@ -79,6 +93,7 @@ int main(void) {
     CHECK(made > 0 && made <= 4);
     CHECK_EQ(guest_window_piece(view, 0x10000, 5 * CHUNK), 5 * CHUNK - 0x10000);
     uintptr_t at_zero = guest_window_host(view, 0);
+    CHECK(at_zero < HOST_LIMIT && arena + CHUNK <= HOST_LIMIT - at_zero);
     CHECK_EQ(guest_window_host(view, 3 * CHUNK + 5), at_zero + 3 * CHUNK + 5);
     CHECK_EQ(guest_window_guest(view, at_zero + 3 * CHUNK + 5), 3 * CHUNK + 5);
     CHECK(guest_window_holds(view, at_zero + 4 * CHUNK));
@@ -111,11 +126,13 @@ int main(void) {
     CHECK_EQ(pieces, 1);
     // Past the guest's addresses: no slot.
     CHECK(guest_window_give_slots(&window, UINT64_C(1) << 47, CHUNK) != 0);
+    CHECK(guest_window_give_slots(&window, high, UINT64_MAX) != 0);
 
     // Closed, the window is kept, as a new one is: the high run's slots given back (their entries none
     // again, on the pages that were made: no other is made), the arena's where they were.
     uintptr_t delta_table = (uintptr_t)view->delta;
     size_t made_before_close = pages_made;
+    released_bytes = 0;
     guest_window_close(&window);
     CHECK_EQ(guest_window_kept(), 1);
     CHECK(!guest_window_active(&window.view));

@@ -311,6 +311,7 @@ uint64_t aarch64_shadow_fault_address(AArch64ShadowSpace *engine, const AArch64T
 static inline void aarch64_shadow_defer_fault(AArch64ThreadState *state, int signal, int code, uint64_t host_address) {
     state->fault_code = code;
     state->fault_address = host_address;
+    state->fault_esr = 0;
     state->fault_signal = signal;
 }
 // A new program (execve): retire every translation and release the banks after their last user.

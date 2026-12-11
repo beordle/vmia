@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { AARCH64_SHARE_VERSION = 1 }; // ShadowShareFingerprint.version
+enum { AARCH64_SHARE_VERSION = 1, AARCH64_SHARE_CHUNKED_TBI_VERSION = 3 }; // ShadowShareFingerprint.version
 
 // ---- A unit in a bank ---------------------------------------------------------------------------
 
@@ -51,7 +51,9 @@ void aarch64_share_fingerprint(const AArch64AotTarget *target, int ahead_of_time
     memset(&own, 0, sizeof(own));
     out->format = SHADOW_SHARE_FORMAT;
     out->translator_id = SHADOW_SHARE_AARCH64;
-    out->version = AARCH64_SHARE_VERSION;
+    // The top-byte mask changes only the chunks whose old index included tag bits.
+    out->version = target->window == AARCH64_WINDOW_CHUNKED && target->window_shift > AARCH64_TBI_ADDRESS_BITS - 32 ?
+                   AARCH64_SHARE_CHUNKED_TBI_VERSION : AARCH64_SHARE_VERSION;
     out->window = (uint8_t)target->window;
     // Only a chunked window's code depends on the size of its chunks.
     out->window_shift = target->window == AARCH64_WINDOW_CHUNKED ? (uint8_t)target->window_shift : 0;

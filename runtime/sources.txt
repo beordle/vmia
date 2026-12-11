@@ -216,6 +216,8 @@ core/mm/guest_memory.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
 core/mm/guest_window.c
+core/mm/mm.c
+core/snapshot/lazy.c
 core/util/debug_options.c
 
 # The ELF suite's native FD table unit, linked with the host section's synchronization code.

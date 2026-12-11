@@ -894,9 +894,10 @@ static void emit_barrier(EmitCtx *c, uint32_t insn, uint64_t pc, int is_isb) {
 // memory tags, SVE and SME, which access memory the translator does not rewrite.
 //
 // AARCH64_WINDOW_CHUNKED: x27 holds the delta table (arch/window.h), and an access adds the delta
-// of its address's chunk, which it reads from the table with the address's 32 bits from bit
-// window_shift up; the reverse table below it gives SP's guest address. The guest address is
-// computed in x26 only to find the chunk, and the access keeps its own offset:
+// of its address's chunk. The table index takes up to 32 bits starting at window_shift,
+// excluding the top-byte tag. The reverse table below it gives SP's guest address. The guest
+// address is computed in x26 only to find the chunk, and the access keeps its own offset
+// (examples below use a shift at most 24):
 //
 //      ldr  x0, [x1]               ubfx x26, x1, #shift, #32
 //                                  ldr  x26, [x27, x26, lsl #3]
@@ -944,7 +945,8 @@ static uint32_t window_reg_offset(const EmitCtx *c, uint32_t insn, unsigned inde
 
 // x<dst> = the delta of the chunk of guest address x<reg>, from the table at x27 (chunked).
 static void emit_chunk_delta(EmitCtx *c, unsigned dst, unsigned reg) {
-    emit(c, ubfx64(dst, reg, c->window_shift, 32));
+    unsigned shift = c->window_shift, width = AARCH64_TBI_ADDRESS_BITS - shift;
+    emit(c, ubfx64(dst, reg, shift, width < 32 ? width : 32));
     emit(c, 0xf8607800u | dst << 16 | 27u << 5 | dst); // ldr x<dst>, [x27, x<dst>, lsl #3]
 }
 
@@ -1745,7 +1747,7 @@ static AArch64OffsetMap save_word_offsets(const uint32_t words[FN_CODE_WORDS]) {
 int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateResult *out) {
     if (req->window < AARCH64_WINDOW_NONE || req->window > AARCH64_WINDOW_CHUNKED ||
         (req->window && req->redirect_low_window) ||
-        (req->window == AARCH64_WINDOW_CHUNKED && (req->window_shift < 12 || req->window_shift > 32)))
+        (req->window == AARCH64_WINDOW_CHUNKED && (req->window_shift < 12 || req->window_shift > 40)))
         return -1;
     size_t cap = FN_MAX_TRANSLATION_WORDS;
     if (req->max_code_bytes && req->max_code_bytes / 4 < cap) cap = req->max_code_bytes / 4;
