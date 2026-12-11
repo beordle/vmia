@@ -111,13 +111,21 @@ static inline uint32_t wasm_aot_jumps_lookup(const WasmAotJumps *j, uint64_t pc)
 
 static inline uint32_t wasm_aot_hit_bump(WasmAotHitTable *ht, uint64_t serial, uint64_t pc, uint32_t shift) {
     uint64_t key = pc ^ (serial << 48);
-    uint32_t s = (uint32_t)((pc >> shift) ^ (pc >> (shift + 12u)) ^ serial) & (WASM_AOT_HITS_SLOTS - 1u);
-    if (ht->pc[s] != key) {
-        ht->pc[s] = key;
-        ht->cnt[s] = 1;
-        return 1;
+    uint32_t mask = WASM_AOT_HITS_SLOTS - 1u;
+    uint32_t base = (uint32_t)((pc >> shift) ^ (pc >> (shift + 12u)) ^ (pc >> (shift + 23u)) ^ serial) & mask;
+    uint32_t victim = base;
+    uint32_t min_cnt = UINT32_MAX;
+    for (uint32_t k = 0; k < 4u; ++k) {
+        uint32_t s = (base + k) & mask;
+        if (ht->pc[s] == key) return ++ht->cnt[s];
+        if (ht->cnt[s] < min_cnt) {
+            min_cnt = ht->cnt[s];
+            victim = s;
+        }
     }
-    return ++ht->cnt[s];
+    ht->pc[victim] = key;
+    ht->cnt[victim] = 1u;
+    return 1u;
 }
 
 void wasm_aot_jumps_clear(WasmAotJumps *j);
