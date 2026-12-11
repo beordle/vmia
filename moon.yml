@@ -98,7 +98,9 @@ tasks:
       - 'runtime/host/darwin/host_sync.c'
       - 'runtime/host/posix/**/*'
       - 'runtime/sources.txt'
-      - 'tests/core/test_sched.c'
+      - 'runtime/host/gles/**/*'
+      - 'tests/core/**/*.c'
+      - 'tests/core/**/*.h'
       - 'tests/core/run.sh'
 
   js-syntax:
