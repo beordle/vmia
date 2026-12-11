@@ -348,6 +348,7 @@ GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task,
                                         uint64_t *second_result, DarwinThreadStart *continuation);
 int darwin_abi_errno(int error);
 int32_t kernel_darwin_wait_status(int32_t status);
+void kernel_darwin_drain_pending_signals(struct KernelTask *task);
 int kernel_darwin_spawn_apply(struct KernelTask *task, const DarwinSpawnRequest *request);
 uint64_t kernel_darwin_recover_pc(struct KernelTask *task, uint64_t pc);
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered);
