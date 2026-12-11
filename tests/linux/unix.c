@@ -675,10 +675,18 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "pingpong"))
         return pingpong(argc > 2 ? atoi(argv[2]) : 20000, argc > 3 ? (size_t)atol(argv[3]) : 65536);
     if (argc == 2 && !strcmp(argv[1], "hold")) {
+        // Bytes queued in a pair across a snapshot: the restored process reads them.
         int pair[2];
+        char got[8] = {0};
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) || write(pair[0], "queued", 6) != 6) return 1;
         printf("holding\n");
-        sleep(20);
+        fflush(stdout);
+        sleep(3);
+        if (read(pair[1], got, sizeof(got)) != 6 || memcmp(got, "queued", 6)) {
+            printf("queued bytes lost\n");
+            return 1;
+        }
+        printf("queued kept\n");
         return 0;
     }
     if (argc < 2 || argc > 4 || strcmp(argv[1], "all")) {

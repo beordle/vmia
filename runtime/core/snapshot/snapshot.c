@@ -1339,10 +1339,12 @@ static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t inde
         if (save->message[0]) return error;
         char name[128] = "an open file";
         if (file->ops && file->ops->describe) file->ops->describe(file->metadata, name, sizeof(name));
-        // Its queues and peers are the instance's (refactor/14-unix-sockets.md, section 10): saving
-        // it as closed would lose what is queued.
+        // Its queues and peers are the instance's (refactor/14-unix-sockets.md, section 10): one its
+        // record cannot carry is refused, as saving it closed would lose what is queued.
         if (kernel_unix_file(file, NULL, NULL))
-            return FAIL(save, -LINUX_ENOTSUP, "descriptor %d (%s) is an AF_UNIX socket: AF_UNIX sockets are not saved",
+            return FAIL(save, -LINUX_ENOTSUP,
+                        "descriptor %d (%s) is an AF_UNIX socket a snapshot cannot carry (descriptors in flight in "
+                        "it, connections not yet accepted)",
                         fd, name);
         return FAIL(save, error == -LINUX_ENOENT ? -LINUX_ENOTSUP : error, "descriptor %d (%s) cannot be saved", fd, name);
     }
