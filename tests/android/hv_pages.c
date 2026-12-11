@@ -178,6 +178,23 @@ static int check_fault_registers(void) {
     return 0;
 }
 
+static int check_jit_alias(void) {
+    int fd = memfd_create("jit", 0);
+    CHECK(fd >= 0 && !ftruncate(fd, 2 * PAGE));
+    uint32_t *rw = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, PAGE);
+    unsigned char *rx = mmap((void *)(uintptr_t)0x20000000, PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, PAGE);
+    CHECK(rw != MAP_FAILED && rx != MAP_FAILED && !close(fd));
+    rw[0] = 0x52800540; // mov w0, #42
+    rw[1] = 0xd65f03c0; // ret
+    __builtin___clear_cache((char *)rw, (char *)(rw + 2));
+    __builtin___clear_cache((char *)rx, (char *)rx + 2 * sizeof(*rw));
+    CHECK(!mprotect(rw, PAGE, PROT_READ));
+    int (*run_code)(void) = (int (*)(void))rx;
+    CHECK(run_code() == 42);
+    CHECK(!munmap(rw, PAGE) && !munmap(rx, PAGE));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         // Use the ABI without SA_RESTORER so the handler returns via this image's vDSO.
@@ -193,7 +210,7 @@ int main(int argc, char **argv) {
     if (getpid() == 1) CHECK(!check_init_sigpipe());
     CHECK(!check_interrupted_read(0) && !check_interrupted_read(SA_RESTART));
     CHECK(!check_syscall_preemption() && !check_sleep_preemption());
-    CHECK(!check_fault_registers());
+    CHECK(!check_fault_registers() && !check_jit_alias());
     CHECK(getauxval(AT_CLKTCK) == 100 && sysconf(_SC_CLK_TCK) == 100);
     struct rlimit limit;
     CHECK(!getrlimit(RLIMIT_STACK, &limit) && limit.rlim_cur);
