@@ -1,9 +1,11 @@
 // mount(2) and umount2(2) (core/fs/sys_mount.h).
 
 #include "core/fs/sys_mount.h"
+#include "core/fs/kernfs.h"
 #include "core/linux_errno.h"
 #include "core/instance/instance.h"
 #include "core/fs/mount_space.h"
+#include "core/fs/tmpfs.h"
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"
 
@@ -29,28 +31,36 @@ static struct Instance *instance_of_caller(void) { return kernel_current->proces
 
 // The normalized absolute path of mount(2)'s or umount2(2)'s target, which must fit
 // KernelMount.prefix.
-static int target_of(KernelFiles *files, const GuestMemory *memory, uint64_t address, char *out, size_t cap) {
+static int target_of(KernelFiles *files, const GuestMemory *memory, uint64_t address, unsigned flags,
+                      KernelPath *path, char *out, size_t cap) {
     // The mount table currently publishes paths in the instance's root coordinates.
-    // Refuse a mutation until it can carry the rooted lookup's dentry into that table.
     if (files->fs->root.mount || files->fs->root_unavailable) return -LINUX_ENOTSUP;
     char name[KERNEL_PATH_MAX];
-    char normalized[KERNEL_PATH_MAX];
     int error = guest_copy_string(memory, address, name, sizeof(name));
-    if (!error) error = kernel_path_normalize(files->fs->cwd.path, name, normalized, sizeof(normalized), NULL);
-    if (error) return error;
-    if (strlen(normalized) >= cap) return -LINUX_ENAMETOOLONG;
-    strcpy(out, normalized);
-    return 0;
+    return error ? error : kernel_path_resolve_absolute(files, name, flags, path, out, cap);
 }
 
 int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     struct Instance *instance = instance_of_caller();
     uint64_t flags = args[3];
     if ((flags & (uint64_t)MS_MGC_MASK) == (uint64_t)(uint32_t)MS_MGC_VAL) flags &= ~(uint64_t)(uint32_t)MS_MGC_MASK;
-    // Remounting, binding, moving and propagation change mounts that exist: not supported
-    // (refactor/12-fuse.md, section 7).
-    const uint64_t changes = MS_REMOUNT | MS_BIND | MS_MOVE | MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED;
-    if (flags & changes) return -LINUX_EINVAL;
+    uint64_t propagation = flags & (MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED);
+    if (propagation) {
+        if ((propagation & (propagation - 1)) || (flags & ~(propagation | MS_REC | MS_SILENT))) return -LINUX_EINVAL;
+        if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+        KernelPath path;
+        char prefix[sizeof(((KernelMount *)0)->prefix)];
+        int error = target_of(files, memory, args[1], KERNEL_PATH_FOLLOW, &path, prefix, sizeof(prefix));
+        if (error) return error;
+        // Every group currently has a single member. Making such a mount a slave makes it private.
+        KernelMountPropagation kind = propagation == MS_SHARED ? KERNEL_PROP_SHARED
+                                   : propagation == MS_UNBINDABLE ? KERNEL_PROP_UNBINDABLE : KERNEL_PROP_PRIVATE;
+        error = *path.rest ? -LINUX_EINVAL
+                          : kernel_mount_space_propagation(instance, files, path.mount, (flags & MS_REC) != 0, kind);
+        kernel_path_release(&path);
+        return error;
+    }
+    if (flags & (MS_REMOUNT | MS_BIND | MS_MOVE)) return -LINUX_EINVAL;
     const uint64_t known = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_MANDLOCK | MS_DIRSYNC |
                            MS_NOSYMFOLLOW | MS_NOATIME | MS_NODIRATIME | MS_REC | MS_SILENT | MS_RELATIME |
                            MS_STRICTATIME | MS_LAZYTIME;
@@ -68,15 +78,17 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
     if (user && !type->user_mountable) return -LINUX_EPERM;
 
     KernelMountRecord record = {.type = type_index, .owner_uid = (int32_t)cred->euid};
-    if ((error = target_of(files, memory, args[1], record.prefix, sizeof(record.prefix)))) return error;
     // The mount point must exist.
     KernelPath path;
-    if ((error = kernel_path_resolve(files, KERNEL_AT_FDCWD, record.prefix, 0, &path))) return error;
+    error = target_of(files, memory, args[1], KERNEL_PATH_FOLLOW, &path, record.prefix, sizeof(record.prefix));
+    if (error) return error;
+    const KernelMount *parent = path.mount;
     KernelStat status;
     error = path.mount->ops->stat ? path.mount->ops->stat(path.mount->fs, path.node, path.rest, 0, &status)
                                   : -LINUX_ENOENT;
     kernel_path_release(&path);
     if (error) return error < 0 ? error : -LINUX_ENOENT;
+    if (type == &kernel_tmpfs_type && kernel_dirent_type(status.mode) != KERNEL_DT_DIR) return -LINUX_ENOTDIR;
 
     char source[KERNEL_PATH_MAX] = "";
     if (args[0] && (error = guest_copy_string(memory, args[0], source, sizeof(source)))) return error;
@@ -94,7 +106,7 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
     if (!error) error = type->mount(instance, files->table, source, data, &record);
     free(data);
     if (error) return error;
-    int64_t id = kernel_mount_space_add(instance, &record);
+    int64_t id = kernel_mount_space_add_at(instance, &record, parent);
     if (id < 0) {
         type->unmount(instance, &record, 0);
         return id;
@@ -109,8 +121,11 @@ int64_t kernel_sys_umount(KernelFiles *files, const GuestMemory *memory, const u
     if (flags & ~(uint64_t)(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW)) return -LINUX_EINVAL;
     if ((flags & MNT_EXPIRE) && (flags & (MNT_FORCE | MNT_DETACH))) return -LINUX_EINVAL;
     char prefix[sizeof(((KernelMountRecord *)0)->prefix)];
-    int error = target_of(files, memory, args[0], prefix, sizeof(prefix));
+    KernelPath path;
+    int error = target_of(files, memory, args[0], flags & UMOUNT_NOFOLLOW ? 0 : KERNEL_PATH_FOLLOW,
+                          &path, prefix, sizeof(prefix));
     if (error) return error == -LINUX_ENAMETOOLONG ? -LINUX_EINVAL : error;
+    kernel_path_release(&path);
     KernelMountRecord record;
     if (kernel_mount_space_find(instance, prefix, &record)) {
         // One of the worker's own mounts, or no mount at all.
@@ -124,11 +139,14 @@ int64_t kernel_sys_umount(KernelFiles *files, const GuestMemory *memory, const u
     // MNT_EXPIRE marks a mount that is not in use; the instance's mounts are always in use by its
     // daemon, as Linux finds a FUSE mount whose daemon holds it.
     if (flags & MNT_EXPIRE) return -LINUX_EAGAIN;
-    // Without MNT_DETACH, Linux refuses a mount with open files (EBUSY); here every unmount is
-    // lazy: the mount leaves the namespace at once and its open files stay usable until closed
-    // (refactor/12-fuse.md, section 7).
-    if (kernel_mount_space_remove(instance, prefix, &record)) return -LINUX_EINVAL;
     const KernelFsType *type = kernel_fs_type_at(record.type);
+    if (!(flags & MNT_DETACH) && type && type->busy) {
+        if ((files->fs->cwd.mount && files->fs->cwd.mount->runtime_id == record.id) ||
+            (files->fs->root.mount && files->fs->root.mount->runtime_id == record.id) || type->busy(instance, &record))
+            return -LINUX_EBUSY;
+    }
+    if (kernel_mount_space_remove(instance, prefix, &record)) return -LINUX_EINVAL;
+    type = kernel_fs_type_at(record.type);
     if (type) type->unmount(instance, &record, (flags & MNT_FORCE) != 0);
     kernel_files_sync(files, instance);
     return 0;

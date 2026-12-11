@@ -63,6 +63,9 @@ enum {
 struct MmSource;
 typedef int64_t (*KernelFileMap)(void *context, const uint64_t args[6], const struct MmSource *source);
 
+typedef enum { KXATTR_SET, KXATTR_GET, KXATTR_LIST, KXATTR_REMOVE } KernelXattrOperation;
+enum { KXATTR_NAME_MAX = 255, KXATTR_VALUE_MAX = 65536, KXATTR_CREATE = 1, KXATTR_REPLACE = 2 };
+
 typedef struct KernelFileOps {
     // Who shares the object (core/scope.h). Every table sets it.
     KernelScope scope;
@@ -204,6 +207,8 @@ typedef struct KernelFileOps {
     // watch it (core/fd/fasync.c). Optional.
     int (*async_changed)(void *obj, const GuestFileAsync *state);
     int (*stat)(void *obj, KernelStat *out);
+    // The inode held by the description, including after rename or unlink.
+    int64_t (*xattr)(void *obj, KernelXattrOperation op, const char *name, void *value, size_t size, unsigned flags);
     // How coarse the file's change and modification times are, in nanoseconds: a write that comes
     // that long after the last change gets a later time (what core/task/image.h relies on to know a
     // file unchanged by its stat). 0 for a file whose bytes never change. Optional: NULL, or a
@@ -213,6 +218,8 @@ typedef struct KernelFileOps {
     int64_t (*readlink)(void *obj, char *out, size_t cap);
     int (*statfs)(void *obj, KernelStatfs *out);
     int (*fsync)(void *obj, int data_only);
+    // Change the inode's mode. The caller of fchmod filters O_PATH; pathname operations can
+    // reach the inode through a magic link or with fchmodat2(AT_EMPTY_PATH).
     int (*chmod)(void *obj, uint32_t mode);
     // As KernelFsOps.chown, of the open file.
     int (*chown)(void *obj, uint32_t uid, uint32_t gid, uint32_t mode);

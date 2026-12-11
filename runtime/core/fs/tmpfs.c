@@ -21,6 +21,7 @@
 #include "kernfs.h"
 #include "../abi_wire.h"
 #include "core/fs/dcache.h"
+#include "core/fs/mount_space.h"
 #include "../linux_errno.h"
 #include "../host_memory.h"
 #include "core/instance/instance.h"
@@ -29,6 +30,7 @@
 #include "core/snapshot/snapshot.h"
 #include "core/task/sys_cred.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +60,7 @@ enum {
     SEAL_FUTURE_WRITE = 16, SEAL_EXEC = 32,
     ALL_SEALS = SEAL_SEAL | SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_FUTURE_WRITE | SEAL_EXEC,
     MEMFD_NAME_CAPACITY = 250,
+    SNAPSHOT_XATTRS = 1u << 30,
     SNAPSHOT_MEMFD = 1u << 31, // extension marker in the tmpfs node's serialized mode
 };
 
@@ -305,6 +308,11 @@ static int reserve(KernelTmpFs *fs, uint32_t index, uint64_t size) {
     if (target > UINT64_MAX - (PAGE - 1)) return -LINUX_EFBIG;
     target = (target + PAGE - 1) & ~(uint64_t)(PAGE - 1);
     if (target > node->capacity && size <= node->capacity) target = node->capacity;
+    const KernelTmpMount *super = node_mount(fs, node);
+    if (super->max_bytes && target - node->allocated > super->max_bytes - super->bytes) {
+        target = (size + PAGE - 1) & ~(uint64_t)(PAGE - 1);
+        if (target - node->allocated > super->max_bytes - super->bytes) return -LINUX_ENOSPC;
+    }
     if (!node->object || target > node->capacity) {
         // A fixed-size host section cannot be replaced while shared views still use it.
         if (node->memfd && node_mapped(fs, node)) return -LINUX_EBUSY;
@@ -400,6 +408,8 @@ static uint32_t entry_alloc(KernelTmpStore *store) {
 // core/ decided (KernelNewOwner), or else the calling thread's file-system ids, or the directory's
 // group when that is set-group-ID (kernel_cred_new_owner). 0 when the store is full.
 static uint32_t node_new(KernelTmpFs *fs, uint32_t mount, uint32_t mode, uint32_t dir, const KernelNewOwner *owner) {
+    KernelTmpMount *super = &fs->store->mounts[mount - 1];
+    if (super->max_inodes && super->inodes >= super->max_inodes) return 0;
     uint32_t index = node_alloc(fs->store);
     if (!index) return 0;
     Node *node = node_at(fs, index);
@@ -429,6 +439,98 @@ static int node_mapped(const KernelTmpFs *fs, const Node *node) {
     return kernel_object_valid(node->mapping) && kernel_object_live(fs->instance->objects, node->mapping);
 }
 
+// Values have no holes. Moving a value preserves the entry and its inode.
+static void xattr_erase(KernelTmpStore *store, KernelTmpXattr *attr) {
+    uint32_t offset = attr->offset, size = attr->size;
+    uint32_t end = offset + size;
+    if (size) {
+        memmove(store->xattr_values + offset, store->xattr_values + end, store->xattr_bytes - end);
+        store->xattr_bytes -= size;
+        for (unsigned i = 0; i < KERNEL_TMPFS_XATTRS; ++i)
+            if (store->xattrs[i].node && store->xattrs[i].offset >= end) store->xattrs[i].offset -= size;
+    }
+    --store->nodes[attr->node - 1].xattrs;
+    attr->node = 0;
+}
+
+static int xattr_assign(KernelTmpStore *store, KernelTmpXattr *attr, uint32_t index, const char *name,
+                        const void *value, size_t size) {
+    if (!attr || size > KERNEL_TMPFS_XATTR_BYTES - store->xattr_bytes + (attr->node ? attr->size : 0))
+        return -LINUX_ENOSPC;
+    if (attr->node) xattr_erase(store, attr);
+    *attr = (KernelTmpXattr){.node = index, .size = (uint32_t)size};
+    strcpy(attr->name, name);
+    if (size) {
+        attr->offset = store->xattr_bytes;
+        memcpy(store->xattr_values + attr->offset, value, size);
+        store->xattr_bytes += (uint32_t)size;
+    }
+    ++store->nodes[index - 1].xattrs;
+    return 0;
+}
+
+static int64_t xattr_node(KernelTmpFs *fs, uint32_t index, KernelXattrOperation op,
+                          const char *name, void *value, size_t size, unsigned flags) {
+    KernelTmpStore *store = fs->store;
+    Node *node = node_at(fs, index);
+    const KernelCredentials *cred = kernel_cred_current();
+    int privileged = !cred || kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN);
+    int write = op == KXATTR_SET || op == KXATTR_REMOVE;
+    if (write && (node_mount(fs, node)->flags & KERNEL_MOUNT_READ_ONLY)) return -LINUX_EROFS;
+    if (op == KXATTR_LIST) {
+        size_t total = 0;
+        for (unsigned i = 0; i < KERNEL_TMPFS_XATTRS; ++i) {
+            const KernelTmpXattr *attr = &store->xattrs[i];
+            if (attr->node != index || (!privileged && !strncmp(attr->name, "trusted.", 8))) continue;
+            size_t length = strlen(attr->name) + 1;
+            if (size && length > size - total) return -LINUX_ERANGE;
+            if (size) memcpy((char *)value + total, attr->name, length);
+            total += length;
+        }
+        return (int64_t)total;
+    }
+    if (!strncmp(name, "user.", 5) && name[5]) {
+        if (!is_type(node, MODE_REGULAR) && !is_directory(node)) return write ? -LINUX_EPERM : -LINUX_ENODATA;
+        if (write && is_directory(node) && (node->mode & 01000) && cred && cred->fsuid != node->uid &&
+            !kernel_cred_capable(cred, KERNEL_CAP_FOWNER)) return -LINUX_EPERM;
+    } else if (!strncmp(name, "trusted.", 8) && name[8]) {
+        if (!privileged) return write ? -LINUX_EPERM : -LINUX_ENODATA;
+    } else if (!strcmp(name, "security.selinux")) {
+        // Without an LSM these labels are inode metadata. No policy decisions use their contents.
+        if (write && !privileged) return -LINUX_EPERM;
+    } else {
+        return -LINUX_EOPNOTSUPP;
+    }
+    int error = kernel_cred_permission(cred, node->mode, node->uid, node->gid, write ? KERNEL_ACCESS_WRITE : KERNEL_ACCESS_READ);
+    if (error) return error;
+    KernelTmpXattr *attr = NULL, *free_slot = NULL;
+    for (unsigned i = 0; i < KERNEL_TMPFS_XATTRS; ++i) {
+        KernelTmpXattr *candidate = &store->xattrs[i];
+        if (candidate->node == index && !strcmp(name, candidate->name)) {
+            attr = candidate;
+            break;
+        }
+        if (!candidate->node && !free_slot) free_slot = candidate;
+    }
+    if (op == KXATTR_GET) {
+        if (!attr) return -LINUX_ENODATA;
+        if (size && size < attr->size) return -LINUX_ERANGE;
+        if (size && attr->size) memcpy(value, store->xattr_values + attr->offset, attr->size);
+        return attr->size;
+    }
+    if (op == KXATTR_REMOVE) {
+        if (!attr) return -LINUX_ENODATA;
+        xattr_erase(store, attr);
+    } else {
+        if (attr && (flags & KXATTR_CREATE)) return -LINUX_EEXIST;
+        if (!attr && (flags & KXATTR_REPLACE)) return -LINUX_ENODATA;
+        error = xattr_assign(store, attr ? attr : free_slot, index, name, value, size);
+        if (error) return error;
+    }
+    node->ctime = now();
+    return 0;
+}
+
 static void node_unref(KernelTmpFs *fs, uint32_t index) {
     if (!index) return;
     Node *node = node_at(fs, index);
@@ -441,6 +543,8 @@ static void node_unref(KernelTmpFs *fs, uint32_t index) {
         fs->store->mapped_only = index;
         return;
     }
+    for (unsigned i = 0; node->xattrs && i < KERNEL_TMPFS_XATTRS; ++i)
+        if (fs->store->xattrs[i].node == index) xattr_erase(fs->store, &fs->store->xattrs[i]);
     uint32_t own = node->entry;
     KernelTmpMount *mount = node_mount(fs, node);
     mount->bytes -= node->allocated;
@@ -755,10 +859,12 @@ static void fill_statfs(const KernelTmpFs *fs, KernelStatfs *out) {
     out->f_type = LINUX_TMPFS_MAGIC;
     out->f_bsize = 4096;
     out->f_frsize = 4096;
-    out->f_blocks = TOTAL_BLOCKS;
-    out->f_bfree = out->f_bavail = used < TOTAL_BLOCKS ? TOTAL_BLOCKS - used : 0;
-    out->f_files = KERNEL_TMPFS_NODES;
-    out->f_ffree = mount->inodes < KERNEL_TMPFS_NODES ? KERNEL_TMPFS_NODES - mount->inodes : 0;
+    uint64_t blocks = mount->max_bytes ? mount->max_bytes / PAGE : TOTAL_BLOCKS;
+    uint64_t inodes = mount->max_inodes ? mount->max_inodes : KERNEL_TMPFS_NODES;
+    out->f_blocks = blocks;
+    out->f_bfree = out->f_bavail = used < blocks ? blocks - used : 0;
+    out->f_files = inodes;
+    out->f_ffree = mount->inodes < inodes ? inodes - mount->inodes : 0;
     out->f_fsid[0] = (int32_t)mount->device;
     out->f_namelen = KERNEL_NAME_MAX;
 }
@@ -1049,10 +1155,11 @@ static int file_fsync(void *object, int data_only) {
 
 static int file_chmod(void *object, uint32_t mode) {
     TmpFile *file = object;
-    if (is_path_only(file)) return -LINUX_EBADF;
-    lock(file->fs);
-    int error = set_mode(node_at(file->fs, file->node), mode);
-    unlock(file->fs);
+    KernelTmpFs *fs = file->fs;
+    lock(fs);
+    Node *node = node_at(fs, file->node);
+    int error = node_mount(fs, node)->flags & KERNEL_MOUNT_READ_ONLY ? -LINUX_EROFS : set_mode(node, mode);
+    unlock(fs);
     return error;
 }
 
@@ -1512,6 +1619,17 @@ int64_t kernel_ashmem_ioctl(const GuestFdResource *resource, const GuestMemory *
     return result;
 }
 
+static int64_t file_xattr(void *object, KernelXattrOperation op, const char *name, void *value,
+                          size_t size, unsigned flags) {
+    TmpFile *file = object;
+    if (is_path_only(file)) return -LINUX_EBADF;
+    KernelTmpFs *fs = file->fs;
+    lock(fs);
+    int64_t result = xattr_node(fs, file->node, op, name, value, size, flags);
+    unlock(fs);
+    return result;
+}
+
 static const KernelFileOps file_ops = {
     .concurrent = 1,
     .atomic_position = file_atomic_position,
@@ -1539,6 +1657,7 @@ static const KernelFileOps file_ops = {
     .chmod = file_chmod,
     .chown = file_chown,
     .utimens = file_utimens,
+    .xattr = file_xattr,
     .lock_description = file_lock_description,
     .memory_object = file_memory_object,
     .close = file_close,
@@ -1575,7 +1694,9 @@ static int file_new(KernelTmpFs *fs, uint32_t node, uint32_t entry, uint64_t kfl
     if (!file) return -LINUX_ENOMEM;
     ++node_at(fs, node)->refcount;
     if (entry) ++entry_at(fs, entry)->refcount;
-    if (fs->track_regular_opens && is_type(node_at(fs, node), MODE_REGULAR) && can_share_file(file)) {
+    const Node *inode = node_at(fs, node);
+    int track = node_mount(fs, inode)->runtime || (fs->track_regular_opens && is_type(inode, MODE_REGULAR));
+    if (track && can_share_file(file)) {
         int error = promote_file(file);
         if (error) {
             forget_file_locked(file);
@@ -1593,7 +1714,12 @@ static int file_reopen(void *object, uint64_t flags, GuestFdResource *out) {
     lock(fs);
     Node *node = node_at(fs, file->node);
     int error = -LINUX_ENOSYS;
-    if (node->memfd) {
+    if (flags & KOPEN_PATH) {
+        KernelOpened opened;
+        error = (flags & KOPEN_DIRECTORY) && !is_directory(node) ? -LINUX_ENOTDIR
+              : file_new(fs, file->node, file->entry, flags, &opened);
+        if (!error) *out = opened.resource;
+    } else if (node->memfd) {
         unsigned access = 0;
         if (!(flags & KOPEN_PATH)) {
             if ((flags & KOPEN_ACCMODE) != KOPEN_WRONLY) access |= KERNEL_MAY_READ;
@@ -2006,6 +2132,30 @@ static int tmpfs_utimens(void *instance, KernelFsNode dir, const char *path, con
     return error;
 }
 
+int kernel_tmpfs_list_root(KernelTmpFs *fs, KernelDirEntry **entries, size_t *count) {
+    lock(fs);
+    uint32_t first = node_at(fs, root_of(fs))->first;
+    size_t length = *count;
+    for (uint32_t i = first; i; i = entry_at(fs, i)->next) ++length;
+    if (length != *count) {
+        KernelDirEntry *grown = realloc(*entries, length * sizeof(*grown));
+        if (!grown) {
+            unlock(fs);
+            return -LINUX_ENOMEM;
+        }
+        *entries = grown;
+        for (uint32_t i = first; i; i = entry_at(fs, i)->next) {
+            const Entry *entry = entry_at(fs, i);
+            const Node *node = node_at(fs, entry->node);
+            KernelDirEntry *item = &grown[(*count)++];
+            *item = (KernelDirEntry){.ino = node->ino, .type = kernel_dirent_type(node->mode)};
+            strcpy(item->name, entry->name);
+        }
+    }
+    unlock(fs);
+    return 0;
+}
+
 static int tmpfs_describe(void *instance, KernelFsNode node, char *out, size_t cap) {
     KernelTmpFs *fs = instance;
     lock(fs);
@@ -2053,7 +2203,9 @@ static int tmpfs_node_of(void *instance, const GuestFdResource *resource, Kernel
     lock(fs);
     int error = is_directory(node_at(fs, file->node)) ? 0 : -LINUX_ENOTDIR;
     // The root is handle 0, as the mount table has it.
-    if (!error) *out = file->node == root_of(fs) ? (KernelFsNode){0} : handle_of_node(fs, file->node);
+    if (!error)
+        *out = file->node == root_of(fs) && !node_mount(fs, node_at(fs, file->node))->runtime
+                   ? (KernelFsNode){0} : handle_of_node(fs, file->node);
     unlock(fs);
     return error;
 }
@@ -2067,6 +2219,34 @@ static int tmpfs_snapshot(void *instance, KernelFsSnapshot *out) {
     strcpy(out->kind, "tmpfs");
     snprintf(out->identity, sizeof(out->identity), "%s", mount_of(fs)->name);
     return 0;
+}
+
+static int64_t tmpfs_xattr(KernelTmpFs *fs, KernelFsNode dir, const char *path, int nofollow,
+                           KernelXattrOperation op, const char *name, void *value, size_t size, unsigned flags) {
+    lock(fs);
+    TmpLookup found;
+    int error = lookup(fs, dir, path, !nofollow, &found);
+    int64_t result = error ? error : xattr_node(fs, found.node, op, name, value, size, flags);
+    unlock(fs);
+    return result;
+}
+
+static int64_t tmpfs_getxattr(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name,
+                              void *out, size_t size) {
+    return tmpfs_xattr(fs, dir, path, nofollow, KXATTR_GET, name, out, size, 0);
+}
+
+static int tmpfs_setxattr(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name,
+                         const void *value, size_t size, int flags) {
+    return (int)tmpfs_xattr(fs, dir, path, nofollow, KXATTR_SET, name, (void *)value, size, (unsigned)flags);
+}
+
+static int64_t tmpfs_listxattr(void *fs, KernelFsNode dir, const char *path, int nofollow, char *out, size_t size) {
+    return tmpfs_xattr(fs, dir, path, nofollow, KXATTR_LIST, NULL, out, size, 0);
+}
+
+static int tmpfs_removexattr(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name) {
+    return (int)tmpfs_xattr(fs, dir, path, nofollow, KXATTR_REMOVE, name, NULL, 0, 0);
 }
 
 const KernelFsOps kernel_tmpfs_ops = {
@@ -2085,6 +2265,10 @@ const KernelFsOps kernel_tmpfs_ops = {
     .chmod = tmpfs_chmod,
     .chown = tmpfs_chown,
     .utimens = tmpfs_utimens,
+    .getxattr = tmpfs_getxattr,
+    .setxattr = tmpfs_setxattr,
+    .listxattr = tmpfs_listxattr,
+    .removexattr = tmpfs_removexattr,
     .describe = tmpfs_describe,
     .lookup = tmpfs_lookup,
     .cache_policy = tmpfs_cache_policy,
@@ -2104,7 +2288,7 @@ void kernel_tmpfs_store_format(KernelTmpStore *store) {
     atomic_store(&store->lock, 0);
     atomic_store(&store->dropped, 0);
     store->free_nodes = store->free_entries = store->used_nodes = store->used_entries = store->mapped_only = 0;
-    store->next_ino = store->next_object = 0;
+    store->next_ino = store->next_object = store->next_mount = 0;
     memset(store->mounts, 0, sizeof(store->mounts));
 }
 
@@ -2153,6 +2337,185 @@ static int find_mount(KernelTmpFs *fs, const char *name, int make, uint32_t devi
     mount->root = root; // the mount holds the root's reference
     return free_slot;
 }
+
+// Runtime mounts own their tree until the last open file or mapped inode goes away. Count
+// the references internal to the tree (its names and each name's parent) and the mount root.
+static int mount_has_users(KernelTmpFs *fs, uint32_t slot) {
+    KernelTmpStore *store = fs->store;
+    uint64_t references = 0, internal = 1;
+    for (uint32_t i = 0; i < store->used_nodes; ++i) {
+        const Node *node = &store->nodes[i];
+        if (node->mount != slot + 1) continue;
+        if (node_mapped(fs, node)) return 1;
+        references += node->refcount;
+        internal += node->links;
+    }
+    for (uint32_t i = 0; i < store->used_entries; ++i) {
+        const Entry *entry = &store->entries[i];
+        if (entry->linked && node_at(fs, entry->dir)->mount == slot + 1) ++internal;
+    }
+    return references > internal;
+}
+
+static void reap_mounts(KernelTmpFs *fs) {
+    for (uint32_t slot = 0; slot < KERNEL_TMPFS_MOUNTS; ++slot) {
+        KernelTmpMount *mount = &fs->store->mounts[slot];
+        if (!mount->retired || mount_has_users(fs, slot)) continue;
+        // Unlinking a nonempty directory would leave the children holding its inode. The
+        // directory is still reachable by index until those children are unlinked too.
+        for (uint32_t i = 1; i <= fs->store->used_entries; ++i) {
+            Entry *entry = entry_at(fs, i);
+            if (entry->linked && node_at(fs, entry->dir)->mount == slot + 1) unlink_entry(fs, i);
+        }
+        node_unref(fs, mount->root);
+        *mount = (KernelTmpMount){0};
+    }
+}
+
+static int parse_mount_number(const char *text, int base, const char *units, uint64_t *out) {
+    if (*text < '0' || *text > '9') return -LINUX_EINVAL;
+    char *end;
+    errno = 0;
+    unsigned long long value = strtoull(text, &end, base);
+    if (errno == ERANGE) return -LINUX_EINVAL;
+    for (unsigned i = 0; units[i] && *end; ++i) {
+        if ((*end | 32) != units[i] || end[1]) continue;
+        unsigned shift = (i + 1) * 10;
+        if (value > UINT64_MAX >> shift) return -LINUX_EINVAL;
+        value <<= shift;
+        ++end;
+        break;
+    }
+    if (*end) return -LINUX_EINVAL;
+    *out = value;
+    return 0;
+}
+
+static int tmp_type_mount(Instance *instance, GuestFdTable *files, const char *source, const char *data,
+                          KernelMountRecord *record) {
+    (void)files;
+    (void)source;
+    if (!instance || !instance->tmpfs || !instance->tmpfs_rights_views) return -LINUX_ENODEV;
+    const KernelCredentials *cred = kernel_cred_current();
+    KernelStat root = {.mode = 01777, .uid = cred->fsuid, .gid = cred->fsgid};
+    root.atime = root.mtime = root.ctime = now();
+    uint64_t max_bytes = 0, max_inodes = 0;
+    char *options = strdup(data);
+    if (!options) return -LINUX_ENOMEM;
+    int error = 0;
+    for (char *state = NULL, *part = strtok_r(options, ",", &state); part; part = strtok_r(NULL, ",", &state)) {
+        char *value = strchr(part, '=');
+        if (!value) {
+            error = -LINUX_EINVAL;
+            break;
+        }
+        *value++ = 0;
+        uint64_t number;
+        int mode = !strcmp(part, "mode"), size = !strcmp(part, "size"), blocks = !strcmp(part, "nr_blocks");
+        int inodes = !strcmp(part, "nr_inodes");
+        error = parse_mount_number(value, mode ? 8 : 10, size || blocks || inodes ? "kmg" : "", &number);
+        if (error) break;
+        if (mode && number <= 07777) root.mode = (uint32_t)number;
+        else if (size && number < UINT64_MAX - PAGE) max_bytes = (number + PAGE - 1) & ~(uint64_t)(PAGE - 1);
+        else if (blocks && number <= UINT64_MAX / PAGE) max_bytes = number * PAGE;
+        else if (inodes) max_inodes = number;
+        else if (number < UINT32_MAX && (!strcmp(part, "uid") || !strcmp(part, "gid"))) {
+            int uid = part[0] == 'u';
+            uint32_t id = kernel_cred_canonical_id(kernel_current, uid ? KERNEL_UID_MAP : KERNEL_GID_MAP, (uint32_t)number);
+            if (id == UINT32_MAX) {
+                error = -LINUX_EINVAL;
+                break;
+            }
+            if (uid) root.uid = id;
+            else root.gid = id;
+        } else {
+            error = -LINUX_EINVAL;
+            break;
+        }
+    }
+    free(options);
+    if (error) return error;
+    KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
+    lock(&view);
+    reap_mounts(&view);
+    char identity[KERNEL_TMPFS_MOUNT_NAME];
+    uint64_t serial = ++view.store->next_mount;
+    snprintf(identity, sizeof(identity), "tmpfs:%llu", (unsigned long long)serial);
+    int slot = find_mount(&view, identity, 1, 0, &root);
+    if (slot >= 0) {
+        KernelTmpMount *mount = &view.store->mounts[slot];
+        mount->max_bytes = max_bytes;
+        mount->max_inodes = max_inodes;
+        mount->flags = record->flags;
+        mount->runtime = 1;
+        record->key = (uint32_t)slot;
+        strcpy((char *)record->options, identity);
+    }
+    unlock(&view);
+    return slot < 0 ? slot : 0;
+}
+
+static int tmp_record_matches(Instance *instance, const KernelMountRecord *record) {
+    return record->key < KERNEL_TMPFS_MOUNTS &&
+           !strcmp(instance->tmpfs->mounts[record->key].name, (const char *)record->options);
+}
+
+static void tmp_type_unmount(Instance *instance, const KernelMountRecord *record, int force) {
+    (void)force;
+    KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
+    lock(&view);
+    if (tmp_record_matches(instance, record)) {
+        view.store->mounts[record->key].retired = 1;
+        reap_mounts(&view);
+    }
+    unlock(&view);
+}
+
+static int tmp_type_busy(Instance *instance, const KernelMountRecord *record) {
+    KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
+    lock(&view);
+    int busy = tmp_record_matches(instance, record) && mount_has_users(&view, record->key);
+    unlock(&view);
+    return busy;
+}
+
+static int tmp_type_attach(Instance *instance, const KernelMountRecord *record, void **out,
+                           const KernelFsOps **ops, KernelFsNode *root) {
+    KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
+    lock(&view);
+    int error = -LINUX_ESTALE;
+    if (tmp_record_matches(instance, record) && !view.store->mounts[record->key].retired) {
+        KernelTmpFs *fs = &instance->tmpfs_rights_views[record->key];
+        if (!fs->store) {
+            *fs = view;
+            fs->mount = record->key;
+            fs->track_regular_opens = 1;
+        }
+        *out = fs;
+        *ops = &kernel_tmpfs_ops;
+        *root = handle_of_node(fs, root_of(fs));
+        error = 0;
+    }
+    unlock(&view);
+    return error;
+}
+
+static int tmp_type_keep_detached(void *object, KernelFsNode root) {
+    KernelTmpFs *fs = object;
+    lock(fs);
+    int keep = directory(fs, root) && mount_has_users(fs, fs->mount);
+    unlock(fs);
+    return keep;
+}
+
+const KernelFsType kernel_tmpfs_type = {
+    .name = "tmpfs",
+    .mount = tmp_type_mount,
+    .unmount = tmp_type_unmount,
+    .attach = tmp_type_attach,
+    .busy = tmp_type_busy,
+    .keep_detached = tmp_type_keep_detached,
+};
 
 static int setup(KernelTmpFs *fs, KernelTmpStore *store, Instance *instance, KernelProcessTable *table,
                  const char *name, uint32_t device, const KernelStat *root_as) {
@@ -2589,7 +2952,7 @@ static int put_node(KernelTmpFs *fs, SnapshotWriter *out, uint32_t index) {
     const Node *node = node_at(fs, index);
     if (node->ashmem) return -LINUX_ENOTSUP;
     snapshot_put_u64(out, node->ino);
-    snapshot_put_u32(out, node->mode | (node->memfd ? SNAPSHOT_MEMFD : 0));
+    snapshot_put_u32(out, node->mode | (node->memfd ? SNAPSHOT_MEMFD : 0) | (node->xattrs ? SNAPSHOT_XATTRS : 0));
     snapshot_put_u32(out, node->uid);
     snapshot_put_u32(out, node->gid);
     put_time(out, node->atime);
@@ -2599,6 +2962,16 @@ static int put_node(KernelTmpFs *fs, SnapshotWriter *out, uint32_t index) {
     if (node->memfd) {
         snapshot_put_u32(out, node->seals);
         snapshot_put_string(out, entry_at(fs, node->entry)->name);
+    }
+    if (node->xattrs) {
+        snapshot_put_u32(out, node->xattrs);
+        for (unsigned i = 0; i < KERNEL_TMPFS_XATTRS; ++i) {
+            const KernelTmpXattr *attr = &fs->store->xattrs[i];
+            if (attr->node != index) continue;
+            snapshot_put_string(out, attr->name);
+            snapshot_put_u32(out, attr->size);
+            snapshot_put_bytes(out, fs->store->xattr_values + attr->offset, attr->size);
+        }
     }
     if (!is_type(node, MODE_REGULAR) && !is_type(node, MODE_LINK)) return 0;
     unsigned char *view = NULL;
@@ -2710,6 +3083,34 @@ static int restore_contents(KernelTmpFs *fs, uint32_t index, uint64_t size, Snap
     }
 }
 
+static int restore_xattrs(KernelTmpFs *fs, SnapshotReader *in, uint32_t index) {
+    KernelTmpStore *store = fs->store;
+    uint32_t count = snapshot_get_u32(in);
+    if (!count || count > KERNEL_TMPFS_XATTRS) return -LINUX_EINVAL;
+    for (uint32_t n = 0; n < count; ++n) {
+        char name[KXATTR_NAME_MAX + 1];
+        snapshot_get_string(in, name, sizeof(name));
+        uint32_t size = snapshot_get_u32(in);
+        if (in->error) return in->error;
+        if (!name[0] || size > KXATTR_VALUE_MAX) return -LINUX_EINVAL;
+        if (size > KERNEL_TMPFS_XATTR_BYTES - store->xattr_bytes) return -LINUX_ENOSPC;
+        KernelTmpXattr *slot = NULL;
+        for (unsigned i = 0; i < KERNEL_TMPFS_XATTRS; ++i) {
+            KernelTmpXattr *attr = &store->xattrs[i];
+            if (attr->node == index && !strcmp(attr->name, name)) return -LINUX_EINVAL;
+            if (!attr->node && !slot) slot = attr;
+        }
+        if (!slot) return -LINUX_ENOSPC;
+        snapshot_get_bytes(in, store->xattr_values + store->xattr_bytes, size);
+        if (in->error) return in->error;
+        *slot = (KernelTmpXattr){.node = index, .offset = size ? store->xattr_bytes : 0, .size = size};
+        strcpy(slot->name, name);
+        store->xattr_bytes += size;
+        ++node_at(fs, index)->xattrs;
+    }
+    return 0;
+}
+
 static int restore_locked(KernelTmpFs *fs, SnapshotReader *in) {
     uint32_t root = root_of(fs);
     if (node_at(fs, root)->first) return -LINUX_EEXIST; // only into an empty tmpfs
@@ -2720,7 +3121,8 @@ static int restore_locked(KernelTmpFs *fs, SnapshotReader *in) {
         if (!ino) break;
         uint32_t mode = snapshot_get_u32(in), uid = snapshot_get_u32(in), gid = snapshot_get_u32(in);
         int memfd = (mode & SNAPSHOT_MEMFD) != 0;
-        mode &= ~SNAPSHOT_MEMFD;
+        int xattrs = (mode & SNAPSHOT_XATTRS) != 0;
+        mode &= ~(SNAPSHOT_MEMFD | SNAPSHOT_XATTRS);
         KernelTimespec atime = get_time(in), mtime = get_time(in), ctime = get_time(in);
         uint64_t size = snapshot_get_u64(in);
         uint32_t seals = 0;
@@ -2742,8 +3144,13 @@ static int restore_locked(KernelTmpFs *fs, SnapshotReader *in) {
         node->gid = gid;
         node->ino = ino;
         if (ino > fs->store->next_ino) fs->store->next_ino = ino;
-        if ((is_type(node, MODE_REGULAR) || is_type(node, MODE_LINK)) && (error = restore_contents(fs, index, size, in)))
+        if (xattrs) error = restore_xattrs(fs, in, index);
+        if (!error && (is_type(node, MODE_REGULAR) || is_type(node, MODE_LINK)))
+            error = restore_contents(fs, index, size, in);
+        if (error) {
+            if (!first) node_unref(fs, index);
             break;
+        }
         node->atime = atime;
         node->mtime = mtime;
         node->ctime = ctime;

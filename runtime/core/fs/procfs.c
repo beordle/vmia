@@ -1,5 +1,6 @@
 // procfs (core/kernfs.h): /proc as the process sees it.
 
+#include "core/fs/mount_space.h"
 #include "kernfs.h"
 #include "core/fd/shared_status.h"
 #include "core/fs/proc_mem.h"
@@ -272,7 +273,7 @@ typedef enum {
     FILE_AUXV, FILE_OOM_SCORE_ADJ, LINK_EXE, LINK_CWD, DIR_FD, DIR_TASK, DIR_FDINFO,
     FILE_UID_MAP, FILE_GID_MAP, FILE_SETGROUPS, DIR_NAMESPACES, LINK_USER_NAMESPACE,
     // LINK_USER_NAMESPACE + 1 and + 2 are the pid namespace links' inodes.
-    FILE_MEM = LINK_USER_NAMESPACE + 3,
+    FILE_MEM = LINK_USER_NAMESPACE + 3, LINK_MOUNT_NAMESPACE, FILE_MOUNTINFO, FILE_MOUNTS,
 } ProcessEntry;
 
 // What a process's directory holds. `own`: only the process itself may read it.
@@ -293,6 +294,7 @@ static const struct {
     {"uid_map", FILE_UID_MAP, KERNEL_DT_REG, 0}, {"gid_map", FILE_GID_MAP, KERNEL_DT_REG, 0},
     {"setgroups", FILE_SETGROUPS, KERNEL_DT_REG, 0},
     {"ns", DIR_NAMESPACES, KERNEL_DT_DIR, 0},
+    {"mountinfo", FILE_MOUNTINFO, KERNEL_DT_REG, 0}, {"mounts", FILE_MOUNTS, KERNEL_DT_REG, 0},
     {"mem", FILE_MEM, KERNEL_DT_REG, 0}, // whoever may trace it (core/fs/proc_mem.h)
 };
 
@@ -487,6 +489,74 @@ static char *copy_bytes(const void *bytes, size_t size, size_t *length) {
     return copy;
 }
 
+static KernelFiles *proc_files(const KernelProcFs *fs);
+
+static int mountinfo_path(Text *text, const char *path) {
+    int failed = 0;
+    for (const unsigned char *p = (const unsigned char *)path; !failed && *p; ++p)
+        failed = (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\\')
+                     ? text_append(text, "\\%03o", *p) : text_append(text, "%c", *p);
+    return failed;
+}
+
+static const char *mountinfo_type(const KernelMount *mount, KernelFsSnapshot *snapshot) {
+    if (mount->type) return mount->type->name;
+    if (mount->ops == &kernel_procfs_ops) return "proc";
+    if (mount->ops == &kernel_devfs_ops) return "devtmpfs";
+    if (mount->ops->snapshot && !mount->ops->snapshot(mount->fs, snapshot) && snapshot->kind[0])
+        return snapshot->kind;
+    return "none";
+}
+
+static char *mounts_text(const KernelProcFs *fs, int info, size_t *length) {
+    const KernelFiles *files = proc_files(fs);
+    if (!files) files = fs->mounts;
+    uint32_t groups[KERNEL_MOUNT_MAX];
+    Text text;
+    if (!text_start(&text)) return NULL;
+    int failed = 0;
+    if (files && info) kernel_mount_space_groups(fs->instance, files, groups);
+    for (unsigned i = 0; files && !failed && i < files->fs->mount_count; ++i) {
+        const KernelMount *mount = &files->fs->mounts[i];
+        if (mount->detached) continue;
+        const KernelMount *parent = mount;
+        if (info && mount->prefix_length > 1) {
+            char path[sizeof(mount->prefix)];
+            strcpy(path, mount->prefix);
+            char *last = strrchr(path, '/');
+            last[last == path ? 1 : 0] = 0;
+            const char *rest;
+            const KernelMount *ancestor = kernel_files_find_mount(files, path, &rest);
+            if (ancestor) parent = ancestor;
+        }
+        KernelFsSnapshot snapshot = {0};
+        const char *type = mountinfo_type(mount, &snapshot);
+        const char *rw = mount->flags & KERNEL_MOUNT_READ_ONLY ? "ro" : "rw";
+        if (info) {
+            uint64_t dev = __atomic_load_n(&mount->has_root_id, __ATOMIC_ACQUIRE) == 1 ? mount->root_id.dev : 0;
+            failed = text_append(&text, "%u %u %llu:%llu / ", mount->mountinfo_id, parent->mountinfo_id,
+                                 (unsigned long long)((dev >> 8 & 0xfff) | (dev >> 32 & ~0xfffULL)),
+                                 (unsigned long long)((dev & 0xff) | (dev >> 12 & ~0xffULL)));
+        } else {
+            failed = text_append(&text, "%s ", type);
+        }
+        if (!failed) failed = mountinfo_path(&text, mount->prefix);
+        if (!failed && !info) failed = text_append(&text, " %s", type);
+        if (!failed) failed = text_append(&text, " %s%s%s%s", rw,
+                    mount->flags & KERNEL_MOUNT_NOSUID ? ",nosuid" : "",
+                    mount->flags & KERNEL_MOUNT_NODEV ? ",nodev" : "",
+                    mount->flags & KERNEL_MOUNT_NOEXEC ? ",noexec" : "");
+        if (!failed && info) {
+            if (groups[i] == UINT32_MAX) failed = text_append(&text, " unbindable");
+            else if (groups[i]) failed = text_append(&text, " shared:%u", groups[i]);
+            if (!failed) failed = text_append(&text, " - %s %s %s\n", type, type, rw);
+        } else if (!failed) {
+            failed = text_append(&text, " 0 0\n");
+        }
+    }
+    return text_finish(&text, failed, length);
+}
+
 // The contents of file `what` of `target`'s directory: 0 with *data, or a negative errno.
 static int process_file(const KernelProcFs *fs, const Target *target, ProcessEntry what, char **data,
                         size_t *length) {
@@ -514,6 +584,9 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
     case FILE_MAPS: *data = maps(fs, length); break;
     case FILE_STATM: *data = copy_text("16384 4096 1024 512 0 3072 0\n", length); break;
     case FILE_OOM_SCORE_ADJ: *data = copy_text("0\n", length); break;
+    case FILE_MOUNTINFO: case FILE_MOUNTS:
+        *data = mounts_text(fs, what == FILE_MOUNTINFO, length);
+        break;
     case FILE_LIMITS:
         snprintf(line, sizeof(line),
                  "Limit                     Soft Limit           Hard Limit           Units\n"
@@ -673,7 +746,8 @@ static int list_numbers(KernelDirEntry **entries, size_t *count, const int32_t *
 static int root_entries(const KernelProcFs *fs, KernelDirEntry **entries, size_t *count) {
     static const KernelDirEntry root[] = {
         {".", 1000, KERNEL_DT_DIR}, {"..", 1, KERNEL_DT_DIR}, {"self", 1100, KERNEL_DT_LNK},
-        {"thread-self", 1101, KERNEL_DT_LNK}, {"cpuinfo", 1001, KERNEL_DT_REG}, {"meminfo", 1002, KERNEL_DT_REG},
+        {"thread-self", 1101, KERNEL_DT_LNK}, {"mounts", 1102, KERNEL_DT_LNK},
+        {"cpuinfo", 1001, KERNEL_DT_REG}, {"meminfo", 1002, KERNEL_DT_REG},
         {"uptime", 1003, KERNEL_DT_REG}, {"version", 1004, KERNEL_DT_REG}, {"loadavg", 1005, KERNEL_DT_REG},
         {"stat", 1006, KERNEL_DT_REG}, {"net", 1200, KERNEL_DT_DIR}, {"sys", 1300, KERNEL_DT_DIR},
         {"sysvipc", 1400, KERNEL_DT_DIR},
@@ -1246,6 +1320,8 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         return kernel_proc_userns_open(fs->files, id, 0, KERNEL_USERNS_HANDLE, (unsigned)kflags, out);
     if (what == DIR_NAMESPACES && slash && pidns_name(slash + 1))
         return kernel_proc_userns_open(fs->files, id, 0, KERNEL_PIDNS_HANDLE, (unsigned)kflags, out);
+    if (what == DIR_NAMESPACES && slash && !strcmp(slash + 1, "mnt"))
+        return kernel_proc_userns_open(fs->files, id, 0, KERNEL_MOUNTNS_HANDLE, (unsigned)kflags, out);
     if (what == DIR_FD && slash) return open_descriptor(fs, id, descriptor_number(slash + 1), kflags, out);
     if (slash) return -LINUX_ENOENT;
     if (what == FILE_MEM)
@@ -1256,7 +1332,8 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         KernelDirEntry names[] = {{".", ino, KERNEL_DT_DIR}, {"..", process_ino(id, INO_DIRECTORY), KERNEL_DT_DIR},
                                   {"user", process_ino(id, LINK_USER_NAMESPACE), KERNEL_DT_LNK},
                                   {"pid", process_ino(id, LINK_USER_NAMESPACE + 1), KERNEL_DT_LNK},
-                                  {"pid_for_children", process_ino(id, LINK_USER_NAMESPACE + 2), KERNEL_DT_LNK}};
+                                  {"pid_for_children", process_ino(id, LINK_USER_NAMESPACE + 2), KERNEL_DT_LNK},
+                                  {"mnt", process_ino(id, LINK_MOUNT_NAMESPACE), KERNEL_DT_LNK}};
         entries = malloc(sizeof(names));
         if (!entries) return -LINUX_ENOMEM;
         memcpy(entries, names, sizeof(names));
@@ -1310,6 +1387,10 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     out->blksize = 4096;
     if (!*path) return directory_stat(out, 1000, 0040555u, 2), 0;
     if (!strcmp(path, "net")) return directory_stat(out, 1200, 0040555u, 2), 0;
+    if (!strcmp(path, "mounts")) {
+        if (nofollow) return directory_stat(out, 1102, 0120777u, 1), 0;
+        return procfs_stat(instance, (KernelFsNode){0}, "self/mounts", 0, out);
+    }
     if (!strcmp(path, "sysvipc")) return directory_stat(out, 1400, 0040555u, 2), 0;
     if (sys_directory(path)) return directory_stat(out, sys_ino(path), 0040555u, 2), 0;
     Target target;
@@ -1357,6 +1438,14 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         }
         ProcessEntry link = LINK_USER_NAMESPACE + (!strcmp(slash + 1, "pid") ? 1 : 2);
         return directory_stat(out, process_ino(id, link), 0120777u, 1), 0;
+    }
+    if (what == DIR_NAMESPACES && slash && !strcmp(slash + 1, "mnt")) {
+        if (!nofollow) {
+            KernelUserNamespaceId ns;
+            int result = userns_target_id(id, &ns);
+            return result ? result : KERNEL_FS_STAT_OPENED;
+        }
+        return directory_stat(out, process_ino(id, LINK_MOUNT_NAMESPACE), 0120777u, 1), 0;
     }
     if (what == DIR_FD && slash) {
         if (!target.own) return -LINUX_EACCES;
@@ -1412,6 +1501,7 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     int error = kernel_generated_path(dir, relative, path, sizeof(path));
     if (error) return error;
     char link[KERNEL_PATH_MAX];
+    if (!strcmp(path, "mounts")) return copy_link("self/mounts", out, cap);
     if (!strcmp(path, "self") || !strcmp(path, "thread-self")) {
         snprintf(link, sizeof(link), "%lld", (long long)pid_of(fs));
         return copy_link(link, out, cap);
@@ -1444,6 +1534,13 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
         error = pidns_target_id(target.view.task.id, &ns);
         if (error) return error;
         snprintf(link, sizeof(link), "pid:[%llu]", (unsigned long long)kernel_pidns_ino(ns));
+        return copy_link(link, out, cap);
+    }
+    if (what == DIR_NAMESPACES && slash && !strcmp(slash + 1, "mnt")) {
+        KernelUserNamespaceId ns;
+        error = userns_target_id(target.view.task.id, &ns);
+        if (error) return error;
+        snprintf(link, sizeof(link), "mnt:[%u]", (unsigned)KERNEL_MOUNTNS_INODE);
         return copy_link(link, out, cap);
     }
     if (what == LINK_EXE && !slash) {

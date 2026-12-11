@@ -21,6 +21,9 @@ void kernel_builtin_init(KernelBuiltinMounts *vfs, GuestMachine machine, unsigne
     if ((mount_flags & KERNEL_BUILTIN_UDEV) && kernel_tmpfs_attach(&vfs->udev, instance, "/run/udev"))
         mount_flags &= ~(unsigned)KERNEL_BUILTIN_UDEV;
     // Every worker has /dev/shm, where POSIX shared memory (shm_open) lives.
+    const KernelStat dev_root = {.mode = 0040755};
+    if ((mount_flags & KERNEL_BUILTIN_DEV) && !kernel_tmpfs_attach_as(&vfs->dev_storage, instance, "/dev", &dev_root))
+        vfs->dev.storage = &vfs->dev_storage;
     vfs->shm_mounted = (mount_flags & KERNEL_BUILTIN_DEV) && !kernel_tmpfs_attach(&vfs->shm, instance, "/dev/shm");
     vfs->mount_flags = mount_flags;
     vfs->binfmt = instance ? instance->binfmt : NULL;
@@ -84,7 +87,7 @@ int kernel_builtin_mount(KernelBuiltinMounts *vfs, KernelFiles *files) {
                 return -LINUX_ENOMEM;
         }
     }
-    vfs->tmp.block = vfs->shm.block = vfs->udev.block = files->block;
+    vfs->dev_storage.block = vfs->tmp.block = vfs->shm.block = vfs->udev.block = files->block;
     // /proc/self/fd describes files by the table they were opened from: the last one mounted.
     vfs->proc.mounts = files;
     return 0;
@@ -93,6 +96,8 @@ int kernel_builtin_mount(KernelBuiltinMounts *vfs, KernelFiles *files) {
 int kernel_builtin_join(KernelBuiltinMounts *vfs, struct Instance *instance) {
     int error = 0;
     if (vfs->mount_flags & KERNEL_BUILTIN_TMP) error = kernel_tmpfs_attach(&vfs->tmp, instance, "/tmp");
+    const KernelStat dev_root = {.mode = 0040755};
+    if (!error && vfs->dev.storage) error = kernel_tmpfs_attach_as(&vfs->dev_storage, instance, "/dev", &dev_root);
     if (!error && vfs->shm_mounted) error = kernel_tmpfs_attach(&vfs->shm, instance, "/dev/shm");
     if (!error && (vfs->mount_flags & KERNEL_BUILTIN_UDEV))
         error = kernel_tmpfs_attach(&vfs->udev, instance, "/run/udev");
@@ -100,6 +105,7 @@ int kernel_builtin_join(KernelBuiltinMounts *vfs, struct Instance *instance) {
 }
 
 void kernel_builtin_exit(KernelBuiltinMounts *vfs) {
+    kernel_tmpfs_process_exit(&vfs->dev_storage);
     kernel_tmpfs_process_exit(&vfs->tmp);
     kernel_tmpfs_process_exit(&vfs->shm);
     kernel_tmpfs_process_exit(&vfs->udev);

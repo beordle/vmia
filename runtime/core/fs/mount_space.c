@@ -7,6 +7,7 @@
 #include "core/task/task.h"
 #include "core/fs/fuse/fusefs.h"
 #include "core/fs/binfmt_misc.h"
+#include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
 
 #include <stdatomic.h>
@@ -14,7 +15,7 @@
 
 // ---- The registry -------------------------------------------------------------------------------
 
-static const KernelFsType *const types[] = {&kernel_fuse_fs_type, &kernel_binfmt_fs_type};
+static const KernelFsType *const types[] = {&kernel_fuse_fs_type, &kernel_binfmt_fs_type, &kernel_tmpfs_type};
 enum { TYPE_COUNT = sizeof(types) / sizeof(types[0]) };
 
 const KernelFsType *kernel_fs_type_named(const char *name, uint32_t *index) {
@@ -52,19 +53,93 @@ static KernelMountRecord *record_at(KernelMountSpace *space, const char *prefix)
     return NULL;
 }
 
-int64_t kernel_mount_space_add(struct Instance *instance, const KernelMountRecord *record) {
+static KernelMountPeer *peer_at(KernelMountSpace *space, uint32_t id) {
+    for (unsigned i = 0; i < KERNEL_MOUNT_MAX; ++i) {
+        KernelMountPeer *entry = &space->peers[i];
+        if (entry->group && entry->id == id) return entry;
+    }
+    return NULL;
+}
+
+static KernelMountPeer *free_peer(KernelMountSpace *space) {
+    for (unsigned i = 0; i < KERNEL_MOUNT_MAX; ++i)
+        if (!space->peers[i].group) return &space->peers[i];
+    return NULL;
+}
+
+static void assign_peer(KernelMountSpace *space, KernelMountPeer *peer, uint32_t id,
+                         KernelMountPropagation propagation) {
+    if (propagation == KERNEL_PROP_PRIVATE) {
+        *peer = (KernelMountPeer){0};
+        return;
+    }
+    if (propagation == KERNEL_PROP_SHARED && peer->group && peer->group != UINT32_MAX) return;
+    uint32_t group = UINT32_MAX;
+    if (propagation == KERNEL_PROP_SHARED) {
+        do { group = ++space->last_group; } while (group == 0 || group == UINT32_MAX);
+    }
+    *peer = (KernelMountPeer){.id = id, .group = group};
+}
+
+void kernel_mount_space_groups(Instance *instance, const KernelFiles *files, uint32_t *groups) {
+    unsigned count = files->fs->mount_count;
+    memset(groups, 0, count * sizeof(*groups));
+    if (lock(instance)) return;
+    for (unsigned i = 0; i < count; ++i) {
+        const KernelMount *mount = &files->fs->mounts[i];
+        KernelMountPeer *peer = peer_at(instance->mounts, mount->mountinfo_id);
+        if (peer) groups[i] = peer->group;
+    }
+    unlock(instance);
+}
+
+int kernel_mount_space_propagation(Instance *instance, const KernelFiles *files, const KernelMount *target,
+                                   int recursive, KernelMountPropagation propagation) {
+    int error = lock(instance);
+    if (error) return error;
+    KernelMountSpace *space = instance->mounts;
+    const KernelMount *selected[KERNEL_MOUNT_MAX];
+    unsigned count = 0, needed = 0, free = 0;
+    for (unsigned i = 0; i < KERNEL_MOUNT_MAX; ++i) free += !space->peers[i].group;
+    for (unsigned i = 0; i < files->fs->mount_count; ++i) {
+        const KernelMount *mount = &files->fs->mounts[i];
+        if (mount->detached || (mount != target && (!recursive || !kernel_path_below(mount->prefix, target->prefix))))
+            continue;
+        if (mount->runtime_id) {
+            const KernelMountRecord *record = record_at(space, mount->prefix);
+            if (!record || record->id != mount->runtime_id) continue;
+        }
+        selected[count++] = mount;
+        needed += !peer_at(space, mount->mountinfo_id);
+    }
+    if (propagation != KERNEL_PROP_PRIVATE && needed > free) error = -LINUX_ENOSPC;
+    for (unsigned i = 0; !error && i < count; ++i) {
+        const KernelMount *mount = selected[i];
+        KernelMountPeer *peer = peer_at(space, mount->mountinfo_id);
+        if (!peer && propagation != KERNEL_PROP_PRIVATE) peer = free_peer(space);
+        if (peer) assign_peer(space, peer, mount->mountinfo_id, propagation);
+    }
+    unlock(instance);
+    return error;
+}
+
+int64_t kernel_mount_space_add_at(Instance *instance, const KernelMountRecord *record, const KernelMount *parent) {
     int error = lock(instance);
     if (error) return error;
     KernelMountSpace *space = instance->mounts;
     int64_t result = -LINUX_ENOSPC;
+    KernelMountPeer *ancestor = parent ? peer_at(space, parent->mountinfo_id) : NULL;
+    int shared = ancestor && ancestor->group != UINT32_MAX;
+    KernelMountPeer *peer = shared ? free_peer(space) : NULL;
     if (record_at(space, record->prefix)) {
         result = -LINUX_EBUSY;
-    } else {
+    } else if (!shared || peer) {
         for (unsigned i = 0; i < KERNEL_RUNTIME_MOUNTS; ++i) {
             if (space->records[i].id) continue;
             space->records[i] = *record;
             space->records[i].id = ++space->last_id ? space->last_id : ++space->last_id;
             result = space->records[i].id;
+            if (peer) assign_peer(space, peer, KERNEL_RUNTIME_MOUNT_ID_BASE + (uint32_t)result, KERNEL_PROP_SHARED);
             atomic_fetch_add_explicit(&space->generation, 1, memory_order_release);
             break;
         }
@@ -73,12 +148,18 @@ int64_t kernel_mount_space_add(struct Instance *instance, const KernelMountRecor
     return result;
 }
 
+int64_t kernel_mount_space_add(Instance *instance, const KernelMountRecord *record) {
+    return kernel_mount_space_add_at(instance, record, NULL);
+}
+
 int kernel_mount_space_remove(struct Instance *instance, const char *prefix, KernelMountRecord *out) {
     int error = lock(instance);
     if (error) return error;
     KernelMountRecord *record = record_at(instance->mounts, prefix);
     if (record) {
         *out = *record;
+        KernelMountPeer *peer = peer_at(instance->mounts, KERNEL_RUNTIME_MOUNT_ID_BASE + record->id);
+        if (peer) *peer = (KernelMountPeer){0};
         memset(record, 0, sizeof(*record));
         atomic_fetch_add_explicit(&instance->mounts->generation, 1, memory_order_release);
     }
@@ -123,9 +204,12 @@ static void remove_entry(KernelFsContext *files, unsigned index) {
 
 // Gives back the detached mounts that the working directory is not in.
 static void purge_detached(KernelFsContext *files) {
-    for (unsigned i = files->mount_count; i-- > 0;)
-        if (files->mounts[i].detached && files->cwd.mount != &files->mounts[i] && files->root.mount != &files->mounts[i])
-            remove_entry(files, i);
+    for (unsigned i = files->mount_count; i-- > 0;) {
+        KernelMount *mount = &files->mounts[i];
+        if (!mount->detached || files->cwd.mount == mount || files->root.mount == mount) continue;
+        if (mount->type->keep_detached && mount->type->keep_detached(mount->fs, mount->root)) continue;
+        remove_entry(files, i);
+    }
 }
 
 static int seen(const KernelMountRecord *records, uint32_t id) {
@@ -149,7 +233,10 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
     KernelFsContext *files = state->fs;
     if (!instance || !instance->mounts || !instance->processes) return;
     KernelMountSpace *space = instance->mounts;
-    if (atomic_load_explicit(&space->generation, memory_order_acquire) == files->space_seen) return;
+    if (atomic_load_explicit(&space->generation, memory_order_acquire) == files->space_seen) {
+        if (!kernel_lock_files_shared(kernel_current)) purge_detached(files);
+        return;
+    }
     // A call that holds the table only for reading (KSYS_LOCK_PATH) resolves in it as it is: the
     // dispatcher let it run so only when the table was up to date as it began (kernel_files_current),
     // so it ends as if before the change.
@@ -184,6 +271,7 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
             continue;
         }
         mount->runtime_id = record->id;
+        mount->mountinfo_id = KERNEL_RUNTIME_MOUNT_ID_BASE + record->id;
         mount->type = type;
     }
     files->space_seen = generation;
