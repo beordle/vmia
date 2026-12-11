@@ -1,6 +1,8 @@
 // Snapshots of a guest process, and restoring one (core/snapshot/snapshot.h, refactor/11-snapshot.md).
 
 #include "abi/darwin/cache.h"
+#include "core/host_memory.h"
+#include "core/snapshot/session_coord.h"
 #include "core/snapshot/snapshot.h"
 #include "core/snapshot/lazy.h"
 #include "core/task/darwin_syscall.h"
@@ -546,6 +548,7 @@ enum {
     REGION_RO_FILE = 4,    // clean read-only private file mapping (e.g. dyld_shared_cache): guest path + offset
     REGION_RO_FILE_REBASED = 5, // read-only dyld_shared_cache segment with v5 slide rebase on restore
     REGION_RW_FILE_REBASED = 6, // writable dyld_shared_cache segment rebased on restore + dirty-page delta
+    REGION_DARWIN_BACKING = 7,  // shared Darwin Mach memory entry or IOSurface backing (SNAPSHOT_DARWIN_BACKINGS)
 };
 
 static uint64_t snapshot_identity_sign(uint64_t target, uint64_t modifier, int data_key) {
@@ -1100,17 +1103,105 @@ typedef struct {
     KernelSnapshotSave tier_save;
     SnapshotStaticHeat default_heat;
     SnapshotHeatPolicy default_policy;
+    uint8_t *region_has_pages; // 1 for regions[i] emitted as REGION_MEMORY whose pages put_memory_pages writes
+    size_t region_cap;
 } MemoryPlan;
 
 static void memory_plan_init(MemoryPlan *plan, KernelSnapshotSave *save) {
+    memset(plan, 0, sizeof(*plan));
     plan->tier_save = *save;
     if (save->compress_blocks && !save->heat) {
         snapshot_heat_static_init(&plan->default_heat, save, &plan->default_policy);
         plan->tier_save.heat = &plan->default_policy;
     }
+    if (save->memory && save->memory->memory) {
+        size_t cap = save->memory->memory->region_count + 1;
+        plan->region_has_pages = calloc(cap, 1);
+        if (plan->region_has_pages) plan->region_cap = cap;
+    }
 }
 
-static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, const MemoryPlan *plan,
+static void memory_plan_destroy(MemoryPlan *plan) {
+    free(plan->region_has_pages);
+    plan->region_has_pages = NULL;
+    plan->region_cap = 0;
+}
+
+static int put_darwin_backings(KernelSnapshotSave *save, SnapshotWriter *out) {
+    Instance *inst = save->process ? save->process->instance : NULL;
+    if (!inst || !inst->objects || !inst->objects->table || !inst->fetch_handle) return 0;
+    const KernelObjectTable *table = inst->objects->table;
+    uint32_t limit = table->records_used;
+    if (limit > KERNEL_OBJECTS) limit = KERNEL_OBJECTS;
+    uint32_t count = 0;
+    for (uint32_t i = 1; i < limit; ++i) {
+        const KernelObjectRecord *r = &table->records[i];
+        if ((r->kind != KERNEL_OBJECT_DARWIN_MEMORY && r->kind != KERNEL_OBJECT_DARWIN_SURFACE) ||
+            (!r->holds && !r->inflight) || !r->key[1])
+            continue;
+        if (count < SNAPSHOT_DARWIN_BACKINGS_MAX) ++count;
+    }
+    if (!count) return 0;
+    unsigned char *comp_buf = malloc(65536);
+    if (!comp_buf) return FAIL(save, -LINUX_ENOMEM, "out of memory saving Darwin shared backings");
+    snapshot_begin(out, SNAPSHOT_DARWIN_BACKINGS, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1));
+    snapshot_put_u32(out, count);
+    uint32_t emitted = 0;
+    int error = 0;
+    for (uint32_t i = 1; i < limit && emitted < count; ++i) {
+        const KernelObjectRecord *r = &table->records[i];
+        if ((r->kind != KERNEL_OBJECT_DARWIN_MEMORY && r->kind != KERNEL_OBJECT_DARWIN_SURFACE) ||
+            (!r->holds && !r->inflight) || !r->key[1])
+            continue;
+        uint64_t size = r->key[1];
+        snapshot_put_u32(out, i);
+        snapshot_put_u32(out, r->generation);
+        snapshot_put_u32(out, r->kind);
+        snapshot_put_u64(out, size);
+        int64_t fd = -1;
+        if (inst->fetch_handle(inst, (int64_t)r->key[0], 0, &fd) == 0 && fd >= 0) {
+            const unsigned char *view = host_memory_map(fd, size);
+            if (view) {
+                for (uint64_t off = 0; off < size; ) {
+                    uint32_t chunk = (size - off > 65536u) ? 65536u : (uint32_t)(size - off);
+                    if (!all_zero(view + off, chunk)) {
+                        size_t comp_len = 0;
+                        uint8_t codec = SNAPSHOT_LAZY_CODEC_RAW;
+                        const void *payload = view + off;
+                        uint32_t stored_len = chunk;
+                        if (snapshot_lz4_compress(view + off, chunk, comp_buf, chunk, &comp_len) == 0 &&
+                            comp_len > 0 && comp_len < chunk) {
+                            codec = SNAPSHOT_LAZY_CODEC_LZ4;
+                            payload = comp_buf;
+                            stored_len = (uint32_t)comp_len;
+                        }
+                        snapshot_put_u64(out, off);
+                        snapshot_put_u32(out, chunk);
+                        snapshot_put_u32(out, stored_len);
+                        snapshot_put_u8(out, codec);
+                        snapshot_put_bytes(out, payload, stored_len);
+                    }
+                    off += chunk;
+                }
+                host_memory_unmap((void *)view, size);
+            }
+            host_memory_close(fd);
+        }
+        snapshot_put_u64(out, 0);
+        snapshot_put_u32(out, 0); // end-of-backing chunk sentinel
+        ++emitted;
+        if (out->error) {
+            error = out->error;
+            break;
+        }
+    }
+    free(comp_buf);
+    if (!error) snapshot_end(out);
+    else snapshot_cancel(out);
+    return error;
+}
+
+static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, MemoryPlan *plan,
                               SaveBaseRefTable *base_refs_ptr) {
     const GuestMemory *memory = save->memory->memory;
     const KernelSnapshotSave *tier_save = &plan->tier_save;
@@ -1164,6 +1255,26 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, con
                 }
                 cur = piece_end;
             }
+            continue;
+        }
+        // A Darwin shared Mach memory entry or IOSurface backing (KERNEL_OBJECT_DARWIN_MEMORY/SURFACE)
+        // is saved once in SNAPSHOT_DARWIN_BACKINGS and mapped back as shared across all processes.
+        KernelObjectKey obj_key = {0};
+        if (!stack && !tmpfs && (region.permissions & GUEST_SHARED) &&
+            kernel_object_valid(region.object) && memory->objects &&
+            !kernel_object_key(memory->objects, region.object, &obj_key) &&
+            (obj_key.kind == KERNEL_OBJECT_DARWIN_MEMORY || obj_key.kind == KERNEL_OBJECT_DARWIN_SURFACE) &&
+            save->process && save->process->instance && save->process->instance->fetch_handle) {
+            begin_section(out, SNAPSHOT_REGION);
+            snapshot_put_u64(out, region.start.value);
+            snapshot_put_u64(out, region.size);
+            snapshot_put_u32(out, region.permissions);
+            snapshot_put_u8(out, 0);
+            snapshot_put_u8(out, REGION_DARWIN_BACKING);
+            snapshot_put_u32(out, region.object.index);
+            snapshot_put_u32(out, region.object.generation);
+            snapshot_put_u64(out, region.offset);
+            snapshot_end(out);
             continue;
         }
         // A System V attach is a shared mapping of its segment's tmpfs file (core/ipc/sysvipc.h).
@@ -1239,6 +1350,7 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, con
         }
         snapshot_end(out);
         if (tmpfs || external) continue;
+        if (plan->region_has_pages && i < plan->region_cap) plan->region_has_pages[i] = 1;
         if (!tier_save->heat) {
             int error = put_pages(save, out, region, base_refs_ptr);
             if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
@@ -1287,9 +1399,7 @@ static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, Memor
                 }
                 continue;
             }
-            bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs &&
-                    (save->mapped_file || (region.permissions & GUEST_WRITE) || region.object.generation);
-            if (tmpfs || external) continue;
+            if (tmpfs || !plan->region_has_pages || i >= plan->region_cap || !plan->region_has_pages[i]) continue;
             error = put_pages_tier(tier_save, dst, region, tier, &tier_pages, base_refs_ptr);
             if (error) {
                 FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
@@ -1712,6 +1822,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         else snapshot_end(out);
         if (error) FAIL(save, error, "cannot save the System V IPC namespace");
     }
+    if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_darwin_backings(save, out);
     SaveBaseRefTable base_refs = {0};
     SaveBaseRefTable *base_refs_ptr = snapshot_lazy_has_remote_ref(save->memory->memory->lazy) ? &base_refs : NULL;
     MemoryPlan memory_plan;
@@ -1732,6 +1843,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         if (error && !save->message[0]) FAIL(save, error, "cannot save extra worker state");
     }
     if (!error) error = put_memory_pages(save, out, &memory_plan, base_refs_ptr);
+    memory_plan_destroy(&memory_plan);
     if (!error) error = snapshot_writer_finish(out);
     if (hold_camera) kernel_camera_checkpoint_end(process->instance);
     if (error && !save->message[0]) FAIL(save, error, "cannot write the snapshot: %s", out->error ? "output failed" : "error");
@@ -2232,6 +2344,63 @@ static int restore_ro_file_rebased_region(KernelSnapshotRestore *restore, Restor
     return 0;
 }
 
+static int restore_darwin_backing_region(KernelSnapshotRestore *restore, RestoreState *state, SnapshotReader *in,
+                                         GuestRegion region) {
+    uint32_t old_index = snapshot_get_u32(in);
+    uint32_t old_gen = snapshot_get_u32(in);
+    uint64_t offset = snapshot_get_u64(in);
+    Instance *inst = restore->process ? restore->process->instance : NULL;
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    if (in->error || !(region.permissions & GUEST_SHARED) || offset > UINT64_MAX - region.size ||
+        !inst || !inst->fetch_handle || !coord)
+        return FAIL(restore, -LINUX_EINVAL, "a Darwin shared backing mapping in the snapshot is damaged");
+    const KernelSnapshotDarwinBacking *found = NULL;
+    uint32_t count = coord->darwin_backing_count;
+    if (count > SNAPSHOT_DARWIN_BACKINGS_MAX) count = SNAPSHOT_DARWIN_BACKINGS_MAX;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (coord->darwin_backings[i].old_index == old_index &&
+            coord->darwin_backings[i].old_generation == old_gen) {
+            found = &coord->darwin_backings[i];
+            break;
+        }
+    }
+    if (!found || offset > found->size || region.size > found->size - offset)
+        return FAIL(restore, -LINUX_EINVAL, "the snapshot references an unknown Darwin shared backing (%u:%u)",
+                    old_index, old_gen);
+    int64_t fd = -1;
+    int error = inst->fetch_handle(inst, found->handle_id, 0, &fd);
+    if (error || fd < 0)
+        return FAIL(restore, error ? error : -LINUX_EIO, "cannot fetch restored Darwin shared backing");
+    const MmSpace *space = restore->memory;
+    GuestMemory *memory = space->memory;
+    int read_only = !!(region.permissions & GUEST_SHARED_NO_WRITE);
+    MmSource source = {
+        .host_file = fd,
+        .writable = !read_only,
+        .shared_no_write = read_only,
+        .length = found->size,
+        .object = {.kind = found->kind, .key = {(uint64_t)found->handle_id, found->size}},
+    };
+    region.offset = offset;
+    if (memory->objects) error = kernel_object_get(memory->objects, &source.object, &region.object);
+    if (!error)
+        error = space->host->map(space, region.start.value, region.size,
+                                 mm_host_access(region.permissions), MM_SHARED, &source, offset);
+    host_memory_close(fd);
+    if (!error)
+        error = mm_record_map_object(memory, region.start.value, region.size, region.permissions,
+                                     region.object, region.offset);
+    if (error) {
+        kernel_objects_unlisted(memory, region.object);
+        return FAIL(restore, error, "cannot map Darwin shared backing at 0x%llx",
+                    (unsigned long long)region.start.value);
+    }
+    if ((error = grow((void **)&state->regions, &state->region_capacity, state->region_count, sizeof(GuestRegion))))
+        return FAIL(restore, error, "out of memory");
+    state->regions[state->region_count++] = region;
+    return 0;
+}
+
 static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)version;
     GuestRegion region = {0};
@@ -2258,6 +2427,7 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
     if (!stack && kind == REGION_RO_FILE) return restore_ro_file_region(restore, state, in, region);
     if (!stack && kind == REGION_RO_FILE_REBASED) return restore_ro_file_rebased_region(restore, state, in, region, 0);
     if (!stack && kind == REGION_RW_FILE_REBASED) return restore_ro_file_rebased_region(restore, state, in, region, 1);
+    if (!stack && kind == REGION_DARWIN_BACKING) return restore_darwin_backing_region(restore, state, in, region);
     if (!stack && kind == REGION_SYSV_SHM) return restore_sysv_region(restore, state, region);
     if (!stack && kind != REGION_MEMORY) return restore_object_region(restore, state, in, region, kind);
     // Filled read-write first (unless PROT_NONE guard reservation, which stays unbacked);
@@ -3102,10 +3272,76 @@ static int restore_cold_blob(KernelSnapshotRestore *restore, RestoreState *state
     return 0;
 }
 
+static int restore_darwin_backings(KernelSnapshotRestore *restore, RestoreState *state, unsigned version,
+                                   SnapshotReader *in) {
+    (void)state;
+    if (version != 1) return -LINUX_ENOTSUP;
+    Instance *inst = restore->process ? restore->process->instance : NULL;
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    if (!inst || !inst->objects || !inst->hold_handle || !coord)
+        return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore Darwin shared backings");
+    uint32_t count = snapshot_get_u32(in);
+    if (in->error || count > SNAPSHOT_DARWIN_BACKINGS_MAX)
+        return FAIL(restore, -LINUX_EINVAL, "damaged SNAPSHOT_DARWIN_BACKINGS section");
+    coord->darwin_backing_count = 0;
+    for (uint32_t n = 0; n < count; ++n) {
+        uint32_t old_index = snapshot_get_u32(in);
+        uint32_t old_gen = snapshot_get_u32(in);
+        uint32_t kind = snapshot_get_u32(in);
+        uint64_t size = snapshot_get_u64(in);
+        if (in->error || !size ||
+            (kind != KERNEL_OBJECT_DARWIN_MEMORY && kind != KERNEL_OBJECT_DARWIN_SURFACE))
+            return FAIL(restore, -LINUX_EINVAL, "damaged Darwin shared backing record");
+        int64_t handle = -1;
+        if (host_memory_create(size, &handle))
+            return FAIL(restore, -LINUX_ENOMEM, "cannot allocate Darwin shared backing");
+        unsigned char *view = host_memory_map(handle, size);
+        int error = view ? host_memory_grow(handle, view, 0, size) : -LINUX_ENOMEM;
+        while (!error) {
+            uint64_t offset = snapshot_get_u64(in);
+            uint32_t raw_len = snapshot_get_u32(in);
+            if (in->error) { error = in->error; break; }
+            if (!raw_len) break;
+            uint32_t stored_len = snapshot_get_u32(in);
+            uint8_t codec = snapshot_get_u8(in);
+            if (in->error || offset > size || raw_len > size - offset || !stored_len) {
+                error = -LINUX_EINVAL;
+                break;
+            }
+            if (codec == SNAPSHOT_LAZY_CODEC_RAW) {
+                if (stored_len != raw_len) { error = -LINUX_EINVAL; break; }
+                snapshot_get_bytes(in, view + offset, raw_len);
+                if (in->error) error = in->error;
+            } else if (codec == SNAPSHOT_LAZY_CODEC_LZ4) {
+                const void *comp = snapshot_get_view(in, stored_len);
+                if (in->error) { error = in->error; break; }
+                error = snapshot_lz4_decompress(comp, stored_len, view + offset, raw_len);
+            } else {
+                error = -LINUX_ENOTSUP;
+            }
+        }
+        if (view) host_memory_unmap(view, size);
+        KernelObjectKey source_obj = {0};
+        KernelObjectId new_id = {0};
+        if (!error) error = kernel_instance_register_darwin_backing(inst, kind, handle, size, &source_obj, &new_id);
+        host_memory_close(handle);
+        if (error) return FAIL(restore, error, "cannot restore Darwin shared backing (%u:%u)", old_index, old_gen);
+        coord->darwin_backings[coord->darwin_backing_count++] = (KernelSnapshotDarwinBacking){
+            .old_index = old_index,
+            .old_generation = old_gen,
+            .kind = kind,
+            .size = size,
+            .handle_id = (int64_t)source_obj.key[0],
+            .new_id = new_id,
+        };
+    }
+    return 0;
+}
+
 static int restore_darwin_process(KernelSnapshotRestore *restore, RestoreState *state, unsigned version,
                                   SnapshotReader *in) {
-    if (version != 1) return -LINUX_ENOTSUP;
-    return kernel_darwin_snapshot_restore(in, restore->process, state->tasks, state->task_count);
+    if (version != 1 && version != 2) return -LINUX_ENOTSUP;
+    return kernel_darwin_snapshot_restore(in, version, restore->process, state->tasks, state->task_count);
 }
 
 static int restore_darwin_channels(KernelSnapshotRestore *restore, RestoreState *state, unsigned version,
@@ -3148,8 +3384,9 @@ static const struct {
     {SNAPSHOT_FILE_LOCK, 0, "file locks", restore_file_lock},
     {SNAPSHOT_LAZY_TOC, 0, "lazy TOC", restore_lazy_toc},
     {SNAPSHOT_COLD_BLOB, 0, "cold pages", restore_cold_blob},
-    {SNAPSHOT_DARWIN_PROCESS, 1, "darwin process", restore_darwin_process},
+    {SNAPSHOT_DARWIN_PROCESS, 2, "darwin process", restore_darwin_process},
     {SNAPSHOT_DARWIN_CHANNELS, 2, "darwin channels", restore_darwin_channels},
+    {SNAPSHOT_DARWIN_BACKINGS, 1, "darwin backings", restore_darwin_backings},
 };
 
 static int section_index(uint32_t type) {

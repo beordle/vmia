@@ -366,7 +366,7 @@ int kernel_darwin_ingest_mach(struct KernelTask *task, const DarwinHost *darwin,
                               uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity);
 void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue);
 void kernel_darwin_snapshot_save(struct SnapshotWriter *out, const struct KernelProcess *process);
-int kernel_darwin_snapshot_restore(struct SnapshotReader *in, struct KernelProcess *process,
+int kernel_darwin_snapshot_restore(struct SnapshotReader *in, unsigned version, struct KernelProcess *process,
                                    struct KernelTask *const *tasks, size_t task_count);
 
 #endif
