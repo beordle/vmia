@@ -69,11 +69,22 @@ static int host_validate_library(const GuestMemory *memory, int guest_fd, uint64
 }
 
 static int host_remap_private(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size) {
-    mach_vm_address_t destination = (uintptr_t)guest_memory_data(memory, target);
-    mach_vm_address_t origin = (uintptr_t)guest_memory_data(memory, source);
-    vm_prot_t current, maximum;
-    return mach_vm_remap(mach_task_self(), &destination, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                         mach_task_self(), origin, TRUE, &current, &maximum, VM_INHERIT_SHARE);
+    uint64_t done = 0;
+    while (done < size) {
+        size_t tp = guest_memory_piece(memory, target + done, (size_t)(size - done));
+        size_t sp = guest_memory_piece(memory, source + done, (size_t)(size - done));
+        size_t piece = tp < sp ? tp : sp;
+        if (!piece) return DARWIN_KERN_NO_SPACE;
+        mach_vm_address_t destination = (uintptr_t)guest_memory_data(memory, target + done);
+        mach_vm_address_t origin = (uintptr_t)guest_memory_data(memory, source + done);
+        vm_prot_t current, maximum;
+        kern_return_t kr = mach_vm_remap(mach_task_self(), &destination, piece, 0,
+                                         VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), origin,
+                                         TRUE, &current, &maximum, VM_INHERIT_SHARE);
+        if (kr != KERN_SUCCESS) return kr;
+        done += piece;
+    }
+    return KERN_SUCCESS;
 }
 
 static int host_reserve_guard_at(const GuestMemory *memory, uint64_t address, uint64_t size) {
@@ -96,13 +107,24 @@ static void host_release_guard_at(const GuestMemory *memory, uint64_t address, u
 
 static int host_remap_shared(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size,
                              uint32_t *maximum) {
-    mach_vm_address_t destination = (uintptr_t)guest_memory_data(memory, target);
-    mach_vm_address_t origin = (uintptr_t)guest_memory_data(memory, source);
-    vm_prot_t current, max_protection;
-    int result = mach_vm_remap(mach_task_self(), &destination, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                               mach_task_self(), origin, FALSE, &current, &max_protection, VM_INHERIT_SHARE);
-    if (!result) *maximum = (uint32_t)max_protection;
-    return result;
+    uint64_t done = 0;
+    vm_prot_t max_protection = 0;
+    while (done < size) {
+        size_t tp = guest_memory_piece(memory, target + done, (size_t)(size - done));
+        size_t sp = guest_memory_piece(memory, source + done, (size_t)(size - done));
+        size_t piece = tp < sp ? tp : sp;
+        if (!piece) return DARWIN_KERN_NO_SPACE;
+        mach_vm_address_t destination = (uintptr_t)guest_memory_data(memory, target + done);
+        mach_vm_address_t origin = (uintptr_t)guest_memory_data(memory, source + done);
+        vm_prot_t current;
+        kern_return_t kr = mach_vm_remap(mach_task_self(), &destination, piece, 0,
+                                         VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), origin,
+                                         FALSE, &current, &max_protection, VM_INHERIT_SHARE);
+        if (kr != KERN_SUCCESS) return kr;
+        done += piece;
+    }
+    if (maximum) *maximum = (uint32_t)max_protection;
+    return KERN_SUCCESS;
 }
 
 // Host physical GPU (IOAccelerator) and global IOSurfaceRoot passthrough are OFF by default
@@ -135,13 +157,22 @@ static uint32_t host_task_port(void) {
 
 static int host_remap_host_into_guest(const GuestMemory *memory, uint64_t target, uint64_t host_source,
                                       uint64_t size, uint32_t *maximum) {
-    mach_vm_address_t destination = (uintptr_t)guest_memory_data(memory, target);
-    vm_prot_t current = 0, max_protection = 0;
-    int result = mach_vm_remap(mach_task_self(), &destination, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                               mach_task_self(), (mach_vm_address_t)host_source, FALSE,
-                               &current, &max_protection, VM_INHERIT_SHARE);
-    if (!result && maximum) *maximum = (uint32_t)max_protection;
-    return result;
+    uint64_t done = 0;
+    vm_prot_t max_protection = 0;
+    while (done < size) {
+        size_t piece = guest_memory_piece(memory, target + done, (size_t)(size - done));
+        if (!piece) return DARWIN_KERN_NO_SPACE;
+        mach_vm_address_t destination = (uintptr_t)guest_memory_data(memory, target + done);
+        vm_prot_t current = 0;
+        kern_return_t kr = mach_vm_remap(mach_task_self(), &destination, piece, 0,
+                                         VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                                         (mach_vm_address_t)(host_source + done), FALSE,
+                                         &current, &max_protection, VM_INHERIT_SHARE);
+        if (kr != KERN_SUCCESS) return kr;
+        done += piece;
+    }
+    if (maximum) *maximum = (uint32_t)max_protection;
+    return KERN_SUCCESS;
 }
 
 static int host_query_iokit_region(uint64_t host_address, uint64_t *region_base, uint64_t *region_size) {
@@ -533,9 +564,20 @@ static void host_display_receiver_close(uintptr_t handle) {
 
 static int host_map_memory_entry(uint32_t endpoint, uint64_t address, uint64_t size, uint64_t offset,
                                    uint32_t protection, uint32_t maximum) {
-    mach_vm_address_t target = address;
-    return mach_vm_map(mach_task_self(), &target, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                       endpoint, offset, FALSE, (vm_prot_t)protection, (vm_prot_t)maximum, VM_INHERIT_SHARE);
+    const GuestMemory *memory = darwin_guest_process() ? darwin_guest_process()->memory : NULL;
+    if (!memory) return DARWIN_KERN_INVALID_ARGUMENT;
+    uint64_t done = 0;
+    while (done < size) {
+        size_t piece = guest_memory_piece(memory, address + done, (size_t)(size - done));
+        if (!piece) return DARWIN_KERN_NO_SPACE;
+        mach_vm_address_t target = (uintptr_t)guest_memory_data(memory, address + done);
+        kern_return_t kr = mach_vm_map(mach_task_self(), &target, piece, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                       endpoint, offset + done, FALSE, (vm_prot_t)protection,
+                                       (vm_prot_t)maximum, VM_INHERIT_SHARE);
+        if (kr != KERN_SUCCESS) return kr;
+        done += piece;
+    }
+    return KERN_SUCCESS;
 }
 
 static int host_windowserver_connect(uint32_t server, uint32_t *endpoint) {

@@ -2290,9 +2290,27 @@ VMIA_CATCH_MISSING(_vmiaDevice ? _vmiaDevice->_connect : 0)
 
 @implementation VMIAMetalDevice
 
+static void vmia_adopt_protocol(const char *className, const char *protocolName) {
+    Class cls = objc_getClass(className);
+    Protocol *proto = objc_getProtocol(protocolName);
+    if (cls && proto && !class_conformsToProtocol(cls, proto)) class_addProtocol(cls, proto);
+}
+
 + (void)load {
-    Protocol *spi = objc_getProtocol("MTLDeviceSPI");
-    if (spi) class_addProtocol(self, spi);
+    vmia_adopt_protocol("VMIAMetalDevice", "MTLDeviceSPI");
+    vmia_adopt_protocol("VMIAMetalResource", "MTLResourceSPI");
+    vmia_adopt_protocol("VMIAMetalBuffer", "MTLBufferSPI");
+    vmia_adopt_protocol("VMIAMetalTexture", "MTLTextureSPI");
+    vmia_adopt_protocol("VMIAMetalTexture", "MTLTextureImplementation");
+    vmia_adopt_protocol("VMIAMetalLibrary", "MTLLibrarySPI");
+    vmia_adopt_protocol("VMIAMetalFunction", "MTLFunctionSPI");
+    vmia_adopt_protocol("VMIAMetalFunction", "MTLFunctionImplementation");
+    vmia_adopt_protocol("VMIAMetalHeap", "MTLHeapSPI");
+    vmia_adopt_protocol("VMIAMetalCommandQueue", "MTLCommandQueueSPI");
+    vmia_adopt_protocol("VMIAMetalCommandBuffer", "MTLCommandBufferSPI");
+    vmia_adopt_protocol("VMIAMetalRenderCommandEncoder", "MTLRenderCommandEncoderSPI");
+    vmia_adopt_protocol("VMIAMetalComputeCommandEncoder", "MTLComputeCommandEncoderSPI");
+    vmia_adopt_protocol("VMIAMetalBlitCommandEncoder", "MTLBlitCommandEncoderSPI");
 }
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {

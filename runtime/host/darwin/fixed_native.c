@@ -21,7 +21,10 @@
 #include "core/task/guest_thread.h"
 #include "core/host_memory.h"
 #include "core/instance/object.h"
+#include "core/instance/channel.h"
+#include "core/instance/instance.h"
 #include "darwin_guest.h"
+#include "darwin_trace.h"
 #include "window_memory.h"
 #include "guest_futex.h"
 #include "host_abilities.h"
@@ -537,6 +540,15 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
     // process that can be snapshotted: in the checkpoint reservation, where a snapshot can take it
     // (a fixed-address one's addresses are low, where macOS keeps its own).
     darwin_space_fit(space, program->fixed);
+    if (engine.darwin_image && space->kind == DARWIN_SPACE_CHUNKED) {
+        // 64-bit Darwin Mach-O binaries reserve [0, 4 GiB) as __PAGEZERO; keep kernel placements
+        // strictly above 4 GiB while staying within xzone_malloc's expected low-VA range.
+        space->arena_low = UINT64_C(0x100000000);
+        space->arena_end = UINT64_C(0x400000000);
+    } else {
+        space->arena_low = 0;
+        space->arena_end = 0;
+    }
     map_darwin_commpage(space);
     uint64_t mask = page - 1;
     size_t count = program->region_count + interpreter->region_count;
@@ -929,14 +941,15 @@ static const KernelThreadHost thread_host;
 
 // The guest cannot go on (AArch64ShadowHost.fatal, called without the engine's lock): the process dies
 // as of `linux_sig`, the host process with it unless the process ends alone.
-static void write_darwin_crash_report(int linux_sig, uint64_t guest_pc, uint64_t fault_addr, const char *reason);
+static void write_darwin_crash_report(int linux_sig, uint64_t guest_pc, uint64_t fault_addr, const char *reason,
+                                      const ucontext_t *uc, uintptr_t raw_addr, uint32_t esr);
 
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) __attribute__((noreturn));
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) {
     KernelProcess *gp = darwin_guest_process();
     DarwinThread *state = running_thread();
     uint64_t sc_base = gp ? gp->darwin.shared_cache_base : 0;
-    write_darwin_crash_report(linux_sig, guest_pc, fault_addr, reason);
+    write_darwin_crash_report(linux_sig, guest_pc, fault_addr, reason, NULL, 0, 0);
     dprintf(engine.diagnostic_fd,
             "vmia: translated ARM64 stopped at %#llx (address %#llx): %s (pid=%d comm=%s cache=%#llx pc_off=%#llx lr=%#llx)\n",
             (unsigned long long)guest_pc, (unsigned long long)fault_addr, reason,
@@ -1317,9 +1330,28 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
                     (unsigned long long)dt->trace_pc);
             if (dt->trace_syscall == -47 && dt->trace_arg0 >= 0x10000) {
                 uint32_t hdr[6] = {0};
-                if (!guest_copy_in(process->memory, dt->trace_arg0, hdr, sizeof(hdr)))
-                    dprintf(fd, "    MSG id=%#x(%u) remote=%#x local=%#x bits=%#x size=%u\n",
-                            hdr[5], hdr[5], hdr[2], hdr[3], hdr[0], hdr[1]);
+                if (!guest_copy_in(process->memory, dt->trace_arg0, hdr, sizeof(hdr))) {
+                    uint32_t ch = 0;
+                    int32_t peer_pid = 0;
+                    if (hdr[2]) {
+                        for (size_t pg = 0; pg < DARWIN_PORT_PAGES && !ch; ++pg) {
+                            const DarwinPort *page = process->darwin.port_pages[pg];
+                            if (!page) continue;
+                            for (size_t i = 0; i < DARWIN_PORT_PAGE; ++i) {
+                                if (page[i].name == hdr[2]) { ch = page[i].channel; break; }
+                            }
+                        }
+                        if (ch && process->instance && process->instance->channels)
+                            peer_pid = kernel_channel_receiver_pid(process->instance->channels, ch);
+                    }
+                    if (ch) {
+                        dprintf(fd, "    MSG id=%#x(%u) remote=%#x ch=%u peer_pid=%d local=%#x bits=%#x size=%u\n",
+                                hdr[5], hdr[5], hdr[2], ch, peer_pid, hdr[3], hdr[0], hdr[1]);
+                    } else {
+                        dprintf(fd, "    MSG id=%#x(%u) remote=%#x local=%#x bits=%#x size=%u\n",
+                                hdr[5], hdr[5], hdr[2], hdr[3], hdr[0], hdr[1]);
+                    }
+                }
             }
             if (dt->trace_syscall != 368 && dt->trace_fp) {
                 uint64_t fp = dt->trace_fp;
@@ -1422,7 +1454,8 @@ static void *siginfo_watcher(void *arg) {
     return NULL;
 }
 
-static void write_darwin_crash_report(int linux_sig, uint64_t guest_pc, uint64_t fault_addr, const char *reason) {
+static void write_darwin_crash_report(int linux_sig, uint64_t guest_pc, uint64_t fault_addr, const char *reason,
+                                      const ucontext_t *uc, uintptr_t raw_addr, uint32_t esr) {
     static _Atomic int crash_reported = 0;
     if (atomic_exchange(&crash_reported, 1)) return;
     int fd = diag_open_file("crash", engine.exec_comm);
@@ -1445,6 +1478,46 @@ static void write_darwin_crash_report(int linux_sig, uint64_t guest_pc, uint64_t
             (unsigned long long)cache, (unsigned long long)pc,
             (unsigned long long)(cache && pc >= cache ? pc - cache : 0),
             (unsigned long long)fault_addr, (unsigned long long)lr);
+    if (uc) {
+        const arm_thread_state64_t *ss = &uc->uc_mcontext->__ss;
+        uint32_t g_insn = 0;
+        if (proc && proc->memory && pc) guest_copy_in(proc->memory, pc, &g_insn, sizeof(g_insn));
+        dprintf(fd, "  FAULT raw=%#lx esr=%#x host_pc=%#llx insn=%#08x uc_lr=%#llx uc_fp=%#llx\n",
+                (unsigned long)raw_addr, esr, (unsigned long long)ss->__pc, g_insn,
+                (unsigned long long)(ss->__lr & UINT64_C(0x0000ffffffffffff)),
+                (unsigned long long)ss->__fp);
+        dprintf(fd, "  REGS x0=%#llx x1=%#llx x8=%#llx x16=%#llx x17=%#llx x26=%#llx x27=%#llx sp=%#llx\n",
+                (unsigned long long)ss->__x[0], (unsigned long long)ss->__x[1],
+                (unsigned long long)ss->__x[8], (unsigned long long)ss->__x[16],
+                (unsigned long long)ss->__x[17], (unsigned long long)ss->__x[26],
+                (unsigned long long)ss->__x[27], (unsigned long long)ss->__sp);
+        if (proc && proc->memory && ss->__x[0] >= 0x10000 && !(ss->__x[0] & 7)) {
+            uint64_t q[8] = {0};
+            if (!guest_copy_in(proc->memory, ss->__x[0], q, sizeof(q)))
+                dprintf(fd, "  X0_MEM: %#llx %#llx %#llx %#llx %#llx %#llx %#llx %#llx\n",
+                        (unsigned long long)q[0], (unsigned long long)q[1],
+                        (unsigned long long)q[2], (unsigned long long)q[3],
+                        (unsigned long long)q[4], (unsigned long long)q[5],
+                        (unsigned long long)q[6], (unsigned long long)q[7]);
+        }
+        if (proc && proc->memory && ss->__fp >= 0x10000 && !(ss->__fp & 7)) {
+            uint64_t ufp = ss->__fp;
+            dprintf(fd, "  UC_BT: %#llx", (unsigned long long)(ss->__lr & UINT64_C(0x0000ffffffffffff)));
+            if (cache && (ss->__lr & UINT64_C(0x0000ffffffffffff)) >= cache)
+                dprintf(fd, "(+%#llx)", (unsigned long long)((ss->__lr & UINT64_C(0x0000ffffffffffff)) - cache));
+            for (int d = 0; d < 16 && ufp >= 0x10000 && !(ufp & 7); ++d) {
+                uint64_t pair[2] = {0, 0};
+                if (guest_copy_in(proc->memory, ufp, pair, sizeof(pair))) break;
+                uint64_t flr = pair[1] & UINT64_C(0x0000ffffffffffff);
+                dprintf(fd, " %#llx", (unsigned long long)flr);
+                if (cache && flr >= cache)
+                    dprintf(fd, "(+%#llx)", (unsigned long long)(flr - cache));
+                if (pair[0] <= ufp) break;
+                ufp = pair[0];
+            }
+            dprintf(fd, "\n");
+        }
+    }
     if (rt) {
         KernelTask *t = &rt->thread.task;
         uint64_t fp = rt->arch.saved_x[29] ? rt->arch.saved_x[29] : t->darwin.trace_fp;
@@ -1474,7 +1547,7 @@ static void write_darwin_crash_report(int linux_sig, uint64_t guest_pc, uint64_t
 
 void darwin_host_crash_report(int linux_sig) {
     if (linux_sig == 4 || linux_sig == 5 || linux_sig == 6 || linux_sig == 7 || linux_sig == 11)
-        write_darwin_crash_report(linux_sig, 0, 0, "default_action");
+        write_darwin_crash_report(linux_sig, 0, 0, "default_action", NULL, 0, 0);
 }
 
 static void start_siginfo_inspector(void) {
@@ -2169,8 +2242,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         darwin_host_end(status);
     }
     const uint64_t carry = UINT64_C(1) << 29;
-    if (result.value == -LINUX_ERESTARTNOINTR &&
-        atomic_load_explicit(&task->process->freezing, memory_order_acquire)) {
+    if (result.value == -LINUX_ERESTARTNOINTR) {
         // Rewind to the svc #0x80 instruction so after snapshot thaw/restore the thread
         // seamlessly re-enters the blocking Darwin syscall/workqueue wait.
         // For WQOPS_THREAD_KEVENT_RETURN (0x100), the kevent changes were already applied
@@ -2617,7 +2689,7 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
         divert_to_signals(state, uc, guest_pc);
         return;
     }
-    write_darwin_crash_report(linux_sig, guest_pc, guest_addr, "host_fault");
+    write_darwin_crash_report(linux_sig, guest_pc, guest_addr, "host_fault", uc, raw_addr, esr);
     terminate_by_signal(linux_sig);
 }
 

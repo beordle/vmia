@@ -280,7 +280,10 @@ uint64_t kernel_channels_activity_seq(const KernelChannels *channels);
 uint64_t kernel_channels_pid_activity_seq(const KernelChannels *channels, int32_t pid);
 // O(1) lock-free counter bumped when any channel aborts (dead-name) or frees queue space (send-possible).
 uint64_t kernel_channels_notify_seq(const KernelChannels *channels);
-// O(1) lock-free check: whether `pid` currently holds the receive right on `channel`.
+// O(1) lock-free lookup of the root-namespace PID (process->pid) currently holding the receive
+// right (holders[0]) on `channel`, or 0 if unowned/invalid.
+int32_t kernel_channel_receiver_pid(const KernelChannels *channels, uint32_t channel);
+// O(1) lock-free check: whether root-namespace `pid` currently holds the receive right on `channel`.
 int kernel_channel_held_by(const KernelChannels *channels, uint32_t channel, int32_t pid);
 // Updates holder/sender host PIDs after multi-process snapshot restore.
 void kernel_channels_rebind_host(KernelChannels *channels, int32_t pid, int64_t new_host);

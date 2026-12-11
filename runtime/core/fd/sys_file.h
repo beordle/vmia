@@ -8,6 +8,7 @@
 // core/syscall.c calls them on the process's KernelFiles (KernelProcess.files), with the arguments
 // as it normalizes them (below).
 
+#include "core/fd/file_lock.h"
 #include "core/fd/files.h"
 #include "core/guest.h"
 
@@ -88,6 +89,9 @@ int kernel_files_locks_held(KernelFiles *files, struct KernelProcess *process, c
 // 0, -LINUX_EAGAIN when another holds a lock in the way, or another negative errno.
 int kernel_files_lock_retake(KernelFiles *files, struct KernelProcess *process, GuestFileDescription *file,
                              const KernelHeldLock *lock);
+
+// POSIX / OFD byte-range lock on open `fd` using a host-memory LinuxFlock struct (for Darwin ABI translation).
+int64_t kernel_files_fcntl_lock(KernelFiles *files, int fd, int command, LinuxFlock *lock);
 
 // chdir to `path`, a host string: for setting a process's first working directory.
 int kernel_files_chdir(KernelFiles *files, const char *path);

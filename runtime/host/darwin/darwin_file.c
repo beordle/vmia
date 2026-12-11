@@ -360,7 +360,8 @@ static int file_statfs(void *object, KernelStatfs *out) { return host_file_ops.s
 static int64_t file_getxattr(void *object, const char *name, void *out, size_t size) {
     const DarwinFile *file = object;
     const ProxyFs *fs = proxy_of(file);
-    return fs ? proxy_fs_file_getxattr(fs, host_fd(file), name, out, size) : -LINUX_EOPNOTSUPP;
+    return fs ? proxy_fs_file_getxattr(fs, host_fd(file), name, out, size)
+              : host_file_ops.getxattr(inner(object), name, out, size);
 }
 
 static int file_fsync(void *object, int data_only) {

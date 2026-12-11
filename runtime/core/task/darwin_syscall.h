@@ -60,6 +60,7 @@ typedef struct {
     uint32_t trace_ring_pos;
     DarwinTraceEntry trace_ring[DARWIN_TRACE_RING];
     int abi_lock_held;
+    uint8_t cancel_state; // bit 0: canceled, bit 1: cancel disabled
 } DarwinAbiThread;
 
 enum { DARWIN_WORKQ_WORKLOOPS_MAX = 1024 };
@@ -103,6 +104,7 @@ typedef struct {
     uint64_t pending_bits[DARWIN_WORKQ_BITSET_WORDS];
     uint64_t timer_bits[DARWIN_WORKQ_BITSET_WORDS];
     uint64_t proc_watch_bits[DARWIN_WORKQ_BITSET_WORDS];
+    uint64_t fd_watch_bits[DARWIN_WORKQ_BITSET_WORDS];
     uint16_t event_hash[DARWIN_WORKQ_HASH_SIZE]; // 0 = empty, idx + 1 = events[idx]
     uint16_t mach_hash[DARWIN_WORKQ_HASH_SIZE];  // 0 = empty, idx + 1 = EVFILT_MACHPORT events[idx]
     uint16_t free_slots[DARWIN_WORKQ_EVENTS_MAX];
@@ -218,7 +220,8 @@ typedef struct {
     int64_t timer_deadline;
     uintptr_t receiver;
     enum DarwinDisplayService service;
-    uint16_t iokit_object, iokit_matches, iokit_remaining;
+    uint16_t iokit_object;
+    uint32_t iokit_matches, iokit_remaining;
     uint32_t framebuffer_completed_swap, framebuffer_pending_swap;
     int32_t count;
     struct DarwinSemaphoreWait *waiters;

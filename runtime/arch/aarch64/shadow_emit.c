@@ -360,14 +360,22 @@ static void emit_wrapped_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, uns
     emit_vreg_epilogue(c, &wrap);
 }
 
-// Translate the effective guest address in x26, using a caller-saved temporary.
+static int64_t emit_window_base(EmitCtx *c, unsigned base, int64_t disp);
+
+// Translate the effective guest address in x26 into a host address in x26,
+// unified across chunked/linear GuestWindow and legacy fixed_window_bits modes.
 static void emit_effective_address_redirect(EmitCtx *c, uint32_t avoid) {
     unsigned tmp = 9;
-    while (avoid & (1u << tmp)) ++tmp;
+    while ((avoid & (1u << tmp)) || tmp == 26 || tmp == 27 || tmp == 28) ++tmp;
     emit(c, str_x28(tmp, FN_SCRATCH3));
-    emit_window_test(c, tmp, 26);
-    emit(c, 0xb5000040u | tmp); // cbnz past the bias
-    emit(c, 0x8b1b035au);      // add x26, x26, x27
+    if (c->window != AARCH64_WINDOW_NONE) {
+        emit(c, mov_reg64(tmp, 26));
+        (void)emit_window_base(c, tmp, 0);
+    } else {
+        emit_window_test(c, tmp, 26);
+        emit(c, 0xb5000040u | tmp); // cbnz past the bias
+        emit(c, 0x8b1b035au);      // add x26, x26, x27
+    }
     emit(c, ldr_x28(tmp, FN_SCRATCH3));
 }
 
@@ -410,7 +418,7 @@ static void emit_authenticated_load(EmitCtx *c, uint32_t insn, unsigned rn, unsi
     RegPlan plan = {0};
     plan_add(&plan, 5, rn, writeback ? RU_RW : RU_READ);
     plan_add(&plan, 0, rt, RU_WRITE);
-    if (!c->fixed_window_bits || rn == 31) {
+    if ((!c->fixed_window_bits && c->window == AARCH64_WINDOW_NONE) || rn == 31) {
         emit_wrapped_plain(c, insn, &plan);
         return;
     }
@@ -419,7 +427,7 @@ static void emit_authenticated_load(EmitCtx *c, uint32_t insn, unsigned rn, unsi
     uint32_t rewritten = rewrite_vregs(insn, &plan, &wrap);
     rn = (rewritten >> 5) & 31u;
     rt = rewritten & 31u;
-    // Authentication and writeback use the guest address. Only the memory access uses the bias.
+    // Authentication and writeback use the guest address. Only the memory access uses host translation.
     emit_vreg_prologue(c, &wrap);
     emit(c, mov_reg64(26, rn));
     emit(c, 0xdac13bfau | ((insn >> 13) & 0x400u)); // AUTDZA/AUTDZB x26
@@ -429,7 +437,7 @@ static void emit_authenticated_load(EmitCtx *c, uint32_t insn, unsigned rn, unsi
     else if (offset < 0) emit(c, 0xd100035au | ((uint32_t)-offset << 10));
     else if (offset) emit(c, 0x9100035au | ((uint32_t)offset << 10));
     if (writeback) emit(c, str_x28(26, FN_SCRATCH2));
-    emit_effective_address_redirect(c, (1u << rn) | (1u << rt));
+    emit_effective_address_redirect(c, wrap.used_mask | (1u << rn) | (1u << rt));
     emit(c, 0xf9400340u | rt); // ldr Xt, [x26]
     if (writeback) emit(c, ldr_x28(rn, FN_SCRATCH2));
     emit_vreg_epilogue(c, &wrap);

@@ -153,6 +153,7 @@ int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int 
     if (!shared) return ENOMEM;
     if (boot_darwin) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
     if (external_darwin_root) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
+    if (getenv("ELFRUN_UNSANDBOXED")) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_UNSANDBOXED;
     shared->processes.darwin_sandbox_schema = sandbox_schema;
     host_memory_unmap(shared, sizeof(*shared));
     return 0;

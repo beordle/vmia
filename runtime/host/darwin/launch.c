@@ -13,6 +13,7 @@
 
 #include "checkpoint_channel.h"
 #include "darwin_display.h"
+#include "darwin_trace.h"
 #include "instance.h"
 #include "instance_control.h"
 #include "process.h"
@@ -329,6 +330,7 @@ int instance_role(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "snapshot-darwin")) return role_snapshot_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "exec-darwin")) return role_exec_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "inspect-darwin")) return role_inspect_darwin(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "trace-darwin")) return role_trace_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "stop-darwin")) {
         if (argc != 3) {
             fputs("usage: vmia stop-darwin CONTROL_SOCKET\n", stderr);
