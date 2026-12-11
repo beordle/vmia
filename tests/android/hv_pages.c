@@ -127,6 +127,25 @@ int main(int argc, char **argv) {
     CHECK(first[7] == 0xcd);
     CHECK(*low == 0xbc && !munmap((void *)low, PAGE));
 
+    // A scheduled child can be active at the same virtual stack address as its parked parent.
+    int from_child[2], from_parent[2];
+    CHECK(!pipe(from_child) && !pipe(from_parent));
+    volatile unsigned char private_stack = 0x5c;
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        char received;
+        private_stack = 0xc5;
+        CHECK(write(from_child[1], "c", 1) == 1);
+        CHECK(read(from_parent[0], &received, 1) == 1 && received == 'p' && private_stack == 0xc5);
+        _exit(0);
+    }
+    char ready;
+    CHECK(read(from_child[0], &ready, 1) == 1 && ready == 'c' && private_stack == 0x5c);
+    CHECK(write(from_parent[1], "p", 1) == 1);
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(!close(from_child[0]) && !close(from_child[1]) && !close(from_parent[0]) && !close(from_parent[1]));
+
     int pipefd[2];
     pid_t children[CHILDREN];
     CHECK(!pipe(pipefd));
