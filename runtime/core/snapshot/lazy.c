@@ -372,6 +372,8 @@ int snapshot_lazy_add(SnapshotLazy *lazy, uint64_t start, uint64_t length,
     return snapshot_lazy_add_from(lazy, 0, start, length, source_offset, stored_length, codec, shared, sha256);
 }
 
+static int fetch_and_fill_locked(SnapshotLazy *lazy, size_t idx, int reason, int report_fatal);
+
 int snapshot_lazy_arm_all(SnapshotLazy *lazy) {
     if (!lazy || !lazy->ops || !lazy->ops->arm) return 0;
     lazy_lock(lazy);
@@ -381,6 +383,13 @@ int snapshot_lazy_arm_all(SnapshotLazy *lazy) {
         if (c->state != SNAPSHOT_CHUNK_MISSING) continue;
         err = lazy->ops->arm(lazy->host, c->start, (size_t)c->length, c->shared);
         if (err) break;
+    }
+    // Shared mappings (MAP_SHARED: e.g. libdispatch/logd firehose buffers, IOSurfaces)
+    // must be hydrated eagerly before the restore barrier opens so a later-faulting
+    // process cannot overwrite live writes made by an earlier process with stale bytes.
+    for (size_t i = 0; !err && i < lazy->count; ++i) {
+        if (lazy->chunks[i].state == SNAPSHOT_CHUNK_MISSING && lazy->chunks[i].shared)
+            err = fetch_and_fill_locked(lazy, i, 1 /* FILL_REASON_READY */, 0);
     }
     if (!err) lazy->armed = 1;
     lazy_unlock(lazy);

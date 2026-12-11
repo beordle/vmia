@@ -3168,12 +3168,14 @@ static int darwin_mach_send_channel(KernelTask *task, const DarwinHost *darwin,
     darwin_audit_token(task, envelope.audit);
     const KernelChannelPart parts[] = {{&envelope, sizeof(envelope)}, {body, length}};
     const size_t part_count = length ? 2 : 1;
+    const uint32_t send_once_reply = envelope.reply_channel;
     int result;
     if (moves.receives || moves.objects.count) {
-        const KernelChannelMessage message = {.parts = parts, .count = part_count, .objects = &moves.objects};
+        const KernelChannelMessage message = {.parts = parts, .count = part_count, .objects = &moves.objects,
+                                              .reply_channel = send_once_reply};
         result = darwin_mach_send_moves(task, port->channel, message, &moves);
     } else {
-        int error = kernel_channel_try_send(state->channels, port->channel, parts, part_count);
+        int error = kernel_channel_try_send_reply(state->channels, port->channel, parts, part_count, send_once_reply);
         result = error == -LINUX_EAGAIN ? error : error ? DARWIN_MACH_SEND_INVALID_DEST : 0;
     }
     for (uint32_t i = 0; i < moves.ool_count; ++i)
@@ -9199,6 +9201,7 @@ static int darwin_mac_syscall(KernelTask *task, const DarwinHost *darwin,
         uint64_t out_flags = 0x1ff;
         return guest_copy_out(memory, req.output_ptr, &out_flags, sizeof(out_flags)) ? -LINUX_EFAULT : 0;
     }
+    if (!strcmp(policy, "AMFI") && args[1] == 102) return 0; // LWCR constraint validation
     if (!strcmp(policy, "Quarantine") && (args[1] == 84 || args[1] == 87 || args[1] == 181)) return 0;
     if (strcmp(policy, "Quarantine") || args[1] != RESPONSIBILITY_GET) return -LINUX_ENOSYS;
     struct { int64_t pid; uint64_t out_pid, out_identity, reserved[2]; } query;
@@ -9464,7 +9467,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
            OSRELEASETYPE, IOSSUPPORTVERSION,
            PAGE_SIZE, MAXPROC, HOSTNAME, BOOTTIME, BOOTSESSIONUUID, WQ_MAX_THREADS, NETBOOT, MEMPATH,
            MEMSIZE, HW_NCPU, HW_MODEL, HW_MACHINE, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
-           PRNG_SCHED_MAX_SAMPLES };
+           PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT };
     static const int guest_mibs[][2] = {
         [OSTYPE] = {1, 1},   // CTL_KERN, KERN_OSTYPE
         [VERSION] = {1, 4},  // CTL_KERN, KERN_VERSION
@@ -9478,6 +9481,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [PRNG_RESEED] = {1, 0x10004}, // VMIA's number for kern.prng.user_reseed_count
         [PRNG_SCHED_RESEED] = {1, 0x10005}, // VMIA's number for kern.prng.scheduled_reseed_count
         [PRNG_SCHED_MAX_SAMPLES] = {1, 0x10006}, // VMIA's number for kern.prng.scheduled_reseed_max_sample_count
+        [HV_VMM_PRESENT] = {1, 0x10007}, // VMIA's number for kern.hv_vmm_present
         [NETBOOT] = {1, 40},  // CTL_KERN, KERN_NETBOOT
         [MEMPATH] = {6, 0x10000}, // VMIA's number for the dynamically assigned hw.mempath
         [MEMSIZE] = {6, 24},  // CTL_HW, HW_MEMSIZE
@@ -9503,6 +9507,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [PRNG_RESEED] = "kern.prng.user_reseed_count",
         [PRNG_SCHED_RESEED] = "kern.prng.scheduled_reseed_count",
         [PRNG_SCHED_MAX_SAMPLES] = "kern.prng.scheduled_reseed_max_sample_count",
+        [HV_VMM_PRESENT] = "kern.hv_vmm_present",
     };
     int mib[DARWIN_CTL_MAXNAME];
     size_t count = (size_t)args[1];
@@ -9596,11 +9601,13 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         } else if (i == BOOTARGS) {
             length = 1;
         } else if (i == PAGE_SIZE || i == MAXPROC || i == WQ_MAX_THREADS || i == NETBOOT ||
-                   i == PRNG_RESEED || i == PRNG_SCHED_RESEED || i == PRNG_SCHED_MAX_SAMPLES) {
+                   i == PRNG_RESEED || i == PRNG_SCHED_RESEED || i == PRNG_SCHED_MAX_SAMPLES ||
+                   i == HV_VMM_PRESENT) {
             int value = i == PAGE_SIZE ? (int)memory->page_size :
                 i == MAXPROC ? KERNEL_PID_SLOTS :
                 i == WQ_MAX_THREADS ? 512 :
                 (i == PRNG_RESEED || i == PRNG_SCHED_RESEED) ? 1 :
+                i == HV_VMM_PRESENT ? 0 :
                 i == PRNG_SCHED_MAX_SAMPLES ? 1024 : kernel_ptable_darwin_external_root(table);
             length = sizeof(value);
             memcpy(output, &value, length);
@@ -10573,7 +10580,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     case 111: case 410: // sigsuspend takes a mask value
         result.value = kernel_sigsuspend_mask(task, darwin_signal_mask((uint32_t)args[0], 0));
-        kernel_signal_wait_mask_end(task, 0);
+        kernel_signal_wait_mask_end(task, result.value);
         kernel_lock_release(task);
         break;
     case 5: case 398:                          // open, open_nocancel
