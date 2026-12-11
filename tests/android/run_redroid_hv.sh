@@ -2,6 +2,7 @@
 # ReDroid 10 ARM64 smoke check on macOS Hypervisor.framework.
 # Usage: sh tests/android/run_redroid_hv.sh VMIA REDROID_ROOTFS [VCPUS]
 # Set VMIA_ANDROID_TRACE=1 to record the shared Binder trace in the state directory.
+# Set VMIA_ANDROID_SCREENSHOT=1 to capture the display before the instance exits.
 set -eu
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
     echo 'usage: run_redroid_hv.sh VMIA REDROID_ROOTFS [VCPUS]' >&2
@@ -62,12 +63,25 @@ while [ "$i" -lt 200 ] && kill -0 "$runner" 2>/dev/null; do
     printf 'status=%s sys.boot_completed=%s\n' "$code" "$value" >>"$state/boot-completed.log"
     if [ "$code" -eq 0 ] && [ "$value" = 1 ]; then
         "$vmia" exec redroid /system/bin/getprop sys.boot_completed 2>>"$state/exec.err"
+        if [ "${VMIA_ANDROID_SCREENSHOT:-0}" = 1 ]; then
+            screen_status=0
+            timeout -s KILL 30 "$vmia" exec redroid /system/bin/screencap -p \
+                >"$state/android-screen.png" 2>>"$state/exec.err" || screen_status=$?
+            if [ "$screen_status" -eq 0 ] &&
+               [ "$(file -b --mime-type "$state/android-screen.png")" != image/png ]; then
+                screen_status=1
+            fi
+            printf 'screencap_status=%s\n' "$screen_status" >"$state/screenshot-status.log"
+            timeout -s KILL 15 "$vmia" exec redroid /system/bin/cat /proc/binder/stats \
+                >"$state/screenshot-binder-stats.log" 2>>"$state/exec.err" || true
+        fi
         if [ "${VMIA_ANDROID_TRACE:-0}" = 1 ]; then
             timeout -s KILL 15 "$vmia" exec redroid /system/bin/cat /proc/binder/stats \
                 >"$state/binder-stats.log" 2>>"$state/exec.err" || true
             timeout -s KILL 15 "$vmia" exec redroid /system/bin/cat /proc/binder/trace \
                 >"$state/binder-trace.log" 2>>"$state/exec.err" || true
         fi
+        if [ "${VMIA_ANDROID_SCREENSHOT:-0}" = 1 ] && [ "$screen_status" -ne 0 ]; then exit 1; fi
         trap - EXIT
         exit 0
     fi
