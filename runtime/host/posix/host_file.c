@@ -48,6 +48,7 @@
 typedef struct {
     int fd;
     const void *owner;
+    int (*read_owner)(const void *, int, KernelOwner *);
     KernelHostfs *hostfs; // a host directory's file: the hostfs over it (host_file_set_hostfs)
     // A pipe restored from a snapshot that recorded a guest inode owner.
     int has_pipe_owner;
@@ -837,6 +838,11 @@ void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode)
     (void)write_owner(dir, name, nofollow, needed ? &owner : NULL);
 }
 
+static int file_read_owner(void *object, KernelOwner *owner) {
+    const HostFile *file = object;
+    return file->read_owner(file->owner, file->fd, owner);
+}
+
 static int file_stat(void *object, KernelStat *out) {
     const HostFile *file = object;
     int fd = file->fd;
@@ -852,6 +858,8 @@ static int file_stat(void *object, KernelStat *out) {
     if (file->has_pipe_owner) {
         out->uid = file->pipe_uid;
         out->gid = file->pipe_gid;
+    } else if (file->read_owner && keeps_owner(host.st_mode)) {
+        kernel_owner_resolve(out, 1, file_read_owner, (void *)file);
     } else {
         host_owner_apply_at(fd, ".", 0, out);
     }
@@ -1541,6 +1549,10 @@ int host_file_open(int fd, const void *owner, const KernelBlockHooks *block, Gue
 
 void host_file_set_hostfs(GuestFdResource *resource, KernelHostfs *hostfs) {
     if (resource->ops == &host_file_ops) ((HostFile *)resource->metadata)->hostfs = hostfs;
+}
+
+void host_file_set_owner_reader(GuestFdResource *resource, int (*read)(const void *, int, KernelOwner *)) {
+    if (resource->ops == &host_file_ops) ((HostFile *)resource->metadata)->read_owner = read;
 }
 
 const void *host_file_owner(const GuestFdResource *resource) {

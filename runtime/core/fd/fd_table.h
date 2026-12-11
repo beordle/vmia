@@ -312,6 +312,7 @@ struct GuestFdResource {
     GuestFileKind kind;
     void (*close)(GuestFdResource resource);
     const KernelFileOps *ops;
+    uint32_t bind_mount_id;
 };
 
 // What fcntl's signal-driven I/O commands keep with an open file description (core/fd/fasync.h).

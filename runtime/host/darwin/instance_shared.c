@@ -158,10 +158,11 @@ static void import_exits(KernelLocalInstance *local) {
                 continue;
             int error = import_child_exit(local, &record);
             if (error == ESRCH) {
-                // Not watched: gone once the supervisor no longer has it.
+                // An in-process child has no supervisor record of its own.
+                // Check whether the host worker still belongs to the instance.
                 JobReply member;
-                error = member_job(JOB_INSTANCE_MEMBER, ids[i], &member);
-                if (error == ESRCH) darwin_instance_shared_exited(local, (int32_t)record.host, 0);
+                error = member_job(JOB_INSTANCE_HOST_MEMBER, (int32_t)record.host, &member);
+                if (!error && !member.value) darwin_instance_shared_exited(local, (int32_t)record.host, 0);
                 else if (error) retry = 1;
             } else if (error) {
                 retry = 1;

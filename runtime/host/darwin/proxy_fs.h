@@ -51,5 +51,6 @@ int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *in
 int proxy_fs_file_path(const ProxyFs *fs, int fd, char *out, size_t cap);
 int proxy_fs_file_list(const ProxyFs *fs, int fd, int *listing);
 int proxy_fs_file_chmod(const ProxyFs *fs, int fd, uint32_t mode);
+int proxy_fs_file_owner(const void *fs, int fd, KernelOwner *owner);
 
 #endif

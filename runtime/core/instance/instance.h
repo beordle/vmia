@@ -78,6 +78,7 @@ typedef struct {
 // the host's functions are NULL where no broker serves them, and the loopback network and egress
 // where the instance has none.
 typedef struct Instance Instance;
+enum { KERNEL_ASLR_BITS_DEFAULT = 24, KERNEL_ASLR_BITS_MAX = 33 };
 struct Instance {
     // Instance membership and the owners of shared objects (core/instance/process_table.h).
     // Darwin's supervisor also holds a private table for authenticated host process control
@@ -85,6 +86,7 @@ struct Instance {
     KernelProcessTable *processes;
     KernelCamera *camera;
     KernelBinder *binder;
+    _Atomic uint32_t *mmap_rnd_bits; // system-wide ASLR policy, or the default when zero
     // The GPU (core/gpu/virtgpu.h), host state of this process that the worker made: NULL where the
     // instance has none, and then there is no /dev/dri.
     struct KernelGpu *gpu;
@@ -286,6 +288,7 @@ typedef struct {
     KernelSharedSockets inet_sockets;
     KernelCamera camera;
     KernelBinder binder;
+    _Atomic uint32_t mmap_rnd_bits;
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event

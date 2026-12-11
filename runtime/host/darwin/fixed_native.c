@@ -327,12 +327,22 @@ static void fill_segment(DarwinGuestSpace *space, uint64_t guest, const ElfImage
         if (darwin_space_map(space, (void *)(uintptr_t)guest, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
                              (int)direct->host_file, (off_t)(direct->at + pages_of.offset)) != MAP_FAILED) {
             uint64_t end = pages_of.bytes;
-            if (pages_of.end > pages_of.address + end && (end & mask)) memset(pages + end, 0, (size_t)(page - (end & mask)));
+            if (pages_of.end > pages_of.address + end && (end & mask))
+                memset(darwin_space_at(space, guest + end), 0, (size_t)(page - (end & mask)));
             return;
         }
         // The zeroed pages again, which the failed map may have taken, for the copy.
         darwin_space_map(space, (void *)(uintptr_t)guest, size, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+        // Subpage mappings replace the backing pointer, not just the bytes at that pointer.
+        if (space->kind == DARWIN_SPACE_SUBPAGES) {
+            const unsigned char *bytes = file->bytes->data;
+            if (segment->offset >= delta && (segment->offset & mask) == delta)
+                guest_memory_write(&space->memory, guest, bytes + (segment->offset - delta), segment->size + delta);
+            else
+                guest_memory_write(&space->memory, guest + delta, bytes + segment->offset, segment->size);
+            return;
+        }
     }
     const unsigned char *bytes = file->bytes->data;
     if (segment->offset >= delta && (segment->offset & mask) == delta)
@@ -373,7 +383,6 @@ static const char *load_interpreter_segments(DarwinGuestSpace *space, const ElfI
         darwin_space_unmap(space, storage, top - bottom);
         return "interpreter image cannot be placed at usable address";
     }
-    unsigned char *host = darwin_space_at(space, (uintptr_t)storage);
     uint64_t load_bias = (uintptr_t)storage - bottom;
     struct Instance *instance = darwin_guest_process()->instance;
     KernelImageDirect direct;
@@ -399,7 +408,7 @@ static const char *load_interpreter_segments(DarwinGuestSpace *space, const ElfI
     uint64_t previous_end = bottom;
     for (size_t i = 0; shared && i < image->region_count; ++i) {
         if (regions[i].start.value > previous_end &&
-            mprotect(host + (previous_end - bottom), regions[i].start.value - previous_end, PROT_NONE)) {
+            darwin_space_protect(space, load_bias + previous_end, regions[i].start.value - previous_end, PROT_NONE)) {
             darwin_space_unmap(space, storage, top - bottom);
             kernel_objects_unlisted(memory, object);
             return "cannot protect the gap between interpreter segments";
@@ -408,19 +417,19 @@ static const char *load_interpreter_segments(DarwinGuestSpace *space, const ElfI
     }
     for (size_t i = 0; i < image->region_count; ++i) {
         GuestRegion *region = &regions[i];
-        unsigned char *page_bytes = host + (region->start.value - bottom);
+        uint64_t guest = load_bias + region->start.value;
         // The regions name the image where the instance does (the direct way's, or its copy's).
         if (kernel_object_valid(object)) {
             region->object = object;
             region->offset = region->start.value - bottom;
         }
-        if (!shared && mprotect(page_bytes, region->size, PROT_READ | PROT_WRITE)) {
+        if (!shared && darwin_space_protect(space, guest, region->size, PROT_READ | PROT_WRITE)) {
             darwin_space_unmap(space, storage, top - bottom);
             if (kernel_object_valid(object)) kernel_objects_unlisted(memory, object);
             return "cannot prepare interpreter segment";
         }
-        if (!shared) fill_segment(space, (uintptr_t)storage + (region->start.value - bottom), image, i, file, &direct, page);
-        if (mprotect(page_bytes, region->size, host_permissions(region->permissions))) {
+        if (!shared) fill_segment(space, guest, image, i, file, &direct, page);
+        if (darwin_space_protect(space, guest, region->size, host_permissions(region->permissions))) {
             darwin_space_unmap(space, storage, top - bottom);
             if (kernel_object_valid(object)) kernel_objects_unlisted(memory, object);
             return "cannot protect interpreter segment";
@@ -435,10 +444,10 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
                                  const ElfImage *interpreter, const KernelImageFile *interpreter_file,
                                  const char *path, size_t argc, char **argv, size_t envc, char **envp,
                                  GuestAddress *sp, GuestAddress *entry) {
-    FixedProcess *self = bind_space(space);
+    FixedProcess *self = space->kind == DARWIN_SPACE_SUBPAGES ? NULL : bind_space(space);
     GuestMemory *memory = &space->memory;
     size_t page = memory->page_size;
-    if (page != FN_PAGE_SIZE) return "fixed native engine requires 16 KiB host pages";
+    if (self && page != FN_PAGE_SIZE) return "fixed native engine requires 16 KiB guest pages";
     // Without a window a program goes in the host's own memory, but a position-independent one of a
     // process that can be snapshotted: in the checkpoint reservation, where a snapshot can take it
     // (a fixed-address one's addresses are low, where macOS keeps its own).
@@ -516,9 +525,11 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
         if (err) { free(regions); return err; }
         prog_view.entry.value += prog_bias;
         prog_view.phdr.value += prog_bias;
-        self->reservation = 0;
-        self->reservation_size = 0;
-        self->fixed_bias = 0;
+        if (self) {
+            self->reservation = 0;
+            self->reservation_size = 0;
+            self->fixed_bias = 0;
+        }
         memory->fixed_start = 0;
         memory->fixed_end = 0;
         memory->fixed_backing = NULL;
@@ -550,9 +561,9 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
             uint64_t mono_ns = (uint64_t)mono_ts.tv_sec * UINT64_C(1000000000) + (uint64_t)mono_ts.tv_nsec;
             uint64_t rt_ns = (uint64_t)rt_ts.tv_sec * UINT64_C(1000000000) + (uint64_t)rt_ts.tv_nsec;
             guest_vdso_set_clock(vdso_page, freq, cnt, mono_ns, rt_ns);
-            mprotect(vdso_page, page, PROT_READ);
+            darwin_space_protect(space, (uintptr_t)vdso_guest, page, PROT_READ);
             vdso_addr.value = (uintptr_t)vdso_guest;
-            (self->process ? self->process : darwin_guest_process())->vdso_sigreturn =
+            (self && self->process ? self->process : darwin_guest_process())->vdso_sigreturn =
                 guest_vdso_arm64_sigreturn(vdso_addr).value;
             regions[count] = (GuestRegion){.start = vdso_addr, .size = page, .permissions = GUEST_READ | GUEST_EXEC};
             memory->region_count = count + 1;
@@ -563,7 +574,7 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
 
     unsigned char *stack = darwin_space_map(space, NULL, page + FN_TRANSLATED_STACK_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (stack == MAP_FAILED ||
-        mprotect(darwin_space_at(space, (uintptr_t)stack + page), FN_TRANSLATED_STACK_SIZE, PROT_READ | PROT_WRITE))
+        darwin_space_protect(space, (uintptr_t)stack + page, FN_TRANSLATED_STACK_SIZE, PROT_READ | PROT_WRITE))
         return "cannot allocate guest stack";
     stack += page;
     memory->stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = FN_TRANSLATED_STACK_SIZE, .permissions = GUEST_READ | GUEST_WRITE};

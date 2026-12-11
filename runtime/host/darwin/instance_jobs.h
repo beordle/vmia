@@ -60,6 +60,7 @@ typedef struct InstanceJobs {
     unsigned exit_watch_count;
     uint32_t death_epoch;
     int32_t restoring;
+    int started; // the initial process received the instance's PID 1
     const HostSerialConfig *serial;
     InstanceDials *dials; // the connections it makes through the proxy; NULL: it does not dial
 } InstanceJobs;

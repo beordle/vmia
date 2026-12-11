@@ -23,7 +23,7 @@
 struct Instance;
 struct KernelFiles;
 
-enum { KERNEL_MOUNT_OPTIONS = 192 };
+enum { KERNEL_MOUNT_OPTIONS = KERNEL_MOUNT_ROOT_MAX };
 
 typedef struct {
     uint32_t id;        // 0: a free record
@@ -81,6 +81,10 @@ void kernel_mount_space_format(KernelMountSpace *space);
 // The registry: the type `name` names ("fuse" and "fuse.SUBTYPE" are one), or NULL.
 const KernelFsType *kernel_fs_type_named(const char *name, uint32_t *index);
 const KernelFsType *kernel_fs_type_at(uint32_t index);
+
+// Records an immutable directory by its originating mount and path in that filesystem.
+int kernel_mount_bind_record(KernelMountRecord *record, const KernelPath *source);
+int kernel_mount_space_remount_bind(struct Instance *instance, uint32_t id, unsigned flags);
 
 // Adds a record (prefix, type, flags, key, owner_uid and options set; id is chosen). Returns the
 // id, -EBUSY when something is mounted at that prefix already, -ENOSPC when the table is full.

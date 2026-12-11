@@ -27,9 +27,8 @@
 #include "core/event/waiter.h"
 #include "core/fs/fs.h"
 
-// Mounts in one process's table: the worker's start-up mounts and the instance's run-time ones
-// (core/fs/mount_space.h, KERNEL_RUNTIME_MOUNTS).
-enum { KERNEL_MOUNT_MAX = 24 };
+// Mounts in one process's table: the worker's start-up mounts and the instance's run-time ones.
+enum { KERNEL_MOUNT_MAX = 48, KERNEL_MOUNT_ROOT_MAX = 192 };
 
 typedef struct KernelMount {
     char prefix[64];          // where it is mounted, "/" or "/a/b"
@@ -46,6 +45,8 @@ typedef struct KernelMount {
     uint32_t runtime_id;
     uint32_t mountinfo_id; // stable across changes of the order in the table
     const struct KernelFsType *type;
+    uint32_t bind_origin;
+    char bind_root[KERNEL_MOUNT_ROOT_MAX]; // absolute path inside the source filesystem
     // Its record is gone (umount): no path leads into it any more, but the working directory
     // may still be in it, as after Linux's lazy unmount.
     int detached;
@@ -192,6 +193,7 @@ int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *
 // The mount a normalized absolute path is in, with the path below the mount's prefix; NULL when
 // no mount holds it.
 const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char *path, const char **rest);
+int kernel_files_has_bind_fd(const KernelFiles *files, uint32_t id);
 // The absolute guest path of the directory open as `fd`.
 int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t cap);
 // Makes directory `node` of `mount` the working directory, recording its path as the file system

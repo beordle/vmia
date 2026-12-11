@@ -7,6 +7,7 @@
 #include "core/task/task.h"
 #include "core/fs/fuse/fusefs.h"
 #include "core/fs/binfmt_misc.h"
+#include "core/fs/indexfs.h"
 #include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
 
@@ -15,11 +16,13 @@
 
 // ---- The registry -------------------------------------------------------------------------------
 
-static const KernelFsType *const types[] = {&kernel_fuse_fs_type, &kernel_binfmt_fs_type, &kernel_tmpfs_type};
-enum { TYPE_COUNT = sizeof(types) / sizeof(types[0]) };
+// A bind has no filesystem of its own, and cannot be selected as a filesystem type by name.
+static const KernelFsType bind_type;
+static const KernelFsType *const types[] = {&kernel_fuse_fs_type, &kernel_binfmt_fs_type, &kernel_tmpfs_type, &bind_type};
+enum { TYPE_COUNT = sizeof(types) / sizeof(types[0]), BIND_TYPE = TYPE_COUNT - 1 };
 
 const KernelFsType *kernel_fs_type_named(const char *name, uint32_t *index) {
-    for (uint32_t i = 0; i < TYPE_COUNT; ++i) {
+    for (uint32_t i = 0; i < BIND_TYPE; ++i) {
         size_t length = strlen(types[i]->name);
         // "fuse.SUBTYPE" is fuse, as Linux registers "fuse" and reads the subtype from the name.
         if (!strncmp(name, types[i]->name, length) && (!name[length] || (name[length] == '.' && name[length + 1]))) {
@@ -31,6 +34,28 @@ const KernelFsType *kernel_fs_type_named(const char *name, uint32_t *index) {
 }
 
 const KernelFsType *kernel_fs_type_at(uint32_t index) { return index < TYPE_COUNT ? types[index] : NULL; }
+
+int kernel_mount_bind_record(KernelMountRecord *record, const KernelPath *source) {
+    const KernelMount *mount = source->mount;
+    if ((mount->runtime_id && !mount->bind_origin) ||
+        (mount->ops != &kernel_indexfs_ops && mount->ops != &kernel_indexfs_serial_ops))
+        return -LINUX_EOPNOTSUPP;
+    int error = mount->ops->describe(mount->fs, source->node, (char *)record->options, sizeof(record->options));
+    if (error) return error;
+    size_t length = strlen((char *)record->options), rest = strlen(source->rest);
+    if (rest) {
+        if (length > 1) {
+            if (length + 1 >= sizeof(record->options)) return -LINUX_ENAMETOOLONG;
+            record->options[length++] = '/';
+        }
+        if (rest >= sizeof(record->options) - length) return -LINUX_ENAMETOOLONG;
+        memcpy(record->options + length, source->rest, rest + 1);
+    }
+    record->type = BIND_TYPE;
+    record->key = mount->bind_origin ? mount->bind_origin : mount->mountinfo_id;
+    record->flags = mount->flags;
+    return 0;
+}
 
 // ---- The table ----------------------------------------------------------------------------------
 
@@ -148,6 +173,26 @@ int64_t kernel_mount_space_add_at(Instance *instance, const KernelMountRecord *r
     return result;
 }
 
+int kernel_mount_space_remount_bind(Instance *instance, uint32_t id, unsigned flags) {
+    int error = lock(instance);
+    if (error) return error;
+    error = -LINUX_EINVAL;
+    for (unsigned i = 0; i < KERNEL_RUNTIME_MOUNTS; ++i) {
+        KernelMountRecord *record = &instance->mounts->records[i];
+        if (record->id != id || record->type != BIND_TYPE) continue;
+        if (!(flags & KERNEL_MOUNT_READ_ONLY)) {
+            error = -LINUX_EROFS;
+            break;
+        }
+        record->flags = flags;
+        atomic_fetch_add_explicit(&instance->mounts->generation, 1, memory_order_release);
+        error = 0;
+        break;
+    }
+    unlock(instance);
+    return error;
+}
+
 int64_t kernel_mount_space_add(Instance *instance, const KernelMountRecord *record) {
     return kernel_mount_space_add_at(instance, record, NULL);
 }
@@ -203,25 +248,45 @@ static void remove_entry(KernelFsContext *files, unsigned index) {
 }
 
 // Gives back the detached mounts that the working directory is not in.
-static void purge_detached(KernelFsContext *files) {
+static void purge_detached(KernelFiles *state) {
+    KernelFsContext *files = state->fs;
     for (unsigned i = files->mount_count; i-- > 0;) {
         KernelMount *mount = &files->mounts[i];
         if (!mount->detached || files->cwd.mount == mount || files->root.mount == mount) continue;
+        if (mount->bind_origin && kernel_files_has_bind_fd(state, mount->mountinfo_id)) continue;
         if (mount->type->keep_detached && mount->type->keep_detached(mount->fs, mount->root)) continue;
         remove_entry(files, i);
     }
 }
 
-static int seen(const KernelMountRecord *records, uint32_t id) {
+static const KernelMountRecord *seen(const KernelMountRecord *records, uint32_t id) {
     for (unsigned i = 0; i < KERNEL_RUNTIME_MOUNTS; ++i)
-        if (records[i].id == id) return 1;
-    return 0;
+        if (records[i].id == id) return &records[i];
+    return NULL;
 }
 
 static int attached(const KernelFsContext *files, uint32_t id) {
     for (unsigned i = 0; i < files->mount_count; ++i)
         if (files->mounts[i].runtime_id == id && !files->mounts[i].detached) return 1;
     return 0;
+}
+
+static int attach_bind(const KernelFsContext *files, const KernelMountRecord *record, void **fs,
+                       const KernelFsOps **ops, KernelFsNode *root) {
+    for (unsigned i = 0; i < files->mount_count; ++i) {
+        const KernelMount *source = &files->mounts[i];
+        if (source->runtime_id || source->mountinfo_id != record->key) continue;
+        KernelOpened opened = {0};
+        const char *path = (const char *)record->options + 1;
+        int error = source->ops->open(source->fs, source->root, path, KOPEN_PATH | KOPEN_DIRECTORY, 0, NULL, &opened);
+        if (!error) error = source->ops->node_of(source->fs, &opened.resource, root);
+        kernel_opened_release(&opened);
+        if (error) return error;
+        *ops = source->ops;
+        *fs = source->fs;
+        return 0;
+    }
+    return -LINUX_ENOENT;
 }
 
 int kernel_files_current(const KernelFiles *state, struct Instance *instance) {
@@ -234,7 +299,7 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
     if (!instance || !instance->mounts || !instance->processes) return;
     KernelMountSpace *space = instance->mounts;
     if (atomic_load_explicit(&space->generation, memory_order_acquire) == files->space_seen) {
-        if (!kernel_lock_files_shared(kernel_current)) purge_detached(files);
+        if (!kernel_lock_files_shared(kernel_current)) purge_detached(state);
         return;
     }
     // A call that holds the table only for reading (KSYS_LOCK_PATH) resolves in it as it is: the
@@ -251,9 +316,12 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
     // still be in one, which then stays until it moves (as a lazy unmount leaves it).
     for (unsigned i = 0; i < files->mount_count; ++i) {
         KernelMount *mount = &files->mounts[i];
-        if (mount->runtime_id && !mount->detached && !seen(records, mount->runtime_id)) mount->detached = 1;
+        if (!mount->runtime_id || mount->detached) continue;
+        const KernelMountRecord *record = seen(records, mount->runtime_id);
+        if (record) mount->flags = record->flags;
+        else mount->detached = 1;
     }
-    purge_detached(files);
+    purge_detached(state);
 
     for (unsigned i = 0; i < KERNEL_RUNTIME_MOUNTS; ++i) {
         const KernelMountRecord *record = &records[i];
@@ -264,7 +332,10 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
         KernelFsNode root = {0};
         // A record this process cannot attach is left out of its view, as the mounts of another
         // namespace are; the next change of the table tries again.
-        if (!type || type->attach(instance, record, &fs, &ops, &root)) continue;
+        if (!type) continue;
+        int error = type == &bind_type ? attach_bind(files, record, &fs, &ops, &root)
+                                      : type->attach(instance, record, &fs, &ops, &root);
+        if (error) continue;
         KernelMount *mount = kernel_files_mount(state, record->prefix, ops, fs, root, record->flags);
         if (!mount) {
             if (type->detach) type->detach(fs);
@@ -273,6 +344,10 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
         mount->runtime_id = record->id;
         mount->mountinfo_id = KERNEL_RUNTIME_MOUNT_ID_BASE + record->id;
         mount->type = type;
+        if (type == &bind_type) {
+            mount->bind_origin = record->key;
+            strcpy(mount->bind_root, (const char *)record->options);
+        }
     }
     files->space_seen = generation;
 }
