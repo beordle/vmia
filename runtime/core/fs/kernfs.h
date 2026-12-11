@@ -78,8 +78,8 @@ int kernel_generated_adopt(const KernelFsOps *fs_ops, const void *fs, struct Ins
 // Its snapshot kind (core/snapshot/snapshot.h): the text as it was opened, read as far as it was.
 extern const struct KernelSnapshotFileKind kernel_generated_snapshot_kind;
 
-typedef struct {
-    char name[64];
+typedef struct KernelDirEntry {
+    char name[256];
     uint64_t ino;
     uint8_t type; // KERNEL_DT_*
 } KernelDirEntry;
@@ -156,6 +156,7 @@ int32_t kernel_procfs_process_directory(const GuestFdResource *file, uint64_t *i
 
 typedef struct {
     GuestFdTable *files;
+    struct KernelTmpFs *storage;
     KernelSerialDevices serial;
     // /dev/tty: opens terminal `terminal` (a device number, KernelFileOps.terminal), the caller's
     // controlling terminal in the process table, with `kflags` (O_NOCTTY added): 0, or -ENXIO when

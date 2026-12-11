@@ -64,6 +64,7 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
         context->root.mount = old_root + 1;
     KernelMount *mount = &context->mounts[index];
     *mount = (KernelMount){.ops = ops, .fs = fs, .root = root, .flags = flags, .prefix_length = (uint32_t)strlen(prefix)};
+    mount->mountinfo_id = ++context->next_mountinfo_id;
     strcpy(mount->prefix, prefix);
     context->prefix_lengths |= (uint64_t)1 << (mount->prefix_length % 64);
     if (!strcmp(prefix, "/") && !context->cwd.mount) {
@@ -319,9 +320,9 @@ static int enter_root(Resolve *at) {
 // is compared (KernelFsContext.prefix_lengths): most components cost one bit test.
 static const KernelMount *mount_at(const KernelFsContext *files, const char *path, size_t length) {
     if (!(files->prefix_lengths >> (length % 64) & 1)) return NULL;
-    for (unsigned i = 0; i < files->mount_count; ++i) {
+    for (unsigned i = files->mount_count; i-- > 0;) {
         const KernelMount *mount = &files->mounts[i];
-        if (mount->prefix_length == length && !memcmp(mount->prefix, path, length)) return mount;
+        if (!mount->detached && mount->prefix_length == length && !memcmp(mount->prefix, path, length)) return mount;
     }
     return NULL;
 }
@@ -330,7 +331,8 @@ static const KernelMount *mount_at(const KernelFsContext *files, const char *pat
 // system that holds it has no such directory.
 static int leads_to_mount(const KernelFsContext *files, const char *path) {
     for (unsigned i = 0; i < files->mount_count; ++i) {
-        const char *below = kernel_path_below(files->mounts[i].prefix, path);
+        const KernelMount *mount = &files->mounts[i];
+        const char *below = mount->detached ? NULL : kernel_path_below(mount->prefix, path);
         if (below && *below) return 1;
     }
     return 0;
@@ -510,7 +512,7 @@ static int go_up(Resolve *at) {
             return descend_path(at, inside + 1);
         }
     }
-    if (!strcmp(at->mount->prefix, "/")) return enter_mount(at, at->mount); // the root's ".." is the root
+    if (at->mount->detached || !strcmp(at->mount->prefix, "/")) return enter_mount(at, at->mount);
     // Out of the mount, into the directory it covers.
     char parent[KERNEL_PATH_MAX];
     strcpy(parent, at->mount->prefix);
@@ -682,7 +684,7 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         int last = at->walk.last, slash = last && *at->walk.cursor == '/';
         if (last) *trailing = slash;
         if (extend(at, name, at->walk.length)) return -LINUX_ENAMETOOLONG;
-        const KernelMount *mount = mount_at(at->files, at->absolute, at->candidate_length);
+        const KernelMount *mount = at->mount->detached ? NULL : mount_at(at->files, at->absolute, at->candidate_length);
         if (mount) {
             // A mount covers whatever its directory holds, or does not hold.
             if ((error = enter_mount(at, mount))) return error;
@@ -776,7 +778,8 @@ static void resolve_give(Resolve *at) {
     free(at);
 }
 
-int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out) {
+static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out,
+                        char *absolute, size_t cap) {
     out->mount = NULL;
     out->node = (KernelFsNode){0};
     out->node_owned = out->trailing_slash = out->has_id = out->has_status = out->whole = 0;
@@ -829,6 +832,10 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
         out->trailing_slash = length && path[length - 1] == '/';
         error = walk_path(at, path, flags, &out->trailing_slash);
     }
+    if (!error && absolute) {
+        if (at->absolute_length >= cap) error = -LINUX_ENAMETOOLONG;
+        else memcpy(absolute, at->absolute, at->absolute_length + 1);
+    }
     if (!error) {
         out->mount = at->mount;
         out->node = at->here.node;
@@ -856,6 +863,15 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
     }
     resolve_give(at);
     return error;
+}
+
+int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out) {
+    return resolve_path(files, dirfd, path, flags, out, NULL, 0);
+}
+
+int kernel_path_resolve_absolute(KernelFiles *files, const char *path, unsigned flags, KernelPath *out,
+                                  char *absolute, size_t cap) {
+    return resolve_path(files, KERNEL_AT_FDCWD, path, flags, out, absolute, cap);
 }
 
 void kernel_path_release(KernelPath *path) {
@@ -886,6 +902,15 @@ int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t ca
     return error;
 }
 
+static void drop_cwd(KernelFsContext *files) {
+    if (files->cwd.dentry) kernel_dcache_put(files->cwd.dentry);
+    else if (files->cwd.node_owned) release_node(files->cwd.mount, files->cwd.node);
+    if (files->cwd_file) guest_file_release(files->cwd_file);
+    files->cwd_file = NULL;
+    files->cwd.dentry = NULL;
+    files->cwd.node_owned = 0;
+}
+
 int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsNode node, int owned) {
     KernelFsContext *context = files->fs;
     char path[KERNEL_PATH_MAX];
@@ -894,8 +919,22 @@ int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsN
         if (owned) release_node(mount, node);
         return error;
     }
-    if (context->cwd.dentry) kernel_dcache_put(context->cwd.dentry);
-    else if (context->cwd.node_owned) release_node(context->cwd.mount, context->cwd.node);
+    GuestFileDescription *pin = NULL;
+    if (mount->type && mount->type->busy) {
+        // A directory on a runtime superblock must survive lazy unmount even with no user FD.
+        KernelOpened opened;
+        error = mount->ops->open(mount->fs, node, "", KOPEN_PATH | KOPEN_DIRECTORY, 0, NULL, &opened);
+        if (!error) {
+            pin = opened.existing ? opened.existing : guest_file_create(files->table, opened.resource);
+            if (!pin) error = -LINUX_ENOMEM;
+        }
+        if (error) {
+            if (owned) release_node(mount, node);
+            return error;
+        }
+    }
+    drop_cwd(context);
+    context->cwd_file = pin;
     context->cwd = (KernelCwd){.mount = mount, .node = node, .node_owned = owned};
     strcpy(context->cwd.path, path);
     return 0;
@@ -905,8 +944,8 @@ int kernel_files_cwd_name(const KernelFiles *files, char *out, size_t size) {
     const KernelFsContext *context = files->fs;
     if (!context->cwd.mount || context->root_unavailable) return -LINUX_ENOENT;
     const char *name = context->cwd.path;
-    const char *prefix = "";
-    if (context->root.mount) {
+    const char *prefix = context->cwd.mount->detached ? "(unreachable)" : "";
+    if (context->root.mount && !context->cwd.mount->detached) {
         char root[KERNEL_PATH_MAX];
         int error = may_use(context->root.mount->ops);
         if (!error) error = absolute_path(context->root.mount, context->root.node, root, sizeof(root));
@@ -1047,8 +1086,10 @@ static void close_file(GuestFdTable *table, const GuestFileDescription *file) {
 // The open file descriptions of `table` whose ops have fork_prepare (`prepare`) or after_fork, each
 // once: sorted by address, a repeat is skipped. NULL without memory. Every fork pays for it twice,
 // so it looks at the descriptors in use only.
-static GuestFileDescription **descriptions_with(GuestFdTable *table, int prepare, size_t *count) {
-    size_t used = 0;
+static GuestFileDescription **descriptions_with(const KernelFiles *files, int prepare, size_t *count) {
+    GuestFdTable *table = files->table;
+    GuestFileDescription *cwd = files->fs->cwd_file;
+    size_t used = cwd != NULL;
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) ++used;
     GuestFileDescription **found = malloc((used ? used : 1) * sizeof(*found));
     if (!found) return NULL;
@@ -1058,6 +1099,10 @@ static GuestFileDescription **descriptions_with(GuestFdTable *table, int prepare
         const GuestFdResource *resource = guest_file_resource(file);
         const KernelFileOps *ops = resource ? resource->ops : NULL;
         if (ops && (prepare ? ops->fork_prepare != NULL : ops->after_fork != NULL)) found[total++] = file;
+    }
+    if (cwd) {
+        const KernelFileOps *ops = guest_file_resource(cwd)->ops;
+        if (ops && (prepare ? ops->fork_prepare != NULL : ops->after_fork != NULL)) found[total++] = cwd;
     }
     qsort(found, total, sizeof(*found), by_address);
     size_t unique = 0;
@@ -1069,7 +1114,7 @@ static GuestFileDescription **descriptions_with(GuestFdTable *table, int prepare
 
 int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo) {
     size_t count;
-    GuestFileDescription **found = descriptions_with(files->table, 1, &count);
+    GuestFileDescription **found = descriptions_with(files, 1, &count);
     if (!found) {
         if (!undo) return -LINUX_ENOMEM;
         // Rollback must work under memory pressure too. Visit each description by its first fd.
@@ -1081,6 +1126,10 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo) {
             int first = guest_fd_next(table, 0);
             while (guest_fd_file(table, first) != file) first = guest_fd_next(table, first + 1);
             if (first == fd) resource->ops->fork_prepare(resource->metadata, child, 1);
+        }
+        if (files->fs->cwd_file) {
+            const GuestFdResource *cwd = guest_file_resource(files->fs->cwd_file);
+            if (cwd->ops && cwd->ops->fork_prepare) cwd->ops->fork_prepare(cwd->metadata, child, 1);
         }
         return 0;
     }
@@ -1107,12 +1156,20 @@ void kernel_files_after_fork(KernelFiles *files, int in_child) {
     GuestFdTable *table = files->table;
     if (in_child) guest_fd_table_forked(table); // position locks another thread of the parent held
     size_t count;
-    GuestFileDescription **found = descriptions_with(table, 0, &count);
+    GuestFileDescription **found = descriptions_with(files, 0, &count);
     if (!found) return;
     for (size_t index = 0; index < count; ++index) {
         GuestFileDescription *file = found[index];
         const GuestFdResource *resource = guest_file_resource(file);
-        if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child) close_file(table, file);
+        if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child) {
+            if (file == files->fs->cwd_file) {
+                drop_cwd(files->fs);
+                const KernelMount *mount = root_mount(files->fs);
+                if (mount) kernel_files_set_cwd(files, mount, mount->root, 0);
+            } else {
+                close_file(table, file);
+            }
+        }
     }
     free(found);
 }
@@ -1158,12 +1215,6 @@ static const KernelMount *same_entry(const KernelFsContext *from, KernelFsContex
 }
 
 // Lets go of what the working directory holds.
-static void drop_cwd(KernelFsContext *files) {
-    if (files->cwd.dentry) kernel_dcache_put(files->cwd.dentry);
-    else if (files->cwd.node_owned) release_node(files->cwd.mount, files->cwd.node);
-    files->cwd.dentry = NULL;
-    files->cwd.node_owned = 0;
-}
 
 int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTable *table, int share) {
     const KernelFsContext *source = files->fs;
@@ -1180,13 +1231,30 @@ int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTa
     copy->cwd = source->cwd;
     copy->root_unavailable = source->root_unavailable;
     copy->prefix_lengths = source->prefix_lengths;
-    // The copy reattaches instance mounts when it next resolves a path.
+    copy->next_mountinfo_id = source->next_mountinfo_id;
+    // The startup entries have process-local pointers. Attach this context's instance mounts
+    // before copying its cwd and root.
     for (unsigned i = 0; i < source->mount_count; ++i)
         if (!source->mounts[i].runtime_id) copy->mounts[copy->mount_count++] = source->mounts[i];
     for (unsigned i = 0; i < copy->mount_count; ++i)
         copy->mounts[i].fallback = same_entry(source, copy, copy->mounts[i].fallback);
+    if (kernel_current && kernel_current->process)
+        kernel_files_sync(child, kernel_current->process->instance);
     copy->cwd.mount = same_entry(source, copy, source->cwd.mount);
-    if (copy->cwd.mount && source->cwd.dentry) {
+    if (!copy->cwd.mount && source->cwd_file && source->cwd.mount->detached) {
+        const KernelMount *old = source->cwd.mount;
+        KernelMount *mount = kernel_files_mount(child, old->prefix, old->ops, old->fs, old->root, old->flags);
+        if (mount) {
+            mount->runtime_id = old->runtime_id;
+            mount->type = old->type;
+            mount->detached = 1;
+            copy->cwd.mount = mount;
+        }
+    }
+    if (copy->cwd.mount && source->cwd_file) {
+        copy->cwd_file = guest_file_retain(source->cwd_file);
+        if (source->cwd.dentry) kernel_dcache_hold(source->cwd.dentry);
+    } else if (copy->cwd.mount && source->cwd.dentry) {
         kernel_dcache_hold(source->cwd.dentry);
     } else if (!copy->cwd.mount || source->cwd.node_owned) {
         // A node only its file system can copy, or a mount the copy attaches anew: the same

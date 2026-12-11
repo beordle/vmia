@@ -36,12 +36,20 @@ typedef struct {
     unsigned char options[KERNEL_MOUNT_OPTIONS]; // the type's own, parsed
 } KernelMountRecord;
 
+typedef struct {
+    uint32_t group;   // 0: empty, UINT32_MAX: unbindable, otherwise a shared peer group
+    uint32_t id;      // mountinfo id, stable in the namespace
+} KernelMountPeer;
+
+typedef enum { KERNEL_PROP_PRIVATE, KERNEL_PROP_SHARED, KERNEL_PROP_UNBINDABLE } KernelMountPropagation;
+
 typedef struct KernelMountSpace {
     _Atomic uint32_t lock;       // kernel_ptable_lock_word
     _Atomic uint32_t generation; // moves with every mount and umount
     uint32_t last_id;
-    uint32_t reserved;
+    uint32_t last_group;
     KernelMountRecord records[KERNEL_RUNTIME_MOUNTS];
+    KernelMountPeer peers[KERNEL_MOUNT_MAX];
 } KernelMountSpace;
 
 // A type of file system mount(2) can make. `mount` checks mount(2)'s `data` (the options
@@ -62,6 +70,8 @@ typedef struct KernelFsType {
     int (*attach)(struct Instance *instance, const KernelMountRecord *record, void **fs, const KernelFsOps **ops,
                   KernelFsNode *root);
     void (*detach)(void *fs);
+    int (*busy)(struct Instance *instance, const KernelMountRecord *record);
+    int (*keep_detached)(void *fs, KernelFsNode root);
 } KernelFsType;
 
 // Formats zeroed memory as an empty table: writes its generation only (core/instance/instance.h, "Zeroed is
@@ -75,6 +85,12 @@ const KernelFsType *kernel_fs_type_at(uint32_t index);
 // Adds a record (prefix, type, flags, key, owner_uid and options set; id is chosen). Returns the
 // id, -EBUSY when something is mounted at that prefix already, -ENOSPC when the table is full.
 int64_t kernel_mount_space_add(struct Instance *instance, const KernelMountRecord *record);
+int64_t kernel_mount_space_add_at(struct Instance *instance, const KernelMountRecord *record,
+                                  const KernelMount *parent);
+int kernel_mount_space_propagation(struct Instance *instance, const KernelFiles *files, const KernelMount *target,
+                                   int recursive, KernelMountPropagation propagation);
+void kernel_mount_space_groups(struct Instance *instance, const KernelFiles *files, uint32_t *groups);
+enum { KERNEL_MOUNTNS_INODE = 4026531840u, KERNEL_RUNTIME_MOUNT_ID_BASE = 65536u };
 // Removes the record mounted at `prefix` and copies it to `out`: 0 or -EINVAL (nothing mounted there).
 int kernel_mount_space_remove(struct Instance *instance, const char *prefix, KernelMountRecord *out);
 // The record mounted at `prefix`: 0 or -EINVAL.

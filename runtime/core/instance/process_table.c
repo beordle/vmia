@@ -1,6 +1,7 @@
 // The process table (process_table.h): records found by id, one lock, and Linux's rules for
 // fork, exit, wait, reparenting, process groups, sessions and controlling terminals.
 
+#include "core/fs/mount_space.h"
 #include "core/instance/process_table.h"
 #include "core/linux_errno.h"
 #include "core/event/park.h"
@@ -2154,6 +2155,9 @@ int kernel_ptable_ns_file_relative_locked(KernelProcessTable *table, const Kerne
             return ns_file_open(table, &relative, id);
         }
         relative.target = ns ? ns->owner : 0;
+    } else if (file->kind == KERNEL_MOUNTNS_HANDLE) {
+        if (parent) return -LINUX_EINVAL;
+        relative.target = 0; // the instance's sole mount namespace belongs to its root user namespace
     } else {
         const KernelUserNamespace *ns = kernel_userns_find(store, file->target);
         if (!ns) return -LINUX_EPERM;
@@ -2175,12 +2179,15 @@ int kernel_ptable_open_userns_file(KernelProcessTable *table, int32_t pid, const
         file.uid = record->cred.euid;
         file.gid = record->cred.egid;
         result = 0;
-        if (file.kind == KERNEL_USERNS_HANDLE || file.kind == KERNEL_PIDNS_HANDLE) {
+        if (file.kind == KERNEL_USERNS_HANDLE || file.kind == KERNEL_PIDNS_HANDLE || file.kind == KERNEL_MOUNTNS_HANDLE) {
             result = userns_target(table, record, &file.opener);
             if (file.kind == KERNEL_PIDNS_HANDLE) {
                 file.target = 0;
                 file.pid_target = record->pid_namespace;
                 file.ino = kernel_pidns_ino(file.pid_target);
+            } else if (file.kind == KERNEL_MOUNTNS_HANDLE) {
+                file.target = 0;
+                file.ino = KERNEL_MOUNTNS_INODE;
             } else file.ino = kernel_userns_ino(file.target);
             file.uid = file.gid = 0;
         }

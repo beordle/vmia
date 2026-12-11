@@ -877,13 +877,11 @@ static int64_t sys_symlinkat(KernelFiles *files, const GuestMemory *memory, cons
     return error;
 }
 
-static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
-    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
-    if (!resource) return -LINUX_EBADF;
+static int chmod_open_file(const GuestFdResource *resource, uint32_t mode) {
     if (!resource->ops || !resource->ops->chmod) return -LINUX_EPERM;
-    uint32_t mode = (uint32_t)args[1] & 07777;
     KernelStat status;
     if (resource->ops->stat && !resource->ops->stat(resource->metadata, &status)) {
+        if ((status.mode & MODE_TYPE) == MODE_LINK) return -LINUX_EOPNOTSUPP;
         int error = kernel_cred_may_chmod(caller(), &status, &mode);
         if (error) return error;
     }
@@ -891,6 +889,14 @@ static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
     if (!error && resource->ops->stat && !resource->ops->stat(resource->metadata, &status))
         kernel_files_file_changed(&status);
     return error;
+}
+
+static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
+    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+    if (!resource) return -LINUX_EBADF;
+    if (resource->ops && resource->ops->get_flags && (resource->ops->get_flags(resource->metadata) & KOPEN_PATH))
+        return -LINUX_EBADF;
+    return chmod_open_file(resource, (uint32_t)args[1] & 07777);
 }
 
 // fchmodat2(dirfd, path, mode, flags); fchmodat and chmod come with flags 0.
@@ -901,8 +907,10 @@ static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const
     char name[KERNEL_PATH_MAX];
     int error = guest_copy_string(memory, args[1], name, sizeof(name));
     if (error) return error;
-    if (!*name && (flags & KERNEL_AT_EMPTY_PATH) && (int)args[0] != KERNEL_AT_FDCWD)
-        return sys_fchmod(files, (const uint64_t[6]){args[0], mode});
+    if (!*name && (flags & KERNEL_AT_EMPTY_PATH) && (int)args[0] != KERNEL_AT_FDCWD) {
+        const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+        return resource ? chmod_open_file(resource, mode) : -LINUX_EBADF;
+    }
     KernelPath path;
     error = kernel_path_resolve(files, (int)args[0], name,
                                 (flags & KERNEL_AT_EMPTY_PATH ? KERNEL_PATH_EMPTY_OK : 0) |
@@ -911,6 +919,13 @@ static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const
     if (error) return error;
     const KernelMount *mount = path.mount;
     int nofollow = (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash;
+    KernelOpened opened;
+    if (!nofollow && magic_link_open(&path, &opened)) {
+        error = chmod_open_file(kernel_opened_resource(&opened), mode);
+        kernel_opened_release(&opened);
+        kernel_path_release(&path);
+        return error;
+    }
     KernelStat status;
     if (read_only(&path)) error = -LINUX_EROFS;
     // A symbolic link's mode cannot change, as on Linux.
@@ -1849,8 +1864,6 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
 
 // ---- Extended attributes ------------------------------------------------------------------------
 
-enum { XATTR_NAME_MAX = 255, XATTR_SIZE_MAX = 65536, XATTR_CREATE = 1, XATTR_REPLACE = 2 };
-
 // The file an xattr call names (args[0] and args[5], KFILE_XATTR_*). A descriptor is named by the
 // path its mount describes it by (KernelFsOps.describe_file): one no mount describes has none.
 static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], KernelPath *path,
@@ -1866,25 +1879,26 @@ static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint6
     } else if ((error = guest_copy_string(memory, args[0], name, sizeof(name)))) {
         return error;
     }
-    return kernel_path_resolve(files, KERNEL_AT_FDCWD, name, 0, path);
+    return kernel_path_resolve(files, KERNEL_AT_FDCWD, name, *nofollow ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW, path);
 }
 
 static int xattr_name(const GuestMemory *memory, uint64_t address, char *out) {
-    int error = guest_copy_string(memory, address, out, XATTR_NAME_MAX + 1);
+    int error = guest_copy_string(memory, address, out, KXATTR_NAME_MAX + 1);
     if (error == -LINUX_ENAMETOOLONG || (!error && !*out)) return -LINUX_ERANGE;
     return error;
 }
 
 static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6]) {
-    char name[XATTR_NAME_MAX + 1] = "";
+    char name[KXATTR_NAME_MAX + 1] = "";
     int error = op == KFILE_LISTXATTR ? 0 : xattr_name(memory, args[1], name);
     if (error) return error;
     // Where the value or list goes or comes from, and its size.
     uint64_t address = op == KFILE_LISTXATTR ? args[1] : args[2];
     size_t size = (size_t)(op == KFILE_LISTXATTR ? args[2] : args[3]);
-    if (op == KFILE_SETXATTR && size > XATTR_SIZE_MAX) return -LINUX_E2BIG;
-    if (op == KFILE_SETXATTR && (args[4] & ~(uint64_t)(XATTR_CREATE | XATTR_REPLACE))) return -LINUX_EINVAL;
-    if (op != KFILE_SETXATTR && size > XATTR_SIZE_MAX) size = XATTR_SIZE_MAX;
+    if (op == KFILE_SETXATTR && size > KXATTR_VALUE_MAX) return -LINUX_E2BIG;
+    if (op == KFILE_SETXATTR && (args[4] & ~(uint64_t)(KXATTR_CREATE | KXATTR_REPLACE)))
+        return -LINUX_EINVAL;
+    if (op != KFILE_SETXATTR && size > KXATTR_VALUE_MAX) size = KXATTR_VALUE_MAX;
     unsigned char *buffer = op == KFILE_REMOVEXATTR ? NULL : malloc(size ? size : 1);
     if (op != KFILE_REMOVEXATTR && !buffer) return -LINUX_ENOMEM;
     if (op == KFILE_SETXATTR && size && get(memory, address, buffer, size)) {
@@ -1896,6 +1910,20 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
         free(buffer);
         return op == KFILE_GETXATTR ? -LINUX_ENODATA : -LINUX_EPERM;
     }
+    int64_t result = -LINUX_EOPNOTSUPP;
+    if (args[5] == KFILE_XATTR_FD) {
+        const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+        if (!resource) {
+            free(buffer);
+            return -LINUX_EBADF;
+        }
+        if (resource->ops && resource->ops->xattr) {
+            KernelXattrOperation operation = op == KFILE_SETXATTR ? KXATTR_SET : op == KFILE_GETXATTR ? KXATTR_GET
+                                           : op == KFILE_LISTXATTR ? KXATTR_LIST : KXATTR_REMOVE;
+            result = resource->ops->xattr(resource->metadata, operation, name, buffer, size, (unsigned)args[4]);
+            goto done;
+        }
+    }
     KernelPath path;
     int nofollow;
     error = xattr_file(files, memory, args, &path, &nofollow);
@@ -1905,7 +1933,6 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
     }
     const KernelFsOps *ops = path.mount->ops;
     void *fs = path.mount->fs;
-    int64_t result = -LINUX_EOPNOTSUPP;
     switch (op) {
     case KFILE_SETXATTR:
         if (read_only(&path)) result = -LINUX_EROFS;
@@ -1923,6 +1950,7 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
         break;
     }
     kernel_path_release(&path);
+done:
     if (result > 0 && size && (op == KFILE_GETXATTR || op == KFILE_LISTXATTR)) {
         if ((size_t)result > size) result = -LINUX_ERANGE;
         else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;

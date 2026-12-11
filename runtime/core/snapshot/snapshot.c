@@ -573,6 +573,7 @@ static void put_header(KernelSnapshotSave *save, SnapshotWriter *out) {
 static KernelTmpFs *tmpfs_of(const KernelFiles *files, unsigned index) {
     const KernelMount *mount = &files->fs->mounts[index];
     if (mount->ops == &kernel_tmpfs_ops) return mount->fs;
+    if (mount->ops == &kernel_devfs_ops) return ((KernelDevFs *)mount->fs)->storage;
     if (mount->ops == &kernel_overlayfs_ops) {
         const KernelOverlayFs *overlay = mount->fs;
         if (overlay->count && overlay->layers[0].ops == &kernel_tmpfs_ops) return overlay->layers[0].fs;
@@ -1215,8 +1216,12 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
                     type ? type->name : "runtime", record.prefix);
     }
     const KernelFiles *files = save->files;
+    uint32_t groups[KERNEL_MOUNT_MAX];
+    kernel_mount_space_groups(save->process->instance, files, groups);
     for (unsigned i = 0; i < files->fs->mount_count; ++i) {
         const KernelMount *mount = &files->fs->mounts[i];
+        if (groups[i]) return FAIL(save, -LINUX_ENOTSUP, "mount propagation on %s is not saved", mount->prefix);
+        if (mount->detached) return FAIL(save, -LINUX_ENOTSUP, "detached mounts are not saved");
         KernelFsSnapshot what = {0};
         if (!mount->ops->snapshot)
             return FAIL(save, -LINUX_ENOTSUP, "the file system mounted at %s cannot be saved: its kind has no snapshot",

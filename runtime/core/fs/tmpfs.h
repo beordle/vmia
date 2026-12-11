@@ -42,6 +42,15 @@ struct GuestMemory;
 #include "core/instance/instance_limits.h"
 #include "core/instance/slot_pool.h"
 
+#ifndef HOST_TMPFS_MOUNTS
+#define HOST_TMPFS_MOUNTS 32
+#endif
+
+#ifndef HOST_TMPFS_XATTRS
+#define HOST_TMPFS_XATTRS 2048
+#define HOST_TMPFS_XATTR_BYTES (512 * 1024)
+#endif
+
 #ifndef HOST_ASHMEM_RANGES
 #define HOST_ASHMEM_RANGES 1024
 #endif
@@ -60,10 +69,12 @@ enum {
     KERNEL_TMPFS_NODES = HOST_TMPFS_NODES,
     KERNEL_TMPFS_ENTRIES = HOST_TMPFS_ENTRIES,
     // tmpfs mounts of one store, each by its name (kernel_tmpfs_attach).
-    KERNEL_TMPFS_MOUNTS = 8,
+    KERNEL_TMPFS_MOUNTS = HOST_TMPFS_MOUNTS,
     KERNEL_TMPFS_MOUNT_NAME = 32,
     KERNEL_TMPFS_MAGIC = 0x53504d54, // "TMPS"
-    KERNEL_TMPFS_VERSION = 4,
+    KERNEL_TMPFS_VERSION = 5,
+    KERNEL_TMPFS_XATTRS = HOST_TMPFS_XATTRS,
+    KERNEL_TMPFS_XATTR_BYTES = HOST_TMPFS_XATTR_BYTES,
     KERNEL_ASHMEM_RANGES = HOST_ASHMEM_RANGES,
 };
 
@@ -80,6 +91,7 @@ typedef struct {
     uint32_t subdirectories;
     uint32_t next_free;      // free list, or the list of memfds held only by a mapping
     uint32_t seals;
+    uint32_t xattrs;         // number of extended attributes this inode owns
     uint8_t memfd;
     uint8_t linkable;        // open(O_TMPFILE) without O_EXCL made it, and no link yet (I_LINKABLE)
     uint8_t ashmem;          // ashmem protection mask, plus bit 3 when this node is ashmem
@@ -114,6 +126,10 @@ typedef struct {
     uint32_t device;                    // st_dev (an anonymous device: major 0, this minor)
     uint64_t inodes;                    // nodes that exist, for statfs
     uint64_t bytes;                     // what the objects of its files hold, for statfs
+    uint64_t max_bytes, max_inodes;      // optional superblock limits (0: no per-mount limit)
+    uint32_t flags;                      // KERNEL_MOUNT_*, for operations on open files
+    int runtime;                        // mounted with mount(2)
+    int retired;                        // removed from the namespace, possibly still open
 } KernelTmpMount;
 
 typedef struct {
@@ -135,6 +151,12 @@ typedef struct {
     uint32_t purged;
 } KernelAshmemRange;
 
+typedef struct {
+    uint32_t node;            // zero when the entry is free
+    uint32_t offset, size;    // value in the packed byte area
+    char name[KXATTR_NAME_MAX + 1];
+} KernelTmpXattr;
+
 typedef struct KernelTmpStore {
     uint32_t magic, version, size, reserved;
     _Atomic uint32_t lock;
@@ -144,13 +166,16 @@ typedef struct KernelTmpStore {
     uint32_t used_nodes, used_entries; // records above these were never used
     uint32_t mapped_only;    // memfd nodes retained after the last FD reference
     uint32_t reserved2;
-    uint64_t next_ino, next_object;
+    uint64_t next_ino, next_object, next_mount;
     KernelTmpMount mounts[KERNEL_TMPFS_MOUNTS];
     KernelTmpNodeRecord nodes[KERNEL_TMPFS_NODES];
     KernelTmpEntryRecord entries[KERNEL_TMPFS_ENTRIES];
     KERNEL_SLOT_POOL_STORAGE(description_pool, KERNEL_TMPFS_DESCRIPTIONS);
     KernelTmpDescription descriptions[KERNEL_TMPFS_DESCRIPTIONS];
     KernelAshmemRange ashmem_ranges[KERNEL_ASHMEM_RANGES];
+    uint32_t xattr_bytes;
+    KernelTmpXattr xattrs[KERNEL_TMPFS_XATTRS];
+    unsigned char xattr_values[KERNEL_TMPFS_XATTR_BYTES];
 } KernelTmpStore;
 
 // Formats zeroed memory as an empty store: it touches only the header, so that the records cost
@@ -186,6 +211,9 @@ typedef struct KernelTmpFs {
 // (the last component of a path given straight to it) stays inside it: an absolute target starts
 // from its root, and ".." stops there.
 extern const KernelFsOps kernel_tmpfs_ops;
+extern const struct KernelFsType kernel_tmpfs_type;
+struct KernelDirEntry;
+int kernel_tmpfs_list_root(KernelTmpFs *fs, struct KernelDirEntry **entries, size_t *count);
 extern const struct KernelFifoInodeOps kernel_tmpfs_fifo_inodes;
 
 // A tmpfs of this process's own, in a store of its own. 0 or a negative Linux errno.

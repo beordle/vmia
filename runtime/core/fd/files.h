@@ -44,6 +44,7 @@ typedef struct KernelMount {
     // A mount the instance's mount namespace made at run time (core/fs/mount_space.h): its record's
     // id, and the type that attached its file system; 0 and NULL for the worker's own mounts.
     uint32_t runtime_id;
+    uint32_t mountinfo_id; // stable across changes of the order in the table
     const struct KernelFsType *type;
     // Its record is gone (umount): no path leads into it any more, but the working directory
     // may still be in it, as after Linux's lazy unmount.
@@ -77,10 +78,12 @@ typedef struct KernelFsContext {
     KernelCwd cwd;
     KernelCwd root; // the retained directory set by chroot, or the mount namespace root
     GuestFileDescription *root_file;
+    GuestFileDescription *cwd_file; // runtime mount backing the working directory
     int root_unavailable; // failure to duplicate a rooted mount must fail closed
     uint32_t umask;
     // The generation of the instance's mount namespace this table last took in (kernel_files_sync).
     uint32_t space_seen;
+    uint32_t next_mountinfo_id;
     // Bit (n % 64) is set when a mount's prefix is (or was) n bytes long: a walk looks for a
     // mount at a path only when its bit is set (one test per component, core/fd/files.c).
     uint64_t prefix_lengths;
@@ -239,6 +242,9 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo);
 // it is written. KERNEL_RESTART_EXCLUSIVE when it leads into a mount the call may not use (see
 // above), with nothing to release.
 int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out);
+// Also returns the path walked, in the instance's root coordinates. Do not pass KERNEL_PATH_WHOLE.
+int kernel_path_resolve_absolute(KernelFiles *files, const char *path, unsigned flags, KernelPath *out,
+                                  char *absolute, size_t cap);
 void kernel_path_release(KernelPath *path);
 // After a call that changed the entry `path` names (made, removed or renamed it, or changed its
 // mode, owner or attributes), once its file system made the change: what the directory entry
