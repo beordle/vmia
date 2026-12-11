@@ -2,7 +2,7 @@
 
 **One user-mode Linux kernel, one snapshot format: run unmodified Linux ELF programs on Linux, macOS, Windows, iOS, browsers (WebAssembly), and 8 MiB ESP32-S3 — freeze any live process into a snapshot and lazily resume it across operating systems or inside a plain browser tab, with no container runtime and no root.**
 
-VMIA translates guest machine code (or runs natively via Apple `Hypervisor.framework` on macOS Apple Silicon with `--engine hv`) and implements Linux's system calls itself on top of the host, so an unmodified Linux ELF, its dynamic linker, and its root file system run as an ordinary user process. Because VMIA owns the entire Linux state of the guest, a running process behaves like an **Actor**: freeze it into a snapshot at any time, store it on object storage (S3/COS), and lazily resume it page-by-page on another OS, inside a browser, or on an edge device.
+VMIA translates guest machine code through its **[Hybrid Shadow Engine](docs/hybrid-shadow-engine.md)** (native Shadow JIT, Apple `Hypervisor.framework` `--engine hv`, WebAssembly online JIT, and no-JIT IR tiers) and implements Linux's system calls itself on top of the host, so an unmodified Linux ELF, its dynamic linker, and its root file system run as an ordinary user process. Because VMIA owns the entire Linux state of the guest, a running process behaves like an **Actor**: freeze it into a snapshot at any time, store it on object storage (S3/COS), and lazily resume it page-by-page on another OS, inside a browser, or on an edge device.
 
 - **Zero privileges, no container runtime.** Runs as an ordinary process with the invoking user's permissions — works in locked-down environments, CI containers, AI agent sandboxes, and spot instances.
 - **Cross-host live handoff & lazy restore.** Snapshot a running Linux process (memory, registers, open files, `/dev/shm`, pipes, PTYs) and lazily fault pages over HTTP `206 Range` + `ETag` from S3/COS across hosts (`Linux ↔ macOS arm64 (shadow ↔ hv) ↔ macOS Rosetta ↔ WebAssembly ↔ ESP32-S3`).
@@ -182,6 +182,7 @@ Single cold-start runs with unmodified Alpine 3.21 ELF binaries (no warmup, incl
 
 ## Documentation
 
+- **[Hybrid Shadow Engine technical overview](docs/hybrid-shadow-engine.md)**: how Shadow JIT, Apple HV, WebAssembly online JIT, and no-JIT tiers share one Linux core
 - [CONTRIBUTING.md](CONTRIBUTING.md): prerequisites, verification loop, and contribution rules
 - [AGENTS.md](AGENTS.md): architecture layout rules, checks, and coding-agent guide
 - [Runtime developer guide](runtime/README.md) · [Architecture](runtime/refactor/ARCHITECTURE.md) *(design notes under `runtime/refactor/` are primarily in Chinese)*
