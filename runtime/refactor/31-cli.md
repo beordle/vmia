@@ -61,6 +61,9 @@ vmia device ...                        音频、摄像头、串口的列举和�
 - `snapshot`、`exec`、`stop` 按名字找实例，所以只对带 `--name` 启动的实例有效（第 5 节）。
 - `compile --snapshot` 是新的：把一个快照而不是 rootfs 打进单文件，启动即恢复。它依赖快照能引用内嵌镜像的身份（[11-snapshot.md](11-snapshot.md) 的"跨主机迁移"已经按镜像的 sha256 对上），排在最后。
 
+`vmia --version` 输出 `vmia VERSION (COMMIT)`，在访问实例状态目录前返回。发布构建由 `tools/release_artifact.sh` 注入标签或 dry-run 版本以及当前 checkout 的 Git 提交。编译时未提供这两个值的构建显示 `vmia dev (unknown)`。发行工作流会下载并重新解包构建归档，再验收版本、许可文件和受支持宿主的 ELF 快照续跑。验收范围见 [RELEASE_SUPPORT.md](../../RELEASE_SUPPORT.md)。
+Linux 恢复本地快照时，在进入宿主沙箱前只读打开显式指定的文件。恢复过程使用该文件描述符，guest 挂载的访问范围由原来的沙箱规则控制。
+
 ### 2.1 默认环境（`vmia shell`）
 
 `vmia shell [选项] [--] [CMD [ARG...]]` 就是下面这条 `run`，由 `cli/environment.c` 的 `default_environment_spec` 改写 `RunSpec` 得到，之后与 `run` 走同一个 `start`、同一个 `run_spec_check`、同一个 `instance_run`：

@@ -1,4 +1,5 @@
 #include "memory.h"
+#include "broker.h"
 #include "host/posix/errno_map.h"
 #include "core/mm/mm.h"
 
@@ -132,31 +133,38 @@ static MmSpace view(LinuxAddressSpace *space) {
 
 MmSpace linux_memory_view(LinuxAddressSpace *space) { return view(space); }
 
+// `count` (at most PAGEMAP_BATCH) of this process's /proc/self/pagemap entries from host page `first`:
+// read here, or by the broker for a caged worker (which opens no /proc path). 0 or -errno.
+enum { PAGEMAP_BATCH = 512 };
+int linux_memory_pagemap(uint64_t first, size_t count, uint64_t *entries) {
+    if (linux_broker_is_caged()) return linux_broker_pagemap(first, count, entries) ? -errno : 0;
+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    ssize_t got;
+    do got = pread(fd, entries, count * sizeof(uint64_t), (off_t)(first * sizeof(uint64_t)));
+    while (got < 0 && errno == EINTR);
+    int error = got < 0 ? -errno : (size_t)got != count * sizeof(uint64_t) ? -LINUX_EIO : 0;
+    close(fd);
+    return error;
+}
+
 // /proc/self/pagemap's entries of the space's [start, start + size): map[i] is 1 for page i when it is
 // neither present nor swapped out, and, with `file`, also when it is present and a page of the file's
 // own (bit 61: a file's page cache, or shared memory), not one the process copied on a write.
 static int pagemap(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map, int file) {
-    enum { FILE_PAGE = 1, PRESENT = 4, SWAPPED = 2, BATCH = 512 };
-    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -errno;
+    enum { FILE_PAGE = 1, PRESENT = 4, SWAPPED = 2 };
     start = (uint64_t)(uintptr_t)guest_memory_data(&space->memory, start); // the host's pages
-    uint64_t pages = size / PAGE_BYTES, entries[BATCH];
+    uint64_t pages = size / PAGE_BYTES, entries[PAGEMAP_BATCH];
     int error = 0;
     for (uint64_t done = 0; done < pages && !error;) {
-        uint64_t count = pages - done < BATCH ? pages - done : BATCH;
-        off_t at = (off_t)((start / PAGE_BYTES + done) * sizeof(uint64_t));
-        ssize_t got = pread(fd, entries, (size_t)count * sizeof(uint64_t), at);
-        if (got != (ssize_t)(count * sizeof(uint64_t))) {
-            error = got < 0 ? -errno : -LINUX_EIO;
-            break;
-        }
+        uint64_t count = pages - done < PAGEMAP_BATCH ? pages - done : PAGEMAP_BATCH;
+        if ((error = linux_memory_pagemap(start / PAGE_BYTES + done, (size_t)count, entries))) break;
         for (uint64_t i = 0; i < count; ++i) {
             unsigned bits = (unsigned)(entries[i] >> 61); // 61 file page, 62 swapped, 63 present
             map[done + i] = !(bits & (PRESENT | SWAPPED)) || (file && bits == (PRESENT | FILE_PAGE));
         }
         done += count;
     }
-    close(fd);
     return error;
 }
 

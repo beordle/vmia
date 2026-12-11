@@ -164,6 +164,8 @@ extern uint64_t nondet_u64(void);
 #define SYS_io_uring_setup     425
 #define SYS_pidfd_open         434
 #define SYS_clone3             435
+#define SYS_restart_syscall    128
+#define SYS_userfaultfd        282
 #define SYS_close_range        436
 #define SYS_openat2            437
 #define SYS_pidfd_getfd        438
@@ -218,6 +220,7 @@ static uint32_t run_bpf_vm(const struct sock_filter *prog, size_t len, const str
             if (insn.k == offsetof(struct seccomp_data, nr)) A = (uint32_t)data->nr;
             else if (insn.k == offsetof(struct seccomp_data, arch)) A = data->arch;
             else if (insn.k == offsetof(struct seccomp_data, args[0])) A = (uint32_t)data->args[0];
+            else if (insn.k == offsetof(struct seccomp_data, args[0]) + 4) A = (uint32_t)(data->args[0] >> 32);
             else if (insn.k == offsetof(struct seccomp_data, args[1])) A = (uint32_t)data->args[1];
             else if (insn.k == offsetof(struct seccomp_data, args[2])) A = (uint32_t)data->args[2];
             else __CPROVER_assert(0, "unexpected BPF_ABS offset");
@@ -256,9 +259,10 @@ static void verify_mode(int landlock_fs, const VmiaSyscallRange *ranges, size_t 
 
     uint32_t arch = nondet_u32();
     uint32_t nr = nondet_u32();
+    uint64_t arg0 = nondet_u64();
     uint64_t arg1 = nondet_u64();
     uint64_t arg2 = nondet_u64();
-    struct seccomp_data data = {.nr = (int)nr, .arch = arch, .args = {0, arg1, arg2}};
+    struct seccomp_data data = {.nr = (int)nr, .arch = arch, .args = {arg0, arg1, arg2}};
     uint32_t ret = run_bpf_vm(prog, n, &data);
 
     int bad_arch = (arch != AUDIT_ARCH_AARCH64);
@@ -266,14 +270,20 @@ static void verify_mode(int landlock_fs, const VmiaSyscallRange *ranges, size_t 
     int is_bad_kill = (nr == SYS_kill) && ((uint32_t)arg1 != 0u) && ((uint32_t)arg1 != 17u);
     int is_bad_tgkill = (nr == SYS_tgkill) && ((uint32_t)arg2 != 17u);
     int is_bad_sigq = (nr == SYS_rt_tgsigqueueinfo) && ((uint32_t)arg2 != 28u);
-    int is_eperm = !bad_arch && (is_tiocsti || is_bad_kill || is_bad_tgkill || is_bad_sigq);
+    int is_self_pidfd = (nr == SYS_pidfd_send_signal) && (arg0 == (uint64_t)(int64_t)-10000 /* PIDFD_SELF_THREAD */);
+    int is_bad_pidfd = (nr == SYS_pidfd_send_signal) && !is_self_pidfd;
+    int is_eperm = !bad_arch && (is_tiocsti || is_bad_kill || is_bad_tgkill || is_bad_sigq || is_bad_pidfd);
 
     if (bad_arch) {
         __CPROVER_assert(ret == SECCOMP_RET_KILL_PROCESS, "non-AArch64 (incl. 32-bit ARM) MUST KILL");
     } else if (is_eperm) {
         __CPROVER_assert(ret == (SECCOMP_RET_ERRNO | EPERM), "AArch64 TIOCSTI or fatal/stop signal MUST EPERM");
+    } else if (is_self_pidfd) {
+        __CPROVER_assert(ret == SECCOMP_RET_ALLOW, "pidfd_send_signal to PIDFD_SELF_THREAD MUST ALLOW (the worker's own default action)");
     } else if (nr == SYS_clone3) {
         __CPROVER_assert(ret == (SECCOMP_RET_ERRNO | ENOSYS), "AArch64 clone3 MUST ENOSYS");
+    } else if (nr == SYS_userfaultfd) {
+        __CPROVER_assert(ret == (SECCOMP_RET_ERRNO | ENOSYS), "AArch64 userfaultfd MUST ENOSYS, never ALLOW nor KILL");
     } else if (in_ranges(ranges, rcount, nr)) {
         __CPROVER_assert(ret == SECCOMP_RET_ALLOW, "allowed AArch64 syscall MUST ALLOW");
     } else {
@@ -283,7 +293,7 @@ static void verify_mode(int landlock_fs, const VmiaSyscallRange *ranges, size_t 
     if (!bad_arch) {
         if (nr == SYS_socket || nr == SYS_execve || nr == SYS_execveat || nr == SYS_ptrace || nr == SYS_bpf ||
             nr == SYS_io_uring_setup || nr == SYS_mount || nr == SYS_unshare || nr == SYS_pidfd_getfd ||
-            nr == SYS_pidfd_send_signal || nr == SYS_tkill || nr == SYS_seccomp || nr == SYS_fchdir ||
+            nr == SYS_tkill || nr == SYS_seccomp || nr == SYS_fchdir ||
             nr == SYS_fchmod || nr == SYS_fchown || nr == SYS_fsetxattr || nr == SYS_fremovexattr ||
             nr == SYS_sync || nr == SYS_mlock || nr >= 500u) {
             __CPROVER_assert(ret == SECCOMP_RET_KILL_PROCESS, "critical AArch64 escape/socket/fchmod/xattr MUST KILL");

@@ -29,6 +29,10 @@
 
 #include "syscall_policy.h"
 
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424 // the same number on every architecture
+#endif
+
 #ifndef __X32_SYSCALL_BIT
 #define __X32_SYSCALL_BIT 0x40000000
 #endif
@@ -114,6 +118,15 @@ static int install_allowlist(uint32_t *allowed, size_t allowed_count, int restri
     }
     errno = error;
     return -1;
+}
+
+int linux_signal_self(int signal) {
+    // As a long: syscall(2)'s arguments are variadic, and an int leaves the register's high word
+    // unset (zero, in practice), where the cage's filter compares all 64 bits (syscall_policy.h).
+    if (!syscall(SYS_pidfd_send_signal, (long)VMIA_PIDFD_SELF_THREAD, signal, NULL, 0)) return 0;
+    // EBADF or EINVAL: a kernel before the sentinel, where only an uncaged worker gets this far.
+    if (errno != EBADF && errno != EINVAL && errno != ENOSYS) return -1;
+    return syscall(SYS_tgkill, getpid(), gettid(), signal) ? -1 : 0;
 }
 
 int linux_syscall_filter_install(void) {
@@ -259,6 +272,11 @@ int linux_syscall_filter_install(void) {
 #endif
 #ifdef SYS_rt_sigreturn
         SYS_rt_sigreturn,
+#endif
+        // The kernel goes on with a sleep or a wait a stop interrupted (SIGSTOP and SIGCONT, a
+        // debugger attaching) through restart_syscall: without it ^Z then fg kills the process.
+#ifdef SYS_restart_syscall
+        SYS_restart_syscall,
 #endif
 #ifdef SYS_rt_sigpending
         SYS_rt_sigpending,

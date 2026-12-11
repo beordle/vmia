@@ -375,7 +375,8 @@ static _Noreturn void interp_resume(LinuxGuestThread *thread) {
         it->running = NULL;
         ir_interp_abandon(&it->interp, b, &it->s, it->fault, it->fault_address, &exit);
         x86_cpu_exit(&it->s, &exit);
-        KernelGuestFault fault = {(int)it->s.exit_info[0], (int32_t)it->s.exit_info[1], it->s.exit_info[2], 1};
+        KernelGuestFault fault = {.signal = (int)it->s.exit_info[0], .code = (int32_t)it->s.exit_info[1],
+                                  .address = it->s.exit_info[2], .precise = 1};
         safe_point(it, &fault);
     }
     for (;;) {
@@ -405,7 +406,8 @@ static _Noreturn void interp_resume(LinuxGuestThread *thread) {
                 for (size_t i = 0; i < n; ++i) fprintf(stderr, " %02x", bytes[i]);
                 fprintf(stderr, "\n");
             }
-            KernelGuestFault fault = {(int)it->s.exit_info[0], (int32_t)it->s.exit_info[1], it->s.exit_info[2], 1};
+            KernelGuestFault fault = {.signal = (int)it->s.exit_info[0], .code = (int32_t)it->s.exit_info[1],
+                                  .address = it->s.exit_info[2], .precise = 1};
             safe_point(it, &fault);
         } else if (kind < 0) {
             fprintf(stderr, "vmia: no memory for the interpreter\n");

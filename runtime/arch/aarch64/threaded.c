@@ -47,6 +47,7 @@ extern const unsigned char aarch64_threaded_code_begin[], aarch64_threaded_code_
 void aarch64_threaded_exec(AArch64ThreadedFrame *frame, const void *entry, AArch64ThreadState *state);
 void aarch64_threaded_exec_general(AArch64ThreadedFrame *frame, const void *entry, AArch64ThreadState *state);
 void aarch64_threaded_exec_hint(uint64_t regs[4], const void *entry, AArch64ThreadState *state);
+uint64_t aarch64_threaded_load_delta(uintptr_t table, uint32_t index, AArch64ThreadState *state);
 uint64_t aarch64_threaded_cas8(uintptr_t host, uint64_t expected, uint64_t desired, AArch64ThreadState *state);
 uint64_t aarch64_threaded_cas16(uintptr_t host, uint64_t expected, uint64_t desired, AArch64ThreadState *state);
 uint64_t aarch64_threaded_cas32(uintptr_t host, uint64_t expected, uint64_t desired, AArch64ThreadState *state);
@@ -264,12 +265,11 @@ static __attribute__((noinline)) void run_member(State *s, unsigned f, uint32_t 
     t->fpsr = frame->fpsr;
 }
 
-// A 64-bit load at host address `host`, a load of the guest's (it faults as one would).
-static uint64_t load64(State *s, uintptr_t host) {
-    AArch64ThreadedFrame frame;
-    frame.x[2] = host;
-    run_member(s, FAM_m1g, 3u | 1u << 2, &frame); // LDR X
-    return frame.x[4];
+// Use the same guarded table as the JIT. The load is in the fault-aware library, but needs no
+// guest register frame: the table lookup does not use or change the guest's flags or registers.
+static uint64_t chunk_delta(State *s, const ThreadedUnit *unit, uint64_t address) {
+    uint32_t index = (uint32_t)(aarch64_untag_address(address) >> unit->shift);
+    return aarch64_threaded_load_delta(s->fixed_bias, index, s);
 }
 
 // The host address of guest address `ea` that the instruction accesses; `low` is what the low
@@ -279,18 +279,17 @@ static uintptr_t host_of(State *s, const ThreadedUnit *unit, uint64_t low, uint6
     case AARCH64_WINDOW_NONE: return unit->redirect && !(low >> 32) ? (uintptr_t)(ea + s->fixed_bias) : (uintptr_t)ea;
     case AARCH64_WINDOW_LINEAR: return (uintptr_t)(s->fixed_bias + ea);
     case AARCH64_WINDOW_LINEAR_4G: return (uintptr_t)(s->fixed_bias + (uint32_t)ea);
-    default: // the chunk's delta, from the table at x27 as translated code reads it (its guard faults)
-        return (uintptr_t)(ea + load64(s, (uintptr_t)(s->fixed_bias + ((ea >> unit->shift) & UINT32_MAX) * 8)));
+    default: return (uintptr_t)(ea + chunk_delta(s, unit, ea));
     }
 }
 
 // SP's value as the guest reads it, and SP set from a value (shadow_emit.c, emit_window_sp).
 static uint64_t guest_sp(const State *s) {
-    return s->window ? guest_window_guest(s->window, (uintptr_t)s->threaded.sp) : s->threaded.sp;
+    return aarch64_window_guest_sp(s->window, s->threaded.sp);
 }
 static void set_sp_from_value(State *s, const ThreadedUnit *unit, uint64_t value) {
     if (unit->window == AARCH64_WINDOW_CHUNKED)
-        value += load64(s, (uintptr_t)(s->fixed_bias + ((value >> unit->shift) & UINT32_MAX) * 8));
+        value += chunk_delta(s, unit, value);
     else if (unit->window)
         value += s->fixed_bias;
     s->threaded.sp = value;
@@ -771,6 +770,12 @@ static uint64_t extend_register(uint64_t value, unsigned option) {
 // Where the access of `insn`, of addressing form `form`, goes. An access based on SP in a window is
 // at SP's host address as it is, as translated code's; so is an emulated LSE atomic's (`lse`), which
 // translated code does not redirect to the low window either.
+// The memory members use a general register for the host address, so the CPU will not check
+// the guest's SP for us. A window preserves SP's low bits.
+static inline int misaligned_sp(const State *s, uint32_t insn) {
+    return ((insn >> 5) & 31u) == 31 && (s->threaded.sp & 15u);
+}
+
 static void access_of(State *s, const ThreadedUnit *unit, uint32_t insn, WindowForm form, int lse, Access *a) {
     unsigned rn = (insn >> 5) & 31u, size = insn >> 30, vec = (insn >> 26) & 1u, opc = (insn >> 22) & 3u;
     unsigned scale = vec && (opc & 2u) ? 4u : size;
@@ -829,6 +834,7 @@ static __attribute__((noinline)) void load_store(State *s, const Op *op, uint64_
 }
 
 GADGET(g_load_store) {
+    if (misaligned_sp(s, op->insn)) return trap_out(s, pc, FN_TRAP_SP_ALIGNMENT);
     s->threaded.pc = pc;
     load_store(s, op, pc);
     NEXT();
@@ -909,6 +915,7 @@ static __attribute__((noinline)) void exclusive(State *s, const Op *op, uint64_t
 }
 
 GADGET(g_exclusive) {
+    if (misaligned_sp(s, op->insn)) return trap_out(s, pc, FN_TRAP_SP_ALIGNMENT);
     s->threaded.pc = pc;
     exclusive(s, op, pc);
     NEXT();
@@ -971,6 +978,7 @@ static __attribute__((noinline)) void lse_emulate(State *s, const Op *op, uint64
 }
 
 GADGET(g_lse_emulate) {
+    if (misaligned_sp(s, op->insn)) return trap_out(s, pc, FN_TRAP_SP_ALIGNMENT);
     s->threaded.pc = pc;
     lse_emulate(s, op, pc);
     NEXT();

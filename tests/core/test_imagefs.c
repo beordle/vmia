@@ -600,12 +600,18 @@ static void test_source(void) {
     CHECK(!strcmp(near_snapshot.identity, far_snapshot.identity) && !strcmp(near_snapshot.kind, far_snapshot.kind));
     kernel_imagefs_destroy(&far);
 
-    // A source that fails while imagefs reads the image's first part, or its link targets.
+    // Metadata is required to open a remote image. Link targets are read on demand.
     remote.refuse_from = 10;
     CHECK_EQ(kernel_imagefs_open(&far, &source), -LINUX_EIO);
     remote.refuse_from = 0;
     for (int i = 0; i < 8; ++i) remote.refuse_from |= (uint64_t)image[16 + i] << (8 * i); // pool_end
-    CHECK_EQ(kernel_imagefs_open(&far, &source), -LINUX_EINVAL); // its links cannot be checked
+    int error = kernel_imagefs_open(&far, &source);
+    CHECK_EQ(error, 0);
+    if (!error) {
+        CHECK_EQ(kernel_indexfs_ops.readlink(&far, kernel_imagefs_root(&far), "etc/chain",
+                                            target, sizeof(target)), -LINUX_EIO);
+        kernel_imagefs_destroy(&far);
+    }
     free(image);
 }
 

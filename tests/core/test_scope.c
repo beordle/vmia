@@ -8,6 +8,8 @@
 // of the queue loses the waiters of the parent's threads (kernel_wq_forked). Then kernel_files_after_fork is checked with a table of the test's own.
 
 #include "check.h"
+#include "core/audio/dsp.h"
+#include "core/instance/instance.h"
 #include "linux_errno.h"
 #include "core/fd/files.h"
 
@@ -16,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 // Directories of runtime/ whose tables are not held to it yet, with the reason.
 static const char *const skipped_directories[][2] = {
@@ -29,6 +33,8 @@ static const char *const exemptions[][2] = {
                                    "a copy names the same pid, descriptor and inode; the child's copy still names "
                                    "the parent's table"},
     {"core/fs/devfs.c:device_ops", "null, zero, full and random have no state of their own to share"},
+    {"host/nommu/guest_stdio.c:wasm_stream_ops", "Wasm and ESP32 fork guests within one host process; "
+                                                "the description and its wrapped pipe stay shared"},
     {"core/fs/camera.c:camera_ops", "a copied handle still names the same device generation; its synthetic frame "
                                   "counter stays local to the reader"},
     {"core/gpu/virtgpu.c:gpu_file_ops", "a DRM file's handles are its description's, as Linux's drm_file: only an "
@@ -60,6 +66,7 @@ static const char *exemption(const char *key) {
 // gives the child new, as "path:table", with what.
 static const char *const queues_forgotten[][2] = {
     {"core/fs/camera.c:camera_ops", "its queue is its KernelWakeWatch's, which kernel_wake_forked makes new"},
+    {"host/nommu/guest_stdio.c:wasm_stream_ops", "its wrapped pipe queue stays in the same host process"},
 };
 
 enum { QUEUES_FORGOTTEN = sizeof(queues_forgotten) / sizeof(queues_forgotten[0]) };
@@ -239,8 +246,60 @@ static void check_after_fork(void) {
     kernel_files_release(&files);
 }
 
+static int64_t audio_open(void *opaque, uint32_t rate, uint32_t channels, uint32_t bits) {
+    (void)opaque; (void)rate; (void)channels; (void)bits;
+    return 1;
+}
+
+static int64_t audio_write(void *opaque, uint32_t id, const void *data, size_t size) {
+    (void)opaque; (void)id; (void)data;
+    return (int64_t)size;
+}
+
+static void audio_close(void *opaque, uint32_t id) {
+    (void)id;
+    ++*(int *)opaque;
+}
+
+static void check_audio_after_fork(void) {
+    int closed = 0;
+    const HostAudio backend = {.ctx = &closed, .open = audio_open, .write = audio_write, .close = audio_close};
+    Instance instance = {.audio = kernel_audio_new(&backend)};
+    CHECK(instance.audio != NULL);
+    if (!instance.audio) return;
+
+    GuestFdResource resource;
+    int error = kernel_audio_open(&instance, KOPEN_WRONLY, &resource);
+    CHECK_EQ(error, 0);
+    if (!error) {
+        char sample = 0;
+        CHECK_EQ(resource.ops->write(resource.metadata, &sample, sizeof(sample), 0), sizeof(sample));
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            CHECK_EQ(resource.ops->after_fork(resource.metadata, 1), 0);
+            CHECK_EQ(resource.ops->write(resource.metadata, &sample, sizeof(sample), 0), -LINUX_ENODEV);
+            CHECK_EQ(kernel_audio_ioctl(&resource, NULL, 0x5001, 0), -LINUX_ENODEV); // SNDCTL_DSP_SYNC
+            resource.ops->close(resource.metadata);
+            CHECK_EQ(closed, 0);
+            kernel_audio_free(instance.audio);
+            _exit(check_result());
+        }
+        if (child > 0) {
+            int status;
+            CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        }
+        CHECK_EQ(resource.ops->after_fork(resource.metadata, 0), 0);
+        CHECK_EQ(resource.ops->write(resource.metadata, &sample, sizeof(sample), 0), sizeof(sample));
+        resource.ops->close(resource.metadata);
+        CHECK_EQ(closed, 1);
+    }
+    kernel_audio_free(instance.audio);
+}
+
 int main(void) {
     check_tables();
     check_after_fork();
+    check_audio_after_fork();
     return check_result();
 }

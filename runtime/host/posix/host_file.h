@@ -20,6 +20,7 @@
 
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/types.h>
 #include <time.h>
 
 extern const KernelFileOps host_file_ops;
@@ -88,10 +89,27 @@ extern const DebugOptionInfo host_file_debug_options[];
 void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status);
 int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, uint32_t gid, uint32_t mode);
 void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode);
-// Marks the worker as seccomp-caged: disables direct path-based owner xattr and /proc/self/fd
-// pipe-reopen calls in host_file.c.
+// The calls behind a record, on the file `name` in `dir` (".": `dir` itself): its stat (into `value`,
+// a struct stat), or its attribute read (up to `size` bytes), written or removed. host_owner_attribute
+// makes them itself, lending the owner's permission bit where the host refuses a file its user owns;
+// a caged worker, which has no attribute calls (nor path calls without Landlock), has the broker
+// make them for it (host/linux/broker.c, BIO_OWNER). Return the size of what was read (0 for a write
+// or a removal), or -1 with errno.
+typedef enum { HOST_OWNER_STAT, HOST_OWNER_GET, HOST_OWNER_SET, HOST_OWNER_REMOVE } HostOwnerOp;
+typedef ssize_t (*HostOwnerBroker)(int dir, const char *name, int nofollow, HostOwnerOp op, void *value, size_t size);
+ssize_t host_owner_attribute(int dir, const char *name, int nofollow, HostOwnerOp op, void *value, size_t size);
+// Marks the worker as seccomp-caged: its owner calls go to the owner broker (none: it keeps no
+// records), and the /proc/self/fd pipe reopen is refused. A chown's chmod goes to the fchmod broker
+// and, without Landlock, the fchmodat broker; an open file's times (futimens) go to the futimens
+// broker, which, as fchmod's, refuses a file on a read-only mount.
 void host_file_set_caged(int caged);
+void host_file_set_owner_broker(HostOwnerBroker broker);
 void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode));
+void host_file_set_fchmodat_broker(int (*fn)(int dir, const char *name, unsigned mode));
+void host_file_set_futimens_broker(int (*fn)(int fd, const struct timespec times[2]));
+// The locks a caged worker holds on an open file (a snapshot's list) come from the broker, which
+// reads the worker's /proc fdinfo: the cage opens no /proc path.
+void host_file_set_fd_locks_broker(ssize_t (*fn)(int fd, char *out, size_t cap));
 // The record itself, for core/fs/hostfs.h: read (1 with *out, 0 when the file has none, or a negative
 // Linux errno) and written (NULL removes it; -LINUX_EPERM where the host keeps none). Never follows
 // `name`.

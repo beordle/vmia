@@ -7,6 +7,7 @@
 
 const char vmia_usage[] =
     "usage: vmia [shell [OPTIONS] [--] [COMMAND [ARG...]]]\n"
+    "       vmia --version\n"
     "       vmia run [OPTIONS] (IMAGE | --root DIR[:MODE]) [--] [COMMAND [ARG...]]\n"
     "       vmia exec [-i] [-t] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAME COMMAND [ARG...]\n"
     "       vmia ps [-a]\n"
@@ -374,6 +375,10 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
     if (!strcmp(word, "help") || !strcmp(word, "-h") || !strcmp(word, "--help")) {
         command->kind = VMIA_HELP;
         return 0;
+    }
+    if (!strcmp(word, "--version")) {
+        command->kind = VMIA_VERSION;
+        return argc == 2 ? 0 : wrong(&report, "--version takes no arguments");
     }
     if (!strcmp(word, "shell")) return parse_run(&report, true, argc, argv, 2, command);
     if (!strcmp(word, "run")) return parse_run(&report, false, argc, argv, 2, command);

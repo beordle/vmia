@@ -269,6 +269,9 @@ enum {
     BIO_FDPATH = 13,
     BIO_REGDIR = 14,
     BIO_FCHMOD = 15,
+    BIO_OWNER = 16,
+    BIO_FDLOCKS = 17,
+    BIO_PAGEMAP = 18,
     BIO_MAX_PAYLOAD = 4352,
     BIO_SHM_SLOTS = 16,
     BIO_SLOT_FREE = 0,
@@ -434,6 +437,52 @@ static int valid_component(const char *s, size_t len) {
     return 1;
 }
 
+// The first answer to an open that waits for a peer (open_fifo_later): the open's own answer follows
+// on the same reply socket, and only that wait may a signal for the guest end, as it ends the
+// host's own wait in such an open. Every other answer is final, and its wait is never ended.
+#define BIO_WAITING 1
+
+// One request on the channel and its answer, with a waiting open's second answer after its first.
+// Returns 0, or -1 with errno: EINTR when a signal ended a waiting open (the broker then ends it
+// too, as the reply socket closes), EIO for the channel's failures.
+static int bio_exchange(const void *request, size_t size, const int *send_fds, size_t n_fds, BrokerIoReply *rep,
+                        size_t want, int *file) {
+    *file = -1;
+    int reply[2];
+    if (n_fds >= IPC_FD_LIMIT || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, reply)) {
+        errno = EIO;
+        return -1;
+    }
+    int fds[IPC_FD_LIMIT] = {reply[1]};
+    if (n_fds) memcpy(fds + 1, send_fds, n_fds * sizeof(*send_fds));
+    int error = ipc_send(channel, request, size, fds, n_fds + 1, 0) ? EIO : 0;
+    close(reply[1]);
+    for (int waiting = 0; !error;) {
+        struct pollfd ready = {.fd = reply[0], .events = POLLIN};
+        if (waiting && poll(&ready, 1, -1) < 0) {
+            error = errno == EINTR ? EINTR : EIO;
+            break;
+        }
+        size_t count;
+        ssize_t bytes = ipc_receive(reply[0], rep, want, file, 1, &count, 0);
+        while (bytes >= 0 && (size_t)bytes < want) {
+            ssize_t more = read(reply[0], (char *)rep + bytes, want - (size_t)bytes);
+            if (more < 0 && errno == EINTR) continue;
+            if (more <= 0) bytes = -1;
+            else bytes += more;
+        }
+        if (bytes < 0) error = EIO;
+        else if (rep->base.error == BIO_WAITING && !waiting) waiting = 1;
+        else break;
+    }
+    close(reply[0]);
+    if (!error) return 0;
+    if (*file >= 0) close(*file);
+    *file = -1;
+    errno = error;
+    return -1;
+}
+
 static int bio_call(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg3, const void *d1, size_t l1,
                     const void *d2, size_t l2, const int *send_fds, size_t n_fds, BrokerIoReply *reply,
                     size_t reply_size, int *out_fd) {
@@ -459,10 +508,7 @@ static int bio_call(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg3, c
     BrokerIoReply *rep = reply ? reply : &local_reply;
     size_t want = reply ? reply_size : offsetof(BrokerIoReply, data);
     memset(rep, 0, want);
-    if (ipc_call_fds(channel, buf, sizeof(hdr) + l1 + l2, send_fds, n_fds, rep, want, &fd)) {
-        errno = EIO;
-        return -1;
-    }
+    if (bio_exchange(buf, sizeof(hdr) + l1 + l2, send_fds, n_fds, rep, want, &fd)) return -1;
     if (out_fd) *out_fd = fd;
     else if (fd >= 0) close(fd);
     if (rep->base.error < 0) {
@@ -676,6 +722,56 @@ int linux_broker_fchmod(int fd, unsigned mode) {
     return bio_call(BIO_FCHMOD, 0, mode & 07777u, 0, NULL, 0, NULL, 0, &fd, 1, NULL, 0, NULL);
 }
 
+int linux_broker_pagemap(uint64_t first_page, size_t count, uint64_t *entries) {
+    BrokerIoReply rep;
+    if (count > sizeof(rep.data) / sizeof(uint64_t)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (bio_call(BIO_PAGEMAP, (int32_t)count, 0, 0, &first_page, sizeof(first_page), NULL, 0, NULL, 0, &rep,
+                 sizeof(rep), NULL))
+        return -1;
+    if (rep.data_len != count * sizeof(uint64_t)) {
+        errno = EIO;
+        return -1;
+    }
+    memcpy(entries, rep.data, rep.data_len);
+    return 0;
+}
+
+ssize_t linux_broker_fd_locks(int fd, char *out, size_t cap) {
+    BrokerIoReply rep;
+    if (bio_call(BIO_FDLOCKS, fd, 0, 0, NULL, 0, NULL, 0, NULL, 0, &rep, sizeof(rep), NULL)) return -1;
+    if (rep.data_len >= cap) {
+        errno = ENOSPC;
+        return -1;
+    }
+    memcpy(out, rep.data, rep.data_len);
+    out[rep.data_len] = 0;
+    return (ssize_t)rep.data_len;
+}
+
+int linux_broker_futimens(int fd, const struct timespec times[2]) {
+    return bio_call(BIO_UTIMENSAT, 0, 0, 0, ".", 1, times, sizeof(struct timespec) * 2, &fd, 1, NULL, 0, NULL);
+}
+
+ssize_t linux_broker_owner(int dir, const char *name, int nofollow, HostOwnerOp op, void *value, size_t size) {
+    (void)nofollow; // the broker never follows a name's symbolic link
+    BrokerIoReply rep;
+    int writing = op == HOST_OWNER_SET;
+    size_t room = size < sizeof(rep.data) ? size : sizeof(rep.data);
+    if (bio_call(BIO_OWNER, (int32_t)op, 0, (int32_t)room, name, strlen(name), writing ? value : NULL,
+                 writing ? size : 0, &dir, 1, &rep, sizeof(rep), NULL))
+        return -1;
+    if (op != HOST_OWNER_GET && op != HOST_OWNER_STAT) return 0;
+    if (rep.data_len > room) {
+        errno = EIO;
+        return -1;
+    }
+    memcpy(value, rep.data, rep.data_len);
+    return (ssize_t)rep.data_len;
+}
+
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
 // only ever moves closer to it, and nothing outside its tree enters it.
 static int member(void *context, int64_t process) {
@@ -787,6 +883,224 @@ static int copy_socket(uintptr_t socket, void *context) {
     return 0;
 }
 
+// ---- Opens that wait for a peer -------------------------------------------------------------------
+//
+// Linux parks the open of a FIFO for reading alone or writing alone until the other end comes. The
+// broker carries out every worker's open on one thread, so such an open is never made there: it
+// would hold up every other request of the instance (and the broker's own signals) for as long as
+// the guest's FIFO has no peer. It goes to a thread of its own, which answers on the request's
+// reply socket. When the worker stops waiting (a guest signal ended its call: the reply socket's
+// other end is closed), the open is ended too, so that it never becomes a peer the guest did not
+// make; one that completes as the worker gives up is closed unsent, a peer for that instant.
+
+// Ends a parked open: delivered to its thread alone, with a handler and no SA_RESTART.
+#define FIFO_OPEN_CANCEL (SIGRTMIN + 4)
+
+typedef struct {
+    int reply;  // the request's reply socket, a duplicate this job owns
+    int dir;    // the directory, a duplicate this job owns
+    int flags;
+    mode_t mode;
+    char name[256];
+    int done[2]; // a pipe whose write end the opener closes last, when it is done with the job
+    _Atomic pid_t opener_tid; // 0 until the opener runs; signalled by tgkill, which the instance's
+                              // filter allows where the C library's pthread_kill uses tkill
+    _Atomic int cancelled;
+} FifoOpen;
+
+static void fifo_open_cancelled(int signal) { (void)signal; }
+
+static void install_fifo_open_cancel(void) {
+    struct sigaction action = {.sa_handler = fifo_open_cancelled}; // no SA_RESTART: the open ends
+    sigemptyset(&action.sa_mask);
+    sigaction(FIFO_OPEN_CANCEL, &action, NULL);
+}
+
+// Whether an open of `name` in `dir` with `flags` can wait for a peer: a FIFO's, but O_RDWR and
+// O_NONBLOCK, which never wait. A guest that swaps a FIFO in after this look only holds up its own
+// instance's broker.
+static int open_may_wait(int dir, const char *name, int flags) {
+    if ((flags & O_NONBLOCK) || (flags & O_PATH) || (flags & O_ACCMODE) == O_RDWR) return 0;
+    struct stat status;
+    return !fstatat(dir, name, &status, AT_SYMLINK_NOFOLLOW) && S_ISFIFO(status.st_mode);
+}
+
+static void fifo_open_free(FifoOpen *job) {
+    close(job->reply);
+    close(job->dir);
+    close(job->done[0]);
+    free(job);
+}
+
+static void *open_fifo(void *argument) {
+    FifoOpen *job = argument;
+    atomic_store(&job->opener_tid, (pid_t)gettid());
+    sigset_t cancel;
+    sigemptyset(&cancel);
+    sigaddset(&cancel, FIFO_OPEN_CANCEL);
+    pthread_sigmask(SIG_UNBLOCK, &cancel, NULL);
+    int fd = atomic_load(&job->cancelled) ? (errno = EINTR, -1) : openat(job->dir, job->name, job->flags, job->mode);
+    int error = fd < 0 ? errno : 0;
+    pthread_sigmask(SIG_BLOCK, &cancel, NULL);
+    if (!atomic_load(&job->cancelled)) {
+        BrokerIoReply rep;
+        memset(&rep, 0, sizeof(rep));
+        rep.base.error = fd < 0 ? -error : 0;
+        ipc_send(job->reply, &rep, offsetof(BrokerIoReply, data), &fd, fd >= 0, MSG_DONTWAIT);
+    }
+    if (fd >= 0) close(fd);
+    close(job->done[1]);
+    return NULL;
+}
+
+// The other half of a job, and its owner: waits for the worker to give up or the open to return,
+// ends the open in the first case, and frees the job once the opener is done with it (done[1] is
+// closed: by the opener's last step, or by open_fifo_later when no opener was started).
+static void *watch_fifo_open(void *argument) {
+    FifoOpen *job = argument;
+    struct pollfd waits[2] = {{.fd = job->done[0], .events = POLLIN}, {.fd = job->reply, .events = POLLIN}};
+    for (;;) {
+        if (poll(waits, 2, -1) < 0) continue;
+        if (waits[0].revents) break;
+        if (waits[1].revents) {
+            atomic_store(&job->cancelled, 1);
+            // Again until the opener is out: the signal may come before it is in its open.
+            while (poll(waits, 1, 0) == 0) {
+                pid_t tid = atomic_load(&job->opener_tid);
+                if (tid) syscall(SYS_tgkill, getpid(), tid, FIFO_OPEN_CANCEL);
+                poll(waits, 1, 10);
+            }
+            break;
+        }
+    }
+    fifo_open_free(job);
+    return NULL;
+}
+
+// Answers BIO_WAITING on `reply` and starts the open of `name` in `dir` on threads of its own, which
+// send its answer there. Returns 0 once the first answer is sent (the second always follows), or -1
+// when it could not be (errno set): then the caller answers, and still owns its fds.
+static int open_fifo_later(int reply, int dir, const char *name, int flags, mode_t mode) {
+    static pthread_once_t cancel_installed = PTHREAD_ONCE_INIT;
+    pthread_once(&cancel_installed, install_fifo_open_cancel);
+    FifoOpen *job = calloc(1, sizeof(*job));
+    if (!job) return -1;
+    job->flags = flags;
+    job->mode = mode;
+    snprintf(job->name, sizeof(job->name), "%s", name);
+    job->reply = fcntl(reply, F_DUPFD_CLOEXEC, 0);
+    job->dir = fcntl(dir, F_DUPFD_CLOEXEC, 0);
+    if (job->reply < 0 || job->dir < 0 || pipe2(job->done, O_CLOEXEC)) {
+        int error = errno;
+        if (job->reply >= 0) close(job->reply);
+        if (job->dir >= 0) close(job->dir);
+        free(job);
+        errno = error;
+        return -1;
+    }
+    // The first answer, before the opener can send the second (bio_exchange).
+    BrokerIoReply waiting;
+    memset(&waiting, 0, sizeof(waiting));
+    waiting.base.error = BIO_WAITING;
+    if (ipc_send(job->reply, &waiting, offsetof(BrokerIoReply, data), NULL, 0, MSG_DONTWAIT)) {
+        int failed = errno;
+        close(job->done[1]);
+        fifo_open_free(job);
+        errno = failed;
+        return -1;
+    }
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
+    pthread_attr_t attributes;
+    pthread_t watcher, opener;
+    int watching = 0, error = pthread_attr_init(&attributes);
+    if (!error) {
+        pthread_attr_setstacksize(&attributes, 64 << 10);
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        error = pthread_create(&watcher, &attributes, watch_fifo_open, job);
+        watching = !error;
+        if (!error) error = pthread_create(&opener, &attributes, open_fifo, job);
+        pthread_attr_destroy(&attributes);
+    }
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    if (error) {
+        // The first answer is out: the second says why the open was not made.
+        BrokerIoReply failed;
+        memset(&failed, 0, sizeof(failed));
+        failed.base.error = -error;
+        ipc_send(job->reply, &failed, offsetof(BrokerIoReply, data), NULL, 0, MSG_DONTWAIT);
+        close(job->done[1]); // no opener: the watcher, if any, frees the job now
+        if (!watching) fifo_open_free(job);
+    }
+    return 0;
+}
+
+// BIO_FDLOCKS: the "lock:" lines of the sender's own descriptor `number`, from its /proc fdinfo (a
+// POSIX lock's owner is the sender's file table, so a copy of the descriptor here would not show
+// it). Nothing but the sender's own descriptors, read only: no file is passed or checked (not every
+// kernel's fdinfo has an "ino:" to check it by). Their length, or a negative errno: -ENOSPC when
+// they do not all fit, so that no lock is left out unseen.
+static int sender_fd_locks(int64_t sender, int32_t number, unsigned char *out, size_t cap) {
+    if (number < 0) return -LINUX_EBADF;
+    char path[64], text[16384];
+    snprintf(path, sizeof(path), "/proc/%lld/fdinfo/%d", (long long)sender, (int)number);
+    int info = open(path, O_RDONLY | O_CLOEXEC);
+    if (info < 0) return errno == ENOENT ? -LINUX_EBADF : linux_error(errno);
+    size_t size = 0;
+    int failed = 0;
+    while (size < sizeof(text) - 1) {
+        ssize_t got = read(info, text + size, sizeof(text) - 1 - size);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) failed = errno;
+        if (got <= 0) break;
+        size += (size_t)got;
+    }
+    char extra;
+    int whole = size < sizeof(text) - 1 || read(info, &extra, 1) == 0;
+    close(info);
+    if (failed) return linux_error(failed);
+    if (!whole) return -LINUX_ENOSPC;
+    text[size] = 0;
+    size_t length = 0;
+    for (char *line = text; *line;) {
+        char *end = strchr(line, '\n');
+        size_t span = end ? (size_t)(end - line) + 1 : strlen(line);
+        if (!strncmp(line, "lock:", 5)) {
+            if (length + span > cap) return -LINUX_ENOSPC;
+            memcpy(out + length, line, span);
+            length += span;
+        }
+        line += span;
+    }
+    return (int)length;
+}
+
+// BIO_PAGEMAP: `count` of the sender's own /proc pagemap entries from page `first`, with nothing
+// but their flags (bits 55 to 63: present, swapped, a file's or shared page, soft-dirty, exclusive);
+// never a frame number. Their bytes' length, or a negative errno.
+static int sender_pagemap(int64_t sender, uint64_t first, int32_t count, unsigned char *out, size_t cap) {
+    enum { FLAG_BITS = 55 };
+    if (count <= 0 || (size_t)count > cap / sizeof(uint64_t) || first > UINT64_MAX / sizeof(uint64_t))
+        return -LINUX_EINVAL;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%lld/pagemap", (long long)sender);
+    int map = open(path, O_RDONLY | O_CLOEXEC);
+    if (map < 0) return linux_error(errno);
+    uint64_t entries[512];
+    size_t bytes = (size_t)count * sizeof(uint64_t);
+    ssize_t got;
+    do got = pread(map, entries, bytes, (off_t)(first * sizeof(uint64_t)));
+    while (got < 0 && errno == EINTR);
+    int failed = got < 0 ? errno : 0;
+    close(map);
+    if (failed) return linux_error(failed);
+    if ((size_t)got != bytes) return -LINUX_EIO;
+    for (int32_t i = 0; i < count; ++i) entries[i] &= ~((UINT64_C(1) << FLAG_BITS) - 1);
+    memcpy(out, entries, bytes);
+    return (int)bytes;
+}
+
 static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t size, const int *fds, size_t count) {
     BrokerIoReply rep;
     memset(&rep, 0, sizeof(rep));
@@ -799,7 +1113,9 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     BrokerIoRequest req;
     memcpy(&req, msg, sizeof(req));
     if (req.subop == BIO_FSTATAT) rep_size = offsetof(BrokerIoReply, data) + sizeof(struct stat);
-    else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH) rep_size = sizeof(rep);
+    else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH || req.subop == BIO_OWNER ||
+             req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP)
+        rep_size = sizeof(rep);
     if (sizeof(req) + req.len1 + req.len2 != size) {
         rep.base.error = -LINUX_EINVAL;
         goto send;
@@ -807,7 +1123,8 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     const unsigned char *d1 = msg + sizeof(req);
     const unsigned char *d2 = d1 + req.len1;
     char n1[256], n2[256];
-    if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR && req.subop != BIO_FCHMOD) {
+    if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR && req.subop != BIO_FCHMOD &&
+        req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP) {
         if (count < 2 || !valid_component((const char *)d1, req.len1)) {
             rep.base.error = -LINUX_EACCES;
             goto send;
@@ -823,9 +1140,35 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         int wants_write = (fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
         if (wants_write && bio_fd_is_readonly(fds[1])) {
             err = -LINUX_EROFS;
+        } else if (open_may_wait(fds[1], n1, fl)) {
+            if (!open_fifo_later(fds[0], fds[1], n1, fl, (mode_t)(req.arg2 & 07777))) return; // answered there
+            err = -errno;
         } else {
             out_fd = openat(fds[1], n1, fl, (mode_t)(req.arg2 & 07777));
             if (out_fd < 0) err = -errno;
+        }
+        break;
+    }
+    case BIO_OWNER: {
+        // vmia's one attribute of a file in a directory the worker holds (core/fd/owner.h), or the
+        // file's stat: never another attribute, never through a symbolic link (but "." is the file
+        // the worker holds), never written on a read-only mount.
+        int itself = req.len1 == 1 && n1[0] == '.';
+        HostOwnerOp op = (HostOwnerOp)req.arg1;
+        int changes = op == HOST_OWNER_SET || op == HOST_OWNER_REMOVE;
+        unsigned char value[KERNEL_OWNER_MAX];
+        if (req.arg1 < HOST_OWNER_STAT || req.arg1 > HOST_OWNER_REMOVE || req.arg3 < 0 ||
+            (op == HOST_OWNER_SET ? req.len2 > sizeof(value) : req.len2 != 0)) {
+            err = -LINUX_EINVAL;
+        } else if (changes && bio_fd_is_readonly(fds[1])) {
+            err = -LINUX_EROFS;
+        } else {
+            size_t room = (size_t)req.arg3 < sizeof(rep.data) ? (size_t)req.arg3 : sizeof(rep.data);
+            if (op == HOST_OWNER_SET) memcpy(value, d2, req.len2);
+            ssize_t done = op == HOST_OWNER_SET ? host_owner_attribute(fds[1], n1, !itself, op, value, req.len2)
+                                                : host_owner_attribute(fds[1], n1, !itself, op, rep.data, room);
+            if (done < 0) err = -errno;
+            else if (!changes) rep.data_len = (uint32_t)done;
         }
         break;
     }
@@ -870,7 +1213,9 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
             err = -LINUX_EROFS;
         } else {
             memcpy(ts, d2, sizeof(ts));
-            if (utimensat(fds[1], n1, ts, AT_SYMLINK_NOFOLLOW)) err = -errno;
+            // ".": the file the worker holds itself (futimens), as a directory's "." is.
+            int itself = req.len1 == 1 && n1[0] == '.';
+            if (itself ? futimens(fds[1], ts) : utimensat(fds[1], n1, ts, AT_SYMLINK_NOFOLLOW)) err = -errno;
         }
         break;
     }
@@ -983,6 +1328,25 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
             found = (int32_t)idx;
         }
         rep.base.handle = found;
+        break;
+    }
+    case BIO_FDLOCKS: {
+        // Nothing but its own descriptor's lock lines: read only, a name the broker builds itself.
+        int got = req.len1 || req.len2 ? -LINUX_EINVAL : sender_fd_locks(sender, req.arg1, rep.data, sizeof(rep.data));
+        if (got < 0) err = got;
+        else rep.data_len = (uint32_t)got;
+        break;
+    }
+    case BIO_PAGEMAP: {
+        // The sender's own pages' flags: the first page in d1, read only.
+        uint64_t first;
+        int got = -LINUX_EINVAL;
+        if (req.len1 == sizeof(first) && !req.len2) {
+            memcpy(&first, d1, sizeof(first));
+            got = sender_pagemap(sender, first, req.arg1, rep.data, sizeof(rep.data));
+        }
+        if (got < 0) err = got;
+        else rep.data_len = (uint32_t)got;
         break;
     }
     case BIO_FCHMOD:

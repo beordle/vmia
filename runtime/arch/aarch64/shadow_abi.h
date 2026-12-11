@@ -169,6 +169,11 @@
 #define FN_TRAP_DEBUG_BREAK 6 // software breakpoint set by vdebug (GDB/LLDB RSP)
 #define FN_TRAP_DEBUG_STEP 7  // single-step completion trap for vdebug (GDB/LLDB RSP)
 
+#define FN_TRAP_SP_ALIGNMENT 9 // misaligned SP used as a memory base: SIGBUS, BUS_ADRALN
+
+// ESR_EL1 for an AArch64 SP alignment fault: EC 0x26, IL set, ISS zero.
+#define FN_ESR_SP_ALIGNMENT 0x9a000000
+
 #ifdef __ASSEMBLER__
 // Save guest registers into AArch64ThreadState pointed to by x28.
 // Expects guest x16 already saved in [x28, #FN_SCRATCH0] and guest x17 in [x28, #FN_SCRATCH1].

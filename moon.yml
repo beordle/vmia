@@ -34,6 +34,32 @@ tasks:
       - 'tests/matrix/run.sh'
       - 'tests/matrix/prepare_rootfs.sh'
 
+  unit-cli:
+    command: 'sh tests/cli/run.sh'
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/instance/**/*'
+      - 'runtime/core/util/debug_options.*'
+      - 'runtime/sources.txt'
+      - 'runtime/tools/sources.sh'
+      - 'tests/cli/**/*'
+      - 'tests/core/check.h'
+
+  unit-download-index:
+    command: 'node --test tests/release/test_download_index.mjs'
+    inputs:
+      - 'runtime/embed/web/cloudflare/downloads/download_index.mjs'
+      - 'tests/release/test_download_index.mjs'
+
+  unit-release-core:
+    script: |
+      sh tests/core/run.sh "$VMIA_MOON_OUT/unit-release-core" \
+        test_archive test_mm test_sched test_signal test_task \
+        test_snapshot_freeze_aarch64 test_snapshot_freeze_x86_64 test_snapshot_process_table
+    options:
+      os: 'linux'
+      cache: false
+
   unit-host-gles:
     script: |
       set -eu
@@ -72,14 +98,21 @@ tasks:
       - 'runtime/host/darwin/host_sync.c'
       - 'runtime/host/posix/**/*'
       - 'runtime/sources.txt'
-      - 'tests/core/test_sched.c'
+      - 'runtime/host/gles/**/*'
+      - 'tests/core/**/*.c'
+      - 'tests/core/**/*.h'
       - 'tests/core/run.sh'
 
   js-syntax:
-    command: 'node --check runtime/embed/js/vmia.mjs runtime/embed/js/postcopy.mjs runtime/embed/js/net.mjs runtime/embed/js/mt_worker.mjs runtime/embed/js/node.mjs runtime/embed/web/webgpu_gl.mjs runtime/embed/web/gl.mjs runtime/embed/web/audio.mjs runtime/embed/web/screen.mjs runtime/embed/web/desktop.mjs runtime/embed/web/worker.mjs runtime/embed/web/page.mjs'
+    script: |
+      set -eu
+      for module in runtime/embed/js/*.mjs runtime/embed/web/*.mjs runtime/embed/web/cloudflare/downloads/*.mjs; do
+        node --check "$module"
+      done
     inputs:
       - 'runtime/embed/js/*.mjs'
       - 'runtime/embed/web/*.mjs'
+      - 'runtime/embed/web/cloudflare/downloads/*.mjs'
 
   unit-core-clang:
     command: 'CC=clang sh tests/core/run.sh $VMIA_MOON_OUT/unit-clang'
@@ -1241,6 +1274,12 @@ tasks:
     command: 'true'
     inputs: []
     deps: ['layout', 'unit-host-gles', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
+
+  release-preflight:
+    command: 'sh tests/release/preflight.sh'
+    deps: ['layout', 'unit-host-gles', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64', 'unit-cli', 'unit-download-index', 'unit-release-core']
+    options:
+      cache: false
 
   build-all:
     command: 'true'

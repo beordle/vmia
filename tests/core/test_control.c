@@ -287,7 +287,7 @@ static void check_gone(void) {
 static void check_exec_request(void) {
     const char *argv[] = {"/bin/sh", "-c", "echo hi", ""};
     const char *env[] = {"PATH=/bin", "A="};
-    ControlExec exec = {argv, 4, env, 2, "/tmp", "1000:1000"};
+    ControlExec exec = {.argv = argv, .argc = 4, .env = env, .envc = 2, .cwd = "/tmp", .user = "1000:1000"};
     unsigned char *data;
     size_t size;
     CHECK_EQ(kernel_control_exec_encode(&exec, &data, &size), 0);
@@ -309,7 +309,7 @@ static void check_exec_request(void) {
     free(data);
 
     // Without the optional strings, and without variables.
-    ControlExec bare = {argv, 1, NULL, 0, NULL, NULL};
+    ControlExec bare = {.argv = argv, .argc = 1};
     CHECK_EQ(kernel_control_exec_encode(&bare, &data, &size), 0);
     CHECK_EQ(kernel_control_exec_decode(data, size, &back), 0);
     CHECK(back.argc == 1 && back.envc == 0 && !back.cwd && !back.user);
@@ -320,11 +320,11 @@ static void check_exec_request(void) {
     free(data);
 
     // No program, an empty one, or too many strings.
-    ControlExec none = {argv, 0, NULL, 0, NULL, NULL};
+    ControlExec none = {.argv = argv};
     CHECK_EQ(kernel_control_exec_encode(&none, &data, &size), -LINUX_EINVAL);
-    ControlExec empty = {argv + 3, 1, NULL, 0, NULL, NULL};
+    ControlExec empty = {.argv = argv + 3, .argc = 1};
     CHECK_EQ(kernel_control_exec_encode(&empty, &data, &size), -LINUX_EINVAL);
-    ControlExec many = {argv, 1, env, CONTROL_EXEC_STRINGS, NULL, NULL};
+    ControlExec many = {.argv = argv, .argc = 1, .env = env, .envc = CONTROL_EXEC_STRINGS};
     CHECK_EQ(kernel_control_exec_encode(&many, &data, &size), -LINUX_E2BIG);
 
     unsigned char header[CONTROL_HEADER_BYTES];
@@ -393,7 +393,7 @@ static int request_exec(Execer *execer, int32_t *status, char *message, size_t c
     pthread_t thread;
     if (pthread_create(&thread, NULL, serve_exec, execer)) abort();
     const char *argv[] = {"/bin/true", "x"};
-    ControlExec exec = {argv, 2, NULL, 0, NULL, NULL};
+    ControlExec exec = {.argv = argv, .argc = 2};
     unsigned char *data, header[CONTROL_HEADER_BYTES];
     size_t size;
     if (kernel_control_exec_encode(&exec, &data, &size)) abort();

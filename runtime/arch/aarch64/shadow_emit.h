@@ -151,7 +151,7 @@ typedef struct AArch64ThreadState {
     // (engine/shadow/aarch64.h, aarch64_shadow_defer_fault): its Linux signal (0: none), code and
     // address as the host reported it, which the engine makes the guest's there.
     int fault_signal, fault_code;
-    uint64_t fault_address;
+    uint64_t fault_address, fault_esr;
     // Protected by the engine lock: the code space of the instance's shared banks the thread
     // translates shared units into (engine/shadow/aarch64.c, "Shared translations").
     ShadowCodeSpace shared_space;
@@ -160,13 +160,25 @@ typedef struct AArch64ThreadState {
     AArch64ThreadedRegs threaded;
 } AArch64ThreadState;
 
-// The guest's stack pointer, a guest address (in a window, saved_sp is the host's), which whatever
-// reads or sets the guest's SP outside translated code goes through.
+// EL0 data addresses may carry a tag in bits 63:56. Bit 55 is part of the address.
+enum { AARCH64_TBI_ADDRESS_BITS = 56 };
+static inline uint64_t aarch64_untag_address(uint64_t address) {
+    return address & ((UINT64_C(1) << AARCH64_TBI_ADDRESS_BITS) - 1);
+}
+
+// A chunked window's reverse lookup uses the address while the returned SP keeps its tag.
+static inline uint64_t aarch64_window_guest_sp(const GuestWindow *window, uint64_t sp) {
+    if (!window) return sp;
+    uint64_t address = guest_window_chunked(window) ? aarch64_untag_address(sp) : sp;
+    return guest_window_guest(window, (uintptr_t)address) + (sp - address);
+}
 static inline uint64_t aarch64_guest_sp(const AArch64ThreadState *state) {
-    return state->window ? guest_window_guest(state->window, (uintptr_t)state->saved_sp) : state->saved_sp;
+    return aarch64_window_guest_sp(state->window, state->saved_sp);
 }
 static inline void aarch64_set_guest_sp(AArch64ThreadState *state, uint64_t sp) {
-    state->saved_sp = state->window ? guest_window_host(state->window, sp) : sp;
+    const GuestWindow *window = state->window;
+    uint64_t address = window && guest_window_chunked(window) ? aarch64_untag_address(sp) : sp;
+    state->saved_sp = window ? guest_window_host(window, address) + (sp - address) : sp;
 }
 // saved_x and the rest from saved_sp on hold the guest's registers only from a trampoline to the
 // return into translated code: meanwhile translated code may use saved_x[n] to keep xn while it
@@ -265,7 +277,7 @@ typedef struct {
     // (0: none): x27 holds the window's base (FN_FIXED_BIAS, 4 GiB aligned), or a chunked window's
     // delta table (GuestWindow.delta), every access of guest memory adds what it gives, and SP is
     // the host address of the guest's stack pointer. A chunked window's chunks are 2^window_shift
-    // bytes, 12 <= window_shift <= 32. Not with redirect_low_window. Decided as the page is
+    // bytes, 12 <= window_shift <= 40. Not with redirect_low_window. Decided as the page is
     // translated: the code of a page without it is the same, word for word.
     int window;
     unsigned window_shift;

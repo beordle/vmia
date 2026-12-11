@@ -507,8 +507,8 @@ void host_stat_to_kernel(const struct stat *host, KernelStat *out) {
         .ino = (uint64_t)host->st_ino,
         .nlink = (uint64_t)host->st_nlink,
         .mode = (uint32_t)host->st_mode,
-        .uid = host->st_uid == host_uid() ? kernel_identity()->uid : (uint32_t)host->st_uid,
-        .gid = host->st_gid == host_gid() ? kernel_identity()->gid : (uint32_t)host->st_gid,
+        .uid = host->st_uid == host_uid() ? kernel_identity()->uid : 0,
+        .gid = host->st_gid == host_gid() ? kernel_identity()->gid : 0,
         .rdev = (uint64_t)host->st_rdev,
         .size = (int64_t)host->st_size,
         .blksize = (int64_t)host->st_blksize,
@@ -544,14 +544,22 @@ const DebugOptionInfo host_file_debug_options[] = {
 
 static int host_file_caged;
 static int (*fchmod_broker)(int fd, unsigned mode);
+static int (*fchmodat_broker)(int dir, const char *name, unsigned mode);
+static HostOwnerBroker owner_broker;
+static int (*futimens_broker)(int fd, const struct timespec times[2]);
+static ssize_t (*fd_locks_broker)(int fd, char *out, size_t cap);
 
 void host_file_set_caged(int caged) { host_file_caged = caged; }
 void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode)) { fchmod_broker = fn; }
+void host_file_set_fchmodat_broker(int (*fn)(int dir, const char *name, unsigned mode)) { fchmodat_broker = fn; }
+void host_file_set_owner_broker(HostOwnerBroker broker) { owner_broker = broker; }
+void host_file_set_futimens_broker(int (*fn)(int fd, const struct timespec times[2])) { futimens_broker = fn; }
+void host_file_set_fd_locks_broker(ssize_t (*fn)(int fd, char *out, size_t cap)) { fd_locks_broker = fn; }
 
-// --debug test-owner-unsupported: the host file system keeps no attributes, for the tests of
-// what a chown does there.
+// No records are kept: --debug test-owner-unsupported (a host file system without attributes, for
+// the tests of what a chown does there), or a caged worker that no broker keeps them for.
 static int owner_unsupported(void) {
-    if (host_file_caged) return 1;
+    if (host_file_caged && !owner_broker) return 1;
     static int known = -1;
     if (known < 0) known = debug_option("test-owner-unsupported") != NULL;
     return known;
@@ -564,9 +572,9 @@ static int no_attribute(int error) {
     return error == ENODATA || error == ENOTSUP || error == EOPNOTSUPP || error == EPERM || error == ENOENT;
 }
 
-// A file named by directory `dir` and `name` (".": the directory itself), or by `fd` alone when
-// `dir` is -1, as the host's path calls take it. Linux names it through /proc/self/fd, which also
-// reaches a descriptor opened with O_PATH.
+// A file named by directory `dir` and `name` (".": the directory itself, or any open file), as the
+// host's path calls take it. Linux names it through /proc/self/fd, which also reaches a descriptor
+// opened with O_PATH. -1 with errno.
 typedef struct {
     char path[KERNEL_PATH_MAX + 64];
     int nofollow;
@@ -577,39 +585,47 @@ static int owner_name(int dir, const char *name, int nofollow, OwnerName *out) {
 #ifdef __linux__
     int length = strcmp(name, ".") ? snprintf(out->path, sizeof(out->path), "/proc/self/fd/%d/%s", dir, name)
                                    : snprintf(out->path, sizeof(out->path), "/proc/self/fd/%d", dir);
-    if (!strcmp(name, ".")) out->nofollow = 0; // the magic link is the directory
+    if (!strcmp(name, ".")) out->nofollow = 0; // the magic link is the file
 #else
     char directory[PATH_MAX];
-    if (fcntl(dir, F_GETPATH, directory)) return -linux_errno_from_posix(errno);
+    if (fcntl(dir, F_GETPATH, directory)) return -1;
     int length = strcmp(name, ".") ? snprintf(out->path, sizeof(out->path), "%s/%s", directory, name)
                                    : snprintf(out->path, sizeof(out->path), "%s", directory);
 #endif
-    return length < 0 || (size_t)length >= sizeof(out->path) ? -LINUX_ENAMETOOLONG : 0;
+    if (length < 0 || (size_t)length >= sizeof(out->path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
 }
 
-static ssize_t get_attribute(const OwnerName *file, void *value, size_t size) {
+static ssize_t path_attribute(const OwnerName *file, HostOwnerOp op, void *value, size_t size) {
 #ifdef __APPLE__
-    return getxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0, file->nofollow ? XATTR_NOFOLLOW : 0);
+    int options = file->nofollow ? XATTR_NOFOLLOW : 0;
+    if (op == HOST_OWNER_GET) return getxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0, options);
+    if (op == HOST_OWNER_SET) return setxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0, options);
+    return removexattr(file->path, KERNEL_OWNER_XATTR, options);
 #else
-    return file->nofollow ? lgetxattr(file->path, KERNEL_OWNER_XATTR, value, size)
-                          : getxattr(file->path, KERNEL_OWNER_XATTR, value, size);
-#endif
-}
-
-static int set_attribute(const OwnerName *file, const void *value, size_t size) {
-#ifdef __APPLE__
-    return setxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0, file->nofollow ? XATTR_NOFOLLOW : 0);
-#else
-    return file->nofollow ? lsetxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0)
-                          : setxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0);
-#endif
-}
-
-static int remove_attribute(const OwnerName *file) {
-#ifdef __APPLE__
-    return removexattr(file->path, KERNEL_OWNER_XATTR, file->nofollow ? XATTR_NOFOLLOW : 0);
-#else
+    if (op == HOST_OWNER_GET)
+        return file->nofollow ? lgetxattr(file->path, KERNEL_OWNER_XATTR, value, size)
+                              : getxattr(file->path, KERNEL_OWNER_XATTR, value, size);
+    if (op == HOST_OWNER_SET)
+        return file->nofollow ? lsetxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0)
+                              : setxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0);
     return file->nofollow ? lremovexattr(file->path, KERNEL_OWNER_XATTR) : removexattr(file->path, KERNEL_OWNER_XATTR);
+#endif
+}
+
+// The attribute of open file `fd` itself; EBADF for a descriptor opened with O_PATH.
+static ssize_t fd_attribute(int fd, HostOwnerOp op, void *value, size_t size) {
+#ifdef __APPLE__
+    if (op == HOST_OWNER_GET) return fgetxattr(fd, KERNEL_OWNER_XATTR, value, size, 0, 0);
+    if (op == HOST_OWNER_SET) return fsetxattr(fd, KERNEL_OWNER_XATTR, value, size, 0, 0);
+    return fremovexattr(fd, KERNEL_OWNER_XATTR, 0);
+#else
+    if (op == HOST_OWNER_GET) return fgetxattr(fd, KERNEL_OWNER_XATTR, value, size);
+    if (op == HOST_OWNER_SET) return fsetxattr(fd, KERNEL_OWNER_XATTR, value, size, 0);
+    return fremovexattr(fd, KERNEL_OWNER_XATTR);
 #endif
 }
 
@@ -623,40 +639,6 @@ static int lend_permission(const OwnerName *file, mode_t bit, mode_t *restore) {
     *restore = status.st_mode & 07777;
     return !chmod(file->path, *restore | bit);
 }
-
-static int read_owner(const OwnerName *file, KernelOwner *out) {
-    if (owner_unsupported()) return 0;
-    unsigned char bytes[KERNEL_OWNER_MAX];
-    ssize_t size = get_attribute(file, bytes, sizeof(bytes));
-    mode_t restore;
-    if (size < 0 && errno == EACCES && lend_permission(file, S_IRUSR, &restore)) {
-        size = get_attribute(file, bytes, sizeof(bytes));
-        int saved = errno;
-        (void)chmod(file->path, restore);
-        errno = saved;
-    }
-    if (size < 0) return no_attribute(errno) ? 0 : -linux_errno_from_posix(errno);
-    return kernel_owner_decode(bytes, (size_t)size, out) ? 0 : 1;
-}
-
-static int write_owner(const OwnerName *file, const KernelOwner *owner) {
-    if (owner_unsupported()) return owner ? -LINUX_EPERM : 0;
-    unsigned char bytes[KERNEL_OWNER_MAX];
-    size_t length = owner ? kernel_owner_encode(owner, bytes) : 0;
-    int result = owner ? set_attribute(file, bytes, length) : remove_attribute(file);
-    mode_t restore;
-    if (result && errno == EACCES && lend_permission(file, S_IWUSR, &restore)) {
-        result = owner ? set_attribute(file, bytes, length) : remove_attribute(file);
-        int saved = errno;
-        (void)chmod(file->path, restore);
-        errno = saved;
-    }
-    if (!result || (!owner && no_attribute(errno))) return 0;
-    // A host file system without user attributes cannot record another owner.
-    return errno == ENOTSUP || errno == EOPNOTSUPP || errno == EPERM ? -LINUX_EPERM : -linux_errno_from_posix(errno);
-}
-
-static int keeps_owner(mode_t mode) { return S_ISREG(mode) || S_ISDIR(mode); }
 
 #if defined(__linux__) && defined(__x86_64__)
 // getxattrat(2) (Linux 6.13): the attribute of `name` in `dir` in one call, where the path through
@@ -685,104 +667,6 @@ static ssize_t getxattr_at(int dir, const char *name, int nofollow, void *value,
 }
 #endif
 
-// The owner record of the file named by `dir` and `name` (KernelOwnerReader): what the cache
-// in core/fd/owner.h reads when it cannot answer from the change time.
-typedef struct {
-    int dir;
-    const char *name;
-    int nofollow;
-} OwnerAt;
-
-static int read_owner_at(void *context, KernelOwner *out) {
-    const OwnerAt *at = context;
-#if defined(__linux__) && defined(__x86_64__)
-    if (!owner_unsupported()) {
-        unsigned char bytes[KERNEL_OWNER_MAX];
-        ssize_t size = getxattr_at(at->dir, at->name, at->nofollow, bytes, sizeof(bytes));
-        if (size >= 0) return kernel_owner_decode(bytes, (size_t)size, out) ? 0 : 1;
-        if (errno != ENOSYS && errno != EACCES) return no_attribute(errno) ? 0 : -linux_errno_from_posix(errno);
-        // Otherwise (EACCES, which lends a permission, or no such call) the path way below.
-    }
-#endif
-    OwnerName file;
-    int error = owner_name(at->dir, at->name, at->nofollow, &file);
-    return error ? error : read_owner(&file, out);
-}
-
-void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status) {
-    if (!keeps_owner((mode_t)status->mode)) return;
-    OwnerAt at = {dir, name, nofollow};
-    kernel_owner_resolve(status, 1, read_owner_at, &at);
-}
-
-int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, uint32_t gid, uint32_t mode) {
-    int itself = !strcmp(name, "."); // `dir` is the file, open
-    struct stat status;
-    if (itself ? fstat(dir, &status) : fstatat(dir, name, &status, nofollow ? AT_SYMLINK_NOFOLLOW : 0))
-        return -linux_errno_from_posix(errno);
-    KernelOwner owner;
-    int needed = kernel_owner_record(uid, gid, mode, 0, &owner);
-    // A symbolic link keeps no owner: it stays the standard user's, as Linux's chown of a link
-    // would succeed.
-    if (S_ISLNK(status.st_mode)) return 0;
-    if (!keeps_owner(status.st_mode)) return needed ? -LINUX_EPERM : 0;
-    OwnerName file;
-    int error = owner_name(dir, name, nofollow, &file);
-    KernelOwner current;
-    if (!error) needed = kernel_owner_update(read_owner(&file, &current) > 0 ? &current : NULL, uid, gid, mode, 0, &owner);
-    if (!error) error = write_owner(&file, needed ? &owner : NULL);
-    kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
-    if (!error && (status.st_mode & 07777) != (mode & 07777) &&
-        (itself ? (fchmod_broker ? fchmod_broker(dir, mode & 07777u) : fchmod(dir, (mode_t)(mode & 07777)))
-                : fchmodat(dir, name, (mode_t)(mode & 07777), nofollow ? AT_SYMLINK_NOFOLLOW : 0)))
-        error = -linux_errno_from_posix(errno);
-    return error;
-}
-
-int host_owner_write_fd(int fd, const KernelOwner *record) {
-    if (owner_unsupported()) return -LINUX_EPERM;
-    unsigned char bytes[KERNEL_OWNER_MAX];
-    size_t length = kernel_owner_encode(record, bytes);
-#ifdef __APPLE__
-    int result = fsetxattr(fd, KERNEL_OWNER_XATTR, bytes, length, 0, 0);
-#else
-    int result = fsetxattr(fd, KERNEL_OWNER_XATTR, bytes, length, 0);
-#endif
-    struct stat status;
-    if (result && errno == EACCES && !fstat(fd, &status) && status.st_uid == geteuid() && !(status.st_mode & S_IWUSR) &&
-        !fchmod(fd, (status.st_mode & 07777) | S_IWUSR)) {
-        // The host wants write permission for a user attribute: lent for the call, as write_owner.
-#ifdef __APPLE__
-        result = fsetxattr(fd, KERNEL_OWNER_XATTR, bytes, length, 0, 0);
-#else
-        result = fsetxattr(fd, KERNEL_OWNER_XATTR, bytes, length, 0);
-#endif
-        int saved = errno;
-        (void)fchmod(fd, status.st_mode & 07777);
-        errno = saved;
-    }
-    if (!result) return 0;
-    return errno == ENOTSUP || errno == EOPNOTSUPP || errno == EPERM ? -LINUX_EPERM : -linux_errno_from_posix(errno);
-}
-
-int host_owner_read_at(int dir, const char *name, KernelOwner *out) {
-    OwnerAt at = {dir, name, 1};
-    return read_owner_at(&at, out);
-}
-
-int host_owner_write_at(int dir, const char *name, const KernelOwner *record) {
-    struct stat status;
-    int itself = !strcmp(name, ".");
-    if (itself ? fstat(dir, &status) : fstatat(dir, name, &status, AT_SYMLINK_NOFOLLOW))
-        return -linux_errno_from_posix(errno);
-    if (!keeps_owner(status.st_mode)) return -LINUX_EPERM;
-    OwnerName file;
-    int error = owner_name(dir, name, 1, &file);
-    if (!error) error = write_owner(&file, record);
-    kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
-    return error;
-}
-
 #if defined(__linux__) && defined(__x86_64__)
 // setxattrat(2) (Linux 6.13): the attribute of `name` in `dir` in one call, as getxattr_at reads it.
 // -1 with errno; ENOSYS once, on an older host, and the caller takes the other way from then on.
@@ -807,27 +691,152 @@ static int setxattr_at(int dir, const char *name, const void *value, size_t size
 }
 #endif
 
-int host_owner_write_new(int dir, const char *name, const KernelOwner *record) {
+ssize_t host_owner_attribute(int dir, const char *name, int nofollow, HostOwnerOp op, void *value, size_t size) {
+    int itself = !strcmp(name, ".");
+    if (op == HOST_OWNER_STAT) {
+        if (size < sizeof(struct stat)) {
+            errno = EINVAL;
+            return -1;
+        }
+        int failed = itself ? fstat(dir, value) : fstatat(dir, name, value, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+        return failed ? -1 : (ssize_t)sizeof(struct stat);
+    }
+    if (itself) {
+        // An O_PATH descriptor (EBADF) and a lent permission take the path way below.
+        ssize_t result = fd_attribute(dir, op, value, size);
+        if (result >= 0 || (errno != EBADF && errno != EACCES)) return result;
+    }
 #if defined(__linux__) && defined(__x86_64__)
-    if (!owner_unsupported()) {
-        unsigned char bytes[KERNEL_OWNER_MAX];
-        size_t length = kernel_owner_encode(record, bytes);
-        if (!setxattr_at(dir, name, bytes, length)) return 0;
-        if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == EPERM) return -LINUX_EPERM;
-        // Otherwise (EACCES, which lends a permission, or no such call) the path way below.
+    // One call where the host has it; a lent permission and an older host take the path way below.
+    else if (op == HOST_OWNER_GET) {
+        ssize_t got = getxattr_at(dir, name, nofollow, value, size);
+        if (got >= 0 || (errno != ENOSYS && errno != EACCES)) return got;
+    } else if (op == HOST_OWNER_SET && !itself && nofollow) {
+        if (!setxattr_at(dir, name, value, size)) return 0;
+        if (errno != ENOSYS && errno != EACCES) return -1;
     }
 #endif
-    return host_owner_write_at(dir, name, record);
+    OwnerName file;
+    if (owner_name(dir, name, nofollow, &file)) return -1;
+    ssize_t result = path_attribute(&file, op, value, size);
+    mode_t restore;
+    if (result < 0 && errno == EACCES && lend_permission(&file, op == HOST_OWNER_GET ? S_IRUSR : S_IWUSR, &restore)) {
+        result = path_attribute(&file, op, value, size);
+        int saved = errno;
+        (void)chmod(file.path, restore);
+        errno = saved;
+    }
+    return result;
+}
+
+// The owner calls, made where this process may: by itself, or by the broker for a caged worker,
+// which has no attribute calls and, without Landlock, no path calls. An open file's own stat is
+// always its own.
+static ssize_t owner_call(int dir, const char *name, int nofollow, HostOwnerOp op, void *value, size_t size) {
+    int own = !host_file_caged || !owner_broker || (op == HOST_OWNER_STAT && !strcmp(name, "."));
+    return own ? host_owner_attribute(dir, name, nofollow, op, value, size)
+               : owner_broker(dir, name, nofollow, op, value, size);
+}
+
+static int owner_stat(int dir, const char *name, int nofollow, struct stat *status) {
+    return owner_call(dir, name, nofollow, HOST_OWNER_STAT, status, sizeof(*status)) < 0 ? -linux_errno_from_posix(errno)
+                                                                                         : 0;
+}
+
+// The record of the file: 1 with *out, 0 when it has none, or a negative Linux errno.
+static int read_owner(int dir, const char *name, int nofollow, KernelOwner *out) {
+    if (owner_unsupported()) return 0;
+    unsigned char bytes[KERNEL_OWNER_MAX];
+    ssize_t size = owner_call(dir, name, nofollow, HOST_OWNER_GET, bytes, sizeof(bytes));
+    if (size < 0) return no_attribute(errno) ? 0 : -linux_errno_from_posix(errno);
+    return kernel_owner_decode(bytes, (size_t)size, out) ? 0 : 1;
+}
+
+// The record written, or removed with NULL.
+static int write_owner(int dir, const char *name, int nofollow, const KernelOwner *owner) {
+    if (owner_unsupported()) return owner ? -LINUX_EPERM : 0;
+    unsigned char bytes[KERNEL_OWNER_MAX];
+    size_t length = owner ? kernel_owner_encode(owner, bytes) : 0;
+    ssize_t result = owner_call(dir, name, nofollow, owner ? HOST_OWNER_SET : HOST_OWNER_REMOVE, bytes, length);
+    if (result >= 0 || (!owner && no_attribute(errno))) return 0;
+    // A host file system without user attributes cannot record another owner.
+    return errno == ENOTSUP || errno == EOPNOTSUPP || errno == EPERM ? -LINUX_EPERM : -linux_errno_from_posix(errno);
+}
+
+static int keeps_owner(mode_t mode) { return S_ISREG(mode) || S_ISDIR(mode); }
+
+static int chmod_at(int dir, const char *name, mode_t mode) {
+    if (!strcmp(name, ".")) return fchmod_broker ? fchmod_broker(dir, mode) : fchmod(dir, mode);
+    return fchmodat_broker ? fchmodat_broker(dir, name, mode) : fchmodat(dir, name, mode, 0);
+}
+
+// The owner record of the file named by `dir` and `name` (KernelOwnerReader): what the cache
+// in core/fd/owner.h reads when it cannot answer from the change time.
+typedef struct {
+    int dir;
+    const char *name;
+    int nofollow;
+} OwnerAt;
+
+static int read_owner_at(void *context, KernelOwner *out) {
+    const OwnerAt *at = context;
+    return read_owner(at->dir, at->name, at->nofollow, out);
+}
+
+void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status) {
+    if (!keeps_owner((mode_t)status->mode)) return;
+    OwnerAt at = {dir, name, nofollow};
+    kernel_owner_resolve(status, 1, read_owner_at, &at);
+}
+
+int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, uint32_t gid, uint32_t mode) {
+    struct stat status;
+    int error = owner_stat(dir, name, nofollow, &status);
+    if (error) return error;
+    KernelOwner owner;
+    int needed = kernel_owner_record(uid, gid, mode, 0, &owner);
+    // A symbolic link keeps no owner: it stays the standard user's, as Linux's chown of a link
+    // would succeed.
+    if (S_ISLNK(status.st_mode)) return 0;
+    if (!keeps_owner(status.st_mode)) return needed ? -LINUX_EPERM : 0;
+    KernelOwner current;
+    needed = kernel_owner_update(read_owner(dir, name, nofollow, &current) > 0 ? &current : NULL, uid, gid, mode, 0, &owner);
+    error = write_owner(dir, name, nofollow, needed ? &owner : NULL);
+    kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
+    if (!error && (status.st_mode & 07777) != (mode & 07777) && chmod_at(dir, name, (mode_t)(mode & 07777)))
+        error = -linux_errno_from_posix(errno);
+    return error;
+}
+
+int host_owner_write_fd(int fd, const KernelOwner *record) {
+    if (owner_unsupported()) return -LINUX_EPERM;
+    return write_owner(fd, ".", 0, record);
+}
+
+int host_owner_read_at(int dir, const char *name, KernelOwner *out) { return read_owner(dir, name, 1, out); }
+
+int host_owner_write_at(int dir, const char *name, const KernelOwner *record) {
+    struct stat status;
+    int error = owner_stat(dir, name, 1, &status);
+    if (error) return error;
+    if (!keeps_owner(status.st_mode)) return -LINUX_EPERM;
+    error = write_owner(dir, name, 1, record);
+    kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
+    return error;
+}
+
+int host_owner_write_new(int dir, const char *name, const KernelOwner *record) {
+    // Nothing knows the file yet: no stat to check it or to forget it by.
+    return write_owner(dir, name, 1, record);
 }
 
 void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode) {
-    OwnerName file;
     KernelOwner owner;
-    if (owner_name(dir, name, nofollow, &file) || read_owner(&file, &owner) <= 0) return;
+    if (read_owner(dir, name, nofollow, &owner) <= 0) return;
     // The record holds the bits the host may drop (set-ID); it changes with the mode.
     KernelOwner current = owner;
     int needed = kernel_owner_update(&current, owner.uid, owner.gid, mode, 0, &owner);
-    (void)write_owner(&file, needed ? &owner : NULL);
+    (void)write_owner(dir, name, nofollow, needed ? &owner : NULL);
 }
 
 static int file_stat(void *object, KernelStat *out) {
@@ -848,26 +857,8 @@ static int file_stat(void *object, KernelStat *out) {
     } else {
         host_owner_apply_at(fd, ".", 0, out);
     }
-#ifdef __APPLE__
-    if (S_ISDIR(host.st_mode)) {
-        uint32_t dirflags = 0;
-        ssize_t got = fgetxattr(fd, "user.vmia.dirflags", &dirflags, sizeof(dirflags), 0, 0);
-        if (got == (ssize_t)sizeof(dirflags))
-            out->file_flags = dirflags & (KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT);
-    }
-#endif
     return 0;
 }
-
-#ifdef __APPLE__
-static int64_t file_getxattr(void *object, const char *name, void *out, size_t size) {
-    const HostFile *file = object;
-    if (!name || !*name || strlen(name) > XATTR_MAXNAMELEN) return -LINUX_EINVAL;
-    if (!strncmp(name, "user.vmia.", sizeof("user.vmia.") - 1)) return -LINUX_ENODATA;
-    ssize_t got = fgetxattr(file->fd, name, size ? out : NULL, size, 0, 0);
-    return got < 0 ? -linux_errno_from_posix(errno) : (int64_t)got;
-}
-#endif
 
 #ifdef __linux__
 static int file_is_anon_pipe(const HostFile *file) {
@@ -1016,7 +1007,8 @@ void host_times_from_kernel(const KernelTimespec times[2], struct timespec out[2
 static int file_utimens(void *object, const KernelTimespec times[2]) {
     struct timespec host[2];
     host_times_from_kernel(times, host);
-    return (int)result_of(futimens(((HostFile *)object)->fd, host));
+    int fd = ((HostFile *)object)->fd;
+    return (int)result_of(futimens_broker ? futimens_broker(fd, host) : futimens(fd, host));
 }
 
 // A lock that may wait: not begun when the calling thread can take a signal already, and ended by
@@ -1107,19 +1099,43 @@ static int parse_held_lock(const char *line, KernelHeldLock *lock) {
 static int file_held_locks(void *object, KernelHeldLock *held, size_t capacity) {
 #ifdef __linux__
     HostFile *file = object;
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", file->fd);
-    FILE *info = fopen(path, "re");
-    if (!info) return (int)result_of(-1);
-    char line[256];
-    int count = 0;
-    while (fgets(line, sizeof(line), info)) {
-        KernelHeldLock lock;
-        if (strncmp(line, "lock:", 5) || !parse_held_lock(line, &lock)) continue;
-        if ((size_t)count < capacity) held[count] = lock;
-        ++count;
+    // The descriptor's fdinfo: from the broker for a caged worker, else read here.
+    char text[4096];
+    if (fd_locks_broker) {
+        if (fd_locks_broker(file->fd, text, sizeof(text)) < 0) return (int)result_of(-1);
+    } else {
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", file->fd);
+        int info = open(path, O_RDONLY | O_CLOEXEC);
+        if (info < 0) return (int)result_of(-1);
+        size_t size = 0;
+        int failed = 0;
+        while (size < sizeof(text) - 1) {
+            ssize_t got = read(info, text + size, sizeof(text) - 1 - size);
+            if (got < 0 && errno == EINTR) continue;
+            if (got < 0) failed = errno;
+            if (got <= 0) break;
+            size += (size_t)got;
+        }
+        char extra;
+        int whole = size < sizeof(text) - 1 || read(info, &extra, 1) == 0;
+        close(info);
+        if (failed) return -linux_errno_from_posix(failed);
+        if (!whole) return -LINUX_ENOSPC; // more locks than are read: never a short list
+        text[size] = 0;
     }
-    fclose(info);
+    int count = 0;
+    for (char *line = text; *line;) {
+        char *end = strchr(line, '\n');
+        if (end) *end = 0;
+        KernelHeldLock lock;
+        if (!strncmp(line, "lock:", 5) && parse_held_lock(line, &lock)) {
+            if ((size_t)count < capacity) held[count] = lock;
+            ++count;
+        }
+        if (!end) break;
+        line = end + 1;
+    }
     return count;
 #else
     (void)object, (void)held, (void)capacity;
@@ -1515,9 +1531,6 @@ const KernelFileOps host_file_ops = {
     .chmod = file_chmod,
     .chown = file_chown,
     .utimens = file_utimens,
-#ifdef __APPLE__
-    .getxattr = file_getxattr,
-#endif
     .flock = file_flock,
     .lock = file_lock,
     .held_locks = file_held_locks,

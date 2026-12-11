@@ -1,6 +1,6 @@
 # VMIA Cookbook & Recipes
 
-Practical commands for building, sandboxing, snapshotting, debugging, and deploying VMIA across hosts.
+Practical commands for building, snapshotting, debugging, and deploying VMIA across hosts. The native recipes use trusted programs, root filesystems, and snapshots. See the [security model](../SECURITY.md) for deployment boundaries.
 
 ---
 
@@ -39,18 +39,9 @@ sh runtime/tools/build_windows.sh --arch aarch64 /tmp/vmia-win-arm64
 
 ## 3. Live Snapshot & HTTP `206 Range` Lazy Restore
 
-```sh
-/tmp/vmia/vmia run --name app --root /tmp/alpine /bin/busybox sh -c \
-  'i=0; while :; do i=$((i+1)); [ $((i % 2000000)) = 0 ] && echo tick $i; done' &
-sleep 3
-/tmp/vmia/vmia snapshot --exit app /tmp/app.snap && wait
+Start with the [local checkpoint demo](../README.md#2-checkpoint-and-resume-a-live-counter) for a complete run from an empty Alpine setup. `vmia snapshot` saves running workloads started by VMIA. For a directory-backed guest, give `restore` the root filesystem and any required bind mounts again.
 
-# Local lazy restore
-/tmp/vmia/vmia restore --lazy --root /tmp/alpine /tmp/app.snap
-
-# Direct S3 / COS HTTP 206 Range lazy restore
-/tmp/vmia/vmia restore --lazy --root /tmp/alpine https://.../app.snap
-```
+For remote lazy restore, first upload the trusted `.snap` to an HTTPS endpoint that serves byte-range requests with `206 Partial Content`. Pass that URL in place of the local snapshot path to `vmia restore --lazy` and supply the matching root filesystem on the destination. See the [lazy restore design and compatibility notes](../runtime/refactor/43-lazy-snapshot-cos.md).
 
 ---
 
@@ -87,14 +78,17 @@ Pass `?gui=COMMAND` in the URL to render guest Wayland windows on WebGPU / WebGL
 
 ---
 
-## 5. Jail an AI Agent or Untrusted Script
+## 5. Configure Mounts and Egress for a Trusted Program
+
+This example gives a trusted shell a read-only Alpine base, a writable upper layer for root changes, and read-only access to the current host directory. The current directory's contents are visible to the guest. Replace `/tmp/alpine` with your trusted Alpine root filesystem.
 
 ```sh
-/tmp/vmia/vmia run --root /tmp/alpine:ro --upper /tmp/scratch \
-  --egress deny -v /path/to/workspace:/work -w /work /bin/sh
+scratch=$(mktemp -d)
+/tmp/vmia/vmia run -i -t --root /tmp/alpine:ro --upper "$scratch" \
+  --egress deny -v "$PWD:/work:ro" -w /work /bin/sh
 ```
 
-Swap `--egress deny` for `--egress socks5://127.0.0.1:1080` or `http://...` to route all guest TCP and DNS through a proxy.
+`--egress deny` disables VMIA-managed guest egress. Supply a SOCKS5 or HTTP proxy URL to configure guest proxying. These flags control the guest's filesystem view and network access. To run an untrusted script or agent, put the whole native deployment inside a separate OS sandbox or VM. See the [native CLI controls](../SECURITY.md#native-cli-controls).
 
 ---
 

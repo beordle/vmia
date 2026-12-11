@@ -6,11 +6,11 @@ All numbers below are from real executions of unmodified Linux ELF binaries agai
 
 ## 1. Linux x86-64 (Shadow JIT vs. Native)
 
-Median of 10 interleaved runs on a 4-CPU Linux host ([raw report](../tests/perf/results/f457797-linux-x86_64.md) · [benchmark harness](../tests/perf/README.md)):
+Median of 10 interleaved runs on a 4-CPU Linux host. The raw report identifies the build as a dirty checkout of `f457797` and marks the interpreter result as noisy. [Raw report](../tests/perf/results/f457797-linux-x86_64.md) · [Benchmark harness](../tests/perf/README.md)
 
-| Workload | VMIA, × native |
+| Workload | VMIA elapsed time / native elapsed time |
 | --- | ---: |
-| CPU: interpreter loop (`cpu.interp`) | **1.1×** |
+| CPU: interpreter loop (`cpu.interp`) | **1.14×** |
 | TCP round trip | **1.2×** |
 | CPU: recursive calls (`cpu.fib`) | **1.7×** |
 | System call (`sys.getpid`) | **2.2×** |
@@ -47,6 +47,12 @@ Single cold-start runs with unmodified Alpine 3.21 ELF binaries (no warmup, incl
 | Python 3.12 (5-workload suite) | — | **5.44s** (`9.94s` wall) | `py-fib30` 1.70s (12.8× native); WebKit 10-deep fallback: 8.91s |
 
 *(TabBench reference ratios for `unkernel` and `CheerpX` are from [leaningtech/tabbench](https://github.com/leaningtech/tabbench) on Intel Core Ultra 7 268V / Chrome with warmup; compare ratios to native rather than absolute seconds.)*
+
+---
+
+## 4. ESP32-S3 Memory Footprint
+
+The ESP32-S3 prototype recorded an approximately **1.6 MiB** instance memory footprint with a Flash XIP root filesystem in QEMU. See the [ESP32-S3 setup](cookbook.md#7-resume-a-64-bit-linux-snapshot-on-an-8-mib-psram-esp32-s3) for the emulator configuration.
 
 ---
 

@@ -359,7 +359,11 @@ static struct {
     KernelInprocess *inprocess; // &inprocess_storage with `multi`, else NULL
     LinuxGui *gui;
     KernelSnapshotDeviceInbox dev_inbox;
-} worker;
+    // The snapshot file `vmia restore` names, opened before the worker enters its sandbox
+    // (enter_linux_sandbox), which grants paths the guest's files are in and not this one: the
+    // worker holds the file, not access to its path. -1 when the snapshot is not a local file.
+    int restore_fd;
+} worker = {.restore_fd = -1};
 
 static KernelProcessTable *processes(void) { return &worker.instance.processes; }
 
@@ -2272,14 +2276,23 @@ static void linux_restore_leader_ready(void *opaque) {
     linux_reaper_watch(&worker.process_host);
 }
 
+static int snapshot_is_http(const char *path) {
+    return strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0;
+}
+
+static int snapshot_is_tcp(const char *path) {
+    return strncmp(path, "tcp://", 6) == 0;
+}
+
 static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineConfig *config) {
-    int is_tcp = strncmp(path, "tcp://", 6) == 0;
-    int is_http = strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0;
+    int is_tcp = snapshot_is_tcp(path);
+    int is_http = snapshot_is_http(path);
     int fd = -1;
     struct stat status = {0};
     void *data = MAP_FAILED;
     if (!is_http && !is_tcp) {
-        fd = open(path, O_RDONLY | O_CLOEXEC);
+        fd = worker.restore_fd;
+        worker.restore_fd = -1; // restore_snapshot owns it from here
         data = fd < 0 || fstat(fd, &status) || !status.st_size ? MAP_FAILED :
             mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (data == MAP_FAILED) {
@@ -2694,10 +2707,15 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
     if (spec->unsafe || worker.multi || restore || spec->gpu || spec->gui || spec->audio ||
         debug_option("no-seccomp"))
         return;
-    // Both Linux 5.13+ (Landlock) and pre-5.13 Linux (Brokered I/O) route socket() and fchmod()
-    // through the broker and enforce the same pure-additive worker allowlist + graylist with
+    // Both Linux 5.13+ (Landlock) and pre-5.13 Linux (Brokered I/O) route socket(), fchmod(),
+    // futimens() (the broker refuses these two on a read-only mount) and a descriptor's locks
+    // (its /proc fdinfo, which no Landlock rule opens) through the broker and enforce the same pure-additive worker allowlist + graylist with
     // default SECCOMP_RET_KILL_PROCESS (host/linux/syscall_policy.h).
     host_file_set_caged(1);
+    // Owner records (core/fd/owner.h): the cage has no attribute calls, so the broker keeps them.
+    host_file_set_owner_broker(linux_broker_owner);
+    host_file_set_futimens_broker(linux_broker_futimens);
+    host_file_set_fd_locks_broker(linux_broker_fd_locks);
     host_file_set_fchmod_broker(linux_broker_fchmod);
     posix_host_net_set_socket_broker(linux_broker_socket);
     if (linux_sandbox_landlock_active()) {
@@ -2706,6 +2724,7 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
         return;
     }
     dir_fs_set_broker(&linux_dir_fs_broker);
+    host_file_set_fchmodat_broker(linux_broker_fchmodat);
     linux_broker_set_caged(1);
     if (linux_syscall_filter_install_worker(0))
         fail("cannot install worker seccomp cage (--debug no-seccomp or --unsafe runs without it)");
@@ -2799,6 +2818,8 @@ int instance_run(const RunSpec *spec) {
     }
     take_name();
     open_instance(self);
+    if (restore && !snapshot_is_http(spec->restore) && !snapshot_is_tcp(spec->restore))
+        worker.restore_fd = open(spec->restore, O_RDONLY | O_CLOEXEC); // restore_snapshot says when it failed
     enter_linux_sandbox(spec);
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).
     if (!restore && kernel_process_start(&self->main_thread.task, getpid(), gettid(), NULL))

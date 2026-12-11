@@ -837,20 +837,8 @@ static int fs_chown(void *opaque, KernelFsNode dir, const char *path, uint32_t u
     Walk walk;
     int error = walk_path(fs, dir, path, !nofollow, &walk);
     if (!error) {
-        if (dir_fs_broker) {
-            struct stat status;
-            int itself = !strcmp(walk.name, ".");
-            if (itself ? fstat(walk_top(&walk), &status)
-                       : sys_fstatat(walk_top(&walk), walk.name, &status, walk.nofollow ? AT_SYMLINK_NOFOLLOW : 0))
-                error = failure();
-            else if (!S_ISLNK(status.st_mode) && (status.st_mode & 07777) != (mode & 07777) &&
-                     (itself ? (dir_fs_broker->fchmod ? dir_fs_broker->fchmod(walk_top(&walk), mode & 07777u)
-                                                      : fchmod(walk_top(&walk), (mode_t)(mode & 07777)))
-                             : sys_fchmodat(walk_top(&walk), walk.name, (mode_t)(mode & 07777))))
-                error = failure();
-        } else {
-            error = host_owner_chown_at(walk_top(&walk), walk.name, walk.nofollow, uid, gid, mode);
-        }
+        // Through the broker for a caged worker: host_owner_chown_at's calls are host_file.h's.
+        error = host_owner_chown_at(walk_top(&walk), walk.name, walk.nofollow, uid, gid, mode);
     }
     walk_close(&walk);
     return error;
@@ -1221,6 +1209,9 @@ const KernelHostfsLower dir_fs_hostfs = {
     .marker = record_marker,
     .create = record_create,
     .native_fifo = 1,
+#ifdef __linux__
+    .native_socket = 1, // fs_mknod makes socket nodes on Linux alone
+#endif
 };
 
 int dir_fs_init(DirFs *fs, const char *host_path, const KernelBlockHooks *block) {

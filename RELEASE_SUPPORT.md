@@ -1,0 +1,42 @@
+# VMIA Alpha release support
+
+## Before tagging a release
+
+1. Check **Release baseline** in the [release preflight workflow](.github/workflows/release-preflight.yml). It runs on pull requests targeting `main` and pushes to `main`. The baseline checks layout, the CLI, the download index, and native release archives on Linux x86-64 and Apple Silicon macOS. Linux also runs core unit tests for archives, memory, scheduling, signals, tasks, and snapshots.
+2. Run the [release workflow](.github/workflows/release.yml) manually on the candidate ref. Use the intended version label in the `tag` input. Verify that both runner jobs pass and that the combined workflow artifact contains all seven archives and `SHA256SUMS.txt`. A manual run stops at the workflow artifact.
+
+Run the same baseline locally with `moon run vmia:release-preflight` on either release-tested host. It needs Moon, Zig 0.15.2, Python 3.12 or later, Node.js, and the host C toolchain. The native archive test uses a compiled ELF fixture and a temporary state directory.
+
+Run `moon run vmia:unit-core` on Linux for the full core unit suite.
+
+## Release-tested configurations
+
+| Host | Guest | What the release check runs |
+| --- | --- | --- |
+| Linux x86-64 | Linux x86-64 | Shadow ELF execution, local checkpoint and restore |
+| Apple Silicon macOS | Linux AArch64 | Shadow ELF execution, local checkpoint and restore |
+
+Each check extracts the published archive, verifies `vmia --version` against its version label and Git commit, and checks that a Linux ELF counter continues from the checkpoint. The macOS check also verifies the executable and worker bundle signatures. Native binaries report `vmia VERSION (COMMIT)`. Unstamped developer builds report `vmia dev (unknown)`.
+
+Linux AArch64, macOS Rosetta, Windows x64 and ARM64, and the WebAssembly modules are preview archives checked for contents and build metadata. They have separate development tests where noted in the [capability matrix](tests/matrix/CAPABILITY_MATRIX.md). Apple Hypervisor, cross-OS migration, browser integration, and physical iOS or ESP32 devices are outside the release acceptance check.
+
+## Archives and checksums
+
+Each archive includes a Quick Start, `BUILD-INFO`, the VMIA license, the security policy, [third-party notices](THIRD_PARTY_NOTICES.md), and the license texts of the bundled runtime components. The GitHub Release provides `SHA256SUMS.txt` for the archives. Packaged Quick Starts link to source documentation at the release tag. Dry-run bundles use their build commit when there is no matching tag. Published tags are prereleases during Alpha.
+
+A version tag builds the archives, verifies the uploaded bytes on both runners, and publishes an Alpha prerelease only after verification passes. A manual release workflow dispatch exercises the same build and verification steps and uploads workflow artifacts.
+
+### wisp.me downloads
+
+Tags such as `v0.1.0` publish the verified archives under `https://wisp.me/downloads/v0.1.0/`. The release job downloads each archive over its public URL and checks its bytes before publishing `SHA256SUMS.txt`. The Actions summary lists the public file links. The GitHub prerelease follows successful publication on wisp.me. Published filenames are bound to their version tag. Use a new tag for a different build.
+
+The wisp.me home page links to the [download index](https://wisp.me/downloads/). The index uses the most recently published checksum manifest in R2, so the version, package links, and SHA-256 hashes update as each verified release finishes uploading.
+
+To enable the download service, create a private R2 bucket named `vmia-downloads` and deploy the Worker. It adds the link to the existing home page and serves the download index and archives.
+
+```sh
+npx wrangler r2 bucket create vmia-downloads
+npx wrangler deploy --config runtime/embed/web/cloudflare/downloads/wrangler.jsonc
+```
+
+Create R2 S3 credentials with **Object Read & Write** access scoped to `vmia-downloads`. Set `WISP_R2_ACCOUNT_ID` as an Actions variable and store the access key ID and secret access key as `WISP_R2_ACCESS_KEY_ID` and `WISP_R2_SECRET_ACCESS_KEY`. The release job uses those credentials for object uploads. The Worker uses its R2 binding for public downloads.

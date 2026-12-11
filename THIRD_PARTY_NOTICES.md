@@ -23,6 +23,10 @@ Each vendored directory carries an `UPSTREAM.txt` with exact version pins, sourc
 
 ---
 
+The generated OpenGL declarations use `gl.xml`, copyright 2013–2026 The Khronos Group Inc., under Apache-2.0. The Apache 2.0 text is included in the Mbed TLS license file listed above.
+
+Binary release archives include the runtime license files listed above. The test-suite license links below refer to the source checkout.
+
 ## 2. External Conformance Test Suites (`tests/external/`)
 
 These components are used solely as external test harnesses and test dependencies to measure Linux syscall conformance (`tests/external/README.md`). They are not part of VMIA's runtime distribution.

@@ -12,12 +12,14 @@
 //   2. Shadow-hybrid guest trap: RIP < MM_ARENA_END always traps (SECCOMP_RET_TRAP).
 //   3. Exact Equivalence (IFF): returns ALLOW iff arch == X86_64 && !(nr & X32) &&
 //      nr in vmia_worker_allowlist(landlock_fs) && !graylist_eperm.
-//   4. Zero Escape Syscalls: SYS_socket, fchmod/fchown/f*xattr, pidfd_getfd, pidfd_send_signal,
+//   4. Zero Escape Syscalls: SYS_socket, fchmod/fchown/f*xattr, pidfd_getfd,
 //      tkill, seccomp, sync, mlock, execve/execveat, ptrace, bpf, io_uring_setup, mount, unshare,
 //      fchdir, and ALL unknown future syscalls (nr >= 500) unconditionally return KILL_PROCESS
 //      in BOTH landlock_fs=0 and landlock_fs=1!
 //   5. Graylist Parameter Guards: TIOCSTI/TIOCLINUX and ALL fatal/stop signals (anything other
-//      than POSIX-Ign 0 / SIGCHLD=17 / SIGWINCH=28) unconditionally return EPERM.
+//      than POSIX-Ign 0 / SIGCHLD=17 / SIGWINCH=28) unconditionally return EPERM, but for
+//      pidfd_send_signal to PIDFD_SELF_THREAD (the full 64-bit -10000), which alone is ALLOWed:
+//      the worker's own default action and job stop (host/linux/syscall_filter.h, linux_signal_self).
 
 #include <stddef.h>
 #include <stdint.h>
@@ -201,6 +203,8 @@ extern uint64_t nondet_u64(void);
 #define SYS_io_uring_setup     425
 #define SYS_pidfd_open         434
 #define SYS_clone3             435
+#define SYS_restart_syscall    219
+#define SYS_userfaultfd        323
 #define SYS_close_range        436
 #define SYS_openat2            437
 #define SYS_pidfd_getfd        438
@@ -257,6 +261,7 @@ static uint32_t run_bpf_vm(const struct sock_filter *prog, size_t len, const str
             else if (insn.k == offsetof(struct seccomp_data, instruction_pointer) + 4)
                 A = (uint32_t)(data->instruction_pointer >> 32);
             else if (insn.k == offsetof(struct seccomp_data, args[0])) A = (uint32_t)data->args[0];
+            else if (insn.k == offsetof(struct seccomp_data, args[0]) + 4) A = (uint32_t)(data->args[0] >> 32);
             else if (insn.k == offsetof(struct seccomp_data, args[1])) A = (uint32_t)data->args[1];
             else if (insn.k == offsetof(struct seccomp_data, args[2])) A = (uint32_t)data->args[2];
             else __CPROVER_assert(0, "unexpected BPF_ABS offset");
@@ -304,9 +309,10 @@ static void verify_mode(int landlock_fs, const VmiaSyscallRange *ranges, size_t 
     uint32_t arch = nondet_u32();
     uint32_t nr = nondet_u32();
     uint64_t rip = nondet_u64();
+    uint64_t arg0 = nondet_u64();
     uint64_t arg1 = nondet_u64();
     uint64_t arg2 = nondet_u64();
-    struct seccomp_data data = {.nr = (int)nr, .arch = arch, .instruction_pointer = rip, .args = {0, arg1, arg2}};
+    struct seccomp_data data = {.nr = (int)nr, .arch = arch, .instruction_pointer = rip, .args = {arg0, arg1, arg2}};
     uint32_t ret = run_bpf_vm(prog, n, &data);
 
     int bad_arch = (arch != AUDIT_ARCH_X86_64) || ((nr & X32_SYSCALL_BIT) != 0);
@@ -315,7 +321,9 @@ static void verify_mode(int landlock_fs, const VmiaSyscallRange *ranges, size_t 
     int is_bad_kill = (nr == SYS_kill) && ((uint32_t)arg1 != 0u) && ((uint32_t)arg1 != 17u);
     int is_bad_tgkill = (nr == SYS_tgkill) && ((uint32_t)arg2 != 17u);
     int is_bad_sigq = (nr == SYS_rt_tgsigqueueinfo) && ((uint32_t)arg2 != 28u);
-    int is_eperm = !bad_arch && !guest_trap && (is_tiocsti || is_bad_kill || is_bad_tgkill || is_bad_sigq);
+    int is_self_pidfd = (nr == SYS_pidfd_send_signal) && (arg0 == (uint64_t)(int64_t)-10000 /* PIDFD_SELF_THREAD */);
+    int is_bad_pidfd = (nr == SYS_pidfd_send_signal) && !is_self_pidfd;
+    int is_eperm = !bad_arch && !guest_trap && (is_tiocsti || is_bad_kill || is_bad_tgkill || is_bad_sigq || is_bad_pidfd);
 
     if (bad_arch) {
         __CPROVER_assert(ret == SECCOMP_RET_KILL_PROCESS, "non-x86_64 or x32 MUST KILL");
@@ -323,8 +331,12 @@ static void verify_mode(int landlock_fs, const VmiaSyscallRange *ranges, size_t 
         __CPROVER_assert(ret == SECCOMP_RET_TRAP, "guest RIP<MM_ARENA_END MUST TRAP");
     } else if (is_eperm) {
         __CPROVER_assert(ret == (SECCOMP_RET_ERRNO | EPERM), "TIOCSTI or fatal/stop signal MUST EPERM");
+    } else if (is_self_pidfd) {
+        __CPROVER_assert(ret == SECCOMP_RET_ALLOW, "pidfd_send_signal to PIDFD_SELF_THREAD MUST ALLOW (the worker's own default action)");
     } else if (nr == SYS_clone3) {
         __CPROVER_assert(ret == (SECCOMP_RET_ERRNO | ENOSYS), "clone3 MUST ENOSYS");
+    } else if (nr == SYS_userfaultfd) {
+        __CPROVER_assert(ret == (SECCOMP_RET_ERRNO | ENOSYS), "userfaultfd MUST ENOSYS, never ALLOW nor KILL");
     } else if (in_ranges(ranges, rcount, nr)) {
         __CPROVER_assert(ret == SECCOMP_RET_ALLOW, "allowed syscall MUST ALLOW");
     } else {
@@ -335,7 +347,7 @@ static void verify_mode(int landlock_fs, const VmiaSyscallRange *ranges, size_t 
     if (!bad_arch && !guest_trap) {
         if (nr == SYS_socket || nr == SYS_execve || nr == SYS_execveat || nr == SYS_ptrace || nr == SYS_bpf ||
             nr == SYS_io_uring_setup || nr == SYS_mount || nr == SYS_unshare || nr == SYS_pidfd_getfd ||
-            nr == SYS_pidfd_send_signal || nr == SYS_tkill || nr == SYS_seccomp || nr == SYS_fchdir ||
+            nr == SYS_tkill || nr == SYS_seccomp || nr == SYS_fchdir ||
             nr == SYS_fchmod || nr == SYS_fchown || nr == SYS_fsetxattr || nr == SYS_fremovexattr ||
             nr == SYS_sync || nr == SYS_mlock || nr >= 500u) {
             __CPROVER_assert(ret == SECCOMP_RET_KILL_PROCESS, "critical escape/socket/fchmod/xattr syscall MUST KILL");
