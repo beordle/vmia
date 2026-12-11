@@ -78,8 +78,11 @@ typedef struct {
     uint32_t host_signals;
     // Called in a host signal handler once a signal for the guest was posted, or a kick arrived,
     // on a thread that runs guest code: may steer it (context: its ucontext_t) to
-    // kernel_signal_deliver. NULL: the thread takes its signals at its next system call.
+    // kernel_signal_deliver.
     void (*interrupt)(void *context);
+    // A scheduled engine can wake the guest without sending SIGURG to a host thread.
+    // This can be called from a host signal handler and must be async-signal-safe.
+    void (*kick)(DarwinGuestThread *thread);
 } DarwinSignalEngine;
 
 // The guest process this worker was started for (core/task/task.h), set up by darwin_guest_init: its descriptors

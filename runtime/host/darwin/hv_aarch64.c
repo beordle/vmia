@@ -242,7 +242,7 @@ typedef struct {
     uint32_t worker_id;
     hv_vcpu_t vcpu;
     hv_vcpu_exit_t *exit;
-    int vcpu_created;
+    _Atomic int vcpu_created;
     uint64_t last_ttbr0;
     uint64_t last_tlb_gen;
     uint64_t slice_ticks;
@@ -264,6 +264,7 @@ static struct {
     KernelSched sched;
     KernelSchedHost sched_host;
     int wake_pipe[2];
+    int kick_pipe[2];
 
     HvWorker workers[HV_MAX_WORKERS];
     _Atomic uint64_t tlb_generation;
@@ -729,7 +730,6 @@ static void hv_load_context(hv_vcpu_t vcpu, const HvThread *t, int to_el1) {
 
 static int hv_worker_init_vcpu(HvWorker *w) {
     if (hv.api.vcpu_create(&w->vcpu, &w->exit, NULL) != HV_OK) return -1;
-    w->vcpu_created = 1;
     w->slice_ticks = (read_cntfrq() * HV_SLICE_MS) / 1000ULL;
     // Align guest CNTVCT_EL0 (mach_absolute_time() - offset) with host CNTVCT_EL0 so the vDSO
     // clock_gettime fast path and 4 ms vTimer compare values use the exact same counter domain.
@@ -750,6 +750,7 @@ static int hv_worker_init_vcpu(HvWorker *w) {
     hv.api.set_sys(w->vcpu, HV_SYS_SP_EL1, HV_EL1_BASE + HV_PAGE_SIZE);
     hv.api.set_sys(w->vcpu, HV_SYS_CNTV_CTL_EL0, 0);
     hv.api.set_reg(w->vcpu, HV_REG_CPSR, 0x3C5ULL); // EL1h
+    atomic_store_explicit(&w->vcpu_created, 1, memory_order_release);
     return 0;
 }
 
@@ -777,8 +778,8 @@ static void *hv_worker_thread_main(void *arg) {
     current_worker = w;
     if (hv_worker_init_vcpu(w) != 0) return NULL;
     kernel_sched_run_worker(&hv.sched, w->worker_id);
+    atomic_store_explicit(&w->vcpu_created, 0, memory_order_release);
     hv.api.vcpu_destroy(w->vcpu);
-    w->vcpu_created = 0;
     return NULL;
 }
 
@@ -800,7 +801,8 @@ static void hv_maybe_spawn_worker(void) {
 
 static void hv_sched_kick_worker(void *ctx, uint32_t worker_id) {
     (void)ctx;
-    if (worker_id < HV_MAX_WORKERS && hv.workers[worker_id].vcpu_created) {
+    if (worker_id < HV_MAX_WORKERS &&
+        atomic_load_explicit(&hv.workers[worker_id].vcpu_created, memory_order_acquire)) {
         hv_vcpu_t v = hv.workers[worker_id].vcpu;
         hv.api.vcpus_exit(&v, 1);
     }
@@ -869,14 +871,47 @@ static void hv_sched_idle(void *ctx, const KernelSchedNative *natives, size_t co
 
 // ---- Signal Engine & DarwinGuestEngine Hooks ----------------------------------------------------
 
-static void hv_interrupt_guest(void *opaque) {
-    DarwinGuestThread *target = opaque;
-    kernel_sched_kick(&hv.sched, target ? target->task.process : NULL);
-    kernel_sched_notify(&hv.sched);
+static void hv_request_kick(DarwinGuestThread *thread) {
+    (void)thread;
+    int saved_errno = errno;
+    char byte = 1;
+    // A full pipe already has a wake pending. Only the relay takes scheduler locks.
+    ssize_t count;
+    do {
+        count = write(hv.kick_pipe[1], &byte, sizeof(byte));
+    } while (count < 0 && errno == EINTR);
+    errno = saved_errno;
+}
+
+static void *hv_relay_kicks(void *context) {
+    (void)context;
+    char bytes[256];
+    for (;;) {
+        ssize_t count = read(hv.kick_pipe[0], bytes, sizeof(bytes));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return NULL;
+        kernel_sched_kick(&hv.sched, NULL);
+        kernel_sched_notify(&hv.sched);
+    }
+}
+
+static int hv_start_kick_relay(void) {
+    if (pipe(hv.kick_pipe)) return -1;
+    pthread_t relay;
+    if (fcntl(hv.kick_pipe[1], F_SETFL, O_NONBLOCK) < 0 ||
+        fcntl(hv.kick_pipe[0], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(hv.kick_pipe[1], F_SETFD, FD_CLOEXEC) < 0 ||
+        darwin_guest_create_host_thread(&relay, hv_relay_kicks, NULL)) {
+        close(hv.kick_pipe[0]);
+        close(hv.kick_pipe[1]);
+        return -1;
+    }
+    pthread_detach(relay);
+    return 0;
 }
 
 static const DarwinSignalEngine hv_signal_engine = {
-    .interrupt = hv_interrupt_guest,
+    .kick = hv_request_kick,
 };
 
 static const char *hv_check_program(const KernelProgram *program) {
@@ -1358,6 +1393,12 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
     // A blocked syscall must complete its return before the safe-point stop.
     task->regs = &t->regs;
     int held = kernel_signal_hold(task, &t->regs, &t->sched.hold);
+    if (!held) {
+        // A kick may have arrived while this thread was on the run queue.
+        task->regs = &t->regs;
+        kernel_signal_deliver(task);
+        held = kernel_signal_hold(task, &t->regs, &t->sched.hold);
+    }
     kernel_lock_release(task);
     if (held) return KERNEL_SLICE_HELD;
     task->regs = NULL;
@@ -1584,6 +1625,10 @@ static int hv_setup_common(DarwinGuestSpace *space, int diagnostic_fd, int trace
         .context = NULL,
     };
     kernel_sched_init(&hv.sched, &hv.sched_host, hv_run_slice, NULL);
+    if (hv_start_kick_relay()) {
+        dprintf(diagnostic_fd, "vmia: cannot start the HV signal relay\n");
+        return -1;
+    }
     darwin_guest_set_signal_engine(&hv_signal_engine);
     return 0;
 }
