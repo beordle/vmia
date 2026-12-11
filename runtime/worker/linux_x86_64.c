@@ -359,7 +359,11 @@ static struct {
     KernelInprocess *inprocess; // &inprocess_storage with `multi`, else NULL
     LinuxGui *gui;
     KernelSnapshotDeviceInbox dev_inbox;
-} worker;
+    // The snapshot file `vmia restore` names, opened before the worker enters its sandbox
+    // (enter_linux_sandbox), which grants paths the guest's files are in and not this one: the
+    // worker holds the file, not access to its path. -1 when the snapshot is not a local file.
+    int restore_fd;
+} worker = {.restore_fd = -1};
 
 static KernelProcessTable *processes(void) { return &worker.instance.processes; }
 
@@ -2263,14 +2267,23 @@ static void linux_restore_leader_ready(void *opaque) {
     linux_reaper_watch(&worker.process_host);
 }
 
+static int snapshot_is_http(const char *path) {
+    return strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0;
+}
+
+static int snapshot_is_tcp(const char *path) {
+    return strncmp(path, "tcp://", 6) == 0;
+}
+
 static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineConfig *config) {
-    int is_tcp = strncmp(path, "tcp://", 6) == 0;
-    int is_http = strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0;
+    int is_tcp = snapshot_is_tcp(path);
+    int is_http = snapshot_is_http(path);
     int fd = -1;
     struct stat status = {0};
     void *data = MAP_FAILED;
     if (!is_http && !is_tcp) {
-        fd = open(path, O_RDONLY | O_CLOEXEC);
+        fd = worker.restore_fd;
+        worker.restore_fd = -1; // restore_snapshot owns it from here
         data = fd < 0 || fstat(fd, &status) || !status.st_size ? MAP_FAILED :
             mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (data == MAP_FAILED) {
@@ -2790,6 +2803,8 @@ int instance_run(const RunSpec *spec) {
     }
     take_name();
     open_instance(self);
+    if (restore && !snapshot_is_http(spec->restore) && !snapshot_is_tcp(spec->restore))
+        worker.restore_fd = open(spec->restore, O_RDONLY | O_CLOEXEC); // restore_snapshot says when it failed
     enter_linux_sandbox(spec);
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).
     if (!restore && kernel_process_start(&self->main_thread.task, getpid(), gettid(), NULL))

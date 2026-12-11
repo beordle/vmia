@@ -4,6 +4,7 @@
 #include "host/posix/fetch.h"
 
 #include "core/fetch/fetch_host.h"
+#include "host/posix/host_net_broker.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -90,7 +91,7 @@ FetchSocket *fetch_socket_connect(const char *host, unsigned port, char *message
     for (struct addrinfo *address = found; address; address = address->ai_next) {
         long long left = deadline - now_ms();
         if (left <= 0) break;
-        fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        fd = posix_host_socket(address->ai_family, address->ai_socktype, address->ai_protocol);
         if (fd < 0) {
             error = errno;
             continue;

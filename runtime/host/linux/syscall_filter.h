@@ -25,9 +25,15 @@ int linux_syscall_filter_install(void);
 // from host/linux/syscall_policy.h on the worker process.
 //   landlock_fs == 0 (Linux < 5.13): zero path-taking filesystem syscalls (Brokered I/O).
 //   landlock_fs == 1 (Linux 5.13+):  adds Landlock-confined path syscalls (0 IPC for FS).
-// In BOTH modes, SYS_socket, SYS_fchmod/fchown/f*xattr, pidfd_getfd, pidfd_send_signal, tkill,
-// seccomp, sync, mlock, and all fatal/stop signals are absent/denied.
+// In BOTH modes, SYS_socket, SYS_fchmod/fchown/f*xattr, pidfd_getfd, tkill, seccomp, sync, mlock,
+// and all fatal/stop signals to another thread are absent/denied.
 int linux_syscall_filter_install_worker(int landlock_fs);
+
+// Sends `signal` to the calling thread, as tgkill(getpid(), gettid(), signal) does: the one way the
+// worker's filter lets a fatal or stop signal through (pidfd_send_signal to PIDFD_SELF_THREAD,
+// host/linux/syscall_policy.h), with tgkill where the kernel has no such sentinel or no filter is
+// installed. Returns 0, or -1 with errno set: then it was sent to nobody.
+int linux_signal_self(int signal);
 
 // Returns 1 if Landlock LSM ruleset was successfully enforced by host_sandbox_enter().
 int linux_sandbox_landlock_active(void);
