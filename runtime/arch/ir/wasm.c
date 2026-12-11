@@ -72,7 +72,7 @@ enum {
     T_I32 = 0x7f, T_I64 = 0x7e, T_V128 = 0x7b, T_FUNCREF = 0x70, T_EMPTY = 0x40,
     OP_UNREACHABLE = 0x00, OP_BLOCK = 0x02, OP_LOOP = 0x03, OP_IF = 0x04, OP_ELSE = 0x05, OP_END = 0x0b,
     OP_BR = 0x0c, OP_BR_IF = 0x0d, OP_BR_TABLE = 0x0e,
-    OP_RETURN = 0x0f, OP_CALL = 0x10,
+    OP_RETURN = 0x0f, OP_CALL = 0x10, OP_CALL_INDIRECT = 0x11,
     OP_RETURN_CALL = 0x12, OP_RETURN_CALL_INDIRECT = 0x13, OP_DROP = 0x1a, OP_SELECT = 0x1b, OP_SELECT_T = 0x1c,
     OP_LOCAL_GET = 0x20, OP_LOCAL_SET = 0x21, OP_LOCAL_TEE = 0x22, OP_GLOBAL_GET = 0x23, OP_GLOBAL_SET = 0x24,
     OP_I32_LOAD = 0x28, OP_I64_LOAD = 0x29, OP_I32_LOAD8_U = 0x2d, OP_I32_LOAD16_U = 0x2f,
@@ -710,6 +710,39 @@ static void lookup(Fn *f, uint32_t pc) {
         op(f, OP_RETURN_CALL_INDIRECT);
         uleb(f->b, TYPE_BLOCK);
         uleb(f->b, 0); // shared table 0: cross-module tail call (non-WebKit hosts)
+        op(f, OP_END);
+    } else {
+        // Bounded-depth non-tail cross-module call_indirect: safe on iOS WebKit/JSC (avoids
+        // cross-instance return_call_indirect crash while cutting C-boundary exits by 16x).
+        uint32_t depth = f->t32[2];
+        op(f, OP_ELSE);
+        get(f, fn);
+        if_(f, T_EMPTY);
+        get(f, L_CONTEXT);
+        mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, cross_depth));
+        tee(f, depth);
+        i32c(f, IR_WASM_CROSS_DEPTH_MAX);
+        op(f, OP_I32_LT_U);
+        if_(f, T_EMPTY);
+        get(f, L_CONTEXT);
+        get(f, depth);
+        i32c(f, 1);
+        op(f, OP_I32_ADD);
+        mem(f, OP_I32_STORE, (uint32_t)offsetof(IrWasmContext, cross_depth));
+        hot_flush(f, f->hot_dirty & ~f->loop_hot_mask);
+        get(f, L_CONTEXT);
+        get(f, L_FUEL);
+        get(f, fn);
+        op(f, OP_CALL_INDIRECT);
+        uleb(f->b, TYPE_BLOCK);
+        uleb(f->b, 0); // shared table 0 (non-tail: WebKit/JSC safe)
+        set(f, fn);    // hold exit kind across depth restore
+        get(f, L_CONTEXT);
+        get(f, depth);
+        mem(f, OP_I32_STORE, (uint32_t)offsetof(IrWasmContext, cross_depth));
+        get(f, fn);
+        op(f, OP_RETURN);
+        op(f, OP_END);
         op(f, OP_END);
     }
     op(f, OP_END);
