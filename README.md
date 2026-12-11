@@ -123,7 +123,7 @@ moon run vmia:ci-macos           # exact GitHub Actions macOS CI suite
 | --- | --- | --- |
 | **Linux x86-64 / AArch64** | Linux x86-64 / AArch64 | Reference worker: Shadow JIT, snapshots, `userfaultfd` lazy restore, FUSE, GPU/ALSA, GDB server, LeakSanitizer CI |
 | **macOS (Apple Silicon)** | Linux AArch64 (`shadow` & `--engine hv`); x86-64 via Rosetta | Persistent rootfs broker (App Sandbox), native Apple `Hypervisor.framework` M:N engine (`--engine hv`), `hv ↔ shadow` & cross-OS migration, CGL/Metal GPU, CoreAudio, Wayland GUI, GDB RSP, rootfs packs |
-| **WebAssembly (Browser / Node)** | Linux x86-64 | `vmia-mt.wasm` (multi-Worker M:N over `SharedArrayBuffer`) + transparent `vmia.wasm` fallback (zero-COOP), Wasm AOT, single-file HTML5 bundle (`VMIAHTML1`), WebGPU/WebGL2, WebAudio, xterm.js, Wayland desktop, Wisp relay |
+| **WebAssembly (Browser / Node)** | Linux x86-64 / AArch64 | `vmia.wasm` / `vmia-aarch64.wasm` + `vmia-mt.wasm` (multi-Worker M:N over `SharedArrayBuffer`), online Wasm JIT + offline AOT, cross-module `table 0` dispatch (tail calls on V8/Firefox, 10-deep non-tail fallback on WebKit/iOS Safari), single-file HTML5 bundle (`VMIAHTML1`), WebGPU/WebGL2, WebAudio, xterm.js, Wayland desktop, Wisp relay |
 | **iOS (Simulator / App)** | Linux AArch64 | Static library (`libvmia_ios.a`), threaded no-JIT execution, EAGL GPU, CoreAudio, PTY, rootfs pack *(verified on iOS Simulator; physical device testing ongoing)* |
 | **ESP32-S3 (8 MiB PSRAM)** | Linux x86-64 | Flash XIP `ELFROOT3` rootfs, lwIP BSD sockets, COS lazy restore *(verified on QEMU 9.2.2 ESP32-S3; physical board pending)* |
 | **Windows x64 / ARM64** | Linux x86-64 / AArch64 | Shadow JIT, VEH lazy restore, WASAPI audio *(x64 verified under Wine/CrossOver; native Windows & ARM64 hardware verification pending)* |
@@ -149,6 +149,24 @@ Median of 10 interleaved runs on a 4-CPU Linux host ([full report](tests/perf/re
 - `--engine hv` (M:N hardware vCPUs) `stat_20k`: **1,603 ms**
 - `--engine hv` `sh fork+exec ×50`: **119.8 ms** (**4.6× faster than native macOS `/bin/sh` at 553.5 ms**)
 
+### WebAssembly (Apple M1 Max, Node.js, cold-start online JIT)
+Single cold-start runs with unmodified Alpine 3.21 ELF binaries (no warmup, includes online Wasm JIT compilation; all outputs bit-exact against native):
+
+| Workload | VMIA AArch64-Wasm | VMIA x86-64-Wasm | Notes |
+| --- | ---: | ---: | --- |
+| Cold boot (`/bin/true`, 100 MB pack) | **0.20s** | **0.21s** | No Linux kernel boot |
+| TabBench `fs-walk` (`find` 9,755 × 10) | **1.54s** (**6.88×** native) | **2.83s** | Cross-`fork+exec` AOT cache (`unkernel` 7.8×, `CheerpX` 8.9×) |
+| TabBench `gzip` (50 MB) | **14.23s** (**8.18×** native) | **14.20s** user | `unkernel` 10.0×, `CheerpX` 3.6× |
+| TabBench `sha256sum` (50 MB) | **1.18s** (~4× SW native) | **1.17s** user | `unkernel` 4.1×, `CheerpX` 3.9× |
+| TabBench `sort` (40 MB, 1.16M lines) | **34.21s** user (35.27s real) | — | 57.8M guest blocks/s (`unkernel` 11.3×, `CheerpX` 4.6×) |
+| TabBench `shell-loop` (100k) | **6.69s** (~19–22× BusyBox) | — | 99.98% AOT coverage (`unkernel` 22.3×, `CheerpX` 5.3×) |
+| Pure compute: `sha256-8M` / `vm-20M` | **1.31×** / **0.43×** native | **1.39×** / **1.15×** native | 28 hot regs in Wasm locals |
+| Zstd 1.6.0 (20 MB `-3` pipe) | **3.03s** real | **4.69s** real | 6.6 MB/s compress+decompress in Wasm |
+| SQLite 3.48 (50k rows + index + join) | **2.69s** real | **2.83s** real | 300k rows steady-state: 14.77s / 15.79s user |
+| Python 3.12 (5-workload suite) | — | **5.44s** (`9.94s` wall) | `py-fib30` 1.70s (12.8× native); WebKit 10-deep fallback: 8.91s |
+
+*(TabBench reference ratios for `unkernel` and `CheerpX` are from [leaningtech/tabbench](https://github.com/leaningtech/tabbench) on Intel Core Ultra 7 268V / Chrome with warmup; compare ratios to native rather than absolute seconds.)*
+
 ## Documentation
 
 - [AGENTS.md](AGENTS.md): contributor & coding-agent guide (layout rules, checks, conventions)
@@ -158,6 +176,7 @@ Median of 10 interleaved runs on a 4-CPU Linux host ([full report](tests/perf/re
 - [Wayland display](runtime/refactor/40-display.md) · [GPU](runtime/refactor/41-gpu.md) · [Remote GDB/LLDB](runtime/refactor/40-vdebug.md) · [FUSE](runtime/refactor/12-fuse.md)
 - [Known defects](runtime/refactor/90-known-defects.md) · [Open TODOs](runtime/refactor/TODO.md)
 
-## License
+## Security & License
 
-VMIA is licensed under the [MIT License](LICENSE). Third-party vendored libraries and their licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+See [SECURITY.md](SECURITY.md) for the trust model and vulnerability reporting.
+VMIA is licensed under the [MIT License](LICENSE). Third-party vendored libraries and external test suites are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
