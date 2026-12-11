@@ -1208,7 +1208,10 @@ static int64_t map_managed_guest(const uint64_t args[6]) {
         free(slice);
         return res;
     }
-    int fd = darwin_file_mappable(resource);
+    // A FUSE passthrough open maps the file that serves its I/O, not the FUSE
+    // descriptor itself. Keep the guest descriptor for path and snapshot bookkeeping.
+    const GuestFdResource *host = guest_resource_host_file(resource);
+    int fd = darwin_file_mappable(host);
     uint64_t at[6] = {args[0], args[1], args[2], args[3], args[4], args[5]};
     if (fd < 0 && resource->ops && resource->ops->memory_object) {
         int64_t handle;
@@ -1227,7 +1230,7 @@ static int64_t map_managed_guest(const uint64_t args[6]) {
     if (mode < 0) return -darwin_linux_errno(errno);
     if ((mode & O_ACCMODE) == O_WRONLY) return -LINUX_EACCES;
     MmSource source = {.host_file = fd, .writable = (mode & O_ACCMODE) == O_RDWR,
-                       .immutable_file = resource->immutable_data != 0};
+                       .immutable_file = host->immutable_data != 0};
     if ((args[3] & 0x0f) == 2) return mm_map(&space, args, &source);
     if (!source.writable && (args[2] & 2)) return -LINUX_EACCES;
     source.shared_no_write = !source.writable;
@@ -1331,7 +1334,7 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
             }
             return (intptr_t)dest;
         }
-        mapping.fd = source ? (int)source->host_file : darwin_file_mappable(res);
+        mapping.fd = source ? (int)source->host_file : darwin_file_mappable(guest_resource_host_file(res));
         mapping.offset = args[5];
         // A file whose bytes are a memory object (a tmpfs file) maps the object, a file of the
         // host's, by what the guest's open file allows.
