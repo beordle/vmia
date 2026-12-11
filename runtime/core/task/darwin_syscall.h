@@ -130,6 +130,9 @@ typedef struct {
     uint16_t flags;
     uint32_t default_signals, signal_mask;
     int32_t pgroup, audit_session;
+    int set_uid, set_gid, set_groups, set_login;
+    uint32_t uid, gid, ngroups, groups[16];
+    char login[KERNEL_DARWIN_LOGIN_BYTES];
     uint32_t file_count;
     DarwinSpawnFileAction *files;
 } DarwinSpawnRequest;

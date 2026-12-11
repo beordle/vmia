@@ -9052,6 +9052,43 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
         info.session = request->audit_session;
         task->process->darwin_audit = info;
     }
+    if (request->flags & 0x0400 /* POSIX_SPAWN_SETSID */) {
+        GuestSyscall sid = {.number = 157};
+        kernel_darwin_linux_syscall(task, &sid);
+    }
+    if (request->set_login && table) {
+        char login[KERNEL_DARWIN_LOGIN_BYTES] = {0};
+        memcpy(login, request->login, sizeof(login));
+        login[sizeof(login) - 1] = '\0';
+        (void)kernel_ptable_darwin_login(table, task->process->pid, login, 1);
+    }
+    if (request->set_groups || request->set_gid || request->set_uid) {
+        KernelCredentials cred = *kernel_task_cred(task);
+        uint32_t root = kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0);
+        if (request->set_groups) {
+            uint32_t mapped[16];
+            size_t count = request->ngroups <= 16 ? request->ngroups : 16;
+            for (size_t i = 0; i < count; ++i) {
+                mapped[i] = kernel_cred_canonical_id(task, KERNEL_GID_MAP, request->groups[i]);
+                if (mapped[i] == UINT32_MAX) return -LINUX_EINVAL;
+            }
+            error = kernel_cred_setgroups(&cred, mapped, count);
+            if (error) return error;
+        }
+        if (request->set_gid) {
+            uint32_t g = kernel_cred_canonical_id(task, KERNEL_GID_MAP, request->gid);
+            if (g == UINT32_MAX) return -LINUX_EINVAL;
+            error = kernel_cred_setresgid(&cred, g, g, g);
+            if (error) return error;
+        }
+        if (request->set_uid) {
+            uint32_t u = kernel_cred_canonical_id(task, KERNEL_UID_MAP, request->uid);
+            if (u == UINT32_MAX) return -LINUX_EINVAL;
+            error = kernel_cred_setresuid(&cred, u, u, u, root);
+            if (error) return error;
+        }
+        kernel_cred_commit(task, &cred);
+    }
     return 0;
 }
 
@@ -9466,12 +9503,47 @@ static int64_t darwin_spawn(KernelTask *task, const DarwinHost *darwin, const ui
            PERSONA, POSIX_CREDENTIALS, SUBSYSTEM_ROOT, CONCLAVE, SPAWN_DESC_FIELDS };
     struct { uint64_t size, address; } descriptor[SPAWN_DESC_FIELDS] = {0};
     if (args[2] && guest_copy_in(memory, args[2], descriptor, sizeof(descriptor))) return -LINUX_EFAULT;
-    for (unsigned i = PERSONA; i <= SUBSYSTEM_ROOT; ++i)
-        if (descriptor[i].size || descriptor[i].address) return -LINUX_EOPNOTSUPP;
+    if (descriptor[SUBSYSTEM_ROOT].size || descriptor[SUBSYSTEM_ROOT].address)
+        return -LINUX_EOPNOTSUPP;
     // XNU consumes the conclave ID only when Exclaves are available. A VMIA guest
     // has no Exclaves, so continue with the ordinary spawn without importing the ID.
 
     DarwinSpawnRequest request = {.exec = {args[1], args[3], args[4]}};
+    if (descriptor[PERSONA].size || descriptor[PERSONA].address) {
+        struct { uint32_t id, flags, uid, gid, ngroups, groups[16], gmuid; } persona = {0};
+        if (descriptor[PERSONA].size < 20 || descriptor[PERSONA].size > sizeof(persona)) return -LINUX_EINVAL;
+        if (guest_copy_in(memory, descriptor[PERSONA].address, &persona, (size_t)descriptor[PERSONA].size))
+            return -LINUX_EFAULT;
+        if (persona.flags & 0x10000u) { request.set_uid = 1; request.uid = persona.uid; }
+        if (persona.flags & 0x20000u) { request.set_gid = 1; request.gid = persona.gid; }
+        if (persona.flags & 0x40000u) {
+            if (persona.ngroups > 16) return -LINUX_EINVAL;
+            request.set_groups = 1;
+            request.ngroups = persona.ngroups;
+            memcpy(request.groups, persona.groups, persona.ngroups * sizeof(uint32_t));
+        }
+    }
+    if (descriptor[POSIX_CREDENTIALS].size || descriptor[POSIX_CREDENTIALS].address) {
+        struct { uint32_t flags, uid, gid, ngroups, groups[16], gmuid; char login[256]; } pcred = {0};
+        if (descriptor[POSIX_CREDENTIALS].size < 16 || descriptor[POSIX_CREDENTIALS].size > sizeof(pcred))
+            return -LINUX_EINVAL;
+        if (guest_copy_in(memory, descriptor[POSIX_CREDENTIALS].address, &pcred,
+                          (size_t)descriptor[POSIX_CREDENTIALS].size))
+            return -LINUX_EFAULT;
+        if (pcred.flags & 0x10000u) { request.set_uid = 1; request.uid = pcred.uid; }
+        if (pcred.flags & 0x20000u) { request.set_gid = 1; request.gid = pcred.gid; }
+        if (pcred.flags & 0x40000u) {
+            if (pcred.ngroups > 16) return -LINUX_EINVAL;
+            request.set_groups = 1;
+            request.ngroups = pcred.ngroups;
+            memcpy(request.groups, pcred.groups, pcred.ngroups * sizeof(uint32_t));
+        }
+        if (pcred.flags & 0x100000u) {
+            request.set_login = 1;
+            memcpy(request.login, pcred.login, sizeof(request.login) - 1);
+            request.login[sizeof(request.login) - 1] = '\0';
+        }
+    }
     if (descriptor[MAC_EXTENSIONS].size || descriptor[MAC_EXTENSIONS].address) {
         int error = darwin_spawn_mac(memory, descriptor[MAC_EXTENSIONS].address, descriptor[MAC_EXTENSIONS].size,
                                      &request);
@@ -9494,7 +9566,8 @@ static int64_t darwin_spawn(KernelTask *task, const DarwinHost *darwin, const ui
         if (guest_copy_in(memory, descriptor[ATTRIBUTE].address, &attribute, copy_sz))
             return -LINUX_EFAULT;
         const uint16_t supported = DARWIN_SPAWN_SETPGROUP | DARWIN_SPAWN_DEFAULT_SIGNALS |
-                                   DARWIN_SPAWN_SIGNAL_MASK | DARWIN_SPAWN_SETEXEC | DARWIN_SPAWN_CLOEXEC_DEFAULT;
+                                   DARWIN_SPAWN_SIGNAL_MASK | DARWIN_SPAWN_SETEXEC | DARWIN_SPAWN_CLOEXEC_DEFAULT |
+                                   0x0400 /* POSIX_SPAWN_SETSID */;
         if (attribute.flags & ~supported) return -LINUX_EOPNOTSUPP;
         request.flags = attribute.flags;
         request.set_exec = (attribute.flags & DARWIN_SPAWN_SETEXEC) != 0;
@@ -9707,7 +9780,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
     KernelProcessTable *table = kernel_cred_table(task->process);
     enum { BOOTARGS, OSTYPE, OSRELEASE, VERSION, OSVERSION, OSPRODUCTVERSION,
            OSRELEASETYPE, IOSSUPPORTVERSION,
-           PAGE_SIZE, MAXPROC, HOSTNAME, BOOTTIME, BOOTSESSIONUUID, WQ_MAX_THREADS, NETBOOT, MEMPATH,
+           PAGE_SIZE, MAXPROC, HOSTNAME, HOSTID, BOOTTIME, BOOTSESSIONUUID, WQ_MAX_THREADS, NETBOOT, MEMPATH,
            MEMSIZE, HW_NCPU, HW_MODEL, HW_MACHINE, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
            PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT };
     static const int guest_mibs[][2] = {
@@ -9716,6 +9789,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [PAGE_SIZE] = {6, 7}, // CTL_HW, HW_PAGESIZE
         [MAXPROC] = {1, 6},   // CTL_KERN, KERN_MAXPROC
         [HOSTNAME] = {1, 10}, // CTL_KERN, KERN_HOSTNAME
+        [HOSTID] = {1, 11},   // CTL_KERN, KERN_HOSTID
         [BOOTTIME] = {1, 21}, // CTL_KERN, KERN_BOOTTIME
         [BOOTSESSIONUUID] = {1, 0x10001}, // VMIA's number for kern.bootsessionuuid
         [WQ_MAX_THREADS] = {1, 0x10002},  // VMIA's number for kern.wq_max_threads
@@ -9737,7 +9811,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [OSPRODUCTVERSION] = "kern.osproductversion",
         [OSRELEASETYPE] = "kern.osreleasetype", [IOSSUPPORTVERSION] = "kern.iossupportversion",
         [PAGE_SIZE] = "hw.pagesize", [MAXPROC] = "kern.maxproc",
-        [HOSTNAME] = "kern.hostname", [BOOTTIME] = "kern.boottime",
+        [HOSTNAME] = "kern.hostname", [HOSTID] = "kern.hostid", [BOOTTIME] = "kern.boottime",
         [BOOTSESSIONUUID] = "kern.bootsessionuuid", [WQ_MAX_THREADS] = "kern.wq_max_threads",
         [NETBOOT] = "kern.netboot",
         [MEMPATH] = "hw.mempath",
@@ -9842,14 +9916,14 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
             memcpy(output, ostype, length);
         } else if (i == BOOTARGS) {
             length = 1;
-        } else if (i == PAGE_SIZE || i == MAXPROC || i == WQ_MAX_THREADS || i == NETBOOT ||
+        } else if (i == PAGE_SIZE || i == MAXPROC || i == HOSTID || i == WQ_MAX_THREADS || i == NETBOOT ||
                    i == PRNG_RESEED || i == PRNG_SCHED_RESEED || i == PRNG_SCHED_MAX_SAMPLES ||
                    i == HV_VMM_PRESENT) {
             int value = i == PAGE_SIZE ? (int)memory->page_size :
                 i == MAXPROC ? KERNEL_PID_SLOTS :
                 i == WQ_MAX_THREADS ? 512 :
                 (i == PRNG_RESEED || i == PRNG_SCHED_RESEED) ? 1 :
-                i == HV_VMM_PRESENT ? 0 :
+                (i == HV_VMM_PRESENT || i == HOSTID) ? 0 :
                 i == PRNG_SCHED_MAX_SAMPLES ? 1024 : kernel_ptable_darwin_external_root(table);
             length = sizeof(value);
             memcpy(output, &value, length);
