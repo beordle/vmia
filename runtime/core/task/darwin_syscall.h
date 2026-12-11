@@ -23,6 +23,8 @@ struct DarwinSurface;
 struct DarwinSandboxReference;
 struct MmSource;
 struct KernelThreadBlocker;
+struct SnapshotWriter;
+struct SnapshotReader;
 enum { DARWIN_PORT_PAGE = 64, DARWIN_PORT_PAGES = 256, DARWIN_PORTS = DARWIN_PORT_PAGE * DARWIN_PORT_PAGES,
        DARWIN_PORT_WORDS = DARWIN_PORTS / 64 };
 enum {
@@ -337,5 +339,8 @@ int kernel_darwin_receive_message(struct KernelTask *task, const DarwinHost *dar
                                    uint32_t capacity, uint32_t options, uint32_t *size);
 int kernel_darwin_ingest_mach(struct KernelTask *task, const DarwinHost *darwin,
                               uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity);
+void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue);
+void kernel_darwin_snapshot_save(struct SnapshotWriter *out, const struct KernelProcess *process);
+int kernel_darwin_snapshot_restore(struct SnapshotReader *in, struct KernelProcess *process);
 
 #endif

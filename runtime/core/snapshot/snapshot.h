@@ -88,6 +88,10 @@ enum {
     // Generic virtual device state section (core/snapshot/device.h): device_type, instance_name,
     // format_version, flags (REQUIRED/OPTIONAL), and device-owned TLV stream.
     SNAPSHOT_DEVICE = 28,
+    // Per-process Darwin ABI state (Mach ports, workqueue, HID queues, per-thread Darwin state).
+    SNAPSHOT_DARWIN_PROCESS = 29,
+    // Session-level Darwin/instance KernelChannels state (open channels, holders, queued slots/payloads).
+    SNAPSHOT_DARWIN_CHANNELS = 30,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,

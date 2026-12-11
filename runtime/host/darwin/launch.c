@@ -14,6 +14,7 @@
 #include "checkpoint_channel.h"
 #include "darwin_display.h"
 #include "instance.h"
+#include "instance_control.h"
 #include "process.h"
 #include "rootfs.h"
 #include "serial.h"
@@ -71,16 +72,22 @@ static int role_boot_darwin(int argc, char **argv) {
     const char *rootfs = NULL;
     const char *control = NULL;
     const char *upper = NULL;
+    const char *restore_path = NULL;
+    int restore_lazy = 0;
     int unsandboxed = 0;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--control") && i + 1 < argc) {
             control = argv[++i];
         } else if (!strcmp(argv[i], "--upper") && i + 1 < argc) {
             upper = argv[++i];
+        } else if (!strcmp(argv[i], "--restore") && i + 1 < argc) {
+            restore_path = argv[++i];
+        } else if (!strcmp(argv[i], "--lazy")) {
+            restore_lazy = 1;
         } else if (!strcmp(argv[i], "--unsandboxed")) {
             unsandboxed = 1;
         } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-            fputs("usage: vmia boot-darwin ROOTFS [--upper DIR] [--control SOCKET] [--unsandboxed]\n", stdout);
+            fputs("usage: vmia boot-darwin ROOTFS [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stdout);
             return 0;
         } else if (!rootfs && argv[i][0] != '-') {
             rootfs = argv[i];
@@ -90,7 +97,7 @@ static int role_boot_darwin(int argc, char **argv) {
         }
     }
     if (!rootfs) {
-        fputs("usage: vmia boot-darwin ROOTFS [--upper DIR] [--control SOCKET] [--unsandboxed]\n", stderr);
+        fputs("usage: vmia boot-darwin ROOTFS [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stderr);
         return 2;
     }
     if (upper) {
@@ -142,7 +149,45 @@ static int role_boot_darwin(int argc, char **argv) {
     char worker[PATH_MAX];
     int error = worker_path(worker, unsandboxed);
     if (error) return fail("worker binary unavailable (%s)", strerror(error));
+    if (restore_path) return instance_boot_darwin_restore(worker, rootfs, control, restore_path, restore_lazy);
     return instance_boot_darwin(worker, rootfs, control);
+}
+
+static int role_snapshot_darwin(int argc, char **argv) {
+    const char *control = NULL;
+    const char *output = NULL;
+    uint32_t options = 0;
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            fputs("usage: vmia snapshot-darwin CONTROL_SOCKET OUTPUT.vmia [--stop]\n", stdout);
+            return 0;
+        } else if (!strcmp(argv[i], "--stop")) {
+            options |= DARWIN_SNAPSHOT_STOP;
+        } else if (!control && argv[i][0] != '-') {
+            control = argv[i];
+        } else if (!output && argv[i][0] != '-') {
+            output = argv[i];
+        } else {
+            fprintf(stderr, "vmia: snapshot-darwin: unexpected argument '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (!control || !output) {
+        fputs("usage: vmia snapshot-darwin CONTROL_SOCKET OUTPUT.vmia [--stop]\n", stderr);
+        return 2;
+    }
+    int fd = open(output, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return fail("cannot create %s: %s", output, strerror(errno));
+    DarwinInstanceSnapshotReply reply = {0};
+    int err = darwin_instance_snapshot(control, fd, options, &reply);
+    close(fd);
+    if (err) {
+        unlink(output);
+        if (reply.message[0]) return fail("snapshot-darwin failed: %s (%s)", reply.message, strerror(err));
+        return fail("snapshot-darwin failed: %s", strerror(err));
+    }
+    fprintf(stderr, "vmia: snapshot saved to %s (%llu bytes)\n", output, (unsigned long long)reply.bytes);
+    return 0;
 }
 
 static int role_exec_darwin(int argc, char **argv) {
@@ -278,6 +323,7 @@ static int role_inspect_darwin(int argc, char **argv) {
 
 int instance_role(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "boot-darwin")) return role_boot_darwin(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "snapshot-darwin")) return role_snapshot_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "exec-darwin")) return role_exec_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "inspect-darwin")) return role_inspect_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "stop-darwin")) {

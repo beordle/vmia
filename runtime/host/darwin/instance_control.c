@@ -182,3 +182,24 @@ int darwin_instance_display_frame(int control, uint64_t previous, DarwinInstance
     }
     return error;
 }
+
+int darwin_instance_snapshot(const char *control, int out_fd, uint32_t options, DarwinInstanceSnapshotReply *reply) {
+    memset(reply, 0, sizeof(*reply));
+    int fd = darwin_instance_control_socket(control, 0);
+    if (fd < 0) return errno;
+    int peer[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, peer)) {
+        int err = errno;
+        close(fd);
+        return err;
+    }
+    const DarwinInstanceRequest request = {DARWIN_INSTANCE_MAGIC, DARWIN_INSTANCE_SNAPSHOT, options};
+    int files[2] = {peer[1], out_fd};
+    int error = ipc_send(fd, &request, sizeof(request), files, 2, 0) ? errno : 0;
+    close(fd);
+    close(peer[1]);
+    if (!error) error = read_all_fd(peer[0], reply, sizeof(*reply));
+    close(peer[0]);
+    if (!error && reply->error) error = reply->error;
+    return error;
+}

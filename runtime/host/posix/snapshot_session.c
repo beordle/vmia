@@ -342,6 +342,8 @@ int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore 
         snapshot_coord_restore_signal_fail(coord, member_idx);
         return restore_error;
     }
+    if (inst->channels && restore->process)
+        kernel_channels_rebind_host(inst->channels, restore->process->pid, getpid());
     if (member_idx == 0) {
         if (snapshot_coord_restore_leader_wait(coord, member_count, 15000, posix_snapshot_sleep_1ms) != 0) {
             snprintf(restore->message, sizeof(restore->message), "a peer member failed to restore");

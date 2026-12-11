@@ -55,6 +55,8 @@
 #include <stdint.h>
 
 struct KernelTask;
+struct SnapshotWriter;
+struct SnapshotReader;
 
 typedef enum {
     KERNEL_SLOT_FREE = 0,
@@ -280,6 +282,11 @@ uint64_t kernel_channels_pid_activity_seq(const KernelChannels *channels, int32_
 uint64_t kernel_channels_notify_seq(const KernelChannels *channels);
 // O(1) lock-free check: whether `pid` currently holds the receive right on `channel`.
 int kernel_channel_held_by(const KernelChannels *channels, uint32_t channel, int32_t pid);
+// Updates holder/sender host PIDs after multi-process snapshot restore.
+void kernel_channels_rebind_host(KernelChannels *channels, int32_t pid, int64_t new_host);
+// Serializes/restores active channels, holders, and queued message slots/payloads.
+void kernel_channels_snapshot_save(struct SnapshotWriter *out, const KernelChannels *channels);
+int kernel_channels_snapshot_restore(struct SnapshotReader *in, KernelChannels *channels);
 // This process's listener, told after a thread of this process queued a message on any channel
 // (and after an abort or shut): a receiver's poll in this process wakes from it.
 void kernel_channel_listen(KernelChannels *channels, void (*listener)(void *context, uint32_t channel),
