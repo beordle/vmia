@@ -156,6 +156,12 @@ void ir_wasm_exit(const IrWasmContext *context, uint64_t pc, IrExit *exit);
 // A jump to the pc of another of them is a tail call to it. 0 with the module's bytes in *out
 // (malloc'ed, *size), or -1 (*why says why: an operation the back end has no code for, too many
 // blocks, no memory).
+enum {
+    IR_WASM_F_CROSS_TAIL = 1u << 0, // allow cross-instance return_call_indirect via table 0 (non-WebKit hosts)
+};
+
+int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t flags, unsigned char **out, size_t *size,
+                         const char **why);
 int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **out, size_t *size, const char **why);
 
 #endif

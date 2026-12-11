@@ -412,6 +412,12 @@ static void aot_seed_record(uint64_t owner, uint64_t pc, int compat, uint32_t we
     }
 }
 
+WASM_EXPORT("vmia_aot_set_cross_tail")
+void vmia_aot_set_cross_tail(uint32_t on) {
+    if (on) worker.live_gcache.wasm_flags |= IR_WASM_F_CROSS_TAIL;
+    else worker.live_gcache.wasm_flags &= ~(uint32_t)IR_WASM_F_CROSS_TAIL;
+}
+
 WASM_EXPORT("vmia_aot_cross_jumps") uint64_t vmia_aot_cross_jumps(void) { return aot.cross_jumps; }
 
 WASM_EXPORT("vmia_aot_active_process") uint64_t vmia_aot_active_process(void) {

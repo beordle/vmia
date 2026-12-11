@@ -393,7 +393,8 @@ void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
         unsigned char *wasm_bytes = NULL;
         size_t wasm_size = 0;
         const char *why = NULL;
-        if (ir_wasm_module(ptrs, nblocks, &wasm_bytes, &wasm_size, &why) == 0 && wasm_bytes && wasm_size > 0) {
+        if (ir_wasm_module_flags(ptrs, nblocks, gcache ? gcache->wasm_flags : 0, &wasm_bytes, &wasm_size, &why) == 0 &&
+            wasm_bytes && wasm_size > 0) {
             uint32_t base = wasm_aot_jit_import(wasm_bytes, (uint32_t)wasm_size, (uint32_t)nblocks);
             free(wasm_bytes);
             if (base != 0) {
@@ -477,7 +478,8 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
         unsigned char *wasm_bytes = NULL;
         size_t wasm_size = 0;
         const char *why = NULL;
-        if (ir_wasm_module(ptrs, nblocks, &wasm_bytes, &wasm_size, &why) == 0 && wasm_bytes && wasm_size > 0) {
+        if (ir_wasm_module_flags(ptrs, nblocks, gcache ? gcache->wasm_flags : 0, &wasm_bytes, &wasm_size, &why) == 0 &&
+            wasm_bytes && wasm_size > 0) {
             uint32_t base = wasm_aot_jit_import(wasm_bytes, (uint32_t)wasm_size, (uint32_t)nblocks);
             free(wasm_bytes);
             if (base != 0) {
