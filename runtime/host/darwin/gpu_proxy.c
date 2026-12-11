@@ -375,6 +375,10 @@ static void *proxy_compute_pipeline_create(void *vctx, const KernelGpuContext *g
     VmiaGpuComputePipelineDesc translated = *desc;
     translated.library = srv_handle(gctx, desc->library, VMIA_GPU_OBJ_LIBRARY);
     translated.function_handle = srv_handle(gctx, desc->function_handle, VMIA_GPU_OBJ_FUNCTION);
+    uint32_t lfc = desc->linked_function_count < 16 ? desc->linked_function_count : 16;
+    translated.linked_function_count = lfc;
+    for (uint32_t i = 0; i < lfc; ++i)
+        translated.linked_functions[i] = srv_handle(gctx, desc->linked_functions[i], VMIA_GPU_OBJ_FUNCTION);
     GpuIpcReq req = {
         .magic = GPU_IPC_MAGIC,
         .op = GPU_IPC_CREATE_COMPUTE_PIPELINE,
@@ -449,6 +453,7 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
                     rp.colors[i].resolve_texture = srv_handle(gctx, rp.colors[i].resolve_texture, VMIA_GPU_OBJ_TEXTURE);
                 }
                 rp.depth_texture = srv_handle(gctx, rp.depth_texture, VMIA_GPU_OBJ_TEXTURE);
+                rp.depth_resolve_texture = srv_handle(gctx, rp.depth_resolve_texture, VMIA_GPU_OBJ_TEXTURE);
                 rp.stencil_texture = srv_handle(gctx, rp.stencil_texture, VMIA_GPU_OBJ_TEXTURE);
                 memcpy(cmd, &rp, sizeof(rp));
             }
@@ -512,6 +517,23 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
                 VmiaGpuCmdDrawIndexed di;
                 memcpy(&di, cmd, sizeof(di));
                 di.index_buffer = srv_handle(gctx, di.index_buffer, VMIA_GPU_OBJ_BUFFER);
+                memcpy(cmd, &di, sizeof(di));
+            }
+            break;
+        case VMIA_GPU_CMD_DRAW_INDIRECT:
+            if (hdr.size >= sizeof(VmiaGpuCmdDrawIndirect)) {
+                VmiaGpuCmdDrawIndirect di;
+                memcpy(&di, cmd, sizeof(di));
+                di.indirect_buffer = srv_handle(gctx, di.indirect_buffer, VMIA_GPU_OBJ_BUFFER);
+                memcpy(cmd, &di, sizeof(di));
+            }
+            break;
+        case VMIA_GPU_CMD_DRAW_INDEXED_INDIRECT:
+            if (hdr.size >= sizeof(VmiaGpuCmdDrawIndexedIndirect)) {
+                VmiaGpuCmdDrawIndexedIndirect di;
+                memcpy(&di, cmd, sizeof(di));
+                di.index_buffer = srv_handle(gctx, di.index_buffer, VMIA_GPU_OBJ_BUFFER);
+                di.indirect_buffer = srv_handle(gctx, di.indirect_buffer, VMIA_GPU_OBJ_BUFFER);
                 memcpy(cmd, &di, sizeof(di));
             }
             break;

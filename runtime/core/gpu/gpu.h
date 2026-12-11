@@ -87,6 +87,14 @@ enum VmiaGpuCmdOp {
     VMIA_GPU_CMD_SET_STAGE_IN_REGION = 41,
     VMIA_GPU_CMD_COMPUTE_BARRIER = 42,
     VMIA_GPU_CMD_BLIT_GENERATE_MIPMAPS = 43,
+    VMIA_GPU_CMD_SET_TRIANGLE_FILL_MODE = 44,
+    VMIA_GPU_CMD_SET_DEPTH_CLIP_MODE = 45,
+    VMIA_GPU_CMD_SET_DEPTH_BIAS = 46,
+    VMIA_GPU_CMD_SET_COLOR_STORE_ACTION = 47,
+    VMIA_GPU_CMD_SET_DEPTH_STORE_ACTION = 48,
+    VMIA_GPU_CMD_SET_STENCIL_STORE_ACTION = 49,
+    VMIA_GPU_CMD_DRAW_INDIRECT = 50,
+    VMIA_GPU_CMD_DRAW_INDEXED_INDIRECT = 51,
 };
 
 // Fixed-width wire structure returned by VMIA_GPU_OP_GET_CAPS.
@@ -201,6 +209,11 @@ typedef struct {
     uint32_t library;
     uint32_t function_handle;
     char function_name[VMIA_GPU_NAME_MAX];
+    uint32_t threadgroup_size_is_multiple;
+    uint32_t max_total_threads;
+    uint32_t linked_function_count;
+    uint32_t linked_is_private_mask;
+    uint32_t linked_functions[16];
 } VmiaGpuComputePipelineDesc;
 
 typedef struct {
@@ -221,6 +234,12 @@ typedef struct {
     uint32_t r_address;
     uint32_t max_anisotropy;
     uint32_t normalized_coords;
+    float lod_min_clamp;
+    float lod_max_clamp;
+    uint32_t lod_average;
+    uint32_t compare_function;
+    uint32_t border_color;
+    uint32_t has_lod_clamp;
 } VmiaGpuSamplerDesc;
 
 typedef struct {
@@ -270,6 +289,16 @@ typedef struct {
     uint32_t stencil_load_action;
     uint32_t stencil_store_action;
     uint32_t clear_stencil;
+    uint32_t depth_level;
+    uint32_t depth_slice;
+    uint32_t depth_resolve_texture;
+    uint32_t stencil_level;
+    uint32_t stencil_slice;
+    uint32_t render_target_width;
+    uint32_t render_target_height;
+    uint32_t render_target_array_length;
+    uint32_t default_raster_sample_count;
+    uint32_t rp_reserved;
     VmiaGpuPassColorAttachment colors[VMIA_GPU_MAX_COLOR_ATTACHMENTS];
 } VmiaGpuCmdBeginRenderPass;
 
@@ -344,6 +373,31 @@ typedef struct {
     uint32_t x, y, z;
     uint32_t w, h, d;
 } VmiaGpuCmdRegion;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    float bias;
+    float slope_scale;
+    float clamp;
+    uint32_t reserved;
+} VmiaGpuCmdDepthBias;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t primitive_type;
+    uint32_t indirect_buffer;
+    uint64_t indirect_offset;
+} VmiaGpuCmdDrawIndirect;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t primitive_type;
+    uint32_t index_type;
+    uint32_t index_buffer;
+    uint32_t indirect_buffer;
+    uint64_t index_offset;
+    uint64_t indirect_offset;
+} VmiaGpuCmdDrawIndexedIndirect;
 
 typedef struct {
     VmiaGpuCmdHeader hdr;

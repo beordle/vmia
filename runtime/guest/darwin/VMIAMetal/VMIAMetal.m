@@ -1049,9 +1049,32 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
 - (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count {
     if (count > 0 && rects) [self setScissorRect:rects[0]];
 }
-- (void)setTriangleFillMode:(MTLTriangleFillMode)m { (void)m; }
-- (void)setDepthClipMode:(MTLDepthClipMode)m { (void)m; }
-- (void)setDepthBias:(float)db slopeScale:(float)ss clamp:(float)c { (void)db; (void)ss; (void)c; }
+- (void)drawPrimitives:(MTLPrimitiveType)t indirectBuffer:(id<MTLBuffer>)ib indirectBufferOffset:(NSUInteger)io {
+    if (![ib isKindOfClass:[VMIAMetalBuffer class]]) return;
+    [_cb retainResource:ib];
+    VmiaGpuCmdDrawIndirect cmd = {{VMIA_GPU_CMD_DRAW_INDIRECT, sizeof(cmd)}, (uint32_t)t, ((VMIAMetalBuffer *)ib)->_handle, io};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexType:(MTLIndexType)it indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)io indirectBuffer:(id<MTLBuffer>)ind indirectBufferOffset:(NSUInteger)indo {
+    if (![ib isKindOfClass:[VMIAMetalBuffer class]] || ![ind isKindOfClass:[VMIAMetalBuffer class]]) return;
+    [_cb retainResource:ib];
+    [_cb retainResource:ind];
+    VmiaGpuCmdDrawIndexedIndirect cmd = {{VMIA_GPU_CMD_DRAW_INDEXED_INDIRECT, sizeof(cmd)}, (uint32_t)t, (uint32_t)it,
+                                         ((VMIAMetalBuffer *)ib)->_handle, ((VMIAMetalBuffer *)ind)->_handle, io, indo};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
+- (void)setTriangleFillMode:(MTLTriangleFillMode)m {
+    VmiaGpuCmdU32 cmd = {{VMIA_GPU_CMD_SET_TRIANGLE_FILL_MODE, sizeof(cmd)}, (uint32_t)m, 0};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
+- (void)setDepthClipMode:(MTLDepthClipMode)m {
+    VmiaGpuCmdU32 cmd = {{VMIA_GPU_CMD_SET_DEPTH_CLIP_MODE, sizeof(cmd)}, (uint32_t)m, 0};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
+- (void)setDepthBias:(float)db slopeScale:(float)ss clamp:(float)c {
+    VmiaGpuCmdDepthBias cmd = {{VMIA_GPU_CMD_SET_DEPTH_BIAS, sizeof(cmd)}, db, ss, c, 0};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
 - (void)setStencilReferenceValue:(uint32_t)v {
     VmiaGpuCmdU32 cmd = {{VMIA_GPU_CMD_SET_STENCIL_REF, sizeof(cmd)}, v, 0};
     [_cb appendCmd:&cmd length:sizeof(cmd)];
@@ -1064,9 +1087,18 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
     VmiaGpuCmdBlendColor cmd = {{VMIA_GPU_CMD_SET_BLEND_COLOR, sizeof(cmd)}, r, g, b, a};
     [_cb appendCmd:&cmd length:sizeof(cmd)];
 }
-- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { (void)a; (void)i; }
-- (void)setDepthStoreAction:(MTLStoreAction)a { (void)a; }
-- (void)setStencilStoreAction:(MTLStoreAction)a { (void)a; }
+- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i {
+    VmiaGpuCmdU32Pair cmd = {{VMIA_GPU_CMD_SET_COLOR_STORE_ACTION, sizeof(cmd)}, (uint32_t)a, (uint32_t)i};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
+- (void)setDepthStoreAction:(MTLStoreAction)a {
+    VmiaGpuCmdU32 cmd = {{VMIA_GPU_CMD_SET_DEPTH_STORE_ACTION, sizeof(cmd)}, (uint32_t)a, 0};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
+- (void)setStencilStoreAction:(MTLStoreAction)a {
+    VmiaGpuCmdU32 cmd = {{VMIA_GPU_CMD_SET_STENCIL_STORE_ACTION, sizeof(cmd)}, (uint32_t)a, 0};
+    [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)o atIndex:(NSUInteger)i { (void)o; (void)i; }
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)o { (void)o; }
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)o { (void)o; }
@@ -1357,17 +1389,29 @@ VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDe
     if (d.depthAttachment && [d.depthAttachment.texture isKindOfClass:[VMIAMetalTexture class]]) {
         [self retainResource:d.depthAttachment.texture];
         rp.depth_texture = ((VMIAMetalTexture *)d.depthAttachment.texture)->_handle;
+        rp.depth_level = (uint32_t)d.depthAttachment.level;
+        rp.depth_slice = (uint32_t)d.depthAttachment.slice;
         rp.depth_load_action = (uint32_t)d.depthAttachment.loadAction;
         rp.depth_store_action = (uint32_t)d.depthAttachment.storeAction;
         rp.clear_depth = d.depthAttachment.clearDepth;
+        if ([d.depthAttachment.resolveTexture isKindOfClass:[VMIAMetalTexture class]]) {
+            [self retainResource:d.depthAttachment.resolveTexture];
+            rp.depth_resolve_texture = ((VMIAMetalTexture *)d.depthAttachment.resolveTexture)->_handle;
+        }
     }
     if (d.stencilAttachment && [d.stencilAttachment.texture isKindOfClass:[VMIAMetalTexture class]]) {
         [self retainResource:d.stencilAttachment.texture];
         rp.stencil_texture = ((VMIAMetalTexture *)d.stencilAttachment.texture)->_handle;
+        rp.stencil_level = (uint32_t)d.stencilAttachment.level;
+        rp.stencil_slice = (uint32_t)d.stencilAttachment.slice;
         rp.stencil_load_action = (uint32_t)d.stencilAttachment.loadAction;
         rp.stencil_store_action = (uint32_t)d.stencilAttachment.storeAction;
         rp.clear_stencil = d.stencilAttachment.clearStencil;
     }
+    rp.render_target_width = (uint32_t)d.renderTargetWidth;
+    rp.render_target_height = (uint32_t)d.renderTargetHeight;
+    rp.render_target_array_length = (uint32_t)d.renderTargetArrayLength;
+    rp.default_raster_sample_count = (uint32_t)d.defaultRasterSampleCount;
     [self appendCmd:&rp length:sizeof(rp)];
     VMIAMetalRenderEncoder *enc = [[VMIAMetalRenderEncoder alloc] initWithCommandBuffer:(id<MTLCommandBuffer>)self];
     enc->_cb = self;
@@ -1921,15 +1965,61 @@ VMIA_CATCH_MISSING(_vmiaDevice ? _vmiaDevice->_connect : 0)
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error {
-    return [self newComputePipelineStateWithFunction:descriptor.computeFunction options:options reflection:reflection error:error];
+    (void)options;
+    if (reflection) *reflection = nil;
+    if (!descriptor || ![descriptor.computeFunction isKindOfClass:[VMIAMetalFunction class]]) return nil;
+    VMIAMetalFunction *fn = (VMIAMetalFunction *)descriptor.computeFunction;
+    VmiaGpuComputePipelineDesc cpd = {0};
+    cpd.library = fn->_library->_handle;
+    cpd.function_handle = fn->_handle;
+    strlcpy(cpd.function_name, fn->_fnName.UTF8String, sizeof(cpd.function_name));
+    cpd.threadgroup_size_is_multiple = descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth ? 1u : 0u;
+    cpd.max_total_threads = (uint32_t)descriptor.maxTotalThreadsPerThreadgroup;
+    NSMutableArray *matKeep = [NSMutableArray array];
+    MTLLinkedFunctions *lf = descriptor.linkedFunctions;
+    if (lf) {
+        NSArray *pairs = @[lf.functions ?: @[], lf.privateFunctions ?: @[]];
+        for (NSUInteger pi = 0; pi < 2; ++pi) {
+            int isPriv = (pi == 1);
+            for (id<MTLFunction> lfn in pairs[pi]) {
+                if (![lfn isKindOfClass:[VMIAMetalFunction class]] || cpd.linked_function_count >= 16) continue;
+                VMIAMetalFunction *vf = (VMIAMetalFunction *)lfn;
+                if (!vf->_handle) {
+                    id<MTLFunction> mat = [vf->_library newFunctionWithName:vf->_fnName constantValues:[MTLFunctionConstantValues new] error:nil];
+                    if ([mat isKindOfClass:[VMIAMetalFunction class]]) {
+                        [matKeep addObject:mat];
+                        vf = (VMIAMetalFunction *)mat;
+                    }
+                }
+                if (vf->_handle) {
+                    uint32_t idx = cpd.linked_function_count++;
+                    cpd.linked_functions[idx] = vf->_handle;
+                    if (isPriv) cpd.linked_is_private_mask |= (1u << idx);
+                }
+            }
+        }
+    }
+    uint64_t handle = 0;
+    uint32_t outC = 1;
+    if (IOConnectCallMethod(_connect, VMIA_GPU_OP_CREATE_COMPUTE_PIPELINE, NULL, 0, &cpd, sizeof(cpd), &handle, &outC, NULL, NULL) != KERN_SUCCESS || !handle) {
+        if (error) *error = [NSError errorWithDomain:@"VMIAMetal" code:-1 userInfo:nil];
+        return nil;
+    }
+    VMIAMetalComputePipelineState *pso = [VMIAMetalComputePipelineState new];
+    pso->_device = self;
+    pso->_handle = (uint32_t)handle;
+    return (id<MTLComputePipelineState>)pso;
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
-    [self newComputePipelineStateWithFunction:descriptor.computeFunction options:options completionHandler:completionHandler];
+    NSError *err = nil;
+    MTLComputePipelineReflection *refl = nil;
+    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor options:options reflection:&refl error:&err];
+    if (completionHandler) completionHandler(pso, refl, err);
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor error:(NSError **)error {
-    return [self newComputePipelineStateWithFunction:descriptor.computeFunction error:error];
+    return [self newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:error];
 }
 
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {
@@ -1942,6 +2032,12 @@ VMIA_CATCH_MISSING(_vmiaDevice ? _vmiaDevice->_connect : 0)
         .r_address = (uint32_t)descriptor.rAddressMode,
         .max_anisotropy = (uint32_t)descriptor.maxAnisotropy,
         .normalized_coords = descriptor.normalizedCoordinates ? 1u : 0u,
+        .lod_min_clamp = descriptor.lodMinClamp,
+        .lod_max_clamp = descriptor.lodMaxClamp,
+        .lod_average = descriptor.lodAverage ? 1u : 0u,
+        .compare_function = (uint32_t)descriptor.compareFunction,
+        .border_color = (uint32_t)descriptor.borderColor,
+        .has_lod_clamp = 1u,
     };
     uint64_t handle = 0;
     uint32_t outC = 1;
