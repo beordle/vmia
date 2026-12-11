@@ -16,9 +16,11 @@ Hypervisor.framework 固定宿主文件页时要求宿主映射可写。immutabl
 
 `/dev` 的新目录、文件、链接和 socket 由实例共享的 tmpfs 保存，预置设备和 PTY 仍经各自的设备接口打开。`security.selinux` 随 tmpfs inode 保存，由具备 `CAP_SYS_ADMIN` 的 guest 进程写入。FD 上的扩展属性操作直接访问该 inode，硬链接、改名、解除链接和跨进程传递 FD 都不会换掉它。也支持 tmpfs 上的 `user.*` 和 `trusted.*`。标签可随 tmpfs 快照保存。VMIA 目前没有 SELinux 策略引擎。
 
-`mount("tmpfs")` 创建独立的 tmpfs，并在实例的挂载表中发布。支持通过符号链接定位目标，以及 `mode`、`uid`、`gid`、`size`、`nr_blocks` 和 `nr_inodes` 选项。惰性卸载从路径查找中摘除挂载。已打开的 FD 和工作目录继续持有原挂载的 inode。实例内的启动和运行时挂载共享一张表。`/proc/mounts` 和 `/proc/PID/mountinfo` 从该表生成。挂载支持 private、shared 和 unbindable 标记，shared 挂载下新建的子挂载进入自己的 peer group。目前每个 group 只有一个成员。`/proc/PID/ns/mnt` 引用实例的挂载命名空间。
+`mount("tmpfs")` 创建独立的 tmpfs，支持通过符号链接定位目标，以及 `mode`、`uid`、`gid`、`size`、`nr_blocks` 和 `nr_inodes` 选项。惰性卸载会从路径查找中摘除挂载树。已打开的 FD 和工作目录继续持有原挂载的 inode。
 
-bind 支持 immutable 启动挂载里的目录。bind 保留原 inode，并以各自的挂载点解析目录 FD、`..` 和 `/proc/self/fd`。`MS_REMOUNT | MS_BIND` 可以更新单个 bind 的挂载标记。可写源、文件 bind、带子挂载的递归 bind、挂载堆叠、多个挂载命名空间及挂载快照尚未实现。
+`unshare(CLONE_NEWNS)` 为调用线程复制文件系统上下文和挂载表。fork 继承调用线程的挂载视图，线程的 cwd、umask 和根目录遵循 CLONE_FS 的共享关系。shared peer group 在实例范围内发布 mount 和 umount，slave 接收上游事件。当前最多容纳 16 个挂载命名空间。命名空间 inode 可通过 `/proc/PID/ns/mnt` 查看，尚不支持 `setns` 或 `clone(CLONE_NEWNS)`。
+
+bind 支持 immutable 启动挂载和实例共享 tmpfs 里的目录。tmpfs bind 持有原 inode，允许两个挂载点访问同一份数据。文件 bind、带子挂载的递归 bind、挂载堆叠和挂载命名空间快照尚未实现。
 
 `tests/android/init_fs.c` 检查 `/dev` 的标签、目录挂载、跨进程访问 inode、卸载后的 FD 和工作目录，以及反复挂载卸载。也检查以 `/proc/self/fd/N` 修改 socket inode 的权限，并通过 `mountinfo` 读取传播组。`tests/android/hv_pages.c` 同时核对 `/proc/self/stat` 发布的初始栈地址在 `/proc/self/maps` 的栈区间内。Bionic 用这两个文件确定主线程的栈边界。
 

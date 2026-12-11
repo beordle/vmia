@@ -141,7 +141,11 @@ static void release_node(const KernelMount *mount, KernelFsNode node) {
 // paths at its mounted directory before joining with a guest path.
 static int rebase_bind(const KernelMount *mount, char *inside) {
     if (!mount->bind_origin) return 0;
-    const char *tail = kernel_path_below(inside, mount->bind_root);
+    char current[KERNEL_PATH_MAX];
+    const char *root = mount->bind_root;
+    if (mount->type && mount->type->root_reference &&
+        !mount->ops->describe(mount->fs, mount->root, current, sizeof(current))) root = current;
+    const char *tail = kernel_path_below(inside, root);
     if (!tail) return -LINUX_ENOENT;
     memmove(inside + 1, tail, strlen(tail) + 1);
     inside[0] = '/';
@@ -1257,6 +1261,9 @@ int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTa
     if (error) return error;
     KernelFsContext *copy = child->fs;
     copy->umask = source->umask;
+    copy->mount_instance = source->mount_instance;
+    copy->mount_space = source->mount_space;
+    kernel_mount_space_retain(copy);
     copy->cwd = source->cwd;
     copy->root_unavailable = source->root_unavailable;
     copy->prefix_lengths = source->prefix_lengths;
@@ -1275,7 +1282,10 @@ int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTa
         if (source->cwd.mount != old && source->root.mount != old && !kernel_files_has_bind_fd(files, old->mountinfo_id))
             continue;
         KernelMount *mount = kernel_files_mount(child, old->prefix, old->ops, old->fs, old->root, old->flags);
-        if (mount) *mount = *old;
+        if (mount) {
+            *mount = *old;
+            if (mount->type && mount->type->root_reference) mount->type->root_reference(mount->fs, mount->root, 1);
+        }
     }
     copy->cwd.mount = same_entry(source, copy, source->cwd.mount);
     if (!copy->cwd.mount && source->cwd_file && source->cwd.mount->detached) {
@@ -1322,8 +1332,11 @@ void kernel_files_release(KernelFiles *files) {
     drop_root(context);
     for (unsigned i = 0; i < context->mount_count; ++i) {
         KernelMount *mount = &context->mounts[i];
-        if (mount->runtime_id && mount->type && mount->type->detach) mount->type->detach(mount->fs);
+        if (!mount->runtime_id || !mount->type) continue;
+        if (mount->type->root_reference) mount->type->root_reference(mount->fs, mount->root, 0);
+        if (mount->type->detach) mount->type->detach(mount->fs);
     }
+    kernel_mount_space_release(context);
     free(context);
 }
 

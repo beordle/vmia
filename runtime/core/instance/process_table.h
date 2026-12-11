@@ -64,7 +64,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 20,
+    KERNEL_PID_TABLE_VERSION = 21,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
     KERNEL_PID_EXITS = 64,        // reaped processes whose wait status pidfds can still read
@@ -151,6 +151,7 @@ typedef struct {
     // Canonical IDs above never change across namespace boundaries. These indexes describe
     // the same objects in each ancestor namespace, outermost first, excluding the root.
     uint32_t pid_namespace;
+    uint32_t mount_ns_inode;
     uint8_t sigchld_policy;
     uint8_t pidfd;     // process: a pidfd names it, so its wait status outlives its reaping (KernelPidExit)
     uint64_t caught_signals; // guest handlers, used to enforce namespace-init signal rules
@@ -479,6 +480,7 @@ void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid);
 int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char *comm, const char *exe,
                               size_t argc, char *const argv[]);
 // Thread or process `id` took the name `name` (PR_SET_NAME), cut to KERNEL_PID_COMM - 1 bytes.
+void kernel_ptable_set_mountns(KernelProcessTable *table, int32_t tid, uint32_t inode);
 int kernel_ptable_set_comm(KernelProcessTable *table, int32_t id, const char *name);
 // Thread `tid` of process `pid` called execve, which ended the other threads: the process takes
 // the program's name, and the thread becomes its first one, with the pid as its tid. Returns the

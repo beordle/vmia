@@ -104,7 +104,7 @@ void kernel_vfork_rejoin_files(KernelVforkChild *child, GuestFdTable *shared) {
 
 int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, uint64_t flags, void *saved) {
     KernelProcess *parent = task->process;
-    KernelFiles *files = parent->files;
+    KernelFiles *files = kernel_task_files(task);
     if (!files || !parent->sockets) return -LINUX_ENOSYS;
     KernelProcess *process = &child->process;
     KernelVfork *record = save_parent(task, saved);

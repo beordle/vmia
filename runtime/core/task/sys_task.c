@@ -9,6 +9,7 @@
 #include "core/task/sys_process.h"
 #include "core/instance/process_table.h"
 #include "core/host.h"
+#include "core/fs/mount_space.h"
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -144,12 +145,16 @@ KernelCloneArgs kernel_clone_fork(int vfork) {
     };
 }
 
-void kernel_task_clone(KernelTask *child, const KernelTask *parent) {
+void kernel_task_clone(KernelTask *child, const KernelTask *parent, int thread) {
     *child = (KernelTask){.process = parent->process, .signal_mask = parent->signal_mask, .cred = parent->cred,
                           .has_cred = parent->has_cred, .perf = parent->perf};
     memcpy(child->comm, parent->comm, sizeof(child->comm)); // the host's new thread has its creator's too
     atomic_store(&child->seccomp, kernel_seccomp_retain(atomic_load(&parent->seccomp)));
     atomic_store(&child->seccomp_sync_nnp, atomic_load(&parent->seccomp_sync_nnp));
+    if (thread && parent->private_files.fs && parent->files_owner == parent->process) {
+        kernel_files_inherit(&parent->private_files, &child->private_files, parent->private_files.table, 1);
+        child->files_owner = child->process;
+    }
 }
 
 void kernel_task_set_comm(KernelTask *task, const char *name) {
@@ -162,7 +167,13 @@ void kernel_task_set_comm(KernelTask *task, const char *name) {
     if (host && host->thread && host->thread->named) host->thread->named(task, task->comm);
 }
 
+KernelFiles *kernel_task_files(const KernelTask *task) {
+    return task->private_files.fs && task->files_owner == task->process
+               ? (KernelFiles *)&task->private_files : task->process->files;
+}
+
 void kernel_task_release(KernelTask *task) {
+    kernel_files_release(&task->private_files);
     kernel_seccomp_clear(task);
     kernel_park_release(task);
     kernel_call_memory_release(task);
@@ -177,8 +188,15 @@ void kernel_task_link(KernelTask *task) {
     kernel_observe_bind(task);
 }
 
+void kernel_task_publish_mountns(const KernelTask *task) {
+    KernelProcessTable *table = kernel_process_table(task->process);
+    if (table && task->tid > 0)
+        kernel_ptable_set_mountns(table, task->tid, kernel_mount_space_inode(kernel_task_files(task)));
+}
+
 void kernel_task_set_tid(KernelTask *task, int32_t tid) {
     task->tid = tid;
+    kernel_task_publish_mountns(task);
     kernel_observe_bind(task);
 }
 

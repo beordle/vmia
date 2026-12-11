@@ -809,7 +809,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
     WorkerThread *child = calloc(1, sizeof(*child));
     if (!child) return -LINUX_ENOMEM;
     child->guest.guest_fs = request.flags & KERNEL_CLONE_SETTLS ? request.tls : parent->guest_fs;
-    kernel_task_clone(&child->task, &worker_thread(parent)->task);
+    kernel_task_clone(&child->task, &worker_thread(parent)->task, 1);
     child->task.tid = (int32_t)args[5]; // the table's (kernel_clone_task)
     if (request.flags & KERNEL_CLONE_CHILD_CLEARTID)
         child->guest.clear_child_tid = request.child_tid;

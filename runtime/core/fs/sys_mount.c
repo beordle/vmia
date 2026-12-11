@@ -74,9 +74,9 @@ static int64_t bind_mount(Instance *instance, KernelFiles *files, const GuestMem
     KernelPath source;
     error = target_of(files, memory, args[0], KERNEL_PATH_FOLLOW, &source, path, sizeof(path));
     if (error) return error;
-    uint32_t groups[KERNEL_MOUNT_MAX];
-    kernel_mount_space_groups(instance, files, groups);
-    if (groups[source.mount - files->fs->mounts] == UINT32_MAX) error = -LINUX_EINVAL;
+    KernelMountPeer peers[KERNEL_MOUNT_MAX];
+    kernel_mount_space_peers(instance, files, peers);
+    if (peers[source.mount - files->fs->mounts].group == UINT32_MAX) error = -LINUX_EINVAL;
     for (unsigned i = 0; !error && (flags & MS_REC) && i < files->fs->mount_count; ++i) {
         const KernelMount *mount = &files->fs->mounts[i];
         const char *below = kernel_path_below(mount->prefix, path);
@@ -92,7 +92,10 @@ static int64_t bind_mount(Instance *instance, KernelFiles *files, const GuestMem
     kernel_path_release(&source);
     if (error) return error;
     int64_t id = kernel_mount_space_add_at(instance, &record, parent);
-    if (id < 0) return id;
+    if (id < 0) {
+        kernel_mount_bind_cancel(instance, &record);
+        return id;
+    }
     kernel_files_sync(files, instance);
     return 0;
 }
@@ -101,6 +104,7 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
     struct Instance *instance = instance_of_caller();
     uint64_t flags = args[3];
     if ((flags & (uint64_t)MS_MGC_MASK) == (uint64_t)(uint32_t)MS_MGC_VAL) flags &= ~(uint64_t)(uint32_t)MS_MGC_MASK;
+    if (flags & MS_BIND) return bind_mount(instance, files, memory, args, flags);
     uint64_t propagation = flags & (MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED);
     if (propagation) {
         if ((propagation & (propagation - 1)) || (flags & ~(propagation | MS_REC | MS_SILENT))) return -LINUX_EINVAL;
@@ -109,15 +113,14 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
         char prefix[sizeof(((KernelMount *)0)->prefix)];
         int error = target_of(files, memory, args[1], KERNEL_PATH_FOLLOW, &path, prefix, sizeof(prefix));
         if (error) return error;
-        // Every group currently has a single member. Making such a mount a slave makes it private.
         KernelMountPropagation kind = propagation == MS_SHARED ? KERNEL_PROP_SHARED
+                                   : propagation == MS_SLAVE ? KERNEL_PROP_SLAVE
                                    : propagation == MS_UNBINDABLE ? KERNEL_PROP_UNBINDABLE : KERNEL_PROP_PRIVATE;
         error = *path.rest ? -LINUX_EINVAL
                           : kernel_mount_space_propagation(instance, files, path.mount, (flags & MS_REC) != 0, kind);
         kernel_path_release(&path);
         return error;
     }
-    if (flags & MS_BIND) return bind_mount(instance, files, memory, args, flags);
     if (flags & (MS_REMOUNT | MS_MOVE)) return -LINUX_EINVAL;
     const uint64_t known = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_MANDLOCK | MS_DIRSYNC |
                            MS_NOSYMFOLLOW | MS_NOATIME | MS_NODIRATIME | MS_REC | MS_SILENT | MS_RELATIME |
@@ -207,9 +210,8 @@ int64_t kernel_sys_umount(KernelFiles *files, const GuestMemory *memory, const u
             (files->fs->root.mount && files->fs->root.mount->runtime_id == record.id) || type->busy(instance, &record))
             return -LINUX_EBUSY;
     }
-    if (kernel_mount_space_remove(instance, prefix, &record)) return -LINUX_EINVAL;
-    type = kernel_fs_type_at(record.type);
-    if (type && type->unmount) type->unmount(instance, &record, (flags & MNT_FORCE) != 0);
+    error = kernel_mount_space_remove(instance, prefix, (flags & MNT_DETACH) != 0, (flags & MNT_FORCE) != 0);
+    if (error) return error;
     kernel_files_sync(files, instance);
     return 0;
 }

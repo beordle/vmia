@@ -212,6 +212,10 @@ typedef struct KernelTmpFs {
 // from its root, and ".." stops there.
 extern const KernelFsOps kernel_tmpfs_ops;
 extern const struct KernelFsType kernel_tmpfs_type;
+int kernel_tmpfs_bind(KernelTmpFs *fs, KernelFsNode start, const char *path, uint32_t *slot, uint64_t *handle);
+int kernel_tmpfs_attach_bind(struct Instance *instance, uint32_t slot, uint64_t handle, void **out, KernelFsNode *root);
+void kernel_tmpfs_bind_reference(void *fs, KernelFsNode root, int retain);
+void kernel_tmpfs_release_bind(struct Instance *instance, uint32_t slot, uint64_t handle);
 struct KernelDirEntry;
 int kernel_tmpfs_list_root(KernelTmpFs *fs, struct KernelDirEntry **entries, size_t *count);
 extern const struct KernelFifoInodeOps kernel_tmpfs_fifo_inodes;

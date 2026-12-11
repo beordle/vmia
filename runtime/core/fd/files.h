@@ -73,7 +73,7 @@ typedef struct {
 // Filesystem state shared by CLONE_FS inside a worker. The mount view holds the
 // backend references used by cwd and root. The mount namespace lives in the instance.
 typedef struct KernelFsContext {
-    unsigned refs; // under the worker's filesystem lock
+    _Atomic unsigned refs;
     KernelMount mounts[KERNEL_MOUNT_MAX]; // longest prefix first
     unsigned mount_count;
     KernelCwd cwd;
@@ -84,6 +84,8 @@ typedef struct KernelFsContext {
     uint32_t umask;
     // The generation of the instance's mount namespace this table last took in (kernel_files_sync).
     uint32_t space_seen;
+    struct Instance *mount_instance;
+    struct KernelMountSpace *mount_space;
     uint32_t next_mountinfo_id;
     // Bit (n % 64) is set when a mount's prefix is (or was) n bytes long: a walk looks for a
     // mount at a path only when its bit is set (one test per component, core/fd/files.c).

@@ -17,6 +17,7 @@
 #include "../net/loopback.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
+#include "core/task/sys_task.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -60,6 +61,10 @@ static int64_t pid_of(const KernelProcFs *fs) {
     return fs->get_pid ? fs->get_pid() : 1;
 }
 static int64_t ppid_of(const KernelProcFs *fs) { return fs->get_ppid ? fs->get_ppid() : 0; }
+static int64_t tid_of(const KernelProcFs *fs) {
+    return fs->instance && kernel_current && kernel_current->process->instance == fs->instance
+               ? kernel_current->tid : pid_of(fs);
+}
 
 int kernel_online_cpus(void) {
     int count = host_online_cpus();
@@ -487,7 +492,10 @@ static int process_target(const KernelProcFs *fs, const char *path, Target *targ
     static const char *const links[] = {"self", "thread-self"};
     for (size_t i = 0; i < sizeof(links) / sizeof(links[0]) && !id; ++i) {
         size_t length = strlen(links[i]);
-        if (!strncmp(path, links[i], length) && (!path[length] || path[length] == '/')) id = own, rest = path + length;
+        if (!strncmp(path, links[i], length) && (!path[length] || path[length] == '/')) {
+            id = i ? (int32_t)tid_of(fs) : own;
+            rest = path + length;
+        }
     }
     if (!id && !(id = leading_id(path, &rest))) return 0;
     *target = (Target){.sub = *rest ? rest + 1 : ""};
@@ -624,11 +632,11 @@ static const char *mountinfo_type(const KernelMount *mount, KernelFsSnapshot *sn
 static char *mounts_text(const KernelProcFs *fs, int info, size_t *length) {
     const KernelFiles *files = proc_files(fs);
     if (!files) files = fs->mounts;
-    uint32_t groups[KERNEL_MOUNT_MAX];
+    KernelMountPeer peers[KERNEL_MOUNT_MAX];
     Text text;
     if (!text_start(&text)) return NULL;
     int failed = 0;
-    if (files && info) kernel_mount_space_groups(fs->instance, files, groups);
+    if (files && info) kernel_mount_space_peers(fs->instance, files, peers);
     for (unsigned i = 0; files && !failed && i < files->fs->mount_count; ++i) {
         const KernelMount *mount = &files->fs->mounts[i];
         if (mount->detached) continue;
@@ -662,8 +670,9 @@ static char *mounts_text(const KernelProcFs *fs, int info, size_t *length) {
                     mount->flags & KERNEL_MOUNT_NODEV ? ",nodev" : "",
                     mount->flags & KERNEL_MOUNT_NOEXEC ? ",noexec" : "");
         if (!failed && info) {
-            if (groups[i] == UINT32_MAX) failed = text_append(&text, " unbindable");
-            else if (groups[i]) failed = text_append(&text, " shared:%u", groups[i]);
+            if (peers[i].group == UINT32_MAX) failed = text_append(&text, " unbindable");
+            else if (peers[i].group) failed = text_append(&text, " shared:%u", peers[i].group);
+            if (!failed && peers[i].master) failed = text_append(&text, " master:%u", peers[i].master);
             if (!failed) failed = text_append(&text, " - %s %s %s\n", type, type, rw);
         } else if (!failed) {
             failed = text_append(&text, " 0 0\n");
@@ -909,7 +918,7 @@ static int process_entries_of(const Target *target, KernelDirEntry **entries, si
 // active file state. An inline process can use a different table or cwd.
 static KernelFiles *proc_files(const KernelProcFs *fs) {
     KernelTask *task = kernel_current;
-    return task && task->process && task->process->instance == fs->instance ? task->process->files : NULL;
+    return task && task->process && task->process->instance == fs->instance ? kernel_task_files(task) : NULL;
 }
 
 static GuestFdTable *proc_fds(const KernelProcFs *fs) {
@@ -1627,8 +1636,12 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     if (error) return error;
     char link[KERNEL_PATH_MAX];
     if (!strcmp(path, "mounts")) return copy_link("self/mounts", out, cap);
-    if (!strcmp(path, "self") || !strcmp(path, "thread-self")) {
+    if (!strcmp(path, "self")) {
         snprintf(link, sizeof(link), "%lld", (long long)pid_of(fs));
+        return copy_link(link, out, cap);
+    }
+    if (!strcmp(path, "thread-self")) {
+        snprintf(link, sizeof(link), "%lld/task/%lld", (long long)pid_of(fs), (long long)tid_of(fs));
         return copy_link(link, out, cap);
     }
     Target target;
@@ -1665,7 +1678,7 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
         KernelUserNamespaceId ns;
         error = userns_target_id(target.view.task.id, &ns);
         if (error) return error;
-        snprintf(link, sizeof(link), "mnt:[%u]", (unsigned)KERNEL_MOUNTNS_INODE);
+        snprintf(link, sizeof(link), "mnt:[%u]", target.view.task.mount_ns_inode ? target.view.task.mount_ns_inode : KERNEL_MOUNTNS_INODE);
         return copy_link(link, out, cap);
     }
     if (what == LINK_EXE && !slash) {

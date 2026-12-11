@@ -1207,6 +1207,8 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
     // A mount made at run time (mount(2)) is the instance's, whether this process looked at it
     // yet or not. Neither the mount namespace nor what serves it (a FUSE daemon's connection,
     // core/instance/channel.h, whose message bytes are never saved) is part of a snapshot.
+    if (kernel_mount_space_has_namespaces(save->process->instance))
+        return FAIL(save, -LINUX_ENOTSUP, "additional mount namespaces are not saved");
     KernelMountRecord record;
     if (!kernel_mount_space_any(save->process->instance, &record)) {
         const KernelFsType *type = kernel_fs_type_at(record.type);
@@ -1216,11 +1218,11 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
                     type ? type->name : "runtime", record.prefix);
     }
     const KernelFiles *files = save->files;
-    uint32_t groups[KERNEL_MOUNT_MAX];
-    kernel_mount_space_groups(save->process->instance, files, groups);
+    KernelMountPeer peers[KERNEL_MOUNT_MAX];
+    kernel_mount_space_peers(save->process->instance, files, peers);
     for (unsigned i = 0; i < files->fs->mount_count; ++i) {
         const KernelMount *mount = &files->fs->mounts[i];
-        if (groups[i]) return FAIL(save, -LINUX_ENOTSUP, "mount propagation on %s is not saved", mount->prefix);
+        if (peers[i].group || peers[i].master) return FAIL(save, -LINUX_ENOTSUP, "mount propagation on %s is not saved", mount->prefix);
         if (mount->detached) return FAIL(save, -LINUX_ENOTSUP, "detached mounts are not saved");
         KernelFsSnapshot what = {0};
         if (!mount->ops->snapshot)
