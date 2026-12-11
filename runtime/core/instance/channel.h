@@ -88,6 +88,7 @@ typedef struct {
     _Atomic uint32_t event; // the caller sleeps on it
     uint32_t length;     // the message's length, then the reply's
     int32_t error;       // the channel's own outcome: 0, or -ENOTCONN when aborted
+    uint32_t reply_channel; // optional Darwin SEND_ONCE reply channel to notify on abort
     KernelChannelObjects objects; // in-flight instance objects owned by the slot
 } KernelChannelSlot;
 
@@ -116,6 +117,7 @@ typedef struct {
     int32_t shut_error;   // what receive answers once shut or aborted and empty; 0 while open
     uint32_t receive_in;  // carrier channel while a message holds this channel's receive right
     uint32_t backup, backup_length, pending_backups;
+    int32_t send_once_holder; // guest pid holding the active Darwin SEND_ONCE right to this reply channel
     uint64_t backup_sequence;
     unsigned char backup_message[KERNEL_CHANNEL_BACKUP_MAX];
     KernelChannelHolder holders[KERNEL_CHANNEL_HOLDERS];
@@ -172,6 +174,7 @@ typedef struct {
     const KernelChannelPart *parts;
     size_t count;
     const KernelChannelObjects *objects;
+    uint32_t reply_channel;
 } KernelChannelMessage;
 
 typedef struct {
@@ -180,7 +183,7 @@ typedef struct {
     size_t count;
 } KernelChannelMove;
 
-enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 7 }; // "KCHN"
+enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 8 }; // "KCHN"
 enum {
     KERNEL_CHANNEL_HANDLE_INDEX_BITS = 15,
     KERNEL_CHANNEL_HANDLE_INDEX_MASK = (1u << KERNEL_CHANNEL_HANDLE_INDEX_BITS) - 1,
@@ -239,6 +242,10 @@ int kernel_channel_send(KernelChannels *channels, uint32_t channel, uint64_t id,
                         const KernelChannelPart *parts, size_t count);
 // The same one-way send without waiting for a slot. Returns -EAGAIN if all slots are in use.
 int kernel_channel_try_send(KernelChannels *channels, uint32_t channel, const KernelChannelPart *parts, size_t count);
+// One-way send that also records an optional Darwin SEND_ONCE reply channel handle so that
+// channel abort or receiver death delivers MACH_NOTIFY_SEND_ONCE (71) to `reply_channel`.
+int kernel_channel_try_send_reply(KernelChannels *channels, uint32_t channel, const KernelChannelPart *parts,
+                                  size_t count, uint32_t reply_channel);
 // Atomically queue a message and transfer the named receive holds from this
 // process to that message. Each private prefix precedes the channel's existing
 // shared queue. On error the receive holds and both queues are unchanged.

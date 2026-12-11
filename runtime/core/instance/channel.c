@@ -104,7 +104,17 @@ typedef struct {
     unsigned count;
     uint32_t listened; // the channel this process's listener is told of, or 0
     int space_changed;
+    uint32_t send_once[64]; // Darwin SEND_ONCE reply channels to notify after unlock
+    unsigned send_once_count;
 } Wakeups;
+
+static void add_send_once_notify(Wakeups *wakeups, uint32_t reply_channel) {
+    if (!reply_channel) return;
+    for (unsigned i = 0; i < wakeups->send_once_count; ++i)
+        if (wakeups->send_once[i] == reply_channel) return;
+    if (wakeups->send_once_count < sizeof(wakeups->send_once) / sizeof(wakeups->send_once[0]))
+        wakeups->send_once[wakeups->send_once_count++] = reply_channel;
+}
 
 static void wake(Wakeups *wakeups, int32_t pid, int64_t host, _Atomic uint32_t *event) {
     atomic_fetch_add_explicit(event, 1, memory_order_release);
@@ -139,6 +149,16 @@ static void unlock_and_wake(KernelChannels *channels, const Wakeups *wakeups) {
         for (unsigned i = 0; i < wakeups->count; ++i) table->host->notify(table->context, &wakeups->notices[i]);
     if (wakeups->listened && channels->listener) channels->listener(channels->listener_context, wakeups->listened);
     if (wakeups->space_changed && channels->space_changed) channels->space_changed(channels->space_context);
+    if (wakeups->send_once_count) {
+        static const struct {
+            uint32_t bits, size, remote_port, local_port, voucher_port, id;
+            uint32_t audit[8], reply_channel, backup_name;
+            uint64_t backup_guard;
+        } notify = {.bits = 18u << 8, .size = 24, .id = 71};
+        KernelChannelPart part = {&notify, sizeof(notify)};
+        for (unsigned i = 0; i < wakeups->send_once_count; ++i)
+            (void)kernel_channel_try_send(channels, wakeups->send_once[i], &part, 1);
+    }
 }
 
 // Sleeps until *event moves from `seen`: interruptibly for a task (-EINTR), else not at all.
@@ -278,6 +298,10 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
         case KERNEL_SLOT_TAKEN:
             drop_slot_objects(channels, slot);
             if (slot->one_way || slot->abandoned) {
+                if (slot->reply_channel) {
+                    add_send_once_notify(wakeups, slot->reply_channel);
+                    slot->reply_channel = 0;
+                }
                 set_slot_state(channels, slot, KERNEL_SLOT_FREE);
             } else {
                 set_slot_state(channels, slot, KERNEL_SLOT_REPLIED);
@@ -504,7 +528,8 @@ enum { MESSAGE_CALL, MESSAGE_ONE_WAY, MESSAGE_POSTED };
 
 // Fills a slot with a message and queues it. Under the lock on entry; unlocked on return.
 static int queue_message(KernelChannels *channels, uint32_t handle, KernelChannelSlot *slot, uint64_t id,
-                         uint32_t priority, int kind, const KernelChannelPart *parts, size_t count, size_t length) {
+                         uint32_t priority, int kind, const KernelChannelPart *parts, size_t count, size_t length,
+                         uint32_t reply_channel) {
     KernelChannelArea *area = channels->area;
     set_slot_state(channels, slot, KERNEL_SLOT_FILLING);
     slot->channel = handle;
@@ -514,6 +539,7 @@ static int queue_message(KernelChannels *channels, uint32_t handle, KernelChanne
     slot->sender = kind == MESSAGE_CALL ? self_pid(channels) : 0;
     slot->abandoned = kind == MESSAGE_POSTED;
     slot->error = 0;
+    slot->reply_channel = reply_channel;
     slot->length = (uint32_t)length;
     kernel_channel_unlock(channels);
     gather(payload_of(channels, slot), parts, count);
@@ -524,10 +550,13 @@ static int queue_message(KernelChannels *channels, uint32_t handle, KernelChanne
     KernelChannel *channel = channel_of(channels, handle);
     int error = 0;
     if (!channel || channel->state == KERNEL_CHANNEL_ABORTED) {
+        slot->reply_channel = 0;
         set_slot_state(channels, slot, KERNEL_SLOT_FREE);
         wake_slot_waiters(&wakeups, area);
         error = channel ? -LINUX_ENOTCONN : -LINUX_EBADF;
     } else {
+        if (channel->send_once_holder && channel->send_once_holder == self_pid(channels))
+            channel->send_once_holder = 0;
         slot->sequence = ++area->sequence;
         set_slot_state(channels, slot, KERNEL_SLOT_QUEUED);
         wake_receivers(&wakeups, channel, handle);
@@ -537,7 +566,8 @@ static int queue_message(KernelChannels *channels, uint32_t handle, KernelChanne
 }
 
 static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
-                                const KernelChannelPart *parts, size_t count, int kind, int nonblock) {
+                                const KernelChannelPart *parts, size_t count, int kind, int nonblock,
+                                uint32_t reply_channel) {
     size_t length = parts_length(parts, count);
     if (length > KERNEL_CHANNEL_PAYLOAD) return -LINUX_EMSGSIZE;
     int error = 0;
@@ -559,21 +589,26 @@ static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint6
         kernel_channel_unlock(channels);
         return error;
     }
-    return queue_message(channels, handle, slot, id, priority, kind, parts, count, length);
+    return queue_message(channels, handle, slot, id, priority, kind, parts, count, length, reply_channel);
 }
 
 int kernel_channel_send(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
                         const KernelChannelPart *parts, size_t count) {
-    return send_without_waiting(channels, handle, id, priority, parts, count, MESSAGE_ONE_WAY, 0);
+    return send_without_waiting(channels, handle, id, priority, parts, count, MESSAGE_ONE_WAY, 0, 0);
 }
 
 int kernel_channel_try_send(KernelChannels *channels, uint32_t handle, const KernelChannelPart *parts, size_t count) {
-    return send_without_waiting(channels, handle, 0, 0, parts, count, MESSAGE_ONE_WAY, 1);
+    return send_without_waiting(channels, handle, 0, 0, parts, count, MESSAGE_ONE_WAY, 1, 0);
+}
+
+int kernel_channel_try_send_reply(KernelChannels *channels, uint32_t handle, const KernelChannelPart *parts,
+                                  size_t count, uint32_t reply_channel) {
+    return send_without_waiting(channels, handle, 0, 0, parts, count, MESSAGE_ONE_WAY, 1, reply_channel);
 }
 
 int kernel_channel_post(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
                         const KernelChannelPart *parts, size_t count) {
-    return send_without_waiting(channels, handle, id, priority, parts, count, MESSAGE_POSTED, 0);
+    return send_without_waiting(channels, handle, id, priority, parts, count, MESSAGE_POSTED, 0, 0);
 }
 
 int64_t kernel_channel_call(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
@@ -588,7 +623,7 @@ int64_t kernel_channel_call(KernelChannels *channels, uint32_t handle, uint64_t 
         kernel_channel_unlock(channels);
         return error;
     }
-    error = queue_message(channels, handle, slot, id, priority, MESSAGE_CALL, parts, count, length);
+    error = queue_message(channels, handle, slot, id, priority, MESSAGE_CALL, parts, count, length, 0);
     if (error) return error;
 
     int interrupted = 0;
@@ -649,6 +684,7 @@ static void queue_move_message(KernelChannels *channels, KernelChannelSlot *slot
     slot->one_way = 1;
     slot->sender = slot->sender_host = 0;
     slot->abandoned = slot->error = 0;
+    slot->reply_channel = message.reply_channel;
     slot->length = (uint32_t)parts_length(message.parts, message.count);
     gather(payload_of(channels, slot), message.parts, message.count);
     slot->sequence = ++channels->area->sequence;
@@ -724,6 +760,8 @@ int kernel_channel_send_moves(KernelChannels *channels, uint32_t carrier, Kernel
         channel->receive_in = carrier;
     }
     queue_move_message(channels, slots[used], carrier, message);
+    if (destination->send_once_holder && destination->send_once_holder == pid)
+        destination->send_once_holder = 0;
     Wakeups wakeups = {0};
     wake_receivers(&wakeups, destination, carrier);
     unlock_and_wake(channels, &wakeups);
@@ -841,6 +879,11 @@ static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *
             // A posted message (abandoned from the start) waits for its reply like a call, unless
             // the channel was aborted meanwhile.
             if (slot->one_way || (slot->abandoned && channel->state == KERNEL_CHANNEL_ABORTED)) {
+                if (slot->reply_channel) {
+                    KernelChannel *rch = channel_of(channels, slot->reply_channel);
+                    if (rch && rch->state == KERNEL_CHANNEL_OPEN) rch->send_once_holder = self_pid(channels);
+                    slot->reply_channel = 0;
+                }
                 set_slot_state(channels, slot, KERNEL_SLOT_FREE);
                 wake_slot_waiters(&wakeups, channels->area);
             } else if (channel->state == KERNEL_CHANNEL_ABORTED) {
@@ -1252,6 +1295,10 @@ void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t 
         KernelChannel *channel = &area->channels[index];
         if (channel->state == KERNEL_CHANNEL_FREE) continue;
         uint32_t handle = (channel->generation << HANDLE_INDEX_BITS) | (index + 1);
+        if (channel->state == KERNEL_CHANNEL_OPEN && channel->send_once_holder == pid) {
+            channel->send_once_holder = 0;
+            add_send_once_notify(&wakeups, handle);
+        }
         for (unsigned i = 0; i < KERNEL_CHANNEL_HOLDERS; ++i) {
             KernelChannelHolder *holder = &channel->holders[i];
             if (holder->count && holder->pid == pid) {
