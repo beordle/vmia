@@ -58,10 +58,12 @@ static int host_validate_library(const GuestMemory *memory, int guest_fd, uint64
     if (fcntl(fd, F_GETPATH, resolved) == 0) {
         static const char metal_suffix[] = "/VMIAMetal.bundle/Contents/MacOS/VMIAMetal";
         static const char audio_suffix[] = "/VMIAAudio.driver/Contents/MacOS/VMIAAudio";
+        static const char camera_suffix[] = "/VMIACamera.plugin/Contents/MacOS/VMIACamera";
         size_t rlen = strlen(resolved);
-        size_t mlen = sizeof(metal_suffix) - 1, alen = sizeof(audio_suffix) - 1;
+        size_t mlen = sizeof(metal_suffix) - 1, alen = sizeof(audio_suffix) - 1, clen = sizeof(camera_suffix) - 1;
         is_vmia_plugin = (rlen >= mlen && !strcmp(resolved + rlen - mlen, metal_suffix)) ||
-                         (rlen >= alen && !strcmp(resolved + rlen - alen, audio_suffix));
+                         (rlen >= alen && !strcmp(resolved + rlen - alen, audio_suffix)) ||
+                         (rlen >= clen && !strcmp(resolved + rlen - clen, camera_suffix));
     }
     int lv_res = fcntl(fd, F_CHECK_LV, &check);
     if (lv_res >= 0 || is_vmia_plugin) return 0;
