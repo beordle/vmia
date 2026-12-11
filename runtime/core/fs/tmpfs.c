@@ -2564,6 +2564,7 @@ static int tmp_type_keep_detached(void *object, KernelFsNode root) {
 
 const KernelFsType kernel_tmpfs_type = {
     .name = "tmpfs",
+    .nodev = 1,
     .mount = tmp_type_mount,
     .unmount = tmp_type_unmount,
     .attach = tmp_type_attach,

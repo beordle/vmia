@@ -10,6 +10,13 @@ descriptor. A FUSE passthrough open therefore maps its backing file for both `MA
 `MAP_SHARED`; mapping the FUSE descriptor itself has no host file and returns `ENODEV`. The
 end-to-end test maps and checks both forms of the passthrough open.
 
+`/proc/filesystems` enumerates the types in the guest's `mount(2)` registry, using each type's
+`nodev` bit; internal bind records are excluded, including the named FUSE bind record. Thus it reports `fuse`,
+`binfmt_misc`, and `tmpfs`, with no `sdcardfs` entry. Android's sdcard daemon reads this file to
+choose its FUSE path. It is a view of the guest's registered capabilities, independent of the
+host's filesystem list or the current mount table. The generic Linux smoke test checks that the
+file exists and lists `tmpfs`.
+
 Amendments made while implementing (they override the sections below where they differ):
 
 1. **Handle import is an `Instance` member**, `int (*import_handle)(Instance *, int32_t

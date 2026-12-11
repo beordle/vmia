@@ -1456,6 +1456,7 @@ static void fuse_type_detach(void *fs) { fs_unref(fs); }
 const KernelFsType kernel_fuse_fs_type = {
     .name = "fuse",
     .user_mountable = 1,
+    .nodev = 1,
     .mount = fuse_type_mount,
     .unmount = fuse_type_unmount,
     .attach = fuse_type_attach,

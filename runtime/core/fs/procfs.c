@@ -191,6 +191,19 @@ static char *uptime(size_t *length) {
     return copy_text(line, length);
 }
 
+// The types accepted by mount(2), from its registry. Bind mounts have no type of their own.
+static char *filesystems(size_t *length) {
+    Text text;
+    if (!text_start(&text)) return NULL;
+    int failed = 0;
+    for (uint32_t i = 0; !failed; ++i) {
+        const KernelFsType *type = kernel_fs_registered_type_at(i);
+        if (!type) break;
+        if (type->name) failed = text_append(&text, "%s%s\n", type->nodev ? "nodev\t" : "", type->name);
+    }
+    return text_finish(&text, failed, length);
+}
+
 static const struct {
     const char *name;
     uint64_t ino;
@@ -784,6 +797,7 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
             *ino = 1401 + kind;
             return kernel_sysv_render_proc(fs->instance, kind, length);
         }
+    if (!strcmp(path, "filesystems")) return *ino = 1010, filesystems(length);
     if (!strcmp(path, "cpuinfo")) return *ino = 1001, cpuinfo(fs, length);
     if (!strcmp(path, "uptime")) return *ino = 1003, uptime(length);
     return NULL;
@@ -890,6 +904,7 @@ static int root_entries(const KernelProcFs *fs, KernelDirEntry **entries, size_t
         {"cpuinfo", 1001, KERNEL_DT_REG}, {"meminfo", 1002, KERNEL_DT_REG},
         {"uptime", 1003, KERNEL_DT_REG}, {"version", 1004, KERNEL_DT_REG}, {"loadavg", 1005, KERNEL_DT_REG},
         {"stat", 1006, KERNEL_DT_REG}, {"net", 1200, KERNEL_DT_DIR}, {"sys", 1300, KERNEL_DT_DIR},
+        {"filesystems", 1010, KERNEL_DT_REG},
         {"sysvipc", 1400, KERNEL_DT_DIR}, {"binder", 1500, KERNEL_DT_DIR},
     };
     *count = sizeof(root) / sizeof(root[0]);
