@@ -365,38 +365,43 @@ static void test_context_init_and_blob(void) {
     CHECK_EQ(guest_fd_close(&table, fd), 0);
 }
 
-static int buf_emit(void *ctx, const void *data, size_t size) {
-    struct { unsigned char *buf; size_t len, cap; } *w = ctx;
-    if (w->len + size > w->cap) return -LINUX_ENOSPC;
-    memcpy(w->buf + w->len, data, size);
-    w->len += size;
-    return 0;
-}
-
 static void test_hotplug_and_snapshot(void) {
     int fd = open_node();
     CHECK(fd >= 0);
 
     // Snapshot an open GPU render-node descriptor as a retired handle (no host VRAM state).
-    unsigned char raw[64] = {0};
-    struct { unsigned char *buf; size_t len, cap; } sink = {raw, 0, sizeof(raw)};
+    SnapshotBuffer buf = {0};
     SnapshotWriter writer;
-    snapshot_writer_init(&writer, buf_emit, &sink);
+    snapshot_writer_init(&writer, snapshot_collect, &buf);
+    snapshot_begin(&writer, SNAPSHOT_FILE, 0);
+    snapshot_put_u32(&writer, 1); // description index
+    snapshot_put_u64(&writer, 0); // no shared description key
     GuestFileDescription *desc = guest_fd_acquire(&table, fd);
     CHECK(desc != NULL);
     const GuestFdResource *res = guest_file_resource(desc);
     CHECK(res->ops->snapshot != NULL);
     CHECK_EQ(res->ops->snapshot(res->metadata, &writer), 0);
     guest_file_release(desc);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
 
     // Restore the retired descriptor: ioctl returns -ENODEV, poll returns ERR|HUP, close is clean.
-    SnapshotReader reader = {.data = raw + 16, .size = sink.len - 16};
+    SnapshotReader stream, reader = {0};
+    uint32_t type = 0, flags;
+    CHECK_EQ(snapshot_reader_init(&stream, buf.data, buf.size), 0);
+    CHECK_EQ(snapshot_next(&stream, &type, &flags, &reader), 1);
+    CHECK_EQ(type, SNAPSHOT_FILE);
+    CHECK_EQ(snapshot_get_u32(&reader), 1);
+    CHECK_EQ(snapshot_get_u64(&reader), 0);
     uint32_t kind = snapshot_get_u32(&reader);
     CHECK_EQ(kind, (uint32_t)KERNEL_SNAPSHOT_FILE_GPU);
     GuestFdResource retired = {0};
     CHECK_EQ(kernel_gpu_snapshot_kind.restore(NULL, 0, &reader, &retired), 0);
+    free(buf.data);
     int rfd = guest_fd_add(&table, retired, 0);
     CHECK(rfd >= 0);
+    if (retired.ops) CHECK_EQ(retired.ops->poll_mask(retired.metadata), GUEST_EVENT_ERR | GUEST_EVENT_HUP);
     struct { uint64_t cap, val; } *gc = (void *)arena;
     gc->cap = 1;
     CHECK_EQ(ioctl_fd(rfd, IOC(3, 0x0c, 16), gc), -LINUX_ENODEV);

@@ -2,16 +2,27 @@
 
 ## Security Model and Trust Boundaries
 
-VMIA is a **user-mode Linux ELF runtime**, not a hardware virtualization hypervisor or OS-level isolation kernel. Understanding its trust boundary per host is essential:
+Run only **trusted programs, root filesystems, and snapshots** directly with the native VMIA CLI. If a workload is untrusted, use a separately configured OS sandbox or VM that confines the entire VMIA deployment, including its launcher, workers, and brokers.
 
 | Deployment Mode | Isolation Boundary | Intended Use |
 | --- | --- | --- |
-| **Native CLI (`vmia` on Linux / macOS / Windows)** | **Not a security boundary.** Guest programs execute in user space with the invoking user's OS permissions (on macOS, optional App Sandbox broker constrains filesystem access). | Running trusted Linux CLI tools, build toolchains, and development workloads without Docker or root. |
-| **WebAssembly (`vmia.wasm` / `vmia-aarch64.wasm` in Browser)** | **Browser WebAssembly & Web Worker sandbox.** Guest memory lives inside Wasm linear memory, files live in an in-memory/packed rootfs, and outbound network access requires an explicit Wisp relay (`--egress wss://...`) controlled by the embedder. | Running untrusted or semi-trusted Linux programs, interactive playgrounds, and client-side sandboxes inside a browser tab. |
-| **Wisp Relay (`runtime/embed/wisp/`)** | Origin allowlist (`ALLOWED_ORIGINS`), optional bearer token (`WISP_TOKEN`), stream concurrency limits (`MAX_STREAMS`), and private-IP/SSRF blocking (`admit.mjs`). | Proxying outbound TCP/DNS from browser Wasm guests. Always configure `ALLOWED_ORIGINS` and `WISP_TOKEN` in production. |
+| **Native CLI (`vmia` on Linux, macOS, or Windows)** | Treat the guest and the native runtime as part of the invoking account's trust domain. Worker restrictions vary by host, engine, and configuration. Apple `hv` is an execution engine and follows this same trust model. | Trusted Linux CLI tools, build toolchains, and development workloads. |
+| **WebAssembly in a browser (`vmia.wasm` / `vmia-mt.wasm`)** | The browser provides Wasm memory isolation and enforces origin permissions. The embedding page controls the host APIs, files, and network capabilities exposed to the runtime, including access to a Wisp relay. | Browser playgrounds. To accept untrusted workloads, use a dedicated origin and expose only the capabilities the workload needs. |
+| **WebAssembly in Node or another native embedder** | The embedding process defines the host capabilities available to the runtime through its imports and services. Treat the host process as part of the deployment's trust domain. | Trusted workloads or an embedder confined by a separate OS sandbox or VM. |
+| **Wisp relay (`runtime/embed/wisp/`)** | A separate service that makes outbound connections under its own account and destination policy. Use token authentication, a browser origin allowlist, and stream limits. Keep private destinations blocked in public deployments. | Proxying outbound connections for browser guests. Set `WISP_TOKEN` and `ALLOWED_ORIGINS` on the Cloudflare relay, or `--token` and `--origin` on the Node relay. |
+
+### Native CLI controls
+
+- `--root DIR:ro` makes the guest's root mount read-only. With `--upper DIR`, guest writes to that root go into a host-backed upper layer. Each `-v` exposes a separate host path to the guest. Use `:ro` on a bind mount when it needs only read access.
+- `--egress deny` or a proxy URL controls guest networking handled by VMIA. `--dns` configures guest DNS separately. Host-side operations such as `vmia pull` use the host's network settings.
+- Worker sandboxing and the options above limit specific operations. The deployment's external OS policy is responsible for confinement of untrusted workloads. Keep credentials and sensitive files, environment variables, and sockets outside the environment exposed to the workload.
+
+### Snapshot inputs and storage
+
+A snapshot can contain guest memory, including credentials and other sensitive data. Restrict access to snapshots as you would to the running workload's data. Restore snapshots from trusted producers together with the expected root filesystem and mounts. Apply the same trust requirement to snapshots fetched over HTTP.
 
 ### Out-of-Scope Threat Claims
-- Guest-to-host privilege escalation on the native Linux/Windows/macOS CLI when running untrusted binaries without an external OS sandbox (e.g., seccomp, App Sandbox, container, or VM).
+- Native guest-to-host isolation when the complete VMIA deployment runs without external confinement.
 - Timing side channels inside WebAssembly linear memory.
 
 ## Reporting a Vulnerability
