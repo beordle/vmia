@@ -187,7 +187,8 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
                     view = [pt->texture newTextureViewWithPixelFormat:fmt textureType:ttype levels:lvls slices:slcs];
                 }
             } @catch (NSException *ex) {
-                (void)ex;
+                fprintf(stderr, "[vmia-gpu] texView exception: %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
+                fflush(stderr);
                 view = nil;
             }
             if (!view) return NULL;
@@ -212,9 +213,15 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
         td.mipmapLevelCount = desc->mipmap_level_count ? desc->mipmap_level_count : 1;
         td.sampleCount = desc->sample_count ? desc->sample_count : 1;
         td.arrayLength = desc->array_length ? desc->array_length : 1;
-        td.usage = (MTLTextureUsage)(desc->usage ? desc->usage : (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget));
-        if (td.sampleCount <= 1 && td.pixelFormat != MTLPixelFormatStencil8 &&
-            td.pixelFormat != MTLPixelFormatDepth32Float && td.pixelFormat != MTLPixelFormatDepth32Float_Stencil8)
+        MTLTextureUsage defaultUsage = (td.pixelFormat == MTLPixelFormatA8Unorm || desc->backing_buffer)
+            ? MTLTextureUsageShaderRead
+            : (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+        td.usage = (MTLTextureUsage)(desc->usage ? desc->usage : defaultUsage);
+        if (!desc->backing_buffer && td.sampleCount <= 1 &&
+            td.pixelFormat != MTLPixelFormatA8Unorm &&
+            td.pixelFormat != MTLPixelFormatStencil8 &&
+            td.pixelFormat != MTLPixelFormatDepth32Float &&
+            td.pixelFormat != MTLPixelFormatDepth32Float_Stencil8)
             td.usage |= MTLTextureUsagePixelFormatView;
         if (desc->has_swizzle) {
             td.swizzle = MTLTextureSwizzleChannelsMake(
@@ -231,7 +238,11 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
                                                         offset:(NSUInteger)desc->buffer_offset
                                                    bytesPerRow:desc->bytes_per_row];
                 } @catch (NSException *ex) {
-                    (void)ex;
+                    fprintf(stderr, "[vmia-gpu] linearTex exception (fmt=%u %ux%u off=%llu bpr=%u bufLen=%llu): %s: %s\n",
+                            desc->pixel_format, desc->width, desc->height, (unsigned long long)desc->buffer_offset,
+                            desc->bytes_per_row, (unsigned long long)hb->length,
+                            ex.name.UTF8String, ex.reason.UTF8String);
+                    fflush(stderr);
                     tex = nil;
                 }
             }
@@ -2174,7 +2185,8 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
         }
         return 0;
         } @catch (NSException *ex) {
-            (void)ex;
+            fprintf(stderr, "[vmia-gpu] submit exception: %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
+            fflush(stderr);
             if (renc) { [renc endEncoding]; renc = nil; }
             if (cenc) { [cenc endEncoding]; cenc = nil; }
             return -1;
@@ -2224,7 +2236,10 @@ static int metal_texture_upload(void *vctx, void *tex_obj, const VmiaGpuTexUploa
                          bytesPerImage:desc->bytes_per_image];
             return 0;
         } @catch (NSException *ex) {
-            (void)ex;
+            fprintf(stderr, "[vmia-gpu] texUpload exception (fmt=%u %ux%u bpr=%u): %s: %s\n",
+                    (unsigned)ht->texture.pixelFormat, desc->width, desc->height, desc->bytes_per_row,
+                    ex.name.UTF8String, ex.reason.UTF8String);
+            fflush(stderr);
             return -1;
         }
     }
@@ -2250,7 +2265,10 @@ static int metal_texture_read(void *vctx, void *tex_obj, const VmiaGpuTexUploadD
                             slice:desc->slice];
             return 0;
         } @catch (NSException *ex) {
-            (void)ex;
+            fprintf(stderr, "[vmia-gpu] texUpload exception (fmt=%u %ux%u bpr=%u): %s: %s\n",
+                    (unsigned)ht->texture.pixelFormat, desc->width, desc->height, desc->bytes_per_row,
+                    ex.name.UTF8String, ex.reason.UTF8String);
+            fflush(stderr);
             return -1;
         }
     }

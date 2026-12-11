@@ -6865,7 +6865,7 @@ static void darwin_hid_emit_keyboard(KernelTask *task, const DarwinHost *darwin,
                                      uint64_t ts, uint16_t usage, uint32_t down) {
     uint8_t ev[60];
     memset(ev, 0, sizeof(ev));
-    uint32_t opts = 1, count = 1, sz = 0x20, type = 3, press = down ? 1u : 0u;
+    uint32_t opts = 0, count = 1, sz = 0x20, type = 3, press = down ? 1u : 0u;
     uint16_t page = 0x07;
     uint64_t sender = (UINT64_C(1) << 32) | (uint64_t)IO_KEYBOARD;
     memcpy(ev + 0x00, &ts, 8);
@@ -6907,7 +6907,7 @@ static void darwin_hid_poll(KernelTask *task, const DarwinHost *darwin) {
             if (dx || dy || btn != pbtn) {
                 uint8_t ev[108];
                 memset(ev, 0, sizeof(ev));
-                uint32_t opts = 1, sz = 0x20, ptype = 17, btype = 2;
+                uint32_t opts = 0, bopts = 1, sz = 0x20, ptype = 17, btype = 2;
                 int has_btn = (btn != 0 || pbtn != 0);
                 uint32_t count = has_btn ? 2u : 1u;
                 uint64_t sender = (UINT64_C(1) << 32) | (uint64_t)IO_POINTER;
@@ -6926,7 +6926,7 @@ static void darwin_hid_poll(KernelTask *task, const DarwinHost *darwin) {
                     uint32_t bstate = btn ? 1u : 0u;
                     memcpy(ev + 0x3c, &sz, 4);
                     memcpy(ev + 0x40, &btype, 4);
-                    memcpy(ev + 0x44, &opts, 4);
+                    memcpy(ev + 0x44, &bopts, 4);
                     ev[0x48] = 1; // depth = 1
                     memcpy(ev + 0x4c, &btn, 4);
                     memcpy(ev + 0x50, &pressure, 4);
@@ -6941,7 +6941,7 @@ static void darwin_hid_poll(KernelTask *task, const DarwinHost *darwin) {
             if (dv || dh) {
                 uint8_t ev[56];
                 memset(ev, 0, sizeof(ev));
-                uint32_t opts = 1, count = 1, sz = 0x1c, stype = 6;
+                uint32_t opts = 0, count = 1, sz = 0x1c, stype = 6;
                 int32_t sx = (int32_t)dh * 65536, sy = (int32_t)dv * 65536;
                 uint64_t sender = (UINT64_C(1) << 32) | (uint64_t)IO_POINTER;
                 memcpy(ev + 0x00, &ts, 8);
