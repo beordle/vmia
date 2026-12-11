@@ -1,0 +1,102 @@
+#ifndef VMIA_CORE_BINDER_STATE_H
+#define VMIA_CORE_BINDER_STATE_H
+
+#include "core/event/wake.h"
+#include "core/instance/object.h"
+
+struct Instance;
+
+#ifndef HOST_BINDER_PAYLOAD
+#define HOST_BINDER_PROCS 256
+#define HOST_BINDER_NODES 1024
+#define HOST_BINDER_REFS 4096
+#define HOST_BINDER_EVENTS 2048
+#define HOST_BINDER_TRANSACTIONS 64
+#define HOST_BINDER_PAYLOAD (256 * 1024)
+#define HOST_BINDER_FDS 64
+#define HOST_BINDER_THREADS 1024
+#endif
+
+enum {
+    KERNEL_BINDER_DOMAINS = 3,
+    KERNEL_BINDER_FIRST_INO = 121,
+    KERNEL_BINDER_PROCS = HOST_BINDER_PROCS,
+    KERNEL_BINDER_NODES = HOST_BINDER_NODES,
+    KERNEL_BINDER_REFS = HOST_BINDER_REFS,
+    KERNEL_BINDER_EVENTS = HOST_BINDER_EVENTS,
+    KERNEL_BINDER_TRANSACTIONS = HOST_BINDER_TRANSACTIONS,
+    KERNEL_BINDER_PAYLOAD = HOST_BINDER_PAYLOAD,
+    KERNEL_BINDER_FDS = HOST_BINDER_FDS,
+    KERNEL_BINDER_THREADS = HOST_BINDER_THREADS,
+};
+
+typedef struct {
+    int32_t pid;
+    uint32_t domain;
+    uint64_t cookie, pointer;
+    uint32_t flags, object_flags;
+} KernelBinderProc;
+
+typedef struct {
+    uint32_t owner;
+    uint32_t flags;
+    uint64_t pointer, cookie;
+} KernelBinderNode;
+
+typedef struct {
+    uint32_t proc, node, strong, weak;
+    uint64_t death_cookie;
+    uint8_t death_requested;
+} KernelBinderRef;
+
+typedef struct {
+    int64_t broker_hold;
+    KernelObjectId description;
+    uint32_t offset, flags;
+    uint8_t kind;
+} KernelBinderFd;
+
+typedef struct {
+    uint32_t from, to;
+    int32_t from_tid, to_tid;
+    uint32_t code, flags, node, sender_uid;
+    uint32_t data_size, offsets_size, buffer_offset;
+    uint32_t response_to;
+    uint8_t state, one_way, buffer_live, fd_count;
+    uint64_t sequence;
+    KernelBinderFd fds[KERNEL_BINDER_FDS];
+    unsigned char payload[KERNEL_BINDER_PAYLOAD];
+} KernelBinderTransaction;
+
+typedef struct {
+    uint32_t proc, command;
+    int32_t tid;
+    uint64_t sequence;
+    uint64_t pointer, cookie;
+} KernelBinderEvent;
+
+typedef struct {
+    uint32_t proc, looper;
+    int32_t tid;
+} KernelBinderThread;
+
+// Pointer-free records shared by every process in the instance. IDs are table indices plus one.
+typedef struct {
+    _Atomic uint32_t lock, active;
+    KernelWakePoint changed;
+    uint64_t sequence;
+    uint32_t managers[KERNEL_BINDER_DOMAINS];
+    uint32_t manager_uids[KERNEL_BINDER_DOMAINS];
+    uint8_t manager_uid_set[KERNEL_BINDER_DOMAINS];
+    KernelBinderProc procs[KERNEL_BINDER_PROCS];
+    KernelBinderNode nodes[KERNEL_BINDER_NODES];
+    KernelBinderRef refs[KERNEL_BINDER_REFS];
+    KernelBinderEvent events[KERNEL_BINDER_EVENTS];
+    KernelBinderThread threads[KERNEL_BINDER_THREADS];
+    KernelBinderTransaction transactions[KERNEL_BINDER_TRANSACTIONS];
+} KernelBinder;
+
+void kernel_binder_process_gone(struct Instance *instance, int32_t pid);
+void kernel_binder_thread_gone(struct Instance *instance, int32_t pid, int32_t tid);
+
+#endif

@@ -287,6 +287,7 @@ void kernel_task_exit(KernelTask *task) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
     robust_exit(task);
+    kernel_binder_thread_gone(task->process->instance, task->process->pid, task->tid);
     kernel_ptable_remove_thread(table, task->tid);
     tell_pidfds(task->process->instance);
 }
@@ -300,6 +301,7 @@ void kernel_process_exit(KernelProcess *process, int32_t status) {
         if (!kernel_process_cpu(process, &used)) kernel_ptable_exit_usage(table, process->pid, used.user_ns, used.system_ns);
         kernel_instance_file_locks_reap(process->instance, process->pid);
         kernel_sysv_process_exit(process->instance, process->pid);
+        kernel_binder_process_gone(process->instance, process->pid);
         kernel_ptable_exit(table, process->pid, status);
         tell_pidfds(process->instance);
     }

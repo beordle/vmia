@@ -112,7 +112,7 @@
 #include "../abi/aarch64/context.h"
 #include "../arch/aarch64/insn_isa.h"
 #define LINUX_GUEST_MACHINE GUEST_AARCH64
-#define LINUX_GUEST_ABI guest_abi_aarch64
+#define LINUX_GUEST_ABI worker.arm_abi
 #define LINUX_GUEST_SYSCALL linux_aarch64_syscall
 #define LINUX_GUEST_PLATFORM "linux/arm64"
 #define LINUX_ISA_TRANSLATOR aarch64_isa_translator
@@ -312,6 +312,9 @@ static WorkerProcess *worker_process(const KernelProcess *process) {
 
 static struct {
     const LinuxEngine *engine;
+#if defined(__aarch64__)
+    GuestAbi arm_abi;
+#endif
     KernelMountTable mounts; // the guest's mount table, core's (core/fs/mount_plan.h)
     KernelLocalInstance instance; // its process table is in memory every worker of the instance maps
     KernelEgressConfig egress; // where guest network traffic goes (instance.instance.egress)
@@ -471,6 +474,7 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
 static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, const uint64_t given[6]) {
     // The object's offset may be another than the file's (KernelFileOps.memory_object).
     uint64_t args[6] = {given[0], given[1], given[2], given[3], given[4], given[5]};
+    if (file->ops && file->ops->mmap) return file->ops->mmap(file->metadata, args, map_memfd, &self->space);
     if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, &self->space);
     // A file of a rootfs pack (core/fs/imagefs.h): its bytes, which never change, are copied.
     const void *bytes;
@@ -2637,6 +2641,9 @@ static WorkerProcess *new_process(void) {
 }
 
 const DebugOptionInfo linux_worker_debug_options[] = {
+#if defined(__aarch64__)
+    {"aarch64-4k", NULL, "use 4 KiB guest pages for AArch64 Linux binaries"},
+#endif
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
     {NULL, NULL, NULL},
 };
@@ -2785,6 +2792,10 @@ int instance_run(const RunSpec *spec) {
     // The window lies below every host mapping. It does not under Linux's legacy layout (an
     // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
     if (lowest_mapping() < MM_ARENA_END) fail("the worker must be a position-independent executable loaded above the guest arena");
+#if defined(__aarch64__)
+    worker.arm_abi = guest_abi_aarch64;
+    if (debug_option("aarch64-4k")) worker.arm_abi.page_size = 4096;
+#endif
     const char *page_error = guest_abi_check_host_page(&LINUX_GUEST_ABI, (size_t)sysconf(_SC_PAGESIZE));
     if (page_error) fail(page_error);
     WorkerProcess *self = new_process();

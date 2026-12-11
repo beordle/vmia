@@ -15,6 +15,7 @@
 #include "abi/cpu_model.h"
 #include "core/instance/channel.h"
 #include "core/instance/camera.h"
+#include "core/instance/binder_state.h"
 #include "core/instance/code_share.h"
 #include "core/ipc/sysvipc.h"
 #include "core/fs/dcache.h"
@@ -83,6 +84,7 @@ struct Instance {
     // (host/darwin/instance_jobs.c). On restore the logical PID stays bound to that worker.
     KernelProcessTable *processes;
     KernelCamera *camera;
+    KernelBinder *binder;
     // The GPU (core/gpu/virtgpu.h), host state of this process that the worker made: NULL where the
     // instance has none, and then there is no /dev/dri.
     struct KernelGpu *gpu;
@@ -283,6 +285,7 @@ typedef struct {
     KernelPtyArea ptys; // transient: a snapshot refuses while a terminal is open
     KernelSharedSockets inet_sockets;
     KernelCamera camera;
+    KernelBinder binder;
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event

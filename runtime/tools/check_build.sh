@@ -194,6 +194,7 @@ runtime/tools/build_macos.sh                    BG
 runtime/tools/build_macos_rosetta.sh      G
 runtime/display/*                   B
 tests/core/*                        EX
+tests/android/*                     L
 tests/cli/*                         E
 tests/arch/*                        X
 tests/windows/*                     WS

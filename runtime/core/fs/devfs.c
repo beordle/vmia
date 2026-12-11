@@ -2,6 +2,8 @@
 // process's open files.
 
 #include "kernfs.h"
+#include "binder.h"
+#include "tmpfs.h"
 #include "../abi_wire.h"
 #include "../linux_errno.h"
 #include "core/fd/fd_events.h"
@@ -72,6 +74,12 @@ static int tun_path(const char *name) { return !strcmp(name, "net") ? 1 : !strcm
 enum { FUSE_INO = 108 };
 
 static int fuse_path(const char *name) { return !strcmp(name, "fuse"); }
+static int binder_domain(const char *name) {
+    for (int domain = 0; domain < KERNEL_BINDER_DOMAINS; ++domain)
+        if (!strcmp(name, kernel_binder_names[domain])) return domain;
+    return -1;
+}
+
 static int vmia_ctl_path(const char *name) { return !strcmp(name, "vmia"); }
 
 // /dev/dri, the instance's GPU's (core/gpu/virtgpu.h) while it has one: 1 for the directory, 2 for
@@ -117,7 +125,7 @@ static int pts_path(const KernelDevFs *fs, const char *name, uint32_t *number) {
 // them, are the host's devices.
 static int defines(const KernelDevFs *fs, const char *name) {
     uint32_t number;
-    return !*name || device_index(name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || vmia_ctl_path(name) || dri_path(name) ||
+    return !*name || !strcmp(name, "ashmem") || binder_domain(name) >= 0 || device_index(name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || vmia_ctl_path(name) || dri_path(name) ||
            (pts_path(fs, name, &number) && pts_path(fs, name, &number) != 3);
 }
 
@@ -248,7 +256,10 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             {".", 10, KERNEL_DT_DIR},       {"..", 1, KERNEL_DT_DIR},        {"null", 100, KERNEL_DT_CHR},
             {"zero", 101, KERNEL_DT_CHR},   {"full", 102, KERNEL_DT_CHR},    {"urandom", 103, KERNEL_DT_CHR},
             {"random", 104, KERNEL_DT_CHR}, {"shm", 105, KERNEL_DT_DIR},     {"net", TUN_DIRECTORY_INO, KERNEL_DT_DIR},
-            {"fuse", FUSE_INO, KERNEL_DT_CHR},
+            {"fuse", FUSE_INO, KERNEL_DT_CHR}, {"ashmem", KERNEL_ASHMEM_INO, KERNEL_DT_CHR},
+            {"binder", KERNEL_BINDER_FIRST_INO, KERNEL_DT_CHR},
+            {"hwbinder", KERNEL_BINDER_FIRST_INO + 1, KERNEL_DT_CHR},
+            {"vndbinder", KERNEL_BINDER_FIRST_INO + 2, KERNEL_DT_CHR},
             {"vmia", KERNEL_VMIA_CTL_INO, KERNEL_DT_CHR},
         };
         size_t count = sizeof(fixed) / sizeof(fixed[0]);
@@ -372,6 +383,14 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         *out = (KernelOpened){0};
         return kernel_pty_open_replica(current_instance(), number, kflags, &out->resource);
     }
+    int domain = binder_domain(name);
+    if (domain >= 0 || !strcmp(name, "ashmem")) {
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
+        if ((kflags & KOPEN_ACCMODE) > KOPEN_RDWR && !(kflags & KOPEN_PATH)) return -LINUX_EINVAL;
+        return domain < 0 ? kernel_ashmem_open(current_instance(), (unsigned)kflags, out)
+                          : kernel_binder_open(current_instance(), (unsigned)domain, (unsigned)kflags, out);
+    }
     if (fuse_path(name)) {
         if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
         KernelTask *task = kernel_current;
@@ -469,6 +488,15 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
     }
     if (dsp_path(name)) {
         kernel_audio_stat(out);
+        return 0;
+    }
+    int domain = binder_domain(name);
+    if (domain >= 0) {
+        kernel_binder_stat((unsigned)domain, out);
+        return 0;
+    }
+    if (!strcmp(name, "ashmem")) {
+        kernel_ashmem_stat(out);
         return 0;
     }
     if (fuse_path(name)) {
