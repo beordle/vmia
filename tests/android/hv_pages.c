@@ -1,6 +1,7 @@
 // A native Linux 4 KiB fixture for a host whose backing mappings have larger alignment.
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -43,6 +44,12 @@ static int check_start_stack(uintptr_t *base) {
     fclose(maps);
     fprintf(stderr, "start stack %#llx is outside the stack mapping\n", (unsigned long long)start);
     return 1;
+}
+
+static void *exit_group(void *unused) {
+    (void)unused;
+    syscall(SYS_exit_group, 23);
+    abort();
 }
 
 static volatile sig_atomic_t received;
@@ -147,6 +154,16 @@ int main(int argc, char **argv) {
     CHECK(write(from_parent[1], "p", 1) == 1);
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
     CHECK(!close(from_child[0]) && !close(from_child[1]) && !close(from_parent[0]) && !close(from_parent[1]));
+
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        pthread_t worker;
+        CHECK(!pthread_create(&worker, NULL, exit_group, NULL));
+        pause();
+        _exit(1);
+    }
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 23);
 
     int pipefd[2];
     pid_t children[CHILDREN];
