@@ -278,6 +278,8 @@ uint64_t kernel_channels_activity_seq(const KernelChannels *channels);
 uint64_t kernel_channels_pid_activity_seq(const KernelChannels *channels, int32_t pid);
 // O(1) lock-free counter bumped when any channel aborts (dead-name) or frees queue space (send-possible).
 uint64_t kernel_channels_notify_seq(const KernelChannels *channels);
+// O(1) lock-free check: whether `pid` currently holds the receive right on `channel`.
+int kernel_channel_held_by(const KernelChannels *channels, uint32_t channel, int32_t pid);
 // This process's listener, told after a thread of this process queued a message on any channel
 // (and after an abort or shut): a receiver's poll in this process wakes from it.
 void kernel_channel_listen(KernelChannels *channels, void (*listener)(void *context, uint32_t channel),

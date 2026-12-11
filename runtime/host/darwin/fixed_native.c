@@ -1275,7 +1275,7 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
             if (dt->trace_syscall != 368 && dt->trace_fp) {
                 uint64_t fp = dt->trace_fp;
                 dprintf(fd, "    BT:");
-                for (int f = 0; f < 10 && fp >= 0x10000 && !(fp & 7); ++f) {
+                for (int f = 0; f < 24 && fp >= 0x10000 && !(fp & 7); ++f) {
                     uint64_t pair[2] = {0, 0};
                     if (guest_copy_in(process->memory, fp, pair, sizeof(pair))) break;
                     uint64_t lr = pair[1] & UINT64_C(0x0000ffffffffffff);
