@@ -2698,10 +2698,13 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
     if (spec->unsafe || worker.multi || restore || spec->gpu || spec->gui || spec->audio ||
         debug_option("no-seccomp"))
         return;
-    // Both Linux 5.13+ (Landlock) and pre-5.13 Linux (Brokered I/O) route socket() and fchmod()
-    // through the broker and enforce the same pure-additive worker allowlist + graylist with
+    // Both Linux 5.13+ (Landlock) and pre-5.13 Linux (Brokered I/O) route socket(), fchmod() and
+    // futimens() through the broker (which refuses the last two on a read-only mount) and enforce the same pure-additive worker allowlist + graylist with
     // default SECCOMP_RET_KILL_PROCESS (host/linux/syscall_policy.h).
     host_file_set_caged(1);
+    // Owner records (core/fd/owner.h): the cage has no attribute calls, so the broker keeps them.
+    host_file_set_owner_broker(linux_broker_owner);
+    host_file_set_futimens_broker(linux_broker_futimens);
     host_file_set_fchmod_broker(linux_broker_fchmod);
     posix_host_net_set_socket_broker(linux_broker_socket);
     if (linux_sandbox_landlock_active()) {
@@ -2710,6 +2713,7 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
         return;
     }
     dir_fs_set_broker(&linux_dir_fs_broker);
+    host_file_set_fchmodat_broker(linux_broker_fchmodat);
     linux_broker_set_caged(1);
     if (linux_syscall_filter_install_worker(0))
         fail("cannot install worker seccomp cage (--debug no-seccomp or --unsafe runs without it)");

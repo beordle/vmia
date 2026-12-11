@@ -15,6 +15,7 @@
 
 #include "core/instance/instance.h"
 #include "host/posix/control.h"
+#include "host/posix/host_file.h"
 #include <sys/types.h>
 
 // Makes the broker for the instance whose shared memory is `shared`, which this function formats,
@@ -94,6 +95,10 @@ ssize_t linux_broker_fdpath(int fd, char *out, size_t cap);
 int linux_broker_socket(int domain, int type, int protocol);
 void linux_broker_forget_dir(int dir_fd);
 int linux_broker_fchmod(int fd, unsigned mode);
+// futimens(fd, times) of an open file: BIO_UTIMENSAT of its "." (the file itself).
+int linux_broker_futimens(int fd, const struct timespec times[2]);
+// The owner calls of host/posix/host_file.h (HostOwnerBroker), made by the broker for a caged worker.
+ssize_t linux_broker_owner(int dir, const char *name, int nofollow, HostOwnerOp op, void *value, size_t size);
 void linux_broker_add_mount(const char *host_path, int read_only);
 void linux_broker_set_caged(int caged);
 int linux_broker_is_caged(void);
