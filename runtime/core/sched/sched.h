@@ -197,9 +197,10 @@ void kernel_sched_run(KernelSched *sched);
 // Uses a single-poller model: at most one idle worker calls host->idle(); other idle workers sleep
 // on sched->wakeup until work arrives or all threads exit.
 void kernel_sched_run_worker(KernelSched *sched, uint32_t worker_id);
-// Lock-free hint: nonzero if other runnable threads are waiting (used e.g. by hv_aarch64 to arm
-// hardware vTimer preemption only when needed).
+// Lock-free hint: nonzero if other runnable threads are waiting.
 int kernel_sched_has_runnable(const KernelSched *sched);
+// Whether a running worker must return to the scheduler so queued threads or events can advance.
+int kernel_sched_needs_service(KernelSched *sched);
 // Wakes idle workers and the poller (e.g. after a cross-thread futex wake or external signal).
 void kernel_sched_notify(KernelSched *sched);
 // Preempts all workers currently running threads of `process` (NULL: all processes).
