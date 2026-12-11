@@ -2629,7 +2629,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
     uint64_t nseq = state->notify_watch_count ? (kernel_channels_notify_seq(state->channels) + 1) : 0;
     if (!state->mach_poll_dirty && pseq == state->last_mach_poll_seq && nseq == state->last_mach_notify_seq) return;
     state->polling_mach = 1;
-    unsigned char *message = NULL;
+    unsigned char *message = state->poll_mach_buf;
     size_t capacity = sizeof(DarwinMachEnvelope) + MACH_MESSAGE_MAX;
     do {
         state->poll_mach_again = 0;
@@ -2668,7 +2668,10 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
             uint32_t limit = port->queue_limit ? port->queue_limit : 1;
             if (port->channel_owner != task->process->pid || port->message_count >= limit ||
                 !kernel_channel_ready(state->channels, port->channel)) continue;
-            if (!message) message = malloc(capacity);
+            if (!message) {
+                message = malloc(capacity);
+                state->poll_mach_buf = message;
+            }
             if (!message) {
                 state->poll_mach_again = 0;
                 break;
@@ -2722,7 +2725,6 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
         }
         state->notify_watch_count = watches;
     } while (state->poll_mach_again);
-    free(message);
     state->polling_mach = 0;
 }
 
@@ -11768,6 +11770,8 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     darwin_sandbox_references_clear(state);
     // The child does not own the parent's receive queues or host display attachments.
     darwin_restore_registered(state, state->channels, handles);
+    free(state->poll_mach_buf);
+    state->poll_mach_buf = NULL;
     state->bootstrap = bootstrap;
     state->task_access_channel = access;
     state->storage_folders = storage_folders;
@@ -11818,6 +11822,8 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     kernel_darwin_surface_forget(state, 1);
     kernel_instance_reap_darwin_backings(state->memory_instance);
     darwin_restore_registered(state, state->channels, handles);
+    free(state->poll_mach_buf);
+    state->poll_mach_buf = NULL;
     state->bootstrap = bootstrap;
     state->task_access_channel = access;
     kernel_mutex_init_fair(&state->abi_lock);
