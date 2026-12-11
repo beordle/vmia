@@ -182,6 +182,7 @@ static const uint64_t PTE_VALID = 1ULL << 0;
 static const uint64_t PTE_TABLE = 1ULL << 1;
 static const uint64_t PTE_PAGE = 1ULL << 1;
 static const uint64_t PTE_AF = 1ULL << 10;
+static const uint64_t PTE_NG = 1ULL << 11;
 static const uint64_t PTE_SH_INNER = 3ULL << 8;
 static const uint64_t PTE_AP_EL0_RW = 1ULL << 6;
 static const uint64_t PTE_AP_EL0_RO = 3ULL << 6;
@@ -240,7 +241,7 @@ typedef struct {
     hv_vcpu_t vcpu;
     hv_vcpu_exit_t *exit;
     int vcpu_created;
-    HvProcess *last_proc;
+    uint64_t last_ttbr0;
     uint64_t last_tlb_gen;
     uint64_t slice_ticks;
     pthread_t host_thread;
@@ -262,6 +263,7 @@ static struct {
     int wake_pipe[2];
 
     HvWorker workers[HV_MAX_WORKERS];
+    _Atomic uint64_t tlb_generation;
     uint32_t max_workers;
     uint32_t workers_spawned;
     pthread_mutex_t workers_lock;
@@ -435,6 +437,11 @@ static void pt_release_ipa_locked(HvProcess *proc, uint64_t ipa) {
     proc_ipa_free_locked(proc, ipa);
 }
 
+// A generation names one version of a process's translations even after its ASID is reused.
+static uint64_t next_tlb_generation(void) {
+    return atomic_fetch_add_explicit(&hv.tlb_generation, 1, memory_order_relaxed) + 1;
+}
+
 static void pt_unmap_range(HvProcess *proc, uint64_t start, size_t size) {
     if (!size) return;
     uint64_t page = proc->space->memory.page_size;
@@ -456,7 +463,7 @@ static void pt_unmap_range(HvProcess *proc, uint64_t start, size_t size) {
         pt_release_ipa_locked(proc, ipa);
         changed = 1;
     }
-    if (changed) atomic_fetch_add_explicit(&proc->tlb_gen, 1, memory_order_release);
+    if (changed) atomic_store_explicit(&proc->tlb_gen, next_tlb_generation(), memory_order_release);
     pthread_mutex_unlock(&proc->pt_lock);
 }
 
@@ -479,7 +486,7 @@ static int pt_map_vectors(HvProcess *proc) {
 
 static int hv_proc_init_pt(HvProcess *proc) {
     pthread_mutex_init(&proc->pt_lock, NULL);
-    atomic_init(&proc->tlb_gen, 1);
+    atomic_init(&proc->tlb_gen, next_tlb_generation());
     size_t pt_bytes = pt_pool_size(proc);
     proc->pt_pool = mmap(NULL, pt_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (proc->pt_pool == MAP_FAILED) {
@@ -527,7 +534,7 @@ static void hv_proc_reset_pt(HvProcess *proc) {
     proc->pt_used = 0;
     proc->l1_table = pt_alloc_page_locked(proc, &proc->l1_ipa);
     pt_map_vectors(proc);
-    atomic_fetch_add_explicit(&proc->tlb_gen, 1, memory_order_release);
+    atomic_store_explicit(&proc->tlb_gen, next_tlb_generation(), memory_order_release);
     pthread_mutex_unlock(&proc->pt_lock);
 }
 
@@ -577,10 +584,11 @@ static int hv_init_vm(void) {
     el1[0x400 / 4] = 0xD4000002u; // hvc #0
     el1[0x404 / 4] = 0xD69F03E0u; // eret
     // VBAR_EL1 + 0x408: TLB flush + eret (used after demand-map / mprotect / munmap / execve)
-    el1[0x408 / 4] = 0xD508871Fu; // tlbi vmalle1
-    el1[0x40C / 4] = 0xD5033B9Fu; // dsb ish
-    el1[0x410 / 4] = 0xD5033FDFu; // isb
-    el1[0x414 / 4] = 0xD69F03E0u; // eret
+    el1[0x408 / 4] = 0xD5033A9Fu; // dsb ishst
+    el1[0x40C / 4] = 0xD508871Fu; // tlbi vmalle1
+    el1[0x410 / 4] = 0xD5033B9Fu; // dsb ish
+    el1[0x414 / 4] = 0xD5033FDFu; // isb
+    el1[0x418 / 4] = 0xD69F03E0u; // eret
     // VBAR_EL1 + 0x480 / 0x500 / 0x580: IRQ / FIQ / SError from Lower EL -> HVC #0
     el1[0x480 / 4] = 0xD4000002u;
     el1[0x500 / 4] = 0xD4000002u;
@@ -618,7 +626,9 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va, unsigned access) {
     if (region && (region->permissions & access) == access) {
         uintptr_t bytes = (uintptr_t)darwin_space_at(proc->space, page_va);
         if (bytes) {
-            uint64_t flags = PTE_PXN | (region->permissions & GUEST_WRITE ? PTE_AP_EL0_RW : PTE_AP_EL0_RO);
+            // EL0 translations are scoped to the ASID in TTBR0. The shared EL1 vectors
+            // have the same mapping in every page table and stay global.
+            uint64_t flags = PTE_NG | PTE_PXN | (region->permissions & GUEST_WRITE ? PTE_AP_EL0_RW : PTE_AP_EL0_RO);
             if (!(region->permissions & GUEST_EXEC)) flags |= PTE_UXN;
             pthread_mutex_lock(&proc->pt_lock);
             uint64_t *entry = pt_leaf_locked(proc, page_va, 1);
@@ -1334,12 +1344,15 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
 
     // Switch Stage-1 page table (TTBR0_EL1 with 16-bit ASID) if process changed.
     uint64_t proc_gen = atomic_load_explicit(&proc->tlb_gen, memory_order_acquire);
-    if (w->last_proc != proc || w->last_tlb_gen != proc_gen) {
-        uint64_t ttbr0 = ((uint64_t)(proc->slot + 1) << 48) | proc->l1_ipa;
+    uint64_t ttbr0 = ((uint64_t)(proc->slot + 1) << 48) | proc->l1_ipa;
+    if (w->last_ttbr0 != ttbr0) {
         hv.api.set_sys(w->vcpu, HV_SYS_TTBR0_EL1, ttbr0);
-        if (w->last_tlb_gen != proc_gen) t->need_tlbi = 1;
-        w->last_proc = proc;
+        w->last_ttbr0 = ttbr0;
+        t->need_tlbi = 1;
+    }
+    if (w->last_tlb_gen != proc_gen) {
         w->last_tlb_gen = proc_gen;
+        t->need_tlbi = 1;
     }
 
     if (gdb_rsp_active() && !t->gdb_initial_stop_done && proc == &hv.root) {
