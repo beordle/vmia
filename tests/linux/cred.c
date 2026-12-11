@@ -410,6 +410,11 @@ static int run_root(const char *where) {
                                       !chown(open_file, 1234, -1) && !stat(open_file, &status) &&
                                       !(status.st_mode & 04000), "set-user-ID bit");
     report("lchown-link", !symlink("public", victim) && !lchown(victim, 1234, 1234), "lchown of a link");
+    // fchownat(2) itself: musl's chown takes chown(2), glibc's and coreutils' take this one.
+    report("fchownat-root",
+           !syscall(SYS_fchownat, AT_FDCWD, open_file, 4321, 8765, 0) && !stat(open_file, &status) &&
+               status.st_uid == 4321 && status.st_gid == 8765,
+           "fchownat or stat");
     return finish();
 }
 
