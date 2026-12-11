@@ -373,9 +373,6 @@ static int get_cpu(SnapshotReader *in, uint32_t version, GuestCpuModel *cpu) {
 // guest's numbering does not change under it) and everything it does fails as on a connection the
 // peer reset. Polls report it ready with an error, so that a guest waiting on it finds out.
 
-static uint32_t read_le32(const unsigned char *p);
-static uint64_t read_le64(const unsigned char *p);
-
 typedef struct {
     unsigned open_flags;
 } ClosedSocket;
@@ -684,9 +681,6 @@ void snapshot_heat_static_init(SnapshotStaticHeat *heat, const KernelSnapshotSav
     policy->context = heat;
 }
 
-static uint32_t read_le32(const unsigned char *p);
-static uint64_t read_le64(const unsigned char *p);
-
 typedef struct {
     const char *urls[SNAPSHOT_LAZY_MAX_BASES];
     const char *etags[SNAPSHOT_LAZY_MAX_BASES];
@@ -890,9 +884,6 @@ static int mapped_file_digest(const GuestFdResource *file, uint64_t size, uint64
     return 0;
 }
 
-static uint32_t read_le32(const unsigned char *p);
-static uint64_t read_le64(const unsigned char *p);
-
 typedef struct {
     uint64_t start;
     uint32_t raw_len;
@@ -976,16 +967,28 @@ static int emit_lazy_toc_and_cold(KernelSnapshotSave *save, SnapshotWriter *out,
     return out->error;
 }
 
-static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, KernelSnapshotSave *tier_save,
-                              SaveBaseRefTable *base_refs_ptr) {
-    const GuestMemory *memory = save->memory->memory;
+// How the guest's pages are written: the save they are read through, with the heat policy that
+// orders them into tiers, and that policy's state when the caller gave none. The regions are
+// written before the other records and their pages after them, so the plan, and the policy it
+// points to, belong to the caller and outlive both phases.
+typedef struct {
+    KernelSnapshotSave tier_save;
     SnapshotStaticHeat default_heat;
     SnapshotHeatPolicy default_policy;
-    *tier_save = *save;
+} MemoryPlan;
+
+static void memory_plan_init(MemoryPlan *plan, KernelSnapshotSave *save) {
+    plan->tier_save = *save;
     if (save->compress_blocks && !save->heat) {
-        snapshot_heat_static_init(&default_heat, save, &default_policy);
-        tier_save->heat = &default_policy;
+        snapshot_heat_static_init(&plan->default_heat, save, &plan->default_policy);
+        plan->tier_save.heat = &plan->default_policy;
     }
+}
+
+static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, const MemoryPlan *plan,
+                              SaveBaseRefTable *base_refs_ptr) {
+    const GuestMemory *memory = save->memory->memory;
+    const KernelSnapshotSave *tier_save = &plan->tier_save;
     for (size_t i = 0; i <= memory->region_count; ++i) {
         int stack = i == memory->region_count;
         GuestRegion region = stack ? memory->stack : memory->regions[i];
@@ -1059,8 +1062,9 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, Ker
     return 0;
 }
 
-static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, KernelSnapshotSave *tier_save,
+static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, MemoryPlan *plan,
                             SaveBaseRefTable *base_refs_ptr) {
+    KernelSnapshotSave *tier_save = &plan->tier_save;
     if (!tier_save->heat) return 0;
     const GuestMemory *memory = save->memory->memory;
     SnapshotBuffer cold_buf = {0};
@@ -1487,8 +1491,9 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     }
     SaveBaseRefTable base_refs = {0};
     SaveBaseRefTable *base_refs_ptr = snapshot_lazy_has_remote_ref(save->memory->memory->lazy) ? &base_refs : NULL;
-    KernelSnapshotSave tier_save = *save;
-    if (!error) error = put_memory_regions(save, out, &tier_save, base_refs_ptr);
+    MemoryPlan memory_plan;
+    memory_plan_init(&memory_plan, save);
+    if (!error) error = put_memory_regions(save, out, &memory_plan, base_refs_ptr);
     if (!error) error = put_process(save, out);
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_process_table(save, out);
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_dns_map(save, out);
@@ -1499,7 +1504,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         error = save->extra_save(save->host, out);
         if (error && !save->message[0]) FAIL(save, error, "cannot save extra worker state");
     }
-    if (!error) error = put_memory_pages(save, out, &tier_save, base_refs_ptr);
+    if (!error) error = put_memory_pages(save, out, &memory_plan, base_refs_ptr);
     if (!error) error = snapshot_writer_finish(out);
     if (hold_camera) kernel_camera_checkpoint_end(process->instance);
     if (error && !save->message[0]) FAIL(save, error, "cannot write the snapshot: %s", out->error ? "output failed" : "error");
@@ -1627,9 +1632,6 @@ void kernel_snapshot_restore_release(KernelSnapshotRestore *restore) {
 
 // What a restore keeps while it reads: the descriptions made so far, with their records for the
 // second pass (KernelSnapshotFileKind.link), and the mappings, whose protection comes last.
-static uint32_t read_le32(const unsigned char *p);
-static uint64_t read_le64(const unsigned char *p);
-
 typedef struct {
     GuestFileDescription *file;
     const KernelSnapshotFileKind *kind;
@@ -1638,9 +1640,6 @@ typedef struct {
     KernelHeldLock *locks; // what it held (SNAPSHOT_FILE_LOCK), taken again once every file is in
     size_t lock_count;
 } RestoredFile;
-
-static uint32_t read_le32(const unsigned char *p);
-static uint64_t read_le64(const unsigned char *p);
 
 typedef struct {
     RestoredFile *files;
@@ -2821,9 +2820,6 @@ static uint32_t read_le32(const unsigned char *p) {
 static uint64_t read_le64(const unsigned char *p) {
     return (uint64_t)read_le32(p) | ((uint64_t)read_le32(p + 4) << 32);
 }
-
-static uint32_t read_le32(const unsigned char *p);
-static uint64_t read_le64(const unsigned char *p);
 
 typedef struct {
     const SnapshotSource *source;
