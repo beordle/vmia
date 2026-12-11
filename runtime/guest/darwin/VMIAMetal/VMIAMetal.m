@@ -3252,10 +3252,18 @@ VMIA_CATCH_MISSING(_vmiaDevice ? _vmiaDevice->_connect : 0)
     (void)type; (void)fmt; (void)sc; (void)ps; return MTLSizeMake(128, 128, 1);
 }
 - (id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void *)ptr length:(NSUInteger)len descriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr {
-    (void)ptr; (void)len; (void)off; (void)bpr; return [self newTextureWithDescriptor:desc];
+    return [self newTiledTextureWithBytesNoCopy:ptr length:len deallocator:nil descriptor:desc offset:off bytesPerRow:bpr];
 }
 - (id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void *)ptr length:(NSUInteger)len deallocator:(void (^)(void *, NSUInteger))dealloc descriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr {
-    (void)ptr; (void)len; (void)dealloc; (void)off; (void)bpr; return [self newTextureWithDescriptor:desc];
+    id<MTLTexture> tex = [self newTextureWithDescriptor:desc];
+    if (tex && ptr && desc && desc.width && desc.height) {
+        [tex replaceRegion:MTLRegionMake2D(0, 0, desc.width, desc.height)
+               mipmapLevel:0
+                 withBytes:(const uint8_t *)ptr + off
+               bytesPerRow:bpr];
+    }
+    if (dealloc && ptr) dealloc(ptr, len);
+    return tex;
 }
 - (id)newIndirectArgumentBufferLayoutWithStructType:(MTLStructType *)st { (void)st; return nil; }
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor *)d { (void)d; return nil; }
