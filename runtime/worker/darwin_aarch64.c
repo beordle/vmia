@@ -186,7 +186,7 @@ int darwin_worker_main(const WorkerStart *start) {
             posix_pty_bridge_start(&main_thread.task, table, in_dup, out_dup, -1, start->tty_cols, start->tty_rows))
             return report("cannot allocate the exec pseudo-terminal");
     }
-    if (start->gpu != RUN_GPU_OFF) {
+    if (start->gpu != RUN_GPU_OFF && !boot_darwin) {
         char why[160] = "cannot initialize GPU";
         DarwinGles *gles = darwin_gles_start(why, sizeof(why));
         if (!gles) {
