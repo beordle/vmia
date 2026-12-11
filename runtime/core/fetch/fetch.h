@@ -34,6 +34,23 @@ typedef struct {
 // Fetches `url` into `sink`. 0, or -1 with why in `message`.
 int fetch_url(const FetchSettings *settings, const char *url, const ByteSink *sink, char *message, size_t capacity);
 
+// Optional request headers and response metadata for API / OCI Registry v2 fetches.
+typedef struct {
+    const char *accept;         // optional Accept header (NULL -> "*/*")
+    const char *authorization;  // optional Authorization header (sent only to initial origin)
+    int allow_http;             // nonzero: allow plain http:// (e.g., localhost registry)
+} FetchHeaders;
+
+typedef struct {
+    int status;                 // HTTP status code (200, 401, etc.)
+    char www_authenticate[512]; // WWW-Authenticate header on 401, or ""
+} FetchResponse;
+
+// Like fetch_url, with optional request headers and response metadata.
+// Returns 0 on 2xx, 1 on 401 (with resp->www_authenticate populated when resp != NULL), or -1 on error.
+int fetch_url_ex(const FetchSettings *settings, const char *url, const FetchHeaders *headers,
+                 const ByteSink *sink, FetchResponse *resp, char *message, size_t capacity);
+
 // Options and response metadata for HTTP/HTTPS Range requests (RFC 9110, section 14).
 typedef struct {
     uint64_t offset;       // inclusive start byte offset

@@ -6,6 +6,7 @@
 // everything else, such as installed packages. It is `vmia run` with settings of its own, not
 // another way to start an instance: this file turns the one into the other, and knows no host.
 
+#include "core/fetch/fetch.h"
 #include "core/instance/run_spec.h"
 
 enum { ENVIRONMENT_PATH_MAX = 4096 };
@@ -58,5 +59,8 @@ int environment_pull(const DefaultEnvironment *environment, const char *state_di
                      const RunStrings *words);
 // Resolves `$VMIA_HOME/images/<name>/rootfs` into `root_out` for `vmia run <image>`.
 int environment_resolve_image(const char *state_dir, const char *name, char *root_out, size_t cap);
+
+// Populates FetchSettings from standard proxy/CA environment variables.
+void environment_fetch_settings(FetchSettings *out, uint64_t max_bytes);
 
 #endif

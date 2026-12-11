@@ -3,6 +3,7 @@
 // the host is core/instance/launch.h's; the rules (where, which archive, its digest) are here.
 
 #include "environment.h"
+#include "oci.h"
 
 #include "core/fetch/fetch.h"
 #include "core/instance/launch.h"
@@ -89,16 +90,21 @@ static int file_write(void *file, const void *data, size_t size) { return instan
 // Fetches `url` into the file `path`, which appears whole or not at all. The caller's network
 // settings are the conventional variables (refactor/34-fetch.md, section 5): the proxy (HTTPS_PROXY,
 // NO_PROXY, either case) and the trusted roots (SSL_CERT_FILE, SSL_CERT_DIR); else the host's own.
-static int download(const char *url, const char *path) {
-    InstanceFile *file = instance_file_begin(path);
-    if (!file) return INSTANCE_FAILED;
-    FetchSettings settings = {
+void environment_fetch_settings(FetchSettings *out, uint64_t max_bytes) {
+    *out = (FetchSettings){
         .https_proxy = setting("HTTPS_PROXY", "https_proxy"),
         .no_proxy = setting("NO_PROXY", "no_proxy"),
         .roots_file = setting("SSL_CERT_FILE", "SSL_CERT_FILE"),
         .roots_directory = setting("SSL_CERT_DIR", "SSL_CERT_DIR"),
-        .max_bytes = ARCHIVE_BYTES_MAX,
+        .max_bytes = max_bytes,
     };
+}
+
+static int download(const char *url, const char *path) {
+    InstanceFile *file = instance_file_begin(path);
+    if (!file) return INSTANCE_FAILED;
+    FetchSettings settings;
+    environment_fetch_settings(&settings, ARCHIVE_BYTES_MAX);
     ByteSink sink = {file_write, file};
     char message[1024];
     if (fetch_url(&settings, url, &sink, message, sizeof(message))) {
@@ -286,10 +292,6 @@ int environment_rm(const char *state_dir, const RunStrings *names) {
 
 int environment_pull(const DefaultEnvironment *environment, const char *state_dir, const char *platform,
                      const RunStrings *words) {
-    if (words->count > 2) {
-        fputs("vmia: pull takes [default|alpine] or URL NAME\n", stderr);
-        return 2;
-    }
     if (words->count == 0 || (words->count == 1 && (!strcmp(words->items[0], "default") || !strcmp(words->items[0], "alpine")))) {
         const char *name = words->count == 1 ? words->items[0] : "default";
         char image_dir[ENVIRONMENT_PATH_MAX], root_path[ENVIRONMENT_PATH_MAX];
@@ -319,8 +321,58 @@ int environment_pull(const DefaultEnvironment *environment, const char *state_di
         remove(file);
         return status;
     }
+    // OCI image reference: `vmia pull alpine:3.21 [NAME] [--mirror HOST] [--arch arm64|amd64] [--token TOK]`
+    if (words->count >= 1 && oci_looks_like_ref(words->items[0])) {
+        const char *ref = words->items[0], *name = NULL, *mirror = NULL, *token = NULL;
+        const char *arch = (platform && strstr(platform, "arm64")) ? "arm64" : "amd64";
+        int strip = 1;
+        for (size_t i = 1; i < words->count; ++i) {
+            const char *w = words->items[i];
+            if (!strcmp(w, "--mirror") && i + 1 < words->count) mirror = words->items[++i];
+            else if (!strcmp(w, "--arch") && i + 1 < words->count) arch = words->items[++i];
+            else if (!strcmp(w, "--token") && i + 1 < words->count) token = words->items[++i];
+            else if (!strcmp(w, "--no-strip")) strip = 0;
+            else if (w[0] == '-') {
+                fprintf(stderr, "vmia: pull: unknown option '%s'\n", w);
+                return 2;
+            } else if (!name) {
+                name = w;
+            } else {
+                fprintf(stderr, "vmia: pull: unexpected argument '%s'\n", w);
+                return 2;
+            }
+        }
+        char derived[128];
+        if (!name) {
+            oci_default_image_name(ref, derived, sizeof(derived));
+            name = derived;
+        }
+        if (!valid_image_name(name)) {
+            fprintf(stderr, "vmia: invalid image name '%s'\n", name);
+            return 2;
+        }
+        char image_dir[ENVIRONMENT_PATH_MAX], root_path[ENVIRONMENT_PATH_MAX];
+        if (snprintf(image_dir, sizeof(image_dir), "%s/images/%s", state_dir, name) >= (int)sizeof(image_dir) ||
+            snprintf(root_path, sizeof(root_path), "%s/rootfs", image_dir) >= (int)sizeof(root_path)) {
+            fprintf(stderr, "vmia: %s: the path is too long\n", state_dir);
+            return INSTANCE_FAILED;
+        }
+        if (instance_path_kind(root_path) != INSTANCE_PATH_NONE) {
+            fprintf(stderr, "vmia: image '%s' is installed already (run vmia rm %s to replace it)\n", name, name);
+            return INSTANCE_FAILED;
+        }
+        if (instance_make_directory(image_dir)) return INSTANCE_FAILED;
+        char chosen[32] = {0};
+        int rc = oci_pull_to_pack(state_dir, ref, arch, mirror, token, strip, root_path, chosen, sizeof(chosen));
+        if (rc) {
+            instance_remove_tree(image_dir);
+            return rc;
+        }
+        fprintf(stderr, "vmia: installed OCI image '%s' (linux/%s pack)\n", name, chosen);
+        return 0;
+    }
     if (words->count != 2 || (strncmp(words->items[0], "https://", 8) && strncmp(words->items[0], "http://", 7))) {
-        fputs("vmia: pull takes [default|alpine] or https://URL NAME\n", stderr);
+        fputs("vmia: pull takes [default|alpine], OCI_REF [NAME] [--mirror HOST], or https://URL NAME\n", stderr);
         return 2;
     }
     const char *url = words->items[0], *name = words->items[1];
