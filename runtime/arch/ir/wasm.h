@@ -61,7 +61,7 @@ enum {
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
     IR_WASM_MODULE_BLOCKS = 4096, // the most blocks a module holds (refactor/39-aot.md, section 3)
-    IR_WASM_CROSS_DEPTH_MAX = 8,  // max non-tail cross-module call_indirect depth (WebKit/JSC safe)
+    IR_WASM_CROSS_DEPTH_MAX = 10, // max non-tail cross-module call_indirect depth (WebKit/JSC safe)
 };
 
 // Cached 64 MiB high-address band for inline 47-bit paged lookup (base == 0: empty).
