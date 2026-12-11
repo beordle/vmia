@@ -15,6 +15,7 @@
 #include "../ir/ir.h"
 #include "../ir/ir_interp.h"
 #include "../../abi/cpu_model.h"
+#include "../../abi/guest_abi.h"
 #include "../../abi/x86_64/context.h"
 
 #include <stddef.h>
@@ -79,6 +80,8 @@ typedef struct X86CpuState {
     uint32_t preempt;                   // nonzero: stop between blocks
     uint64_t exit_info[4];
     const X86CpuEnv *env;
+    uint64_t gdt_tls[3];
+    uint32_t compat;
 } X86CpuState;
 
 enum {
@@ -103,7 +106,11 @@ enum {
 #define X86_SLOT_RFLAGS_REST ((uint32_t)offsetof(X86CpuState, rflags_rest))
 #define X86_SLOT_FS_BASE ((uint32_t)offsetof(X86CpuState, fs_base))
 #define X86_SLOT_GS_BASE ((uint32_t)offsetof(X86CpuState, gs_base))
+#define X86_SLOT_GDT_TLS(i) ((uint32_t)(offsetof(X86CpuState, gdt_tls) + 8u * (unsigned)(i)))
+#define X86_SLOT_COMPAT ((uint32_t)offsetof(X86CpuState, compat))
 #define X86_SLOT_MXCSR ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_MXCSR))
+#define X86_SLOT_FTW ((uint32_t)(offsetof(X86CpuState, fx) + 4u))
+#define X86_SLOT_MM(r) ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_ST + 16u * ((unsigned)(r) & 7u)))
 #define X86_SLOT_XMM(r) ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_XMM + 16u * (unsigned)(r)))
 #define X86_SLOT_XTMP ((uint32_t)offsetof(X86CpuState, xtmp))
 #define X86_SLOT_SCRATCH ((uint32_t)offsetof(X86CpuState, scratch))
@@ -132,6 +139,14 @@ extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];
 // A state as a new thread's would be: registers 0, the x87 and SSE control words at their reset
 // values (FCW 0x37f, MXCSR 0x1f80), RFLAGS 0x202.
 void x86_cpu_state_init(X86CpuState *s, const X86CpuEnv *env);
+// Binds the execution environment without resetting architectural registers.
+void x86_cpu_state_set_env(X86CpuState *s, const X86CpuEnv *env);
+// Atomically restores a snapshot thread's full architectural state (GPR/RIP/RFLAGS/XSAVE +
+// fs_base/gs_base) and binds `env`, trimming host-only XSTATE_BV bits for x86-64-v2 baselines.
+// Returns 0 on success or a negative Linux errno.
+int x86_cpu_state_restore(X86CpuState *s, GuestContext *ctx, unsigned char xsave[576], const X86CpuEnv *env,
+                          const GuestAbi *abi, const unsigned char *encoded, size_t encoded_size,
+                          uint64_t fs_base, uint64_t gs_base);
 
 uint64_t x86_cpu_state_rflags(const X86CpuState *s);
 void x86_cpu_state_set_rflags(X86CpuState *s, uint64_t rflags);

@@ -77,6 +77,9 @@ enum {
     ROOTFS_IMMUTABLE = 1u << 1, // nothing changes it while the guest runs: the worker indexes it (core/fs/indexfs.h)
     ROOTFS_UPPER = 1u << 2,     // the writable layer over the mount before it
     ROOTFS_SCRATCH = 1u << 3,   // the launcher's own directory: a restore takes another (KernelFsSnapshot.rebind)
+    ROOTFS_PACK = 1u << 4,      // a read-only ELFROOT3 rootfs pack (core/fs/imagefs.h), fd passed to worker
+    ROOTFS_PACK_URL = 1u << 5,  // remote http(s):// ELFROOT3 rootfs pack URL (opened by worker via HTTP Range)
+    ROOTFS_EMPTY = 1u << 6,     // an empty in-memory tmpfs root (--root scratch / unnamed)
 };
 
 // A directory of one launcher mount: a host descriptor of it, or -1 for the mount's root. The
@@ -139,6 +142,7 @@ typedef struct {
     char prefix[ROOTFS_PREFIX_MAX]; // where the guest sees it
     unsigned flags;                 // ROOTFS_WRITABLE ...
     DirFs dir;
+    int pack_fd;                    // open pack file descriptor when ROOTFS_PACK is set, else -1
 } RootfsMount;
 
 typedef struct {
@@ -172,6 +176,12 @@ int rootfs_answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
 // given. Returns 0 or a negative Linux errno.
 int rootfs_check_node(const Rootfs *fs, RootfsNode node);
 // Answers one request waiting on `channel`: a file system query, or a job call (instance_jobs.h).
+// If `attached` is non-NULL and the worker sent a persistent direct-channel attach request, sets
+// `*attached` to the accepted socket fd (caller owns it and serves it via rootfs_serve_direct).
+int rootfs_serve_one(const Rootfs *fs, int channel, InstanceJobs *jobs, int *attached);
 void rootfs_serve(const Rootfs *fs, int channel, InstanceJobs *jobs);
+// Answers one request on a persistent direct worker channel (no per-call reply socketpair).
+// Returns 1 if a request was served, 0 if none is waiting (EAGAIN), or -1 on EOF/error.
+int rootfs_serve_direct(const Rootfs *fs, int channel);
 
 #endif

@@ -47,7 +47,8 @@
     X(ROUNDPS) X(ROUNDPD) X(ROUNDSS) X(ROUNDSD) X(DPPS) X(DPPD)                                                \
     X(CVTPS2PD) X(CVTPD2PS) X(CVTDQ2PS) X(CVTPS2DQ) X(CVTTPS2DQ) X(CVTDQ2PD) X(CVTPD2DQ) X(CVTTPD2DQ)          \
     X(CVTSS2SD) X(CVTSD2SS) X(CVTSI2SS) X(CVTSI2SD) X(CVTSS2SI) X(CVTTSS2SI) X(CVTSD2SI) X(CVTTSD2SI)          \
-    X(UCOMISS) X(COMISS) X(UCOMISD) X(COMISD) X(CRC32) X(LDMXCSR)
+    X(UCOMISS) X(COMISS) X(UCOMISD) X(COMISD) X(CRC32) X(LDMXCSR)                                              \
+    X(PCMPESTRM) X(PCMPESTRI) X(PCMPISTRM) X(PCMPISTRI)
 
 typedef enum {
 #define X86_SSE_ENUM(name) X86_SSE_##name,
@@ -61,6 +62,7 @@ enum {
     X86_SSE_DST_SHIFT = 16,
     X86_SSE_W = 1u << 24,      // REX.W: a 64-bit integer operand (CVTSI2SD, CVTSD2SI, PEXTRQ, ...)
     X86_SSE_MEMORY = 1u << 25, // the source came from memory (INSERTPS ignores its source lane then)
+    X86_SSE_MMX = 1u << 26,    // 64-bit MMX register (MM0..MM7 in X86_FX_ST)
 };
 
 // x86_sse_helper(state, op | dst << X86_SSE_DST_SHIFT | flags, source's offset in the state, imm8):

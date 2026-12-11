@@ -21,5 +21,16 @@
 // other errors (errno set).
 int linux_syscall_filter_install(void);
 
+// Stacks the pure additive worker seccomp-bpf allowlist + graylist (default SECCOMP_RET_KILL_PROCESS)
+// from host/linux/syscall_policy.h on the worker process.
+//   landlock_fs == 0 (Linux < 5.13): zero path-taking filesystem syscalls (Brokered I/O).
+//   landlock_fs == 1 (Linux 5.13+):  adds Landlock-confined path syscalls (0 IPC for FS).
+// In BOTH modes, SYS_socket, SYS_fchmod/fchown/f*xattr, pidfd_getfd, pidfd_send_signal, tkill,
+// seccomp, sync, mlock, and all fatal/stop signals are absent/denied.
+int linux_syscall_filter_install_worker(int landlock_fs);
+
+// Returns 1 if Landlock LSM ruleset was successfully enforced by host_sandbox_enter().
+int linux_sandbox_landlock_active(void);
+
 // The filter's debugging switch (core/util/debug_options.h).
 extern const DebugOptionInfo linux_syscall_filter_debug_options[];

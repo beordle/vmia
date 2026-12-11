@@ -1390,7 +1390,8 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
         // mov reg, the operand: as the mode emits the load (r15 and all), the guest's reg held.
         unsigned char load[16];
         size_t n = 0;
-        for (size_t i = 0; i < d->prefix_end; ++i) load[n++] = raw[i];
+        for (size_t i = 0; i < d->prefix_end; ++i)
+            if (raw[i] != 0x64u && raw[i] != 0x65u) load[n++] = raw[i];
         load[n++] = (uint8_t)(0x48u | (d->ext & 3u)); // REX.W, and the guest's X and B
         load[n++] = 0x8bu;
         memcpy(load + n, raw + d->modrm_pos, d->len - d->modrm_pos);

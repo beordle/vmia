@@ -7,6 +7,7 @@
 // sent as descriptors of a table of its own (core/net/unix_socket.h, KernelUnixService), and runs
 // when the worker's loop calls it, from the instance's thread, with no task current.
 
+#include "core/snapshot/device.h"
 #include "wayland.h"
 
 struct Instance;
@@ -24,5 +25,16 @@ WaylandCompositor *wayland_kernel_compositor(WaylandKernel *self);
 // it moved anything now (*moved): a client's request or event, which may let a guest thread run.
 int wayland_kernel_dispatch(WaylandKernel *self, int *moved);
 void wayland_kernel_destroy(WaylandKernel *self);
+
+struct KernelSnapshotObject;
+struct SnapshotWriter;
+struct SnapshotReader;
+int wayland_kernel_snapshot_save(WaylandKernel *self, struct SnapshotWriter *out);
+int wayland_kernel_snapshot_restore(WaylandKernel *self, const struct KernelFiles *files,
+                                    struct KernelSnapshotObject **shared_objects,
+                                    struct SnapshotReader *in);
+
+// Wraps `self` as a generic SNAPSHOT_DEVICE ("display.wayland", format_version=1, REQUIRED).
+KernelSnapshotDevice wayland_kernel_snapshot_device(WaylandKernel *self, const char *instance_name);
 
 #endif

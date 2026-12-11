@@ -13,6 +13,10 @@
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 #include "core/task/sys_signal.h"
+#include "core/event/shared_pipe.h"
+#include "core/fs/tmpfs.h"
+#include "core/instance/instance.h"
+#include "core/snapshot/session_coord.h"
 #include "core/task/task.h"
 #include "core/util/debug_options.h"
 #include "ipc.h"
@@ -538,9 +542,16 @@ const DebugOptionInfo host_file_debug_options[] = {
     {NULL, NULL, NULL},
 };
 
+static int host_file_caged;
+static int (*fchmod_broker)(int fd, unsigned mode);
+
+void host_file_set_caged(int caged) { host_file_caged = caged; }
+void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode)) { fchmod_broker = fn; }
+
 // --debug test-owner-unsupported: the host file system keeps no attributes, for the tests of
 // what a chown does there.
 static int owner_unsupported(void) {
+    if (host_file_caged) return 1;
     static int known = -1;
     if (known < 0) known = debug_option("test-owner-unsupported") != NULL;
     return known;
@@ -722,7 +733,8 @@ int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, u
     if (!error) error = write_owner(&file, needed ? &owner : NULL);
     kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
     if (!error && (status.st_mode & 07777) != (mode & 07777) &&
-        (itself ? fchmod(dir, (mode_t)(mode & 07777)) : fchmodat(dir, name, (mode_t)(mode & 07777), 0)))
+        (itself ? (fchmod_broker ? fchmod_broker(dir, mode & 07777u) : fchmod(dir, (mode_t)(mode & 07777)))
+                : fchmodat(dir, name, (mode_t)(mode & 07777), 0)))
         error = -linux_errno_from_posix(errno);
     return error;
 }
@@ -854,6 +866,7 @@ static int reopen_pipe_fd(int source, uint64_t flags) {
 }
 
 static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out) {
+    if (host_file_caged) return -LINUX_ENOSYS;
     if (flags & KOPEN_PATH) return -LINUX_ENOSYS;
     const HostFile *source = object;
     if (!file_is_anon_pipe(source)) return -LINUX_ENOSYS;
@@ -957,13 +970,23 @@ static int file_fsync(void *object, int data_only) {
 
 static int file_chmod(void *object, uint32_t mode) {
     int fd = ((HostFile *)object)->fd;
-    if (fchmod(fd, (mode_t)(mode & 07777))) return (int)result_of(-1);
+    if (fchmod_broker ? fchmod_broker(fd, mode & 07777u) : fchmod(fd, (mode_t)(mode & 07777)))
+        return (int)result_of(-1);
     host_owner_chmod_at(fd, ".", 0, mode);
     return 0;
 }
 
 static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
-    return host_owner_chown_at(((HostFile *)object)->fd, ".", 0, uid, gid, mode);
+    int fd = ((HostFile *)object)->fd;
+    if (fchmod_broker) {
+        struct stat status;
+        if (fstat(fd, &status)) return (int)result_of(-1);
+        if (!S_ISLNK(status.st_mode) && (status.st_mode & 07777) != (mode & 07777) &&
+            fchmod_broker(fd, mode & 07777u))
+            return (int)result_of(-1);
+        return 0;
+    }
+    return host_owner_chown_at(fd, ".", 0, uid, gid, mode);
 }
 
 void host_times_from_kernel(const KernelTimespec times[2], struct timespec out[2]) {
@@ -1517,7 +1540,75 @@ const void *host_file_owner(const GuestFdResource *resource) {
 }
 
 int host_file_fd(const GuestFdResource *resource) {
-    return resource->ops == &host_file_ops ? ((const HostFile *)resource->metadata)->fd : -1;
+    return resource && resource->ops == &host_file_ops ? ((const HostFile *)resource->metadata)->fd : -1;
+}
+
+uint64_t posix_snapshot_description_key(const GuestFdResource *file) {
+    if (!file || !file->ops) return 0;
+    KernelObjectId id = {0};
+    if (kernel_tmpfs_share_file(file, NULL, 0, &id) > 0)
+        return ((uint64_t)id.generation << 32) | id.index;
+    if (kernel_shared_fifo_file_id(file, &id))
+        return ((uint64_t)id.generation << 32) | id.index;
+    uint64_t ident = 0;
+    if (file->ops->share && file->ops->share(file->metadata, 0, &id, &ident) > 0 && id.index)
+        return ((uint64_t)id.generation << 32) | id.index;
+    if (file->ops == &host_file_ops) {
+        const HostFile *hf = file->metadata;
+        if (hf->fd <= 2 && !hf->origin) return 0;
+        return (UINT64_C(0x4846) << 48) | ((uint64_t)(uintptr_t)hf & UINT64_C(0x0000ffffffffffff));
+    }
+    return 0;
+}
+
+int posix_snapshot_share_file(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file) {
+    Instance *inst = restore && restore->process ? restore->process->instance : NULL;
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    if (!coord || !id || id > SNAPSHOT_SESSION_OBJECT_LIMIT) return 0;
+    KernelSnapshotSharedEntry *e = &coord->shared_files[id];
+    if (!*file) {
+        if (e->kind == SNAPSHOT_SHARED_HANDLE && inst->fetch_handle && inst->open_handle) {
+            int64_t fd64 = -1;
+            if (inst->fetch_handle(inst, e->handle_id, 0, &fd64) == 0 && fd64 >= 0) {
+                GuestFdResource res;
+                if (inst->open_handle(inst, fd64, e->flags, &res) == 0) {
+                    *file = guest_file_create(restore->files->table, res);
+                    return *file ? 1 : -LINUX_ENOMEM;
+                }
+                close((int)fd64);
+            }
+        }
+        return 0;
+    }
+    if (e->kind == SNAPSHOT_SHARED_NONE && inst->hold_handle) {
+        const GuestFdResource *res = guest_file_resource(*file);
+        int fd = host_file_fd(res);
+        if (fd >= 0) {
+            const HostFile *hf = res->metadata;
+            if (hf->fd > 2 || hf->origin) {
+                int64_t hid = -1;
+                if (inst->hold_handle(inst, fd, &hid) == 0) {
+                    int64_t fl = res->ops->get_flags ? res->ops->get_flags(res->metadata) : KOPEN_RDWR;
+                    e->handle_id = hid;
+                    e->flags = fl < 0 ? KOPEN_RDWR : (uint32_t)fl;
+                    e->kind = SNAPSHOT_SHARED_HANDLE;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+void posix_snapshot_release_shared_files(Instance *inst) {
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    if (!coord || !inst->release_handle) return;
+    for (unsigned i = 1; i <= SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
+        if (coord->shared_files[i].kind == SNAPSHOT_SHARED_HANDLE) {
+            (void)inst->release_handle(inst, coord->shared_files[i].handle_id);
+            coord->shared_files[i].kind = SNAPSHOT_SHARED_NONE;
+            coord->shared_files[i].handle_id = -1;
+        }
+    }
 }
 
 void host_file_note_unnamed(GuestFdResource *resource, const char *origin) {

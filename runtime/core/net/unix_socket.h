@@ -54,4 +54,16 @@ int64_t kernel_unix_service_send(const KernelUnixService *service, int fd, const
 int64_t kernel_unix_service_receive(const KernelUnixService *service, int fd, void *buffer, size_t length,
                                     int32_t *fds, unsigned capacity, unsigned *count);
 
+// Snapshot support (core/snapshot/snapshot.h, KERNEL_SNAPSHOT_FILE_UNIX).
+struct KernelSnapshotFileKind;
+struct KernelSnapshotObject;
+struct SnapshotReader;
+struct SnapshotWriter;
+extern const struct KernelSnapshotFileKind kernel_unix_snapshot_kind;
+
+int kernel_unix_service_snapshot_save(const KernelUnixService *service, int fd, struct SnapshotWriter *out);
+int kernel_unix_service_snapshot_restore(const KernelUnixService *service,
+                                         struct KernelSnapshotObject **shared_objects,
+                                         struct SnapshotReader *in, int *out_fd);
+
 #endif

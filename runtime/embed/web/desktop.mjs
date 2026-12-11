@@ -15,6 +15,7 @@ const MOD_SHIFT = 1, MOD_LOCK = 2, MOD_CTRL = 4, MOD_ALT = 8, MOD_META = 64; // 
 export class Desktop {
   #screen;
   #vmia;
+  #gl;
   #windows = new Map(); // id -> {id, x, y, width, height, scale, parent, title, shown, state}
   #order = []; // ids, bottom to top
   #width = 800;
@@ -29,10 +30,13 @@ export class Desktop {
   #due = false;
   #drawn = 0; // when it last drew
   #next = 0; // where the next window goes
+  #onWindowChange = null;
 
-  constructor(screen, vmia) {
+  constructor(screen, vmia, gl = null, onWindowChange = null) {
     this.#screen = screen;
     this.#vmia = vmia;
+    this.#gl = gl;
+    this.#onWindowChange = onWindowChange;
   }
 
   get kind() { return this.#screen.kind; }
@@ -52,6 +56,7 @@ export class Desktop {
     this.#windows.set(id, window);
     this.#order.push(id);
     if (!parent) this.#setFocus(id);
+    this.#onWindowChange?.({open: this.#windows.size > 0, count: this.#windows.size, title: window.title || ''});
     return true;
   }
 
@@ -68,11 +73,16 @@ export class Desktop {
       if (top) this.#setFocus(top);
     }
     this.#redraw();
+    const topWin = this.#focus ? this.#windows.get(this.#focus) : null;
+    this.#onWindowChange?.({open: this.#windows.size > 0, count: this.#windows.size, title: topWin?.title || ''});
   }
 
   title(id, text) {
     const window = this.#windows.get(id);
-    if (window) window.title = text;
+    if (window) {
+      window.title = text;
+      this.#onWindowChange?.({open: this.#windows.size > 0, count: this.#windows.size, title: text || ''});
+    }
   }
 
   resize(id, width, height) {
@@ -117,6 +127,25 @@ export class Desktop {
     const window = this.#windows.get(id);
     if (!window) return;
     this.#screen.upload(id, pixels, width, height, stride, alpha);
+    window.scale = scale || 1;
+    window.width = width / window.scale, window.height = height / window.scale;
+    window.shown = true;
+    this.#redraw();
+  }
+
+  presentGpu(id, resource, {width, height, scale, alpha}) {
+    const window = this.#windows.get(id);
+    if (!window) return;
+    const texture = this.#gl?.getExportedTexture?.(resource);
+    if (texture && this.#screen.presentGpuTexture) {
+      this.#screen.presentGpuTexture(id, texture, width, height, alpha);
+    } else if (this.#gl?.readExportedPixels) {
+      const pixels = this.#gl.readExportedPixels(resource, width, height);
+      if (!pixels) return;
+      this.#screen.upload(id, pixels, width, height, width * 4, alpha);
+    } else {
+      return;
+    }
     window.scale = scale || 1;
     window.width = width / window.scale, window.height = height / window.scale;
     window.shown = true;

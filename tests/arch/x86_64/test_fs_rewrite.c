@@ -8,6 +8,7 @@
 // and compares registers and memory with what the guest instruction does.
 
 #include "block_harness.h"
+#include "arch/x86_64/insn_policy.h"
 
 // mov rax, fs:[rbx + r12*2 + 0x10]: REX's X bit names the index, which stays in the instruction.
 static void test_legacy_rex_index(void) {
@@ -263,6 +264,55 @@ static void test_far_rip_relative(void) {
     }
 }
 
+// Regression test: in 64-bit mode CS/DS/ES/SS (2E/3E/26/36) are null segment prefixes and do NOT
+// cancel a preceding FS (64) or GS (65) override on Intel/AMD hardware.
+static void test_null_segment_after_fs_gs(void) {
+    X86Decoded d;
+    static const unsigned char gs_ds[] = {0x65, 0x3e, 0x48, 0x8b, 0x01};
+    static const unsigned char fs_all_null[] = {0x64, 0x26, 0x2e, 0x36, 0x3e, 0x48, 0x8b, 0x43, 0x10};
+    CHECK_EQ(x86_decode(gs_ds, sizeof gs_ds, &d), 0);
+    CHECK_EQ(d.has_gs, 1);
+    CHECK_EQ(d.has_fs, 0);
+    // In 32-bit compat mode DS (3E) DOES override GS (65).
+    CHECK_EQ(x86_decode_compat(gs_ds, sizeof gs_ds, &d), 0);
+    CHECK_EQ(d.has_gs, 0);
+    CHECK_EQ(d.has_fs, 0);
+
+    CHECK_EQ(x86_decode(fs_all_null, sizeof fs_all_null, &d), 0);
+    CHECK_EQ(d.has_fs, 1);
+    CHECK_EQ(d.has_gs, 0);
+
+    // Execute translated `fs: ds: mov rax, [rbx + r12*2 + 0x10]` on real hardware: must read fs_area!
+    reset();
+    test_regs_in.gpr[RBX] = 0x100;
+    test_regs_in.gpr[R12] = 0x20;
+    if (translate_and_run(BYTES(0x64, 0x3e, 0x4a, 0x8b, 0x44, 0x63, 0x10), GUEST_RIP,
+                          BYTES(0x4b, 0x8b, 0x44, 0x63, 0x10), 1)) {
+        CHECK_EQ(test_regs_out.gpr[RAX], fs_u64(0x150));
+        check_others_kept(1u << RAX);
+    }
+
+    // Verify UINTR / USER_MSR instructions classify as X86_SYSTEM_FORBIDDEN and cross-page
+    // forbidden-byte sweep catches boundary-straddling opcodes.
+    static const unsigned char stui[] = {0xf3, 0x0f, 0x01, 0xef};
+    static const unsigned char uwrmsr[] = {0xf3, 0x0f, 0x38, 0xf8, 0xc0};
+    CHECK_EQ(x86_decode(stui, sizeof stui, &d), 0);
+    CHECK_EQ(x86_insn_system(&d), X86_SYSTEM_FORBIDDEN);
+    CHECK_EQ(x86_decode(uwrmsr, sizeof uwrmsr, &d), 0);
+    CHECK_EQ(x86_insn_system(&d), X86_SYSTEM_FORBIDDEN);
+
+    unsigned char cross[18];
+    memset(cross, 0x90, sizeof cross);
+    CHECK_EQ(x86_hybrid_has_forbidden_bytes(cross, 16, 18), 0);
+    cross[15] = 0x0f;
+    cross[16] = 0xa2; // cross-page cpuid!
+    CHECK_EQ(x86_hybrid_has_forbidden_bytes(cross, 16, 18), 1);
+    cross[16] = 0x1f; // benign 0f 1f nop across known next page -> allowed
+    CHECK_EQ(x86_hybrid_has_forbidden_bytes(cross, 16, 18), 0);
+    // Same trailing 0x0f when next page is NOT in max_scan (end of mmap) -> conservatively rejected!
+    CHECK_EQ(x86_hybrid_has_forbidden_bytes(cross, 16, 16), 1);
+}
+
 int main(void) {
     // The translation goes 16 GiB away from this program's data, for test_far_rip_relative.
     void *hint = (void *)(((uintptr_t)&far_word + (UINT64_C(1) << 34)) & ~(uintptr_t)0xffff);
@@ -285,5 +335,6 @@ int main(void) {
     test_decoded_lengths();
     test_xop_and_3dnow();
     test_far_rip_relative();
+    test_null_segment_after_fs_gs();
     return check_result();
 }

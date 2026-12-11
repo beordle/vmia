@@ -7,20 +7,21 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 ir ir-x86_64 softfloat3 shadow-common shadow-debug shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main archive fetch fetch-linux launch-posix
-target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 windows-common windows-x64 cli cli-main archive fetch
-target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 cli cli-main archive fetch
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 ir ir-x86_64 softfloat3 shadow-common shadow-debug shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
+target linux-aarch64-worker: core abi host-linux host-linux-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot linux-aarch64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
+target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
+target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 # macOS's vmia (host/darwin/launch.c): the command, and the worker of its instances, whose copy in
 # ELFRuntimeWorker.app is signed into the App Sandbox (build.sh). The x86-64 one, which Rosetta runs,
-# is its own worker (build_rosetta_macos.sh).
-target darwin-vmia: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker macos-instance cli cli-main archive fetch fetch-darwin launch-posix
-target darwin-x86_64-vmia: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 darwin-guest macos-x86_64-worker macos-instance cli cli-main archive fetch fetch-darwin launch-posix
+# is its own worker (build_macos_rosetta.sh).
+target darwin-vmia: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
+target darwin-x86_64-vmia: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
 # aarch64-ios.
-target ios-aarch64-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 ios-worker
+target ios-aarch64-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 ios-worker gpu-gles-native gpu-ios display-kernel display-headless display-darwin fetch fetch-darwin
 # Optional: 32-bit (WoW64) code of that worker run on Unicorn, linked in only with VMIA_X86_COMPAT_UNICORN
-# (build_rosetta_macos.sh).
+# (build_macos_rosetta.sh).
 target darwin-x86_64-compat: macos-x86_64-compat
 
 # Tests: tests/linux (the instance broker, the system call filter), tests/windows (the Windows host
@@ -28,7 +29,9 @@ target darwin-x86_64-compat: macos-x86_64-compat
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
-target wasm32-x86_64-worker: core abi host-wasm abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
+target wasm32-x86_64-worker: core abi host-nommu host-wasm abi-x86_64 abi-aarch64 ir ir-x86_64 ir-aarch64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
+target wasm32-aarch64-worker: core abi host-nommu host-wasm abi-aarch64 ir ir-aarch64 wasm-aarch64 cli cli-embed display-kernel display-wasm
+target esp32-x86_64-worker: core abi host-nommu host-esp32 abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode esp32-x86_64
 # tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
@@ -60,6 +63,9 @@ core/sys_misc.c
 core/task/clock.c
 core/task/timer.c
 core/snapshot/snapshot.c
+core/snapshot/device.c
+core/snapshot/lazy.c
+core/snapshot/postcopy.c
 core/snapshot/session_format.c
 core/snapshot/snapshot_process_table.c
 core/sched/sched.c
@@ -100,6 +106,7 @@ core/instance/worker_start.c
 core/instance/window_setting.c
 core/instance/control.c
 core/fs/builtin.c
+core/fs/gpu_driver.c
 core/fs/mount_plan.c
 core/fs/kernfs.c
 core/fs/listing.c
@@ -108,6 +115,7 @@ core/fs/proc_mem.c
 core/fs/proc_userns.c
 core/fs/devfs.c
 core/fs/camera.c
+core/audio/dsp.c
 core/gpu/virtgpu.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
@@ -147,6 +155,9 @@ core/task/ptrace.c
 core/task/remote.c
 core/task/observe.c
 core/task/seccomp.c
+core/fs/binfmt_misc.c
+core/fs/cloudfs.c
+core/fs/vmia_ctl.c
 core/task/sys_exec.c
 core/task/execve.c
 core/task/sys_signal.c
@@ -200,7 +211,7 @@ include host/wasm
 [engine-test-support]
 include host/posix
 core/util/sha256.c
-host/posix/gdb_rsp_host.c
+host/common/gdb_rsp_host.c
 core/mm/guest_memory.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
@@ -228,9 +239,13 @@ host/darwin/host_sync.c
 host/posix/kernel_thread.c
 host/posix/host_memory.c
 host/posix/host_net.c
-host/posix/gdb_rsp_host.c
+host/common/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
+host/posix/pty_bridge.c
+host/posix/snapshot_lazy.c
+host/posix/snapshot_session.c
+host/common/postcopy_tcp.c
 
 [host-linux]
 include host/posix
@@ -239,10 +254,15 @@ host/posix/kernel_thread.c
 host/linux/host_wake.c
 host/posix/host_memory.c
 host/posix/host_net.c
-host/posix/gdb_rsp_host.c
+host/common/gdb_rsp_host.c
 host/posix/poll_wait.c
 host/posix/waiting_call.c
+host/posix/snapshot_lazy.c
+host/posix/snapshot_session.c
+host/common/postcopy_tcp.c
 host/posix/host_file.c
+host/posix/pty_bridge.c
+host/linux/snapshot_lazy.c
 host/posix/serial.c
 host/posix/host_events.c
 host/posix/usage.c
@@ -251,23 +271,44 @@ host/linux/unnamed.c
 host/posix/ipc.c
 host/posix/dialer_host.c
 
+[host-nommu]
+include host/nommu
+host/nommu/host_sync.c
+host/nommu/wake.c
+host/nommu/events.c
+host/nommu/guest_stdio.c
+host/nommu/snapshot_lazy.c
+host/nommu/host_memory.c
+host/nommu/host_system.c
+host/nommu/map_file.c
+host/nommu/mem_ops.c
+host/nommu/paged_space.c
+
 [host-wasm]
 include host/wasm
-host/wasm/host_sync.c
 host/wasm/memory.c
 host/wasm/host_net.c
-host/wasm/wake.c
-host/wasm/events.c
-host/wasm/guest_stdio.c
-host/wasm/host_memory.c
-host/wasm/host_system.c
+host/wasm/audio.c
+
+[host-esp32]
+include host/esp32
+host/esp32/memory.c
+host/esp32/swap.c
+host/esp32/host_net.c
+host/esp32/http_source.c
+
+[esp32-x86_64]
+worker/esp32_x86_64.c
+
+[embed-esp32]
+embed/esp32/main/main.c
 
 [host-win32]
 include host/win32
 host/win32/host_sync.c
 host/win32/host_memory.c
 host/win32/host_net.c
-host/win32/gdb_rsp_host.c
+host/common/gdb_rsp_host.c
 
 # A host's services that need no engine, which its tests (tests/linux, tests/windows) build with
 # core/ alone: the instance broker (and the audio it serves), host processes, files, pipes, threads
@@ -276,12 +317,15 @@ host/win32/gdb_rsp_host.c
 host/linux/broker.c
 host/posix/control.c
 host/linux/host_process.c
+host/linux/sandbox.c
 host/linux/syscall_filter.c
 host/linux/zygote.c
 
 [host-win32-services]
 host/win32/nt.c
 host/win32/host_file.c
+host/win32/snapshot_lazy.c
+host/common/postcopy_tcp.c
 host/win32/file_locks.c
 host/win32/dir_fs.c
 host/win32/unnamed.c
@@ -358,6 +402,11 @@ arch/x86_64/lift_x87.c
 arch/x86_64/sse.c
 arch/x86_64/x87.c
 arch/x86_64/x87_math.c
+
+# The AArch64 front end of the IR: guest state, lifter, and FP/AdvSIMD helpers.
+[ir-aarch64]
+arch/aarch64/cpu_state.c
+arch/aarch64/lift.c
 
 # Berkeley SoftFloat 3e, the part the x87 and SSE use (refactor/37-ir.md, "x87", "SSE"): the 80-bit
 # extended format, binary128 for the transcendental functions, binary32 and binary64 for SSE, and
@@ -531,6 +580,7 @@ host/darwin/shadow_share.c
 # The macOS AArch64 worker: a process its instance's supervisor spawns.
 [macos-worker]
 worker/darwin_aarch64.c
+host/darwin/hv_aarch64.c
 host/darwin/worker_start.c
 
 # The iOS AArch64 worker: a library in an app's process, which creates no process.
@@ -542,6 +592,7 @@ worker/ios_aarch64.c
 # (host/darwin/rootfs.h), and the worker's start record.
 [macos-instance]
 host/darwin/launch.c
+host/darwin/sandbox.c
 host/darwin/worker_start.c
 host/posix/control.c
 host/darwin/instance.c
@@ -582,7 +633,59 @@ cli/environment.c
 include third_party/virglrenderer/src
 include third_party/virglrenderer/vmia
 host/virgl/host_gpu_virgl.c
+host/gles/host_gles.c
 host/wasm/gl.c
+host/vulkan/host_vk.c
+host/wasm/vk.c
+
+target gles-unit-tests: host-gles-core
+target vulkan-unit-tests: host-vulkan-core
+target guest-vulkan: guest-vulkan
+target guest-vmia: guest-vmia
+target win32-media-tests: gpu-gles-native gpu-win32
+
+[host-gles-core]
+host/gles/host_gles.c
+
+[host-vulkan-core]
+host/vulkan/host_vk.c
+
+[guest-vulkan]
+guest/vulkan/vk_icd.c
+
+[guest-vmia]
+guest/ctl/vmia.c
+
+[gpu-gles-native]
+host/gles/host_gles.c
+host/gles/gles_loader.c
+host/vulkan/host_vk.c
+host/vulkan/host_vk_native.c
+
+[gpu-darwin]
+host/darwin/gles_cgl.c
+host/darwin/audio_aq.c
+
+[gpu-ios]
+host/darwin/gles_eagl.c
+host/darwin/audio_aq.c
+
+[gpu-linux]
+host/linux/gles_egl.c
+host/linux/audio_alsa.c
+
+[gpu-win32]
+host/win32/gles_wgl.c
+host/win32/audio_winmm.c
+
+target guest-glesv2: guest-glesv2
+target guest-egl: guest-egl
+
+[guest-glesv2]
+guest/gles/gles2.c
+
+[guest-egl]
+guest/gles/egl.c
 
 [virglrenderer]
 include third_party/virglrenderer
@@ -665,6 +768,7 @@ core/fetch/url.c
 core/fetch/http.c
 core/fetch/tls.c
 core/fetch/fetch.c
+core/snapshot/http_source.c
 third_party/mbedtls/library/aes.c
 third_party/mbedtls/library/aesce.c
 third_party/mbedtls/library/aesni.c
@@ -740,6 +844,7 @@ host/darwin/fetch_trust.c
 [cli-main]
 cli/main.c
 cli/install.c
+cli/oci.c
 
 # The command line of an embedded `vmia` (vmia.wasm): entry points an embedder calls, not main.
 [cli-embed]
@@ -839,7 +944,15 @@ host/win32/shadow_aarch64.c
 
 # The WebAssembly worker (tools/build_wasm.sh): the IR interpreter under the M:1 scheduler.
 [wasm-x86_64]
+worker/wasm_aot_rt.c
+worker/wasm_fast_path.c
+worker/wasm_dual_a64.c
 worker/wasm_x86_64.c
+
+[wasm-aarch64]
+worker/wasm_aot_rt.c
+worker/wasm_fast_path.c
+worker/wasm_aarch64.c
 
 # The Wayland compositor on the instance's own AF_UNIX sockets (refactor/40-display.md), for a host
 # whose guests' sockets are core's: vmia.wasm.
@@ -851,11 +964,34 @@ display/wayland_kernel.c
 [display-wasm]
 display/display_wasm.c
 
+# OS-independent offscreen display (--gui=headless / --gui=headless-once).
+[display-headless]
+display/display_headless.c
+
+# macOS --gui runner (display/gui_darwin.c) and native Cocoa display (display/display_cocoa.m,
+# linked on macOS builds with Xcode SDK).
+[display-darwin]
+display/gui_darwin.c
+
+[display-cocoa]
+display/display_cocoa.m
+
+# Linux --gui runner and dynamic X11 display (dlopen libX11.so.6, zero link dependency).
+[display-x11]
+display/display_x11.c
+display/gui_linux.c
+
+# Windows --gui runner and dynamic Win32 GDI/HWND display (user32.dll + gdi32.dll).
+[display-win32]
+display/display_win32.c
+display/gui_win32.c
+
 # The x86-64 decoder and instruction sets the lifter uses where no shadow engine is built
 # (arch-x86_64 lists them for it): vmia.wasm and the back end's tests.
 [x86_64-decode]
 arch/x86_64/decode.c
 arch/x86_64/insn_isa.c
+arch/x86_64/compat.c
 
 # Linux x86-64 worker on the x86-64 shadow engine (tools/build_linux.sh), built together with
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.
@@ -869,6 +1005,16 @@ host/linux/thread.c
 host/linux/signals.c
 host/linux/shadow_x86_64.c
 host/linux/interp_x86_64.c
+
+[linux-aarch64]
+worker/linux_aarch64.c
+host/linux/memory.c
+host/linux/window_memory.c
+host/linux/process_table.c
+host/linux/program.c
+host/linux/thread.c
+host/linux/signals.c
+host/linux/shadow_aarch64.c
 
 # The Linux worker's leak check at a process's end, and what a fork child tells it
 # (host/linux/leak_check.h); without LeakSanitizer linked it does nothing.

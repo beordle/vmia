@@ -31,7 +31,13 @@ int64_t guest_stream_rw(const GuestMemory *memory, GuestFdResource resource,
     KernelTransfer taken = kernel_transfer_take(count);
     unsigned char *buffer = taken.bytes;
     if (!buffer) return -LINUX_ENOMEM;
-    if (writing) guest_memory_read(memory, address.value, buffer, count);
+    if (writing) {
+        if (guest_memory_ready(memory, address.value, count) < 0) {
+            kernel_transfer_give(taken);
+            return -LINUX_EFAULT;
+        }
+        guest_memory_read(memory, address.value, buffer, count);
+    }
     int64_t result = transfer(context, resource, buffer, count, writing);
     if (!writing && result > 0) {
         size_t received = (size_t)result;
@@ -76,6 +82,7 @@ int guest_read_held(const GuestMemory *memory, GuestFdResource resource, GuestAd
     // Straight into guest memory only where it lies on the host in one piece; the caller's staged
     // copy reads the rest whole.
     if (!writable || guest_memory_piece(memory, address.value, writable) != writable) return 0;
+    if (guest_memory_ready(memory, address.value, writable) < 0) return 0;
     if (!resource.ops->read_held(resource.metadata, guest_memory_data(memory, address.value), writable, offset,
                                  result))
         return 0;

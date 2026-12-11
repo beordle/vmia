@@ -22,7 +22,7 @@
 #include <stdint.h>
 
 // IP protocol numbers.
-enum { KERNEL_LOOPBACK_TCP = 6, KERNEL_LOOPBACK_UDP = 17 };
+enum { KERNEL_LOOPBACK_TCP = 6, KERNEL_LOOPBACK_UDP = 17, KERNEL_LOOPBACK_MCAST_MAX = 8 };
 
 enum { // KernelLoopbackName.flags
     KERNEL_LOOPBACK_REUSEADDR = 1u << 0, // SO_REUSEADDR
@@ -46,6 +46,8 @@ typedef struct {
     KernelObjectId description; // lifetime of a guest binding, and the receive queue owner for UDP
     uint32_t endpoint; // a TCP listener's transport endpoint (core/net/transport.h), set by LISTEN
     int64_t expires;   // TIME_WAIT: when the name is free again (monotonic nanoseconds)
+    uint32_t mcast_groups[KERNEL_LOOPBACK_MCAST_MAX]; // joined IPv4 multicast groups (network byte order)
+    uint8_t mcast_count;
 } KernelLoopbackName;
 
 typedef enum {
@@ -73,6 +75,9 @@ typedef enum {
     // expires, but to a bind that has SO_REUSEADDR as it had (Linux's TIME_WAIT); a connect does
     // not reach it. 0, or -ENOBUFS with the table full of names that are not in TIME_WAIT.
     KERNEL_LOOPBACK_TIME_WAIT,
+    // name: id and mcast_groups[0] (IPv4 group in network byte order). Adds/removes membership.
+    KERNEL_LOOPBACK_MCAST_JOIN,
+    KERNEL_LOOPBACK_MCAST_LEAVE,
 } KernelLoopbackOperation;
 
 enum { KERNEL_LOOPBACK_NAMES = 1024, KERNEL_LOOPBACK_PUBLISHED_PORTS = 32 };

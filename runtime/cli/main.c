@@ -5,6 +5,7 @@
 
 #include "command.h"
 #include "environment.h"
+#include "oci.h"
 
 #include "core/instance/control.h"
 #include "core/instance/launch.h"
@@ -73,9 +74,10 @@ static int detach_paths(RunSpec *spec, const char *state_dir) {
 static int start(RunSpec *spec, const char *state_dir) {
     char message[256];
     spec->state_dir = state_dir;
-    // --root names a directory, or a file that is a rootfs pack; what is not there is the host's to
-    // report when it opens it.
-    if (spec->root_kind == RUN_ROOT_DIRECTORY && instance_path_kind(spec->root.host) == INSTANCE_PATH_FILE)
+    // --root names a directory, a local rootfs pack file, or an http(s):// rootfs pack URL.
+    if (spec->root_kind == RUN_ROOT_DIRECTORY &&
+        (!strncmp(spec->root.host, "http://", 7) || !strncmp(spec->root.host, "https://", 8) ||
+         instance_path_kind(spec->root.host) == INSTANCE_PATH_FILE))
         spec->root_kind = RUN_ROOT_PACK;
     if (run_spec_check(spec, &instance_host, message, sizeof(message))) {
         fprintf(stderr, "vmia: %s\n", message);
@@ -95,10 +97,6 @@ static int start(RunSpec *spec, const char *state_dir) {
 static int exec_in(const RunSpec *spec, const char *name, const char *state_dir) {
     if (!instance_host.exec) {
         fputs("vmia: exec is not available on this host yet\n", stderr);
-        return INSTANCE_FAILED;
-    }
-    if (spec->tty) {
-        fputs("vmia: exec -t is not available yet: the process gets the caller's streams as they are\n", stderr);
         return INSTANCE_FAILED;
     }
     return instance_exec(state_dir, name, spec);
@@ -140,7 +138,8 @@ static int carry_out(int argc, char **argv) {
     char buffer[4096];
     const char *state_dir = state_directory(buffer, sizeof(buffer));
     if (!state_dir) return INSTANCE_FAILED;
-    if ((command.kind == VMIA_IMPORT || command.shell) && default_environment_paths(state_dir, &environment)) {
+    if ((command.kind == VMIA_IMPORT || command.kind == VMIA_PULL || command.shell) &&
+        default_environment_paths(state_dir, &environment)) {
         fprintf(stderr, "vmia: the state directory's path is too long: %s\n", state_dir);
         return INSTANCE_FAILED;
     }
@@ -154,15 +153,53 @@ static int carry_out(int argc, char **argv) {
                 fputs("vmia: out of memory\n", stderr);
                 return INSTANCE_FAILED;
             }
+        } else if (command.spec.root_kind == RUN_ROOT_IMAGE && command.spec.image) {
+            if (environment_resolve_image(state_dir, command.spec.image, environment.root, sizeof(environment.root)))
+                return INSTANCE_FAILED;
+            command.spec.root_kind = RUN_ROOT_DIRECTORY;
+            command.spec.root = (RunMount){.host = environment.root, .guest = "/"};
+            command.spec.image = NULL;
+            if (!command.spec.argv.count) {
+                if (run_strings_add(&command.spec.argv, "/bin/sh") || run_strings_add(&command.spec.argv, "-l")) {
+                    fputs("vmia: out of memory\n", stderr);
+                    return INSTANCE_FAILED;
+                }
+            }
         }
         return start(&command.spec, state_dir);
     case VMIA_RESTORE:
         return start(&command.spec, state_dir);
     case VMIA_IMPORT:
-        return environment_import(&environment, &command.rest);
+        return environment_import(state_dir, &command.rest);
+    case VMIA_IMAGES:
+        return environment_images(state_dir);
+    case VMIA_PULL:
+        return environment_pull(&environment, state_dir, instance_host.platform, &command.rest);
+    case VMIA_OCI2HTML:
+        return oci_cmd_oci2html(state_dir, &command.rest);
+    case VMIA_RM:
+        return environment_rm(state_dir, &command.names);
     case VMIA_SNAPSHOT: {
         char word[32];
         snprintf(word, sizeof(word), "snapshot%s%s", command.exit_after ? "-exit" : "", command.same_cpu ? " same-cpu" : "");
+        if (command.output && !strncmp(command.output, "tcp://", 6)) {
+            char tmp_snap[4096];
+            if (snprintf(tmp_snap, sizeof(tmp_snap), "%s/postcopy-%s.snap", state_dir,
+                         command.names.count ? command.names.items[0] : "app") >= (int)sizeof(tmp_snap)) {
+                fputs("vmia: postcopy staging path is too long\n", stderr);
+                return INSTANCE_FAILED;
+            }
+            int rc = request_each(state_dir, &command.names, word, tmp_snap);
+            if (rc) return rc;
+            char msg[256] = {0};
+            int serr = instance_postcopy_serve(command.output, tmp_snap, msg, sizeof(msg));
+            remove(tmp_snap);
+            if (serr) {
+                fprintf(stderr, "vmia: %s\n", msg[0] ? msg : "postcopy serve failed");
+                return INSTANCE_FAILED;
+            }
+            return 0;
+        }
         return request_each(state_dir, &command.names, word, command.output);
     }
     case VMIA_PS: {

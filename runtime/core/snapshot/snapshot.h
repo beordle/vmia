@@ -34,6 +34,7 @@
 // a version of its own beside its kind id (KERNEL_SNAPSHOT_KIND).
 
 #include "abi/isa_policy.h"
+#include "core/snapshot/session_coord.h"
 #include "core/fd/files.h"
 #include "core/mm/mm.h"
 #include "core/task/task.h"
@@ -70,6 +71,23 @@ enum {
     SNAPSHOT_TMPFS_REFERENCE = 18,
     // 19 is SNAPSHOT_OBJECT_PIPE, a session object.
     SNAPSHOT_FILE_LOCK = 20, // the advisory locks an open file description's section before it holds
+    // Optional (non-required): marks the end of physically contiguous Tier-0 Hot Bundle pages.
+    SNAPSHOT_HOT_BOUNDARY = 21,
+    // Compressed page run: u64 start, u32 raw_len, u8 codec (SNAPSHOT_LAZY_CODEC_*), u8 reserved[3], compressed bytes.
+    SNAPSHOT_PAGES_COMPRESSED = 22,
+    // Zero-drain incremental snapshot: remote base snapshot reference (u32 id, string url, string etag).
+    SNAPSHOT_BASE_REF = 23,
+    // Zero-drain incremental snapshot: untouched cold chunk referencing a SNAPSHOT_BASE_REF entry.
+    SNAPSHOT_PAGE_REF = 24,
+    // Host-side Wayland compositor & kernel socket state (display/wayland_kernel.h).
+    SNAPSHOT_WAYLAND = 25,
+    // Compact index of cold page chunks (u32 count, entries...) placed before SNAPSHOT_COLD_BLOB.
+    SNAPSHOT_LAZY_TOC = 26,
+    // Contiguous cold-tier page sections skipped in O(1) during --lazy restore when SNAPSHOT_LAZY_TOC is present.
+    SNAPSHOT_COLD_BLOB = 27,
+    // Generic virtual device state section (core/snapshot/device.h): device_type, instance_name,
+    // format_version, flags (REQUIRED/OPTIONAL), and device-owned TLV stream.
+    SNAPSHOT_DEVICE = 28,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
@@ -135,7 +153,6 @@ uint16_t snapshot_get_u16(SnapshotReader *reader);
 uint32_t snapshot_get_u32(SnapshotReader *reader);
 uint64_t snapshot_get_u64(SnapshotReader *reader);
 
-enum { SNAPSHOT_SESSION_LIMIT = 16, SNAPSHOT_SESSION_OBJECT_LIMIT = 512 };
 enum { SNAPSHOT_OBJECT_PIPE = 19 }; // a pipe's queued bytes, referenced by its open ends
 typedef enum {
     SNAPSHOT_STANDALONE, SNAPSHOT_SESSION_LEADER, SNAPSHOT_SESSION_PEER,
@@ -165,6 +182,62 @@ int snapshot_collect(void *context, const void *data, size_t size);
 int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members, unsigned count);
 // Returns 1 for a session, 0 for a format-2 single process, or a negative Linux errno.
 int snapshot_session_read(const void *data, size_t size, SnapshotSession *session);
+
+typedef struct {
+    uint32_t pid;
+    uint64_t offset; // byte offset in the parent SnapshotSource where this member's VMIASNAP starts
+    uint64_t size;   // byte size of this member's VMIASNAP stream
+} SnapshotSessionMemberSpan;
+
+typedef struct {
+    SnapshotSession session;
+    SnapshotSessionMemberSpan member_span[SNAPSHOT_SESSION_LIMIT];
+    unsigned char *object_bufs[SNAPSHOT_SESSION_OBJECT_LIMIT];
+} SnapshotSessionSource;
+
+struct SnapshotSource;
+
+// Reads a VMIASNAP stream from a random-access SnapshotSource without loading member page payloads.
+// Returns 1 for a multi-process SNAPSHOT_SESSION (filling *out), 0 for a standalone snapshot, or
+// a negative Linux errno.
+int snapshot_session_read_source(const struct SnapshotSource *source, SnapshotSessionSource *out);
+void snapshot_session_source_release(SnapshotSessionSource *out);
+
+struct KernelSnapshotRestore;
+struct KernelSnapshotObject;
+
+// Unified multi-process snapshot session save (core/snapshot/session_format.c): every host
+// supplies only how it captures one member process into a SnapshotBuffer.
+typedef struct KernelSnapshotSessionSaveOps {
+    int (*capture_member)(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
+                          SnapshotBuffer *out_buf, char *err_msg, size_t err_cap);
+} KernelSnapshotSessionSaveOps;
+
+// Saves 1..SNAPSHOT_SESSION_LIMIT processes (SNAPSHOT_STANDALONE if count == 1, else
+// SNAPSHOT_SESSION) and emits the complete VMIASNAP stream via emit(emit_ctx, data, size).
+int kernel_snapshot_session_save(int (*emit)(void *context, const void *data, size_t size), void *emit_ctx,
+                                 const uint32_t *pids, unsigned count,
+                                 const KernelSnapshotSessionSaveOps *ops, void *host,
+                                 char *err_msg, size_t err_cap);
+
+// Unified multi-process snapshot session restore (eager or --lazy): works identically for
+// standalone snapshots and multi-process SNAPSHOT_SESSION streams.
+typedef struct KernelSnapshotSessionRestoreOps {
+    int (*prepare_member)(void *host, unsigned index, uint32_t pid, int is_leader,
+                          const struct SnapshotSource *parent_source, uint64_t member_offset,
+                          struct KernelSnapshotRestore *restore_out, char *err_msg, size_t err_cap);
+    int (*finish_member)(void *host, unsigned index, uint32_t pid, int is_leader,
+                         struct KernelSnapshotRestore *restore, char *err_msg, size_t err_cap);
+    // Optional: called once after all members restored, before shared_objects & tmpfs staging drop.
+    int (*after_all)(void *host, struct KernelSnapshotObject **shared_objects, char *err_msg, size_t err_cap);
+    // Optional: custom cross-process description sharing (multi-host-process hosts).
+    // When NULL, core manages an in-process GuestFileDescription* sharing table automatically.
+    int (*share_file)(struct KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file);
+} KernelSnapshotSessionRestoreOps;
+
+int kernel_snapshot_session_restore(const struct SnapshotSource *source,
+                                    const KernelSnapshotSessionRestoreOps *ops, void *host,
+                                    char *err_msg, size_t err_cap);
 // The leader drops staging references after every member has imported its tmpfs files and mappings.
 void kernel_snapshot_finish_session_tmpfs(const KernelFiles *files);
 void snapshot_get_bytes(SnapshotReader *reader, void *out, size_t size);
@@ -219,6 +292,10 @@ enum {
     KERNEL_SNAPSHOT_FILE_UEVENT = 11,    // the guest's hotplug subscription
     KERNEL_SNAPSHOT_FILE_PROC_FDINFO = 12, // procfs descriptor slot and its read cursor
     KERNEL_SNAPSHOT_FILE_PIDFD = 13,     // a pidfd (core/task/pidfd.h): pid, identity, flags
+    KERNEL_SNAPSHOT_FILE_PTY = 14,       // a pseudo-terminal master or replica end (core/tty/pty.c)
+    KERNEL_SNAPSHOT_FILE_UNLINKED = 15,  // an unlinked regular file: flags, offset, mode, size, bytes
+    KERNEL_SNAPSHOT_FILE_UNIX = 16,      // an AF_UNIX socket endpoint (core/net/unix_socket.c)
+    KERNEL_SNAPSHOT_FILE_GPU = 17,       // a retired GPU render-node descriptor (core/gpu/virtgpu.c)
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on
     KERNEL_SNAPSHOT_FILE_HOST_STREAM = 64, // a standard stream of the worker (host/posix/host_file.c)
     KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds
@@ -283,7 +360,26 @@ typedef struct {
     uint64_t clear_child_tid; // set_tid_address's, or 0
 } KernelSnapshotThread;
 
-typedef struct {
+// Pluggable heat-tier policy for physical reordering of SNAPSHOT_PAGES (43-lazy-snapshot-cos.md):
+// returns 0 (hot, written first into a contiguous Hot Bundle), 1 (warm), or 2 (cold).
+typedef struct SnapshotHeatPolicy {
+    uint32_t (*tier)(void *context, uint64_t address, const GuestRegion *region);
+    void *context;
+} SnapshotHeatPolicy;
+
+// Built-in P0 static-registers heat policy: scores thread stack tops (RSP +/- 64 KiB), active
+// code (RIP +/- 64 KiB), TLS, and vDSO as Tier 0; writable memory as Tier 1; cold RO as Tier 2.
+typedef struct SnapshotStaticHeat {
+    uint64_t hot_ranges[32][2];
+    size_t hot_count;
+} SnapshotStaticHeat;
+
+struct KernelSnapshotSave;
+void snapshot_heat_static_init(SnapshotStaticHeat *heat, const struct KernelSnapshotSave *save,
+                               SnapshotHeatPolicy *policy);
+void snapshot_heat_static_add(SnapshotStaticHeat *heat, uint64_t address, uint64_t radius);
+
+typedef struct KernelSnapshotSave {
     KernelProcess *process;
     KernelFiles *files;
     const MmSpace *memory;      // its region list and stack; its host reads unreadable regions
@@ -314,6 +410,14 @@ typedef struct {
     void (*thread_state)(void *host, KernelTask *task, KernelSnapshotThread *thread);
     SnapshotMemberRole session_member;
     uint64_t (*description_key)(const GuestFdResource *file);
+    // Optional pluggable heat policy: when non-NULL, SNAPSHOT_PAGES are physically reordered by
+    // tier (0 = hot, 1 = warm, 2 = cold) with SNAPSHOT_HOT_BOUNDARY marking the end of Tier 0.
+    const SnapshotHeatPolicy *heat;
+    // When nonzero, compress 64 KiB page runs with built-in LZ4 (SNAPSHOT_PAGES_COMPRESSED)
+    // whenever compression shrinks the section; falls back to RAW SNAPSHOT_PAGES otherwise.
+    int compress_blocks;
+    // Optional: emits worker/subsystem sections (e.g. SNAPSHOT_WAYLAND) before SNAPSHOT_END.
+    int (*extra_save)(void *host, SnapshotWriter *out);
     char message[256]; // why the snapshot failed
 } KernelSnapshotSave;
 
@@ -350,6 +454,8 @@ typedef struct {
 } KernelSnapshotThreadRecord;
 
 struct KernelSnapshotObject;
+struct SnapshotLazy;
+struct SnapshotSource;
 
 struct KernelSnapshotRestore {
     // The process to continue: set up by the worker as for a new program (its abi, host,
@@ -378,6 +484,11 @@ struct KernelSnapshotRestore {
     int (*share_file)(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file);
     // Returns a mappable handle borrowed from an already reopened and verified guest file.
     int64_t (*mapped_file_handle)(const GuestFdResource *file, KernelObjectId object);
+    // Optional: opens an external base snapshot source referenced by SNAPSHOT_BASE_REF
+    // (zero-drain incremental snapshots). Returns 0 or a negative Linux errno.
+    int (*open_base_source)(void *host, const char *url, const char *etag,
+                            struct SnapshotSource *out_source, void **out_handle,
+                            void (**out_close)(void *handle));
     // Mount prefixes, comma-separated ("/,/data"), whose file system here stands for the
     // snapshot's whatever its kind and identity: the person restoring says it holds the same
     // files (a rootfs pack in place of the host directory it was unpacked to). NULL: none. Every
@@ -396,8 +507,23 @@ struct KernelSnapshotRestore {
     GuestCpuModel cpu;             // the guest's CPU model
     GuestIsaPolicy isa;            // and the instruction set to hold it to here, as it was held
     uint64_t brk_start, brk;
-    // Keyed objects that the files of one restore share (the two ends of a pipe).
+    // Optional lazy-restore pager (core/snapshot/lazy.h). When non-NULL, SNAPSHOT_PAGES sections
+    // are registered for on-demand faulting instead of copied eagerly into guest memory; source_base
+    // is the byte offset of the snapshot stream's start within the pager's SnapshotSource.
+    struct SnapshotLazy *lazy;
+    uint64_t source_base;
+    // Optional cap in bytes on the initial offset-0 buffered fetch in kernel_snapshot_restore_source
+    // (0 uses the default 1 MiB Hot Bundle window; memory-constrained hosts can pass e.g. 64 KiB).
+    size_t head_read_cap;
+    // Keyed objects that the files of one restore share (the two ends of a pipe or PTY).
+    // When shared_objects is non-NULL (a multi-process session restore), all members share one list
+    // released once via kernel_snapshot_objects_release() after every member has restored.
     struct KernelSnapshotObject *objects;
+    struct KernelSnapshotObject **shared_objects;
+    void *session_share_ctx; // internal to kernel_snapshot_session_restore
+    // Optional: handles worker/subsystem sections (e.g. SNAPSHOT_DEVICE) not in core's table.
+    int (*extra_section)(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags, SnapshotReader *in);
+    void *extra_section_ctx;
     char message[256]; // why the restore failed
 };
 
@@ -407,6 +533,10 @@ struct KernelSnapshotRestore {
 // restore->message saying why; what the restore made by then is the worker's to throw away (it
 // exits).
 int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size);
+// Streamed restore from a random-access SnapshotSource (core/snapshot/lazy.h). When restore->lazy
+// is non-NULL, SNAPSHOT_PAGES payload bytes are never fetched during restore; only headers and
+// metadata sections are read, and page payloads are registered for on-demand faulting.
+int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const struct SnapshotSource *source);
 // The guest machine of the snapshot `data` (one process's image), from its header: what picks the
 // engine a worker restores it with. 0, or a negative errno for data that is not a snapshot.
 int kernel_snapshot_machine(const void *data, size_t size, GuestMachine *machine);
@@ -434,6 +564,7 @@ void kernel_snapshot_threads_release(KernelSnapshotRestoredThreads *list);
 
 // Releases what the restore kept (keyed objects). Call once the threads run.
 void kernel_snapshot_restore_release(KernelSnapshotRestore *restore);
+void kernel_snapshot_objects_release(struct KernelSnapshotObject **objects);
 
 // The object kept under `key`, or NULL; and keeping one, which `release` frees at the end of the
 // restore (NULL: nothing to free). 0 or -LINUX_ENOMEM.
@@ -445,5 +576,15 @@ void kernel_snapshot_drop(KernelSnapshotRestore *restore, uint64_t key);
 // For a kind's restore: sets the message (printf-style) and returns `error`.
 int kernel_snapshot_fail(char *message, size_t capacity, int error, const char *format, ...)
     __attribute__((format(printf, 4, 5)));
+
+// Normalizes a parked M:1 thread's register context for checkpointing using the guest ABI's
+// syscall restart table (abi->restart_kind / abi->syscall_restart / abi->syscall_return):
+//   - GUEST_RESTART_NEVER returns -LINUX_EINTR;
+//   - a parked sleep whose monotonic timeout (`task->park.timeout_ns`) has already expired
+//     completes immediately with 0;
+//   - all other restartable syscalls rewind PC onto the syscall instruction with the syscall
+//     number restored so any restoring host (x86-64 or AArch64) transparently re-enters the call.
+int kernel_snapshot_prepare_parked(const KernelTask *task, const struct GuestAbi *abi,
+                                   GuestContext *regs, uint64_t syscall_number);
 
 #endif

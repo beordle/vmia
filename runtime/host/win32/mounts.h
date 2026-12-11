@@ -19,6 +19,7 @@
 #include "../../core/fs/imagefs.h"
 #include "../../core/fs/indexfs.h"
 #include "../../core/fs/mount_plan.h"
+#include "../../core/snapshot/http_source.h"
 
 #include <stdint.h>
 
@@ -39,6 +40,7 @@ typedef struct {
 typedef struct {
     // The sources: handles that belong to the mounts, NULL when absent.
     void *rootfs;
+    const char *rootfs_url; // optional http(s):// URL for remote ELFROOT3 rootfs pack
     int rootfs_writable;
     void *rootfs_upper; // the overlay's upper layer in place of a tmpfs, or NULL
     WindowsHostMount host[WINDOWS_WORKER_MOUNTS];
@@ -47,6 +49,7 @@ typedef struct {
     const KernelBlockHooks *block;
     const unsigned char *rootfs_view;
     KernelImageFs image;
+    SnapshotHttpImageFs *http_image;
     WindowsDirFs upper; // rootfs_upper's
     KernelHostfs upper_host; // `upper` as the guest sees it (core/fs/hostfs.h)
     KernelMountTable table; // the guest's mount table, core's (core/fs/mount_plan.h)

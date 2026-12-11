@@ -40,6 +40,7 @@
 // scheduler and the threads it has.
 
 #include "core/event/park.h"
+#include "core/host_sync.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -58,6 +59,7 @@ typedef struct KernelSchedCaps {
 typedef enum {
     KERNEL_SCHED_IN_PLACE, // 1:1: each guest thread on a host thread of its own, waits where it is
     KERNEL_SCHED_M_TO_1,   // every guest thread of a process on one host thread: this scheduler
+    KERNEL_SCHED_M_TO_N,   // several host threads/vCPUs sharing one scheduler with shared memory
 } KernelSchedModel;
 
 // The model for a host that can do `caps`. M:N, several M:1 schedulers on host threads that share
@@ -72,7 +74,7 @@ typedef struct KernelSchedNative {
     KernelThreadBlocker *blocker;
 } KernelSchedNative;
 
-// The host's part: one primitive.
+// The host's part: idle (required for blocking loops) + optional M:N hooks.
 typedef struct KernelSchedHost {
     KernelSchedCaps caps;
     // Waits for the host: until a resource of `natives` is ready (the host then signals that
@@ -80,6 +82,10 @@ typedef struct KernelSchedHost {
     // core meanwhile (a completion it signals a blocker for, kernel_exec_started), or until the
     // monotonic time `deadline_ns` (< 0: none; now or past: only looks). May return early.
     void (*idle)(void *context, const KernelSchedNative *natives, size_t count, int64_t deadline_ns);
+    // Optional (M:N): preempt a worker currently running a slice (e.g. hv_vcpus_exit or atomic flag).
+    void (*kick_worker)(void *context, uint32_t worker_id);
+    // Optional (M:N): wake the single poller currently sleeping inside idle().
+    void (*wake_poller)(void *context);
     void *context;
 } KernelSchedHost;
 
@@ -105,6 +111,7 @@ typedef struct KernelSchedWatch {
 
 typedef enum {
     KERNEL_THREAD_RUNNABLE,
+    KERNEL_THREAD_RUNNING,
     KERNEL_THREAD_PARKED,
     KERNEL_THREAD_HELD,
 } KernelThreadState;
@@ -129,6 +136,8 @@ typedef struct KernelSchedThread {
     uint32_t signals_seen;
     unsigned blocked : 1; // between kernel_block_begin and kernel_block_end: S in /proc
     unsigned due : 1;     // its deadline passed
+    uint32_t worker_id;   // worker running this thread while state == KERNEL_THREAD_RUNNING
+    uint8_t pin_worker0;  // if nonzero, only worker 0 may dequeue this thread (e.g. browser GPU owner)
     KernelSchedTimer timer;
     struct KernelSched *sched;
     struct KernelSchedThread *next, *prev;
@@ -143,14 +152,21 @@ typedef struct KernelSched {
     const KernelSchedHost *host;
     KernelSchedRun run;
     void *run_context;
+    KernelMutex lock;
+    KernelCond wakeup;
     KernelSchedThread *runnable, *runnable_tail; // the run queue
+    KernelSchedThread *running_list;             // threads currently executing on workers
     KernelSchedThread *waiting;                  // parked and held
     KernelSchedTimer *timers;                    // the time queue, earliest first
     KernelSchedWatch *watches;                   // the word watches
     size_t threads;
+    size_t running;
+    size_t workers_active;
+    _Atomic size_t runnable_count;
+    int poller_active;
     KernelSchedNative *natives;
     size_t native_capacity;
-    unsigned slices; // since the host was last asked for what it finished
+    _Atomic unsigned slices; // since the host was last asked for what it finished
     // A freeze the scheduler carries out (kernel_sched_freeze).
     struct KernelProcess *freezing;
     void (*frozen)(void *context, struct KernelProcess *process);
@@ -169,12 +185,25 @@ void kernel_sched_add(KernelSched *sched, KernelSchedThread *thread, struct Kern
 // 1: a slice ran. 0: no thread can run; *deadline_ns is when one may next (< 0: only the host can
 // tell), and kernel_sched_natives what the host is to watch till then. -1: no thread is left.
 int kernel_sched_step(KernelSched *sched, int64_t *deadline_ns);
+// M:N variant of kernel_sched_step tagged with the caller's worker_id.
+int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *deadline_ns);
 // The host resources the parked calls wait for, for KernelSchedHost.idle; valid until the next step.
 const KernelSchedNative *kernel_sched_natives(KernelSched *sched, size_t *count);
 // Steps until no thread is left, waiting in KernelSchedHost.idle whenever none can run, and asking it
 // what it finished (a deadline of now) every so many slices while some can. For a host that may
 // block its one thread (a wasm runtime with synchronous I/O, a native test).
 void kernel_sched_run(KernelSched *sched);
+// M:N worker loop: multiple host threads/vCPUs call this concurrently with distinct worker_id.
+// Uses a single-poller model: at most one idle worker calls host->idle(); other idle workers sleep
+// on sched->wakeup until work arrives or all threads exit.
+void kernel_sched_run_worker(KernelSched *sched, uint32_t worker_id);
+// Lock-free hint: nonzero if other runnable threads are waiting (used e.g. by hv_aarch64 to arm
+// hardware vTimer preemption only when needed).
+int kernel_sched_has_runnable(const KernelSched *sched);
+// Wakes idle workers and the poller (e.g. after a cross-thread futex wake or external signal).
+void kernel_sched_notify(KernelSched *sched);
+// Preempts all workers currently running threads of `process` (NULL: all processes).
+void kernel_sched_kick(KernelSched *sched, const struct KernelProcess *process);
 
 // Adds `timer` to the time queue, or moves it, to fire at `deadline_ns`; cancels it.
 void kernel_sched_timer_add(KernelSched *sched, KernelSchedTimer *timer, int64_t deadline_ns,

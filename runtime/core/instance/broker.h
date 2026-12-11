@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "core/instance/instance_limits.h"
+#include "core/instance/slot_pool.h"
 #include "core/types.h"
 
 enum {
@@ -50,8 +51,6 @@ enum {
     KERNEL_BROKER_AUDIO_ROUTE = 11,
     // Select an endpoint. The host transport carries its ID after the request.
     KERNEL_BROKER_AUDIO_SELECT = 12,
-    // HOLD with a second reply handle, whose last close also retires the hold.
-    KERNEL_BROKER_HOLD_GUARDED = 13,
     // Connect the description `handle` (kernel_broker_socket_key) through the instance's proxy:
     // a KernelDialRequest (core/net/dialer.h) follows the request. The reply says the dial
     // started; its end comes in the description's shared socket state.
@@ -127,7 +126,8 @@ typedef struct {
 
 typedef struct {
     _Atomic uint32_t lock;
-    KernelBrokerSocket slots[2][KERNEL_OBJECTS];
+    KERNEL_SLOT_POOL_STORAGE(pool, KERNEL_BROKER_SOCKETS);
+    KernelBrokerSocket slots[2][KERNEL_BROKER_SOCKETS];
 } KernelBrokerSockets;
 
 struct KernelObjects;

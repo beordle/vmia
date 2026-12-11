@@ -6,13 +6,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -412,8 +415,15 @@ int posix_control_take_request(int fd, void **data, size_t *size, int streams[3]
     return 0;
 }
 
-int posix_control_exec(const char *state_dir, const char *name, const void *request, size_t size,
-                       const int streams[3], int32_t *status, char *message, size_t capacity) {
+static int exec_winch_pipe[2] = {-1, -1};
+
+static void on_exec_winch(int signal) {
+    (void)signal;
+    if (exec_winch_pipe[1] >= 0) (void)!write(exec_winch_pipe[1], "", 1);
+}
+
+static int send_exec_request(const char *state_dir, const char *name, const void *request, size_t size,
+                             const int streams[3], int *out_fd, char *message, size_t capacity) {
     int result;
     int fd = connect_instance(state_dir, name, &result, message, capacity);
     if (fd < 0) return result;
@@ -430,7 +440,6 @@ int posix_control_exec(const char *state_dir, const char *name, const void *requ
     memcpy(CMSG_DATA(&control.header), streams, 3 * sizeof(int));
     struct iovec bytes = {header, sizeof(header)};
     struct msghdr frame = {.msg_iov = &bytes, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control)};
-    ControlStream stream = posix_control_stream(&fd);
     int error = write_all(fd, "exec\n", 5);
     if (!error) {
         ssize_t sent;
@@ -444,6 +453,66 @@ int posix_control_exec(const char *state_dir, const char *name, const void *requ
         close(fd);
         return CONTROL_BROKEN;
     }
+    *out_fd = fd;
+    return CONTROL_OK;
+}
+
+int posix_control_exec(const char *state_dir, const char *name, const void *request, size_t size,
+                       const int streams[3], int32_t *status, char *message, size_t capacity) {
+    int fd = -1;
+    int result = send_exec_request(state_dir, name, request, size, streams, &fd, message, capacity);
+    if (result != CONTROL_OK) return result;
+    ControlStream stream = posix_control_stream(&fd);
+    result = kernel_control_exec_wait(&stream, status, message, capacity);
+    close(fd);
+    return result;
+}
+
+int posix_control_exec_tty(const char *state_dir, const char *name, const void *request, size_t size,
+                           const int streams[3], int interactive, int32_t *status, char *message,
+                           size_t capacity) {
+    int fd = -1;
+    int result = send_exec_request(state_dir, name, request, size, streams, &fd, message, capacity);
+    if (result != CONTROL_OK) return result;
+
+    struct termios saved;
+    int raw = 0;
+    if (interactive && isatty(STDIN_FILENO) && !tcgetattr(STDIN_FILENO, &saved)) {
+        struct termios mode = saved;
+        cfmakeraw(&mode);
+        raw = !tcsetattr(STDIN_FILENO, TCSANOW, &mode);
+    }
+    if ((isatty(STDOUT_FILENO) || isatty(STDIN_FILENO)) && exec_winch_pipe[0] < 0 && !pipe(exec_winch_pipe)) {
+        for (int i = 0; i < 2; ++i) fcntl(exec_winch_pipe[i], F_SETFD, FD_CLOEXEC);
+        fcntl(exec_winch_pipe[1], F_SETFL, O_NONBLOCK);
+        struct sigaction action = {.sa_handler = on_exec_winch};
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGWINCH, &action, NULL);
+    }
+
+    ControlStream stream = posix_control_stream(&fd);
+    int winch_fd = exec_winch_pipe[0];
+    for (;;) {
+        struct pollfd pfds[2] = {
+            {fd, POLLIN, 0},
+            {winch_fd, POLLIN, 0},
+        };
+        int ready = poll(pfds, 2, -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pfds[1].revents & POLLIN) {
+            char drain[32];
+            (void)!read(winch_fd, drain, sizeof(drain));
+            struct winsize ws;
+            if (!ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) || !ioctl(STDIN_FILENO, TIOCGWINSZ, &ws))
+                (void)kernel_control_send_resize(&stream, ws.ws_col, ws.ws_row);
+        }
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) break;
+    }
+
+    if (raw) tcsetattr(STDIN_FILENO, TCSANOW, &saved);
     result = kernel_control_exec_wait(&stream, status, message, capacity);
     close(fd);
     return result;

@@ -16,15 +16,16 @@
 // Exits with the instance's status, as `vmia run` does; 125 when vmia itself fails. `run --egress
 // ws://RELAY/` (or wss://) sends the guest's TCP connections through that Wisp relay, over Node's
 // WebSocket (refactor/40-wisp.md; runtime/embed/wisp/server.mjs is one).
-import {readFileSync, writeFileSync} from 'node:fs';
+import {closeSync, fstatSync, openSync, readFileSync, readSync, writeFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {Vmia} from './vmia.mjs';
 import {WispNetwork} from '../wisp/client.mjs';
 
-const usage = 'usage: node node.mjs [--wasm FILE] --image NAME=PACK ... [--aot INDEX] [--aot-profile FILE] run [OPTION...] NAME PROGRAM [ARG...]';
+const usage = 'usage: node node.mjs [--wasm FILE] --image NAME=PACK ... [--aot INDEX] [--aot-profile FILE] [--snapshot FILE] [--snapshot-out FILE] [--snapshot-on-output TEXT] run|restore [OPTION...] ...';
 let wasm = fileURLToPath(new URL('vmia.wasm', import.meta.url));
 const images = [];
 let aot = null, aotProfile = null;
+let snapshotIn = null, snapshotOut = null, snapshotTrigger = null;
 const args = process.argv.slice(2);
 while (args.length && args[0].startsWith('--')) {
   const option = args.shift();
@@ -34,6 +35,9 @@ while (args.length && args[0].startsWith('--')) {
   else if (option === '--image' && value.includes('=')) images.push(value.split(/=(.*)/s).slice(0, 2));
   else if (option === '--aot') aot = value;
   else if (option === '--aot-profile') aotProfile = value;
+  else if (option === '--snapshot') snapshotIn = value;
+  else if (option === '--snapshot-out') snapshotOut = value;
+  else if (option === '--snapshot-on-output') snapshotTrigger = value;
   else {
     process.stderr.write(`${usage}\n`);
     process.exit(2);
@@ -64,11 +68,38 @@ const wantsTerminal = words => {
   return false;
 };
 
+let snapFd = -1;
 try {
   const network = new WispNetwork();
-  const vmia = await Vmia.load(readFileSync(wasm), {stdout: writer(process.stdout), stderr: writer(process.stderr), network});
+  let wantSnapshot = Boolean(snapshotOut && !snapshotTrigger);
+  let snapshotTaken = false;
+  let captured = '';
+  const decoder = new TextDecoder();
+  const onStdout = bytes => {
+    process.stdout.write(bytes);
+    if (snapshotOut && snapshotTrigger && !wantSnapshot) {
+      captured += decoder.decode(bytes, {stream: true});
+      if (captured.includes(snapshotTrigger)) wantSnapshot = true;
+      else if (captured.length > Math.max(4096, snapshotTrigger.length * 4))
+        captured = captured.slice(-snapshotTrigger.length * 2);
+    }
+  };
+  const vmia = await Vmia.load(readFileSync(wasm), {stdout: onStdout, stderr: writer(process.stderr), network});
   for (const [name, file] of images) vmia.image(name, readFileSync(file));
   if (aot) vmia.aot(readFileSync(aot), name => new Uint8Array(readFileSync(`${aot}.d/${name}.wasm`)));
+  if (snapshotIn) {
+    snapFd = openSync(snapshotIn, 'r');
+    const size = fstatSync(snapFd).size;
+    vmia.snapshotSource(size, (offset, length, dst) => {
+      let done = 0;
+      while (done < length) {
+        const n = readSync(snapFd, dst, done, length - done, Number(offset) + done);
+        if (n <= 0) return -5;
+        done += n;
+      }
+      return 0;
+    });
+  }
   const terminal = wantsTerminal(args);
   const raw = terminal && process.stdin.isTTY;
   const reading = !process.stdin.isTTY || raw;
@@ -87,12 +118,29 @@ try {
     }
     if (raw) process.stdin.setRawMode(true);
   }
+  if (snapshotOut) {
+    options.onStep = () => {
+      if (!wantSnapshot || snapshotTaken) return false;
+      const bytes = vmia.snapshot();
+      if (!bytes) throw new Error('vmia.snapshot() failed');
+      writeFileSync(snapshotOut, bytes);
+      snapshotTaken = true;
+      return true;
+    };
+  }
   const status = await vmia.run(args, options);
   if (raw) process.stdin.setRawMode(false);
   if (aotProfile) writeFileSync(aotProfile, vmia.aotProfile());
   if (reading) process.stdin.destroy();
-  finish(status);
+  if (snapFd >= 0) closeSync(snapFd);
+  if (snapshotOut && !snapshotTaken) {
+    process.stderr.write(`vmia: guest exited (${status}) before snapshot trigger\n`);
+    finish(1);
+  } else {
+    finish(status);
+  }
 } catch (error) {
+  if (snapFd >= 0) closeSync(snapFd);
   process.stderr.write(`vmia: ${error.message}\n`);
   finish(125);
 }

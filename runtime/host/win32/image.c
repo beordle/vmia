@@ -469,9 +469,29 @@ int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *fil
     return windows_mmap_file(&image->memory, &image->allocations, args, &source);
 }
 
+static int in_mapped_elf(const WindowsImage *image, uint64_t address) {
+    for (size_t index = 0; index < image->mapped_count; ++index) {
+        const WindowsMappedElf *library = &image->mapped[index];
+        uint64_t base = (uintptr_t)library->base;
+        if (library->file && address - base < library->size) return 1;
+    }
+    return 0;
+}
+
+static int is_elf_file(const GuestFdResource *file) {
+    const void *bytes;
+    size_t size;
+    if (!kernel_imagefs_contents(file, &bytes, &size))
+        return size >= 4 && memcmp(bytes, "\177ELF", 4) == 0;
+    if (!file->ops || !file->ops->pread) return 0;
+    unsigned char magic[4];
+    return file->ops->pread(file->metadata, magic, sizeof(magic), 0) == sizeof(magic) &&
+           memcmp(magic, "\177ELF", 4) == 0;
+}
+
 int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, GuestFdTable *files,
                            const uint64_t call[6]) {
-    enum { MAP_TYPE = 0x0f, MAP_SHARED = 0x01, MAP_SHARED_VALIDATE = 0x03, MAP_ANONYMOUS = 0x20 };
+    enum { MAP_TYPE = 0x0f, MAP_SHARED = 0x01, MAP_PRIVATE = 0x02, MAP_SHARED_VALIDATE = 0x03, MAP_ANONYMOUS = 0x20 };
     // Flags Linux ignores, which glibc's dynamic linker still passes (MAP_DENYWRITE) when it maps
     // a library.
     enum { MAP_DENYWRITE = 0x800, MAP_EXECUTABLE = 0x1000 };
@@ -483,6 +503,18 @@ int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, Gue
     if (!(flags & MAP_ANONYMOUS) && (type == MAP_SHARED || type == MAP_SHARED_VALIDATE)) {
         const GuestFdResource *file = guest_fd_get(files, (int)(uint32_t)args[4]);
         return file ? windows_image_map_shared(image, file, args) : -LINUX_EBADF;
+    }
+    if (!(flags & MAP_ANONYMOUS) && type == MAP_PRIVATE) {
+        const GuestFdResource *guest_file = guest_fd_get(files, (int)(uint32_t)args[4]);
+        if (!guest_file) return -LINUX_EBADF;
+        int elf_segment = flags == MAP_FILE_FIXED && in_mapped_elf(image, args[0]);
+        int elf_library = flags == MAP_FILE_PRIVATE && !args[0] && !args[5] && is_elf_file(guest_file);
+        if (!elf_segment && !elf_library) {
+            int64_t mapped = windows_image_map_shared(image, guest_file, args);
+            if (mapped >= 0 || (mapped != -LINUX_EINVAL && mapped != -LINUX_EEXIST && mapped != -LINUX_ENODEV) ||
+                (flags != MAP_FILE_PRIVATE && flags != MAP_FILE_FIXED))
+                return mapped;
+        }
     }
     if (flags != MAP_FILE_PRIVATE && flags != MAP_FILE_FIXED && flags != MAP_BSS_FIXED) {
         return windows_mmap(&image->memory, &image->allocations, args);

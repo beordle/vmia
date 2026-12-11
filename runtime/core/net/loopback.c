@@ -246,6 +246,27 @@ int64_t kernel_loopback_apply(KernelLoopbackTable *table, KernelLoopbackOperatio
     case KERNEL_LOOPBACK_PUBLISH: return publish(table, name);
     case KERNEL_LOOPBACK_NEXT: return next_name(table, name->id, other);
     case KERNEL_LOOPBACK_TIME_WAIT: return time_wait(table, name);
+    case KERNEL_LOOPBACK_MCAST_JOIN:
+        if ((slot = find(table, name->id))) {
+            uint32_t group = name->mcast_groups[0];
+            for (unsigned i = 0; i < slot->mcast_count; ++i)
+                if (slot->mcast_groups[i] == group) return 0;
+            if (slot->mcast_count >= KERNEL_LOOPBACK_MCAST_MAX) return -LINUX_ENOBUFS;
+            slot->mcast_groups[slot->mcast_count++] = group;
+        }
+        return 0;
+    case KERNEL_LOOPBACK_MCAST_LEAVE:
+        if ((slot = find(table, name->id))) {
+            uint32_t group = name->mcast_groups[0];
+            for (unsigned i = 0; i < slot->mcast_count; ++i) {
+                if (slot->mcast_groups[i] == group) {
+                    slot->mcast_groups[i] = slot->mcast_groups[--slot->mcast_count];
+                    slot->mcast_groups[slot->mcast_count] = 0;
+                    break;
+                }
+            }
+        }
+        return 0;
     default: return -LINUX_EINVAL;
     }
 }

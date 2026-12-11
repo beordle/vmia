@@ -277,6 +277,42 @@ int kernel_object_live(KernelObjects *view, KernelObjectId id) {
     return live;
 }
 
+int kernel_object_set_slot(KernelObjects *view, KernelObjectId id, uint32_t slot) {
+    if (!view) return -LINUX_ESTALE;
+    lock(view);
+    KernelObjectRecord *record = record_of(view->table, id);
+    if (record) record->payload_slot = slot;
+    unlock(view);
+    return record ? 0 : -LINUX_ESTALE;
+}
+
+uint32_t kernel_object_slot(KernelObjects *view, KernelObjectId id) {
+    if (!view) return 0;
+    lock(view);
+    const KernelObjectRecord *record = record_of(view->table, id);
+    uint32_t slot = record ? record->payload_slot : 0;
+    unlock(view);
+    return slot;
+}
+
+int kernel_object_set_aux_slot(KernelObjects *view, KernelObjectId id, uint32_t slot) {
+    if (!view) return -LINUX_ESTALE;
+    lock(view);
+    KernelObjectRecord *record = record_of(view->table, id);
+    if (record) record->aux_slot = slot;
+    unlock(view);
+    return record ? 0 : -LINUX_ESTALE;
+}
+
+uint32_t kernel_object_aux_slot(KernelObjects *view, KernelObjectId id) {
+    if (!view) return 0;
+    lock(view);
+    const KernelObjectRecord *record = record_of(view->table, id);
+    uint32_t slot = record ? record->aux_slot : 0;
+    unlock(view);
+    return slot;
+}
+
 int kernel_object_exclusive(KernelObjects *view, KernelObjectId id) {
     lock(view);
     KernelObjectRecord *record = record_of(view->table, id);
@@ -289,7 +325,8 @@ int kernel_object_exclusive(KernelObjects *view, KernelObjectId id) {
     return exclusive;
 }
 
-KernelObjectId kernel_object_take_retired_description(KernelObjects *view) {
+KernelObjectId kernel_object_take_retired_description(KernelObjects *view, uint32_t *aux_slot_out) {
+    if (aux_slot_out) *aux_slot_out = 0;
     KernelObjectTable *table = view->table;
     if (!atomic_load(&table->retired_descriptions)) return (KernelObjectId){0};
     lock(view);
@@ -298,6 +335,7 @@ KernelObjectId kernel_object_take_retired_description(KernelObjects *view) {
     if (head) {
         KernelObjectRecord *record = &table->records[head - 1];
         id = id_of(table, record);
+        if (aux_slot_out) *aux_slot_out = record->aux_slot;
         atomic_store(&table->retired_descriptions, record->next_free);
         free_record(table, record);
     }

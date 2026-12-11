@@ -7,12 +7,13 @@
 // mremap maps, copies and unmaps instead).
 
 #include "window_memory.h"
+#include "abi/guest_abi.h"
 #include "host/posix/errno_map.h"
 #include "core/instance/object.h"
 
 #include <errno.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
+#include "darwin_vm.h"
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,8 +80,15 @@ static GuestWindowHost window_host = {
 // takes from the worker's own address space; a guest that needs more runs in a window. One per host
 // process (`reserved_taken`, under its lock).
 enum { WINDOW_LOW = 0x10000 };
-static const uint64_t reserved_base = UINT64_C(0x8000000000), reserved_size = UINT64_C(8) << 30;
 static int reserved_taken;
+
+#if defined(__aarch64__)
+static uint64_t reserved_base(void) { return guest_abi_aarch64.arena_start; }
+static uint64_t reserved_size(void) { return guest_abi_aarch64.arena_end - guest_abi_aarch64.arena_start; }
+#else
+static uint64_t reserved_base(void) { return guest_abi_x86_64.arena_start; }
+static uint64_t reserved_size(void) { return guest_abi_x86_64.arena_end - guest_abi_x86_64.arena_start; }
+#endif
 
 static int window_host_init(void) {
     long page = sysconf(_SC_PAGESIZE);
@@ -106,25 +114,28 @@ int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size) {
     int error = window_host_init();
     if (error) return error;
     // Only where the host has nothing.
-    if (reserved_taken || host_reserve_at((uintptr_t)reserved_base, reserved_size)) return -LINUX_ENOMEM;
+    if (reserved_taken || host_reserve_at((uintptr_t)reserved_base(), reserved_size())) return -LINUX_ENOMEM;
     reserved_taken = 1;
-    set_up(space, DARWIN_SPACE_RESERVED, reserved_base, reserved_base + reserved_size, reserved_base + reserved_size);
+    set_up(space, DARWIN_SPACE_RESERVED, reserved_base(), reserved_base() + reserved_size(),
+           reserved_base() + reserved_size());
     return 0;
 }
 
 // Only the kind changes: what owns the space, and the files it keeps, stay.
 void darwin_space_fit(DarwinGuestSpace *space, int fixed) {
+    if (space->kind == DARWIN_SPACE_RESERVED && space->size) return; // owned in-process clone
     int reserve = space->snapshots && !fixed;
     if (space->kind == DARWIN_SPACE_RESERVED && !reserve) {
-        host_release((uintptr_t)reserved_base, reserved_size);
+        host_release((uintptr_t)reserved_base(), reserved_size());
         reserved_taken = 0;
         space->kind = DARWIN_SPACE_HOST;
         space->low = space->high = space->top = space->next = 0;
     } else if (space->kind == DARWIN_SPACE_HOST && reserve) {
         // Not where the host has memory of its own, or another space of this host process has it.
-        if (window_host_init() || reserved_taken || host_reserve_at((uintptr_t)reserved_base, reserved_size)) return;
+        if (window_host_init() || reserved_taken || host_reserve_at((uintptr_t)reserved_base(), reserved_size())) return;
         reserved_taken = 1;
-        set_up(space, DARWIN_SPACE_RESERVED, reserved_base, reserved_base + reserved_size, reserved_base + reserved_size);
+        set_up(space, DARWIN_SPACE_RESERVED, reserved_base(), reserved_base() + reserved_size(),
+               reserved_base() + reserved_size());
     }
 }
 
@@ -156,11 +167,45 @@ int darwin_space_init_like(DarwinGuestSpace *space, const DarwinGuestSpace *mode
     switch (model->kind) {
     case DARWIN_SPACE_LINEAR: return darwin_space_init_linear(space, page, model->size);
     case DARWIN_SPACE_CHUNKED: return darwin_space_init_chunked(space, page, model->shift, model->arena);
+    case DARWIN_SPACE_RESERVED: {
+        // An in-process clone of the checkpoint reservation (e.g. hv_aarch64 fork): same guest
+        // virtual range [reserved_base(), +reserved_size()) backed by its own host reservation,
+        // so guest pointers stay identical across parent and child while Stage-1 MMU isolates them.
+        darwin_space_init(space, page);
+        int error = window_host_init();
+        if (error) return error;
+        uint64_t rbase = reserved_base(), rsize = reserved_size();
+        uintptr_t backing = host_reserve(rsize, GUEST_WINDOW_ALIGN);
+        if (!backing) return -LINUX_ENOMEM;
+        space->window.view = (GuestWindow){
+            .base = backing - (uintptr_t)rbase,
+            .size = rbase + rsize,
+        };
+        space->window.host = &window_host;
+        space->size = (uint64_t)backing; // non-zero marks an owned host backing for destroy
+        space->snapshots = model->snapshots;
+        set_up(space, DARWIN_SPACE_RESERVED, rbase, rbase + rsize, rbase + rsize);
+        return 0;
+    }
     default: darwin_space_init(space, page); return -LINUX_ENOTSUP;
     }
 }
 
 void darwin_space_destroy(DarwinGuestSpace *space) {
+    if (space->kind == DARWIN_SPACE_RESERVED && space->size) {
+        kernel_objects_forget(&space->memory);
+        free(space->memory.regions);
+        space->memory.regions = NULL;
+        space->memory.region_count = 0;
+        space->memory.stack = (GuestRegion){0};
+        space->memory.window = NULL;
+        darwin_advice_release(&space->advice);
+        host_release((uintptr_t)space->size, reserved_size());
+        space->size = 0;
+        space->window = (GuestWindowTables){0};
+        space->kind = DARWIN_SPACE_HOST;
+        return;
+    }
     if (space->kind != DARWIN_SPACE_LINEAR && space->kind != DARWIN_SPACE_CHUNKED) return;
     // What the guest mapped goes with the window's reservations: only the objects its regions name
     // are let go of here.
@@ -182,7 +227,9 @@ int darwin_space_forked(DarwinGuestSpace *child, const DarwinGuestSpace *parent)
 
 int darwin_space_managed(const DarwinGuestSpace *space) { return space->kind != DARWIN_SPACE_HOST; }
 
-int darwin_space_identity(const DarwinGuestSpace *space) { return space->kind == DARWIN_SPACE_RESERVED; }
+int darwin_space_identity(const DarwinGuestSpace *space) {
+    return space->kind == DARWIN_SPACE_RESERVED && !space->size;
+}
 
 const GuestWindow *darwin_space_window(const DarwinGuestSpace *space) {
     return guest_window_active(&space->window.view) ? &space->window.view : NULL;

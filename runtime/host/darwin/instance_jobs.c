@@ -1,4 +1,5 @@
 #include "instance_jobs.h"
+#include "host_abilities.h"
 #include "../posix/ipc.h"
 #include "../posix/dialer_host.h"
 #include "core/net/egress.h"
@@ -9,7 +10,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <libproc.h>
 #include <limits.h>
 #include <mach/mach_time.h>
 #include <os/os_sync_wait_on_address.h>
@@ -25,19 +25,6 @@
 #include <sys/sysctl.h>
 #include <sys/un.h>
 #include <unistd.h>
-
-struct InstancePty {
-    InstancePty *next;
-    uint32_t id;
-    int lifetime, locked;
-    char path[PATH_MAX];
-};
-
-struct InstanceGuardedHold {
-    InstanceGuardedHold *next;
-    int64_t id;
-    int watch;
-};
 
 struct InstanceExitWatch {
     InstanceExitWatch *next;
@@ -63,7 +50,7 @@ static void jobs_exit(InstanceJobs *instance, int32_t pid) {
     kernel_ptable_exit(&instance->table, pid, 0);
     kernel_ptable_discard(&instance->table, pid);
     ++instance->death_epoch;
-    if (instance->restoring == pid) instance->restoring = 0;
+    if (instance->restoring == pid || instance->restoring == -1) instance->restoring = 0;
 }
 
 int instance_job_call(int broker, JobRequest request, int argument, JobReply *reply, int *file) {
@@ -74,20 +61,7 @@ int instance_job_call(int broker, JobRequest request, int argument, JobReply *re
 }
 
 static int child_cpu_times(pid_t child, int include_children, DarwinChildCpuTimes *times) {
-    struct rusage_info_v1 sample;
-    if (proc_pid_rusage(child, RUSAGE_INFO_V1, (rusage_info_t *)&sample)) return errno;
-    mach_timebase_info_data_t scale;
-    if (mach_timebase_info(&scale) != KERN_SUCCESS || !scale.denom) return EIO;
-    // libproc reports CPU time in Mach absolute-time units, including for zombies.
-    __uint128_t user = sample.ri_user_time;
-    __uint128_t system = sample.ri_system_time;
-    if (include_children) {
-        user += sample.ri_child_user_time;
-        system += sample.ri_child_system_time;
-    }
-    *times = (DarwinChildCpuTimes){.user_ns = (uint64_t)(user * scale.numer / scale.denom),
-                                    .system_ns = (uint64_t)(system * scale.numer / scale.denom)};
-    return 0;
+    return darwin_host_child_cpu_times(child, include_children, &times->user_ns, &times->system_ns);
 }
 
 int darwin_child_cpu_times(int broker, pid_t child, DarwinChildCpuTimes *times) {
@@ -160,7 +134,7 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
 static void start_dials(InstanceJobs *jobs, const char *egress);
 
 int instance_jobs_init(InstanceJobs *instance, const char *egress) {
-    *instance = (InstanceJobs){.events = kqueue(), .next_terminal = 1, .shared_fd = -1};
+    *instance = (InstanceJobs){.events = kqueue(), .shared_fd = -1};
     if (instance->events < 0) return errno;
     if (fcntl(instance->events, F_SETFD, FD_CLOEXEC)) return errno;
     instance->records = calloc(1, sizeof(*instance->records));
@@ -176,25 +150,7 @@ int instance_jobs_init(InstanceJobs *instance, const char *egress) {
     return 0;
 }
 
-static void close_pty(InstancePty **entry) {
-    InstancePty *terminal = *entry;
-    *entry = terminal->next;
-    close(terminal->lifetime);
-    free(terminal);
-}
-
-static int64_t remove_guarded_hold(InstanceGuardedHold **entry) {
-    InstanceGuardedHold *hold = *entry;
-    int64_t id = hold->id;
-    *entry = hold->next;
-    close(hold->watch);
-    free(hold);
-    return id;
-}
-
 void instance_jobs_destroy(InstanceJobs *instance) {
-    while (instance->terminals) close_pty(&instance->terminals);
-    while (instance->guarded_holds) remove_guarded_hold(&instance->guarded_holds);
     while (instance->exit_watches) {
         InstanceExitWatch *watch = instance->exit_watches;
         instance->exit_watches = watch->next;
@@ -316,56 +272,14 @@ void instance_jobs_dial_step(InstanceJobs *jobs, uintptr_t socket) {
     if (jobs->dials) kernel_dialer_step(&jobs->dials->dialer, socket);
 }
 
-static InstanceGuardedHold **guarded_hold(InstanceJobs *jobs, int64_t id) {
-    InstanceGuardedHold **entry = &jobs->guarded_holds;
-    while (*entry && (*entry)->id != id) entry = &(*entry)->next;
-    return entry;
-}
-
-static int guard_hold(InstanceJobs *jobs, int64_t id, int64_t *lifetime) {
-    InstanceGuardedHold *hold = malloc(sizeof(*hold));
-    if (!hold) return -LINUX_ENOMEM;
-    int pipe_fds[2] = {-1, -1};
-    struct kevent change;
-    int error = 0;
-    if (pipe(pipe_fds) || fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC) ||
-        fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC)) error = errno;
-    if (!error) {
-        EV_SET(&change, (uintptr_t)pipe_fds[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
-        if (kevent(jobs->events, &change, 1, NULL, 0, NULL)) error = errno;
-    }
-    if (error) {
-        if (pipe_fds[0] >= 0) close(pipe_fds[0]);
-        if (pipe_fds[1] >= 0) close(pipe_fds[1]);
-        free(hold);
-        return -linux_errno_from_posix(error);
-    }
-    *hold = (InstanceGuardedHold){.next = jobs->guarded_holds, .id = id, .watch = pipe_fds[0]};
-    jobs->guarded_holds = hold;
-    *lifetime = pipe_fds[1];
-    return 0;
-}
-
 void instance_jobs_broker(InstanceJobs *jobs, const KernelBrokerRequest *request, int reply, int argument) {
     KernelBrokerReply response = {.error = -LINUX_ENOSYS, .handle = -1};
     int64_t handle = -1;
     pid_t sender;
     socklen_t size = sizeof(sender);
     if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &size)) response.error = -LINUX_EPERM;
-    else if (request->operation != KERNEL_BROKER_IMPORT) {
-        KernelBrokerRequest shared = *request;
-        if (shared.operation == KERNEL_BROKER_HOLD_GUARDED) shared.operation = KERNEL_BROKER_HOLD;
-        kernel_broker_serve(&broker_host, jobs, jobs->holds, sender, &shared, sizeof(shared), argument, &response, &handle);
-        if (!response.error && request->operation == KERNEL_BROKER_HOLD_GUARDED) {
-            response.error = guard_hold(jobs, response.handle, &handle);
-            if (response.error) kernel_broker_hold_release(jobs->holds, &broker_host, jobs, response.handle);
-        }
-        if (!response.error && (shared.operation == KERNEL_BROKER_RELEASE ||
-            (shared.operation == KERNEL_BROKER_FETCH && shared.reserved == KERNEL_BROKER_FETCH_RELEASE))) {
-            InstanceGuardedHold **entry = guarded_hold(jobs, shared.handle);
-            if (*entry) remove_guarded_hold(entry);
-        }
-    }
+    else if (request->operation != KERNEL_BROKER_IMPORT)
+        kernel_broker_serve(&broker_host, jobs, jobs->holds, sender, request, sizeof(*request), argument, &response, &handle);
     int fd = (int)handle;
     int sent = ipc_send(reply, &response, sizeof(response), &fd, fd >= 0 ? 1 : 0, MSG_DONTWAIT);
     if (fd >= 0) close(fd);
@@ -400,17 +314,6 @@ void instance_jobs_reap(InstanceJobs *instance) {
                 if (watch && (ready[i].fflags & NOTE_EXITSTATUS)) record_exit(watch, &ready[i]);
                 int32_t guest = kernel_ptable_pid_of_host(&instance->table, (int64_t)ready[i].ident);
                 if (guest) jobs_exit(instance, guest);
-            } else if (ready[i].flags & EV_EOF) {
-                InstancePty **entry = &instance->terminals;
-                while (*entry && (*entry)->lifetime != (int)ready[i].ident) entry = &(*entry)->next;
-                if (*entry) {
-                    close_pty(entry);
-                } else {
-                    InstanceGuardedHold **hold = &instance->guarded_holds;
-                    while (*hold && (*hold)->watch != (int)ready[i].ident) hold = &(*hold)->next;
-                    if (*hold) kernel_broker_hold_release(instance->holds, &broker_host, instance,
-                                                         remove_guarded_hold(hold));
-                }
             }
         }
     }
@@ -418,7 +321,7 @@ void instance_jobs_reap(InstanceJobs *instance) {
 
 static int register_process(InstanceJobs *instance, pid_t host, int32_t guest, int32_t creator,
                              unsigned options, uint64_t identity, struct timeval started) {
-    if (host <= 1 || guest <= 1) return EEXIST;
+    if (host <= 1 || guest < 1) return EEXIST;
     if (identity && instance->exit_watch_count == KERNEL_PID_SLOTS) return EAGAIN;
     int32_t added = kernel_ptable_add_child(&instance->table, guest, creator, LINUX_SIGCHLD, host, options);
     if (added < 0) return darwin_error(added);
@@ -446,67 +349,19 @@ static int register_process(InstanceJobs *instance, pid_t host, int32_t guest, i
 }
 
 int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest) {
-    if (instance->restoring) return EBUSY;
-    if (guest) {
+    if (!guest && instance->restoring) return EBUSY;
+    if (guest && !instance->restoring) {
         int32_t member;
         if (kernel_ptable_list(&instance->table, 0, 0, &member, 1)) return EBUSY;
     }
-    int error = register_process(instance, host, guest ? guest : host, 0, 0, 0, (struct timeval){0});
-    if (!error && guest) instance->restoring = guest;
-    return error;
-}
-
-static int open_master(InstanceJobs *instance, int lifetime, int32_t *value, int *file) {
-    if (lifetime < 0) return EINVAL;
-    if (instance->next_terminal > INT32_MAX) return ENOSPC;
-    int fd = posix_openpt(O_RDWR | O_NOCTTY);
-    if (fd < 0) return errno;
-    InstancePty *terminal = NULL;
-    int watch = -1, error;
-    if (grantpt(fd) || unlockpt(fd)) { error = errno; goto failed; }
-    const char *path = ptsname(fd);
-    if (!path) { error = errno; goto failed; }
-    terminal = calloc(1, sizeof(*terminal));
-    if (!terminal) { error = ENOMEM; goto failed; }
-    if (strlen(path) >= sizeof(terminal->path)) { error = ENAMETOOLONG; goto failed; }
-    strcpy(terminal->path, path);
-    watch = fcntl(lifetime, F_DUPFD_CLOEXEC, 0);
-    if (watch < 0) { error = errno; goto failed; }
-    struct kevent change;
-    EV_SET(&change, (uintptr_t)watch, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    if (kevent(instance->events, &change, 1, NULL, 0, NULL)) { error = errno; goto failed; }
-    terminal->next = instance->terminals;
-    terminal->id = instance->next_terminal++;
-    terminal->lifetime = watch;
-    terminal->locked = 1;
-    instance->terminals = terminal;
-    *value = (int32_t)terminal->id;
-    *file = fd;
-    return 0;
-
-failed:
-    if (watch >= 0) close(watch);
-    free(terminal);
-    close(fd);
-    return error;
-}
-
-static InstancePty *find_terminal(InstanceJobs *instance, uint32_t id) {
-    for (InstancePty *term = instance->terminals; term; term = term->next)
-        if (term->id == id) return term;
-    return NULL;
-}
-
-static int matches_terminal(const InstancePty *terminal, int fd, int master) {
-    if (fd < 0) return 0;
-    if (master) {
-        const char *path = ptsname(fd);
-        return path && !strcmp(path, terminal->path);
+    int error = register_process(instance, host, guest > 0 ? guest : host, 0, 0, 0, (struct timeval){0});
+    if (error == EEXIST && guest > 0 && instance->restoring) {
+        // Multi-process session restore: leader already restored SNAPSHOT_PROCESS_TABLE with this
+        // peer's PID; bind the peer's host PID directly.
+        error = darwin_error(kernel_ptable_set_host(&instance->table, guest, host, 0));
     }
-    struct stat supplied, replica;
-    return !fstat(fd, &supplied) && S_ISCHR(supplied.st_mode) &&
-           !stat(terminal->path, &replica) && supplied.st_rdev == replica.st_rdev &&
-           supplied.st_dev == replica.st_dev && supplied.st_ino == replica.st_ino;
+    if (!error && guest && !instance->restoring) instance->restoring = guest;
+    return error;
 }
 
 static int native_child(pid_t parent, pid_t child, struct timeval *started) {
@@ -586,7 +441,6 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         return 0;
     }
     if (request->operation == JOB_CHECKPOINT_RESTORED) {
-        if (instance->restoring != sender) return EINVAL;
         instance->restoring = 0;
         return 0;
     }
@@ -606,38 +460,8 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         if ((uint32_t)request->argument == KERNEL_TCGETS) return darwin_tty_get_mode(argument, &reply->mode);
         return darwin_serial_control(argument, (uint32_t)request->argument, request->target, &reply->value);
     }
-    }
-    if (operation == JOB_TTY_OPEN) return open_master(instance, argument, &reply->value, file);
-    if (operation == JOB_TTY_IDENTIFY) {
-        for (InstancePty *term = instance->terminals; term; term = term->next) {
-            if (!matches_terminal(term, argument, 0)) continue;
-            reply->value = (int32_t)term->id;
-            return 0;
-        }
-        return ENOTTY;
-    }
-    InstancePty *terminal = find_terminal(instance, request->terminal);
-    switch (operation) {
-    case JOB_TTY_PEER: {
-        if (!terminal) return ENOENT;
-        if (terminal->locked) return EIO;
-        if (request->argument < 0 || request->argument > 2) return EINVAL;
-        const int modes[] = {O_RDONLY, O_WRONLY, O_RDWR};
-        *file = open(terminal->path, modes[request->argument] | O_NOCTTY | O_CLOEXEC);
-        return *file < 0 ? errno : 0;
-    }
-    case JOB_TTY_LOCK:
-        if (!terminal || !matches_terminal(terminal, argument, 1)) return ENOTTY;
-        terminal->locked = request->argument != 0;
-        return 0;
-    case JOB_TTY_SET_SIZE: case JOB_TTY_GET_MODE: case JOB_TTY_SET_MODE: case JOB_TTY_BYTES:
-        if (!terminal || !matches_terminal(terminal, argument, request->target)) return ENOTTY;
-        if (operation == JOB_TTY_GET_MODE) return darwin_tty_get_mode(argument, &reply->mode);
-        if (operation == JOB_TTY_SET_MODE) return darwin_tty_set_mode(argument, &request->mode, TCSANOW);
-        if (operation == JOB_TTY_BYTES) return ioctl(argument, FIONREAD, &reply->value) ? errno : 0;
-        _Static_assert(sizeof(struct winsize) == sizeof(request->window), "PTY window layout");
-        return ioctl(argument, TIOCSWINSZ, request->window) ? errno : 0;
-    default: return EINVAL;
+    default:
+        return EINVAL;
     }
 }
 

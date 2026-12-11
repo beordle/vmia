@@ -9,6 +9,7 @@
 
 #include "darwin_file.h"
 #include "host/posix/errno_map.h"
+#include "core/fs/imagefs.h"
 #include "core/task/task.h"
 
 static int protection(unsigned access) {
@@ -125,13 +126,11 @@ static int map(const MmSpace *space, uint64_t start, uint64_t size, unsigned acc
     if (start < space->low || start >= space->high || size > space->high - start) return -LINUX_ENOMEM;
     if (offset > INT64_MAX) return -LINUX_EOVERFLOW;
     const DarwinX86Memory *address_space = space->context;
-    const MmSpace *arena = &address_space->space;
     uint64_t end = start + size;
-    int arena_range = reserved(start, end, arena->low, arena->high);
     int fixed_range = reserved(start, end, address_space->fixed_start,
                                address_space->fixed_start + address_space->fixed_size);
-    if (arena_range < 0 || fixed_range < 0) return -LINUX_ENOMEM;
-    int outside = !arena_range && !fixed_range;
+    if (fixed_range < 0) return -LINUX_ENOMEM;
+    int outside = !fixed_range;
     if (outside) {
         if (!(flags & MM_REPLACE) && !mm_range_free(space->memory, start, size)) return -LINUX_EEXIST;
         uint64_t stopped;
@@ -141,7 +140,28 @@ static int map(const MmSpace *space, uint64_t start, uint64_t size, unsigned acc
             return error;
         }
     }
-    int live_file = source && !(flags & MM_SHARED);
+    if (source && source->contents) {
+        int prot = protection(access);
+        void *mapped = mmap((void *)(uintptr_t)start, size, PROT_READ | PROT_WRITE,
+                            MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mapped == MAP_FAILED) {
+            int error = -linux_errno_from_posix(errno);
+            if (outside) visit_holes(space->memory, start, end, 0, NULL);
+            return error;
+        }
+        if (offset < source->length) {
+            size_t take = (size_t)(source->length - offset < size ? source->length - offset : size);
+            memcpy(mapped, (const unsigned char *)source->contents + offset, take);
+        }
+        if (prot != (PROT_READ | PROT_WRITE) && mprotect(mapped, size, prot) != 0) {
+            int error = -linux_errno_from_posix(errno);
+            if (outside) visit_holes(space->memory, start, end, 0, NULL);
+            else (void)mmap((void *)(uintptr_t)start, size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+            return error;
+        }
+        return 0;
+    }
+    int live_file = source && !(flags & MM_SHARED) && !address_space->loading_image;
     int map_flags = MAP_FIXED | (flags & MM_SHARED || live_file ? MAP_SHARED : MAP_PRIVATE) |
                     (source ? 0 : MAP_ANON);
     int prot = protection(access);
@@ -162,13 +182,11 @@ static int map(const MmSpace *space, uint64_t start, uint64_t size, unsigned acc
 
 static int unmap(const MmSpace *space, uint64_t start, uint64_t size) {
     const DarwinX86Memory *address_space = space->context;
-    const MmSpace *arena = &address_space->space;
     uint64_t end = start + size;
-    int arena_range = reserved(start, end, arena->low, arena->high);
     int fixed_range = reserved(start, end, address_space->fixed_start,
                                address_space->fixed_start + address_space->fixed_size);
-    if (arena_range < 0 || fixed_range < 0) return -LINUX_EINVAL;
-    if (arena_range || fixed_range) return map(space, start, size, 0, 0, NULL, 0);
+    if (fixed_range < 0) return -LINUX_EINVAL;
+    if (fixed_range) return map(space, start, size, 0, 0, NULL, 0);
     for (size_t i = 0; i < space->memory->region_count; ++i) {
         GuestRegion region = space->memory->regions[i];
         uint64_t low = region.start.value, high = low + region.size;
@@ -231,7 +249,9 @@ static int advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t 
     return 0;
 }
 
-static const MmHost darwin_host = {.map = map, .unmap = unmap, .protect = protect, .advise = advise};
+static const MmHost darwin_host = {
+    .map = map, .unmap = unmap, .protect = protect, .advise = advise, .file_granule = 4096,
+};
 
 // Discover the translated task's shared region to keep fixed-address allocation probes
 // within the virtual address space available to the guest.
@@ -255,25 +275,11 @@ static uint64_t guest_address_limit(void) {
 }
 
 int darwin_x86_memory_init(DarwinX86Memory *address_space, GuestMemory *memory) {
-    // Leave room near the image for the shadow engine's code banks.
-    const size_t size = 512u << 20;
-    uint64_t start = 0;
-    for (size_t i = 0; i < 32; ++i) {
-        mach_vm_address_t candidate = MM_ARENA_PROGRAMS + i * (UINT64_C(1) << 30);
-        if (!mach_vm_allocate(mach_task_self(), &candidate, size, VM_FLAGS_FIXED)) {
-            start = candidate;
-            break;
-        }
-    }
-    if (!start) return -LINUX_ENOMEM;
-    if (mprotect((void *)(uintptr_t)start, size, PROT_NONE)) {
-        int error = -linux_errno_from_posix(errno);
-        munmap((void *)(uintptr_t)start, size);
-        return error;
-    }
+    uint64_t limit = guest_address_limit();
+    if (limit < MM_ARENA_END) return -LINUX_ENOMEM;
     *address_space = (DarwinX86Memory){
-        .user_limit = guest_address_limit(),
-        .space = {.memory = memory, .low = start, .high = start + size, .use_window_arena = 1,
+        .user_limit = limit,
+        .space = {.memory = memory, .low = MM_ARENA, .high = MM_ARENA_END, .use_window_arena = 0,
                   .map_32bit_limit = UINT64_C(0x80000000), .host = &darwin_host, .context = address_space},
     };
     return 0;
@@ -289,28 +295,17 @@ void darwin_x86_memory_destroy(DarwinX86Memory *address_space) {
     }
     uint64_t fixed_start = address_space->fixed_start;
     uint64_t fixed_end = fixed_start + address_space->fixed_size;
-    unsigned fixed_index = fixed_start > space->low;
-    uint64_t reserved_start[2], reserved_end[2];
-    reserved_start[fixed_index] = fixed_start;
-    reserved_end[fixed_index] = fixed_end;
-    reserved_start[!fixed_index] = space->low;
-    reserved_end[!fixed_index] = space->high;
     for (size_t i = 0; i < memory->region_count; ++i) {
         GuestRegion region = memory->regions[i];
         uint64_t start = region.start.value, end = start + region.size;
-        // Region bookkeeping can coalesce adjacent mappings across reservation boundaries.
-        for (size_t j = 0; j < 2 && start < end; ++j) {
-            if (!reserved(start, end, reserved_start[j], reserved_end[j])) continue;
-            if (start < reserved_start[j])
-                munmap((void *)(uintptr_t)start, reserved_start[j] - start);
-            start = reserved_end[j];
+        if (fixed_end > fixed_start && reserved(start, end, fixed_start, fixed_end)) {
+            if (start < fixed_start) munmap((void *)(uintptr_t)start, fixed_start - start);
+            start = fixed_end;
         }
         if (start < end) munmap((void *)(uintptr_t)start, end - start);
     }
     if (address_space->fixed_size)
         munmap((void *)(uintptr_t)address_space->fixed_start, address_space->fixed_size);
-    if (space->high > space->low)
-        munmap((void *)(uintptr_t)space->low, space->high - space->low);
     free(memory->regions);
     *memory = (GuestMemory){.page_size = memory->page_size};
     *address_space = (DarwinX86Memory){0};
@@ -320,6 +315,23 @@ static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const 
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(space, args, NULL);
     const GuestFdResource *resource = guest_fd_get(files, (int)(uint32_t)args[4]);
     if (!resource) return -LINUX_EBADF;
+    const void *pack_bytes;
+    size_t pack_size;
+    if (!kernel_imagefs_contents(resource, &pack_bytes, &pack_size)) {
+        MmSource copy = {.host_file = -1, .contents = pack_bytes, .length = pack_size};
+        return mm_map(space, args, &copy);
+    }
+    if (kernel_imagefs_is_file(resource)) {
+        unsigned char *slice = NULL;
+        size_t slice_len = 0;
+        int err = kernel_imagefs_read_slice(resource, args[5], (size_t)args[1], &slice, &slice_len);
+        if (err) return err;
+        uint64_t zero_off[6] = {args[0], args[1], args[2], args[3], args[4], 0};
+        MmSource copy = {.host_file = -1, .contents = slice, .length = slice_len};
+        int64_t res = mm_map(space, zero_off, &copy);
+        free(slice);
+        return res;
+    }
     int fd = darwin_file_mappable(resource);
     // A file whose bytes are a host memory object (a perf event's ring) maps the object.
     // Where the file's bytes are in the object: unchanged for most, one of several objects for some
@@ -352,16 +364,6 @@ int darwin_x86_mmap_noreplace_collision(const DarwinX86Memory *address_space, co
     return mm_mmap_noreplace_collision(&full, args);
 }
 
-// Where a mapping that names no place goes: the ELF arena close to the shadow code banks, and larger
-// ones in another part of the address space, reserved from the host as each mapping is placed.
-static MmSpace overflow_window(const DarwinX86Memory *address_space) {
-    MmSpace overflow = guest_address_window(address_space);
-    overflow.low = address_space->space.high + (UINT64_C(1) << 31);
-    uint64_t overflow_end = overflow.low + (UINT64_C(1) << 36);
-    if (overflow_end < overflow.high) overflow.high = overflow_end;
-    return overflow;
-}
-
 int64_t darwin_x86_map(DarwinX86Memory *address_space, const GuestFdTable *files, const uint64_t args[6]) {
     const MmSpace *space = &address_space->space;
     MmSpace full = guest_address_window(address_space);
@@ -384,12 +386,7 @@ int64_t darwin_x86_map(DarwinX86Memory *address_space, const GuestFdTable *files
         if (result != -LINUX_ENOMEM) return result;
     }
 #endif
-    int64_t result = map_guest(space, files, args);
-    if (result == -LINUX_ENOMEM) {
-        MmSpace overflow = overflow_window(address_space);
-        result = map_guest(&overflow, files, args);
-    }
-    return result;
+    return map_guest(space, files, args);
 }
 
 int64_t darwin_x86_remap(DarwinX86Memory *address_space, const uint64_t args[6]) {
@@ -398,7 +395,7 @@ int64_t darwin_x86_remap(DarwinX86Memory *address_space, const uint64_t args[6])
     if (args[3] & MREMAP_FIXED_LINUX) return mm_remap(&full, args);
     int low_mapping = args[0] < full.map_32bit_limit;
     MmSpace resize = low_mapping ? full : address_space->space;
-    resize.high = low_mapping ? full.map_32bit_limit : overflow_window(address_space).high;
+    if (low_mapping) resize.high = full.map_32bit_limit;
     return mm_remap(&resize, args);
 }
 

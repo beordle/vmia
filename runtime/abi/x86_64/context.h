@@ -21,6 +21,7 @@ struct GuestContext {
     uint64_t trapno, error, cr2; // synchronous fault details for Linux's sigcontext
     uint16_t cs, ss, fs, gs;
     int compat_mode; // the backend accepts compatibility-mode signal contexts
+    uint32_t compat_tls[3][3]; // Linux i386 set_thread_area GDT entries 12..14: base, limit, flags
 };
 
 // Copies `from` into `to`, which keeps its own XSAVE area, as large as `from`'s.

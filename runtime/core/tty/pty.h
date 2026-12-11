@@ -17,12 +17,19 @@
 #include "core/event/wake.h"
 #include "core/fd/fd_table.h"
 #include "core/instance/instance_limits.h"
+#include "core/instance/slot_pool.h"
 #include "core/tty/line.h"
 
 #include <stdint.h>
 
+#include "core/instance/instance_limits.h"
+
+#ifndef HOST_PTYS
+#define HOST_PTYS 64
+#endif
+
 enum {
-    KERNEL_PTYS = 64, // pseudo-terminals at once in one instance: /dev/ptmx fails with ENOSPC beyond
+    KERNEL_PTYS = HOST_PTYS, // pseudo-terminals at once in one instance: /dev/ptmx fails with ENOSPC beyond
     KERNEL_PTS_MAJOR = 136,
     KERNEL_PTMX_MAJOR = 5,
     KERNEL_PTMX_MINOR = 2,
@@ -42,6 +49,7 @@ typedef struct {
 typedef struct {
     uint8_t used;
     uint8_t locked;        // TIOCSPTLCK: the replica does not open
+    uint8_t packet;        // TIOCPKT: master reads prepend a 1-byte packet header (TIOCPKT_DATA = 0)
     uint8_t master_closed; // the master's last description is gone: the replica is hung up
     uint8_t replica_opened;
     uint32_t replicas; // open descriptions of the replica
@@ -54,13 +62,17 @@ typedef struct {
 // In the instance's shared memory (core/instance/instance.h). Pointer-free; zeroed is empty.
 typedef struct {
     _Atomic uint32_t lock;
-    uint32_t ends_used;
-    KernelPtyEnd ends[KERNEL_OBJECTS];
+    KERNEL_SLOT_POOL_STORAGE(end_pool, KERNEL_PTY_ENDS);
+    KernelPtyEnd ends[KERNEL_PTY_ENDS];
     KernelPty ptys[KERNEL_PTYS];
 } KernelPtyArea;
 
 struct Instance;
 struct KernelTask;
+struct KernelSnapshotFileKind;
+struct KernelSnapshotRestore;
+
+extern const struct KernelSnapshotFileKind kernel_pty_snapshot_kind;
 
 // The terminal id of /dev/pts/N (its device number as Linux encodes it, new_encode_dev).
 uint32_t kernel_pty_id(uint32_t number);
@@ -92,6 +104,10 @@ void kernel_pty_reap(struct Instance *instance);
 // typed, what it reads is the screen, and its release hangs the session up. 0 or a negative errno.
 int kernel_pty_console(struct KernelTask *task, GuestFdTable *table, unsigned cols, unsigned rows,
                        GuestFileDescription **master);
+// If guest fd 0, 1, or 2 of `table` refers to a restored pseudo-terminal replica with no live master
+// in `instance`, creates and returns a new nonblocking master end in *master so the host bridge can
+// re-attach to the restored console. Sets *master = NULL and returns 0 when no such replica exists.
+int kernel_pty_attach_console(struct Instance *instance, GuestFdTable *table, GuestFileDescription **master);
 // TIOCSWINSZ on a master: the new window size, and SIGWINCH to the foreground group when it changed.
 int kernel_pty_resize(const GuestFdResource *master, unsigned cols, unsigned rows);
 
@@ -101,5 +117,9 @@ size_t kernel_pty_list(struct Instance *instance, uint32_t *numbers, size_t capa
 int kernel_pty_stat(struct Instance *instance, uint32_t number, KernelStat *out);
 void kernel_ptmx_stat(KernelStat *out);
 int kernel_pty_describe(const GuestFdResource *resource, char *out, size_t cap);
+
+// Snapshot support (core/snapshot/snapshot.h, KERNEL_SNAPSHOT_FILE_PTY).
+struct KernelSnapshotFileKind;
+extern const struct KernelSnapshotFileKind kernel_pty_snapshot_kind;
 
 #endif

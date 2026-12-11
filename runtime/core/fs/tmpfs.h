@@ -26,6 +26,7 @@
 #include "core/fd/files.h"
 #include "../host_sync.h"
 #include "core/instance/instance_limits.h"
+#include "core/instance/slot_pool.h"
 #include "../types.h"
 #include "core/event/waiter.h"
 
@@ -37,12 +38,22 @@ struct SnapshotWriter;
 struct SnapshotReader;
 struct GuestMemory;
 
+#include "core/instance/instance_limits.h"
+#include "core/instance/slot_pool.h"
+
+#ifndef HOST_TMPFS_NODES
+#define HOST_TMPFS_NODES 16384
+#endif
+#ifndef HOST_TMPFS_ENTRIES
+#define HOST_TMPFS_ENTRIES 16384
+#endif
+
 enum {
     // Nodes and names of every tmpfs of one instance together: ENOSPC beyond, as Linux's
     // nr_inodes. The default /dev/shm, /tmp on Windows and the Windows rootfs overlay's upper layer
     // share them.
-    KERNEL_TMPFS_NODES = 16384,
-    KERNEL_TMPFS_ENTRIES = 16384,
+    KERNEL_TMPFS_NODES = HOST_TMPFS_NODES,
+    KERNEL_TMPFS_ENTRIES = HOST_TMPFS_ENTRIES,
     // tmpfs mounts of one store, each by its name (kernel_tmpfs_attach).
     KERNEL_TMPFS_MOUNTS = 8,
     KERNEL_TMPFS_MOUNT_NAME = 32,
@@ -124,7 +135,8 @@ typedef struct KernelTmpStore {
     KernelTmpMount mounts[KERNEL_TMPFS_MOUNTS];
     KernelTmpNodeRecord nodes[KERNEL_TMPFS_NODES];
     KernelTmpEntryRecord entries[KERNEL_TMPFS_ENTRIES];
-    KernelTmpDescription descriptions[KERNEL_OBJECTS]; // by object ID index
+    KERNEL_SLOT_POOL_STORAGE(description_pool, KERNEL_TMPFS_DESCRIPTIONS);
+    KernelTmpDescription descriptions[KERNEL_TMPFS_DESCRIPTIONS];
 } KernelTmpStore;
 
 // Formats zeroed memory as an empty store: it touches only the header, so that the records cost
@@ -248,6 +260,10 @@ int kernel_tmpfs_snapshot_restore(KernelTmpFs *fs, struct SnapshotReader *in);
 // The restore is over (its files are open again): the restored nodes no name leads to and no
 // file holds go.
 void kernel_tmpfs_snapshot_finish(KernelTmpFs *fs);
+// An unlinked, writable anonymous regular file in tmpfs (used to restore unlinked open host files
+// from a snapshot). Returns 0 on success or a negative Linux errno.
+int kernel_tmpfs_unlinked_create(struct Instance *instance, const void *bytes, size_t size, uint32_t mode,
+                                 unsigned flags, int64_t offset, GuestFdResource *out);
 
 // Whether `resource` is an open file of a tmpfs: its mount's name, its inode, its offset and its
 // open flags. 0, or -LINUX_ENOENT.

@@ -1,0 +1,58 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "core/instance/instance.h"
+#include "core/snapshot/session_coord.h"
+#include "core/snapshot/snapshot.h"
+
+// Shared POSIX multi-host-process session snapshot coordination (leader and peer).
+// Used by both host/darwin/snapshot_gate.c and worker/linux_x86_64.c to drive
+// Instance.snapshot_coord (KernelSnapshotCoord) without duplicating the protocol.
+
+// Collects all live guest PIDs in `inst->processes`, placing `leader_pid` at index 0.
+// Returns 0 on success, or -1 if the instance has more than SNAPSHOT_SESSION_LIMIT live processes.
+int posix_snapshot_collect_live_pids(Instance *inst, int32_t leader_pid, uint32_t pids[SNAPSHOT_SESSION_LIMIT],
+                                     unsigned *count_out);
+
+// Leader Phase 1 (FREEZING -> all peers FROZEN) and Phase 2 (CAPTURING -> all peers CAPTURED).
+// Returns 0 on success, or a negative Linux errno on failure (with `err_msg` populated).
+int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *pids, unsigned count, char *err_msg,
+                                  size_t err_cap);
+
+// Leader: fetches a captured peer's snapshot image from the broker into `out_buf`.
+// Returns 0 on success, or a negative Linux errno on failure (with `err_msg` populated).
+int posix_snapshot_leader_fetch_peer(Instance *inst, unsigned member_index, SnapshotBuffer *out_buf, char *err_msg,
+                                     size_t err_cap);
+
+// Leader: commits the session snapshot so frozen peers exit cleanly.
+void posix_snapshot_leader_commit(Instance *inst);
+
+// Leader: aborts an in-flight multi-process snapshot, waits for peers to resume, releases broker
+// handles, and resets coordinator state to SNAPSHOT_COORD_IDLE.
+void posix_snapshot_leader_abort(Instance *inst, unsigned count);
+
+// Host-specific callbacks for a peer worker participating in a multi-process snapshot.
+typedef struct PosixSnapshotPeerOps {
+    // Called after the peer's guest threads are frozen (optional; may be NULL).
+    void (*after_freeze)(void *opaque, KernelProcess *process);
+    // Populates `save` and `memory` for `kernel_snapshot_capture` (required).
+    // Returns NULL on success, or a human-readable refusal reason on failure.
+    const char *(*prepare)(void *opaque, KernelSnapshotSave *save, MmSpace *memory);
+    // Called when the leader commits the snapshot and the peer must terminate (optional; defaults to _exit(0)).
+    void (*on_commit)(void *opaque);
+} PosixSnapshotPeerOps;
+
+// Peer watcher loop: waits on `process->instance->snapshot_coord` and participates in every
+// leader-initiated multi-process snapshot epoch until the peer process exits.
+void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOps *ops, void *opaque);
+
+// Multi-process restore barrier run after `kernel_snapshot_restore_source()` for each member.
+// On failure (`restore_error != 0`), signals failure to the session coordinator and returns `restore_error`.
+// For the leader (`member_idx == 0`), waits for all peers, finalizes session tmpfs and shared handles,
+// releases `restore`, invokes optional `on_leader_ready`, and releases peers via `leader_go`.
+// For peers (`member_idx > 0`), records host PID in `inst->processes` and waits for `leader_go`.
+int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore *restore, unsigned member_idx,
+                                          unsigned member_count, int restore_error,
+                                          void (*on_leader_ready)(void *opaque), void *opaque);

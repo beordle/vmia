@@ -16,7 +16,9 @@ const char vmia_usage[] =
     "       vmia restore [OPTIONS] [--remap /GUEST]... FILE\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
     "       vmia import ARCHIVE [default]\n"
-    "       vmia images | pull | commit | device ...\n"
+    "       vmia pull [default|alpine|OCI_REF [NAME]] [--mirror HOST]\n"
+    "       vmia oci2html IMAGE -o OUT.html [--template VMIAHTML1 | --pack-only]\n"
+    "       vmia images | commit | device ...\n"
     "\n"
     "Options of run and shell (restore takes those that describe the host, not the program):\n"
     "  --name NAME                 the name exec, snapshot and stop find the instance by\n"
@@ -31,6 +33,7 @@ const char vmia_usage[] =
     "  --user UID[:GID], --allow-setuid\n"
     "  --platform linux/amd64|linux/arm64\n"
     "  --cpu BASELINE|host         the CPU the guest is shown\n"
+    "  --engine auto|hv|shadow     execution engine (default: auto)\n"
     "  --insn-policy POLICY        what becomes of instructions that reveal the host\n"
     "  --egress direct|deny|socks5://HOST:PORT|http://HOST:PORT|wss://WISP_RELAY/\n"
     "  --dns RULES                 what becomes of the guest's DNS queries\n"
@@ -80,18 +83,23 @@ static const Option options[] = {
     {"--allow-setuid", FOR_RUN, 0, false},
     {"--platform", FOR_RUN, 1, false},
     {"--cpu", FOR_RUN, 1, false},
+    {"--engine", FOR_RUN | FOR_RESTORE, 1, false},
     {"--insn-policy", FOR_RUN | FOR_RESTORE, 1, false},
     {"--egress", FOR_RUN | FOR_RESTORE, 1, false},
     {"--dns", FOR_RUN | FOR_RESTORE, 1, false},
     {"-p", FOR_RUN | FOR_RESTORE, 1, false},
     {"--gui", FOR_RUN | FOR_RESTORE, 1, true},
-    {"--gpu", FOR_RUN, 0, false},
+    {"--gpu", FOR_RUN | FOR_RESTORE, 0, false},
+    {"--no-gpu", FOR_RUN | FOR_RESTORE, 0, false},
     {"--audio", FOR_RUN | FOR_RESTORE, 0, false},
     {"--serial", FOR_RUN | FOR_RESTORE, 2, false},
     {"--sandbox", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--unsafe", FOR_RUN | FOR_RESTORE, 0, false},
     {"--trace", FOR_RUN | FOR_RESTORE, 1, true},
     {"--debug", FOR_RUN | FOR_RESTORE, 1, false},
     {"--remap", FOR_RESTORE, 1, false},
+    {"--lazy", FOR_RESTORE, 0, false},
+    {"--eager", FOR_RESTORE, 0, false},
 };
 
 typedef struct {
@@ -195,15 +203,22 @@ static int apply(const Report *report, const Option *option, char **values, RunS
             return wrong(report, "--platform must be linux/amd64 or linux/arm64");
         spec->platform = value;
     } else if (!strcmp(name, "--cpu")) spec->cpu = value;
+    else if (!strcmp(name, "--engine")) {
+        if (strcmp(value, "auto") && strcmp(value, "hv") && strcmp(value, "shadow"))
+            return wrong(report, "--engine must be auto, hv, or shadow");
+        spec->engine = value;
+    }
     else if (!strcmp(name, "--insn-policy")) spec->insn_policy = value;
     else if (!strcmp(name, "--egress")) spec->egress = value;
     else if (!strcmp(name, "--dns")) spec->dns = value;
     else if (!strcmp(name, "-p")) failed = run_strings_add(&spec->publish, value);
     else if (!strcmp(name, "--gui")) spec->gui = value ? value : "";
-    else if (!strcmp(name, "--gpu")) spec->gpu = true;
+    else if (!strcmp(name, "--gpu")) spec->gpu = RUN_GPU_ON;
+    else if (!strcmp(name, "--no-gpu")) spec->gpu = RUN_GPU_OFF;
     else if (!strcmp(name, "--audio")) spec->audio = true;
     else if (!strcmp(name, "--serial")) failed = run_spec_add_serial(spec, &(RunSerial){values[0], values[1]});
     else if (!strcmp(name, "--sandbox")) spec->sandbox = value;
+    else if (!strcmp(name, "--unsafe")) spec->unsafe = true;
     else if (!strcmp(name, "--trace")) spec->trace = value ? value : "";
     else if (!strcmp(name, "--debug")) {
         if (!strcmp(value, "help")) command->debug_help = true;
@@ -212,7 +227,8 @@ static int apply(const Report *report, const Option *option, char **values, RunS
         // A snapshot's restore takes them as one list with commas between (run_spec_remap).
         if (*value != '/' || strchr(value, ',')) return wrong(report, "--remap: expected an absolute guest path without a comma");
         failed = run_strings_add(&spec->remap, value);
-    }
+    } else if (!strcmp(name, "--lazy")) spec->restore_lazy = true;
+    else if (!strcmp(name, "--eager")) spec->restore_lazy = false;
     return failed ? no_memory(report) : 0;
 }
 
@@ -392,7 +408,7 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
         const char *word;
         VmiaCommandKind kind;
     } passed[] = {{"images", VMIA_IMAGES}, {"pull", VMIA_PULL}, {"import", VMIA_IMPORT},
-                  {"commit", VMIA_COMMIT}, {"device", VMIA_DEVICE}};
+                  {"oci2html", VMIA_OCI2HTML}, {"commit", VMIA_COMMIT}, {"device", VMIA_DEVICE}};
     for (size_t i = 0; i < sizeof(passed) / sizeof(*passed); ++i)
         if (!strcmp(word, passed[i].word)) {
             command->kind = passed[i].kind;

@@ -57,6 +57,8 @@ static size_t mapped_prefix(const GuestMemory *memory, GuestAddress start, size_
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t requested,
                            unsigned required) {
     size_t mapped = mapped_prefix(memory, start, requested, required);
+    if (memory->swap && memory->swap->ready && mapped)
+        (void)memory->swap->ready(memory->swap_context, start.value, mapped);
     if (!(required & GUEST_WRITE) || !memory->paged || !mapped) return mapped;
     return (size_t)guest_paged_own(memory->paged, start.value, mapped);
 }
@@ -81,6 +83,7 @@ size_t guest_memory_piece_prefix(const GuestMemory *memory, GuestAddress start, 
 }
 
 void guest_memory_read(const GuestMemory *memory, uint64_t address, void *out, size_t size) {
+    (void)guest_memory_ready(memory, address, size);
     for (size_t done = 0; done < size;) {
         size_t piece = guest_memory_piece(memory, address + done, size - done);
         memcpy((unsigned char *)out + done, guest_memory_data(memory, address + done), piece);
@@ -97,6 +100,7 @@ static void own_or_die(const GuestMemory *memory, uint64_t address, size_t size)
 }
 
 void guest_memory_write(const GuestMemory *memory, uint64_t address, const void *data, size_t size) {
+    (void)guest_memory_ready(memory, address, size);
     own_or_die(memory, address, size);
     for (size_t done = 0; done < size;) {
         size_t piece = guest_memory_piece(memory, address + done, size - done);
@@ -106,6 +110,7 @@ void guest_memory_write(const GuestMemory *memory, uint64_t address, const void 
 }
 
 void guest_memory_fill(const GuestMemory *memory, uint64_t address, int byte, size_t size) {
+    (void)guest_memory_ready(memory, address, size);
     own_or_die(memory, address, size);
     for (size_t done = 0; done < size;) {
         size_t piece = guest_memory_piece(memory, address + done, size - done);
@@ -115,7 +120,9 @@ void guest_memory_fill(const GuestMemory *memory, uint64_t address, int byte, si
 }
 
 void *guest_memory_span(const GuestMemory *memory, uint64_t address, size_t size) {
-    return guest_memory_piece(memory, address, size) == size ? guest_memory_data(memory, address) : NULL;
+    if (guest_memory_piece(memory, address, size) != size) return NULL;
+    (void)guest_memory_ready(memory, address, size);
+    return guest_memory_data(memory, address);
 }
 
 int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size) {
@@ -139,6 +146,7 @@ size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, cons
         if (!bytes) break;
         size_t count = bytes < size - copied ? (size_t)bytes : size - copied;
         count = guest_memory_piece(memory, dst.value, count); // the backend's copy is of one piece
+        (void)guest_memory_ready(memory, dst.value, count);
         size_t written = exec_copy_out(memory, region, dst, (const unsigned char *)data + copied, count);
         copied += written;
         if (written != count) break;
@@ -150,6 +158,7 @@ int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, si
     size_t size = guest_memory_prefix(memory, (GuestAddress){address}, capacity, GUEST_READ);
     for (size_t done = 0; done < size;) { // piece by piece, up to the NUL
         size_t piece = guest_memory_piece(memory, address + done, size - done);
+        (void)guest_memory_ready(memory, address + done, piece);
         const char *bytes = guest_memory_data(memory, address + done), *end = memchr(bytes, 0, piece);
         size_t take = end ? (size_t)(end - bytes) + 1 : piece;
         memcpy(out + done, bytes, take);

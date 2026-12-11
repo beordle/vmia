@@ -9,6 +9,7 @@
 #include "core/fd/fd_table.h"
 #include "core/guest.h"
 #include "core/host_gpu.h"
+#include "core/snapshot/snapshot.h"
 
 struct Instance;
 
@@ -22,6 +23,16 @@ typedef struct KernelGpu KernelGpu;
 // A GPU whose backend is `host` (copied), for one instance: NULL without memory.
 KernelGpu *kernel_gpu_new(const HostGpu *host);
 void kernel_gpu_free(KernelGpu *gpu);
+// Hot-plug lifecycle: online check, surprise/migration unplug (retires open fds -> -ENODEV,
+// wakes fence waiters, emits DRM uevent), and replug with a fresh host GPU backend.
+int kernel_gpu_online(const KernelGpu *gpu);
+void kernel_gpu_unplug(struct Instance *instance);
+void kernel_gpu_replug(struct Instance *instance, KernelGpu *replacement);
+// Wakes any thread parked in VIRTGPU_WAIT once an asynchronous host fence retires (e.g. WebGPU).
+void kernel_gpu_fence_signal(KernelGpu *gpu);
+
+// Snapshot restoration of a retired GPU render-node descriptor (KERNEL_SNAPSHOT_FILE_GPU).
+extern const KernelSnapshotFileKind kernel_gpu_snapshot_kind;
 
 // An open file of the render node; stat of the node.
 int kernel_gpu_open(struct Instance *instance, unsigned flags, GuestFdResource *out);
@@ -29,6 +40,11 @@ void kernel_gpu_stat(KernelStat *status);
 // Whether `file` is the render node's or a buffer it exported, and its ioctls (descriptors that a
 // PRIME export makes go to `table`).
 int kernel_gpu_file(const GuestFdResource *file);
+// Returns the virtio-gpu resource id if `file` is a PRIME-exported dma-buf, else 0.
+uint32_t kernel_gpu_dmabuf_resource(const GuestFdResource *file);
+// Installs a PRIME dma-buf fd received over SCM_RIGHTS into `table`.
+int kernel_gpu_dmabuf_install_right(struct Instance *instance, GuestFdTable *table,
+                                    uint32_t resource_id, unsigned fd_flags);
 int64_t kernel_gpu_ioctl(const GuestFdResource *file, const GuestMemory *memory, GuestFdTable *table,
                          uint32_t request, uint64_t address);
 

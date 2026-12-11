@@ -157,10 +157,11 @@ static char *cpuinfo(const KernelProcFs *fs, size_t *length) {
     Text text;
     if (!text_start(&text)) return NULL;
     int failed = 0;
-    int aarch64 = fs->machine == GUEST_AARCH64;
-    const char *features = fs->cpu_features ? fs->cpu_features
-                           : aarch64        ? "fp asimd aes pmull sha1 sha2 crc32"
-                                            : "fpu sse sse2 ssse3 sse4_1 sse4_2 popcnt avx";
+    GuestMachine machine = (kernel_current && kernel_current->process) ? kernel_current->process->machine : fs->machine;
+    int aarch64 = machine == GUEST_AARCH64;
+    const char *features = (fs->cpu_features && machine == fs->machine) ? fs->cpu_features
+                           : aarch64                                    ? "fp asimd aes pmull sha1 sha2 crc32"
+                                                                        : "fpu sse sse2 ssse3 sse4_1 sse4_2 popcnt";
     for (int cpu = 0; cpu < kernel_online_cpus() && !failed; ++cpu)
         failed = aarch64
             ? text_append(&text, "processor\t: %d\nBogoMIPS\t: 48.00\nFeatures\t: %s\n"
@@ -591,9 +592,10 @@ static size_t sys_names(const char **names) {
     for (size_t i = 0; i < sizeof(identity_files) / sizeof(identity_files[0]); ++i)
         if (!strncmp(identity_files[i].name, "sys/", 4)) names[count++] = identity_files[i].name;
     names[count++] = "sys/fs/lease-break-time";
+    names[count++] = "sys/fs/binfmt_misc/status";
     return count;
 }
-enum { SYS_NAMES = sizeof(fixed_files) / sizeof(fixed_files[0]) + sizeof(identity_files) / sizeof(identity_files[0]) + 1 };
+enum { SYS_NAMES = sizeof(fixed_files) / sizeof(fixed_files[0]) + sizeof(identity_files) / sizeof(identity_files[0]) + 2 };
 
 // The name below `directory` that `name` starts with, as its length, or 0 when it is not below.
 static size_t below(const char *directory, const char *name) {

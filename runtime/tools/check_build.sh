@@ -75,6 +75,12 @@
 # R  Retired snapshot formats (tests/snapshot-compat): the Linux x86-64 worker and, under Wine,
 #    the Windows x64 shadow worker reject the historical corpus before running guest code.
 #    Runs after M with its workers. Without Wine, the Linux worker runs alone.
+# Z  Lazy / multi-process / live-migration snapshots (tests/snapshot-lazy/run_multiprocess.sh and
+#    tests/snapshot-lazy/run_live_migration.sh): runs on Apple Silicon macOS with Node and Zig;
+#    skipped on other hosts.
+# Q  QEMU real-kernel regressions for Linux x86-64 (tests/snapshot-lazy/run_linux_qemu.sh, via
+#    qemu-system-x86_64) and ESP32-S3 (tests/snapshot-lazy/run_esp32_qemu.sh, via Espressif
+#    qemu-system-xtensa + ESP-IDF). Each sub-suite skips cleanly when its QEMU/SDK is absent.
 # U  External conformance suites (tests/external): the vendored trees match their UPSTREAM.txt digests,
 #    and the smoke subsets of LTP and gVisor, built with zig, run on x86-64 linux-native (the
 #    oracle), the Linux worker and, where wine is present, the Windows x64 worker
@@ -170,6 +176,7 @@ runtime/embed/wisp/cloudflare/*     V
 runtime/embed/*                     VH
 runtime/third_party/xterm/*         H
 runtime/tools/build_web.sh          H
+runtime/tools/build_html.py         H
 tests/wasm/*                        V
 tests/wisp/*                        V
 tests/web/*                         H
@@ -183,8 +190,8 @@ runtime/tools/pack_rootfs.py        SMVH
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/darwin_*             BG
 runtime/worker/ios_*                G
-runtime/build.sh                    BG
-runtime/build_rosetta_macos.sh      G
+runtime/tools/build_macos.sh                    BG
+runtime/tools/build_macos_rosetta.sh      G
 runtime/display/*                   B
 tests/core/*                        EX
 tests/cli/*                         E
@@ -201,9 +208,14 @@ tests/net/*                         LN
 tests/migrate/hosts.sh              L
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
+tests/snapshot-lazy/run_*_qemu.sh   Q
+tests/snapshot-lazy/*               Z
+runtime/host/esp32/*                Q
+runtime/embed/esp32/*               Q
+runtime/worker/esp32_*              Q
 tests/external/*                    U
 tests/vdebug/*                      L
-tools/vtrace_darwin/*               -
+runtime/tools/vtrace_darwin/*       -
 '
 
 # The default level: the letters that the changes since the merge base with CHECK_BASE (default:
@@ -839,6 +851,51 @@ check_U() {
     fi
 }
 
+check_Z() {
+    if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
+        skip Z 'requires Apple Silicon macOS (Rosetta + arm64 workers)'
+        return
+    fi
+    if ! command -v "${NODE:-node}" >/dev/null 2>&1; then
+        skip Z 'node not found'
+        return
+    fi
+    if sh "$runtime/../tests/snapshot-lazy/run_multiprocess.sh" >"$out/Z.log" 2>&1 &&
+       sh "$runtime/../tests/snapshot-lazy/run_live_migration.sh" >>"$out/Z.log" 2>&1; then
+        pass Z
+    else
+        fail Z "see $out/Z.log"
+    fi
+}
+
+check_Q() {
+    ran=0
+    : >"$out/Q.log"
+    if command -v "${QEMU_X86_64:-qemu-system-x86_64}" >/dev/null 2>&1; then
+        ran=1
+        if ! sh "$runtime/../tests/snapshot-lazy/run_linux_qemu.sh" >>"$out/Q.log" 2>&1; then
+            fail Q "linux qemu failed (see $out/Q.log)"
+            return
+        fi
+    else
+        echo "run_linux_qemu: skipped (qemu-system-x86_64 not found)" >>"$out/Q.log"
+    fi
+    if [ -f "${ESP_IDF:-$HOME/esp/esp-idf}/export.sh" ]; then
+        ran=1
+        if ! sh "$runtime/../tests/snapshot-lazy/run_esp32_qemu.sh" >>"$out/Q.log" 2>&1; then
+            fail Q "esp32 qemu failed (see $out/Q.log)"
+            return
+        fi
+    else
+        echo "run_esp32_qemu: skipped (ESP_IDF not found)" >>"$out/Q.log"
+    fi
+    if [ "$ran" -eq 0 ]; then
+        skip Q 'neither qemu-system-x86_64 nor ESP-IDF found'
+    else
+        pass Q
+    fi
+}
+
 # The checks run in stages, each check of a stage in parallel: first those that only build or
 # run unit tests, then those that run guest programs (L, K, S, N, M, U), so that the guests' timeouts do
 # not compete with the builds for the CPU, then R, which restores with M's workers, then the
@@ -893,8 +950,8 @@ run_stage A B G C D V E W X
 report_stage A B G C D V E W X
 run_stage L K S N M H
 report_stage L K S N M H
-run_stage R
-report_stage R
+run_stage R Z Q
+report_stage R Z Q
 run_stage P
 report_stage P
 run_stage T

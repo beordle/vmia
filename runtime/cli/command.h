@@ -21,6 +21,7 @@ typedef enum {
     VMIA_IMAGES,
     VMIA_PULL,
     VMIA_IMPORT,
+    VMIA_OCI2HTML,
     VMIA_COMMIT,
     VMIA_DEVICE,
 } VmiaCommandKind;

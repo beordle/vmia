@@ -15,6 +15,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 enum { WORKER_START_BYTES = 1 << 20 };
 
@@ -26,11 +27,22 @@ typedef struct {
     // the instance's loopback table; empty for any other.
     RunStrings publish;
     const char *cwd; // the guest's working directory (-w); NULL: /
-    const char *user, *trace, *cpu, *insn_policy, *egress, *dns; // NULL when not given
+    const char *user, *trace, *cpu, *insn_policy, *engine, *egress, *dns; // NULL when not given
     // A restore's guest mount points taken from the command line whatever the snapshot recorded
     // (run_spec_remap); NULL: none.
     const char *remap;
-    bool allow_setuid, restore;
+    // Optional http:// or https:// URL when restoring directly from COS/S3 instead of a local fd.
+    const char *restore_url;
+    // --gui[=MODE]: NULL when disabled, "" for native host display, "headless" / "headless-once" for offscreen.
+    const char *gui;
+    // Optional http:// or https:// URL when --root names a remote COS/S3 ELFROOT3 rootfs pack.
+    const char *root_url;
+    // Multi-process SNAPSHOT_SESSION restore: member index (0 = leader, 1..N-1 = peer), total
+    // member count, and the member's recorded guest PID (for remote HTTP/COS restore).
+    uint32_t restore_member, restore_member_count, restore_member_pid;
+    bool allow_setuid, restore, restore_lazy, audio, tty, unsafe;
+    int gpu; // RUN_GPU_AUTO / RUN_GPU_ON / RUN_GPU_OFF
+    uint16_t tty_cols, tty_rows;
     // The worker says, once, that its program is about to run or its snapshot to resume
     // (`vmia run -d`, core/instance/launch.h), where its host gave it the means to.
     bool ready;

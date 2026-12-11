@@ -161,7 +161,8 @@ static void reap_locked(NetlinkSocket *nl) {
     KernelNetlinkShared *table = nl->table;
     uint32_t *link = &table->used;
     while (*link) {
-        KernelNetlinkRecord *record = &table->records[*link - 1];
+        uint32_t slot = *link;
+        KernelNetlinkRecord *record = &table->records[slot - 1u];
         if (kernel_object_live(nl->instance->objects, record->id)) {
             link = &record->next_used;
             continue;
@@ -169,6 +170,7 @@ static void reap_locked(NetlinkSocket *nl) {
         *link = record->next_used;
         free_replies(table, record);
         *record = (KernelNetlinkRecord){0};
+        KERNEL_SLOT_POOL_FREE(table, record_pool, slot);
     }
 }
 
@@ -758,11 +760,11 @@ int64_t kernel_netlink_recvmsg(const GuestFdResource *file, void *buf, size_t le
     return nl_read_pkt(file->metadata, buf, len, flags, addr, addrlen, pid);
 }
 
-// This process's socket of record `id` of `table`, which it holds; what wakes its readers.
-static NetlinkSocket *nl_wrap(Instance *instance, KernelNetlinkShared *table, KernelObjectId id) {
+// This process's socket of record `slot` of `table`, which it holds; what wakes its readers.
+static NetlinkSocket *nl_wrap(Instance *instance, KernelNetlinkShared *table, KernelObjectId id, uint32_t slot) {
     NetlinkSocket *nl = calloc(1, sizeof(*nl));
     if (!nl) return NULL;
-    *nl = (NetlinkSocket){.instance = instance, .table = table, .id = id, .record = &table->records[id.index]};
+    *nl = (NetlinkSocket){.instance = instance, .table = table, .id = id, .record = &table->records[slot - 1u]};
     KernelWakePoint *point = hotplug(nl) ? &instance->uevents->changed : &nl->record->readable;
     kernel_wake_watch(instance->wake, &nl->watch, point);
     return nl;
@@ -783,14 +785,22 @@ static int nl_open(Instance *instance, int protocol, unsigned open_flags, uint32
     NetlinkSocket probe = {.instance = instance, .table = table};
     table_lock(&probe);
     reap_locked(&probe);
-    KernelNetlinkRecord *record = &table->records[id.index];
-    *record = (KernelNetlinkRecord){.id = id, .protocol = (uint32_t)protocol, .groups = groups,
-                                    .flags = KOPEN_RDWR | (open_flags & KOPEN_NONBLOCK), .passcred = passcred,
-                                    .udev_cursor = udev, .camera_cursor = camera, .next_used = table->used};
-    record->port = port && !port_taken(table, (uint32_t)protocol, port, record) ? port : 0;
-    table->used = id.index + 1;
+    uint32_t slot = KERNEL_SLOT_POOL_ALLOC(table, record_pool, KERNEL_NETLINK_SOCKETS);
+    if (slot) {
+        KernelNetlinkRecord *record = &table->records[slot - 1u];
+        *record = (KernelNetlinkRecord){.id = id, .protocol = (uint32_t)protocol, .groups = groups,
+                                        .flags = KOPEN_RDWR | (open_flags & KOPEN_NONBLOCK), .passcred = passcred,
+                                        .udev_cursor = udev, .camera_cursor = camera, .next_used = table->used};
+        record->port = port && !port_taken(table, (uint32_t)protocol, port, record) ? port : 0;
+        table->used = slot;
+        kernel_object_set_slot(instance->objects, id, slot);
+    }
     table_unlock(&probe);
-    NetlinkSocket *nl = nl_wrap(instance, table, id);
+    if (!slot) {
+        kernel_object_put(instance->objects, id);
+        return -LINUX_ENFILE;
+    }
+    NetlinkSocket *nl = nl_wrap(instance, table, id, slot);
     if (!nl) {
         kernel_object_put(instance->objects, id);
         return -LINUX_ENOMEM;
@@ -805,9 +815,10 @@ int kernel_netlink_adopt(Instance *instance, KernelObjectId id, GuestFdResource 
     KernelNetlinkShared *table = instance->netlink;
     NetlinkSocket probe = {.instance = instance, .table = table};
     table_lock(&probe);
-    int same = kernel_object_same(table->records[id.index].id, id);
+    uint32_t slot = kernel_object_slot(instance->objects, id);
+    int same = slot && slot <= KERNEL_NETLINK_SOCKETS && kernel_object_same(table->records[slot - 1u].id, id);
     table_unlock(&probe);
-    NetlinkSocket *nl = same ? nl_wrap(instance, table, id) : NULL;
+    NetlinkSocket *nl = same ? nl_wrap(instance, table, id, slot) : NULL;
     if (!nl) return same ? -LINUX_ENOMEM : -LINUX_ESTALE;
     *out = (GuestFdResource){.metadata = nl, .kind = GUEST_FILE_KERNEL, .ops = &netlink_ops};
     return 0;

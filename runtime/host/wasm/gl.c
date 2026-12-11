@@ -14,6 +14,16 @@
 GL_IMPORT(vmia_context_create) uint32_t gl_context_create(int major, int minor, int shared);
 GL_IMPORT(vmia_context_destroy) void gl_context_destroy(uint32_t context);
 GL_IMPORT(vmia_make_current) int gl_make_current(uint32_t context);
+// Nonzero while an asynchronous backend (WebGPU mapAsync) has a pending readback.
+GL_IMPORT(vmia_gpu_async_pending) int gl_async_pending(void);
+GL_IMPORT(vmia_gpu_export_rb) void gl_export_rb(uint32_t rb, uint32_t res_id);
+GL_IMPORT(glRenderbufferStorage) void gl_renderbuffer_storage(GLenum target, GLenum format, GLsizei width, GLsizei height);
+GL_IMPORT(glDetachShader) void gl_detach_shader(GLuint program, GLuint shader);
+GL_IMPORT(glUniform1f) void gl_uniform1f(GLint loc, GLfloat v0);
+GL_IMPORT(glUniform2f) void gl_uniform2f(GLint loc, GLfloat v0, GLfloat v1);
+GL_IMPORT(glUniform3f) void gl_uniform3f(GLint loc, GLfloat v0, GLfloat v1, GLfloat v2);
+GL_IMPORT(glUniform4f) void gl_uniform4f(GLint loc, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3);
+GL_IMPORT(glUniformMatrix4fv) void gl_uniform_matrix4fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat *val);
 // GL's string `name` (`index` of it for GL_EXTENSIONS, -1 for the whole), at most `capacity`
 // bytes of it into `out`: its length, or -1 when there is none.
 GL_IMPORT(vmia_string) int gl_string(GLenum name, int index, char *out, int capacity);
@@ -43,6 +53,14 @@ const HostGlContexts *wasm_gl_contexts(void) {
         .make_current = make_current,
     };
     return &contexts;
+}
+
+int wasm_gl_available(void) {
+    // Pass shared=1 so WebGPUGl (which returns 0 for shared=0 virgl probes) reports available.
+    uint32_t probe = gl_context_create(3, 0, 1);
+    if (!probe) return 0;
+    gl_context_destroy(probe);
+    return 1;
 }
 
 // ---- Strings: GL keeps them as long as the context; these are kept for good ----------------------
@@ -137,4 +155,130 @@ GLboolean glUnmapBuffer(GLenum target) {
     free(map->copy);
     map->copy = NULL;
     return GL_TRUE;
+}
+
+// ---- HostGlesApi adapter over the "gl" wasm imports (WebGL2 or WebGPU) --------------------------
+
+static const char *gles_get_string(void *ctx, uint32_t name) { (void)ctx; return (const char *)glGetString(name); }
+static uint32_t gles_get_error(void *ctx) { (void)ctx; return glGetError(); }
+static void gles_get_integerv(void *ctx, uint32_t pname, int32_t *out) { (void)ctx; glGetIntegerv(pname, out); }
+static void gles_flush(void *ctx) { (void)ctx; glFlush(); }
+static void gles_finish(void *ctx) { (void)ctx; glFinish(); }
+static void gles_viewport(void *ctx, int32_t x, int32_t y, int32_t w, int32_t h) { (void)ctx; glViewport(x, y, w, h); }
+static void gles_scissor(void *ctx, int32_t x, int32_t y, int32_t w, int32_t h) { (void)ctx; glScissor(x, y, w, h); }
+static void gles_enable(void *ctx, uint32_t cap) { (void)ctx; glEnable(cap); }
+static void gles_disable(void *ctx, uint32_t cap) { (void)ctx; glDisable(cap); }
+static void gles_clear_color(void *ctx, float r, float g, float b, float a) { (void)ctx; glClearColor(r, g, b, a); }
+static void gles_clear_depthf(void *ctx, float d) { (void)ctx; glClearDepthf(d); }
+static void gles_clear_stencil(void *ctx, int32_t s) { (void)ctx; glClearStencil(s); }
+static void gles_clear(void *ctx, uint32_t mask) { (void)ctx; glClear(mask); }
+static void gles_blend_func(void *ctx, uint32_t sf, uint32_t df) { (void)ctx; glBlendFuncSeparate(sf, df, sf, df); }
+static void gles_depth_func(void *ctx, uint32_t f) { (void)ctx; glDepthFunc(f); }
+static void gles_cull_face(void *ctx, uint32_t m) { (void)ctx; glCullFace(m); }
+static void gles_gen_rb(void *ctx, int32_t n, uint32_t *ids) { (void)ctx; glGenRenderbuffers(n, ids); }
+static void gles_del_rb(void *ctx, int32_t n, const uint32_t *ids) { (void)ctx; glDeleteRenderbuffers(n, ids); }
+static void gles_bind_rb(void *ctx, uint32_t t, uint32_t id) { (void)ctx; glBindRenderbuffer(t, id); }
+static void gles_rb_storage(void *ctx, uint32_t t, uint32_t f, int32_t w, int32_t h) { (void)ctx; gl_renderbuffer_storage(t, f, w, h); }
+static void gles_gen_fb(void *ctx, int32_t n, uint32_t *ids) { (void)ctx; glGenFramebuffers(n, ids); }
+static void gles_del_fb(void *ctx, int32_t n, const uint32_t *ids) { (void)ctx; glDeleteFramebuffers(n, ids); }
+static void gles_bind_fb(void *ctx, uint32_t t, uint32_t id) { (void)ctx; glBindFramebuffer(t, id); }
+static void gles_fb_rb(void *ctx, uint32_t t, uint32_t a, uint32_t rbt, uint32_t rb) { (void)ctx; glFramebufferRenderbuffer(t, a, rbt, rb); }
+static void gles_fb_tex2d(void *ctx, uint32_t t, uint32_t a, uint32_t tt, uint32_t tex, int32_t l) { (void)ctx; glFramebufferTexture2D(t, a, tt, tex, l); }
+static uint32_t gles_check_fb(void *ctx, uint32_t t) { (void)ctx; return glCheckFramebufferStatus(t); }
+static uint32_t gles_create_shader(void *ctx, uint32_t t) { (void)ctx; return glCreateShader(t); }
+static void gles_del_shader(void *ctx, uint32_t s) { (void)ctx; glDeleteShader(s); }
+static void gles_shader_src(void *ctx, uint32_t s, const char *src, int32_t len) { (void)ctx; glShaderSource(s, 1, &src, &len); }
+static void gles_compile_shader(void *ctx, uint32_t s) { (void)ctx; glCompileShader(s); }
+static void gles_get_shaderiv(void *ctx, uint32_t s, uint32_t p, int32_t *v) { (void)ctx; glGetShaderiv(s, p, v); }
+static void gles_get_shader_log(void *ctx, uint32_t s, int32_t m, int32_t *l, char *log) { (void)ctx; glGetShaderInfoLog(s, m, l, log); }
+static uint32_t gles_create_prog(void *ctx) { (void)ctx; return glCreateProgram(); }
+static void gles_del_prog(void *ctx, uint32_t p) { (void)ctx; glDeleteProgram(p); }
+static void gles_attach_shader(void *ctx, uint32_t p, uint32_t s) { (void)ctx; glAttachShader(p, s); }
+static void gles_detach_shader(void *ctx, uint32_t p, uint32_t s) { (void)ctx; gl_detach_shader(p, s); }
+static void gles_link_prog(void *ctx, uint32_t p) { (void)ctx; glLinkProgram(p); }
+static void gles_get_progiv(void *ctx, uint32_t p, uint32_t pn, int32_t *v) { (void)ctx; glGetProgramiv(p, pn, v); }
+static void gles_get_prog_log(void *ctx, uint32_t p, int32_t m, int32_t *l, char *log) { (void)ctx; glGetProgramInfoLog(p, m, l, log); }
+static void gles_use_prog(void *ctx, uint32_t p) { (void)ctx; glUseProgram(p); }
+static int32_t gles_get_uloc(void *ctx, uint32_t p, const char *n) { (void)ctx; return glGetUniformLocation(p, n); }
+static int32_t gles_get_aloc(void *ctx, uint32_t p, const char *n) { (void)ctx; return glGetAttribLocation(p, n); }
+static void gles_u1i(void *ctx, int32_t l, int32_t v0) { (void)ctx; glUniform1i(l, v0); }
+static void gles_u1f(void *ctx, int32_t l, float v0) { (void)ctx; gl_uniform1f(l, v0); }
+static void gles_u2f(void *ctx, int32_t l, float v0, float v1) { (void)ctx; gl_uniform2f(l, v0, v1); }
+static void gles_u3f(void *ctx, int32_t l, float v0, float v1, float v2) { (void)ctx; gl_uniform3f(l, v0, v1, v2); }
+static void gles_u4f(void *ctx, int32_t l, float v0, float v1, float v2, float v3) { (void)ctx; gl_uniform4f(l, v0, v1, v2, v3); }
+static void gles_umat4(void *ctx, int32_t l, int32_t c, uint8_t tr, const float *v) { (void)ctx; gl_uniform_matrix4fv(l, c, tr, v); }
+static void gles_gen_buf(void *ctx, int32_t n, uint32_t *ids) { (void)ctx; glGenBuffers(n, ids); }
+static void gles_del_buf(void *ctx, int32_t n, const uint32_t *ids) { (void)ctx; glDeleteBuffers(n, ids); }
+static void gles_bind_buf(void *ctx, uint32_t t, uint32_t id) { (void)ctx; glBindBuffer(t, id); }
+static void gles_buf_data(void *ctx, uint32_t t, intptr_t sz, const void *d, uint32_t u) { (void)ctx; glBufferData(t, sz, d, u); }
+static void gles_buf_sub(void *ctx, uint32_t t, intptr_t o, intptr_t sz, const void *d) { (void)ctx; glBufferSubData(t, o, sz, d); }
+static void gles_gen_vao(void *ctx, int32_t n, uint32_t *ids) { (void)ctx; glGenVertexArrays(n, ids); }
+static void gles_del_vao(void *ctx, int32_t n, const uint32_t *ids) { (void)ctx; glDeleteVertexArrays(n, ids); }
+static void gles_bind_vao(void *ctx, uint32_t id) { (void)ctx; glBindVertexArray(id); }
+static void gles_en_vaa(void *ctx, uint32_t i) { (void)ctx; glEnableVertexAttribArray(i); }
+static void gles_dis_vaa(void *ctx, uint32_t i) { (void)ctx; glDisableVertexAttribArray(i); }
+static void gles_vap(void *ctx, uint32_t i, int32_t sz, uint32_t t, uint8_t n, int32_t st, uint64_t off) {
+    (void)ctx;
+    glVertexAttribPointer(i, sz, t, n, st, (const void *)(uintptr_t)off);
+}
+static void gles_gen_tex(void *ctx, int32_t n, uint32_t *ids) { (void)ctx; glGenTextures(n, ids); }
+static void gles_del_tex(void *ctx, int32_t n, const uint32_t *ids) { (void)ctx; glDeleteTextures(n, ids); }
+static void gles_bind_tex(void *ctx, uint32_t t, uint32_t id) { (void)ctx; glBindTexture(t, id); }
+static void gles_act_tex(void *ctx, uint32_t t) { (void)ctx; glActiveTexture(t); }
+static void gles_tex_parami(void *ctx, uint32_t t, uint32_t p, int32_t v) { (void)ctx; glTexParameteri(t, p, v); }
+static void gles_tex_img2d(void *ctx, uint32_t t, int32_t l, int32_t ifmt, int32_t w, int32_t h, int32_t b, uint32_t f, uint32_t ty, const void *px) {
+    (void)ctx;
+    glTexImage2D(t, l, ifmt, w, h, b, f, ty, px);
+}
+static void gles_tex_sub2d(void *ctx, uint32_t t, int32_t l, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t f, uint32_t ty, const void *px) {
+    (void)ctx;
+    glTexSubImage2D(t, l, x, y, w, h, f, ty, px);
+}
+static void gles_draw_arrays(void *ctx, uint32_t m, int32_t f, int32_t c) { (void)ctx; glDrawArrays(m, f, c); }
+static void gles_draw_elements(void *ctx, uint32_t m, int32_t c, uint32_t t, uint64_t o) {
+    (void)ctx;
+    glDrawElements(m, c, t, (const void *)(uintptr_t)o);
+}
+static void gles_read_pixels(void *ctx, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t f, uint32_t t, void *px) {
+    (void)ctx;
+    glReadPixels(x, y, w, h, f, t, px);
+}
+static int gles_async_pending(void *ctx) { (void)ctx; return gl_async_pending(); }
+static void gles_export_rb(void *ctx, uint32_t rb, uint32_t res_id) { (void)ctx; gl_export_rb(rb, res_id); }
+
+const HostGlesApi *wasm_gles_api(void) {
+    static const HostGlesApi api = {
+        .context_create = context_create, .context_destroy = context_destroy, .make_current = make_current,
+        .get_string = gles_get_string, .get_error = gles_get_error, .get_integerv = gles_get_integerv,
+        .flush = gles_flush, .finish = gles_finish,
+        .viewport = gles_viewport, .scissor = gles_scissor, .enable = gles_enable, .disable = gles_disable,
+        .clear_color = gles_clear_color, .clear_depthf = gles_clear_depthf, .clear_stencil = gles_clear_stencil,
+        .clear = gles_clear, .blend_func = gles_blend_func, .depth_func = gles_depth_func, .cull_face = gles_cull_face,
+        .gen_renderbuffers = gles_gen_rb, .delete_renderbuffers = gles_del_rb,
+        .bind_renderbuffer = gles_bind_rb, .renderbuffer_storage = gles_rb_storage,
+        .gen_framebuffers = gles_gen_fb, .delete_framebuffers = gles_del_fb,
+        .bind_framebuffer = gles_bind_fb, .framebuffer_renderbuffer = gles_fb_rb,
+        .framebuffer_texture_2d = gles_fb_tex2d, .check_framebuffer_status = gles_check_fb,
+        .create_shader = gles_create_shader, .delete_shader = gles_del_shader,
+        .shader_source = gles_shader_src, .compile_shader = gles_compile_shader,
+        .get_shaderiv = gles_get_shaderiv, .get_shader_info_log = gles_get_shader_log,
+        .create_program = gles_create_prog, .delete_program = gles_del_prog,
+        .attach_shader = gles_attach_shader, .detach_shader = gles_detach_shader,
+        .link_program = gles_link_prog, .get_programiv = gles_get_progiv,
+        .get_program_info_log = gles_get_prog_log, .use_program = gles_use_prog,
+        .get_uniform_location = gles_get_uloc, .get_attrib_location = gles_get_aloc,
+        .uniform1i = gles_u1i, .uniform1f = gles_u1f, .uniform2f = gles_u2f,
+        .uniform3f = gles_u3f, .uniform4f = gles_u4f, .uniform_matrix4fv = gles_umat4,
+        .gen_buffers = gles_gen_buf, .delete_buffers = gles_del_buf,
+        .bind_buffer = gles_bind_buf, .buffer_data = gles_buf_data, .buffer_sub_data = gles_buf_sub,
+        .gen_vertex_arrays = gles_gen_vao, .delete_vertex_arrays = gles_del_vao,
+        .bind_vertex_array = gles_bind_vao, .enable_vertex_attrib_array = gles_en_vaa,
+        .disable_vertex_attrib_array = gles_dis_vaa, .vertex_attrib_pointer = gles_vap,
+        .gen_textures = gles_gen_tex, .delete_textures = gles_del_tex,
+        .bind_texture = gles_bind_tex, .active_texture = gles_act_tex,
+        .tex_parameteri = gles_tex_parami, .tex_image_2d = gles_tex_img2d, .tex_sub_image_2d = gles_tex_sub2d,
+        .draw_arrays = gles_draw_arrays, .draw_elements = gles_draw_elements,
+        .read_pixels = gles_read_pixels, .async_pending = gles_async_pending, .export_renderbuffer = gles_export_rb,
+    };
+    return &api;
 }

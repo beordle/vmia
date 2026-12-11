@@ -101,5 +101,11 @@ int posix_control_take_request(int fd, void **data, size_t *size, int streams[3]
 // wait status in *status, else CONTROL_REJECTED or CONTROL_BROKEN with why in `message`.
 int posix_control_exec(const char *state_dir, const char *name, const void *request, size_t size,
                        const int streams[3], int32_t *status, char *message, size_t capacity);
+// Same as posix_control_exec, but when `tty` is nonzero puts stdin in raw mode (if interactive
+// and a terminal) and forwards SIGWINCH as CONTROL_RESIZE frames on the control channel until
+// the process exits (the PTY itself lives in core/tty inside the instance).
+int posix_control_exec_tty(const char *state_dir, const char *name, const void *request, size_t size,
+                           const int streams[3], int interactive, int32_t *status, char *message,
+                           size_t capacity);
 
 #endif

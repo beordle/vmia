@@ -5,6 +5,7 @@
 #include "core/net/sockopt.h"
 #include "core/net/socket_options.h"
 #include "core/instance/instance_limits.h"
+#include "core/instance/slot_pool.h"
 #include "core/event/wake.h"
 #include "core/task/clock.h"
 
@@ -32,7 +33,13 @@ typedef struct {
     uint8_t used;
 } KernelDnsStandIn;
 
-enum { KERNEL_UDP_DNS_ALIASES = 4, KERNEL_UDP_DNS_SLOTS = 64, KERNEL_DNS_MESSAGE_MAX = 65535 };
+#ifndef HOST_UDP_DNS_SLOTS
+#define HOST_UDP_DNS_SLOTS 64
+#endif
+#ifndef HOST_DNS_MESSAGE_MAX
+#define HOST_DNS_MESSAGE_MAX 65535
+#endif
+enum { KERNEL_UDP_DNS_ALIASES = 4, KERNEL_UDP_DNS_SLOTS = HOST_UDP_DNS_SLOTS, KERNEL_DNS_MESSAGE_MAX = HOST_DNS_MESSAGE_MAX };
 enum { KERNEL_TCP_PEER_FIN = 1, KERNEL_TCP_RESET_REPORTED = 2, KERNEL_TCP_RESET_PENDING = 4 };
 enum { KERNEL_UDP_SHUT_READ = 1, KERNEL_UDP_SHUT_WRITE = 2 };
 
@@ -90,9 +97,6 @@ typedef struct {
     _Atomic uint8_t tcp_close; // peer FIN and deferred or consumed reset, visible to the readiness relay
     _Atomic uint8_t udp_shutdown; // guest direction bits, visible to the readiness relay
     uint8_t udp_native_connected; // a native UDP association can exist with a peer port of zero
-    uint8_t tcp_native_exported; // a native recipient can hold the transport beyond our wrappers
-    _Atomic int tcp_native_active;
-    int64_t tcp_native_hold; // broker transport, replaceable while unused by local wrappers
     uint8_t receive_inq;
     uint8_t receive_timestamp;
     uint8_t packet_stamp_valid;
@@ -129,15 +133,18 @@ typedef struct {
     _Atomic uint32_t udp_lock;
     uint64_t udp_sequence;
     uint16_t dns_used;
-    KernelSocketState records[KERNEL_OBJECTS];
-    KernelUdpIngress ingress[KERNEL_OBJECTS];
+    KERNEL_SLOT_POOL_STORAGE(pool, KERNEL_INET_SOCKETS);
+    KernelSocketState records[KERNEL_INET_SOCKETS];
+    KernelUdpIngress ingress[KERNEL_INET_SOCKETS];
     // The DNS stand-in's replies; other datagrams queue on the transport (core/net/inet_local_udp.c).
     KernelUdpDatagram dns[KERNEL_UDP_DNS_SLOTS];
     uint8_t dns_data[KERNEL_UDP_DNS_SLOTS][KERNEL_DNS_MESSAGE_MAX];
 } KernelSharedSockets;
 
 struct Instance;
-void kernel_socket_state_init(struct Instance *instance, KernelObjectId id, const KernelSocketState *initial);
+KernelSocketState *kernel_socket_state_init(struct Instance *instance, KernelObjectId id,
+                                            const KernelSocketState *initial);
+KernelSocketState *kernel_socket_state_of(struct Instance *instance, KernelObjectId id);
 void kernel_udp_ingress_set(struct Instance *instance, KernelObjectId id, KernelNetSockaddr peer, int connected,
                             size_t receive_limit);
 int kernel_udp_loopback_enqueue(struct Instance *instance, KernelObjectId id, KernelSocketPeer sender,
