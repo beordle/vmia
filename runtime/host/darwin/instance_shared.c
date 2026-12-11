@@ -96,20 +96,6 @@ static int release_handle(Instance *instance, int64_t id) {
     return error;
 }
 
-static int hold_guarded_handle(Instance *instance, int64_t handle, int64_t *id, int64_t *lifetime) {
-    (void)instance;
-    KernelBrokerReply reply;
-    int file = -1;
-    int error = handle_call(KERNEL_BROKER_HOLD_GUARDED, handle, 0, (int)handle, &reply, &file);
-    if (error || file < 0) {
-        if (file >= 0) close(file);
-        return error ? error : -LINUX_EIO;
-    }
-    *id = reply.handle;
-    *lifetime = file;
-    return 0;
-}
-
 static void yield(void) { sched_yield(); }
 
 static int alive(void *context, int64_t host) {
@@ -281,6 +267,8 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     int32_t pid = reply.value;
     local->processes.lock_host = getpid();
     error = kernel_ptable_add_process(&local->processes, pid, 0, 17, local->processes.lock_host, 0, NULL);
+    if (error == -LINUX_EEXIST)
+        error = kernel_ptable_set_host(&local->processes, pid, local->processes.lock_host, 0);
     if (error < 0) {
         kernel_local_instance_destroy(local);
         host_memory_unmap(shared, sizeof(*shared));
@@ -290,7 +278,6 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     local->instance.hold_handle = hold_handle;
     local->instance.fetch_handle = fetch_handle;
     local->instance.release_handle = release_handle;
-    local->instance.hold_guarded_handle = hold_guarded_handle;
     local->instance.dial = dial;
     kernel_host_ready_set_poll(&local->host_ready, host_events_poll_ready);
     kernel_wake_set_service(&local->wake, &shared->events.host_requests, service_instance, local);

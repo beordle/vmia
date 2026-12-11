@@ -93,6 +93,9 @@ typedef struct {
     void (*win_present_argb)(void *ctx, uint32_t win_id, const void *pixels,
                              int32_t width, int32_t height, int32_t stride,
                              int32_t scale, int has_alpha);
+    // Optional: zero-copy presentation of a virtio-gpu resource (from zwp_linux_dmabuf_v1).
+    void (*win_present_gpu)(void *ctx, uint32_t win_id, uint32_t gpu_resource,
+                            int32_t width, int32_t height, int32_t scale, int has_alpha);
     int32_t (*get_scale)(void *ctx);
     void (*get_screen_size)(void *ctx, int32_t *width, int32_t *height);
     // Bidirectional host clipboard (UTF-8). clipboard_get_text returns heap buffer caller frees.

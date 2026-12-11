@@ -29,7 +29,9 @@
 #include "../../abi/guest_abi.h"
 #include "../../arch/aarch64/shadow_emit.h"
 #include "../../arch/aarch64/store_decode.h"
+#include "core/event/kernel_lock.h"
 #include "core/guest.h"
+#include "core/task/exec_hooks.h"
 #include "core/util/debug_options.h"
 #include "core/task/task.h"
 #include "share.h"
@@ -287,6 +289,8 @@ int aarch64_shadow_find_exact(AArch64ShadowSpace *engine, uintptr_t host_pc, uin
 // The guest pc of the translated code at `host_pc`, if it is translated code.
 int aarch64_shadow_find(AArch64ShadowSpace *engine, uintptr_t host_pc, uint64_t *guest_pc);
 // Starts vdebug GDB/LLDB RSP debugging on 127.0.0.1:port and exposes stop helper.
+struct GdbRspArchOps;
+const struct GdbRspArchOps *aarch64_gdb_arch_ops(void);
 int aarch64_shadow_gdb_init(AArch64ShadowSpace *engine, int port, int diagnostic_fd);
 void aarch64_shadow_gdb_stop_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t *guest_pc,
                                     int signal_num, int is_swbreak, KernelTask *task);
@@ -383,6 +387,27 @@ static inline int aarch64_shadow_thread_restore(AArch64ThreadState *state, const
     *pc = aarch64_shadow_load_context(state, &regs);
     state->tls = tls;
     return 0;
+}
+
+// Standard ExecHooks backed by AArch64ShadowSpace (takes host->lock()/unlock() around
+// aarch64_shadow_invalidate and aarch64_shadow_copy_out; host_block/host_unblock are no-ops).
+extern const ExecHooks aarch64_shadow_exec_hooks;
+
+// Classifies a SIGSEGV (signal 11) inside a guest window as SEGV_ACCERR when a guest mapping or
+// stack holds the fault address, else SEGV_MAPERR (acquiring KSYS_LOCK_SIGNAL for the safe point).
+static inline const KernelGuestFault *aarch64_shadow_classify_window_fault(const GuestMemory *memory, KernelTask *task,
+                                                                           const KernelGuestFault *fault,
+                                                                           KernelGuestFault *out) {
+    enum { AARCH64_SEGV_MAPERR = 1, AARCH64_SEGV_ACCERR = 2 };
+    if (!fault || fault->signal != 11 || !memory || !memory->window) return fault;
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    size_t index = 0;
+    *out = *fault;
+    out->code = guest_memory_region_near(memory, fault->address, &index) ||
+                        fault->address - memory->stack.start.value < memory->stack.size
+                    ? AARCH64_SEGV_ACCERR
+                    : AARCH64_SEGV_MAPERR;
+    return out;
 }
 
 #endif

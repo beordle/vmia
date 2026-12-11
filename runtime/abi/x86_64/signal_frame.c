@@ -343,13 +343,23 @@ static uint64_t get64(const unsigned char *in) {
     return value;
 }
 
+static void put32(unsigned char *out, uint32_t value) {
+    for (int i = 0; i < 4; ++i) out[i] = (unsigned char)(value >> (8 * i));
+}
+
+static uint32_t get32(const unsigned char *in) {
+    uint32_t value = 0;
+    for (int i = 0; i < 4; ++i) value |= (uint32_t)in[i] << (8 * i);
+    return value;
+}
+
 static size_t context_encode(const GuestContext *regs, unsigned char *out, size_t capacity) {
     uint64_t features = 0;
     if (regs->xsave && regs->xsave_size >= XSAVE_HEADER + XSAVE_HEADER_BYTES) {
         memcpy(&features, regs->xsave + XSTATE_BV, sizeof(features));
         features &= regs->xsave_features;
     }
-    size_t size = 4 + 18 * 8 + 8 + LEGACY_BYTES;
+    size_t size = 4 + 18 * 8 + 8 + LEGACY_BYTES + 8 + 9 * 4;
     for (size_t i = 0; i < sizeof(components) / sizeof(components[0]); ++i)
         if (features & (UINT64_C(1) << components[i].component)) size += components[i].size;
     if (size > capacity) return size;
@@ -369,6 +379,14 @@ static size_t context_encode(const GuestContext *regs, unsigned char *out, size_
         if (offset) memcpy(cursor, regs->xsave + offset, components[i].size);
         else memset(cursor, 0, components[i].size);
         cursor += components[i].size;
+    }
+    // Segment selectors (CS=0x23/0x33, SS, FS, GS) and 32-bit set_thread_area GDT TLS entries.
+    uint64_t segs = (uint64_t)regs->cs | ((uint64_t)regs->ss << 16) | ((uint64_t)regs->fs << 32) |
+                    ((uint64_t)regs->gs << 48);
+    put64(cursor, segs);
+    cursor += 8;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j, cursor += 4) put32(cursor, regs->compat_tls[i][j]);
     }
     return size;
 }
@@ -404,6 +422,19 @@ static int context_decode(GuestContext *regs, const unsigned char *in, size_t si
     memcpy(&mxcsr, regs->xsave + MXCSR, sizeof(mxcsr));
     mxcsr &= 0xffff;
     memcpy(regs->xsave + MXCSR, &mxcsr, sizeof(mxcsr));
+    if ((size_t)(cursor - in) + 8 <= size) {
+        uint64_t segs = get64(cursor);
+        cursor += 8;
+        regs->cs = (uint16_t)(segs & 0xffffu);
+        regs->ss = (uint16_t)((segs >> 16) & 0xffffu);
+        regs->fs = (uint16_t)((segs >> 32) & 0xffffu);
+        regs->gs = (uint16_t)((segs >> 48) & 0xffffu);
+    }
+    if ((size_t)(cursor - in) + 9 * 4 <= size) {
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j, cursor += 4) regs->compat_tls[i][j] = get32(cursor);
+        }
+    }
     return 0;
 }
 
@@ -411,6 +442,8 @@ const GuestAbi guest_abi_x86_64 = {
     .machine = GUEST_X86_64,
     .page_size = PAGE_SIZE,
     .task_size = (UINT64_C(1) << 47) - PAGE_SIZE,
+    .arena_start = UINT64_C(16) << 40,
+    .arena_end = UINT64_C(80) << 40,
     .min_signal_stack = LINUX_MINSIGSTKSZ,
     .program_counter = program_counter,
     .stack_pointer = stack_pointer,

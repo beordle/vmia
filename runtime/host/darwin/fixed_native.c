@@ -24,12 +24,22 @@
 #include "snapshot_gate.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
+#include "core/instance/worker_start.h"
+#include "core/snapshot/http_source.h"
+#include "core/snapshot/lazy.h"
+#include "core/snapshot/session_coord.h"
+#include "host/posix/host_file.h"
+#include "host/posix/postcopy_tcp.h"
+#include "host/posix/snapshot_lazy.h"
+#include "host/posix/snapshot_session.h"
+#include "core/instance/instance.h"
+#include "core/instance/process_table.h"
 #include "core/util/debug_options.h"
 
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
+#include "darwin_vm.h"
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -151,6 +161,7 @@ static struct {
     GuestCpuModel cpu;
     GuestIsaPolicy isa;
     int cpu_chosen;
+    PosixSnapshotLazyHost *lazy_host;
 } engine;
 
 
@@ -337,7 +348,7 @@ static void fill_segment(DarwinGuestSpace *space, uint64_t guest, const ElfImage
 // its pages and *bias with its load bias.
 static const char *load_interpreter_segments(DarwinGuestSpace *space, const ElfImage *image,
                                              const KernelImageFile *file, size_t page, GuestRegion *regions,
-                                             uint64_t *bias, int fixed) {
+                                             uint64_t *bias, int fixed, uint64_t hint) {
     GuestMemory *memory = &space->memory;
     uint64_t mask = page - 1;
     uint64_t bottom = UINT64_MAX, top = 0;
@@ -354,7 +365,8 @@ static const char *load_interpreter_segments(DarwinGuestSpace *space, const ElfI
     }
     if (top <= bottom) return "invalid interpreter segment range";
     // `storage` is the guest's address, `host` where the host has it.
-    unsigned char *storage = darwin_space_map(space, fixed ? (void *)(uintptr_t)bottom : NULL, top - bottom, PROT_NONE,
+    void *want = fixed ? (void *)(uintptr_t)bottom : (hint ? (void *)(uintptr_t)hint : NULL);
+    unsigned char *storage = darwin_space_map(space, want, top - bottom, PROT_NONE,
                                               MAP_PRIVATE | MAP_ANON | (fixed ? MAP_FIXED : 0), -1, 0);
     if (storage == MAP_FAILED) return "cannot reserve interpreter backing";
     if ((uintptr_t)storage < bottom || (fixed && (uintptr_t)storage != bottom)) {
@@ -494,8 +506,13 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
         img_end = memory->fixed_end;
     } else {
         uint64_t prog_bias = 0;
+        uint64_t prog_hint = !program->fixed &&
+                                     (darwin_space_identity(space) ||
+                                      (space->kind == DARWIN_SPACE_CHUNKED && space->snapshots))
+                                 ? MM_ARENA_PROGRAMS
+                                 : 0;
         const char *err = load_interpreter_segments(space, program, program_file, page, regions, &prog_bias,
-                                                    program->fixed);
+                                                    program->fixed, prog_hint);
         if (err) { free(regions); return err; }
         prog_view.entry.value += prog_bias;
         prog_view.phdr.value += prog_bias;
@@ -515,7 +532,7 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
     uint64_t loader_bias = 0;
     if (interpreter_file) {
         const char *err = load_interpreter_segments(space, interpreter, interpreter_file, page,
-                                                    regions + program->region_count, &loader_bias, 0);
+                                                    regions + program->region_count, &loader_bias, 0, 0);
         if (err) return err;
     }
 
@@ -978,8 +995,8 @@ void fixed_native_fork_child(int host_writes) {
     stack_t alt = {.ss_sp = state->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
     sigaltstack(&alt, NULL);
     darwin_snapshot_gate_forked();
-    engine.root.space->snapshots = 0; // its next program goes where any other process's does
     darwin_guest_after_fork_ready();
+    (void)darwin_snapshot_gate_start_peer(NULL);
 }
 
 // ---- The end of a thread, and of a process --------------------------------------------------------
@@ -1386,6 +1403,9 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
         darwin_space_table_fault(self->space, raw_addr))
         return;
     uint64_t guest_addr = host_to_guest_fault_addr(self, raw_addr);
+    if ((sig == SIGSEGV || sig == SIGBUS) && engine.lazy_host &&
+        posix_snapshot_lazy_fault(engine.lazy_host, guest_addr) > 0)
+        return;
 
     if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) && (esr & 0x3c) == 0x0c) {
         lock_engine();
@@ -1637,24 +1657,40 @@ static void checkpoint_thread_state(void *opaque, KernelTask *task, KernelSnapsh
 
 // DarwinSnapshotEngine.prepare: the root process's memory, of which core/mm keeps all but that of a
 // program at fixed addresses without a window (the host's own).
-static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
-    if (!darwin_space_managed(engine.root.space))
+static const char *prepare_inprocess_snapshot(KernelProcess *process, KernelSnapshotSave *save, MmSpace *memory) {
+    FixedProcess *self = process_of(process);
+    if (!self || !self->space || !darwin_space_managed(self->space))
         return "the program is at fixed addresses, in the host's own memory: a position-independent one can be "
                "snapshotted, or one in a guest window (--debug window)";
-    *memory = darwin_space_mm(engine.root.space);
+    *memory = darwin_space_mm(self->space);
     save->cpu = &engine.cpu;
     save->isa = &engine.isa;
     save->thread_state = checkpoint_thread_state;
     save->read_file_page = darwin_guest_read_page;
+    save->compress_blocks = 1;
     return NULL;
 }
 
-static DarwinSnapshotEngine snapshot_engine = {.prepare = prepare_snapshot};
+static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
+    return prepare_inprocess_snapshot(engine.root.process, save, memory);
+}
+
+static DarwinSnapshotEngine snapshot_engine = {
+    .prepare = prepare_snapshot,
+    .prepare_process = prepare_inprocess_snapshot,
+};
 
 static int start_snapshot_gate(int snapshots) {
     if (!snapshots) return 0;
+    snapshot_engine.inprocess = engine.inprocess;
     snapshot_engine.diagnostic_fd = engine.diagnostic_fd;
     return darwin_snapshot_gate_start(&snapshot_engine);
+}
+
+const DarwinSnapshotEngine *fixed_native_snapshot_engine(void) {
+    snapshot_engine.inprocess = engine.inprocess;
+    snapshot_engine.diagnostic_fd = engine.diagnostic_fd;
+    return &snapshot_engine;
 }
 
 int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry, int diagnostic_fd, int trace,
@@ -1682,6 +1718,29 @@ int fixed_native_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entr
     run_main(main_thread, entry.value);
 }
 
+int fixed_native_run_from_context(DarwinGuestSpace *space, const GuestContext *regs, uint64_t tls,
+                                  uint64_t clear_tid, int diagnostic_fd, int trace) {
+    if (start_engine(space, diagnostic_fd, trace)) return 125;
+    DarwinThread *main_thread = NULL;
+    if (allocate_thread_state(&engine.root, &main_thread)) {
+        dprintf(diagnostic_fd, "vmia: cannot allocate fixed_native thread state after hv fork\n");
+        return 125;
+    }
+    if (regs->v) memcpy(main_thread->arch.saved_v, regs->v, GUEST_AARCH64_VECTOR_BYTES);
+    uint64_t start_pc = aarch64_shadow_load_context(&main_thread->arch, regs);
+    main_thread->arch.tls = tls;
+    main_thread->clear_tid = clear_tid;
+    main_thread->thread.tid = darwin_guest_process()->pid;
+    DarwinGuestThread *previous = darwin_guest_thread_current();
+    if (previous) {
+        main_thread->thread.task = previous->task;
+        kernel_seccomp_retain(atomic_load(&main_thread->thread.task.seccomp));
+        darwin_guest_thread_detach(previous);
+    }
+    darwin_guest_thread_attach(&main_thread->thread, pthread_self());
+    run_main(main_thread, start_pc);
+}
+
 static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {
     if (!record->tid || record->tid > INT32_MAX) return -LINUX_EINVAL;
     DarwinThread *thread;
@@ -1698,23 +1757,133 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 
 int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int trace, int image, int snapshots,
                          void (*resumed)(const void *context), const void *context) {
-    struct stat status;
-    if (fstat(image, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0) return 125;
-    size_t size = (size_t)status.st_size;
-    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, image, 0);
-    if (data == MAP_FAILED) return 125;
-    close(image);
+    const WorkerStart *start = context;
+    const char *restore_url = start ? start->restore_url : NULL;
+    int restore_lazy = start && start->restore_lazy;
+    int multi = start && start->restore_member_count > 1;
+    uint32_t member_idx = start ? start->restore_member : 0;
+    uint32_t member_count = start ? start->restore_member_count : 1;
+
     if (start_engine(memory_space, diagnostic_fd, trace)) return 125;
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_AARCH64, &host)) return 125;
     MmSpace space = darwin_space_mm(memory_space);
     KernelSnapshotRestoredThreads threads = {0};
     KernelSnapshotRestore restore = {.memory = &space, .host_cpu = &host, .translator = &aarch64_isa_translator,
+                                    .remap = start ? start->remap : NULL,
                                     .thread = restore_thread, .host = &threads};
-    darwin_guest_checkpoint_restore(&restore);
-    // No other thread of the guest runs until run_main: the restore is this thread's.
-    int error = kernel_snapshot_restore(&restore, data, size);
-    munmap(data, size);
+
+    SnapshotSource *lazy_source = NULL;
+    SnapshotLazy *lazy = NULL;
+    PosixSnapshotLazyHost *lazy_host = NULL;
+    PosixSnapshotFileSource *lazy_file = NULL;
+    SnapshotHttpSource *lazy_http = NULL;
+    SnapshotSequentialPrefetch *lazy_prefetch_state = NULL;
+    SnapshotPrefetchPolicy *lazy_prefetch = NULL;
+    int error = 0;
+
+    if (multi || restore_url || restore_lazy) {
+        lazy_source = calloc(1, sizeof(*lazy_source));
+        if (!lazy_source) return 125;
+        if (restore_url && !strncmp(restore_url, "tcp://", 6)) {
+            SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+            char pc_err[256] = {0};
+            if (!pc_src || posix_postcopy_connect_tcp(restore_url, lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+                dprintf(diagnostic_fd, "vmia: %s\n", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+                free(pc_src);
+                return 125;
+            }
+        } else if (restore_url) {
+            lazy_http = calloc(1, sizeof(*lazy_http));
+            int allow_http = strncmp(restore_url, "http://", 7) == 0;
+            if (!lazy_http || snapshot_source_http_init(lazy_source, lazy_http, NULL, restore_url, allow_http) < 0) {
+                dprintf(diagnostic_fd, "vmia: cannot open remote snapshot: %s\n",
+                        lazy_http && lazy_http->last_error[0] ? lazy_http->last_error : restore_url);
+                return 125;
+            }
+        } else {
+            lazy_file = calloc(1, sizeof(*lazy_file));
+            int fd = dup(image);
+            close(image);
+            if (!lazy_file || fd < 0 || posix_snapshot_source_file_init(lazy_source, lazy_file, fd) < 0) {
+                if (fd >= 0) close(fd);
+                return 125;
+            }
+        }
+
+        SnapshotSessionSource *sess_src = NULL;
+        Instance *inst = darwin_guest_process()->instance;
+        KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+        if (multi) {
+            if (!coord || member_idx >= member_count || member_count > SNAPSHOT_SESSION_LIMIT) return 125;
+            sess_src = calloc(1, sizeof(*sess_src));
+            if (!sess_src || snapshot_session_read_source(lazy_source, sess_src) != 1 ||
+                member_idx >= sess_src->session.members)
+                return 125;
+            if (member_idx > 0 && snapshot_coord_restore_wait_leader(coord, 15000, posix_snapshot_sleep_1ms) != 0)
+                return 125;
+        }
+
+        if (restore_lazy) {
+            lazy = calloc(1, sizeof(*lazy));
+            lazy_host = calloc(1, sizeof(*lazy_host));
+            SnapshotLazyOps *lazy_ops = calloc(1, sizeof(*lazy_ops));
+            if (!lazy || !lazy_host || !lazy_ops ||
+                posix_snapshot_lazy_host_init(lazy_host, &memory_space->memory, lazy_ops) < 0)
+                return 125;
+            snapshot_lazy_init(lazy, &memory_space->memory, lazy_source, lazy_ops, lazy_host, 0);
+            if (restore_url && !strncmp(restore_url, "tcp://", 6)) {
+                snapshot_lazy_set_on_drained(lazy, snapshot_postcopy_on_drained, lazy_source->context);
+            } else if (restore_url) {
+                (void)snapshot_lazy_set_primary_ref(lazy, restore_url, lazy_http ? lazy_http->etag : "");
+                lazy_prefetch_state = calloc(1, sizeof(*lazy_prefetch_state));
+                lazy_prefetch = calloc(1, sizeof(*lazy_prefetch));
+                if (lazy_prefetch_state && lazy_prefetch) {
+                    snapshot_prefetch_sequential_init(lazy_prefetch_state, UINT64_C(1) << 20, lazy_prefetch);
+                    snapshot_lazy_set_policies(lazy, lazy_prefetch, NULL);
+                }
+            }
+            restore.lazy = lazy;
+        }
+        restore.open_base_source = snapshot_http_open_base_source;
+
+        darwin_guest_checkpoint_restore(&restore);
+        if (multi) {
+            SnapshotSessionMemberSpan span = sess_src->member_span[member_idx];
+            SnapshotSubSource sub;
+            SnapshotSource member_src;
+            snapshot_source_sub_init(&member_src, &sub, lazy_source, span.offset, span.size);
+            restore.session = &sess_src->session;
+            restore.share_file = posix_snapshot_share_file;
+            restore.required_pid = (int32_t)span.pid;
+            restore.source_base = span.offset;
+            error = kernel_snapshot_restore_source(&restore, &member_src);
+            if (!error && !threads.count) error = -LINUX_EINVAL;
+            error = posix_snapshot_restore_member_barrier(inst, &restore, member_idx, member_count, error, NULL, NULL);
+            snapshot_session_source_release(sess_src);
+            free(sess_src);
+        } else {
+            if (restore_url) restore.required_pid = 0;
+            error = kernel_snapshot_restore_source(&restore, lazy_source);
+        }
+        if (!error && lazy) {
+            int bg = (restore_url && !strncmp(restore_url, "tcp://", 6)) ? 1 : 0;
+            engine.lazy_host = lazy_host;
+            if (posix_snapshot_lazy_start(lazy_host, lazy, bg) < 0) error = -LINUX_EAGAIN;
+        }
+    } else {
+        struct stat status;
+        if (fstat(image, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0) return 125;
+        size_t size = (size_t)status.st_size;
+        void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, image, 0);
+        if (data == MAP_FAILED) return 125;
+        close(image);
+        darwin_guest_checkpoint_restore(&restore);
+        // No other thread of the guest runs until run_main: the restore is this thread's.
+        error = kernel_snapshot_restore(&restore, data, size);
+        munmap(data, size);
+    }
+
     if (error || !threads.count) {
         dprintf(diagnostic_fd, "vmia: cannot restore checkpoint: %s\n", error ? restore.message : "no guest thread");
         return 125;
@@ -1737,7 +1906,13 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
         ++engine.root.threads;
     }
     kernel_snapshot_threads_release(&threads);
-    if (darwin_guest_checkpoint_restored() || start_snapshot_gate(snapshots)) return 125;
+    if (darwin_guest_checkpoint_restored()) return 125;
+    if (multi && member_idx > 0) {
+        snapshot_engine.diagnostic_fd = engine.diagnostic_fd;
+        if (darwin_snapshot_gate_start_peer(&snapshot_engine)) return 125;
+    } else if (start_snapshot_gate(snapshots)) {
+        return 125;
+    }
     if (resumed) resumed(context);
     run_main(main_thread, main_thread->start_pc);
 }

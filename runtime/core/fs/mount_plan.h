@@ -25,6 +25,7 @@
 
 #include "core/fd/files.h"
 #include "core/fs/builtin.h"
+#include "core/fs/gpu_driver.h"
 #include "core/fs/overlayfs.h"
 #include "core/fs/tmpfs.h"
 
@@ -57,11 +58,15 @@ typedef struct {
     // The host's devices below the kernel's /dev, or NULL. A lower layer whose `fs` is NULL reads the
     // root's own dev/: its fs becomes the root's mount (KernelMount) once the table is complete.
     KernelMount *devices;
+    // Optional guest GLES/EGL driver blobs to mount read-only at /usr/lib/vmia + libglvnd ICD JSON
+    // when --gpu is active (core/fs/gpu_driver.h). NULL when unused.
+    const KernelGpuDriverBlobs *gpu_driver;
 } KernelMountPlan;
 
 // What core keeps of a process's mount table.
 typedef struct {
     KernelBuiltinMounts vfs;
+    KernelGpuDriverMount gpu_driver;
     KernelOverlayFs overlay;
     KernelTmpFs upper; // KERNEL_MOUNT_UPPER_TMPFS, or the root itself without a root layer
     KernelStat root_status; // the root layer's, which a new upper tmpfs starts with

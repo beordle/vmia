@@ -11,6 +11,7 @@
 #include "core/fd/file_lock.h"
 #include "core/instance/lease.h"
 #include "core/instance/instance.h"
+#include "core/audio/dsp.h"
 #include "core/gpu/virtgpu.h"
 #include "core/net/identity.h"
 #include "core/event/pipe.h"
@@ -1016,10 +1017,10 @@ static int read_times(const GuestMemory *memory, const uint64_t args[6], KernelT
                       (times[1].nsec != UTIME_NOW && times[1].nsec != KERNEL_UTIME_OMIT);
     *touch = times[0].nsec == UTIME_NOW && times[1].nsec == UTIME_NOW;
     *nothing = times[0].nsec == KERNEL_UTIME_OMIT && times[1].nsec == KERNEL_UTIME_OMIT;
-    struct timespec now;
-    timespec_get(&now, TIME_UTC);
+    int64_t now_ns = kernel_clock_realtime_ns();
+    KernelTimespec now = {now_ns / NANOSECONDS, now_ns % NANOSECONDS};
     for (int i = 0; i < 2; ++i)
-        if (times[i].nsec == UTIME_NOW) times[i] = (KernelTimespec){now.tv_sec, now.tv_nsec};
+        if (times[i].nsec == UTIME_NOW) times[i] = now;
     return 0;
 }
 
@@ -1100,6 +1101,21 @@ static int64_t sys_chdir(KernelFiles *files, const GuestMemory *memory, const ui
     char name[KERNEL_PATH_MAX];
     int error = guest_copy_string(memory, args[0], name, sizeof(name));
     return error ? error : kernel_files_chdir(files, name);
+}
+
+int kernel_files_chroot_path(KernelFiles *files, const char *name) {
+    if (!files || !name || !name[0]) return -LINUX_EINVAL;
+    KernelPath path;
+    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, name, KERNEL_PATH_FOLLOW, &path);
+    if (error) return error;
+    KernelStat status;
+    error = stat_resolved(&path, 0, &status);
+    if (!error && !is_directory(&status)) error = -LINUX_ENOTDIR;
+    KernelOpened opened;
+    if (!error) error = open_resolved(&path, KOPEN_PATH | KOPEN_DIRECTORY, &opened);
+    const KernelMount *mount = path.mount;
+    kernel_path_release(&path);
+    return error ? error : kernel_files_set_root(files, mount, &opened);
 }
 
 int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint64_t address) {
@@ -1685,6 +1701,7 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         {KERNEL_TIOCSCTTY, 0, 0},  {KERNEL_TIOCNOTTY, 0, 0},  {KERNEL_TIOCGPTPEER, 0, 0},
         {KERNEL_TCSBRK, 0, 0},     {KERNEL_TCSBRKP, 0, 0},    {KERNEL_TCXONC, 0, 0},
         {KERNEL_TIOCGETD, 4, 1},   {KERNEL_TIOCSETD, 4, 0},   {KERNEL_TIOCGPTLCK, 4, 1},
+        {KERNEL_TIOCPKT, 4, 0},    {KERNEL_TIOCGPKT, 4, 1},
         {LINUX_PERF_IOC_ENABLE, 0, 0}, {LINUX_PERF_IOC_DISABLE, 0, 0},
         {LINUX_PERF_IOC_RESET, 0, 0}, {LINUX_PERF_IOC_SET_OUTPUT, 0, 0},
         {LINUX_PERF_IOC_SET_FILTER, 0, 0}, {LINUX_PERF_IOC_ID, 8, 1},
@@ -1720,7 +1737,13 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
     }
     }
     if (kernel_camera_file(resource)) return kernel_camera_ioctl(resource, memory, request, args[2]);
-    if (kernel_gpu_file(resource)) return kernel_gpu_ioctl(resource, memory, files->table, request, args[2]);
+    if (kernel_audio_file(resource)) return kernel_audio_ioctl(resource, memory, request, args[2]);
+    if (kernel_gpu_file(resource)) {
+        int was_open = kernel_park_open(kernel_current);
+        int64_t gpu_result = kernel_gpu_ioctl(resource, memory, files->table, request, args[2]);
+        kernel_park_close(kernel_current, was_open);
+        return gpu_result;
+    }
     // TIOCGPTPEER makes a descriptor: the core's pseudo-terminals answer it with the caller's table.
     if (request == KERNEL_TIOCGPTPEER && kernel_pty_file(resource)) return kernel_pty_open_peer(resource, args[2], files->table);
     // The interface ioctls, which any socket answers, from the guest's network identity.

@@ -91,7 +91,7 @@ static size_t region_count;
 static unsigned char **region_bytes; // NULL until a file of its content is found
 
 static int read_profile(FILE *in, const char *name) {
-    size_t size, line;
+    size_t size, line = 0;
     char *text = read_all(in, &size);
     ShadowAotProfileUnit *more;
     size_t count;

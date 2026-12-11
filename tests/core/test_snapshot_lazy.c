@@ -1,0 +1,662 @@
+#include "check.h"
+
+#include "core/guest.h"
+#include "core/linux_errno.h"
+#include "core/mm/mm.h"
+#include "core/snapshot/http_source.h"
+#include "core/snapshot/lazy.h"
+#include "core/util/sha256.h"
+#include "host/posix/snapshot_lazy.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+// ---- Mock host & counting/fault-injecting SnapshotSource ----------------------------------------
+
+typedef struct {
+    const unsigned char *data;
+    size_t size;
+    int fail_next;      // fail this many reads with -LINUX_EIO before succeeding
+    int corrupt_once;   // flip a byte on the next read
+    uint64_t read_calls;
+    uint64_t read_bytes;
+} CountingSource;
+
+static int counting_read(void *ctx, uint64_t offset, size_t length, void *out) {
+    CountingSource *s = ctx;
+    s->read_calls++;
+    if (s->fail_next > 0) {
+        s->fail_next--;
+        return -LINUX_EIO;
+    }
+    if (offset > s->size || length > s->size - offset) return -LINUX_EINVAL;
+    memcpy(out, s->data + offset, length);
+    if (s->corrupt_once > 0 && length > 0) {
+        s->corrupt_once--;
+        ((unsigned char *)out)[0] ^= 0xFFu;
+    }
+    s->read_bytes += length;
+    return 0;
+}
+
+typedef struct {
+    unsigned char *ram;
+    uint64_t base;
+    size_t size;
+    uint64_t arm_calls;
+    uint64_t fill_calls;
+    uint64_t unarm_calls;
+    unsigned last_fill_perms;
+    int fatal_called;
+} MockHost;
+
+static int mock_arm(void *ctx, uint64_t start, size_t length, int shared) {
+    (void)start;
+    (void)length;
+    (void)shared;
+    MockHost *h = ctx;
+    h->arm_calls++;
+    return 0;
+}
+
+static void mock_unarm(void *ctx, uint64_t start, size_t length, unsigned perms, int shared) {
+    (void)start;
+    (void)length;
+    (void)perms;
+    (void)shared;
+    MockHost *h = ctx;
+    h->unarm_calls++;
+}
+
+static int mock_fill(void *ctx, uint64_t start, size_t length, const void *data, unsigned perms, int shared) {
+    (void)shared;
+    MockHost *h = ctx;
+    if (start < h->base || start - h->base + length > h->size) return -LINUX_EFAULT;
+    memcpy(h->ram + (start - h->base), data, length);
+    h->fill_calls++;
+    h->last_fill_perms = perms;
+    return 0;
+}
+
+static void mock_fatal(void *ctx, uint64_t address, const char *reason) {
+    (void)address;
+    (void)reason;
+    MockHost *h = ctx;
+    h->fatal_called++;
+}
+
+static void fill_pattern(unsigned char *buf, size_t len, unsigned seed) {
+    for (size_t i = 0; i < len; ++i) buf[i] = (unsigned char)((i * 131u + seed) & 0xFFu);
+}
+
+// ---- Test 1: splitting, fault, ready, mprotect perms, retries, SHA-256 --------------------------
+
+static void test_core_lazy_lifecycle(void) {
+    const size_t page = 4096;
+    const size_t chunk = 8192; // 2 pages per chunk
+    const size_t total = 32768; // 8 pages = 4 chunks
+    const uint64_t base = 0x20000000ULL;
+
+    unsigned char *backing = malloc(total);
+    unsigned char *ram = calloc(1, total);
+    CHECK(backing && ram);
+    fill_pattern(backing, total, 7);
+
+    GuestMemory mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.page_size = page;
+    CHECK_EQ(mm_record_map(&mem, base, total, GUEST_READ | GUEST_WRITE), 0);
+
+    CountingSource cs = {.data = backing, .size = total};
+    SnapshotSource src = {.size = total, .read = counting_read, .context = &cs};
+    MockHost host = {.ram = ram, .base = base, .size = total};
+    SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .fatal = mock_fatal};
+
+    SnapshotLazy lazy;
+    snapshot_lazy_init(&lazy, &mem, &src, &ops, &host, chunk);
+    mem.lazy = &lazy;
+
+    // Register whole 32 KiB run; should split into 4 x 8 KiB chunks.
+    CHECK_EQ(snapshot_lazy_add(&lazy, base, total, 0, total, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(lazy.count, 4);
+    CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
+    CHECK_EQ(host.arm_calls, 4);
+    CHECK_EQ(cs.read_calls, 0); // zero bytes read before access
+
+    // Address outside range returns 0 (not handled by lazy pager).
+    CHECK_EQ(snapshot_lazy_fault(&lazy, base + total + 16), 0);
+    CHECK_EQ(cs.read_calls, 0);
+
+    // Fault on chunk 2 (offset 16 KiB) with 2 transient read failures -> retries and succeeds.
+    cs.fail_next = 2;
+    CHECK_EQ(snapshot_lazy_fault(&lazy, base + 2 * chunk + 123), 1);
+    CHECK_EQ(lazy.stats.retries, 2);
+    CHECK_EQ(lazy.stats.fault_fills, 1);
+    CHECK_EQ(memcmp(ram + 2 * chunk, backing + 2 * chunk, chunk), 0);
+    // Other chunks remain untouched (all zero).
+    CHECK_EQ(ram[0], 0);
+    CHECK_EQ(ram[3 * chunk], 0);
+
+    // Simulate mprotect(PROT_READ) on chunk 3 before it fills, then ready [chunk 1 .. chunk 3].
+    CHECK_EQ(mm_record_protect(&mem, base + 3 * chunk, chunk, GUEST_READ), 0);
+    CHECK_EQ(guest_memory_ready(&mem, base + chunk + 100, 2 * chunk), 0);
+    CHECK_EQ(host.last_fill_perms, GUEST_READ);
+    CHECK_EQ(memcmp(ram + chunk, backing + chunk, 3 * chunk), 0);
+    // Chunk 0 still missing until background step or drain.
+    CHECK_EQ(snapshot_lazy_active(&lazy), 1);
+    CHECK_EQ(snapshot_lazy_step(&lazy), 1);
+    CHECK_EQ(snapshot_lazy_active(&lazy), 0);
+    CHECK_EQ(memcmp(ram, backing, total), 0);
+    // No more chunks left.
+    CHECK_EQ(snapshot_lazy_step(&lazy), 0);
+
+    snapshot_lazy_destroy(&lazy);
+    free(mem.regions);
+    free(ram);
+    free(backing);
+}
+
+// ---- Test 2: SHA-256 verification (pass + transient corruption retry + permanent fatal) ---------
+
+static void test_sha256_verify(void) {
+    const size_t page = 4096;
+    const uint64_t base = 0x30000000ULL;
+    unsigned char *backing = malloc(page * 2);
+    unsigned char *ram = calloc(1, page * 2);
+    fill_pattern(backing, page * 2, 42);
+
+    uint8_t digest0[32], digest1[32];
+    sha256(backing, page, digest0);
+    sha256(backing + page, page, digest1);
+    digest1[0] ^= 1u; // intentionally wrong digest for chunk 1
+
+    GuestMemory mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.page_size = page;
+    CHECK_EQ(mm_record_map(&mem, base, page * 2, GUEST_READ | GUEST_WRITE), 0);
+
+    CountingSource cs = {.data = backing, .size = page * 2, .corrupt_once = 1};
+    SnapshotSource src = {.size = page * 2, .read = counting_read, .context = &cs};
+    MockHost host = {.ram = ram, .base = base, .size = page * 2};
+    SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .fatal = mock_fatal};
+
+    SnapshotLazy lazy;
+    snapshot_lazy_init(&lazy, &mem, &src, &ops, &host, page);
+    CHECK_EQ(snapshot_lazy_add(&lazy, base, page, 0, page, SNAPSHOT_LAZY_CODEC_RAW, 0, digest0), 0);
+    CHECK_EQ(snapshot_lazy_add(&lazy, base + page, page, page, page, SNAPSHOT_LAZY_CODEC_RAW, 0, digest1), 0);
+
+    // Chunk 0 corrupts once on first read, retries, passes SHA-256 on second read.
+    CHECK_EQ(snapshot_lazy_fault(&lazy, base), 1);
+    CHECK_EQ(lazy.stats.retries, 1);
+    CHECK_EQ(host.fatal_called, 0);
+    CHECK_EQ(memcmp(ram, backing, page), 0);
+
+    // Chunk 1 has a permanently wrong digest -> fails after retries and invokes fatal hook.
+    CHECK_EQ(snapshot_lazy_fault(&lazy, base + page), -LINUX_EIO);
+    CHECK_EQ(host.fatal_called, 1);
+    CHECK_EQ(lazy.stats.errors, 1);
+
+    snapshot_lazy_destroy(&lazy);
+    free(mem.regions);
+    free(ram);
+    free(backing);
+}
+
+// ---- Test 3: drop (full, left-trim, right-trim, middle-split) + prefetch + drain ----------------
+
+static void test_drop_and_split(void) {
+    const size_t page = 4096;
+    const size_t total = 6 * page;
+    const uint64_t base = 0x40000000ULL;
+
+    unsigned char *backing = malloc(total);
+    unsigned char *ram = calloc(1, total);
+    fill_pattern(backing, total, 99);
+
+    GuestMemory mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.page_size = page;
+    CHECK_EQ(mm_record_map(&mem, base, total, GUEST_READ | GUEST_WRITE), 0);
+
+    SnapshotMemorySource msrc;
+    SnapshotSource src;
+    snapshot_source_memory_init(&src, &msrc, backing, total);
+    MockHost host = {.ram = ram, .base = base, .size = total};
+    SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .fatal = mock_fatal};
+
+    SnapshotLazy lazy;
+    // Keep as one 6-page chunk so we can test left-trim, right-trim, and middle-split.
+    snapshot_lazy_init(&lazy, &mem, &src, &ops, &host, total);
+    CHECK_EQ(snapshot_lazy_add(&lazy, base, total, 0, total, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+
+    // Left trim page 0.
+    snapshot_lazy_drop(&lazy, base, page);
+    // Right trim page 5.
+    snapshot_lazy_drop(&lazy, base + 5 * page, page);
+    // Middle split: drop page 2..3 (2 pages), leaving page 1 and page 4.
+    snapshot_lazy_drop(&lazy, base + 2 * page, 2 * page);
+
+    // Faulting on dropped pages returns 0 (not missing).
+    CHECK_EQ(snapshot_lazy_fault(&lazy, base + 10), 0);
+    CHECK_EQ(snapshot_lazy_fault(&lazy, base + 2 * page + 10), 0);
+    CHECK_EQ(snapshot_lazy_fault(&lazy, base + 5 * page + 10), 0);
+
+    // Prefetch page 1, then drain remaining (page 4).
+    uint64_t pref[1] = {base + page + 4};
+    CHECK_EQ(snapshot_lazy_prefetch(&lazy, pref, 1), 0);
+    CHECK_EQ(lazy.stats.prefetch_fills, 1);
+    CHECK_EQ(memcmp(ram + page, backing + page, page), 0);
+    CHECK_EQ(ram[4 * page], 0); // page 4 not yet filled
+
+    CHECK_EQ(snapshot_lazy_drain(&lazy), 0);
+    CHECK_EQ(snapshot_lazy_active(&lazy), 0);
+    CHECK_EQ(memcmp(ram + 4 * page, backing + 4 * page, page), 0);
+    // Dropped pages were never written into RAM.
+    CHECK_EQ(ram[0], 0);
+    CHECK_EQ(ram[2 * page], 0);
+    CHECK_EQ(ram[5 * page], 0);
+
+    snapshot_lazy_destroy(&lazy);
+    free(mem.regions);
+    free(ram);
+    free(backing);
+}
+
+// ---- Test 4: Real hardware PROT_NONE + SIGSEGV/SIGBUS fault via PosixSnapshotLazyHost -----------
+
+static PosixSnapshotLazyHost *g_active_posix_host = NULL;
+
+static void test_fault_signal_handler(int sig, siginfo_t *info, void *ucontext) {
+    (void)sig;
+    (void)ucontext;
+    if (g_active_posix_host && info &&
+        posix_snapshot_lazy_fault(g_active_posix_host, (uint64_t)(uintptr_t)info->si_addr) == 1) {
+        return; // page filled; resume faulting instruction
+    }
+    _exit(99);
+}
+
+static void test_posix_hardware_fault_restore(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t total = 4 * page;
+
+    unsigned char *expected = malloc(total);
+    CHECK(expected != NULL);
+    fill_pattern(expected, total, 2026);
+
+    // Write expected bytes to a real temporary file backed by PosixSnapshotFileSource.
+    char tmpl[] = "/tmp/vmia-lazy-test-XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    unlink(tmpl);
+    ssize_t written = write(fd, expected, total);
+    CHECK_EQ(written, (ssize_t)total);
+
+    void *mapped = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(mapped != MAP_FAILED);
+
+    GuestMemory mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.page_size = page;
+    CHECK_EQ(mm_record_map(&mem, (uint64_t)(uintptr_t)mapped, total, GUEST_READ | GUEST_WRITE), 0);
+
+    PosixSnapshotFileSource fsrc;
+    SnapshotSource src;
+    CHECK_EQ(posix_snapshot_source_file_init(&src, &fsrc, fd), 0);
+
+    PosixSnapshotLazyHost phost;
+    SnapshotLazyOps ops;
+    CHECK_EQ(posix_snapshot_lazy_host_init(&phost, &mem, &ops), 0);
+    phost.fatal_exit = 0;
+
+    SnapshotLazy lazy;
+    snapshot_lazy_init(&lazy, &mem, &src, &ops, &phost, page);
+    mem.lazy = &lazy;
+
+    CHECK_EQ(snapshot_lazy_add(&lazy, (uint64_t)(uintptr_t)mapped, total, 0, total,
+                               SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
+    CHECK_EQ(posix_snapshot_lazy_start(&phost, &lazy, 0), 0);
+
+    // Install SIGSEGV + SIGBUS (macOS reports PROT_NONE access as SIGBUS).
+    struct sigaction sa, old_segv, old_bus;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = test_fault_signal_handler;
+    sa.sa_flags = SA_SIGINFO;
+    g_active_posix_host = &phost;
+    CHECK_EQ(sigaction(SIGSEGV, &sa, &old_segv), 0);
+    CHECK_EQ(sigaction(SIGBUS, &sa, &old_bus), 0);
+
+    // Directly dereference pages 2 and 0: real hardware faults -> service thread fills via vm_remap/mem -> resumes!
+    volatile const unsigned char *p = (volatile const unsigned char *)mapped;
+    CHECK_EQ(p[2 * page + 77], expected[2 * page + 77]);
+    CHECK_EQ(p[19], expected[19]);
+    CHECK_EQ(lazy.stats.fault_fills, 2);
+
+    // Use guest_memory_ready on page 3 before reading it.
+    CHECK_EQ(guest_memory_ready(&mem, (uint64_t)(uintptr_t)mapped + 3 * page, page), 0);
+    CHECK_EQ(memcmp((unsigned char *)mapped + 3 * page, expected + 3 * page, page), 0);
+
+    // Drain remaining page 1 and verify full buffer.
+    CHECK_EQ(snapshot_lazy_drain(&lazy), 0);
+    CHECK_EQ(memcmp(mapped, expected, total), 0);
+
+    sigaction(SIGSEGV, &old_segv, NULL);
+    sigaction(SIGBUS, &old_bus, NULL);
+    g_active_posix_host = NULL;
+
+    posix_snapshot_lazy_host_destroy(&phost);
+    snapshot_lazy_destroy(&lazy);
+    munmap(mapped, total);
+    free(mem.regions);
+    close(fd);
+    free(expected);
+}
+
+// ---- Test 5: Live HTTP/1.1 Range + If-Match ETag lazy restore over loopback TCP -----------------
+
+typedef struct {
+    int listen_fd;
+    const unsigned char *data;
+    size_t size;
+    const char *etag;
+    atomic_int stop;
+    atomic_int requests;
+} LoopbackRangeServer;
+
+static void *range_server_main(void *arg) {
+    LoopbackRangeServer *srv = arg;
+    while (!atomic_load(&srv->stop)) {
+        int cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        char req[2048];
+        ssize_t n = read(cfd, req, sizeof(req) - 1);
+        if (n <= 0) {
+            close(cfd);
+            continue;
+        }
+        req[n] = 0;
+        atomic_fetch_add(&srv->requests, 1);
+
+        // Check If-Match if present.
+        const char *im = strstr(req, "If-Match: ");
+        if (im) {
+            im += 10;
+            const char *eol = strstr(im, "\r\n");
+            size_t ilen = eol ? (size_t)(eol - im) : strlen(im);
+            if (ilen != strlen(srv->etag) || memcmp(im, srv->etag, ilen) != 0) {
+                const char *resp412 = "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                (void)write(cfd, resp412, strlen(resp412));
+                close(cfd);
+                continue;
+            }
+        }
+
+        // Parse Range: bytes=START-END
+        const char *rg = strstr(req, "Range: bytes=");
+        unsigned long long s = 0, e = 0;
+        if (rg && sscanf(rg + 13, "%llu-%llu", &s, &e) == 2 && s <= e && e < srv->size) {
+            size_t len = (size_t)(e - s + 1);
+            char hdr[512];
+            int hlen = snprintf(hdr, sizeof(hdr),
+                                "HTTP/1.1 206 Partial Content\r\n"
+                                "Content-Range: bytes %llu-%llu/%zu\r\n"
+                                "Content-Length: %zu\r\n"
+                                "ETag: %s\r\n"
+                                "Connection: close\r\n\r\n",
+                                s, e, srv->size, len, srv->etag);
+            (void)write(cfd, hdr, (size_t)hlen);
+            (void)write(cfd, srv->data + s, len);
+        } else {
+            const char *resp400 = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            (void)write(cfd, resp400, strlen(resp400));
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_http_range_source_lazy_restore(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t total = 4 * page;
+    unsigned char *expected = malloc(total);
+    CHECK(expected != NULL);
+    fill_pattern(expected, total, 77);
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK_EQ(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)), 0);
+    CHECK_EQ(listen(lfd, 8), 0);
+    socklen_t alen = sizeof(addr);
+    CHECK_EQ(getsockname(lfd, (struct sockaddr *)&addr, &alen), 0);
+    unsigned port = ntohs(addr.sin_port);
+
+    LoopbackRangeServer srv = {
+        .listen_fd = lfd,
+        .data = expected,
+        .size = total,
+        .etag = "\"snap-v1\"",
+        .stop = 0,
+        .requests = 0,
+    };
+    pthread_t th;
+    CHECK_EQ(pthread_create(&th, NULL, range_server_main, &srv), 0);
+
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/app.snap", port);
+
+    SnapshotHttpSource hsrc;
+    SnapshotSource src;
+    CHECK_EQ(snapshot_source_http_init(&src, &hsrc, NULL, url, 1), 0);
+    CHECK_EQ(src.size, (uint64_t)total);
+    CHECK_EQ(strcmp(hsrc.etag, "\"snap-v1\""), 0);
+
+    void *mapped = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(mapped != MAP_FAILED);
+
+    GuestMemory mem;
+    memset(&mem, 0, sizeof(mem));
+    mem.page_size = page;
+    CHECK_EQ(mm_record_map(&mem, (uint64_t)(uintptr_t)mapped, total, GUEST_READ | GUEST_WRITE), 0);
+
+    PosixSnapshotLazyHost phost;
+    SnapshotLazyOps ops;
+    CHECK_EQ(posix_snapshot_lazy_host_init(&phost, &mem, &ops), 0);
+    phost.fatal_exit = 0;
+
+    SnapshotLazy lazy;
+    snapshot_lazy_init(&lazy, &mem, &src, &ops, &phost, page);
+    mem.lazy = &lazy;
+
+    CHECK_EQ(snapshot_lazy_add(&lazy, (uint64_t)(uintptr_t)mapped, total, 0, total,
+                               SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
+    CHECK_EQ(posix_snapshot_lazy_start(&phost, &lazy, 0), 0);
+
+    struct sigaction sa, old_segv, old_bus;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = test_fault_signal_handler;
+    sa.sa_flags = SA_SIGINFO;
+    g_active_posix_host = &phost;
+    CHECK_EQ(sigaction(SIGSEGV, &sa, &old_segv), 0);
+    CHECK_EQ(sigaction(SIGBUS, &sa, &old_bus), 0);
+
+    // Hardware fault on page 2 -> served over live HTTP/1.1 206 Range + If-Match!
+    volatile const unsigned char *p = (volatile const unsigned char *)mapped;
+    CHECK_EQ(p[2 * page + 55], expected[2 * page + 55]);
+    CHECK_EQ(lazy.stats.fault_fills, 1);
+
+    // Simulate object overwrite on remote storage (ETag changes) -> direct read returns -LINUX_ESTALE.
+    srv.etag = "\"snap-v2\"";
+    unsigned char tmp[16];
+    CHECK_EQ(src.read(src.context, 0, sizeof(tmp), tmp), -LINUX_ESTALE);
+
+    sigaction(SIGSEGV, &old_segv, NULL);
+    sigaction(SIGBUS, &old_bus, NULL);
+    g_active_posix_host = NULL;
+
+    posix_snapshot_lazy_host_destroy(&phost);
+    snapshot_lazy_destroy(&lazy);
+    snapshot_source_http_destroy(&hsrc);
+
+    atomic_store(&srv.stop, 1);
+    shutdown(lfd, SHUT_RDWR);
+    close(lfd);
+    pthread_join(th, NULL);
+
+    munmap(mapped, total);
+    free(mem.regions);
+    free(expected);
+}
+
+static void test_lz4_codec_and_lazy_decompress(void) {
+    const size_t raw_len = 65536;
+    unsigned char *raw = malloc(raw_len);
+    unsigned char *comp = malloc(raw_len + 4096);
+    unsigned char *out = calloc(1, raw_len);
+    CHECK(raw && comp && out);
+    for (size_t i = 0; i < raw_len; ++i) {
+        raw[i] = (i < 16384) ? (unsigned char)(i & 0x3f) : (i < 49152 ? 0xaa : (unsigned char)((i * 37) & 0xff));
+    }
+    size_t comp_len = 0;
+    CHECK_EQ(snapshot_lz4_compress(raw, raw_len, comp, raw_len + 4096, &comp_len), 0);
+    CHECK(comp_len > 0 && comp_len < raw_len / 2);
+    CHECK_EQ(snapshot_lz4_decompress(comp, comp_len, out, raw_len), 0);
+    CHECK_EQ(memcmp(raw, out, raw_len), 0);
+
+    // Lazy fault on a compressed LZ4 chunk with SHA-256 verification + partial drop invariant.
+    unsigned char digest[32];
+    Sha256 h;
+    sha256_init(&h);
+    sha256_update(&h, raw, raw_len);
+    sha256_final(&h, digest);
+
+    SnapshotMemorySource msrc;
+    SnapshotSource src;
+    snapshot_source_memory_init(&src, &msrc, comp, comp_len);
+
+    unsigned char *guest = calloc(1, raw_len);
+    GuestMemory mem;
+    GuestRegion reg = {.start = {0x100000}, .size = raw_len, .permissions = GUEST_READ | GUEST_WRITE};
+    memset(&mem, 0, sizeof(mem));
+    mem.page_size = 4096;
+    mem.regions = &reg;
+    mem.region_count = 1;
+    mem.fixed_backing = guest;
+    mem.fixed_start = 0x100000;
+    mem.fixed_end = 0x100000 + raw_len;
+
+    MockHost mhost = {.ram = guest, .base = 0x100000, .size = raw_len};
+    SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .unarm = mock_unarm};
+    SnapshotLazy lazy;
+    snapshot_lazy_init(&lazy, &mem, &src, &ops, &mhost, raw_len);
+    CHECK_EQ(snapshot_lazy_add(&lazy, 0x100000, raw_len, 0, comp_len, SNAPSHOT_LAZY_CODEC_LZ4, 0, digest), 0);
+    CHECK_EQ(snapshot_lazy_arm_all(&lazy), 0);
+    // Partial drop on a compressed chunk must materialize first (Invariant 2) instead of corrupting offset.
+    snapshot_lazy_drop(&lazy, 0x100000, 4096);
+    CHECK_EQ(memcmp(guest + 4096, raw + 4096, raw_len - 4096), 0);
+    CHECK_EQ(snapshot_lazy_active(&lazy), 0);
+
+    snapshot_lazy_destroy(&lazy);
+    free(guest);
+    free(raw);
+    free(comp);
+    free(out);
+}
+
+static void test_block_cache_hits_and_eviction(void) {
+    unsigned char backing[4 * 4096];
+    for (size_t i = 0; i < sizeof(backing); ++i) backing[i] = (unsigned char)((i * 13 + 7) & 0xff);
+    SnapshotMemorySource msrc;
+    SnapshotSource raw_src;
+    snapshot_source_memory_init(&raw_src, &msrc, backing, sizeof(backing));
+
+    SnapshotBlockCache cache;
+    CHECK_EQ(snapshot_block_cache_init(&cache, &raw_src, 4096, 2), 0);
+    unsigned char buf[4096];
+    CHECK_EQ(cache.source.read(cache.source.context, 0, 4096, buf), 0);
+    CHECK_EQ(memcmp(buf, backing, 4096), 0);
+    CHECK_EQ(cache.misses, 1);
+    CHECK_EQ(cache.hits, 0);
+
+    // Second read of block 0 hits cache.
+    CHECK_EQ(cache.source.read(cache.source.context, 128, 256, buf), 0);
+    CHECK_EQ(memcmp(buf, backing + 128, 256), 0);
+    CHECK_EQ(cache.hits, 1);
+
+    // Read blocks 1 and 2 -> evicts block 0 (only 2 slots).
+    CHECK_EQ(cache.source.read(cache.source.context, 4096, 4096, buf), 0);
+    CHECK_EQ(cache.source.read(cache.source.context, 8192, 4096, buf), 0);
+    CHECK_EQ(cache.misses, 3);
+    CHECK_EQ(memcmp(buf, backing + 8192, 4096), 0);
+
+    snapshot_block_cache_destroy(&cache);
+}
+
+static void test_lazy_fork_zero_pull_and_unarm_on_drop(void) {
+    const size_t total = 3 * 4096;
+    unsigned char data[3 * 4096];
+    memset(data, 0x5a, sizeof(data));
+    SnapshotMemorySource msrc;
+    SnapshotSource src;
+    snapshot_source_memory_init(&src, &msrc, data, sizeof(data));
+
+    unsigned char pbuf[3 * 4096] = {0}, cbuf[3 * 4096] = {0};
+    GuestRegion pregs[2] = {
+        {.start = {0x200000}, .size = 2 * 4096, .permissions = GUEST_READ | GUEST_WRITE},
+        {.start = {0x202000}, .size = 4096, .permissions = GUEST_READ | GUEST_WRITE | GUEST_WIPEONFORK},
+    };
+    GuestMemory pmem = {.page_size = 4096, .regions = pregs, .region_count = 2,
+                        .fixed_backing = pbuf, .fixed_start = 0x200000, .fixed_end = 0x200000 + total};
+    GuestMemory cmem = pmem;
+    cmem.fixed_backing = cbuf;
+
+    MockHost phost = {.ram = pbuf, .base = 0x200000, .size = total};
+    MockHost chost = {.ram = cbuf, .base = 0x200000, .size = total};
+    SnapshotLazyOps ops = {.arm = mock_arm, .fill = mock_fill, .unarm = mock_unarm};
+
+    SnapshotLazy plazy, clazy;
+    snapshot_lazy_init(&plazy, &pmem, &src, &ops, &phost, total);
+    CHECK_EQ(snapshot_lazy_add(&plazy, 0x200000, total, 0, total, SNAPSHOT_LAZY_CODEC_RAW, 0, NULL), 0);
+    CHECK_EQ(snapshot_lazy_arm_all(&plazy), 0);
+
+    // Zero-pull fork: clones remaining missing descriptors with 0 source reads, trims WIPEONFORK tail.
+    CHECK_EQ(snapshot_lazy_fork(&clazy, &plazy, &cmem, &ops, &chost), 1);
+    CHECK_EQ(plazy.stats.source_reads, 0);
+    CHECK_EQ(clazy.stats.source_reads, 0);
+    CHECK_EQ(clazy.count, 1);
+    CHECK_EQ(clazy.chunks[0].length, 2 * 4096);
+
+    // Invariant 1: MADV_DONTNEED drop on parent must call ops->unarm on still-mapped page.
+    size_t unarms_before = phost.unarm_calls;
+    snapshot_lazy_drop(&plazy, 0x200000, 4096);
+    CHECK(phost.unarm_calls > unarms_before);
+
+    snapshot_lazy_destroy(&clazy);
+    snapshot_lazy_destroy(&plazy);
+}
+
+int main(void) {
+    test_core_lazy_lifecycle();
+    test_sha256_verify();
+    test_drop_and_split();
+    test_posix_hardware_fault_restore();
+    test_http_range_source_lazy_restore();
+    test_lz4_codec_and_lazy_decompress();
+    test_block_cache_hits_and_eviction();
+    test_lazy_fork_zero_pull_and_unarm_on_drop();
+    return check_result();
+}

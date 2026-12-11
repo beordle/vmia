@@ -45,6 +45,7 @@ typedef struct {
 
 struct KernelObjects;
 struct ExecHooks;
+struct SnapshotLazy;
 
 typedef struct GuestMemory {
     // The instance's objects (core/instance/object.h), which the shared mappings of this memory hold; NULL
@@ -72,7 +73,18 @@ typedef struct GuestMemory {
     // Permissions every new mapping gets besides its own, Linux's def_flags: GUEST_LOCKED after
     // mlockall(MCL_FUTURE) (core/mm/mm.h, mm_lock_all). A fork child and a new program start without.
     unsigned default_flags;
+    // Active lazy-restore pager (core/snapshot/lazy.h), or NULL when memory is eagerly populated.
+    struct SnapshotLazy *lazy;
+    // Optional host page-reclaim/swap pager (e.g. ESP32 ZRAM-LZ4 + Flash swap), NULL on desktop.
+    const struct GuestSwapOps *swap;
+    void *swap_context;
 } GuestMemory;
+
+typedef struct GuestSwapOps {
+    int (*ready)(void *context, uint64_t start, size_t size);
+    void (*drop)(void *context, uint64_t start, uint64_t size);
+    void (*drop_all)(void *context);
+} GuestSwapOps;
 
 typedef struct {
     GuestAddress entry;
@@ -203,6 +215,33 @@ static inline void *guest_memory_data(const GuestMemory *memory, uint64_t addres
 // GUEST_WRITE, that much is made the process's own to write (guest_memory_own): a caller may write
 // there through guest_memory_data too. (Where there is no memory left for that, less.)
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required);
+// Ensures lazily-restored snapshot pages in [start, start + size) are present before accessing
+// guest memory from the host. Fast-path inline when no lazy restore is attached.
+int guest_memory_ready_slow(const GuestMemory *memory, uint64_t start, size_t size);
+void guest_memory_lazy_drop_slow(const GuestMemory *memory, uint64_t start, uint64_t size);
+void guest_memory_lazy_drop_all_slow(GuestMemory *memory);
+void guest_memory_lazy_rearm_slow(const GuestMemory *memory, uint64_t start, uint64_t size);
+static inline int guest_memory_ready(const GuestMemory *memory, uint64_t start, size_t size) {
+    if (!memory || !size) return 0;
+    int err = memory->lazy ? guest_memory_ready_slow(memory, start, size) : 0;
+    if (!err && memory->swap && memory->swap->ready)
+        err = memory->swap->ready(memory->swap_context, start, size);
+    return err;
+}
+static inline void guest_memory_lazy_drop(const GuestMemory *memory, uint64_t start, uint64_t size) {
+    if (!memory || !size) return;
+    if (memory->lazy) guest_memory_lazy_drop_slow(memory, start, size);
+    if (memory->swap && memory->swap->drop) memory->swap->drop(memory->swap_context, start, size);
+}
+static inline void guest_memory_lazy_drop_all(GuestMemory *memory) {
+    if (!memory) return;
+    if (memory->lazy) guest_memory_lazy_drop_all_slow(memory);
+    if (memory->swap && memory->swap->drop_all) memory->swap->drop_all(memory->swap_context);
+}
+static inline void guest_memory_lazy_rearm(const GuestMemory *memory, uint64_t start, uint64_t size) {
+    if (!memory || !memory->lazy || !size) return;
+    guest_memory_lazy_rearm_slow(memory, start, size);
+}
 // The same, but no further than [start, start + size) lies on the host in one piece: for a caller
 // that then accesses it through guest_memory_data.
 size_t guest_memory_piece_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required);

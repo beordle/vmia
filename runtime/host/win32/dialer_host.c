@@ -6,6 +6,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <string.h>
+#include "host/common/socket_addr.h"
 
 enum { GUEST_AF_INET6 = 10 };
 
@@ -33,28 +34,8 @@ static int dial_open(void *context, unsigned family, uintptr_t *out) {
 static int dial_connect(void *context, uintptr_t socket, unsigned family, const KernelNetEndpoint *server) {
     (void)context;
     struct sockaddr_storage address;
-    memset(&address, 0, sizeof(address));
-    int size;
-    if (family != GUEST_AF_INET6) {
-        if (server->family != KERNEL_NET_INET) return -LINUX_EAFNOSUPPORT;
-        struct sockaddr_in *in = (void *)&address;
-        in->sin_family = AF_INET;
-        in->sin_port = htons(server->port);
-        memcpy(&in->sin_addr, server->address, 4);
-        size = sizeof(*in);
-    } else {
-        struct sockaddr_in6 *in = (void *)&address;
-        in->sin6_family = AF_INET6;
-        in->sin6_port = htons(server->port);
-        uint8_t *bytes = (uint8_t *)&in->sin6_addr;
-        if (server->family == KERNEL_NET_INET) {
-            bytes[10] = bytes[11] = 0xff;
-            memcpy(bytes + 12, server->address, 4);
-        } else {
-            memcpy(bytes, server->address, 16);
-        }
-        size = sizeof(*in);
-    }
+    int size = host_net_endpoint_to_native(family, server, &address);
+    if (size < 0) return size;
     if (!connect((SOCKET)socket, (struct sockaddr *)&address, size)) return 0;
     int error = WSAGetLastError();
     return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS ? -LINUX_EINPROGRESS : -linux_errno_from_wsa(error);

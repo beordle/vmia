@@ -17,4 +17,9 @@ int kernel_seccomp_mode(const KernelTask *task);
 int kernel_seccomp_check(KernelTask *task, GuestMachine machine, const GuestSyscall *call, GuestSyscallResult *result);
 void kernel_seccomp_sync_creds(KernelTask *task);
 
+struct SnapshotWriter;
+struct SnapshotReader;
+void kernel_seccomp_snapshot_save(const KernelTask *task, struct SnapshotWriter *out);
+int kernel_seccomp_snapshot_restore(KernelTask *task, struct SnapshotReader *in);
+
 #endif

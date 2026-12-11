@@ -14,12 +14,17 @@
 
 #include "core/mm/mm.h"
 #include "core/snapshot/snapshot.h"
+#include "core/task/inprocess.h"
 
 typedef struct {
     // Fills in what the engine keeps of the process into `save` (darwin_guest.c filled in the
     // rest): its memory in *memory, which `save` then names, its CPU and instruction set, and
     // thread_state. NULL, or why the process cannot be snapshotted now (the client is told).
     const char *(*prepare)(KernelSnapshotSave *save, MmSpace *memory);
+    // Optional: when the worker hosts multiple guest processes in-process (--debug window),
+    // prepare a specific in-process guest for SNAPSHOT_SESSION capture.
+    KernelInprocess *inprocess;
+    const char *(*prepare_process)(KernelProcess *process, KernelSnapshotSave *save, MmSpace *memory);
     int diagnostic_fd; // where the gate says what only the worker can tell
 } DarwinSnapshotEngine;
 
@@ -27,8 +32,16 @@ typedef struct {
 // worker's descriptors are laid out so). Once, as the process's guest code is about to run (its
 // start, or its restore). 0, or -1.
 int darwin_snapshot_gate_start(const DarwinSnapshotEngine *engine);
-// A host fork's child: the snapshots are its parent's; its copies of the gate and the stream, if
-// the parent had them, go, so that they do not outlive the parent.
+// Starts the peer checkpoint watcher thread for a forked or restored peer worker process so it
+// participates in multi-process SNAPSHOT_SESSION freezes coordinated via KernelSnapshotCoord.
+int darwin_snapshot_gate_start_peer(const DarwinSnapshotEngine *engine);
+// A host fork's child: closes its copies of the leader's gate and stream fds, keeping gate_engine
+// so darwin_snapshot_gate_start_peer() can re-arm peer checkpointing once the child is ready.
 void darwin_snapshot_gate_forked(void);
+// Captures a snapshot of the running in-process instance directly into `path` (used by iOS where
+// there is no supervisor control socket). Returns 0 or a positive host errno, with reason in
+// `message` on failure.
+int darwin_snapshot_capture_file(const DarwinSnapshotEngine *engine, const char *path, int same_cpu, char *message,
+                                 size_t capacity);
 
 #endif

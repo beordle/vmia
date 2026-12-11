@@ -126,7 +126,8 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
 // darwin_guest_init; `settings` must stay valid.
 typedef struct {
     int streams[3];
-    const char *egress, *dns;
+    const char *egress, *dns, *remap;
+    const char *root_url; // optional http(s):// URL for a remote ELFROOT3 rootfs pack
     const char *const *publish;
     size_t publish_count;
 } DarwinGuestSettings;
@@ -139,6 +140,7 @@ void darwin_guest_terminal_signal(int signal);
 // A snapshot of the process (fixed_native.c), in whichever memory it is (window_memory.h) but the
 // host's own: what this part of the worker records and restores.
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save);
+void darwin_guest_checkpoint_save_process(KernelProcess *process, KernelSnapshotSave *save);
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore);
 int darwin_guest_checkpoint_restored(void);
 void darwin_guest_checkpoint_rejected(void);
@@ -154,6 +156,7 @@ int darwin_guest_chdir(const char *path);
 // The engine that runs guest code from now on (at start, or execve into another); `engine` must
 // stay valid.
 void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine);
+void darwin_guest_set_engine(const DarwinGuestEngine *engine);
 
 // `thread` (its task and tid set) is one of its process's, run by host thread `host`, from now
 // until it is detached. Attach with the creator's clone holding the process's ALL locks, detach with

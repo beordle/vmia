@@ -109,6 +109,8 @@ typedef struct {
     // host maps (core/task/image.h). The host sets it after kernel_imagefs_init, and keeps it open while
     // the file system is mounted.
     int64_t host_file;
+    int has_snapshot_identity;
+    char snapshot_identity[65];
 } KernelImageFs;
 
 // Checks the whole image (the format above, every offset and length in bounds) and makes `fs` the
@@ -130,5 +132,45 @@ KernelFsNode kernel_imagefs_root(const KernelImageFs *fs);
 // in place: a range of the image, so that a host can map or load it without copying. Returns 0, or
 // -LINUX_EINVAL for any other file (the caller reads it instead).
 int kernel_imagefs_contents(const GuestFdResource *file, const void **bytes, size_t *size);
+// Returns 1 if `file` is an open regular file of a KernelImageFs (either in-memory or block-cached).
+int kernel_imagefs_is_file(const GuestFdResource *file);
+// Reads `[offset, offset + length)` from an imagefs file into a freshly allocated buffer `*out_buf`
+// (caller frees). Used when mapping a block-cached (e.g. HTTP/COS) pack file without a contiguous
+// in-memory pointer. Returns 0 or a negative Linux errno.
+int kernel_imagefs_read_slice(const GuestFdResource *file, uint64_t offset, size_t length,
+                              unsigned char **out_buf, size_t *out_len);
+
+// Pluggable 64 KiB block-cached KernelImageSource adapter (43-lazy-snapshot-cos.md): wraps any
+// random-access backend (COS HTTP 206 Range, JS Fetch Worker, local file) so imagefs fetches only
+// the ELFROOT3 index + touched 64 KiB file blocks on demand.
+enum { KERNEL_IMAGE_CACHE_DEFAULT_MAX_BYTES = 64u * 1024u * 1024u }; // 64 MiB LRU cap
+
+typedef struct KernelImageBlockEntry {
+    uint64_t block_index;
+    unsigned char *data;
+    size_t valid_bytes;
+    uint64_t stamp;
+} KernelImageBlockEntry;
+
+typedef struct KernelImageBlockCache {
+    int (*read_range)(void *context, uint64_t offset, size_t length, void *out);
+    void *context;
+    uint64_t size;
+    size_t block_size;   // default 65536 (1 MiB recommended for COS)
+    size_t max_bytes;    // LRU eviction cap (0 = unlimited; default 64 MiB)
+    size_t cached_bytes;
+    uint64_t clock;
+    uint64_t evictions;
+    KernelImageBlockEntry *entries;
+    size_t count, capacity;
+    KernelMutex lock;
+} KernelImageBlockCache;
+
+// Initializes a block-cached KernelImageSource. `block_size == 0` uses 65536 (64 KiB).
+void kernel_image_block_cache_init(KernelImageBlockCache *cache, uint64_t total_size, size_t block_size,
+                                   int (*read_range)(void *context, uint64_t offset, size_t length, void *out),
+                                   void *context, KernelImageSource *out_source);
+void kernel_image_block_cache_set_limit(KernelImageBlockCache *cache, size_t max_bytes);
+void kernel_image_block_cache_destroy(KernelImageBlockCache *cache);
 
 #endif

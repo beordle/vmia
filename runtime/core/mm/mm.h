@@ -287,8 +287,9 @@ struct MmSpace {
     uint64_t map_32bit_limit; // where MAP_32BIT mappings must end, or 0 when the ABI has no MAP_32BIT
     // The whole window is a host reservation for the guest, including automatic placements.
     int use_window_arena;
-    // With use_window_arena: where what the kernel places goes, [low, arena_end) (0: to high). A
+    // With use_window_arena: where what the kernel places goes, [arena_low, arena_end) (0: low / high). A
     // hint is taken anywhere in [low, high) where it is free, as Linux takes one.
+    uint64_t arena_low;
     uint64_t arena_end;
     const MmHost *host;
     void *context;            // the host's
@@ -378,5 +379,9 @@ int64_t mm_place_in(const MmSpace *space, uint64_t hint, uint64_t size, MmTake t
 // the holder is the host process). The caller keeps both spaces from changing meanwhile. 0, or a
 // negative Linux errno with what was copied still in `child` (the caller discards it).
 int mm_fork_copy(const MmSpace *child, const MmSpace *parent);
+
+// Tears down all guest mappings in `space` (regions and stack) and detaches any attached lazy
+// snapshot table so execve/process teardown cannot leave stale lazy stack or region chunks.
+void mm_reset(const MmSpace *space);
 
 #endif

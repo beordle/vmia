@@ -244,6 +244,8 @@ SHA-256 用 core 已有的 `core/sha256.{h,c}`。它是可移植的 C，每秒�
 
 ### 惰性恢复
 
+> 进度与完整架构见 [43-lazy-snapshot-cos.md](43-lazy-snapshot-cos.md)：已落地 `core/snapshot/lazy.{h,c}`、`core/snapshot/http_source.{h,c}`、`core/fetch/fetch.{h,c}` (`fetch_range`)、POSIX/macOS/Linux/Win32/Wasm 适配器、`GuestPaged` 47 位 64 MiB 高地址段与 CLI `--lazy`，并在 macOS 实跑通过 Mini COS 回归、`vmia.wasm` 真 Alpine COS 惰性恢复与无兼容模式 **Rosetta ↔ COS ↔ Wasm** 双向迁移（Linux/Windows/iOS 为交叉编译通过，尚未在对应宿主实机运行）。
+
 从对象存储恢复时，先取头部、恢复元数据、建好映射，然后就让线程运行；内存的块在第一次被碰到时才取。
 
 **core 的部分**（新的 `core/snapshot_lazy.{h,c}`）：

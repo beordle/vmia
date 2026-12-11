@@ -9,8 +9,10 @@
 //
 // Listens on 127.0.0.1:8080 by default. Only for development: it serves every file below DIR.
 import {createServer} from 'node:http';
-import {createReadStream, statSync} from 'node:fs';
-import {extname, join, resolve, sep} from 'node:path';
+import {createConnection} from 'node:net';
+import {createHash} from 'node:crypto';
+import {createReadStream, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync} from 'node:fs';
+import {basename, extname, join, resolve, sep} from 'node:path';
 
 const types = {
   '.html': 'text/html; charset=utf-8',
@@ -25,13 +27,14 @@ const types = {
   '.ico': 'image/x-icon',
 };
 
-const usage = 'usage: node serve.mjs DIR [--port PORT] [--host HOST] [--no-isolation]';
+const usage = 'usage: node serve.mjs DIR [--port PORT] [--host HOST] [--cos DIR] [--no-isolation]';
 const args = process.argv.slice(2);
-let root = null, port = 8080, host = '127.0.0.1', isolation = true;
+let root = null, cosDir = null, port = 8080, host = '127.0.0.1', isolation = true;
 while (args.length) {
   const word = args.shift();
   if (word === '--port') port = Number(args.shift());
   else if (word === '--host') host = args.shift();
+  else if (word === '--cos') cosDir = resolve(args.shift());
   else if (word === '--no-isolation') isolation = false;
   else if (!word.startsWith('-') && root === null) root = resolve(word);
   else root = undefined;
@@ -39,6 +42,73 @@ while (args.length) {
 if (!root || !Number.isInteger(port) || !host) {
   process.stderr.write(`${usage}\n`);
   process.exit(2);
+}
+if (!cosDir) cosDir = join(root, 'cos');
+
+const etagOf = (file, size, mtimeMs) => {
+  if (size <= 16 * 1024 * 1024) {
+    return `"${createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 32)}"`;
+  }
+  return `"${size.toString(16)}-${Math.floor(mtimeMs).toString(16)}"`;
+};
+
+const serveFileWithRange = (request, response, headers, file, stat, contentType) => {
+  const etag = etagOf(file, stat.size, stat.mtimeMs);
+  const baseHeaders = {
+    ...headers,
+    'Content-Type': contentType,
+    'Accept-Ranges': 'bytes',
+    'ETag': etag,
+  };
+  const ifMatch = request.headers['if-match'];
+  if (ifMatch && ifMatch !== '*' && ifMatch !== etag) {
+    response.writeHead(412, {...baseHeaders, 'Content-Type': 'text/plain; charset=utf-8'});
+    return response.end('Precondition Failed\n');
+  }
+  const range = request.headers.range;
+  if (range) {
+    const m = /^bytes=(\d+)-(\d*)$/.exec(range.trim());
+    if (!m) {
+      response.writeHead(416, {...baseHeaders, 'Content-Range': `bytes */${stat.size}`});
+      return response.end();
+    }
+    const start = Number(m[1]);
+    const end = m[2] ? Math.min(Number(m[2]), stat.size - 1) : stat.size - 1;
+    if (start > end || start >= stat.size) {
+      response.writeHead(416, {...baseHeaders, 'Content-Range': `bytes */${stat.size}`});
+      return response.end();
+    }
+    response.writeHead(206, {
+      ...baseHeaders,
+      'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+      'Content-Length': end - start + 1,
+    });
+    if (request.method === 'HEAD') return response.end();
+    return createReadStream(file, {start, end}).pipe(response);
+  }
+  response.writeHead(200, {...baseHeaders, 'Content-Length': stat.size});
+  if (request.method === 'HEAD') return response.end();
+  return createReadStream(file).pipe(response);
+};
+
+const signalRooms = new Map(); // room -> { offer, answer, ts }
+const casBlobs = new Map();    // key -> Buffer (immutable CAS blobs simulating R2)
+const workspaces = new Map();  // id -> { id, head_rev, head_manifest, memory_blob, lease_token, revs: [] }
+
+function getOrCreateWs(id) {
+  let ws = workspaces.get(id);
+  if (!ws) {
+    ws = {
+      id,
+      head_rev: 0,
+      head_manifest: '',
+      memory_blob: '',
+      lease_token: `lease-${Math.random().toString(36).slice(2, 10)}`,
+      revs: [],
+    };
+    workspaces.set(id, ws);
+  }
+  return ws;
 }
 
 const server = createServer((request, response) => {
@@ -52,13 +122,202 @@ const server = createServer((request, response) => {
     response.writeHead(code, {...headers, 'Content-Type': 'text/plain; charset=utf-8'});
     response.end(`${text}\n`);
   };
-  if (request.method !== 'GET' && request.method !== 'HEAD') return fail(405, 'GET or HEAD');
   let path;
   try {
     path = decodeURIComponent(new URL(request.url, 'http://host').pathname);
   } catch {
     return fail(400, 'bad path');
   }
+
+  // Batch dedup probe: POST /api/blobs/have { keys: [...] } -> { have: [true, false, ...] }.
+  if (path === '/api/blobs/have') {
+    if (request.method !== 'POST') return fail(405, 'POST');
+    const chunks = [];
+    request.on('data', c => chunks.push(c));
+    request.on('end', () => {
+      let body = {};
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {}
+      const keys = Array.isArray(body.keys) ? body.keys : [];
+      const have = keys.map(k => typeof k === 'string' && casBlobs.has(k));
+      response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+      response.end(JSON.stringify({have}));
+    });
+    return;
+  }
+
+  // Local R2 CAS blob store simulator: PUT/GET /api/blobs/:key (immutable content-addressed).
+  const blobMatch = /^\/api\/blobs\/([0-9a-f]{64})$/.exec(path);
+  if (blobMatch) {
+    const key = blobMatch[1];
+    if (request.method === 'PUT') {
+      const chunks = [];
+      request.on('data', c => chunks.push(c));
+      request.on('end', () => {
+        if (!casBlobs.has(key)) casBlobs.set(key, Buffer.concat(chunks));
+        response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+        response.end(JSON.stringify({ok: true, key, size: casBlobs.get(key).length}));
+      });
+      return;
+    }
+    if (request.method === 'GET') {
+      const buf = casBlobs.get(key);
+      if (!buf) return fail(404, 'blob not found');
+      response.writeHead(200, {
+        ...headers,
+        'Content-Type': 'application/octet-stream',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'Content-Length': buf.length,
+      });
+      return response.end(buf);
+    }
+    return fail(405, 'GET or PUT');
+  }
+
+  // Local D1 transactional workspace metadata simulator: /api/ws/:id/(manifest|fork|rollback).
+  const wsMatch = /^\/api\/ws\/([A-Za-z0-9_-]{1,64})\/(manifest|fork|rollback)$/.exec(path);
+  if (wsMatch) {
+    const [, wsId, action] = wsMatch;
+    if (action === 'manifest' && request.method === 'GET') {
+      const ws = getOrCreateWs(wsId);
+      response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+      return response.end(JSON.stringify({
+        id: ws.id, head_rev: ws.head_rev, head_manifest: ws.head_manifest,
+        memory_blob: ws.memory_blob, lease_token: ws.lease_token,
+      }));
+    }
+    if (request.method === 'POST') {
+      const chunks = [];
+      request.on('data', c => chunks.push(c));
+      request.on('end', () => {
+        let body = {};
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {}
+        const ws = getOrCreateWs(wsId);
+        if (action === 'manifest') {
+          if (body.base_rev !== ws.head_rev || (ws.lease_token && body.lease_token !== ws.lease_token)) {
+            response.writeHead(409, {...headers, 'Content-Type': 'application/json'});
+            return response.end(JSON.stringify({error: 'conflict', head_rev: ws.head_rev}));
+          }
+          ws.head_rev += 1;
+          ws.head_manifest = String(body.manifest_key || '');
+          if (body.memory_blob !== undefined) ws.memory_blob = String(body.memory_blob || '');
+          ws.revs.push({rev: ws.head_rev, manifest_key: ws.head_manifest, memory_blob: ws.memory_blob, ts: Date.now()});
+          response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+          return response.end(JSON.stringify({ok: true, head_rev: ws.head_rev}));
+        }
+        if (action === 'fork') {
+          const newId = body.new_id || `${wsId}-fork-${Math.random().toString(36).slice(2, 7)}`;
+          const base = Number.isInteger(body.rev) ? ws.revs.find(r => r.rev === body.rev) : null;
+          const forked = {
+            id: newId,
+            head_rev: base ? base.rev : ws.head_rev,
+            head_manifest: base ? base.manifest_key : ws.head_manifest,
+            memory_blob: body.include_memory ? (base ? base.memory_blob : ws.memory_blob) : '',
+            lease_token: `lease-${Math.random().toString(36).slice(2, 10)}`,
+            revs: [{rev: base ? base.rev : ws.head_rev, manifest_key: base ? base.manifest_key : ws.head_manifest, memory_blob: '', ts: Date.now()}],
+          };
+          workspaces.set(newId, forked);
+          response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+          return response.end(JSON.stringify({
+            ok: true, id: forked.id, head_rev: forked.head_rev,
+            head_manifest: forked.head_manifest, lease_token: forked.lease_token,
+          }));
+        }
+        if (action === 'rollback') {
+          const target = ws.revs.find(r => r.rev === Number(body.rev));
+          if (!target) return fail(404, 'rev not found');
+          ws.head_rev += 1;
+          ws.head_manifest = target.manifest_key;
+          ws.memory_blob = target.memory_blob;
+          ws.revs.push({rev: ws.head_rev, manifest_key: ws.head_manifest, memory_blob: ws.memory_blob, ts: Date.now()});
+          response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+          return response.end(JSON.stringify({ok: true, head_rev: ws.head_rev, head_manifest: ws.head_manifest}));
+        }
+      });
+      return;
+    }
+    return fail(405, 'GET or POST');
+  }
+
+  // Minimal WebRTC signaling endpoint: PUT/GET /signal/:room/(offer|answer|ice-src|ice-dst).
+  const sigMatch = /^\/signal\/([A-Za-z0-9_-]{1,64})\/(offer|answer|ice-src|ice-dst)$/.exec(path);
+  if (sigMatch) {
+    const [, room, slot] = sigMatch;
+    if (request.method === 'PUT' || request.method === 'POST') {
+      const chunks = [];
+      request.on('data', c => chunks.push(c));
+      request.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        let entry = signalRooms.get(room);
+        if (!entry) entry = {offer: null, answer: null, 'ice-src': [], 'ice-dst': [], ts: Date.now()};
+        if (slot === 'ice-src' || slot === 'ice-dst') entry[slot].push(JSON.parse(body));
+        else entry[slot] = body;
+        entry.ts = Date.now();
+        signalRooms.set(room, entry);
+        response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+        response.end(JSON.stringify({ok: true, room, slot}));
+      });
+      return;
+    }
+    if (request.method === 'GET') {
+      const entry = signalRooms.get(room);
+      if (slot === 'ice-src' || slot === 'ice-dst') {
+        response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+        return response.end(JSON.stringify(entry ? entry[slot] : []));
+      }
+      if (!entry || !entry[slot]) {
+        response.writeHead(204, headers);
+        return response.end();
+      }
+      response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+      return response.end(entry[slot]);
+    }
+    return fail(405, 'GET, POST, or PUT');
+  }
+
+  // Built-in /cos/* object store endpoint for live snapshot migration (PUT, GET/HEAD with 206 Range + ETag).
+  if (path === '/cos' || path.startsWith('/cos/')) {
+    const key = path.slice(5);
+    if (!key) {
+      if (request.method !== 'GET') return fail(405, 'GET');
+      let items = [];
+      try {
+        items = readdirSync(cosDir).map(name => {
+          const full = join(cosDir, name);
+          const st = statSync(full);
+          return st.isFile() ? {key: name, size: st.size, mtime: st.mtimeMs} : null;
+        }).filter(Boolean);
+      } catch {}
+      response.writeHead(200, {...headers, 'Content-Type': 'application/json'});
+      return response.end(JSON.stringify({cosDir, items}));
+    }
+    const clean = basename(key);
+    if (!clean || clean !== key || clean.startsWith('.')) return fail(400, 'invalid cos key');
+    const target = join(cosDir, clean);
+    if (request.method === 'PUT') {
+      const chunks = [];
+      request.on('data', c => chunks.push(c));
+      request.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        mkdirSync(cosDir, {recursive: true});
+        writeFileSync(target, buf);
+        const etag = `"${createHash('sha256').update(buf).digest('hex').slice(0, 32)}"`;
+        response.writeHead(200, {...headers, 'Content-Type': 'application/json', 'ETag': etag});
+        response.end(JSON.stringify({ok: true, key: clean, size: buf.length, etag, path: target}));
+      });
+      return;
+    }
+    if (request.method !== 'GET' && request.method !== 'HEAD') return fail(405, 'GET, HEAD, or PUT');
+    let st;
+    try {
+      st = statSync(target);
+    } catch {
+      return fail(404, 'not found');
+    }
+    if (!st.isFile()) return fail(404, 'not found');
+    return serveFileWithRange(request, response, headers, target, st, 'application/octet-stream');
+  }
+
+  if (request.method !== 'GET' && request.method !== 'HEAD') return fail(405, 'GET or HEAD');
   let file = resolve(join(root, path));
   if (file !== root && !file.startsWith(root + sep)) return fail(403, 'outside the directory');
   let stat;
@@ -69,15 +328,86 @@ const server = createServer((request, response) => {
     return fail(404, 'not found');
   }
   if (!stat.isFile()) return fail(404, 'not found');
-  response.writeHead(200, {
-    ...headers,
-    'Content-Type': types[extname(file)] || 'application/octet-stream',
-    'Content-Length': stat.size,
-  });
-  if (request.method === 'HEAD') return response.end();
-  createReadStream(file).pipe(response);
+  return serveFileWithRange(request, response, headers, file, stat,
+                            types[extname(file)] || 'application/octet-stream');
 });
+
+// Minimal RFC 6455 binary WebSocket <-> TCP bridge for Post-copy Live Migration:
+//   ws://HOST:PORT/postcopy?target=127.0.0.1:19421
+function wsEncodeBinary(payload) {
+  const len = payload.length;
+  let hdr;
+  if (len < 126) {
+    hdr = Buffer.from([0x82, len]);
+  } else if (len < 65536) {
+    hdr = Buffer.alloc(4);
+    hdr[0] = 0x82; hdr[1] = 126; hdr.writeUInt16BE(len, 2);
+  } else {
+    hdr = Buffer.alloc(10);
+    hdr[0] = 0x82; hdr[1] = 127; hdr.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([hdr, payload]);
+}
+
+server.on('upgrade', (request, socket) => {
+  const url = new URL(request.url, 'http://host');
+  if (url.pathname !== '/postcopy') return socket.destroy();
+  const target = url.searchParams.get('target') || '';
+  const m = target.match(/^([^:]+):(\d+)$/);
+  const key = request.headers['sec-websocket-key'];
+  if (!m || !key) return socket.destroy();
+  const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+    'Upgrade: websocket\r\n' +
+    'Connection: Upgrade\r\n' +
+    `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+  );
+  const tcp = createConnection({host: m[1], port: Number(m[2])});
+  tcp.setNoDelay(true);
+  tcp.on('data', (chunk) => {
+    if (!socket.destroyed) socket.write(wsEncodeBinary(chunk));
+  });
+  tcp.on('close', () => socket.end());
+  tcp.on('error', () => socket.destroy());
+
+  let wsBuf = Buffer.alloc(0);
+  socket.on('data', (chunk) => {
+    wsBuf = wsBuf.length ? Buffer.concat([wsBuf, chunk]) : chunk;
+    while (wsBuf.length >= 2) {
+      const op = wsBuf[0] & 0x0f;
+      const masked = (wsBuf[1] & 0x80) !== 0;
+      let len = wsBuf[1] & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (wsBuf.length < 4) return;
+        len = wsBuf.readUInt16BE(2);
+        off = 4;
+      } else if (len === 127) {
+        if (wsBuf.length < 10) return;
+        len = Number(wsBuf.readBigUInt64BE(2));
+        off = 10;
+      }
+      const need = off + (masked ? 4 : 0) + len;
+      if (wsBuf.length < need) return;
+      let payload = wsBuf.subarray(off + (masked ? 4 : 0), need);
+      if (masked) {
+        const mask = wsBuf.subarray(off, off + 4);
+        const unmasked = Buffer.allocUnsafe(len);
+        for (let i = 0; i < len; ++i) unmasked[i] = payload[i] ^ mask[i & 3];
+        payload = unmasked;
+      }
+      wsBuf = wsBuf.subarray(need);
+      if (op === 8) { tcp.end(); socket.end(); return; }
+      if (op === 9) { socket.write(Buffer.from([0x8a, 0])); continue; }
+      if ((op === 2 || op === 0) && payload.length) tcp.write(payload);
+    }
+  });
+  socket.on('close', () => tcp.destroy());
+  socket.on('error', () => tcp.destroy());
+});
+
 server.listen(port, host, () => {
   const {port: bound} = server.address();
-  process.stdout.write(`vmia: serving ${root} at http://${host}:${bound}/${isolation ? '' : ' (not cross-origin isolated)'}\n`);
+  process.stdout.write(`vmia: serving ${root} (cos: ${cosDir}) at http://${host}:${bound}/${isolation ? '' : ' (not cross-origin isolated)'}\n`);
 });

@@ -93,6 +93,12 @@ typedef enum { INSTANCE_PATH_NONE, INSTANCE_PATH_FILE, INSTANCE_PATH_DIRECTORY }
 InstancePathKind instance_path_kind(const char *path);
 // Makes the directory `path` and the ones above it that are missing, private to this user.
 int instance_make_directory(const char *path);
+// Calls `each` with each entry name (excluding "." and "..") in `directory`. Returns 0 when
+// `directory` does not exist; INSTANCE_FAILED with why on stderr on read error.
+int instance_list_dir(const char *directory, void (*each)(const char *name, void *context), void *context);
+// Recursively removes a file, symbolic link, or directory tree without following symbolic links.
+// Returns 0 or INSTANCE_FAILED with why on stderr.
+int instance_remove_tree(const char *path);
 
 // A file written whole or not at all (a download: refactor/34-fetch.md): its bytes go to a name
 // beside `path` that is this process's own, which instance_file_commit renames to `path`, replacing
@@ -133,5 +139,9 @@ extern const RunHost instance_host;
 // The debugging switches of this host's instances (core/util/debug_options.h). The command line
 // sets the ones the specification names before instance_run is called, in this process.
 extern const DebugOptionInfo *const instance_debug_options[];
+
+// Serves a captured snapshot file over Post-copy live migration (VMIAPC01) on `address` (e.g.
+// "tcp://127.0.0.1:19421") until the target finishes or disconnects. Returns 0 or negative errno.
+int instance_postcopy_serve(const char *address, const char *snapshot_file, char *message, size_t capacity);
 
 #endif

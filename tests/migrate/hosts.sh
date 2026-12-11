@@ -10,7 +10,7 @@
 #   sh tests/migrate/hosts.sh restore VMIA DIR       # on the second host: a line per case
 #
 # VMIA is the vmia of that host (Linux: runtime/tools/build_linux.sh; macOS x86-64:
-# runtime/build_rosetta_macos.sh's). The guest's root is DIR/root on both hosts, a host directory
+# runtime/tools/build_macos_rosetta.sh's). The guest's root is DIR/root on both hosts, a host directory
 # that the snapshot records as one ("dir") and the restore binds anew: no --remap. The guests are
 # shown x86-64-v2, a baseline both hosts have. Each host keeps its instances' names in
 # DIR/home-HOST. check_build's letter L runs prepare, freeze and restore with the Linux worker on

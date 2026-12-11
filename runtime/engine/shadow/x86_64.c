@@ -5,6 +5,8 @@
 #include "x86_64_internal.h"
 #include "gdb_rsp.h"
 #include "../../abi/guest_abi.h"
+#include "../../arch/x86_64/decode.h"
+#include "../../arch/x86_64/insn_isa.h"
 #include "../../arch/x86_64/store_decode.h"
 #include "core/task/clock.h"
 #include "core/task/exec_hooks.h"
@@ -364,12 +366,25 @@ static int allocate_tables(X86ShadowSpace *engine) {
 
 // ---- Write watches (engine/shadow/watch.h) ------------------------------------------------------
 
+static int hybrid_is_native_locked(X86ShadowSpace *engine, uint64_t address);
+static void hybrid_drop_page_locked(X86ShadowSpace *engine, uint64_t page);
+
 static int watch_protect(void *context, uint64_t address, size_t size, int writable, int shared) {
     X86ShadowSpace *engine = context;
     (void)shared;
     int failed = 0;
-    for (uint64_t page = address; page - address < size; page += X86_PAGE_SIZE)
-        failed |= engine->host.protect_page(engine->host.context, page, writable);
+    for (uint64_t page = address; page - address < size; page += X86_PAGE_SIZE) {
+        if (writable) {
+            // Never allow host W+X simultaneously: drop native X before granting W.
+            hybrid_drop_page_locked(engine, page);
+            failed |= engine->host.protect_page(engine->host.context, page, 1);
+        } else if (hybrid_is_native_locked(engine, page)) {
+            // Preserve PROT_EXEC on a verified read-only native page.
+            failed |= engine->host.protect_exec(engine->host.context, page, 1);
+        } else {
+            failed |= engine->host.protect_page(engine->host.context, page, 0);
+        }
+    }
     if (failed && engine->host.trace)
         fprintf(stderr, "vmia-x86-shadow: cannot make %#llx %s\n", (unsigned long long)address,
                 writable ? "writable again" : "read-only");
@@ -664,6 +679,8 @@ void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void 
     int listed = state->listed;
     int safe_point = __atomic_load_n(&state->safe_point, __ATOMIC_SEQ_CST);
     X86CodeSpace space = state->space, shared_space = state->shared_space;
+    uint64_t host_fs = state->host_fs;
+    uint32_t has_fsgsbase = state->has_fsgsbase;
     memset(state, 0, sizeof(*state));
     state->next_thread = next;
     state->listed = listed;
@@ -671,6 +688,8 @@ void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void 
     state->space = space;
     state->engine = engine;
     state->shared_space = shared_space;
+    state->host_fs = host_fs;
+    state->has_fsgsbase = has_fsgsbase;
     state->dispatch_sp = dispatch_sp;
     state->saved_rflags = 0x202;
     state->segment_selectors[1] = 0x33;
@@ -696,6 +715,7 @@ int x86_shadow_thread_restore(X86ShadowSpace *engine, X86ThreadState *state, voi
     int error = guest_abi_x86_64.context_decode(&regs, record, size);
     if (error) return error;
     x86_shadow_load_context(state, &regs);
+    memcpy(state->compat_tls, regs.compat_tls, sizeof(state->compat_tls));
     state->fs_base = fs_base;
     return 0;
 }
@@ -967,6 +987,7 @@ static X86Block *record_block(X86ShadowSpace *engine, uint64_t guest_rip, size_t
     b->shared = 0;
     b->region = 0;
     b->source = NULL;
+    b->in_patches = NULL;
     if (index_block(engine, b)) {
         free_record(engine, b, sizeof(*b));
         return NULL;
@@ -996,12 +1017,34 @@ static X86Block *record_block(X86ShadowSpace *engine, uint64_t guest_rip, size_t
     return b;
 }
 
-// Block b goes: no lookup finds it any more, nor a cell (its key is emptied). A thread in it runs
-// it out; its code stays until its bank is reused (recycle_locked), and so does its record, on
-// the list of forgotten blocks: a lookup without the lock may still be reading it
-// (find_block_unlocked), and a fault in its code is still at a guest instruction
-// (find_instruction). Links into it are the caller's to undo.
+static void remove_patch(X86ShadowSpace *engine, DirectPatch *p) {
+    if (p->prev) p->prev->next = p->next;
+    else engine->patches = p->next;
+    if (p->next) p->next->prev = p->prev;
+    if (p->target) {
+        if (p->t_prev) p->t_prev->t_next = p->t_next;
+        else p->target->in_patches = p->t_next;
+        if (p->t_next) p->t_next->t_prev = p->t_prev;
+        p->target = NULL;
+    }
+    free_record(engine, p, sizeof(*p));
+}
+
+static void unpatch_block(X86ShadowSpace *engine, X86Block *b) {
+    while (b->in_patches) {
+        DirectPatch *p = b->in_patches;
+        set_code32(engine, p->patch_site, p->orig_rel32);
+        remove_patch(engine, p);
+    }
+}
+
+// Block b goes: no lookup finds it any more, nor a cell (its key is emptied), and every direct
+// branch or inline site linked to it is undone in O(in-degree). A thread in it runs it out; its
+// code stays until its bank is reused (recycle_locked), and so does its record, on the list of
+// forgotten blocks: a lookup without the lock may still be reading it (find_block_unlocked), and a
+// fault in its code is still at a guest instruction (find_instruction).
 static void forget_block(X86ShadowSpace *engine, X86Block *b) {
+    unpatch_block(engine, b);
     evict_table_slot(engine, b->guest_rip, b->shadow_pc);
     __atomic_store_n((uint64_t *)writable(engine, (unsigned char *)(b->shadow_pc - X86_BLOCK_HEADER_BYTES), 8),
                      (uint64_t)X86_TABLE_EMPTY_KEY, __ATOMIC_RELEASE);
@@ -1052,8 +1095,249 @@ static int page_holds_range(const CodePage *cp, uint64_t start, uint64_t end) {
     return 0;
 }
 
+// ---- Experimental page-level native/shadow hybrid (--debug shadow-hybrid) -----------------------
+
+static size_t hybrid_page_bucket(uint64_t page) {
+    return (size_t)(((page >> 12) * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - 12)) & (X86_HYBRID_PAGE_BUCKETS - 1);
+}
+
+static HybridPage **hybrid_page_slot(X86ShadowSpace *engine, uint64_t page) {
+    HybridPage **slot = &engine->hybrid_pages[hybrid_page_bucket(page)];
+    while (*slot && (*slot)->page != page) slot = &(*slot)->next;
+    return slot;
+}
+
+static int hybrid_is_native_locked(X86ShadowSpace *engine, uint64_t address) {
+    if (!engine->host.protect_exec) return 0;
+    uint64_t page = address & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    HybridPage *hp = *hybrid_page_slot(engine, page);
+    return hp && hp->state == HYBRID_STATE_NATIVE;
+}
+
+int x86_shadow_hybrid_is_native(X86ShadowSpace *engine, uint64_t address) {
+    if (!engine->host.protect_exec) return 0;
+    lock_engine(engine);
+    int res = hybrid_is_native_locked(engine, address);
+    kernel_mutex_unlock(&engine->lock);
+    return res;
+}
+
+static void hybrid_drop_page_locked(X86ShadowSpace *engine, uint64_t page) {
+    if (!engine->host.protect_exec) return;
+    HybridPage **slot = hybrid_page_slot(engine, page);
+    HybridPage *hp = *slot;
+    if (!hp) return;
+    if (hp->state == HYBRID_STATE_NATIVE) engine->host.protect_exec(engine->host.context, page, 0);
+    *slot = hp->next;
+    free_record(engine, hp, sizeof(*hp));
+}
+
+static void hybrid_drop_range_locked(X86ShadowSpace *engine, uint64_t start, uint64_t end) {
+    if (!engine->host.protect_exec) return;
+    uint64_t first = start & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    uint64_t last = (end - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    for (size_t i = 0; i < X86_HYBRID_PAGE_BUCKETS; ++i) {
+        HybridPage **slot = &engine->hybrid_pages[i];
+        while (*slot) {
+            HybridPage *hp = *slot;
+            if (hp->page >= first && hp->page <= last) {
+                if (hp->state == HYBRID_STATE_NATIVE) engine->host.protect_exec(engine->host.context, hp->page, 0);
+                *slot = hp->next;
+                free_record(engine, hp, sizeof(*hp));
+            } else {
+                slot = &hp->next;
+            }
+        }
+    }
+}
+
+static void hybrid_clear_locked(X86ShadowSpace *engine) {
+    engine->hybrid_tripped = 0;
+    for (size_t i = 0; i < X86_HYBRID_PAGE_BUCKETS; ++i) {
+        while (engine->hybrid_pages[i]) {
+            HybridPage *hp = engine->hybrid_pages[i];
+            if (hp->state == HYBRID_STATE_NATIVE && engine->host.protect_exec)
+                engine->host.protect_exec(engine->host.context, hp->page, 0);
+            engine->hybrid_pages[i] = hp->next;
+            free_record(engine, hp, sizeof(*hp));
+        }
+    }
+}
+
+static void hybrid_demote_all_locked(X86ShadowSpace *engine) {
+    engine->hybrid_tripped = 1;
+    for (size_t i = 0; i < X86_HYBRID_PAGE_BUCKETS; ++i) {
+        for (HybridPage *hp = engine->hybrid_pages[i]; hp; hp = hp->next) {
+            if (hp->state != HYBRID_STATE_NATIVE) continue;
+            uint64_t p = hp->page;
+            hp->state = HYBRID_STATE_SHADOW;
+            if (engine->host.protect_exec) engine->host.protect_exec(engine->host.context, p, 0);
+            CodePage *cp = *code_page_slot(engine, p);
+            for (X86Block *b = cp ? cp->blocks : NULL; b;) {
+                X86Block *next = *page_link(b, p);
+                if (b->hybrid_tramp) {
+                    forget_block(engine, b);
+                    ++engine->stats.invalidations;
+                    if (!*code_page_slot(engine, p)) break;
+                }
+                b = next;
+            }
+        }
+    }
+}
+
+static int hybrid_decode_page_from(X86ShadowSpace *engine, const unsigned char *bytes, size_t max_scan,
+                                   size_t start_off) {
+    size_t pos = start_off;
+    size_t insns = 0;
+    while (pos < X86_PAGE_SIZE) {
+        if (bytes[pos] == 0xccu) {
+            while (pos < X86_PAGE_SIZE && bytes[pos] == 0xccu) ++pos;
+            continue;
+        }
+        X86Decoded d;
+        if (x86_decode(bytes + pos, max_scan - pos, &d)) return 0;
+        if (d.has_gs || (d.has_fs && !engine->host.hybrid_enter_tramp)) {
+            ++engine->stats.hybrid_fs_rejects;
+            return 0;
+        }
+        int sys = x86_insn_system(&d);
+        if (sys != X86_SYSTEM_NONE &&
+            !(sys == X86_SYSTEM_SEGMENT_BRANCH && !d.has_gs && engine->host.hybrid_enter_tramp)) {
+            ++engine->stats.hybrid_sys_rejects;
+            return 0;
+        }
+        int policed = x86_insn_classify(d.map, d.opcode, d.has_modrm, d.modrm);
+        if (policed >= 0 && !d.has_vex &&
+            (policed == X86_INSN_RDTSC || policed == X86_INSN_RDTSCP ||
+             engine->host.policy.actions[policed] != X86_INSN_RUN)) {
+            ++engine->stats.hybrid_sys_rejects;
+            return 0;
+        }
+        GuestIsaRequirement need = x86_isa_requirement(&d);
+        if (guest_isa_action(&engine->host.policy.isa, &need) != GUEST_ISA_RUN) {
+            ++engine->stats.hybrid_isa_rejects;
+            return 0;
+        }
+        pos += d.len;
+        ++insns;
+    }
+    return insns > 0;
+}
+
+// Scans a 4 KiB page for native hybrid execution:
+//   1. `x86_hybrid_has_forbidden_bytes` sweeps ALL 4,096 byte offsets (and cross-page boundary bytes)
+//      regardless of entry offset or alignment.
+//   2. Decodes instructions from offset 0 across the entire page (continuing past 0xCC int3 padding
+//      runs between functions!). Only when offset 0 holds an ELF file header (\x7fELF) or a writable
+//      JIT page's non-code metadata header (e.g. V8 MemoryChunk) does it fall back to `start_off`.
+static int hybrid_scan_page_bytes(X86ShadowSpace *engine, const unsigned char *bytes, size_t max_scan,
+                                  size_t start_off, int writable_jit) {
+    if (x86_hybrid_has_forbidden_bytes(bytes, X86_PAGE_SIZE, max_scan)) {
+        ++engine->stats.hybrid_forbid_rejects;
+        return 0;
+    }
+    int is_elf_hdr = bytes[0] == 0x7fu && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F';
+    if (!is_elf_hdr && hybrid_decode_page_from(engine, bytes, max_scan, 0)) return 1;
+    if (start_off > 0 && (writable_jit || is_elf_hdr) &&
+        hybrid_decode_page_from(engine, bytes, max_scan, start_off))
+        return 1;
+    ++engine->stats.hybrid_decode_rejects;
+    return 0;
+}
+
+static int hybrid_check_page_locked(X86ShadowSpace *engine, uint64_t page, uint64_t guest_rip) {
+    HybridPage **slot = hybrid_page_slot(engine, page);
+    if (*slot) return (*slot)->state == HYBRID_STATE_NATIVE;
+    if (!guest_memory_region_near(engine->host.memory, page, &engine->last_region)) return 0;
+    const GuestRegion *r = &engine->host.memory->regions[engine->last_region];
+    if (!(r->permissions & GUEST_EXEC) || (r->permissions & GUEST_SHARED) ||
+        r->start.value + r->size - page < X86_PAGE_SIZE)
+        return 0;
+    const unsigned char *bytes = guest_memory_data(engine->host.memory, page);
+    if (!bytes) return 0;
+    size_t max_scan = r->start.value + r->size - page;
+    if (max_scan > X86_PAGE_SIZE + 15) max_scan = X86_PAGE_SIZE + 15;
+    int ok = hybrid_scan_page_bytes(engine, bytes, max_scan, (size_t)(guest_rip - page),
+                                    (r->permissions & GUEST_WRITE) != 0);
+    if (ok && engine->host.protect_exec(engine->host.context, page, 1)) ok = 0;
+    HybridPage *hp = new_record(engine, sizeof(*hp));
+    if (!hp) {
+        if (ok) engine->host.protect_exec(engine->host.context, page, 0);
+        return 0;
+    }
+    hp->page = page;
+    hp->state = (uint8_t)(ok ? HYBRID_STATE_NATIVE : HYBRID_STATE_SHADOW);
+    hp->nx_exits = 0;
+    hp->next = *slot;
+    *slot = hp;
+    if (ok) ++engine->stats.hybrid_native_pages;
+    else ++engine->stats.hybrid_shadow_pages;
+    return ok;
+}
+
+static int reserve_locked(X86ShadowSpace *engine, X86CodeSpace *s, uint64_t guest_rip);
+static int recycle_locked(X86ShadowSpace *engine);
+
+// Emits a Native Trampoline Block in the private bank so Shadow lookup tables, cells,
+// inline compare sites, and direct exits seamlessly switch FS (via hybrid_enter_tramp) and jump
+// straight into native guest_rip.
+static X86Block *hybrid_emit_trampoline_locked(X86ShadowSpace *engine, X86ThreadState *state, uint64_t guest_rip) {
+    uint64_t start = x86_rip_address(guest_rip);
+    int reserved = reserve_locked(engine, &state->space, start);
+    if (reserved > 0 && recycle_locked(engine)) return NULL;
+    if (reserved) return NULL;
+    X86CodeSpace *space = &state->space;
+    size_t bank_idx = space->bank;
+    unsigned char *dst = (unsigned char *)space->code;
+    unsigned char buf[64];
+    uint64_t key = x86_table_key(guest_rip);
+    uintptr_t shadow_pc = (uintptr_t)dst + X86_BLOCK_HEADER_BYTES;
+    uint64_t entry_addr = (uint64_t)shadow_pc;
+    size_t bytes = 32;
+    memcpy(buf, &key, 8);
+    memcpy(buf + 8, &entry_addr, 8);
+    if (engine->host.hybrid_enter_tramp) {
+        uint64_t enter = (uint64_t)engine->host.hybrid_enter_tramp;
+        // 16..24: mov qword ptr gs:[0x20], r11
+        static const unsigned char save_r11[9] = {0x65, 0x4c, 0x89, 0x1c, 0x25, 0x20, 0x00, 0x00, 0x00};
+        // 25..31: mov r11, qword ptr [rip + 8]   (loads guest_rip at offset 40)
+        static const unsigned char load_rip[7] = {0x4c, 0x8b, 0x1d, 0x08, 0x00, 0x00, 0x00};
+        // 32..37: jmp qword ptr [rip + 10]       (jumps to enter_tramp at offset 48)
+        static const unsigned char jmp_enter[6] = {0xff, 0x25, 0x0a, 0x00, 0x00, 0x00};
+        memcpy(buf + 16, save_r11, 9);
+        memcpy(buf + 25, load_rip, 7);
+        memcpy(buf + 32, jmp_enter, 6);
+        buf[38] = 0x90u;
+        buf[39] = 0x90u;
+        memcpy(buf + 40, &guest_rip, 8);
+        memcpy(buf + 48, &enter, 8);
+        memset(buf + 56, 0xcc, 8);
+        bytes = 64;
+    } else {
+        // jmp qword ptr [rip + 0]; .quad guest_rip (14 bytes, zero regs/flags clobbered)
+        buf[16] = 0xffu;
+        buf[17] = 0x25u;
+        memset(buf + 18, 0, 4);
+        memcpy(buf + 22, &guest_rip, 8);
+        buf[30] = 0xccu;
+        buf[31] = 0xccu;
+    }
+    space->code += bytes;
+    engine->bank_filled[bank_idx] += bytes;
+    engine->stats.shadow_bytes_used += bytes;
+    memcpy(writable(engine, dst, bytes), buf, bytes);
+    X86Block *b = record_block(engine, guest_rip, 1, shadow_pc, bytes, 0, 0);
+    if (b) {
+        b->hybrid_tramp = 1;
+        ++engine->stats.blocks_translated;
+    }
+    return b;
+}
+
 // The blocks listed on `page` with bytes in [start, end) go.
 static void drop_page_locked(X86ShadowSpace *engine, uint64_t page, uint64_t start, uint64_t end) {
+    hybrid_drop_page_locked(engine, page);
     CodePage *cp = *code_page_slot(engine, page);
     // forget_block may free the page's record: look it up again after each.
     for (X86Block *b = cp ? cp->blocks : NULL; b;) {
@@ -1124,9 +1408,10 @@ static uintptr_t share_shift(const X86ShadowSpace *engine, size_t bank_idx) {
 // independent, so that it runs in every view the same.
 static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx, uintptr_t shadow_base, uint64_t guest_rip, size_t avail,
                                          int immutable, int checked) {
+    (void)immutable;
     uintptr_t shift = share_shift(engine, bank_idx);
     const unsigned char *bank = (const unsigned char *)((uintptr_t)engine->banks[bank_idx] + shift);
-    int divert = immutable && !engine->host.refresh_code && engine->host.pause_thread;
+    int divert = !engine->host.refresh_code && engine->host.pause_thread;
     X86TranslateRequest req = (X86TranslateRequest){
         .guest_rip = guest_rip,
         .bytes = guest_memory_data(engine->host.memory, x86_rip_address(guest_rip)),
@@ -1146,7 +1431,7 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
         .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine->spaces.banks[bank_idx].cells,
         .insn_actions = engine->host.policy.actions,
         .isa = &engine->host.policy.isa,
-        .immutable = immutable && !engine->host.refresh_code && !gdb_rsp_active(),
+        .immutable = !engine->host.refresh_code && !gdb_rsp_active(),
         .frames_on_stack = engine->host.frames_on_stack,
         .window = window_mode(engine),
         .window_shift = engine->host.window.shift,
@@ -1268,6 +1553,24 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     uint64_t start = x86_rip_address(guest_rip); // the guest bytes' address (block_start)
     // Code every process of the instance has the same: from the index, when another process
     // translated it, else into the thread's shared code space, while the shared banks have room.
+    // Experimental (--debug shadow-hybrid): check if this guest page (watched JIT page by default,
+    // or also read-only .text with --debug shadow-hybrid=all) can run natively before falling back.
+    if (engine->host.protect_exec && !engine->hybrid_tripped && !x86_rip_compat(guest_rip) &&
+        state->single_rip != guest_rip && !gdb_rsp_active() && !guest_window_active(&engine->host.window) &&
+        exec_region(engine, guest_rip, &avail, &perms) && !(perms & GUEST_SHARED) &&
+        ((perms & GUEST_WRITE) || engine->host.hybrid_all)) {
+        uint64_t page = start & ~(uint64_t)(X86_PAGE_SIZE - 1);
+        int ok_watch = 1;
+        if (perms & GUEST_WRITE) {
+            int watched = watch_page_locked(engine, page);
+            ok_watch = watched >= 0 && watched != SHADOW_WATCH_CHECK;
+        }
+        if (ok_watch && hybrid_check_page_locked(engine, page, start)) {
+            X86Block *nb = hybrid_emit_trampoline_locked(engine, state, guest_rip);
+            if (nb) return nb;
+        }
+    }
+
     ShareTarget target;
     int shared = share_target_locked(engine, state, guest_rip, &target);
     if (shared) {
@@ -1521,21 +1824,14 @@ static void drop_retired_locked(X86ShadowSpace *engine) {
         next = b->next_all;
         if (in_retired(engine, b->shadow_pc)) forget_block(engine, b);
     }
-    // Links into retired blocks are undone, also those between two of them, so that a thread still
-    // in them leaves; links out of them are only forgotten.
-    DirectPatch **pslot = &engine->patches;
-    while (*pslot) {
-        DirectPatch *p = *pslot;
+    // Links into retired blocks were undone by forget_block above; links out of them are forgotten.
+    for (DirectPatch *p = engine->patches, *next; p; p = next) {
+        next = p->next;
         int32_t rel;
         memcpy(&rel, (const void *)p->patch_site, 4);
         int into = in_retired(engine, p->patch_site + 4 + (uintptr_t)(intptr_t)rel);
         if (into) set_code32(engine, p->patch_site, p->orig_rel32);
-        if (into || in_retired(engine, p->patch_site)) {
-            *pslot = p->next;
-            free_record(engine, p, sizeof(*p));
-        } else {
-            pslot = &p->next;
-        }
+        if (into || in_retired(engine, p->patch_site)) remove_patch(engine, p);
     }
     empty_retired_cells_locked(engine);
 }
@@ -1794,6 +2090,13 @@ static void share_reset_locked(X86ShadowSpace *engine) {
     share_quiet_clear(engine);
 }
 
+static void share_prefill_entry_locked(void *context, uint32_t region, const ShadowShareHit *hit) {
+    (void)region;
+    X86ShadowSpace *engine = context;
+    publish_table_slot(engine, hit->rip, hit->code + X86_BLOCK_HEADER_BYTES);
+    ++engine->stats.shared_adopted;
+}
+
 static int share_target_locked(X86ShadowSpace *engine, X86ThreadState *state, uint64_t guest_rip,
                                ShareTarget *target) {
     if (state->private_rip == guest_rip) {
@@ -1803,8 +2106,11 @@ static int share_target_locked(X86ShadowSpace *engine, X86ThreadState *state, ui
     if (!engine->share.count || engine->share.out || x86_rip_compat(guest_rip) || state->single_rip == guest_rip)
         return 0;
     *target = (ShareTarget){0};
-    return shadow_share_target(&engine->share, engine->host.memory, engine->last_region, guest_rip, &target->region,
-                               &target->end);
+    if (!shadow_share_target(&engine->share, engine->host.memory, engine->last_region, guest_rip, &target->region,
+                             &target->end))
+        return 0;
+    shadow_share_prefill_region(&engine->share, guest_rip, share_prefill_entry_locked, engine);
+    return 1;
 }
 
 // Keeps the shared block of `target` at guest_rip that `hit` found. NULL without memory.
@@ -2041,16 +2347,13 @@ static void share_leave_locked(X86ShadowSpace *engine, uint64_t start, uint64_t 
             leaving = b;
         }
     }
-    for (DirectPatch **slot = &engine->patches; *slot;) {
-        DirectPatch *p = *slot;
+    for (DirectPatch *p = engine->patches, *next; p; p = next) {
+        next = p->next;
         int32_t rel;
         memcpy(&rel, (const void *)p->patch_site, 4);
         if (in_shared(engine, p->patch_site + 4 + (uintptr_t)(intptr_t)rel)) {
             set_code32(engine, p->patch_site, p->orig_rel32);
-            *slot = p->next;
-            free_record(engine, p, sizeof(*p));
-        } else {
-            slot = &p->next;
+            remove_patch(engine, p);
         }
     }
     shadow_share_records_clear(&engine->share);
@@ -2219,15 +2522,22 @@ void x86_shadow_raise(X86ThreadState *state, X86ShadowSignal signal) {
 }
 
 
-static int add_patch(X86ShadowSpace *engine, uintptr_t patch_site, int32_t orig_rel32, uint64_t target_rip, size_t target_bytes) {
+static int add_patch(X86ShadowSpace *engine, uintptr_t patch_site, int32_t orig_rel32, X86Block *target) {
     DirectPatch *p = new_record(engine, sizeof(*p));
     if (!p) return -1;
     p->patch_site = patch_site;
     p->orig_rel32 = orig_rel32;
-    p->target_rip = target_rip;
-    p->target_bytes = target_bytes;
+    p->target_rip = block_start(target);
+    p->target_bytes = target->guest_bytes;
+    p->prev = NULL;
     p->next = engine->patches;
+    if (engine->patches) engine->patches->prev = p;
     engine->patches = p;
+    p->target = target;
+    p->t_prev = NULL;
+    p->t_next = target->in_patches;
+    if (target->in_patches) target->in_patches->t_prev = p;
+    target->in_patches = p;
     return 0;
 }
 
@@ -2247,8 +2557,8 @@ static int rel32_to(uintptr_t field, uintptr_t target, int32_t *orig_rel32, int3
 
 // Points the branch whose rel32 is at patch_site to block b, remembering how to undo it. A branch of
 // shared code is linked only within its region, and never undone (share_link_locked).
-static void link_block(X86ShadowSpace *engine, uintptr_t patch_site, const X86Block *b) {
-    if (!b->immutable) return; // a mutable target can go away without its page being watched
+static void link_block(X86ShadowSpace *engine, uintptr_t patch_site, X86Block *b) {
+    if (b->forgotten || b->transient) return;
     if (__atomic_load_n(&engine->diverting, __ATOMIC_SEQ_CST)) return; // x86_shadow_divert_threads
     if (in_shared(engine, patch_site)) {
         share_link_locked(engine, patch_site, b);
@@ -2256,7 +2566,7 @@ static void link_block(X86ShadowSpace *engine, uintptr_t patch_site, const X86Bl
     }
     int32_t orig_rel, new_rel;
     if (!rel32_to(patch_site, b->shadow_pc, &orig_rel, &new_rel) ||
-        add_patch(engine, patch_site, orig_rel, block_start(b), b->guest_bytes))
+        add_patch(engine, patch_site, orig_rel, b))
         return;
     set_code32(engine, patch_site, new_rel);
     ++engine->stats.direct_patches;
@@ -2302,12 +2612,12 @@ enum { LEARN_LINK, LEARN_SKIP, LEARN_QUIET };
 // that this process keeps to itself, neither, and this process asks no more (share_quiet): another
 // process may link the site, and the site compares for it.
 static int learn_choice(X86ShadowSpace *engine, uint32_t region, const X86Block *to) {
-    if (!region) return to && !to->transient && to->immutable ? LEARN_LINK : LEARN_SKIP;
+    if (!region) return to && !to->transient && !to->forgotten ? LEARN_LINK : LEARN_SKIP;
     if (to && to->shared && to->region == region) return LEARN_LINK;
     return to && share_in_region(engine, to->guest_rip, region) ? LEARN_QUIET : LEARN_SKIP;
 }
 
-static void learn_site_in(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_t link_jump, const X86Block *b,
+static void learn_site_in(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_t link_jump, X86Block *b,
                           uint32_t region) {
     const unsigned char *a = (const unsigned char *)learn_jump;
     int32_t a_rel, lookup_rel = (int32_t)(link_jump - learn_jump);
@@ -2324,7 +2634,7 @@ static void learn_site_in(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_
         // A link in shared code is never undone (share_leave_locked): it has no DirectPatch.
         if (choice == LEARN_LINK && (c.wide || (compare >= INT32_MIN && compare <= INT32_MAX)) &&
             rel32_to(link_jump + 1, b->shadow_pc, &orig_rel, &new_rel) &&
-            (region || !add_patch(engine, link_jump + 1, orig_rel, block_start(b), b->guest_bytes))) {
+            (region || !add_patch(engine, link_jump + 1, orig_rel, b))) {
             // D at a boundary of its size: one store, which the compare reads whole.
             if (c.wide) __atomic_store_n((int64_t *)(void *)writable(engine, (unsigned char *)c.d, 8), compare, __ATOMIC_RELAXED);
             else set_code32(engine, c.d, (int32_t)compare);
@@ -2345,11 +2655,11 @@ static void learn_site_in(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_
         // B leads where the translator made it (the link was undone, or the thread diverted):
         // link it again, to undo back to there, or stop comparing. B itself stays: the lookup
         // cannot take its threads where the block has a hit stub (shadow_emit.c, emit_hit_stub).
-        const X86Block *to = b && b->guest_rip == first ? b : find_block(engine, first);
+        X86Block *to = b && b->guest_rip == first ? b : find_block(engine, first);
         int32_t orig_rel, new_rel;
         int choice = learn_choice(engine, region, to);
         if (choice == LEARN_LINK && rel32_to(link_jump + 1, to->shadow_pc, &orig_rel, &new_rel) &&
-            (region || !add_patch(engine, link_jump + 1, orig_rel, block_start(to), to->guest_bytes))) {
+            (region || !add_patch(engine, link_jump + 1, orig_rel, to))) {
             set_rel32(engine, link_jump, new_rel);
         } else {
             if (choice == LEARN_QUIET) share_quiet_add(engine, learn_jump);
@@ -2367,7 +2677,7 @@ static void learn_site_in(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_
     }
 }
 
-static void learn_site(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_t link_jump, const X86Block *b) {
+static void learn_site(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_t link_jump, X86Block *b) {
     if (__atomic_load_n(&engine->diverting, __ATOMIC_SEQ_CST)) return; // x86_shadow_divert_threads
     if (!in_shared(engine, learn_jump)) {
         learn_site_in(engine, learn_jump, link_jump, b, 0);
@@ -2637,6 +2947,10 @@ int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
         }
         return 1;
     }
+    if (engine->host.protect_exec && pc < engine->host.hybrid_arena_end) {
+        stop_at(state, regs, (uint64_t)pc);
+        return 1;
+    }
     if (pc >= (uintptr_t)x86_64_shadow_restore_check && pc < (uintptr_t)x86_64_shadow_restore_guest_flags) {
         regs->rip = (uintptr_t)x86_64_shadow_restore_check;
         return 1;
@@ -2656,7 +2970,8 @@ int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
 int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86ShadowSignal *signal) {
     X86ShadowSpace *engine = state->engine;
     uintptr_t pc = regs->rip;
-    if (!engine->host.safe_point || !in_bank(engine, pc)) return 0;
+    if (!engine->host.safe_point || (!in_bank(engine, pc) && !(engine->host.protect_exec && pc < engine->host.hybrid_arena_end)))
+        return 0;
     state->fault_pc = pc;
     state->fault_signal = signal->signal;
     state->fault_code = signal->code;
@@ -2667,6 +2982,132 @@ int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86S
     state->fault_error = signal->error;
     stop_at(state, regs, 0);
     return 1;
+}
+
+int x86_shadow_catch_syscall(X86ThreadState *state, GuestContext *regs) {
+    X86ShadowSpace *engine = state->engine;
+    if (!engine->host.protect_exec) return 0;
+    __atomic_add_fetch(&engine->stats.hybrid_sigsys, 1, __ATOMIC_RELAXED);
+    regs->rcx = regs->rip;
+    regs->r11 = regs->rflags;
+    state->native_syscall = 1;
+    stop_at(state, regs, regs->rip);
+    return 1;
+}
+
+uintptr_t x86_shadow_hybrid_enter(X86ShadowSpace *engine, X86ThreadState *state, uint64_t guest_rip,
+                                    uint64_t fault_addr, uint64_t guest_rsp) {
+    if (!engine->host.protect_exec) return 0;
+    uint64_t page = guest_rip & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    uint64_t fpage = fault_addr & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
+    lock_engine(engine);
+    // Fast path: cold first-touch of an unexamined executable page from native code.
+    // Promote it directly to PROT_READ|PROT_EXEC and resume at guest_rip without counting
+    // it as a native<->shadow ping-pong fault or creating a trampoline block.
+    if (!engine->hybrid_tripped && !gdb_rsp_active() && !guest_window_active(&engine->host.window)) {
+        uint64_t target_page = fpage;
+        uint64_t scan_rip = fpage == page ? guest_rip : fpage;
+        HybridPage **tslot = hybrid_page_slot(engine, target_page);
+        if (!*tslot) {
+            size_t tavail = 0;
+            unsigned tperms = 0;
+            if (exec_region(engine, scan_rip, &tavail, &tperms) && !(tperms & GUEST_SHARED) &&
+                ((tperms & GUEST_WRITE) || engine->host.hybrid_all)) {
+                int ok_w = 1;
+                if (tperms & GUEST_WRITE) {
+                    int tw = watch_page_locked(engine, target_page);
+                    ok_w = tw >= 0 && tw != SHADOW_WATCH_CHECK;
+                }
+                if (ok_w && hybrid_check_page_locked(engine, target_page, scan_rip)) {
+                    kernel_mutex_unlock(&engine->lock);
+                    if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
+                    return (uintptr_t)guest_rip;
+                }
+            }
+        }
+    }
+    uint64_t nx_total = __atomic_add_fetch(&engine->stats.hybrid_nx_entries, 1, __ATOMIC_RELAXED);
+    // Tail-call / ret ping-pong circuit breaker: if native->NX transitions exceed 4096,
+    // demote all active native pages back to Shadow so ping-pong workloads never regress.
+    if (nx_total >= 4096 && !engine->hybrid_tripped) {
+        hybrid_demote_all_locked(engine);
+    }
+    // Ping-pong hysteresis: if a native page is repeatedly calling into NX shadow code,
+    // [guest_rsp] holds the return address inside the native caller page. After 64 NX exits,
+    // demote that caller page to SHADOW so tight native->shadow loops converge into Shadow.
+    uint64_t caller_ret = 0;
+    size_t rsp_idx = 0;
+    if (guest_rsp && guest_memory_region_near(engine->host.memory, guest_rsp, &rsp_idx)) {
+        const GuestRegion *rr = &engine->host.memory->regions[rsp_idx];
+        if ((rr->permissions & GUEST_READ) && rr->start.value + rr->size - guest_rsp >= sizeof(caller_ret)) {
+            guest_memory_read(engine->host.memory, guest_rsp, &caller_ret, sizeof(caller_ret));
+            uint64_t cpage = caller_ret & ~(uint64_t)(X86_PAGE_SIZE - 1);
+            HybridPage **cslot = hybrid_page_slot(engine, cpage);
+            if (*cslot && (*cslot)->state == HYBRID_STATE_NATIVE && ++(*cslot)->nx_exits >= 64) {
+                drop_page_locked(engine, cpage, cpage, cpage + X86_PAGE_SIZE);
+                HybridPage *chp = new_record(engine, sizeof(*chp));
+                if (chp) {
+                    chp->page = cpage;
+                    chp->state = HYBRID_STATE_SHADOW;
+                    chp->nx_exits = 0;
+                    chp->next = *hybrid_page_slot(engine, cpage);
+                    *hybrid_page_slot(engine, cpage) = chp;
+                }
+            }
+        }
+    }
+    if (fpage != page) {
+        // Cross-page instruction fetch from a native page onto an NX next page: try promoting
+        // the next page first; if not native-eligible, demote the current page to Shadow.
+        size_t favail = 0;
+        unsigned fperms = 0;
+        if (exec_region(engine, fpage, &favail, &fperms) && !(fperms & GUEST_SHARED) &&
+            ((fperms & GUEST_WRITE) || engine->host.hybrid_all)) {
+            int ok_w = 1;
+            if (fperms & GUEST_WRITE) {
+                int fw = watch_page_locked(engine, fpage);
+                ok_w = fw >= 0 && fw != SHADOW_WATCH_CHECK;
+            }
+            if (ok_w && hybrid_check_page_locked(engine, fpage, fpage)) {
+                kernel_mutex_unlock(&engine->lock);
+                if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
+                return (uintptr_t)guest_rip;
+            }
+        }
+    }
+    // If `page` was marked NATIVE OR has a stale Native Trampoline block while physically
+    // NX (which would otherwise loop infinitely), unconditionally mark `page` SHADOW and drop all
+    // blocks on `page` before translating a real Shadow block.
+    HybridPage **slot = hybrid_page_slot(engine, page);
+    const X86Block *existing = find_block(engine, guest_rip);
+    int is_tramp = existing && existing->hybrid_tramp;
+    if ((*slot && (*slot)->state == HYBRID_STATE_NATIVE) || is_tramp) {
+        drop_page_locked(engine, page, page, page + X86_PAGE_SIZE);
+        HybridPage **nslot = hybrid_page_slot(engine, page);
+        if (*nslot) {
+            (*nslot)->state = HYBRID_STATE_SHADOW;
+        } else {
+            HybridPage *hp = new_record(engine, sizeof(*hp));
+            if (hp) {
+                hp->page = page;
+                hp->state = HYBRID_STATE_SHADOW;
+                hp->nx_exits = 0;
+                hp->next = *nslot;
+                *nslot = hp;
+            }
+        }
+    }
+    size_t avail = 0;
+    unsigned perms = 0;
+    int ok = exec_region(engine, guest_rip, &avail, &perms);
+    kernel_mutex_unlock(&engine->lock);
+    if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
+    if (!ok) return 0;
+    const X86Block *fast = find_block_unlocked(engine, guest_rip);
+    if (fast) return fast->shadow_pc;
+    state->saved_rip = guest_rip;
+    return x86_shadow_continue(state);
 }
 
 // The si_code of a floating-point exception, as Linux picks it (fpu__exception_code).
@@ -3006,7 +3447,7 @@ static int divert_locked(X86ShadowSpace *engine, X86ThreadState *state, uintptr_
     if (!in_bank(engine, pc) || !code_alive(engine, state->epoch, pc)) return 0;
     X86TranslateRequest req;
     const X86Block *b = block_at_locked(engine, pc, &req);
-    if (!b || !b->immutable || req.poll_safe_points) return 0;
+    if (!b || req.poll_safe_points) return 0;
     if (b->shared) return stop_in_shared_locked(engine, state, pc, &req, b);
     X86TranslateResult res;
     if (x86_64_translate_block(&req, &res)) return 0;
@@ -3033,20 +3474,14 @@ static int divert_locked(X86ShadowSpace *engine, X86ThreadState *state, uintptr_
             memcpy(&made, res.code + compare, 4);
             if (memcmp(&made, (const void *)(base + compare), 4)) set_code32(engine, base + compare, made);
         }
-        DirectPatch **pslot = &engine->patches;
-        while (*pslot) {
-            DirectPatch *p = *pslot;
-            if (p->patch_site - base < b->code_bytes) {
-                *pslot = p->next;
-                free_record(engine, p, sizeof(*p));
-            } else {
-                pslot = &p->next;
-            }
+        for (DirectPatch *p = engine->patches, *next; p; p = next) {
+            next = p->next;
+            if (p->patch_site - base < b->code_bytes) remove_patch(engine, p);
         }
         if (!__atomic_exchange_n(&state->diverted, 1, __ATOMIC_SEQ_CST)) __atomic_add_fetch(&engine->diverting, 1, __ATOMIC_SEQ_CST);
         ++engine->stats.diversions;
-    } else if (offset < res.stub_offset) {
-        done = 0; // past B, in the lookup: on to the next block
+    } else if (offset < res.stub_offset || (b->checked && offset >= res.check_offset)) {
+        done = 0; // past B in the lookup, or inside emit_source_check: retry on next tick
     }
     free(res.code);
     return done;
@@ -3178,6 +3613,10 @@ static void window_fault_address(X86ShadowSpace *engine, X86ThreadState *state, 
 
 uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
     X86ShadowSpace *engine = state->engine;
+    if (state->native_syscall) {
+        state->native_syscall = 0;
+        return x86_shadow_host_syscall(state, state->saved_rip);
+    }
     x86_shadow_guest_fip(state); // as a signal frame the host may build shows it
     if (state->fault_pc) {
         X86ShadowSignal signal = {.signal = state->fault_signal, .code = state->fault_code,
@@ -3186,7 +3625,12 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
                                   .error = state->fault_error};
         uintptr_t pc = state->fault_pc;
         state->fault_pc = 0;
-        signal.precise = find_instruction(engine, state, pc, signal.after, &state->saved_rip);
+        if (!in_bank(engine, pc)) {
+            state->saved_rip = (uint64_t)pc;
+            signal.precise = 1;
+        } else {
+            signal.precise = find_instruction(engine, state, pc, signal.after, &state->saved_rip);
+        }
         // A fault whose si_addr is its instruction's address (SIGILL, SIGFPE) was reported with
         // the host's: the guest's is the one it sees.
         if (signal.precise && !signal.after && signal.address == pc) signal.address = state->saved_rip;
@@ -3232,26 +3676,23 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
 // every block and link.
 static void invalidate_range_locked(X86ShadowSpace *engine, uint64_t start, uint64_t size, int fixed) {
     if (!size) return;
+    uint64_t end = start + size;
+    if (end < start) end = UINT64_MAX;
+    hybrid_drop_range_locked(engine, start, end);
     if (!fixed) {
         drop_code_locked(engine, start, size);
         return;
     }
-    uint64_t end = start + size;
-    if (end < start) end = UINT64_MAX;
     shadow_translations_stale(&engine->translations, start, end);
 
     if (engine->max_block_end != 0 && start < engine->max_block_end && end > engine->min_block_rip) {
         // 1. Unpatch any direct jumps whose target overlaps [start, end).
-        DirectPatch **pslot = &engine->patches;
-        while (*pslot) {
-            DirectPatch *p = *pslot;
+        for (DirectPatch *p = engine->patches, *next; p; p = next) {
+            next = p->next;
             uint64_t p_end = p->target_rip + p->target_bytes;
             if (p->target_rip < end && p_end > start) {
                 set_code32(engine, p->patch_site, p->orig_rel32);
-                *pslot = p->next;
-                free_record(engine, p, sizeof(*p));
-            } else {
-                pslot = &p->next;
+                remove_patch(engine, p);
             }
         }
 
@@ -3357,6 +3798,7 @@ static void reset_all_locked(X86ShadowSpace *engine) {
         free_record(engine, engine->patches, sizeof(DirectPatch));
         engine->patches = next;
     }
+    hybrid_clear_locked(engine);
     shadow_watch_reset(&engine->watch);
     engine->min_block_rip = 0;
     engine->max_block_end = 0;
@@ -3532,6 +3974,17 @@ void x86_shadow_print_stats(X86ShadowSpace *engine) {
             (unsigned long long)s.shared_exits, (unsigned long long)s.shared_bytes,
             (unsigned long long)s.shared_located, (unsigned long long)s.shared_full,
             (unsigned long long)s.shared_diversions);
+    if (engine->host.protect_exec) {
+        fprintf(stderr,
+                "vmia-x86-shadow: hybrid native_pages=%llu shadow_pages=%llu "
+                "rejects(fs=%llu forbid=%llu decode=%llu sys=%llu isa=%llu) "
+                "nx_entries=%llu sigsys=%llu\n",
+                (unsigned long long)s.hybrid_native_pages, (unsigned long long)s.hybrid_shadow_pages,
+                (unsigned long long)s.hybrid_fs_rejects, (unsigned long long)s.hybrid_forbid_rejects,
+                (unsigned long long)s.hybrid_decode_rejects, (unsigned long long)s.hybrid_sys_rejects,
+                (unsigned long long)s.hybrid_isa_rejects,
+                (unsigned long long)s.hybrid_nx_entries, (unsigned long long)s.hybrid_sigsys);
+    }
 #if X86_SHADOW_COUNTERS
     // The counting build: how each kind of indirect branch found its target (shadow_emit.h).
     static const char *const kinds[X86_SITE_KINDS] = {"ret", "call", "jmp", "exit"};
@@ -3561,6 +4014,7 @@ void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state) {
         .compat_mode = 1,
         .xsave = x86_xsave_area(state), .xsave_size = X86_XSAVE_BYTES, .xsave_features = state->xsave_mask,
     };
+    memcpy(regs->compat_tls, state->compat_tls, sizeof(regs->compat_tls));
 }
 
 void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
@@ -3587,6 +4041,9 @@ void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
     state->guest_tf = (regs->rflags & RFLAGS_TF) != 0;
     state->saved_rflags = regs->rflags & ~(uint64_t)RFLAGS_TF;
     if (regs->cs) state->segment_selectors[1] = regs->cs;
+    if (regs->ss) state->segment_selectors[2] = regs->ss;
+    state->segment_selectors[4] = regs->fs;
+    state->segment_selectors[5] = regs->gs;
     if (state->segment_selectors[1] == X86_USER32_CS) memcpy(state->compat_high, &regs->r8, sizeof(state->compat_high));
 }
 

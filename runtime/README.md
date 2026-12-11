@@ -11,20 +11,20 @@ The Apple Silicon macOS worker runs AArch64 Linux code through its shadow transl
 - `host/win32/` provides the Windows launcher, AppContainer sandbox and host services, and the one Windows worker (`guest.c`: processes, threads, system calls, safe points, snapshots and fork, on core's fine locks) over a table of engine callbacks (`guest.h`); `host/win32/shadow_x86_64.c` and `host/win32/shadow_aarch64.c` are the two engine adapters, x86-64 and AArch64 guests (refactor/06-hosts.md section 6.5).
 - `cli/` is the `vmia` command, one program on every host (refactor/31-cli.md): `command.c` parses the arguments into a `RunSpec`, and each host carries it out behind `core/instance/launch.h` (`worker/linux_x86_64.c`, `host/win32/launcher.c`, `host/darwin/launch.c`).
 - `embed/js/` loads `vmia.wasm` (the WebAssembly worker, `worker/wasm_x86_64.c` with `host/wasm/`, built by `tools/build_wasm.sh`) in a JavaScript host: `vmia.mjs` gives it the few WASI calls it imports, hands it a root file system pack and runs the instance a step at a time from the event loop; `node.mjs` is the command line for Node ([refactor/34-wasm.md](refactor/34-wasm.md), section 13.1).
-- `display/` holds the Wayland compositor every host shares (`wayland.c`), its runners on a host's sockets (`wayland_posix.c`) or the instance's (`wayland_kernel.c`), the display interface it draws through (`display_hal.h`), and each host's display (`display_cocoa.m`, `display_wasm.c`); `vmia.wasm` links it, macOS's `vmia` has no `--gui` yet (refactor/40-display.md). It is not part of any worker.
+- `display/` holds the Wayland compositor every host shares (`wayland.c`), its runners on a host's sockets (`wayland_posix.c`) or the instance's (`wayland_kernel.c`), the display interface it draws through (`display_hal.h`), and each host's display (`display_cocoa.m`, `display_wasm.c`) ([refactor/40-display.md](refactor/40-display.md)).
 - The independent [ELF runtime suite](../tests/elf-runtime/README.md) contains the fixtures and adapters for all backends.
 
-The packaged desktop and native Linux checkpoint builds use the [compatibility runtime](legacy/README.md) and its [regression suite](../tests/legacy/elf-runtime/README.md).
+Historical compatibility desktop/checkpoint builds were archived at the `legacy-archive` git tag.
 
 ## vmia on macOS
 
 `vmia` on macOS is the command of every other host (`cli/main.c`; the options are `vmia --help`'s and AGENTS.md's) and, started by an instance's supervisor, the worker of its processes too (`host/darwin/launch.c`, `instance_role`). Two builds, both compiled with `-Wall -Wextra -Werror` from `sources.txt` targets:
 
 ```sh
-sh runtime/build.sh dist                       # dist/vmia (arm64: linux/arm64) and dist/ELFRuntimeWorker.app
+sh runtime/tools/build_macos.sh dist                       # dist/vmia (arm64: linux/arm64) and dist/ELFRuntimeWorker.app
 dist/vmia run --root "$root:ro" /bin/busybox uname -m
 dist/vmia run --root "$root" -v "$PWD:/work" /bin/busybox ls /work
-sh runtime/build_rosetta_macos.sh dist/vmia-x86_64   # linux/amd64, run through Rosetta
+sh runtime/tools/build_macos_rosetta.sh dist/vmia-x86_64   # linux/amd64, run through Rosetta
 dist/vmia-x86_64 run --root "$root" /program.elf arg
 ```
 
@@ -42,7 +42,7 @@ dist/vmia-x86_64 run --root "$alpine_x64" wine64 cmd.exe /c ver
 
 The x86-64 worker runs trusted guests with the invoking user's permissions. A process that switches to 32-bit x86 compatibility mode exits with a diagnostic.
 
-The display paragraphs below are the compatibility runtime's (`runtime/legacy/`, its `vmia` with `--gui`): the shared `vmia` has no display on macOS yet. There, `--gui` connects a foreground AMD64 guest to the same Cocoa Wayland compositor as an ARM64 guest. With the Wine Wayland driver in `alpine-x64`, Wine's windows carry their own titles, dimensions, and Win32 decorations. Mount a persistent home directory to keep the Wine registry and prefix between runs.
+With `--gui`, macOS connects foreground ARM64 and Rosetta AMD64 guests to the shared Cocoa Wayland compositor (`display/`). With the Wine Wayland driver in `alpine-x64`, Wine's windows carry their own titles, dimensions, and Win32 decorations. Mount a persistent home directory to keep the Wine registry and prefix between runs.
 
 Run `python3 tests/elf-runtime/macos_x64_wine.py dist/vmia /path/to/alpine-x64` to check dynamic ELF startup, `/proc/self/exe`, `execve`, local hostname lookup and 64-bit Wine. The worker supplies its generated `/etc/hosts` if the image has a missing or empty hosts file. Use `--check hosts` for the hostname cases. The Wine cold-start case fails if Wine reports a boot or service response timeout.
 
@@ -108,7 +108,7 @@ The network-enabled worker uses Darwin IPv4 and IPv6 UDP sockets. The Linux FD l
 With an Alpine 3.21.3 ARM64 rootfs containing Bash, curl and CA certificates, build and start an instance. The worker is always signed with the sandbox network entitlements.
 
 ```sh
-sh runtime/build.sh "$build"
+sh runtime/tools/build_macos.sh "$build"
 "$build/vmia" run --name install --root "$rootfs:ro" -v "$home:/root" /bin/sleep infinity &
 ```
 
@@ -177,7 +177,7 @@ Unplug the camera before saving a Linux worker snapshot. The record keeps the sl
 
 Build [the guest probe](../tests/elf-runtime/fixtures/usb_camera.c) as a static Linux executable for the target and put it at `/probe` in a test rootfs. Run `python3 tests/elf-runtime/usb_camera.py darwin "$build/vmia" "$rootfs"` for hotplug, or use `linux "$build/vmia" "$rootfs"` for the on-disk snapshot round trip. Defining `VMIA_TEST_LIBUDEV` and linking the probe with libudev also exercises libudev's kernel monitor.
 
-On Apple Silicon, install Alpine's `eudev` into the desktop rootfs at build time and pass that rootfs to `sh runtime/build_macos_app.sh VMIA.app "$alpine_rootfs"`. The builder selects the shared Darwin worker when it finds `/sbin/udevd` and seals both the daemon and its rules into the app. Each graphical launch starts its own daemon before the guest app, with an instance-local `/run/udev` and netlink namespace. The worker and rootfs run directly from the signed bundle. The daemon receives the kernel event, processes the Alpine rules, and publishes to libudev's `udev` channel. The [Qt desktop check](../tests/gui/e2e/README.md#eudev-camera-hotplug) exercises this path with two live instances and simulated cameras.
+On Apple Silicon, the shared Darwin worker supports `/dev/video*` camera hotplug via `vmia device camera camera-attach` / `camera-detach` (see `tests/elf-runtime/usb_camera.py`). Historical Finder `.app` + `eudev` packaging is preserved at the `legacy-archive` git tag.
 
 ### Host audio on Windows x86-64
 
@@ -204,7 +204,7 @@ The launcher opens the replacement device before releasing the current one. It k
 
 To verify selection under CrossOver, run the audio regression below with `--select-output` and `--select-input` set to two available non-default endpoints. IDs and exact display names are accepted by the test.
 
-Install `pulseaudio` and `pulseaudio-utils` in the x86-64 Alpine rootfs before packing it. Install [the guest PulseAudio configuration](legacy/macos/audio/default.pa) at `/etc/vmia/audio.pa` and [the service script](legacy/macos/audio/service.sh) at `/usr/libexec/vmia-audio-service`. In the guest entry script, give PulseAudio a writable home, create its runtime directory, and start the service before launching the app.
+Install `pulseaudio` and `pulseaudio-utils` in the x86-64 Alpine rootfs before packing it, or use VMIA's built-in `/dev/dsp` PCM audio (`--audio`, backed by CoreAudio/ALSA/WASAPI/WebAudio). For legacy PulseAudio bridge scripts, see the `legacy-archive` git tag.
 
 ```sh
 mkdir -m 700 -p /tmp/.vmia-audio
@@ -230,22 +230,7 @@ Pass `--select-output` and `--select-input` with non-default endpoint IDs or exa
 
 ### macOS desktop checkpoints
 
-The Darwin worker saves guest threads, memory and descriptors using the core snapshot format. A desktop restore starts a fresh Cocoa compositor. Qt 6.8 reopens its Wayland connection. On GTK 3 builds with the checkpoint module, the GTK main thread parks before capture, then moves the existing windows to the new Wayland display after the restored services are ready. VMIA restarts PulseAudio after restore. Stop playback and recording before requesting a snapshot so the audio client can commit its work.
-
-Build the GTK module for the bundled Alpine ARM64 guest and pass it to the app builder. Use a rootfs with GTK 3, eudev and PulseAudio for the desktop audio path.
-
-```sh
-zig cc -target aarch64-linux-musl -fPIC -shared -O2 -Wl,-z,max-page-size=16384 \
-  runtime/legacy/gui/gtk_checkpoint/module.c -o work/libgtk-checkpoint.so
-VMIA_GTK_CHECKPOINT_MODULE=work/libgtk-checkpoint.so \
-  sh runtime/build_macos_app.sh work/VMIA.app ALPINE_ARM64_ROOTFS
-
-work/VMIA.app/Contents/MacOS/vmia shell --checkpoint /path/to/desktop.vmiasnap /usr/bin/audacity
-kill -USR2 VMIA_PID
-open -a work/VMIA.app /path/to/desktop.vmiasnap
-```
-
-Use the same signed bundle and VMIA home for both launches. A `.vmiasnap` file can also be opened in Finder. The host launcher receives and publishes the data file after the worker finishes writing the snapshot. VMIA takes the checkpoint after the simulated camera is detached and restores the application's existing libudev subscription. The desktop checkpoint supports one multithreaded PIE guest application using software Wayland. System V shared memory and semaphores are saved with it. Live GPU sessions, tray helpers, System V message queues and arbitrary guest process groups are outside this path. The [camera regression](../tests/gui/e2e/README.md#eudev-camera-cold-restore) tests application input and camera capture after a complete VMIA exit.
+The Darwin worker saves guest threads, memory and descriptors using the core snapshot format (`vmia snapshot` / `vmia restore`), supporting both `shadow` and `--engine hv` as well as bidirectional `hv <-> shadow` migration. Historical Finder `.app` bundle & GTK3 checkpoint module scripts are preserved at the `legacy-archive` git tag.
 
 ### Linux vDSO
 
@@ -341,7 +326,7 @@ Use the extracted Alpine 3.21.3 AArch64 minirootfs. The worker reads `PT_INTERP`
 ```sh
 rootfs="$PWD/work/mac-linux-smoke/arm64-rootfs"
 build_dir=$(mktemp -d /private/tmp/elf-runtime.XXXXXX)
-sh runtime/build.sh "$build_dir"
+sh runtime/tools/build_macos.sh "$build_dir"
 "$build_dir/vmia" run --root "$rootfs:ro" /bin/sh -c \
   'cat /etc/alpine-release; printf "hello\n" | wc -c'
 ```
@@ -384,7 +369,7 @@ The worker starts the Alpine AArch64 `nodejs-22.23.5-r0` PIE with the original m
 ```sh
 rootfs=/path/to/alpine-node-rootfs
 build_dir=$(mktemp -d /private/tmp/elf-runtime.XXXXXX)
-sh runtime/build.sh "$build_dir"
+sh runtime/tools/build_macos.sh "$build_dir"
 "$build_dir/vmia" run --root "$rootfs:ro" /usr/bin/node --version
 "$build_dir/vmia" run --root "$rootfs:ro" /usr/bin/node -p '40+2'
 ```
@@ -396,7 +381,7 @@ sh runtime/build.sh "$build_dir"
 Install Alpine's `python3` into a copy of the matching Alpine 3.21.3 rootfs.
 
 ```sh
-sh runtime/build.sh "$build_dir"
+sh runtime/tools/build_macos.sh "$build_dir"
 "$build_dir/vmia" run --root "$rootfs:ro" /usr/bin/python3 -c 'print(40+2)'
 "$build_dir/vmia" run --root "$rootfs:ro" /usr/bin/python3 /app/main.py
 ```
@@ -426,7 +411,7 @@ From the workspace root on Apple Silicon, build `vmia` and its ad-hoc signed wor
 
 ```sh
 build_dir=$(mktemp -d /private/tmp/elf-runtime.XXXXXX)
-sh runtime/build.sh "$build_dir"
+sh runtime/tools/build_macos.sh "$build_dir"
 "$build_dir/vmia" run --root /path/to/dir /aarch64-static-pie.elf argument
 ```
 

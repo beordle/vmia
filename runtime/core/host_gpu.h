@@ -21,15 +21,25 @@ typedef struct {
     uint32_t target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags;
 } HostGpuResource;
 
+// Private capset ID for vmia's GLES 3.0 command-stream forwarding (refactor/42-gles.md, section 4.2).
+// Linux include/uapi/linux/virtio_gpu.h uses 1..6 (virgl, virgl2, gfxstream-vulkan, venus,
+// cross-domain, drm) and crosvm/rutabaga reserves 7..15; 25 is conflict-free and fits in the
+// 64-bit VIRTGPU_PARAM_CAPSET_IDS bitmask.
+enum {
+    HOST_GPU_CAPSET_GLES = 25,
+    HOST_GPU_CAPSET_VULKAN = 26,
+};
+
 typedef struct HostGpu {
     void *ctx;
     // Capability set `index` (0, 1, ...): its id, highest version and size; -EINVAL past the last.
     int (*capset_info)(void *ctx, uint32_t index, uint32_t *id, uint32_t *version, uint32_t *size);
     // Capability set `id` of `version`, `size` bytes of it into `out` (what is past its own size zeroed).
     int (*capset)(void *ctx, uint32_t id, uint32_t version, void *out, uint32_t size);
-    // A rendering context of the guest's (one per open file of the device that renders), `name` for
-    // the host's debugging.
-    int (*context_create)(void *ctx, uint32_t context, const char *name);
+    // A rendering context of the guest's (one per open file of the device that renders), with
+    // `capset` from VIRTGPU_CONTEXT_INIT (0 when created implicitly for legacy virgl), and `name`
+    // for the host's debugging.
+    int (*context_create)(void *ctx, uint32_t context, uint32_t capset, const char *name);
     void (*context_destroy)(void *ctx, uint32_t context);
     // A resource whose guest copy (its backing) is the `size` bytes at `backing`, memory of this
     // process that stays valid until resource_destroy. The device keeps it coherent with the guest's

@@ -14,6 +14,7 @@
 #include "core/task/image.h"
 
 typedef struct {
+    GuestMachine machine; // GUEST_X86_64 or GUEST_AARCH64 (resolved when prepared with GUEST_ANY)
     KernelExec exec;  // the program file, argv and envp (sys_exec.h)
     ElfImage image;   // planned from exec.contents
     KernelFileBytes interpreter_contents;

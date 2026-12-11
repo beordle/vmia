@@ -41,13 +41,25 @@
 
 struct KernelTask;
 
+#include "core/instance/instance_limits.h"
+
+#ifndef HOST_PID_SLOTS
+#define HOST_PID_SLOTS 1024
+#endif
+#ifndef HOST_QUEUED_SIGNALS
+#define HOST_QUEUED_SIGNALS 1024
+#endif
+#ifndef HOST_TRANSFER_BLOCK
+#define HOST_TRANSFER_BLOCK (16 * 1024)
+#endif
+
 enum {
-    KERNEL_PID_SLOTS = 1024,      // records: processes, threads and zombies together
+    KERNEL_PID_SLOTS = HOST_PID_SLOTS,      // records: processes, threads and zombies together
     KERNEL_PID_MAX = 32768,       // ids are 1 .. KERNEL_PID_MAX - 1, then wrap around
     KERNEL_PID_TERMINALS = 64,    // terminals bound to sessions
     // Signals sent to processes and not taken yet, all together (kernel_ptable_queue_signal): a
     // queued one (real-time, sigqueue'd) fails with EAGAIN beyond, as past RLIMIT_SIGPENDING.
-    KERNEL_QUEUED_SIGNALS = 1024,
+    KERNEL_QUEUED_SIGNALS = HOST_QUEUED_SIGNALS,
     KERNEL_PID_COMM = 16,         // TASK_COMM_LEN
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
@@ -242,7 +254,7 @@ typedef struct {
 // The transfer blocks, one per record slot: in the instance's memory after everything a host commits
 // at once (core/instance/instance.h), so that a host that reserves memory before it commits it
 // (Windows) commits a block only when its slot first makes a request (Instance.commit_reserved).
-enum { KERNEL_TRANSFER_BLOCK = 16 * 1024 };
+enum { KERNEL_TRANSFER_BLOCK = HOST_TRANSFER_BLOCK };
 typedef struct {
     unsigned char bytes[KERNEL_PID_SLOTS][KERNEL_TRANSFER_BLOCK];
 } KernelTransferBlocks;

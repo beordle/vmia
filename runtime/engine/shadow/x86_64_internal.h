@@ -123,6 +123,8 @@ typedef struct X86Block {
     int forgotten; // on the list of forgotten blocks (forget_block), its code kept until its bank is reused
     // A transient block of one instruction (X86ThreadState.single_rip).
     int single;
+    // A Native Trampoline Block (--debug shadow-hybrid) that enters native guest code directly.
+    int hybrid_tramp;
     // A block of a shared bank (x86_64.h, X86SharedBanks), of the instance's region `region`
     // (share.h): every process that has the region may run it, so the engine never empties
     // its key, and links into it only from its region's blocks ("Shared translations").
@@ -141,6 +143,9 @@ typedef struct X86Block {
     // A block of code that may change (not immutable) is listed by each page it has bytes in
     // (CodePage): its first page's list through next_on_page[0], the next page's through [1].
     struct X86Block *next_on_page[2];
+    // Direct branches and inline sites currently linked to this block; undone in O(in-degree)
+    // when forget_block() drops it (including mutable JIT blocks on write-watch / stale traps).
+    struct DirectPatch *in_patches;
 } X86Block;
 
 // A direct branch linked to a block, and how to undo it: patch_site is the address of the rel32 of
@@ -150,7 +155,9 @@ typedef struct DirectPatch {
     int32_t orig_rel32;
     uint64_t target_rip;
     size_t target_bytes;
-    struct DirectPatch *next;
+    struct DirectPatch *prev, *next;
+    struct X86Block *target;
+    struct DirectPatch *t_prev, *t_next;
 } DirectPatch;
 
 // The blocks of code that may change with bytes in one guest page: what a write the engine
@@ -160,6 +167,14 @@ typedef struct CodePage {
     X86Block *blocks;
     struct CodePage *next;
 } CodePage;
+
+enum { X86_HYBRID_PAGE_BUCKETS = 4096, HYBRID_STATE_SHADOW = 1, HYBRID_STATE_NATIVE = 2 };
+typedef struct HybridPage {
+    uint64_t page;
+    uint8_t state;
+    uint16_t nx_exits;
+    struct HybridPage *next;
+} HybridPage;
 
 // The engine's tables, in memory the host empties without writing it (X86ShadowHost.allocate_tables):
 // a page whose last X86_TABLE_ENTRIES bytes are the lookup table's empty header, the table's
@@ -238,6 +253,8 @@ struct X86ShadowSpace {
     KernelCond translated;
     DirectPatch *patches;
     CodePage *code_pages[X86_CODE_PAGE_BUCKETS];
+    HybridPage *hybrid_pages[X86_HYBRID_PAGE_BUCKETS];
+    int hybrid_tripped; // set when NX ping-pong circuit breaker demotes native pages back to Shadow
     // The write watches on code that may change (engine/shadow/watch.h): which pages are read-only
     // while code translated from them lives, what a write to one drops, and shared code by object.
     ShadowWatch watch;

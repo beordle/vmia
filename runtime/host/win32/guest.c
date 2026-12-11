@@ -30,7 +30,12 @@
 #include "core/task/exec_hooks.h"
 #include "core/fd/file_io.h"
 #include "core/event/futex.h"
+#include "core/audio/dsp.h"
+#include "core/gpu/virtgpu.h"
 #include "core/instance/instance.h"
+#include "host/win32/audio_winmm.h"
+#include "display/gui_win32.h"
+#include "host/win32/gles_wgl.h"
 #include "core/mm/mm.h"
 #include "core/task/program.h"
 #include "core/task/signal.h"
@@ -41,6 +46,7 @@
 #include "core/task/sys_signal.h"
 #include "core/task/signalfd.h"
 #include "core/task/vdso.h"
+#include "core/tty/pty.h"
 #include "core/task/execve.h"
 #include "../../engine/shadow/gdb_rsp.h"
 #include "core/task/vfork.h"
@@ -128,6 +134,7 @@ static struct {
     int started; // the host process's first engine started (engine->start)
     KernelInprocess inprocess_storage;
     KernelInprocess *inprocess; // &inprocess_storage with `multi`, else NULL
+    Win32Gui *gui;
 } worker;
 
 WindowsThread *windows_guest_active(void) { return active; }
@@ -1254,6 +1261,124 @@ static void dump_shadow_stats_if_enabled(WorkerProcess *self) {
 
 // Close guest files before the host process exits. The broker publishes the wait status
 // together with the final CPU times when the job reports that this process has ended.
+typedef struct {
+    GuestFileDescription *master;
+    HANDLE host_in;
+    HANDLE host_out;
+    HANDLE in_thread;
+    HANDLE out_thread;
+    volatile LONG stop;
+} WinPtyBridge;
+
+static WinPtyBridge win_pty_bridge;
+
+static void win_pty_drain_output(WinPtyBridge *b) {
+    if (!b->master) return;
+    const GuestFdResource *r = guest_file_resource(b->master);
+    if (!r || !r->ops || !r->ops->read) return;
+    unsigned char buf[4096];
+    for (;;) {
+        int64_t n = r->ops->read(r->metadata, buf, sizeof(buf), KOPEN_NONBLOCK);
+        if (n <= 0) break;
+        DWORD written = 0;
+        if (b->host_out != INVALID_HANDLE_VALUE) WriteFile(b->host_out, buf, (DWORD)n, &written, NULL);
+    }
+}
+
+static DWORD WINAPI win_pty_out_thread(LPVOID opaque) {
+    WinPtyBridge *b = opaque;
+    const GuestFdResource *r = guest_file_resource(b->master);
+    unsigned last_cols = 0, last_rows = 0, winsz_ticks = 0;
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (b->host_out != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(b->host_out, &csbi)) {
+        last_cols = (unsigned)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+        last_rows = (unsigned)(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
+    }
+    while (!InterlockedCompareExchange(&b->stop, 0, 0)) {
+        win_pty_drain_output(b);
+        if (r && r->ops && r->ops->poll_mask && (r->ops->poll_mask(r->metadata) & GUEST_EVENT_HUP)) break;
+        if (b->host_out != INVALID_HANDLE_VALUE && ++winsz_ticks >= 12) {
+            winsz_ticks = 0;
+            if (GetConsoleScreenBufferInfo(b->host_out, &csbi)) {
+                unsigned cols = (unsigned)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+                unsigned rows = (unsigned)(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
+                if (cols > 0 && rows > 0 && (cols != last_cols || rows != last_rows)) {
+                    last_cols = cols;
+                    last_rows = rows;
+                    (void)kernel_pty_resize(r, cols, rows);
+                }
+            }
+        }
+        Sleep(4);
+    }
+    win_pty_drain_output(b);
+    return 0;
+}
+
+static DWORD WINAPI win_pty_in_thread(LPVOID opaque) {
+    WinPtyBridge *b = opaque;
+    const GuestFdResource *r = guest_file_resource(b->master);
+    unsigned char buf[1024];
+    while (!InterlockedCompareExchange(&b->stop, 0, 0)) {
+        DWORD got = 0;
+        if (!ReadFile(b->host_in, buf, sizeof(buf), &got, NULL) || got == 0) break;
+        size_t off = 0;
+        while (off < got && !InterlockedCompareExchange(&b->stop, 0, 0)) {
+            int64_t w = r->ops->write(r->metadata, buf + off, got - off, KOPEN_NONBLOCK);
+            if (w > 0) off += (size_t)w;
+            else if (w == -LINUX_EAGAIN) Sleep(2);
+            else return 0;
+        }
+    }
+    return 0;
+}
+
+static int win_pty_bridge_attach(GuestFileDescription *master) {
+    if (!master) return -LINUX_EINVAL;
+    win_pty_bridge.master = master;
+    win_pty_bridge.host_in = GetStdHandle(STD_INPUT_HANDLE);
+    win_pty_bridge.host_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    InterlockedExchange(&win_pty_bridge.stop, 0);
+    win_pty_bridge.out_thread = CreateThread(NULL, 0, win_pty_out_thread, &win_pty_bridge, 0, NULL);
+    win_pty_bridge.in_thread = CreateThread(NULL, 0, win_pty_in_thread, &win_pty_bridge, 0, NULL);
+    if (!win_pty_bridge.out_thread) {
+        guest_file_release(master);
+        win_pty_bridge.master = NULL;
+        return -LINUX_EAGAIN;
+    }
+    return 0;
+}
+
+static int win_pty_bridge_start(KernelTask *task, GuestFdTable *table, unsigned cols, unsigned rows) {
+    if (!cols || !rows) {
+        CONSOLE_SCREEN_BUFFER_INFO csbi;
+        HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (out != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(out, &csbi)) {
+            if (!cols) cols = (unsigned)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+            if (!rows) rows = (unsigned)(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
+        }
+        if (!cols) cols = 80;
+        if (!rows) rows = 24;
+    }
+    GuestFileDescription *master = NULL;
+    int err = kernel_pty_console(task, table, cols, rows, &master);
+    if (err) return err;
+    return win_pty_bridge_attach(master);
+}
+
+static void win_pty_bridge_flush(void) {
+    if (!win_pty_bridge.master) return;
+    InterlockedExchange(&win_pty_bridge.stop, 1);
+    if (win_pty_bridge.out_thread) {
+        WaitForSingleObject(win_pty_bridge.out_thread, 500);
+        CloseHandle(win_pty_bridge.out_thread);
+        win_pty_bridge.out_thread = NULL;
+    }
+    win_pty_drain_output(&win_pty_bridge);
+    guest_file_release(win_pty_bridge.master);
+    win_pty_bridge.master = NULL;
+}
+
 static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     WorkerProcess *self = worker_process(task->process);
     gdb_rsp_on_exit(task->process, (int)(status & 0xff) << 8); // a debugger's session hears of it
@@ -1263,6 +1388,7 @@ static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     guest_fd_table_close_all(&self->files);
     windows_record_exit_usage(&self->process);
     kernel_lock_release(task);
+    win_pty_bridge_flush();
     ExitProcess(status & 0xff);
 }
 
@@ -1435,11 +1561,46 @@ static const char *snapshot_busy(void) {
 // The root as its snapshots see it, which a restore fills.
 static WindowsSnapshotProcess snapshot_process;
 
+static int win32_extra_save_cb(void *host, SnapshotWriter *out) {
+    (void)host;
+    if (!worker.gui) return 0;
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    KernelSnapshotDevice gui_dev = win32_gui_snapshot_device(worker.gui);
+    int err = kernel_snapshot_devices_add(&devs, &gui_dev);
+    if (!err) err = kernel_snapshot_devices_save(&devs, out);
+    kernel_snapshot_devices_destroy(&devs);
+    return err;
+}
+
+static int win32_restore_devices_cb(const KernelSnapshotDeviceInbox *inbox, KernelSnapshotRestore *restore) {
+    if (!inbox || !inbox->count) return 0;
+    if (!worker.gui && kernel_snapshot_device_inbox_has_type(inbox, "display.wayland")) {
+        char why[160] = "cannot initialize headless display";
+        worker.gui = win32_gui_start("headless", &worker.instance.local.instance, restore->files,
+                                     debug_option("wayland") != NULL, why, sizeof(why));
+    }
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    int err = 0;
+    if (worker.gui) {
+        KernelSnapshotDevice gui_dev = win32_gui_snapshot_device(worker.gui);
+        err = kernel_snapshot_devices_add(&devs, &gui_dev);
+    }
+    if (!err) {
+        err = kernel_snapshot_device_inbox_restore_all(inbox, &devs, restore->files, &restore->objects,
+                                                       restore->message, sizeof(restore->message));
+    }
+    kernel_snapshot_devices_destroy(&devs);
+    return err;
+}
+
 static const WindowsSnapshotProcess *snapshot_of(WorkerProcess *self) {
     snapshot_process = (WindowsSnapshotProcess){
         .process = &self->process, .files = &self->kernel_files, .image = &self->image,
         .proc = &worker.mounts.table.vfs.proc, .program = &self->program, .cpu = &worker.cpu, .isa = engine->isa(),
-        .thread_state = thread_state, .busy = snapshot_busy};
+        .thread_state = thread_state, .busy = snapshot_busy,
+        .extra_save = win32_extra_save_cb, .restore_devices = win32_restore_devices_cb};
     return &snapshot_process;
 }
 
@@ -1460,7 +1621,8 @@ static KernelSnapshotRestoredThreads restoring;
 // KernelSnapshotRestore.thread: a thread of the registry with the snapshot's tid, not running.
 static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task) {
     (void)restore;
-    if (record->tls >= MM_ARENA_END || record->gs_base >= MM_ARENA_END) return -LINUX_EINVAL;
+    uint64_t tls_limit = worker.root->process.abi->task_size;
+    if (record->tls >= tls_limit || record->gs_base >= tls_limit) return -LINUX_EINVAL;
     int first = !restoring.count;
     WindowsThread *thread = first ? &worker.root->main_thread : new_thread();
     if (!thread) return -LINUX_ENOMEM;
@@ -1522,10 +1684,16 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
     char message[320];
     GuestIsaPolicy isa;
     setup_vdso_clock(); // the restore keeps the snapshot's page again (core/snapshot/snapshot.c)
-    const char *failure = windows_snapshot_restore_member(options->snapshot, options->snapshot_index, process,
+    const char *failure = windows_snapshot_restore_member(options->snapshot, options->start.restore_url,
+                                                          options->start.restore_lazy, options->snapshot_index, process,
                                                           options->start.remap, engine->translator, restore_thread,
                                                           &restoring, &isa, message, sizeof(message));
     if (failure) return reject(failure);
+    {
+        GuestFileDescription *restored_pty = NULL;
+        if (!kernel_pty_attach_console(&worker.instance.local.instance, &self->files, &restored_pty) && restored_pty)
+            (void)win_pty_bridge_attach(restored_pty);
+    }
     engine->set_cpu(&worker.cpu, &isa);
     show_cpu();
     WindowsThread *main_thread = &self->main_thread;
@@ -1685,12 +1853,16 @@ static int start_outside(WorkerProcess *self, WindowsSnapshotView *view) {
     int error = open_process(self);
     if (error) return error;
     KernelTask *task = &active->guest.task;
-    if (windows_files_install_standard(&self->files, &kernel_block_hooks))
-        return reject("cannot install the standard streams");
-    kernel_files_after_fork(&self->kernel_files, 1);
     const void *request = windows_snapshot_find(view, PART_REQUEST, &size);
     ControlExec exec;
     if (!request || kernel_control_exec_decode(request, size, &exec)) return reject("the request is not one");
+    if (exec.tty) {
+        if (win_pty_bridge_start(task, &self->files, exec.tty_cols, exec.tty_rows))
+            return reject("cannot allocate the exec pseudo-terminal");
+    } else if (windows_files_install_standard(&self->files, &kernel_block_hooks)) {
+        return reject("cannot install the standard streams");
+    }
+    kernel_files_after_fork(&self->kernel_files, 1);
     char what[KERNEL_PATH_MAX + 16];
     error = kernel_process_enter_outside(task, &self->kernel_files, &exec, &self->program.exec, what, sizeof(what));
     if (!error) snprintf(what, sizeof(what), "cannot run %s", exec.argv[0]);
@@ -1806,7 +1978,8 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     // file shows once the file systems are there: until then they are of the host's own machine's
     // guest, which most programs are.
     GuestMachine machine = engines[0]->machine;
-    if (restoring && windows_snapshot_machine(options->snapshot, options->snapshot_index, &machine))
+    if (restoring && windows_snapshot_machine(options->snapshot, options->start.restore_url,
+                                              options->snapshot_index, &machine))
         return reject("cannot read the snapshot");
     if (restoring && choose_engine(machine)) return reject("the snapshot is of a guest architecture this host cannot run");
     kernel_futex_init(&self->futex);
@@ -1814,9 +1987,34 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     open_descriptor_table(self);
     if (!failure) failure = mount_file_systems(self, machine);
     if (failure) return reject(failure);
+    if (options->start.gpu) {
+        char why[160] = "cannot initialize GPU";
+        Win32Gles *gles = win32_gles_start(why, sizeof(why));
+        if (!gles) return reject(why);
+        worker.instance.local.instance.gpu = kernel_gpu_new(win32_gles_gpu(gles));
+        if (!worker.instance.local.instance.gpu) return reject("cannot initialize virtio-gpu");
+    }
+    if (options->start.audio) {
+        char why[160] = "cannot initialize audio";
+        Win32Audio *audio = win32_audio_start(why, sizeof(why));
+        if (!audio) return reject(why);
+        worker.instance.local.instance.audio = kernel_audio_new(win32_audio_host(audio));
+        if (!worker.instance.local.instance.audio) return reject("cannot initialize /dev/dsp");
+    }
+    if (options->start.gui) {
+        char why[160] = "cannot initialize display";
+        worker.gui = win32_gui_start(options->start.gui, &worker.instance.local.instance, &self->kernel_files,
+                                     debug_option("wayland") != NULL, why, sizeof(why));
+        if (!worker.gui) return reject(why);
+    }
     if (!restoring) {
-        if (windows_files_install_standard(&self->files, &kernel_block_hooks))
+        if (options->start.tty) {
+            if (win_pty_bridge_start(&self->main_thread.guest.task, &self->files, options->start.tty_cols,
+                                     options->start.tty_rows))
+                return reject("cannot allocate the pseudo-terminal");
+        } else if (windows_files_install_standard(&self->files, &kernel_block_hooks)) {
             return reject("cannot duplicate worker standard streams");
+        }
         error = windows_image_find_program(options, &self->kernel_files, &self->program);
         if (!error) error = choose_program_engine(self, &self->program);
         if (error) {

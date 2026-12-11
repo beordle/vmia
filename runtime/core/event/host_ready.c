@@ -119,6 +119,7 @@ void kernel_host_ready_set_pipe_writer(Instance *instance, KernelObjectId id, ui
     if (!events || !inode) return;
     kernel_ptable_lock_word(instance->processes, &events->lock);
     KernelHostReady *ready = &events->host_ready[id.index];
+    if (events->host_ready_used <= id.index) events->host_ready_used = id.index + 1u;
     if (ready->generation != id.generation) *ready = (KernelHostReady){.generation = id.generation};
     ready->pipe_device = device;
     ready->pipe_inode = inode;
@@ -130,7 +131,7 @@ void kernel_host_ready_pipe_resized(Instance *instance, uint64_t device, uint64_
     if (!events || !inode) return;
     int notify = 0;
     kernel_ptable_lock_word(instance->processes, &events->lock);
-    for (uint32_t i = 1; i < KERNEL_OBJECTS; ++i) {
+    for (uint32_t i = 1; i < events->host_ready_used; ++i) {
         KernelHostReady *ready = &events->host_ready[i];
         if (!ready->watchers || ready->pipe_inode != inode || ready->pipe_device != device) continue;
         if (!kernel_object_live(instance->objects, (KernelObjectId){.index = i, .generation = ready->generation}))
@@ -197,6 +198,7 @@ void kernel_host_ready_input(Instance *instance, KernelObjectId id, int readable
         return;
     }
     KernelHostReady *ready = &events->host_ready[id.index];
+    if (events->host_ready_used <= id.index) events->host_ready_used = id.index + 1u;
     if (ready->generation != id.generation) *ready = (KernelHostReady){.generation = id.generation};
     uint32_t old = ready->mask | ready->synthetic;
     ready->synthetic = readable ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM : 0;

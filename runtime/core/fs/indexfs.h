@@ -64,6 +64,8 @@ typedef struct {
     int (*describe_file)(void *source, const GuestFdResource *file, char *out, size_t cap);
     // KernelFsOps.snapshot: what the layer is.
     int (*snapshot)(void *source, KernelFsSnapshot *out);
+    // Optional: reads a symlink's target on demand when fill() passed target=NULL for MODE_LINK.
+    int64_t (*readlink)(void *source, uint64_t cookie, char *out, size_t cap);
     // Nonzero: threads may ask all of the above at once (see "Threads").
     uint8_t concurrent;
 } KernelIndexSource;

@@ -28,20 +28,22 @@ enum { REQUEST_MAGIC = 0x31464c45, START = 1, STOP = 2, CAMERA_ATTACH = 3, CAMER
 // Request.options says, the snapshot it restores (WORKER_RESTORE_FD), the stream and gate of its
 // snapshots (WORKER_CHECKPOINT_FD, WORKER_CHECKPOINT_CONTROL_FD), and where it says it is ready
 // (WORKER_READY_FD).
-enum { OPTION_READY = 1u, OPTION_RESTORE = 2u, OPTION_SNAPSHOTS = 4u,
+enum { OPTION_READY = 1u, OPTION_RESTORE = 2u, OPTION_SNAPSHOTS = 4u, OPTION_RESTORE_REMOTE = 8u,
        START_BASE_FDS = 5, START_FDS = START_BASE_FDS + 4 };
 
 typedef struct {
     int restore, stream, gate, ready;
+    int restore_remote;
 } StartFds;
 
 // Where a start's optional descriptors are among `fds` (`count` of them), as `options` says. 0, or
 // EINVAL when they are not all there.
 static int start_fds(unsigned options, const int *fds, size_t count, StartFds *out) {
-    *out = (StartFds){-1, -1, -1, -1};
-    if (options & ~(OPTION_READY | OPTION_RESTORE | OPTION_SNAPSHOTS)) return EINVAL;
+    *out = (StartFds){-1, -1, -1, -1, 0};
+    if (options & ~(OPTION_READY | OPTION_RESTORE | OPTION_SNAPSHOTS | OPTION_RESTORE_REMOTE)) return EINVAL;
     size_t at = START_BASE_FDS;
     if (options & OPTION_RESTORE) out->restore = at < count ? fds[at++] : -1;
+    out->restore_remote = (options & OPTION_RESTORE_REMOTE) != 0;
     if (options & OPTION_SNAPSHOTS) {
         out->stream = at < count ? fds[at++] : -1;
         out->gate = at < count ? fds[at++] : -1;
@@ -165,6 +167,8 @@ static int transact(const char *control, unsigned op, int record, const int stre
     if (checkpoint && checkpoint->restore >= 0) {
         request.options |= OPTION_RESTORE;
         files[count++] = checkpoint->restore;
+    } else if (checkpoint && checkpoint->restore_remote) {
+        request.options |= OPTION_RESTORE_REMOTE;
     }
     if (checkpoint && checkpoint->worker_gate >= 0) {
         request.options |= OPTION_SNAPSHOTS;
@@ -252,24 +256,55 @@ int instance_camera(const char *control, int present) {
     return transact(control, present ? CAMERA_ATTACH : CAMERA_DETACH, -1, NULL, NULL, -1, NULL);
 }
 
-static int snapshot_pid(int fd, pid_t *pid) {
+static uint32_t read_restore_member_index(int start_fd) {
+    struct stat info;
+    if (fstat(start_fd, &info) || info.st_size <= 0 || info.st_size > WORKER_START_BYTES) return 0;
+    char *buf = malloc((size_t)info.st_size);
+    if (!buf) return 0;
+    uint32_t index = 0;
+    if (pread(start_fd, buf, (size_t)info.st_size, 0) == info.st_size) {
+        WorkerStart ws;
+        if (!worker_start_decode(buf, (size_t)info.st_size, &ws)) {
+            index = ws.restore_member;
+            worker_start_free(&ws);
+        }
+    }
+    free(buf);
+    return index;
+}
+
+static int snapshot_pid(int fd, int start_fd, pid_t *pid) {
     struct stat status;
     if (fstat(fd, &status)) return errno;
     if (!S_ISREG(status.st_mode) || status.st_size <= 0) return EINVAL;
     size_t size = (size_t)status.st_size;
     void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (data == MAP_FAILED) return errno;
-    SnapshotReader reader, section;
-    uint32_t type, flags;
+    SnapshotSession *session = calloc(1, sizeof(*session));
+    int is_session = session ? snapshot_session_read(data, size, session) : -ENOMEM;
     int error = EINVAL;
-    if (!snapshot_reader_init(&reader, data, size)) {
-        while (snapshot_next(&reader, &type, &flags, &section) > 0) {
-            if (type != SNAPSHOT_PROCESS) continue;
-            uint32_t recorded = snapshot_get_u32(&section);
-            if (!section.error && recorded > 1 && recorded <= INT32_MAX) { *pid = (pid_t)recorded; error = 0; }
-            break;
+    if (is_session == 1) {
+        uint32_t member_idx = read_restore_member_index(start_fd);
+        if (member_idx < session->members) {
+            uint32_t recorded = session->member[member_idx].pid;
+            if (recorded > 0 && recorded <= INT32_MAX) {
+                *pid = (pid_t)recorded;
+                error = 0;
+            }
+        }
+    } else if (is_session == 0) {
+        SnapshotReader reader, section;
+        uint32_t type, flags;
+        if (!snapshot_reader_init(&reader, data, size)) {
+            while (snapshot_next(&reader, &type, &flags, &section) > 0) {
+                if (type != SNAPSHOT_PROCESS) continue;
+                uint32_t recorded = snapshot_get_u32(&section);
+                if (!section.error && recorded > 0 && recorded <= INT32_MAX) { *pid = (pid_t)recorded; error = 0; }
+                break;
+            }
         }
     }
+    free(session);
     munmap(data, size);
     return error;
 }
@@ -282,7 +317,22 @@ static int start_member(Member *member, const char *worker, int broker, const in
     if (!S_ISREG(info.st_mode) || info.st_size < 8 || info.st_size > WORKER_START_BYTES) return EINVAL;
     pid_t guest = 0;
     int error;
-    if (optional->restore >= 0 && (error = snapshot_pid(optional->restore, &guest))) return error;
+    if (optional->restore >= 0 && (error = snapshot_pid(optional->restore, fds[1], &guest))) return error;
+    if (optional->restore < 0 && optional->restore_remote) {
+        guest = -1;
+        char *rec = malloc((size_t)info.st_size);
+        if (rec) {
+            if (pread(fds[1], rec, (size_t)info.st_size, 0) == info.st_size) {
+                WorkerStart parsed = {0};
+                if (!worker_start_decode(rec, (size_t)info.st_size, &parsed)) {
+                    if (parsed.restore_member_pid > 0 && parsed.restore_member_pid <= INT32_MAX)
+                        guest = (pid_t)parsed.restore_member_pid;
+                    worker_start_free(&parsed);
+                }
+            }
+            free(rec);
+        }
+    }
     // The worker opens the program itself, through the instance's mounts.
     int lifetime[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, lifetime)) return errno;
@@ -392,10 +442,10 @@ int instance_serve(const char *worker, const RootfsConfig *rootfs, const Instanc
                    sigaction(SIGCHLD, &child_signal, NULL))) error = errno;
     if (!error && (control = control_socket(path, 1)) < 0) error = errno;
     Member members[MEMBER_LIMIT] = {0};
-    static struct pollfd pollers[2 + KERNEL_DIALS];
+    static struct pollfd pollers[2 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS];
     while (!error && !interrupted && stop < 0) {
         pollers[0] = (struct pollfd){control, POLLIN, 0};
-        size_t count = instance_service_waits(&service, pollers + 1, 1 + KERNEL_DIALS);
+        size_t count = instance_service_waits(&service, pollers + 1, 1 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS);
         if (poll(pollers, (nfds_t)(1 + count), 20) < 0 && errno != EINTR) { error = errno; break; }
         instance_service_step(&service, pollers + 1, count);
         if (pollers[0].revents & POLLIN)

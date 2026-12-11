@@ -82,6 +82,20 @@ typedef struct IrInterpCode {
     uint8_t cold;               // the block has cold operations: leaving early recovers them
 } IrInterpCode;
 
+typedef struct IrInterpTlb {
+    uint64_t rtag;    // (guest & ~0xfff) | 1; 0 when empty
+    uintptr_t rdelta; // host - (uintptr_t)guest for read
+    uint64_t wtag;    // (guest & ~0xfff) | 1; 0 when empty
+    uintptr_t wdelta; // host - (uintptr_t)guest for write
+} IrInterpTlb;
+
+enum { IR_INTERP_TLB = 256, IR_INTERP_LINKS = 2048 };
+
+typedef struct IrInterpLink {
+    uint64_t pc;
+    const IrInterpCode *code;
+} IrInterpLink;
+
 // The interpreter's own memory: the values of a block while it runs. One per thread.
 typedef struct IrInterp {
     uint64_t *values;
@@ -89,10 +103,26 @@ typedef struct IrInterp {
     volatile uint32_t at;        // the operation of the block that accesses memory now (IrMemory, direct path)
     const IrInterpCode *running; // what ir_interp_exec ran last, for ir_interp_abandon
     IrInterpCode scratch;        // ir_interp_run's
+    const GuestWindow *tlb_window;
+    uint64_t tlb_gen;
+    uint64_t link_gen;
+    uint8_t link_compat;
+    IrInterpTlb tlb[IR_INTERP_TLB];
+    IrInterpLink links[IR_INTERP_LINKS];
 } IrInterp;
 
 void ir_interp_init(IrInterp *in);
 void ir_interp_destroy(IrInterp *in);
+static inline void ir_interp_invalidate(IrInterp *in) {
+    in->tlb_window = NULL;
+    in->link_gen = 0;
+}
+static inline void ir_interp_link(IrInterp *in, uint64_t pc, const IrInterpCode *code) {
+    IrInterpLink *l = &in->links[(pc ^ (pc >> 12)) & (IR_INTERP_LINKS - 1)];
+    l->pc = pc;
+    l->code = code;
+}
+void ir_interp_links_clear(IrInterp *in);
 
 // Prepares block `b` (well formed: ir_check) into `code` (zeroed, or prepared before: its memory is
 // used again), which refers to `b` from then on. 0, or -1 without memory.
@@ -106,6 +136,11 @@ size_t ir_interp_code_bytes(const IrInterpCode *code);
 // Runs a prepared block against `state` (of the layout b->guest) and `mem`. 0, or -1 when the
 // interpreter's memory for the block cannot be had (nothing ran).
 int ir_interp_exec(IrInterp *in, const IrInterpCode *code, void *state, const IrMemory *mem, IrExit *exit);
+
+// Runs up to `fuel` chained prepared blocks starting at `code`, following jumps/branches whose
+// targets are cached in `in->links`. Writes the number of blocks run into `*ran`.
+int ir_interp_exec_chain(IrInterp *in, const IrInterpCode *code, void *state, const IrMemory *mem, IrExit *exit,
+                         int fuel, int *ran);
 
 // Prepares block `b` and runs it (for a block that runs once). 0, or -1 without memory.
 int ir_interp_run(IrInterp *in, const IrBlock *b, void *state, const IrMemory *mem, IrExit *exit);

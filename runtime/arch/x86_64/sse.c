@@ -372,13 +372,14 @@ static void float_lanes(Fp *e, uint8_t *r, const uint8_t *a, const uint8_t *b, u
 static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t imm_arg) {
     X86CpuState *s = state;
     X86SseOp op = (X86SseOp)(desc & 0xffff);
-    unsigned dst = (unsigned)(desc >> X86_SSE_DST_SHIFT) & 15, imm = (unsigned)imm_arg & 0xff;
+    int mmx = (desc & X86_SSE_MMX) != 0;
+    unsigned dst = (unsigned)(desc >> X86_SSE_DST_SHIFT) & (mmx ? 7u : 15u), imm = (unsigned)imm_arg & 0xff;
     int w = (desc & X86_SSE_W) != 0;
-    uint8_t *d = s->fx + X86_FX_XMM + 16 * dst;
-    uint8_t a[16], b[16], r[16];
-    memcpy(a, d, 16);
-    memcpy(b, (uint8_t *)state + src_offset, 16);
-    memcpy(r, a, 16);
+    uint8_t *d = s->fx + (mmx ? X86_FX_ST : X86_FX_XMM) + 16 * dst;
+    uint8_t a[16] = {0}, b[16] = {0}, r[16] = {0};
+    memcpy(a, d, mmx ? 8 : 16);
+    memcpy(b, (uint8_t *)state + src_offset, mmx ? 8 : 16);
+    memcpy(r, a, mmx ? 8 : 16);
     uint32_t mx = (uint32_t)ld(s->fx + X86_FX_MXCSR, 4);
     Fp fe = {mx, 0, 0};
     uint64_t ret = 0;
@@ -484,9 +485,18 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
     case X86_SSE_PUNPCKLWD: unpack(r, a, b, 2, 0); break;
     case X86_SSE_PUNPCKLDQ: unpack(r, a, b, 4, 0); break;
     case X86_SSE_PUNPCKLQDQ: unpack(r, a, b, 8, 0); break;
-    case X86_SSE_PUNPCKHBW: unpack(r, a, b, 1, 1); break;
-    case X86_SSE_PUNPCKHWD: unpack(r, a, b, 2, 1); break;
-    case X86_SSE_PUNPCKHDQ: unpack(r, a, b, 4, 1); break;
+    case X86_SSE_PUNPCKHBW:
+        if (mmx) { memcpy(a + 8, a + 4, 4); memcpy(b + 8, b + 4, 4); }
+        unpack(r, a, b, 1, 1);
+        break;
+    case X86_SSE_PUNPCKHWD:
+        if (mmx) { memcpy(a + 8, a + 4, 4); memcpy(b + 8, b + 4, 4); }
+        unpack(r, a, b, 2, 1);
+        break;
+    case X86_SSE_PUNPCKHDQ:
+        if (mmx) { memcpy(a + 8, a + 4, 4); memcpy(b + 8, b + 4, 4); }
+        unpack(r, a, b, 4, 1);
+        break;
     case X86_SSE_PUNPCKHQDQ: unpack(r, a, b, 8, 1); break;
     case X86_SSE_PACKSSWB: pack(r, a, b, 2, 1); break;
     case X86_SSE_PACKSSDW: pack(r, a, b, 4, 1); break;
@@ -509,13 +519,14 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
         memcpy(r + 8, b + 8 * ((imm >> 1) & 1), 8);
         break;
     case X86_SSE_PSHUFB:
-        for (unsigned i = 0; i < 16; ++i) r[i] = b[i] & 0x80 ? 0 : a[b[i] & 15];
+        for (unsigned i = 0; i < (mmx ? 8u : 16u); ++i) r[i] = b[i] & 0x80 ? 0 : a[b[i] & (mmx ? 7u : 15u)];
         break;
     case X86_SSE_PALIGNR: {
         uint8_t cat[32];
-        memcpy(cat, b, 16);
-        memcpy(cat + 16, a, 16);
-        for (unsigned i = 0; i < 16; ++i) r[i] = imm + i < 32 ? cat[imm + i] : 0;
+        unsigned half = mmx ? 8u : 16u;
+        memcpy(cat, b, half);
+        memcpy(cat + half, a, half);
+        for (unsigned i = 0; i < half; ++i) r[i] = imm + i < 2 * half ? cat[imm + i] : 0;
         break;
     }
     case X86_SSE_PBLENDW:
@@ -545,7 +556,7 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
         break;
     }
     case X86_SSE_PINSRB: memcpy(r + (imm & 15), b, 1); break;
-    case X86_SSE_PINSRW: memcpy(r + 2 * (imm & 7), b, 2); break;
+    case X86_SSE_PINSRW: memcpy(r + 2 * (imm & (mmx ? 3u : 7u)), b, 2); break;
     case X86_SSE_PINSRD: memcpy(r + 4 * (imm & 3), b, 4); break;
     case X86_SSE_PINSRQ: memcpy(r + 8 * (imm & 1), b, 8); break;
     case X86_SSE_PMOVSXBW: move_extend(r, b, 1, 2, 1); break;
@@ -573,13 +584,13 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
         break;
     }
     case X86_SSE_PEXTRB: write = 0, ret = b[imm & 15]; break;
-    case X86_SSE_PEXTRW: write = 0, ret = ld(b + 2 * (imm & 7), 2); break;
+    case X86_SSE_PEXTRW: write = 0, ret = ld(b + 2 * (imm & (mmx ? 3u : 7u)), 2); break;
     case X86_SSE_PEXTRD: write = 0, ret = ld(b + 4 * (imm & 3), 4); break;
     case X86_SSE_PEXTRQ: write = 0, ret = ld(b + 8 * (imm & 1), 8); break;
     case X86_SSE_EXTRACTPS: write = 0, ret = ld(b + 4 * (imm & 3), 4); break;
     case X86_SSE_PMOVMSKB:
         write = 0;
-        for (unsigned i = 0; i < 16; ++i) ret |= (uint64_t)(b[i] >> 7) << i;
+        for (unsigned i = 0; i < (mmx ? 8u : 16u); ++i) ret |= (uint64_t)(b[i] >> 7) << i;
         break;
     case X86_SSE_MOVMSKPS:
         write = 0;
@@ -747,11 +758,105 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
         write = 0;
         st(s->fx + X86_FX_MXCSR, ld(b, 4), 4);
         break;
+    case X86_SSE_PCMPESTRM: case X86_SSE_PCMPESTRI: case X86_SSE_PCMPISTRM: case X86_SSE_PCMPISTRI: {
+        write = 0;
+        int explicit_len = op == X86_SSE_PCMPESTRM || op == X86_SSE_PCMPESTRI;
+        int is_index = op == X86_SSE_PCMPESTRI || op == X86_SSE_PCMPISTRI;
+        unsigned word = (imm & 1u) != 0;
+        unsigned is_signed = (imm & 2u) != 0;
+        unsigned max_elems = word ? 8u : 16u;
+        int32_t va[16], vb[16];
+        for (unsigned i = 0; i < max_elems; ++i) {
+            if (word) {
+                uint16_t ua = (uint16_t)ld(a + 2 * i, 2), ub = (uint16_t)ld(b + 2 * i, 2);
+                va[i] = is_signed ? (int16_t)ua : (int32_t)ua;
+                vb[i] = is_signed ? (int16_t)ub : (int32_t)ub;
+            } else {
+                uint8_t ua = a[i], ub = b[i];
+                va[i] = is_signed ? (int8_t)ua : (int32_t)ua;
+                vb[i] = is_signed ? (int8_t)ub : (int32_t)ub;
+            }
+        }
+        unsigned na = max_elems, nb = max_elems;
+        if (explicit_len) {
+            int64_t la = w ? (int64_t)s->gpr[X86_RAX] : (int32_t)s->gpr[X86_RAX];
+            int64_t lb = w ? (int64_t)s->gpr[X86_RDX] : (int32_t)s->gpr[X86_RDX];
+            uint64_t ula = la < 0 ? (uint64_t)(-(uint64_t)la) : (uint64_t)la;
+            uint64_t ulb = lb < 0 ? (uint64_t)(-(uint64_t)lb) : (uint64_t)lb;
+            na = ula < max_elems ? (unsigned)ula : max_elems;
+            nb = ulb < max_elems ? (unsigned)ulb : max_elems;
+        } else {
+            for (unsigned i = 0; i < max_elems; ++i) if (!va[i]) { na = i; break; }
+            for (unsigned j = 0; j < max_elems; ++j) if (!vb[j]) { nb = j; break; }
+        }
+        uint32_t all_mask = (1u << max_elems) - 1u;
+        uint32_t valid_b = nb == max_elems ? all_mask : ((1u << nb) - 1u);
+        uint32_t res1 = 0;
+        switch ((imm >> 2) & 3u) {
+        case 0: // Equal Any
+            for (unsigned j = 0; j < nb; ++j)
+                for (unsigned i = 0; i < na; ++i)
+                    if (va[i] == vb[j]) { res1 |= 1u << j; break; }
+            break;
+        case 1: // Ranges
+            for (unsigned j = 0; j < nb; ++j)
+                for (unsigned i = 0; i + 1 < na; i += 2)
+                    if (va[i] <= vb[j] && vb[j] <= va[i + 1]) { res1 |= 1u << j; break; }
+            break;
+        case 2: // Equal Each
+            for (unsigned j = 0; j < max_elems; ++j)
+                if ((j < na && j < nb && va[j] == vb[j]) || (j >= na && j >= nb)) res1 |= 1u << j;
+            break;
+        case 3: // Equal Ordered
+            for (unsigned j = 0; j < max_elems; ++j) {
+                int match = 1;
+                for (unsigned k = 0; k < na; ++k) {
+                    if (j + k >= nb || va[k] != vb[j + k]) { match = 0; break; }
+                }
+                if (match) res1 |= 1u << j;
+            }
+            break;
+        }
+        uint32_t res2 = res1;
+        unsigned pol = (imm >> 4) & 3u;
+        if (pol == 1u) res2 = res1 ^ all_mask;
+        else if (pol == 3u) res2 = res1 ^ valid_b;
+        res2 &= all_mask;
+        uint64_t rflags = (res2 ? 0x1u : 0u) | (nb < max_elems ? 0x40u : 0u) | (na < max_elems ? 0x80u : 0u) |
+                          ((res2 & 1u) ? 0x800u : 0u);
+        if (is_index) {
+            uint32_t idx = max_elems;
+            if (res2) idx = (imm & 0x40u) ? (uint32_t)(31 - __builtin_clz(res2)) : (uint32_t)__builtin_ctz(res2);
+            ret = rflags | ((uint64_t)idx << 32);
+        } else {
+            uint8_t *xmm0 = s->fx + X86_FX_XMM;
+            memset(xmm0, 0, 16);
+            if (imm & 0x40u) {
+                for (unsigned i = 0; i < max_elems; ++i)
+                    if (res2 & (1u << i)) memset(xmm0 + i * (word ? 2 : 1), 0xff, word ? 2 : 1);
+            } else {
+                st(xmm0, res2, 4);
+            }
+            ret = rflags;
+        }
+        break;
+    }
     case X86_SSE_OP_COUNT:
         write = 0;
         break;
     }
-    if (write) memcpy(d, r, 16);
+    if (write) {
+        if (mmx) {
+            memcpy(d, r, 8);
+            d[8] = 0xff;
+            d[9] = 0xff;
+            memset(d + 10, 0, 6);
+            s->fx[4] = 0xff;
+            s->fx[3] &= (uint8_t)~0x38u;
+        } else {
+            memcpy(d, r, 16);
+        }
+    }
     if (fe.flags & ~mx) st(s->fx + X86_FX_MXCSR, mx | fe.flags, 4); // sticky
     return ret;
 }

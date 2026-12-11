@@ -1,7 +1,7 @@
 #!/bin/sh
 # Puts the Wisp relay (worker.mjs; refactor/40-wisp.md, section 7) on Cloudflare Workers, on DOMAIN
-# (a custom domain of a zone of the account, e.g. proxy.wisp.me), letting in the browsers of the
-# pages at ORIGIN... (default: wrangler.jsonc's ALLOWED_ORIGINS, https://wisp.me). The page then
+# (a custom domain of a zone of the account, e.g. proxy.example.com), letting in the browsers of the
+# pages at ORIGIN... (default: wrangler.jsonc's ALLOWED_ORIGINS, https://example.com). The page then
 # points at it with ?wisp=wss://DOMAIN/.
 #
 #   sh runtime/embed/wisp/cloudflare/deploy.sh DOMAIN [ORIGIN...]

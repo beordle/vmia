@@ -166,7 +166,7 @@ done <"$tmp/listed"
 
 # 4, the other side: the build and test scripts name compilation units only through sources.txt.
 # A line that reads a source file as data says so with a comment "# data".
-grep -rnE --exclude-dir=legacy --include='*.sh' --include='*.py' '(\$runtime|runtime)/[A-Za-z0-9_./-]*\.(c|S|m)\b' \
+grep -rnE --exclude-dir=legacy --exclude-dir=vtrace_darwin --include='*.sh' --include='*.py' '(\$runtime|runtime)/[A-Za-z0-9_./-]*\.(c|S|m)\b' \
         . ../tests 2>/dev/null | grep -vE '^[^:]*:[0-9]+:[[:space:]]*#|# data' >"$tmp/listed-by-hand" || :
 while read -r line; do
     printf 'check_layout: %s: a compilation unit written out by hand; use a target of sources.txt\n' "$line" >&2

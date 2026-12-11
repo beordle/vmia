@@ -73,11 +73,14 @@ typedef uint32_t IrValue;
     X(CMPXCHG)      /* ty: the old value at a; a gets c when it was b, else keeps it (a write)   */ \
     X(LOAD_STATE)   /* the bytes at address a into the state's scratch (IrGuest); imm IR_STATE_SPAN */ \
     X(STORE_STATE)  /* the state's bytes at address a, when b (i32, optional) is not 0; imm a span */ \
-    X(VADD) X(VSUB) X(VCMPEQ) X(VMINU) X(VMAXU) /* v128 by lanes of 2^aux bytes                  */ \
+    X(VADD) X(VSUB) X(VMUL) X(VCMPEQ) X(VMINU) X(VMAXU) /* v128 by lanes of 2^aux bytes           */ \
+    X(VEXTMUL)      /* v128: widening mul; aux = src_log2(0..2) | (unsigned<<2) | (high<<3)      */ \
+    X(VSPLAT)       /* v128: splat scalar a (i32 for aux 0..2, i64 for aux 3) to 2^aux lanes     */ \
     X(VSHLI) X(VSHRI) X(VSARI) /* v128 lanes of 2^aux bytes by count b (i64); past the lane: 0 or sign */ \
     X(VBSHL) X(VBSHR) /* v128 by imm bytes                                                        */ \
     X(VSHUF32)      /* v128: lane i of 4 bytes is lane (imm >> 2i) & 3 of a                      */ \
     X(VUNPCKL) X(VUNPCKH) /* v128: lanes of 2^aux bytes of the low (high) halves interleaved, a first */ \
+    X(VSWIZZLE)     /* v128: byte i is a[b[i]] when b[i] < 16, else 0 (Wasm i8x16.swizzle / ARM TBL) */ \
     X(VMOVMSK8)     /* i32: the top bit of each byte of a                                        */ \
     X(CALL)         /* ty: helper imm (const IrHelper *) of a, b, c                               */ \
     X(EXIT_IF)      /* a (i32): leave the block, aux = IrTrapKind (IR_TRAP_NONE: go on at imm), imm the info */ \
@@ -104,6 +107,7 @@ typedef enum {
 enum {
     IR_MEM_ALIGNED = 1, // the address must be a multiple of the size, or the access faults (IR_FAULT_GENERAL)
     IR_MEM_STACK = 2,   // the guest's stack (x86's SS): its faults may be of another kind (IrExit.stack)
+    IR_MEM_TLS = 4,     // thread-local storage (x86 FS/GS segment): enables cross-function TLS chunk cache
 };
 
 typedef enum { IR_RMW_XCHG, IR_RMW_ADD, IR_RMW_AND, IR_RMW_OR, IR_RMW_XOR } IrRmw;
@@ -185,12 +189,14 @@ typedef enum {
 typedef enum { IR_HINT_NONE, IR_HINT_CALL, IR_HINT_RETURN } IrJumpHint;
 
 typedef struct IrTerm {
-    uint8_t kind; // IrTermKind
-    uint8_t hint; // IrJumpHint
-    uint8_t trap; // IrTrapKind
+    uint8_t kind;     // IrTermKind
+    uint8_t hint;     // IrJumpHint
+    uint8_t trap;     // IrTrapKind
+    uint8_t no_chain; // 1 when the exit may change execution mode (far jump / IRETQ)
     uint32_t insn;
     IrValue cond, target;
     uint64_t pc, pc_false, info;
+    uint64_t ic_target; // optional runtime-profiled monomorphic target for IR_TERM_JUMP_IND
 } IrTerm;
 
 // The guest state's layout, as its front end defines it.
@@ -203,6 +209,10 @@ typedef struct IrGuest {
     // the precise-state order: what a front end passes to its helpers, and what LOAD_STATE fills
     // and STORE_STATE stores from for memory operands of more than 8 bytes.
     uint32_t scratch_offset, scratch_size;
+    // Arithmetic condition-flag slots (e.g. AArch64 N/Z/C/V, x86-64 CF..OF): cross-block liveness
+    // (ir_optimize_module) preserves their liveness across IR_LOAD/IR_STORE instead of treating
+    // memory accesses as flag reads. Zero size disables this.
+    uint32_t flags_offset, flags_size;
     // A name for the slot at `offset` (for ir_print), or NULL.
     const char *(*slot_name)(uint32_t offset);
     // Every helper its front end calls, helpers[h->id] == h (NULL where no helper has the number).
@@ -211,6 +221,33 @@ typedef struct IrGuest {
 } IrGuest;
 
 enum { IR_BLOCK_RANGES = 8 };
+
+enum { IR_BULK_NONE = 0, IR_BULK_FILL = 1, IR_BULK_COPY = 2 };
+
+enum {
+    IR_NATIVE_NONE = 0,
+    IR_NATIVE_MEMCPY = 1,
+    IR_NATIVE_MEMSET = 2,
+    IR_NATIVE_MEMMOVE = 3,
+    IR_NATIVE_MEMCMP = 4,
+    IR_NATIVE_STRLEN = 5,
+    IR_NATIVE_WCSLEN = 6,
+    IR_NATIVE_MEMCHR = 7,
+    IR_NATIVE_STRCMP = 8,
+    IR_NATIVE_ABI_SYSV64 = 0 << 4,
+    IR_NATIVE_ABI_CDECL32 = 1 << 4,
+    IR_NATIVE_ABI_WIN64 = 2 << 4,
+};
+
+// Optional bulk-memory fast-path hint for self-looping string blocks (e.g. REP STOS/MOVS).
+typedef struct IrBulkRep {
+    uint8_t kind;       // IR_BULK_*
+    uint8_t size;       // element size in bytes (1, 2, 4, 8)
+    uint16_t df_off;    // i32 direction flag offset in guest state (0 = forward)
+    uint16_t count_off; // i64 iteration count offset in guest state
+    uint16_t dst_off;   // i64 destination address offset in guest state
+    uint16_t src_off;   // i64 source address (COPY) or fill value (FILL) offset in guest state
+} IrBulkRep;
 
 typedef struct IrBlock {
     const IrGuest *guest;
@@ -228,7 +265,11 @@ typedef struct IrBlock {
     IrOp *ops;
     uint32_t nops;
     IrTerm term;
+    IrBulkRep bulk;
     uint32_t op_cap, insn_cap;
+    uint8_t compat;    // 1 when guest addresses are 32-bit (< 4 GiB)
+    uint8_t native_fn; // IR_NATIVE_* | IR_NATIVE_ABI_* for libc/msvcrt intrinsic fast path
+    uint8_t spin_hint; // 1 when the block contains an explicit spin-wait hint (PAUSE / YIELD / WFE)
     int oom; // an allocation failed: the block is not usable
 } IrBlock;
 
@@ -315,5 +356,8 @@ int ir_op_cold_put_applies(const IrBlock *b, uint32_t put, uint32_t at);
 // nothing uses, and compacts the block; then marks the cold operations (IR_OP_COLD). Returns how
 // many operations it removed.
 uint32_t ir_optimize(IrBlock *b);
+// Inter-block dead state-PUT elimination across a module's blocks (especially dead x86 flags across
+// branches/jumps); returns total dead PUTs killed.
+uint32_t ir_optimize_module(IrBlock *blocks, size_t count);
 
 #endif

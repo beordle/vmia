@@ -42,6 +42,12 @@ void host_file_set_hostfs(GuestFdResource *resource, KernelHostfs *hostfs);
 const void *host_file_owner(const GuestFdResource *resource);
 int host_file_fd(const GuestFdResource *resource);
 
+// Unified POSIX multi-process snapshot description key & cross-host-process share_file helpers
+// (backed by Instance.snapshot_coord->shared_files[] and Instance.hold_handle/fetch_handle).
+uint64_t posix_snapshot_description_key(const GuestFdResource *file);
+int posix_snapshot_share_file(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file);
+void posix_snapshot_release_shared_files(struct Instance *inst);
+
 // A host file that may be unnamed (core/host_unnamed.h): one open(O_TMPFILE) made in directory
 // `origin` (its path in its file system), or one another process sent (`origin` NULL: what it was
 // is the host's to say). While it keeps a staging name, its link count leaves that name out, its
@@ -82,6 +88,10 @@ extern const DebugOptionInfo host_file_debug_options[];
 void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status);
 int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, uint32_t gid, uint32_t mode);
 void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode);
+// Marks the worker as seccomp-caged: disables direct path-based owner xattr and /proc/self/fd
+// pipe-reopen calls in host_file.c.
+void host_file_set_caged(int caged);
+void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode));
 // The record itself, for core/fs/hostfs.h: read (1 with *out, 0 when the file has none, or a negative
 // Linux errno) and written (NULL removes it; -LINUX_EPERM where the host keeps none). Never follows
 // `name`.

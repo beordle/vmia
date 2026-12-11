@@ -9,18 +9,27 @@
 // signals, to start (after its creator's clone) and to end. The engine reads guest code under the
 // address space's read side (lock_memory), unless its thread holds the address space already; the
 // engine's own state is under its own lock (x86_shadow_lock).
+#include "../host/darwin/audio_aq.h"
+#include "display/gui_darwin.h"
 #include "../host/darwin/darwin_guest.h"
+#include "../host/darwin/gles_cgl.h"
+#include "core/audio/dsp.h"
+#include "core/gpu/virtgpu.h"
+#include "core/instance/instance.h"
 #include "../host/darwin/guest_futex.h"
 #include "../host/darwin/instance.h"
 #include "../host/darwin/memory_x86_64.h"
 #include "../host/darwin/process.h"
 #include "../host/darwin/program_x86_64.h"
 #include "../host/darwin/shadow_x86_64.h"
+#include "host/posix/pty_bridge.h"
 #include "../host/darwin/snapshot_gate.h"
 #include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
 #include "../engine/shadow/gdb_rsp.h"
 #include "host/posix/errno_map.h"
+#include "host/posix/host_file.h"
+#include "host/posix/snapshot_session.h"
 #include "core/instance/launch.h"
 #include "core/util/debug_options.h"
 #include "engine/shadow/x86_64.h"
@@ -34,6 +43,13 @@
 #include "core/task/seccomp.h"
 #include "core/task/task.h"
 #include "core/snapshot/snapshot.h"
+#include "core/snapshot/session_coord.h"
+#include "core/snapshot/http_source.h"
+#include "core/snapshot/lazy.h"
+#include "core/instance/instance.h"
+#include "core/instance/process_table.h"
+#include "host/posix/postcopy_tcp.h"
+#include "host/posix/snapshot_lazy.h"
 #include "arch/x86_64/insn_isa.h"
 
 #include <errno.h>
@@ -41,12 +57,14 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -69,6 +87,16 @@ static struct {
     GuestAddress exec_entry, exec_stack;
     GuestMemory exec_memory;    // the new program's, built (build_program) and not yet the process's
     DarwinX86Memory exec_space;
+    SnapshotLazy *lazy;
+    SnapshotSource lazy_source;
+    SnapshotLazyOps lazy_ops;
+    SnapshotSequentialPrefetch lazy_prefetch_state;
+    SnapshotPrefetchPolicy lazy_prefetch;
+    PosixSnapshotLazyHost *lazy_host;
+    PosixSnapshotFileSource *lazy_file;
+    SnapshotHttpSource *lazy_http;
+    DarwinGui *gui;
+    KernelSnapshotDeviceInbox dev_inbox;
 } worker;
 
 static _Alignas(64) X86Thread main_thread;
@@ -176,8 +204,8 @@ static int build_program(KernelProgram *program) {
     worker.exec_space = (DarwinX86Memory){0};
     int error = darwin_x86_memory_init(&worker.exec_space, &worker.exec_memory);
     worker.exec_space.snapshots = worker.space.snapshots;
-    if (!error && darwin_x86_program_load(&worker.exec_space, program, &worker.model, &worker.exec_entry,
-                                          &worker.exec_stack))
+    if (!error && darwin_x86_program_load(&worker.exec_space, darwin_guest_process()->instance, program,
+                                          &worker.model, &worker.exec_entry, &worker.exec_stack))
         error = -LINUX_ENOMEM;
     if (error) darwin_x86_memory_destroy(&worker.exec_space);
     return error;
@@ -399,6 +427,7 @@ static void fork_child_returns(X86Thread *thread, const GuestSyscall *call, Gues
     if (request.stack) guest_abi_x86_64.set_stack_pointer(regs, request.stack);
     if (request.flags & KERNEL_CLONE_SETTLS) thread->state.fs_base = request.tls;
     darwin_guest_after_fork_ready();
+    (void)darwin_snapshot_gate_start_peer(NULL);
 }
 
 // The engine's system calls (engine/shadow/x86_64.h).
@@ -446,9 +475,9 @@ const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_option
                                                          worker_debug_options, NULL};
 // Rosetta's process has no App Sandbox: the worker is this executable itself.
 static const char *const sandboxes[] = {"none", NULL};
-const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .serial = true,
-                               .names = true, .detach = true, .exec = true, .snapshot = true,
-                               .publish = true};
+const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true,
+                               .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
+                               .publish = true, .gui = true, .gpu = true, .audio = true};
 
 // ---- Snapshots (core/snapshot/snapshot.h, host/darwin/snapshot_gate.h) ----------------------------
 //
@@ -468,6 +497,51 @@ static void thread_state(void *host, KernelTask *task, KernelSnapshotThread *out
     out->clear_child_tid = thread->clear_tid;
 }
 
+static int darwin_extra_save_cb(void *host, SnapshotWriter *out) {
+    (void)host;
+    if (!worker.gui) return 0;
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    KernelSnapshotDevice gui_dev = darwin_gui_snapshot_device(worker.gui);
+    int err = kernel_snapshot_devices_add(&devs, &gui_dev);
+    if (!err) err = kernel_snapshot_devices_save(&devs, out);
+    kernel_snapshot_devices_destroy(&devs);
+    return err;
+}
+
+static int darwin_extra_section_cb(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags,
+                                   SnapshotReader *in) {
+    (void)restore;
+    (void)flags;
+    if (type != SNAPSHOT_DEVICE || !in->size) return 0;
+    return kernel_snapshot_device_inbox_push(&worker.dev_inbox, in);
+}
+
+static int darwin_restore_devices(KernelSnapshotRestore *restore) {
+    if (!worker.dev_inbox.count) return 0;
+    KernelProcess *process = darwin_guest_process();
+    if (!worker.gui && kernel_snapshot_device_inbox_has_type(&worker.dev_inbox, "display.wayland")) {
+        char why[160] = "cannot initialize headless display";
+        worker.gui = darwin_gui_start("headless", process->instance, process->files,
+                                      debug_option("wayland") != NULL, why, sizeof(why));
+    }
+    KernelSnapshotDevices devs;
+    kernel_snapshot_devices_init(&devs);
+    int err = 0;
+    if (worker.gui) {
+        KernelSnapshotDevice gui_dev = darwin_gui_snapshot_device(worker.gui);
+        err = kernel_snapshot_devices_add(&devs, &gui_dev);
+    }
+    if (!err) {
+        err = kernel_snapshot_device_inbox_restore_all(&worker.dev_inbox, &devs, process->files,
+                                                       &restore->objects, restore->message,
+                                                       sizeof(restore->message));
+    }
+    kernel_snapshot_devices_destroy(&devs);
+    kernel_snapshot_device_inbox_destroy(&worker.dev_inbox);
+    return err;
+}
+
 // DarwinSnapshotEngine.prepare.
 static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
     *memory = darwin_x86_memory_view(&worker.space);
@@ -477,6 +551,8 @@ static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
     save->brk = worker.space.brk;
     save->thread_state = thread_state;
     save->read_file_page = darwin_guest_read_page;
+    save->extra_save = worker.gui ? darwin_extra_save_cb : NULL;
+    save->compress_blocks = 1;
     return NULL;
 }
 
@@ -504,29 +580,247 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 // The snapshot at WORKER_RESTORE_FD into the empty process: its memory, files and threads, and the
 // CPU it recorded, which the guest is shown and held to. Into *threads, the threads, the first one
 // first. NULL, or why not (before any other thread of the guest runs).
-static const char *restore_snapshot(KernelSnapshotRestoredThreads *threads, char *message, size_t capacity) {
-    struct stat status;
-    if (fstat(WORKER_RESTORE_FD, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0)
-        return "the snapshot is not a file";
-    size_t size = (size_t)status.st_size;
-    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, WORKER_RESTORE_FD, 0);
-    close(WORKER_RESTORE_FD);
-    if (data == MAP_FAILED) return "cannot read the snapshot";
+static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRestoredThreads *threads, char *message,
+                                    size_t capacity) {
     GuestCpuModel host;
-    if (guest_cpu_host(GUEST_X86_64, &host)) {
-        munmap(data, size);
-        return "cannot read the host CPU's features";
-    }
+    if (guest_cpu_host(GUEST_X86_64, &host)) return "cannot read the host CPU's features";
     MmSpace memory = darwin_x86_memory_view(&worker.space);
     KernelSnapshotRestore restore = {.memory = &memory, .host_cpu = &host, .translator = &x86_isa_translator,
-                                    .thread = restore_thread, .host = threads};
-    darwin_guest_checkpoint_restore(&restore);
-    int error = kernel_snapshot_restore(&restore, data, size);
-    munmap(data, size);
+                                    .remap = start->remap, .thread = restore_thread, .host = threads,
+                                    .extra_section = darwin_extra_section_cb,
+                                    .open_base_source = snapshot_http_open_base_source};
+    int multi = start->restore_member_count > 1;
+    Instance *inst = darwin_guest_process()->instance;
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    SnapshotSessionSource *sess_src = NULL;
+    int error = 0;
+
+    if (multi) {
+        if (!coord || start->restore_member >= start->restore_member_count ||
+            start->restore_member_count > SNAPSHOT_SESSION_LIMIT)
+            return "invalid multi-process session restore parameters";
+        sess_src = calloc(1, sizeof(*sess_src));
+        if (!sess_src) return "out of memory for session snapshot";
+
+        if (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) {
+            SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+            char pc_err[256] = {0};
+            if (!pc_src ||
+                posix_postcopy_connect_tcp(start->restore_url, &worker.lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+                snprintf(message, capacity, "%s", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+                free(pc_src);
+                return message;
+            }
+        } else if (start->restore_url) {
+            SnapshotHttpSource *http_src = calloc(1, sizeof(*http_src));
+            if (!http_src) { free(sess_src); return "out of memory for HTTP snapshot restore"; }
+            int allow_http = strncmp(start->restore_url, "http://", 7) == 0;
+            if (snapshot_source_http_init(&worker.lazy_source, http_src, NULL, start->restore_url, allow_http) < 0) {
+                snprintf(message, capacity, "cannot open remote snapshot: %s",
+                         http_src->last_error[0] ? http_src->last_error : start->restore_url);
+                snapshot_source_http_destroy(http_src);
+                free(http_src); free(sess_src);
+                return message;
+            }
+            worker.lazy_http = http_src;
+        } else {
+            PosixSnapshotFileSource *file_src = calloc(1, sizeof(*file_src));
+            int fd = dup(WORKER_RESTORE_FD);
+            close(WORKER_RESTORE_FD);
+            if (!file_src || fd < 0 || posix_snapshot_source_file_init(&worker.lazy_source, file_src, fd) < 0) {
+                if (fd >= 0) close(fd);
+                free(file_src); free(sess_src);
+                return "cannot open session snapshot file";
+            }
+            worker.lazy_file = file_src;
+        }
+
+        if (snapshot_session_read_source(&worker.lazy_source, sess_src) != 1 ||
+            start->restore_member >= sess_src->session.members) {
+            snapshot_session_source_release(sess_src);
+            free(sess_src);
+            return "snapshot is not a valid multi-process session";
+        }
+
+        // Peers wait until leader finishes restoring PROCESS_TABLE, TMPFS, and shared pipes/PTYs.
+        if (start->restore_member > 0 &&
+            snapshot_coord_restore_wait_leader(coord, 15000, posix_snapshot_sleep_1ms) != 0) {
+            snapshot_session_source_release(sess_src);
+            free(sess_src);
+            return "session leader failed to restore";
+        }
+
+        if (start->restore_lazy) {
+            SnapshotLazy *lazy = calloc(1, sizeof(*lazy));
+            PosixSnapshotLazyHost *lazy_host = calloc(1, sizeof(*lazy_host));
+            if (!lazy || !lazy_host ||
+                posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
+                if (lazy_host) posix_snapshot_lazy_host_destroy(lazy_host);
+                free(lazy); free(lazy_host);
+                snapshot_coord_restore_signal_fail(coord, start->restore_member);
+                snapshot_session_source_release(sess_src);
+                free(sess_src);
+                return "cannot initialize lazy session snapshot pager";
+            }
+            snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            if (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) {
+                snapshot_lazy_set_on_drained(lazy, snapshot_postcopy_on_drained, worker.lazy_source.context);
+            } else if (start->restore_url) {
+                (void)snapshot_lazy_set_primary_ref(lazy, start->restore_url,
+                                                    worker.lazy_http ? worker.lazy_http->etag : "");
+                snapshot_prefetch_sequential_init(&worker.lazy_prefetch_state, UINT64_C(1) << 20, &worker.lazy_prefetch);
+                snapshot_lazy_set_policies(lazy, &worker.lazy_prefetch, NULL);
+            }
+            worker.lazy = lazy;
+            worker.lazy_host = lazy_host;
+            restore.lazy = lazy;
+        }
+
+        SnapshotSessionMemberSpan span = sess_src->member_span[start->restore_member];
+        SnapshotSubSource sub;
+        SnapshotSource member_src;
+        snapshot_source_sub_init(&member_src, &sub, &worker.lazy_source, span.offset, span.size);
+        darwin_guest_checkpoint_restore(&restore);
+        restore.session = &sess_src->session;
+        restore.share_file = posix_snapshot_share_file;
+        restore.required_pid = (int32_t)span.pid;
+        restore.source_base = span.offset;
+        error = kernel_snapshot_restore_source(&restore, &member_src);
+        if (!error && !threads->count) error = -LINUX_EINVAL;
+        error = posix_snapshot_restore_member_barrier(inst, &restore, start->restore_member,
+                                                      start->restore_member_count, error, NULL, NULL);
+        snapshot_session_source_release(sess_src);
+        free(sess_src);
+    } else if (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) {
+        SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
+        if (!pc_src) return "out of memory for postcopy restore";
+        char pc_err[256] = {0};
+        if (posix_postcopy_connect_tcp(start->restore_url, &worker.lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+            snprintf(message, capacity, "%s", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+            free(pc_src);
+            return message;
+        }
+        if (start->restore_lazy) {
+            SnapshotLazy *lazy = calloc(1, sizeof(*lazy));
+            PosixSnapshotLazyHost *lazy_host = calloc(1, sizeof(*lazy_host));
+            if (!lazy || !lazy_host ||
+                posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
+                if (lazy_host) posix_snapshot_lazy_host_destroy(lazy_host);
+                free(lazy); free(lazy_host);
+                snapshot_postcopy_client_destroy(pc_src);
+                free(pc_src);
+                return "cannot initialize lazy postcopy snapshot pager";
+            }
+            snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            snapshot_lazy_set_on_drained(lazy, snapshot_postcopy_on_drained, pc_src);
+            worker.lazy = lazy;
+            worker.lazy_host = lazy_host;
+            restore.lazy = lazy;
+            restore.source_base = 0;
+        }
+        darwin_guest_checkpoint_restore(&restore);
+        restore.required_pid = 0;
+        error = kernel_snapshot_restore_source(&restore, &worker.lazy_source);
+        if (!start->restore_lazy) {
+            snapshot_postcopy_client_destroy(pc_src);
+            free(pc_src);
+        }
+    } else if (start->restore_url) {
+        SnapshotHttpSource *http_src = calloc(1, sizeof(*http_src));
+        if (!http_src) return "out of memory for HTTP snapshot restore";
+        int allow_http = strncmp(start->restore_url, "http://", 7) == 0;
+        if (snapshot_source_http_init(&worker.lazy_source, http_src, NULL, start->restore_url, allow_http) < 0) {
+            snprintf(message, capacity, "cannot open remote snapshot: %s",
+                     http_src->last_error[0] ? http_src->last_error : start->restore_url);
+            snapshot_source_http_destroy(http_src);
+            free(http_src);
+            return message;
+        }
+        worker.lazy_http = http_src;
+        if (start->restore_lazy) {
+            SnapshotLazy *lazy = calloc(1, sizeof(*lazy));
+            PosixSnapshotLazyHost *lazy_host = calloc(1, sizeof(*lazy_host));
+            if (!lazy || !lazy_host ||
+                posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
+                if (lazy_host) posix_snapshot_lazy_host_destroy(lazy_host);
+                free(lazy); free(lazy_host);
+                return "cannot initialize lazy HTTP snapshot pager";
+            }
+            snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            (void)snapshot_lazy_set_primary_ref(lazy, start->restore_url, http_src->etag);
+            snapshot_prefetch_sequential_init(&worker.lazy_prefetch_state, UINT64_C(1) << 20, &worker.lazy_prefetch);
+            snapshot_lazy_set_policies(lazy, &worker.lazy_prefetch, NULL);
+            worker.lazy = lazy;
+            worker.lazy_host = lazy_host;
+            restore.lazy = lazy;
+            restore.source_base = 0;
+        }
+        darwin_guest_checkpoint_restore(&restore);
+        restore.required_pid = 0;
+        error = kernel_snapshot_restore_source(&restore, &worker.lazy_source);
+    } else {
+        struct stat status;
+        if (fstat(WORKER_RESTORE_FD, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0)
+            return "the snapshot is not a file";
+        size_t size = (size_t)status.st_size;
+        int lazy_fd = start->restore_lazy ? dup(WORKER_RESTORE_FD) : -1;
+        if (start->restore_lazy && lazy_fd < 0) return "cannot duplicate snapshot descriptor for lazy restore";
+        void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, WORKER_RESTORE_FD, 0);
+        close(WORKER_RESTORE_FD);
+        if (data == MAP_FAILED) {
+            if (lazy_fd >= 0) close(lazy_fd);
+            return "cannot read the snapshot";
+        }
+        if (lazy_fd >= 0) {
+            SnapshotLazy *lazy = calloc(1, sizeof(*lazy));
+            PosixSnapshotLazyHost *lazy_host = calloc(1, sizeof(*lazy_host));
+            PosixSnapshotFileSource *lazy_file = calloc(1, sizeof(*lazy_file));
+            if (!lazy || !lazy_host || !lazy_file) {
+                free(lazy); free(lazy_host); free(lazy_file);
+                close(lazy_fd); munmap(data, size);
+                return "out of memory for lazy snapshot restore";
+            }
+            if (posix_snapshot_source_file_init(&worker.lazy_source, lazy_file, lazy_fd) < 0 ||
+                posix_snapshot_lazy_host_init(lazy_host, &worker.memory, &worker.lazy_ops) < 0) {
+                posix_snapshot_lazy_host_destroy(lazy_host);
+                free(lazy); free(lazy_host); free(lazy_file);
+                close(lazy_fd); munmap(data, size);
+                return "cannot initialize lazy snapshot pager";
+            }
+            snapshot_lazy_init(lazy, &worker.memory, &worker.lazy_source, &worker.lazy_ops, lazy_host, 0);
+            worker.lazy = lazy;
+            worker.lazy_host = lazy_host;
+            worker.lazy_file = lazy_file;
+            restore.lazy = lazy;
+            restore.source_base = 0;
+        }
+        darwin_guest_checkpoint_restore(&restore);
+        error = kernel_snapshot_restore(&restore, data, size);
+        munmap(data, size);
+    }
+    if (!error && threads->count && (!multi || start->restore_member == 0))
+        error = darwin_restore_devices(&restore);
     if (error || !threads->count) {
+        kernel_snapshot_device_inbox_destroy(&worker.dev_inbox);
+        if (worker.lazy) {
+            snapshot_lazy_destroy(worker.lazy);
+            posix_snapshot_lazy_host_destroy(worker.lazy_host);
+            if (worker.lazy_file) close(worker.lazy_file->fd);
+            free(worker.lazy); free(worker.lazy_host); free(worker.lazy_file);
+            worker.lazy = NULL; worker.lazy_host = NULL; worker.lazy_file = NULL;
+            worker.memory.lazy = NULL;
+        }
+        if (worker.lazy_http) {
+            snapshot_source_http_destroy(worker.lazy_http);
+            free(worker.lazy_http);
+            worker.lazy_http = NULL;
+        }
         snprintf(message, capacity, "cannot restore the snapshot: %s", error ? restore.message : "it has no thread");
         return message;
     }
+    int bg_fetch = (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) ? 1 : 0;
+    if (worker.lazy && posix_snapshot_lazy_start(worker.lazy_host, worker.lazy, bg_fetch) < 0)
+        return "cannot start lazy snapshot pager thread";
     kernel_snapshot_restore_release(&restore);
     worker.model = restore.cpu;
     x86_insn_policy_set_cpu(&worker.policy, &worker.model, &restore.isa);
@@ -567,7 +861,7 @@ static const char *restore_threads(KernelSnapshotRestoredThreads *threads, X86Th
 static int restore_main(const WorkerStart *start, int snapshots) {
     KernelSnapshotRestoredThreads threads = {0};
     char message[320];
-    const char *failure = restore_snapshot(&threads, message, sizeof(message));
+    const char *failure = restore_snapshot(start, &threads, message, sizeof(message));
     if (!failure && kernel_signal_set_cpu(darwin_guest_process(), &worker.model))
         failure = "cannot configure Linux x86-64 signal frames";
     if (!failure) failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow);
@@ -582,7 +876,11 @@ static int restore_main(const WorkerStart *start, int snapshots) {
     if (darwin_x86_shadow_thread_stacks(&first->state, &first->stacks))
         return report("cannot allocate the x86-64 thread stacks");
     if (darwin_guest_checkpoint_restored()) return report("the instance did not take the restored process");
-    if (snapshots && darwin_snapshot_gate_start(&snapshot_engine)) return report("cannot answer the snapshot gate");
+    if (start->restore_member_count > 1 && start->restore_member > 0) {
+        if (darwin_snapshot_gate_start_peer(&snapshot_engine)) return report("cannot answer the peer snapshot gate");
+    } else if (snapshots && darwin_snapshot_gate_start(&snapshot_engine)) {
+        return report("cannot answer the snapshot gate");
+    }
     worker_start_ready(start);
     if (sigsetjmp(first->exit, 0)) pthread_exit(NULL);
     darwin_x86_shadow_run_thread(&first->state);
@@ -590,7 +888,8 @@ static int restore_main(const WorkerStart *start, int snapshots) {
 
 int darwin_worker_main(const WorkerStart *start) {
     int restoring = start->restore;
-    if (restoring && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0) return report("a restore needs its snapshot");
+    if (restoring && !start->restore_url && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0)
+        return report("a restore needs its snapshot");
     // The first process of an instance with a name can be snapshotted: it has the gate and the
     // stream (snapshot_gate.h).
     int snapshots = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) >= 0 && fcntl(WORKER_CHECKPOINT_CONTROL_FD, F_GETFD) >= 0;
@@ -605,6 +904,7 @@ int darwin_worker_main(const WorkerStart *start) {
     static DarwinGuestSettings settings = {.streams = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}};
     settings.egress = start->egress;
     settings.dns = start->dns;
+    settings.root_url = start->root_url;
     settings.publish = start->publish.items;
     settings.publish_count = start->publish.count;
     darwin_guest_set_settings(&settings);
@@ -625,7 +925,40 @@ int darwin_worker_main(const WorkerStart *start) {
     worker.threads = 1;
     if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, restoring))
         return report("cannot initialize the guest process");
+    if (start->tty && !restoring) {
+        int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+        int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        GuestFdTable *table = darwin_guest_process()->files->table;
+        for (int fd = 0; fd < 3; ++fd) guest_fd_close(table, fd);
+        if (in_dup < 0 || out_dup < 0 ||
+            posix_pty_bridge_start(&main_thread.thread.task, table, in_dup, out_dup, -1, start->tty_cols,
+                                   start->tty_rows))
+            return report("cannot allocate the exec pseudo-terminal");
+    }
     KernelProcess *process = darwin_guest_process();
+    if (start->gpu != RUN_GPU_OFF) {
+        char why[160] = "cannot initialize GPU";
+        DarwinGles *gles = darwin_gles_start(why, sizeof(why));
+        if (!gles) {
+            if (start->gpu == RUN_GPU_ON) return report(why);
+        } else {
+            process->instance->gpu = kernel_gpu_new(darwin_gles_gpu(gles));
+            if (!process->instance->gpu && start->gpu == RUN_GPU_ON) return report("cannot initialize virtio-gpu");
+        }
+    }
+    if (start->audio) {
+        char why[160] = "cannot initialize audio";
+        DarwinAudio *audio = darwin_audio_start(why, sizeof(why));
+        if (!audio) return report(why);
+        process->instance->audio = kernel_audio_new(darwin_audio_host(audio));
+        if (!process->instance->audio) return report("cannot initialize /dev/dsp");
+    }
+    if (start->gui) {
+        char why[160] = "cannot initialize display";
+        worker.gui = darwin_gui_start(start->gui, process->instance, process->files,
+                                      debug_option("wayland") != NULL, why, sizeof(why));
+        if (!worker.gui) return report(why);
+    }
     if (restoring) return restore_main(start, snapshots);
     if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");
 
@@ -638,7 +971,7 @@ int darwin_worker_main(const WorkerStart *start) {
         return 126;
     }
     GuestAddress entry, stack;
-    failure = darwin_x86_program_load(&worker.space, &program, &worker.model, &entry, &stack);
+    failure = darwin_x86_program_load(&worker.space, process->instance, &program, &worker.model, &entry, &stack);
     if (!failure) darwin_guest_show_program(&program);
     kernel_program_release(&program);
     if (failure) return report(failure);

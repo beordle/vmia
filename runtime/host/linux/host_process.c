@@ -1,6 +1,7 @@
 // The host processes of a Linux instance (host_process.h): liveness, parents, reaping, keepers.
 
 #include "host_process.h"
+#include "broker.h"
 #include "core/task/sys_process.h"
 
 #include <errno.h>
@@ -38,6 +39,7 @@ enum {
 
 // The state, parent and optional host-reaped child CPU ticks from /proc/PID/stat.
 static int read_stat(pid_t pid, char *state, pid_t *parent, long long children[2]) {
+    if (linux_broker_is_caged()) return -1;
     char path[64], text[512];
     snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
     int fd = open(path, O_RDONLY | O_CLOEXEC);

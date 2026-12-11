@@ -3,6 +3,7 @@
 # host process that runs several guest processes (refactor/22-single-process.md) must keep per
 # guest process, work left before it can: there is none, a guest process's own state is in objects
 # it reaches (KernelProcess, the worker's WorkerProcess), and a new one goes there too.
+abi/cpu_model.c adopted host  copy of adopted host CPU record so unmapping shared memory never leaves a dangling pointer
 abi/cpu_model.c host_cpu host  the host CPU, probed once
 abi/cpu_model.c probed host  whether host_cpu is probed
 abi/cpu_model.c reading host  a probe under way
@@ -62,6 +63,8 @@ host/linux/leak_check.c forked_stack host  the stack of the thread that forked, 
 host/linux/leak_check.c forked_stack_end host  its end
 host/linux/leak_check.c forked_thread host  the thread that forked
 host/linux/process_table.c reaper host  the thread that reaps host children
+host/linux/shadow_aarch64.c engine host  the AArch64 shadow engine's settings and its spaces
+host/linux/shadow_aarch64.c held_mm thread  mm read lock held across engine_lock on this host thread
 host/linux/shadow_x86_64.c banks host  the code banks, host memory of every engine space
 host/linux/shadow_x86_64.c closed_lock host  the engine spaces of guest processes that ended, which the next ones take
 host/linux/shadow_x86_64.c engine host  the engine's settings and its spaces
@@ -76,20 +79,27 @@ host/linux/zygote.c start host  the zygote's start of a worker
 host/linux/zygote.c clients host  the zygote's exec clients, each waiting for the end of the process it started
 host/linux/zygote.c worker_end host  the zygote's pipe ends
 host/linux/zygote.c zygote_end host  the zygote's pipe ends
+host/posix/control.c exec_winch_pipe host  vmia exec -t: SIGWINCH self-pipe that forwards terminal resizes to the guest PTY
 host/posix/detach.c ready_end host  vmia run -d: the pipe that tells the waiting command the instance runs
 host/posix/dir_fs.c no_openat2 host  whether the host has openat2
 host/posix/dir_fs.c staging_serial host  names of staged files, unique in this host process
-host/posix/gdb_rsp_host.c g_client_fd host  the debugger's connection, a host descriptor
-host/posix/gdb_rsp_host.c g_listen_fd host  the debugger's listening socket, a host descriptor
+host/posix/dir_fs.c dir_fs_broker instance  brokered I/O hooks set once before worker cage lockdown
+host/common/gdb_rsp_host.c g_client_fd host  the debugger's connection, a host descriptor
+host/common/gdb_rsp_host.c g_listen_fd host  the debugger's listening socket, a host descriptor
 host/posix/host_events.c file_fd host  how host events find a descriptor's host file
 host/posix/host_events.c registry host  the epoll instances of this host process, which every guest process's descriptor table names (KernelEpollRegistry); each call names its caller's table
 host/posix/host_file.c known host  host facts probed once
 host/posix/host_file.c missing host  host facts probed once
 host/posix/host_file.c serial_ports instance  the instance's serial ports (--serial), set once before its first process runs
+host/posix/host_file.c host_file_caged instance  whether the worker is seccomp-caged (disables path-based xattr/procfs calls)
+host/posix/host_file.c fchmod_broker instance  brokered fchmod() hook enforcing :ro immutability in caged mode
+host/posix/host_net.c socket_broker instance  brokered socket() hook set once before worker cage lockdown
+host/linux/sandbox.c landlock_active instance  whether Landlock LSM ruleset was enforced for this worker
 host/posix/poll_wait.c wake_key host  the wake-ups of host waits
 host/posix/poll_wait.c wake_lock host  guards the pipes that wake this host process's polls
 host/posix/poll_wait.c wake_once host  the wake-ups of host waits
 host/posix/poll_wait.c wake_pipes host  the pipes that wake this host process's polls
+host/posix/pty_bridge.c active_bridge host  core/tty console bridge thread and host stream descriptors
 third_party/mbedtls/library/aesni.c c host  Mbed TLS: whether the CPU has AES-NI, probed once (fetching, refactor/34-fetch.md)
 third_party/mbedtls/library/aesni.c done host  Mbed TLS: that the probe of AES-NI was made
 third_party/mbedtls/library/cipher.c supported_init host  Mbed TLS: that its list of ciphers was made, once

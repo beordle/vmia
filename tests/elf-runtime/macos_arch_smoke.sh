@@ -25,7 +25,7 @@ check_arm64() {
     xcrun clang --target=aarch64-linux-gnu -c "$here/fixtures/static_entry_aarch64.S" -o "$out/arm64.o" || return
     "$linker" -m aarch64elf -pie --no-dynamic-linker -z max-page-size=16384 \
         "$out/arm64.o" -o "$out/arm64.elf" || return
-    sh "$root/runtime/build.sh" "$out/arm64-worker" || return
+    sh "$root/runtime/tools/build_macos.sh" "$out/arm64-worker" || return
     code=0
     output=$("$out/arm64-worker/vmia" run --root "$out:ro" /arm64.elf ok) || code=$?
     if [ "$code" -ne 23 ] || [ "$output" != 'static entry ok' ]; then

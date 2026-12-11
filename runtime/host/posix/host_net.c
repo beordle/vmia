@@ -7,6 +7,7 @@
 #include "core/net/socket.h"
 #include "poll_wait.h"
 #include "control_message.h"
+#include "host_net_broker.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -17,11 +18,11 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include "host/common/socket_addr.h"
 #ifdef __APPLE__
 #include <sys/event.h>
 #include <sys/sysctl.h>
@@ -36,77 +37,13 @@ static int failure(void) { return -linux_errno_from_posix(errno); }
 
 // ---- Addresses ----------------------------------------------------------------------------------
 
-// A Linux socket address as the host's; its size, or a negative errno.
 static int to_native(const KernelSockaddr *in, uint32_t size, struct sockaddr_storage *out) {
-    memset(out, 0, sizeof(*out));
-    switch (in->family) {
-    case LINUX_AF_INET: {
-        if (size < KERNEL_SOCKADDR_IN_SIZE) return -LINUX_EINVAL;
-        struct sockaddr_in *address = (void *)out;
-        address->sin_family = AF_INET;
-#ifdef __APPLE__
-        address->sin_len = sizeof(*address);
-#endif
-        memcpy(&address->sin_port, in->in.port, 2);
-        memcpy(&address->sin_addr, in->in.address, 4);
-        return sizeof(*address);
-    }
-    case LINUX_AF_INET6: {
-        if (size < KERNEL_SOCKADDR_IN6_SIZE) return -LINUX_EINVAL;
-        struct sockaddr_in6 *address = (void *)out;
-        address->sin6_family = AF_INET6;
-#ifdef __APPLE__
-        address->sin6_len = sizeof(*address);
-#endif
-        memcpy(&address->sin6_port, in->in6.port, 2);
-        address->sin6_flowinfo = in->in6.flowinfo;
-        memcpy(&address->sin6_addr, in->in6.address, 16);
-        address->sin6_scope_id = in->in6.scope_id;
-        return sizeof(*address);
-    }
-    case LINUX_AF_UNIX: {
-        struct sockaddr_un *address = (void *)out;
-        size_t path = size > 2 ? size - 2 : 0;
-        if (path > sizeof(address->sun_path)) path = sizeof(address->sun_path);
-        address->sun_family = AF_UNIX;
-        memcpy(address->sun_path, in->un.path, path);
-#ifdef __APPLE__
-        address->sun_len = (unsigned char)(offsetof(struct sockaddr_un, sun_path) + path);
-#endif
-        return (int)(offsetof(struct sockaddr_un, sun_path) + path);
-    }
-    default: return -LINUX_EAFNOSUPPORT;
-    }
+    return host_sockaddr_to_native(in, size, out);
 }
 
-// The host's socket address as Linux's; its size (0 for a family Linux's guest does not see).
 static uint32_t from_native(const struct sockaddr_storage *in, socklen_t size, KernelSockaddr *out) {
-    memset(out, 0, sizeof(*out));
-    if (in->ss_family == AF_INET) {
-        const struct sockaddr_in *address = (const void *)in;
-        out->family = LINUX_AF_INET;
-        memcpy(out->in.port, &address->sin_port, 2);
-        memcpy(out->in.address, &address->sin_addr, 4);
-        return KERNEL_SOCKADDR_IN_SIZE;
-    }
-    if (in->ss_family == AF_INET6) {
-        const struct sockaddr_in6 *address = (const void *)in;
-        out->family = LINUX_AF_INET6;
-        memcpy(out->in6.port, &address->sin6_port, 2);
-        out->in6.flowinfo = address->sin6_flowinfo;
-        memcpy(out->in6.address, &address->sin6_addr, 16);
-        out->in6.scope_id = address->sin6_scope_id;
-        return KERNEL_SOCKADDR_IN6_SIZE;
-    }
-    if (in->ss_family == AF_UNIX) {
-        const struct sockaddr_un *address = (const void *)in;
-        size_t path = size > offsetof(struct sockaddr_un, sun_path) ? size - offsetof(struct sockaddr_un, sun_path) : 0;
-        if (path > sizeof(out->un.path) - 1) path = sizeof(out->un.path) - 1;
-        out->family = LINUX_AF_UNIX;
-        memcpy(out->un.path, address->sun_path, path);
-        return (uint32_t)(2 + path);
-    }
-    return 0;
+    (void)size;
+    return host_sockaddr_from_native(in, out);
 }
 
 // ---- Life -------------------------------------------------------------------------------------
@@ -121,13 +58,17 @@ static int configure(KernelHostSocket socket) {
     return 0;
 }
 
+static int (*socket_broker)(int domain, int type, int protocol);
+
+void posix_host_net_set_socket_broker(int (*fn)(int domain, int type, int protocol)) { socket_broker = fn; }
+
 static int open_socket(unsigned family, unsigned type, KernelHostSocket *out) {
-    int domain = family == LINUX_AF_INET ? AF_INET : family == LINUX_AF_INET6 ? AF_INET6
-               : family == LINUX_AF_UNIX ? AF_UNIX : -1;
+    int domain = family == LINUX_AF_INET ? AF_INET : family == LINUX_AF_INET6 ? AF_INET6 : -1;
     if (domain < 0) return -LINUX_EAFNOSUPPORT;
     if (type != LINUX_STREAM && type != LINUX_DGRAM) return -LINUX_ESOCKTNOSUPPORT;
-    int protocol = domain == AF_UNIX ? 0 : type == LINUX_DGRAM ? IPPROTO_UDP : IPPROTO_TCP;
-    int fd = socket(domain, type == LINUX_DGRAM ? SOCK_DGRAM : SOCK_STREAM, protocol);
+    int protocol = type == LINUX_DGRAM ? IPPROTO_UDP : IPPROTO_TCP;
+    int stype = type == LINUX_DGRAM ? SOCK_DGRAM : SOCK_STREAM;
+    int fd = socket_broker ? socket_broker(domain, stype, protocol) : socket(domain, stype, protocol);
     if (fd < 0) return failure();
     if (domain == AF_INET6) {
         int v6only = 0; // Linux's default

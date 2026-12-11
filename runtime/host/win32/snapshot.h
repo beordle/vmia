@@ -18,6 +18,7 @@
 #include "host_file.h"
 #include "../../abi/isa_policy.h"
 #include "core/task/program.h"
+#include "core/snapshot/device.h"
 #include "core/snapshot/snapshot.h"
 #include "core/instance/instance.h"
 
@@ -83,6 +84,9 @@ typedef struct WindowsSnapshotProcess {
     // Optional: why no snapshot can be taken now (a host process that runs other guest processes
     // beside this one, refactor/22-single-process.md, section 15), or NULL.
     const char *(*busy)(void);
+    // Optional: save/restore virtual devices (SNAPSHOT_DEVICE).
+    int (*extra_save)(void *host, SnapshotWriter *out);
+    int (*restore_devices)(const KernelSnapshotDeviceInbox *inbox, KernelSnapshotRestore *restore);
 } WindowsSnapshotProcess;
 
 // Answers the commands the launcher hands this worker from the control channel of an instance
@@ -101,8 +105,9 @@ int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process,
 // The guest machine of member `index` of the snapshot `file` (the only one of a snapshot of one
 // process), from its header, without restoring anything: what picks the worker's engine. The file
 // stays open. 0, or a negative errno.
-int windows_snapshot_machine(HANDLE file, unsigned index, GuestMachine *machine);
-const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const WindowsSnapshotProcess *process,
+int windows_snapshot_machine(HANDLE file, const char *restore_url, unsigned index, GuestMachine *machine);
+const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url, int restore_lazy,
+                                     unsigned index, const WindowsSnapshotProcess *process,
                                      const char *remap, const GuestIsaTranslator *translator,
                                      int (*thread)(KernelSnapshotRestore *, const KernelSnapshotThreadRecord *, KernelTask **),
                                      const KernelSnapshotRestoredThreads *threads, GuestIsaPolicy *isa,

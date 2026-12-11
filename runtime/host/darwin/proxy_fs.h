@@ -12,8 +12,10 @@
 #include "rootfs.h"
 #include "core/fd/files.h"
 #include "../../core/fs/hostfs.h"
+#include "../../core/fs/imagefs.h"
 #include "../../core/fs/indexfs.h"
 #include "../../core/fs/mount_plan.h"
+#include "../../core/snapshot/http_source.h"
 
 struct Instance;
 
@@ -24,6 +26,11 @@ typedef struct {
     char prefix[ROOTFS_PREFIX_MAX];
     KernelHostfs host;   // what the guest sees of it (core/fs/hostfs.h)
     KernelIndexFs index; // what the guest sees of an immutable mount (core/fs/indexfs.h)
+    KernelImageFs image; // what the guest sees of a rootfs pack (core/fs/imagefs.h)
+    SnapshotHttpImageFs *http_image; // non-NULL when ROOTFS_PACK_URL is set
+    int pack_fd;
+    void *pack_bytes;
+    size_t pack_size;
 } ProxyFs;
 
 extern const KernelFsOps proxy_fs_ops;
@@ -36,7 +43,7 @@ extern const KernelHostfsLower proxy_fs_hostfs;
 // launcher says nothing changes it. A FIFO marker opens in `instance` (NULL: none, and the host's
 // own FIFOs stay). Returns 0 or a negative Linux errno.
 int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *instance, const KernelBlockHooks *block,
-                  KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX]);
+                  const char *root_url, KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX]);
 
 // What the sandbox leaves to the launcher on an open file `fd` of `fs`: its path inside the guest,
 // a snapshot of a directory's entries (rootfs.h, ROOTFS_LIST), and changing its mode. Each returns

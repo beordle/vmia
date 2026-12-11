@@ -9,7 +9,7 @@
 #include <string.h>
 
 // How many slices may run before the host is asked what it finished, while threads can run.
-enum { POLL_SLICES = 32 };
+enum { POLL_SLICES = 32, MAX_KICK_BATCH = 64 };
 
 KernelSchedModel kernel_sched_model(KernelSchedCaps caps) {
     return caps.can_block ? KERNEL_SCHED_IN_PLACE : KERNEL_SCHED_M_TO_1;
@@ -17,14 +17,24 @@ KernelSchedModel kernel_sched_model(KernelSchedCaps caps) {
 
 void kernel_sched_init(KernelSched *sched, const KernelSchedHost *host, KernelSchedRun run, void *context) {
     *sched = (KernelSched){.host = host, .run = run, .run_context = context};
+    kernel_mutex_init(&sched->lock);
+    kernel_cond_init(&sched->wakeup);
+    atomic_init(&sched->runnable_count, 0);
+    atomic_init(&sched->slices, 0);
 }
 
 void kernel_sched_destroy(KernelSched *sched) {
     free(sched->natives);
+    kernel_cond_destroy(&sched->wakeup);
+    kernel_mutex_destroy(&sched->lock);
     *sched = (KernelSched){0};
 }
 
-// ---- Lists ----------------------------------------------------------------------------------------
+int kernel_sched_has_runnable(const KernelSched *sched) {
+    return atomic_load_explicit(&sched->runnable_count, memory_order_relaxed) > 0;
+}
+
+// ---- Lists (caller holds sched->lock) -------------------------------------------------------------
 
 static void unlink_thread(KernelSchedThread **head, KernelSchedThread **tail, KernelSchedThread *thread) {
     if (thread->prev) thread->prev->next = thread->next;
@@ -34,32 +44,53 @@ static void unlink_thread(KernelSchedThread **head, KernelSchedThread **tail, Ke
     thread->next = thread->prev = NULL;
 }
 
-static void push_runnable(KernelSched *sched, KernelSchedThread *thread) {
+static void push_runnable_locked(KernelSched *sched, KernelSchedThread *thread) {
     thread->state = KERNEL_THREAD_RUNNABLE;
     thread->next = NULL;
     thread->prev = sched->runnable_tail;
     if (sched->runnable_tail) sched->runnable_tail->next = thread;
     else sched->runnable = thread;
     sched->runnable_tail = thread;
+    atomic_fetch_add_explicit(&sched->runnable_count, 1, memory_order_release);
 }
 
-static void push_waiting(KernelSched *sched, KernelSchedThread *thread) {
+static void push_running_locked(KernelSched *sched, KernelSchedThread *thread, uint32_t worker_id) {
+    thread->state = KERNEL_THREAD_RUNNING;
+    thread->worker_id = worker_id;
+    thread->prev = NULL;
+    thread->next = sched->running_list;
+    if (sched->running_list) sched->running_list->prev = thread;
+    sched->running_list = thread;
+    ++sched->running;
+}
+
+static void push_waiting_locked(KernelSched *sched, KernelSchedThread *thread) {
     thread->prev = NULL;
     thread->next = sched->waiting;
     if (sched->waiting) sched->waiting->prev = thread;
     sched->waiting = thread;
 }
 
+static void wake_poller_if_needed(KernelSched *sched, int need_poller) {
+    if (need_poller && sched->host && sched->host->wake_poller)
+        sched->host->wake_poller(sched->host->context);
+}
+
 void kernel_sched_add(KernelSched *sched, KernelSchedThread *thread, KernelTask *task) {
     *thread = (KernelSchedThread){.task = task, .sched = sched};
     task->sched = thread;
+    kernel_mutex_lock(&sched->lock);
     ++sched->threads;
-    push_runnable(sched, thread);
+    push_runnable_locked(sched, thread);
+    kernel_cond_signal(&sched->wakeup);
+    int need_poller = sched->poller_active;
+    kernel_mutex_unlock(&sched->lock);
+    wake_poller_if_needed(sched, need_poller);
 }
 
 // ---- The time queue -------------------------------------------------------------------------------
 
-void kernel_sched_timer_cancel(KernelSched *sched, KernelSchedTimer *timer) {
+static void timer_cancel_locked(KernelSched *sched, KernelSchedTimer *timer) {
     if (!timer->queued) return;
     for (KernelSchedTimer **link = &sched->timers; *link; link = &(*link)->next) {
         if (*link != timer) continue;
@@ -70,9 +101,9 @@ void kernel_sched_timer_cancel(KernelSched *sched, KernelSchedTimer *timer) {
     timer->queued = 0;
 }
 
-void kernel_sched_timer_add(KernelSched *sched, KernelSchedTimer *timer, int64_t deadline_ns,
-                            void (*fire)(KernelSchedTimer *timer)) {
-    kernel_sched_timer_cancel(sched, timer);
+static void timer_add_locked(KernelSched *sched, KernelSchedTimer *timer, int64_t deadline_ns,
+                             void (*fire)(KernelSchedTimer *timer)) {
+    timer_cancel_locked(sched, timer);
     timer->deadline_ns = deadline_ns;
     timer->fire = fire;
     KernelSchedTimer **link = &sched->timers;
@@ -82,19 +113,50 @@ void kernel_sched_timer_add(KernelSched *sched, KernelSchedTimer *timer, int64_t
     timer->queued = 1;
 }
 
-static void fire_due(KernelSched *sched, int64_t now) {
+void kernel_sched_timer_cancel(KernelSched *sched, KernelSchedTimer *timer) {
+    kernel_mutex_lock(&sched->lock);
+    timer_cancel_locked(sched, timer);
+    kernel_mutex_unlock(&sched->lock);
+}
+
+void kernel_sched_timer_add(KernelSched *sched, KernelSchedTimer *timer, int64_t deadline_ns,
+                            void (*fire)(KernelSchedTimer *timer)) {
+    kernel_mutex_lock(&sched->lock);
+    int64_t prev_earliest = sched->timers ? sched->timers->deadline_ns : -1;
+    timer_add_locked(sched, timer, deadline_ns, fire);
+    int earlier = (prev_earliest < 0 || deadline_ns < prev_earliest);
+    int need_poller = earlier && sched->poller_active;
+    if (earlier) kernel_cond_broadcast(&sched->wakeup);
+    kernel_mutex_unlock(&sched->lock);
+    wake_poller_if_needed(sched, need_poller);
+}
+
+// Pops due timers under sched->lock, then fires them with the lock released.
+static void fire_due_locked(KernelSched *sched, int64_t now) {
+    KernelSchedTimer *due = NULL, *due_tail = NULL;
     while (sched->timers && sched->timers->deadline_ns <= now) {
         KernelSchedTimer *timer = sched->timers;
         sched->timers = timer->next;
         timer->next = NULL;
         timer->queued = 0;
+        if (due_tail) due_tail->next = timer;
+        else due = timer;
+        due_tail = timer;
+    }
+    if (!due) return;
+    kernel_mutex_unlock(&sched->lock);
+    while (due) {
+        KernelSchedTimer *timer = due;
+        due = timer->next;
+        timer->next = NULL;
         timer->fire(timer); // may add timers again
     }
+    kernel_mutex_lock(&sched->lock);
 }
 
 // ---- Word watches ---------------------------------------------------------------------------------
 
-void kernel_sched_watch_cancel(KernelSched *sched, KernelSchedWatch *watch) {
+static void watch_cancel_locked(KernelSched *sched, KernelSchedWatch *watch) {
     if (!watch->queued) return;
     for (KernelSchedWatch **link = &sched->watches; *link; link = &(*link)->next) {
         if (*link != watch) continue;
@@ -105,19 +167,31 @@ void kernel_sched_watch_cancel(KernelSched *sched, KernelSchedWatch *watch) {
     watch->queued = 0;
 }
 
+void kernel_sched_watch_cancel(KernelSched *sched, KernelSchedWatch *watch) {
+    kernel_mutex_lock(&sched->lock);
+    watch_cancel_locked(sched, watch);
+    kernel_mutex_unlock(&sched->lock);
+}
+
 void kernel_sched_watch_add(KernelSched *sched, KernelSchedWatch *watch, _Atomic uint32_t *word, uint32_t seen,
                             void (*fire)(KernelSchedWatch *watch)) {
-    kernel_sched_watch_cancel(sched, watch);
+    kernel_mutex_lock(&sched->lock);
+    watch_cancel_locked(sched, watch);
     watch->word = word;
     watch->seen = seen;
     watch->fire = fire;
     watch->next = sched->watches;
     sched->watches = watch;
     watch->queued = 1;
+    int moved = atomic_load_explicit(word, memory_order_acquire) != seen;
+    int need_poller = moved && sched->poller_active;
+    if (moved) kernel_cond_broadcast(&sched->wakeup);
+    kernel_mutex_unlock(&sched->lock);
+    wake_poller_if_needed(sched, need_poller);
 }
 
-// Fires the watches whose word moved; one that a callback adds again waits for the next step.
-static void fire_moved(KernelSched *sched) {
+// Fires the watches whose word moved with sched->lock released.
+static void fire_moved_locked(KernelSched *sched) {
     KernelSchedWatch *moved = NULL;
     for (KernelSchedWatch **link = &sched->watches; *link;) {
         KernelSchedWatch *watch = *link;
@@ -130,12 +204,15 @@ static void fire_moved(KernelSched *sched) {
         watch->next = moved;
         moved = watch;
     }
+    if (!moved) return;
+    kernel_mutex_unlock(&sched->lock);
     while (moved) {
         KernelSchedWatch *watch = moved;
         moved = watch->next;
         watch->next = NULL;
         watch->fire(watch); // may add watches again, this one among them
     }
+    kernel_mutex_lock(&sched->lock);
 }
 
 static void thread_due(KernelSchedTimer *timer) {
@@ -168,37 +245,36 @@ static int ready(KernelSchedThread *thread) {
     return park->ready && blocker_signaled(&task->park.blocker);
 }
 
-// `thread` stopped: it waits, its deadline in the time queue, as S in /proc (kernel_block_begin;
-// a held thread lets go of the locks kernel_signal_hold took meanwhile).
-static void stop(KernelSched *sched, KernelSchedThread *thread, KernelThreadState state) {
+static void stop_locked(KernelSched *sched, KernelSchedThread *thread, KernelThreadState state) {
     KernelTask *task = thread->task;
     thread->state = state;
     thread->signals_seen = signal_events(task);
     thread->due = 0;
     int64_t deadline = state == KERNEL_THREAD_HELD ? thread->hold.deadline_ns : task->park.deadline_ns;
-    if (deadline >= 0) kernel_sched_timer_add(sched, &thread->timer, deadline, thread_due);
-    if (!thread->blocked) {
-        kernel_block_begin(task);
-        thread->blocked = 1;
-    }
-    push_waiting(sched, thread);
+    if (deadline >= 0) timer_add_locked(sched, &thread->timer, deadline, thread_due);
+    push_waiting_locked(sched, thread);
 }
 
-static void wake(KernelSched *sched, KernelSchedThread *thread) {
+static void wake_locked(KernelSched *sched, KernelSchedThread *thread) {
     unlink_thread(&sched->waiting, NULL, thread);
-    kernel_sched_timer_cancel(sched, &thread->timer);
+    timer_cancel_locked(sched, &thread->timer);
     thread->due = 0;
-    push_runnable(sched, thread);
+    push_runnable_locked(sched, thread);
 }
 
-static void wake_ready(KernelSched *sched) {
+static int wake_ready_locked(KernelSched *sched) {
+    int woke = 0;
     for (KernelSchedThread *thread = sched->waiting, *next; thread; thread = next) {
         next = thread->next;
-        if (ready(thread)) wake(sched, thread);
+        if (ready(thread)) {
+            wake_locked(sched, thread);
+            ++woke;
+        }
     }
+    return woke;
 }
 
-const KernelSchedNative *kernel_sched_natives(KernelSched *sched, size_t *count) {
+static const KernelSchedNative *collect_natives_locked(KernelSched *sched, size_t *count) {
     size_t used = 0;
     for (KernelSchedThread *thread = sched->waiting; thread; thread = thread->next) {
         KernelPark *park = &thread->task->park;
@@ -216,77 +292,218 @@ const KernelSchedNative *kernel_sched_natives(KernelSched *sched, size_t *count)
     return sched->natives;
 }
 
+const KernelSchedNative *kernel_sched_natives(KernelSched *sched, size_t *count) {
+    kernel_mutex_lock(&sched->lock);
+    const KernelSchedNative *natives = collect_natives_locked(sched, count);
+    kernel_mutex_unlock(&sched->lock);
+    return natives;
+}
+
+// ---- Cross-worker notifications & kicking ---------------------------------------------------------
+
+void kernel_sched_notify(KernelSched *sched) {
+    kernel_mutex_lock(&sched->lock);
+    wake_ready_locked(sched);
+    kernel_cond_broadcast(&sched->wakeup);
+    int need_poller = sched->poller_active;
+    kernel_mutex_unlock(&sched->lock);
+    wake_poller_if_needed(sched, need_poller);
+}
+
+void kernel_sched_kick(KernelSched *sched, const KernelProcess *process) {
+    if (!sched->host || !sched->host->kick_worker) return;
+    uint32_t workers[MAX_KICK_BATCH];
+    size_t n = 0;
+    kernel_mutex_lock(&sched->lock);
+    for (KernelSchedThread *t = sched->running_list; t && n < MAX_KICK_BATCH; t = t->next) {
+        if (!process || t->task->process == process) workers[n++] = t->worker_id;
+    }
+    kernel_mutex_unlock(&sched->lock);
+    for (size_t i = 0; i < n; ++i) sched->host->kick_worker(sched->host->context, workers[i]);
+}
+
 // ---- Freezing -------------------------------------------------------------------------------------
 
 void kernel_sched_freeze(KernelSched *sched, KernelProcess *process,
                          void (*frozen)(void *context, KernelProcess *process), void *context) {
+    kernel_mutex_lock(&sched->lock);
     sched->freezing = process;
     sched->frozen = frozen;
     sched->frozen_context = context;
+    kernel_mutex_unlock(&sched->lock);
+
     kernel_signal_freeze_begin(process);
+    kernel_sched_kick(sched, process);
+    kernel_sched_notify(sched);
 }
 
-static void end_freeze(KernelSched *sched) {
+static void end_freeze_locked(KernelSched *sched) {
     KernelProcess *process = sched->freezing;
     if (!process || !kernel_signal_frozen(process)) return;
     void (*frozen)(void *, KernelProcess *) = sched->frozen;
     void *context = sched->frozen_context;
     sched->freezing = NULL;
     sched->frozen = NULL;
+    kernel_mutex_unlock(&sched->lock);
     frozen(context, process);
+    kernel_mutex_lock(&sched->lock);
 }
 
 // ---- Running --------------------------------------------------------------------------------------
 
-int kernel_sched_step(KernelSched *sched, int64_t *deadline_ns) {
-    if (!sched->threads) return -1;
+int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *deadline_ns) {
+    kernel_mutex_lock(&sched->lock);
+    if (!sched->threads) {
+        kernel_mutex_unlock(&sched->lock);
+        return -1;
+    }
     // What may wake a thread first (a timer, a watch, the end of a freeze, which may thaw), then the
     // look.
-    fire_due(sched, kernel_clock_monotonic_ns());
-    fire_moved(sched);
-    end_freeze(sched);
-    wake_ready(sched);
+    fire_due_locked(sched, kernel_clock_monotonic_ns());
+    fire_moved_locked(sched);
+    end_freeze_locked(sched);
+    wake_ready_locked(sched);
     KernelSchedThread *thread = sched->runnable;
+    if (worker_id != 0) {
+        while (thread && thread->pin_worker0) thread = thread->next;
+    }
     if (!thread) {
         *deadline_ns = sched->timers ? sched->timers->deadline_ns : -1;
         // A word that moved since the look (a callback's change of another's): the host only looks.
         for (KernelSchedWatch *watch = sched->watches; watch; watch = watch->next)
             if (atomic_load_explicit(watch->word, memory_order_acquire) != watch->seen) *deadline_ns = 0;
+        kernel_mutex_unlock(&sched->lock);
         return 0;
     }
     unlink_thread(&sched->runnable, &sched->runnable_tail, thread);
+    atomic_fetch_sub_explicit(&sched->runnable_count, 1, memory_order_relaxed);
+    push_running_locked(sched, thread, worker_id);
+    int more_runnable = (sched->runnable != NULL);
+    int need_poller = more_runnable && sched->poller_active;
+    if (more_runnable) kernel_cond_signal(&sched->wakeup);
+    kernel_mutex_unlock(&sched->lock);
+    wake_poller_if_needed(sched, need_poller);
+
     KernelTask *task = thread->task;
     if (thread->blocked) {
         kernel_block_end(task);
         thread->blocked = 0;
     }
-    ++sched->slices;
-    switch (sched->run(sched->run_context, thread)) {
-    case KERNEL_SLICE_YIELD: push_runnable(sched, thread); break;
-    case KERNEL_SLICE_PARKED: stop(sched, thread, KERNEL_THREAD_PARKED); break;
-    case KERNEL_SLICE_HELD: stop(sched, thread, KERNEL_THREAD_HELD); break;
+    atomic_fetch_add_explicit(&sched->slices, 1, memory_order_relaxed);
+    KernelSliceEnd end = sched->run(sched->run_context, thread);
+    if ((end == KERNEL_SLICE_PARKED || end == KERNEL_SLICE_HELD) && !thread->blocked) {
+        kernel_block_begin(task);
+        thread->blocked = 1;
+    }
+
+    kernel_mutex_lock(&sched->lock);
+    unlink_thread(&sched->running_list, NULL, thread);
+    --sched->running;
+    switch (end) {
+    case KERNEL_SLICE_YIELD: push_runnable_locked(sched, thread); break;
+    case KERNEL_SLICE_PARKED: stop_locked(sched, thread, KERNEL_THREAD_PARKED); break;
+    case KERNEL_SLICE_HELD: stop_locked(sched, thread, KERNEL_THREAD_HELD); break;
     case KERNEL_SLICE_GONE:
-        kernel_sched_timer_cancel(sched, &thread->timer);
+        timer_cancel_locked(sched, &thread->timer);
         if (task->sched == thread) task->sched = NULL;
         --sched->threads;
         break;
     }
+    // Check if the slice just woke another waiting thread (e.g. futex/pipe/signal).
+    wake_ready_locked(sched);
+    int wake_others = (sched->runnable != NULL || sched->threads == 0);
+    if (wake_others) kernel_cond_broadcast(&sched->wakeup);
+    need_poller = wake_others && sched->poller_active;
+    kernel_mutex_unlock(&sched->lock);
+    wake_poller_if_needed(sched, need_poller);
     return 1;
 }
 
-static void idle(KernelSched *sched, int64_t deadline_ns) {
-    size_t count;
-    const KernelSchedNative *natives = kernel_sched_natives(sched, &count);
+int kernel_sched_step(KernelSched *sched, int64_t *deadline_ns) {
+    return kernel_sched_step_worker(sched, 0, deadline_ns);
+}
+
+static void poll_if_free(KernelSched *sched, int64_t deadline_ns) {
+    if (!sched->host || !sched->host->idle) return;
+    kernel_mutex_lock(&sched->lock);
+    if (sched->poller_active) {
+        kernel_mutex_unlock(&sched->lock);
+        return;
+    }
+    sched->poller_active = 1;
+    size_t count = 0;
+    const KernelSchedNative *natives = collect_natives_locked(sched, &count);
+    atomic_store_explicit(&sched->slices, 0, memory_order_relaxed);
+    kernel_mutex_unlock(&sched->lock);
+
     sched->host->idle(sched->host->context, natives, count, deadline_ns);
-    sched->slices = 0;
+
+    kernel_mutex_lock(&sched->lock);
+    sched->poller_active = 0;
+    wake_ready_locked(sched);
+    if (sched->runnable || !sched->threads) kernel_cond_broadcast(&sched->wakeup);
+    kernel_mutex_unlock(&sched->lock);
+}
+
+void kernel_sched_run_worker(KernelSched *sched, uint32_t worker_id) {
+    kernel_mutex_lock(&sched->lock);
+    ++sched->workers_active;
+    kernel_mutex_unlock(&sched->lock);
+
+    for (;;) {
+        int64_t deadline = -1;
+        int ran = kernel_sched_step_worker(sched, worker_id, &deadline);
+        if (ran < 0) break;
+        if (ran > 0) {
+            if (sched->host && sched->host->idle &&
+                atomic_load_explicit(&sched->slices, memory_order_relaxed) >= POLL_SLICES) {
+                poll_if_free(sched, 0);
+            }
+            continue;
+        }
+        // ran == 0: no runnable thread right now.
+        kernel_mutex_lock(&sched->lock);
+        if (!sched->threads) {
+            kernel_mutex_unlock(&sched->lock);
+            break;
+        }
+        if (sched->runnable) {
+            kernel_mutex_unlock(&sched->lock);
+            continue;
+        }
+        // Single-poller model (2A): at most one idle worker polls host->idle(); other idle workers
+        // sleep on sched->wakeup until new runnable work arrives or all threads finish.
+        if (!sched->poller_active && sched->host && sched->host->idle) {
+            sched->poller_active = 1;
+            size_t count = 0;
+            const KernelSchedNative *natives = collect_natives_locked(sched, &count);
+            atomic_store_explicit(&sched->slices, 0, memory_order_relaxed);
+            kernel_mutex_unlock(&sched->lock);
+
+            sched->host->idle(sched->host->context, natives, count, deadline);
+
+            kernel_mutex_lock(&sched->lock);
+            sched->poller_active = 0;
+            wake_ready_locked(sched);
+            if (sched->runnable || !sched->threads) kernel_cond_broadcast(&sched->wakeup);
+            kernel_mutex_unlock(&sched->lock);
+            continue;
+        }
+        if (deadline >= 0) {
+            int64_t wait_ns = deadline - kernel_clock_monotonic_ns();
+            if (wait_ns > 0) kernel_cond_wait_ns(&sched->wakeup, &sched->lock, wait_ns);
+        } else {
+            kernel_cond_wait(&sched->wakeup, &sched->lock);
+        }
+        kernel_mutex_unlock(&sched->lock);
+    }
+
+    kernel_mutex_lock(&sched->lock);
+    --sched->workers_active;
+    kernel_cond_broadcast(&sched->wakeup);
+    kernel_mutex_unlock(&sched->lock);
 }
 
 void kernel_sched_run(KernelSched *sched) {
-    for (;;) {
-        int64_t deadline = -1;
-        int ran = kernel_sched_step(sched, &deadline);
-        if (ran < 0) return;
-        if (!ran) idle(sched, deadline);
-        else if (sched->slices >= POLL_SLICES) idle(sched, 0);
-    }
+    kernel_sched_run_worker(sched, 0);
 }

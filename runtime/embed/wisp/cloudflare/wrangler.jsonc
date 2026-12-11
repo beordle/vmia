@@ -6,7 +6,8 @@
   "compatibility_date": "2026-12-01",
   "vars": {
     // The pages whose browsers may use the relay (Origin), separated by commas; "*" for any.
-    "ALLOWED_ORIGINS": "https://wisp.me",
+    // "null" allows local file:// single-file HTML bundles (build_html.py) in Chrome and Safari.
+    "ALLOWED_ORIGINS": "https://example.com,null",
     // Streams one WebSocket holds at once: Cloudflare opens at most 6 connections per invocation.
     "MAX_STREAMS": "6"
   }

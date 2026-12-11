@@ -25,6 +25,7 @@
 typedef struct {
     ShadowShareRegionKey key;
     const unsigned char *bytes;
+    uint8_t read_only; // 1 when strictly verified PROT_READ && !PROT_WRITE (safe for constant folding)
 } AotRegion;
 
 // What the code is made for, beyond its bytes and their place: the CPU baseline the guest is held

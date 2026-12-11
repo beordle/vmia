@@ -1,10 +1,10 @@
-// The SSE instructions of x86-64-v2 (SSE to SSE4.2 but the string comparisons PCMPxSTRx) in the
+// The SSE and MMX instructions of x86-64-v2 (MMX, SSE to SSE4.2 including PCMPxSTRx) in the
 // IR (lift_internal.h). Moves, logic, lane extractions and the lane operations the IR has are IR
 // operations, scalar floating point is the IR's on a guarded fast path with SoftFloat behind it
 // (below, "Without the helper"); everything else is one call of x86_sse_helper (sse.h), with the
-// source in an XMM register or put into X86CpuState.xtmp after its load. A legacy SSE instruction with a 16-byte memory operand faults
+// source in an XMM/MM register or put into X86CpuState.xtmp after its load. A legacy SSE instruction with a 16-byte memory operand faults
 // on an unaligned one unless it is one of the unaligned moves (IR_MEM_ALIGNED). MMX (the forms
-// without a 66 prefix of the integer instructions) is not lifted.
+// without a 66 prefix) operates on the 64-bit MM0..MM7 slots in FXSAVE.
 
 #include "lift_internal.h"
 #include "sse.h"
@@ -25,8 +25,9 @@ enum {
     E_MEM_ONLY = 2, // the register form is not this instruction
     E_REG_ONLY = 4,
     E_IMM = 8,
-    E_HIGH = 16,  // K_STORE: the high 8 bytes
+    E_HIGH = 16,   // K_STORE: the high 8 bytes
     E_W_SIZE = 32, // K_GPR_IN, K_GPR_OUT: 4 or 8 bytes by REX.W
+    E_MMX = 64,    // 64-bit MMX register (MM0..MM7 in X86_FX_ST)
 };
 
 typedef struct {
@@ -42,6 +43,8 @@ enum { N = X86_PP_NONE, P = X86_PP_66, S = X86_PP_F3, D = X86_PP_F2 };
 // The integer instructions of 66 0F, 66 0F 38: 16-byte aligned memory operands.
 #define I1(opc, name) RM(1, opc, P, name, 16, A)
 #define I2(opc, name) RM(2, opc, P, name, 16, A)
+#define M1(opc, name) RM(1, opc, N, name, 8, E_MMX)
+#define M2(opc, name) RM(2, opc, N, name, 8, E_MMX)
 // ps, pd, ss, sd of one opcode.
 #define FP(opc, base)                                                                                                \
     RM(1, opc, N, base##PS, 16, A), RM(1, opc, P, base##PD, 16, A), RM(1, opc, S, base##SS, 4, 0),                  \
@@ -127,6 +130,37 @@ static const Entry entries[] = {
     {3, 0x22, P, K_GPR_IN, 4, E_IMM | E_W_SIZE, O(PINSRD), 0},
     {1, 0xc4, P, K_GPR_IN, 2, E_IMM, O(PINSRW), 0},
     RM(3, 0x40, P, DPPS, 16, A | E_IMM), RM(3, 0x41, P, DPPD, 16, A | E_IMM), RM(3, 0x42, P, MPSADBW, 16, A | E_IMM),
+    {3, 0x60, P, K_FLAGS, 16, A | E_IMM, O(PCMPESTRM), 0}, {3, 0x61, P, K_FLAGS, 16, A | E_IMM, O(PCMPESTRI), 0},
+    {3, 0x62, P, K_FLAGS, 16, A | E_IMM, O(PCMPISTRM), 0}, {3, 0x63, P, K_FLAGS, 16, A | E_IMM, O(PCMPISTRI), 0},
+    // MMX (without 66 prefix, 64-bit MM0..MM7)
+    RM(1, 0x60, N, PUNPCKLBW, 4, E_MMX), RM(1, 0x61, N, PUNPCKLWD, 4, E_MMX), RM(1, 0x62, N, PUNPCKLDQ, 4, E_MMX),
+    M1(0x63, PACKSSWB), M1(0x64, PCMPGTB), M1(0x65, PCMPGTW), M1(0x66, PCMPGTD), M1(0x67, PACKUSWB),
+    M1(0x68, PUNPCKHBW), M1(0x69, PUNPCKHWD), M1(0x6a, PUNPCKHDQ), M1(0x6b, PACKSSDW),
+    {1, 0x6e, N, K_GPR_IN, 4, E_W_SIZE | E_MMX, O(MOVD_ZX), 0},
+    M1(0x6f, MOVQ_ZX),
+    RM(1, 0x70, N, PSHUFLW, 8, E_MMX | E_IMM),
+    {1, 0x71, N, K_SHIFT_IMM, 8, E_REG_ONLY | E_IMM | E_MMX, 0, 0},
+    {1, 0x72, N, K_SHIFT_IMM, 8, E_REG_ONLY | E_IMM | E_MMX, 0, 0},
+    {1, 0x73, N, K_SHIFT_IMM, 8, E_REG_ONLY | E_IMM | E_MMX, 0, 0},
+    M1(0x74, PCMPEQB), M1(0x75, PCMPEQW), M1(0x76, PCMPEQD),
+    {1, 0x7f, N, K_STORE, 8, E_MMX, O(MOVQ_ZX), 0},
+    {1, 0xc4, N, K_GPR_IN, 2, E_IMM | E_MMX, O(PINSRW), 0},
+    {1, 0xc5, N, K_GPR_OUT, 8, E_REG_ONLY | E_IMM | E_MMX, O(PEXTRW), 0},
+    M1(0xd1, PSRLW), M1(0xd2, PSRLD), M1(0xd3, PSRLQ), M1(0xd4, PADDQ), M1(0xd5, PMULLW),
+    {1, 0xd7, N, K_GPR_OUT, 8, E_REG_ONLY | E_MMX, O(PMOVMSKB), 0},
+    M1(0xd8, PSUBUSB), M1(0xd9, PSUBUSW), M1(0xda, PMINUB), M1(0xdb, AND), M1(0xdc, PADDUSB), M1(0xdd, PADDUSW),
+    M1(0xde, PMAXUB), M1(0xdf, ANDN), M1(0xe0, PAVGB), M1(0xe1, PSRAW), M1(0xe2, PSRAD), M1(0xe3, PAVGW),
+    M1(0xe4, PMULHUW), M1(0xe5, PMULHW),
+    {1, 0xe7, N, K_STORE, 8, E_MEM_ONLY | E_MMX, O(MOVQ_ZX), 0},
+    M1(0xe8, PSUBSB), M1(0xe9, PSUBSW), M1(0xea, PMINSW), M1(0xeb, OR), M1(0xec, PADDSB), M1(0xed, PADDSW),
+    M1(0xee, PMAXSW), M1(0xef, XOR),
+    M1(0xf1, PSLLW), M1(0xf2, PSLLD), M1(0xf3, PSLLQ), M1(0xf4, PMULUDQ), M1(0xf5, PMADDWD), M1(0xf6, PSADBW),
+    M1(0xf8, PSUBB), M1(0xf9, PSUBW), M1(0xfa, PSUBD), M1(0xfb, PSUBQ), M1(0xfc, PADDB), M1(0xfd, PADDW),
+    M1(0xfe, PADDD),
+    M2(0x00, PSHUFB), M2(0x01, PHADDW), M2(0x02, PHADDD), M2(0x03, PHADDSW), M2(0x04, PMADDUBSW), M2(0x05, PHSUBW),
+    M2(0x06, PHSUBD), M2(0x07, PHSUBSW), M2(0x08, PSIGNB), M2(0x09, PSIGNW), M2(0x0a, PSIGND), M2(0x0b, PMULHRSW),
+    M2(0x1c, PABSB), M2(0x1d, PABSW), M2(0x1e, PABSD),
+    RM(3, 0x0f, N, PALIGNR, 8, E_MMX | E_IMM),
 };
 
 static const Entry *find(const X86Decoded *d) {
@@ -137,6 +171,8 @@ static const Entry *find(const X86Decoded *d) {
 
 static unsigned xmm_reg(const Lift *l) { return lift_modrm_reg(l); }
 static unsigned xmm_rm(const Lift *l) { return (l->d.modrm & 7u) | ((l->d.ext & 1u) << 3); }
+static unsigned mmx_reg(const Lift *l) { return lift_modrm_reg(l) & 7u; }
+static unsigned mmx_rm(const Lift *l) { return l->d.modrm & 7u; }
 static int is_reg(const Lift *l) { return (l->d.modrm >> 6) == 3; }
 static unsigned imm8(const Lift *l) { return l->code[l->d.imm_pos]; }
 static int rex_w(const Lift *l) { return (l->d.ext & 8u) != 0; }
@@ -157,8 +193,8 @@ static IrValue xmm_value(Lift *l, unsigned reg);
 // *src where it is in the state, once `stage` has put a memory operand into xtmp.
 static IrValue operand(Lift *l, unsigned msize, unsigned flags, uint32_t *src) {
     if (is_reg(l)) {
-        *src = X86_SLOT_XMM(xmm_rm(l));
-        return xmm_value(l, xmm_rm(l));
+        *src = (flags & E_MMX) ? X86_SLOT_MM(mmx_rm(l)) : X86_SLOT_XMM(xmm_rm(l));
+        return (flags & E_MMX) ? IR_NONE : xmm_value(l, xmm_rm(l));
     }
     LiftOperand m = lift_rm(l, msize);
     *src = X86_SLOT_XTMP;
@@ -474,12 +510,22 @@ static int convert(Lift *l, unsigned op, unsigned desc, unsigned dst, IrValue s,
 // MOVNTI (0F C3), LDMXCSR and STMXCSR (0F AE /2, /3), CRC32 (F2 0F 38 F0, F1). -1: not one of them.
 static int special(Lift *l) {
     const X86Decoded *d = &l->d;
-    if (d->map == 1 && d->opcode == 0x7e && d->pp == P) {
+    if (d->map == 1 && d->opcode == 0x7e && (d->pp == P || d->pp == N)) {
         unsigned size = rex_w(l) ? 8 : 4;
-        IrValue v = xmm_part(l, xmm_reg(l), 0, size);
+        IrValue v = d->pp == P ? xmm_part(l, xmm_reg(l), 0, size)
+                               : lift_get(l, size == 8 ? IR_I64 : IR_I32, X86_SLOT_MM(mmx_reg(l)));
         LiftOperand dst = lift_rm(l, size);
         if (!dst.mem) dst.reg = xmm_rm(l);
         lift_write(l, &dst, v);
+        return 0;
+    }
+    if (d->map == 1 && d->opcode == 0xd6 && (d->pp == S || d->pp == D) && is_reg(l)) {
+        if (d->pp == S) { // MOVQ2DQ xmm, mm
+            IrValue v = lift_get(l, IR_I64, X86_SLOT_MM(mmx_rm(l)));
+            lift_put(l, X86_SLOT_XMM(xmm_reg(l)), ir_conv(l->b, IR_ZEXT, IR_V128, v));
+        } else { // MOVDQ2Q mm, xmm
+            call(l, X86_SSE_MOVQ_ZX, mmx_reg(l), X86_SSE_MMX, X86_SLOT_XMM(xmm_rm(l)), 0);
+        }
         return 0;
     }
     if (d->map == 3 && d->opcode >= 0x14 && d->opcode <= 0x17 && d->pp == P) {
@@ -529,7 +575,10 @@ static int special(Lift *l) {
         lift_write_reg(l, reg, rex_w(l) ? 8 : 4, lift_zext(l, r, IR_I32));
         return 0;
     }
-    if (d->map == 1 && d->opcode == 0x77 && d->pp == N) return 0; // EMMS: no x87 state to tag
+    if (d->map == 1 && d->opcode == 0x77 && d->pp == N) {
+        lift_put(l, X86_SLOT_FTW, lift_const(l, IR_I8, 0));
+        return 0;
+    }
     return -1;
 }
 
@@ -543,26 +592,33 @@ int lift_sse(Lift *l) {
     }
     unsigned imm = e->flags & E_IMM ? imm8(l) : 0;
     unsigned w = rex_w(l) ? X86_SSE_W : 0;
+    unsigned mmx = (e->flags & E_MMX) ? X86_SSE_MMX : 0;
     switch (e->kind) {
     case K_RM: {
-        unsigned op = is_reg(l) && e->regop ? e->regop : e->op, extra = w | (is_reg(l) ? 0 : X86_SSE_MEMORY);
-        unsigned desc = op | xmm_reg(l) << X86_SSE_DST_SHIFT | extra;
+        unsigned op = is_reg(l) && e->regop ? e->regop : e->op,
+                 extra = w | mmx | (is_reg(l) ? 0 : X86_SSE_MEMORY);
+        unsigned reg = mmx ? mmx_reg(l) : xmm_reg(l);
+        unsigned desc = op | reg << X86_SSE_DST_SHIFT | extra;
         uint32_t src;
         IrValue s = operand(l, e->msize, e->flags, &src);
-        if (!lanes(l, op, xmm_reg(l), s, imm)) return 0;
+        if (!mmx && !lanes(l, op, reg, s, imm)) return 0;
         stage(l, s, src);
-        if (!scalar_float(l, op, desc, xmm_reg(l), s, src, imm) || !convert(l, op, desc, xmm_reg(l), s, src)) return 0;
-        call(l, op, xmm_reg(l), extra, src, imm);
+        if (!mmx && (!scalar_float(l, op, desc, reg, s, src, imm) || !convert(l, op, desc, reg, s, src))) return 0;
+        call(l, op, reg, extra, src, imm);
         return 0;
     }
     case K_STORE: {
+        unsigned reg = mmx ? mmx_reg(l) : xmm_reg(l);
         if (is_reg(l)) { // a move between registers, the other way round
-            if (lanes(l, e->op, xmm_rm(l), xmm_value(l, xmm_reg(l)), 0))
-                call(l, e->op, xmm_rm(l), 0, X86_SLOT_XMM(xmm_reg(l)), 0);
+            unsigned rm = mmx ? mmx_rm(l) : xmm_rm(l);
+            if (mmx || lanes(l, e->op, rm, xmm_value(l, reg), 0))
+                call(l, e->op, rm, mmx, mmx ? X86_SLOT_MM(reg) : X86_SLOT_XMM(reg), 0);
             return 0;
         }
         LiftOperand m = lift_rm(l, e->msize);
-        IrValue v = e->msize == 16 ? xmm_value(l, xmm_reg(l)) : xmm_part(l, xmm_reg(l), e->flags & E_HIGH ? 8 : 0, e->msize);
+        IrValue v = mmx           ? lift_get(l, IR_I64, X86_SLOT_MM(reg))
+                  : e->msize == 16 ? xmm_value(l, reg)
+                                   : xmm_part(l, reg, e->flags & E_HIGH ? 8 : 0, e->msize);
         ir_store(l->b, m.addr, v, e->msize == 16 && (e->flags & E_ALIGNED) ? IR_MEM_ALIGNED | m.flags : m.flags);
         return 0;
     }
@@ -571,8 +627,9 @@ int lift_sse(Lift *l) {
         uint32_t src;
         IrValue s = operand(l, e->msize, e->flags, &src), r;
         stage(l, s, src);
-        if (e->op == O(PMOVMSKB)) r = ir_vec_imm(l->b, IR_VMOVMSK8, s, 0);
-        else if ((r = to_integer(l, e->op, e->op | w, s, src, size)) == IR_NONE) r = call(l, e->op, 0, w, src, imm);
+        if (!mmx && e->op == O(PMOVMSKB)) r = ir_vec_imm(l->b, IR_VMOVMSK8, s, 0);
+        else if (mmx || (r = to_integer(l, e->op, e->op | w, s, src, size)) == IR_NONE)
+            r = call(l, e->op, 0, w | mmx, src, imm);
         lift_write_reg(l, lift_modrm_reg(l), size, lift_zext(l, r, lift_type(size)));
         return 0;
     }
@@ -587,10 +644,11 @@ int lift_sse(Lift *l) {
             LiftOperand m = lift_rm(l, size);
             v = lift_read(l, &m);
         }
-        if (!lanes(l, op, xmm_reg(l), v, 0)) return 0;
+        unsigned reg = mmx ? mmx_reg(l) : xmm_reg(l);
+        if (!mmx && !lanes(l, op, reg, v, 0)) return 0;
         put_tmp(l, v);
-        if (!from_integer(l, op, op | xmm_reg(l) << X86_SSE_DST_SHIFT | w, xmm_reg(l), v)) return 0;
-        call(l, op, xmm_reg(l), w, X86_SLOT_XTMP, imm);
+        if (!mmx && !from_integer(l, op, op | reg << X86_SSE_DST_SHIFT | w, reg, v)) return 0;
+        call(l, op, reg, w | mmx, X86_SLOT_XTMP, imm);
         return 0;
     }
     case K_FLAGS: {
@@ -598,8 +656,10 @@ int lift_sse(Lift *l) {
         IrValue s = operand(l, e->msize, e->flags, &src);
         stage(l, s, src);
         if (!scalar_float(l, e->op, e->op | xmm_reg(l) << X86_SSE_DST_SHIFT, xmm_reg(l), s, src, 0)) return 0;
-        IrValue r = call(l, e->op, xmm_reg(l), 0, src, 0);
+        IrValue r = call(l, e->op, xmm_reg(l), w, src, imm);
         lift_set_flags_bits(l, r);
+        if (e->op == O(PCMPESTRI) || e->op == O(PCMPISTRI))
+            lift_write_reg(l, X86_RCX, 4, ir_conv(l->b, IR_TRUNC, IR_I32, ir_bin(l->b, IR_SHR, r, lift_const(l, IR_I64, 32))));
         return 0;
     }
     default: { // K_SHIFT_IMM
@@ -609,11 +669,12 @@ int lift_sse(Lift *l) {
             {0, 0, O(PSRLQI), O(PSRLDQ), 0, 0, O(PSLLQI), O(PSLLDQ)},
         };
         unsigned op = ops[l->d.opcode - 0x71][(l->d.modrm >> 3) & 7];
-        if (!op) {
+        if (!op || (mmx && (op == O(PSRLDQ) || op == O(PSLLDQ)))) {
             lift_illegal(l);
             return 0;
         }
-        call(l, op, xmm_rm(l), 0, X86_SLOT_XMM(xmm_rm(l)), imm);
+        unsigned rm = mmx ? mmx_rm(l) : xmm_rm(l);
+        call(l, op, rm, mmx, mmx ? X86_SLOT_MM(rm) : X86_SLOT_XMM(rm), imm);
         return 0;
     }
     }

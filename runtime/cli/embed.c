@@ -36,8 +36,8 @@ EMBED_EXPORT("vmia_main") int vmia_main(int argc, char **argv) {
         fprintf(stderr, "vmia: %s\n", message);
         return 2;
     }
-    if (command.kind != VMIA_RUN || command.shell) {
-        fputs("vmia: only `vmia run IMAGE PROGRAM [ARG...]` is taken here\n", stderr);
+    if ((command.kind != VMIA_RUN && command.kind != VMIA_RESTORE) || command.shell) {
+        fputs("vmia: only `vmia run IMAGE PROGRAM [ARG...]` and `vmia restore ...` are taken here\n", stderr);
         return 2;
     }
     RunSpec *spec = &command.spec;

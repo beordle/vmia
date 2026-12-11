@@ -8,7 +8,12 @@
 // (process.h), with its start record (worker_start.h).
 #include "../host/darwin/aarch64_guest.h"
 #include "../host/darwin/darwin_guest.h"
+#include "../host/darwin/audio_aq.h"
+#include "display/gui_darwin.h"
 #include "../host/darwin/fixed_native.h"
+#include "../host/darwin/gles_cgl.h"
+#include "../host/darwin/hv_aarch64.h"
+#include "host/posix/pty_bridge.h"
 #include "../host/darwin/instance.h"
 #include "../host/darwin/process.h"
 #include "../host/darwin/rootfs.h"
@@ -16,6 +21,9 @@
 #include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
 #include "../engine/shadow/gdb_rsp.h"
+#include "core/audio/dsp.h"
+#include "core/gpu/virtgpu.h"
+#include "core/instance/instance.h"
 #include "core/instance/launch.h"
 #include "core/instance/window_setting.h"
 #include "core/util/debug_options.h"
@@ -53,12 +61,13 @@ static int report(const char *what) {
 // The debugging switches (core/util/debug_options.h): the engine's, its host's and the guest
 // window's (core/instance/window_setting.h).
 const DebugOptionInfo *const instance_debug_options[] = {
-    aarch64_shadow_debug_options, gdb_rsp_debug_options, fixed_native_debug_options, window_debug_options, NULL,
+    aarch64_shadow_debug_options, gdb_rsp_debug_options, fixed_native_debug_options, hv_aarch64_debug_options,
+    window_debug_options, NULL,
 };
-static const char *const sandboxes[] = {"app-sandbox", NULL};
-const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes, .serial = true,
-                               .names = true, .detach = true, .exec = true, .snapshot = true,
-                               .publish = true};
+static const char *const sandboxes[] = {"app-sandbox", "none", NULL};
+const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true,
+                               .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
+                               .publish = true, .gui = true, .gpu = true, .audio = true};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
 // (refactor/22-single-process.md, sections 13 and 14), off by default: the process's memory in one
@@ -75,8 +84,12 @@ static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *wi
     case WINDOW_SETTING_LINEAR: error = darwin_space_init_linear(space, page, window->bytes); break;
     case WINDOW_SETTING_CHUNKED: error = darwin_space_init_chunked(space, page, window->shift, window->bytes); break;
     default:
-        if (!restoring) darwin_space_init(space, page);
-        else if (darwin_space_init_reserved(space, page)) return "cannot reserve the snapshot's guest memory";
+        if (restoring || hv_aarch64_selected()) {
+            if (darwin_space_init_reserved(space, page)) return "cannot reserve the snapshot's guest memory";
+            space->snapshots = 1;
+            return NULL;
+        }
+        darwin_space_init(space, page);
         space->snapshots = snapshots;
         return NULL;
     }
@@ -98,6 +111,7 @@ static int inprocess_wanted(const DarwinGuestSpace *space, const WindowSetting *
 static void say_ready(const void *start) { worker_start_ready(start); }
 
 int darwin_worker_main(const WorkerStart *start) {
+    hv_aarch64_set_engine(start->engine);
     const char *page_error = guest_abi_check_host_page(&guest_abi_aarch64, (size_t)getpagesize());
     if (page_error) return report(page_error);
     // Every process is one of an instance (host/darwin/instance.c), whose supervisor started it.
@@ -108,7 +122,8 @@ int darwin_worker_main(const WorkerStart *start) {
     // The first process of an instance with a name can be snapshotted: it has the gate and the
     // stream (snapshot_gate.h).
     int snapshots = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) >= 0 && fcntl(WORKER_CHECKPOINT_CONTROL_FD, F_GETFD) >= 0;
-    if (restoring && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0) return report("a restore needs its snapshot");
+    if (restoring && !start->restore_url && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0)
+        return report("a restore needs its snapshot");
     if (start->insn_policy) return report("this worker takes no instruction policy yet");
     // A restored process is shown the CPU its snapshot recorded.
     if (!restoring) {
@@ -122,6 +137,8 @@ int darwin_worker_main(const WorkerStart *start) {
     static DarwinGuestSettings settings = {.streams = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}};
     settings.egress = start->egress;
     settings.dns = start->dns;
+    settings.remap = start->remap;
+    settings.root_url = start->root_url;
     settings.publish = start->publish.items;
     settings.publish_count = start->publish.count;
     darwin_guest_set_settings(&settings);
@@ -144,14 +161,54 @@ int darwin_worker_main(const WorkerStart *start) {
     darwin_guest_thread_attach(&main_thread, pthread_self());
     darwin_guest_thread_enter(&main_thread);
     aarch64_guest_set_diagnostics(execution.diagnostic_fd, execution.trace);
-    if (darwin_guest_init(&execution.space.memory, &execution.space, execution.broker, &aarch64_guest_engine,
+    const DarwinGuestEngine *guest_engine = hv_aarch64_selected() ? &hv_aarch64_guest_engine : &aarch64_guest_engine;
+    if (darwin_guest_init(&execution.space.memory, &execution.space, execution.broker, guest_engine,
                           restoring))
         return report("cannot initialize guest descriptors");
-    if (!restoring && inprocess_wanted(&execution.space, &window))
+    if (start->tty && !restoring) {
+        int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+        int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        GuestFdTable *table = darwin_guest_process()->files->table;
+        for (int fd = 0; fd < 3; ++fd) guest_fd_close(table, fd);
+        if (in_dup < 0 || out_dup < 0 ||
+            posix_pty_bridge_start(&main_thread.task, table, in_dup, out_dup, -1, start->tty_cols, start->tty_rows))
+            return report("cannot allocate the exec pseudo-terminal");
+    }
+    if (start->gpu != RUN_GPU_OFF) {
+        char why[160] = "cannot initialize GPU";
+        DarwinGles *gles = darwin_gles_start(why, sizeof(why));
+        if (!gles) {
+            if (start->gpu == RUN_GPU_ON) return report(why);
+        } else {
+            darwin_guest_process()->instance->gpu = kernel_gpu_new(darwin_gles_gpu(gles));
+            if (!darwin_guest_process()->instance->gpu && start->gpu == RUN_GPU_ON)
+                return report("cannot initialize virtio-gpu");
+        }
+    }
+    if (start->audio) {
+        char why[160] = "cannot initialize audio";
+        DarwinAudio *audio = darwin_audio_start(why, sizeof(why));
+        if (!audio) return report(why);
+        darwin_guest_process()->instance->audio = kernel_audio_new(darwin_audio_host(audio));
+        if (!darwin_guest_process()->instance->audio) return report("cannot initialize /dev/dsp");
+    }
+    if (start->gui) {
+        char why[160] = "cannot initialize display";
+        if (!darwin_gui_start(start->gui, darwin_guest_process()->instance, darwin_guest_process()->files,
+                              debug_option("wayland") != NULL, why, sizeof(why)))
+            return report(why);
+    }
+    if (hv_aarch64_selected())
+        hv_aarch64_start_inprocess(&execution.inprocess);
+    else if (!restoring && inprocess_wanted(&execution.space, &window))
         aarch64_guest_start_inprocess(&execution.inprocess);
-    if (restoring)
+    if (restoring) {
+        if (hv_aarch64_selected())
+            return hv_aarch64_restore(&execution.space, execution.diagnostic_fd, execution.trace, WORKER_RESTORE_FD,
+                                      snapshots, say_ready, start);
         return fixed_native_restore(&execution.space, execution.diagnostic_fd, execution.trace, WORKER_RESTORE_FD,
                                     snapshots, say_ready, start);
+    }
     if (start->cwd && darwin_guest_chdir(start->cwd)) return report("-w is not a directory of the guest");
     GuestAddress sp, entry;
     char message[256];
@@ -160,5 +217,8 @@ int darwin_worker_main(const WorkerStart *start) {
                                                     message, sizeof(message));
     if (error) return report(error);
     worker_start_ready(start);
+    if (hv_aarch64_selected())
+        return hv_aarch64_run(&execution.space, sp, entry, start->cpu, execution.diagnostic_fd, execution.trace,
+                              snapshots);
     return fixed_native_run(&execution.space, sp, entry, execution.diagnostic_fd, execution.trace, snapshots);
 }

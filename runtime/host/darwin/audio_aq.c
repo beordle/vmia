@@ -1,0 +1,250 @@
+// macOS / iOS AudioToolbox (AudioQueue) HostAudio backend loaded via dlopen.
+#include "host/darwin/audio_aq.h"
+#include "core/linux_errno.h"
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+enum {
+    AQ_BUFFERS = 8,
+    AQ_BUF_BYTES = 4096,
+    AQ_MAX_STREAMS = 8,
+    AUDIO_FORMAT_LINEAR_PCM = 0x6C70636Du, // 'lpcm'
+    AUDIO_FORMAT_FLAG_IS_SIGNED_INT = 4u,
+    AUDIO_FORMAT_FLAG_IS_PACKED = 8u,
+};
+
+typedef struct {
+    double mSampleRate;
+    uint32_t mFormatID;
+    uint32_t mFormatFlags;
+    uint32_t mBytesPerPacket;
+    uint32_t mFramesPerPacket;
+    uint32_t mBytesPerFrame;
+    uint32_t mChannelsPerFrame;
+    uint32_t mBitsPerChannel;
+    uint32_t mReserved;
+} AqStreamBasicDesc;
+
+typedef struct AqBuffer {
+    uint32_t mAudioDataBytesCapacity;
+    void *mAudioData;
+    uint32_t mAudioDataByteSize;
+    void *mUserData;
+    uint32_t mPacketDescriptionCapacity;
+    void *mPacketDescriptions;
+    uint32_t mPacketDescriptionCount;
+} AqBuffer;
+
+typedef void *AqRef;
+typedef void (*AqOutputCb)(void *user, AqRef aq, AqBuffer *buf);
+
+typedef int32_t (*AqNewOutputFn)(const AqStreamBasicDesc *, AqOutputCb, void *, void *, void *, uint32_t, AqRef *);
+typedef int32_t (*AqAllocBufFn)(AqRef, uint32_t, AqBuffer **);
+typedef int32_t (*AqEnqueueBufFn)(AqRef, AqBuffer *, uint32_t, const void *);
+typedef int32_t (*AqStartFn)(AqRef, const void *);
+typedef int32_t (*AqStopFn)(AqRef, uint8_t);
+typedef int32_t (*AqDisposeFn)(AqRef, uint8_t);
+
+typedef struct {
+    int in_use;
+    AqRef queue;
+    AqBuffer *bufs[AQ_BUFFERS];
+    int free_mask;
+    int inflight;
+    int started;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+} AqStream;
+
+struct DarwinAudio {
+    void *lib;
+    AqNewOutputFn new_output;
+    AqAllocBufFn alloc_buf;
+    AqEnqueueBufFn enqueue_buf;
+    AqStartFn start;
+    AqStopFn stop;
+    AqDisposeFn dispose;
+    AqStream streams[AQ_MAX_STREAMS];
+    HostAudio host;
+};
+
+static void aq_callback(void *user, AqRef aq, AqBuffer *buf) {
+    (void)aq;
+    AqStream *s = user;
+    pthread_mutex_lock(&s->lock);
+    for (int i = 0; i < AQ_BUFFERS; ++i) {
+        if (s->bufs[i] == buf) {
+            s->free_mask |= (1 << i);
+            if (s->inflight > 0) --s->inflight;
+            break;
+        }
+    }
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&s->lock);
+}
+
+static int64_t aq_open(void *ctx, uint32_t sample_rate, uint32_t channels, uint32_t bits) {
+    DarwinAudio *a = ctx;
+    if (bits != 16 || (channels != 1 && channels != 2)) return -LINUX_EINVAL;
+    int slot = -1;
+    for (int i = 0; i < AQ_MAX_STREAMS; ++i) {
+        if (!a->streams[i].in_use) { slot = i; break; }
+    }
+    if (slot < 0) return -LINUX_EMFILE;
+    AqStream *s = &a->streams[slot];
+    memset(s, 0, sizeof(*s));
+    pthread_mutex_init(&s->lock, NULL);
+    pthread_cond_init(&s->cond, NULL);
+
+    uint32_t frame_bytes = channels * (bits / 8);
+    AqStreamBasicDesc desc = {
+        .mSampleRate = (double)sample_rate,
+        .mFormatID = AUDIO_FORMAT_LINEAR_PCM,
+        .mFormatFlags = AUDIO_FORMAT_FLAG_IS_SIGNED_INT | AUDIO_FORMAT_FLAG_IS_PACKED,
+        .mBytesPerPacket = frame_bytes,
+        .mFramesPerPacket = 1,
+        .mBytesPerFrame = frame_bytes,
+        .mChannelsPerFrame = channels,
+        .mBitsPerChannel = bits,
+    };
+    if (a->new_output(&desc, aq_callback, s, NULL, NULL, 0, &s->queue) != 0 || !s->queue) {
+        pthread_cond_destroy(&s->cond);
+        pthread_mutex_destroy(&s->lock);
+        return -LINUX_EIO;
+    }
+    for (int i = 0; i < AQ_BUFFERS; ++i) {
+        if (a->alloc_buf(s->queue, AQ_BUF_BYTES, &s->bufs[i]) != 0 || !s->bufs[i]) {
+            a->dispose(s->queue, 1);
+            pthread_cond_destroy(&s->cond);
+            pthread_mutex_destroy(&s->lock);
+            return -LINUX_ENOMEM;
+        }
+        s->free_mask |= (1 << i);
+    }
+    s->in_use = 1;
+    return (int64_t)(slot + 1);
+}
+
+static int cond_wait_timeout_ms(pthread_cond_t *cond, pthread_mutex_t *lock, int ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return pthread_cond_timedwait(cond, lock, &ts);
+}
+
+static int64_t aq_write(void *ctx, uint32_t stream, const void *pcm, size_t bytes) {
+    DarwinAudio *a = ctx;
+    if (stream == 0 || stream > AQ_MAX_STREAMS) return -LINUX_EBADF;
+    AqStream *s = &a->streams[stream - 1];
+    if (!s->in_use) return -LINUX_EBADF;
+
+    const unsigned char *src = pcm;
+    size_t done = 0;
+    while (done < bytes) {
+        pthread_mutex_lock(&s->lock);
+        while (!s->free_mask) {
+            if (cond_wait_timeout_ms(&s->cond, &s->lock, 2000) == ETIMEDOUT) {
+                pthread_mutex_unlock(&s->lock);
+                return done ? (int64_t)done : -LINUX_EIO;
+            }
+        }
+        int idx = 0;
+        while (!(s->free_mask & (1 << idx))) ++idx;
+        s->free_mask &= ~(1 << idx);
+        ++s->inflight;
+        pthread_mutex_unlock(&s->lock);
+
+        size_t chunk = bytes - done;
+        if (chunk > AQ_BUF_BYTES) chunk = AQ_BUF_BYTES;
+        AqBuffer *b = s->bufs[idx];
+        memcpy(b->mAudioData, src + done, chunk);
+        b->mAudioDataByteSize = (uint32_t)chunk;
+        if (a->enqueue_buf(s->queue, b, 0, NULL) != 0) {
+            pthread_mutex_lock(&s->lock);
+            s->free_mask |= (1 << idx);
+            if (s->inflight > 0) --s->inflight;
+            pthread_mutex_unlock(&s->lock);
+            return done ? (int64_t)done : -LINUX_EIO;
+        }
+        if (!s->started) {
+            a->start(s->queue, NULL);
+            s->started = 1;
+        }
+        done += chunk;
+    }
+    return (int64_t)done;
+}
+
+static void aq_drain(void *ctx, uint32_t stream) {
+    DarwinAudio *a = ctx;
+    if (stream == 0 || stream > AQ_MAX_STREAMS) return;
+    AqStream *s = &a->streams[stream - 1];
+    if (!s->in_use || !s->started) return;
+    pthread_mutex_lock(&s->lock);
+    while (s->inflight > 0) {
+        if (cond_wait_timeout_ms(&s->cond, &s->lock, 2000) == ETIMEDOUT) break;
+    }
+    pthread_mutex_unlock(&s->lock);
+}
+
+static void aq_close(void *ctx, uint32_t stream) {
+    DarwinAudio *a = ctx;
+    if (stream == 0 || stream > AQ_MAX_STREAMS) return;
+    AqStream *s = &a->streams[stream - 1];
+    if (!s->in_use) return;
+    if (s->queue) {
+        a->stop(s->queue, 1);
+        a->dispose(s->queue, 1);
+    }
+    pthread_cond_destroy(&s->cond);
+    pthread_mutex_destroy(&s->lock);
+    memset(s, 0, sizeof(*s));
+}
+
+DarwinAudio *darwin_audio_start(char *why, size_t why_cap) {
+    void *lib = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) {
+        if (why && why_cap) snprintf(why, why_cap, "AudioToolbox.framework unavailable");
+        return NULL;
+    }
+    DarwinAudio *a = calloc(1, sizeof(*a));
+    if (!a) { dlclose(lib); return NULL; }
+    a->lib = lib;
+#define SYM(field, name) do { void *_p = dlsym(lib, name); memcpy(&a->field, &_p, sizeof(_p)); } while (0)
+    SYM(new_output, "AudioQueueNewOutput");
+    SYM(alloc_buf, "AudioQueueAllocateBuffer");
+    SYM(enqueue_buf, "AudioQueueEnqueueBuffer");
+    SYM(start, "AudioQueueStart");
+    SYM(stop, "AudioQueueStop");
+    SYM(dispose, "AudioQueueDispose");
+#undef SYM
+    if (!a->new_output || !a->alloc_buf || !a->enqueue_buf || !a->start || !a->stop || !a->dispose) {
+        if (why && why_cap) snprintf(why, why_cap, "AudioQueue symbols missing");
+        darwin_audio_stop(a);
+        return NULL;
+    }
+    a->host = (HostAudio){.ctx = a, .open = aq_open, .write = aq_write, .drain = aq_drain, .close = aq_close};
+    return a;
+}
+
+void darwin_audio_stop(DarwinAudio *a) {
+    if (!a) return;
+    for (int i = 0; i < AQ_MAX_STREAMS; ++i)
+        if (a->streams[i].in_use) aq_close(a, (uint32_t)(i + 1));
+    if (a->lib) dlclose(a->lib);
+    free(a);
+}
+
+const HostAudio *darwin_audio_host(DarwinAudio *a) { return a ? &a->host : NULL; }

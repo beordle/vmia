@@ -50,6 +50,12 @@ typedef struct {
     size_t count;
 } RunStrings;
 
+enum {
+    RUN_GPU_AUTO = 0, // auto-detect host GPU (default)
+    RUN_GPU_ON = 1,   // --gpu: require host GPU
+    RUN_GPU_OFF = -1, // --no-gpu: disable GPU
+};
+
 typedef struct {
     // The name other commands find the instance by (vmia exec, snapshot, stop); NULL for an
     // instance that only its own caller can reach.
@@ -83,6 +89,8 @@ typedef struct {
     // snapshot resumes on elsewhere.
     const char *cpu;
     const char *insn_policy;
+    // Execution engine: "auto" (default), "hv" (Apple Hypervisor.framework on macOS arm64), or "shadow".
+    const char *engine;
 
     const char *egress; // where the guest's network traffic goes, or NULL for direct
     const char *dns;    // the DNS rules, or NULL for the egress setting's default
@@ -100,17 +108,21 @@ typedef struct {
     bool remove;      // the instance's writable layer goes when it ends
 
     const char *gui; // NULL without a display; "" or the display's settings with one
-    bool gpu;        // the guest has a GPU: /dev/dri/renderD128 on the host's (refactor/41-gpu.md)
+    int gpu;         // RUN_GPU_AUTO / RUN_GPU_ON / RUN_GPU_OFF (refactor/41-gpu.md)
     bool audio;
     RunSerial *serials;
     size_t serial_count;
     const char *sandbox; // the host's sandbox for the workers, or NULL for the host's default
+    // --unsafe: opt-in high-performance mode (skip optional OS sandbox layers and enable native
+    // hybrid execution on Linux x86-64). Default is false (safe by default).
+    bool unsafe;
 
     const char *trace; // system call trace categories, or NULL; "" for all
     RunStrings debug;  // "KEY" or "KEY=VALUE" (core/util/debug_options.h)
 
     // A restore: the snapshot to go on from, in place of a program.
     const char *restore;
+    bool restore_lazy; // --lazy: restore memory pages on demand instead of eagerly
     RunStrings remap; // guest mount points taken from this specification whatever the snapshot recorded
 
     // Where the instances of this user keep their state ($VMIA_HOME): the endpoints of the ones

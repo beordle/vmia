@@ -2,6 +2,7 @@
 #define VMIA_CORE_NET_UEVENT_H
 
 #include "core/event/wake.h"
+#include "core/instance/slot_pool.h"
 #include "core/instance/instance_limits.h"
 #include "core/types.h"
 
@@ -10,7 +11,15 @@
 
 // Instance-local datagrams published by the guest device manager. Live queued
 // messages, like kernel hotplug notifications, are not checkpoint state.
-enum { KERNEL_UDEV_PACKETS = 16, KERNEL_UDEV_MESSAGE_MAX = 8192 };
+#include "core/instance/instance_limits.h"
+
+#ifndef HOST_UDEV_PACKETS
+#define HOST_UDEV_PACKETS 16
+#endif
+#ifndef HOST_NETLINK_PACKETS
+#define HOST_NETLINK_PACKETS 256
+#endif
+enum { KERNEL_UDEV_PACKETS = HOST_UDEV_PACKETS, KERNEL_UDEV_MESSAGE_MAX = 8192 };
 typedef struct {
     uint32_t port, pid, destination, length;
     unsigned char bytes[KERNEL_UDEV_MESSAGE_MAX];
@@ -31,7 +40,7 @@ typedef struct {
 // (KERNEL_OBJECT_NETLINK, core/instance/object.h); and the ports, unique per protocol across the
 // instance as Linux's port ids are. A socket's replies (to its route requests) are packets of a
 // pool. Pointer-free; zeroed is empty.
-enum { KERNEL_NETLINK_PACKETS = 256, KERNEL_NETLINK_PACKET = 4096 };
+enum { KERNEL_NETLINK_PACKETS = HOST_NETLINK_PACKETS, KERNEL_NETLINK_PACKET = 4096 };
 
 typedef struct {
     KernelObjectId id;   // its object; {0, 0} for a free record
@@ -60,7 +69,8 @@ typedef struct {
     uint32_t packets_used; // never used beyond
     uint32_t next_port;   // the last port autobind handed out
     uint32_t reserved;
-    KernelNetlinkRecord records[KERNEL_OBJECTS];
+    KERNEL_SLOT_POOL_STORAGE(record_pool, KERNEL_NETLINK_SOCKETS);
+    KernelNetlinkRecord records[KERNEL_NETLINK_SOCKETS];
     KernelNetlinkPacket packets[KERNEL_NETLINK_PACKETS];
 } KernelNetlinkShared;
 

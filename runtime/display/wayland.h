@@ -39,6 +39,8 @@ typedef struct {
     // Optional (NULL: a view always shows what the client wrote): before the compositor reads
     // [offset, offset + length) through a view of `file`.
     void (*fetch)(void *ctx, int64_t file, size_t offset, size_t length);
+    // Optional: returns the virtio-gpu resource id if `file` is a PRIME-exported dma-buf, else 0.
+    uint32_t (*dmabuf_resource)(void *ctx, int64_t file);
     // A file that holds `size` bytes (the keyboard's keymap), for clients to map.
     int64_t (*memory_file)(void *ctx, const void *bytes, size_t size);
     // A pipe (the clipboard's): ends[0] reads, ends[1] writes. 0 or a negative number.
@@ -77,6 +79,25 @@ size_t wayland_compositor_watched(const WaylandCompositor *comp, WaylandWatch *o
 void wayland_compositor_callbacks(WaylandCompositor *comp, HostDisplayCallbacks *out);
 // Closes every client and what the compositor holds.
 void wayland_compositor_free(WaylandCompositor *comp);
+
+struct SnapshotWriter;
+struct SnapshotReader;
+typedef struct {
+    void *ctx;
+    int (*save_conn)(void *ctx, int64_t conn, struct SnapshotWriter *out);
+    int (*save_file)(void *ctx, int64_t file, struct SnapshotWriter *out);
+    int (*restore_conn)(void *ctx, struct SnapshotReader *in, int64_t *out_conn);
+    int (*restore_file)(void *ctx, struct SnapshotReader *in, int64_t *out_file);
+} WaylandSnapshotOps;
+
+int wayland_compositor_snapshot_save(const WaylandCompositor *comp, struct SnapshotWriter *out,
+                                     const WaylandSnapshotOps *ops);
+int wayland_compositor_snapshot_restore(WaylandCompositor *comp, struct SnapshotReader *in,
+                                        const WaylandSnapshotOps *ops);
+
+// A headless HostDisplayHal: win_create succeeds as a no-op so surface window state survives
+// migration through a headless host and can be re-created on a GUI host later.
+HostDisplayHal wayland_null_display_hal(void);
 
 #ifdef __cplusplus
 }

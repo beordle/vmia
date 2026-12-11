@@ -1,7 +1,7 @@
 name: runtime
 
-# Not on every push: development branches are checked locally (runtime/tools/check_build.sh), and
-# hosted minutes are billed. CI runs for the main branch, pull requests and on demand.
+# Unified local & CI task runner via moon (moon.yml).
+# Runs on main pushes, pull requests, and manual workflow_dispatch.
 on:
   push:
     branches: [main]
@@ -13,19 +13,12 @@ permissions:
 
 jobs:
   check:
-    # Cross-compile checks for macOS and Windows, runtime/core unit tests on Linux, and guest
-    # programs run by the Linux x86-64 worker (check L), with the host's dynamically linked programs
-    # and an Alpine root file system.
+    # Linux CI: layout, core/gles unit tests (gcc/clang/ASan/TSan), cross-host builds,
+    # Linux guest checks + LeakSanitizer (K), and Node live wasm + wasm-mt (worker_threads).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install zig
-        run: |
-          python -m pip install --target "$RUNNER_TEMP/zigpkg" ziglang==0.15.2
-          echo "ZIG=$RUNNER_TEMP/zigpkg/ziglang/zig" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-moon-zig
       - name: Alpine x86-64 root file system for the Linux worker
         run: |
           curl -fsSL -o "$RUNNER_TEMP/alpine.tar.gz" \
@@ -34,36 +27,29 @@ jobs:
           mkdir "$RUNNER_TEMP/alpine"
           tar -xzf "$RUNNER_TEMP/alpine.tar.gz" -C "$RUNNER_TEMP/alpine"
           echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
-      # Every letter of --full but the ones that run guests under wine (S N M): the wine job runs those.
-      - name: Build checks and unit tests
-        run: sh runtime/tools/check_build.sh --all-quick "$RUNNER_TEMP/check"
-      - name: Unit tests with clang
-        run: CC=clang sh tests/core/run.sh "$RUNNER_TEMP/unit-clang"
-      - name: Unit tests with AddressSanitizer and UndefinedBehaviorSanitizer
-        run: CC=gcc CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' sh tests/core/run.sh "$RUNNER_TEMP/unit-asan"
-      - name: Unit tests with ThreadSanitizer
-        run: CC=gcc CFLAGS=-fsanitize=thread sh tests/core/run.sh "$RUNNER_TEMP/unit-tsan"
-      # The Linux worker built with LeakSanitizer runs L's guests (tests/leak/run.sh): clang's
-      # runtime, whose LeakSanitizer survives a fork of a process with threads (GCC 13's does not).
       - name: LeakSanitizer runtime for clang
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-rt-18-dev
-      - name: Leak checks of the Linux worker
-        run: LEAK_CC=clang-18 sh runtime/tools/check_build.sh --only K "$RUNNER_TEMP/leaks"
+      - name: Run moon ci-linux
+        run: moon run vmia:ci-linux
+
+  macos:
+    # macOS CI: check-quick, arm64 + Rosetta builds, headless shadow/rosetta live tests,
+    # rootfs pack, detach/exec, GDB RSP, and Node wasm + wasm-mt.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-moon-zig
+      - name: Run moon ci-macos
+        run: moon run vmia:ci-macos
 
   wine-smoke:
-    # The Windows x64 shadow worker (its engine-test build, without the AppContainer) runs the guest
-    # smoke test (check S), the SOCKS5 socket cases (N) and the cross-host snapshots (M) under wine. Checks that fail must be listed in
-    # tests/windows/smoke_expected_failures.txt; listed checks that pass are reported.
+    # Windows x64 shadow worker under wine: smoke (S), SOCKS5 sockets (N), cross-host snapshots (M).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/setup-moon-zig
         with:
-          python-version: '3.12'
-      - name: Install zig
-        run: |
-          python -m pip install --target "$RUNNER_TEMP/zigpkg" ziglang==0.15.2
-          echo "ZIG=$RUNNER_TEMP/zigpkg/ziglang/zig" >> "$GITHUB_ENV"
+          node: 'false'
       - name: Install wine
         run: |
           sudo apt-get update
@@ -72,14 +58,12 @@ jobs:
         run: |
           echo "WINEPREFIX=$RUNNER_TEMP/wineprefix" >> "$GITHUB_ENV"
           WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEDEBUG=-all wineboot --init
-          # Debian and Ubuntu name it per release channel (wineserver-stable) or keep it outside PATH
-          # (/usr/lib/wine, /usr/lib/x86_64-linux-gnu/wine): take the first one installed.
           wineserver=$(command -v wineserver wineserver-stable wineserver-development 2>/dev/null | head -n 1)
           test -n "$wineserver" || wineserver=$(find /usr/lib /usr/libexec -name 'wineserver*' -type f -perm -u+x 2>/dev/null | head -n 1)
           test -n "$wineserver" || { echo "wineserver not found" >&2; exit 1; }
           WINEPREFIX="$RUNNER_TEMP/wineprefix" "$wineserver" --wait
-      - name: Guests under wine (smoke, sockets, cross-host snapshots)
-        run: sh runtime/tools/check_build.sh --only S,N,M "$RUNNER_TEMP/wine"
+      - name: Run moon ci-wine
+        run: moon run vmia:ci-wine
 
   go-regression:
     strategy:
@@ -89,19 +73,17 @@ jobs:
     runs-on: ${{ matrix.host }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/setup-moon-zig
         with:
-          python-version: '3.12'
+          node: 'false'
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25.0'
           cache: false
-      - name: Install zig
-        run: |
-          python -m pip install --target "$RUNNER_TEMP/zigpkg" ziglang==0.15.2
-          echo "ZIG=$RUNNER_TEMP/zigpkg/ziglang/zig" >> "$GITHUB_ENV"
-      - name: Go preemption and stress
-        run: sh runtime/tools/check_build.sh --only U "$RUNNER_TEMP/go-regression"
+      - name: Run moon ci-go
+        env:
+          VMIA_GO_OUT: ${{ runner.temp }}/go-regression
+        run: moon run vmia:ci-go
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -116,19 +98,17 @@ jobs:
       VMIA_CROSSOVER_BOTTLE: ${{ vars.VMIA_CROSSOVER_BOTTLE }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/setup-moon-zig
         with:
-          python-version: '3.12'
+          node: 'false'
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25.0'
           cache: false
-      - name: Install zig
-        run: |
-          python -m pip install --target "$RUNNER_TEMP/zigpkg" ziglang==0.15.2
-          echo "ZIG=$RUNNER_TEMP/zigpkg/ziglang/zig" >> "$GITHUB_ENV"
-      - name: Go preemption and stress in macOS and CrossOver
-        run: sh runtime/tools/check_build.sh --only U "$RUNNER_TEMP/go-crossover"
+      - name: Run moon ci-go (CrossOver)
+        env:
+          VMIA_GO_OUT: ${{ runner.temp }}/go-crossover
+        run: moon run vmia:ci-go
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -142,7 +122,7 @@ jobs:
 
   platform-baseline:
     if: ${{ !cancelled() }}
-    needs: [check, wine-smoke, platform-probes, go-regression, go-crossover]
+    needs: [check, macos, wine-smoke, platform-probes, go-regression, go-crossover]
     runs-on: ubuntu-latest
     concurrency:
       group: platform-baseline-${{ github.ref }}

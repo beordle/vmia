@@ -1,4 +1,8 @@
 #include "snapshot.h"
+#include "snapshot_lazy.h"
+#include "host/win32/postcopy_tcp.h"
+#include "core/snapshot/http_source.h"
+#include "core/snapshot/lazy.h"
 #include "control.h"
 #include "broker.h"
 #include "core/instance/camera.h"
@@ -68,7 +72,7 @@ static KernelSnapshotSave capture_state(const WindowsSnapshotProcess *process, c
         .process = process->process, .files = process->files, .memory = memory,
         .brk_start = process->image->brk_start, .brk = process->image->brk, .cpu = process->cpu,
         .isa = process->isa, .proc = process->proc, .untouched = untouched_pages, .host = &process->image->memory,
-        .thread_state = process->thread_state};
+        .thread_state = process->thread_state, .extra_save = process->extra_save, .compress_blocks = 1};
 }
 
 static uint64_t description_key(const GuestFdResource *file) {
@@ -84,6 +88,7 @@ static void capture_member(unsigned slot, KernelTask *task) {
     if (windows_checkpoint->count > 1) {
         save.session_member = slot ? SNAPSHOT_SESSION_PEER : SNAPSHOT_SESSION_LEADER;
         save.description_key = description_key;
+        if (slot) save.extra_save = NULL;
     }
     SnapshotBuffer bytes = {0};
     SnapshotWriter writer;
@@ -397,6 +402,13 @@ int windows_snapshot_control(HANDLE take, const WindowsSnapshotProcess *process,
 
 // The program, as a fork child takes it: its path, its open file and its arguments, which the
 // restore gave /proc/self. NULL, or what failed.
+static int win32_extra_section_cb(KernelSnapshotRestore *restore, uint32_t type, uint32_t flags,
+                                  SnapshotReader *in) {
+    (void)flags;
+    if (type != SNAPSHOT_DEVICE || !in->size || !restore->extra_section_ctx) return 0;
+    return kernel_snapshot_device_inbox_push((KernelSnapshotDeviceInbox *)restore->extra_section_ctx, in);
+}
+
 static const char *adopt_program(const KernelProcFs *proc, KernelExec *exec) {
     snprintf(exec->path, sizeof(exec->path), "%s", proc->exe_path);
     snprintf(exec->program, sizeof(exec->program), "%s", proc->exe_path);
@@ -473,7 +485,59 @@ static int share_description(KernelSnapshotRestore *restore, unsigned id, GuestF
     return *file ? 1 : -LINUX_ENOMEM;
 }
 
-int windows_snapshot_machine(HANDLE file, unsigned index, GuestMachine *machine) {
+int windows_snapshot_machine(HANDLE file, const char *restore_url, unsigned index, GuestMachine *machine) {
+    if (restore_url && !strncmp(restore_url, "tcp://", 6)) {
+        SnapshotPostCopySource *pc = calloc(1, sizeof(*pc));
+        SnapshotSource src;
+        int error = -LINUX_EIO;
+        if (pc && win32_postcopy_connect_tcp(restore_url, &src, pc, NULL, 0) == 0) {
+            SnapshotSessionSource *sess = calloc(1, sizeof(*sess));
+            int grouped = sess ? snapshot_session_read_source(&src, sess) : -LINUX_ENOMEM;
+            uint64_t offset = 0, msize = src.size;
+            if (grouped == 1 && index < sess->session.members) {
+                offset = sess->member_span[index].offset;
+                msize = sess->member_span[index].size;
+            }
+            if (grouped >= 0 && (!grouped || index < sess->session.members)) {
+                size_t probe = msize < 512 ? (size_t)msize : 512;
+                unsigned char buf[512];
+                if (probe >= 32 && src.read(src.context, offset, probe, buf) == 0)
+                    error = kernel_snapshot_machine(buf, probe, machine);
+            }
+            snapshot_session_source_release(sess);
+            free(sess);
+            snapshot_postcopy_client_destroy(pc);
+        }
+        free(pc);
+        return error;
+    }
+    if (restore_url) {
+        SnapshotHttpSource *hsrc = calloc(1, sizeof(*hsrc));
+        SnapshotSource src;
+        int allow_http = strncmp(restore_url, "http://", 7) == 0;
+        int error = -LINUX_EIO;
+        if (hsrc && snapshot_source_http_init(&src, hsrc, NULL, restore_url, allow_http) == 0) {
+            SnapshotSessionSource *sess = calloc(1, sizeof(*sess));
+            int grouped = sess ? snapshot_session_read_source(&src, sess) : -LINUX_ENOMEM;
+            uint64_t offset = 0;
+            uint64_t msize = src.size;
+            if (grouped == 1 && index < sess->session.members) {
+                offset = sess->member_span[index].offset;
+                msize = sess->member_span[index].size;
+            }
+            if (grouped >= 0 && (!grouped || index < sess->session.members)) {
+                size_t probe = msize < 512 ? (size_t)msize : 512;
+                unsigned char buf[512];
+                if (probe >= 32 && src.read(src.context, offset, probe, buf) == 0)
+                    error = kernel_snapshot_machine(buf, probe, machine);
+            }
+            snapshot_session_source_release(sess);
+            free(sess);
+            snapshot_source_http_destroy(hsrc);
+        }
+        free(hsrc);
+        return error;
+    }
     const void *data;
     size_t size;
     if (windows_snapshot_open_file(file, &data, &size)) return -LINUX_EIO;
@@ -488,12 +552,176 @@ int windows_snapshot_machine(HANDLE file, unsigned index, GuestMachine *machine)
     return error;
 }
 
-const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const WindowsSnapshotProcess *process, const char *remap,
+const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url, int restore_lazy,
+                                     unsigned index, const WindowsSnapshotProcess *process, const char *remap,
                                      const GuestIsaTranslator *translator,
                                      int (*thread)(KernelSnapshotRestore *restore,
                                                    const KernelSnapshotThreadRecord *record, KernelTask **task),
                                      const KernelSnapshotRestoredThreads *threads, GuestIsaPolicy *isa,
                                      char *message, size_t capacity) {
+    GuestCpuModel host;
+    if (guest_cpu_host(process->process->machine, &host)) {
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        return "cannot read the host CPU's features";
+    }
+    WindowsImage *image = process->image;
+    MmSpace space = windows_memory_space(&image->memory, &image->allocations);
+
+    if (restore_url || restore_lazy) {
+        SnapshotSource *src = calloc(1, sizeof(*src));
+        SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
+        SnapshotHttpSource *hsrc = NULL;
+        SnapshotPostCopySource *pcsrc = NULL;
+        Win32SnapshotFileSource *fsrc = NULL;
+        if (!src || !sess_src) {
+            free(src); free(sess_src);
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+            return "out of memory for snapshot restore";
+        }
+        if (restore_url && !strncmp(restore_url, "tcp://", 6)) {
+            pcsrc = calloc(1, sizeof(*pcsrc));
+            char pc_err[256] = {0};
+            if (!pcsrc || win32_postcopy_connect_tcp(restore_url, src, pcsrc, pc_err, sizeof(pc_err)) < 0) {
+                snprintf(message, capacity, "%s", pc_err[0] ? pc_err : "cannot connect to postcopy server");
+                free(pcsrc); free(src); free(sess_src);
+                if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+                return message;
+            }
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        } else if (restore_url) {
+            hsrc = calloc(1, sizeof(*hsrc));
+            int allow_http = strncmp(restore_url, "http://", 7) == 0;
+            if (!hsrc || snapshot_source_http_init(src, hsrc, NULL, restore_url, allow_http) < 0) {
+                snprintf(message, capacity, "cannot open remote snapshot: %s",
+                         hsrc && hsrc->last_error[0] ? hsrc->last_error : restore_url);
+                if (hsrc) snapshot_source_http_destroy(hsrc);
+                free(hsrc); free(src); free(sess_src);
+                if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+                return message;
+            }
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        } else {
+            fsrc = calloc(1, sizeof(*fsrc));
+            if (!fsrc || win32_snapshot_source_file_init(src, fsrc, file) < 0) {
+                free(fsrc); free(src); free(sess_src);
+                CloseHandle(file);
+                return "cannot open snapshot file for lazy restore";
+            }
+        }
+        int grouped = snapshot_session_read_source(src, sess_src);
+        if (grouped < 0 || (grouped && (!windows_checkpoint || index >= sess_src->session.members))) {
+            snapshot_session_source_release(sess_src);
+            free(sess_src);
+            if (hsrc) { snapshot_source_http_destroy(hsrc); free(hsrc); }
+            if (pcsrc) { snapshot_postcopy_client_destroy(pcsrc); free(pcsrc); }
+            if (fsrc) { CloseHandle(fsrc->handle); free(fsrc); }
+            free(src);
+            return "invalid session snapshot or unsupported snapshot format";
+        }
+
+        SnapshotLazy *lazy = NULL;
+        Win32SnapshotLazyHost *lazy_host = NULL;
+        SnapshotLazyOps *lazy_ops = NULL;
+        SnapshotSequentialPrefetch *ps = NULL;
+        SnapshotPrefetchPolicy *pp = NULL;
+        if (restore_lazy) {
+            lazy = calloc(1, sizeof(*lazy));
+            lazy_host = calloc(1, sizeof(*lazy_host));
+            lazy_ops = calloc(1, sizeof(*lazy_ops));
+            if (!lazy || !lazy_host || !lazy_ops ||
+                win32_snapshot_lazy_host_init(lazy_host, &image->memory, lazy_ops) < 0) {
+                if (lazy_host) win32_snapshot_lazy_host_destroy(lazy_host);
+                free(lazy); free(lazy_host); free(lazy_ops);
+                snapshot_session_source_release(sess_src);
+                free(sess_src);
+                if (hsrc) { snapshot_source_http_destroy(hsrc); free(hsrc); }
+                if (fsrc) { CloseHandle(fsrc->handle); free(fsrc); }
+                free(src);
+                return "cannot initialize Win32 lazy snapshot pager";
+            }
+            snapshot_lazy_init(lazy, &image->memory, src, lazy_ops, lazy_host, 0);
+            if (pcsrc) {
+                snapshot_lazy_set_on_drained(lazy, snapshot_postcopy_on_drained, pcsrc);
+            } else if (restore_url) {
+                (void)snapshot_lazy_set_primary_ref(lazy, restore_url, hsrc ? hsrc->etag : "");
+                ps = calloc(1, sizeof(*ps));
+                pp = calloc(1, sizeof(*pp));
+                if (ps && pp) {
+                    snapshot_prefetch_sequential_init(ps, UINT64_C(1) << 20, pp);
+                    snapshot_lazy_set_policies(lazy, pp, NULL);
+                } else {
+                    free(ps); free(pp);
+                    ps = NULL; pp = NULL;
+                }
+            }
+        }
+
+        uint64_t m_offset = grouped ? sess_src->member_span[index].offset : 0;
+        uint64_t m_size = grouped ? sess_src->member_span[index].size : src->size;
+        SnapshotSubSource sub;
+        SnapshotSource member_src;
+        snapshot_source_sub_init(&member_src, &sub, src, m_offset, m_size);
+        KernelSnapshotDeviceInbox dev_inbox;
+        kernel_snapshot_device_inbox_init(&dev_inbox);
+        KernelSnapshotRestore restore = {
+            .process = process->process, .files = process->files, .memory = &space, .proc = process->proc,
+            .epolls = windows_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
+            .translator = translator, .host_kinds = windows_file_snapshot_kinds,
+            .host_kind_count = sizeof(windows_file_snapshot_kinds) / sizeof(windows_file_snapshot_kinds[0]),
+            .remap = remap, .thread = thread, .session = grouped ? &sess_src->session : NULL,
+            .share_file = grouped ? share_description : NULL,
+            .host = grouped ? windows_checkpoint : NULL,
+            .process_host = GetCurrentProcessId(),
+            .required_pid = grouped ? (int32_t)sess_src->member_span[index].pid : 0,
+            .open_base_source = snapshot_http_open_base_source,
+            .extra_section = win32_extra_section_cb,
+            .extra_section_ctx = &dev_inbox,
+            .lazy = lazy, .source_base = m_offset};
+        int error = 0;
+        if (grouped && index) {
+            KernelProcessTable *table = kernel_process_table(process->process);
+            if (!table || kernel_ptable_set_host(table, restore.required_pid, restore.process_host, 0))
+                error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EIO,
+                                             "cannot bind the session member to its worker");
+            else
+                table->self = restore.required_pid;
+        }
+        if (!error) error = kernel_snapshot_restore_source(&restore, grouped ? &member_src : src);
+        if (!error && lazy && win32_snapshot_lazy_start(lazy_host, lazy, pcsrc ? 1 : 0) < 0)
+            error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,
+                                         "cannot start Win32 lazy snapshot pager");
+        if (!error && !threads->count)
+            error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL, "the snapshot has no thread");
+        if (!error && (!grouped || index == 0) && process->restore_devices)
+            error = process->restore_devices(&dev_inbox, &restore);
+        kernel_snapshot_device_inbox_destroy(&dev_inbox);
+        if (!error) {
+            *process->cpu = restore.cpu;
+            *isa = restore.isa;
+        }
+        kernel_snapshot_restore_release(&restore);
+        snapshot_session_source_release(sess_src);
+        free(sess_src);
+        if (!restore_lazy || error) {
+            if (lazy) { snapshot_lazy_destroy(lazy); free(lazy); }
+            if (lazy_host) { win32_snapshot_lazy_host_destroy(lazy_host); free(lazy_host); }
+            free(lazy_ops); free(ps); free(pp);
+            if (hsrc) { snapshot_source_http_destroy(hsrc); free(hsrc); }
+            if (pcsrc) { snapshot_postcopy_client_destroy(pcsrc); free(pcsrc); }
+            if (fsrc) { CloseHandle(fsrc->handle); free(fsrc); }
+            free(src);
+        }
+        if (error) {
+            snprintf(message, capacity, "cannot restore the snapshot: %s", restore.message);
+            return message;
+        }
+        image->brk_start = restore.brk_start;
+        image->brk = restore.brk;
+        const GuestRegion *stack = &image->memory.stack;
+        windows_allocations_keep(&image->memory, &image->allocations, stack->start.value, stack->size);
+        return adopt_program(process->proc, &process->program->exec);
+    }
+
     const void *data;
     size_t size;
     int opened = windows_snapshot_open_file(file, &data, &size);
@@ -506,13 +734,8 @@ const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const W
         return "invalid session snapshot or unsupported snapshot format";
     }
     SnapshotReader member_image = grouped ? session.member[index].image : (SnapshotReader){.data = data, .size = size};
-    GuestCpuModel host;
-    if (guest_cpu_host(process->process->machine, &host)) {
-        UnmapViewOfFile(data);
-        return "cannot read the host CPU's features";
-    }
-    WindowsImage *image = process->image;
-    MmSpace space = windows_memory_space(&image->memory, &image->allocations);
+    KernelSnapshotDeviceInbox dev_inbox;
+    kernel_snapshot_device_inbox_init(&dev_inbox);
     KernelSnapshotRestore restore = {
         .process = process->process, .files = process->files, .memory = &space, .proc = process->proc,
         .epolls = windows_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
@@ -520,15 +743,16 @@ const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const W
         .host_kind_count = sizeof(windows_file_snapshot_kinds) / sizeof(windows_file_snapshot_kinds[0]),
         .remap = remap, .thread = thread, .session = grouped ? &session : NULL,
         .share_file = grouped ? share_description : NULL,
-        // A session's members stage what they share in the instance (WindowsCheckpoint): the host
-        // file kinds' restores find it here (windows_snapshot_session_pipe).
         .host = grouped ? windows_checkpoint : NULL,
         .process_host = GetCurrentProcessId(),
+        .open_base_source = snapshot_http_open_base_source,
+        .extra_section = win32_extra_section_cb,
+        .extra_section_ctx = &dev_inbox,
         .required_pid = grouped ? (int32_t)session.member[index].pid : 0};
     if (grouped && index) {
         KernelProcessTable *table = kernel_process_table(process->process);
-        // Restoring a pipe may start its readiness relay. That relay needs the new host PID.
         if (!table || kernel_ptable_set_host(table, restore.required_pid, restore.process_host, 0)) {
+            kernel_snapshot_device_inbox_destroy(&dev_inbox);
             UnmapViewOfFile(data);
             return "cannot bind the session member to its worker";
         }
@@ -537,6 +761,9 @@ const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const W
     int error = kernel_snapshot_restore(&restore, member_image.data, member_image.size);
     if (!error && !threads->count)
         error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL, "the snapshot has no thread");
+    if (!error && (!grouped || index == 0) && process->restore_devices)
+        error = process->restore_devices(&dev_inbox, &restore);
+    kernel_snapshot_device_inbox_destroy(&dev_inbox);
     if (!error) {
         *process->cpu = restore.cpu;
         *isa = restore.isa;
@@ -549,7 +776,6 @@ const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const W
     }
     image->brk_start = restore.brk_start;
     image->brk = restore.brk;
-    // The stack outlives the program, which an execve replaces (windows_image_exec_build).
     const GuestRegion *stack = &image->memory.stack;
     windows_allocations_keep(&image->memory, &image->allocations, stack->start.value, stack->size);
     return adopt_program(process->proc, &process->program->exec);

@@ -389,7 +389,7 @@ static int take_new(void *context, uint64_t start, uint64_t size) {
 // reaches (mm.h).
 static void arena_of(const MmSpace *space, uint64_t *low, uint64_t *high) {
     if (space->use_window_arena) {
-        *low = space->low;
+        *low = space->arena_low ? space->arena_low : space->low;
         *high = space->arena_end ? space->arena_end : space->high;
         return;
     }
@@ -573,8 +573,9 @@ static int64_t record_source(const MmSpace *space, uint64_t start, uint64_t size
 
 uint64_t mm_program_hint(const MmSpace *space) {
     if (!space->use_window_arena) return MM_ARENA_PROGRAMS;
+    uint64_t low = space->arena_low ? space->arena_low : space->low;
     uint64_t high = space->arena_end ? space->arena_end : space->high;
-    return (space->low + (high - space->low) / 3 * 2) & ~(MM_GRANULE - 1);
+    return (low + (high - low) / 3 * 2) & ~(MM_GRANULE - 1);
 }
 
 int64_t mm_place_in(const MmSpace *space, uint64_t hint, uint64_t size, MmTake take, void *context) {
@@ -619,6 +620,7 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
             if (claimed) return claimed;
             host_flags |= MM_REPLACE;
             exec_invalidate(space->memory, start, (size_t)size);
+            guest_memory_lazy_drop(space->memory, start, size);
         }
         int error = space->host->map(space, start, size, access, host_flags, source, offset);
         if (error && replace) release_unowned(space, start, size);
@@ -704,6 +706,7 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
 static int unmap_range(const MmSpace *space, uint64_t start, uint64_t size) {
     int stack = stack_overlap(space->memory, start, size);
     exec_invalidate(space->memory, start, (size_t)size);
+    guest_memory_lazy_drop(space->memory, start, size);
     int error = unmap_guest(space, start, size);
     if (!error && stack) space->memory->stack.size = 0;
     return error;
@@ -738,7 +741,9 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     if (error) return error;
     const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
     if (stack) memory->stack.permissions = (memory->stack.permissions & ~access) | permissions;
-    return mm_record_protect(memory, start, size, permissions);
+    error = mm_record_protect(memory, start, size, permissions);
+    if (!error) guest_memory_lazy_rearm(memory, start, size);
+    return error;
 }
 
 // Moves the mapping [old, old + old_size), one region with `permissions`, to `target` (MREMAP_FIXED:
@@ -761,6 +766,11 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
         error = claim_unowned(space, target, new_size);
         if (error) return error;
         exec_invalidate(space->memory, target, (size_t)new_size);
+        guest_memory_lazy_drop(space->memory, target, new_size);
+    }
+    if ((error = guest_memory_ready(memory, old, (size_t)old_size))) {
+        if (fixed) release_unowned(space, target, new_size);
+        return error;
     }
     if (host->move) {
         // A shared mapping keeps its place in its granule, as one of a file starts in mm_map.
@@ -915,7 +925,10 @@ int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t ad
     // Linux keeps locked memory resident: it refuses to drop it, except for MADV_DONTNEED_LOCKED.
     if ((advice == MADV_DONTNEED || advice == MADV_FREE) && touches(space->memory, start, size, GUEST_LOCKED))
         return -LINUX_EINVAL;
-    if (discards(advice)) exec_invalidate(space->memory, start, (size_t)size);
+    if (discards(advice)) {
+        exec_invalidate(space->memory, start, (size_t)size);
+        guest_memory_lazy_drop(space->memory, start, size);
+    }
     unsigned flag = advice == MADV_DONTFORK || advice == MADV_DOFORK ? GUEST_DONTFORK :
                     advice == MADV_WIPEONFORK || advice == MADV_KEEPONFORK ? GUEST_WIPEONFORK : 0;
     if (!flag) return space->host->advise(space, start, size, advice);
@@ -1091,12 +1104,12 @@ enum { COPY_ALL, COPY_TOUCHED, COPY_WRITTEN };
 // [start, start + size), in one piece on the host in both memories, but the pages `kind` leaves out.
 static void copy_piece(const MmSpace *parent, const GuestMemory *child, uint64_t start, uint64_t size, int kind) {
     enum { BATCH = 512 };
-    unsigned char *to = guest_memory_data(child, start), *from = guest_memory_data(parent->memory, start);
+    const unsigned char *from = guest_memory_data(parent->memory, start);
     uint64_t page = parent->memory->page_size;
     int (*which)(const MmSpace *, uint64_t, uint64_t, unsigned char *) =
         kind == COPY_TOUCHED ? parent->host->untouched : kind == COPY_WRITTEN ? parent->host->unwritten : NULL;
     if (!which || (kind == COPY_TOUCHED && size < 2 * page)) {
-        memcpy(to, from, (size_t)size);
+        guest_memory_write(child, start, from, (size_t)size);
         return;
     }
     unsigned char map[BATCH];
@@ -1110,7 +1123,7 @@ static void copy_piece(const MmSpace *parent, const GuestMemory *child, uint64_t
             }
             uint64_t run = i;
             while (run < pages && !map[run]) ++run;
-            memcpy(to + done + i * page, from + done + i * page, (size_t)((run - i) * page));
+            guest_memory_write(child, start + done + i * page, from + done + i * page, (size_t)((run - i) * page));
             i = run;
         }
         done += pages * page;
@@ -1245,4 +1258,11 @@ int mm_fork_copy(const MmSpace *child, const MmSpace *parent) {
     }
     if (memory->stack.size) return fork_region(child, parent, memory->stack, 1);
     return 0;
+}
+
+void mm_reset(const MmSpace *space) {
+    if (!space || !space->memory) return;
+    guest_memory_lazy_drop_all(space->memory);
+    mm_unmap(space, space->low, space->high - space->low);
+    space->memory->stack = (GuestRegion){0};
 }

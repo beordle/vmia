@@ -40,6 +40,8 @@
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
 #include "core/tty/pty.h"
+#include "core/snapshot/session_coord.h"
+#include "core/fs/binfmt_misc.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -84,6 +86,10 @@ struct Instance {
     // The GPU (core/gpu/virtgpu.h), host state of this process that the worker made: NULL where the
     // instance has none, and then there is no /dev/dri.
     struct KernelGpu *gpu;
+    // Audio playback device (/dev/dsp, core/audio/dsp.h): NULL where the instance has none.
+    struct KernelAudio *audio;
+    // Transactional cloud workspace (core/fs/cloudfs.h): NULL where none is attached.
+    struct KernelCloudFs *workspace;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
     // One operation on the instance's loopback network (core/net/loopback.h), which the
@@ -109,6 +115,7 @@ struct Instance {
     // memory they all map.
     KernelChannels *channels;
     KernelMountSpace *mounts;
+    KernelBinfmtMisc *binfmt;
     KernelFuseShared *fuse;
     // This process's opens of /dev/fuse (core/fs/fuse/dev.h), which the listener of its view of
     // the channels wakes. NULL: the device does not open.
@@ -135,9 +142,6 @@ struct Instance {
     int (*hold_handle)(Instance *instance, int64_t handle, int64_t *id);
     int (*fetch_handle)(Instance *instance, int64_t id, int release, int64_t *out);
     int (*release_handle)(Instance *instance, int64_t id);
-    // A native transport that can outlive any one worker. The returned lifetime
-    // handle may be inherited. On its last close the broker drops the retained transport.
-    int (*hold_guarded_handle)(Instance *instance, int64_t handle, int64_t *id, int64_t *lifetime);
     // Makes `handle`, a host handle this process owns (what import_handle and fetch_handle give),
     // an open file of the host's own kind (GUEST_FILE_NATIVE) with open flags `kflags` (KOPEN_*:
     // the access mode and status flags): what FUSE passthrough does its I/O with
@@ -196,6 +200,8 @@ struct Instance {
     KernelSharedFifos *fifos;
     // Its pseudo-terminals (core/tty/pty.h).
     KernelPtyArea *ptys;
+    // Multi-host-process snapshot session coordinator (core/snapshot/session_coord.h).
+    KernelSnapshotCoord *snapshot_coord;
     // This process's view of the instance's perf events (core/perf/perf.h).
     KernelPerf *perf;
     const KernelFifoInodeOps *fifo_inodes;
@@ -257,6 +263,7 @@ typedef struct {
     KernelWakePoint dns_settled; // transient, as the wake area
     KernelChannelArea channels;
     KernelMountSpace mounts;
+    KernelBinfmtMisc binfmt;
     KernelFuseShared fuse;
     KernelWakeArea wake;
     KernelWakePoint task_exits; // transient, as the wake area
@@ -281,6 +288,7 @@ typedef struct {
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
     KernelCodeShare code_share; // host state too: the engine's shared translations (core/instance/code_share.h)
     KernelSysvArea sysv;        // System V IPC (core/ipc/sysvipc.h)
+    KernelSnapshotCoord snapshot_coord; // transient: multi-host-process checkpoint/restore coordinator
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
     // Last so a Windows instance can commit everything before the pipe buffers at startup.
