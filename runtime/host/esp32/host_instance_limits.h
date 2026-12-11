@@ -77,4 +77,15 @@
 #define HOST_SYSV_WAITERS 16
 #define HOST_SYSV_WAKES 16
 
+// Keep Binder's tables small on a host with 8 MiB of PSRAM.
+#define HOST_BINDER_PROCS 4
+#define HOST_BINDER_NODES 8
+#define HOST_BINDER_REFS 16
+#define HOST_BINDER_EVENTS 16
+#define HOST_BINDER_TRANSACTIONS 2
+#define HOST_BINDER_PAYLOAD (4 * 1024)
+#define HOST_BINDER_FDS 4
+#define HOST_BINDER_THREADS 8
+#define HOST_ASHMEM_RANGES 16
+
 #endif

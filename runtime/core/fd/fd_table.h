@@ -60,6 +60,9 @@ enum {
     GUEST_ASYNC_ENABLE = 4,
 };
 
+struct MmSource;
+typedef int64_t (*KernelFileMap)(void *context, const uint64_t args[6], const struct MmSource *source);
+
 typedef struct KernelFileOps {
     // Who shares the object (core/scope.h). Every table sets it.
     KernelScope scope;
@@ -154,6 +157,10 @@ typedef struct KernelFileOps {
     int64_t (*getdents)(void *obj, void *buf, size_t capacity);
     int (*ftruncate)(void *obj, int64_t length);
     int64_t (*ioctl)(void *obj, uint32_t req, void *arg);
+    // Device ioctls whose arguments are immediate values or refer to other guest addresses.
+    int64_t (*ioctl_guest)(void *obj, const struct GuestMemory *memory, uint32_t request, uint64_t argument);
+    // A device mapping that needs to validate protections or retain a view of the backing.
+    int64_t (*mmap)(void *obj, const uint64_t args[6], KernelFileMap map, void *context);
     // A terminal whose job control the process table keeps (core/task/sys_process.h, "Terminals"): its
     // id there, the same in every process that opens it and never 0, and whether this end is a
     // pseudo-terminal's master (*master). 0 for any other file. Optional.

@@ -1180,6 +1180,7 @@ static int64_t map_managed_guest(const uint64_t args[6]) {
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(&space, args, NULL);
     const GuestFdResource *resource = guest_fd_get(&current()->files, (int)(uint32_t)args[4]);
     if (!resource) return -LINUX_EBADF;
+    if (resource->ops && resource->ops->mmap) return resource->ops->mmap(resource->metadata, args, managed_map, &space);
     if (kernel_tmpfs_is_memfd(resource)) return kernel_tmpfs_memfd_map(resource, args, managed_map, &space);
     const void *pack_bytes;
     size_t pack_size;
@@ -1352,12 +1353,17 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
                 (mseals & (DARWIN_SEAL_WRITE | DARWIN_SEAL_FUTURE_WRITE)))
                 return -LINUX_EPERM;
         }
+        if (source) {
+            unsigned requested = guest_permissions(args[2]) & (args[2] & 1 ? ~0u : ~(unsigned)GUEST_READ);
+            if (requested & source->forbidden_access) return -LINUX_EACCES;
+            mapping.restrictions = (source->forbidden_access << GUEST_MAY_NOT_SHIFT) | source->mapping_flags;
+        }
         if (is_shared && (acc == O_RDONLY || (source && source->shared_no_write)))
-            mapping.restrictions = GUEST_SHARED_NO_WRITE;
+            mapping.restrictions |= GUEST_SHARED_NO_WRITE;
     }
 
     if (is_fixed_noreplace && !mm_range_free(current()->memory, args[0], size)) return -LINUX_EEXIST;
-    if (source && is_shared && current()->memory->objects) {
+    if (source && is_shared && source->object.kind != KERNEL_OBJECT_NONE && current()->memory->objects) {
         int error = kernel_object_get(current()->memory->objects, &source->object, &mapping.object);
         if (error) return error;
     }
@@ -1415,6 +1421,8 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
 static int64_t map_guest(GuestFdTable *files, const uint64_t args[6]) {
     const GuestFdResource *resource = args[3] & LINUX_MAP_ANONYMOUS ? NULL :
                                       guest_fd_get(files, (int)(uint32_t)args[4]);
+    if (resource && resource->ops && resource->ops->mmap)
+        return resource->ops->mmap(resource->metadata, args, map_guest_backing, files);
     if (resource && kernel_tmpfs_is_memfd(resource))
         return kernel_tmpfs_memfd_map(resource, args, map_guest_backing, files);
     return map_guest_backing(files, args, NULL);
@@ -1468,7 +1476,11 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         uint64_t to = high < end ? high : end;
         if (low < from) updated[used++] = region_slice(region, low, from - low);
         if (change == MEMORY_PROTECT) {
-            if ((protection & 2) && (region.permissions & GUEST_SHARED_NO_WRITE)) {
+            unsigned access = guest_permissions(protection);
+            unsigned requested = access & (protection & 1 ? ~0u : ~(unsigned)GUEST_READ);
+            unsigned forbidden = requested << GUEST_MAY_NOT_SHIFT;
+            if (access & GUEST_WRITE) forbidden |= GUEST_SHARED_NO_WRITE;
+            if (region.permissions & forbidden) {
                 free(updated);
                 return -LINUX_EACCES;
             }

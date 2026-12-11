@@ -675,6 +675,11 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
     unsigned permissions = guest_permissions(protection) | (anonymous ? GUEST_ANONYMOUS : 0) |
                            (type == MAP_PRIVATE ? 0 : GUEST_SHARED) | (flags & MAP_LOCKED ? GUEST_LOCKED : 0) |
                            memory->default_flags;
+    if (source) {
+        unsigned requested = guest_permissions(protection) & (protection & 1 ? ~0u : ~(unsigned)GUEST_READ);
+        if (requested & source->forbidden_access) return -LINUX_EACCES;
+        permissions |= (source->forbidden_access << GUEST_MAY_NOT_SHIFT) | source->mapping_flags;
+    }
     if ((permissions & GUEST_SHARED) && source && source->shared_no_write) {
         if (permissions & GUEST_WRITE) return -LINUX_EPERM;
         permissions |= GUEST_SHARED_NO_WRITE;
@@ -735,7 +740,10 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     int stack = stack_overlap(memory, start, size);
     if (stack < 0) return -LINUX_EINVAL;
     unsigned permissions = guest_permissions(protection);
-    if ((permissions & GUEST_WRITE) && touches(memory, start, size, GUEST_SHARED_NO_WRITE)) return -LINUX_EACCES;
+    unsigned requested = permissions & (protection & 1 ? ~0u : ~(unsigned)GUEST_READ);
+    unsigned forbidden = requested << GUEST_MAY_NOT_SHIFT;
+    if (permissions & GUEST_WRITE) forbidden |= GUEST_SHARED_NO_WRITE;
+    if (forbidden && touches(memory, start, size, forbidden)) return -LINUX_EACCES;
     exec_invalidate(space->memory, start, (size_t)size);
     int error = space->host->protect(space, start, size, mm_host_access(permissions));
     if (error) return error;

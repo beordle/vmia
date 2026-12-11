@@ -433,6 +433,9 @@ static void node_unref(KernelTmpFs *fs, uint32_t index) {
     if (!index) return;
     Node *node = node_at(fs, index);
     if (--node->refcount > 0) return;
+    if (node->ashmem)
+        for (unsigned i = 0; i < KERNEL_ASHMEM_RANGES; ++i)
+            if (fs->store->ashmem_ranges[i].node == index) fs->store->ashmem_ranges[i].node = 0;
     if (node_mapped(fs, node)) {
         node->next_free = fs->store->mapped_only;
         fs->store->mapped_only = index;
@@ -841,6 +844,7 @@ static int64_t file_pread_locked(TmpFile *file, void *buffer, size_t length, int
     if (is_directory(node)) return -LINUX_EISDIR;
     if (!is_type(node, MODE_REGULAR)) return -LINUX_EINVAL;
     if (!length) return 0;
+    if (node->ashmem && !node->object) return -LINUX_EBADF;
     touch_atime(node);
     if ((uint64_t)offset >= node->size) return 0;
     uint64_t available = node->size - (uint64_t)offset;
@@ -858,6 +862,7 @@ static int64_t file_pwrite_locked(TmpFile *file, const void *buffer, size_t leng
     Node *node = node_at(fs, file->node);
     if (is_directory(node)) return -LINUX_EISDIR;
     if (!is_type(node, MODE_REGULAR)) return -LINUX_EINVAL;
+    if (node->ashmem) return -LINUX_EINVAL;
     if (!length) return 0;
     if ((uint64_t)offset > (uint64_t)INT64_MAX - length) return -LINUX_EFBIG;
     uint64_t end = (uint64_t)offset + length;
@@ -940,7 +945,9 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
     const Node *node = node_at(file->fs, file->node);
     int64_t size = (int64_t)node->size, next = -1;
     int64_t result = -LINUX_EINVAL;
-    if (is_directory(node) && whence != SET && whence != CURRENT) {
+    if (node->ashmem && !node->object) {
+        result = -LINUX_EBADF;
+    } else if (is_directory(node) && whence != SET && whence != CURRENT) {
         result = -LINUX_EINVAL;
     } else if (whence == DATA || whence == HOLE) {
         result = next = kernel_seek_data_hole(size, offset, whence);
@@ -1001,7 +1008,8 @@ static int file_ftruncate(void *object, int64_t length) {
     if (length < 0 || !writable(file)) return -LINUX_EINVAL;
     lock(file->fs);
     Node *node = node_at(file->fs, file->node);
-    int error = is_directory(node)                ? -LINUX_EISDIR
+    int error = node->ashmem ? -LINUX_EINVAL
+                : is_directory(node) ? -LINUX_EISDIR
                 : !is_type(node, MODE_REGULAR) ? -LINUX_EINVAL
                 : (((uint64_t)length < node->size && (node->seals & SEAL_SHRINK)) ||
                    ((uint64_t)length > node->size && (node->seals & SEAL_GROW))) ? -LINUX_EPERM
@@ -1014,7 +1022,8 @@ static int file_ftruncate(void *object, int64_t length) {
 static int file_stat(void *object, KernelStat *out) {
     TmpFile *file = object;
     lock(file->fs);
-    fill_stat(file->fs, file->node, out);
+    if (node_at(file->fs, file->node)->ashmem) kernel_ashmem_stat(out);
+    else fill_stat(file->fs, file->node, out);
     unlock(file->fs);
     return 0;
 }
@@ -1133,6 +1142,20 @@ int64_t kernel_tmpfs_memfd_map(const GuestFdResource *resource, const uint64_t a
     uint64_t identity;
     MmSource source = {.writable = writable(file)};
     int sealed = (node->seals & (SEAL_WRITE | SEAL_FUTURE_WRITE)) != 0;
+    if (node->ashmem) {
+        uint64_t page = kernel_current && kernel_current->process->memory
+                      ? kernel_current->process->memory->page_size : 4096;
+        uint64_t limit = (node->size + page - 1) & ~(page - 1);
+        if (!node->size || end > limit || (args[2] & ~(uint64_t)(node->ashmem & 7))) {
+            int error = node->size && end <= limit ? -LINUX_EPERM : -LINUX_EINVAL;
+            unlock(fs);
+            return error;
+        }
+        sealed = !(node->ashmem & 2);
+        source.forbidden_access = (node->ashmem & 1 ? 0 : GUEST_READ) |
+                                  (node->ashmem & 2 ? 0 : GUEST_WRITE) |
+                                  (node->ashmem & 4 ? 0 : GUEST_EXEC);
+    }
     source.shared_no_write = shared && (!source.writable || sealed);
     int64_t result;
     if (shared && (args[2] & 2u) && !source.writable) result = -LINUX_EACCES;
@@ -1156,7 +1179,8 @@ static int64_t file_fcntl(void *object, uint32_t command, uint64_t argument) {
     lock(file->fs);
     Node *node = node_at(file->fs, file->node);
     int64_t result = -LINUX_EINVAL;
-    if (node->memfd && command == GET_SEALS) result = node->seals;
+    if (node->ashmem) result = -LINUX_EINVAL;
+    else if (node->memfd && command == GET_SEALS) result = node->seals;
     else if (node->memfd) {
         unsigned add = (unsigned)argument;
         if ((add & SEAL_EXEC) && (node->mode & 0111)) add |= SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_FUTURE_WRITE;
@@ -1178,7 +1202,7 @@ static int file_describe(void *object, char *out, size_t capacity) {
     lock(fs);
     const Node *node = node_at(fs, file->node);
     const char *label = node->memfd ? entry_at(fs, node->entry)->name : NULL;
-    int length = !label ? -1
+    int length = node->ashmem ? snprintf(out, capacity, "/dev/ashmem") : !label ? -1
                  : node->sysv ? snprintf(out, capacity, "/%s (deleted)", label)
                               : snprintf(out, capacity, "/memfd:%s (deleted)", label);
     unlock(fs);
@@ -1276,6 +1300,10 @@ static int file_snapshot(void *object, SnapshotWriter *out) {
     TmpFile *file = object;
     KernelTmpFs *fs = file->fs;
     lock(fs);
+    if (node_at(fs, file->node)->ashmem) {
+        unlock(fs);
+        return -LINUX_ENOTSUP;
+    }
     snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_TMPFS);
     snapshot_put_string(out, mount_of(fs)->name);
     snapshot_put_u64(out, node_at(fs, file->node)->ino);
@@ -1327,6 +1355,161 @@ static int file_reopen(void *object, uint64_t flags, GuestFdResource *out);
 static unsigned file_atomic_position(void *object) {
     (void)object;
     return KERNEL_POSITION_ATOMIC;
+}
+
+// Legacy ashmem uses immediate arguments for size and the protection mask.
+enum {
+    ASHMEM_SET_NAME = 0x41007701, ASHMEM_GET_NAME = 0x81007702,
+    ASHMEM_SET_SIZE = 0x40087703, ASHMEM_GET_SIZE = 0x7704,
+    ASHMEM_SET_PROT = 0x40087705, ASHMEM_GET_PROT = 0x7706,
+    ASHMEM_PIN = 0x40087707, ASHMEM_UNPIN = 0x40087708,
+    ASHMEM_GET_PIN_STATUS = 0x7709, ASHMEM_PURGE = 0x770a,
+};
+
+void kernel_ashmem_stat(KernelStat *out) {
+    *out = (KernelStat){.ino = KERNEL_ASHMEM_INO, .mode = 0020666u, .nlink = 1,
+                         .rdev_major = 10, .rdev_minor = KERNEL_ASHMEM_MINOR,
+                         .rdev = (10 << 8) | KERNEL_ASHMEM_MINOR, .blksize = 4096};
+}
+
+static KernelAshmemRange *ashmem_unused_range(KernelTmpStore *store) {
+    for (unsigned i = 0; i < KERNEL_ASHMEM_RANGES; ++i)
+        if (!store->ashmem_ranges[i].node) return &store->ashmem_ranges[i];
+    return NULL;
+}
+
+static int ashmem_unpin(KernelTmpStore *store, uint32_t node, uint64_t start, uint64_t end) {
+    KernelAshmemRange *slot = ashmem_unused_range(store);
+    unsigned purged = 0;
+    for (unsigned i = 0; i < KERNEL_ASHMEM_RANGES; ++i) {
+        KernelAshmemRange *range = &store->ashmem_ranges[i];
+        if (range->node != node || range->start >= end || range->end <= start) continue;
+        if (range->start <= start && range->end >= end) return 0;
+        if (range->start < start) start = range->start;
+        if (range->end > end) end = range->end;
+        purged |= range->purged;
+        slot = range;
+        range->node = 0;
+    }
+    if (!slot) return -LINUX_ENOSPC;
+    *slot = (KernelAshmemRange){.start = start, .end = end, .node = node, .purged = purged};
+    return 0;
+}
+
+static int ashmem_pin(KernelTmpStore *store, uint32_t node, uint64_t start, uint64_t end, bool status_only) {
+    unsigned purged = 0;
+    for (unsigned i = 0; i < KERNEL_ASHMEM_RANGES; ++i) {
+        KernelAshmemRange *range = &store->ashmem_ranges[i];
+        if (range->node != node || range->start >= end || range->end <= start) continue;
+        if (status_only) return 0;
+        purged |= range->purged;
+        if (range->start < start && range->end > end) {
+            KernelAshmemRange *unused = ashmem_unused_range(store);
+            if (!unused) return -LINUX_ENOSPC;
+            *unused = *range;
+            unused->start = end;
+            range->end = start;
+        } else if (range->start < start) {
+            range->end = start;
+        } else if (range->end > end) {
+            range->start = end;
+        } else {
+            range->node = 0;
+        }
+    }
+    return status_only ? 1 : (int)purged;
+}
+
+static int64_t ashmem_purge(KernelTmpFs *fs, uint64_t page) {
+    uint64_t count = 0;
+    for (unsigned i = 0; i < KERNEL_ASHMEM_RANGES; ++i) {
+        KernelAshmemRange *range = &fs->store->ashmem_ranges[i];
+        if (!range->node || range->purged) continue;
+        Node *node = node_at(fs, range->node);
+        uint64_t end = range->end < node->size ? range->end : node->size;
+        unsigned char *view;
+        int error = view_of(fs, range->node, end, &view);
+        if (error) return error;
+        memset(view + range->start, 0, (size_t)(end - range->start));
+        publish(fs, range->node, range->start, end - range->start);
+        range->purged = 1;
+        count += (range->end - range->start) / page;
+    }
+    return (int64_t)count;
+}
+
+bool kernel_ashmem_file(const GuestFdResource *resource) {
+    if (resource->ops != &file_ops) return false;
+    TmpFile *file = resource->metadata;
+    lock(file->fs);
+    bool ashmem = node_at(file->fs, file->node)->ashmem != 0;
+    unlock(file->fs);
+    return ashmem;
+}
+
+int64_t kernel_ashmem_ioctl(const GuestFdResource *resource, const GuestMemory *memory,
+                            uint32_t request, uint64_t argument) {
+    TmpFile *file = resource->metadata;
+    KernelTmpFs *fs = file->fs;
+    lock(fs);
+    Node *node = node_at(fs, file->node);
+    char *name = entry_at(fs, node->entry)->name;
+    int64_t result = 0;
+    switch (request) {
+    case ASHMEM_SET_NAME: {
+        char label[256] = {0};
+        if (node->object) result = -LINUX_EINVAL;
+        else {
+            result = guest_copy_in(memory, argument, label, sizeof(label));
+            if (!result) {
+                memcpy(name, label, sizeof(label) - 1);
+                name[sizeof(label) - 1] = 0;
+            }
+        }
+        break;
+    }
+    case ASHMEM_GET_NAME: {
+        const char *label = *name ? name : "dev/ashmem";
+        result = guest_copy_out(memory, argument, label, strlen(label) + 1);
+        break;
+    }
+    case ASHMEM_SET_SIZE:
+        if (node->object || argument > INT64_MAX) result = -LINUX_EINVAL;
+        else node->size = argument;
+        break;
+    case ASHMEM_GET_SIZE:
+        result = (int64_t)node->size;
+        break;
+    case ASHMEM_SET_PROT:
+        if (argument & ~(uint64_t)(node->ashmem & 7)) result = -LINUX_EINVAL;
+        else node->ashmem = (uint8_t)(8 | argument);
+        break;
+    case ASHMEM_GET_PROT:
+        result = node->ashmem & 7;
+        break;
+    case ASHMEM_PIN: case ASHMEM_UNPIN: case ASHMEM_GET_PIN_STATUS: {
+        uint32_t range[2];
+        uint64_t page = memory->page_size, end = (node->size + page - 1) & ~(page - 1);
+        if (!node->object) result = -LINUX_EINVAL;
+        else if (guest_copy_in(memory, argument, range, sizeof(range))) result = -LINUX_EFAULT;
+        else if (((range[0] | range[1]) & (page - 1)) || range[0] >= end || range[1] > end - range[0])
+            result = -LINUX_EINVAL;
+        else {
+            uint64_t to = range[1] ? (uint64_t)range[0] + range[1] : end;
+            result = request == ASHMEM_UNPIN ? ashmem_unpin(fs->store, file->node, range[0], to)
+                   : ashmem_pin(fs->store, file->node, range[0], to, request == ASHMEM_GET_PIN_STATUS);
+        }
+        break;
+    }
+    case ASHMEM_PURGE:
+        result = !kernel_current || !kernel_cred_capable(&kernel_current->cred, KERNEL_CAP_SYS_ADMIN)
+               ? -LINUX_EPERM : ashmem_purge(fs, memory->page_size);
+        break;
+    default:
+        result = -LINUX_ENOTTY;
+    }
+    unlock(fs);
+    return result;
 }
 
 static const KernelFileOps file_ops = {
@@ -2039,6 +2222,33 @@ int kernel_tmpfs_attach_as(KernelTmpFs *fs, Instance *instance, const char *name
     return 0;
 }
 
+int kernel_ashmem_open(Instance *instance, unsigned flags, KernelOpened *out) {
+    if (!instance || !instance->tmpfs || !instance->tmpfs_rights_views) return -LINUX_ENODEV;
+    KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
+    lock(&view);
+    int mount = find_mount(&view, "/dev/shm", 1, 0, NULL);
+    int error = mount < 0 ? mount : 0;
+    if (!error) {
+        KernelTmpFs *fs = &instance->tmpfs_rights_views[mount];
+        if (!fs->store) {
+            *fs = view;
+            fs->mount = (uint32_t)mount;
+        }
+        uint32_t index = node_new(fs, (uint32_t)mount + 1, MODE_REGULAR | 0666, 0, NULL);
+        if (!index) error = -LINUX_ENOSPC;
+        else {
+            Node *node = node_at(fs, index);
+            node->memfd = 1;
+            node->ashmem = 8 | 7;
+            node->entry = entry_new(fs, root_of(fs), "");
+            error = node->entry ? file_new(fs, index, 0, flags, out) : -LINUX_ENOSPC;
+            node_unref(fs, index);
+        }
+    }
+    unlock(&view);
+    return error;
+}
+
 int kernel_tmpfs_memfd_create(Instance *instance, GuestFdTable *files, const GuestMemory *memory,
                               uint64_t address, uint32_t flags) {
     if (flags & ~(MEMFD_CLOEXEC | MEMFD_ALLOW_SEALING | MEMFD_NOEXEC_SEAL | MEMFD_EXEC) ||
@@ -2377,6 +2587,7 @@ static int all_zero(const unsigned char *bytes, size_t size) {
 
 static int put_node(KernelTmpFs *fs, SnapshotWriter *out, uint32_t index) {
     const Node *node = node_at(fs, index);
+    if (node->ashmem) return -LINUX_ENOTSUP;
     snapshot_put_u64(out, node->ino);
     snapshot_put_u32(out, node->mode | (node->memfd ? SNAPSHOT_MEMFD : 0));
     snapshot_put_u32(out, node->uid);

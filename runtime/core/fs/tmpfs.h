@@ -30,6 +30,7 @@
 #include "../types.h"
 #include "core/event/waiter.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 
 struct Instance;
@@ -40,6 +41,10 @@ struct GuestMemory;
 
 #include "core/instance/instance_limits.h"
 #include "core/instance/slot_pool.h"
+
+#ifndef HOST_ASHMEM_RANGES
+#define HOST_ASHMEM_RANGES 1024
+#endif
 
 #ifndef HOST_TMPFS_NODES
 #define HOST_TMPFS_NODES 16384
@@ -58,7 +63,8 @@ enum {
     KERNEL_TMPFS_MOUNTS = 8,
     KERNEL_TMPFS_MOUNT_NAME = 32,
     KERNEL_TMPFS_MAGIC = 0x53504d54, // "TMPS"
-    KERNEL_TMPFS_VERSION = 3,
+    KERNEL_TMPFS_VERSION = 4,
+    KERNEL_ASHMEM_RANGES = HOST_ASHMEM_RANGES,
 };
 
 // A node. Free when `mount` is 0. Indices of other records are index + 1, 0 for none.
@@ -76,6 +82,7 @@ typedef struct {
     uint32_t seals;
     uint8_t memfd;
     uint8_t linkable;        // open(O_TMPFILE) without O_EXCL made it, and no link yet (I_LINKABLE)
+    uint8_t ashmem;          // ashmem protection mask, plus bit 3 when this node is ashmem
     uint8_t sysv;            // a System V shared memory segment's (a memfd too; its label "SYSV%08x")
     KernelObjectId mapping;  // a memfd's shared memory object
     uint64_t ino;            // unique in the store, never reused
@@ -122,6 +129,12 @@ typedef struct {
     KernelTmpFileState state;
 } KernelTmpDescription;
 
+typedef struct {
+    uint64_t start, end;
+    uint32_t node;
+    uint32_t purged;
+} KernelAshmemRange;
+
 typedef struct KernelTmpStore {
     uint32_t magic, version, size, reserved;
     _Atomic uint32_t lock;
@@ -137,6 +150,7 @@ typedef struct KernelTmpStore {
     KernelTmpEntryRecord entries[KERNEL_TMPFS_ENTRIES];
     KERNEL_SLOT_POOL_STORAGE(description_pool, KERNEL_TMPFS_DESCRIPTIONS);
     KernelTmpDescription descriptions[KERNEL_TMPFS_DESCRIPTIONS];
+    KernelAshmemRange ashmem_ranges[KERNEL_ASHMEM_RANGES];
 } KernelTmpStore;
 
 // Formats zeroed memory as an empty store: it touches only the header, so that the records cost
@@ -199,6 +213,12 @@ void kernel_tmpfs_rights_destroy(struct Instance *instance);
 
 int kernel_tmpfs_memfd_create(struct Instance *instance, GuestFdTable *files, const struct GuestMemory *memory,
                               uint64_t name, uint32_t flags);
+enum { KERNEL_ASHMEM_INO = 120, KERNEL_ASHMEM_MINOR = 60 };
+void kernel_ashmem_stat(KernelStat *out);
+bool kernel_ashmem_file(const GuestFdResource *resource);
+int64_t kernel_ashmem_ioctl(const GuestFdResource *resource, const struct GuestMemory *memory,
+                            uint32_t request, uint64_t argument);
+int kernel_ashmem_open(struct Instance *instance, unsigned flags, KernelOpened *out);
 int kernel_tmpfs_is_memfd(const GuestFdResource *resource);
 // An unnamed, sealed regular file of the instance's tmpfs that holds `size` bytes of `text`, open
 // with status flags `flags` (read-only, say: the bytes are in it already) at `offset`, whose open

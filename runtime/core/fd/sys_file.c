@@ -1681,6 +1681,31 @@ static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const ui
     }
 }
 
+static void release_file(void *file);
+
+// A parked device ioctl keeps its original description even if another thread
+// closes or reuses its descriptor while the ioctl is asleep.
+static const char ioctl_park_tag;
+
+static int64_t device_ioctl(GuestFileDescription *description, const GuestMemory *memory,
+                             uint32_t request, uint64_t argument) {
+    KernelTask *task = kernel_current;
+    const GuestFdResource *resource = guest_file_resource(description);
+    int was_open = kernel_park_open(task);
+    if (kernel_park_may(task)) {
+        int error = kernel_park_keep(task, guest_file_retain(description), release_file, &ioctl_park_tag);
+        if (error) {
+            kernel_park_close(task, was_open);
+            guest_file_release(description);
+            return error;
+        }
+    }
+    int64_t result = resource->ops->ioctl_guest(resource->metadata, memory, request, argument);
+    kernel_park_close(task, was_open);
+    guest_file_release(description);
+    return result;
+}
+
 static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     // Requests passed to the file, with the size and direction of their argument in guest memory.
     // A size of 0 is a request whose argument is a value, which the file gets as a uint64_t.
@@ -1711,11 +1736,13 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         {KERNEL_NS_GET_USERNS, 0, 0}, {KERNEL_NS_GET_PARENT, 0, 0},
         {KERNEL_NS_GET_NSTYPE, 0, 0}, {KERNEL_NS_GET_OWNER_UID, 4, 1},
     };
+    uint32_t request = (uint32_t)args[1];
+    GuestFileDescription *parked = kernel_current ? kernel_park_reclaim(kernel_current, &ioctl_park_tag) : NULL;
+    if (parked) return device_ioctl(parked, memory, request, args[2]);
     int fd = (int)args[0];
     const GuestFdResource *resource = guest_fd_get(files->table, fd);
     int current = opened_file_flags(resource);
     if (current < 0) return current;
-    uint32_t request = (uint32_t)args[1];
     switch (request) {
     case KERNEL_FIOCLEX: return guest_fd_set_flags(files->table, fd, GUEST_FD_CLOEXEC);
     case KERNEL_FIONCLEX: return guest_fd_set_flags(files->table, fd, 0);
@@ -1736,6 +1763,11 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         return set_open_flags(resource, flags);
     }
     }
+    if (resource->ops && resource->ops->ioctl_guest) {
+        GuestFileDescription *description = guest_fd_acquire(files->table, fd);
+        return description ? device_ioctl(description, memory, request, args[2]) : -LINUX_EBADF;
+    }
+    if (kernel_ashmem_file(resource)) return kernel_ashmem_ioctl(resource, memory, request, args[2]);
     if (kernel_camera_file(resource)) return kernel_camera_ioctl(resource, memory, request, args[2]);
     if (kernel_audio_file(resource)) return kernel_audio_ioctl(resource, memory, request, args[2]);
     if (kernel_gpu_file(resource)) {

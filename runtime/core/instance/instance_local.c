@@ -115,7 +115,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .fifos = &shared->fifos, .ptys = &shared->ptys,
                      .snapshot_coord = &shared->snapshot_coord, .fifo_inodes = &kernel_tmpfs_fifo_inodes,
                      .pipe_payloads = &shared->pipe_payloads, .inet_sockets = &shared->inet_sockets,
-                     .camera = &shared->camera, .uevents = &shared->uevents,
+                     .camera = &shared->camera, .binder = &shared->binder, .uevents = &shared->uevents,
                      .netlink = &shared->netlink},
         .shared = shared,
         .dns_map = {.apply = local_dns_map},
@@ -253,6 +253,7 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     if (instance->channels) kernel_channel_process_gone(instance->channels, pid, host);
     kernel_lease_process_gone(instance->leases, instance->processes, pid);
     kernel_fuse_process_gone(instance, pid);
+    kernel_binder_process_gone(instance, pid);
     if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
     kernel_futex_shared_process_gone(instance->futexes, pid);
     kernel_objects_process_gone(instance->objects, pid);

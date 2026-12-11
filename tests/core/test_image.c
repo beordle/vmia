@@ -9,6 +9,7 @@
 #include "core/fs/imagefs.h"
 #include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
+#include "core/task/elf_format.h"
 #include "core/task/image.h"
 #include "core/mm/mm.h"
 
@@ -233,7 +234,36 @@ static void copy_file(const char *from, const char *to) {
     kernel_file_bytes_release(&bytes);
 }
 
+// Android 10 executables use an execute-only AArch64 text segment.
+static void executable_only_segment(void) {
+    enum { TEXT_OFFSET = 4096, TEXT_ADDRESS = 0x20000 };
+    unsigned char bytes[TEXT_OFFSET + 4] = {0};
+    ElfHeader header = {
+        .ident = {0x7f, 'E', 'L', 'F', 2, 1, 1},
+        .version = 1, .machine = GUEST_AARCH64, .type = ELF_DYN, .entry = TEXT_ADDRESS,
+        .ehsize = sizeof(header), .phoff = sizeof(header), .phentsize = sizeof(ElfProgramHeader), .phnum = 2,
+    };
+    ElfProgramHeader segments[] = {
+        {.type = PT_LOAD, .flags = GUEST_READ, .vaddr = 0x10000, .filesz = 256, .memsz = 256},
+        {.type = PT_LOAD, .flags = GUEST_EXEC, .offset = TEXT_OFFSET, .vaddr = TEXT_ADDRESS,
+         .filesz = 4, .memsz = 4, .align = 4096},
+    };
+    memcpy(bytes, &header, sizeof(header));
+    memcpy(bytes + header.phoff, segments, sizeof(segments));
+    ElfImage plan;
+    const char *error = elf_plan_executable(bytes, sizeof(bytes), GUEST_AARCH64, &plan);
+    CHECK(error == NULL);
+    if (!error) CHECK_EQ(plan.regions[1].permissions, GUEST_READ | GUEST_EXEC);
+    elf_plan_destroy(&plan);
+
+    segments[1].flags |= GUEST_WRITE;
+    memcpy(bytes + header.phoff, segments, sizeof(segments));
+    CHECK(elf_plan_executable(bytes, sizeof(bytes), GUEST_AARCH64, &plan) != NULL);
+    elf_plan_destroy(&plan);
+}
+
 int main(void) {
+    executable_only_segment();
     setup();
 
     // The first load copies the file once, and the broker holds the copy; the second maps it.
