@@ -133,8 +133,9 @@ typedef struct GuestWindow {
     const struct GuestWindow *(*high_window)(const struct GuestWindow *window, uint64_t guest, uint64_t *base);
     // Hardware-backed guest with 4 KiB pages inside larger host mappings. These entries
     // translate guest addresses for kernel accesses. The vCPU uses its own page tables.
-    const uintptr_t *subpages;
-    uint64_t subpage_base, subpage_low_size;
+    uintptr_t (*subpages)(const void *context, uint64_t guest);
+    uint64_t (*subpage_piece)(const void *context, uint64_t guest, uint64_t size);
+    const void *subpage_context;
 } GuestWindow;
 
 // A chunked window's table entry, GUEST_WINDOW_NO_CHUNK where its page is not made yet. (core/guest.h
@@ -193,14 +194,7 @@ static inline uintptr_t guest_window_paged_access(const GuestWindow *window, uin
 // The host address of guest address `guest`; in a chunked window, one of a chunk the host holds
 // nothing for is not canonical; in a paged one, it is 0.
 static inline uintptr_t guest_window_host(const GuestWindow *window, uint64_t guest) {
-    if (window->subpages) {
-        uint64_t offset = guest - window->subpage_base;
-        if (guest < window->subpage_low_size) offset = guest;
-        else if (offset < window->size) offset += window->subpage_low_size;
-        else return 0;
-        uintptr_t page = window->subpages[offset >> GUEST_WINDOW_PAGE_SHIFT];
-        return page ? page + (offset & ((UINT64_C(1) << GUEST_WINDOW_PAGE_SHIFT) - 1)) : 0;
-    }
+    if (window->subpages) return window->subpages(window->subpage_context, guest);
     if (window->slot) return guest_window_paged_host(window, guest);
     if (!window->delta) return window->base + guest;
     int64_t delta = guest >> GUEST_WINDOW_ADDRESS_BITS ? GUEST_WINDOW_NO_CHUNK
@@ -245,16 +239,7 @@ static inline uint64_t guest_window_paged_run(const GuestWindow *window, uint64_
 // (Chunks with no slot, whose entries are all GUEST_WINDOW_NO_CHUNK, make one piece too: the host has
 // nothing there.)
 static inline uint64_t guest_window_piece(const GuestWindow *window, uint64_t guest, uint64_t size) {
-    if (window->subpages) {
-        const uint64_t page = UINT64_C(1) << GUEST_WINDOW_PAGE_SHIFT;
-        uint64_t bytes = page - (guest & (page - 1));
-        uintptr_t start = guest_window_host(window, guest);
-        // Many guest pages are initially in the same host mapping. Copy contiguous bytes
-        // together, but stop at a replacement or independently mapped page.
-        while (start && bytes < size && guest_window_host(window, guest + bytes) == start + bytes)
-            bytes += page;
-        return bytes < size ? bytes : size;
-    }
+    if (window->subpages) return window->subpage_piece(window->subpage_context, guest, size);
     if (window->slot && size) { // chunks whose slots follow each other, or that have none; pages, where apart
         if (guest >= window->size) {
             if (!window->high_window) return 0;
