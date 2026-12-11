@@ -436,6 +436,11 @@ static void check_epoll_queue_lifetime(void) {
     const GuestFdResource *resource = guest_fd_get(&table, ep);
     KernelObjectId id = {0};
     CHECK(kernel_event_file_id(resource, &id));
+    uint32_t event_slot = kernel_object_slot(&local.objects, id);
+    CHECK(event_slot > 0 && event_slot <= KERNEL_EVENTS);
+    KernelEventRecord *record = event_slot && event_slot <= KERNEL_EVENTS
+                                    ? &shared.events.records[event_slot - 1] : NULL;
+    CHECK(record && kernel_object_same(record->id, id));
     KernelUnixCredentials credentials = {.pid = 1};
     const KernelUnixSendIdentity identity = {.sender = credentials};
     KernelUnix *unix_view = local.instance.unix_sockets;
@@ -461,14 +466,14 @@ static void check_epoll_queue_lifetime(void) {
 
     CHECK_EQ(kernel_unix_pair(unix_view, KERNEL_UNIX_SEQPACKET, &credentials, pair), 0);
     CHECK_EQ(kernel_unix_send(unix_view, pair[0], NULL, &data, 1, 1, &right, 1, &identity, 1024, &wait), 1);
-    uint32_t watch = shared.events.records[id.index].watch_head;
+    uint32_t watch = record ? record->watch_head : 0;
     CHECK(watch != 0);
     CHECK_EQ(guest_fd_close(&table, ep), 0);
     CHECK(kernel_object_live(&local.objects, id));
-    CHECK_EQ(shared.events.records[id.index].watch_head, watch);
+    CHECK(record && record->watch_head == watch);
     kernel_unix_drop(unix_view, pair[1], 1);
     CHECK(!kernel_object_live(&local.objects, id));
-    CHECK_EQ(shared.events.records[id.index].watch_head, 0);
+    CHECK(record && record->watch_head == 0);
     CHECK_EQ(shared.events.watches_free, watch);
     CHECK_EQ(kernel_unix_count(unix_view), 1);
     kernel_unix_drop(unix_view, pair[0], 1);

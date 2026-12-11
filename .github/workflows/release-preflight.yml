@@ -30,3 +30,6 @@ jobs:
       - uses: ./.github/actions/setup-moon-zig
       - name: Run the release baseline
         run: moon run vmia:release-preflight
+      - name: Run the full Linux core suite
+        if: runner.os == 'Linux'
+        run: moon run vmia:unit-core

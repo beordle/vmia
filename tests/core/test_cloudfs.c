@@ -7,7 +7,7 @@
 
 #include "core/fs/cloudfs.h"
 #include "core/linux_errno.h"
-#include "test.h"
+#include "check.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -374,5 +374,5 @@ int main(void) {
     test_commit_crash_and_conflict_fork();
     test_rsync_resumable_and_backpressure();
     test_infinite_disk_eviction_and_statfs();
-    return test_summary("cloudfs");
+    return check_result();
 }
