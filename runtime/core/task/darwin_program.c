@@ -1,4 +1,5 @@
 #include "core/task/program.h"
+#include "abi/darwin/codesign.h"
 #include "abi/darwin/macho.h"
 
 #include <string.h>
@@ -17,6 +18,16 @@ int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program) {
     }
     if (!error) program->darwin_macho = 1;
     return error;
+}
+
+void kernel_program_verify_darwin_signer(KernelProgram *program) {
+    if (!program->darwin_macho || !program->darwin_executable.team_id[0]) return;
+    DarwinCodesignResult verified;
+    const KernelFileBytes *bytes = &program->exec.contents;
+    if (darwin_codesign_verify_arm64_at(bytes->data, bytes->size, program->darwin_executable.slice_offset, &verified)) {
+        memcpy(program->darwin_signer, verified.signer, sizeof(program->darwin_signer));
+        program->darwin_signer_verified = 1;
+    }
 }
 
 static int file_digest_matches(const KernelFileBytes *bytes, const uint8_t measured[SHA256_DIGEST_BYTES]) {

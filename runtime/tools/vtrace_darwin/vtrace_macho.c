@@ -90,6 +90,7 @@ typedef struct {
     uint64_t load_bias;
     uint64_t header_addr;
     uint64_t entry_addr;
+    int arm64e;
     char dylinker[256];
 } LoadedMachO;
 
@@ -197,6 +198,7 @@ static int map_macho_file(const char *path, uint64_t hint_base, LoadedMachO *out
                     }
                 }
                 (void)mprotect(dst, (size_t)seg_len, host_prot(seg->initprot));
+                vtrace_hv_track((uintptr_t)dst, (size_t)seg_len, seg->initprot & VM_PROT_EXECUTE, 0);
                 if (seg->fileoff == 0 && seg->filesize >= sizeof(mh)) {
                     out->header_addr = seg->vmaddr + slide;
                 }
@@ -206,6 +208,7 @@ static int map_macho_file(const char *path, uint64_t hint_base, LoadedMachO *out
     }
 
     out->load_bias = slide;
+    out->arm64e = (mh.cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E;
     if (has_entry_off) out->entry_addr = out->header_addr + entry_off;
     else if (entry_pc) out->entry_addr = entry_pc + slide;
 
@@ -233,6 +236,7 @@ int vtrace_load_program(const char *path, int argc, char **argv, char **envp,
                                     PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (stack_raw == MAP_FAILED) return -1;
     (void)mprotect(stack_raw, VTRACE_PAGE_SIZE, PROT_NONE);
+    vtrace_hv_track((uintptr_t)stack_raw + VTRACE_PAGE_SIZE, VTRACE_STACK_SIZE, 0, 0);
     uint64_t sp = (uintptr_t)(stack_raw + VTRACE_PAGE_SIZE + VTRACE_STACK_SIZE - 64);
 
     // Push strings: apple[], envp[], argv[].
@@ -277,6 +281,7 @@ int vtrace_load_program(const char *path, int argc, char **argv, char **envp,
     *out_entry = dyld_img.entry_addr;
     *out_sp = sp;
     *out_header = main_img.header_addr;
+    g_vtrace.main_arm64e = main_img.arm64e;
     return 0;
 }
 
@@ -320,11 +325,16 @@ static int rebase_v5(unsigned char *segment, size_t size, const unsigned char *i
                 uint64_t modifier = diversity;
                 if (word & (UINT64_C(1) << 50))
                     modifier = ((uintptr_t)location & UINT64_C(0x0000ffffffffffff)) | (diversity << 48);
-                target = sign_cache_pointer(target, modifier, (word >> 51) & 1);
+                if (g_vtrace.opts.use_hv) {
+                    vtrace_hv_queue_pac(location, target, modifier, (word >> 51) & 1);
+                } else {
+                    target = sign_cache_pointer(target, modifier, (word >> 51) & 1);
+                    memcpy(location, &target, sizeof(target));
+                }
             } else {
                 target |= ((word >> 34) & 0xff) << 56;
+                memcpy(location, &target, sizeof(target));
             }
-            memcpy(location, &target, sizeof(target));
             size_t next = (size_t)((word >> 52) & 0x7ff);
             if (!next) break;
             offset += next * sizeof(uint64_t);
@@ -399,6 +409,7 @@ int vtrace_map_shared_cache(uint64_t files_count, uint64_t files_addr,
         if (m->slide_size) {
             const unsigned char *info = region + (m->slide_address - first);
             err = rebase_v5(dst, (size_t)m->size, info, (size_t)m->slide_size, first, (uintptr_t)region, span);
+            vtrace_hv_flush_pac();
             if (err) break;
         }
         if ((m->slide_size || segs[i].fd < 0) &&
@@ -411,6 +422,10 @@ int vtrace_map_shared_cache(uint64_t files_count, uint64_t files_addr,
     if (err) {
         munmap(region, (size_t)span);
     } else {
+        for (size_t i = 0; i < idx; ++i) {
+            const CacheMapping *m = &segs[i].mapping;
+            vtrace_hv_track((uintptr_t)region + m->address - first, (size_t)m->size, m->init_prot & VM_PROT_EXECUTE, 0);
+        }
         g_vtrace.shared_cache_base = (uintptr_t)region;
         g_vtrace.shared_cache_span = span;
     }

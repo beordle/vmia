@@ -773,6 +773,27 @@ static int receive_memory_entry(mach_vm_address_t original, size_t page, int not
     return mach_vm_deallocate(task, alias, page) != KERN_SUCCESS;
 }
 
+static int verify_vm_region_order(size_t page) {
+    unsigned char *base = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (base == MAP_FAILED) return 1;
+    unsigned char *high = base + 3 * page;
+    if (mmap(high, page, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) != high ||
+        mmap(base, page, PROT_READ, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) != base) {
+        munmap(base, 4 * page);
+        return 1;
+    }
+    mach_port_t task = mach_task_self(), object = MACH_PORT_NULL;
+    mach_vm_address_t address = (uintptr_t)base + 8;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info = {0};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    kern_return_t result = mach_vm_region(task, &address, &size, VM_REGION_BASIC_INFO_64,
+                                         (vm_region_info_t)&info, &count, &object);
+    mach_port_deallocate(task, object);
+    munmap(base, 4 * page);
+    return result || address != (uintptr_t)base || size != page || info.protection != VM_PROT_READ;
+}
+
 static int verify_purgable_mapping(size_t page) {
     const mach_port_t task = mach_task_self();
     mach_vm_address_t address = page;
@@ -925,6 +946,7 @@ int main(int argc, char **argv) {
     }
     semaphore_t semaphore;
     mach_port_t task = mach_task_self();
+    if (mach_port_deallocate(task, MACH_PORT_NULL) || mach_port_deallocate(task, MACH_PORT_DEAD)) return 4;
     if (semaphore_create(task, &semaphore, SYNC_POLICY_FIFO, 1) || semaphore_wait(semaphore) ||
         semaphore_destroy(task, semaphore) || semaphore_signal(semaphore) == KERN_SUCCESS) return 4;
 
@@ -955,7 +977,7 @@ int main(int argc, char **argv) {
         getpagesize() != page_size) return 5;
     if (verify_shared_remap((size_t)page_size)) return 5;
     if (verify_guard_mapping((size_t)page_size)) return 6;
-    if (verify_purgable_mapping((size_t)page_size)) return 21;
+    if (verify_purgable_mapping((size_t)page_size) || verify_vm_region_order((size_t)page_size)) return 21;
     if (verify_fixed_replace((size_t)page_size)) return 7;
     if (verify_registered_port()) return 8;
     if (verify_shared_send_wait()) return 22;

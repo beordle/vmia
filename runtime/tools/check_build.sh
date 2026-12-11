@@ -28,6 +28,9 @@
 #    unsigned, catches missing symbols but those of the frameworks zig has no SDK for); the iOS
 #    worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios)
+# I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
+#    pthread and child process writes (Apple Silicon macOS with LLDB and python3). With Zig,
+#    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
 # E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
@@ -128,8 +131,8 @@
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-quick=ABCDEGHVWXLR
-full=ABCDEGHVWXLKSNMRU
+quick=ABCDEGHIVWXLR
+full=ABCDEGHIVWXLKSNMRU
 
 # What a changed path makes the default level check: the first pattern that matches it decides,
 # "*" being the development level (--all-quick) and "-" none. Patterns are the shell's, on paths
@@ -143,6 +146,11 @@ runtime/refactor/*                  -
 .github/*                           -
 tests/elf-runtime/backends.py       U
 tests/elf-runtime/suite.py          U
+tests/elf-runtime/hv_fixed_elf.sh    I
+tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
+tests/elf-runtime/fixtures/darwin_volume_attrs.c I
+tests/elf-runtime/fixtures/darwin_shared_entry.c I
+tests/elf-runtime/fixtures/darwin_authenticated_load.c I
 tests/elf-runtime/*                 -
 tests/perf/*                        -
 tests/apps/*                        -
@@ -159,7 +167,7 @@ runtime/core/*                      *
 runtime/abi/*                       *
 runtime/arch/*.h                    *
 runtime/arch/x86_64/*               CLRVX
-runtime/arch/aarch64/*              BDGX
+runtime/arch/aarch64/*              BDGIX
 runtime/engine/*.h                  *
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/aot/*                VX
@@ -167,6 +175,7 @@ runtime/engine/*                    CLR
 runtime/host/linux/leak_check.*     ALK
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
+runtime/host/darwin/hv_aarch64*      BGI
 runtime/host/darwin/*               BG
 runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
@@ -215,7 +224,7 @@ runtime/embed/esp32/*               Q
 runtime/worker/esp32_*              Q
 tests/external/*                    U
 tests/vdebug/*                      L
-runtime/tools/vtrace_darwin/*       -
+runtime/tools/vtrace_darwin/*       I
 '
 
 # The default level: the letters that the changes since the merge base with CHECK_BASE (default:
@@ -761,6 +770,68 @@ check_R() {
     fi
 }
 
+check_I() {
+    if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
+        skip I "needs Apple Silicon macOS"
+    elif ! command -v lldb >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+        skip I "needs LLDB and python3"
+    elif CC="$cc" bash "$runtime/tools/vtrace_darwin/test_vtrace_darwin.sh" >"$out/I.log" 2>&1; then
+        sed 's/^/    /' "$out/I.log"
+        volume_test=$out/I.volume-attrs
+        darwin_vm=$out/I.worker/vmia
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_volume_attrs.c" -o "$volume_test" &&
+            "$volume_test" &&
+            sh "$runtime/tools/build_macos.sh" "$out/I.worker" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test"
+        } >"$out/I.volume.log" 2>&1; then
+            sed 's/^/    /' "$out/I.volume.log" | tail -n 40
+            fail I "Darwin VFS volume attributes"
+            return
+        fi
+        printf '%s\n' '    Darwin VFS volume attributes: passed on macOS and Shadow'
+        shared_entry=$out/I.shared-entry
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_shared_entry.c" -o "$shared_entry" &&
+            "$shared_entry" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$shared_entry" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --debug window=chunked:8 --debug window-fork=host "$shared_entry"
+        } >"$out/I.shared-entry.log" 2>&1; then
+            sed 's/^/    /' "$out/I.shared-entry.log" | tail -n 40
+            fail I "Darwin shared memory entry"
+            return
+        fi
+        printf '%s\n' '    Darwin shared memory entry: passed on macOS and both Shadow layouts'
+        authenticated_load=$out/I.authenticated-load
+        if ! {
+            xcrun clang -O2 -Wall -Wextra -Werror -march=armv8.3-a "$runtime/../tests/elf-runtime/fixtures/darwin_authenticated_load.c" -o "$authenticated_load" &&
+            "$authenticated_load" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$authenticated_load" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --debug window=chunked:8 "$authenticated_load"
+        } >"$out/I.authenticated-load.log" 2>&1; then
+            sed 's/^/    /' "$out/I.authenticated-load.log" | tail -n 40
+            fail I "Darwin authenticated load"
+            return
+        fi
+        printf '%s\n' '    Darwin authenticated load: passed on macOS and both Shadow layouts'
+        if [ "$(sysctl -n kern.hv_support 2>/dev/null || printf 0)" != 1 ]; then
+            printf '%s\n' '    fixed Linux ELF via HV: skipped (Hypervisor unavailable)'
+        elif ! command -v "$zig" >/dev/null 2>&1; then
+            printf '%s\n' '    fixed Linux ELF via HV: skipped (zig not found)'
+        elif ! ZIG="$zig" sh "$runtime/../tests/elf-runtime/hv_fixed_elf.sh" "$darwin_vm" >"$out/I.hv.log" 2>&1; then
+            sed 's/^/    /' "$out/I.hv.log" | tail -n 40
+            fail I "fixed Linux ELF via HV"
+            return
+        else
+            sed 's/^/    /' "$out/I.hv.log"
+        fi
+        pass I
+    else
+        sed 's/^/    /' "$out/I.log" | tail -n 40
+        fail I "native Darwin tracer"
+    fi
+}
+
 check_P() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip P "needs an x86-64 Linux host"
@@ -950,8 +1021,8 @@ run_stage A B G C D V E W X
 report_stage A B G C D V E W X
 run_stage L K S N M H
 report_stage L K S N M H
-run_stage R Z Q
-report_stage R Z Q
+run_stage R I Z Q
+report_stage R I Z Q
 run_stage P
 report_stage P
 run_stage T
