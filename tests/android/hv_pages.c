@@ -195,6 +195,53 @@ static int check_jit_alias(void) {
     return 0;
 }
 
+static int check_sparse_ranges(void) {
+    const uintptr_t base = UINT64_C(0x3ffffff000);
+    const uintptr_t far = UINT64_C(0x4800000000);
+    const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+    volatile unsigned char *low = mmap((void *)base, 3 * PAGE, PROT_READ | PROT_WRITE, flags, -1, 0);
+    volatile unsigned char *high = mmap((void *)far, PAGE, PROT_READ | PROT_WRITE, flags, -1, 0);
+    CHECK(low == (void *)base && high == (void *)far);
+    low[0] = 1;
+    low[2 * PAGE] = 2;
+    high[0] = 3;
+    CHECK(!mprotect((void *)(base + PAGE), PAGE, PROT_NONE));
+
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        if (low[0] != 1 || low[2 * PAGE] != 2 || high[0] != 3) _exit(1);
+        high[0] = 4;
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(high[0] == 3);
+
+    // Unmapping a sparse span removes its actual translations without walking the hole page by page.
+    CHECK(!munmap((void *)base, far + PAGE - base));
+    high = mmap((void *)far, PAGE, PROT_READ | PROT_WRITE, flags, -1, 0);
+    CHECK(high == (void *)far && high[0] == 0);
+    CHECK(!munmap((void *)far, PAGE));
+    return 0;
+}
+
+static int check_large_reservation(void) {
+    const size_t span = UINT64_C(1) << 38;
+    const int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    unsigned char *range = mmap(NULL, span, PROT_NONE, flags | MAP_NORESERVE, -1, 0);
+    CHECK(range != MAP_FAILED);
+    CHECK(!mprotect(range, PAGE, PROT_READ | PROT_WRITE));
+    CHECK(mmap(range + span - PAGE, PAGE, PROT_READ | PROT_WRITE, flags | MAP_FIXED, -1, 0) ==
+          range + span - PAGE);
+    range[0] = 19;
+    range[span - 1] = 23;
+    CHECK(!madvise(range, PAGE, MADV_DONTNEED));
+    CHECK(range[0] == 0 && range[span - 1] == 23);
+    CHECK(!munmap(range, span));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         // Use the ABI without SA_RESTORER so the handler returns via this image's vDSO.
@@ -210,7 +257,7 @@ int main(int argc, char **argv) {
     if (getpid() == 1) CHECK(!check_init_sigpipe());
     CHECK(!check_interrupted_read(0) && !check_interrupted_read(SA_RESTART));
     CHECK(!check_syscall_preemption() && !check_sleep_preemption());
-    CHECK(!check_fault_registers() && !check_jit_alias());
+    CHECK(!check_fault_registers() && !check_jit_alias() && !check_sparse_ranges() && !check_large_reservation());
     CHECK(getauxval(AT_CLKTCK) == 100 && sysconf(_SC_CLK_TCK) == 100);
     struct rlimit limit;
     CHECK(!getrlimit(RLIMIT_STACK, &limit) && limit.rlim_cur);

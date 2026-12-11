@@ -47,7 +47,10 @@ typedef enum {
     DARWIN_SPACE_SUBPAGES, // independent 4 KiB pages backed by host mappings for HV
 } DarwinSpaceKind;
 
-struct DarwinSubpageBacking;
+// Reserve the final 16 KiB of the hardware VA range for the shared EL1 vectors.
+#define DARWIN_HV_EL0_END ((UINT64_C(1) << GUEST_WINDOW_ADDRESS_BITS) - UINT64_C(16384))
+
+struct DarwinSubpageMappings;
 
 typedef struct DarwinGuestSpace {
     GuestMemory memory; // the guest's memory, as core and the engine see it (memory.window: the window's)
@@ -59,7 +62,7 @@ typedef struct DarwinGuestSpace {
     // What made it, for another like it: a linear window's size, a chunked one's chunks and arena.
     uint64_t size, arena;
     unsigned shift;
-    struct DarwinSubpageBacking **subpage_backings;
+    struct DarwinSubpageMappings *subpage_mappings;
     DarwinAdvice advice; // the host files of its private file mappings (guest_advice.h)
     // The process can be snapshotted (snapshot_gate.h): without a window, its position-independent
     // programs go in the checkpoint reservation (darwin_space_fit). Its worker's to set.

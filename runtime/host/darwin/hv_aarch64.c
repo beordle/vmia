@@ -161,7 +161,7 @@ const DebugOptionInfo hv_aarch64_debug_options[] = {
 //   [0x400000000 + slot * 8 GiB, +8 GiB)       : per-process guest RAM (up to 120 concurrent procs)
 //
 // Each guest process has its own TTBR0_EL1 and ASID. The 4 KiB mode also
-// supports mappings below 4 GiB and relocates its high arena at exec.
+// supports sparse mappings across this VA range and relocates its mmap arena at exec.
 
 enum {
     HV_PAGE_SIZE = 16384,   // Hypervisor.framework Stage-2 mapping alignment
@@ -173,7 +173,8 @@ enum {
 };
 
 static const uint64_t HV_GUEST_VA_SIZE = UINT64_C(8) << 30;
-static const uint64_t HV_EL1_BASE = UINT64_C(0x200000000);
+static const uint64_t HV_EL1_VA = DARWIN_HV_EL0_END;
+static const uint64_t HV_EL1_IPA = UINT64_C(0x200000000);
 static const uint64_t HV_PT_IPA_BASE = UINT64_C(0x200004000);
 static const uint64_t HV_PROC_IPA_BASE = UINT64_C(0x400000000);
 static const uint64_t HV_PROC_IPA_STRIDE = UINT64_C(8) << 30;
@@ -446,28 +447,37 @@ static uint64_t next_tlb_generation(void) {
     return atomic_fetch_add_explicit(&hv.tlb_generation, 1, memory_order_relaxed) + 1;
 }
 
+// Walk only populated page-table branches, even for a munmap across a large unmapped hole.
+static int pt_unmap_locked(HvProcess *proc, uint64_t *table, unsigned shift, uint64_t start, uint64_t end) {
+    unsigned page_shift = pt_page_shift(proc), index_bits = page_shift - 3;
+    uint64_t span = UINT64_C(1) << shift, index_mask = (UINT64_C(1) << index_bits) - 1;
+    uint64_t address_mask = pt_address_mask(proc);
+    int changed = 0;
+    for (uint64_t at = start & ~(span - 1); at < end; at += span) {
+        uint64_t *entry = &table[(at >> shift) & index_mask];
+        if (!(*entry & PTE_VALID)) continue;
+        uint64_t ipa = *entry & address_mask;
+        if (shift == page_shift) {
+            *entry = 0;
+            pt_release_ipa_locked(proc, ipa);
+            changed = 1;
+        } else {
+            uint64_t *next = (uint64_t *)(proc->pt_pool + (ipa - proc->pt_ipa_base));
+            uint64_t first = at > start ? at : start, last = at + span < end ? at + span : end;
+            changed |= pt_unmap_locked(proc, next, shift - index_bits, first, last);
+        }
+    }
+    return changed;
+}
+
 static void pt_unmap_range(HvProcess *proc, uint64_t start, size_t size) {
-    if (!size) return;
-    uint64_t page = proc->space->memory.page_size;
     uint64_t end = size > UINT64_MAX - start ? UINT64_MAX : start + size;
     if (end > proc->space->high) end = proc->space->high;
     if (start < proc->space->low) start = proc->space->low;
-    int changed = 0;
+    if (start >= end) return;
     pthread_mutex_lock(&proc->pt_lock);
-    for (uint64_t va = start & ~(page - 1); va < end; va += page) {
-        const GuestWindow *window = &proc->space->window.view;
-        if (window->subpages && va >= window->subpage_low_size && va < window->subpage_base) {
-            va = window->subpage_base;
-            if (va >= end) break;
-        }
-        uint64_t *entry = pt_leaf_locked(proc, va, 0);
-        if (!entry || !(*entry & PTE_VALID)) continue;
-        uint64_t ipa = *entry & pt_address_mask(proc);
-        *entry = 0;
-        pt_release_ipa_locked(proc, ipa);
-        changed = 1;
-    }
-    if (changed) atomic_store_explicit(&proc->tlb_gen, next_tlb_generation(), memory_order_release);
+    if (pt_unmap_locked(proc, proc->l1_table, pt_top_shift(proc), start, end))
+        atomic_store_explicit(&proc->tlb_gen, next_tlb_generation(), memory_order_release);
     pthread_mutex_unlock(&proc->pt_lock);
 }
 
@@ -484,7 +494,7 @@ static const ExecHooks hv_exec_hooks = {
 static int pt_map_vectors(HvProcess *proc) {
     size_t page = proc->space->memory.page_size;
     for (size_t offset = 0; offset < HV_PAGE_SIZE; offset += page)
-        if (pt_map_page_locked(proc, HV_EL1_BASE + offset, HV_EL1_BASE + offset, 0)) return -LINUX_ENOMEM;
+        if (pt_map_page_locked(proc, HV_EL1_VA + offset, HV_EL1_IPA + offset, 0)) return -LINUX_ENOMEM;
     return 0;
 }
 
@@ -601,7 +611,7 @@ static int hv_init_vm(void) {
     el1[0x500 / 4] = forward_exception;
     el1[0x580 / 4] = forward_exception;
 
-    if (hv.api.vm_map(hv.el1_page, HV_EL1_BASE, HV_PAGE_SIZE, HV_MEM_READ | HV_MEM_EXEC) != HV_OK) {
+    if (hv.api.vm_map(hv.el1_page, HV_EL1_IPA, HV_PAGE_SIZE, HV_MEM_READ | HV_MEM_EXEC) != HV_OK) {
         dprintf(hv.diagnostic_fd, "vmia: hv_vm_map EL1 page failed\n");
         return -1;
     }
@@ -746,11 +756,11 @@ static int hv_worker_init_vcpu(HvWorker *w) {
                    (1ULL << 23) | (2ULL << 32) | (1ULL << 36);
     hv.api.set_sys(w->vcpu, HV_SYS_TCR_EL1, tcr);
     hv.api.set_sys(w->vcpu, HV_SYS_TTBR1_EL1, 0);
-    hv.api.set_sys(w->vcpu, HV_SYS_VBAR_EL1, HV_EL1_BASE);
+    hv.api.set_sys(w->vcpu, HV_SYS_VBAR_EL1, HV_EL1_VA);
     hv.api.set_sys(w->vcpu, HV_SYS_CNTKCTL_EL1, 0x3ULL); // EL0PCTEN | EL0VCTEN
     uint64_t sctlr = (1ULL << 0) | (1ULL << 2) | (1ULL << 12) | (1ULL << 14) | (1ULL << 15) | (1ULL << 26);
     hv.api.set_sys(w->vcpu, HV_SYS_SCTLR_EL1, sctlr);
-    hv.api.set_sys(w->vcpu, HV_SYS_SP_EL1, HV_EL1_BASE + HV_PAGE_SIZE);
+    hv.api.set_sys(w->vcpu, HV_SYS_SP_EL1, HV_EL1_VA + HV_PAGE_SIZE);
     hv.api.set_sys(w->vcpu, HV_SYS_CNTV_CTL_EL0, 0);
     hv.api.set_reg(w->vcpu, HV_REG_CPSR, 0x3C5ULL); // EL1h
     atomic_store_explicit(&w->vcpu_created, 1, memory_order_release);
@@ -1433,7 +1443,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
 
     hv_load_context(w->vcpu, t, 1);
     hv_arm_step(w, task);
-    hv.api.set_reg(w->vcpu, HV_REG_PC, t->need_tlbi ? (HV_EL1_BASE + 0x408) : (HV_EL1_BASE + 0x404));
+    hv.api.set_reg(w->vcpu, HV_REG_PC, t->need_tlbi ? (HV_EL1_VA + 0x408) : (HV_EL1_VA + 0x404));
     hv.api.set_reg(w->vcpu, HV_REG_CPSR, 0x3C5ULL);
     t->need_tlbi = 0;
 
@@ -1460,7 +1470,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
                 hv.api.get_reg(w->vcpu, HV_REG_PC, &pc);
                 // Interrupted after the EL0 exception but before its HVC. Saving ELR_EL1
                 // as the next user PC would skip the pending syscall or fault entirely.
-                if (pc == HV_EL1_BASE + 0x400) continue;
+                if (pc == HV_EL1_VA + 0x400) continue;
             }
             hv_save_context(w->vcpu, t, in_el1);
             task->regs = &t->regs;
@@ -1487,7 +1497,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
             unsigned access = ec == 0x20 ? GUEST_EXEC : write ? GUEST_WRITE : GUEST_READ;
             int fault = hv_proc_demand_map(proc, far, access);
             if (!fault) {
-                hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_BASE + 0x408);
+                hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_VA + 0x408);
                 continue;
             }
             hv_save_context(w->vcpu, t, 1);
@@ -1501,7 +1511,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
             kernel_lock_release(task);
             task->regs = NULL;
             hv_load_context(w->vcpu, t, 1);
-            hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_BASE + 0x404);
+            hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_VA + 0x404);
             hv_worker_check_vtimer(w);
             continue;
         }
@@ -1542,7 +1552,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
                 t->need_tlbi = 1;
                 w->last_tlb_gen = generation;
             }
-            hv.api.set_reg(w->vcpu, HV_REG_PC, t->need_tlbi ? (HV_EL1_BASE + 0x408) : (HV_EL1_BASE + 0x404));
+            hv.api.set_reg(w->vcpu, HV_REG_PC, t->need_tlbi ? (HV_EL1_VA + 0x408) : (HV_EL1_VA + 0x404));
             t->need_tlbi = 0;
             hv_worker_check_vtimer(w);
             continue;
@@ -1558,7 +1568,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
                 task->regs = NULL;
                 hv_load_context(w->vcpu, t, 1);
                 hv_arm_step(w, task);
-                hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_BASE + 0x404);
+                hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_VA + 0x404);
                 hv_worker_check_vtimer(w);
                 continue;
             }
@@ -1567,7 +1577,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
             task->regs = NULL;
             hv_load_context(w->vcpu, t, 1);
             hv_arm_step(w, task);
-            hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_BASE + 0x404);
+            hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_VA + 0x404);
             hv_worker_check_vtimer(w);
             continue;
         }
