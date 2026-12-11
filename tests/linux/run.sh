@@ -433,7 +433,7 @@ host_processes() { # command...: prints the most seen at once, then the command'
         seen=$(for stat in /proc/[0-9]*/stat; do
                    line=$(cat "$stat" 2>/dev/null) || continue
                    pid=${stat#/proc/} && pid=${pid%/stat}
-                   fields=${line##*) }
+                   fields=${line##*\) }
                    echo "$pid ${fields#* }"
                done | awk -v root="$launched" '{ parent[$1] = $2 }
                    END { count = 0
