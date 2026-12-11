@@ -1,5 +1,7 @@
 #include "gpu.h"
 
+#include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,7 +32,84 @@ void kernel_gpu_context_destroy(KernelGpuContext *ctx) {
         ctx->backend->context_destroy(ctx->backend_ctx);
         ctx->backend_ctx = NULL;
     }
+    free(ctx->trace);
+    ctx->trace = NULL;
     ctx->backend = NULL;
+}
+
+const char *kernel_gpu_op_name(uint32_t op) {
+    switch (op) {
+    case VMIA_GPU_OP_GET_CAPS: return "GET_CAPS";
+    case VMIA_GPU_OP_CREATE_BUFFER: return "CREATE_BUFFER";
+    case VMIA_GPU_OP_DESTROY_OBJECT: return "DESTROY_OBJECT";
+    case VMIA_GPU_OP_CREATE_TEXTURE: return "CREATE_TEXTURE";
+    case VMIA_GPU_OP_CREATE_LIBRARY: return "CREATE_LIBRARY";
+    case VMIA_GPU_OP_CREATE_RENDER_PIPELINE: return "CREATE_RENDER_PSO";
+    case VMIA_GPU_OP_CREATE_COMPUTE_PIPELINE: return "CREATE_COMPUTE_PSO";
+    case VMIA_GPU_OP_CREATE_SAMPLER: return "CREATE_SAMPLER";
+    case VMIA_GPU_OP_CREATE_DEPTH_STENCIL: return "CREATE_DS";
+    case VMIA_GPU_OP_SUBMIT: return "SUBMIT";
+    case VMIA_GPU_OP_WAIT_FENCE: return "WAIT_FENCE";
+    case VMIA_GPU_OP_GET_FUNCTION_TYPE: return "GET_FUNC_TYPE";
+    case VMIA_GPU_OP_CREATE_FUNCTION: return "CREATE_FUNCTION";
+    case VMIA_GPU_OP_UPLOAD_TEXTURE: return "UPLOAD_TEXTURE";
+    case VMIA_GPU_OP_CREATE_FENCE: return "CREATE_FENCE";
+    case VMIA_GPU_OP_READ_TEXTURE: return "READ_TEXTURE";
+    case VMIA_GPU_OP_CREATE_TILE_PIPELINE: return "CREATE_TILE_PSO";
+    case VMIA_GPU_OP_CREATE_EVENT: return "CREATE_EVENT";
+    case VMIA_GPU_OP_EVENT_OP: return "EVENT_OP";
+    case VMIA_GPU_OP_GET_LIBRARY_FUNCTIONS: return "GET_LIB_FUNCS";
+    case VMIA_GPU_OP_CREATE_VISIBLE_FUNC_TABLE: return "CREATE_VFT";
+    case VMIA_GPU_OP_GET_FUNC_HANDLE: return "GET_FUNC_HANDLE";
+    case VMIA_GPU_OP_SET_VISIBLE_FUNC: return "SET_VISIBLE_FUNC";
+    case VMIA_GPU_OP_CREATE_ICB: return "CREATE_ICB";
+    default: return "UNKNOWN";
+    }
+}
+
+size_t kernel_gpu_trace_format(const KernelGpuContext *ctx, uint64_t now_ns, char *buf, size_t cap,
+                               size_t max_entries) {
+    if (!ctx || !ctx->trace || !buf || cap < 2) return 0;
+    const KernelGpuTraceRing *ring = ctx->trace;
+    uint64_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
+    uint64_t total = atomic_load_explicit(&ring->total_ops, memory_order_relaxed);
+    uint64_t submits = atomic_load_explicit(&ring->total_submits, memory_order_relaxed);
+    uint64_t errors = atomic_load_explicit(&ring->total_errors, memory_order_relaxed);
+    uint32_t active = 0;
+    if (ctx->objects) {
+        for (uint32_t i = 1; i < ctx->capacity; ++i)
+            if (ctx->objects[i].kind != VMIA_GPU_OBJ_NONE) ++active;
+    }
+    size_t pos = 0;
+    int n = snprintf(buf + pos, cap - pos,
+                     "  GPU backend=%s ops=%llu submits=%llu errors=%llu active_objs=%u next_fence=%llu\n",
+                     ctx->backend && ctx->backend->name ? ctx->backend->name : "none",
+                     (unsigned long long)total, (unsigned long long)submits,
+                     (unsigned long long)errors, active, (unsigned long long)ctx->next_fence);
+    if (n > 0) pos += (size_t)n < cap - pos ? (size_t)n : cap - pos - 1;
+    uint64_t count = head < VMIA_GPU_TRACE_RING_SIZE ? head : VMIA_GPU_TRACE_RING_SIZE;
+    if (max_entries && count > max_entries) count = max_entries;
+    uint64_t start = head - count;
+    for (uint64_t seq = start; seq < head && pos + 1 < cap; ++seq) {
+        const VmiaGpuTraceEntry *e = &ring->entries[seq & (VMIA_GPU_TRACE_RING_SIZE - 1)];
+        if (e->status == 1) {
+            uint64_t ms = (now_ns > e->ts_ns && e->ts_ns) ? (now_ns - e->ts_ns) / 1000000ULL : 0;
+            n = snprintf(buf + pos, cap - pos,
+                         "    GPU[%lld] IN-FLIGHT %llums %s(%u) arg0=%#llx arg1=%#llx\n",
+                         (long long)(seq - head), (unsigned long long)ms,
+                         kernel_gpu_op_name(e->op), e->op,
+                         (unsigned long long)e->arg0, (unsigned long long)e->arg1);
+        } else {
+            n = snprintf(buf + pos, cap - pos,
+                         "    GPU[%lld] %s(%u) h=%u arg0=%#llx arg1=%#llx -> %d (%uus)\n",
+                         (long long)(seq - head),
+                         kernel_gpu_op_name(e->op), e->op, e->handle,
+                         (unsigned long long)e->arg0, (unsigned long long)e->arg1,
+                         e->status, e->dur_us);
+        }
+        if (n > 0) pos += (size_t)n < cap - pos ? (size_t)n : cap - pos - 1;
+    }
+    return pos;
 }
 
 void *kernel_gpu_lookup(const KernelGpuContext *ctx, uint32_t handle, uint32_t expected_kind) {
@@ -76,8 +155,8 @@ static void fill_default_caps(const KernelGpuContext *ctx, VmiaGpuCaps *caps) {
     }
 }
 
-int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
-                        const KernelGpuResolveOps *resolve,
+static int kernel_gpu_dispatch_inner(KernelGpuContext *ctx, uint32_t op,
+                                     const KernelGpuResolveOps *resolve,
                         const uint64_t *in_scalars, uint32_t in_scalar_count,
                         const void *in_struct, size_t in_struct_size,
                         uint64_t *out_scalars, uint32_t *out_scalar_count,
@@ -609,4 +688,61 @@ int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
     default:
         return -1;
     }
+}
+
+int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
+                        const KernelGpuResolveOps *resolve,
+                        const uint64_t *in_scalars, uint32_t in_scalar_count,
+                        const void *in_struct, size_t in_struct_size,
+                        uint64_t *out_scalars, uint32_t *out_scalar_count,
+                        void *out_struct, size_t *out_struct_size) {
+    if (!ctx) return -1;
+    if (!ctx->trace) ctx->trace = calloc(1, sizeof(*ctx->trace));
+    KernelGpuTraceRing *ring = ctx->trace;
+    VmiaGpuTraceEntry *slot = NULL;
+    uint64_t t0 = (resolve && resolve->now_ns) ? resolve->now_ns(resolve->ctx) : 0;
+    if (ring) {
+        uint64_t seq = atomic_fetch_add_explicit(&ring->head, 1, memory_order_relaxed);
+        slot = &ring->entries[seq & (VMIA_GPU_TRACE_RING_SIZE - 1)];
+        uint64_t a0 = in_scalar_count >= 1 && in_scalars ? in_scalars[0] : (uint64_t)in_struct_size;
+        uint64_t a1 = in_scalar_count >= 2 && in_scalars ? in_scalars[1] : 0;
+        if (op == VMIA_GPU_OP_CREATE_TEXTURE && in_struct && in_struct_size >= sizeof(VmiaGpuTextureDesc)) {
+            VmiaGpuTextureDesc td;
+            memcpy(&td, in_struct, sizeof(td));
+            a0 = ((uint64_t)td.pixel_format << 32) | ((uint64_t)(td.width & 0xffffu) << 16) | (td.height & 0xffffu);
+            a1 = ((uint64_t)td.usage << 32) | (uint64_t)td.storage_mode;
+        } else if ((op == VMIA_GPU_OP_UPLOAD_TEXTURE || op == VMIA_GPU_OP_READ_TEXTURE) &&
+                   in_struct && in_struct_size >= sizeof(VmiaGpuTexUploadDesc)) {
+            VmiaGpuTexUploadDesc ud;
+            memcpy(&ud, in_struct, sizeof(ud));
+            a0 = ((uint64_t)ud.texture << 32) | ((uint64_t)(ud.width & 0xffffu) << 16) | (ud.height & 0xffffu);
+            a1 = ud.pixels_size;
+        }
+        *slot = (VmiaGpuTraceEntry){
+            .ts_ns = t0,
+            .op = op,
+            .status = 1, // IN-FLIGHT
+            .dur_us = 0,
+            .handle = 0,
+            .arg0 = a0,
+            .arg1 = a1,
+        };
+    }
+    int err = kernel_gpu_dispatch_inner(ctx, op, resolve, in_scalars, in_scalar_count,
+                                        in_struct, in_struct_size, out_scalars, out_scalar_count,
+                                        out_struct, out_struct_size);
+    if (ring && slot) {
+        uint64_t t1 = (resolve && resolve->now_ns) ? resolve->now_ns(resolve->ctx) : t0;
+        slot->dur_us = t1 >= t0 ? (uint32_t)((t1 - t0) / 1000ULL) : 0;
+        slot->handle = (!err && out_scalars && out_scalar_count && *out_scalar_count >= 1)
+                           ? (uint32_t)out_scalars[0]
+                           : 0;
+        slot->status = err;
+        atomic_fetch_add_explicit(&ring->total_ops, 1, memory_order_relaxed);
+        if (op == VMIA_GPU_OP_SUBMIT)
+            atomic_fetch_add_explicit(&ring->total_submits, 1, memory_order_relaxed);
+        if (err)
+            atomic_fetch_add_explicit(&ring->total_errors, 1, memory_order_relaxed);
+    }
+    return err;
 }

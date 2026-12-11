@@ -91,6 +91,9 @@
     NSUInteger _parentRelativeSlice;
     VMIAMetalBuffer *_buffer;
     NSUInteger _bufferOffset;
+    void *_noCopyPtr;
+    NSUInteger _noCopyLen;
+    void (^_noCopyDealloc)(void *, NSUInteger);
 }
 @end
 
@@ -375,6 +378,10 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
     if (_handle) [_device destroyHandle:_handle];
     if (_surface) CFRelease(_surface);
     if (_pixels) free(_pixels);
+    if (_noCopyDealloc && _noCopyPtr) {
+        _noCopyDealloc(_noCopyPtr, _noCopyLen);
+        _noCopyDealloc = nil;
+    }
 }
 - (id<MTLDevice>)device { return (id<MTLDevice>)_device; }
 - (MTLTextureType)textureType { return _desc.textureType; }
@@ -3157,7 +3164,7 @@ VMIA_CATCH_MISSING(_vmiaDevice ? _vmiaDevice->_connect : 0)
 - (BOOL)supportsBlackOrWhiteSamplerBorderColors { return YES; }
 - (BOOL)supportsMirrorClampToEdgeSamplerMode { return YES; }
 - (BOOL)supportsCustomBorderColor { return YES; }
-- (BOOL)supportsBufferlessClientStorageTexture { return YES; }
+- (BOOL)supportsBufferlessClientStorageTexture { return NO; }
 - (BOOL)supportsFloat16BCubicFiltering { return YES; }
 - (BOOL)supportsFloat16BicubicFiltering { return YES; }
 - (BOOL)supportsNorm16BCubicFiltering { return YES; }
@@ -3255,14 +3262,20 @@ VMIA_CATCH_MISSING(_vmiaDevice ? _vmiaDevice->_connect : 0)
     return [self newTiledTextureWithBytesNoCopy:ptr length:len deallocator:nil descriptor:desc offset:off bytesPerRow:bpr];
 }
 - (id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void *)ptr length:(NSUInteger)len deallocator:(void (^)(void *, NSUInteger))dealloc descriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr {
-    id<MTLTexture> tex = [self newTextureWithDescriptor:desc];
+    VMIAMetalTexture *tex = (VMIAMetalTexture *)[self newTextureWithDescriptor:desc];
     if (tex && ptr && desc && desc.width && desc.height) {
         [tex replaceRegion:MTLRegionMake2D(0, 0, desc.width, desc.height)
                mipmapLevel:0
                  withBytes:(const uint8_t *)ptr + off
                bytesPerRow:bpr];
+        if (dealloc) {
+            tex->_noCopyPtr = ptr;
+            tex->_noCopyLen = len;
+            tex->_noCopyDealloc = [dealloc copy];
+        }
+    } else if (dealloc && ptr) {
+        dealloc(ptr, len);
     }
-    if (dealloc && ptr) dealloc(ptr, len);
     return tex;
 }
 - (id)newIndirectArgumentBufferLayoutWithStructType:(MTLStructType *)st { (void)st; return nil; }
