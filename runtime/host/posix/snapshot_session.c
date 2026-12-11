@@ -140,7 +140,39 @@ int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *
             }
             if (st != SNAPSHOT_MEMBER_FROZEN && st != SNAPSHOT_MEMBER_DONE) all_frozen = 0;
         }
-        if (error || all_frozen) break;
+        if (error) break;
+        if (all_frozen) {
+            // Convergence rescan: catch any peer process that was forked in the microsecond
+            // before FREEZING took effect and registered in inst->processes after our initial scan.
+            unsigned added = 0;
+            if (inst->processes) {
+                uint32_t latest[SNAPSHOT_SESSION_LIMIT];
+                unsigned latest_count = 0;
+                if (posix_snapshot_collect_live_pids(inst, coord->members[0].pid, latest, &latest_count) == 0) {
+                    for (unsigned j = 1; j < latest_count && count < SNAPSHOT_SESSION_LIMIT; ++j) {
+                        int present = 0;
+                        for (unsigned k = 0; k < count; ++k) {
+                            if (coord->members[k].pid == (int32_t)latest[j]) { present = 1; break; }
+                        }
+                        if (present) continue;
+                        coord->members[count] = (KernelSnapshotCoordMember){
+                            .pid = (int32_t)latest[j],
+                            .role = SNAPSHOT_SESSION_PEER,
+                            .image_handle_id = -1,
+                        };
+                        atomic_store_explicit(&coord->members[count].status, SNAPSHOT_MEMBER_IDLE,
+                                              memory_order_release);
+                        ++count;
+                        ++added;
+                    }
+                }
+            }
+            if (!added) break;
+            coord->member_count = count;
+            atomic_fetch_add_explicit(&coord->epoch, 1, memory_order_acq_rel);
+            coord_ring(inst);
+            continue;
+        }
         if (kernel_clock_monotonic_ns() >= deadline) {
             error = -LINUX_ETIMEDOUT;
             unsigned frozen_n = 0;
@@ -317,6 +349,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
     KernelSnapshotCoordMember *me = &coord->members[slot];
     KernelTask control = {.process = proc};
     kernel_current = &control;
+    if (ops->before_freeze) ops->before_freeze(opaque, proc);
     kernel_snapshot_freeze(&control);
     if (ops->after_freeze) ops->after_freeze(opaque, proc);
     atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_FROZEN, memory_order_release);
@@ -330,6 +363,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
     }
     if (st != SNAPSHOT_COORD_CAPTURING) {
         kernel_snapshot_resume(&control);
+        if (ops->after_resume) ops->after_resume(opaque, proc);
         kernel_current = NULL;
         atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_DONE, memory_order_release);
         coord_ring(inst);
@@ -408,6 +442,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
     }
 
     kernel_snapshot_resume(&control);
+    if (ops->after_resume) ops->after_resume(opaque, proc);
     kernel_current = NULL;
     atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_DONE, memory_order_release);
     coord_ring(inst);
@@ -480,6 +515,22 @@ int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore 
     if (snapshot_coord_restore_peer_wait(coord, 60000, posix_snapshot_sleep_1ms) != 0) {
         snprintf(restore->message, sizeof(restore->message), "session restore aborted");
         return -LINUX_EIO;
+    }
+    return 0;
+}
+
+int posix_snapshot_freeze_gate(KernelTask *task) {
+    Instance *inst = task && task->process ? task->process->instance : NULL;
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    if (!coord) return 0;
+    while (atomic_load_explicit(&coord->state, memory_order_acquire) != SNAPSHOT_COORD_IDLE) {
+        if (atomic_load_explicit(&task->process->freezing, memory_order_acquire))
+            return -LINUX_ERESTARTNOINTR;
+        kernel_block_begin_current();
+        usleep(1000);
+        kernel_block_end_current();
+        if (atomic_load_explicit(&task->process->freezing, memory_order_acquire))
+            return -LINUX_ERESTARTNOINTR;
     }
     return 0;
 }

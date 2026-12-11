@@ -1071,6 +1071,8 @@ static void become_child_process(KernelTask *task, int32_t pid) {
 // (start_vfork); otherwise a host fork of this worker, in which the calling thread is the only one
 // and continues on `stack` when one is given. Returns the host pid in the parent.
 static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
+    int gate_err = posix_snapshot_freeze_gate(task);
+    if (gate_err) return gate_err;
     LinuxGuestThread *thread = &task_thread(task)->guest;
     WorkerProcess *self = worker_process(task->process);
     KernelCloneArgs request = {.flags = args[0], .stack = args[1], .parent_tid = args[2],
@@ -1291,6 +1293,10 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     (void)context;
     LinuxGuestThread *thread = &task_thread(task)->guest;
     WorkerProcess *self = worker_process(task->process);
+    if (self->space.memory.lazy) {
+        self->space.memory.lazy = NULL;
+        linux_snapshot_lazy_stop(&self->lazy_host);
+    }
     worker.engine->exec(self->engine);
     linux_memory_reset(&self->space);
     thread->guest_fs = 0;
@@ -1310,6 +1316,8 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
 static const KernelExecHost exec_host = {.start_elsewhere = exec_elsewhere, .replace = exec_replace};
 
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
+    int gate_err = posix_snapshot_freeze_gate(task);
+    if (gate_err) return gate_err;
     return kernel_execve(task, task->process->files, task->process->memory, args, &exec_host, NULL);
 }
 

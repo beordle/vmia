@@ -139,6 +139,7 @@ static void take(int same_cpu) {
             ctrls[inproc_count] = (KernelTask){.process = kp};
             inproc_pids[inproc_count++] = (uint32_t)kp->pid;
         }
+        if (gate_engine->quiesce_relays) gate_engine->quiesce_relays(1);
         for (unsigned i = 0; i < inproc_count; ++i) {
             kernel_current = &ctrls[i];
             kernel_snapshot_freeze(&ctrls[i]);
@@ -204,6 +205,7 @@ static void take(int same_cpu) {
             kernel_current = &ctrls[i];
             kernel_snapshot_resume(&ctrls[i]);
         }
+        if (gate_engine->quiesce_relays) gate_engine->quiesce_relays(0);
         kernel_current = NULL;
         free(inprocs); free(ctrls); free(inproc_pids); free(bufs); free(members);
         return;
@@ -222,6 +224,7 @@ static void take(int same_cpu) {
 
     KernelTask control = {.process = save.process};
     kernel_current = &control;
+    if (gate_engine->quiesce_relays) gate_engine->quiesce_relays(1);
     kernel_snapshot_freeze(&control);
 
     int multi = count > 1 && coord && inst->fetch_handle;
@@ -259,6 +262,7 @@ static void take(int same_cpu) {
             if (answer == CHECKPOINT_ABORT) {
                 if (multi) posix_snapshot_leader_abort(inst, count);
                 kernel_snapshot_resume(&control);
+                if (gate_engine->quiesce_relays) gate_engine->quiesce_relays(0);
                 kernel_current = NULL;
                 return;
             }
@@ -267,6 +271,7 @@ static void take(int same_cpu) {
         if (multi) posix_snapshot_leader_abort(inst, count);
     }
     kernel_snapshot_resume(&control);
+    if (gate_engine->quiesce_relays) gate_engine->quiesce_relays(0);
     kernel_current = NULL;
     darwin_guest_checkpoint_rejected();
 }
@@ -300,9 +305,23 @@ static void darwin_peer_commit(void *opaque) {
     darwin_host_end(0);
 }
 
+static void darwin_peer_before_freeze(void *opaque, KernelProcess *process) {
+    (void)opaque;
+    (void)process;
+    if (gate_engine && gate_engine->quiesce_relays) gate_engine->quiesce_relays(1);
+}
+
+static void darwin_peer_after_resume(void *opaque, KernelProcess *process) {
+    (void)opaque;
+    (void)process;
+    if (gate_engine && gate_engine->quiesce_relays) gate_engine->quiesce_relays(0);
+}
+
 static void *serve_peer(void *unused) {
     (void)unused;
     const PosixSnapshotPeerOps ops = {
+        .before_freeze = darwin_peer_before_freeze,
+        .after_resume = darwin_peer_after_resume,
         .prepare = darwin_peer_prepare,
         .on_commit = darwin_peer_commit,
     };
@@ -413,6 +432,7 @@ int darwin_snapshot_capture_file(const DarwinSnapshotEngine *engine, const char 
         inproc_count = 1;
     }
 
+    if (engine->quiesce_relays) engine->quiesce_relays(1);
     for (unsigned i = 0; i < inproc_count; ++i) {
         ctrls[i].process = inprocs[i];
         kernel_current = &ctrls[i];
@@ -477,6 +497,7 @@ int darwin_snapshot_capture_file(const DarwinSnapshotEngine *engine, const char 
         kernel_current = &ctrls[i];
         kernel_snapshot_resume(&ctrls[i]);
     }
+    if (engine->quiesce_relays) engine->quiesce_relays(0);
     kernel_current = NULL;
     free(inprocs); free(inproc_pids); free(ctrls);
 

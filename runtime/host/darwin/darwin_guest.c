@@ -26,6 +26,7 @@
 #include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
 #include "host/posix/errno_map.h"
+#include "host/posix/snapshot_session.h"
 #include "core/tty/pty.h"
 #include "host/posix/pty_bridge.h"
 #include "core/task/sys_cred.h"
@@ -759,6 +760,8 @@ static const KernelExecHost exec_host = {
     .prepare = exec_prepare, .check = exec_check, .start_elsewhere = exec_elsewhere, .build = exec_build, .replace = exec_replace};
 
 int64_t darwin_guest_execve(KernelTask *caller, const uint64_t args[6]) {
+    int gate_err = posix_snapshot_freeze_gate(caller);
+    if (gate_err) return gate_err;
     DarwinExec exec = {.ready = -1};
     int64_t result = kernel_execve(caller, caller->process->files, current()->memory, args, &exec_host, &exec);
     if (exec.ready >= 0) {
@@ -1101,8 +1104,26 @@ void darwin_guest_receive_child_signals(void) {
     receive_child_signals(current());
 }
 
+static _Atomic int child_relay_quiesce;
+static _Atomic int child_relay_in_flight;
+
+void darwin_guest_quiesce_relays(int enable) {
+    if (enable) {
+        atomic_store_explicit(&child_relay_quiesce, 1, memory_order_seq_cst);
+        while (atomic_load_explicit(&child_relay_in_flight, memory_order_acquire) > 0) sched_yield();
+    } else {
+        atomic_store_explicit(&child_relay_quiesce, 0, memory_order_release);
+    }
+}
+
 // The doorbell's relay: for each guest process of the host process, under its SIGNAL locks.
 void darwin_guest_service_children(void) {
+    if (atomic_load_explicit(&child_relay_quiesce, memory_order_acquire)) return;
+    atomic_fetch_add_explicit(&child_relay_in_flight, 1, memory_order_acq_rel);
+    if (atomic_load_explicit(&child_relay_quiesce, memory_order_acquire)) {
+        atomic_fetch_sub_explicit(&child_relay_in_flight, 1, memory_order_release);
+        return;
+    }
     if (shared_instance.processes.self == 1 || atomic_load(&has_spawned_children))
         darwin_guest_collect_children();
     // A process that leaves the list meanwhile is not freed before this pass ends
@@ -1112,10 +1133,13 @@ void darwin_guest_service_children(void) {
     DarwinGuestProcess *self = processes;
     pthread_mutex_unlock(&threads_lock);
     while (self) {
-        KernelTask holder = {.process = &self->process};
-        kernel_lock_acquire(&holder, KSYS_LOCK_SIGNAL);
-        receive_child_signals(self);
-        kernel_lock_release(&holder);
+        if (!atomic_load_explicit(&self->process.freezing, memory_order_acquire)) {
+            KernelTask holder = {.process = &self->process};
+            kernel_lock_acquire(&holder, KSYS_LOCK_SIGNAL);
+            if (!atomic_load_explicit(&self->process.freezing, memory_order_acquire))
+                receive_child_signals(self);
+            kernel_lock_release(&holder);
+        }
         pthread_mutex_lock(&threads_lock);
         self = self->next;
         pthread_mutex_unlock(&threads_lock);
@@ -1123,6 +1147,7 @@ void darwin_guest_service_children(void) {
     pthread_mutex_lock(&threads_lock);
     --relaying;
     pthread_mutex_unlock(&threads_lock);
+    atomic_fetch_sub_explicit(&child_relay_in_flight, 1, memory_order_release);
     fixed_native_poll_mach_locked();
 }
 
@@ -1147,6 +1172,8 @@ int darwin_guest_wait_children(KernelTask *waiter, _Atomic uint32_t *events, uin
 }
 
 void darwin_guest_after_fork_ready(void) {
+    atomic_store_explicit(&child_relay_quiesce, 0, memory_order_relaxed);
+    atomic_store_explicit(&child_relay_in_flight, 0, memory_order_relaxed);
     GuestMemory *memory = current()->memory;
     DarwinGuestSpace *space = current()->space;
     size_t retained = 0;
@@ -2321,6 +2348,8 @@ int64_t darwin_guest_memfd_create(KernelTask *task, uint64_t name, uint64_t flag
 
 // fork: a copy of the process; core runs a vfork as one here (HostTask.clone_fs_vfork is 0).
 int64_t darwin_guest_fork(KernelTask *task, const uint64_t args[6]) {
+    int gate_err = posix_snapshot_freeze_gate(task);
+    if (gate_err) return gate_err;
     if (kernel_vfork_active(task->process)) return -LINUX_ENOSYS;
     const uint64_t fork_flags = KERNEL_CLONE_PARENT_SETTID | KERNEL_CLONE_CHILD_SETTID |
                                 KERNEL_CLONE_CHILD_CLEARTID | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID |

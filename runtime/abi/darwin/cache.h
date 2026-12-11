@@ -41,5 +41,8 @@ int darwin_cache_rebase_v5(unsigned char *segment, size_t size, const unsigned c
 int darwin_cache_rebase_v5_pages(DarwinCachePageAt page_at, void *ctx, size_t size,
                                  const unsigned char *info, size_t info_size,
                                  uint64_t first, uintptr_t mapped, uint64_t span, DarwinCacheSign sign);
+int darwin_cache_rebase_v5_page(unsigned char *page_buf, size_t page_size, uint32_t page_index,
+                                const unsigned char *info, size_t info_size,
+                                uint64_t first, uintptr_t mapped, uint64_t span, DarwinCacheSign sign);
 
 #endif

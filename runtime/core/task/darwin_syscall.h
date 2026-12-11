@@ -270,6 +270,7 @@ typedef struct {
     uint64_t cache_first;
     uint64_t cache_guest_base;
     uint64_t cache_span;
+    uint8_t writable;
     char path[256];
     char slide_info_path[256];
 } DarwinCacheBacking;

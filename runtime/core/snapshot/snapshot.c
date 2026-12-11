@@ -548,6 +548,7 @@ enum {
     REGION_SYSV_SHM = 3,   // a view of the System V namespace recorded before memory
     REGION_RO_FILE = 4,    // clean read-only private file mapping (e.g. dyld_shared_cache): guest path + offset
     REGION_RO_FILE_REBASED = 5, // read-only dyld_shared_cache segment with v5 slide rebase on restore
+    REGION_RW_FILE_REBASED = 6, // writable dyld_shared_cache segment rebased on restore + dirty-page delta
 };
 
 static uint64_t snapshot_identity_sign(uint64_t target, uint64_t modifier, int data_key) {
@@ -557,20 +558,21 @@ static uint64_t snapshot_identity_sign(uint64_t target, uint64_t modifier, int d
 }
 
 // Steps through [cur, region.start + region.size) splitting at DarwinCacheBacking boundaries so
-// coalesced read-only dyld_shared_cache regions (spanning multiple subcache files) still emit
-// zero-copy REGION_RO_FILE / REGION_RO_FILE_REBASED records instead of dumping raw pages.
+// coalesced dyld_shared_cache regions (read-only OR writable __DATA) emit zero-copy
+// REGION_RO_FILE / REGION_RO_FILE_REBASED / REGION_RW_FILE_REBASED records.
 static const DarwinCacheBacking *find_darwin_cache_piece(const KernelProcess *process, GuestRegion region,
                                                          uint64_t cur, uint64_t *piece_end,
                                                          uint64_t *out_offset) {
     uint64_t reg_end = region.start.value + region.size;
-    if (!process || (region.permissions & GUEST_WRITE) || cur >= reg_end) {
+    if (!process || cur >= reg_end) {
         *piece_end = reg_end;
         return NULL;
     }
+    int want_writable = (region.permissions & GUEST_WRITE) ? 1 : 0;
     uint64_t next_start = reg_end;
     for (uint32_t i = 0; i < process->darwin.cache_backing_count && i < DARWIN_CACHE_BACKINGS_MAX; ++i) {
         const DarwinCacheBacking *b = &process->darwin.cache_backings[i];
-        if (b->path[0] != '/' || !b->size) continue;
+        if (b->path[0] != '/' || !b->size || (int)b->writable != want_writable) continue;
         uint64_t b_end = b->guest_start + b->size;
         if (cur >= b->guest_start && cur < b_end) {
             // Rebased segments must match full segment bounds so v5 slide_info applies cleanly.
@@ -587,11 +589,13 @@ static const DarwinCacheBacking *find_darwin_cache_piece(const KernelProcess *pr
 }
 
 static int darwin_region_overlaps_cache(const KernelProcess *process, GuestRegion region) {
-    if (!process || (region.permissions & GUEST_WRITE) || !process->darwin.cache_backing_count) return 0;
+    if (!process || !process->darwin.cache_backing_count) return 0;
+    int want_writable = (region.permissions & GUEST_WRITE) ? 1 : 0;
     uint64_t reg_start = region.start.value, reg_end = reg_start + region.size;
     for (uint32_t i = 0; i < process->darwin.cache_backing_count && i < DARWIN_CACHE_BACKINGS_MAX; ++i) {
         const DarwinCacheBacking *b = &process->darwin.cache_backings[i];
-        if (b->path[0] == '/' && b->size && b->guest_start < reg_end && b->guest_start + b->size > reg_start)
+        if (b->path[0] == '/' && b->size && (int)b->writable == want_writable &&
+            b->guest_start < reg_end && b->guest_start + b->size > reg_start)
             return 1;
     }
     return 0;
@@ -768,8 +772,9 @@ static int save_base_ref_intern(SaveBaseRefTable *table, SnapshotWriter *out,
 // The contents of one mapping, as runs of pages that are not zero. Pages the host says were never
 // touched are not read at all; an unreadable mapping is made readable meanwhile. When `filter_tier`
 // >= 0 and `save->heat` is set, only pages whose heat tier equals `filter_tier` are emitted.
-static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion region, int filter_tier,
-                          uint64_t *emitted_pages, SaveBaseRefTable *base_refs) {
+static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion region, int filter_tier,
+                                uint64_t *emitted_pages, SaveBaseRefTable *base_refs,
+                                const DarwinCacheBacking *rw_cache) {
     unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
     // PROT_NONE regions (guard reservations, xzone_malloc 24 GiB ranges, dyld_shared_cache
     // unmapped gaps) contain no accessible pages and must not be faulted in or scanned.
@@ -786,6 +791,10 @@ static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRe
         untouched = malloc(UNTOUCHED_CHUNK);
         if (!untouched) { free(staging); return -LINUX_ENOMEM; }
     }
+    GuestFileDescription *rw_desc = NULL;
+    const GuestFdResource *rw_file = NULL;
+    unsigned char *clean_buf = NULL, *slide_buf = NULL;
+    int rw_init_done = 0;
     int unreadable = !(access & GUEST_READ), opened = 0, error = 0;
     unsigned char *run_buf = NULL, *comp_buf = NULL;
     size_t run_cap_pages = save->compress_blocks ? (65536u / page) : 0;
@@ -861,7 +870,58 @@ static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRe
                     if (error) break;
                     contents = staging;
                 }
-                zero = all_zero(contents, page);
+                if (rw_cache && !rw_init_done) {
+                    rw_init_done = 1;
+                    clean_buf = malloc(page);
+                    if (clean_buf && save->files &&
+                        !kernel_files_open(save->files, rw_cache->path, KOPEN_RDONLY | KOPEN_NONBLOCK, &rw_desc)) {
+                        rw_file = guest_file_resource(rw_desc);
+                        if (rw_cache->slide_info_size && rw_cache->slide_info_size <= (64u << 20)) {
+                            GuestFileDescription *sdesc = NULL;
+                            if (!kernel_files_open(save->files, rw_cache->slide_info_path,
+                                                   KOPEN_RDONLY | KOPEN_NONBLOCK, &sdesc)) {
+                                const GuestFdResource *sf = guest_file_resource(sdesc);
+                                slide_buf = malloc((size_t)rw_cache->slide_info_size);
+                                size_t sdone = 0;
+                                while (slide_buf && sdone < (size_t)rw_cache->slide_info_size) {
+                                    int64_t g = sf->ops && sf->ops->pread
+                                                    ? sf->ops->pread(sf->metadata, slide_buf + sdone,
+                                                                     (size_t)rw_cache->slide_info_size - sdone,
+                                                                     (int64_t)(rw_cache->slide_info_offset + sdone))
+                                                    : -LINUX_EIO;
+                                    if (g <= 0) { free(slide_buf); slide_buf = NULL; break; }
+                                    sdone += (size_t)g;
+                                }
+                                guest_file_release(sdesc);
+                            }
+                        }
+                    }
+                }
+                if (rw_cache && rw_file && clean_buf && (!rw_cache->slide_info_size || slide_buf)) {
+                    uint64_t pidx = (address - rw_cache->guest_start) / page;
+                    uint64_t foff = rw_cache->file_offset + pidx * page;
+                    size_t gdone = 0;
+                    while (gdone < page) {
+                        int64_t g = rw_file->ops && rw_file->ops->pread
+                                        ? rw_file->ops->pread(rw_file->metadata, clean_buf + gdone,
+                                                              page - gdone, (int64_t)(foff + gdone))
+                                        : -LINUX_EIO;
+                        if (g <= 0) break;
+                        gdone += (size_t)g;
+                    }
+                    if (gdone == page &&
+                        (!slide_buf ||
+                         darwin_cache_rebase_v5_page(clean_buf, page, (uint32_t)pidx, slide_buf,
+                                                     (size_t)rw_cache->slide_info_size, rw_cache->cache_first,
+                                                     (uintptr_t)rw_cache->cache_guest_base, rw_cache->cache_span,
+                                                     snapshot_identity_sign) == 0)) {
+                        zero = (memcmp(contents, clean_buf, page) == 0);
+                    } else {
+                        zero = 0;
+                    }
+                } else {
+                    zero = all_zero(contents, page);
+                }
             }
             if (run_cap_pages) {
                 if (!zero) {
@@ -914,11 +974,19 @@ static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRe
         int restored = space->host->protect(space, region.start.value, region.size, access);
         if (!error) error = restored;
     }
+    free(clean_buf);
+    free(slide_buf);
+    if (rw_desc) guest_file_release(rw_desc);
     free(run_buf);
     free(comp_buf);
     free(untouched);
     free(staging);
     return error ? error : out->error;
+}
+
+static int put_pages_tier(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion region, int filter_tier,
+                          uint64_t *emitted_pages, SaveBaseRefTable *base_refs) {
+    return put_pages_tier_delta(save, out, region, filter_tier, emitted_pages, base_refs, NULL);
 }
 
 static int put_pages(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion region,
@@ -1062,8 +1130,8 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, Ker
                 snapshot_put_u64(out, sub.size);
                 snapshot_put_u32(out, sub.permissions);
                 snapshot_put_u8(out, 0);
-                if (ro_cache && ro_cache->slide_info_size) {
-                    snapshot_put_u8(out, REGION_RO_FILE_REBASED);
+                if (ro_cache && (ro_cache->writable || ro_cache->slide_info_size)) {
+                    snapshot_put_u8(out, ro_cache->writable ? REGION_RW_FILE_REBASED : REGION_RO_FILE_REBASED);
                     snapshot_put_string(out, ro_cache->path);
                     snapshot_put_u64(out, ro_cache_offset);
                     snapshot_put_string(out, ro_cache->slide_info_path);
@@ -1078,8 +1146,9 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, Ker
                     snapshot_put_u64(out, ro_cache_offset);
                 }
                 snapshot_end(out);
-                if (!ro_cache && !tier_save->heat) {
-                    int error = put_pages(save, out, sub, base_refs_ptr);
+                if ((!ro_cache || ro_cache->writable) && !tier_save->heat) {
+                    int error = put_pages_tier_delta(save, out, sub, -1, NULL, base_refs_ptr,
+                                                     (ro_cache && ro_cache->writable) ? ro_cache : NULL);
                     if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx",
                                            (unsigned long long)sub.start.value);
                 }
@@ -1192,11 +1261,12 @@ static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, Kerne
                     uint64_t piece_end = reg_end;
                     const DarwinCacheBacking *ro_cache =
                         find_darwin_cache_piece(save->process, region, cur, &piece_end, NULL);
-                    if (!ro_cache) {
+                    if (!ro_cache || ro_cache->writable) {
                         GuestRegion sub = region;
                         sub.start.value = cur;
                         sub.size = piece_end - cur;
-                        error = put_pages_tier(tier_save, dst, sub, tier, &tier_pages, base_refs_ptr);
+                        error = put_pages_tier_delta(tier_save, dst, sub, tier, &tier_pages, base_refs_ptr,
+                                                     (ro_cache && ro_cache->writable) ? ro_cache : NULL);
                         if (error) {
                             FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)sub.start.value);
                             goto done;
@@ -2075,7 +2145,7 @@ static unsigned char *rebase_guest_page_at(void *ctx, uint64_t byte_offset) {
 }
 
 static int restore_ro_file_rebased_region(KernelSnapshotRestore *restore, RestoreState *state, SnapshotReader *in,
-                                          GuestRegion region) {
+                                          GuestRegion region, int writable) {
     char path[KERNEL_PATH_MAX], slide_path[KERNEL_PATH_MAX];
     snapshot_get_string(in, path, sizeof(path));
     uint64_t file_offset = snapshot_get_u64(in);
@@ -2087,53 +2157,56 @@ static int restore_ro_file_rebased_region(KernelSnapshotRestore *restore, Restor
     uint64_t cache_span = snapshot_get_u64(in);
     const MmSpace *space = restore->memory;
     GuestMemory *memory = space->memory;
-    if (in->error || path[0] != '/' || slide_path[0] != '/' || !slide_size || slide_size > (64u << 20) ||
-        file_offset % memory->page_size || file_offset > UINT64_MAX - region.size)
-        return FAIL(restore, -LINUX_EINVAL, "a rebased read-only file mapping in the snapshot is damaged");
+    if (in->error || path[0] != '/' || (!writable && !slide_size) || (slide_size && slide_path[0] != '/') ||
+        slide_size > (64u << 20) || file_offset % memory->page_size || file_offset > UINT64_MAX - region.size)
+        return FAIL(restore, -LINUX_EINVAL, "a rebased file mapping in the snapshot is damaged");
     if (!restore->mapped_file_handle)
-        return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot reopen a read-only file mapping");
+        return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot reopen a file mapping");
     GuestFileDescription *description = NULL;
     int error = kernel_files_open(restore->files, path, KOPEN_RDONLY | KOPEN_NONBLOCK, &description);
-    if (error) return FAIL(restore, error, "cannot reopen read-only mapped file %s", path);
+    if (error) return FAIL(restore, error, "cannot reopen mapped file %s", path);
     const GuestFdResource *file = guest_file_resource(description);
     MmSource source = {.writable = 0, .shared_no_write = 1};
     source.host_file = restore->mapped_file_handle(file, (KernelObjectId){0, 0});
     if (source.host_file < 0) error = (int)source.host_file;
-    // Map RW first so we can apply v5 slide rebase in place, then protect down to region.permissions.
+    // Map RW first so we can apply v5 slide rebase in place (and overlay dirty pages if writable).
     if (!error) error = space->host->map(space, region.start.value, region.size,
                                          GUEST_READ | GUEST_WRITE, 0, &source, file_offset);
     guest_file_release(description);
     if (error) return FAIL(restore, error, "cannot map %s back at 0x%llx", path, (unsigned long long)region.start.value);
 
-    unsigned char *info_buf = malloc((size_t)slide_size);
-    if (!info_buf) return FAIL(restore, -LINUX_ENOMEM, "out of memory reading slide info");
-    GuestFileDescription *info_desc = NULL;
-    error = kernel_files_open(restore->files, slide_path, KOPEN_RDONLY | KOPEN_NONBLOCK, &info_desc);
-    if (!error) {
-        const GuestFdResource *info_file = guest_file_resource(info_desc);
-        size_t done = 0;
-        while (done < (size_t)slide_size) {
-            int64_t got = info_file->ops && info_file->ops->pread
-                              ? info_file->ops->pread(info_file->metadata, info_buf + done,
-                                                      (size_t)slide_size - done, (int64_t)(slide_offset + done))
-                              : -LINUX_EIO;
-            if (got <= 0) {
-                error = got < 0 ? (int)got : -LINUX_EIO;
-                break;
+    if (slide_size) {
+        unsigned char *info_buf = malloc((size_t)slide_size);
+        if (!info_buf) return FAIL(restore, -LINUX_ENOMEM, "out of memory reading slide info");
+        GuestFileDescription *info_desc = NULL;
+        error = kernel_files_open(restore->files, slide_path, KOPEN_RDONLY | KOPEN_NONBLOCK, &info_desc);
+        if (!error) {
+            const GuestFdResource *info_file = guest_file_resource(info_desc);
+            size_t done = 0;
+            while (done < (size_t)slide_size) {
+                int64_t got = info_file->ops && info_file->ops->pread
+                                  ? info_file->ops->pread(info_file->metadata, info_buf + done,
+                                                          (size_t)slide_size - done, (int64_t)(slide_offset + done))
+                                  : -LINUX_EIO;
+                if (got <= 0) {
+                    error = got < 0 ? (int)got : -LINUX_EIO;
+                    break;
+                }
+                done += (size_t)got;
             }
-            done += (size_t)got;
+            guest_file_release(info_desc);
         }
-        guest_file_release(info_desc);
+        if (!error) {
+            RebaseGuestCtx rctx = {.memory = memory, .start = region.start.value};
+            error = darwin_cache_rebase_v5_pages(rebase_guest_page_at, &rctx, (size_t)region.size,
+                                                 info_buf, (size_t)slide_size,
+                                                 cache_first, (uintptr_t)cache_guest_base, cache_span,
+                                                 snapshot_identity_sign);
+        }
+        free(info_buf);
     }
-    if (!error) {
-        RebaseGuestCtx rctx = {.memory = memory, .start = region.start.value};
-        error = darwin_cache_rebase_v5_pages(rebase_guest_page_at, &rctx, (size_t)region.size,
-                                             info_buf, (size_t)slide_size,
-                                             cache_first, (uintptr_t)cache_guest_base, cache_span,
-                                             snapshot_identity_sign);
-    }
-    free(info_buf);
-    if (!error) error = space->host->protect(space, region.start.value, region.size, mm_host_access(region.permissions));
+    if (!error && !writable)
+        error = space->host->protect(space, region.start.value, region.size, mm_host_access(region.permissions));
     if (!error) error = mm_record_map(memory, region.start.value, region.size, region.permissions);
     if (error) return FAIL(restore, error, "cannot rebase %s at 0x%llx", path, (unsigned long long)region.start.value);
     if (restore->process && restore->process->darwin.cache_backing_count < DARWIN_CACHE_BACKINGS_MAX) {
@@ -2147,6 +2220,7 @@ static int restore_ro_file_rebased_region(KernelSnapshotRestore *restore, Restor
         b->cache_first = cache_first;
         b->cache_guest_base = cache_guest_base;
         b->cache_span = cache_span;
+        b->writable = (uint8_t)(writable ? 1 : 0);
         snprintf(b->path, sizeof(b->path), "%s", path);
         snprintf(b->slide_info_path, sizeof(b->slide_info_path), "%s", slide_path);
     }
@@ -2180,7 +2254,8 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
     uint8_t kind = in->position < in->size ? snapshot_get_u8(in) : REGION_MEMORY;
     if (!stack && kind == REGION_PATH_FILE) return restore_path_region(restore, state, in, region);
     if (!stack && kind == REGION_RO_FILE) return restore_ro_file_region(restore, state, in, region);
-    if (!stack && kind == REGION_RO_FILE_REBASED) return restore_ro_file_rebased_region(restore, state, in, region);
+    if (!stack && kind == REGION_RO_FILE_REBASED) return restore_ro_file_rebased_region(restore, state, in, region, 0);
+    if (!stack && kind == REGION_RW_FILE_REBASED) return restore_ro_file_rebased_region(restore, state, in, region, 1);
     if (!stack && kind == REGION_SYSV_SHM) return restore_sysv_region(restore, state, region);
     if (!stack && kind != REGION_MEMORY) return restore_object_region(restore, state, in, region, kind);
     // Filled read-write first (unless PROT_NONE guard reservation, which stays unbacked);

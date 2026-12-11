@@ -320,7 +320,7 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
             if ((perms & (GUEST_EXEC | GUEST_WRITE)) == GUEST_EXEC && segments[i].fd >= 0)
                 darwin_guest_notify_mapped_file(memory, guest_base + map->address - first, map->size,
                                                 map->file_offset, segments[i].fd);
-            if (proc && !(perms & GUEST_WRITE) && segments[i].fd >= 0 &&
+            if (proc && (perms & GUEST_READ) && segments[i].fd >= 0 &&
                 proc->darwin.cache_backing_count < DARWIN_CACHE_BACKINGS_MAX) {
                 char fpath[1024] = "";
                 if (fcntl(segments[i].fd, F_GETPATH, fpath) == 0 && fpath[0] == '/' && strlen(fpath) < 256) {
@@ -329,6 +329,7 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
                     b->guest_start = guest_base + map->address - first;
                     b->size = map->size;
                     b->file_offset = map->file_offset;
+                    b->writable = (perms & GUEST_WRITE) ? 1u : 0u;
                     snprintf(b->path, sizeof(b->path), "%s", fpath);
                     int ok = 1;
                     if (map->slide_size) {
