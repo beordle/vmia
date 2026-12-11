@@ -2135,12 +2135,14 @@ VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDe
     rp.imageblock_sample_length = (uint32_t)d.imageblockSampleLength;
     rp.threadgroup_memory_length = (uint32_t)d.threadgroupMemoryLength;
     MTLSamplePosition sp[8];
-    NSUInteger spc = [d getSamplePositions:sp count:8];
-    if (spc > 8) spc = 8;
-    rp.sample_position_count = (uint32_t)spc;
-    for (NSUInteger si = 0; si < spc; ++si) {
-        rp.sample_positions[si][0] = sp[si].x;
-        rp.sample_positions[si][1] = sp[si].y;
+    NSUInteger spc = [d getSamplePositions:NULL count:0];
+    if (spc > 0 && spc <= 8) {
+        [d getSamplePositions:sp count:spc];
+        rp.sample_position_count = (uint32_t)spc;
+        for (NSUInteger si = 0; si < spc; ++si) {
+            rp.sample_positions[si][0] = sp[si].x;
+            rp.sample_positions[si][1] = sp[si].y;
+        }
     }
     [self appendCmd:&rp length:sizeof(rp)];
     VMIAMetalRenderEncoder *enc = [[VMIAMetalRenderEncoder alloc] initWithCommandBuffer:(id<MTLCommandBuffer>)self];
