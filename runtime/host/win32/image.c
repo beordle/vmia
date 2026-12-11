@@ -210,7 +210,7 @@ int windows_image_build(const WindowsLoader *loader, KernelProgram *program, Win
     if (loader->cpu) cpu = *loader->cpu;
     else if (guest_cpu_model_default(loader->machine, &cpu)) aux = NULL;
     if (aux) guest_cpu_auxv(&cpu, &cpu_aux);
-    if (!error && guest_initial_stack(&program->image, image->memory.stack, stack, image->memory.page_size,
+    if (!error && guest_initial_stack(&program->image, &image->memory, stack,
                                       interpreter_base, image->vdso, aux, random, exec->path, exec->argc,
                                       exec->argv, exec->envc, exec->envp, sp))
         error = -LINUX_E2BIG;

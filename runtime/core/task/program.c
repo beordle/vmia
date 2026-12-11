@@ -152,22 +152,28 @@ static int initial_stack(const ElfImage *image, GuestRegion stack, unsigned char
     return 0;
 }
 
-int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage,
-                        size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
+int guest_initial_stack(const ElfImage *image, GuestMemory *memory, unsigned char *storage,
+                        GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
                         const unsigned char random[16],
                         const char *execfn, size_t argc, char *const argv[],
                         size_t envc, char *const envp[], GuestAddress *sp) {
     size_t from = 0;
-    return initial_stack(image, stack, storage, &from, page_size, interpreter_base, vdso, cpu, random, execfn,
-                         argc, argv, envc, envp, sp);
+    int error = initial_stack(image, memory->stack, storage, &from, memory->page_size, interpreter_base, vdso, cpu,
+                              random, execfn, argc, argv, envc, envp, sp);
+    if (!error) {
+        memory->start_stack = *sp;
+        memory->start_stack_size = memory->stack.size;
+    }
+    return error;
 }
 
-int guest_initial_stack_in(const GuestMemory *memory, const ElfImage *image, GuestRegion stack,
-                           size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
+int guest_initial_stack_in(GuestMemory *memory, const ElfImage *image,
+                           GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
                            const unsigned char random[16],
                            const char *execfn, size_t argc, char *const argv[],
                            size_t envc, char *const envp[], GuestAddress *sp) {
-    size_t from;
+    GuestRegion stack = memory->stack;
+    size_t from, page_size = memory->page_size;
     if (initial_stack(image, stack, NULL, &from, page_size, interpreter_base, vdso, cpu, random, execfn, argc,
                       argv, envc, envp, sp))
         return -1;
@@ -177,7 +183,11 @@ int guest_initial_stack_in(const GuestMemory *memory, const ElfImage *image, Gue
     if (!top) return -1;
     int error = initial_stack(image, stack, top, &from, page_size, interpreter_base, vdso, cpu, random, execfn,
                               argc, argv, envc, envp, sp);
-    if (!error) guest_memory_write(memory, stack.start.value + from, top, size);
+    if (!error) {
+        guest_memory_write(memory, stack.start.value + from, top, size);
+        memory->start_stack = *sp;
+        memory->start_stack_size = stack.size;
+    }
     free(top);
     return error;
 }

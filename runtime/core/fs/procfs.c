@@ -132,24 +132,30 @@ static const GuestMemory *own_memory(const KernelProcFs *fs) {
 // published, as one in another host process.
 static int made_for_caller(const KernelProcFs *fs) { return own_memory(fs) == fs->memory; }
 
+static int map_line(Text *text, GuestRegion region, int stack) {
+    return text_append(text, "%012llx-%012llx %c%c%c%c 00000000 00:00 0%s\n",
+                       (unsigned long long)region.start.value, (unsigned long long)(region.start.value + region.size),
+                       region.permissions & GUEST_READ ? 'r' : '-', region.permissions & GUEST_WRITE ? 'w' : '-',
+                       region.permissions & GUEST_EXEC ? 'x' : '-', region.permissions & GUEST_SHARED ? 's' : 'p',
+                       stack ? " [stack]" : "");
+}
+
 static char *maps(const KernelProcFs *fs, size_t *length) {
     Text text;
     if (!text_start(&text)) return NULL;
     int failed = 0;
     const GuestMemory *memory = own_memory(fs);
+    GuestRegion stack = memory ? memory->stack : (GuestRegion){0};
     for (size_t i = 0; memory && i < memory->region_count && !failed; ++i) {
         GuestRegion region = memory->regions[i];
-        failed = text_append(&text, "%012llx-%012llx %c%c%cp 00000000 00:00 0\n",
-                             (unsigned long long)region.start.value,
-                             (unsigned long long)(region.start.value + region.size),
-                             (region.permissions & GUEST_READ) ? 'r' : '-',
-                             (region.permissions & GUEST_WRITE) ? 'w' : '-',
-                             (region.permissions & GUEST_EXEC) ? 'x' : '-');
+        if (stack.size && stack.start.value < region.start.value) {
+            failed = map_line(&text, stack, 1);
+            stack.size = 0;
+        }
+        int main_stack = memory->start_stack.value - region.start.value < region.size;
+        if (!failed) failed = map_line(&text, region, main_stack);
     }
-    if (memory && memory->stack.size && !failed)
-        failed = text_append(&text, "%012llx-%012llx rw-p 00000000 00:00 0 [stack]\n",
-                             (unsigned long long)memory->stack.start.value,
-                             (unsigned long long)(memory->stack.start.value + memory->stack.size));
+    if (stack.size && !failed) failed = map_line(&text, stack, 1);
     return text_finish(&text, failed, length);
 }
 
@@ -526,6 +532,8 @@ static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *
     char state = state_of(target, &name);
     // The process's memory is known only to itself.
     unsigned long long size = target->own ? 67108864 : 0, resident = target->own ? 4096 : 0;
+    const GuestMemory *memory = target->own ? own_memory(fs) : NULL;
+    unsigned long long start_stack = memory ? memory->start_stack.value : 0;
     uint64_t user_ns = task->user_ns, system_ns = task->system_ns;
     if (target->own && task->id == process->id && fs->local_cpu_times)
         fs->local_cpu_times(target->thread_dir ? task->id : 0, &user_ns, &system_ns);
@@ -534,10 +542,10 @@ static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *
     int failed = text_append(
         &text,
         "%d (%s) %c %d %d %d 0 %d 0 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu %llu %llu 18446744073709551615 "
-        "0 0 0 0 0 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0 0 0 0 0 0 0 %d\n",
+        "0 0 %llu 0 0 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0 0 0 0 0 0 0 %d\n",
         task->id, task->comm, state, process->parent, process->pgid, process->sid, target->view.foreground,
         (unsigned long long)(user_ns / CLOCK_TICK_NS), (unsigned long long)(system_ns / CLOCK_TICK_NS),
-        target->view.threads, (unsigned long long)(task->start_ns / CLOCK_TICK_NS), size, resident,
+        target->view.threads, (unsigned long long)(task->start_ns / CLOCK_TICK_NS), size, resident, start_stack,
         process->exit_signal, process->state == KERNEL_PID_ZOMBIE ? process->status : 0);
     return text_finish(&text, failed, length);
 }

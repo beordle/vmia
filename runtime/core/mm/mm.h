@@ -149,6 +149,7 @@ typedef struct MmSource {
     // The bytes at `contents` stay there, unchanged, while the instance runs (an image's file): a host
     // may read them when the guest does rather than copy them now (WebAssembly's, guest_paged_borrow).
     int lasting;
+    int immutable_file; // the file's contents cannot change for this instance
     // Whether the guest's open file may write the file, for a host whose handle does not say
     // (Windows): a shared mapping may only ever be writable when it may (else -LINUX_EACCES).
     int writable;
