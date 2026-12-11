@@ -57,11 +57,14 @@ sh runtime/tools/build_macos.sh /tmp/vmia   # or build_linux.sh / build_windows.
 /tmp/vmia/vmia restore --lazy --root /tmp/alpine https://.../app.snap
 ```
 
-### 3. Run full Linux in a browser (or one offline HTML5 file)
+### 3. Turn any Docker / OCI image into a single offline HTML5 file (`oci2html`)
+```sh
+python3 runtime/tools/oci2html.py alpine:3.21 -o alpine.html   # double-click file:// in Chrome/Safari
+```
+Or serve a multi-core browser page (`vmia-mt.wasm` + zero-COOP fallback):
 ```sh
 ZIG=.../zig sh runtime/tools/build_web.sh /path/to/rootfs /tmp/web
-node runtime/embed/web/serve.mjs /tmp/web                     # auto vmia-mt.wasm (multi-core)
-python3 runtime/tools/build_html.py /tmp/web /tmp/alpine.html # single offline HTML5 file
+node runtime/embed/web/serve.mjs /tmp/web
 ```
 
 See the **[Cookbook](docs/cookbook.md)** for macOS `--engine hv`, AI agent sandboxing (`--egress`), remote GDB/LLDB debugging, Wayland `?gui=`, and ESP32-S3 QEMU recipes.
