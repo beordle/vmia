@@ -806,6 +806,12 @@ DarwinGuestSpace *fixed_native_space(const KernelProcess *process) { return proc
 void fixed_native_reset(DarwinGuestSpace *space) {
     FixedProcess *self = bind_space(space);
     GuestMemory *memory = &space->memory;
+    memory->lazy = NULL;
+    if (self == &engine.root && engine.lazy_host) {
+        PosixSnapshotLazyHost *lh = engine.lazy_host;
+        engine.lazy_host = NULL;
+        if (!engine.forked_child) posix_snapshot_lazy_stop(lh);
+    }
     if (self == &engine.root && engine.memory_pressure_source) {
         dispatch_source_cancel(engine.memory_pressure_source);
         dispatch_release(engine.memory_pressure_source);
@@ -1071,6 +1077,8 @@ static void enter_thread(DarwinThread *st) {
     darwin_guest_thread_enter(&st->thread);
 }
 
+static _Noreturn void exit_thread(DarwinThread *state, int status);
+
 static void *fn_thread_start(void *opaque) {
     DarwinThread *st = opaque;
     while (!atomic_load_explicit(&st->started, memory_order_acquire)) sched_yield();
@@ -1089,7 +1097,16 @@ static void *fn_thread_start(void *opaque) {
         aarch64_set_guest_sp(&st->arch, st->pending_sp.value);
         st->start_pc = st->pending_entry.value;
     }
-    kernel_lock_release(task);
+    if (atomic_load_explicit(&task->process->freezing, memory_order_acquire)) {
+        GuestContext park_regs = {.v = st->arch.saved_v};
+        aarch64_shadow_save_context(&park_regs, &st->arch, st->start_pc);
+        kernel_signal_park(task, &park_regs);
+        kernel_lock_release(task);
+        if (task->exiting) exit_thread(st, 0);
+        st->start_pc = aarch64_shadow_load_context(&st->arch, &park_regs);
+    } else {
+        kernel_lock_release(task);
+    }
     lock_engine();
     uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, &st->arch, st->start_pc);
     unlock_engine();
@@ -1529,17 +1546,40 @@ static void init_holder_task(KernelTask *holder, KernelProcess *proc) {
     }
 }
 
+static _Atomic int restore_in_progress;
+static _Atomic int relay_quiesce;
+static _Atomic int relay_in_flight;
+
+static void fixed_native_quiesce_relays(int enable) {
+    if (enable) {
+        atomic_store_explicit(&relay_quiesce, 1, memory_order_seq_cst);
+        while (atomic_load_explicit(&relay_in_flight, memory_order_acquire) > 0) sched_yield();
+        darwin_guest_quiesce_relays(1);
+    } else {
+        darwin_guest_quiesce_relays(0);
+        atomic_store_explicit(&relay_quiesce, 0, memory_order_release);
+    }
+}
+
 static void relay_memory_pressure(void *context) {
+    if (atomic_load_explicit(&relay_quiesce, memory_order_acquire)) return;
     dispatch_source_t source = context;
     uint32_t notes = (uint32_t)dispatch_source_get_data(source);
     KernelProcess *proc = darwin_guest_process();
+    if (atomic_load_explicit(&proc->freezing, memory_order_acquire)) return;
     kernel_darwin_abi_lock(proc);
-    if (proc->tasks && engine.memory_pressure_source == source) {
-        KernelTask holder;
-        init_holder_task(&holder, proc);
-        kernel_current = &holder;
-        kernel_darwin_memory_pressure(&holder, &darwin_guest_primitives, notes);
-        kernel_current = NULL;
+    if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&
+        !atomic_load_explicit(&proc->freezing, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&relay_in_flight, 1, memory_order_acq_rel);
+        if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&
+            proc->tasks && engine.memory_pressure_source == source) {
+            KernelTask holder;
+            init_holder_task(&holder, proc);
+            kernel_current = &holder;
+            kernel_darwin_memory_pressure(&holder, &darwin_guest_primitives, notes);
+            kernel_current = NULL;
+        }
+        atomic_fetch_sub_explicit(&relay_in_flight, 1, memory_order_release);
     }
     kernel_darwin_abi_unlock(proc);
 }
@@ -1557,38 +1597,52 @@ int fixed_native_subscribe_memory_pressure(void) {
     return 0;
 }
 
-static _Atomic int restore_in_progress;
-
 void fixed_native_poll_mach_locked(void) {
     if (!engine.active || !engine.darwin_image ||
-        atomic_load_explicit(&restore_in_progress, memory_order_acquire))
+        atomic_load_explicit(&restore_in_progress, memory_order_acquire) ||
+        atomic_load_explicit(&relay_quiesce, memory_order_acquire))
         return;
     KernelProcess *proc = darwin_guest_process();
-    if (!proc->darwin.abi_lock_ready) return;
+    if (!proc->darwin.abi_lock_ready ||
+        atomic_load_explicit(&proc->freezing, memory_order_acquire))
+        return;
     kernel_darwin_abi_lock(proc);
-    if (proc->tasks && engine.active && engine.darwin_image) {
-        KernelTask holder;
-        init_holder_task(&holder, proc);
-        kernel_current = &holder;
-        kernel_darwin_poll_mach(&holder, &darwin_guest_primitives);
-        kernel_darwin_workqueue_proc_ready(&holder, &darwin_guest_primitives);
-        kernel_current = NULL;
+    if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&
+        !atomic_load_explicit(&proc->freezing, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&relay_in_flight, 1, memory_order_acq_rel);
+        if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&
+            proc->tasks && engine.active && engine.darwin_image) {
+            KernelTask holder;
+            init_holder_task(&holder, proc);
+            kernel_current = &holder;
+            kernel_darwin_poll_mach(&holder, &darwin_guest_primitives);
+            kernel_darwin_workqueue_proc_ready(&holder, &darwin_guest_primitives);
+            kernel_current = NULL;
+        }
+        atomic_fetch_sub_explicit(&relay_in_flight, 1, memory_order_release);
     }
     kernel_darwin_abi_unlock(proc);
 }
 
 int fixed_native_ingest_mach(uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity) {
     int accepted = 0;
-    if (!engine.darwin_image) return 0;
+    if (!engine.darwin_image || atomic_load_explicit(&relay_quiesce, memory_order_acquire)) return 0;
     KernelProcess *proc = darwin_guest_process();
+    if (atomic_load_explicit(&proc->freezing, memory_order_acquire)) return 0;
     kernel_darwin_abi_lock(proc);
-    if (proc->tasks && engine.darwin_image) {
-        KernelTask holder;
-        init_holder_task(&holder, proc);
-        kernel_current = &holder;
-        accepted = kernel_darwin_ingest_mach(&holder, &darwin_guest_primitives,
-                                            name, receiver, message, capacity);
-        kernel_current = NULL;
+    if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&
+        !atomic_load_explicit(&proc->freezing, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&relay_in_flight, 1, memory_order_acq_rel);
+        if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&
+            proc->tasks && engine.darwin_image) {
+            KernelTask holder;
+            init_holder_task(&holder, proc);
+            kernel_current = &holder;
+            accepted = kernel_darwin_ingest_mach(&holder, &darwin_guest_primitives,
+                                                name, receiver, message, capacity);
+            kernel_current = NULL;
+        }
+        atomic_fetch_sub_explicit(&relay_in_flight, 1, memory_order_release);
     }
     kernel_darwin_abi_unlock(proc);
     return accepted;
@@ -1712,6 +1766,8 @@ void fixed_native_fork_child(int host_writes) {
     // The inherited dispatch source belongs to the parent's libdispatch queues.
     engine.memory_pressure_source = NULL;
     engine.forked_child = 1;
+    atomic_store_explicit(&relay_quiesce, 0, memory_order_relaxed);
+    atomic_store_explicit(&relay_in_flight, 0, memory_order_relaxed);
     engine_locks_init();
     lock_engine_state();
     aarch64_shadow_forked(engine.root.shadow, host_writes);
@@ -3070,6 +3126,7 @@ static const char *prepare_snapshot(KernelSnapshotSave *save, MmSpace *memory) {
 static DarwinSnapshotEngine snapshot_engine = {
     .prepare = prepare_snapshot,
     .prepare_process = prepare_inprocess_snapshot,
+    .quiesce_relays = fixed_native_quiesce_relays,
 };
 
 static int start_snapshot_gate(int snapshots) {

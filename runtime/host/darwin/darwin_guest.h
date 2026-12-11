@@ -19,6 +19,7 @@ void darwin_guest_child_notice(void *context, const KernelPidNotice *notice);
 // wait and receive (core/instance/process_table.h, KernelProcessTableHost), in a wait's call
 // (receive takes the process's SIGNAL locks, to the end of the call).
 void darwin_guest_service_children(void);
+void darwin_guest_quiesce_relays(int enable);
 void darwin_guest_collect_children(void);
 int darwin_guest_wait_children(KernelTask *waiter, _Atomic uint32_t *events, uint32_t seen);
 void darwin_guest_receive_child_signals(void);

@@ -651,6 +651,7 @@ static void consume_event(KernelProcess *process, DarwinWorkqueueEvent *event) {
 
 static int spawn_worker(KernelTask *parent, const DarwinHost *darwin, uint32_t job,
                         const DarwinWorkqueueEvent *event) {
+    if (atomic_load_explicit(&parent->process->freezing, memory_order_acquire)) return -LINUX_EAGAIN;
     DarwinAbiState *state = &parent->process->darwin;
     DarwinWorkqueue *queue = &state->workqueue;
     const int16_t saved_filter = event ? event->event.filter : 0;
