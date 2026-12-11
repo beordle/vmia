@@ -41,6 +41,7 @@ enum {
     KERNEL_CAP_MKNOD = 27,
     KERNEL_CAP_SETFCAP = 31,
     KERNEL_CAP_MAC_OVERRIDE = 32,
+    KERNEL_CAP_WAKE_ALARM = 35,
 };
 
 #define KERNEL_CAP_BIT(cap) (UINT64_C(1) << (cap))
