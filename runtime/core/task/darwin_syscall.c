@@ -5844,6 +5844,7 @@ enum { IO_MAIN, IO_ITERATOR, IO_REGISTRY_ROOT, IO_PLATFORM, IO_RESOURCES, IO_SUR
        IO_ARM_IO, IO_DISPLAY_CONTROLLER, IO_FRAMEBUFFER, IO_POINTER, IO_KEYBOARD, IO_HID_SYSTEM, IO_ACCELERATOR,
        IO_DIAGNOSTIC_DATA, IO_PM_ROOT_DOMAIN, IO_NVRAM, IO_POWER_SOURCE, IO_SMC,
        IO_NET_CONTROLLER, IO_NET_INTERFACE, IO_BACKLIGHT, IO_ALS, IO_VIRTIO_SOUND,
+       IO_STORAGE_DEVICE, IO_MEDIA, IO_USB_CONTROLLER, IO_BLUETOOTH, IO_MEDIA_KEYS,
        IO_REGISTRY_END, IO_SURFACE_CLIENT = IO_REGISTRY_END, IO_FRAMEBUFFER_CLIENT, IO_CLOSED_CLIENT,
        IO_HID_CLIENT, IO_HID_OPEN_CLIENT, IO_HID_KBD_CLIENT, IO_HID_KBD_OPEN_CLIENT,
        IO_HID_EVENT_POINTER_CLIENT, IO_HID_EVENT_KBD_CLIENT,
@@ -6016,7 +6017,8 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
         .planes = {{"IOService:/",
                     (1u << IO_RESOURCES) | (1u << IO_ARM_IO) | (1u << IO_POINTER) | (1u << IO_KEYBOARD) |
                     (1u << IO_ACCELERATOR) | (1u << IO_PM_ROOT_DOMAIN) | (1u << IO_NVRAM) |
-                    (1u << IO_SMC) | (1u << IO_NET_CONTROLLER) | (1u << IO_ALS) | (1u << IO_VIRTIO_SOUND),
+                    (1u << IO_SMC) | (1u << IO_NET_CONTROLLER) | (1u << IO_ALS) | (1u << IO_VIRTIO_SOUND) |
+                    (1u << IO_STORAGE_DEVICE) | (1u << IO_USB_CONTROLLER) | (1u << IO_BLUETOOTH) | (1u << IO_MEDIA_KEYS),
                     1u << IO_REGISTRY_ROOT},
                    {"IODeviceTree:/", (1u << IO_ARM_IO) | (1u << IO_NVRAM), 1u << IO_REGISTRY_ROOT}},
     },
@@ -6133,6 +6135,36 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
             [IO_SERVICE_PLANE] = {"IOService:/AppleVirtIOSound", 0, 1u << IO_PLATFORM},
         },
     },
+    [IO_STORAGE_DEVICE] = {
+        .name = "VMIAVirtIOBlock", .class = "VMIAVirtIOBlock", .superclass = "IOBlockStorageDevice",
+        .planes = {
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock", 1u << IO_MEDIA, 1u << IO_PLATFORM},
+        },
+    },
+    [IO_MEDIA] = {
+        .name = "disk1s1", .class = "AppleAPFSVolume", .superclass = "IOMedia",
+        .planes = {
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock/disk1s1", 0, 1u << IO_STORAGE_DEVICE},
+        },
+    },
+    [IO_USB_CONTROLLER] = {
+        .name = "VMIAUSBHostController", .class = "VMIAUSBHostController", .superclass = "IOUSBHostController",
+        .planes = {
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAUSBHostController", 0, 1u << IO_PLATFORM},
+        },
+    },
+    [IO_BLUETOOTH] = {
+        .name = "VMIABluetoothHCI", .class = "VMIABluetoothHCI", .superclass = "IOBluetoothHCIController",
+        .planes = {
+            [IO_SERVICE_PLANE] = {"IOService:/VMIABluetoothHCI", 0, 1u << IO_PLATFORM},
+        },
+    },
+    [IO_MEDIA_KEYS] = {
+        .name = "VMIAConsumerHID", .class = "VMIAConsumerHID", .superclass = "IOHIDDevice",
+        .planes = {
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAConsumerHID", 0, 1u << IO_PLATFORM},
+        },
+    },
 };
 
 static DarwinDevicePropertyTable darwin_iokit_entry_properties(unsigned object) {
@@ -6145,6 +6177,11 @@ static DarwinDevicePropertyTable darwin_iokit_entry_properties(unsigned object) 
     if (object == IO_BACKLIGHT) return darwin_device_backlight_properties();
     if (object == IO_ALS) return darwin_device_als_properties();
     if (object == IO_VIRTIO_SOUND) return darwin_device_virtio_sound_properties();
+    if (object == IO_STORAGE_DEVICE) return darwin_device_storage_device_properties();
+    if (object == IO_MEDIA) return darwin_device_media_properties();
+    if (object == IO_USB_CONTROLLER) return darwin_device_usb_controller_properties();
+    if (object == IO_BLUETOOTH) return darwin_device_bluetooth_properties();
+    if (object == IO_MEDIA_KEYS) return darwin_device_consumer_hid_properties();
     return (DarwinDevicePropertyTable){
         .properties = darwin_io_registry[object].properties,
         .count = darwin_io_registry[object].property_count,
@@ -6194,6 +6231,11 @@ static int darwin_iokit_conforms(unsigned object, const char *class) {
     if (object == IO_BACKLIGHT) return darwin_device_backlight_conforms(class);
     if (object == IO_ALS) return darwin_device_als_conforms(class);
     if (object == IO_VIRTIO_SOUND) return darwin_device_virtio_sound_conforms(class);
+    if (object == IO_STORAGE_DEVICE) return darwin_device_storage_device_conforms(class);
+    if (object == IO_MEDIA) return darwin_device_media_conforms(class);
+    if (object == IO_USB_CONTROLLER) return darwin_device_usb_controller_conforms(class);
+    if (object == IO_BLUETOOTH) return darwin_device_bluetooth_conforms(class);
+    if (object == IO_MEDIA_KEYS) return darwin_device_consumer_hid_conforms(class);
     const DarwinRegistryEntry *entry = &darwin_io_registry[object];
     return !strcmp(class, entry->class) || (entry->superclass && !strcmp(class, entry->superclass)) ||
            !strcmp(class, "IORegistryEntry") ||
@@ -7465,6 +7507,31 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             uint32_t st = darwin_device_virtio_sound_call_method(audio, &mreq, out_struct, sizeof(out_struct),
                                                                  &out_struct_size, out_scalars, &out_scalar_count);
             if (st) return darwin_iokit_reply(memory, address, capacity, header, st, NULL, 0);
+            // Deliver standard IOKit OSNotificationHeader64 (kOSAsyncCompleteMessageID = 53)
+            // to wake_port so AppleVirtIOSound.driver's async completion block fires.
+            DarwinMachPortDescriptor wake_desc;
+            memcpy(&wake_desc, request + HEADER + 4, sizeof(wake_desc));
+            DarwinPort *wake_target = darwin_port(&task->process->darwin, wake_desc.name);
+            if (wake_target && wake_target->kind == DARWIN_PORT_RECEIVE) {
+                enum { OS_ASYNC_COMPLETE_MSG_ID = 53, OS_ASYNC_BODY_BYTES = 76 };
+                DarwinMachPacket *pkt = calloc(1, sizeof(*pkt) + OS_ASYNC_BODY_BYTES);
+                if (pkt) {
+                    pkt->header = (DarwinMachHeader){
+                        .bits = MACH_MOVE_SEND << 8,
+                        .size = sizeof(DarwinMachHeader) + OS_ASYNC_BODY_BYTES,
+                        .local_port = wake_target->name,
+                        .id = OS_ASYNC_COMPLETE_MSG_ID,
+                    };
+                    uint32_t content_sz = 4, msg_type = 0, async_res = st;
+                    uint64_t refs[8] = {0};
+                    if (ref_count) memcpy(refs, request + ASYNC_PREFIX + NDR + 4, (size_t)ref_count * sizeof(uint64_t));
+                    memcpy(pkt->body + 0, &content_sz, 4);
+                    memcpy(pkt->body + 4, &msg_type, 4);
+                    memcpy(pkt->body + 8, refs, sizeof(refs));
+                    memcpy(pkt->body + 72, &async_res, 4);
+                    darwin_mach_enqueue(task, darwin, wake_target, pkt);
+                }
+            }
             uint8_t out_body[1280] = {0};
             uint32_t out_sz = (uint32_t)out_struct_size;
             memcpy(out_body, &out_sz, 4);
@@ -7654,7 +7721,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
                 }
             }
         }
-        if (id == DARWIN_IO_ENTRY_SET_PROPERTIES && object == IO_NVRAM) {
+        if (id == DARWIN_IO_ENTRY_SET_PROPERTIES && (object == IO_NVRAM || object == IO_BACKLIGHT)) {
             // Accept NVRAM property updates cleanly (mutable in-memory store).
             uint32_t result_code = 0;
             return darwin_iokit_reply(memory, address, capacity, header, 0, &result_code, sizeof(result_code));

@@ -820,3 +820,184 @@ int darwin_device_net_interface_conforms(const char *class_name) {
            !strcmp(class_name, "IORegistryEntry") ||
            !strcmp(class_name, "OSObject");
 }
+
+// ============================================================================
+// Virtual Block Storage & APFS Volume (IOBlockStorageDevice + IOMedia disk1s1)
+// ============================================================================
+
+static const uint64_t stor_true = 1;
+static const uint64_t stor_false = 0;
+static const uint64_t stor_block_size = 4096;
+static const uint64_t stor_size_bytes = UINT64_C(256) << 30;
+static const uint64_t stor_bsd_major = 1;
+static const uint64_t stor_bsd_minor = 1;
+static const uint64_t stor_bsd_unit = 1;
+
+static const DarwinIOProperty darwin_dev_storage_props[] = {
+    {"IOClass", "VMIAVirtIOBlock", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAVirtIOBlock") - 1},
+    {"Product Name", "VMIA Virtual SSD", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA Virtual SSD") - 1},
+    {"Vendor Name", "VMIA", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA") - 1},
+    {"Medium Type", "Solid State", DARWIN_IO_PROPERTY_STRING, sizeof("Solid State") - 1},
+    {"Physical Interconnect", "Virtual Interface", DARWIN_IO_PROPERTY_STRING, sizeof("Virtual Interface") - 1},
+    {"Physical Interconnect Location", "Internal", DARWIN_IO_PROPERTY_STRING, sizeof("Internal") - 1},
+    {"Internal", &stor_true, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Removable", &stor_false, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Preferred Block Size", &stor_block_size, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_block_size)},
+};
+
+static const DarwinIOProperty darwin_dev_media_props[] = {
+    {"IOClass", "AppleAPFSVolume", DARWIN_IO_PROPERTY_STRING, sizeof("AppleAPFSVolume") - 1},
+    {"BSD Name", "disk1s1", DARWIN_IO_PROPERTY_STRING, sizeof("disk1s1") - 1},
+    {"BSD Major", &stor_bsd_major, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_major)},
+    {"BSD Minor", &stor_bsd_minor, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_minor)},
+    {"BSD Unit", &stor_bsd_unit, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_unit)},
+    {"Content", "Apple_APFS", DARWIN_IO_PROPERTY_STRING, sizeof("Apple_APFS") - 1},
+    {"UUID", "00000000-0000-1000-8000-02564D494110", DARWIN_IO_PROPERTY_STRING,
+     sizeof("00000000-0000-1000-8000-02564D494110") - 1},
+    {"Size", &stor_size_bytes, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_size_bytes)},
+    {"Preferred Block Size", &stor_block_size, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_block_size)},
+    {"Leaf", &stor_true, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Whole", &stor_false, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Writable", &stor_true, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Ejectable", &stor_false, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Removable", &stor_false, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Open", &stor_true, DARWIN_IO_PROPERTY_BOOL, 0},
+};
+
+DarwinDevicePropertyTable darwin_device_storage_device_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_storage_props,
+        .count = sizeof(darwin_dev_storage_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+DarwinDevicePropertyTable darwin_device_media_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_media_props,
+        .count = sizeof(darwin_dev_media_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+int darwin_device_storage_device_conforms(const char *class_name) {
+    return !strcmp(class_name, "VMIAVirtIOBlock") ||
+           !strcmp(class_name, "IOBlockStorageDevice") ||
+           !strcmp(class_name, "IOBlockStorageDriver") ||
+           !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
+
+int darwin_device_media_conforms(const char *class_name) {
+    return !strcmp(class_name, "AppleAPFSVolume") ||
+           !strcmp(class_name, "AppleAPFSMedia") ||
+           !strcmp(class_name, "IOMedia") ||
+           !strcmp(class_name, "IOStorage") ||
+           !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
+
+// ============================================================================
+// Virtual USB Host Controller, Bluetooth HCI, and Consumer Media-Keys HID
+// ============================================================================
+
+static const uint64_t usb_true = 1;
+static const uint64_t usb_location_id = 0x01000000;
+static const DarwinIOProperty darwin_dev_usb_props[] = {
+    {"IOClass", "VMIAUSBHostController", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAUSBHostController") - 1},
+    {"locationID", &usb_location_id, DARWIN_IO_PROPERTY_NUMBER, sizeof(usb_location_id)},
+    {"Built-In", &usb_true, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"USB Product Name", "VMIA Virtual USB Host Controller", DARWIN_IO_PROPERTY_STRING,
+     sizeof("VMIA Virtual USB Host Controller") - 1},
+};
+
+static const uint64_t bt_powered = 0;
+static const uint8_t bt_address[6] = {0x02, 0x56, 0x4d, 0x49, 0x41, 0x02};
+static const DarwinIOProperty darwin_dev_bt_props[] = {
+    {"IOClass", "VMIABluetoothHCI", DARWIN_IO_PROPERTY_STRING, sizeof("VMIABluetoothHCI") - 1},
+    {"BluetoothDeviceAddressData", bt_address, DARWIN_IO_PROPERTY_DATA, sizeof(bt_address)},
+    {"ControllerPowerState", &bt_powered, DARWIN_IO_PROPERTY_NUMBER, sizeof(bt_powered)},
+    {"Transport", "Virtual", DARWIN_IO_PROPERTY_STRING, sizeof("Virtual") - 1},
+};
+
+static const uint64_t cons_usage_page = 0x0c;
+static const uint64_t cons_usage = 0x01;
+static const uint64_t cons_vendor = 0x1234;
+static const uint64_t cons_product = 4;
+static const uint64_t cons_location_id = 0x103;
+static const uint64_t cons_true = 1;
+static const uint64_t cons_report_interval = 8000;
+
+static const DarwinIOProperty cons_usage_pair[] = {
+    {"DeviceUsagePage", &cons_usage_page, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_usage_page)},
+    {"DeviceUsage", &cons_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_usage)},
+};
+static const DarwinIOProperty cons_usage_pairs[] = {
+    {NULL, cons_usage_pair, DARWIN_IO_PROPERTY_DICT, sizeof(cons_usage_pair) / sizeof(DarwinIOProperty)},
+};
+
+static const DarwinIOProperty darwin_dev_consumer_hid_props[] = {
+    {"IOClass", "VMIAConsumerHID", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAConsumerHID") - 1},
+    {"IOProviderClass", "IOHIDDevice", DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDDevice") - 1},
+    {"LocationID", &cons_location_id, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_location_id)},
+    {"PrimaryUsagePage", &cons_usage_page, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_usage_page)},
+    {"PrimaryUsage", &cons_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_usage)},
+    {"VendorID", &cons_vendor, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_vendor)},
+    {"ProductID", &cons_product, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_product)},
+    {"Built-In", &cons_true, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Transport", "Virtual", DARWIN_IO_PROPERTY_STRING, sizeof("Virtual") - 1},
+    {"Product", "VMIA Media Keys", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA Media Keys") - 1},
+    {"HIDServiceSupport", &cons_true, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"ReportInterval", &cons_report_interval, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_report_interval)},
+    {"DeviceUsagePairs", cons_usage_pairs, DARWIN_IO_PROPERTY_ARRAY,
+     sizeof(cons_usage_pairs) / sizeof(DarwinIOProperty)},
+    {"IOUserClientClass", "IOHIDEventServiceUserClient", DARWIN_IO_PROPERTY_STRING,
+     sizeof("IOHIDEventServiceUserClient") - 1},
+};
+
+DarwinDevicePropertyTable darwin_device_usb_controller_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_usb_props,
+        .count = sizeof(darwin_dev_usb_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+DarwinDevicePropertyTable darwin_device_bluetooth_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_bt_props,
+        .count = sizeof(darwin_dev_bt_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+DarwinDevicePropertyTable darwin_device_consumer_hid_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_consumer_hid_props,
+        .count = sizeof(darwin_dev_consumer_hid_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+int darwin_device_usb_controller_conforms(const char *class_name) {
+    return !strcmp(class_name, "VMIAUSBHostController") ||
+           !strcmp(class_name, "IOUSBHostController") ||
+           !strcmp(class_name, "AppleUSBHostController") ||
+           !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
+
+int darwin_device_bluetooth_conforms(const char *class_name) {
+    return !strcmp(class_name, "VMIABluetoothHCI") ||
+           !strcmp(class_name, "IOBluetoothHCIController") ||
+           !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
+
+int darwin_device_consumer_hid_conforms(const char *class_name) {
+    return !strcmp(class_name, "VMIAConsumerHID") ||
+           !strcmp(class_name, "IOHIDEventService") ||
+           !strcmp(class_name, "IOHIDDevice") ||
+           !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
