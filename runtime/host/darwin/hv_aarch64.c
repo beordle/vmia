@@ -887,7 +887,8 @@ static int hv_replace_program(KernelProgram *program) {
     GuestAddress sp = {0}, entry = {0};
     KernelImageFile program_file = kernel_program_image(program);
     KernelImageFile interpreter_file = kernel_program_interpreter_image(program);
-    const char *error = fixed_native_install(space, &program->image, &program_file, &program->interpreter,
+    const char *error = fixed_native_install(space, proc->process, &program->image, &program_file,
+                                             &program->interpreter,
                                              program->interpreter_contents.data ? &interpreter_file : NULL,
                                              program->exec.path, program->exec.argc, program->exec.argv,
                                              program->exec.envc, program->exec.envp, &sp, &entry);
@@ -1006,7 +1007,8 @@ static int hv_inprocess_load(void *ctx, KernelInprocessChild *child, void *progr
     GuestAddress sp = {0}, entry = {0};
     KernelImageFile program_file = kernel_program_image(program);
     KernelImageFile interpreter_file = kernel_program_interpreter_image(program);
-    const char *error = fixed_native_install(self->space, &program->image, &program_file, &program->interpreter,
+    const char *error = fixed_native_install(self->space, self->process, &program->image, &program_file,
+                                             &program->interpreter,
                                              program->interpreter_contents.data ? &interpreter_file : NULL,
                                              program->exec.path, program->exec.argc, program->exec.argv,
                                              program->exec.envc, program->exec.envp, &sp, &entry);

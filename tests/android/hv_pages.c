@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -43,8 +44,20 @@ static int check_start_stack(uintptr_t *base) {
     return 1;
 }
 
+static volatile sig_atomic_t received;
+static void on_signal(int signal) { received = signal; }
+
 int main(int argc, char **argv) {
-    if (argc == 2) return (uintptr_t)&argc == strtoull(argv[1], NULL, 16);
+    if (argc == 2) {
+        // Use the ABI without SA_RESTORER so the handler returns via this image's vDSO.
+        struct {
+            void (*handler)(int);
+            unsigned long flags, restorer, mask;
+        } action = {.handler = on_signal};
+        CHECK(!syscall(SYS_rt_sigaction, SIGUSR1, &action, NULL, sizeof(action.mask)));
+        CHECK(!kill(getpid(), SIGUSR1) && received == SIGUSR1);
+        return (uintptr_t)&argc == strtoull(argv[1], NULL, 16);
+    }
     CHECK(sysconf(_SC_PAGESIZE) == PAGE);
     struct rlimit limit;
     CHECK(!getrlimit(RLIMIT_STACK, &limit) && limit.rlim_cur);
@@ -135,7 +148,13 @@ int main(int argc, char **argv) {
     snprintf(address, sizeof(address), "%llx", (unsigned long long)(uintptr_t)&argc);
     puts("4 KiB pages: permissions, replacement, discard, shared aliases, and concurrent processes passed");
     CHECK(!fflush(stdout));
-    execl(argv[0], argv[0], address, (char *)NULL);
-    perror("exec");
-    return 1;
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        execl(argv[0], argv[0], address, (char *)NULL);
+        perror("exec");
+        _exit(1);
+    }
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    return 0;
 }

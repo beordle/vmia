@@ -38,7 +38,8 @@ static int replace_program(KernelProgram *program) {
     GuestAddress sp = {0}, entry = {0};
     KernelImageFile program_file = kernel_program_image(program);
     KernelImageFile interpreter_file = kernel_program_interpreter_image(program);
-    const char *error = fixed_native_install(space, &program->image, &program_file, &program->interpreter,
+    const char *error = fixed_native_install(space, kernel_current->process, &program->image, &program_file,
+                                             &program->interpreter,
                                              program->interpreter_contents.data ? &interpreter_file : NULL,
                                              program->exec.path, program->exec.argc, program->exec.argv,
                                              program->exec.envc, program->exec.envp, &sp, &entry);
@@ -127,7 +128,8 @@ const char *aarch64_guest_first_program(DarwinGuestSpace *space, size_t argc, ch
         darwin_guest_show_program(&program);
         KernelImageFile program_file = kernel_program_image(&program);
         KernelImageFile interpreter_file = kernel_program_interpreter_image(&program);
-        error = fixed_native_install(space, &program.image, &program_file, &program.interpreter,
+        error = fixed_native_install(space, darwin_guest_process(), &program.image, &program_file,
+                                     &program.interpreter,
                                      program.interpreter_contents.data ? &interpreter_file : NULL, program.exec.path,
                                      program.exec.argc, program.exec.argv, program.exec.envc, program.exec.envp, sp,
                                      entry);
