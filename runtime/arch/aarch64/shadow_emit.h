@@ -123,6 +123,7 @@ typedef struct AArch64ThreadState {
     uint64_t ret_stack[FN_RET_SLOTS][2]; // FN_RET_STACK: guest return address, host address
     uint64_t counts[FN_COUNT_SLOTS];     // FN_COUNTS: the counting build's (AArch64CountKind)
     uint64_t sync_flo, sync_hi;          // FN_SYNC_FLO, FN_SYNC_HI: code named by IC IVAU
+    uint64_t guest_aprr;                 // FN_GUEST_APRR: virtualized Darwin APRR_EL0 (S3_6_C15_C1_5)
     // Protected by the engine lock: the engine's return generation the thread's return stack is of
     // (engine/shadow/aarch64.c, drop_return_stacks), and the guest pc of the thread's last
     // aarch64_shadow_save_context.
