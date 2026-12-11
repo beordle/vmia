@@ -16,6 +16,7 @@ typedef struct KernelAudio KernelAudio;
 
 KernelAudio *kernel_audio_new(const HostAudio *host);
 void kernel_audio_free(KernelAudio *audio);
+const HostAudio *kernel_audio_host(const KernelAudio *audio);
 
 int kernel_audio_open(struct Instance *instance, unsigned flags, GuestFdResource *out);
 void kernel_audio_stat(KernelStat *status);
