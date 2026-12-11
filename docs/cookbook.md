@@ -54,7 +54,24 @@ sleep 3
 
 ---
 
-## 4. Browser WebAssembly & Offline Single-File HTML5 Bundle
+## 4. Browser WebAssembly & Single-File HTML5 (`oci2html`)
+
+Turn any OCI / Docker image (Docker Hub, GHCR, Quay, Harbor, or a local `docker save` tarball) directly into a double-clickable offline HTML5 file (`VMIAHTML1`) — zero Docker daemon required:
+
+```sh
+# Pull from OCI registry -> auto-select linux/arm64 (or --arch amd64) -> single offline .html
+python3 runtime/tools/oci2html.py alpine:3.21 -o alpine.html
+
+# With a registry mirror, custom startup command, or local `docker save` tar
+python3 runtime/tools/oci2html.py alpine:3.21 --mirror mirror.gcr.io -o alpine.html
+python3 runtime/tools/oci2html.py --tar ./my-image.tar --cmd "/bin/sh -l" -o app.html
+
+# Thin ~2 MiB HTML pointing to a remote rootfs.pack on R2 / S3 / COS
+python3 runtime/tools/oci2html.py alpine:3.21 --pack-only -o rootfs.pack
+python3 runtime/tools/oci2html.py alpine:3.21 --rootfs-url https://.../rootfs.pack -o thin.html
+```
+
+Or build and serve the multi-core WebAssembly page (`vmia-mt.wasm` + zero-COOP fallback):
 
 ```sh
 ZIG=.../zig sh runtime/tools/build_web.sh /path/to/rootfs /tmp/web
@@ -64,9 +81,6 @@ node runtime/embed/web/serve.mjs /tmp/web
 
 # Plain static HTTP -> automatically falls back to vmia.wasm (no SAB required)
 node runtime/embed/web/serve.mjs /tmp/web --no-isolation
-
-# Single self-contained offline HTML5 file (works over file://)
-python3 runtime/tools/build_html.py /tmp/web /tmp/vmia-alpine.html
 ```
 
 Pass `?gui=COMMAND` in the URL to render guest Wayland windows on WebGPU / WebGL2 / 2D Canvas instead of xterm.js, or `--wisp wss://...` (`?wisp=`) to enable outbound TCP and DNS through a Wisp relay ([Node](../runtime/embed/wisp/server.mjs) or [Cloudflare Worker](../runtime/embed/wisp/cloudflare/)).
