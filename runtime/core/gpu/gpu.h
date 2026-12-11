@@ -9,7 +9,26 @@ enum {
     VMIA_GPU_MAX_HANDLES = 4096,
     VMIA_GPU_MAX_COLOR_ATTACHMENTS = 8,
     VMIA_GPU_NAME_MAX = 128,
+    VMIA_GPU_TRACE_RING_SIZE = 128,
 };
+
+typedef struct {
+    uint64_t ts_ns;
+    uint32_t op;
+    int32_t status; // 1 = IN-FLIGHT, 0 = OK, <0 = error
+    uint32_t dur_us;
+    uint32_t handle;
+    uint64_t arg0;
+    uint64_t arg1;
+} VmiaGpuTraceEntry;
+
+typedef struct {
+    _Atomic uint64_t head;
+    _Atomic uint64_t total_ops;
+    _Atomic uint64_t total_submits;
+    _Atomic uint64_t total_errors;
+    VmiaGpuTraceEntry entries[VMIA_GPU_TRACE_RING_SIZE];
+} KernelGpuTraceRing;
 
 // Standardized high-level virtual GPU opcodes (shared across Darwin VMIAMetal and future Linux guests).
 enum VmiaGpuOp {
@@ -776,6 +795,7 @@ struct KernelGpuContext {
     uint32_t capacity;
     uint64_t next_fence;
     uint64_t completed_fence;
+    KernelGpuTraceRing *trace;
 };
 
 // Callbacks provided by the ABI layer for guest VA translation and zero-copy shared fd mapping.
@@ -786,11 +806,15 @@ typedef struct {
                               uint64_t *out_total_size);
     uint64_t (*map_shared_fd)(void *ctx, int fd, uint64_t size);
     void (*close_fd)(void *ctx, int fd);
+    uint64_t (*now_ns)(void *ctx);
 } KernelGpuResolveOps;
 
 void kernel_gpu_context_init(KernelGpuContext *ctx, const KernelGpuBackend *backend);
 void kernel_gpu_context_destroy(KernelGpuContext *ctx);
 void *kernel_gpu_lookup(const KernelGpuContext *ctx, uint32_t handle, uint32_t expected_kind);
+const char *kernel_gpu_op_name(uint32_t op);
+size_t kernel_gpu_trace_format(const KernelGpuContext *ctx, uint64_t now_ns, char *buf, size_t cap,
+                               size_t max_entries);
 int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
                         const KernelGpuResolveOps *resolve,
                         const uint64_t *in_scalars, uint32_t in_scalar_count,

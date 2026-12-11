@@ -1252,6 +1252,11 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
                 hi, (unsigned long long)qa, wp, hd, tl,
                 (unsigned long long)process->darwin.hid_queues[hi].last_raw);
     }
+    if (process->darwin.gpu.trace) {
+        char gbuf[4096];
+        size_t glen = kernel_gpu_trace_format(&process->darwin.gpu, (uint64_t)now_ns, gbuf, sizeof(gbuf), 24);
+        if (glen) (void)write(fd, gbuf, glen);
+    }
     for (KernelTask *t = process->tasks; t; t = t->next_task) {
         const DarwinAbiThread *dt = &t->darwin;
         if (dt->trace_in_syscall) {

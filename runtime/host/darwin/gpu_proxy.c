@@ -4,6 +4,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -101,6 +103,7 @@ static int recv_all_fd(int sock, void *buf, size_t len, int *out_fd) {
 static int proxy_rpc(GpuProxyCtx *pctx, const GpuIpcReq *req, const void *payload, int send_fd,
                      GpuIpcResp *resp, void *out_buf, size_t out_cap, int *out_fd) {
     if (out_fd) *out_fd = -1;
+    if (req->payload_len > 0 && !payload) return -1;
     pthread_mutex_lock(&pctx->lock);
     int err = send_all_fd(pctx->sock, req, sizeof(*req), send_fd);
     if (!err && payload && req->payload_len > 0)
@@ -109,6 +112,14 @@ static int proxy_rpc(GpuProxyCtx *pctx, const GpuIpcReq *req, const void *payloa
     if (!err && resp->magic != GPU_IPC_MAGIC) err = -1;
     if (!err && resp->payload_len > 0) {
         if (!out_buf || resp->payload_len > out_cap) {
+            // Drain unread response payload so the stream stays framed.
+            uint8_t sink[4096];
+            size_t rem = resp->payload_len;
+            while (rem > 0) {
+                size_t chunk = rem < sizeof(sink) ? rem : sizeof(sink);
+                if (recv_all_fd(pctx->sock, sink, chunk, NULL) != 0) break;
+                rem -= chunk;
+            }
             err = -1;
         } else {
             err = recv_all_fd(pctx->sock, out_buf, resp->payload_len, NULL);
@@ -185,12 +196,14 @@ static void *proxy_buffer_create(void *vctx, void *shared_host_va, uint64_t leng
     if (proxy_rpc(pctx, &req, NULL, -1, &resp, NULL, 0, NULL) != 0 || !resp.res0) return NULL;
     uint32_t sh = (uint32_t)resp.res0;
     if (shared_host_va && length > 0 && length <= 16u * 1024u * 1024u) {
+        pthread_mutex_lock(&pctx->lock);
         for (size_t i = 0; i < PROXY_MAX_SHADOW_BUFS; ++i) {
             if (!pctx->shadow_bufs[i].srv_handle) {
                 pctx->shadow_bufs[i] = (ProxyShadowBuf){.srv_handle = sh, .host_va = shared_host_va, .length = (size_t)length};
                 break;
             }
         }
+        pthread_mutex_unlock(&pctx->lock);
     }
     return (void *)(uintptr_t)sh;
 }
@@ -589,12 +602,14 @@ static void proxy_object_destroy(void *vctx, uint32_t kind, void *backend_obj) {
     }
     uint32_t sh = (uint32_t)(uintptr_t)backend_obj;
     if (kind == VMIA_GPU_OBJ_BUFFER) {
+        pthread_mutex_lock(&pctx->lock);
         for (size_t i = 0; i < PROXY_MAX_SHADOW_BUFS; ++i) {
             if (pctx->shadow_bufs[i].srv_handle == sh) {
                 pctx->shadow_bufs[i] = (ProxyShadowBuf){0};
                 break;
             }
         }
+        pthread_mutex_unlock(&pctx->lock);
     }
     GpuIpcReq req = {
         .magic = GPU_IPC_MAGIC,
@@ -852,8 +867,28 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
 
 static void sync_shadow_bufs(GpuProxyCtx *pctx) {
     for (size_t i = 0; i < PROXY_MAX_SHADOW_BUFS; ++i) {
+        pthread_mutex_lock(&pctx->lock);
         ProxyShadowBuf sb = pctx->shadow_bufs[i];
+        pthread_mutex_unlock(&pctx->lock);
         if (!sb.srv_handle || !sb.host_va || !sb.length) continue;
+        // Safely snapshot guest shadow buffer via mach_vm_read_overwrite before sending
+        // GpuIpcReq so an unmapped guest VA can never cause sendmsg EFAULT mid-frame.
+        uint8_t *tmp = malloc(sb.length);
+        if (!tmp) continue;
+        mach_vm_size_t got = 0;
+        kern_return_t kr = mach_vm_read_overwrite(mach_task_self(),
+                                                  (mach_vm_address_t)(uintptr_t)sb.host_va,
+                                                  (mach_vm_size_t)sb.length,
+                                                  (mach_vm_address_t)(uintptr_t)tmp,
+                                                  &got);
+        if (kr != KERN_SUCCESS || got != sb.length) {
+            free(tmp);
+            pthread_mutex_lock(&pctx->lock);
+            if (pctx->shadow_bufs[i].srv_handle == sb.srv_handle)
+                pctx->shadow_bufs[i] = (ProxyShadowBuf){0};
+            pthread_mutex_unlock(&pctx->lock);
+            continue;
+        }
         GpuIpcReq wreq = {
             .magic = GPU_IPC_MAGIC,
             .op = GPU_IPC_WRITE_BUFFER,
@@ -861,7 +896,8 @@ static void sync_shadow_bufs(GpuProxyCtx *pctx) {
             .arg0 = sb.srv_handle,
         };
         GpuIpcResp wresp = {0};
-        proxy_rpc(pctx, &wreq, sb.host_va, -1, &wresp, NULL, 0, NULL);
+        proxy_rpc(pctx, &wreq, tmp, -1, &wresp, NULL, 0, NULL);
+        free(tmp);
     }
 }
 
@@ -873,16 +909,18 @@ static int proxy_submit(void *vctx, const KernelGpuContext *gctx,
         return darwin_host_metal_backend.submit(pctx->direct_ctx, gctx, cmd_bytes, cmd_len, fence_out);
     sync_shadow_bufs(pctx);
     uint8_t *copy = NULL;
+    size_t send_len = 0;
     if (cmd_bytes && cmd_len > 0) {
         copy = malloc(cmd_len);
         if (!copy) return -1;
         memcpy(copy, cmd_bytes, cmd_len);
         translate_cmd_stream(gctx, copy, cmd_len);
+        send_len = cmd_len;
     }
     GpuIpcReq req = {
         .magic = GPU_IPC_MAGIC,
         .op = GPU_IPC_SUBMIT,
-        .payload_len = (uint32_t)cmd_len,
+        .payload_len = (uint32_t)send_len,
     };
     GpuIpcResp resp = {0};
     int err = proxy_rpc(pctx, &req, copy, -1, &resp, NULL, 0, NULL);
