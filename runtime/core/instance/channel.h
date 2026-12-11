@@ -95,7 +95,7 @@ typedef struct {
     int64_t host;
 } KernelChannelHolder;
 
-enum { KERNEL_CHANNEL_BACKUP_MAX = 96 };
+enum { KERNEL_CHANNEL_BACKUP_MAX = 96, KERNEL_CHANNEL_PID_BUCKETS = 256 };
 
 enum {
     KERNEL_CHANNEL_FREE = 0,
@@ -127,6 +127,8 @@ typedef struct {
     _Atomic uint32_t change_event;
     _Atomic uint32_t used_slots; // number of slots with state != KERNEL_SLOT_FREE
     _Atomic uint64_t activity_seq; // bumped on any queue/abort/space/no-senders change
+    _Atomic uint64_t notify_seq;   // bumped on channel abort (dead_name) or slot free (send_possible)
+    _Atomic uint64_t pid_activity_seq[KERNEL_CHANNEL_PID_BUCKETS]; // per-pid bucket queue/no-senders seq
     uint64_t sequence;
     KernelChannel channels[KERNEL_CHANNELS];
     // Only the channels opened with a user record consume this space (core/fs/fuse/conn.h).
@@ -272,6 +274,10 @@ int kernel_channel_no_senders(const KernelChannels *channels, uint32_t channel, 
 int kernel_channel_can_send(const KernelChannels *channels, uint32_t channel);
 // O(1) lock-free monotonic counter bumped on any channel queue/abort/space/no-senders change.
 uint64_t kernel_channels_activity_seq(const KernelChannels *channels);
+// O(1) lock-free per-PID bucket counter bumped when a channel held by `pid` queues a message or hits no-senders.
+uint64_t kernel_channels_pid_activity_seq(const KernelChannels *channels, int32_t pid);
+// O(1) lock-free counter bumped when any channel aborts (dead-name) or frees queue space (send-possible).
+uint64_t kernel_channels_notify_seq(const KernelChannels *channels);
 // This process's listener, told after a thread of this process queued a message on any channel
 // (and after an abort or shut): a receiver's poll in this process wakes from it.
 void kernel_channel_listen(KernelChannels *channels, void (*listener)(void *context, uint32_t channel),

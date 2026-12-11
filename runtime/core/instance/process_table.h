@@ -390,6 +390,7 @@ typedef struct {
     uint64_t last_identity; // increases even when the pid allocator wraps
     KernelPidTerminal terminals[KERNEL_PID_TERMINALS];
     KernelPidRecord records[KERNEL_PID_SLOTS];
+    uint32_t host_index[2048]; // lock-free O(1) hint: hash(host) -> slot + 1
     KernelPidProgram programs[KERNEL_PID_SLOTS]; // of the process record in the same slot
     KernelUserNamespaces user_namespaces; // owned by records, with the same interprocess lock
     uint32_t last_pid_namespace;
