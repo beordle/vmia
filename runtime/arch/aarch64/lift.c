@@ -1572,6 +1572,11 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
                                 ir_conv(b, IR_SITOF, ftype == 0 ? IR_I32 : IR_I64, get_reg(b, rn, sf, 0)));
                 return 0;
             }
+            if (opcode == 3 && rmode == 0 && ftype <= 1 && !sf) { // UCVTF Sd/Dd, Wn (zero-extend to i64 >= 0 -> SITOF)
+                IrValue z = ir_conv(b, IR_ZEXT, IR_I64, get_reg(b, rn, 0, 0));
+                put_vreg_scalar(b, rd, ftype == 0 ? 4u : 8u, ir_conv(b, IR_SITOF, ftype == 0 ? IR_I32 : IR_I64, z));
+                return 0;
+            }
             if (opcode == 0 && rmode == 3 && ftype <= 1) { // FCVTZS
                 IrType fty = ftype == 0 ? IR_I32 : IR_I64;
                 put_reg(b, rd, sf, 0, ir_conv(b, IR_FTOSI, gpr_ty(sf), ir_get(b, fty, AARCH64_SLOT_VREG(rn))));
