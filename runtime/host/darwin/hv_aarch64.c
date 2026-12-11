@@ -206,6 +206,7 @@ struct HvThread {
     int gdb_initial_stop_done;
     int parked_syscall;
     int need_tlbi;
+    int exit_code;
     int exec_pending;
     GuestAddress pending_sp;
     GuestAddress pending_entry;
@@ -1183,6 +1184,9 @@ static void hv_thread_finish(HvThread *t) {
 
     size_t remaining = atomic_fetch_sub_explicit(&proc->live_threads, 1, memory_order_acq_rel) - 1;
     if (remaining == 0) {
+        int32_t status = kernel_process_ending(proc->process);
+        int signal = status & 0x7f;
+        proc->exit_code = status < 0 ? t->exit_code : signal ? 128 + signal : (status >> 8) & 0xff;
         if (hv.inprocess && kernel_inprocess_ends_alone(hv.inprocess, proc->process)) {
             KernelInprocessChild child = {
                 .process = proc->process,
@@ -1252,7 +1256,13 @@ static int hv_dispatch_syscall(HvThread *t) {
     t->parked_syscall = 0;
 
     if (result.exited) {
-        if (result.exited == GUEST_EXIT_PROCESS) proc->exit_code = (int)result.value;
+        t->exit_code = (int)result.value;
+        if (result.exited == GUEST_EXIT_PROCESS) {
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+            kernel_process_end_request(task->process, (t->exit_code & 0xff) << 8);
+            kernel_process_end_apply(task->process);
+            kernel_lock_release(task);
+        }
         task->regs = NULL;
         return 2;
     }
@@ -1376,7 +1386,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
         hv_return_t r = hv.api.vcpu_run(w->vcpu);
         if (r != HV_OK) {
             dprintf(hv.diagnostic_fd, "vmia: hv_vcpu_run failed (%d)\n", (int)r);
-            proc->exit_code = 125;
+            t->exit_code = 125;
             hv_thread_finish(t);
             return KERNEL_SLICE_GONE;
         }
@@ -1501,7 +1511,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
         hv_save_context(w->vcpu, t, 1);
         dprintf(hv.diagnostic_fd, "vmia hv unexpected exception ec=%#x esr=%#llx pc=%#llx far=%#llx\n",
                 ec, (unsigned long long)esr, (unsigned long long)t->regs.pc, (unsigned long long)far);
-        proc->exit_code = 128 + 4;
+        t->exit_code = 128 + 4;
         hv_thread_finish(t);
         return KERNEL_SLICE_GONE;
     }

@@ -33,7 +33,7 @@ check_arm64() {
         return 1
     fi
     printf '%s\n' 'Native macOS arm64 smoke passed.'
-    "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror \
+    "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror -pthread \
         "$root/tests/android/hv_pages.c" -o "$out/hv-pages" || return
     "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:immutable" /hv-pages || return
     "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror \
