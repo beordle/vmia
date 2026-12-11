@@ -92,7 +92,7 @@ Full tables, methodology, and native baselines: **[docs/benchmarks.md](docs/benc
 | --- | --- | --- |
 | **Linux x86-64 / AArch64** | x86-64 / AArch64 | Reference worker: Shadow JIT, snapshots, `userfaultfd` lazy restore, FUSE, GPU/ALSA, GDB RSP |
 | **macOS (Apple Silicon)** | AArch64 (`shadow` & `--engine hv`), x86-64 (Rosetta) | App Sandbox broker, Apple `hv` M:N engine, `hv ↔ shadow` & cross-OS migration, CGL/Metal, CoreAudio, Wayland, 64-bit Wine |
-| **WebAssembly (Browser / Node)** | x86-64 / AArch64 | Online Wasm JIT, `vmia-mt` (SAB M:N) + no-COOP fallback, V8 tail calls / WebKit 10-deep fallback, WebGPU/WebAudio/Wayland, Wisp relay |
+| **WebAssembly (Browser / Node)** | x86-64 + AArch64 (unified single `vmia.wasm`) | Auto-detects ELF `e_machine` (`x86-64` & `AArch64`) in one `vmia.wasm` / `vmia-mt.wasm`, online Wasm JIT, V8 tail calls / WebKit 10-deep fallback, WebGPU/Vulkan/WebAudio/Wayland, Wisp relay, WebRTC P2P migration |
 | **iOS (Simulator / App)** | AArch64 | `VMIA.xcframework`, no-JIT threaded execution, EAGL GPU, CoreAudio, PTY *(Simulator verified; device ongoing)* |
 | **ESP32-S3 (8 MiB PSRAM)** | x86-64 | Flash XIP `ELFROOT3`, lwIP sockets, COS lazy restore *(QEMU 9.2.2 verified; physical board pending)* |
 | **Windows x64 / ARM64** | x86-64 / AArch64 | Shadow JIT, VEH lazy restore, WASAPI *(x64 verified under Wine; native Windows & ARM64 pending)* |

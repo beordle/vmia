@@ -359,34 +359,32 @@ def default_cmd_from_config(config: dict) -> str:
     return " ".join(shlex.quote(p) for p in parts)
 
 
-def ensure_wasm(arch: str, explicit_wasm: str, work_dir: Path) -> Path:
+def ensure_wasm(explicit_wasm: str) -> Path:
+    """Locate or build the single unified dual-ISA vmia.wasm (runs both x86-64 and AArch64)."""
     if explicit_wasm:
         p = Path(explicit_wasm)
         if not p.is_file():
             raise RuntimeError(f"--wasm file not found: {p}")
         return p
 
-    wasm_name = "vmia-aarch64.wasm" if arch == "arm64" else "vmia.wasm"
     # Check common cached build locations first
     candidates = [
-        RUNTIME_DIR.parent / ".moon/cache/outputs" / wasm_name,
-        Path(f"/tmp/vmia-oci2html-wasm-{arch}") / wasm_name,
+        RUNTIME_DIR.parent / ".moon/cache/outputs/vmia.wasm",
+        Path("/tmp/vmia-oci2html-wasm/vmia.wasm"),
     ]
     for c in candidates:
         if c.is_file():
             print(f"oci2html: reusing {c}")
             return c
 
-    out_dir = Path(f"/tmp/vmia-oci2html-wasm-{arch}")
+    out_dir = Path("/tmp/vmia-oci2html-wasm")
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = ["sh", str(TOOLS_DIR / "build_wasm.sh"), str(out_dir)]
-    if arch == "arm64":
-        cmd += ["--arch", "aarch64"]
-    print(f"oci2html: building {wasm_name} via build_wasm.sh ...")
+    print("oci2html: building unified dual-ISA vmia.wasm via build_wasm.sh ...")
     env = dict(os.environ)
     env.setdefault("VMIA_OBJECT_CACHE", "off")
     subprocess.run(cmd, check=True, env=env)
-    built = out_dir / wasm_name
+    built = out_dir / "vmia.wasm"
     if not built.is_file():
         raise RuntimeError(f"build_wasm.sh did not produce {built}")
     return built
@@ -404,7 +402,7 @@ def main() -> None:
         default="auto",
         help="target Linux guest architecture (default: auto, prefers arm64 for faster Wasm JIT)",
     )
-    ap.add_argument("--wasm", default="", help="path to prebuilt vmia.wasm / vmia-aarch64.wasm")
+    ap.add_argument("--wasm", default="", help="path to prebuilt unified dual-ISA vmia.wasm")
     ap.add_argument("--cmd", default="", help="override default guest command (default: OCI Entrypoint/Cmd or '/bin/sh -l')")
     ap.add_argument("--gui", default="", help="default GUI command to open desktop mode automatically")
     ap.add_argument("--wisp", default="", help="default Wisp WebSocket relay URL (wss://...)")
@@ -461,7 +459,7 @@ def main() -> None:
         if args.pack_only:
             return
 
-        wasm_path = ensure_wasm(chosen_arch, args.wasm, tmp_dir)
+        wasm_path = ensure_wasm(args.wasm)
         guest_cmd = args.cmd or default_cmd_from_config(config)
         title = args.title or f"VMIA — {label} ({chosen_arch})"
 
