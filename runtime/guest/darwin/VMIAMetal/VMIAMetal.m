@@ -452,7 +452,11 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
     if (!_surface && _handle && _device && _device->_connect && pixelBytes && effBpr && region.size.width && region.size.height) {
         NSUInteger depth = region.size.depth ? region.size.depth : 1;
         NSUInteger effBpi = bytesPerImage ? bytesPerImage : effBpr * region.size.height;
-        uint64_t psize = (depth > 1) ? ((uint64_t)effBpi * (uint64_t)depth) : ((uint64_t)effBpr * (uint64_t)region.size.height);
+        NSUInteger lastRowBytes = region.size.width * bpp;
+        if (lastRowBytes > effBpr) lastRowBytes = effBpr;
+        uint64_t psize = (depth > 1)
+            ? ((uint64_t)(depth - 1) * (uint64_t)effBpi + (uint64_t)(region.size.height - 1) * (uint64_t)effBpr + (uint64_t)lastRowBytes)
+            : ((uint64_t)(region.size.height - 1) * (uint64_t)effBpr + (uint64_t)lastRowBytes);
         VmiaGpuTexUploadDesc ud = {
             .texture = _handle,
             .x = (uint32_t)region.origin.x,

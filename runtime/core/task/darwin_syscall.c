@@ -5825,6 +5825,8 @@ static const uint64_t darwin_io_hid_builtin = 1;
 static const uint64_t darwin_io_hid_ptr_resolution = 400u << 16;
 static const uint64_t darwin_io_hid_ptr_buttons = 3;
 static const uint64_t darwin_io_hid_report_interval = 8000;
+static const uint64_t darwin_io_ptr_location_id = 0x100;
+static const uint64_t darwin_io_kbd_location_id = 0x101;
 static const DarwinIOProperty darwin_io_ptr_usage_pair[] = {
     {"DeviceUsagePage", &darwin_io_hid_usage_page, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_usage_page)},
     {"DeviceUsage", &darwin_io_ptr_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_ptr_usage)},
@@ -5848,6 +5850,10 @@ static const DarwinIOProperty darwin_io_hid_plugin_types[] = {
      DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin") - 1},
 };
 static const DarwinIOProperty darwin_io_pointer_properties[] = {
+    {"IOClass", "VMIAAbsolutePointer", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAAbsolutePointer") - 1},
+    {"IOProviderClass", "IOHIDDevice", DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDDevice") - 1},
+    {"LocationID", &darwin_io_ptr_location_id, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_ptr_location_id)},
+    {"HIDPointerAccelerationType", "HIDMouseAcceleration", DARWIN_IO_PROPERTY_STRING, sizeof("HIDMouseAcceleration") - 1},
     {"ReportDescriptor", darwin_io_pointer_descriptor, DARWIN_IO_PROPERTY_DATA, sizeof(darwin_io_pointer_descriptor)},
     {"PrimaryUsagePage", &darwin_io_hid_usage_page, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_usage_page)},
     {"PrimaryUsage", &darwin_io_ptr_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_ptr_usage)},
@@ -5878,6 +5884,9 @@ static const uint8_t darwin_io_keyboard_descriptor[] = {
     0xc0,
 };
 static const DarwinIOProperty darwin_io_keyboard_properties[] = {
+    {"IOClass", "VMIAKeyboard", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAKeyboard") - 1},
+    {"IOProviderClass", "IOHIDDevice", DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDDevice") - 1},
+    {"LocationID", &darwin_io_kbd_location_id, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_kbd_location_id)},
     {"ReportDescriptor", darwin_io_keyboard_descriptor, DARWIN_IO_PROPERTY_DATA, sizeof(darwin_io_keyboard_descriptor)},
     {"PrimaryUsagePage", &darwin_io_hid_usage_page, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_usage_page)},
     {"PrimaryUsage", &darwin_io_kbd_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_kbd_usage)},
