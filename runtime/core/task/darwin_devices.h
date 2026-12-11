@@ -33,6 +33,11 @@ DarwinDevicePropertyTable darwin_device_net_interface_properties(void);
 DarwinDevicePropertyTable darwin_device_backlight_properties(void);
 DarwinDevicePropertyTable darwin_device_als_properties(void);
 DarwinDevicePropertyTable darwin_device_virtio_sound_properties(void);
+DarwinDevicePropertyTable darwin_device_storage_device_properties(void);
+DarwinDevicePropertyTable darwin_device_media_properties(void);
+DarwinDevicePropertyTable darwin_device_usb_controller_properties(void);
+DarwinDevicePropertyTable darwin_device_bluetooth_properties(void);
+DarwinDevicePropertyTable darwin_device_consumer_hid_properties(void);
 
 // Multi-level IOKit class conformance checks for each modeled device.
 int darwin_device_nvram_conforms(const char *class_name);
@@ -43,6 +48,11 @@ int darwin_device_net_interface_conforms(const char *class_name);
 int darwin_device_backlight_conforms(const char *class_name);
 int darwin_device_als_conforms(const char *class_name);
 int darwin_device_virtio_sound_conforms(const char *class_name);
+int darwin_device_storage_device_conforms(const char *class_name);
+int darwin_device_media_conforms(const char *class_name);
+int darwin_device_usb_controller_conforms(const char *class_name);
+int darwin_device_bluetooth_conforms(const char *class_name);
+int darwin_device_consumer_hid_conforms(const char *class_name);
 
 // Mutable virtual NVRAM key-value store (IODTNVRAM).
 const DarwinIOProperty *darwin_device_nvram_get(const char *key);
