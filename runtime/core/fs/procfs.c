@@ -364,7 +364,7 @@ static int64_t next_socket(void *context, KernelLoopbackName *cursor, KernelLoop
 // table, the process sees its own task records.
 
 enum {
-    CLOCK_TICK_NS = 10000000, // USER_HZ 100
+    CLOCK_TICK_NS = 1000000000 / KERNEL_USER_HZ,
     // Inode numbers below a process's directory: (id << 16) | what. Its files are below
     // INO_DESCRIPTORS, its descriptor links from there up.
     INO_DIRECTORY = 1,
@@ -719,10 +719,11 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         *data = copy_text(line, length);
         break;
     case FILE_AUXV: {
-        // AT_PAGESZ with the guest's page size (GuestAbi.page_size) where there is guest memory,
-        // then AT_NULL.
-        uint64_t auxv[4] = {0}, *end = auxv;
+        // AT_PAGESZ and AT_CLKTCK followed by AT_NULL.
+        uint64_t auxv[6] = {0}, *end = auxv;
         if (own_memory(fs)) *end++ = 6, *end++ = own_memory(fs)->page_size;
+        *end++ = 17;
+        *end++ = KERNEL_USER_HZ;
         *data = copy_bytes(auxv, (size_t)(end + 2 - auxv) * sizeof(*auxv), length);
         break;
     }

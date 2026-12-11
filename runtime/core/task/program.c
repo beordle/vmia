@@ -1,5 +1,6 @@
 #include "core/task/program.h"
 #include "core/linux_errno.h"
+#include "core/task/clock.h"
 #include "core/fd/sys_file.h"
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"
@@ -81,7 +82,7 @@ static int initial_stack(const ElfImage *image, GuestRegion stack, unsigned char
                          const char *execfn, size_t argc, char *const argv[],
                          size_t envc, char *const envp[], GuestAddress *sp) {
     // argc, argv, envp, and Linux auxv. Strings live above the aligned table.
-    enum { AUX_WORDS = 26, AT_PLATFORM = 15, AT_HWCAP = 16, AT_HWCAP2 = 26, AT_SYSINFO_EHDR = 33, AT_MINSIGSTKSZ = 51 };
+    enum { AUX_WORDS = 28, AT_PLATFORM = 15, AT_HWCAP = 16, AT_CLKTCK = 17, AT_HWCAP2 = 26, AT_SYSINFO_EHDR = 33, AT_MINSIGSTKSZ = 51 };
     const char *platform = cpu && cpu->platform ? cpu->platform : NULL;
     size_t fixed_words = 3 + AUX_WORDS + 2 + (vdso.value ? 2 : 0) + (cpu ? 4 : 0) + (platform ? 2 : 0) +
                          (cpu && cpu->minsigstksz ? 2 : 0);
@@ -122,7 +123,7 @@ static int initial_stack(const ElfImage *image, GuestRegion stack, unsigned char
         12, kernel_cred_guest_id(kernel_current, KERNEL_UID_MAP, cred->euid),
         13, kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->gid),
         14, kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->egid),
-        23, kernel_current ? kernel_current->secure_exec : 0,
+        AT_CLKTCK, KERNEL_USER_HZ, 23, kernel_current ? kernel_current->secure_exec : 0,
         25, stack.start.value + random_start, 31, stack.start.value + execfn_start,
     };
     _Static_assert(sizeof(auxv) / sizeof(auxv[0]) == AUX_WORDS, "initial auxv size");

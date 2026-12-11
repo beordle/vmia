@@ -192,9 +192,7 @@ int64_t kernel_getrusage_guest(KernelTask *task, KernelHostUsage usage, int32_t 
     return guest_copy_out(task->process->memory, address, &out, sizeof(out)) ? -LINUX_EFAULT : 0;
 }
 
-enum { USER_HZ = 100 };
-
-static int64_t clock_ticks(KernelTimeval time) { return time.sec * USER_HZ + time.usec / (1000000 / USER_HZ); }
+static int64_t clock_ticks(KernelTimeval time) { return time.sec * KERNEL_USER_HZ + time.usec / (1000000 / KERNEL_USER_HZ); }
 
 int64_t kernel_times_guest(KernelTask *task, KernelHostUsage usage, uint64_t address) {
     if (address) {
@@ -209,7 +207,7 @@ int64_t kernel_times_guest(KernelTask *task, KernelHostUsage usage, uint64_t add
         if (guest_copy_out(task->process->memory, address, tms, sizeof(tms))) return -LINUX_EFAULT;
     }
     // Linux's is its jiffies since an arbitrary point; the guest's monotonic clock in ticks.
-    return kernel_clock_monotonic_ns() / (1000000000 / USER_HZ);
+    return kernel_clock_monotonic_ns() / (1000000000 / KERNEL_USER_HZ);
 }
 
 // ---- A process's CPU time ------------------------------------------------------------------------

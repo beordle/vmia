@@ -96,6 +96,8 @@ enum { KERNEL_RUSAGE_SELF = 0, KERNEL_RUSAGE_CHILDREN = -1, KERNEL_RUSAGE_THREAD
 // calling thread (KERNEL_RUSAGE_THREAD) or its children waited for (KERNEL_RUSAGE_CHILDREN). 0 or
 // a negative Linux errno.
 typedef int (*KernelHostUsage)(struct KernelTask *task, int who, KernelRusage *out);
+// Linux USER_HZ for times(), /proc CPU counters and AT_CLKTCK.
+enum { KERNEL_USER_HZ = 100 };
 // getrusage(who, address) and times(address), with Linux's semantics, on the host's usage (NULL:
 // ENOSYS). times returns the guest's monotonic clock in clock ticks (USER_HZ, 100 a second).
 // RUSAGE_SELF's and times' own CPU times are the process's (kernel_process_cpu) where the host
