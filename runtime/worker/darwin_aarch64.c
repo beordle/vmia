@@ -200,9 +200,13 @@ int darwin_worker_main(const WorkerStart *start) {
     if (start->audio) {
         char why[160] = "cannot initialize audio";
         DarwinAudio *audio = darwin_audio_start(why, sizeof(why));
-        if (!audio) return report(why);
-        darwin_guest_process()->instance->audio = kernel_audio_new(darwin_audio_host(audio));
-        if (!darwin_guest_process()->instance->audio) return report("cannot initialize /dev/dsp");
+        if (!audio) {
+            if (!boot_darwin) return report(why);
+        } else {
+            darwin_guest_process()->instance->audio = kernel_audio_new(darwin_audio_host(audio));
+            if (!darwin_guest_process()->instance->audio && !boot_darwin)
+                return report("cannot initialize /dev/dsp");
+        }
     }
     if (start->gui) {
         char why[160] = "cannot initialize display";

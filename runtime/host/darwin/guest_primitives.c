@@ -54,18 +54,29 @@ static int host_validate_library(const GuestMemory *memory, int guest_fd, uint64
     if (check.lv_error_message_size > sizeof(message)) check.lv_error_message_size = sizeof(message);
     check.lv_error_message = check.lv_error_message_size ? message : NULL;
     char resolved[1024] = {0};
-    int is_vmiametal = 0;
+    int is_vmia_plugin = 0;
     if (fcntl(fd, F_GETPATH, resolved) == 0) {
-        static const char suffix[] = "/VMIAMetal.bundle/Contents/MacOS/VMIAMetal";
-        size_t rlen = strlen(resolved), slen = sizeof(suffix) - 1;
-        is_vmiametal = (rlen >= slen && !strcmp(resolved + rlen - slen, suffix));
+        static const char metal_suffix[] = "/VMIAMetal.bundle/Contents/MacOS/VMIAMetal";
+        static const char audio_suffix[] = "/VMIAAudio.driver/Contents/MacOS/VMIAAudio";
+        static const char camera_suffix[] = "/VMIACamera.plugin/Contents/MacOS/VMIACamera";
+        size_t rlen = strlen(resolved);
+        size_t mlen = sizeof(metal_suffix) - 1, alen = sizeof(audio_suffix) - 1, clen = sizeof(camera_suffix) - 1;
+        is_vmia_plugin = (rlen >= mlen && !strcmp(resolved + rlen - mlen, metal_suffix)) ||
+                         (rlen >= alen && !strcmp(resolved + rlen - alen, audio_suffix)) ||
+                         (rlen >= clen && !strcmp(resolved + rlen - clen, camera_suffix));
     }
     int lv_res = fcntl(fd, F_CHECK_LV, &check);
-    if (lv_res >= 0 || is_vmiametal) return 0;
+    if (lv_res >= 0 || is_vmia_plugin) return 0;
     int error = -darwin_linux_errno(errno);
     if (check.lv_error_message_size && guest_copy_out(memory, guest_message, message, check.lv_error_message_size))
         return -LINUX_EFAULT;
     return error;
+}
+
+int darwin_host_immutable_code(const GuestFdResource *file) {
+    int fd = darwin_file_mappable(file);
+    struct statfs fs;
+    return fd >= 0 && !fstatfs(fd, &fs) && (fs.f_flags & MNT_RDONLY);
 }
 
 static int host_remap_private(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size) {
@@ -651,6 +662,7 @@ const DarwinHost darwin_guest_primitives = {
     .entropy = arc4random_buf,
     .register_signature = host_register_signature,
     .validate_library = host_validate_library,
+    .immutable_code = darwin_host_immutable_code,
     .file_volume = host_file_volume,
     .root_device_status = darwin_guest_root_device_status,
     .sandbox_builtin = darwin_guest_sandbox_builtin,

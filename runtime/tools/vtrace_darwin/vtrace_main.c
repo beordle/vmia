@@ -1,4 +1,4 @@
-// vtrace_darwin: SIP-free macOS ARM64e syscall tracer & LLDB/GDB remote debugger.
+// vtrace_darwin: macOS ARM64e syscall tracer & LLDB/GDB remote debugger.
 #include "vtrace.h"
 
 #include <limits.h>
@@ -14,7 +14,9 @@ static void print_usage(const char *prog) {
             "Usage: %s [options] [--] PROGRAM [ARGS...]\n"
             "\n"
             "Options:\n"
+            "  --engine MODE  Run with shadow (default) or experimental hv\n"
             "  --gdb PORT   Start a GDB/LLDB remote stub on 127.0.0.1:PORT\n"
+            "  --session ID --audit-log PATH  Append attributed filesystem events in JSONL\n"
             "  -q, --quiet  Suppress syscall trace output\n"
             "  -h, --help   Show this help\n",
             prog);
@@ -68,6 +70,14 @@ int main(int argc, char **argv, char **envp) {
         } else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
             g_vtrace.opts.quiet = 1;
             i++;
+        } else if (!strcmp(argv[i], "--session") || !strcmp(argv[i], "--audit-log")) {
+            if (i + 1 >= argc) {
+                print_usage(argv[0]);
+                return 2;
+            }
+            if (!strcmp(argv[i], "--session")) g_vtrace.opts.session = argv[i + 1];
+            else g_vtrace.opts.audit_path = argv[i + 1];
+            i += 2;
         } else if (strcmp(argv[i], "--argv0") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "vtrace_darwin: --argv0 requires a value\n");
@@ -75,6 +85,12 @@ int main(int argc, char **argv, char **envp) {
             }
             override_argv0 = argv[i + 1];
             i += 2;
+        } else if (!strcmp(argv[i], "--engine")) {
+            if (++i >= argc || (strcmp(argv[i], "shadow") && strcmp(argv[i], "hv"))) {
+                fprintf(stderr, "vtrace_darwin: --engine requires shadow or hv\n");
+                return 2;
+            }
+            g_vtrace.opts.use_hv = !strcmp(argv[i++], "hv");
         } else if (strcmp(argv[i], "--gdb") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "vtrace_darwin: --gdb requires a port number\n");
@@ -100,6 +116,28 @@ int main(int argc, char **argv, char **envp) {
         return 2;
     }
 
+    if (g_vtrace.opts.use_hv && g_vtrace.opts.gdb_port) {
+        fprintf(stderr, "vtrace_darwin: --gdb currently requires --engine shadow\n");
+        return 2;
+    }
+
+    const char *session = g_vtrace.opts.session;
+    const char *audit_path = g_vtrace.opts.audit_path;
+    char absolute_log[PATH_MAX];
+    if (session || audit_path) {
+        if (!audit_path || !session || !*session || strlen(session) > 128 ||
+            session[strspn(session, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")]) {
+            fprintf(stderr, "vtrace_darwin: --audit-log requires a --session ID of 1 to 128 letters, digits, '.', '_' or '-'\n");
+            return 2;
+        }
+        if (vtrace_prepare_audit_log(audit_path, absolute_log)) {
+            fprintf(stderr, "vtrace_darwin: cannot open audit log '%s' as a regular file\n", audit_path);
+            return 1;
+        }
+        g_vtrace.opts.audit_path = absolute_log;
+        g_vtrace.opts.quiet = 1; // The diagnostic trace previews write buffers.
+    }
+
     char resolved[PATH_MAX];
     if (resolve_program_path(argv[i], resolved, sizeof(resolved)) != 0) {
         fprintf(stderr, "vtrace_darwin: cannot find program '%s'\n", argv[i]);
@@ -118,6 +156,8 @@ int main(int argc, char **argv, char **envp) {
     g_vtrace.main_header = main_header;
     g_vtrace.dyld_entry = entry_pc;
     g_vtrace.initial_sp = initial_sp;
+
+    if (g_vtrace.opts.use_hv) vtrace_hv_run(entry_pc, initial_sp);
 
     if (vtrace_dbt_init(g_vtrace.opts.gdb_port) != 0) {
         fprintf(stderr, "vtrace_darwin: failed to initialize DBT runtime\n");

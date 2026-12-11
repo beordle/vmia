@@ -437,6 +437,7 @@ int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, 
     size_t offset, size;
     if (!arm64_slice(bytes, length, 0, 0, &offset, &size) || size < sizeof(MachHeader))
         return -LINUX_ENOEXEC;
+    if (executable) executable->slice_offset = offset;
     const unsigned char *data = bytes + offset;
     MachHeader header;
     memcpy(&header, data, sizeof(header));

@@ -5,6 +5,7 @@
 #include "core/task/sys_signal.h"
 #include "engine/shadow/gdb_rsp.h"
 
+#include <errno.h>
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -23,9 +24,10 @@ enum {
 static struct {
     unsigned char *bank;
     size_t bank_used;
-    AArch64ShadowPage *table[FN_TABLE_SIZE];
+    _Atomic(AArch64ShadowPage *) table[FN_TABLE_SIZE];
     AArch64ShadowPage *all_pages;
     uint64_t next_gen;
+    uint64_t invalidation_generation;
     GuestMemory memory;
     GuestRegion full_user_region;
     AArch64ThreadState main_state;
@@ -241,7 +243,7 @@ static void invalidate_locked(uint64_t start, size_t size) {
         size_t idx = table_index(unit);
         if (g_dbt.table[idx] && g_dbt.table[idx]->guest_page == unit) g_dbt.table[idx] = NULL;
     }
-    aarch64_return_stack_clear(&g_dbt.main_state);
+    ++g_dbt.invalidation_generation;
 }
 
 // The RSP server's callback (engine/shadow/gdb_rsp.h): one translator, no engine object.
@@ -262,9 +264,9 @@ static AArch64ShadowPage *find_or_translate_locked(uint64_t guest_pc) {
     if (g_dbt.table[idx] && g_dbt.table[idx]->guest_page == unit) return g_dbt.table[idx];
 
     if (g_dbt.bank_used + FN_MAX_TRANSLATION_WORDS * 4 > VTRACE_BANK_BYTES) {
-        // Simple bank reset for MVP.
-        memset(g_dbt.table, 0, sizeof(g_dbt.table));
-        g_dbt.bank_used = FN_BANK_HEADER_SIZE;
+        // A different pthread may still execute any published translation.
+        fprintf(stderr, "vtrace_darwin: translation bank exhausted\n");
+        return NULL;
     }
     uintptr_t shadow_base = (uintptr_t)(g_dbt.bank + g_dbt.bank_used);
     AArch64TranslateRequest req = {
@@ -305,6 +307,10 @@ static AArch64ShadowPage *find_or_translate_locked(uint64_t guest_pc) {
 }
 
 static uintptr_t enter_locked(AArch64ThreadState *state, uint64_t guest_pc) {
+    if (state->ret_gen != g_dbt.invalidation_generation) {
+        aarch64_return_stack_clear(state);
+        state->ret_gen = g_dbt.invalidation_generation;
+    }
     if (gdb_rsp_active()) {
         GuestContext regs = {.v = state->saved_v};
         save_context(&regs, state, guest_pc);
@@ -320,6 +326,35 @@ static uintptr_t enter_locked(AArch64ThreadState *state, uint64_t guest_pc) {
     if (gdb_rsp_active()) gdb_rsp_after_enter_locked(NULL);
     state->seen_gen = g_dbt.next_gen;
     return translation_of(page, guest_pc);
+}
+
+static void enter_pthread(AArch64ThreadState *state, uint64_t pc) {
+    state->table_base = (uintptr_t)g_dbt.table;
+    aarch64_return_stack_clear(state);
+    pthread_mutex_lock(&g_dbt.lock);
+    uintptr_t shadow = enter_locked(state, pc);
+    pthread_mutex_unlock(&g_dbt.lock);
+    aarch64_shadow_enter_asm(state, shadow);
+}
+
+static void release_pthread_stack(uint64_t address, size_t size) {
+    vtrace_dbt_invalidate(address, size);
+    munmap((void *)(uintptr_t)address, size);
+}
+
+static const VtraceThreadEngine pthread_engine = {
+    .dispatch_stack_size = VTRACE_DISPATCH_STACK_SIZE,
+    .run = enter_pthread,
+    .release_stack = release_pthread_stack,
+};
+
+int vtrace_dbt_start_thread(const uint64_t args[8]) {
+    if (gdb_rsp_active()) return ENOTSUP; // The RSP backend exposes only the main thread.
+    return vtrace_pthread_start(args, &pthread_engine);
+}
+
+int vtrace_dbt_launch_workqueue(AArch64ThreadState *initial) {
+    return vtrace_pthread_launch(initial, g_vtrace.guest_wqthread_start, 0, &pthread_engine);
 }
 
 // ---- Callbacks from runtime/arch/aarch64/shadow_entry.S ----

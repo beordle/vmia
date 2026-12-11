@@ -15,6 +15,7 @@
 //   - Bidirectional live migration with `shadow` (fixed_native.c) works via DarwinSnapshotEngine.
 
 #include "host/darwin/hv_aarch64.h"
+#include "host/darwin/hv_aarch64_vm.h"
 
 #include "abi/aarch64/context.h"
 #include "abi/cpu_model.h"
@@ -43,7 +44,6 @@
 #include "host/darwin/snapshot_gate.h"
 #include "host/posix/errno_map.h"
 
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
@@ -58,88 +58,6 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-// ---- Hypervisor.framework ABI (Apple Silicon arm64) ---------------------------------------------
-
-typedef int32_t hv_return_t;
-typedef uint64_t hv_vcpu_t;
-typedef uint64_t hv_ipa_t;
-typedef uint64_t hv_memory_flags_t;
-typedef void *hv_vm_config_t;
-typedef void *hv_vcpu_config_t;
-
-// Apple Silicon hv_simd_fp_uchar16_t is a 16-byte SIMD vector passed in Q0.
-typedef unsigned char hv_simd_q_t __attribute__((ext_vector_type(16)));
-
-enum {
-    HV_OK = 0,
-    HV_MEM_READ = 1ULL << 0,
-    HV_MEM_WRITE = 1ULL << 1,
-    HV_MEM_EXEC = 1ULL << 2,
-
-    HV_EXIT_CANCELED = 0,
-    HV_EXIT_EXCEPTION = 1,
-    HV_EXIT_VTIMER = 2,
-
-    HV_REG_X0 = 0,
-    HV_REG_X30 = 30,
-    HV_REG_PC = 31,
-    HV_REG_FPCR = 32,
-    HV_REG_FPSR = 33,
-    HV_REG_CPSR = 34,
-
-    HV_SYS_SCTLR_EL1 = 0xC080,
-    HV_SYS_MDSCR_EL1 = 0x8012,
-    HV_SYS_CPACR_EL1 = 0xC082,
-    HV_SYS_TTBR0_EL1 = 0xC100,
-    HV_SYS_TTBR1_EL1 = 0xC101,
-    HV_SYS_TCR_EL1 = 0xC102,
-    HV_SYS_SPSR_EL1 = 0xC200,
-    HV_SYS_ELR_EL1 = 0xC201,
-    HV_SYS_SP_EL0 = 0xC208,
-    HV_SYS_ESR_EL1 = 0xC290,
-    HV_SYS_FAR_EL1 = 0xC300,
-    HV_SYS_MAIR_EL1 = 0xC510,
-    HV_SYS_VBAR_EL1 = 0xC600,
-    HV_SYS_CNTKCTL_EL1 = 0xC708,
-    HV_SYS_TPIDR_EL0 = 0xDE82,
-    HV_SYS_TPIDRRO_EL0 = 0xDE83,
-    HV_SYS_CNTV_CTL_EL0 = 0xDF19,
-    HV_SYS_CNTV_CVAL_EL0 = 0xDF1A,
-    HV_SYS_SP_EL1 = 0xE208,
-};
-
-typedef struct {
-    uint64_t syndrome;
-    uint64_t virtual_address;
-    uint64_t physical_address;
-} hv_vcpu_exit_exception_t;
-
-typedef struct {
-    uint32_t reason;
-    uint32_t _pad;
-    hv_vcpu_exit_exception_t exception;
-} hv_vcpu_exit_t;
-
-typedef struct {
-    void *lib;
-    hv_return_t (*vm_create)(hv_vm_config_t);
-    hv_return_t (*vm_destroy)(void);
-    hv_return_t (*vm_map)(void *, hv_ipa_t, size_t, hv_memory_flags_t);
-    hv_return_t (*vm_unmap)(hv_ipa_t, size_t);
-    hv_return_t (*vcpu_create)(hv_vcpu_t *, hv_vcpu_exit_t **, hv_vcpu_config_t);
-    hv_return_t (*vcpu_destroy)(hv_vcpu_t);
-    hv_return_t (*vcpu_run)(hv_vcpu_t);
-    hv_return_t (*vcpus_exit)(hv_vcpu_t *, uint32_t);
-    hv_return_t (*get_reg)(hv_vcpu_t, uint32_t, uint64_t *);
-    hv_return_t (*set_reg)(hv_vcpu_t, uint32_t, uint64_t);
-    hv_return_t (*get_sys)(hv_vcpu_t, uint16_t, uint64_t *);
-    hv_return_t (*set_sys)(hv_vcpu_t, uint16_t, uint64_t);
-    hv_return_t (*get_simd)(hv_vcpu_t, uint32_t, hv_simd_q_t *);
-    hv_return_t (*set_simd)(hv_vcpu_t, uint32_t, hv_simd_q_t);
-    hv_return_t (*set_vtimer_mask)(hv_vcpu_t, bool);
-    hv_return_t (*set_vtimer_offset)(hv_vcpu_t, uint64_t);
-} HvApi;
 
 // ---- Debug Options ------------------------------------------------------------------------------
 
@@ -159,9 +77,6 @@ const DebugOptionInfo hv_aarch64_debug_options[] = {
 // Each guest process sees identical VA [0x8000000000, +8 GiB), isolated by its own TTBR0_EL1 + ASID.
 
 enum {
-    HV_PAGE_SHIFT = 14,
-    HV_PAGE_SIZE = 16384,
-    HV_PT_ENTRIES = 2048,
     HV_PROC_PT_PAGES = 64,
     HV_MAX_PROCS = 120,
     HV_MAX_WORKERS = 16,
@@ -169,20 +84,9 @@ enum {
 };
 
 static const uint64_t HV_GUEST_VA_SIZE = UINT64_C(8) << 30;
-static const uint64_t HV_EL1_BASE = UINT64_C(0x200000000);
 static const uint64_t HV_PT_IPA_BASE = UINT64_C(0x200004000);
 static const uint64_t HV_PROC_IPA_BASE = UINT64_C(0x400000000);
 static const uint64_t HV_PROC_IPA_STRIDE = UINT64_C(8) << 30;
-
-static const uint64_t PTE_VALID = 1ULL << 0;
-static const uint64_t PTE_TABLE = 1ULL << 1;
-static const uint64_t PTE_PAGE = 1ULL << 1;
-static const uint64_t PTE_AF = 1ULL << 10;
-static const uint64_t PTE_SH_INNER = 3ULL << 8;
-static const uint64_t PTE_AP_EL0_RW = 1ULL << 6;
-static const uint64_t PTE_AP_EL0_RO = 3ULL << 6;
-static const uint64_t PTE_UXN = 1ULL << 54;
-static const uint64_t PTE_PXN = 1ULL << 53;
 
 // ---- Forward Declarations & State ---------------------------------------------------------------
 
@@ -281,38 +185,6 @@ int hv_aarch64_selected(void) {
 
 static __thread HvWorker *current_worker;
 
-// ---- Hypervisor.framework Loader ----------------------------------------------------------------
-
-static int hv_load_api(void) {
-    if (hv.api.lib) return 0;
-    void *lib = dlopen("/System/Library/Frameworks/Hypervisor.framework/Hypervisor", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) return -1;
-#define LOAD(field, sym) \
-    do { \
-        *(void **)(&hv.api.field) = dlsym(lib, sym); \
-        if (!hv.api.field) { dlclose(lib); memset(&hv.api, 0, sizeof(hv.api)); return -1; } \
-    } while (0)
-    LOAD(vm_create, "hv_vm_create");
-    LOAD(vm_destroy, "hv_vm_destroy");
-    LOAD(vm_map, "hv_vm_map");
-    LOAD(vm_unmap, "hv_vm_unmap");
-    LOAD(vcpu_create, "hv_vcpu_create");
-    LOAD(vcpu_destroy, "hv_vcpu_destroy");
-    LOAD(vcpu_run, "hv_vcpu_run");
-    LOAD(vcpus_exit, "hv_vcpus_exit");
-    LOAD(get_reg, "hv_vcpu_get_reg");
-    LOAD(set_reg, "hv_vcpu_set_reg");
-    LOAD(get_sys, "hv_vcpu_get_sys_reg");
-    LOAD(set_sys, "hv_vcpu_set_sys_reg");
-    LOAD(get_simd, "hv_vcpu_get_simd_fp_reg");
-    LOAD(set_simd, "hv_vcpu_set_simd_fp_reg");
-    LOAD(set_vtimer_mask, "hv_vcpu_set_vtimer_mask");
-    LOAD(set_vtimer_offset, "hv_vcpu_set_vtimer_offset");
-#undef LOAD
-    hv.api.lib = lib;
-    return 0;
-}
-
 // ---- Per-Process Stage-1 Page Table & IPA Management --------------------------------------------
 
 static int hv_proc_alloc_slot(HvProcess *proc) {
@@ -381,47 +253,20 @@ static void proc_ipa_free_locked(HvProcess *proc, uint64_t ipa) {
     proc->free_ipas[proc->free_ipa_count++] = ipa;
 }
 
+static uint64_t *pt_entry_locked(HvProcess *proc, uint64_t va, int create) {
+    return hv_aarch64_page_entry(proc->pt_pool, proc->pt_ipa_base, HV_PROC_PT_PAGES,
+                                 &proc->pt_used, proc->l1_table, va, create);
+}
+
 static uint64_t pt_lookup_ipa_locked(HvProcess *proc, uint64_t va) {
-    uint64_t l1_idx = (va >> 36) & 0x7FFULL;
-    if (!(proc->l1_table[l1_idx] & PTE_VALID)) return 0;
-    uint64_t l2_ipa = proc->l1_table[l1_idx] & 0x0000FFFFFFFFC000ULL;
-    uint64_t *l2 = (uint64_t *)(proc->pt_pool + (l2_ipa - proc->pt_ipa_base));
-    uint64_t l2_idx = (va >> 25) & 0x7FFULL;
-    if (!(l2[l2_idx] & PTE_VALID)) return 0;
-    uint64_t l3_ipa = l2[l2_idx] & 0x0000FFFFFFFFC000ULL;
-    uint64_t *l3 = (uint64_t *)(proc->pt_pool + (l3_ipa - proc->pt_ipa_base));
-    uint64_t l3_idx = (va >> 14) & 0x7FFULL;
-    return (l3[l3_idx] & PTE_VALID) ? (l3[l3_idx] & 0x0000FFFFFFFFC000ULL) : 0;
+    const uint64_t *entry = pt_entry_locked(proc, va, 0);
+    return entry && (*entry & PTE_VALID) ? *entry & HV_PAGE_ADDRESS_MASK : 0;
 }
 
 static int pt_map_page_locked(HvProcess *proc, uint64_t va, uint64_t ipa, uint64_t pte_flags) {
-    uint64_t l1_idx = (va >> 36) & 0x7FFULL;
-    uint64_t l2_idx = (va >> 25) & 0x7FF;
-    uint64_t l3_idx = (va >> 14) & 0x7FF;
-
-    uint64_t *l2;
-    if (!(proc->l1_table[l1_idx] & PTE_VALID)) {
-        uint64_t l2_ipa = 0;
-        l2 = pt_alloc_page_locked(proc, &l2_ipa);
-        if (!l2) return -1;
-        proc->l1_table[l1_idx] = (l2_ipa & ~0x3FFFULL) | PTE_VALID | PTE_TABLE;
-    } else {
-        uint64_t l2_ipa = proc->l1_table[l1_idx] & 0x0000FFFFFFFFC000ULL;
-        l2 = (uint64_t *)(proc->pt_pool + (l2_ipa - proc->pt_ipa_base));
-    }
-
-    uint64_t *l3;
-    if (!(l2[l2_idx] & PTE_VALID)) {
-        uint64_t l3_ipa = 0;
-        l3 = pt_alloc_page_locked(proc, &l3_ipa);
-        if (!l3) return -1;
-        l2[l2_idx] = (l3_ipa & ~0x3FFFULL) | PTE_VALID | PTE_TABLE;
-    } else {
-        uint64_t l3_ipa = l2[l2_idx] & 0x0000FFFFFFFFC000ULL;
-        l3 = (uint64_t *)(proc->pt_pool + (l3_ipa - proc->pt_ipa_base));
-    }
-
-    l3[l3_idx] = (ipa & 0x0000FFFFFFFFC000ULL) | PTE_VALID | PTE_PAGE | PTE_AF | PTE_SH_INNER | pte_flags;
+    uint64_t *entry = pt_entry_locked(proc, va, 1);
+    if (!entry) return -1;
+    *entry = (ipa & HV_PAGE_ADDRESS_MASK) | PTE_VALID | PTE_PAGE | PTE_AF | PTE_SH_INNER | pte_flags;
     return 0;
 }
 
@@ -520,7 +365,7 @@ static void hv_proc_destroy_pt(HvProcess *proc) {
 
 static int hv_init_vm(void) {
     if (hv.vm_ready) return 0;
-    if (hv_load_api()) {
+    if (hv_aarch64_api_load(&hv.api)) {
         dprintf(hv.diagnostic_fd, "vmia: cannot load Hypervisor.framework\n");
         return -1;
     }
@@ -532,19 +377,7 @@ static int hv_init_vm(void) {
     }
     hv.el1_page = mmap(NULL, HV_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (hv.el1_page == MAP_FAILED) return -1;
-    uint32_t *el1 = (uint32_t *)hv.el1_page;
-    // VBAR_EL1 + 0x400: Lower EL (AArch64) synchronous exception -> HVC #0 (traps to VMM)
-    el1[0x400 / 4] = 0xD4000002u; // hvc #0
-    el1[0x404 / 4] = 0xD69F03E0u; // eret
-    // VBAR_EL1 + 0x408: TLB flush + eret (used after demand-map / mprotect / munmap / execve)
-    el1[0x408 / 4] = 0xD508871Fu; // tlbi vmalle1
-    el1[0x40C / 4] = 0xD5033B9Fu; // dsb ish
-    el1[0x410 / 4] = 0xD5033FDFu; // isb
-    el1[0x414 / 4] = 0xD69F03E0u; // eret
-    // VBAR_EL1 + 0x480 / 0x500 / 0x580: IRQ / FIQ / SError from Lower EL -> HVC #0
-    el1[0x480 / 4] = 0xD4000002u;
-    el1[0x500 / 4] = 0xD4000002u;
-    el1[0x580 / 4] = 0xD4000002u;
+    hv_aarch64_init_vectors((uint32_t *)hv.el1_page);
 
     if (hv.api.vm_map(hv.el1_page, HV_EL1_BASE, HV_PAGE_SIZE, HV_MEM_READ | HV_MEM_EXEC) != HV_OK) {
         dprintf(hv.diagnostic_fd, "vmia: hv_vm_map EL1 page failed\n");
@@ -589,7 +422,8 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va) {
         return -1;
     }
 
-    void *host_ptr = darwin_space_at(proc->space, (uintptr_t)page_va);
+    // Fixed-address ELF segments can use separate backing outside the guest window.
+    void *host_ptr = guest_memory_data(mem, page_va);
     if (!host_ptr) return -1;
     uint64_t pte_flags = PTE_PXN;
     if (perms & GUEST_WRITE) pte_flags |= PTE_AP_EL0_RW;
@@ -684,20 +518,7 @@ static int hv_worker_init_vcpu(HvWorker *w) {
     // clock_gettime fast path and 4 ms vTimer compare values use the exact same counter domain.
     hv.api.set_vtimer_offset(w->vcpu, mach_absolute_time() - read_cntvct());
 
-    hv.api.set_sys(w->vcpu, HV_SYS_CPACR_EL1, 3ULL << 20);
-    hv.api.set_sys(w->vcpu, HV_SYS_MAIR_EL1, 0xFFULL);
-    // T0SZ=17 (47-bit VA, 128 TiB), IRGN0/ORGN0=WBWA, SH0=Inner, TG0=16KiB, EPD1=1, IPS=40-bit, AS=16-bit ASID
-    uint64_t tcr = 17ULL | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) | (2ULL << 14) |
-                   (1ULL << 23) | (2ULL << 32) | (1ULL << 36);
-    hv.api.set_sys(w->vcpu, HV_SYS_TCR_EL1, tcr);
-    hv.api.set_sys(w->vcpu, HV_SYS_TTBR1_EL1, 0);
-    hv.api.set_sys(w->vcpu, HV_SYS_VBAR_EL1, HV_EL1_BASE);
-    hv.api.set_sys(w->vcpu, HV_SYS_CNTKCTL_EL1, 0x3ULL); // EL0PCTEN | EL0VCTEN
-    uint64_t sctlr = (1ULL << 0) | (1ULL << 2) | (1ULL << 12) | (1ULL << 14) | (1ULL << 15) | (1ULL << 26);
-    hv.api.set_sys(w->vcpu, HV_SYS_SCTLR_EL1, sctlr);
-    hv.api.set_sys(w->vcpu, HV_SYS_SP_EL1, HV_EL1_BASE + HV_PAGE_SIZE);
-    hv.api.set_sys(w->vcpu, HV_SYS_CNTV_CTL_EL0, 0);
-    hv.api.set_reg(w->vcpu, HV_REG_CPSR, 0x3C5ULL); // EL1h
+    hv_aarch64_prepare_vcpu(&hv.api, w->vcpu, HV_EL1_BASE, 0, 0);
     return 0;
 }
 

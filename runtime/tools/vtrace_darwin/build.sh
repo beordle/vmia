@@ -19,7 +19,12 @@ SRCS=(
     "$ROOT/runtime/tools/vtrace_darwin/vtrace_main.c"
     "$ROOT/runtime/tools/vtrace_darwin/vtrace_macho.c"
     "$ROOT/runtime/tools/vtrace_darwin/vtrace_dbt.c"
+    "$ROOT/runtime/tools/vtrace_darwin/vtrace_hv.c"
+    "$ROOT/runtime/tools/vtrace_darwin/vtrace_pthread.c"
+    "$ROOT/runtime/tools/vtrace_darwin/vtrace_workqueue.c"
+    "$ROOT/runtime/host/darwin/hv_aarch64_vm.c"
     "$ROOT/runtime/tools/vtrace_darwin/vtrace_dispatch.c"
+    "$ROOT/runtime/tools/vtrace_darwin/vtrace_audit.c"
     "$ROOT/runtime/arch/aarch64/shadow_emit.c"
     "$ROOT/runtime/arch/aarch64/shadow_entry.S"
     "$ROOT/runtime/arch/aarch64/decode.c"
@@ -30,8 +35,9 @@ SRCS=(
     "$ROOT/runtime/abi/signal_layout.c"
     "$ROOT/runtime/core/util/debug_options.c"
     "$ROOT/runtime/engine/shadow/gdb_rsp.c"
-    "$ROOT/runtime/host/posix/gdb_rsp_host.c"
+    "$ROOT/runtime/host/common/gdb_rsp_host.c"
 )
 
 "$CC" "${CFLAGS[@]}" "${SRCS[@]}" -lpthread -o "$OUT"
+codesign --force --sign - --entitlements "$ROOT/runtime/host/darwin/hv.plist" "$OUT"
 echo "Built $OUT"

@@ -4,6 +4,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 extern int __sysctlbyname(const char *name, size_t length, void *old_value, size_t *old_length,
@@ -34,6 +35,19 @@ static int install_policy(void) {
 }
 
 int main(void) {
+    int ostype_mib[] = { CTL_KERN, KERN_OSTYPE };
+    char ostype[32];
+    size_t ostype_size = sizeof(ostype);
+    if (sysctl(ostype_mib, 2, ostype, &ostype_size, NULL, 0) ||
+        ostype_size != sizeof("Darwin") || strcmp(ostype, "Darwin")) return 8;
+    ostype_size = sizeof(ostype);
+    if (sysctlbyname("kern.ostype", ostype, &ostype_size, NULL, 0) ||
+        ostype_size != sizeof("Darwin") || strcmp(ostype, "Darwin")) return 9;
+
+    struct utsname identity;
+    if (uname(&identity) || strcmp(identity.sysname, "Darwin") ||
+        !identity.release[0] || !identity.version[0]) return 10;
+
     const char hostname[] = "vmia-guest";
     const char hostname_key[] = "kern.hostname";
     const char new_hostname[] = "vmia-denied";

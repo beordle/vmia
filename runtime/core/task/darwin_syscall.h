@@ -151,6 +151,7 @@ typedef struct {
     void (*entropy)(void *data, size_t size);
     int (*register_signature)(const GuestMemory *memory, int fd, uint64_t address);
     int (*validate_library)(const GuestMemory *memory, int fd, uint64_t address);
+    int (*immutable_code)(const GuestFdResource *file);
     int (*file_volume)(const GuestFdResource *file, DarwinFileVolume *volume);
     int (*root_device_status)(uint64_t *status);
     int (*sandbox_builtin)(const char *name, uint8_t *output, size_t *size);
@@ -283,6 +284,8 @@ typedef struct {
     DarwinCacheBacking cache_backings[DARWIN_CACHE_BACKINGS_MAX];
     uint32_t cache_backing_count;
     enum DarwinPlatformCode platform_code;
+    uint8_t executable_signer[32];
+    int executable_signer_verified;
     uint32_t next_port, host_refs, bootstrap_refs;
     DarwinBootstrapPort bootstrap;
     uint32_t task_access_channel;
