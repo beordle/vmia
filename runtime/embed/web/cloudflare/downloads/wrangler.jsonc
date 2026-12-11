@@ -4,6 +4,10 @@
   "compatibility_date": "2026-12-01",
   "workers_dev": false,
   "preview_urls": false,
-  "routes": [{ "pattern": "wisp.me/downloads/*", "zone_name": "wisp.me" }],
+  "routes": [
+    { "pattern": "wisp.me/", "zone_name": "wisp.me" },
+    { "pattern": "wisp.me/downloads", "zone_name": "wisp.me" },
+    { "pattern": "wisp.me/downloads/*", "zone_name": "wisp.me" }
+  ],
   "r2_buckets": [{ "binding": "RELEASES", "bucket_name": "vmia-downloads" }]
 }
