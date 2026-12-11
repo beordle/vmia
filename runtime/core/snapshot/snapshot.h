@@ -92,6 +92,8 @@ enum {
     SNAPSHOT_DARWIN_PROCESS = 29,
     // Session-level Darwin/instance KernelChannels state (open channels, holders, queued slots/payloads).
     SNAPSHOT_DARWIN_CHANNELS = 30,
+    // Session-level Darwin shared memory & IOSurface backings (KERNEL_OBJECT_DARWIN_MEMORY/SURFACE).
+    SNAPSHOT_DARWIN_BACKINGS = 31,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,

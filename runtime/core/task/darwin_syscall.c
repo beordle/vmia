@@ -16,6 +16,7 @@
 #include "core/fs/overlayfs.h"
 #include "core/fs/tmpfs.h"
 #include "core/host_memory.h"
+#include "core/snapshot/session_coord.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
 #include "core/mm/mm.h"
@@ -11594,7 +11595,7 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
 void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *process) {
     if (!out || !process) return;
     const DarwinAbiState *st = &process->darwin;
-    snapshot_begin(out, SNAPSHOT_DARWIN_PROCESS, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1));
+    snapshot_begin(out, SNAPSHOT_DARWIN_PROCESS, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(2));
     snapshot_put_u64(out, st->shared_cache_base);
     snapshot_put_u32(out, (uint32_t)st->platform_code);
     snapshot_put_u32(out, st->next_port);
@@ -11665,6 +11666,8 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
         snapshot_put_u16(out, p->iokit_object);
         snapshot_put_u32(out, p->iokit_matches);
         snapshot_put_u32(out, p->iokit_remaining);
+        snapshot_put_u32(out, p->object.index);
+        snapshot_put_u32(out, p->object.generation);
         snapshot_put_u32(out, (uint32_t)p->count);
         snapshot_put_u32(out, p->make_send_count);
         snapshot_put_u32(out, p->dead_name_notify);
@@ -11739,7 +11742,7 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
     snapshot_end(out);
 }
 
-int kernel_darwin_snapshot_restore(SnapshotReader *in, KernelProcess *process,
+int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelProcess *process,
                                    KernelTask *const *tasks, size_t task_count) {
     if (!in || !process) return 0;
     DarwinAbiState *st = &process->darwin;
@@ -11815,8 +11818,30 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, KernelProcess *process,
         p->timer_deadline = (int64_t)snapshot_get_u64(in);
         p->service = (enum DarwinDisplayService)snapshot_get_u32(in);
         p->iokit_object = snapshot_get_u16(in);
-        p->iokit_matches = snapshot_get_u32(in);
-        p->iokit_remaining = snapshot_get_u32(in);
+        if (version >= 2) {
+            p->iokit_matches = snapshot_get_u32(in);
+            p->iokit_remaining = snapshot_get_u32(in);
+            uint32_t obj_idx = snapshot_get_u32(in);
+            uint32_t obj_gen = snapshot_get_u32(in);
+            if (obj_idx && process->instance && process->instance->objects && process->instance->snapshot_coord &&
+                (p->kind == DARWIN_PORT_MEMORY_ENTRY || p->kind == DARWIN_PORT_SURFACE)) {
+                const KernelSnapshotCoord *coord = process->instance->snapshot_coord;
+                uint32_t bcount = coord->darwin_backing_count;
+                if (bcount > SNAPSHOT_DARWIN_BACKINGS_MAX) bcount = SNAPSHOT_DARWIN_BACKINGS_MAX;
+                for (uint32_t bi = 0; bi < bcount; ++bi) {
+                    if (coord->darwin_backings[bi].old_index == obj_idx &&
+                        coord->darwin_backings[bi].old_generation == obj_gen) {
+                        KernelObjectId new_id = coord->darwin_backings[bi].new_id;
+                        if (kernel_object_darwin_backing_attach(process->instance->objects, new_id) == 0)
+                            p->object = new_id;
+                        break;
+                    }
+                }
+            }
+        } else {
+            p->iokit_matches = snapshot_get_u16(in);
+            p->iokit_remaining = snapshot_get_u16(in);
+        }
         p->count = (int32_t)snapshot_get_u32(in);
         p->make_send_count = snapshot_get_u32(in);
         p->dead_name_notify = snapshot_get_u32(in);
