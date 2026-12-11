@@ -121,7 +121,9 @@ static int install_allowlist(uint32_t *allowed, size_t allowed_count, int restri
 }
 
 int linux_signal_self(int signal) {
-    if (!syscall(SYS_pidfd_send_signal, VMIA_PIDFD_SELF_THREAD, signal, NULL, 0)) return 0;
+    // As a long: syscall(2)'s arguments are variadic, and an int leaves the register's high word
+    // unset (zero, in practice), where the cage's filter compares all 64 bits (syscall_policy.h).
+    if (!syscall(SYS_pidfd_send_signal, (long)VMIA_PIDFD_SELF_THREAD, signal, NULL, 0)) return 0;
     // EBADF or EINVAL: a kernel before the sentinel, where only an uncaged worker gets this far.
     if (errno != EBADF && errno != EINVAL && errno != ENOSYS) return -1;
     return syscall(SYS_tgkill, getpid(), gettid(), signal) ? -1 : 0;
