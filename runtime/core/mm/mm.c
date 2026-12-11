@@ -661,6 +661,11 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
     int64_t address;
     do address = place(space, start, low, high, size, alignment, lead, access, host_flags, source, offset);
     while (address == -LINUX_ENOMEM && size <= UINT64_MAX - lead && enlarge(&space, &larger, size + lead, &low, &high));
+    if (address == -LINUX_ENOMEM && !(flags & MAP_32BIT) &&
+        space->use_window_arena && space->arena_end && space->arena_end < space->high) {
+        address = place(space, start, space->arena_end, space->high, size, alignment, lead,
+                        access, host_flags, source, offset);
+    }
     if (address < 0) return address;
     // A new view of a shared object can write code the engine translated from another view.
     if (permissions & GUEST_SHARED) exec_invalidate(space->memory, (uint64_t)address, (size_t)size);

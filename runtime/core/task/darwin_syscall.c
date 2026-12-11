@@ -1063,9 +1063,10 @@ static int darwin_shm(KernelTask *task, const uint64_t args[8], int unlink) {
 static int64_t darwin_mmap(KernelTask *task, GuestSyscall *call) {
     const GuestMemory *memory = task->process->memory;
     const uint64_t flags = call->args[3];
-    if (flags & ~(uint64_t)(DARWIN_MAP_SHARED | DARWIN_MAP_PRIVATE | DARWIN_MAP_FIXED | DARWIN_MAP_NOCACHE |
+    if (flags & ~(uint64_t)(DARWIN_MAP_SHARED | DARWIN_MAP_PRIVATE | DARWIN_MAP_FIXED | DARWIN_MAP_NORESERVE |
+                            DARWIN_MAP_NOEXTEND | DARWIN_MAP_HASSEMAPHORE | DARWIN_MAP_NOCACHE | DARWIN_MAP_JIT |
                             DARWIN_MAP_ANON | DARWIN_MAP_RESILIENT_CODESIGN | DARWIN_MAP_RESILIENT_MEDIA |
-                            DARWIN_MAP_UNIX03))
+                            DARWIN_MAP_TRANSLATED_ALLOW_EXECUTE | DARWIN_MAP_UNIX03))
         return -LINUX_EINVAL;
     if ((flags & DARWIN_MAP_RESILIENT_CODESIGN) && (call->args[2] & 4)) return -LINUX_EPERM;
     const uint64_t mask = memory->page_size - 1;
