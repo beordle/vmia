@@ -572,11 +572,7 @@ static int64_t job_call(JobRequest request, int argument, int *output) {
 
 // A write found no reader: Linux's SIGPIPE goes to the writer (darwin_file.h).
 static void broken_pipe(void) {
-    KernelProcess *process = &current()->process;
-    LinuxSignalfdSiginfo info = {.ssi_signo = 13, .ssi_code = LINUX_SI_USER,
-                                 .ssi_pid = (uint32_t)(kernel_current ? kernel_current->process : process)->pid,
-                                 .ssi_uid = guest_effective_uid()};
-    kernel_signal_post(process, kernel_current, HOST_SIGNAL_THREAD, &info);
+    kernel_signal_broken_pipe(kernel_current);
 }
 
 static int memfd_create_host(uint64_t name_addr, uint64_t flags) {
