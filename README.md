@@ -177,6 +177,7 @@ Per-feature status across all 10 `Host × ISA` targets: **[Capability Matrix](te
 Local development and GitHub Actions share one task graph via [moon](https://moonrepo.dev/) (`moon.yml`):
 
 ```sh
+moon run vmia:release-preflight      # Release baseline and native archive acceptance
 moon run vmia:check-quick            # layout + core/gles ASan unit tests + JS syntax + guest GLES
 moon run vmia:build-all              # parallel cross-compile of all host targets
 moon run vmia:live-wasm-mixed-node   # dual-arch Wasm E2E (Python 3.12, SQLite, Zstd, CPU/crypto)

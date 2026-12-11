@@ -34,6 +34,23 @@ tasks:
       - 'tests/matrix/run.sh'
       - 'tests/matrix/prepare_rootfs.sh'
 
+  unit-cli:
+    command: 'sh tests/cli/run.sh'
+    inputs:
+      - 'runtime/cli/**/*'
+      - 'runtime/core/instance/**/*'
+      - 'runtime/core/util/debug_options.*'
+      - 'runtime/sources.txt'
+      - 'runtime/tools/sources.sh'
+      - 'tests/cli/**/*'
+      - 'tests/core/check.h'
+
+  unit-download-index:
+    command: 'node --test tests/release/test_download_index.mjs'
+    inputs:
+      - 'runtime/embed/web/cloudflare/downloads/download_index.mjs'
+      - 'tests/release/test_download_index.mjs'
+
   unit-host-gles:
     script: |
       set -eu
@@ -76,10 +93,15 @@ tasks:
       - 'tests/core/run.sh'
 
   js-syntax:
-    command: 'node --check runtime/embed/js/vmia.mjs runtime/embed/js/postcopy.mjs runtime/embed/js/net.mjs runtime/embed/js/mt_worker.mjs runtime/embed/js/node.mjs runtime/embed/web/webgpu_gl.mjs runtime/embed/web/gl.mjs runtime/embed/web/audio.mjs runtime/embed/web/screen.mjs runtime/embed/web/desktop.mjs runtime/embed/web/worker.mjs runtime/embed/web/page.mjs'
+    script: |
+      set -eu
+      for module in runtime/embed/js/*.mjs runtime/embed/web/*.mjs runtime/embed/web/cloudflare/downloads/*.mjs; do
+        node --check "$module"
+      done
     inputs:
       - 'runtime/embed/js/*.mjs'
       - 'runtime/embed/web/*.mjs'
+      - 'runtime/embed/web/cloudflare/downloads/*.mjs'
 
   unit-core-clang:
     command: 'CC=clang sh tests/core/run.sh $VMIA_MOON_OUT/unit-clang'
@@ -1241,6 +1263,12 @@ tasks:
     command: 'true'
     inputs: []
     deps: ['layout', 'unit-host-gles', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
+
+  release-preflight:
+    command: 'sh tests/release/preflight.sh'
+    deps: ['check-quick', 'unit-cli', 'unit-download-index']
+    options:
+      cache: false
 
   build-all:
     command: 'true'
