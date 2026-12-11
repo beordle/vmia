@@ -1,6 +1,8 @@
 // The kernel's own file systems of one process (core/fs/builtin.h).
 
 #include "builtin.h"
+#include "core/instance/instance.h"
+#include "core/fs/binfmt_misc.h"
 #include "../linux_errno.h"
 
 #include <stdio.h>
@@ -21,6 +23,7 @@ void kernel_builtin_init(KernelBuiltinMounts *vfs, GuestMachine machine, unsigne
     // Every worker has /dev/shm, where POSIX shared memory (shm_open) lives.
     vfs->shm_mounted = (mount_flags & KERNEL_BUILTIN_DEV) && !kernel_tmpfs_attach(&vfs->shm, instance, "/dev/shm");
     vfs->mount_flags = mount_flags;
+    vfs->binfmt = instance ? instance->binfmt : NULL;
     vfs->etc = (KernelMount){.prefix = "/etc", .ops = &kernel_etc_defaults_ops, .flags = KERNEL_MOUNT_READ_ONLY};
 }
 
@@ -52,6 +55,7 @@ int kernel_builtin_mount(KernelBuiltinMounts *vfs, KernelFiles *files) {
         void *fs;
     } mounts[] = {
         {KERNEL_BUILTIN_PROC, "/proc", &kernel_procfs_ops, &vfs->proc},
+        {KERNEL_BUILTIN_PROC, "/proc/sys/fs/binfmt_misc", &kernel_binfmt_fs_ops, vfs->binfmt},
         {KERNEL_BUILTIN_DEV, "/dev", &kernel_devfs_ops, &vfs->dev},
         {KERNEL_BUILTIN_SYS, "/sys", &kernel_sysfs_ops, NULL},
         {KERNEL_BUILTIN_TRACE, "/sys/kernel/tracing", &kernel_tracefs_ops, NULL},
@@ -61,6 +65,7 @@ int kernel_builtin_mount(KernelBuiltinMounts *vfs, KernelFiles *files) {
     };
     for (size_t i = 0; i < sizeof(mounts) / sizeof(mounts[0]); ++i)
         if ((vfs->mount_flags & mounts[i].flag) && (mounts[i].fs != &vfs->shm || vfs->shm_mounted) &&
+            (mounts[i].ops != &kernel_binfmt_fs_ops || mounts[i].fs != NULL) &&
             !kernel_files_mount(files, mounts[i].prefix, mounts[i].ops, mounts[i].fs, (KernelFsNode){0}, 0))
             return -LINUX_ENOMEM;
     if (vfs->mount_flags & (KERNEL_BUILTIN_IDENTITY | KERNEL_BUILTIN_DEFAULT_HOSTS)) {

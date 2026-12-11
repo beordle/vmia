@@ -2,6 +2,7 @@
 // dynamically loads opengl32.dll and gdi32.dll/user32.dll via LoadLibraryA).
 #include "host/win32/gles_wgl.h"
 #include "host/gles/gles_loader.h"
+#include "host/vulkan/host_vk_native.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -40,6 +41,7 @@ struct Win32Gles {
     WglCreateContextAttribsARBFn wgl_create_attribs;
     GlesNativeLoader *loader;
     HostGles *host_gles;
+    HostVkNative *host_vk;
 };
 
 static uintptr_t wgl_ctx_create(void *ctx, int major, int minor, int shared) {
@@ -172,11 +174,13 @@ Win32Gles *win32_gles_start(char *why, size_t why_cap) {
     if (!w->loader) { win32_gles_stop(w); return NULL; }
     w->host_gles = host_gles_new(&api, NULL);
     if (!w->host_gles) { win32_gles_stop(w); return NULL; }
+    w->host_vk = host_vk_native_new(host_gles_gpu(w->host_gles));
     return w;
 }
 
 void win32_gles_stop(Win32Gles *w) {
     if (!w) return;
+    if (w->host_vk) host_vk_native_free(w->host_vk);
     if (w->host_gles) host_gles_free(w->host_gles);
     if (w->loader) gles_native_loader_free(w->loader);
     if (w->hwnd && w->hdc) ReleaseDC(w->hwnd, w->hdc);
@@ -187,5 +191,7 @@ void win32_gles_stop(Win32Gles *w) {
 }
 
 const HostGpu *win32_gles_gpu(Win32Gles *w) {
-    return w && w->host_gles ? host_gles_gpu(w->host_gles) : NULL;
+    if (!w) return NULL;
+    if (w->host_vk) return host_vk_native_gpu(w->host_vk);
+    return w->host_gles ? host_gles_gpu(w->host_gles) : NULL;
 }

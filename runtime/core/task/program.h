@@ -22,6 +22,7 @@ typedef struct {
 } DarwinBootCode;
 
 typedef struct {
+    GuestMachine machine; // GUEST_X86_64 or GUEST_AARCH64 (resolved when prepared with GUEST_ANY)
     int darwin_macho; // Darwin exec adapter supplies the image and initial stack.
     int darwin_storage_folders;
     int darwin_platform_exec;

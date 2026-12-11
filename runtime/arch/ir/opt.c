@@ -486,7 +486,17 @@ uint32_t ir_optimize_module(IrBlock *blocks, size_t count) {
     }
     if (!nslots) return 0;
     uint32_t all_mask = nslots == 32 ? ~0u : ((1u << nslots) - 1u);
+    uint32_t flag_mask = 0;
+    if (blocks[0].guest->flags_size) {
+        uint32_t f_off = blocks[0].guest->flags_offset;
+        uint32_t f_end = f_off + blocks[0].guest->flags_size;
+        for (uint32_t s = 0; s < nslots; ++s) {
+            if (slots[s].off >= f_off && slots[s].off + slots[s].bytes <= f_end)
+                flag_mask |= 1u << s;
+        }
+    }
 
+    enum { MOD_MAX_EXITS = 4 };
     ModBlockOrder *order = malloc(count * sizeof(*order));
     uint32_t *use = calloc(count, sizeof(*use));
     uint32_t *def = calloc(count, sizeof(*def));
@@ -494,8 +504,12 @@ uint32_t ir_optimize_module(IrBlock *blocks, size_t count) {
     uint32_t *live_out = malloc(count * sizeof(*live_out));
     int32_t *succ0 = malloc(count * sizeof(*succ0));
     int32_t *succ1 = malloc(count * sizeof(*succ1));
-    if (!order || !use || !def || !live_in || !live_out || !succ0 || !succ1) {
+    int32_t (*exit_t)[MOD_MAX_EXITS] = malloc(count * sizeof(*exit_t));
+    uint32_t (*exit_undef)[MOD_MAX_EXITS] = malloc(count * sizeof(*exit_undef));
+    uint8_t *nexit = calloc(count, sizeof(*nexit));
+    if (!order || !use || !def || !live_in || !live_out || !succ0 || !succ1 || !exit_t || !exit_undef || !nexit) {
         free(order); free(use); free(def); free(live_in); free(live_out); free(succ0); free(succ1);
+        free(exit_t); free(exit_undef); free(nexit);
         return 0;
     }
     for (size_t b = 0; b < count; ++b) {
@@ -528,6 +542,19 @@ uint32_t ir_optimize_module(IrBlock *blocks, size_t count) {
         uint32_t u = 0, d = 0;
         for (uint32_t i = 0; i < blk->nops; ++i) {
             const IrOp *op = &blk->ops[i];
+            if (flag_mask && (op->op == IR_LOAD || op->op == IR_STORE)) {
+                u |= (~d) & (all_mask & ~flag_mask);
+                continue;
+            }
+            if (op->op == IR_EXIT_IF && op->aux == IR_TRAP_NONE && nexit[b] < MOD_MAX_EXITS) {
+                int32_t target = mod_find_pc(order, count, op->imm);
+                if (target >= 0) {
+                    uint8_t idx = nexit[b]++;
+                    exit_t[b][idx] = target;
+                    exit_undef[b][idx] = (~d) & all_mask;
+                    continue;
+                }
+            }
             if (ir_op_exits(op) || ((op->op == IR_CALL || op->op == IR_CALL_IF) && helper_reads_state(op))) {
                 u |= (~d) & all_mask;
                 break;
@@ -556,6 +583,8 @@ uint32_t ir_optimize_module(IrBlock *blocks, size_t count) {
         for (size_t b = count; b-- > 0;) {
             uint32_t out_m = (succ0[b] >= 0 && succ1[b] >= 0) ? (live_in[succ0[b]] | live_in[succ1[b]]) : all_mask;
             uint32_t in_m = use[b] | (out_m & ~def[b]);
+            for (uint8_t e = 0; e < nexit[b]; ++e)
+                in_m |= live_in[exit_t[b][e]] & exit_undef[b][e];
             if (out_m != live_out[b] || in_m != live_in[b]) {
                 live_out[b] = out_m;
                 live_in[b] = in_m;
@@ -568,11 +597,23 @@ uint32_t ir_optimize_module(IrBlock *blocks, size_t count) {
     uint32_t total_killed = 0;
     for (size_t b = 0; b < count; ++b) {
         IrBlock *blk = &blocks[b];
-        if (live_out[b] == all_mask) continue;
+        if (blk->native_fn) continue;
         uint32_t live = live_out[b];
         uint32_t killed = 0;
         for (uint32_t i = blk->nops; i-- > 0;) {
             IrOp *op = &blk->ops[i];
+            if (flag_mask && (op->op == IR_LOAD || op->op == IR_STORE)) {
+                live |= (all_mask & ~flag_mask);
+                continue;
+            }
+            if (op->op == IR_EXIT_IF && op->aux == IR_TRAP_NONE) {
+                int32_t target = mod_find_pc(order, count, op->imm);
+                if (target >= 0) {
+                    live |= live_in[target];
+                    continue;
+                }
+                break;
+            }
             if (ir_op_exits(op) || ((op->op == IR_CALL || op->op == IR_CALL_IF) && helper_reads_state(op))) break;
             if (op->op != IR_GET && op->op != IR_PUT) continue;
             uint32_t off = (uint32_t)op->imm;
@@ -611,5 +652,6 @@ uint32_t ir_optimize_module(IrBlock *blocks, size_t count) {
     }
 
     free(order); free(use); free(def); free(live_in); free(live_out); free(succ0); free(succ1);
+    free(exit_t); free(exit_undef); free(nexit);
     return total_killed;
 }

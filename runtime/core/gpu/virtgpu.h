@@ -9,6 +9,7 @@
 #include "core/fd/fd_table.h"
 #include "core/guest.h"
 #include "core/host_gpu.h"
+#include "core/snapshot/snapshot.h"
 
 struct Instance;
 
@@ -22,8 +23,16 @@ typedef struct KernelGpu KernelGpu;
 // A GPU whose backend is `host` (copied), for one instance: NULL without memory.
 KernelGpu *kernel_gpu_new(const HostGpu *host);
 void kernel_gpu_free(KernelGpu *gpu);
+// Hot-plug lifecycle: online check, surprise/migration unplug (retires open fds -> -ENODEV,
+// wakes fence waiters, emits DRM uevent), and replug with a fresh host GPU backend.
+int kernel_gpu_online(const KernelGpu *gpu);
+void kernel_gpu_unplug(struct Instance *instance);
+void kernel_gpu_replug(struct Instance *instance, KernelGpu *replacement);
 // Wakes any thread parked in VIRTGPU_WAIT once an asynchronous host fence retires (e.g. WebGPU).
 void kernel_gpu_fence_signal(KernelGpu *gpu);
+
+// Snapshot restoration of a retired GPU render-node descriptor (KERNEL_SNAPSHOT_FILE_GPU).
+extern const KernelSnapshotFileKind kernel_gpu_snapshot_kind;
 
 // An open file of the render node; stat of the node.
 int kernel_gpu_open(struct Instance *instance, unsigned flags, GuestFdResource *out);

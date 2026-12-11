@@ -2,6 +2,7 @@
 // so static musl builds and systems without libEGL compile and run cleanly.
 #include "host/linux/gles_egl.h"
 #include "host/gles/gles_loader.h"
+#include "host/vulkan/host_vk_native.h"
 
 #include <dlfcn.h>
 #include <stdio.h>
@@ -66,6 +67,7 @@ struct LinuxGles {
     EglGetProcAddressFn get_proc;
     GlesNativeLoader *loader;
     HostGles *host_gles;
+    HostVkNative *host_vk;
 };
 
 static uintptr_t egl_ctx_create(void *ctx, int major, int minor, int shared) {
@@ -184,11 +186,13 @@ LinuxGles *linux_gles_start(char *why, size_t why_cap) {
     if (!l->loader) { linux_gles_stop(l); return NULL; }
     l->host_gles = host_gles_new(&api, NULL);
     if (!l->host_gles) { linux_gles_stop(l); return NULL; }
+    l->host_vk = host_vk_native_new(host_gles_gpu(l->host_gles));
     return l;
 }
 
 void linux_gles_stop(LinuxGles *l) {
     if (!l) return;
+    if (l->host_vk) host_vk_native_free(l->host_vk);
     if (l->host_gles) host_gles_free(l->host_gles);
     if (l->loader) gles_native_loader_free(l->loader);
     if (l->dpy && l->pbuf && l->destroy_surf) l->destroy_surf(l->dpy, l->pbuf);
@@ -199,5 +203,7 @@ void linux_gles_stop(LinuxGles *l) {
 }
 
 const HostGpu *linux_gles_gpu(LinuxGles *l) {
-    return l && l->host_gles ? host_gles_gpu(l->host_gles) : NULL;
+    if (!l) return NULL;
+    if (l->host_vk) return host_vk_native_gpu(l->host_vk);
+    return l->host_gles ? host_gles_gpu(l->host_gles) : NULL;
 }

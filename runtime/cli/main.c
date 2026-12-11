@@ -5,6 +5,7 @@
 
 #include "command.h"
 #include "environment.h"
+#include "oci.h"
 
 #include "core/instance/control.h"
 #include "core/instance/launch.h"
@@ -174,6 +175,8 @@ static int carry_out(int argc, char **argv) {
         return environment_images(state_dir);
     case VMIA_PULL:
         return environment_pull(&environment, state_dir, instance_host.platform, &command.rest);
+    case VMIA_OCI2HTML:
+        return oci_cmd_oci2html(state_dir, &command.rest);
     case VMIA_RM:
         return environment_rm(state_dir, &command.names);
     case VMIA_SNAPSHOT: {

@@ -25,7 +25,10 @@ typedef struct {
 // Linux include/uapi/linux/virtio_gpu.h uses 1..6 (virgl, virgl2, gfxstream-vulkan, venus,
 // cross-domain, drm) and crosvm/rutabaga reserves 7..15; 25 is conflict-free and fits in the
 // 64-bit VIRTGPU_PARAM_CAPSET_IDS bitmask.
-enum { HOST_GPU_CAPSET_GLES = 25 };
+enum {
+    HOST_GPU_CAPSET_GLES = 25,
+    HOST_GPU_CAPSET_VULKAN = 26,
+};
 
 typedef struct HostGpu {
     void *ctx;

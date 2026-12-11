@@ -30,11 +30,13 @@ export class Desktop {
   #due = false;
   #drawn = 0; // when it last drew
   #next = 0; // where the next window goes
+  #onWindowChange = null;
 
-  constructor(screen, vmia, gl = null) {
+  constructor(screen, vmia, gl = null, onWindowChange = null) {
     this.#screen = screen;
     this.#vmia = vmia;
     this.#gl = gl;
+    this.#onWindowChange = onWindowChange;
   }
 
   get kind() { return this.#screen.kind; }
@@ -54,6 +56,7 @@ export class Desktop {
     this.#windows.set(id, window);
     this.#order.push(id);
     if (!parent) this.#setFocus(id);
+    this.#onWindowChange?.({open: this.#windows.size > 0, count: this.#windows.size, title: window.title || ''});
     return true;
   }
 
@@ -70,11 +73,16 @@ export class Desktop {
       if (top) this.#setFocus(top);
     }
     this.#redraw();
+    const topWin = this.#focus ? this.#windows.get(this.#focus) : null;
+    this.#onWindowChange?.({open: this.#windows.size > 0, count: this.#windows.size, title: topWin?.title || ''});
   }
 
   title(id, text) {
     const window = this.#windows.get(id);
-    if (window) window.title = text;
+    if (window) {
+      window.title = text;
+      this.#onWindowChange?.({open: this.#windows.size > 0, count: this.#windows.size, title: text || ''});
+    }
   }
 
   resize(id, width, height) {

@@ -137,6 +137,7 @@ typedef struct KernelSchedThread {
     unsigned blocked : 1; // between kernel_block_begin and kernel_block_end: S in /proc
     unsigned due : 1;     // its deadline passed
     uint32_t worker_id;   // worker running this thread while state == KERNEL_THREAD_RUNNING
+    uint8_t pin_worker0;  // if nonzero, only worker 0 may dequeue this thread (e.g. browser GPU owner)
     KernelSchedTimer timer;
     struct KernelSched *sched;
     struct KernelSchedThread *next, *prev;

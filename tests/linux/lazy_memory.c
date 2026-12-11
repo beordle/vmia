@@ -243,5 +243,23 @@ int main(int argc, char **argv) {
         free(bytes);
         close(big_file);
     }
+
+    // Read-before-write on untouched 64 KiB zero chunks (read TLB must not stay on the zero chunk
+    // after COW promotion on either the written page or sibling 4 KiB pages in the same chunk).
+    size_t rmw_size = 256 * 1024;
+    volatile unsigned char *rmw = mmap(NULL, rmw_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (rmw == MAP_FAILED) return 1;
+    int rmw_ok = 1;
+    for (size_t off = 0; off < rmw_size; off += 65536) {
+        unsigned char z0 = rmw[off];
+        unsigned char z1 = rmw[off + 4096];
+        rmw[off] = (unsigned char)((z0 & 0xf0) | 0x06);
+        rmw[off] = (unsigned char)((rmw[off] & 0x0f) | 0xd0);
+        rmw[off + 4096] = (unsigned char)(z1 ^ 0x5a);
+        if (rmw[off] != 0xd6 || rmw[off + 4096] != 0x5a) rmw_ok = 0;
+    }
+    printf("read-modify-write on fresh zero chunks: %s\n", rmw_ok ? "ok" : "wrong");
+    munmap((void *)rmw, rmw_size);
+
     return 0;
 }

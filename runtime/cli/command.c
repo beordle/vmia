@@ -16,7 +16,9 @@ const char vmia_usage[] =
     "       vmia restore [OPTIONS] [--remap /GUEST]... FILE\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
     "       vmia import ARCHIVE [default]\n"
-    "       vmia images | pull | commit | device ...\n"
+    "       vmia pull [default|alpine|OCI_REF [NAME]] [--mirror HOST]\n"
+    "       vmia oci2html IMAGE -o OUT.html [--template VMIAHTML1 | --pack-only]\n"
+    "       vmia images | commit | device ...\n"
     "\n"
     "Options of run and shell (restore takes those that describe the host, not the program):\n"
     "  --name NAME                 the name exec, snapshot and stop find the instance by\n"
@@ -87,7 +89,8 @@ static const Option options[] = {
     {"--dns", FOR_RUN | FOR_RESTORE, 1, false},
     {"-p", FOR_RUN | FOR_RESTORE, 1, false},
     {"--gui", FOR_RUN | FOR_RESTORE, 1, true},
-    {"--gpu", FOR_RUN, 0, false},
+    {"--gpu", FOR_RUN | FOR_RESTORE, 0, false},
+    {"--no-gpu", FOR_RUN | FOR_RESTORE, 0, false},
     {"--audio", FOR_RUN | FOR_RESTORE, 0, false},
     {"--serial", FOR_RUN | FOR_RESTORE, 2, false},
     {"--sandbox", FOR_RUN | FOR_RESTORE, 1, false},
@@ -210,7 +213,8 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     else if (!strcmp(name, "--dns")) spec->dns = value;
     else if (!strcmp(name, "-p")) failed = run_strings_add(&spec->publish, value);
     else if (!strcmp(name, "--gui")) spec->gui = value ? value : "";
-    else if (!strcmp(name, "--gpu")) spec->gpu = true;
+    else if (!strcmp(name, "--gpu")) spec->gpu = RUN_GPU_ON;
+    else if (!strcmp(name, "--no-gpu")) spec->gpu = RUN_GPU_OFF;
     else if (!strcmp(name, "--audio")) spec->audio = true;
     else if (!strcmp(name, "--serial")) failed = run_spec_add_serial(spec, &(RunSerial){values[0], values[1]});
     else if (!strcmp(name, "--sandbox")) spec->sandbox = value;
@@ -404,7 +408,7 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
         const char *word;
         VmiaCommandKind kind;
     } passed[] = {{"images", VMIA_IMAGES}, {"pull", VMIA_PULL}, {"import", VMIA_IMPORT},
-                  {"commit", VMIA_COMMIT}, {"device", VMIA_DEVICE}};
+                  {"oci2html", VMIA_OCI2HTML}, {"commit", VMIA_COMMIT}, {"device", VMIA_DEVICE}};
     for (size_t i = 0; i < sizeof(passed) / sizeof(*passed); ++i)
         if (!strcmp(word, passed[i].word)) {
             command->kind = passed[i].kind;

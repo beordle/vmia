@@ -73,11 +73,14 @@ typedef uint32_t IrValue;
     X(CMPXCHG)      /* ty: the old value at a; a gets c when it was b, else keeps it (a write)   */ \
     X(LOAD_STATE)   /* the bytes at address a into the state's scratch (IrGuest); imm IR_STATE_SPAN */ \
     X(STORE_STATE)  /* the state's bytes at address a, when b (i32, optional) is not 0; imm a span */ \
-    X(VADD) X(VSUB) X(VCMPEQ) X(VMINU) X(VMAXU) /* v128 by lanes of 2^aux bytes                  */ \
+    X(VADD) X(VSUB) X(VMUL) X(VCMPEQ) X(VMINU) X(VMAXU) /* v128 by lanes of 2^aux bytes           */ \
+    X(VEXTMUL)      /* v128: widening mul; aux = src_log2(0..2) | (unsigned<<2) | (high<<3)      */ \
+    X(VSPLAT)       /* v128: splat scalar a (i32 for aux 0..2, i64 for aux 3) to 2^aux lanes     */ \
     X(VSHLI) X(VSHRI) X(VSARI) /* v128 lanes of 2^aux bytes by count b (i64); past the lane: 0 or sign */ \
     X(VBSHL) X(VBSHR) /* v128 by imm bytes                                                        */ \
     X(VSHUF32)      /* v128: lane i of 4 bytes is lane (imm >> 2i) & 3 of a                      */ \
     X(VUNPCKL) X(VUNPCKH) /* v128: lanes of 2^aux bytes of the low (high) halves interleaved, a first */ \
+    X(VSWIZZLE)     /* v128: byte i is a[b[i]] when b[i] < 16, else 0 (Wasm i8x16.swizzle / ARM TBL) */ \
     X(VMOVMSK8)     /* i32: the top bit of each byte of a                                        */ \
     X(CALL)         /* ty: helper imm (const IrHelper *) of a, b, c                               */ \
     X(EXIT_IF)      /* a (i32): leave the block, aux = IrTrapKind (IR_TRAP_NONE: go on at imm), imm the info */ \
@@ -206,6 +209,10 @@ typedef struct IrGuest {
     // the precise-state order: what a front end passes to its helpers, and what LOAD_STATE fills
     // and STORE_STATE stores from for memory operands of more than 8 bytes.
     uint32_t scratch_offset, scratch_size;
+    // Arithmetic condition-flag slots (e.g. AArch64 N/Z/C/V, x86-64 CF..OF): cross-block liveness
+    // (ir_optimize_module) preserves their liveness across IR_LOAD/IR_STORE instead of treating
+    // memory accesses as flag reads. Zero size disables this.
+    uint32_t flags_offset, flags_size;
     // A name for the slot at `offset` (for ir_print), or NULL.
     const char *(*slot_name)(uint32_t offset);
     // Every helper its front end calls, helpers[h->id] == h (NULL where no helper has the number).
@@ -262,6 +269,7 @@ typedef struct IrBlock {
     uint32_t op_cap, insn_cap;
     uint8_t compat;    // 1 when guest addresses are 32-bit (< 4 GiB)
     uint8_t native_fn; // IR_NATIVE_* | IR_NATIVE_ABI_* for libc/msvcrt intrinsic fast path
+    uint8_t spin_hint; // 1 when the block contains an explicit spin-wait hint (PAUSE / YIELD / WFE)
     int oom; // an allocation failed: the block is not usable
 } IrBlock;
 
