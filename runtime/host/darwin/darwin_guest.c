@@ -39,6 +39,7 @@
 #include "core/net/socket.h"
 #include "../../core/fs/imagefs.h"
 #include "../../core/fs/mount_plan.h"
+#include "../../core/fs/mount_space.h"
 #include "../../core/fs/builtin.h"
 #include "../../core/fs/imagefs.h"
 
@@ -702,6 +703,7 @@ static int mount_file_systems(void) {
     const KernelMountProcess process = {root.process.machine, root.memory, &root.files, darwin_vfs_pid,
                                         darwin_vfs_ppid};
     if (kernel_mount_table_build(&mounts, &plan, files, &process, root.process.instance)) return -1;
+    kernel_files_sync(files, root.process.instance);
     if (darwin_serial_devices(&mounts.vfs.dev.serial)) return -1;
     // Fork inherits these wrappers before the host assigns a child pid. Keeping the description
     // from open also lets the instance reap it after an abrupt exit.

@@ -479,3 +479,11 @@ int proxy_fs_file_chmod(const ProxyFs *fs, int fd, uint32_t mode) {
     RootfsReply reply;
     return call(fs, ROOTFS_CHMOD_FD, (KernelFsNode){.handle = (uintptr_t)(intptr_t)fd}, "", 0, mode, &reply, NULL);
 }
+
+int proxy_fs_file_owner(const void *fs, int fd, KernelOwner *owner) {
+    RootfsReply reply;
+    int error = call(fs, ROOTFS_RECORD_FD, (KernelFsNode){.handle = (uintptr_t)(intptr_t)fd}, "", 0, 0, &reply, NULL);
+    if (error) return error;
+    if (reply.record.has) *owner = reply.record.owner;
+    return reply.record.has;
+}

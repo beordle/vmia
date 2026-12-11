@@ -40,6 +40,63 @@ static int target_of(KernelFiles *files, const GuestMemory *memory, uint64_t add
     return error ? error : kernel_path_resolve_absolute(files, name, flags, path, out, cap);
 }
 
+static unsigned mount_flags(uint64_t flags) {
+    unsigned out = 0;
+    if (flags & MS_RDONLY) out |= KERNEL_MOUNT_READ_ONLY;
+    if (flags & MS_NOSUID) out |= KERNEL_MOUNT_NOSUID;
+    if (flags & MS_NODEV) out |= KERNEL_MOUNT_NODEV;
+    if (flags & MS_NOEXEC) out |= KERNEL_MOUNT_NOEXEC;
+    return out;
+}
+
+static int64_t bind_mount(Instance *instance, KernelFiles *files, const GuestMemory *memory,
+                          const uint64_t args[6], uint64_t flags) {
+    if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+    KernelMountRecord record = {.owner_uid = (int32_t)kernel_cred_current()->euid};
+    KernelPath target;
+    int error = target_of(files, memory, args[1], KERNEL_PATH_FOLLOW, &target, record.prefix, sizeof(record.prefix));
+    if (error) return error;
+    const KernelMount *parent = target.mount;
+    if (flags & MS_REMOUNT) {
+        error = *target.rest || !parent->bind_origin ? -LINUX_EINVAL
+                    : kernel_mount_space_remount_bind(instance, parent->runtime_id, mount_flags(flags));
+        kernel_path_release(&target);
+        if (!error) kernel_files_sync(files, instance);
+        return error;
+    }
+    KernelStat status;
+    error = parent->ops->stat ? parent->ops->stat(parent->fs, target.node, target.rest, 0, &status) : -LINUX_ENOENT;
+    kernel_path_release(&target);
+    if (error) return error < 0 ? error : -LINUX_ENOENT;
+    if (kernel_dirent_type(status.mode) != KERNEL_DT_DIR) return -LINUX_ENOTDIR;
+
+    char path[KERNEL_PATH_MAX];
+    KernelPath source;
+    error = target_of(files, memory, args[0], KERNEL_PATH_FOLLOW, &source, path, sizeof(path));
+    if (error) return error;
+    uint32_t groups[KERNEL_MOUNT_MAX];
+    kernel_mount_space_groups(instance, files, groups);
+    if (groups[source.mount - files->fs->mounts] == UINT32_MAX) error = -LINUX_EINVAL;
+    for (unsigned i = 0; !error && (flags & MS_REC) && i < files->fs->mount_count; ++i) {
+        const KernelMount *mount = &files->fs->mounts[i];
+        const char *below = kernel_path_below(mount->prefix, path);
+        if (!mount->detached && below && *below) error = -LINUX_EOPNOTSUPP;
+    }
+    if (!error) {
+        error = source.mount->ops->stat ? source.mount->ops->stat(source.mount->fs, source.node, source.rest, 0, &status)
+                                        : -LINUX_ENOENT;
+        if (error > 0) error = -LINUX_ENOENT;
+        if (!error && kernel_dirent_type(status.mode) != KERNEL_DT_DIR) error = -LINUX_ENOTDIR;
+    }
+    if (!error) error = kernel_mount_bind_record(&record, &source);
+    kernel_path_release(&source);
+    if (error) return error;
+    int64_t id = kernel_mount_space_add_at(instance, &record, parent);
+    if (id < 0) return id;
+    kernel_files_sync(files, instance);
+    return 0;
+}
+
 int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     struct Instance *instance = instance_of_caller();
     uint64_t flags = args[3];
@@ -60,7 +117,8 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
         kernel_path_release(&path);
         return error;
     }
-    if (flags & (MS_REMOUNT | MS_BIND | MS_MOVE)) return -LINUX_EINVAL;
+    if (flags & MS_BIND) return bind_mount(instance, files, memory, args, flags);
+    if (flags & (MS_REMOUNT | MS_MOVE)) return -LINUX_EINVAL;
     const uint64_t known = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_MANDLOCK | MS_DIRSYNC |
                            MS_NOSYMFOLLOW | MS_NOATIME | MS_NODIRATIME | MS_REC | MS_SILENT | MS_RELATIME |
                            MS_STRICTATIME | MS_LAZYTIME;
@@ -99,10 +157,8 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
         error = guest_copy_string(memory, args[4], data, MOUNT_DATA_MAX + 1);
         if (error == -LINUX_ENAMETOOLONG) error = -LINUX_EINVAL;
     }
-    if (flags & MS_RDONLY) record.flags |= KERNEL_MOUNT_READ_ONLY;
-    if (flags & MS_NOSUID || user) record.flags |= KERNEL_MOUNT_NOSUID;
-    if (flags & MS_NODEV || user) record.flags |= KERNEL_MOUNT_NODEV;
-    if (flags & MS_NOEXEC) record.flags |= KERNEL_MOUNT_NOEXEC;
+    record.flags = mount_flags(flags);
+    if (user) record.flags |= KERNEL_MOUNT_NOSUID | KERNEL_MOUNT_NODEV;
     if (!error) error = type->mount(instance, files->table, source, data, &record);
     free(data);
     if (error) return error;
@@ -140,6 +196,12 @@ int64_t kernel_sys_umount(KernelFiles *files, const GuestMemory *memory, const u
     // daemon, as Linux finds a FUSE mount whose daemon holds it.
     if (flags & MNT_EXPIRE) return -LINUX_EAGAIN;
     const KernelFsType *type = kernel_fs_type_at(record.type);
+    if (!(flags & MNT_DETACH) && record.key && type && !type->name) {
+        uint32_t id = KERNEL_RUNTIME_MOUNT_ID_BASE + record.id;
+        if ((files->fs->cwd.mount && files->fs->cwd.mount->mountinfo_id == id) ||
+            (files->fs->root.mount && files->fs->root.mount->mountinfo_id == id) ||
+            kernel_files_has_bind_fd(files, id)) return -LINUX_EBUSY;
+    }
     if (!(flags & MNT_DETACH) && type && type->busy) {
         if ((files->fs->cwd.mount && files->fs->cwd.mount->runtime_id == record.id) ||
             (files->fs->root.mount && files->fs->root.mount->runtime_id == record.id) || type->busy(instance, &record))
@@ -147,7 +209,7 @@ int64_t kernel_sys_umount(KernelFiles *files, const GuestMemory *memory, const u
     }
     if (kernel_mount_space_remove(instance, prefix, &record)) return -LINUX_EINVAL;
     type = kernel_fs_type_at(record.type);
-    if (type) type->unmount(instance, &record, (flags & MNT_FORCE) != 0);
+    if (type && type->unmount) type->unmount(instance, &record, (flags & MNT_FORCE) != 0);
     kernel_files_sync(files, instance);
     return 0;
 }

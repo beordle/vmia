@@ -96,6 +96,17 @@ const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char 
     return find_mount(files->fs, path, rest);
 }
 
+int kernel_files_has_bind_fd(const KernelFiles *files, uint32_t id) {
+    for (int fd = guest_fd_next(files->table, 0); fd >= 0; fd = guest_fd_next(files->table, fd + 1)) {
+        GuestFileDescription *file = guest_fd_acquire(files->table, fd);
+        if (!file) continue;
+        int same = guest_file_resource(file)->bind_mount_id == id;
+        guest_file_release(file);
+        if (same) return 1;
+    }
+    return 0;
+}
+
 // The mount whose file system owns the open file, with the directory node it is (its own, which
 // outlives the file: a close beside this call may let the file go, core/fd/fd_table.h). A file
 // system claims only directories it opened itself, so the mount found does not depend on the order
@@ -105,13 +116,15 @@ static int directory_of(KernelFiles *files, int fd, const KernelMount **mount, K
     GuestFileDescription *file = guest_fd_acquire(files->table, fd);
     if (!file) return -LINUX_EBADF;
     KernelFsContext *context = files->fs;
+    const GuestFdResource *resource = guest_file_resource(file);
     int error = -LINUX_ENOTDIR, passed_over = 0;
     for (unsigned i = 0; i < context->mount_count && error; ++i) {
         const KernelMount *candidate = &context->mounts[i];
+        if ((candidate->bind_origin ? candidate->mountinfo_id : 0) != resource->bind_mount_id) continue;
         if (!candidate->ops->node_of) continue;
         if (may_use(candidate->ops)) {
             passed_over = 1;
-        } else if (!candidate->ops->node_of(candidate->fs, guest_file_resource(file), node)) {
+        } else if (!candidate->ops->node_of(candidate->fs, resource, node)) {
             *mount = candidate;
             error = 0;
         }
@@ -124,11 +137,23 @@ static void release_node(const KernelMount *mount, KernelFsNode node) {
     if (mount->ops->node_release) mount->ops->node_release(mount->fs, node);
 }
 
+// Backend paths are relative to their own filesystem root. Rebase a bind's
+// paths at its mounted directory before joining with a guest path.
+static int rebase_bind(const KernelMount *mount, char *inside) {
+    if (!mount->bind_origin) return 0;
+    const char *tail = kernel_path_below(inside, mount->bind_root);
+    if (!tail) return -LINUX_ENOENT;
+    memmove(inside + 1, tail, strlen(tail) + 1);
+    inside[0] = '/';
+    return 0;
+}
+
 // The absolute guest path of a directory: the mount's prefix joined with the file system's path.
 static int absolute_path(const KernelMount *mount, KernelFsNode node, char *out, size_t cap) {
     char inside[KERNEL_PATH_MAX];
     if (!mount->ops->describe) return -LINUX_ENOENT;
     int error = mount->ops->describe(mount->fs, node, inside, sizeof(inside));
+    if (!error) error = rebase_bind(mount, inside);
     if (error) return error;
     const char *tail = strcmp(inside, "/") ? inside : "";
     const char *head = strcmp(mount->prefix, "/") ? mount->prefix : "";
@@ -499,6 +524,7 @@ static int go_up(Resolve *at) {
         const KernelMount *mount = at->mount;
         int error = mount->ops->describe ? mount->ops->describe(mount->fs, at->here.node, inside, sizeof(inside))
                                          : -LINUX_ENOENT;
+        if (!error) error = rebase_bind(mount, inside);
         if (error) return error;
         if (strcmp(inside, "/")) {
             enter_mount(at, mount); // the mount the walk is in: one it may use
@@ -1183,6 +1209,8 @@ static int describe_in(const KernelMount *mount, const GuestFdResource *file, ch
     int error = may_use(mount->ops);
     if (error) return error;
     if (mount->ops->describe_file(mount->fs, file, inside, sizeof(inside))) return -LINUX_ENOENT;
+    error = rebase_bind(mount, inside);
+    if (error) return error;
     const char *head = strcmp(mount->prefix, "/") ? mount->prefix : "";
     const char *tail = *head && !strcmp(inside, "/") ? "" : inside;
     int length = snprintf(out, cap, "%s%s", head, tail);
@@ -1193,6 +1221,7 @@ int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *
     const KernelFsContext *context = files->fs;
     for (unsigned i = 0; i < context->mount_count; ++i) {
         const KernelMount *mount = &context->mounts[i];
+        if ((mount->bind_origin ? mount->mountinfo_id : 0) != file->bind_mount_id) continue;
         int error = describe_in(mount, file, out, cap);
         // A file the lower layer opened (KernelMount.fallback) is its file system's.
         if (error == -LINUX_ENOENT && mount->fallback) error = describe_in(mount->fallback, file, out, cap);
@@ -1240,6 +1269,14 @@ int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTa
         copy->mounts[i].fallback = same_entry(source, copy, copy->mounts[i].fallback);
     if (kernel_current && kernel_current->process)
         kernel_files_sync(child, kernel_current->process->instance);
+    for (unsigned i = 0; i < source->mount_count; ++i) {
+        const KernelMount *old = &source->mounts[i];
+        if (!old->detached || !old->bind_origin) continue;
+        if (source->cwd.mount != old && source->root.mount != old && !kernel_files_has_bind_fd(files, old->mountinfo_id))
+            continue;
+        KernelMount *mount = kernel_files_mount(child, old->prefix, old->ops, old->fs, old->root, old->flags);
+        if (mount) *mount = *old;
+    }
     copy->cwd.mount = same_entry(source, copy, source->cwd.mount);
     if (!copy->cwd.mount && source->cwd_file && source->cwd.mount->detached) {
         const KernelMount *old = source->cwd.mount;

@@ -131,6 +131,10 @@ typedef struct GuestWindow {
     // paged: optional fallback for 47-bit high addresses >= `size` (e.g. core layout in WasmSpace).
     // Returns the sub-window covering `guest` and writes its guest base to *base, or NULL.
     const struct GuestWindow *(*high_window)(const struct GuestWindow *window, uint64_t guest, uint64_t *base);
+    // Hardware-backed guest with 4 KiB pages inside larger host mappings. These entries
+    // translate guest addresses for kernel accesses. The vCPU uses its own page tables.
+    const uintptr_t *subpages;
+    uint64_t subpage_base;
 } GuestWindow;
 
 // A chunked window's table entry, GUEST_WINDOW_NO_CHUNK where its page is not made yet. (core/guest.h
@@ -144,7 +148,7 @@ static inline int64_t guest_window_entry(const GuestWindow *window, const int64_
 static inline int guest_window_chunked(const GuestWindow *window) { return window->delta != 0; }
 static inline int guest_window_paged(const GuestWindow *window) { return window->slot != 0; }
 static inline int guest_window_active(const GuestWindow *window) {
-    return window->base || window->delta || window->slot;
+    return window->base || window->delta || window->slot || window->subpages;
 }
 
 // A paged window's host address of guest address `guest`, 0 where its chunk holds nothing.
@@ -189,6 +193,12 @@ static inline uintptr_t guest_window_paged_access(const GuestWindow *window, uin
 // The host address of guest address `guest`; in a chunked window, one of a chunk the host holds
 // nothing for is not canonical; in a paged one, it is 0.
 static inline uintptr_t guest_window_host(const GuestWindow *window, uint64_t guest) {
+    if (window->subpages) {
+        uint64_t offset = guest - window->subpage_base;
+        if (offset >= window->size) return 0;
+        uintptr_t page = window->subpages[offset >> GUEST_WINDOW_PAGE_SHIFT];
+        return page ? page + (offset & ((UINT64_C(1) << GUEST_WINDOW_PAGE_SHIFT) - 1)) : 0;
+    }
     if (window->slot) return guest_window_paged_host(window, guest);
     if (!window->delta) return window->base + guest;
     int64_t delta = guest >> GUEST_WINDOW_ADDRESS_BITS ? GUEST_WINDOW_NO_CHUNK
@@ -200,7 +210,7 @@ static inline uintptr_t guest_window_host(const GuestWindow *window, uint64_t gu
 // chunked window's address that is none of its chunks' stays as it is.
 // (Not of a paged window, whose host addresses translated code never holds: the host address as it is.)
 static inline uint64_t guest_window_guest(const GuestWindow *window, uintptr_t host) {
-    if (window->slot) return host;
+    if (window->slot || window->subpages) return host;
     if (!window->delta) return host - window->base;
     if ((uint64_t)host >> GUEST_WINDOW_HOST_BITS) return host;
     int64_t reverse = guest_window_entry(window, window->reverse, host >> window->shift);
@@ -209,7 +219,7 @@ static inline uint64_t guest_window_guest(const GuestWindow *window, uintptr_t h
 
 // Whether host address `host` is in the window: one of its chunks', or the linear window's.
 static inline int guest_window_holds(const GuestWindow *window, uintptr_t host) {
-    if (window->slot) return 0; // (as guest_window_guest)
+    if (window->slot || window->subpages) return 0; // (as guest_window_guest)
     if (!window->delta) return window->base && host - window->base < window->size;
     if ((uint64_t)host >> GUEST_WINDOW_HOST_BITS) return 0;
     return guest_window_entry(window, window->reverse, host >> window->shift) != GUEST_WINDOW_NO_CHUNK;
@@ -233,6 +243,16 @@ static inline uint64_t guest_window_paged_run(const GuestWindow *window, uint64_
 // (Chunks with no slot, whose entries are all GUEST_WINDOW_NO_CHUNK, make one piece too: the host has
 // nothing there.)
 static inline uint64_t guest_window_piece(const GuestWindow *window, uint64_t guest, uint64_t size) {
+    if (window->subpages) {
+        const uint64_t page = UINT64_C(1) << GUEST_WINDOW_PAGE_SHIFT;
+        uint64_t bytes = page - (guest & (page - 1));
+        uintptr_t start = guest_window_host(window, guest);
+        // Many guest pages are initially in the same host mapping. Copy contiguous bytes
+        // together, but stop at a replacement or independently mapped page.
+        while (start && bytes < size && guest_window_host(window, guest + bytes) == start + bytes)
+            bytes += page;
+        return bytes < size ? bytes : size;
+    }
     if (window->slot && size) { // chunks whose slots follow each other, or that have none; pages, where apart
         if (guest >= window->size) {
             if (!window->high_window) return 0;
@@ -273,6 +293,7 @@ static inline uint64_t guest_window_piece(const GuestWindow *window, uint64_t gu
 
 // Whether `guest` is in a chunk the host holds a slot for (always, in a linear window).
 static inline int guest_window_has_slot(const GuestWindow *window, uint64_t guest) {
+    if (window->subpages) return guest_window_host(window, guest) != 0;
     if (window->slot) return guest_window_paged_host(window, guest) != 0;
     if (!window->delta) return 1;
     return !(guest >> GUEST_WINDOW_ADDRESS_BITS) &&

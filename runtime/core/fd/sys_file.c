@@ -128,6 +128,7 @@ static int open_resolved_link(const KernelPath *path, uint64_t kflags, uint32_t 
         if (!where) error = lower->ops->open(lower->fs, lower->root, inside, kflags, mode, owner, out);
         else if (where == KERNEL_RESTART_EXCLUSIVE) error = where;
     }
+    if (!error && mount->bind_origin) out->resource.bind_mount_id = mount->mountinfo_id;
     return error;
 }
 

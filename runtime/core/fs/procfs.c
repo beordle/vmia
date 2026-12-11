@@ -207,6 +207,111 @@ static const struct {
 };
 _Static_assert(KERNEL_PID_MAX == 32768, "/proc/sys/kernel/pid_max shows KERNEL_PID_MAX");
 
+enum { SYSCTL_MMAP_RND, SYSCTL_MMAP_COMPAT, SYSCTL_KPTR_RESTRICT, SYSCTL_LIMIT };
+static const char *const sysctl_names[SYSCTL_LIMIT] = {
+    "sys/vm/mmap_rnd_bits", "sys/vm/mmap_rnd_compat_bits", "sys/kernel/kptr_restrict",
+};
+
+typedef struct {
+    Instance *instance;
+    unsigned setting, flags;
+    size_t position;
+} ProcSysctl;
+
+static int proc_sysctl_find(const KernelProcFs *fs, const char *path) {
+    if (!fs->memory || !fs->memory->window || !fs->memory->window->subpages ||
+        !fs->instance || !fs->instance->mmap_rnd_bits) return -1;
+    for (int i = 0; i < SYSCTL_LIMIT; ++i)
+        if (!strcmp(path, sysctl_names[i])) return i;
+    return -1;
+}
+
+static void proc_sysctl_status(unsigned setting, KernelStat *out) {
+    *out = (KernelStat){.ino = 1040 + setting, .mode = 0100644, .nlink = 1, .blksize = 4096};
+}
+
+static int proc_sysctl_stat(void *object, KernelStat *out) {
+    proc_sysctl_status(((ProcSysctl *)object)->setting, out);
+    return 0;
+}
+
+static unsigned proc_sysctl_get(const ProcSysctl *file) {
+    switch (file->setting) {
+    case SYSCTL_MMAP_RND: {
+        unsigned bits = atomic_load(file->instance->mmap_rnd_bits);
+        return bits ? bits : KERNEL_ASLR_BITS_DEFAULT;
+    }
+    // The AArch64-only worker keeps the compat policy fixed. Procfs never
+    // exposes guest kernel addresses, which fixes the kptr policy at 2.
+    case SYSCTL_MMAP_COMPAT: return 16;
+    default: return 2;
+    }
+}
+
+static int64_t proc_sysctl_read(void *object, void *buffer, size_t length, unsigned flags) {
+    (void)flags;
+    ProcSysctl *file = object;
+    char value[16];
+    size_t size = (size_t)snprintf(value, sizeof(value), "%u\n", proc_sysctl_get(file));
+    if (file->position >= size) return 0;
+    if (length > size - file->position) length = size - file->position;
+    memcpy(buffer, value + file->position, length);
+    file->position += length;
+    return (int64_t)length;
+}
+
+static int64_t proc_sysctl_write(void *object, const void *bytes, size_t length, unsigned flags) {
+    (void)flags;
+    ProcSysctl *file = object;
+    if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+    if (!length) return 0;
+    char value[16];
+    if (file->position || length >= sizeof(value)) return -LINUX_EINVAL;
+    memcpy(value, bytes, length);
+    value[length] = 0;
+    char *end;
+    unsigned long number = strtoul(value, &end, 10);
+    if (end == value) return -LINUX_EINVAL;
+    end += strspn(end, " \t\r\n");
+    if (end != value + length) return -LINUX_EINVAL;
+    if (file->setting == SYSCTL_MMAP_RND) {
+        if (number < KERNEL_ASLR_BITS_DEFAULT || number > KERNEL_ASLR_BITS_MAX) return -LINUX_EINVAL;
+        atomic_store(file->instance->mmap_rnd_bits, (uint32_t)number);
+    } else if (number != proc_sysctl_get(file)) {
+        return -LINUX_EINVAL;
+    }
+    file->position += length;
+    return (int64_t)length;
+}
+
+static int64_t proc_sysctl_seek(void *object, int64_t offset, int whence) {
+    ProcSysctl *file = object;
+    if (whence == 1) {
+        if (offset > INT64_MAX - (int64_t)file->position) return -LINUX_EINVAL;
+        offset += (int64_t)file->position;
+    } else if (whence != 0) {
+        return -LINUX_EINVAL;
+    }
+    if (offset < 0 || (uint64_t)offset > SIZE_MAX) return -LINUX_EINVAL;
+    file->position = (size_t)offset;
+    return offset;
+}
+
+static int proc_sysctl_flags(void *object) { return (int)((ProcSysctl *)object)->flags; }
+
+static const KernelFileOps proc_sysctl_ops = {
+    .scope = KSCOPE_PROCESS, .get_flags = proc_sysctl_flags, .stat = proc_sysctl_stat,
+    .read = proc_sysctl_read, .write = proc_sysctl_write, .lseek = proc_sysctl_seek, .close = free,
+};
+
+static int proc_sysctl_open(KernelProcFs *fs, unsigned setting, uint64_t flags, KernelOpened *out) {
+    if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+    ProcSysctl *file = malloc(sizeof(*file));
+    if (!file) return -LINUX_ENOMEM;
+    *file = (ProcSysctl){.instance = fs->instance, .setting = setting, .flags = (unsigned)flags};
+    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &proc_sysctl_ops, .metadata = file}};
+    return 0;
+}
 
 // The network as the guest sees it (core/net/identity.h): its interfaces, routes and host name,
 // and the instance's sockets (core/net/loopback.h).
@@ -500,7 +605,7 @@ static int mountinfo_path(Text *text, const char *path) {
 }
 
 static const char *mountinfo_type(const KernelMount *mount, KernelFsSnapshot *snapshot) {
-    if (mount->type) return mount->type->name;
+    if (mount->type && mount->type->name) return mount->type->name;
     if (mount->ops == &kernel_procfs_ops) return "proc";
     if (mount->ops == &kernel_devfs_ops) return "devtmpfs";
     if (mount->ops->snapshot && !mount->ops->snapshot(mount->fs, snapshot) && snapshot->kind[0])
@@ -534,9 +639,11 @@ static char *mounts_text(const KernelProcFs *fs, int info, size_t *length) {
         const char *rw = mount->flags & KERNEL_MOUNT_READ_ONLY ? "ro" : "rw";
         if (info) {
             uint64_t dev = __atomic_load_n(&mount->has_root_id, __ATOMIC_ACQUIRE) == 1 ? mount->root_id.dev : 0;
-            failed = text_append(&text, "%u %u %llu:%llu / ", mount->mountinfo_id, parent->mountinfo_id,
+            failed = text_append(&text, "%u %u %llu:%llu ", mount->mountinfo_id, parent->mountinfo_id,
                                  (unsigned long long)((dev >> 8 & 0xfff) | (dev >> 32 & ~0xfffULL)),
                                  (unsigned long long)((dev & 0xff) | (dev >> 12 & ~0xffULL)));
+            if (!failed) failed = mountinfo_path(&text, mount->bind_origin ? mount->bind_root : "/");
+            if (!failed) failed = text_append(&text, " ");
         } else {
             failed = text_append(&text, "%s ", type);
         }
@@ -658,7 +765,7 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
 // ---- Directories ------------------------------------------------------------------------------
 
 // /proc/sys and the directories below it hold the generated files whose names start with "sys/".
-static size_t sys_names(const char **names) {
+static size_t sys_names(const KernelProcFs *fs, const char **names) {
     size_t count = 0;
     for (size_t i = 0; i < sizeof(fixed_files) / sizeof(fixed_files[0]); ++i)
         if (!strncmp(fixed_files[i].name, "sys/", 4)) names[count++] = fixed_files[i].name;
@@ -666,9 +773,12 @@ static size_t sys_names(const char **names) {
         if (!strncmp(identity_files[i].name, "sys/", 4)) names[count++] = identity_files[i].name;
     names[count++] = "sys/fs/lease-break-time";
     names[count++] = "sys/fs/binfmt_misc/status";
+    if (proc_sysctl_find(fs, sysctl_names[0]) >= 0)
+        for (size_t i = 0; i < SYSCTL_LIMIT; ++i) names[count++] = sysctl_names[i];
     return count;
 }
-enum { SYS_NAMES = sizeof(fixed_files) / sizeof(fixed_files[0]) + sizeof(identity_files) / sizeof(identity_files[0]) + 2 };
+enum { SYS_NAMES = sizeof(fixed_files) / sizeof(fixed_files[0]) + sizeof(identity_files) / sizeof(identity_files[0]) +
+                   2 + SYSCTL_LIMIT };
 
 // The name below `directory` that `name` starts with, as its length, or 0 when it is not below.
 static size_t below(const char *directory, const char *name) {
@@ -685,9 +795,9 @@ static uint64_t sys_ino(const char *path) {
     return strcmp(path, "sys") ? 1301 + hash % 699 : 1300;
 }
 
-static int sys_directory(const char *path) {
+static int sys_directory(const KernelProcFs *fs, const char *path) {
     const char *names[SYS_NAMES];
-    size_t count = sys_names(names);
+    size_t count = sys_names(fs, names);
     for (size_t i = 0; i < count; ++i)
         if (below(path, names[i])) return 1;
     return 0;
@@ -695,7 +805,7 @@ static int sys_directory(const char *path) {
 
 static int sys_entries(const KernelProcFs *fs, const char *path, KernelDirEntry **entries, size_t *count) {
     const char *names[SYS_NAMES];
-    size_t total = sys_names(names);
+    size_t total = sys_names(fs, names);
     if (!(*entries = malloc((total + 2) * sizeof(**entries)))) return -LINUX_ENOMEM;
     const char *parent_end = strrchr(path, '/');
     char parent[KERNEL_PATH_MAX];
@@ -715,9 +825,12 @@ static int sys_entries(const KernelProcFs *fs, const char *path, KernelDirEntry 
         KernelDirEntry *entry = &(*entries)[(*count)++];
         *entry = (KernelDirEntry){.ino = sys_ino(child), .type = KERNEL_DT_DIR};
         if (!names[i][end]) {
-            size_t length = 0;
-            char *data = generate(fs, child, &length, &entry->ino);
-            free(data);
+            int setting = proc_sysctl_find(fs, child);
+            if (setting >= 0) entry->ino = 1040 + (unsigned)setting;
+            else {
+                size_t length = 0;
+                free(generate(fs, child, &length, &entry->ino));
+            }
             entry->type = KERNEL_DT_REG;
         }
         snprintf(entry->name, sizeof(entry->name), "%s", leaf);
@@ -1249,6 +1362,8 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     int in_process = process_target(fs, path, &target);
     if (in_process < 0) return in_process;
     if (!in_process) {
+        int setting = proc_sysctl_find(fs, path);
+        if (setting >= 0) return proc_sysctl_open(fs, (unsigned)setting, kflags, out);
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
         static const KernelDirEntry net[] = {
             {".", 1200, KERNEL_DT_DIR},       {"..", 1000, KERNEL_DT_DIR},    {"dev", 1201, KERNEL_DT_REG},
@@ -1271,7 +1386,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             count = sizeof(net) / sizeof(net[0]);
             if ((entries = malloc(sizeof(net)))) memcpy(entries, net, sizeof(net));
             else error = -LINUX_ENOMEM;
-        } else if (sys_directory(path)) {
+        } else if (sys_directory(fs, path)) {
             ino = sys_ino(path);
             error = sys_entries(fs, path, &entries, &count);
         } else {
@@ -1392,7 +1507,9 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         return procfs_stat(instance, (KernelFsNode){0}, "self/mounts", 0, out);
     }
     if (!strcmp(path, "sysvipc")) return directory_stat(out, 1400, 0040555u, 2), 0;
-    if (sys_directory(path)) return directory_stat(out, sys_ino(path), 0040555u, 2), 0;
+    if (sys_directory(fs, path)) return directory_stat(out, sys_ino(path), 0040555u, 2), 0;
+    int setting = proc_sysctl_find(fs, path);
+    if (setting >= 0) return proc_sysctl_status((unsigned)setting, out), 0;
     Target target;
     int in_process = process_target(fs, path, &target);
     if (in_process < 0) return in_process;
