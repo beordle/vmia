@@ -29,6 +29,14 @@ enum VmiaGpuOp {
     VMIA_GPU_OP_UPLOAD_TEXTURE = 14,
     VMIA_GPU_OP_CREATE_FENCE = 15,
     VMIA_GPU_OP_READ_TEXTURE = 16,
+    VMIA_GPU_OP_CREATE_TILE_PIPELINE = 17,
+    VMIA_GPU_OP_CREATE_EVENT = 18,
+    VMIA_GPU_OP_EVENT_OP = 19,
+    VMIA_GPU_OP_GET_LIBRARY_FUNCTIONS = 20,
+    VMIA_GPU_OP_CREATE_VISIBLE_FUNC_TABLE = 21,
+    VMIA_GPU_OP_GET_FUNC_HANDLE = 22,
+    VMIA_GPU_OP_SET_VISIBLE_FUNC = 23,
+    VMIA_GPU_OP_CREATE_ICB = 24,
 };
 
 enum VmiaGpuObjectKind {
@@ -42,6 +50,10 @@ enum VmiaGpuObjectKind {
     VMIA_GPU_OBJ_DEPTH_STENCIL = 7,
     VMIA_GPU_OBJ_FUNCTION = 8,
     VMIA_GPU_OBJ_FENCE = 9,
+    VMIA_GPU_OBJ_EVENT = 10,
+    VMIA_GPU_OBJ_VISIBLE_FUNC_TABLE = 11,
+    VMIA_GPU_OBJ_FUNC_HANDLE = 12,
+    VMIA_GPU_OBJ_ICB = 13,
 };
 
 // Batched command stream opcodes encoded into a single flat buffer per [MTLCommandBuffer commit].
@@ -108,6 +120,26 @@ enum VmiaGpuCmdOp {
     VMIA_GPU_CMD_SET_STAGE_IN_REGION_INDIRECT = 59,
     VMIA_GPU_CMD_UPDATE_FENCE = 60,
     VMIA_GPU_CMD_WAIT_FENCE = 61,
+    VMIA_GPU_CMD_SET_TILE_BUFFER = 62,
+    VMIA_GPU_CMD_SET_TILE_BUFFER_OFFSET = 63,
+    VMIA_GPU_CMD_SET_TILE_BYTES = 64,
+    VMIA_GPU_CMD_SET_TILE_TEXTURE = 65,
+    VMIA_GPU_CMD_SET_TILE_SAMPLER = 66,
+    VMIA_GPU_CMD_SET_RENDER_THREADGROUP_MEM = 67,
+    VMIA_GPU_CMD_DISPATCH_THREADS_PER_TILE = 68,
+    VMIA_GPU_CMD_SIGNAL_EVENT = 69,
+    VMIA_GPU_CMD_WAIT_EVENT = 70,
+    VMIA_GPU_CMD_USE_RESOURCE = 71,
+    VMIA_GPU_CMD_SET_TESSELLATION_FACTOR_BUF = 72,
+    VMIA_GPU_CMD_SET_TESSELLATION_FACTOR_SCALE = 73,
+    VMIA_GPU_CMD_DRAW_PATCHES = 74,
+    VMIA_GPU_CMD_DRAW_INDEXED_PATCHES = 75,
+    VMIA_GPU_CMD_SET_VERTEX_AMP_COUNT = 76,
+    VMIA_GPU_CMD_SET_VISIBLE_FUNC_TABLE = 77,
+    VMIA_GPU_CMD_EXEC_ICB = 78,
+    VMIA_GPU_CMD_RESET_ICB = 79,
+    VMIA_GPU_CMD_COPY_ICB = 80,
+    VMIA_GPU_CMD_OPT_ICB = 81,
 };
 
 // Fixed-width wire structure returned by VMIA_GPU_OP_GET_CAPS.
@@ -170,6 +202,27 @@ typedef struct {
 } VmiaGpuFuncConst;
 
 typedef struct {
+    uint32_t tile_library;
+    uint32_t tile_function_handle;
+    char tile_function[VMIA_GPU_NAME_MAX];
+    uint32_t color_count;
+    uint32_t color_formats[VMIA_GPU_MAX_COLOR_ATTACHMENTS];
+    uint32_t sample_count;
+    uint32_t threadgroup_size_matches_tile_size;
+    uint32_t max_total_threads;
+    uint32_t linked_function_count;
+    uint32_t linked_is_private_mask;
+    uint32_t linked_functions[16];
+} VmiaGpuTilePipelineDesc;
+
+typedef struct {
+    uint32_t max_total_threads;
+    uint32_t thread_execution_width;
+    uint32_t static_tg_mem_or_imageblock;
+    uint32_t reserved;
+} VmiaGpuPipelineInfo;
+
+typedef struct {
     uint32_t library;
     uint32_t const_count;
     uint32_t options;
@@ -216,6 +269,16 @@ typedef struct {
     uint32_t linked_function_count;
     uint32_t linked_is_private_mask;
     uint32_t linked_functions[16];
+    uint32_t max_tessellation_factor;
+    uint32_t tessellation_factor_scale_enabled;
+    uint32_t tessellation_factor_format;
+    uint32_t tessellation_control_point_index_type;
+    uint32_t tessellation_factor_step_function;
+    uint32_t tessellation_output_winding_order;
+    uint32_t tessellation_partition_mode;
+    uint32_t max_vertex_amplification_count;
+    uint32_t support_icb;
+    uint32_t rpd_reserved;
 } VmiaGpuRenderPipelineDesc;
 
 typedef struct {
@@ -325,7 +388,13 @@ typedef struct {
     uint32_t render_target_array_length;
     uint32_t default_raster_sample_count;
     uint32_t visibility_result_buffer;
+    uint32_t tile_width;
+    uint32_t tile_height;
+    uint32_t imageblock_sample_length;
+    uint32_t threadgroup_memory_length;
+    uint32_t sample_position_count;
     uint32_t rp_reserved;
+    float sample_positions[8][2];
     VmiaGpuPassColorAttachment colors[VMIA_GPU_MAX_COLOR_ATTACHMENTS];
 } VmiaGpuCmdBeginRenderPass;
 
@@ -425,6 +494,106 @@ typedef struct {
     uint32_t encoder_kind; // 0 = render, 1 = compute, 2 = blit
     uint32_t reserved;
 } VmiaGpuCmdFenceOp;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t length;
+    uint32_t offset;
+    uint32_t index;
+    uint32_t reserved;
+} VmiaGpuCmdRenderTgMem;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t event;
+    uint32_t reserved;
+    uint64_t value;
+} VmiaGpuCmdEventOp;
+
+typedef struct {
+    uint32_t command_types;
+    uint32_t inherit_buffers;
+    uint32_t inherit_pipeline_state;
+    uint32_t max_vertex_buffer_bind_count;
+    uint32_t max_fragment_buffer_bind_count;
+    uint32_t max_kernel_buffer_bind_count;
+    uint32_t max_command_count;
+    uint32_t options;
+} VmiaGpuIcbDesc;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t buffer;
+    uint32_t instance_stride;
+    uint64_t offset;
+} VmiaGpuCmdTessFactorBuf;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    float scale;
+    uint32_t reserved;
+} VmiaGpuCmdFloat;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t number_of_patch_control_points;
+    uint32_t patch_start;
+    uint32_t patch_count;
+    uint32_t patch_index_buffer;
+    uint64_t patch_index_offset;
+    uint32_t control_point_index_buffer;
+    uint32_t instance_count;
+    uint64_t control_point_index_offset;
+    uint32_t base_instance;
+    uint32_t reserved;
+} VmiaGpuCmdDrawPatches;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t count;
+    uint32_t has_mappings;
+    uint32_t viewport_indices[4];
+    uint32_t rt_array_indices[4];
+} VmiaGpuCmdVertexAmp;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t table;
+    uint32_t index;
+    uint32_t stage; // 0=vertex, 1=fragment, 2=compute, 3=tile
+    uint32_t reserved;
+} VmiaGpuCmdBindVft;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t icb;
+    uint32_t encoder_kind; // 0=render, 1=compute
+    uint32_t range_loc;
+    uint32_t range_len;
+    uint32_t indirect_buffer;
+    uint32_t reserved;
+    uint64_t indirect_offset;
+} VmiaGpuCmdExecIcb;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t src_icb;
+    uint32_t dst_icb;
+    uint32_t src_loc;
+    uint32_t src_len;
+    uint32_t dst_idx;
+    uint32_t reserved;
+} VmiaGpuCmdCopyIcb;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t resource;
+    uint32_t resource_kind; // VMIA_GPU_OBJ_BUFFER or VMIA_GPU_OBJ_TEXTURE
+    uint32_t usage;
+    uint32_t stages;
+    uint32_t encoder_kind; // 0 = render, 1 = compute
+    uint32_t reserved;
+} VmiaGpuCmdUseResource;
 
 typedef struct {
     VmiaGpuCmdHeader hdr;
@@ -573,14 +742,26 @@ typedef struct KernelGpuBackend {
     void *(*texture_create_shared)(void *ctx, const KernelGpuContext *gctx, const VmiaGpuTextureDesc *desc, int fd, uint64_t fd_offset,
                                    uint64_t fd_total_size);
     void *(*library_create)(void *ctx, const void *data, size_t size, int is_source);
+    void *(*library_create_opts)(void *ctx, const void *data, size_t size, int is_source,
+                                 uint32_t language_version, uint32_t compile_flags);
+    int (*library_get_functions)(void *ctx, void *lib_obj, char *out_buf, size_t out_cap, size_t *out_len);
     uint32_t (*get_function_type)(void *ctx, void *lib_obj, const char *name);
     void *(*function_create)(void *ctx, const KernelGpuContext *gctx, const VmiaGpuFunctionDesc *desc,
                              size_t desc_bytes, uint32_t *out_func_type);
     void *(*render_pipeline_create)(void *ctx, const KernelGpuContext *gctx, const VmiaGpuRenderPipelineDesc *desc);
+    void *(*tile_pipeline_create)(void *ctx, const KernelGpuContext *gctx, const VmiaGpuTilePipelineDesc *desc,
+                                  VmiaGpuPipelineInfo *out_info);
     void *(*compute_pipeline_create)(void *ctx, const KernelGpuContext *gctx, const VmiaGpuComputePipelineDesc *desc);
+    void (*pipeline_get_info)(void *ctx, uint32_t kind, void *pso_obj, VmiaGpuPipelineInfo *out_info);
     void *(*sampler_create)(void *ctx, const VmiaGpuSamplerDesc *desc);
     void *(*depth_stencil_create)(void *ctx, const VmiaGpuDepthStencilDesc *desc);
     void *(*fence_create)(void *ctx);
+    void *(*event_create)(void *ctx, int is_shared);
+    int (*event_op)(void *ctx, void *event_obj, uint32_t op_kind, uint64_t value, uint64_t timeout_ms, uint64_t *out_val);
+    void *(*vft_create)(void *ctx, const KernelGpuContext *gctx, uint32_t pso_handle, uint32_t pso_kind, uint32_t func_count);
+    void *(*func_handle_get)(void *ctx, const KernelGpuContext *gctx, uint32_t pso_handle, uint32_t pso_kind, uint32_t fn_handle);
+    int (*vft_set_func)(void *ctx, const KernelGpuContext *gctx, uint32_t vft_handle, uint32_t fh_handle, uint32_t index);
+    void *(*icb_create)(void *ctx, const VmiaGpuIcbDesc *desc);
     void (*object_destroy)(void *ctx, uint32_t kind, void *backend_obj);
     int (*submit)(void *ctx, const KernelGpuContext *gctx, const void *cmd_bytes, size_t cmd_len, uint64_t *fence_out);
     int (*wait_fence)(void *ctx, uint64_t fence);
