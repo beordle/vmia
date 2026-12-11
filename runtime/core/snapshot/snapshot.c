@@ -556,21 +556,45 @@ static uint64_t snapshot_identity_sign(uint64_t target, uint64_t modifier, int d
     return target;
 }
 
-static const DarwinCacheBacking *find_darwin_cache_backing(const KernelProcess *process, GuestRegion region,
-                                                           uint64_t *out_offset) {
-    if (!process || (region.permissions & GUEST_WRITE)) return NULL;
-    uint64_t end = region.start.value + region.size;
-    if (end < region.start.value) return NULL;
+// Steps through [cur, region.start + region.size) splitting at DarwinCacheBacking boundaries so
+// coalesced read-only dyld_shared_cache regions (spanning multiple subcache files) still emit
+// zero-copy REGION_RO_FILE / REGION_RO_FILE_REBASED records instead of dumping raw pages.
+static const DarwinCacheBacking *find_darwin_cache_piece(const KernelProcess *process, GuestRegion region,
+                                                         uint64_t cur, uint64_t *piece_end,
+                                                         uint64_t *out_offset) {
+    uint64_t reg_end = region.start.value + region.size;
+    if (!process || (region.permissions & GUEST_WRITE) || cur >= reg_end) {
+        *piece_end = reg_end;
+        return NULL;
+    }
+    uint64_t next_start = reg_end;
     for (uint32_t i = 0; i < process->darwin.cache_backing_count && i < DARWIN_CACHE_BACKINGS_MAX; ++i) {
         const DarwinCacheBacking *b = &process->darwin.cache_backings[i];
-        if (b->path[0] == '/' && region.start.value >= b->guest_start && end <= b->guest_start + b->size) {
-            // Rebased segments must match the full segment bounds so v5 slide_info applies cleanly.
-            if (b->slide_info_size && (region.start.value != b->guest_start || region.size != b->size)) continue;
-            if (out_offset) *out_offset = b->file_offset + (region.start.value - b->guest_start);
-            return b;
+        if (b->path[0] != '/' || !b->size) continue;
+        uint64_t b_end = b->guest_start + b->size;
+        if (cur >= b->guest_start && cur < b_end) {
+            // Rebased segments must match full segment bounds so v5 slide_info applies cleanly.
+            if (!b->slide_info_size || (cur == b->guest_start && b_end <= reg_end)) {
+                *piece_end = b_end < reg_end ? b_end : reg_end;
+                if (out_offset) *out_offset = b->file_offset + (cur - b->guest_start);
+                return b;
+            }
         }
+        if (b->guest_start > cur && b->guest_start < next_start) next_start = b->guest_start;
     }
+    *piece_end = next_start;
     return NULL;
+}
+
+static int darwin_region_overlaps_cache(const KernelProcess *process, GuestRegion region) {
+    if (!process || (region.permissions & GUEST_WRITE) || !process->darwin.cache_backing_count) return 0;
+    uint64_t reg_start = region.start.value, reg_end = reg_start + region.size;
+    for (uint32_t i = 0; i < process->darwin.cache_backing_count && i < DARWIN_CACHE_BACKINGS_MAX; ++i) {
+        const DarwinCacheBacking *b = &process->darwin.cache_backings[i];
+        if (b->path[0] == '/' && b->size && b->guest_start < reg_end && b->guest_start + b->size > reg_start)
+            return 1;
+    }
+    return 0;
 }
 
 // Every section this build writes is required, and of the version it reads (sections[]).
@@ -1024,15 +1048,50 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, Ker
         // A shared mapping of a tmpfs file is the file's, whose bytes its SNAPSHOT_TMPFS holds.
         uint64_t ino = 0;
         KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
+        if (!stack && !tmpfs && darwin_region_overlaps_cache(save->process, region)) {
+            uint64_t cur = region.start.value, reg_end = cur + region.size;
+            while (cur < reg_end) {
+                uint64_t piece_end = reg_end, ro_cache_offset = 0;
+                const DarwinCacheBacking *ro_cache =
+                    find_darwin_cache_piece(save->process, region, cur, &piece_end, &ro_cache_offset);
+                GuestRegion sub = region;
+                sub.start.value = cur;
+                sub.size = piece_end - cur;
+                begin_section(out, SNAPSHOT_REGION);
+                snapshot_put_u64(out, sub.start.value);
+                snapshot_put_u64(out, sub.size);
+                snapshot_put_u32(out, sub.permissions);
+                snapshot_put_u8(out, 0);
+                if (ro_cache && ro_cache->slide_info_size) {
+                    snapshot_put_u8(out, REGION_RO_FILE_REBASED);
+                    snapshot_put_string(out, ro_cache->path);
+                    snapshot_put_u64(out, ro_cache_offset);
+                    snapshot_put_string(out, ro_cache->slide_info_path);
+                    snapshot_put_u64(out, ro_cache->slide_info_offset);
+                    snapshot_put_u64(out, ro_cache->slide_info_size);
+                    snapshot_put_u64(out, ro_cache->cache_first);
+                    snapshot_put_u64(out, ro_cache->cache_guest_base);
+                    snapshot_put_u64(out, ro_cache->cache_span);
+                } else if (ro_cache) {
+                    snapshot_put_u8(out, REGION_RO_FILE);
+                    snapshot_put_string(out, ro_cache->path);
+                    snapshot_put_u64(out, ro_cache_offset);
+                }
+                snapshot_end(out);
+                if (!ro_cache && !tier_save->heat) {
+                    int error = put_pages(save, out, sub, base_refs_ptr);
+                    if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx",
+                                           (unsigned long long)sub.start.value);
+                }
+                cur = piece_end;
+            }
+            continue;
+        }
         // A System V attach is a shared mapping of its segment's tmpfs file (core/ipc/sysvipc.h).
-        uint64_t ro_cache_offset = 0;
-        const DarwinCacheBacking *ro_cache = !stack && !tmpfs
-                                                 ? find_darwin_cache_backing(save->process, region, &ro_cache_offset)
-                                                 : NULL;
         bool darwin_proc = save->process &&
                            (save->process->darwin.channels || save->process->darwin.shared_cache_base ||
                             save->process->darwin.port_slots);
-        bool external = !ro_cache && (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs &&
+        bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs &&
                         (save->mapped_file || (region.permissions & GUEST_WRITE) || region.object.generation);
         if ((region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == (GUEST_SHARED | GUEST_ANONYMOUS) &&
             !tmpfs && !external && !darwin_proc && save->session_member != SNAPSHOT_STANDALONE)
@@ -1090,20 +1149,6 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, Ker
             snapshot_put_string(out, kernel_tmpfs_name(tmpfs));
             snapshot_put_u64(out, ino);
             snapshot_put_u64(out, region.offset);
-        } else if (ro_cache && ro_cache->slide_info_size) {
-            snapshot_put_u8(out, REGION_RO_FILE_REBASED);
-            snapshot_put_string(out, ro_cache->path);
-            snapshot_put_u64(out, ro_cache_offset);
-            snapshot_put_string(out, ro_cache->slide_info_path);
-            snapshot_put_u64(out, ro_cache->slide_info_offset);
-            snapshot_put_u64(out, ro_cache->slide_info_size);
-            snapshot_put_u64(out, ro_cache->cache_first);
-            snapshot_put_u64(out, ro_cache->cache_guest_base);
-            snapshot_put_u64(out, ro_cache->cache_span);
-        } else if (ro_cache) {
-            snapshot_put_u8(out, REGION_RO_FILE);
-            snapshot_put_string(out, ro_cache->path);
-            snapshot_put_u64(out, ro_cache_offset);
         } else if (external) {
             snapshot_put_u8(out, REGION_PATH_FILE);
             snapshot_put_string(out, path);
@@ -1114,7 +1159,7 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, Ker
             snapshot_put_bytes(out, digest, sizeof(digest));
         }
         snapshot_end(out);
-        if (tmpfs || ro_cache || external) continue;
+        if (tmpfs || external) continue;
         if (!tier_save->heat) {
             int error = put_pages(save, out, region, base_refs_ptr);
             if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
@@ -1141,12 +1186,29 @@ static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, Kerne
             if (!region.size) continue;
             uint64_t ino = 0;
             KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
-            const DarwinCacheBacking *ro_cache = !stack && !tmpfs
-                                                     ? find_darwin_cache_backing(save->process, region, NULL)
-                                                     : NULL;
-            bool external = !ro_cache && (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs &&
+            if (!stack && !tmpfs && darwin_region_overlaps_cache(save->process, region)) {
+                uint64_t cur = region.start.value, reg_end = cur + region.size;
+                while (cur < reg_end) {
+                    uint64_t piece_end = reg_end;
+                    const DarwinCacheBacking *ro_cache =
+                        find_darwin_cache_piece(save->process, region, cur, &piece_end, NULL);
+                    if (!ro_cache) {
+                        GuestRegion sub = region;
+                        sub.start.value = cur;
+                        sub.size = piece_end - cur;
+                        error = put_pages_tier(tier_save, dst, sub, tier, &tier_pages, base_refs_ptr);
+                        if (error) {
+                            FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)sub.start.value);
+                            goto done;
+                        }
+                    }
+                    cur = piece_end;
+                }
+                continue;
+            }
+            bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs &&
                     (save->mapped_file || (region.permissions & GUEST_WRITE) || region.object.generation);
-            if (tmpfs || ro_cache || external) continue;
+            if (tmpfs || external) continue;
             error = put_pages_tier(tier_save, dst, region, tier, &tier_pages, base_refs_ptr);
             if (error) {
                 FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
