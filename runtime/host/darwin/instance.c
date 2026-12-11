@@ -729,6 +729,7 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
                     WorkerStart start = {
                         .user = "0:0",
                         .allow_setuid = true,
+                        .gpu = RUN_GPU_OFF,
                         .restore = true,
                         .restore_lazy = restore_lazy != 0,
                         .restore_member = i,
@@ -747,7 +748,12 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
             }
         } else {
             const char *argv_init[] = {"/sbin/launchd"};
-            WorkerStart start = {.argv = {.items = argv_init, .count = 1}, .user = "0:0", .allow_setuid = true};
+            WorkerStart start = {
+                .argv = {.items = argv_init, .count = 1},
+                .user = "0:0",
+                .allow_setuid = true,
+                .gpu = RUN_GPU_OFF,
+            };
             StartFds opt = {.restore = -1, .stream = boot_stream[1], .gate = boot_gate[1], .ready = -1, .restore_remote = 0};
             error = start_boot_worker(&members[0], worker, service.broker[1], &start, streams, &opt, &service.jobs);
         }

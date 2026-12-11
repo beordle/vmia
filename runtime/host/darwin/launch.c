@@ -210,6 +210,7 @@ static int role_exec_darwin(int argc, char **argv) {
         .argv = {.items = (const char **)&argv[cmd_idx], .count = (size_t)(argc - cmd_idx)},
         .user = user,
         .allow_setuid = true,
+        .gpu = RUN_GPU_OFF,
     };
     char *record = NULL;
     size_t size = 0;
