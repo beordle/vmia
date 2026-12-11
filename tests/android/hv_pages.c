@@ -58,6 +58,28 @@ static void *exit_group(void *unused) {
 static volatile sig_atomic_t received;
 static void on_signal(int signal) { received = signal; }
 
+static int check_init_sigpipe(void) {
+    int pipefd[2];
+    CHECK(!pipe(pipefd) && !close(pipefd[0]));
+    CHECK(write(pipefd[1], "x", 1) == -1 && errno == EPIPE);
+
+    sigset_t mask, pending;
+    CHECK(!sigemptyset(&mask) && !sigaddset(&mask, SIGPIPE));
+    CHECK(!sigprocmask(SIG_BLOCK, &mask, NULL));
+    CHECK(write(pipefd[1], "x", 1) == -1 && errno == EPIPE);
+    CHECK(!sigpending(&pending) && sigismember(&pending, SIGPIPE) == 1);
+    CHECK(!sigprocmask(SIG_UNBLOCK, &mask, NULL));
+
+    struct sigaction action = {.sa_handler = on_signal};
+    struct sigaction previous;
+    received = 0;
+    CHECK(!sigaction(SIGPIPE, &action, &previous));
+    CHECK(write(pipefd[1], "x", 1) == -1 && errno == EPIPE && received == SIGPIPE);
+    CHECK(!sigaction(SIGPIPE, &previous, NULL));
+    CHECK(!close(pipefd[1]));
+    return 0;
+}
+
 static int check_interrupted_read(int flags) {
     struct sigaction action = {.sa_handler = on_signal, .sa_flags = flags};
     int ready[2], data[2];
@@ -154,6 +176,7 @@ int main(int argc, char **argv) {
         return (uintptr_t)&argc == strtoull(argv[1], NULL, 16);
     }
     CHECK(sysconf(_SC_PAGESIZE) == PAGE);
+    if (getpid() == 1) CHECK(!check_init_sigpipe());
     CHECK(!check_interrupted_read(0) && !check_interrupted_read(SA_RESTART));
     CHECK(!check_syscall_preemption() && !check_sleep_preemption());
     CHECK(getauxval(AT_CLKTCK) == 100 && sysconf(_SC_CLK_TCK) == 100);
