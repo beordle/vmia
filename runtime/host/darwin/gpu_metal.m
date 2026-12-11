@@ -143,10 +143,45 @@ static void *metal_buffer_create(void *vctx, void *shared_host_va, uint64_t leng
     }
 }
 
-static void *metal_texture_create(void *vctx, const VmiaGpuTextureDesc *desc, void *shared_pixels_host_va) {
+static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
+                                  const VmiaGpuTextureDesc *desc, void *shared_pixels_host_va) {
     HostMetalContext *ctx = (HostMetalContext *)vctx;
-    if (!ctx || !ctx->device || !desc || !desc->width || !desc->height) return NULL;
+    if (!ctx || !ctx->device || !desc) return NULL;
     @autoreleasepool {
+        if (desc->parent_texture && gctx) {
+            HostMetalTexture *pt = kernel_gpu_lookup(gctx, desc->parent_texture, VMIA_GPU_OBJ_TEXTURE);
+            if (!pt || !pt->texture) return NULL;
+            MTLPixelFormat fmt = desc->pixel_format ? (MTLPixelFormat)desc->pixel_format : pt->texture.pixelFormat;
+            MTLTextureType ttype = desc->texture_type ? (MTLTextureType)desc->texture_type : pt->texture.textureType;
+            NSRange lvls = NSMakeRange(desc->base_level, desc->level_count ? desc->level_count : pt->texture.mipmapLevelCount);
+            NSRange slcs = NSMakeRange(desc->base_slice, desc->slice_count ? desc->slice_count : pt->texture.arrayLength);
+            id<MTLTexture> view = nil;
+            @try {
+                if (desc->has_swizzle) {
+                    MTLTextureSwizzleChannels sw = MTLTextureSwizzleChannelsMake(
+                        (MTLTextureSwizzle)desc->swizzle[0], (MTLTextureSwizzle)desc->swizzle[1],
+                        (MTLTextureSwizzle)desc->swizzle[2], (MTLTextureSwizzle)desc->swizzle[3]);
+                    view = [pt->texture newTextureViewWithPixelFormat:fmt textureType:ttype levels:lvls slices:slcs swizzle:sw];
+                } else {
+                    view = [pt->texture newTextureViewWithPixelFormat:fmt textureType:ttype levels:lvls slices:slcs];
+                }
+            } @catch (NSException *ex) {
+                (void)ex;
+                view = nil;
+            }
+            if (!view) return NULL;
+            HostMetalTexture *ht = calloc(1, sizeof(*ht));
+            if (!ht) return NULL;
+            ht->texture = view;
+            ht->backing_buffer = pt->backing_buffer;
+            ht->guest_pixels_va = pt->guest_pixels_va;
+            ht->pixels_size = pt->pixels_size;
+            ht->width = (uint32_t)view.width;
+            ht->height = (uint32_t)view.height;
+            ht->bytes_per_row = pt->bytes_per_row;
+            return ht;
+        }
+        if (!desc->width || !desc->height) return NULL;
         MTLTextureDescriptor *td = [MTLTextureDescriptor new];
         td.textureType = (MTLTextureType)desc->texture_type;
         td.pixelFormat = (MTLPixelFormat)desc->pixel_format;
@@ -157,10 +192,25 @@ static void *metal_texture_create(void *vctx, const VmiaGpuTextureDesc *desc, vo
         td.sampleCount = desc->sample_count ? desc->sample_count : 1;
         td.arrayLength = desc->array_length ? desc->array_length : 1;
         td.usage = (MTLTextureUsage)(desc->usage ? desc->usage : (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget));
-        // Prefer Shared on Apple Silicon unified memory so CPU replaceRegion: uploads work directly;
-        // fall back to Private for depth/stencil/MSAA formats that require private storage.
+        if (td.sampleCount <= 1 && td.pixelFormat != MTLPixelFormatStencil8 &&
+            td.pixelFormat != MTLPixelFormatDepth32Float && td.pixelFormat != MTLPixelFormatDepth32Float_Stencil8)
+            td.usage |= MTLTextureUsagePixelFormatView;
         td.storageMode = MTLStorageModeShared;
-        id<MTLTexture> tex = [ctx->device newTextureWithDescriptor:td];
+        id<MTLTexture> tex = nil;
+        if (desc->backing_buffer && gctx) {
+            HostMetalBuffer *hb = kernel_gpu_lookup(gctx, desc->backing_buffer, VMIA_GPU_OBJ_BUFFER);
+            if (hb && hb->buffer) {
+                @try {
+                    tex = [hb->buffer newTextureWithDescriptor:td
+                                                        offset:(NSUInteger)desc->buffer_offset
+                                                   bytesPerRow:desc->bytes_per_row];
+                } @catch (NSException *ex) {
+                    (void)ex;
+                    tex = nil;
+                }
+            }
+        }
+        if (!tex) tex = [ctx->device newTextureWithDescriptor:td];
         if (!tex) {
             td.storageMode = MTLStorageModePrivate;
             tex = [ctx->device newTextureWithDescriptor:td];
@@ -611,6 +661,15 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                         for (uint32_t k = 0; k < read_count; ++k) if (read_surfaces[k] == ht) { dup = 1; break; }
                         if (!dup) read_surfaces[read_count++] = ht;
                     }
+                } else if (sh.op == VMIA_GPU_CMD_BLIT_GENERATE_MIPMAPS && sh.size >= sizeof(VmiaGpuCmdHandle)) {
+                    VmiaGpuCmdHandle ch;
+                    memcpy(&ch, sp + soff, sizeof(ch));
+                    HostMetalTexture *ht = kernel_gpu_lookup(gctx, ch.handle, VMIA_GPU_OBJ_TEXTURE);
+                    if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 32) {
+                        int dup = 0;
+                        for (uint32_t k = 0; k < read_count; ++k) if (read_surfaces[k] == ht) { dup = 1; break; }
+                        if (!dup) read_surfaces[read_count++] = ht;
+                    }
                 }
                 soff += sh.size;
             }
@@ -790,21 +849,41 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                     [renc setFragmentTexture:ht->texture atIndex:bs.index];
                 else if (hdr.op == VMIA_GPU_CMD_SET_VERTEX_TEXTURE && renc)
                     [renc setVertexTexture:ht->texture atIndex:bs.index];
-                else if (hdr.op == VMIA_GPU_CMD_SET_COMPUTE_TEXTURE && cenc)
+                else if (hdr.op == VMIA_GPU_CMD_SET_COMPUTE_TEXTURE && cenc) {
                     [cenc setTexture:ht->texture atIndex:bs.index];
+                    if (ht->backing_buffer && written_count < 16) {
+                        int dup = 0;
+                        for (uint32_t k = 0; k < written_count; ++k) if (written_surfaces[k] == ht) { dup = 1; break; }
+                        if (!dup) written_surfaces[written_count++] = ht;
+                    }
+                }
                 break;
             }
             case VMIA_GPU_CMD_SET_FRAGMENT_SAMPLER:
-            case VMIA_GPU_CMD_SET_VERTEX_SAMPLER: {
-                if (!renc || hdr.size < sizeof(VmiaGpuCmdBindSlot)) break;
+            case VMIA_GPU_CMD_SET_VERTEX_SAMPLER:
+            case VMIA_GPU_CMD_SET_COMPUTE_SAMPLER: {
+                if (hdr.size < sizeof(VmiaGpuCmdBindSlot)) break;
                 VmiaGpuCmdBindSlot bs;
                 memcpy(&bs, cmd, sizeof(bs));
                 HostMetalSampler *hs = kernel_gpu_lookup(gctx, bs.handle, VMIA_GPU_OBJ_SAMPLER);
                 if (!hs || !hs->state) break;
-                if (hdr.op == VMIA_GPU_CMD_SET_FRAGMENT_SAMPLER)
-                    [renc setFragmentSamplerState:hs->state atIndex:bs.index];
-                else
-                    [renc setVertexSamplerState:hs->state atIndex:bs.index];
+                int has_lod = 0;
+                float lod_min = 0.0f, lod_max = 1000.0f;
+                if (hdr.size >= sizeof(VmiaGpuCmdSamplerLod)) {
+                    VmiaGpuCmdSamplerLod sl;
+                    memcpy(&sl, cmd, sizeof(sl));
+                    if (sl.has_lod) { has_lod = 1; lod_min = sl.lod_min; lod_max = sl.lod_max; }
+                }
+                if (hdr.op == VMIA_GPU_CMD_SET_FRAGMENT_SAMPLER && renc) {
+                    if (has_lod) [renc setFragmentSamplerState:hs->state lodMinClamp:lod_min lodMaxClamp:lod_max atIndex:bs.index];
+                    else [renc setFragmentSamplerState:hs->state atIndex:bs.index];
+                } else if (hdr.op == VMIA_GPU_CMD_SET_VERTEX_SAMPLER && renc) {
+                    if (has_lod) [renc setVertexSamplerState:hs->state lodMinClamp:lod_min lodMaxClamp:lod_max atIndex:bs.index];
+                    else [renc setVertexSamplerState:hs->state atIndex:bs.index];
+                } else if (hdr.op == VMIA_GPU_CMD_SET_COMPUTE_SAMPLER && cenc) {
+                    if (has_lod) [cenc setSamplerState:hs->state lodMinClamp:lod_min lodMaxClamp:lod_max atIndex:bs.index];
+                    else [cenc setSamplerState:hs->state atIndex:bs.index];
+                }
                 break;
             }
             case VMIA_GPU_CMD_SET_VERTEX_BUFFER_OFFSET:
@@ -985,6 +1064,24 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 [blit endEncoding];
                 break;
             }
+            case VMIA_GPU_CMD_BLIT_GENERATE_MIPMAPS: {
+                if (renc) { [renc endEncoding]; renc = nil; }
+                if (cenc) { [cenc endEncoding]; cenc = nil; }
+                if (hdr.size < sizeof(VmiaGpuCmdHandle)) break;
+                VmiaGpuCmdHandle ch;
+                memcpy(&ch, cmd, sizeof(ch));
+                HostMetalTexture *ht = kernel_gpu_lookup(gctx, ch.handle, VMIA_GPU_OBJ_TEXTURE);
+                if (!ht || !ht->texture || ht->texture.mipmapLevelCount <= 1) break;
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit generateMipmapsForTexture:ht->texture];
+                [blit endEncoding];
+                if (ht->backing_buffer && written_count < 16) {
+                    int dup = 0;
+                    for (uint32_t k = 0; k < written_count; ++k) if (written_surfaces[k] == ht) { dup = 1; break; }
+                    if (!dup) written_surfaces[written_count++] = ht;
+                }
+                break;
+            }
             case VMIA_GPU_CMD_BEGIN_COMPUTE:
                 if (renc) { [renc endEncoding]; renc = nil; }
                 if (!cenc) cenc = [cb computeCommandEncoder];
@@ -1000,12 +1097,48 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 if (hp && hp->state) [cenc setComputePipelineState:hp->state];
                 break;
             }
+            case VMIA_GPU_CMD_SET_THREADGROUP_MEM: {
+                if (!cenc || hdr.size < sizeof(VmiaGpuCmdU32Pair)) break;
+                VmiaGpuCmdU32Pair pr;
+                memcpy(&pr, cmd, sizeof(pr));
+                [cenc setThreadgroupMemoryLength:pr.a atIndex:pr.b];
+                break;
+            }
+            case VMIA_GPU_CMD_SET_IMAGEBLOCK_SIZE: {
+                if (!cenc || hdr.size < sizeof(VmiaGpuCmdU32Pair)) break;
+                VmiaGpuCmdU32Pair pr;
+                memcpy(&pr, cmd, sizeof(pr));
+                [cenc setImageblockWidth:pr.a height:pr.b];
+                break;
+            }
+            case VMIA_GPU_CMD_SET_STAGE_IN_REGION: {
+                if (!cenc || hdr.size < sizeof(VmiaGpuCmdRegion)) break;
+                VmiaGpuCmdRegion rg;
+                memcpy(&rg, cmd, sizeof(rg));
+                [cenc setStageInRegion:MTLRegionMake3D(rg.x, rg.y, rg.z, rg.w, rg.h, rg.d)];
+                break;
+            }
+            case VMIA_GPU_CMD_COMPUTE_BARRIER: {
+                if (!cenc || hdr.size < sizeof(VmiaGpuCmdU32)) break;
+                VmiaGpuCmdU32 cu;
+                memcpy(&cu, cmd, sizeof(cu));
+                [cenc memoryBarrierWithScope:(MTLBarrierScope)(cu.value ? cu.value : (MTLBarrierScopeBuffers | MTLBarrierScopeTextures))];
+                break;
+            }
             case VMIA_GPU_CMD_DISPATCH_THREADGROUPS: {
                 if (!cenc || hdr.size < sizeof(VmiaGpuCmdDispatch)) break;
                 VmiaGpuCmdDispatch di;
                 memcpy(&di, cmd, sizeof(di));
                 [cenc dispatchThreadgroups:MTLSizeMake(di.gx, di.gy, di.gz)
                      threadsPerThreadgroup:MTLSizeMake(di.tx, di.ty, di.tz)];
+                break;
+            }
+            case VMIA_GPU_CMD_DISPATCH_THREADS: {
+                if (!cenc || hdr.size < sizeof(VmiaGpuCmdDispatch)) break;
+                VmiaGpuCmdDispatch di;
+                memcpy(&di, cmd, sizeof(di));
+                [cenc dispatchThreads:MTLSizeMake(di.gx, di.gy, di.gz)
+                threadsPerThreadgroup:MTLSizeMake(di.tx, di.ty, di.tz)];
                 break;
             }
             default:

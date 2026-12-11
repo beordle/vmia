@@ -80,6 +80,13 @@ enum VmiaGpuCmdOp {
     VMIA_GPU_CMD_SET_BLEND_COLOR = 34,
     VMIA_GPU_CMD_SET_STENCIL_REF = 35,
     VMIA_GPU_CMD_MEMORY_BARRIER = 36,
+    VMIA_GPU_CMD_SET_COMPUTE_SAMPLER = 37,
+    VMIA_GPU_CMD_SET_THREADGROUP_MEM = 38,
+    VMIA_GPU_CMD_SET_IMAGEBLOCK_SIZE = 39,
+    VMIA_GPU_CMD_DISPATCH_THREADS = 40,
+    VMIA_GPU_CMD_SET_STAGE_IN_REGION = 41,
+    VMIA_GPU_CMD_COMPUTE_BARRIER = 42,
+    VMIA_GPU_CMD_BLIT_GENERATE_MIPMAPS = 43,
 };
 
 // Fixed-width wire structure returned by VMIA_GPU_OP_GET_CAPS.
@@ -109,6 +116,15 @@ typedef struct {
     uint32_t has_surface;
     uint64_t guest_pixels_addr; // optional IOSurface / backing plane base address in guest VA
     uint64_t pixels_size;
+    uint32_t backing_buffer; // optional MTLBuffer handle for linear buffer-backed texture
+    uint32_t parent_texture; // optional parent MTLTexture handle for texture view
+    uint64_t buffer_offset;
+    uint32_t base_level;
+    uint32_t level_count;
+    uint32_t base_slice;
+    uint32_t slice_count;
+    uint8_t swizzle[4]; // MTLTextureSwizzle (r, g, b, a)
+    uint32_t has_swizzle;
 } VmiaGpuTextureDesc;
 
 typedef struct {
@@ -309,6 +325,28 @@ typedef struct {
 
 typedef struct {
     VmiaGpuCmdHeader hdr;
+    uint32_t handle;
+    uint32_t index;
+    float lod_min;
+    float lod_max;
+    uint32_t has_lod;
+    uint32_t reserved;
+} VmiaGpuCmdSamplerLod;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t a;
+    uint32_t b;
+} VmiaGpuCmdU32Pair;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t x, y, z;
+    uint32_t w, h, d;
+} VmiaGpuCmdRegion;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
     uint32_t primitive_type;
     uint32_t vertex_start;
     uint32_t vertex_count;
@@ -394,8 +432,8 @@ typedef struct KernelGpuBackend {
     void *(*buffer_create)(void *ctx, void *shared_host_va, uint64_t length, uint32_t options);
     int (*buffer_create_shared)(void *ctx, uint64_t length, uint32_t options, void **out_obj, int *out_fd,
                                 uint64_t *out_mapped_size);
-    void *(*texture_create)(void *ctx, const VmiaGpuTextureDesc *desc, void *shared_pixels_host_va);
-    void *(*texture_create_shared)(void *ctx, const VmiaGpuTextureDesc *desc, int fd, uint64_t fd_offset,
+    void *(*texture_create)(void *ctx, const KernelGpuContext *gctx, const VmiaGpuTextureDesc *desc, void *shared_pixels_host_va);
+    void *(*texture_create_shared)(void *ctx, const KernelGpuContext *gctx, const VmiaGpuTextureDesc *desc, int fd, uint64_t fd_offset,
                                    uint64_t fd_total_size);
     void *(*library_create)(void *ctx, const void *data, size_t size, int is_source);
     uint32_t (*get_function_type)(void *ctx, void *lib_obj, const char *name);

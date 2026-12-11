@@ -174,7 +174,7 @@ int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
             uint64_t soff = 0, stotal = 0;
             if (resolve->resolve_surface_fd(resolve->ctx, desc.guest_pixels_addr, &sfd, &soff, &stotal) == 0 &&
                 sfd >= 0) {
-                bobj = ctx->backend->texture_create_shared(ctx->backend_ctx, &desc, sfd, soff, stotal);
+                bobj = ctx->backend->texture_create_shared(ctx->backend_ctx, ctx, &desc, sfd, soff, stotal);
                 if (resolve->close_fd) resolve->close_fd(resolve->ctx, sfd);
                 if (!bobj) return -1;
                 used_shared = 1;
@@ -187,7 +187,7 @@ int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
                 if (!pixels_va) return -1;
             }
             if (ctx->backend && ctx->backend->texture_create && ctx->backend_ctx) {
-                bobj = ctx->backend->texture_create(ctx->backend_ctx, &desc, pixels_va);
+                bobj = ctx->backend->texture_create(ctx->backend_ctx, ctx, &desc, pixels_va);
                 if (!bobj) return -1;
             }
         }

@@ -481,6 +481,33 @@ size_t darwin_iokit_properties(uint8_t *bytes, size_t capacity, const DarwinIOPr
             size_t length = strlen(property->key) + 1;
             if (!write_binary(&bytes, &remaining, SYMBOL | (uint32_t)length, property->key, length)) return 0;
         }
+        if (property->type == DARWIN_IO_PROPERTY_ARRAY) {
+            const DarwinIOProperty *items = property->value;
+            uint32_t item_count = property->size;
+            if (!write_binary(&bytes, &remaining, ARRAY | item_count | (i + 1 == count ? END : 0), NULL, 0))
+                return 0;
+            for (uint32_t k = 0; k < item_count; ++k) {
+                uint32_t end_bit = (k + 1 == item_count ? END : 0);
+                if (items[k].type == DARWIN_IO_PROPERTY_DICT) {
+                    const DarwinIOProperty *sub = items[k].value;
+                    uint32_t sub_count = items[k].size;
+                    if (!write_binary(&bytes, &remaining, DICTIONARY | sub_count | end_bit, NULL, 0))
+                        return 0;
+                    for (uint32_t j = 0; j < sub_count; ++j) {
+                        size_t slen = strlen(sub[j].key) + 1;
+                        if (!write_binary(&bytes, &remaining, SYMBOL | (uint32_t)slen, sub[j].key, slen)) return 0;
+                        uint32_t stag_len = sub[j].type == NUMBER ? 64u : sub[j].size;
+                        uint32_t stag = sub[j].type | stag_len | (j + 1 == sub_count ? END : 0);
+                        if (!write_binary(&bytes, &remaining, stag, sub[j].value, sub[j].size)) return 0;
+                    }
+                } else {
+                    uint32_t itag_len = items[k].type == NUMBER ? 64u : items[k].size;
+                    uint32_t itag = items[k].type | itag_len | end_bit;
+                    if (!write_binary(&bytes, &remaining, itag, items[k].value, items[k].size)) return 0;
+                }
+            }
+            continue;
+        }
         if (property->type == DARWIN_IO_PROPERTY_DICT) {
             const DarwinIOProperty *sub = property->value;
             uint32_t sub_count = property->size;

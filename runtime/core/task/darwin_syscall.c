@@ -2582,10 +2582,11 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
         state->mach_poll_dirty = 1;
         return;
     }
+    if (state->hid_queues[0].queue_addr || state->hid_queues[1].queue_addr)
+        darwin_hid_poll(task, darwin);
     uint64_t seq = kernel_channels_activity_seq(state->channels) + 1;
     if (!state->mach_poll_dirty && seq == state->last_mach_poll_seq) return;
     state->polling_mach = 1;
-    darwin_hid_poll(task, darwin);
     unsigned char *message = NULL;
     size_t capacity = sizeof(DarwinMachEnvelope) + MACH_MESSAGE_MAX;
     do {
@@ -5821,6 +5822,23 @@ static const uint64_t darwin_io_hid_vendor = 0x1234;
 static const uint64_t darwin_io_ptr_product_id = 1;
 static const uint64_t darwin_io_kbd_product_id = 2;
 static const uint64_t darwin_io_hid_builtin = 1;
+static const uint64_t darwin_io_hid_ptr_resolution = 400u << 16;
+static const uint64_t darwin_io_hid_ptr_buttons = 3;
+static const uint64_t darwin_io_hid_report_interval = 8000;
+static const DarwinIOProperty darwin_io_ptr_usage_pair[] = {
+    {"DeviceUsagePage", &darwin_io_hid_usage_page, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_usage_page)},
+    {"DeviceUsage", &darwin_io_ptr_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_ptr_usage)},
+};
+static const DarwinIOProperty darwin_io_ptr_usage_pairs[] = {
+    {NULL, darwin_io_ptr_usage_pair, DARWIN_IO_PROPERTY_DICT, sizeof(darwin_io_ptr_usage_pair) / sizeof(DarwinIOProperty)},
+};
+static const DarwinIOProperty darwin_io_kbd_usage_pair[] = {
+    {"DeviceUsagePage", &darwin_io_hid_usage_page, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_usage_page)},
+    {"DeviceUsage", &darwin_io_kbd_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_kbd_usage)},
+};
+static const DarwinIOProperty darwin_io_kbd_usage_pairs[] = {
+    {NULL, darwin_io_kbd_usage_pair, DARWIN_IO_PROPERTY_DICT, sizeof(darwin_io_kbd_usage_pair) / sizeof(DarwinIOProperty)},
+};
 static const DarwinIOProperty darwin_io_hid_plugin_types[] = {
     {"0B842ADD-C395-4352-95F6-6585EB515623", "IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin",
      DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin") - 1},
@@ -5835,10 +5853,15 @@ static const DarwinIOProperty darwin_io_pointer_properties[] = {
     {"PrimaryUsage", &darwin_io_ptr_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_ptr_usage)},
     {"VendorID", &darwin_io_hid_vendor, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_vendor)},
     {"ProductID", &darwin_io_ptr_product_id, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_ptr_product_id)},
-    {"Built-In", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_builtin)},
+    {"Built-In", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_BOOL, 0},
     {"Transport", "Virtual", DARWIN_IO_PROPERTY_STRING, sizeof("Virtual") - 1},
     {"Product", "VMIAAbsolutePointer", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAAbsolutePointer") - 1},
     {"HIDServiceSupport", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"HIDPointerResolution", &darwin_io_hid_ptr_resolution, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_ptr_resolution)},
+    {"HIDPointerButtonCount", &darwin_io_hid_ptr_buttons, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_ptr_buttons)},
+    {"ReportInterval", &darwin_io_hid_report_interval, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_report_interval)},
+    {"DeviceUsagePairs", darwin_io_ptr_usage_pairs, DARWIN_IO_PROPERTY_ARRAY,
+     sizeof(darwin_io_ptr_usage_pairs) / sizeof(DarwinIOProperty)},
     {"IOUserClientClass", "IOHIDEventServiceUserClient", DARWIN_IO_PROPERTY_STRING,
      sizeof("IOHIDEventServiceUserClient") - 1},
     {"IOCFPlugInTypes", darwin_io_hid_plugin_types, DARWIN_IO_PROPERTY_DICT,
@@ -5860,10 +5883,13 @@ static const DarwinIOProperty darwin_io_keyboard_properties[] = {
     {"PrimaryUsage", &darwin_io_kbd_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_kbd_usage)},
     {"VendorID", &darwin_io_hid_vendor, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_vendor)},
     {"ProductID", &darwin_io_kbd_product_id, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_kbd_product_id)},
-    {"Built-In", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_builtin)},
+    {"Built-In", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_BOOL, 0},
     {"Transport", "Virtual", DARWIN_IO_PROPERTY_STRING, sizeof("Virtual") - 1},
     {"Product", "VMIAKeyboard", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAKeyboard") - 1},
     {"HIDServiceSupport", &darwin_io_hid_builtin, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"ReportInterval", &darwin_io_hid_report_interval, DARWIN_IO_PROPERTY_NUMBER, sizeof(darwin_io_hid_report_interval)},
+    {"DeviceUsagePairs", darwin_io_kbd_usage_pairs, DARWIN_IO_PROPERTY_ARRAY,
+     sizeof(darwin_io_kbd_usage_pairs) / sizeof(DarwinIOProperty)},
     {"IOUserClientClass", "IOHIDEventServiceUserClient", DARWIN_IO_PROPERTY_STRING,
      sizeof("IOHIDEventServiceUserClient") - 1},
     {"IOCFPlugInTypes", darwin_io_hid_plugin_types, DARWIN_IO_PROPERTY_DICT,
@@ -6165,7 +6191,8 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
         status = DARWIN_IO_RETURN_UNSUPPORTED;
     } else if ((object == IO_POINTER || object == IO_KEYBOARD) &&
                kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 &&
-               kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 88) {
+               kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 88 &&
+               kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 261) {
         status = DARWIN_IO_RETURN_NOT_PERMITTED;
     } else {
         static const char *const client_classes[] = {
@@ -6840,7 +6867,9 @@ static void darwin_hid_emit_keyboard(KernelTask *task, const DarwinHost *darwin,
     memset(ev, 0, sizeof(ev));
     uint32_t opts = 1, count = 1, sz = 0x20, type = 3, press = down ? 1u : 0u;
     uint16_t page = 0x07;
+    uint64_t sender = (UINT64_C(1) << 32) | (uint64_t)IO_KEYBOARD;
     memcpy(ev + 0x00, &ts, 8);
+    memcpy(ev + 0x08, &sender, 8);
     memcpy(ev + 0x10, &opts, 4);
     memcpy(ev + 0x18, &count, 4);
     memcpy(ev + 0x1c, &sz, 4);
@@ -6878,36 +6907,50 @@ static void darwin_hid_poll(KernelTask *task, const DarwinHost *darwin) {
             if (dx || dy || btn != pbtn) {
                 uint8_t ev[108];
                 memset(ev, 0, sizeof(ev));
-                uint32_t count = 2, sz = 0x20, ptype = 17, btype = 2, bopts = 1;
-                uint32_t pressure = btn ? 0x00010000u : 0u;
-                uint32_t bstate = btn ? 1u : 0u;
+                uint32_t opts = 1, sz = 0x20, ptype = 17, btype = 2;
+                int has_btn = (btn != 0 || pbtn != 0);
+                uint32_t count = has_btn ? 2u : 1u;
+                uint64_t sender = (UINT64_C(1) << 32) | (uint64_t)IO_POINTER;
                 memcpy(ev + 0x00, &ts, 8);
+                memcpy(ev + 0x08, &sender, 8);
+                memcpy(ev + 0x10, &opts, 4);
                 memcpy(ev + 0x18, &count, 4);
                 memcpy(ev + 0x1c, &sz, 4);
                 memcpy(ev + 0x20, &ptype, 4);
+                memcpy(ev + 0x24, &opts, 4);
                 memcpy(ev + 0x2c, &dx, 4);
                 memcpy(ev + 0x30, &dy, 4);
                 memcpy(ev + 0x38, &btn, 4);
-                memcpy(ev + 0x3c, &sz, 4);
-                memcpy(ev + 0x40, &btype, 4);
-                memcpy(ev + 0x44, &bopts, 4);
-                ev[0x48] = 1; // depth = 1
-                memcpy(ev + 0x4c, &btn, 4);
-                memcpy(ev + 0x50, &pressure, 4);
-                ev[0x54] = (btn & 2u) ? 2 : 1;
-                ev[0x55] = btn ? 1 : 0;
-                memcpy(ev + 0x58, &bstate, 4);
-                darwin_hid_queue_push(task, darwin, 0, ev, sizeof(ev));
+                if (has_btn) {
+                    uint32_t pressure = btn ? 0x00010000u : 0u;
+                    uint32_t bstate = btn ? 1u : 0u;
+                    memcpy(ev + 0x3c, &sz, 4);
+                    memcpy(ev + 0x40, &btype, 4);
+                    memcpy(ev + 0x44, &opts, 4);
+                    ev[0x48] = 1; // depth = 1
+                    memcpy(ev + 0x4c, &btn, 4);
+                    memcpy(ev + 0x50, &pressure, 4);
+                    ev[0x54] = ((btn | pbtn) & 2u) ? 2 : 1;
+                    ev[0x55] = btn ? 1 : 0;
+                    memcpy(ev + 0x58, &bstate, 4);
+                    darwin_hid_queue_push(task, darwin, 0, ev, 108);
+                } else {
+                    darwin_hid_queue_push(task, darwin, 0, ev, 76);
+                }
             }
             if (dv || dh) {
                 uint8_t ev[56];
                 memset(ev, 0, sizeof(ev));
-                uint32_t count = 1, sz = 0x1c, stype = 6;
+                uint32_t opts = 1, count = 1, sz = 0x1c, stype = 6;
                 int32_t sx = (int32_t)dh * 65536, sy = (int32_t)dv * 65536;
+                uint64_t sender = (UINT64_C(1) << 32) | (uint64_t)IO_POINTER;
                 memcpy(ev + 0x00, &ts, 8);
+                memcpy(ev + 0x08, &sender, 8);
+                memcpy(ev + 0x10, &opts, 4);
                 memcpy(ev + 0x18, &count, 4);
                 memcpy(ev + 0x1c, &sz, 4);
                 memcpy(ev + 0x20, &stype, 4);
+                memcpy(ev + 0x24, &opts, 4);
                 memcpy(ev + 0x2c, &sx, 4);
                 memcpy(ev + 0x30, &sy, 4);
                 darwin_hid_queue_push(task, darwin, 0, ev, sizeof(ev));

@@ -231,7 +231,7 @@ static void *gpu_server_thread(void *arg) {
                 if (fd_total > fd_offset && fd_total <= UINT64_C(512) * 1024 * 1024) {
                     void *ptr = mmap(NULL, (size_t)fd_total, PROT_READ | PROT_WRITE, MAP_SHARED, in_fd, 0);
                     if (ptr != MAP_FAILED) {
-                        void *bobj = be->texture_create(bctx, &desc, (uint8_t *)ptr + fd_offset);
+                        void *bobj = be->texture_create(bctx, &gctx, &desc, (uint8_t *)ptr + fd_offset);
                         uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_TEXTURE, desc.pixels_size, bobj) : 0;
                         if (h) {
                             backings[h] = (ServerBacking){.ptr = ptr, .size = (size_t)fd_total};
@@ -250,7 +250,7 @@ static void *gpu_server_thread(void *arg) {
             if (payload && req.payload_len >= sizeof(VmiaGpuTextureDesc) && be && be->texture_create && bctx) {
                 VmiaGpuTextureDesc desc;
                 memcpy(&desc, payload, sizeof(desc));
-                void *bobj = be->texture_create(bctx, &desc, NULL);
+                void *bobj = be->texture_create(bctx, &gctx, &desc, NULL);
                 uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_TEXTURE, desc.pixels_size, bobj) : 0;
                 if (h) {
                     resp.status = 0;

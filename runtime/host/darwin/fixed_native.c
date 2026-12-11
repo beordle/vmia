@@ -1239,6 +1239,19 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
             (unsigned long long)process->darwin.shared_cache_base);
     dprintf(fd, "  WQ workers=%u has_idle=%d pending_jobs=%llu\n",
             wq->workers, wq->idle != NULL, (unsigned long long)pjobs);
+    for (int hi = 0; hi < 2; ++hi) {
+        uint64_t qa = process->darwin.hid_queues[hi].queue_addr;
+        uint32_t wp = process->darwin.hid_queues[hi].wake_port;
+        if (!qa && !wp) continue;
+        uint32_t hd = 0, tl = 0;
+        if (qa) {
+            (void)guest_copy_in(process->memory, qa + 4, &hd, 4);
+            (void)guest_copy_in(process->memory, qa + 8, &tl, 4);
+        }
+        dprintf(fd, "  HID[%d] q=%#llx wake=%#x head=%u tail=%u last=%#llx\n",
+                hi, (unsigned long long)qa, wp, hd, tl,
+                (unsigned long long)process->darwin.hid_queues[hi].last_raw);
+    }
     for (KernelTask *t = process->tasks; t; t = t->next_task) {
         const DarwinAbiThread *dt = &t->darwin;
         if (dt->trace_in_syscall) {
