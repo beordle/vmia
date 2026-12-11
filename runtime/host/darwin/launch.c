@@ -105,15 +105,40 @@ static int role_boot_darwin(int argc, char **argv) {
                 int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
                 if (fd >= 0) close(fd);
             }
-            // Isolate host-installed third-party LaunchDaemons/LaunchAgents when reusing host /
-            // as read-only lower (keeps /System/Library/Launch* intact).
+            // Isolate host-installed third-party LaunchDaemons/LaunchAgents/helpers, host /Users,
+            // and host /Volumes when reusing host / as read-only lower (keeps /System/* intact).
+            const char *opaque_dirs[] = {
+                "Library/LaunchDaemons",
+                "Library/LaunchAgents",
+                "Library/PrivilegedHelperTools",
+                "Library/StartupItems",
+                "Users",
+                "Volumes",
+            };
             if (snprintf(path, sizeof(path), "%s/Library", upper) < (int)sizeof(path)) (void)mkdir(path, 0755);
-            const char *host_launch_dirs[2] = {"LaunchDaemons", "LaunchAgents"};
-            for (int d = 0; d < 2; ++d) {
-                if (snprintf(path, sizeof(path), "%s/Library/%s", upper, host_launch_dirs[d]) < (int)sizeof(path))
+            for (size_t d = 0; d < sizeof(opaque_dirs) / sizeof(opaque_dirs[0]); ++d) {
+                if (snprintf(path, sizeof(path), "%s/%s", upper, opaque_dirs[d]) < (int)sizeof(path))
                     (void)mkdir(path, 0755);
-                if (snprintf(path, sizeof(path), "%s/Library/%s/.wh..wh..opq", upper, host_launch_dirs[d]) <
-                    (int)sizeof(path)) {
+                if (snprintf(path, sizeof(path), "%s/%s/.wh..wh..opq", upper, opaque_dirs[d]) < (int)sizeof(path)) {
+                    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+                    if (fd >= 0) close(fd);
+                }
+            }
+            if (snprintf(path, sizeof(path), "%s/Users/Shared", upper) < (int)sizeof(path))
+                (void)mkdir(path, 01777);
+            // Also whiteout the current host user's dslocal record so guest opendirectoryd/loginwindow
+            // only sees guest users (e.g. vmia) and system accounts, never the host user.
+            const char *host_user = getenv("USER");
+            if (host_user && host_user[0] && strcmp(host_user, "root") != 0 && strcmp(host_user, "vmia") != 0) {
+                const char *ds_parts[] = {"private/var/db", "private/var/db/dslocal",
+                                          "private/var/db/dslocal/nodes", "private/var/db/dslocal/nodes/Default",
+                                          "private/var/db/dslocal/nodes/Default/users"};
+                for (size_t p = 0; p < sizeof(ds_parts) / sizeof(ds_parts[0]); ++p) {
+                    if (snprintf(path, sizeof(path), "%s/%s", upper, ds_parts[p]) < (int)sizeof(path))
+                        (void)mkdir(path, 0755);
+                }
+                if (snprintf(path, sizeof(path), "%s/private/var/db/dslocal/nodes/Default/users/.wh.%s.plist",
+                             upper, host_user) < (int)sizeof(path)) {
                     int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
                     if (fd >= 0) close(fd);
                 }
