@@ -1,0 +1,25 @@
+name: Feature Request
+description: Propose a new Linux interface, host capability, or improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What capability or Linux interface do you need?
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Use Case & Workload
+      description: Which application, workload, or host target requires this?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design (Optional)
+      description: Any thoughts on Linux semantics (`core/`), host primitives (`host/`), or tests.
