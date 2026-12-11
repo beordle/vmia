@@ -60,7 +60,7 @@ typedef struct {
     uint32_t from, to;
     int32_t from_tid, to_tid;
     uint32_t code, flags, node, sender_uid;
-    uint32_t data_size, offsets_size, buffer_offset;
+    uint32_t data_size, offsets_size, extra_size, buffer_offset;
     uint32_t response_to;
     uint8_t state, one_way, buffer_live, fd_count;
     uint64_t sequence;
