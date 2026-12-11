@@ -2500,6 +2500,60 @@ static int tmp_type_attach(Instance *instance, const KernelMountRecord *record, 
     return error;
 }
 
+int kernel_tmpfs_bind(KernelTmpFs *fs, KernelFsNode start, const char *path, uint32_t *slot, uint64_t *handle) {
+    if (!fs->instance || fs->store != fs->instance->tmpfs) return -LINUX_EOPNOTSUPP;
+    lock(fs);
+    TmpLookup found;
+    int error = lookup(fs, start, path, 0, &found);
+    if (!error && !is_directory(node_at(fs, found.node))) error = -LINUX_ENOTDIR;
+    if (!error) {
+        ++node_at(fs, found.node)->refcount;
+        *slot = fs->mount;
+        *handle = handle_of_node(fs, found.node).handle;
+    }
+    unlock(fs);
+    return error;
+}
+
+int kernel_tmpfs_attach_bind(Instance *instance, uint32_t slot, uint64_t handle, void **out, KernelFsNode *root) {
+    if (slot >= KERNEL_TMPFS_MOUNTS) return -LINUX_ESTALE;
+    KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance, .mount = slot};
+    KernelFsNode node = {.handle = (uintptr_t)handle};
+    lock(&view);
+    uint32_t inode = directory(&view, node);
+    if (inode) {
+        KernelTmpFs *fs = &instance->tmpfs_rights_views[slot];
+        if (!fs->store) {
+            *fs = view;
+            fs->track_regular_opens = 1;
+        }
+        ++node_at(&view, inode)->refcount;
+        *out = fs;
+        *root = node;
+    }
+    unlock(&view);
+    return inode ? 0 : -LINUX_ESTALE;
+}
+
+void kernel_tmpfs_bind_reference(void *object, KernelFsNode root, int retain) {
+    KernelTmpFs *fs = object;
+    lock(fs);
+    uint32_t node = directory(fs, root);
+    if (node) {
+        if (retain) ++node_at(fs, node)->refcount;
+        else {
+            node_unref(fs, node);
+            reap_mounts(fs);
+        }
+    }
+    unlock(fs);
+}
+
+void kernel_tmpfs_release_bind(Instance *instance, uint32_t slot, uint64_t handle) {
+    KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance, .mount = slot};
+    kernel_tmpfs_bind_reference(&view, (KernelFsNode){.handle = (uintptr_t)handle}, 0);
+}
+
 static int tmp_type_keep_detached(void *object, KernelFsNode root) {
     KernelTmpFs *fs = object;
     lock(fs);

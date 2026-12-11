@@ -71,7 +71,9 @@ KernelCloneArgs kernel_clone_fork(int vfork);
 
 // The KernelTask of a thread `parent` creates: in the parent's process, with what Linux passes on
 // to a new thread (the signal mask, the credentials).
-void kernel_task_clone(KernelTask *child, const KernelTask *parent);
+void kernel_task_clone(KernelTask *child, const KernelTask *parent, int thread);
+KernelFiles *kernel_task_files(const KernelTask *task);
+void kernel_task_publish_mountns(const KernelTask *task);
 // Lets go of what `task` holds of its own (its seccomp filters, its transfer buffer), once its
 // thread runs no more guest code: it ended, or it was another thread of a parent that forked, which
 // the child does not have. The task's memory is the host's to free after.

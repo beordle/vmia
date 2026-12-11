@@ -41,7 +41,7 @@ void windows_threads_start(WindowsGuestThread *main, KernelProcess *process) {
 }
 
 uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent, uint32_t tid) {
-    kernel_task_clone(&child->task, &parent->task);
+    kernel_task_clone(&child->task, &parent->task, 1);
     AcquireSRWLockExclusive(&registry.lock);
     child->tid = tid ? tid : ++registry.last_tid;
     child->task.tid = (int32_t)child->tid;

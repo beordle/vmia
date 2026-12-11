@@ -45,7 +45,7 @@ enum {
 };
 
 // The process's descriptors and file state, its sockets and its worker's tables (KernelProcess).
-static inline KernelFiles *files_of(const KernelTask *task) { return task->process->files; }
+static inline KernelFiles *files_of(const KernelTask *task) { return kernel_task_files(task); }
 
 static inline GuestFdTable *table_of(const KernelTask *task) {
     KernelFiles *files = task->process->files;

@@ -266,7 +266,7 @@ typedef struct {
     KernelDnsCache dns_cache;  // transient: no snapshot saves it
     KernelWakePoint dns_settled; // transient, as the wake area
     KernelChannelArea channels;
-    KernelMountSpace mounts;
+    KernelMountSpace mounts[KERNEL_MOUNT_NAMESPACES];
     KernelBinfmtMisc binfmt;
     KernelFuseShared fuse;
     KernelWakeArea wake;

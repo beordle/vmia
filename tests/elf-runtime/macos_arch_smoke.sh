@@ -42,6 +42,9 @@ check_arm64() {
     touch "$out/input/package/sub/file" || return
     "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:ro" \
         -v "$out/input:/bind-input:immutable" /bind-mount || return
+    "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror -pthread \
+        "$root/tests/android/mount_namespace.c" -o "$out/mount-namespace" || return
+    "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:immutable" /mount-namespace || return
 }
 
 arm_status=0

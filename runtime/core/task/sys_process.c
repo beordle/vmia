@@ -789,9 +789,10 @@ int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask
                               GuestFdTable *table, KernelFiles *files, uint64_t flags) {
     KernelProcess *parent = task->process;
     guest_fd_table_init(table);
-    int error = kernel_files_inherit(parent->files, files, table, 0);
+    KernelFiles *parent_files = kernel_task_files(task);
+    int error = kernel_files_inherit(parent_files, files, table, 0);
     if (error) return error;
-    guest_fd_table_copy(parent->files->table, table);
+    guest_fd_table_copy(parent_files->table, table);
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
         if (kernel_pidfd_cloning(guest_fd_get(table, fd))) guest_fd_close(table, fd);
     kernel_signal_inherit_actions(child, parent);
@@ -807,7 +808,7 @@ int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask
     child->signal_layout = parent->signal_layout;
     atomic_store(&child->ignored, atomic_load(&parent->ignored));
     atomic_store(&child->ignored_caught, atomic_load(&parent->ignored_caught));
-    kernel_task_clone(child_task, task);
+    kernel_task_clone(child_task, task, 0);
     child_task->process = child;
     child_task->altstack = task->altstack;
     return 0;

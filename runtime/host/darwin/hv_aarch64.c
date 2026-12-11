@@ -1116,7 +1116,7 @@ static int64_t hv_clone_thread(HvThread *parent, const KernelCloneArgs *req) {
     child->set_tid = (flags & KERNEL_CLONE_CHILD_SETTID) ? req->child_tid : 0;
     child->clear_tid = (flags & KERNEL_CLONE_CHILD_CLEARTID) ? req->child_tid : 0;
 
-    kernel_task_clone(&child->dthread.task, &parent->dthread.task);
+    kernel_task_clone(&child->dthread.task, &parent->dthread.task, 1);
     int32_t tid = darwin_guest_thread_id(&child->dthread.task);
     if (tid < 0) {
         kernel_task_release(&child->dthread.task);

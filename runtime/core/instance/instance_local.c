@@ -84,7 +84,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         kernel_loopback_init(&shared->loopback);
         kernel_dns_map_init(&shared->dns);
         kernel_channel_format(&shared->channels);
-        kernel_mount_space_format(&shared->mounts);
+        kernel_mount_space_format(shared->mounts);
         kernel_unix_format(&shared->unix_sockets);
         kernel_lease_format(&shared->leases);
         kernel_tmpfs_store_format(&shared->tmpfs);
@@ -101,7 +101,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .dns_cache = &local->dns_cache, .dns_settled = &shared->dns_settled,
-                     .channels = &local->channels, .mounts = &shared->mounts, .binfmt = &shared->binfmt,
+                     .channels = &local->channels, .mounts = shared->mounts, .binfmt = &shared->binfmt,
                      .fuse = &shared->fuse,
                      .fuse_devices = &local->fuse_devices,
                      .unix_sockets = &local->unix_sockets, .wake = &local->wake,
