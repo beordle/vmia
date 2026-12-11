@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 enum {
-    SNAPSHOT_SESSION_LIMIT = 16,
+    SNAPSHOT_SESSION_LIMIT = 256,
     SNAPSHOT_SESSION_OBJECT_LIMIT = 512,
 };
 

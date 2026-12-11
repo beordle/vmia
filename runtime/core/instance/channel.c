@@ -1,6 +1,7 @@
 // Message channels between the processes of one instance (core/instance/channel.h).
 
 #include "core/instance/channel.h"
+#include "core/snapshot/snapshot.h"
 #include "core/linux_errno.h"
 #include "core/task/task.h"
 
@@ -1049,6 +1050,161 @@ int kernel_channel_held_by(const KernelChannels *channels, uint32_t handle, int3
     for (unsigned h = 0; h < KERNEL_CHANNEL_HOLDERS; ++h)
         if (ch->holders[h].pid == pid && ch->holders[h].count > 0) return 1;
     return 0;
+}
+
+void kernel_channels_rebind_host(KernelChannels *channels, int32_t pid, int64_t new_host) {
+    if (!channels || !channels->area || pid <= 0 || new_host <= 0) return;
+    KernelChannelArea *area = channels->area;
+    kernel_channel_lock(channels);
+    for (unsigned i = 0; i < KERNEL_CHANNELS; ++i) {
+        KernelChannel *ch = &area->channels[i];
+        if (atomic_load_explicit(&ch->state, memory_order_relaxed) == KERNEL_CHANNEL_FREE) continue;
+        for (unsigned h = 0; h < KERNEL_CHANNEL_HOLDERS; ++h) {
+            if (ch->holders[h].pid == pid && ch->holders[h].count > 0)
+                ch->holders[h].host = new_host;
+        }
+    }
+    for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) {
+        KernelChannelSlot *slot = &area->slots[i];
+        if (slot->state != KERNEL_SLOT_FREE && slot->sender == pid)
+            slot->sender_host = new_host;
+    }
+    kernel_channel_unlock(channels);
+}
+
+void kernel_channels_snapshot_save(SnapshotWriter *out, const KernelChannels *channels) {
+    if (!out || !channels || !channels->area) return;
+    const KernelChannelArea *area = channels->area;
+    snapshot_begin(out, SNAPSHOT_DARWIN_CHANNELS, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1));
+    snapshot_put_u64(out, area->sequence);
+    uint32_t active_ch = 0;
+    for (unsigned i = 0; i < KERNEL_CHANNELS; ++i)
+        if (atomic_load_explicit(&area->channels[i].state, memory_order_relaxed) != KERNEL_CHANNEL_FREE)
+            ++active_ch;
+    snapshot_put_u32(out, active_ch);
+    for (unsigned i = 0; i < KERNEL_CHANNELS; ++i) {
+        const KernelChannel *ch = &area->channels[i];
+        uint32_t st = atomic_load_explicit(&ch->state, memory_order_relaxed);
+        if (st == KERNEL_CHANNEL_FREE) continue;
+        snapshot_put_u32(out, i);
+        snapshot_put_u32(out, st);
+        snapshot_put_u32(out, ch->generation);
+        snapshot_put_u32(out, atomic_load_explicit(&ch->queued_count, memory_order_relaxed));
+        snapshot_put_u32(out, atomic_load_explicit(&ch->send_count, memory_order_relaxed));
+        snapshot_put_u32(out, atomic_load_explicit(&ch->make_send_count, memory_order_relaxed));
+        snapshot_put_u32(out, ch->references);
+        snapshot_put_u32(out, (uint32_t)ch->shut_error);
+        snapshot_put_u32(out, ch->receive_in);
+        snapshot_put_u32(out, ch->backup);
+        snapshot_put_u32(out, ch->backup_length);
+        snapshot_put_u32(out, ch->pending_backups);
+        snapshot_put_u64(out, ch->backup_sequence);
+        if (ch->backup_length && ch->backup_length <= KERNEL_CHANNEL_BACKUP_MAX)
+            snapshot_put_bytes(out, ch->backup_message, ch->backup_length);
+        uint32_t hcount = 0;
+        for (unsigned h = 0; h < KERNEL_CHANNEL_HOLDERS; ++h)
+            if (ch->holders[h].pid > 0 && ch->holders[h].count > 0) ++hcount;
+        snapshot_put_u32(out, hcount);
+        for (unsigned h = 0; h < KERNEL_CHANNEL_HOLDERS; ++h) {
+            if (ch->holders[h].pid > 0 && ch->holders[h].count > 0) {
+                snapshot_put_u32(out, (uint32_t)ch->holders[h].pid);
+                snapshot_put_u32(out, ch->holders[h].count);
+            }
+        }
+    }
+    uint32_t active_slots = 0;
+    for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i)
+        if (area->slots[i].state != KERNEL_SLOT_FREE) ++active_slots;
+    snapshot_put_u32(out, active_slots);
+    for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) {
+        const KernelChannelSlot *s = &area->slots[i];
+        if (s->state == KERNEL_SLOT_FREE) continue;
+        snapshot_put_u32(out, i);
+        snapshot_put_u32(out, s->state);
+        snapshot_put_u32(out, s->channel);
+        snapshot_put_u64(out, s->id);
+        snapshot_put_u64(out, s->sequence);
+        snapshot_put_u32(out, s->priority);
+        snapshot_put_u32(out, s->one_way);
+        snapshot_put_u32(out, (uint32_t)s->sender);
+        snapshot_put_u32(out, s->abandoned);
+        snapshot_put_u32(out, s->length);
+        snapshot_put_u32(out, (uint32_t)s->error);
+        if (channels->payloads && s->length && s->length <= KERNEL_CHANNEL_PAYLOAD)
+            snapshot_put_bytes(out, channels->payloads->bytes[i], s->length);
+    }
+    snapshot_end(out);
+}
+
+int kernel_channels_snapshot_restore(SnapshotReader *in, KernelChannels *channels) {
+    if (!in || !channels || !channels->area) return 0;
+    KernelChannelArea *area = channels->area;
+    area->sequence = snapshot_get_u64(in);
+    uint32_t active_ch = snapshot_get_u32(in);
+    if (active_ch > KERNEL_CHANNELS) return -LINUX_EINVAL;
+    for (uint32_t n = 0; n < active_ch; ++n) {
+        uint32_t idx = snapshot_get_u32(in);
+        if (idx >= KERNEL_CHANNELS || in->error) return -LINUX_EINVAL;
+        KernelChannel *ch = &area->channels[idx];
+        memset(ch, 0, sizeof(*ch));
+        atomic_store_explicit(&ch->state, snapshot_get_u32(in), memory_order_relaxed);
+        ch->generation = snapshot_get_u32(in);
+        atomic_store_explicit(&ch->queued_count, snapshot_get_u32(in), memory_order_relaxed);
+        atomic_store_explicit(&ch->send_count, snapshot_get_u32(in), memory_order_relaxed);
+        atomic_store_explicit(&ch->make_send_count, snapshot_get_u32(in), memory_order_relaxed);
+        ch->references = snapshot_get_u32(in);
+        ch->shut_error = (int32_t)snapshot_get_u32(in);
+        ch->receive_in = snapshot_get_u32(in);
+        ch->backup = snapshot_get_u32(in);
+        ch->backup_length = snapshot_get_u32(in);
+        ch->pending_backups = snapshot_get_u32(in);
+        ch->backup_sequence = snapshot_get_u64(in);
+        if (ch->backup_length > KERNEL_CHANNEL_BACKUP_MAX) return -LINUX_EINVAL;
+        if (ch->backup_length) snapshot_get_bytes(in, ch->backup_message, ch->backup_length);
+        uint32_t hcount = snapshot_get_u32(in);
+        if (hcount > KERNEL_CHANNEL_HOLDERS) return -LINUX_EINVAL;
+        for (uint32_t h = 0; h < hcount; ++h) {
+            ch->holders[h].pid = (int32_t)snapshot_get_u32(in);
+            ch->holders[h].count = snapshot_get_u32(in);
+            ch->holders[h].host = 0; // rebound on member restore barrier
+        }
+    }
+    uint32_t active_slots = snapshot_get_u32(in);
+    if (active_slots > KERNEL_CHANNEL_SLOTS) return -LINUX_EINVAL;
+    atomic_store_explicit(&area->used_slots, active_slots, memory_order_relaxed);
+    for (uint32_t n = 0; n < active_slots; ++n) {
+        uint32_t idx = snapshot_get_u32(in);
+        if (idx >= KERNEL_CHANNEL_SLOTS || in->error) return -LINUX_EINVAL;
+        KernelChannelSlot *s = &area->slots[idx];
+        memset(s, 0, sizeof(*s));
+        s->state = snapshot_get_u32(in);
+        s->channel = snapshot_get_u32(in);
+        s->id = snapshot_get_u64(in);
+        s->sequence = snapshot_get_u64(in);
+        s->priority = snapshot_get_u32(in);
+        s->one_way = snapshot_get_u32(in);
+        s->sender = (int32_t)snapshot_get_u32(in);
+        s->abandoned = snapshot_get_u32(in);
+        s->length = snapshot_get_u32(in);
+        s->error = (int32_t)snapshot_get_u32(in);
+        if (s->length > KERNEL_CHANNEL_PAYLOAD) return -LINUX_EINVAL;
+        if (s->length && channels->payloads)
+            snapshot_get_bytes(in, channels->payloads->bytes[idx], s->length);
+        else if (s->length) {
+            uint8_t discard[256];
+            uint32_t rem = s->length;
+            while (rem && !in->error) {
+                uint32_t n = rem < sizeof(discard) ? rem : (uint32_t)sizeof(discard);
+                snapshot_get_bytes(in, discard, n);
+                rem -= n;
+            }
+        }
+    }
+    atomic_fetch_add_explicit(&area->activity_seq, 1, memory_order_release);
+    atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);
+    for (unsigned b = 0; b < KERNEL_CHANNEL_PID_BUCKETS; ++b)
+        atomic_fetch_add_explicit(&area->pid_activity_seq[b], 1, memory_order_release);
+    return in->error;
 }
 
 int kernel_channel_can_send(const KernelChannels *channels, uint32_t handle) {

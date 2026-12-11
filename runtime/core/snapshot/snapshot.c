@@ -2,6 +2,7 @@
 
 #include "core/snapshot/snapshot.h"
 #include "core/snapshot/lazy.h"
+#include "core/task/darwin_syscall.h"
 #include "core/util/sha256.h"
 #include "core/task/seccomp.h"
 #include "core/fs/dcache.h"
@@ -1499,6 +1500,10 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (!error) error = put_mounts(save, out);
     if (!error) error = put_files(save, out);
     if (!error) error = put_threads(save, out);
+    if (!error && save->session_member != SNAPSHOT_SESSION_PEER && process->darwin.channels)
+        kernel_channels_snapshot_save(out, process->darwin.channels);
+    if (!error && (process->darwin.shared_cache_base || process->darwin.port_slots || process->darwin.workqueue.opened))
+        kernel_darwin_snapshot_save(out, process);
     if (!error && save->extra_save) {
         error = save->extra_save(save->host, out);
         if (error && !save->message[0]) FAIL(save, error, "cannot save extra worker state");
@@ -2711,6 +2716,24 @@ static int restore_cold_blob(KernelSnapshotRestore *restore, RestoreState *state
     return 0;
 }
 
+static int restore_darwin_process(KernelSnapshotRestore *restore, RestoreState *state, unsigned version,
+                                  SnapshotReader *in) {
+    (void)state;
+    if (version != 1) return -LINUX_ENOTSUP;
+    return kernel_darwin_snapshot_restore(in, restore->process);
+}
+
+static int restore_darwin_channels(KernelSnapshotRestore *restore, RestoreState *state, unsigned version,
+                                   SnapshotReader *in) {
+    (void)state;
+    if (version != 1) return -LINUX_ENOTSUP;
+    if (!restore->process || !restore->process->instance) return 0;
+    KernelChannels *channels = restore->process->darwin.channels
+                                   ? restore->process->darwin.channels
+                                   : restore->process->instance->channels;
+    return channels ? kernel_channels_snapshot_restore(in, channels) : 0;
+}
+
 static const struct {
     uint32_t type;
     uint32_t version;
@@ -2740,6 +2763,8 @@ static const struct {
     {SNAPSHOT_FILE_LOCK, 0, "file locks", restore_file_lock},
     {SNAPSHOT_LAZY_TOC, 0, "lazy TOC", restore_lazy_toc},
     {SNAPSHOT_COLD_BLOB, 0, "cold pages", restore_cold_blob},
+    {SNAPSHOT_DARWIN_PROCESS, 1, "darwin process", restore_darwin_process},
+    {SNAPSHOT_DARWIN_CHANNELS, 1, "darwin channels", restore_darwin_channels},
 };
 
 static int section_index(uint32_t type) {

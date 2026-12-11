@@ -1,5 +1,6 @@
 #include "instance.h"
 #include "../posix/ipc.h"
+#include "checkpoint_channel.h"
 #include "instance_control.h"
 #include "instance_jobs.h"
 #include "instance_service.h"
@@ -12,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,7 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { START = 1, STOP = 2, CAMERA_ATTACH = 3, CAMERA_DETACH = 4, MEMBER_LIMIT = 64 };
+enum { START = 1, STOP = 2, CAMERA_ATTACH = 3, CAMERA_DETACH = 4, MEMBER_LIMIT = 256 };
 // A start's descriptors: the reply's, the start record's and the three standard streams, then, as
 // DarwinInstanceRequest.options says, the snapshot it restores (WORKER_RESTORE_FD), the stream and
 // gate of its snapshots (WORKER_CHECKPOINT_FD, WORKER_CHECKPOINT_CONTROL_FD), and where it says it
@@ -322,7 +324,126 @@ static int start_member(Member *member, const char *worker, int broker, const in
     return error;
 }
 
-static void request_member(int control, const char *worker, int broker, Member *members, int *stop, InstanceJobs *jobs) {
+typedef struct {
+    int gate;   // supervisor end of launchd's WORKER_CHECKPOINT_CONTROL_FD
+    int stream; // supervisor end of launchd's WORKER_CHECKPOINT_FD
+    pthread_mutex_t lock;
+} BootSnapshot;
+
+typedef struct {
+    BootSnapshot *snap;
+    int reply_fd;
+    int out_fd;
+    uint32_t options;
+} DarwinSnapshotTask;
+
+static int write_all_exact(int fd, const void *buf, size_t len) {
+    const unsigned char *p = buf;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return errno;
+        }
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static void *darwin_snapshot_thread(void *opaque) {
+    DarwinSnapshotTask *task = opaque;
+    DarwinInstanceSnapshotReply reply = {0};
+    BootSnapshot *snap = task->snap;
+    pthread_mutex_lock(&snap->lock);
+    if (snap->gate < 0 || snap->stream < 0) {
+        reply.error = ENOTSUP;
+        snprintf(reply.message, sizeof(reply.message), "boot-darwin snapshot channel not available");
+    } else {
+        const char save = CHECKPOINT_SAVE_SAME_CPU;
+        if (checkpoint_channel_send(snap->gate, &save, 1)) {
+            reply.error = ESRCH;
+            snprintf(reply.message, sizeof(reply.message), "launchd worker is not running");
+        } else {
+            unsigned char *buffer = malloc(1 << 16);
+            int write_err = buffer ? 0 : ENOMEM;
+            int emitted = 0;
+            uint32_t length = 0;
+            for (;;) {
+                if (checkpoint_channel_read(snap->stream, &length, sizeof(length))) {
+                    reply.error = EPIPE;
+                    snprintf(reply.message, sizeof(reply.message), "snapshot stream closed prematurely");
+                    break;
+                }
+                if (!length || length == CHECKPOINT_STREAM_CANCEL) break;
+                while (length) {
+                    size_t count = length < (1u << 16) ? length : (1u << 16);
+                    if (buffer) {
+                        if (checkpoint_channel_read(snap->stream, buffer, count)) {
+                            reply.error = EPIPE;
+                            snprintf(reply.message, sizeof(reply.message), "snapshot stream truncated");
+                            break;
+                        }
+                        if (!write_err) write_err = write_all_exact(task->out_fd, buffer, count);
+                    } else {
+                        unsigned char scratch[256];
+                        size_t chunk = count < sizeof(scratch) ? count : sizeof(scratch);
+                        if (checkpoint_channel_read(snap->stream, scratch, chunk)) {
+                            reply.error = EPIPE;
+                            break;
+                        }
+                        count = chunk;
+                    }
+                    reply.bytes += count;
+                    emitted = 1;
+                    length -= (uint32_t)count;
+                }
+                if (reply.error) break;
+            }
+            free(buffer);
+            if (!reply.error && length == CHECKPOINT_STREAM_CANCEL) {
+                uint32_t size = 0;
+                char why[CHECKPOINT_REASON_MAX + 1] = "";
+                if (checkpoint_channel_read(snap->stream, &size, sizeof(size)) || size > CHECKPOINT_REASON_MAX ||
+                    checkpoint_channel_read(snap->stream, why, size)) {
+                    reply.error = EPIPE;
+                    snprintf(reply.message, sizeof(reply.message), "snapshot cancelled (stream error)");
+                } else {
+                    why[size] = '\0';
+                    reply.error = EAGAIN;
+                    snprintf(reply.message, sizeof(reply.message), "%s", why);
+                }
+            } else if (!reply.error) {
+                uint32_t status = (write_err || !emitted) ? (uint32_t)(write_err ? write_err : EIO) : 0;
+                if (checkpoint_channel_send(snap->stream, &status, sizeof(status))) {
+                    reply.error = EPIPE;
+                    snprintf(reply.message, sizeof(reply.message), "failed to acknowledge snapshot stream");
+                } else if (status) {
+                    reply.error = (int32_t)status;
+                    snprintf(reply.message, sizeof(reply.message), "failed writing snapshot output");
+                } else {
+                    char ready = 0;
+                    if (checkpoint_channel_read(snap->gate, &ready, 1) || ready != CHECKPOINT_READY) {
+                        reply.error = EPROTO;
+                        snprintf(reply.message, sizeof(reply.message), "unexpected checkpoint gate reply");
+                    } else {
+                        const char decision = (task->options & DARWIN_SNAPSHOT_STOP) ? CHECKPOINT_COMMIT : CHECKPOINT_ABORT;
+                        (void)checkpoint_channel_send(snap->gate, &decision, 1);
+                    }
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&snap->lock);
+    (void)write_all_exact(task->reply_fd, &reply, sizeof(reply));
+    close(task->out_fd);
+    close(task->reply_fd);
+    free(task);
+    return NULL;
+}
+
+static void request_member(int control, const char *worker, int broker, Member *members, int *stop,
+                           InstanceJobs *jobs, BootSnapshot *snap) {
     union {
         DarwinInstanceRequest request;
         DarwinInstanceFrameRequest frame;
@@ -401,6 +522,38 @@ static void request_member(int control, const char *worker, int broker, Member *
     }
     int error = EINVAL;
     if (size == sizeof(request) && request.magic == DARWIN_INSTANCE_MAGIC) {
+        if (request.operation == DARWIN_INSTANCE_SNAPSHOT && count == 2 && !(request.options & ~DARWIN_SNAPSHOT_STOP)) {
+            DarwinSnapshotTask *task = calloc(1, sizeof(*task));
+            if (!task || !snap || snap->gate < 0) {
+                free(task);
+                DarwinInstanceSnapshotReply reply = {.error = snap && snap->gate >= 0 ? ENOMEM : ENOTSUP};
+                snprintf(reply.message, sizeof(reply.message), "%s",
+                         snap && snap->gate >= 0 ? "out of memory" : "snapshot only supported on boot-darwin instances");
+                (void)write_all_exact(fds[0], &reply, sizeof(reply));
+                close(fds[0]);
+                close(fds[1]);
+                return;
+            }
+            task->snap = snap;
+            task->reply_fd = fds[0];
+            task->out_fd = fds[1];
+            task->options = request.options;
+            pthread_t th;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            int perr = pthread_create(&th, &attr, darwin_snapshot_thread, task);
+            pthread_attr_destroy(&attr);
+            if (perr) {
+                DarwinInstanceSnapshotReply reply = {.error = perr};
+                snprintf(reply.message, sizeof(reply.message), "cannot start snapshot thread");
+                (void)write_all_exact(fds[0], &reply, sizeof(reply));
+                close(fds[0]);
+                close(fds[1]);
+                free(task);
+            }
+            return;
+        }
         if (request.operation == STOP && count == 1 && !request.options) {
             *stop = fds[0];
             return;
@@ -465,10 +618,61 @@ static void terminate_members(Member *members) {
     }
 }
 
+static int start_boot_worker(Member *member, const char *worker, int broker, const WorkerStart *start,
+                             const int streams[3], const StartFds *optional, InstanceJobs *jobs) {
+    char *record = NULL;
+    size_t record_size = 0;
+    if (worker_start_encode(start, &record, &record_size)) return ENOMEM;
+    FILE *file = tmpfile();
+    if (!file) {
+        int err = errno;
+        free(record);
+        return err;
+    }
+    int error = 0;
+    if (fwrite(record, 1, record_size, file) != record_size || fflush(file)) {
+        error = errno;
+    } else {
+        int init_fds[START_BASE_FDS] = {-1, fileno(file), streams[0], streams[1], streams[2]};
+        error = start_member(member, worker, broker, init_fds, optional, jobs);
+    }
+    fclose(file);
+    free(record);
+    return error;
+}
+
+static int probe_session_file(int fd, uint32_t *out_count, uint32_t out_pids[SNAPSHOT_SESSION_LIMIT]) {
+    struct stat st;
+    if (fstat(fd, &st)) return errno;
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0) return EINVAL;
+    size_t size = (size_t)st.st_size;
+    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (data == MAP_FAILED) return errno;
+    SnapshotSession *session = calloc(1, sizeof(*session));
+    if (!session) {
+        munmap(data, size);
+        return ENOMEM;
+    }
+    int is_session = snapshot_session_read(data, size, session);
+    int err = 0;
+    if (is_session == 1 && session->members > 0 && session->members <= SNAPSHOT_SESSION_LIMIT) {
+        *out_count = session->members;
+        for (uint32_t i = 0; i < session->members; ++i) out_pids[i] = session->member[i].pid;
+    } else if (is_session == 0) {
+        *out_count = 1;
+        out_pids[0] = 1;
+    } else {
+        err = EINVAL;
+    }
+    free(session);
+    munmap(data, size);
+    return err;
+}
+
 // The supervisor: the instance's service (instance_service.h) in this process, and the workers it
 // starts as the instance's members, each a host process of its own.
-int instance_serve(const char *worker, const RootfsConfig *rootfs, const InstanceSettings *settings,
-                   const char *path) {
+static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, const InstanceSettings *settings,
+                             const char *path, const char *restore_path, int restore_lazy) {
     int boot_darwin = rootfs->boot_darwin;
     int external_darwin_root = rootfs->external_darwin_root;
     InstanceService service;
@@ -494,32 +698,61 @@ int instance_serve(const char *worker, const RootfsConfig *rootfs, const Instanc
                    sigaction(SIGCHLD, &child_signal, NULL))) error = errno;
     if (!error && path && (control = darwin_instance_control_socket(path, 1)) < 0) error = errno;
     Member members[MEMBER_LIMIT] = {0};
+    int boot_gate[2] = {-1, -1}, boot_stream[2] = {-1, -1};
+    BootSnapshot boot_snap = {.gate = -1, .stream = -1, .lock = PTHREAD_MUTEX_INITIALIZER};
+    int restore_fd = -1;
     if (!error && boot_darwin && !interrupted) {
+        if (!socketpair(AF_UNIX, SOCK_STREAM, 0, boot_gate) && !socketpair(AF_UNIX, SOCK_STREAM, 0, boot_stream)) {
+            for (int i = 0; i < 2; ++i) {
+                fcntl(boot_gate[i], F_SETFD, FD_CLOEXEC);
+                fcntl(boot_stream[i], F_SETFD, FD_CLOEXEC);
+            }
+            int enabled = 1;
+            setsockopt(boot_gate[0], SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+            setsockopt(boot_stream[0], SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+            boot_snap.gate = boot_gate[0];
+            boot_snap.stream = boot_stream[0];
+        }
         int streams[] = {-1, -1, -1};
         for (int fd = 0; fd < 3; ++fd)
             if (fcntl(fd, F_GETFD) >= 0) streams[fd] = fd;
-        const char *argv_init[] = {"/sbin/launchd"};
-        WorkerStart start = {.argv = {.items = argv_init, .count = 1}, .user = "0:0", .allow_setuid = true};
-        char *record = NULL;
-        size_t record_size = 0;
-        if (worker_start_encode(&start, &record, &record_size)) {
-            error = ENOMEM;
-        } else {
-            FILE *file = tmpfile();
-            if (!file) {
+        if (restore_path) {
+            restore_fd = open(restore_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (restore_fd < 0) {
                 error = errno;
             } else {
-                if (fwrite(record, 1, record_size, file) != record_size || fflush(file)) {
-                    error = errno;
-                } else {
-                    int init_fds[START_BASE_FDS] = {-1, fileno(file), streams[0], streams[1], streams[2]};
-                    StartFds none = {-1, -1, -1, -1, 0};
-                    error = start_member(&members[0], worker, service.broker[1], init_fds, &none, &service.jobs);
+                uint32_t member_count = 0;
+                uint32_t member_pids[SNAPSHOT_SESSION_LIMIT] = {0};
+                error = probe_session_file(restore_fd, &member_count, member_pids);
+                if (!error && member_count > MEMBER_LIMIT) error = E2BIG;
+                for (uint32_t i = 0; !error && i < member_count; ++i) {
+                    WorkerStart start = {
+                        .user = "0:0",
+                        .allow_setuid = true,
+                        .restore = true,
+                        .restore_lazy = restore_lazy != 0,
+                        .restore_member = i,
+                        .restore_member_count = member_count,
+                        .restore_member_pid = member_pids[i],
+                    };
+                    StartFds opt = {
+                        .restore = restore_fd,
+                        .stream = i == 0 ? boot_stream[1] : -1,
+                        .gate = i == 0 ? boot_gate[1] : -1,
+                        .ready = -1,
+                        .restore_remote = 0,
+                    };
+                    error = start_boot_worker(&members[i], worker, service.broker[1], &start, streams, &opt, &service.jobs);
                 }
-                fclose(file);
             }
-            free(record);
+        } else {
+            const char *argv_init[] = {"/sbin/launchd"};
+            WorkerStart start = {.argv = {.items = argv_init, .count = 1}, .user = "0:0", .allow_setuid = true};
+            StartFds opt = {.restore = -1, .stream = boot_stream[1], .gate = boot_gate[1], .ready = -1, .restore_remote = 0};
+            error = start_boot_worker(&members[0], worker, service.broker[1], &start, streams, &opt, &service.jobs);
         }
+        if (boot_gate[1] >= 0) { close(boot_gate[1]); boot_gate[1] = -1; }
+        if (boot_stream[1] >= 0) { close(boot_stream[1]); boot_stream[1] = -1; }
     }
     int boot_status = -1;
     static struct pollfd pollers[2 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS];
@@ -529,13 +762,17 @@ int instance_serve(const char *worker, const RootfsConfig *rootfs, const Instanc
         if (poll(pollers, (nfds_t)(1 + count), 20) < 0 && errno != EINTR) { error = errno; break; }
         instance_service_step(&service, pollers + 1, count);
         if (pollers[0].revents & POLLIN)
-            request_member(control, worker, service.broker[1], members, &stop, &service.jobs);
+            request_member(control, worker, service.broker[1], members, &stop, &service.jobs,
+                           boot_darwin ? &boot_snap : NULL);
         for (size_t i = 0; i < MEMBER_LIMIT; ++i) {
             int code = reap_finished(&members[i]);
             if (boot_darwin && i == 0) boot_status = code;
         }
     }
     if (control >= 0) close(control);
+    if (boot_gate[0] >= 0) close(boot_gate[0]);
+    if (boot_stream[0] >= 0) close(boot_stream[0]);
+    if (restore_fd >= 0) close(restore_fd);
     terminate_members(members);
     if (control >= 0) unlink(path);
     instance_service_destroy(&service);
@@ -545,6 +782,11 @@ int instance_serve(const char *worker, const RootfsConfig *rootfs, const Instanc
     return 0;
 }
 
+int instance_serve(const char *worker, const RootfsConfig *rootfs, const InstanceSettings *settings,
+                   const char *path) {
+    return instance_serve_ex(worker, rootfs, settings, path, NULL, 0);
+}
+
 int instance_boot_darwin(const char *worker, const char *rootfs, const char *control) {
     RootfsConfig config = {
         .mounts = {{.host = rootfs, .guest = "/", .flags = 0}},
@@ -552,5 +794,16 @@ int instance_boot_darwin(const char *worker, const char *rootfs, const char *con
         .boot_darwin = 1,
         .external_darwin_root = 1,
     };
-    return instance_serve(worker, &config, NULL, control);
+    return instance_serve_ex(worker, &config, NULL, control, NULL, 0);
+}
+
+int instance_boot_darwin_restore(const char *worker, const char *rootfs, const char *control,
+                                 const char *restore_path, int restore_lazy) {
+    RootfsConfig config = {
+        .mounts = {{.host = rootfs, .guest = "/", .flags = 0}},
+        .count = 1,
+        .boot_darwin = 1,
+        .external_darwin_root = 1,
+    };
+    return instance_serve_ex(worker, &config, NULL, control, restore_path, restore_lazy);
 }

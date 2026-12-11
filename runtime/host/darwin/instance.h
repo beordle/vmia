@@ -24,6 +24,8 @@ typedef struct {
 int instance_serve(const char *worker, const RootfsConfig *rootfs, const InstanceSettings *settings,
                    const char *control);
 int instance_boot_darwin(const char *worker, const char *rootfs, const char *control);
+int instance_boot_darwin_restore(const char *worker, const char *rootfs, const char *control,
+                                 const char *restore_path, int restore_lazy);
 
 // A member that restores a snapshot, or can be snapshotted (the first process of an instance with a
 // name), or both.

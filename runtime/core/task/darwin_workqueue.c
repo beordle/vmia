@@ -1345,3 +1345,27 @@ int64_t kernel_darwin_workqueue(KernelTask *task, const DarwinHost *darwin,
     default: return -LINUX_EOPNOTSUPP;
     }
 }
+
+void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue) {
+    if (!queue) return;
+    memset(queue->event_hash, 0, sizeof(queue->event_hash));
+    memset(queue->mach_hash, 0, sizeof(queue->mach_hash));
+    memset(queue->pending_bits, 0, sizeof(queue->pending_bits));
+    memset(queue->timer_bits, 0, sizeof(queue->timer_bits));
+    memset(queue->proc_watch_bits, 0, sizeof(queue->proc_watch_bits));
+    queue->event_high_water = 0;
+    queue->free_count = 0;
+    queue->event_manager_dispatching = 0;
+    for (size_t i = 0; i < DARWIN_WORKQ_WORKLOOPS_MAX; ++i)
+        queue->workloops[i].event_count = 0;
+    for (size_t i = 0; i < DARWIN_WORKQ_EVENTS_MAX; ++i) {
+        DarwinWorkqueueEvent *slot = &queue->events[i];
+        if (!slot->event.filter) continue;
+        slot->dispatching = 0; // no mid-spawn worker across snapshot
+        event_index_add(queue, slot, 1);
+    }
+    for (size_t i = 0; i < queue->event_high_water; ++i) {
+        if (!queue->events[i].event.filter && queue->free_count < DARWIN_WORKQ_EVENTS_MAX)
+            queue->free_slots[queue->free_count++] = (uint16_t)i;
+    }
+}
