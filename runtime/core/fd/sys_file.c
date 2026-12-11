@@ -1880,11 +1880,13 @@ static int lock_in_core(KernelFiles *files, KernelProcess *process, const GuestF
     return result;
 }
 
-// F_GETLK, F_SETLK, F_SETLKW and their F_OFD_ forms, with the struct flock at `address`.
-static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int fd, int flags,
-                              int command, uint64_t address) {
-    LinuxFlock request;
-    if (get(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
+// F_GETLK, F_SETLK, F_SETLKW and their F_OFD_ forms, operating on a host-memory LinuxFlock.
+int64_t kernel_files_fcntl_lock(KernelFiles *files, int fd, int command, LinuxFlock *lock) {
+    if (!files || !files->table || !lock) return -LINUX_EBADF;
+    const GuestFdResource *check = guest_fd_get(files->table, fd);
+    int flags = opened_file_flags(check);
+    if (flags < 0) return flags;
+    LinuxFlock request = *lock;
     int testing = command == LINUX_F_GETLK || command == LINUX_F_OFD_GETLK;
     if (request.type != LINUX_F_RDLCK && request.type != LINUX_F_WRLCK && request.type != LINUX_F_UNLCK)
         return -LINUX_EINVAL;
@@ -1916,12 +1918,25 @@ static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int
     guest_file_release(file);
     if (result || !testing) return result;
     if (answer.type == LINUX_F_UNLCK) {
-        // With no conflict, Linux returns the original request with only l_type changed.
         request.type = LINUX_F_UNLCK;
-        return put(memory, address, &request, sizeof(request));
+        *lock = request;
+        return 0;
     }
     if (!instance_pid && answer.pid > 0) answer.pid = kernel_pid_of_host(answer.pid);
-    return put(memory, address, &answer, sizeof(answer));
+    *lock = answer;
+    return 0;
+}
+
+// F_GETLK, F_SETLK, F_SETLKW and their F_OFD_ forms, with the struct flock at `address`.
+static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int fd, int flags,
+                              int command, uint64_t address) {
+    (void)flags;
+    LinuxFlock request;
+    if (get(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
+    int64_t result = kernel_files_fcntl_lock(files, fd, command, &request);
+    int testing = command == LINUX_F_GETLK || command == LINUX_F_OFD_GETLK;
+    if (result || !testing) return result;
+    return put(memory, address, &request, sizeof(request));
 }
 
 // ---- Locks a snapshot saves ----------------------------------------------------------------------

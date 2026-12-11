@@ -1,6 +1,8 @@
 #include "core/task/darwin_workqueue.h"
 #include "core/linux_errno.h"
 #include "core/event/waiter.h"
+#include "core/fd/fd_table.h"
+#include "core/fd/files.h"
 #include "core/mm/mm.h"
 #include "core/task/task.h"
 #include "core/task/sys_cred.h"
@@ -28,6 +30,7 @@ enum {
     WORKQ_MAX_EVENTS = 16,
     KEVENT_IMMEDIATE = 1, KEVENT_ERROR_EVENTS = 2, KEVENT_STACK_DATA = 8, KEVENT_WORKQ = 0x20,
     KEVENT_WORKLOOP = 0x400, KEVENT_MUST_EXIST = 0x20000, KEVENT_MUST_NOT_EXIST = 0x40000,
+    EVFILT_READ = -1, EVFILT_WRITE = -2,
     EVFILT_PROC = -5, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_USER = -10, EVFILT_MEMORYSTATUS = -14, EVFILT_WORKLOOP = -17,
     MEMORY_PRESSURE_NOTES = 7,
     EV_ADD = 1, EV_DELETE = 2, EV_ENABLE = 4, EV_DISABLE = 8, EV_ONESHOT = 0x10, EV_CLEAR = 0x20,
@@ -254,6 +257,10 @@ static inline void wq_sync_slot_bits(DarwinWorkqueue *queue, const DarwinWorkque
     else queue->timer_bits[w] &= ~m;
     if (slot->event.filter && slot->process_watch) queue->proc_watch_bits[w] |= m;
     else queue->proc_watch_bits[w] &= ~m;
+    if ((slot->event.filter == EVFILT_READ || slot->event.filter == EVFILT_WRITE) && slot->enabled)
+        queue->fd_watch_bits[w] |= m;
+    else
+        queue->fd_watch_bits[w] &= ~m;
 }
 
 static inline void wq_set_pending(DarwinWorkqueue *queue, DarwinWorkqueueEvent *slot, unsigned val) {
@@ -415,12 +422,35 @@ static void refresh_timer(DarwinWorkqueue *queue, DarwinWorkqueueEvent *event, i
     }
 }
 
+static void refresh_fd_watch(KernelProcess *process, DarwinWorkqueueEvent *slot) {
+    if ((slot->event.filter != EVFILT_READ && slot->event.filter != EVFILT_WRITE) ||
+        !slot->enabled || slot->pending || !process->files || !process->files->table) return;
+    const GuestFdResource *res = guest_fd_get(process->files->table, (int)slot->event.ident);
+    if (!res) {
+        slot->event.flags |= EV_EOF;
+        slot->event.data = 0;
+        wq_set_pending(&process->darwin.workqueue, slot, 1);
+        return;
+    }
+    uint32_t mask = (res->ops && res->ops->poll_mask) ? res->ops->poll_mask(res->metadata) : GUEST_EVENT_IN | GUEST_EVENT_OUT;
+    int ready = slot->event.filter == EVFILT_READ
+                    ? (mask & (GUEST_EVENT_IN | GUEST_EVENT_HUP | GUEST_EVENT_ERR)) != 0
+                    : (mask & (GUEST_EVENT_OUT | GUEST_EVENT_HUP | GUEST_EVENT_ERR)) != 0;
+    if (ready) {
+        slot->event.data = 1;
+        if (mask & GUEST_EVENT_HUP) slot->event.flags |= EV_EOF;
+        wq_set_pending(&process->darwin.workqueue, slot, 1);
+    }
+}
+
 static int64_t next_timer_deadline(const KernelProcess *process) {
     const DarwinWorkqueue *queue = &process->darwin.workqueue;
     int64_t earliest = -1;
+    int has_fd_watch = 0;
     size_t max_w = (queue->event_high_water + 63) >> 6;
     if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
     for (size_t w = 0; w < max_w; ++w) {
+        if (queue->fd_watch_bits[w]) has_fd_watch = 1;
         uint64_t bits = queue->timer_bits[w];
         while (bits) {
             unsigned bit = (unsigned)__builtin_ctzll(bits);
@@ -430,6 +460,10 @@ static int64_t next_timer_deadline(const KernelProcess *process) {
             if (event->timer_deadline_ns > 0 && (earliest < 0 || event->timer_deadline_ns < earliest))
                 earliest = event->timer_deadline_ns;
         }
+    }
+    if (has_fd_watch) {
+        int64_t poll_at = kernel_clock_monotonic_ns() + 20000000LL; // 20ms FD readiness poll
+        if (earliest < 0 || poll_at < earliest) earliest = poll_at;
     }
     return earliest;
 }
@@ -511,6 +545,14 @@ static DarwinWorkqueueEvent *pending_event(KernelProcess *process) {
             unsigned bit = (unsigned)__builtin_ctzll(bits);
             bits &= bits - 1;
             refresh_timer(queue, &queue->events[(w << 6) | bit], now_mono);
+        }
+    }
+    for (size_t w = 0; w < max_w; ++w) {
+        uint64_t bits = queue->fd_watch_bits[w];
+        while (bits) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            refresh_fd_watch(process, &queue->events[(w << 6) | bit]);
         }
     }
     int mgr_busy = queue->event_manager_dispatching > 0;
@@ -922,6 +964,12 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         event.flags |= EV_CLEAR;
     } else if (event.filter == EVFILT_TIMER) {
         event.flags |= EV_CLEAR;
+    } else if (event.filter == EVFILT_READ || event.filter == EVFILT_WRITE) {
+        if (event.ident > INT32_MAX) return -LINUX_EBADF;
+        if (!(event.flags & EV_DELETE) &&
+            (!task->process->files || !task->process->files->table ||
+             !guest_fd_get(task->process->files->table, (int)event.ident)))
+            return -LINUX_EBADF;
     } else if (event.filter != EVFILT_USER && event.filter != EVFILT_MEMORYSTATUS) {
         return -LINUX_EOPNOTSUPP;
     }
@@ -975,6 +1023,10 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
     }
     if (event.filter == EVFILT_PROC) {
         refresh_process_watch(task->process, found);
+        return 0;
+    }
+    if (event.filter == EVFILT_READ || event.filter == EVFILT_WRITE) {
+        refresh_fd_watch(task->process, found);
         return 0;
     }
     if (event.filter == EVFILT_MEMORYSTATUS) {

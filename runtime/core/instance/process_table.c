@@ -2620,9 +2620,11 @@ int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid,
     if (!table) return -LINUX_EOPNOTSUPP;
     if (size > KERNEL_DARWIN_SANDBOX_BYTES) return -LINUX_E2BIG;
     KernelPidTable *records = table->records;
+    if (!records->darwin_sandbox_schema) return 0;
     DarwinSandboxProfile profile;
     int result = darwin_sandbox_profile_decode(bytes, size, &profile);
     if (!result) result = darwin_sandbox_check_guest_profile(&profile, records->darwin_sandbox_schema);
+    if (result == -LINUX_EOPNOTSUPP && (records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED)) return 0;
     if (result) return result;
 
     lock(table);
@@ -2670,7 +2672,10 @@ void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, i
 
 int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
                                   uint32_t *status, KernelDarwinEntitlements *entitlements) {
-    enum { CS_VALID = 1, CS_ENTITLEMENTS_VALIDATED = 0x4000, CS_PLATFORM_BINARY = 0x04000000, CS_SIGNED = 0x20000000 };
+    enum {
+        CS_VALID = 1, CS_DYLD_PLATFORM = 0x200, CS_ENTITLEMENTS_VALIDATED = 0x4000,
+        CS_PLATFORM_BINARY = 0x04000000, CS_SIGNED = 0x20000000,
+    };
     if (!table) return -LINUX_ENOSYS;
     KernelPidTable *records = table->records;
     lock(table);
@@ -2679,7 +2684,9 @@ int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, 
     if (process && !process->exiting && (!version || version == kernel_darwin_process_version(process))) {
         const KernelDarwinEntitlements *source = &records->darwin_entitlements[process - records->records];
         if (status) {
-            *status = process->darwin_platform_binary ? CS_VALID | CS_SIGNED | CS_PLATFORM_BINARY : 0;
+            *status = process->darwin_platform_binary
+                          ? CS_VALID | CS_DYLD_PLATFORM | CS_SIGNED | CS_PLATFORM_BINARY
+                          : 0;
             if (*status && ((source->size && source->size <= sizeof(source->bytes)) ||
                             (source->xml_size && source->xml_size <= sizeof(source->xml_bytes))))
                 *status |= CS_ENTITLEMENTS_VALIDATED;

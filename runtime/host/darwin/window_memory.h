@@ -52,7 +52,9 @@ typedef struct DarwinGuestSpace {
     GuestWindowTables window; // a guest window's (an identity window's view is all zero)
     // The guest's addresses are [low, high); the loader's placements go down from `top` (the end of
     // the reservation or of a linear window, a chunked window's arena's), the next one below `next`.
-    uint64_t low, high, top, next;
+    // Optional kernel placement bounds [arena_low, arena_end) override [low, window.arena_end) for
+    // MmSpace (e.g. Darwin 64-bit __PAGEZERO at 4 GiB and lazy chunks up to commpage).
+    uint64_t low, high, top, next, arena_low, arena_end;
     // What made it, for another like it: a linear window's size, a chunked one's chunks and arena.
     uint64_t size, arena;
     unsigned shift;

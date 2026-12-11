@@ -433,6 +433,7 @@ enum {
     KERNEL_PID_TABLE_SETUID = 1, // execve honors set-user-ID bits (--allow-setuid)
     KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT = 2, // use Apple's network-root boot path for a broker-mounted root
     KERNEL_PID_TABLE_DARWIN_BOOT = 4, // this instance expects a Darwin PID 1
+    KERNEL_PID_TABLE_DARWIN_UNSANDBOXED = 8, // --unsandboxed: allow unmodeled macOS Seatbelt profiles as no-op
 };
 
 // A change a parent hears about: wake its waits (`events`), and send it `info` when `signal`.

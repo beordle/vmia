@@ -1041,15 +1041,17 @@ uint64_t kernel_channels_notify_seq(const KernelChannels *channels) {
                : 0;
 }
 
-int kernel_channel_held_by(const KernelChannels *channels, uint32_t handle, int32_t pid) {
-    if (!channels || !channels->area || !handle || pid <= 0) return 0;
+int32_t kernel_channel_receiver_pid(const KernelChannels *channels, uint32_t handle) {
+    if (!channels || !channels->area || !handle) return 0;
     uint32_t index = (handle & HANDLE_INDEX_MASK) - 1;
     if (index >= KERNEL_CHANNELS) return 0;
     const KernelChannel *ch = &channels->area->channels[index];
     if (ch->generation != (handle >> HANDLE_INDEX_BITS)) return 0;
-    for (unsigned h = 0; h < KERNEL_CHANNEL_HOLDERS; ++h)
-        if (ch->holders[h].pid == pid && ch->holders[h].count > 0) return 1;
-    return 0;
+    return ch->holders[0].count > 0 ? ch->holders[0].pid : 0;
+}
+
+int kernel_channel_held_by(const KernelChannels *channels, uint32_t handle, int32_t pid) {
+    return pid > 0 && kernel_channel_receiver_pid(channels, handle) == pid;
 }
 
 void kernel_channels_rebind_host(KernelChannels *channels, int32_t pid, int64_t new_host) {

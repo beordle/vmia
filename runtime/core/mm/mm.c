@@ -535,7 +535,7 @@ static int64_t place(const MmSpace *space, uint64_t hint, uint64_t low, uint64_t
     // taken: Windows has no room there, and the layout is the same on every host (mm.h).
     uint64_t span = size > UINT64_MAX - lead ? 0 : span_of(size + lead, alignment), at = hint & ~(alignment - 1);
     int shared = space->shared_low && at >= space->shared_low && at >= high;
-    int window = space->use_window_arena && at >= space->low;
+    int window = space->use_window_arena && at >= low;
     if (hint && span && (shared || window) && at <= space->high && span <= space->high - at &&
         find_free(space->memory, at, at + span, span, alignment) == at) {
         int error = take_new(&mapping, at + lead, size);

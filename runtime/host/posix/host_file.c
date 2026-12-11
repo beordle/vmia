@@ -1497,6 +1497,19 @@ static int file_backing(void *obj, int64_t *host_file, uint64_t *offset, uint64_
     return 0;
 }
 
+static int64_t file_getxattr(void *obj, const char *name, void *out, size_t size) {
+    const HostFile *file = obj;
+    if (file->fd < 0) return -LINUX_EBADF;
+    if (!name || !*name) return -LINUX_EINVAL;
+    if (!strncmp(name, "user.vmia.", sizeof("user.vmia.") - 1)) return -LINUX_ENODATA;
+#ifdef __APPLE__
+    ssize_t got = fgetxattr(file->fd, name, size ? out : NULL, size, 0, 0);
+#else
+    ssize_t got = fgetxattr(file->fd, name, size ? out : NULL, size);
+#endif
+    return got < 0 ? -linux_errno_from_posix(errno) : (int64_t)got;
+}
+
 const KernelFileOps host_file_ops = {
 #ifdef __linux__
     .reopen = reopen_pipe,
@@ -1527,6 +1540,7 @@ const KernelFileOps host_file_ops = {
     .time_granularity = file_time_granularity,
     .pipe_capacity = file_pipe_capacity,
     .statfs = file_statfs,
+    .getxattr = file_getxattr,
     .fsync = file_fsync,
     .chmod = file_chmod,
     .chown = file_chown,

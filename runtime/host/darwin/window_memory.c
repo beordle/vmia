@@ -222,6 +222,8 @@ void darwin_space_destroy(DarwinGuestSpace *space) {
 
 int darwin_space_forked(DarwinGuestSpace *child, const DarwinGuestSpace *parent) {
     child->next = parent->next;
+    child->arena_low = parent->arena_low;
+    child->arena_end = parent->arena_end;
     return darwin_advice_forked(&child->advice, &parent->advice);
 }
 
@@ -459,8 +461,10 @@ static const MmHost window_mm_host = {.map = window_map, .unmap = window_unmap, 
                                       .untouched = window_untouched};
 
 MmSpace darwin_space_mm(DarwinGuestSpace *space) {
+    uint64_t aend = space->arena_end ? space->arena_end
+                                     : (space->kind == DARWIN_SPACE_CHUNKED ? space->window.arena_end : 0);
     return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high, .use_window_arena = 1,
-                     .arena_end = space->kind == DARWIN_SPACE_CHUNKED ? space->window.arena_end : 0,
+                     .arena_low = space->arena_low, .arena_end = aend,
                      .host = &window_mm_host, .context = space};
 }
 

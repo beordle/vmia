@@ -379,6 +379,7 @@ abi/darwin/iokit.c
 abi/darwin/macho.c
 abi/darwin/cache.c
 core/gpu/gpu.c
+core/task/darwin_devices.c
 core/task/darwin_program.c
 core/task/darwin_surface.c
 core/task/darwin_syscall.c
@@ -666,6 +667,7 @@ third_party/mbedtls/library/sha512.c
 # (core/instance/launch.h), the supervisor, which holds the guest's host directories as DirFs
 # (host/darwin/rootfs.h), and the worker's start record.
 [macos-instance]
+host/darwin/darwin_trace.c
 host/darwin/launch.c
 host/darwin/sandbox.c
 host/darwin/worker_start.c
