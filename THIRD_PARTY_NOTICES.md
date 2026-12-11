@@ -1,10 +1,36 @@
 # Third-Party Notices
 
-VMIA vendors the following upstream components under `runtime/third_party/`. Each directory
-contains an `UPSTREAM.txt` with exact version, provenance, and license details.
+VMIA itself is licensed under the [MIT License](LICENSE).
 
-- **Mbed TLS** (`runtime/third_party/mbedtls/`) — Apache-2.0 OR GPL-2.0-or-later (used under Apache-2.0)
-- **Berkeley SoftFloat 3e** (`runtime/third_party/softfloat3/`) — BSD-3-Clause
-- **virglrenderer** (`runtime/third_party/virglrenderer/`) — MIT
-- **xterm.js** (`@xterm/xterm`, `@xterm/addon-fit`, `runtime/third_party/xterm/`) — MIT
-- **Zstandard** (`runtime/third_party/zstd/`) — BSD-3-Clause OR GPL-2.0-only (used under BSD-3-Clause)
+This repository vendors two distinct categories of third-party software:
+
+1. **Runtime vendored libraries (`runtime/third_party/`)** — compiled into or bundled with VMIA binaries/pages. Every runtime library is under a permissive license compatible with MIT (Apache-2.0, BSD-3-Clause, or MIT).
+2. **External conformance test suites (`tests/external/`)** — unmodified upstream Linux test suites compiled only as guest ELF test binaries during testing. They are **never** linked into or distributed with VMIA runtime binaries.
+
+Each vendored directory carries an `UPSTREAM.txt` with exact version pins, source URLs, and tree SHA-256 digests.
+
+---
+
+## 1. Runtime Vendored Libraries (`runtime/third_party/`)
+
+| Component | Version | License (Selected) | Repository | License File |
+| --- | --- | --- | --- | --- |
+| **Mbed TLS** | 3.6.8 (`v3.6.8`) | Apache-2.0 *(dual Apache-2.0 / GPL-2.0-or-later; VMIA selects Apache-2.0)* | https://github.com/Mbed-TLS/mbedtls | [LICENSE](runtime/third_party/mbedtls/LICENSE) |
+| **Zstandard (decoder)** | 1.5.7 | BSD-3-Clause *(dual BSD-3-Clause / GPL-2.0; VMIA selects BSD-3-Clause)* | https://github.com/facebook/zstd | [LICENSE](runtime/third_party/zstd/LICENSE) |
+| **Berkeley SoftFloat** | 3e | BSD-3-Clause | http://www.jhauser.us/arithmetic/SoftFloat.html | [COPYING.txt](runtime/third_party/softfloat3/COPYING.txt) |
+| **virglrenderer** | 1.1.0 | MIT *(plus Khronos `gl.xml` registry, Apache-2.0)* | https://gitlab.freedesktop.org/virgl/virglrenderer | [COPYING](runtime/third_party/virglrenderer/COPYING) |
+| **xterm.js** | `@xterm/xterm` 6.0.0, `@xterm/addon-fit` 0.11.0 | MIT | https://github.com/xtermjs/xterm.js | [LICENSE](runtime/third_party/xterm/LICENSE), [LICENSE-addon-fit](runtime/third_party/xterm/LICENSE-addon-fit) |
+
+---
+
+## 2. External Conformance Test Suites (`tests/external/`)
+
+These components are used solely as external test harnesses and test dependencies to measure Linux syscall conformance (`tests/external/README.md`). They are not part of VMIA's runtime distribution.
+
+| Component | Version | License | Repository | License File |
+| --- | --- | --- | --- | --- |
+| **gVisor syscall tests** | `release-20261130.0` | Apache-2.0 | https://github.com/google/gvisor | [LICENSE](tests/external/gvisor/upstream/LICENSE) |
+| **Linux Test Project (LTP)** | `20260930` | **GPL-2.0-or-later** *(test suite only; never linked into VMIA)* | https://github.com/linux-test-project/ltp | [COPYING](tests/external/ltp/upstream/COPYING) |
+| **Abseil C++** | `20260817.0` | Apache-2.0 | https://github.com/abseil/abseil-cpp | [LICENSE](tests/external/abseil-cpp/upstream/LICENSE) |
+| **GoogleTest** | `1.18.0` | BSD-3-Clause | https://github.com/google/googletest | [LICENSE](tests/external/googletest/upstream/LICENSE) |
+| **Google Benchmark** | `1.10.0` | Apache-2.0 | https://github.com/google/benchmark | [LICENSE](tests/external/benchmark/upstream/LICENSE) |
