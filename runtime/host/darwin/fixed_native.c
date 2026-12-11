@@ -440,7 +440,8 @@ static const char *load_interpreter_segments(DarwinGuestSpace *space, const ElfI
     return NULL;
 }
 
-const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *program, const KernelImageFile *program_file,
+const char *fixed_native_install(DarwinGuestSpace *space, KernelProcess *process, const ElfImage *program,
+                                 const KernelImageFile *program_file,
                                  const ElfImage *interpreter, const KernelImageFile *interpreter_file,
                                  const char *path, size_t argc, char **argv, size_t envc, char **envp,
                                  GuestAddress *sp, GuestAddress *entry) {
@@ -563,8 +564,7 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
             guest_vdso_set_clock(vdso_page, freq, cnt, mono_ns, rt_ns);
             darwin_space_protect(space, (uintptr_t)vdso_guest, page, PROT_READ);
             vdso_addr.value = (uintptr_t)vdso_guest;
-            (self && self->process ? self->process : darwin_guest_process())->vdso_sigreturn =
-                guest_vdso_arm64_sigreturn(vdso_addr).value;
+            process->vdso_sigreturn = guest_vdso_arm64_sigreturn(vdso_addr).value;
             regions[count] = (GuestRegion){.start = vdso_addr, .size = page, .permissions = GUEST_READ | GUEST_EXEC};
             memory->region_count = count + 1;
         } else {
@@ -2006,7 +2006,8 @@ int fixed_native_load(KernelInprocessChild *child, KernelProgram *program) {
     GuestAddress sp = {0}, entry = {0};
     KernelImageFile program_file = kernel_program_image(program);
     KernelImageFile interpreter_file = kernel_program_interpreter_image(program);
-    const char *error = fixed_native_install(self->space, &program->image, &program_file, &program->interpreter,
+    const char *error = fixed_native_install(self->space, self->process, &program->image, &program_file,
+                                             &program->interpreter,
                                              program->interpreter_contents.data ? &interpreter_file : NULL,
                                              program->exec.path, program->exec.argc, program->exec.argv,
                                              program->exec.envc, program->exec.envp, &sp, &entry);
