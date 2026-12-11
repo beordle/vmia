@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,7 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: ", __LINE__); perror(#expr); return 1; } } while (0)
@@ -85,6 +87,34 @@ static int check_interrupted_read(int flags) {
     return 0;
 }
 
+static int check_syscall_preemption(void) {
+    _Atomic int *ready = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(ready != MAP_FAILED);
+    atomic_init(ready, 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        atomic_store_explicit(ready, 1, memory_order_release);
+        _exit(0);
+    }
+    struct timespec start, now;
+    CHECK(!clock_gettime(CLOCK_MONOTONIC, &start));
+    while (!atomic_load_explicit(ready, memory_order_acquire)) {
+        CHECK(syscall(SYS_gettid) > 0 && !clock_gettime(CLOCK_MONOTONIC, &now));
+        int64_t elapsed = (int64_t)(now.tv_sec - start.tv_sec) * 1000000000 + now.tv_nsec - start.tv_nsec;
+        if (elapsed >= 1000000000) {
+            fputs("runnable child received no time slice\n", stderr);
+            kill(child, SIGKILL);
+            waitpid(child, NULL, 0);
+            return 1;
+        }
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(!munmap(ready, PAGE));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         // Use the ABI without SA_RESTORER so the handler returns via this image's vDSO.
@@ -98,6 +128,7 @@ int main(int argc, char **argv) {
     }
     CHECK(sysconf(_SC_PAGESIZE) == PAGE);
     CHECK(!check_interrupted_read(0) && !check_interrupted_read(SA_RESTART));
+    CHECK(!check_syscall_preemption());
     CHECK(getauxval(AT_CLKTCK) == 100 && sysconf(_SC_CLK_TCK) == 100);
     struct rlimit limit;
     CHECK(!getrlimit(RLIMIT_STACK, &limit) && limit.rlim_cur);

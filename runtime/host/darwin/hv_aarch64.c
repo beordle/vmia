@@ -246,6 +246,7 @@ typedef struct {
     uint64_t last_ttbr0;
     uint64_t last_tlb_gen;
     uint64_t slice_ticks;
+    int timer_armed;
     pthread_t host_thread;
 } HvWorker;
 
@@ -753,6 +754,9 @@ static int hv_worker_init_vcpu(HvWorker *w) {
 }
 
 static void hv_worker_arm_vtimer(HvWorker *w, int enable) {
+    // Multiple syscalls in a single slice must share its original deadline.
+    if (w->timer_armed == enable) return;
+    w->timer_armed = enable;
     if (enable) {
         hv.api.set_sys(w->vcpu, HV_SYS_CNTV_CVAL_EL0, read_cntvct() + w->slice_ticks);
         hv.api.set_sys(w->vcpu, HV_SYS_CNTV_CTL_EL0, 1ULL);
@@ -1436,7 +1440,6 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
                 hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_BASE + 0x408);
                 continue;
             }
-            hv_worker_arm_vtimer(w, 0);
             hv_save_context(w->vcpu, t, 1);
             task->regs = &t->regs;
             if (hv.trace) {
