@@ -882,6 +882,12 @@ static const HostTask host_task = {
 
 // ---- Wasm embedder exports ------------------------------------------------------------------------
 
+WASM_EXPORT("vmia_aot_set_cross_tail")
+void vmia_aot_set_cross_tail(uint32_t on) {
+    if (on) worker.gcache.wasm_flags |= IR_WASM_F_CROSS_TAIL;
+    else worker.gcache.wasm_flags &= ~(uint32_t)IR_WASM_F_CROSS_TAIL;
+}
+
 typedef struct WasmImage {
     char *name;
     unsigned char *bytes;

@@ -179,6 +179,7 @@ typedef struct {
     int self_loop;
     int tight_loop; // self_loop with fuel exit hoisted outside OP_LOOP
     int spin_loop;  // spin-wait loop (PAUSE/YIELD/WFE or read-only wait): accelerate fuel burn
+    int cross_tail; // allow cross-module return_call_indirect via shared table 0 (non-WebKit hosts)
     StateSlot state_cache[STATE_CACHE];
     uint32_t state_n;
     DefSlot def[DEF_SLOTS];
@@ -653,6 +654,7 @@ static void exit_end(Fn *f, IrExitKind kind, unsigned code, unsigned hint, unsig
 // section 10.7); the caller goes on there instead (the block leaves, IR_EXIT_JUMP).
 static void lookup(Fn *f, uint32_t pc) {
     uint32_t slot = f->t32[0];
+    uint32_t fn = f->t32[1];
     get(f, L_CONTEXT);
     mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, jumps));
     get(f, pc);
@@ -675,6 +677,7 @@ static void lookup(Fn *f, uint32_t pc) {
     if_(f, T_EMPTY);
     get(f, slot);
     mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmJump, function));
+    tee(f, fn);
     op(f, OP_GLOBAL_GET);
     uleb(f->b, 0); // "vmia" "base"
     op(f, OP_I32_SUB);
@@ -691,13 +694,23 @@ static void lookup(Fn *f, uint32_t pc) {
         uleb(f->b, TYPE_INTERNAL);
         uleb(f->b, 1); // private table 1: this module's internal blocks (never cross-instance)
     } else {
-        get(f, slot);
-        op(f, OP_GLOBAL_GET);
-        uleb(f->b, 0);
-        op(f, OP_I32_ADD);
+        get(f, fn);
         op(f, OP_RETURN_CALL_INDIRECT);
         uleb(f->b, TYPE_BLOCK);
         uleb(f->b, 0); // table 0
+    }
+    if (f->cross_tail) {
+        op(f, OP_ELSE);
+        get(f, fn);
+        if_(f, T_EMPTY);
+        hot_flush(f, f->hot_dirty & ~f->loop_hot_mask);
+        get(f, L_CONTEXT);
+        get(f, L_FUEL);
+        get(f, fn);
+        op(f, OP_RETURN_CALL_INDIRECT);
+        uleb(f->b, TYPE_BLOCK);
+        uleb(f->b, 0); // shared table 0: cross-module tail call (non-WebKit hosts)
+        op(f, OP_END);
     }
     op(f, OP_END);
     op(f, OP_END);
@@ -2202,10 +2215,11 @@ static int is_spin_wait_trace(const IrBlock *const *trace, size_t ntrace, int se
 // The body of block `index`'s function into `out`: either a structured 2-level nested OP_LOOP,
 // a multi-block loop CFG (OP_LOOP + OP_BR_TABLE), or up to TRACE_MAX fused intra-module JUMP blocks.
 static int function(const IrBlock *const *blocks, const uint32_t *order, size_t count, size_t index,
-                    const uint32_t *hot, const uint8_t *hot_is32, uint32_t nhot,
+                    const uint32_t *hot, const uint8_t *hot_is32, uint32_t nhot, uint32_t flags,
                     Buffer *out, const char **why) {
     Fn f = {.b = out, .block = blocks[index], .blocks = blocks, .order = order, .count = count,
-            .nhot = nhot, .mod_nhot = nhot, .hot_dirty = nhot ? ((1u << nhot) - 1u) : 0};
+            .nhot = nhot, .mod_nhot = nhot, .hot_dirty = nhot ? ((1u << nhot) - 1u) : 0,
+            .cross_tail = (flags & IR_WASM_F_CROSS_TAIL) != 0};
     for (uint32_t k = 0; k < nhot; ++k) {
         f.hot[k] = hot[k];
         f.hot_is32[k] = hot_is32[k];
@@ -2866,7 +2880,8 @@ static int by_pc(const void *x, const void *y) {
     return a < b ? -1 : a > b;
 }
 
-int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **out, size_t *size, const char **why) {
+int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t flags, unsigned char **out, size_t *size,
+                         const char **why) {
     *out = NULL;
     *size = 0;
     *why = NULL;
@@ -3005,7 +3020,7 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
     } else {
         for (size_t i = 0; i < count && !failed; ++i) {
             fn.size = 0;
-            if (function(blocks, order, count, i, NULL, NULL, 0, &fn, why)) {
+            if (function(blocks, order, count, i, NULL, NULL, 0, flags, &fn, why)) {
                 failed = 1;
                 break;
             }
@@ -3038,7 +3053,7 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
     if (nhot && !failed) {
         for (size_t i = 0; i < count && !failed; ++i) {
             fn.size = 0;
-            if (function(blocks, order, count, i, hot, hot_is32, nhot, &fn, why)) {
+            if (function(blocks, order, count, i, hot, hot_is32, nhot, flags, &fn, why)) {
                 failed = 1;
                 break;
             }
@@ -3082,6 +3097,10 @@ int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **o
     *out = module.bytes;
     *size = module.size;
     return 0;
+}
+
+int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **out, size_t *size, const char **why) {
+    return ir_wasm_module_flags(blocks, count, 0, out, size, why);
 }
 
 // ---- The runtime's side -------------------------------------------------------------------------------------

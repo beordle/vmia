@@ -95,6 +95,7 @@ typedef struct WasmAotGlobalCache {
     WasmAotCachedMod mods[WASM_AOT_GLOBAL_MAX_MODS];
     uint32_t count;
     uint32_t next_slot;
+    uint32_t wasm_flags; // IR_WASM_F_* flags (e.g. IR_WASM_F_CROSS_TAIL on non-WebKit hosts)
 } WasmAotGlobalCache;
 
 static inline uint32_t wasm_aot_jumps_lookup(const WasmAotJumps *j, uint64_t pc) {
