@@ -91,46 +91,6 @@ static int copy_file_mode(const char *src, const char *dst, mode_t mode) {
     return err;
 }
 
-static void install_guest_audio_driver(const char *worker, const char *upper) {
-    char dir[PATH_MAX];
-    const char *marker = strstr(worker, "/ELFRuntimeWorker.app/");
-    size_t dlen = marker ? (size_t)(marker - worker) : 0;
-    if (!dlen) {
-        const char *slash = strrchr(worker, '/');
-        if (!slash || slash == worker) return;
-        dlen = (size_t)(slash - worker);
-    }
-    if (dlen >= sizeof(dir)) return;
-    memcpy(dir, worker, dlen);
-    dir[dlen] = '\0';
-
-    char src_plist[PATH_MAX], src_bin[PATH_MAX];
-    if (snprintf(src_plist, sizeof(src_plist), "%s/VMIAAudio.driver/Contents/Info.plist", dir) >= (int)sizeof(src_plist) ||
-        snprintf(src_bin, sizeof(src_bin), "%s/VMIAAudio.driver/Contents/MacOS/VMIAAudio", dir) >= (int)sizeof(src_bin))
-        return;
-    if (access(src_plist, R_OK) != 0 || access(src_bin, R_OK) != 0) return;
-
-    const char *dirs[] = {
-        "Library", "Library/Audio", "Library/Audio/Plug-Ins", "Library/Audio/Plug-Ins/HAL",
-        "Library/Audio/Plug-Ins/HAL/VMIAAudio.driver",
-        "Library/Audio/Plug-Ins/HAL/VMIAAudio.driver/Contents",
-        "Library/Audio/Plug-Ins/HAL/VMIAAudio.driver/Contents/MacOS",
-    };
-    char path[PATH_MAX];
-    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
-        if (snprintf(path, sizeof(path), "%s/%s", upper, dirs[i]) < (int)sizeof(path))
-            (void)mkdir(path, 0755);
-    }
-    if (snprintf(path, sizeof(path), "%s/Library/Audio/Plug-Ins/HAL/.wh..wh..opq", upper) < (int)sizeof(path)) {
-        int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-        if (fd >= 0) close(fd);
-    }
-    if (snprintf(path, sizeof(path), "%s/Library/Audio/Plug-Ins/HAL/VMIAAudio.driver/Contents/Info.plist", upper) < (int)sizeof(path))
-        (void)copy_file_mode(src_plist, path, 0644);
-    if (snprintf(path, sizeof(path), "%s/Library/Audio/Plug-Ins/HAL/VMIAAudio.driver/Contents/MacOS/VMIAAudio", upper) < (int)sizeof(path))
-        (void)copy_file_mode(src_bin, path, 0755);
-}
-
 static void install_guest_camera_plugin(const char *worker, const char *upper) {
     char dir[PATH_MAX];
     const char *marker = strstr(worker, "/ELFRuntimeWorker.app/");
@@ -253,7 +213,8 @@ static int role_boot_darwin(int argc, char **argv) {
     int error = worker_path(worker, unsandboxed);
     if (error) return fail("worker binary unavailable (%s)", strerror(error));
     if (upper && !strcmp(rootfs, "/")) {
-        install_guest_audio_driver(worker, upper);
+        // Audio uses Apple's built-in /System/Library/Audio/Plug-Ins/HAL/AppleVirtIOSound.driver
+        // matched natively via in-kernel IOKit (zero rootfs modification).
         install_guest_camera_plugin(worker, upper);
     }
     if (restore_path) return instance_boot_darwin_restore(worker, rootfs, control, restore_path, restore_lazy);

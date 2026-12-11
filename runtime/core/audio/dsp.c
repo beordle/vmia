@@ -57,6 +57,10 @@ void kernel_audio_free(KernelAudio *audio) {
     free(audio);
 }
 
+const HostAudio *kernel_audio_host(const KernelAudio *audio) {
+    return audio ? &audio->host : NULL;
+}
+
 void kernel_audio_stat(KernelStat *status) {
     *status = (KernelStat){
         .ino = DSP_INO,

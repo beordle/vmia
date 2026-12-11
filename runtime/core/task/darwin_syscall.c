@@ -4,6 +4,7 @@
 #include "abi/darwin/iokit.h"
 #include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
+#include "core/audio/dsp.h"
 #include "core/task/darwin_devices.h"
 #include "core/task/darwin_surface.h"
 #include "core/task/darwin_workqueue.h"
@@ -5828,11 +5829,12 @@ static int darwin_task_qos(KernelTask *task, uint64_t address, uint32_t local, u
 
 enum { IO_MAIN, IO_ITERATOR, IO_REGISTRY_ROOT, IO_PLATFORM, IO_RESOURCES, IO_SURFACE_ROOT,
        IO_ARM_IO, IO_DISPLAY_CONTROLLER, IO_FRAMEBUFFER, IO_POINTER, IO_KEYBOARD, IO_HID_SYSTEM, IO_ACCELERATOR,
-       IO_DIAGNOSTIC_DATA, IO_PM_ROOT_DOMAIN, IO_BACKLIGHT, IO_ALS,
+       IO_DIAGNOSTIC_DATA, IO_PM_ROOT_DOMAIN, IO_BACKLIGHT, IO_ALS, IO_VIRTIO_SOUND,
        IO_REGISTRY_END, IO_SURFACE_CLIENT = IO_REGISTRY_END, IO_FRAMEBUFFER_CLIENT, IO_CLOSED_CLIENT,
        IO_HID_CLIENT, IO_HID_OPEN_CLIENT, IO_HID_KBD_CLIENT, IO_HID_KBD_OPEN_CLIENT,
        IO_HID_EVENT_POINTER_CLIENT, IO_HID_EVENT_KBD_CLIENT,
-       IO_HID_SYSTEM_CLIENT, IO_PM_ROOT_DOMAIN_CLIENT, IO_ACCELERATOR_CLIENT, IO_BACKLIGHT_CLIENT };
+       IO_HID_SYSTEM_CLIENT, IO_PM_ROOT_DOMAIN_CLIENT, IO_ACCELERATOR_CLIENT, IO_BACKLIGHT_CLIENT,
+       IO_VIRTIO_SOUND_CLIENT };
 enum { IO_SERVICE_PLANE, IO_DEVICE_TREE_PLANE, IO_POWER_PLANE, IO_PLANE_COUNT };
 
 _Static_assert(IO_REGISTRY_END <= 32, "registry entries fit in the iterator mask");
@@ -6003,7 +6005,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
         .name = "VMIA", .class = "IOPlatformExpertDevice",
         .planes = {{"IOService:/",
                     (1u << IO_RESOURCES) | (1u << IO_ARM_IO) | (1u << IO_POINTER) | (1u << IO_KEYBOARD) |
-                    (1u << IO_ACCELERATOR) | (1u << IO_PM_ROOT_DOMAIN) | (1u << IO_ALS),
+                    (1u << IO_ACCELERATOR) | (1u << IO_PM_ROOT_DOMAIN) | (1u << IO_ALS) | (1u << IO_VIRTIO_SOUND),
                     1u << IO_REGISTRY_ROOT},
                    {"IODeviceTree:/", 1u << IO_ARM_IO, 1u << IO_REGISTRY_ROOT}},
         .properties = darwin_io_platform_properties,
@@ -6083,11 +6085,18 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
             [IO_SERVICE_PLANE] = {"IOService:/VMIAAmbientLightSensor", 0, 1u << IO_PLATFORM},
         },
     },
+    [IO_VIRTIO_SOUND] = {
+        .name = "AppleVirtIOSound", .class = "AppleVirtIOSound", .superclass = "IOService",
+        .planes = {
+            [IO_SERVICE_PLANE] = {"IOService:/AppleVirtIOSound", 0, 1u << IO_PLATFORM},
+        },
+    },
 };
 
 static DarwinDevicePropertyTable darwin_iokit_entry_properties(unsigned object) {
     if (object == IO_BACKLIGHT) return darwin_device_backlight_properties();
     if (object == IO_ALS) return darwin_device_als_properties();
+    if (object == IO_VIRTIO_SOUND) return darwin_device_virtio_sound_properties();
     return (DarwinDevicePropertyTable){
         .properties = darwin_io_registry[object].properties,
         .count = darwin_io_registry[object].property_count,
@@ -6130,6 +6139,7 @@ static int darwin_iokit_conforms(unsigned object, const char *class) {
     if ((object == IO_POINTER || object == IO_KEYBOARD) && !strcmp(class, "IOHIDEventService")) return 1;
     if (object == IO_BACKLIGHT) return darwin_device_backlight_conforms(class);
     if (object == IO_ALS) return darwin_device_als_conforms(class);
+    if (object == IO_VIRTIO_SOUND) return darwin_device_virtio_sound_conforms(class);
     const DarwinRegistryEntry *entry = &darwin_io_registry[object];
     return !strcmp(class, entry->class) || (entry->superclass && !strcmp(class, entry->superclass)) ||
            !strcmp(class, "IORegistryEntry") ||
@@ -6299,7 +6309,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
                 request.type != DARWIN_HID_CONNECT_EVENT_SERVICE && request.type != 0) :
                object == IO_HID_SYSTEM ? request.type > 1 :
                ((object != IO_SURFACE_ROOT && object != IO_FRAMEBUFFER && object != IO_PM_ROOT_DOMAIN &&
-                 object != IO_ACCELERATOR && object != IO_BACKLIGHT) || request.type)) {
+                 object != IO_ACCELERATOR && object != IO_BACKLIGHT && object != IO_VIRTIO_SOUND) || request.type)) {
         status = DARWIN_IO_RETURN_UNSUPPORTED;
     } else if ((object == IO_POINTER || object == IO_KEYBOARD) &&
                kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 &&
@@ -6336,6 +6346,10 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
             "AppleARMBacklightUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
         };
         static const char *const bl_services[] = {"AppleARMBacklight", "IODisplayParameterHandler", "IOService", NULL};
+        static const char *const vsnd_classes[] = {
+            "AppleVirtIOSoundUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
+        };
+        static const char *const vsnd_services[] = {"AppleVirtIOSound", "IOService", NULL};
         DarwinSandboxIOClient client = {client_classes, service_classes};
         if (object == IO_FRAMEBUFFER) client = (DarwinSandboxIOClient){framebuffer_classes, framebuffer_services};
         if (object == IO_POINTER) client = (DarwinSandboxIOClient){hid_classes, hid_services};
@@ -6344,6 +6358,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
         if (object == IO_PM_ROOT_DOMAIN) client = (DarwinSandboxIOClient){pm_classes, pm_services};
         if (object == IO_ACCELERATOR) client = (DarwinSandboxIOClient){accel_classes, accel_services};
         if (object == IO_BACKLIGHT) client = (DarwinSandboxIOClient){bl_classes, bl_services};
+        if (object == IO_VIRTIO_SOUND) client = (DarwinSandboxIOClient){vsnd_classes, vsnd_services};
         if (kernel_ptable_darwin_sandbox_iokit_open(kernel_cred_table(task->process), task->process->pid, &client))
             status = DARWIN_IO_RETURN_NOT_PERMITTED;
     }
@@ -6363,6 +6378,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
     if (object == IO_HID_SYSTEM) port->iokit_object = IO_HID_SYSTEM_CLIENT;
     if (object == IO_PM_ROOT_DOMAIN) port->iokit_object = IO_PM_ROOT_DOMAIN_CLIENT;
     if (object == IO_BACKLIGHT) port->iokit_object = IO_BACKLIGHT_CLIENT;
+    if (object == IO_VIRTIO_SOUND) port->iokit_object = IO_VIRTIO_SOUND_CLIENT;
     if (object == IO_ACCELERATOR) {
         port->iokit_object = IO_ACCELERATOR_CLIENT;
         if (!state->gpu_ready) {
@@ -6772,6 +6788,42 @@ static int darwin_backlight_client_rpc(KernelTask *task, DarwinPort *port, uint6
     uint32_t out_scalar_count = 0;
     uint32_t status = darwin_device_backlight_call_method(&request, out_struct, sizeof(out_struct), &out_struct_size,
                                                           out_scalars, &out_scalar_count);
+    if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
+    uint8_t body[1280] = {0};
+    uint32_t sz = (uint32_t)out_struct_size;
+    memcpy(body, &sz, 4);
+    if (sz) memcpy(body + 4, out_struct, sz);
+    size_t off = 4 + ((sz + 3u) & ~3u);
+    memcpy(body + off, &out_scalar_count, 4);
+    off += 4;
+    if (out_scalar_count) {
+        memcpy(body + off, out_scalars, (size_t)out_scalar_count * sizeof(uint64_t));
+        off += (size_t)out_scalar_count * sizeof(uint64_t);
+    }
+    off += 8;
+    return darwin_iokit_reply(memory, address, capacity, header, 0, body, off);
+}
+
+static int darwin_virtio_sound_client_rpc(KernelTask *task, DarwinPort *port, uint64_t address, uint32_t capacity,
+                                          DarwinMachHeader header, uint32_t id, const uint8_t *args, size_t size) {
+    const GuestMemory *memory = task->process->memory;
+    if (id == DARWIN_IO_SERVICE_CLOSE && !size) {
+        int result = darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
+        if (!result) port->iokit_object = IO_CLOSED_CLIENT;
+        return result;
+    }
+    if (id != DARWIN_IO_CONNECT_METHOD)
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
+    DarwinIOMethod request;
+    if (!darwin_iokit_method(args, size, &request) || request.output_scalars > 16 || request.output_size > 1024)
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+    const HostAudio *audio = task->process->instance ? kernel_audio_host(task->process->instance->audio) : NULL;
+    uint8_t out_struct[1024] = {0};
+    size_t out_struct_size = 0;
+    uint64_t out_scalars[16] = {0};
+    uint32_t out_scalar_count = 0;
+    uint32_t status = darwin_device_virtio_sound_call_method(audio, &request, out_struct, sizeof(out_struct),
+                                                             &out_struct_size, out_scalars, &out_scalar_count);
     if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
     uint8_t body[1280] = {0};
     uint32_t sz = (uint32_t)out_struct_size;
@@ -7285,7 +7337,8 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
         (object == IO_SURFACE_CLIENT || object == IO_FRAMEBUFFER_CLIENT || object == IO_HID_CLIENT ||
          object == IO_HID_OPEN_CLIENT || object == IO_HID_KBD_CLIENT || object == IO_HID_KBD_OPEN_CLIENT ||
          object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT ||
-         object == IO_HID_SYSTEM_CLIENT || object == IO_PM_ROOT_DOMAIN_CLIENT)) {
+         object == IO_HID_SYSTEM_CLIENT || object == IO_PM_ROOT_DOMAIN_CLIENT ||
+         object == IO_VIRTIO_SOUND_CLIENT)) {
         enum { ASYNC_PREFIX = HEADER + 16 }; // msgh_body(4) + wake_port descriptor(12)
         if (sent < ASYNC_PREFIX + NDR + 4 || memcmp(request + ASYNC_PREFIX, darwin_iokit_ndr, NDR))
             return DARWIN_KERN_INVALID_ARGUMENT;
@@ -7302,6 +7355,29 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
         // otherwise Metal/CoreAnimation callers wait indefinitely on wake_port.
         if (object == IO_SURFACE_CLIENT && mreq.selector == 40)
             return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
+        if (object == IO_VIRTIO_SOUND_CLIENT) {
+            const HostAudio *audio = task->process->instance ? kernel_audio_host(task->process->instance->audio) : NULL;
+            uint8_t out_struct[1024] = {0};
+            size_t out_struct_size = 0;
+            uint64_t out_scalars[16] = {0};
+            uint32_t out_scalar_count = 0;
+            uint32_t st = darwin_device_virtio_sound_call_method(audio, &mreq, out_struct, sizeof(out_struct),
+                                                                 &out_struct_size, out_scalars, &out_scalar_count);
+            if (st) return darwin_iokit_reply(memory, address, capacity, header, st, NULL, 0);
+            uint8_t out_body[1280] = {0};
+            uint32_t out_sz = (uint32_t)out_struct_size;
+            memcpy(out_body, &out_sz, 4);
+            if (out_sz) memcpy(out_body + 4, out_struct, out_sz);
+            size_t off = 4 + ((out_sz + 3u) & ~3u);
+            memcpy(out_body + off, &out_scalar_count, 4);
+            off += 4;
+            if (out_scalar_count) {
+                memcpy(out_body + off, out_scalars, (size_t)out_scalar_count * sizeof(uint64_t));
+                off += (size_t)out_scalar_count * sizeof(uint64_t);
+            }
+            off += 8;
+            return darwin_iokit_reply(memory, address, capacity, header, 0, out_body, off);
+        }
         uint8_t out_body[1280] = {0};
         uint32_t out_sz = mreq.output_size, out_sc = mreq.output_scalars;
         memcpy(out_body, &out_sz, 4);
@@ -7316,7 +7392,8 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
          object == IO_HID_KBD_CLIENT || object == IO_HID_KBD_OPEN_CLIENT ||
          object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT ||
          object == IO_SURFACE_CLIENT ||
-         object == IO_PM_ROOT_DOMAIN_CLIENT || object == IO_BACKLIGHT_CLIENT)) {
+         object == IO_PM_ROOT_DOMAIN_CLIENT || object == IO_BACKLIGHT_CLIENT ||
+         object == IO_VIRTIO_SOUND_CLIENT)) {
         if ((object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT) && sent >= 40) {
             DarwinMachPortDescriptor wake;
             memcpy(&wake, request + HEADER + 4, sizeof(wake));
@@ -7364,6 +7441,8 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
         return darwin_gpu_client_rpc(task, darwin, port, address, capacity, header, id, args, arg_size);
     if (object == IO_BACKLIGHT_CLIENT)
         return darwin_backlight_client_rpc(task, port, address, capacity, header, id, args, arg_size);
+    if (object == IO_VIRTIO_SOUND_CLIENT)
+        return darwin_virtio_sound_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     uint32_t status = DARWIN_IO_RETURN_BAD_ARGUMENT;
     if (object == IO_MAIN) {
         if (id == DARWIN_IO_GET_ROOT_ENTRY && sent == HEADER)

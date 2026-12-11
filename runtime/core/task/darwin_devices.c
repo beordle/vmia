@@ -138,3 +138,198 @@ int darwin_device_als_conforms(const char *class_name) {
            !strcmp(class_name, "IORegistryEntry") ||
            !strcmp(class_name, "OSObject");
 }
+
+// ============================================================================
+// 3. Virtual VirtIO Sound Device (AppleVirtIOSound + AppleVirtIOSoundUserClient)
+//    Matched natively by Apple's built-in /System/Library/Audio/Plug-Ins/HAL/AppleVirtIOSound.driver
+//    with zero rootfs modifications.
+// ============================================================================
+
+static const uint64_t vsnd_jack_count = 0;
+static const uint64_t vsnd_stream_count = 2; // 0 = Output (Speaker), 1 = Input (Microphone)
+static const uint64_t vsnd_chmap_count = 0;
+
+static const DarwinIOProperty darwin_dev_virtio_sound_props[] = {
+    {"IOClass", "AppleVirtIOSound", DARWIN_IO_PROPERTY_STRING, sizeof("AppleVirtIOSound") - 1},
+    {"IOUserClientClass", "AppleVirtIOSoundUserClient", DARWIN_IO_PROPERTY_STRING,
+     sizeof("AppleVirtIOSoundUserClient") - 1},
+    {"AVIOSoundJackCountKey", &vsnd_jack_count, DARWIN_IO_PROPERTY_NUMBER, sizeof(vsnd_jack_count)},
+    {"AVIOSoundStreamCountKey", &vsnd_stream_count, DARWIN_IO_PROPERTY_NUMBER, sizeof(vsnd_stream_count)},
+    {"AVIOSoundChannelMapCountKey", &vsnd_chmap_count, DARWIN_IO_PROPERTY_NUMBER, sizeof(vsnd_chmap_count)},
+};
+
+DarwinDevicePropertyTable darwin_device_virtio_sound_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_virtio_sound_props,
+        .count = sizeof(darwin_dev_virtio_sound_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+int darwin_device_virtio_sound_conforms(const char *class_name) {
+    return !strcmp(class_name, "AppleVirtIOSound") ||
+           !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
+
+// Standard 32-byte VirtIO Sound PCM info struct (virtio_snd_pcm_info).
+typedef struct {
+    uint32_t hda_fn_nid;
+    uint32_t features;
+    uint64_t formats;
+    uint64_t rates;
+    uint8_t direction;    // 0 = OUTPUT, 1 = INPUT
+    uint8_t channels_min;
+    uint8_t channels_max;
+    uint8_t padding[5];
+} VirtioSndPcmInfo;
+
+_Static_assert(sizeof(VirtioSndPcmInfo) == 32, "virtio_snd_pcm_info size");
+
+// 24-byte VirtIO Sound PCM set_params payload.
+typedef struct {
+    uint32_t buffer_bytes;
+    uint32_t period_bytes;
+    uint32_t features;
+    uint8_t channels;
+    uint8_t format;
+    uint8_t rate;
+    uint8_t padding;
+    uint64_t reserved;
+} VirtioSndPcmSetParams;
+
+enum {
+    VSND_SEL_PCM_INFO = 1,
+    VSND_SEL_PCM_SET_PARAMS = 3,
+    VSND_SEL_PCM_PREPARE = 4,
+    VSND_SEL_PCM_START = 5,
+    VSND_SEL_PCM_STOP = 6,
+    VSND_SEL_PCM_RELEASE = 7,
+    VSND_SEL_PCM_XFER = 8,
+
+    VSND_FMT_S16 = 5,
+    VSND_RATE_44100 = 6,
+    VSND_RATE_48000 = 7,
+};
+
+typedef struct {
+    uint32_t sample_rate;
+    uint32_t channels;
+    uint32_t host_stream;
+    int running;
+} VirtioSndStreamState;
+
+static VirtioSndStreamState vsnd_streams[2] = {
+    {.sample_rate = 48000, .channels = 2},
+    {.sample_rate = 48000, .channels = 2},
+};
+
+uint32_t darwin_device_virtio_sound_call_method(const HostAudio *audio, const DarwinIOMethod *method,
+                                                uint8_t *out_struct, size_t out_struct_cap, size_t *out_struct_size,
+                                                uint64_t *out_scalars, uint32_t *out_scalar_count) {
+    if (out_struct_size) *out_struct_size = 0;
+    if (out_scalar_count) *out_scalar_count = 0;
+    if (!method) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+
+    uint64_t stream_id = 0;
+    if (method->scalar_count >= 1 && method->scalars) memcpy(&stream_id, method->scalars, sizeof(stream_id));
+
+    if (method->selector == VSND_SEL_PCM_INFO) {
+        if (stream_id >= 2 || !out_struct || out_struct_cap < sizeof(VirtioSndPcmInfo) ||
+            method->output_size < sizeof(VirtioSndPcmInfo))
+            return DARWIN_IO_RETURN_BAD_ARGUMENT;
+        VirtioSndPcmInfo info = {
+            .hda_fn_nid = 0,
+            .features = 0,
+            .formats = UINT64_C(1) << VSND_FMT_S16,
+            .rates = (UINT64_C(1) << VSND_RATE_44100) | (UINT64_C(1) << VSND_RATE_48000),
+            .direction = (uint8_t)stream_id, // 0 = OUTPUT, 1 = INPUT
+            .channels_min = 2,
+            .channels_max = 2,
+        };
+        memcpy(out_struct, &info, sizeof(info));
+        if (out_struct_size) *out_struct_size = sizeof(info);
+        return 0;
+    }
+
+    if (stream_id >= 2) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    VirtioSndStreamState *st = &vsnd_streams[stream_id];
+
+    if (method->selector == VSND_SEL_PCM_SET_PARAMS) {
+        if (method->input && method->input_size >= 16) {
+            VirtioSndPcmSetParams params = {0};
+            size_t copy = method->input_size < sizeof(params) ? method->input_size : sizeof(params);
+            memcpy(&params, method->input, copy);
+            st->channels = (params.channels == 1 || params.channels == 2) ? params.channels : 2;
+            st->sample_rate = params.rate == VSND_RATE_44100 ? 44100u : 48000u;
+        }
+        return 0;
+    }
+
+    if (method->selector == VSND_SEL_PCM_PREPARE) {
+        if (audio && !st->host_stream) {
+            int64_t id = 0;
+            if (stream_id == 0 && audio->open)
+                id = audio->open(audio->ctx, st->sample_rate, st->channels, 16);
+            else if (stream_id == 1 && audio->open_input)
+                id = audio->open_input(audio->ctx, st->sample_rate, st->channels, 16);
+            if (id > 0) st->host_stream = (uint32_t)id;
+        }
+        return 0;
+    }
+
+    if (method->selector == VSND_SEL_PCM_START) {
+        st->running = 1;
+        return 0;
+    }
+
+    if (method->selector == VSND_SEL_PCM_STOP) {
+        st->running = 0;
+        return 0;
+    }
+
+    if (method->selector == VSND_SEL_PCM_RELEASE) {
+        st->running = 0;
+        if (audio && st->host_stream) {
+            if (stream_id == 0 && audio->close) audio->close(audio->ctx, st->host_stream);
+            else if (stream_id == 1 && audio->close_input) audio->close_input(audio->ctx, st->host_stream);
+            st->host_stream = 0;
+        }
+        return 0;
+    }
+
+    if (method->selector == VSND_SEL_PCM_XFER) {
+        if (stream_id == 0 && audio && audio->write && method->input && method->input_size) {
+            if (!st->host_stream && audio->open) {
+                int64_t id = audio->open(audio->ctx, st->sample_rate, st->channels, 16);
+                if (id > 0) st->host_stream = (uint32_t)id;
+            }
+            if (st->host_stream) (void)audio->write(audio->ctx, st->host_stream, method->input, method->input_size);
+        } else if (stream_id == 1 && out_struct && method->output_size && method->output_size <= out_struct_cap) {
+            size_t got = 0;
+            if (audio && audio->read) {
+                if (!st->host_stream && audio->open_input) {
+                    int64_t id = audio->open_input(audio->ctx, st->sample_rate, st->channels, 16);
+                    if (id > 0) st->host_stream = (uint32_t)id;
+                }
+                if (st->host_stream) {
+                    int64_t n = audio->read(audio->ctx, st->host_stream, out_struct, method->output_size);
+                    if (n > 0) got = (size_t)n;
+                }
+            }
+            if (got < method->output_size) memset(out_struct + got, 0, method->output_size - got);
+            if (out_struct_size) *out_struct_size = method->output_size;
+        }
+        return 0;
+    }
+
+    if (out_scalars && out_scalar_count && method->output_scalars) {
+        memset(out_scalars, 0, method->output_scalars * sizeof(uint64_t));
+        *out_scalar_count = method->output_scalars;
+    }
+    if (out_struct && out_struct_size && method->output_size && method->output_size <= out_struct_cap) {
+        memset(out_struct, 0, method->output_size);
+        *out_struct_size = method->output_size;
+    }
+    return 0;
+}
