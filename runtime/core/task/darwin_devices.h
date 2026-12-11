@@ -54,24 +54,33 @@ int darwin_device_usb_controller_conforms(const char *class_name);
 int darwin_device_bluetooth_conforms(const char *class_name);
 int darwin_device_consumer_hid_conforms(const char *class_name);
 
-// Mutable virtual NVRAM key-value store (IODTNVRAM).
-const DarwinIOProperty *darwin_device_nvram_get(const char *key);
-int darwin_device_nvram_set(const char *key, const void *value, uint32_t type, uint32_t size);
-size_t darwin_device_nvram_list(DarwinIOProperty *out, size_t max_count);
+struct KernelDarwinDevices;
+
+// Mutable virtual NVRAM key-value store (IODTNVRAM), backed by Instance.darwin_devices.
+const DarwinIOProperty *darwin_device_nvram_get(const struct KernelDarwinDevices *dev, const char *key,
+                                                DarwinIOProperty *storage);
+int darwin_device_nvram_set(struct KernelDarwinDevices *dev, const char *key,
+                            const void *value, uint32_t type, uint32_t size);
+size_t darwin_device_nvram_list(const struct KernelDarwinDevices *dev, DarwinIOProperty *out, size_t max_count);
+
+// Dynamic backlight property lookup (reflects live brightness/nits in Instance.darwin_devices).
+const DarwinIOProperty *darwin_device_backlight_get(const struct KernelDarwinDevices *dev, const char *key,
+                                                    DarwinIOProperty *storage);
 
 // Virtual AppleSMCClient IOConnectCallMethod handler.
-uint32_t darwin_device_smc_call_method(const DarwinIOMethod *method,
+uint32_t darwin_device_smc_call_method(struct KernelDarwinDevices *dev, const DarwinIOMethod *method,
                                        uint8_t *out_struct, size_t out_struct_cap, size_t *out_struct_size,
                                        uint64_t *out_scalars, uint32_t *out_scalar_count);
 
 // Virtual AppleARMBacklightUserClient IOConnectCallMethod handler.
-uint32_t darwin_device_backlight_call_method(const DarwinIOMethod *method,
+uint32_t darwin_device_backlight_call_method(struct KernelDarwinDevices *dev, const DarwinIOMethod *method,
                                              uint8_t *out_struct, size_t out_struct_cap, size_t *out_struct_size,
                                              uint64_t *out_scalars, uint32_t *out_scalar_count);
 
 // Virtual AppleVirtIOSoundUserClient IOConnectCallMethod / AsyncMethod handler.
 // Bridges VirtIO Sound PCM streams (0 = Output, 1 = Input) directly to HostAudio.
-uint32_t darwin_device_virtio_sound_call_method(const HostAudio *audio, const DarwinIOMethod *method,
+uint32_t darwin_device_virtio_sound_call_method(struct KernelDarwinDevices *dev, const HostAudio *audio,
+                                                const DarwinIOMethod *method,
                                                 uint8_t *out_struct, size_t out_struct_cap, size_t *out_struct_size,
                                                 uint64_t *out_scalars, uint32_t *out_scalar_count);
 
