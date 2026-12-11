@@ -35,6 +35,7 @@ struct KernelAudio {
 typedef struct {
     KernelAudio *audio;
     uint32_t stream;
+    uint32_t input_stream;
     uint32_t sample_rate;
     uint32_t channels;
     uint32_t bits;
@@ -105,17 +106,38 @@ static int64_t dsp_write(void *object, const void *buffer, size_t count, unsigne
 }
 
 static int64_t dsp_read(void *object, void *buffer, size_t count, unsigned flags) {
-    (void)buffer; (void)count; (void)flags;
-    return ((DspFile *)object)->audio ? -LINUX_EPERM : -LINUX_ENODEV;
+    (void)flags;
+    DspFile *f = object;
+    KernelAudio *a = f->audio;
+    if (!a) return -LINUX_ENODEV;
+    if (!count) return 0;
+    if (!a->host.open_input || !a->host.read) return -LINUX_EPERM;
+    kernel_mutex_lock(&a->lock);
+    if (!f->input_stream) {
+        int64_t id = a->host.open_input(a->host.ctx, f->sample_rate, f->channels, f->bits);
+        if (id <= 0) {
+            kernel_mutex_unlock(&a->lock);
+            return id < 0 ? id : -LINUX_EIO;
+        }
+        f->input_stream = (uint32_t)id;
+    }
+    int64_t got = a->host.read(a->host.ctx, f->input_stream, buffer, count);
+    kernel_mutex_unlock(&a->lock);
+    return got;
 }
 
 static void dsp_close(void *object) {
     DspFile *f = object;
     KernelAudio *a = f->audio;
-    if (a && f->stream) {
+    if (a && (f->stream || f->input_stream)) {
         kernel_mutex_lock(&a->lock);
-        if (a->host.drain) a->host.drain(a->host.ctx, f->stream);
-        a->host.close(a->host.ctx, f->stream);
+        if (f->stream) {
+            if (a->host.drain) a->host.drain(a->host.ctx, f->stream);
+            a->host.close(a->host.ctx, f->stream);
+        }
+        if (f->input_stream && a->host.close_input) {
+            a->host.close_input(a->host.ctx, f->input_stream);
+        }
         kernel_mutex_unlock(&a->lock);
     }
     free(f);
