@@ -393,7 +393,8 @@ void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
         unsigned char *wasm_bytes = NULL;
         size_t wasm_size = 0;
         const char *why = NULL;
-        if (ir_wasm_module(ptrs, nblocks, &wasm_bytes, &wasm_size, &why) == 0 && wasm_bytes && wasm_size > 0) {
+        if (ir_wasm_module_flags(ptrs, nblocks, gcache ? gcache->wasm_flags : 0, &wasm_bytes, &wasm_size, &why) == 0 &&
+            wasm_bytes && wasm_size > 0) {
             uint32_t base = wasm_aot_jit_import(wasm_bytes, (uint32_t)wasm_size, (uint32_t)nblocks);
             free(wasm_bytes);
             if (base != 0) {
@@ -411,7 +412,7 @@ void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
 }
 
 void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAotGlobalCache *gcache, void *ctx,
-                               const WasmAotLiftOps *ops, uint64_t seed_pc, uint64_t *total_modules,
+                               const WasmAotLiftOps *ops, uint64_t seed_pc, int force, uint64_t *total_modules,
                                uint64_t *total_compiled) {
     if ((seed_pc & ops->align_mask) != 0 || ops->writable(ctx, seed_pc, 4)) return;
     if (wasm_aot_global_lookup_and_install(gcache, jumps, ctx, ops, seed_pc)) return;
@@ -421,6 +422,14 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
     if (!blocks) return;
     size_t qhead = 0, qtail = 0, nblocks = 0;
     queue[qtail++] = seed_pc;
+    // Include previously batched small seeds so we emit medium ~64-256 block chunks instead of
+    // thousands of 1-3 block modules (fast V8 compile + cross-module table 0 dispatch).
+    int flushing_batch = force || (st->pending_count + 1u >= WASM_AOT_BATCH_SEEDS);
+    if (flushing_batch) {
+        for (uint32_t i = 0; i < st->pending_count && qtail < WASM_AOT_BFS_MAX; ++i) {
+            if (st->pending_pcs[i] != seed_pc) queue[qtail++] = st->pending_pcs[i];
+        }
+    }
 
     while (qhead < qtail && nblocks < WASM_AOT_BFS_MAX) {
         uint64_t pc = queue[qhead++];
@@ -472,12 +481,29 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
         }
     }
 
+    if (nblocks > 0 && !flushing_batch && nblocks < WASM_AOT_BATCH_MIN_BLOCKS) {
+        // Defer tiny fragment: queue seed_pc and compile together once batch fills (or hits 32).
+        int already = 0;
+        for (uint32_t i = 0; i < st->pending_count; ++i)
+            if (st->pending_pcs[i] == seed_pc) {
+                already = 1;
+                break;
+            }
+        if (!already && st->pending_count < WASM_AOT_BATCH_SEEDS) st->pending_pcs[st->pending_count++] = seed_pc;
+        for (size_t i = 0; i < nblocks; ++i) ir_block_destroy(&blocks[i]);
+        free(blocks);
+        return;
+    }
+
+    if (flushing_batch) st->pending_count = 0;
+
     if (nblocks > 0) {
         ir_optimize_module(blocks, nblocks);
         unsigned char *wasm_bytes = NULL;
         size_t wasm_size = 0;
         const char *why = NULL;
-        if (ir_wasm_module(ptrs, nblocks, &wasm_bytes, &wasm_size, &why) == 0 && wasm_bytes && wasm_size > 0) {
+        if (ir_wasm_module_flags(ptrs, nblocks, gcache ? gcache->wasm_flags : 0, &wasm_bytes, &wasm_size, &why) == 0 &&
+            wasm_bytes && wasm_size > 0) {
             uint32_t base = wasm_aot_jit_import(wasm_bytes, (uint32_t)wasm_size, (uint32_t)nblocks);
             free(wasm_bytes);
             if (base != 0) {

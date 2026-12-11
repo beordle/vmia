@@ -166,6 +166,11 @@ export class Vmia {
     const instance = await WebAssembly.instantiate(compiled, imports);
     vmia.#exports = instance.exports;
     vmia.#exports._initialize();
+    // Cross-instance return_call_indirect crashes iOS WebKit/JSC (refactor/39-aot.md §10.7);
+    // enable on V8 (Node/Chrome/Edge) and SpiderMonkey (Firefox).
+    const ua = globalThis.navigator?.userAgent ?? '';
+    const isWebKit = /AppleWebKit\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|OPR\/|Firefox\/|FxiOS\//.test(ua);
+    vmia.#exports.vmia_aot_set_cross_tail?.(isWebKit ? 0 : 1);
     if (needsSharedMem) {
       await vmia.#startMtWorkers(compiled, output.workers);
     }
