@@ -766,6 +766,10 @@ static void hv_worker_arm_vtimer(HvWorker *w, int enable) {
     }
 }
 
+static void hv_worker_check_vtimer(HvWorker *w) {
+    if (!w->timer_armed && kernel_sched_needs_service(&hv.sched)) hv_worker_arm_vtimer(w, 1);
+}
+
 // ---- M:N Worker Pool (Lazy Spawn + Single Poller + Kick) ----------------------------------------
 
 static void *hv_worker_thread_main(void *arg) {
@@ -1389,8 +1393,8 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
     hv.api.set_reg(w->vcpu, HV_REG_CPSR, 0x3C5ULL);
     t->need_tlbi = 0;
 
-    // Arm 4 ms hardware vTimer only when other runnable threads exist (Tradeoff 4).
-    hv_worker_arm_vtimer(w, kernel_sched_has_runnable(&hv.sched));
+    // Parked threads and timer events also need a chance to wake when this vCPU is busy.
+    hv_worker_check_vtimer(w);
 
     for (;;) {
         hv_return_t r = hv.api.vcpu_run(w->vcpu);
@@ -1452,7 +1456,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
             task->regs = NULL;
             hv_load_context(w->vcpu, t, 1);
             hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_BASE + 0x404);
-            hv_worker_arm_vtimer(w, kernel_sched_has_runnable(&hv.sched));
+            hv_worker_check_vtimer(w);
             continue;
         }
 
@@ -1494,8 +1498,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
             }
             hv.api.set_reg(w->vcpu, HV_REG_PC, t->need_tlbi ? (HV_EL1_BASE + 0x408) : (HV_EL1_BASE + 0x404));
             t->need_tlbi = 0;
-            // Re-check if runnable threads appeared so vTimer is armed if needed.
-            if (kernel_sched_has_runnable(&hv.sched)) hv_worker_arm_vtimer(w, 1);
+            hv_worker_check_vtimer(w);
             continue;
         }
 
@@ -1510,7 +1513,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
                 hv_load_context(w->vcpu, t, 1);
                 hv_arm_step(w, task);
                 hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_BASE + 0x404);
-                if (kernel_sched_has_runnable(&hv.sched)) hv_worker_arm_vtimer(w, 1);
+                hv_worker_check_vtimer(w);
                 continue;
             }
             kernel_signal_fault(task, 5 /* SIGTRAP */, 1, t->regs.pc);
@@ -1519,7 +1522,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
             hv_load_context(w->vcpu, t, 1);
             hv_arm_step(w, task);
             hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_BASE + 0x404);
-            if (kernel_sched_has_runnable(&hv.sched)) hv_worker_arm_vtimer(w, 1);
+            hv_worker_check_vtimer(w);
             continue;
         }
 

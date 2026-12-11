@@ -34,6 +34,13 @@ int kernel_sched_has_runnable(const KernelSched *sched) {
     return atomic_load_explicit(&sched->runnable_count, memory_order_relaxed) > 0;
 }
 
+int kernel_sched_needs_service(KernelSched *sched) {
+    kernel_mutex_lock(&sched->lock);
+    int pending = sched->threads > sched->running || sched->timers || sched->watches;
+    kernel_mutex_unlock(&sched->lock);
+    return pending;
+}
+
 // ---- Lists (caller holds sched->lock) -------------------------------------------------------------
 
 static void unlink_thread(KernelSchedThread **head, KernelSchedThread **tail, KernelSchedThread *thread) {
