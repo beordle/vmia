@@ -269,6 +269,7 @@ enum {
     BIO_FDPATH = 13,
     BIO_REGDIR = 14,
     BIO_FCHMOD = 15,
+    BIO_OWNER = 16,
     BIO_MAX_PAYLOAD = 4352,
     BIO_SHM_SLOTS = 16,
     BIO_SLOT_FREE = 0,
@@ -719,6 +720,27 @@ int linux_broker_fchmod(int fd, unsigned mode) {
     return bio_call(BIO_FCHMOD, 0, mode & 07777u, 0, NULL, 0, NULL, 0, &fd, 1, NULL, 0, NULL);
 }
 
+int linux_broker_futimens(int fd, const struct timespec times[2]) {
+    return bio_call(BIO_UTIMENSAT, 0, 0, 0, ".", 1, times, sizeof(struct timespec) * 2, &fd, 1, NULL, 0, NULL);
+}
+
+ssize_t linux_broker_owner(int dir, const char *name, int nofollow, HostOwnerOp op, void *value, size_t size) {
+    (void)nofollow; // the broker never follows a name's symbolic link
+    BrokerIoReply rep;
+    int writing = op == HOST_OWNER_SET;
+    size_t room = size < sizeof(rep.data) ? size : sizeof(rep.data);
+    if (bio_call(BIO_OWNER, (int32_t)op, 0, (int32_t)room, name, strlen(name), writing ? value : NULL,
+                 writing ? size : 0, &dir, 1, &rep, sizeof(rep), NULL))
+        return -1;
+    if (op != HOST_OWNER_GET && op != HOST_OWNER_STAT) return 0;
+    if (rep.data_len > room) {
+        errno = EIO;
+        return -1;
+    }
+    memcpy(value, rep.data, rep.data_len);
+    return (ssize_t)rep.data_len;
+}
+
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
 // only ever moves closer to it, and nothing outside its tree enters it.
 static int member(void *context, int64_t process) {
@@ -995,7 +1017,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     BrokerIoRequest req;
     memcpy(&req, msg, sizeof(req));
     if (req.subop == BIO_FSTATAT) rep_size = offsetof(BrokerIoReply, data) + sizeof(struct stat);
-    else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH) rep_size = sizeof(rep);
+    else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH || req.subop == BIO_OWNER) rep_size = sizeof(rep);
     if (sizeof(req) + req.len1 + req.len2 != size) {
         rep.base.error = -LINUX_EINVAL;
         goto send;
@@ -1025,6 +1047,29 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         } else {
             out_fd = openat(fds[1], n1, fl, (mode_t)(req.arg2 & 07777));
             if (out_fd < 0) err = -errno;
+        }
+        break;
+    }
+    case BIO_OWNER: {
+        // vmia's one attribute of a file in a directory the worker holds (core/fd/owner.h), or the
+        // file's stat: never another attribute, never through a symbolic link (but "." is the file
+        // the worker holds), never written on a read-only mount.
+        int itself = req.len1 == 1 && n1[0] == '.';
+        HostOwnerOp op = (HostOwnerOp)req.arg1;
+        int changes = op == HOST_OWNER_SET || op == HOST_OWNER_REMOVE;
+        unsigned char value[KERNEL_OWNER_MAX];
+        if (req.arg1 < HOST_OWNER_STAT || req.arg1 > HOST_OWNER_REMOVE || req.arg3 < 0 ||
+            (op == HOST_OWNER_SET ? req.len2 > sizeof(value) : req.len2 != 0)) {
+            err = -LINUX_EINVAL;
+        } else if (changes && bio_fd_is_readonly(fds[1])) {
+            err = -LINUX_EROFS;
+        } else {
+            size_t room = (size_t)req.arg3 < sizeof(rep.data) ? (size_t)req.arg3 : sizeof(rep.data);
+            if (op == HOST_OWNER_SET) memcpy(value, d2, req.len2);
+            ssize_t done = op == HOST_OWNER_SET ? host_owner_attribute(fds[1], n1, !itself, op, value, req.len2)
+                                                : host_owner_attribute(fds[1], n1, !itself, op, rep.data, room);
+            if (done < 0) err = -errno;
+            else if (!changes) rep.data_len = (uint32_t)done;
         }
         break;
     }
@@ -1069,7 +1114,9 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
             err = -LINUX_EROFS;
         } else {
             memcpy(ts, d2, sizeof(ts));
-            if (utimensat(fds[1], n1, ts, AT_SYMLINK_NOFOLLOW)) err = -errno;
+            // ".": the file the worker holds itself (futimens), as a directory's "." is.
+            int itself = req.len1 == 1 && n1[0] == '.';
+            if (itself ? futimens(fds[1], ts) : utimensat(fds[1], n1, ts, AT_SYMLINK_NOFOLLOW)) err = -errno;
         }
         break;
     }

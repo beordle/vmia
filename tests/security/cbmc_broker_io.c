@@ -76,6 +76,13 @@ enum {
     BIO_FDPATH = 13,
     BIO_REGDIR = 14,
     BIO_FCHMOD = 15,
+    BIO_OWNER = 16,
+    // core/fd/owner.h's KERNEL_OWNER_MAX; host/posix/host_file.h's HostOwnerOp.
+    VERIF_OWNER_MAX = 24,
+    HOST_OWNER_STAT = 0,
+    HOST_OWNER_GET = 1,
+    HOST_OWNER_SET = 2,
+    HOST_OWNER_REMOVE = 3,
     // Bounded sizes for tractable SAT solving while preserving all boundary conditions
     // (16-byte names cover "", ".", "..", "../a", "a/b", "a\0b", max-len, and full boundary tests).
     VERIF_NAME_CAP = 16,
@@ -235,6 +242,31 @@ static int mock_fchmod(int fd, unsigned mode, int is_ro) {
     __CPROVER_assert(!is_ro, "fchmod must NEVER mutate a :ro mount fd");
     __CPROVER_assert((mode & ~07777u) == 0, "fchmod mode masked to 07777");
     return 0;
+}
+
+// futimens of the file the worker holds itself (BIO_UTIMENSAT of "."): never on a :ro mount.
+static int mock_futimens(int fd, int is_ro) {
+    assert_valid_dir_fd(fd);
+    __CPROVER_assert(!is_ro, "futimens must NEVER mutate a :ro mount fd");
+    return 0;
+}
+
+// host_owner_attribute: vmia's one attribute, or the stat, of a name in a held directory.
+static long mock_owner_attribute(int dirfd, const char *name, int nofollow, int op, const unsigned char *value,
+                                 size_t size, size_t room, int is_ro) {
+    assert_valid_dir_fd(dirfd);
+    assert_valid_component_str(name);
+    __CPROVER_assert(op >= HOST_OWNER_STAT && op <= HOST_OWNER_REMOVE, "owner op within HostOwnerOp");
+    if (!(name[0] == '.' && name[1] == '\0')) __CPROVER_assert(nofollow, "owner call on non-'.' never follows");
+    if (op == HOST_OWNER_SET || op == HOST_OWNER_REMOVE)
+        __CPROVER_assert(!is_ro, "owner record must NEVER be written on a :ro mount");
+    if (op == HOST_OWNER_SET) {
+        __CPROVER_assert(size <= VERIF_OWNER_MAX, "owner record written within its bound");
+        if (size) (void)value[size - 1];
+    }
+    long got = nondet_int();
+    if (got > (long)room) got = (long)room; // the host writes no more than the room it is given
+    return got;
 }
 
 // ---- Exact Logic Under Verification (from runtime/host/linux/broker.c) -------------------------
@@ -407,6 +439,39 @@ static void serve_broker_io_framing_model(uint32_t subop, int32_t arg1, uint32_t
         int is_ro = nondet_int() ? 1 : 0;
         if (count < 2 || fds[1] < 10 || fds[1] >= 10 + VERIF_DIR_CAP || is_ro) return;
         mock_fchmod(fds[1], arg2 & 07777u, is_ro);
+    } else if (subop == BIO_UTIMENSAT) {
+        // The socket path (the shm path is serve_shm_slot_model's): "." is the file itself.
+        int is_ro = nondet_int() ? 1 : 0;
+        if (count < 2 || fds[1] < 10 || fds[1] >= 10 + VERIF_DIR_CAP || !valid_component((const char *)d1, len1))
+            return;
+        char n1[VERIF_NAME_CAP];
+        memcpy(n1, d1, len1);
+        n1[len1] = '\0';
+        if (len2 != 16 || is_ro) return;
+        if (len1 == 1 && n1[0] == '.') mock_futimens(fds[1], is_ro);
+        else mock_utimensat(fds[1], n1, LINUX_AT_SYMLINK_NOFOLLOW);
+    } else if (subop == BIO_OWNER) {
+        int is_ro = nondet_int() ? 1 : 0;
+        if (count < 2 || fds[1] < 10 || fds[1] >= 10 + VERIF_DIR_CAP || !valid_component((const char *)d1, len1))
+            return;
+        char n1[VERIF_NAME_CAP];
+        memcpy(n1, d1, len1);
+        n1[len1] = '\0';
+        const unsigned char *d2 = d1 + len1;
+        int itself = len1 == 1 && n1[0] == '.';
+        int op = arg1;
+        int changes = op == HOST_OWNER_SET || op == HOST_OWNER_REMOVE;
+        unsigned char value[VERIF_OWNER_MAX];
+        unsigned char reply[VERIF_DATA_CAP];
+        if (arg1 < HOST_OWNER_STAT || arg1 > HOST_OWNER_REMOVE || arg3 < 0 ||
+            (op == HOST_OWNER_SET ? len2 > sizeof(value) : len2 != 0))
+            return;
+        if (changes && is_ro) return;
+        size_t room = (size_t)arg3 < sizeof(reply) ? (size_t)arg3 : sizeof(reply);
+        if (op == HOST_OWNER_SET) memcpy(value, d2, len2);
+        long done = op == HOST_OWNER_SET ? mock_owner_attribute(fds[1], n1, !itself, op, value, len2, 0, is_ro)
+                                         : mock_owner_attribute(fds[1], n1, !itself, op, NULL, 0, room, is_ro);
+        if (done > 0) __CPROVER_assert((size_t)done <= sizeof(reply), "owner reply fits the reply's data");
     } else if (subop == BIO_FDPATH) {
         if (count < 2 || fds[1] < 10 || fds[1] >= 10 + VERIF_DIR_CAP) return;
         assert_valid_dir_fd(fds[1]);
