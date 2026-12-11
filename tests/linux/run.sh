@@ -1906,10 +1906,12 @@ if [ -n "${VMIA_TEST_PYROOTFS:-}" ]; then
         expect_line "shadow-unix-python" stdout "$line"
     done
 fi
-# A snapshot refuses an AF_UNIX socket rather than lose what is queued in it.
+# An AF_UNIX pair is saved with what is queued in it (refactor/14-unix-sockets.md, section 10):
+# the restored process reads the bytes written before the snapshot.
 test_name=snapshot-unix
 snapshot_run "$test_name" holding --cpu x86-64-v2 --root / "$out/unix" hold
-expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: descriptor [0-9]* (socket:\[[0-9]*\]) is an AF_UNIX socket: .*'
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout 'queued kept'
 
 # A snapshot refuses while a FUSE mount exists (here one whose daemon is gone, in the instance's
 # only process), and the guest goes on.
