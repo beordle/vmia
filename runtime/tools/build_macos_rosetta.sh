@@ -18,7 +18,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 . "$source_dir/tools/sources.sh"
 sources=$(runtime_target_sources "$source_dir" darwin-x86_64-vmia)
-cflags=$(runtime_target_cflags "$source_dir" darwin-x86_64-vmia)
+cflags="$(runtime_target_cflags "$source_dir" darwin-x86_64-vmia) ${EXTRA_CFLAGS:-}"
 
 set --
 if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then

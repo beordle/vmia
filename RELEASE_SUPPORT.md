@@ -1,0 +1,31 @@
+# VMIA Alpha release support
+
+## Release-tested configurations
+
+| Host | Guest | What the release check runs |
+| --- | --- | --- |
+| Linux x86-64 | Linux x86-64 | Shadow ELF execution, local checkpoint and restore |
+| Apple Silicon macOS | Linux AArch64 | Shadow ELF execution, local checkpoint and restore |
+
+Each check extracts the published archive, verifies `vmia --version` against its version label and Git commit, and checks that a Linux ELF counter continues from the checkpoint. The macOS check also verifies the executable and worker bundle signatures. Native binaries report `vmia VERSION (COMMIT)`. Unstamped developer builds report `vmia dev (unknown)`.
+
+Linux AArch64, macOS Rosetta, Windows x64 and ARM64, and the WebAssembly modules are preview archives checked for contents and build metadata. They have separate development tests where noted in the [capability matrix](tests/matrix/CAPABILITY_MATRIX.md). Apple Hypervisor, cross-OS migration, browser integration, and physical iOS or ESP32 devices are outside the release acceptance check.
+
+## Archives and checksums
+
+Each archive includes `BUILD-INFO`, the VMIA license, the security policy, [third-party notices](THIRD_PARTY_NOTICES.md), and the license texts of the bundled runtime components. The GitHub Release provides `SHA256SUMS.txt` for the archives. Published tags are prereleases during Alpha.
+
+A version tag builds the archives, verifies the uploaded bytes on both runners, and publishes an Alpha prerelease only after verification passes. A manual release workflow dispatch exercises the same build and verification steps and uploads workflow artifacts.
+
+### wisp.me downloads
+
+Tags such as `v0.1.0` publish the verified archives under `https://wisp.me/downloads/v0.1.0/`. The release job downloads each archive over its public URL and checks its bytes before publishing `SHA256SUMS.txt`. The Actions summary lists the public file links. The GitHub prerelease follows successful publication on wisp.me. Published filenames are bound to their version tag. Use a new tag for a different build.
+
+To enable the download service, create a private R2 bucket named `vmia-downloads` and deploy the Worker for `wisp.me/downloads/*`.
+
+```sh
+npx wrangler r2 bucket create vmia-downloads
+npx wrangler deploy --config runtime/embed/web/cloudflare/downloads/wrangler.jsonc
+```
+
+Create R2 S3 credentials with **Object Read & Write** access scoped to `vmia-downloads`. Set `WISP_R2_ACCOUNT_ID` as an Actions variable and store the access key ID and secret access key as `WISP_R2_ACCESS_KEY_ID` and `WISP_R2_SECRET_ACCESS_KEY`. The release job uses those credentials for object uploads. The Worker uses its R2 binding for public downloads.

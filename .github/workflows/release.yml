@@ -7,12 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Dry-run version label for artifact naming (does not publish a GitHub Release)'
+        description: 'Version label for a dry-run build (uploads workflow artifacts only)'
         required: false
         default: 'dev'
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  VMIA_RELEASE_VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.tag || 'dev' }}
 
 jobs:
   build-linux-cross:
@@ -22,44 +25,16 @@ jobs:
       - uses: ./.github/actions/setup-moon-zig
         with:
           node: 'false'
-
-      - name: Build Linux x86-64 (static musl)
+      - name: Build Linux, Windows and WebAssembly archives
         run: |
-          mkdir -p dist/out staging/vmia-linux-x86_64
-          sh runtime/tools/build_linux.sh staging/vmia-linux-x86_64
-          cp LICENSE README.md staging/vmia-linux-x86_64/
-          tar -C staging -czf dist/out/vmia-linux-x86_64.tar.gz vmia-linux-x86_64
-
-      - name: Build Linux AArch64 (static musl, cross-compiled)
-        run: |
-          mkdir -p staging/vmia-linux-aarch64
-          sh runtime/tools/build_linux.sh staging/vmia-linux-aarch64 --arch aarch64
-          cp LICENSE README.md staging/vmia-linux-aarch64/
-          tar -C staging -czf dist/out/vmia-linux-aarch64.tar.gz vmia-linux-aarch64
-
-      - name: Build Windows x64 & ARM64 (cross-compiled)
-        run: |
-          mkdir -p staging/vmia-windows-x86_64 staging/vmia-windows-aarch64
-          sh runtime/tools/build_windows.sh staging/vmia-windows-x86_64
-          cp LICENSE README.md staging/vmia-windows-x86_64/
-          (cd staging && zip -qr ../dist/out/vmia-windows-x86_64.zip vmia-windows-x86_64)
-
-          sh runtime/tools/build_windows.sh staging/vmia-windows-aarch64 --arch aarch64
-          cp LICENSE README.md staging/vmia-windows-aarch64/
-          (cd staging && zip -qr ../dist/out/vmia-windows-aarch64.zip vmia-windows-aarch64)
-
-      - name: Build WebAssembly (vmia.wasm + vmia-mt.wasm)
-        run: |
-          mkdir -p staging/vmia-wasm
-          sh runtime/tools/build_wasm.sh staging/vmia-wasm
-          sh runtime/tools/build_wasm.sh staging/vmia-wasm --mt
-          cp LICENSE README.md staging/vmia-wasm/
-          tar -C staging -czf dist/out/vmia-wasm.tar.gz vmia-wasm
-
+          for target in linux-x86_64 linux-aarch64 windows-x86_64 windows-aarch64 wasm; do
+            sh runtime/tools/release_artifact.sh "$target" "$VMIA_RELEASE_VERSION" dist/out
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-cross
           path: dist/out/*
+          if-no-files-found: error
 
   build-macos:
     runs-on: macos-15
@@ -68,33 +43,58 @@ jobs:
       - uses: ./.github/actions/setup-moon-zig
         with:
           node: 'false'
-
-      - name: Build macOS Apple Silicon (arm64 shadow + hv)
+      - name: Build macOS archives
         run: |
-          mkdir -p dist/out staging/vmia-macos-arm64
-          sh runtime/tools/build_macos.sh staging/vmia-macos-arm64
-          cp LICENSE README.md staging/vmia-macos-arm64/
-          tar -C staging -czf dist/out/vmia-macos-arm64.tar.gz vmia-macos-arm64
-
-      - name: Build macOS Rosetta (x86-64)
-        run: |
-          mkdir -p staging/vmia-macos-rosetta-x86_64
-          sh runtime/tools/build_macos_rosetta.sh staging/vmia-macos-rosetta-x86_64
-          cp LICENSE README.md staging/vmia-macos-rosetta-x86_64/
-          tar -C staging -czf dist/out/vmia-macos-rosetta-x86_64.tar.gz vmia-macos-rosetta-x86_64
-
+          for target in macos-arm64 macos-rosetta-x86_64; do
+            sh runtime/tools/release_artifact.sh "$target" "$VMIA_RELEASE_VERSION" dist/out
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos
           path: dist/out/*
+          if-no-files-found: error
+
+  verify:
+    needs: [build-linux-cross, build-macos]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            artifact: release-linux-cross
+            targets: linux-x86_64 linux-aarch64 windows-x86_64 windows-aarch64 wasm
+          - runner: macos-15
+            artifact: release-macos
+            targets: macos-arm64 macos-rosetta-x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-moon-zig
+        with:
+          node: 'false'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/test
+      - name: Verify downloaded release archives
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          commit=$(git rev-parse --verify HEAD)
+          for target in $TARGETS; do
+            case "$target" in windows-*) extension=zip ;; *) extension=tar.gz ;; esac
+            python3 tests/release/verify_archive.py "$target" "dist/test/vmia-$target.$extension" \
+              "$VMIA_RELEASE_VERSION" "$commit"
+          done
 
   publish:
-    needs: [build-linux-cross, build-macos]
+    needs: [verify]
     runs-on: ubuntu-latest
     steps:
-      - name: Download build artifacts
+      - name: Download verified archives
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
 
@@ -104,17 +104,56 @@ jobs:
           sha256sum *.tar.gz *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Upload combined release bundle artifact
+      - name: Upload combined release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vmia-release-${{ inputs.tag || github.ref_name }}
+          name: vmia-release-${{ env.VMIA_RELEASE_VERSION }}
           path: dist/*
+          if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish-wisp:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: vmia-release-${{ env.VMIA_RELEASE_VERSION }}
+          path: dist
+      - name: Upload and verify downloads on wisp.me
+        env:
+          R2_ACCOUNT_ID: ${{ vars.WISP_R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.WISP_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.WISP_R2_SECRET_ACCESS_KEY }}
+        run: sh runtime/embed/web/cloudflare/downloads/publish.sh "$VMIA_RELEASE_VERSION" dist
+
+  publish-github:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [publish-wisp]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: vmia-release-${{ env.VMIA_RELEASE_VERSION }}
+          path: dist
+      - name: Publish GitHub Alpha prerelease
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: true
           generate_release_notes: true
+          body: |
+            VMIA Alpha. Release archives were executed on Linux x86-64 and Apple Silicon macOS
+            with their matching Linux guests and the Shadow engine. Linux AArch64, macOS Rosetta,
+            Windows, and WebAssembly archives are previews with contents verified.
+
+            [Checksums on wisp.me](https://wisp.me/downloads/${{ env.VMIA_RELEASE_VERSION }}/SHA256SUMS.txt)
           files: |
             dist/*.tar.gz
             dist/*.zip

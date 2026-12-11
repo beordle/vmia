@@ -574,6 +574,12 @@ static void test_compile_and_others(void) {
     CHECK_EQ(line.command.kind, VMIA_HELP);
     done(&line);
 
+    line = parse("--version", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_VERSION);
+    done(&line);
+    CHECK_REFUSED(parse("--version", "extra", NULL), "takes no arguments");
+
     CHECK_REFUSED(parse("elfrun", NULL), "unknown command elfrun");
     // Every option the parser takes is in the usage text.
     CHECK(strstr(vmia_usage, "--insn-policy") && strstr(vmia_usage, "--same-cpu") && strstr(vmia_usage, "--env-host"));
