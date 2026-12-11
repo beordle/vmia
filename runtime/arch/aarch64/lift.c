@@ -853,12 +853,12 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
             if ((insn & 0xffffffe0u) == 0xd50b7520u || (insn & 0xffffffe0u) == 0xd50b7b20u ||
                 (insn & 0xffffffe0u) == 0xd50b7e20u)
                 return 0;
-            // DC ZVA Xt: zero 64-byte block at Xt & ~63
+            // DC ZVA Xt: atomically zero 64-byte block at Xt & ~63 via scratch + IR_STORE_STATE
             if ((insn & 0xffffffe0u) == 0xd50b7420u) {
                 IrValue base = ir_bin(b, IR_AND, get_reg(b, rd, 1, 0), ir_const(b, IR_I64, ~UINT64_C(63)));
                 IrValue z64 = ir_const(b, IR_I64, 0);
-                for (uint64_t off = 0; off < 64; off += 8)
-                    ir_store(b, off ? ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, off)) : base, z64, 0);
+                for (uint32_t off = 0; off < 64u; off += 8u) ir_put(b, AARCH64_SLOT_SCRATCH + off, z64);
+                ir_store_state(b, base, AARCH64_SLOT_SCRATCH, 64u, IR_NONE, 0);
                 return 0;
             }
             // MRS Xt, sysreg (bit 21 = 1) / MSR sysreg, Xt (bit 21 = 0)
