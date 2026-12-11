@@ -724,6 +724,15 @@ static void check_overlay(void) {
     printf("%s\n", failures ? "FAILED" : "PASSED");
 }
 
+static void check_proc_filesystems(void) {
+    char filesystem_types[512] = {0};
+    int types_fd = open("/proc/filesystems", O_RDONLY);
+    ssize_t types_read = types_fd < 0 ? -1 : read(types_fd, filesystem_types, sizeof(filesystem_types) - 1);
+    if (types_fd >= 0) close(types_fd);
+    report("proc-filesystems", types_read > 0 && strstr(filesystem_types, "nodev\ttmpfs\n") != NULL,
+           "/proc/filesystems lists tmpfs");
+}
+
 // The root file system: paths, directories, links, metadata and the kernel's own file systems.
 static void check_filesystem(void) {
     char base[] = "/tmp/smoke.XXXXXX", cwd[4096], fd_path[64];
@@ -804,6 +813,7 @@ static void check_filesystem(void) {
     struct statfs proc;
     report("proc-exe", readlink("/proc/self/exe", target, sizeof(target)) > 0 && target[0] == '/', "/proc/self/exe");
     report("proc-statfs", statfs("/proc", &proc) == 0 && proc.f_type == 0x9fa0, "statfs of /proc");
+    check_proc_filesystems();
     int null = open("/dev/null", O_WRONLY);
     report("dev-null", null >= 0 && write(null, "x", 1) == 1, "/dev/null");
     if (null >= 0) close(null);
@@ -4832,6 +4842,10 @@ static int run_vector_calls(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "proc-filesystems")) {
+        check_proc_filesystems();
+        return failures != 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "stdio")) return run_stdio();
     if (argc == 2 && !strcmp(argv[1], "fixed-image")) return run_fixed_image();

@@ -60,6 +60,7 @@ typedef struct KernelMountSpace {
 typedef struct KernelFsType {
     const char *name;
     int user_mountable;
+    int nodev; // /proc/filesystems: this type has no block device
     int (*mount)(struct Instance *instance, GuestFdTable *files, const char *source, const char *data,
                  KernelMountRecord *record);
     void (*unmount)(struct Instance *instance, const KernelMountRecord *record, int force);
@@ -83,6 +84,8 @@ void kernel_mount_space_release(KernelFsContext *files);
 // The registry: the type `name` names ("fuse" and "fuse.SUBTYPE" are one), or NULL.
 const KernelFsType *kernel_fs_type_named(const char *name, uint32_t *index);
 const KernelFsType *kernel_fs_type_at(uint32_t index);
+// Publicly registered mount(2) types; excludes internal bind-record types.
+const KernelFsType *kernel_fs_registered_type_at(uint32_t index);
 
 // Records an immutable directory by its originating mount and path in that filesystem.
 int kernel_mount_bind_record(KernelMountRecord *record, const KernelPath *source);

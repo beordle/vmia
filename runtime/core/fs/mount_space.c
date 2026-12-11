@@ -46,6 +46,10 @@ const KernelFsType *kernel_fs_type_named(const char *name, uint32_t *index) {
 
 const KernelFsType *kernel_fs_type_at(uint32_t index) { return index < TYPE_COUNT ? types[index] : NULL; }
 
+const KernelFsType *kernel_fs_registered_type_at(uint32_t index) {
+    return index < BIND_TYPE ? types[index] : NULL;
+}
+
 int kernel_mount_bind_record(KernelMountRecord *record, const KernelPath *source) {
     const KernelMount *mount = source->mount;
     int tmpfs = mount->ops == &kernel_tmpfs_ops;
