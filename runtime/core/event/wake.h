@@ -37,6 +37,7 @@ typedef struct {
     int64_t host;        // its host process, where the host's wake goes
     _Atomic uint32_t ring;
     _Atomic uint32_t sleeping;
+    _Atomic uint32_t fanouts, events_seen, waiters_signaled, scheduler_notifies;
 } KernelWakeDoorbell;
 
 // In the instance's shared memory (core/instance/instance.h). Pointer-free; zeroed is formatted.
@@ -107,6 +108,9 @@ typedef struct {
     // M:1 (kernel_wake_use_sched): the scheduler that runs the relay between two slices, as a watch
     // of the doorbell's ring and, while the service asks for one, a time queue entry.
     KernelSched *sched;
+    // An M:N host with a separate relay thread must rescan parked guest tasks
+    // after a watch queue is signaled from that relay.
+    KernelSched *notify_sched;
     KernelSchedWatch relay_watch;
     KernelSchedTimer relay_timer;
 } KernelWake;
@@ -132,6 +136,7 @@ void kernel_wake_set_receiver(KernelWake *wake, void (*receive)(void *), void *c
 // thread does each time it wakes, between two slices. Before the doorbell is taken (the first arm,
 // kernel_wake_set_receiver).
 void kernel_wake_use_sched(KernelWake *wake, KernelSched *sched);
+void kernel_wake_notify_scheduler(KernelWake *wake, KernelSched *sched);
 // Rings the doorbell of host process `host`: its relay runs. Nothing when it has none yet (it takes
 // what it was sent as it takes one, kernel_wake_set_receiver).
 void kernel_wake_ring_host(KernelWake *wake, int64_t host);

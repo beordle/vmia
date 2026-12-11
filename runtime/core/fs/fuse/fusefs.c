@@ -1440,7 +1440,7 @@ static int fuse_type_attach(struct Instance *instance, const KernelMountRecord *
     fs->machine = task && task->process ? task->process->machine : GUEST_X86_64;
     // Linux numbers the anonymous devices of such mounts from 0:x; one per record keeps st_dev
     // apart from the other mounts'.
-    fs->dev_minor = 64 + record->id;
+    fs->dev_minor = fs->options.reserved ? fs->options.reserved : 64 + record->id;
     kernel_mutex_init(&fs->lock);
     fs->users = 1;
     fs->owner = self_pid(fs);
@@ -1457,6 +1457,25 @@ const KernelFsType kernel_fuse_fs_type = {
     .name = "fuse",
     .user_mountable = 1,
     .mount = fuse_type_mount,
+    .unmount = fuse_type_unmount,
+    .attach = fuse_type_attach,
+    .detach = fuse_type_detach,
+};
+
+int kernel_fuse_bind_record(const KernelMount *source, KernelMountRecord *record) {
+    FuseFs *fs = source->fs;
+    int error = kernel_fuse_conn_bind(&fs->conn);
+    if (error) return error;
+    KernelFuseMountOptions options = fs->options;
+    options.reserved = fs->dev_minor; // a bind keeps the source filesystem's st_dev
+    record->key = fs->conn.channel;
+    memcpy(record->options, &options, sizeof(options));
+    record->flags = source->flags;
+    return 0;
+}
+
+const KernelFsType kernel_fuse_bind_type = {
+    .name = "fuse",
     .unmount = fuse_type_unmount,
     .attach = fuse_type_attach,
     .detach = fuse_type_detach,

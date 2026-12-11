@@ -1,6 +1,7 @@
 // Message channels between the processes of one instance (core/instance/channel.h).
 
 #include "core/instance/channel.h"
+#include "core/event/park.h"
 #include "core/linux_errno.h"
 #include "core/task/task.h"
 
@@ -99,6 +100,12 @@ static int sleep_on(KernelChannels *channels, _Atomic uint32_t *event, uint32_t 
         return 0;
     }
     return table->host->wait(table->context, task, event, seen);
+}
+
+static int park_wait(void *context, struct KernelTask *task, _Atomic uint32_t *event, uint32_t seen,
+                     int64_t deadline_ns) {
+    (void)deadline_ns;
+    return sleep_on(context, event, seen, task);
 }
 
 static int32_t self_pid(const KernelChannels *channels) { return channels->table->self; }
@@ -522,6 +529,10 @@ int64_t kernel_channel_receive(KernelChannels *channels, uint32_t handle, void *
         }
         uint32_t seen = atomic_load_explicit(&channel->event, memory_order_acquire);
         kernel_channel_unlock(channels);
+        // A FUSE daemon may keep this read blocked indefinitely. On an M:N
+        // engine, park its guest thread so it does not consume a vCPU worker.
+        if (task && kernel_park_may(task))
+            return kernel_park_hold_word(task, park_wait, channels, &channel->event, seen, -1);
         int slept = sleep_on(channels, &channel->event, seen, task);
         kernel_channel_lock(channels);
         if (slept == -LINUX_EINTR) {

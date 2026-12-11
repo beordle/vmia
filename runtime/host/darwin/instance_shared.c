@@ -228,6 +228,9 @@ static const KernelWakeHost wake_host = {.wait = wait_word, .wake = wake_word, .
 static void notify_parent(void *context, const KernelPidNotice *notice) {
     KernelLocalInstance *local = context;
     wake_word(context, notice->host, notice->events);
+    // M:N guest threads can be parked on this word; their host workers are
+    // polling the scheduler, not sleeping in os_sync_wait_on_address.
+    kernel_wake_ring_host(&local->wake, notice->host);
     if (notice->mailbox) kernel_wake_notify(&local->wake, &local->shared->events.host_requests, GUEST_EVENT_IN);
 }
 

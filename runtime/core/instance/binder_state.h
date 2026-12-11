@@ -11,7 +11,7 @@ struct Instance;
 #define HOST_BINDER_NODES 1024
 #define HOST_BINDER_REFS 4096
 #define HOST_BINDER_EVENTS 2048
-#define HOST_BINDER_TRANSACTIONS 64
+#define HOST_BINDER_TRANSACTIONS 256
 #define HOST_BINDER_PAYLOAD (256 * 1024)
 #define HOST_BINDER_FDS 64
 #define HOST_BINDER_THREADS 1024
@@ -112,7 +112,7 @@ typedef struct {
 typedef struct {
     uint32_t proc, looper;
     int32_t tid;
-    uint8_t registered, waiting;
+    uint8_t registered, waiting, parked, traced_wait;
 } KernelBinderThread;
 
 // Pointer-free records shared by every process in the instance. IDs are table indices plus one.

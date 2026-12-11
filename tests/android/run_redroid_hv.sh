@@ -3,6 +3,8 @@
 # Usage: sh tests/android/run_redroid_hv.sh VMIA REDROID_ROOTFS [VCPUS]
 # Set VMIA_ANDROID_TRACE=1 to record the shared Binder trace in the state directory.
 # Set VMIA_ANDROID_SCREENSHOT=1 to capture the display before the instance exits.
+# VMIA_ANDROID_SCREENSHOT_TIMEOUT sets the capture deadline in seconds (default 90).
+# VMIA_ANDROID_SCREENSHOT_DELAY waits after boot_completed before capture (default 0).
 set -eu
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
     echo 'usage: run_redroid_hv.sh VMIA REDROID_ROOTFS [VCPUS]' >&2
@@ -64,8 +66,9 @@ while [ "$i" -lt 200 ] && kill -0 "$runner" 2>/dev/null; do
     if [ "$code" -eq 0 ] && [ "$value" = 1 ]; then
         "$vmia" exec redroid /system/bin/getprop sys.boot_completed 2>>"$state/exec.err"
         if [ "${VMIA_ANDROID_SCREENSHOT:-0}" = 1 ]; then
+            sleep "${VMIA_ANDROID_SCREENSHOT_DELAY:-0}"
             screen_status=0
-            timeout -s KILL 30 "$vmia" exec redroid /system/bin/screencap -p \
+            timeout -s KILL "${VMIA_ANDROID_SCREENSHOT_TIMEOUT:-90}" "$vmia" exec redroid /system/bin/screencap -p \
                 >"$state/android-screen.png" 2>>"$state/exec.err" || screen_status=$?
             if [ "$screen_status" -eq 0 ] &&
                [ "$(file -b --mime-type "$state/android-screen.png")" != image/png ]; then
@@ -82,7 +85,6 @@ while [ "$i" -lt 200 ] && kill -0 "$runner" 2>/dev/null; do
                 >"$state/binder-trace.log" 2>>"$state/exec.err" || true
         fi
         if [ "${VMIA_ANDROID_SCREENSHOT:-0}" = 1 ] && [ "$screen_status" -ne 0 ]; then exit 1; fi
-        trap - EXIT
         exit 0
     fi
     sleep 3
