@@ -138,19 +138,20 @@ static int record_after(KernelHostfs *hostfs, KernelFsNode dir, const char *path
 }
 
 // mknod of a FIFO or socket: an empty plain file whose record says what it is, in a directory that
-// says it may hold one. A FIFO without an instance, or in a mount whose root cannot say that it
-// holds markers, is the host's own, where the host has them.
+// says it may hold one. A FIFO without an instance, and a FIFO or socket in a mount whose root
+// cannot say that it holds markers, is the host's own, where the host has them.
 static int make_marker(KernelHostfs *hostfs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
                        const KernelNewOwner *owner) {
     const KernelFsOps *ops = lower_ops(hostfs);
     int fifo = (mode & KERNEL_S_IFMT) == KERNEL_S_IFIFO;
-    int native = fifo && hostfs->lower->native_fifo && ops->mknod;
+    int native = ops->mknod && (fifo ? hostfs->lower->native_fifo : hostfs->lower->native_socket);
     if (!ops->open || !ops->stat || !hostfs->lower->read_record || !hostfs->lower->write_record)
         return native ? ops->mknod(hostfs->fs, dir, path, mode, device, owner) : -LINUX_EPERM;
     if (fifo && !markers_generation(hostfs))
         return native ? ops->mknod(hostfs->fs, dir, path, mode, device, owner) : -LINUX_EPERM;
     int error = allow_markers(hostfs);
-    if (error && fifo) return native ? ops->mknod(hostfs->fs, dir, path, mode, device, owner) : error;
+    if (error && native) return ops->mknod(hostfs->fs, dir, path, mode, device, owner);
+    if (error && fifo) return error;
     char parent[KERNEL_PATH_MAX];
     error = parent_of(path, parent, sizeof(parent));
     // The directory first: a reader that sees the entry sees the flag (hostfs.h).

@@ -1139,6 +1139,9 @@ const KernelHostfsLower dir_fs_hostfs = {
     .marker = record_marker,
     .create = record_create,
     .native_fifo = 1,
+#ifdef __linux__
+    .native_socket = 1, // fs_mknod makes socket nodes on Linux alone
+#endif
 };
 
 int dir_fs_init(DirFs *fs, const char *host_path, const KernelBlockHooks *block) {
