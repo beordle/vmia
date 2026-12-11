@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -59,6 +60,7 @@ int main(int argc, char **argv) {
         return (uintptr_t)&argc == strtoull(argv[1], NULL, 16);
     }
     CHECK(sysconf(_SC_PAGESIZE) == PAGE);
+    CHECK(getauxval(AT_CLKTCK) == 100 && sysconf(_SC_CLK_TCK) == 100);
     struct rlimit limit;
     CHECK(!getrlimit(RLIMIT_STACK, &limit) && limit.rlim_cur);
     uintptr_t stack_base;
