@@ -94,7 +94,7 @@ static const char *build_stack(DarwinX86Memory *address_space, const KernelProgr
     unsigned char random[16];
     arc4random_buf(random, sizeof(random));
     const KernelExec *exec = &program->exec;
-    if (guest_initial_stack(&program->image, memory->stack, stack, page, interpreter_base, vdso,
+    if (guest_initial_stack(&program->image, memory, stack, interpreter_base, vdso,
                             &cpu, random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp, sp))
         return "cannot construct the Linux initial stack";
     return NULL;

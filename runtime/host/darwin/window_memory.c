@@ -125,10 +125,11 @@ int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size) {
 }
 
 enum { SUBPAGE = 1 << GUEST_WINDOW_PAGE_SHIFT };
+static const uint64_t SUBPAGE_LOW_END = UINT64_C(1) << 32;
 
 static void position_subpages(DarwinGuestSpace *space, uint64_t base) {
     space->window.view.subpage_base = base;
-    set_up(space, DARWIN_SPACE_SUBPAGES, base, base + space->window.view.size, base + space->window.view.size);
+    set_up(space, DARWIN_SPACE_SUBPAGES, WINDOW_LOW, base + space->window.view.size, base + space->window.view.size);
 }
 
 int darwin_space_init_subpages(DarwinGuestSpace *space) {
@@ -136,7 +137,7 @@ int darwin_space_init_subpages(DarwinGuestSpace *space) {
     int error = window_host_init();
     if (error) return error;
     uint64_t size = reserved_size();
-    size_t count = (size_t)(size / SUBPAGE);
+    size_t count = (size_t)((SUBPAGE_LOW_END + size) / SUBPAGE);
     uintptr_t *pages = calloc(count, sizeof(*pages));
     space->subpage_backings = calloc(count, sizeof(*space->subpage_backings));
     if (!pages || !space->subpage_backings) {
@@ -145,7 +146,7 @@ int darwin_space_init_subpages(DarwinGuestSpace *space) {
         space->subpage_backings = NULL;
         return -LINUX_ENOMEM;
     }
-    space->window.view = (GuestWindow){.subpages = pages, .size = size};
+    space->window.view = (GuestWindow){.subpages = pages, .size = size, .subpage_low_size = SUBPAGE_LOW_END};
     position_subpages(space, reserved_base());
     return 0;
 }
@@ -171,12 +172,14 @@ typedef struct DarwinSubpageBacking {
 } DarwinSubpageBacking;
 
 static int subpage_range(const DarwinGuestSpace *space, uint64_t start, uint64_t size) {
-    return start >= space->low && start <= space->high && size <= space->high - start &&
-           !((start | size) & (SUBPAGE - 1));
+    if (start < space->low || (start | size) & (SUBPAGE - 1)) return 0;
+    if (start < SUBPAGE_LOW_END) return size <= SUBPAGE_LOW_END - start;
+    return start >= space->window.view.subpage_base && start <= space->high && size <= space->high - start;
 }
 
 static size_t subpage_index(const DarwinGuestSpace *space, uint64_t start) {
-    return (size_t)((start - space->low) / SUBPAGE);
+    uint64_t offset = start < SUBPAGE_LOW_END ? start : start - space->window.view.subpage_base + SUBPAGE_LOW_END;
+    return (size_t)(offset / SUBPAGE);
 }
 
 static void subpage_put(DarwinSubpageBacking *backing) {
@@ -194,10 +197,18 @@ static void subpage_set(DarwinGuestSpace *space, size_t index, DarwinSubpageBack
     subpage_put(old);
 }
 
+static void subpage_clear(DarwinGuestSpace *space, uint64_t start, uint64_t end) {
+    if (start >= end) return;
+    size_t first = subpage_index(space, start), count = (size_t)((end - start) / SUBPAGE);
+    for (size_t i = 0; i < count; ++i)
+        if (space->subpage_backings[first + i]) subpage_set(space, first + i, NULL, 0);
+}
+
 static int subpage_unmap(DarwinGuestSpace *space, uint64_t start, uint64_t size) {
-    if (!subpage_range(space, start, size)) return -LINUX_EINVAL;
-    size_t index = subpage_index(space, start);
-    for (size_t i = 0; i < size / SUBPAGE; ++i) subpage_set(space, index + i, NULL, 0);
+    if (size > UINT64_MAX - start || (start | size) & (SUBPAGE - 1)) return -LINUX_EINVAL;
+    uint64_t end = start + size, base = space->window.view.subpage_base;
+    subpage_clear(space, start, end < SUBPAGE_LOW_END ? end : SUBPAGE_LOW_END);
+    subpage_clear(space, start > base ? start : base, end < space->high ? end : space->high);
     return 0;
 }
 
@@ -292,7 +303,7 @@ int darwin_space_init_like(DarwinGuestSpace *space, const DarwinGuestSpace *mode
     case DARWIN_SPACE_CHUNKED: return darwin_space_init_chunked(space, page, model->shift, model->arena);
     case DARWIN_SPACE_SUBPAGES: {
         int error = darwin_space_init_subpages(space);
-        if (!error) position_subpages(space, model->low);
+        if (!error) position_subpages(space, model->window.view.subpage_base);
         return error;
     }
     case DARWIN_SPACE_RESERVED: {
@@ -452,7 +463,8 @@ void *darwin_space_map(DarwinGuestSpace *space, void *hint, size_t size, int pro
     }
     if (!(flags & MAP_FIXED)) {
         uint64_t aligned = (size + mask) & ~mask;
-        if (aligned > space->next - space->low) {
+        uint64_t base = space->kind == DARWIN_SPACE_SUBPAGES ? space->window.view.subpage_base : space->low;
+        if (aligned > space->next - base) {
             errno = ENOMEM;
             return MAP_FAILED;
         }
@@ -499,6 +511,8 @@ static int window_map(const MmSpace *space, uint64_t start, uint64_t size, unsig
                       const MmSource *source, uint64_t offset) {
     int fd = source ? (int)source->host_file : -1;
     if (source && fd < 0) return -LINUX_ENOTSUP;
+    if (owner(space)->kind == DARWIN_SPACE_SUBPAGES && source && source->immutable_file)
+        flags &= ~MM_SHARED; // HV must wire a writable host view even for a read-only Stage-2 mapping.
     int native = (flags & MM_SHARED ? MAP_SHARED : MAP_PRIVATE) | (fd < 0 ? MAP_ANON : 0);
     return map_range(owner(space), start, size, host_protection(access), native, fd, (off_t)offset);
 }
@@ -620,6 +634,7 @@ static const MmHost window_mm_host = {.map = window_map, .unmap = window_unmap, 
 
 MmSpace darwin_space_mm(DarwinGuestSpace *space) {
     return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high, .use_window_arena = 1,
+                     .arena_low = space->kind == DARWIN_SPACE_SUBPAGES ? space->window.view.subpage_base : 0,
                      .arena_end = space->kind == DARWIN_SPACE_CHUNKED ? space->window.arena_end : 0,
                      .host = &window_mm_host, .context = space};
 }

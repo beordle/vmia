@@ -55,6 +55,8 @@ typedef struct GuestMemory {
     GuestRegion *regions;
     size_t region_count;
     GuestRegion stack;
+    GuestAddress start_stack; // the stack pointer published at exec, for /proc/PID/stat
+    uint64_t start_stack_size; // usable size established by the loader
     size_t page_size;
     // Fixed-address ELF pages share one reserved host span at a different address.
     // Other mappings use the same address on both sides.
@@ -121,14 +123,14 @@ typedef struct {
 
 // argc, argv, envp and the auxiliary vector of a new program at the top of `stack`. `cpu` may be
 // NULL: the vector then says nothing about the CPU.
-int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage,
-                        size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
+int guest_initial_stack(const ElfImage *image, GuestMemory *memory, unsigned char *storage,
+                        GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
                         const unsigned char random[16],
                         const char *execfn, size_t argc, char *const argv[],
                         size_t envc, char *const envp[], GuestAddress *sp);
 // The same in `memory`, which holds `stack`, wherever its pieces lie on the host.
-int guest_initial_stack_in(const GuestMemory *memory, const ElfImage *image, GuestRegion stack,
-                           size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
+int guest_initial_stack_in(GuestMemory *memory, const ElfImage *image,
+                           GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
                            const unsigned char random[16],
                            const char *execfn, size_t argc, char *const argv[],
                            size_t envc, char *const envp[], GuestAddress *sp);

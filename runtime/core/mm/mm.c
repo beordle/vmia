@@ -366,6 +366,15 @@ static int stack_overlap(const GuestMemory *memory, uint64_t start, uint64_t siz
     return start <= stack.start.value && end >= stack_end ? 1 : -1;
 }
 
+// The loader starts with one stack area. Operations on just part of it
+// split that area into ordinary regions, keeping start_stack for procfs.
+static int split_stack(GuestMemory *memory) {
+    GuestRegion stack = memory->stack;
+    int error = mm_record_map(memory, stack.start.value, stack.size, stack.permissions | GUEST_ANONYMOUS);
+    if (!error) memory->stack = (GuestRegion){0};
+    return error;
+}
+
 static int mapped(const MmSpace *space, uint64_t start, uint64_t size) {
     return in_window(space, start, size) &&
            guest_memory_prefix(space->memory, (GuestAddress){start}, (size_t)size, 0) == size;
@@ -707,9 +716,14 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
     return result;
 }
 
-// Unmaps the checked range [start, start + size), which covers the stack wholly or not at all.
+// Unmaps the checked range [start, start + size).
 static int unmap_range(const MmSpace *space, uint64_t start, uint64_t size) {
     int stack = stack_overlap(space->memory, start, size);
+    if (stack < 0) {
+        int error = split_stack(space->memory);
+        if (error) return error;
+        stack = 0;
+    }
     exec_invalidate(space->memory, start, (size_t)size);
     guest_memory_lazy_drop(space->memory, start, size);
     int error = unmap_guest(space, start, size);
@@ -722,8 +736,6 @@ int mm_unmap(const MmSpace *space, uint64_t start, uint64_t length) {
     if ((start & mask) || !length || length > UINT64_MAX - mask) return -LINUX_EINVAL;
     uint64_t size = (length + mask) & ~mask;
     if (!in_window(space, start, size)) return -LINUX_EINVAL;
-    // Part of the stack: GuestMemory cannot record it.
-    if (stack_overlap(space->memory, start, size) < 0) return -LINUX_EINVAL;
     return unmap_range(space, start, size);
 }
 
@@ -738,12 +750,16 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     uint64_t size = (length + mask) & ~mask;
     if (!mapped(space, start, size)) return -LINUX_ENOMEM;
     int stack = stack_overlap(memory, start, size);
-    if (stack < 0) return -LINUX_EINVAL;
     unsigned permissions = guest_permissions(protection);
     unsigned requested = permissions & (protection & 1 ? ~0u : ~(unsigned)GUEST_READ);
     unsigned forbidden = requested << GUEST_MAY_NOT_SHIFT;
     if (permissions & GUEST_WRITE) forbidden |= GUEST_SHARED_NO_WRITE;
     if (forbidden && touches(memory, start, size, forbidden)) return -LINUX_EACCES;
+    if (stack < 0) {
+        int error = split_stack(memory);
+        if (error) return error;
+        stack = 0;
+    }
     exec_invalidate(space->memory, start, (size_t)size);
     int error = space->host->protect(space, start, size, mm_host_access(permissions));
     if (error) return error;
@@ -1252,6 +1268,8 @@ static int fork_region(const MmSpace *child, const MmSpace *parent, GuestRegion 
 
 int mm_fork_copy(const MmSpace *child, const MmSpace *parent) {
     const GuestMemory *memory = parent->memory;
+    child->memory->start_stack = memory->start_stack;
+    child->memory->start_stack_size = memory->start_stack_size;
     // A window that grows (MmHost.grow) is as large as the parent's first.
     MmSpace larger;
     if (child->host->grow && child->high < parent->high) {
@@ -1273,4 +1291,6 @@ void mm_reset(const MmSpace *space) {
     guest_memory_lazy_drop_all(space->memory);
     mm_unmap(space, space->low, space->high - space->low);
     space->memory->stack = (GuestRegion){0};
+    space->memory->start_stack = (GuestAddress){0};
+    space->memory->start_stack_size = 0;
 }

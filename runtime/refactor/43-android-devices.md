@@ -6,7 +6,9 @@ ashmem 在 tmpfs 的匿名 inode 上保存区域大小、名称和保护掩码�
 
 Binder 的三个 context 分开注册 context manager。每个打开文件对应一份事务缓冲区和实例内的 endpoint。工作进程通过实例共享表投递事务和通知，接收方把数据写入自己的缓冲区，guest 以只读映射访问。实现覆盖 64 位协议、同步调用及回复、单向调用、标准 Binder 对象和句柄转换、FD 传递及基础死亡通知。FD 复用 tmpfs 的描述符传递和实例 broker 的句柄保留。事务池目前限制为 64 笔，每笔最多 256 KiB。scatter-gather 的间接缓冲区、FD 数组、SELinux transaction context、内核按需扩展 looper 线程池、binderfs 和活动设备的快照恢复尚未支持。
 
-Linux ARM64 用 `--debug aarch64-4k` 运行需要 4 KiB 页的 guest。Apple Silicon macOS 用 `--engine hv --debug aarch64-4k`。guest 的 Stage 1 采用 4 KiB 页，Hypervisor.framework 的 Stage 2 映射仍采用 16 KiB 宿主页。Stage 1 页表分别控制每个 4 KiB 页的读写与执行权限，文件共享映射保留同一个后备对象。这个模式的进程地址窗口为 8 GiB，exec 时按实例的 `vm.mmap_rnd_bits` 设置重新选址。fork 保留父进程地址。目前 macOS 的 4 KiB HV 模式没有快照支持。ELF 装载接受只执行的 PT_LOAD。
+Linux ARM64 用 `--debug aarch64-4k` 运行需要 4 KiB 页的 guest。Apple Silicon macOS 用 `--engine hv --debug aarch64-4k`。guest 的 Stage 1 采用 4 KiB 页，Hypervisor.framework 的 Stage 2 映射仍采用 16 KiB 宿主页。Stage 1 页表分别控制每个 4 KiB 页的读写与执行权限，文件共享映射保留同一个后备对象。进程可以在 64 KiB 到 4 GiB 之间显式映射，普通分配用 8 GiB 高地址窗口。exec 时高地址窗口按实例的 `vm.mmap_rnd_bits` 设置重新选址，fork 保留父进程地址。目前 macOS 的 4 KiB HV 模式没有快照支持。ELF 装载接受只执行的 PT_LOAD。
+
+Hypervisor.framework 固定宿主文件页时要求宿主映射可写。immutable 文件的内容在实例的生命周期内固定，因此只读共享映射可以在宿主用私有视图，guest 仍保留它的共享映射标志及文件身份。可写共享映射继续直接使用后备文件。
 
 `tests/android/devices.c` 由 Linux guest 测试编译运行，检查 ashmem 跨映射读写、pin/purge 和 Binder 跨进程往返与 FD 传递。`tests/android/servicemanager.sh` 另外使用 rootfs 中的 Android `servicemanager` 和 `service list` 检查实际 Bionic 客户端与服务端。ReDroid 10 ARM64 的 `system/apex` 已展开，运行前在 `/apex` 下按模块名链接；`com.android.runtime.debug` 应对应 `/apex/com.android.runtime`。
 
@@ -18,7 +20,7 @@ Linux ARM64 用 `--debug aarch64-4k` 运行需要 4 KiB 页的 guest。Apple Sil
 
 bind 支持 immutable 启动挂载里的目录。bind 保留原 inode，并以各自的挂载点解析目录 FD、`..` 和 `/proc/self/fd`。`MS_REMOUNT | MS_BIND` 可以更新单个 bind 的挂载标记。可写源、文件 bind、带子挂载的递归 bind、挂载堆叠、多个挂载命名空间及挂载快照尚未实现。
 
-`tests/android/init_fs.c` 检查 `/dev` 的标签、目录挂载、跨进程访问 inode、卸载后的 FD 和工作目录，以及反复挂载卸载。也检查以 `/proc/self/fd/N` 修改 socket inode 的权限，并通过 `mountinfo` 读取传播组。
+`tests/android/init_fs.c` 检查 `/dev` 的标签、目录挂载、跨进程访问 inode、卸载后的 FD 和工作目录，以及反复挂载卸载。也检查以 `/proc/self/fd/N` 修改 socket inode 的权限，并通过 `mountinfo` 读取传播组。`tests/android/hv_pages.c` 同时核对 `/proc/self/stat` 发布的初始栈地址在 `/proc/self/maps` 的栈区间内。Bionic 用这两个文件确定主线程的栈边界。
 
 ## 实测进度
 

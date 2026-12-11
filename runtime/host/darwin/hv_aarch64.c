@@ -160,7 +160,8 @@ const DebugOptionInfo hv_aarch64_debug_options[] = {
 //   [0x200004000, 0x200004000 + 120 * 4 MiB)   : per-process Stage-1 page-table pools
 //   [0x400000000 + slot * 8 GiB, +8 GiB)       : per-process guest RAM (up to 120 concurrent procs)
 //
-// Each guest process sees identical VA [0x8000000000, +8 GiB), isolated by its own TTBR0_EL1 + ASID.
+// Each guest process has its own TTBR0_EL1 and ASID. The 4 KiB mode also
+// supports mappings below 4 GiB and relocates its high arena at exec.
 
 enum {
     HV_PAGE_SIZE = 16384,   // Hypervisor.framework Stage-2 mapping alignment
@@ -443,6 +444,11 @@ static void pt_unmap_range(HvProcess *proc, uint64_t start, size_t size) {
     int changed = 0;
     pthread_mutex_lock(&proc->pt_lock);
     for (uint64_t va = start & ~(page - 1); va < end; va += page) {
+        const GuestWindow *window = &proc->space->window.view;
+        if (window->subpages && va >= window->subpage_low_size && va < window->subpage_base) {
+            va = window->subpage_base;
+            if (va >= end) break;
+        }
         uint64_t *entry = pt_leaf_locked(proc, va, 0);
         if (!entry || !(*entry & PTE_VALID)) continue;
         uint64_t ipa = *entry & pt_address_mask(proc);
@@ -623,8 +629,12 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va, unsigned access) {
                 if (!proc->next_ipa) proc->next_ipa = proc->ipa_base;
                 uint64_t ipa = proc_ipa_alloc_locked(proc);
                 uintptr_t host = bytes & ~(uintptr_t)(HV_PAGE_SIZE - 1);
-                hv_return_t result = ipa ? hv.api.vm_map((void *)host, ipa, HV_PAGE_SIZE,
-                                                         HV_MEM_READ | HV_MEM_WRITE | HV_MEM_EXEC) : -1;
+                // Stage 2 cannot wire an O_RDONLY shared file view for writing.
+                // The backing can be wired with the same access as the guest PTE.
+                uint64_t access_mask = HV_MEM_READ;
+                if (region->permissions & GUEST_WRITE) access_mask |= HV_MEM_WRITE;
+                if (region->permissions & GUEST_EXEC) access_mask |= HV_MEM_EXEC;
+                hv_return_t result = ipa ? hv.api.vm_map((void *)host, ipa, HV_PAGE_SIZE, access_mask) : -1;
                 if (ipa && result == HV_OK) {
                     uint64_t address = ipa + (bytes & (HV_PAGE_SIZE - 1));
                     *entry = address | PTE_VALID | PTE_PAGE | PTE_AF | PTE_SH_INNER | flags;

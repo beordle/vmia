@@ -134,7 +134,7 @@ typedef struct GuestWindow {
     // Hardware-backed guest with 4 KiB pages inside larger host mappings. These entries
     // translate guest addresses for kernel accesses. The vCPU uses its own page tables.
     const uintptr_t *subpages;
-    uint64_t subpage_base;
+    uint64_t subpage_base, subpage_low_size;
 } GuestWindow;
 
 // A chunked window's table entry, GUEST_WINDOW_NO_CHUNK where its page is not made yet. (core/guest.h
@@ -195,7 +195,9 @@ static inline uintptr_t guest_window_paged_access(const GuestWindow *window, uin
 static inline uintptr_t guest_window_host(const GuestWindow *window, uint64_t guest) {
     if (window->subpages) {
         uint64_t offset = guest - window->subpage_base;
-        if (offset >= window->size) return 0;
+        if (guest < window->subpage_low_size) offset = guest;
+        else if (offset < window->size) offset += window->subpage_low_size;
+        else return 0;
         uintptr_t page = window->subpages[offset >> GUEST_WINDOW_PAGE_SHIFT];
         return page ? page + (offset & ((UINT64_C(1) << GUEST_WINDOW_PAGE_SHIFT) - 1)) : 0;
     }

@@ -742,7 +742,7 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
     if (current_thread) kernel_task_alone(&current_thread->task);
     for (size_t i = 0; i < 16; ++i)
         root.rlimits[i][0] = root.rlimits[i][1] = UINT64_MAX;
-    root.rlimits[3][0] = memory->stack.size;
+    root.rlimits[3][0] = MM_STACK_BYTES;
     root.rlimits[7][0] = root.rlimits[7][1] = GUEST_FD_LIMIT;
     guest_fd_table_init(&root.files);
     if (darwin_instance_shared_attach(&shared_instance, broker)) return -1;
@@ -1219,7 +1219,8 @@ static int64_t map_managed_guest(const uint64_t args[6]) {
     int mode = fcntl(fd, F_GETFL);
     if (mode < 0) return -darwin_linux_errno(errno);
     if ((mode & O_ACCMODE) == O_WRONLY) return -LINUX_EACCES;
-    MmSource source = {.host_file = fd, .writable = (mode & O_ACCMODE) == O_RDWR};
+    MmSource source = {.host_file = fd, .writable = (mode & O_ACCMODE) == O_RDWR,
+                       .immutable_file = resource->immutable_data != 0};
     if ((args[3] & 0x0f) == 2) return mm_map(&space, args, &source);
     if (!source.writable && (args[2] & 2)) return -LINUX_EACCES;
     source.shared_no_write = !source.writable;

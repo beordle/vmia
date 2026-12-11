@@ -630,7 +630,7 @@ static int64_t get_limit(const GuestMemory *memory, uint32_t resource, uint64_t 
     uint64_t limits[2];
     switch (resource) {
     case 3: // RLIMIT_STACK
-        limits[0] = memory->stack.size;
+        limits[0] = memory->start_stack_size ? memory->start_stack_size : memory->stack.size;
         limits[1] = UINT64_MAX;
         break;
     case 7: // RLIMIT_NOFILE

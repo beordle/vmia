@@ -1,10 +1,13 @@
 // A native Linux 4 KiB fixture for a host whose backing mappings have larger alignment.
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -12,9 +15,55 @@
 
 enum { PAGE = 4096, CHILDREN = 8 };
 
+static int check_start_stack(uintptr_t *base) {
+    char line[1024];
+    FILE *stat = fopen("/proc/self/stat", "r");
+    CHECK(stat && fgets(line, sizeof(line), stat));
+    CHECK(!fclose(stat));
+    char *name_end = strrchr(line, ')'), *next;
+    CHECK(name_end);
+    char *field = strtok_r(name_end + 1, " ", &next);
+    for (unsigned number = 3; field && number < 28; ++number) field = strtok_r(NULL, " ", &next);
+    CHECK(field);
+    uint64_t start = strtoull(field, NULL, 10);
+    CHECK(start);
+    FILE *maps = fopen("/proc/self/maps", "r");
+    CHECK(maps);
+    while (fgets(line, sizeof(line), maps)) {
+        unsigned long long low, high;
+        if (sscanf(line, "%llx-%llx", &low, &high) == 2 && low <= start && start <= high &&
+            strstr(line, "[stack]")) {
+            if (base) *base = (uintptr_t)low;
+            CHECK(!fclose(maps));
+            return 0;
+        }
+    }
+    fclose(maps);
+    fprintf(stderr, "start stack %#llx is outside the stack mapping\n", (unsigned long long)start);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) return (uintptr_t)&argc == strtoull(argv[1], NULL, 16);
     CHECK(sysconf(_SC_PAGESIZE) == PAGE);
+    struct rlimit limit;
+    CHECK(!getrlimit(RLIMIT_STACK, &limit) && limit.rlim_cur);
+    uintptr_t stack_base;
+    CHECK(!check_start_stack(&stack_base));
+    CHECK(!mprotect((void *)stack_base, PAGE, PROT_NONE));
+    CHECK(!check_start_stack(NULL));
+    CHECK(!mprotect((void *)stack_base, PAGE, PROT_READ | PROT_WRITE));
+    void *low_hint = (void *)(uintptr_t)0x18000000;
+    volatile unsigned char *low = mmap(low_hint, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(low == low_hint);
+    *low = 0xbc;
+    CHECK(!msync((void *)low, PAGE, 0));
+    int image = open(argv[0], O_RDONLY | O_CLOEXEC);
+    CHECK(image >= 0);
+    const volatile unsigned char *read_only = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, image, 0);
+    CHECK(read_only != MAP_FAILED && !close(image));
+    CHECK(read_only[0] == 0x7f && read_only[1] == 'E');
+    CHECK(!munmap((void *)read_only, PAGE));
     volatile unsigned char *pages =
         mmap(NULL, 4 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(pages != MAP_FAILED);
@@ -29,6 +78,7 @@ int main(int argc, char **argv) {
     pid_t child = fork();
     CHECK(child >= 0);
     if (!child) {
+        if (*low != 0xbc || check_start_stack(NULL)) _exit(3);
         pages[PAGE] = 0x99;
         _exit(2);
     }
@@ -62,6 +112,7 @@ int main(int argc, char **argv) {
     }
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
     CHECK(first[7] == 0xcd);
+    CHECK(*low == 0xbc && !munmap((void *)low, PAGE));
 
     int pipefd[2];
     pid_t children[CHILDREN];

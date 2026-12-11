@@ -591,7 +591,7 @@ const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *progra
     if (!engine.cpu_chosen) return "the worker chose no CPU for the guest";
     GuestCpuAux cpu_aux;
     guest_cpu_auxv(&engine.cpu, &cpu_aux);
-    if (guest_initial_stack(&prog_view, memory->stack, darwin_space_at(space, (uintptr_t)stack), page,
+    if (guest_initial_stack(&prog_view, memory, darwin_space_at(space, (uintptr_t)stack),
                             (GuestAddress){loader_bias}, vdso_addr,
                             &cpu_aux, random, path, argc, argv, envc, envp, sp))
         return "guest arguments exceed stack capacity";
