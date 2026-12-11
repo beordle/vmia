@@ -191,8 +191,9 @@ static MmFile *keep_file(const MmSpace *space, const MmSource *source, unsigned 
 // (RECORD_FLAGS). A region that straddles a bound splits in two, so the new list has at most two
 // more entries than the old one. An object that no region names any more is let go of
 // (core/instance/object.h), and a file that none names (MmFile).
-static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, unsigned mask,
-                  KernelObjectId object, uint64_t offset, MmFile *file, uint64_t file_offset) {
+static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, unsigned mask,
+                         KernelObjectId object, uint64_t offset, MmFile *file, uint64_t file_offset,
+                         int (*replace)(void *), void *context) {
     if (!size || size > UINT64_MAX - start) return -LINUX_EINVAL;
     uint64_t end = start + size;
     size_t count = memory->region_count;
@@ -220,6 +221,13 @@ static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, 
         updated[used++] = (GuestRegion){.start = {start}, .size = size, .permissions = bits, .object = object,
                                         .offset = kernel_object_valid(object) ? offset : 0, .file = file,
                                         .file_offset = file ? file_offset : 0};
+    if (replace) {
+        int error = replace(context);
+        if (error) {
+            free(updated);
+            return error;
+        }
+    }
     GuestRegion *old = memory->regions;
     memory->regions = updated;
     memory->region_count = coalesce(updated, used);
@@ -235,6 +243,17 @@ static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, 
     }
     free(old);
     return 0;
+}
+
+static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, unsigned mask,
+                  KernelObjectId object, uint64_t offset, MmFile *file, uint64_t file_offset) {
+    return record_change(memory, start, size, mode, bits, mask, object, offset, file, file_offset, NULL, NULL);
+}
+
+int mm_replace_shared_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
+                             KernelObjectId object, int (*replace)(void *), void *context) {
+    return record_change(memory, start, size, RECORD_MAP, permissions | GUEST_SHARED, 0,
+                         object, 0, NULL, 0, replace, context);
 }
 
 static const KernelObjectId no_object;
@@ -642,6 +661,11 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
     int64_t address;
     do address = place(space, start, low, high, size, alignment, lead, access, host_flags, source, offset);
     while (address == -LINUX_ENOMEM && size <= UINT64_MAX - lead && enlarge(&space, &larger, size + lead, &low, &high));
+    if (address == -LINUX_ENOMEM && !(flags & MAP_32BIT) &&
+        space->use_window_arena && space->arena_end && space->arena_end < space->high) {
+        address = place(space, start, space->arena_end, space->high, size, alignment, lead,
+                        access, host_flags, source, offset);
+    }
     if (address < 0) return address;
     // A new view of a shared object can write code the engine translated from another view.
     if (permissions & GUEST_SHARED) exec_invalidate(space->memory, (uint64_t)address, (size_t)size);

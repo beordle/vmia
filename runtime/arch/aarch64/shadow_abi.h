@@ -110,6 +110,7 @@
 // minus their start, so that both grow with a flag-free maximum and a zeroed state is empty.
 #define FN_SYNC_FLO (FN_COUNTS + 8 * FN_COUNT_SLOTS)
 #define FN_SYNC_HI (FN_SYNC_FLO + 8)
+#define FN_GUEST_APRR (FN_SYNC_HI + 8)
 #define FN_SYNC_EMPTY 0x7fffffffffffffff
 // The CTR_EL0 the guest reads: IminLine and DminLine 4 (lines of 16 words, FN_ICACHE_LINE bytes),
 // L1Ip PIPT, and DIC and IDC clear, so that a guest must clean the data cache to the point of

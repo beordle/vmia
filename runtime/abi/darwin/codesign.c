@@ -378,7 +378,7 @@ static int ber_is_eoc(const unsigned char *p, const unsigned char *end) {
 // Verify RFC 5652 CMS SignedData over `cd_blob` (CodeDirectory) and check that the signer cert
 // chains to one of the built-in Apple Root CAs.
 static int verify_cms_apple(const uint8_t *cms, size_t cms_len,
-                            const uint8_t *cd_blob, size_t cd_len) {
+                            const uint8_t *cd_blob, size_t cd_len, uint8_t fingerprint[32]) {
     // 1. ContentInfo ::= SEQUENCE { contentType OID(signedData), [0] EXPLICIT SignedData }
     unsigned char *p = (unsigned char *)cms;
     const unsigned char *end = cms + cms_len;
@@ -608,7 +608,8 @@ static int verify_cms_apple(const uint8_t *cms, size_t cms_len,
             if (!sig_ok) continue;
 
             // Verify certificate chain against Apple Root CAs (supports SHA-1/SHA-256/SHA-384/SHA-512 RSA & ECDSA).
-            if (verify_chain_to_apple_roots(signer, certs, n_certs, roots, n_roots)) {
+            if (verify_chain_to_apple_roots(signer, certs, n_certs, roots, n_roots) &&
+                (!fingerprint || mbedtls_sha256(signer->raw, signer->raw_len, fingerprint, 0) == 0)) {
                 ok = 1;
                 break;
             }
@@ -757,6 +758,7 @@ static int verify_thin_slice(const uint8_t *slice, size_t slice_size,
 
     // Step 2: Verify EVERY page hash in CodeDirectory (0 .. n_code - 1)
     size_t page_size = page_shift ? ((size_t)1u << page_shift) : (size_t)code_limit;
+    if (!page_size || !code_limit || n_code != (code_limit - 1) / page_size + 1) return 0;
     for (uint32_t i = 0; i < n_code; ++i) {
         uint64_t off = (uint64_t)i * page_size;
         if (off >= code_limit) return 0;
@@ -812,7 +814,7 @@ static int verify_thin_slice(const uint8_t *slice, size_t slice_size,
     }
 
     // Step 3: Verify CMS SignedData against Apple Root CA chain
-    int apple_ok = (cms && cms_len > 0) ? verify_cms_apple(cms, cms_len, cd, cd_len) : 0;
+    int apple_ok = (cms && cms_len > 0) ? verify_cms_apple(cms, cms_len, cd, cd_len, out ? out->signer : NULL) : 0;
     if (policy && policy->require_apple_anchor && !apple_ok)
         return 0;
 
@@ -857,4 +859,30 @@ int darwin_codesign_verify(const uint8_t *image, size_t size,
     }
 
     return verify_thin_slice(image, size, policy, read_bundle_file, ctx, out);
+}
+
+int darwin_codesign_verify_arm64_at(const uint8_t *image, size_t size, uint64_t offset,
+                                    DarwinCodesignResult *out) {
+    const DarwinCodesignPolicy policy = {.require_apple_anchor = 1};
+    if (!image || size < 32 || !out) return 0;
+    memset(out, 0, sizeof(*out));
+    uint32_t magic = read_be32(image);
+    if (magic == FAT_MAGIC_BE || magic == FAT_MAGIC_64_BE) {
+        uint32_t count = read_be32(image + 4);
+        size_t stride = magic == FAT_MAGIC_64_BE ? 32 : 20;
+        if (count > 16 || count > (size - 8) / stride) return 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint8_t *entry = image + 8 + i * stride;
+            if (read_be32(entry) != 0x0100000cu) continue;
+            uint64_t start = stride == 32 ? read_be64(entry + 8) : read_be32(entry + 8);
+            uint64_t len = stride == 32 ? read_be64(entry + 16) : read_be32(entry + 12);
+            if (start != offset) continue;
+            if (start > size || len > size - start || len < 32) return 0;
+            return read_le32(image + start + 4) == 0x0100000cu &&
+                   verify_thin_slice(image + start, (size_t)len, &policy, NULL, NULL, out);
+        }
+        return 0;
+    }
+    return !offset && read_le32(image + 4) == 0x0100000cu &&
+           verify_thin_slice(image, size, &policy, NULL, NULL, out);
 }

@@ -69,6 +69,69 @@ static int fail(const char *format, ...) {
 // Forward declaration for worker_path (used by boot-darwin and instance_run).
 static int worker_path(char worker[PATH_MAX], int unsandboxed);
 
+static int copy_file_mode(const char *src, const char *dst, mode_t mode) {
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    if (in < 0) return -1;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (out < 0) { close(in); return -1; }
+    unsigned char buf[16384];
+    ssize_t n;
+    int err = 0;
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w <= 0) { err = -1; break; }
+            off += w;
+        }
+        if (err) break;
+    }
+    if (n < 0) err = -1;
+    close(out);
+    close(in);
+    return err;
+}
+
+static void install_guest_camera_plugin(const char *worker, const char *upper) {
+    char dir[PATH_MAX];
+    const char *marker = strstr(worker, "/ELFRuntimeWorker.app/");
+    size_t dlen = marker ? (size_t)(marker - worker) : 0;
+    if (!dlen) {
+        const char *slash = strrchr(worker, '/');
+        if (!slash || slash == worker) return;
+        dlen = (size_t)(slash - worker);
+    }
+    if (dlen >= sizeof(dir)) return;
+    memcpy(dir, worker, dlen);
+    dir[dlen] = '\0';
+
+    char src_plist[PATH_MAX], src_bin[PATH_MAX];
+    if (snprintf(src_plist, sizeof(src_plist), "%s/VMIACamera.plugin/Contents/Info.plist", dir) >= (int)sizeof(src_plist) ||
+        snprintf(src_bin, sizeof(src_bin), "%s/VMIACamera.plugin/Contents/MacOS/VMIACamera", dir) >= (int)sizeof(src_bin))
+        return;
+    if (access(src_plist, R_OK) != 0 || access(src_bin, R_OK) != 0) return;
+
+    const char *dirs[] = {
+        "Library", "Library/CoreMediaIO", "Library/CoreMediaIO/Plug-Ins", "Library/CoreMediaIO/Plug-Ins/DAL",
+        "Library/CoreMediaIO/Plug-Ins/DAL/VMIACamera.plugin",
+        "Library/CoreMediaIO/Plug-Ins/DAL/VMIACamera.plugin/Contents",
+        "Library/CoreMediaIO/Plug-Ins/DAL/VMIACamera.plugin/Contents/MacOS",
+    };
+    char path[PATH_MAX];
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        if (snprintf(path, sizeof(path), "%s/%s", upper, dirs[i]) < (int)sizeof(path))
+            (void)mkdir(path, 0755);
+    }
+    if (snprintf(path, sizeof(path), "%s/Library/CoreMediaIO/Plug-Ins/DAL/.wh..wh..opq", upper) < (int)sizeof(path)) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        if (fd >= 0) close(fd);
+    }
+    if (snprintf(path, sizeof(path), "%s/Library/CoreMediaIO/Plug-Ins/DAL/VMIACamera.plugin/Contents/Info.plist", upper) < (int)sizeof(path))
+        (void)copy_file_mode(src_plist, path, 0644);
+    if (snprintf(path, sizeof(path), "%s/Library/CoreMediaIO/Plug-Ins/DAL/VMIACamera.plugin/Contents/MacOS/VMIACamera", upper) < (int)sizeof(path))
+        (void)copy_file_mode(src_bin, path, 0755);
+}
+
 static int role_boot_darwin(int argc, char **argv) {
     const char *rootfs = NULL;
     const char *control = NULL;
@@ -150,6 +213,11 @@ static int role_boot_darwin(int argc, char **argv) {
     char worker[PATH_MAX];
     int error = worker_path(worker, unsandboxed);
     if (error) return fail("worker binary unavailable (%s)", strerror(error));
+    if (upper && !strcmp(rootfs, "/")) {
+        // Audio uses Apple's built-in /System/Library/Audio/Plug-Ins/HAL/AppleVirtIOSound.driver
+        // matched natively via in-kernel IOKit (zero rootfs modification).
+        install_guest_camera_plugin(worker, upper);
+    }
     if (restore_path) return instance_boot_darwin_restore(worker, rootfs, control, restore_path, restore_lazy);
     return instance_boot_darwin(worker, rootfs, control);
 }
@@ -214,6 +282,7 @@ static int role_exec_darwin(int argc, char **argv) {
         .user = user,
         .allow_setuid = true,
         .gpu = RUN_GPU_OFF,
+        .audio = true,
     };
     char *record = NULL;
     size_t size = 0;

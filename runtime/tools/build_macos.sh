@@ -56,3 +56,19 @@ xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -bundle -arch arm64 -arch arm64
     -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
     -o "$metal_bundle/Contents/MacOS/VMIAMetal"
 codesign --force --sign - "$metal_bundle"
+audio_bundle="$build_dir/VMIAAudio.driver"
+mkdir -p "$audio_bundle/Contents/MacOS"
+cp "$source_dir/guest/darwin/VMIAAudio/Info.plist" "$audio_bundle/Contents/Info.plist"
+xcrun clang -O2 -Wall -Wextra -Werror -bundle -arch arm64 -arch arm64e \
+    "$source_dir/guest/darwin/VMIAAudio/VMIAAudio.c" \
+    -framework CoreFoundation \
+    -o "$audio_bundle/Contents/MacOS/VMIAAudio"
+codesign --force --sign - "$audio_bundle"
+camera_bundle="$build_dir/VMIACamera.plugin"
+mkdir -p "$camera_bundle/Contents/MacOS"
+cp "$source_dir/guest/darwin/VMIACamera/Info.plist" "$camera_bundle/Contents/Info.plist"
+xcrun clang -O2 -Wall -Wextra -Werror -bundle -arch arm64 -arch arm64e \
+    "$source_dir/guest/darwin/VMIACamera/VMIACamera.c" \
+    -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework CoreMediaIO \
+    -o "$camera_bundle/Contents/MacOS/VMIACamera"
+codesign --force --sign - "$camera_bundle"

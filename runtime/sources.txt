@@ -604,6 +604,7 @@ host/darwin/shadow_share.c
 [macos-worker]
 worker/darwin_aarch64.c
 host/darwin/hv_aarch64.c
+host/darwin/hv_aarch64_vm.c
 host/darwin/worker_start.c
 
 # The iOS AArch64 worker: a library in an app's process, which creates no process.

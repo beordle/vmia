@@ -51,6 +51,9 @@ int mm_record_map(GuestMemory *memory, uint64_t start, uint64_t size, unsigned p
 // this process holds (kernel_object_get): the list keeps the hold.
 int mm_record_map_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
                          KernelObjectId object, uint64_t offset);
+// Prepare the region split, replace the host backing, then publish the new shared mapping.
+int mm_replace_shared_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
+                             KernelObjectId object, int (*replace)(void *), void *context);
 // The same for a private mapping the host made of `source`'s file from `source_offset` on (a
 // source's MmHost.map), of program image `object` (none: KernelObjectId 0) from `offset` on: where the
 // host keeps files (MmHost.file_keep), the region names the file too (GuestRegion.file), and a fork
