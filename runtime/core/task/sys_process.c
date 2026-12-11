@@ -790,11 +790,17 @@ int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask
     KernelProcess *parent = task->process;
     guest_fd_table_init(table);
     KernelFiles *parent_files = kernel_task_files(task);
-    int error = kernel_files_inherit(parent_files, files, table, 0);
+    int error = 0;
+    if (flags & KERNEL_CLONE_FILES) error = kernel_files_share_table(parent_files);
     if (error) return error;
-    guest_fd_table_copy(parent_files->table, table);
-    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
-        if (kernel_pidfd_cloning(guest_fd_get(table, fd))) guest_fd_close(table, fd);
+    GuestFdTable *child_table = flags & KERNEL_CLONE_FILES ? parent_files->table : table;
+    error = kernel_files_inherit(parent_files, files, child_table, !!(flags & KERNEL_CLONE_FS));
+    if (error) return error;
+    if (!(flags & KERNEL_CLONE_FILES)) {
+        guest_fd_table_copy(parent_files->table, table);
+        for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
+            if (kernel_pidfd_cloning(guest_fd_get(table, fd))) guest_fd_close(table, fd);
+    }
     kernel_signal_inherit_actions(child, parent);
     if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(child->actions);
     child->machine = parent->machine;

@@ -15,6 +15,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct KernelFdTableShare {
+    _Atomic unsigned refs;
+    GuestFdTable table;
+} KernelFdTableShare;
+
 // kernel_files_may_use, inline where a walk enters a mount: a concurrent file system costs one test.
 static inline int may_use(const KernelFsOps *ops) {
     return ops->concurrent || !kernel_lock_files_shared(kernel_current) ? 0 : KERNEL_RESTART_EXCLUSIVE;
@@ -35,6 +40,34 @@ int kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine mach
     fs->refs = 1;
     fs->umask = 022;
     *files = (KernelFiles){.table = table, .machine = machine, .fs = fs, .block = block};
+    return 0;
+}
+
+int kernel_files_share_table(KernelFiles *files) {
+    if (files->table_share) return 0;
+    KernelFdTableShare *share = calloc(1, sizeof(*share));
+    if (!share) return -LINUX_ENOMEM;
+    atomic_store(&share->refs, 1);
+    guest_fd_table_init(&share->table);
+    guest_fd_table_restore(&share->table, files->table);
+    files->table = &share->table;
+    files->table_share = share;
+    return 0;
+}
+
+int kernel_files_unshare_table(KernelFiles *files) {
+    KernelFdTableShare *old = files->table_share;
+    if (!old || atomic_load(&old->refs) == 1) return 0;
+    KernelFdTableShare *copy = calloc(1, sizeof(*copy));
+    if (!copy) return -LINUX_ENOMEM;
+    atomic_store(&copy->refs, 1);
+    guest_fd_table_init(&copy->table);
+    guest_fd_table_copy(&old->table, &copy->table);
+    copy->table.posix_lock_pid = old->table.posix_lock_pid;
+    copy->table.shared_owner_pid = old->table.shared_owner_pid;
+    files->table = &copy->table;
+    files->table_share = copy;
+    atomic_fetch_sub(&old->refs, 1);
     return 0;
 }
 
@@ -1254,11 +1287,19 @@ int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTa
     if (share) {
         ++files->fs->refs;
         *child = (KernelFiles){.table = table, .machine = files->machine, .fs = files->fs, .block = files->block};
+        if (table == files->table && files->table_share) {
+            child->table_share = files->table_share;
+            atomic_fetch_add(&child->table_share->refs, 1);
+        }
         return 0;
     }
 
     int error = kernel_files_init(child, table, files->machine, files->block);
     if (error) return error;
+    if (table == files->table && files->table_share) {
+        child->table_share = files->table_share;
+        atomic_fetch_add(&child->table_share->refs, 1);
+    }
     KernelFsContext *copy = child->fs;
     copy->umask = source->umask;
     copy->mount_instance = source->mount_instance;
@@ -1325,6 +1366,12 @@ int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTa
 }
 
 void kernel_files_release(KernelFiles *files) {
+    KernelFdTableShare *share = files->table_share;
+    files->table_share = NULL;
+    if (share && atomic_fetch_sub(&share->refs, 1) == 1) {
+        guest_fd_table_close_all(&share->table);
+        free(share);
+    }
     KernelFsContext *context = files->fs;
     files->fs = NULL;
     if (!context || --context->refs) return;
@@ -1340,10 +1387,21 @@ void kernel_files_release(KernelFiles *files) {
     free(context);
 }
 
-void kernel_files_move(KernelFiles *to, KernelFiles *from) {
-    GuestFdTable *table = to->table;
+void kernel_files_move(KernelFiles *to, KernelFiles *from, GuestFdTable *own_table) {
     kernel_files_release(to);
     *to = *from;
-    to->table = table;
+    // A vfork child may have copied a CLONE_FILES table into its private
+    // storage before exec. Its inherited share reference then belongs to the
+    // old table, not to the table being moved into this process.
+    if (to->table_share && to->table != &to->table_share->table) {
+        KernelFdTableShare *old = to->table_share;
+        to->table_share = NULL;
+        if (atomic_fetch_sub(&old->refs, 1) == 1) {
+            guest_fd_table_close_all(&old->table);
+            free(old);
+        }
+    }
+    if (!to->table_share) to->table = own_table;
     from->fs = NULL;
+    from->table_share = NULL;
 }

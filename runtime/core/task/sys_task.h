@@ -44,7 +44,8 @@ typedef struct {
 } KernelCloneArgs;
 
 typedef enum {
-    // A thread of this process: shares memory, files, working directory and signal handlers.
+    // A thread of this process: shares memory and signal handlers; CLONE_FILES
+    // and CLONE_FS independently choose whether the other state is shared.
     KERNEL_TASK_THREAD = 1,
     // A new process with a copy of this one's memory and files; with CLONE_VM (only together with
     // CLONE_VFORK) one that shares the parent's memory, the parent waiting, until it calls execve
@@ -54,7 +55,7 @@ typedef enum {
 
 // The arguments of clone (x86-64 56, AArch64 220) in `raw`, the architecture's order. Returns the
 // kind of task, or a negative Linux errno: EINVAL for a combination Linux refuses, and for one
-// this kernel does not carry out (a thread with its own files, a process sharing memory without
+// this kernel does not carry out (a process sharing memory without
 // CLONE_VFORK, namespaces), as a Linux kernel configured without it refuses it.
 int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelCloneArgs *out);
 // Reads clone3's length-versioned guest structure and normalizes it to the same request. A stack
@@ -72,6 +73,8 @@ KernelCloneArgs kernel_clone_fork(int vfork);
 // The KernelTask of a thread `parent` creates: in the parent's process, with what Linux passes on
 // to a new thread (the signal mask, the credentials).
 void kernel_task_clone(KernelTask *child, const KernelTask *parent, int thread);
+// Apply CLONE_FILES and CLONE_FS to an already initialized child thread.
+int kernel_task_clone_files(KernelTask *child, const KernelTask *parent, uint64_t flags);
 KernelFiles *kernel_task_files(const KernelTask *task);
 void kernel_task_publish_mountns(const KernelTask *task);
 // Lets go of what `task` holds of its own (its seccomp filters, its transfer buffer), once its

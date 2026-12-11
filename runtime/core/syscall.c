@@ -48,7 +48,7 @@ enum {
 static inline KernelFiles *files_of(const KernelTask *task) { return kernel_task_files(task); }
 
 static inline GuestFdTable *table_of(const KernelTask *task) {
-    KernelFiles *files = task->process->files;
+    KernelFiles *files = kernel_task_files(task);
     return files ? files->table : NULL;
 }
 
@@ -80,7 +80,11 @@ static int64_t file_call(KernelTask *task, KernelFileCall op, const uint64_t arg
 // A socket call (core/net/socket.h) over the process's descriptors.
 static int64_t socket_call(KernelTask *task, KernelSocketCall op, const uint64_t args[6]) {
     const GuestSockets *sockets = task->process->sockets;
-    return sockets ? guest_socket_operation(sockets, op, args) : -LINUX_ENOSYS;
+    if (!sockets) return -LINUX_ENOSYS;
+    GuestSockets current = *sockets;
+    current.files = table_of(task);
+    current.kernel_files = files_of(task);
+    return guest_socket_operation(&current, op, args);
 }
 
 // The mapping calls, the worker's (HostMem).
@@ -353,7 +357,6 @@ int64_t kernel_clone_guest(KernelTask *task, KernelCloneArgs request, int kind) 
     uint64_t flags = request.flags;
     int error = kernel_clone_check_namespaces(task, flags);
     if (error) return error;
-    if (kind == KERNEL_TASK_PROCESS && (flags & KERNEL_CLONE_FS) && !clone_fs_vfork) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_PARENT_SETTID) && !tid_word(memory, request.parent_tid)) return -LINUX_EFAULT;
     if ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) && !tid_word(memory, request.child_tid))
         return -LINUX_EFAULT;

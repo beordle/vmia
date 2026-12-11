@@ -888,6 +888,12 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
     child->arch.saved_fpsr = parent->arch.saved_fpsr;
     child->arch.tls = (flags & KERNEL_CLONE_SETTLS) ? request->tls : parent->arch.tls;
     kernel_task_clone(&child->thread.task, &parent->thread.task, 1);
+    int files_error = kernel_task_clone_files(&child->thread.task, &parent->thread.task, flags);
+    if (files_error) {
+        kernel_task_release(&child->thread.task);
+        free_thread_state(child);
+        return files_error;
+    }
     child->set_tid = (flags & KERNEL_CLONE_CHILD_SETTID) ? request->child_tid : 0;
     child->clear_tid = (flags & KERNEL_CLONE_CHILD_CLEARTID) ? request->child_tid : 0;
     child->start_pc = next_pc;
@@ -1023,10 +1029,11 @@ static _Noreturn void exit_thread(DarwinThread *state, int status) {
     FixedProcess *self = process_of(task->process);
     const GuestMemory *memory = &self->space->memory;
     if (state->robust_list_head)
-        darwin_futex_exit_robust_list(memory, state->robust_list_head, (uint32_t)state->thread.tid);
+        darwin_futex_exit_robust_list(darwin_guest_futex_table(task->process), memory,
+                                      state->robust_list_head, (uint32_t)state->thread.tid);
     if (state->clear_tid && writable_tid(memory, state->clear_tid)) {
         publish_tid(memory, state->clear_tid, 0);
-        darwin_futex_wake_word(memory, state->clear_tid, 1);
+        darwin_futex_wake_word(darwin_guest_futex_table(task->process), memory, state->clear_tid, 1);
     }
     lock_engine_state();
     aarch64_shadow_thread_exit(&state->arch);

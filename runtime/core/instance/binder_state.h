@@ -35,19 +35,29 @@ typedef struct {
     uint32_t domain;
     uint64_t cookie, pointer;
     uint32_t flags, object_flags;
+    uint32_t max_threads, requested_threads, started_threads;
 } KernelBinderProc;
 
 typedef struct {
     uint32_t owner;
     uint32_t flags;
     uint64_t pointer, cookie;
+    uint32_t strong_refs, weak_refs;
+    uint32_t notices;
+    int32_t notice_tid;
+    uint64_t notice_sequence;
 } KernelBinderNode;
 
 typedef struct {
     uint32_t proc, node, strong, weak;
-    uint64_t death_cookie;
-    uint8_t death_requested;
+    uint32_t death;
 } KernelBinderRef;
+
+typedef struct {
+    uint32_t proc, node;
+    uint64_t cookie;
+    uint8_t state, clear_pending, orphan;
+} KernelBinderDeath;
 
 typedef struct {
     union {
@@ -57,6 +67,7 @@ typedef struct {
     KernelObjectId description;
     uint32_t offset, flags;
     uint8_t kind;
+    uint8_t array;
 } KernelBinderFd;
 
 typedef struct {
@@ -64,8 +75,9 @@ typedef struct {
     int32_t from_tid, to_tid;
     uint32_t code, flags, node, sender_uid;
     uint32_t data_size, offsets_size, extra_size, buffer_offset;
-    uint32_t response_to;
+    uint32_t response_to, translated_objects;
     uint8_t state, one_way, buffer_live, fd_count;
+    uint8_t target_held;
     uint64_t sequence;
     KernelBinderFd fds[KERNEL_BINDER_FDS];
     unsigned char payload[KERNEL_BINDER_PAYLOAD];
@@ -81,6 +93,7 @@ typedef struct {
 typedef struct {
     uint32_t proc, looper;
     int32_t tid;
+    uint8_t registered, waiting;
 } KernelBinderThread;
 
 // Pointer-free records shared by every process in the instance. IDs are table indices plus one.
@@ -94,6 +107,7 @@ typedef struct {
     KernelBinderProc procs[KERNEL_BINDER_PROCS];
     KernelBinderNode nodes[KERNEL_BINDER_NODES];
     KernelBinderRef refs[KERNEL_BINDER_REFS];
+    KernelBinderDeath deaths[KERNEL_BINDER_REFS];
     KernelBinderEvent events[KERNEL_BINDER_EVENTS];
     KernelBinderThread threads[KERNEL_BINDER_THREADS];
     KernelBinderTransaction transactions[KERNEL_BINDER_TRANSACTIONS];

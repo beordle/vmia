@@ -243,7 +243,7 @@ typedef struct {
 } WindowsVfork;
 
 // The descriptors of the process `task` runs for (KernelProcess.files: a vfork child's own).
-static GuestFdTable *files_of(const KernelTask *task) { return kernel_process_fds(task->process); }
+static GuestFdTable *files_of(const KernelTask *task) { return kernel_task_files(task)->table; }
 
 // What a guest process of the worker is to core/ (core/task/task.h), before the rest of it is set:
 // its machine, the worker's Host, its memory, files and sockets.
@@ -459,7 +459,12 @@ static int64_t clone_thread(const uint64_t args[6]) {
     }
     engine->set_tls(child->engine, flags & SETTLS ? args[4] : active_tls());
     if (flags & CHILD_CLEARTID) child->guest.clear_tid = args[3];
-    uint32_t tid = windows_thread_add(&child->guest, &active->guest, (uint32_t)args[5]);
+    int32_t tid = windows_thread_add(&child->guest, &active->guest, (uint32_t)args[5], flags);
+    if (tid < 0) {
+        CloseHandle(ready);
+        free_thread(child);
+        return tid;
+    }
     uintptr_t native = _beginthreadex(NULL, 0, enter_child, child, 0, NULL);
     if (!native) {
         windows_thread_remove(&child->guest);
@@ -1641,7 +1646,8 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
         windows_threads_start(&thread->guest, &worker.root->process);
         thread->guest.tid = record->tid; // the process's first thread may have ended before
     } else {
-        windows_thread_add(&thread->guest, &worker.root->main_thread.guest, record->tid);
+        windows_thread_add(&thread->guest, &worker.root->main_thread.guest, record->tid,
+                           KERNEL_CLONE_FS | KERNEL_CLONE_FILES);
     }
     engine->set_tls(thread->engine, record->tls);
     thread->snapshot_staged = 1;

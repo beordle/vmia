@@ -7,6 +7,7 @@
 #include "core/task/inprocess.h"
 #include "core/task/program.h"
 #include "core/task/task.h"
+#include "core/event/futex.h"
 #include "core/snapshot/snapshot.h"
 #include "window_memory.h"
 
@@ -57,6 +58,7 @@ int64_t darwin_guest_map_file(KernelTask *task, const GuestFdResource *file, con
 int64_t darwin_guest_fork(KernelTask *task, const uint64_t args[6]);
 int64_t darwin_guest_execve(KernelTask *task, const uint64_t args[6]);
 int64_t darwin_guest_futex(KernelTask *task, const uint64_t args[6]);
+KernelFutexTable *darwin_guest_futex_table(KernelProcess *process);
 int64_t darwin_guest_prlimit(KernelTask *task, const uint64_t args[6]);
 int darwin_guest_usage(KernelTask *task, int who, KernelRusage *out);
 

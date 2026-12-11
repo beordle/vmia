@@ -199,7 +199,7 @@ int64_t getcpu_guest(const GuestMemory *memory, const uint64_t args[6]) {
 // EBADF. Callers then copy by read and write: Go's io.Copy between sockets tries splice first and
 // takes any error but EINVAL as the copy's own (ENOSYS broke every TCP proxy written in Go).
 int64_t splice_guest(KernelTask *task, uint64_t fd_in, uint64_t fd_out) {
-    GuestFdTable *files = kernel_process_fds(task->process);
+    GuestFdTable *files = kernel_task_files(task)->table;
     if (!guest_fd_get(files, (int)(uint32_t)fd_in) || !guest_fd_get(files, (int)(uint32_t)fd_out))
         return -LINUX_EBADF;
     return -LINUX_EINVAL;
@@ -210,7 +210,8 @@ int64_t signalfd_guest(KernelTask *task, const uint64_t args[6], int has_flags) 
     if (args[2] != sizeof(uint64_t)) return -LINUX_EINVAL;
     uint64_t mask;
     if (guest_copy_in(memory, args[1], &mask, sizeof(mask))) return -LINUX_EFAULT;
-    return kernel_signalfd(kernel_process_fds(task->process), task->process, (int)(int32_t)args[0], mask, has_flags ? (unsigned)args[3] : 0);
+    return kernel_signalfd(kernel_task_files(task)->table, task->process, (int)(int32_t)args[0], mask,
+                           has_flags ? (unsigned)args[3] : 0);
 }
 
 int64_t inotify_init_guest(KernelTask *task, uint32_t flags) {
@@ -219,18 +220,18 @@ int64_t inotify_init_guest(KernelTask *task, uint32_t flags) {
     if (!events || !events->counter) return -LINUX_ENOSYS;
     // Reuse a zero-count eventfd: pollable/epollable, read returns EAGAIN when nonblocking,
     // and cleanly satisfies Chromium's FilePathWatcher / DnsConfigServicePosix watch setup.
-    return events->counter(kernel_process_fds(task->process), 0, flags);
+    return events->counter(kernel_task_files(task)->table, 0, flags);
 }
 
 int64_t inotify_add_watch_guest(KernelTask *task, int fd) {
     static _Atomic int next_wd = 1;
-    if (!guest_fd_get(kernel_process_fds(task->process), fd)) return -LINUX_EBADF;
+    if (!guest_fd_get(kernel_task_files(task)->table, fd)) return -LINUX_EBADF;
     int wd = atomic_fetch_add_explicit(&next_wd, 1, memory_order_relaxed);
     if (wd <= 0) wd = 1;
     return wd;
 }
 
 int64_t inotify_rm_watch_guest(KernelTask *task, int fd) {
-    if (!guest_fd_get(kernel_process_fds(task->process), fd)) return -LINUX_EBADF;
+    if (!guest_fd_get(kernel_task_files(task)->table, fd)) return -LINUX_EBADF;
     return 0;
 }
