@@ -202,18 +202,23 @@ int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
         return 0;
     }
     case VMIA_GPU_OP_CREATE_LIBRARY: {
-        // scalars: [guest_data_addr, data_size, is_source]
+        // scalars: [guest_data_addr, data_size, is_source, optional lang_version, optional compile_flags]
         if (in_scalar_count < 3 || !out_scalars || max_out_scalars < 1) return -1;
         uint64_t data_addr = in_scalars[0];
         uint64_t data_size = in_scalars[1];
         int is_source = in_scalars[2] != 0;
+        uint32_t lang_ver = in_scalar_count >= 4 ? (uint32_t)in_scalars[3] : 0;
+        uint32_t cflags = in_scalar_count >= 5 ? (uint32_t)in_scalars[4] : 0;
         if (!data_addr || !data_size || data_size > UINT64_C(256) * 1024 * 1024 ||
             !resolve || !resolve->resolve_guest) return -1;
         const void *host_data = resolve->resolve_guest(resolve->ctx, data_addr, (size_t)data_size);
         if (!host_data) return -1;
         void *bobj = NULL;
-        if (ctx->backend && ctx->backend->library_create && ctx->backend_ctx) {
-            bobj = ctx->backend->library_create(ctx->backend_ctx, host_data, (size_t)data_size, is_source);
+        if (ctx->backend && ctx->backend_ctx) {
+            if (ctx->backend->library_create_opts)
+                bobj = ctx->backend->library_create_opts(ctx->backend_ctx, host_data, (size_t)data_size, is_source, lang_ver, cflags);
+            else if (ctx->backend->library_create)
+                bobj = ctx->backend->library_create(ctx->backend_ctx, host_data, (size_t)data_size, is_source);
             if (!bobj) return -1;
         }
         uint32_t h = alloc_handle(ctx, VMIA_GPU_OBJ_LIBRARY, data_size, bobj);
@@ -245,7 +250,16 @@ int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
             return -1;
         }
         out_scalars[0] = h;
-        *out_scalar_count = 1;
+        if (max_out_scalars >= 4 && ctx->backend && ctx->backend->pipeline_get_info && ctx->backend_ctx && bobj) {
+            VmiaGpuPipelineInfo pi = {0};
+            ctx->backend->pipeline_get_info(ctx->backend_ctx, VMIA_GPU_OBJ_RENDER_PIPELINE, bobj, &pi);
+            out_scalars[1] = pi.max_total_threads;
+            out_scalars[2] = pi.thread_execution_width;
+            out_scalars[3] = pi.static_tg_mem_or_imageblock;
+            *out_scalar_count = 4;
+        } else {
+            *out_scalar_count = 1;
+        }
         return 0;
     }
     case VMIA_GPU_OP_CREATE_COMPUTE_PIPELINE: {
@@ -266,7 +280,16 @@ int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
             return -1;
         }
         out_scalars[0] = h;
-        *out_scalar_count = 1;
+        if (max_out_scalars >= 4 && ctx->backend && ctx->backend->pipeline_get_info && ctx->backend_ctx && bobj) {
+            VmiaGpuPipelineInfo pi = {0};
+            ctx->backend->pipeline_get_info(ctx->backend_ctx, VMIA_GPU_OBJ_COMPUTE_PIPELINE, bobj, &pi);
+            out_scalars[1] = pi.max_total_threads;
+            out_scalars[2] = pi.thread_execution_width;
+            out_scalars[3] = pi.static_tg_mem_or_imageblock;
+            *out_scalar_count = 4;
+        } else {
+            *out_scalar_count = 1;
+        }
         return 0;
     }
     case VMIA_GPU_OP_CREATE_SAMPLER: {
@@ -438,6 +461,149 @@ int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
         if (!out_pixels) return -1;
         if (ctx->backend && ctx->backend->texture_read && ctx->backend_ctx)
             return ctx->backend->texture_read(ctx->backend_ctx, tex_obj, &desc, out_pixels);
+        return 0;
+    }
+    case VMIA_GPU_OP_CREATE_TILE_PIPELINE: {
+        if (!out_scalars || max_out_scalars < 1 || !in_struct || in_struct_size < sizeof(VmiaGpuTilePipelineDesc))
+            return -1;
+        VmiaGpuTilePipelineDesc desc;
+        memcpy(&desc, in_struct, sizeof(desc));
+        desc.tile_function[VMIA_GPU_NAME_MAX - 1] = '\0';
+        VmiaGpuPipelineInfo pi = {0};
+        void *bobj = NULL;
+        if (ctx->backend && ctx->backend->tile_pipeline_create && ctx->backend_ctx) {
+            bobj = ctx->backend->tile_pipeline_create(ctx->backend_ctx, ctx, &desc, &pi);
+            if (!bobj) return -1;
+        }
+        uint32_t h = alloc_handle(ctx, VMIA_GPU_OBJ_RENDER_PIPELINE, 0, bobj);
+        if (!h) {
+            if (bobj && ctx->backend && ctx->backend->object_destroy && ctx->backend_ctx)
+                ctx->backend->object_destroy(ctx->backend_ctx, VMIA_GPU_OBJ_RENDER_PIPELINE, bobj);
+            return -1;
+        }
+        out_scalars[0] = h;
+        if (max_out_scalars >= 4) {
+            out_scalars[1] = pi.max_total_threads;
+            out_scalars[2] = pi.thread_execution_width;
+            out_scalars[3] = pi.static_tg_mem_or_imageblock;
+            *out_scalar_count = 4;
+        } else {
+            *out_scalar_count = 1;
+        }
+        return 0;
+    }
+    case VMIA_GPU_OP_CREATE_EVENT: {
+        if (!out_scalars || max_out_scalars < 1) return -1;
+        int is_shared = (in_scalar_count >= 1 && in_scalars[0] != 0) ? 1 : 0;
+        void *bobj = NULL;
+        if (ctx->backend && ctx->backend->event_create && ctx->backend_ctx) {
+            bobj = ctx->backend->event_create(ctx->backend_ctx, is_shared);
+            if (!bobj) return -1;
+        }
+        uint32_t h = alloc_handle(ctx, VMIA_GPU_OBJ_EVENT, 0, bobj);
+        if (!h) {
+            if (bobj && ctx->backend && ctx->backend->object_destroy && ctx->backend_ctx)
+                ctx->backend->object_destroy(ctx->backend_ctx, VMIA_GPU_OBJ_EVENT, bobj);
+            return -1;
+        }
+        out_scalars[0] = h;
+        *out_scalar_count = 1;
+        return 0;
+    }
+    case VMIA_GPU_OP_EVENT_OP: {
+        if (in_scalar_count < 2) return -1;
+        void *eobj = kernel_gpu_lookup(ctx, (uint32_t)in_scalars[0], VMIA_GPU_OBJ_EVENT);
+        if (!eobj) return -1;
+        uint32_t op_kind = (uint32_t)in_scalars[1];
+        uint64_t val = in_scalar_count >= 3 ? in_scalars[2] : 0;
+        uint64_t timeout_ms = in_scalar_count >= 4 ? in_scalars[3] : 0;
+        uint64_t out_val = 0;
+        int err = 0;
+        if (ctx->backend && ctx->backend->event_op && ctx->backend_ctx)
+            err = ctx->backend->event_op(ctx->backend_ctx, eobj, op_kind, val, timeout_ms, &out_val);
+        if (err) return err;
+        if (out_scalars && max_out_scalars >= 1) {
+            out_scalars[0] = out_val;
+            *out_scalar_count = 1;
+        }
+        return 0;
+    }
+    case VMIA_GPU_OP_GET_LIBRARY_FUNCTIONS: {
+        if (in_scalar_count < 1 || !out_struct || !max_out_struct) return -1;
+        void *lobj = kernel_gpu_lookup(ctx, (uint32_t)in_scalars[0], VMIA_GPU_OBJ_LIBRARY);
+        if (!lobj) return -1;
+        size_t written = 0;
+        if (ctx->backend && ctx->backend->library_get_functions && ctx->backend_ctx) {
+            if (ctx->backend->library_get_functions(ctx->backend_ctx, lobj, (char *)out_struct, max_out_struct, &written) != 0)
+                return -1;
+        }
+        *out_struct_size = written;
+        return 0;
+    }
+    case VMIA_GPU_OP_CREATE_VISIBLE_FUNC_TABLE: {
+        // scalars: [pso_handle, pso_kind, func_count]
+        if (in_scalar_count < 3 || !out_scalars || max_out_scalars < 1) return -1;
+        void *bobj = NULL;
+        if (ctx->backend && ctx->backend->vft_create && ctx->backend_ctx) {
+            bobj = ctx->backend->vft_create(ctx->backend_ctx, ctx, (uint32_t)in_scalars[0],
+                                            (uint32_t)in_scalars[1], (uint32_t)in_scalars[2]);
+            if (!bobj) return -1;
+        }
+        uint32_t h = alloc_handle(ctx, VMIA_GPU_OBJ_VISIBLE_FUNC_TABLE, 0, bobj);
+        if (!h) {
+            if (bobj && ctx->backend && ctx->backend->object_destroy && ctx->backend_ctx)
+                ctx->backend->object_destroy(ctx->backend_ctx, VMIA_GPU_OBJ_VISIBLE_FUNC_TABLE, bobj);
+            return -1;
+        }
+        out_scalars[0] = h;
+        *out_scalar_count = 1;
+        return 0;
+    }
+    case VMIA_GPU_OP_GET_FUNC_HANDLE: {
+        // scalars: [pso_handle, pso_kind, fn_handle]
+        if (in_scalar_count < 3 || !out_scalars || max_out_scalars < 1) return -1;
+        void *bobj = NULL;
+        if (ctx->backend && ctx->backend->func_handle_get && ctx->backend_ctx) {
+            bobj = ctx->backend->func_handle_get(ctx->backend_ctx, ctx, (uint32_t)in_scalars[0],
+                                                 (uint32_t)in_scalars[1], (uint32_t)in_scalars[2]);
+            if (!bobj) return -1;
+        }
+        uint32_t h = alloc_handle(ctx, VMIA_GPU_OBJ_FUNC_HANDLE, 0, bobj);
+        if (!h) {
+            if (bobj && ctx->backend && ctx->backend->object_destroy && ctx->backend_ctx)
+                ctx->backend->object_destroy(ctx->backend_ctx, VMIA_GPU_OBJ_FUNC_HANDLE, bobj);
+            return -1;
+        }
+        out_scalars[0] = h;
+        *out_scalar_count = 1;
+        return 0;
+    }
+    case VMIA_GPU_OP_SET_VISIBLE_FUNC: {
+        // scalars: [vft_handle, fh_handle, index]
+        if (in_scalar_count < 3) return -1;
+        if (ctx->backend && ctx->backend->vft_set_func && ctx->backend_ctx)
+            return ctx->backend->vft_set_func(ctx->backend_ctx, ctx, (uint32_t)in_scalars[0],
+                                              (uint32_t)in_scalars[1], (uint32_t)in_scalars[2]);
+        return 0;
+    }
+    case VMIA_GPU_OP_CREATE_ICB: {
+        if (!out_scalars || max_out_scalars < 1 || !in_struct || in_struct_size < sizeof(VmiaGpuIcbDesc))
+            return -1;
+        VmiaGpuIcbDesc desc;
+        memcpy(&desc, in_struct, sizeof(desc));
+        void *bobj = NULL;
+        if (ctx->backend && ctx->backend->icb_create && ctx->backend_ctx) {
+            bobj = ctx->backend->icb_create(ctx->backend_ctx, &desc);
+            if (!bobj) return -1;
+        }
+        uint32_t h = alloc_handle(ctx, VMIA_GPU_OBJ_ICB, 0, bobj);
+        if (!h) {
+            if (bobj && ctx->backend && ctx->backend->object_destroy && ctx->backend_ctx)
+                ctx->backend->object_destroy(ctx->backend_ctx, VMIA_GPU_OBJ_ICB, bobj);
+            return -1;
+        }
+        out_scalars[0] = h;
+        *out_scalar_count = 1;
         return 0;
     }
     default:

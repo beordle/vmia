@@ -263,8 +263,13 @@ static void *gpu_server_thread(void *arg) {
             break;
         }
         case GPU_IPC_CREATE_LIBRARY: {
-            if (payload && req.payload_len > 0 && be && be->library_create && bctx) {
-                void *bobj = be->library_create(bctx, payload, req.payload_len, req.arg0 != 0);
+            if (payload && req.payload_len > 0 && be && bctx) {
+                void *bobj = NULL;
+                if (be->library_create_opts)
+                    bobj = be->library_create_opts(bctx, payload, req.payload_len, req.arg0 != 0,
+                                                   (uint32_t)req.arg1, (uint32_t)req.arg2);
+                else if (be->library_create)
+                    bobj = be->library_create(bctx, payload, req.payload_len, req.arg0 != 0);
                 uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_LIBRARY, req.payload_len, bobj) : 0;
                 if (h) {
                     resp.status = 0;
@@ -452,6 +457,128 @@ static void *gpu_server_thread(void *arg) {
                             dyn_out = NULL;
                         }
                     }
+                }
+            }
+            break;
+        }
+        case GPU_IPC_CREATE_TILE_PIPELINE: {
+            if (payload && req.payload_len >= sizeof(VmiaGpuTilePipelineDesc) &&
+                be && be->tile_pipeline_create && bctx) {
+                VmiaGpuTilePipelineDesc desc;
+                memcpy(&desc, payload, sizeof(desc));
+                desc.tile_function[VMIA_GPU_NAME_MAX - 1] = '\0';
+                VmiaGpuPipelineInfo pi = {0};
+                void *bobj = be->tile_pipeline_create(bctx, &gctx, &desc, &pi);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_RENDER_PIPELINE, 0, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                    memcpy(out_buf, &pi, sizeof(pi));
+                    out_len = sizeof(pi);
+                    resp.payload_len = (uint32_t)out_len;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_RENDER_PIPELINE, bobj);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_GET_PIPELINE_INFO: {
+            void *pobj = kernel_gpu_lookup(&gctx, (uint32_t)req.arg0, (uint32_t)req.arg1);
+            if (pobj && be && be->pipeline_get_info && bctx) {
+                VmiaGpuPipelineInfo pi = {0};
+                be->pipeline_get_info(bctx, (uint32_t)req.arg1, pobj, &pi);
+                memcpy(out_buf, &pi, sizeof(pi));
+                out_len = sizeof(pi);
+                resp.status = 0;
+                resp.payload_len = (uint32_t)out_len;
+            }
+            break;
+        }
+        case GPU_IPC_CREATE_EVENT: {
+            if (be && be->event_create && bctx) {
+                void *bobj = be->event_create(bctx, req.arg0 != 0);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_EVENT, 0, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_EVENT, bobj);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_EVENT_OP: {
+            void *eobj = kernel_gpu_lookup(&gctx, (uint32_t)req.arg0, VMIA_GPU_OBJ_EVENT);
+            if (eobj && be && be->event_op && bctx) {
+                uint64_t oval = 0;
+                if (be->event_op(bctx, eobj, req.flags, req.arg1, req.arg2, &oval) == 0) {
+                    resp.status = 0;
+                    resp.res0 = oval;
+                }
+            }
+            break;
+        }
+        case GPU_IPC_GET_LIBRARY_FUNCTIONS: {
+            void *lobj = kernel_gpu_lookup(&gctx, (uint32_t)req.arg0, VMIA_GPU_OBJ_LIBRARY);
+            size_t cap = req.arg1 > 0 && req.arg1 <= 1024u * 1024u ? (size_t)req.arg1 : 65536u;
+            if (lobj && be && be->library_get_functions && bctx) {
+                dyn_out = malloc(cap);
+                if (dyn_out) {
+                    size_t written = 0;
+                    if (be->library_get_functions(bctx, lobj, (char *)dyn_out, cap, &written) == 0) {
+                        resp.status = 0;
+                        resp.payload_len = (uint32_t)written;
+                        out_len = written;
+                    } else {
+                        free(dyn_out);
+                        dyn_out = NULL;
+                    }
+                }
+            }
+            break;
+        }
+        case GPU_IPC_CREATE_VFT: {
+            if (be && be->vft_create && bctx) {
+                void *bobj = be->vft_create(bctx, &gctx, (uint32_t)req.arg0, (uint32_t)req.arg1, (uint32_t)req.arg2);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_VISIBLE_FUNC_TABLE, 0, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_VISIBLE_FUNC_TABLE, bobj);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_GET_FUNC_HANDLE: {
+            if (be && be->func_handle_get && bctx) {
+                void *bobj = be->func_handle_get(bctx, &gctx, (uint32_t)req.arg0, (uint32_t)req.arg1, (uint32_t)req.arg2);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_FUNC_HANDLE, 0, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_FUNC_HANDLE, bobj);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_SET_VFT_FUNC: {
+            if (be && be->vft_set_func && bctx)
+                resp.status = be->vft_set_func(bctx, &gctx, (uint32_t)req.arg0, (uint32_t)req.arg1, (uint32_t)req.arg2);
+            break;
+        }
+        case GPU_IPC_CREATE_ICB: {
+            if (payload && req.payload_len >= sizeof(VmiaGpuIcbDesc) && be && be->icb_create && bctx) {
+                VmiaGpuIcbDesc desc;
+                memcpy(&desc, payload, sizeof(desc));
+                void *bobj = be->icb_create(bctx, &desc);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_ICB, 0, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_ICB, bobj);
                 }
             }
             break;

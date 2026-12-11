@@ -280,20 +280,44 @@ static void *proxy_texture_create_shared(void *vctx, const KernelGpuContext *gct
     return (void *)(uintptr_t)resp.res0;
 }
 
-static void *proxy_library_create(void *vctx, const void *data, size_t size, int is_source) {
+static void *proxy_library_create_opts(void *vctx, const void *data, size_t size, int is_source,
+                                       uint32_t language_version, uint32_t compile_flags) {
     GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
     if (!pctx || !data || !size) return NULL;
     if (pctx->sock < 0)
-        return darwin_host_metal_backend.library_create(pctx->direct_ctx, data, size, is_source);
+        return darwin_host_metal_backend.library_create_opts(pctx->direct_ctx, data, size, is_source, language_version, compile_flags);
     GpuIpcReq req = {
         .magic = GPU_IPC_MAGIC,
         .op = GPU_IPC_CREATE_LIBRARY,
         .payload_len = (uint32_t)size,
         .arg0 = is_source ? 1u : 0u,
+        .arg1 = language_version,
+        .arg2 = compile_flags,
     };
     GpuIpcResp resp = {0};
     if (proxy_rpc(pctx, &req, data, -1, &resp, NULL, 0, NULL) != 0 || !resp.res0) return NULL;
     return (void *)(uintptr_t)resp.res0;
+}
+
+static void *proxy_library_create(void *vctx, const void *data, size_t size, int is_source) {
+    return proxy_library_create_opts(vctx, data, size, is_source, 0, 0);
+}
+
+static int proxy_library_get_functions(void *vctx, void *lib_obj, char *out_buf, size_t out_cap, size_t *out_len) {
+    GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
+    if (!pctx || !lib_obj || !out_buf || !out_cap || !out_len) return -1;
+    if (pctx->sock < 0)
+        return darwin_host_metal_backend.library_get_functions(pctx->direct_ctx, lib_obj, out_buf, out_cap, out_len);
+    GpuIpcReq req = {
+        .magic = GPU_IPC_MAGIC,
+        .op = GPU_IPC_GET_LIBRARY_FUNCTIONS,
+        .arg0 = (uint64_t)(uintptr_t)lib_obj,
+        .arg1 = out_cap,
+    };
+    GpuIpcResp resp = {0};
+    if (proxy_rpc(pctx, &req, NULL, -1, &resp, out_buf, out_cap, NULL) != 0) return -1;
+    *out_len = resp.payload_len;
+    return 0;
 }
 
 static uint32_t proxy_get_function_type(void *vctx, void *lib_obj, const char *name) {
@@ -411,6 +435,49 @@ static void *proxy_depth_stencil_create(void *vctx, const VmiaGpuDepthStencilDes
     return (void *)(uintptr_t)resp.res0;
 }
 
+static void *proxy_tile_pipeline_create(void *vctx, const KernelGpuContext *gctx,
+                                        const VmiaGpuTilePipelineDesc *desc,
+                                        VmiaGpuPipelineInfo *out_info) {
+    GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
+    if (!pctx || !desc) return NULL;
+    if (pctx->sock < 0)
+        return darwin_host_metal_backend.tile_pipeline_create(pctx->direct_ctx, gctx, desc, out_info);
+    VmiaGpuTilePipelineDesc translated = *desc;
+    translated.tile_library = srv_handle(gctx, desc->tile_library, VMIA_GPU_OBJ_LIBRARY);
+    translated.tile_function_handle = srv_handle(gctx, desc->tile_function_handle, VMIA_GPU_OBJ_FUNCTION);
+    uint32_t lfc = desc->linked_function_count < 16 ? desc->linked_function_count : 16;
+    translated.linked_function_count = lfc;
+    for (uint32_t i = 0; i < lfc; ++i)
+        translated.linked_functions[i] = srv_handle(gctx, desc->linked_functions[i], VMIA_GPU_OBJ_FUNCTION);
+    GpuIpcReq req = {
+        .magic = GPU_IPC_MAGIC,
+        .op = GPU_IPC_CREATE_TILE_PIPELINE,
+        .payload_len = sizeof(translated),
+    };
+    GpuIpcResp resp = {0};
+    VmiaGpuPipelineInfo pi = {0};
+    if (proxy_rpc(pctx, &req, &translated, -1, &resp, &pi, sizeof(pi), NULL) != 0 || !resp.res0) return NULL;
+    if (out_info) *out_info = pi;
+    return (void *)(uintptr_t)resp.res0;
+}
+
+static void proxy_pipeline_get_info(void *vctx, uint32_t kind, void *pso_obj, VmiaGpuPipelineInfo *out_info) {
+    GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
+    if (!pctx || !pso_obj || !out_info) return;
+    if (pctx->sock < 0) {
+        darwin_host_metal_backend.pipeline_get_info(pctx->direct_ctx, kind, pso_obj, out_info);
+        return;
+    }
+    GpuIpcReq req = {
+        .magic = GPU_IPC_MAGIC,
+        .op = GPU_IPC_GET_PIPELINE_INFO,
+        .arg0 = (uint64_t)(uintptr_t)pso_obj,
+        .arg1 = kind,
+    };
+    GpuIpcResp resp = {0};
+    proxy_rpc(pctx, &req, NULL, -1, &resp, out_info, sizeof(*out_info), NULL);
+}
+
 static void *proxy_fence_create(void *vctx) {
     GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
     if (!pctx) return NULL;
@@ -419,6 +486,97 @@ static void *proxy_fence_create(void *vctx) {
     GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_CREATE_FENCE};
     GpuIpcResp resp = {0};
     if (proxy_rpc(pctx, &req, NULL, -1, &resp, NULL, 0, NULL) != 0 || !resp.res0) return NULL;
+    return (void *)(uintptr_t)resp.res0;
+}
+
+static void *proxy_event_create(void *vctx, int is_shared) {
+    GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
+    if (!pctx) return NULL;
+    if (pctx->sock < 0)
+        return darwin_host_metal_backend.event_create(pctx->direct_ctx, is_shared);
+    GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_CREATE_EVENT, .arg0 = is_shared ? 1u : 0u};
+    GpuIpcResp resp = {0};
+    if (proxy_rpc(pctx, &req, NULL, -1, &resp, NULL, 0, NULL) != 0 || !resp.res0) return NULL;
+    return (void *)(uintptr_t)resp.res0;
+}
+
+static int proxy_event_op(void *vctx, void *event_obj, uint32_t op_kind, uint64_t value, uint64_t timeout_ms, uint64_t *out_val) {
+    GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
+    if (!pctx || !event_obj) return -1;
+    if (pctx->sock < 0)
+        return darwin_host_metal_backend.event_op(pctx->direct_ctx, event_obj, op_kind, value, timeout_ms, out_val);
+    GpuIpcReq req = {
+        .magic = GPU_IPC_MAGIC,
+        .op = GPU_IPC_EVENT_OP,
+        .flags = op_kind,
+        .arg0 = (uint64_t)(uintptr_t)event_obj,
+        .arg1 = value,
+        .arg2 = timeout_ms,
+    };
+    GpuIpcResp resp = {0};
+    if (proxy_rpc(pctx, &req, NULL, -1, &resp, NULL, 0, NULL) != 0) return -1;
+    if (out_val) *out_val = resp.res0;
+    return 0;
+}
+
+static void *proxy_vft_create(void *vctx, const KernelGpuContext *gctx, uint32_t pso_handle, uint32_t pso_kind, uint32_t func_count) {
+    GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
+    if (!pctx) return NULL;
+    if (pctx->sock < 0)
+        return darwin_host_metal_backend.vft_create(pctx->direct_ctx, gctx, pso_handle, pso_kind, func_count);
+    GpuIpcReq req = {
+        .magic = GPU_IPC_MAGIC,
+        .op = GPU_IPC_CREATE_VFT,
+        .arg0 = srv_handle(gctx, pso_handle, pso_kind),
+        .arg1 = pso_kind,
+        .arg2 = func_count,
+    };
+    GpuIpcResp resp = {0};
+    if (proxy_rpc(pctx, &req, NULL, -1, &resp, NULL, 0, NULL) != 0 || !resp.res0) return NULL;
+    return (void *)(uintptr_t)resp.res0;
+}
+
+static void *proxy_func_handle_get(void *vctx, const KernelGpuContext *gctx, uint32_t pso_handle, uint32_t pso_kind, uint32_t fn_handle) {
+    GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
+    if (!pctx) return NULL;
+    if (pctx->sock < 0)
+        return darwin_host_metal_backend.func_handle_get(pctx->direct_ctx, gctx, pso_handle, pso_kind, fn_handle);
+    GpuIpcReq req = {
+        .magic = GPU_IPC_MAGIC,
+        .op = GPU_IPC_GET_FUNC_HANDLE,
+        .arg0 = srv_handle(gctx, pso_handle, pso_kind),
+        .arg1 = pso_kind,
+        .arg2 = srv_handle(gctx, fn_handle, VMIA_GPU_OBJ_FUNCTION),
+    };
+    GpuIpcResp resp = {0};
+    if (proxy_rpc(pctx, &req, NULL, -1, &resp, NULL, 0, NULL) != 0 || !resp.res0) return NULL;
+    return (void *)(uintptr_t)resp.res0;
+}
+
+static int proxy_vft_set_func(void *vctx, const KernelGpuContext *gctx, uint32_t vft_handle, uint32_t fh_handle, uint32_t index) {
+    GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
+    if (!pctx) return -1;
+    if (pctx->sock < 0)
+        return darwin_host_metal_backend.vft_set_func(pctx->direct_ctx, gctx, vft_handle, fh_handle, index);
+    GpuIpcReq req = {
+        .magic = GPU_IPC_MAGIC,
+        .op = GPU_IPC_SET_VFT_FUNC,
+        .arg0 = srv_handle(gctx, vft_handle, VMIA_GPU_OBJ_VISIBLE_FUNC_TABLE),
+        .arg1 = srv_handle(gctx, fh_handle, VMIA_GPU_OBJ_FUNC_HANDLE),
+        .arg2 = index,
+    };
+    GpuIpcResp resp = {0};
+    return proxy_rpc(pctx, &req, NULL, -1, &resp, NULL, 0, NULL);
+}
+
+static void *proxy_icb_create(void *vctx, const VmiaGpuIcbDesc *desc) {
+    GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
+    if (!pctx || !desc) return NULL;
+    if (pctx->sock < 0)
+        return darwin_host_metal_backend.icb_create(pctx->direct_ctx, desc);
+    GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_CREATE_ICB, .payload_len = sizeof(*desc)};
+    GpuIpcResp resp = {0};
+    if (proxy_rpc(pctx, &req, desc, -1, &resp, NULL, 0, NULL) != 0 || !resp.res0) return NULL;
     return (void *)(uintptr_t)resp.res0;
 }
 
@@ -498,6 +656,7 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
         case VMIA_GPU_CMD_SET_VERTEX_BUFFER:
         case VMIA_GPU_CMD_SET_FRAGMENT_BUFFER:
         case VMIA_GPU_CMD_SET_COMPUTE_BUFFER:
+        case VMIA_GPU_CMD_SET_TILE_BUFFER:
             if (hdr.size >= sizeof(VmiaGpuCmdBindBuffer)) {
                 VmiaGpuCmdBindBuffer bb;
                 memcpy(&bb, cmd, sizeof(bb));
@@ -508,6 +667,7 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
         case VMIA_GPU_CMD_SET_VERTEX_TEXTURE:
         case VMIA_GPU_CMD_SET_FRAGMENT_TEXTURE:
         case VMIA_GPU_CMD_SET_COMPUTE_TEXTURE:
+        case VMIA_GPU_CMD_SET_TILE_TEXTURE:
             if (hdr.size >= sizeof(VmiaGpuCmdBindSlot)) {
                 VmiaGpuCmdBindSlot bs;
                 memcpy(&bs, cmd, sizeof(bs));
@@ -518,6 +678,7 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
         case VMIA_GPU_CMD_SET_VERTEX_SAMPLER:
         case VMIA_GPU_CMD_SET_FRAGMENT_SAMPLER:
         case VMIA_GPU_CMD_SET_COMPUTE_SAMPLER:
+        case VMIA_GPU_CMD_SET_TILE_SAMPLER:
             if (hdr.size >= sizeof(VmiaGpuCmdBindSlot)) {
                 VmiaGpuCmdBindSlot bs;
                 memcpy(&bs, cmd, sizeof(bs));
@@ -617,6 +778,69 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
                 memcpy(&fo, cmd, sizeof(fo));
                 fo.fence = srv_handle(gctx, fo.fence, VMIA_GPU_OBJ_FENCE);
                 memcpy(cmd, &fo, sizeof(fo));
+            }
+            break;
+        case VMIA_GPU_CMD_SIGNAL_EVENT:
+        case VMIA_GPU_CMD_WAIT_EVENT:
+            if (hdr.size >= sizeof(VmiaGpuCmdEventOp)) {
+                VmiaGpuCmdEventOp eo;
+                memcpy(&eo, cmd, sizeof(eo));
+                eo.event = srv_handle(gctx, eo.event, VMIA_GPU_OBJ_EVENT);
+                memcpy(cmd, &eo, sizeof(eo));
+            }
+            break;
+        case VMIA_GPU_CMD_USE_RESOURCE:
+            if (hdr.size >= sizeof(VmiaGpuCmdUseResource)) {
+                VmiaGpuCmdUseResource ur;
+                memcpy(&ur, cmd, sizeof(ur));
+                ur.resource = srv_handle(gctx, ur.resource, ur.resource_kind);
+                memcpy(cmd, &ur, sizeof(ur));
+            }
+            break;
+        case VMIA_GPU_CMD_SET_TESSELLATION_FACTOR_BUF:
+            if (hdr.size >= sizeof(VmiaGpuCmdTessFactorBuf)) {
+                VmiaGpuCmdTessFactorBuf tf;
+                memcpy(&tf, cmd, sizeof(tf));
+                tf.buffer = srv_handle(gctx, tf.buffer, VMIA_GPU_OBJ_BUFFER);
+                memcpy(cmd, &tf, sizeof(tf));
+            }
+            break;
+        case VMIA_GPU_CMD_DRAW_PATCHES:
+        case VMIA_GPU_CMD_DRAW_INDEXED_PATCHES:
+            if (hdr.size >= sizeof(VmiaGpuCmdDrawPatches)) {
+                VmiaGpuCmdDrawPatches dp;
+                memcpy(&dp, cmd, sizeof(dp));
+                dp.patch_index_buffer = srv_handle(gctx, dp.patch_index_buffer, VMIA_GPU_OBJ_BUFFER);
+                dp.control_point_index_buffer = srv_handle(gctx, dp.control_point_index_buffer, VMIA_GPU_OBJ_BUFFER);
+                memcpy(cmd, &dp, sizeof(dp));
+            }
+            break;
+        case VMIA_GPU_CMD_SET_VISIBLE_FUNC_TABLE:
+            if (hdr.size >= sizeof(VmiaGpuCmdBindVft)) {
+                VmiaGpuCmdBindVft bv;
+                memcpy(&bv, cmd, sizeof(bv));
+                bv.table = srv_handle(gctx, bv.table, VMIA_GPU_OBJ_VISIBLE_FUNC_TABLE);
+                memcpy(cmd, &bv, sizeof(bv));
+            }
+            break;
+        case VMIA_GPU_CMD_EXEC_ICB:
+            if (hdr.size >= sizeof(VmiaGpuCmdExecIcb)) {
+                VmiaGpuCmdExecIcb ei;
+                memcpy(&ei, cmd, sizeof(ei));
+                ei.icb = srv_handle(gctx, ei.icb, VMIA_GPU_OBJ_ICB);
+                ei.indirect_buffer = srv_handle(gctx, ei.indirect_buffer, VMIA_GPU_OBJ_BUFFER);
+                memcpy(cmd, &ei, sizeof(ei));
+            }
+            break;
+        case VMIA_GPU_CMD_RESET_ICB:
+        case VMIA_GPU_CMD_OPT_ICB:
+        case VMIA_GPU_CMD_COPY_ICB:
+            if (hdr.size >= sizeof(VmiaGpuCmdCopyIcb)) {
+                VmiaGpuCmdCopyIcb ci;
+                memcpy(&ci, cmd, sizeof(ci));
+                ci.src_icb = srv_handle(gctx, ci.src_icb, VMIA_GPU_OBJ_ICB);
+                ci.dst_icb = srv_handle(gctx, ci.dst_icb, VMIA_GPU_OBJ_ICB);
+                memcpy(cmd, &ci, sizeof(ci));
             }
             break;
         default:
@@ -728,13 +952,23 @@ const KernelGpuBackend darwin_host_gpu_proxy_backend = {
     .texture_create = proxy_texture_create,
     .texture_create_shared = proxy_texture_create_shared,
     .library_create = proxy_library_create,
+    .library_create_opts = proxy_library_create_opts,
+    .library_get_functions = proxy_library_get_functions,
     .get_function_type = proxy_get_function_type,
     .function_create = proxy_function_create,
     .render_pipeline_create = proxy_render_pipeline_create,
+    .tile_pipeline_create = proxy_tile_pipeline_create,
     .compute_pipeline_create = proxy_compute_pipeline_create,
+    .pipeline_get_info = proxy_pipeline_get_info,
     .sampler_create = proxy_sampler_create,
     .depth_stencil_create = proxy_depth_stencil_create,
     .fence_create = proxy_fence_create,
+    .event_create = proxy_event_create,
+    .event_op = proxy_event_op,
+    .vft_create = proxy_vft_create,
+    .func_handle_get = proxy_func_handle_get,
+    .vft_set_func = proxy_vft_set_func,
+    .icb_create = proxy_icb_create,
     .object_destroy = proxy_object_destroy,
     .submit = proxy_submit,
     .wait_fence = proxy_wait_fence,
