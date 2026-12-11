@@ -2210,6 +2210,8 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         kernel_lock_release(task);
         if (task->exiting) exit_thread(state, 0);
         next_pc = aarch64_shadow_load_context(arch, &park_regs);
+    } else if (kernel_signal_deliverable(task)) {
+        kernel_darwin_drain_pending_signals(task);
     }
     uintptr_t shadow = enter_guest(self, arch, next_pc);
     if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid Darwin syscall continuation PC");
