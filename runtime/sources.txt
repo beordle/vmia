@@ -844,6 +844,7 @@ host/darwin/fetch_trust.c
 [cli-main]
 cli/main.c
 cli/install.c
+cli/oci.c
 
 # The command line of an embedded `vmia` (vmia.wasm): entry points an embedder calls, not main.
 [cli-embed]

@@ -16,7 +16,9 @@ const char vmia_usage[] =
     "       vmia restore [OPTIONS] [--remap /GUEST]... FILE\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
     "       vmia import ARCHIVE [default]\n"
-    "       vmia images | pull | commit | device ...\n"
+    "       vmia pull [default|alpine|OCI_REF [NAME]] [--mirror HOST]\n"
+    "       vmia oci2html IMAGE -o OUT.html [--template VMIAHTML1 | --pack-only]\n"
+    "       vmia images | commit | device ...\n"
     "\n"
     "Options of run and shell (restore takes those that describe the host, not the program):\n"
     "  --name NAME                 the name exec, snapshot and stop find the instance by\n"
@@ -406,7 +408,7 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
         const char *word;
         VmiaCommandKind kind;
     } passed[] = {{"images", VMIA_IMAGES}, {"pull", VMIA_PULL}, {"import", VMIA_IMPORT},
-                  {"commit", VMIA_COMMIT}, {"device", VMIA_DEVICE}};
+                  {"oci2html", VMIA_OCI2HTML}, {"commit", VMIA_COMMIT}, {"device", VMIA_DEVICE}};
     for (size_t i = 0; i < sizeof(passed) / sizeof(*passed); ++i)
         if (!strcmp(word, passed[i].word)) {
             command->kind = passed[i].kind;

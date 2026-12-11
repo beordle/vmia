@@ -284,19 +284,24 @@ static int choose_proxy(const FetchSettings *settings, const Url *url, Url *prox
     return 1;
 }
 
-// Requests `url` once. 0: the body was written; 1: redirected, to `location`; -1: failed.
-static int request_once(TlsClient *client, const FetchSettings *settings, const Url *url, LimitedSink *body,
-                        char *location, size_t location_capacity, char *message, size_t capacity) {
+static int send_all_plain(FetchSocket *sock, const void *data, size_t size, char *why, size_t why_cap);
+
+// Requests `url` once. 0: 2xx body written; 1: redirected to `location`; 2: 401 challenge in `resp`; -1: failed.
+static int request_once(TlsClient *client, const FetchSettings *settings, const Url *url,
+                        const char *accept, const char *authorization, LimitedSink *body,
+                        FetchResponse *resp, char *location, size_t location_capacity,
+                        char *message, size_t capacity) {
     Exchange exchange = {0};
     Url *proxy = malloc(sizeof(*proxy));
     exchange.buffer = malloc(RECEIVE_BYTES);
     int result = -1;
     char why[512];
+    int is_https = strcmp(url->scheme, "https") == 0;
     if (!proxy || !exchange.buffer) {
         fail(message, capacity, "out of memory");
         goto done;
     }
-    int proxied = choose_proxy(settings, url, proxy, message, capacity);
+    int proxied = is_https ? choose_proxy(settings, url, proxy, message, capacity) : 0;
     if (proxied < 0) goto done;
     exchange.socket = fetch_socket_connect(proxied ? proxy->host : url->host, proxied ? proxy->port : url->port, why,
                                            sizeof(why));
@@ -305,23 +310,37 @@ static int request_once(TlsClient *client, const FetchSettings *settings, const 
         goto done;
     }
     if (proxied && open_tunnel(&exchange, proxy, url, message, capacity)) goto done;
-    exchange.tls = tls_connect(client, exchange.socket, exchange.pending, exchange.pending_size, url->host, why, sizeof(why));
-    if (!exchange.tls) {
-        fail(message, capacity, "%s: %s", url->host, why);
-        goto done;
+    if (is_https) {
+        exchange.tls = tls_connect(client, exchange.socket, exchange.pending, exchange.pending_size, url->host, why, sizeof(why));
+        if (!exchange.tls) {
+            fail(message, capacity, "%s: %s", url->host, why);
+            goto done;
+        }
     }
     char authority[URL_HOST_MAX + 16];
     url_authority(url, 0, authority, sizeof(authority));
-    char *request = malloc(URL_TARGET_MAX + sizeof(authority) + 256);
+    const char *acc = (accept && *accept) ? accept : "*/*";
+    size_t extra = strlen(acc) + (authorization ? strlen(authorization) + 32 : 0);
+    size_t req_cap = URL_TARGET_MAX + sizeof(authority) + extra + 256;
+    char *request = malloc(req_cap);
     if (!request) {
         fail(message, capacity, "out of memory");
         goto done;
     }
-    int length = snprintf(request, URL_TARGET_MAX + sizeof(authority) + 256,
-                          "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: vmia\r\nAccept: */*\r\n"
+    int length;
+    if (authorization && *authorization) {
+        length = snprintf(request, req_cap,
+                          "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: vmia\r\nAccept: %s\r\n"
+                          "Authorization: %s\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+                          url->target, authority, acc, authorization);
+    } else {
+        length = snprintf(request, req_cap,
+                          "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: vmia\r\nAccept: %s\r\n"
                           "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
-                          url->target, authority);
-    int sent = tls_send(exchange.tls, request, (size_t)length, why, sizeof(why));
+                          url->target, authority, acc);
+    }
+    int sent = is_https ? tls_send(exchange.tls, request, (size_t)length, why, sizeof(why))
+                        : send_all_plain(exchange.socket, request, (size_t)length, why, sizeof(why));
     free(request);
     if (sent) {
         fail(message, capacity, "%s: %s", url->host, why);
@@ -334,7 +353,8 @@ static int request_once(TlsClient *client, const FetchSettings *settings, const 
         goto done;
     }
     while (!http_reader_complete(exchange.reader)) {
-        long got = tls_receive(exchange.tls, exchange.buffer, RECEIVE_BYTES, why, sizeof(why));
+        long got = is_https ? tls_receive(exchange.tls, exchange.buffer, RECEIVE_BYTES, why, sizeof(why))
+                            : fetch_socket_receive(exchange.socket, exchange.buffer, RECEIVE_BYTES, why, sizeof(why));
         if (got < 0) {
             fail(message, capacity, "%s: %s", url->host, why);
             goto done;
@@ -345,7 +365,7 @@ static int request_once(TlsClient *client, const FetchSettings *settings, const 
                 goto done;
             }
             // The body ran to the connection's end: only TLS's close_notify says it was the end.
-            if (!tls_closed_cleanly(exchange.tls)) {
+            if (is_https && !tls_closed_cleanly(exchange.tls)) {
                 fail(message, capacity, "%s: the connection ended without TLS's close_notify: the body may be cut short",
                      url->host);
                 goto done;
@@ -362,8 +382,16 @@ static int request_once(TlsClient *client, const FetchSettings *settings, const 
         if (http_reader_headers_complete(exchange.reader) && (status < 200 || status >= 300)) break;
     }
     int status = http_reader_status(exchange.reader);
+    if (resp) {
+        resp->status = status;
+        resp->www_authenticate[0] = 0;
+    }
     if (status >= 200 && status < 300) {
         result = 0;
+    } else if (status == 401 && resp) {
+        const char *www = http_reader_field(exchange.reader, "WWW-Authenticate");
+        if (www) snprintf(resp->www_authenticate, sizeof(resp->www_authenticate), "%s", www);
+        result = 2;
     } else if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
         const char *where = http_reader_field(exchange.reader, "Location");
         if (!where || !*where) fail(message, capacity, "%s answered %d with no Location", url->host, status);
@@ -379,12 +407,14 @@ done:
     return result;
 }
 
-int fetch_url(const FetchSettings *settings, const char *url_text, const ByteSink *sink, char *message, size_t capacity) {
+int fetch_url_ex(const FetchSettings *settings, const char *url_text, const FetchHeaders *headers,
+                 const ByteSink *sink, FetchResponse *resp, char *message, size_t capacity) {
     Url *url = malloc(sizeof(*url)), *next = malloc(sizeof(*next));
     char *location = malloc(HTTP_LINE_MAX);
     TlsClient *client = NULL;
     int result = -1;
     char why[512];
+    int allow_http = headers && headers->allow_http;
     if (!url || !next || !location) {
         fail(message, capacity, "out of memory");
         goto done;
@@ -393,17 +423,29 @@ int fetch_url(const FetchSettings *settings, const char *url_text, const ByteSin
         fail(message, capacity, "%s: %s", url_text, why);
         goto done;
     }
-    if (strcmp(url->scheme, "https") || url->has_user) {
+    if ((strcmp(url->scheme, "https") && (!allow_http || strcmp(url->scheme, "http"))) || url->has_user) {
         fail(message, capacity, "%s: only https URLs without user information are fetched", url_text);
         goto done;
     }
-    client = tls_client_new(settings->roots_file, settings->roots_directory, message, capacity);
-    if (!client) goto done;
+    char initial_host[URL_HOST_MAX];
+    snprintf(initial_host, sizeof(initial_host), "%s", url->host);
+    if (!strcmp(url->scheme, "https")) {
+        client = tls_client_new(settings->roots_file, settings->roots_directory, message, capacity);
+        if (!client) goto done;
+    }
     LimitedSink body = {sink, settings->max_bytes, 0, 0};
     for (int hops = 0;; ++hops) {
-        int status = request_once(client, settings, url, &body, location, HTTP_LINE_MAX, message, capacity);
+        const char *auth = (headers && headers->authorization && !strcmp(url->host, initial_host))
+                               ? headers->authorization
+                               : NULL;
+        int status = request_once(client, settings, url, headers ? headers->accept : NULL, auth,
+                                  &body, resp, location, HTTP_LINE_MAX, message, capacity);
         if (status <= 0) {
             result = status;
+            break;
+        }
+        if (status == 2) {
+            result = 1;
             break;
         }
         if (hops == FETCH_REDIRECTS_MAX) {
@@ -414,9 +456,13 @@ int fetch_url(const FetchSettings *settings, const char *url_text, const ByteSin
             fail(message, capacity, "%s redirected to %.200s: %s", url->host, location, why);
             break;
         }
-        if (strcmp(next->scheme, "https")) {
+        if (strcmp(next->scheme, "https") && (!allow_http || strcmp(next->scheme, "http"))) {
             fail(message, capacity, "%s redirected to an http URL, which is not fetched", url->host);
             break;
+        }
+        if (!strcmp(next->scheme, "https") && !client) {
+            client = tls_client_new(settings->roots_file, settings->roots_directory, message, capacity);
+            if (!client) break;
         }
         Url *swap = url;
         url = next;
@@ -428,6 +474,10 @@ done:
     free(url);
     free(next);
     return result;
+}
+
+int fetch_url(const FetchSettings *settings, const char *url_text, const ByteSink *sink, char *message, size_t capacity) {
+    return fetch_url_ex(settings, url_text, NULL, sink, NULL, message, capacity) == 0 ? 0 : -1;
 }
 
 // ---- HTTP/HTTPS Range fetch (RFC 9110, section 14) ----------------------------------------------
