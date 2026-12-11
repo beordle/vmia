@@ -1,5 +1,6 @@
 // A native Linux 4 KiB fixture for a host whose backing mappings have larger alignment.
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -55,6 +56,35 @@ static void *exit_group(void *unused) {
 static volatile sig_atomic_t received;
 static void on_signal(int signal) { received = signal; }
 
+static int check_interrupted_read(int flags) {
+    struct sigaction action = {.sa_handler = on_signal, .sa_flags = flags};
+    int ready[2], data[2];
+    received = 0;
+    CHECK(!sigaction(SIGUSR1, &action, NULL) && !pipe(ready) && !pipe(data));
+    pid_t parent = getpid();
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        char byte;
+        if (read(ready[0], &byte, 1) != 1 || usleep(25000) || kill(parent, SIGUSR1) ||
+            usleep(25000) || write(data[1], "d", 1) != 1) _exit(1);
+        _exit(0);
+    }
+    CHECK(write(ready[1], "r", 1) == 1);
+    char byte;
+    ssize_t result = read(data[0], &byte, 1);
+    if (flags & SA_RESTART) {
+        CHECK(result == 1 && byte == 'd');
+    } else {
+        CHECK(result == -1 && errno == EINTR);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(received == SIGUSR1);
+    CHECK(!close(ready[0]) && !close(ready[1]) && !close(data[0]) && !close(data[1]));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         // Use the ABI without SA_RESTORER so the handler returns via this image's vDSO.
@@ -67,6 +97,7 @@ int main(int argc, char **argv) {
         return (uintptr_t)&argc == strtoull(argv[1], NULL, 16);
     }
     CHECK(sysconf(_SC_PAGESIZE) == PAGE);
+    CHECK(!check_interrupted_read(0) && !check_interrupted_read(SA_RESTART));
     CHECK(getauxval(AT_CLKTCK) == 100 && sysconf(_SC_CLK_TCK) == 100);
     struct rlimit limit;
     CHECK(!getrlimit(RLIMIT_STACK, &limit) && limit.rlim_cur);

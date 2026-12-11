@@ -199,6 +199,7 @@ struct HvThread {
     DarwinGuestThread dthread;
     HvProcess *proc;
     GuestContext regs;
+    GuestSyscall call;
     unsigned char vbuf[32][16];
     uint64_t tls;
     uint64_t set_tid;
@@ -1211,22 +1212,25 @@ static void hv_thread_finish(HvThread *t) {
 static int hv_dispatch_syscall(HvThread *t) {
     HvProcess *proc = t->proc;
     KernelTask *task = &t->dthread.task;
-    GuestSyscall call = {.number = t->regs.x[8], .regs = &t->regs};
-    for (int i = 0; i < 6; ++i) call.args[i] = t->regs.x[i];
-    t->regs.orig_x0 = t->regs.x[0];
+    GuestSyscall *call = &t->call;
+    if (!t->parked_syscall) {
+        *call = (GuestSyscall){.number = t->regs.x[8], .regs = &t->regs};
+        for (int i = 0; i < 6; ++i) call->args[i] = t->regs.x[i];
+        t->regs.orig_x0 = t->regs.x[0];
+    }
     task->regs = &t->regs;
 
     GuestSyscallResult result = {0};
-    if (call.number == 96 /* set_tid_address */) {
-        t->clear_tid = call.args[0];
+    if (call->number == 96 /* set_tid_address */) {
+        t->clear_tid = call->args[0];
         result.value = kernel_gettid(task);
-    } else if (call.number == 220 /* clone */ || call.number == 435 /* clone3 */) {
+    } else if (call->number == 220 /* clone */ || call->number == 435 /* clone3 */) {
         kernel_lock_acquire(task, KSYS_LOCK_ALL);
         KernelCloneArgs req;
-        int kind = call.number == 220
-                       ? kernel_clone_decode(GUEST_AARCH64, call.args, &req)
+        int kind = call->number == 220
+                       ? kernel_clone_decode(GUEST_AARCH64, call->args, &req)
                        : kernel_clone3_decode(&proc->space->memory, task->process->abi->task_size,
-                                              call.args[0], call.args[1], &req);
+                                              call->args[0], call->args[1], &req);
         if (kind < 0) {
             result.value = kind;
         } else if (kind == KERNEL_TASK_THREAD) {
@@ -1235,16 +1239,14 @@ static int hv_dispatch_syscall(HvThread *t) {
             // In-process fork (100% native hv via hv_inprocess_ops, no host fork).
             result.value = kernel_clone_guest(task, req, kind);
         }
-        kernel_lock_release(task);
     } else {
-        result = linux_aarch64_syscall(task, &call);
-        if (result.value != KERNEL_PARK) kernel_lock_release(task);
+        result = linux_aarch64_syscall(task, call);
     }
 
     if (hv.trace && result.value != KERNEL_PARK) {
         dprintf(hv.diagnostic_fd, "vmia hv syscall %llu(%#llx,%#llx,%#llx) = %lld [pid=%d tid=%d]\n",
-                (unsigned long long)call.number, (unsigned long long)call.args[0],
-                (unsigned long long)call.args[1], (unsigned long long)call.args[2],
+                (unsigned long long)call->number, (unsigned long long)call->args[0],
+                (unsigned long long)call->args[1], (unsigned long long)call->args[2],
                 (long long)result.value, proc->process->pid, t->dthread.tid);
     }
 
@@ -1261,8 +1263,8 @@ static int hv_dispatch_syscall(HvThread *t) {
             kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
             kernel_process_end_request(task->process, (t->exit_code & 0xff) << 8);
             kernel_process_end_apply(task->process);
-            kernel_lock_release(task);
         }
+        kernel_lock_release(task);
         task->regs = NULL;
         return 2;
     }
@@ -1279,19 +1281,19 @@ static int hv_dispatch_syscall(HvThread *t) {
         t->tls = 0;
         t->clear_tid = 0;
         t->need_tlbi = 1;
+        kernel_lock_release(task);
         task->regs = NULL;
         return 0;
     }
 
-    if (call.number != 139 /* rt_sigreturn */) t->regs.x[0] = (uint64_t)result.value;
-
-    if (call.number == 98 /* futex */ || call.number == 64 /* write */ || call.number == 129 /* kill */)
+    if (call->number == 98 /* futex */ || call->number == 64 /* write */ || call->number == 129 /* kill */)
         kernel_sched_notify(&hv.sched);
 
-    kernel_signal_deliver(task);
+    task->regs = &t->regs;
+    kernel_syscall_exit(task, call->number, result.value);
     kernel_lock_release(task);
     task->regs = NULL;
-    return call.number == 124 /* sched_yield */ ? 3 : 0;
+    return call->number == 124 /* sched_yield */ ? 3 : 0;
 }
 
 // ---- M:N Slice Execution (KernelSchedRun) -------------------------------------------------------
@@ -1329,13 +1331,6 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
         t->set_tid = 0;
     }
 
-    // Safe point check (freeze / job-control stop / ptrace).
-    task->regs = &t->regs;
-    int held = kernel_signal_hold(task, &t->regs, &t->sched.hold);
-    kernel_lock_release(task);
-    if (held) return KERNEL_SLICE_HELD;
-    task->regs = NULL;
-
     if (task->exiting) {
         hv_thread_finish(t);
         return KERNEL_SLICE_GONE;
@@ -1350,6 +1345,17 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
             return KERNEL_SLICE_GONE;
         }
         if (sr == 3) return KERNEL_SLICE_YIELD;
+    }
+
+    // A blocked syscall must complete its return before the safe-point stop.
+    task->regs = &t->regs;
+    int held = kernel_signal_hold(task, &t->regs, &t->sched.hold);
+    kernel_lock_release(task);
+    if (held) return KERNEL_SLICE_HELD;
+    task->regs = NULL;
+    if (task->exiting) {
+        hv_thread_finish(t);
+        return KERNEL_SLICE_GONE;
     }
 
     // Switch Stage-1 page table (TTBR0_EL1 with 16-bit ASID) if process changed.
@@ -1397,6 +1403,13 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
             uint64_t cpsr = 0;
             hv.api.get_reg(w->vcpu, HV_REG_CPSR, &cpsr);
             int in_el1 = (cpsr & 0xFU) != 0;
+            if (in_el1) {
+                uint64_t pc = 0;
+                hv.api.get_reg(w->vcpu, HV_REG_PC, &pc);
+                // Interrupted after the EL0 exception but before its HVC. Saving ELR_EL1
+                // as the next user PC would skip the pending syscall or fault entirely.
+                if (pc == HV_EL1_BASE + 0x400) continue;
+            }
             hv_save_context(w->vcpu, t, in_el1);
             task->regs = &t->regs;
             held = kernel_signal_hold(task, &t->regs, &t->sched.hold);
