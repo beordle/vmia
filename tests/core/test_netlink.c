@@ -7,8 +7,12 @@
 #include "instance.h"
 #include "linux_errno.h"
 #include "core/net/netlink.h"
+#include "core/task/sys_cred.h"
 
+#include <arpa/inet.h>
 #include <sys/socket.h>
+#include <linux/netfilter/nfnetlink.h>
+#include <linux/netfilter/nfnetlink_log.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <string.h>
@@ -53,6 +57,61 @@ static int read_dump(int fd) {
         if (header->nlmsg_type == NLMSG_DONE) return count;
         if (header->nlmsg_type != RTM_NEWLINK) return -1;
     }
+}
+
+static int configure_log_group(int fd, unsigned command) {
+    struct {
+        struct nlmsghdr header;
+        struct nfgenmsg body;
+        struct nlattr attr;
+        struct nfulnl_msg_config_cmd command;
+    } request = {
+        .header = {.nlmsg_len = NLMSG_HDRLEN + sizeof(struct nfgenmsg) + NLA_HDRLEN +
+                                sizeof(struct nfulnl_msg_config_cmd),
+                   .nlmsg_type = (NFNL_SUBSYS_ULOG << 8) | NFULNL_MSG_CONFIG,
+                   .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK, .nlmsg_seq = 7},
+        .body = {.nfgen_family = AF_UNSPEC, .version = NFNETLINK_V0, .res_id = htons(3)},
+        .attr = {.nla_len = NLA_HDRLEN + sizeof(struct nfulnl_msg_config_cmd), .nla_type = NFULA_CFG_CMD},
+        .command = {.command = command},
+    };
+    struct sockaddr_nl peer = {.nl_family = AF_NETLINK};
+    const GuestFdResource *socket = at(fd);
+    int sent = socket->ops->sendto(socket->metadata, &request, request.header.nlmsg_len, 0, &peer, sizeof(peer));
+    CHECK_EQ(sent, request.header.nlmsg_len);
+    struct {
+        struct nlmsghdr header;
+        struct nlmsgerr result;
+    } reply;
+    uint32_t length = sizeof(peer);
+    int64_t received = socket->ops->recvfrom(socket->metadata, &reply, sizeof(reply), 0, &peer, &length);
+    CHECK_EQ(received, sizeof(reply));
+    if (received != sizeof(reply)) return -LINUX_EIO;
+    CHECK_EQ(reply.header.nlmsg_seq, request.header.nlmsg_seq);
+    CHECK_EQ(reply.header.nlmsg_type, NLMSG_ERROR);
+    CHECK_EQ(peer.nl_pid, 0);
+    CHECK(!memcmp(&reply.result.msg, &request.header, sizeof(request.header)));
+    return reply.result.error;
+}
+
+static void check_nflog(void) {
+    int one = kernel_netlink_create(&files, NETLINK_NETFILTER, KOPEN_NONBLOCK);
+    int two = kernel_netlink_create(&files, NETLINK_NETFILTER, KOPEN_NONBLOCK);
+    CHECK(one >= 0 && two >= 0);
+    if (one < 0 || two < 0) return;
+    CHECK_EQ(configure_log_group(one, NFULNL_CFG_CMD_PF_UNBIND), 0);
+    CHECK_EQ(configure_log_group(one, NFULNL_CFG_CMD_BIND), 0);
+    CHECK_EQ(configure_log_group(one, NFULNL_CFG_CMD_BIND), -LINUX_EBUSY);
+    CHECK_EQ(configure_log_group(two, NFULNL_CFG_CMD_BIND), -LINUX_EPERM);
+    CHECK_EQ(guest_fd_close(&files, one), 0);
+    CHECK_EQ(configure_log_group(two, NFULNL_CFG_CMD_BIND), 0);
+    CHECK_EQ(configure_log_group(two, NFULNL_CFG_CMD_UNBIND), 0);
+    CHECK_EQ(configure_log_group(two, NFULNL_CFG_CMD_UNBIND), -LINUX_ENODEV);
+
+    kernel_current->cred = *kernel_cred_current();
+    kernel_current->has_cred = 1;
+    kernel_current->cred.cap_effective &= ~KERNEL_CAP_BIT(KERNEL_CAP_NET_ADMIN);
+    CHECK_EQ(configure_log_group(two, NFULNL_CFG_CMD_BIND), -LINUX_EPERM);
+    CHECK_EQ(guest_fd_close(&files, two), 0);
 }
 
 int main(void) {
@@ -104,5 +163,6 @@ int main(void) {
     guest_fd_close(&files, other);
     guest_fd_close(&files, third);
     guest_fd_close(&files, uevent);
+    check_nflog();
     return check_result();
 }

@@ -6,10 +6,11 @@
 enum {
     LINUX_AF_NETLINK            = 16,
     LINUX_NETLINK_ROUTE         = 0,
+    LINUX_NETLINK_NETFILTER     = 12,
     LINUX_NETLINK_KOBJECT_UEVENT = 15,
 };
 
-// AF_NETLINK sockets (NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT), kept by the kernel: their records are
+// AF_NETLINK sockets, kept by the kernel: their records are
 // the instance's (core/net/uevent.h, KernelNetlinkShared), so that every holder of a socket's open
 // description (fork, SCM_RIGHTS, exec) reads its one queue, and ports are unique in the instance.
 
