@@ -51,6 +51,15 @@ tasks:
       - 'runtime/embed/web/cloudflare/downloads/download_index.mjs'
       - 'tests/release/test_download_index.mjs'
 
+  unit-release-core:
+    script: |
+      sh tests/core/run.sh "$VMIA_MOON_OUT/unit-release-core" \
+        test_archive test_mm test_sched test_signal test_task \
+        test_snapshot_freeze_aarch64 test_snapshot_freeze_x86_64 test_snapshot_process_table
+    options:
+      os: 'linux'
+      cache: false
+
   unit-host-gles:
     script: |
       set -eu
@@ -1266,7 +1275,7 @@ tasks:
 
   release-preflight:
     command: 'sh tests/release/preflight.sh'
-    deps: ['check-quick', 'unit-cli', 'unit-download-index']
+    deps: ['layout', 'unit-host-gles', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64', 'unit-cli', 'unit-download-index', 'unit-release-core']
     options:
       cache: false
 
