@@ -1439,7 +1439,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
         (const uint64_t[6]){args[0], args[1], kernel_open_flags_from_x86_64(args[2]), args[3]})};
     case 258: return (GuestSyscallResult){.value = file_call(task, KFILE_MKDIRAT, args)};
     case 259: return (GuestSyscallResult){.value = file_call(task, KFILE_MKNODAT, args)};
-    case 260: return (GuestSyscallResult){.value = 0}; // fchownat no-op
+    case 260: return (GuestSyscallResult){.value = file_call(task, KFILE_FCHOWNAT, args)};
     case 261: return (GuestSyscallResult){.value = file_call(task, KFILE_UTIMENSAT,
         (const uint64_t[6]){args[0], args[1], args[2], 0, KERNEL_TIMES_TIMEVAL})}; // futimesat
     case 262: return (GuestSyscallResult){.value = file_call(task, KFILE_STATAT, args)};
