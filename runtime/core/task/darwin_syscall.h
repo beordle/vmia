@@ -80,7 +80,11 @@ typedef struct {
     int64_t timer_interval_ns;
 } DarwinWorkqueueEvent;
 
-enum { DARWIN_WORKQ_EVENTS_MAX = 8192, DARWIN_WORKQ_HASH_SIZE = 16384 };
+enum {
+    DARWIN_WORKQ_EVENTS_MAX = 8192,
+    DARWIN_WORKQ_HASH_SIZE = 16384,
+    DARWIN_WORKQ_BITSET_WORDS = DARWIN_WORKQ_EVENTS_MAX / 64,
+};
 
 typedef struct {
     uint64_t pthread_entry, workqueue_entry;
@@ -88,11 +92,15 @@ typedef struct {
     DarwinWorkqueueConfig config;
     unsigned pthread_size, opened, workers;
     unsigned memory_pressure_started;
+    uint32_t event_manager_dispatching;
     uint32_t pending[2][7];
     struct DarwinWorkqueueWait *idle;
     DarwinWorkloop workloops[DARWIN_WORKQ_WORKLOOPS_MAX];
     DarwinWorkqueueEvent events[DARWIN_WORKQ_EVENTS_MAX];
     size_t event_high_water;
+    uint64_t pending_bits[DARWIN_WORKQ_BITSET_WORDS];
+    uint64_t timer_bits[DARWIN_WORKQ_BITSET_WORDS];
+    uint64_t proc_watch_bits[DARWIN_WORKQ_BITSET_WORDS];
     uint16_t event_hash[DARWIN_WORKQ_HASH_SIZE]; // 0 = empty, idx + 1 = events[idx]
     uint16_t mach_hash[DARWIN_WORKQ_HASH_SIZE];  // 0 = empty, idx + 1 = EVFILT_MACHPORT events[idx]
     uint16_t free_slots[DARWIN_WORKQ_EVENTS_MAX];
@@ -260,6 +268,8 @@ typedef struct {
     struct KernelChannels *channels;
     unsigned polling_mach, poll_mach_again, mach_poll_dirty;
     uint64_t last_mach_poll_seq;
+    uint64_t last_mach_notify_seq;
+    uint32_t notify_watch_count;
     uint32_t restartable_count, restartable_sync;
     uint32_t audit_graphics, audit_refs;
     uint32_t last_activity_id;

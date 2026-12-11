@@ -2168,7 +2168,10 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
         if (guest_copy_out(memory, args[6], &previous, sizeof(previous))) return DARWIN_KERN_INVALID_ADDRESS;
         if (msgid == MACH_NOTIFY_DEAD_NAME) {
             port->dead_name_notify = notify;
-            if (notify) state->mach_poll_dirty = 1;
+            if (notify) {
+                ++state->notify_watch_count;
+                state->mach_poll_dirty = 1;
+            }
             if (notify && (port->kind == DARWIN_PORT_DEAD ||
                            (port->kind == DARWIN_PORT_REMOTE && port->channel && state->channels &&
                             kernel_channel_is_dead(state->channels, port->channel))))
@@ -2584,26 +2587,36 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
     }
     if (state->hid_queues[0].queue_addr || state->hid_queues[1].queue_addr)
         darwin_hid_poll(task, darwin);
-    uint64_t seq = kernel_channels_activity_seq(state->channels) + 1;
-    if (!state->mach_poll_dirty && seq == state->last_mach_poll_seq) return;
+    uint64_t pseq = kernel_channels_pid_activity_seq(state->channels, task->process->pid) + 1;
+    uint64_t nseq = state->notify_watch_count ? (kernel_channels_notify_seq(state->channels) + 1) : 0;
+    if (!state->mach_poll_dirty && pseq == state->last_mach_poll_seq && nseq == state->last_mach_notify_seq) return;
     state->polling_mach = 1;
     unsigned char *message = NULL;
     size_t capacity = sizeof(DarwinMachEnvelope) + MACH_MESSAGE_MAX;
     do {
         state->poll_mach_again = 0;
-        seq = kernel_channels_activity_seq(state->channels) + 1;
+        pseq = kernel_channels_pid_activity_seq(state->channels, task->process->pid) + 1;
+        nseq = state->notify_watch_count ? (kernel_channels_notify_seq(state->channels) + 1) : 0;
         state->mach_poll_dirty = 0;
-        state->last_mach_poll_seq = seq;
+        state->last_mach_poll_seq = pseq;
+        state->last_mach_notify_seq = nseq;
+        uint32_t watches = 0;
         for (size_t i = 0; i < state->port_slots; ++i) {
             DarwinPort *port = darwin_port_at(state, i);
-            if (port->dead_name_notify && port->kind == DARWIN_PORT_REMOTE && port->channel &&
-                kernel_channel_is_dead(state->channels, port->channel)) {
-                darwin_deliver_dead_name(task, darwin, port);
-                continue;
+            if (!port->channel && !port->send_possible_armed) continue;
+            if (port->dead_name_notify && port->kind == DARWIN_PORT_REMOTE && port->channel) {
+                if (kernel_channel_is_dead(state->channels, port->channel)) {
+                    darwin_deliver_dead_name(task, darwin, port);
+                    continue;
+                }
+                ++watches;
             }
-            if (port->send_possible_notify && port->send_possible_armed &&
-                (!port->channel || kernel_channel_can_send(state->channels, port->channel))) {
-                darwin_deliver_send_possible(task, darwin, port);
+            if (port->send_possible_notify && port->send_possible_armed) {
+                if (!port->channel || kernel_channel_can_send(state->channels, port->channel)) {
+                    darwin_deliver_send_possible(task, darwin, port);
+                } else {
+                    ++watches;
+                }
             }
             uint32_t mscount = 0;
             if (port->no_senders_notify && port->kind == DARWIN_PORT_RECEIVE && !port->send_refs &&
@@ -2669,6 +2682,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                 darwin_mach_enqueue(task, darwin, port, packet);
             }
         }
+        state->notify_watch_count = watches;
     } while (state->poll_mach_again);
     free(message);
     state->polling_mach = 0;
@@ -3171,6 +3185,8 @@ static int darwin_mach_send_wait(KernelTask *task, const DarwinHost *darwin,
     if ((options & MACH_SEND_TIMEOUT) && !timeout) {
         if ((options & 0x80u) && port->send_possible_notify) {
             port->send_possible_armed = 1;
+            ++task->process->darwin.notify_watch_count;
+            task->process->darwin.mach_poll_dirty = 1;
             task->process->darwin.mach_poll_dirty = 1;
         }
         goto out;
@@ -7007,9 +7023,9 @@ static int darwin_hid_system_client_rpc(KernelTask *task, DarwinPort *port, uint
     DarwinIOMethod request;
     if (!darwin_iokit_method(args, size, &request))
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
-    if (request.output_scalars > 16 || request.output_size > 256)
+    if (request.output_scalars > 16 || request.output_size > 4096)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
-    uint8_t body[512] = {0};
+    uint8_t body[4352] = {0};
     size_t offset = 0;
     uint32_t out_size = request.output_size;
     memcpy(body + offset, &out_size, 4);
@@ -7060,6 +7076,11 @@ static void darwin_gpu_close_fd(void *resolve_ctx, int fd) {
     if (fd >= 0) host_memory_close((int64_t)fd);
 }
 
+static uint64_t darwin_gpu_now_ns(void *resolve_ctx) {
+    (void)resolve_ctx;
+    return (uint64_t)kernel_clock_monotonic_ns();
+}
+
 static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *port, uint64_t address, uint32_t capacity,
                                  DarwinMachHeader header, uint32_t id, const uint8_t *args, size_t arg_size) {
     const GuestMemory *memory = task->process->memory;
@@ -7086,6 +7107,7 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
         .resolve_surface_fd = darwin_gpu_resolve_surface_fd,
         .map_shared_fd = darwin_gpu_map_shared_fd,
         .close_fd = darwin_gpu_close_fd,
+        .now_ns = darwin_gpu_now_ns,
     };
     int err = kernel_gpu_dispatch(&task->process->darwin.gpu, request.selector,
                                   &rops,

@@ -59,6 +59,16 @@ static int exclusive_receiver(const KernelChannel *channel, int32_t pid) {
            channel->holders[0].pid == pid && channel->holders[0].count == 1 && holders_of(channel) == 1;
 }
 
+static inline void bump_channel_pid_seq(KernelChannelArea *area, const KernelChannel *ch) {
+    if (!area || !ch) return;
+    for (unsigned h = 0; h < KERNEL_CHANNEL_HOLDERS; ++h) {
+        int32_t pid = ch->holders[h].pid;
+        if (pid > 0)
+            atomic_fetch_add_explicit(&area->pid_activity_seq[(unsigned)pid & (KERNEL_CHANNEL_PID_BUCKETS - 1)], 1,
+                                      memory_order_release);
+    }
+}
+
 static void set_slot_state(KernelChannels *channels, KernelChannelSlot *slot, uint32_t next_state) {
     uint32_t prev = slot->state;
     if (prev == next_state) return;
@@ -71,8 +81,10 @@ static void set_slot_state(KernelChannels *channels, KernelChannelSlot *slot, ui
         if (ch) {
             if (prev == KERNEL_SLOT_QUEUED)
                 atomic_fetch_sub_explicit(&ch->queued_count, 1, memory_order_release);
-            if (next_state == KERNEL_SLOT_QUEUED)
+            if (next_state == KERNEL_SLOT_QUEUED) {
                 atomic_fetch_add_explicit(&ch->queued_count, 1, memory_order_release);
+                bump_channel_pid_seq(channels->area, ch);
+            }
         }
         atomic_fetch_add_explicit(&channels->area->activity_seq, 1, memory_order_release);
     }
@@ -112,6 +124,7 @@ static void wake_slot_waiters(Wakeups *wakeups, KernelChannelArea *area) {
     wakeups->space_changed = 1;
     atomic_fetch_add_explicit(&area->change_event, 1, memory_order_release);
     atomic_fetch_add_explicit(&area->activity_seq, 1, memory_order_release);
+    atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);
     for (unsigned i = 0; i < KERNEL_CHANNEL_SLOT_WAITERS; ++i)
         if (area->slot_waiters[i].count && wakeups->count < sizeof(wakeups->notices) / sizeof(wakeups->notices[0]))
             wakeups->notices[wakeups->count++] =
@@ -253,6 +266,8 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
     }
     channel->backup = 0;
     channel->state = KERNEL_CHANNEL_ABORTED;
+    atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);
+    atomic_fetch_add_explicit(&area->activity_seq, 1, memory_order_release);
     if (!channel->shut_error) channel->shut_error = shut_error;
     for (unsigned index = 0; index < KERNEL_CHANNEL_SLOTS; ++index) {
         KernelChannelSlot *slot = &area->slots[index];
@@ -983,8 +998,10 @@ void kernel_channel_sender_drop(KernelChannels *channels, uint32_t handle) {
     while (cur > 0) {
         if (atomic_compare_exchange_weak_explicit(&ch->send_count, &cur, cur - 1,
                                                   memory_order_acq_rel, memory_order_acquire)) {
-            if (cur == 1)
+            if (cur == 1) {
+                bump_channel_pid_seq(channels->area, ch);
                 atomic_fetch_add_explicit(&channels->area->activity_seq, 1, memory_order_release);
+            }
             break;
         }
     }
@@ -1007,6 +1024,19 @@ int kernel_channel_no_senders(const KernelChannels *channels, uint32_t handle, u
 uint64_t kernel_channels_activity_seq(const KernelChannels *channels) {
     return channels && channels->area
                ? atomic_load_explicit(&channels->area->activity_seq, memory_order_acquire)
+               : 0;
+}
+
+uint64_t kernel_channels_pid_activity_seq(const KernelChannels *channels, int32_t pid) {
+    if (!channels || !channels->area || pid <= 0) return 0;
+    return atomic_load_explicit(
+        &channels->area->pid_activity_seq[(unsigned)pid & (KERNEL_CHANNEL_PID_BUCKETS - 1)],
+        memory_order_acquire);
+}
+
+uint64_t kernel_channels_notify_seq(const KernelChannels *channels) {
+    return channels && channels->area
+               ? atomic_load_explicit(&channels->area->notify_seq, memory_order_acquire)
                : 0;
 }
 

@@ -3071,7 +3071,19 @@ int kernel_ptable_view(KernelProcessTable *table, int32_t id, KernelPidView *out
 
 int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host) {
     if (!table || !host) return 0;
+    const uint32_t bucket = (uint32_t)(((uint64_t)host * UINT64_C(0x9e3779b97f4a7c15)) >> 53) & 2047u;
+    const uint32_t hint = __atomic_load_n(&table->records->host_index[bucket], __ATOMIC_RELAXED);
+    if (hint > 0 && hint <= KERNEL_PID_SLOTS) {
+        const KernelPidRecord *record = &table->records->records[hint - 1];
+        if (__atomic_load_n(&record->kind, __ATOMIC_RELAXED) == KERNEL_PID_PROCESS &&
+            __atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE &&
+            __atomic_load_n(&record->host, __ATOMIC_RELAXED) == host) {
+            int32_t id = __atomic_load_n(&record->id, __ATOMIC_RELAXED);
+            if (id > 0) return id;
+        }
+    }
     int32_t found = 0;
+    uint32_t best_slot = 0;
     for (unsigned index = 0; index < used_slots(table->records); ++index) {
         const KernelPidRecord *record = &table->records->records[index];
         if (__atomic_load_n(&record->kind, __ATOMIC_RELAXED) != KERNEL_PID_PROCESS ||
@@ -3081,8 +3093,12 @@ int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host)
         int32_t id = __atomic_load_n(&record->id, __ATOMIC_RELAXED);
         // A vfork child shares its waiting parent's host process: the parent, the lower id, is
         // the host process's own.
-        if (!found || id < found) found = id;
+        if (!found || id < found) {
+            found = id;
+            best_slot = index + 1;
+        }
     }
+    if (best_slot) __atomic_store_n(&table->records->host_index[bucket], best_slot, __ATOMIC_RELAXED);
     return found;
 }
 
