@@ -160,6 +160,7 @@ static void *gpu_server_thread(void *arg) {
         GpuIpcResp resp = {.magic = GPU_IPC_MAGIC, .status = -1};
         int out_fd = -1;
         uint8_t out_buf[sizeof(VmiaGpuCaps)];
+        uint8_t *dyn_out = NULL;
         size_t out_len = 0;
 
         const KernelGpuBackend *be = gctx.backend;
@@ -420,6 +421,41 @@ static void *gpu_server_thread(void *arg) {
             }
             break;
         }
+        case GPU_IPC_CREATE_FENCE: {
+            if (be && be->fence_create && bctx) {
+                void *bobj = be->fence_create(bctx);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_FENCE, 0, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_FENCE, bobj);
+                }
+            }
+            break;
+        }
+        case GPU_IPC_READ_TEXTURE: {
+            if (payload && req.payload_len >= sizeof(VmiaGpuTexUploadDesc) &&
+                be && be->texture_read && bctx) {
+                VmiaGpuTexUploadDesc desc;
+                memcpy(&desc, payload, sizeof(desc));
+                void *tobj = kernel_gpu_lookup(&gctx, desc.texture, VMIA_GPU_OBJ_TEXTURE);
+                if (tobj && desc.pixels_size > 0 && desc.pixels_size <= UINT64_C(64) * 1024 * 1024) {
+                    dyn_out = calloc(1, (size_t)desc.pixels_size);
+                    if (dyn_out) {
+                        if (be->texture_read(bctx, tobj, &desc, dyn_out) == 0) {
+                            resp.status = 0;
+                            resp.payload_len = (uint32_t)desc.pixels_size;
+                            out_len = (size_t)desc.pixels_size;
+                        } else {
+                            free(dyn_out);
+                            dyn_out = NULL;
+                        }
+                    }
+                }
+            }
+            break;
+        }
         default:
             break;
         }
@@ -429,8 +465,10 @@ static void *gpu_server_thread(void *arg) {
 
         int send_err = send_all_fd(sock, &resp, sizeof(resp), out_fd);
         if (out_fd >= 0) close(out_fd);
+        if (send_err == 0 && out_len > 0)
+            send_err = send_all_fd(sock, dyn_out ? dyn_out : out_buf, out_len, -1);
+        free(dyn_out);
         if (send_err != 0) break;
-        if (out_len > 0 && send_all_fd(sock, out_buf, out_len, -1) != 0) break;
     }
 
     kernel_gpu_context_destroy(&gctx);

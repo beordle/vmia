@@ -408,6 +408,38 @@ int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
             return ctx->backend->texture_upload(ctx->backend_ctx, tex_obj, &desc, pixels);
         return 0;
     }
+    case VMIA_GPU_OP_CREATE_FENCE: {
+        if (!out_scalars || max_out_scalars < 1) return -1;
+        void *bobj = NULL;
+        if (ctx->backend && ctx->backend->fence_create && ctx->backend_ctx) {
+            bobj = ctx->backend->fence_create(ctx->backend_ctx);
+            if (!bobj) return -1;
+        }
+        uint32_t h = alloc_handle(ctx, VMIA_GPU_OBJ_FENCE, 0, bobj);
+        if (!h) {
+            if (bobj && ctx->backend && ctx->backend->object_destroy && ctx->backend_ctx)
+                ctx->backend->object_destroy(ctx->backend_ctx, VMIA_GPU_OBJ_FENCE, bobj);
+            return -1;
+        }
+        out_scalars[0] = h;
+        *out_scalar_count = 1;
+        return 0;
+    }
+    case VMIA_GPU_OP_READ_TEXTURE: {
+        if (!in_struct || in_struct_size < sizeof(VmiaGpuTexUploadDesc)) return -1;
+        VmiaGpuTexUploadDesc desc;
+        memcpy(&desc, in_struct, sizeof(desc));
+        if (!desc.texture || !desc.width || !desc.height || !desc.guest_pixels_addr || !desc.pixels_size ||
+            desc.pixels_size > UINT64_C(64) * 1024 * 1024 || !resolve || !resolve->resolve_guest)
+            return -1;
+        void *tex_obj = kernel_gpu_lookup(ctx, desc.texture, VMIA_GPU_OBJ_TEXTURE);
+        if (!tex_obj) return -1;
+        void *out_pixels = resolve->resolve_guest(resolve->ctx, desc.guest_pixels_addr, (size_t)desc.pixels_size);
+        if (!out_pixels) return -1;
+        if (ctx->backend && ctx->backend->texture_read && ctx->backend_ctx)
+            return ctx->backend->texture_read(ctx->backend_ctx, tex_obj, &desc, out_pixels);
+        return 0;
+    }
     default:
         return -1;
     }
