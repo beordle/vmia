@@ -25,6 +25,7 @@
 #include "core/event/epoll.h"
 #include "core/event/kernel_lock.h"
 #include "core/event/park.h"
+#include "core/instance/instance.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
 #include "core/task/exec_hooks.h"
@@ -1646,6 +1647,7 @@ static int hv_setup_common(DarwinGuestSpace *space, int diagnostic_fd, int trace
         .context = NULL,
     };
     kernel_sched_init(&hv.sched, &hv.sched_host, hv_run_slice, NULL);
+    kernel_wake_notify_scheduler(darwin_guest_process()->instance->wake, &hv.sched);
     if (hv_start_kick_relay()) {
         dprintf(diagnostic_fd, "vmia: cannot start the HV signal relay\n");
         return -1;

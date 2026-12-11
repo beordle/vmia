@@ -80,7 +80,8 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
         return NULL;
     // Keep the longest prefixes first, so the first match is the deepest mount.
     unsigned index = 0;
-    while (index < context->mount_count && strlen(context->mounts[index].prefix) >= strlen(prefix)) ++index;
+    // A later mount at the same path covers the earlier one, as a Linux mount stack does.
+    while (index < context->mount_count && strlen(context->mounts[index].prefix) > strlen(prefix)) ++index;
     // Entries move, so pointers into the table (cwd, fallbacks) are fixed up below.
     const KernelMount *old_cwd = context->cwd.mount;
     const KernelMount *old_root = context->root.mount;

@@ -49,6 +49,12 @@ static unsigned mount_flags(uint64_t flags) {
     return out;
 }
 
+static int mount_attached(const KernelFiles *files, uint32_t id) {
+    for (unsigned i = 0; i < files->fs->mount_count; ++i)
+        if (!files->fs->mounts[i].detached && files->fs->mounts[i].runtime_id == id) return 1;
+    return 0;
+}
+
 static int64_t bind_mount(Instance *instance, KernelFiles *files, const GuestMemory *memory,
                           const uint64_t args[6], uint64_t flags) {
     if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
@@ -77,11 +83,37 @@ static int64_t bind_mount(Instance *instance, KernelFiles *files, const GuestMem
     KernelMountPeer peers[KERNEL_MOUNT_MAX];
     kernel_mount_space_peers(instance, files, peers);
     if (peers[source.mount - files->fs->mounts].group == UINT32_MAX) error = -LINUX_EINVAL;
+    struct {
+        char source[sizeof(record.prefix)];
+        char target[sizeof(record.prefix)];
+    } children[KERNEL_MOUNT_MAX];
+    unsigned child_count = 0;
     for (unsigned i = 0; !error && (flags & MS_REC) && i < files->fs->mount_count; ++i) {
         const KernelMount *mount = &files->fs->mounts[i];
         const char *below = kernel_path_below(mount->prefix, path);
-        if (!mount->detached && below && *below) error = -LINUX_EOPNOTSUPP;
+        if (mount->detached || !below || !*below || peers[i].group == UINT32_MAX) continue;
+        size_t base = strlen(record.prefix), length = strlen(below);
+        if (base + 1 + length >= sizeof(children[0].target)) { error = -LINUX_ENAMETOOLONG; break; }
+        if (child_count == KERNEL_MOUNT_MAX) { error = -LINUX_ENOSPC; break; }
+        strcpy(children[child_count].source, mount->prefix);
+        memcpy(children[child_count].target, record.prefix, base);
+        children[child_count].target[base] = '/';
+        memcpy(children[child_count].target + base + 1, below, length + 1);
+        ++child_count;
     }
+    // Attach ancestors before their children, regardless of the process view's
+    // longest-prefix-first ordering.
+    for (unsigned i = 0; i < child_count; ++i)
+        for (unsigned j = i + 1; j < child_count; ++j)
+            if (strlen(children[j].source) < strlen(children[i].source)) {
+                char swap_source[sizeof(record.prefix)], swap_target[sizeof(record.prefix)];
+                strcpy(swap_source, children[i].source);
+                strcpy(swap_target, children[i].target);
+                strcpy(children[i].source, children[j].source);
+                strcpy(children[i].target, children[j].target);
+                strcpy(children[j].source, swap_source);
+                strcpy(children[j].target, swap_target);
+            }
     if (!error) {
         error = source.mount->ops->stat ? source.mount->ops->stat(source.mount->fs, source.node, source.rest, 0, &status)
                                         : -LINUX_ENOENT;
@@ -97,6 +129,44 @@ static int64_t bind_mount(Instance *instance, KernelFiles *files, const GuestMem
         return id;
     }
     kernel_files_sync(files, instance);
+    if (!mount_attached(files, (uint32_t)id)) {
+        kernel_mount_space_remove(instance, record.prefix, 1, 0);
+        kernel_files_sync(files, instance);
+        return -LINUX_ENOSPC;
+    }
+    for (unsigned i = 0; i < child_count; ++i) {
+        KernelMount *origin = NULL;
+        for (unsigned j = 0; j < files->fs->mount_count; ++j)
+            if (!files->fs->mounts[j].detached && !strcmp(files->fs->mounts[j].prefix, children[i].source)) {
+                origin = &files->fs->mounts[j];
+                break;
+            }
+        if (!origin) { error = -LINUX_ENOENT; break; }
+        KernelPath child_source = {.mount = origin, .node = origin->root, .rest = ""};
+        KernelMountRecord child = {.owner_uid = (int32_t)kernel_cred_current()->euid};
+        strcpy(child.prefix, children[i].target);
+        error = kernel_mount_bind_record(&child, &child_source);
+        if (error) break;
+        KernelPath destination;
+        char normalized[sizeof(child.prefix)];
+        error = kernel_path_resolve_absolute(files, child.prefix, KERNEL_PATH_FOLLOW,
+                                             &destination, normalized, sizeof(normalized));
+        if (error) { kernel_mount_bind_cancel(instance, &child); break; }
+        int64_t child_id = kernel_mount_space_add_at(instance, &child, destination.mount);
+        kernel_path_release(&destination);
+        if (child_id < 0) {
+            kernel_mount_bind_cancel(instance, &child);
+            error = (int)child_id;
+            break;
+        }
+        kernel_files_sync(files, instance);
+        if (!mount_attached(files, (uint32_t)child_id)) { error = -LINUX_ENOSPC; break; }
+    }
+    if (error) {
+        kernel_mount_space_remove(instance, record.prefix, 1, 0);
+        kernel_files_sync(files, instance);
+        return error;
+    }
     return 0;
 }
 

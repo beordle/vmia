@@ -31,5 +31,7 @@ _Static_assert(sizeof(KernelFuseMountOptions) <= KERNEL_MOUNT_OPTIONS, "fits Ker
 int kernel_fuse_mount_options(const char *data, KernelFuseMountOptions *out, int *fd);
 
 extern const KernelFsType kernel_fuse_fs_type;
+extern const KernelFsType kernel_fuse_bind_type;
+int kernel_fuse_bind_record(const KernelMount *source, KernelMountRecord *record);
 
 #endif

@@ -27,8 +27,10 @@ static const KernelFsType tmp_bind_type = {
     .unmount = unmount_tmp_bind,
     .root_reference = kernel_tmpfs_bind_reference,
 };
-static const KernelFsType *const types[] = {&kernel_fuse_fs_type, &kernel_binfmt_fs_type, &kernel_tmpfs_type, &bind_type, &tmp_bind_type};
-enum { TYPE_COUNT = sizeof(types) / sizeof(types[0]), BIND_TYPE = TYPE_COUNT - 2, TMP_BIND_TYPE = TYPE_COUNT - 1 };
+static const KernelFsType *const types[] = {&kernel_fuse_fs_type, &kernel_binfmt_fs_type, &kernel_tmpfs_type,
+                                             &bind_type, &tmp_bind_type, &kernel_fuse_bind_type};
+enum { TYPE_COUNT = sizeof(types) / sizeof(types[0]), BIND_TYPE = TYPE_COUNT - 3,
+       TMP_BIND_TYPE = TYPE_COUNT - 2, FUSE_BIND_TYPE = TYPE_COUNT - 1 };
 
 const KernelFsType *kernel_fs_type_named(const char *name, uint32_t *index) {
     for (uint32_t i = 0; i < BIND_TYPE; ++i) {
@@ -47,6 +49,13 @@ const KernelFsType *kernel_fs_type_at(uint32_t index) { return index < TYPE_COUN
 int kernel_mount_bind_record(KernelMountRecord *record, const KernelPath *source) {
     const KernelMount *mount = source->mount;
     int tmpfs = mount->ops == &kernel_tmpfs_ops;
+    if (mount->type == &kernel_fuse_fs_type || mount->type == &kernel_fuse_bind_type) {
+        // The FUSE root is a superblock shared by every bind. Subdirectory
+        // binds need a separately held FUSE inode and are handled later.
+        if (*source->rest || source->node.handle) return -LINUX_EOPNOTSUPP;
+        record->type = FUSE_BIND_TYPE;
+        return kernel_fuse_bind_record(mount, record);
+    }
     if (!tmpfs && ((mount->runtime_id && !mount->bind_origin) ||
                    (mount->ops != &kernel_indexfs_ops && mount->ops != &kernel_indexfs_serial_ops)))
         return -LINUX_EOPNOTSUPP;
@@ -73,6 +82,7 @@ int kernel_mount_bind_record(KernelMountRecord *record, const KernelPath *source
 
 void kernel_mount_bind_cancel(Instance *instance, const KernelMountRecord *record) {
     if (record->type == TMP_BIND_TYPE) unmount_tmp_bind(instance, record, 0);
+    if (record->type == FUSE_BIND_TYPE) kernel_fuse_bind_type.unmount(instance, record, 0);
 }
 
 // ---- The table ----------------------------------------------------------------------------------
@@ -286,7 +296,8 @@ int kernel_mount_space_remount_bind(Instance *instance, uint32_t id, unsigned fl
     error = -LINUX_EINVAL;
     for (unsigned i = 0; i < KERNEL_RUNTIME_MOUNTS; ++i) {
         KernelMountRecord *record = &space->records[i];
-        if (record->id != id || (record->type != BIND_TYPE && record->type != TMP_BIND_TYPE)) continue;
+        if (record->id != id || (record->type != BIND_TYPE && record->type != TMP_BIND_TYPE &&
+                                record->type != FUSE_BIND_TYPE)) continue;
         if (record->type == BIND_TYPE && !(flags & KERNEL_MOUNT_READ_ONLY)) {
             error = -LINUX_EROFS;
             break;

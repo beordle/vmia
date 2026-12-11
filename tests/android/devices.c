@@ -197,6 +197,21 @@ static void binder(void) {
         binder_receive(fd, BR_REPLY, &tx);
         CHECK(tx.data_size == 0);
         binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+        int stream[2];
+        CHECK(!pipe(stream));
+        const struct binder_fd_object output = {.hdr.type = BINDER_TYPE_FD, .fd = (uint32_t)stream[1]};
+        const binder_size_t output_offset = 0;
+        tx = (struct binder_transaction_data){.code = 21, .data_size = sizeof(output),
+                                              .offsets_size = sizeof(output_offset),
+                                              .data.ptr.buffer = (uintptr_t)&output,
+                                              .data.ptr.offsets = (uintptr_t)&output_offset};
+        binder_send(fd, BC_TRANSACTION, &tx, sizeof(tx));
+        CHECK(!close(stream[1])); // the queued transaction now owns this pipe end
+        binder_receive(fd, BR_REPLY, &tx);
+        char text[5];
+        CHECK(read(stream[0], text, sizeof(text)) == sizeof(text) && !memcmp(text, "pipe", sizeof(text)));
+        CHECK(!close(stream[0]));
+        binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
         _exit(0);
     }
     binder_send(fd, BC_ENTER_LOOPER, NULL, 0);
@@ -258,6 +273,15 @@ static void binder(void) {
     binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
     tx = (struct binder_transaction_data){0};
     binder_send(fd, BC_REPLY, &tx, sizeof(tx));
+    binder_receive(fd, BR_TRANSACTION, &tx);
+    CHECK(tx.code == 21 && tx.data_size == sizeof(struct binder_fd_object));
+    const struct binder_fd_object *output = (const void *)(uintptr_t)tx.data.ptr.buffer;
+    CHECK(output->hdr.type == BINDER_TYPE_FD && fcntl(output->fd, F_GETFD) == FD_CLOEXEC);
+    CHECK(write(output->fd, "pipe", sizeof("pipe")) == sizeof("pipe"));
+    CHECK(!close(output->fd));
+    binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+    tx = (struct binder_transaction_data){0};
+    binder_send(fd, BC_REPLY, &tx, sizeof(tx));
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
     close(fd);
@@ -314,8 +338,8 @@ static void expect_node_notice(int fd, BinderReplies *replies, uint32_t command,
 
 static void binder_refs(void) {
     const binder_uintptr_t pointer = 0x12345000, cookie = 0x12346000;
-    int ready[2], released[2];
-    CHECK(!pipe(ready) && !pipe(released));
+    int ready[2], acquired[2], released[2];
+    CHECK(!pipe(ready) && !pipe(acquired) && !pipe(released));
     int endpoint = binder_open();
     CHECK(ioctl(endpoint, BINDER_SET_CONTEXT_MGR, 0) == 0);
     pid_t child = fork();
@@ -336,6 +360,7 @@ static void binder_refs(void) {
         send_local_objects(fd, pointer, cookie, 0);
         expect_node_notice(fd, &replies, BR_INCREFS, BC_INCREFS_DONE, pointer, cookie);
         expect_node_notice(fd, &replies, BR_ACQUIRE, BC_ACQUIRE_DONE, pointer, cookie);
+        CHECK(write(acquired[1], "a", 1) == 1);
         expect_binder_command(fd, &replies, BR_TRANSACTION_COMPLETE, NULL, 0);
         expect_binder_command(fd, &replies, BR_REPLY, &tx, sizeof(tx));
         binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
@@ -370,9 +395,12 @@ static void binder_refs(void) {
     tx = (struct binder_transaction_data){0};
     binder_send(endpoint, BC_REPLY, &tx, sizeof(tx));
 
+    // Keep the strong ref until the exporter has observed and acknowledged
+    // BR_ACQUIRE. Linux may coalesce an undelivered acquire with a release.
+    char phase;
+    CHECK(read(acquired[0], &phase, 1) == 1 && phase == 'a');
     binder_send(endpoint, BC_RELEASE, &handle, sizeof(handle));
     CHECK(write(ready[1], "s", 1) == 1);
-    char phase;
     CHECK(read(released[0], &phase, 1) == 1 && phase == 'r');
     binder_send(endpoint, BC_DECREFS, &handle, sizeof(handle));
     CHECK(write(ready[1], "w", 1) == 1);
@@ -385,6 +413,7 @@ static void binder_refs(void) {
     CHECK(waitpid(child, &status, 0) == child && status == 0);
     binder_send(endpoint, BC_FREE_BUFFER, &last, sizeof(last));
     CHECK(!close(endpoint) && !close(ready[0]) && !close(ready[1]) &&
+          !close(acquired[0]) && !close(acquired[1]) &&
           !close(released[0]) && !close(released[1]));
 }
 
@@ -497,6 +526,7 @@ static void binder_trace(void) {
     CHECK(trace != NULL);
     int queued = 0, delivered = 0, notices = 0, refs = 0, deaths = 0, failures = 0;
     while (fgets(text, sizeof(text), trace)) {
+        CHECK(strstr(text, "result=-32766") == NULL); // internal park is not a Binder failure
         queued |= strstr(text, "event=queue") != NULL;
         delivered |= strstr(text, "event=deliver") != NULL;
         notices |= strstr(text, "event=notice") != NULL;

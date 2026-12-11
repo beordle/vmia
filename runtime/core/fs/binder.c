@@ -5,6 +5,7 @@
 
 #include "core/event/kernel_lock.h"
 #include "core/event/park.h"
+#include "core/event/shared_pipe.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/files.h"
 #include "core/host_memory.h"
@@ -55,7 +56,7 @@ enum {
     BINDER_BUFFER_HAS_PARENT = 1,
     TF_ONE_WAY = 1, TF_ACCEPT_FDS = 0x10, TF_CLEAR_BUF = 0x20, FLAT_ACCEPTS_FDS = 0x100,
     TX_QUEUED = 1, TX_DELIVERED, TX_REPLIED,
-    RIGHT_TMPFS = 1, RIGHT_HOST, RIGHT_UNIX,
+    RIGHT_TMPFS = 1, RIGHT_HOST, RIGHT_UNIX, RIGHT_FIFO,
     PROC_MAPPED = 1,
     NODE_HAS_WEAK = 1, NODE_HAS_STRONG = 2, NODE_PENDING_WEAK = 4, NODE_PENDING_STRONG = 8,
     DEATH_ARMED = 1, DEATH_QUEUED, DEATH_DELIVERED, DEATH_CLEAR_QUEUED,
@@ -111,6 +112,9 @@ typedef struct {
 } BinderFile;
 
 const char *const kernel_binder_names[KERNEL_BINDER_DOMAINS] = {"binder", "hwbinder", "vndbinder"};
+
+static KernelBinderTransaction *pending_reply(KernelBinder *binder, uint32_t proc, int32_t tid);
+static int awaiting_reply(const KernelBinder *binder, uint32_t proc, int32_t tid);
 
 static void lock(Instance *instance) {
     kernel_ptable_lock_word(instance->processes, &instance->binder->lock);
@@ -223,11 +227,14 @@ char *kernel_binder_trace_render(Instance *instance, int events, size_t *length)
     if (events && !copy) return NULL;
     unsigned procs = 0, nodes = 0, refs = 0, notices = 0, threads = 0, tx = 0;
     struct {
-        uint32_t id, queued, delivered, waiting, loopers, outgoing;
+        uint32_t id, queued, delivered, waiting, parked, loopers, outgoing, events, blocked_reply;
+        uint32_t oldest_event_command;
+        int32_t oldest_event_tid;
+        uint64_t oldest_event_sequence;
         int32_t pid;
     } managers[KERNEL_BINDER_DOMAINS] = {0};
     struct {
-        uint32_t slot, ring, sleeping, watched;
+        uint32_t slot, ring, sleeping, watched, fanouts, events_seen, waiters_signaled, scheduler_notifies;
         int32_t pid;
     } bells[32] = {0};
     struct {
@@ -238,6 +245,7 @@ char *kernel_binder_trace_render(Instance *instance, int events, size_t *length)
     } active_tx[KERNEL_BINDER_TRANSACTIONS] = {0};
     size_t bell_count = 0;
     size_t active_tx_count = 0;
+    unsigned tx_state[4] = {0}, tx_buffer_live = 0, tx_responses = 0, tx_oneway = 0;
     uint32_t changed = 0;
     uint64_t next;
     uint64_t counts[KERNEL_BINDER_TRACE_FAIL + 1];
@@ -264,6 +272,10 @@ char *kernel_binder_trace_render(Instance *instance, int events, size_t *length)
         const KernelBinderTransaction *transaction = &binder->transactions[i];
         if (!transaction->state) continue;
         ++tx;
+        if (transaction->state < 4) ++tx_state[transaction->state];
+        tx_buffer_live += transaction->buffer_live != 0;
+        tx_responses += transaction->response_to != 0;
+        tx_oneway += transaction->one_way != 0;
         active_tx[active_tx_count].sequence = transaction->sequence;
         active_tx[active_tx_count].from = transaction->from;
         active_tx[active_tx_count].to = transaction->to;
@@ -287,7 +299,21 @@ char *kernel_binder_trace_render(Instance *instance, int events, size_t *length)
             const KernelBinderThread *thread = &binder->threads[i];
             if (thread->proc != managers[d].id) continue;
             managers[d].waiting += thread->waiting != 0;
+            managers[d].parked += thread->parked != 0;
             managers[d].loopers += thread->looper != 0;
+            if (thread->looper && (pending_reply(binder, managers[d].id, thread->tid) ||
+                                   awaiting_reply(binder, managers[d].id, thread->tid)))
+                ++managers[d].blocked_reply;
+        }
+        for (unsigned i = 0; i < KERNEL_BINDER_EVENTS; ++i) {
+            const KernelBinderEvent *event = &binder->events[i];
+            if (event->proc != managers[d].id) continue;
+            ++managers[d].events;
+            if (!managers[d].oldest_event_sequence || event->sequence < managers[d].oldest_event_sequence) {
+                managers[d].oldest_event_sequence = event->sequence;
+                managers[d].oldest_event_command = event->command;
+                managers[d].oldest_event_tid = event->tid;
+            }
         }
         for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
             const KernelBinderTransaction *transaction = &binder->transactions[i];
@@ -310,11 +336,15 @@ char *kernel_binder_trace_render(Instance *instance, int events, size_t *length)
             bells[bell_count].ring = atomic_load(&bell->ring);
             bells[bell_count].sleeping = atomic_load(&bell->sleeping);
             bells[bell_count].watched = (word >> (i % 64)) & 1;
+            bells[bell_count].fanouts = atomic_load(&bell->fanouts);
+            bells[bell_count].events_seen = atomic_load(&bell->events_seen);
+            bells[bell_count].waiters_signaled = atomic_load(&bell->waiters_signaled);
+            bells[bell_count].scheduler_notifies = atomic_load(&bell->scheduler_notifies);
             ++bell_count;
         }
     }
     unlock(instance);
-    size_t capacity = 32768 + count * 384;
+    size_t capacity = 32768 + active_tx_count * 256 + count * 384;
     char *out = malloc(capacity);
     if (!out) return free(copy), NULL;
     int n = snprintf(out, capacity,
@@ -327,6 +357,12 @@ char *kernel_binder_trace_render(Instance *instance, int events, size_t *length)
                      tx, KERNEL_BINDER_TRANSACTIONS);
     if (n < 0 || (size_t)n >= capacity) return free(copy), free(out), NULL;
     size_t used = (size_t)n;
+    n = snprintf(out + used, capacity - used,
+                 "tx_states=queued:%u delivered:%u replied:%u buffer_live:%u responses:%u oneway:%u\n",
+                 tx_state[TX_QUEUED], tx_state[TX_DELIVERED], tx_state[TX_REPLIED],
+                 tx_buffer_live, tx_responses, tx_oneway);
+    if (n < 0 || (size_t)n >= capacity - used) return free(copy), free(out), NULL;
+    used += (size_t)n;
     n = snprintf(out + used, capacity - used, "changed=%u active_bells=%zu\n", changed, bell_count);
     if (n < 0 || (size_t)n >= capacity - used) return free(copy), free(out), NULL;
     used += (size_t)n;
@@ -343,16 +379,23 @@ char *kernel_binder_trace_render(Instance *instance, int events, size_t *length)
     used += (size_t)n;
     for (unsigned d = 0; d < KERNEL_BINDER_DOMAINS; ++d) {
         n = snprintf(out + used, capacity - used,
-                     "manager=%u proc=%u pid=%d loopers=%u waiting=%u queued=%u delivered=%u outgoing=%u\n",
-                     d, managers[d].id, managers[d].pid, managers[d].loopers, managers[d].waiting,
-                     managers[d].queued, managers[d].delivered, managers[d].outgoing);
+                     "manager=%u proc=%u pid=%d loopers=%u waiting=%u parked=%u queued=%u delivered=%u outgoing=%u "
+                     "events=%u blocked_reply=%u oldest_event=%llu:%d:%u\n",
+                     d, managers[d].id, managers[d].pid, managers[d].loopers, managers[d].waiting, managers[d].parked,
+                     managers[d].queued, managers[d].delivered, managers[d].outgoing,
+                     managers[d].events, managers[d].blocked_reply,
+                     (unsigned long long)managers[d].oldest_event_sequence,
+                     managers[d].oldest_event_tid, managers[d].oldest_event_command);
         if (n < 0 || (size_t)n >= capacity - used) return free(copy), free(out), NULL;
         used += (size_t)n;
     }
     for (size_t i = 0; i < bell_count; ++i) {
         n = snprintf(out + used, capacity - used,
-                     "bell=%u pid=%d ring=%u sleeping=%u binder_watch=%u\n",
-                     bells[i].slot, bells[i].pid, bells[i].ring, bells[i].sleeping, bells[i].watched);
+                     "bell=%u pid=%d ring=%u sleeping=%u binder_watch=%u fanouts=%u events=%u "
+                     "waiters=%u sched_notify=%u\n",
+                     bells[i].slot, bells[i].pid, bells[i].ring, bells[i].sleeping, bells[i].watched,
+                     bells[i].fanouts, bells[i].events_seen, bells[i].waiters_signaled,
+                     bells[i].scheduler_notifies);
         if (n < 0 || (size_t)n >= capacity - used) return free(copy), free(out), NULL;
         used += (size_t)n;
     }
@@ -564,7 +607,8 @@ static KernelBinderNode *lookup_node(KernelBinder *binder, uint32_t owner, uint6
 }
 
 static void release_right(Instance *instance, const KernelBinderFd *right) {
-    if (right->kind == RIGHT_TMPFS) kernel_object_inflight_drop(instance->objects, right->description);
+    if (right->kind == RIGHT_TMPFS || right->kind == RIGHT_FIFO)
+        kernel_object_inflight_drop(instance->objects, right->description);
     if (right->kind == RIGHT_HOST) instance->release_handle(instance, right->broker_hold);
     if (right->kind == RIGHT_UNIX)
         kernel_unix_drop(instance->unix_sockets, right->endpoint, KERNEL_TRANSPORT_OWNER_PID);
@@ -586,12 +630,16 @@ static int hold_fd(BinderFile *file, KernelBinderTransaction *tx, uint32_t offse
     uint32_t endpoint;
     unsigned open_flags;
     int unix_socket = instance->unix_sockets && kernel_unix_file(resource, &endpoint, &open_flags);
-    int status = unix_socket ? 0 : kernel_tmpfs_share_file(resource, NULL, 0, &right.description);
+    int fifo = kernel_shared_fifo_file_id(resource, &right.description);
+    int status = unix_socket || fifo ? 0 : kernel_tmpfs_share_file(resource, NULL, 0, &right.description);
     if (unix_socket) {
         right.kind = RIGHT_UNIX;
         right.endpoint = endpoint;
         right.flags = open_flags;
         status = kernel_unix_hold(instance->unix_sockets, endpoint, KERNEL_TRANSPORT_OWNER_PID);
+    } else if (fifo) {
+        right.kind = RIGHT_FIFO;
+        status = kernel_object_inflight_take(instance->objects, right.description);
     } else if (status > 0) {
         right.kind = RIGHT_TMPFS;
         status = kernel_object_inflight_take(instance->objects, right.description);
@@ -1060,20 +1108,35 @@ static int command(BinderFile *file, const GuestMemory *memory, uint32_t code, c
 static int write_commands(BinderFile *file, const GuestMemory *memory, BinderWriteRead *io) {
     unsigned char payload[72];
     while (io->write_consumed < io->write_size) {
-        uint32_t code;
+        uint32_t code = 0;
         uint64_t available = io->write_size - io->write_consumed;
         uint64_t address = io->write_buffer + io->write_consumed;
-        if (available < sizeof(code)) return -LINUX_EINVAL;
-        if (guest_copy_in(memory, address, &code, sizeof(code))) return -LINUX_EFAULT;
+        if (available < sizeof(code)) goto invalid_command;
+        if (guest_copy_in(memory, address, &code, sizeof(code))) goto bad_command_address;
         uint32_t size = word_size(code);
-        if (size > sizeof(payload) || available - sizeof(code) < size) return -LINUX_EINVAL;
-        if (size && guest_copy_in(memory, address + sizeof(code), payload, size)) return -LINUX_EFAULT;
+        if (size > sizeof(payload) || available - sizeof(code) < size) goto invalid_command;
+        if (size && guest_copy_in(memory, address + sizeof(code), payload, size)) goto bad_command_address;
         lock(file->instance);
         int error = command(file, memory, code, payload);
+        if (error) trace_event(file->instance->binder, KERNEL_BINDER_TRACE_FAIL, file->id, 0, 0,
+                               code, error, 0, io->write_consumed, io->write_size);
         unlock(file->instance);
         if (error) return error;
         io->write_consumed += sizeof(code) + size;
         wake(file->instance);
+        continue;
+invalid_command:
+        lock(file->instance);
+        trace_event(file->instance->binder, KERNEL_BINDER_TRACE_FAIL, file->id, 0, 0,
+                    code, -LINUX_EINVAL, 0, io->write_consumed, io->write_size);
+        unlock(file->instance);
+        return -LINUX_EINVAL;
+bad_command_address:
+        lock(file->instance);
+        trace_event(file->instance->binder, KERNEL_BINDER_TRACE_FAIL, file->id, 0, 0,
+                    code, -LINUX_EFAULT, 0, io->write_consumed, io->write_size);
+        unlock(file->instance);
+        return -LINUX_EFAULT;
     }
     return 0;
 }
@@ -1100,11 +1163,31 @@ static uint64_t buffer_offset(const BinderFile *file, uint64_t length) {
     return UINT64_MAX;
 }
 
+static int receive_fifo(Instance *instance, GuestFdTable *table, KernelObjectId id) {
+    if (!instance->description_files) return -LINUX_EOPNOTSUPP;
+    guest_description_adopt_lock(instance->description_files);
+    GuestFileDescription *wrapper = guest_description_find(instance->description_files, id.index);
+    int fd;
+    if (wrapper) fd = guest_fd_add_file(table, wrapper, GUEST_FD_CLOEXEC);
+    else {
+        fd = kernel_object_hold(instance->objects, id, instance->processes->self, 0);
+        if (!fd) {
+            GuestFdResource resource;
+            fd = kernel_shared_fifo_adopt(instance, id, &resource);
+            if (fd) kernel_object_put(instance->objects, id);
+            else fd = guest_fd_add(table, resource, GUEST_FD_CLOEXEC);
+        }
+    }
+    guest_description_adopt_unlock(instance->description_files);
+    return fd;
+}
+
 static int receive_fd(BinderFile *file, const KernelBinderFd *right) {
     Instance *instance = file->instance;
     GuestFdTable *table = kernel_task_files(kernel_current)->table;
     if (right->kind == RIGHT_TMPFS)
         return kernel_tmpfs_install_right(instance, table, right->description, GUEST_FD_CLOEXEC);
+    if (right->kind == RIGHT_FIFO) return receive_fifo(instance, table, right->description);
     if (right->kind == RIGHT_UNIX)
         return kernel_unix_install_right(instance->unix_sockets, table, right->endpoint, right->flags, 1);
     int64_t handle;
@@ -1389,7 +1472,7 @@ static int read_one(BinderFile *file, const GuestMemory *memory, BinderWriteRead
     return result;
 }
 
-static int read_available(BinderFile *file, const GuestMemory *memory, BinderWriteRead *io) {
+static int read_available(BinderFile *file, const GuestMemory *memory, BinderWriteRead *io, int armed) {
     // The Linux read side starts with BR_NOOP, then fills the caller's buffer
     // with thread work before considering process work. It stops after a
     // transaction so userspace can process it before more work is delivered.
@@ -1408,8 +1491,8 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
         unlock(file->instance);
         return -LINUX_ENOSPC;
     }
-    int was_waiting = thread->waiting;
     thread->waiting = 0;
+    thread->parked = 0;
     while (io->read_size - io->read_consumed >= sizeof(uint32_t)) {
         int transaction = 0;
         result = read_one(file, memory, io, &transaction);
@@ -1418,6 +1501,7 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
         delivered = 1;
         if (transaction) break;
     }
+    if (delivered) thread->traced_wait = 0;
     if (delivered && thread->looper) {
         KernelBinderProc *proc = &binder->procs[file->id - 1];
         int another_waiting = 0;
@@ -1432,9 +1516,11 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
         }
     }
     if (!delivered && result == -LINUX_EAGAIN && !nonblock) {
-        if (!was_waiting)
+        if (!thread->traced_wait)
             trace_event(binder, KERNEL_BINDER_TRACE_WAIT, file->id, 0, 0, 0, 0, 0, 0, 0);
+        thread->traced_wait = 1;
         thread->waiting = 1;
+        thread->parked = armed;
     }
     unlock(file->instance);
     if (result == -LINUX_EFAULT) return result;
@@ -1450,7 +1536,7 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
 // ioctl can park while another worker is servicing a request. Its byte cursors
 // are already visible when this happens, so a retry resumes after the writes.
 static int64_t read_commands(BinderFile *file, const GuestMemory *memory, BinderWriteRead *io) {
-    int result = read_available(file, memory, io);
+    int result = read_available(file, memory, io, 0);
     if (result != 1) return result;
     KernelTask *task = kernel_current;
     KernelWake *relay = file->instance->wake;
@@ -1461,8 +1547,16 @@ static int64_t read_commands(BinderFile *file, const GuestMemory *memory, Binder
             slot->waiter.interest_mask = GUEST_EVENT_IN;
             kernel_wq_add(slot->queue, &slot->waiter);
             kernel_wake_arm(relay, file->watch.point);
-            result = read_available(file, memory, io);
-            if (result == 1) return kernel_park_hold(task, 1, 0, NULL, -1);
+            result = read_available(file, memory, io, 1);
+            if (result == 1) {
+                int64_t hold = kernel_park_hold(task, 1, 0, NULL, -1);
+                if (hold == KERNEL_PARK) return hold;
+                lock(file->instance);
+                KernelBinderThread *thread = thread_of(file->instance->binder, file->id, task->tid, 0);
+                if (thread) thread->waiting = thread->parked = 0;
+                unlock(file->instance);
+                return hold;
+            }
             kernel_park_drop(slot, 1);
             return result;
         }
@@ -1475,7 +1569,7 @@ static int64_t read_commands(BinderFile *file, const GuestMemory *memory, Binder
     kernel_wake_arm(relay, file->watch.point);
     while (result == 1) {
         kernel_blocker_reset(&blocker);
-        result = read_available(file, memory, io);
+        result = read_available(file, memory, io, 1);
         if (result != 1) break;
         kernel_block_begin(task);
         int error = kernel_blocker_wait_interruptible(&blocker, -1);
@@ -1484,6 +1578,10 @@ static int64_t read_commands(BinderFile *file, const GuestMemory *memory, Binder
     }
     kernel_wq_remove(&file->watch.queue, &waiter);
     kernel_blocker_destroy(&blocker);
+    lock(file->instance);
+    KernelBinderThread *thread = thread_of(file->instance->binder, file->id, task->tid, 0);
+    if (thread) thread->waiting = thread->parked = 0;
+    unlock(file->instance);
     return result;
 }
 
@@ -1492,12 +1590,23 @@ static int64_t write_read(BinderFile *file, const GuestMemory *memory, uint64_t 
     if (guest_copy_in(memory, argument, &io, sizeof(io))) return -LINUX_EFAULT;
     if (io.write_consumed > io.write_size || io.read_consumed > io.read_size ||
         (io.write_size && !guest_user_range((GuestAddress){io.write_buffer}, io.write_size)) ||
-        (io.read_size && !guest_user_range((GuestAddress){io.read_buffer}, io.read_size)))
+        (io.read_size && !guest_user_range((GuestAddress){io.read_buffer}, io.read_size))) {
+        lock(file->instance);
+        trace_event(file->instance->binder, KERNEL_BINDER_TRACE_FAIL, file->id, 0, 0,
+                    BINDER_WRITE_READ, -LINUX_EINVAL, 0, io.write_consumed, io.write_size);
+        unlock(file->instance);
         return -LINUX_EINVAL;
+    }
     if (guest_memory_prefix(memory, (GuestAddress){argument}, sizeof(io), GUEST_WRITE) != sizeof(io))
         return -LINUX_EFAULT;
     int64_t result = write_commands(file, memory, &io);
     if (!result && io.read_consumed < io.read_size) result = read_commands(file, memory, &io);
+    if (result < 0 && result != KERNEL_PARK) {
+        lock(file->instance);
+        trace_event(file->instance->binder, KERNEL_BINDER_TRACE_FAIL, file->id, 0, 0,
+                    BINDER_WRITE_READ, (int)result, 0, io.read_consumed, io.read_size);
+        unlock(file->instance);
+    }
     return guest_copy_out(memory, argument, &io, sizeof(io)) ? -LINUX_EFAULT : result;
 }
 

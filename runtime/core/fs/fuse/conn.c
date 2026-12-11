@@ -297,15 +297,28 @@ int kernel_fuse_conn_mount(KernelFuseConn *conn, uint32_t max_read) {
     return error;
 }
 
+int kernel_fuse_conn_bind(KernelFuseConn *conn) {
+    if (kernel_channel_reference(conn->channels, conn->channel)) return -LINUX_ENODEV;
+    kernel_channel_lock(conn->channels);
+    KernelFuseConnRecord *record = record_of(conn);
+    int valid = record && record->mounts;
+    if (valid) ++record->mounts;
+    kernel_channel_unlock(conn->channels);
+    if (!valid) kernel_channel_unreference(conn->channels, conn->channel);
+    return valid ? 0 : -LINUX_ENODEV;
+}
+
 void kernel_fuse_conn_unmount(KernelFuseConn *conn) {
     kernel_channel_lock(conn->channels);
     KernelFuseConnRecord *record = record_of(conn);
-    int ready = record && record->state == KERNEL_FUSE_CONN_READY;
+    int mounted = record && record->mounts;
+    int last = mounted && !--record->mounts;
+    int ready = last && record->state == KERNEL_FUSE_CONN_READY;
     kernel_channel_unlock(conn->channels);
     if (ready && !kernel_channel_aborted(conn->channels, conn->channel))
         kernel_fuse_request(conn, FUSE_DESTROY, 0, NULL, 0, NULL, 0);
-    kernel_channel_shut(conn->channels, conn->channel, -LINUX_ENODEV);
-    kernel_channel_unreference(conn->channels, conn->channel);
+    if (last) kernel_channel_shut(conn->channels, conn->channel, -LINUX_ENODEV);
+    if (mounted) kernel_channel_unreference(conn->channels, conn->channel);
 }
 
 void kernel_fuse_conn_abort(KernelFuseConn *conn) { kernel_channel_abort(conn->channels, conn->channel, -LINUX_ENODEV); }
