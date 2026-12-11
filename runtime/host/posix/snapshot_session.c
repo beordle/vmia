@@ -274,7 +274,9 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
 
         if (err) {
             me->error = err;
-            snprintf(me->message, sizeof(me->message), "%s", save.message[0] ? save.message : "peer capture failed");
+            // The member's message is shorter than the save's: the reason is cut, not lost.
+            snprintf(me->message, sizeof(me->message), "%.*s", (int)sizeof(me->message) - 1,
+                     save.message[0] ? save.message : "peer capture failed");
             atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_FAILED, memory_order_release);
             coord_ring(inst);
         } else {
