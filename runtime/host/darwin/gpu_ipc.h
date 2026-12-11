@@ -28,6 +28,8 @@ enum GpuIpcOp {
     GPU_IPC_CREATE_FUNCTION = 15,
     GPU_IPC_WRITE_BUFFER = 16,
     GPU_IPC_UPLOAD_TEXTURE = 17,
+    GPU_IPC_CREATE_FENCE = 18,
+    GPU_IPC_READ_TEXTURE = 19,
 };
 
 typedef struct {

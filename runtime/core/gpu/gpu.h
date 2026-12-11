@@ -27,6 +27,8 @@ enum VmiaGpuOp {
     VMIA_GPU_OP_GET_FUNCTION_TYPE = 12,
     VMIA_GPU_OP_CREATE_FUNCTION = 13,
     VMIA_GPU_OP_UPLOAD_TEXTURE = 14,
+    VMIA_GPU_OP_CREATE_FENCE = 15,
+    VMIA_GPU_OP_READ_TEXTURE = 16,
 };
 
 enum VmiaGpuObjectKind {
@@ -39,6 +41,7 @@ enum VmiaGpuObjectKind {
     VMIA_GPU_OBJ_SAMPLER = 6,
     VMIA_GPU_OBJ_DEPTH_STENCIL = 7,
     VMIA_GPU_OBJ_FUNCTION = 8,
+    VMIA_GPU_OBJ_FENCE = 9,
 };
 
 // Batched command stream opcodes encoded into a single flat buffer per [MTLCommandBuffer commit].
@@ -95,6 +98,16 @@ enum VmiaGpuCmdOp {
     VMIA_GPU_CMD_SET_STENCIL_STORE_ACTION = 49,
     VMIA_GPU_CMD_DRAW_INDIRECT = 50,
     VMIA_GPU_CMD_DRAW_INDEXED_INDIRECT = 51,
+    VMIA_GPU_CMD_SET_VIEWPORTS = 52,
+    VMIA_GPU_CMD_SET_SCISSOR_RECTS = 53,
+    VMIA_GPU_CMD_SET_COLOR_STORE_ACTION_OPTS = 54,
+    VMIA_GPU_CMD_SET_DEPTH_STORE_ACTION_OPTS = 55,
+    VMIA_GPU_CMD_SET_STENCIL_STORE_ACTION_OPTS = 56,
+    VMIA_GPU_CMD_SET_VISIBILITY_RESULT_MODE = 57,
+    VMIA_GPU_CMD_DISPATCH_THREADGROUPS_INDIRECT = 58,
+    VMIA_GPU_CMD_SET_STAGE_IN_REGION_INDIRECT = 59,
+    VMIA_GPU_CMD_UPDATE_FENCE = 60,
+    VMIA_GPU_CMD_WAIT_FENCE = 61,
 };
 
 // Fixed-width wire structure returned by VMIA_GPU_OP_GET_CAPS.
@@ -214,13 +227,21 @@ typedef struct {
     uint32_t linked_function_count;
     uint32_t linked_is_private_mask;
     uint32_t linked_functions[16];
+    uint32_t stage_attr_count;
+    uint32_t stage_layout_count;
+    uint32_t stage_index_type;
+    uint32_t stage_index_buffer_index;
+    VmiaGpuVertexAttrDesc stage_attrs[16];
+    VmiaGpuVertexLayoutDesc stage_layouts[16];
 } VmiaGpuComputePipelineDesc;
 
 typedef struct {
     uint32_t texture;
-    uint32_t x, y, width, height;
+    uint32_t x, y, z, width, height, depth;
     uint32_t bytes_per_row;
+    uint32_t bytes_per_image;
     uint32_t level, slice;
+    uint32_t reserved;
     uint64_t guest_pixels_addr;
     uint64_t pixels_size;
 } VmiaGpuTexUploadDesc;
@@ -272,9 +293,11 @@ typedef struct {
     uint32_t store_action;
     uint32_t level;
     uint32_t slice;
+    uint32_t depth_plane;
     uint32_t resolve_texture;
     uint32_t resolve_level;
     uint32_t resolve_slice;
+    uint32_t resolve_depth_plane;
     double clear_r, clear_g, clear_b, clear_a;
 } VmiaGpuPassColorAttachment;
 
@@ -292,12 +315,16 @@ typedef struct {
     uint32_t depth_level;
     uint32_t depth_slice;
     uint32_t depth_resolve_texture;
+    uint32_t depth_resolve_filter;
     uint32_t stencil_level;
     uint32_t stencil_slice;
+    uint32_t stencil_resolve_texture;
+    uint32_t stencil_resolve_filter;
     uint32_t render_target_width;
     uint32_t render_target_height;
     uint32_t render_target_array_length;
     uint32_t default_raster_sample_count;
+    uint32_t visibility_result_buffer;
     uint32_t rp_reserved;
     VmiaGpuPassColorAttachment colors[VMIA_GPU_MAX_COLOR_ATTACHMENTS];
 } VmiaGpuCmdBeginRenderPass;
@@ -337,14 +364,67 @@ typedef struct {
     uint32_t handle;
     uint32_t index;
     uint64_t offset;
+    uint64_t attribute_stride; // UINT64_MAX = unset (MTLAttributeStrideStatic / default)
 } VmiaGpuCmdBindBuffer;
 
 typedef struct {
     VmiaGpuCmdHeader hdr;
     uint32_t index;
     uint32_t byte_length;
+    uint64_t attribute_stride; // UINT64_MAX = unset
     // followed by byte_length bytes padded to 8
 } VmiaGpuCmdBindBytes;
+
+typedef struct {
+    double origin_x, origin_y, width, height, znear, zfar;
+} VmiaGpuViewportItem;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t count;
+    uint32_t reserved;
+    // followed by count * VmiaGpuViewportItem
+} VmiaGpuCmdViewports;
+
+typedef struct {
+    uint32_t x, y, width, height;
+} VmiaGpuScissorItem;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t count;
+    uint32_t reserved;
+    // followed by count * VmiaGpuScissorItem
+} VmiaGpuCmdScissorRects;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t mode;
+    uint32_t reserved;
+    uint64_t offset;
+} VmiaGpuCmdVisibilityMode;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t indirect_buffer;
+    uint32_t tx, ty, tz;
+    uint64_t indirect_offset;
+} VmiaGpuCmdDispatchIndirect;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t indirect_buffer;
+    uint32_t reserved;
+    uint64_t indirect_offset;
+} VmiaGpuCmdStageInIndirect;
+
+typedef struct {
+    VmiaGpuCmdHeader hdr;
+    uint32_t fence;
+    uint32_t stages;
+    uint32_t encoder_kind; // 0 = render, 1 = compute, 2 = blit
+    uint32_t reserved;
+} VmiaGpuCmdFenceOp;
 
 typedef struct {
     VmiaGpuCmdHeader hdr;
@@ -443,8 +523,9 @@ typedef struct {
     VmiaGpuCmdHeader hdr;
     uint32_t src_texture;
     uint32_t dst_texture;
-    uint32_t src_x, src_y, dst_x, dst_y, width, height;
+    uint32_t src_x, src_y, src_z, dst_x, dst_y, dst_z, width, height, depth;
     uint32_t src_level, src_slice, dst_level, dst_slice;
+    uint32_t slice_count, level_count; // if > 0, use sliceCount/levelCount whole-texture copy
 } VmiaGpuCmdBlitCopyTex;
 
 typedef struct {
@@ -454,8 +535,10 @@ typedef struct {
     uint64_t buffer_offset;
     uint32_t bytes_per_row;
     uint32_t bytes_per_image;
-    uint32_t x, y, width, height;
+    uint32_t x, y, z, width, height, depth;
     uint32_t level, slice;
+    uint32_t options; // MTLBlitOption
+    uint32_t reserved;
 } VmiaGpuCmdBlitBufTex;
 
 typedef struct {
@@ -497,10 +580,12 @@ typedef struct KernelGpuBackend {
     void *(*compute_pipeline_create)(void *ctx, const KernelGpuContext *gctx, const VmiaGpuComputePipelineDesc *desc);
     void *(*sampler_create)(void *ctx, const VmiaGpuSamplerDesc *desc);
     void *(*depth_stencil_create)(void *ctx, const VmiaGpuDepthStencilDesc *desc);
+    void *(*fence_create)(void *ctx);
     void (*object_destroy)(void *ctx, uint32_t kind, void *backend_obj);
     int (*submit)(void *ctx, const KernelGpuContext *gctx, const void *cmd_bytes, size_t cmd_len, uint64_t *fence_out);
     int (*wait_fence)(void *ctx, uint64_t fence);
     int (*texture_upload)(void *ctx, void *tex_obj, const VmiaGpuTexUploadDesc *desc, const void *pixels);
+    int (*texture_read)(void *ctx, void *tex_obj, const VmiaGpuTexUploadDesc *desc, void *out_pixels);
 } KernelGpuBackend;
 
 struct KernelGpuContext {

@@ -411,6 +411,17 @@ static void *proxy_depth_stencil_create(void *vctx, const VmiaGpuDepthStencilDes
     return (void *)(uintptr_t)resp.res0;
 }
 
+static void *proxy_fence_create(void *vctx) {
+    GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
+    if (!pctx) return NULL;
+    if (pctx->sock < 0)
+        return darwin_host_metal_backend.fence_create(pctx->direct_ctx);
+    GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_CREATE_FENCE};
+    GpuIpcResp resp = {0};
+    if (proxy_rpc(pctx, &req, NULL, -1, &resp, NULL, 0, NULL) != 0 || !resp.res0) return NULL;
+    return (void *)(uintptr_t)resp.res0;
+}
+
 static void proxy_object_destroy(void *vctx, uint32_t kind, void *backend_obj) {
     GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
     if (!pctx || !backend_obj) return;
@@ -455,6 +466,8 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
                 rp.depth_texture = srv_handle(gctx, rp.depth_texture, VMIA_GPU_OBJ_TEXTURE);
                 rp.depth_resolve_texture = srv_handle(gctx, rp.depth_resolve_texture, VMIA_GPU_OBJ_TEXTURE);
                 rp.stencil_texture = srv_handle(gctx, rp.stencil_texture, VMIA_GPU_OBJ_TEXTURE);
+                rp.stencil_resolve_texture = srv_handle(gctx, rp.stencil_resolve_texture, VMIA_GPU_OBJ_TEXTURE);
+                rp.visibility_result_buffer = srv_handle(gctx, rp.visibility_result_buffer, VMIA_GPU_OBJ_BUFFER);
                 memcpy(cmd, &rp, sizeof(rp));
             }
             break;
@@ -581,6 +594,31 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
                 memcpy(cmd, &ch, sizeof(ch));
             }
             break;
+        case VMIA_GPU_CMD_DISPATCH_THREADGROUPS_INDIRECT:
+            if (hdr.size >= sizeof(VmiaGpuCmdDispatchIndirect)) {
+                VmiaGpuCmdDispatchIndirect di;
+                memcpy(&di, cmd, sizeof(di));
+                di.indirect_buffer = srv_handle(gctx, di.indirect_buffer, VMIA_GPU_OBJ_BUFFER);
+                memcpy(cmd, &di, sizeof(di));
+            }
+            break;
+        case VMIA_GPU_CMD_SET_STAGE_IN_REGION_INDIRECT:
+            if (hdr.size >= sizeof(VmiaGpuCmdStageInIndirect)) {
+                VmiaGpuCmdStageInIndirect si;
+                memcpy(&si, cmd, sizeof(si));
+                si.indirect_buffer = srv_handle(gctx, si.indirect_buffer, VMIA_GPU_OBJ_BUFFER);
+                memcpy(cmd, &si, sizeof(si));
+            }
+            break;
+        case VMIA_GPU_CMD_UPDATE_FENCE:
+        case VMIA_GPU_CMD_WAIT_FENCE:
+            if (hdr.size >= sizeof(VmiaGpuCmdFenceOp)) {
+                VmiaGpuCmdFenceOp fo;
+                memcpy(&fo, cmd, sizeof(fo));
+                fo.fence = srv_handle(gctx, fo.fence, VMIA_GPU_OBJ_FENCE);
+                memcpy(cmd, &fo, sizeof(fo));
+            }
+            break;
         default:
             break;
         }
@@ -663,6 +701,23 @@ static int proxy_texture_upload(void *vctx, void *tex_obj, const VmiaGpuTexUploa
     return err;
 }
 
+static int proxy_texture_read(void *vctx, void *tex_obj, const VmiaGpuTexUploadDesc *desc, void *out_pixels) {
+    GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
+    if (!pctx || !tex_obj || !desc || !out_pixels || !desc->pixels_size) return -1;
+    if (pctx->sock < 0)
+        return darwin_host_metal_backend.texture_read(pctx->direct_ctx, tex_obj, desc, out_pixels);
+    if (desc->pixels_size > GPU_IPC_MAX_PAYLOAD) return -1;
+    VmiaGpuTexUploadDesc td = *desc;
+    td.texture = (uint32_t)(uintptr_t)tex_obj;
+    GpuIpcReq req = {
+        .magic = GPU_IPC_MAGIC,
+        .op = GPU_IPC_READ_TEXTURE,
+        .payload_len = sizeof(td),
+    };
+    GpuIpcResp resp = {0};
+    return proxy_rpc(pctx, &req, &td, -1, &resp, out_pixels, (size_t)desc->pixels_size, NULL);
+}
+
 const KernelGpuBackend darwin_host_gpu_proxy_backend = {
     .name = "darwin-metal-proxy",
     .context_create = proxy_context_create,
@@ -679,8 +734,10 @@ const KernelGpuBackend darwin_host_gpu_proxy_backend = {
     .compute_pipeline_create = proxy_compute_pipeline_create,
     .sampler_create = proxy_sampler_create,
     .depth_stencil_create = proxy_depth_stencil_create,
+    .fence_create = proxy_fence_create,
     .object_destroy = proxy_object_destroy,
     .submit = proxy_submit,
     .wait_fence = proxy_wait_fence,
     .texture_upload = proxy_texture_upload,
+    .texture_read = proxy_texture_read,
 };
