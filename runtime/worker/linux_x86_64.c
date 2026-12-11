@@ -806,10 +806,20 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
                                .child_tid = args[3], .tls = args[4]};
     WorkerProcess *self = worker_process(worker_thread(parent)->task.process);
     if ((request.flags & KERNEL_CLONE_SETTLS) && request.tls >= self->space.high) return -LINUX_EPERM;
+    // Sharing files or fs state across distinct guest processes requires the
+    // in-process table. A host fork would silently give the child a copy.
+    if (!worker.multi && (request.flags & (KERNEL_CLONE_FILES | KERNEL_CLONE_FS)) &&
+        !(request.flags & KERNEL_CLONE_VM)) return -LINUX_EOPNOTSUPP;
     WorkerThread *child = calloc(1, sizeof(*child));
     if (!child) return -LINUX_ENOMEM;
     child->guest.guest_fs = request.flags & KERNEL_CLONE_SETTLS ? request.tls : parent->guest_fs;
     kernel_task_clone(&child->task, &worker_thread(parent)->task, 1);
+    int files_error = kernel_task_clone_files(&child->task, &worker_thread(parent)->task, request.flags);
+    if (files_error) {
+        kernel_task_release(&child->task);
+        free(child);
+        return files_error;
+    }
     child->task.tid = (int32_t)args[5]; // the table's (kernel_clone_task)
     if (request.flags & KERNEL_CLONE_CHILD_CLEARTID)
         child->guest.clear_child_tid = request.child_tid;
@@ -1055,7 +1065,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     if (child) {
         kernel_vfork_unshare_files(child);
         guest_fd_table_restore(&self->files, &child->files);
-        kernel_files_move(&self->kernel_files, &child->kernel_files);
+        kernel_files_move(&self->kernel_files, &child->kernel_files, &self->files);
     }
     kernel_seccomp_after_fork(&self->process, task);
     forget_threads(self, &self->process.tasks, task); // after their filters went: a vfork child's task is not on it

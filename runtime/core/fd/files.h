@@ -94,6 +94,7 @@ typedef struct KernelFsContext {
 
 typedef struct KernelFiles {
     GuestFdTable *table;
+    struct KernelFdTableShare *table_share;
     GuestMachine machine;
     KernelFsContext *fs;
     // Drop and retake the process locks around a call that blocks in the host.
@@ -112,6 +113,8 @@ int kernel_files_set_root(KernelFiles *files, const KernelMount *mount, KernelOp
 
 int kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,
                       const KernelBlockHooks *block);
+int kernel_files_share_table(KernelFiles *files);
+int kernel_files_unshare_table(KernelFiles *files);
 struct KernelProcess;
 // The descriptor table of `process` (KernelProcess.files), or NULL where it has no files.
 GuestFdTable *kernel_process_fds(const struct KernelProcess *process);
@@ -231,7 +234,7 @@ void kernel_files_after_fork(KernelFiles *files, int in_child);
 int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTable *table, int share);
 // Release a context reference, or transfer it to another file state with its own descriptor table.
 void kernel_files_release(KernelFiles *files);
-void kernel_files_move(KernelFiles *to, KernelFiles *from);
+void kernel_files_move(KernelFiles *to, KernelFiles *from, GuestFdTable *own_table);
 // Before the host's fork, in the parent, with the child's guest pid (KernelFileOps.fork_prepare):
 // each open file description once. With `undo`, after a fork that failed. 0, or the first
 // failure (-ENFILE: the instance's table of holders is full) with nothing left prepared.

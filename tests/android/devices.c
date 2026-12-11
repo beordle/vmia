@@ -96,6 +96,9 @@ static void binder_receive(int fd, uint32_t want, struct binder_transaction_data
                 memcpy(transaction, buffer + at, sizeof(*transaction));
                 return;
             }
+            if (command != BR_NOOP && command != BR_TRANSACTION_COMPLETE &&
+                command != BR_INCREFS && command != BR_ACQUIRE)
+                fprintf(stderr, "Unexpected Binder command %#x while waiting for %#x (noop %#x)\n", command, want, BR_NOOP);
             CHECK(command == BR_NOOP || command == BR_TRANSACTION_COMPLETE ||
                   command == BR_INCREFS || command == BR_ACQUIRE);
             at += (command >> 16) & 0x3fff;
@@ -113,6 +116,12 @@ typedef struct {
     uint64_t marker;
 } ParentBuffer;
 
+typedef struct { uint32_t count; int32_t fd; } FdArrayPayload;
+typedef struct {
+    struct binder_buffer_object buffer;
+    struct binder_fd_array_object array;
+} FdArrayObjects;
+
 static void send_nested(int fd) {
     const char child[] = "nested";
     const ParentBuffer parent = {.child = (uintptr_t)child, .marker = 0x98765432};
@@ -126,6 +135,22 @@ static void send_nested(int fd) {
         .transaction_data = {.code = 18, .data_size = sizeof(objects), .offsets_size = sizeof(offsets),
                              .data.ptr.buffer = (uintptr_t)objects, .data.ptr.offsets = (uintptr_t)offsets},
         .buffers_size = sizeof(parent) + (sizeof(child) + 7) / 8 * 8,
+    };
+    binder_send(fd, BC_TRANSACTION_SG, &message, sizeof(message));
+}
+
+static void send_fd_array(int fd, int shared) {
+    FdArrayPayload payload = {.count = 1, .fd = shared};
+    FdArrayObjects objects = {
+        .buffer = {.hdr.type = BINDER_TYPE_PTR, .buffer = (uintptr_t)&payload, .length = sizeof(payload)},
+        .array = {.hdr.type = BINDER_TYPE_FDA, .num_fds = 1, .parent = 0,
+                  .parent_offset = offsetof(FdArrayPayload, fd)},
+    };
+    const binder_size_t offsets[] = {0, offsetof(FdArrayObjects, array)};
+    struct binder_transaction_data_sg message = {
+        .transaction_data = {.code = 20, .data_size = sizeof(objects), .offsets_size = sizeof(offsets),
+                             .data.ptr.buffer = (uintptr_t)&objects, .data.ptr.offsets = (uintptr_t)offsets},
+        .buffers_size = sizeof(payload),
     };
     binder_send(fd, BC_TRANSACTION_SG, &message, sizeof(message));
 }
@@ -167,6 +192,10 @@ static void binder(void) {
         char event[8];
         CHECK(read(endpoint->fd, event, sizeof(event)) == sizeof("vsync") && !strcmp(event, "vsync"));
         CHECK(!close(endpoint->fd));
+        binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+        send_fd_array(fd, shared);
+        binder_receive(fd, BR_REPLY, &tx);
+        CHECK(tx.data_size == 0);
         binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
         _exit(0);
     }
@@ -214,14 +243,248 @@ static void binder(void) {
                                           .data.ptr.offsets = (uintptr_t)&endpoint_offset};
     binder_send(fd, BC_REPLY, &tx, sizeof(tx));
     CHECK(!close(tube[0]) && !close(tube[1]));
+    binder_receive(fd, BR_TRANSACTION, &tx);
+    CHECK(tx.code == 20 && tx.data_size == sizeof(struct binder_buffer_object) +
+          sizeof(struct binder_fd_array_object));
+    const struct binder_buffer_object *array_parent = (const void *)(uintptr_t)tx.data.ptr.buffer;
+    const struct binder_fd_array_object *array = (const void *)(array_parent + 1);
+    CHECK(array_parent->hdr.type == BINDER_TYPE_PTR && array->hdr.type == BINDER_TYPE_FDA &&
+          array->num_fds == 1 && array->parent == 0);
+    const FdArrayPayload *array_payload = (const void *)(uintptr_t)array_parent->buffer;
+    CHECK(array_payload->count == 1 && fcntl(array_payload->fd, F_GETFD) == FD_CLOEXEC);
+    char *array_area = mmap(NULL, 16384, PROT_READ, MAP_SHARED, array_payload->fd, 0);
+    CHECK(array_area != MAP_FAILED && !strcmp(array_area, "from server"));
+    CHECK(!munmap(array_area, 16384) && !close(array_payload->fd));
+    binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+    tx = (struct binder_transaction_data){0};
+    binder_send(fd, BC_REPLY, &tx, sizeof(tx));
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
     close(fd);
 }
 
+typedef struct {
+    unsigned char bytes[256];
+    size_t at, size;
+} BinderReplies;
+
+static void expect_binder_command(int fd, BinderReplies *replies, uint32_t expected, void *payload, size_t size) {
+    for (;;) {
+        if (replies->at == replies->size) {
+            replies->at = 0;
+            binder_exchange(fd, NULL, 0, replies->bytes, sizeof(replies->bytes), &replies->size);
+            CHECK(replies->size);
+        }
+        uint32_t command;
+        CHECK(replies->size - replies->at >= sizeof(command));
+        memcpy(&command, replies->bytes + replies->at, sizeof(command));
+        replies->at += sizeof(command);
+        size_t bytes = (command >> 16) & 0x3fff;
+        CHECK(bytes <= replies->size - replies->at);
+        if (command == BR_NOOP) continue;
+        if (command != expected || bytes != size)
+            fprintf(stderr, "Binder reply %#x (%zu bytes), expected %#x (%zu bytes)\n",
+                    command, bytes, expected, size);
+        CHECK(command == expected && bytes == size);
+        if (size) memcpy(payload, replies->bytes + replies->at, size);
+        replies->at += size;
+        return;
+    }
+}
+
+static void send_local_objects(int fd, binder_uintptr_t pointer, binder_uintptr_t cookie, int fail) {
+    const struct flat_binder_object objects[] = {
+        {.hdr.type = BINDER_TYPE_BINDER, .binder = pointer, .cookie = cookie},
+        {.hdr.type = BINDER_TYPE_BINDER, .binder = pointer, .cookie = cookie},
+    };
+    const binder_size_t offsets[] = {0, fail ? UINT64_C(0x10000004c) : sizeof(objects[0])};
+    struct binder_transaction_data tx = {.code = 7, .data_size = sizeof(objects),
+                                         .offsets_size = sizeof(offsets), .data.ptr.buffer = (uintptr_t)objects,
+                                         .data.ptr.offsets = (uintptr_t)offsets};
+    binder_send(fd, BC_TRANSACTION, &tx, sizeof(tx));
+}
+
+static void expect_node_notice(int fd, BinderReplies *replies, uint32_t command, uint32_t ack,
+                               binder_uintptr_t pointer, binder_uintptr_t cookie) {
+    struct binder_ptr_cookie value;
+    expect_binder_command(fd, replies, command, &value, sizeof(value));
+    CHECK(value.ptr == pointer && value.cookie == cookie);
+    if (ack) binder_send(fd, ack, &value, sizeof(value));
+}
+
+static void binder_refs(void) {
+    const binder_uintptr_t pointer = 0x12345000, cookie = 0x12346000;
+    int ready[2], released[2];
+    CHECK(!pipe(ready) && !pipe(released));
+    int endpoint = binder_open();
+    CHECK(ioctl(endpoint, BINDER_SET_CONTEXT_MGR, 0) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        int fd = binder_open();
+        BinderReplies replies = {0};
+        struct binder_transaction_data tx;
+        char phase;
+
+        // The first object is a valid export. Failure on the second must undo
+        // its ref and leave no delayed refcount notification for its cookie.
+        send_local_objects(fd, pointer, cookie - 1, 1);
+        expect_binder_command(fd, &replies, BR_FAILED_REPLY, NULL, 0);
+
+        // Reuse the address with a new cookie immediately. Both instances of
+        // this node in the received buffer share one owner notification.
+        send_local_objects(fd, pointer, cookie, 0);
+        expect_node_notice(fd, &replies, BR_INCREFS, BC_INCREFS_DONE, pointer, cookie);
+        expect_node_notice(fd, &replies, BR_ACQUIRE, BC_ACQUIRE_DONE, pointer, cookie);
+        expect_binder_command(fd, &replies, BR_TRANSACTION_COMPLETE, NULL, 0);
+        expect_binder_command(fd, &replies, BR_REPLY, &tx, sizeof(tx));
+        binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+
+        binder_send(fd, BC_ENTER_LOOPER, NULL, 0);
+        CHECK(read(ready[0], &phase, 1) == 1 && phase == 's');
+        expect_node_notice(fd, &replies, BR_RELEASE, 0, pointer, cookie);
+        CHECK(write(released[1], "r", 1) == 1);
+        CHECK(read(ready[0], &phase, 1) == 1 && phase == 'w');
+        expect_node_notice(fd, &replies, BR_DECREFS, 0, pointer, cookie);
+
+        send_local_objects(fd, pointer, cookie + 1, 0);
+        expect_node_notice(fd, &replies, BR_INCREFS, BC_INCREFS_DONE, pointer, cookie + 1);
+        expect_node_notice(fd, &replies, BR_ACQUIRE, BC_ACQUIRE_DONE, pointer, cookie + 1);
+        expect_binder_command(fd, &replies, BR_TRANSACTION_COMPLETE, NULL, 0);
+        expect_binder_command(fd, &replies, BR_REPLY, &tx, sizeof(tx));
+        binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+        _exit(0);
+    }
+
+    binder_send(endpoint, BC_ENTER_LOOPER, NULL, 0);
+    struct binder_transaction_data tx;
+    binder_receive(endpoint, BR_TRANSACTION, &tx);
+    const struct flat_binder_object *objects = (const void *)(uintptr_t)tx.data.ptr.buffer;
+    CHECK(tx.data_size == 2 * sizeof(*objects) && tx.offsets_size == 2 * sizeof(binder_size_t));
+    CHECK(objects[0].hdr.type == BINDER_TYPE_HANDLE && objects[1].hdr.type == BINDER_TYPE_HANDLE);
+    uint32_t handle = objects[0].handle;
+    CHECK(handle && handle == objects[1].handle);
+    binder_send(endpoint, BC_INCREFS, &handle, sizeof(handle));
+    binder_send(endpoint, BC_ACQUIRE, &handle, sizeof(handle));
+    binder_send(endpoint, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+    tx = (struct binder_transaction_data){0};
+    binder_send(endpoint, BC_REPLY, &tx, sizeof(tx));
+
+    binder_send(endpoint, BC_RELEASE, &handle, sizeof(handle));
+    CHECK(write(ready[1], "s", 1) == 1);
+    char phase;
+    CHECK(read(released[0], &phase, 1) == 1 && phase == 'r');
+    binder_send(endpoint, BC_DECREFS, &handle, sizeof(handle));
+    CHECK(write(ready[1], "w", 1) == 1);
+
+    binder_receive(endpoint, BR_TRANSACTION, &tx);
+    binder_uintptr_t last = tx.data.ptr.buffer;
+    tx = (struct binder_transaction_data){0};
+    binder_send(endpoint, BC_REPLY, &tx, sizeof(tx));
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    binder_send(endpoint, BC_FREE_BUFFER, &last, sizeof(last));
+    CHECK(!close(endpoint) && !close(ready[0]) && !close(ready[1]) &&
+          !close(released[0]) && !close(released[1]));
+}
+
+
+static void binder_thread_order(void) {
+    int fd = binder_open();
+    CHECK(ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) == 0);
+    uint32_t max_threads = 1;
+    CHECK(ioctl(fd, BINDER_SET_MAX_THREADS, &max_threads) == 0);
+    binder_send(fd, BC_ENTER_LOOPER, NULL, 0);
+    struct binder_transaction_data tx = {.flags = TF_ONE_WAY};
+    binder_send(fd, BC_TRANSACTION, &tx, sizeof(tx));
+    binder_send(fd, BC_TRANSACTION, &tx, sizeof(tx));
+
+    // Both completions are on this thread's todo list. The older incoming
+    // transaction is process work and cannot jump ahead of either one.
+    unsigned char buffer[256];
+    size_t size = 0, at = 0;
+    binder_exchange(fd, NULL, 0, buffer, sizeof(buffer), &size);
+    uint32_t command;
+    CHECK(size >= sizeof(command));
+    memcpy(&command, buffer + at, sizeof(command));
+    CHECK(command == BR_SPAWN_LOOPER);
+    at += sizeof(command);
+    for (int i = 0; i < 2; ++i) {
+        CHECK(size - at >= sizeof(command));
+        memcpy(&command, buffer + at, sizeof(command));
+        CHECK(command == BR_TRANSACTION_COMPLETE);
+        at += sizeof(command);
+    }
+    CHECK(size - at >= sizeof(command) + sizeof(tx));
+    memcpy(&command, buffer + at, sizeof(command));
+    CHECK(command == BR_TRANSACTION);
+    at += sizeof(command);
+    memcpy(&tx, buffer + at, sizeof(tx));
+    binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+    binder_receive(fd, BR_TRANSACTION, &tx);
+    binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+    CHECK(close(fd) == 0);
+}
+
+static void binder_death_order(void) {
+    int gate[2];
+    CHECK(pipe(gate) == 0);
+    int manager = binder_open();
+    CHECK(ioctl(manager, BINDER_SET_CONTEXT_MGR, 0) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        int fd = binder_open();
+        const struct flat_binder_object object = {
+            .hdr.type = BINDER_TYPE_BINDER, .binder = 0x76543000, .cookie = 0x76544000,
+        };
+        const binder_size_t offset = 0;
+        const struct binder_transaction_data tx = {
+            .flags = TF_ONE_WAY, .data_size = sizeof(object), .offsets_size = sizeof(offset),
+            .data.ptr.buffer = (uintptr_t)&object, .data.ptr.offsets = (uintptr_t)&offset,
+        };
+        binder_send(fd, BC_TRANSACTION, &tx, sizeof(tx));
+        char done;
+        CHECK(read(gate[0], &done, 1) == 1 && done == 'x');
+        _exit(0);
+    }
+
+    binder_send(manager, BC_ENTER_LOOPER, NULL, 0);
+    struct binder_transaction_data tx;
+    binder_receive(manager, BR_TRANSACTION, &tx);
+    const struct flat_binder_object *object = (const void *)(uintptr_t)tx.data.ptr.buffer;
+    CHECK(object->hdr.type == BINDER_TYPE_HANDLE);
+    uint32_t handle = object->handle;
+    binder_send(manager, BC_INCREFS, &handle, sizeof(handle));
+    binder_send(manager, BC_ACQUIRE, &handle, sizeof(handle));
+    binder_send(manager, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+    uint64_t cookie = UINT64_C(0x13456789);
+    unsigned char notification[sizeof(handle) + sizeof(cookie)];
+    memcpy(notification, &handle, sizeof(handle));
+    memcpy(notification + sizeof(handle), &cookie, sizeof(cookie));
+    binder_send(manager, BC_REQUEST_DEATH_NOTIFICATION, notification, sizeof(notification));
+    CHECK(write(gate[1], "x", 1) == 1);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+
+    BinderReplies replies = {0};
+    uint64_t seen;
+    expect_binder_command(manager, &replies, BR_DEAD_BINDER, &seen, sizeof(seen));
+    CHECK(seen == cookie);
+    binder_send(manager, BC_CLEAR_DEATH_NOTIFICATION, notification, sizeof(notification));
+    binder_send(manager, BC_DEAD_BINDER_DONE, &cookie, sizeof(cookie));
+    expect_binder_command(manager, &replies, BR_CLEAR_DEATH_NOTIFICATION_DONE, &seen, sizeof(seen));
+    CHECK(seen == cookie);
+    CHECK(close(manager) == 0);
+    CHECK(close(gate[0]) == 0 && close(gate[1]) == 0);
+}
+
 int main(void) {
     ashmem();
     binder();
+    binder_refs();
+    binder_thread_order();
+    binder_death_order();
     puts("android devices: ashmem and binder round trip passed");
     return 0;
 }

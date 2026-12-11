@@ -81,6 +81,7 @@ typedef struct DarwinGuestProcess {
     DarwinGuestSpace *space; // where `memory` is, when window_memory.h keeps it (NULL: the host's own)
     GuestFdTable files;
     KernelFiles kernel_files;
+    KernelFutexTable futexes;
     GuestSockets sockets;  // over its memory and files (KernelProcess.files, .sockets)
     uint64_t brk;
     uint64_t image_base;
@@ -200,7 +201,13 @@ static int open_held_handle(Instance *instance, int64_t handle, uint64_t flags, 
         close(fd);
         return -darwin_linux_errno(error);
     }
-    if (S_ISSOCK(info.st_mode)) return guest_socket_wrap_native(&current()->sockets, (uintptr_t)fd, (unsigned)flags, out);
+    if (S_ISSOCK(info.st_mode)) {
+        GuestSockets sockets = current()->sockets;
+        KernelFiles *files = kernel_task_files(kernel_current);
+        sockets.files = files->table;
+        sockets.kernel_files = files;
+        return guest_socket_wrap_native(&sockets, (uintptr_t)fd, (unsigned)flags, out);
+    }
     if (S_ISREG(info.st_mode)) return darwin_native_file(fd, out);
     if (S_ISDIR(info.st_mode)) return darwin_proxy_file(fd, NULL, 0, out);
     if (S_ISFIFO(info.st_mode)) return darwin_stream_file(fd, out);
@@ -310,7 +317,7 @@ void darwin_guest_kick(DarwinGuestThread *thread) {
         signal_engine->kick(thread);
         return;
     }
-    darwin_futex_interrupt_tid((uint32_t)thread->tid);
+    darwin_futex_interrupt_tid(&owner_of(thread->task.process)->futexes, (uint32_t)thread->tid);
     if (!atomic_exchange_explicit(&thread->kicked, 1, memory_order_acq_rel)) pthread_kill(thread->host, SIGURG);
 }
 
@@ -600,7 +607,7 @@ static int memfd_create_host(uint64_t name_addr, uint64_t flags) {
     if (flags & 8u) seals |= DARWIN_SEAL_EXEC;
     GuestFdResource resource;
     err = darwin_memfd_file(fd, label, seals, &resource);
-    return err ? err : guest_fd_add(&current()->files, resource, (flags & 1u) ? GUEST_FD_CLOEXEC : 0);
+    return err ? err : guest_fd_add(current()->kernel_files.table, resource, (flags & 1u) ? GUEST_FD_CLOEXEC : 0);
 }
 
 // execve is core's (core/task/execve.h, refactor/35-exec-phases.md); the engine builds and replaces
@@ -659,7 +666,7 @@ static const KernelExecHost exec_host = {
 
 int64_t darwin_guest_execve(KernelTask *caller, const uint64_t args[6]) {
     DarwinExec exec = {.ready = -1};
-    int64_t result = kernel_execve(caller, caller->process->files, current()->memory, args, &exec_host, &exec);
+    int64_t result = kernel_execve(caller, kernel_task_files(caller), current()->memory, args, &exec_host, &exec);
     if (exec.ready >= 0) {
         // A native child was committed. A failure before its program is there ends that child,
         // while EOF releases the parent's suspended vfork call.
@@ -754,7 +761,7 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
         kernel_cred_start(&current_thread->task);
     }
     memory->objects = root.process.instance->objects;
-    darwin_futex_share(root.process.instance->futexes);
+    darwin_futex_share(&root.futexes, root.process.instance->futexes);
     root.process.instance->unix_host_handle = unix_host_handle;
     root.process.instance->open_handle = open_held_handle;
     if (!restoring) kernel_wake_service_arm(&shared_instance.wake, 1);
@@ -1180,7 +1187,7 @@ static int64_t managed_map(void *space, const uint64_t args[6], const MmSource *
 static int64_t map_managed_guest(const uint64_t args[6]) {
     MmSpace space = memory_space();
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(&space, args, NULL);
-    const GuestFdResource *resource = guest_fd_get(&current()->files, (int)(uint32_t)args[4]);
+    const GuestFdResource *resource = guest_fd_get(kernel_task_files(kernel_current)->table, (int)(uint32_t)args[4]);
     if (!resource) return -LINUX_EBADF;
     if (resource->ops && resource->ops->mmap) return resource->ops->mmap(resource->metadata, args, managed_map, &space);
     if (kernel_tmpfs_is_memfd(resource)) return kernel_tmpfs_memfd_map(resource, args, managed_map, &space);
@@ -1233,7 +1240,7 @@ static int64_t map_managed_guest(const uint64_t args[6]) {
 }
 
 int darwin_guest_file(int fd) {
-    const GuestFdResource *file = guest_fd_get(&current()->files, fd);
+    const GuestFdResource *file = guest_fd_get(kernel_task_files(kernel_current)->table, fd);
     return file ? darwin_file_mappable(file) : -1;
 }
 
@@ -1740,7 +1747,7 @@ static int64_t fork_host(KernelTask *caller, const uint64_t args[6]) {
     KernelProcessTable *table = &shared_instance.processes;
     KernelPidRecord record;
     int64_t result = kernel_ptable_get(table, pid, &record);
-    if (!result) result = prepare_fork_poll_descriptions(&current()->files);
+    if (!result) result = prepare_fork_poll_descriptions(kernel_task_files(kernel_current)->table);
     if (result) return result;
     int ready[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) return -darwin_linux_errno(errno);
@@ -1761,7 +1768,7 @@ static int64_t fork_host(KernelTask *caller, const uint64_t args[6]) {
         kernel_process_forked(caller, pid, getpid(), 0);
         kernel_epoll_forked(host_events_registry());
         kernel_files_after_fork(&current()->kernel_files, 1);
-        darwin_futex_reset_after_fork();
+        darwin_futex_reset_after_fork(&current()->futexes);
         mm_forked(current()->memory);
         signals_after_fork(pid, 0, flags);
         pthread_sigmask(SIG_SETMASK, &previous, NULL);
@@ -1823,12 +1830,12 @@ static void become_inline_exec_worker(KernelTask *caller, int32_t guest) {
     KernelVforkChild *child = kernel_vfork_child(caller->process);
     kernel_vfork_unshare_files(child);
     guest_fd_table_restore(&root.files, &child->files);
-    kernel_files_move(&root.kernel_files, &child->kernel_files);
+    kernel_files_move(&root.kernel_files, &child->kernel_files, &root.files);
     kernel_seccomp_after_fork(&root.process, caller);
     kernel_vfork_become(caller, &root.process, release_inline_copy);
 
     kernel_files_after_fork(&root.kernel_files, 1);
-    darwin_futex_reset_after_fork();
+    darwin_futex_reset_after_fork(&root.futexes);
     signals_after_fork(guest, 1, 0);
     task.engine->forked();
 }
@@ -1970,7 +1977,7 @@ int64_t darwin_guest_futex(KernelTask *caller, const uint64_t args[6]) {
     uint32_t command = (uint32_t)args[1] & ~(uint32_t)(KERNEL_FUTEX_PRIVATE_FLAG | KERNEL_FUTEX_CLOCK_REALTIME);
     if ((command == KERNEL_FUTEX_WAIT || command == KERNEL_FUTEX_WAIT_BITSET) && kernel_signal_deliverable(caller))
         return -LINUX_EINTR;
-    return darwin_futex_tid(current()->memory, args, thread ? (uint32_t)thread->tid : 0);
+    return darwin_futex_tid(&current()->futexes, current()->memory, args, thread ? (uint32_t)thread->tid : 0);
 }
 
 // ---- The worker's part of its processes' Host (core/host.h) --------------------------------------
@@ -1981,7 +1988,7 @@ int64_t darwin_guest_futex(KernelTask *caller, const uint64_t args[6]) {
 // process's alone (its descriptors outside core, its limits, a fork of it) it does not have: ENOSYS.
 
 static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
-    return memory_managed() ? map_managed_guest(args) : map_guest(kernel_process_fds(task->process), args);
+    return memory_managed() ? map_managed_guest(args) : map_guest(kernel_task_files(task)->table, args);
 }
 
 static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
@@ -2044,7 +2051,8 @@ int64_t darwin_guest_memfd_create(KernelTask *task, uint64_t name, uint64_t flag
 // fork: a copy of the process; core runs a vfork as one here (HostTask.clone_fs_vfork is 0).
 int64_t darwin_guest_fork(KernelTask *task, const uint64_t args[6]) {
     if (kernel_vfork_active(task->process)) return -LINUX_ENOSYS;
-    const uint64_t fork_flags = KERNEL_CLONE_PARENT_SETTID | KERNEL_CLONE_CHILD_SETTID |
+    const uint64_t fork_flags = KERNEL_CLONE_FILES | KERNEL_CLONE_FS |
+                                KERNEL_CLONE_PARENT_SETTID | KERNEL_CLONE_CHILD_SETTID |
                                 KERNEL_CLONE_CHILD_CLEARTID | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID |
                                 KERNEL_CSIGNAL | KERNEL_CLONE_PARENT | KERNEL_CLONE_CLEAR_SIGHAND;
     if (args[0] & ~fork_flags) return -LINUX_EINVAL;
@@ -2085,7 +2093,7 @@ int64_t darwin_guest_prlimit(KernelTask *task, const uint64_t args[6]) {
     if (args[3] && copy_guest_value(args[3], old, sizeof(old), 1)) return -LINUX_EFAULT;
     if (args[2] && res == 7) { // RLIMIT_NOFILE
         int cap = lim[0] >= GUEST_FD_LIMIT ? GUEST_FD_LIMIT : (int)lim[0];
-        guest_fd_set_limit(&self->files, cap);
+        guest_fd_set_limit(self->kernel_files.table, cap);
     }
     return 0;
 }
@@ -2100,7 +2108,8 @@ static int64_t task_futex(KernelTask *task, const uint64_t args[6]) {
 int64_t darwin_guest_map_file(KernelTask *caller, const GuestFdResource *file, const uint64_t args[6]) {
     (void)caller;
     if (!kernel_tmpfs_is_memfd(file)) return -LINUX_ENODEV;
-    if (!memory_managed()) return kernel_tmpfs_memfd_map(file, args, map_guest_backing, &current()->files);
+    if (!memory_managed()) return kernel_tmpfs_memfd_map(file, args, map_guest_backing,
+                                                         kernel_task_files(kernel_current)->table);
     MmSpace space = memory_space();
     return kernel_tmpfs_memfd_map(file, args, managed_map, &space);
 }
@@ -2144,6 +2153,7 @@ int darwin_guest_process_new(const KernelProcess *creator, GuestMemory *memory, 
     memory->objects = model->instance->objects;
     self->memory = memory;
     self->space = space;
+    darwin_futex_share(&self->futexes, model->instance->futexes);
     // Its limits are the creator's, as a fork's and an execve's are.
     memcpy(self->rlimits, owner_of(creator)->rlimits, sizeof(self->rlimits));
     self->sockets = root.sockets;
@@ -2166,9 +2176,14 @@ int darwin_guest_process_new(const KernelProcess *creator, GuestMemory *memory, 
 
 void darwin_guest_process_forked(KernelProcess *child, const KernelProcess *parent) {
     DarwinGuestProcess *self = owner_of(child), *from = owner_of(parent);
+    self->sockets.files = self->kernel_files.table;
     self->brk = from->brk;
     self->image_base = from->image_base;
     self->image_size = from->image_size;
+}
+
+KernelFutexTable *darwin_guest_futex_table(KernelProcess *process) {
+    return &owner_of(process)->futexes;
 }
 
 void darwin_guest_process_free(KernelProcess *process) {

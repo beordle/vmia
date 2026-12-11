@@ -1185,6 +1185,12 @@ static int64_t hv_clone_thread(HvThread *parent, const KernelCloneArgs *req) {
     child->clear_tid = (flags & KERNEL_CLONE_CHILD_CLEARTID) ? req->child_tid : 0;
 
     kernel_task_clone(&child->dthread.task, &parent->dthread.task, 1);
+    int files_error = kernel_task_clone_files(&child->dthread.task, &parent->dthread.task, flags);
+    if (files_error) {
+        kernel_task_release(&child->dthread.task);
+        free(child);
+        return files_error;
+    }
     int32_t tid = darwin_guest_thread_id(&child->dthread.task);
     if (tid < 0) {
         kernel_task_release(&child->dthread.task);

@@ -198,6 +198,7 @@ typedef struct KernelTraceStop {
 typedef struct KernelTask {
     KernelProcess *process;
     KernelFiles private_files; // after unshare(CLONE_NEWNS), also owns the task's cwd and root
+    struct KernelTaskFdTable *private_fd_table; // CLONE_THREAD without CLONE_FILES
     KernelProcess *files_owner; // a vfork temporarily changes process on this same task
     // The guest's tid (gettid), from the process table: the pid for a process's first thread.
     // Once the task is in its process (kernel_task_link), changed only through kernel_task_set_tid.

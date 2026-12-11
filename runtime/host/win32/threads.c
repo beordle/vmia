@@ -40,8 +40,13 @@ void windows_threads_start(WindowsGuestThread *main, KernelProcess *process) {
     ReleaseSRWLockExclusive(&registry.lock);
 }
 
-uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent, uint32_t tid) {
+int32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent, uint32_t tid, uint64_t flags) {
     kernel_task_clone(&child->task, &parent->task, 1);
+    int error = kernel_task_clone_files(&child->task, &parent->task, flags);
+    if (error) {
+        kernel_task_release(&child->task);
+        return error;
+    }
     AcquireSRWLockExclusive(&registry.lock);
     child->tid = tid ? tid : ++registry.last_tid;
     child->task.tid = (int32_t)child->tid;
