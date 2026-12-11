@@ -479,12 +479,42 @@ static void binder_death_order(void) {
     CHECK(close(gate[0]) == 0 && close(gate[1]) == 0);
 }
 
-int main(void) {
+static void binder_trace(void) {
+    int fd = open("/proc/binder/stats", O_RDONLY);
+    CHECK(fd >= 0);
+    char text[4096];
+    ssize_t size = read(fd, text, sizeof(text) - 1);
+    CHECK(size > 0);
+    text[size] = 0;
+    CHECK(strstr(text, "enabled=1") != NULL);
+    CHECK(strstr(text, "procs=") != NULL);
+    CHECK(strstr(text, "total_queue=") != NULL);
+    CHECK(close(fd) == 0);
+
+    fd = open("/proc/binder/trace", O_RDONLY);
+    CHECK(fd >= 0);
+    FILE *trace = fdopen(fd, "r");
+    CHECK(trace != NULL);
+    int queued = 0, delivered = 0, notices = 0, refs = 0, deaths = 0, failures = 0;
+    while (fgets(text, sizeof(text), trace)) {
+        queued |= strstr(text, "event=queue") != NULL;
+        delivered |= strstr(text, "event=deliver") != NULL;
+        notices |= strstr(text, "event=notice") != NULL;
+        refs |= strstr(text, "event=ref") != NULL;
+        deaths |= strstr(text, "event=death") != NULL;
+        failures |= strstr(text, "event=fail") != NULL;
+    }
+    CHECK(!ferror(trace) && queued && delivered && notices && refs && deaths && failures);
+    CHECK(fclose(trace) == 0);
+}
+
+int main(int argc, char **argv) {
     ashmem();
     binder();
     binder_refs();
     binder_thread_order();
     binder_death_order();
+    if (argc > 1 && !strcmp(argv[1], "--check-trace")) binder_trace();
     puts("android devices: ashmem and binder round trip passed");
     return 0;
 }

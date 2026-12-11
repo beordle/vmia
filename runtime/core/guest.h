@@ -198,7 +198,8 @@ enum {
     TRACE_CAT_PROC = 1u << 4,
     TRACE_CAT_SIG  = 1u << 5,
     TRACE_CAT_SYNC = 1u << 6,
-    TRACE_CAT_ALL  = 0x7fu,
+    TRACE_CAT_BINDER = 1u << 7,
+    TRACE_CAT_ALL  = 0xffu,
 };
 
 struct KernelTask;
@@ -284,7 +285,7 @@ int guest_region_image(const GuestMemory *memory, const GuestRegion *region, uin
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity);
 int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
                              char **cursor, size_t *remaining, size_t *count);
-// The categories of a --trace setting ("all", or a list of fs, net, mem, proc, sig, sync, sys),
+// The categories of a --trace setting ("all", or a list of fs, net, mem, proc, sig, sync, sys, binder),
 // which the worker gives linux_trace_set_mask before any guest thread runs; no trace until then.
 unsigned linux_trace_parse(const char *setting);
 void linux_trace_set_mask(unsigned mask);

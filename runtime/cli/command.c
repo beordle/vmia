@@ -41,7 +41,7 @@ const char vmia_usage[] =
     "  -p [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]\n"
     "  --gui[=SETTINGS], --gpu, --audio, --serial HOST GUEST\n"
     "  --sandbox KIND              the host's sandbox for the instance's processes\n"
-    "  --trace[=CATEGORIES]        trace system calls: fs, net, mem, proc, sig, sync\n"
+    "  --trace[=CATEGORIES]        trace system calls and Binder: fs, net, mem, proc, sig, sync, binder\n"
     "  --debug KEY[=VALUE]         a debugging switch; --debug help lists them\n"
     "\n"
     "MODE is a list of ro, rw, immutable and cache=trust|revalidate|none, separated by commas.\n"

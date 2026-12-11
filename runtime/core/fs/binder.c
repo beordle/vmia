@@ -8,6 +8,8 @@
 #include "core/fd/fd_events.h"
 #include "core/fd/files.h"
 #include "core/host_memory.h"
+#include "core/host_sync.h"
+#include "core/guest.h"
 #include "core/instance/instance.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
@@ -17,6 +19,7 @@
 #include "core/task/task.h"
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -119,6 +122,275 @@ static void wake(Instance *instance) {
     kernel_wake_notify(instance->wake, &instance->binder->changed, GUEST_EVENT_IN);
 }
 
+// Called with the Binder lock. The shared ring is the trace sink for every
+// worker; it does not depend on a worker's stderr or on host filesystem access.
+static void trace_event(KernelBinder *binder, uint32_t kind, uint32_t proc, uint32_t peer,
+                        uint32_t node, uint32_t code, int result, uint64_t transaction,
+                        uint64_t pointer, uint64_t cookie) {
+    if (!binder->trace_enabled) return;
+    uint64_t sequence = ++binder->trace_next;
+    if (kind <= KERNEL_BINDER_TRACE_FAIL) ++binder->trace_counts[kind];
+    int32_t pid = kernel_current && kernel_current->process ? kernel_current->process->pid : 0;
+    int32_t tid = kernel_current ? kernel_current->tid : 0;
+    int32_t peer_pid = peer && peer <= KERNEL_BINDER_PROCS ? binder->procs[peer - 1].pid : 0;
+    uint32_t domain = proc && proc <= KERNEL_BINDER_PROCS ? binder->procs[proc - 1].domain : 0;
+    binder->trace[(sequence - 1) % KERNEL_BINDER_TRACE_EVENTS] = (KernelBinderTraceEvent){
+        .sequence = sequence, .time_ns = (uint64_t)kernel_clock_monotonic_ns(),
+        .transaction = transaction, .pointer = pointer, .cookie = cookie,
+        .pid = pid, .tid = tid, .peer_pid = peer_pid, .result = result,
+        .kind = kind, .domain = domain, .proc = proc, .peer = peer, .node = node, .code = code,
+    };
+}
+
+static const char *trace_kind(uint32_t kind) {
+    static const char *const names[] = {
+        "unknown", "open", "close", "queue", "deliver", "reply", "free",
+        "notice", "ref", "death", "wait", "fail",
+    };
+    return kind < sizeof(names) / sizeof(names[0]) ? names[kind] : names[0];
+}
+
+static const char *trace_command(uint32_t command) {
+    switch (command) {
+    case BC_INCREFS: return "BC_INCREFS";
+    case BC_ACQUIRE: return "BC_ACQUIRE";
+    case BC_RELEASE: return "BC_RELEASE";
+    case BC_DECREFS: return "BC_DECREFS";
+    case BC_INCREFS_DONE: return "BC_INCREFS_DONE";
+    case BC_ACQUIRE_DONE: return "BC_ACQUIRE_DONE";
+    case BR_TRANSACTION: return "BR_TRANSACTION";
+    case BR_REPLY: return "BR_REPLY";
+    case BR_DEAD_REPLY: return "BR_DEAD_REPLY";
+    case BR_TRANSACTION_COMPLETE: return "BR_TRANSACTION_COMPLETE";
+    case BR_INCREFS: return "BR_INCREFS";
+    case BR_ACQUIRE: return "BR_ACQUIRE";
+    case BR_RELEASE: return "BR_RELEASE";
+    case BR_DECREFS: return "BR_DECREFS";
+    case BR_DEAD_BINDER: return "BR_DEAD_BINDER";
+    case BR_CLEAR_DEATH_NOTIFICATION_DONE: return "BR_CLEAR_DEATH_NOTIFICATION_DONE";
+    case BR_FAILED_REPLY: return "BR_FAILED_REPLY";
+    default: return "-";
+    }
+}
+
+static void trace_argument_names(const KernelBinderTraceEvent *event, const char **first, const char **second) {
+    *first = "arg0";
+    *second = "arg1";
+    switch (event->kind) {
+    case KERNEL_BINDER_TRACE_QUEUE:
+    case KERNEL_BINDER_TRACE_REPLY:
+        *first = "data_bytes";
+        *second = "offset_bytes";
+        break;
+    case KERNEL_BINDER_TRACE_DELIVER:
+        if (event->result) {
+            *first = "buffer";
+            *second = "offsets";
+        } else {
+            *first = "ptr";
+            *second = "cookie";
+        }
+        break;
+    case KERNEL_BINDER_TRACE_NOTICE:
+    case KERNEL_BINDER_TRACE_DEATH:
+        *first = "ptr";
+        *second = "cookie";
+        break;
+    case KERNEL_BINDER_TRACE_REF:
+        *first = "strong";
+        *second = "weak";
+        break;
+    case KERNEL_BINDER_TRACE_FREE:
+        *first = "buffer";
+        *second = "unused";
+        break;
+    default: break;
+    }
+}
+
+char *kernel_binder_trace_render(Instance *instance, int events, size_t *length) {
+    if (!length) return NULL;
+    *length = 0;
+    if (!instance || !instance->binder || !instance->processes) {
+        char *out = malloc(sizeof("binder unavailable\n"));
+        if (!out) return NULL;
+        memcpy(out, "binder unavailable\n", sizeof("binder unavailable\n"));
+        *length = sizeof("binder unavailable\n") - 1;
+        return out;
+    }
+    KernelBinder *binder = instance->binder;
+    KernelBinderTraceEvent *copy = events ? malloc(sizeof(*copy) * KERNEL_BINDER_TRACE_EVENTS) : NULL;
+    if (events && !copy) return NULL;
+    unsigned procs = 0, nodes = 0, refs = 0, notices = 0, threads = 0, tx = 0;
+    struct {
+        uint32_t id, queued, delivered, waiting, loopers, outgoing;
+        int32_t pid;
+    } managers[KERNEL_BINDER_DOMAINS] = {0};
+    struct {
+        uint32_t slot, ring, sleeping, watched;
+        int32_t pid;
+    } bells[32] = {0};
+    struct {
+        uint64_t sequence;
+        uint32_t from, to, node, code, response_to;
+        int32_t from_pid, from_tid, to_pid, to_tid;
+        uint8_t state, one_way, buffer_live;
+    } active_tx[KERNEL_BINDER_TRANSACTIONS] = {0};
+    size_t bell_count = 0;
+    size_t active_tx_count = 0;
+    uint32_t changed = 0;
+    uint64_t next;
+    uint64_t counts[KERNEL_BINDER_TRACE_FAIL + 1];
+    int enabled;
+    size_t count;
+    lock(instance);
+    enabled = binder->trace_enabled;
+    next = binder->trace_next;
+    memcpy(counts, binder->trace_counts, sizeof(counts));
+    count = events && next < KERNEL_BINDER_TRACE_EVENTS ? (size_t)next :
+            events ? KERNEL_BINDER_TRACE_EVENTS : 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t sequence = next - count + i + 1;
+        copy[i] = binder->trace[(sequence - 1) % KERNEL_BINDER_TRACE_EVENTS];
+    }
+    for (unsigned i = 0; i < KERNEL_BINDER_PROCS; ++i) procs += binder->procs[i].pid != 0;
+    for (unsigned i = 0; i < KERNEL_BINDER_NODES; ++i) {
+        nodes += binder->nodes[i].owner != 0;
+        notices += binder->nodes[i].notice_sequence != 0;
+    }
+    for (unsigned i = 0; i < KERNEL_BINDER_REFS; ++i) refs += binder->refs[i].proc != 0;
+    for (unsigned i = 0; i < KERNEL_BINDER_THREADS; ++i) threads += binder->threads[i].proc != 0;
+    for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
+        const KernelBinderTransaction *transaction = &binder->transactions[i];
+        if (!transaction->state) continue;
+        ++tx;
+        active_tx[active_tx_count].sequence = transaction->sequence;
+        active_tx[active_tx_count].from = transaction->from;
+        active_tx[active_tx_count].to = transaction->to;
+        active_tx[active_tx_count].node = transaction->node;
+        active_tx[active_tx_count].code = transaction->code;
+        active_tx[active_tx_count].response_to = transaction->response_to;
+        active_tx[active_tx_count].from_pid = transaction->from ? binder->procs[transaction->from - 1].pid : 0;
+        active_tx[active_tx_count].from_tid = transaction->from_tid;
+        active_tx[active_tx_count].to_pid = transaction->to ? binder->procs[transaction->to - 1].pid : 0;
+        active_tx[active_tx_count].to_tid = transaction->to_tid;
+        active_tx[active_tx_count].state = transaction->state;
+        active_tx[active_tx_count].one_way = transaction->one_way;
+        active_tx[active_tx_count].buffer_live = transaction->buffer_live;
+        ++active_tx_count;
+    }
+    for (unsigned d = 0; d < KERNEL_BINDER_DOMAINS; ++d) {
+        managers[d].id = binder->managers[d];
+        if (!managers[d].id) continue;
+        managers[d].pid = binder->procs[managers[d].id - 1].pid;
+        for (unsigned i = 0; i < KERNEL_BINDER_THREADS; ++i) {
+            const KernelBinderThread *thread = &binder->threads[i];
+            if (thread->proc != managers[d].id) continue;
+            managers[d].waiting += thread->waiting != 0;
+            managers[d].loopers += thread->looper != 0;
+        }
+        for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
+            const KernelBinderTransaction *transaction = &binder->transactions[i];
+            managers[d].queued += transaction->to == managers[d].id && transaction->state == TX_QUEUED;
+            managers[d].delivered += transaction->to == managers[d].id && transaction->state == TX_DELIVERED;
+            managers[d].outgoing += transaction->from == managers[d].id &&
+                                     (transaction->state == TX_QUEUED || transaction->state == TX_DELIVERED) &&
+                                     !transaction->response_to && !transaction->one_way;
+        }
+    }
+    changed = atomic_load(&binder->changed.in);
+    if (instance->wake && instance->wake->area) {
+        for (unsigned i = 0; i < KERNEL_WAKE_DOORBELLS && bell_count < sizeof(bells) / sizeof(bells[0]); ++i) {
+            KernelWakeDoorbell *bell = &instance->wake->area->doorbells[i];
+            int32_t pid = atomic_load(&bell->pid);
+            if (!pid) continue;
+            uint64_t word = atomic_load(&binder->changed.watchers[i / 64]);
+            bells[bell_count].slot = i;
+            bells[bell_count].pid = pid;
+            bells[bell_count].ring = atomic_load(&bell->ring);
+            bells[bell_count].sleeping = atomic_load(&bell->sleeping);
+            bells[bell_count].watched = (word >> (i % 64)) & 1;
+            ++bell_count;
+        }
+    }
+    unlock(instance);
+    size_t capacity = 32768 + count * 384;
+    char *out = malloc(capacity);
+    if (!out) return free(copy), NULL;
+    int n = snprintf(out, capacity,
+                     "enabled=%d next=%llu overwritten=%llu capacity=%u\n"
+                     "procs=%u/%u nodes=%u/%u refs=%u/%u notices=%u threads=%u/%u tx=%u/%u\n",
+                     enabled, (unsigned long long)next,
+                     (unsigned long long)(next > KERNEL_BINDER_TRACE_EVENTS ? next - KERNEL_BINDER_TRACE_EVENTS : 0),
+                     KERNEL_BINDER_TRACE_EVENTS, procs, KERNEL_BINDER_PROCS, nodes, KERNEL_BINDER_NODES,
+                     refs, KERNEL_BINDER_REFS, notices, threads, KERNEL_BINDER_THREADS,
+                     tx, KERNEL_BINDER_TRANSACTIONS);
+    if (n < 0 || (size_t)n >= capacity) return free(copy), free(out), NULL;
+    size_t used = (size_t)n;
+    n = snprintf(out + used, capacity - used, "changed=%u active_bells=%zu\n", changed, bell_count);
+    if (n < 0 || (size_t)n >= capacity - used) return free(copy), free(out), NULL;
+    used += (size_t)n;
+    n = snprintf(out + used, capacity - used,
+                 "total_queue=%llu total_deliver=%llu total_reply=%llu total_notice=%llu total_ref=%llu total_death=%llu total_fail=%llu\n",
+                 (unsigned long long)counts[KERNEL_BINDER_TRACE_QUEUE],
+                 (unsigned long long)counts[KERNEL_BINDER_TRACE_DELIVER],
+                 (unsigned long long)counts[KERNEL_BINDER_TRACE_REPLY],
+                 (unsigned long long)counts[KERNEL_BINDER_TRACE_NOTICE],
+                 (unsigned long long)counts[KERNEL_BINDER_TRACE_REF],
+                 (unsigned long long)counts[KERNEL_BINDER_TRACE_DEATH],
+                 (unsigned long long)counts[KERNEL_BINDER_TRACE_FAIL]);
+    if (n < 0 || (size_t)n >= capacity - used) return free(copy), free(out), NULL;
+    used += (size_t)n;
+    for (unsigned d = 0; d < KERNEL_BINDER_DOMAINS; ++d) {
+        n = snprintf(out + used, capacity - used,
+                     "manager=%u proc=%u pid=%d loopers=%u waiting=%u queued=%u delivered=%u outgoing=%u\n",
+                     d, managers[d].id, managers[d].pid, managers[d].loopers, managers[d].waiting,
+                     managers[d].queued, managers[d].delivered, managers[d].outgoing);
+        if (n < 0 || (size_t)n >= capacity - used) return free(copy), free(out), NULL;
+        used += (size_t)n;
+    }
+    for (size_t i = 0; i < bell_count; ++i) {
+        n = snprintf(out + used, capacity - used,
+                     "bell=%u pid=%d ring=%u sleeping=%u binder_watch=%u\n",
+                     bells[i].slot, bells[i].pid, bells[i].ring, bells[i].sleeping, bells[i].watched);
+        if (n < 0 || (size_t)n >= capacity - used) return free(copy), free(out), NULL;
+        used += (size_t)n;
+    }
+    for (size_t i = 0; i < active_tx_count; ++i) {
+        n = snprintf(out + used, capacity - used,
+                     "active_tx=%llu state=%u from=%u:%d:%d to=%u:%d:%d node=%u code=%u response_to=%u one_way=%u buffer_live=%u\n",
+                     (unsigned long long)active_tx[i].sequence, active_tx[i].state,
+                     active_tx[i].from, active_tx[i].from_pid, active_tx[i].from_tid,
+                     active_tx[i].to, active_tx[i].to_pid, active_tx[i].to_tid,
+                     active_tx[i].node, active_tx[i].code, active_tx[i].response_to,
+                     active_tx[i].one_way, active_tx[i].buffer_live);
+        if (n < 0 || (size_t)n >= capacity - used) return free(copy), free(out), NULL;
+        used += (size_t)n;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const KernelBinderTraceEvent *event = &copy[i];
+        uint32_t wire = event->kind == KERNEL_BINDER_TRACE_DELIVER && event->result
+                            ? (uint32_t)event->result : event->code;
+        const char *first, *second;
+        trace_argument_names(event, &first, &second);
+        n = snprintf(out + used, capacity - used,
+                     "seq=%llu ns=%llu event=%s pid=%d tid=%d domain=%u proc=%u peer=%u peer_pid=%d "
+                     "tx=%llu node=%u code=%u wire=%s result=%d %s=%llx %s=%llx\n",
+                     (unsigned long long)event->sequence, (unsigned long long)event->time_ns,
+                     trace_kind(event->kind), event->pid, event->tid, event->domain,
+                     event->proc, event->peer, event->peer_pid,
+                     (unsigned long long)event->transaction, event->node, event->code,
+                     trace_command(wire), event->result,
+                     first, (unsigned long long)event->pointer,
+                     second, (unsigned long long)event->cookie);
+        if (n < 0 || (size_t)n >= capacity - used) return free(copy), free(out), NULL;
+        used += (size_t)n;
+    }
+    free(copy);
+    *length = used;
+    return out;
+}
+
 static int owned(const BinderFile *file) {
     return kernel_current && kernel_current->process->pid == file->pid;
 }
@@ -150,6 +422,7 @@ static int post(KernelBinder *binder, uint32_t proc, int32_t tid, uint32_t comma
         };
         return 0;
     }
+    trace_event(binder, KERNEL_BINDER_TRACE_FAIL, proc, 0, 0, command, -LINUX_ENOSPC, 0, ptr, cookie);
     return -LINUX_ENOSPC;
 }
 
@@ -169,7 +442,11 @@ static int queue_death(KernelBinder *binder, KernelBinderDeath *death) {
     if (death->state != DEATH_ARMED) return 0;
     uint32_t id = (uint32_t)(death - binder->deaths + 1);
     int error = post(binder, death->proc, 0, BR_DEAD_BINDER, death->cookie, id);
-    if (!error) death->state = DEATH_QUEUED;
+    if (!error) {
+        death->state = DEATH_QUEUED;
+        trace_event(binder, KERNEL_BINDER_TRACE_DEATH, death->proc, 0, death->node,
+                    BR_DEAD_BINDER, 0, 0, 0, death->cookie);
+    }
     return error;
 }
 
@@ -529,19 +806,28 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
         }
     }
     if (!to || !(binder->procs[to - 1].flags & PROC_MAPPED)) {
+        trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, to, node, data->code,
+                    -LINUX_ESRCH, 0, 0, 0);
         if (reply && pending) finish_request(pending);
         return post(binder, file->id, tid, BR_DEAD_REPLY, 0, 0);
     }
     if (data->data_size > KERNEL_BINDER_PAYLOAD ||
         data->offsets_size > KERNEL_BINDER_PAYLOAD - align_buffer(data->data_size) ||
         data->offsets_size % sizeof(uint64_t) || extra % sizeof(uint64_t) ||
-        extra > KERNEL_BINDER_PAYLOAD - align_buffer(data->data_size) - data->offsets_size)
+        extra > KERNEL_BINDER_PAYLOAD - align_buffer(data->data_size) - data->offsets_size) {
+        trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, to, node, data->code,
+                    -LINUX_EINVAL, 0, data->data_size, data->offsets_size);
         return post(binder, file->id, tid, BR_FAILED_REPLY, 0, 0);
+    }
     uint64_t padded = align_buffer(data->data_size);
     KernelBinderTransaction *tx = NULL;
     for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i)
         if (!binder->transactions[i].state) { tx = &binder->transactions[i]; break; }
-    if (!tx) return post(binder, file->id, tid, BR_FAILED_REPLY, 0, 0);
+    if (!tx) {
+        trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, to, node, data->code,
+                    -LINUX_ENOSPC, 0, 0, 0);
+        return post(binder, file->id, tid, BR_FAILED_REPLY, 0, 0);
+    }
     memset(tx, 0, offsetof(KernelBinderTransaction, payload));
     tx->from = file->id;
     tx->to = to;
@@ -594,6 +880,8 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
     }
     if (!error) error = post(binder, file->id, tid, BR_TRANSACTION_COMPLETE, 0, 0);
     if (error) {
+        trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, to, node, tx->code,
+                    error, 0, tx->data_size, tx->offsets_size);
         release_buffer_refs(binder, tx);
         release_rights(instance, tx);
         if (reply) {
@@ -604,6 +892,8 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
     }
     tx->state = TX_QUEUED;
     tx->sequence = ++binder->sequence;
+    trace_event(binder, reply ? KERNEL_BINDER_TRACE_REPLY : KERNEL_BINDER_TRACE_QUEUE,
+                file->id, to, node, tx->code, 0, tx->sequence, tx->data_size, tx->offsets_size);
     if (reply) finish_request(pending);
     return 0;
 }
@@ -619,6 +909,8 @@ static void free_buffer(BinderFile *file, uint64_t address) {
             host_memory_publish(file->backing, tx->buffer_offset, size);
         }
         release_buffer_refs(binder, tx);
+        trace_event(binder, KERNEL_BINDER_TRACE_FREE, file->id, tx->from, tx->node,
+                    tx->code, 0, tx->sequence, address, 0);
         tx->buffer_live = 0;
         if (tx->one_way || tx->state == TX_REPLIED || tx->response_to) tx->state = 0;
         return;
@@ -673,9 +965,12 @@ static int command(BinderFile *file, const GuestMemory *memory, uint32_t code, c
         memcpy(&id, data, sizeof(id));
         KernelBinderRef *ref = find_ref(binder, file->id, id);
         if (ref) {
+            uint32_t node = ref->node;
             int strong = code == BC_ACQUIRE || code == BC_RELEASE;
             if (code == BC_INCREFS || code == BC_ACQUIRE) increment_ref(binder, ref, strong, 0);
             else decrement_ref(binder, ref, strong);
+            trace_event(binder, KERNEL_BINDER_TRACE_REF, file->id, 0, node, code, 0, 0,
+                        ref->strong, ref->weak);
         }
         return 0;
     }
@@ -685,6 +980,9 @@ static int command(BinderFile *file, const GuestMemory *memory, uint32_t code, c
         KernelBinderNode *node = lookup_node(binder, file->id, identity[0], identity[1]);
         if (node) {
             node->notices &= ~(code == BC_INCREFS_DONE ? NODE_PENDING_WEAK : NODE_PENDING_STRONG);
+            trace_event(binder, KERNEL_BINDER_TRACE_NOTICE, file->id, 0,
+                        (uint32_t)(node - binder->nodes + 1), code, (int)node->notices,
+                        0, identity[0], identity[1]);
             update_node(binder, node, 0);
         }
         return 0;
@@ -845,6 +1143,8 @@ static int deliver(BinderFile *file, const GuestMemory *memory, uint64_t address
     int32_t tid = kernel_current->tid;
     uint64_t length = buffer_size(tx), at = buffer_offset(file, length);
     if (!file->view || at == UINT64_MAX) {
+        trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, tx->from, tx->node,
+                    tx->code, -LINUX_ENOSPC, tx->sequence, length, file->size);
         if (!tx->one_way && !tx->response_to && tx->from)
             post(binder, tx->from, tx->from_tid, BR_FAILED_REPLY, 0, 0);
         release_buffer_refs(binder, tx);
@@ -900,6 +1200,8 @@ static int deliver(BinderFile *file, const GuestMemory *memory, uint64_t address
         error = guest_copy_out(memory, address, output, sizeof(output));
     }
     if (error) {
+        trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, tx->from, tx->node,
+                    tx->code, error, tx->sequence, 0, 0);
         GuestFdTable *table = kernel_task_files(kernel_current)->table;
         while (installed) guest_fd_close(table, descriptors[--installed]);
         if (error == -LINUX_EFAULT) return error;
@@ -916,6 +1218,8 @@ static int deliver(BinderFile *file, const GuestMemory *memory, uint64_t address
     tx->buffer_live = 1;
     tx->to_tid = tid;
     tx->state = TX_DELIVERED;
+    trace_event(binder, KERNEL_BINDER_TRACE_DELIVER, file->id, tx->from, tx->node,
+                tx->code, (int)code, tx->sequence, data.data, data.offsets);
     return (int)sizeof(output);
 }
 
@@ -1037,6 +1341,9 @@ static int read_node(BinderFile *file, const GuestMemory *memory, uint64_t addre
         memcpy(message + sizeof(commands[i]) + sizeof(node->pointer), &node->cookie, sizeof(node->cookie));
     }
     if (guest_copy_out(memory, address, output, size)) return -LINUX_EFAULT;
+    trace_event(file->instance->binder, KERNEL_BINDER_TRACE_NOTICE, file->id, 0,
+                (uint32_t)(node - file->instance->binder->nodes + 1), commands[0],
+                (int)next, node->notice_sequence, node->pointer, node->cookie);
     node->notices = next;
     update_node(file->instance->binder, node, 0);
     return (int)size;
@@ -1058,6 +1365,11 @@ static int read_one(BinderFile *file, const GuestMemory *memory, BinderWriteRead
         memcpy(output + sizeof(event->command), &event->pointer, sizeof(event->pointer));
         memcpy(output + sizeof(event->command) + sizeof(event->pointer), &event->cookie, sizeof(event->cookie));
         if (guest_copy_out(memory, address, output, size)) return -LINUX_EFAULT;
+        trace_event(file->instance->binder,
+                    event->command == BR_DEAD_REPLY || event->command == BR_FAILED_REPLY
+                        ? KERNEL_BINDER_TRACE_FAIL : KERNEL_BINDER_TRACE_DELIVER,
+                    file->id, 0, 0, event->command, 0, event->sequence,
+                    event->pointer, event->cookie);
         if (event->command == BR_DEAD_BINDER || event->command == BR_CLEAR_DEATH_NOTIFICATION_DONE) {
             uint32_t id = (uint32_t)event->cookie;
             if (id && id <= KERNEL_BINDER_REFS) {
@@ -1096,6 +1408,7 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
         unlock(file->instance);
         return -LINUX_ENOSPC;
     }
+    int was_waiting = thread->waiting;
     thread->waiting = 0;
     while (io->read_size - io->read_consumed >= sizeof(uint32_t)) {
         int transaction = 0;
@@ -1118,7 +1431,11 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
             else ++proc->requested_threads;
         }
     }
-    if (!delivered && result == -LINUX_EAGAIN && !nonblock) thread->waiting = 1;
+    if (!delivered && result == -LINUX_EAGAIN && !nonblock) {
+        if (!was_waiting)
+            trace_event(binder, KERNEL_BINDER_TRACE_WAIT, file->id, 0, 0, 0, 0, 0, 0, 0);
+        thread->waiting = 1;
+    }
     unlock(file->instance);
     if (result == -LINUX_EFAULT) return result;
     if (delivered) {
@@ -1288,6 +1605,7 @@ static int64_t binder_mmap(void *object, const uint64_t args[6], KernelFileMap m
 static void close_endpoint(Instance *instance, uint32_t id) {
     KernelBinder *binder = instance->binder;
     KernelBinderProc *proc = &binder->procs[id - 1];
+    trace_event(binder, KERNEL_BINDER_TRACE_CLOSE, id, 0, 0, 0, 0, 0, 0, 0);
     unsigned domain = proc->domain;
     if (binder->managers[domain] == id) binder->managers[domain] = 0;
     for (unsigned i = 0; i < KERNEL_BINDER_EVENTS; ++i)
@@ -1469,6 +1787,8 @@ int kernel_binder_open(Instance *instance, unsigned domain, unsigned flags, Kern
             if (proc->pid) continue;
             *proc = (KernelBinderProc){.pid = file->pid, .domain = domain};
             file->id = i + 1;
+            if (linux_trace_mask() & TRACE_CAT_BINDER) instance->binder->trace_enabled = 1;
+            trace_event(instance->binder, KERNEL_BINDER_TRACE_OPEN, file->id, 0, 0, 0, 0, 0, 0, 0);
             atomic_fetch_add(&instance->binder->active, 1);
             break;
         }

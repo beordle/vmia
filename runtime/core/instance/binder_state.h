@@ -16,6 +16,9 @@ struct Instance;
 #define HOST_BINDER_FDS 64
 #define HOST_BINDER_THREADS 1024
 #endif
+#ifndef HOST_BINDER_TRACE_EVENTS
+#define HOST_BINDER_TRACE_EVENTS 8192
+#endif
 
 enum {
     KERNEL_BINDER_DOMAINS = 3,
@@ -28,7 +31,23 @@ enum {
     KERNEL_BINDER_PAYLOAD = HOST_BINDER_PAYLOAD,
     KERNEL_BINDER_FDS = HOST_BINDER_FDS,
     KERNEL_BINDER_THREADS = HOST_BINDER_THREADS,
+    KERNEL_BINDER_TRACE_EVENTS = HOST_BINDER_TRACE_EVENTS,
 };
+
+enum {
+    KERNEL_BINDER_TRACE_OPEN = 1, KERNEL_BINDER_TRACE_CLOSE,
+    KERNEL_BINDER_TRACE_QUEUE, KERNEL_BINDER_TRACE_DELIVER,
+    KERNEL_BINDER_TRACE_REPLY, KERNEL_BINDER_TRACE_FREE,
+    KERNEL_BINDER_TRACE_NOTICE, KERNEL_BINDER_TRACE_REF,
+    KERNEL_BINDER_TRACE_DEATH, KERNEL_BINDER_TRACE_WAIT,
+    KERNEL_BINDER_TRACE_FAIL,
+};
+
+typedef struct {
+    uint64_t sequence, time_ns, transaction, pointer, cookie;
+    int32_t pid, tid, peer_pid, result;
+    uint32_t kind, domain, proc, peer, node, code;
+} KernelBinderTraceEvent;
 
 typedef struct {
     int32_t pid;
@@ -111,6 +130,10 @@ typedef struct {
     KernelBinderEvent events[KERNEL_BINDER_EVENTS];
     KernelBinderThread threads[KERNEL_BINDER_THREADS];
     KernelBinderTransaction transactions[KERNEL_BINDER_TRANSACTIONS];
+    uint64_t trace_next;
+    uint8_t trace_enabled;
+    uint64_t trace_counts[KERNEL_BINDER_TRACE_FAIL + 1];
+    KernelBinderTraceEvent trace[KERNEL_BINDER_TRACE_EVENTS];
 } KernelBinder;
 
 void kernel_binder_process_gone(struct Instance *instance, int32_t pid);
