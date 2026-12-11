@@ -74,7 +74,7 @@ static int binder_open(void) {
 }
 
 static void binder_send(int fd, uint32_t command, const void *data, size_t size) {
-    unsigned char buffer[sizeof(command) + sizeof(struct binder_transaction_data)];
+    unsigned char buffer[sizeof(command) + sizeof(struct binder_transaction_data_sg)];
     CHECK(size <= sizeof(buffer) - sizeof(command));
     memcpy(buffer, &command, sizeof(command));
     if (size) memcpy(buffer + sizeof(command), data, size);
@@ -107,6 +107,28 @@ typedef struct {
     struct binder_fd_object fd;
 } FileParcel;
 
+typedef struct {
+    binder_uintptr_t child;
+    uint64_t marker;
+} ParentBuffer;
+
+static void send_nested(int fd) {
+    const char child[] = "nested";
+    const ParentBuffer parent = {.child = (uintptr_t)child, .marker = 0x98765432};
+    const struct binder_buffer_object objects[] = {
+        {.hdr.type = BINDER_TYPE_PTR, .buffer = (uintptr_t)&parent, .length = sizeof(parent)},
+        {.hdr.type = BINDER_TYPE_PTR, .flags = BINDER_BUFFER_FLAG_HAS_PARENT, .buffer = (uintptr_t)child,
+         .length = sizeof(child), .parent = 0, .parent_offset = offsetof(ParentBuffer, child)},
+    };
+    const binder_size_t offsets[] = {0, sizeof(objects[0])};
+    struct binder_transaction_data_sg message = {
+        .transaction_data = {.code = 18, .data_size = sizeof(objects), .offsets_size = sizeof(offsets),
+                             .data.ptr.buffer = (uintptr_t)objects, .data.ptr.offsets = (uintptr_t)offsets},
+        .buffers_size = sizeof(parent) + (sizeof(child) + 7) / 8 * 8,
+    };
+    binder_send(fd, BC_TRANSACTION_SG, &message, sizeof(message));
+}
+
 static void binder(void) {
     int fd = binder_open();
     CHECK(ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) == 0);
@@ -130,6 +152,10 @@ static void binder(void) {
         CHECK(tx.data_size == sizeof("pong") && !strcmp((const char *)(uintptr_t)tx.data.ptr.buffer, "pong"));
         CHECK(!strcmp(area, "from server"));
         binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+        send_nested(fd);
+        binder_receive(fd, BR_REPLY, &tx);
+        CHECK(tx.data_size == 0);
+        binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
         _exit(0);
     }
     binder_send(fd, BC_ENTER_LOOPER, NULL, 0);
@@ -149,6 +175,18 @@ static void binder(void) {
     binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
     const char message[] = "pong";
     tx = (struct binder_transaction_data){.data_size = sizeof(message), .data.ptr.buffer = (uintptr_t)message};
+    binder_send(fd, BC_REPLY, &tx, sizeof(tx));
+    CHECK(poll(&pfd, 1, 5000) == 1 && (pfd.revents & POLLIN));
+    binder_receive(fd, BR_TRANSACTION, &tx);
+    CHECK(tx.code == 18 && tx.sender_pid == child && tx.data_size == 2 * sizeof(struct binder_buffer_object));
+    const struct binder_buffer_object *objects = (const void *)(uintptr_t)tx.data.ptr.buffer;
+    CHECK(objects[0].hdr.type == BINDER_TYPE_PTR && objects[0].length == sizeof(ParentBuffer));
+    CHECK(objects[1].hdr.type == BINDER_TYPE_PTR && objects[1].length == sizeof("nested"));
+    const ParentBuffer *parent = (const void *)(uintptr_t)objects[0].buffer;
+    CHECK(parent->marker == 0x98765432 && parent->child == objects[1].buffer);
+    CHECK(!strcmp((const char *)(uintptr_t)parent->child, "nested"));
+    binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+    tx = (struct binder_transaction_data){0};
     binder_send(fd, BC_REPLY, &tx, sizeof(tx));
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
