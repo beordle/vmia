@@ -659,3 +659,15 @@ typedef struct {
 | 14 | macOS 宿主建的名字要两次 stat | 编码名索引说目录里没有这个名字的编码写法时，直接 stat 原样名，一次（2.4） |
 | 低 | `KernelHostStat` 的属主、属组分开，`rdev` 64 位；`statx` 要过 gate；借权限和 `O_PATH` 的路径没写进契约 | 都已改（2.2）；Linux 的 lookup 仍用 `fstatat`，`statx` 只给要 btime 的调用，`statx` 换上之前要过 7.2 列的 gate 用例 |
 | 15 | 项目负责人：macOS 上打开一条深路径不能每层一个请求或一次 stat | 整条路径的快路：Linux `openat2`、macOS `O_NOFOLLOW_ANY`、Windows 打开后核对最终路径；常见情况 macOS 一个请求加一次系统调用、Linux 一次系统调用；链接、标记文件、宿主建的名字退回 `core` 逐个分量；dcache 用父目录的身份和前缀捷径接住结果；10 层路径的代价表在 2.6 |
+
+## 11. Darwin 的描述符保护选项
+
+`guarded_open_np` 和 `guarded_open_dprotected_np` 把调用者请求的保护位传给
+`kernel_files_openat_guarded`。两种调用都检查保护值、复制保护、关闭时机和未知位。
+普通打开不带保护位。SQLite 在 iOS 26.1 请求关闭、复制、套接字传递和文件端口保护
+（掩码 15），随后通过普通写调用更新数据库。只有显式请求写保护时才要求带保护值写入。
+
+检查 I 的 `darwin_guarded_db` 在独立临时目录内检查写入和带保护值的关闭，并让系统
+SQLite 在 WAL 模式下建表、插入数据、关闭和重新打开。Shadow 还检查复制、普通关闭
+和写保护。此项不实现文件内容加密或新的文件系统隔离策略。模拟器的 SQLite 仍报告
+无法设置文件描述符的 confinement 属性，已观察到数据库可以落盘。

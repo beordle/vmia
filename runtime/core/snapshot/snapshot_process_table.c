@@ -73,6 +73,7 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
         snapshot_put_u16(out, record->darwin_sandbox);
         snapshot_put_u8(out, record->darwin_platform_binary);
         snapshot_put_bytes(out, record->darwin_executable_uuid, sizeof(record->darwin_executable_uuid));
+        if (record->darwin_build_platform) snapshot_put_u32(out, record->darwin_build_platform);
     } else {
         if (record->parent_tid || record->leader_exited || record->children_user_ns || record->children_system_ns) {
             snapshot_put_u32(out, (uint32_t)record->parent_tid);
@@ -129,6 +130,8 @@ uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
         return 7;
     for (size_t i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i)
         if (table->darwin_sandbox_policies[i].references) return 7;
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (table->records[i].darwin_build_platform) return 7;
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (table->records[i].darwin_responsible_identity) return 6;
     if (table->darwin_mempath[0]) return 5;
@@ -263,6 +266,7 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
             record->darwin_sandbox = snapshot_get_u16(in);
             record->darwin_platform_binary = snapshot_get_u8(in);
             snapshot_get_bytes(in, record->darwin_executable_uuid, sizeof(record->darwin_executable_uuid));
+            if (snapshot_more(in)) record->darwin_build_platform = snapshot_get_u32(in);
         } else {
             if (snapshot_more(in)) {
                 record->parent_tid = (int32_t)snapshot_get_u32(in);
