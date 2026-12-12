@@ -93,6 +93,27 @@ C 里不属于映像的那些——`kernel_process_exec`（robust list、凭据�
 
 验证：Linux（L）和 wasm（V）在本机跑过；Windows 和 Darwin 只编译过（C、D、B、G），没有运行。多线程 execve 的对照测试是 `tests/linux/exec_wait.c`。
 
+### 3.2 Darwin 主程序的签名标识和构建目标
+
+在只读文件系统上装载 Mach-O 时，主程序可以有签名标识而没有 Team ID。准备阶段按
+装载器选定的 ARM64 切片验证页哈希和 Apple 签名链，并核对该 CodeDirectory 的哈希与
+标识。只有验证结果与装载器一致，才记录主程序的签名元数据已核实。动态库的同一签发者
+检查仍要求主程序有 Team ID。构建目标取自主程序的 `LC_BUILD_VERSION`，由
+`proc_pidinfo` 的 flavor 30 返回。例如，macOS 为 1，iOS Simulator 为 7。
+
+提交映像时一并替换进程表中的验证结果、构建目标和审计版本。fork 继承父进程的结果，
+下一次 exec 重新验证。版本 7 快照的进程记录末尾可带一个 32 位构建目标，旧记录缺省为
+未知。快照不保存新增的主程序签名验证结果。
+
+`csops` 和 `csops_audittoken` 仍执行沙箱和进程版本检查。仅验证主程序时可读
+`CS_SIGNED`、标识、Team ID 和 20 字节 CDHash，缺少 Team ID 返回 `ENOENT`。
+主程序签名不授予平台身份，不能据此取出授权数据。平台代码、解释器和共享缓存的
+验证条件保持原样。
+
+检查 I 的 `darwin_cs_identity` 对照原生 macOS 和 Shadow 中的同一系统程序，比较
+CDHash、标识长度、Team ID 缺失和构建目标，另测未验证映像、旧审计版本和授权访问。
+`test_darwin_macho` 和 `test_snapshot_process_table` 覆盖构建目标解析、fork、exec 和恢复。
+
 ## 4. 被停住的线程：安全点上的字等待
 
 把 `kernel_signal_park(task, regs)` 拆成"问一次"的接口：

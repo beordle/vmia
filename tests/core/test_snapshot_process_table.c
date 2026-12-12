@@ -320,6 +320,26 @@ static void check_darwin_process_state(int responsibility) {
 
 static void check_version_7(void) {
     KernelPidTable *records = empty_table();
+    KernelProcessTable table;
+    kernel_ptable_attach(&table, records, NULL, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "/bin/test"), 1);
+    const uint8_t digest[20] = {1};
+    kernel_ptable_finish_darwin_exec(&table, 1, 0, NULL, 0, NULL, 0, digest, "org.example.test", NULL, 1, 7);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 600, 601, NULL), 2);
+    KernelDarwinEntitlements info = {0};
+    CHECK_EQ(kernel_ptable_darwin_signature(&table, 1, 2, 0, NULL, &info, KERNEL_DARWIN_SIGNING_METADATA), 0);
+    CHECK(!strcmp(info.identity, "org.example.test"));
+    CHECK_EQ(info.size, 0);
+    CHECK_EQ(kernel_ptable_darwin_signature(&table, 1, 2, 0, NULL, &info, KERNEL_DARWIN_SIGNING_BLOBS), -LINUX_EINVAL);
+    KernelPidRecord parent = {0};
+    CHECK_EQ(kernel_ptable_get(&table, 1, &parent), 0);
+    uint32_t version = kernel_darwin_process_version(&parent);
+    kernel_ptable_finish_darwin_exec(&table, 1, 0, NULL, 0, NULL, 0, digest, "org.example.test", NULL, 0, 0);
+    CHECK_EQ(kernel_ptable_darwin_signature(&table, 1, 1, version, NULL, &info, KERNEL_DARWIN_SIGNING_METADATA),
+             -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_darwin_signature(&table, 1, 1, 0, NULL, &info, KERNEL_DARWIN_SIGNING_METADATA),
+             -LINUX_EINVAL);
+    CHECK_EQ(kernel_snapshot_process_table_version(records), 7);
     records->darwin_sandbox_policies[0] = (KernelDarwinSandboxPolicy){.references = 1, .size = 2, .bytes = {7, 42}};
     CHECK_EQ(kernel_snapshot_process_table_version(records), 7);
     SnapshotWriter writer;
@@ -338,6 +358,14 @@ static void check_version_7(void) {
     int error;
     KernelPidTable *restored = read_payload(payload.data, payload.size, 7, &error);
     CHECK_EQ(error, 0);
+    kernel_ptable_attach(&table, restored, NULL, NULL);
+    KernelPidRecord child = {0};
+    CHECK_EQ(kernel_ptable_darwin_pidinfo(&table, 1, 2, 0, NULL, &child), 0);
+    CHECK_EQ(child.darwin_build_platform, 7);
+    CHECK_EQ(child.darwin_platform_binary, 0);
+    // Deployment targets survive snapshots. A host verification result does not.
+    CHECK_EQ(kernel_ptable_darwin_signature(&table, 1, 2, 0, NULL, &info, KERNEL_DARWIN_SIGNING_METADATA),
+             -LINUX_EINVAL);
     CHECK_EQ(restored->darwin_sandbox_policies[0].references, 1);
     CHECK_EQ(restored->darwin_sandbox_policies[0].size, 2);
     CHECK_EQ(restored->darwin_sandbox_policies[0].bytes[0], 7);

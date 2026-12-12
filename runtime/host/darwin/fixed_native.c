@@ -790,7 +790,8 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
                                          xml_entitlements, xml_size,
                                          signature->has_cdhash ? signature->cdhash : NULL,
                                          signature->identity[0] ? signature->identity : NULL,
-                                         signature->team_id[0] ? signature->team_id : NULL);
+                                         signature->team_id[0] ? signature->team_id : NULL,
+                                         image->darwin_identity_verified, signature->build_platform);
         if (engine.darwin_image) {
             process->darwin.storage_folders = image->darwin_storage_folders;
             if (image->darwin_platform_exec)

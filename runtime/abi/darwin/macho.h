@@ -7,6 +7,7 @@ enum { DARWIN_MH_EXECUTE = 2, DARWIN_MH_DYLINKER = 7, DARWIN_CDHASH_BYTES = 20 }
 
 typedef struct {
     uint8_t uuid[16];
+    uint32_t build_platform; // LC_BUILD_VERSION, unrelated to the code-signing platform flag
     uint64_t slice_offset;
     uint8_t cdhash[DARWIN_CDHASH_BYTES];
     int has_cdhash;

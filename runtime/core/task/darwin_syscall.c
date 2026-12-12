@@ -86,7 +86,7 @@ static int64_t darwin_open_fsevents(KernelTask *task, uint64_t open_flags) {
     return fds[0];
 }
 
-static int64_t darwin_open(KernelTask *task, GuestSyscall *call, uint64_t guard) {
+static int64_t darwin_open(KernelTask *task, GuestSyscall *call, uint64_t guard, unsigned guard_flags) {
     char fast_path[32];
     if (!guard && !guest_copy_string(task->process->memory, call->args[1], fast_path, sizeof(fast_path)) &&
         !strcmp(fast_path, "/dev/fsevents")) {
@@ -115,7 +115,7 @@ static int64_t darwin_open(KernelTask *task, GuestSyscall *call, uint64_t guard)
     int64_t fd;
     if (guard || flags) {
         fd = guard ? kernel_files_openat_guarded(task->process->files, task->process->memory, call->args,
-                                                 flags, guard, GUEST_FD_GUARD_ALL)
+                                                 flags, guard, guard_flags)
                    : kernel_files_openat(task->process->files, task->process->memory, call->args, flags);
     } else {
         call->number = 56;
@@ -1426,7 +1426,7 @@ static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
     if (result) return result < 0 ? result : -LINUX_EPERM;
     if (operation == CS_OPS_STATUS || operation == CS_OPS_VALIDATION_CATEGORY) {
         uint32_t status = 0;
-        result = kernel_ptable_darwin_signature(table, observer, pid, version, &status, NULL);
+        result = kernel_ptable_darwin_signature(table, observer, pid, version, &status, NULL, KERNEL_DARWIN_SIGNING_METADATA);
         if (result || !args[2]) return result;
         if (operation == CS_OPS_VALIDATION_CATEGORY) {
             uint32_t cat = (status & 0x04000000u) ? 1u : 0u; // CS_VALIDATION_CATEGORY_PLATFORM
@@ -1437,7 +1437,10 @@ static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
     }
 
     KernelDarwinEntitlements entitlements;
-    result = kernel_ptable_darwin_signature(table, observer, pid, version, NULL, &entitlements);
+    int names = operation == CS_OPS_IDENTITY || operation == CS_OPS_TEAMID;
+    result = kernel_ptable_darwin_signature(table, observer, pid, version, NULL, &entitlements,
+                                            names || operation == CS_OPS_CDHASH ? KERNEL_DARWIN_SIGNING_METADATA
+                                                                                : KERNEL_DARWIN_SIGNING_BLOBS);
     if (operation == CS_OPS_CDHASH) {
         if (result) return result;
         if (!entitlements.has_cdhash) return -LINUX_ENOEXEC;
@@ -1450,7 +1453,7 @@ static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
         if (args[3] < sizeof(offset)) return -LINUX_ERANGE;
         return guest_copy_out(memory, args[2], &offset, sizeof(offset));
     }
-    if (operation == CS_OPS_IDENTITY || operation == CS_OPS_TEAMID) {
+    if (names) {
         if (result) return result;
         const char *str = operation == CS_OPS_IDENTITY ? entitlements.identity : entitlements.team_id;
         if (!str[0]) return operation == CS_OPS_TEAMID ? -LINUX_ENOENT : -LINUX_ENOEXEC;
@@ -4946,7 +4949,7 @@ static int darwin_task_info(KernelTask *task, const DarwinPort *target, uint64_t
 static int64_t darwin_proc_info(KernelTask *task, const uint64_t args[6]) {
     enum { LISTPIDS = 1, PIDINFO = 2, SETCONTROL = 5, DIRTYCONTROL = 8, SELFSET_THREADNAME = 2, THREAD_NAME_MAX = 64,
            BSD_INFO = 3, TASK_INFO = 4, VNODE_PATH_INFO = 9, PATH_INFO = 11, BSD_SHORT = 13, UNIQUE_ID = 17, BSD_UNIQUE = 18, COALITION_INFO = 20,
-           LP64 = 0x10, INEXIT = 4, EXECED = 0x4000,
+           PLATFORM_INFO = 30, LP64 = 0x10, INEXIT = 4, EXECED = 0x4000,
            RUNNING = 2, STOPPED = 4, ZOMBIE = 5 };
     KernelProcessTable *table = kernel_cred_table(task->process);
     int32_t pid = task->process->pid;
@@ -4999,6 +5002,7 @@ static int64_t darwin_proc_info(KernelTask *task, const uint64_t args[6]) {
     case UNIQUE_ID: size = sizeof(DarwinProcUniqueInfo); break;
     case BSD_UNIQUE: size = sizeof(DarwinProcBsdUniqueInfo); break;
     case COALITION_INFO: size = sizeof(DarwinProcCoalitionInfo); break;
+    case PLATFORM_INFO: size = sizeof(uint32_t); break;
     default: return -LINUX_ENOSYS;
     }
     if (args[5] < size) return -LINUX_ENOMEM;
@@ -5017,6 +5021,11 @@ static int64_t darwin_proc_info(KernelTask *task, const uint64_t args[6]) {
         memcpy(record.darwin_executable_uuid, task->process->darwin.executable_uuid, sizeof(record.darwin_executable_uuid));
     } else {
         return -LINUX_ESRCH;
+    }
+    if (args[2] == PLATFORM_INFO) {
+        if (!record.darwin_build_platform) return -LINUX_ENOSYS;
+        int error = guest_copy_out(task->process->memory, args[4], &record.darwin_build_platform, size);
+        return error ? error : (int64_t)size;
     }
     if (args[2] == TASK_INFO) {
         uint8_t zero[96] = {0};
@@ -10251,7 +10260,7 @@ static int darwin_sandbox_reference_authorized(KernelTask *task) {
     static const char entitlement[] = "com.apple.private.security.sandbox-reference";
     KernelDarwinEntitlements entitlements;
     int result = kernel_ptable_darwin_signature(kernel_cred_table(task->process), task->process->pid,
-                                                kernel_getpid(task), 0, NULL, &entitlements);
+                                                kernel_getpid(task), 0, NULL, &entitlements, KERNEL_DARWIN_SIGNING_BLOBS);
     return !result && darwin_der_entitlement_enabled(entitlements.bytes, entitlements.size, entitlement);
 }
 
@@ -12112,17 +12121,16 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.args[2] = call.args[1];
         call.args[1] = call.args[0];
         call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
-        result.value = darwin_open(task, &call, 0);
+        result.value = darwin_open(task, &call, 0, 0);
         call.number = 0;
         break;
-    case 441: { // guarded_open_np
+    case 441: // guarded_open_np
+    case 484: { // guarded_open_dprotected_np
+        // The caller chooses the guarded operations. A database can protect
+        // descriptor ownership without requiring a guard for every write.
         if (!(args[2] & GUEST_FD_GUARD_DUP) || (args[2] & ~(uint64_t)GUEST_FD_GUARD_ALL) ||
             !(args[3] & DARWIN_O_CLOEXEC)) {
             result.value = -LINUX_EINVAL;
-            break;
-        }
-        if (args[2] != GUEST_FD_GUARD_ALL) {
-            result.value = -LINUX_EOPNOTSUPP;
             break;
         }
         uint64_t guard;
@@ -12132,8 +12140,8 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
         call.args[1] = args[0];
         call.args[2] = args[3];
-        call.args[3] = args[4];
-        result.value = darwin_open(task, &call, guard);
+        call.args[3] = number == 484 ? args[6] : args[4];
+        result.value = darwin_open(task, &call, guard, (unsigned)args[2]);
         break;
     }
     case 442: { // guarded_close_np
@@ -12148,19 +12156,6 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 444: // change_fdguard_np
         result.value = guest_fd_file((task->process->files ? task->process->files->table : NULL), (int)args[0]) ? 0 : -LINUX_EBADF;
         break;
-    case 484: { // guarded_open_dprotected_np(path, guard, guardflags, flags, dpclass, dpflags, mode)
-        uint64_t guard = 0;
-        if (args[1] && guest_copy_in(memory, args[1], &guard, sizeof(guard))) {
-            result.value = -LINUX_EFAULT;
-            break;
-        }
-        call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
-        call.args[1] = args[0];
-        call.args[2] = args[3];
-        call.args[3] = args[6];
-        result.value = darwin_open(task, &call, guard);
-        break;
-    }
     case 485: case 486: case 487: { // guarded_write_np, guarded_pwrite_np, guarded_writev_np
         uint64_t guard;
         result.value = guest_copy_in(memory, args[1], &guard, sizeof(guard));
@@ -12195,7 +12190,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     }
     case 463: case 464:                        // openat, openat_nocancel
         if ((int)call.args[0] == DARWIN_AT_FDCWD) call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
-        result.value = darwin_open(task, &call, 0);
+        result.value = darwin_open(task, &call, 0, 0);
         call.number = 0;
         break;
     case 2: // fork
@@ -12704,7 +12699,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.args[1] = args[0];
         call.args[2] = args[1];
         call.args[3] = args[4];
-        result.value = darwin_open(task, &call, 0);
+        result.value = darwin_open(task, &call, 0, 0);
         call.number = 0;
         break;
     }
@@ -12716,7 +12711,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.args[1] = args[1];
         call.args[2] = args[2];
         call.args[3] = args[5];
-        result.value = darwin_open(task, &call, 0);
+        result.value = darwin_open(task, &call, 0, 0);
         call.number = 0;
         break;
     }

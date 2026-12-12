@@ -24,15 +24,15 @@ static void check_boolean_entitlement(void) {
 }
 
 static void check_der_entitlements(void) {
-    enum { PAGE = 4096, SEGMENT = 32, SIGNATURE = SEGMENT + 72, ENTRY = SIGNATURE + 16,
+    enum { PAGE = 4096, SEGMENT = 32, SIGNATURE = SEGMENT + 72, ENTRY = SIGNATURE + 16, BUILD = ENTRY + 24,
            SUPER_HEADER = 28, DIRECT = PAGE + SUPER_HEADER, HASH_OFFSET = 44 + 7 * SHA256_DIGEST_BYTES,
            DER = DIRECT + HASH_OFFSET, DER_SIZE = 12, SUPER_SIZE = DER + DER_SIZE - PAGE };
     unsigned char file[DER + DER_SIZE] = {0};
     word(file, 0xfeedfacfu);
     word(file + 4, 0x0100000c); // CPU_TYPE_ARM64
     word(file + 12, DARWIN_MH_EXECUTE);
-    word(file + 16, 3);
-    word(file + 20, 112);
+    word(file + 16, 4);
+    word(file + 20, 144);
     word(file + SEGMENT, 0x19); // LC_SEGMENT_64
     word(file + SEGMENT + 4, 72);
     word(file + SEGMENT + 32, PAGE);
@@ -46,6 +46,10 @@ static void check_der_entitlements(void) {
     word(file + ENTRY, 0x80000028u); // LC_MAIN
     word(file + ENTRY + 4, 24);
     word(file + ENTRY + 8, 256);
+    word(file + BUILD, 0x32); // LC_BUILD_VERSION
+    word(file + BUILD + 4, 32);
+    word(file + BUILD + 8, 7); // PLATFORM_IOSSIMULATOR
+    word(file + BUILD + 20, 1);
     big_word(file + PAGE, 0xfade0cc0u);
     big_word(file + PAGE + 4, SUPER_SIZE);
     big_word(file + PAGE + 8, 2);
@@ -66,6 +70,7 @@ static void check_der_entitlements(void) {
         ElfImage plan = {0};
         DarwinExecutable info = {0};
         CHECK_EQ(darwin_macho_plan(file, sizeof(file), DARWIN_MH_EXECUTE, &plan, &info), 0);
+        CHECK_EQ(info.build_platform, 7);
         CHECK(info.has_cdhash);
         CHECK_EQ(info.der_entitlements_size, tampered ? 0 : DER_SIZE);
         CHECK_EQ(info.der_entitlements_offset, tampered ? 0 : DER);

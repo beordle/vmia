@@ -28,6 +28,7 @@ typedef struct {
     int darwin_platform_exec;
     uint8_t darwin_signer[SHA256_DIGEST_BYTES];
     int darwin_signer_verified;
+    int darwin_identity_verified; // Main executable only. Independent of platform and library validation.
     DarwinExecutable darwin_executable;
     KernelExec exec;  // the program file, argv and envp (sys_exec.h)
     ElfImage image;   // planned from exec.contents

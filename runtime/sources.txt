@@ -27,6 +27,8 @@ target darwin-x86_64-compat: macos-x86_64-compat
 # Tests: tests/linux (the instance broker, the system call filter), tests/windows (the Windows host
 # layer), tests/arch (each translator with the CPU model it shows the guest).
 target test-darwin-dispatch-read: test-darwin-dispatch-read
+target test-darwin-guarded-db: test-darwin-guarded-db
+target test-darwin-cs-identity: test-darwin-cs-identity
 target test-darwin-task-threads: test-darwin-task-threads
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
@@ -1133,3 +1135,9 @@ host/linux/leak_check.c
 
 [test-darwin-task-threads]
 ../tests/elf-runtime/fixtures/darwin_task_threads.c
+
+[test-darwin-cs-identity]
+../tests/elf-runtime/fixtures/darwin_cs_identity.c
+
+[test-darwin-guarded-db]
+../tests/elf-runtime/fixtures/darwin_guarded_db.c
