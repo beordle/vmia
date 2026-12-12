@@ -1606,6 +1606,7 @@ static void darwin_mach_pop(DarwinAbiState *state, const DarwinHost *darwin, Dar
     port->messages = packet->next;
     if (!port->messages) port->last_message = NULL;
     --port->message_count;
+    if (port->senders) kernel_blocker_signal(&port->senders->blocker, 0);
     if (port->channel_owner) state->mach_poll_dirty = 1;
     darwin_mach_release_objects(state, &packet->objects);
     if (packet->forwarded) {
@@ -1765,6 +1766,10 @@ static void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, D
     }
     for (DarwinMachWait *wait = port->receivers; wait; wait = wait->next) {
         wait->result = MACH_RECEIVE_PORT_DIED;
+        kernel_blocker_signal(&wait->blocker, 0);
+    }
+    for (DarwinMachWait *wait = port->senders; wait; wait = wait->next) {
+        wait->result = DARWIN_MACH_SEND_INVALID_DEST;
         kernel_blocker_signal(&wait->blocker, 0);
     }
     kernel_darwin_workqueue_mach_removed(state, port->name);
@@ -3677,7 +3682,8 @@ int kernel_darwin_ingest_mach(KernelTask *task, const DarwinHost *darwin,
 }
 
 static int darwin_mach_send_local(KernelTask *task, const DarwinHost *darwin,
-                                  DarwinPort *port, uint64_t address, DarwinMachHeader header) {
+                                  DarwinPort *port, uint64_t address, DarwinMachHeader header,
+                                  uint32_t options, uint32_t timeout) {
     unsigned disposition = header.bits & 255;
     if (disposition == MACH_MAKE_SEND || disposition == MACH_MAKE_SEND_ONCE) {
         if (port->kind != DARWIN_PORT_RECEIVE) return MACH_SEND_INVALID_RIGHT;
@@ -3685,6 +3691,64 @@ static int darwin_mach_send_local(KernelTask *task, const DarwinHost *darwin,
         (!port->send_refs || (disposition != MACH_COPY_SEND && disposition != MACH_MOVE_SEND)))
         return MACH_SEND_INVALID_RIGHT;
     DarwinAbiState *state = &task->process->darwin;
+    if ((header.bits & 0x80000000u) || !kernel_darwin_voucher_valid(state, header.voucher) ||
+        header.size < sizeof(header) || header.size > MACH_MESSAGE_MAX) return MACH_SEND_INVALID_DATA;
+
+    // XNU ipc_mqueue_send semantics: send-once rights and MACH_SEND_ALWAYS bypass qlimit.
+    int bypass_qlimit = (disposition == MACH_MOVE_SEND_ONCE || disposition == MACH_MAKE_SEND_ONCE ||
+                         (options & 0x10000u /* MACH_SEND_ALWAYS */));
+    if (!bypass_qlimit && port->message_count >= port->queue_limit) {
+        if ((options & MACH_SEND_TIMEOUT) && !timeout) {
+            if ((options & 0x80u /* MACH_SEND_NOTIFY */) && port->send_possible_notify) {
+                port->send_possible_armed = 1;
+                ++state->notify_watch_count;
+                state->mach_poll_dirty = 1;
+                darwin_sync_channel_notify_arm(task, state);
+            }
+            return MACH_SEND_TIMED_OUT;
+        }
+        if (!darwin || !darwin->unlock_before_wait || !darwin->lock_after_wait) return MACH_SEND_TIMED_OUT;
+        const int64_t deadline = (options & MACH_SEND_TIMEOUT)
+                                     ? kernel_clock_monotonic_ns() + (int64_t)timeout * 1000000
+                                     : -1;
+        DarwinMachWait wait = {0};
+        kernel_blocker_init(&wait.blocker);
+        int wait_err = 0;
+        for (;;) {
+            port = kernel_darwin_receive_port(state, header.remote_port);
+            if (!port) { wait_err = DARWIN_MACH_SEND_INVALID_DEST; break; }
+            if (port->message_count < port->queue_limit) break;
+            if (deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) {
+                wait_err = MACH_SEND_TIMED_OUT;
+                break;
+            }
+            wait.result = 0;
+            wait.next = port->senders;
+            port->senders = &wait;
+            kernel_darwin_wait_unlock(kernel_current, darwin);
+            int woke = kernel_blocker_wait_interruptible(&wait.blocker, deadline);
+            kernel_darwin_wait_lock(kernel_current, darwin);
+            DarwinPort *still = kernel_darwin_receive_port(state, header.remote_port);
+            if (still) {
+                DarwinMachWait **link = &still->senders;
+                while (*link && *link != &wait) link = &(*link)->next;
+                if (*link == &wait) *link = wait.next;
+            }
+            if (wait.result) { wait_err = wait.result; break; }
+            if (woke) {
+                wait_err = woke == -LINUX_ETIMEDOUT ? MACH_SEND_TIMED_OUT : MACH_SEND_INTERRUPTED;
+                break;
+            }
+        }
+        kernel_blocker_destroy(&wait.blocker);
+        if (wait_err) return wait_err;
+        if (disposition == MACH_MAKE_SEND || disposition == MACH_MAKE_SEND_ONCE) {
+            if (port->kind != DARWIN_PORT_RECEIVE) return MACH_SEND_INVALID_RIGHT;
+        } else if (disposition == MACH_MOVE_SEND_ONCE ? !port->send_once_refs :
+            (!port->send_refs || (disposition != MACH_COPY_SEND && disposition != MACH_MOVE_SEND)))
+            return MACH_SEND_INVALID_RIGHT;
+    }
+
     unsigned reply_disposition = (header.bits >> 8) & 255;
     DarwinPort *reply = NULL;
     unsigned local_out_disp = 0;
@@ -3706,9 +3770,6 @@ static int darwin_mach_send_local(KernelTask *task, const DarwinHost *darwin,
             return MACH_SEND_INVALID_RIGHT;
         }
     }
-    if ((header.bits & 0x80000000u) || !kernel_darwin_voucher_valid(state, header.voucher) ||
-        header.size < sizeof(header) || header.size > MACH_MESSAGE_MAX) return MACH_SEND_INVALID_DATA;
-    if (port->message_count >= port->queue_limit) return MACH_SEND_TIMED_OUT;
     size_t length = header.size - sizeof(header);
     size_t padded = (length + 3) & ~(size_t)3;
     DarwinMachPacket *packet = calloc(1, sizeof(*packet) + padded);
@@ -6289,7 +6350,8 @@ enum { IO_MAIN, IO_ITERATOR, IO_REGISTRY_ROOT, IO_PLATFORM, IO_RESOURCES, IO_SUR
        IO_ARM_IO, IO_DISPLAY_CONTROLLER, IO_FRAMEBUFFER, IO_POINTER, IO_KEYBOARD, IO_HID_SYSTEM, IO_ACCELERATOR,
        IO_DIAGNOSTIC_DATA, IO_PM_ROOT_DOMAIN, IO_NVRAM, IO_POWER_SOURCE, IO_SMC,
        IO_NET_CONTROLLER, IO_NET_INTERFACE, IO_BACKLIGHT, IO_ALS, IO_VIRTIO_SOUND,
-       IO_STORAGE_DEVICE, IO_MEDIA, IO_USB_CONTROLLER, IO_BLUETOOTH, IO_MEDIA_KEYS, IO_WATCHDOG,
+       IO_STORAGE_DEVICE, IO_MEDIA, IO_USB_CONTROLLER, IO_BLUETOOTH, IO_MEDIA_KEYS, IO_WATCHDOG, IO_CHOSEN,
+       IO_MANIFEST_PROPS,
        IO_REGISTRY_END, IO_SURFACE_CLIENT = IO_REGISTRY_END, IO_FRAMEBUFFER_CLIENT, IO_CLOSED_CLIENT,
        IO_HID_CLIENT, IO_HID_OPEN_CLIENT, IO_HID_KBD_CLIENT, IO_HID_KBD_OPEN_CLIENT,
        IO_HID_EVENT_POINTER_CLIENT, IO_HID_EVENT_KBD_CLIENT,
@@ -6469,7 +6531,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
                     (1u << IO_SMC) | (1u << IO_NET_CONTROLLER) | (1u << IO_ALS) | (1u << IO_VIRTIO_SOUND) |
                     (1u << IO_STORAGE_DEVICE) | (1u << IO_USB_CONTROLLER) | (1u << IO_BLUETOOTH) | (1u << IO_MEDIA_KEYS) | (1u << IO_WATCHDOG),
                     1u << IO_REGISTRY_ROOT},
-                   {"IODeviceTree:/", (1u << IO_ARM_IO) | (1u << IO_NVRAM), 1u << IO_REGISTRY_ROOT}},
+                   {"IODeviceTree:/", (1u << IO_ARM_IO) | (1u << IO_NVRAM) | (1u << IO_CHOSEN), 1u << IO_REGISTRY_ROOT}},
         .properties_fn = darwin_device_platform_properties,
     },
     [IO_RESOURCES] = {
@@ -6611,6 +6673,22 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
         },
         .properties_fn = darwin_device_watchdog_properties,
         .conforms_fn = darwin_device_watchdog_conforms,
+    },
+    [IO_CHOSEN] = {
+        .name = "chosen", .class = "IOService", .superclass = "IORegistryEntry",
+        .planes = {
+            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/chosen", 1u << IO_MANIFEST_PROPS, 1u << IO_PLATFORM},
+        },
+        .properties_fn = darwin_device_chosen_properties,
+        .conforms_fn = darwin_device_chosen_conforms,
+    },
+    [IO_MANIFEST_PROPS] = {
+        .name = "manifest-properties", .class = "IOService", .superclass = "IORegistryEntry",
+        .planes = {
+            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/chosen/manifest-properties", 0, 1u << IO_CHOSEN},
+        },
+        .properties_fn = darwin_device_manifest_properties,
+        .conforms_fn = darwin_device_chosen_conforms,
     },
     [IO_STORAGE_DEVICE] = {
         .name = "VMIAVirtIOBlock", .class = "VMIAVirtIOBlock", .superclass = "IOBlockStorageDevice",
@@ -8750,7 +8828,8 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
                                     .local_port = local, .voucher = (uint32_t)args[4], .id = (int32_t)id};
         int result = header.bits & 0x80000000u ? darwin_mach_send_wait(task, darwin, target, send_address, header,
                                                                       options, (uint32_t)args[7]) :
-                                                  darwin_mach_send_local(task, darwin, target, send_address, header);
+                                                  darwin_mach_send_local(task, darwin, target, send_address, header,
+                                                                         options, (uint32_t)args[7]);
         if (result || !(options & MACH_RECEIVE)) return result;
         return darwin_mach_receive_wait(task, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
     }

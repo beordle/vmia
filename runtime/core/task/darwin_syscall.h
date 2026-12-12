@@ -233,7 +233,7 @@ typedef struct {
     int32_t count;
     struct DarwinSemaphoreWait *waiters;
     struct DarwinMachPacket *messages, *last_message;
-    struct DarwinMachWait *receivers;
+    struct DarwinMachWait *receivers, *senders;
     unsigned message_count, make_send_count;
     uint32_t dead_name_notify; // MACH_NOTIFY_DEAD_NAME target port name in this task
     uint32_t no_senders_notify; // MACH_NOTIFY_NO_SENDERS target port name in this task

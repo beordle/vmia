@@ -91,4 +91,11 @@ uint32_t darwin_device_watchdog_call_method(const DarwinIOMethod *method,
                                             uint8_t *out_struct, size_t out_struct_cap, size_t *out_struct_size,
                                             uint64_t *out_scalars, uint32_t *out_scalar_count);
 
+// Virtual Apple Silicon IODeviceTree:/chosen node (chip-id, board-id, ECID, Image4/AP security properties).
+DarwinDevicePropertyTable darwin_device_chosen_properties(void);
+int darwin_device_chosen_conforms(const char *class_name);
+
+// Virtual Apple Silicon IODeviceTree:/chosen/manifest-properties node (Image4 AP manifest tags).
+DarwinDevicePropertyTable darwin_device_manifest_properties(void);
+
 #endif
