@@ -365,10 +365,12 @@ static int darwin_fchflags(KernelTask *task, int fd, uint32_t flags) {
                                           access ? darwin_check_file_flags : NULL, task);
 }
 
-static int32_t darwin_mount_fsid0(const KernelMount *mount, const char *mounted_on, const KernelStatfs *status) {
+static int32_t darwin_mount_fsid0(const KernelMount *mount, const char *mounted_on, const KernelStatfs *status,
+                                  uint64_t dev) {
     if (mount && mount->ops == &kernel_overlayfs_ops)
         return (int32_t)((const KernelOverlayFs *)mount->fs)->device;
     if (status && status->f_fsid[0]) return status->f_fsid[0];
+    if (dev) return (int32_t)dev;
     uint32_t h = 2166136261u;
     const char *s = mounted_on ? mounted_on : "";
     for (; *s; ++s) h = (h ^ (uint8_t)*s) * 16777619u;
@@ -376,13 +378,13 @@ static int32_t darwin_mount_fsid0(const KernelMount *mount, const char *mounted_
 }
 
 static int darwin_put_statfs(const GuestMemory *memory, uint64_t output, const KernelMount *mount,
-                             const char *mounted_on, const KernelStatfs *status) {
+                             const char *mounted_on, const KernelStatfs *status, uint64_t dev) {
     enum { MNT_RDONLY = 1, MNT_LOCAL = 0x1000, MNT_ROOTFS = 0x4000, MNT_DOVOLFS = 0x8000, MNT_DONTBROWSE = 0x100000 };
     const int is_root = mounted_on && !strcmp(mounted_on, "/");
     const int is_devfs = mounted_on && !strcmp(mounted_on, "/dev");
     const int is_apfs = (mount && mount->ops == &kernel_overlayfs_ops) || is_root;
     const uint32_t ftype = is_apfs ? 22u : (is_devfs ? 19u : 20u);
-    const int32_t fsid0 = darwin_mount_fsid0(mount, mounted_on, status);
+    const int32_t fsid0 = darwin_mount_fsid0(mount, mounted_on, status, dev);
     const int32_t fsid1 = status->f_fsid[1] ? status->f_fsid[1] : (int32_t)ftype;
     DarwinStatfs64 result = {
         .block_size = status->f_bsize ? (uint32_t)status->f_bsize : 4096u,
@@ -411,8 +413,10 @@ static int darwin_statfs(KernelTask *task, const GuestMemory *memory, uint64_t n
     if (error) return error;
     const KernelMount *mount = path.mount;
     KernelStatfs status = {0};
+    KernelStat st = {0};
+    if (mount->ops->stat) (void)mount->ops->stat(mount->fs, path.node, path.rest, 0, &st);
     error = mount->ops->statfs ? mount->ops->statfs(mount->fs, path.node, path.rest, &status) : -LINUX_EOPNOTSUPP;
-    if (!error) error = darwin_put_statfs(memory, output, mount, mount ? mount->prefix : NULL, &status);
+    if (!error) error = darwin_put_statfs(memory, output, mount, mount ? mount->prefix : NULL, &status, st.dev);
     kernel_path_release(&path);
     return error;
 }
@@ -423,6 +427,8 @@ static int darwin_fstatfs(KernelTask *task, const GuestMemory *memory, int fd, u
     if (!file) return -LINUX_EBADF;
     const GuestFdResource *resource = guest_file_resource(file);
     KernelStatfs status = {.f_bsize = 4096, .f_frsize = 4096};
+    KernelStat st = {0};
+    if (resource->ops && resource->ops->stat) (void)resource->ops->stat(resource->metadata, &st);
     int error = resource->ops && resource->ops->statfs ? resource->ops->statfs(resource->metadata, &status) : 0;
     if (!error) {
         char pathname[DARWIN_PATH_MAX];
@@ -430,7 +436,7 @@ static int darwin_fstatfs(KernelTask *task, const GuestMemory *memory, int fd, u
         const KernelMount *mount = NULL;
         if (!kernel_files_describe_file(files, resource, pathname, sizeof(pathname)))
             mount = kernel_files_find_mount(files, pathname, &rest);
-        error = darwin_put_statfs(memory, output, mount, mount ? mount->prefix : NULL, &status);
+        error = darwin_put_statfs(memory, output, mount, mount ? mount->prefix : NULL, &status, st.dev);
     }
     guest_file_release(file);
     return error;
@@ -451,31 +457,51 @@ static int64_t darwin_getfsstat(KernelTask *task, const GuestMemory *memory, con
     const size_t capacity = (size_t)length / sizeof(DarwinStatfs64);
     const char *prefix = files->fs->root.path;
     const size_t prefix_length = strlen(prefix);
-    for (unsigned i = 0; i < files->fs->mount_count; ++i) {
-        const KernelMount *mount = &files->fs->mounts[i];
-        if (mount->detached) continue;
-        const char *name = mount->prefix;
-        if (mount == root.mount) {
-            name = "/";
-        } else if (prefix_length > 1) {
-            if (strncmp(name, prefix, prefix_length) || name[prefix_length] != '/') continue;
-            name += prefix_length;
-        }
-        if (args[0]) {
-            if ((uint64_t)count >= capacity) break;
-            KernelStatfs status = {0};
+    // CarbonCore's FileIDTree indexes mounted volumes by st_dev and aborts if two entries share
+    // a device ID (e.g. single-file bind mounts like /etc/resolv.conf or synthetic st_dev=0 mounts).
+    // Emit "/" first (matching XNU), skip non-directory mounts, and deduplicate by st_dev.
+    uint64_t seen_devs[64];
+    size_t seen_count = 0;
+    for (int pass = 0; pass < 2 && !error; ++pass) {
+        for (unsigned i = 0; i < files->fs->mount_count; ++i) {
+            const KernelMount *mount = &files->fs->mounts[i];
+            if (mount->detached) continue;
+            if ((pass == 0) != (mount == root.mount)) continue;
+            const char *name = mount->prefix;
+            if (mount == root.mount) {
+                name = "/";
+            } else if (prefix_length > 1) {
+                if (strncmp(name, prefix, prefix_length) || name[prefix_length] != '/') continue;
+                name += prefix_length;
+            }
             KernelFsNode node = mount == root.mount ? root.node : mount->root;
             const char *rest = mount == root.mount ? root.rest : "";
-            // NOWAIT must still enumerate a mount when its server cannot supply statistics.
-            if (mount->ops->statfs && !(nowait && mount->ops->statfs_needs_server) &&
-                mount->ops->statfs(mount->fs, node, rest, &status)) {
-                if (!nowait) continue;
-                status = (KernelStatfs){0};
+            KernelStat st = {0};
+            if (mount->ops->stat && !mount->ops->stat(mount->fs, node, rest, 0, &st)) {
+                if ((st.mode & 0170000u) != 0040000u) continue; // skip single-file mounts
             }
-            error = darwin_put_statfs(memory, args[0] + (uint64_t)count * sizeof(DarwinStatfs64), mount, name, &status);
-            if (error) break;
+            if (mount != root.mount) {
+                int dup = 0;
+                for (size_t s = 0; s < seen_count; ++s)
+                    if (seen_devs[s] == st.dev) { dup = 1; break; }
+                if (dup) continue;
+            }
+            if (seen_count < sizeof(seen_devs) / sizeof(seen_devs[0])) seen_devs[seen_count++] = st.dev;
+            if (args[0]) {
+                if ((uint64_t)count >= capacity) break;
+                KernelStatfs status = {0};
+                // NOWAIT must still enumerate a mount when its server cannot supply statistics.
+                if (mount->ops->statfs && !(nowait && mount->ops->statfs_needs_server) &&
+                    mount->ops->statfs(mount->fs, node, rest, &status)) {
+                    if (!nowait) continue;
+                    status = (KernelStatfs){0};
+                }
+                error = darwin_put_statfs(memory, args[0] + (uint64_t)count * sizeof(DarwinStatfs64),
+                                          mount, name, &status, st.dev);
+                if (error) break;
+            }
+            ++count;
         }
-        ++count;
     }
     kernel_path_release(&root);
     return error ? error : count;
@@ -5079,6 +5105,21 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
     return result;
 }
 
+static int darwin_bootstrap_unknown_rpc(KernelTask *task, uint64_t address,
+                                        DarwinPort *reply, uint32_t capacity) {
+    const GuestMemory *memory = task->process->memory;
+    KernelProcessTable *table = kernel_cred_table(task->process);
+    uint32_t pid = (uint32_t)kernel_getpid(task);
+    uint32_t version = darwin_process_version(table, task->process->pid);
+    unsigned char message[DARWIN_BOOTSTRAP_MESSAGE_MAX];
+    size_t size = darwin_bootstrap_lookup_reply(message, reply->name, reply->sequence, pid, version,
+                                                DARWIN_MACH_PORT_NULL, DARWIN_BOOTSTRAP_UNKNOWN_SERVICE);
+    int result = capacity < size ? 0x10004004 : // MACH_RCV_TOO_LARGE
+                 guest_copy_out(memory, address, message, size) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+    if (!result) ++reply->sequence;
+    return result;
+}
+
 static int darwin_clock_time_rpc(const GuestMemory *memory, uint64_t address, uint32_t clock,
                                  uint32_t local, uint32_t sent, uint32_t capacity) {
     if (sent != sizeof(DarwinMachHeader) || capacity < sizeof(DarwinClockTimeReply))
@@ -8841,29 +8882,31 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
     DarwinPort *reply = darwin_port(state, local);
     if ((args[1] & 3) != 3 || !reply || reply->kind != DARWIN_PORT_RECEIVE || local != receive)
         return DARWIN_KERN_NOT_SUPPORTED;
-    if (destination == DARWIN_BOOTSTRAP && state->bootstrap_refs && id == DARWIN_BOOTSTRAP_LOOKUP &&
-        !vector && (uint32_t)args[5] == 1)
-        return darwin_bootstrap_rpc(task, darwin, args[0], reply, sent, capacity);
-    if (destination == DARWIN_BOOTSTRAP && state->bootstrap_refs && id == 708 &&
-        !vector && sent == sizeof(DarwinMachHeader) && capacity >= sizeof(DarwinMachPortReply)) {
-        // iOS Simulator launchd_sim bootstrap check-in (MIG 708 -> 808):
-        // return a fresh receive right so launchd_sim can register it as its simulator bootstrap port.
-        uint32_t sim_port = darwin_receive_port(state, 0, 0, 0);
-        if (!sim_port) return DARWIN_KERN_NO_SPACE;
-        DarwinMachPortReply response = {
-            .header = {.bits = 0x80000000u | (18u << 8),
-                       .size = offsetof(DarwinMachPortReply, trailer_type),
-                       .local_port = local, .id = 808},
-            .descriptors = 1,
-            .port = sim_port, .disposition = MACH_MOVE_RECEIVE,
-            .trailer_size = 8,
-        };
-        if (guest_copy_out(memory, args[0], &response, sizeof(response))) {
-            DarwinPort *p = darwin_port(state, sim_port);
-            if (p) *p = (DarwinPort){0};
-            return DARWIN_KERN_INVALID_ADDRESS;
+    if (destination == DARWIN_BOOTSTRAP && state->bootstrap_refs && !vector) {
+        if (id == DARWIN_BOOTSTRAP_LOOKUP && (uint32_t)args[5] == 1)
+            return darwin_bootstrap_rpc(task, darwin, args[0], reply, sent, capacity);
+        if (id == 708 && sent == sizeof(DarwinMachHeader) && capacity >= sizeof(DarwinMachPortReply)) {
+            // iOS Simulator launchd_sim bootstrap check-in (MIG 708 -> 808):
+            // return a fresh receive right so launchd_sim can register it as its simulator bootstrap port.
+            uint32_t sim_port = darwin_receive_port(state, 0, 0, 0);
+            if (!sim_port) return DARWIN_KERN_NO_SPACE;
+            DarwinMachPortReply response = {
+                .header = {.bits = 0x80000000u | (18u << 8),
+                           .size = offsetof(DarwinMachPortReply, trailer_type),
+                           .local_port = local, .id = 808},
+                .descriptors = 1,
+                .port = sim_port, .disposition = MACH_MOVE_RECEIVE,
+                .trailer_size = 8,
+            };
+            if (guest_copy_out(memory, args[0], &response, sizeof(response))) {
+                DarwinPort *p = darwin_port(state, sim_port);
+                if (p) *p = (DarwinPort){0};
+                return DARWIN_KERN_INVALID_ADDRESS;
+            }
+            return DARWIN_KERN_SUCCESS;
         }
-        return DARWIN_KERN_SUCCESS;
+        if ((id & 0xf0000000u) == 0x40000000u)
+            return darwin_bootstrap_unknown_rpc(task, args[0], reply, capacity);
     }
     if (server && server->kind == DARWIN_PORT_SERVICE && server->send_refs && send_address == receive_address)
         return darwin_service_rpc(task, darwin, server, reply, send_address, sent, capacity, bits, options, id);
