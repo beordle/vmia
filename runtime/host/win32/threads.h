@@ -34,7 +34,7 @@ void windows_threads_start(WindowsGuestThread *main, KernelProcess *process);
 // A thread `parent` creates (core/task/sys_task.h, kernel_task_clone): registered under `tid`, the
 // process table's, or with 0 a new tid of the registry's own, which it returns. Its clear_tid is
 // the caller's to set.
-uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent, uint32_t tid);
+int32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent, uint32_t tid, uint64_t flags);
 
 // `thread` leaves the registry, as when it exits or could not be started. Returns the number of
 // threads left that run in its process's memory; 0 means the process is over.

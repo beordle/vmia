@@ -47,10 +47,10 @@ enum {
 };
 
 // The process's descriptors and file state, its sockets and its worker's tables (KernelProcess).
-static inline KernelFiles *files_of(const KernelTask *task) { return task->process->files; }
+static inline KernelFiles *files_of(const KernelTask *task) { return kernel_task_files(task); }
 
 static inline GuestFdTable *table_of(const KernelTask *task) {
-    KernelFiles *files = task->process->files;
+    KernelFiles *files = kernel_task_files(task);
     return files ? files->table : NULL;
 }
 
@@ -82,7 +82,11 @@ static int64_t file_call(KernelTask *task, KernelFileCall op, const uint64_t arg
 // A socket call (core/net/socket.h) over the process's descriptors.
 static int64_t socket_call(KernelTask *task, KernelSocketCall op, const uint64_t args[6]) {
     const GuestSockets *sockets = task->process->sockets;
-    return sockets ? guest_socket_operation(sockets, op, args) : -LINUX_ENOSYS;
+    if (!sockets) return -LINUX_ENOSYS;
+    GuestSockets current = *sockets;
+    current.files = table_of(task);
+    current.kernel_files = files_of(task);
+    return guest_socket_operation(&current, op, args);
 }
 
 // The mapping calls, the worker's (HostMem).
@@ -363,7 +367,6 @@ int64_t kernel_clone_guest(KernelTask *task, KernelCloneArgs request, int kind) 
         error = kernel_ptable_darwin_sandbox_fork(kernel_cred_table(task->process), task->process->pid);
         if (error) return error;
     }
-    if (kind == KERNEL_TASK_PROCESS && (flags & KERNEL_CLONE_FS) && !clone_fs_vfork) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_PARENT_SETTID) && !tid_word(memory, request.parent_tid)) return -LINUX_EFAULT;
     if ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) && !tid_word(memory, request.child_tid))
         return -LINUX_EFAULT;
@@ -644,7 +647,7 @@ static int64_t get_limit(const GuestMemory *memory, uint32_t resource, uint64_t 
     uint64_t limits[2];
     switch (resource) {
     case 3: // RLIMIT_STACK
-        limits[0] = memory->stack.size;
+        limits[0] = memory->start_stack_size ? memory->start_stack_size : memory->stack.size;
         limits[1] = UINT64_MAX;
         break;
     case 7: // RLIMIT_NOFILE
@@ -1661,8 +1664,12 @@ static __attribute__((noinline)) GuestSyscallResult run_observed(KernelTask *tas
         return (GuestSyscallResult){.value = -LINUX_ENOSYS}; // stops first, and runs again
     } else {
         int counted = (work & KERNEL_WORK_PERF) != 0;
+        if (task->record.log)
+            record_enter(task, machine == GUEST_AARCH64 ? REC_LINUX_ARM : REC_LINUX_X86,
+                         (int)call->number, task->record.current.pc);
         if (counted) kernel_perf_syscall_enter(task, call);
         result = run_call(task, call, machine, dispatch);
+        if (task->record.log) record_return(task, result.value, result.exited);
         // A call parked through the scheduler (M:1) has not returned: its run again does.
         if (counted && !result.exited && result.value != KERNEL_PARK) kernel_perf_syscall_exit(task, call, result.value);
     }

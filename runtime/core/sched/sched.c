@@ -34,6 +34,13 @@ int kernel_sched_has_runnable(const KernelSched *sched) {
     return atomic_load_explicit(&sched->runnable_count, memory_order_relaxed) > 0;
 }
 
+int kernel_sched_needs_service(KernelSched *sched) {
+    kernel_mutex_lock(&sched->lock);
+    int pending = sched->threads > sched->running || sched->timers || sched->watches;
+    kernel_mutex_unlock(&sched->lock);
+    return pending;
+}
+
 // ---- Lists (caller holds sched->lock) -------------------------------------------------------------
 
 static void unlink_thread(KernelSchedThread **head, KernelSchedThread **tail, KernelSchedThread *thread) {
@@ -237,21 +244,23 @@ static int blocker_signaled(KernelThreadBlocker *blocker) {
 // and stops again); late is not.
 static int ready(KernelSchedThread *thread) {
     KernelTask *task = thread->task;
-    if (thread->due || task->exiting || signal_events(task) != thread->signals_seen) return 1;
+    if (thread->due) return REC_TIMER;
+    if (task->exiting) return REC_STOP;
+    if (signal_events(task) != thread->signals_seen) return REC_SIGNAL;
     if (thread->state == KERNEL_THREAD_HELD)
         return atomic_load_explicit(thread->hold.word, memory_order_acquire) != thread->hold.seen;
     const KernelPark *park = &task->park;
     if (park->wait_word) return atomic_load_explicit(park->word, memory_order_acquire) != park->word_seen;
-    return park->ready && blocker_signaled(&task->park.blocker);
+    return park->ready && blocker_signaled(&task->park.blocker) ? REC_IO : 0;
 }
 
 static void stop_locked(KernelSched *sched, KernelSchedThread *thread, KernelThreadState state) {
     KernelTask *task = thread->task;
     thread->state = state;
-    thread->signals_seen = signal_events(task);
     thread->due = 0;
     int64_t deadline = state == KERNEL_THREAD_HELD ? thread->hold.deadline_ns : task->park.deadline_ns;
     if (deadline >= 0) timer_add_locked(sched, &thread->timer, deadline, thread_due);
+    if (task->record.log) record_step(task, state == KERNEL_THREAD_HELD ? REC_HOLD : REC_PARK, deadline);
     push_waiting_locked(sched, thread);
 }
 
@@ -266,7 +275,9 @@ static int wake_ready_locked(KernelSched *sched) {
     int woke = 0;
     for (KernelSchedThread *thread = sched->waiting, *next; thread; thread = next) {
         next = thread->next;
-        if (ready(thread)) {
+        int reason = ready(thread);
+        if (reason) {
+            if (thread->task->record.log) record_step(thread->task, REC_READY, reason);
             wake_locked(sched, thread);
             ++woke;
         }
@@ -351,6 +362,36 @@ static void end_freeze_locked(KernelSched *sched) {
 
 // ---- Running --------------------------------------------------------------------------------------
 
+void kernel_sched_lend_worker(KernelTask *task) {
+    KernelSchedThread *thread = task ? task->sched : NULL;
+    if (!thread || !thread->sched) return;
+    KernelSched *sched = thread->sched;
+    const KernelSchedHost *host = sched->host;
+    if (!host || !host->ensure_workers || !host->parallelism) return;
+
+    // Keep the thread on running_list for kicks, freeze and teardown. Its
+    // native stack still owns the request and must finish it exactly once.
+    kernel_mutex_lock(&sched->lock);
+    if (thread->state != KERNEL_THREAD_RUNNING || thread->lent) {
+        kernel_mutex_unlock(&sched->lock);
+        return;
+    }
+    if (task->record.log) record_step(task, REC_LEND, 0);
+    thread->lent = 1;
+    size_t target = host->parallelism + ++sched->lent;
+    int grow = sched->workers_active < target;
+    kernel_cond_signal(&sched->wakeup);
+    int polling = sched->poller_active;
+    kernel_mutex_unlock(&sched->lock);
+    wake_poller_if_needed(sched, polling);
+    if (grow) host->ensure_workers(host->context, target);
+}
+
+static int can_run_locked(const KernelSched *sched) {
+    return !sched->host || !sched->host->parallelism ||
+           sched->running - sched->lent < sched->host->parallelism;
+}
+
 int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *deadline_ns) {
     kernel_mutex_lock(&sched->lock);
     if (!sched->threads) {
@@ -363,7 +404,7 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     fire_moved_locked(sched);
     end_freeze_locked(sched);
     wake_ready_locked(sched);
-    KernelSchedThread *thread = sched->runnable;
+    KernelSchedThread *thread = can_run_locked(sched) ? sched->runnable : NULL;
     if (worker_id != 0) {
         while (thread && thread->pin_worker0) thread = thread->next;
     }
@@ -385,11 +426,14 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     wake_poller_if_needed(sched, need_poller);
 
     KernelTask *task = thread->task;
+    if (task->record.log) record_step(task, REC_RUN, worker_id);
     if (thread->blocked) {
         kernel_block_end(task);
         thread->blocked = 0;
     }
     atomic_fetch_add_explicit(&sched->slices, 1, memory_order_relaxed);
+    // Catch a signal arriving after a syscall checks for it but before the thread joins the wait list.
+    thread->signals_seen = signal_events(task);
     KernelSliceEnd end = sched->run(sched->run_context, thread);
     if ((end == KERNEL_SLICE_PARKED || end == KERNEL_SLICE_HELD) && !thread->blocked) {
         kernel_block_begin(task);
@@ -399,11 +443,19 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     kernel_mutex_lock(&sched->lock);
     unlink_thread(&sched->running_list, NULL, thread);
     --sched->running;
+    if (thread->lent) {
+        thread->lent = 0;
+        --sched->lent;
+    }
     switch (end) {
-    case KERNEL_SLICE_YIELD: push_runnable_locked(sched, thread); break;
+    case KERNEL_SLICE_YIELD:
+        if (task->record.log) record_step(task, REC_YIELD, 0);
+        push_runnable_locked(sched, thread);
+        break;
     case KERNEL_SLICE_PARKED: stop_locked(sched, thread, KERNEL_THREAD_PARKED); break;
     case KERNEL_SLICE_HELD: stop_locked(sched, thread, KERNEL_THREAD_HELD); break;
     case KERNEL_SLICE_GONE:
+        if (task->record.log) record_end(task);
         timer_cancel_locked(sched, &thread->timer);
         if (task->sched == thread) task->sched = NULL;
         --sched->threads;
@@ -467,7 +519,7 @@ void kernel_sched_run_worker(KernelSched *sched, uint32_t worker_id) {
             kernel_mutex_unlock(&sched->lock);
             break;
         }
-        if (sched->runnable) {
+        if (sched->runnable && can_run_locked(sched)) {
             kernel_mutex_unlock(&sched->lock);
             continue;
         }

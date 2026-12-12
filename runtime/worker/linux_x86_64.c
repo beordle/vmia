@@ -81,6 +81,7 @@
 // them exiting and kicks them, and each ends when it reaches the kernel (kernel_exec_end_threads):
 // at a system call (exit_thread) or a safe point (end_thread).
 
+#include "host/posix/record_file.h"
 #include "../host/linux/broker.h"
 #include "../host/posix/control.h"
 #include "../host/posix/detach.h"
@@ -112,7 +113,7 @@
 #include "../abi/aarch64/context.h"
 #include "../arch/aarch64/insn_isa.h"
 #define LINUX_GUEST_MACHINE GUEST_AARCH64
-#define LINUX_GUEST_ABI guest_abi_aarch64
+#define LINUX_GUEST_ABI worker.arm_abi
 #define LINUX_GUEST_SYSCALL linux_aarch64_syscall
 #define LINUX_GUEST_PLATFORM "linux/arm64"
 #define LINUX_ISA_TRANSLATOR aarch64_isa_translator
@@ -312,6 +313,9 @@ static WorkerProcess *worker_process(const KernelProcess *process) {
 
 static struct {
     const LinuxEngine *engine;
+#if defined(__aarch64__)
+    GuestAbi arm_abi;
+#endif
     KernelMountTable mounts; // the guest's mount table, core's (core/fs/mount_plan.h)
     KernelLocalInstance instance; // its process table is in memory every worker of the instance maps
     KernelEgressConfig egress; // where guest network traffic goes (instance.instance.egress)
@@ -471,6 +475,7 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
 static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, const uint64_t given[6]) {
     // The object's offset may be another than the file's (KernelFileOps.memory_object).
     uint64_t args[6] = {given[0], given[1], given[2], given[3], given[4], given[5]};
+    if (file->ops && file->ops->mmap) return file->ops->mmap(file->metadata, args, map_memfd, &self->space);
     if (kernel_tmpfs_is_memfd(file) || kernel_tmpfs_is_darwin_shm(file))
         return kernel_tmpfs_object_map(file, args, map_memfd, &self->space);
     // A file of a rootfs pack (core/fs/imagefs.h): its bytes, which never change, are copied.
@@ -518,8 +523,10 @@ static int64_t map(WorkerProcess *self, GuestFdTable *table, const uint64_t args
     int64_t result;
     if (args[3] & MAP_ANONYMOUS) result = linux_memory_map(&self->space, args, NULL);
     else {
-        const GuestFdResource *file = guest_fd_get(table, (int)(uint32_t)args[4]);
-        result = file ? map_open_file(self, file, args) : -LINUX_EBADF;
+        GuestFileDescription *file = guest_fd_acquire(table, (int)(uint32_t)args[4]);
+        if (!file) return -LINUX_EBADF;
+        result = map_open_file(self, guest_file_resource(file), args);
+        guest_file_release(file);
     }
     if (result >= 0 && (args[3] & MAP_TYPE) != MAP_PRIVATE) keep_shared_memory(self);
     return result;
@@ -722,6 +729,15 @@ static void receive_signals(KernelProcess *process) {
 // anonymous memory is charged whole as it is mapped; most of it (the tables sized for the most an
 // instance may hold, the engine's shared translations) a run never touches.
 static void open_instance(WorkerProcess *self) {
+    KernelRecording *recording = NULL;
+    if (worker.spec->record) {
+        int output;
+        if (record_file_create(worker.spec->record, worker.spec->record_full, worker.spec->record_tid, &output))
+            fail("cannot create instance recording");
+        recording = record_file_map(output);
+        close(output);
+        if (!recording) fail("cannot map instance recording");
+    }
     int fd = memfd_create("vmia-instance", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, (off_t)sizeof(KernelInstanceShared))) fail("cannot make the process table");
     KernelInstanceShared *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -746,6 +762,7 @@ static void open_instance(WorkerProcess *self) {
     if (kernel_local_instance_init(&worker.instance, shared, worker.multi, &linux_process_table_host,
                                    kernel_wake_host(), &worker.process_host))
         fail("cannot open the process table");
+    worker.instance.instance.record = recording;
     processes()->lock_host = getpid();
     kernel_host_ready_set_poll(&worker.instance.host_ready, host_events_poll_ready);
     if (worker.multi) {
@@ -803,10 +820,20 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
                                .child_tid = args[3], .tls = args[4]};
     WorkerProcess *self = worker_process(worker_thread(parent)->task.process);
     if ((request.flags & KERNEL_CLONE_SETTLS) && request.tls >= self->space.high) return -LINUX_EPERM;
+    // Sharing files or fs state across distinct guest processes requires the
+    // in-process table. A host fork would silently give the child a copy.
+    if (!worker.multi && (request.flags & (KERNEL_CLONE_FILES | KERNEL_CLONE_FS)) &&
+        !(request.flags & KERNEL_CLONE_VM)) return -LINUX_EOPNOTSUPP;
     WorkerThread *child = calloc(1, sizeof(*child));
     if (!child) return -LINUX_ENOMEM;
     child->guest.guest_fs = request.flags & KERNEL_CLONE_SETTLS ? request.tls : parent->guest_fs;
-    kernel_task_clone(&child->task, &worker_thread(parent)->task);
+    kernel_task_clone(&child->task, &worker_thread(parent)->task, 1);
+    int files_error = kernel_task_clone_files(&child->task, &worker_thread(parent)->task, request.flags);
+    if (files_error) {
+        kernel_task_release(&child->task);
+        free(child);
+        return files_error;
+    }
     child->task.tid = (int32_t)args[5]; // the table's (kernel_clone_task)
     if (request.flags & KERNEL_CLONE_CHILD_CLEARTID)
         child->guest.clear_child_tid = request.child_tid;
@@ -1052,7 +1079,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     if (child) {
         kernel_vfork_unshare_files(child);
         guest_fd_table_restore(&self->files, &child->files);
-        kernel_files_move(&self->kernel_files, &child->kernel_files);
+        kernel_files_move(&self->kernel_files, &child->kernel_files, &self->files);
     }
     kernel_seccomp_after_fork(&self->process, task);
     forget_threads(self, &self->process.tasks, task); // after their filters went: a vfork child's task is not on it
@@ -2666,6 +2693,9 @@ static WorkerProcess *new_process(void) {
 }
 
 const DebugOptionInfo linux_worker_debug_options[] = {
+#if defined(__aarch64__)
+    {"aarch64-4k", NULL, "use 4 KiB guest pages for AArch64 Linux binaries"},
+#endif
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
     {NULL, NULL, NULL},
 };
@@ -2816,6 +2846,10 @@ int instance_run(const RunSpec *spec) {
     // The window lies below every host mapping. It does not under Linux's legacy layout (an
     // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
     if (lowest_mapping() < MM_ARENA_END) fail("the worker must be a position-independent executable loaded above the guest arena");
+#if defined(__aarch64__)
+    worker.arm_abi = guest_abi_aarch64;
+    if (debug_option("aarch64-4k")) worker.arm_abi.page_size = 4096;
+#endif
     const char *page_error = guest_abi_check_host_page(&LINUX_GUEST_ABI, (size_t)sysconf(_SC_PAGESIZE));
     if (page_error) fail(page_error);
     WorkerProcess *self = new_process();

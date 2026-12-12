@@ -136,6 +136,8 @@ int kernel_fuse_backing_close(KernelFuseConn *conn, int32_t id);
 // whose reply the daemon's write delivers (mount does not wait: the daemon reads INIT after
 // mount returns).
 int kernel_fuse_conn_mount(KernelFuseConn *conn, uint32_t max_read);
+// A bind mount shares the initialized connection and keeps it mounted until its last bind goes.
+int kernel_fuse_conn_bind(KernelFuseConn *conn);
 // umount: sends DESTROY (when INIT succeeded) and waits for its reply, shuts the daemon's
 // side (its reads answer ENODEV) and gives the mount's reference back.
 void kernel_fuse_conn_unmount(KernelFuseConn *conn);

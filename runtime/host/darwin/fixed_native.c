@@ -392,12 +392,22 @@ static void fill_segment(DarwinGuestSpace *space, uint64_t guest, const ElfImage
         if (darwin_space_map(space, (void *)(uintptr_t)guest, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
                              (int)direct->host_file, (off_t)(direct->at + pages_of.offset)) != MAP_FAILED) {
             uint64_t end = pages_of.bytes;
-            if (pages_of.end > pages_of.address + end && (end & mask)) memset(pages + end, 0, (size_t)(page - (end & mask)));
+            if (pages_of.end > pages_of.address + end && (end & mask))
+                memset(darwin_space_at(space, guest + end), 0, (size_t)(page - (end & mask)));
             return;
         }
         // The zeroed pages again, which the failed map may have taken, for the copy.
         darwin_space_map(space, (void *)(uintptr_t)guest, size, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+        // Subpage mappings replace the backing pointer, not just the bytes at that pointer.
+        if (space->kind == DARWIN_SPACE_SUBPAGES) {
+            const unsigned char *bytes = file->bytes->data;
+            if (segment->offset >= delta && (segment->offset & mask) == delta)
+                guest_memory_write(&space->memory, guest, bytes + (segment->offset - delta), segment->size + delta);
+            else
+                guest_memory_write(&space->memory, guest + delta, bytes + segment->offset, segment->size);
+            return;
+        }
     }
     const unsigned char *bytes = file->bytes->data;
     if (segment->offset >= delta && (segment->offset & mask) == delta)
@@ -472,7 +482,6 @@ static const char *load_interpreter_segments(FixedProcess *self, const ElfImage 
         unmap_guest_pages(self, storage, top - bottom);
         return "interpreter image cannot be placed at usable address";
     }
-    unsigned char *host = darwin_space_at(space, (uintptr_t)storage);
     uint64_t load_bias = (uintptr_t)storage - bottom;
     struct Instance *instance = darwin_guest_process()->instance;
     KernelImageDirect direct;
@@ -498,7 +507,7 @@ static const char *load_interpreter_segments(FixedProcess *self, const ElfImage 
     uint64_t previous_end = bottom;
     for (size_t i = 0; shared && i < image->region_count; ++i) {
         if (regions[i].start.value > previous_end &&
-            mprotect(host + (previous_end - bottom), regions[i].start.value - previous_end, PROT_NONE)) {
+            darwin_space_protect(space, load_bias + previous_end, regions[i].start.value - previous_end, PROT_NONE)) {
             unmap_guest_pages(self, storage, top - bottom);
             kernel_objects_unlisted(memory, object);
             return "cannot protect the gap between interpreter segments";
@@ -507,19 +516,19 @@ static const char *load_interpreter_segments(FixedProcess *self, const ElfImage 
     }
     for (size_t i = 0; i < image->region_count; ++i) {
         GuestRegion *region = &regions[i];
-        unsigned char *page_bytes = host + (region->start.value - bottom);
+        uint64_t guest = load_bias + region->start.value;
         // The regions name the image where the instance does (the direct way's, or its copy's).
         if (kernel_object_valid(object)) {
             region->object = object;
             region->offset = region->start.value - bottom;
         }
-        if (!shared && mprotect(page_bytes, region->size, PROT_READ | PROT_WRITE)) {
+        if (!shared && darwin_space_protect(space, guest, region->size, PROT_READ | PROT_WRITE)) {
             unmap_guest_pages(self, storage, top - bottom);
             if (kernel_object_valid(object)) kernel_objects_unlisted(memory, object);
             return "cannot prepare interpreter segment";
         }
-        if (!shared) fill_segment(space, (uintptr_t)storage + (region->start.value - bottom), image, i, file, &direct, page);
-        if (mprotect(page_bytes, region->size, host_permissions(region->permissions))) {
+        if (!shared) fill_segment(space, guest, image, i, file, &direct, page);
+        if (darwin_space_protect(space, guest, region->size, host_permissions(region->permissions))) {
             unmap_guest_pages(self, storage, top - bottom);
             if (kernel_object_valid(object)) kernel_objects_unlisted(memory, object);
             return "cannot protect interpreter segment";
@@ -558,15 +567,24 @@ static void map_darwin_commpage(DarwinGuestSpace *space) {
     }
 }
 
-static const char *install_program_impl(DarwinGuestSpace *space, const KernelProgram *image,
+static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *process, const KernelProgram *image,
                                         const ElfImage *program, const KernelImageFile *program_file,
                                         const ElfImage *interpreter, const KernelImageFile *interpreter_file,
                                         const char *path, size_t argc, char **argv, size_t envc, char **envp,
                                         GuestAddress *sp, GuestAddress *entry) {
-    FixedProcess *self = bind_space(space);
+    // HV execs may load different address spaces concurrently. Keep their loader
+    // state local instead of rebinding the shadow engine's root process.
+    FixedProcess hv_loader;
+    FixedProcess *self;
+    if (process || space->kind == DARWIN_SPACE_SUBPAGES) {
+        hv_loader = (FixedProcess){.space = space, .process = process};
+        self = &hv_loader;
+    } else {
+        self = bind_space(space);
+    }
+    if (!process) process = self->process ? self->process : darwin_guest_process();
     GuestMemory *memory = &space->memory;
-    KernelProcess *process = self->process ? self->process : darwin_guest_process();
-    engine.darwin_image = image ? image->darwin_macho : 0;
+    if (image) engine.darwin_image = image->darwin_macho;
     kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_UNKNOWN);
     kernel_darwin_workqueue_proc_reset(process);
     kernel_darwin_reset(&process->darwin, &darwin_guest_primitives, engine.darwin_image);
@@ -578,7 +596,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
         memcpy(process->darwin.executable_uuid, image->darwin_executable.uuid,
                sizeof(image->darwin_executable.uuid));
     size_t page = memory->page_size;
-    if (page != FN_PAGE_SIZE) return "fixed native engine requires 16 KiB host pages";
+    if (space->kind != DARWIN_SPACE_SUBPAGES && page != FN_PAGE_SIZE) return "fixed native engine requires 16 KiB guest pages";
     // Without a window a program goes in the host's own memory, but a position-independent one of a
     // process that can be snapshotted: in the checkpoint reservation, where a snapshot can take it
     // (a fixed-address one's addresses are low, where macOS keeps its own).
@@ -724,7 +742,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
             uint64_t mono_ns = (uint64_t)mono_ts.tv_sec * UINT64_C(1000000000) + (uint64_t)mono_ts.tv_nsec;
             uint64_t rt_ns = (uint64_t)rt_ts.tv_sec * UINT64_C(1000000000) + (uint64_t)rt_ts.tv_nsec;
             guest_vdso_set_clock(vdso_page, freq, cnt, mono_ns, rt_ns);
-            mprotect(vdso_page, page, PROT_READ);
+            darwin_space_protect(space, (uintptr_t)vdso_guest, page, PROT_READ);
             vdso_addr.value = (uintptr_t)vdso_guest;
             process->vdso_sigreturn = guest_vdso_arm64_sigreturn(vdso_addr).value;
             regions[count] = (GuestRegion){.start = vdso_addr, .size = page, .permissions = GUEST_READ | GUEST_EXEC};
@@ -736,7 +754,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
 
     unsigned char *stack = map_guest_pages(self, NULL, page + FN_TRANSLATED_STACK_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (stack == MAP_FAILED ||
-        mprotect(darwin_space_at(space, (uintptr_t)stack + page), FN_TRANSLATED_STACK_SIZE, PROT_READ | PROT_WRITE))
+        darwin_space_protect(space, (uintptr_t)stack + page, FN_TRANSLATED_STACK_SIZE, PROT_READ | PROT_WRITE))
         return "cannot allocate guest stack";
     stack += page;
     memory->stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = FN_TRANSLATED_STACK_SIZE, .permissions = GUEST_READ | GUEST_WRITE};
@@ -773,7 +791,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
         ? darwin_macho_stack(memory->stack, stack_host, prog_view.phdr.value, has_interpreter,
                              path, argc, argv, envc, envp, page, random,
                              &image->darwin_executable, boot_salt, sp)
-        : guest_initial_stack(&prog_view, memory->stack, stack_host, page,
+        : guest_initial_stack(&prog_view, memory, stack_host,
                               (GuestAddress){loader_bias}, vdso_addr,
                               &cpu_aux, (const unsigned char *)random,
                               path, argc, argv, envc, envp, sp);
@@ -813,11 +831,12 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
     return NULL;
 }
 
-const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *program, const KernelImageFile *program_file,
+const char *fixed_native_install(DarwinGuestSpace *space, KernelProcess *process, const ElfImage *program,
+                                 const KernelImageFile *program_file,
                                  const ElfImage *interpreter, const KernelImageFile *interpreter_file,
                                  const char *path, size_t argc, char **argv, size_t envc, char **envp,
                                  GuestAddress *sp, GuestAddress *entry) {
-    return install_program_impl(space, NULL, program, program_file, interpreter, interpreter_file,
+    return install_program_impl(space, process, NULL, program, program_file, interpreter, interpreter_file,
                                 path, argc, argv, envc, envp, sp, entry);
 }
 
@@ -825,7 +844,7 @@ const char *fixed_native_install_program(DarwinGuestSpace *space, const KernelPr
                                          GuestAddress *sp, GuestAddress *entry) {
     KernelImageFile program_file = kernel_program_image(image);
     KernelImageFile interpreter_file = kernel_program_interpreter_image(image);
-    return install_program_impl(space, image, &image->image, &program_file, &image->interpreter,
+    return install_program_impl(space, NULL, image, &image->image, &program_file, &image->interpreter,
                                 image->interpreter_contents.data ? &interpreter_file : NULL,
                                 image->exec.path, image->exec.argc, image->exec.argv,
                                 image->exec.envc, image->exec.envp, sp, entry);
@@ -1174,8 +1193,14 @@ static void *fn_thread_start(void *opaque) {
 
 // Both guest ABIs enter the same ARM64 worker with the same process and thread bookkeeping.
 static int start_guest_thread(FixedProcess *self, DarwinThread *child, const KernelTask *parent,
-                              const DarwinAbiThread *darwin_thread) {
-    kernel_task_clone(&child->thread.task, parent);
+                              const DarwinAbiThread *darwin_thread, uint64_t flags) {
+    kernel_task_clone(&child->thread.task, parent, 1);
+    int files_error = kernel_task_clone_files(&child->thread.task, parent, flags);
+    if (files_error) {
+        kernel_task_release(&child->thread.task);
+        free_thread_state(child);
+        return files_error;
+    }
     if (darwin_thread) child->thread.task.darwin = *darwin_thread;
     int32_t tid = darwin_guest_thread_id(&child->thread.task);
     if (tid < 0) {
@@ -1666,7 +1691,7 @@ int fixed_native_start_darwin_thread(KernelTask *parent, const DarwinThreadStart
     if (allocate_thread_state(self, &child)) return -LINUX_ENOMEM;
     darwin_thread_upcall(&child->arch, start);
     child->start_pc = start->pc;
-    int result = start_guest_thread(self, child, parent, thread);
+    int result = start_guest_thread(self, child, parent, thread, KERNEL_CLONE_FILES | KERNEL_CLONE_FS);
     if (!result && engine.trace)
         trace_kevents(&self->space->memory, start->registers[3], start->registers[5]);
     return result;
@@ -1818,7 +1843,7 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
     child->set_tid = (flags & KERNEL_CLONE_CHILD_SETTID) ? request->child_tid : 0;
     child->clear_tid = (flags & KERNEL_CLONE_CHILD_CLEARTID) ? request->child_tid : 0;
     child->start_pc = next_pc;
-    int error = start_guest_thread(self, child, &parent->thread.task, NULL);
+    int error = start_guest_thread(self, child, &parent->thread.task, NULL, flags);
     if (error) return error;
     int64_t visible = kernel_gettid(&child->thread.task);
     if (flags & KERNEL_CLONE_PARENT_SETTID) publish_tid(memory, request->parent_tid, (uint32_t)visible);
@@ -1945,10 +1970,11 @@ static _Noreturn void exit_thread(DarwinThread *state, int status) {
     FixedProcess *self = process_of(task->process);
     const GuestMemory *memory = &self->space->memory;
     if (state->robust_list_head)
-        darwin_futex_exit_robust_list(memory, state->robust_list_head, (uint32_t)state->thread.tid);
+        darwin_futex_exit_robust_list(darwin_guest_futex_table(task->process), memory,
+                                      state->robust_list_head, (uint32_t)state->thread.tid);
     if (state->clear_tid && writable_tid(memory, state->clear_tid)) {
         publish_tid(memory, state->clear_tid, 0);
-        darwin_futex_wake_word(memory, state->clear_tid, 1);
+        darwin_futex_wake_word(darwin_guest_futex_table(task->process), memory, state->clear_tid, 1);
     }
     lock_engine_state();
     aarch64_shadow_thread_exit(&state->arch);
@@ -2120,6 +2146,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     task->darwin.trace_fp = arch->saved_x[29];
     task->darwin.trace_enter_ns = kernel_clock_monotonic_ns();
     task->darwin.trace_in_syscall = 1;
+    if (task->record.log) record_enter(task, REC_DARWIN, (int)number, next_pc - 4);
     if (engine.trace && engine.darwin_image && number == 328 && arch->saved_x[1] == 6) {
         dprintf(engine.diagnostic_fd, "elfrun Darwin abort tid=%d pc=%#llx lr=%#llx cache=%#llx worker=%d\n",
                 task->tid, (unsigned long long)(next_pc - 4), (unsigned long long)arch->saved_x[30],
@@ -2133,6 +2160,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     // must not resume a guest run loop with a port that teardown just destroyed.
     if (!result.exited && __atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE))
         result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
+    if (task->record.log) record_return(task, result.value, result.exited);
     task->darwin.trace_in_syscall = 0;
     if (engine.trace && old_platform_code != task->process->darwin.platform_code)
         dprintf(engine.diagnostic_fd, "elfrun Darwin platform identity verified=%d syscall=%lld worker=%d\n",
@@ -2516,9 +2544,15 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         // No pidfds without the instance's process table (core/task/pidfd.h).
         if (request.flags & KERNEL_CLONE_PIDFD) { result.value = -LINUX_EINVAL; break; }
         uint64_t flags = request.flags;
+        // Sharing files or cwd alone does not suspend the parent. A guest window
+        // can keep both processes in this host and share their kernel resources.
+        if (kind == KERNEL_TASK_PROCESS && !engine.inprocess && (flags & inline_vfork_resources) &&
+            !(flags & KERNEL_CLONE_VFORK)) {
+            result.value = -LINUX_EOPNOTSUPP;
+            break;
+        }
         if (kind == KERNEL_TASK_PROCESS &&
-            ((flags & inline_vfork_resources) ||
-             (flags & ~inline_vfork_options) == inline_vfork_required)) {
+            (flags & ~(inline_vfork_options | inline_vfork_resources)) == inline_vfork_required) {
             result.value = start_inline_vfork(state, &regs, &request);
             break;
         }
@@ -3170,7 +3204,8 @@ static void protect_shared(uint64_t guest_address, size_t size, int writable) {
 
 int fixed_native_darwin_futex_wait_until(const GuestMemory *memory, uint64_t address, uint32_t expected,
                                         const KernelTimespec *deadline, uint32_t tid) {
-    return darwin_futex_wait_until(memory, NULL, address, expected, deadline, tid);
+    return darwin_futex_wait_until(darwin_guest_futex_table(kernel_current->process), memory, NULL,
+                                   address, expected, deadline, tid);
 }
 
 static KernelTask *task_of_state(AArch64ThreadState *state) { return &((DarwinThread *)state)->thread.task; }

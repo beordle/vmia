@@ -1,4 +1,7 @@
 #include "instance_shared.h"
+#include "core/util/debug_options.h"
+#include "core/task/clock.h"
+#include "host/posix/record_file.h"
 #include "darwin_guest.h"
 #include "instance_jobs.h"
 #include "../posix/host_events.h"
@@ -175,8 +178,8 @@ static void import_exits(KernelLocalInstance *local) {
                 } else if (error == ESRCH) {
                     // Not watched: gone once the supervisor no longer has it.
                     JobReply member;
-                    error = member_job(JOB_INSTANCE_MEMBER, ids[i], &member);
-                    if (error == ESRCH) {
+                    error = member_job(JOB_INSTANCE_HOST_MEMBER, (int32_t)record.host, &member);
+                    if (!error && !member.value) {
                         darwin_instance_shared_exited(local, (int32_t)record.host, 0);
                         imported = 1;
                     } else if (error) {
@@ -248,6 +251,9 @@ static const KernelWakeHost wake_host = {.wait = wait_word, .wake = wake_word, .
 static void notify_parent(void *context, const KernelPidNotice *notice) {
     KernelLocalInstance *local = context;
     wake_word(context, notice->host, notice->events);
+    // M:N guest threads can be parked on this word; their host workers are
+    // polling the scheduler, not sleeping in os_sync_wait_on_address.
+    kernel_wake_ring_host(&local->wake, notice->host);
     if (notice->mailbox) kernel_wake_notify(&local->wake, &local->shared->events.host_requests, GUEST_EVENT_IN);
     else if (notice->doorbell && notice->pid > 0 && notice->pid != local->processes.self)
         kernel_wake_ring_pid(&local->wake, notice->pid);
@@ -293,12 +299,37 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
         host_memory_unmap(shared, sizeof(*shared));
         return error;
     }
-    int32_t pid = reply.value;
     local->processes.lock_host = getpid();
+    int32_t pid = reply.value;
+    int restoring = reply.restoring;
+    if (!restoring && debug_option("boot-clock")) {
+        // One origin for PID 1 and later exec workers. A fork inherits it.
+        kernel_ptable_lock_word(&local->processes, &shared->power.lock);
+        if (!shared->boot_mono_ns) {
+            int64_t t[2];
+            shared->boot_mono_ns = host_clock_monotonic_ns();
+            shared->boot_continuous_ns = host_clock_sample(KERNEL_CLOCK_BOOTTIME, 0, t)
+                ? shared->boot_mono_ns : t[0] * INT64_C(1000000000) + t[1];
+        }
+        kernel_clock_start(shared->boot_mono_ns, shared->boot_continuous_ns);
+        kernel_ptable_unlock_word(&shared->power.lock);
+    }
+    if (reply.recording) {
+        int fd = -1;
+        error = instance_job_call(broker, (JobRequest){.operation = JOB_RECORDING}, -1, &reply, &fd);
+        if (!error && fd >= 0) local->instance.record = record_file_map(fd);
+        if (fd >= 0) close(fd);
+        if (!local->instance.record) {
+            kernel_local_instance_destroy(local);
+            host_memory_unmap(shared, sizeof(*shared));
+            return -LINUX_EIO;
+        }
+    }
     error = kernel_ptable_add_process(&local->processes, pid, 0, 17, local->processes.lock_host, 0, NULL);
-    if (error == -LINUX_EEXIST)
+    if (error == -LINUX_EEXIST && restoring)
         error = kernel_ptable_set_host(&local->processes, pid, local->processes.lock_host, 0);
     if (error < 0) {
+        if (local->instance.record) host_memory_unmap(local->instance.record, sizeof(*local->instance.record));
         kernel_local_instance_destroy(local);
         host_memory_unmap(shared, sizeof(*shared));
         return error;

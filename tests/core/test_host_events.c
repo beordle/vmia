@@ -238,8 +238,7 @@ int main(void) {
     guest_fd_table_close_all(&files);
     close(ends[1]);
 
-    KernelInstanceShared *shared = calloc(1, sizeof(*shared));
-    CHECK(shared != NULL);
+    KernelInstanceShared *shared = test_instance_map();
     if (!shared) return check_result();
     KernelLocalInstance instance;
     CHECK_EQ(kernel_local_instance_init(&instance, shared, 1, NULL, NULL, NULL), 0);
@@ -251,6 +250,6 @@ int main(void) {
     check_epoll_samples_its_watches(&instance);
     process.instance = &own.local.instance;
     kernel_local_instance_destroy(&instance);
-    free(shared);
+    test_instance_unmap(shared);
     return check_result();
 }

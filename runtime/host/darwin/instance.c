@@ -1,4 +1,5 @@
 #include "instance.h"
+#include "host/posix/record_file.h"
 #include "../posix/ipc.h"
 #include "checkpoint_channel.h"
 #include "instance_control.h"
@@ -730,6 +731,14 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
                                       settings ? settings->egress : NULL);
     if (error) return failure("start the instance's service", error);
     service.jobs.gpu_channel = settings ? settings->gpu_channel : 0;
+    if (settings && settings->record) {
+        error = record_file_create(settings->record, settings->record_full, settings->record_tid,
+                                   &service.jobs.record_fd);
+        if (error) {
+            instance_service_destroy(&service);
+            return failure("create instance recording", error);
+        }
+    }
     int has_upper = service.root.count >= 2 && (service.root.mounts[1].flags & ROOTFS_UPPER);
     if (external_darwin_root && !has_upper) {
         instance_service_destroy(&service);
@@ -866,12 +875,12 @@ int instance_boot_darwin(const char *worker, const char *rootfs, const char *con
 }
 
 int instance_boot_darwin_restore(const char *worker, const char *rootfs, const char *control,
-                                 const char *restore_path, int restore_lazy) {
+                                 const char *restore_path, int restore_lazy, const InstanceSettings *settings) {
     RootfsConfig config = {
         .mounts = {{.host = rootfs, .guest = "/", .flags = 0}},
         .count = 1,
         .boot_darwin = 1,
         .external_darwin_root = 1,
     };
-    return instance_serve_ex(worker, &config, NULL, control, restore_path, restore_lazy);
+    return instance_serve_ex(worker, &config, settings, control, restore_path, restore_lazy);
 }

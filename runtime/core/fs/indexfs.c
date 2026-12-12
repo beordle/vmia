@@ -469,7 +469,9 @@ static int indexfs_open(void *instance, KernelFsNode node, const char *path, uin
         // mount of Linux.
         char at[KERNEL_PATH_MAX];
         if ((error = entry_path(found.parent, entry, at, sizeof(at)))) return error;
-        return fs->source->open(fs->object, at, entry->cookie, &entry->status, kflags | KOPEN_NOFOLLOW, out);
+        error = fs->source->open(fs->object, at, entry->cookie, &entry->status, kflags | KOPEN_NOFOLLOW, out);
+        if (!error && regular) out->resource.immutable_data = 1;
+        return error;
     }
     IndexFile *file = malloc(sizeof(*file));
     if (!file) return -LINUX_ENOMEM;

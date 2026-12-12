@@ -78,8 +78,8 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
     unsigned char random[16];
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
     GuestAddress sp;
-    if (guest_initial_stack(&program->image, space->memory.stack, guest_memory_data(&space->memory, (uint64_t)stack),
-                            space->memory.page_size, interpreter_base, (GuestAddress){(uint64_t)vdso},
+    if (guest_initial_stack(&program->image, &space->memory, guest_memory_data(&space->memory, (uint64_t)stack),
+                            interpreter_base, (GuestAddress){(uint64_t)vdso},
                             cpu, random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp,
                             &sp))
         return -LINUX_E2BIG;

@@ -35,6 +35,7 @@ extern const KernelSnapshotFileKind host_file_snapshot_kinds[2];
 // it (host/posix/dir_fs.h), NULL for standard streams and pipes. Returns 0 or a negative Linux
 // errno.
 int host_file_open(int fd, const void *owner, const KernelBlockHooks *block, GuestFdResource *out);
+void host_file_set_owner_reader(GuestFdResource *resource, int (*read)(const void *, int, KernelOwner *));
 
 // The owner and the host descriptor of a host file; NULL and -1 when `resource` is not one.
 // A host directory's open file: the hostfs over that directory (core/fs/hostfs.h), which its listing

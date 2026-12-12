@@ -32,6 +32,7 @@ typedef struct KernelVfork {
     int exited; // the child ended in the table (kernel_vfork_exit)
     // Its side of ptrace, in its clone call (core/task/ptrace.h): the child's is its own, from nothing.
     KernelTraceStop trace_stop;
+    TaskRecording recording;
     void *saved;
 } KernelVfork;
 
@@ -70,6 +71,7 @@ static KernelVfork *save_parent(KernelTask *task, void *saved) {
     record->seccomp_sync_nnp = atomic_load(&task->seccomp_sync_nnp);
     record->tid = task->tid;
     record->trace_stop = task->trace_stop;
+    record->recording = task->record;
     memcpy(record->comm, task->comm, sizeof(record->comm));
     record->saved = saved;
     return record;
@@ -104,7 +106,7 @@ void kernel_vfork_rejoin_files(KernelVforkChild *child, GuestFdTable *shared) {
 
 int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, uint64_t flags, void *saved) {
     KernelProcess *parent = task->process;
-    KernelFiles *files = parent->files;
+    KernelFiles *files = kernel_task_files(task);
     if (!files || !parent->sockets) return -LINUX_ENOSYS;
     KernelProcess *process = &child->process;
     KernelVfork *record = save_parent(task, saved);
@@ -198,8 +200,11 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result) {
         kernel_ptable_discard(table, child->pid);
     }
     kernel_task_unlink(task);
+    if (task->record.log && task->record.current.identity != record->recording.current.identity) record_end(task);
     task->process = parent;
+    task->record.defer = 1;
     kernel_task_link(task);
+    task->record = record->recording;
     --parent->vfork_children;
     for (KernelProcess **link = &parent->vfork_first; *link; link = &(*link)->vfork_next)
         if (*link == child) {

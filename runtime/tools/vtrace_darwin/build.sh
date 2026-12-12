@@ -17,6 +17,7 @@ CFLAGS=(
 
 SRCS=(
     "$ROOT/runtime/tools/vtrace_darwin/vtrace_main.c"
+    "$ROOT/runtime/host/posix/record_file.c"
     "$ROOT/runtime/tools/vtrace_darwin/vtrace_macho.c"
     "$ROOT/runtime/tools/vtrace_darwin/vtrace_dbt.c"
     "$ROOT/runtime/tools/vtrace_darwin/vtrace_hv.c"

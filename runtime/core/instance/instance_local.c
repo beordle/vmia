@@ -92,7 +92,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         kernel_loopback_init(&shared->loopback);
         kernel_dns_map_init(&shared->dns);
         kernel_channel_format(&shared->channels);
-        kernel_mount_space_format(&shared->mounts);
+        kernel_mount_space_format(shared->mounts);
         kernel_unix_format(&shared->unix_sockets);
         kernel_lease_format(&shared->leases);
         kernel_tmpfs_store_format(&shared->tmpfs);
@@ -109,7 +109,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .dns_cache = &local->dns_cache, .dns_settled = &shared->dns_settled,
-                     .channels = &local->channels, .mounts = &shared->mounts, .binfmt = &shared->binfmt,
+                     .channels = &local->channels, .mounts = shared->mounts, .binfmt = &shared->binfmt,
                      .fuse = &shared->fuse,
                      .fuse_devices = &local->fuse_devices,
                      .unix_sockets = &local->unix_sockets, .wake = &local->wake,
@@ -123,7 +123,9 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .fifos = &shared->fifos, .ptys = &shared->ptys,
                      .snapshot_coord = &shared->snapshot_coord, .fifo_inodes = &kernel_tmpfs_fifo_inodes,
                      .pipe_payloads = &shared->pipe_payloads, .inet_sockets = &shared->inet_sockets,
-                     .camera = &shared->camera, .uevents = &shared->uevents,
+                     .camera = &shared->camera, .binder = &shared->binder, .power = &shared->power,
+                     .pressure_attr = &shared->pressure_attr, .mmap_rnd_bits = &shared->mmap_rnd_bits,
+                     .uevents = &shared->uevents,
                      .darwin_scanout = &shared->darwin_scanout, .darwin_pointer = &shared->darwin_pointer,
                      .darwin_keyboard = &shared->darwin_keyboard,
                      .darwin_display_mode = &shared->darwin_display_mode,
@@ -270,6 +272,7 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     if (instance->channels) kernel_channel_process_gone(instance->channels, pid, host);
     kernel_lease_process_gone(instance->leases, instance->processes, pid);
     kernel_fuse_process_gone(instance, pid);
+    kernel_binder_process_gone(instance, pid);
     if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
     kernel_futex_shared_process_gone(instance->futexes, pid);
     kernel_objects_process_gone(instance->objects, pid);

@@ -630,6 +630,7 @@ static void put_header(KernelSnapshotSave *save, SnapshotWriter *out) {
 static KernelTmpFs *tmpfs_of(const KernelFiles *files, unsigned index) {
     const KernelMount *mount = &files->fs->mounts[index];
     if (mount->ops == &kernel_tmpfs_ops) return mount->fs;
+    if (mount->ops == &kernel_devfs_ops) return ((KernelDevFs *)mount->fs)->storage;
     if (mount->ops == &kernel_overlayfs_ops) {
         const KernelOverlayFs *overlay = mount->fs;
         if (overlay->count && overlay->layers[0].ops == &kernel_tmpfs_ops) return overlay->layers[0].fs;
@@ -1544,6 +1545,8 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
     // A mount made at run time (mount(2)) is the instance's, whether this process looked at it
     // yet or not. Neither the mount namespace nor what serves it (a FUSE daemon's connection,
     // core/instance/channel.h, whose message bytes are never saved) is part of a snapshot.
+    if (kernel_mount_space_has_namespaces(save->process->instance))
+        return FAIL(save, -LINUX_ENOTSUP, "additional mount namespaces are not saved");
     KernelMountRecord record;
     if (!kernel_mount_space_any(save->process->instance, &record)) {
         const KernelFsType *type = kernel_fs_type_at(record.type);
@@ -1553,8 +1556,12 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
                     type ? type->name : "runtime", record.prefix);
     }
     const KernelFiles *files = save->files;
+    KernelMountPeer peers[KERNEL_MOUNT_MAX];
+    kernel_mount_space_peers(save->process->instance, files, peers);
     for (unsigned i = 0; i < files->fs->mount_count; ++i) {
         const KernelMount *mount = &files->fs->mounts[i];
+        if (peers[i].group || peers[i].master) return FAIL(save, -LINUX_ENOTSUP, "mount propagation on %s is not saved", mount->prefix);
+        if (mount->detached) return FAIL(save, -LINUX_ENOTSUP, "detached mounts are not saved");
         KernelFsSnapshot what = {0};
         if (!mount->ops->snapshot)
             return FAIL(save, -LINUX_ENOTSUP, "the file system mounted at %s cannot be saved: its kind has no snapshot",
@@ -2264,7 +2271,7 @@ static int restore_ro_file_region(KernelSnapshotRestore *restore, RestoreState *
         b->guest_start = region.start.value;
         b->size = region.size;
         b->file_offset = file_offset;
-        snprintf(b->path, sizeof(b->path), "%s", path);
+        snprintf(b->path, sizeof(b->path), "%.*s", (int)sizeof(b->path) - 1, path);
     }
     error = grow((void **)&state->regions, &state->region_capacity, state->region_count, sizeof(GuestRegion));
     if (error) return FAIL(restore, error, "out of memory");
@@ -2360,8 +2367,8 @@ static int restore_ro_file_rebased_region(KernelSnapshotRestore *restore, Restor
         b->cache_guest_base = cache_guest_base;
         b->cache_span = cache_span;
         b->writable = (uint8_t)(writable ? 1 : 0);
-        snprintf(b->path, sizeof(b->path), "%s", path);
-        snprintf(b->slide_info_path, sizeof(b->slide_info_path), "%s", slide_path);
+        snprintf(b->path, sizeof(b->path), "%.*s", (int)sizeof(b->path) - 1, path);
+        snprintf(b->slide_info_path, sizeof(b->slide_info_path), "%.*s", (int)sizeof(b->slide_info_path) - 1, slide_path);
     }
     error = grow((void **)&state->regions, &state->region_capacity, state->region_count, sizeof(GuestRegion));
     if (error) return FAIL(restore, error, "out of memory");

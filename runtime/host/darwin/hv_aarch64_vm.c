@@ -40,10 +40,11 @@ void hv_aarch64_init_vectors(uint32_t *el1) {
     el1[0x400 / 4] = HV_EXCEPTION_HVC;
     el1[0x404 / 4] = 0xD69F03E0u; // eret
     // VBAR_EL1 + 0x408: TLB flush + eret (used after demand-map / mprotect / munmap / execve)
-    el1[0x408 / 4] = 0xD508871Fu; // tlbi vmalle1
-    el1[0x40C / 4] = 0xD5033B9Fu; // dsb ish
-    el1[0x410 / 4] = 0xD5033FDFu; // isb
-    el1[0x414 / 4] = 0xD69F03E0u; // eret
+    el1[0x408 / 4] = 0xD5033A9Fu; // dsb ishst
+    el1[0x40C / 4] = 0xD508871Fu; // tlbi vmalle1
+    el1[0x410 / 4] = 0xD5033B9Fu; // dsb ish
+    el1[0x414 / 4] = 0xD5033FDFu; // isb
+    el1[0x418 / 4] = 0xD69F03E0u; // eret
     // VBAR_EL1 + 0x480 / 0x500 / 0x580: IRQ / FIQ / SError from Lower EL -> VMIA exception HVC
     el1[0x480 / 4] = HV_EXCEPTION_HVC;
     el1[0x500 / 4] = HV_EXCEPTION_HVC;
@@ -51,11 +52,12 @@ void hv_aarch64_init_vectors(uint32_t *el1) {
 }
 
 void hv_aarch64_prepare_vcpu(const HvApi *api, hv_vcpu_t cpu, uint64_t vector_base,
-                             uint64_t tcr_extra, uint64_t sctlr_extra) {
+                             unsigned page_shift, uint64_t tcr_extra, uint64_t sctlr_extra) {
     api->set_sys(cpu, HV_SYS_CPACR_EL1, 3ULL << 20);
     api->set_sys(cpu, HV_SYS_MAIR_EL1, 0xFFULL);
-    // T0SZ=17 (47-bit VA, 128 TiB), IRGN0/ORGN0=WBWA, SH0=Inner, TG0=16KiB, EPD1=1, IPS=40-bit, AS=16-bit ASID
-    uint64_t tcr = 17ULL | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) | (2ULL << 14) |
+    // T0SZ=17 (47-bit VA, 128 TiB), IRGN0/ORGN0=WBWA, SH0=Inner, TG0=4 or 16 KiB, EPD1=1, IPS=40-bit, AS=16-bit ASID
+    uint64_t granule = page_shift == 12 ? 0 : (2ULL << 14);
+    uint64_t tcr = 17ULL | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) | granule |
                    (1ULL << 23) | (2ULL << 32) | (1ULL << 36);
     api->set_sys(cpu, HV_SYS_TCR_EL1, tcr | tcr_extra);
     api->set_sys(cpu, HV_SYS_TTBR1_EL1, 0);

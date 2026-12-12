@@ -183,6 +183,7 @@ typedef struct {
     // dump in its wait status (kernel_ptable_exit; refactor/90-known-defects.md, "Core dumps").
     uint64_t core_limit[2];
     uint32_t dumpable;
+    int16_t oom_score_adj, oom_score_adj_min; // signal_struct values shared by a thread group
     uint32_t exiting; // signal delivery has stopped, but object teardown still precedes wait
     uint32_t leader_exited; // the first thread ended, but this record still represents its group
     // The thread's credentials (core/task/cred.h; refactor/15-credentials.md): a process record holds
@@ -191,6 +192,7 @@ typedef struct {
     // Canonical IDs above never change across namespace boundaries. These indexes describe
     // the same objects in each ancestor namespace, outermost first, excluding the root.
     uint32_t pid_namespace;
+    uint32_t mount_ns_inode;
     uint8_t sigchld_policy;
     uint8_t pidfd;     // process: a pidfd names it, so its wait status outlives its reaping (KernelPidExit)
     uint64_t caught_signals; // guest handlers, used to enforce namespace-init signal rules
@@ -408,6 +410,7 @@ typedef struct {
     uint64_t last_identity; // increases even when the pid allocator wraps
     KernelPidTerminal terminals[KERNEL_PID_TERMINALS];
     KernelPidRecord records[KERNEL_PID_SLOTS];
+    _Atomic uint64_t resident[KERNEL_PID_SLOTS]; // current EL0 translations, bytes per live address space
     uint32_t host_index[2048]; // lock-free O(1) hint: hash(host) -> slot + 1
     KernelPidProgram programs[KERNEL_PID_SLOTS]; // of the process record in the same slot
     KernelUserNamespaces user_namespaces; // owned by records, with the same interprocess lock
@@ -707,6 +710,7 @@ void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid);
 int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char *comm, const char *exe,
                               size_t argc, char *const argv[], const uint8_t *darwin_uuid);
 // Thread or process `id` took the name `name` (PR_SET_NAME), cut to KERNEL_PID_COMM - 1 bytes.
+void kernel_ptable_set_mountns(KernelProcessTable *table, int32_t tid, uint32_t inode);
 int kernel_ptable_set_comm(KernelProcessTable *table, int32_t id, const char *name);
 // Thread `tid` of process `pid` called execve, which ended the other threads: the process takes
 // the program's name, and the thread becomes its first one, with the pid as its tid. Returns the
@@ -748,6 +752,8 @@ int kernel_ptable_core_limit(KernelProcessTable *table, int32_t pid, const uint6
                              int may_raise);
 // Whether process `pid` is dumpable (PR_GET_DUMPABLE), after it is set to `set` unless that is
 // negative (PR_SET_DUMPABLE). -ESRCH.
+int kernel_ptable_oom_adj(KernelProcessTable *table, int32_t tid, uint64_t identity, int *value,
+                          int write, int privileged);
 int kernel_ptable_dumpable(KernelProcessTable *table, int32_t pid, int set);
 // What a process gets that starts without a parent (or from a snapshot that does not say): no
 // core dumps, but a hard limit any process may raise its soft one to, as Linux's init_task.
@@ -895,6 +901,9 @@ void kernel_ptable_pidfd_made(KernelProcessTable *table, int32_t pid, uint64_t i
 int kernel_ptable_reaped_status(KernelProcessTable *table, int32_t observer, uint64_t identity, int32_t *status);
 // The ids of the processes (threads too with `threads`) from `after` up, in order, at most `max`:
 // how many. For /proc.
+// The counter is valid only during the life of the process leader.
+_Atomic uint64_t *kernel_ptable_resident(KernelProcessTable *table, int32_t pid);
+unsigned kernel_ptable_usage(KernelProcessTable *table, uint64_t *resident);
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max);
 // The ids of the threads of process `pid`, its own first, in order, at most `max`: how many, or
 // -ESRCH. For /proc/PID/task.
@@ -902,6 +911,7 @@ int kernel_ptable_threads(KernelProcessTable *table, int32_t pid, int32_t *ids, 
 // What /proc/ID shows of process or thread `id`, read at once.
 typedef struct {
     KernelPidRecord task;    // the record of `id`: the process's own, or one of its threads'
+    uint64_t resident;
     KernelPidRecord process; // its process's
     KernelPidProgram program;
     int32_t threads;         // how many threads the process has

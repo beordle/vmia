@@ -1692,6 +1692,7 @@ typedef struct {
 
 typedef struct DarwinMachPacket {
     struct DarwinMachPacket *next;
+    uint64_t record_sequence;
     unsigned char *forwarded;
     int from_channel;
     DarwinMachHeader header;
@@ -2280,6 +2281,9 @@ int kernel_darwin_receive_message(KernelTask *task, const DarwinHost *darwin,
     } else if (guest_copy_out(memory, address, &packet->header, sizeof(packet->header)) ||
                guest_copy_out(memory, address + sizeof(packet->header), packet->body, aligned - sizeof(packet->header)) ||
                guest_copy_out(memory, address + aligned, trailer, trailer[1])) return MACH_RECEIVE_INVALID_DATA;
+    if (task->record.log)
+        record_ipc(task, REC_MACH_RECEIVE, port->channel, packet->record_sequence,
+                   port->name, 0, 0, (uint32_t)packet->header.id, 0, 0);
     ++port->sequence;
     darwin_mach_pop(&task->process->darwin, darwin, port);
     if (port->channel_owner) kernel_darwin_poll_mach(task, darwin);
@@ -2313,6 +2317,16 @@ static void darwin_kevent_wake_all(DarwinAbiState *state, int kq) {
 
 static void darwin_mach_enqueue(KernelTask *task, const DarwinHost *darwin,
                                 DarwinPort *port, DarwinMachPacket *packet) {
+    // Polling a channel moves a message into the port. The receiver can be
+    // a different thread and is known only after a successful copyout.
+    if (task && task->record.log) {
+        if (!packet->from_channel)
+            packet->record_sequence = (UINT64_C(1) << 62) |
+                __atomic_add_fetch(&task->record.log->local_mach, 1, __ATOMIC_RELAXED);
+        record_ipc(task, packet->from_channel ? REC_MACH_ROUTE : REC_MACH_SEND,
+                   port->channel, packet->record_sequence, port->name, task->process->pid,
+                   0, (uint32_t)packet->header.id, 0, 0);
+    }
     if (port->last_message) port->last_message->next = packet;
     else port->messages = packet;
     port->last_message = packet;
@@ -3161,8 +3175,9 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
             // lock. After draining the last packet, skip a final empty receive.
             do {
                 KernelChannelObjects objects = {0};
-                int64_t length = kernel_channel_receive_objects(state->channels, port->channel, message, capacity, task,
-                                                                 &objects);
+                uint64_t sequence;
+                int64_t length = kernel_channel_receive_tracked(state->channels, port->channel, message,
+                                                                 capacity, task, &objects, &sequence);
                 if (length < (int64_t)sizeof(DarwinMachEnvelope)) {
                     darwin_mach_release_objects(state, &objects);
                     if (length == -LINUX_EINVAL) kernel_instance_reap_darwin_backings(state->memory_instance);
@@ -3187,6 +3202,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                     break;
                 }
                 packet->from_channel = 1;
+                packet->record_sequence = sequence;
                 packet->objects = objects;
                 packet->header = envelope.header;
                 packet->header.local_port = port->name;
@@ -4099,6 +4115,8 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
     if ((options & MACH_RECEIVE_TIMEOUT) && !timeout) return MACH_RECEIVE_TIMED_OUT;
     if (!darwin->unlock_before_wait || !darwin->lock_after_wait) return DARWIN_KERN_NOT_SUPPORTED;
     uint32_t port_name = port->name;
+    if (task->record.log)
+        record_ipc(task, REC_MACH_WAIT, port->channel, 0, 0, 0, 0, port_name, 0, 0);
     DarwinMachWait wait = {.next = port->receivers};
     kernel_blocker_init(&wait.blocker);
     port->receivers = &wait;
@@ -12004,6 +12022,7 @@ void kernel_darwin_abi_unlock(KernelProcess *process) {
 }
 
 void kernel_darwin_wait_unlock(KernelTask *task, const DarwinHost *darwin) {
+    if (task->record.log) record_step(task, REC_BLOCK, 0);
     DarwinAbiState *state = &task->process->darwin;
     if (task->darwin.abi_lock_held && state->abi_lock_ready) {
         kernel_mutex_unlock(&state->abi_lock);
@@ -12013,6 +12032,7 @@ void kernel_darwin_wait_unlock(KernelTask *task, const DarwinHost *darwin) {
 
 void kernel_darwin_wait_lock(KernelTask *task, const DarwinHost *darwin) {
     if (darwin && darwin->lock_after_wait) darwin->lock_after_wait();
+    if (task->record.log) record_step(task, REC_UNBLOCK, 0);
     DarwinAbiState *state = &task->process->darwin;
     if (task->darwin.abi_lock_held && state->abi_lock_ready) {
         kernel_mutex_lock(&state->abi_lock);

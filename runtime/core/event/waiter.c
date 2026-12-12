@@ -160,20 +160,23 @@ void kernel_wq_remove(KernelWaiterQueue *q, KernelWaiter *w) {
     kernel_mutex_unlock(&q->lock);
 }
 
-void kernel_wq_notify(KernelWaiterQueue *q, uint32_t events) {
+uint32_t kernel_wq_notify(KernelWaiterQueue *q, uint32_t events) {
     // 0x001=IN, 0x004=OUT, 0x008=ERR, 0x010=HUP, 0x2000=RDHUP
     if (events & (0x001u | 0x008u | 0x010u | 0x2000u))
         atomic_fetch_add_explicit(&q->rd_edge_gen, 1, memory_order_acq_rel);
     if (events & (0x004u | 0x008u | 0x010u))
         atomic_fetch_add_explicit(&q->wr_edge_gen, 1, memory_order_acq_rel);
     kernel_mutex_lock(&q->lock);
+    uint32_t notified = 0;
     for (KernelWaiter *w = q->head; w; w = w->next) {
         if (!w->interest_mask || (w->interest_mask & events)) {
+            ++notified;
             if (w->blocker) kernel_blocker_signal(w->blocker, events);
             else if (w->wake_cb) w->wake_cb(w->wake_ctx, events);
         }
     }
     kernel_mutex_unlock(&q->lock);
+    return notified;
 }
 
 uint64_t kernel_wq_gen(const KernelWaiterQueue *q, int for_write) {

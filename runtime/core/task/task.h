@@ -11,11 +11,13 @@
 
 #include "abi/signal_layout.h"
 #include "core/task/cred.h"
+#include "core/instance/record.h"
 #include "core/task/darwin_syscall.h"
 #include "core/guest.h"
 #include "core/host.h"
 #include "core/event/kernel_lock.h"
 #include "core/event/park.h"
+#include "core/fd/files.h"
 #include "core/perf/perf.h"
 #include "core/task/signal.h"
 #include "core/task/clock.h"
@@ -201,6 +203,9 @@ typedef struct KernelTraceStop {
 
 typedef struct KernelTask {
     KernelProcess *process;
+    KernelFiles private_files; // after unshare(CLONE_NEWNS), also owns the task's cwd and root
+    struct KernelTaskFdTable *private_fd_table; // CLONE_THREAD without CLONE_FILES
+    KernelProcess *files_owner; // a vfork temporarily changes process on this same task
     DarwinAbiThread darwin;
     // The guest's tid (gettid), from the process table: the pid for a process's first thread.
     // Once the task is in its process (kernel_task_link), changed only through kernel_task_set_tid.
@@ -210,6 +215,7 @@ typedef struct KernelTask {
     // changes (kernel_observe_bind); read before each call.
     _Atomic uint32_t *work;
     _Atomic uint32_t own_work;
+    TaskRecording record;
     // What its system call has to do on the way out besides returning (KERNEL_EXIT_*,
     // core/task/observe.h): only this host process's threads and signal handlers write it.
     _Atomic uint32_t exit_work;

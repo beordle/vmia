@@ -118,7 +118,7 @@ static const uint64_t PTE_PXN = 1ULL << 53;
 int hv_aarch64_api_load(HvApi *api);
 void hv_aarch64_init_vectors(uint32_t *el1);
 void hv_aarch64_prepare_vcpu(const HvApi *api, hv_vcpu_t cpu, uint64_t vector_base,
-                             uint64_t tcr_extra, uint64_t sctlr_extra);
+                             unsigned page_shift, uint64_t tcr_extra, uint64_t sctlr_extra);
 uint64_t *hv_aarch64_page_entry(void *pool, uint64_t pool_ipa, size_t count, size_t *used,
                                 uint64_t *root, uint64_t va, int create);
 

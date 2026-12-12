@@ -1,6 +1,7 @@
 // Message channels between the processes of one instance (core/instance/channel.h).
 
 #include "core/instance/channel.h"
+#include "core/event/park.h"
 #include "core/snapshot/snapshot.h"
 #include "core/linux_errno.h"
 #include "core/task/task.h"
@@ -177,6 +178,12 @@ static int sleep_on(KernelChannels *channels, _Atomic uint32_t *event, uint32_t 
         return 0;
     }
     return table->host->wait(table->context, task, event, seen);
+}
+
+static int park_wait(void *context, struct KernelTask *task, _Atomic uint32_t *event, uint32_t seen,
+                     int64_t deadline_ns) {
+    (void)deadline_ns;
+    return sleep_on(context, event, seen, task);
 }
 
 static int32_t self_pid(const KernelChannels *channels) { return channels->table->self; }
@@ -618,6 +625,9 @@ static int queue_message(KernelChannels *channels, uint32_t handle, KernelChanne
         if (channel->send_once_holder && channel->send_once_holder == self_pid(channels))
             channel->send_once_holder = 0;
         slot->sequence = ++area->sequence;
+        if (kernel_current && kernel_current->record.log && kernel_current->record.current.abi == REC_DARWIN)
+            record_ipc(kernel_current, REC_MACH_SEND, handle, slot->sequence, slot->reply_channel,
+                       kernel_channel_receiver_pid(channels, handle), 0, 0, 0, 0);
         set_slot_state(channels, slot, KERNEL_SLOT_QUEUED);
         wake_receivers(&wakeups, channel, handle);
     }
@@ -776,6 +786,9 @@ static void queue_move_message(KernelChannels *channels, KernelChannelSlot *slot
     slot->length = (uint32_t)parts_length(message.parts, message.count);
     gather(payload_of(channels, slot), message.parts, message.count);
     slot->sequence = ++channels->area->sequence;
+    if (kernel_current && kernel_current->record.log && kernel_current->record.current.abi == REC_DARWIN)
+        record_ipc(kernel_current, REC_MACH_SEND, handle, slot->sequence, slot->reply_channel,
+                   kernel_channel_receiver_pid(channels, handle), 0, 0, 0, 0);
     set_slot_state(channels, slot, KERNEL_SLOT_QUEUED);
 }
 
@@ -916,7 +929,8 @@ void kernel_channel_discard_move(KernelChannels *channels, uint32_t carrier, uin
 }
 
 static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *buffer, size_t capacity,
-                               int nonblock, struct KernelTask *task, KernelChannelObjects *objects) {
+                               int nonblock, struct KernelTask *task, KernelChannelObjects *objects, uint64_t *sequence) {
+    if (sequence) *sequence = 0;
     if (objects) objects->count = 0;
     kernel_channel_lock(channels);
     for (;;) {
@@ -991,6 +1005,7 @@ static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *
                 // Re-resolve handle after unlock: channel may have been aborted, freed, or reused.
                 channel = channel_of(channels, handle);
             }
+            if (sequence) *sequence = slot->sequence;
             int aborted = !channel || channel->state == KERNEL_CHANNEL_ABORTED;
             // A posted message (abandoned from the start) waits for its reply like a call, unless
             // the channel was aborted meanwhile.
@@ -1023,6 +1038,10 @@ static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *
         }
         uint32_t seen = atomic_load_explicit(&channel->event, memory_order_acquire);
         kernel_channel_unlock(channels);
+        // A FUSE daemon may keep this read blocked indefinitely. On an M:N
+        // engine, park its guest thread so it does not consume a vCPU worker.
+        if (task && kernel_park_may(task))
+            return kernel_park_hold_word(task, park_wait, channels, &channel->event, seen, -1);
         int slept = sleep_on(channels, &channel->event, seen, task);
         kernel_channel_lock(channels);
         if (slept == -LINUX_EINTR) {
@@ -1034,12 +1053,17 @@ static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *
 
 int64_t kernel_channel_receive(KernelChannels *channels, uint32_t handle, void *buffer, size_t capacity,
                                int nonblock, struct KernelTask *task) {
-    return receive_message(channels, handle, buffer, capacity, nonblock, task, NULL);
+    return receive_message(channels, handle, buffer, capacity, nonblock, task, NULL, NULL);
 }
 
 int64_t kernel_channel_receive_objects(KernelChannels *channels, uint32_t handle, void *buffer, size_t capacity,
                                        struct KernelTask *task, KernelChannelObjects *objects) {
-    return receive_message(channels, handle, buffer, capacity, 1, task, objects);
+    return receive_message(channels, handle, buffer, capacity, 1, task, objects, NULL);
+}
+
+int64_t kernel_channel_receive_tracked(KernelChannels *channels, uint32_t handle, void *buffer, size_t capacity,
+                                       struct KernelTask *task, KernelChannelObjects *objects, uint64_t *sequence) {
+    return receive_message(channels, handle, buffer, capacity, 1, task, objects, sequence);
 }
 
 int kernel_channel_reply(KernelChannels *channels, uint32_t handle, uint64_t id, const KernelChannelPart *parts,

@@ -59,8 +59,11 @@ static const char *plan_segments(const unsigned char *bytes, size_t size,
         if (segment.align > image->load_alignment) image->load_alignment = segment.align;
 
         unsigned permissions = segment.flags & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
-        if ((permissions & GUEST_EXEC) && permissions != (GUEST_READ | GUEST_EXEC))
-            return "executable PT_LOAD must be readable and non-writable";
+        if (permissions & GUEST_EXEC) {
+            if (permissions & GUEST_WRITE) return "executable PT_LOAD must be non-writable";
+            // As for mmap(PROT_EXEC), the execution engine needs readable backing.
+            permissions |= GUEST_READ;
+        }
         size_t slot = image->region_count++;
         image->regions[slot] = (GuestRegion){.start = {segment.vaddr}, .size = segment.memsz, .permissions = permissions};
         image->file_segments[slot] = (struct ElfFileSegment){segment.offset, segment.filesz};

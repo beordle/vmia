@@ -139,12 +139,18 @@ static int role_boot_darwin(int argc, char **argv) {
     const char *rootfs = NULL;
     const char *control = NULL;
     const char *upper = NULL;
+    InstanceSettings settings = {0};
     const char *restore_path = NULL;
     int restore_lazy = 0;
     int unsandboxed = 0;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--control") && i + 1 < argc) {
             control = argv[++i];
+        } else if (!strcmp(argv[i], "--record") && i + 1 < argc) {
+            settings.record = argv[++i];
+            if (settings.record[0] != '/') return 2;
+        } else if (!strcmp(argv[i], "--record-full")) {
+            settings.record_full = 1;
         } else if (!strcmp(argv[i], "--upper") && i + 1 < argc) {
             upper = argv[++i];
         } else if (!strcmp(argv[i], "--restore") && i + 1 < argc) {
@@ -154,7 +160,7 @@ static int role_boot_darwin(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--unsandboxed")) {
             unsandboxed = 1;
         } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-            fputs("usage: vmia boot-darwin ROOTFS [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stdout);
+            fputs("usage: vmia boot-darwin ROOTFS [--record /PATH] [--record-full] [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stdout);
             return 0;
         } else if (!rootfs && argv[i][0] != '-') {
             rootfs = argv[i];
@@ -164,7 +170,7 @@ static int role_boot_darwin(int argc, char **argv) {
         }
     }
     if (!rootfs) {
-        fputs("usage: vmia boot-darwin ROOTFS [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stderr);
+        fputs("usage: vmia boot-darwin ROOTFS [--record /PATH] [--record-full] [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stderr);
         return 2;
     }
     if (upper) {
@@ -221,7 +227,8 @@ static int role_boot_darwin(int argc, char **argv) {
         // matched natively via in-kernel IOKit (zero rootfs modification).
         install_guest_camera_plugin(worker, upper);
     }
-    if (restore_path) return instance_boot_darwin_restore(worker, rootfs, control, restore_path, restore_lazy);
+    if (settings.record_full && !settings.record) return 2;
+    if (restore_path || settings.record) return instance_boot_darwin_restore(worker, rootfs, control, restore_path, restore_lazy, &settings);
     return instance_boot_darwin(worker, rootfs, control);
 }
 
@@ -1023,7 +1030,8 @@ int instance_run(const RunSpec *spec) {
         int error = darwin_serial_authorize(&serial, spec->serials[i].host, spec->serials[i].guest);
         if (error) return fail("--serial %s:%s: %s", spec->serials[i].host, spec->serials[i].guest, strerror(error));
     }
-    const InstanceSettings settings = {.egress = spec->egress, .serial = &serial};
+    const InstanceSettings settings = {.egress = spec->egress, .serial = &serial, .record = spec->record,
+                                       .record_full = spec->record_full, .record_tid = spec->record_tid};
 #if !defined(__aarch64__)
     if (spec->engine && strcmp(spec->engine, "hv") == 0)
         return fail("--engine hv is only supported on macOS Apple Silicon");

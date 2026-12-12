@@ -138,6 +138,33 @@ See the [Cookbook](docs/cookbook.md) for macOS `--engine hv`, guest mount and eg
 
 ---
 
+## VMIA kernel tracing
+
+On macOS and Linux, record an instance from startup and inspect it from a second terminal.
+Use a new absolute path for each recording. The example assumes an unpacked guest root with BusyBox.
+
+```sh
+vmia=${VMIA_BIN:-./vmia}
+log=$(mktemp -d /tmp/vmia-trace.XXXXXX)/run.vmtrace
+echo "$log"
+"$vmia" run --record "$log" --root "$ROOT" /bin/busybox sleep 60
+```
+
+In the second terminal set `log` to the printed path.
+
+```sh
+vmia=${VMIA_BIN:-./vmia}
+"$vmia" trace waits "$log"
+"$vmia" trace timeline "$log" --kind resource.limit --json
+"$vmia" trace export "$log" > run.perfetto.json
+```
+
+The reader works directly on the recording, even when the guest has stopped responding.
+From a checkout, run `python3 runtime/tools/trace_report.py "$vmia" "$log" > report.json`
+for latency percentiles, slowest events, resource limits and current waits.
+See [kernel tracing](runtime/refactor/tracing.md) for wait chains, capacity failures,
+event loss, guest-specific probes and full syscall recording.
+
 ## Platform Support
 
 The Alpha release acceptance check exercises Linux x86-64 and Apple Silicon macOS with their matching Linux guests. See [release support and preview artifacts](RELEASE_SUPPORT.md).

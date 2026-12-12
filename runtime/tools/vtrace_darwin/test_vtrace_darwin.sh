@@ -135,8 +135,9 @@ PYTEST
 echo "[5/6] Run macOS /bin/echo on the Apple Hypervisor..."
 HV_SUPPORT="$(sysctl -n kern.hv_support)"
 if [[ "$HV_SUPPORT" == 1 ]]; then
-    "$BIN" --engine hv /bin/echo hello-hv >"$TMPDIR_TEST/hv.out" 2>"$TMPDIR_TEST/hv.trace"
+    "$BIN" --engine hv --record "$TMPDIR_TEST/echo.vmtrace" /bin/echo hello-hv >"$TMPDIR_TEST/hv.out" 2>"$TMPDIR_TEST/hv.trace"
     grep -qx "hello-hv" "$TMPDIR_TEST/hv.out"
+    test "$(head -c 8 "$TMPDIR_TEST/echo.vmtrace")" = VMTRACE1
     grep -q '+++ exited with 0 +++' "$TMPDIR_TEST/hv.trace"
 
     # getpid ignores x0, so we can exercise a register value that resembles an SMCCC function ID.

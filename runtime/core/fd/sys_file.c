@@ -120,6 +120,7 @@ static int open_resolved_link(const KernelPath *path, uint64_t kflags, uint32_t 
         if (!where) error = lower->ops->open(lower->fs, lower->root, inside, kflags, mode, owner, out);
         else if (where == KERNEL_RESTART_EXCLUSIVE) error = where;
     }
+    if (!error && mount->bind_origin) out->resource.bind_mount_id = mount->mountinfo_id;
     return error;
 }
 
@@ -1209,16 +1210,14 @@ static int sandbox_chmod_mode(uint32_t mode, int stat_error, const KernelStat *s
     return mode == (status->mode & 07777) ? 1 : -LINUX_EPERM;
 }
 
-static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
-    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
-    if (!resource) return -LINUX_EBADF;
+static int chmod_open_file(KernelFiles *files, const GuestFdResource *resource, uint32_t mode) {
     if (!resource->ops || !resource->ops->chmod) return -LINUX_EPERM;
-    int error = sandbox_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_MODE, (int)args[0]);
+    int error = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_MODE, resource, NULL, NULL);
     if (error) return error;
-    uint32_t mode = (uint32_t)args[1] & 07777;
     KernelStat status;
     int stat_error = resource->ops->stat ? resource->ops->stat(resource->metadata, &status) : -LINUX_EOPNOTSUPP;
     if (!stat_error) {
+        if ((status.mode & MODE_TYPE) == MODE_LINK) return -LINUX_EOPNOTSUPP;
         error = kernel_cred_may_chmod(caller(), &status, &mode);
         if (error) return error;
     }
@@ -1230,6 +1229,14 @@ static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
     return error;
 }
 
+static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
+    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+    if (!resource) return -LINUX_EBADF;
+    if (resource->ops && resource->ops->get_flags && (resource->ops->get_flags(resource->metadata) & KOPEN_PATH))
+        return -LINUX_EBADF;
+    return chmod_open_file(files, resource, (uint32_t)args[1] & 07777);
+}
+
 // fchmodat2(dirfd, path, mode, flags); fchmodat and chmod come with flags 0.
 static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     uint64_t flags = args[3];
@@ -1238,8 +1245,10 @@ static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const
     char name[KERNEL_PATH_MAX];
     int error = guest_copy_string(memory, args[1], name, sizeof(name));
     if (error) return error;
-    if (!*name && (flags & KERNEL_AT_EMPTY_PATH) && (int)args[0] != KERNEL_AT_FDCWD)
-        return sys_fchmod(files, (const uint64_t[6]){args[0], mode});
+    if (!*name && (flags & KERNEL_AT_EMPTY_PATH) && (int)args[0] != KERNEL_AT_FDCWD) {
+        const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+        return resource ? chmod_open_file(files, resource, mode) : -LINUX_EBADF;
+    }
     KernelPath path;
     error = kernel_path_resolve(files, (int)args[0], name,
                                 (flags & KERNEL_AT_EMPTY_PATH ? KERNEL_PATH_EMPTY_OK : 0) |
@@ -1248,6 +1257,13 @@ static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const
     if (error) return error;
     const KernelMount *mount = path.mount;
     int nofollow = (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash;
+    KernelOpened opened;
+    if (!nofollow && magic_link_open(&path, &opened)) {
+        error = chmod_open_file(files, kernel_opened_resource(&opened), mode);
+        kernel_opened_release(&opened);
+        kernel_path_release(&path);
+        return error;
+    }
     KernelStat status;
     error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_MODE, &path, &nofollow, NULL);
     if (error) { kernel_path_release(&path); return error; }
@@ -2062,6 +2078,31 @@ static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const ui
     }
 }
 
+static void release_file(void *file);
+
+// A parked device ioctl keeps its original description even if another thread
+// closes or reuses its descriptor while the ioctl is asleep.
+static const char ioctl_park_tag;
+
+static int64_t device_ioctl(GuestFileDescription *description, const GuestMemory *memory,
+                             uint32_t request, uint64_t argument) {
+    KernelTask *task = kernel_current;
+    const GuestFdResource *resource = guest_file_resource(description);
+    int was_open = kernel_park_open(task);
+    if (kernel_park_may(task)) {
+        int error = kernel_park_keep(task, guest_file_retain(description), release_file, &ioctl_park_tag);
+        if (error) {
+            kernel_park_close(task, was_open);
+            guest_file_release(description);
+            return error;
+        }
+    }
+    int64_t result = resource->ops->ioctl_guest(resource->metadata, memory, request, argument);
+    kernel_park_close(task, was_open);
+    guest_file_release(description);
+    return result;
+}
+
 static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     // Requests passed to the file, with the size and direction of their argument in guest memory.
     // A size of 0 is a request whose argument is a value, which the file gets as a uint64_t.
@@ -2092,11 +2133,13 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         {KERNEL_NS_GET_USERNS, 0, 0}, {KERNEL_NS_GET_PARENT, 0, 0},
         {KERNEL_NS_GET_NSTYPE, 0, 0}, {KERNEL_NS_GET_OWNER_UID, 4, 1},
     };
+    uint32_t request = (uint32_t)args[1];
+    GuestFileDescription *parked = kernel_current ? kernel_park_reclaim(kernel_current, &ioctl_park_tag) : NULL;
+    if (parked) return device_ioctl(parked, memory, request, args[2]);
     int fd = (int)args[0];
     const GuestFdResource *resource = guest_fd_get(files->table, fd);
     int current = opened_file_flags(resource);
     if (current < 0) return current;
-    uint32_t request = (uint32_t)args[1];
     switch (request) {
     case KERNEL_FIOCLEX: return guest_fd_set_flags(files->table, fd, GUEST_FD_CLOEXEC);
     case KERNEL_FIONCLEX: return guest_fd_set_flags(files->table, fd, 0);
@@ -2122,6 +2165,11 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         int error = sandbox_file_access(files, KERNEL_DARWIN_SANDBOX_IOCTL, fd);
         if (error) return error;
     }
+    if (resource->ops && resource->ops->ioctl_guest) {
+        GuestFileDescription *description = guest_fd_acquire(files->table, fd);
+        return description ? device_ioctl(description, memory, request, args[2]) : -LINUX_EBADF;
+    }
+    if (kernel_ashmem_file(resource)) return kernel_ashmem_ioctl(resource, memory, request, args[2]);
     if (kernel_camera_file(resource)) return kernel_camera_ioctl(resource, memory, request, args[2]);
     if (kernel_audio_file(resource)) return kernel_audio_ioctl(resource, memory, request, args[2]);
     if (kernel_gpu_file(resource)) {
@@ -2204,11 +2252,9 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
 
 // ---- Extended attributes ------------------------------------------------------------------------
 
-enum { XATTR_NAME_MAX = 255, XATTR_SIZE_MAX = 65536, XATTR_CREATE = 1, XATTR_REPLACE = 2 };
-
 // The file an xattr call names (args[0] and args[5], KFILE_XATTR_*). A descriptor is named by the
 // path its mount describes it by (KernelFsOps.describe_file): one no mount describes has none.
-static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], int resolve_target,
+static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
                       KernelPath *path, int *nofollow) {
     char name[KERNEL_PATH_MAX];
     int error;
@@ -2221,7 +2267,7 @@ static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint6
     } else if ((error = guest_copy_string(memory, args[0], name, sizeof(name)))) {
         return error;
     }
-    unsigned flags = resolve_target && !*nofollow ? KERNEL_PATH_FOLLOW : 0;
+    unsigned flags = *nofollow ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW;
     return kernel_path_resolve(files, KERNEL_AT_FDCWD, name, flags, path);
 }
 
@@ -2257,21 +2303,22 @@ static int64_t get_path_xattr(KernelFiles *files, const KernelPath *path, const 
 }
 
 static int xattr_name(const GuestMemory *memory, uint64_t address, char *out) {
-    int error = guest_copy_string(memory, address, out, XATTR_NAME_MAX + 1);
+    int error = guest_copy_string(memory, address, out, KXATTR_NAME_MAX + 1);
     if (error == -LINUX_ENAMETOOLONG || (!error && !*out)) return -LINUX_ERANGE;
     return error;
 }
 
 static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6]) {
-    char name[XATTR_NAME_MAX + 1] = "";
+    char name[KXATTR_NAME_MAX + 1] = "";
     int error = op == KFILE_LISTXATTR ? 0 : xattr_name(memory, args[1], name);
     if (error) return error;
     // Where the value or list goes or comes from, and its size.
     uint64_t address = op == KFILE_LISTXATTR ? args[1] : args[2];
     size_t size = (size_t)(op == KFILE_LISTXATTR ? args[2] : args[3]);
-    if (op == KFILE_SETXATTR && size > XATTR_SIZE_MAX) return -LINUX_E2BIG;
-    if (op == KFILE_SETXATTR && (args[4] & ~(uint64_t)(XATTR_CREATE | XATTR_REPLACE))) return -LINUX_EINVAL;
-    if (op != KFILE_SETXATTR && size > XATTR_SIZE_MAX) size = XATTR_SIZE_MAX;
+    if (op == KFILE_SETXATTR && size > KXATTR_VALUE_MAX) return -LINUX_E2BIG;
+    if (op == KFILE_SETXATTR && (args[4] & ~(uint64_t)(KXATTR_CREATE | KXATTR_REPLACE)))
+        return -LINUX_EINVAL;
+    if (op != KFILE_SETXATTR && size > KXATTR_VALUE_MAX) size = KXATTR_VALUE_MAX;
     unsigned char *buffer = op == KFILE_REMOVEXATTR ? NULL : malloc(size ? size : 1);
     if (op != KFILE_REMOVEXATTR && !buffer) return -LINUX_ENOMEM;
     if (op == KFILE_SETXATTR && size && get(memory, address, buffer, size)) {
@@ -2284,19 +2331,6 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
         return op == KFILE_GETXATTR ? -LINUX_ENODATA : -LINUX_EPERM;
     }
     int64_t result;
-    if (op == KFILE_GETXATTR && args[5] == KFILE_XATTR_FD) {
-        const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
-        if (!file) {
-            result = -LINUX_EBADF;
-            goto finish;
-        }
-        if (file->ops && file->ops->getxattr) {
-            result = get_open_xattr(files, file, name, buffer, size);
-            goto finish;
-        }
-        result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_READ_XATTR, file, NULL, name);
-        if (result) goto finish;
-    }
     const int writing = op == KFILE_SETXATTR || op == KFILE_REMOVEXATTR;
     const int restricted = writing && sandbox_named_path_access(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, NULL, 0, name);
     const int restricted_list = op == KFILE_LISTXATTR && sandbox_path_access(KERNEL_DARWIN_SANDBOX_READ_XATTR, NULL, 0);
@@ -2304,10 +2338,31 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
     const int acl = writing && (!strcmp(name, "com.apple.system.Security") ||
         !strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default"));
     const int restricted_acl = acl && sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_ACL, NULL, 0);
+    if (args[5] == KFILE_XATTR_FD) {
+        const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
+        if (!file) {
+            result = -LINUX_EBADF;
+            goto finish;
+        }
+        if (op == KFILE_GETXATTR && file->ops && file->ops->getxattr) {
+            result = get_open_xattr(files, file, name, buffer, size);
+            goto finish;
+        }
+        result = sandbox_open_file_access(files, writing ? KERNEL_DARWIN_SANDBOX_WRITE_XATTR
+                                                         : KERNEL_DARWIN_SANDBOX_READ_XATTR, file, NULL, name);
+        if (!result && restricted_acl)
+            result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_ACL, file, NULL, NULL);
+        if (result) goto finish;
+        if (file->ops && file->ops->xattr) {
+            KernelXattrOperation operation = op == KFILE_SETXATTR ? KXATTR_SET : op == KFILE_GETXATTR ? KXATTR_GET
+                                           : op == KFILE_LISTXATTR ? KXATTR_LIST : KXATTR_REMOVE;
+            result = file->ops->xattr(file->metadata, operation, name, buffer, size, (unsigned)args[4]);
+            goto finish;
+        }
+    }
     KernelPath path;
     int nofollow;
-    error = xattr_file(files, memory, args, op == KFILE_GETXATTR || restricted || restricted_acl || restricted_list,
-                       &path, &nofollow);
+    error = xattr_file(files, memory, args, &path, &nofollow);
     if (error) {
         free(buffer);
         return error;

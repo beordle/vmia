@@ -51,6 +51,8 @@ static struct {
     int diagnostic_fd;
     // Guest processes in this host process (start_inprocess).
     KernelInprocess inprocess;
+    GuestAbi subpage_abi;
+    DarwinGuestEngine subpage_engine;
 } execution;
 
 static int report(const char *what) {
@@ -78,6 +80,14 @@ const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes
 // host's own memory. A restore goes in the reservation. A window is snapshotted as the reservation is: a snapshot records
 // guest addresses, and restores in either where its mappings fit. NULL, or why the memory is not.
 static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *window, int restoring, int snapshots) {
+    if (debug_option("aarch64-4k")) {
+        if (!hv_aarch64_selected()) return "--debug aarch64-4k requires --engine hv";
+        if (restoring) return "restoring a 4 KiB HV guest is not supported";
+        if (window->kind != WINDOW_SETTING_NONE) return "--debug aarch64-4k selects its own guest window";
+        int error = darwin_space_init_subpages(space);
+        if (error) return "cannot create the 4 KiB guest address space";
+        return NULL;
+    }
     size_t page = guest_abi_aarch64.page_size;
     int error;
     switch (window->kind) {
@@ -164,9 +174,20 @@ int darwin_worker_main(const WorkerStart *start) {
     darwin_guest_thread_enter(&main_thread);
     aarch64_guest_set_diagnostics(execution.diagnostic_fd, execution.trace);
     const DarwinGuestEngine *guest_engine = hv_aarch64_selected() ? &hv_aarch64_guest_engine : &aarch64_guest_engine;
+    if (execution.space.kind == DARWIN_SPACE_SUBPAGES) {
+        execution.subpage_abi = guest_abi_aarch64;
+        execution.subpage_abi.page_size = execution.space.memory.page_size;
+        execution.subpage_engine = *guest_engine;
+        execution.subpage_engine.abi = &execution.subpage_abi;
+        guest_engine = &execution.subpage_engine;
+    }
     if (darwin_guest_init(&execution.space.memory, &execution.space, execution.broker, guest_engine,
                           restoring))
         return report("cannot initialize guest descriptors");
+    if (execution.space.kind == DARWIN_SPACE_SUBPAGES) {
+        snapshots = 0;
+        darwin_space_randomize(&execution.space, darwin_guest_process()->instance);
+    }
     int boot_darwin = getenv("ELFRUN_DARWIN_INIT") != NULL;
     if (!restoring) {
         KernelProcess *process = darwin_guest_process();

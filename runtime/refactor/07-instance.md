@@ -284,6 +284,10 @@ working directory through the same procfs mount as its parent.
   and samples live CPU counters. The broker publishes the terminal status after host death.
   Core keeps the larger user and system counters from the worker and broker samples so a late
   host query that undercounts cannot replace the earlier sample.
+- macOS assigns PID 1 to the initial worker. A subsequent `vmia exec` uses
+  `KERNEL_PID_MAX + host PID` so native PID wrap cannot alias a guest thread
+  that only the shared allocator knows about. Only snapshot restore may bind
+  a replacement worker to an existing shared PID.
 - macOS: native fork normally uses the host PID as the guest PID. A vfork exec handoff
   keeps the allocated guest PID. The supervisor registers the host identity of an
   authenticated worker's direct child. Ordinary waits and SIGCHLD use the native child.

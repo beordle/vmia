@@ -13,6 +13,9 @@
 //   fuse orphan DIRECTORY
 //              mounts at DIRECTORY, kills the daemon, prints "orphan mounted" and waits 20
 //              seconds: a snapshot taken meanwhile is refused.
+//   fuse bind PARENT
+//              recursively binds a tmpfs directory containing a FUSE mount, then checks that
+//              the copied mount remains usable after the source mounts are removed.
 //
 // The daemon writes "daemon ..." lines and the client "client ..." lines; the program prints
 // PASSED when every check held.
@@ -750,9 +753,48 @@ static int orphan(const char *directory) {
     return failures ? 1 : 0;
 }
 
+static int recursive_bind(const char *parent) {
+    snprintf(point, sizeof(point), "%s/fuse-test-XXXXXX", parent);
+    CHECK(mkdtemp(point) != NULL);
+    snprintf(backing_path, sizeof(backing_path), "%s.backing", point);
+    pid_t daemon = start_daemon();
+    char source[64], target[64], child[96], copy[96], file[112];
+    snprintf(source, sizeof(source), "%s/fuse-source-XXXXXX", parent);
+    snprintf(target, sizeof(target), "%s/fuse-target-XXXXXX", parent);
+    CHECK(mkdtemp(source) != NULL && mkdtemp(target) != NULL);
+    snprintf(child, sizeof(child), "%s/emulated", source);
+    snprintf(copy, sizeof(copy), "%s/emulated", target);
+    CHECK(mount("tmpfs", source, "tmpfs", 0, "mode=755") == 0);
+    CHECK(mkdir(child, 0755) == 0 && mkdir(copy, 0755) == 0);
+    CHECK(mount(point, child, NULL, MS_BIND, NULL) == 0);
+    CHECK(mount(source, target, NULL, MS_BIND | MS_REC, NULL) == 0);
+    struct statfs original, copied;
+    CHECK(statfs(point, &original) == 0 && statfs(copy, &copied) == 0 &&
+          original.f_type == 0x65735546 && copied.f_type == original.f_type);
+    snprintf(file, sizeof(file), "%s/note", copy);
+    int fd = open(file, O_CREAT | O_RDWR, 0600);
+    CHECK(fd >= 0 && write(fd, "bind", 4) == 4);
+    CHECK(umount2(child, 0) == 0 && umount2(point, 0) == 0);
+    char text[8] = {0};
+    CHECK(pread(fd, text, 4, 0) == 4 && !strcmp(text, "bind"));
+    CHECK(close(fd) == 0);
+    CHECK(statfs(copy, &copied) == 0 && copied.f_type == original.f_type);
+    CHECK(umount2(target, MNT_DETACH) == 0);
+    CHECK(rmdir(child) == 0);
+    CHECK(umount2(source, 0) == 0);
+    int status;
+    CHECK(waitpid(daemon, &status, 0) == daemon && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(rmdir(copy) == 0 && rmdir(source) == 0 &&
+          rmdir(target) == 0 && rmdir(point) == 0);
+    unlink(backing_path);
+    printf("%s\n", failures ? "FAILED" : "PASSED");
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc == 3 && !strcmp(argv[1], "orphan")) return orphan(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "bind")) return recursive_bind(argv[2]);
     if (argc < 2 || argc > 3 || strcmp(argv[1], "all")) {
         fprintf(stderr, "usage: fuse all [PARENT] | fuse orphan DIRECTORY\n");
         return 2;

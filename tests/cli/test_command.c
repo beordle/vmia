@@ -278,6 +278,7 @@ static void test_settings(void) {
     Line line = parse("run", "--cpu", "x86-64-v3", "--insn-policy=cpuid=emulate,rdtsc=emulate", "--egress",
                       "socks5://127.0.0.1:1080", "--dns", "*.ads.example nxdomain", "-p", "8080:80", "-p",
                       "127.0.0.1:5353:53/udp", "--user", "1000:1000", "--allow-setuid", "--platform", "linux/amd64",
+                      "--record", "/tmp/run.vmtrace", "--record-full", "--record-tid", "42",
                       "--trace=fs,net", "--debug", "shadow-stats", "--debug", "shadow-banks=4", "--gui", "--audio",
                       "--serial", "COM7", "/dev/ttyUSB0", "--sandbox", "none", "-w", "/work", "-e", "A=1", "-e", "HOME",
                       "--env-host", "alpine", NULL);
@@ -293,6 +294,11 @@ static void test_settings(void) {
     CHECK(spec->allow_setuid && spec->audio && spec->env_host);
     CHECK_STR(spec->platform, "linux/amd64");
     CHECK_STR(spec->trace, "fs,net");
+    CHECK_STR(spec->record, "/tmp/run.vmtrace");
+    CHECK_EQ(spec->record_full, 1);
+    CHECK_EQ(spec->record_tid, 42);
+    CHECK_REFUSED(parse("run", "--record", "relative", "image", NULL), "absolute path");
+    CHECK_REFUSED(parse("run", "--record-tid", "0", "image", NULL), "TID");
     CHECK_EQ(spec->debug.count, 2);
     CHECK_STR(spec->gui, "");
     CHECK_EQ(spec->serial_count, 1);

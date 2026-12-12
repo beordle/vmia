@@ -24,6 +24,9 @@
 // flags, and its UID and GID extents. Version 0 and 1 tasks start in the initial namespace.
 // Version 4 adds the instance's Darwin boot salt, hostname and task login names.
 // Version 5 adds the instance's Darwin Jetsam properties path.
+// Version 9 appends oom_score_adj and its unprivileged floor to each record,
+// each encoded as u16(value + 1000). Older records start at zero.
+// Resident bytes belong to the current mappings and are recomputed on demand.
 //
 // Version 0 was the table's memory as it was (KernelPidTable with its magic, version and size),
 // which two builds laid out differently: table version 2, with 104-byte records and no credentials
@@ -41,7 +44,7 @@
 
 // Version 8 appends registered Darwin app container paths and canonical owners.
 // No executable trust is restored with the directory restrictions.
-enum { SNAPSHOT_PROCESS_TABLE_VERSION = 8 };
+enum { SNAPSHOT_PROCESS_TABLE_VERSION = 9 };
 
 // Tables that have never held a user namespace can still be read by a version 1 worker.
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table);

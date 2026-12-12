@@ -132,6 +132,7 @@ static void test_auxv(void) {
     enum { AT_MINSIGSTKSZ = 51 };
     unsigned char *storage = calloc(1, 8192);
     GuestRegion stack = {.start = {0x7f0000000000}, .size = 8192, .permissions = GUEST_READ | GUEST_WRITE};
+    GuestMemory memory = {.stack = stack, .page_size = 4096};
     ElfImage image;
     memset(&image, 0, sizeof(image));
     unsigned char random[16] = {0};
@@ -141,9 +142,10 @@ static void test_auxv(void) {
     GuestCpuAux aux;
     guest_cpu_auxv(&v3, &aux);
     GuestAddress sp;
-    CHECK_EQ(guest_initial_stack(&image, stack, storage, 4096, (GuestAddress){0}, (GuestAddress){0}, &aux, random,
+    CHECK_EQ(guest_initial_stack(&image, &memory, storage, (GuestAddress){0}, (GuestAddress){0}, &aux, random,
                                  "/program", 1, argv, 0, envp, &sp),
              0);
+    CHECK_EQ(memory.start_stack.value, sp.value);
     const uint64_t *words = (const uint64_t *)(storage + (sp.value - stack.start.value));
     words += 1 + 1 + 1 + 1; // argc, argv[0], NULL, envp's NULL
     uint64_t found = 0;
