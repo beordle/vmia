@@ -11,11 +11,13 @@ struct Instance;
 #define HOST_BINDER_NODES 1024
 #define HOST_BINDER_REFS 4096
 #define HOST_BINDER_EVENTS 2048
-#define HOST_BINDER_TRANSACTIONS 256
+#define HOST_BINDER_TRANSACTIONS 4096
 #define HOST_BINDER_PAYLOAD (256 * 1024)
 #define HOST_BINDER_FDS 64
 #define HOST_BINDER_THREADS 1024
 #endif
+#define HOST_BINDER_ARENA_BLOCK 4096
+#define HOST_BINDER_ARENA_BYTES (HOST_BINDER_PAYLOAD * (HOST_BINDER_TRANSACTIONS < 256 ? HOST_BINDER_TRANSACTIONS : 256))
 #ifndef HOST_BINDER_TRACE_EVENTS
 #define HOST_BINDER_TRACE_EVENTS 8192
 #endif
@@ -55,13 +57,14 @@ typedef struct {
     uint64_t cookie, pointer;
     uint32_t flags, object_flags;
     uint32_t max_threads, requested_threads, started_threads;
+    uint32_t mapped_size, async_used, buffer_hint;
 } KernelBinderProc;
 
 typedef struct {
     uint32_t owner;
     uint32_t flags;
     uint64_t pointer, cookie;
-    uint32_t strong_refs, weak_refs;
+    uint32_t strong_refs, weak_refs, async_live;
     uint32_t notices;
     int32_t notice_tid;
     uint64_t notice_sequence;
@@ -95,11 +98,12 @@ typedef struct {
     uint32_t code, flags, node, sender_uid;
     uint32_t data_size, offsets_size, extra_size, buffer_offset;
     uint32_t response_to, translated_objects;
-    uint8_t state, one_way, buffer_live, fd_count;
+    uint8_t state, one_way, buffer_live, buffer_reserved, fd_count;
     uint8_t target_held;
+    uint16_t payload_blocks;
+    uint32_t payload_block, async_charge;
     uint64_t sequence;
     KernelBinderFd fds[KERNEL_BINDER_FDS];
-    unsigned char payload[KERNEL_BINDER_PAYLOAD];
 } KernelBinderTransaction;
 
 typedef struct {
@@ -129,7 +133,11 @@ typedef struct {
     KernelBinderDeath deaths[KERNEL_BINDER_REFS];
     KernelBinderEvent events[KERNEL_BINDER_EVENTS];
     KernelBinderThread threads[KERNEL_BINDER_THREADS];
+    uint64_t transaction_live[(KERNEL_BINDER_TRANSACTIONS + 63) / 64];
     KernelBinderTransaction transactions[KERNEL_BINDER_TRANSACTIONS];
+    uint32_t payload_hint;
+    uint8_t payload_used[HOST_BINDER_ARENA_BYTES / HOST_BINDER_ARENA_BLOCK];
+    unsigned char payloads[HOST_BINDER_ARENA_BYTES];
     uint64_t trace_next;
     uint8_t trace_enabled;
     uint64_t trace_counts[KERNEL_BINDER_TRACE_FAIL + 1];

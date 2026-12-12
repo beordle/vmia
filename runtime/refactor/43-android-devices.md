@@ -4,13 +4,13 @@ devfs 提供 `/dev/ashmem`、`/dev/binder`、`/dev/hwbinder` 和 `/dev/vndbinder
 
 ashmem 在 tmpfs 的匿名 inode 上保存区域大小、名称和保护掩码。每次打开新区域，复制描述符或传递 FD 时共享原有的区域。映射保留第一次创建时允许的访问权限，已有的可写映射可以继续写。支持 pin、unpin 和管理员显式清除未 pin 的页。尚未接宿主内存压力回收。
 
-Binder 的三个 context 分开注册 context manager。每个打开文件对应一份事务缓冲区和实例内的 endpoint。工作进程通过实例共享表投递事务和通知，接收方把数据写入自己的缓冲区，guest 以只读映射访问。实现覆盖 64 位协议、同步调用及回复、单向调用、标准 Binder 对象和句柄转换、FD 传递、节点强弱引用、死亡通知及 looper 线程池扩展。FD 复用 tmpfs 与实例内 pipe 的描述符传递、实例 broker 的句柄保留，也可转交实例内的 Unix socket 端点。事务池目前限制为 256 笔，每笔最多 256 KiB；回复缓冲区在接收方发送 `BC_FREE_BUFFER` 前保留。scatter-gather 支持间接缓冲区、父缓冲区指针修正及 FD 数组。SELinux transaction context、binderfs 和活动设备的快照恢复尚未支持。
+Binder 的三个 context 分开注册 context manager。每个打开文件对应一份事务缓冲区和实例内的 endpoint。工作进程通过实例共享表投递事务和通知，接收方把数据写入自己的缓冲区，guest 以只读映射访问。实现覆盖 64 位协议、同步调用及回复、单向调用、标准 Binder 对象和句柄转换、FD 传递、节点强弱引用、死亡通知及 looper 线程池扩展。FD 复用 tmpfs 与实例内 pipe 的描述符传递、实例 broker 的句柄保留，也可转交实例内的 Unix socket 端点。事务描述符池有 4096 个槽，Parcel 数据使用独立的 64 MiB 共享区，单笔最多 256 KiB。投递时即在目标进程的映射中预留缓冲区；单向事务占用目标映射的一半作为配额，含缓冲区元数据，直至接收方发送 `BC_FREE_BUFFER` 才释放。scatter-gather 支持间接缓冲区、父缓冲区指针修正及 FD 数组。SELinux transaction context、binderfs 和活动设备的快照恢复尚未支持。
 
 节点的强弱引用分别计数。导出 Binder 对象时，节点通知固定投递到导出线程的待办队列；读取先清该线程队列，再读进程队列。仍被持有的强弱引用对应的 `BR_INCREFS`、`BR_ACQUIRE` 会先于同一导出线程的事务完成通知交给用户态；若最后一个强引用在通知送达前释放，Linux 会合并这次尚未送达的获取与释放。`BC_INCREFS_DONE` 和 `BC_ACQUIRE_DONE` 才撤销已送达通知阶段的引用保护。事务缓冲区持有翻译后的对象和目标节点引用，`BC_FREE_BUFFER` 或失败回滚时才释放。进程死亡按目标句柄投递 `BR_DEAD_BINDER`；清除通知若与死亡通知交错，则等 `BC_DEAD_BINDER_DONE` 后投递 `BR_CLEAR_DEATH_NOTIFICATION_DONE`。`tests/android/devices.c` 检查多对象顺序、完成通知、引用释放、失败回滚、死亡通知及线程池扩展。引用生命周期和通知队列对照 [Linux Binder 驱动](https://android.googlesource.com/kernel/common/+/refs/heads/android-mainline/drivers/android/binder.c)。
 
 ## Binder 跟踪
 
-`/proc/binder/stats` 的 `total_*` 计数不会随环形记录覆写而清零。`tx_states` 显示排队、已投递、已回复及仍被接收方持有缓冲区的事务数。
+`/proc/binder/stats` 的 `total_*` 计数不会随环形记录覆写而清零。`tx_states` 显示排队、已投递、已回复及仍被接收方持有缓冲区的事务数；`allocator` 显示目标映射预留、单向配额及共享 Parcel 页的占用。
 `active_tx` 行保留实例事务槽中的来源、目标、状态、目标线程和回复关联，可用于在事件停止后查等待链。
 
 运行时加 `--trace=binder`，可在 guest 中读取 `/proc/binder/trace` 和 `/proc/binder/stats`。前者是实例共享的 8192 条环形记录，按 `seq` 排序，跨 worker 记录 open、close、事务排队和投递、回复、缓冲区释放、引用和死亡通知、等待及失败路径；覆写条数见 `overwritten`。等待事件每轮实际工作只记录一次，避免无工作唤醒覆盖有用的事务事件。后者显示实例池用量、各 context manager 的等待线程和排队事务，以及跨进程唤醒门铃计数。跟踪默认关闭，不保存 Parcel 内容。`tx` 是事务序号，`wire` 是已识别的 `BC_*` 或 `BR_*` 命令。通知事件中的 `ptr`、`cookie` 是 guest Binder 对象身份值；事务排队显示数据及偏移表字节数，引用事件显示强弱引用计数；写入命令失败时它们分别显示命令游标和写缓冲区大小；`result` 在失败事件中是负 errno，在事务投递事件中是 `BR_*` 命令的整数值。读取的是打开文件时的快照，因此应在故障发生后重新打开。`VMIA_ANDROID_TRACE=1 sh tests/android/run_redroid_hv.sh BUILD_DIR/vmia REDROID_ROOTFS` 会启用跟踪，并在脚本状态目录中保存 `binder-trace.log` 与 `binder-stats.log`。
@@ -42,10 +42,15 @@ bind 支持 immutable 启动挂载和实例共享 tmpfs 里的目录。tmpfs bin
 阻塞的 `BINDER_WRITE_READ` 被信号打断时，`BR_NOOP` 虽已写入读取缓冲区，但 Linux 不推进
 `read_consumed`。VMIA 在错误返回及内部停放时恢复读取前的计数；ARM64 HV 和 shadow
 的中断回归验证了 `EINTR` 与零计数。此前跟踪显示 SurfaceFlinger 的单向事务积压占满
-全局事务槽，令 servicemanager 的无关回复失败；事务存储仍需按目标进程资源隔离。
+全局事务槽，令 servicemanager 的无关回复失败。独立的 Parcel 区和目标进程单向配额
+让忙碌的 hwbinder 接收方不能耗尽 `/dev/binder` 的事务描述符；`binder_isolation.c`
+以 700 笔未读取的单向事务和另一 context 的同步往返验证了这一点；还检查无效回复
+会通知原调用者并结束等待。旧实现会在后一场景中一直等待。
 
 macOS 原生 HV 的阻塞 FUSE 读现在停放 guest 线程，不会长期占住有限的宿主 vCPU worker。跨进程 channel 事件会通知目标 worker 的调度器重新检查被停放的字等待。ReDroid 启动时曾观测到 64 个 Binder 事务槽全部占用，其中多数是接收方尚未释放的回复缓冲区，因此扩大了实例事务池；这不改变回复缓冲区的释放时机。
 
 ARM64 Linux 和 Apple Silicon macOS 的设备测试已通过。ARM64 Linux 使用 ReDroid 10 的原装 Bionic、`servicemanager` 和 `service list` 成功完成一次跨进程查询。验证镜像的 OCI manifest 是 `sha256:f41e76f39b5e6343a1608a1c76b117e2f3469f60db068bf8db9b5b6c808724cc`。
 
 原始镜像在 ARM64 Linux 的 VMIA 中已完成属性区初始化并创建 `/dev/socket/property_service`。macOS 原生 HV 用 4 KiB guest 页，通过了单页权限、固定地址替换、共享映射、多个并行子进程及 exec 地址随机化测试。Apple Silicon 上的 ReDroid 10 ARM64 使用 `zygote64`、软件图形栈及兼容的初始 API 级别配置，在原生 HV 中启动到客体 `getprop sys.boot_completed` 返回 `1`；脚本复读第二次仍为 `1`。可用 `sh tests/android/run_redroid_hv.sh BUILD_DIR/vmia REDROID_ROOTFS` 重现，脚本在 APFS 克隆副本中调整启动属性，并把每次客体 `getprop` 结果写到输出的临时目录。原镜像的 32 位 `app_process32` 在 AArch64 worker 上报 `ENOEXEC`，因此这次验证只启用了 64 位 zygote。当前验证不覆盖 32 位 Android 应用。
+
+图形界面尚未验证成功：实际 `screencap` 得到 720×1280 纯黑图像，用户 0 为 `RUNNING_LOCKED`。ReDroid 10 的 OMX HAL 和 `mediaserver` 都是 32 位 ARM 可执行文件，当前 Apple Silicon HV 的 64 位 guest 路径无法执行。SystemUI 等待 `media.player` 并触发 ANR。启动脚本仅在克隆的 `/system/lib64/android.hardware.media.omx@1.0.so` 中把 `IOmxStore::getService` 的重试参数改为 false，令已有的缺失服务处理返回，避免该等待永久阻塞；这不提供 OMX 或 `media.player`。脚本也在克隆的 vold 中恢复 SIGCHLD 的正常处理，以便 FUSE helper 可以被回收。两处补丁都检查原始指令字节，不能匹配时立即失败；原镜像保持不变。
