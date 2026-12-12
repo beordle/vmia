@@ -48,7 +48,7 @@ def check_metal(vm, work, runtime, child, env, icon_first, auto_device):
     subprocess.run(args, env=env, check=True, timeout=240)
 
 
-def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first=False, auto_device=False):
+def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first=False, auto_device=False, hid_only=False):
     env = dict(os.environ, VMIA_HOME=str(work), VMIA_DARWIN_HOST_GPU="0")
     udid = str(uuid.uuid4()).upper()
     # Let boot-ios discover the installed runtime and generate its plists. --debug
@@ -126,6 +126,17 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
         print("iOS Metal: IconServices rendered through remote IOSurface")
         return
 
+    args = common.copy()
+    for key in ("DYLD_ROOT_PATH", "DYLD_SHARED_CACHE_DIR", "DYLD_SHARED_REGION"):
+        args += ["-e", f"{key}={child[key]}"]
+    args += ["-e", "IOSURFACE_REMOTE_EMULATED=1", "-e", "XPC_NULL_BOOTSTRAP=1"]
+    if hid_only:
+        if not child["SIMULATOR_RUNTIME_VERSION"].startswith("26."):
+            print("SKIP HID: test targets the iOS 26 wire format")
+            return
+        check_hid(vm, work, env, child, args, startup_timeout, settings_viewport=True)
+        return
+
     client = clients / "client"
     source = Path(__file__).with_name("fixtures") / "ios_framebuffer.m"
     subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-O2", "-Wall", "-Wextra",
@@ -134,10 +145,6 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
                     "CoreGraphics", "-o", client], check=True)
     screenshot = work / "frame.png"
     env["VMIA_GUI_DUMP_PNG"] = str(screenshot)
-    args = common.copy()
-    for key in ("DYLD_ROOT_PATH", "DYLD_SHARED_CACHE_DIR", "DYLD_SHARED_REGION"):
-        args += ["-e", f"{key}={child[key]}"]
-    args += ["-e", "IOSURFACE_REMOTE_EMULATED=1", "-e", "XPC_NULL_BOOTSTRAP=1"]
     fb_args = args + [client, child["SIMULATOR_FRAMEBUFFER_FRAMEWORK"], screenshot]
     with subprocess.Popen(fb_args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.PIPE, text=True, env=env) as proc:
@@ -158,6 +165,24 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
         print("SKIP HID and remote IOSurface: test targets the iOS 26 wire format")
         return
 
+    check_hid(vm, work, env, child, args, startup_timeout)
+
+    # Load just the service and writer. The writer spawns a reader, then presents
+    # only after that process finds the same surface and verifies every pixel.
+    sfb = data / "Library/Logs/sfb.log"
+    sfb.unlink()
+    job = dict(Label="com.vmia.test", RunAtLoad=True,
+               ProgramArguments=["/Tests/client", child["SIMULATOR_FRAMEBUFFER_FRAMEWORK"],
+                                 str(screenshot), "/vmia-ios/Tests/client"])
+    run_remote(vm, work, env, config, common, job, startup_timeout, present=True)
+    assert screenshot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert "320x640 kr_begin=0 kr_end=0" in sfb.read_text()
+    print("iOS framebuffer: remote IOSurface shared pixels and host presentation passed")
+
+
+def check_hid(vm, work, env, child, args, startup_timeout, *, settings_viewport=False):
+    clients = work / "clients"
+    source = Path(__file__).with_name("fixtures") / "ios_hid.m"
     swipe = work / "swipe"
     runtime_dir = source.resolve().parents[3] / "runtime"
     subprocess.run(["xcrun", "clang", "-O2", "-Wall", "-Wextra", "-Werror", "-I", runtime_dir,
@@ -167,7 +192,8 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
     ready = work / "hid-ready"
     subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-O2", "-Wall", "-Wextra",
                     "-Werror", "-fobjc-arc", "-target", "arm64-apple-ios18.0-simulator",
-                    source.with_name("ios_hid.m"), "-framework", "Foundation", "-Wl,-export_dynamic",
+                    f"-DVMIA_TEST_SETTINGS_VIEWPORT={int(settings_viewport)}",
+                    source, "-framework", "Foundation", "-Wl,-export_dynamic",
                     "-o", hid], check=True)
     bundle = Path(child["SIMULATOR_HID_SYSTEM_MANAGER"])
     hid_args = args + [hid, bundle / "Contents/MacOS/VMIASimHID", ready]
@@ -188,7 +214,7 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
                 for x in (100, 730):
                     subprocess.run([vm, "trace-darwin", "hid", control,
                                     "click", str(x), "180"], env=env, check=True, timeout=5)
-                for direction in ("left", "right", "taps", "taps", "taps"):
+                for direction in ("left", "right", "taps", "taps", "taps", "edge"):
                     time.sleep(0.1)
                     subprocess.run([swipe, control, direction], env=env, check=True, timeout=5)
             _, log = proc.communicate(timeout=15)
@@ -198,19 +224,9 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
                 proc.kill()
     if proc.returncode or not ready.exists():
         raise RuntimeError(f"simulator touch failed (exit {proc.returncode})\n{log}")
-    print("iOS HID: virtual touchscreen, pillarbox rejection, mapped click, both swipes and six rapid tap pairs passed")
-
-    # Load just the service and writer. The writer spawns a reader, then presents
-    # only after that process finds the same surface and verifies every pixel.
-    sfb = data / "Library/Logs/sfb.log"
-    sfb.unlink()
-    job = dict(Label="com.vmia.test", RunAtLoad=True,
-               ProgramArguments=["/Tests/client", child["SIMULATOR_FRAMEBUFFER_FRAMEWORK"],
-                                 str(screenshot), "/vmia-ios/Tests/client"])
-    run_remote(vm, work, env, config, common, job, startup_timeout, present=True)
-    assert screenshot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-    assert "320x640 kr_begin=0 kr_end=0" in sfb.read_text()
-    print("iOS framebuffer: remote IOSurface shared pixels and host presentation passed")
+    screen = "1179x2556" if settings_viewport else "320x640"
+    print(f"iOS HID {screen}: virtual touchscreen, pillarbox rejection, mapped click, "
+          "page swipes, six rapid tap pairs and edge swipe passed")
 
 
 def run_remote(vm, work, env, config, common, job, startup_timeout, *, present):
@@ -271,6 +287,7 @@ if __name__ == "__main__":
     parser.add_argument("vmia", type=Path)
     parser.add_argument("--cache", type=Path, help="use this boot-ios simulator cache directory")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--hid-only", action="store_true", help="run the touch client without launchd or framebuffer probes")
     mode.add_argument("--remote-metal", action="store_true", help="test IconServices with the IOSurface service")
     mode.add_argument("--metal-only", action="store_true", help="test CoreUI rendering without starting a viewer")
     parser.add_argument("--icon-first", action="store_true", help="load IconServices first and draw icons before UIKit")
@@ -286,4 +303,4 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory(prefix="vmia-fb-", dir="/private/tmp") as directory:
             check(binary, Path(directory), args.cache.resolve() if args.cache else None,
-                  args.metal_only, args.remote_metal, args.icon_first, args.auto_device)
+                  args.metal_only, args.remote_metal, args.icon_first, args.auto_device, args.hid_only)

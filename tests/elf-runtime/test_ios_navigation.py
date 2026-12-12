@@ -91,6 +91,22 @@ class SettingsNavigationTest(unittest.TestCase):
         self.frames[4] = self.root
         self.compare()
 
+    def test_swipe_recovery_does_not_hide_second_tap_failure(self):
+        self.frames[4] = self.general
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaisesRegex(
+                ValueError, "back 2: expected Settings, observed General"):
+            check(self.frames, after_swipe=self.root)
+        self.assertIn("swipe restored Settings after the failed tap", output.getvalue())
+        with self.assertRaises(ValueError) as result:
+            self.compare(after_swipe=self.general)
+        self.assertIn("back 2: expected Settings", str(result.exception))
+        self.assertIn("swipe: expected Settings", str(result.exception))
+
+    def test_extra_swipe_requires_failed_tap(self):
+        with self.assertRaisesRegex(ValueError, "swipe requires a separate failed tap"):
+            self.compare(after_swipe=self.root)
+
     def test_reversed_references(self):
         with self.assertRaisesRegex(ValueError, "start: expected Settings"):
             self.frames = [self.general, self.root, self.general, self.root, self.general]

@@ -946,6 +946,10 @@ check_I() {
             fail I "iOS Settings navigation captures"
             return
         fi
+        if ! python3 -B "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --hid-only; then
+            fail I "iOS Settings viewport and edge swipe"
+            return
+        fi
         if ! python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm"; then
             fail I "iOS Simulator framebuffer"
             return

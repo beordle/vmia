@@ -18,14 +18,20 @@ int main(int argc, char **argv) {
         close(control);
         return 0;
     }
-    if (strcmp(argv[2], "left") && strcmp(argv[2], "right")) return 1;
     int left = !strcmp(argv[2], "left");
+    int edge = !strcmp(argv[2], "edge");
+    if (!left && !edge && strcmp(argv[2], "right")) return 1;
+    // The default 1179x2556 screen starts at x=474. The SpringBoard
+    // page swipe starts too far inside for a navigation edge gesture.
+    int start = edge ? 477 : (left ? 745 : 537);
+    int end = edge ? 733 : (left ? 537 : 745);
+    int y = (edge ? 360 : 512) * 32767 / 720;
     for (int i = 0; i <= 16; ++i) {
-        int x = left ? 745 - i * 13 : 537 + i * 13;
-        if (darwin_instance_pointer(control, x * 32767 / 1280, 512 * 32767 / 720, 1)) return 3;
+        int x = start + (end - start) * i / 16;
+        if (darwin_instance_pointer(control, x * 32767 / 1280, y, 1)) return 3;
         usleep(i == 0 || i == 16 ? 80000 : 20000);
     }
-    int error = darwin_instance_pointer(control, (left ? 537 : 745) * 32767 / 1280, 512 * 32767 / 720, 0);
+    int error = darwin_instance_pointer(control, end * 32767 / 1280, y, 0);
     close(control);
     usleep(100000);
     return error != 0;

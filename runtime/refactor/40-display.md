@@ -526,6 +526,29 @@ python3 tests/elf-runtime/ios_navigation.py settings.png general.png back.png ge
 如果操作后只有搜索栏消失，页面仍显示通用，返回检查仍然失败。下一次现场验收时
 应在第二次点击返回后单独保存稳定帧，先做页面判定，再尝试边缘滑动并另存结果。
 
+点击返回后仍是通用时，先保存 `back2.png`。再执行独立的边缘手势，等画面稳定后
+另存为 `edge.png`。首页的 `right` 翻页从 x=537 起步，离默认屏幕的左边缘 63 像素。
+`edge` 从 x=477 起步，离左边缘 3 像素，在 y=360 水平滑到 x=733。
+
+```sh
+"$work/swipe" "$control" edge
+# Save the new settled frame as edge.png before running the comparison.
+python3 tests/elf-runtime/ios_navigation.py settings.png general.png back.png general2.png back2.png --after-swipe edge.png --require-icons --require-back-button
+```
+
+脚本单独报告滑动结果。即使滑动恢复首页，第二次点击失败仍使检查失败。若点击后
+没有独立截图，无法区分两个动作，不应把边缘滑动后的截图当作点击结果。
+
+只检查触控时运行下列命令。它不启动 launchd、SpringBoard 或设置，也不验证应用响应。
+
+```sh
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$vm" --hid-only
+```
+
+检查 I 在两种布局中核对客体收到的按下、滑动和抬起。`--hid-only` 使用设置页对应的
+1179×2556 屏幕，显示区域从 x=474 开始，宽 332。常规帧缓冲测试的 320×640 屏幕从
+x=460 开始，宽 360。两种布局都检查完整的左边缘滑动序列和六组进入通用、返回的点击。
+
 ### 7.9 查看器点击的发送结果
 
 `trace-darwin hid CONTROL click X Y` 按顺序发送移动、按下和抬起。控制套接字使用

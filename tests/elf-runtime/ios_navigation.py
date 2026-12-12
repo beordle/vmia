@@ -86,7 +86,7 @@ def difference(a, b):
     return sum(abs(x - y) > 32 for x, y in zip(a.pixels, b.pixels))
 
 
-def check(frames, require_icons=False, require_back_button=False):
+def check(frames, require_icons=False, require_back_button=False, after_swipe=None):
     root, general, back, general2, back2 = frames
     separation = difference(root, general)
     failures = []
@@ -115,6 +115,16 @@ def check(frames, require_icons=False, require_back_button=False):
             print(f"open {number}: Search is visible over General")
             if returned.page == "General" and not returned.search_visible:
                 print(f"back {number}: Search disappeared but General remained")
+    if after_swipe is not None:
+        # A subsequent swipe cannot turn a failed back button into a pass.
+        changed = difference(after_swipe, root)
+        print(f"after swipe: {after_swipe.page}, {changed} changed text-area pixels")
+        if back2.page != "General":
+            failures.append("swipe requires a separate failed tap capture on General")
+        elif after_swipe.page != "Settings" or changed > separation // 4:
+            failures.append(f"swipe: expected Settings, observed {after_swipe.page}")
+        else:
+            print("swipe restored Settings after the failed tap")
     if separation < 3000:
         failures.append("first open did not produce a distinct General page")
     if failures:
@@ -127,11 +137,14 @@ if __name__ == "__main__":
         parser.add_argument(name, type=Path)
     parser.add_argument("--require-icons", action="store_true", help="also reject blank Settings icon slots")
     parser.add_argument("--require-back-button", action="store_true", help="also reject blank back button areas")
+    parser.add_argument("--after-swipe", type=Path,
+                        help="optional separate capture after a failed second tap and a left-edge swipe")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         try:
             paths = (args.settings, args.general, args.back, args.general2, args.back2)
             frames = [capture(path, Path(folder) / f"{i}.bmp") for i, path in enumerate(paths)]
-            check(frames, args.require_icons, args.require_back_button)
+            swiped = capture(args.after_swipe, Path(folder) / "swipe.bmp") if args.after_swipe else None
+            check(frames, args.require_icons, args.require_back_button, swiped)
         except ValueError as error:
             parser.error(str(error))
