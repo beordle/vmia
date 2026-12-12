@@ -544,7 +544,10 @@ static int open_no_links(const DirFs *fs, int dir, const char *path, int flags) 
         if (fd < 0 && errno == ENOSYS) no_openat2 = 1;
     }
 #else
-    int fd = open_at(dir, path, flags | O_NOFOLLOW_ANY, 0);
+    // Darwin rejects O_NOFOLLOW together with O_NOFOLLOW_ANY. The latter
+    // covers the leaf too. Keep the original flags for fs_open_whole's
+    // decision to return a link or ask for a component walk.
+    int fd = open_at(dir, path, (flags & ~O_NOFOLLOW) | O_NOFOLLOW_ANY, 0);
 #endif
     int error = errno;
     if (waits) block_end(fs);

@@ -68,7 +68,7 @@ enum RootfsQuery {
     ROOTFS_GETXATTR_FD, // open file node, attribute name and capacity
     ROOTFS_MEASURE_PLATFORM_CODE, // Apple-signed executable from the lower root
     ROOTFS_VERIFY_PLATFORM_TEXT, // lower-root library descriptor, flags = file offset, mode = length
-    ROOTFS_OVERLAY_STAT, // relative to the merged root, flags = overlay device, mode = ROOTFS_TREE_*
+    ROOTFS_OVERLAY_STAT, // relative to the merged root, flags = overlay device, mode = KERNEL_TREE_* plus ROOTFS_TREE_REDIRECT
     ROOTFS_LIST_SMALL, // one-shot listing, in reply.records with byte count in outcome
     ROOTFS_OVERLAY_OPEN_DIR, // lower-only directory, returns a node as LOOKUP does
     ROOTFS_OVERLAY_OPEN_READ, // lower directory or lower parent of a regular file
@@ -112,7 +112,7 @@ typedef struct {
     int stage;         // ROOTFS_CREATE (KERNEL_HOSTFS_STAGE_*)
 } RootfsRequest;
 
-enum { ROOTFS_TREE_SEARCH_ALL = 1, ROOTFS_TREE_REDIRECT = 2 };
+enum { ROOTFS_TREE_REDIRECT = 8 };
 
 typedef struct {
     // A Linux errno, as a positive number; 0 on success.

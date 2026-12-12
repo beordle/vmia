@@ -526,7 +526,8 @@ of each call and never launches Finder. It measures a volume capability request 
 an open root descriptor, two combined directory mount and path queries, and the
 file identity and stat of the Finder bundle. Two deeper probes check access to its
 Resources directory and time an open, fstat and close. Two more time stat and open/close
-through the system links to the timezone file at `/etc/localtime`. Each worker uses Shadow, denied network
+through the system links to the timezone file at `/etc/localtime`. The final pair times lstat and readlink on the
+CoreFoundation framework symlink. Each worker uses Shadow, denied network
 egress, a read-only host lower layer, and its own temporary upper layer containing
 an empty `System` directory. The probe and write layers are removed after the run.
 

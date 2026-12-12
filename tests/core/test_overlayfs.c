@@ -163,8 +163,32 @@ static void test_tree_links(void) {
     target[0] = 0;
     CHECK_EQ(kernel_overlayfs_stat_tree(above, below, overlay.device, "links/alias/lib/a", 1, &st, &node, target),
              KERNEL_FS_LINK);
-    CHECK(!strcmp(target, "/links/../usr/lib/a"));
+    CHECK(!strcmp(target, "/usr/lib/a"));
     CHECK_EQ(tree_stat("links/alias/lib/a", &st), KERNEL_FS_WALK);
+    CHECK_EQ(kernel_overlayfs_stat_tree(above, below, overlay.device, "links/alias", KERNEL_TREE_NOFOLLOW,
+                                        &st, &node, target), KERNEL_FS_WALK);
+    CHECK_EQ(kernel_overlayfs_stat_tree(above, below, overlay.device, "links/alias/lib/a", KERNEL_TREE_NOFOLLOW,
+                                        &st, &node, target), KERNEL_FS_LINK);
+    CHECK(!strcmp(target, "/usr/lib/a"));
+    CHECK_EQ(kernel_overlayfs_stat_tree(above, below, overlay.device, "links/alias", KERNEL_TREE_NOFOLLOW,
+                                        &st, NULL, target), 0);
+    CHECK_EQ(st.mode & KERNEL_S_IFMT, KERNEL_S_IFLNK);
+    CHECK_EQ(kernel_overlayfs_stat_tree(above, below, overlay.device, "links/alias", KERNEL_TREE_READLINK,
+                                        &st, NULL, target), KERNEL_FS_RAW_LINK);
+    CHECK(!strcmp(target, "../usr"));
+    CHECK_EQ(kernel_overlayfs_stat_tree(above, below, overlay.device, "links/alias/lib/a", KERNEL_TREE_READLINK,
+                                        &st, NULL, target), KERNEL_FS_LINK);
+    CHECK(!strcmp(target, "/usr/lib/a"));
+    CHECK_EQ(kernel_overlayfs_stat_tree(above, below, overlay.device, "etc/link", KERNEL_TREE_READLINK,
+                                        &st, NULL, target), KERNEL_FS_RAW_LINK);
+    CHECK(!strcmp(target, "/etc/hosts"));
+    // A new name could be missing or a link, so a following ".." must
+    // remain for the guest even after a leading "../" was consumed.
+    CHECK_EQ(symlink_at("../unknown/../usr", "/upper/links/next"), 0);
+    CHECK_EQ(kernel_overlayfs_stat_tree(above, below, overlay.device, "links/next/lib/a", 0, &st, NULL, target),
+             KERNEL_FS_LINK);
+    CHECK(!strcmp(target, "/unknown/../usr/lib/a"));
+    CHECK_EQ(unlink_at("/upper/links/next", 0), 0);
     // A target that would overflow after appending the suffix must not
     // produce a truncated redirect, even when the original path fits.
     char long_path[KERNEL_PATH_MAX];

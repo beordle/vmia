@@ -153,6 +153,40 @@ static int check_directory_inode(void) {
     return !found;
 }
 
+// Link text is returned verbatim, even through an intermediate alias,
+// when the target is absent and when the caller provides a short buffer.
+static int check_link_text(const char *base) {
+    char link[1024], alias[1024], nested[1024], text[32], relative[1024];
+    const char raw[] = "../missing";
+    if (strlen(base) + sizeof("/alias/link") > sizeof(nested)) return 1;
+    snprintf(link, sizeof(link), "%s/link", base);
+    snprintf(alias, sizeof(alias), "%s/alias", base);
+    snprintf(nested, sizeof(nested), "%s/alias/link", base);
+    snprintf(relative, sizeof(relative), "..%s", strrchr(base, '/'));
+    if (symlink(relative, alias)) return 1;
+    int failed = 1;
+    if (!symlink(raw, link)) {
+        struct stat st;
+        memset(text, '#', sizeof(text));
+        failed = lstat(nested, &st) || !S_ISLNK(st.st_mode) ||
+                 readlink(nested, text, 3) != 3 || memcmp(text, "../#", 4) ||
+                 readlink(link, text, sizeof(text)) != (ssize_t)sizeof(raw) - 1 ||
+                 memcmp(text, raw, sizeof(raw) - 1) || text[sizeof(raw) - 1] != '#';
+        int fd = open(nested, O_RDONLY | O_NOFOLLOW);
+        if (fd >= 0 || errno != ELOOP) failed = 1;
+        if (fd >= 0) close(fd);
+        if (unlink(link)) failed = 1;
+        if (mkdir(link, 0700)) failed = 1;
+        else {
+            fd = open(nested, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            if (fd < 0 || close(fd)) failed = 1;
+            if (rmdir(link)) failed = 1;
+        }
+    }
+    if (unlink(alias)) failed = 1;
+    return failed;
+}
+
 // Compare a retained descriptor to a replacement at the same name. Keep
 // the first directory alive so the two inode numbers cannot be recycled.
 static int check_live_directory(const char *base) {
@@ -165,7 +199,8 @@ static int check_live_directory(const char *base) {
     int failed = 1, renamed = 0, replaced = 0;
     struct attrlist request = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_DEVID | ATTR_CMN_FILEID};
     struct { uint32_t size; dev_t dev; uint64_t ino; } before, after, retained;
-    if (fd < 0 || getattrlist(path, &request, &before, sizeof(before), 0) || rename(path, moved)) goto done;
+    if (fd < 0 || check_link_text(path) || getattrlist(path, &request, &before, sizeof(before), 0) ||
+        rename(path, moved)) goto done;
     renamed = 1;
     if (mkdir(path, 0700)) goto done;
     replaced = 1;

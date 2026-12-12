@@ -68,6 +68,19 @@ static int timezone_open(void) {
     return fd < 0 || close(fd);
 }
 
+static const char framework_link[] = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+
+static int framework_lstat(void) {
+    struct stat st;
+    return lstat(framework_link, &st) || !S_ISLNK(st.st_mode);
+}
+
+static int framework_readlink(void) {
+    char text[256];
+    ssize_t n = readlink(framework_link, text, sizeof(text));
+    return n <= 0 || (size_t)n >= sizeof(text) || text[0] == '/';
+}
+
 static int bundle_info(void) {
     struct attrlist list = {.bitmapcount = ATTR_BIT_MAP_COUNT,
                             .commonattr = ATTR_CMN_DEVID | ATTR_CMN_FILEID | ATTR_CMN_FULLPATH};
@@ -88,6 +101,7 @@ int main(void) {
         {"bundle.info", bundle_info}, {"bundle.stat", bundle_stat},
         {"resources.access", resources_access}, {"resources.open", resources_open},
         {"timezone.stat", timezone_stat}, {"timezone.open", timezone_open},
+        {"framework.lstat", framework_lstat}, {"framework.readlink", framework_readlink},
     };
     root_fd = open("/", O_RDONLY | O_DIRECTORY);
     if (root_fd < 0) return 1;

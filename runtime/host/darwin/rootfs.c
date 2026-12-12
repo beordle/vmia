@@ -1127,9 +1127,10 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         KernelFsLayer above = {&probe_ops, &upper, root}, below = {&probe_ops, &lower, root};
         KernelFsNode child;
         int opening = request->query != ROOTFS_OVERLAY_STAT;
-        int search_all = (request->mode & ROOTFS_TREE_SEARCH_ALL) != 0;
+        unsigned flags = request->mode & (KERNEL_TREE_SEARCH_ALL | KERNEL_TREE_NOFOLLOW);
+        if (!opening) flags |= request->mode & KERNEL_TREE_READLINK;
         char *redirect = request->mode & ROOTFS_TREE_REDIRECT ? reply->path : NULL;
-        reply->outcome = kernel_overlayfs_stat_tree(above, below, (uint32_t)request->flags, path, search_all,
+        reply->outcome = kernel_overlayfs_stat_tree(above, below, (uint32_t)request->flags, path, flags,
                                                     &reply->stat, opening ? &child : NULL, redirect);
         if (opening && !reply->outcome) {
             if (request->query == ROOTFS_OVERLAY_OPEN_DIR && !S_ISDIR(reply->stat.mode)) {

@@ -111,7 +111,9 @@ static int open_resolved_link(const KernelPath *path, uint64_t kflags, uint32_t 
     const KernelMount *mount = path->mount;
     *out = (KernelOpened){0};
     if (path->whole == KERNEL_PATH_OPEN_READ) {
-        char *redirect = link && !(kflags & KOPEN_NOFOLLOW) ? link->target : NULL;
+        // O_NOFOLLOW applies only to the last component. The probe can
+        // still expand links in the parent and restart in the guest.
+        char *redirect = link ? link->target : NULL;
         int result = mount->open_tree(mount->fs, path->rest, kflags, out, redirect);
         if (result == KERNEL_FS_LINK && redirect) link->length = strlen(redirect);
         return result;
@@ -144,7 +146,7 @@ static int stat_resource(const GuestFdResource *resource, KernelStat *out) {
 
 static int stat_resolved_link(const KernelPath *path, int nofollow, KernelStat *out, KernelFsLink *link) {
     const KernelMount *mount = path->mount;
-    if (path->whole == KERNEL_PATH_OPEN_READ) return mount->stat_tree(mount->fs, path->rest, out, NULL);
+    if (path->whole == KERNEL_PATH_OPEN_READ) return mount->stat_tree(mount->fs, path->rest, 0, out, NULL);
     if (path->whole) return mount->ops->stat_whole(mount->fs, path->node, path->rest, nofollow, out, link);
     if (!mount->ops->stat) return -LINUX_ENOENT;
     int result = mount->ops->stat(mount->fs, path->node, path->rest, nofollow, out);
@@ -814,10 +816,11 @@ static int64_t sys_readlinkat(KernelFiles *files, const GuestMemory *memory, con
         result = resource->ops->readlink(resource->metadata, target, sizeof(target));
     } else {
         KernelPath path;
-        error = kernel_path_resolve(files, fd, name, 0, &path);
+        error = kernel_path_resolve_readlink(files, fd, name, &path, target);
         if (error) return error;
         const KernelMount *mount = path.mount;
-        result = path.trailing_slash ? -LINUX_EINVAL
+        result = *target ? (int64_t)strlen(target)
+                 : path.trailing_slash ? -LINUX_EINVAL
                  : mount->ops->readlink ? mount->ops->readlink(mount->fs, path.node, path.rest, target, sizeof(target))
                                         : -LINUX_EINVAL;
         kernel_path_release(&path);

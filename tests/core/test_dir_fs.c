@@ -139,6 +139,19 @@ int main(void) {
     char target[64];
     CHECK_EQ(dir_fs_ops.readlink(&fs, top, "sub/up", target, sizeof(target)), 12);
 
+#if defined(__APPLE__) && defined(O_NOFOLLOW_ANY)
+    // A whole open can answer both regular files and misses with
+    // O_NOFOLLOW. Links anywhere still require the component walker.
+    KernelFsLink link;
+    uint64_t flags = KOPEN_RDONLY | KOPEN_NOFOLLOW | KOPEN_NONBLOCK;
+    int whole = dir_fs_ops.open_whole(&fs, top, "secret", flags, &opened, &link);
+    CHECK_EQ(whole, 0);
+    if (!whole) kernel_opened_release(&opened);
+    CHECK_EQ(dir_fs_ops.open_whole(&fs, top, "sub/missing", flags, &opened, &link), -LINUX_ENOENT);
+    CHECK_EQ(dir_fs_ops.open_whole(&fs, top, "sub/up", flags, &opened, &link), KERNEL_FS_WALK);
+    CHECK_EQ(dir_fs_ops.open_whole(&fs, top, "escape/secret", flags, &opened, &link), KERNEL_FS_WALK);
+#endif
+
     // A directory opened inside is a node to start from, and describes itself inside.
     CHECK_EQ(dir_fs_ops.open(&fs, top, "sub", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, NULL, &opened), 0);
     KernelFsNode sub;

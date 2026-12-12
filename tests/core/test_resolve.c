@@ -410,7 +410,8 @@ static int count_lookup(void *fs, KernelFsNode dir, const char *name, KernelStat
     return kernel_tmpfs_ops.lookup(fs, dir, name, out, child);
 }
 
-static int access_tree(void *fs, const char *name, KernelStat *out, char *redirect) {
+static int access_tree(void *fs, const char *name, unsigned flags, KernelStat *out, char *redirect) {
+    (void)flags;
     (void)redirect;
     ++tree_calls;
     if (!strcmp(name, "etc/absent")) return -LINUX_ENOENT;
@@ -420,9 +421,9 @@ static int access_tree(void *fs, const char *name, KernelStat *out, char *redire
 
 // Emulate a root tree server. Real links remain in tmpfs for a fallback
 // walk and the final hop through the /data mount always uses that walk.
-static int redirect_tree(void *fs, const char *name, KernelStat *out, char *redirect) {
+static int redirect_tree(void *fs, const char *name, unsigned flags, KernelStat *out, char *redirect) {
     (void)out;
-    if (!redirect) return KERNEL_FS_WALK;
+    if (flags || !redirect) return KERNEL_FS_WALK;
     int64_t n = kernel_tmpfs_ops.readlink(fs, (KernelFsNode){0}, name, redirect, KERNEL_PATH_MAX);
     if (n <= 0 || n >= KERNEL_PATH_MAX) return KERNEL_FS_WALK;
     redirect[n] = 0;
@@ -431,9 +432,9 @@ static int redirect_tree(void *fs, const char *name, KernelStat *out, char *redi
 }
 
 static int redirect_open(void *fs, const char *name, uint64_t flags, KernelOpened *out, char *redirect) {
-    (void)flags;
     (void)out;
-    return redirect_tree(fs, name, NULL, redirect);
+    if (flags & KOPEN_NOFOLLOW) return KERNEL_FS_WALK;
+    return redirect_tree(fs, name, 0, NULL, redirect);
 }
 
 static void test_tree_redirects(KernelMount *root) {

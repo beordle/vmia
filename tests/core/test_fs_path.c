@@ -116,7 +116,8 @@ static void test_leaf_stat(KernelFiles *files) {
     }
 }
 
-static int counted_tree(void *fs, const char *path, KernelStat *out, char *redirect) {
+static int counted_tree(void *fs, const char *path, unsigned flags, KernelStat *out, char *redirect) {
+    (void)flags;
     (void)redirect;
     unsigned *calls = fs;
     ++*calls;

@@ -30,14 +30,17 @@
 // Mounts in one process's table: the worker's start-up mounts and the instance's run-time ones.
 enum { KERNEL_MOUNT_MAX = 48, KERNEL_MOUNT_ROOT_MAX = 192 };
 
-// A single probe from the mount root, only for a regular file or directory
+// A single probe from the mount root for a regular file, directory or link
 // with searchable ancestors. -LINUX_ENOENT means the name was absent.
 // KERNEL_FS_WALK requests a normal walk.
 // With a non-NULL redirect buffer, KERNEL_FS_LINK gives the next absolute
 // guest path after expanding a link. This is only used at the guest root.
-typedef int (*KernelTreeStat)(void *fs, const char *path, KernelStat *out, char *redirect);
+// KERNEL_TREE_NOFOLLOW asks for the final link's stat. KERNEL_TREE_READLINK
+// can return KERNEL_FS_RAW_LINK with its original contents in redirect.
+typedef int (*KernelTreeStat)(void *fs, const char *path, unsigned flags, KernelStat *out, char *redirect);
 
 // Like stat_tree, for a read-only open by a caller with search override.
+// Under KOPEN_NOFOLLOW only an intermediate link may redirect the walk.
 typedef int (*KernelTreeOpen)(void *fs, const char *path, uint64_t kflags, KernelOpened *out, char *redirect);
 
 typedef struct KernelMount {
@@ -291,6 +294,10 @@ int kernel_path_guest_name(const KernelPath *path, char *out, size_t size);
 // success leaf->mode is zero when the caller still has to stat the result.
 int kernel_path_resolve_stat(KernelFiles *files, int dirfd, const char *path, unsigned flags,
                              KernelPath *out, KernelStat *leaf);
+// On success a nonempty target holds the link text. Otherwise use the
+// returned path for the normal filesystem readlink operation.
+int kernel_path_resolve_readlink(KernelFiles *files, int dirfd, const char *path, KernelPath *out,
+                                 char target[KERNEL_PATH_MAX]);
 void kernel_path_release(KernelPath *path);
 // After a call that changed the entry `path` names (made, removed or renamed it, or changed its
 // mode, owner or attributes), once its file system made the change: what the directory entry
