@@ -211,9 +211,18 @@ def retire(source):
     require(source.wait(timeout=60) == 0, "source retirement unconfirmed")
 
 
-def run_target(target):
+def run_target(target, timing=None):
     send(target.stdin, b"G")
     target.stdin.close()
+    if timing:
+        granted = time.monotonic_ns()
+        start, received, staging, ready, size = timing
+        # All timestamps belong to the authority machine, including remote cuts.
+        report = {"snapshot_bytes": size, "request_to_grant_ms": (granted - start) // 1000000,
+                  "received_to_grant_ms": (granted - received) // 1000000,
+                  "stage_to_ready_ms": (ready - staging) // 1000000,
+                  "ready_to_grant_ms": (granted - ready) // 1000000}
+        print("handoff timing", json.dumps(report), file=sys.stderr, flush=True)
     while True:
         data = target.stdout.read1(65536)
         if not data:
@@ -245,14 +254,18 @@ def agent(args):
             return run_target(target)
 
 
-def activate(auth, args, cut, path, source=None):
+def activate(auth, args, cut, path, source=None, timing=None):
     endpoint = cut["endpoint"]
     require(digest(path) == cut["snapshot"], "snapshot changed")
     cmd = [endpoint, "receive"] if endpoint else restore(args, cut["target"], path, cut["snapshot"])
+    if timing:
+        timing.append(time.monotonic_ns())
     with child(cmd) as target:
         if endpoint:
             transmit(path, target.stdin, cut["target"], cut["snapshot"])
         expect(target.stdout, b"READY\n")
+        if timing:
+            timing.extend([time.monotonic_ns(), path.stat().st_size])
         require(target.poll() is None, "lost standby")
         attempt = cut["attempt"]
         if source is not None:
@@ -267,7 +280,7 @@ def activate(auth, args, cut, path, source=None):
         # grant durably BEFORE writing G. Even a lost reply cannot repeat G.
         require(target.poll() is None, "lost committed standby")
         auth.transition(attempt, "committed", "granted")
-        return auth.observe_exit(cut["target"], run_target(target))
+        return auth.observe_exit(cut["target"], run_target(target, timing))
 
 
 def move(auth, args):
@@ -281,15 +294,17 @@ def move(auth, args):
     cmd = [endpoint, "send"] if endpoint else [args.vmia, "snapshot", "--hold", owner, path]
     try:
         print("attempt", attempt, file=sys.stderr, flush=True)
+        start = time.monotonic_ns()
         with child(cmd) as source:
             if endpoint:
                 send(source.stdin, (owner + "\n").encode())
                 require(receive(source.stdout, path)[0] == owner, "wrong sender")
             else:
                 expect(source.stdout, b"FROZEN\n")
+            timing = [start, time.monotonic_ns()] if args.timings else None
             durable(path)
             cut = auth.bind(attempt, digest(path))
-            return activate(auth, args, cut, path, source)
+            return activate(auth, args, cut, path, source, timing)
     except BaseException:
         if auth.receipt(attempt)["phase"] == "preparing":
             auth.transition(attempt, "preparing", "cancelled")
@@ -314,6 +329,7 @@ def main():
             p.add_argument("--cpu", help="guest CPU baseline supported on both hosts")
             p.add_argument("program", nargs="+")
         if name == "move":
+            p.add_argument("--timings", action="store_true", help="report controller timings and cut size on stderr")
             p.add_argument("--revision", type=int, required=True)
             p.add_argument("--to", default="", help="trusted endpoint wrapper executable")
         if name in ("status", "resume", "cancel"):

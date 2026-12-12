@@ -25,6 +25,10 @@ jobs:
       - uses: ./.github/actions/live-peer
         with:
           artifact: client-${{ github.run_attempt }}
+      - name: Verify the private runner channel before freezing a guest
+        run: |
+          cd "$RUNNER_TEMP/live"
+          python3 public/live_handoff.py endpoint ping
       - name: Move live writers to Windows and back
         run: |
           cd "$RUNNER_TEMP/live"
