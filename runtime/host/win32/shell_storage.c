@@ -62,10 +62,8 @@ static DWORD grant(HANDLE handle, PACL current, PSID sid) {
     PACL updated = NULL;
     error = SetEntriesInAclW(1, &access, current, &updated);
     if (!error) {
-        SECURITY_DESCRIPTOR descriptor;
-        if (!InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) ||
-            !SetSecurityDescriptorDacl(&descriptor, TRUE, updated, FALSE) ||
-            !SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, &descriptor)) error = GetLastError();
+        error = SetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, updated, NULL);
+        if (error) fprintf(stderr, "vmia: set storage permissions (0x%lx)\n", error);
     }
     LocalFree(updated);
     return error;
@@ -77,15 +75,23 @@ DWORD windows_shell_storage(HANDLE directory, WindowsShellStorage *storage) {
     if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
         return ERROR_BAD_PATHNAME;
     DWORD error = capability(&info, storage);
-    if (error) return error;
+    if (error) {
+        fprintf(stderr, "vmia: derive shell capability (0x%lx)\n", error);
+        return error;
+    }
     // Only the launcher can change the DACL. This handle is never inherited.
-    HANDLE handle = ReOpenFile(directory, READ_CONTROL | WRITE_DAC | FILE_LIST_DIRECTORY,
+    HANDLE handle = ReOpenFile(directory, READ_CONTROL | WRITE_DAC | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
-    if (handle == INVALID_HANDLE_VALUE) return GetLastError();
+    if (handle == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        fprintf(stderr, "vmia: open storage permissions (0x%lx)\n", error);
+        return error;
+    }
     PSECURITY_DESCRIPTOR descriptor = NULL;
     PACL acl = NULL;
     error = GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &acl, NULL, &descriptor);
-    if (!error) error = grant(handle, acl, storage->sid);
+    if (error) fprintf(stderr, "vmia: read storage permissions (0x%lx)\n", error);
+    else error = grant(handle, acl, storage->sid);
     LocalFree(descriptor);
     CloseHandle(handle);
     return error;
