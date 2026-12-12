@@ -46,6 +46,44 @@ static int check_mount_status(const char *path, uint32_t expected) {
            result.type != 2 || result.mount != expected;
 }
 
+// Foundation asks for this set before it atomically replaces a cache file.
+// Rejecting the file selector even on an absent path prevents first writes.
+static int check_file_links(void) {
+    const char path[] = "/bin/ls";
+    struct attrlist request = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_OBJTYPE | ATTR_CMN_ACCESSMASK | ATTR_CMN_FULLPATH,
+        .fileattr = ATTR_FILE_LINKCOUNT,
+    };
+    struct {
+        uint32_t size, type, mode;
+        attrreference_t path;
+        uint32_t links;
+        char bytes[1024];
+    } reply = {0};
+    if (!getattrlist("/bin/vmia-missing-cache-entry", &request, &reply, sizeof(reply), FSOPT_NOFOLLOW) ||
+        errno != ENOENT) return 1;
+    struct stat st;
+    if (lstat(path, &st) || getattrlist(path, &request, &reply, sizeof(reply), FSOPT_NOFOLLOW) ||
+        reply.type != 1 || reply.mode != st.st_mode || reply.links != st.st_nlink ||
+        reply.path.attr_dataoffset != sizeof(attrreference_t) + sizeof(uint32_t) ||
+        reply.path.attr_length != sizeof(path) || memcmp(reply.bytes, path, sizeof(path))) return 2;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 3;
+    request.commonattr = 0;
+    struct { uint32_t size, links; } only = {0};
+    int error = fgetattrlist(fd, &request, &only, sizeof(only), 0);
+    close(fd);
+    if (error || only.size != sizeof(only) || only.links != st.st_nlink) return 4;
+    request.commonattr = ATTR_CMN_RETURNED_ATTRS;
+    struct { uint32_t size; attribute_set_t set; uint32_t links; } selected = {0};
+    if (getattrlist(path, &request, &selected, sizeof(selected), 0) ||
+        selected.set.fileattr != ATTR_FILE_LINKCOUNT || selected.links != st.st_nlink) return 5;
+    if (getattrlist("/", &request, &selected, sizeof(selected), 0) ||
+        selected.set.fileattr || selected.size != sizeof(uint32_t) + sizeof(attribute_set_t)) return 6;
+    return 0;
+}
+
 static int check_capabilities(void) {
     struct attrlist request = {.bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_CAPABILITIES};
     struct { uint32_t size; vol_capabilities_attr_t caps; } reply = {0};
@@ -275,6 +313,11 @@ int main(int argc, char **argv) {
         return 14;
     }
     if (argc == 2 && (check_mount_status(argv[1], 0) || check_directory_url(argv[1], "/"))) return 12;
+    int link_error = check_file_links();
+    if (link_error) {
+        fprintf(stderr, "File link attribute case %d failed\n", link_error);
+        return 15;
+    }
     if (check_path_resolution()) {
         fputs("Incorrect attribute path resolution\n", stderr);
         return 13;

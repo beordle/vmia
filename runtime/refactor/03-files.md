@@ -377,6 +377,14 @@ CoreServices 获取卷信息时，先单独请求 `ATTR_VOL_CAPABILITIES`，再�
 目录或文件属性不能混在同一请求中，`FSOPT_PACK_INVAL_ATTRS` 要求同时请求
 `ATTR_CMN_RETURNED_ATTRS`。
 
+Foundation 原子写入前用 `FSOPT_NOFOLLOW` 查询对象类型、访问位、完整路径和
+`ATTR_FILE_LINKCOUNT`。路径与描述符入口都从 `KernelStat.nlink` 返回 32 位链接数，
+放在固定的通用字段之后、变长路径之前。目录不占用这个字段，返回属性集也不含此位。
+同一选择器查询尚未创建的文件时返回 ENOENT。先前在查找路径前就拒绝所有文件属性，
+iOS 26.1 的原子写入因此得到 ENOTSUP 和 NSCocoaErrorDomain 512。
+检查 I 的 `darwin_volume_attrs.c` 对照原生 macOS，分别验证新文件、已有文件、
+单独请求链接数的文件描述符、返回字段掩码以及目录布局。
+
 合并目录在 `KernelStat` 中另存最下层的设备号和完整 inode。Darwin 的
 `stat`、目录枚举、属性和卷标识使用这对值，普通文件仍用其所在层的标识。
 Linux 和内部目录缓存继续使用 overlay 匿名设备及带层号的 inode。

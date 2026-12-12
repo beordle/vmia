@@ -765,6 +765,7 @@ enum {
                            DARWIN_CMN_FLAGS | DARWIN_CMN_FILEID | DARWIN_CMN_FULLPATH | DARWIN_CMN_RETURNED_ATTRS,
 
     DARWIN_DIR_MOUNTSTATUS = 0x00000004u,
+    DARWIN_FILE_LINKCOUNT = 0x00000001u,
     DARWIN_VOL_FSTYPE = 0x00000001u,
     DARWIN_VOL_SIGNATURE = 0x00000002u,
     DARWIN_VOL_SIZE = 0x00000004u,
@@ -822,7 +823,8 @@ static void darwin_attrlist_pack_str(uint8_t *out, size_t *pos, size_t cap, size
 static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, const GuestMemory *memory,
                                 const GuestFileDescription *file, const char *path_hint,
                                 const KernelStat *st, const char *fullpath, const KernelMount *owner,
-                                uint32_t cmn, uint32_t vol, uint32_t dir, uint64_t buffer, size_t capacity,
+                                uint32_t cmn, uint32_t vol, uint32_t dir, uint32_t file_attrs,
+                                uint64_t buffer, size_t capacity,
                                 int report_full_size) {
     uint8_t out[384 + 3 * DARWIN_PATH_MAX];
     memset(out, 0, sizeof(out));
@@ -830,9 +832,10 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
     size_t name_ref_pos = 0, full_ref_pos = 0;
     size_t mnt_ref_pos = 0, vname_ref_pos = 0, mdev_ref_pos = 0, fstype_ref_pos = 0;
 
-    if ((st->mode & KERNEL_S_IFMT) != KERNEL_S_IFDIR) dir = 0;
+    if ((st->mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR) file_attrs = 0;
+    else dir = 0;
     if (cmn & DARWIN_CMN_RETURNED_ATTRS) {
-        uint32_t ret_attrs[5] = {cmn, vol, dir, 0, 0};
+        uint32_t ret_attrs[5] = {cmn, vol, dir, file_attrs, 0};
         memcpy(out + pos, ret_attrs, sizeof(ret_attrs));
         pos += sizeof(ret_attrs);
     }
@@ -993,19 +996,25 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
         if (vol & DARWIN_VOL_QUOTA_SIZE) { int64_t v = 0; memcpy(out + pos, &v, 8); pos += 8; }
         if (vol & DARWIN_VOL_RESERVED_SIZE) { int64_t v = 0; memcpy(out + pos, &v, 8); pos += 8; }
         if (vol & DARWIN_VOL_ATTRIBUTES) {
-            const uint32_t attributes[10] = {DARWIN_CMN_SUPPORTED, DARWIN_VOL_SUPPORTED, DARWIN_DIR_MOUNTSTATUS};
+            const uint32_t attributes[10] = {DARWIN_CMN_SUPPORTED, DARWIN_VOL_SUPPORTED,
+                                             DARWIN_DIR_MOUNTSTATUS, DARWIN_FILE_LINKCOUNT};
             memcpy(out + pos, attributes, sizeof(attributes));
             pos += sizeof(attributes);
         }
     }
 
-    // Fixed directory fields precede the payload of every attrreference_t.
+    // Fixed object-specific fields precede the payload of every attrreference_t.
     if (dir & DARWIN_DIR_MOUNTSTATUS) {
         const KernelMount *mount = files && fullpath && *fullpath ? kernel_files_find_mount(files, fullpath, NULL) : NULL;
         const char *on = darwin_volume_root(files, mount, fullpath, st->dev, volume_root);
         uint32_t status = mount && !strcmp(on, fullpath) ? 1u : 0u; // DIR_MNTSTATUS_MNTPOINT
         memcpy(out + pos, &status, sizeof(status));
         pos += sizeof(status);
+    }
+    if (file_attrs & DARWIN_FILE_LINKCOUNT) {
+        uint32_t links = (uint32_t)st->nlink;
+        memcpy(out + pos, &links, sizeof(links));
+        pos += sizeof(links);
     }
     if (cmn & DARWIN_CMN_NAME) {
         const char *p = (fullpath && *fullpath) ? fullpath : "/";
@@ -1034,14 +1043,16 @@ static int darwin_select_attributes(DarwinAttrList *request, uint64_t options) {
     int partial = (request->common & DARWIN_CMN_RETURNED_ATTRS) != 0;
     if ((options & PACK_INVAL_ATTRS) && !partial) return -LINUX_EINVAL;
     if (request->volume && (request->directory || request->file)) return -LINUX_EINVAL;
-    if (!partial && ((!request->common && !request->volume && !request->directory) ||
+    if (!partial && ((!request->common && !request->volume && !request->directory && !request->file) ||
                      (request->common & ~DARWIN_CMN_SUPPORTED) ||
                      (request->volume & ~DARWIN_VOL_SUPPORTED) ||
-                     (request->directory & ~DARWIN_DIR_MOUNTSTATUS) || request->file || request->fork))
+                     (request->directory & ~DARWIN_DIR_MOUNTSTATUS) ||
+                     (request->file & ~DARWIN_FILE_LINKCOUNT) || request->fork))
         return -LINUX_EOPNOTSUPP;
     request->common &= DARWIN_CMN_SUPPORTED;
     request->volume &= DARWIN_VOL_SUPPORTED;
     request->directory &= DARWIN_DIR_MOUNTSTATUS;
+    request->file &= DARWIN_FILE_LINKCOUNT;
     return 0;
 }
 
@@ -1093,7 +1104,7 @@ static int darwin_getattrlist(KernelTask *task, const DarwinHost *darwin,
     if (!error) {
         darwin_volume_identity(&st, mount);
         error = darwin_pack_attrlist(files, darwin, memory, file, pathname, &st, fullpath, mount,
-                                     cmn, vol, dir, args[2], (size_t)args[3], (args[4] & REPORT_FULLSIZE) != 0);
+                                     cmn, vol, dir, request.file, args[2], (size_t)args[3], (args[4] & REPORT_FULLSIZE) != 0);
     }
     if (file) guest_file_release(file);
     return error;
@@ -1285,7 +1296,7 @@ static int darwin_fgetattrlist(KernelTask *task, const DarwinHost *darwin, const
     if (!error) {
         darwin_volume_identity(&st, mount);
         error = darwin_pack_attrlist(task->process->files, darwin, memory, file, NULL, &st, fullpath, mount,
-                                     cmn, vol, dir, args[2], (size_t)args[3], (args[4] & REPORT_FULLSIZE) != 0);
+                                     cmn, vol, dir, request.file, args[2], (size_t)args[3], (args[4] & REPORT_FULLSIZE) != 0);
     }
     guest_file_release(file);
     return error;
