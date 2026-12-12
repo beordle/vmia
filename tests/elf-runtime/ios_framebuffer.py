@@ -91,6 +91,11 @@ def check(vm, work, cache=None):
         print("SKIP HID and remote IOSurface: test targets the iOS 26 wire format")
         return
 
+    swipe = work / "swipe"
+    runtime_dir = source.resolve().parents[3] / "runtime"
+    subprocess.run(["xcrun", "clang", "-O2", "-Wall", "-Wextra", "-Werror", "-I", runtime_dir,
+                    source.with_name("ios_swipe.c"), runtime_dir / "host/darwin/instance_control.c",
+                    runtime_dir / "host/posix/ipc.c", "-o", swipe], check=True)
     hid = clients / "hid"
     ready = work / "hid-ready"
     subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-O2", "-Wall", "-Wextra",
@@ -116,6 +121,9 @@ def check(vm, work, cache=None):
                 for x in (100, 730):
                     subprocess.run([vm, "trace-darwin", "hid", control,
                                     "click", str(x), "180"], env=env, check=True, timeout=5)
+                for direction in ("left", "right"):
+                    time.sleep(0.1)
+                    subprocess.run([swipe, control, direction], env=env, check=True, timeout=5)
             _, log = proc.communicate(timeout=15)
         finally:
             if proc.poll() is None:
@@ -123,7 +131,7 @@ def check(vm, work, cache=None):
                 proc.kill()
     if proc.returncode or not ready.exists():
         raise RuntimeError(f"simulator touch failed (exit {proc.returncode})\n{log}")
-    print("iOS HID: virtual touchscreen, pillarbox rejection and mapped click passed")
+    print("iOS HID: virtual touchscreen, pillarbox rejection, mapped click and both swipes passed")
 
     # Load just the service and writer. The writer spawns a reader, then presents
     # only after that process finds the same surface and verifies every pixel.
