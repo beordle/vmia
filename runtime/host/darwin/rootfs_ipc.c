@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -35,6 +36,17 @@ typedef struct {
     RootfsPacket header;
     char paths[INLINE_PATH_BYTES];
 } RootfsMessage;
+
+// The direct socket has one synchronous request outstanding. Send the length
+// and payload together so a preempted writer cannot leave the shard waiting
+// for a second send. The leading word aligns the message and stays local.
+typedef struct {
+    uint32_t pad, length;
+    RootfsMessage message;
+} RootfsFrame;
+
+_Static_assert(offsetof(RootfsFrame, message) == offsetof(RootfsFrame, length) + sizeof(uint32_t),
+               "direct frame length must immediately precede the packet");
 
 int rootfs_host_error(int error) {
     error = -error;
@@ -167,7 +179,7 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
     const char *other = request->paths[1] ? request->paths[1] : "";
     size_t first_length = strlen(path) + 1, next_length = strlen(other) + 1;
     if (first_length > ROOTFS_PATH_MAX || next_length > ROOTFS_PATH_MAX) return linux_errno_from_posix(ENAMETOOLONG);
-    RootfsMessage packet = {.header = {
+    RootfsFrame frame = {.message.header = {
         .magic = ROOTFS_REQUEST_MAGIC, .query = query,
         .mounts = {request->nodes[0].mount, request->nodes[1].mount},
         .lengths = {(uint32_t)first_length, (uint32_t)next_length},
@@ -179,15 +191,15 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
     size_t count = 0;
     for (int i = 0; i < 2; ++i)
         if (request->nodes[i].fd >= 0) {
-            packet.header.node_fds |= 1u << i;
+            frame.message.header.node_fds |= 1u << i;
             fds[count++] = request->nodes[i].fd;
         }
     int pipe_fd = -1;
     size_t length = first_length + next_length;
-    size_t bytes = sizeof(packet.header);
-    if (length <= sizeof(packet.paths)) {
-        memcpy(packet.paths, path, first_length);
-        memcpy(packet.paths + first_length, other, next_length);
+    size_t bytes = sizeof(frame.message.header);
+    if (length <= sizeof(frame.message.paths)) {
+        memcpy(frame.message.paths, path, first_length);
+        memcpy(frame.message.paths + first_length, other, next_length);
         bytes += length;
     } else {
         pipe_fd = path_pipe(path, first_length, other, next_length);
@@ -198,9 +210,9 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
     int result = -1;
     int error = 0;
     if (direct >= 0) {
-        uint32_t frame_len = (uint32_t)bytes;
-        if (stream_write_all(direct, &frame_len, sizeof(frame_len), fds, count) == 0 &&
-            stream_write_all(direct, &packet, bytes, NULL, 0) == 0) {
+        frame.length = (uint32_t)bytes;
+        const unsigned char *start = (const unsigned char *)&frame + offsetof(RootfsFrame, length);
+        if (stream_write_all(direct, start, sizeof(frame.length) + bytes, fds, count) == 0) {
             size_t rcount = 0;
             if (stream_read_all(direct, reply, sizeof(*reply), file, 1, &rcount) == 0) {
                 result = 0;
@@ -217,7 +229,7 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
             rootfs_direct.disabled = 1;
         }
     } else {
-        result = ipc_call_fds(channel, &packet, bytes, fds, count, reply, sizeof(*reply), file);
+        result = ipc_call_fds(channel, &frame.message, bytes, fds, count, reply, sizeof(*reply), file);
         error = errno;
     }
     if (pipe_fd >= 0) close(pipe_fd);
@@ -301,25 +313,26 @@ static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes
 }
 
 int rootfs_serve_direct(const Rootfs *fs, int channel) {
-    uint32_t frame_len = 0;
+    RootfsFrame frame;
+    unsigned char *start = (unsigned char *)&frame + offsetof(RootfsFrame, length);
     int fds[4];
     size_t count = 0;
-    ssize_t head = ipc_receive(channel, &frame_len, sizeof(frame_len), fds, 4, &count, MSG_DONTWAIT);
+    ssize_t head = ipc_receive(channel, start, sizeof(frame.length) + sizeof(frame.message), fds, 4, &count,
+                               MSG_DONTWAIT);
     if (head < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
-    if (head == 0) return -1;
-    if ((size_t)head < sizeof(frame_len)) {
-        if (stream_read_all(channel, (unsigned char *)&frame_len + head, sizeof(frame_len) - (size_t)head,
-                            NULL, 0, NULL) != 0) {
+    if (!head) return -1;
+    size_t got = (size_t)head;
+    if (got < sizeof(frame.length)) {
+        if (stream_read_all(channel, start + got, sizeof(frame.length) - got, NULL, 0, NULL) != 0) {
             for (size_t i = 0; i < count; ++i) close(fds[i]);
             return -1;
         }
+        got = sizeof(frame.length);
     }
-    if (frame_len < sizeof(RootfsPacket) || frame_len > sizeof(RootfsMessage)) {
-        for (size_t i = 0; i < count; ++i) close(fds[i]);
-        return -1;
-    }
-    RootfsMessage packet;
-    if (stream_read_all(channel, &packet, frame_len, NULL, 0, NULL) != 0) {
+    size_t payload = got - sizeof(frame.length);
+    if (frame.length < sizeof(RootfsPacket) || frame.length > sizeof(frame.message) || payload > frame.length ||
+        (payload < frame.length &&
+         stream_read_all(channel, start + got, frame.length - payload, NULL, 0, NULL) != 0)) {
         for (size_t i = 0; i < count; ++i) close(fds[i]);
         return -1;
     }
@@ -328,8 +341,8 @@ int rootfs_serve_direct(const Rootfs *fs, int channel) {
     for (size_t i = 0; i < count; ++i) all_fds[1 + i] = fds[i];
     RootfsReply reply = {0};
     int file = -1;
-    reply.error = packet.header.magic == ROOTFS_REQUEST_MAGIC
-        ? received(fs, &packet, frame_len, all_fds, 1 + count, &reply, &file) : EINVAL;
+    reply.error = frame.message.header.magic == ROOTFS_REQUEST_MAGIC
+        ? received(fs, &frame.message, frame.length, all_fds, 1 + count, &reply, &file) : EINVAL;
     stream_write_all(channel, &reply, sizeof(reply), &file, file >= 0 ? 1 : 0);
     if (file >= 0) close(file);
     for (size_t i = 0; i < count; ++i) close(fds[i]);

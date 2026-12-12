@@ -35,8 +35,21 @@ def main(vm):
         profile.mkdir()
         # Check a one-reply listing and one larger than a rootfs reply. Compare
         # every name so a partial listing followed by a retry cannot pass.
-        expected = [b"VMIA_LOGIN_RESULT=from profile"]
-        script = ['export VMIA_LOGIN_RESULT="$(/bin/echo from profile)"']
+        expected = [b"VMIA_LOGIN_RESULT=from profile", b"VMIA_LOGIN_DATA=first:second"]
+        # Reopen a deep lower file from a merged directory. An accidental
+        # reuse of the first open's file position would read the wrong line.
+        data = profile / "config" / "login" / "values"
+        data.parent.mkdir(parents=True)
+        data.write_text("first\nsecond\n")
+        script = [
+            'export VMIA_LOGIN_RESULT="$(/bin/echo from profile)"',
+            'values="$ZDOTDIR/config/login/values"',
+            'exec 7< "$values" || exit 1',
+            'read -r first <&7 && read -r again < "$values" && read -r second <&7 || exit 1',
+            'exec 7<&-',
+            '[[ "$first" == "$again" ]] || exit 1',
+            'export VMIA_LOGIN_DATA="$again:$second"',
+        ]
         for key, count in (("SMALL", 3), ("LARGE", 200)):
             (profile / key).mkdir()
             names = [f"entry-{n:03d}" for n in range(count)]
@@ -49,7 +62,7 @@ def main(vm):
         shell = ["/bin/zsh", "-l", "-i", "-c", "/usr/bin/env -0"]
         check("macOS", shell, {"PATH": "/usr/bin:/bin", "HOME": str(profile), "ZDOTDIR": str(profile)}, expected)
         upper = root / "upper"
-        upper.mkdir()
+        (upper / data.parent.relative_to("/")).mkdir(parents=True)
         check("Shadow", [vm, "run", "--engine", "shadow", "--root", "/:ro", "--upper", str(upper),
                          "--egress", "deny", "--debug", "darwin-diag-stderr",
                          "-e", f"HOME={profile}", "-e", f"ZDOTDIR={profile}", *shell],
