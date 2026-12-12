@@ -43,6 +43,20 @@ static int bundle_stat(void) {
     return stat(bundle, &st) || !S_ISDIR(st.st_mode);
 }
 
+static const char resources[] = "/System/Library/CoreServices/Finder.app/Contents/Resources";
+
+static int resources_access(void) {
+    return access(resources, R_OK | X_OK);
+}
+
+static int resources_open(void) {
+    int fd = open(resources, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 1;
+    struct stat st;
+    int error = fstat(fd, &st) || !S_ISDIR(st.st_mode);
+    return close(fd) || error;
+}
+
 static int bundle_info(void) {
     struct attrlist list = {.bitmapcount = ATTR_BIT_MAP_COUNT,
                             .commonattr = ATTR_CMN_DEVID | ATTR_CMN_FILEID | ATTR_CMN_FULLPATH};
@@ -61,6 +75,7 @@ int main(void) {
     static const struct { const char *name; int (*call)(void); } cases[] = {
         {"root.caps.fd", volume_caps}, {"root.mount", root_mount}, {"bundle.mount", bundle_mount},
         {"bundle.info", bundle_info}, {"bundle.stat", bundle_stat},
+        {"resources.access", resources_access}, {"resources.open", resources_open},
     };
     root_fd = open("/", O_RDONLY | O_DIRECTORY);
     if (root_fd < 0) return 1;

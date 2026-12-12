@@ -41,10 +41,18 @@ def main(vm):
         data = profile / "config" / "login" / "values"
         data.parent.mkdir(parents=True)
         data.write_text("first\nsecond\n")
+        # The intermediate link is below a lower-only directory. Following
+        # it on the host would miss the replacement in the writable layer.
+        lower = profile / "lower" / "deep"
+        lower.mkdir(parents=True)
+        (lower / "alias").symlink_to("../../config/login", target_is_directory=True)
+        (data.parent / "label").write_text("native\n")
         expected.append(b"VMIA_MULTILINE=first\nsecond")
         script = [
             "export VMIA_MULTILINE=$'first\\nsecond'",
             'export VMIA_LOGIN_RESULT="$(/bin/echo from profile)"',
+            'read -r label < "$ZDOTDIR/lower/deep/alias/label" || exit 1',
+            'export VMIA_LABEL="$label"',
             'values="$ZDOTDIR/config/login/values"',
             'exec 7< "$values" || exit 1',
             'read -r first <&7 && read -r again < "$values" && read -r second <&7 || exit 1',
@@ -64,13 +72,16 @@ def main(vm):
         # A command followed by an alternative must run as a child. A final
         # standalone env can replace zsh and never exercise the parent's wait.
         shell = ["/bin/zsh", "-l", "-i", "-c", "/usr/bin/env -0 || exit $?"]
-        check("macOS", shell, {"PATH": "/usr/bin:/bin", "HOME": str(profile), "ZDOTDIR": str(profile)}, expected)
+        check("macOS", shell, {"PATH": "/usr/bin:/bin", "HOME": str(profile), "ZDOTDIR": str(profile)},
+              [*expected, b"VMIA_LABEL=native"])
         upper = root / "upper"
-        (upper / data.parent.relative_to("/")).mkdir(parents=True)
+        merged = upper / data.parent.relative_to("/")
+        merged.mkdir(parents=True)
+        (merged / "label").write_text("overlay\n")
         check("Shadow", [vm, "run", "--engine", "shadow", "--root", "/:ro", "--upper", str(upper),
                          "--egress", "deny", "--debug", "darwin-diag-stderr",
                          "-e", f"HOME={profile}", "-e", f"ZDOTDIR={profile}", *shell],
-              {**os.environ, "VMIA_HOME": str(root / "state")}, expected)
+              {**os.environ, "VMIA_HOME": str(root / "state")}, [*expected, b"VMIA_LABEL=overlay"])
 
 
 if __name__ == "__main__":

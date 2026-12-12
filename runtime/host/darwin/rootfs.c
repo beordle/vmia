@@ -1024,7 +1024,20 @@ static void probe_release(void *opaque, KernelFsNode node) {
     close((int)node.handle);
 }
 
-static const KernelFsOps probe_ops = {.lookup = probe_lookup, .node_release = probe_release};
+// The overlay has checked every component for dots and reserved names.
+// Refuse links in every position. Leave virtual entries to lookup_entry.
+static int probe_descend(void *opaque, KernelFsNode dir, const char *path, KernelFsNode *child) {
+    const ProbeLayer *layer = opaque;
+    if (layer->mount != ROOT_MOUNT || strstr(path, "launchd.plist")) return KERNEL_FS_WALK;
+    int fd = openat((int)dir.handle, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (fd < 0) return KERNEL_FS_WALK;
+    *child = (KernelFsNode){.handle = (uintptr_t)fd};
+    return 0;
+}
+
+static const KernelFsOps probe_ops = {
+    .lookup = probe_lookup, .node_release = probe_release, .descend = probe_descend,
+};
 
 static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *reply, int *file) {
     RootfsNode node = request->nodes[0];

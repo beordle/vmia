@@ -178,6 +178,40 @@ static void test_tree_stat(void) {
     CHECK_EQ(remove_dir("/upper/locked"), 0);
 }
 
+static unsigned descents;
+
+static int descend_image(void *fs, KernelFsNode dir, const char *name, KernelFsNode *child) {
+    ++descents;
+    CHECK(!strcmp(name, "lib"));
+    KernelStat st;
+    return kernel_indexfs_ops.lookup(fs, dir, name, &st, child);
+}
+
+static void test_tree_descent(void) {
+    KernelFsLayer lower = overlay.layers[2];
+    KernelFsOps ops = *lower.ops;
+    ops.descend = descend_image;
+    lower.ops = &ops;
+    KernelStat st;
+    descents = 0;
+    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/lib/a", 1, &st, NULL), 0);
+    CHECK_EQ(st.size, 1);
+    CHECK_EQ(descents, 1);
+    descents = 0;
+    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/lib/a", 0, &st, NULL), 0);
+    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/../a", 1, &st, NULL),
+             KERNEL_FS_WALK);
+    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/.wh.lib/a", 1, &st, NULL),
+             -LINUX_ENOENT);
+    CHECK_EQ(make_dir("/upper/usr", 0755), 0);
+    make_file("/upper/usr/.wh.lib", "");
+    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/lib/a", 1, &st, NULL),
+             -LINUX_ENOENT);
+    CHECK_EQ(descents, 0);
+    CHECK_EQ(unlink_at("/upper/usr/.wh.lib", 0), 0);
+    CHECK_EQ(remove_dir("/upper/usr"), 0);
+}
+
 static void test_tree_directory(void) {
     KernelOverlayFs two;
     CHECK_EQ(kernel_overlayfs_init(&two, overlay.layers[0], &overlay.layers[2], 1), 0);
@@ -540,6 +574,7 @@ int main(void) {
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     setup();
     test_tree_stat();
+    test_tree_descent();
     test_tree_directory();
     test_merge();
     test_stat();

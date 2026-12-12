@@ -2,4 +2,5 @@
 from darwin_bench import run
 
 if __name__ == "__main__":
-    run(__file__, {"root.caps.fd", "root.mount", "bundle.mount", "bundle.info", "bundle.stat"}, "ns/call")
+    run(__file__, {"root.caps.fd", "root.mount", "bundle.mount", "bundle.info", "bundle.stat",
+                   "resources.access", "resources.open"}, "ns/call")

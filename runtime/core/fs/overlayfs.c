@@ -483,6 +483,27 @@ static int step(KernelOverlayFs *fs, const View *dir, const char *name, unsigned
     return 0;
 }
 
+// Once the upper has dropped out, a lower layer may reach the parent
+// directly. Keep the leaf for step(), including whiteouts and file type.
+static const char *descend_lower(KernelFsLayer lower, KernelFsNode *node, const char *path) {
+    const char *last = strrchr(path, '/');
+    if (!last || !last[1] || last - path >= KERNEL_PATH_MAX) return path;
+    for (const char *part = path; part <= last;) {
+        size_t len = strcspn(part, "/");
+        if (!len || len > KERNEL_NAME_MAX || reserved(part) || (len == 1 && part[0] == '.') ||
+            (len == 2 && part[0] == '.' && part[1] == '.')) return path;
+        part += len + 1;
+    }
+    char parent[KERNEL_PATH_MAX];
+    memcpy(parent, path, (size_t)(last - path));
+    parent[last - path] = 0;
+    KernelFsNode child;
+    if (lower.ops->descend(lower.fs, *node, parent, &child)) return path;
+    lower.ops->node_release(lower.fs, *node);
+    *node = child;
+    return last + 1;
+}
+
 // Keep only the current directory's layer handles. step() applies the
 // same whiteout, opacity and bottom-inode rules as the regular walker.
 // Validate every component here as well: this path can come over IPC.
@@ -492,6 +513,7 @@ int kernel_overlayfs_stat_tree(KernelFsLayer above, KernelFsLayer below, uint32_
     View parent = {.merge = bit(0) | bit(1), .layers = {above.root, below.root}};
     if (has_marker(&fs, 0, above.root, OPAQUE_NAME)) parent.merge = bit(0);
     Found held = {0};
+    int can_descend = search_all && below.ops->descend && below.ops->node_release;
     int result = KERNEL_FS_WALK;
     while (*path) {
         size_t len = strcspn(path, "/");
@@ -536,9 +558,13 @@ int kernel_overlayfs_stat_tree(KernelFsLayer above, KernelFsLayer below, uint32_
         }
         // Otherwise the worker needs to check search permission per directory.
         if (!is_directory(&held.status) || (!search_all && (held.status.mode & 0111) != 0111)) break;
+        path += len + 1;
+        if (can_descend && held.merge == bit(1) && (held.owned & bit(1))) {
+            can_descend = 0;
+            path = descend_lower(below, &held.child[1], path);
+        }
         parent.merge = held.merge;
         memcpy(parent.layers, held.child, sizeof(parent.layers));
-        path += len + 1;
     }
     found_release(&fs, &held);
     return result;
