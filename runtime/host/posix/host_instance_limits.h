@@ -16,6 +16,8 @@
 #define HOST_PROC_WATCHES 4096
 #define HOST_CHANNELS 16384
 #define HOST_CHANNEL_SLOTS 4096
+// A Mach transaction can carry a batch of surface rights and out-of-line data.
+#define HOST_CHANNEL_OBJECTS 64
 #define HOST_WAKE_DOORBELLS 4096
 #define HOST_OBJECTS 16384
 #define HOST_OBJECT_HOLDS 65536

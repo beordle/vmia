@@ -68,8 +68,6 @@ typedef enum {
     KERNEL_SLOT_REPLIED,   // the caller may take the reply
 } KernelChannelSlotState;
 
-enum { KERNEL_CHANNEL_OBJECTS = 16 };
-
 typedef struct {
     uint32_t count;
     KernelObjectId ids[KERNEL_CHANNEL_OBJECTS];
