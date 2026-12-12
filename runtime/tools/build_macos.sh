@@ -72,3 +72,14 @@ xcrun clang -O2 -Wall -Wextra -Werror -bundle -arch arm64 -arch arm64e \
     -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework CoreMediaIO \
     -o "$camera_bundle/Contents/MacOS/VMIACamera"
 codesign --force --sign - "$camera_bundle"
+if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+    sfb_framework="$build_dir/VMIASimFramebuffer.framework"
+    mkdir -p "$sfb_framework"
+    xcrun --sdk iphonesimulator clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib \
+        -target arm64-apple-ios18.0-simulator \
+        -install_name "@rpath/VMIASimFramebuffer.framework/VMIASimFramebuffer" \
+        "$source_dir/guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m" \
+        -framework CoreFoundation -framework CoreGraphics -framework Foundation -framework IOSurface -framework IOKit \
+        -o "$sfb_framework/VMIASimFramebuffer"
+    codesign --force --sign - "$sfb_framework/VMIASimFramebuffer"
+fi
