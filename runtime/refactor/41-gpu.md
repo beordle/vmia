@@ -339,3 +339,18 @@ VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" 
 再用真实 Metal 队列检查设备能力和像素读回。`darwin_gpu_guest.c` 从客户进程复查上限。
 `ios_metal.m` 分开检查 `+load` 和 main 得到的设备、对象身份和最大线程组宽度。
 这些检查不能确定此前一次设备获取失败时在哪个阶段返回了空对象，也不代表设置页已完成合成。
+
+### 7.11 图标服务的启动与退出
+
+下列命令流式读取一次启动的 launchd 日志或混合输出。服务未运行或异常退出时返回非零。
+检查通过只表示记录中有启动且未发现异常退出，不保证图像可用。
+
+```sh
+python3 tests/elf-runtime/ios_icon_agent.py "$log"
+```
+
+检查 I 用离线日志覆盖正常退出、只排队未运行，以及服务崩溃后重启但客户端正常退出。
+出现异常时列出同一进程在退出前查询失败的服务，去除重复行。日志中进程名可能截断为
+`iconservicesage`。独立探针的请求进程在异常退出前多次找不到
+`com.apple.containermanagerd.system`。客户端首次查询 `com.apple.lsd.mapdb` 失败
+晚于这次退出约 72 毫秒。两者来自不同进程，不能混作同一个错误。

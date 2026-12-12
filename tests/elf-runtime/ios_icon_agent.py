@@ -1,0 +1,43 @@
+"""Check one launchd_sim log for iconservicesagent startup and abnormal exits."""
+import argparse
+from pathlib import Path
+import re
+
+
+def check_icon_agent(lines):
+    # A client can receive a placeholder of the requested size and exit normally
+    # even after launchd has restarted the service. Check the entire request.
+    running = False
+    missing = set()
+    for line in lines:
+        if "iconservicesage" not in line:
+            continue
+        # launchd_sim can truncate the requestor to 15 characters. Keep only
+        # lookups made by this service, excluding the client's later fallback.
+        lookup = re.search(r"failed lookup: name = ([^,]+), .*requestor = iconservicesage(?:nt)?\[(\d+)\]", line)
+        if lookup:
+            missing.add((lookup[2], lookup[1]))
+        event = re.search(r"/com\.apple\.iconservices\.iconservicesagent \[(\d+)\]\) <[^>]+>: (.*)", line)
+        if not event:
+            continue
+        pid, status = event.groups()
+        if status.startswith("exited due to ") and not status.startswith("exited due to exit(0)"):
+            names = sorted(name for requester, name in missing if requester == pid)
+            detail = f" (prior failed lookups include {', '.join(names)})" if names else ""
+            raise RuntimeError(f"iconservicesagent[{pid}] {status}{detail}")
+        if status == "service state: running":
+            running = True
+    if not running:
+        raise RuntimeError("iconservicesagent has no recorded running event")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path, help="launchd.log or combined output from one Simulator run")
+    args = parser.parse_args()
+    try:
+        with args.log.open(errors="replace") as source:
+            check_icon_agent(source)
+    except (OSError, RuntimeError) as error:
+        parser.exit(1, f"{args.log}: {error}\n")
+    print(f"{args.log}: iconservicesagent ran without a recorded abnormal exit")

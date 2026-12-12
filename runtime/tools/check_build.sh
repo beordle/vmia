@@ -152,6 +152,8 @@ tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/ios_framebuffer.py I
 tests/elf-runtime/ios_navigation.py I
 tests/elf-runtime/test_ios_navigation.py I
+tests/elf-runtime/ios_icon_agent.py I
+tests/elf-runtime/test_ios_icon_agent.py I
 tests/elf-runtime/test_darwin_hid_click.py I
 tests/elf-runtime/fixtures/ios_framebuffer.* I
 tests/elf-runtime/fixtures/ios_metal.m I
@@ -947,6 +949,10 @@ check_I() {
         fi
         if ! python3 -B "$runtime/../tests/elf-runtime/test_darwin_hid_click.py" "$darwin_vm"; then
             fail I "Darwin viewer click delivery"
+            return
+        fi
+        if ! python3 -B "$runtime/../tests/elf-runtime/test_ios_icon_agent.py"; then
+            fail I "iOS icon service lifecycle"
             return
         fi
         if ! python3 -B "$runtime/../tests/elf-runtime/test_ios_navigation.py"; then
