@@ -645,12 +645,15 @@ static KernelPidNotice *wake_parent(KernelPidTable *records, Notices *notices, i
     atomic_fetch_add_explicit(&parent->events, 1, memory_order_release);
     KernelPidNotice *notice = NULL;
     for (unsigned index = 0; index < notices->count; ++index)
-        if (notices->notices[index].pid == parent->id) notice = &notices->notices[index];
-    if (!notice && notices->count < NOTICES) notice = &notices->notices[notices->count++];
-    if (notice) {
-        int64_t child_receiver = notice->child_receiver;
-        *notice = (KernelPidNotice){.pid = parent->id, .host = parent->host, .events = &parent->events,
-                                    .child_receiver = child_receiver};
+        if (notices->notices[index].pid == parent->id) {
+            notice = &notices->notices[index];
+            notice->host = parent->host;
+            notice->events = &parent->events;
+            return notice;
+        }
+    if (notices->count < NOTICES) {
+        notice = &notices->notices[notices->count++];
+        *notice = (KernelPidNotice){.pid = parent->id, .host = parent->host, .events = &parent->events};
     }
     return notice;
 }
@@ -671,18 +674,19 @@ static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t p
     const KernelPidRecord *parent = find_process(records, parent_id);
     uint32_t uid = kernel_userns_from_canonical(&records->user_namespaces, parent->cred.user_namespace,
                                                 KERNEL_UID_MAP, child->cred.uid);
-    notice->signal = child->exit_signal;
+    int sig = child->exit_signal;
     // Stops and continues are always reported with SIGCHLD, whatever the exit signal, and so is
     // anything to a tracer that is not the parent (Linux's exit_notify, ptrace_reparented).
     int job_change = code == CLD_STOPPED || code == CLD_CONTINUED || code == CLD_TRAPPED;
     int tracer = child->parent != parent_id;
-    if (job_change || tracer) notice->signal = LINUX_SIGCHLD;
-    if (notice->signal == LINUX_SIGCHLD &&
+    if (job_change || tracer) sig = LINUX_SIGCHLD;
+    if (sig == LINUX_SIGCHLD &&
         ((parent->sigchld_policy & KERNEL_SIGCHLD_IGNORE) ||
          (job_change && (parent->sigchld_policy & KERNEL_SIGCHLD_NOSTOP)))) {
-        notice->signal = 0;
         return;
     }
+    if (!sig) return;
+    notice->signal = sig;
     notice->info = (LinuxSignalfdSiginfo){
         .ssi_signo = (uint32_t)notice->signal, .ssi_code = code,
         .child_event = notice->signal && notice->signal != LINUX_SIGCHLD,

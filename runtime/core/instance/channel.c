@@ -192,9 +192,9 @@ static int64_t open_channel(KernelChannels *channels, int32_t pid, int64_t host,
         if (!generation) generation = 1;
         memset(channel, 0, sizeof(*channel));
         if (index < KERNEL_CHANNEL_USER_SLOTS) memset(area->users[index], 0, sizeof(area->users[index]));
-        channel->state = KERNEL_CHANNEL_OPEN;
         channel->generation = generation;
         channel->holders[0] = (KernelChannelHolder){.pid = pid, .count = 1, .host = host};
+        atomic_store_explicit(&channel->state, KERNEL_CHANNEL_OPEN, memory_order_release);
         kernel_channel_unlock(channels);
         return (int64_t)((generation << HANDLE_INDEX_BITS) | (index + 1));
     }
@@ -940,10 +940,13 @@ static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *
                 kernel_channel_unlock(channels);
                 memcpy(buffer, payload_of(channels, slot), length);
                 kernel_channel_lock(channels);
+                // Re-resolve handle after unlock: channel may have been aborted, freed, or reused.
+                channel = channel_of(channels, handle);
             }
+            int aborted = !channel || channel->state == KERNEL_CHANNEL_ABORTED;
             // A posted message (abandoned from the start) waits for its reply like a call, unless
             // the channel was aborted meanwhile.
-            if (slot->one_way || (slot->abandoned && channel->state == KERNEL_CHANNEL_ABORTED)) {
+            if (slot->one_way || (slot->abandoned && aborted)) {
                 if (slot->reply_channel) {
                     KernelChannel *rch = channel_of(channels, slot->reply_channel);
                     if (rch && rch->state == KERNEL_CHANNEL_OPEN) rch->send_once_holder = self_pid(channels);
@@ -951,7 +954,7 @@ static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *
                 }
                 set_slot_state(channels, slot, KERNEL_SLOT_FREE);
                 wake_slot_waiters(&wakeups, channels->area);
-            } else if (channel->state == KERNEL_CHANNEL_ABORTED) {
+            } else if (aborted) {
                 set_slot_state(channels, slot, KERNEL_SLOT_REPLIED);
                 slot->error = -LINUX_ENOTCONN;
                 wake(&wakeups, slot->sender, slot->sender_host, &slot->event);
@@ -1087,33 +1090,32 @@ int kernel_channel_is_dead(KernelChannels *channels, uint32_t handle) {
 
 void kernel_channel_sender_add(KernelChannels *channels, uint32_t handle) {
     if (!channels || !handle) return;
-    uint32_t index = (handle & HANDLE_INDEX_MASK) - 1;
-    if (index >= KERNEL_CHANNELS) return;
-    KernelChannel *ch = &channels->area->channels[index];
-    if (atomic_load_explicit(&ch->state, memory_order_acquire) != KERNEL_CHANNEL_OPEN ||
-        ch->generation != (handle >> HANDLE_INDEX_BITS)) return;
-    atomic_fetch_add_explicit(&ch->make_send_count, 1, memory_order_relaxed);
-    atomic_fetch_add_explicit(&ch->send_count, 1, memory_order_release);
+    kernel_channel_lock(channels);
+    KernelChannel *ch = channel_of(channels, handle);
+    if (ch && ch->state == KERNEL_CHANNEL_OPEN) {
+        atomic_fetch_add_explicit(&ch->make_send_count, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&ch->send_count, 1, memory_order_release);
+    }
+    kernel_channel_unlock(channels);
 }
 
 void kernel_channel_sender_drop(KernelChannels *channels, uint32_t handle) {
     if (!channels || !handle) return;
-    uint32_t index = (handle & HANDLE_INDEX_MASK) - 1;
-    if (index >= KERNEL_CHANNELS) return;
-    KernelChannel *ch = &channels->area->channels[index];
-    if (atomic_load_explicit(&ch->state, memory_order_acquire) != KERNEL_CHANNEL_OPEN ||
-        ch->generation != (handle >> HANDLE_INDEX_BITS)) return;
-    uint32_t cur = atomic_load_explicit(&ch->send_count, memory_order_acquire);
-    while (cur > 0) {
-        if (atomic_compare_exchange_weak_explicit(&ch->send_count, &cur, cur - 1,
-                                                  memory_order_acq_rel, memory_order_acquire)) {
+    Wakeups wakeups = {0};
+    kernel_channel_lock(channels);
+    KernelChannel *ch = channel_of(channels, handle);
+    if (ch && ch->state == KERNEL_CHANNEL_OPEN) {
+        uint32_t cur = atomic_load_explicit(&ch->send_count, memory_order_relaxed);
+        if (cur > 0) {
+            atomic_store_explicit(&ch->send_count, cur - 1, memory_order_release);
             if (cur == 1) {
                 bump_channel_pid_seq(channels->area, ch);
                 atomic_fetch_add_explicit(&channels->area->activity_seq, 1, memory_order_release);
+                wake_receivers(&wakeups, ch, handle);
             }
-            break;
         }
     }
+    unlock_and_wake(channels, &wakeups);
 }
 
 int kernel_channel_no_senders(const KernelChannels *channels, uint32_t handle, uint32_t *mscount) {

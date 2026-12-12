@@ -32,9 +32,9 @@ typedef struct {
 } KernelWakePoint;
 
 typedef struct {
-    _Atomic int32_t pid; // the guest process it belongs to; 0 when free
+    _Atomic int32_t pid; // the guest process it belongs to; 0 when free, -1 while claiming
     uint32_t reserved;
-    int64_t host;        // its host process, where the host's wake goes
+    _Atomic int64_t host; // its host process, where the host's wake goes
     _Atomic uint32_t ring;
     _Atomic uint32_t sleeping;
 } KernelWakeDoorbell;

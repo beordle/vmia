@@ -688,6 +688,7 @@ static void consume_event(KernelProcess *process, DarwinWorkqueueEvent *event) {
             }
         }
         if (event->event.flags & EV_DISPATCH) event->enabled = 0;
+        wq_sync_slot_bits(&process->darwin.workqueue, event);
     }
 }
 
@@ -850,6 +851,11 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
         while (*entry != &wait) entry = &(*entry)->next;
         *entry = wait.next;
         kernel_blocker_destroy(&wait.blocker);
+        // If we were the head idle worker (the only one polling timers/FDs) and another idle
+        // worker is now head, wake it so it recalculates its timer/FD deadline instead of
+        // sleeping indefinitely with deadline == -1.
+        if (queue->idle && next_timer_deadline(task->process, 1) > 0)
+            kernel_blocker_signal(&queue->idle->blocker, 0);
         if (frozen_out) return -LINUX_ERESTARTNOINTR;
     }
     thread->voucher = 0;
@@ -1041,8 +1047,14 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         if (event.flags & EV_ADD) {
             arm_timer(found, darwin, &event);
             wq_sync_slot_bits(queue, found);
-            if (!found->pending && found->timer_deadline_ns > 0 && queue->idle)
-                kernel_blocker_signal(&queue->idle->blocker, 0);
+            if (!found->pending && found->timer_deadline_ns > 0 && queue->idle) {
+                for (DarwinWorkqueueWait *w = queue->idle; w; w = w->next) {
+                    if (!w->woken) {
+                        kernel_blocker_signal(&w->blocker, 0);
+                        break;
+                    }
+                }
+            }
         }
         return 0;
     }
@@ -1177,7 +1189,10 @@ void kernel_darwin_workqueue_thread_exit(KernelTask *task, const DarwinHost *dar
     thread->event_manager = 0;
     if (thread->stack_bottom && queue->workers) --queue->workers;
     if (prev_workloop) workloop_gc_one(task->process, prev_workloop);
-    if (queue->opened && darwin->thread_start) (void)dispatch_pending_event(task, darwin);
+    if (queue->opened && darwin->thread_start) {
+        (void)dispatch_pending_event(task, darwin);
+        if (total_pending_jobs(queue)) dispatch_pending_jobs(task, darwin);
+    }
 }
 
 void kernel_darwin_workqueue_proc_ready(KernelTask *task, const DarwinHost *darwin) {
@@ -1420,6 +1435,7 @@ void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue) {
     memset(queue->mach_hash, 0, sizeof(queue->mach_hash));
     memset(queue->pending_bits, 0, sizeof(queue->pending_bits));
     memset(queue->timer_bits, 0, sizeof(queue->timer_bits));
+    memset(queue->fd_watch_bits, 0, sizeof(queue->fd_watch_bits));
     memset(queue->proc_watch_bits, 0, sizeof(queue->proc_watch_bits));
     queue->event_high_water = 0;
     queue->free_count = 0;

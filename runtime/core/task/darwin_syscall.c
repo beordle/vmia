@@ -1739,6 +1739,8 @@ static void darwin_mach_drain_channel_send_once(DarwinAbiState *state, uint32_t 
     free(buffer);
 }
 
+static void darwin_kevent_wake_all(DarwinAbiState *state, int kq);
+
 static void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, DarwinPort *port) {
     if (port->receiver && darwin->display_receiver_close) darwin->display_receiver_close(port->receiver);
     while (port->messages) darwin_mach_discard_packet(state, darwin, port);
@@ -1766,6 +1768,16 @@ static void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, D
         kernel_blocker_signal(&wait->blocker, 0);
     }
     kernel_darwin_workqueue_mach_removed(state, port->name);
+    const size_t kevent_cap = sizeof(state->kevents) / sizeof(state->kevents[0]);
+    int had_kevent = 0;
+    for (size_t s = 0; s < kevent_cap; ++s) {
+        if (state->kevents[s].active && state->kevents[s].filter == -8 /* EVFILT_MACHPORT */ &&
+            state->kevents[s].ident == port->name) {
+            state->kevents[s].active = 0;
+            had_kevent = 1;
+        }
+    }
+    if (had_kevent) darwin_kevent_wake_all(state, -1);
 }
 
 static int darwin_port_set_member(DarwinAbiState *state, const uint64_t args[8], int insert) {
@@ -1808,6 +1820,10 @@ static void darwin_mach_remove_receive(DarwinAbiState *state, const DarwinHost *
     if (remaining_sends && channel && !kernel_channel_aborted(state->channels, channel)) {
         *port = (DarwinPort){.name = name, .slot = slot, .kind = DARWIN_PORT_REMOTE, .channel = channel,
                             .send_refs = remaining_sends};
+        if (state->channels) {
+            port->counted_sender = 1;
+            kernel_channel_sender_add(state->channels, channel);
+        }
     } else if (remaining_sends) {
         *port = (DarwinPort){.name = name, .slot = slot, .kind = DARWIN_PORT_DEAD, .dead_refs = remaining_sends};
     }
@@ -2337,6 +2353,10 @@ static void darwin_send_dead_name_msg(KernelTask *task, const DarwinHost *darwin
         };
         KernelChannelPart part = {&msg, sizeof(msg)};
         (void)kernel_channel_try_send(state->channels, target->channel, &part, 1);
+        if (target->send_once_refs) {
+            --target->send_once_refs;
+            darwin_mach_forget_unreferenced(state, target);
+        }
     }
 }
 
@@ -2453,7 +2473,7 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
                 darwin_deliver_send_possible(task, darwin, port);
             }
         }
-        if (target && disposition == MACH_MOVE_SEND_ONCE) {
+        if (target && disposition == MACH_MOVE_SEND_ONCE && target->kind != DARWIN_PORT_REMOTE) {
             --target->send_once_refs;
             darwin_mach_forget_unreferenced(state, target);
         }
@@ -3420,6 +3440,10 @@ static void darwin_mach_finish_move(DarwinAbiState *state, const DarwinHost *dar
     darwin_mach_clear(state, darwin, port);
     *port = (DarwinPort){.name = port->name, .slot = port->slot, .kind = DARWIN_PORT_REMOTE, .channel = port->channel,
                          .send_refs = port->send_refs, .send_once_refs = port->send_once_refs};
+    if (port->send_refs && port->channel && state->channels) {
+        port->counted_sender = 1;
+        kernel_channel_sender_add(state->channels, port->channel);
+    }
     darwin_mach_forget_unreferenced(state, port);
 }
 
@@ -10557,11 +10581,15 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                                 state->kevents[slot].period_ns = ns;
                                 state->kevents[slot].deadline_ns = (ev.fflags & NOTE_ABSOLUTE) ? ns :
                                     (ns > INT64_MAX - now ? INT64_MAX : now + ns);
+                                darwin_kevent_wake_all(state, kq);
                             }
                         }
                     }
                 } else if (slot < kevent_cap) {
-                    if (ev.flags & EV_ENABLE) state->kevents[slot].flags &= (uint16_t)~EV_DISABLE;
+                    if (ev.flags & EV_ENABLE) {
+                        state->kevents[slot].flags &= (uint16_t)~EV_DISABLE;
+                        darwin_kevent_wake_all(state, kq);
+                    }
                     if (ev.flags & EV_DISABLE) state->kevents[slot].flags |= EV_DISABLE;
                     if (ev.filter == EVFILT_USER && (ev.fflags & NOTE_TRIGGER)) {
                         state->kevents[slot].triggered = 1;
@@ -11670,7 +11698,27 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             call.number = 260;
         }
         break;
-    case 6: case 399: call.number = 57; break; // close, close_nocancel
+    case 6: case 399: { // close, close_nocancel
+        int close_fd = (int)args[0];
+        call.number = 57;
+        result = kernel_darwin_linux_syscall(task, &call);
+        call.number = 0;
+        if (result.value == 0 && task->process->darwin.abi_lock_ready) {
+            DarwinAbiState *st = &task->process->darwin;
+            const size_t kevent_cap = sizeof(st->kevents) / sizeof(st->kevents[0]);
+            kernel_darwin_abi_lock(task->process);
+            int cleared = 0;
+            for (size_t s = 0; s < kevent_cap; ++s) {
+                if (st->kevents[s].active && st->kevents[s].kq == close_fd) {
+                    st->kevents[s].active = 0;
+                    cleared = 1;
+                }
+            }
+            if (cleared) darwin_kevent_wake_all(st, close_fd);
+            kernel_darwin_abi_unlock(task->process);
+        }
+        break;
+    }
     case 9: // link follows its source symbolic link
         call.args[3] = args[1];
         call.args[1] = args[0];
