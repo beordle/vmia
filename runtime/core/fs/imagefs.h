@@ -113,9 +113,15 @@ typedef struct KernelImageFs {
     // Optional host acceleration for a resident pack. Return 1 with its SHA-256, 0 to use core.
     int (*hash_pack)(const unsigned char *bytes, size_t size, unsigned char digest[32]);
     int pinned; // host holds an immutable local version throughout this instance
+    size_t *page_offsets; // optional, immutable after the pinned root is mounted
+    size_t page_slots;
     int has_snapshot_identity;
     char snapshot_identity[65];
 } KernelImageFs;
+
+// Match only whole file pages of an immutable root. Offset zero is never a file page.
+void kernel_imagefs_index_pages(KernelImageFs *fs);
+size_t kernel_imagefs_match_page(const KernelImageFs *fs, const void *data, size_t size);
 
 KernelImageFs *kernel_imagefs_of(const KernelFsOps *ops, void *fs);
 int kernel_imagefs_adopt(struct Instance *instance, KernelObjectId id, GuestFdResource *out);

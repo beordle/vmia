@@ -71,10 +71,11 @@ def exercise(work, vmia, pack):
     move = [*script, "move", *base, "--revision", "0", "--lazy"]
     # Each side sees a different name registry. Only framed bytes cross this pipe.
     agent = work / "endpoint"
+    cache = ["--cache", str(work / "active-bases")]
     agent.write_text("#!/bin/sh\nexport VMIA_HOME=" + shlex.quote(str(work / "remote")) +
-                     '\nif [ "$1" = send ]; then exec ' + shlex.join([*script, "send", "--vmia", vmia]) +
+                     '\nif [ "$1" = send ]; then exec ' + shlex.join([*script, "send", "--vmia", vmia, *cache]) +
                      "; fi\nexec " + shlex.join(script) + ' "$1" --vmia ' + shlex.quote(vmia) +
-                     ' --root ' + shlex.quote(pack) + ' --lazy\n')
+                     ' --root ' + shlex.quote(pack) + ' --lazy ' + shlex.join(cache) + '\n')
     agent.chmod(0o700)
     with contextlib.ExitStack() as stack:
         def launch(argv, stderr=None):
@@ -126,6 +127,9 @@ def exercise(work, vmia, pack):
                    if row.startswith("handoff timing ")]
         require(len(reports) == 1, "expected one timing report")
         timing = reports[0]
+        require(0 < timing["received_bytes"] <= timing["snapshot_bytes"] and not timing["sent_bytes"],
+                "wrong return byte count")
+        require(not list((work / "active-bases").iterdir()), "retired instance retained its base")
         snapshot = auth.db.execute("SELECT attempt FROM receipt WHERE base=1 AND phase='granted'").fetchone()
         require(timing["snapshot_bytes"] == (store / (snapshot[0] + ".snap")).stat().st_size, "wrong cut size")
         require(timing["request_to_grant_ms"] >= timing["received_to_grant_ms"] >=

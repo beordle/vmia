@@ -94,6 +94,8 @@ enum {
     SNAPSHOT_DARWIN_CHANNELS = 30,
     // Session-level Darwin shared memory & IOSurface backings (KERNEL_OBJECT_DARWIN_MEMORY/SURFACE).
     SNAPSHOT_DARWIN_BACKINGS = 31,
+    // Required, even for cold pages. u64 guest address, byte offset in pinned root, length.
+    SNAPSHOT_PACK_PAGES = 32,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
