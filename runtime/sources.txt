@@ -341,6 +341,7 @@ host/win32/snapshot_lazy.c
 host/common/postcopy_tcp.c
 host/win32/file_locks.c
 host/win32/dir_fs.c
+host/win32/mount_io.c
 host/win32/unnamed.c
 host/win32/host_pipe.c
 host/win32/threads.c

@@ -1008,6 +1008,8 @@ static const char *restore_worker(WorkerProcess *self, const WindowsSnapshotView
     if (engine->load_settings) engine->load_settings(process->settings);
     kernel_clock_set_offset_ns(process->clock_offset);
     open_descriptor_table(self);
+    const char *broker = windows_snapshot_find(view, PART_BROKER, &size);
+    if (!broker || !size || broker[size - 1] || windows_broker_join(broker)) return "fork snapshot without its broker";
     windows_mounts_adopt(&worker.mounts, &process->mounts);
     const char *failure = mount_file_systems(self, engine->machine);
     if (failure) return failure;
@@ -1020,8 +1022,6 @@ static const char *restore_worker(WorkerProcess *self, const WindowsSnapshotView
     const char *dns = windows_snapshot_find(view, PART_DNS, &size);
     if (dns && (!size || dns[size - 1])) return "fork snapshot with malformed DNS rules";
     if ((failure = windows_instance_configure(&worker.instance, egress, dns))) return failure;
-    const char *broker = windows_snapshot_find(view, PART_BROKER, &size);
-    if (!broker || !size || broker[size - 1]) return "fork snapshot without its broker";
     if (join_instance(self, (HANDLE)(uintptr_t)process->processes, broker, process->pid))
         return "cannot set up the process's instance";
     return NULL;
@@ -2001,6 +2001,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         return reject("cannot read the snapshot");
     if (restoring && choose_engine(machine)) return reject("the snapshot is of a guest architecture this host cannot run");
     kernel_futex_init(&self->futex);
+    if (windows_broker_join(options->broker)) return reject("cannot join the mount broker");
     const char *failure = windows_mounts_from_options(&worker.mounts, options);
     open_descriptor_table(self);
     if (!failure) failure = mount_file_systems(self, machine);

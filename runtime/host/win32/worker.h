@@ -24,6 +24,7 @@ typedef struct {
     const char *guest_path;
     HANDLE root;
     int read_only;
+    int brokered; // an explicit sandboxed directory mount
     int immutable; // nothing changes it while the instance runs (core/fs/indexfs.h); read-only
 } WindowsWorkerMount;
 

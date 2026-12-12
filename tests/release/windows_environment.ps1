@@ -14,12 +14,12 @@ if ($LASTEXITCODE -or ($lines -join ',') -cne 'home-ok,layer-ok') { throw "Persi
 Write-Output 'Home and package files survived a new shell'
 
 # Explicit mounts must never opt into managed storage. Exercise an ordinary AppContainer
-# with the same directory, and check that opening a file in it is still denied.
+# with the same directory, and check access through the explicit grant.
 $homePath = Join-Path $env:VMIA_HOME 'home'
 $acl = (Get-Acl -LiteralPath $homePath).Sddl
-& $vmia run --root (Join-Path $PSScriptRoot 'alpine.pack') -v "${homePath}:/root" /bin/sh -c 'if cat /root/vmia-note; then exit 1; fi; exit 0'
-if ($LASTEXITCODE -or (Get-Acl -LiteralPath $homePath).Sddl -cne $acl) { throw 'Unexpected access through an explicit mount' }
-Write-Output 'Ordinary worker did not inherit shell storage access'
+$explicit = & $vmia run --root (Join-Path $PSScriptRoot 'alpine.pack') -v "${homePath}:/root" /bin/cat /root/vmia-note
+if ($LASTEXITCODE -or $explicit -cne 'home-ok' -or (Get-Acl -LiteralPath $homePath).Sddl -cne $acl) { throw 'Unexpected access through an explicit mount' }
+Write-Output 'Explicit mount preserved managed home ACLs'
 .\terminal.exe default
 if ($LASTEXITCODE) { throw 'Interactive login failed' }
 
@@ -36,11 +36,11 @@ function Assert-AccessRestored {
         throw 'Mount permissions changed after exit'
     }
 }
-$mount = "${project}:/work:share"
+$mount = "${project}:/work"
 & $vmia shell -v $mount -w /work -- /bin/sh -ec 'cat input > output; ln -s /etc/alpine-release version; cat version'
 if ($LASTEXITCODE -or (Get-Content (Join-Path $project 'output')) -cne 'host') { throw 'Mount writeback failed' }
 Assert-AccessRestored
-$release = & $vmia shell -v "$mount,ro" -w /work -- /bin/sh -ec 'cat version; if echo unwanted > input; then exit 1; fi'
+$release = & $vmia shell -v "${mount}:ro" -w /work -- /bin/sh -ec 'cat version; if echo unwanted > input; then exit 1; fi'
 if ($LASTEXITCODE -or $release -cne '3.21.3' -or (Get-Content $note) -cne 'host') { throw 'Read-only mount failed' }
 Assert-AccessRestored
 & $vmia run --root (Join-Path $PSScriptRoot 'counter.pack') -v $mount -w /work /usr/bin/guest-links
@@ -95,9 +95,9 @@ if ($LASTEXITCODE) { throw 'Python project failed' }
 if ($LASTEXITCODE -or (Get-Content (Join-Path $project 'result.txt')) -cne 'verified') { throw 'Node project failed' }
 & $vmia shell -v $mount -w /work -- /bin/sh -ec 'git --version; git init -b main; git add result.txt data.json value.json; git -c user.name=VMIA -c user.email=test@example.invalid commit -m test'
 if ($LASTEXITCODE) { throw 'Git commit failed' }
-$result = & $vmia shell -v "$mount,ro" -w /work -- git show HEAD:result.txt
+$result = & $vmia shell -v "${mount}:ro" -w /work -- git show HEAD:result.txt
 if ($LASTEXITCODE -or $result -cne 'verified') { throw 'Git readback failed' }
-$link = & $vmia shell -v "$mount,ro" -w /work -- git ls-tree HEAD data.json
+$link = & $vmia shell -v "${mount}:ro" -w /work -- git ls-tree HEAD data.json
 if ($LASTEXITCODE -or $link -notmatch '^120000 blob ') { throw 'Git symlink mode lost' }
 Assert-AccessRestored
 Write-Output 'Python, Node and Git shared one Windows project across shell launches'
@@ -132,3 +132,5 @@ function Measure-Project([string]$PathSpec) {
     }
 }
 Measure-Project $mount
+Write-Output "Direct ACL comparison"
+Measure-Project "${mount}:share"

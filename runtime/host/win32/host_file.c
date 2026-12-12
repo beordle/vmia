@@ -308,6 +308,13 @@ static int file_positioned_io(void *object) {
 
 // ---- Directories ------------------------------------------------------------------------------
 
+static int entry_owner(WindowsFile *file, const char *name, KernelOwner *out) {
+    KernelHostfs *fs = file->hostfs;
+    if (fs && fs->lower->read_record)
+        return fs->lower->read_record(fs->fs, (KernelFsNode){.handle = (uintptr_t)file->handle}, name, out);
+    return nt_owner_read_at(file->handle, name, out);
+}
+
 // The next host entry the guest sees: 1, 0 at the end of the directory, or a negative errno.
 static int listing_next(WindowsFile *file, Entry *out) {
     for (;;) {
@@ -337,7 +344,7 @@ static int listing_next(WindowsFile *file, Entry *out) {
         // Link markers can be moved between directories by the host. EaSize
         // lets the common case of a plain host file avoid an extra open.
         KernelOwner owner;
-        if (out->type == TYPE_REGULAR && info->EaSize && nt_owner_read_at(file->handle, out->name, &owner) > 0 &&
+        if (out->type == TYPE_REGULAR && info->EaSize && entry_owner(file, out->name, &owner) > 0 &&
             owner.type == KERNEL_S_IFLNK) out->type = TYPE_LINK;
         return 1;
     }
@@ -406,7 +413,7 @@ static int listing_seek(void *object, int64_t cookie) {
 static int listing_record(void *object, const char *name, KernelOwner *out) {
     WindowsFile *file = object;
     if (!file->hostfs || (!*name && !kernel_hostfs_nonliteral_possible(file->hostfs))) return 0;
-    return nt_owner_read_at(file->handle, name, out);
+    return entry_owner(file, name, out);
 }
 
 static const KernelListingSource listing_source = {.read = listing_read, .seek = listing_seek, .record = listing_record};

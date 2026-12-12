@@ -182,6 +182,7 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     OpenRequest request;
     int error = open_request(kflags, mode, &request);
     if (error) return error;
+    if (((WindowsDirFs *)opaque)->read_only) request.optional &= ~(FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA);
     Walk walk;
     HANDLE handle = NULL;
     error = walk_path(dir, path, &walk);
@@ -337,7 +338,8 @@ static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelSta
     CloseHandle(handle);
     if (error || !child || (out->mode & 0170000) != 0040000) return error;
     // The node a walk goes on from, opened as walk_path opens the directories it passes through.
-    status = nt_open(parent, leaf, (size_t)length, FILE_TRAVERSE, 0, NT_FILE_OPEN, NT_FILE_DIRECTORY_FILE, &handle);
+    status = nt_open(parent, leaf, (size_t)length, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN,
+                     NT_FILE_DIRECTORY_FILE, &handle);
     if (status < 0) return -nt_errno(status);
     *child = (KernelFsNode){.handle = (uintptr_t)handle};
     return 0;

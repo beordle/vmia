@@ -14,7 +14,7 @@ enum {
     OPTION_ROOTFS_WRITABLE = 2,
     OPTION_UNSANDBOXED = 4,
 };
-enum { MOUNT_READ_ONLY = 1, MOUNT_IMMUTABLE = 2 };
+enum { MOUNT_READ_ONLY = 1, MOUNT_IMMUTABLE = 2, MOUNT_BROKERED = 4 };
 enum { HANDLE_ROOTFS, HANDLE_ROOTFS_UPPER, HANDLE_INSTANCE, HANDLE_SNAPSHOT, HANDLE_CONTROL, HANDLE_READY, HANDLE_COUNT };
 
 static const char MAGIC[] = "VMIAWOPB"; // the header holds its 8 characters, not the NUL
@@ -101,7 +101,8 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
         for (size_t index = 0; index < options->mount_count; ++index) {
             const WindowsWorkerMount *mount = &options->mounts[index];
             header.mount_handles[index] = handle_value(mount->root);
-            header.mount_flags[index] = (mount->read_only ? MOUNT_READ_ONLY : 0) | (mount->immutable ? MOUNT_IMMUTABLE : 0);
+            header.mount_flags[index] = (mount->read_only ? MOUNT_READ_ONLY : 0) | (mount->immutable ? MOUNT_IMMUTABLE : 0) |
+                                        (mount->brokered ? MOUNT_BROKERED : 0);
         }
         memcpy(header.magic, MAGIC, sizeof(header.magic));
         memcpy(view, &header, sizeof(header));
@@ -175,6 +176,7 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
             .guest_path = mount_paths[index],
             .root = handle_from(header.mount_handles[index]),
             .read_only = (header.mount_flags[index] & MOUNT_READ_ONLY) != 0,
+            .brokered = (header.mount_flags[index] & MOUNT_BROKERED) != 0,
             .immutable = (header.mount_flags[index] & MOUNT_IMMUTABLE) != 0,
         };
     return ERROR_SUCCESS;

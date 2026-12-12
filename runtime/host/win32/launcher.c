@@ -11,6 +11,7 @@
 #include "shell_storage.h"
 #include "broker.h"
 #include "dir_fs.h"
+#include "core/task/cred.h"
 #include "fork.h"
 #include "snapshot.h"
 #include "host/win32/postcopy_tcp.h"
@@ -400,6 +401,14 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         // The broker makes every proxied connection with the setting's credentials; the worker
         // routes by the setting and keeps none.
         if (worker.start.egress) kernel_egress_strip_credentials((char *)worker.start.egress);
+        for (unsigned i = 0; i < worker.mount_count; ++i) {
+            const WindowsWorkerMount *mount = &worker.mounts[i];
+            if (!mount->brokered) continue;
+            if (kernel_identity_setup(worker.start.user, worker.start.allow_setuid ? "1" : NULL))
+                return report("invalid mount identity", ERROR_INVALID_PARAMETER);
+            error = windows_broker_mount(i, mount->root, mount->read_only);
+            if (error) return report("register broker mount", error);
+        }
         worker.instance = windows_broker_section();
         worker.broker = windows_broker_name();
     }
@@ -542,7 +551,7 @@ static HANDLE open_host(const char *path, int directory, WindowsShellStorage *st
                         ? CreateFileW(wide, WINDOWS_DIR_FS_ROOT_ACCESS | (prepare ? READ_CONTROL | WRITE_DAC : 0),
                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                       prepare ? NULL : &security, OPEN_EXISTING,
-                                      FILE_FLAG_BACKUP_SEMANTICS | (prepare ? FILE_FLAG_OPEN_REPARSE_POINT : 0), NULL)
+                                      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL)
                         : CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ, &security, OPEN_EXISTING,
                                       FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD error = GetLastError();
@@ -732,6 +741,7 @@ static int read_spec(const RunSpec *spec, Request *request) {
         HANDLE *share = NULL;
         if (mount->share && worker->mount_count < WINDOWS_WORKER_MOUNTS) share = &launch->shares[worker->mount_count];
         error = add_mount(worker, mount, home, share);
+        if (!error && sandboxed && !home && !share) worker->mounts[worker->mount_count - 1].brokered = 1;
     }
     if (!error) error = set_serials(launch, spec);
     if (!error) error = set_egress(request, spec->egress, spec->publish.count != 0);

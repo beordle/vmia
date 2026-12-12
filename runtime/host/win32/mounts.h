@@ -15,6 +15,7 @@
 #include "dir_fs.h"
 #include "fork.h"
 #include "worker.h"
+#include "mount_io.h"
 #include "core/fd/files.h"
 #include "../../core/fs/imagefs.h"
 #include "../../core/fs/indexfs.h"
@@ -32,6 +33,8 @@ typedef struct {
     int read_only;
     int immutable; // nothing changes it while the instance runs: mounted through `index`
     // Set when mounted.
+    unsigned slot;
+    WindowsMountProxy proxy;
     WindowsDirFs fs;
     KernelHostfs hostfs; // `fs` as the guest sees it (core/fs/hostfs.h)
     KernelIndexFs index;
@@ -82,7 +85,7 @@ typedef struct {
     struct {
         uint64_t root;
         char path[WINDOWS_MOUNTS_PATH];
-        uint32_t read_only, immutable;
+        uint32_t read_only, immutable, slot;
     } host[WINDOWS_WORKER_MOUNTS];
     uint32_t rootfs_writable;
 } WindowsMountsRecord;
