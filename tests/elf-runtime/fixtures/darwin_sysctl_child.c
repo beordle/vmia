@@ -22,7 +22,8 @@ static int install_policy(void) {
     const char source[] =
         "(version 1) (allow default) (allow file-write-setugid job-creation system-kas-info) "
         "(deny sysctl-write) (allow sysctl-write (sysctl-name \"hw.mempath\")) "
-        "(allow sysctl-read) (deny dynamic-code-generation)";
+        "(allow sysctl-read) (deny sysctl-read (sysctl-name \"kern.ostype\")) "
+        "(deny sysctl-read (sysctl-name \"hw.pagesize\")) (deny dynamic-code-generation)";
     char *error = NULL;
     struct SandboxProfile *profile = compile(source, NULL, &error);
     if (!profile) {
@@ -57,6 +58,16 @@ int main(void) {
         sysctl(mib, (unsigned)count, NULL, NULL, (void *)hostname, sizeof(hostname))) return 1;
 
     if (install_policy()) return 2;
+    int compat, page_mib[] = {CTL_HW, HW_PAGESIZE};
+    size_t compat_size = sizeof(compat);
+    if (sysctl(page_mib, 2, &compat, &compat_size, NULL, 0) ||
+        compat_size != sizeof(compat) || compat != getpagesize()) return 12;
+    uint64_t page_size;
+    size_t wide_size = sizeof(page_size);
+    if (sysctlbyname("hw.pagesize", &page_size, &wide_size, NULL, 0) != -1 || errno != EPERM) return 13;
+    ostype_size = sizeof(ostype);
+    if (sysctl(ostype_mib, 2, ostype, &ostype_size, NULL, 0) != -1 || errno != EPERM ||
+        sysctlbyname("kern.ostype", ostype, &ostype_size, NULL, 0) != -1 || errno != EPERM) return 11;
     if (sysctl(mib, (unsigned)count, NULL, NULL, (void *)new_hostname, sizeof(new_hostname)) != -1 ||
         errno != EPERM ||
         __sysctlbyname(hostname_key, sizeof(hostname_key), NULL, NULL, new_hostname, sizeof(new_hostname)) != -1 || errno != EPERM) return 3;

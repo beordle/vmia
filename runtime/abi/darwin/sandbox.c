@@ -13,7 +13,8 @@ enum {
     SYSTEM_ATTRIBUTE = 26, APPLE_INTERNAL = 0, VNODE_TYPE = 29, LAST_VNODE_TYPE = 7,
     PROCESS_TARGET = 14, IOKIT_ENTRY_CLASS = 17, IOKIT_CONNECTION = 19,
     PROCESS_PATH = 39, PROCESS_ATTRIBUTE = 43, IS_PLATFORM_BINARY = 4,
-    MOUNT_RELATIVE_PATH = 2, XATTR_NAME = 3, SOCKET_LOCAL = 8, SOCKET_CONTROL_NAME = 10,
+    MOUNT_RELATIVE_PATH = 2, XATTR_NAME = 3, SOCKET_LOCAL = 8, SOCKET_REMOTE = 9, SOCKET_CONTROL_NAME = 10,
+    SOCKET_DOMAIN = 11, SOCKET_TYPE = 12, SOCKET_PROTOCOL = 13,
     REGEX_FILTER_BIT = 0x80,
     PATH_REGEX = DARWIN_SANDBOX_PATH | REGEX_FILTER_BIT,
     MOUNT_RELATIVE_REGEX = MOUNT_RELATIVE_PATH | REGEX_FILTER_BIT,
@@ -365,12 +366,12 @@ static int match_group(const uint8_t *code, const uint8_t *end, int grouped, con
     if (code == end) return -LINUX_EINVAL;
     if (*code != SEARCH_BYTE) return match_pattern(code, end, group_end, input, (PatternMatch){0, 1}, 0);
     if (end - code < 2) return -LINUX_EINVAL;
-    if (!input->case_insensitive || (code[1] & 0x80)) return -LINUX_EOPNOTSUPP;
+    if (code[1] & 0x80) return -LINUX_EOPNOTSUPP;
     // An unanchored group scans for its first byte. Each suffix evaluation has fixed
     // starting position; nested searches are not accepted by match_pattern.
-    unsigned wanted = ascii_lower(code[1]);
+    unsigned wanted = input->case_insensitive ? ascii_lower(code[1]) : code[1];
     for (size_t i = 0; i < input->length; ++i) {
-        if (ascii_lower(input->bytes[i]) != wanted) continue;
+        if ((input->case_insensitive ? ascii_lower(input->bytes[i]) : input->bytes[i]) != wanted) continue;
         int result = match_pattern(code + 2, end, group_end, input, (PatternMatch){i + 1, 1}, 0);
         if (result) return result;
     }
@@ -381,7 +382,8 @@ static int match_group(const uint8_t *code, const uint8_t *end, int grouped, con
 static int match_pattern_program(const uint8_t *code, size_t size, const PatternInput *input) {
     const uint8_t *end = code + size;
     if (!size || *code != GROUPS) return match_group(code, end, 0, input);
-    if (!input->case_insensitive) return -LINUX_EOPNOTSUPP;
+    // Group delimiters also occur in case-sensitive XPC service lists.
+    // Each literal uses the comparison mode of the enclosing filter.
     int matched = 0;
     for (const uint8_t *group = code + 1;;) {
         // Find group boundaries along the top-level skip targets, past nested alternatives.
@@ -533,12 +535,12 @@ static int check_regex(const DarwinSandboxProfile *profile, const uint8_t *node,
     return matched;
 }
 
-static int local_socket_match(const DarwinSandboxProfile *profile, const uint8_t *node,
+static int socket_transport_match(const DarwinSandboxProfile *profile, const uint8_t *node,
                               enum DarwinSandboxSocket socket) {
     size_t offset = profile->data + (size_t)read16(node + 2) * 8;
     if (offset > profile->size || profile->size - offset < 4) return -LINUX_EINVAL;
     // The low bits describe both IP families with an optional transport. A nonzero
-    // port or host constraint needs the local socket address as well as its type.
+    // port or host constraint needs the socket address as well as its type.
     if (read16(profile->bytes + offset + 2)) return -LINUX_EOPNOTSUPP;
     switch (read16(profile->bytes + offset)) {
     case 3: return socket == DARWIN_SANDBOX_SOCKET_TCP || socket == DARWIN_SANDBOX_SOCKET_UDP;
@@ -751,7 +753,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
            EXEC_RULE = 256, SOCKET_RULE = 512, PREFERENCE_RULE = 1024, NOTIFICATION_RULE = 2048,
            SYSTEM_INFO_RULE = 4096, IO_PROPERTY_RULE = 8192, XATTR_RULE = 16384,
            SOCKET_BIND_RULE = 32768, SOCKET_INBOUND_RULE = 65536, BITMAP_RULE = 131072,
-           RIGHT_NAME_RULE = 262144 };
+           RIGHT_NAME_RULE = 262144, SYSTEM_SOCKET_RULE = 524288 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
     const uint32_t required[OPERATIONS] = {
@@ -802,6 +804,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_SHM_UNLINK] = SHM_RULE,
         [DARWIN_SANDBOX_MACH_LOOKUP] = MACH_RULE,
         [DARWIN_SANDBOX_MACH_REGISTER] = MACH_RULE,
+        [DARWIN_SANDBOX_SYSTEM_SOCKET] = SYSTEM_SOCKET_RULE,
         [DARWIN_SANDBOX_NETWORK_INBOUND] = SOCKET_INBOUND_RULE,
         [DARWIN_SANDBOX_NETWORK_BIND] = SOCKET_BIND_RULE,
         [DARWIN_SANDBOX_NETWORK_OUTBOUND] = SOCKET_RULE,
@@ -825,6 +828,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_SYSTEM_FCNTL] = BITMAP_RULE,
         [DARWIN_SANDBOX_SYSTEM_MAC_SYSCALL] = BITMAP_RULE,
         [DARWIN_SANDBOX_SYSCTL] = SYSCTL_RULE,
+        [DARWIN_SANDBOX_SYSCTL_READ] = SYSCTL_RULE,
         [DARWIN_SANDBOX_SYSCTL_WRITE] = SYSCTL_RULE,
         // The guest preference service checks the client policy using its Mach audit token.
         [DARWIN_SANDBOX_PREFERENCE_READ] = PREFERENCE_RULE,
@@ -845,7 +849,6 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
                             i == DARWIN_SANDBOX_DEVICE_CAMERA ||
                             i == DARWIN_SANDBOX_SETUGID || i == DARWIN_SANDBOX_PROCESS_FORK ||
                             i == DARWIN_SANDBOX_IOPOLICY_GET || i == DARWIN_SANDBOX_IOPOLICY_SET ||
-                            i == DARWIN_SANDBOX_SYSTEM_SOCKET ||
                             i == DARWIN_SANDBOX_PROCESS_LISTPIDS ||
                             i == DARWIN_SANDBOX_SYSTEM_AUDIT ||
                             i == DARWIN_SANDBOX_SYSTEM_DEBUG ||
@@ -869,7 +872,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
                 coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE | IO_OPEN_RULE |
                               TARGET_RULE | SYSCTL_RULE | EXEC_RULE | SOCKET_RULE | PREFERENCE_RULE |
                               NOTIFICATION_RULE | SYSTEM_INFO_RULE | IO_PROPERTY_RULE | XATTR_RULE |
-                              SOCKET_BIND_RULE | SOCKET_INBOUND_RULE | BITMAP_RULE | RIGHT_NAME_RULE;
+                              SOCKET_BIND_RULE | SOCKET_INBOUND_RULE | BITMAP_RULE | RIGHT_NAME_RULE | SYSTEM_SOCKET_RULE;
             continue;
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
@@ -920,9 +923,14 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
                 coverage[i] |= XATTR_RULE & coverage[yes] & coverage[no];
             continue;
         }
-        if (node[1] == SOCKET_LOCAL) {
-            if (local_socket_match(profile, node, DARWIN_SANDBOX_SOCKET_OTHER) >= 0)
-                coverage[i] = (SOCKET_BIND_RULE | SOCKET_INBOUND_RULE) & coverage[yes] & coverage[no];
+        if (node[1] == SOCKET_DOMAIN || node[1] == SOCKET_TYPE || node[1] == SOCKET_PROTOCOL) {
+            coverage[i] = SYSTEM_SOCKET_RULE & coverage[yes] & coverage[no];
+            continue;
+        }
+        if (node[1] == SOCKET_LOCAL || node[1] == SOCKET_REMOTE) {
+            unsigned rule = node[1] == SOCKET_REMOTE ? SOCKET_RULE : SOCKET_BIND_RULE | SOCKET_INBOUND_RULE;
+            if (socket_transport_match(profile, node, DARWIN_SANDBOX_SOCKET_OTHER) >= 0)
+                coverage[i] = rule & coverage[yes] & coverage[no];
             continue;
         }
         int path = node[1] == DARWIN_SANDBOX_PATH || node[1] == PATH_REGEX;
@@ -1014,12 +1022,16 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
             if (filter == PROCESS_TARGET && operand != DARWIN_SANDBOX_TARGET_SELF &&
                 operand != DARWIN_SANDBOX_TARGET_CHILD) return -LINUX_EOPNOTSUPP;
             match = operand == selector;
+        } else if (operation == DARWIN_SANDBOX_SYSTEM_SOCKET) {
+            // The netlink adapter does not carry an original Darwin socket tuple.
+            // An unconditional decision is usable, a conditional request is denied.
+            return 1;
         } else if (socket_address && node[1] == SOCKET_CONTROL_NAME) {
             // No guest socket family exposes Darwin kernel-control endpoints.
             match = 0;
-        } else if ((operation == DARWIN_SANDBOX_NETWORK_BIND || operation == DARWIN_SANDBOX_NETWORK_INBOUND) &&
-                   node[1] == SOCKET_LOCAL) {
-            match = local_socket_match(profile, node, selector);
+        } else if (((operation == DARWIN_SANDBOX_NETWORK_BIND || operation == DARWIN_SANDBOX_NETWORK_INBOUND) &&
+                    node[1] == SOCKET_LOCAL) || (operation == DARWIN_SANDBOX_NETWORK_OUTBOUND && node[1] == SOCKET_REMOTE)) {
+            match = socket_transport_match(profile, node, selector);
         } else if (!input && socket_address && (node[1] == DARWIN_SANDBOX_PATH || node[1] == PATH_REGEX)) {
             match = 0; // This endpoint has no filesystem name.
         } else if (!input && preference_operation(operation) && node[1] == DARWIN_SANDBOX_PREFERENCE_DOMAIN) {

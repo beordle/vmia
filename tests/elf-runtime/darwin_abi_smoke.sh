@@ -115,11 +115,11 @@ session)
     ;;
 bootstrap)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_bootstrap_child.c" -o "$out/root/bootstrap-child"
-    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/bootstrap-child"
+    exec "$elfrun" run --gui=host --root / "$out/root/parent" "$out/root/bootstrap-child"
     ;;
 windowserver)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_windowserver_child.c" -o "$out/root/windowserver-child"
-    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/windowserver-child"
+    exec "$elfrun" run --gui=host --root / "$out/root/parent" "$out/root/windowserver-child"
     ;;
 notify)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_notify_child.c" -o "$out/root/notify-child"
@@ -128,7 +128,7 @@ notify)
 screens)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_screens_child.c" -framework CoreGraphics \
         -o "$out/root/screens-child"
-    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/screens-child"
+    exec "$elfrun" run --gui=host --root / "$out/root/parent" "$out/root/screens-child"
     ;;
 appkit|appkit-auto)
     automated=0
@@ -136,7 +136,7 @@ appkit|appkit-auto)
     xcrun clang -arch arm64 -fobjc-arc -DVMIA_APPKIT_SMOKE_EVENTS="$automated" \
         "$fixtures/darwin_appkit_child.m" -framework AppKit -framework CoreGraphics \
         -o "$out/root/appkit-child"
-    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/appkit-child"
+    exec "$elfrun" run --gui=host --root / "$out/root/parent" "$out/root/appkit-child"
     ;;
 mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
     if [ "$mode" = mach ]; then

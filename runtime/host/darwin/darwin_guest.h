@@ -145,8 +145,11 @@ typedef struct {
     const char *root_url; // optional http(s):// URL for a remote ELFROOT3 rootfs pack
     const char *const *publish;
     size_t publish_count;
+    int gui_host;
 } DarwinGuestSettings;
 void darwin_guest_set_settings(const DarwinGuestSettings *settings);
+int darwin_guest_host_display(void);
+int32_t darwin_guest_display_session(void);
 // The guest's terminal sent `signal` (a Linux signal: SIGWINCH as its size changed, SIGINT for a
 // typed ^C), as a host terminal does: posted to every guest process of this host process
 // (kernel_signal_from_terminal, without a terminal to test the foreground group by). From any

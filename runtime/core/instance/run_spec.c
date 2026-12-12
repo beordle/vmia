@@ -74,6 +74,8 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
     if (spec->detach && !host->detach) return unavailable(message, capacity, "-d");
     if (spec->publish.count && !host->publish) return unavailable(message, capacity, "-p");
     if (spec->gui && !host->gui) return unavailable(message, capacity, "--gui");
+    if (spec->gui && !strcmp(spec->gui, "host") && !host->gui_host)
+        return refuse(message, capacity, "--gui=host", "host display bridge is only available on macOS");
     if (spec->gpu && !host->gpu) return unavailable(message, capacity, "--gpu");
     if (spec->audio && !host->audio) return unavailable(message, capacity, "--audio");
     if (spec->serial_count && !host->serial) return unavailable(message, capacity, "--serial");
@@ -165,8 +167,10 @@ int run_spec_environment(const RunSpec *spec, char *const *caller, RunStrings *o
         const char *term = lookup(caller, "TERM");
         if (term && !failed) failed = set(out, term);
     }
-    if (spec->gui && !failed) failed = set(out, "XDG_RUNTIME_DIR=" RUN_DISPLAY_RUNTIME_DIR);
-    if (spec->gui && !failed) failed = set(out, "WAYLAND_DISPLAY=" RUN_DISPLAY_WAYLAND);
+    if (spec->gui && strcmp(spec->gui, "host") && !failed) {
+        failed = set(out, "XDG_RUNTIME_DIR=" RUN_DISPLAY_RUNTIME_DIR);
+        if (!failed) failed = set(out, "WAYLAND_DISPLAY=" RUN_DISPLAY_WAYLAND);
+    }
     if (spec->gpu && !failed) failed = set(out, "LD_LIBRARY_PATH=/usr/lib/vmia");
     for (size_t i = 0; i < spec->env.count && !failed; ++i) {
         const char *setting = spec->env.items[i];
