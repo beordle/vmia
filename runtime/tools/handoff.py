@@ -227,9 +227,15 @@ def run_target(target, timing=None):
     target.stdin.close()
     if timing:
         granted = time.monotonic_ns()
-        start, received, staging, ready, size = timing
+        start, received, staging, ready, size, retired, witnessed = timing
         # All timestamps belong to the authority machine, including remote cuts.
-        report = {"snapshot_bytes": size, "request_to_grant_ms": (granted - start) // 1000000,
+        report = {"snapshot_bytes": size, "request_ns": start, "grant_ns": granted,
+                  "request_to_cut_ms": (received - start) // 1000000,
+                  "cut_to_stage_ms": (staging - received) // 1000000,
+                  "ready_to_retire_ms": (retired - ready) // 1000000,
+                  "exit_wait_ms": (witnessed - retired) // 1000000,
+                  "commit_ms": (granted - witnessed) // 1000000,
+                  "request_to_grant_ms": (granted - start) // 1000000,
                   "received_to_grant_ms": (granted - received) // 1000000,
                   "stage_to_ready_ms": (ready - staging) // 1000000,
                   "ready_to_grant_ms": (granted - ready) // 1000000}
@@ -262,8 +268,12 @@ def agent(args):
                 retire(source)
                 return 0
         owner, sha = receive(inp, path)
+        staging = time.monotonic_ns()
         with child(restore(args, owner, path, sha)) as target:
             expect(target.stdout, b"READY\n")
+            if args.timings:
+                print("handoff restore", json.dumps({"instance": owner,
+                      "restore_ms": (time.monotonic_ns() - staging) // 1000000}), file=sys.stderr, flush=True)
             send(out, b"READY\n")
             require(inp.read(1) == b"G", "transfer cancelled")
             return run_target(target)
@@ -287,10 +297,14 @@ def activate(auth, args, cut, path, source=None, timing=None):
         if source is not None:
             auth.transition(attempt, "preparing", "retiring")
             retire(source)
+            if timing:
+                timing.append(time.monotonic_ns())
             deadline = time.monotonic() + 30
             while not auth.retired(cut):
                 require(time.monotonic() < deadline, "source exit unconfirmed, grant withheld")
                 time.sleep(0.025)
+            if timing:
+                timing.append(time.monotonic_ns())
             auth.transition(attempt, "retiring", "committed")
         # After a crash in committed, the target can be staged again. Spend the
         # grant durably BEFORE writing G. Even a lost reply cannot repeat G.
@@ -344,8 +358,9 @@ def main():
         if name == "run":
             p.add_argument("--cpu", help="guest CPU baseline supported on both hosts")
             p.add_argument("program", nargs="+")
+        if name in ("move", "receive"):
+            p.add_argument("--timings", action="store_true", help="report handoff timings on stderr")
         if name == "move":
-            p.add_argument("--timings", action="store_true", help="report controller timings and cut size on stderr")
             p.add_argument("--revision", type=int, required=True)
             p.add_argument("--to", default="", help="trusted endpoint wrapper executable")
         if name in ("status", "resume", "cancel"):

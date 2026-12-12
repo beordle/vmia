@@ -5,6 +5,8 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <time.h>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -93,17 +95,27 @@ done:
 
 const char *posix_handoff_open(const char *root, const char *restore, int ro, const char *digest,
                                int *pack, int *image) {
+    int profile = restore && getenv("VMIA_HANDOFF_PROFILE");
+    struct timespec start = {0}, pinned = {0}, checked = {0};
+    if (profile) clock_gettime(CLOCK_MONOTONIC, &start);
     *image = -1;
     *pack = pin_file(root);
     if (*pack < 0) return "cannot pin local root pack";
     if (!restore) return NULL;
     *image = pin_file(restore);
+    if (profile) clock_gettime(CLOCK_MONOTONIC, &pinned);
     SnapshotSource src, target;
     PosixSnapshotFileSource s, t;
     const char *error = "cannot pin local snapshot";
     if (*image >= 0 && !posix_snapshot_source_file_init(&src, &s, *image) &&
         !posix_snapshot_source_file_init(&target, &t, *pack))
         error = snapshot_handoff_check(&src, &target, ro, digest);
+    if (profile) {
+        clock_gettime(CLOCK_MONOTONIC, &checked);
+        fprintf(stderr, "handoff check {\"pin_ms\":%.2f,\"check_ms\":%.2f}\n",
+                (pinned.tv_sec - start.tv_sec) * 1000.0 + (pinned.tv_nsec - start.tv_nsec) / 1e6,
+                (checked.tv_sec - pinned.tv_sec) * 1000.0 + (checked.tv_nsec - pinned.tv_nsec) / 1e6);
+    }
     if (error) {
         close(*pack);
         if (*image >= 0) close(*image);
