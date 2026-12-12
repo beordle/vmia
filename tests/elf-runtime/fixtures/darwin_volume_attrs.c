@@ -199,7 +199,25 @@ static int check_merged_paths(void) {
     return 0;
 }
 
+// A file or subdirectory several components below a mount. Compare the
+// pathname and the retained descriptor to the volume root, including its name.
+static int check_descendant(const char *name, const char *root) {
+    struct stat st, top;
+    struct statfs by_name, by_fd, volume;
+    int fd = open(name, O_RDONLY);
+    if (fd < 0) return 1;
+    int error = fstat(fd, &st) || stat(root, &top) || statfs(root, &volume) ||
+                statfs(name, &by_name) || fstatfs(fd, &by_fd);
+    close(fd);
+    return error || st.st_dev != top.st_dev ||
+           memcmp(&by_name.f_fsid, &volume.f_fsid, sizeof(volume.f_fsid)) ||
+           memcmp(&by_fd.f_fsid, &volume.f_fsid, sizeof(volume.f_fsid)) ||
+           strcmp(by_name.f_mntonname, root) || strcmp(by_fd.f_mntonname, root);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--descendant"))
+        return check_descendant(argv[2], argv[3]);
     // Give the private directory an explicit guest owner. The two hosts
     // can map an unmarked directory to different default identities.
     if (argc == 2 && !strcmp(argv[1], "--set-owner")) {

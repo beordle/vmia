@@ -424,11 +424,16 @@ static const char *darwin_volume_root(KernelFiles *files, const KernelMount *mou
         size_t parent_len = slash == storage ? 1 : (size_t)(slash - storage);
         char saved = storage[parent_len];
         storage[parent_len] = 0;
+        // Resolve each parent as a metadata query. On an overlay the broker
+        // can walk both layers in one request. Rewalking each component and
+        // then asking for its stat separately was quadratic in path depth.
         KernelPath parent;
-        if (kernel_path_resolve(files, KERNEL_AT_FDCWD, storage, KERNEL_PATH_FOLLOW, &parent)) break;
         KernelStat st = {0};
-        int error = parent.mount->ops->stat ?
-            parent.mount->ops->stat(parent.mount->fs, parent.node, parent.rest, 0, &st) : -LINUX_EOPNOTSUPP;
+        if (kernel_path_resolve_stat(files, KERNEL_AT_FDCWD, storage, KERNEL_PATH_FOLLOW, &parent, &st)) break;
+        int error = 0;
+        if (!st.mode)
+            error = parent.mount->ops->stat ?
+                parent.mount->ops->stat(parent.mount->fs, parent.node, parent.rest, 0, &st) : -LINUX_EOPNOTSUPP;
         kernel_path_release(&parent);
         if (error) break;
         darwin_volume_identity(&st);

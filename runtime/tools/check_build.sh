@@ -877,6 +877,12 @@ check_I() {
             volume_upper=$(mktemp -d "$out/volume-upper.XXXXXX") &&
             mkdir -p "$volume_upper/System" "$volume_upper/Users/vmia/Desktop" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" /Users/vmia/Desktop &&
+            preboot=/System/Volumes/Preboot &&
+            if [ -d "$preboot/Cryptexes" ]; then
+                "$volume_test" --descendant "$preboot/Cryptexes" "$preboot" &&
+                "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" \
+                    "$volume_test" --descendant "$preboot/Cryptexes" "$preboot"
+            fi &&
             merged=$(mktemp -d "$out/volume-merged.XXXXXX") &&
             mkdir -p "$merged/upper/System/Library/cross" "$merged/upper/usr/bin" "$merged/upper/bin" "$merged/mount/dir" &&
             touch "$merged/upper/bin/.wh.ls" "$merged/upper/usr/bin/.wh..wh..opq" "$merged/upper/usr/bin/upper-only" &&
