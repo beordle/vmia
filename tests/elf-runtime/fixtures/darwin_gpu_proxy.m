@@ -1,4 +1,4 @@
-// One supervisor connection and one shared page. The test stands in for the
+// One supervisor connection and two shared pages. The test stands in for the
 // job broker, leaving the proxy, command translation, service and Metal intact.
 #include "host/darwin/gpu_ipc.h"
 #include "host/darwin/instance_shared.h"
@@ -20,6 +20,67 @@ int darwin_instance_gpu_connect(void) {
     int fd = endpoint;
     endpoint = -1;
     return fd;
+}
+
+// Copy an interior rectangle into a CPU-filled surface. A full texture
+// readback must preserve the border, row padding and unused part of the page.
+static int check_surface_blits(KernelGpuContext *context, int fd, unsigned char *bytes, size_t page) {
+    const KernelGpuBackend *proxy = context->backend;
+    void *ctx = context->backend_ctx;
+    enum { stride = 256, width = 48, height = 16 };
+    CHECK(page >= stride * height);
+    VmiaGpuTextureDesc desc = {
+        .texture_type = MTLTextureType2D, .pixel_format = MTLPixelFormatBGRA8Unorm,
+        .width = width, .height = height, .depth = 1, .bytes_per_row = stride,
+        .has_surface = 1, .pixels_size = page,
+    };
+    for (unsigned i = 0; i < 2; ++i) {
+        void *tex = proxy->texture_create_shared(ctx, context, &desc, fd, i * page, 2 * page);
+        CHECK(tex);
+        context->objects[5 + i] = (KernelGpuObject){.kind = VMIA_GPU_OBJ_TEXTURE, .size = page, .backend_obj = tex};
+    }
+    const struct {
+        unsigned from_buffer, x, y, w, h;
+    } cases[] = {
+        {0, 9, 4, 17, 7}, {1, 9, 4, 17, 7}, // Interior rectangles.
+        {0, 0, 0, width - 1, height}, {1, 0, 0, width, height - 1}, // One untouched edge.
+        {0, 0, 0, width, height}, {1, 0, 0, width, height}, // Full overwrites.
+    };
+    int failed = 0;
+    for (unsigned pass = 0; pass < sizeof(cases) / sizeof(cases[0]); ++pass) {
+        unsigned x = cases[pass].x, y = cases[pass].y, w = cases[pass].w, h = cases[pass].h;
+        unsigned from_buffer = cases[pass].from_buffer;
+        VmiaGpuCmdBlitCopyTex texture = {
+            .hdr = {.op = VMIA_GPU_CMD_BLIT_COPY_TEX_TO_TEX, .size = sizeof(texture)},
+            .src_texture = 5, .dst_texture = 6, .dst_x = x, .dst_y = y, .width = w, .height = h, .depth = 1,
+        };
+        VmiaGpuCmdBlitBufTex buffer = {
+            .hdr = {.op = VMIA_GPU_CMD_BLIT_COPY_BUF_TO_TEX, .size = sizeof(buffer)},
+            .buffer = 7, .texture = 6, .bytes_per_row = stride, .bytes_per_image = stride * h,
+            .x = x, .y = y, .width = w, .height = h, .depth = 1,
+        };
+        // Change the backing between submissions to catch stale texture contents.
+        unsigned char border = (unsigned char)(0x5c + pass);
+        for (size_t i = 0; i < page; ++i) bytes[i] = (unsigned char)(i + i / stride + pass);
+        memset(bytes + page, border, page);
+        uint64_t fence = 0;
+        const void *cmd = from_buffer ? (const void *)&buffer : (const void *)&texture;
+        CHECK(!proxy->submit(ctx, context, cmd, from_buffer ? sizeof(buffer) : sizeof(texture), &fence));
+        CHECK(fence && !proxy->wait_fence(ctx, fence));
+        size_t bad_inside = 0, bad_outside = 0;
+        for (size_t i = 0; i < page; ++i) {
+            CHECK(bytes[i] == (unsigned char)(i + i / stride + pass));
+            size_t row = i / stride, col = i % stride;
+            if (row >= y && row < y + h && col >= x * 4 && col < (x + w) * 4)
+                bad_inside += bytes[page + i] != bytes[(row - y) * stride + col - x * 4];
+            else
+                bad_outside += bytes[page + i] != border;
+        }
+        fprintf(stderr, "Darwin GPU %s to texture %ux%u: %zu incorrect bytes inside, %zu outside\n",
+                from_buffer ? "buffer" : "texture", w, h, bad_inside, bad_outside);
+        failed |= bad_inside || bad_outside;
+    }
+    return failed;
 }
 
 int main(void) {
@@ -50,17 +111,16 @@ int main(void) {
     uint64_t size = 0;
     int fd = -1;
     void *object = NULL;
-    CHECK(!proxy->buffer_create_shared(ctx, page, 0, &object, &fd, &size));
-    CHECK(object && fd >= 0 && size == page);
-    unsigned char *bytes = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
+    CHECK(!proxy->buffer_create_shared(ctx, 2 * page, 0, &object, &fd, &size));
+    CHECK(object && fd >= 0 && size == 2 * page);
+    unsigned char *bytes = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     CHECK(bytes != MAP_FAILED);
-    memset(bytes, 0x35, page);
+    memset(bytes, 0x35, size);
     // Use a client handle unrelated to the first handle issued by the server.
     context.capacity = 8;
     context.objects = calloc(context.capacity, sizeof(*context.objects));
     CHECK(context.objects);
-    context.objects[7] = (KernelGpuObject){.kind = VMIA_GPU_OBJ_BUFFER, .size = page, .backend_obj = object};
+    context.objects[7] = (KernelGpuObject){.kind = VMIA_GPU_OBJ_BUFFER, .size = size, .backend_obj = object};
     VmiaGpuCmdBlitFillBuf fill = {
         .hdr = {.op = VMIA_GPU_CMD_BLIT_FILL_BUF, .size = sizeof(fill)},
         .buffer = 7, .value = 0xa6, .offset = 64, .length = 256,
@@ -68,15 +128,18 @@ int main(void) {
     uint64_t fence = 0;
     CHECK(!proxy->submit(ctx, &context, &fill, sizeof(fill), &fence));
     CHECK(fence && !proxy->wait_fence(ctx, fence));
-    for (size_t i = 0; i < page; ++i)
+    for (size_t i = 0; i < size; ++i)
         CHECK(bytes[i] == (i >= 64 && i < 320 ? 0xa6 : 0x35));
+    int failed = check_surface_blits(&context, fd, bytes, page);
+    close(fd);
     kernel_gpu_context_destroy(&context);
-    CHECK(!munmap(bytes, page));
+    CHECK(!munmap(bytes, size));
     // The detached service closes its end after releasing the Metal resources.
     CHECK(!shutdown(observer, SHUT_WR));
     char extra;
     CHECK(read(observer, &extra, 1) == 0);
     close(observer);
+    CHECK(!failed);
     puts("Darwin GPU proxy: connection failure, Metal fill, fence and shared readback passed");
     return 0;
 }

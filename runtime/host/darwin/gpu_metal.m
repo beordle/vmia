@@ -1015,6 +1015,28 @@ static void metal_object_destroy(void *vctx, uint32_t kind, void *backend_obj) {
     }
 }
 
+typedef struct {
+    HostMetalTexture *items[128];
+    uint32_t count;
+} MetalSurfaceReads;
+
+static void metal_read_surface(MetalSurfaceReads *reads, HostMetalTexture *texture) {
+    if (!texture || !texture->texture || !texture->backing_buffer || !texture->bytes_per_row) return;
+    for (uint32_t i = 0; i < reads->count; ++i)
+        if (reads->items[i] == texture) return;
+    if (reads->count < sizeof(reads->items) / sizeof(reads->items[0]))
+        reads->items[reads->count++] = texture;
+}
+
+// The final blit writes the entire base image back to the shared pages.
+// Import the destination first when the copy leaves any of those pixels intact.
+static void metal_preserve_blit_target(MetalSurfaceReads *reads, HostMetalTexture *dst,
+                                       uint32_t level, uint32_t slice, uint32_t x, uint32_t y,
+                                       uint32_t width, uint32_t height) {
+    if (dst && (level || slice || x || y || width != dst->width || height != dst->height))
+        metal_read_surface(reads, dst);
+}
+
 static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                         const void *cmd_bytes, size_t cmd_len, uint64_t *fence_out) {
     HostMetalContext *ctx = (HostMetalContext *)vctx;
@@ -1026,11 +1048,9 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
         id<MTLRenderCommandEncoder> renc = nil;
         id<MTLComputeCommandEncoder> cenc = nil;
         @try {
-        // Pre-pass: GPU hardware blit IN for any IOSurface-backed textures sampled by this command buffer
-        // (e.g. client windows written by loginwindow/SecurityAgent/Finder into shared IOSurface pages).
+        // Import shared pixels once before encoding any reads or partial writes.
         {
-            HostMetalTexture *read_surfaces[128] = {0};
-            uint32_t read_count = 0;
+            MetalSurfaceReads reads = {0};
             const uint8_t *sp = (const uint8_t *)cmd_bytes;
             size_t soff = 0;
             while (sp && soff + sizeof(VmiaGpuCmdHeader) <= cmd_len) {
@@ -1043,11 +1063,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                     VmiaGpuCmdBindSlot bs;
                     memcpy(&bs, sp + soff, sizeof(bs));
                     HostMetalTexture *ht = kernel_gpu_lookup(gctx, bs.handle, VMIA_GPU_OBJ_TEXTURE);
-                    if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 128) {
-                        int dup = 0;
-                        for (uint32_t k = 0; k < read_count; ++k) if (read_surfaces[k] == ht) { dup = 1; break; }
-                        if (!dup) read_surfaces[read_count++] = ht;
-                    }
+                    metal_read_surface(&reads, ht);
                 } else if (sh.op == VMIA_GPU_CMD_BEGIN_RENDER_PASS && sh.size >= sizeof(VmiaGpuCmdBeginRenderPass)) {
                     VmiaGpuCmdBeginRenderPass rp;
                     memcpy(&rp, sp + soff, sizeof(rp));
@@ -1055,46 +1071,41 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                     for (uint32_t i = 0; i < cc; ++i) {
                         if (rp.colors[i].load_action != MTLLoadActionLoad) continue;
                         HostMetalTexture *ht = kernel_gpu_lookup(gctx, rp.colors[i].texture, VMIA_GPU_OBJ_TEXTURE);
-                        if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 128) {
-                            int dup = 0;
-                            for (uint32_t k = 0; k < read_count; ++k) if (read_surfaces[k] == ht) { dup = 1; break; }
-                            if (!dup) read_surfaces[read_count++] = ht;
-                        }
+                        metal_read_surface(&reads, ht);
                     }
                 } else if (sh.op == VMIA_GPU_CMD_BLIT_COPY_TEX_TO_TEX && sh.size >= sizeof(VmiaGpuCmdBlitCopyTex)) {
                     VmiaGpuCmdBlitCopyTex bt;
                     memcpy(&bt, sp + soff, sizeof(bt));
                     HostMetalTexture *ht = kernel_gpu_lookup(gctx, bt.src_texture, VMIA_GPU_OBJ_TEXTURE);
-                    if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 128) {
-                        int dup = 0;
-                        for (uint32_t k = 0; k < read_count; ++k) if (read_surfaces[k] == ht) { dup = 1; break; }
-                        if (!dup) read_surfaces[read_count++] = ht;
+                    metal_read_surface(&reads, ht);
+                    HostMetalTexture *dst = kernel_gpu_lookup(gctx, bt.dst_texture, VMIA_GPU_OBJ_TEXTURE);
+                    if (bt.slice_count && bt.level_count) {
+                        if (bt.dst_level || bt.dst_slice) metal_read_surface(&reads, dst);
+                    } else {
+                        metal_preserve_blit_target(&reads, dst, bt.dst_level, bt.dst_slice,
+                                                   bt.dst_x, bt.dst_y, bt.width, bt.height);
                     }
-                } else if (sh.op == VMIA_GPU_CMD_BLIT_COPY_TEX_TO_BUF && sh.size >= sizeof(VmiaGpuCmdBlitBufTex)) {
+                } else if ((sh.op == VMIA_GPU_CMD_BLIT_COPY_TEX_TO_BUF ||
+                            sh.op == VMIA_GPU_CMD_BLIT_COPY_BUF_TO_TEX) && sh.size >= sizeof(VmiaGpuCmdBlitBufTex)) {
                     VmiaGpuCmdBlitBufTex bt;
                     memcpy(&bt, sp + soff, sizeof(bt));
                     HostMetalTexture *ht = kernel_gpu_lookup(gctx, bt.texture, VMIA_GPU_OBJ_TEXTURE);
-                    if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 128) {
-                        int dup = 0;
-                        for (uint32_t k = 0; k < read_count; ++k) if (read_surfaces[k] == ht) { dup = 1; break; }
-                        if (!dup) read_surfaces[read_count++] = ht;
-                    }
+                    if (sh.op == VMIA_GPU_CMD_BLIT_COPY_TEX_TO_BUF)
+                        metal_read_surface(&reads, ht);
+                    else
+                        metal_preserve_blit_target(&reads, ht, bt.level, bt.slice, bt.x, bt.y, bt.width, bt.height);
                 } else if (sh.op == VMIA_GPU_CMD_BLIT_GENERATE_MIPMAPS && sh.size >= sizeof(VmiaGpuCmdHandle)) {
                     VmiaGpuCmdHandle ch;
                     memcpy(&ch, sp + soff, sizeof(ch));
                     HostMetalTexture *ht = kernel_gpu_lookup(gctx, ch.handle, VMIA_GPU_OBJ_TEXTURE);
-                    if (ht && ht->texture && ht->backing_buffer && ht->bytes_per_row && read_count < 128) {
-                        int dup = 0;
-                        for (uint32_t k = 0; k < read_count; ++k) if (read_surfaces[k] == ht) { dup = 1; break; }
-                        if (!dup) read_surfaces[read_count++] = ht;
-                    }
+                    metal_read_surface(&reads, ht);
                 }
                 soff += sh.size;
             }
-            if (read_count > 0) {
+            if (reads.count > 0) {
                 id<MTLBlitCommandEncoder> blitIn = [cb blitCommandEncoder];
-                for (uint32_t k = 0; k < read_count; ++k) {
-                    HostMetalTexture *ht = read_surfaces[k];
+                for (uint32_t k = 0; k < reads.count; ++k) {
+                    HostMetalTexture *ht = reads.items[k];
                     [blitIn copyFromBuffer:ht->backing_buffer
                               sourceOffset:0
                          sourceBytesPerRow:ht->bytes_per_row
