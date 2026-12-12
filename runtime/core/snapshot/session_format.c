@@ -79,6 +79,16 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
                     error = kernel_snapshot_get_host_pipe(&record, kernel_snapshot_kind_version(kind), &entry->pipe);
                     if (!error) error = add_pipe(objects, &object_count, &entry->pipe, &entry->pipe_id);
                 }
+            } else {
+                SnapshotReader saved = objects[object].object.record;
+                SnapshotReader a = saved, b = record;
+                if ((snapshot_get_u32(&a) == KERNEL_SNAPSHOT_FILE_IMAGE ||
+                     snapshot_get_u32(&b) == KERNEL_SNAPSHOT_FILE_IMAGE) &&
+                    (saved.size - saved.position != record.size - record.position ||
+                     memcmp(saved.data + saved.position, record.data + record.position, record.size - record.position))) {
+                    error = -LINUX_EINVAL;
+                    break;
+                }
             }
             references[i][fd] = (uint16_t)(object + 1);
         }
@@ -288,7 +298,9 @@ static int read_session(const SnapshotSource *source, SnapshotSessionSource *out
         if (metadata) {
             unsigned char prefix[8];
             if ((err = source->read(source->context, pos, sizeof(prefix), prefix))) goto fail;
-            if (session_le32(prefix) != SNAPSHOT_FILE || session_le32(prefix + 4) != KERNEL_SNAPSHOT_FILE_PATH)
+            uint32_t file_kind = session_le32(prefix + 4);
+            if (session_le32(prefix) != SNAPSHOT_FILE ||
+                (file_kind != KERNEL_SNAPSHOT_FILE_PATH && file_kind != KERNEL_SNAPSHOT_FILE_IMAGE))
                 take = sizeof(prefix);
             else if (take > KERNEL_PATH_MAX + 64) { err = -LINUX_EINVAL; goto fail; }
         }

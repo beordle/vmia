@@ -1,6 +1,8 @@
 // The guest's mount table (core/fs/mount_plan.h).
 
 #include "mount_plan.h"
+#include "core/fs/imagefs.h"
+#include "core/instance/instance.h"
 #include "../linux_errno.h"
 
 #include <string.h>
@@ -56,6 +58,7 @@ static const char *mount_root(KernelMountTable *table, const KernelMountPlan *pl
 const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountPlan *plan, KernelFiles *files,
                                      const KernelMountProcess *process, struct Instance *instance) {
     memset(table, 0, sizeof(*table));
+    table->root_image = kernel_imagefs_of(plan->root.ops, plan->root.fs);
     const char *failed = mount_root(table, plan, files);
     if (failed) return failed;
     for (size_t i = 0; i < plan->dir_count; ++i) {
@@ -88,6 +91,10 @@ const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountP
 }
 
 int kernel_mount_table_join(KernelMountTable *table, struct Instance *instance) {
+    if (table->root_image) {
+        table->root_image->instance = instance;
+        instance->root_image = table->root_image;
+    }
     int error = kernel_builtin_join(&table->vfs, instance);
     if (!error) error = kernel_gpu_driver_join(&table->gpu_driver, instance);
     if (!error && table->upper.store)

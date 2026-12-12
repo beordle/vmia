@@ -595,6 +595,7 @@ static int member_record_ex(const RunSpec *spec, RunStrings argv, RunStrings env
     if (restore && run_spec_remap(spec, &remap)) return ENOMEM;
     WorkerStart start = {.argv = argv, .env = env, .cwd = cwd, .user = user, .restore = restore,
                          .restore_lazy = restore && spec->restore_lazy,
+                         .standby = restore && spec->standby,
                          .restore_url = (restore && is_remote_restore_url(spec->restore)) ? spec->restore : NULL,
                          .root_url = (spec->root_kind == RUN_ROOT_PACK && is_http_url(spec->root.host)) ? spec->root.host : NULL,
                          .restore_member = restore_member,

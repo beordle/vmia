@@ -42,6 +42,7 @@
 #include "host/posix/postcopy_tcp.h"
 #include "host/posix/snapshot_lazy.h"
 #include "host/posix/snapshot_session.h"
+#include "host/posix/handoff.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
 #include "core/util/debug_options.h"
@@ -3391,6 +3392,15 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
     return 0;
 }
 
+static int restore_leader_ready(void *opaque, KernelSnapshotRestore *restore) {
+    const WorkerStart *start = opaque;
+    int error = 0;
+    if (!error && start && start->standby) error = handoff_exchange("READY\n", 6, 'G');
+    if (error == -LINUX_ECANCELED) snprintf(restore->message, sizeof(restore->message), "handoff cancelled");
+    return error;
+}
+
+
 int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int trace, int image, int snapshots,
                          void (*resumed)(const void *context), const void *context) {
     const WorkerStart *start = context;
@@ -3505,7 +3515,7 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
             restore.source_base = span.offset;
             error = kernel_snapshot_restore_source(&restore, &member_src);
             if (!error && !threads.count) error = -LINUX_EINVAL;
-            error = posix_snapshot_restore_member_barrier(inst, &restore, member_idx, member_count, error, NULL, NULL);
+            error = posix_snapshot_restore_member_barrier(inst, &restore, member_idx, member_count, error, restore_leader_ready, (void *)start);
             snapshot_session_source_release(sess_src);
             free(sess_src);
         } else {
@@ -3530,6 +3540,7 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
         munmap(data, size);
     }
 
+    if (!error && threads.count && !multi) error = restore_leader_ready((void *)start, &restore);
     if (error || !threads.count) {
         dprintf(diagnostic_fd, "vmia: cannot restore checkpoint: %s\n", error ? restore.message : "no guest thread");
         return 125;

@@ -67,7 +67,14 @@ def check_handoff(vmia, rootfs, snapshot, work, env, engine, before, after, comm
                                     capture_output=True, timeout=10)
             if result.returncode == 0 or why not in result.stderr or "tick " in result.stdout:
                 raise RuntimeError(f"unexpected handoff: {result}")
-        command([*args[1:], "--name", "target", "--root", rootfs, snapshot], after)
+        gate = [*args, "--standby", "--name", "target", "--root", rootfs, snapshot]
+        denied = subprocess.run(gate, env=env, input=b"", capture_output=True, timeout=20)
+        if not denied.returncode or denied.stdout.splitlines() != [b"READY"]:
+            raise RuntimeError(f"standby ran without a grant: {denied}")
+        run = subprocess.run(gate, env=env, input=b"G", capture_output=True, timeout=30)
+        if run.returncode or not run.stdout.startswith(b"READY\n"):
+            raise RuntimeError(f"standby failed: {run}")
+        after.write_bytes(run.stdout)
         check_ticks(f"pinned pack {mode}", before, after)
 
 
@@ -109,7 +116,13 @@ def run_local(vmia, rootfs, source, target, handoff=False, fork=False, export=No
                     changed = pack.read(1)[0] ^ 1
                     pack.seek(-1, os.SEEK_END)
                     pack.write(bytes([changed]))
-            command(["snapshot", "--exit", "source", snapshot], save_log)
+            if handoff:
+                saved = subprocess.run([vmia, "snapshot", "--hold", "source", snapshot], env=env,
+                                       input=b"C", capture_output=True, timeout=30)
+                if saved.returncode or saved.stdout != b"FROZEN\n":
+                    raise RuntimeError(f"hold failed: {saved}")
+            else:
+                command(["snapshot", "--exit", "source", snapshot], save_log)
             if guest.wait(timeout=10) != 0:
                 raise RuntimeError(f"{label}: source exited with status {guest.returncode}")
             if handoff:

@@ -7,6 +7,7 @@
 #include "audio.h"
 #include "audio_devices.h"
 #include "control.h"
+#include "handoff.h"
 #include "terminal.h"
 #include "shell_storage.h"
 #include "broker.h"
@@ -412,6 +413,14 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         worker.instance = windows_broker_section();
         worker.broker = windows_broker_name();
     }
+    // Even a single standby worker needs the session barrier: all restored
+    // threads must stay parked until the launcher receives the grant.
+    int standby = worker.start.standby;
+    worker.start.standby = false;
+    if (standby && !grouped) {
+        session = (SnapshotSession){.members = 1};
+        grouped = 1;
+    }
     if (!grouped) {
         HANDLE child;
         int error = spawn_worker(sid, folder, program, launch, &worker, probe, &child);
@@ -443,6 +452,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         if (!status) status = wait_restorer(children[i], &checkpoint->member[i]);
         if (worker.start.trace) fprintf(stderr, "vmia: session member %u preparation status %d\n", i, status);
     }
+    if (!status && standby && handoff_exchange("READY\n", 6, 'G')) status = 125;
     if (!status) {
         for (unsigned i = 0; i < SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
             windows_broker_drop_lease((int64_t)checkpoint->descriptions[i].handle);
@@ -737,6 +747,7 @@ static int read_spec(const RunSpec *spec, Request *request) {
         // The snapshot has the program, its arguments, its environment and its CPU.
         worker->start.restore = true;
         worker->start.restore_lazy = spec->restore_lazy;
+        worker->start.standby = spec->standby;
         worker->start.cpu = NULL;
         if (strncmp(spec->restore, "http://", 7) == 0 || strncmp(spec->restore, "https://", 8) == 0 ||
             strncmp(spec->restore, "tcp://", 6) == 0) {

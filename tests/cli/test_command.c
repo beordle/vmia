@@ -428,6 +428,8 @@ static Line as_pack(Line line) {
 
 static void test_host(void) {
     CHECK_HOST(as_pack(parse("run", "--handoff", "--root", "a.pack", "/bin/a", NULL)), &full_host, "");
+    CHECK_HOST(as_pack(parse("restore", "--standby", "--root", "a.pack", "a", NULL)),
+               &snapshot_host, "foreground --handoff");
     CHECK_HOST(parse("run", "--handoff", "--root", "/srv", "/bin/a", NULL), &snapshot_host, "local root pack");
     CHECK_HOST(as_pack(parse("restore", "--handoff", "--root", "a.pack", "https://srv/a", NULL)),
                &snapshot_host, "local snapshot");
@@ -518,9 +520,10 @@ static void test_host(void) {
 }
 
 static void test_restore(void) {
-    Line pinned = parse("restore", "--handoff", "--lazy", "--root", "base.pack:ro", "app.snap", NULL);
+    CHECK_REFUSED(parse("run", "--standby", "scratch", "a", NULL), "does not take");
+    Line pinned = parse("restore", "--handoff", "--standby", "--lazy", "--root", "base.pack:ro", "app.snap", NULL);
     CHECK_EQ(pinned.result, 0);
-    CHECK(pinned.command.spec.handoff && pinned.command.spec.restore_lazy && pinned.command.spec.root.read_only);
+    CHECK(pinned.command.spec.standby && pinned.command.spec.handoff && pinned.command.spec.restore_lazy && pinned.command.spec.root.read_only);
     done(&pinned);
     CHECK_REFUSED(parse("preflight", "--handoff", "app.snap", NULL), "does not take");
     Line check = parse("preflight", "--root", "/x.pack:ro", "-v", "C:/src:/work:ro", "app.snap", NULL);
@@ -573,6 +576,10 @@ static void test_instances(void) {
     CHECK_REFUSED(parse("exec", "web", NULL), "name and a command");
     CHECK_REFUSED(parse("exec", "--name", "x", "web", "ls", NULL), "exec does not take --name");
 
+    line = parse("snapshot", "--hold", "web", "/tmp/web.snap", NULL);
+    CHECK(line.command.hold && !line.command.exit_after);
+    CHECK_REFUSED(parse("snapshot", "--hold", "--exit", "web", "f", NULL), "without --exit");
+    CHECK_REFUSED(parse("snapshot", "--hold", "web", "tcp://a", NULL), "local file");
     line = parse("snapshot", "--exit", "web", "/tmp/web.snap", NULL);
     CHECK_EQ(line.result, 0);
     CHECK_EQ(line.command.kind, VMIA_SNAPSHOT);

@@ -67,6 +67,7 @@ void kernel_shared_status_close(KernelSharedStatus *status);
 // (KernelFsOps.adopt_description, which knows what the identity means there), or signalfd, whose
 // file reads the signals of the process that has it.
 enum {
+    KERNEL_REMADE_BY_IMAGE = 5, // immutable root pack record, underneath any private upper
     KERNEL_REMADE_BY_MOUNT = 1,
     KERNEL_REMADE_BY_SIGNALFD = 2,
     KERNEL_REMADE_BY_NETLINK = 3, // core/net/netlink.c: the instance's socket record

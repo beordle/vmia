@@ -9,6 +9,7 @@
 #include "core/util/sha256.h"
 #include "core/task/seccomp.h"
 #include "core/fs/dcache.h"
+#include "core/fs/imagefs.h"
 #include "core/net/unix_socket.h"
 #include "core/net/netlink.h"
 #include "abi/guest_abi.h"
@@ -1619,13 +1620,16 @@ static int put_path_file(KernelSnapshotSave *save, SnapshotWriter *out, const Gu
     }
     int64_t flags = ops->get_flags ? ops->get_flags(file->metadata) : KOPEN_RDONLY;
     int64_t offset = ops->lseek ? ops->lseek(file->metadata, 0, LINUX_SEEK_CUR) : -1;
-    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_PATH);
+    uint64_t record, key;
+    int image = kernel_imagefs_description(file, &record, &key);
+    snapshot_put_u32(out, image ? KERNEL_SNAPSHOT_FILE_IMAGE : KERNEL_SNAPSHOT_FILE_PATH);
     snapshot_put_string(out, path);
     snapshot_put_u64(out, flags < 0 ? KOPEN_RDONLY : (uint64_t)flags);
     snapshot_put_u64(out, (uint64_t)(offset < 0 ? -1 : offset));
     snapshot_put_u32(out, identity.mode & STAT_TYPE);
     snapshot_put_u64(out, identity.dev);
     snapshot_put_u64(out, identity.ino);
+    if (image) snapshot_put_u64(out, record);
     return 0;
 }
 
@@ -1639,7 +1643,9 @@ static int is_socket(const GuestFdResource *file) {
 static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t index, int fd, const GuestFdResource *file) {
     begin_section(out, SNAPSHOT_FILE);
     snapshot_put_u32(out, index);
-    snapshot_put_u64(out, save->description_key ? save->description_key(file) : 0);
+    uint64_t record, key;
+    int image = kernel_imagefs_description(file, &record, &key);
+    snapshot_put_u64(out, image ? key : save->description_key ? save->description_key(file) : 0);
     size_t start = out->used;
     char tmpfs[KERNEL_TMPFS_MOUNT_NAME];
     uint64_t ino;
@@ -2807,9 +2813,55 @@ static const KernelSnapshotFileKind unlinked_file_kind = {
     KERNEL_SNAPSHOT_FILE_UNLINKED, 0, unlinked_file_restore, NULL,
 };
 
+static int image_file_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
+                              GuestFdResource *out) {
+    char path[KERNEL_PATH_MAX];
+    snapshot_get_string(in, path, sizeof(path));
+    uint64_t flags = snapshot_get_u64(in), offset = snapshot_get_u64(in);
+    unsigned type = snapshot_get_u32(in);
+    snapshot_get_view(in, 16); // the pinned pack record below identifies the file
+    uint64_t record = snapshot_get_u64(in);
+    if (version || in->error || snapshot_more(in) || flags > UINT32_MAX || type != 0100000) return -LINUX_EINVAL;
+    return kernel_imagefs_restore(restore->process->instance, record, path, (unsigned)flags, offset, out);
+}
+
+static const KernelSnapshotFileKind image_file_kind = {KERNEL_SNAPSHOT_FILE_IMAGE, 0, image_file_restore, NULL};
+
+// Session numbers identify open descriptions, not inodes. There need not be a
+// descriptor in the leader. Publish a complete object before any peer can adopt
+// it, dropping the private candidate if another member won the race.
+static int share_core_file(Instance *instance, unsigned id, int image, GuestFdResource *resource) {
+    if (!instance || !instance->snapshot_coord || !instance->objects || id > SNAPSHOT_SESSION_OBJECT_LIMIT)
+        return -LINUX_ENOTSUP;
+    _Atomic uint64_t *slot = &instance->snapshot_coord->core_descriptions[id];
+    uint64_t value = atomic_load(slot);
+    if (!value) {
+        KernelObjectId candidate;
+        uint64_t identity;
+        int shared = image ? resource->ops->share(resource->metadata, 1, &candidate, &identity)
+                           : kernel_tmpfs_share_file(resource, NULL, 0, &candidate);
+        if (shared <= 0) return shared < 0 ? shared : -LINUX_ENOTSUP;
+        uint64_t packed = (uint64_t)candidate.generation << 32 | candidate.index;
+        if (atomic_compare_exchange_strong(slot, &value, packed)) return 0;
+    }
+    KernelObjectId object = {.index = (uint32_t)value, .generation = (uint32_t)(value >> 32)};
+    KernelObjects *objects = instance->objects;
+    int error = kernel_object_hold(objects, object, objects->processes->self, 0);
+    if (error) return error;
+    GuestFdResource adopted;
+    error = image ? kernel_imagefs_adopt(instance, object, &adopted)
+                  : kernel_tmpfs_adopt_description(instance, object, NULL, &adopted);
+    if (error) kernel_object_put(objects, object);
+    else {
+        guest_resource_close(*resource);
+        *resource = adopted;
+    }
+    return error;
+}
+
 static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *restore, uint32_t id) {
     static const KernelSnapshotFileKind *const core_kinds[] = {
-        &closed_kind, &tmpfs_file_kind, &unlinked_file_kind, &kernel_unix_snapshot_kind,
+        &closed_kind, &image_file_kind, &tmpfs_file_kind, &unlinked_file_kind, &kernel_unix_snapshot_kind,
         &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
         &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind, &kernel_camera_snapshot_kind,
         &kernel_uevent_snapshot_kind, &kernel_proc_fdinfo_snapshot_kind, &kernel_shared_pipe_snapshot_kind,
@@ -2917,7 +2969,8 @@ static int restore_description(KernelSnapshotRestore *restore, RestoreState *sta
         return FAIL(restore, -LINUX_ENOTSUP,
                     "the snapshot has an open file of kind %u in a record of version %u, newer than this worker reads (%u)",
                     kind_id, kind_version, kind->version);
-    if (id && restore->share_file) {
+    int core_file = kind == &image_file_kind || kind == &tmpfs_file_kind;
+    if (id && !core_file && restore->share_file) {
         error = restore->share_file(restore, id, &restored->file);
         if (error < 0) return FAIL(restore, error, "cannot import shared description %u", id);
         if (error > 0) {
@@ -2933,11 +2986,16 @@ static int restore_description(KernelSnapshotRestore *restore, RestoreState *sta
             if (!restore->message[0]) FAIL(restore, error, "cannot make an open file (kind %u, err %d) again", kind_id, error);
             return error;
         }
+        if (id && core_file &&
+            (error = share_core_file(restore->process->instance, id, kind == &image_file_kind, &resource))) {
+            guest_resource_close(resource);
+            return FAIL(restore, error, "cannot share session description %u", id);
+        }
         if (!(restored->file = guest_file_create(restore->files->table, resource))) return FAIL(restore, -LINUX_ENOMEM, "out of memory");
         restored->kind = kind;
     }
     ++state->file_count;
-    if (id && restore->share_file && (error = restore->share_file(restore, id, &restored->file)))
+    if (id && !core_file && restore->share_file && (error = restore->share_file(restore, id, &restored->file)))
         return FAIL(restore, error, "cannot retain shared description %u", id);
     return 0;
 }

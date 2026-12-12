@@ -11,7 +11,7 @@ typedef struct {
     char *path;
     uint64_t dev, ino;
     unsigned locks, object;
-    int seen, used;
+    int seen, used, image;
 } Description;
 
 typedef struct {
@@ -41,6 +41,7 @@ static int use(Member *m, const char *kind, const char *path, int fd, const Desc
         u->ino = file->ino;
         u->locks = file->locks;
         u->object = file->object;
+        u->image = file->image;
     }
     strcpy(u->path, path);
     m->pending = u;
@@ -153,12 +154,14 @@ static int description(Member *m, SnapshotReader in, int reference) {
         snapshot_get_u64(&in); // shared description key
     }
     unsigned kind = snapshot_get_u32(&in);
-    if ((kind & 0xffff) != KERNEL_SNAPSHOT_FILE_PATH) return !in.error && kind != 0;
+    file->image = kind == KERNEL_SNAPSHOT_FILE_IMAGE;
+    if (!file->image && (kind & 0xffff) != KERNEL_SNAPSHOT_FILE_PATH) return !in.error && kind != 0;
     char path[KERNEL_PATH_MAX];
-    if (kind != KERNEL_SNAPSHOT_FILE_PATH || !string(&in, path, sizeof(path))) return 0;
+    if ((!file->image && kind != KERNEL_SNAPSHOT_FILE_PATH) || !string(&in, path, sizeof(path))) return 0;
     snapshot_get_view(&in, 20); // flags, offset, mode
     file->dev = snapshot_get_u64(&in);
     file->ino = snapshot_get_u64(&in);
+    if (file->image) snapshot_get_u64(&in);
     if (in.error || snapshot_more(&in)) return 0;
     file->path = malloc(strlen(path) + 1);
     if (!file->path) return 0;
@@ -229,7 +232,8 @@ static int walk(Member *m, const SnapshotSource *src) {
             // Non-path descriptions may include entire unlinked files.
             if (take < 16 || src->read(src->context, pos, 16, header)) return 0;
             in.position = 12;
-            if (snapshot_get_u32(&in) != KERNEL_SNAPSHOT_FILE_PATH) take = 16;
+            unsigned kind = snapshot_get_u32(&in);
+            if (kind != KERNEL_SNAPSHOT_FILE_PATH && kind != KERNEL_SNAPSHOT_FILE_IMAGE) take = 16;
             break;
         case SNAPSHOT_FILE_LOCK: take = 8; break;
         case SNAPSHOT_PROCESS:
@@ -359,14 +363,14 @@ static int by_inode(const void *left, const void *right) {
     return 0;
 }
 
-// Native workers do not have a shared open-description cursor for imagefs. An inherited
-// fd can have different session ids in each worker, so comparing ids alone is insufficient.
+// Image descriptions carry a session object and pack record. For remaining path-only
+// resources we cannot infer independent cursors from different session ids.
 static const char *check_cursors(const SnapshotInventory *inv) {
     size_t count = 0;
     for (unsigned i = 0; i < inv->count; ++i) {
         for (const SnapshotUse *u = inv->mounts[i].uses; u; u = u->next) {
             if (u->locks) return "cannot transfer locks on named files";
-            if (inv->members < 2 || u->fd < 0) continue;
+            if (u->image || inv->members < 2 || u->fd < 0) continue;
             if (!u->ino) return "unidentified open file in session";
             ++count;
         }
@@ -377,7 +381,7 @@ static const char *check_cursors(const SnapshotInventory *inv) {
     count = 0;
     for (unsigned i = 0; i < inv->count; ++i)
         for (const SnapshotUse *u = inv->mounts[i].uses; u; u = u->next)
-            if (u->fd >= 0) files[count++] = u;
+            if (!u->image && u->fd >= 0) files[count++] = u;
     qsort(files, count, sizeof(*files), by_inode);
     const char *error = NULL;
     for (size_t i = 1; i < count; ++i) {

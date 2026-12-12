@@ -34,7 +34,11 @@ if (($actual -join "`n") -cne ($expected -join "`n")) { throw 'Unexpected counte
 
 function Test-Continuation($label, $file, $prefix) {
     foreach ($mode in '--eager', '--lazy') {
-        $after = @(& $vmia restore --handoff $mode --engine shadow --name target --root $pack $file)
+        $blocked = @('A' | & $vmia restore --handoff --standby $mode --engine shadow --name target --root $pack $file)
+        if (!$LASTEXITCODE -or ($blocked -join '') -cne 'READY') { throw "$label ran before grant" }
+        $lines = @('G' | & $vmia restore --handoff --standby $mode --engine shadow --name target --root $pack $file)
+        if ($lines[0] -cne 'READY') { throw "$label missing standby barrier" }
+        $after = @($lines | Select-Object -Skip 1)
         if ($LASTEXITCODE -ne 0 -or !$after.Count) { throw "$label restore failed ($LASTEXITCODE)" }
         if ((($prefix + $after) -join "`n") -cne ($expected -join "`n")) { throw "$label counter discontinuity" }
         Write-Output "$label checkpoint $mode $($prefix[-1]) -> $($after[0]) ... DONE"
@@ -52,7 +56,8 @@ $source = [System.Diagnostics.Process]::Start($start)
 try {
     $first = $source.StandardOutput.ReadLineAsync()
     if (-not $first.Wait(15000) -or $first.Result -cne 'tick 1') { throw 'Named counter failed to start' }
-    & $vmia snapshot --exit source $snapshot
+    $held = @('C' | & $vmia snapshot --hold source $snapshot)
+    if (($held -join '') -cne 'FROZEN') { throw 'Source did not freeze' }
     if ($LASTEXITCODE -ne 0) { throw "Snapshot failed ($LASTEXITCODE)" }
     if (-not $source.WaitForExit(15000)) { throw 'Snapshot committed but the source did not exit' }
     if ($source.ExitCode -ne 0) { throw "Source exited with status $($source.ExitCode)" }
