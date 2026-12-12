@@ -1,66 +1,111 @@
 """Check five settled Settings captures from the 1280x720 Simulator viewer on macOS."""
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
 
 
+SETTINGS = {"General": 235, "Accessibility": 279, "Apple Intelligence & Siri": 323,
+            "Camera": 367, "Home Screen & App Library": 411, "Search": 455,
+            "StandBy": 499, "Screen Time": 572}
+GENERAL = {"About": 318, "Screen Capture": 362, "Local Capture": 406, "AutoFill & Passwords": 482,
+           "Dictionary": 526, "Fonts": 570, "Keyboard": 614, "Language & Region": 658}
+
+
+@dataclass
+class Frame:
+    pixels: bytes
+    page: str
+    missing: list
+    back_detail: bool
+
+
 def capture(png, bmp):
     # sips decodes the PNG without requiring a third-party image library.
     subprocess.run(["sips", "-s", "format", "bmp", png, "--out", bmp],
                    stdout=subprocess.DEVNULL, check=True)
-    data = bmp.read_bytes()
+    return measure(bmp.read_bytes(), png)
+
+
+def measure(data, name):
+    if len(data) < 54:
+        raise ValueError(f"{name}: incomplete BMP")
     offset, _, width, height, planes, bits, compression = struct.unpack_from("<IIiiHHI", data, 10)
     if (data[:2] != b"BM" or (width, abs(height), planes, bits, compression) != (1280, 720, 1, 24, 0)
-            or len(data) < offset + 720 * 1280 * 3):
-        raise ValueError(f"{png}: expected a 1280x720 viewer capture")
-    # Sample the green channel of the list. Ignore the clock, back button,
-    # bottom search field and pillarboxes. BMP rows can be stored bottom up.
-    def row(y, x):
-        return offset + ((y if height < 0 else 719 - y) * width + x) * 3
+            or offset < 54 or len(data) < offset + 720 * 1280 * 3):
+        raise ValueError(f"{name}: expected a 1280x720 viewer capture")
 
-    pixels = bytearray()
-    for y in range(55, 635):
-        start = row(y, 482)
-        pixels.extend(data[start + 1:start + 315 * 3:3])
+    def patch(x, y, w, h):
+        rows = bytearray()
+        for line in range(y, y + h):
+            start = offset + ((line if height < 0 else 719 - line) * width + x) * 3
+            rows.extend(data[start:start + 3 * w])
+        return rows
 
-    # A rounded gray placeholder has edges. Only count detail inside the
-    # central 18x18 of each 23x23 icon, excluding the Account header.
-    detailed = 0
-    for center in (235, 279, 323, 367, 411, 455, 499, 572):
-        patch = b"".join(data[row(y, 502):row(y, 520)] for y in range(center - 9, center + 9))
+    def ink(*region):
+        return sum(v < 120 for v in patch(*region)[1::3])
+
+    def detail(*region):
+        # Exclude rounded corners and ignore a few outliers in each channel.
+        pixels = patch(*region)
         for channel in range(3):
-            values = sorted(patch[channel::3])
+            values = sorted(pixels[channel::3])
             if values[-12] - values[11] >= 40:
-                detailed += 1
-                break
-    return pixels, detailed
+                return True
+        return False
+
+    # Page identity must be independent of icon loading. Use title and row
+    # text locations in the default English light-mode layout.
+    title = ink(488, 66, 126, 24)
+    if title > 350 and ink(534, 224, 58, 22) > 60:
+        page, slots = "Settings", SETTINGS
+    elif title < 100 and ink(501, 154, 79, 20) > 150 and ink(534, 349, 122, 24) > 120:
+        page, slots = "General", GENERAL
+    else:
+        page, slots = "unknown", {}
+    missing = [label for label, center in slots.items() if not detail(502, center - 9, 18, 18)]
+    # Keep the heading and the label column. Omit the header artwork, list
+    # icons, status bar and search field, which can all update independently.
+    pixels = patch(482, 65, 315, 25)[1::3] + patch(534, 154, 263, 481)[1::3]
+    if sum(v > 225 for v in pixels) < len(pixels) * 0.8 or sum(v < 100 for v in pixels) < 500:
+        page = "unknown"
+    return Frame(bytes(pixels), page, missing, detail(485, 26, 37, 30))
 
 
 def difference(a, b):
-    return sum(abs(x - y) > 32 for x, y in zip(a, b))
+    return sum(abs(x - y) > 32 for x, y in zip(a.pixels, b.pixels))
 
 
-def check(frames, require_icons):
-    root, general, back, general2, back2 = [pixels for pixels, _ in frames]
-    for name, pixels in (("Settings", root), ("General", general)):
-        if sum(x < 100 for x in pixels) < 500 or sum(x > 225 for x in pixels) < len(pixels) * 0.8:
-            raise ValueError(f"{name}: expected a populated light-mode list")
+def check(frames, require_icons=False, require_back_button=False):
+    root, general, back, general2, back2 = frames
     separation = difference(root, general)
-    if separation < 4000:
-        raise ValueError("first open did not produce a distinct General page")
-    for step, frame, expected in (("back 1", back, root), ("open 2", general2, general),
-                                  ("back 2", back2, root)):
-        changed = difference(frame, expected)
-        print(f"{step}: {changed} changed pixels relative to reference (page difference {separation})")
-        if changed > separation // 4:
-            page = "Settings" if expected is root else "General"
-            raise ValueError(f"{step}: page does not match the first {page} capture")
-    icons = [frames[index][1] for index in (0, 2, 4)]
-    print(f"Settings icon slots with detail (of 8): {icons}")
-    if require_icons and min(icons) != 8:
-        raise ValueError("one or more Settings icon slots still lack detail")
+    failures = []
+    for step, frame, page, reference in (("start", root, "Settings", root),
+                                          ("open 1", general, "General", general),
+                                          ("back 1", back, "Settings", root),
+                                          ("open 2", general2, "General", general),
+                                          ("back 2", back2, "Settings", root)):
+        changed = difference(frame, reference)
+        print(f"{step}: {frame.page}, {changed} changed text-area pixels")
+        if frame.page != page or changed > separation // 4:
+            failures.append(f"{step}: expected {page}, observed {frame.page} ({changed} pixels changed)")
+            continue
+        if frame.missing:
+            print(f"  blank or low-detail icons: {', '.join(frame.missing)}")
+            if require_icons and page == "Settings":
+                failures.append(f"{step}: {len(frame.missing)}/8 Settings icons lack detail")
+        else:
+            print("  all eight icon slots have detail")
+        if page == "General" and not frame.back_detail:
+            print("  back button area lacks detail")
+            if require_back_button:
+                failures.append(f"{step}: blank back button area")
+    if separation < 3000:
+        failures.append("first open did not produce a distinct General page")
+    if failures:
+        raise ValueError("\n".join(failures))
 
 
 if __name__ == "__main__":
@@ -68,11 +113,12 @@ if __name__ == "__main__":
     for name in ("settings", "general", "back", "general2", "back2"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--require-icons", action="store_true", help="also reject blank Settings icon slots")
+    parser.add_argument("--require-back-button", action="store_true", help="also reject blank back button areas")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         try:
             paths = (args.settings, args.general, args.back, args.general2, args.back2)
             frames = [capture(path, Path(folder) / f"{i}.bmp") for i, path in enumerate(paths)]
-            check(frames, args.require_icons)
+            check(frames, args.require_icons, args.require_back_button)
         except ValueError as error:
             parser.error(str(error))
