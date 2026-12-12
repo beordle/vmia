@@ -130,6 +130,9 @@ typedef struct {
     uint16_t flags;
     uint32_t default_signals, signal_mask;
     int32_t pgroup, audit_session;
+    int set_uid, set_gid, set_groups, set_login;
+    uint32_t uid, gid, ngroups, groups[16];
+    char login[KERNEL_DARWIN_LOGIN_BYTES];
     uint32_t file_count;
     DarwinSpawnFileAction *files;
 } DarwinSpawnRequest;
@@ -263,7 +266,37 @@ enum DarwinPlatformCode {
     DARWIN_PLATFORM_CODE_UNKNOWN, DARWIN_PLATFORM_CODE_EXEC, DARWIN_PLATFORM_CODE_VERIFIED,
 };
 
-enum { DARWIN_CACHE_BACKINGS_MAX = 256 };
+enum {
+    DARWIN_CACHE_BACKINGS_MAX = 256,
+    DARWIN_SHARED_EVENTS_MAX = 64,
+    DARWIN_SHARED_EVENT_LISTENERS_MAX = 32,
+    DARWIN_SHARED_EVENT_WAITERS_MAX = 64,
+};
+
+typedef struct {
+    uint32_t active;
+    uint32_t port_name;
+    uint32_t options;
+    uint32_t reserved;
+    uint64_t trace_id;
+    uint64_t value_va;
+} DarwinSharedEvent;
+
+typedef struct {
+    uint32_t active;
+    uint32_t wake_port;
+    uint64_t listener_obj;
+    uint64_t refs[8];
+} DarwinSharedEventListener;
+
+typedef struct {
+    uint32_t active;
+    uint32_t event_port;
+    uint64_t listener_obj;
+    uint64_t event_obj;
+    uint64_t block_copy;
+    uint64_t target_value;
+} DarwinSharedEventWaiter;
 
 typedef struct {
     uint64_t guest_start;
@@ -292,6 +325,7 @@ typedef struct {
     uint32_t clock_refs[2];
     uint32_t registered_ports[3];
     struct KernelChannels *channels;
+    unsigned char *poll_mach_buf;
     unsigned polling_mach, poll_mach_again, mach_poll_dirty;
     uint64_t last_mach_poll_seq;
     uint64_t last_mach_notify_seq;
@@ -310,6 +344,11 @@ typedef struct {
         uint64_t last_raw;
         int has_last;
     } hid_queues[2]; // [0] = pointer, [1] = keyboard
+    uint64_t shared_event_page;
+    uint64_t shared_event_next_trace_id;
+    DarwinSharedEvent shared_events[DARWIN_SHARED_EVENTS_MAX];
+    DarwinSharedEventListener shared_event_listeners[DARWIN_SHARED_EVENT_LISTENERS_MAX];
+    DarwinSharedEventWaiter shared_event_waiters[DARWIN_SHARED_EVENT_WAITERS_MAX];
     struct DarwinSandboxReference *sandbox_references;
     uint64_t last_sandbox_reference;
     unsigned sandbox_reference_count;
@@ -371,7 +410,7 @@ int kernel_darwin_ingest_mach(struct KernelTask *task, const DarwinHost *darwin,
                               uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity);
 void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue);
 void kernel_darwin_snapshot_save(struct SnapshotWriter *out, const struct KernelProcess *process);
-int kernel_darwin_snapshot_restore(struct SnapshotReader *in, struct KernelProcess *process,
+int kernel_darwin_snapshot_restore(struct SnapshotReader *in, unsigned version, struct KernelProcess *process,
                                    struct KernelTask *const *tasks, size_t task_count);
 
 #endif

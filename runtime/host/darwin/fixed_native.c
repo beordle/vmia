@@ -1349,8 +1349,32 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
                             peer_pid = kernel_channel_receiver_pid(process->instance->channels, ch);
                     }
                     if (ch) {
-                        dprintf(fd, "    MSG id=%#x(%u) remote=%#x ch=%u peer_pid=%d local=%#x bits=%#x size=%u\n",
-                                hdr[5], hdr[5], hdr[2], ch, peer_pid, hdr[3], hdr[0], hdr[1]);
+                        if (peer_pid == 0 && process->instance && process->instance->channels) {
+                            uint32_t cst = 0, rin = 0, q = 0;
+                            int32_t rown = 0, so = 0;
+                            kernel_channel_debug_info(process->instance->channels, ch, &cst, &rin, &rown, &q, &so);
+                            uint32_t lch = 0, lq = 0, lmsgs = 0;
+                            int32_t lso = 0;
+                            if (hdr[3]) {
+                                for (size_t pg = 0; pg < DARWIN_PORT_PAGES && !lch; ++pg) {
+                                    const DarwinPort *page = process->darwin.port_pages[pg];
+                                    if (!page) continue;
+                                    for (size_t i = 0; i < DARWIN_PORT_PAGE; ++i) {
+                                        if (page[i].name == hdr[3]) {
+                                            lch = page[i].channel;
+                                            lmsgs = page[i].message_count;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (lch) kernel_channel_debug_info(process->instance->channels, lch, NULL, NULL, NULL, &lq, &lso);
+                            }
+                            dprintf(fd, "    MSG id=%#x(%u) remote=%#x ch=%u peer_pid=%d st=%u rin=%u rown=%d q=%u so=%d lch=%u lm=%u lq=%u lso=%d b=%#x local=%#x bits=%#x size=%u\n",
+                                    hdr[5], hdr[5], hdr[2], ch, peer_pid, cst, rin, rown, q, so, lch, lmsgs, lq, lso, hdr[0], hdr[3], hdr[0], hdr[1]);
+                        } else {
+                            dprintf(fd, "    MSG id=%#x(%u) remote=%#x ch=%u peer_pid=%d local=%#x bits=%#x size=%u\n",
+                                    hdr[5], hdr[5], hdr[2], ch, peer_pid, hdr[3], hdr[0], hdr[1]);
+                        }
                     } else {
                         dprintf(fd, "    MSG id=%#x(%u) remote=%#x local=%#x bits=%#x size=%u\n",
                                 hdr[5], hdr[5], hdr[2], hdr[3], hdr[0], hdr[1]);

@@ -171,6 +171,7 @@ int kernel_object_inflight_drop(KernelObjects *view, KernelObjectId id); // true
 int kernel_object_receipt_take(KernelObjects *view, KernelObjectId id);
 // Give a Mach memory or surface port its own hold, independently of its mapped views.
 int kernel_object_darwin_memory_reference(KernelObjects *view, KernelObjectId id);
+int kernel_object_darwin_backing_attach(KernelObjects *view, KernelObjectId id);
 int kernel_object_receipt_drop(KernelObjects *view, KernelObjectId id); // true if retired
 // Private state can coexist with normal holds only. Queued rights and receipts
 // exclude it, as does a completed SCM_RIGHTS installation.

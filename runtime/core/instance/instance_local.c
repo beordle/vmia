@@ -126,6 +126,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .darwin_display_mode = &shared->darwin_display_mode,
                      .darwin_clipboard = &shared->darwin_clipboard,
                      .darwin_host_ports = &shared->darwin_host_ports,
+                     .darwin_devices = &shared->darwin_devices,
                      .netlink = &shared->netlink},
         .shared = shared,
         .dns_map = {.apply = local_dns_map},
@@ -278,7 +279,10 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     kernel_shared_fifo_reap(instance);
     kernel_pty_reap(instance); // a master its process held hangs its replica up
     kernel_instance_file_locks_reap(instance, 0); // OFD locks follow their description's last reference
-    if (instance->events) kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_IN);
+    if (instance->events) {
+        kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_IN);
+        kernel_wake_notify(instance->wake, &instance->events->host_requests, GUEST_EVENT_IN);
+    }
     if (instance->task_exits) kernel_wake_notify(instance->wake, instance->task_exits, GUEST_EVENT_IN);
     if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
     return pid;
