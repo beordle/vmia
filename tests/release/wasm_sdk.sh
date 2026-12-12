@@ -21,4 +21,4 @@ mkdir -p root/bin
 ln -s hello root/bin/sh
 sh "$root/runtime/tools/build_web.sh" --sdk "$sdk" root site
 cp "$root/tests/release/test_wasm_sdk.mjs" .
-node test_wasm_sdk.mjs "$version" "$commit"
+node test_wasm_sdk.mjs "$version" "$commit" "$root"

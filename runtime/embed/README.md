@@ -6,8 +6,8 @@ Supply your own trusted ELFROOT filesystem pack with a guest executable.
 
 ## Node.js
 
-Download `vmia-runtime.tar.gz` from a verified VMIA release or build it locally.
-Run `npm install ./vmia-runtime.tar.gz` and save this example as `hello.mjs`.
+Install the alpha with `npm install @vmia/runtime@alpha`. For an offline build, use
+`npm install ./vmia-runtime.tar.gz` with the SDK archive. Save this example as `hello.mjs`.
 
 ```js
 import {readFile} from 'node:fs/promises';

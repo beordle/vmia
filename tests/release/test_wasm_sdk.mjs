@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {Vmia, createRuntime, WispNetwork, connectPostCopyWs} from '@vmia/runtime';
 import * as web from './site/sdk.mjs';
 
-const [label, commit] = process.argv.slice(2);
+const [label, commit, checkout] = process.argv.slice(2);
 const manifest = JSON.parse(await readFile('node_modules/@vmia/runtime/package.json', 'utf8'));
 assert.equal(manifest.name, '@vmia/runtime');
 assert.equal(manifest.gitHead, commit);
@@ -14,6 +14,9 @@ assert.equal(typeof connectPostCopyWs, 'function');
 
 const image = await readFile('site/rootfs.pack');
 for (const threads of [false, true]) {
+  const moduleName = threads ? 'vmia-mt.wasm' : 'vmia.wasm';
+  const bytes = await readFile('node_modules/@vmia/runtime/' + moduleName);
+  assert.ok(!bytes.includes(checkout + '/'), moduleName + ' contains the build directory');
   const output = [];
   const vm = await createRuntime({threads, workers: 2, stdout: bytes => output.push(bytes),
     stderr: bytes => process.stderr.write(bytes)});

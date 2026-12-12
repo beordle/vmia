@@ -78,7 +78,7 @@ extra_objs=""
 if [ "$arch" = "x86_64" ]; then
     # Build and embed the bare-syscall x86-64 guest GLES/EGL/Vulkan drivers so --gpu can mount
     # /usr/lib/vmia read-only in memory without modifying the guest rootfs (refactor/42-gles.md).
-    ZIG="$zig" sh "$runtime/tools/build_guest_gles.sh" "$build_dir/guest-gles" x86_64 >/dev/null
+    ZIG="$zig" sh "$runtime/tools/build_guest_gles.sh" "$build_dir/guest-gles" x86_64 --strip-debug >/dev/null
     python3 "$runtime/tools/embed_guest_gles.py" \
         "$build_dir/guest-gles/x86_64/libEGL.so.1" \
         "$build_dir/guest-gles/x86_64/libGLESv2.so.2" \

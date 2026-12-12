@@ -622,3 +622,11 @@ errno 这一层挡住了后面所有的错误。
 `build_web.sh --sdk DIR` 使用安装目录内的模块和绑定，跳过依赖源码版本的离线 AOT 和
 单文件内联。源码构建保留这两条路径。检查 V 在 Node.js 22+ 和 npm 可用时离线安装压缩包，
 用两种线程模式各运行同一个 Linux ELF。浏览器交互另由检查 H 覆盖。
+
+npm 的 alpha 版只由新建的 `npm/vX.Y.Z-alpha.N` 标签触发。标签指向 main 历史中的提交。
+`npm-publish.yml` 在自托管 Linux 上复用 Wasm SDK 构建和离线验证。内嵌的 ELF 驱动
+在链接时去掉调试信息，检查 V 确认安装后的两个 Wasm 模块都不含构建目录。
+只有最后一个作业在 GitHub 托管机上运行，使用 npm Trusted Publishing 授权，核对包名、
+版本、仓库和提交后原样发布已验证的压缩包。npm 端需为 `@vmia/runtime` 授权
+`beordle/vmia` 的 `npm-publish.yml` 执行 `npm publish`。发布使用 `alpha` 分发标签。
+普通 main 推送、开发构建和完整平台版本的 `v*` 标签都不向 npm 发布。

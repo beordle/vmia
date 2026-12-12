@@ -1,0 +1,70 @@
+name: npm alpha
+
+on:
+  push:
+    tags: ['npm/v*-alpha.*']
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    if: github.repository == 'beordle/vmia' && github.event.created && !github.event.deleted
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 5
+    outputs:
+      label: ${{ steps.tag.outputs.label }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: tag
+        name: Require a new SDK alpha tag on main history
+        shell: bash
+        run: |
+          number='(0|[1-9][0-9]*)'
+          if ! [[ "$GITHUB_REF_NAME" =~ ^npm/v${number}\.${number}\.${number}-alpha\.${number}$ ]]; then
+            echo "::error::Expected npm/vX.Y.Z-alpha.N"
+            exit 1
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          echo "label=${GITHUB_REF_NAME#npm/}" >> "$GITHUB_OUTPUT"
+
+  sdk:
+    needs: version
+    uses: ./.github/workflows/wasm-sdk.yml
+    with:
+      version: ${{ needs.version.outputs.label }}
+
+  publish:
+    needs: [version, sdk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # npm OIDC requires a GitHub-hosted runner. Publish the tested archive without a checkout.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-wasm
+      - name: Verify package identity and publish to the alpha channel
+        env:
+          LABEL: ${{ needs.version.outputs.label }}
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+        run: |
+          tar -xOzf vmia-runtime.tar.gz package/package.json | node -e '
+            const assert = require("node:assert/strict");
+            const pkg = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            assert.equal(pkg.name, "@vmia/runtime");
+            assert.equal(pkg.version, process.env.LABEL.slice(1));
+            assert.equal(pkg.gitHead, process.env.GITHUB_SHA);
+            assert.equal(pkg.repository.url, "git+https://github.com/beordle/vmia.git");
+            assert.ok(!pkg.private && !pkg.scripts && !pkg.publishConfig);
+          '
+          npm publish ./vmia-runtime.tar.gz --ignore-scripts --access public --tag alpha
