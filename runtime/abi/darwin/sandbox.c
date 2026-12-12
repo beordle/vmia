@@ -1133,7 +1133,12 @@ int darwin_sandbox_query_decision(const uint8_t *bytes, size_t size, enum Darwin
                                   unsigned operation, unsigned filter, const char *argument, const char *mount_path) {
     if (!argument) return size != 0;
     int mach = operation == DARWIN_SANDBOX_MACH_LOOKUP || operation == DARWIN_SANDBOX_MACH_REGISTER;
-    if (!size) return mach || darwin_sandbox_service_filter(operation, filter) ? 0 : -LINUX_ENOSYS;
+    if (!size) {
+        // Only recognized path operations arrive with a VFS-resolved guest and mount path.
+        // A sandbox query reports policy restrictions. Opening the file still checks access.
+        if (filter == DARWIN_SANDBOX_PATH && mount_path && *argument == '/') return 0;
+        return mach || darwin_sandbox_service_filter(operation, filter) ? 0 : -LINUX_ENOSYS;
+    }
     DarwinSandboxProfile profile;
     int result = darwin_sandbox_profile_decode(bytes, size, &profile);
     if (!result) {

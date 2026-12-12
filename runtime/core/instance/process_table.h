@@ -204,6 +204,7 @@ typedef struct {
     uint32_t darwin_audit_version;
     uint32_t darwin_parent_version;
     uint8_t darwin_executable_uuid[16];
+    uint32_t darwin_build_platform; // Mach-O deployment target, not a trust decision
     uint16_t darwin_dirty_flags; // activity tracking options and current dirty state
     uint16_t darwin_sandbox; // one-based immutable policy slot shared with fork descendants
     uint8_t darwin_sandbox_permissive; // --unsandboxed fallback: sandbox_check(pid, NULL, 0) reports 1
@@ -216,7 +217,7 @@ typedef struct {
 typedef struct {
     uint32_t size;
     uint32_t xml_size;
-    uint8_t has_cdhash;
+    uint8_t has_cdhash, identity_verified;
     uint8_t cdhash[20];
     char identity[128];
     char team_id[32];
@@ -589,9 +590,12 @@ int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, in
 void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy,
                                      const void *entitlements, uint32_t size,
                                      const void *xml_entitlements, uint32_t xml_size,
-                                     const uint8_t *cdhash, const char *identity, const char *team_id);
+                                     const uint8_t *cdhash, const char *identity, const char *team_id,
+                                     int identity_verified, uint32_t build_platform);
+enum KernelDarwinSignatureQuery { KERNEL_DARWIN_SIGNING_BLOBS, KERNEL_DARWIN_SIGNING_METADATA };
 int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
-                                  uint32_t *status, KernelDarwinEntitlements *entitlements);
+                                  uint32_t *status, KernelDarwinEntitlements *entitlements,
+                                  enum KernelDarwinSignatureQuery query);
 // A negative version selects a PID-only query. A NULL argument queries whether a policy is installed.
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
                                      unsigned operation, unsigned filter, const char *argument, const char *mount_path);

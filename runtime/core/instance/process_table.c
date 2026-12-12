@@ -838,6 +838,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->darwin_sandbox = creator->darwin_sandbox;
             record->darwin_sandbox_permissive = creator->darwin_sandbox_permissive;
             record->darwin_platform_binary = creator->darwin_platform_binary;
+            record->darwin_build_platform = creator->darwin_build_platform;
             record->darwin_nice = creator->darwin_nice;
             record->darwin_disk_policy = creator->darwin_disk_policy;
             record->darwin_bg_disk_policy = creator->darwin_bg_disk_policy;
@@ -2709,7 +2710,8 @@ void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, i
 }
 
 int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
-                                  uint32_t *status, KernelDarwinEntitlements *entitlements) {
+                                  uint32_t *status, KernelDarwinEntitlements *entitlements,
+                                  enum KernelDarwinSignatureQuery query) {
     enum {
         CS_VALID = 1, CS_DYLD_PLATFORM = 0x200, CS_ENTITLEMENTS_VALIDATED = 0x4000,
         CS_PLATFORM_BINARY = 0x04000000, CS_SIGNED = 0x20000000,
@@ -2724,21 +2726,27 @@ int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, 
         if (status) {
             *status = process->darwin_platform_binary
                           ? CS_VALID | CS_DYLD_PLATFORM | CS_SIGNED | CS_PLATFORM_BINARY
-                          : 0;
-            if (*status && ((source->size && source->size <= sizeof(source->bytes)) ||
-                            (source->xml_size && source->xml_size <= sizeof(source->xml_bytes))))
+                          : (source->identity_verified ? CS_SIGNED : 0);
+            if (process->darwin_platform_binary &&
+                ((source->size && source->size <= sizeof(source->bytes)) ||
+                 (source->xml_size && source->xml_size <= sizeof(source->xml_bytes))))
                 *status |= CS_ENTITLEMENTS_VALIDATED;
             result = 0;
-        } else if (!process->darwin_platform_binary) result = -LINUX_EINVAL;
-        else if (source->size > sizeof(source->bytes)) result = -LINUX_EOVERFLOW;
-        else {
-            entitlements->size = source->size;
-            entitlements->xml_size = source->xml_size <= sizeof(source->xml_bytes) ? source->xml_size : 0;
+        } else if (!process->darwin_platform_binary &&
+                   (query != KERNEL_DARWIN_SIGNING_METADATA || !source->identity_verified)) {
+            result = -LINUX_EINVAL;
+        } else if (query == KERNEL_DARWIN_SIGNING_BLOBS && source->size > sizeof(source->bytes)) {
+            result = -LINUX_EOVERFLOW;
+        } else {
+            // Executable identity alone conveys neither platform status nor entitlements.
+            entitlements->size = query == KERNEL_DARWIN_SIGNING_BLOBS ? source->size : 0;
+            entitlements->xml_size = query == KERNEL_DARWIN_SIGNING_BLOBS && source->xml_size <= sizeof(source->xml_bytes)
+                                         ? source->xml_size : 0;
             entitlements->has_cdhash = source->has_cdhash;
             memcpy(entitlements->cdhash, source->cdhash, sizeof(entitlements->cdhash));
             memcpy(entitlements->identity, source->identity, sizeof(entitlements->identity));
             memcpy(entitlements->team_id, source->team_id, sizeof(entitlements->team_id));
-            if (source->size) memcpy(entitlements->bytes, source->bytes, source->size);
+            if (entitlements->size) memcpy(entitlements->bytes, source->bytes, entitlements->size);
             if (entitlements->xml_size) memcpy(entitlements->xml_bytes, source->xml_bytes, entitlements->xml_size);
             result = 0;
         }
@@ -2762,8 +2770,9 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
             (!strcmp(records->darwin_entitlements[slot].identity, "com.apple.opendirectoryd") ||
              !strcmp(records->programs[slot].exe, "/usr/libexec/opendirectoryd"))) {
             result = 1;
-        } else if (!operation && !process->darwin_sandbox && process->darwin_sandbox_permissive) {
-            result = 1;
+        } else if (!process->darwin_sandbox && process->darwin_sandbox_permissive && (!operation || mount_path)) {
+            // An unsupported profile is still present. Its path restrictions are unknown.
+            result = operation ? -LINUX_ENOSYS : 1;
         } else {
             const KernelDarwinSandboxPolicy *policy = process->darwin_sandbox
                 ? &records->darwin_sandbox_policies[process->darwin_sandbox - 1] : NULL;
@@ -2856,13 +2865,15 @@ int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, in
 void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy,
                                      const void *entitlements, uint32_t size,
                                      const void *xml_entitlements, uint32_t xml_size,
-                                     const uint8_t *cdhash, const char *identity, const char *team_id) {
+                                     const uint8_t *cdhash, const char *identity, const char *team_id,
+                                     int identity_verified, uint32_t build_platform) {
     if (!table) return;
     lock(table);
     KernelPidRecord *process = live_process(table->records, pid);
     if (process && !process->exiting) {
         if (process->darwin_sandbox == release_policy) drop_darwin_sandbox(table->records, process);
         process->darwin_platform_binary = 0;
+        process->darwin_build_platform = build_platform;
         process->darwin_audit_version = kernel_darwin_pid_version(++table->records->last_identity);
         KernelDarwinEntitlements *record = &table->records->darwin_entitlements[process - table->records->records];
         memset(record, 0, sizeof(*record));
@@ -2872,6 +2883,7 @@ void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, ui
         if (cdhash) memcpy(record->cdhash, cdhash, sizeof(record->cdhash));
         if (identity && identity[0]) {
             size_t len = strlen(identity);
+            record->identity_verified = identity_verified && cdhash && len < sizeof(record->identity);
             if (len >= sizeof(record->identity)) len = sizeof(record->identity) - 1;
             memcpy(record->identity, identity, len);
         }

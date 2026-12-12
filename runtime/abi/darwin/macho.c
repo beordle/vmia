@@ -15,7 +15,7 @@
 enum {
     CPU_TYPE_ARM64 = 0x0100000c,
     ARM_THREAD_STATE64 = 6, ARM_THREAD_STATE64_COUNT = 68,
-    LC_SEGMENT_64 = 0x19, LC_UNIXTHREAD = 5, LC_LOAD_DYLINKER = 0xe, LC_CODE_SIGNATURE = 0x1d,
+    LC_BUILD_VERSION = 0x32, LC_SEGMENT_64 = 0x19, LC_UNIXTHREAD = 5, LC_LOAD_DYLINKER = 0xe, LC_CODE_SIGNATURE = 0x1d,
     MH_DYLIB = 6, MH_BUNDLE = 8,
     VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_EXECUTE = 4,
 };
@@ -485,6 +485,9 @@ int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, 
         } else if (lc.cmd == 0x1b) { // LC_UUID
             if (lc.cmdsize != sizeof(lc) + 16) return -LINUX_ENOEXEC;
             if (executable) memcpy(executable->uuid, cursor + sizeof(lc), sizeof(executable->uuid));
+        } else if (lc.cmd == LC_BUILD_VERSION && executable) {
+            if (lc.cmdsize < 24 || word(cursor + 20) > (lc.cmdsize - 24) / 8) return -LINUX_ENOEXEC;
+            executable->build_platform = word(cursor + 8);
         } else if (lc.cmd == LC_CODE_SIGNATURE && executable) {
             if (have_signature || lc.cmdsize != 16) return -LINUX_ENOEXEC;
             have_signature = 1;

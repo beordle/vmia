@@ -158,6 +158,8 @@ runtime/host/darwin/launch.* BGI
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
 tests/elf-runtime/fixtures/darwin_dispatch_read.* I
 tests/elf-runtime/fixtures/darwin_task_threads.* I
+tests/elf-runtime/fixtures/darwin_cs_identity.* I
+tests/elf-runtime/fixtures/darwin_guarded_db.* I
 tests/elf-runtime/fixtures/darwin_channel_wake.c I
 tests/elf-runtime/fixtures/darwin_workqueue_slots.c I
 tests/elf-runtime/fixtures/darwin_bootstrap_retry.* I
@@ -807,12 +809,13 @@ check_I() {
             fail I "iOS Simulator framebuffer"
             return
         fi
-        for probe in dispatch-read task-threads; do
+        for probe in dispatch-read task-threads cs-identity sandbox-path mincore; do
             if ! {
                 src=$(runtime_target_sources "$runtime" "test-darwin-$probe") &&
                 xcrun clang -Wall -Wextra -Werror -O2 "$src" -o "$out/I.$probe" &&
-                "$out/I.$probe" &&
-                "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.$probe" &&
+                "$out/I.$probe" >"$out/I.$probe.native" &&
+                "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.$probe" guest >"$out/I.$probe.shadow" &&
+                cmp "$out/I.$probe.native" "$out/I.$probe.shadow" &&
                 ! grep -q 'translated ARM64 stopped' "$out/I.$probe.log"
             } >"$out/I.$probe.log" 2>&1; then
                 sed 's/^/    /' "$out/I.$probe.log" | tail -n 40
@@ -821,6 +824,20 @@ check_I() {
             fi
             printf '    Darwin %s: passed on macOS and Shadow\n' "$probe"
         done
+        if ! {
+            src=$(runtime_target_sources "$runtime" test-darwin-guarded-db) &&
+            xcrun clang -Wall -Wextra -Werror -O2 "$src" -lsqlite3 -o "$out/I.guarded-db" &&
+            db_dir=$(mktemp -d "$out/guarded-db.XXXXXX") &&
+            "$out/I.guarded-db" "$db_dir/native" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro -v "$db_dir:$db_dir" \
+                "$out/I.guarded-db" "$db_dir/shadow" guest &&
+            ! grep -q 'translated ARM64 stopped' "$out/I.guarded-db.log"
+        } >"$out/I.guarded-db.log" 2>&1; then
+            sed 's/^/    /' "$out/I.guarded-db.log" | tail -n 40
+            fail I "Darwin guarded SQLite database"
+            return
+        fi
+        printf '%s\n' '    Darwin guarded SQLite database: passed on macOS and Shadow'
         channel_wake=$out/I.channel-wake
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_channel_wake.c" -o "$channel_wake" &&
