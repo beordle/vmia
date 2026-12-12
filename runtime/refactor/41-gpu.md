@@ -118,17 +118,49 @@ WebGL2 的三个缺口怎么补（都在宿主的 GL 层，virglrenderer 不改�
 `IOAccelerator` 和全局 `IOSurfaceRoot` 直通给客户进程。虚拟设备仍可通过 Metal 执行命令。
 
 - 连接了实例代理的 worker 创建一对 Unix 流套接字，随 `JOB_GPU_CONNECT` 把服务端交给
-  supervisor。supervisor 核对连接对端与请求者的进程号、套接字类型，复制描述符交给服务线程。
+  supervisor。supervisor 核对连接对端与请求者的进程号、套接字类型，再将连接交给服务线程。
   worker 收到确认前保留两端，回复不携带套接字。这样不需要连接临时目录中的监听路径，
   也避免了早期版本在回复套接字上嵌套传递另一个套接字时出现的并发断连。连接失败返回 -1，worker 不在本进程创建 Metal 设备。
   虚拟 `IOAccelerator` 打开失败时返回 `DARWIN_IO_RETURN_NO_DEVICE`，不分配客户端端口，
   保留下一次打开时重新连接的机会。
-- 独立的 `vmia run` 没有实例代理。只有这种情况返回 `DARWIN_GPU_STANDALONE`，
+- 只有未附着到实例代理的独立进程才返回 `DARWIN_GPU_STANDALONE`，
   允许进程内的 Metal 后端处理命令。此路径同样无需打开物理设备直通。
 
 检查 I 的 `darwin_gpu_proxy.m` 在单个宿主进程内模拟连接失败和成功，使用真实代理和
 服务线程。客户端与服务端使用不同的缓冲区句柄。Metal 从共享页的偏移 64 起填充
 256 字节，等待 fence 后逐字节检查整页，并等待服务端释放资源。用例限时 20 秒。
-接着运行 `darwin_gpu_guest.c`。它在 Shadow 进程里通过虚拟 IOKit 打开 `IOAccelVMIA`，
-由真实的 supervisor 处理共享页分配、填充和完成等待。客体核对整页，包括填充区以外的原值。
-没有 Metal 设备时，检查会报告跳过回读和客体测试。两项已单独验证，没有启动完整桌面或启用直通。
+
+### 7.1 着色器编译和函数列表
+
+`vmia run` 的私有 supervisor 由启动进程 fork 出来，能执行缓冲区填充，但实测无法连接
+`MTLCompilerService`。`boot-darwin` 仍在自己的 supervisor 服务 GPU 请求。私有实例
+通过启动时建立的专用通道把已验证的连接交给原始启动进程。每个实例增加一个等待连接的线程，
+结束时随 supervisor 关闭通道并回收线程。只有连接建立时需要交接，命令和共享页直接走各自的流。
+
+`VMIAMetal` 通过 IOKit 请求 64 KiB 的函数名列表。仅 `GET_LIBRARY_FUNCTIONS` 接受
+最多 64 KiB 的带外输出，先写到临时缓冲区，再按实际长度复制到客体，并在回复中给出该长度。
+其余方法继续使用原有的内联限制。检查 I 让两个 Shadow 客体在同一实例内执行
+`darwin_gpu_guest.c`。各自打开 `IOAccelVMIA`，填充并核对共享页，编译一段着色器，再检查
+返回的函数名、长度和尾部未改写的字节。没有 Metal 设备时会报告跳过。
+
+### 7.2 iOS Simulator 的 CoreUI 绘制
+
+`build_macos.sh` 在安装了模拟器 SDK 时还构建 `VMIASimMetal.dylib`。模拟器测试客户端加载它，
+在创建 Core Image 上下文前显式调用 `vmia_sim_metal_register`。重复调用保留同一台虚拟设备。
+驱动不替换已有设备，不会自动加载到 SpringBoard、Preferences 或图标服务。
+
+检查 I 可单独运行这一项。测试使用只读 RuntimeRoot、独立临时数据和本地构建的客户端，
+沿用模拟器显示测试的 `--sandbox none` 和 `--egress deny`。不启动查看器或桌面服务。
+
+```sh
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only
+```
+
+iOS 26.1 的 `iconservicesagent` 在 CoreUI 绘制矢量图标时两次停在相同断点。
+对应分支检查 `+[CUIShapeEffectStack sharedCIContext]` 的结果。单进程探针在没有虚拟
+Metal 设备时也得到空值。注册后，测试通过该上下文绘制 4×4 红色色块，逐个验证 RGBA，
+再用 UIKit 绘制 32×32 的系统齿轮，验证笔画、透明区和中心孔。实测两项通过。
+
+测试只在这个客户端设置 `CI_ENABLE_METAL_DAG=0`，让 Core Image 从源码编译 Metal 着色器。
+默认函数拼接还需要 `bitCodeHash` 等接口。本次没有运行完整的桌面测试，尚未验证图标服务
+在系统启动中能否绘制图标，也没有验证设置第二次返回。

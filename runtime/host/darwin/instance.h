@@ -9,12 +9,14 @@
 #include "rootfs.h"
 #include "serial.h"
 
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 
 // What the supervisor holds besides the guest's directories.
 typedef struct {
+    int gpu_channel; // private supervisor to original launcher, zero if served locally
     const char *egress; // the instance's egress setting (core/net/egress.h), for its dials; NULL: direct
     const HostSerialConfig *serial; // the host's serial ports it may give the guest; NULL: none
 } InstanceSettings;
@@ -58,6 +60,7 @@ int instance_camera(const char *control, int present);
 // 0, or a host errno.
 typedef struct {
     pid_t supervisor;
+    pthread_t gpu_thread;
     char directory[64];
     char control[96];
 } PrivateInstance;

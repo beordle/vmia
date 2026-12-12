@@ -369,6 +369,7 @@ xcrun clang -O2 -Wall -Wextra -Werror -I runtime tests/elf-runtime/fixtures/ios_
 Screen Capture。首次返回成功，第二次点击和从左边缘右滑后仍显示通用。
 这项重复导航验收尚未通过。同时观察到图标服务在 CoreUI 中退出，设置列表
 显示灰色占位，二者与返回失败的因果关系未确定。
+图标绘制另有[独立的 CoreUI 与 Metal 回归用例](41-gpu.md#72-ios-simulator-的-coreui-绘制)。
 
 单独记录图标占位、组件等待、首次加载时间和后台进程退出。页码日志或进程启动
 记录不能替代截图，状态栏时钟变化也不能证明桌面刷新。

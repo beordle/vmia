@@ -40,7 +40,24 @@ int main(void) {
     for (size_t i = 0; i < page; ++i)
         CHECK(bytes[i] == (i >= 128 && i < 640 ? 0x86 : 0x7b));
     CHECK(!IOConnectCallScalarMethod(device, VMIA_GPU_OP_DESTROY_OBJECT, buffer, 1, NULL, NULL));
+
+    // VMIAMetal asks IOKit for a 64 KiB output buffer even for a short name.
+    char source[] = "kernel void vmia_probe(device unsigned int *p [[buffer(0)]]) { p[0] = 1; }";
+    uint64_t create[] = {(uintptr_t)source, sizeof(source) - 1, 1}, library = 0;
+    count = 1;
+    kr = IOConnectCallScalarMethod(device, VMIA_GPU_OP_CREATE_LIBRARY, create, 3, &library, &count);
+    if (kr) fprintf(stderr, "create library: 0x%x\n", kr);
+    CHECK(!kr);
+    CHECK(count == 1 && library);
+    char names[65536];
+    size = sizeof(names);
+    memset(names, 0x5a, size);
+    CHECK(!IOConnectCallMethod(device, VMIA_GPU_OP_GET_LIBRARY_FUNCTIONS, &library, 1,
+                               NULL, 0, NULL, NULL, names, &size));
+    CHECK(size == sizeof("vmia_probe") && !memcmp(names, "vmia_probe", size));
+    CHECK(names[size] == 0x5a && names[sizeof(names) - 1] == 0x5a);
+    CHECK(!IOConnectCallScalarMethod(device, VMIA_GPU_OP_DESTROY_OBJECT, &library, 1, NULL, NULL));
     CHECK(!IOServiceClose(device));
-    puts("Darwin GPU guest: virtual accelerator, shared mapping and Metal readback passed");
+    puts("Darwin GPU guest: virtual accelerator, shared Metal readback and library names passed");
     return 0;
 }

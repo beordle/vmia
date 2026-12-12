@@ -150,6 +150,8 @@ tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/ios_framebuffer.py I
 tests/elf-runtime/fixtures/ios_framebuffer.* I
+tests/elf-runtime/fixtures/ios_metal.m I
+runtime/guest/darwin/VMIAMetal/*    I
 tests/elf-runtime/fixtures/darwin_gpu_proxy.m I
 tests/elf-runtime/fixtures/darwin_gpu_guest.c I
 runtime/guest/darwin/VMIASurfaceRemote/* I
@@ -203,6 +205,7 @@ runtime/host/darwin/hv_aarch64*      BGI
 runtime/host/darwin/gpu_*           BGI
 runtime/host/darwin/instance_shared.* BGI
 runtime/host/darwin/instance_jobs.*  BGI
+runtime/host/darwin/instance.*       BGI
 runtime/host/darwin/*               BG
 runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
@@ -226,7 +229,7 @@ runtime/tools/pack_rootfs.py        SMVH
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/darwin_*             BG
 runtime/worker/ios_*                G
-runtime/tools/build_macos.sh                    BG
+runtime/tools/build_macos.sh                    BGI
 runtime/tools/build_macos_rosetta.sh      G
 runtime/display/*                   B
 tests/core/*                        EX
@@ -810,7 +813,10 @@ check_darwin_gpu_proxy() {
         if [ "$status" = 77 ]; then return 0; fi
         return "$status"
     }
-    VMIA_DARWIN_HOST_GPU=0 "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.gpu-guest"
+    # Open two independent streams on the same broker, including a fork child.
+    VMIA_DARWIN_HOST_GPU=0 "$darwin_vm" run --engine shadow --egress deny --root /:ro \
+        /bin/sh -c '"$1" & child=$!; "$1" && wait "$child"' check-gpu "$out/I.gpu-guest" &&
+    python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --metal-only
 }
 
 check_I() {

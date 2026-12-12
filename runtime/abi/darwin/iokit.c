@@ -7,6 +7,12 @@ enum { SIGNATURE = 0xd3, DICTIONARY = 0x01000000u, ARRAY = 0x02000000u, SET = 0x
        BOOLEAN = 0x0b000000u, OBJECT = 0x0c000000u, END = 0x80000000u, LENGTH = 0x00ffffffu };
 
 int darwin_iokit_method(const uint8_t *bytes, size_t size, DarwinIOMethod *method) {
+    uint64_t address, capacity;
+    return darwin_iokit_method_output(bytes, size, method, &address, &capacity) && !capacity;
+}
+
+int darwin_iokit_method_output(const uint8_t *bytes, size_t size, DarwinIOMethod *method,
+                               uint64_t *address, uint64_t *capacity) {
     enum { SCALAR_MAX = 16, FIXED = 52 };
     if (size < FIXED) return 0;
     *method = (DarwinIOMethod){.scalars = bytes + 8};
@@ -20,12 +26,13 @@ int darwin_iokit_method(const uint8_t *bytes, size_t size, DarwinIOMethod *metho
     if (padded != size - FIXED - method->scalar_count * 8) return 0;
     method->input = bytes + offset + 4;
     const uint8_t *tail = method->input + padded;
-    uint64_t ool_in_size = 0, ool_out_size = 0;
+    uint64_t ool_in_size;
     memcpy(&ool_in_size, tail + 8, sizeof(ool_in_size));
-    memcpy(&ool_out_size, tail + 32, sizeof(ool_out_size));
-    if (ool_in_size || ool_out_size) return 0; // This transport handles in-band buffers.
+    memcpy(address, tail + 24, sizeof(*address));
+    memcpy(capacity, tail + 32, sizeof(*capacity));
     memcpy(&method->output_size, tail + 16, 4);
     memcpy(&method->output_scalars, tail + 20, 4);
+    if (ool_in_size || (*capacity && (!*address || method->output_size))) return 0;
     return method->output_size <= DARWIN_IO_INBAND_MAX && method->output_scalars <= SCALAR_MAX;
 }
 

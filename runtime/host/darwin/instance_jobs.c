@@ -614,6 +614,14 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
             return EINVAL;
         size = sizeof(type);
         if (getsockopt(argument, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_STREAM) return EINVAL;
+        if (instance->gpu_channel > 0) {
+            // Only the launcher can reach the Metal compiler after the supervisor fork.
+            unsigned char start = 1, accepted = 0;
+            if (ipc_send(instance->gpu_channel, &start, 1, &argument, 1, 0)) return errno;
+            ssize_t n;
+            do { n = read(instance->gpu_channel, &accepted, 1); } while (n < 0 && errno == EINTR);
+            return n == 1 && accepted ? 0 : EIO;
+        }
         int server = fcntl(argument, F_DUPFD_CLOEXEC, 0);
         if (server < 0) return errno;
         if (darwin_gpu_server_start(server)) {
