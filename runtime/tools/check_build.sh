@@ -178,6 +178,11 @@ tests/elf-runtime/fixtures/darwin_appkit_child.* I
 tests/elf-runtime/fixtures/darwin_shared_entry.c I
 tests/elf-runtime/fixtures/darwin_fixed_remap.c I
 tests/elf-runtime/fixtures/darwin_authenticated_load.c I
+tests/elf-runtime/fixtures/tcp_connect_state.c I
+tests/elf-runtime/fixtures/tcp_inq.c I
+tests/elf-runtime/fixtures/tcp_queued_bytes.c I
+tests/elf-runtime/fixtures/tcp_recvmmsg.c I
+tests/elf-runtime/fixtures/tcp_timestamp.c I
 tests/elf-runtime/*                 -
 tests/perf/*                        -
 tests/apps/*                        -
@@ -240,6 +245,7 @@ tests/android/xtables.c             I
 tests/net/accounting.py             I
 tests/net/uplink.c                  I
 tests/net/routing.c                 I
+tests/net/tcp_memory.c              I
 tests/android/internet.c           I
 tests/android/test_recording.py     I
 tests/android/record_wait.c         I
@@ -249,6 +255,7 @@ tests/android/*                     L
 tests/cli/*                         E
 tests/arch/*                        X
 tests/windows/*                     WS
+tests/linux/inet_local.c            ILK
 tests/linux/net.c                   LN
 tests/linux/loopback.c              LN
 tests/linux/scope*                  ILS

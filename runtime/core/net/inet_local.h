@@ -27,6 +27,7 @@ enum {
     KERNEL_INET_FAILED = 1 << 6,       // its connect failed: the next connect says so
     KERNEL_INET_REPORTED = 1 << 7,     // connect said it is connected (EISCONN from then on)
     KERNEL_INET_NOSPACE = 1 << 8,      // a send found no room: POLL_OUT once there is
+    KERNEL_INET_TIMESTAMP = 1 << 12,  // record receive timestamps
     KERNEL_INET_OOBINLINE = 1 << 9,    // SO_OOBINLINE
     KERNEL_INET_SNDBUF_LOCK = 1 << 10, // SO_SNDBUF was set: no autotuning
     KERNEL_INET_RCVBUF_LOCK = 1 << 11, // SO_RCVBUF was set
@@ -56,6 +57,7 @@ typedef enum {
     KERNEL_INET_OPTION_RCVBUF,
     KERNEL_INET_OPTION_SNDBUF_FORCE, // SO_SNDBUFFORCE, SO_RCVBUFFORCE: past the maximum
     KERNEL_INET_OPTION_RCVBUF_FORCE,
+    KERNEL_INET_OPTION_TIMESTAMP,
     KERNEL_INET_OPTION_OOBINLINE,
     KERNEL_INET_OPTION_RCVLOWAT,
     KERNEL_INET_OPTION_MAXSEG,    // TCP_MAXSEG
@@ -87,9 +89,11 @@ uint32_t kernel_inet_buffer_size(int64_t asked, int force, int sending);
 // description), with the buffers, SO_OOBINLINE and TCP_MAXSEG `from` says (a socket's options
 // before it has an endpoint: fields 0 for Linux's defaults).
 typedef struct {
+    uint32_t initial_send, initial_receive; // defaults captured before endpoint creation
     int32_t sndbuf, rcvbuf;  // what SO_SNDBUF and SO_RCVBUF read back; 0: not set
     int32_t receive_low_water;
     uint32_t maxseg;
+    int timestamp;
     int oobinline;
     int abortive; // SO_LINGER on with 0 seconds
     GuestFileAsync async;
@@ -131,6 +135,8 @@ int64_t kernel_inet_local_send(KernelTransport *view, uint32_t ref, const Kernel
 typedef struct {
     uint32_t peeked;
     uint32_t copied;
+    int64_t arrival_ns; // last segment copied
+    int32_t inq;        // TCP_CM_INQ, including an arrived FIN
 } KernelInetReading;
 // receive: up to `total` bytes from where the reader is, stopping at the urgent mark; MSG_OOB the
 // urgent byte; MSG_TRUNC discards. 0 at the end of the stream; -EAGAIN while there is nothing.

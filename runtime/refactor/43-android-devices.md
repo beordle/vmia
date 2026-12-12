@@ -131,6 +131,17 @@ Android 10 的 [InterfaceController.setCfg](https://android.googlesource.com/pla
 在客体执行 `ip rule`、`ip -6 rule` 和 `ip route show table eth0`。
 `ip route get 8.8.8.8` 应命中接口表，经 `10.0.2.2` 出口，源地址为 `10.0.2.15`。
 `iptables -t mangle -nvx -L routectrl_mangle_INPUT` 可检查入站 MARK 和计数。
+用 `iptables -t raw -nvx -L bw_raw_PREROUTING` 和
+`iptables -t mangle -nvx -L bw_mangle_POSTROUTING` 对比外网请求前后的计数。
+计数单位是成功的套接字传输和有效载荷字节。防火墙的 DROP、连接跟踪和 NAT 仍会明确报错。
+
+`netd` 成功调用 `setTcpRWmemorySize` 后，可在客体读取
+`/proc/sys/net/ipv4/tcp_rmem` 和 `/proc/sys/net/ipv4/tcp_wmem`。
+本镜像以太网配置分别为 `524288 1048576 3145728` 和 `524288 1048576 2097152`。
+IpClient 还会通过 `setProcSysNet` 将 IPv4 和 IPv6 的
+`neigh/eth0/retrans_time_ms` 和 `ucast_solicit` 设为 750 和 5。
+这两个参数只保存在实例中，宿主负责物理链路上的邻居发现。
+
 实现范围见[内核策略路由](10-network.md#policy-routing)。
 
 [DnsUtils](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-10.0.0_r1/core/java/android/net/util/DnsUtils.java#342)

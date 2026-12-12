@@ -94,6 +94,10 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         kernel_channel_format(&shared->channels);
         kernel_mount_space_format(shared->mounts);
         kernel_unix_format(&shared->unix_sockets);
+        for (unsigned i = 0; i < 2; ++i) {
+            shared->netlink.uplink_neigh[i].retrans_ms = 1000;
+            shared->netlink.uplink_neigh[i].ucast_solicit = 3;
+        }
         kernel_lease_format(&shared->leases);
         kernel_tmpfs_store_format(&shared->tmpfs);
         guest_host_cpu_probe(&shared->host_cpu);

@@ -97,7 +97,11 @@
 
 ### 4.4 缓冲
 
-`SO_SNDBUF`、`SO_RCVBUF` 读回的值照 Linux：默认 16384 和 131072（`tcp_wmem[1]`、`tcp_rmem[1]`），设置时是给的两倍（至少 4608 和 2304，至多两倍的 `wmem_max`/`rmem_max` 212992；`SO_SNDBUFFORCE`/`SO_RCVBUFFORCE` 不受上限）；还没有端点的 TCP socket 也按这个规则回答（`kernel_inet_buffer_size`）。没设置过的照 Linux 自动调优：连上后 `sndbuf` 是 2626560（回环 MSS 下 `tcp_init_buffer_space` 的结果），`rcvbuf` 在每次读走时若还有在途字节就翻倍，至多 6 MiB（`tcp_rmem[2]`）；设置过就是设置的值。回环池用尽时发送当作没有空间：阻塞的等池的唤醒点（`KERNEL_TRANSPORT_POOL_REF`，块放回时叫醒），非阻塞的 `EAGAIN`。`FIONREAD`/`SIOCINQ` 是排队的字节，`TIOCOUTQ`/`SIOCOUTQ` 是已发未读的字节。
+实例的 `/proc/sys/net/ipv4/tcp_wmem` 和 `tcp_rmem` 各有三个正整数。IPv4 和 IPv6 在创建 TCP socket 时取中间值，初始分别为 16384 和 131072。已创建的 socket 保留原值，accept 的连接继承监听端的设置。UDP 默认收发缓冲各为 212992 字节，独立于 TCP 参数和宿主默认值。
+
+回环 TCP 建连时按回环 MSS 和初始拥塞窗口估算发送缓冲，增长目标 2626560 字节，受 `tcp_wmem[2]` 限制。读走数据后若仍有在途字节，接收缓冲可翻倍，受 `tcp_rmem[2]` 限制。显式设置 `SO_SNDBUF` 或 `SO_RCVBUF` 会锁定相应方向，读回请求值的两倍，最小值分别为 4608 和 2304，最大值为 212992 的两倍。带 FORCE 的选项不受这个上限。回环池用尽时，阻塞发送等待 `KERNEL_TRANSPORT_POOL_REF` 唤醒，非阻塞发送返回 `EAGAIN`。
+
+`FIONREAD` 和 `SIOCINQ` 统计可读数据。`TCP_CM_INQ` 在同一把队列锁内取样，已收到的 FIN 额外占一个序号。接收时间戳记录合并段最后一次入队的时间，`MSG_PEEK` 不消费数据，`MSG_WAITALL` 使用最后读到的段的时间戳。控制消息先给时间戳，再给 `TCP_CM_INQ`，空间不够时按 Linux 的 `MSG_CTRUNC` 语义截断。已接受的连接再次调用 `connect` 返回 `EISCONN`。
 
 ### 4.5 紧急数据（`MSG_OOB`）
 

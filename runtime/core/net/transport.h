@@ -33,7 +33,7 @@ enum {
     KERNEL_UNIX_PATH = 108,          // sun_path
     KERNEL_UNIX_SCM_MAX = 253,       // SCM_MAX_FD: files in one message
     KERNEL_UNIX_AREA_MAGIC = 0x58554b45, // "EKUX"
-    KERNEL_UNIX_AREA_VERSION = 8,
+    KERNEL_UNIX_AREA_VERSION = 9,
 };
 
 // Which front end an endpoint is of: AF_UNIX (core/net/unix.c) or the instance's TCP
@@ -189,6 +189,7 @@ typedef struct {
     uint32_t right_count;
     uint32_t has_credentials;
     union {
+        int64_t stream_arrival_ns;        // TCP stream segment
         KernelUnixCredentials credentials; // AF_UNIX
         struct {                           // a UDP datagram (core/net/inet_local_udp.c)
             KernelSocketPeer source;
@@ -218,6 +219,8 @@ typedef struct {
 typedef struct {
     uint32_t magic, version;
     _Atomic uint32_t lock;
+    // Linux tcp_{r,w}mem in bytes: pressure minimum, new socket default, autotuning limit.
+    _Atomic uint32_t tcp_rmem[3], tcp_wmem[3];
     uint32_t autobind;     // the last autobind name handed out
     uint32_t endpoints_used, messages_used, rights_used, holds_used; // never used beyond
     uint32_t free_endpoint, free_message, free_right, free_hold;

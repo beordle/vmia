@@ -38,6 +38,14 @@ typedef struct GuestSockets {
     void (*lock)(void);
 } GuestSockets;
 
+typedef struct {
+    KernelTimespec value;
+    unsigned option;
+} SocketReceiveTimestamp;
+
+void guest_socket_receive_control(const GuestSockets *sockets, GuestSocketMessage *message, uint32_t output_flags,
+                                  SocketReceiveTimestamp timestamp, int32_t inq);
+
 // A NULL path denotes an endpoint with no filesystem name.
 int guest_socket_sandbox_address(int bind, const struct KernelPath *path);
 int guest_socket_sandbox_inbound(void);

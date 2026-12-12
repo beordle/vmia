@@ -14,8 +14,13 @@
 #include "inet_local.h"
 #include "../linux_errno.h"
 #include "core/fd/fd_events.h"
+#include "core/task/clock.h"
 
 #include <string.h>
+
+enum {
+    INHERITED_FLAGS = KERNEL_INET_OOBINLINE | KERNEL_INET_TIMESTAMP | KERNEL_INET_SNDBUF_LOCK | KERNEL_INET_RCVBUF_LOCK,
+};
 
 typedef KernelTransportOp Op;
 typedef KernelTransportEndpoint Endpoint;
@@ -30,11 +35,8 @@ enum {
     SHUT_RD = KERNEL_UNIX_SHUT_RD,
     SHUT_WR = KERNEL_UNIX_SHUT_WR,
     SHUT_BOTH = KERNEL_UNIX_SHUT_BOTH,
-    // net.core.somaxconn; net.ipv4.tcp_rmem[2], what autotuning grows a receive buffer to; what
-    // a connection's send buffer grows to on a Linux of default settings (its tcp_wmem[2], 4 MiB,
-    // less what the kernel keeps for itself).
     INET_SOMAXCONN = 4096,
-    RCVBUF_AUTOTUNE_MAX = 6291456,
+    // The loopback MSS and initial congestion window determine the send growth target.
     SNDBUF_ESTABLISHED = 2626560,
     // si_code of signal-driven I/O.
     POLL_IN = 1, POLL_OUT = 2, POLL_ERR = 4, POLL_HUP = 6,
@@ -92,7 +94,7 @@ static int writable_to(const Endpoint *self, const Endpoint *peer) {
 // Copies `size` bytes of `self`'s stream, `skip` bytes after what it read, into `vectors`; with
 // `consume` (skip 0) they go.
 static size_t stream_copy(Op *op, Endpoint *self, uint32_t skip, const KernelTransportIovec *vectors, size_t count,
-                          size_t size, int consume) {
+                          size_t size, int consume, KernelInetReading *reading) {
     KernelTransportCursor cursor = {0, 0};
     size_t done = 0;
     uint32_t index = self->head;
@@ -106,6 +108,7 @@ static size_t stream_copy(Op *op, Endpoint *self, uint32_t skip, const KernelTra
         size_t piece = kernel_transport_copy_out(op, message, consume ? 0 : skip, vectors, count, &cursor, size - done,
                                                  consume);
         skip = 0;
+        if (reading && piece) reading->arrival_ns = message->stream_arrival_ns;
         done += piece;
         if (!consume) {
             index = message->next;
@@ -124,7 +127,7 @@ static void discard(Op *op, Endpoint *self, uint32_t size) {
     unsigned char scratch[256];
     while (size) {
         KernelTransportIovec vector = {scratch, size < sizeof(scratch) ? size : sizeof(scratch)};
-        size_t done = stream_copy(op, self, 0, &vector, 1, vector.length, 1);
+        size_t done = stream_copy(op, self, 0, &vector, 1, vector.length, 1, NULL);
         if (!done) break;
         size -= (uint32_t)done;
     }
@@ -133,7 +136,7 @@ static void discard(Op *op, Endpoint *self, uint32_t size) {
 static uint8_t byte_at(Op *op, Endpoint *self, uint32_t position) {
     uint8_t byte = 0;
     KernelTransportIovec vector = {&byte, 1};
-    stream_copy(op, self, position - self->inet.copied, &vector, 1, 1, 0);
+    stream_copy(op, self, position - self->inet.copied, &vector, 1, 1, 0, NULL);
     return byte;
 }
 
@@ -294,8 +297,8 @@ int kernel_inet_local_open(KernelTransport *view, const KernelInetLocalOptions *
     if (!error) {
         endpoint->domain = KERNEL_TRANSPORT_INET;
         memset(&endpoint->inet, 0, sizeof(endpoint->inet));
-        endpoint->sndbuf = KERNEL_INET_SNDBUF_DEFAULT;
-        endpoint->rcvbuf = KERNEL_INET_RCVBUF_DEFAULT;
+        endpoint->sndbuf = from && from->initial_send ? from->initial_send : atomic_load(&op.area->tcp_wmem[1]);
+        endpoint->rcvbuf = from && from->initial_receive ? from->initial_receive : atomic_load(&op.area->tcp_rmem[1]);
         endpoint->receive_low_water = 1;
         if (from) {
             if (from->sndbuf > 0) {
@@ -307,6 +310,7 @@ int kernel_inet_local_open(KernelTransport *view, const KernelInetLocalOptions *
                 endpoint->inet.flags |= KERNEL_INET_RCVBUF_LOCK;
             }
             if (from->receive_low_water > 0) endpoint->receive_low_water = from->receive_low_water;
+            if (from->timestamp) endpoint->inet.flags |= KERNEL_INET_TIMESTAMP;
             if (from->oobinline) endpoint->inet.flags |= KERNEL_INET_OOBINLINE;
             endpoint->inet.maxseg = from->maxseg;
             endpoint->linger = (KernelSocketLinger){from->abortive != 0, 0};
@@ -335,10 +339,14 @@ static int establish(Op *op, Endpoint *client, Endpoint *listener) {
     child->rcvbuf = listener->rcvbuf;
     child->receive_low_water = listener->receive_low_water;
     child->linger = listener->linger;
-    child->inet.flags = listener->inet.flags & (KERNEL_INET_OOBINLINE | KERNEL_INET_SNDBUF_LOCK | KERNEL_INET_RCVBUF_LOCK);
+    child->inet.flags = listener->inet.flags & INHERITED_FLAGS;
     child->inet.maxseg = listener->inet.maxseg;
-    if (!(child->inet.flags & KERNEL_INET_SNDBUF_LOCK)) child->sndbuf = SNDBUF_ESTABLISHED;
-    if (!(client->inet.flags & KERNEL_INET_SNDBUF_LOCK)) client->sndbuf = SNDBUF_ESTABLISHED;
+    uint32_t limit = atomic_load(&op->area->tcp_wmem[2]);
+    uint32_t target = limit < SNDBUF_ESTABLISHED ? limit : SNDBUF_ESTABLISHED;
+    if (!(child->inet.flags & KERNEL_INET_SNDBUF_LOCK) && child->sndbuf < SNDBUF_ESTABLISHED)
+        child->sndbuf = target;
+    if (!(client->inet.flags & KERNEL_INET_SNDBUF_LOCK) && client->sndbuf < SNDBUF_ESTABLISHED)
+        client->sndbuf = target;
     uint32_t index = kernel_transport_index(op, child) + 1;
     if (listener->accept_tail) op->area->endpoints[listener->accept_tail - 1].next_embryo = index;
     else listener->accept_head = index;
@@ -415,7 +423,7 @@ int kernel_inet_local_connect(KernelTransport *view, uint32_t ref, uint32_t list
         Inet *in = &self->inet;
         in->local = *local;
         in->peer = *peer;
-        in->flags &= KERNEL_INET_OOBINLINE | KERNEL_INET_SNDBUF_LOCK | KERNEL_INET_RCVBUF_LOCK;
+        in->flags &= INHERITED_FLAGS;
         in->received = in->visible = in->copied = 0;
         in->urgent = KERNEL_INET_URGENT_NONE;
         self->shutdown = 0;
@@ -460,7 +468,7 @@ int kernel_inet_local_disconnect(KernelTransport *view, uint32_t ref) {
         }
         self->state = UNCONNECTED;
         self->shutdown = 0;
-        self->inet.flags &= KERNEL_INET_OOBINLINE | KERNEL_INET_SNDBUF_LOCK | KERNEL_INET_RCVBUF_LOCK;
+        self->inet.flags &= INHERITED_FLAGS;
         wake_both(&op, self);
     }
     kernel_transport_end(&op);
@@ -510,6 +518,7 @@ int kernel_inet_local_accept(KernelTransport *view, uint32_t ref, uint32_t *acce
             kernel_transport_release_later(&op, child);
         } else {
             child->state = CONNECTED;
+            child->inet.flags |= KERNEL_INET_REPORTED; // accept already reported this connection
             child->listener = 0;
             *accepted = ref_of(&op, child);
             *local = child->inet.local;
@@ -617,6 +626,8 @@ static int64_t send_on(Op *op, Endpoint *self, const KernelTransportIovec *vecto
         *wait = KERNEL_TRANSPORT_POOL_REF;
         return -LINUX_EAGAIN;
     }
+    // As for coalesced TCP segments, keep the arrival of the last append, never the read time.
+    message->stream_arrival_ns = peer->inet.flags & KERNEL_INET_TIMESTAMP ? kernel_clock_realtime_ns() : 0;
     if (fresh) kernel_transport_enqueue(op, peer, index);
     else {
         peer->queue_bytes += (uint32_t)done;
@@ -677,9 +688,10 @@ static int64_t receive_urgent(Endpoint *self, const KernelTransportIovec *vector
 // What the reader made room for: its window opens (autotuned, when its buffer is its own), and the
 // sender's bytes come in.
 static void after_read(Op *op, Endpoint *self) {
-    if (!(self->inet.flags & KERNEL_INET_RCVBUF_LOCK) && in_flight(&self->inet) && self->rcvbuf < RCVBUF_AUTOTUNE_MAX) {
+    uint32_t limit = atomic_load(&op->area->tcp_rmem[2]);
+    if (!(self->inet.flags & KERNEL_INET_RCVBUF_LOCK) && in_flight(&self->inet) && self->rcvbuf < limit) {
         uint64_t grown = (uint64_t)self->rcvbuf * 2;
-        self->rcvbuf = grown < RCVBUF_AUTOTUNE_MAX ? (uint32_t)grown : RCVBUF_AUTOTUNE_MAX;
+        self->rcvbuf = grown < limit ? (uint32_t)grown : limit;
     }
     advance(op, self);
 }
@@ -735,7 +747,7 @@ static int64_t receive_stream(Op *op, Endpoint *self, const KernelTransportIovec
                 rest[pieces++] = (KernelTransportIovec){(char *)vectors[index].base + skip, vectors[index].length - skip};
                 skip = 0;
             }
-            size_t copied = stream_copy(op, self, peek ? seq - in->copied : 0, rest, pieces, used, !peek);
+            size_t copied = stream_copy(op, self, peek ? seq - in->copied : 0, rest, pieces, used, !peek, reading);
             if (copied < used) used = (uint32_t)copied;
             if (!used) break;
         }
@@ -754,6 +766,7 @@ static int64_t receive_stream(Op *op, Endpoint *self, const KernelTransportIovec
         return (int64_t)done;
     }
     int closed = self->state == UNCONNECTED || (in->flags & KERNEL_INET_RESET);
+    if (!total && unread(in)) return 0;
     if (continued) { // what the call took is its result; an error waits for the next
         int at_mark = in->urgent != KERNEL_INET_URGENT_NONE && in->urgent_seq == seq && unread(in) > seq - in->copied;
         return at_mark || self->error || closed || (self->shutdown & SHUT_RD) || (in->flags & KERNEL_INET_FIN_RECEIVED)
@@ -777,6 +790,10 @@ int64_t kernel_inet_local_receive(KernelTransport *view, uint32_t ref, const Ker
     else if (self->state == LISTENING) result = -LINUX_ENOTCONN;
     else if (flags & KERNEL_INET_MSG_OOB) result = receive_urgent(self, vectors, count, total, flags);
     else result = receive_stream(&op, self, vectors, count, total, flags, reading);
+    if (reading && result >= 0) {
+        // Sample under the queue lock. FIN occupies sequence space in TCP_CM_INQ, unlike FIONREAD.
+        reading->inq = (int32_t)unread(&self->inet) + !!(self->inet.flags & KERNEL_INET_FIN_RECEIVED);
+    }
     kernel_transport_end(&op);
     return result;
 }
@@ -836,6 +853,7 @@ int kernel_inet_local_get(KernelTransport *view, uint32_t ref, KernelInetOption 
         case KERNEL_INET_OPTION_ACCEPTCONN: *value = self->state == LISTENING; break;
         case KERNEL_INET_OPTION_SNDBUF: *value = self->sndbuf; break;
         case KERNEL_INET_OPTION_RCVBUF: *value = self->rcvbuf; break;
+        case KERNEL_INET_OPTION_TIMESTAMP: *value = !!(in->flags & KERNEL_INET_TIMESTAMP); break;
         case KERNEL_INET_OPTION_OOBINLINE: *value = (in->flags & KERNEL_INET_OOBINLINE) != 0; break;
         case KERNEL_INET_OPTION_RCVLOWAT: *value = self->receive_low_water; break;
         case KERNEL_INET_OPTION_MAXSEG: *value = maxseg_of(self); break;
@@ -896,6 +914,10 @@ int kernel_inet_local_set(KernelTransport *view, uint32_t ref, KernelInetOption 
             self->rcvbuf = kernel_inet_buffer_size(value, option == KERNEL_INET_OPTION_RCVBUF_FORCE, 0);
             in->flags |= KERNEL_INET_RCVBUF_LOCK;
             advance(&op, self);
+            break;
+        case KERNEL_INET_OPTION_TIMESTAMP:
+            if (value) in->flags |= KERNEL_INET_TIMESTAMP;
+            else in->flags &= ~KERNEL_INET_TIMESTAMP;
             break;
         case KERNEL_INET_OPTION_OOBINLINE:
             if (value) in->flags |= KERNEL_INET_OOBINLINE;
