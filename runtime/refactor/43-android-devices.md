@@ -15,7 +15,7 @@ Binder 的三个 context 分开注册 context manager。每个打开文件对应
 
 运行时加 `--trace=binder`，可在 guest 中读取 `/proc/binder/trace` 和 `/proc/binder/stats`。前者是实例共享的 8192 条环形记录，按 `seq` 排序，跨 worker 记录 open、close、事务排队和投递、回复、缓冲区释放、引用和死亡通知、等待及失败路径；覆写条数见 `overwritten`。等待事件每轮实际工作只记录一次，避免无工作唤醒覆盖有用的事务事件。后者显示实例池用量、各 context manager 的等待线程和排队事务，以及跨进程唤醒门铃计数。跟踪默认关闭，不保存 Parcel 内容。`tx` 是事务序号，`wire` 是已识别的 `BC_*` 或 `BR_*` 命令。通知事件中的 `ptr`、`cookie` 是 guest Binder 对象身份值；事务排队显示数据及偏移表字节数，引用事件显示强弱引用计数；写入命令失败时它们分别显示命令游标和写缓冲区大小；`result` 在失败事件中是负 errno，在事务投递事件中是 `BR_*` 命令的整数值。读取的是打开文件时的快照，因此应在故障发生后重新打开。`VMIA_ANDROID_TRACE=1 sh tests/android/run_redroid_hv.sh BUILD_DIR/vmia REDROID_ROOTFS` 会启用跟踪，并在脚本状态目录中保存 `binder-trace.log` 与 `binder-stats.log`。
 
-Linux ARM64 用 `--debug aarch64-4k` 运行需要 4 KiB 页的 guest。Apple Silicon macOS 用 `--engine hv --debug aarch64-4k`。guest 的 Stage 1 采用 4 KiB 页，Hypervisor.framework 的 Stage 2 映射仍采用 16 KiB 宿主页。Stage 1 页表分别控制每个 4 KiB 页的读写与执行权限，文件共享映射保留同一个后备对象。进程可以在 64 KiB 到 4 GiB 之间显式映射，普通分配用 8 GiB 高地址窗口。exec 时高地址窗口按实例的 `vm.mmap_rnd_bits` 设置重新选址，fork 保留父进程地址。目前 macOS 的 4 KiB HV 模式没有快照支持。ELF 装载接受只执行的 PT_LOAD。
+Linux ARM64 用 `--debug aarch64-4k` 运行需要 4 KiB 页的 guest。Apple Silicon macOS 用 `--engine hv --debug aarch64-4k`。guest 的 Stage 1 采用 4 KiB 页，Hypervisor.framework 的 Stage 2 映射仍采用 16 KiB 宿主页。同一个按 16 KiB 对齐的客体地址块内，只有位于同一 guest 区域、指向同一宿主页的页表项才能复用一次 Stage 2 映射。单独撤销页表项后，最后一个使用该 IPA 的项消失时才解除宿主映射。Stage 1 页表分别控制每个 4 KiB 页的读写与执行权限，文件共享映射保留同一个后备对象。进程可以在 64 KiB 到 4 GiB 之间显式映射，普通分配用 8 GiB 高地址窗口。exec 时高地址窗口按实例的 `vm.mmap_rnd_bits` 设置重新选址，fork 保留父进程地址。目前 macOS 的 4 KiB HV 模式没有快照支持。ELF 装载接受只执行的 PT_LOAD。
 
 Hypervisor.framework 固定宿主文件页时要求宿主映射可写。immutable 文件的内容在实例的生命周期内固定，因此只读共享映射可以在宿主用私有视图，guest 仍保留它的共享映射标志及文件身份。可写共享映射继续直接使用后备文件。
 
@@ -67,4 +67,4 @@ ReDroid 的 lmkd 缺少压力监控接口时会退出。ActivityManager 每次�
 VMIA_ANDROID_STABLE_SECONDS=70 sh tests/android/run_redroid_hv.sh "$vmia" "$rootfs" 2
 ```
 
-每轮创建独立的写层和空的 /data。指定复查间隔后，脚本在两次客体 getprop 之间按 /proc/PID/comm 辨认 system_server，比对其 PID 和父 PID，检查本轮 DropBox 中是否有 system_server_watchdog 或 system_server_crash。boot-completed.log 记录每次查询的宿主时间、退出状态和属性值。这项检查不验证图形界面或应用可用性。
+每轮只将初始根目录打包为 ELFROOT3，挂上独立的 tmpfs 写层和空的 /data。/system 和 /vendor 由只读目录副本提供，保留文件映射，避免访问其余根目录时反复向宿主代理查询路径。指定复查间隔后，脚本在两次客体 getprop 之间按 /proc/PID/comm 辨认 system_server，比对其 PID 和父 PID，检查本轮 DropBox 中是否有 system_server_watchdog 或 system_server_crash。boot-completed.log 记录每次查询的宿主时间、退出状态和属性值。这项检查不验证图形界面或应用可用性。

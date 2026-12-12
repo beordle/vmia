@@ -316,11 +316,20 @@ static int pt_map_page_locked(HvProcess *proc, uint64_t va, uint64_t ipa, uint64
     return 0;
 }
 
-static void pt_release_ipa_locked(HvProcess *proc, uint64_t ipa) {
-    ipa &= ~(uint64_t)(HV_PAGE_SIZE - 1);
+// A Stage-2 mapping may serve adjacent PTEs in one naturally aligned
+// HV_PAGE_SIZE guest block. The block never crosses a leaf table. Retire
+// the host mapping only after the last PTE using this particular IPA goes.
+static void pt_drop_leaf_locked(HvProcess *proc, uint64_t *table, size_t index, int recycle) {
+    uint64_t mask = pt_address_mask(proc) & ~(uint64_t)(HV_PAGE_SIZE - 1);
+    uint64_t ipa = table[index] & mask;
+    table[index] = 0;
     if (ipa < proc->ipa_base || ipa >= proc->ipa_base + HV_GUEST_VA_SIZE) return;
+    size_t count = HV_PAGE_SIZE / proc->space->memory.page_size;
+    size_t first = index & ~(count - 1);
+    for (size_t i = first; i < first + count; ++i)
+        if ((table[i] & PTE_VALID) && (table[i] & mask) == ipa) return;
     hv.api.vm_unmap(ipa, HV_PAGE_SIZE);
-    proc_ipa_free_locked(proc, ipa);
+    if (recycle) proc_ipa_free_locked(proc, ipa);
 }
 
 // A generation names one version of a process's translations even after its ASID is reused.
@@ -339,8 +348,7 @@ static int pt_unmap_locked(HvProcess *proc, uint64_t *table, unsigned shift, uin
         if (!(*entry & PTE_VALID)) continue;
         uint64_t ipa = *entry & address_mask;
         if (shift == page_shift) {
-            *entry = 0;
-            pt_release_ipa_locked(proc, ipa);
+            pt_drop_leaf_locked(proc, table, (size_t)(entry - table), 1);
             changed = 1;
         } else {
             uint64_t *next = (uint64_t *)(proc->pt_pool + (ipa - proc->pt_ipa_base));
@@ -407,8 +415,8 @@ static void pt_clear_locked(HvProcess *proc, uint64_t *table, unsigned shift) {
         if (!(table[i] & PTE_VALID)) continue;
         uint64_t ipa = table[i] & pt_address_mask(proc);
         if (shift == page_shift) {
-            if (ipa >= proc->ipa_base && ipa < proc->ipa_base + HV_GUEST_VA_SIZE)
-                hv.api.vm_unmap(ipa & ~(uint64_t)(HV_PAGE_SIZE - 1), HV_PAGE_SIZE);
+            pt_drop_leaf_locked(proc, table, i, 0);
+            continue;
         } else {
             uint64_t *next = (uint64_t *)(proc->pt_pool + (ipa - proc->pt_ipa_base));
             pt_clear_locked(proc, next, shift - index_bits);
@@ -528,8 +536,19 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va, unsigned access) {
                 if (region->permissions & GUEST_EXEC) access_mask |= HV_MEM_EXEC;
                 hv_return_t result = ipa ? hv.api.vm_map((void *)host, ipa, HV_PAGE_SIZE, access_mask) : -1;
                 if (ipa && result == HV_OK) {
-                    uint64_t address = ipa + (bytes & (HV_PAGE_SIZE - 1));
-                    *entry = address | PTE_VALID | PTE_PAGE | PTE_AF | PTE_SH_INNER | flags;
+                    // Stage 2 already covers the whole host page. Install
+                    // only leaves in this guest block that share both the
+                    // same region (permissions) and the same host page.
+                    uint64_t base = page_va & ~(uint64_t)(HV_PAGE_SIZE - 1);
+                    uint64_t *leaves = entry - (page_va - base) / mem->page_size;
+                    for (size_t off = 0; off < HV_PAGE_SIZE; off += mem->page_size) {
+                        if (base + off - region->start.value >= region->size) continue;
+                        uint64_t *leaf = &leaves[off / mem->page_size];
+                        if (*leaf & PTE_VALID) continue;
+                        uintptr_t at = base + off == page_va ? bytes : (uintptr_t)darwin_space_at(proc->space, base + off);
+                        if (at - host >= HV_PAGE_SIZE) continue;
+                        *leaf = (ipa + (at - host)) | PTE_VALID | PTE_PAGE | PTE_AF | PTE_SH_INNER | flags;
+                    }
                     fault = 0;
                 } else {
                     if (hv.trace)
