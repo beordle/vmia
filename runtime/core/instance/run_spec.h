@@ -38,6 +38,7 @@ typedef struct {
     bool read_only;
     bool immutable; // nothing changes it while the instance runs, the instance included: read-only
     RunCache cache;
+    bool share; // -v with explicit temporary AppContainer access
 } RunMount;
 
 typedef struct {
@@ -149,6 +150,7 @@ typedef struct {
     // Images by name (`vmia run IMAGE ...`): the host finds the image the name gives, and says when
     // it has none of that name. The WebAssembly host's are what its embedder hands it.
     bool images;
+    bool share_mounts; // -v with share
     bool cache_policy; // --root and -v take cache=
     bool publish;      // -p
     bool detach;       // -d

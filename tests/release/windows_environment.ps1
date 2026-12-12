@@ -22,10 +22,36 @@ if ($LASTEXITCODE -or (Get-Acl -LiteralPath $homePath).Sddl -cne $acl) { throw '
 Write-Output 'Ordinary worker did not inherit shell storage access'
 .\terminal.exe default
 if ($LASTEXITCODE) { throw 'Interactive login failed' }
-& $vmia shell -- /bin/sh -ec 'cd /root; ln -s vmia-note alias && cat alias'
-Write-Output "Guest link status $LASTEXITCODE"
+$project = Join-Path $env:VMIA_HOME 'project with spaces'
+New-Item -Type Directory -Path $project | Out-Null
+$note = Join-Path $project 'input'
+Set-Content -Encoding Ascii -NoNewline -Path $note -Value 'host'
+$before = (Get-Acl $project).Sddl
+$fileBefore = (Get-Acl $note).Sddl
+& $vmia shell -v "${project}:/work:share" -- /bin/sh -ec 'cd /work; cat input; cat input > output; ln -s /etc/alpine-release version; cat version'
+$mountStatus = $LASTEXITCODE
+Write-Output "Mount status $mountStatus"
+if ((Get-Acl $project).Sddl -cne $before -or (Get-Acl $note).Sddl -cne $fileBefore) { throw 'Mount permissions changed after exit' }
+& $vmia shell -v "${project}:/work:share,ro" -- /bin/sh -ec 'cd /work; cat version; if echo unwanted > input; then exit 1; fi'
+$readOnlyStatus = $LASTEXITCODE
+Write-Output "Read-only mount status $readOnlyStatus"
+& $vmia run --root (Join-Path $PSScriptRoot 'counter.pack') -v "${project}:/work:share" -w /work /usr/bin/guest-links
+$linksStatus = $LASTEXITCODE
+Write-Output "Link test status $linksStatus"
 $clock = [Diagnostics.Stopwatch]::StartNew()
-& $vmia shell --trace=net -- /bin/busybox wget -T 5 -O /dev/null https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz
-Write-Output "HTTPS status $LASTEXITCODE elapsed $($clock.ElapsedMilliseconds)ms"
-& $vmia shell -- /bin/sh -ec 'apk add tree >/tmp/install.log 2>&1 || { cat /tmp/install.log; exit 1; }; cat /tmp/install.log'
-if ($LASTEXITCODE) { throw 'Install failed' }
+& $vmia shell -- /bin/busybox wget -T 10 -O /dev/null https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz
+Write-Output "Guest HTTPS status $LASTEXITCODE elapsed $($clock.ElapsedMilliseconds)ms"
+$install = [Diagnostics.Stopwatch]::StartNew()
+& $vmia shell -- /bin/sh -ec 'apk add tree python3 git nodejs'
+$installStatus = $LASTEXITCODE
+Write-Output "apk status $installStatus elapsed $($install.ElapsedMilliseconds)ms"
+& $vmia shell -- python3 -c 'import ssl,sqlite3,json; print(6*7)'
+$pythonStatus = $LASTEXITCODE
+Write-Output "Python status $pythonStatus"
+& $vmia shell -- /bin/sh -ec 'git --version; git init testrepo; cd testrepo; echo hello > file; git add file; git -c user.name=VMIA -c user.email=test@example.invalid commit -m test; git show HEAD:file'
+$gitStatus = $LASTEXITCODE
+Write-Output "Git status $gitStatus"
+& $vmia shell -- node -e 'console.log(6*7)'
+$nodeStatus = $LASTEXITCODE
+Write-Output "Node status $nodeStatus"
+if ($mountStatus -or $readOnlyStatus -or $linksStatus -or $installStatus -or $pythonStatus -or $gitStatus -or $nodeStatus) { throw 'Windows developer checks failed' }

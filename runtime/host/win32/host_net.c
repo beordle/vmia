@@ -10,7 +10,6 @@
 #include "host/win32/socket_handoff.h"
 
 #include <limits.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <winsock2.h>
@@ -141,15 +140,19 @@ static int connect_socket(KernelHostSocket socket, const KernelSockaddr *address
     // immediate ENETUNREACH in that case. Leave mapped IPv4 and unsupported
     // routing queries to Winsock.
     if (native.ss_family == AF_INET6 && !IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)&native)->sin6_addr)) {
-        struct sockaddr_storage local;
-        DWORD bytes;
-        int route = WSAIoctl((SOCKET)socket, SIO_ROUTING_INTERFACE_QUERY, &native, (DWORD)length, &local,
-                             sizeof(local), &bytes, NULL, NULL);
-        int wsa = route == SOCKET_ERROR ? WSAGetLastError() : 0;
-        fprintf(stderr, "IPv6 route query: %d returned %lu bytes, local scope %u\n", wsa, bytes,
-                !wsa ? ((struct sockaddr_in6 *)&local)->sin6_addr.s6_addr[0] : 0);
-        if (wsa == WSAENETUNREACH)
+        struct sockaddr_storage local = {0};
+        DWORD bytes = 0;
+        const struct in6_addr *destination = &((const struct sockaddr_in6 *)&native)->sin6_addr;
+        if (WSAIoctl((SOCKET)socket, SIO_ROUTING_INTERFACE_QUERY, &native, (DWORD)length, &local,
+                     sizeof(local), &bytes, NULL, NULL) == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAENETUNREACH) return -LINUX_ENETUNREACH;
+        } else if (bytes >= sizeof(struct sockaddr_in6) && local.ss_family == AF_INET6 &&
+                   (destination->s6_addr[0] & 0xe0) == 0x20 &&
+                   IN6_IS_ADDR_LINKLOCAL(&((const struct sockaddr_in6 *)&local)->sin6_addr)) {
+            // An IPv4-only uplink can return a link-local source for global
+            // unicast. Routers cannot forward that source beyond this link.
             return -LINUX_ENETUNREACH;
+        }
     }
     return connect((SOCKET)socket, (const struct sockaddr *)&native, length) ? failure() : 0;
 }

@@ -10,4 +10,7 @@ typedef struct {
 
 DWORD windows_shell_storage(HANDLE directory, WindowsShellStorage *storage);
 
+// Add or remove this launch's unique profile SID, retaining other access entries.
+DWORD windows_share_directory(HANDLE directory, PSID sid, int read_only, int remove);
+
 #endif

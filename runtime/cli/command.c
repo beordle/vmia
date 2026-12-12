@@ -45,6 +45,7 @@ const char vmia_usage[] =
     "  --trace[=CATEGORIES]        trace system calls: fs, net, mem, proc, sig, sync\n"
     "  --debug KEY[=VALUE]         a debugging switch; --debug help lists them\n"
     "\n"
+    "Windows -v accepts share to grant the AppContainer temporary directory access (combine with ro for read only).\n"
     "MODE is a list of ro, rw, immutable and cache=trust|revalidate|none, separated by commas.\n"
     "The guest starts with PATH, HOME, TERM and LANG of its own, and what -e and --env-host add.\n"
     "A COMMAND without a slash is looked for in the guest's PATH.\n"
@@ -129,6 +130,7 @@ static int take_mode(char *mode, RunMount *mount) {
         size_t length = next ? (size_t)(next++ - word) : strlen(word);
         if (length == 2 && !memcmp(word, "ro", 2)) result.read_only = true;
         else if (length == 2 && !memcmp(word, "rw", 2)) result.read_only = false;
+        else if (length == 5 && !memcmp(word, "share", 5)) result.share = true;
         else if (length == 9 && !memcmp(word, "immutable", 9)) result.immutable = true;
         else if (length == 11 && !memcmp(word, "cache=trust", 11)) result.cache = RUN_CACHE_TRUST;
         else if (length == 16 && !memcmp(word, "cache=revalidate", 16)) result.cache = RUN_CACHE_REVALIDATE;

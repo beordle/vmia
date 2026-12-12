@@ -82,6 +82,13 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
     if (spec->egress && (!strncmp(spec->egress, "ws://", 5) || !strncmp(spec->egress, "wss://", 6)) &&
         !host->relay_egress)
         return refuse(message, capacity, "--egress", "a Wisp relay is the WebAssembly host's way out; this host's is direct, socks5:// or http://");
+    if (spec->root.share) return refuse(message, capacity, "--root", "share is only available with -v");
+    for (size_t i = 0; i < spec->mount_count; ++i) {
+        if (!spec->mounts[i].share) continue;
+        if (!host->share_mounts) return unavailable(message, capacity, "-v with share");
+        if (spec->unsafe || strcmp(run_spec_sandbox(spec, host), "appcontainer"))
+            return refuse(message, capacity, "-v with share", "requires the AppContainer sandbox");
+    }
     if (!host->cache_policy) {
         if (spec->root_kind == RUN_ROOT_DIRECTORY && spec->root.cache != RUN_CACHE_DEFAULT)
             return unavailable(message, capacity, "--root with cache=");

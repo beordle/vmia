@@ -2,6 +2,7 @@
 
 #include "dir_fs.h"
 #include "host_file.h"
+#include "core/task/cred.h"
 #include "nt.h"
 #include "host/win32/errno_map.h"
 #include "../../core/fs/namecodec.h"
@@ -148,12 +149,20 @@ static NtStatus open_requested(HANDLE parent, const wchar_t *name, size_t length
     return status;
 }
 
+// Link markers are for the guest path walker only. In particular, never let
+// a fast O_TRUNC open change the target bytes before the walker sees them.
+static int link_marker(HANDLE handle) {
+    KernelOwner owner;
+    return nt_owner_read(handle, &owner) && owner.type == KERNEL_S_IFLNK;
+}
+
 // The open file of `handle`, opened as `request` asks; takes `handle`.
 static int open_file(WindowsDirFs *fs, HANDLE handle, uint64_t kflags, const OpenRequest *request,
                      KernelOpened *out) {
     int directory;
     int error = is_directory(handle, &directory);
     if (!error && directory && request->writes) error = -LINUX_EISDIR;
+    if (!error && !directory && !(kflags & KOPEN_PATH) && link_marker(handle)) error = -LINUX_ELOOP;
     FILE_END_OF_FILE_INFO empty = {0};
     if (!error && request->truncate && !SetFileInformationByHandle(handle, FileEndOfFileInfo, &empty, sizeof(empty)))
         error = last_error();
@@ -192,7 +201,7 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
 // path of it, the directory's final path and these components: otherwise the walk by component
 // does it (KERNEL_FS_WALK), as it does for a name the codec changes (nt_host_name may find a name
 // the host made under it), and for a directory on the way that is missing or not one (the host
-// does not tell which). The guest has no symbolic links here: nothing is ever KERNEL_FS_LINK.
+// does not tell which). A marker needs the guest walk, including one before the last component.
 
 enum { WHOLE_FINAL_MAX = 2048 }; // longer final paths go by component
 
@@ -238,8 +247,9 @@ static int open_whole(KernelFsNode dir, const char *path, const OpenRequest *req
     if (length < 0) return KERNEL_FS_WALK;
     HANDLE parent = (HANDLE)dir.handle;
     NtStatus status = open_requested(parent, name, (size_t)length, request, out);
-    if (status < 0) return nt_path_not_found(status) ? KERNEL_FS_WALK : -nt_errno(status);
-    if (!opened_beneath(parent, *out, name, (size_t)length)) {
+    if (status < 0)
+        return nt_path_not_found(status) || nt_errno(status) == LINUX_ENOTDIR ? KERNEL_FS_WALK : -nt_errno(status);
+    if (!opened_beneath(parent, *out, name, (size_t)length) || link_marker(*out)) {
         CloseHandle(*out);
         return KERNEL_FS_WALK;
     }
@@ -366,14 +376,44 @@ static int fs_statfs(void *opaque, KernelFsNode dir, const char *path, KernelSta
     return error;
 }
 
-// No symbolic links yet: what exists is not one.
+// Keep Linux targets verbatim in a regular NTFS file. The existing unnamed
+// file path publishes the completed data and VMIA.OWNER record together.
+static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const char *path,
+                      const KernelNewOwner *owner) {
+    (void)opaque;
+    Walk walk;
+    int error = walk_path(dir, path, &walk);
+    if (!error && !walk.length) error = -LINUX_EEXIST;
+    int64_t staged;
+    if (!error) error = host_unnamed_create((int64_t)(intptr_t)walk.parent, KOPEN_WRONLY, 0777, &staged);
+    if (!error) {
+        HANDLE handle = (HANDLE)(intptr_t)staged;
+        const KernelIdentity *standard = kernel_identity();
+        KernelOwner record = {.uid = owner ? owner->uid : standard->uid, .gid = owner ? owner->gid : standard->gid,
+                              .mode = 0777, .flags = KERNEL_OWNER_FULL_MODE, .type = KERNEL_S_IFLNK};
+        DWORD length = (DWORD)strlen(target), written;
+        if (!WriteFile(handle, target, length, &written, NULL)) error = last_error();
+        else if (written != length) error = -LINUX_EIO;
+        if (!error) error = nt_owner_write(handle, &record);
+        const char *leaf = strrchr(path, '/');
+        if (!error) error = host_unnamed_link(staged, (int64_t)(intptr_t)walk.parent, leaf ? leaf + 1 : path);
+        CloseHandle(handle);
+    }
+    walk_close(&walk);
+    return error;
+}
+
 static int64_t fs_readlink(void *opaque, KernelFsNode dir, const char *path, char *out, size_t cap) {
-    (void)opaque, (void)out, (void)cap;
+    (void)opaque;
     HANDLE handle;
-    int error = open_path(dir, path, FILE_READ_ATTRIBUTES, 0, &handle);
+    int error = open_path(dir, path, FILE_GENERIC_READ, 0, &handle);
     if (error) return error;
+    DWORD count = 0;
+    if (!link_marker(handle)) error = -LINUX_EINVAL;
+    else if (!ReadFile(handle, out, cap < KERNEL_PATH_MAX ? (DWORD)cap : KERNEL_PATH_MAX, &count, NULL))
+        error = last_error();
     CloseHandle(handle);
-    return -LINUX_EINVAL;
+    return error ? (int64_t)error : (int64_t)count;
 }
 
 // The host has no mode bits for a directory; `mode` is not kept.
@@ -432,7 +472,7 @@ static int fs_rename(void *opaque, KernelFsNode from, const char *from_path, Ker
     return error;
 }
 
-// Without symbolic links, `follow` changes nothing.
+// The guest walker resolves a followed link before calling us.
 static int fs_link(void *opaque, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
                    int follow) {
     (void)opaque, (void)follow;
@@ -605,6 +645,7 @@ const KernelFsOps windows_dir_fs_ops = {
     .revalidate = fs_revalidate,
     .statfs = fs_statfs,
     .readlink = fs_readlink,
+    .symlink = fs_symlink,
     .mkdir = fs_mkdir,
     .unlink = fs_unlink,
     .rename = fs_rename,

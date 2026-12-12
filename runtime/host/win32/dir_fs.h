@@ -17,8 +17,8 @@
 // Files opened here are Windows files (host/win32/host_file.h) owned by the DirFs. A directory node
 // is a directory handle; the root's belongs to the DirFs.
 //
-// The guest sees it through core/fs/hostfs.h: FIFOs and sockets are marker files there. Not yet:
-// symbolic links (symlink is EPERM, readlink EINVAL).
+// The guest sees it through core/fs/hostfs.h: FIFOs, sockets and Linux symlinks are markers.
+// Only core follows link targets. No native Windows link is created.
 
 #include "core/fd/files.h"
 #include "core/fs/hostfs.h"

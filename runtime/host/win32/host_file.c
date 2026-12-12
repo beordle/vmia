@@ -25,6 +25,7 @@ enum {
     LISTING_BYTES = 16 * 1024,
     TYPE_DIRECTORY = 4, // d_type: DT_DIR
     TYPE_REGULAR = 8,   // DT_REG
+    TYPE_LINK = 10,     // DT_LNK
     DEVPTS_MAGIC = 0x1cd1,
     // Where a disk transfer goes (disk_io): the file pointer, or the end of the file.
     AT_POINTER = -1,
@@ -333,6 +334,11 @@ static int listing_next(WindowsFile *file, Entry *out) {
             continue;
         out->ino = (uint64_t)info->FileId.QuadPart;
         out->type = info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY ? TYPE_DIRECTORY : TYPE_REGULAR;
+        // Link markers can be moved between directories by the host. EaSize
+        // lets the common case of a plain host file avoid an extra open.
+        KernelOwner owner;
+        if (out->type == TYPE_REGULAR && info->EaSize && nt_owner_read_at(file->handle, out->name, &owner) > 0 &&
+            owner.type == KERNEL_S_IFLNK) out->type = TYPE_LINK;
         return 1;
     }
 }

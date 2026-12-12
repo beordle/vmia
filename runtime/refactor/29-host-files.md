@@ -26,7 +26,7 @@
 | --- | --- | --- | --- |
 | 名字 | 原样 | 编码 `[a-z0-9._-]` 以外的一切（`nt_encode_name`，`nt.c:210`）；宿主自己建的名字靠 `nt_host_name`（`nt.c:229`）找到，每个要编码的名字多一到两次 `NtCreateFile` | 原样；APFS 默认大小写不敏感、规范化不敏感，`Makefile` 和 `makefile`、NFC 和 NFD 的同一个名字会撞 |
 | 属主、模式 | xattr `user.vmia.owner`（`host_file.c:458` 起） | EA `VMIA.OWNER`（`nt.h:110`） | launcher 有代码但没有请求：`proxy_fs_ops` 没有 `chown`，一律 `EPERM` |
-| 符号链接 | 宿主的 | `symlink` 为空（`EPERM`），`readlink` 永远 `EINVAL`（`dir_fs.c:248`） | 宿主的 |
+| 符号链接 | 宿主的 | NTFS 上用 VMIA.OWNER 标记普通文件，目标文本由 guest 解析 | 宿主的 |
 | FIFO、socket 节点 | 宿主的 `mknodat`；`user.` 扩展属性放不上，属主永远是标准用户（postgres 的 socket 显示成 root 的，`chmod` 得 `EPERM`） | 没有 `mknod`（`EPERM`），所以宿主目录里不能 `bind` AF_UNIX（`core/net/unix_socket.c:531` 走 `mknod`） | 只有 FIFO（`dir_fs.c:477`）；socket 走 launcher 自己的 `local_namespace` |
 | `RENAME_EXCHANGE` | `renameat2` | `EINVAL`（`dir_fs.c:292`） | `RENAME_SWAP` |
 | 目录替换目录 | 原子 | 先删目标再改名，不原子（`prepare_replace`，`dir_fs.c:85`） | 原子 |
@@ -671,3 +671,11 @@ typedef struct {
 SQLite 在 WAL 模式下建表、插入数据、关闭和重新打开。Shadow 还检查复制、普通关闭
 和写保护。此项不实现文件内容加密或新的文件系统隔离策略。模拟器的 SQLite 仍报告
 无法设置文件描述符的 confinement 属性，已观察到数据库可以落盘。
+
+### Windows 目录与链接的实机检查
+
+Windows 上的 `-v HOST:/work:share` 显式请求给本次 AppContainer 的独立 SID 添加临时访问项。可组合 `share,ro` 限制写入。
+启动器保留修改 ACL 的句柄，worker 只继承挂载句柄。正常退出时只撤销该 SID 的授权，保留其他授权。
+原有 `-v` 和 `--root` 不改 ACL。受保护的子项可能不继承授权。强制终止启动器可能留下旧 SID 的访问项。
+链接使用未命名宿主文件暂存，写好链接文本和 VMIA.OWNER 后才发布，读目录通过 NTFS 扩展属性识别类型。
+原生 Windows 重解析点不作为 Linux 链接使用。
