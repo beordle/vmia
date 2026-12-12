@@ -82,4 +82,13 @@ if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
         -framework CoreFoundation -framework CoreGraphics -framework Foundation -framework IOSurface -framework IOKit \
         -o "$sfb_framework/VMIASimFramebuffer"
     codesign --force --sign - "$sfb_framework/VMIASimFramebuffer"
+    hid_bundle="$build_dir/VMIASimHID.bundle"
+    mkdir -p "$hid_bundle/Contents/MacOS"
+    cp "$source_dir/guest/darwin/VMIASimHID/Info.plist" "$hid_bundle/Contents/Info.plist"
+    xcrun --sdk iphonesimulator clang -O2 -Wall -Wextra -Werror -fobjc-arc -bundle \
+        -target arm64-apple-ios18.0-simulator \
+        "$source_dir/guest/darwin/VMIASimHID/VMIASimHID.m" \
+        -framework CoreFoundation -framework Foundation \
+        -o "$hid_bundle/Contents/MacOS/VMIASimHID"
+    codesign --force --sign - "$hid_bundle"
 fi

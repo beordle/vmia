@@ -668,6 +668,7 @@ third_party/mbedtls/library/sha512.c
 # (core/instance/launch.h), the supervisor, which holds the guest's host directories as DirFs
 # (host/darwin/rootfs.h), and the worker's start record.
 [macos-instance]
+host/darwin/boot_ios.c
 host/darwin/darwin_trace.c
 host/darwin/launch.c
 host/darwin/sandbox.c
