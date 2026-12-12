@@ -162,6 +162,19 @@ Add `--timings` to `move` to log the snapshot size and phase timings on stderr. 
 
 Omit `--lazy` for eager restore. On Linux and Windows, a multithreaded guest restored lazily from a local snapshot loads executable and writable pages before its threads resume. Cold read-only data can still load on demand. Each successful transfer advances the revision. For another host, pass `--to /absolute/path/to/endpoint` to `move`. This trusted executable receives one argument. For `receive` it must run `python3 handoff.py receive --root base.pack --lazy` on the destination with an identical local pack. For `send` it runs `python3 handoff.py send` there to move the guest out again. Use the same remote instance registry for both. Relay binary stdin and stdout over a private authenticated connection without a terminal, banners or text conversion. Preserve exit status and route diagnostics to stderr. Keep the endpoint path stable. Omit `--to` to move back to the controller host.
 
+Use the same build of vMIA and the controller scripts on both hosts. A compressed handoff snapshot can reference matching 4 KiB pages directly in the pinned pack. Keep that pack for the entire lifetime of the workspace, including recovery. The worker compares the full page before saving a reference. On restore the worker copies those bytes from the verified pack, including for lazy restore. Other pages use the usual snapshot format.
+
+To reduce traffic on the return leg, give both endpoint commands the same private local cache directory. For example, a wrapper on a POSIX endpoint can run these commands for the respective actions.
+
+```sh
+python3 handoff.py receive --root base.pack --lazy --cache /private/job/active
+python3 handoff.py send --cache /private/job/active
+```
+
+The receiving supervisor keeps the incoming snapshot for the lifetime of that instance. On return, the agent can send references to identical stored page runs in that snapshot. Both sides check the previous grant's digest. A missing or mismatched base, either snapshot over 64 MiB, or a delta with no size benefit selects a full transfer. The authority verifies the reconstructed snapshot before binding it to the attempt. A broken transfer fails before source retirement. Recovery always uses the full cut on the authority. A killed supervisor may leave private data in the cache. Remove abandoned instance directories once their supervisors and guests have exited.
+
+The timing report includes `snapshot_bytes` for the complete cut on the authority and `sent_bytes` and `received_bytes` for the actual snapshot payload on each link. These exclude control messages, transport framing and the preinstalled pack. A local move transfers zero bytes on both links.
+
 If the controller dies, check the attempt before acting. A stranded `preparing` attempt can be cancelled with `python3 handoff.py cancel --store ./job --attempt ATTEMPT`. A `committed` attempt has an unspent grant. Run `python3 handoff.py resume --store ./job --root base.pack --attempt ATTEMPT` to stage the same cut on the same endpoint. Each recovery uses a fresh instance name so an old standby can still be exiting. Only the winner publishes its name and spends the grant, in one transaction. Read the active name from `status` after recovery. A `retiring` record has no durable transfer decision. The controller refuses to guess whether the source exited. A `granted` record has spent its grant, even if the last reply was lost. Neither allows a second grant.
 
 Keep the authority database, snapshots and endpoint wrappers private. Never clone the store, restore its snapshots manually or use a network filesystem for the database. Snapshots contain guest memory. This protects one managed pack and its private upper during transfer. It does not fence external services, shared directories or arbitrary copies launched outside the controller. Running writes remain in memory between cuts. The controller uses stdin for the protocol, so use a noninteractive guest.
@@ -178,7 +191,7 @@ To measure reuse on the same Node.js snapshots, enable the optional [offline che
 gh workflow run release-preflight.yml --ref BRANCH -f live_handoff=true -f handoff_bytes=true
 ```
 
-The Linux job prints three `node bytes` JSON records per successful Node.js round trip. Compare `snapshot` with `encoded` for each direction using the shared pack. The third record models the same return snapshot with the outbound snapshot also available. Each reconstruction must match every byte of the original. The live transfer still sends the full snapshot. The encoded size includes references, residual data and metadata. The `files` counts are decoded page bytes credited to the first exact match in the pack. They cannot be subtracted from the compressed snapshot size.
+The Linux job prints three `node bytes` JSON records per successful Node.js round trip. Compare `snapshot` with `encoded` for each direction using the shared pack. The third record models the same return snapshot with the outbound snapshot also available. Each reconstruction must match every byte of the original. The offline check measures potential additional reuse after the native pack references have been written. See the controller timings for the live transfer sizes. The encoded size includes references, residual data and metadata. The `files` counts are decoded page bytes credited to the first exact match in the pack. They cannot be subtracted from the compressed snapshot size.
 
 ### Stressing a single writer for 100 round trips
 

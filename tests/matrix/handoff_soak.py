@@ -42,7 +42,7 @@ if [ "$1" = receive ]; then
     set -- "$1" --root "$pack"
     if [ "$mode" = lazy ]; then set -- "$@" --lazy; fi
 fi
-exec {shlex.join(tool)} "$@" --vmia {shlex.quote(str(vmia))}"""
+exec {shlex.join(tool)} "$@" --cache {shlex.quote(str(root / 'active-bases'))} --vmia {shlex.quote(str(vmia))}"""
     endpoint.write_text("#!/bin/sh\nset -eu\n" + command + "\n")
     endpoint.chmod(0o700)
     processes = {}
