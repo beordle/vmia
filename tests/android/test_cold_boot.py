@@ -1,7 +1,31 @@
 """Host-only checks for the evidence retained by ReDroid cold boots."""
 import unittest
 
+from boot_perf import boot_timing
 from cold_boot import anr_evidence, process_start_timeouts
+
+
+class BootTimingTest(unittest.TestCase):
+    def test_retry_and_partial_pairs(self):
+        log = """12-31 23:59:59.000 100 101 I boot_progress_pms_ready: 4200
+12-31 23:59:59.010 100 101 I am_proc_bound: [0,3,early]
+12-31 23:59:59.100 100 101 I am_proc_start: [0,4,123,app,service]
+12-31 23:59:59.200 100 101 I am_process_start_timeout: [0,4,123,app]
+12-31 23:59:59.500 100 101 I am_proc_start: [0,5,123,app,service]
+12-31 23:59:59.600 100 101 I am_proc_start: [0,6,123,app:worker,service]
+12-31 23:59:59.850 100 101 I am_proc_bound: [0,6,app:worker]
+01-01 00:00:00.100 100 101 I am_proc_bound: [0,5,app]"""
+        self.assertEqual(boot_timing(log), dict(milestones_ms={"boot_progress_pms_ready": 4200},
+            matched=2, unmatched_starts=1, median_ms=425, p95_ms=600,
+            slowest=dict(pid=5, process="app", ms=600), timeouts=[dict(pid=4, process="app")]))
+
+    def test_no_samples_when_clock_goes_backwards(self):
+        log = """12-11 10:05:00.000 32 33 I am_proc_start: [0,7,123,app,service]
+12-11 10:04:59.000 32 33 I am_proc_bound: [0,7,app]"""
+        timing = boot_timing(log)
+        self.assertEqual(timing["matched"], 0)
+        self.assertIsNone(timing["p95_ms"])
+        self.assertIsNone(timing["median_ms"])
 
 
 class AnrEvidenceTest(unittest.TestCase):
