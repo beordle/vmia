@@ -228,7 +228,11 @@ def run_target(target, timing=None):
         if not data:
             break
         send(sys.stdout.buffer, data)
-    return target.wait()
+    status = target.wait()
+    if status < 0:
+        print(f"handoff: target terminated by signal {-status}", file=sys.stderr, flush=True)
+        return 128 - status
+    return status
 
 
 def agent(args):
