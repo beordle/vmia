@@ -487,6 +487,61 @@ static int verify_lifs_client(mach_port_t main_port) {
            mach_port_mod_refs(task, notify, MACH_PORT_RIGHT_RECEIVE, -1);
 }
 
+// The guest has one virtual, unencrypted volume. Check the registry
+// separately from the framework so a missing container is distinguishable
+// from a failed query or a successful query returning NULL.
+static int verify_apfs_container(io_service_t media, io_service_t container, const char *bsd) {
+    io_service_t block = 0;
+    if (!IOObjectConformsTo(media, "AppleAPFSVolume") || IOObjectConformsTo(media, "AppleAPFSMedia") ||
+        !IOObjectConformsTo(container, "AppleAPFSContainer") ||
+        IORegistryEntryGetParentEntry(container, kIOServicePlane, &block)) {
+        fputs("Missing APFS volume or container\n", stderr);
+        return 1;
+    }
+    int synthetic = IOObjectConformsTo(block, "VMIAVirtIOBlock");
+    IOObjectRelease(block);
+    if (!synthetic) return 1;
+    io_service_t match = IOServiceGetMatchingService(0, IOServiceMatching("AppleAPFSContainer"));
+    int same = match && IOObjectIsEqualTo(match, container);
+    if (match) IOObjectRelease(match);
+    if (!same) return 1;
+
+    io_connect_t client = 0;
+    if (IOServiceOpen(container, mach_task_self(), 0, &client)) return 1;
+    uint32_t index = 0;
+    uint64_t result = UINT64_MAX;
+    size_t size = sizeof(result);
+    enum { LIST_SIZE = 55 };
+    int failed = IOConnectCallStructMethod(client, LIST_SIZE, &index, sizeof(index), &result, &size) ||
+                 size != sizeof(result) || result;
+    index = 1;
+    size = sizeof(result);
+    if (!IOConnectCallStructMethod(client, LIST_SIZE, &index, sizeof(index), &result, &size)) failed = 1;
+    index = 0;
+    size = sizeof(uint32_t);
+    if (!IOConnectCallStructMethod(client, LIST_SIZE, &index, sizeof(index), &result, &size)) failed = 1;
+    size = sizeof(result);
+    if (!IOConnectCallStructMethod(client, LIST_SIZE, NULL, 0, &result, &size)) failed = 1;
+    size = sizeof(result);
+    if (!IOConnectCallStructMethod(client, UINT32_MAX, &index, sizeof(index), &result, &size)) failed = 1;
+    if (IOServiceClose(client) || failed) return 1;
+
+    void *framework = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_NOW);
+    int (*list)(const char *, CFArrayRef *) = framework ? dlsym(framework, "APFSVolumeListUUIDsOfUnlockRecords") : NULL;
+    if (!list) {
+        fputs("APFS framework query unavailable, skipping framework check\n", stderr);
+        if (framework) dlclose(framework);
+        return 0;
+    }
+    CFArrayRef records = NULL;
+    int error = list(bsd, &records);
+    int empty = !error && records && CFGetTypeID(records) == CFArrayGetTypeID() && !CFArrayGetCount(records);
+    if (records) CFRelease(records);
+    dlclose(framework);
+    if (!empty) fprintf(stderr, "Expected an empty virtual volume list, status %#x\n", error);
+    return !empty;
+}
+
 static int verify_storage(mach_port_t main_port) {
     struct statfs root;
     if (statfs("/", &root) || strncmp(root.f_mntfromname, "/dev/", 5)) return 1;
@@ -514,7 +569,10 @@ static int verify_storage(mach_port_t main_port) {
         provider_error = 1;
     } else {
         // Exercise the VMIA wire reply only on the synthetic service.
-        if (IOObjectConformsTo(provider, "VMIAVirtIOBlock") && verify_reset_reply(children)) {
+        if (verify_apfs_container(media, provider, root.f_mntfromname + 5)) {
+            fputs("APFS container check failed\n", stderr);
+            provider_error = 1;
+        } else if (verify_reset_reply(children)) {
             fputs("Invalid iterator reset reply\n", stderr);
             provider_error = 1;
         }

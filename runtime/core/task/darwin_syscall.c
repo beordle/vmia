@@ -7216,16 +7216,25 @@ enum { IO_MAIN, IO_ITERATOR, IO_REGISTRY_ROOT, IO_PLATFORM, IO_RESOURCES, IO_SUR
        IO_DIAGNOSTIC_DATA, IO_PM_ROOT_DOMAIN, IO_NVRAM, IO_POWER_SOURCE, IO_SMC,
        IO_NET_CONTROLLER, IO_NET_INTERFACE, IO_BACKLIGHT, IO_ALS, IO_VIRTIO_SOUND,
        IO_STORAGE_DEVICE, IO_MEDIA, IO_USB_CONTROLLER, IO_BLUETOOTH, IO_MEDIA_KEYS, IO_WATCHDOG, IO_CHOSEN,
-       IO_MANIFEST_PROPS, IO_LIFS,
-       IO_REGISTRY_END, IO_FRAMEBUFFER_CLIENT = IO_REGISTRY_END, IO_CLOSED_CLIENT,
+       IO_MANIFEST_PROPS, IO_LIFS, IO_APFS_CONTAINER,
+       IO_REGISTRY_END, IO_CLOSED_CLIENT = IO_REGISTRY_END,
        IO_HID_CLIENT, IO_HID_OPEN_CLIENT, IO_HID_KBD_CLIENT, IO_HID_KBD_OPEN_CLIENT,
        IO_HID_EVENT_POINTER_CLIENT, IO_HID_EVENT_KBD_CLIENT,
        IO_HID_SYSTEM_CLIENT, IO_PM_ROOT_DOMAIN_CLIENT, IO_ACCELERATOR_CLIENT, IO_SMC_CLIENT,
        IO_BACKLIGHT_CLIENT, IO_VIRTIO_SOUND_CLIENT, IO_WATCHDOG_CLIENT, IO_REGISTRY_ITERATOR,
-       IO_SURFACE_CLIENT, IO_LIFS_CLIENT };
+       IO_SURFACE_CLIENT, IO_LIFS_CLIENT, IO_FRAMEBUFFER_CLIENT, IO_APFS_CLIENT };
 enum { IO_SERVICE_PLANE, IO_DEVICE_TREE_PLANE, IO_POWER_PLANE, IO_PLANE_COUNT };
 
-_Static_assert(IO_REGISTRY_END <= 32, "registry entries fit in the iterator mask");
+// The main port and ordinary iterator are not registry entries. Reuse
+// their bits for entries 32 and 33 without renumbering existing masks.
+_Static_assert(IO_REGISTRY_END - IO_REGISTRY_ROOT <= 32, "registry entries fit in the iterator mask");
+#define IO_ENTRY_BIT(entry) (UINT32_C(1) << ((entry) % 32))
+
+static unsigned darwin_iokit_first_entry(uint32_t matches) {
+    for (unsigned i = IO_REGISTRY_ROOT; i < IO_REGISTRY_END; ++i)
+        if (matches & IO_ENTRY_BIT(i)) return i;
+    return 0;
+}
 
 typedef struct {
     const char *path;
@@ -7572,15 +7581,21 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_STORAGE_DEVICE] = {
         .name = "VMIAVirtIOBlock", .class = "VMIAVirtIOBlock", .superclass = "IOBlockStorageDevice",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock", 1u << IO_MEDIA, 1u << IO_PLATFORM},
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock", IO_ENTRY_BIT(IO_APFS_CONTAINER), 1u << IO_PLATFORM},
         },
         .properties_fn = darwin_device_storage_device_properties,
         .conforms_fn = darwin_device_storage_device_conforms,
     },
+    [IO_APFS_CONTAINER] = {
+        .name = "AppleAPFSContainer", .class = "AppleAPFSContainer", .superclass = "IOService",
+        .planes = {
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock/AppleAPFSContainer", 1u << IO_MEDIA, 1u << IO_STORAGE_DEVICE},
+        },
+    },
     [IO_MEDIA] = {
         .name = "disk1s1", .class = "AppleAPFSVolume", .superclass = "IOMedia",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock/disk1s1", 0, 1u << IO_STORAGE_DEVICE},
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock/AppleAPFSContainer/disk1s1", 0, IO_ENTRY_BIT(IO_APFS_CONTAINER)},
         },
         .properties_fn = darwin_device_media_properties,
         .conforms_fn = darwin_device_media_conforms,
@@ -7648,7 +7663,7 @@ static unsigned darwin_iokit_walk(unsigned start, unsigned plane, unsigned flags
     const DarwinRegistryPlaneEntry *location = &darwin_io_registry[start].planes[plane];
     uint32_t links = flags & IO_WALK_PARENTS ? location->parents : location->children;
     for (unsigned i = IO_REGISTRY_ROOT; i < IO_REGISTRY_END; ++i) {
-        uint32_t bit = 1u << i;
+        uint32_t bit = IO_ENTRY_BIT(i);
         if (!(links & bit) || (*seen & bit)) continue;
         *seen |= bit;
         if (remaining & bit) return i;
@@ -7669,7 +7684,7 @@ static const DarwinIOProperty *darwin_iokit_search_property(const KernelDarwinDe
     const DarwinRegistryPlaneEntry *location = &entry->planes[plane];
     uint32_t links = options & IO_WALK_PARENTS ? location->parents : location->children;
     for (unsigned index = IO_REGISTRY_ROOT; index < IO_REGISTRY_END; ++index) {
-        if (!(links & (1u << index))) continue;
+        if (!(links & IO_ENTRY_BIT(index))) continue;
         property = darwin_iokit_search_property(dev, index, key, plane, options, storage);
         if (property) return property;
     }
@@ -7852,7 +7867,8 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
                (object == IO_HID_SYSTEM || object == IO_WATCHDOG) ? request.type > 1 :
                ((object != IO_SURFACE_ROOT && object != IO_FRAMEBUFFER && object != IO_PM_ROOT_DOMAIN &&
                  object != IO_ACCELERATOR && object != IO_SMC &&
-                 object != IO_BACKLIGHT && object != IO_VIRTIO_SOUND && object != IO_LIFS) || request.type)) {
+                 object != IO_BACKLIGHT && object != IO_VIRTIO_SOUND && object != IO_LIFS &&
+                 object != IO_APFS_CONTAINER) || request.type)) {
         status = DARWIN_IO_RETURN_UNSUPPORTED;
     } else if ((object == IO_POINTER || object == IO_KEYBOARD) &&
                kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 &&
@@ -7905,7 +7921,12 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
             "AppleLIFSUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
         };
         static const char *const lifs_services[] = {"com_apple_filesystems_lifs", "IOService", NULL};
+        static const char *const apfs_classes[] = {
+            "AppleAPFSUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
+        };
+        static const char *const apfs_services[] = {"AppleAPFSContainer", "IOService", NULL};
         DarwinSandboxIOClient client = {client_classes, service_classes};
+        if (object == IO_APFS_CONTAINER) client = (DarwinSandboxIOClient){apfs_classes, apfs_services};
         if (object == IO_LIFS) client = (DarwinSandboxIOClient){lifs_classes, lifs_services};
         if (object == IO_FRAMEBUFFER) client = (DarwinSandboxIOClient){framebuffer_classes, framebuffer_services};
         if (object == IO_POINTER) client = (DarwinSandboxIOClient){hid_classes, hid_services};
@@ -7947,6 +7968,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
     if (object == IO_BACKLIGHT) port->iokit_object = IO_BACKLIGHT_CLIENT;
     if (object == IO_VIRTIO_SOUND) port->iokit_object = IO_VIRTIO_SOUND_CLIENT;
     if (object == IO_LIFS) port->iokit_object = IO_LIFS_CLIENT;
+    if (object == IO_APFS_CONTAINER) port->iokit_object = IO_APFS_CLIENT;
     if (object == IO_WATCHDOG) port->iokit_object = IO_WATCHDOG_CLIENT;
     if (object == IO_ACCELERATOR) port->iokit_object = IO_ACCELERATOR_CLIENT;
     port->send_refs = 1;
@@ -8818,7 +8840,7 @@ static int darwin_iokit_matching_entries(const DarwinHost *darwin, const uint8_t
             }
         }
         if (!props_ok) continue;
-        *matches |= (1u << object);
+        *matches |= IO_ENTRY_BIT(object);
     }
     return 1;
 }
@@ -9230,6 +9252,35 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
     return darwin_iokit_reply(memory, address, capacity, header, 0, body, offset);
 }
 
+// The virtual container has one unencrypted volume (index 0). macOS
+// 26 first asks for the size of its list of unlock records. There is no
+// backing key store or host device, so this read always reports zero.
+static int darwin_apfs_client_rpc(KernelTask *task, DarwinPort *port, uint64_t address, uint32_t capacity,
+                                  DarwinMachHeader header, uint32_t id, const uint8_t *args, size_t size) {
+    const GuestMemory *memory = task->process->memory;
+    if (id == DARWIN_IO_SERVICE_CLOSE && !size) {
+        int result = darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
+        if (!result) port->iokit_object = IO_CLOSED_CLIENT;
+        return result;
+    }
+    if (id != DARWIN_IO_CONNECT_METHOD)
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
+    enum { LIST_UNLOCK_RECORDS_SIZE = 55 };
+    DarwinIOMethod method;
+    if (!darwin_iokit_method(args, size, &method))
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+    if (method.selector != LIST_UNLOCK_RECORDS_SIZE)
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
+    uint32_t index;
+    if (method.scalar_count || method.output_scalars || method.input_size != sizeof(index) ||
+        method.output_size < sizeof(uint64_t))
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+    memcpy(&index, method.input, sizeof(index));
+    if (index) return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NOT_FOUND, NULL, 0);
+    const uint32_t reply[6] = {sizeof(uint64_t)}; // 8 inline bytes, no scalars or out-of-line output.
+    return darwin_iokit_reply(memory, address, capacity, header, 0, reply, sizeof(reply));
+}
+
 // LiveFS selects a domain before registering the daemon's receive port.
 // Only the default domain exists in the guest. The virtual root is already
 // mounted, so there are no filesystem requests to enqueue on this endpoint.
@@ -9437,6 +9488,8 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
     size_t arg_size = sent >= HEADER + NDR ? sent - HEADER - NDR : 0;
     if (sent != HEADER && (sent < HEADER + NDR || memcmp(request + HEADER, darwin_iokit_ndr, NDR)))
         return DARWIN_KERN_INVALID_ARGUMENT;
+    if (object == IO_APFS_CLIENT)
+        return darwin_apfs_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     if (object == IO_SURFACE_CLIENT || object == IO_CLOSED_CLIENT)
         return darwin_surface_client_rpc(task, darwin, port, address, capacity, header, id, args, arg_size);
     if (object == IO_FRAMEBUFFER_CLIENT)
@@ -9496,7 +9549,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
                 if (!darwin_iokit_matching_entries(darwin, args + 4, count, 0, &matches)) status = DARWIN_IO_RETURN_UNSUPPORTED;
                 else {
                     if (id == DARWIN_IO_MATCH_SERVICE_BIN && matches)
-                        return darwin_iokit_port_reply(task, darwin, address, capacity, header, (unsigned)__builtin_ctz(matches), 0);
+                        return darwin_iokit_port_reply(task, darwin, address, capacity, header, darwin_iokit_first_entry(matches), 0);
                     if (id == DARWIN_IO_MATCH_SERVICES_BIN)
                         return darwin_iokit_port_reply(task, darwin, address, capacity, header, IO_ITERATOR, matches);
                     status = DARWIN_IO_RETURN_NO_DEVICE;
@@ -9509,16 +9562,15 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             if (object == IO_REGISTRY_ITERATOR) {
                 unsigned start = port->iokit_matches & 255, plane = (port->iokit_matches >> 8) & 255;
                 if (start >= IO_REGISTRY_ROOT && start < IO_REGISTRY_END && plane < IO_PLANE_COUNT) {
-                    uint32_t seen = 1u << start;
+                    uint32_t seen = IO_ENTRY_BIT(start);
                     entry = darwin_iokit_walk(start, plane, port->iokit_matches >> 16, port->iokit_remaining, &seen);
                 }
             } else {
-                for (unsigned i = IO_REGISTRY_ROOT; i < IO_REGISTRY_END; ++i)
-                    if (port->iokit_remaining & (1u << i)) { entry = i; break; }
+                entry = darwin_iokit_first_entry(port->iokit_remaining);
             }
             if (entry) {
                 int result = darwin_iokit_port_reply(task, darwin, address, capacity, header, entry, 0);
-                if (!result) port->iokit_remaining &= ~(1u << entry);
+                if (!result) port->iokit_remaining &= ~IO_ENTRY_BIT(entry);
                 return result;
             }
             status = DARWIN_IO_RETURN_NO_DEVICE;
@@ -9581,7 +9633,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
                 if (!darwin_iokit_matching_entries(darwin, args + 4, count, 1, &matches))
                     status = DARWIN_IO_RETURN_UNSUPPORTED;
                 else {
-                    uint32_t matched = (matches & (1u << object)) ? 1u : 0u;
+                    uint32_t matched = (matches & IO_ENTRY_BIT(object)) ? 1u : 0u;
                     return darwin_iokit_reply(memory, address, capacity, header, 0, &matched, sizeof(matched));
                 }
             }
@@ -14254,10 +14306,12 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     state->abi_lock_ready = 1;
 }
 
-// LiveFS uses the last bit in the registry mask. On disk that number
-// already denotes IOSurface, so swap just these two tags in both directions.
+// New registry nodes reuse in-memory tags that older snapshots use for
+// clients. Swap each node/client pair in both directions on disk.
 static uint16_t darwin_snapshot_iokit_tag(uint16_t object) {
-    _Static_assert(IO_LIFS == 31 && IO_FRAMEBUFFER_CLIENT == 32, "stable IOKit snapshot tags");
+    _Static_assert(IO_LIFS == 31 && IO_APFS_CONTAINER == 32 && IO_CLOSED_CLIENT == 33, "stable IOKit snapshot tags");
+    if (object == IO_APFS_CONTAINER) return IO_FRAMEBUFFER_CLIENT;
+    if (object == IO_FRAMEBUFFER_CLIENT) return IO_APFS_CONTAINER;
     if (object == IO_LIFS) return IO_SURFACE_CLIENT;
     if (object == IO_SURFACE_CLIENT) return IO_LIFS;
     return object;

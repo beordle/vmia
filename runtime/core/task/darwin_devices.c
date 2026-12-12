@@ -1054,7 +1054,6 @@ int darwin_device_storage_device_conforms(const char *class_name) {
 
 int darwin_device_media_conforms(const char *class_name) {
     return !strcmp(class_name, "AppleAPFSVolume") ||
-           !strcmp(class_name, "AppleAPFSMedia") ||
            !strcmp(class_name, "IOMedia") ||
            !strcmp(class_name, "IOStorage") ||
            !strcmp(class_name, "IOService") ||
