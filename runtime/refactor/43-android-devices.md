@@ -92,4 +92,12 @@ python3 -B tests/android/cold_boot.py "$vmia" "$rootfs" "$new_report_dir" --runs
 
 `cold_boot.py` 只在 Apple Silicon macOS 运行。每轮使用新目录和同一份二进制，保存 SHA-256、两次成功读取的时间、system_server 和父进程身份、用户 0 的凭据存储状态、DropBox 标签、客体日志和内核跟踪。遇到失败立即退出，不跳过失败轮次。默认观察时间 150 秒。记录结果在新目录的 `results.json` 和各轮子目录中，运行期间每隔约 10 秒保留等待快照和容量事件。历史是有限环，采样可能遗漏已覆盖的短事件。
 
-启动验收要求两次 `getprop sys.boot_completed` 均返回 `1`、`sys.user.0.ce_available=true`、system_server 与父进程 PID 一致，且未发现系统服务崩溃、Watchdog、容量事件或 DeadSystemException。应用 ANR、StrictMode 和其他 DropBox 标签单列。Camera2 和 Gallery3D 的开机接收器调用 `Camera.getNumberOfCameras`，等待未发布的 `media.camera`。这个镜像的 cameraserver 和 mediaserver 为 ARM32。64 位路径不覆盖相机、完整媒体栈或所有应用正常运行。NetworkStats 的按 UID 计费后端也尚未实现。
+启动验收要求两次 `getprop sys.boot_completed` 均返回 `1`、`sys.user.0.ce_available=true`、system_server 与父进程 PID 一致，且未发现系统服务崩溃、Watchdog、容量事件、DeadSystemException 或 ANR。StrictMode 和其他 DropBox 标签单列。NetworkStats 的按 UID 计费后端尚未实现。
+
+### 开机广播与应用 ANR
+
+`sys.boot_completed=1` 时，应用仍可能在处理开机广播。原配置下 Camera2 和 Gallery3D 先后启动 `DisableCameraReceiver`，各自约 60 秒后超时。按 `am_proc_start` 的 PID 核对同一轮 `waits-*.json`，两个主线程反复停在 `nanosleep`。ANR 栈中的 `Camera.getNumberOfCameras()` 和服务管理器日志把等待目标指向 `media.camera`。该镜像声明有相机，却没有相机 HAL，ARM32 的 `cameraserver` 也无法在此 AArch64 路径执行。
+
+启动脚本检测到 32 位 `cameraserver` 时，只在临时副本中把它设为不随服务类自动启动，撤销 `android.hardware.camera` 特性声明，并设置 `config.disable_cameraservice=true`。Android 10 的 [CameraBase](https://android.googlesource.com/platform/frameworks/av/+/android-10.0.0_r1/camera/CameraBase.cpp#113) 和 [CameraManager](https://android.googlesource.com/platform/frameworks/base/+/android-10.0.0_r1/core/java/android/hardware/camera2/CameraManager.java#924) 都读取该属性。两个应用照常接收广播，查询得到零台相机后自行关闭相机入口。这个配置没有实现相机、ARM32 执行或完整媒体栈。
+
+`cold_boot.py` 对每轮检查 DropBox 的 `*_anr`、事件日志的 `am_anr` 和 `am_kill` 的 `bg anr` 原因，任一命中即失败。`results.json` 的 `anr` 分开报告 DropBox 计数和日志中去重的进程名。同一事件可同时出现于多个来源。复查时会尝试将客体 `/data/anr/anr_*` 保存到本轮的 `anr.txt`，可配合 [统一跟踪](tracing.md) 的 `--anr` 分析。核对 `guest.log` 中两个接收器的进程启动记录以及 `Finished processing BOOT_COMPLETED for u0`，可以区分广播已处理和观察窗口过短。日志和等待快照都可能被覆盖，空记录本身不能证明广播已完成。

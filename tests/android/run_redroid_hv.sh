@@ -50,6 +50,19 @@ text = text.replace('ro.product.cpu.abilist=arm64-v8a,armeabi-v7a,armeabi',
 text = text.replace('ro.product.cpu.abilist32=armeabi-v7a,armeabi', 'ro.product.cpu.abilist32=')
 text = '\n'.join(line for line in text.splitlines()
                  if not line.startswith('ro.product.first_api_level='))
+# ReDroid 10 has no camera HAL and its ARM32 cameraserver cannot run on
+# the AArch64-only profile. Use Android's no-camera path in both CameraBase
+# and CameraManager. Keep the APKs and their BOOT_COMPLETED receivers intact.
+with (state / 'system/bin/cameraserver').open('rb') as camera:
+    camera32 = camera.read(5) == b'\x7fELF\x01'
+if camera32:
+    text += '\nconfig.disable_cameraservice=true'
+    feature = state / 'system/etc/permissions/vmia-no-camera.xml'
+    feature.write_text('<permissions>\n'
+                       '    <unavailable-feature name="android.hardware.camera" />\n'
+                       '</permissions>\n')
+    rc = state / 'system/etc/init/cameraserver.rc'
+    rc.write_text(rc.read_text().rstrip() + '\n    disabled\n')
 system.write_text(text + '\nro.product.first_api_level=27\n')
 for name in ('default.prop', 'build.prop'):
     text = (state / 'vendor' / name).read_text()
@@ -138,8 +151,13 @@ while [ "$i" -lt 200 ] && kill -0 "$runner" 2>/dev/null; do
                 grep -qx true "$state/ce-available"
                 timeout -s KILL 15 "$vmia" exec redroid /system/bin/cat /proc/binder/stats \
                     >"$state/binder-stats.log" 2>>"$state/exec.err"
-                timeout -s KILL 15 "$vmia" exec redroid /system/bin/logcat -b events -b crash -d \
-                    >"$state/guest.log" 2>>"$state/exec.err" || true
+                timeout -s KILL 15 "$vmia" exec redroid /system/bin/logcat -b events -b crash -b system -d \
+                    >"$state/guest.log" 2>>"$state/exec.err"
+                # Preserve stacks before the instance's tmpfs disappears.
+                timeout -s KILL 15 "$vmia" exec redroid /system/bin/sh -c '
+                    for f in /data/anr/anr_*; do
+                        if [ -f "$f" ]; then /system/bin/cat "$f"; fi
+                    done' >"$state/anr.txt" 2>>"$state/exec.err" || true
             fi
             timeout -s KILL 15 "$vmia" exec redroid /system/bin/ls /data/system/dropbox \
                 >"$state/dropbox.log" 2>>"$state/exec.err"
