@@ -160,6 +160,8 @@ vmia=${VMIA_BIN:-./vmia}
 ```
 
 The reader works directly on the recording, even when the guest has stopped responding.
+From a checkout, run `python3 runtime/tools/trace_report.py "$vmia" "$log" > report.json`
+for latency percentiles, slowest events, resource limits and current waits.
 See [kernel tracing](runtime/refactor/tracing.md) for wait chains, capacity failures,
 event loss, guest-specific probes and full syscall recording.
 

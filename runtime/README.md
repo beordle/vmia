@@ -23,6 +23,9 @@ Start with `vmia run --record /absolute/new.vmtrace ...`, then query
 `vmia trace waits /absolute/new.vmtrace --json` while the guest is running.
 The same reader handles recordings from the standalone Darwin runner.
 Use `trace timeline` for history and `trace export` for Perfetto.
+From the repository root, `python3 runtime/tools/trace_report.py vmia /absolute/new.vmtrace`
+summarizes the retained events. Save `vmia trace waits /absolute/new.vmtrace --json`
+during a stall and pass that file to the report with `--waits-json` to review it later.
 
 Keep the event model in `core/instance/record.h`. Emit from the owner of the
 operation while its identity and result are known. For a bounded allocator,
