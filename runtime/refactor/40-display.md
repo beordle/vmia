@@ -249,3 +249,15 @@ iOS 26.1 的 SimDisplay 在创建交换链以后才申请三块 IOSurface。它�
 可向 `ios_framebuffer.py` 传入 `--cache DIR` 选择与已安装运行时匹配的缓存。
 在 23B86 的精简启动中，加入 runningboardd 后已观察到系统启动标志。应用列表初始化
 和系统容器查询仍未通过，尚未验证 SpringBoard 桌面和触摸输入。
+
+### 7.3 共享表面映射和线程列表
+
+Mach 和 IOSurface 通过宿主的 `map_shared_object` 导入共享对象，绕过普通
+`mmap` 的系统调用分派。导入时需要持有同一把地址空间写锁，否则并发的
+`mmap` 或 `munmap` 也会替换区域表。Mach ABI 锁无法串行化这些 BSD 调用。
+`task_threads` 为端口数组分配内存时会释放 ABI 锁，恢复后在地址空间读锁下
+检查和写入端口数组与回复。出错时先释放读锁，再撤销映射。
+
+检查 I 的 `darwin_shared_entry` 一边反复建立和撤销私有映射，一边映射共享对象、
+核对内容、枚举线程并释放返回的引用。在 Apple Silicon 上验证了原生 macOS 和
+两种 Shadow 布局。该测试覆盖这些入口，不能证明其他 Mach 消息路径都正确持锁。
