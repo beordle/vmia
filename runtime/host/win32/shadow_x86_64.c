@@ -14,7 +14,7 @@
 #include "core/host_sync.h"
 #include "core/mm/mm.h"
 #include "core/event/kernel_lock.h"
-#include "core/snapshot/lazy.h"
+#include "snapshot_lazy.h"
 #include "core/util/debug_options.h"
 #include "engine/shadow/x86_64.h"
 
@@ -717,6 +717,25 @@ static int watched_write(const WindowsThread *thread, uintptr_t written) {
     return watched;
 }
 
+// Another thread can fill the same page between the hardware fault and
+// this request. Retry only if the host now permits this exact access. In
+// particular, a write to a read-only page must still reach the watch handler.
+static int lazy_access(const GuestMemory *memory, uintptr_t address, ULONG_PTR operation) {
+    SnapshotLazy *lazy = memory->lazy;
+    if (!lazy || operation > 1) return 0;
+    const GuestWindow *window = memory->window;
+    if (window && !guest_window_holds(window, address)) return 0;
+    uint64_t guest = window ? guest_window_guest(window, address) : address;
+    int result = win32_snapshot_lazy_fault(lazy->host, guest);
+    if (result) return result == 1;
+    if (!snapshot_lazy_chunk_ready(lazy, guest)) return 0;
+    MEMORY_BASIC_INFORMATION page;
+    if (!VirtualQuery((void *)address, &page, sizeof(page)) || page.State != MEM_COMMIT) return 0;
+    DWORD access = page.Protect;
+    if (access == PAGE_READWRITE || access == PAGE_EXECUTE_READWRITE) return 1;
+    return !operation && (access == PAGE_READONLY || access == PAGE_EXECUTE_READ);
+}
+
 static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
     const EXCEPTION_RECORD *record = pointers->ExceptionRecord;
     CONTEXT *context = pointers->ContextRecord;
@@ -724,11 +743,9 @@ static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
     GuestContext regs;
     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
         thread && thread->guest.task.process && thread->guest.task.process->memory &&
-        snapshot_lazy_active(thread->guest.task.process->memory->lazy)) {
-        if (snapshot_lazy_fault(thread->guest.task.process->memory->lazy,
-                                (uint64_t)record->ExceptionInformation[1]) == 1)
-            return EXCEPTION_CONTINUE_EXECUTION;
-    }
+        lazy_access(thread->guest.task.process->memory, (uintptr_t)record->ExceptionInformation[1],
+                    record->ExceptionInformation[0]))
+        return EXCEPTION_CONTINUE_EXECUTION;
     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
         record->ExceptionInformation[0] == 1 && watched_write(thread, (uintptr_t)record->ExceptionInformation[1]))
         return EXCEPTION_CONTINUE_EXECUTION;

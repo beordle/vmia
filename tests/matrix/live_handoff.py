@@ -191,6 +191,8 @@ def serve(peer, mode):
                 break
             send(peer, struct.pack("!i", len(data)) + data)
         status = worker.wait(timeout=15)
+        if status:
+            print("Windows: running guest exited with status", status, flush=True)
         send(peer, struct.pack("!i", -int(status != 0)))
 
 
