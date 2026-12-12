@@ -230,7 +230,7 @@ int kernel_power_open(const void *nodes, const char *path, uint64_t flags, Kerne
         memcpy(copy, entries, sizeof(entries));
         return kernel_listing_open(&kernel_sysfs_ops, nodes, path, copy, 4, POWER_ROOT, LINUX_SYSFS_MAGIC, flags, out);
     }
-    static const KernelFileOps ops = {
+    static const KernelFileOps wake_ops = {
         .scope = KSCOPE_PROCESS, .stat = wake_stat, .chmod = wake_chmod, .get_flags = wake_flags,
         .read = wake_read, .write = wake_write, .lseek = wake_seek, .close = free,
     };
@@ -242,7 +242,7 @@ int kernel_power_open(const void *nodes, const char *path, uint64_t flags, Kerne
     f->instance = i;
     f->flags = (unsigned)flags;
     f->release = (unsigned)release;
-    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &ops, .metadata = f}};
+    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &wake_ops, .metadata = f}};
     return 0;
 }
 

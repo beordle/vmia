@@ -427,6 +427,11 @@ static KernelWaiterQueue *pressure_wait(void *object, int for_write) {
     return for_write ? NULL : &((MemoryPressure *)object)->wait;
 }
 
+static int pressure_after_fork(void *object, int in_child) {
+    if (in_child) kernel_wq_forked(&((MemoryPressure *)object)->wait);
+    return 0;
+}
+
 static int pressure_flags(void *object) { return (int)((MemoryPressure *)object)->flags; }
 
 static void pressure_close(void *object) {
@@ -470,10 +475,11 @@ static int pressure_fchmod(void *object, uint32_t mode) {
 }
 
 static int pressure_open(Instance *instance, uint64_t flags, KernelOpened *out) {
-    static const KernelFileOps ops = {
+    static const KernelFileOps pressure_ops = {
         .scope = KSCOPE_PROCESS, .get_flags = pressure_flags, .stat = pressure_stat, .chmod = pressure_fchmod,
         .read = pressure_read, .write = pressure_write, .lseek = pressure_seek,
-        .poll_mask = pressure_poll, .wait_queue = pressure_wait, .close = pressure_close,
+        .poll_mask = pressure_poll, .wait_queue = pressure_wait,
+        .after_fork = pressure_after_fork, .close = pressure_close,
     };
     if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
     MemoryPressure *file = calloc(1, sizeof(*file));
@@ -483,7 +489,7 @@ static int pressure_open(Instance *instance, uint64_t flags, KernelOpened *out) 
     file->privileged = kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_RESOURCE);
     kernel_wq_init(&file->wait);
     atomic_init(&file->armed, 0);
-    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &ops, .metadata = file}};
+    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &pressure_ops, .metadata = file}};
     return 0;
 }
 
@@ -704,7 +710,7 @@ static int64_t oom_seek(void *object, int64_t offset, int whence) {
 }
 
 static int oom_open(KernelProcessTable *table, const Target *target, uint64_t flags, KernelOpened *out) {
-    static const KernelFileOps ops = {
+    static const KernelFileOps oom_ops = {
         .scope = KSCOPE_PROCESS, .stat = oom_stat, .read = oom_read, .write = oom_write,
         .get_flags = oom_flags, .lseek = oom_seek, .close = free,
     };
@@ -717,7 +723,7 @@ static int oom_open(KernelProcessTable *table, const Target *target, uint64_t fl
     file->table = table;
     file->flags = (unsigned)flags;
     oom_status(target, &file->status);
-    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &ops, .metadata = file}};
+    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &oom_ops, .metadata = file}};
     return 0;
 }
 
