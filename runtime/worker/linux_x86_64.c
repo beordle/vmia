@@ -2391,6 +2391,9 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             if (child < 0) fail("cannot fork peer process for multi-process snapshot restore");
             if (child == 0) {
                 my_index = i;
+                // Otherwise start_control races the leader for the next command
+                // and can ask pid 1 to freeze as a peer with no peer watcher.
+                linux_broker_drop_control();
                 linux_broker_watch();
                 linux_signals_forked(&self->signals);
                 guest_vdso_clock_forked();

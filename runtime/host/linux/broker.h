@@ -52,6 +52,10 @@ void linux_broker_first_stopped(void);
 // (posix_control_take), or -1 when the instance has no name or the broker is in-process.
 int linux_broker_control(void);
 
+// A restored peer forks before the control thread starts. Only the session
+// leader may keep the receiving end when all members enter worker startup.
+void linux_broker_drop_control(void);
+
 // Arms this member's watch of the broker: the process ends (SIGKILL) when the broker does. The
 // host kernel sends the signal as the watch pipe's last write end closes, through the member's own
 // open file description of the read end (O_ASYNC, F_SETSIG); without /proc to open one, a thread

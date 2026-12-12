@@ -462,7 +462,9 @@ void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOp
     kernel_blocker_init(&blocker);
     kernel_wake_watch(inst->wake, &watch, &coord->wake);
 
-    uint32_t seen_epoch = atomic_load_explicit(&coord->epoch, memory_order_acquire);
+    // The first freeze can already be in progress when this thread starts.
+    // Only mark an epoch seen after checking its member list.
+    uint32_t seen_epoch = 0;
     for (;;) {
         uint32_t ep = atomic_load_explicit(&coord->epoch, memory_order_acquire);
         uint32_t st = atomic_load_explicit(&coord->state, memory_order_acquire);
