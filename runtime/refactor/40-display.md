@@ -362,7 +362,13 @@ xcrun clang -O2 -Wall -Wextra -Werror -I runtime tests/elf-runtime/fixtures/ios_
 | 右滑 | `"$work/swipe" "$control" right` | 日志页码回到 0，画面恢复首页应用 |
 | 打开设置 | `"$vm" trace-darwin hid "$control" click 755 362` | Preferences 进入前台，画面可读到 Settings 和 General |
 | 打开通用 | `"$vm" trace-darwin hid "$control" click 626 233` | 显示 General 列表，Preferences 未因扩容而退出 |
-| 返回 | 点击通用页面左上角的返回键 | 回到 Settings 列表，进程没有重启 |
+| 返回 | 点击通用页面左上角的返回区域，本布局为 `506 40` | 回到 Settings 列表，进程没有重启 |
+| 重复导航 | 在同一进程内再执行一轮打开通用和返回 | 两次都能回到 Settings，不能只凭首次成功判定 |
+
+在精简服务的 iOS 26.1 热启动实例上，两次进入通用都能显示 About 和
+Screen Capture。首次返回成功，第二次点击和从左边缘右滑后仍显示通用。
+这项重复导航验收尚未通过。同时观察到图标服务在 CoreUI 中退出，设置列表
+显示灰色占位，二者与返回失败的因果关系未确定。
 
 单独记录图标占位、组件等待、首次加载时间和后台进程退出。页码日志或进程启动
 记录不能替代截图，状态栏时钟变化也不能证明桌面刷新。
