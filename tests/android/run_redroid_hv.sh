@@ -22,15 +22,25 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 state=$(mktemp -d /tmp/vmia-redroid-hv.XXXX)
 echo "$state"
 export VMIA_HOME="$state"
-mkdir -p "$state/upper/vendor" "$state/probe"
-cp -cRp "$root/system" "$state/system"
+mkdir -p "$state/probe"
+# The two large read-only partitions remain file-backed. Pack the small
+# init ramdisk so VMIA can use a fresh tmpfs upper for the root mount.
+cp -cRp "$root" "$state/root"
+mv "$state/root/system" "$state/system"
+mv "$state/root/vendor" "$state/vendor"
+mkdir "$state/root/system" "$state/root/vendor"
 zig cc -target aarch64-linux-musl -static -fPIE -pie -O2 -Wall -Wextra -Werror \
     "$here/launch_tmpfs_init.c" -o "$state/probe/launch-tmpfs-init"
-python3 - "$root" "$state" <<'PY'
+python3 -B - "$state" "$here/../../runtime/tools" <<'PY'
 from pathlib import Path
 import sys
+sys.path.insert(0, sys.argv[2])
+from pack_rootfs import pack_rootfs
 
-root, state = (Path(p) for p in sys.argv[1:])
+state = Path(sys.argv[1])
+root = state / 'root'
+if (state / 'system').is_symlink() or (state / 'vendor').is_symlink():
+    raise ValueError('expected unpacked system and vendor directories')
 system = state / 'system/build.prop'
 text = system.read_text()
 text = text.replace('ro.product.cpu.abilist=arm64-v8a,armeabi-v7a,armeabi',
@@ -40,7 +50,7 @@ text = '\n'.join(line for line in text.splitlines()
                  if not line.startswith('ro.product.first_api_level='))
 system.write_text(text + '\nro.product.first_api_level=27\n')
 for name in ('default.prop', 'build.prop'):
-    text = (root / 'vendor' / name).read_text()
+    text = (state / 'vendor' / name).read_text()
     text = text.replace('ro.zygote=zygote64_32', 'ro.zygote=zygote64')
     text = text.replace('ro.vendor.product.cpu.abilist=arm64-v8a,armeabi-v7a,armeabi',
                         'ro.vendor.product.cpu.abilist=arm64-v8a')
@@ -50,9 +60,10 @@ for name in ('default.prop', 'build.prop'):
     if name == 'build.prop':
         text += ('\nro.hardware.egl=swiftshader\nro.hardware.gralloc=redroid\n'
                  'ro.hardware.vulkan=pastel\ndebug.stagefright.ccodec=1\n')
-    (state / 'upper/vendor' / name).write_text(text)
+    (state / 'vendor' / name).write_text(text)
 primary = (root / 'init.zygote64_32.rc').read_text().split('service zygote_secondary ', 1)[0]
-(state / 'upper/init.zygote64.rc').write_text(primary)
+(root / 'init.zygote64.rc').write_text(primary)
+pack_rootfs(root, state / 'init.pack', ['.'])
 
 def patch_instruction(path, offset, before, after):
     data = bytearray(path.read_bytes())
@@ -75,7 +86,7 @@ PY
 set -- "$vmia" run --name redroid --engine hv --debug aarch64-4k --debug "hv-vcpus=$vcpus"
 if [ "${VMIA_ANDROID_TRACE:-0}" = 1 ]; then set -- "$@" --trace=binder; fi
 "$@" \
-    --root "$root:ro" --upper "$state/upper" -v "$state/system:/system:immutable" \
+    --root "$state/init.pack:rw" -v "$state/system:/system:immutable" -v "$state/vendor:/vendor:immutable" \
     -v "$state/probe:/boot-probe:ro" /boot-probe/launch-tmpfs-init /init \
     androidboot.hardware=redroid androidboot.redroid_gpu_mode=guest >"$state/boot.log" 2>&1 &
 runner=$!

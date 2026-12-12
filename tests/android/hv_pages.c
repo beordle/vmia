@@ -362,9 +362,13 @@ int main(int argc, char **argv) {
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     CHECK(middle == pages + 2 * PAGE);
     CHECK(pages[2 * PAGE] == 0 && pages[PAGE] == 0x22 && pages[3 * PAGE] == 0x44);
+    pages[2 * PAGE] = 0x66;
+    CHECK(!mprotect((void *)(pages + PAGE), PAGE, PROT_READ | PROT_WRITE));
+    pages[PAGE] = 0x55;
+    CHECK(pages[0] == 0x51 && pages[2 * PAGE] == 0x66 && pages[3 * PAGE] == 0x44);
     pages[3 * PAGE] = 0x77;
     CHECK(!madvise((void *)(pages + 3 * PAGE), PAGE, MADV_DONTNEED));
-    CHECK(!pages[3 * PAGE] && pages[PAGE] == 0x22);
+    CHECK(!pages[3 * PAGE] && pages[PAGE] == 0x55 && pages[2 * PAGE] == 0x66);
     CHECK(!munmap((void *)pages, 4 * PAGE));
 
     int fd = memfd_create("subpage", MFD_CLOEXEC);
