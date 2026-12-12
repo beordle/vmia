@@ -121,9 +121,15 @@ typedef struct {
 } DarwinWorkqueue;
 
 typedef struct {
-    int32_t type, fd, flags_or_target;
-    uint16_t mode;
-    char path[1024];
+    int32_t type, fd;
+    union {
+        struct {
+            int32_t flags_or_target;
+            uint16_t mode;
+            char path[1024];
+        };
+        char directory[1024];
+    };
 } DarwinSpawnFileAction;
 
 typedef struct {

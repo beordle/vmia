@@ -10676,9 +10676,11 @@ enum {
     DARWIN_SPAWN_DEFAULT_SIGNALS = 4, DARWIN_SPAWN_SIGNAL_MASK = 8,
     DARWIN_SPAWN_SETPGROUP = 0x0002, DARWIN_SPAWN_SETEXEC = 0x0040, DARWIN_SPAWN_CLOEXEC_DEFAULT = 0x4000,
     DARWIN_SPAWN_OPEN = 0, DARWIN_SPAWN_CLOSE = 1, DARWIN_SPAWN_DUP2 = 2, DARWIN_SPAWN_INHERIT = 3,
+    DARWIN_SPAWN_CHDIR = 5, DARWIN_SPAWN_FCHDIR = 6,
 };
 
-_Static_assert(sizeof(DarwinSpawnFileAction) == 1040, "Darwin spawn file action layout");
+_Static_assert(sizeof(DarwinSpawnFileAction) == 1040 && offsetof(DarwinSpawnFileAction, path) == 14 &&
+               offsetof(DarwinSpawnFileAction, directory) == 8, "Darwin spawn file action layout");
 
 static int64_t darwin_coalition(KernelTask *task, const uint64_t args[8]) {
     enum { CREATE = 1, TERMINATE = 2, REAP = 3 };
@@ -10783,6 +10785,12 @@ static int darwin_spawn_files(KernelFiles *kernel_files, const DarwinSpawnReques
         case DARWIN_SPAWN_INHERIT:
             error = guest_fd_set_flags(files, action->fd, 0);
             break;
+        case DARWIN_SPAWN_CHDIR:
+            error = kernel_files_chdir(kernel_files, action->directory);
+            break;
+        case DARWIN_SPAWN_FCHDIR:
+            error = kernel_files_fchdir(kernel_files, action->fd);
+            break;
         default: return -LINUX_EOPNOTSUPP;
         }
         if (error < 0) return error;
@@ -10804,12 +10812,27 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
             GuestFdTable *staged = calloc(1, sizeof(*staged));
             if (!staged) return -LINUX_ENOMEM;
             guest_fd_table_copy((task->process->files ? task->process->files->table : NULL), staged);
-            KernelFiles files = *task->process->files;
-            files.table = staged;
+            // SETEXEC runs in the caller. A later failed action must not
+            // leave it in a different directory or with altered descriptors.
+            KernelFiles *current = task->process->files;
+            int change_dir = 0;
+            for (uint32_t i = 0; i < request->file_count; ++i)
+                if (request->files[i].type == DARWIN_SPAWN_CHDIR || request->files[i].type == DARWIN_SPAWN_FCHDIR)
+                    change_dir = 1;
+            KernelFiles files = {0};
+            error = kernel_files_inherit(current, &files, staged, !change_dir);
             uint64_t replaced[GUEST_FD_BITMAP_WORDS] = {0};
-            error = darwin_spawn_files(&files, request, replaced);
+            if (!error) error = darwin_spawn_files(&files, request, replaced);
             if (error) guest_fd_table_close_all(staged);
-            else guest_fd_table_commit_copy((task->process->files ? task->process->files->table : NULL), staged, replaced);
+            else {
+                guest_fd_table_commit_copy(current->table, staged, replaced);
+                if (change_dir) {
+                    KernelFsContext *old = current->fs;
+                    current->fs = files.fs;
+                    files.fs = old;
+                }
+            }
+            kernel_files_release(&files);
             free(staged);
         } else {
             error = darwin_spawn_files(task->process->files, request, NULL);
@@ -11512,8 +11535,11 @@ static int64_t darwin_spawn(KernelTask *task, const DarwinHost *darwin, const ui
         request.file_count = header.count;
         for (uint32_t i = 0; i < request.file_count; ++i) {
             const DarwinSpawnFileAction *action = &request.files[i];
-            if (action->type < DARWIN_SPAWN_OPEN || action->type > DARWIN_SPAWN_INHERIT ||
-                (action->type == DARWIN_SPAWN_OPEN && !memchr(action->path, 0, sizeof(action->path)))) {
+            if (action->type < DARWIN_SPAWN_OPEN ||
+                (action->type > DARWIN_SPAWN_INHERIT && action->type != DARWIN_SPAWN_CHDIR &&
+                 action->type != DARWIN_SPAWN_FCHDIR) ||
+                (action->type == DARWIN_SPAWN_OPEN && !memchr(action->path, 0, sizeof(action->path))) ||
+                (action->type == DARWIN_SPAWN_CHDIR && !memchr(action->directory, 0, sizeof(action->directory)))) {
                 free(request.files);
                 return -LINUX_EOPNOTSUPP;
             }
@@ -14175,7 +14201,10 @@ static void darwin_restore_registered(DarwinAbiState *state, KernelChannels *cha
     // When reused_page0 is provided, zero and reuse page 0 so up to 3 inherited ports import
     // without touching host malloc.
     kernel_darwin_surface_forget(state, 0);
-    *state = (DarwinAbiState){.channels = channels};
+    // An unoptimized aggregate assignment puts a second, >1 MiB ABI
+    // state on the fork child's stack. Reset the existing storage in place.
+    memset(state, 0, sizeof(*state));
+    state->channels = channels;
     if (reused_page0) {
         memset(reused_page0, 0, DARWIN_PORT_PAGE * sizeof(*reused_page0));
         state->port_pages[0] = reused_page0;

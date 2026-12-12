@@ -226,6 +226,18 @@ Darwin 的 `posix_spawn` 和 `SETEXEC` 在文件操作全部成功后执行 `gue
 `darwin_abi_smoke.sh mach` 另测队列容量、阻塞唤醒、端口传递和程序替换。
 微基准只覆盖短消息和管道，不测完整桌面启动、复杂消息或大批并发进程。
 
+Darwin 文件操作中的 `chdir`（5）从操作记录偏移 8 读取路径，`fchdir`（6）取文件描述符。
+它们与关闭、复制、打开等操作依次执行，后面的相对路径基于更新后的工作目录。
+普通派生只改变子进程的工作目录。单线程 `SETEXEC` 在有目录操作时复制文件系统上下文，
+完成全部操作后再与描述符表一起提交。若后续操作失败，原进程保留原目录和描述符。
+这不改变多线程 `SETEXEC` 的限制，也没有实现文件端口操作或带创建标志的打开。
+检查 I 的 `darwin_spawn_cwd.m` 先检查失败回滚，再用 Foundation 的 `NSTask`
+启动 `/bin/pwd`，另测 `fchdir → close → chdir → open` 顺序以及目录不存在的错误。
+
+在 macOS 26.0.1 上单独用 `-O0` 编译 Darwin 系统调用文件时，恢复子进程注册端口的
+聚合赋值产生 0x186e00 字节栈帧，最小 `NSTask` 在子进程探测栈时终止。现在直接清零
+已有的 ABI 状态后设置通道指针。该调试构建的目录用例连续三次通过。
+
 ### 6.4.4 验证了什么、没验证什么
 
 - **编译**：检查 G 把 `ios-aarch64-worker` 的每个文件用 `zig cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror` 编译。zig 不带 iOS SDK（`-target aarch64-ios` 连 `stdio.h` 都找不到）：G 用 zig 自带的 Darwin（macOS）头文件（zig 0.15 的 `lib/libc/include/any-macos-any`，更新的版本叫 `any-darwin-any`，G 取存在的那个）加 `tools/macos-sdk-stubs`，目标是 `aarch64-ios.18.0`，所以头文件里的 iOS 可用性标注按 18.0 生效（`pthread_jit_write_protect_np` 就是这样发现的），目标文件的 `LC_BUILD_VERSION` 是 iOS（platform 2，最低 18.0）。最低版本写在目标里，不随 zig 的默认值变：zig 0.15.2 的默认值更低，`mkfifoat`（iOS 16）会因此报错。没有用"`-target aarch64-macos` 加一个宏"的退路。全部目标文件归档成 `libvmia-ios.a`。设了 `IOS_SDK` 时改用真的 SDK（这里没有，**没有跑过**）。

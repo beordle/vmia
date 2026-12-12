@@ -196,6 +196,7 @@ tests/elf-runtime/fixtures/darwin_kevent_exit.c I
 tests/elf-runtime/fixtures/darwin_kevent_close.c I
 tests/elf-runtime/fixtures/darwin_kevent_proc.c I
 tests/elf-runtime/fixtures/darwin_signal_wait.c I
+tests/elf-runtime/fixtures/darwin_spawn_cwd.m I
 tests/elf-runtime/darwin_concurrent.py I
 tests/elf-runtime/darwin_shell_env.py I
 tests/elf-runtime/fixtures/darwin_workqueue_slots.c I
@@ -1107,6 +1108,18 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin concurrent kevent exit: passed on macOS and Shadow'
+        spawn_cwd=$out/I.spawn-cwd
+        if ! {
+            xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations -fobjc-arc \
+                "$runtime/../tests/elf-runtime/fixtures/darwin_spawn_cwd.m" -framework Foundation -o "$spawn_cwd" &&
+            "$spawn_cwd" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$spawn_cwd"
+        } >"$out/I.spawn-cwd.log" 2>&1; then
+            tail -n 20 "$out/I.spawn-cwd.log"
+            fail I "Darwin spawn working directories"
+            return
+        fi
+        printf '%s\n' '    Darwin spawn working directories: passed on macOS and Shadow'
         signal_wait=$out/I.signal-wait
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_signal_wait.c" -o "$signal_wait" &&
