@@ -5,6 +5,7 @@
 // cleanly, and bridges VMIA's virtual IOKit VMIAPointer + VMIAKeyboard HID reports into native
 // iOS IOHIDEvent digitizer (touch) and keyboard events dispatched to IOHIDEventSystemRef.
 
+#include "../sim_screen.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #import <dispatch/dispatch.h>
@@ -18,20 +19,7 @@
 
 typedef struct __IOHIDEventSystem *IOHIDEventSystemRef;
 typedef struct __IOHIDEvent *IOHIDEventRef;
-typedef mach_port_t io_object_t;
-typedef io_object_t io_service_t;
-typedef io_object_t io_connect_t;
-
-extern CFMutableDictionaryRef IOServiceMatching(const char *name);
-extern io_service_t IOServiceGetMatchingService(mach_port_t mainPort, CFDictionaryRef matching);
-extern kern_return_t IOServiceOpen(io_service_t service, task_port_t owningTask, uint32_t type, io_connect_t *connect);
-extern kern_return_t IOServiceClose(io_connect_t connect);
-extern kern_return_t IOObjectRelease(io_object_t object);
-extern kern_return_t IOConnectCallMethod(mach_port_t connection, uint32_t selector,
-                                         const uint64_t *input, uint32_t inputCnt,
-                                         const void *inputStruct, size_t inputStructCnt,
-                                         uint64_t *output, uint32_t *outputCnt,
-                                         void *outputStruct, size_t *outputStructCnt);
+extern kern_return_t IORegistryEntryGetRegistryEntryID(io_object_t entry, uint64_t *entryID);
 
 // Private IOKit HID event constructors resolved dynamically from loaded IOKit.framework.
 typedef IOHIDEventRef (*fn_CreateDigitizerFingerEvent)(
@@ -48,10 +36,35 @@ enum {
     kVMIADigitizerEventRange    = (1u << 0),
     kVMIADigitizerEventTouch    = (1u << 1),
     kVMIADigitizerEventPosition = (1u << 2),
-    kVMIAHIDOpenSelector        = 1,
-    kVMIAHIDCloseSelector       = 2,
-    kVMIAHIDGetReportSelector   = 12,
+    kVMIADigitizerType          = 0xb0004,
+    kVMIADigitizerCollection    = 0xb0016,
+    kVMIADigitizerIntegrated    = 0xb0019,
+    kVMIADigitizerHand          = 3,
 };
+
+// Simulator IOKit virtual service ABI, legacy nine-slot callback table.
+typedef struct {
+    void (*open)(void);
+    void (*close)(void);
+    CFTypeRef (*copyProperty)(void *, void *, CFStringRef);
+    void (*unused[6])(void);
+} VMIAVirtualCallbacks;
+typedef CFTypeRef (*fn_CreateVirtual)(CFAllocatorRef, uint64_t, const VMIAVirtualCallbacks *, void *, void *);
+typedef void (*fn_ChangeService)(IOHIDEventSystemRef, CFTypeRef);
+typedef void (*fn_ServiceDispatch)(CFTypeRef, IOHIDEventRef);
+typedef void (*fn_SetInteger)(IOHIDEventRef, uint32_t, CFIndex);
+typedef void (*fn_AppendEvent)(IOHIDEventRef, IOHIDEventRef, uint32_t);
+
+static CFTypeRef vmia_touch_property(void *target, void *context, CFStringRef key) {
+    (void)target;
+    (void)context;
+    NSDictionary *properties = @{
+        @"PrimaryUsagePage": @13, @"PrimaryUsage": @4,
+        @"DeviceUsagePairs": @[@{@"DeviceUsagePage": @13, @"DeviceUsage": @4}],
+        @"Built-In": @YES, @"DisplayIntegrated": @YES, @"Product": @"VMIA Touchscreen",
+    };
+    return CFBridgingRetain(properties[(__bridge NSString *)key]);
+}
 
 @protocol SimulatorClientHIDSystemManager <NSObject>
 - (instancetype)initUsingHIDService:(IOHIDEventSystemRef)hidService error:(NSError **)error;
@@ -74,17 +87,18 @@ static void vmia_hid_log(const char *fmt, ...) {
     fclose(f);
 }
 
-static io_connect_t vmia_open_hid_client(const char *service_name) {
+static io_connect_t vmia_open_hid_client(const char *service_name, uint64_t *entryID) {
     CFMutableDictionaryRef match = IOServiceMatching(service_name);
     if (!match) return MACH_PORT_NULL;
     io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL, match);
     if (!svc) return MACH_PORT_NULL;
     io_connect_t conn = MACH_PORT_NULL;
-    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+    if (entryID) IORegistryEntryGetRegistryEntryID(svc, entryID);
+    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), DARWIN_HID_CONNECT_MANAGER, &conn);
     IOObjectRelease(svc);
     if (kr != KERN_SUCCESS || conn == MACH_PORT_NULL) return MACH_PORT_NULL;
     uint64_t zero = 0;
-    if (IOConnectCallMethod(conn, kVMIAHIDOpenSelector, &zero, 1, NULL, 0, NULL, NULL, NULL, NULL) != KERN_SUCCESS) {
+    if (IOConnectCallMethod(conn, DARWIN_HID_OPEN, &zero, 1, NULL, 0, NULL, NULL, NULL, NULL) != KERN_SUCCESS) {
         IOServiceClose(conn);
         return MACH_PORT_NULL;
     }
@@ -93,6 +107,14 @@ static io_connect_t vmia_open_hid_client(const char *service_name) {
 
 @interface VMIASimHIDManager : NSObject <SimulatorClientHIDSystemManager> {
     IOHIDEventSystemRef _hidService;
+    CFTypeRef _touchService;
+    fn_ChangeService _removeService;
+    fn_ServiceDispatch _serviceDispatch;
+    fn_SetInteger _setInteger;
+    fn_AppendEvent _appendEvent;
+    VMIASimViewport _view;
+    uint32_t _scanoutWidth, _scanoutHeight;
+    BOOL _tracking;
     io_connect_t _ptrConn;
     io_connect_t _kbdConn;
     dispatch_queue_t _pollQueue;
@@ -120,14 +142,34 @@ static io_connect_t vmia_open_hid_client(const char *service_name) {
     _createKey = (fn_CreateKeyboardEvent)dlsym(RTLD_DEFAULT, "IOHIDEventCreateKeyboardEvent");
     _dispatchEvent = (fn_DispatchEvent)dlsym(RTLD_DEFAULT, "_IOHIDEventSystemDispatchEvent");
     if (!_dispatchEvent) _dispatchEvent = (fn_DispatchEvent)dlsym(RTLD_DEFAULT, "IOHIDEventSystemDispatchEvent");
-    _ptrConn = vmia_open_hid_client("VMIAAbsolutePointer");
-    _kbdConn = vmia_open_hid_client("VMIAKeyboard");
+    uint64_t entryID = 0;
+    _ptrConn = vmia_open_hid_client("VMIAAbsolutePointer", &entryID);
+    _kbdConn = vmia_open_hid_client("VMIAKeyboard", NULL);
+
+    // A digitizer must be registered before its events can be routed to the builtin display.
+    fn_CreateVirtual create = dlsym(RTLD_DEFAULT, "_IOHIDServiceCreateVirtual");
+    fn_ChangeService add = dlsym(RTLD_DEFAULT, "_IOHIDEventSystemAddService");
+    _removeService = dlsym(RTLD_DEFAULT, "_IOHIDEventSystemRemoveService");
+    _serviceDispatch = dlsym(RTLD_DEFAULT, "_IOHIDServiceDispatchEvent");
+    _setInteger = dlsym(RTLD_DEFAULT, "IOHIDEventSetIntegerValue");
+    _appendEvent = dlsym(RTLD_DEFAULT, "IOHIDEventAppendEvent");
+    if (_hidService && _ptrConn && entryID && create && add && _removeService &&
+        _serviceDispatch && _setInteger && _appendEvent && _createTouch) {
+        const VMIAVirtualCallbacks callbacks = {.copyProperty = vmia_touch_property};
+        _touchService = create(kCFAllocatorDefault, entryID, &callbacks, NULL, NULL);
+        if (_touchService) add(_hidService, _touchService);
+    }
+    uint32_t width, height;
+    vmia_screen_dims(&width, &height, NULL);
+    io_connect_t display = vmia_sim_open_display(&_scanoutWidth, &_scanoutHeight);
+    if (display) IOServiceClose(display);
+    _view = vmia_sim_viewport(width, height, _scanoutWidth, _scanoutHeight);
 
     vmia_hid_log("VMIASimHID: initialized IOHIDEventSystemRef=%p pid=%d ptr=%u kbd=%u touch_fn=%p key_fn=%p dispatch_fn=%p\n",
                  (void *)hidService, (int)getpid(), _ptrConn, _kbdConn,
                  (void *)_createTouch, (void *)_createKey, (void *)_dispatchEvent);
 
-    if (_hidService && _dispatchEvent && (_ptrConn != MACH_PORT_NULL || _kbdConn != MACH_PORT_NULL)) {
+    if (_touchService || (_hidService && _dispatchEvent && _kbdConn && _createKey)) {
         _pollQueue = dispatch_queue_create("com.vmia.VMIASimHID.poll", DISPATCH_QUEUE_SERIAL);
         _pollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _pollQueue);
         dispatch_source_set_timer(_pollTimer, DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC, 4 * NSEC_PER_MSEC);
@@ -140,14 +182,31 @@ static io_connect_t vmia_open_hid_client(const char *service_name) {
     return self;
 }
 
+- (void)dispatchTouch:(Boolean)down mask:(uint32_t)mask x:(double)x y:(double)y {
+    uint64_t ts = mach_absolute_time();
+    IOHIDEventRef hand = _createTouch(kCFAllocatorDefault, ts, 0, 0, mask, x, y, 0, 0, 0, down, down, 0);
+    if (!hand) return;
+    IOHIDEventRef finger = _createTouch(kCFAllocatorDefault, ts, 1, 1, mask, x, y, 0, down, 0, down, down, 0);
+    if (finger) {
+        _setInteger(hand, kVMIADigitizerType, kVMIADigitizerHand);
+        _setInteger(hand, kVMIADigitizerCollection, 1);
+        _setInteger(hand, kVMIADigitizerIntegrated, 1);
+        _setInteger(finger, kVMIADigitizerIntegrated, 1);
+        _appendEvent(hand, finger, 0);
+        _serviceDispatch(_touchService, hand);
+        CFRelease(finger);
+    }
+    CFRelease(hand);
+}
+
 - (void)pollHostHID {
-    if (!_hidService || !_dispatchEvent) return;
+    if (!_hidService) return;
     uint64_t get_args[3] = {0, 0, 0};
 
-    if (_ptrConn != MACH_PORT_NULL && _createTouch) {
+    if (_touchService) {
         uint8_t report[7] = {0};
         size_t out_sz = sizeof(report);
-        if (IOConnectCallMethod(_ptrConn, kVMIAHIDGetReportSelector, get_args, 3,
+        if (IOConnectCallMethod(_ptrConn, DARWIN_HID_GET_REPORT, get_args, 3,
                                 NULL, 0, NULL, NULL, report, &out_sz) == KERN_SUCCESS && out_sz >= 5) {
             uint8_t buttons = report[0] & 1u;
             uint16_t rx = (uint16_t)report[1] | ((uint16_t)report[2] << 8);
@@ -156,17 +215,12 @@ static io_connect_t vmia_open_hid_client(const char *service_name) {
                 uint32_t mask = 0;
                 if (buttons != _prevButtons) mask |= kVMIADigitizerEventRange | kVMIADigitizerEventTouch;
                 if (rx != _prevX || ry != _prevY || buttons) mask |= kVMIADigitizerEventPosition;
-                double nx = (double)rx / 32767.0;
-                double ny = (double)ry / 32767.0;
-                if (nx < 0.0) nx = 0.0; else if (nx > 1.0) nx = 1.0;
-                if (ny < 0.0) ny = 0.0; else if (ny > 1.0) ny = 1.0;
-                IOHIDEventRef ev = _createTouch(kCFAllocatorDefault, mach_absolute_time(),
-                                                1, 1, mask, nx, ny, 0.0, buttons ? 1.0 : 0.0, 0.0,
-                                                buttons ? true : false, buttons ? true : false, 0);
-                if (ev) {
-                    _dispatchEvent(_hidService, ev);
-                    CFRelease(ev);
-                }
+                double nx, ny;
+                int insideX = vmia_sim_axis(rx, _scanoutWidth, _view.x, _view.width, &nx);
+                int insideY = vmia_sim_axis(ry, _scanoutHeight, _view.y, _view.height, &ny);
+                if (buttons && !_prevButtons) _tracking = insideX && insideY;
+                if (_tracking) [self dispatchTouch:buttons mask:mask x:nx y:ny];
+                if (!buttons) _tracking = NO;
                 _prevButtons = buttons;
                 _prevX = rx;
                 _prevY = ry;
@@ -174,10 +228,10 @@ static io_connect_t vmia_open_hid_client(const char *service_name) {
         }
     }
 
-    if (_kbdConn != MACH_PORT_NULL && _createKey) {
+    if (_kbdConn != MACH_PORT_NULL && _createKey && _dispatchEvent) {
         uint8_t report[8] = {0};
         size_t out_sz = sizeof(report);
-        if (IOConnectCallMethod(_kbdConn, kVMIAHIDGetReportSelector, get_args, 3,
+        if (IOConnectCallMethod(_kbdConn, DARWIN_HID_GET_REPORT, get_args, 3,
                                 NULL, 0, NULL, NULL, report, &out_sz) == KERN_SUCCESS && out_sz >= 8) {
             const uint8_t *cur = report + 2;
             uint64_t ts = mach_absolute_time();
@@ -212,6 +266,10 @@ static io_connect_t vmia_open_hid_client(const char *service_name) {
     if (_pollTimer) {
         dispatch_source_cancel(_pollTimer);
         _pollTimer = nil;
+    }
+    if (_touchService) {
+        _removeService(_hidService, _touchService);
+        CFRelease(_touchService);
     }
     if (_ptrConn != MACH_PORT_NULL) { IOServiceClose(_ptrConn); _ptrConn = MACH_PORT_NULL; }
     if (_kbdConn != MACH_PORT_NULL) { IOServiceClose(_kbdConn); _kbdConn = MACH_PORT_NULL; }

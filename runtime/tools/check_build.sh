@@ -152,6 +152,9 @@ tests/elf-runtime/ios_framebuffer.py I
 tests/elf-runtime/fixtures/ios_framebuffer.* I
 runtime/guest/darwin/VMIASurfaceRemote/* I
 runtime/guest/darwin/VMIASimFramebuffer/* I
+runtime/guest/darwin/VMIASimHID/*    I
+runtime/guest/darwin/sim_screen.h   I
+tests/elf-runtime/fixtures/ios_hid.m I
 runtime/host/darwin/boot_ios.* BGI
 runtime/host/darwin/darwin_display.* BGI
 runtime/host/darwin/launch.* BGI

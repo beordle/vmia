@@ -1,4 +1,4 @@
-"""Check simulated and cross-process IOSurface presentation on Shadow."""
+"""Check Simulator touch delivery and IOSurface presentation on Shadow."""
 import argparse
 import os
 from pathlib import Path
@@ -70,9 +70,9 @@ def check(vm, work, cache=None):
     args = common.copy()
     for key in ("DYLD_ROOT_PATH", "DYLD_SHARED_CACHE_DIR", "DYLD_SHARED_REGION"):
         args += ["-e", f"{key}={child[key]}"]
-    args += ["-e", "IOSURFACE_REMOTE_EMULATED=1", "-e", "XPC_NULL_BOOTSTRAP=1",
-             client, child["SIMULATOR_FRAMEBUFFER_FRAMEWORK"], screenshot]
-    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    args += ["-e", "IOSURFACE_REMOTE_EMULATED=1", "-e", "XPC_NULL_BOOTSTRAP=1"]
+    fb_args = args + [client, child["SIMULATOR_FRAMEBUFFER_FRAMEWORK"], screenshot]
+    with subprocess.Popen(fb_args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.PIPE, text=True, env=env) as proc:
         try:
             _, log = proc.communicate(timeout=startup_timeout)
@@ -88,8 +88,42 @@ def check(vm, work, cache=None):
     assert not (work / "run/test-ios").exists()
     print("iOS framebuffer: boot configuration and named client presentation passed")
     if not re.search(r"\(iOS 26\.", result.stderr):
-        print("SKIP remote IOSurface: test targets the iOS 26 wire format")
+        print("SKIP HID and remote IOSurface: test targets the iOS 26 wire format")
         return
+
+    hid = clients / "hid"
+    ready = work / "hid-ready"
+    subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-O2", "-Wall", "-Wextra",
+                    "-Werror", "-fobjc-arc", "-target", "arm64-apple-ios18.0-simulator",
+                    source.with_name("ios_hid.m"), "-framework", "Foundation", "-Wl,-export_dynamic",
+                    "-o", hid], check=True)
+    bundle = Path(child["SIMULATOR_HID_SYSTEM_MANAGER"])
+    hid_args = args + [hid, bundle / "Contents/MacOS/VMIASimHID", ready]
+    with subprocess.Popen(hid_args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE, text=True, env=env) as proc:
+        try:
+            deadline = time.monotonic() + startup_timeout
+            while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if ready.exists():
+                # Named instances have a separate CLI socket. Use only this child's viewer.
+                children = subprocess.check_output(["ps", "-axww", "-o", "ppid=,command="], text=True, errors="replace")
+                pattern = rf"^ *{proc.pid} +{re.escape(str(vm))} display (/private/tmp/vmia-run\.\w+/control)$"
+                viewer = re.search(pattern, children, re.MULTILINE)
+                if not viewer:
+                    raise RuntimeError("could not find the test process's framebuffer viewer")
+                control = viewer.group(1)
+                for x in (100, 730):
+                    subprocess.run([vm, "trace-darwin", "hid", control,
+                                    "click", str(x), "180"], env=env, check=True, timeout=5)
+            _, log = proc.communicate(timeout=15)
+        finally:
+            if proc.poll() is None:
+                subprocess.run([vm, "stop", "test-ios"], env=env, timeout=10)
+                proc.kill()
+    if proc.returncode or not ready.exists():
+        raise RuntimeError(f"simulator touch failed (exit {proc.returncode})\n{log}")
+    print("iOS HID: virtual touchscreen, pillarbox rejection and mapped click passed")
 
     # Load just the service and writer. The writer spawns a reader, then presents
     # only after that process finds the same surface and verifies every pixel.
