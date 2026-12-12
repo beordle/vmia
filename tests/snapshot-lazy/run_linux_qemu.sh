@@ -214,7 +214,9 @@ i=0; while [ $i -lt 100 ]; do grep -q LX3_READY /tmp/lx3.out 2>/dev/null && brea
 sleep 0.2
 /vmia snapshot --exit mp /cos/mp.snap || { cat /tmp/lx3.out; fail "LX3 snapshot failed"; }
 wait "$P3" || true
-timeout 20 /vmia restore --lazy --root /alpine.pack /cos/mp.snap >/tmp/lx3_res.out 2>&1 || {
+# Under TCG the guest can spend more than 20 seconds rebuilding a session.
+# Allow the coordinator's 60-second peer wait to report its own errors.
+timeout 80 /vmia restore --lazy --root /alpine.pack /cos/mp.snap >/tmp/lx3_res.out 2>&1 || {
     echo "[init] LX3 restore rc=$?; out:"
     cat /tmp/lx3_res.out
     fail "LX3 restore failed"
@@ -263,13 +265,13 @@ if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] && [ -r /dev/kvm ] &&
     ACCEL="-enable-kvm"
 fi
 
-"$QEMU" $ACCEL -M q35 -cpu max -smp 2 -m 512M -nographic -no-reboot \
+"$QEMU" $ACCEL -M q35 -cpu max -smp 2 -m 2048M -nographic -no-reboot \
     -kernel "$VMLINUZ" \
     -initrd "$OUT/initramfs.cpio.gz" \
     -append "console=ttyS0 quiet panic=1 rdinit=/init" >"$OUT/qemu.log" 2>&1 &
 QPID=$!
 T=0
-while [ "$T" -lt 240 ]; do
+while [ "$T" -lt 480 ]; do
     if ! kill -0 "$QPID" 2>/dev/null; then
         wait "$QPID" || true
         break
