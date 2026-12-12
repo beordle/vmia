@@ -470,11 +470,24 @@ static int trace_hid(int argc, char **argv) {
         uint32_t y = (uint32_t)strtoul(argv[3], NULL, 10);
         uint32_t xn = x * DARWIN_HID_POINTER_AXIS_MAX / DARWIN_FRAMEBUFFER_WIDTH;
         uint32_t yn = y * DARWIN_HID_POINTER_AXIS_MAX / DARWIN_FRAMEBUFFER_HEIGHT;
-        darwin_instance_pointer(control, xn, yn, 0);
-        usleep(60000);
-        darwin_instance_pointer(control, xn, yn, 1);
-        usleep(60000);
-        darwin_instance_pointer(control, xn, yn, 0);
+        // The viewer uses a nonblocking datagram queue. Retry only a
+        // rejected report, never replay an accepted press or whole click.
+        const char *phases[] = {"move", "down", "up"};
+        for (int i = 0; i < 3; ++i) {
+            int error = 0;
+            for (int attempt = 0; attempt < 6; ++attempt) {
+                if (attempt) usleep(5000);
+                error = darwin_instance_pointer(control, xn, yn, i == 1);
+                if (error != EAGAIN && error != ENOBUFS) break;
+            }
+            if (error) {
+                fprintf(stderr, "vmia trace-darwin hid: pointer %s at %u %u failed: %s\n",
+                        phases[i], x, y, strerror(error));
+                close(control);
+                return 1;
+            }
+            if (i != 2) usleep(60000);
+        }
     } else if (!strcmp(action, "type") && argc >= 3) {
         for (const char *s = argv[2]; *s; ++s) {
             uint8_t mod = 0;
