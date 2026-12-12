@@ -2664,6 +2664,33 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
     return DARWIN_KERN_SUCCESS;
 }
 
+// A task name denotes one port within the receiving space. Neither PID reuse
+// nor distinct identity tokens may collapse into an existing send right.
+static DarwinPort *darwin_task_send_right(DarwinAbiState *state, uint32_t kind, int32_t pid, uint64_t identity) {
+    if (kind == DARWIN_PORT_TASK_NAME && identity) {
+        for (size_t i = 0; i < state->port_slots; ++i) {
+            DarwinPort *port = darwin_port_at(state, i);
+            if (port->kind != kind || !port->send_refs || port->watch_pid != pid ||
+                port->watch_identity != identity) continue;
+            if (port->send_refs == UINT16_MAX) return NULL;
+            ++port->send_refs;
+            return port;
+        }
+    }
+    uint32_t name = darwin_receive_port(state, 0, 0, 0);
+    if (!name) return NULL;
+    DarwinPort *port = darwin_port(state, name);
+    port->kind = kind;
+    port->watch_pid = pid;
+    port->watch_identity = identity;
+    port->send_refs = 1;
+    return port;
+}
+
+static void darwin_task_send_rollback(DarwinPort *port) {
+    if (!--port->send_refs) *port = (DarwinPort){0};
+}
+
 static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwin, uint32_t carrier, DarwinMachPacket *packet,
                                        uint64_t address, uint32_t padded, const uint32_t *trailer) {
     enum { MACH_DEAD = UINT32_MAX };
@@ -2866,24 +2893,23 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
         if ((descriptor.type == MACH_CHANNEL_TASK_NAME || descriptor.type == MACH_CHANNEL_TASK_ID_TOKEN ||
              descriptor.type == MACH_CHANNEL_AUDIT_SESSION) &&
             descriptor.disposition == MACH_MOVE_SEND) {
-            uint32_t name = darwin_receive_port(state, 0, 0, 0);
-            if (!name) {
+            uint32_t kind = descriptor.type == MACH_CHANNEL_AUDIT_SESSION ? DARWIN_PORT_AUDIT_SESSION :
+                            descriptor.type == MACH_CHANNEL_TASK_ID_TOKEN ? DARWIN_PORT_TASK_ID_TOKEN : DARWIN_PORT_TASK_NAME;
+            int32_t pid = (int32_t)descriptor.name;
+            uint64_t identity = 0;
+            if (kind != DARWIN_PORT_AUDIT_SESSION) {
+                KernelProcessTable *table = kernel_cred_table(task->process);
+                KernelPidRecord rec;
+                if (table && !kernel_ptable_darwin_pidinfo(table, task->process->pid, pid, 0, NULL, &rec))
+                    identity = rec.identity;
+            }
+            DarwinPort *tp = darwin_task_send_right(state, kind, pid, identity);
+            if (!tp) {
                 result = DARWIN_KERN_NO_SPACE;
                 break;
             }
-            DarwinPort *tp = darwin_port(state, name);
-            tp->kind = descriptor.type == MACH_CHANNEL_AUDIT_SESSION ? DARWIN_PORT_AUDIT_SESSION :
-                       descriptor.type == MACH_CHANNEL_TASK_ID_TOKEN ? DARWIN_PORT_TASK_ID_TOKEN : DARWIN_PORT_TASK_NAME;
-            tp->watch_pid = (int32_t)descriptor.name;
-            if (tp->kind != DARWIN_PORT_AUDIT_SESSION) {
-                KernelProcessTable *table = kernel_cred_table(task->process);
-                KernelPidRecord rec;
-                if (table && !kernel_ptable_darwin_pidinfo(table, task->process->pid, tp->watch_pid, 0, NULL, &rec))
-                    tp->watch_identity = rec.identity;
-            }
-            tp->send_refs = 1;
-            imported[imports++] = name;
-            descriptor.name = name;
+            imported[imports++] = tp->name;
+            descriptor.name = tp->name;
             descriptor.type = 0;
             memcpy(at, &descriptor, sizeof(descriptor));
             continue;
@@ -4779,22 +4805,18 @@ static int darwin_task_identity_token_rpc(KernelTask *task, const DarwinPort *se
     uint32_t expected = id == 3457 ? sizeof(DarwinMachHeader) : sizeof(DarwinMachIntRequest);
     if (sent != expected || capacity < sizeof(DarwinMachPortReply)) return DARWIN_KERN_INVALID_ARGUMENT;
     int32_t target_pid = server ? server->watch_pid : kernel_getpid(task);
-    uint32_t name = darwin_receive_port(state, 0, 0, 0);
-    if (!name) return DARWIN_KERN_NO_SPACE;
-    DarwinPort *tp = darwin_port(state, name);
-    tp->kind = id == 3457 ? DARWIN_PORT_TASK_ID_TOKEN : DARWIN_PORT_TASK_NAME;
-    tp->watch_pid = target_pid;
-    if (server && server->watch_identity) {
-        tp->watch_identity = server->watch_identity;
-    } else {
+    uint64_t identity = server ? server->watch_identity : 0;
+    if (!identity) {
         KernelProcessTable *table = kernel_cred_table(task->process);
         KernelPidRecord rec;
         if (table && !kernel_ptable_darwin_pidinfo(table, task->process->pid, target_pid, 0, NULL, &rec))
-            tp->watch_identity = rec.identity;
+            identity = rec.identity;
     }
-    tp->send_refs = 1;
-    int result = darwin_port_reply(memory, address, local, name, id + 100);
-    if (result) *tp = (DarwinPort){0};
+    uint32_t kind = id == 3457 ? DARWIN_PORT_TASK_ID_TOKEN : DARWIN_PORT_TASK_NAME;
+    DarwinPort *tp = darwin_task_send_right(state, kind, target_pid, identity);
+    if (!tp) return DARWIN_KERN_NO_SPACE;
+    int result = darwin_port_reply(memory, address, local, tp->name, id + 100);
+    if (result) darwin_task_send_rollback(tp);
     return result;
 }
 
@@ -12042,15 +12064,10 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             result.value = DARWIN_KERN_FAILURE;
             break;
         }
-        uint32_t name = darwin_receive_port(state, 0, 0, 0);
-        if (!name) { result.value = DARWIN_KERN_NO_SPACE; break; }
-        DarwinPort *tp = darwin_port(state, name);
-        tp->kind = DARWIN_PORT_TASK_NAME;
-        tp->watch_pid = target_pid;
-        tp->watch_identity = rec.identity;
-        tp->send_refs = 1;
-        if (guest_copy_out(memory, args[2], &name, sizeof(name))) {
-            *tp = (DarwinPort){0};
+        DarwinPort *tp = darwin_task_send_right(state, DARWIN_PORT_TASK_NAME, target_pid, rec.identity);
+        if (!tp) { result.value = DARWIN_KERN_NO_SPACE; break; }
+        if (guest_copy_out(memory, args[2], &tp->name, sizeof(tp->name))) {
+            darwin_task_send_rollback(tp);
             result.value = DARWIN_KERN_INVALID_ADDRESS;
             break;
         }

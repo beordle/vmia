@@ -158,6 +158,7 @@ runtime/host/darwin/launch.* BGI
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
 tests/elf-runtime/fixtures/darwin_dispatch_read.* I
 tests/elf-runtime/fixtures/darwin_task_threads.* I
+tests/elf-runtime/fixtures/darwin_task_name.c I
 tests/elf-runtime/fixtures/darwin_cs_identity.* I
 tests/elf-runtime/fixtures/darwin_guarded_db.* I
 tests/elf-runtime/fixtures/darwin_channel_wake.c I
@@ -839,6 +840,16 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin guarded SQLite database: passed on macOS and Shadow'
+        if ! {
+            src=$(runtime_target_sources "$runtime" test-darwin-task-name) &&
+            xcrun clang -Wall -Wextra -Werror -O2 "$src" -o "$out/I.task-name" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.task-name"
+        } >"$out/I.task-name.log" 2>&1; then
+            sed 's/^/    /' "$out/I.task-name.log" | tail -n 40
+            fail I "Darwin task name send rights"
+            return
+        fi
+        printf '%s\n' '    Darwin task name send rights: passed on Shadow'
         channel_wake=$out/I.channel-wake
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_channel_wake.c" -o "$channel_wake" &&
