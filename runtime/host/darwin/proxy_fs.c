@@ -1,6 +1,8 @@
 // The launcher's host directories as file systems of the worker's mount table (proxy_fs.h).
 
 #include "proxy_fs.h"
+#include "core/task/sys_cred.h"
+#include "core/fs/dcache.h"
 #include "darwin_file.h"
 #include "../../core/event/kernel_lock.h"
 #include "../posix/host_file.h"
@@ -233,12 +235,30 @@ static void fs_node_release(void *opaque, KernelFsNode node) {
 
 static const KernelFsNode ROOT_NODE = {.handle = (uintptr_t)(intptr_t)-1};
 
+static int proxy_overlay_open_tree(void *opaque, const char *path, uint64_t kflags, KernelOpened *out) {
+    KernelOverlayFs *overlay = opaque;
+    const KernelHostfs *lower = overlay->layers[1].fs;
+    uint64_t generation = kernel_dcache_generation();
+    RootfsReply reply;
+    int fd = -1;
+    if (call(lower->fs, ROOTFS_OVERLAY_OPEN_DIR, ROOT_NODE, path, overlay->device, 1, &reply, &fd))
+        return KERNEL_FS_WALK;
+    if (reply.outcome || fd < 0) {
+        if (fd >= 0) close(fd);
+        return reply.outcome == -LINUX_ENOENT ? -LINUX_ENOENT : KERNEL_FS_WALK;
+    }
+    return kernel_overlayfs_open_lower_dir(overlay, path, generation, (KernelFsNode){.handle = (uintptr_t)fd},
+                                           &reply.stat, kflags, out);
+}
+
 static int proxy_overlay_stat_tree(void *opaque, const char *path, KernelStat *out) {
     const KernelOverlayFs *overlay = opaque;
     const KernelHostfs *lower = overlay->layers[1].fs;
     RootfsReply reply;
-    if (call(lower->fs, ROOTFS_OVERLAY_STAT, ROOT_NODE, path, overlay->device, 0, &reply, NULL) || reply.outcome)
+    int search_all = kernel_cred_overrides(kernel_cred_current());
+    if (call(lower->fs, ROOTFS_OVERLAY_STAT, ROOT_NODE, path, overlay->device, search_all, &reply, NULL))
         return KERNEL_FS_WALK;
+    if (reply.outcome) return reply.outcome;
     *out = reply.stat;
     return 0;
 }
@@ -275,6 +295,16 @@ static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelSta
     return 0;
 }
 
+static int64_t fs_list_small(void *opaque, KernelFsNode dir, void *buffer, size_t capacity) {
+    RootfsReply reply;
+    int error = call(opaque, ROOTFS_LIST_SMALL, dir, "", 0, 0, &reply, NULL);
+    if (error) return error;
+    if ((size_t)reply.outcome > sizeof(reply.records)) return -LINUX_EIO;
+    if ((size_t)reply.outcome > capacity) return -LINUX_EOVERFLOW;
+    memcpy(buffer, reply.records, (size_t)reply.outcome);
+    return reply.outcome;
+}
+
 static int fs_describe_file(void *opaque, const GuestFdResource *file, char *out, size_t cap) {
     if (darwin_file_owner(file) != opaque) return -LINUX_ENOENT;
     return fs_describe(opaque, (KernelFsNode){.handle = file->handle}, out, cap);
@@ -297,6 +327,7 @@ const KernelFsOps proxy_fs_ops = {
     .open_exclusive = fs_open,
     .open_whole = fs_open_whole,
     .lookup = fs_lookup,
+    .list_small = fs_list_small,
     .stat = fs_stat,
     .stat_whole = fs_stat_whole,
     .statfs = fs_statfs,
@@ -528,8 +559,10 @@ int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *in
         }
     }
     if (plan->root_is_host && plan->upper == KERNEL_MOUNT_UPPER_DIR &&
-        !((fs[0].flags | fs[1].flags) & ROOTFS_IMMUTABLE) && !fs[0].is_direct && !fs[1].is_direct)
+        !((fs[0].flags | fs[1].flags) & ROOTFS_IMMUTABLE) && !fs[0].is_direct && !fs[1].is_direct) {
         plan->overlay_stat_tree = proxy_overlay_stat_tree;
+        plan->overlay_open_tree = proxy_overlay_open_tree;
+    }
     return 0;
 }
 

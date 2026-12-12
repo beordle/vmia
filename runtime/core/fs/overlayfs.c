@@ -487,7 +487,7 @@ static int step(KernelOverlayFs *fs, const View *dir, const char *name, unsigned
 // same whiteout, opacity and bottom-inode rules as the regular walker.
 // Validate every component here as well: this path can come over IPC.
 int kernel_overlayfs_stat_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
-                               const char *path, KernelStat *out) {
+                               const char *path, int search_all, KernelStat *out, KernelFsNode *lower_dir) {
     KernelOverlayFs fs = {.layers = {above, below}, .count = 2, .device = device};
     View parent = {.merge = bit(0) | bit(1), .layers = {above.root, below.root}};
     if (has_marker(&fs, 0, above.root, OPAQUE_NAME)) parent.merge = bit(0);
@@ -501,19 +501,30 @@ int kernel_overlayfs_stat_tree(KernelFsLayer above, KernelFsLayer below, uint32_
         memcpy(name, path, len);
         name[len] = 0;
         Found next;
-        if (step(&fs, &parent, name, WANT_NODES | (path[len] ? 0 : LEAF), &next)) break;
+        if (step(&fs, &parent, name, WANT_NODES | (path[len] || lower_dir ? 0 : LEAF), &next)) break;
         found_release(&fs, &held);
         held = next;
-        if (held.layer < 0) break;
+        if (held.layer < 0) {
+            // All visible layers answered, including any whiteout. Only
+            // report this lookup's result, never cache a negative entry.
+            result = -LINUX_ENOENT;
+            break;
+        }
         if (!path[len]) {
-            if (is_directory(&held.status) || is_type(&held.status, MODE_REGULAR)) {
+            if (lower_dir) {
+                if (held.merge != bit(1) || !(held.owned & bit(1))) break;
+                *lower_dir = held.child[1];
+                held.owned &= ~bit(1);
+                *out = held.status;
+                result = 0;
+            } else if (is_directory(&held.status) || is_type(&held.status, MODE_REGULAR)) {
                 fill_stat(&fs, &held, out);
                 result = 0;
             }
             break;
         }
-        // The worker runs the full credential check for any other mode.
-        if (!is_directory(&held.status) || (held.status.mode & 0111) != 0111) break;
+        // Otherwise the worker needs to check search permission per directory.
+        if (!is_directory(&held.status) || (!search_all && (held.status.mode & 0111) != 0111)) break;
         parent.merge = held.merge;
         memcpy(parent.layers, held.child, sizeof(parent.layers));
         path += len + 1;
@@ -1086,9 +1097,9 @@ static int64_t read_directory(void *object, void *buffer, size_t capacity, int b
     while (!error && record) {
         int64_t position = dir->position;
         if (position < 2) {
-            KernelStat status;
-            directory_stat(dir, &status);
-            uint64_t ino = backing ? status.backing_ino : status.ino;
+            // Copy-up and rename preserve the open directory's bottom inode.
+            // Neither synthetic entry needs a fresh stat of the upper layer.
+            uint64_t ino = backing ? dir->status.backing_ino : dir->status.ino;
             record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, ino, position + 1,
                                      KERNEL_DT_DIR, position ? ".." : ".");
         } else if ((uint64_t)(position - 2) < dir->listing.count) {
@@ -1192,10 +1203,11 @@ static OverlayDir *own_directory(const KernelOverlayFs *fs, const GuestFdResourc
     return dir->fs == fs ? dir : NULL;
 }
 
-// Opens directory `found` (with its nodes), entry `at->name` of `at->dir`.
-static int open_directory(KernelOverlayFs *fs, Where *at, Found *found, uint64_t kflags, KernelOpened *out) {
+// Opens directory `found` with its held nodes and original overlay path.
+static int open_directory(KernelOverlayFs *fs, const char *path, uint64_t generation, Found *found,
+                          uint64_t kflags, KernelOpened *out) {
     OverlayDir *dir = calloc(1, sizeof(*dir));
-    if (!dir || !(dir->node = node_from_found(fs, found, at->full, at->generation))) {
+    if (!dir || !(dir->node = node_from_found(fs, found, path, generation))) {
         free(dir);
         return -LINUX_ENOMEM;
     }
@@ -1208,6 +1220,16 @@ static int open_directory(KernelOverlayFs *fs, Where *at, Found *found, uint64_t
 }
 
 // ---- KernelFsOps --------------------------------------------------------------------------------
+
+int kernel_overlayfs_open_lower_dir(KernelOverlayFs *fs, const char *path, uint64_t generation, KernelFsNode node,
+                                    const KernelStat *status, uint64_t kflags, KernelOpened *out) {
+    Found found = {.layer = 1, .status = *status, .merge = bit(1), .bottom = 1,
+                   .bottom_dev = status->dev, .bottom_ino = status->ino,
+                   .nodes = bit(1), .owned = bit(1), .child = {[1] = node}};
+    int error = open_directory(fs, path, generation, &found, kflags, out);
+    found_release(fs, &found);
+    return error;
+}
 
 static int open_entry(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
                       const KernelNewOwner *owner, KernelOpened *out, int exclusive_create) {
@@ -1259,7 +1281,7 @@ static int open_entry(void *instance, KernelFsNode node, const char *path, uint6
     } else if (is_directory(status)) {
         // core/ checked that the caller may (core/fd/sys_file.c, "Permissions").
         if (!path_only && (access != KOPEN_RDONLY || create)) error = -LINUX_EISDIR;
-        else error = open_directory(fs, &at, &found, kflags, out);
+        else error = open_directory(fs, at.full, at.generation, &found, kflags, out);
     } else if (kflags & KOPEN_DIRECTORY) {
         error = -LINUX_ENOTDIR;
     } else {

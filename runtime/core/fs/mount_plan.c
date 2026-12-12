@@ -81,7 +81,10 @@ const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountP
     KernelMount *root = find(files, "/"), *dev = find(files, "/dev");
     if (root) {
         root->fallback = &table->vfs.etc;
-        if (table->overlaid) root->stat_tree = plan->overlay_stat_tree;
+        if (table->overlaid) {
+            root->stat_tree = plan->overlay_stat_tree;
+            root->open_tree = plan->overlay_open_tree;
+        }
     }
     if (dev && plan->devices) {
         if (!plan->devices->fs) plan->devices->fs = root;

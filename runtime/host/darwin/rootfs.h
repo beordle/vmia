@@ -68,7 +68,9 @@ enum RootfsQuery {
     ROOTFS_GETXATTR_FD, // open file node, attribute name and capacity
     ROOTFS_MEASURE_PLATFORM_CODE, // Apple-signed executable from the lower root
     ROOTFS_VERIFY_PLATFORM_TEXT, // lower-root library descriptor, flags = file offset, mode = length
-    ROOTFS_OVERLAY_STAT, // relative to the merged root, flags = overlay device, outcome = 0 or KERNEL_FS_WALK
+    ROOTFS_OVERLAY_STAT, // relative to the merged root, flags = overlay device, mode = search_all
+    ROOTFS_LIST_SMALL, // one-shot listing, in reply.records with byte count in outcome
+    ROOTFS_OVERLAY_OPEN_DIR, // lower-only directory, returns a node as LOOKUP does
     ROOTFS_QUERY_COUNT,
 };
 
@@ -122,6 +124,7 @@ typedef struct {
         uint64_t root_device_status;
         uint64_t xattr_size;
         uint8_t code_digest[SHA256_DIGEST_BYTES];
+        unsigned char records[ROOTFS_PATH_MAX];
         char path[ROOTFS_PATH_MAX]; // READLINK and DESCRIBE, NUL-terminated
         struct {
             int has; // 1 with `owner`, 0 when the file has none

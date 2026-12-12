@@ -112,6 +112,9 @@ typedef struct KernelFsOps {
     // Like lookup, but may omit directory file flags. Only for identity
     // checks or when the caller reads those flags itself. Optional.
     int (*lookup_identity)(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child);
+    // Optional complete getdents64 snapshot for a one-shot directory walk.
+    // Return -LINUX_EOVERFLOW without consuming anything if it does not fit.
+    int64_t (*list_small)(void *fs, KernelFsNode dir, void *buffer, size_t capacity);
     // What core/ may keep of what lookup answers (KernelFsCachePolicy, core/fs/dcache.h). NULL: nothing.
     int (*cache_policy)(void *fs);
     // For KERNEL_FS_CACHE_REVALIDATE: whether entry `name` of `dir` is still the file `cached`

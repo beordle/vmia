@@ -5,6 +5,7 @@
 #include "core/task/cred.h"
 #include "guest_calls.h"
 #include "fs/imagefs.h"
+#include "fs/dcache.h"
 #include "fs/kernfs.h"
 #include "fs/overlayfs.h"
 
@@ -146,7 +147,7 @@ static uint64_t listed_inode(const char *path, const char *name) {
 
 // The server holds only two layers. The middle layer is not part of this view.
 static int tree_stat(const char *path, KernelStat *out) {
-    return kernel_overlayfs_stat_tree(overlay.layers[0], overlay.layers[2], overlay.device, path, out);
+    return kernel_overlayfs_stat_tree(overlay.layers[0], overlay.layers[2], overlay.device, path, 0, out, NULL);
 }
 
 static void test_tree_stat(void) {
@@ -157,6 +158,8 @@ static void test_tree_stat(void) {
     CHECK_EQ(status.dev, overlay.device);
     CHECK(status.file_flags & KERNEL_FILE_BACKING_ID);
     CHECK_EQ(status.mode & KERNEL_S_IFMT, KERNEL_S_IFDIR);
+    CHECK_EQ(tree_stat("bin/unknown", &status), -LINUX_ENOENT);
+    CHECK_EQ(tree_stat("missing/leaf", &status), -LINUX_ENOENT);
     CHECK_EQ(tree_stat("etc/link", &status), KERNEL_FS_WALK);
     CHECK_EQ(tree_stat("etc/link/x", &status), KERNEL_FS_WALK);
     CHECK_EQ(tree_stat("bin/../etc/hosts", &status), KERNEL_FS_WALK);
@@ -167,8 +170,54 @@ static void test_tree_stat(void) {
     CHECK_EQ(make_dir("/upper/locked", 0700), 0);
     make_file("/upper/locked/private", "p");
     CHECK_EQ(tree_stat("locked/private", &status), KERNEL_FS_WALK);
+    CHECK_EQ(tree_stat("locked/missing", &status), KERNEL_FS_WALK);
+    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], overlay.layers[2], overlay.device,
+                                        "locked/private", 1, &status, NULL), 0);
+    CHECK_EQ(status.size, 1);
     CHECK_EQ(unlink_at("/upper/locked/private", 0), 0);
     CHECK_EQ(remove_dir("/upper/locked"), 0);
+}
+
+static void test_tree_directory(void) {
+    KernelOverlayFs two;
+    CHECK_EQ(kernel_overlayfs_init(&two, overlay.layers[0], &overlay.layers[2], 1), 0);
+    KernelStat raw, merged;
+    KernelFsNode node;
+    const char *path = "usr/lib";
+    uint64_t generation = kernel_dcache_generation();
+    int result = kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, path, 1, &raw, &node);
+    CHECK_EQ(result, 0);
+    if (!result) {
+        KernelOpened opened = {0};
+        result = kernel_overlayfs_open_lower_dir(&two, path, generation, node, &raw, KOPEN_DIRECTORY, &opened);
+        CHECK_EQ(result, 0);
+        if (!result) {
+            GuestFdResource *dir = &opened.resource;
+            CHECK_EQ(dir->ops->stat(dir->metadata, &merged), 0);
+            CHECK_EQ(merged.dev, two.device);
+            CHECK_EQ(merged.backing_ino, raw.ino);
+            CHECK_EQ(merged.backing_dev, raw.dev);
+            unsigned char names[256] = {0};
+            uint64_t ino;
+            CHECK(dir->ops->getdents(dir->metadata, names, sizeof(names)) > 0);
+            memcpy(&ino, names, sizeof(ino));
+            CHECK_EQ(ino, merged.ino);
+            CHECK_EQ(dir->ops->lseek(dir->metadata, 0, 0), 0);
+            CHECK(kernel_overlayfs_volume_dirents(dir, names, sizeof(names)) > 0);
+            memcpy(&ino, names, sizeof(ino));
+            CHECK_EQ(ino, raw.ino);
+            kernel_opened_release(&opened);
+        }
+    }
+    CHECK_EQ(make_dir("/upper/usr", 0755), 0);
+    CHECK_EQ(make_dir("/upper/usr/lib", 0755), 0);
+    const char *fallback[] = {"usr/lib", "etc/link", "bin/ls"};
+    for (size_t i = 0; i < sizeof(fallback) / sizeof(fallback[0]); ++i)
+        CHECK_EQ(kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, fallback[i], 1, &raw, &node),
+                 KERNEL_FS_WALK);
+    CHECK_EQ(remove_dir("/upper/usr/lib"), 0);
+    CHECK_EQ(remove_dir("/upper/usr"), 0);
+    kernel_overlayfs_destroy(&two);
 }
 
 static void test_merge(void) {
@@ -290,7 +339,7 @@ static void test_whiteouts(void) {
     CHECK(!strcmp(contents("/bin/ls"), "ls"));
     CHECK_EQ(unlink_at("/bin/ls", 0), 0);
     CHECK(!exists("/bin/ls"));
-    CHECK_EQ(tree_stat("bin/ls", &(KernelStat){0}), KERNEL_FS_WALK);
+    CHECK_EQ(tree_stat("bin/ls", &(KernelStat){0}), -LINUX_ENOENT);
     CHECK(!strcmp(listing("/bin"), ". .. busybox sh "));
     CHECK(exists("/upper/bin/.wh.ls"));
     CHECK_EQ(unlink_at("/bin/ls", 0), -LINUX_ENOENT);
@@ -318,7 +367,7 @@ static void test_directories(void) {
     CHECK(!exists("/etc/dir/x"));
     CHECK(exists("/upper/etc/dir/.wh..wh..opq"));
     make_file("/etc/dir/y", "y");
-    CHECK_EQ(tree_stat("etc/dir/x", &(KernelStat){0}), KERNEL_FS_WALK);
+    CHECK_EQ(tree_stat("etc/dir/x", &(KernelStat){0}), -LINUX_ENOENT);
     CHECK_EQ(tree_stat("etc/dir/y", &(KernelStat){0}), 0);
     CHECK(!strcmp(listing("/etc/dir"), ". .. y "));
     // rmdir of an opaque directory removes its marker with it.
@@ -459,6 +508,7 @@ int main(void) {
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     setup();
     test_tree_stat();
+    test_tree_directory();
     test_merge();
     test_stat();
     test_copy_up();

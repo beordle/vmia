@@ -110,6 +110,7 @@ static int open_resolved_link(const KernelPath *path, uint64_t kflags, uint32_t 
                               KernelOpened *out, KernelFsLink *link) {
     const KernelMount *mount = path->mount;
     *out = (KernelOpened){0};
+    if (path->whole == KERNEL_PATH_OPEN_DIR) return mount->open_tree(mount->fs, path->rest, kflags, out);
     if (path->whole) return mount->ops->open_whole(mount->fs, path->node, path->rest, kflags, out, link);
     if (!mount->ops->open) return -LINUX_ENOENT;
     int error = mount->ops->open(mount->fs, path->node, path->rest, kflags, mode, owner, out);
@@ -138,6 +139,7 @@ static int stat_resource(const GuestFdResource *resource, KernelStat *out) {
 
 static int stat_resolved_link(const KernelPath *path, int nofollow, KernelStat *out, KernelFsLink *link) {
     const KernelMount *mount = path->mount;
+    if (path->whole == KERNEL_PATH_OPEN_DIR) return mount->stat_tree(mount->fs, path->rest, out);
     if (path->whole) return mount->ops->stat_whole(mount->fs, path->node, path->rest, nofollow, out, link);
     if (!mount->ops->stat) return -LINUX_ENOENT;
     int result = mount->ops->stat(mount->fs, path->node, path->rest, nofollow, out);
@@ -552,6 +554,8 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
     if (error) return error;
     // An open that makes nothing may leave a deep path to its file system (KERNEL_PATH_WHOLE).
     unsigned whole = (kflags & KOPEN_CREAT) || path_flags ? 0 : KERNEL_PATH_WHOLE, links = 0;
+    if (whole && (kflags & (KOPEN_DIRECTORY | KOPEN_ACCMODE | KOPEN_TRUNC | KOPEN_PATH)) == KOPEN_DIRECTORY)
+        whole |= KERNEL_PATH_OPEN_DIR;
     KernelPath path;
     KernelFsLink link;
 again:

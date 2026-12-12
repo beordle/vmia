@@ -53,6 +53,7 @@ typedef struct {
     int root_is_host;     // `root` is a host directory, which holds its own /tmp
     KernelMountUpper upper;
     KernelFsLayer upper_dir;
+    KernelTreeOpen overlay_open_tree;
     KernelTreeStat overlay_stat_tree; // optional probe on the assembled overlay
     const KernelMountPlanDir *dirs;
     size_t dir_count;

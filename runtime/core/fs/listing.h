@@ -60,7 +60,7 @@ int64_t kernel_listing_seek(KernelListing *listing, const KernelListingSource *s
                             int whence);
 void kernel_listing_release(KernelListing *listing);
 
-// Every name in directory `dir` of a file system, as a reader of it sees them: the directory opened
+// Every name in directory `dir`, from list_small when the full result fits, else the directory opened
 // (KernelFsOps.open of "" with O_DIRECTORY) and read to its end with getdents, "." and ".." left
 // out. `each` is given each name with its d_ino and d_type; a nonzero return stops the listing and
 // is what this returns. Returns 0, or a negative errno from the file system.

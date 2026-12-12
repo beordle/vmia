@@ -90,8 +90,9 @@ static int fails(KernelFiles *files, int dirfd, const char *path, unsigned flags
 static int counted_stat(void *fs, KernelFsNode dir, const char *name, int nofollow, KernelStat *out) {
     (void)dir;
     (void)nofollow;
-    if (strcmp(name, "leaf")) return -LINUX_ENOENT;
     unsigned *calls = fs;
+    if (!strcmp(name, "gone")) ++*calls;
+    if (strcmp(name, "leaf")) return -LINUX_ENOENT;
     *out = (KernelStat){.mode = KERNEL_S_IFREG | 0644, .ino = ++*calls};
     return 0;
 }
@@ -118,9 +119,19 @@ static void test_leaf_stat(KernelFiles *files) {
 static int counted_tree(void *fs, const char *path, KernelStat *out) {
     unsigned *calls = fs;
     ++*calls;
+    if (!strcmp(path, "gone/missing")) return -LINUX_ENOENT;
     if (strcmp(path, "a/b/leaf")) return KERNEL_FS_WALK;
     *out = (KernelStat){.mode = KERNEL_S_IFREG | 0644, .ino = *calls};
     return 0;
+}
+
+static int counted_open_tree(void *fs, const char *path, uint64_t flags, KernelOpened *out) {
+    (void)path;
+    (void)flags;
+    (void)out;
+    unsigned *calls = fs;
+    ++*calls;
+    return KERNEL_FS_WALK;
 }
 
 static void test_tree_queries(void) {
@@ -135,6 +146,12 @@ static void test_tree_queries(void) {
     CHECK(root);
     if (root) {
         root->stat_tree = counted_tree;
+        root->open_tree = counted_open_tree;
+        KernelPath dir;
+        CHECK_EQ(kernel_path_resolve(&files, KERNEL_AT_FDCWD, "/a//b/dir", KERNEL_PATH_OPEN_DIR, &dir), 0);
+        CHECK_EQ(dir.whole, KERNEL_PATH_OPEN_DIR);
+        CHECK(!strcmp(dir.rest, "a/b/dir"));
+        kernel_path_release(&dir);
         KernelMount fallback = {.prefix = "/etc"};
         root->fallback = &fallback;
         KernelStat st;
@@ -154,9 +171,17 @@ static void test_tree_queries(void) {
             KernelPath path;
             int error = kernel_path_resolve_stat(&files, KERNEL_AT_FDCWD, paths[i], KERNEL_PATH_FOLLOW, &path, &st);
             if (!error) kernel_path_release(&path);
+            error = kernel_path_resolve(&files, KERNEL_AT_FDCWD, paths[i], KERNEL_PATH_OPEN_DIR, &path);
+            if (!error) {
+                CHECK(!path.whole);
+                kernel_path_release(&path);
+            }
             CHECK_EQ(calls, 3);
         }
         root->fallback = NULL;
+        char missing[KERNEL_PATH_MAX] = "/gone/missing";
+        CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, missing, 0, &st, NULL, 0), -LINUX_ENOENT);
+        CHECK_EQ(calls, 4);
     }
     kernel_files_release(&files);
 }

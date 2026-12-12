@@ -297,6 +297,7 @@ typedef struct {
     char scratch[KERNEL_PATH_MAX]; // sub and one more component, to ask the file system about
     char target[KERNEL_PATH_MAX];  // a link's target
     KernelWalk walk;                // what is left of the path
+    int tree_miss;                  // report after the resolved path access check
     int whole;                      // sub is the rest of the path, for open_whole (take_whole)
 } Resolve;
 
@@ -739,11 +740,19 @@ static int take_whole(Resolve *at, const char *name, size_t length, int *trailin
 // the rest of the path to the file system ("Whole paths" above). Its guest path must be known, from
 // the root the whole instance sees (no chroot), for a link at the end to be followed from it
 // (kernel_path_relink).
-static int may_take_whole(const Resolve *at, unsigned flags) {
-    return (flags & KERNEL_PATH_WHOLE) && at->mount->ops->open_whole && at->mount->ops->stat_whole && !at->lexical &&
-           (at->policy == KERNEL_FS_CACHE_NONE || at->policy == KERNEL_FS_CACHE_REVALIDATE) && !at->sub[0] &&
-           at->absolute[0] == '/' && !at->files->root.mount &&
-           kernel_cred_overrides(kernel_cred_current());
+static unsigned whole_operation(const Resolve *at, unsigned flags) {
+    if (!(flags & (KERNEL_PATH_WHOLE | KERNEL_PATH_OPEN_DIR)) || at->lexical || at->sub[0] ||
+        at->absolute[0] != '/' || at->files->root.mount ||
+        (at->policy != KERNEL_FS_CACHE_NONE && at->policy != KERNEL_FS_CACHE_REVALIDATE))
+        return 0;
+    unsigned op;
+    if ((flags & KERNEL_PATH_WHOLE) && at->mount->ops->open_whole && at->mount->ops->stat_whole)
+        op = KERNEL_PATH_WHOLE;
+    else if ((flags & KERNEL_PATH_OPEN_DIR) && at->mount->open_tree && at->mount->stat_tree &&
+             at_mount_root(at) && at->absolute_length == 1 && !at->walk.last)
+        op = KERNEL_PATH_OPEN_DIR;
+    else return 0;
+    return kernel_cred_overrides(kernel_cred_current()) ? op : 0;
 }
 
 int kernel_path_relink(const KernelPath *path, const KernelFsLink *link, char *out) {
@@ -805,14 +814,16 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         }
         // A server holding both layers can do a metadata walk locally.
         // Keep take_whole's mount, fallback and dot-component exclusions.
-        // On a miss restore the candidate and let the normal walk decide.
+        // On an inconclusive probe restore the candidate and walk normally.
         if (leaf && !last && !at->lexical && at->mount->stat_tree && !at->files->root.mount &&
             at_mount_root(at) && at->absolute_length == 1 && at->policy <= KERNEL_FS_CACHE_REVALIDATE) {
             int ends_in_slash = *trailing;
             if (take_whole(at, name, at->walk.length, &ends_in_slash)) {
                 KernelStat status;
-                if (!at->mount->stat_tree(at->mount->fs, at->sub, &status)) {
-                    *leaf = status;
+                int result = at->mount->stat_tree(at->mount->fs, at->sub, &status);
+                if (!result || result == -LINUX_ENOENT) {
+                    if (!result) *leaf = status;
+                    else at->tree_miss = 1;
                     *trailing = ends_in_slash;
                     return 0;
                 }
@@ -820,8 +831,9 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
                 at->absolute[at->candidate_length] = 0;
             }
         }
-        if (may_take_whole(at, flags) && take_whole(at, name, at->walk.length, trailing)) {
-            at->whole = 1;
+        unsigned op = whole_operation(at, flags);
+        if (op && take_whole(at, name, at->walk.length, trailing)) {
+            at->whole = op;
             return 0;
         }
         int follow = !last || (flags & KERNEL_PATH_FOLLOW) || (slash && !(flags & KERNEL_PATH_ENTRY));
@@ -943,6 +955,7 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
     at->here = (ResolveLevel){0};
     at->depth = 0;
     at->whole = 0;
+    at->tree_miss = 0;
     at->sub[0] = at->absolute[0] = 0;
     at->absolute_length = 0;
     int error = 0;
@@ -974,6 +987,7 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
     if (!error && task && task->process)
         error = kernel_ptable_darwin_container_access(kernel_cred_table(task->process), task->process->pid,
                                                       kernel_task_cred(task)->euid, at->absolute);
+    if (!error && at->tree_miss) error = -LINUX_ENOENT;
     if (!error && absolute) {
         if (at->absolute_length >= cap) error = -LINUX_ENAMETOOLONG;
         else memcpy(absolute, at->absolute, at->absolute_length + 1);

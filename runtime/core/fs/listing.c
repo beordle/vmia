@@ -108,6 +108,26 @@ void kernel_listing_release(KernelListing *listing) {
     *listing = (KernelListing){0};
 }
 
+static int list_records(const unsigned char *buffer, size_t length,
+                        int (*each)(void *, const char *, uint64_t, uint8_t), void *context) {
+    for (size_t offset = 0; offset < length;) {
+        const unsigned char *record = buffer + offset;
+        if (length - offset <= RECORD_HEADER) return -LINUX_EIO;
+        uint16_t size = record_length(record);
+        if (size <= RECORD_HEADER || size > length - offset) return -LINUX_EIO;
+        const char *name = (const char *)record + RECORD_HEADER;
+        if (!memchr(name, 0, size - RECORD_HEADER)) return -LINUX_EIO;
+        if (strcmp(name, ".") && strcmp(name, "..")) {
+            uint64_t ino;
+            memcpy(&ino, record, sizeof(ino));
+            int error = each(context, name, ino, record[18]);
+            if (error) return error;
+        }
+        offset += size;
+    }
+    return 0;
+}
+
 int kernel_fs_list_open(const GuestFdResource *directory,
                         int (*each)(void *context, const char *name, uint64_t ino, uint8_t type), void *context) {
     if (!directory->ops || !directory->ops->getdents) return -LINUX_ENOTDIR;
@@ -120,16 +140,7 @@ int kernel_fs_list_open(const GuestFdResource *directory,
             error = (int)length;
             break;
         }
-        for (int64_t offset = 0; !error && offset < length;) {
-            const unsigned char *record = buffer + offset;
-            uint64_t ino;
-            uint16_t size = record_length(record);
-            memcpy(&ino, record, sizeof(ino));
-            const char *name = (const char *)record + RECORD_HEADER;
-            offset += size;
-            if (size <= RECORD_HEADER || offset > length) error = -LINUX_EIO;
-            else if (strcmp(name, ".") && strcmp(name, "..")) error = each(context, name, ino, record[18]);
-        }
+        error = list_records(buffer, (size_t)length, each, context);
     }
     free(buffer);
     return error;
@@ -137,6 +148,13 @@ int kernel_fs_list_open(const GuestFdResource *directory,
 
 int kernel_fs_list(const KernelFsOps *ops, void *fs, KernelFsNode dir,
                    int (*each)(void *context, const char *name, uint64_t ino, uint8_t type), void *context) {
+    if (ops->list_small) {
+        unsigned char records[KERNEL_PATH_MAX];
+        int64_t length = ops->list_small(fs, dir, records, sizeof(records));
+        if (length > (int64_t)sizeof(records)) return -LINUX_EIO;
+        if (length >= 0) return list_records(records, (size_t)length, each, context);
+        if (length != -LINUX_EOVERFLOW) return (int)length;
+    }
     KernelOpened opened = {0};
     int error = ops->open(fs, dir, "", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, NULL, &opened);
     if (error) return error;
