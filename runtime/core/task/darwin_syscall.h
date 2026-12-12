@@ -144,6 +144,12 @@ typedef struct {
     uint64_t extended_flags;
 } DarwinFileVolume;
 
+enum {
+    DARWIN_SERVICE_FLAG_NONE = 0,
+    DARWIN_SERVICE_FLAG_WRITABLE_MEM = 1u << 0, // memory entries returned by this service may map RW
+    DARWIN_SERVICE_FLAG_GRAPHICS = 1u << 1,     // graphics-capable external service
+};
+
 typedef struct {
     int64_t (*spawn)(struct KernelTask *task, const DarwinSpawnRequest *request);
     void (*coalition_write_limit_exceeded)(uint64_t id, uint64_t threshold_bytes);
@@ -166,14 +172,16 @@ typedef struct {
     int64_t (*map_shared_object)(const struct MmSource *source, uint64_t offset, uint64_t size, unsigned protection);
     void (*unlock_before_wait)(void);
     void (*lock_after_wait)(void);
-    // Optional service transport. VMIA owns guest Mach names, rights, queues, and wakeups.
-    int (*display_service_lookup)(enum DarwinDisplayService service, uint32_t *endpoint);
-    int (*windowserver_connect)(uint32_t server, uint32_t *endpoint);
-    int (*display_exchange)(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity, uint32_t options);
-    void (*display_discard)(void *message);
-    int (*display_receiver_open)(uint32_t name, uint32_t *endpoint, uintptr_t *receiver);
-    int (*display_receiver_adopt)(uint32_t name, uint32_t endpoint, uintptr_t *receiver);
-    void (*display_receiver_close)(uintptr_t receiver);
+    // Optional external Mach service transport (host bridge in host/darwin/ or built-in
+    // compositor in display/). core/ owns guest Mach names, rights, queues, and wakeups and
+    // stays agnostic to display protocols.
+    int (*service_lookup)(const char *name, uint32_t *endpoint, uint32_t *flags);
+    int (*service_has_graphics)(void);
+    int (*service_exchange)(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity, uint32_t options);
+    void (*service_discard)(void *message);
+    int (*service_receiver_open)(uint32_t name, uint32_t *endpoint, uintptr_t *receiver);
+    int (*service_receiver_adopt)(uint32_t name, uint32_t endpoint, uintptr_t *receiver);
+    void (*service_receiver_close)(uintptr_t receiver);
     int (*map_memory_entry)(uint32_t endpoint, uint64_t address, uint64_t size, uint64_t offset,
                               uint32_t protection, uint32_t maximum);
     int (*reserve_guard_at)(const GuestMemory *memory, uint64_t address, uint64_t size); // exact, with no replacement
@@ -226,7 +234,7 @@ typedef struct {
     uint64_t timer_expiration;
     int64_t timer_deadline;
     uintptr_t receiver;
-    enum DarwinDisplayService service;
+    uint32_t service_flags;
     uint16_t iokit_object;
     uint32_t iokit_matches, iokit_remaining;
     uint32_t framebuffer_completed_swap, framebuffer_pending_swap;
