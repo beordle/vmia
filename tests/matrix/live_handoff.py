@@ -94,8 +94,9 @@ def send(stream, data):
 def relay(src, dst):
     import handoff
     header = src.readline(160)
-    check(len(header.split()) == 3, "peer did not supply a snapshot header")
-    _, size, _ = header.split()
+    check(len(header.split()) == 4, "peer did not supply a snapshot header")
+    _, size, _, _ = header.split()
+    print("handoff payload", int(size), header.split()[3].decode("ascii"), file=sys.stderr, flush=True)
     send(dst, header)
     handoff.copy_cut(src, dst, int(size))
     dst.flush()
@@ -118,7 +119,7 @@ def endpoint(action):
             return 0
         if action == "send":
             send(peer, b"send\n")
-            send(peer, src.readline(32))
+            send(peer, src.readline(128))
             if Path("mode").read_text() == "source-drop":
                 # A whole cut proves the remote source is frozen. Disconnect
                 # before the authority receives it or sends a retirement.
@@ -175,13 +176,14 @@ def endpoint(action):
 def serve(peer, mode):
     import handoff
     cmd = [sys.executable, TOOL, "send" if mode == "send" else "receive", "--vmia", PUBLIC / "vmia.exe"]
+    cmd += ["--cache", Path("active-bases").absolute()]
     if mode != "send":
         cmd += ["--root", PACK, "--timings"]
         if mode == "lazy":
             cmd.append("--lazy")
     with handoff.child(cmd) as worker:
         if mode == "send":
-            send(worker.stdin, peer.readline(32))
+            send(worker.stdin, peer.readline(128))
             relay(worker.stdout, peer)
             if peer.read(1) == b"C":
                 handoff.retire(worker)

@@ -737,7 +737,60 @@ int kernel_imagefs_open(KernelImageFs *fs, const KernelImageSource *source) {
     return error ? refuse(fs, error) : 0;
 }
 
+// A bounded accelerator, never an identity check. Sample across each page for the
+// first probe and compare every byte before emitting a reference. Collisions,
+// allocation failure and unindexed pages simply take the normal snapshot path.
+enum { IMAGE_PAGE = 4096, PAGE_PROBES = 8, MAX_PAGE_SLOTS = 1 << 20 };
+
+static size_t page_hash(const unsigned char *data) {
+    uint64_t h = 0;
+    for (size_t i = 0; i < IMAGE_PAGE; i += 256) {
+        uint64_t word;
+        memcpy(&word, data + i, sizeof(word));
+        h = (h ^ word) * UINT64_C(0x9e3779b97f4a7c15);
+    }
+    return (size_t)(h ^ (h >> 32));
+}
+
+void kernel_imagefs_index_pages(KernelImageFs *fs) {
+    if (!fs->pinned || !fs->source.bytes || fs->page_offsets || fs->size < IMAGE_PAGE) return;
+    size_t slots = 16;
+    while (slots < fs->size / IMAGE_PAGE * 2 && slots < MAX_PAGE_SLOTS) slots *= 2;
+    fs->page_offsets = calloc(slots, sizeof(size_t));
+    if (!fs->page_offsets) return;
+    fs->page_slots = slots;
+    // Bound indexing work even for images with overlapping file records.
+    size_t budget = slots / 2;
+    for (size_t i = 0; i < fs->count && budget; ++i) {
+        Record file = record_at(fs, i);
+        if (!is_type(file.mode, MODE_REGULAR)) continue;
+        for (size_t j = 0; j < file.length / IMAGE_PAGE && budget; ++j, --budget) {
+            size_t at = (size_t)file.offset + j * IMAGE_PAGE;
+            const unsigned char *page = fs->source.bytes + at;
+            size_t h = page_hash(page);
+            for (size_t k = 0; k < PAGE_PROBES; ++k) {
+                size_t *slot = &fs->page_offsets[(h + k) & (slots - 1)];
+                if (!*slot) { *slot = at; break; }
+                if (!memcmp(fs->source.bytes + *slot, page, IMAGE_PAGE)) break;
+            }
+        }
+    }
+}
+
+size_t kernel_imagefs_match_page(const KernelImageFs *fs, const void *data, size_t size) {
+    if (!fs || !fs->pinned || !fs->page_slots || size != IMAGE_PAGE) return 0;
+    size_t h = page_hash(data);
+    for (size_t k = 0; k < PAGE_PROBES; ++k) {
+        size_t at = fs->page_offsets[(h + k) & (fs->page_slots - 1)];
+        if (!at || !memcmp(fs->source.bytes + at, data, size)) return at;
+    }
+    return 0;
+}
+
 void kernel_imagefs_destroy(KernelImageFs *fs) {
+    free(fs->page_offsets);
+    fs->page_offsets = NULL;
+    fs->page_slots = 0;
     kernel_indexfs_destroy(&fs->index);
     free(fs->copy);
     fs->copy = NULL;

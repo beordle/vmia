@@ -766,10 +766,19 @@ static int save_base_ref_intern(SaveBaseRefTable *table, SnapshotWriter *out,
     return out->error;
 }
 
+static void put_pack_run(SnapshotWriter *out, uint64_t start, uint64_t offset, uint64_t length) {
+    begin_section(out, SNAPSHOT_PACK_PAGES);
+    snapshot_put_u64(out, start);
+    snapshot_put_u64(out, offset);
+    snapshot_put_u64(out, length);
+    snapshot_end(out);
+}
+
 // The contents of one mapping, as runs of pages that are not zero. Pages the host says were never
 // touched are not read at all; an unreadable mapping is made readable meanwhile. When `filter_tier`
 // >= 0 and `save->heat` is set, only pages whose heat tier equals `filter_tier` are emitted.
-static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion region, int filter_tier,
+static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, SnapshotWriter *main_stream,
+                                GuestRegion region, int filter_tier,
                                 uint64_t *emitted_pages, SaveBaseRefTable *base_refs,
                                 const DarwinCacheBacking *rw_cache) {
     unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
@@ -806,6 +815,8 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, G
             run_cap_pages = 0;
         }
     }
+    const KernelImageFs *image = save->process->instance ? save->process->instance->root_image : NULL;
+    uint64_t pack_start = 0, pack_offset = 0, pack_length = 0;
     uint64_t run_start = 0;
     uint64_t run_pages = 0;
     for (uint64_t chunk = 0; chunk < pages && !error; chunk += UNTOUCHED_CHUNK) {
@@ -920,6 +931,21 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, G
                     zero = all_zero(contents, page);
                 }
             }
+            // Keep pack runs outside the optional cold blob. Lazy readers skip that blob
+            // using its TOC, but must install these local bytes before protecting memory.
+            size_t offset = !zero && run_cap_pages ? kernel_imagefs_match_page(image, contents, page) : 0;
+            if (pack_length && (!offset || offset != pack_offset + pack_length)) {
+                put_pack_run(main_stream, pack_start, pack_offset, pack_length);
+                pack_length = 0;
+            }
+            if (offset) {
+                if (!pack_length) {
+                    pack_start = address;
+                    pack_offset = offset;
+                }
+                pack_length += page;
+                zero = 1; // flush any preceding literal run
+            }
             if (run_cap_pages) {
                 if (!zero) {
                     if (!run_pages) run_start = address;
@@ -967,6 +993,8 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, G
             }
         }
     }
+    if (!error && pack_length) put_pack_run(main_stream, pack_start, pack_offset, pack_length);
+    if (!error) error = main_stream->error;
     if (opened) {
         int restored = space->host->protect(space, region.start.value, region.size, access);
         if (!error) error = restored;
@@ -1394,7 +1422,7 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, con
         }
         snapshot_end(out);
         if (item->has_pages && !tier_save->heat) {
-            int error = put_pages_tier_delta(save, out, region, -1, NULL, base_refs_ptr,
+            int error = put_pages_tier_delta(save, out, out, region, -1, NULL, base_refs_ptr,
                                              item->kind == REGION_RW_FILE_REBASED ? item->ro_cache : NULL);
             if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx",
                                    (unsigned long long)region.start.value);
@@ -1418,7 +1446,7 @@ static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, Memor
         for (size_t i = 0; i < plan->item_count; ++i) {
             const PlannedRegion *item = &plan->items[i];
             if (!item->has_pages) continue;
-            error = put_pages_tier_delta(tier_save, dst, item->region, tier, &tier_pages, base_refs_ptr,
+            error = put_pages_tier_delta(tier_save, dst, out, item->region, tier, &tier_pages, base_refs_ptr,
                                          item->kind == REGION_RW_FILE_REBASED ? item->ro_cache : NULL);
             if (error) {
                 FAIL(save, error, "cannot read guest memory at 0x%llx",
@@ -2040,6 +2068,7 @@ typedef struct {
         void *handle;
         void (*close)(void *handle);
     } eager_bases[SNAPSHOT_LAZY_MAX_BASES];
+    bool pinned_root;
     bool rebound[KERNEL_MOUNT_MAX];
     char root_path[KERNEL_PATH_MAX]; // deferred chroot path, applied after all files are reopened
     LazyTocEntry *lazy_toc;
@@ -2112,7 +2141,7 @@ static uint64_t shared_run_end(const SnapshotReader *stream, uint64_t end) {
     SnapshotReader ahead = *stream, in;
     uint32_t type, flags;
     while (snapshot_next(&ahead, &type, &flags, &in) > 0) {
-        if (type == SNAPSHOT_PAGES || type == SNAPSHOT_PAGES_COMPRESSED) continue;
+        if (type == SNAPSHOT_PAGES || type == SNAPSHOT_PAGES_COMPRESSED || type == SNAPSHOT_PACK_PAGES) continue;
         if (type != SNAPSHOT_REGION) break;
         uint64_t start = snapshot_get_u64(&in), size = snapshot_get_u64(&in);
         uint32_t permissions = snapshot_get_u32(&in);
@@ -2507,6 +2536,27 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
     return 0;
 }
 
+static int restore_pack_pages(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version,
+                              SnapshotReader *in) {
+    (void)version;
+    uint64_t start = snapshot_get_u64(in), offset = snapshot_get_u64(in), length = snapshot_get_u64(in);
+    GuestMemory *memory = restore->memory->memory;
+    const Instance *instance = restore->process->instance;
+    const KernelImageFs *image = instance ? instance->root_image : NULL;
+    if (in->error || snapshot_more(in) || !state->pinned_root || !image || !image->pinned ||
+        !image->source.bytes || !length || start % memory->page_size || length % memory->page_size ||
+        offset > image->size || length > image->size - offset)
+        return FAIL(restore, -LINUX_EINVAL, "invalid pinned pack page reference");
+    for (size_t i = 0; i < state->region_count; ++i) {
+        GuestRegion region = state->regions[i];
+        if (start < region.start.value || length > region.size || start - region.start.value > region.size - length ||
+            !(region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC))) continue;
+        guest_memory_write(memory, start, image->source.bytes + offset, (size_t)length);
+        return 0;
+    }
+    return FAIL(restore, -LINUX_EINVAL, "pack pages outside restored memory");
+}
+
 static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)version;
     uint64_t start = snapshot_get_u64(in);
@@ -2786,6 +2836,8 @@ static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, ui
                 return FAIL(restore, -LINUX_ENODEV, "%s is another %s file system here (%s, the snapshot's is %s)",
                             prefix, recorded.kind, here.identity, recorded.identity);
             state->rebound[i] = true;
+        } else if (!strcmp(prefix, "/") && recorded.pack == KERNEL_PACK_PINNED_SHA256) {
+            state->pinned_root = true;
         }
         return 0;
     }
@@ -3464,6 +3516,7 @@ static const struct {
     {SNAPSHOT_CLOCK, 0, "clock", restore_clock},
     {SNAPSHOT_REGION, 0, "region", restore_region},
     {SNAPSHOT_PAGES, 0, "pages", restore_pages},
+    {SNAPSHOT_PACK_PAGES, 0, "pinned pack pages", restore_pack_pages},
     {SNAPSHOT_PAGES_COMPRESSED, 0, "compressed pages", restore_pages_compressed},
     {SNAPSHOT_BASE_REF, 0, "base reference", restore_base_ref},
     {SNAPSHOT_PAGE_REF, 0, "page reference", restore_page_ref},

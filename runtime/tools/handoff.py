@@ -14,6 +14,7 @@ from pathlib import Path
 import secrets
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -95,6 +96,15 @@ class Authority:
         head = self.head()
         require(head["revision"] == revision and head["phase"] == phase, "stale revision or wrong phase")
         return head
+
+    def previous(self, owner):
+        row = self.db.execute("SELECT attempt,snapshot FROM receipt WHERE target=? AND phase='granted'",
+                              (owner,)).fetchone()
+        if row:
+            data = cached_cut(self.directory / (row["attempt"] + ".snap"), row["snapshot"])
+            if data:
+                return row["snapshot"], data
+        return "-", b""
 
     def reserve(self, revision, attempt, endpoint):
         # Claim the revision before contacting the source. Even a second
@@ -201,20 +211,137 @@ def copy_cut(source, dest, length):
         length -= len(block)
 
 
-def transmit(path, stream, owner, sha):
-    send(stream, f"{owner} {path.stat().st_size} {sha}\n".encode())
+# Only the remote source and the authority share the last *granted* cut.
+# Compare stored runs, so neither end has to decompress or regenerate LZ4.
+# Bound both the temporary buffers and the number of references per delta.
+DELTA_LIMIT = 64 << 20
+MAX_RUNS = 65536
+SPAN = struct.Struct("<II")  # base offset plus one (zero for literal), length
+
+
+def stored_runs(data):
+    def walk(pos, end, depth):
+        if depth > 2 or pos + 16 > end or data[pos:pos+16] != struct.pack("<8sII", b"VMIASNAP", 2, 0):
+            return
+        pos += 16
+        while pos + 16 <= end:
+            kind, _, length = struct.unpack_from("<IIQ", data, pos)
+            start = pos + 16
+            pos = start + length
+            if pos > end or not kind:
+                return
+            if kind in (16, 27):  # session member with pid prefix, cold stream
+                yield from walk(start + (4 if kind == 16 else 0), pos, depth + 1)
+            elif kind in (4, 22) and length > 64:  # raw or compressed page run
+                yield start, pos
+    yield from walk(0, len(data), 0)
+
+
+def make_delta(data, base):
+    if not base or not 0 < len(data) <= DELTA_LIMIT or len(base) > DELTA_LIMIT:
+        return None
+    index = {}
+    for start, end in stored_runs(base):
+        if len(index) >= MAX_RUNS:
+            break
+        index.setdefault(base[start:end], start)
+    patch = bytearray(struct.pack("<I", len(data)))
+    cursor = 0
+    for n, (start, end) in enumerate(stored_runs(data)):
+        if n >= MAX_RUNS:
+            break
+        offset = index.get(data[start:end])
+        if offset is None:
+            continue
+        patch.extend(SPAN.pack(0, start - cursor))
+        patch.extend(data[cursor:start])
+        patch.extend(SPAN.pack(offset + 1, end - start))
+        cursor = end
+    if not cursor or len(patch) + SPAN.size + len(data) - cursor >= len(data):
+        return None
+    if cursor < len(data):
+        patch.extend(SPAN.pack(0, len(data) - cursor))
+        patch.extend(data[cursor:])
+    return patch
+
+
+def apply_delta(patch, base, dest):
+    require(base and 4 < len(patch) <= DELTA_LIMIT, "missing base or invalid patch")
+    remaining, = struct.unpack_from("<I", patch)
+    require(len(patch) < remaining <= DELTA_LIMIT, "invalid reconstructed length")
+    pos = 4
+    while pos < len(patch):
+        require(pos + SPAN.size <= len(patch), "short span")
+        ref, length = SPAN.unpack_from(patch, pos)
+        pos += SPAN.size
+        require(0 < length <= remaining, "invalid span length")
+        if ref:
+            require(ref - 1 + length <= len(base), "invalid base offset")
+            dest.write(base[ref-1:ref-1+length])
+        else:
+            require(pos + length <= len(patch), "short literal")
+            dest.write(patch[pos:pos+length])
+            pos += length
+        remaining -= length
+    require(not remaining, "short reconstructed snapshot")
+
+
+def cached_cut(path, expected):
+    try:
+        if path and expected != "-" and 0 < path.stat().st_size <= DELTA_LIMIT:
+            with path.open("rb") as stream:
+                data = stream.read(DELTA_LIMIT + 1)
+            if len(data) <= DELTA_LIMIT and hashlib.sha256(data).hexdigest() == expected:
+                return data
+    except OSError:
+        pass  # A missing or evicted cache only changes the byte count.
+    return b""
+
+
+def transmit(path, stream, owner, sha, base=b""):
+    size = path.stat().st_size
+    patch = make_delta(path.read_bytes(), base) if base and size <= DELTA_LIMIT else None
+    if patch:
+        send(stream, f"{owner} {len(patch)} {sha} delta\n".encode())
+        send(stream, patch)
+        return len(patch)
+    send(stream, f"{owner} {size} {sha} full\n".encode())
     with path.open("rb") as src:
         shutil.copyfileobj(src, stream, 1 << 20)
     stream.flush()
+    return size
 
 
-def receive(stream, path):
-    owner, size, sha = stream.readline(160).decode("ascii").split()
+def receive(stream, path, base=b""):
+    owner, size, sha, mode = stream.readline(160).decode("ascii").split()
+    size = int(size)
     require(owner.isalnum() and len(owner) == 25 and len(sha) == 64, "bad offer")
     with path.open("xb") as dest:
-        copy_cut(stream, dest, int(size))
+        if mode == "delta":
+            require(base and 0 < size <= DELTA_LIMIT, "unexpected delta")
+            patch = stream.read(size)
+            require(len(patch) == size, "short delta")
+            apply_delta(patch, base, dest)
+        else:
+            require(mode == "full", "unknown encoding")
+            copy_cut(stream, dest, size)
     require(digest(path) == sha, "snapshot digest mismatch")
-    return owner, sha
+    return owner, sha, size
+
+
+@contextlib.contextmanager
+def agent_directory(cache, owner):
+    if not cache:
+        with tempfile.TemporaryDirectory() as work:
+            yield Path(work)
+        return
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = cache / owner
+    directory.mkdir(mode=0o700)
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 def restore(args, owner, path):
@@ -239,6 +366,7 @@ def run_target(target, timing=None):
 
         # All timestamps belong to the authority machine, including remote cuts.
         report = {
+            "sent_bytes": timing.get("sent", 0), "received_bytes": timing.get("received", 0),
             "snapshot_bytes": timing["size"], "request_ns": timing["request"], "grant_ns": timing["grant"],
             "prepare_ms": elapsed("prepare", "request"),
             "request_to_cut_ms": elapsed("request", "cut"),
@@ -265,23 +393,26 @@ def run_target(target, timing=None):
 
 
 def agent(args):
-    # A wrapper at each endpoint supplies paths and flags locally. No remote
-    # input is interpreted as a path, shell fragment or additional option.
+    # A private cache, if configured, is scoped to one physical instance.
     inp, out = sys.stdin.buffer, sys.stdout.buffer
-    with tempfile.TemporaryDirectory() as work:
-        path = Path(work) / "cut.snap"
-        owner = inp.readline(32).decode("ascii").strip()
-        require(owner.isalnum() and len(owner) == 25, "invalid instance")
-        if args.action == "send":
+    sending = args.action == "send"
+    fields = inp.readline(128).decode("ascii").split()
+    require(len(fields) == (2 if sending else 1), "invalid agent request")
+    owner = fields[0]
+    require(owner.isalnum() and len(owner) == 25, "invalid instance")
+    with agent_directory(None if sending else args.cache, owner) as work:
+        path = work / "cut.snap"
+        if sending:
+            base = cached_cut(args.cache / owner / "cut.snap", fields[1]) if args.cache else b""
             with child([args.vmia, "snapshot", "--hold", owner, path]) as source:
                 expect(source.stdout, b"FROZEN\n")
-                transmit(path, out, owner, digest(path))
+                transmit(path, out, owner, digest(path), base)
                 require(inp.read(1) == b"C", "transfer cancelled")
                 retire(source)
                 return 0
         with child(restore(args, owner, path)) as target:
             send(out, pinned(target))
-            offered, sha = receive(inp, path)
+            offered, sha, _ = receive(inp, path)
             require(offered == owner, "wrong target")
             staging = time.monotonic_ns()
             send(target.stdin, sha.encode("ascii"))
@@ -317,7 +448,9 @@ def activate(auth, target, instance, cut, path, source=None, timing=None):
     if timing:
         timing["stage"] = time.monotonic_ns()
     if cut["endpoint"]:
-        transmit(path, target.stdin, instance, cut["snapshot"])
+        sent = transmit(path, target.stdin, instance, cut["snapshot"])
+        if timing:
+            timing["sent"] = sent
     else:
         send(target.stdin, cut["snapshot"].encode("ascii"))
     expect(target.stdout, b"READY\n")
@@ -358,16 +491,20 @@ def move(auth, args):
         instance = auth.receipt(attempt)["target"]
         with prepare(args, args.to, instance, path, head["pack"]) as target:
             require(auth.receipt(attempt)["phase"] == "preparing", "transfer cancelled during preparation")
+            previous, base = auth.previous(owner) if endpoint else ("-", b"")
+            received = 0
             start = time.monotonic_ns()
             with child(cmd) as source:
                 if endpoint:
-                    send(source.stdin, (owner + "\n").encode())
-                    sender, sha = receive(source.stdout, path)
+                    send(source.stdin, f"{owner} {previous}\n".encode())
+                    sender, sha, received = receive(source.stdout, path, base)
+                    del base
                     require(sender == owner, "wrong sender")
                 else:
                     expect(source.stdout, b"FROZEN\n")
                     sha = digest(path)
-                timing = dict(prepare=preparing, request=start, cut=time.monotonic_ns()) if args.timings else None
+                timing = dict(prepare=preparing, request=start, cut=time.monotonic_ns(),
+                              received=received) if args.timings else None
                 durable(path)
                 cut = auth.bind(attempt, sha)
                 return activate(auth, target, instance, cut, path, source, timing)
@@ -394,6 +531,8 @@ def main():
         if name == "run":
             p.add_argument("--cpu", help="guest CPU baseline supported on both hosts")
             p.add_argument("program", nargs="+")
+        if name in ("send", "receive"):
+            p.add_argument("--cache", type=Path, help="private directory for this endpoint's active bases")
         if name in ("move", "receive"):
             p.add_argument("--timings", action="store_true", help="report handoff timings on stderr")
         if name == "move":
