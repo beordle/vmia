@@ -122,7 +122,10 @@ typedef struct {
 // Pointer-free records shared by every process in the instance. IDs are table indices plus one.
 typedef struct {
     _Atomic uint32_t lock, active;
-    KernelWakePoint changed;
+    // A wait point outlives the endpoint occupying its slot. A close/reopen
+    // can race the unlocked wake, so never reset its sequence or watch bits.
+    KernelWakePoint changed[KERNEL_BINDER_PROCS];
+    uint64_t wake_pending[(KERNEL_BINDER_PROCS + 63) / 64];
     uint64_t sequence;
     uint32_t managers[KERNEL_BINDER_DOMAINS];
     uint32_t manager_uids[KERNEL_BINDER_DOMAINS];

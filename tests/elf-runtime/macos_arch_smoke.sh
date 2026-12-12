@@ -54,6 +54,14 @@ check_arm64() {
     "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror -pthread \
         "$root/tests/android/mount_namespace.c" -o "$out/mount-namespace" || return
     "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:immutable" /mount-namespace || return
+    # The only vCPU has to give the FUSE daemon a turn while the caller is
+    # still inside statfs. A second vCPU can conceal a scheduler deadlock.
+    "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror \
+        "$root/tests/linux/fuse.c" -o "$out/fuse" || return
+    mkdir -p "$out/fuse-root/tmp" "$out/fuse-upper" || return
+    cp "$out/fuse" "$out/fuse-root/fuse" || return
+    "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --debug hv-vcpus=1 \
+        --root "$out/fuse-root:ro" --upper "$out/fuse-upper" /fuse bind /tmp || return
 }
 
 arm_status=0

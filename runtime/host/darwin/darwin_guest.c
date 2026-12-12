@@ -1,5 +1,6 @@
 #include "core/net/egress.h"
 #include "core/net/loopback.h"
+#include "core/sched/sched.h"
 #include "host/posix/kernel_thread.h"
 // The macOS worker's guest process (darwin_guest.h): its signals, threads, memory and processes.
 //
@@ -1188,6 +1189,9 @@ int darwin_guest_wait_children(KernelTask *waiter, _Atomic uint32_t *events, uin
             result = -LINUX_EINTR;
             break;
         }
+        // A synchronous channel call (notably FUSE) may be waiting for a
+        // daemon on this same worker pool. The request is already published.
+        kernel_sched_lend_worker(kernel_current);
         darwin_instance_wait_word(events, seen, RECHECK_MS);
         if (!waiter) break;
     }

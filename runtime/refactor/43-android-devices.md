@@ -54,3 +54,17 @@ ARM64 Linux 和 Apple Silicon macOS 的设备测试已通过。ARM64 Linux 使�
 原始镜像在 ARM64 Linux 的 VMIA 中已完成属性区初始化并创建 `/dev/socket/property_service`。macOS 原生 HV 用 4 KiB guest 页，通过了单页权限、固定地址替换、共享映射、多个并行子进程及 exec 地址随机化测试。Apple Silicon 上的 ReDroid 10 ARM64 使用 `zygote64`、软件图形栈及兼容的初始 API 级别配置，在原生 HV 中启动到客体 `getprop sys.boot_completed` 返回 `1`；脚本复读第二次仍为 `1`。可用 `sh tests/android/run_redroid_hv.sh BUILD_DIR/vmia REDROID_ROOTFS` 重现，脚本在 APFS 克隆副本中调整启动属性，并把每次客体 `getprop` 结果写到输出的临时目录。原镜像的 32 位 `app_process32` 在 AArch64 worker 上报 `ENOEXEC`，因此这次验证只启用了 64 位 zygote。当前验证不覆盖 32 位 Android 应用。
 
 图形界面尚未验证成功：实际 `screencap` 得到 720×1280 纯黑图像，用户 0 为 `RUNNING_LOCKED`。ReDroid 10 的 OMX HAL 和 `mediaserver` 都是 32 位 ARM 可执行文件，当前 Apple Silicon HV 的 64 位 guest 路径无法执行。SystemUI 等待 `media.player` 并触发 ANR。启动脚本仅在克隆的 `/system/lib64/android.hardware.media.omx@1.0.so` 中把 `IOmxStore::getService` 的重试参数改为 false，令已有的缺失服务处理返回，避免该等待永久阻塞；这不提供 OMX 或 `media.player`。脚本也在克隆的 vold 中恢复 SIGCHLD 的正常处理，以便 FUSE helper 可以被回收。两处补丁都检查原始指令字节，不能匹配时立即失败；原镜像保持不变。
+
+## Watchdog 与启动复查
+
+Binder 的等待点属于打开的设备端点。事务、回复、对象通知、线程退出后的工作转交、释放单向事务缓冲区都在锁内标记目的端点，解锁后逐一通知。同一轮可以唤醒多个端点。槽位被复用时保留等待点的序号和监听位，读者被唤醒后仍要检查本线程是否可以取得工作。
+
+ReDroid 的 lmkd 缺少压力监控接口时会退出。ActivityManager 每次更新 OOM 优先级都可能在持锁期间重试连接约 3 秒，权限控制器启动时会累积多次等待。4 KiB HV 的驻留内存模型提供 `/proc/pressure/memory`，每个打开文件描述独立注册 some 或 full 阈值，dup 共享注册，重复写入返回 EBUSY。该模型没有 guest 页面回收和交换等待，累计值为零，已注册的监控不会产生压力事件。宿主 CPU 排队不计入内存压力。这里没有建模宿主内存压力、低内存杀进程或带交换的 guest。
+
+使用展开的 ReDroid 10 目录，保留 OCI 层中的空目录、符号链接和权限。非 root 属主通过 VMIA 的 `user.vmia.owner` 记录，见 15-credentials.md。例如 `/system/bin/logd` 需要保留 1036:1036。避免直接把丢失所有属主的目录用于日志诊断。
+
+```sh
+VMIA_ANDROID_STABLE_SECONDS=70 sh tests/android/run_redroid_hv.sh "$vmia" "$rootfs" 2
+```
+
+每轮创建独立的写层和空的 /data。指定复查间隔后，脚本在两次客体 getprop 之间按 /proc/PID/comm 辨认 system_server，比对其 PID 和父 PID，检查本轮 DropBox 中是否有 system_server_watchdog 或 system_server_crash。boot-completed.log 记录每次查询的宿主时间、退出状态和属性值。这项检查不验证图形界面或应用可用性。

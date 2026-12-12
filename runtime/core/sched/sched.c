@@ -357,6 +357,35 @@ static void end_freeze_locked(KernelSched *sched) {
 
 // ---- Running --------------------------------------------------------------------------------------
 
+void kernel_sched_lend_worker(KernelTask *task) {
+    KernelSchedThread *thread = task ? task->sched : NULL;
+    if (!thread || !thread->sched) return;
+    KernelSched *sched = thread->sched;
+    const KernelSchedHost *host = sched->host;
+    if (!host || !host->ensure_workers || !host->parallelism) return;
+
+    // Keep the thread on running_list for kicks, freeze and teardown. Its
+    // native stack still owns the request and must finish it exactly once.
+    kernel_mutex_lock(&sched->lock);
+    if (thread->state != KERNEL_THREAD_RUNNING || thread->lent) {
+        kernel_mutex_unlock(&sched->lock);
+        return;
+    }
+    thread->lent = 1;
+    size_t target = host->parallelism + ++sched->lent;
+    int grow = sched->workers_active < target;
+    kernel_cond_signal(&sched->wakeup);
+    int polling = sched->poller_active;
+    kernel_mutex_unlock(&sched->lock);
+    wake_poller_if_needed(sched, polling);
+    if (grow) host->ensure_workers(host->context, target);
+}
+
+static int can_run_locked(const KernelSched *sched) {
+    return !sched->host || !sched->host->parallelism ||
+           sched->running - sched->lent < sched->host->parallelism;
+}
+
 int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *deadline_ns) {
     kernel_mutex_lock(&sched->lock);
     if (!sched->threads) {
@@ -369,7 +398,7 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     fire_moved_locked(sched);
     end_freeze_locked(sched);
     wake_ready_locked(sched);
-    KernelSchedThread *thread = sched->runnable;
+    KernelSchedThread *thread = can_run_locked(sched) ? sched->runnable : NULL;
     if (worker_id != 0) {
         while (thread && thread->pin_worker0) thread = thread->next;
     }
@@ -407,6 +436,10 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     kernel_mutex_lock(&sched->lock);
     unlink_thread(&sched->running_list, NULL, thread);
     --sched->running;
+    if (thread->lent) {
+        thread->lent = 0;
+        --sched->lent;
+    }
     switch (end) {
     case KERNEL_SLICE_YIELD: push_runnable_locked(sched, thread); break;
     case KERNEL_SLICE_PARKED: stop_locked(sched, thread, KERNEL_THREAD_PARKED); break;
@@ -475,7 +508,7 @@ void kernel_sched_run_worker(KernelSched *sched, uint32_t worker_id) {
             kernel_mutex_unlock(&sched->lock);
             break;
         }
-        if (sched->runnable) {
+        if (sched->runnable && can_run_locked(sched)) {
             kernel_mutex_unlock(&sched->lock);
             continue;
         }

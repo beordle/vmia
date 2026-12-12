@@ -9,8 +9,8 @@
 //     Stage-1 has a 16-bit ASID and uses either three levels for 16 KiB guest pages or four for
 //     4 KiB guest pages. Stage-2 maps at Hypervisor.framework's 16 KiB alignment.
 //     fork() and vfork()+execve() run 100% natively in hv via core/task/inprocess.h.
-//   - A lazily-spawned pool of N <= min(host_ncpu, 16) host pthreads each own one persistent
-//     hv_vcpu_t and pull guest threads (HvThread) from core/sched/sched.h (M:N).
+//   - Host pthreads each own one persistent hv_vcpu_t and pull guest threads from core/sched.
+//     At most 16 run guest code. The pool has a hard limit of 32 including synchronous waits.
 //   - Preemption uses ARM64 hardware vTimer (4 ms CNTV_CVAL_EL0 -> HV_EXIT_VTIMER, armed only when
 //     other runnable threads exist) plus hv_vcpus_exit() for immediate cross-worker kick/freeze.
 //   - Bidirectional live migration with `shadow` (fixed_native.c) works via DarwinSnapshotEngine.
@@ -69,7 +69,7 @@
 const DebugOptionInfo hv_aarch64_debug_options[] = {
     {"engine", "VALUE", "alias for --engine (auto, shadow, or hv)"},
     {"aarch64-4k", NULL, "use 4 KiB AArch64 guest pages with --engine hv"},
-    {"hv-vcpus", "N", "maximum hardware vCPUs in the hv M:N pool (default: min(host CPUs, 16))"},
+    {"hv-vcpus", "N", "maximum concurrent guest vCPUs in the hv M:N pool (default: min(host CPUs, 16))"},
     {NULL, NULL, NULL},
 };
 
@@ -87,7 +87,10 @@ enum {
     HV_PT_MAX_BYTES = 4 << 20,
     HV_PT_LARGE_BYTES = 1 << 20,
     HV_MAX_PROCS = 120,
-    HV_MAX_WORKERS = 16,
+    HV_MAX_VCPUS = 16,
+    // Extra host stacks for outstanding synchronous calls. Only the
+    // configured number of slices may execute guest code concurrently.
+    HV_MAX_WORKERS = 2 * HV_MAX_VCPUS,
     HV_SLICE_MS = 4,
 };
 
@@ -644,9 +647,12 @@ static void *hv_worker_thread_main(void *arg) {
     return NULL;
 }
 
-static void hv_maybe_spawn_worker(void) {
+static void hv_ensure_workers(void *ctx, size_t target) {
+    (void)ctx;
     pthread_mutex_lock(&hv.workers_lock);
-    if (hv.workers_spawned < hv.max_workers) {
+    // Ordinary clone/fork grows the pool by at most one worker at a time.
+    if (!target) target = hv.workers_spawned < hv.max_workers ? hv.workers_spawned + 1 : hv.max_workers;
+    while (hv.workers_spawned < target && hv.workers_spawned < HV_MAX_WORKERS) {
         uint32_t id = hv.workers_spawned++;
         HvWorker *w = &hv.workers[id];
         memset(w, 0, sizeof(*w));
@@ -655,9 +661,14 @@ static void hv_maybe_spawn_worker(void) {
             pthread_detach(w->host_thread);
         } else {
             --hv.workers_spawned;
+            break;
         }
     }
     pthread_mutex_unlock(&hv.workers_lock);
+}
+
+static void hv_maybe_spawn_worker(void) {
+    hv_ensure_workers(NULL, 0);
 }
 
 static void hv_sched_kick_worker(void *ctx, uint32_t worker_id) {
@@ -1118,7 +1129,7 @@ static void hv_thread_finish(HvThread *t) {
 // ---- Syscall Dispatch (Supports KERNEL_PARK for M:N) --------------------------------------------
 
 // Returns: 0 = continue running, 1 = parked (KERNEL_SLICE_PARKED), 2 = exited (KERNEL_SLICE_GONE),
-// 3 = yield (sched_yield).
+// 3 = yield (sched_yield or return of a lent slot).
 static int hv_dispatch_syscall(HvThread *t) {
     HvProcess *proc = t->proc;
     KernelTask *task = &t->dthread.task;
@@ -1193,7 +1204,7 @@ static int hv_dispatch_syscall(HvThread *t) {
         t->need_tlbi = 1;
         kernel_lock_release(task);
         task->regs = NULL;
-        return 0;
+        return t->sched.lent ? 3 : 0;
     }
 
     if (call->number == 98 /* futex */ || call->number == 64 /* write */ || call->number == 129 /* kill */)
@@ -1203,7 +1214,7 @@ static int hv_dispatch_syscall(HvThread *t) {
     kernel_syscall_exit(task, call->number, result.value);
     kernel_lock_release(task);
     task->regs = NULL;
-    return call->number == 124 /* sched_yield */ ? 3 : 0;
+    return t->sched.lent || call->number == 124 /* sched_yield */ ? 3 : 0;
 }
 
 // ---- M:N Slice Execution (KernelSchedRun) -------------------------------------------------------
@@ -1470,11 +1481,11 @@ static int hv_setup_common(DarwinGuestSpace *space, int diagnostic_fd, int trace
 
     int ncpu = host_online_cpus();
     if (ncpu < 1) ncpu = 4;
-    if (ncpu > HV_MAX_WORKERS) ncpu = HV_MAX_WORKERS;
+    if (ncpu > HV_MAX_VCPUS) ncpu = HV_MAX_VCPUS;
     const char *vcpus_opt = debug_option("hv-vcpus");
     if (vcpus_opt) {
         int v = atoi(vcpus_opt);
-        if (v >= 1 && v <= HV_MAX_WORKERS) ncpu = v;
+        if (v >= 1 && v <= HV_MAX_VCPUS) ncpu = v;
     }
     hv.max_workers = (uint32_t)ncpu;
     hv.workers_spawned = 1; // Worker 0 runs on the main thread.
@@ -1489,6 +1500,8 @@ static int hv_setup_common(DarwinGuestSpace *space, int diagnostic_fd, int trace
     hv.sched_host = (KernelSchedHost){
         .caps = {.can_block = 1, .shared_memory = 1},
         .idle = hv_sched_idle,
+        .parallelism = hv.max_workers,
+        .ensure_workers = hv_ensure_workers,
         .kick_worker = hv_sched_kick_worker,
         .wake_poller = hv_sched_wake_poller,
         .context = NULL,

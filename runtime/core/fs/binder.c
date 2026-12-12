@@ -124,10 +124,27 @@ static void lock(Instance *instance) {
     kernel_ptable_lock_word(instance->processes, &instance->binder->lock);
 }
 
-static void unlock(Instance *instance) { kernel_ptable_unlock_word(&instance->binder->lock); }
+// Record destinations while publishing work under the Binder lock. A caller
+// may queue work for several owners (object notices, completion and reply).
+static void wake_proc(KernelBinder *binder, uint32_t proc) {
+    if (!proc) return;
+    unsigned slot = proc - 1;
+    binder->wake_pending[slot / 64] |= UINT64_C(1) << (slot % 64);
+}
 
-static void wake(Instance *instance) {
-    kernel_wake_notify(instance->wake, &instance->binder->changed, GUEST_EVENT_IN);
+static void unlock(Instance *instance) {
+    KernelBinder *binder = instance->binder;
+    uint64_t pending[(KERNEL_BINDER_PROCS + 63) / 64];
+    memcpy(pending, binder->wake_pending, sizeof(pending));
+    memset(binder->wake_pending, 0, sizeof(pending));
+    kernel_ptable_unlock_word(&binder->lock);
+    // Never enter a wait queue with the Binder lock held. Readers register
+    // before rechecking under the lock, so coalescing per endpoint is safe.
+    for (size_t word = 0; word < sizeof(pending) / sizeof(pending[0]); ++word)
+        for (uint64_t bits = pending[word]; bits; bits &= bits - 1) {
+            size_t slot = word * 64 + (unsigned)__builtin_ctzll(bits);
+            kernel_wake_notify(instance->wake, &binder->changed[slot], GUEST_EVENT_IN);
+        }
 }
 
 // Called with the Binder lock. The shared ring is the trace sink for every
@@ -334,13 +351,15 @@ char *kernel_binder_trace_render(Instance *instance, int events, size_t *length)
                                      !transaction->response_to && !transaction->one_way;
         }
     }
-    changed = atomic_load(&binder->changed.in);
+    for (unsigned p = 0; p < KERNEL_BINDER_PROCS; ++p) changed += atomic_load(&binder->changed[p].in);
     if (instance->wake && instance->wake->area) {
         for (unsigned i = 0; i < KERNEL_WAKE_DOORBELLS && bell_count < sizeof(bells) / sizeof(bells[0]); ++i) {
             KernelWakeDoorbell *bell = &instance->wake->area->doorbells[i];
             int32_t pid = atomic_load(&bell->pid);
             if (!pid) continue;
-            uint64_t word = atomic_load(&binder->changed.watchers[i / 64]);
+            uint64_t word = 0;
+            for (unsigned p = 0; p < KERNEL_BINDER_PROCS; ++p)
+                word |= atomic_load(&binder->changed[p].watchers[i / 64]);
             bells[bell_count].slot = i;
             bells[bell_count].pid = pid;
             bells[bell_count].ring = atomic_load(&bell->ring);
@@ -473,6 +492,7 @@ static KernelBinderThread *thread_of(KernelBinder *binder, uint32_t proc, int32_
 static int post(KernelBinder *binder, uint32_t proc, int32_t tid, uint32_t command, uint64_t ptr, uint64_t cookie) {
     for (unsigned i = 0; i < KERNEL_BINDER_EVENTS; ++i) {
         if (binder->events[i].proc) continue;
+        wake_proc(binder, proc);
         binder->events[i] = (KernelBinderEvent){
             .proc = proc, .command = command, .tid = tid, .sequence = ++binder->sequence,
             .pointer = ptr, .cookie = cookie,
@@ -550,6 +570,7 @@ static void update_node(KernelBinder *binder, KernelBinderNode *node, int32_t ti
         node->notice_sequence = 0;
         node->notice_tid = 0;
     } else if (!node->notice_sequence || (tid && !node->notice_tid)) {
+        wake_proc(binder, node->owner);
         node->notice_sequence = ++binder->sequence;
         node->notice_tid = tid;
     }
@@ -1048,6 +1069,7 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
         return post(binder, file->id, tid, BR_FAILED_REPLY, 0, 0);
     }
     transaction_state(binder, tx, TX_QUEUED);
+    wake_proc(binder, tx->to);
     tx->sequence = ++binder->sequence;
     trace_event(binder, reply ? KERNEL_BINDER_TRACE_REPLY : KERNEL_BINDER_TRACE_QUEUE,
                 file->id, to, node, tx->code, 0, tx->sequence, tx->data_size, tx->offsets_size);
@@ -1066,7 +1088,11 @@ static void free_buffer(BinderFile *file, uint64_t address) {
             memset(file->view + tx->buffer_offset, 0, (size_t)size);
             host_memory_publish(file->backing, tx->buffer_offset, size);
         }
-        if (tx->one_way && tx->node) --binder->nodes[tx->node - 1].async_live;
+        if (tx->one_way) {
+            if (tx->node) --binder->nodes[tx->node - 1].async_live;
+            // The next asynchronous call to the same node can now run.
+            wake_proc(binder, tx->to);
+        }
         release_buffer_refs(binder, tx);
         trace_event(binder, KERNEL_BINDER_TRACE_FREE, file->id, tx->from, tx->node,
                     tx->code, 0, tx->sequence, address, 0);
@@ -1088,12 +1114,17 @@ static void thread_exit(Instance *instance, uint32_t proc, int32_t tid) {
     }
     for (unsigned i = 0; i < KERNEL_BINDER_NODES; ++i) {
         KernelBinderNode *node = &binder->nodes[i];
-        if (node->owner == proc && node->notice_tid == tid) node->notice_tid = 0;
+        if (node->owner == proc && node->notice_tid == tid) {
+            node->notice_tid = 0;
+            wake_proc(binder, proc);
+        }
     }
     for (unsigned i = 0; i < KERNEL_BINDER_EVENTS; ++i)
         if (binder->events[i].proc == proc && binder->events[i].tid == tid) {
-            if (binder->events[i].command == BR_CLEAR_DEATH_NOTIFICATION_DONE) binder->events[i].tid = 0;
-            else binder->events[i].proc = 0;
+            if (binder->events[i].command == BR_CLEAR_DEATH_NOTIFICATION_DONE) {
+                binder->events[i].tid = 0;
+                wake_proc(binder, proc);
+            } else binder->events[i].proc = 0;
         }
     for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
         KernelBinderTransaction *tx = &binder->transactions[i];
@@ -1241,7 +1272,6 @@ static int write_commands(BinderFile *file, const GuestMemory *memory, BinderWri
         unlock(file->instance);
         if (error) return error;
         io->write_consumed += sizeof(code) + size;
-        wake(file->instance);
         continue;
 invalid_command:
         lock(file->instance);
@@ -1658,10 +1688,7 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
     }
     unlock(file->instance);
     if (result == -LINUX_EFAULT) return result;
-    if (delivered) {
-        wake(file->instance);
-        return 0;
-    }
+    if (delivered) return 0;
     if (!result) return 0;
     if (result == -LINUX_EAGAIN && !nonblock) return 1;
     return result;
@@ -1770,7 +1797,6 @@ static int64_t binder_ioctl(void *object, const GuestMemory *memory, uint32_t re
         lock(instance);
         thread_exit(instance, file->id, kernel_current->tid);
         unlock(instance);
-        wake(instance);
         return 0;
     case BINDER_SET_CONTEXT_MGR: case BINDER_SET_CONTEXT_MGR_EXT: {
         BinderObject manager = {.flags = FLAT_ACCEPTS_FDS};
@@ -1915,7 +1941,6 @@ void kernel_binder_process_gone(Instance *instance, int32_t pid) {
     for (unsigned i = 0; i < KERNEL_BINDER_PROCS; ++i)
         if (instance->binder->procs[i].pid == pid) close_endpoint(instance, i + 1);
     unlock(instance);
-    wake(instance);
 }
 
 void kernel_binder_thread_gone(Instance *instance, int32_t pid, int32_t tid) {
@@ -1924,7 +1949,6 @@ void kernel_binder_thread_gone(Instance *instance, int32_t pid, int32_t tid) {
     for (unsigned i = 0; i < KERNEL_BINDER_PROCS; ++i)
         if (instance->binder->procs[i].pid == pid) thread_exit(instance, i + 1, tid);
     unlock(instance);
-    wake(instance);
 }
 
 static int binder_flags(void *object) { return (int)((BinderFile *)object)->flags; }
@@ -1982,7 +2006,6 @@ static void binder_close(void *object) {
         lock(file->instance);
         if (file->instance->binder->procs[file->id - 1].pid == file->pid) close_endpoint(file->instance, file->id);
         unlock(file->instance);
-        wake(file->instance);
     }
     if (file->view) {
         host_memory_unmap(file->view, file->size);
@@ -2051,7 +2074,7 @@ int kernel_binder_open(Instance *instance, unsigned domain, unsigned flags, Kern
             free(file);
             return -LINUX_ENFILE;
         }
-        kernel_wake_watch(instance->wake, &file->watch, &instance->binder->changed);
+        kernel_wake_watch(instance->wake, &file->watch, &instance->binder->changed[file->id - 1]);
     }
     *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .metadata = file, .ops = &binder_ops}};
     return 0;
