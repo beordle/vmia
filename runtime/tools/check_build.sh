@@ -148,7 +148,16 @@ tests/elf-runtime/backends.py       U
 tests/elf-runtime/suite.py          U
 tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
+tests/elf-runtime/ios_framebuffer.py I
+tests/elf-runtime/fixtures/ios_framebuffer.* I
+runtime/guest/darwin/VMIASurfaceRemote/* I
+runtime/guest/darwin/VMIASimFramebuffer/* I
+runtime/host/darwin/boot_ios.* BGI
+runtime/host/darwin/darwin_display.* BGI
+runtime/host/darwin/launch.* BGI
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
+tests/elf-runtime/fixtures/darwin_dispatch_read.* I
+tests/elf-runtime/fixtures/darwin_task_threads.* I
 tests/elf-runtime/fixtures/darwin_channel_wake.c I
 tests/elf-runtime/fixtures/darwin_workqueue_slots.c I
 tests/elf-runtime/fixtures/darwin_bootstrap_retry.* I
@@ -795,6 +804,24 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin VFS volume attributes: passed on macOS and Shadow'
+        if ! python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm"; then
+            fail I "iOS Simulator framebuffer"
+            return
+        fi
+        for probe in dispatch-read task-threads; do
+            if ! {
+                src=$(runtime_target_sources "$runtime" "test-darwin-$probe") &&
+                xcrun clang -Wall -Wextra -Werror -O2 "$src" -o "$out/I.$probe" &&
+                "$out/I.$probe" &&
+                "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.$probe" &&
+                ! grep -q 'translated ARM64 stopped' "$out/I.$probe.log"
+            } >"$out/I.$probe.log" 2>&1; then
+                sed 's/^/    /' "$out/I.$probe.log" | tail -n 40
+                fail I "Darwin $probe"
+                return
+            fi
+            printf '    Darwin %s: passed on macOS and Shadow\n' "$probe"
+        done
         channel_wake=$out/I.channel-wake
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_channel_wake.c" -o "$channel_wake" &&

@@ -182,3 +182,70 @@ Claude Desktop 19.9903.1 在这个配置下显示 600×600 的离线重试页。
 把宿主已有的 Preboot 卷以相同路径单独只读挂载
 （`-v /System/Volumes/Preboot:/System/Volumes/Preboot:ro`）后能越过该调用。
 这是诊断对照，运行时没有自动添加宿主目录。仍需验证覆盖层内的嵌套卷语义。
+
+## 7. iOS Simulator 的帧缓冲显示（Apple Silicon）
+
+`boot-ios --gui` 通过 `run --gui=framebuffer` 启动独立的 Cocoa 查看器。实例管理命令走
+`$VMIA_HOME/run/NAME` 的流式套接字，显示和输入走 supervisor 的私有数据报套接字。
+启动器等待 supervisor 就绪后将私有路径传给查看器，实例结束时回收它。这个模式不启动
+Wayland，也不为具名实例启用快照通道。Shadow 的快照内存布局会使 dyld_sim 在读取共享缓存时崩溃。
+
+`xpcproxy_sim` 会把模拟器根路径加在服务程序路径前面。启动器将 RuntimeRoot 只读挂载到
+`/vmia-ios`，将配套程序目录只读挂载到 `/vmia-ios/VMIA`，让服务配置里的
+`/VMIA/VMIASurfaceRemote` 能在客体中解析。生成的服务配置由 `/vmia-jobs` 提供，
+原版服务仍从 `/vmia-ios/System/Library/LaunchDaemons` 加载。未构建配套服务时保留
+`IOSURFACE_REMOTE_EMULATED=1`。
+
+iOS 26.1 的 IOSurface 客户端在握手时转移一个带 `MPO_ENFORCE_REPLY_PORT_SEMANTICS`
+的普通接收权。这个标志约束回复端口，随接收权保留。是否允许转移仍由端口类型、
+`MPO_IMMOVABLE_RECEIVE` 等条件决定。框架用 Simulator 到宿主的 XPC 消息格式，
+服务在激活监听器前选择同一格式。创建属性通过 IOKit 的二进制对象流传输。
+服务返回共享内存和描述尺寸、步幅等信息的 `SurfaceState`。
+
+检查 I 的 `tests/elf-runtime/ios_framebuffer.py` 在有图形会话的 Apple Silicon Mac 上
+分两步测试。第一步用模拟 IOSurface 验证具名实例的交换链和 Cocoa 查看器。第二步在
+iOS 26 上仅让 launchd_sim 加载服务和写入程序，写入程序创建一幅 320×640 测试图，
+再启动独立进程按 ID 查找共享的 IOSurface。读者逐像素核对后，写入程序才提交给查看器。
+两步都使用只读根目录、可写的临时测试目录和禁止外连的网络配置。测试覆盖首帧呈现，
+完整 SpringBoard 桌面仍需单独验收。
+
+### 7.1 系统显示服务启动
+
+启动器在实例数据目录下创建 `var/run/memory_warning_simulation`，供 libdispatch 打开
+`SIMULATOR_MEMORY_WARNINGS` 指定的事件文件。已有文件保留内容。子进程的 `HOME`
+和 `CFFIXED_USER_HOME` 指向同一实例的 `var/mobile`，预建 `Library/Caches`。
+SpringBoard 可以创建 MappedImageCache 的持久缓存，RuntimeRoot 保持只读。
+
+Darwin 工作队列在交付读写事件时清除本次就绪标记。重新启用后再次查询描述符，
+避免套接字已经读空仍反复触发回调。进程退出重置 ABI 状态时，已经脱离空闲队列的
+线程只销毁自己的等待对象。Objective-C 运行时清理方法缓存时会请求 `task_threads`。
+当前任务的 MIG 3402 调用返回存活线程的发送权数组，调用者逐一释放发送权并回收映射。
+这项支持不包含读取其他线程的寄存器状态。
+
+检查 I 的 `darwin_dispatch_read` 用两次独立的数据报检查读空后的静默和再次就绪，
+`darwin_task_threads` 在主线程和子线程同时存活时检查两次枚举。这两个测试都在
+macOS 原生环境和 Shadow 下运行。系统验收还要分别检查 CAWindowServer 创建交换链、
+BackBoardServices 返回有效主屏尺寸以及查看器收到系统首帧。
+
+### 7.2 QuartzCore 读取显示模式和提交画面
+
+iOS 26.1 的 SimDisplay 在创建交换链以后才申请三块 IOSurface。它使用当前模式中
+偏移 20 的像素格式。任意一次申请失败都会释放已分配的表面，并把显示尺寸设为零。
+此时仍可通过 ID 找到显示器，单看交换链的创建日志无法判断主屏能否使用。
+35 字节的模式以偏移 12 保存首选界面缩放倍数，偏移 20 保存 BGRA，偏移 24 保存
+颜色空间编号 1，偏移 28 保存以 0.01 Hz 为单位的刷新率。像素格式和颜色空间与
+交换链查询共用常量。
+
+`SFBSwapchainSwapSetCallback` 的参数依次为交换链、调用者的上下文指针、
+可选的派发队列和完成块。SimDisplay 会传入一个由它自行管理的 C++ 对象。
+提交时保留完成块、队列和交换链，异步通知时原样传回上下文。时间使用开始交换时的
+主机时钟值和本地提交结束时的时钟值，尚未与宿主屏幕的实际垂直同步时间对齐。
+
+检查 I 的显示程序按偏移读取模式，用读到的像素格式创建测试表面，并检查回调执行的
+队列、上下文、交换链和时间顺序。系统启动还要核对 BackBoardServices 返回的宽高、
+缩放倍数和旋转角度，并检查实际画面是否包含桌面内容。
+
+发布进程等待查看器将 PNG 原子写入临时目录后退出，两个用例分别检查新生成的文件。
+可向 `ios_framebuffer.py` 传入 `--cache DIR` 选择与已安装运行时匹配的缓存。
+在 23B86 的精简启动中，加入 runningboardd 后已观察到系统启动标志。应用列表初始化
+和系统容器查询仍未通过，尚未验证 SpringBoard 桌面和触摸输入。

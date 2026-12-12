@@ -11,6 +11,8 @@
 #import <IOSurface/IOSurfaceRef.h>
 #import <dispatch/dispatch.h>
 #import <mach/mach.h>
+#import <mach/mach_time.h>
+#import <stddef.h>
 #import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
@@ -43,18 +45,25 @@ typedef struct {
 #pragma pack(pop)
 _Static_assert(sizeof(VMIASurfaceInfo) == 3176, "VMIASurfaceInfo must be 3176 bytes");
 
-// Exact 35-byte packed layout expected by iOS 26.1 QuartzCore (CA::WindowServer::SimDisplay).
+// iOS 26.1 SimDisplay allocates its surfaces using the mode, before asking
+// the swapchain to present anything. An unknown FourCC leaves its bounds empty.
+enum { SFB_PIXEL_FORMAT = 'BGRA', SFB_COLOR_SPACE = 1 };
 typedef struct __attribute__((packed)) {
     uint32_t mode_id;
     uint32_t width;
     uint32_t height;
-    uint8_t reserved0[16];
+    uint32_t preferred_ui_scale;
+    uint32_t reserved0;
+    uint32_t pixel_format;
+    uint32_t color_space;
     uint32_t refresh_rate_centihertz; // offset +28: e.g. 6000 for 60.00 Hz
     uint8_t is_preferred;             // offset +32
     uint8_t reserved1;                // offset +33
     uint8_t is_native;                // offset +34
 } SFBDisplayMode;
 
+_Static_assert(offsetof(SFBDisplayMode, pixel_format) == 20, "SFB mode FourCC");
+_Static_assert(offsetof(SFBDisplayMode, color_space) == 24, "SFB mode color space");
 _Static_assert(sizeof(SFBDisplayMode) == 35, "SFBDisplayMode must be 35 bytes packed");
 
 typedef void (^SFBSwapCallback)(CFErrorRef error, const void *swapchain, uint64_t a, uint64_t b, void *context);
@@ -149,7 +158,7 @@ static uint32_t vmia_ensure_scanout_surface(size_t w, size_t h) {
         @"IOSurfaceBytesPerElement": @(4),
         @"IOSurfaceBytesPerRow": @((uint32_t)bpr),
         @"IOSurfaceAllocSize": @((uint32_t)alloc_sz),
-        @"IOSurfacePixelFormat": @((uint32_t)'BGRA'),
+        @"IOSurfacePixelFormat": @((uint32_t)SFB_PIXEL_FORMAT),
     };
     CFDataRef serialized = IOCFSerialize((__bridge CFDictionaryRef)props, kVMIACreateBinarySerialize);
     if (!serialized) return 0;
@@ -551,6 +560,11 @@ static void fill_mode(VMIASFBDisplay *d, SFBDisplayMode *out_mode) {
     out_mode->mode_id = 0;
     out_mode->width = d ? d.width : 1179;
     out_mode->height = d ? d.height : 2556;
+    const char *scale = getenv("SIMULATOR_MAINSCREEN_SCALE");
+    int value = scale ? atoi(scale) : 0;
+    out_mode->preferred_ui_scale = value > 0 ? (uint32_t)value : 1;
+    out_mode->pixel_format = SFB_PIXEL_FORMAT;
+    out_mode->color_space = SFB_COLOR_SPACE;
     out_mode->refresh_rate_centihertz = 6000; // 60.00 Hz
     out_mode->is_preferred = 1;
     out_mode->is_native = 1;
@@ -674,13 +688,13 @@ CGSize SFBSwapchainGetFramebufferSize(void *swapchain) {
 __attribute__((visibility("default")))
 uint32_t SFBSwapchainGetPixelFormat(void *swapchain) {
     (void)swapchain;
-    return 'BGRA';
+    return SFB_PIXEL_FORMAT;
 }
 
 __attribute__((visibility("default")))
 uint32_t SFBSwapchainGetColorspace(void *swapchain) {
     (void)swapchain;
-    return 0;
+    return SFB_COLOR_SPACE;
 }
 
 __attribute__((visibility("default")))
@@ -708,7 +722,8 @@ void *SFBSwapchainAcquireSurfaceFence(void *swapchain, IOSurfaceRef surface) {
 }
 
 __attribute__((visibility("default")))
-bool SFBSwapchainSwapBegin(void *swapchain, uint64_t timestamp) {
+bool SFBSwapchainSwapBegin(void *swapchain, uint64_t timestamp, CFErrorRef *outError) {
+    if (outError) *outError = NULL;
     VMIASFBSwapchain *sc = (__bridge VMIASFBSwapchain *)swapchain;
     if (!sc) return false;
     sc.inSwap = YES;
@@ -733,7 +748,8 @@ bool SFBSwapchainSwapAddSurface(void *swapchain, IOSurfaceRef surface, CGRect sr
 }
 
 __attribute__((visibility("default")))
-void SFBSwapchainSwapSetCallback(void *swapchain, dispatch_queue_t queue, void *context, SFBSwapCallback callback) {
+void SFBSwapchainSwapSetCallback(void *swapchain, void *context, dispatch_queue_t queue, SFBSwapCallback callback) {
+    // QuartzCore owns the opaque context and consumes it in the completion block.
     VMIASFBSwapchain *sc = (__bridge VMIASFBSwapchain *)swapchain;
     if (!sc) return;
     sc.callbackQueue = queue;
@@ -746,6 +762,7 @@ bool SFBSwapchainSwapSubmit(void *swapchain, CFErrorRef *outError) {
     if (outError) *outError = NULL;
     VMIASFBSwapchain *sc = (__bridge VMIASFBSwapchain *)swapchain;
     if (!sc) return false;
+    uint64_t started = sc.swapTimestamp ?: mach_absolute_time();
     IOSurfaceRef surf = sc.pendingSurface;
     sc.pendingSurface = NULL;
     sc.inSwap = NO;
@@ -760,9 +777,11 @@ bool SFBSwapchainSwapSubmit(void *swapchain, CFErrorRef *outError) {
     sc.callbackQueue = nil;
     sc.callbackContext = NULL;
     if (cb) {
+        uint64_t completed = mach_absolute_time();
+        if (completed < started) completed = started;
         if (!q) q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
         dispatch_async(q, ^{
-            cb(NULL, (__bridge const void *)sc, 0, 0, ctx);
+            cb(NULL, (__bridge const void *)sc, started, completed, ctx);
         });
     }
     return true;
