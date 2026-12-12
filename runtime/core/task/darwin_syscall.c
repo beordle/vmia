@@ -5536,8 +5536,12 @@ static int darwin_vm_no_inherit(KernelTask *task, uint64_t address, uint64_t siz
                                unsigned restrictions) {
     GuestSyscall advice = {.number = 233, .args = {address, size, LINUX_MADV_DONTFORK}};
     if (kernel_darwin_linux_syscall(task, &advice).value) return DARWIN_KERN_NOT_SUPPORTED;
-    return mm_record_restrict(task->process->memory, address, size, GUEST_DONTFORK | restrictions)
-        ? DARWIN_KERN_NO_SPACE : DARWIN_KERN_SUCCESS;
+    // The advice syscall released the address-space lock. Recording the
+    // additional Mach permissions also rebuilds the region list.
+    kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
+    int error = mm_record_restrict(task->process->memory, address, size, GUEST_DONTFORK | restrictions);
+    kernel_lock_release(task);
+    return error ? DARWIN_KERN_NO_SPACE : DARWIN_KERN_SUCCESS;
 }
 
 static int64_t darwin_map_shareable(KernelTask *task, const DarwinHost *darwin, uint64_t size) {
@@ -5628,12 +5632,22 @@ static int darwin_map_anonymous(KernelTask *task, const DarwinHost *darwin,
                    !guest_user_range((GuestAddress){request->address}, size)))
         return DARWIN_KERN_INVALID_ADDRESS;
     uint64_t address = request->address;
-    if (!flags && !mm_range_free(memory, address, size)) return DARWIN_KERN_NO_SPACE;
     const int exact = !flags && !memory->window && darwin->reserve_guard_at && darwin->release_guard_at;
     if (exact) {
-        int result = darwin->reserve_guard_at(memory, address, size);
-        if (result) return result;
+        kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
+        int result = mm_range_free(memory, address, size) ? darwin->reserve_guard_at(memory, address, size)
+                                                          : DARWIN_KERN_NO_SPACE;
+        if (result) {
+            kernel_lock_release(task);
+            return result;
+        }
     } else {
+        if (!flags) {
+            kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+            int available = mm_range_free(memory, address, size);
+            kernel_lock_release(task);
+            if (!available) return DARWIN_KERN_NO_SPACE;
+        }
         // With a hint, a host can return a different address without replacing any mapping.
         uint64_t map_flags = 2 | LINUX_MAP_ANONYMOUS | (!flags && memory->window ? DARWIN_MAP_FIXED : 0);
         GuestSyscall map = {.number = 222, .args = {address, size, 0, map_flags, UINT64_MAX, 0}};
@@ -5644,10 +5658,13 @@ static int darwin_map_anonymous(KernelTask *task, const DarwinHost *darwin,
             return DARWIN_KERN_NO_SPACE;
         }
         address = (uint64_t)mapped;
+        kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
     }
-    if (mm_record_map(memory, address, size, GUEST_ANONYMOUS | GUEST_NO_ACCESS)) {
-        if (exact) darwin->release_guard_at(memory, address, size);
-        else darwin_mach_unmap(task, address, size);
+    int error = mm_record_map(memory, address, size, GUEST_ANONYMOUS | GUEST_NO_ACCESS);
+    if (error && exact) darwin->release_guard_at(memory, address, size);
+    kernel_lock_release(task);
+    if (error) {
+        if (!exact) darwin_mach_unmap(task, address, size);
         return DARWIN_KERN_NO_SPACE;
     }
     reply->address = address;
@@ -5733,9 +5750,9 @@ static int darwin_remap_entry_backing(void *context) {
                                        mapping->size, &maximum);
 }
 
-static int darwin_make_entry_rpc(KernelTask *task, const DarwinHost *darwin,
-                                 uint64_t request_address, uint64_t response_address, uint32_t local,
-                                 uint32_t sent, uint32_t capacity) {
+static int darwin_make_entry_locked(KernelTask *task, const DarwinHost *darwin,
+                                    uint64_t request_address, uint64_t response_address, uint32_t local,
+                                    uint32_t sent, uint32_t capacity, DarwinSharedEntryMapping *mapping) {
     enum {
         VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_COPY = 0x10, VM_PROT_IS_MASK = 0x40,
         MAP_MEM_NAMED_CREATE = 0x020000, MAP_MEM_PURGABLE = 0x040000,
@@ -5834,10 +5851,9 @@ static int darwin_make_entry_rpc(KernelTask *task, const DarwinHost *darwin,
                 const MmSource src = {.host_file = handle, .writable = 1, .object = source_obj};
                 int64_t tmp = darwin->map_shared_object(&src, 0, aligned_size, mm_linux_prot_from_perms(permissions));
                 if (tmp >= 0) {
-                    DarwinSharedEntryMapping mapping = {darwin, memory, base_address, (uint64_t)tmp, aligned_size};
+                    *mapping = (DarwinSharedEntryMapping){darwin, memory, base_address, (uint64_t)tmp, aligned_size};
                     err = mm_replace_shared_object(memory, base_address, aligned_size, permissions, entry_object,
-                                                   darwin_remap_entry_backing, &mapping);
-                    darwin_mach_unmap(task, (uint64_t)tmp, aligned_size);
+                                                   darwin_remap_entry_backing, mapping);
                     if (!err) mapped_in_process = 1;
                 } else {
                     err = (int)tmp;
@@ -5867,6 +5883,21 @@ static int darwin_make_entry_rpc(KernelTask *task, const DarwinHost *darwin,
     DarwinPort *port = darwin_port(state, name);
     if (!--port->send_refs) darwin_object_port_drop(state, port);
     return DARWIN_KERN_INVALID_ADDRESS;
+}
+
+static int darwin_make_entry_rpc(KernelTask *task, const DarwinHost *darwin,
+                                 uint64_t request_address, uint64_t response_address, uint32_t local,
+                                 uint32_t sent, uint32_t capacity) {
+    // Keep the source mapping stable from lookup through the backing
+    // replacement. Unmap the temporary alias after dropping the lock:
+    // darwin_mach_unmap goes back through the normal syscall dispatcher.
+    DarwinSharedEntryMapping mapping = {0};
+    kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
+    int result = darwin_make_entry_locked(task, darwin, request_address, response_address, local,
+                                          sent, capacity, &mapping);
+    kernel_lock_release(task);
+    if (mapping.size) darwin_mach_unmap(task, mapping.source, mapping.size);
+    return result;
 }
 
 static int darwin_memory_entry_rpc(KernelTask *task, const DarwinHost *darwin,
@@ -6110,9 +6141,13 @@ static int darwin_shared_remap(KernelTask *task, const DarwinHost *darwin,
     if (!darwin->remap_shared || request->inheritance || request->mask ||
         request->flags != DARWIN_VM_FLAGS_ANYWHERE) return DARWIN_KERN_NOT_SUPPORTED;
     size_t index;
-    if (!size || ((source | size) & page_mask) || !guest_user_range((GuestAddress){source}, size) ||
-        !mm_find_region(memory, source, &index)) return DARWIN_KERN_INVALID_ADDRESS;
-    GuestRegion from = memory->regions[index];
+    if (!size || ((source | size) & page_mask) || !guest_user_range((GuestAddress){source}, size))
+        return DARWIN_KERN_INVALID_ADDRESS;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int found = mm_find_region(memory, source, &index);
+    GuestRegion from = found ? memory->regions[index] : (GuestRegion){0};
+    kernel_lock_release(task);
+    if (!found) return DARWIN_KERN_INVALID_ADDRESS;
     uint64_t offset = source - from.start.value;
     if (size > from.size - offset || from.offset > UINT64_MAX - offset) return DARWIN_KERN_INVALID_ADDRESS;
     if (!(from.permissions & GUEST_SHARED) || !(from.permissions & GUEST_READ) || (from.permissions & GUEST_EXEC))
@@ -6127,8 +6162,21 @@ static int darwin_shared_remap(KernelTask *task, const DarwinHost *darwin,
     unsigned permissions = from.permissions & (GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS | GUEST_SHARED |
                                                 GUEST_SHARED_NO_WRITE | GUEST_NO_EXEC);
     uint32_t maximum;
-    int result = mm_record_map_object(memory, (uint64_t)target, size, permissions, from.object, from.offset + offset)
-                 ? DARWIN_KERN_NO_SPACE : darwin->remap_shared(memory, (uint64_t)target, source, size, &maximum);
+    // The allocation dropped both locks. Check the source again before
+    // publishing its backing and offset in the new mapping.
+    int result = DARWIN_KERN_INVALID_ADDRESS;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
+    if (mm_find_region(memory, source, &index)) {
+        const GuestRegion *current = &memory->regions[index];
+        uint64_t delta = source - current->start.value;
+        if (size <= current->size - delta && current->permissions == from.permissions &&
+            kernel_object_same(current->object, from.object) && current->offset <= UINT64_MAX - delta &&
+            current->offset + delta == from.offset + offset) {
+            result = mm_record_map_object(memory, (uint64_t)target, size, permissions, from.object, from.offset + offset)
+                     ? DARWIN_KERN_NO_SPACE : darwin->remap_shared(memory, (uint64_t)target, source, size, &maximum);
+        }
+    }
+    kernel_lock_release(task);
     if (result) {
         darwin_mach_unmap(task, (uint64_t)target, size);
     } else {
@@ -6153,8 +6201,14 @@ static int darwin_remap_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t
     DarwinMachHeader reply_header = {.bits = 18u << 8, .local_port = local, .id = request.header.id + 100};
     DarwinRemapReply reply = {.ndr = {[4] = 1}, .address = request.target, .protection = 5, .maximum = 5,
                               .trailer_size = 8};
-    int result = request.copy ? darwin_private_text_remap(task->process, darwin, &request, address)
-                              : darwin_shared_remap(task, darwin, &request, &reply);
+    int result;
+    if (request.copy) {
+        kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
+        result = darwin_private_text_remap(task->process, darwin, &request, address);
+        kernel_lock_release(task);
+    } else {
+        result = darwin_shared_remap(task, darwin, &request, &reply);
+    }
     if (result) {
         reply_header.size = offsetof(DarwinMachStatusReply, trailer_type);
         DarwinMachStatusReply error = {.header = reply_header, .ndr = {[4] = 1}, .result = result, .trailer_size = 8};
