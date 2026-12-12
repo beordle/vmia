@@ -2068,6 +2068,35 @@ static int darwin_port_context_reply(KernelTask *task, uint64_t address, uint32_
     return guest_copy_out(memory, address, &reply, sizeof(reply)) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
 }
 
+static int darwin_port_set_context(KernelTask *task, uint64_t address, uint32_t local,
+                                   uint32_t sent, uint32_t capacity) {
+#pragma pack(push, 4)
+    struct {
+        DarwinMachHeader header;
+        uint8_t ndr[8];
+        uint32_t name;
+        uint64_t context;
+    } request;
+#pragma pack(pop)
+    const GuestMemory *memory = task->process->memory;
+    if (sent != sizeof(request) || capacity < sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (guest_copy_in(memory, address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
+    DarwinPort *port = darwin_port(&task->process->darwin, request.name);
+    DarwinMachStatusReply reply = {
+        .header = {.bits = 18u << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
+                   .local_port = local, .id = 3329},
+        .ndr = {[4] = 1},
+        .trailer_size = 8,
+    };
+    if (!port || port->kind != DARWIN_PORT_RECEIVE)
+        reply.result = port ? DARWIN_KERN_INVALID_RIGHT : DARWIN_KERN_INVALID_NAME;
+    else if (port->options & 0x20u)
+        reply.result = DARWIN_KERN_INVALID_ARGUMENT;
+    else
+        port->guard = request.context;
+    return guest_copy_out(memory, address, &reply, sizeof(reply)) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+}
+
 static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwin, uint32_t carrier, DarwinMachPacket *packet,
                                         uint64_t address, uint32_t padded, const uint32_t *trailer);
 static uint32_t darwin_iokit_import_port(DarwinAbiState *state, const DarwinHost *darwin, uint16_t object);
@@ -4654,7 +4683,7 @@ static int darwin_set_host_special_port(KernelTask *task, uint64_t address,
     KernelProcessTable *table = kernel_cred_table(process);
     Instance *instance = process->instance;
     if (!instance || !instance->darwin_host_ports || !instance->channels) return DARWIN_KERN_NOT_SUPPORTED;
-    if (kernel_task_cred(task)->euid || !kernel_ptable_darwin_is_init(table, process->pid) ||
+    if (kernel_task_cred(task)->euid ||
         kernel_ptable_darwin_sandbox_host_port(table, process->pid)) return DARWIN_KERN_NO_ACCESS;
 
     uint32_t channel;
@@ -6840,10 +6869,10 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
     } else if ((object == IO_POINTER || object == IO_KEYBOARD) ?
                (request.type != DARWIN_HID_CONNECT_MANAGER &&
                 request.type != DARWIN_HID_CONNECT_EVENT_SERVICE && request.type != 0) :
-               object == IO_HID_SYSTEM ? request.type > 1 :
+               (object == IO_HID_SYSTEM || object == IO_WATCHDOG) ? request.type > 1 :
                ((object != IO_SURFACE_ROOT && object != IO_FRAMEBUFFER && object != IO_PM_ROOT_DOMAIN &&
                  object != IO_ACCELERATOR && object != IO_SMC &&
-                 object != IO_BACKLIGHT && object != IO_VIRTIO_SOUND && object != IO_WATCHDOG) || request.type)) {
+                 object != IO_BACKLIGHT && object != IO_VIRTIO_SOUND) || request.type)) {
         status = DARWIN_IO_RETURN_UNSUPPORTED;
     } else if ((object == IO_POINTER || object == IO_KEYBOARD) &&
                kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 &&
@@ -7540,6 +7569,7 @@ static int darwin_watchdog_client_rpc(KernelTask *task, DarwinPort *port, uint64
         memcpy(body + off, out_scalars, out_scalar_count * sizeof(uint64_t));
         off += out_scalar_count * sizeof(uint64_t);
     }
+    off += 8;
     return darwin_iokit_reply(memory, address, capacity, header, 0, body, off);
 }
 
@@ -8406,7 +8436,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
                 }
             }
         }
-        if (id == DARWIN_IO_ENTRY_SET_PROPERTIES && (object == IO_NVRAM || object == IO_BACKLIGHT)) {
+        if (id == DARWIN_IO_ENTRY_SET_PROPERTIES && (object == IO_NVRAM || object == IO_BACKLIGHT || object == IO_SMC)) {
             // Accept NVRAM property updates cleanly (mutable in-memory store).
             uint32_t result_code = 0;
             return darwin_iokit_reply(memory, address, capacity, header, 0, &result_code, sizeof(result_code));
@@ -8797,6 +8827,8 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         return darwin_port_set_attributes(task, darwin, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3228)
         return darwin_port_context_reply(task, args[0], local, sent, capacity);
+    if (destination == DARWIN_TASK_SELF && id == 3229)
+        return darwin_port_set_context(task, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3240)
         return darwin_port_is_connection_for_service(memory, state, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3242)
