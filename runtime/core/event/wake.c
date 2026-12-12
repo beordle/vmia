@@ -188,9 +188,13 @@ static int doorbell(KernelWake *wake) {
     for (int slot = 0; index < 0 && slot < KERNEL_WAKE_DOORBELLS; ++slot) { // an execve keeps its own
         if (atomic_load(&wake->area->doorbells[slot].pid) == wake->pid) index = slot;
     }
+    int claimed_new = 0;
     for (int slot = 0; index < 0 && slot < KERNEL_WAKE_DOORBELLS; ++slot) {
         int32_t free_pid = 0;
-        if (atomic_compare_exchange_strong(&wake->area->doorbells[slot].pid, &free_pid, wake->pid)) index = slot;
+        if (atomic_compare_exchange_strong(&wake->area->doorbells[slot].pid, &free_pid, -1)) {
+            index = slot;
+            claimed_new = 1;
+        }
     }
     if (index >= 0) {
         KernelWakeDoorbell *bell = &wake->area->doorbells[index];
@@ -199,8 +203,9 @@ static int doorbell(KernelWake *wake) {
             uint64_t bit = UINT64_C(1) << (index % 64);
             atomic_fetch_and(&wake->service_point->watchers[index / 64], ~bit);
         }
-        bell->host = record.host;
-        atomic_store(&bell->sleeping, 0);
+        atomic_store_explicit(&bell->host, record.host, memory_order_relaxed);
+        atomic_store_explicit(&bell->sleeping, 0, memory_order_relaxed);
+        if (claimed_new) atomic_store_explicit(&bell->pid, wake->pid, memory_order_release);
         if (wake->pid > 0 && wake->pid < KERNEL_PID_MAX)
             atomic_store_explicit(&wake->area->pid_doorbell[wake->pid], (int16_t)(index + 1), memory_order_release);
         atomic_store(&wake->doorbell, index);
@@ -241,10 +246,10 @@ void kernel_wake_set_service(KernelWake *wake, KernelWakePoint *point, int (*ser
 
 static void ring_doorbell(KernelWake *wake, int index) {
     KernelWakeDoorbell *bell = &wake->area->doorbells[index];
-    if (!atomic_load(&bell->pid)) return;
+    if (atomic_load_explicit(&bell->pid, memory_order_acquire) <= 0) return;
     atomic_fetch_add(&bell->ring, 1);
     if (atomic_load(&bell->sleeping) && wake->host && wake->host->wake)
-        wake->host->wake(wake->context, bell->host, &bell->ring);
+        wake->host->wake(wake->context, atomic_load_explicit(&bell->host, memory_order_relaxed), &bell->ring);
 }
 
 void kernel_wake_set_receiver(KernelWake *wake, void (*receive)(void *), void *context) {
@@ -271,7 +276,8 @@ void kernel_wake_ring_host(KernelWake *wake, int64_t host) {
     if (!wake->area || !host) return;
     for (int slot = 0; slot < KERNEL_WAKE_DOORBELLS; ++slot) {
         KernelWakeDoorbell *bell = &wake->area->doorbells[slot];
-        if (atomic_load(&bell->pid) && bell->host == host) {
+        if (atomic_load_explicit(&bell->pid, memory_order_acquire) > 0 &&
+            atomic_load_explicit(&bell->host, memory_order_relaxed) == host) {
             ring_doorbell(wake, slot);
             return;
         }
