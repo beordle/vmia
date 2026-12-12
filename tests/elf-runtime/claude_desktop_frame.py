@@ -39,6 +39,8 @@ def check_shell_fallback(main):
         raise ValueError("Claude timed out extracting the shell environment")
     if "Shell environment extraction failed" in main or "desktop_ccd_shell_env_extraction_failed" in main:
         raise ValueError("Claude reported a shell environment extraction failure")
+    if "env -0 failed" in main:
+        raise ValueError("CCD fell back to newline-separated environment entries")
     success = re.search(r"\[CCD\] Resolved ([1-9][0-9]*) login-shell env vars", main.partition(init)[2])
     if not success:
         raise ValueError("no positive CCD login-shell environment result")

@@ -41,7 +41,9 @@ def main(vm):
         data = profile / "config" / "login" / "values"
         data.parent.mkdir(parents=True)
         data.write_text("first\nsecond\n")
+        expected.append(b"VMIA_MULTILINE=first\nsecond")
         script = [
+            "export VMIA_MULTILINE=$'first\\nsecond'",
             'export VMIA_LOGIN_RESULT="$(/bin/echo from profile)"',
             'values="$ZDOTDIR/config/login/values"',
             'exec 7< "$values" || exit 1',
@@ -59,7 +61,9 @@ def main(vm):
             script.append('export VMIA_' + key + '="${(j:,:)entries}"')
             expected.append(f"VMIA_{key}={','.join(names)}".encode())
         (profile / ".zprofile").write_text("\n".join(script) + "\n")
-        shell = ["/bin/zsh", "-l", "-i", "-c", "/usr/bin/env -0"]
+        # A command followed by an alternative must run as a child. A final
+        # standalone env can replace zsh and never exercise the parent's wait.
+        shell = ["/bin/zsh", "-l", "-i", "-c", "/usr/bin/env -0 || exit $?"]
         check("macOS", shell, {"PATH": "/usr/bin:/bin", "HOME": str(profile), "ZDOTDIR": str(profile)}, expected)
         upper = root / "upper"
         (upper / data.parent.relative_to("/")).mkdir(parents=True)
