@@ -600,7 +600,29 @@ static void check_any_uuid(void) {
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
 }
 
+static void check_vault_key(void) {
+    static const char path[] = "/private/var/folders/zz/user/0/test.example.dv";
+    char key[DARWIN_SANDBOX_STORAGE_KEY_SIZE];
+    CHECK(darwin_sandbox_vault_key(path, "test.example.dv", key));
+    CHECK(!strcmp(key, "com.apple.rootless.storage.test.example.dv"));
+    CHECK(darwin_sandbox_vault_key(path, NULL, key));
+    CHECK(!strcmp(key, "com.apple.rootless.storage.test.example.dv"));
+    CHECK(!darwin_sandbox_vault_key(path, "test.example", key));
+    CHECK(!darwin_sandbox_vault_key("/private/var/folders/zz/user/0/folders", NULL, key));
+    CHECK(!darwin_sandbox_vault_key("/private/var/folders/zz/user/0/name/sub", NULL, key));
+    CHECK(!darwin_sandbox_vault_key("/private/var/folders/zz/user/T/name", NULL, key));
+    CHECK(!darwin_sandbox_vault_key("/private/var/folders/zz//0/name", NULL, key));
+    CHECK(!darwin_sandbox_vault_key("/private/var/folders/z/user/0/name", NULL, key));
+    CHECK(!darwin_sandbox_vault_key("/private/var/folders2/zz/user/0/name", NULL, key));
+    char limit[] = "/private/var/folders/zz/user/0/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    CHECK(!darwin_sandbox_vault_key(limit, NULL, key));
+    limit[sizeof(limit) - 2] = 0;
+    CHECK(darwin_sandbox_vault_key(limit, NULL, key));
+    CHECK_EQ(strlen(key), sizeof(key) - 1);
+}
+
 int main(void) {
+    check_vault_key();
     check_builtin();
     check_admission();
     check_platform_attribute();
