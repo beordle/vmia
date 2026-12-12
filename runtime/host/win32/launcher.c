@@ -524,7 +524,7 @@ static int fail(const char *format, ...) {
 }
 
 static void close_handle(HANDLE handle) {
-    if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
 }
 
 // A host file or directory the worker inherits, by its UTF-8 path. INVALID_HANDLE_VALUE, with the
@@ -729,8 +729,9 @@ static int read_spec(const RunSpec *spec, Request *request) {
             if (launch->storage_count >= 2) return fail("duplicate managed home directory");
             home = &launch->storage[launch->storage_count++];
         }
-        error = add_mount(worker, mount, home, mount->share && worker->mount_count < WINDOWS_WORKER_MOUNTS
-                                                  ? &launch->shares[worker->mount_count] : NULL);
+        HANDLE *share = NULL;
+        if (mount->share && worker->mount_count < WINDOWS_WORKER_MOUNTS) share = &launch->shares[worker->mount_count];
+        error = add_mount(worker, mount, home, share);
     }
     if (!error) error = set_serials(launch, spec);
     if (!error) error = set_egress(request, spec->egress, spec->publish.count != 0);

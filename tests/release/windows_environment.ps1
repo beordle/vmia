@@ -22,36 +22,82 @@ if ($LASTEXITCODE -or (Get-Acl -LiteralPath $homePath).Sddl -cne $acl) { throw '
 Write-Output 'Ordinary worker did not inherit shell storage access'
 .\terminal.exe default
 if ($LASTEXITCODE) { throw 'Interactive login failed' }
+
+# Only :share asks for an inheritable ACE for this launch. Check the original
+# ACL of both an existing file and the directory after the worker exits.
 $project = Join-Path $env:VMIA_HOME 'project with spaces'
 New-Item -Type Directory -Path $project | Out-Null
 $note = Join-Path $project 'input'
 Set-Content -Encoding Ascii -NoNewline -Path $note -Value 'host'
 $before = (Get-Acl $project).Sddl
 $fileBefore = (Get-Acl $note).Sddl
-& $vmia shell -v "${project}:/work:share" -- /bin/sh -ec 'cd /work; cat input; cat input > output; ln -s /etc/alpine-release version; cat version'
-$mountStatus = $LASTEXITCODE
-Write-Output "Mount status $mountStatus"
-if ((Get-Acl $project).Sddl -cne $before -or (Get-Acl $note).Sddl -cne $fileBefore) { throw 'Mount permissions changed after exit' }
-& $vmia shell -v "${project}:/work:share,ro" -- /bin/sh -ec 'cd /work; cat version; if echo unwanted > input; then exit 1; fi'
-$readOnlyStatus = $LASTEXITCODE
-Write-Output "Read-only mount status $readOnlyStatus"
-& $vmia run --root (Join-Path $PSScriptRoot 'counter.pack') -v "${project}:/work:share" -w /work /usr/bin/guest-links
-$linksStatus = $LASTEXITCODE
-Write-Output "Link test status $linksStatus"
+function Assert-AccessRestored {
+    if ((Get-Acl $project).Sddl -cne $before -or (Get-Acl $note).Sddl -cne $fileBefore) {
+        throw 'Mount permissions changed after exit'
+    }
+}
+$mount = "${project}:/work:share"
+& $vmia shell -v $mount -w /work -- /bin/sh -ec 'cat input > output; ln -s /etc/alpine-release version; cat version'
+if ($LASTEXITCODE -or (Get-Content (Join-Path $project 'output')) -cne 'host') { throw 'Mount writeback failed' }
+Assert-AccessRestored
+$release = & $vmia shell -v "$mount,ro" -w /work -- /bin/sh -ec 'cat version; if echo unwanted > input; then exit 1; fi'
+if ($LASTEXITCODE -or $release -cne '3.21.3' -or (Get-Content $note) -cne 'host') { throw 'Read-only mount failed' }
+Assert-AccessRestored
+& $vmia run --root (Join-Path $PSScriptRoot 'counter.pack') -v $mount -w /work /usr/bin/guest-links
+if ($LASTEXITCODE) { throw "Linux link semantics failed ($LASTEXITCODE)" }
+Assert-AccessRestored
+& $vmia shell -v $mount -- /bin/sh -c 'exit 23'
+if ($LASTEXITCODE -ne 23) { throw 'Mounted guest exit status lost' }
+Assert-AccessRestored
+Write-Output 'Read-write and read-only mounts restored access after guest exit'
+
 $clock = [Diagnostics.Stopwatch]::StartNew()
 & $vmia shell -- /bin/busybox wget -T 10 -O /dev/null https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz
-Write-Output "Guest HTTPS status $LASTEXITCODE elapsed $($clock.ElapsedMilliseconds)ms"
-$install = [Diagnostics.Stopwatch]::StartNew()
-& $vmia shell -- /bin/sh -ec 'apk add tree python3 git nodejs'
-$installStatus = $LASTEXITCODE
-Write-Output "apk status $installStatus elapsed $($install.ElapsedMilliseconds)ms"
-& $vmia shell -- python3 -c 'import ssl,sqlite3,json; print(6*7)'
-$pythonStatus = $LASTEXITCODE
-Write-Output "Python status $pythonStatus"
-& $vmia shell -- /bin/sh -ec 'git --version; git init testrepo; cd testrepo; echo hello > file; git add file; git -c user.name=VMIA -c user.email=test@example.invalid commit -m test; git show HEAD:file'
-$gitStatus = $LASTEXITCODE
-Write-Output "Git status $gitStatus"
-& $vmia shell -- node -e 'console.log(6*7)'
-$nodeStatus = $LASTEXITCODE
-Write-Output "Node status $nodeStatus"
-if ($mountStatus -or $readOnlyStatus -or $linksStatus -or $installStatus -or $pythonStatus -or $gitStatus -or $nodeStatus) { throw 'Windows developer checks failed' }
+if ($LASTEXITCODE) { throw 'Guest DNS or HTTPS failed' }
+Write-Output "Guest HTTPS elapsed $($clock.ElapsedMilliseconds)ms"
+$clock.Restart()
+& $vmia shell -- /bin/sh -ec 'apk add tree >/tmp/log 2>&1 || { cat /tmp/log; exit 1; }; cat /tmp/log; if grep -q ^ERROR /tmp/log; then exit 1; fi'
+if ($LASTEXITCODE) { throw 'Guest package installation failed' }
+Write-Output "apk add tree elapsed $($clock.ElapsedMilliseconds)ms"
+& $vmia shell -- apk --no-network info -e tree
+if ($LASTEXITCODE) { throw 'Package database did not survive a new shell' }
+& $vmia shell -- tree --version
+if ($LASTEXITCODE) { throw 'Installed package did not survive a new shell' }
+$clock.Restart()
+& $vmia shell -- /bin/sh -ec 'apk add python3 git nodejs >/tmp/log 2>&1 || { cat /tmp/log; exit 1; }; cat /tmp/log; if grep -q ^ERROR /tmp/log; then exit 1; fi'
+if ($LASTEXITCODE) { throw 'Developer package installation failed' }
+Write-Output "Developer package installation elapsed $($clock.ElapsedMilliseconds)ms"
+
+# PowerShell supplies source, Python writes JSON, Node consumes it through a
+# guest symlink, Git records both in the mounted directory. Fresh workers each time.
+@'
+import json, pathlib, sqlite3, ssl, sys
+db = sqlite3.connect("state.db")
+db.execute("create table demo (n integer)")
+db.execute("insert into demo values (42)")
+db.commit()
+value = db.execute("select n from demo").fetchone()[0]
+db.close()
+pathlib.Path("value.json").write_text(json.dumps({"value": value}))
+pathlib.Path("data.json").symlink_to("value.json")
+print(sys.version, ssl.OPENSSL_VERSION)
+'@ | Set-Content -Encoding Ascii -Path (Join-Path $project 'generate.py')
+@'
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+assert.ok(fs.lstatSync("data.json").isSymbolicLink());
+assert.equal(require("./data.json").value, 42);
+fs.promises.writeFile("result.txt", "verified").then(() => console.log(process.version));
+'@ | Set-Content -Encoding Ascii -Path (Join-Path $project 'check.js')
+& $vmia shell -v $mount -w /work -- python3 generate.py
+if ($LASTEXITCODE) { throw 'Python project failed' }
+& $vmia shell -v $mount -w /work -- node check.js
+if ($LASTEXITCODE -or (Get-Content (Join-Path $project 'result.txt')) -cne 'verified') { throw 'Node project failed' }
+& $vmia shell -v $mount -w /work -- /bin/sh -ec 'git --version; git init -b main; git add result.txt data.json value.json; git -c user.name=VMIA -c user.email=test@example.invalid commit -m test'
+if ($LASTEXITCODE) { throw 'Git commit failed' }
+$result = & $vmia shell -v "$mount,ro" -w /work -- git show HEAD:result.txt
+if ($LASTEXITCODE -or $result -cne 'verified') { throw 'Git readback failed' }
+$link = & $vmia shell -v "$mount,ro" -w /work -- git ls-tree HEAD data.json
+if ($LASTEXITCODE -or $link -notmatch '^120000 blob ') { throw 'Git symlink mode lost' }
+Assert-AccessRestored
+Write-Output 'Python, Node and Git shared one Windows project across shell launches'

@@ -394,6 +394,7 @@ static const RunHost snapshot_host = {.platform = "linux/amd64", .sandboxes = on
 static const RunHost image_host = {.platform = "linux/amd64", .sandboxes = one_sandbox, .images = true, .snapshot = true};
 static const RunHost full_host = {
     .platform = "linux/amd64", .sandboxes = two_sandboxes, .empty_root = true, .pack_root = true,
+    .share_mounts = true,
     .cache_policy = true, .publish = true, .names = true, .detach = true, .gui = true, .audio = true, .serial = true,
     .snapshot = true,
 };
@@ -426,6 +427,20 @@ static Line as_pack(Line line) {
     } while (0)
 
 static void test_host(void) {
+    Line shared = parse("run", "-v", "C:\\project files:/work:share,ro", "--root", "/srv", "/bin/true", NULL);
+    CHECK_EQ(shared.result, 0);
+    CHECK_EQ(shared.command.spec.mount_count, 1);
+    if (shared.command.spec.mount_count) {
+        const RunMount *mount = shared.command.spec.mounts;
+        CHECK(mount->share && mount->read_only);
+        CHECK_STR(mount->host, "C:\\project files");
+        CHECK_STR(mount->guest, "/work");
+    }
+    CHECK_HOST(shared, &full_host, "");
+    CHECK_HOST(parse("run", "-v", "/data:/d:share", "--root", "/srv", "/bin/true", NULL), &bare_host, "-v with share");
+    CHECK_HOST(parse("run", "-v", "/data:/d:share", "--sandbox", "none", "--root", "/srv", "/bin/true", NULL),
+               &full_host, "requires the AppContainer sandbox");
+    CHECK_HOST(parse("run", "--root", "/srv:share", "/bin/true", NULL), &full_host, "only available with -v");
     // What every host takes.
     CHECK_HOST(parse("run", "--root", "/srv", "/bin/true", NULL), &bare_host, "");
     CHECK_HOST(parse("run", "--sandbox", "none", "--platform", "linux/amd64", "--root", "/srv", "/bin/true", NULL),
