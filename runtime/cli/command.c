@@ -28,7 +28,7 @@ const char vmia_usage[] =
     "  --name NAME                 the name exec, snapshot and stop find the instance by\n"
     "  -i, -t, -d, --rm            standard input, a terminal, in the background, remove when it ends\n"
     "  --tty-size COLUMNSxROWS     the size of the terminal -t gives, where vmia makes it (the browser's)\n"
-    "  --standby SHA256            pin the exact snapshot and wait for a controller grant\n"
+    "  --standby SHA256|-          wait for a grant, with - read the digest after pinning the pack\n"
     "  --handoff                   pin local pack for run or verify pinned pack on restore\n"
     "  --root DIR|PACK[:MODE]      a directory or pack as the guest's root\n"
     "  --upper DIR                 a host directory that takes what the guest changes of the root\n"
@@ -256,7 +256,7 @@ static int apply(const Report *report, const Option *option, char **values, RunS
         failed = run_strings_add(&spec->remap, value);
     } else if (!strcmp(name, "--handoff")) spec->handoff = true;
     else if (!strcmp(name, "--standby")) {
-        if (strlen(value) != 64 || strspn(value, "0123456789abcdef") != 64)
+        if (strcmp(value, "-") && (strlen(value) != 64 || strspn(value, "0123456789abcdef") != 64))
             return wrong(report, "--standby requires a lowercase snapshot SHA-256");
         spec->standby = value;
     }

@@ -79,7 +79,13 @@ def exercise(work, vmia, pack):
 
         source = launch([*script, "run", *base, "--", "/usr/bin/counter", "--fork", "--shared-image"])
         require(source.stdout.readline() == b"tick 1\n", "source did not start")
-        # Target dies before READY. The source should resume even on controller EOF.
+        # A target that cannot prepare must not interrupt the running source.
+        changed = work / "wrong.pack"
+        changed.write_bytes(Path(pack).read_bytes() + b"x")
+        mismatch = subprocess.run([*script, "move", "--store", store, "--vmia", vmia,
+                                   "--root", changed, "--revision", "0"], env=env, capture_output=True, timeout=15)
+        require(mismatch.returncode and b"wrong target pack" in mismatch.stderr and not mismatch.stdout
+                and not list(store.glob("*.snap")), "wrong root reached the source cut")
         failed = subprocess.run([*move, "--to", "/usr/bin/false"], env=env, capture_output=True, timeout=30)
         require(failed.returncode and not failed.stdout, "unexpected grant")
         state = json.loads(subprocess.check_output([*script, "status", "--store", store], env=env))

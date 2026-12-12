@@ -211,8 +211,8 @@ def receive(stream, path):
     return owner, sha
 
 
-def restore(args, owner, path, sha):
-    return [args.vmia, "restore", "--handoff", "--standby", sha, "--lazy" if args.lazy else "--eager",
+def restore(args, owner, path):
+    return [args.vmia, "restore", "--handoff", "--standby", "-", "--lazy" if args.lazy else "--eager",
             "--name", owner, "--root", args.root, "--engine", args.engine, path]
 
 
@@ -226,19 +226,25 @@ def run_target(target, timing=None):
     send(target.stdin, b"G")
     target.stdin.close()
     if timing:
-        granted = time.monotonic_ns()
-        start, received, staging, ready, size, retired, witnessed = timing
+        timing["grant"] = time.monotonic_ns()
+
+        def elapsed(first, last):
+            return (timing[last] - timing[first]) // 1000000
+
         # All timestamps belong to the authority machine, including remote cuts.
-        report = {"snapshot_bytes": size, "request_ns": start, "grant_ns": granted,
-                  "request_to_cut_ms": (received - start) // 1000000,
-                  "cut_to_stage_ms": (staging - received) // 1000000,
-                  "ready_to_retire_ms": (retired - ready) // 1000000,
-                  "exit_wait_ms": (witnessed - retired) // 1000000,
-                  "commit_ms": (granted - witnessed) // 1000000,
-                  "request_to_grant_ms": (granted - start) // 1000000,
-                  "received_to_grant_ms": (granted - received) // 1000000,
-                  "stage_to_ready_ms": (ready - staging) // 1000000,
-                  "ready_to_grant_ms": (granted - ready) // 1000000}
+        report = {
+            "snapshot_bytes": timing["size"], "request_ns": timing["request"], "grant_ns": timing["grant"],
+            "prepare_ms": elapsed("prepare", "request"),
+            "request_to_cut_ms": elapsed("request", "cut"),
+            "cut_to_stage_ms": elapsed("cut", "stage"),
+            "stage_to_ready_ms": elapsed("stage", "ready"),
+            "ready_to_retire_ms": elapsed("ready", "retire"),
+            "exit_wait_ms": elapsed("retire", "witness"),
+            "commit_ms": elapsed("witness", "grant"),
+            "ready_to_grant_ms": elapsed("ready", "grant"),
+            "received_to_grant_ms": elapsed("cut", "grant"),
+            "request_to_grant_ms": elapsed("request", "grant"),
+        }
         print("handoff timing", json.dumps(report), file=sys.stderr, flush=True)
     while True:
         data = target.stdout.read1(65536)
@@ -258,18 +264,21 @@ def agent(args):
     inp, out = sys.stdin.buffer, sys.stdout.buffer
     with tempfile.TemporaryDirectory() as work:
         path = Path(work) / "cut.snap"
+        owner = inp.readline(32).decode("ascii").strip()
+        require(owner.isalnum() and len(owner) == 25, "invalid instance")
         if args.action == "send":
-            owner = inp.readline(32).decode("ascii").strip()
-            require(owner.isalnum() and len(owner) == 25, "invalid source")
             with child([args.vmia, "snapshot", "--hold", owner, path]) as source:
                 expect(source.stdout, b"FROZEN\n")
                 transmit(path, out, owner, digest(path))
                 require(inp.read(1) == b"C", "transfer cancelled")
                 retire(source)
                 return 0
-        owner, sha = receive(inp, path)
-        staging = time.monotonic_ns()
-        with child(restore(args, owner, path, sha)) as target:
+        with child(restore(args, owner, path)) as target:
+            send(out, pinned(target))
+            offered, sha = receive(inp, path)
+            require(offered == owner, "wrong target")
+            staging = time.monotonic_ns()
+            send(target.stdin, sha.encode("ascii"))
             expect(target.stdout, b"READY\n")
             if args.timings:
                 print("handoff restore", json.dumps({"instance": owner,
@@ -279,62 +288,82 @@ def agent(args):
             return run_target(target)
 
 
-def activate(auth, args, cut, path, source=None, timing=None):
-    endpoint = cut["endpoint"]
-    require(digest(path) == cut["snapshot"], "snapshot changed")
-    instance = cut["target"] if source is not None else token()
-    cmd = [endpoint, "receive"] if endpoint else restore(args, instance, path, cut["snapshot"])
-    if timing:
-        timing.append(time.monotonic_ns())
+def pinned(target):
+    frame = target.stdout.readline(80)
+    require(len(frame) == 72 and frame.startswith(b"PINNED ") and frame.endswith(b"\n"),
+            "target did not pin its pack")
+    return frame
+
+
+@contextlib.contextmanager
+def prepare(args, endpoint, instance, path, pack):
+    # Warm the actual receiver, including its authenticated transport and
+    # immutable pack handle. No source has been contacted yet on a new move.
+    cmd = [endpoint, "receive"] if endpoint else restore(args, instance, path)
     with child(cmd) as target:
         if endpoint:
-            transmit(path, target.stdin, instance, cut["snapshot"])
-        expect(target.stdout, b"READY\n")
+            send(target.stdin, (instance + "\n").encode("ascii"))
+        require(pinned(target) == f"PINNED {pack}\n".encode("ascii"), "wrong target pack")
+        yield target
+
+
+def activate(auth, target, instance, cut, path, source=None, timing=None):
+    if timing:
+        timing["stage"] = time.monotonic_ns()
+    if cut["endpoint"]:
+        transmit(path, target.stdin, instance, cut["snapshot"])
+    else:
+        send(target.stdin, cut["snapshot"].encode("ascii"))
+    expect(target.stdout, b"READY\n")
+    if timing:
+        timing.update(ready=time.monotonic_ns(), size=path.stat().st_size)
+    require(target.poll() is None, "lost standby")
+    attempt = cut["attempt"]
+    if source is not None:
+        auth.transition(attempt, "preparing", "retiring")
+        retire(source)
         if timing:
-            timing.extend([time.monotonic_ns(), path.stat().st_size])
-        require(target.poll() is None, "lost standby")
-        attempt = cut["attempt"]
-        if source is not None:
-            auth.transition(attempt, "preparing", "retiring")
-            retire(source)
-            if timing:
-                timing.append(time.monotonic_ns())
-            deadline = time.monotonic() + 30
-            while not auth.retired(cut):
-                require(time.monotonic() < deadline, "source exit unconfirmed, grant withheld")
-                time.sleep(0.025)
-            if timing:
-                timing.append(time.monotonic_ns())
-            auth.transition(attempt, "retiring", "committed")
-        # After a crash in committed, the target can be staged again. Spend the
-        # grant durably BEFORE writing G. Even a lost reply cannot repeat G.
-        require(target.poll() is None, "lost committed standby")
-        auth.grant(attempt, instance)
-        return auth.observe_exit(instance, run_target(target, timing))
+            timing["retire"] = time.monotonic_ns()
+        deadline = time.monotonic() + 30
+        interval = 0.003
+        while not auth.retired(cut):
+            require(time.monotonic() < deadline, "source exit unconfirmed, grant withheld")
+            time.sleep(interval)
+            interval = min(interval * 1.5, 0.025)
+        if timing:
+            timing["witness"] = time.monotonic_ns()
+        auth.transition(attempt, "retiring", "committed")
+    # After a crash in committed, the target can be staged again. Spend the
+    # grant durably BEFORE writing G. Even a lost reply cannot repeat G.
+    require(target.poll() is None, "lost committed standby")
+    auth.grant(attempt, instance)
+    return auth.observe_exit(instance, run_target(target, timing))
 
 
 def move(auth, args):
-    head = auth.check(args.revision, "active")
     attempt = token()
     path = auth.directory / (attempt + ".snap")
-    if not args.to:
-        require(digest(args.root) == head["pack"], "wrong target pack")
     head = auth.reserve(args.revision, attempt, args.to)
     owner, endpoint = head["owner"], head["endpoint"]
     cmd = [endpoint, "send"] if endpoint else [args.vmia, "snapshot", "--hold", owner, path]
     try:
         print("attempt", attempt, file=sys.stderr, flush=True)
-        start = time.monotonic_ns()
-        with child(cmd) as source:
-            if endpoint:
-                send(source.stdin, (owner + "\n").encode())
-                require(receive(source.stdout, path)[0] == owner, "wrong sender")
-            else:
-                expect(source.stdout, b"FROZEN\n")
-            timing = [start, time.monotonic_ns()] if args.timings else None
-            durable(path)
-            cut = auth.bind(attempt, digest(path))
-            return activate(auth, args, cut, path, source, timing)
+        preparing = time.monotonic_ns()
+        instance = auth.receipt(attempt)["target"]
+        with prepare(args, args.to, instance, path, head["pack"]) as target:
+            start = time.monotonic_ns()
+            with child(cmd) as source:
+                if endpoint:
+                    send(source.stdin, (owner + "\n").encode())
+                    sender, sha = receive(source.stdout, path)
+                    require(sender == owner, "wrong sender")
+                else:
+                    expect(source.stdout, b"FROZEN\n")
+                    sha = digest(path)
+                timing = dict(prepare=preparing, request=start, cut=time.monotonic_ns()) if args.timings else None
+                durable(path)
+                cut = auth.bind(attempt, sha)
+                return activate(auth, target, instance, cut, path, source, timing)
     except BaseException:
         if auth.receipt(attempt)["phase"] == "preparing":
             auth.transition(attempt, "preparing", "cancelled")
@@ -385,7 +414,11 @@ def main():
     if args.action == "resume":
         cut = auth.receipt(args.attempt)
         require(cut["phase"] == "committed", "no unspent committed grant")
-        return activate(auth, args, cut, auth.directory / (cut["attempt"] + ".snap"))
+        path = auth.directory / (cut["attempt"] + ".snap")
+        require(digest(path) == cut["snapshot"], "snapshot changed")
+        instance = token()
+        with prepare(args, cut["endpoint"], instance, path, auth.head()["pack"]) as target:
+            return activate(auth, target, instance, cut, path)
     result = auth.receipt(args.attempt) if args.attempt else auth.head()
     if not args.attempt:
         latest = auth.db.execute("SELECT attempt FROM receipt ORDER BY rowid DESC LIMIT 1").fetchone()

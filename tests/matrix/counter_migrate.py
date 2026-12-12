@@ -72,6 +72,14 @@ def check_handoff(vmia, rootfs, snapshot, work, env, engine, before, after, comm
                                capture_output=True, timeout=10)
         if not wrong.returncode or wrong.stdout or b"snapshot SHA-256" not in wrong.stderr:
             raise RuntimeError(f"accepted wrong snapshot: {wrong}")
+        # No snapshot exists yet during normal preparation. A truncated
+        # digest, early grant or mismatched snapshot must never reach READY.
+        pinned = b"PINNED " + hashlib.sha256(Path(rootfs).read_bytes()).hexdigest().encode() + b"\n"
+        for reply in (b"", b"G", b"0" * 64):
+            refused = subprocess.run([*args, "--standby", "-", *case], env=env, input=reply,
+                                     capture_output=True, timeout=10)
+            if not refused.returncode or refused.stdout != pinned:
+                raise RuntimeError(f"bad deferred digest accepted: {refused}")
         gate = [*args, "--standby", hashlib.sha256(snapshot.read_bytes()).hexdigest(), *case]
         denied = subprocess.run(gate, env=env, input=b"", capture_output=True, timeout=20)
         if not denied.returncode or denied.stdout.splitlines() != [b"READY"]:

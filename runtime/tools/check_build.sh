@@ -280,6 +280,7 @@ runtime/engine/aot/*                VX
 runtime/host/nommu/paged_space.*    V
 runtime/engine/*                    CLR
 runtime/host/linux/leak_check.*     ALK
+runtime/host/common/handoff.h       ABEGLRW
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/hv_aarch64*      BGI

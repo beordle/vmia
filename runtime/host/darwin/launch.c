@@ -1140,8 +1140,9 @@ int instance_run(const RunSpec *spec) {
     uint32_t restore_member_pids[SNAPSHOT_SESSION_LIMIT] = {0};
     rootfs.pinned_pack = -1;
     if (spec->handoff) {
+        char pack_hash[65];
         const char *why = posix_handoff_open(spec->root.host, spec->restore, spec->root.read_only, spec->standby,
-                                             &rootfs.pinned_pack, &image);
+                                             &rootfs.pinned_pack, &image, pack_hash);
         if (why) {
             fail("handoff: %s", why);
             goto done;
