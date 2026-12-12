@@ -8745,6 +8745,27 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
     if (destination == DARWIN_BOOTSTRAP && state->bootstrap_refs && id == DARWIN_BOOTSTRAP_LOOKUP &&
         !vector && (uint32_t)args[5] == 1)
         return darwin_bootstrap_rpc(task, darwin, args[0], reply, sent, capacity);
+    if (destination == DARWIN_BOOTSTRAP && state->bootstrap_refs && id == 708 &&
+        !vector && sent == sizeof(DarwinMachHeader) && capacity >= sizeof(DarwinMachPortReply)) {
+        // iOS Simulator launchd_sim bootstrap check-in (MIG 708 -> 808):
+        // return a fresh receive right so launchd_sim can register it as its simulator bootstrap port.
+        uint32_t sim_port = darwin_receive_port(state, 0, 0, 0);
+        if (!sim_port) return DARWIN_KERN_NO_SPACE;
+        DarwinMachPortReply response = {
+            .header = {.bits = 0x80000000u | (18u << 8),
+                       .size = offsetof(DarwinMachPortReply, trailer_type),
+                       .local_port = local, .id = 808},
+            .descriptors = 1,
+            .port = sim_port, .disposition = MACH_MOVE_RECEIVE,
+            .trailer_size = 8,
+        };
+        if (guest_copy_out(memory, args[0], &response, sizeof(response))) {
+            DarwinPort *p = darwin_port(state, sim_port);
+            if (p) *p = (DarwinPort){0};
+            return DARWIN_KERN_INVALID_ADDRESS;
+        }
+        return DARWIN_KERN_SUCCESS;
+    }
     if (id == DARWIN_WINDOWSERVER_CONNECT && !vector && !(uint32_t)args[5]) {
         const DarwinPort *server = darwin_port(state, destination);
         if (server && server->kind == DARWIN_PORT_SERVICE && server->service == DARWIN_DISPLAY_WINDOWSERVER_ACTIVE &&
@@ -9484,6 +9505,21 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
     if (error) return error;
     if (request->disclaim_responsibility) kernel_ptable_darwin_responsibility_on_exec(table, task->process->pid, 1);
     if (request->set_bootstrap) task->process->darwin.bootstrap = request->bootstrap;
+    if (request->set_registered) {
+        DarwinAbiState *dstate = &task->process->darwin;
+        for (size_t i = 0; i < 3; ++i) {
+            uint32_t prev = dstate->registered_ports[i];
+            dstate->registered_ports[i] = 0;
+            if (prev) {
+                DarwinPort *p = darwin_port(dstate, prev);
+                if (p) darwin_mach_forget_unreferenced(dstate, p);
+            }
+        }
+        for (size_t i = 0; i < request->registered_count && i < 3; ++i) {
+            if (request->registered_channels[i])
+                dstate->registered_ports[i] = darwin_mach_import(dstate, request->registered_channels[i], 0);
+        }
+    }
     if (request->flags & DARWIN_SPAWN_DEFAULT_SIGNALS)
         kernel_signal_default_mask(task, darwin_signal_mask(request->default_signals, 0));
     if (request->flags & DARWIN_SPAWN_SIGNAL_MASK)
@@ -9563,7 +9599,17 @@ static int darwin_spawn_ports(KernelTask *task, uint64_t address, uint64_t size,
             }
             continue;
         }
-        if (action->type == 1 /* PSPA_EXCEPTION */ || action->type == 4 /* PSPA_REGISTERED_PORTS */) {
+        if (action->type == DARWIN_SPAWN_REGISTERED_PORTS) {
+            if (request->registered_count >= 3) return -LINUX_EINVAL;
+            if (request->set_exec && port && port->kind == DARWIN_PORT_RECEIVE) return -LINUX_EOPNOTSUPP;
+            uint32_t channel = 0;
+            int error = darwin_resolve_special_channel(task, name, &channel);
+            if (error) return error == DARWIN_KERN_NOT_SUPPORTED ? -LINUX_EOPNOTSUPP : -LINUX_EINVAL;
+            request->registered_channels[request->registered_count++] = channel;
+            request->set_registered = 1;
+            continue;
+        }
+        if (action->type == 1 /* PSPA_EXCEPTION */) {
             continue;
         }
         if (action->type == DARWIN_SPAWN_AU_SESSION) {
@@ -12576,11 +12622,11 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     return result;
 }
 
-static void darwin_inherit_registered(DarwinAbiState *state, uint32_t handles[3]) {
+static void darwin_inherit_registered(DarwinAbiState *state, uint32_t handles[3], int allow_owned) {
     if (!state->channels) return;
     for (size_t i = 0; i < 3; ++i) {
         const DarwinPort *port = darwin_port(state, state->registered_ports[i]);
-        if (port && port->channel_owner != state->channels->table->self) handles[i] = port->channel;
+        if (port && (allow_owned || port->channel_owner != state->channels->table->self)) handles[i] = port->channel;
     }
 }
 
@@ -12602,7 +12648,7 @@ static void darwin_restore_registered(DarwinAbiState *state, KernelChannels *cha
 
 void kernel_darwin_fork(DarwinAbiState *state) {
     uint32_t handles[3] = {0};
-    darwin_inherit_registered(state, handles);
+    darwin_inherit_registered(state, handles, 1);
     DarwinBootstrapPort bootstrap = state->bootstrap;
     uint32_t access = state->task_access_channel;
     int storage_folders = state->storage_folders;
@@ -12643,7 +12689,7 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     uint32_t handles[3] = {0};
     DarwinBootstrapPort bootstrap = preserve_registered ? state->bootstrap : (DarwinBootstrapPort){0};
     uint32_t access = preserve_registered ? state->task_access_channel : 0;
-    if (preserve_registered) darwin_inherit_registered(state, handles);
+    if (preserve_registered) darwin_inherit_registered(state, handles, 0);
     darwin_sandbox_references_clear(state);
     for (size_t i = 0; i < state->port_slots; ++i) {
         DarwinPort *port = darwin_port_at(state, i);
