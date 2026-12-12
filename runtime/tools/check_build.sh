@@ -251,6 +251,7 @@ tests/android/test_recording.py     I
 tests/android/record_wait.c         I
 tests/android/boot_kernel.c         I
 tests/android/cold_boot.py          I
+tests/android/test_cold_boot.py     I
 tests/android/*                     L
 tests/cli/*                         E
 tests/arch/*                        X
@@ -865,6 +866,10 @@ check_I() {
             return
         fi
         sed 's/^/    /' "$out/I.gpu-proxy.log"
+        if ! python3 -B "$runtime/../tests/android/test_cold_boot.py"; then
+            fail I "Android cold boot evidence"
+            return
+        fi
         if command -v zig >/dev/null 2>&1; then
             if ! zig cc -target aarch64-linux-musl -std=gnu11 -Wall -Wextra -Werror -c -o "$out/I.internet.o" \
                 "$runtime/../tests/android/internet.c"; then
