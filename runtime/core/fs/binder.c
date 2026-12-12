@@ -1582,14 +1582,14 @@ static int awaiting_reply(const KernelBinder *binder, uint32_t proc, int32_t tid
 }
 
 static void ready_work(BinderFile *file, KernelBinderEvent **event, KernelBinderTransaction **tx,
-                       KernelBinderNode **notice) {
+                       KernelBinderNode **notice, int *allow_proc) {
     KernelBinder *binder = file->instance->binder;
     int32_t tid = kernel_current->tid;
     *event = NULL;
     *tx = NULL;
     *notice = NULL;
     KernelBinderThread *thread = thread_of(binder, file->id, tid, 0);
-    int looper = thread && thread->looper && !pending_reply(binder, file->id, tid) &&
+    int looper = *allow_proc && thread && thread->looper && !pending_reply(binder, file->id, tid) &&
                  !awaiting_reply(binder, file->id, tid);
     // Linux drains the calling thread's todo list before the process todo
     // list. A waiting caller cannot consume another thread's completion or
@@ -1612,6 +1612,10 @@ static void ready_work(BinderFile *file, KernelBinderEvent **event, KernelBinder
             candidate->to_tid && candidate->sequence < thread_sequence) thread_sequence = candidate->sequence;
     }
     if (thread_sequence != UINT64_MAX) looper = 0;
+    // As in binder_thread_read, draining thread work must not make this
+    // read eligible for process work. libbinder may still hold caller locks
+    // while waiting for a one-way completion.
+    *allow_proc = looper;
     uint64_t sequence = UINT64_MAX;
     for (unsigned i = 0; i < KERNEL_BINDER_EVENTS; ++i) {
         KernelBinderEvent *candidate = &binder->events[i];
@@ -1696,11 +1700,12 @@ static int read_node(BinderFile *file, const GuestMemory *memory, uint64_t addre
     return (int)size;
 }
 
-static int read_one(BinderFile *file, const GuestMemory *memory, BinderWriteRead *io, int *transaction) {
+static int read_one(BinderFile *file, const GuestMemory *memory, BinderWriteRead *io,
+                    int *transaction, int *allow_proc) {
     KernelBinderEvent *event;
     KernelBinderTransaction *tx;
     KernelBinderNode *notice;
-    ready_work(file, &event, &tx, &notice);
+    ready_work(file, &event, &tx, &notice, allow_proc);
     uint64_t address = io->read_buffer + io->read_consumed;
     uint64_t available = io->read_size - io->read_consumed;
     if (notice) return read_node(file, memory, address, available, notice);
@@ -1737,9 +1742,7 @@ static int read_one(BinderFile *file, const GuestMemory *memory, BinderWriteRead
 }
 
 static int read_available(BinderFile *file, const GuestMemory *memory, BinderWriteRead *io, int armed) {
-    // The Linux read side starts with BR_NOOP, then fills the caller's buffer
-    // with thread work before considering process work. It stops after a
-    // transaction so userspace can process it before more work is delivered.
+    // Each read starts with BR_NOOP and stops after at most one transaction.
     if (!io->read_consumed) {
         uint32_t noop = BR_NOOP;
         if (io->read_size < sizeof(noop)) return -LINUX_ENOSPC;
@@ -1747,7 +1750,7 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
         io->read_consumed = sizeof(noop);
     }
     int nonblock = (file->flags & KOPEN_NONBLOCK) != 0;
-    int delivered = 0, result = 0;
+    int delivered = 0, result = 0, allow_proc = 1;
     lock(file->instance);
     KernelBinder *binder = file->instance->binder;
     KernelBinderThread *thread = thread_of(binder, file->id, kernel_current->tid, 1);
@@ -1759,7 +1762,7 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
     thread->parked = 0;
     while (io->read_size - io->read_consumed >= sizeof(uint32_t)) {
         int transaction = 0;
-        result = read_one(file, memory, io, &transaction);
+        result = read_one(file, memory, io, &transaction, &allow_proc);
         if (result <= 0) break;
         io->read_consumed += (uint64_t)result;
         delivered = 1;
@@ -2085,7 +2088,8 @@ static uint32_t binder_poll(void *object) {
     KernelBinderTransaction *tx;
     lock(file->instance);
     KernelBinderNode *notice;
-    ready_work(file, &event, &tx, &notice);
+    int allow_proc = 1;
+    ready_work(file, &event, &tx, &notice, &allow_proc);
     unlock(file->instance);
     return event || tx || notice ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM : 0;
 }
