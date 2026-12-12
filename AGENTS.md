@@ -132,8 +132,9 @@ them; `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` and `SSL_CERT_DIR` are honoured
 `runtime/refactor/34-fetch.md`) and checks its SHA-256. vmia unpacks archives itself (`core/util/archive.h`:
 tar, plain or compressed with zstd or gzip; zstd's decoder, like Mbed TLS, is vendored in `runtime/third_party/`),
 never through a symbolic link. Offline, install the image from a file instead:
-`vmia import /tmp/alpine.tar.gz` (or `.tar.zst`). Tests do not use the network:
-they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image is not fetched yet.
+`vmia import /tmp/alpine.tar.gz` (or `.tar.zst`). Offline tests point `images/default/rootfs` at
+`VMIA_TEST_ROOTFS`. On Windows the launcher converts the download to a read-only pack.
+The manual Windows x64 preflight uses the network to exercise a fresh `VMIA_HOME`.
 
 ## What runs where
 

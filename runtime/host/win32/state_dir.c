@@ -1,7 +1,6 @@
-// The state directory's files on Windows (core/instance/launch.h, refactor/31-cli.md section
-// 6.1). Directories and downloads (refactor/34-fetch.md) are made here; writing an image's files
-// is not there yet: the image is put at $VMIA_HOME\images\default\rootfs by hand, a rootfs pack
-// (tools/pack_rootfs.py), until vmia compile embeds it.
+// The Windows state directory (core/instance/launch.h, refactor/31-cli.md section 6.1).
+// Convert the downloaded archive into a read-only pack so Alpine links and
+// permissions survive without creating host symlinks.
 
 #include "core/instance/launch.h"
 #include "host/win32/worker_options.h"

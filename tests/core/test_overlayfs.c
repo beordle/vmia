@@ -380,6 +380,21 @@ static void test_open_directories(void) {
     CHECK_EQ(seek(fd, 0, SEEK_SET_), 0);
     CHECK(list_dir(fd, names, sizeof(names), 4096) > 0);
     CHECK(strstr(names, "later ") != NULL);
+    // A new worker must get the same directory at this position, or reject
+    // a different inode at the recorded name.
+    KernelOverlayDirectory record;
+    GuestFdResource reopened;
+    CHECK_EQ(kernel_overlayfs_directory(&overlay, guest_fd_get(&table, (int)fd), &record), 1);
+    CHECK(record.position > 0);
+    CHECK_EQ(kernel_overlayfs_reopen(&overlay, &record, &reopened), 0);
+    int copy = guest_fd_add(&table, reopened, 0);
+    CHECK(copy >= 0);
+    CHECK_EQ(list_dir(copy, names, sizeof(names), 4096), 0);
+    CHECK_EQ(seek(copy, 0, SEEK_SET_), 0);
+    CHECK(list_dir(copy, names, sizeof(names), 4096) > 0);
+    close_fd(copy);
+    ++record.ino;
+    CHECK_EQ(kernel_overlayfs_reopen(&overlay, &record, &reopened), -LINUX_ESTALE);
     // A directory descriptor is a working dirfd.
     int64_t file = open_at(fd, "later", KOPEN_RDONLY, 0);
     CHECK(file >= 0 && !strcmp(read_text(file, 8), "l"));

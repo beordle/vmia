@@ -25,7 +25,23 @@ sh runtime/tools/build_windows.sh /tmp/vmia-win-arm64 --arch aarch64
 
 ### Windows x64 with the default AppContainer
 
-For a headless Windows host, use a packed x86-64 Linux filesystem. The launcher opens the pack once and hands its file handle to the worker. Directory mounts also require Windows to authorize access to the individual files inside them.
+To start a persistent Alpine session, extract the Windows x64 archive and open PowerShell in the directory containing `vmia.exe`.
+
+```powershell
+.\vmia.exe shell
+```
+
+The first launch downloads and verifies Alpine 3.21.3. Inside the shell, run `echo hello > /root/note` and `exit`. From PowerShell, read the file in another session.
+
+```powershell
+.\vmia.exe shell -- cat /root/note
+.\vmia.exe shell -- apk add tree
+.\vmia.exe shell -- tree --version
+```
+
+By default the image, home directory and packages live under `%LOCALAPPDATA%\VMIA`. To keep them elsewhere, set `$env:VMIA_HOME` to a dedicated location on NTFS before the first launch. VMIA initializes access for its own empty `home` and `packages` directories. It leaves access to explicit directory mounts under your control.
+
+For a temporary session, use a packed x86-64 Linux filesystem. The launcher opens the pack once and hands its file handle to the worker. Directory mounts also require Windows to authorize access to the individual files inside them.
 
 To prepare a pack from a trusted Alpine x86-64 minirootfs tarball, run this command from a source checkout with Python 3. Copy the resulting file next to the extracted Windows executable.
 

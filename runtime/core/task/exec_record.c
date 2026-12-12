@@ -47,8 +47,8 @@ enum {
     FILE_FIFO,        // a shared FIFO endpoint: u32 index, u32 generation
     FILE_SOCKET,      // a native socket: u32 packet index, then the guest socket state
     FILE_STATUS,      // a shared file (KernelFileOps.share): u32 maker, u32 mount, u32 index, u32 generation, u64 identity
-    FILE_OVERLAY_DIRECTORY, // mount prefix, relative path, inode, position and flags
     FILE_PIDFD,       // a pidfd (core/task/pidfd.h): i32 pid, u64 identity, u32 flags
+    FILE_OVERLAY_DIRECTORY, // mount prefix, relative path, inode, position and flags
 };
 
 static int emit(void *context, const void *data, size_t size) {

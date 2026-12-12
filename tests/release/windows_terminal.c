@@ -134,7 +134,21 @@ int main(int argc, char **argv) {
     wchar_t first[] = L".\\vmia-windows-x86_64\\vmia.exe run -it --name term --root counter.pack /usr/bin/terminal";
     wchar_t second[] = L".\\vmia-windows-x86_64\\vmia.exe exec -it term /usr/bin/terminal";
     wchar_t shell[] = L".\\vmia-windows-x86_64\\vmia.exe run -it --root alpine.pack -e PS1=VMIA_READY /bin/sh -i";
+    wchar_t login[] = L".\\vmia-windows-x86_64\\vmia.exe shell";
     if (argc == 2) {
+        if (!strcmp(argv[1], "login")) return client(login);
+        if (!strcmp(argv[1], "default")) {
+            Session sh = {0};
+            wchar_t command[] = L".\\terminal.exe login";
+            start(&sh, command);
+            expect(&sh, "#");
+            send_keys(&sh, "cat vmia-no\t\r");
+            expect(&sh, "home-ok");
+            send_keys(&sh, "exit 23\r");
+            if (finish(&sh, 23)) return 1;
+            puts("Default login shell reopened the saved home");
+            return 0;
+        }
         if (!strcmp(argv[1], "run")) return client(first);
         if (!strcmp(argv[1], "exec")) return client(second);
         if (!strcmp(argv[1], "shell")) return client(shell);
