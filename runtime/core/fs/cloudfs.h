@@ -41,6 +41,39 @@ typedef enum {
 
 typedef struct CloudCommitJob CloudCommitJob;
 
+// One immutable proposal. A unique attempt names one authenticated destination.
+// The coordinator publishes both blobs at base_rev + 1 or durably cancels the attempt.
+typedef struct {
+    char ws_id[CLOUDFS_ID_MAX], attempt[CLOUDFS_ID_MAX];
+    uint64_t base_rev, manifest_len;
+    char manifest[CLOUDFS_KEY_LEN + 1], memory[CLOUDFS_KEY_LEN + 1];
+} CloudHandoff;
+
+typedef enum { CLOUD_QUERY, CLOUD_TRANSFER, CLOUD_CANCEL } CloudRequest;
+typedef enum { CLOUD_UNDECIDED, CLOUD_KEEP_SOURCE, CLOUD_USE_TARGET } CloudDecision;
+typedef enum {
+    CLOUD_ACTIVE, CLOUD_FROZEN, CLOUD_PREPARING, CLOUD_OFFERED, CLOUD_STANDBY, CLOUD_STAGED, CLOUD_RETIRED
+} CloudPhase;
+
+// Coordinator-side transition. The host authenticates the exact target (one live claimant per
+// attempt), verifies durable blobs, and locks the workspace head and (workspace, attempt) row in
+// one transaction. Persist both changes before acknowledging. Never recycle a lease or attempt.
+// Receipt rows start zeroed and must survive retries. Do not send these records to clients.
+typedef struct {
+    char id[CLOUDFS_ID_MAX], lease[CLOUDFS_ID_MAX];
+    uint64_t rev;
+    char manifest_key[CLOUDFS_KEY_LEN + 1], memory_blob[CLOUDFS_KEY_LEN + 1];
+} CloudHead;
+typedef struct {
+    CloudHandoff offer;
+    CloudDecision decision;
+    char owner[CLOUDFS_ID_MAX];
+} CloudReceipt;
+
+int kernel_cloudfs_decide(CloudHead *head, CloudReceipt *receipt, const CloudHandoff *offer, CloudRequest request,
+                          const char *source_lease, const char *fresh_lease, CloudDecision *decision,
+                          char grant[CLOUDFS_ID_MAX]);
+
 // Host primitive 2: remote CAS blob & atomic workspace manifest transport (R2 + D1 Worker).
 typedef struct {
     void *ctx;
@@ -60,6 +93,13 @@ typedef struct {
     int (*blobs_have)(void *ctx, const char *const *keys, size_t count, uint8_t *out_have);
     int (*blob_get)(void *ctx, const char *key, void *out, size_t cap, size_t *out_len);
     int (*blob_put)(void *ctx, const char *key, const void *data, size_t len);
+    // Optional durable transaction, serialized with manifest_commit. Compare the entire proposal
+    // and current source lease. A transfer atomically advances head and invalidates the old lease.
+    // Cancel records a permanent tombstone. Retries only report the durable outcome. A NULL lease
+    // is an authenticated target query. Only the current winner may receive a live grant, scoped
+    // to this exact attempt/revision. Delayed or superseded claims must fail closed.
+    int (*handoff)(void *ctx, const CloudHandoff *proposal, CloudRequest request, const char *source_lease,
+                   CloudDecision *decision, char grant[CLOUDFS_ID_MAX]);
 } HostWorkspaceTransport;
 
 typedef struct CloudChunk {
@@ -86,6 +126,10 @@ typedef struct {
 
 typedef struct KernelCloudFs {
     KernelMutex lock;
+    CloudPhase phase;
+    unsigned writers;
+    int committing, resolving;
+    CloudHandoff offer;
     char ws_id[CLOUDFS_ID_MAX];
     char lease[CLOUDFS_ID_MAX];
     char memory_blob[CLOUDFS_KEY_LEN + 1];
@@ -120,6 +164,17 @@ int kernel_cloudfs_init(KernelCloudFs *fs, const char *ws_id, const char *lease,
                         const uint8_t *tenant_salt, size_t salt_len, size_t chunk_size,
                         const HostLocalCache *cache, const HostWorkspaceTransport *transport);
 void kernel_cloudfs_destroy(KernelCloudFs *fs);
+
+// The caller stops all guest writers before freeze, then captures the memory image while frozen.
+// Failures before a proposal exists can thaw locally. After prepare only a durable decision can
+// reactivate either side. Stage on a fresh instance initialized without a lease. Keep the guest
+// paused until resolve returns 0. -EAGAIN/errors keep it paused, -ESTALE retires a losing side.
+int kernel_cloudfs_freeze(KernelCloudFs *fs);
+int kernel_cloudfs_thaw(KernelCloudFs *fs);
+int kernel_cloudfs_prepare(KernelCloudFs *fs, const char *attempt, const void *memory, size_t size,
+                           CloudHandoff *offer);
+int kernel_cloudfs_stage(KernelCloudFs *fs, const CloudHandoff *offer, const void *memory, size_t size);
+int kernel_cloudfs_resolve(KernelCloudFs *fs, CloudRequest request);
 
 // Loads workspace head manifest from remote transport (lazy: chunks are fetched on read).
 int kernel_cloudfs_load(KernelCloudFs *fs);
