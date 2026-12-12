@@ -275,6 +275,14 @@ python3 tests/elf-runtime/claude_desktop_frame.py "$run" --reject-shell-fallback
 其中 N 必须大于零。只有初始化、没有提取结果也会失败。观察期间出现过超时或
 提取失败，即使随后重试成功也算失败。可同时使用 `--reload`。
 
+连续冷启动时每轮都用新目录。一次传入多个目录可以逐轮查看首帧和环境提取，
+任意一轮失败时整组返回非零。重复目录、混合多轮 CCD 初始化记录或只在本次
+初始化之前出现的成功记录都不能通过严格检查。
+
+```sh
+python3 tests/elf-runtime/claude_desktop_frame.py --reject-shell-fallback "$run1" "$run2" "$run3"
+```
+
 定位时分别核对主进程启动 Helper、Helper 启动 shell、回收 shell 和主进程处理
 结果的时间。曾观察到 shell 在约 3.6 秒内完成，主线程却在同步扫描输入法目录，
 约 10 秒后才处理子进程事件。还有一类超时发生在 Helper 尚未启动 shell 时。
@@ -287,6 +295,13 @@ python3 tests/elf-runtime/claude_desktop_frame.py "$run" --reject-shell-fallback
 三轮首次提取都超时。另一次跟踪中，从 Helper 创建返回到它启动
 `disclaimer` 返回已用约 6.75 秒，此时 zsh 还未开始运行。
 这些结果不能证明冷启动已稳定满足应用期限。
+
+后续用同一份只读磁盘映像对照。Helper 可执行文件的一次 `fstatfs` 从 77 次代理
+请求降至 9 次。在下层只读打开和流式请求合并之后的一次跟踪中，Helper 创建返回
+到启动 `disclaimer` 返回用时 4.49 秒，再到启动 zsh 返回用时 0.36 秒。zsh 最后
+执行了 `env`，退出后 13 毫秒 Helper 就完成了 `wait4`。从 Helper 创建返回到
+回收子进程共用 6.60 秒，这轮 CCD 仍报超时。计时取各调用返回时的单调时钟，
+不能从精度只有秒的 CCD 日志推断应用内部定时器的起点。
 
 #### 验证离线页按钮
 
