@@ -2238,7 +2238,7 @@ static int restore_sysv_region(KernelSnapshotRestore *restore, RestoreState *sta
 
 static int restore_ro_file_region(KernelSnapshotRestore *restore, RestoreState *state, SnapshotReader *in,
                                   GuestRegion region) {
-    char path[KERNEL_PATH_MAX];
+    char path[sizeof(((DarwinCacheBacking *)0)->path)];
     snapshot_get_string(in, path, sizeof(path));
     uint64_t file_offset = snapshot_get_u64(in);
     const MmSpace *space = restore->memory;
@@ -2285,7 +2285,7 @@ static unsigned char *rebase_guest_page_at(void *ctx, uint64_t byte_offset) {
 static int restore_ro_file_rebased_region(KernelSnapshotRestore *restore, RestoreState *state, SnapshotReader *in,
                                           GuestRegion region, int writable) {
     if (!restore->darwin) return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore a Darwin cache");
-    char path[KERNEL_PATH_MAX], slide_path[KERNEL_PATH_MAX];
+    char path[sizeof(((DarwinCacheBacking *)0)->path)], slide_path[sizeof(((DarwinCacheBacking *)0)->slide_info_path)];
     snapshot_get_string(in, path, sizeof(path));
     uint64_t file_offset = snapshot_get_u64(in);
     snapshot_get_string(in, slide_path, sizeof(slide_path));
