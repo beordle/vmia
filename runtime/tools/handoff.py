@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def require(condition, reason):
@@ -56,7 +57,7 @@ class Authority:
             self.directory.mkdir(mode=0o700)
         path = self.directory / "authority.sqlite"
         require(create or path.is_file(), "no such authority")
-        self.db = sqlite3.connect(path, timeout=0, isolation_level=None)
+        self.db = sqlite3.connect(path, timeout=5, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA synchronous=FULL")
         if create:
@@ -67,6 +68,7 @@ class Authority:
                 CREATE TABLE receipt(attempt TEXT PRIMARY KEY, base INTEGER NOT NULL,
                     source TEXT NOT NULL, target TEXT NOT NULL UNIQUE, endpoint TEXT NOT NULL,
                     snapshot TEXT NOT NULL, phase TEXT NOT NULL);
+                CREATE TABLE retired(owner TEXT PRIMARY KEY, attempt TEXT NOT NULL UNIQUE);
             """)
 
     @contextlib.contextmanager
@@ -104,6 +106,23 @@ class Authority:
             self.db.execute("UPDATE head SET phase='preparing'")
         return self.receipt(attempt)
 
+    def observe_exit(self, owner, status):
+        # Only the foreground supervisor that launched this instance witnesses
+        # its exit. A control-channel ACK alone can precede a broker's decision
+        # reaching every worker. A normal program exit is not a transfer.
+        with self.transaction():
+            head = self.head()
+            if head["owner"] == owner and head["phase"] == "retiring" and status == 0:
+                self.db.execute("""INSERT INTO retired SELECT source, attempt FROM receipt
+                                   WHERE source=? AND phase='retiring'""", (owner,))
+            elif head["owner"] == owner and head["phase"] == "active":
+                self.db.execute("UPDATE head SET phase='finished'")
+        return status
+
+    def retired(self, cut):
+        return self.db.execute("SELECT 1 FROM retired WHERE owner=? AND attempt=?",
+                               (cut["source"], cut["attempt"])).fetchone() is not None
+
     def transition(self, attempt, old, new):
         allowed = {("preparing", "cancelled"), ("preparing", "retiring"),
                    ("retiring", "committed"), ("committed", "granted")}
@@ -114,6 +133,7 @@ class Authority:
             head = self.check(cut["base"] + (old == "committed"), old)
             require(head["owner"] == cut["target" if old == "committed" else "source"], "stale lease")
             if new == "committed":
+                require(self.retired(cut), "source supervisor did not confirm exit")
                 self.db.execute("UPDATE head SET revision=revision+1,owner=?,endpoint=?",
                                 (cut["target"], cut["endpoint"]))
             phase = "active" if new in ("cancelled", "granted") else new
@@ -229,12 +249,16 @@ def activate(auth, args, cut, path, source=None):
         if source is not None:
             auth.transition(attempt, "preparing", "retiring")
             retire(source)
+            deadline = time.monotonic() + 30
+            while not auth.retired(cut):
+                require(time.monotonic() < deadline, "source exit unconfirmed, grant withheld")
+                time.sleep(0.025)
             auth.transition(attempt, "retiring", "committed")
         # After a crash in committed, the target can be staged again. Spend the
         # grant durably BEFORE writing G. Even a lost reply cannot repeat G.
         require(target.poll() is None, "lost committed standby")
         auth.transition(attempt, "committed", "granted")
-        return run_target(target)
+        return auth.observe_exit(cut["target"], run_target(target))
 
 
 def move(auth, args):
@@ -290,8 +314,9 @@ def main():
     if args.action == "run":
         owner = token()
         auth.db.execute("INSERT INTO head VALUES(1,0,?,?,'','active')", (owner, digest(args.root)))
-        return subprocess.call([args.vmia, "run", "--handoff", "--name", owner, "--engine", args.engine,
-                                "--root", args.root, *args.program], stdin=subprocess.DEVNULL)
+        status = subprocess.call([args.vmia, "run", "--handoff", "--name", owner, "--engine", args.engine,
+                                  "--root", args.root, *args.program], stdin=subprocess.DEVNULL)
+        return auth.observe_exit(owner, status)
     if args.action == "move":
         if args.to:
             args.to = str(Path(args.to).resolve(strict=True))

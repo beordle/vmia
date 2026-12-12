@@ -36,6 +36,11 @@ def ledger(store):
     other = Authority(store)
     denied(lambda: other.transition("move", "preparing", "cancelled"))
     denied(lambda: other.transition("move", "committed", "granted"))
+    denied(lambda: db.transition("move", "retiring", "committed"))
+    other.observe_exit("wrong-owner", 0)
+    other.observe_exit("a", 125)
+    denied(lambda: db.transition("move", "retiring", "committed"))
+    other.observe_exit("a", 0)
     db.transition("move", "retiring", "committed")
     db.db.close()  # lose the reply to commit
     require(other.head()["owner"] == cut["target"], "wrong owner after reopening")
@@ -88,7 +93,7 @@ def exercise(work, vmia, pack):
         require(target.wait(timeout=30) == back.wait(timeout=30) == 0, "round trip failed")
         ticks = [f"tick {i}".encode() for i in range(1, 13)] + [b"DONE"]
         require(suffix and prefix + middle + suffix == ticks, f"counter discontinuity {prefix} {middle} {suffix}")
-        require(auth.check(2, "active")["endpoint"] == "", "wrong endpoint after return")
+        require(auth.check(2, "finished")["endpoint"] == "", "wrong endpoint after return")
         print("managed handoff: aborted standby, source resumed, two transfers, one continuous counter")
 
 
