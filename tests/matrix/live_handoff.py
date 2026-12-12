@@ -41,7 +41,13 @@ def identity(side, directory, openssl):
     if side == "linux":
         addresses = subprocess.check_output(["hostname", "-I"], text=True).split()
         private = [ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
-        host = next(a for a in addresses if any(ipaddress.ip_address(a) in net for net in private))
+        # Prefer the interface the runner uses for the Actions service,
+        # not a container bridge. UDP connect here only asks for a route.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+            route.connect(("github.com", 443))
+            host = route.getsockname()[0]
+        check(host in addresses and any(ipaddress.ip_address(host) in net for net in private),
+              "live acceptance needs a private runner interface")
         with socket.socket() as listener:
             listener.bind((host, 0))
             (dest / "address.json").write_text(json.dumps(listener.getsockname()))
@@ -63,7 +69,7 @@ def accept():
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind(address())
         server.listen(1)
-        server.settimeout(90)
+        server.settimeout(60)
         conn, _ = server.accept()
     with conn:
         conn.settimeout(120)
@@ -94,6 +100,11 @@ def endpoint(action):
     # Invoked via handoff.py --to. Forward only the protocol's known messages.
     src, dst = sys.stdin.buffer, sys.stdout.buffer
     with accept() as peer:
+        if action == "ping":
+            send(peer, b"ping\n")
+            check(peer.readline() == b"READY\n", "paired runner not ready")
+            print("Private TLS channel ready", flush=True)
+            return 0
         if action == "stop":
             send(peer, b"stop\n")
             check(peer.readline() == b"STOPPED\n", "endpoint did not stop")
@@ -185,18 +196,25 @@ def windows():
             errors.append(str(exc))
 
     os.environ["VMIA_HOME"] = str(Path("state").absolute())
-    deadline = time.monotonic() + 540
+    deadline = time.monotonic() + 180
+    last_error = None
     while time.monotonic() < deadline:
         try:
             raw = socket.create_connection(address(), timeout=4)
-        except OSError:
-            time.sleep(0.1)
+        except OSError as error:
+            last_error = error
+            time.sleep(0.2)
             continue
         raw.settimeout(120)
         sock = ctx.wrap_socket(raw, server_hostname="vmia-linux")
         with sock.makefile("rb", buffering=0) as stream:
             # Read only the operation, leaving the offer for the connection worker.
             mode = stream.readline(24).decode().strip()
+        if mode == "ping":
+            with sock:
+                sock.sendall(b"READY\n")
+            print("Windows agent connected", flush=True)
+            continue
         check(mode in ("stop", "send", "crash", "drop", "eager", "lazy"), "unknown operation")
         print("Windows endpoint", mode, flush=True)
         if mode == "stop":
@@ -210,7 +228,7 @@ def windows():
         thread = threading.Thread(target=session, args=(sock, mode), daemon=True)
         thread.start()
         workers.append(thread)
-    raise RuntimeError("no more controller requests")
+    raise RuntimeError("timed out waiting for a controller request") from last_error
 
 
 def exercise(root, program, mode, failovers):
@@ -222,7 +240,7 @@ def exercise(root, program, mode, failovers):
     wrapper.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "endpoint"]) +
                        ' "$1"\n')
     wrapper.chmod(0o700)
-    move = [*tool, "move", *base, "--revision", "0", "--to", wrapper]
+    move = [*tool, "move", *base, "--timings", "--revision", "0", "--to", wrapper]
     env = dict(os.environ, VMIA_HOME=str(root / "home"))
 
     with contextlib.ExitStack() as stack:
@@ -265,7 +283,7 @@ def exercise(root, program, mode, failovers):
         Path("mode").write_text(mode)
         mid = transfer(src, move, "Linux -> Windows")
         authority.check(1, "active")
-        back = [*tool, "move", *base, "--revision", "1"]
+        back = [*tool, "move", *base, "--timings", "--revision", "1"]
         if mode == "eager":
             back.append("--lazy")
         dst = transfer(mid, back, "Windows -> Linux")
