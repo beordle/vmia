@@ -18,10 +18,8 @@
 // `?aot=off` runs everything in the interpreter (`--debug aot=off`), to compare; `?preload=off` takes
 // the images but compiles a module only when a block of it is about to run (vmia.mjs, aot), not all
 // of them before the shell starts; `?translate=off` starts no translator.
-import {Vmia, AotTier2Scheduler} from './vmia.mjs';
-import {connectPostCopyWs} from './postcopy.mjs';
+import {Vmia, AotTier2Scheduler, compileRuntime, connectPostCopyWs, WispNetwork} from './sdk.mjs';
 import {AotStore} from './store.mjs';
-import {WispNetwork} from './wisp/client.mjs';
 import {WebGL2Gl} from './gl.mjs';
 import {WebGPUGl} from './webgpu_gl.mjs';
 import {WebGPUVk} from './webgpu_vk.mjs';
@@ -34,16 +32,6 @@ const TRANSLATE_EVERY_MS = 1000; // how often the interpreter's new blocks go to
 // worker that ends gives the browser all of it back, and the next request starts another (the
 // compiled vmia.wasm is shared; its instance is made again in a few milliseconds).
 const TRANSLATOR_IDLE_MS = 10000;
-
-// The module `name`, compiled as it comes where the server says it is WebAssembly (no copy of its
-// bytes is left in JavaScript), else from its bytes.
-async function fetchModule(name) {
-  const response = await fetch(new URL(name, import.meta.url));
-  if (!response.ok) throw new Error(`${name}: ${response.status} ${response.statusText}`);
-  if (WebAssembly.compileStreaming && response.headers.get('content-type')?.startsWith('application/wasm'))
-    return WebAssembly.compileStreaming(response);
-  return WebAssembly.compile(await response.arrayBuffer());
-}
 
 // The root file system, read as it comes from the start (so the download never waits for
 // vmia.wasm) and given to the instance chunk by chunk once it is there (Vmia.imageFrom): no copy
@@ -245,8 +233,8 @@ onmessage = async ({data}) => {
     const canMt = typeof SharedArrayBuffer !== 'undefined' &&
       (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
     const wasm = canMt
-      ? await fetchModule('vmia-mt.wasm').catch(() => fetchModule('vmia.wasm'))
-      : await fetchModule('vmia.wasm');
+      ? await compileRuntime({threads: true}).catch(() => compileRuntime())
+      : await compileRuntime();
     trail(canMt ? 'vmia-mt.wasm (or fallback) compiled' : 'vmia.wasm compiled');
     let nextAudioId = 1;
     const output = {

@@ -52,6 +52,15 @@ test('the download index advances after the new checksum manifest is available',
     assert.ok(!after.includes(oldVersion));
 });
 
+test('the optional mirror lists the npm archive with its checksum', async () => {
+    const bucket = memoryBucket();
+    await bucket.put(`${newVersion}/SHA256SUMS.txt`, 1, `${newHash}  vmia-runtime.tar.gz\n`);
+    const html = await (await downloadIndex(bucket, 'GET')).text();
+    assert.ok(html.includes(`href="/downloads/${newVersion}/vmia-runtime.tar.gz"`));
+    assert.ok(html.includes('JavaScript SDK (npm)'));
+    assert.ok(html.includes(`<code>${newHash}</code>`));
+});
+
 test('the download index returns 404 for a bucket with no completed releases', async () => {
     const bucket = memoryBucket();
     bucket.put(`${newVersion}/${archive}`, 1);

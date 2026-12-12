@@ -9,7 +9,7 @@
 // Messages: in {type: 'start', module} (vmia.wasm, compiled), {type: 'build', request} (aotPending's);
 // out {type: 'built', region, index, modules: [{name, module}], blocks, units, ms} or
 // {type: 'failed', region, text}.
-import {Vmia} from './vmia.mjs';
+import {Vmia} from './sdk.mjs';
 import {AotStore} from './store.mjs';
 
 let vmia = null, store = null;

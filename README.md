@@ -2,7 +2,7 @@
 
 VMIA runs supported Linux ELF programs in user space without root or a container runtime. It can save a running workload to a local checkpoint and resume it later.
 
-**Get VMIA Alpha** from the [download index](https://wisp.me/downloads/) or [GitHub Releases](https://github.com/beordle/vmia/releases). Extract the archive for your host and follow the Quick Start inside it.
+**Get VMIA Alpha** from [GitHub Releases](https://github.com/beordle/vmia/releases). Extract the archive for your host and follow the Quick Start inside it.
 
 **Release-tested** on Linux x86-64 and Apple Silicon macOS with matching Linux guests, using Shadow for ELF execution, checkpoint and restore. Linux AArch64, macOS Rosetta, Windows x64 and ARM64, and WebAssembly archives are previews. See [Alpha release support](RELEASE_SUPPORT.md) for what each archive is checked for.
 
@@ -43,7 +43,7 @@ Apple HV (M:N)       (VEH lazy pager)           MT (SAB) / no-COOP    (8 MiB PSR
 
 ### 1. Get a native CLI
 
-On Linux x86-64 or Apple Silicon macOS, extract the matching [Alpha archive](https://wisp.me/downloads/) and change into the directory containing `vmia`. Keep the macOS worker bundle beside the executable.
+On Linux x86-64 or Apple Silicon macOS, extract the matching [Alpha archive](https://github.com/beordle/vmia/releases) and change into the directory containing `vmia`. Keep the macOS worker bundle beside the executable.
 
 To build from a repository checkout on Apple Silicon, install the Xcode Command Line Tools and run this block from the checkout.
 
@@ -134,6 +134,22 @@ ZIG=.../zig sh runtime/tools/build_web.sh /path/to/rootfs /tmp/web
 node runtime/embed/web/serve.mjs /tmp/web
 ```
 
+### 4. Embed VMIA in a JavaScript application
+
+The [JavaScript SDK](runtime/embed/README.md) packages the same runtime for Node.js 22+ and
+browsers. Build it locally with Zig, Python 3.12+, Node.js and npm, or download
+`vmia-runtime.tar.gz` from a release that includes it.
+
+```sh
+sh tests/release/build_wasm_sdk.sh dev dist/sdk
+npm install --no-save ./dist/sdk/vmia-runtime.tar.gz
+sh runtime/tools/build_web.sh --sdk node_modules/@vmia/runtime /path/to/rootfs /tmp/web
+node runtime/embed/web/serve.mjs /tmp/web
+```
+
+The installed SDK path skips compilation and ahead-of-time image generation. Use the
+source build above for precompiled images or single-file HTML.
+
 See the [Cookbook](docs/cookbook.md) for macOS `--engine hv`, guest mount and egress controls, remote snapshots, GDB/LLDB, and ESP32-S3 QEMU recipes.
 
 ---
@@ -196,7 +212,7 @@ moon run vmia:live-macos             # macOS Apple Silicon suite (shadow + hv + 
 
 The [self-hosted runners](CONTRIBUTING.md#self-hosted-runners) run preflight on pushes to `main` and manual dispatches. Linux builds a Windows x64 executable and a Linux counter for the optional native Windows smoke test.
 
-Version-tag releases run the full Linux core suite and the Linux x86-64 and Apple Silicon macOS release baselines on the tagged commit. Uploads to wisp.me require those checks and verification of the packaged release archives. A manual run of the release workflow builds and verifies the bundle in GitHub Actions.
+Version-tag releases run the full Linux core suite and the Linux x86-64 and Apple Silicon macOS release baselines on the tagged commit. GitHub publishes verified archives first. The optional wisp.me mirror runs afterward. A manual run of the release workflow builds and verifies the bundle in GitHub Actions.
 
 Conformance & stress testing includes external Linux suites under [tests/external/](tests/external/) (gVisor syscall tests and LTP), Go runtime preemption/stress (`moon run vmia:ci-go`), LeakSanitizer CI, and dual-arch QEMU + Wasm E2E suites.
 

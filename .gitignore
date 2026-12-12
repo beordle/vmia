@@ -10,6 +10,7 @@ __pycache__/
 # Local builds and runtime test outputs.
 /vmia
 /dist/
+node_modules/
 /outputs/
 a.out
 .moon/cache/

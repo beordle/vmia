@@ -51,7 +51,8 @@
 #    refactor/40-wisp.md); without Node (NODE, else node
 #    on PATH) or a root file system it only builds; and the IR's WebAssembly back end agrees with the
 #    IR interpreter on random IR and on x86-64 blocks lifted from VMIA_TEST_ROOTFS's busybox
-#    (tests/wasm/ir_diff.sh; refactor/39-aot.md)
+#    (tests/wasm/ir_diff.sh; refactor/39-aot.md). With Node 22+ and npm, install the SDK offline
+#    and run a Linux ELF under its single-threaded and threaded modules.
 # H  the browser page (runtime/embed/web/; refactor/39-terminals.md, section 6): tools/build_web.sh
 #    makes its static directory from VMIA_TEST_ROOTFS, and headless Chromium, driven by Playwright,
 #    opens a login shell in it, cross-origin isolated and not, types, interrupts, pastes and resizes,
@@ -210,6 +211,8 @@ runtime/host/darwin/instance.*       BGI
 runtime/host/darwin/*               BG
 runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
+runtime/tools/wasm_sdk.py           VH
+tests/release/*wasm_sdk*            V
 runtime/worker/wasm_*               VH
 runtime/embed/web/*                 H
 runtime/embed/wisp/cloudflare/*     V
@@ -567,10 +570,20 @@ check_D() {
     fi
 }
 
+check_wasm_sdk() {
+    if ! command -v npm >/dev/null || ! node -e 'process.exit(parseInt(process.versions.node, 10) < 22 ? 1 : 0)' 2>/dev/null; then
+        printf '%s\n' 'wasm: no Node 22+ or npm, skipped SDK install and execution'
+        return 0
+    fi
+    ZIG="$zig" sh "$runtime/../tests/release/build_wasm_sdk.sh" dev "$out/V-sdk" &&
+        ZIG="$zig" sh "$runtime/../tests/release/wasm_sdk.sh" dev "$out/V-sdk/vmia-runtime.tar.gz"
+}
+
 check_V() {
     need_zig V || return 0
     if ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" >"$out/V.log" 2>&1 &&
-        ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" >>"$out/V.log" 2>&1; then
+        ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" >>"$out/V.log" 2>&1 &&
+        check_wasm_sdk >>"$out/V.log" 2>&1; then
         grep -E '^(wasm|ir_diff): no ' "$out/V.log" | sed 's/^/    /' || :
         pass V
     else

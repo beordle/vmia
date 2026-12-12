@@ -102,10 +102,11 @@ tasks:
   js-syntax:
     script: |
       set -eu
-      for module in runtime/embed/js/*.mjs runtime/embed/web/*.mjs runtime/embed/web/cloudflare/downloads/*.mjs; do
+      for module in runtime/embed/sdk.mjs runtime/embed/js/*.mjs runtime/embed/web/*.mjs runtime/embed/web/cloudflare/downloads/*.mjs; do
         node --check "$module"
       done
     inputs:
+      - 'runtime/embed/sdk.mjs'
       - 'runtime/embed/js/*.mjs'
       - 'runtime/embed/web/*.mjs'
       - 'runtime/embed/web/cloudflare/downloads/*.mjs'

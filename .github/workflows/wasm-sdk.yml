@@ -1,0 +1,41 @@
+name: Wasm SDK
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: dev
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ inputs.version || 'dev' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-moon-zig
+      - name: Build both WebAssembly modules and pack the SDK
+        run: sh tests/release/build_wasm_sdk.sh "$VERSION" dist/out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-wasm
+          path: |
+            dist/out/vmia-wasm.tar.gz
+            dist/out/vmia-runtime.tar.gz
+          if-no-files-found: error
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-wasm
+          path: dist/test
+      - name: Verify archived modules and execute both SDK variants offline
+        run: |
+          python3 tests/release/verify_archive.py wasm dist/test/vmia-wasm.tar.gz "$VERSION" "$(git rev-parse HEAD)"
+          sh tests/release/wasm_sdk.sh "$VERSION" dist/test/vmia-runtime.tar.gz

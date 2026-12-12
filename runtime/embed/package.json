@@ -1,0 +1,19 @@
+{
+  "name": "@vmia/runtime",
+  "version": "0.0.0-dev",
+  "private": true,
+  "description": "Run trusted Linux ELF programs in Node.js or a browser with VMIA WebAssembly",
+  "type": "module",
+  "exports": {
+    ".": "./sdk.mjs",
+    "./vmia.wasm": "./vmia.wasm",
+    "./vmia-mt.wasm": "./vmia-mt.wasm"
+  },
+  "engines": { "node": ">=22" },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/beordle/vmia.git",
+    "directory": "runtime/embed"
+  }
+}
