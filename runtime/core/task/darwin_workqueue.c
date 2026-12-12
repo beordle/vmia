@@ -1151,6 +1151,10 @@ static int dispatch_pending_event(KernelTask *task, const DarwinHost *darwin) {
             event->dispatching = 0;
             if (error) {
                 wq_set_pending(queue, event, event->pending | saved_pending);
+                // Do not leak -EAGAIN (e.g. process->freezing during concurrent fork/posix_spawn)
+                // back to libdispatch's kevent_qos(), which aborts on EAGAIN. The event remains
+                // pending and will be picked up once an existing worker returns or after unfreeze.
+                if (error == -LINUX_EAGAIN) return 0;
                 return error;
             }
             unsigned concurrent_pending = event->pending;

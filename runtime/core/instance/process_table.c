@@ -525,6 +525,7 @@ static void wake_lifecycle(KernelProcessTable *table, int published) {
 }
 
 static void drop_darwin_sandbox(KernelPidTable *records, KernelPidRecord *record) {
+    record->darwin_sandbox_permissive = 0;
     if (record->darwin_sandbox) {
         --records->darwin_sandbox_policies[record->darwin_sandbox - 1].references;
         record->darwin_sandbox = 0;
@@ -818,6 +819,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->darwin_responsible_pid = creator->darwin_responsible_pid;
             record->darwin_responsible_identity = creator->darwin_responsible_identity;
             record->darwin_sandbox = creator->darwin_sandbox;
+            record->darwin_sandbox_permissive = creator->darwin_sandbox_permissive;
             record->darwin_platform_binary = creator->darwin_platform_binary;
             record->darwin_nice = creator->darwin_nice;
             record->darwin_disk_policy = creator->darwin_disk_policy;
@@ -2618,43 +2620,55 @@ int kernel_ptable_darwin_listpids(KernelProcessTable *table, int32_t observer, u
 
 int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size) {
     if (!table) return -LINUX_EOPNOTSUPP;
-    if (size > KERNEL_DARWIN_SANDBOX_BYTES) return -LINUX_E2BIG;
     KernelPidTable *records = table->records;
     if (!records->darwin_sandbox_schema) return 0;
-    DarwinSandboxProfile profile;
-    int result = darwin_sandbox_profile_decode(bytes, size, &profile);
-    if (!result) result = darwin_sandbox_check_guest_profile(&profile, records->darwin_sandbox_schema);
-    if (result == -LINUX_EOPNOTSUPP && (records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED)) return 0;
-    if (result) return result;
+    int permissive = 0;
+    if (!bytes || size > KERNEL_DARWIN_SANDBOX_BYTES) {
+        if (!(records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED)) return -LINUX_E2BIG;
+        permissive = 1;
+    } else {
+        DarwinSandboxProfile profile;
+        int result = darwin_sandbox_profile_decode(bytes, size, &profile);
+        if (!result) result = darwin_sandbox_check_guest_profile(&profile, records->darwin_sandbox_schema);
+        if (result == -LINUX_EOPNOTSUPP && (records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED))
+            permissive = 1;
+        else if (result)
+            return result;
+    }
 
     lock(table);
     KernelPidRecord *process = live_process(records, pid);
-    result = -LINUX_ESRCH;
+    int result = -LINUX_ESRCH;
     if (process && !process->exiting) {
-        // Replacing a live profile could remove restrictions. Stacking is not implemented.
-        result = -LINUX_EPERM;
-        if (!process->darwin_sandbox) {
-            unsigned free_slot = KERNEL_DARWIN_SANDBOX_SLOTS, match = KERNEL_DARWIN_SANDBOX_SLOTS;
-            for (unsigned i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i) {
-                const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[i];
-                if (!policy->references) {
-                    if (free_slot == KERNEL_DARWIN_SANDBOX_SLOTS) free_slot = i;
-                } else if (policy->size == size && !memcmp(policy->bytes, bytes, size)) {
-                    match = i;
-                    break;
+        if (permissive) {
+            if (!process->darwin_sandbox) process->darwin_sandbox_permissive = 1;
+            result = 0;
+        } else {
+            // Replacing a live profile could remove restrictions. Stacking is not implemented.
+            result = -LINUX_EPERM;
+            if (!process->darwin_sandbox) {
+                unsigned free_slot = KERNEL_DARWIN_SANDBOX_SLOTS, match = KERNEL_DARWIN_SANDBOX_SLOTS;
+                for (unsigned i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i) {
+                    const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[i];
+                    if (!policy->references) {
+                        if (free_slot == KERNEL_DARWIN_SANDBOX_SLOTS) free_slot = i;
+                    } else if (policy->size == size && !memcmp(policy->bytes, bytes, size)) {
+                        match = i;
+                        break;
+                    }
                 }
-            }
-            unsigned slot = match == KERNEL_DARWIN_SANDBOX_SLOTS ? free_slot : match;
-            result = -LINUX_ENOSPC;
-            if (slot < KERNEL_DARWIN_SANDBOX_SLOTS) {
-                KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[slot];
-                if (!policy->references) {
-                    memcpy(policy->bytes, bytes, size);
-                    policy->size = (uint16_t)size;
+                unsigned slot = match == KERNEL_DARWIN_SANDBOX_SLOTS ? free_slot : match;
+                result = -LINUX_ENOSPC;
+                if (slot < KERNEL_DARWIN_SANDBOX_SLOTS) {
+                    KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[slot];
+                    if (!policy->references) {
+                        memcpy(policy->bytes, bytes, size);
+                        policy->size = (uint16_t)size;
+                    }
+                    ++policy->references;
+                    process->darwin_sandbox = (uint16_t)(slot + 1);
+                    result = 0;
                 }
-                ++policy->references;
-                process->darwin_sandbox = (uint16_t)(slot + 1);
-                result = 0;
             }
         }
     }
@@ -2723,6 +2737,8 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
         if (operation == DARWIN_SANDBOX_MACH_LOOKUP && argument && !strcmp(argument, "com.apple.bsd.dirhelper") &&
             (!strcmp(records->darwin_entitlements[slot].identity, "com.apple.opendirectoryd") ||
              !strcmp(records->programs[slot].exe, "/usr/libexec/opendirectoryd"))) {
+            result = 1;
+        } else if (!operation && !process->darwin_sandbox && process->darwin_sandbox_permissive) {
             result = 1;
         } else {
             const KernelDarwinSandboxPolicy *policy = process->darwin_sandbox

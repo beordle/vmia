@@ -1265,8 +1265,10 @@ static pid_t fork_host_child(sigset_t *mask) {
     pthread_mutex_lock(&children_lock);
     pthread_mutex_lock(&threads_lock);
     if (task.engine->before_fork) task.engine->before_fork();
+    kernel_epoll_before_fork(host_events_registry());
     pid_t pid = fork();
     int error = errno;
+    if (pid) kernel_epoll_after_fork_parent(host_events_registry());
     if (task.engine->after_fork) task.engine->after_fork(!pid);
     if (!pid) {
         memset(&threads_lock, 0, sizeof(threads_lock));
@@ -2055,6 +2057,8 @@ int64_t darwin_guest_spawn(KernelTask *caller, const DarwinSpawnRequest *request
     }
     int outcome[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, outcome)) return -darwin_linux_errno(errno);
+    fcntl(outcome[0], F_SETFD, FD_CLOEXEC);
+    fcntl(outcome[1], F_SETFD, FD_CLOEXEC);
     int64_t pid = kernel_clone_guest(caller, (KernelCloneArgs){.flags = 17}, KERNEL_TASK_PROCESS);
     if (!pid) {
         kernel_lock_release(caller);

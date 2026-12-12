@@ -323,7 +323,12 @@ typedef struct {
         int kq;
         int16_t filter;
         uint16_t active;
+        uint16_t flags;
+        uint32_t fflags;
         uint64_t ident, udata;
+        uint64_t ext[2];
+        int64_t deadline_ns, period_ns;
+        uint8_t triggered;
     } kevents[1024];
     struct {
         uint64_t host_base, guest_base, size;

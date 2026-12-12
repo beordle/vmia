@@ -61,12 +61,13 @@ static void host_yield(void) { sched_yield(); }
 static void host_release(uintptr_t at, uint64_t size) { mach_vm_deallocate(mach_task_self(), at, size); }
 
 // A Mac has address space to spare, but less than Linux's x86-64 (and an iPhone's is a few GiB):
-// slots go 4 GiB of the guest's at a time. The host process's, for every window it has; its page size
-// is set as the first space is made, before any thread but the worker's first runs.
+// Chromium/V8/PartitionAlloc reserve many sparse multi-GiB cages and commit small subranges via
+// mprotect; reserving 64 MiB groups avoids exhausting contiguous host VA holes while host_reserve_at
+// still extends adjacent chunks seamlessly.
 static GuestWindowHost window_host = {
     .reserve = host_reserve, .reserve_at = host_reserve_at, .zeroed = host_zeroed,
     .make_page = host_make_page, .yield = host_yield, .release = host_release,
-    .group_bytes = UINT64_C(4) << 30,
+    .group_bytes = UINT64_C(64) << 20,
 };
 
 // ---- The kinds of space ----------------------------------------------------------------------------
