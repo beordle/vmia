@@ -236,6 +236,7 @@ runtime/tools/build_macos_rosetta.sh      G
 runtime/display/*                   B
 tests/core/*                        EX
 tests/android/accounting.c          I
+tests/android/xtables.c             I
 tests/net/accounting.py             I
 tests/android/test_recording.py     I
 tests/android/record_wait.c         I

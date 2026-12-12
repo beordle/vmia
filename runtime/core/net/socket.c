@@ -692,6 +692,7 @@ static int wrap_socket(const GuestSockets *sockets, NativeSocket handle, unsigne
     if (!object) { close_socket(handle); return -12; }
     *object = (SocketObject){.handle = handle, .inode = (uint64_t)handle, .waits = socket_waits(sockets), .flags = flags,
                              .family = family, .type = type, .state = &object->local_state};
+    object->local_state.account.ipv6 = family == LINUX_AF_INET6;
     object->local_state.account.owner = kernel_cred_current()->fsuid;
     kernel_inet_options_init(&object->local_state.options);
     if (socket_is_tcp(object)) kernel_wq_init(&object->tcp_waiters);
@@ -752,6 +753,10 @@ static int make_socket(const GuestSockets *sockets, uint32_t family, uint32_t ty
     }
     if (family != LINUX_AF_INET && family != LINUX_AF_INET6) return -97;
     unsigned kind = type & ~(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC);
+    if (kind == 3u && protocol == 255u) { // SOCK_RAW, IPPROTO_RAW, guest table control only
+        int error = socket_sandbox(DARWIN_SANDBOX_SYSTEM_SOCKET, NULL, DARWIN_SANDBOX_SOCKET_OTHER);
+        return error ? error : kernel_xt_socket(sockets, family, type);
+    }
     if (kind != LINUX_DGRAM && kind != LINUX_STREAM) return -94;
     if (protocol && protocol != (uint32_t)inet_protocol(kind)) return -93;
     NativeSocket handle;
@@ -5410,8 +5415,10 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         // nonzero pid, and the netlink publisher checks its uid and gid.
         int kernel_credentials = !writing && kernel_netlink_passcred(&resource, -1) > 0;
         unsigned char credentials[32] = {0}; // CMSG_SPACE(sizeof(struct ucred))
-        bool copy_credentials = kernel_credentials && msg.control_length >= sizeof(credentials);
-        if (copy_credentials && !writable(sockets, msg.control, sizeof(credentials))) return -LINUX_EFAULT;
+        // CMSG_LEN(ucred) is enough for the complete record. The last 4 bytes are optional padding.
+        size_t cred_size = msg.control_length < sizeof(credentials) ? (size_t)msg.control_length : sizeof(credentials);
+        bool copy_credentials = kernel_credentials && cred_size >= 28;
+        if (copy_credentials && !writable(sockets, msg.control, cred_size)) return -LINUX_EFAULT;
         unsigned char addr[128];
         if (writing && msg.name) {
             if (msg.name_length > sizeof(addr)) return -LINUX_EINVAL;
@@ -5461,8 +5468,8 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
                     sizeof(header) + 12u, LINUX_SOL_SOCKET, 2 /* SCM_CREDENTIALS */};
                 memcpy(credentials, &header, sizeof(header));
                 memcpy(credentials + sizeof(header), &pid, sizeof(pid));
-                guest_memory_write(sockets->memory, msg.control, credentials, sizeof(credentials));
-                control_size = sizeof(credentials);
+                guest_memory_write(sockets->memory, msg.control, credentials, cred_size);
+                control_size = cred_size;
             } else if (kernel_credentials) out_flags |= 8u; // MSG_CTRUNC
             guest_memory_write(sockets->memory, args[1] + offsetof(GuestSocketMessage, control_length), &control_size, 8);
             guest_memory_write(sockets->memory, args[1] + offsetof(GuestSocketMessage, flags), &out_flags, 4);

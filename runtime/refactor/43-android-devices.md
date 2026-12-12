@@ -106,4 +106,10 @@ python3 -B tests/android/cold_boot.py "$vmia" "$rootfs" "$new_report_dir" --runs
 
 [内核 Socket 计费](10-network.md#socket-accounting) 为接口汇总和 UID 明细提供同源计数。复查时让客体通过 10.0.2.2 与宿主回环上的 TCP 服务收发已知长度的数据，同时检查 `/proc/net/dev` 和 `/proc/net/xt_qtaguid/{iface_stat_all,iface_stat_fmt,stats}`。本版 ReDroid 10 的 `INetworkManagementService` 入口 34、35、36 分别是设备汇总、xt 汇总和 UID 明细。其他镜像需要先核对其 AIDL 顺序。
 
-`dumpsys netstats --poll` 打印 `Forced poll` 只说明轮询已经触发。还要检查 `logcat` 和 `dumpsys dropbox --print system_server_wtf`。该镜像的 `netd` 还会通过 iptables 的 filter 表读取 `tetherctrl_counters` 并安装 `quota2` 规则。VMIA 尚未实现这些转发与配额接口，`tetherGetStats` 和全局阈值更新仍会失败。套接字计数不包含路由转发的包。
+`dumpsys netstats --poll` 打印 `Forced poll` 只说明轮询已经触发。还要检查 `logcat` 和 `dumpsys dropbox --print system_server_wtf`。该镜像的 `service call network_management 38 i32 0` 查询共享网络统计。检查返回的 Parcel 无异常，且 `netd` 的 `tetherGetStats()` 调用成功。用 `iptables -nvx -L tetherctrl_counters` 和 `ip6tables -nvx -L tetherctrl_counters` 查看客体自己安装的链。VMIA 目前没有路由转发流量，空链对应空统计。
+
+用 `iptables -S bw_global_alert` 和 `ip6tables -S bw_global_alert` 核对规则。两者共享 `/proc/net/xt_quota/globalAlert` 的实时余额。客体发出 10 字节、收到 8 字节且没有其他流量时，余额应减少 18。这里的口径是套接字有效载荷。可在临时实例把余额设为 10 再发送 10 字节，检查归零通知、后续轮询和 `bandwidthSetGlobalAlert`。
+
+### 首次启动的 SystemUI 广播
+
+该镜像的 `TunerServiceImpl.upgradeTuner` 在设置版本低于 4 时，延迟五秒执行 `clearAllFromUser`，发出 `com.android.systemui.demo` 的 `exit` 命令。`ActivityManagerService.broadcastIntentLocked` 在两处调用 `checkBroadcastFromSystem`，同一次广播可能留下两条 `system_server_wtf`，栈中行号分别是 15338、15432。用 `dumpsys activity broadcasts` 对照发送者、投递次数和耗时。判断 ANR 还要看 `am_anr`、后台 ANR 杀进程记录和 DropBox 的 ANR 标签。

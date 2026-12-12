@@ -358,6 +358,35 @@ static void notify_readers(NetlinkSocket *nl) {
     kernel_wake_notify(nl->instance->wake, &nl->record->readable, GUEST_EVENT_IN);
 }
 
+// Android quota2 uses the legacy ULOG format on NETLINK_NFLOG group 1.
+// Only transitions to zero generate events. Do not hold the accounting lock here.
+void kernel_netlink_quota(Instance *instance, unsigned hook, const char *in, const char *out, const char *name) {
+    if (!instance->netlink) return;
+    struct {
+        LinuxNlMsgHdr header;
+        uint64_t mark, sec, usec;
+        uint32_t hook;
+        char input[16], output[16];
+        uint64_t length;
+        char prefix[32];
+        uint8_t mac_len, mac[80];
+    } message = {.header = {.nlmsg_len = sizeof(message), .nlmsg_type = 112}, .hook = hook};
+    _Static_assert(sizeof(message) == 208, "64-bit ulog_packet_msg");
+    snprintf(message.input, sizeof(message.input), "%s", in);
+    snprintf(message.output, sizeof(message.output), "%s", out);
+    snprintf(message.prefix, sizeof(message.prefix), "%s", name);
+    NetlinkSocket nl = {.instance = instance, .table = instance->netlink};
+    table_lock(&nl);
+    for (uint32_t slot = nl.table->used; slot; slot = nl.record->next_used) {
+        nl.record = &nl.table->records[slot - 1];
+        if (nl.record->protocol != LINUX_NETLINK_NFLOG || !(nl.record->groups & 1)) continue;
+        nl.overflow = 0;
+        nl_enqueue(&nl, &message, sizeof(message));
+        if (!nl.overflow) notify_readers(&nl);
+    }
+    table_unlock(&nl);
+}
+
 // NFLOG group assignments belong to the shared socket. The instance currently
 // has no packet-filter rules that produce log records.
 static int nflog_config(NetlinkSocket *nl, const unsigned char *bytes, size_t length) {
@@ -458,6 +487,7 @@ static void nfnetlink_request(NetlinkSocket *nl, const LinuxNlMsgHdr *request, c
 }
 
 static int nl_handle_request(NetlinkSocket *nl, const void *buf, size_t len) {
+    if (nl->record->protocol == LINUX_NETLINK_NFLOG) return -LINUX_ECONNREFUSED;
     if (len < sizeof(LinuxNlMsgHdr)) return -LINUX_EINVAL;
     LinuxNlMsgHdr req;
     memcpy(&req, buf, sizeof(req));
@@ -651,6 +681,7 @@ static int64_t nl_read_pkt(NetlinkSocket *nl, void *buf, size_t len, uint32_t fl
         groups = 1;
     } else {
         KernelNetlinkPacket *packet = &table->packets[index - 1];
+        if (record->protocol == LINUX_NETLINK_NFLOG) groups = 1;
         full_len = packet->length;
         copy = full_len < len ? full_len : len;
         if (copy) memcpy(buf, packet->bytes, copy);
@@ -707,6 +738,8 @@ static int nl_bind(void *obj, const void *addr, uint32_t addrlen) {
     memcpy(&sa, addr, sizeof(sa));
     if (sa.nl_family != LINUX_AF_NETLINK) return -LINUX_EAFNOSUPPORT;
     NetlinkSocket *nl = obj;
+    if (nl->record->protocol == LINUX_NETLINK_NFLOG && sa.nl_groups &&
+        !kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_NET_ADMIN)) return -LINUX_EPERM;
     uint64_t camera = hotplug(nl) ? kernel_camera_event_head(nl->instance) : 0;
     uint64_t udev = hotplug(nl) ? udev_head(nl->instance) : 0;
     table_lock(nl);
@@ -870,7 +903,6 @@ int kernel_netlink_protocol(const GuestFdResource *file) {
 int kernel_netlink_passcred(const GuestFdResource *file, int value) {
     if (file->ops != &netlink_ops) return -LINUX_ENOPROTOOPT;
     NetlinkSocket *nl = file->metadata;
-    if (nl->record->protocol != LINUX_NETLINK_KOBJECT_UEVENT) return -LINUX_ENOPROTOOPT;
     table_lock(nl);
     if (value >= 0) nl->record->passcred = value != 0;
     int enabled = (int)nl->record->passcred;
@@ -968,7 +1000,7 @@ const KernelSnapshotFileKind kernel_uevent_snapshot_kind = {KERNEL_SNAPSHOT_FILE
 
 int kernel_netlink_create(GuestFdTable *table, int protocol, unsigned open_flags) {
     if (protocol != LINUX_NETLINK_ROUTE && protocol != LINUX_NETLINK_KOBJECT_UEVENT &&
-        protocol != LINUX_NETLINK_NETFILTER)
+        protocol != LINUX_NETLINK_NETFILTER && protocol != LINUX_NETLINK_NFLOG)
         return -LINUX_EPROTONOSUPPORT;
     GuestFdResource resource;
     int error = nl_open(kernel_current->process->instance, protocol, open_flags, 0, 0, 0, &resource);

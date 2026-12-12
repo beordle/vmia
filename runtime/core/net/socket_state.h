@@ -3,6 +3,7 @@
 
 #include "core/net/identity.h"
 #include "core/net/accounting.h"
+#include "core/net/xtables.h"
 #include "core/net/sockopt.h"
 #include "core/net/socket_options.h"
 #include "core/instance/instance_limits.h"
@@ -133,6 +134,7 @@ typedef struct {
 // synchronize with the queue lock, so a sender needs no second description lock or reference.
 typedef struct {
     KernelNetAccounting accounting;
+    KernelXtState xt;
     _Atomic uint32_t udp_lock;
     uint64_t udp_sequence;
     uint16_t dns_used;
