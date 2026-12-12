@@ -1096,6 +1096,7 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         return whole_reply(result, &link, reply);
     }
     case ROOTFS_LOOKUP: return lookup_entry(fs, node, path, nonzero, &reply->stat, file);
+    case ROOTFS_OVERLAY_OPEN_READ:
     case ROOTFS_OVERLAY_OPEN_DIR:
     case ROOTFS_OVERLAY_STAT: {
         if (node.mount != ROOT_MOUNT || node.fd >= 0 || request->flags > UINT32_MAX || fs->count < 2 ||
@@ -1106,10 +1107,15 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         KernelFsNode root = {.handle = (uintptr_t)(intptr_t)-1};
         KernelFsLayer above = {&probe_ops, &upper, root}, below = {&probe_ops, &lower, root};
         KernelFsNode child;
-        int open_dir = request->query == ROOTFS_OVERLAY_OPEN_DIR;
+        int opening = request->query != ROOTFS_OVERLAY_STAT;
         reply->outcome = kernel_overlayfs_stat_tree(above, below, (uint32_t)request->flags, path,
-                                                    request->mode == 1, &reply->stat, open_dir ? &child : NULL);
-        if (open_dir && !reply->outcome) *file = (int)child.handle;
+                                                    request->mode == 1, &reply->stat, opening ? &child : NULL);
+        if (opening && !reply->outcome) {
+            if (request->query == ROOTFS_OVERLAY_OPEN_DIR && !S_ISDIR(reply->stat.mode)) {
+                probe_release(&lower, child);
+                reply->outcome = -LINUX_ENOTDIR;
+            } else *file = (int)child.handle;
+        }
         return 0;
     }
     case ROOTFS_STATFS: return dir_fs_ops.statfs(dir, at, path, &reply->statfs);

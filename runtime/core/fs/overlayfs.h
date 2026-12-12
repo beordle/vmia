@@ -103,15 +103,16 @@ extern const KernelFsOps kernel_overlayfs_ops;
 // Read a relative path locally on the server holding two directory layers.
 // No links, dot components or cross-request node cache. Private ancestors
 // require search_all (the caller can search every directory).
-// With lower_dir, only accept directories present exclusively in the lower
-// layer. Transfer the held lower node and its original status to the caller.
+// With lower_dir, transfer a lower-only directory or the retained lower
+// parent of a regular file, plus the original status of the final entry.
+// A file directly under the root has no owned parent and falls back.
 // Returns 0, -LINUX_ENOENT for a known miss, or KERNEL_FS_WALK for normal resolution.
 int kernel_overlayfs_stat_tree(KernelFsLayer upper, KernelFsLayer lower, uint32_t device,
                                const char *path, int search_all, KernelStat *out, KernelFsNode *lower_dir);
 
 // Consume the node from the tree lookup, even on failure.
-int kernel_overlayfs_open_lower_dir(KernelOverlayFs *fs, const char *path, uint64_t generation, KernelFsNode node,
-                                    const KernelStat *status, uint64_t kflags, KernelOpened *out);
+int kernel_overlayfs_open_lower(KernelOverlayFs *fs, const char *path, uint64_t generation, KernelFsNode node,
+                                const KernelStat *status, uint64_t kflags, KernelOpened *out);
 
 // The volume backing the root after the first successful lookup, or zero.
 uint64_t kernel_overlayfs_root_device(const KernelOverlayFs *fs);

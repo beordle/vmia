@@ -71,6 +71,7 @@ enum RootfsQuery {
     ROOTFS_OVERLAY_STAT, // relative to the merged root, flags = overlay device, mode = search_all
     ROOTFS_LIST_SMALL, // one-shot listing, in reply.records with byte count in outcome
     ROOTFS_OVERLAY_OPEN_DIR, // lower-only directory, returns a node as LOOKUP does
+    ROOTFS_OVERLAY_OPEN_READ, // lower directory or lower parent of a regular file
     ROOTFS_QUERY_COUNT,
 };
 

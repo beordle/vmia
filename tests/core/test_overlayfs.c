@@ -189,7 +189,7 @@ static void test_tree_directory(void) {
     CHECK_EQ(result, 0);
     if (!result) {
         KernelOpened opened = {0};
-        result = kernel_overlayfs_open_lower_dir(&two, path, generation, node, &raw, KOPEN_DIRECTORY, &opened);
+        result = kernel_overlayfs_open_lower(&two, path, generation, node, &raw, KOPEN_DIRECTORY, &opened);
         CHECK_EQ(result, 0);
         if (!result) {
             GuestFdResource *dir = &opened.resource;
@@ -211,10 +211,42 @@ static void test_tree_directory(void) {
     }
     CHECK_EQ(make_dir("/upper/usr", 0755), 0);
     CHECK_EQ(make_dir("/upper/usr/lib", 0755), 0);
-    const char *fallback[] = {"usr/lib", "etc/link", "bin/ls"};
+    // A lower file in a merged directory yields the lower parent, so the
+    // regular layer open still runs with its normal flags and file owner.
+    const char *leaf = "usr/lib/a";
+    result = kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, leaf, 1, &raw, &node);
+    CHECK_EQ(result, 0);
+    if (!result) {
+        KernelOpened opened = {0};
+        result = kernel_overlayfs_open_lower(&two, leaf, generation, node, &raw, KOPEN_RDONLY, &opened);
+        CHECK_EQ(result, 0);
+        if (!result) {
+            char byte = 0;
+            const GuestFdResource *file = kernel_opened_resource(&opened);
+            CHECK_EQ(file->ops->read(file->metadata, &byte, 1, KOPEN_RDONLY), 1);
+            CHECK_EQ(byte, 'a');
+            kernel_opened_release(&opened);
+        }
+    }
+    const uint64_t flags[] = {KOPEN_DIRECTORY, KOPEN_WRONLY, KOPEN_TRUNC};
+    for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); ++i) {
+        result = kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, leaf, 1, &raw, &node);
+        CHECK_EQ(result, 0);
+        if (result) continue;
+        KernelOpened opened = {0};
+        result = kernel_overlayfs_open_lower(&two, leaf, generation, node, &raw, flags[i], &opened);
+        CHECK_EQ(result, flags[i] == KOPEN_DIRECTORY ? -LINUX_ENOTDIR : KERNEL_FS_WALK);
+        if (!result) kernel_opened_release(&opened);
+    }
+    make_file("/upper/usr/lib/.wh.a", "");
+    CHECK_EQ(kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, leaf, 1, &raw, &node), -LINUX_ENOENT);
+    CHECK_EQ(unlink_at("/upper/usr/lib/.wh.a", 0), 0);
+    make_file("/upper/usr/lib/a", "upper");
+    const char *fallback[] = {"usr/lib", "etc/link", "usr/lib/a"};
     for (size_t i = 0; i < sizeof(fallback) / sizeof(fallback[0]); ++i)
         CHECK_EQ(kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, fallback[i], 1, &raw, &node),
                  KERNEL_FS_WALK);
+    CHECK_EQ(unlink_at("/upper/usr/lib/a", 0), 0);
     CHECK_EQ(remove_dir("/upper/usr/lib"), 0);
     CHECK_EQ(remove_dir("/upper/usr"), 0);
     kernel_overlayfs_destroy(&two);

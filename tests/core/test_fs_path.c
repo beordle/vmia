@@ -148,8 +148,8 @@ static void test_tree_queries(void) {
         root->stat_tree = counted_tree;
         root->open_tree = counted_open_tree;
         KernelPath dir;
-        CHECK_EQ(kernel_path_resolve(&files, KERNEL_AT_FDCWD, "/a//b/dir", KERNEL_PATH_OPEN_DIR, &dir), 0);
-        CHECK_EQ(dir.whole, KERNEL_PATH_OPEN_DIR);
+        CHECK_EQ(kernel_path_resolve(&files, KERNEL_AT_FDCWD, "/a//b/dir", KERNEL_PATH_OPEN_READ, &dir), 0);
+        CHECK_EQ(dir.whole, KERNEL_PATH_OPEN_READ);
         CHECK(!strcmp(dir.rest, "a/b/dir"));
         kernel_path_release(&dir);
         KernelMount fallback = {.prefix = "/etc"};
@@ -171,7 +171,7 @@ static void test_tree_queries(void) {
             KernelPath path;
             int error = kernel_path_resolve_stat(&files, KERNEL_AT_FDCWD, paths[i], KERNEL_PATH_FOLLOW, &path, &st);
             if (!error) kernel_path_release(&path);
-            error = kernel_path_resolve(&files, KERNEL_AT_FDCWD, paths[i], KERNEL_PATH_OPEN_DIR, &path);
+            error = kernel_path_resolve(&files, KERNEL_AT_FDCWD, paths[i], KERNEL_PATH_OPEN_READ, &path);
             if (!error) {
                 CHECK(!path.whole);
                 kernel_path_release(&path);

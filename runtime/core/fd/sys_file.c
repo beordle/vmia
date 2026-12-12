@@ -110,7 +110,7 @@ static int open_resolved_link(const KernelPath *path, uint64_t kflags, uint32_t 
                               KernelOpened *out, KernelFsLink *link) {
     const KernelMount *mount = path->mount;
     *out = (KernelOpened){0};
-    if (path->whole == KERNEL_PATH_OPEN_DIR) return mount->open_tree(mount->fs, path->rest, kflags, out);
+    if (path->whole == KERNEL_PATH_OPEN_READ) return mount->open_tree(mount->fs, path->rest, kflags, out);
     if (path->whole) return mount->ops->open_whole(mount->fs, path->node, path->rest, kflags, out, link);
     if (!mount->ops->open) return -LINUX_ENOENT;
     int error = mount->ops->open(mount->fs, path->node, path->rest, kflags, mode, owner, out);
@@ -139,7 +139,7 @@ static int stat_resource(const GuestFdResource *resource, KernelStat *out) {
 
 static int stat_resolved_link(const KernelPath *path, int nofollow, KernelStat *out, KernelFsLink *link) {
     const KernelMount *mount = path->mount;
-    if (path->whole == KERNEL_PATH_OPEN_DIR) return mount->stat_tree(mount->fs, path->rest, out);
+    if (path->whole == KERNEL_PATH_OPEN_READ) return mount->stat_tree(mount->fs, path->rest, out);
     if (path->whole) return mount->ops->stat_whole(mount->fs, path->node, path->rest, nofollow, out, link);
     if (!mount->ops->stat) return -LINUX_ENOENT;
     int result = mount->ops->stat(mount->fs, path->node, path->rest, nofollow, out);
@@ -554,8 +554,8 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
     if (error) return error;
     // An open that makes nothing may leave a deep path to its file system (KERNEL_PATH_WHOLE).
     unsigned whole = (kflags & KOPEN_CREAT) || path_flags ? 0 : KERNEL_PATH_WHOLE, links = 0;
-    if (whole && (kflags & (KOPEN_DIRECTORY | KOPEN_ACCMODE | KOPEN_TRUNC | KOPEN_PATH)) == KOPEN_DIRECTORY)
-        whole |= KERNEL_PATH_OPEN_DIR;
+    if (whole && !(kflags & (KOPEN_ACCMODE | KOPEN_TRUNC | KOPEN_PATH)))
+        whole |= KERNEL_PATH_OPEN_READ;
     KernelPath path;
     KernelFsLink link;
 again:
@@ -2898,8 +2898,13 @@ void kernel_file_bytes_release(KernelFileBytes *bytes) {
 static int files_open(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file,
                       int check_read) {
     KernelPath resolved;
-    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, path,
-                                    check_read && (kflags & KOPEN_NOFOLLOW) ? 0 : KERNEL_PATH_FOLLOW, &resolved);
+    unsigned follow = check_read && (kflags & KOPEN_NOFOLLOW) ? 0 : KERNEL_PATH_FOLLOW;
+    unsigned tree = kflags == KOPEN_RDONLY ? KERNEL_PATH_OPEN_READ : 0;
+    const uint64_t requested = kflags;
+    int error;
+again:
+    kflags = requested;
+    error = kernel_path_resolve(files, KERNEL_AT_FDCWD, path, follow | tree, &resolved);
     if (error) return error;
     KernelOpened opened;
     // A trailing slash ("/" itself among them) names a directory, as O_DIRECTORY does.
@@ -2911,7 +2916,12 @@ static int files_open(KernelFiles *files, const char *path, uint64_t kflags, Gue
         error = sandbox_open_data(&resolved, &kflags, &create_only, KERNEL_DARWIN_SANDBOX_WRITE_DATA, KERNEL_MAY_WRITE);
     if (!error) error = create_only ? open_new_file(&resolved, kflags, 0, NULL, &opened)
                                     : open_resolved(&resolved, kflags, &opened);
+    int retry = resolved.whole && error == KERNEL_FS_WALK;
     kernel_path_release(&resolved);
+    if (retry) {
+        tree = 0;
+        goto again;
+    }
     if (error) return error;
     *file = opened.existing ? opened.existing : guest_file_create(files->table, opened.resource);
     return *file ? 0 : -LINUX_ENOMEM;

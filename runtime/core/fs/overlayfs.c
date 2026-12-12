@@ -502,6 +502,17 @@ int kernel_overlayfs_stat_tree(KernelFsLayer above, KernelFsLayer below, uint32_
         name[len] = 0;
         Found next;
         if (step(&fs, &parent, name, WANT_NODES | (path[len] || lower_dir ? 0 : LEAF), &next)) break;
+        if (lower_dir && !path[len] && next.layer == 1 && is_type(&next.status, MODE_REGULAR) &&
+            (held.owned & bit(1))) {
+            // step checked the upper entry, whiteouts and opacity. Hand off
+            // the parent before dropping the rest of this level's handles.
+            *lower_dir = held.child[1];
+            held.owned &= ~bit(1);
+            *out = next.status;
+            found_release(&fs, &next);
+            result = 0;
+            break;
+        }
         found_release(&fs, &held);
         held = next;
         if (held.layer < 0) {
@@ -1221,8 +1232,25 @@ static int open_directory(KernelOverlayFs *fs, const char *path, uint64_t genera
 
 // ---- KernelFsOps --------------------------------------------------------------------------------
 
-int kernel_overlayfs_open_lower_dir(KernelOverlayFs *fs, const char *path, uint64_t generation, KernelFsNode node,
-                                    const KernelStat *status, uint64_t kflags, KernelOpened *out) {
+int kernel_overlayfs_open_lower(KernelOverlayFs *fs, const char *path, uint64_t generation, KernelFsNode node,
+                                const KernelStat *status, uint64_t kflags, KernelOpened *out) {
+    if (is_type(status, MODE_REGULAR)) {
+        const char *slash = strrchr(path, '/');
+        int error = KERNEL_FS_WALK;
+        if (kflags & KOPEN_DIRECTORY) error = -LINUX_ENOTDIR;
+        else if (slash && !(kflags & (KOPEN_ACCMODE | KOPEN_CREAT | KOPEN_TRUNC | KOPEN_PATH))) {
+            // Keep hostfs marker handling and never follow a replacement link.
+            error = open_in(fs, 1, node, slash + 1, (kflags & ~(uint64_t)KOPEN_EXCL) | KOPEN_NOFOLLOW,
+                            0, NULL, out);
+            if (error == -LINUX_ELOOP) error = KERNEL_FS_WALK;
+            if (!error && kernel_opened_resource(out)->kind == GUEST_FILE_DIRECTORY) {
+                kernel_opened_release(out);
+                error = KERNEL_FS_WALK;
+            }
+        }
+        layer_release(fs, 1, node);
+        return error;
+    }
     Found found = {.layer = 1, .status = *status, .merge = bit(1), .bottom = 1,
                    .bottom_dev = status->dev, .bottom_ino = status->ino,
                    .nodes = bit(1), .owned = bit(1), .child = {[1] = node}};

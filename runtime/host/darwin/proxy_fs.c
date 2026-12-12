@@ -241,14 +241,15 @@ static int proxy_overlay_open_tree(void *opaque, const char *path, uint64_t kfla
     uint64_t generation = kernel_dcache_generation();
     RootfsReply reply;
     int fd = -1;
-    if (call(lower->fs, ROOTFS_OVERLAY_OPEN_DIR, ROOT_NODE, path, overlay->device, 1, &reply, &fd))
+    enum RootfsQuery query = kflags & KOPEN_DIRECTORY ? ROOTFS_OVERLAY_OPEN_DIR : ROOTFS_OVERLAY_OPEN_READ;
+    if (call(lower->fs, query, ROOT_NODE, path, overlay->device, 1, &reply, &fd))
         return KERNEL_FS_WALK;
     if (reply.outcome || fd < 0) {
         if (fd >= 0) close(fd);
         return reply.outcome == -LINUX_ENOENT ? -LINUX_ENOENT : KERNEL_FS_WALK;
     }
-    return kernel_overlayfs_open_lower_dir(overlay, path, generation, (KernelFsNode){.handle = (uintptr_t)fd},
-                                           &reply.stat, kflags, out);
+    return kernel_overlayfs_open_lower(overlay, path, generation, (KernelFsNode){.handle = (uintptr_t)fd},
+                                       &reply.stat, kflags, out);
 }
 
 static int proxy_overlay_stat_tree(void *opaque, const char *path, KernelStat *out) {

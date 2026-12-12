@@ -741,16 +741,16 @@ static int take_whole(Resolve *at, const char *name, size_t length, int *trailin
 // the root the whole instance sees (no chroot), for a link at the end to be followed from it
 // (kernel_path_relink).
 static unsigned whole_operation(const Resolve *at, unsigned flags) {
-    if (!(flags & (KERNEL_PATH_WHOLE | KERNEL_PATH_OPEN_DIR)) || at->lexical || at->sub[0] ||
+    if (!(flags & (KERNEL_PATH_WHOLE | KERNEL_PATH_OPEN_READ)) || at->lexical || at->sub[0] ||
         at->absolute[0] != '/' || at->files->root.mount ||
         (at->policy != KERNEL_FS_CACHE_NONE && at->policy != KERNEL_FS_CACHE_REVALIDATE))
         return 0;
     unsigned op;
     if ((flags & KERNEL_PATH_WHOLE) && at->mount->ops->open_whole && at->mount->ops->stat_whole)
         op = KERNEL_PATH_WHOLE;
-    else if ((flags & KERNEL_PATH_OPEN_DIR) && at->mount->open_tree && at->mount->stat_tree &&
+    else if ((flags & KERNEL_PATH_OPEN_READ) && at->mount->open_tree && at->mount->stat_tree &&
              at_mount_root(at) && at->absolute_length == 1 && !at->walk.last)
-        op = KERNEL_PATH_OPEN_DIR;
+        op = KERNEL_PATH_OPEN_READ;
     else return 0;
     return kernel_cred_overrides(kernel_cred_current()) ? op : 0;
 }

@@ -35,7 +35,7 @@ enum { KERNEL_MOUNT_MAX = 48, KERNEL_MOUNT_ROOT_MAX = 192 };
 // means the name was absent. Other nonzero results request a normal walk.
 typedef int (*KernelTreeStat)(void *fs, const char *path, KernelStat *out);
 
-// Like stat_tree, for a read-only directory open by a caller with search override.
+// Like stat_tree, for a read-only open by a caller with search override.
 typedef int (*KernelTreeOpen)(void *fs, const char *path, uint64_t kflags, KernelOpened *out);
 
 typedef struct KernelMount {
@@ -156,7 +156,7 @@ typedef struct KernelPath {
     // rest is the whole rest of the path, for KernelFsOps.open_whole and stat_whole
     // (KERNEL_PATH_WHOLE): it may hold links, which only core/ may follow, so no other operation
     // is given it. buffer then holds the whole guest path, which ends with rest
-    // (kernel_path_relink). KERNEL_PATH_OPEN_DIR uses the mount's tree
+    // (kernel_path_relink). KERNEL_PATH_OPEN_READ uses the mount's tree
     // probes with the same restrictions and retry protocol.
     int whole;
     char buffer[KERNEL_PATH_MAX];
@@ -177,7 +177,7 @@ enum {
     // error but ENOENT and ENOTDIR, sends the caller to resolve the path again without it.
     KERNEL_PATH_WHOLE = 8,
     KERNEL_PATH_NO_SYMLINKS = 16,
-    KERNEL_PATH_OPEN_DIR = 32, // allow open_tree with the same retry rules as WHOLE
+    KERNEL_PATH_OPEN_READ = 32, // allow open_tree with the same retry rules as WHOLE
 };
 
 // The guest path to resolve next for a whole path (KernelPath.whole) whose last component is a
