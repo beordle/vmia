@@ -311,6 +311,8 @@ typedef struct KernelCloneArgs {
 
 **进展。** `core/mm/mm.c` 已有 `MmSpace` 和七个系统调用（`mm_map`、`mm_unmap`、`mm_protect`、`mm_remap`、`mm_advise`、`mm_mincore`、`mm_brk`），加上给加载器的 `mm_place`：参数校验、地址选择（提示地址、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、`MAP_32BIT`、自顶向下）、区域表（合并相邻同权限区域）、失效通知都在 core；宿主只实现 `MmHost` 的 `map`、`unmap`、`protect`、`advise`，可选的 `move`（Linux 用 `mremap`，没有时 core 映射新区、拷贝、解除旧区）。`mremap` 按 Linux：原地缩小只解除尾部，其余要求旧范围在一个映射内（否则 `EFAULT`），支持 `MREMAP_DONTUNMAP`。Linux worker（`linux/memory.c`）和 Windows 两个 worker（`windows/memory.c`）用它；Windows 的保留粒度（64K）在 `windows/memory.c` 内处理：一个区域可以跨多个保留，`windows/fork.c` 的快照按区域覆盖的每个保留记录。guest 放在哪里由 core 的布局规则决定（见下一段），Windows 和 Linux worker 共用。macOS 和 Windows ARM64 的 `brk` 还没接入。`msync` 是 core 的 `mm_sync`：校验参数（未知标志、未对齐、`MS_ASYNC|MS_SYNC` 为 `EINVAL`，范围里有未映射的页为 `ENOMEM`），再对每个共享文件映射的区域调用可选的 `MmHost.sync`。共享文件映射见下面的“Windows 的共享文件映射”。单元测试在 `tests/core/test_mm.c`。
 
+**Darwin 工作队列。** `core/task/darwin_workqueue.c` 在挑选有状态字的工作循环请求时，按请求掩码复查入队标记（位 0）和队列角色（位 37、38）。同步执行队列的线程可能没有绑定工作循环。状态字的位 2 至 31 仍记录所有者时，保留已入队的请求，先处理其他工作。所有者释放后，单独的 QoS 变化不影响投递。检查 E 的 `test_darwin_workqueue` 覆盖占用、释放和角色变化。
+
 **Darwin `mincore`。** 系统调用 78 在 `core/task/darwin_syscall.c` 中按 Darwin 语义处理非对齐起点、跨页范围和空洞。空范围不写结果。非空范围每个覆盖页返回一个字节，映射中的页按 VMIA 的常驻模型设置 `MINCORE_INCORE`，空洞清除此位。匿名映射、栈和空洞设置 `MINCORE_ANONYMOUS`。结果只使用客体映射表，不读取被查询页，不跟踪引用、修改或换出历史。检查 I 的 `darwin_mincore.c` 在 macOS 和 Shadow 上验证页边界、空洞、保护属性和错误返回。
 
 **guest 地址布局（`core/mm/mm.h`）。** guest 地址就是宿主地址，没有翻译，所以一个进程的快照只有在每个映射都能回到原地址时才能恢复，换一个宿主也一样。因此 guest 内存放在哪里是 core 的规则，不是各宿主自己的选择：
