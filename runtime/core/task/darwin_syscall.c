@@ -3715,6 +3715,10 @@ static int darwin_mach_send_local(KernelTask *task, const DarwinHost *darwin,
         kernel_blocker_init(&wait.blocker);
         int wait_err = 0;
         for (;;) {
+            if (__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE)) {
+                wait_err = MACH_SEND_INTERRUPTED;
+                break;
+            }
             port = kernel_darwin_receive_port(state, header.remote_port);
             if (!port) { wait_err = DARWIN_MACH_SEND_INVALID_DEST; break; }
             if (port->message_count < port->queue_limit) break;
@@ -3931,13 +3935,18 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
         darwin_process_remote_maps(task, darwin);
         kernel_blocker_reset(&wait.blocker);
         int64_t sleep_at = wake_at;
-        if (atomic_load_explicit(&task->process->freezing, memory_order_acquire)) {
+        if (atomic_load_explicit(&task->process->freezing, memory_order_acquire) ||
+            __atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE)) {
             result = -LINUX_ERESTARTNOINTR;
             break;
         }
         kernel_darwin_wait_unlock(kernel_current, darwin);
         int woke = kernel_blocker_wait_interruptible(&wait.blocker, sleep_at);
         kernel_darwin_wait_lock(kernel_current, darwin);
+        if (__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE)) {
+            result = -LINUX_ERESTARTNOINTR;
+            break;
+        }
         darwin_process_remote_maps(task, darwin);
         if (wait.result) { result = wait.result; break; }
         kernel_darwin_poll_mach(task, darwin);
