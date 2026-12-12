@@ -834,6 +834,10 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
                 break;
             }
             int64_t deadline = next_timer_deadline(task->process);
+            if (queue->idle == &wait && task->process->darwin.notify_watch_count > 0) {
+                int64_t poll_at = kernel_clock_monotonic_ns() + 50000000LL;
+                if (deadline < 0 || poll_at < deadline) deadline = poll_at;
+            }
             kernel_darwin_wait_unlock(task, darwin);
             kernel_blocker_wait_interruptible(&wait.blocker, deadline);
             kernel_darwin_wait_lock(task, darwin);
@@ -842,6 +846,7 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
                 frozen_out = 1;
                 break;
             }
+            kernel_darwin_poll_mach(task, darwin);
             event = pending_event(task->process);
             job = event ? 4 : take_job(queue);
         } while (!job);
