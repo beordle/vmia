@@ -326,3 +326,15 @@ $VMIA_HOME/
 environment_known.txt 逐文件记录原有读取点及模拟器提供的环境信息。
 这些兼容项还需迁移到 RunSpec、启动记录和调试选项。不得新增环境变量设置，
 移除读取时同时删除清单项。布局检查会拒绝未登记的读取和过期条目。
+
+### Windows 后台会话的启动约束
+
+服务会话中的 AppContainer 不一定有可用的桌面。启动器、broker 和 worker
+共用一个可执行文件，命令行 worker 在进入 wmain 之前不能依赖 USER32 的初始化。
+host/win32/desktop_api.c 在使用窗口、COM 和音频功能时才加载对应的系统库。
+创建 AppContainer 时只传入系统目录和容器自己的数据、临时目录，guest 的环境
+仍由 RunSpec 单独构造。失败时保持报错，不自动切换为无沙箱模式。
+
+tests/release/windows_smoke.ps1 通过 --check-isolation 验证 worker 带有
+AppContainer 令牌且无法读取宿主标记文件，再用默认沙箱执行打包的 ELF。
+目录挂载仍需 Windows 对该目录授予访问权，测试不更改宿主目录权限。

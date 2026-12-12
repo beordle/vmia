@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "desktop_api.h"
 
 enum { ARGUMENT_LIMIT = 32767 };
 
@@ -254,9 +255,22 @@ static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launc
                                    allowed, count * sizeof(*allowed), NULL, NULL))
         error = GetLastError();
     PROCESS_INFORMATION child;
-    // Everything the worker needs is in its options: its Windows environment is empty. It starts
-    // once it is a member of the instance.
-    wchar_t environment[2] = {0, 0};
+    // The AppContainer runtime needs its profile paths during CreateProcessW.
+    // Supply only those paths and SystemRoot, never the launcher's environment.
+    wchar_t environment[4 * MAX_PATH + 128] = {0};
+    if (!error && sid) {
+        wchar_t windows[MAX_PATH];
+        UINT length = GetWindowsDirectoryW(windows, MAX_PATH);
+        if (!length) error = GetLastError();
+        else if (length >= MAX_PATH) error = ERROR_BUFFER_OVERFLOW;
+        else {
+            size_t capacity = sizeof(environment) / sizeof(environment[0]);
+            int used = swprintf(environment, capacity,
+                                L"LOCALAPPDATA=%ls\\AC%lcSystemRoot=%ls%lcTEMP=%ls\\AC\\Temp%lcTMP=%ls\\AC\\Temp",
+                                folder, 0, windows, 0, folder, 0, folder);
+            if (used < 0 || (size_t)used + 2 > capacity) error = ERROR_BUFFER_OVERFLOW;
+        }
+    }
     if (!error && !CreateProcessW(program, command->value, NULL, NULL, count != 0,
                                   EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
                                   environment, folder, &startup.StartupInfo, &child))
@@ -433,6 +447,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
 }
 
 static int run_sandbox(const Launch *launch, const wchar_t *probe) {
+    if (!windows_ole32()) return report("load COM for AppContainer", ERROR_MOD_NOT_FOUND);
     wchar_t profile[80];
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
@@ -449,7 +464,7 @@ static int run_sandbox(const Launch *launch, const wchar_t *probe) {
         result = launch_worker(sid, folder, path, launch, probe);
         DeleteFileW(path);
     }
-    CoTaskMemFree(folder);
+    windows_ole32()->CoTaskMemFree(folder);
     FreeSid(sid);
     DeleteAppContainerProfile(profile);
     return result;

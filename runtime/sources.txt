@@ -9,8 +9,8 @@
 
 target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 ir ir-x86_64 softfloat3 shadow-common shadow-debug shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
 target linux-aarch64-worker: core abi host-linux host-linux-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot linux-aarch64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
-target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
-target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
+target win32-x86_64-worker: core abi host-win32 host-win32-services win32-desktop abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
+target win32-aarch64-worker: core abi host-win32 host-win32-services win32-desktop abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 # macOS's vmia (host/darwin/launch.c): the command, and the worker of its instances, whose copy in
 # ELFRuntimeWorker.app is signed into the App Sandbox (build.sh). The x86-64 one, which Rosetta runs,
 # is its own worker (build_macos_rosetta.sh).
@@ -35,7 +35,7 @@ target esp32-x86_64-worker: core abi host-nommu host-esp32 abi-x86_64 ir ir-x86_
 # tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
-target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
+target win32-host-tests: core abi host-win32 host-win32-services win32-desktop abi-x86_64
 target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 softfloat3 abi shadow-common test-support
 target arch-aarch64-tests: arch-aarch64 abi shadow-common shadow-aarch64-aot test-support
 # tests/arch/aarch64/guest_*.c: the translator and the threaded tier, on an aarch64 CPU.
@@ -323,6 +323,9 @@ host/linux/host_process.c
 host/linux/sandbox.c
 host/linux/syscall_filter.c
 host/linux/zygote.c
+
+[win32-desktop]
+host/win32/desktop_api.c
 
 [host-win32-services]
 host/win32/nt.c
@@ -724,7 +727,7 @@ target gles-unit-tests: host-gles-core
 target vulkan-unit-tests: host-vulkan-core
 target guest-vulkan: guest-vulkan
 target guest-vmia: guest-vmia
-target win32-media-tests: gpu-gles-native gpu-win32
+target win32-media-tests: gpu-gles-native gpu-win32 win32-desktop
 
 [host-gles-core]
 host/gles/host_gles.c

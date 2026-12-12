@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "desktop_api.h"
 
 enum { PIPE_BYTES = 64 * 1024, PATH_CHARS = 1024 };
 
@@ -33,8 +34,8 @@ static int pipe_path(const char *state_dir, const char *name, wchar_t *out, size
     wchar_t full[PATH_CHARS];
     DWORD count = directory ? GetFullPathNameW(directory, PATH_CHARS, full, NULL) : 0;
     int length = -1;
-    if (count && count < PATH_CHARS && leaf && !wcspbrk(leaf, L"\\/:")) {
-        CharLowerBuffW(full, count);
+    if (count && count < PATH_CHARS && leaf && windows_user32() && !wcspbrk(leaf, L"\\/:")) {
+        windows_user32()->CharLowerBuffW(full, count);
         uint64_t hash = 0xcbf29ce484222325ull; // FNV-1a
         for (DWORD i = 0; i < count; ++i) {
             hash = (hash ^ (full[i] & 0xff)) * 0x100000001b3ull;

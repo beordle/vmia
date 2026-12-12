@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "desktop_api.h"
 
 enum { PIPE_NAME_CHARS = 96 };
 
@@ -582,24 +583,25 @@ static LRESULT CALLBACK realtime_window(HWND window, UINT message, WPARAM wparam
         kernel_timerfd_realtime_changed(&broker.instance.instance);
         return 0;
     }
-    return DefWindowProcW(window, message, wparam, lparam);
+    return windows_user32()->DefWindowProcW(window, message, wparam, lparam);
 }
 
 static DWORD WINAPI watch_realtime(void *ready) {
+    if (!windows_user32()) { SetEvent(ready); return 0; }
     const WNDCLASSW cls = {.lpfnWndProc = realtime_window, .hInstance = GetModuleHandleW(NULL),
                            .lpszClassName = L"VMIA.RealtimeMonitor"};
     HWND window = NULL;
-    if (RegisterClassW(&cls) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+    if (windows_user32()->RegisterClassW(&cls) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
         // WM_TIMECHANGE is broadcast to top-level windows, including hidden ones.
-        window = CreateWindowExW(0, cls.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0,
+        window = windows_user32()->CreateWindowExW(0, cls.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0,
                                  NULL, NULL, cls.hInstance, NULL);
     }
     if (window) kernel_timerfd_monitor_realtime(&broker.instance.instance);
     SetEvent(ready);
     if (!window) return 0;
     MSG message;
-    while (GetMessageW(&message, NULL, 0, 0) > 0) DispatchMessageW(&message);
-    DestroyWindow(window);
+    while (windows_user32()->GetMessageW(&message, NULL, 0, 0) > 0) windows_user32()->DispatchMessageW(&message);
+    windows_user32()->DestroyWindow(window);
     return 0;
 }
 
