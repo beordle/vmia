@@ -22,7 +22,7 @@ typedef struct {
 static const KernelFileOps userns_file_ops;
 
 static int namespace_handle(KernelUserNsFileKind kind) {
-    return kind == KERNEL_USERNS_HANDLE || kind == KERNEL_PIDNS_HANDLE;
+    return kind == KERNEL_USERNS_HANDLE || kind == KERNEL_PIDNS_HANDLE || kind == KERNEL_MOUNTNS_HANDLE;
 }
 
 static KernelUserNamespaces *lock_store(const NamespaceFile *file) {
@@ -236,9 +236,12 @@ static int64_t file_ioctl(void *object, uint32_t request, void *arg) {
     int64_t result = -LINUX_ENOTTY;
     NamespaceFile *relative = NULL;
     switch (request) {
-    case KERNEL_NS_GET_NSTYPE: result = file->kind == KERNEL_PIDNS_HANDLE ? KERNEL_CLONE_NEWPID : KERNEL_CLONE_NEWUSER; break;
+    case KERNEL_NS_GET_NSTYPE:
+        result = file->kind == KERNEL_PIDNS_HANDLE ? KERNEL_CLONE_NEWPID
+               : file->kind == KERNEL_MOUNTNS_HANDLE ? KERNEL_CLONE_NEWNS : KERNEL_CLONE_NEWUSER;
+        break;
     case KERNEL_NS_GET_OWNER_UID: {
-        if (file->kind == KERNEL_PIDNS_HANDLE) { result = -LINUX_EINVAL; break; }
+        if (file->kind != KERNEL_USERNS_HANDLE) { result = -LINUX_EINVAL; break; }
         KernelUserNamespaceId view = kernel_cred_current()->user_namespace;
         uint32_t uid = kernel_userns_from_canonical(store, view, KERNEL_UID_MAP, target ? target->owner : 0);
         if (uid == UINT32_MAX) uid = KERNEL_OVERFLOW_ID;

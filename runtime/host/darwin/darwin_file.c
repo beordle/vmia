@@ -506,6 +506,7 @@ static int wrap(int fd, const void *owner, GuestFileKind kind, GuestFdResource *
         return error;
     }
     file->kind = kind;
+    if (owner) host_file_set_owner_reader(&file->file, proxy_fs_file_owner);
     file->listing = file->standard = -1;
     *out = (GuestFdResource){.handle = (uintptr_t)fd, .metadata = file, .kind = kind, .ops = &darwin_file_ops};
     return 0;

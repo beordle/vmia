@@ -82,7 +82,7 @@ static int fs_shard_attach(InstanceService *service, int fd) {
 
 int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, const char *scratch,
                           const HostSerialConfig *serial, const char *egress) {
-    *service = (InstanceService){.jobs = {.events = -1, .shared_fd = -1}, .broker = {-1, -1}, .stop = {-1, -1}};
+    *service = (InstanceService){.jobs = {.events = -1, .shared_fd = -1, .record_fd = -1}, .broker = {-1, -1}, .stop = {-1, -1}};
     for (size_t i = 0; i < INSTANCE_FS_SHARDS; ++i) {
         service->shards[i].wake[0] = -1;
         service->shards[i].wake[1] = -1;

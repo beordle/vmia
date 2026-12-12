@@ -94,6 +94,29 @@ static int dummy_word_wait(void *opaque, struct KernelTask *task, _Atomic uint32
     return 0;
 }
 
+static KernelSliceEnd signal_while_parking(void *ctx, KernelSchedThread *thread) {
+    int *calls = ctx;
+    if (++*calls == 2) return KERNEL_SLICE_GONE;
+    thread->task->park.deadline_ns = -1;
+    atomic_fetch_add_explicit(&thread->task->process->signal_events, 1, memory_order_release);
+    return KERNEL_SLICE_PARKED;
+}
+
+static int check_signal_while_parking(void) {
+    KernelSched sched;
+    KernelProcess proc = {0};
+    KernelTask task = {.process = &proc};
+    KernelSchedThread thread = {0};
+    int calls = 0;
+    int64_t deadline;
+    kernel_sched_init(&sched, NULL, signal_while_parking, &calls);
+    kernel_sched_add(&sched, &thread, &task);
+    int woke = kernel_sched_step(&sched, &deadline) == 1 &&
+               kernel_sched_step(&sched, &deadline) == 1 && calls == 2;
+    kernel_sched_destroy(&sched);
+    return woke;
+}
+
 static KernelSliceEnd run_slice(void *ctx, KernelSchedThread *st) {
     TestEnv *env = ctx;
     MockThread *mt = (MockThread *)st;
@@ -170,6 +193,10 @@ static void *kicker_main(void *arg) {
 }
 
 int main(void) {
+    if (!check_signal_while_parking()) {
+        fprintf(stderr, "a signal sent just before parking did not wake the waiter\n");
+        return 1;
+    }
     TestEnv env = {0};
     if (pipe(env.wake_pipe) != 0) return 1;
 

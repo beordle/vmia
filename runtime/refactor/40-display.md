@@ -285,10 +285,13 @@ Reload。断网运行会再次显示原来的错误页。检查只覆盖观察�
 
 ### 写时复制根目录
 
-在本机以 `--root /:ro --upper DIR` 启动时，实测 CarbonCore 枚举卷时会中止。
+早期以 `--root /:ro --upper DIR` 启动时，CarbonCore 登记卷时会中止。
 把宿主已有的 Preboot 卷以相同路径单独只读挂载
 （`-v /System/Volumes/Preboot:/System/Volumes/Preboot:ro`）后能越过该调用。
-这是诊断对照，运行时没有自动添加宿主目录。仍需验证覆盖层内的嵌套卷语义。
+这是诊断对照，运行时没有自动添加宿主目录。现在 Darwin 使用合并目录的底层
+设备号和 inode，检查 I 不加额外挂载即可取得根目录的文件标识。macOS 25A362
+上单独调用 CoreServices 验证了根卷和 Preboot 各自的卷引用。此测试未覆盖
+完整图形会话的应用注册和桌面显示。
 
 ## 7. iOS Simulator 的帧缓冲显示（Apple Silicon）
 
@@ -364,9 +367,16 @@ Mach 和 IOSurface 通过宿主的 `map_shared_object` 导入共享对象，绕�
 `task_threads` 为端口数组分配内存时会释放 ABI 锁，恢复后在地址空间读锁下
 检查和写入端口数组与回复。出错时先释放读锁，再撤销映射。
 
-检查 I 的 `darwin_shared_entry` 一边反复建立和撤销私有映射，一边映射共享对象、
-核对内容、枚举线程并释放返回的引用。在 Apple Silicon 上验证了原生 macOS 和
-两种 Shadow 布局。该测试覆盖这些入口，不能证明其他 Mach 消息路径都正确持锁。
+创建内存条目时，从查找源区域到替换共享后备对象都持有地址空间写锁。
+临时别名要在解锁后撤销，因为撤销会重新进入系统调用分派。设置不继承标记时，
+`madvise` 返回后要重新取得写锁才能记录 Mach 权限。保护页和私有代码重映射
+也在写锁下更新区域表。共享重映射需要先分配目标地址，分配期间会放锁，因此
+提交前要在写锁下重新核对源范围、权限、对象和偏移。
+
+检查 I 的 `darwin_shared_entry` 一边反复建立和撤销私有映射，一边创建内存条目、
+以 `VM_INHERIT_NONE` 和 `VM_INHERIT_SHARE` 导入、重映射共享页、核对写入、
+枚举线程并释放返回的引用。在 Apple Silicon 上验证了原生 macOS 和两种 Shadow
+布局。测试没有覆盖其他线程主动替换同一目标地址的情况，也不检查桌面合成。
 
 创建实时内存条目时，从查找原映射到替换区域表都持有地址空间写锁，在释放写锁后
 再通过系统调用撤销临时别名。记录不可继承属性、保护页及重映射也要串行更新区域表。
@@ -406,3 +416,76 @@ Mach 描述符导入、身份令牌转换和 `task_name_for_pid` 在已知目标
 派发回调。测试向自己查看器的控制套接字依次发送黑边点击和屏内点击，核对触摸屏
 用法、事件树、按下和抬起以及归一化坐标。实际系统验收另查 BackBoard 的
 主屏触摸屏登记、SpringBoard 的窗口派发和双向页码变化，画面更新需独立核对。
+
+### 7.6 一条 Mach 消息携带多个共享对象
+
+iOS 26.1 的 SpringBoard 会把多个端口和带外数据一起提交给 BackBoard。
+在一次启动中，332 字节的合成消息含 24 个描述符。旧的 16 项限制在解析
+消息体时就返回 `MACH_SEND_INVALID_DATA`，后续状态栏仍可单独更新。
+
+每个通道槽拥有固定长度的对象引用数组。描述符检查、转移时的临时数组和
+排队期间持有的引用都使用 `KERNEL_CHANNEL_OBJECTS`。POSIX 宿主把容量设为
+64，其他宿主默认仍为 16。按 4096 个槽和每个对象 ID 8 字节计算，POSIX
+实例的槽表增加 1.5 MiB。消息字节上限不变，超出描述符容量的消息仍被拒绝。
+通道快照按字段写入，本次没有改动快照格式，也没有增加在途对象的快照恢复支持。
+
+检查 I 的 `darwin_shared_entry` 在单条消息中转移 24 个不同内存条目的发送权，
+发送前已撤销原始映射，接收后逐一映射并核对内容与顺序。原生 macOS 和两种
+Shadow 布局运行同一用例。这个用例没有运行 SpringBoard，也不检查图标绘制。
+
+### 7.7 扩容时在固定地址建立别名
+
+SwiftUI 的 AttributeGraph 扩容会先用 `mmap` 分配四倍大小的新区域，再用
+`vm_remap` 把新区域的前段映射到旧页。请求的 `copy` 为假，标志为
+`VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE`，继承方式为 `VM_INHERIT_NONE`。
+原地址继续可写，简单复制字节会使两个地址的写入互不可见。
+
+在地址空间写锁下逐段验证源范围。允许读写匿名页和上一次扩容留下的不继承别名
+相邻。目标须为单段私有读写匿名内存。源和目标各自须能用一段宿主地址表示，
+且不能重叠。预先建立新区域表，宿主重映射成功后再发布，仅将覆盖的前段标为
+`GUEST_DONTFORK`。这条路径不处理文件、已有命名对象、跨宿主窗口的区域或
+其他继承模式。没有验证快照恢复能保留别名。
+
+检查 I 的 `darwin_fixed_remap.c` 连续从一页扩到四页和十六页，验证双向写入、
+子进程保留原映射和末页但没有新别名前缀、解除旧映射后新地址仍然可读，以及
+源区间中间有空洞时拒绝覆盖并保留目标字节。原生 macOS、Shadow 默认布局和
+`window=chunked:8` 配合 `window-fork=host` 使用相同用例。
+
+### 7.8 主屏和设置的交互验收
+
+检查 I 的 `ios_framebuffer.py` 编译 `ios_swipe.c`，向测试子进程的查看器发送
+黑边点击、屏内点击、左滑和右滑。`ios_hid.m` 检查两次滑动的起点、移动方向、
+至少一个中间位置和松开坐标。轮询可合并移动事件，因此不要求固定的样本数。
+
+完整桌面另在安装了 iOS 26.1 的 Apple Silicon Mac 上验收。使用独立测试实例、
+只读 RuntimeRoot 和可写测试数据，给查看器设置 `VMIA_GUI_DUMP_PNG`，保留
+SpringBoard 与 backboardd 日志。下列坐标对应 1280×720 查看器居中显示
+1179×2556 竖屏和默认英文图标布局。若布局不同，先在截图里确认点击位置。
+`control` 指向此实例 `vmia display` 进程的控制套接字，`vm` 为构建出的 vmia 路径。
+
+```sh
+work=$(mktemp -d)
+xcrun clang -O2 -Wall -Wextra -Werror -I runtime tests/elf-runtime/fixtures/ios_swipe.c \
+    runtime/host/darwin/instance_control.c runtime/host/posix/ipc.c -o "$work/swipe"
+```
+
+各步等画面稳定后另存一张 PNG 再继续。启动图、全黑和仅有状态栏都判为失败。
+
+| 步骤 | 操作 | 通过条件 |
+| --- | --- | --- |
+| 首屏 | 等待 BackBoard 将屏幕交给 SpringBoard | 状态栏下有可读的应用名、图标和页码点 |
+| 左滑 | `"$work/swipe" "$control" left` | 日志页码变为 1，画面出现 Fitness、Contacts 等第二页应用 |
+| 右滑 | `"$work/swipe" "$control" right` | 日志页码回到 0，画面恢复首页应用 |
+| 打开设置 | `"$vm" trace-darwin hid "$control" click 755 362` | Preferences 进入前台，画面可读到 Settings 和 General |
+| 打开通用 | `"$vm" trace-darwin hid "$control" click 626 233` | 显示 General 列表，Preferences 未因扩容而退出 |
+| 返回 | 点击通用页面左上角的返回区域，本布局为 `506 40` | 回到 Settings 列表，进程没有重启 |
+| 重复导航 | 在同一进程内再执行一轮打开通用和返回 | 两次都能回到 Settings，不能只凭首次成功判定 |
+
+在精简服务的 iOS 26.1 热启动实例上，两次进入通用都能显示 About 和
+Screen Capture。首次返回成功，第二次点击和从左边缘右滑后仍显示通用。
+这项重复导航验收尚未通过。同时观察到图标服务在 CoreUI 中退出，设置列表
+显示灰色占位，二者与返回失败的因果关系未确定。
+图标绘制另有[独立的 CoreUI 与 Metal 回归用例](41-gpu.md#72-ios-simulator-的-coreui-绘制)。
+
+单独记录图标占位、组件等待、首次加载时间和后台进程退出。页码日志或进程启动
+记录不能替代截图，状态栏时钟变化也不能证明桌面刷新。

@@ -686,8 +686,16 @@ void kernel_signal_relay(void *argument) {
     kernel_lock_release(&relay);
 }
 
+static int init_ignores_sigpipe(KernelProcess *process) {
+    if (process->pid == 1) return kernel_signal_action(process, SIGPIPE_)->handler == KERNEL_SIG_DFL;
+    return !kernel_ptable_init_signal_allowed(kernel_process_table(process), process->pid, process->pid, SIGPIPE_);
+}
+
 void kernel_signal_broken_pipe(KernelTask *task) {
     if (!task || task->suppress_sigpipe || !task->process || !task->process->host) return;
+    // Namespace init may still take a blocked SIGPIPE through sigwait or signalfd.
+    if (!(task->signal_mask & signal_bit(SIGPIPE_)) && !kernel_ptrace_traced(task) &&
+        init_ignores_sigpipe(task->process)) return;
     LinuxSignalfdSiginfo info = {.ssi_signo = SIGPIPE_, .ssi_code = LINUX_SI_USER,
                                 .ssi_pid = (uint32_t)task->process->pid, .ssi_uid = guest_effective_uid()};
     kernel_signal_post(task->process, task, HOST_SIGNAL_THREAD, &info);
@@ -850,6 +858,7 @@ static void deliver_after(KernelTask *task, GuestContext *regs, uint64_t number,
         if (signal == SIGCONT_ && parks_stops(process) && stale_continue(process)) continue; // a stop came after it
         if (action->handler == KERNEL_SIG_IGN) continue;
         if (action->handler == KERNEL_SIG_DFL) {
+            if (signal == SIGPIPE_ && init_ignores_sigpipe(process)) continue;
             if (stop) stop_process(task, signal); // it parks after delivery (kernel_signal_park)
             else default_action(process, signal);
             if (kernel_vfork_killed(process)) return; // a vfork child: the host ends it

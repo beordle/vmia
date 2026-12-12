@@ -100,6 +100,22 @@ typedef struct {
 
 extern const KernelFsOps kernel_overlayfs_ops;
 
+// Read a relative path locally on the server holding two directory layers.
+// No links, dot components, private ancestors or cross-request node cache.
+// Returns 0 or KERNEL_FS_WALK to ask for a normal resolution.
+int kernel_overlayfs_stat_tree(KernelFsLayer upper, KernelFsLayer lower, uint32_t device,
+                               const char *path, KernelStat *out);
+
+// The volume backing the root after the first successful lookup, or zero.
+uint64_t kernel_overlayfs_root_device(const KernelOverlayFs *fs);
+
+// The immutable backing identity of an open overlay directory, if it is one.
+int kernel_overlayfs_directory_id(const GuestFdResource *file, KernelNodeId *out);
+
+// As getdents, with the original volume inode numbers for merged directories.
+// The caller holds the file position lock and has checked for getdents.
+int64_t kernel_overlayfs_volume_dirents(const GuestFdResource *file, void *buffer, size_t capacity);
+
 // Stacks `upper`, which must be writable, on `lowers` (top first). Returns 0, or -LINUX_EINVAL
 // for no lower layer, more than KERNEL_OVERLAY_LAYERS_MAX layers, or a layer without lookup, stat or
 // open or that is not KernelFsOps.concurrent. The layers must outlive it.

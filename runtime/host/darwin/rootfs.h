@@ -68,6 +68,7 @@ enum RootfsQuery {
     ROOTFS_GETXATTR_FD, // open file node, attribute name and capacity
     ROOTFS_MEASURE_PLATFORM_CODE, // Apple-signed executable from the lower root
     ROOTFS_VERIFY_PLATFORM_TEXT, // lower-root library descriptor, flags = file offset, mode = length
+    ROOTFS_OVERLAY_STAT, // relative to the merged root, flags = overlay device, outcome = 0 or KERNEL_FS_WALK
     ROOTFS_QUERY_COUNT,
 };
 

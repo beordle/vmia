@@ -53,6 +53,7 @@ typedef struct {
     int root_is_host;     // `root` is a host directory, which holds its own /tmp
     KernelMountUpper upper;
     KernelFsLayer upper_dir;
+    KernelTreeStat overlay_stat_tree; // optional probe on the assembled overlay
     const KernelMountPlanDir *dirs;
     size_t dir_count;
     // The host's devices below the kernel's /dev, or NULL. A lower layer whose `fs` is NULL reads the

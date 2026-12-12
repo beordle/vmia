@@ -60,6 +60,12 @@ enum {
     GUEST_ASYNC_ENABLE = 4,
 };
 
+struct MmSource;
+typedef int64_t (*KernelFileMap)(void *context, const uint64_t args[6], const struct MmSource *source);
+
+typedef enum { KXATTR_SET, KXATTR_GET, KXATTR_LIST, KXATTR_REMOVE } KernelXattrOperation;
+enum { KXATTR_NAME_MAX = 255, KXATTR_VALUE_MAX = 65536, KXATTR_CREATE = 1, KXATTR_REPLACE = 2 };
+
 typedef struct KernelFileOps {
     // Who shares the object (core/scope.h). Every table sets it.
     KernelScope scope;
@@ -154,6 +160,10 @@ typedef struct KernelFileOps {
     int64_t (*getdents)(void *obj, void *buf, size_t capacity);
     int (*ftruncate)(void *obj, int64_t length);
     int64_t (*ioctl)(void *obj, uint32_t req, void *arg);
+    // Device ioctls whose arguments are immediate values or refer to other guest addresses.
+    int64_t (*ioctl_guest)(void *obj, const struct GuestMemory *memory, uint32_t request, uint64_t argument);
+    // A device mapping that needs to validate protections or retain a view of the backing.
+    int64_t (*mmap)(void *obj, const uint64_t args[6], KernelFileMap map, void *context);
     // A terminal whose job control the process table keeps (core/task/sys_process.h, "Terminals"): its
     // id there, the same in every process that opens it and never 0, and whether this end is a
     // pseudo-terminal's master (*master). 0 for any other file. Optional.
@@ -197,6 +207,8 @@ typedef struct KernelFileOps {
     // watch it (core/fd/fasync.c). Optional.
     int (*async_changed)(void *obj, const GuestFileAsync *state);
     int (*stat)(void *obj, KernelStat *out);
+    // The inode held by the description, including after rename or unlink.
+    int64_t (*xattr)(void *obj, KernelXattrOperation op, const char *name, void *value, size_t size, unsigned flags);
     // How coarse the file's change and modification times are, in nanoseconds: a write that comes
     // that long after the last change gets a later time (what core/task/image.h relies on to know a
     // file unchanged by its stat). 0 for a file whose bytes never change. Optional: NULL, or a
@@ -206,6 +218,8 @@ typedef struct KernelFileOps {
     int64_t (*readlink)(void *obj, char *out, size_t cap);
     int (*statfs)(void *obj, KernelStatfs *out);
     int (*fsync)(void *obj, int data_only);
+    // Change the inode's mode. The caller of fchmod filters O_PATH; pathname operations can
+    // reach the inode through a magic link or with fchmodat2(AT_EMPTY_PATH).
     int (*chmod)(void *obj, uint32_t mode);
     // As KernelFsOps.chown, of the open file.
     int (*chown)(void *obj, uint32_t uid, uint32_t gid, uint32_t mode);
@@ -300,6 +314,8 @@ struct GuestFdResource {
     GuestFileKind kind;
     void (*close)(GuestFdResource resource);
     const KernelFileOps *ops;
+    uint32_t bind_mount_id;
+    unsigned immutable_data;
 };
 
 // What fcntl's signal-driven I/O commands keep with an open file description (core/fd/fasync.h).

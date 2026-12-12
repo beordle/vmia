@@ -79,7 +79,10 @@ const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountP
     if (instance && kernel_mount_table_join(table, instance)) return "cannot join the instance's file systems";
     // The table is complete: its entries stay where they are.
     KernelMount *root = find(files, "/"), *dev = find(files, "/dev");
-    if (root) root->fallback = &table->vfs.etc;
+    if (root) {
+        root->fallback = &table->vfs.etc;
+        if (table->overlaid) root->stat_tree = plan->overlay_stat_tree;
+    }
     if (dev && plan->devices) {
         if (!plan->devices->fs) plan->devices->fs = root;
         dev->fallback = plan->devices;

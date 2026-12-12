@@ -277,7 +277,8 @@ static int fill_remote_queue(int ready, int proceed) {
         mach_port_deallocate(task, port)) return 1;
     char byte;
     if (send_port_value(port, 0) || write(ready, "s", 1) != 1 || read(proceed, &byte, 1) != 1) return 2;
-    for (unsigned i = 1; i <= KERNEL_CHANNEL_SLOTS; ++i)
+    // One sender reaches the per-channel limit before the shared pool fills.
+    for (unsigned i = 1; i <= KERNEL_CHANNEL_QUEUE_LIMIT; ++i)
         if (send_port_value_with_timeout(port, i, MACH_SEND_TIMEOUT, 0)) return 3;
     if (send_port_value_with_timeout(port, UINT32_MAX, MACH_SEND_TIMEOUT, 0) != MACH_SEND_TIMED_OUT) return 4;
     mach_timebase_info_data_t timebase;
@@ -285,7 +286,7 @@ static int fill_remote_queue(int ready, int proceed) {
     uint64_t start = mach_absolute_time();
     if (send_port_value_with_timeout(port, UINT32_MAX, MACH_SEND_TIMEOUT, 40) != MACH_SEND_TIMED_OUT ||
         (mach_absolute_time() - start) * timebase.numer / timebase.denom < 30000000) return 6;
-    if (write(ready, "w", 1) != 1 || send_port_value(port, KERNEL_CHANNEL_SLOTS + 1)) return 7;
+    if (write(ready, "w", 1) != 1 || send_port_value(port, KERNEL_CHANNEL_QUEUE_LIMIT + 1)) return 7;
     return 0;
 }
 
@@ -321,7 +322,7 @@ static int verify_shared_send_wait(void) {
     close(ready[0]);
     close(proceed[1]);
     if (!failed) usleep(100000);
-    for (unsigned i = 0; !failed && i <= KERNEL_CHANNEL_SLOTS + 1; ++i)
+    for (unsigned i = 0; !failed && i <= KERNEL_CHANNEL_QUEUE_LIMIT + 1; ++i)
         failed = mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(message), port, 5000,
                           MACH_PORT_NULL) || message.header.msgh_id != REGISTERED_PORT_FOLLOWUP || message.value != i;
     if (failed) kill(child, SIGKILL);

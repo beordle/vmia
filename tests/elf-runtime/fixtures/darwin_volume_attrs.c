@@ -1,8 +1,14 @@
+#include <CoreFoundation/CoreFoundation.h>
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef struct {
@@ -12,7 +18,241 @@ typedef struct {
     vol_attributes_attr_t attributes;
 } VolumeReply;
 
-int main(void) {
+// CoreServices resolves the boot volume using this exact mix of common
+// and directory attributes. The variable path follows the fixed fields.
+static int check_mount_status(const char *path, uint32_t expected) {
+    struct attrlist request = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH,
+        .dirattr = ATTR_DIR_MOUNTSTATUS,
+    };
+    struct {
+        uint32_t size, dev, type;
+        attrreference_t path;
+        uint32_t mount;
+        char bytes[1024];
+    } reply = {0};
+    if (getattrlist(path, &request, &reply, sizeof(reply), FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED) ||
+        reply.type != 2 || reply.mount != expected ||
+        reply.path.attr_dataoffset != sizeof(attrreference_t) + sizeof(uint32_t) ||
+        reply.path.attr_length != strlen(path) + 1 || memcmp(reply.bytes, path, strlen(path) + 1)) return 1;
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 1;
+    request.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_OBJTYPE;
+    struct { uint32_t size; attribute_set_t set; uint32_t type, mount; } result = {0};
+    int error = fgetattrlist(fd, &request, &result, sizeof(result), 0);
+    close(fd);
+    return error || result.size != sizeof(result) || result.set.dirattr != ATTR_DIR_MOUNTSTATUS ||
+           result.type != 2 || result.mount != expected;
+}
+
+static int check_capabilities(void) {
+    struct attrlist request = {.bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_CAPABILITIES};
+    struct { uint32_t size; vol_capabilities_attr_t caps; } reply = {0};
+    return getattrlist("/", &request, &reply, sizeof(reply), 0) || reply.size != sizeof(reply) ||
+           !(reply.caps.capabilities[VOL_CAPABILITIES_INTERFACES] & VOL_CAP_INT_ATTRLIST);
+}
+
+// Reproduce the HomeNode lookup without relying on an active GUI session.
+static int check_directory_url(const char *path, const char *expected_volume) {
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), true);
+    if (!url) return 1;
+    CFTypeRef identifier = NULL;
+    CFURLRef volume = NULL;
+    UInt8 name[1024];
+    int ok = CFURLCopyResourcePropertyForKey(url, kCFURLFileResourceIdentifierKey, &identifier, NULL) && identifier &&
+             CFURLCopyResourcePropertyForKey(url, kCFURLVolumeURLKey, &volume, NULL) && volume &&
+             CFURLGetFileSystemRepresentation(volume, true, name, sizeof(name)) &&
+             !strcmp((const char *)name, expected_volume);
+    if (identifier) CFRelease(identifier);
+    if (volume) CFRelease(volume);
+    CFRelease(url);
+    if (!ok) fprintf(stderr, "Incorrect file or volume identity for %s\n", path);
+    return !ok;
+}
+
+// Follow intermediate symlinks, honor NOFOLLOW at the leaf and preserve
+// missing-entry and trailing-slash errors in the metadata-only path.
+static int check_path_resolution(void) {
+    struct attrlist list = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+                            .commonattr = ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH};
+    struct { uint32_t size, type; attrreference_t ref; char name[1024]; } out = {0};
+    if (getattrlist("/var", &list, &out, sizeof(out), FSOPT_NOFOLLOW) ||
+        out.type != 5 || strcmp(out.name, "/var")) return 1;
+    if (getattrlist("/var", &list, &out, sizeof(out), 0) ||
+        out.type != 2 || strcmp(out.name, "/private/var")) return 1;
+    if (getattrlist("/var/../var", &list, &out, sizeof(out), FSOPT_NOFOLLOW) ||
+        out.type != 2 || strcmp(out.name, "/private/var")) return 1;
+    if (!getattrlist("/bin/ls/", &list, &out, sizeof(out), 0) || errno != ENOTDIR) return 1;
+    return !getattrlist("/System/.vmia-missing-attribute-test", &list, &out, sizeof(out), 0) || errno != ENOENT;
+}
+
+static int check_directory_fields(void) {
+    struct attrlist request = {.bitmapcount = ATTR_BIT_MAP_COUNT, .dirattr = ATTR_DIR_MOUNTSTATUS};
+    uint32_t reply[32] = {0};
+    if (getattrlist("/bin/ls", &request, reply, sizeof(reply), 0) || reply[0] != sizeof(uint32_t)) return 1;
+    if (!getattrlist("/", &request, reply, sizeof(reply), FSOPT_PACK_INVAL_ATTRS) || errno != EINVAL) return 1;
+    request.volattr = ATTR_VOL_CAPABILITIES;
+    return !getattrlist("/", &request, reply, sizeof(reply), 0) || errno != EINVAL;
+}
+
+// A writable overlay must preserve distinct backing volumes, including
+// directory identities when a directory exists in both layers.
+static int check_volume_identity(void) {
+    const char *paths[] = {"/", "/System/Volumes/Preboot", "/System", "/bin/ls"};
+    struct stat root = {0};
+    struct statfs root_fs = {0};
+    if (stat("/", &root) || statfs("/", &root_fs)) return 1;
+    for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        struct stat st = {0}, opened = {0};
+        struct statfs fs = {0}, opened_fs = {0};
+        struct attrlist request = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+                                   .commonattr = ATTR_CMN_DEVID | ATTR_CMN_FILEID};
+        struct { uint32_t length; dev_t device; uint64_t ino; } reply = {0};
+        const char *path = paths[i];
+        if (stat(path, &st)) {
+            if (i == 1 && errno == ENOENT) continue;
+            return 1;
+        }
+        if (i == 1 && check_mount_status(path, DIR_MNTSTATUS_MNTPOINT)) {
+            fputs("Nested volume mount status missing\n", stderr);
+            return 1;
+        }
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) return 1;
+        int error = fstat(fd, &opened) || fstatfs(fd, &opened_fs) || statfs(path, &fs) ||
+                    getattrlist(path, &request, &reply, sizeof(reply), 0);
+        close(fd);
+        if (error || st.st_dev != opened.st_dev || st.st_ino != opened.st_ino ||
+            st.st_dev != reply.device || st.st_ino != reply.ino ||
+            memcmp(&fs.f_fsid, &opened_fs.f_fsid, sizeof(fs.f_fsid)) ||
+            (i == 1 && (!memcmp(&fs.f_fsid, &root_fs.f_fsid, sizeof(fs.f_fsid)) ||
+                        strcmp(fs.f_mntonname, path) || strcmp(opened_fs.f_mntonname, path))) ||
+            (i == 1 ? st.st_dev == root.st_dev : st.st_dev != root.st_dev)) {
+            fprintf(stderr, "Inconsistent volume identity at %s\n", path);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int check_directory_inode(void) {
+    struct stat st;
+    if (stat("/System", &st)) return 1;
+    DIR *dir = opendir("/");
+    if (!dir) return 1;
+    int found = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (!strcmp(entry->d_name, "System")) {
+            found = entry->d_ino == st.st_ino;
+            break;
+        }
+    }
+    closedir(dir);
+    return !found;
+}
+
+// Compare a retained descriptor to a replacement at the same name. Keep
+// the first directory alive so the two inode numbers cannot be recycled.
+static int check_live_directory(const char *base) {
+    char path[1024], moved[1024];
+    int n = snprintf(path, sizeof(path), "%s/vmia-test-XXXXXX", base);
+    if (n < 0 || (size_t)n + sizeof(".old") > sizeof(moved) || !mkdtemp(path)) return 1;
+    strcpy(moved, path);
+    strcat(moved, ".old");
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    int failed = 1, renamed = 0, replaced = 0;
+    struct attrlist request = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_DEVID | ATTR_CMN_FILEID};
+    struct { uint32_t size; dev_t dev; uint64_t ino; } before, after, retained;
+    if (fd < 0 || getattrlist(path, &request, &before, sizeof(before), 0) || rename(path, moved)) goto done;
+    renamed = 1;
+    if (mkdir(path, 0700)) goto done;
+    replaced = 1;
+    if (getattrlist(path, &request, &after, sizeof(after), 0) ||
+        fgetattrlist(fd, &request, &retained, sizeof(retained), 0) ||
+        before.size != sizeof(before) || memcmp(&before, &retained, sizeof(before)) ||
+        (before.dev == after.dev && before.ino == after.ino)) goto done;
+    request.commonattr = ATTR_CMN_ACCESSMASK;
+    struct { uint32_t size, mode; } permissions;
+    if (fchmod(fd, 0750) || fgetattrlist(fd, &request, &permissions, sizeof(permissions), 0) ||
+        (permissions.mode & 0777) != 0750) goto done;
+    failed = 0;
+done:
+    if (fd >= 0) close(fd);
+    if (replaced && rmdir(path)) failed = 1;
+    if (rmdir(renamed ? moved : path)) failed = 1;
+    return failed;
+}
+
+// A read-only lower file must disappear as soon as the upper acquires
+// a whiteout or an opaque parent. These names are made by the host fixture.
+static int check_merged_paths(void) {
+    struct stat st;
+    if (stat("/System/Library/CoreServices/Finder.app", &st) || !S_ISDIR(st.st_mode)) return 1;
+    if (!stat("/bin/ls", &st) || errno != ENOENT) return 2;
+    if (!stat("/usr/bin/true", &st) || errno != ENOENT) return 3;
+    if (stat("/usr/bin/upper-only", &st) || !S_ISREG(st.st_mode)) return 4;
+    if (stat("/System/Library/../Library/CoreServices/Finder.app", &st) || !S_ISDIR(st.st_mode)) return 5;
+    if (stat("/var/db", &st) || !S_ISDIR(st.st_mode)) return 6;
+    if (stat("/System/Library/cross/dir", &st) || !S_ISDIR(st.st_mode)) return 7;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    // Give the private directory an explicit guest owner. The two hosts
+    // can map an unmarked directory to different default identities.
+    if (argc == 2 && !strcmp(argv[1], "--set-owner")) {
+        if (chown("/locked", 54321, 54321)) {
+            perror("set private directory owner");
+            return 1;
+        }
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--permissions")) {
+        struct stat st;
+        if (stat("/public/child", &st) || !S_ISREG(st.st_mode)) return 1;
+        if (stat("/locked", &st) || st.st_uid != 54321 || (st.st_mode & 0777) != 0700 || geteuid() != 12345) {
+            fputs("Unexpected private directory owner, mode or user\n", stderr);
+            return 3;
+        }
+        if (!stat("/locked/child", &st) || errno != EACCES) {
+            fputs("Failed to enforce directory search permissions\n", stderr);
+            return 2;
+        }
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--merged")) {
+        int error = check_merged_paths();
+        if (error) fprintf(stderr, "Merged path case %d failed\n", error);
+        return error;
+    }
+    if (argc == 2 && check_live_directory(argv[1])) {
+        fputs("Stale directory identity or access mode\n", stderr);
+        return 14;
+    }
+    if (argc == 2 && (check_mount_status(argv[1], 0) || check_directory_url(argv[1], "/"))) return 12;
+    if (check_path_resolution()) {
+        fputs("Incorrect attribute path resolution\n", stderr);
+        return 13;
+    }
+    if (check_directory_inode()) {
+        fputs("Directory entry and stat disagree\n", stderr);
+        return 11;
+    }
+    if (check_volume_identity()) return 10;
+    if (check_mount_status("/", DIR_MNTSTATUS_MNTPOINT) || check_mount_status("/System", 0)) {
+        fputs("Incorrect directory mount status or full-path layout\n", stderr);
+        return 7;
+    }
+    if (check_capabilities()) {
+        fputs("Missing standalone volume capabilities\n", stderr);
+        return 8;
+    }
+    if (check_directory_fields() || check_directory_url("/", "/")) {
+        fputs("Incorrect directory attribute handling or missing root identifier\n", stderr);
+        return 9;
+    }
     struct attrlist request = {
         .bitmapcount = ATTR_BIT_MAP_COUNT,
         .volattr = ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES | ATTR_VOL_UUID | ATTR_VOL_ATTRIBUTES,

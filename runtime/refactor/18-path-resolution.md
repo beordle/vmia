@@ -18,6 +18,12 @@
 
 实现了 `lookup` 的：`host/posix/dir_fs.c`、`windows/dir_fs.c`、`core/fs/indexfs.c`（rootfs 镜像和声明为不可变的 host 目录，第 9 节）、`core/fs/tmpfs.c`、`core/fs/overlayfs.c`（第 4 节之后的“overlay”）。
 
+逐分量查询普通文件或目录的状态时，`NONE` 和 `REVALIDATE` 挂载在判断最后一个
+分量是否为链接时已经能取得最新状态。该结果只传给本次 `stat` 调用，仍须完成
+路径权限、容器和尾斜杠检查。请求绝对路径时沿用这次遍历的父目录节点和名字。
+`test_fs_path.c` 用每次返回不同 inode 的文件系统验证每次调用只查询一次，
+也验证第二次调用会重新读取。
+
 ## 2. 目录项缓存（`core/fs/dcache.h`、`core/fs/dcache.c`）
 
 - 键：（文件系统指针，父目录的 `KernelNodeId`，名字）。按目录身份而不是路径做键：从不同 cwd 走到同一目录共用条目；目录改名后它下面的条目仍然正确。
@@ -63,6 +69,21 @@ overlay 的策略取各层里最弱的一个（IMMUTABLE 的 lower 永不复核�
 ## 4a. overlay（`core/fs/overlayfs.c`）
 
 像 Linux 的 `ovl_entry`：overlay 的目录节点（`OverlayNode`）持有它在每一层的节点（有 upper 时先是 upper，然后按顺序是各 lower）、合并到了哪些层、是否 opaque。`lookup(父节点, 名字)` 从上到下问父节点持有的每一层一次，遇到文件、whiteout（`.wh.NAME` 或 0:0 字符设备）或 opaque 目录（`.wh..wh..opq`）就停。缓存未命中时每层至多一次 host 调用；缺这个名字的层只有在下面某层有它时才再问一次 whiteout，所以只在 lower 里有、而 upper 也有这个目录时，upper 要问两次（名字和 `.wh.名字`）。命中时零次。目录的身份是（overlay 的 dev，最底层编号加该层 ino），copy-up 不改变它。
+
+**双层目录的批量查询。** 当 macOS 的根目录和可写层都由同一个代理管理时，
+挂载计划为这个 overlay 安装 `stat_tree`。从根开始的多分量元数据查询先用
+`take_whole` 排除跨挂载、回退目录和点分量。代理用一个 `ROOTFS_OVERLAY_STAT`
+请求在本地逐级执行 `step`，每次只查一个名字，沿途的目录描述符用完即关。
+只接受中间目录对所有用户均可搜索、末项为普通文件或目录的成功结果。
+符号链接、查找失败、需要判权等情形交回原路径解析器。由调用方继续检查
+来宾路径、容器可见性和尾斜杠。这个操作不会把状态保留到下一次请求。
+
+直连模式继续使用目录缓存。overlay 重验条目时只比较设备号、inode、类型和
+变更时间。有 `lookup_identity` 的层可以省去读取目录标志的开销，未提供它
+的层仍调用 `lookup`。上层的目录标志由代理在返回属性前单独校验。
+macOS 直连目录检查两段相对路径时，可以用限制在起始目录下且不跟随符号链接的
+`fstatat` 确认缺失，避免为了不存在的遮蔽标记打开父目录。存在的条目和其他
+错误仍走常规解析，保留属主记录和权限检查。
 
 **过期的合并信息。** 目录 copy-up、改名之后，别处持有的旧节点（cwd、打开的目录、另一个进程缓存的条目）会过期。overlay 在这些修改之后报告：
 

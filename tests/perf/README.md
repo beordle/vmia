@@ -511,3 +511,65 @@ thousand-odd runs then queues behind whatever holds the lock. Where other jobs h
 in a day, so the committed full runs are taken without it and their noise is reported instead.
 
 `bench.py list` prints the cases with their roots, timing and the comparators they are n/a for.
+
+### Darwin metadata on Apple Silicon
+
+After building two macOS workers, run the following command from the repository root.
+
+```sh
+python3 tests/perf/darwin_metadata.py /path/to/new/vmia \
+    --before /path/to/old/vmia --rounds 10 --out /tmp/vmia-metadata.json
+```
+
+Omit `--before` to compare one build with native macOS. The probe checks the results
+of each call and never launches Finder. It measures a volume capability request on
+an open root descriptor, two combined directory mount and path queries, and the
+file identity and stat of the Finder bundle. Each worker uses Shadow, denied network
+egress, a read-only host lower layer, and its own temporary upper layer containing
+an empty `System` directory. The probe and write layers are removed after the run.
+
+By default the worker sends filesystem requests to the launcher. For a separate
+measurement of the direct path used in unsandboxed development boots, append
+`--direct-unsandboxed` and use a different output file. This runs the fixed local
+probe without a worker sandbox. Use trusted builds only. Each JSON report records
+the selected mode. Keep the two sets of timings separate.
+
+Each round runs all configurations, reversing their order on alternate rounds.
+After warm-up, the probe rotates through five cases in ten batches of 20 calls
+each. The output gives the median of the per-round medians, the ratio to native,
+and the number of rounds in which the new build beat the previous one. The JSON
+retains all batch averages in ns/call and machine details. Timing excludes worker
+startup. These figures do not measure boot time. Use a quiet machine for comparison
+and report inconsistent results when the host is busy. Check I separately tests
+metadata correctness and imposes no timing threshold.
+
+### Darwin IPC on Apple Silicon
+
+```sh
+python3 tests/perf/darwin_ipc.py /path/to/new/vmia \
+    --before /path/to/old/vmia --rounds 10 --out /tmp/vmia-ipc.json
+```
+
+The driver uses the same interleaving, temporary layers and optional
+`--direct-unsandboxed` mode as the metadata probe. Each sample is the average
+of 32 round trips. A warm-up batch precedes the ten recorded batches. The
+process case spawns a copy of the probe with a private Mach port. The thread case
+uses a pthread. Both peers exchange a sequence number, first by Mach request
+and send-once reply, then by two pipes. Spawn, thread creation, port allocation
+and cleanup are outside the timed batches. Pipe timings include both I/O and
+scheduling. Subtracting them from Mach timings does not isolate a scheduler cost.
+
+`mach.local` sends and receives on one thread. After 2,048 more ports are created,
+`mach.first` repeats the original exchange and `mach.last` exercises the newest
+port. The probe then destroys and replaces the last port, verifies that its old
+name is invalid, and checks the remaining rights. Check I uses `--check` to
+exercise the same handoffs with fewer messages and verify close-on-exec.
+Two receivers share the exported port and reply to delayed requests from
+the child. A receive then times out and a second thread sends locally to the
+same port. These checks impose no performance thresholds. The longer Mach
+test also checks a full
+queue, receive-right transfers and process replacement.
+
+```sh
+sh tests/elf-runtime/darwin_abi_smoke.sh /path/to/vmia "$(mktemp -d)" mach
+```

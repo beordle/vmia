@@ -292,6 +292,9 @@ static int wake_bucket_locked(KernelFutexBucket *bucket, uint64_t address, int c
     while (cur && woken < count) {
         KernelFutexWaiter *next = cur->next;
         if (!cur->woken && cur->address == address && (cur->mask & mask)) {
+            if (kernel_current && kernel_current->record.log)
+                record_ipc(kernel_current, REC_FUTEX_WAKE, address, 0, 0,
+                           kernel_current->process->pid, cur->tid, mask, 0, 0);
             cur->woken = 1;
             bucket_unlink(bucket, cur);
             kernel_blocker_signal(cur->blocker, 0);
@@ -567,6 +570,10 @@ static int shared_take(KernelSharedFutexTable *table, uint32_t bucket, KernelFut
         KernelSharedFutexWaiter *w = &table->waiters[at - 1];
         uint32_t next = w->next;
         if (same_key(w->key, key) && (w->mask & mask)) {
+            if (kernel_current && kernel_current->record.log)
+                record_ipc(kernel_current, REC_FUTEX_WAKE, key.offset, 0,
+                           ((uint64_t)key.object.index << 32) | key.object.generation,
+                           atomic_load(&w->pid), w->tid, mask, 0, 0);
             atomic_store(&w->state, SHARED_WOKEN);
             shared_unlink(table, bucket, at - 1);
             batch[taken++] = (uint16_t)(at - 1);
@@ -1211,6 +1218,9 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
         word = (const uint32_t *)guest_memory_data(memory, address);
     }
     KernelFutexKey key = key_of(table, memory, address, private_op);
+    if (is_wait && kernel_current && kernel_current->record.log)
+        record_ipc(kernel_current, REC_FUTEX_WAIT, key.offset, 0,
+                   ((uint64_t)key.object.index << 32) | key.object.generation, 0, 0, mask, 0, 0);
 
     if (is_wake) {
         int count = (int)(uint32_t)args[2];

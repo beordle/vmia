@@ -9,12 +9,16 @@
 #include "rootfs.h"
 #include "serial.h"
 
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 
 // What the supervisor holds besides the guest's directories.
 typedef struct {
+    int gpu_channel; // private supervisor to original launcher, zero if served locally
+    const char *record;
+    unsigned record_full, record_tid;
     const char *egress; // the instance's egress setting (core/net/egress.h), for its dials; NULL: direct
     const HostSerialConfig *serial; // the host's serial ports it may give the guest; NULL: none
 } InstanceSettings;
@@ -25,7 +29,7 @@ int instance_serve(const char *worker, const RootfsConfig *rootfs, const Instanc
                    const char *control);
 int instance_boot_darwin(const char *worker, const char *rootfs, const char *control);
 int instance_boot_darwin_restore(const char *worker, const char *rootfs, const char *control,
-                                 const char *restore_path, int restore_lazy);
+                                 const char *restore_path, int restore_lazy, const InstanceSettings *settings);
 
 // A member that restores a snapshot, or can be snapshotted (the first process of an instance with a
 // name), or both.
@@ -58,6 +62,7 @@ int instance_camera(const char *control, int present);
 // 0, or a host errno.
 typedef struct {
     pid_t supervisor;
+    pthread_t gpu_thread;
     char directory[64];
     char control[96];
 } PrivateInstance;

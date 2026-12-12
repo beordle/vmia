@@ -1,5 +1,8 @@
 // Darwin ARM64 svc #0x80 passthrough dispatcher + strace formatter for vtrace_darwin.
 #include "vtrace.h"
+#include "core/instance/record_ring.h"
+#include <pthread.h>
+#include <time.h>
 #include "engine/shadow/gdb_rsp.h"
 
 #include <errno.h>
@@ -572,7 +575,7 @@ static void spawn_under_vtrace(AArch64ThreadState *state, const uint64_t args[8]
     set_bsd_result(state, rx0, rx1, carry);
 }
 
-void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
+static void dispatch_svc(AArch64ThreadState *state, uint64_t pc) {
     (void)pc;
     int64_t raw_num = (int64_t)state->saved_x[16];
     uint64_t args[8];
@@ -937,4 +940,47 @@ void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
     set_bsd_result(state, rx0, rx1, carry);
     if (!carry && g_vtrace.opts.audit_path) vtrace_audit_file(num, args, rx0);
     log_syscall(num, args, rx0, carry, 0, NULL);
+}
+
+// Each HV guest pthread has a dedicated host thread. This standalone tool
+// has no VMIA process table, so use the native thread identity in its session.
+void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
+    static _Thread_local TaskRecording r;
+    if (!g_vtrace.opts.record) {
+        dispatch_svc(state, pc);
+        return;
+    }
+    RecordEvent *e = &r.current;
+    if (!r.log) {
+        r.log = g_vtrace.opts.record;
+        pthread_threadid_np(NULL, &e->identity);
+        e->pid = getpid();
+        e->process = (uint64_t)e->pid;
+        e->tid = (int32_t)e->identity;
+        e->worker = -1;
+        e->abi = REC_DARWIN;
+        e->kind = REC_START;
+        e->time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        memcpy(e->comm, "vtrace_darwin", sizeof("vtrace_darwin"));
+        record_claim_state(&r);
+        record_update(&r, 1);
+    }
+    e->entered = e->time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    e->pc = pc;
+    e->call = ++r.calls;
+    e->number = (int)(state->saved_x[16] ? state->saved_x[16] : state->saved_x[0]);
+    e->kind = REC_ENTER;
+    e->result = 0;
+    record_update(&r, 1);
+    if (e->number == 1 || e->number == 361) {
+        e->kind = REC_EXIT;
+        record_update(&r, 1);
+        if (r.state) __atomic_store_n(&r.state->owner, 0, __ATOMIC_RELEASE);
+        r.state = NULL;
+    }
+    dispatch_svc(state, pc);
+    e->time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    e->kind = REC_RETURN;
+    e->result = (int64_t)state->saved_x[0];
+    record_update(&r, 1);
 }

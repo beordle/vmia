@@ -1,5 +1,6 @@
 // vtrace_darwin: macOS ARM64e syscall tracer & LLDB/GDB remote debugger.
 #include "vtrace.h"
+#include "host/posix/record_file.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -16,6 +17,7 @@ static void print_usage(const char *prog) {
             "Options:\n"
             "  --engine MODE  Run with shadow (default) or experimental hv\n"
             "  --gdb PORT   Start a GDB/LLDB remote stub on 127.0.0.1:PORT\n"
+            "  --record PATH  Write VMIA syscall events (HV only)\n"
             "  --session ID --audit-log PATH  Append attributed filesystem events in JSONL\n"
             "  -q, --quiet  Suppress syscall trace output\n"
             "  -h, --help   Show this help\n",
@@ -54,6 +56,7 @@ static int resolve_program_path(const char *prog, char *out, size_t cap) {
 }
 
 int main(int argc, char **argv, char **envp) {
+    const char *record_path = NULL;
     memset(&g_vtrace, 0, sizeof(g_vtrace));
     g_vtrace.opts.trace_enabled = 1;
     g_vtrace.opts.trace_fd = STDERR_FILENO;
@@ -70,6 +73,9 @@ int main(int argc, char **argv, char **envp) {
         } else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
             g_vtrace.opts.quiet = 1;
             i++;
+        } else if (!strcmp(argv[i], "--record") && i + 1 < argc) {
+            record_path = argv[i + 1];
+            i += 2;
         } else if (!strcmp(argv[i], "--session") || !strcmp(argv[i], "--audit-log")) {
             if (i + 1 >= argc) {
                 print_usage(argv[0]);
@@ -157,6 +163,21 @@ int main(int argc, char **argv, char **envp) {
     g_vtrace.dyld_entry = entry_pc;
     g_vtrace.initial_sp = initial_sp;
 
+    if (record_path) {
+        if (!g_vtrace.opts.use_hv) {
+            fputs("vtrace_darwin: --record requires --engine hv\n", stderr);
+            return 2;
+        }
+        int fd;
+        int error = record_file_create(record_path, 1, 0, &fd);
+        if (error) {
+            fprintf(stderr, "vtrace_darwin: cannot create recording (%s)\n", strerror(error));
+            return 1;
+        }
+        g_vtrace.opts.record = record_file_map(fd);
+        close(fd);
+        if (!g_vtrace.opts.record) return 1;
+    }
     if (g_vtrace.opts.use_hv) vtrace_hv_run(entry_pc, initial_sp);
 
     if (vtrace_dbt_init(g_vtrace.opts.gdb_port) != 0) {

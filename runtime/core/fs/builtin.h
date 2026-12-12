@@ -36,6 +36,7 @@ typedef struct {
     int shm_mounted;
     KernelProcFs proc;
     KernelDevFs dev;
+    KernelTmpFs dev_storage; // writable entries in /dev
     KernelTmpFs tmp; // /tmp (KERNEL_BUILTIN_TMP)
     KernelTmpFs shm; // /dev/shm (KERNEL_BUILTIN_DEV)
     KernelTmpFs darwin_shm;

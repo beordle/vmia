@@ -308,6 +308,10 @@ static int hostfs_lookup(void *fs, KernelFsNode dir, const char *name, KernelSta
     KernelHostfs *h = of(fs);
     return lower_ops(h)->lookup(h->fs, dir, name, out, child);
 }
+static int hostfs_lookup_identity(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    KernelHostfs *h = of(fs);
+    return lower_ops(h)->lookup_identity(h->fs, dir, name, out, child);
+}
 static int hostfs_cache_policy(void *fs) {
     KernelHostfs *h = of(fs);
     return lower_ops(h)->cache_policy(h->fs);
@@ -426,7 +430,8 @@ void kernel_hostfs_init(KernelHostfs *hostfs, const KernelHostfsLower *lower, vo
                         struct Instance *instance, const KernelBlockHooks *block) {
     *hostfs = (KernelHostfs){
         .ops = {
-            TAKE(open), TAKE(open_exclusive), TAKE(stat), TAKE(open_whole), TAKE(stat_whole), TAKE(lookup), TAKE(cache_policy),
+            TAKE(open), TAKE(open_exclusive), TAKE(stat), TAKE(open_whole), TAKE(stat_whole), TAKE(lookup),
+            TAKE(lookup_identity), TAKE(cache_policy),
             TAKE(revalidate), TAKE(statfs), .statfs_needs_server = lower->ops->statfs_needs_server, TAKE(readlink), TAKE(mkdir), TAKE(unlink), TAKE(rename), TAKE(link),
             TAKE(symlink), TAKE(link_file), TAKE(chmod), TAKE(chown), TAKE(utimens), TAKE(set_dir_attribute), TAKE(describe), TAKE(node_of),
             TAKE(node_release), TAKE(owns), TAKE(adopt), TAKE(adopt_description), TAKE(describe_file),

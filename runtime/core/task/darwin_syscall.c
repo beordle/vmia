@@ -297,6 +297,14 @@ static uint32_t darwin_directory_flags(uint32_t flags) {
            (flags & KERNEL_FILE_DATAVAULT ? DARWIN_UF_DATAVAULT : 0);
 }
 
+// Volume clients key both directories and files by their backing device.
+static void darwin_volume_identity(KernelStat *st) {
+    if (st->file_flags & KERNEL_FILE_BACKING_ID) {
+        st->dev = st->backing_dev;
+        st->ino = st->backing_ino;
+    }
+}
+
 static int darwin_stat(KernelTask *task, const GuestMemory *memory, const uint64_t args[6], int64_t syscall) {
     KernelFiles *files = task->process->files;
     KernelStat st;
@@ -338,6 +346,7 @@ static int darwin_stat(KernelTask *task, const GuestMemory *memory, const uint64
         error = kernel_files_stat_at(files, memory, KERNEL_AT_FDCWD, args[0], flags, &st);
     }
     if (error) return error;
+    darwin_volume_identity(&st);
     DarwinStat64 result = {
         .dev = (int32_t)st.dev, .ino = st.ino, .mode = (uint16_t)st.mode,
         .nlink = (uint16_t)st.nlink, .uid = st.uid, .gid = st.gid, .rdev = (int32_t)st.rdev,
@@ -394,10 +403,49 @@ static int darwin_fchflags(KernelTask *task, int fd, uint32_t flags) {
     return error;
 }
 
+// A host tree can contain more than one volume. Only walk parents for a
+// device different from the mount root. Use guest paths, including whiteouts.
+static int darwin_may_be_nested(const KernelMount *mount, uint64_t dev) {
+    if (!mount || !dev || strcmp(mount->prefix, "/")) return 0;
+    if (mount->ops == &kernel_overlayfs_ops) return kernel_overlayfs_root_device(mount->fs) != dev;
+    return __atomic_load_n(&mount->has_root_id, __ATOMIC_ACQUIRE) != 1 || mount->root_id.dev != dev;
+}
+
+static const char *darwin_volume_root(KernelFiles *files, const KernelMount *mount, const char *path,
+                                      uint64_t dev, char storage[DARWIN_PATH_MAX]) {
+    if (!mount) return "/";
+    if (!path || path[0] != '/' || !path[1] || !darwin_may_be_nested(mount, dev)) return mount->prefix;
+    size_t length = strnlen(path, DARWIN_PATH_MAX);
+    if (length == DARWIN_PATH_MAX) return mount->prefix;
+    memcpy(storage, path, length + 1);
+    while (length > 1 && storage[length - 1] == '/') storage[--length] = 0;
+    while (length > 1) {
+        char *slash = strrchr(storage, '/');
+        size_t parent_len = slash == storage ? 1 : (size_t)(slash - storage);
+        char saved = storage[parent_len];
+        storage[parent_len] = 0;
+        KernelPath parent;
+        if (kernel_path_resolve(files, KERNEL_AT_FDCWD, storage, KERNEL_PATH_FOLLOW, &parent)) break;
+        KernelStat st = {0};
+        int error = parent.mount->ops->stat ?
+            parent.mount->ops->stat(parent.mount->fs, parent.node, parent.rest, 0, &st) : -LINUX_EOPNOTSUPP;
+        kernel_path_release(&parent);
+        if (error) break;
+        darwin_volume_identity(&st);
+        if (st.dev != dev) {
+            storage[parent_len] = saved;
+            return storage;
+        }
+        length = parent_len;
+    }
+    return mount->prefix;
+}
+
 static int32_t darwin_mount_fsid0(const KernelMount *mount, const char *mounted_on, const KernelStatfs *status,
                                   uint64_t dev) {
-    if (mount && mount->ops == &kernel_overlayfs_ops)
-        return (int32_t)((const KernelOverlayFs *)mount->fs)->device;
+    // Overlay statfs describes space on the writable layer. Its fsid need
+    // not be the volume of the object (or even of the guest root).
+    if (mount && mount->ops == &kernel_overlayfs_ops && dev) return (int32_t)dev;
     if (status && status->f_fsid[0]) return status->f_fsid[0];
     if (dev) return (int32_t)dev;
     uint32_t h = 2166136261u;
@@ -445,7 +493,14 @@ static int darwin_statfs(KernelTask *task, const GuestMemory *memory, uint64_t n
     KernelStat st = {0};
     if (mount->ops->stat) (void)mount->ops->stat(mount->fs, path.node, path.rest, 0, &st);
     error = mount->ops->statfs ? mount->ops->statfs(mount->fs, path.node, path.rest, &status) : -LINUX_EOPNOTSUPP;
-    if (!error) error = darwin_put_statfs(memory, output, mount, mount ? mount->prefix : NULL, &status, st.dev);
+    darwin_volume_identity(&st);
+    if (!error) {
+        char storage[DARWIN_PATH_MAX];
+        const char *on = mount->prefix;
+        if (darwin_may_be_nested(mount, st.dev) && !kernel_path_guest_name(&path, pathname, sizeof(pathname)))
+            on = darwin_volume_root(task->process->files, mount, pathname, st.dev, storage);
+        error = darwin_put_statfs(memory, output, mount, on, &status, st.dev);
+    }
     kernel_path_release(&path);
     return error;
 }
@@ -465,7 +520,10 @@ static int darwin_fstatfs(KernelTask *task, const GuestMemory *memory, int fd, u
         const KernelMount *mount = NULL;
         if (!kernel_files_describe_file(files, resource, pathname, sizeof(pathname)))
             mount = kernel_files_find_mount(files, pathname, &rest);
-        error = darwin_put_statfs(memory, output, mount, mount ? mount->prefix : NULL, &status, st.dev);
+        darwin_volume_identity(&st);
+        char storage[DARWIN_PATH_MAX];
+        const char *on = mount ? darwin_volume_root(files, mount, pathname, st.dev, storage) : NULL;
+        error = darwin_put_statfs(memory, output, mount, on, &status, st.dev);
     }
     guest_file_release(file);
     return error;
@@ -509,6 +567,7 @@ static int64_t darwin_getfsstat(KernelTask *task, const GuestMemory *memory, con
             if (mount->ops->stat && !mount->ops->stat(mount->fs, node, rest, 0, &st)) {
                 if ((st.mode & 0170000u) != 0040000u) continue; // skip single-file mounts
             }
+            darwin_volume_identity(&st);
             if (mount != root.mount) {
                 int dup = 0;
                 for (size_t s = 0; s < seen_count; ++s)
@@ -541,7 +600,7 @@ static int64_t darwin_dirents(const GuestFdResource *resource, const GuestMemory
     enum { LINUX_NAME = 19, DARWIN_RECORD_BASE = 24 };
     const KernelFileOps *ops = resource->ops;
     unsigned char entries[8192];
-    int64_t read = ops->getdents(resource->metadata, entries, sizeof(entries));
+    int64_t read = kernel_overlayfs_volume_dirents(resource, entries, sizeof(entries));
     if (read <= 0) return read;
     size_t at = 0, written = 0;
     int error = 0;
@@ -683,6 +742,7 @@ enum {
                            DARWIN_CMN_ACCTIME | DARWIN_CMN_OWNERID | DARWIN_CMN_GRPID | DARWIN_CMN_ACCESSMASK |
                            DARWIN_CMN_FLAGS | DARWIN_CMN_FILEID | DARWIN_CMN_FULLPATH | DARWIN_CMN_RETURNED_ATTRS,
 
+    DARWIN_DIR_MOUNTSTATUS = 0x00000004u,
     DARWIN_VOL_FSTYPE = 0x00000001u,
     DARWIN_VOL_SIGNATURE = 0x00000002u,
     DARWIN_VOL_SIZE = 0x00000004u,
@@ -740,7 +800,7 @@ static void darwin_attrlist_pack_str(uint8_t *out, size_t *pos, size_t cap, size
 static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, const GuestMemory *memory,
                                 const GuestFileDescription *file, const char *path_hint,
                                 const KernelStat *st, const char *fullpath,
-                                uint32_t cmn, uint32_t vol, uint64_t buffer, size_t capacity,
+                                uint32_t cmn, uint32_t vol, uint32_t dir, uint64_t buffer, size_t capacity,
                                 int report_full_size) {
     uint8_t out[384 + 3 * DARWIN_PATH_MAX];
     memset(out, 0, sizeof(out));
@@ -748,8 +808,9 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
     size_t name_ref_pos = 0, full_ref_pos = 0;
     size_t mnt_ref_pos = 0, vname_ref_pos = 0, mdev_ref_pos = 0, fstype_ref_pos = 0;
 
+    if ((st->mode & KERNEL_S_IFMT) != KERNEL_S_IFDIR) dir = 0;
     if (cmn & DARWIN_CMN_RETURNED_ATTRS) {
-        uint32_t ret_attrs[5] = {cmn, vol, 0, 0, 0};
+        uint32_t ret_attrs[5] = {cmn, vol, dir, 0, 0};
         memcpy(out + pos, ret_attrs, sizeof(ret_attrs));
         pos += sizeof(ret_attrs);
     }
@@ -808,18 +869,19 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
     if (cmn & DARWIN_CMN_FILEID) { uint64_t ino = st->ino; memcpy(out + pos, &ino, 8); pos += 8; }
     if (cmn & DARWIN_CMN_FULLPATH) { full_ref_pos = pos; pos += 8; }
 
+    char volume_root[DARWIN_PATH_MAX];
     const char *mounted_on = "/";
     const char *vol_name = "Macintosh HD";
     const char *mounted_from = "/dev/disk1s1";
     const char *fstype_name = "apfs";
 
-    if (vol & DARWIN_VOL_INFO) {
+    if (vol) {
         const GuestFdResource *resource = file ? guest_file_resource(file) : NULL;
         const KernelMount *mount = NULL;
         const char *rest = NULL;
         const char *lookup_path = (fullpath && *fullpath) ? fullpath : (path_hint && *path_hint ? path_hint : "/");
         if (files) mount = kernel_files_find_mount(files, lookup_path, &rest);
-        if (mount && *mount->prefix) mounted_on = mount->prefix;
+        mounted_on = darwin_volume_root(files, mount, lookup_path, st->dev, volume_root);
         const int is_apfs = (mount && mount->ops == &kernel_overlayfs_ops) || !strcmp(mounted_on, "/");
         fstype_name = is_apfs ? "apfs" : "vmia";
         mounted_from = is_apfs ? "/dev/disk1s1" : fstype_name;
@@ -828,10 +890,15 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
             vol_name = (s && s[1]) ? s + 1 : mounted_on;
         }
         KernelStatfs sfs = {0};
-        if (resource && resource->ops && resource->ops->statfs) {
-            (void)resource->ops->statfs(resource->metadata, &sfs);
-        } else if (mount && mount->ops && mount->ops->statfs) {
-            (void)mount->ops->statfs(mount->fs, mount->root, rest ? rest : "", &sfs);
+        // Avoid a file server round trip for capability and identity queries.
+        if (vol & (DARWIN_VOL_SIZE | DARWIN_VOL_SPACEFREE | DARWIN_VOL_SPACEAVAIL | DARWIN_VOL_SPACEUSED |
+                   DARWIN_VOL_MINALLOCATION | DARWIN_VOL_ALLOCATIONCLUMP | DARWIN_VOL_IOBLOCKSIZE |
+                   DARWIN_VOL_OBJCOUNT | DARWIN_VOL_FILECOUNT)) {
+            if (resource && resource->ops && resource->ops->statfs) {
+                (void)resource->ops->statfs(resource->metadata, &sfs);
+            } else if (mount && mount->ops && mount->ops->statfs) {
+                (void)mount->ops->statfs(mount->fs, mount->root, rest ? rest : "", &sfs);
+            }
         }
         uint64_t bsize = sfs.f_bsize ? (uint64_t)sfs.f_bsize : 4096u;
         uint64_t iosize = sfs.f_frsize ? (uint64_t)sfs.f_frsize : 4096u;
@@ -885,8 +952,6 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
         }
         if (vol & DARWIN_VOL_UUID) {
             uint64_t device = st->dev;
-            if (mount && mount->ops == &kernel_overlayfs_ops)
-                device = ((const KernelOverlayFs *)mount->fs)->device;
             uint8_t uuid[16] = {'V', 'M', 0, 0, 0, 0, 0x80, 0, 0x80, 'I', 'A', 0};
             for (unsigned i = 0; i < 4; ++i) {
                 uuid[2 + i] = (uint8_t)(device >> (8 * i));
@@ -903,12 +968,20 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
         if (vol & DARWIN_VOL_QUOTA_SIZE) { int64_t v = 0; memcpy(out + pos, &v, 8); pos += 8; }
         if (vol & DARWIN_VOL_RESERVED_SIZE) { int64_t v = 0; memcpy(out + pos, &v, 8); pos += 8; }
         if (vol & DARWIN_VOL_ATTRIBUTES) {
-            const uint32_t attributes[10] = {DARWIN_CMN_SUPPORTED, DARWIN_VOL_SUPPORTED};
+            const uint32_t attributes[10] = {DARWIN_CMN_SUPPORTED, DARWIN_VOL_SUPPORTED, DARWIN_DIR_MOUNTSTATUS};
             memcpy(out + pos, attributes, sizeof(attributes));
             pos += sizeof(attributes);
         }
     }
 
+    // Fixed directory fields precede the payload of every attrreference_t.
+    if (dir & DARWIN_DIR_MOUNTSTATUS) {
+        const KernelMount *mount = files && fullpath && *fullpath ? kernel_files_find_mount(files, fullpath, NULL) : NULL;
+        const char *on = darwin_volume_root(files, mount, fullpath, st->dev, volume_root);
+        uint32_t status = mount && !strcmp(on, fullpath) ? 1u : 0u; // DIR_MNTSTATUS_MNTPOINT
+        memcpy(out + pos, &status, sizeof(status));
+        pos += sizeof(status);
+    }
     if (cmn & DARWIN_CMN_NAME) {
         const char *p = (fullpath && *fullpath) ? fullpath : "/";
         const char *slash = strrchr(p, '/');
@@ -929,6 +1002,24 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
     return guest_copy_out(memory, buffer, out, copied);
 }
 
+// A volume selector such as ATTR_VOL_CAPABILITIES works without ATTR_VOL_INFO.
+// Darwin accepts either volume or object-specific fields in one request.
+static int darwin_select_attributes(DarwinAttrList *request, uint64_t options) {
+    enum { PACK_INVAL_ATTRS = 8 };
+    int partial = (request->common & DARWIN_CMN_RETURNED_ATTRS) != 0;
+    if ((options & PACK_INVAL_ATTRS) && !partial) return -LINUX_EINVAL;
+    if (request->volume && (request->directory || request->file)) return -LINUX_EINVAL;
+    if (!partial && ((!request->common && !request->volume && !request->directory) ||
+                     (request->common & ~DARWIN_CMN_SUPPORTED) ||
+                     (request->volume & ~DARWIN_VOL_SUPPORTED) ||
+                     (request->directory & ~DARWIN_DIR_MOUNTSTATUS) || request->file || request->fork))
+        return -LINUX_EOPNOTSUPP;
+    request->common &= DARWIN_CMN_SUPPORTED;
+    request->volume &= DARWIN_VOL_SUPPORTED;
+    request->directory &= DARWIN_DIR_MOUNTSTATUS;
+    return 0;
+}
+
 static int darwin_getattrlist(KernelTask *task, const DarwinHost *darwin,
                               const GuestMemory *memory, const uint64_t args[8]) {
     enum {
@@ -941,57 +1032,39 @@ static int darwin_getattrlist(KernelTask *task, const DarwinHost *darwin,
     DarwinAttrList request;
     if (guest_copy_in(memory, args[1], &request, sizeof(request))) return -LINUX_EFAULT;
     if (request.count != BITMAP_COUNT || request.reserved) return -LINUX_EINVAL;
-    const int partial_ok = (request.common & DARWIN_CMN_RETURNED_ATTRS) != 0;
-    const uint32_t cmn = request.common & DARWIN_CMN_SUPPORTED;
-    const uint32_t vol = (request.volume & DARWIN_VOL_INFO) ? (request.volume & DARWIN_VOL_SUPPORTED) : 0;
-    if (!partial_ok &&
-        ((!request.common && !request.volume) ||
-         (request.common & ~DARWIN_CMN_SUPPORTED) ||
-         (request.volume && !(request.volume & DARWIN_VOL_INFO)) ||
-         (request.volume & ~DARWIN_VOL_SUPPORTED) ||
-         request.directory || request.file || request.fork))
-        return -LINUX_EOPNOTSUPP;
+    int error = darwin_select_attributes(&request, args[4]);
+    if (error) return error;
+    const uint32_t cmn = request.common, vol = request.volume, dir = request.directory;
     if (args[4] & ~(uint64_t)(NOFOLLOW | REPORT_FULLSIZE | PACK_INVAL_ATTRS | ATTR_CMN_EXTENDED))
         return -LINUX_EOPNOTSUPP;
     if (args[3] < sizeof(uint32_t)) return -LINUX_ERANGE;
-    char pathname[DARWIN_PATH_MAX];
-    int error = guest_copy_string(memory, args[0], pathname, sizeof(pathname));
+    char pathname[KERNEL_PATH_MAX];
+    error = guest_copy_string(memory, args[0], pathname, DARWIN_PATH_MAX);
     if (error) return error;
     KernelFiles *files = task->process->files;
     KernelStat st = {0};
     char fullpath[DARWIN_PATH_MAX] = {0};
     GuestFileDescription *file = NULL;
-    if (vol || (cmn & DARWIN_CMN_FULLPATH)) {
+    if (vol) {
         error = kernel_files_open(files, pathname, KOPEN_PATH | (args[4] & NOFOLLOW ? KOPEN_NOFOLLOW : 0), &file);
         if (error) return error;
         error = kernel_file_stat(file, &st);
-        if (!error && kernel_files_describe_file(files, guest_file_resource(file), fullpath, sizeof(fullpath))) {
-            strcpy(fullpath, pathname);
+        if (!error) {
+            int describe = kernel_files_describe_file(files, guest_file_resource(file), fullpath, sizeof(fullpath));
+            if (describe) strcpy(fullpath, pathname);
         }
     } else {
         unsigned stat_flags = (args[4] & NOFOLLOW) ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
-        error = kernel_files_stat_at(files, memory, KERNEL_AT_FDCWD, args[0], stat_flags, &st);
-        if (!error && (cmn & DARWIN_CMN_NAME)) {
-            size_t len = strlen(pathname);
-            while (len > 1 && pathname[len - 1] == '/') len--;
-            if (len >= sizeof(fullpath)) len = sizeof(fullpath) - 1;
-            memcpy(fullpath, pathname, len);
-            fullpath[len] = '\0';
-            const char *slash = strrchr(fullpath, '/');
-            const char *base = (slash && slash[1]) ? slash + 1 : fullpath;
-            if (!strcmp(base, ".") || !strcmp(base, "..")) {
-                GuestFileDescription *f2 = NULL;
-                error = kernel_files_open(files, pathname, KOPEN_PATH, &f2);
-                if (!error) {
-                    error = kernel_files_describe_file(files, guest_file_resource(f2), fullpath, sizeof(fullpath));
-                    guest_file_release(f2);
-                }
-            }
-        }
+        // Only volume attributes need an open resource. Keep the name
+        // and the metadata from the same walk, including FSOPT_NOFOLLOW.
+        int need_path = dir || (cmn & (DARWIN_CMN_FULLPATH | DARWIN_CMN_NAME));
+        error = kernel_files_stat_named(files, KERNEL_AT_FDCWD, pathname, stat_flags, &st,
+                                        need_path ? fullpath : NULL, sizeof(fullpath));
     }
     if (!error) {
+        darwin_volume_identity(&st);
         error = darwin_pack_attrlist(files, darwin, memory, file, pathname, &st, fullpath,
-                                     cmn, vol, args[2], (size_t)args[3], (args[4] & REPORT_FULLSIZE) != 0);
+                                     cmn, vol, dir, args[2], (size_t)args[3], (args[4] & REPORT_FULLSIZE) != 0);
     }
     if (file) guest_file_release(file);
     return error;
@@ -1148,30 +1221,36 @@ static int darwin_fgetattrlist(KernelTask *task, const DarwinHost *darwin, const
         return error;
     }
 
-    const int partial_ok = (request.common & DARWIN_CMN_RETURNED_ATTRS) != 0;
-    const uint32_t cmn = request.common & DARWIN_CMN_SUPPORTED;
-    const uint32_t vol = (request.volume & DARWIN_VOL_INFO) ? (request.volume & DARWIN_VOL_SUPPORTED) : 0;
-    if (!partial_ok &&
-        ((!request.common && !request.volume) ||
-         (request.common & ~DARWIN_CMN_SUPPORTED) ||
-         (request.volume && !(request.volume & DARWIN_VOL_INFO)) ||
-         (request.volume & ~DARWIN_VOL_SUPPORTED) ||
-         request.directory || request.file || request.fork)) {
+    error = darwin_select_attributes(&request, args[4]);
+    if (error) {
         guest_file_release(file);
-        return -LINUX_EOPNOTSUPP;
+        return error;
     }
+    const uint32_t cmn = request.common, vol = request.volume, dir = request.directory;
     KernelStat st = {0};
     char fullpath[DARWIN_PATH_MAX] = {0};
-    error = kernel_file_stat(file, &st);
-    if (!error && (vol || (cmn & (DARWIN_CMN_NAME | DARWIN_CMN_FULLPATH)))) {
-        if (kernel_files_describe_file(task->process->files, guest_file_resource(file), fullpath, sizeof(fullpath))) {
+    // Copy-up keeps an open directory's backing identity. Attribute
+    // queries for mutable fields (permissions, times, flags) still stat it.
+    const uint32_t identity = DARWIN_CMN_DEVID | DARWIN_CMN_FSID | DARWIN_CMN_OBJTYPE | DARWIN_CMN_OBJID |
+                              DARWIN_CMN_FILEID | DARWIN_CMN_NAME | DARWIN_CMN_FULLPATH | DARWIN_CMN_RETURNED_ATTRS;
+    KernelNodeId id;
+    if (!(cmn & ~identity) && kernel_overlayfs_directory_id(guest_file_resource(file), &id)) {
+        st = (KernelStat){.dev = id.dev, .ino = id.ino, .mode = KERNEL_S_IFDIR};
+    } else {
+        error = kernel_file_stat(file, &st);
+    }
+    if (!error && (vol || dir || (cmn & (DARWIN_CMN_NAME | DARWIN_CMN_FULLPATH)))) {
+        int describe = kernel_files_describe_file(task->process->files, guest_file_resource(file), fullpath, sizeof(fullpath));
+        if (describe && dir && (st.mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR) error = describe;
+        else if (describe) {
             fullpath[0] = '/';
             fullpath[1] = '\0';
         }
     }
     if (!error) {
+        darwin_volume_identity(&st);
         error = darwin_pack_attrlist(task->process->files, darwin, memory, file, NULL, &st, fullpath,
-                                     cmn, vol, args[2], (size_t)args[3], (args[4] & REPORT_FULLSIZE) != 0);
+                                     cmn, vol, dir, args[2], (size_t)args[3], (args[4] & REPORT_FULLSIZE) != 0);
     }
     guest_file_release(file);
     return error;
@@ -1564,11 +1643,23 @@ static DarwinPort *darwin_port_at(DarwinAbiState *state, size_t index) {
     return &state->port_pages[index / DARWIN_PORT_PAGE][index % DARWIN_PORT_PAGE];
 }
 
+// Port names advance by four, independently of slot reuse. A hint avoids
+// scanning all pages for a hot name. A stale hint or hash collision has
+// no authority: the live port must still have the complete requested name.
 static DarwinPort *darwin_port(DarwinAbiState *state, uint32_t name) {
-    if (name) {
-        for (size_t i = 0; i < state->port_slots; ++i) {
-            DarwinPort *port = darwin_port_at(state, i);
-            if (port->name == name) return port;
+    if (!name) return NULL;
+    _Static_assert(DARWIN_PORTS <= UINT16_MAX, "port hint must fit");
+    size_t bucket = ((name >> 2) ^ (name >> 10)) % (sizeof(state->port_hints) / sizeof(state->port_hints[0]));
+    size_t slot = state->port_hints[bucket];
+    if (slot < state->port_slots) {
+        DarwinPort *port = darwin_port_at(state, slot);
+        if (port->name == name) return port;
+    }
+    for (size_t i = 0; i < state->port_slots; ++i) {
+        DarwinPort *port = darwin_port_at(state, i);
+        if (port->name == name) {
+            state->port_hints[bucket] = (uint16_t)i;
+            return port;
         }
     }
     return NULL;
@@ -1693,6 +1784,7 @@ typedef struct {
 
 typedef struct DarwinMachPacket {
     struct DarwinMachPacket *next;
+    uint64_t record_sequence;
     unsigned char *forwarded;
     int from_channel;
     DarwinMachHeader header;
@@ -2281,6 +2373,9 @@ int kernel_darwin_receive_message(KernelTask *task, const DarwinHost *darwin,
     } else if (guest_copy_out(memory, address, &packet->header, sizeof(packet->header)) ||
                guest_copy_out(memory, address + sizeof(packet->header), packet->body, aligned - sizeof(packet->header)) ||
                guest_copy_out(memory, address + aligned, trailer, trailer[1])) return MACH_RECEIVE_INVALID_DATA;
+    if (task->record.log)
+        record_ipc(task, REC_MACH_RECEIVE, port->channel, packet->record_sequence,
+                   port->name, 0, 0, (uint32_t)packet->header.id, 0, 0);
     ++port->sequence;
     darwin_mach_pop(&task->process->darwin, darwin, port);
     if (port->channel_owner) kernel_darwin_poll_mach(task, darwin);
@@ -2331,6 +2426,16 @@ static void darwin_kevent_wake_all(DarwinAbiState *state, int kq) {
 
 static void darwin_mach_enqueue(KernelTask *task, const DarwinHost *darwin,
                                 DarwinPort *port, DarwinMachPacket *packet) {
+    // Polling a channel moves a message into the port. The receiver can be
+    // a different thread and is known only after a successful copyout.
+    if (task && task->record.log) {
+        if (!packet->from_channel)
+            packet->record_sequence = (UINT64_C(1) << 62) |
+                __atomic_add_fetch(&task->record.log->local_mach, 1, __ATOMIC_RELAXED);
+        record_ipc(task, packet->from_channel ? REC_MACH_ROUTE : REC_MACH_SEND,
+                   port->channel, packet->record_sequence, port->name, task->process->pid,
+                   0, (uint32_t)packet->header.id, 0, 0);
+    }
     if (port->last_message) port->last_message->next = packet;
     else port->messages = packet;
     port->last_message = packet;
@@ -3179,8 +3284,9 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
             // lock. After draining the last packet, skip a final empty receive.
             do {
                 KernelChannelObjects objects = {0};
-                int64_t length = kernel_channel_receive_objects(state->channels, port->channel, message, capacity, task,
-                                                                 &objects);
+                uint64_t sequence;
+                int64_t length = kernel_channel_receive_tracked(state->channels, port->channel, message,
+                                                                 capacity, task, &objects, &sequence);
                 if (length < (int64_t)sizeof(DarwinMachEnvelope)) {
                     darwin_mach_release_objects(state, &objects);
                     if (length == -LINUX_EINVAL) kernel_instance_reap_darwin_backings(state->memory_instance);
@@ -3205,6 +3311,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                     break;
                 }
                 packet->from_channel = 1;
+                packet->record_sequence = sequence;
                 packet->objects = objects;
                 packet->header = envelope.header;
                 packet->header.local_port = port->name;
@@ -4100,6 +4207,34 @@ static int64_t darwin_mach_check_timers(KernelTask *task, const DarwinHost *darw
 
 static void darwin_process_remote_maps(KernelTask *task, const DarwinHost *darwin);
 
+// The ABI lock protects the receiver list and local delivery. Publish the
+// interrupt callback before dropping it, and leave the task's sleeping slot
+// before clearing the callback. A sender can win before the host wait starts.
+static int darwin_mach_wait_channel(KernelTask *task, const DarwinHost *darwin, KernelThreadBlocker *blocker,
+                                    KernelChannelWait *direct, int64_t deadline) {
+    blocker->wake_cb = kernel_wake_channel_interrupt;
+    blocker->wake_ctx = direct;
+    kernel_blocker_enter_interruptible(blocker);
+    // An arrival before arming went to the relay. Recheck the shared queue
+    // while the private port queue is still protected by the ABI lock.
+    int ready = kernel_channel_ready(task->process->darwin.channels, direct->channel);
+    kernel_darwin_wait_unlock(kernel_current, darwin);
+    if (!ready && !kernel_signal_deliverable(task)) {
+        // Bound the race with a host signal delivered just before sleeping.
+        // A long or interrupted receive resumes on the ordinary blocker.
+        int64_t limit = kernel_clock_monotonic_ns() + 100000000;
+        kernel_wake_channel_wait(direct, deadline < 0 || deadline > limit ? limit : deadline);
+    }
+    int interrupted = kernel_signal_deliverable(task) != 0;
+    kernel_blocker_leave_interruptible();
+    kernel_darwin_wait_lock(kernel_current, darwin);
+    kernel_wake_channel_disarm(direct);
+    blocker->wake_cb = NULL;
+    blocker->wake_ctx = NULL;
+    if (interrupted) return -LINUX_EINTR;
+    return deadline >= 0 && kernel_clock_monotonic_ns() >= deadline ? -LINUX_ETIMEDOUT : 0;
+}
+
 static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
                                     uint32_t name, uint64_t address,
                                     uint32_t capacity, uint32_t options, uint32_t timeout) {
@@ -4117,9 +4252,17 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
     if ((options & MACH_RECEIVE_TIMEOUT) && !timeout) return MACH_RECEIVE_TIMED_OUT;
     if (!darwin->unlock_before_wait || !darwin->lock_after_wait) return DARWIN_KERN_NOT_SUPPORTED;
     uint32_t port_name = port->name;
+    if (task->record.log)
+        record_ipc(task, REC_MACH_WAIT, port->channel, 0, 0, 0, 0, port_name, 0, 0);
     DarwinMachWait wait = {.next = port->receivers};
     kernel_blocker_init(&wait.blocker);
     port->receivers = &wait;
+    Instance *instance = task->process->instance;
+    // Only the first waiter on a single exported receive right can take
+    // over the relay's poll. Other threads and port sets keep using it.
+    int try_direct = !wait.next && port->kind == DARWIN_PORT_RECEIVE && state->channels &&
+                     port->channel_owner == task->process->pid && instance && instance->wake &&
+                     instance->wake->pid == task->process->pid;
     int result;
     for (;;) {
         darwin_process_remote_maps(task, darwin);
@@ -4130,12 +4273,21 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
             result = -LINUX_ERESTARTNOINTR;
             break;
         }
-        kernel_darwin_wait_unlock(kernel_current, darwin);
-        int woke = (options & MACH_RECEIVE_INTERRUPT)
+        KernelChannelWait direct;
+        int woke;
+        int armed = try_direct && kernel_wake_channel_arm(instance->wake, port->channel, &direct);
+        if (armed) {
+            woke = darwin_mach_wait_channel(task, darwin, &wait.blocker, &direct, sleep_at);
+        } else {
+            kernel_darwin_wait_unlock(kernel_current, darwin);
+            woke = (options & MACH_RECEIVE_INTERRUPT)
                        ? kernel_blocker_wait_interruptible(&wait.blocker, sleep_at)
                        : kernel_blocker_wait_control(&wait.blocker, sleep_at);
-        kernel_darwin_wait_lock(kernel_current, darwin);
+            kernel_darwin_wait_lock(kernel_current, darwin);
+        }
+        try_direct = 0;
         if (__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE)) {
+            if (armed) kernel_wake_ring_self(instance->wake);
             result = -LINUX_ERESTARTNOINTR;
             break;
         }
@@ -5652,12 +5804,22 @@ static int darwin_map_anonymous(KernelTask *task, const DarwinHost *darwin,
                    !guest_user_range((GuestAddress){request->address}, size)))
         return DARWIN_KERN_INVALID_ADDRESS;
     uint64_t address = request->address;
-    if (!flags && !mm_range_free(memory, address, size)) return DARWIN_KERN_NO_SPACE;
     const int exact = !flags && !memory->window && darwin->reserve_guard_at && darwin->release_guard_at;
     if (exact) {
-        int result = darwin->reserve_guard_at(memory, address, size);
-        if (result) return result;
+        kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
+        int result = mm_range_free(memory, address, size) ? darwin->reserve_guard_at(memory, address, size)
+                                                          : DARWIN_KERN_NO_SPACE;
+        if (result) {
+            kernel_lock_release(task);
+            return result;
+        }
     } else {
+        if (!flags) {
+            kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+            int available = mm_range_free(memory, address, size);
+            kernel_lock_release(task);
+            if (!available) return DARWIN_KERN_NO_SPACE;
+        }
         // With a hint, a host can return a different address without replacing any mapping.
         uint64_t map_flags = 2 | LINUX_MAP_ANONYMOUS | (!flags && memory->window ? DARWIN_MAP_FIXED : 0);
         GuestSyscall map = {.number = 222, .args = {address, size, 0, map_flags, UINT64_MAX, 0}};
@@ -5668,13 +5830,13 @@ static int darwin_map_anonymous(KernelTask *task, const DarwinHost *darwin,
             return DARWIN_KERN_NO_SPACE;
         }
         address = (uint64_t)mapped;
+        kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
     }
-    unsigned held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
     int error = mm_record_map(memory, address, size, GUEST_ANONYMOUS | GUEST_NO_ACCESS);
-    kernel_lock_narrow(task, held);
+    if (error && exact) darwin->release_guard_at(memory, address, size);
+    kernel_lock_release(task);
     if (error) {
-        if (exact) darwin->release_guard_at(memory, address, size);
-        else darwin_mach_unmap(task, address, size);
+        if (!exact) darwin_mach_unmap(task, address, size);
         return DARWIN_KERN_NO_SPACE;
     }
     reply->address = address;
@@ -5761,8 +5923,8 @@ static int darwin_remap_entry_backing(void *context) {
 }
 
 static int darwin_make_entry_locked(KernelTask *task, const DarwinHost *darwin,
-                                 uint64_t request_address, uint64_t response_address, uint32_t local,
-                                 uint32_t sent, uint32_t capacity, DarwinSharedEntryMapping *temporary) {
+                                    uint64_t request_address, uint64_t response_address, uint32_t local,
+                                    uint32_t sent, uint32_t capacity, DarwinSharedEntryMapping *mapping) {
     enum {
         VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_COPY = 0x10, VM_PROT_IS_MASK = 0x40,
         MAP_MEM_NAMED_CREATE = 0x020000, MAP_MEM_PURGABLE = 0x040000,
@@ -5861,10 +6023,9 @@ static int darwin_make_entry_locked(KernelTask *task, const DarwinHost *darwin,
                 const MmSource src = {.host_file = handle, .writable = 1, .object = source_obj};
                 int64_t tmp = darwin->map_shared_object(&src, 0, aligned_size, mm_linux_prot_from_perms(permissions));
                 if (tmp >= 0) {
-                    DarwinSharedEntryMapping mapping = {darwin, memory, base_address, (uint64_t)tmp, aligned_size};
+                    *mapping = (DarwinSharedEntryMapping){darwin, memory, base_address, (uint64_t)tmp, aligned_size};
                     err = mm_replace_shared_object(memory, base_address, aligned_size, permissions, entry_object,
-                                                   darwin_remap_entry_backing, &mapping);
-                    *temporary = mapping;
+                                                   darwin_remap_entry_backing, mapping);
                     if (!err) mapped_in_process = 1;
                 } else {
                     err = (int)tmp;
@@ -5899,14 +6060,15 @@ static int darwin_make_entry_locked(KernelTask *task, const DarwinHost *darwin,
 static int darwin_make_entry_rpc(KernelTask *task, const DarwinHost *darwin,
                                  uint64_t request_address, uint64_t response_address, uint32_t local,
                                  uint32_t sent, uint32_t capacity) {
-    // Keep the source region stable from lookup through the live replacement.
-    // Unmap the temporary alias afterwards: the BSD dispatcher takes MM itself.
-    DarwinSharedEntryMapping temporary = {0};
+    // Keep the source mapping stable from lookup through the backing
+    // replacement. Unmap the temporary alias after dropping the lock:
+    // darwin_mach_unmap goes back through the normal syscall dispatcher.
+    DarwinSharedEntryMapping mapping = {0};
     unsigned held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
     int result = darwin_make_entry_locked(task, darwin, request_address, response_address, local,
-                                          sent, capacity, &temporary);
+                                          sent, capacity, &mapping);
     kernel_lock_narrow(task, held);
-    if (temporary.size) darwin_mach_unmap(task, temporary.source, temporary.size);
+    if (mapping.size) darwin_mach_unmap(task, mapping.source, mapping.size);
     return result;
 }
 
@@ -6101,13 +6263,17 @@ static int darwin_remote_map_rpc(KernelTask *task, const DarwinHost *darwin, con
            DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
 }
 
-static int darwin_private_text_remap(KernelProcess *process, const DarwinHost *darwin, const DarwinRemapRequest *request,
-                                     uint64_t reply_address) {
-    GuestMemory *memory = process->memory;
-    enum { RETURN_DATA_ADDR = 0x100000 };
+static int darwin_fixed_remap(GuestMemory *memory, const DarwinHost *darwin, const DarwinRemapRequest *request,
+                              uint64_t reply_address, DarwinRemapReply *reply) {
+    enum { RETURN_DATA_ADDR = 0x100000, ANON_RW = GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS };
     const uint64_t mask = memory->page_size - 1;
-    if (!darwin->remap_private || request->copy != 1 || request->inheritance || request->mask ||
-        (request->flags & ~RETURN_DATA_ADDR) != DARWIN_VM_FLAGS_OVERWRITE) return DARWIN_KERN_NOT_SUPPORTED;
+    if (request->mask || (request->flags & ~RETURN_DATA_ADDR) != DARWIN_VM_FLAGS_OVERWRITE)
+        return DARWIN_KERN_NOT_SUPPORTED;
+    if (request->copy) {
+        if (!darwin->remap_private || request->copy != 1 || request->inheritance) return DARWIN_KERN_NOT_SUPPORTED;
+    } else if (!darwin->remap_shared || request->inheritance != VM_INHERIT_NONE) {
+        return DARWIN_KERN_NOT_SUPPORTED;
+    }
     uint64_t size = request->size, source = request->source, target = request->target;
     if (!size || ((source | target | size) & mask) || !guest_user_range((GuestAddress){source}, size) ||
         !guest_user_range((GuestAddress){target}, size) ||
@@ -6117,10 +6283,28 @@ static int darwin_private_text_remap(KernelProcess *process, const DarwinHost *d
     if (!mm_find_region(memory, source, &source_index) || !mm_find_region(memory, target, &target_index))
         return DARWIN_KERN_INVALID_ADDRESS;
     GuestRegion from = memory->regions[source_index], to = memory->regions[target_index];
-    if (source + size > from.start.value + from.size || target + size > to.start.value + to.size ||
-        (from.permissions & (GUEST_READ | GUEST_EXEC | GUEST_WRITE)) != (GUEST_READ | GUEST_EXEC) ||
-        to.permissions != (GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS) || kernel_object_valid(to.object))
+    if (target + size > to.start.value + to.size || to.permissions != ANON_RW || kernel_object_valid(to.object))
         return DARWIN_KERN_PROTECTION_FAILURE;
+    if (request->copy) {
+        if (source + size > from.start.value + from.size ||
+            (from.permissions & (GUEST_READ | GUEST_EXEC | GUEST_WRITE)) != (GUEST_READ | GUEST_EXEC))
+            return DARWIN_KERN_PROTECTION_FAILURE;
+    } else {
+        // A growing arena can contain a previous non-inherited alias followed
+        // by fresh anonymous pages. Only replace a disjoint, single host span
+        // so a failed host remap cannot leave a partially overwritten target.
+        if ((source < target + size && target < source + size) ||
+            guest_memory_piece(memory, source, size) != size || guest_memory_piece(memory, target, size) != size)
+            return DARWIN_KERN_INVALID_ADDRESS;
+        uint64_t at = source;
+        while (at < source + size) {
+            if (!mm_find_region(memory, at, &source_index)) return DARWIN_KERN_INVALID_ADDRESS;
+            const GuestRegion *part = &memory->regions[source_index];
+            if ((part->permissions & ~GUEST_DONTFORK) != ANON_RW || kernel_object_valid(part->object))
+                return DARWIN_KERN_PROTECTION_FAILURE;
+            at = part->start.value + part->size;
+        }
+    }
 
     // Prepare the replacement in VMIA before asking the backend to change the mapping. The
     // target is private anonymous memory, so the staged layout does not change object ownership.
@@ -6130,8 +6314,14 @@ static int darwin_private_text_remap(KernelProcess *process, const DarwinHost *d
     if (!updated.regions) return DARWIN_KERN_NO_SPACE;
     memcpy(updated.regions, memory->regions, bytes);
     int result = DARWIN_KERN_NO_SPACE;
-    if (!mm_record_map(&updated, target, size, GUEST_READ | GUEST_EXEC)) {
-        result = darwin->remap_private(memory, target, source, size);
+    unsigned permissions = request->copy ? GUEST_READ | GUEST_EXEC : ANON_RW | GUEST_DONTFORK;
+    if (!mm_record_map(&updated, target, size, permissions)) {
+        if (request->copy) {
+            result = darwin->remap_private(memory, target, source, size);
+        } else {
+            reply->protection = DARWIN_PROT_DEFAULT;
+            result = darwin->remap_shared(memory, target, source, size, &reply->maximum);
+        }
     }
     if (result) {
         free(updated.regions);
@@ -6211,9 +6401,10 @@ static int darwin_remap_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t
     DarwinRemapReply reply = {.ndr = {[4] = 1}, .address = request.target, .protection = 5, .maximum = 5,
                               .trailer_size = 8};
     int result;
-    if (request.copy) {
+    int fixed = (request.flags & DARWIN_VM_FLAGS_OVERWRITE) != 0;
+    if (fixed || request.copy) {
         unsigned held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
-        result = darwin_private_text_remap(task->process, darwin, &request, address);
+        result = darwin_fixed_remap(memory, darwin, &request, address, &reply);
         kernel_lock_narrow(task, held);
     } else {
         result = darwin_shared_remap(task, darwin, &request, &reply);
@@ -6226,7 +6417,7 @@ static int darwin_remap_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t
     reply_header.size = offsetof(DarwinRemapReply, trailer_type);
     reply.header = reply_header;
     if (!guest_copy_out(memory, address, &reply, sizeof(reply))) return DARWIN_KERN_SUCCESS;
-    if (!request.copy) darwin_mach_unmap(task, reply.address, request.size);
+    if (!fixed && !request.copy) darwin_mach_unmap(task, reply.address, request.size);
     return DARWIN_KERN_INVALID_ADDRESS;
 }
 
@@ -7458,6 +7649,14 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
     if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
     if (capacity < sizeof(OpenReply)) return 0x10004004; // MACH_RCV_TOO_LARGE
     DarwinAbiState *state = &task->process->darwin;
+    if (object == IO_ACCELERATOR && !state->gpu_ready) {
+        kernel_gpu_context_init(&state->gpu, darwin ? darwin->gpu_backend : NULL);
+        if (state->gpu.backend && state->gpu.backend->context_create && !state->gpu.backend_ctx) {
+            kernel_gpu_context_destroy(&state->gpu);
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_DEVICE, NULL, 0);
+        }
+        state->gpu_ready = 1;
+    }
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
     if (!name) return DARWIN_KERN_NO_SPACE;
     DarwinPort *port = darwin_port(state, name);
@@ -7474,13 +7673,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
     if (object == IO_BACKLIGHT) port->iokit_object = IO_BACKLIGHT_CLIENT;
     if (object == IO_VIRTIO_SOUND) port->iokit_object = IO_VIRTIO_SOUND_CLIENT;
     if (object == IO_WATCHDOG) port->iokit_object = IO_WATCHDOG_CLIENT;
-    if (object == IO_ACCELERATOR) {
-        port->iokit_object = IO_ACCELERATOR_CLIENT;
-        if (!state->gpu_ready) {
-            kernel_gpu_context_init(&state->gpu, darwin ? darwin->gpu_backend : NULL);
-            state->gpu_ready = 1;
-        }
-    }
+    if (object == IO_ACCELERATOR) port->iokit_object = IO_ACCELERATOR_CLIENT;
     port->send_refs = 1;
     header.bits |= 0x80000000u;
     header.size = offsetof(OpenReply, trailer_type);
@@ -8609,11 +8802,37 @@ static void *darwin_gpu_resolve_guest(void *resolve_ctx, uint64_t guest_addr, si
     return guest_memory_data(memory, guest_addr);
 }
 
-static int darwin_gpu_resolve_surface_fd(void *resolve_ctx, uint64_t guest_addr,
+static int darwin_gpu_resolve_surface_fd(void *resolve_ctx, const VmiaGpuTextureDesc *desc,
                                          int *out_fd, uint64_t *out_offset, uint64_t *out_total_size) {
     const DarwinGpuResolveCtx *rctx = (const DarwinGpuResolveCtx *)resolve_ctx;
     if (!rctx || !rctx->task) return -1;
-    return kernel_darwin_surface_backing_fd(rctx->task, guest_addr, out_fd, out_offset, out_total_size);
+    KernelTask *task = rctx->task;
+    uint64_t addr = desc->guest_pixels_addr;
+    if (!kernel_darwin_surface_backing_fd(task, addr, out_fd, out_offset, out_total_size)) return 0;
+
+    // Simulator local IOSurfaces have no IOSurfaceRoot record. Accept only a
+    // whole writable Mach memory entry mapped at this exact pixel address.
+    const GuestMemory *memory = task->process->memory;
+    Instance *instance = task->process->instance;
+    size_t index;
+    if (!desc->has_surface || !desc->bytes_per_row || !desc->pixels_size ||
+        desc->height > desc->pixels_size / desc->bytes_per_row ||
+        !instance || !instance->objects || !instance->fetch_handle || !mm_find_region(memory, addr, &index))
+        return -1;
+    const GuestRegion *region = &memory->regions[index];
+    const unsigned required = GUEST_READ | GUEST_WRITE | GUEST_SHARED;
+    KernelObjectKey key;
+    int64_t handle = -1;
+    if (region->start.value != addr || region->offset || region->size != desc->pixels_size ||
+        (region->permissions & required) != required ||
+        kernel_object_key(instance->objects, region->object, &key) ||
+        key.kind != KERNEL_OBJECT_DARWIN_MEMORY || key.key[1] != desc->pixels_size ||
+        instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle))
+        return -1;
+    *out_fd = (int)handle;
+    *out_offset = 0;
+    *out_total_size = desc->pixels_size;
+    return 0;
 }
 
 static uint64_t darwin_gpu_map_shared_fd(void *resolve_ctx, int fd, uint64_t size) {
@@ -8644,7 +8863,11 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
     if (id != DARWIN_IO_CONNECT_METHOD)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
     DarwinIOMethod request;
-    if (!darwin_iokit_method(args, arg_size, &request) || request.output_scalars > 16 || request.output_size > 1024)
+    uint64_t output_address, output_capacity;
+    if (!darwin_iokit_method_output(args, arg_size, &request, &output_address, &output_capacity) ||
+        request.output_size > 1024 ||
+        (output_capacity && (request.selector != VMIA_GPU_OP_GET_LIBRARY_FUNCTIONS ||
+                             output_capacity > 65536 || output_address > UINT64_MAX - output_capacity)))
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
     uint64_t in_scalars[16] = {0};
     for (uint32_t i = 0; i < request.scalar_count && i < 16; ++i)
@@ -8652,7 +8875,12 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
     uint64_t out_scalars[16] = {0};
     uint32_t out_scalar_count = request.output_scalars;
     uint8_t out_struct[1024] = {0};
-    size_t out_struct_size = request.output_size;
+    // Function names can exceed the inline MIG reply. Stage them outside
+    // guest memory and copy only the bytes actually returned by Metal.
+    size_t out_struct_size = output_capacity ? (size_t)output_capacity : request.output_size;
+    uint8_t *output = output_capacity ? malloc(out_struct_size) : out_struct;
+    if (!output)
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_MEMORY, NULL, 0);
     DarwinGpuResolveCtx rctx = {.task = task, .darwin = darwin};
     KernelGpuResolveOps rops = {
         .ctx = &rctx,
@@ -8667,7 +8895,18 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
                                   in_scalars, request.scalar_count,
                                   request.input, request.input_size,
                                   out_scalars, &out_scalar_count,
-                                  out_struct, &out_struct_size);
+                                  output, &out_struct_size);
+    uint64_t written = 0;
+    if (output_capacity) {
+        if (!err && (out_struct_size > output_capacity ||
+                     (out_struct_size && guest_copy_out(memory, output_address, output, out_struct_size)))) {
+            free(output);
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+        }
+        free(output);
+        written = out_struct_size;
+        out_struct_size = 0;
+    }
     if (err)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
     uint8_t body[1280] = {0};
@@ -8678,7 +8917,9 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
     memcpy(body + offset, &out_scalar_count, 4);
     offset += 4;
     if (out_scalar_count) memcpy(body + offset, out_scalars, (size_t)out_scalar_count * sizeof(uint64_t));
-    offset += (size_t)out_scalar_count * sizeof(uint64_t) + 8;
+    offset += (size_t)out_scalar_count * sizeof(uint64_t);
+    memcpy(body + offset, &written, sizeof(written));
+    offset += sizeof(written);
     return darwin_iokit_reply(memory, address, capacity, header, 0, body, offset);
 }
 
@@ -12085,6 +12326,7 @@ void kernel_darwin_abi_unlock(KernelProcess *process) {
 }
 
 void kernel_darwin_wait_unlock(KernelTask *task, const DarwinHost *darwin) {
+    if (task->record.log) record_step(task, REC_BLOCK, 0);
     DarwinAbiState *state = &task->process->darwin;
     if (task->darwin.abi_lock_held && state->abi_lock_ready) {
         kernel_mutex_unlock(&state->abi_lock);
@@ -12094,6 +12336,7 @@ void kernel_darwin_wait_unlock(KernelTask *task, const DarwinHost *darwin) {
 
 void kernel_darwin_wait_lock(KernelTask *task, const DarwinHost *darwin) {
     if (darwin && darwin->lock_after_wait) darwin->lock_after_wait();
+    if (task->record.log) record_step(task, REC_UNBLOCK, 0);
     DarwinAbiState *state = &task->process->darwin;
     if (task->darwin.abi_lock_held && state->abi_lock_ready) {
         kernel_mutex_lock(&state->abi_lock);

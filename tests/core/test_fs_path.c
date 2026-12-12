@@ -4,6 +4,7 @@
 #include "check.h"
 #include "linux_errno.h"
 #include "core/fd/files.h"
+#include "core/fd/sys_file.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -84,7 +85,84 @@ static int fails(KernelFiles *files, int dirfd, const char *path, unsigned flags
     return error == expected;
 }
 
+// Count calls rather than time. A final regular file needs one fresh
+// status per walk, even when the caller also wants its resolved name.
+static int counted_stat(void *fs, KernelFsNode dir, const char *name, int nofollow, KernelStat *out) {
+    (void)dir;
+    (void)nofollow;
+    if (strcmp(name, "leaf")) return -LINUX_ENOENT;
+    unsigned *calls = fs;
+    *out = (KernelStat){.mode = KERNEL_S_IFREG | 0644, .ino = ++*calls};
+    return 0;
+}
+
+static int counted_lookup(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    (void)child;
+    return counted_stat(fs, dir, name, 1, out);
+}
+
+static void test_leaf_stat(KernelFiles *files) {
+    static const KernelFsOps ops = {.stat = counted_stat, .lookup = counted_lookup};
+    static unsigned calls;
+    CHECK(kernel_files_mount(files, "/measure", &ops, &calls, (KernelFsNode){0}, 0));
+    for (unsigned i = 1; i <= 2; ++i) {
+        char name[KERNEL_PATH_MAX] = "/measure/leaf", resolved[64] = {0};
+        KernelStat status = {0};
+        CHECK_EQ(kernel_files_stat_named(files, KERNEL_AT_FDCWD, name, 0, &status, resolved, sizeof(resolved)), 0);
+        CHECK(!strcmp(resolved, "/measure/leaf"));
+        CHECK_EQ(status.ino, i);
+        CHECK_EQ(calls, i);
+    }
+}
+
+static int counted_tree(void *fs, const char *path, KernelStat *out) {
+    unsigned *calls = fs;
+    ++*calls;
+    if (strcmp(path, "a/b/leaf")) return KERNEL_FS_WALK;
+    *out = (KernelStat){.mode = KERNEL_S_IFREG | 0644, .ino = *calls};
+    return 0;
+}
+
+static void test_tree_queries(void) {
+    GuestFdTable table;
+    guest_fd_table_init(&table);
+    KernelFiles files;
+    CHECK_EQ(kernel_files_init(&files, &table, GUEST_X86_64, NULL), 0);
+    const KernelFsOps ops = {.stat = counted_stat, .lookup = counted_lookup};
+    unsigned calls = 0;
+    CHECK(kernel_files_mount(&files, "/a/mounted", &fake_ops, NULL, (KernelFsNode){0}, 0));
+    KernelMount *root = kernel_files_mount(&files, "/", &ops, &calls, (KernelFsNode){0}, 0);
+    CHECK(root);
+    if (root) {
+        root->stat_tree = counted_tree;
+        KernelMount fallback = {.prefix = "/etc"};
+        root->fallback = &fallback;
+        KernelStat st;
+        char resolved[64];
+        for (unsigned i = 1; i <= 2; ++i) {
+            char name[KERNEL_PATH_MAX] = "/a//b/leaf";
+            CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, name, 0, &st, resolved, sizeof(resolved)), 0);
+            CHECK(!strcmp(resolved, "/a/b/leaf"));
+            CHECK_EQ(calls, i);
+            CHECK_EQ(st.ino, i);
+        }
+        char slash[KERNEL_PATH_MAX] = "/a/b/leaf/";
+        CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, slash, 0, &st, resolved, sizeof(resolved)), -LINUX_ENOTDIR);
+        CHECK_EQ(calls, 3);
+        const char *paths[] = {"/a/mounted/x", "/a/b/../x", "/etc/file"};
+        for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+            KernelPath path;
+            int error = kernel_path_resolve_stat(&files, KERNEL_AT_FDCWD, paths[i], KERNEL_PATH_FOLLOW, &path, &st);
+            if (!error) kernel_path_release(&path);
+            CHECK_EQ(calls, 3);
+        }
+        root->fallback = NULL;
+    }
+    kernel_files_release(&files);
+}
+
 int main(void) {
+    test_tree_queries();
     GuestFdTable table;
     guest_fd_table_init(&table);
     KernelFiles files;
@@ -99,6 +177,8 @@ int main(void) {
     CHECK(!kernel_files_mount(&files, "/bad/", &fake_ops, &dev, (KernelFsNode){0}, 0));
     CHECK(!kernel_files_mount(&files, "relative", &fake_ops, &dev, (KernelFsNode){0}, 0));
     CHECK(files.fs->cwd.mount && !strcmp(files.fs->cwd.mount->prefix, "/"));
+
+    test_leaf_stat(&files);
 
     // Absolute paths choose the longest prefix on a component boundary.
     CHECK(resolves(&files, KERNEL_AT_FDCWD, "/dev/shm/x", 0, "shm", "/", "x", 0));

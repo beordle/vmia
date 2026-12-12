@@ -27,9 +27,12 @@
 #include "core/event/waiter.h"
 #include "core/fs/fs.h"
 
-// Mounts in one process's table: the worker's start-up mounts and the instance's run-time ones
-// (core/fs/mount_space.h, KERNEL_RUNTIME_MOUNTS).
-enum { KERNEL_MOUNT_MAX = 24 };
+// Mounts in one process's table: the worker's start-up mounts and the instance's run-time ones.
+enum { KERNEL_MOUNT_MAX = 48, KERNEL_MOUNT_ROOT_MAX = 192 };
+
+// A single probe from the mount root, only for a regular file or directory
+// with universally searchable ancestors and no symlinks. Nonzero means walk.
+typedef int (*KernelTreeStat)(void *fs, const char *path, KernelStat *out);
 
 typedef struct KernelMount {
     char prefix[64];          // where it is mounted, "/" or "/a/b"
@@ -44,7 +47,10 @@ typedef struct KernelMount {
     // A mount the instance's mount namespace made at run time (core/fs/mount_space.h): its record's
     // id, and the type that attached its file system; 0 and NULL for the worker's own mounts.
     uint32_t runtime_id;
+    uint32_t mountinfo_id; // stable across changes of the order in the table
     const struct KernelFsType *type;
+    uint32_t bind_origin;
+    char bind_root[KERNEL_MOUNT_ROOT_MAX]; // absolute path inside the source filesystem
     // Its record is gone (umount): no path leads into it any more, but the working directory
     // may still be in it, as after Linux's lazy unmount.
     int detached;
@@ -54,6 +60,7 @@ typedef struct KernelMount {
     int has_root_id;
     // strlen(prefix): a walk compares only a path of this length with the prefix.
     uint32_t prefix_length;
+    KernelTreeStat stat_tree;
 } KernelMount;
 
 struct KernelDentry;
@@ -71,16 +78,20 @@ typedef struct {
 // Filesystem state shared by CLONE_FS inside a worker. The mount view holds the
 // backend references used by cwd and root. The mount namespace lives in the instance.
 typedef struct KernelFsContext {
-    unsigned refs; // under the worker's filesystem lock
+    _Atomic unsigned refs;
     KernelMount mounts[KERNEL_MOUNT_MAX]; // longest prefix first
     unsigned mount_count;
     KernelCwd cwd;
     KernelCwd root; // the retained directory set by chroot, or the mount namespace root
     GuestFileDescription *root_file;
+    GuestFileDescription *cwd_file; // runtime mount backing the working directory
     int root_unavailable; // failure to duplicate a rooted mount must fail closed
     uint32_t umask;
     // The generation of the instance's mount namespace this table last took in (kernel_files_sync).
     uint32_t space_seen;
+    struct Instance *mount_instance;
+    struct KernelMountSpace *mount_space;
+    uint32_t next_mountinfo_id;
     // Bit (n % 64) is set when a mount's prefix is (or was) n bytes long: a walk looks for a
     // mount at a path only when its bit is set (one test per component, core/fd/files.c).
     uint64_t prefix_lengths;
@@ -88,6 +99,7 @@ typedef struct KernelFsContext {
 
 typedef struct KernelFiles {
     GuestFdTable *table;
+    struct KernelFdTableShare *table_share;
     GuestMachine machine;
     KernelFsContext *fs;
     struct KernelTmpFs *darwin_shm;
@@ -107,6 +119,8 @@ int kernel_files_set_root(KernelFiles *files, const KernelMount *mount, KernelOp
 
 int kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,
                       const KernelBlockHooks *block);
+int kernel_files_share_table(KernelFiles *files);
+int kernel_files_unshare_table(KernelFiles *files);
 struct KernelProcess;
 // The descriptor table of `process` (KernelProcess.files), or NULL where it has no files.
 GuestFdTable *kernel_process_fds(const struct KernelProcess *process);
@@ -198,6 +212,7 @@ const char *kernel_mount_relative_path(const KernelMount *mount, const char *pat
 const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char *path, const char **rest);
 // Resolve name and ownership using the same retained directory node.
 int kernel_files_directory_info(KernelFiles *files, int fd, char *out, size_t cap, KernelStat *status);
+int kernel_files_has_bind_fd(const KernelFiles *files, uint32_t id);
 // The absolute guest path of the directory open as `fd`.
 int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t cap);
 // Makes directory `node` of `mount` the working directory, recording its path as the file system
@@ -238,7 +253,7 @@ void kernel_files_after_fork(KernelFiles *files, int in_child);
 int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTable *table, int share);
 // Release a context reference, or transfer it to another file state with its own descriptor table.
 void kernel_files_release(KernelFiles *files);
-void kernel_files_move(KernelFiles *to, KernelFiles *from);
+void kernel_files_move(KernelFiles *to, KernelFiles *from, GuestFdTable *own_table);
 // Before the host's fork, in the parent, with the child's guest pid (KernelFileOps.fork_prepare):
 // each open file description once. With `undo`, after a fork that failed. 0, or the first
 // failure (-ENFILE: the instance's table of holders is full) with nothing left prepared.
@@ -253,8 +268,15 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo);
 // it is written. KERNEL_RESTART_EXCLUSIVE when it leads into a mount the call may not use (see
 // above), with nothing to release.
 int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out);
+// Also returns the path walked, in the instance's root coordinates. Do not pass KERNEL_PATH_WHOLE.
+int kernel_path_resolve_absolute(KernelFiles *files, const char *path, unsigned flags, KernelPath *out,
+                                  char *absolute, size_t cap);
 // A resolved entry's absolute name in the guest mount namespace, including a missing last component.
 int kernel_path_guest_name(const KernelPath *path, char *out, size_t size);
+// A metadata caller may reuse a fresh final stat from this walk. On
+// success leaf->mode is zero when the caller still has to stat the result.
+int kernel_path_resolve_stat(KernelFiles *files, int dirfd, const char *path, unsigned flags,
+                             KernelPath *out, KernelStat *leaf);
 void kernel_path_release(KernelPath *path);
 // After a call that changed the entry `path` names (made, removed or renamed it, or changed its
 // mode, owner or attributes), once its file system made the change: what the directory entry

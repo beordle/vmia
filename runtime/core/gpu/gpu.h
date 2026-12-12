@@ -802,8 +802,8 @@ struct KernelGpuContext {
 typedef struct {
     void *ctx;
     void *(*resolve_guest)(void *ctx, uint64_t guest_addr, size_t size);
-    int (*resolve_surface_fd)(void *ctx, uint64_t guest_addr, int *out_fd, uint64_t *out_offset,
-                              uint64_t *out_total_size);
+    int (*resolve_surface_fd)(void *ctx, const VmiaGpuTextureDesc *desc, int *out_fd,
+                              uint64_t *out_offset, uint64_t *out_total_size);
     uint64_t (*map_shared_fd)(void *ctx, int fd, uint64_t size);
     void (*close_fd)(void *ctx, int fd);
     uint64_t (*now_ns)(void *ctx);

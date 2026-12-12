@@ -30,6 +30,7 @@ void kernel_wake_forked(KernelWake *wake) {
     kernel_rwlock_init(&wake->lock);
     atomic_store(&wake->doorbell, -1);
     wake->relay = 0;
+    wake->notify_sched = NULL;
     for (KernelWakeWatch *watch = wake->watches; watch; watch = watch->next) kernel_wq_init(&watch->queue);
 }
 
@@ -104,8 +105,9 @@ static int point_busy(KernelWake *wake, const KernelWakePoint *point) {
 // being rung for a point none of its watches has a waiter on: its bit is cleared, and set again
 // when a waiter came meanwhile (it may have armed before the clear: it is woken to look again).
 // That pass holds the list for writing, so that two of it never clear and set one bit at once.
-static void fan_out(KernelWake *wake, const KernelWakePoint *point, int index) {
+static uint32_t fan_out(KernelWake *wake, const KernelWakePoint *point, int index) {
     int relay = index >= 0 && !point;
+    uint32_t events_seen = 0, waiters_signaled = 0;
     if (relay) kernel_rwlock_write_lock(&wake->lock);
     else kernel_rwlock_read_lock(&wake->lock);
     for (KernelWakeWatch *watch = wake->watches; watch; watch = watch->next) {
@@ -113,7 +115,10 @@ static void fan_out(KernelWake *wake, const KernelWakePoint *point, int index) {
         uint32_t in = atomic_load(&watch->point->in), out = atomic_load(&watch->point->out);
         uint32_t events = (in != atomic_exchange(&watch->in_seen, in) ? WAKE_IN : 0) |
                           (out != atomic_exchange(&watch->out_seen, out) ? WAKE_OUT : 0);
-        if (events) kernel_wq_notify(&watch->queue, events);
+        if (events) {
+            waiters_signaled += kernel_wq_notify(&watch->queue, events);
+            ++events_seen;
+        }
     }
     if (relay) {
         uint64_t bit = (uint64_t)1 << (index % 64);
@@ -124,12 +129,22 @@ static void fan_out(KernelWake *wake, const KernelWakePoint *point, int index) {
             if (!point_busy(wake, watch->point)) continue;
             atomic_fetch_or(word, bit);
             for (KernelWakeWatch *other = wake->watches; other; other = other->next)
-                if (other->point == watch->point) kernel_wq_notify(&other->queue, WAKE_IN | WAKE_OUT);
+                if (other->point == watch->point) {
+                    waiters_signaled += kernel_wq_notify(&other->queue, WAKE_IN | WAKE_OUT);
+                    ++events_seen;
+                }
         }
         kernel_rwlock_write_unlock(&wake->lock);
     } else {
         kernel_rwlock_read_unlock(&wake->lock);
     }
+    if (relay) {
+        KernelWakeDoorbell *bell = &wake->area->doorbells[index];
+        atomic_fetch_add(&bell->fanouts, 1);
+        atomic_fetch_add(&bell->events_seen, events_seen);
+        atomic_fetch_add(&bell->waiters_signaled, waiters_signaled);
+    }
+    return waiters_signaled;
 }
 
 // What the relay does each time it wakes: the signals queued for the host process's processes, the
@@ -138,6 +153,12 @@ static void fan_out(KernelWake *wake, const KernelWakePoint *point, int index) {
 static int relay_pass(KernelWake *wake, int index) {
     if (wake->receive) wake->receive(wake->receive_context);
     fan_out(wake, NULL, index);
+    // A cross-process notice can move a word wait without moving any watched
+    // point. The host relay must ask the M:N scheduler to rescan both kinds.
+    if (wake->notify_sched) {
+        atomic_fetch_add(&wake->area->doorbells[index].scheduler_notifies, 1);
+        kernel_sched_notify(wake->notify_sched);
+    }
     return wake->service ? wake->service(wake->service_context) : -1;
 }
 
@@ -184,6 +205,8 @@ static void relay_due(KernelSchedTimer *timer) {
 
 void kernel_wake_use_sched(KernelWake *wake, KernelSched *sched) { wake->sched = sched; }
 
+void kernel_wake_notify_scheduler(KernelWake *wake, KernelSched *sched) { wake->notify_sched = sched; }
+
 // This process's doorbell, taken at its first arm, with the relay that listens to it.
 static int doorbell(KernelWake *wake) {
     int index = atomic_load(&wake->doorbell);
@@ -214,6 +237,7 @@ static int doorbell(KernelWake *wake) {
         }
         atomic_store_explicit(&bell->host, record.host, memory_order_relaxed);
         atomic_store_explicit(&bell->sleeping, 0, memory_order_relaxed);
+        atomic_store_explicit(&bell->channel, 0, memory_order_relaxed);
         if (claimed_new) atomic_store_explicit(&bell->pid, wake->pid, memory_order_release);
         if (wake->pid > 0 && wake->pid < KERNEL_PID_MAX)
             atomic_store_explicit(&wake->area->pid_doorbell[wake->pid], (int16_t)(index + 1), memory_order_release);
@@ -273,23 +297,69 @@ void kernel_wake_ring_self(KernelWake *wake) {
     if (wake->area && index >= 0) ring_doorbell(wake, index);
 }
 
-void kernel_wake_ring_pid(KernelWake *wake, int32_t pid) {
-    if (!wake || !wake->area || pid <= 0) return;
+static int pid_slot(KernelWake *wake, int32_t pid) {
+    if (!wake || !wake->area || pid <= 0) return -1;
     // Native IDs can exceed the allocator's range. They have a doorbell but
     // no entry in pid_doorbell. Match the full ID, never a truncated index.
     if (pid >= KERNEL_PID_MAX) {
         for (int index = 0; index < KERNEL_WAKE_DOORBELLS; ++index) {
-            if (atomic_load_explicit(&wake->area->doorbells[index].pid, memory_order_acquire) == pid) {
-                ring_doorbell(wake, index);
-                return;
-            }
+            if (atomic_load_explicit(&wake->area->doorbells[index].pid, memory_order_acquire) == pid) return index;
         }
-        return;
+        return -1;
     }
     int slot = (int)atomic_load_explicit(&wake->area->pid_doorbell[pid], memory_order_acquire) - 1;
     if (slot >= 0 && slot < KERNEL_WAKE_DOORBELLS &&
         atomic_load_explicit(&wake->area->doorbells[slot].pid, memory_order_acquire) == pid)
-        ring_doorbell(wake, slot);
+        return slot;
+    return -1;
+}
+
+void kernel_wake_ring_pid(KernelWake *wake, int32_t pid) {
+    int slot = pid_slot(wake, pid);
+    if (slot >= 0) ring_doorbell(wake, slot);
+}
+
+int kernel_wake_channel_arm(KernelWake *wake, uint32_t channel, KernelChannelWait *wait) {
+    if (!wake || !wake->area || !wake->host || !wake->host->wait_ns || !wake->host->wake ||
+        wake->sched || !channel || channel == UINT32_MAX) return 0;
+    int slot = atomic_load(&wake->doorbell);
+    if (slot < 0) return 0;
+    KernelWakeDoorbell *bell = &wake->area->doorbells[slot];
+    uint32_t idle = 0;
+    if (!atomic_compare_exchange_strong(&bell->channel, &idle, channel)) return 0;
+    *wait = (KernelChannelWait){wake, bell, channel};
+    return 1;
+}
+
+static int notify_channel(KernelWake *wake, KernelWakeDoorbell *bell, uint32_t channel) {
+    // Keep the slot reserved until its owner has left the host wait. Otherwise
+    // a second waiter on the same channel could restore the old value (ABA).
+    if (!atomic_compare_exchange_strong(&bell->channel, &channel, UINT32_MAX)) return 0;
+    wake->host->wake(wake->context, atomic_load(&bell->host), &bell->channel);
+    return 1;
+}
+
+int kernel_wake_channel_notify(KernelWake *wake, int32_t pid, uint32_t channel) {
+    int slot = pid_slot(wake, pid);
+    if (slot < 0 || !wake->host || !wake->host->wake || !channel || channel == UINT32_MAX) return 0;
+    return notify_channel(wake, &wake->area->doorbells[slot], channel);
+}
+
+void kernel_wake_channel_interrupt(void *context, uint32_t events) {
+    (void)events;
+    KernelChannelWait *wait = context;
+    notify_channel(wait->wake, wait->bell, wait->channel);
+}
+
+void kernel_wake_channel_wait(KernelChannelWait *wait, int64_t deadline_ns) {
+    if (atomic_load(&wait->bell->channel) != wait->channel) return;
+    int64_t duration = deadline_ns < 0 ? -1 : deadline_ns - kernel_clock_monotonic_ns();
+    if (deadline_ns >= 0 && duration <= 0) return;
+    wait->wake->host->wait_ns(wait->wake->context, &wait->bell->channel, wait->channel, duration);
+}
+
+void kernel_wake_channel_disarm(KernelChannelWait *wait) {
+    atomic_store(&wait->bell->channel, 0);
 }
 
 void kernel_wake_ring_host(KernelWake *wake, int64_t host) {
@@ -335,7 +405,15 @@ void kernel_wake_notify(KernelWake *wake, KernelWakePoint *point, uint32_t event
         }
     }
     // Without a doorbell this process has no relay either: its own waiters are woken here.
-    if (wake && (local || own < 0)) fan_out(wake, point, -1);
+    if (wake && (local || own < 0)) {
+        uint32_t signaled = fan_out(wake, point, -1);
+        // A local producer can signal a parked guest thread without ringing a
+        // doorbell. Let the relay notify the M:N scheduler after this call.
+        if (signaled && wake->notify_sched) {
+            if (own >= 0) ring_doorbell(wake, own);
+            else kernel_sched_notify(wake->notify_sched);
+        }
+    }
 }
 
 void kernel_wake_process_gone(KernelWakeArea *area, int32_t pid) {

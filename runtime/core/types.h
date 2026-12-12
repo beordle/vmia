@@ -196,9 +196,12 @@ typedef struct {
     int has_btime;
     uint32_t dev_major, dev_minor;
     uint32_t rdev_major, rdev_minor;
+    // An overlay directory also has an identity on the volume backing it.
+    // Only valid with KERNEL_FILE_BACKING_ID. Linux still uses dev and ino.
+    uint64_t backing_dev, backing_ino;
 } KernelStat;
 
-enum { KERNEL_FILE_NOUNLINK = 1, KERNEL_FILE_DATAVAULT = 2 };
+enum { KERNEL_FILE_NOUNLINK = 1, KERNEL_FILE_DATAVAULT = 2, KERNEL_FILE_BACKING_ID = 4 };
 
 typedef struct {
     int64_t f_type;

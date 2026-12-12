@@ -146,17 +146,17 @@ static void *proxy_context_create(void) {
     if (pctx->sock >= 0) {
         int one = 1;
         setsockopt(pctx->sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        return pctx;
     }
-    if (pctx->sock < 0) {
-        // Standalone `vmia run` without boot-darwin supervisor: direct in-process Metal.
+    // An unavailable supervisor must not switch an attached worker to a
+    // different Metal execution model. Only standalone runs own a device.
+    if (pctx->sock == DARWIN_GPU_STANDALONE) {
         pctx->direct_ctx = darwin_host_metal_backend.context_create();
-        if (!pctx->direct_ctx) {
-            pthread_mutex_destroy(&pctx->lock);
-            free(pctx);
-            return NULL;
-        }
+        if (pctx->direct_ctx) return pctx;
     }
-    return pctx;
+    pthread_mutex_destroy(&pctx->lock);
+    free(pctx);
+    return NULL;
 }
 
 static void proxy_context_destroy(void *vctx) {

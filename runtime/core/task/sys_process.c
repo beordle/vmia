@@ -259,6 +259,7 @@ static void exec_credentials(KernelTask *task, const KernelExec *program) {
 }
 
 void kernel_process_exec(KernelTask *task, const KernelExec *program) {
+    if (task->record.log) record_step(task, REC_EXEC, 0);
     kernel_perf_exec(task); // enable_on_exec (core/perf/perf.h)
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) {
@@ -283,10 +284,12 @@ static void tell_pidfds(Instance *instance) {
 }
 
 void kernel_task_exit(KernelTask *task) {
+    if (task->record.log) record_end(task);
     kernel_perf_task_exit(task); // the thread's last share of its counters, and its events' end
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
     robust_exit(task);
+    kernel_binder_thread_gone(task->process->instance, task->process->pid, task->tid);
     kernel_ptable_remove_thread(table, task->tid);
     tell_pidfds(task->process->instance);
 }
@@ -300,6 +303,7 @@ void kernel_process_exit(KernelProcess *process, int32_t status) {
         if (!kernel_process_cpu(process, &used)) kernel_ptable_exit_usage(table, process->pid, used.user_ns, used.system_ns);
         kernel_instance_file_locks_reap(process->instance, process->pid);
         kernel_sysv_process_exit(process->instance, process->pid);
+        kernel_binder_process_gone(process->instance, process->pid);
         kernel_ptable_exit(table, process->pid, status);
         tell_pidfds(process->instance);
     }
@@ -790,11 +794,18 @@ int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask
                               GuestFdTable *table, KernelFiles *files, uint64_t flags) {
     KernelProcess *parent = task->process;
     guest_fd_table_init(table);
-    int error = kernel_files_inherit(parent->files, files, table, 0);
+    KernelFiles *parent_files = kernel_task_files(task);
+    int error = 0;
+    if (flags & KERNEL_CLONE_FILES) error = kernel_files_share_table(parent_files);
     if (error) return error;
-    guest_fd_table_copy(parent->files->table, table);
-    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
-        if (kernel_pidfd_cloning(guest_fd_get(table, fd))) guest_fd_close(table, fd);
+    GuestFdTable *child_table = flags & KERNEL_CLONE_FILES ? parent_files->table : table;
+    error = kernel_files_inherit(parent_files, files, child_table, !!(flags & KERNEL_CLONE_FS));
+    if (error) return error;
+    if (!(flags & KERNEL_CLONE_FILES)) {
+        guest_fd_table_copy(parent_files->table, table);
+        for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
+            if (kernel_pidfd_cloning(guest_fd_get(table, fd))) guest_fd_close(table, fd);
+    }
     kernel_signal_inherit_actions(child, parent);
     if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(child->actions);
     child->machine = parent->machine;
@@ -808,7 +819,7 @@ int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask
     child->signal_layout = parent->signal_layout;
     atomic_store(&child->ignored, atomic_load(&parent->ignored));
     atomic_store(&child->ignored_caught, atomic_load(&parent->ignored_caught));
-    kernel_task_clone(child_task, task);
+    kernel_task_clone(child_task, task, 0);
     child_task->process = child;
     child_task->altstack = task->altstack;
     return 0;

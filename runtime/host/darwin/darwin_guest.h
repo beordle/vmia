@@ -7,6 +7,7 @@
 #include "core/task/inprocess.h"
 #include "core/task/program.h"
 #include "core/task/task.h"
+#include "core/event/futex.h"
 #include "core/snapshot/snapshot.h"
 #include "window_memory.h"
 
@@ -18,7 +19,8 @@ void darwin_guest_child_notice(void *context, const KernelPidNotice *notice);
 // what the relay does at each service, which takes what it needs; and the table host's collect,
 // wait and receive (core/instance/process_table.h, KernelProcessTableHost), in a wait's call
 // (receive takes the process's SIGNAL locks, to the end of the call).
-void darwin_guest_service_children(void);
+// Returns the next deferred scan in milliseconds, or -1 when none is pending.
+int darwin_guest_service_children(void);
 void darwin_guest_quiesce_relays(int enable);
 void darwin_guest_collect_children(void);
 int darwin_guest_wait_children(KernelTask *waiter, _Atomic uint32_t *events, uint32_t seen);
@@ -67,6 +69,7 @@ int64_t darwin_guest_map_file(KernelTask *task, const GuestFdResource *file, con
 int64_t darwin_guest_fork(KernelTask *task, const uint64_t args[6]);
 int64_t darwin_guest_execve(KernelTask *task, const uint64_t args[6]);
 int64_t darwin_guest_futex(KernelTask *task, const uint64_t args[6]);
+KernelFutexTable *darwin_guest_futex_table(KernelProcess *process);
 int64_t darwin_guest_prlimit(KernelTask *task, const uint64_t args[6]);
 int darwin_guest_usage(KernelTask *task, int who, KernelRusage *out);
 
@@ -88,11 +91,11 @@ typedef struct {
     uint32_t host_signals;
     // Called in a host signal handler once a signal for the guest was posted, or a kick arrived,
     // on a thread that runs guest code: may steer it (context: its ucontext_t) to
-    // kernel_signal_deliver. NULL: the thread takes its signals at its next system call.
+    // kernel_signal_deliver.
     void (*interrupt)(void *context);
-    // M:N engines have no fixed pthread for a guest thread. Their signal
-    // relay calls this outside the host signal handler and the thread list lock.
-    void (*kick_process)(KernelProcess *process);
+    // A scheduled engine can wake the guest without sending SIGURG to a host thread.
+    // This can be called from a host signal handler and must be async-signal-safe.
+    void (*kick)(DarwinGuestThread *thread);
 } DarwinSignalEngine;
 
 // The guest process this worker was started for (core/task/task.h), set up by darwin_guest_init: its descriptors

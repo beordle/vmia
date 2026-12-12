@@ -416,6 +416,7 @@ typedef struct {
     } host_remaps[128];
     uint32_t host_remap_count;
     uint32_t port_slots;
+    uint16_t port_hints[256]; // Slot hints only. Validate the live name even after restore or reuse.
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
     DarwinWorkqueue workqueue;
     KernelMutex abi_lock;

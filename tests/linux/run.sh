@@ -139,6 +139,15 @@ fi
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/../android/devices.c" -o "$out/android-devices"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/binder_interrupt.c" -o "$out/android-binder-interrupt"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/binder_isolation.c" -o "$out/android-binder-isolation"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/clone_thread_files.c" -o "$out/android-clone-thread-files"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/clone_process_shared.c" -o "$out/android-clone-process-shared"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/futex_private_process.c" -o "$out/android-futex-private-process"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/vfork_shared_files_exec.c" -o "$out/android-vfork-shared-files-exec"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/child_signal.c" -o "$out/android-child-signal"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/../android/init_fs.c" -o "$out/android-init-fs"
 # Objects that Linux shares between processes (runtime/refactor/21-object-scope.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/scope.c" -o "$out/scope"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/proc_fdinfo.c" -o "$out/proc_fdinfo"
@@ -270,6 +279,11 @@ expect ptrace-host 0 timeout 60 "$out/ptrace"
 expect ptrace-syscall-host 0 timeout 60 "$out/ptrace_syscall"
 expect proc-fdinfo-host 0 "$out/proc_fdinfo"
 expect poll-normal-readiness-host 0 "$out/poll_normal_readiness"
+expect clone-thread-files-host 0 timeout 30 "$out/android-clone-thread-files"
+expect clone-process-shared-host 0 timeout 30 "$out/android-clone-process-shared"
+expect futex-private-process-host 0 timeout 30 "$out/android-futex-private-process"
+expect vfork-shared-files-exec-host 0 timeout 30 "$out/android-vfork-shared-files-exec"
+expect child-signal-host 0 timeout 30 "$out/android-child-signal"
 
 # The engine (runtime/host/linux/engine.h) runs the programs.
 expect shadow-fork-blocked 0 timeout 60 $run --root / "$out/fork_blocked"
@@ -277,6 +291,15 @@ expect shadow-exec-blocked 0 timeout 60 $run --root / "$out/fork_blocked" exec
 expect shadow-pidfd 0 timeout 60 $run --root / "$out/pidfd"
 expect shadow-ptrace 0 timeout 60 $run --root / "$out/ptrace"
 expect shadow-ptrace-syscall 0 timeout 60 $run --root / "$out/ptrace_syscall"
+expect shadow-android-devices 0 timeout 30 $run --root / "$out/android-devices"
+expect shadow-android-binder-interrupt 0 timeout 30 $run --root / "$out/android-binder-interrupt"
+expect shadow-android-binder-isolation 0 timeout 30 $run --root / "$out/android-binder-isolation"
+expect shadow-android-clone-thread-files 0 timeout 30 $run --root / "$out/android-clone-thread-files"
+expect shadow-android-clone-process-shared 0 timeout 30 $run --debug window=chunked --root / "$out/android-clone-process-shared"
+expect shadow-android-futex-private-process 0 timeout 30 $run --debug window=chunked --root / "$out/android-futex-private-process"
+expect shadow-android-vfork-shared-files-exec 0 timeout 30 $run --debug window=chunked --root / "$out/android-vfork-shared-files-exec"
+expect shadow-android-child-signal 0 timeout 30 $run --debug window=chunked --root / "$out/android-child-signal"
+expect shadow-android-init-fs 0 timeout 30 $run --root / "$out/android-init-fs"
 expect shadow-proc-fdinfo 0 $run --root / "$out/proc_fdinfo"
 expect shadow-eventfd-write-size 0 $run --root / "$out/eventfd_write_size"
 expect shadow-epoll-nested-edge 0 $run --root / "$out/epoll_nested_edge"
@@ -431,7 +454,7 @@ host_processes() { # command...: prints the most seen at once, then the command'
         seen=$(for stat in /proc/[0-9]*/stat; do
                    line=$(cat "$stat" 2>/dev/null) || continue
                    pid=${stat#/proc/} && pid=${pid%/stat}
-                   fields=${line##*) }
+                   fields=${line##*\) }
                    echo "$pid ${fields#* }"
                done | awk -v root="$launched" '{ parent[$1] = $2 }
                    END { count = 0

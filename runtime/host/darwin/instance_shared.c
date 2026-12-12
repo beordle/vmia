@@ -1,4 +1,7 @@
 #include "instance_shared.h"
+#include "core/util/debug_options.h"
+#include "core/task/clock.h"
+#include "host/posix/record_file.h"
 #include "darwin_guest.h"
 #include "instance_jobs.h"
 #include "../posix/host_events.h"
@@ -17,7 +20,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -176,8 +178,8 @@ static void import_exits(KernelLocalInstance *local) {
                 } else if (error == ESRCH) {
                     // Not watched: gone once the supervisor no longer has it.
                     JobReply member;
-                    error = member_job(JOB_INSTANCE_MEMBER, ids[i], &member);
-                    if (error == ESRCH) {
+                    error = member_job(JOB_INSTANCE_HOST_MEMBER, (int32_t)record.host, &member);
+                    if (!error && !member.value) {
                         darwin_instance_shared_exited(local, (int32_t)record.host, 0);
                         imported = 1;
                     } else if (error) {
@@ -198,22 +200,28 @@ static void import_exits(KernelLocalInstance *local) {
 // The supervisor never follows data from the instance mapping.
 static int service_instance(void *context) {
     KernelLocalInstance *local = context;
-    darwin_guest_service_children();
+    int child_ms = darwin_guest_service_children();
     int poll_ms = kernel_host_ready_sample(&local->host_ready);
+    if (child_ms >= 0 && (poll_ms < 0 || child_ms < poll_ms)) poll_ms = child_ms;
     return poll_ms >= 0 && poll_ms < 250 ? poll_ms : 250;
 }
 
-void darwin_instance_wait_word(_Atomic uint32_t *word, uint32_t seen, int timeout_ms) {
-    if (!timeout_ms || atomic_load(word) != seen) return;
+static void wait_word_ns(void *context, _Atomic uint32_t *word, uint32_t seen, int64_t duration) {
+    (void)context;
+    if (!duration || atomic_load(word) != seen) return;
     if (__builtin_available(macOS 14.4, *)) {
-        if (timeout_ms < 0)
+        if (duration < 0)
             os_sync_wait_on_address(word, seen, sizeof(*word), OS_SYNC_WAIT_ON_ADDRESS_SHARED);
         else
             os_sync_wait_on_address_with_timeout(word, seen, sizeof(*word), OS_SYNC_WAIT_ON_ADDRESS_SHARED,
-                                                OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)timeout_ms * 1000000);
+                                                OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)duration);
     } else {
         nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
     }
+}
+
+void darwin_instance_wait_word(_Atomic uint32_t *word, uint32_t seen, int timeout_ms) {
+    wait_word_ns(NULL, word, seen, (int64_t)timeout_ms * 1000000);
 }
 
 static void wait_word(void *context, _Atomic uint32_t *word, uint32_t seen, int timeout_ms) {
@@ -242,15 +250,22 @@ static int relay_thread(void *context, const KernelWakeThread *start) {
     return -linux_errno_from_posix(error);
 }
 
-static const KernelWakeHost wake_host = {.wait = wait_word, .wake = wake_word, .thread = relay_thread};
+static const KernelWakeHost wake_host = {
+    .wait = wait_word, .wake = wake_word, .thread = relay_thread, .wait_ns = wait_word_ns,
+};
 
 // The table holds the signal (core/instance/process_table.h, notify): this wakes the waits, and
 // the recipient's relay for a SIGCHLD in the child mailbox.
 static void notify_parent(void *context, const KernelPidNotice *notice) {
     KernelLocalInstance *local = context;
+    int remote = notice->channel && notice->pid > 0 && notice->pid != local->processes.self;
+    if (remote && kernel_wake_channel_notify(&local->wake, notice->pid, notice->channel)) return;
     wake_word(context, notice->host, notice->events);
+    // M:N guest threads can be parked on this word; their host workers are
+    // polling the scheduler, not sleeping in os_sync_wait_on_address.
+    kernel_wake_ring_host(&local->wake, notice->host);
     if (notice->mailbox) kernel_wake_notify(&local->wake, &local->shared->events.host_requests, GUEST_EVENT_IN);
-    else if (notice->doorbell && notice->pid > 0 && notice->pid != local->processes.self)
+    else if (remote)
         kernel_wake_ring_pid(&local->wake, notice->pid);
 }
 
@@ -294,12 +309,37 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
         host_memory_unmap(shared, sizeof(*shared));
         return error;
     }
-    int32_t pid = reply.value;
     local->processes.lock_host = getpid();
+    int32_t pid = reply.value;
+    int restoring = reply.restoring;
+    if (!restoring && debug_option("boot-clock")) {
+        // One origin for PID 1 and later exec workers. A fork inherits it.
+        kernel_ptable_lock_word(&local->processes, &shared->power.lock);
+        if (!shared->boot_mono_ns) {
+            int64_t t[2];
+            shared->boot_mono_ns = host_clock_monotonic_ns();
+            shared->boot_continuous_ns = host_clock_sample(KERNEL_CLOCK_BOOTTIME, 0, t)
+                ? shared->boot_mono_ns : t[0] * INT64_C(1000000000) + t[1];
+        }
+        kernel_clock_start(shared->boot_mono_ns, shared->boot_continuous_ns);
+        kernel_ptable_unlock_word(&shared->power.lock);
+    }
+    if (reply.recording) {
+        int fd = -1;
+        error = instance_job_call(broker, (JobRequest){.operation = JOB_RECORDING}, -1, &reply, &fd);
+        if (!error && fd >= 0) local->instance.record = record_file_map(fd);
+        if (fd >= 0) close(fd);
+        if (!local->instance.record) {
+            kernel_local_instance_destroy(local);
+            host_memory_unmap(shared, sizeof(*shared));
+            return -LINUX_EIO;
+        }
+    }
     error = kernel_ptable_add_process(&local->processes, pid, 0, 17, local->processes.lock_host, 0, NULL);
-    if (error == -LINUX_EEXIST)
+    if (error == -LINUX_EEXIST && restoring)
         error = kernel_ptable_set_host(&local->processes, pid, local->processes.lock_host, 0);
     if (error < 0) {
+        if (local->instance.record) host_memory_unmap(local->instance.record, sizeof(*local->instance.record));
         kernel_local_instance_destroy(local);
         host_memory_unmap(shared, sizeof(*shared));
         return error;
@@ -319,23 +359,20 @@ void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t host, int
 }
 
 int darwin_instance_gpu_connect(void) {
-    if (broker_channel < 0) return -1;
+    if (broker_channel < 0) return DARWIN_GPU_STANDALONE;
+    // Keep both ends alive until the supervisor acknowledges the server end.
+    // The reply carries no socket, so descriptor transfers are never nested.
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return -1;
     JobReply reply;
     int file = -1;
-    int error = instance_job_call(broker_channel, (JobRequest){.operation = JOB_GPU_CONNECT}, -1, &reply, &file);
+    int error = fcntl(pair[0], F_SETFD, FD_CLOEXEC) || fcntl(pair[1], F_SETFD, FD_CLOEXEC) ||
+        instance_job_call(broker_channel, (JobRequest){.operation = JOB_GPU_CONNECT}, pair[1], &reply, &file);
+    close(pair[1]);
     if (file >= 0) close(file);
-    if (error || reply.value <= 0) return -1;
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/vmia-gpu-%d.sock", (int)reply.value);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
+    if (error || file >= 0 || reply.value != 0) {
+        close(pair[0]);
         return -1;
     }
-    return fd;
+    return pair[0];
 }
-

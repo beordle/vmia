@@ -44,7 +44,13 @@ typedef enum {
     DARWIN_SPACE_RESERVED, // the checkpoint reservation
     DARWIN_SPACE_LINEAR,   // a linear guest window
     DARWIN_SPACE_CHUNKED,  // a chunked guest window
+    DARWIN_SPACE_SUBPAGES, // independent 4 KiB pages backed by host mappings for HV
 } DarwinSpaceKind;
+
+// Reserve the final 16 KiB of the hardware VA range for the shared EL1 vectors.
+#define DARWIN_HV_EL0_END ((UINT64_C(1) << GUEST_WINDOW_ADDRESS_BITS) - UINT64_C(16384))
+
+struct DarwinSubpageMappings;
 
 typedef struct DarwinGuestSpace {
     GuestMemory memory; // the guest's memory, as core and the engine see it (memory.window: the window's)
@@ -58,6 +64,7 @@ typedef struct DarwinGuestSpace {
     // What made it, for another like it: a linear window's size, a chunked one's chunks and arena.
     uint64_t size, arena;
     unsigned shift;
+    struct DarwinSubpageMappings *subpage_mappings;
     DarwinAdvice advice; // the host files of its private file mappings (guest_advice.h)
     // The process can be snapshotted (snapshot_gate.h): without a window, its position-independent
     // programs go in the checkpoint reservation (darwin_space_fit). Its worker's to set.
@@ -70,6 +77,8 @@ void darwin_space_init(DarwinGuestSpace *space, size_t page_size);
 // The checkpoint reservation. 0, or a negative Linux errno (-LINUX_ENOMEM where the host has memory
 // of its own there, or another space of the host process has it).
 int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size);
+int darwin_space_init_subpages(DarwinGuestSpace *space);
+void darwin_space_randomize(DarwinGuestSpace *space, const struct Instance *instance);
 // A linear window of `size` bytes (a multiple of 4 GiB; one of exactly 4 GiB is translated so that
 // it holds every access: AARCH64_WINDOW_LINEAR_4G), or a chunked one of chunks of 2^shift bytes with
 // an arena of `arena` bytes, where what the kernel places goes. 0, or a negative Linux errno.
@@ -123,6 +132,8 @@ void *darwin_space_map(DarwinGuestSpace *space, void *hint, size_t size, int pro
                        off_t offset);
 // [address, address + size) unmapped (reserved again). 0, or -1 with errno.
 int darwin_space_unmap(DarwinGuestSpace *space, void *address, size_t size);
+// Loader protection in host terms. HV subpages have their permissions in the guest region table.
+int darwin_space_protect(DarwinGuestSpace *space, uint64_t guest, size_t size, int protection);
 // The host address of guest address `guest`.
 void *darwin_space_at(const DarwinGuestSpace *space, uint64_t guest);
 // The loader's placements start over at the top, once the space holds nothing (execve).

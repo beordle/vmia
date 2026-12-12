@@ -9,6 +9,7 @@
 #include "core/task/sys_process.h"
 #include "core/instance/process_table.h"
 #include "core/host.h"
+#include "core/fs/mount_space.h"
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -22,11 +23,11 @@ enum {
     // host applies to the new task.
     TID_FLAGS = KERNEL_CLONE_SETTLS | KERNEL_CLONE_PARENT_SETTID | KERNEL_CLONE_CHILD_CLEARTID |
                 KERNEL_CLONE_CHILD_SETTID,
-    // A thread shares everything a host thread shares. SYSVSEM's undo lists are per process here
-    // anyway; DETACHED is ignored by Linux.
-    THREAD_REQUIRED = KERNEL_CLONE_VM | KERNEL_CLONE_FS | KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND |
-                      KERNEL_CLONE_THREAD,
-    THREAD_ALLOWED = THREAD_REQUIRED | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_DETACHED | TID_FLAGS | KERNEL_CLONE_PIDFD,
+    // Linux requires VM and signal handlers for CLONE_THREAD. Sharing files
+    // and the filesystem context is independent; debuggerd uses neither.
+    THREAD_REQUIRED = KERNEL_CLONE_VM | KERNEL_CLONE_SIGHAND | KERNEL_CLONE_THREAD,
+    THREAD_ALLOWED = THREAD_REQUIRED | KERNEL_CLONE_FS | KERNEL_CLONE_FILES |
+                     KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_DETACHED | TID_FLAGS | KERNEL_CLONE_PIDFD,
     UNIMPLEMENTED_NAMESPACES = KERNEL_CLONE_NEWNS | KERNEL_CLONE_NEWCGROUP | KERNEL_CLONE_NEWUTS |
                                KERNEL_CLONE_NEWIPC | KERNEL_CLONE_NEWNET,
     ADMIN_NAMESPACES = UNIMPLEMENTED_NAMESPACES | KERNEL_CLONE_NEWPID,
@@ -56,7 +57,6 @@ static int clone_kind(uint64_t flags) {
     }
     if (flags & ~(uint64_t)PROCESS_ALLOWED) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_VM) && !(flags & KERNEL_CLONE_VFORK)) return -LINUX_EINVAL;
-    if ((flags & (KERNEL_CLONE_FILES | KERNEL_CLONE_FS)) && !(flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_NEWUSER) && (flags & (KERNEL_CLONE_VM | KERNEL_CLONE_VFORK))) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_NEWPID) && (flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
     return KERNEL_TASK_PROCESS;
@@ -144,25 +144,89 @@ KernelCloneArgs kernel_clone_fork(int vfork) {
     };
 }
 
-void kernel_task_clone(KernelTask *child, const KernelTask *parent) {
+typedef struct KernelTaskFdTable {
+    _Atomic unsigned refs;
+    GuestFdTable table;
+} KernelTaskFdTable;
+
+void kernel_task_clone(KernelTask *child, const KernelTask *parent, int thread) {
     *child = (KernelTask){.process = parent->process, .signal_mask = parent->signal_mask, .cred = parent->cred,
                           .has_cred = parent->has_cred, .secure_exec = parent->secure_exec, .perf = parent->perf};
     memcpy(child->comm, parent->comm, sizeof(child->comm)); // the host's new thread has its creator's too
     atomic_store(&child->seccomp, kernel_seccomp_retain(atomic_load(&parent->seccomp)));
     atomic_store(&child->seccomp_sync_nnp, atomic_load(&parent->seccomp_sync_nnp));
+    if (thread && parent->private_files.fs && parent->files_owner == parent->process) {
+        kernel_files_inherit(&parent->private_files, &child->private_files, parent->private_files.table, 1);
+        child->files_owner = child->process;
+    }
+    if (thread && parent->private_fd_table) {
+        child->private_fd_table = parent->private_fd_table;
+        atomic_fetch_add(&child->private_fd_table->refs, 1);
+    }
+}
+
+static void release_private_files(KernelTask *task) {
+    kernel_files_release(&task->private_files);
+    if (task->private_fd_table && atomic_fetch_sub(&task->private_fd_table->refs, 1) == 1) {
+        guest_fd_table_close_all(&task->private_fd_table->table);
+        free(task->private_fd_table);
+    }
+    task->private_files = (KernelFiles){0};
+    task->private_fd_table = NULL;
+}
+
+int kernel_task_clone_files(KernelTask *child, const KernelTask *parent, uint64_t flags) {
+    if ((flags & (KERNEL_CLONE_FILES | KERNEL_CLONE_FS)) == (KERNEL_CLONE_FILES | KERNEL_CLONE_FS)) return 0;
+    KernelFiles *source = kernel_task_files(parent);
+    if (!source) return -LINUX_ENOSYS;
+    KernelTaskFdTable *private = NULL;
+    GuestFdTable *table = source->table;
+    if (!(flags & KERNEL_CLONE_FILES)) {
+        private = calloc(1, sizeof(*private));
+        if (!private) return -LINUX_ENOMEM;
+        atomic_store(&private->refs, 1);
+        guest_fd_table_init(&private->table);
+        guest_fd_table_copy(source->table, &private->table);
+        table = &private->table;
+    }
+    KernelFiles copy = {0};
+    int error = kernel_files_inherit(source, &copy, table, !!(flags & KERNEL_CLONE_FS));
+    if (error) {
+        if (private) {
+            guest_fd_table_close_all(&private->table);
+            free(private);
+        }
+        return error;
+    }
+    release_private_files(child);
+    child->private_files = copy;
+    child->private_fd_table = private;
+    if (!private && parent->private_fd_table) {
+        child->private_fd_table = parent->private_fd_table;
+        atomic_fetch_add(&child->private_fd_table->refs, 1);
+    }
+    child->files_owner = child->process;
+    return 0;
 }
 
 void kernel_task_set_comm(KernelTask *task, const char *name) {
     size_t length = strnlen(name, sizeof(task->comm) - 1);
     memcpy(task->comm, name, length);
     memset(task->comm + length, 0, sizeof(task->comm) - length);
+    if (task->record.log) record_step(task, REC_NAME, 0);
     KernelProcessTable *table = kernel_process_table(task->process);
     if (table && task->tid > 0) kernel_ptable_set_comm(table, task->tid, task->comm);
     const Host *host = task->process->host;
     if (host && host->thread && host->thread->named) host->thread->named(task, task->comm);
 }
 
+KernelFiles *kernel_task_files(const KernelTask *task) {
+    return task->private_files.fs && task->files_owner == task->process
+               ? (KernelFiles *)&task->private_files : task->process->files;
+}
+
 void kernel_task_release(KernelTask *task) {
+    release_private_files(task);
     kernel_seccomp_clear(task);
     kernel_park_release(task);
     kernel_call_memory_release(task);
@@ -177,8 +241,15 @@ void kernel_task_link(KernelTask *task) {
     kernel_observe_bind(task);
 }
 
+void kernel_task_publish_mountns(const KernelTask *task) {
+    KernelProcessTable *table = kernel_process_table(task->process);
+    if (table && task->tid > 0)
+        kernel_ptable_set_mountns(table, task->tid, kernel_mount_space_inode(kernel_task_files(task)));
+}
+
 void kernel_task_set_tid(KernelTask *task, int32_t tid) {
     task->tid = tid;
+    kernel_task_publish_mountns(task);
     kernel_observe_bind(task);
 }
 

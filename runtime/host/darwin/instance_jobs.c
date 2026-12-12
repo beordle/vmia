@@ -14,6 +14,8 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <mach/mach_time.h>
+#include <mach/mach.h>
+#include <mach/host_notify.h>
 #include <os/os_sync_wait_on_address.h>
 #include <sched.h>
 #include <signal.h>
@@ -124,7 +126,8 @@ static void attach_shared_table(InstanceJobs *jobs, KernelInstanceShared *shared
     table->lock_host = getpid();
 }
 
-int instance_jobs_camera(InstanceJobs *jobs, int present) {
+enum InstanceChange { CAMERA_REMOVE, CAMERA_ADD, WATCH_CALENDAR, CALENDAR_SET };
+static int instance_change(InstanceJobs *jobs, enum InstanceChange change) {
     if (jobs->restoring) return EBUSY;
     KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
     if (!shared) return ENOMEM;
@@ -135,7 +138,9 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
     int error = view ? kernel_local_instance_init(view, shared, 0, &process_host, &wake_host, jobs) : -LINUX_ENOMEM;
     if (!error) {
         view->processes.lock_host = getpid();
-        error = kernel_camera_set(&view->instance, present != 0);
+        if (change == WATCH_CALENDAR) kernel_timerfd_monitor_realtime(&view->instance);
+        else if (change == CALENDAR_SET) kernel_timerfd_realtime_changed(&view->instance);
+        else error = kernel_camera_set(&view->instance, change == CAMERA_ADD);
         kernel_local_instance_destroy(view);
     }
     free(view);
@@ -159,8 +164,40 @@ int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int 
     return 0;
 }
 
+int instance_jobs_camera(InstanceJobs *jobs, int present) {
+    return instance_change(jobs, present ? CAMERA_ADD : CAMERA_REMOVE);
+}
+
+// Mach consumes one send-once right per discontinuous calendar change.
+// Re-arm before waking readers. Rate adjustments alone must not cancel
+// absolute realtime timerfds.
+static int watch_calendar(mach_port_t port) {
+    mach_port_t host = mach_host_self();
+    kern_return_t result = host_request_notification(host, HOST_NOTIFY_CALENDAR_SET, port);
+    mach_port_deallocate(mach_task_self(), host);
+    return result == KERN_SUCCESS;
+}
+
+static void read_calendar(InstanceJobs *jobs) {
+    if (!jobs->calendar_port || jobs->restoring) return;
+    struct { mach_msg_header_t header; mach_msg_max_trailer_t trailer; } msg;
+    mach_msg_return_t result = mach_msg(&msg.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                                       0, sizeof(msg), jobs->calendar_port, 0, MACH_PORT_NULL);
+    if (result != MACH_MSG_SUCCESS) return;
+    if (msg.header.msgh_id == HOST_CALENDAR_SET_REPLYID) {
+        if (!watch_calendar(jobs->calendar_port)) {
+            KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+            if (shared) {
+                atomic_store(&shared->events.realtime_monitored, 0);
+                host_memory_unmap(shared, sizeof(*shared));
+            }
+        }
+        instance_change(jobs, CALENDAR_SET);
+    }
+}
+
 int instance_jobs_init(InstanceJobs *instance, const char *egress) {
-    *instance = (InstanceJobs){.events = kqueue(), .shared_fd = -1};
+    *instance = (InstanceJobs){.events = kqueue(), .shared_fd = -1, .record_fd = -1};
     if (instance->events < 0) return errno;
     if (fcntl(instance->events, F_SETFD, FD_CLOEXEC)) return errno;
     instance->records = calloc(1, sizeof(*instance->records));
@@ -172,11 +209,18 @@ int instance_jobs_init(InstanceJobs *instance, const char *egress) {
     }
     kernel_ptable_format(instance->records);
     kernel_ptable_attach(&instance->table, instance->records, NULL, NULL);
+    mach_port_t port;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) == KERN_SUCCESS) {
+        if (watch_calendar(port) && !instance_change(instance, WATCH_CALENDAR)) instance->calendar_port = port;
+        else mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
+    }
     start_dials(instance, egress);
     return 0;
 }
 
 void instance_jobs_destroy(InstanceJobs *instance) {
+    if (instance->calendar_port) mach_port_mod_refs(mach_task_self(), instance->calendar_port, MACH_PORT_RIGHT_RECEIVE, -1);
+    instance->calendar_port = MACH_PORT_NULL;
     while (instance->exit_watches) {
         InstanceExitWatch *watch = instance->exit_watches;
         instance->exit_watches = watch->next;
@@ -190,6 +234,8 @@ void instance_jobs_destroy(InstanceJobs *instance) {
         free(instance->holds);
         instance->holds = NULL;
     }
+    if (instance->record_fd >= 0) close(instance->record_fd);
+    instance->record_fd = -1;
     if (instance->shared_fd >= 0) close(instance->shared_fd);
     instance->shared_fd = -1;
     free(instance->dials);
@@ -447,6 +493,7 @@ static void record_exit(InstanceExitWatch *watch, const struct kevent *event) {
 }
 
 void instance_jobs_reap(InstanceJobs *instance) {
+    read_calendar(instance);
     struct timespec now = {0};
     struct kevent ready[32];
     int count;
@@ -497,13 +544,20 @@ int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest) {
         int32_t member;
         if (kernel_ptable_list(&instance->table, 0, 0, &member, 1)) return EBUSY;
     }
-    int error = register_process(instance, host, guest > 0 ? guest : host, 0, 0, 0, (struct timeval){0});
+    // The supervisor does not see M:N guest threads. Keep fresh exec workers out of
+    // their allocator's range, even after Darwin wraps its native PIDs.
+    if (!guest && instance->started && host > INT32_MAX - KERNEL_PID_MAX) return EOVERFLOW;
+    int32_t visible = guest > 0 ? guest : guest < 0 ? host : instance->started ? KERNEL_PID_MAX + host : 1;
+    int error = register_process(instance, host, visible, 0, 0, 0, (struct timeval){0});
     if (error == EEXIST && guest > 0 && instance->restoring) {
         // Multi-process session restore: leader already restored SNAPSHOT_PROCESS_TABLE with this
         // peer's PID; bind the peer's host PID directly.
         error = darwin_error(kernel_ptable_set_host(&instance->table, guest, host, 0));
     }
-    if (!error && guest && !instance->restoring) instance->restoring = guest;
+    if (!error) {
+        instance->started = 1;
+        if (guest && !instance->restoring) instance->restoring = guest;
+    }
     return error;
 }
 
@@ -566,7 +620,14 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
     // The sandboxed worker may wait for its own children but cannot query their CPU accounting.
     if (request->operation == JOB_WAIT_USAGE)
         return sample_native_child(host, request->target, &reply->child_times);
+    if (request->operation == JOB_RECORDING) {
+        if (instance->record_fd < 0) return ENOENT;
+        *file = fcntl(instance->record_fd, F_DUPFD_CLOEXEC, 0);
+        return *file < 0 ? errno : 0;
+    }
     if (request->operation == JOB_INSTANCE_SHARE) {
+        reply->recording = instance->record_fd >= 0;
+        reply->restoring = instance->restoring != 0;
         reply->value = sender;
         *file = fcntl(instance->shared_fd, F_DUPFD_CLOEXEC, 0);
         return *file < 0 ? errno : 0;
@@ -605,8 +666,29 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         return darwin_serial_control(argument, (uint32_t)request->argument, request->target, &reply->value);
     }
     case JOB_GPU_CONNECT: {
-        if (darwin_gpu_server_ensure_listener() != 0) return EIO;
-        reply->value = (int64_t)getpid();
+        // The request owns argument until the broker returns. Give the service
+        // its own reference to the worker's connected Unix stream.
+        pid_t peer;
+        int type;
+        socklen_t size = sizeof(peer);
+        if (argument < 0 || getsockopt(argument, SOL_LOCAL, LOCAL_PEERPID, &peer, &size) || peer != host)
+            return EINVAL;
+        size = sizeof(type);
+        if (getsockopt(argument, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_STREAM) return EINVAL;
+        if (instance->gpu_channel > 0) {
+            // Only the launcher can reach the Metal compiler after the supervisor fork.
+            unsigned char start = 1, accepted = 0;
+            if (ipc_send(instance->gpu_channel, &start, 1, &argument, 1, 0)) return errno;
+            ssize_t n;
+            do { n = read(instance->gpu_channel, &accepted, 1); } while (n < 0 && errno == EINTR);
+            return n == 1 && accepted ? 0 : EIO;
+        }
+        int server = fcntl(argument, F_DUPFD_CLOEXEC, 0);
+        if (server < 0) return errno;
+        if (darwin_gpu_server_start(server)) {
+            close(server);
+            return EIO;
+        }
         return 0;
     }
     default:

@@ -369,6 +369,46 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 
 **umask 的两处注意。** 代理进程只在 `MKDIR` 和带 `O_CREAT` 的 `OPEN` 时清掉自己的 umask（`rootfs_ipc.c:176`）；`MKFIFO` 可能被应用两次 umask（待确认）。`core/` 应用 umask 之后，代理一侧应当对所有创建类请求都清掉自己的 umask。
 
+#### Darwin 启动卷和挂载点
+
+CoreServices 获取卷信息时，先单独请求 `ATTR_VOL_CAPABILITIES`，再把设备号、
+对象类型、完整路径和 `ATTR_DIR_MOUNTSTATUS` 合并查询。macOS 25A362 接受没有
+`ATTR_VOL_INFO` 的卷能力请求。路径和描述符入口共用属性筛选规则。卷属性与
+目录或文件属性不能混在同一请求中，`FSOPT_PACK_INVAL_ATTRS` 要求同时请求
+`ATTR_CMN_RETURNED_ATTRS`。
+
+合并目录在 `KernelStat` 中另存最下层的设备号和完整 inode。Darwin 的
+`stat`、目录枚举、属性和卷标识使用这对值，普通文件仍用其所在层的标识。
+Linux 和内部目录缓存继续使用 overlay 匿名设备及带层号的 inode。
+这样即便根目录和下层的嵌套卷都经由同一个 overlay 打开，CarbonCore 的
+FileIDTree 也能按设备号区分两者。卷能力和标识查询不需要读取剩余空间，
+只有请求容量、块大小或文件计数时才额外调用文件系统的 `statfs`。
+
+显式挂载使用来宾挂载表。根挂载内的对象若与根设备不同，沿解析后的来宾
+路径向上找设备号变化的位置，供 `statfs`、`fstatfs` 和卷属性共用。卷根返回
+`DIR_MNTSTATUS_MNTPOINT`，普通目录返回零。非目录不占用目录字段。固定大小的
+挂载状态放在通用字段之后、可变长路径之前，`attrreference_t` 的偏移以引用
+自身为起点。尚未枚举根挂载内部所有下层卷，也未实现自动挂载触发标志或
+全部无效属性的占位字段。嵌套卷的容量仍按覆盖层上层统计。
+
+仅请求对象属性的 `getattrlist` 通过 `kernel_files_stat_named` 同时取得状态和解析后的
+来宾路径。请求卷属性时仍打开对象，供宿主卷查询使用。普通 `stat` 和不需要返回
+路径的查询保留整条路径交给文件系统的优化。如果逐分量遍历时需要检查最后的
+符号链接，且所在文件系统不缓存或要求重验，就在本次遍历中直接取一次最新状态。
+仅普通文件和目录可复用该结果。符号链接继续解析，挂载、回退路径、容器权限、
+尾斜杠检查照常执行。不同调用之间不复用这个结果。
+
+已打开的 overlay 目录在复制上提前后保留底层标识。只读标识或卷属性时，
+`fgetattrlist` 直接取打开时的设备号和 inode。路径仍查当前节点，权限、时间、
+所有者、标志等可变字段仍读取当前状态。
+
+检查 I 的 `darwin_volume_attrs.c` 覆盖原生 macOS、Shadow 只读根和带写入层的根。
+检查目录枚举、嵌套挂载、路径与描述符、符号链接、无效组合和 CoreFoundation
+文件标识。写入层还验证来宾桌面目录，以及目录改名后原路径被重建、旧描述符
+仍然有效和权限变更可见。性能对照见 `tests/perf/darwin_metadata.py`。
+在 Apple Silicon 上单独跑了上述用例及六项路径和缓存单元测试，未跑完整检查 I
+和 Linux 宿主套件。
+
 #### Darwin 用户数据目录的存储标签
 
 打开目录后，`kernel_files_set_dir_attribute` 在同一个目录节点上取得路径和属性，

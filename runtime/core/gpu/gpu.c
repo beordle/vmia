@@ -251,7 +251,7 @@ static int kernel_gpu_dispatch_inner(KernelGpuContext *ctx, uint32_t op,
             resolve && resolve->resolve_surface_fd) {
             int sfd = -1;
             uint64_t soff = 0, stotal = 0;
-            if (resolve->resolve_surface_fd(resolve->ctx, desc.guest_pixels_addr, &sfd, &soff, &stotal) == 0 &&
+            if (resolve->resolve_surface_fd(resolve->ctx, &desc, &sfd, &soff, &stotal) == 0 &&
                 sfd >= 0) {
                 bobj = ctx->backend->texture_create_shared(ctx->backend_ctx, ctx, &desc, sfd, soff, stotal);
                 if (resolve->close_fd) resolve->close_fd(resolve->ctx, sfd);

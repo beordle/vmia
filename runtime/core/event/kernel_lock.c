@@ -143,6 +143,7 @@ void kernel_lock_drop(KernelLockHold hold) {
 // of its end once it holds them again.
 void kernel_block_begin(KernelTask *task) {
     if (!task || task->block_depth++) return;
+    if (task->record.log) record_step(task, REC_BLOCK, 0);
     kernel_task_sleeping(task, 1);
     // A context switch, for perf's software counters (core/perf/perf.h).
     kernel_perf_block(kernel_process_perf(task->process), task);
@@ -156,6 +157,7 @@ void kernel_block_begin(KernelTask *task) {
 
 void kernel_block_end(KernelTask *task) {
     if (!task || !task->block_depth || --task->block_depth) return;
+    if (task->record.log) record_step(task, REC_UNBLOCK, 0);
     kernel_task_sleeping(task, 0);
     unsigned slept = task->locks_slept;
     task->locks_slept = 0;

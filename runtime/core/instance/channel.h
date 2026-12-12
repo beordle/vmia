@@ -68,8 +68,6 @@ typedef enum {
     KERNEL_SLOT_REPLIED,   // the caller may take the reply
 } KernelChannelSlotState;
 
-enum { KERNEL_CHANNEL_OBJECTS = 16 };
-
 typedef struct {
     uint32_t count;
     KernelObjectId ids[KERNEL_CHANNEL_OBJECTS];
@@ -284,6 +282,9 @@ int64_t kernel_channel_receive(KernelChannels *channels, uint32_t channel, void 
 // Receives a Mach message together with one process receipt per attached object.
 int64_t kernel_channel_receive_objects(KernelChannels *channels, uint32_t channel, void *buffer, size_t capacity,
                                        struct KernelTask *task, KernelChannelObjects *objects);
+// Also returns the sequence of the channel packet, for correlation with its eventual receiver.
+int64_t kernel_channel_receive_tracked(KernelChannels *channels, uint32_t channel, void *buffer, size_t capacity,
+                                       struct KernelTask *task, KernelChannelObjects *objects, uint64_t *sequence);
 // Answers message `id`: 0, or -ENOENT when no received message has that id (it was withdrawn,
 // answered, or never was), -EINVAL for a reply longer than KERNEL_CHANNEL_PAYLOAD.
 int kernel_channel_reply(KernelChannels *channels, uint32_t channel, uint64_t id, const KernelChannelPart *parts,

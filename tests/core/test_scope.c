@@ -12,6 +12,7 @@
 #include "core/instance/instance.h"
 #include "linux_errno.h"
 #include "core/fd/files.h"
+#include "core/fs/kernfs.h"
 
 #include <dirent.h>
 #include <stdio.h>
@@ -29,6 +30,9 @@ static const char *const skipped_directories[][2] = {
 
 // Tables of scope KSCOPE_PROCESS without after_fork, as "path:table", with the reason.
 static const char *const exemptions[][2] = {
+    {"core/fs/procfs.c:proc_sysctl_ops", "the setting belongs to the instance; only the read position is copied"},
+    {"core/fs/procfs.c:oom_ops", "the same task identity in the shared process table; only the read position is copied"},
+    {"core/fs/power.c:wake_ops", "wake sources belong to the instance; the read buffer and position are copied"},
     {"core/fs/procfs.c:fd_path_ops", "an O_PATH locator of a /proc/PID/fd link or of a socket inode, fixed at open: "
                                    "a copy names the same pid, descriptor and inode; the child's copy still names "
                                    "the parent's table"},
@@ -106,8 +110,10 @@ static void check_source(const char *path, const char *relative) {
         const char *name = at + strlen("KernelFileOps ");
         size_t length = strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
         if (!length || strncmp(name + length, " = {", 4)) continue;
-        const char *end = strstr(name, "\n};");
-        if (!end) continue;
+        // Function-local tables have an indented closing brace. Stop before the next table.
+        const char *end = strstr(name, "};");
+        CHECK(end != NULL);
+        if (!end) break;
         char key[256], body[8192];
         if (snprintf(key, sizeof(key), "%s:%.*s", relative, (int)length, name) >= (int)sizeof(key)) continue;
         size_t size = (size_t)(end - name) < sizeof(body) - 1 ? (size_t)(end - name) : sizeof(body) - 1;
@@ -246,6 +252,50 @@ static void check_after_fork(void) {
     kernel_files_release(&files);
 }
 
+// A resident guest exposes /proc/pressure/memory. Opening it needs no page translation.
+static uintptr_t no_subpage(const void *context, uint64_t guest) {
+    (void)context;
+    (void)guest;
+    return 0;
+}
+
+static void check_pressure_after_fork(void) {
+    GuestWindow window = {.subpages = no_subpage};
+    GuestMemory memory = {.window = &window};
+    KernelProcFs fs = {.memory = &memory};
+    KernelOpened opened = {0};
+    int error = kernel_procfs_ops.open(&fs, (KernelFsNode){0}, "pressure/memory", KOPEN_RDWR, 0, NULL, &opened);
+    CHECK_EQ(error, 0);
+    if (error) return;
+    GuestFdResource file = opened.resource;
+    KernelWaiterQueue *queue = file.ops->wait_queue ? file.ops->wait_queue(file.metadata, 0) : NULL;
+    CHECK(queue && file.ops->after_fork);
+    if (!queue || !file.ops->after_fork) {
+        file.ops->close(file.metadata);
+        return;
+    }
+    KernelWaiter waiter = {0};
+    kernel_wq_add(queue, &waiter);
+
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        check_failures = 0;
+        CHECK_EQ(file.ops->after_fork(file.metadata, 1), 0);
+        CHECK(!queue->head && !queue->tail);
+        file.ops->close(file.metadata);
+        _exit(check_result());
+    }
+    CHECK_EQ(file.ops->after_fork(file.metadata, 0), 0);
+    CHECK(queue->head == &waiter && queue->tail == &waiter);
+    kernel_wq_remove(queue, &waiter);
+    file.ops->close(file.metadata);
+    if (child > 0) {
+        int status;
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+}
+
 static int64_t audio_open(void *opaque, uint32_t rate, uint32_t channels, uint32_t bits) {
     (void)opaque; (void)rate; (void)channels; (void)bits;
     return 1;
@@ -277,6 +327,7 @@ static void check_audio_after_fork(void) {
         pid_t child = fork();
         CHECK(child >= 0);
         if (child == 0) {
+            check_failures = 0;
             CHECK_EQ(resource.ops->after_fork(resource.metadata, 1), 0);
             CHECK_EQ(resource.ops->write(resource.metadata, &sample, sizeof(sample), 0), -LINUX_ENODEV);
             CHECK_EQ(kernel_audio_ioctl(&resource, NULL, 0x5001, 0), -LINUX_ENODEV); // SNDCTL_DSP_SYNC
@@ -300,6 +351,7 @@ static void check_audio_after_fork(void) {
 int main(void) {
     check_tables();
     check_after_fork();
+    check_pressure_after_fork();
     check_audio_after_fork();
     return check_result();
 }

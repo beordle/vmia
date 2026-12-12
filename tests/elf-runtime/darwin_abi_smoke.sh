@@ -138,11 +138,14 @@ appkit|appkit-auto)
         -o "$out/root/appkit-child"
     exec "$elfrun" run --gui=host --root / "$out/root/parent" "$out/root/appkit-child"
     ;;
-mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
-    if [ "$mode" = mach ]; then
-        xcrun clang -arch arm64 -O2 -I"$here/../../runtime/host/posix" -DVMIA_MACH_PLATFORM_SMOKE="$platform_test" \
-            "$fixtures/darwin_mach_child.c" -o "$out/root/mach-child"
-    elif [ "$mode" = iokit ]; then
+mach)
+    xcrun clang -arch arm64 -O2 -DVMIA_MACH_PLATFORM_SMOKE="$platform_test" \
+        -I "$here/../../runtime" -I "$here/../../runtime/host/posix" \
+        "$fixtures/darwin_mach_child.c" -o "$out/root/mach-child"
+    exec "$elfrun" run --engine shadow --egress deny --root /:ro --upper "$out/root" /parent /mach-child
+    ;;
+iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
+    if [ "$mode" = iokit ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_iokit_child.c" -framework IOKit -framework CoreFoundation \
             -framework IOSurface -o "$out/root/iokit-child"
     elif [ "$mode" = overlay ]; then
@@ -214,8 +217,6 @@ mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|laun
     done
     if [ "$mode" = launchd ]; then
         "$elfrun" run --instance "$control" /parent
-    elif [ "$mode" = mach ]; then
-        "$elfrun" run --instance "$control" /parent /mach-child
     elif [ "$mode" = iokit ]; then
         "$elfrun" run --instance "$control" /parent /iokit-child
     elif [ "$mode" = file-flags ]; then

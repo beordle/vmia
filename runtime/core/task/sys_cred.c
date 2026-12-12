@@ -5,6 +5,7 @@
 #include "core/task/sys_process.h"
 #include "core/task/sys_task.h"
 #include "core/instance/instance.h"
+#include "core/task/vfork.h"
 
 #include <string.h>
 
@@ -27,6 +28,24 @@ KernelProcessTable *kernel_cred_table(const KernelProcess *process) {
 
 int64_t kernel_sys_unshare(KernelTask *task, uint64_t flags) {
     if (!flags) return 0;
+    if (flags == KERNEL_CLONE_NEWNS || flags == (KERNEL_CLONE_NEWNS | KERNEL_CLONE_FS)) {
+        const KernelCredentials *cred = kernel_task_cred(task);
+        if (!kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+        KernelFiles *files = kernel_task_files(task);
+        if (!files || kernel_vfork_active(task->process)) return -LINUX_EOPNOTSUPP;
+        KernelFiles copy = {0};
+        int error = kernel_files_inherit(files, &copy, files->table, 0);
+        if (!error) error = kernel_mount_space_clone(&copy, task->process->instance);
+        if (error) {
+            kernel_files_release(&copy);
+            return error;
+        }
+        kernel_files_release(&task->private_files);
+        task->private_files = copy;
+        task->files_owner = task->process;
+        kernel_task_publish_mountns(task);
+        return 0;
+    }
     KernelProcessTable *table = kernel_process_table(task->process);
     if (flags != KERNEL_CLONE_NEWUSER || !table || task->tid != task->process->pid) return -LINUX_EINVAL;
     KernelCredentials cred;

@@ -1,6 +1,7 @@
 // The launcher's side of the guest's host directories (rootfs.h).
 
 #include "rootfs.h"
+#include "core/fs/overlayfs.h"
 #include "abi/darwin/codesign.h"
 #include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
@@ -950,6 +951,69 @@ static int list_entries(const Rootfs *fs, RootfsNode node, int *file) {
     return error;
 }
 
+static int lookup_entry(const Rootfs *fs, RootfsNode node, const char *path, int want_node, KernelStat *out, int *file) {
+    void *dir = mount_fs(fs, node);
+    KernelFsNode at = fs_node(fs, node);
+    // One name of the directory, which cannot leave the mount.
+    if (!*path || strchr(path, '/') || !strcmp(path, ".") || !strcmp(path, "..")) return -LINUX_EINVAL;
+    if (!strcmp(path, "launchd.plist")) {
+        const char *override = getenv("ELFRUN_LAUNCHD_PLIST");
+        if (override && *override) {
+            int err = dir_fs_ops.stat(mount_fs(fs, (RootfsNode){-1, ROOT_MOUNT}),
+                                      (KernelFsNode){.handle = (uintptr_t)(intptr_t)-1},
+                                      override, 0, out);
+            if (!err) {
+                out->uid = 0;
+                out->gid = 0;
+            }
+            return err;
+        }
+    }
+    KernelFsNode child = {.handle = (uintptr_t)(intptr_t)-1};
+    // read_dir_flags below validates the upper's attribute. Do not fetch it twice.
+    int error = dir_fs_ops.lookup_identity(dir, at, path, out, want_node ? &child : NULL);
+    if (!error && S_ISDIR(out->mode)) {
+        if (want_node && (intptr_t)child.handle >= 0) {
+            int fd = (int)(intptr_t)child.handle;
+            if (fs->mounts[node.mount].flags & ROOTFS_UPPER) error = read_dir_flags(fd, &out->file_flags);
+            if (error) close(fd);
+            else *file = fd;
+        } else {
+            error = dir_flags_at(fs, node, path, 1, &out->file_flags);
+        }
+    } else if (!error && (intptr_t)child.handle >= 0) {
+        *file = (int)(intptr_t)child.handle;
+    }
+    return error;
+}
+
+// Use exactly the same single-name lookup as the worker. Intermediate
+// directory descriptors stay here and are released as the walk advances.
+typedef struct {
+    const Rootfs *fs;
+    int mount;
+} ProbeLayer;
+
+static int probe_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    const ProbeLayer *layer = opaque;
+    RootfsNode node = {(int)(intptr_t)dir.handle, layer->mount};
+    int fd = -1;
+    int error = lookup_entry(layer->fs, node, name, child != NULL, out, &fd);
+    if (error) return error;
+    if (child && S_ISDIR(out->mode)) {
+        if (fd < 0) return -LINUX_EIO;
+        *child = (KernelFsNode){.handle = (uintptr_t)fd};
+    } else if (fd >= 0) close(fd);
+    return 0;
+}
+
+static void probe_release(void *opaque, KernelFsNode node) {
+    (void)opaque;
+    close((int)node.handle);
+}
+
+static const KernelFsOps probe_ops = {.lookup = probe_lookup, .node_release = probe_release};
+
 static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *reply, int *file) {
     RootfsNode node = request->nodes[0];
     void *dir = mount_fs(fs, node);
@@ -1019,37 +1083,17 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
             result = dir_flags_at(fs, node, path, nonzero, &reply->stat.file_flags);
         return whole_reply(result, &link, reply);
     }
-    case ROOTFS_LOOKUP: {
-        // One name of the directory, which cannot leave the mount.
-        if (!*path || strchr(path, '/') || !strcmp(path, ".") || !strcmp(path, "..")) return -LINUX_EINVAL;
-        if (!strcmp(path, "launchd.plist")) {
-            const char *override = getenv("ELFRUN_LAUNCHD_PLIST");
-            if (override && *override) {
-                int err = dir_fs_ops.stat(mount_fs(fs, (RootfsNode){-1, ROOT_MOUNT}),
-                                          (KernelFsNode){.handle = (uintptr_t)(intptr_t)-1},
-                                          override, 0, &reply->stat);
-                if (!err) {
-                    reply->stat.uid = 0;
-                    reply->stat.gid = 0;
-                }
-                return err;
-            }
-        }
-        KernelFsNode child = {.handle = (uintptr_t)(intptr_t)-1};
-        int error = dir_fs_ops.lookup(dir, at, path, &reply->stat, nonzero ? &child : NULL);
-        if (!error && S_ISDIR(reply->stat.mode)) {
-            if (nonzero && (intptr_t)child.handle >= 0) {
-                int fd = (int)(intptr_t)child.handle;
-                if (fs->mounts[node.mount].flags & ROOTFS_UPPER) error = read_dir_flags(fd, &reply->stat.file_flags);
-                if (error) close(fd);
-                else *file = fd;
-            } else {
-                error = dir_flags_at(fs, node, path, 1, &reply->stat.file_flags);
-            }
-        } else if (!error && (intptr_t)child.handle >= 0) {
-            *file = (int)(intptr_t)child.handle;
-        }
-        return error;
+    case ROOTFS_LOOKUP: return lookup_entry(fs, node, path, nonzero, &reply->stat, file);
+    case ROOTFS_OVERLAY_STAT: {
+        if (node.mount != ROOT_MOUNT || node.fd >= 0 || request->flags > UINT32_MAX || fs->count < 2 ||
+            !(fs->mounts[1].flags & ROOTFS_UPPER) ||
+            ((fs->mounts[0].flags | fs->mounts[1].flags) & (ROOTFS_PACK | ROOTFS_PACK_URL | ROOTFS_EMPTY | ROOTFS_IMMUTABLE)))
+            return -LINUX_EINVAL;
+        ProbeLayer upper = {fs, 1}, lower = {fs, ROOT_MOUNT};
+        KernelFsNode root = {.handle = (uintptr_t)(intptr_t)-1};
+        KernelFsLayer above = {&probe_ops, &upper, root}, below = {&probe_ops, &lower, root};
+        reply->outcome = kernel_overlayfs_stat_tree(above, below, (uint32_t)request->flags, path, &reply->stat);
+        return 0;
     }
     case ROOTFS_STATFS: return dir_fs_ops.statfs(dir, at, path, &reply->statfs);
     case ROOTFS_ROOT_DEVICE_STATUS:

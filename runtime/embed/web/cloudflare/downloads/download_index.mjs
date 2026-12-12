@@ -9,6 +9,7 @@ const PLATFORM = {
     'vmia-windows-x86_64.zip': 'Windows · x64',
     'vmia-windows-aarch64.zip': 'Windows · ARM64',
     'vmia-wasm.tar.gz': 'WebAssembly',
+    'vmia-runtime.tar.gz': 'JavaScript SDK (npm)',
 };
 
 async function latestManifest(bucket) {

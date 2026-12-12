@@ -33,6 +33,35 @@ check_arm64() {
         return 1
     fi
     printf '%s\n' 'Native macOS arm64 smoke passed.'
+    "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror -pthread \
+        "$root/tests/android/hv_pages.c" -o "$out/hv-pages" || return
+    "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:immutable" /hv-pages || return
+    "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror \
+        "$root/tests/android/proc_filesystems.c" -o "$out/proc-filesystems" || return
+    "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:immutable" /proc-filesystems || return
+    "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror -pthread \
+        "$root/tests/android/binder_interrupt.c" -o "$out/binder-interrupt" || return
+    "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:immutable" /binder-interrupt || return
+    "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror \
+        "$root/tests/android/binder_isolation.c" -o "$out/binder-isolation" || return
+    "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:immutable" /binder-isolation || return
+    "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror \
+        "$root/tests/android/bind_mount.c" -o "$out/bind-mount" || return
+    mkdir -p "$out/input/package/sub" || return
+    touch "$out/input/package/sub/file" || return
+    "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:ro" \
+        -v "$out/input:/bind-input:immutable" /bind-mount || return
+    "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror -pthread \
+        "$root/tests/android/mount_namespace.c" -o "$out/mount-namespace" || return
+    "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:immutable" /mount-namespace || return
+    # The only vCPU has to give the FUSE daemon a turn while the caller is
+    # still inside statfs. A second vCPU can conceal a scheduler deadlock.
+    "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror \
+        "$root/tests/linux/fuse.c" -o "$out/fuse" || return
+    mkdir -p "$out/fuse-root/tmp" "$out/fuse-upper" || return
+    cp "$out/fuse" "$out/fuse-root/fuse" || return
+    "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --debug hv-vcpus=1 \
+        --root "$out/fuse-root:ro" --upper "$out/fuse-upper" /fuse bind /tmp || return
 }
 
 arm_status=0

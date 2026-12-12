@@ -18,6 +18,9 @@
 #ifndef HOST_CHANNEL_SLOTS
 #define HOST_CHANNEL_SLOTS 1024
 #endif
+#ifndef HOST_CHANNEL_OBJECTS
+#define HOST_CHANNEL_OBJECTS 16
+#endif
 #ifndef HOST_CHANNEL_DATA
 #define HOST_CHANNEL_DATA (128 * 1024)
 #endif
@@ -97,6 +100,9 @@ enum {
     // Messages in flight across all channels. Darwin boot starts many services concurrently,
     // and their Mach requests, notifications, and replies share this pool.
     KERNEL_CHANNEL_SLOTS = HOST_CHANNEL_SLOTS,
+    // Non-urgent one-way sends on a channel with a claimed receiver.
+    KERNEL_CHANNEL_QUEUE_LIMIT = KERNEL_CHANNEL_SLOTS >= 2048 ? 256 : 64,
+    KERNEL_CHANNEL_OBJECTS = HOST_CHANNEL_OBJECTS,
     // Processes holding one channel's receiving end (/dev/fuse descriptions, which fork passes on):
     // ENFILE beyond.
     KERNEL_CHANNEL_HOLDERS = 16,
@@ -117,7 +123,7 @@ enum {
     KERNEL_FUSE_BACKING = 16,
     // Mounts made at run time (mount(2)) in the instance's mount namespace: ENOSPC beyond, as
     // Linux's fs.mount-max.
-    KERNEL_RUNTIME_MOUNTS = 8,
+    KERNEL_RUNTIME_MOUNTS = 32,
     // Processes that may wait for another's wake-up at once (core/event/wake.h): one doorbell each, as
     // many as the process table has records. Beyond, a process is woken only by its own.
     KERNEL_WAKE_DOORBELLS = HOST_WAKE_DOORBELLS,

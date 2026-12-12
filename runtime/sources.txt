@@ -33,6 +33,8 @@ target test-darwin-cs-identity: test-darwin-cs-identity
 target test-darwin-mincore: test-darwin-mincore
 target test-darwin-sandbox-path: test-darwin-sandbox-path
 target test-darwin-task-threads: test-darwin-task-threads
+target test-darwin-gpu-guest: test-darwin-gpu-guest
+target test-darwin-gpu-proxy: test-darwin-gpu-proxy darwin-metal
 target test-darwin-task-name: test-darwin-task-name
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
@@ -67,6 +69,7 @@ core/task/exec_hooks.c
 core/syscall.c
 core/syscall_fast.c
 core/trace.c
+core/instance/record.c
 core/sys_misc.c
 core/task/clock.c
 core/task/timer.c
@@ -122,10 +125,12 @@ core/fs/procfs.c
 core/fs/proc_mem.c
 core/fs/proc_userns.c
 core/fs/devfs.c
+core/fs/binder.c
 core/fs/camera.c
 core/audio/dsp.c
 core/gpu/virtgpu.c
 core/fs/sysfs.c
+core/fs/power.c
 core/fs/tmpfs.c
 core/fs/hostfs.c
 core/fs/imagefs.c
@@ -241,10 +246,12 @@ core/event/wake.c
 core/task/sys_task.c
 core/task/observe.c
 core/task/seccomp.c
+core/instance/record.c
 
 # Exactly one host section goes into every build that compiles core/: the host's primitives for
 # core/.
 [host-darwin]
+host/posix/record_file.c
 include host/posix
 host/darwin/host_sync.c
 host/posix/kernel_thread.c
@@ -259,6 +266,7 @@ host/posix/snapshot_session.c
 host/common/postcopy_tcp.c
 
 [host-linux]
+host/posix/record_file.c
 include host/posix
 host/linux/host_sync.c
 host/posix/kernel_thread.c
@@ -578,7 +586,6 @@ host/darwin/darwin_file.c
 host/darwin/proxy_fs.c
 host/posix/host_events.c
 host/darwin/guest_futex.c
-host/darwin/shared_cache.c
 host/darwin/rootfs.c
 host/darwin/rootfs_ipc.c
 host/posix/ipc.c
@@ -604,6 +611,7 @@ host/posix/ipc.c
 # (aarch64_guest.h).
 [darwin-aarch64]
 host/darwin/aarch64_guest.c
+host/darwin/shared_cache.c
 host/darwin/fixed_native.c
 host/darwin/guest_primitives.c
 host/darwin/shadow_share.c
@@ -933,6 +941,7 @@ host/darwin/fetch_trust.c
 # (a worker target's sections), it is that host's `vmia`.
 [cli-main]
 cli/main.c
+cli/trace.c
 cli/install.c
 cli/oci.c
 
@@ -1144,6 +1153,16 @@ third_party/mbedtls/library/platform_util.c
 
 [test-darwin-dispatch-read]
 ../tests/elf-runtime/fixtures/darwin_dispatch_read.c
+
+[test-darwin-gpu-guest]
+../tests/elf-runtime/fixtures/darwin_gpu_guest.c
+
+[test-darwin-gpu-proxy]
+include host/posix
+../tests/elf-runtime/fixtures/darwin_gpu_proxy.m
+core/gpu/gpu.c
+host/darwin/gpu_server.c
+host/darwin/gpu_proxy.c
 
 [test-darwin-task-name]
 ../tests/elf-runtime/fixtures/darwin_task_name.c

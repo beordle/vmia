@@ -2,6 +2,8 @@
 // process's open files.
 
 #include "kernfs.h"
+#include "binder.h"
+#include "tmpfs.h"
 #include "../abi_wire.h"
 #include "../linux_errno.h"
 #include "core/fd/fd_events.h"
@@ -73,6 +75,12 @@ static int tun_path(const char *name) { return !strcmp(name, "net") ? 1 : !strcm
 enum { FUSE_INO = 108 };
 
 static int fuse_path(const char *name) { return !strcmp(name, "fuse"); }
+static int binder_domain(const char *name) {
+    for (int domain = 0; domain < KERNEL_BINDER_DOMAINS; ++domain)
+        if (!strcmp(name, kernel_binder_names[domain])) return domain;
+    return -1;
+}
+
 static int vmia_ctl_path(const char *name) { return !strcmp(name, "vmia"); }
 
 // /dev/dri, the instance's GPU's (core/gpu/virtgpu.h) while it has one: 1 for the directory, 2 for
@@ -118,8 +126,41 @@ static int pts_path(const KernelDevFs *fs, const char *name, uint32_t *number) {
 // them, are the host's devices.
 static int defines(const KernelDevFs *fs, const char *name) {
     uint32_t number;
-    return !*name || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || vmia_ctl_path(name) || dri_path(name) ||
+    return !*name || !strcmp(name, "ashmem") || binder_domain(name) >= 0 || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || vmia_ctl_path(name) || dri_path(name) ||
            (pts_path(fs, name, &number) && pts_path(fs, name, &number) != 3);
+}
+
+// Files made by users of /dev are tmpfs inodes. Their handles are distinct from generated
+// directory handles, which point at a path.
+#define DEVFS_STORAGE_NODE UINT32_C(0x80000000)
+
+static int is_storage_node(KernelFsNode dir) { return (dir.aux & DEVFS_STORAGE_NODE) != 0; }
+
+static int reserved_name(const KernelDevFs *fs, const char *path) {
+    char first[KERNEL_PATH_MAX];
+    size_t length = strcspn(path, "/");
+    memcpy(first, path, length);
+    first[length] = 0;
+    return defines(fs, first) || !strcmp(first, "fd") || !strcmp(first, "shm") ||
+           tty_path(fs, first) || dsp_path(first) ||
+           kernel_serial_has(fs->serial.ports, kernel_serial_port(first)) ||
+           (!strcmp(first, "video0") && kernel_camera_generation(current_instance()));
+}
+
+// Resolve a name in the writable part of devfs. Generated devices, directories and magic
+// links are reserved; mutation must never create a second name for one of them.
+static int storage_path(KernelDevFs *fs, KernelFsNode *dir, const char **relative, char *name) {
+    if (!fs->storage) return -LINUX_EROFS;
+    if (is_storage_node(*dir)) {
+        dir->aux &= ~DEVFS_STORAGE_NODE;
+        return 0;
+    }
+    int error = kernel_generated_path(*dir, *relative, name, KERNEL_PATH_MAX);
+    if (error) return error;
+    if (reserved_name(fs, name)) return -LINUX_EROFS;
+    *dir = (KernelFsNode){0};
+    *relative = name;
+    return 0;
 }
 
 // ---- Device files -----------------------------------------------------------------------------
@@ -241,10 +282,12 @@ static const KernelFileOps device_ops = {
 
 static int devfs_open(void *instance, KernelFsNode dir, const char *relative, uint64_t kflags, uint32_t mode,
                       const KernelNewOwner *owner, KernelOpened *out) {
-    (void)owner; // a file system that keeps no owners of its own
-    (void)mode;
     KernelDevFs *fs = instance;
     char name[KERNEL_PATH_MAX];
+    KernelFsNode storage_dir = dir;
+    const char *path = relative;
+    if (!storage_path(fs, &storage_dir, &path, name))
+        return kernel_tmpfs_ops.open(fs->storage, storage_dir, path, kflags, mode, owner, out);
     int error = kernel_generated_path(dir, relative, name, sizeof(name));
     if (error) return error;
     if (!*name) {
@@ -252,7 +295,10 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             {".", 10, KERNEL_DT_DIR},       {"..", 1, KERNEL_DT_DIR},        {"null", 100, KERNEL_DT_CHR},
             {"zero", 101, KERNEL_DT_CHR},   {"full", 102, KERNEL_DT_CHR},    {"urandom", 103, KERNEL_DT_CHR},
             {"random", 104, KERNEL_DT_CHR}, {"shm", 105, KERNEL_DT_DIR},     {"net", TUN_DIRECTORY_INO, KERNEL_DT_DIR},
-            {"fuse", FUSE_INO, KERNEL_DT_CHR},
+            {"fuse", FUSE_INO, KERNEL_DT_CHR}, {"ashmem", KERNEL_ASHMEM_INO, KERNEL_DT_CHR},
+            {"binder", KERNEL_BINDER_FIRST_INO, KERNEL_DT_CHR},
+            {"hwbinder", KERNEL_BINDER_FIRST_INO + 1, KERNEL_DT_CHR},
+            {"vndbinder", KERNEL_BINDER_FIRST_INO + 2, KERNEL_DT_CHR},
             {"vmia", KERNEL_VMIA_CTL_INO, KERNEL_DT_CHR},
         };
         size_t count = sizeof(fixed) / sizeof(fixed[0]);
@@ -291,6 +337,11 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             KernelStat info;
             kernel_audio_stat(&info);
             entries[count++] = (KernelDirEntry){KERNEL_AUDIO_NODE, info.ino, KERNEL_DT_CHR};
+        }
+        int list_error = fs->storage ? kernel_tmpfs_list_root(fs->storage, &entries, &count) : 0;
+        if (list_error) {
+            free(entries);
+            return list_error;
         }
         return kernel_listing_open(&kernel_devfs_ops, fs, "", entries, count, 10, LINUX_TMPFS_MAGIC, kflags, out);
     }
@@ -378,6 +429,14 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         *out = (KernelOpened){0};
         return kernel_pty_open_replica(current_instance(), number, kflags, &out->resource);
     }
+    int domain = binder_domain(name);
+    if (domain >= 0 || !strcmp(name, "ashmem")) {
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
+        if ((kflags & KOPEN_ACCMODE) > KOPEN_RDWR && !(kflags & KOPEN_PATH)) return -LINUX_EINVAL;
+        return domain < 0 ? kernel_ashmem_open(current_instance(), (unsigned)kflags, out)
+                          : kernel_binder_open(current_instance(), (unsigned)domain, (unsigned)kflags, out);
+    }
     if (fuse_path(name)) {
         if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
         KernelTask *task = kernel_current;
@@ -420,6 +479,10 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
 static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, int nofollow, KernelStat *out) {
     KernelDevFs *fs = instance;
     char name[KERNEL_PATH_MAX];
+    KernelFsNode storage_dir = dir;
+    const char *path = relative;
+    if (!storage_path(fs, &storage_dir, &path, name))
+        return kernel_tmpfs_ops.stat(fs->storage, storage_dir, path, nofollow, out);
     int error = kernel_generated_path(dir, relative, name, sizeof(name));
     if (error) return error;
     memset(out, 0, sizeof(*out));
@@ -477,6 +540,15 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
         kernel_audio_stat(out);
         return 0;
     }
+    int domain = binder_domain(name);
+    if (domain >= 0) {
+        kernel_binder_stat((unsigned)domain, out);
+        return 0;
+    }
+    if (!strcmp(name, "ashmem")) {
+        kernel_ashmem_stat(out);
+        return 0;
+    }
     if (fuse_path(name)) {
         out->ino = FUSE_INO;
         out->mode = 0020666u;
@@ -509,6 +581,12 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
 static int64_t devfs_readlink(void *instance, KernelFsNode dir, const char *relative, char *out, size_t cap) {
     KernelDevFs *fs = instance;
     char name[KERNEL_PATH_MAX];
+    KernelFsNode storage_dir = dir;
+    const char *path = relative;
+    if (!storage_path(fs, &storage_dir, &path, name)) {
+        int64_t result = kernel_tmpfs_ops.readlink(fs->storage, storage_dir, path, out, cap);
+        if (result != -LINUX_ENOENT || is_storage_node(dir)) return result;
+    }
     int error = kernel_generated_path(dir, relative, name, sizeof(name));
     if (error) return error;
     int fd = magic_link(name);
@@ -526,7 +604,10 @@ static int64_t devfs_readlink(void *instance, KernelFsNode dir, const char *rela
 
 // A device file's path inside the file system, for /proc/self/fd and snapshots.
 static int devfs_describe_file(void *instance, const GuestFdResource *file, char *out, size_t cap) {
-    if (((KernelDevFs *)instance)->pseudo_terminals && kernel_pty_file(file)) return kernel_pty_describe(file, out, cap);
+    KernelDevFs *fs = instance;
+    if (fs->pseudo_terminals && kernel_pty_file(file)) return kernel_pty_describe(file, out, cap);
+    if (fs->storage && file->ops != &device_ops)
+        return kernel_tmpfs_ops.describe_file(fs->storage, file, out, cap);
     if (file->ops != &device_ops) return -LINUX_ENOENT;
     const char *name = devices[((const Device *)file->metadata)->index].name;
     if (strlen(name) + 2 > cap) return -LINUX_ENAMETOOLONG;
@@ -577,17 +658,184 @@ static int devfs_statfs(void *instance, KernelFsNode dir, const char *path, Kern
     return 0;
 }
 
+static int devfs_mkdir(void *instance, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &dir, &path, name);
+    if (error) return error == -LINUX_EROFS && fs->storage ? -LINUX_EEXIST : error;
+    return kernel_tmpfs_ops.mkdir(fs->storage, dir, path, mode, owner);
+}
+
+static int devfs_mknod(void *instance, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device, const KernelNewOwner *owner) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &dir, &path, name);
+    if (error) return error == -LINUX_EROFS && fs->storage ? -LINUX_EEXIST : error;
+    return kernel_tmpfs_ops.mknod(fs->storage, dir, path, mode, device, owner);
+}
+
+static int devfs_unlink(void *instance, KernelFsNode dir, const char *path, int remove_directory) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &dir, &path, name);
+    if (error) return error;
+    return kernel_tmpfs_ops.unlink(fs->storage, dir, path, remove_directory);
+}
+
+static int devfs_symlink(void *instance, const char *target, KernelFsNode dir, const char *path, const KernelNewOwner *owner) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &dir, &path, name);
+    if (error) return error == -LINUX_EROFS && fs->storage ? -LINUX_EEXIST : error;
+    return kernel_tmpfs_ops.symlink(fs->storage, target, dir, path, owner);
+}
+
+static int devfs_chmod(void *instance, KernelFsNode dir, const char *path, uint32_t mode, int nofollow) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &dir, &path, name);
+    if (error) return error;
+    return kernel_tmpfs_ops.chmod(fs->storage, dir, path, mode, nofollow);
+}
+
+static int devfs_chown(void *instance, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode, int nofollow) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &dir, &path, name);
+    if (error) return error;
+    return kernel_tmpfs_ops.chown(fs->storage, dir, path, uid, gid, mode, nofollow);
+}
+
+static int64_t devfs_getxattr(void *instance, KernelFsNode dir, const char *path, int nofollow, const char *attr, void *out, size_t cap) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &dir, &path, name);
+    if (error) return error;
+    return kernel_tmpfs_ops.getxattr(fs->storage, dir, path, nofollow, attr, out, cap);
+}
+
+static int devfs_setxattr(void *instance, KernelFsNode dir, const char *path, int nofollow, const char *attr, const void *value, size_t size, int flags) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &dir, &path, name);
+    if (error) return error;
+    return kernel_tmpfs_ops.setxattr(fs->storage, dir, path, nofollow, attr, value, size, flags);
+}
+
+static int64_t devfs_listxattr(void *instance, KernelFsNode dir, const char *path, int nofollow, char *out, size_t cap) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &dir, &path, name);
+    if (error) return error;
+    return kernel_tmpfs_ops.listxattr(fs->storage, dir, path, nofollow, out, cap);
+}
+
+static int devfs_removexattr(void *instance, KernelFsNode dir, const char *path, int nofollow, const char *attr) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &dir, &path, name);
+    if (error) return error;
+    return kernel_tmpfs_ops.removexattr(fs->storage, dir, path, nofollow, attr);
+}
+
+static int devfs_utimens(void *instance, KernelFsNode dir, const char *path, const KernelTimespec times[2], int nofollow) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &dir, &path, name);
+    if (error) return error;
+    return kernel_tmpfs_ops.utimens(fs->storage, dir, path, times, nofollow);
+}
+
+static int devfs_tmpfile(void *instance, KernelFsNode dir, const char *path, uint64_t flags, uint32_t mode, KernelOpened *out) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &dir, &path, name);
+    if (error) return error;
+    return kernel_tmpfs_ops.tmpfile(fs->storage, dir, path, flags, mode, out);
+}
+
+static int devfs_link_file(void *instance, const GuestFdResource *file, KernelFsNode dir, const char *path) {
+    KernelDevFs *fs = instance;
+    char name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &dir, &path, name);
+    if (error) return error;
+    return kernel_tmpfs_ops.link_file(fs->storage, file, dir, path);
+}
+
+static int devfs_rename(void *instance, KernelFsNode from, const char *old_path,
+                       KernelFsNode to, const char *new_path, unsigned flags) {
+    KernelDevFs *fs = instance;
+    char old_name[KERNEL_PATH_MAX], new_name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &from, &old_path, old_name);
+    if (!error) error = storage_path(fs, &to, &new_path, new_name);
+    if (error) return error;
+    return kernel_tmpfs_ops.rename(fs->storage, from, old_path, to, new_path, flags);
+}
+
+static int devfs_link(void *instance, KernelFsNode from, const char *old_path,
+                       KernelFsNode to, const char *new_path, int follow) {
+    KernelDevFs *fs = instance;
+    char old_name[KERNEL_PATH_MAX], new_name[KERNEL_PATH_MAX];
+    int error = storage_path(fs, &from, &old_path, old_name);
+    if (!error) error = storage_path(fs, &to, &new_path, new_name);
+    if (error) return error;
+    return kernel_tmpfs_ops.link(fs->storage, from, old_path, to, new_path, follow);
+}
+
+static int devfs_node_of(void *instance, const GuestFdResource *file, KernelFsNode *out) {
+    KernelDevFs *fs = instance;
+    if (fs->storage && !kernel_tmpfs_ops.node_of(fs->storage, file, out)) {
+        out->aux |= DEVFS_STORAGE_NODE;
+        return 0;
+    }
+    return kernel_generated_node_of(instance, file, out);
+}
+
+static int devfs_describe(void *instance, KernelFsNode node, char *out, size_t cap) {
+    KernelDevFs *fs = instance;
+    if (is_storage_node(node)) {
+        node.aux &= ~DEVFS_STORAGE_NODE;
+        return kernel_tmpfs_ops.describe(fs->storage, node, out, cap);
+    }
+    return kernel_generated_describe(instance, node, out, cap);
+}
+
+static void devfs_node_release(void *instance, KernelFsNode node) {
+    KernelDevFs *fs = instance;
+    if (is_storage_node(node)) {
+        node.aux &= ~DEVFS_STORAGE_NODE;
+        kernel_tmpfs_ops.node_release(fs->storage, node);
+    } else {
+        kernel_generated_node_release(instance, node);
+    }
+}
+
 const KernelFsOps kernel_devfs_ops = {
     .concurrent = 1,
     .open = devfs_open,
     .stat = devfs_stat,
     .statfs = devfs_statfs,
     .readlink = devfs_readlink,
-    .describe = kernel_generated_describe,
+    .mkdir = devfs_mkdir,
+    .mknod = devfs_mknod,
+    .unlink = devfs_unlink,
+    .symlink = devfs_symlink,
+    .chmod = devfs_chmod,
+    .chown = devfs_chown,
+    .getxattr = devfs_getxattr,
+    .setxattr = devfs_setxattr,
+    .listxattr = devfs_listxattr,
+    .removexattr = devfs_removexattr,
+    .utimens = devfs_utimens,
+    .tmpfile = devfs_tmpfile,
+    .link_file = devfs_link_file,
+    .rename = devfs_rename,
+    .link = devfs_link,
+    .describe = devfs_describe,
     .describe_file = devfs_describe_file,
     .owns = devfs_owns,
     .adopt_description = devfs_adopt_description,
-    .node_of = kernel_generated_node_of,
-    .node_release = kernel_generated_node_release,
+    .node_of = devfs_node_of,
+    .node_release = devfs_node_release,
     .snapshot = devfs_snapshot,
 };

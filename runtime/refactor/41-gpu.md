@@ -109,5 +109,138 @@ WebGL2 的三个缺口怎么补（都在宿主的 GL 层，virglrenderer 不改�
 | wasm 后端（virglrenderer + WebGL2） | 编进 `vmia.wasm`，Chromium 里在 WebGL2 上初始化成功；guest 程序经它出图没做成：Alpine 的 Mesa 拖着 154 MB 的 libLLVM，先是 128 MiB 窗口放不下（已修，地址空间按需长大），再是装载在解释器里要几分钟。浏览器改走转发，见 `42-gles.md` |
 | GLES API 转发 | 设计和路线：`42-gles.md` |
 | 合成器收 dmabuf（`zwp_linux_dmabuf_v1`），GPU 资源直接上屏 | 未做 |
-| 多进程宿主（Linux、macOS、Windows 的 worker）上设备的归属：命令要到实例里唯一拿着 GPU 的那一方 | 未做；M:1 的 wasm 没有这个问题 |
+| 多进程宿主（Linux、macOS、Windows 的 worker）上 virtio-gpu 设备的归属：命令要到实例里唯一拿着 GPU 的那一方 | 未做；M:1 的 wasm 没有这个问题 |
 | Venus（Vulkan） | 未做；只对原生宿主有意义，落不到 WebGPU 上 |
+
+## 7. Darwin 客户端的 Metal 加速
+
+物理设备直通默认关闭。运行时显式设置 `VMIA_DARWIN_HOST_GPU=0`，禁止将宿主的
+`IOAccelerator` 和全局 `IOSurfaceRoot` 直通给客户进程。虚拟设备仍可通过 Metal 执行命令。
+
+- 连接了实例代理的 worker 创建一对 Unix 流套接字，随 `JOB_GPU_CONNECT` 把服务端交给
+  supervisor。supervisor 核对连接对端与请求者的进程号、套接字类型，再将连接交给服务线程。
+  worker 收到确认前保留两端，回复不携带套接字。这样不需要连接临时目录中的监听路径，
+  也避免了早期版本在回复套接字上嵌套传递另一个套接字时出现的并发断连。连接失败返回 -1，worker 不在本进程创建 Metal 设备。
+  虚拟 `IOAccelerator` 打开失败时返回 `DARWIN_IO_RETURN_NO_DEVICE`，不分配客户端端口，
+  保留下一次打开时重新连接的机会。
+- 只有未附着到实例代理的独立进程才返回 `DARWIN_GPU_STANDALONE`，
+  允许进程内的 Metal 后端处理命令。此路径同样无需打开物理设备直通。
+
+检查 I 的 `darwin_gpu_proxy.m` 在单个宿主进程内模拟连接失败和成功，使用真实代理和
+服务线程。客户端与服务端使用不同的缓冲区句柄。Metal 从共享页的偏移 64 起填充
+256 字节，等待 fence 后逐字节检查两个共享页。随后复用同一连接和映射测试局部复制，
+并等待服务端释放资源。用例限时 20 秒。
+
+### 7.1 着色器编译和函数列表
+
+`vmia run` 的私有 supervisor 由启动进程 fork 出来，能执行缓冲区填充，但实测无法连接
+`MTLCompilerService`。`boot-darwin` 仍在自己的 supervisor 服务 GPU 请求。私有实例
+通过启动时建立的专用通道把已验证的连接交给原始启动进程。每个实例增加一个等待连接的线程，
+结束时随 supervisor 关闭通道并回收线程。只有连接建立时需要交接，命令和共享页直接走各自的流。
+
+`VMIAMetal` 通过 IOKit 请求 64 KiB 的函数名列表。仅 `GET_LIBRARY_FUNCTIONS` 接受
+最多 64 KiB 的带外输出，先写到临时缓冲区，再按实际长度复制到客体，并在回复中给出该长度。
+其余方法继续使用原有的内联限制。检查 I 让两个 Shadow 客体在同一实例内执行
+`darwin_gpu_guest.c`。各自打开 `IOAccelVMIA`，填充并核对共享页，编译一段着色器，再检查
+返回的函数名、长度和尾部未改写的字节。没有 Metal 设备时会报告跳过。
+
+### 7.2 iOS Simulator 的 CoreUI 绘制
+
+`build_macos.sh` 在安装了模拟器 SDK 时还构建 `VMIASimMetal.dylib`。模拟器测试客户端加载它，
+在创建 Core Image 上下文前显式调用 `vmia_sim_metal_register`。重复调用保留同一台虚拟设备。
+驱动不替换已有设备，不会自动加载到 SpringBoard、Preferences 或图标服务。
+
+检查 I 可单独运行这一项。测试使用只读 RuntimeRoot、独立临时数据和本地构建的客户端，
+沿用模拟器显示测试的 `--sandbox none` 和 `--egress deny`。不启动查看器或桌面服务。
+
+```sh
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only
+```
+
+iOS 26.1 的 `iconservicesagent` 在 CoreUI 绘制矢量图标时两次停在相同断点。
+对应分支检查 `+[CUIShapeEffectStack sharedCIContext]` 的结果。单进程探针在没有虚拟
+Metal 设备时也得到空值。注册后，测试通过该上下文绘制 4×4 红色色块，逐个验证 RGBA，
+再用 UIKit 绘制 32×32 的系统齿轮，验证笔画、透明区和中心孔。实测两项通过。
+
+测试只在这个客户端设置 `CI_ENABLE_METAL_DAG=0`，让 Core Image 从源码编译 Metal 着色器。
+默认函数拼接还需要 `bitCodeHash` 等接口。本次没有运行完整的桌面测试，尚未验证图标服务
+在系统启动中能否绘制图标，也没有验证设置第二次返回。
+
+### 7.3 IconServices 的像素回写
+
+先调用 `+[CUIShapeEffectStack sharedCIContext]` 再注册虚拟设备，iOS 26.1 的同一进程仍会得到
+空上下文。测试在第一次请求上下文前注册设备。仅验证 UIKit 齿轮会漏掉另一个问题。
+`-[ISGraphicSymbolResource imageForSize:scale:]` 能返回 64×64 的图像对象，但读出
+`CGImage` 时 4096 个像素全透明。此时直接读取齿轮的 Metal 纹理，32768 字节中有
+27712 个非零字节，对应的 IOSurface 中却没有非零字节。
+
+模拟器的本地 IOSurface 可以使用匿名页。跨进程代理无法通过客体地址访问这些页。
+模拟器驱动对页对齐、最大 64 MiB 的单平面二维图像申请可写 Mach 内存条目，保留原地址。
+远程服务的 XPC 共享映射已有内存条目。GPU 首先查找原有的 DarwinSurface，随后才
+接受映射起点、零偏移、完整大小、行跨度和读写共享权限均符合要求的 Mach 内存对象。
+代理按已有的共享纹理协议传递文件描述符，继续使用原来的 Metal 提交及回写路径。
+
+检查 I 的两条命令使用相同的图标客户端。第二条需要已登录的图形桌面，只让
+`launchd_sim` 加载远程 IOSurface 服务和客户端。保留帧缓冲配置，避免具名实例的
+快照预留区与模拟器共享缓存冲突。两条命令都关闭物理 GPU 直通。
+
+```sh
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --remote-metal
+```
+
+测试依次绘制齿轮、返回箭头、齿轮。前两张的圆角轮廓相同，测试要求至少 65 个完全不透明的
+像素颜色不同，并逐字节比较两次齿轮。iOS 26.1 本地实测有 1662 个不同的像素。
+本地和远程首绘均报告 `IOSurfaceClientSetSurfaceNotify failed e00002c7`，通知功能尚未验证。
+这些用例调用系统框架的方法，未启动 `iconservicesagent` 或验证设置页第二次返回。
+
+### 7.4 首次绘制的顺序
+
+iOS 26.1（23B86）的 `iconservicesagent` 直接链接 Metal、CoreUI 和 IconServices。
+该版 Metal 初始化设备数组时读取 `MetalSimulatorEnabled`，按框架路径打开
+`MTLSimDriver`，向 `MTLCreateSimulatorDevice` 请求设备，返回非空时才调用
+`MTLAddDevice`。本机模拟器共享缓存的索引包含这个驱动。尚未验证系统服务实际
+选择的设备，也不能仅根据磁盘上存在一个驱动文件推断它已被加载。
+
+检查 I 本地保持先注册设备、绘制色块和 UIKit 齿轮、再调用 IconServices 的顺序。
+远程用例加上 `--icon-first`。此时客户端先加载 CoreUI 和 IconServices，再显式注册
+VMIA 设备，检查首次取得的共享上下文，在色块和 UIKit 绘制前完成图标像素检查。
+两种顺序都复查上下文和设备是否保持一致。远程客户端把进度和断言写入临时目录，
+即便 launchd 只报告退出码，运行器也能输出最后执行的步骤。
+
+在同一种 IOSurface 模式下分别运行带和不带 `--icon-first` 的命令，可以单独比较
+两种启动顺序。各次调用都创建独立进程，以免沿用上次的上下文。
+
+```sh
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only --icon-first
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --remote-metal --icon-first
+```
+
+用例只在自建客户端中调整加载和绘制顺序。未向系统服务加载驱动，未修改模拟器共享缓存。
+iOS 26.1 上本地、远程各以两种顺序实测通过。图标首绘时两种模式都测得 1662 个不同的
+不透明像素，两次齿轮逐字节相同。尚未复测完整桌面或设置页返回。
+
+### 7.5 保留局部复制区域外的 IOSurface 像素
+
+Metal 命令完成时，代理把目标纹理的第 0 层、第 0 个切片整张写回共享页。
+原先纹理间复制只在提交前导入源纹理，从缓冲区复制也没有导入目标。
+如果 CPU 在两次提交之间改过目标页，矩形外的像素就会被旧纹理覆盖。
+
+现在提交前统一收集需要读取的共享纹理，按纹理对象去重。两种复制只要会保留
+目标基底图像的部分像素，就先导入原有内容。整张覆盖时跳过这次目标读取。
+导入发生在本次提交的所有绘制命令之前，避免覆盖同一批命令中已经完成的修改。
+
+检查 I 用两个共享页分别保存源和目标，图像是 48×16 BGRA8，每行 256 字节。
+每轮都更新源数据和目标底色，等待 fence 后逐字节检查两个页面，包括行末填充和页尾。
+下表是同一台 Apple Silicon 主机上新旧后端的实测结果。每组复制区域内部的错误数均为零。
+
+| 来源 | 复制矩形 | 修复前区域外错误字节 | 修复后区域外错误字节 |
+| --- | --- | ---: | ---: |
+| 纹理 | 17×7，起点 (9, 4) | 2596 | 0 |
+| 缓冲区 | 17×7，起点 (9, 4) | 2596 | 0 |
+| 纹理 | 47×16，保留右列 | 64 | 0 |
+| 缓冲区 | 48×15，保留底行 | 191 | 0 |
+| 纹理 | 48×16，完整覆盖 | 0 | 0 |
+| 缓冲区 | 48×16，完整覆盖 | 0 | 0 |
+
+旧纹理中个别字节可能恰好与底色相同。用例要求完整匹配，不依赖旧版的错误数量。

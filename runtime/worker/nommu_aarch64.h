@@ -123,7 +123,7 @@ static inline int nommu_aarch64_install_program(NommuSpace *space, struct Instan
     unsigned char random[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     (void)host_random_bytes(random, sizeof random);
     GuestAddress sp;
-    if (guest_initial_stack_in(&space->memory, &program->image, space->memory.stack, space->memory.page_size,
+    if (guest_initial_stack_in(&space->memory, &program->image,
                                interpreter_base, (GuestAddress){(uint64_t)vdso}, cpu_aux, random, exec->path,
                                exec->argc, exec->argv, exec->envc, exec->envp, &sp))
         return -LINUX_E2BIG;

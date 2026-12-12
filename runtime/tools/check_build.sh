@@ -29,7 +29,7 @@
 #    worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios)
 # I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
-#    pthread and child process writes (Apple Silicon macOS with LLDB and python3). With Zig,
+#    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
 # E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
@@ -51,7 +51,8 @@
 #    refactor/40-wisp.md); without Node (NODE, else node
 #    on PATH) or a root file system it only builds; and the IR's WebAssembly back end agrees with the
 #    IR interpreter on random IR and on x86-64 blocks lifted from VMIA_TEST_ROOTFS's busybox
-#    (tests/wasm/ir_diff.sh; refactor/39-aot.md)
+#    (tests/wasm/ir_diff.sh; refactor/39-aot.md). With Node 22+ and npm, install the SDK offline
+#    and run a Linux ELF under its single-threaded and threaded modules.
 # H  the browser page (runtime/embed/web/; refactor/39-terminals.md, section 6): tools/build_web.sh
 #    makes its static directory from VMIA_TEST_ROOTFS, and headless Chromium, driven by Playwright,
 #    opens a login shell in it, cross-origin isolated and not, types, interrupts, pastes and resizes,
@@ -150,17 +151,23 @@ tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/ios_framebuffer.py I
 tests/elf-runtime/fixtures/ios_framebuffer.* I
+tests/elf-runtime/fixtures/ios_metal.m I
+runtime/guest/darwin/VMIAMetal/*    I
+tests/elf-runtime/fixtures/darwin_gpu_proxy.m I
+tests/elf-runtime/fixtures/darwin_gpu_guest.c I
 runtime/guest/darwin/VMIASurfaceRemote/* I
 runtime/guest/darwin/VMIASimFramebuffer/* I
 runtime/guest/darwin/VMIASimHID/*    I
 runtime/guest/darwin/sim_screen.h   I
 tests/elf-runtime/fixtures/ios_hid.m I
+tests/elf-runtime/fixtures/ios_swipe.c I
 runtime/host/darwin/boot_ios.* BGI
 runtime/host/darwin/darwin_display.* BGI
 runtime/host/darwin/launch.* BGI
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
 tests/elf-runtime/fixtures/darwin_sha256.c I
 runtime/third_party/mbedtls/vmia/mbedtls/mbedtls_config.h I
+tests/perf/darwin_ipc.c I
 tests/elf-runtime/fixtures/darwin_dispatch_read.* I
 tests/elf-runtime/fixtures/darwin_task_threads.* I
 tests/elf-runtime/fixtures/darwin_task_name.c I
@@ -177,6 +184,7 @@ tests/elf-runtime/fixtures/darwin_workqueue_slots.c I
 tests/elf-runtime/fixtures/darwin_bootstrap_retry.* I
 tests/elf-runtime/fixtures/darwin_appkit_child.* I
 tests/elf-runtime/fixtures/darwin_shared_entry.c I
+tests/elf-runtime/fixtures/darwin_fixed_remap.c I
 tests/elf-runtime/fixtures/darwin_authenticated_load.c I
 tests/elf-runtime/*                 -
 tests/perf/*                        -
@@ -203,9 +211,15 @@ runtime/host/linux/leak_check.*     ALK
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/hv_aarch64*      BGI
+runtime/host/darwin/gpu_*           BGI
+runtime/host/darwin/instance_shared.* BGI
+runtime/host/darwin/instance_jobs.*  BGI
+runtime/host/darwin/instance.*       BGI
 runtime/host/darwin/*               BG
 runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
+runtime/tools/wasm_sdk.py           VH
+tests/release/*wasm_sdk*            V
 runtime/worker/wasm_*               VH
 runtime/embed/web/*                 H
 runtime/embed/wisp/cloudflare/*     V
@@ -223,13 +237,19 @@ runtime/tools/build_linux.sh        LR
 runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
 runtime/tools/pack_rootfs.py        SMVH
+runtime/tools/trace_report.py       I
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/darwin_*             BG
 runtime/worker/ios_*                G
-runtime/tools/build_macos.sh                    BG
+runtime/tools/build_macos.sh                    BGI
 runtime/tools/build_macos_rosetta.sh      G
 runtime/display/*                   B
 tests/core/*                        EX
+tests/android/test_recording.py     I
+tests/android/record_wait.c         I
+tests/android/boot_kernel.c         I
+tests/android/cold_boot.py          I
+tests/android/*                     L
 tests/cli/*                         E
 tests/arch/*                        X
 tests/windows/*                     WS
@@ -557,10 +577,20 @@ check_D() {
     fi
 }
 
+check_wasm_sdk() {
+    if ! command -v npm >/dev/null || ! node -e 'process.exit(parseInt(process.versions.node, 10) < 22 ? 1 : 0)' 2>/dev/null; then
+        printf '%s\n' 'wasm: no Node 22+ or npm, skipped SDK install and execution'
+        return 0
+    fi
+    ZIG="$zig" sh "$runtime/../tests/release/build_wasm_sdk.sh" dev "$out/V-sdk" &&
+        ZIG="$zig" sh "$runtime/../tests/release/wasm_sdk.sh" dev "$out/V-sdk/vmia-runtime.tar.gz"
+}
+
 check_V() {
     need_zig V || return 0
     if ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" >"$out/V.log" 2>&1 &&
-        ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" >>"$out/V.log" 2>&1; then
+        ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" >>"$out/V.log" 2>&1 &&
+        check_wasm_sdk >>"$out/V.log" 2>&1; then
         grep -E '^(wasm|ir_diff): no ' "$out/V.log" | sed 's/^/    /' || :
         pass V
     else
@@ -797,6 +827,26 @@ check_R() {
     fi
 }
 
+check_darwin_gpu_proxy() {
+    gpu_src=$(runtime_target_sources "$runtime" test-darwin-gpu-proxy) &&
+    gpu_flags=$(runtime_target_cflags "$runtime" test-darwin-gpu-proxy) &&
+    xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$runtime" $gpu_flags $gpu_src \
+        -framework Foundation -framework Metal -o "$out/I.gpu-proxy" &&
+    gpu_guest=$(runtime_target_sources "$runtime" test-darwin-gpu-guest) &&
+    xcrun clang -O2 -Wall -Wextra -Werror -I "$runtime" "$gpu_guest" \
+        -framework CoreFoundation -framework IOKit -o "$out/I.gpu-guest" || return 1
+    "$out/I.gpu-proxy" || {
+        status=$?
+        if [ "$status" = 77 ]; then return 0; fi
+        return "$status"
+    }
+    # Open two independent streams on the same broker, including a fork child.
+    VMIA_DARWIN_HOST_GPU=0 "$darwin_vm" run --engine shadow --egress deny --root /:ro \
+        /bin/sh -c '"$1" & child=$!; "$1" && wait "$child"' check-gpu "$out/I.gpu-guest" &&
+    python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --metal-only &&
+    python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --remote-metal --icon-first
+}
+
 check_I() {
     if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
         skip I "needs Apple Silicon macOS"
@@ -818,16 +868,59 @@ check_I() {
         volume_test=$out/I.volume-attrs
         darwin_vm=$out/I.worker/vmia
         if ! {
-            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_volume_attrs.c" -o "$volume_test" &&
-            "$volume_test" &&
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_volume_attrs.c" -framework CoreFoundation -o "$volume_test" &&
+            volume_native=$(mktemp -d "$out/volume-native.XXXXXX") &&
+            "$volume_test" "$(cd "$volume_native" && pwd -P)" &&
             sh "$runtime/tools/build_macos.sh" "$out/I.worker" &&
-            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test"
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" &&
+            volume_upper=$(mktemp -d "$out/volume-upper.XXXXXX") &&
+            mkdir -p "$volume_upper/System" "$volume_upper/Users/vmia/Desktop" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" /Users/vmia/Desktop &&
+            merged=$(mktemp -d "$out/volume-merged.XXXXXX") &&
+            mkdir -p "$merged/upper/System/Library/cross" "$merged/upper/usr/bin" "$merged/upper/bin" "$merged/mount/dir" &&
+            touch "$merged/upper/bin/.wh.ls" "$merged/upper/usr/bin/.wh..wh..opq" "$merged/upper/usr/bin/upper-only" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$merged/upper" \
+                -v "$merged/mount:/System/Library/cross:ro" "$volume_test" --merged &&
+            mkdir -p "$merged/upper/locked" "$merged/upper/public" &&
+            chmod 700 "$merged/upper/locked" &&
+            chmod 755 "$merged/upper" "$merged/upper/public" &&
+            touch "$merged/upper/locked/child" "$merged/upper/public/child" &&
+            cp "$volume_test" "$merged/upper/volume-test" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$merged/upper" \
+                --user 0:0 /volume-test --set-owner &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$merged/upper" \
+                --user 12345:12345 /volume-test --permissions
         } >"$out/I.volume.log" 2>&1; then
             sed 's/^/    /' "$out/I.volume.log" | tail -n 40
             fail I "Darwin VFS volume attributes"
             return
         fi
         printf '%s\n' '    Darwin VFS volume attributes: passed on macOS and Shadow'
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/perf/darwin_ipc.c" -o "$out/I.ipc" &&
+            "$out/I.ipc" --check >"$out/I.ipc.native" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.ipc" --check >"$out/I.ipc.shadow" &&
+            cmp "$out/I.ipc.native" "$out/I.ipc.shadow"
+        } >"$out/I.ipc.log" 2>&1; then
+            tail -n 40 "$out/I.ipc.log"
+            fail I "Darwin Mach IPC and pipe handoffs"
+            return
+        fi
+        sed 's/^/    /' "$out/I.ipc.shadow"
+        if ! check_darwin_gpu_proxy >"$out/I.gpu-proxy.log" 2>&1; then
+            sed 's/^/    /' "$out/I.gpu-proxy.log" | tail -n 40
+            fail I "Darwin GPU proxy"
+            return
+        fi
+        sed 's/^/    /' "$out/I.gpu-proxy.log"
+        if command -v zig >/dev/null 2>&1; then
+            if ! python3 "$runtime/../tests/android/test_recording.py" "$darwin_vm"; then
+                fail I "VMIA recording on HV"
+                return
+            fi
+        else
+            printf '%s\n' '    HV recording test skipped (needs zig)'
+        fi
         if ! python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm"; then
             fail I "iOS Simulator framebuffer"
             return
@@ -985,18 +1078,20 @@ check_I() {
         else
             printf '%s\n' '    Darwin host display skipped (no local GUI session)'
         fi
-        shared_entry=$out/I.shared-entry
-        if ! {
-            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_shared_entry.c" -o "$shared_entry" &&
-            "$shared_entry" &&
-            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$shared_entry" &&
-            "$darwin_vm" run --engine shadow --egress deny --root /:ro --debug window=chunked:8 --debug window-fork=host "$shared_entry"
-        } >"$out/I.shared-entry.log" 2>&1; then
-            sed 's/^/    /' "$out/I.shared-entry.log" | tail -n 40
-            fail I "Darwin shared memory entry"
-            return
-        fi
-        printf '%s\n' '    Darwin shared memory entry: passed on macOS and both Shadow layouts'
+        for memory_case in shared_entry fixed_remap; do
+            memory_test=$out/I.$memory_case
+            if ! {
+                xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_$memory_case.c" -o "$memory_test" &&
+                "$memory_test" &&
+                "$darwin_vm" run --engine shadow --egress deny --root /:ro "$memory_test" &&
+                "$darwin_vm" run --engine shadow --egress deny --root /:ro --debug window=chunked:8 --debug window-fork=host "$memory_test"
+            } >"$memory_test.log" 2>&1; then
+                sed 's/^/    /' "$memory_test.log" | tail -n 40
+                fail I "Darwin $memory_case"
+                return
+            fi
+            printf '    Darwin %s: passed on macOS and both Shadow layouts\n' "$memory_case"
+        done
         authenticated_load=$out/I.authenticated-load
         if ! {
             xcrun clang -O2 -Wall -Wextra -Werror -march=armv8.3-a "$runtime/../tests/elf-runtime/fixtures/darwin_authenticated_load.c" -o "$authenticated_load" &&

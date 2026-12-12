@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import stat
 import struct
+import sys
 
 
 OWNER_XATTR = 'user.vmia.owner'  # runtime/core/fd/owner.h
@@ -65,16 +66,34 @@ def mapped_room(head, length):
     return (MAPPED_ALIGN, max(length, view)) if view else (1, length)
 
 
+def owner_record(path):
+    if hasattr(os, 'getxattr'):
+        return os.getxattr(path, OWNER_XATTR, follow_symlinks=False)
+    if sys.platform == 'darwin':
+        # macOS Python builds may omit os.getxattr. Darwin's final two
+        # arguments are the position and options (XATTR_NOFOLLOW = 1).
+        import ctypes
+        buf = ctypes.create_string_buffer(24)
+        getxattr = ctypes.CDLL(None).getxattr
+        getxattr.restype = ctypes.c_ssize_t
+        getxattr.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
+                             ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int)
+        size = getxattr(os.fsencode(path), OWNER_XATTR.encode(), buf, len(buf), 0, 1)
+        if size > 0:
+            return buf.raw[:size]
+    return b''
+
+
 def host_owner(path, status):
     """The guest owner of a host file: what the guest recorded (runtime/core/fd/owner.h), else root.
 
     Returns (mode, uid, gid), the mode with the record's permission bits.
     """
     try:
-        record = os.getxattr(path, OWNER_XATTR, follow_symlinks=False)
+        record = owner_record(path)
     except (AttributeError, OSError):
         return status.st_mode, 0, 0
-    if len(record) != 16 or record[0] != 1:
+    if (len(record), record[:1]) not in ((16, b"\x01"), (24, b"\x02")):
         return status.st_mode, 0, 0
     uid, gid, bits = struct.unpack_from('<III', record, 4)
     mode = (status.st_mode & ~0o7777) | (bits & 0o7777) if record[1] & 1 else status.st_mode | (bits & 0o7000)

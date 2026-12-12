@@ -7,8 +7,10 @@
 # beside it rootfs.aot and rootfs.aot.d/, the code made ahead of time of it for this vmia.wasm
 # (tools/aot_wasm_image.sh; refactor/39-aot.md, sections 7 and 10).
 #
-#   sh runtime/tools/build_web.sh [--wisp wss://RELAY/] [--single-file OUT.html] ROOTFS OUT_DIR
+#   sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/] [--single-file OUT.html] ROOTFS OUT_DIR
 #
+# --sdk DIR takes a prebuilt @vmia/runtime installation, skipping Zig and offline AOT.
+# Single-file HTML needs the source build.
 # --wisp names the site's default relay (site.json): the page's guest has a network without
 # ?wisp=, and ?wisp=off turns it off. Without --wisp there is no site.json and no default.
 #
@@ -19,6 +21,7 @@
 # objects go to OUT_DIR/.build, which the page does not use.
 set -eu
 
+sdk=
 relay=
 single_file=
 while [ "$#" -gt 0 ]; do
@@ -32,6 +35,11 @@ while [ "$#" -gt 0 ]; do
                 *) printf 'build_web: --wisp takes a ws:// or wss:// URL, not %s\n' "$relay" >&2; exit 2 ;;
             esac
             ;;
+        --sdk)
+            [ -n "${2:-}" ] || { echo 'build_web: --sdk requires an installed SDK directory' >&2; exit 2; }
+            sdk=$2
+            shift 2
+            ;;
         --single-file)
             [ "$#" -ge 2 ] || { printf '%s\n' 'build_web: --single-file requires an output path' >&2; exit 2; }
             single_file=$2
@@ -41,7 +49,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 if [ "$#" -ne 2 ]; then
-    printf '%s\n' 'usage: sh runtime/tools/build_web.sh [--wisp wss://RELAY/] [--single-file OUT.html] ROOTFS OUT_DIR' >&2
+    printf '%s\n' 'usage: sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/] [--single-file OUT.html] ROOTFS OUT_DIR' >&2
     exit 2
 fi
 rootfs=$1
@@ -53,17 +61,21 @@ mkdir -p "$2"
 out=$(CDPATH= cd -- "$2" && pwd)
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
-sh "$runtime/tools/build_wasm.sh" "$out/.build"
-sh "$runtime/tools/build_wasm.sh" "$out/.build" --mt
-# Without its DWARF (tools/wasm_strip_debug.py): a browser keeps the module's bytes as long as the
-# module; .build/vmia.wasm keeps it for a debugger. Before the code made ahead of time, which is for
-# this vmia.wasm.
-python3 "$runtime/tools/wasm_strip_debug.py" "$out/.build/vmia.wasm" "$out/vmia.wasm"
-python3 "$runtime/tools/wasm_strip_debug.py" "$out/.build/vmia-mt.wasm" "$out/vmia-mt.wasm"
+if [ -n "$sdk" ]; then
+    # Single-file HTML inlines repository JS and the AOT builder embeds this tree's translator.
+    [ -z "$single_file" ] || { echo 'build_web: --single-file requires a source build' >&2; exit 2; }
+    python3 "$runtime/tools/wasm_sdk.py" web "$out" --sdk "$sdk"
+else
+    sh "$runtime/tools/build_wasm.sh" "$out/.build"
+    sh "$runtime/tools/build_wasm.sh" "$out/.build" --mt
+    python3 "$runtime/tools/wasm_sdk.py" web "$out" --build "$out/.build"
+fi
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$rootfs" "$out/rootfs.pack"
 rm -rf "$out/rootfs.aot" "$out/rootfs.aot.d" "$out/rootfs.aot.json"
-if "${NODE:-node}" --version >/dev/null 2>&1; then
+if [ -n "$sdk" ]; then
+    echo 'build_web: using packaged runtime without ahead-of-time images'
+elif "${NODE:-node}" --version >/dev/null 2>&1; then
     sh "$runtime/tools/aot_wasm_image.sh" "$out/vmia.wasm" "$rootfs" "$out/rootfs.pack" >"$out/.build/aot.log" 2>&1 ||
         { cat "$out/.build/aot.log" >&2; exit 1; }
     tail -n 1 "$out/.build/aot.log"
@@ -82,9 +94,7 @@ fi
 cp "$runtime/embed/web/index.html" "$runtime/embed/web/mini_desktop.html" "$runtime/embed/web/page.mjs" "$runtime/embed/web/worker.mjs" \
     "$runtime/embed/web/desktop.mjs" "$runtime/embed/web/screen.mjs" "$runtime/embed/web/keys.mjs" \
     "$runtime/embed/web/gl.mjs" "$runtime/embed/web/webgpu_gl.mjs" "$runtime/embed/web/webgpu_vk.mjs" "$runtime/embed/web/audio.mjs" \
-    "$runtime/embed/web/translator.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/web/workspace_store.mjs" "$runtime/embed/js/vmia.mjs" \
-    "$runtime/embed/js/postcopy.mjs" "$runtime/embed/js/webrtc_postcopy.mjs" \
-    "$runtime/embed/js/mt_worker.mjs" "$runtime/embed/js/net.mjs" "$out/"
+    "$runtime/embed/web/translator.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/web/workspace_store.mjs" "$out/"
 if [ -n "$relay" ]; then
     python3 -c 'import json, sys; print(json.dumps({"wisp": sys.argv[1]}))' "$relay" >"$out/site.json"
 else
@@ -93,8 +103,6 @@ fi
 mkdir -p "$out/probe"
 cp "$runtime/embed/web/probe/index.html" "$runtime/embed/web/probe/probe.mjs" "$runtime/embed/web/probe/worker.mjs" \
     "$out/probe/"
-mkdir -p "$out/wisp"
-cp "$runtime/embed/wisp/client.mjs" "$runtime/embed/wisp/protocol.mjs" "$out/wisp/"
 mkdir -p "$out/vendor/xterm"
 cp "$runtime/third_party/xterm/xterm.mjs" "$runtime/third_party/xterm/xterm.css" \
     "$runtime/third_party/xterm/addon-fit.mjs" "$runtime/third_party/xterm/LICENSE" \

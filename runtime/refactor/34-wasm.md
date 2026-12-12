@@ -611,3 +611,14 @@ errno 这一层挡住了后面所有的错误。
 - ~~每个进程固定 128 MiB 的窗口，大约 30 个进程同时活着就满~~：已改成分页窗口（第 4.0 节），进程只占它映射的块。
 
 2 和 4 都可以先在 Linux 上做和测：执行循环和定时器可以在 Linux worker 里用 `--debug interp` 加 M:1 调度器（`can_block` 为假）跑现有的 `tests/linux`，再搬到 wasm。worker 本身也能在 Linux 上用宿主的编译器编译（`wasm32-x86_64-worker` 的全部单元加一个小的 `main`），开发时就是这样排错的，ASan/UBSan 下跑过验收命令和几条管道。
+
+## 14. JavaScript SDK 与浏览器页面
+
+`runtime/embed/sdk.mjs` 是 Node.js 和浏览器共用的入口。编译好的模块由
+`compileRuntime` 返回，需要单个运行实例时用 `createRuntime`。Wasm、线程 worker 和网络客户端
+都按包内的相对路径加载。根文件系统由调用方提供，SDK 不包含镜像、网页或中继服务。
+
+发布包从同一提交的 `vmia-wasm.tar.gz` 提取两个模块，移除调试段后与 JS 一起打包。
+`build_web.sh --sdk DIR` 使用安装目录内的模块和绑定，跳过依赖源码版本的离线 AOT 和
+单文件内联。源码构建保留这两条路径。检查 V 在 Node.js 22+ 和 npm 可用时离线安装压缩包，
+用两种线程模式各运行同一个 Linux ELF。浏览器交互另由检查 H 覆盖。

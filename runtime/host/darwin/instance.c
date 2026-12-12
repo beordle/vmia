@@ -1,8 +1,10 @@
 #include "instance.h"
+#include "host/posix/record_file.h"
 #include "../posix/ipc.h"
 #include "checkpoint_channel.h"
 #include "instance_control.h"
 #include "instance_jobs.h"
+#include "gpu_ipc.h"
 #include "instance_service.h"
 #include "guest_services.h"
 #include "process.h"
@@ -183,19 +185,64 @@ int instance_stop(const char *control) {
     return transact(control, STOP, -1, NULL, NULL, -1, NULL);
 }
 
+// The private supervisor runs after fork without exec. Keep Metal and its
+// compiler service in the original launcher. Only connection setup crosses
+// this channel, GPU requests use the dedicated worker stream.
+static void *serve_private_gpu(void *context) {
+    int channel = (int)(intptr_t)context;
+    for (;;) {
+        int server = -1;
+        size_t count;
+        unsigned char request, accepted = 0;
+        if (ipc_receive(channel, &request, 1, &server, 1, &count, 0) != 1) break;
+        if (count == 1) {
+            if (request == 1 && !darwin_gpu_server_start(server)) accepted = 1;
+            else close(server);
+        }
+        if (ipc_send(channel, &accepted, 1, NULL, 0, 0)) break;
+    }
+    close(channel);
+    return NULL;
+}
+
 int instance_private_start(PrivateInstance *instance, const char *worker, const RootfsConfig *rootfs,
                            const InstanceSettings *settings) {
     *instance = (PrivateInstance){.supervisor = -1};
     strcpy(instance->directory, "/private/tmp/vmia-run.XXXXXX");
     if (!mkdtemp(instance->directory)) return errno;
     snprintf(instance->control, sizeof(instance->control), "%s/control", instance->directory);
-    pid_t supervisor = fork();
-    if (supervisor < 0) {
+    int gpu[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, gpu)) {
         int error = errno;
         rmdir(instance->directory);
         return error;
     }
-    if (!supervisor) _exit(instance_serve(worker, rootfs, settings, instance->control));
+    pid_t supervisor = -1;
+    if (!fcntl(gpu[0], F_SETFD, FD_CLOEXEC) && !fcntl(gpu[1], F_SETFD, FD_CLOEXEC))
+        supervisor = fork();
+    if (supervisor < 0) {
+        int error = errno;
+        close(gpu[0]);
+        close(gpu[1]);
+        rmdir(instance->directory);
+        return error;
+    }
+    if (!supervisor) {
+        close(gpu[0]);
+        InstanceSettings child = settings ? *settings : (InstanceSettings){0};
+        child.gpu_channel = gpu[1];
+        _exit(instance_serve(worker, rootfs, &child, instance->control));
+    }
+    close(gpu[1]);
+    int error = pthread_create(&instance->gpu_thread, NULL, serve_private_gpu, (void *)(intptr_t)gpu[0]);
+    if (error) {
+        close(gpu[0]);
+        kill(supervisor, SIGTERM);
+        while (waitpid(supervisor, NULL, 0) < 0 && errno == EINTR) {}
+        unlink(instance->control);
+        rmdir(instance->directory);
+        return error;
+    }
     instance->supervisor = supervisor;
     // Ready once its control socket answers; a supervisor that ends first could not start.
     for (;;) {
@@ -206,6 +253,7 @@ int instance_private_start(PrivateInstance *instance, const char *worker, const 
         }
         int status;
         if (waitpid(supervisor, &status, WNOHANG) == supervisor) {
+            pthread_join(instance->gpu_thread, NULL);
             instance->supervisor = -1;
             rmdir(instance->directory);
             return EIO;
@@ -218,6 +266,7 @@ void instance_private_stop(PrivateInstance *instance) {
     if (instance->supervisor > 0) {
         if (transact(instance->control, STOP, -1, NULL, NULL, -1, NULL)) kill(instance->supervisor, SIGTERM);
         while (waitpid(instance->supervisor, NULL, 0) < 0 && errno == EINTR) {}
+        pthread_join(instance->gpu_thread, NULL);
     }
     instance->supervisor = -1;
     unlink(instance->control);
@@ -681,6 +730,15 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
                                       settings && settings->serial ? settings->serial : &no_serial,
                                       settings ? settings->egress : NULL);
     if (error) return failure("start the instance's service", error);
+    service.jobs.gpu_channel = settings ? settings->gpu_channel : 0;
+    if (settings && settings->record) {
+        error = record_file_create(settings->record, settings->record_full, settings->record_tid,
+                                   &service.jobs.record_fd);
+        if (error) {
+            instance_service_destroy(&service);
+            return failure("create instance recording", error);
+        }
+    }
     int has_upper = service.root.count >= 2 && (service.root.mounts[1].flags & ROOTFS_UPPER);
     if (external_darwin_root && !has_upper) {
         instance_service_destroy(&service);
@@ -817,12 +875,12 @@ int instance_boot_darwin(const char *worker, const char *rootfs, const char *con
 }
 
 int instance_boot_darwin_restore(const char *worker, const char *rootfs, const char *control,
-                                 const char *restore_path, int restore_lazy) {
+                                 const char *restore_path, int restore_lazy, const InstanceSettings *settings) {
     RootfsConfig config = {
         .mounts = {{.host = rootfs, .guest = "/", .flags = 0}},
         .count = 1,
         .boot_darwin = 1,
         .external_darwin_root = 1,
     };
-    return instance_serve_ex(worker, &config, NULL, control, restore_path, restore_lazy);
+    return instance_serve_ex(worker, &config, settings, control, restore_path, restore_lazy);
 }

@@ -22,6 +22,7 @@ enum {
     GUEST_SYSV_SHARED = 512,    // a view of a System V IPC shared-memory segment
     GUEST_NO_ACCESS = 1024,    // a reservation whose maximum protection is none
     GUEST_NO_EXEC = 2048,      // a mapped view whose maximum protection excludes execute
+    GUEST_MAY_NOT_SHIFT = 12,   // shifted GUEST_READ/WRITE/EXEC that mprotect cannot add
 };
 
 typedef struct {
@@ -56,6 +57,8 @@ typedef struct GuestMemory {
     GuestRegion *regions;
     size_t region_count;
     GuestRegion stack;
+    GuestAddress start_stack; // the stack pointer published at exec, for /proc/PID/stat
+    uint64_t start_stack_size; // usable size established by the loader
     size_t page_size;
     // Fixed-address ELF pages share one reserved host span at a different address.
     // Other mappings use the same address on both sides.
@@ -122,14 +125,14 @@ typedef struct {
 
 // argc, argv, envp and the auxiliary vector of a new program at the top of `stack`. `cpu` may be
 // NULL: the vector then says nothing about the CPU.
-int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage,
-                        size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
+int guest_initial_stack(const ElfImage *image, GuestMemory *memory, unsigned char *storage,
+                        GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
                         const unsigned char random[16],
                         const char *execfn, size_t argc, char *const argv[],
                         size_t envc, char *const envp[], GuestAddress *sp);
 // The same in `memory`, which holds `stack`, wherever its pieces lie on the host.
-int guest_initial_stack_in(const GuestMemory *memory, const ElfImage *image, GuestRegion stack,
-                           size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
+int guest_initial_stack_in(GuestMemory *memory, const ElfImage *image,
+                           GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
                            const unsigned char random[16],
                            const char *execfn, size_t argc, char *const argv[],
                            size_t envc, char *const envp[], GuestAddress *sp);
@@ -198,7 +201,8 @@ enum {
     TRACE_CAT_PROC = 1u << 4,
     TRACE_CAT_SIG  = 1u << 5,
     TRACE_CAT_SYNC = 1u << 6,
-    TRACE_CAT_ALL  = 0x7fu,
+    TRACE_CAT_BINDER = 1u << 7,
+    TRACE_CAT_ALL  = 0xffu,
 };
 
 struct KernelTask;
@@ -284,7 +288,7 @@ int guest_region_image(const GuestMemory *memory, const GuestRegion *region, uin
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity);
 int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
                              char **cursor, size_t *remaining, size_t *count);
-// The categories of a --trace setting ("all", or a list of fs, net, mem, proc, sig, sync, sys),
+// The categories of a --trace setting ("all", or a list of fs, net, mem, proc, sig, sync, sys, binder),
 // which the worker gives linux_trace_set_mask before any guest thread runs; no trace until then.
 unsigned linux_trace_parse(const char *setting);
 void linux_trace_set_mask(unsigned mask);

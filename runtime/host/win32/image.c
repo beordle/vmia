@@ -210,7 +210,7 @@ int windows_image_build(const WindowsLoader *loader, KernelProgram *program, Win
     if (loader->cpu) cpu = *loader->cpu;
     else if (guest_cpu_model_default(loader->machine, &cpu)) aux = NULL;
     if (aux) guest_cpu_auxv(&cpu, &cpu_aux);
-    if (!error && guest_initial_stack(&program->image, image->memory.stack, stack, image->memory.page_size,
+    if (!error && guest_initial_stack(&program->image, &image->memory, stack,
                                       interpreter_base, image->vdso, aux, random, exec->path, exec->argc,
                                       exec->argv, exec->envc, exec->envp, sp))
         error = -LINUX_E2BIG;
@@ -435,6 +435,7 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 }
 
 int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *file, const uint64_t args[6]) {
+    if (file->ops && file->ops->mmap) return file->ops->mmap(file->metadata, args, map_memfd, image);
     if (kernel_tmpfs_is_memfd(file) || kernel_tmpfs_is_darwin_shm(file))
         return kernel_tmpfs_object_map(file, args, map_memfd, image);
     const void *bytes;

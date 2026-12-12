@@ -33,6 +33,7 @@ int64_t kernel_execve(KernelTask *task, KernelFiles *files, const GuestMemory *m
         error = kernel_exec_end_threads(task, &program);
     }
     if (!error && host->build) error = host->build(context, task, &program);
+    if (!error) error = kernel_files_unshare_table(files);
     if (error) {
         kernel_program_release(&program);
         return error;

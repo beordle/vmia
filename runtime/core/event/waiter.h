@@ -94,7 +94,8 @@ void kernel_wq_forked(KernelWaiterQueue *q);
 void kernel_wq_destroy(KernelWaiterQueue *q);
 void kernel_wq_add(KernelWaiterQueue *q, KernelWaiter *w);
 void kernel_wq_remove(KernelWaiterQueue *q, KernelWaiter *w);
-void kernel_wq_notify(KernelWaiterQueue *q, uint32_t events);
+// Returns how many subscribed waiters were signaled.
+uint32_t kernel_wq_notify(KernelWaiterQueue *q, uint32_t events);
 uint64_t kernel_wq_gen(const KernelWaiterQueue *q, int for_write);
 
 // Optional hooks for releasing outer locks (Level 1..4) while sleeping on a ThreadBlocker.

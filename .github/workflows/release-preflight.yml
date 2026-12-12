@@ -19,6 +19,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  wasm-sdk:
+    # The full release builds its own versioned SDK from the same commit.
+    if: ${{ !inputs.full }}
+    uses: ./.github/workflows/wasm-sdk.yml
+
   linux:
     name: Release baseline (Linux x64)
     runs-on: [self-hosted, Linux, X64, vmia]

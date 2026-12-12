@@ -170,7 +170,7 @@ struct OverlayNode {
     _Atomic uint32_t attaching; // its upper layer is set, or being set
     uint32_t owned;             // layer nodes it releases (not the layers' roots)
     _Atomic unsigned bottom;    // its bottom layer (the root's is found at its first use)
-    _Atomic uint64_t bottom_ino;
+    _Atomic uint64_t bottom_dev, bottom_ino;
     _Atomic uint64_t generation; // kernel_dcache_generation when it was last checked (refresh)
     _Atomic(OverlayPath *) path; // its path in the overlay: "" for the root, else "a/b"
     KernelFsNode layers[KERNEL_OVERLAY_LAYERS_MAX];
@@ -311,6 +311,7 @@ static int root_ready(KernelOverlayFs *fs) {
     }
     // Threads that find it at once find the same, and each publishes it whole: merge last.
     atomic_store_explicit(&root->bottom, bottom, memory_order_relaxed);
+    atomic_store(&root->bottom_dev, status.dev);
     atomic_store(&root->bottom_ino, status.ino);
     atomic_store_explicit(&root->merge, merge | (merge != 1 ? MERGE_BELOW : 0), memory_order_release);
     return 0;
@@ -322,7 +323,7 @@ typedef struct {
     unsigned merge;
     int below;
     unsigned bottom;
-    uint64_t bottom_ino;
+    uint64_t bottom_dev, bottom_ino;
     KernelFsNode layers[KERNEL_OVERLAY_LAYERS_MAX];
     const char *path; // valid while the node is held
 } View;
@@ -339,6 +340,7 @@ static int view_load(KernelOverlayFs *fs, OverlayNode *node, View *out) {
     out->merge = merge & ~(uint32_t)MERGE_BELOW;
     out->below = (merge & MERGE_BELOW) != 0;
     out->bottom = atomic_load_explicit(&node->bottom, memory_order_relaxed);
+    out->bottom_dev = atomic_load(&node->bottom_dev);
     out->bottom_ino = atomic_load(&node->bottom_ino);
     // Only the layers `merge` says it has: the upper one may be being installed (install_upper).
     for (unsigned layer = 0; layer < KERNEL_OVERLAY_LAYERS_MAX; ++layer)
@@ -365,7 +367,7 @@ typedef struct {
     KernelStat status; // its status there
     unsigned merge;
     unsigned bottom;
-    uint64_t bottom_ino;
+    uint64_t bottom_dev, bottom_ino;
     int below;         // a layer under `layer` has the name too: removing it needs a whiteout
     // A directory's node in each layer of `merge`, when they were asked for (`nodes`); the
     // ones in `owned` are released with it.
@@ -389,6 +391,9 @@ static void fill_stat(const KernelOverlayFs *fs, const Found *found, KernelStat 
     out->dev = out->dev_minor = fs->device;
     out->dev_major = 0;
     out->ino = merged_ino(found->bottom, found->bottom_ino);
+    out->file_flags |= KERNEL_FILE_BACKING_ID;
+    out->backing_dev = found->bottom_dev;
+    out->backing_ino = found->bottom_ino;
 }
 
 static KernelNodeId found_id(const KernelOverlayFs *fs, const Found *found) {
@@ -403,6 +408,8 @@ static int lower_in(unsigned merge, unsigned layer) { return (merge >> (layer + 
 enum {
     WANT_NODES = 1, // a directory's nodes in its layers (Found.child)
     WANT_BELOW = 2, // Found.below, for a call that removes the name
+    IDENTITY = 8,   // revalidation compares identity, type and change time only
+    LEAF = 16,      // no child needed on the bottom layer of a metadata walk
     ENTRY = 4,      // resolve: the call works on the name in its directory, even for ""
 };
 
@@ -419,9 +426,13 @@ static int step(KernelOverlayFs *fs, const View *dir, const char *name, unsigned
         int more = lower_in(dir->merge, layer);
         KernelStat status;
         KernelFsNode child = {0};
-        int error = ask(fs, layer, dir->layers[layer], name, &status, flags & WANT_NODES ? &child : NULL);
+        const KernelFsLayer *at = layer_of(fs, layer);
+        int need_node = (flags & WANT_NODES) && (more || !(flags & LEAF));
+        int error = (flags & IDENTITY) && at->ops->lookup_identity
+                        ? at->ops->lookup_identity(at->fs, dir->layers[layer], name, &status, NULL)
+                        : ask(fs, layer, dir->layers[layer], name, &status, need_node ? &child : NULL);
         if (error) {
-            if (layer > 0 && (flags & WANT_NODES) && (error == -LINUX_EPERM || error == -LINUX_EACCES) &&
+            if (layer > 0 && need_node && (error == -LINUX_EPERM || error == -LINUX_EACCES) &&
                 out->layer == 0 && merging)
                 continue;
             if (error != -LINUX_ENOENT && error != -LINUX_ENOTDIR) {
@@ -431,7 +442,7 @@ static int step(KernelOverlayFs *fs, const View *dir, const char *name, unsigned
             if (more) missed |= bit(layer);
             continue;
         }
-        int has_child = (flags & WANT_NODES) && is_directory(&status);
+        int has_child = need_node && is_directory(&status);
         // A whiteout hides the name in its layer and every layer below.
         int hidden = whiteout_device(&status);
         for (unsigned above = 0; !hidden && above < layer; ++above)
@@ -455,6 +466,7 @@ static int step(KernelOverlayFs *fs, const View *dir, const char *name, unsigned
         if (merging) {
             out->merge |= bit(layer);
             out->bottom = layer;
+            out->bottom_dev = status.dev;
             out->bottom_ino = status.ino;
             if (has_child) {
                 out->child[layer] = child;
@@ -471,10 +483,50 @@ static int step(KernelOverlayFs *fs, const View *dir, const char *name, unsigned
     return 0;
 }
 
+// Keep only the current directory's layer handles. step() applies the
+// same whiteout, opacity and bottom-inode rules as the regular walker.
+// Validate every component here as well: this path can come over IPC.
+int kernel_overlayfs_stat_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
+                               const char *path, KernelStat *out) {
+    KernelOverlayFs fs = {.layers = {above, below}, .count = 2, .device = device};
+    View parent = {.merge = bit(0) | bit(1), .layers = {above.root, below.root}};
+    if (has_marker(&fs, 0, above.root, OPAQUE_NAME)) parent.merge = bit(0);
+    Found held = {0};
+    int result = KERNEL_FS_WALK;
+    while (*path) {
+        size_t len = strcspn(path, "/");
+        if (!len || len > KERNEL_NAME_MAX || (len == 1 && path[0] == '.') ||
+            (len == 2 && path[0] == '.' && path[1] == '.')) break;
+        char name[KERNEL_NAME_MAX + 1];
+        memcpy(name, path, len);
+        name[len] = 0;
+        Found next;
+        if (step(&fs, &parent, name, WANT_NODES | (path[len] ? 0 : LEAF), &next)) break;
+        found_release(&fs, &held);
+        held = next;
+        if (held.layer < 0) break;
+        if (!path[len]) {
+            if (is_directory(&held.status) || is_type(&held.status, MODE_REGULAR)) {
+                fill_stat(&fs, &held, out);
+                result = 0;
+            }
+            break;
+        }
+        // The worker runs the full credential check for any other mode.
+        if (!is_directory(&held.status) || (held.status.mode & 0111) != 0111) break;
+        parent.merge = held.merge;
+        memcpy(parent.layers, held.child, sizeof(parent.layers));
+        path += len + 1;
+    }
+    found_release(&fs, &held);
+    return result;
+}
+
 // The directory `dir` itself, as a Found (its nodes borrowed from the view).
 static int found_self(KernelOverlayFs *fs, const View *dir, Found *out) {
     *out = (Found){.layer = (int)top_of(dir->merge), .merge = dir->merge, .bottom = dir->bottom,
-                   .bottom_ino = dir->bottom_ino, .below = dir->below, .nodes = dir->merge};
+                   .bottom_dev = dir->bottom_dev, .bottom_ino = dir->bottom_ino,
+                   .below = dir->below, .nodes = dir->merge};
     memcpy(out->child, dir->layers, sizeof(out->child));
     int error = stat_in(fs, (unsigned)out->layer, dir->layers[out->layer], "", &out->status);
     if (error) return error;
@@ -493,6 +545,7 @@ static OverlayNode *node_from_found(KernelOverlayFs *fs, Found *found, const cha
     atomic_init(&node->refs, 1);
     atomic_init(&node->merge, found->merge | (found->below ? MERGE_BELOW : 0));
     atomic_init(&node->attaching, found->merge & bit(0));
+    atomic_init(&node->bottom_dev, found->bottom_dev);
     atomic_init(&node->bottom_ino, found->bottom_ino);
     atomic_init(&node->generation, generation);
     atomic_init(&node->bottom, found->bottom);
@@ -567,7 +620,7 @@ static int resolve(KernelOverlayFs *fs, KernelFsNode handle, const char *path, u
     }
     at->name = at->name_buffer;
     if (!error) error = join(at->full, at->dir.path, at->name);
-    if (!error) error = step(fs, &at->dir, at->name, flags & (WANT_NODES | WANT_BELOW), found);
+    if (!error) error = step(fs, &at->dir, at->name, flags & (WANT_NODES | WANT_BELOW | IDENTITY), found);
     if (error) where_release(fs, at);
     return error;
 }
@@ -668,10 +721,7 @@ static int list_merged(const KernelOverlayFs *fs, const KernelFsNode *layers, un
             } else if (entry->type == KERNEL_DT_CHR) {
                 KernelStat status;
                 entry->whiteout = !stat_in(fs, layer, layers[layer], entry->name, &status) && whiteout_device(&status);
-            } else if (entry->type != KERNEL_DT_DIR) {
-                continue; // a file's d_ino is its stat's (fill_stat)
             }
-            if (!entry->whiteout) entry->ino = merged_ino(layer, entry->ino);
         }
     }
     if (error) {
@@ -690,6 +740,7 @@ static int list_merged(const KernelOverlayFs *fs, const KernelFsNode *layers, un
             const Entry *below = &out->entries[other];
             if (top.type != KERNEL_DT_DIR || below->whiteout || below->type != KERNEL_DT_DIR) break;
             top.ino = below->ino;
+            top.layer = below->layer;
         }
         for (size_t other = index + 1; other < next; ++other) free(out->entries[other].name);
         if (top.whiteout || !top.name[0]) free(top.name);
@@ -999,6 +1050,13 @@ typedef struct {
 
 static const KernelFileOps directory_ops;
 
+int kernel_overlayfs_directory_id(const GuestFdResource *file, KernelNodeId *out) {
+    if (!file || file->ops != &directory_ops) return 0;
+    const OverlayDir *dir = file->metadata;
+    *out = (KernelNodeId){dir->status.backing_dev, dir->status.backing_ino};
+    return 1;
+}
+
 static int directory_stat(void *object, KernelStat *out) {
     OverlayDir *dir = object;
     View view;
@@ -1013,7 +1071,7 @@ static int directory_stat(void *object, KernelStat *out) {
     return 0;
 }
 
-static int64_t directory_getdents(void *object, void *buffer, size_t capacity) {
+static int64_t read_directory(void *object, void *buffer, size_t capacity, int backing) {
     OverlayDir *dir = object;
     if (dir->open_flags & KOPEN_PATH) return -LINUX_EBADF;
     kernel_mutex_lock(&dir->lock);
@@ -1030,11 +1088,15 @@ static int64_t directory_getdents(void *object, void *buffer, size_t capacity) {
         if (position < 2) {
             KernelStat status;
             directory_stat(dir, &status);
-            record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, status.ino, position + 1,
+            uint64_t ino = backing ? status.backing_ino : status.ino;
+            record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, ino, position + 1,
                                      KERNEL_DT_DIR, position ? ".." : ".");
         } else if ((uint64_t)(position - 2) < dir->listing.count) {
             const Entry *entry = &dir->listing.entries[position - 2];
-            record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, entry->ino, position + 1,
+            uint64_t ino = entry->ino;
+            if (!backing && (entry->type == KERNEL_DT_DIR || entry->type == KERNEL_DT_CHR))
+                ino = merged_ino(entry->layer, ino);
+            record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, ino, position + 1,
                                      entry->type, entry->name);
         } else {
             break;
@@ -1046,6 +1108,15 @@ static int64_t directory_getdents(void *object, void *buffer, size_t capacity) {
     if (error) return error;
     // A buffer too small for even one entry is EINVAL; the end of the directory is 0.
     return !record && !written ? -LINUX_EINVAL : (int64_t)written;
+}
+
+static int64_t directory_getdents(void *object, void *buffer, size_t capacity) {
+    return read_directory(object, buffer, capacity, 0);
+}
+
+int64_t kernel_overlayfs_volume_dirents(const GuestFdResource *file, void *buffer, size_t capacity) {
+    if (file->ops == &directory_ops) return read_directory(file->metadata, buffer, capacity, 1);
+    return file->ops->getdents(file->metadata, buffer, capacity);
 }
 
 static int64_t directory_lseek(void *object, int64_t offset, int whence) {
@@ -1286,7 +1357,7 @@ static int overlay_revalidate(void *instance, KernelFsNode dir, const char *name
     KernelOverlayFs *fs = instance;
     Where at;
     Found found;
-    if (resolve_existing(fs, dir, name, 0, &at, &found)) return 0;
+    if (resolve_existing(fs, dir, name, IDENTITY, &at, &found)) return 0;
     KernelStat now;
     fill_stat(fs, &found, &now);
     done(fs, &at, &found);
@@ -1735,6 +1806,11 @@ void kernel_overlayfs_destroy(KernelOverlayFs *fs) {
     kernel_dcache_forget_fs(fs); // the cache's entries hold nodes of it
     node_free(fs, fs->root_node);
     fs->root_node = NULL;
+}
+
+uint64_t kernel_overlayfs_root_device(const KernelOverlayFs *fs) {
+    const OverlayNode *root = fs->root_node;
+    return atomic_load_explicit(&root->merge, memory_order_acquire) ? atomic_load(&root->bottom_dev) : 0;
 }
 
 KernelFsNode kernel_overlayfs_root(const KernelOverlayFs *fs) {
