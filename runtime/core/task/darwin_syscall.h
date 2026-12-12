@@ -154,6 +154,7 @@ typedef struct {
     void (*entropy)(void *data, size_t size);
     int (*register_signature)(const GuestMemory *memory, int fd, uint64_t address);
     int (*validate_library)(const GuestMemory *memory, int fd, uint64_t address);
+    int64_t (*fsgetpath)(int32_t fsid0, int32_t fsid1, uint64_t objid, char *buf, size_t size);
     int (*immutable_code)(const GuestFdResource *file);
     int (*file_volume)(const GuestFdResource *file, DarwinFileVolume *volume);
     int (*root_device_status)(uint64_t *status);

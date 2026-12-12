@@ -23,6 +23,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/attr.h>
+#include <sys/fsgetpath.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -33,6 +34,12 @@ static int host_mib(const char *name, int *mib, size_t *count) {
 
 static int host_sysctl(const char *name, void *data, size_t *size) {
     return sysctlbyname(name, data, size, NULL, 0) ? -darwin_linux_errno(errno) : 0;
+}
+
+static int64_t host_fsgetpath(int32_t fsid0, int32_t fsid1, uint64_t objid, char *buf, size_t size) {
+    fsid_t fsid = {.val = {fsid0, fsid1}};
+    ssize_t n = fsgetpath(buf, size, &fsid, objid);
+    return n < 0 ? -darwin_linux_errno(errno) : (int64_t)n;
 }
 
 static int host_register_signature(const GuestMemory *memory, int guest_fd, uint64_t address) {
@@ -662,6 +669,7 @@ const DarwinHost darwin_guest_primitives = {
     .entropy = arc4random_buf,
     .register_signature = host_register_signature,
     .validate_library = host_validate_library,
+    .fsgetpath = host_fsgetpath,
     .immutable_code = darwin_host_immutable_code,
     .file_volume = host_file_volume,
     .root_device_status = darwin_guest_root_device_status,

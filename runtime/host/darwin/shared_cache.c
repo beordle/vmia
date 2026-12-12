@@ -47,7 +47,8 @@ static int protected_cache_file(int fd, const struct stat *status,
 
 static int read_cache_header(int fd, const struct stat *status, DarwinCacheFileHeader *header) {
     if (!S_ISREG(status->st_mode) || pread(fd, header, sizeof(*header), 0) != sizeof(*header) ||
-        memcmp(header->magic, "dyld_v1  arm64e", 15)) return 0;
+        (memcmp(header->magic, "dyld_v1  arm64e", 15) &&
+         memcmp(header->magic, "dyld_v1   arm64", 15))) return 0;
     uint64_t file_size = (uint64_t)status->st_size;
     return header->mapping_count && header->mapping_count <= DARWIN_CACHE_MAX_MAPPINGS &&
            header->mapping_offset >= sizeof(*header) && header->mapping_offset <= header->signature_offset &&

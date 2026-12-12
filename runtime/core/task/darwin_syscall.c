@@ -1129,17 +1129,15 @@ static int64_t darwin_mmap(KernelTask *task, GuestSyscall *call) {
     if (flags & ~(uint64_t)(DARWIN_MAP_SHARED | DARWIN_MAP_PRIVATE | DARWIN_MAP_FIXED | DARWIN_MAP_NORESERVE |
                             DARWIN_MAP_NOEXTEND | DARWIN_MAP_HASSEMAPHORE | DARWIN_MAP_NOCACHE | DARWIN_MAP_JIT |
                             DARWIN_MAP_ANON | DARWIN_MAP_RESILIENT_CODESIGN | DARWIN_MAP_RESILIENT_MEDIA |
-                            DARWIN_MAP_TRANSLATED_ALLOW_EXECUTE | DARWIN_MAP_UNIX03))
+                            DARWIN_MAP_TRANSLATED_ALLOW_EXECUTE | DARWIN_MAP_UNIX03 | DARWIN_MAP_TPRO))
         return -LINUX_EINVAL;
     if ((flags & DARWIN_MAP_RESILIENT_CODESIGN) && (call->args[2] & 4)) return -LINUX_EPERM;
     const uint64_t mask = memory->page_size - 1;
     const uint64_t length = call->args[1];
     if (!length || length > SIZE_MAX - mask) return -LINUX_EINVAL;
-    const size_t mapped = (size_t)((length + mask) & ~mask);
-    if ((flags & DARWIN_MAP_FIXED) &&
-        ((call->args[0] & mask) ||
-         guest_memory_prefix(memory, (GuestAddress){call->args[0]}, mapped, 0) != mapped))
+    if ((flags & DARWIN_MAP_FIXED) && (!call->args[0] || (call->args[0] & mask)))
         return -LINUX_EINVAL;
+    if (flags & DARWIN_MAP_TPRO) call->args[2] |= 2; // Shadow virtualizes APRR_EL0; keep TPRO segments writable
     call->args[3] = (flags & (DARWIN_MAP_SHARED | DARWIN_MAP_PRIVATE | DARWIN_MAP_FIXED)) |
                     ((flags & DARWIN_MAP_ANON) ? LINUX_MAP_ANONYMOUS : 0);
     call->number = 222;
@@ -9163,13 +9161,16 @@ static int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[
         return DARWIN_KERN_INVALID_ADDRESS;
     }
 
-    if (number == -14 && ((args[3] & ~UINT64_C(1)) || (args[4] & ~(uint64_t)DARWIN_PROT_ALL)))
-        return DARWIN_KERN_NOT_SUPPORTED;
+    if (number == -14) {
+        if ((args[3] & ~UINT64_C(1)) || (args[4] & ~(uint64_t)(DARWIN_PROT_ALL | 0x10u)))
+            return DARWIN_KERN_NOT_SUPPORTED;
+        if (args[3]) return DARWIN_KERN_SUCCESS; // set_maximum
+    }
     if (!args[2]) return DARWIN_KERN_SUCCESS;
     uint64_t prefix = args[1] & mask;
     if (args[2] > UINT64_MAX - prefix) return DARWIN_KERN_INVALID_ADDRESS;
     call = (GuestSyscall){.number = number == -12 ? 215 : 226,
-                          .args = {args[1] - prefix, args[2] + prefix, args[4]}};
+                          .args = {args[1] - prefix, args[2] + prefix, args[4] & DARWIN_PROT_ALL}};
     int64_t result = kernel_darwin_linux_syscall(task, &call).value;
     if (result == 0) return DARWIN_KERN_SUCCESS;
     return result == -LINUX_EACCES ? DARWIN_KERN_PROTECTION_FAILURE : DARWIN_KERN_INVALID_ADDRESS;
@@ -11801,7 +11802,10 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     case 59: call.number = 221; break;         // execve
     case 73: call.number = 215; break;         // munmap
-    case 74: call.number = 226; break;         // mprotect
+    case 74:                                   // mprotect (strip Darwin VM_PROT_COPY 0x10 on MAP_PRIVATE)
+        call.args[2] &= ~(uint64_t)0x10;
+        call.number = 226;
+        break;
     case 36: result.value = 0; break;            // sync
     case 65: {                                   // msync
         uint64_t df = args[2];
@@ -11830,7 +11834,9 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 92: case 406:                        // fcntl, fcntl_nocancel
         if (call.args[1] == DARWIN_F_GETPATH || call.args[1] == 102 /* F_GETPATH_NOFIRMLINK */) {
             result.value = darwin_getpath(task, memory, call.args);
-        } else if (call.args[1] == DARWIN_F_ADDFILESIGS_RETURN && darwin->register_signature) {
+        } else if ((call.args[1] == DARWIN_F_ADDFILESIGS_RETURN || call.args[1] == 83 /* F_ADDFILESIGS_FOR_DYLD_SIM */ ||
+                    call.args[1] == 61 /* F_ADDFILESIGS */) &&
+                   darwin->register_signature) {
             result.value = darwin->register_signature(memory, (int)call.args[0], call.args[2]);
         } else if (call.args[1] == DARWIN_F_CHECK_LV) {
             result.value = darwin_validate_guest_library(task, darwin, (int)call.args[0], call.args[2]);
@@ -12152,6 +12158,26 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 358: result.value = darwin_set_audit_info(task, args[0], args[1]); break;
     case 331: result.value = 0; break; // __disable_threadsignal
     case 334: case 423: result.value = darwin_semwait_signal(darwin, state, args); break;
+    case 427: { // fsgetpath(buf, bufsize, fsid, objid)
+        if (!darwin->fsgetpath) {
+            result.value = -LINUX_ENOSYS;
+        } else if (!args[0] || !args[1] || !args[2]) {
+            result.value = -LINUX_EINVAL;
+        } else {
+            int32_t fsid[2] = {0, 0};
+            if (guest_copy_in(memory, args[2], fsid, sizeof(fsid))) {
+                result.value = -LINUX_EFAULT;
+            } else {
+                size_t cap = args[1] > 4096 ? 4096 : (size_t)args[1];
+                char path_buf[4096];
+                int64_t n = darwin->fsgetpath(fsid[0], fsid[1], args[3], path_buf, cap);
+                if (n < 0) result.value = n;
+                else if (guest_copy_out(memory, args[0], path_buf, (size_t)n)) result.value = -LINUX_EFAULT;
+                else result.value = n;
+            }
+        }
+        break;
+    }
     case 428: // audit_session_self
         result.value = DARWIN_MACH_PORT_NULL;
         if (state->audit_refs < UINT16_MAX) {
@@ -12240,9 +12266,6 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         }
         break;
     }
-    case 427: // fsgetpath
-        result.value = -LINUX_ENOENT;
-        break;
     case 440: { // memorystatus_control
         uint32_t cmd = (uint32_t)args[0];
         if ((cmd == 8 || cmd == 11 || cmd == 15) && args[3] && args[4] && args[4] <= 256) {
