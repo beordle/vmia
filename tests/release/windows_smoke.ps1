@@ -62,6 +62,9 @@ try {
     if ($LASTEXITCODE -ne 0 -or !($report -match 'MATCH .*pack SHA-256') -or ($report -match '^tick ')) {
         throw "Unexpected mount inventory ($report)"
     }
+    if (!($report -match '^/proc/sys/fs/binfmt_misc binfmt_misc rw INTERNAL')) {
+        throw 'Missing instance binfmt_misc mount'
+    }
     $report
     $missing = @(& $vmia preflight $snapshot)
     if ($LASTEXITCODE -ne 1 -or !($missing -match 'BLOCKED missing target binding')) {

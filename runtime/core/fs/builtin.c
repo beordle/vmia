@@ -65,7 +65,6 @@ int kernel_builtin_mount(KernelBuiltinMounts *vfs, KernelFiles *files) {
     };
     for (size_t i = 0; i < sizeof(mounts) / sizeof(mounts[0]); ++i)
         if ((vfs->mount_flags & mounts[i].flag) && (mounts[i].fs != &vfs->shm || vfs->shm_mounted) &&
-            (mounts[i].ops != &kernel_binfmt_fs_ops || mounts[i].fs != NULL) &&
             !kernel_files_mount(files, mounts[i].prefix, mounts[i].ops, mounts[i].fs, (KernelFsNode){0}, 0))
             return -LINUX_ENOMEM;
     if (vfs->mount_flags & (KERNEL_BUILTIN_IDENTITY | KERNEL_BUILTIN_DEFAULT_HOSTS)) {
@@ -92,6 +91,16 @@ int kernel_builtin_mount(KernelBuiltinMounts *vfs, KernelFiles *files) {
 }
 
 int kernel_builtin_join(KernelBuiltinMounts *vfs, struct Instance *instance) {
+    // Some workers build the table before mapping the shared instance. Reserve the same
+    // mount in both orders and bind its registry here, without moving existing entries.
+    if (!vfs->binfmt && instance && instance->binfmt && vfs->proc.mounts) {
+        const KernelFiles *files = vfs->proc.mounts;
+        vfs->binfmt = instance->binfmt;
+        for (unsigned i = 0; i < files->fs->mount_count; ++i) {
+            KernelMount *mount = &files->fs->mounts[i];
+            if (mount->ops == &kernel_binfmt_fs_ops && !mount->fs) mount->fs = vfs->binfmt;
+        }
+    }
     int error = 0;
     if (vfs->mount_flags & KERNEL_BUILTIN_TMP) error = kernel_tmpfs_attach(&vfs->tmp, instance, "/tmp");
     if (!error && vfs->shm_mounted) error = kernel_tmpfs_attach(&vfs->shm, instance, "/dev/shm");
