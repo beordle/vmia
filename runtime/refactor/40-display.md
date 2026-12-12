@@ -329,6 +329,16 @@ python3 tests/elf-runtime/claude_desktop_frame.py --reject-shell-fallback "$run1
 调用耗时，Helper 创建返回到启动 `disclaimer` 返回用时 4.53 秒，应用报超时。
 这些数据不能保证在持续争用 CPU 时每次都能满足 5 秒期限。未调整应用计时器。
 
+在 `7dd38fc13` 优化末项链接查询和只读打开后，又按同样条件测试三次。
+启动前的一分钟负载分别为 243.82、240.48、235.17。三轮均有离线首帧，
+呈现时间为 13255、15261、12573 毫秒，未见工作进程崩溃报告。三轮首次提取
+全部超时，严格验收 0/3。检查 I 中独立的 Shadow 登录 zsh 用时 2.08 秒。
+
+另一次临时跟踪中，从 Helper 创建返回到启动 `disclaimer` 返回用了 4971 毫秒，
+到 zsh 开始执行为 5038 毫秒。Helper 在 5158 毫秒时退出，zsh 随后还在运行
+`path_helper` 和 `locale`，未见 `env` 启动。这条时间线只对应带跟踪的单次启动，
+不能直接归因于某一个文件操作。
+
 #### 验证离线页按钮
 
 把重试页切到前台，点击一次 Reload。查看 `$run/upper/root/Library/Logs/Claude/main.log`
