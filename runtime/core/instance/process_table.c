@@ -2770,8 +2770,9 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
             (!strcmp(records->darwin_entitlements[slot].identity, "com.apple.opendirectoryd") ||
              !strcmp(records->programs[slot].exe, "/usr/libexec/opendirectoryd"))) {
             result = 1;
-        } else if (!operation && !process->darwin_sandbox && process->darwin_sandbox_permissive) {
-            result = 1;
+        } else if (!process->darwin_sandbox && process->darwin_sandbox_permissive && (!operation || mount_path)) {
+            // An unsupported profile is still present. Its path restrictions are unknown.
+            result = operation ? -LINUX_ENOSYS : 1;
         } else {
             const KernelDarwinSandboxPolicy *policy = process->darwin_sandbox
                 ? &records->darwin_sandbox_policies[process->darwin_sandbox - 1] : NULL;

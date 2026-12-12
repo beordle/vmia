@@ -87,6 +87,19 @@ static void check_admission(void) {
     bytes[16 + 2 * DARWIN_SANDBOX_FILE_CHROOT] = 2;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     CHECK_EQ(darwin_sandbox_path_decision(&profile, DARWIN_SANDBOX_FILE_CHROOT, "/test"), 1);
+    // A resolved path has no sandbox restriction until the target installs a profile.
+    unsigned read_data = darwin_sandbox_path_operation("file-read-data");
+    CHECK_EQ(read_data, DARWIN_SANDBOX_FILE_READ_DATA);
+    CHECK_EQ(darwin_sandbox_query_decision(NULL, 0, DARWIN_SANDBOX_PLATFORM_UNKNOWN,
+        read_data, DARWIN_SANDBOX_PATH, "/test", "/test"), 0);
+    CHECK_EQ(darwin_sandbox_query_decision(NULL, 0, DARWIN_SANDBOX_PLATFORM_UNKNOWN,
+        read_data, DARWIN_SANDBOX_NO_FILTER, "", NULL), -LINUX_ENOSYS);
+    CHECK_EQ(darwin_sandbox_query_decision(bytes, sizeof(bytes), DARWIN_SANDBOX_PLATFORM_UNKNOWN,
+        read_data, DARWIN_SANDBOX_PATH, "/test", "/test"), 0);
+    bytes[16 + 2 * DARWIN_SANDBOX_FILE_READ_DATA] = 2;
+    CHECK_EQ(darwin_sandbox_query_decision(bytes, sizeof(bytes), DARWIN_SANDBOX_PLATFORM_UNKNOWN,
+        read_data, DARWIN_SANDBOX_PATH, "/test", "/test"), 1);
+    bytes[16 + 2 * DARWIN_SANDBOX_FILE_READ_DATA] = 1;
     bytes[16 + 2 * 27] = 2; // The guest has no searchfs syscall.
     bytes[16 + 2 * DARWIN_SANDBOX_SYSV_MSG] = 2;
     bytes[16 + 2 * DARWIN_SANDBOX_SYSV_SEM] = 2;
