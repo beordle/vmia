@@ -9195,8 +9195,13 @@ static int darwin_task_threads(KernelTask *task, uint64_t address, uint32_t loca
         .ports = {.address = (uint64_t)mapped, .deallocate = 1, .pad = MACH_MOVE_SEND, .type = 2, .size = count},
         .ndr = {[4] = 1}, .count = count, .trailer_size = 8,
     };
+    // The mmap syscall released the MM lock before reacquiring the Mach
+    // lock. Keep the region list stable for both copies, including the
+    // writable-range checks, while other threads can run BSD mmap/munmap.
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
     int error = guest_copy_out(memory, (uint64_t)mapped, names, bytes) ||
                 guest_copy_out(memory, address, &reply, sizeof(reply));
+    kernel_lock_release(task);
     if (error) {
         darwin_mach_unmap(task, (uint64_t)mapped, size);
     } else {

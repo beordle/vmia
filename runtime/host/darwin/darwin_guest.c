@@ -1683,11 +1683,19 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
 
 int64_t darwin_guest_map_shared_object(const MmSource *source, uint64_t offset, uint64_t size, unsigned protection) {
     const uint64_t args[6] = {0, size, protection, 1, UINT64_MAX, offset};
+    // Mach and IOSurface imports bypass the mmap syscall dispatcher. They
+    // replace the same region list as mmap/munmap on other guest threads.
+    KernelTask *task = kernel_current;
+    unsigned held = task ? kernel_lock_widen(task, KSYS_LOCK_MM_WRITE) : 0;
+    int64_t mapped;
     if (memory_managed()) {
         MmSpace space = memory_space();
-        return mm_map(&space, args, source);
+        mapped = mm_map(&space, args, source);
+    } else {
+        mapped = map_guest_backing(NULL, args, source);
     }
-    return map_guest_backing(NULL, args, source);
+    if (task) kernel_lock_narrow(task, held);
+    return mapped;
 }
 
 static int64_t map_guest(GuestFdTable *files, const uint64_t args[6]) {
