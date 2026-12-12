@@ -122,7 +122,13 @@ class Authority:
             if head["owner"] == owner and head["phase"] == "retiring" and status == 0:
                 self.db.execute("""INSERT INTO retired SELECT source, attempt FROM receipt
                                    WHERE source=? AND phase='retiring'""", (owner,))
-            elif head["owner"] == owner and head["phase"] == "active":
+            elif head["owner"] == owner and head["phase"] in ("active", "preparing"):
+                # Preparation can outlast the application. Its natural exit must
+                # never turn into a live owner when the receiver cancels.
+                if head["phase"] == "preparing":
+                    self.db.execute("""UPDATE receipt SET phase='cancelled'
+                                       WHERE source=? AND base=? AND phase='preparing'""",
+                                    (owner, head["revision"]))
                 self.db.execute("UPDATE head SET phase='finished'")
         return status
 
@@ -351,6 +357,7 @@ def move(auth, args):
         preparing = time.monotonic_ns()
         instance = auth.receipt(attempt)["target"]
         with prepare(args, args.to, instance, path, head["pack"]) as target:
+            require(auth.receipt(attempt)["phase"] == "preparing", "transfer cancelled during preparation")
             start = time.monotonic_ns()
             with child(cmd) as source:
                 if endpoint:

@@ -55,6 +55,12 @@ def ledger(store):
     require(other.check(1, "active")["owner"] == stale.receipt("move")["target"] == "replacement",
             "stale standby affected grant")
     denied(lambda: other.reserve(0, "old", ""))
+    other.reserve(1, "slow", "")
+    stale.observe_exit("replacement", 0)
+    require(other.check(1, "finished")["owner"] == "replacement"
+            and other.receipt("slow")["phase"] == "cancelled", "exit during preparation lost")
+    denied(lambda: other.bind("slow", "abc"))
+    denied(lambda: other.transition("slow", "preparing", "cancelled"))
 
 
 def exercise(work, vmia, pack):
