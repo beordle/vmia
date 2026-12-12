@@ -79,20 +79,11 @@ DWORD windows_shell_storage(HANDLE directory, WindowsShellStorage *storage) {
         fprintf(stderr, "vmia: derive shell capability (0x%lx)\n", error);
         return error;
     }
-    // Only the launcher can change the DACL. This handle is never inherited.
-    HANDLE handle = ReOpenFile(directory, READ_CONTROL | WRITE_DAC | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS);
-    if (handle == INVALID_HANDLE_VALUE) {
-        error = GetLastError();
-        fprintf(stderr, "vmia: open storage permissions (0x%lx)\n", error);
-        return error;
-    }
     PSECURITY_DESCRIPTOR descriptor = NULL;
     PACL acl = NULL;
-    error = GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &acl, NULL, &descriptor);
+    error = GetSecurityInfo(directory, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &acl, NULL, &descriptor);
     if (error) fprintf(stderr, "vmia: read storage permissions (0x%lx)\n", error);
-    else error = grant(handle, acl, storage->sid);
+    else error = grant(directory, acl, storage->sid);
     LocalFree(descriptor);
-    CloseHandle(handle);
     return error;
 }
