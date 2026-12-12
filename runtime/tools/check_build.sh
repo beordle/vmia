@@ -921,6 +921,8 @@ check_I() {
             mkdir -p "$volume_upper/System" "$volume_upper/Users/vmia/Desktop" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --mount-ids &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --measure-mounts &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --bookmark-volume &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --measure-bookmarks &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" /Users/vmia/Desktop &&
             preboot=/System/Volumes/Preboot &&
             if [ -d "$preboot/Cryptexes" ]; then

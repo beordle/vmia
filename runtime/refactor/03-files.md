@@ -398,6 +398,23 @@ Linux 和内部目录缓存继续使用 overlay 匿名设备及带层号的 inod
 FileIDTree 也能按设备号区分两者。卷能力和标识查询不需要读取剩余空间，
 只有请求容量、块大小或文件计数时才额外调用文件系统的 `statfs`。
 
+Darwin 的卷容量按 `statvfs` 的 `f_frsize` 计算，`f_bsize` 是建议传输大小。
+这两者依次对应 Darwin `statfs` 的 `f_bsize` 和 `f_iosize`。在 4 KiB 分配单元和
+1 MiB 传输大小的原生 APFS 对照中，交换二者会把卷容量放大 256 倍。
+`getattrlist` 与 `fgetattrlist` 使用相同的分配单元，后者接受已打开描述符上的
+`FSOPT_NOFOLLOW`。卷访问模式和标志取自挂载点，允许以卷内普通文件发起查询。
+
+CoreServices 的旧式卷查询还包含对象类型、对象与父对象编号、文字编码和卷签名。
+在 macOS 26.0.1 的 APFS 对照中，前三项在传统记录中占用零值槽，文字编码是
+Mac Unicode，签名为 `0x4244`。请求 `ATTR_CMN_RETURNED_ATTRS` 时，对象槽、
+`ATTR_VOL_INFO` 和 `ATTR_VOL_ENCODINGSUSED` 不在返回掩码内。是否指定
+`FSOPT_PACK_INVAL_ATTRS` 决定后续字段是否前移，报告总长仍包含保留空间。
+这没有给普通文件增加父对象编号支持，也没有声明新的持久标识能力。
+
+检查 I 的 `--bookmark-volume` 核对记录、位图、偏移和块计数，`--measure-bookmarks`
+使用系统 Finder 的 Info.plist 创建并回读文件书签。每轮使用新 URL，排除第一次预热，
+只计创建时间，路径须相同且书签不能过期。调度负载会影响中位数，耗时不用于判断成败。
+
 部分虚拟文件系统在内部使用设备号零。Darwin 通过挂载点路径得到与
 `statfs` 一致的合成设备号，先赋值再对 `getfsstat` 去重，避免 `/dev`、
 `/proc` 等互相覆盖。路径查询在同一次解析中带回挂载点。描述符查询根据资源的

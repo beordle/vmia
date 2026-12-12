@@ -389,9 +389,101 @@ static int measure_mounts(void) {
     return 0;
 }
 
+// CoreServices asks for this legacy volume record while constructing a
+// file bookmark. Missing legacy fields must not shift the capability words.
+static int check_bookmark_volume(void) {
+    struct attrlist query = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_OBJID | ATTR_CMN_PAROBJID |
+                      ATTR_CMN_SCRIPT | ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS,
+        .volattr = ATTR_VOL_INFO | ATTR_VOL_SIGNATURE | ATTR_VOL_SIZE | ATTR_VOL_SPACEAVAIL |
+                   ATTR_VOL_MINALLOCATION | ATTR_VOL_MOUNTFLAGS | ATTR_VOL_ENCODINGSUSED | ATTR_VOL_CAPABILITIES,
+    };
+#pragma pack(push, 4)
+    struct {
+        uint32_t size, device, type;
+        fsobj_id_t object, parent;
+        uint32_t encoding, mode, flags, signature;
+        int64_t total, available, minimum;
+        uint32_t mount_flags;
+        uint64_t encodings;
+        vol_capabilities_attr_t caps;
+    } path, descriptor;
+#pragma pack(pop)
+    _Static_assert(sizeof(path) == 112, "4-byte volume attribute packing");
+    unsigned options = FSOPT_NOFOLLOW | FSOPT_REPORT_FULLSIZE | FSOPT_ATTR_CMN_EXTENDED;
+    int fd = open("/", O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 1;
+    int error = getattrlist("/", &query, &path, sizeof(path), options) ||
+                fgetattrlist(fd, &query, &descriptor, sizeof(descriptor), options);
+    close(fd);
+    struct statfs fs;
+    if (error || statfs("/", &fs) || path.size != sizeof(path) || descriptor.size != sizeof(descriptor) ||
+        !fs.f_bsize || fs.f_iosize < (int64_t)fs.f_bsize || path.minimum != fs.f_bsize ||
+        (uint64_t)path.total != (uint64_t)fs.f_bsize * fs.f_blocks ||
+        path.device != descriptor.device || path.type || path.object.fid_objno || path.parent.fid_objno ||
+        path.encoding != 0x7e || path.signature != 0x4244 || path.encodings != UINT64_MAX ||
+        !path.minimum || !S_ISDIR(path.mode) ||
+        !(path.caps.capabilities[VOL_CAPABILITIES_INTERFACES] & VOL_CAP_INT_ATTRLIST) ||
+        memcmp(&path.caps, &descriptor.caps, sizeof(path.caps))) {
+        fputs("Unexpected CoreServices volume attributes\n", stderr);
+        return 1;
+    }
+    // Common volume attributes describe the volume root even if the
+    // caller names a regular file on that volume.
+    if (getattrlist("/bin/ls", &query, &descriptor, sizeof(descriptor), options) ||
+        descriptor.mode != path.mode || descriptor.flags != path.flags) return 1;
+    query.commonattr |= ATTR_CMN_RETURNED_ATTRS;
+    for (int pack = 0; pack < 2; ++pack) {
+        uint32_t words[(sizeof(path) + sizeof(attribute_set_t)) / sizeof(uint32_t)] = {0};
+        if (getattrlist("/", &query, words, sizeof(words), options | (pack ? FSOPT_PACK_INVAL_ATTRS : 0)) ||
+            words[0] != sizeof(words) ||
+            words[1] != (query.commonattr & ~(ATTR_CMN_OBJTYPE | ATTR_CMN_OBJID | ATTR_CMN_PAROBJID)) ||
+            words[2] != (query.volattr & ~(ATTR_VOL_INFO | ATTR_VOL_ENCODINGSUSED)) ||
+            words[6] != path.device || words[pack ? 12 : 7] != path.encoding ||
+            memcmp(words + (pack ? 25 : 18), &path.caps, sizeof(path.caps))) {
+            fputs("Inconsistent returned volume attribute mask or layout\n", stderr);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Time creation with fresh URLs, then resolve each bookmark outside the
+// timed interval. Only correctness is a pass condition.
+static int measure_bookmarks(void) {
+    static const char path[] = "/System/Library/CoreServices/Finder.app/Contents/Info.plist";
+    enum { COUNT = 7 };
+    uint64_t times[COUNT];
+    for (int i = -1; i < COUNT; ++i) {
+        CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, sizeof(path) - 1, false);
+        if (!url) return 1;
+        uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        CFDataRef data = CFURLCreateBookmarkData(NULL, url, 0, NULL, NULL, NULL);
+        if (i >= 0) times[i] = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+        CFRelease(url);
+        if (!data) return 1;
+        Boolean stale = false;
+        CFURLRef resolved = CFURLCreateByResolvingBookmarkData(NULL, data,
+            kCFURLBookmarkResolutionWithoutUIMask | kCFURLBookmarkResolutionWithoutMountingMask,
+            NULL, NULL, &stale, NULL);
+        CFRelease(data);
+        UInt8 bytes[1024];
+        int valid = resolved && !stale && CFURLGetFileSystemRepresentation(resolved, true, bytes, sizeof(bytes)) &&
+                    !strcmp(path, (const char *)bytes);
+        if (resolved) CFRelease(resolved);
+        if (!valid) return 1;
+    }
+    qsort(times, COUNT, sizeof(times[0]), compare_times);
+    printf("CFURL bookmark creation median %.1f us (%d samples)\n", times[COUNT / 2] / 1000.0, COUNT);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--descendant"))
         return check_descendant(argv[2], argv[3]);
+    if (argc == 2 && !strcmp(argv[1], "--bookmark-volume")) return check_bookmark_volume();
+    if (argc == 2 && !strcmp(argv[1], "--measure-bookmarks")) return measure_bookmarks();
     if (argc == 2 && !strcmp(argv[1], "--measure-mounts")) return measure_mounts();
     if (argc == 2 && !strcmp(argv[1], "--mount-ids")) return check_mount_ids();
     if (argc == 2 && !strcmp(argv[1], "--hidden-volume")) {
