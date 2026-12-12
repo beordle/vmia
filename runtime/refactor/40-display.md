@@ -142,7 +142,10 @@ xcrun clang -O2 -fobjc-arc -DVMIA_APPKIT_SMOKE_EVENTS=1 -DVMIA_APPKIT_SMOKE_ONSC
 ```
 
 `--debug darwin-service-trace` 输出服务、消息编号、传输结果和回复长度。
-`--debug darwin-diag-stderr` 把崩溃和采样报告写到标准错误。
+`--debug darwin-diag-stderr` 把崩溃和采样报告写到 worker 启动时的标准错误。
+在客体第一次执行前保存独立的描述符，客体的 `dup2` 和关闭操作不会改写报告去向。
+检查 I 让客体 zsh 的子进程重定向标准错误后向自己发送 SIGABRT，核对父进程看到
+状态 134，同时启动端收到信号 6 的报告。
 观察到窗口号后仍需检查同一窗口的 `kCGWindowIsOnscreen`。以上自动测试没有覆盖
 真实鼠标事件、异步图形协议回放和其他宿主上的合成器。
 

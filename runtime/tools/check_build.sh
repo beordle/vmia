@@ -1039,6 +1039,17 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin signal return and concurrent wait4: passed on macOS and Shadow'
+        # Only in the guest: a child that redirects stderr must not lose its
+        # diagnostic channel or receive SIGPIPE while reporting SIGABRT.
+        if ! (ulimit -c 0 &&
+              "$darwin_vm" run --engine shadow --egress deny --root /:ro --debug darwin-diag-stderr \
+                  /bin/zsh -fc '/bin/zsh -fc "$1" 2>/dev/null; [[ $? == 134 ]]' zsh 'kill -ABRT $$' \
+                  >"$out/I.diag.out" 2>"$out/I.diag.log" &&
+              grep -q '^=== VMIA DARWIN CRASH sig=6 ' "$out/I.diag.log"); then
+            fail I "Darwin redirected child signal and diagnostics"
+            return
+        fi
+        printf '%s\n' '    Darwin redirected child signal and diagnostics: passed on Shadow'
         if ! python3 "$runtime/../tests/elf-runtime/darwin_shell_env.py" "$darwin_vm" >"$out/I.shell-env.log" 2>&1; then
             tail -n 12 "$out/I.shell-env.log"
             fail I "Darwin login shell environment"

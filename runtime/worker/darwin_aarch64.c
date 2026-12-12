@@ -169,7 +169,8 @@ int darwin_worker_main(const WorkerStart *start) {
         return report("--user is not UID or UID:GID");
     execution.trace = debug_option("shadow-trace") != NULL;
     execution.diagnostic_fd = STDERR_FILENO;
-    if (execution.trace || debug_option("shadow-stats") || getenv("ELFRUN_SYSCALL_STATS") ||
+    if (execution.trace || debug_option("shadow-stats") || debug_option("darwin-diag-stderr") ||
+        getenv("ELFRUN_SYSCALL_STATS") ||
         getenv("ELFRUN_TRACE_PROC") || getenv("ELFRUN_OSLOG_STDERR")) {
         // Guest dup2 and close may replace standard error after a fork.
         int fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);
