@@ -270,7 +270,7 @@ def windows():
     raise RuntimeError("timed out waiting for a controller request") from last_error
 
 
-def exercise(root, program, mode, failovers, recover=False):
+def exercise(root, program, mode, failovers, recover=False, measure_bytes=False):
     import handoff
     store = root / "ledger"
     base = ["--store", store, "--vmia", Path("linux/vmia").absolute(), "--root", PACK]
@@ -359,9 +359,12 @@ def exercise(root, program, mode, failovers, recover=False):
         else:
             check(log == [str(i).encode() for i in range(1, 61)] + [b"VERIFIED"], log)
             print("PASS", program, "60 ordered writes and readback, revisions 0->1->2", flush=True)
+            if measure_bytes and program[0] == "/usr/bin/node":
+                import handoff_bytes
+                handoff_bytes.measure(store, authority, PACK, "codec.so", mode)
 
 
-def test():
+def test(measure_bytes=False):
     python = ["/usr/bin/python3", "-B", "/live_writer.py"]
     node = ["/usr/bin/node", "/live_writer.js"]
     # Repeat the multithreaded workload in both directions. Each run has an
@@ -377,7 +380,7 @@ def test():
             print("Live handoff", program, mode, flush=True)
             try:
                 with tempfile.TemporaryDirectory(dir="/tmp") as work:
-                    exercise(Path(work), program, mode, faults, recover)
+                    exercise(Path(work), program, mode, faults, recover, measure_bytes)
             except Exception:
                 traceback.print_exc()
                 failures.append((program, mode, recover))
@@ -395,4 +398,4 @@ if __name__ == "__main__":
     elif action == "endpoint":
         sys.exit(endpoint(sys.argv[2]))
     elif action == "test":
-        test()
+        test("--measure-bytes" in sys.argv[2:])

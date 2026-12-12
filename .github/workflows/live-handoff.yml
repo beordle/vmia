@@ -2,6 +2,9 @@ name: Live managed handoff
 on:
   workflow_call:
     inputs:
+      measure_bytes:
+        type: boolean
+        default: false
       soak:
         type: boolean
         default: false
@@ -21,6 +24,15 @@ jobs:
           persist-credentials: false
       - name: Build both launchers and a common guest image
         run: sh tests/matrix/live_fixture.sh "$RUNNER_TEMP/live"
+      - name: Build the offline snapshot measurement codec
+        if: inputs.measure_bytes
+        run: |
+          out="$RUNNER_TEMP/live"
+          echo '{ global: snapshot_lz4_compress; snapshot_lz4_decompress; local: *; };' > "$out/exports.map"
+          "${ZIG:-zig}" cc -target x86_64-linux-gnu -shared -O2 -ffunction-sections -fdata-sections -fPIC \
+            -Wl,--gc-sections -Wl,--version-script="$out/exports.map" -Wl,-z,defs -Iruntime -Iruntime/host/posix \
+            runtime/core/snapshot/lazy.c -o "$out/codec.so"
+          cp tests/matrix/handoff_bytes.py "$out/"
       - uses: actions/upload-artifact@v4
         with:
           name: fixture-${{ github.run_attempt }}
@@ -43,7 +55,11 @@ jobs:
       - name: Move live writers to Windows and back
         run: |
           cd "$RUNNER_TEMP/live"
-          timeout 600 python3 public/live_handoff.py test
+          if [ "${{ inputs.measure_bytes }}" = true ]; then
+            PYTHONPATH="$PWD" timeout 600 python3 public/live_handoff.py test --measure-bytes
+          else
+            timeout 600 python3 public/live_handoff.py test
+          fi
       - name: Remove test identity
         if: always()
         run: python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[1]).unlink(missing_ok=True)' "$RUNNER_TEMP/live/key.pem"
