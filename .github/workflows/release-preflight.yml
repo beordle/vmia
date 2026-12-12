@@ -10,6 +10,10 @@ on:
         description: Run only the live Linux-Windows-Linux migration on paired private runners
         type: boolean
         default: false
+      handoff_bytes:
+        description: With live_handoff, measure exact Node.js snapshot reuse after each round trip
+        type: boolean
+        default: false
       handoff_soak:
         description: Run 100 round trips locally on Linux, or across both runners with live_handoff
         type: boolean
@@ -40,6 +44,7 @@ jobs:
     uses: ./.github/workflows/live-handoff.yml
     with:
       soak: ${{ inputs.handoff_soak }}
+      measure_bytes: ${{ inputs.handoff_bytes }}
 
   local-soak:
     if: github.event_name == 'workflow_dispatch' && inputs.handoff_soak && !inputs.live_handoff

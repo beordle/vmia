@@ -237,6 +237,7 @@ tests/leak/*                        K
 tests/net/*                         LN
 tests/matrix/managed_handoff.py     L
 tests/matrix/handoff_soak.py        L
+tests/matrix/handoff_bytes.py       L
 tests/matrix/crash_after_commit.py  L
 tests/matrix/live_*                L
 tests/matrix/counter*               L
