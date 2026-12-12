@@ -224,3 +224,8 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 tests/release/windows_terminal.c 在服务会话里创建两个独立的 ConPTY，分别运行
 run -it 和 exec -it。tests/release/terminal_guest.c 检查三个标准流、按键、UTF-8、
 SIGINT、窗口大小及 SIGWINCH。测试不依赖交互式桌面。
+
+Windows 的 exec 客户端可以来自另一个控制台。terminal.c 将控制台留在客户端，
+只交给 worker 可复制的管道。exec -t 的输入管道按顺序传递按键和窗口大小：
+三个 16 位字段分别为字节数、列数、行数。字节数为零表示调整大小，否则随后是
+最多 1024 字节的输入。输出管道是字节流。普通 exec 和 run 不用这层封装。

@@ -7,6 +7,7 @@
 #include "audio.h"
 #include "audio_devices.h"
 #include "control.h"
+#include "terminal.h"
 #include "broker.h"
 #include "dir_fs.h"
 #include "fork.h"
@@ -959,7 +960,19 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
     HANDLE streams[3] = {input, stdout_h, GetStdHandle(STD_ERROR_HANDLE)};
     char message[CONTROL_MESSAGE_BYTES + 64];
     int32_t status = 0;
+    WindowsTerminal terminal = {0};
+    DWORD terminal_error = spec->tty ? windows_terminal_start(&terminal, streams) : ERROR_SUCCESS;
+    if (terminal_error) {
+        leave_console(&console);
+        free(request);
+        return report("start exec terminal", terminal_error);
+    }
     int result = windows_control_exec_request(state_dir, name, request, size, streams, &status, message, sizeof(message));
+    if (spec->tty) {
+        CloseHandle(streams[0]);
+        CloseHandle(streams[1]);
+        windows_terminal_finish(&terminal);
+    }
     leave_console(&console);
     if (!take_stdin) CloseHandle(input);
     free(request);

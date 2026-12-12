@@ -963,6 +963,7 @@ host/win32/image.c
 host/win32/win_hal.c
 host/win32/fd_events.c
 host/win32/control.c
+host/win32/terminal.c
 host/win32/snapshot.c
 host/win32/instance.c
 host/win32/guest.c

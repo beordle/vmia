@@ -1,4 +1,5 @@
 #include "guest.h"
+#include "terminal.h"
 #include "worker.h"
 #include "memory.h"
 #include "window_memory.h"
@@ -1267,6 +1268,7 @@ typedef struct {
     HANDLE host_out;
     HANDLE in_thread;
     HANDLE out_thread;
+    int relayed;
     volatile LONG stop, discard;
 } WinPtyBridge;
 
@@ -1323,13 +1325,20 @@ static DWORD WINAPI win_pty_out_thread(LPVOID opaque) {
 static DWORD WINAPI win_pty_in_thread(LPVOID opaque) {
     WinPtyBridge *b = opaque;
     const GuestFdResource *r = guest_file_resource(b->master);
-    unsigned char buf[1024];
+    WindowsTerminalInput frame;
     while (!InterlockedCompareExchange(&b->stop, 0, 0)) {
         DWORD got = 0;
-        if (!ReadFile(b->host_in, buf, sizeof(buf), &got, NULL) || got == 0) break;
+        if (b->relayed) {
+            if (!windows_terminal_read(b->host_in, &frame, &b->stop)) break;
+            if (!frame.size) {
+                (void)kernel_pty_resize(r, frame.cols, frame.rows);
+                continue;
+            }
+            got = frame.size;
+        } else if (!ReadFile(b->host_in, frame.data, sizeof(frame.data), &got, NULL) || !got) break;
         size_t off = 0;
         while (off < got && !InterlockedCompareExchange(&b->stop, 0, 0)) {
-            int64_t w = r->ops->write(r->metadata, buf + off, got - off, KOPEN_NONBLOCK);
+            int64_t w = r->ops->write(r->metadata, frame.data + off, got - off, KOPEN_NONBLOCK);
             if (w > 0) off += (size_t)w;
             else if (w == -LINUX_EAGAIN) Sleep(2);
             else return 0;
@@ -1338,25 +1347,15 @@ static DWORD WINAPI win_pty_in_thread(LPVOID opaque) {
     return 0;
 }
 
-// Only the output thread drains the master. Give it time to deliver the final
-// bytes, then cancel a blocked write. Retry cancellation to cover the gap
-// between checking the stop flag and entering synchronous ReadFile/WriteFile.
-static void join_pty_thread(HANDLE thread) {
-    if (!thread) return;
-    do {
-        CancelSynchronousIo(thread);
-    } while (WaitForSingleObject(thread, 10) == WAIT_TIMEOUT);
-    CloseHandle(thread);
-}
-
+// Only the output thread drains the master before the bridge releases it.
 static void win_pty_bridge_flush(void) {
     WinPtyBridge *b = &win_pty_bridge;
     if (!b->master) return;
     InterlockedExchange(&b->stop, 1);
-    join_pty_thread(b->in_thread);
+    windows_terminal_join(b->in_thread);
     if (b->out_thread && WaitForSingleObject(b->out_thread, 500) == WAIT_TIMEOUT)
         InterlockedExchange(&b->discard, 1);
-    join_pty_thread(b->out_thread);
+    windows_terminal_join(b->out_thread);
     guest_file_release(b->master);
     *b = (WinPtyBridge){0};
 }
@@ -1875,6 +1874,7 @@ static int start_outside(WorkerProcess *self, WindowsSnapshotView *view) {
     ControlExec exec;
     if (!request || kernel_control_exec_decode(request, size, &exec)) return reject("the request is not one");
     if (exec.tty) {
+        win_pty_bridge.relayed = 1;
         if (win_pty_bridge_start(task, &self->files, exec.tty_cols, exec.tty_rows))
             return reject("cannot allocate the exec pseudo-terminal");
     } else if (windows_files_install_standard(&self->files, &kernel_block_hooks)) {
