@@ -26,7 +26,14 @@ int main(int argc, char **argv) {
             close(ready[0]);
             if (write(ready[1], "r", 1) != 1) _exit(3);
             close(ready[1]);
-            usleep(1500000);
+            // Keep the peer live through repeated moves regardless of the time
+            // spent frozen. The parent's positioned write must not move our cursor.
+            for (unsigned tries = 0; ; ++tries) {
+                int n = (int)pread(journal, &byte, 1, 64);
+                if (n == 1 && byte == 'R') break;
+                if (n != 0 || tries >= 500) _exit(13);
+                usleep(20000);
+            }
             if (pread(alias, &byte, 1, 3) != 1 || byte != 'F' ||
                 read(alias, &byte, 1) != 1 || byte != 'E' ||
                 fcntl(alias, F_SETFL, O_NONBLOCK) < 0 || write(journal, "C", 1) != 1) _exit(4);
@@ -41,6 +48,7 @@ int main(int argc, char **argv) {
     }
     setvbuf(stdout, NULL, _IONBF, 0);
     for (int i = 1; i <= 12; ++i) {
+        if (child && i == 10 && pwrite(journal, "R", 1, 64) != 1) return 14;
         printf("tick %d\n", i);
         usleep(250000);
     }
