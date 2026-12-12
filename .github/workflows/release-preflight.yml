@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      terminal_only:
+        description: Run just the Windows archive and ConPTY checks
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       full:
@@ -20,6 +25,7 @@ concurrency:
 
 jobs:
   linux:
+    if: ${{ !inputs.terminal_only }}
     name: Release baseline (Linux x64)
     runs-on: [self-hosted, Linux, X64, vmia]
     timeout-minutes: 40
@@ -31,7 +37,7 @@ jobs:
 
   macos:
     name: Release baseline (macOS ARM64)
-    if: inputs.full || vars.VMIA_MACOS_RUNNER == 'true'
+    if: inputs.full || (vars.VMIA_MACOS_RUNNER == 'true' && !inputs.terminal_only)
     runs-on: [self-hosted, macOS, ARM64, vmia]
     timeout-minutes: 40
     steps:
@@ -51,7 +57,7 @@ jobs:
           persist-credentials: false
       - run: sh tests/release/windows_fixture.sh dist/windows-smoke
       - name: Build Windows host unit tests on manual runs
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !inputs.terminal_only
         run: |
           sh tests/windows/run.sh --build-only "$RUNNER_TEMP/windows-tests"
           mkdir -p dist/windows-smoke/tests
@@ -81,8 +87,15 @@ jobs:
         shell: powershell
         run: |
           & (Join-Path $env:RUNNER_TEMP 'vmia-smoke/windows_smoke.ps1')
+      - name: Check interactive run and exec in separate Windows consoles
+        shell: powershell
+        run: |
+          Set-Location (Join-Path $env:RUNNER_TEMP 'vmia-smoke')
+          $env:VMIA_HOME = Join-Path $PWD 'state'
+          .\terminal.exe
+          if ($LASTEXITCODE -ne 0) { throw "ConPTY failed ($LASTEXITCODE)" }
       - name: Run Alpine BusyBox with the default sandbox
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !inputs.terminal_only
         shell: powershell
         run: |
           $work = Join-Path $env:RUNNER_TEMP 'vmia-smoke'
@@ -92,7 +105,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $arch -cne 'x86_64') { throw "Unexpected Alpine result ($LASTEXITCODE) $arch" }
           $arch
       - name: Run Windows host unit tests
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !inputs.terminal_only
         shell: powershell
         run: |
           $tests = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'vmia-smoke/tests/test_*.exe'))

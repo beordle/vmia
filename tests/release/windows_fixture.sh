@@ -13,6 +13,10 @@ cp tests/release/windows_smoke.ps1 "$out/"
 mkdir -p "$build/root/usr/bin"
 "${ZIG:-zig}" cc -target x86_64-linux-musl -O2 -fPIE -static -pie \
     -Wl,-z,max-page-size=4096 tests/matrix/counter.c -o "$build/root/usr/bin/counter"
+"${ZIG:-zig}" cc -target x86_64-linux-musl -O2 -Wall -Wextra -Werror -fPIE -static -pie \
+    -Wl,-z,max-page-size=4096 tests/release/terminal_guest.c -o "$build/root/usr/bin/terminal"
+"${ZIG:-zig}" cc -target x86_64-windows-gnu -std=c11 -O2 -Wall -Wextra -Werror \
+    tests/release/windows_terminal.c -o "$out/terminal.exe"
 # Pack the fixture so the launcher can hand over one read-only file handle.
 # This requires no changes to directory permissions on the Windows host.
 python3 runtime/tools/pack_rootfs.py "$build/root" "$out/counter.pack"
