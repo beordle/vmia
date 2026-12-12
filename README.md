@@ -160,12 +160,14 @@ Per-feature status across all 10 `Host × ISA` targets: **[Capability Matrix](te
 Local development and GitHub Actions share one task graph via [moon](https://moonrepo.dev/) (`moon.yml`):
 
 ```sh
-moon run vmia:release-preflight      # Release baseline and native archive acceptance
+sh tests/release/check_host.sh       # Native archive acceptance and full core suite on Linux
 moon run vmia:check-quick            # layout + core/gles ASan unit tests + JS syntax + guest GLES
 moon run vmia:build-all              # parallel cross-compile of all host targets
 moon run vmia:live-wasm-mixed-node   # dual-arch Wasm E2E (Python 3.12, SQLite, Zstd, CPU/crypto)
 moon run vmia:live-macos             # macOS Apple Silicon suite (shadow + hv + Rosetta + GPU/Audio/GUI/GDB)
 ```
+
+The [self-hosted runners](CONTRIBUTING.md#self-hosted-runners) run preflight on pushes to `main` and manual dispatches. Linux builds a Windows x64 executable and a Linux counter for the optional native Windows smoke test.
 
 Version-tag releases run the full Linux core suite and the Linux x86-64 and Apple Silicon macOS release baselines on the tagged commit. Uploads to wisp.me require those checks and verification of the packaged release archives. A manual run of the release workflow builds and verifies the bundle in GitHub Actions.
 
