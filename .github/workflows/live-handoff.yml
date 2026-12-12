@@ -1,5 +1,10 @@
 name: Live managed handoff
-on: workflow_call
+on:
+  workflow_call:
+    inputs:
+      soak:
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -29,6 +34,12 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/live"
           python3 public/live_handoff.py endpoint ping
+      - name: Run 100 round trips with faults on a single forked guest
+        if: inputs.soak
+        run: |
+          cd "$RUNNER_TEMP/live"
+          trap 'python3 public/live_handoff.py endpoint stop' ERR
+          timeout 900 python3 public/handoff_soak.py linux/vmia public/guest.pack --cpu x86-64-v2 --remote
       - name: Move live writers to Windows and back
         run: |
           cd "$RUNNER_TEMP/live"

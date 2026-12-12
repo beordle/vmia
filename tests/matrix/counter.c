@@ -8,6 +8,14 @@
 #include <errno.h>
 
 int main(int argc, char **argv) {
+    // The controller requests a clean finish only after the last return.
+    // A wall-clock timeout or a fixed tick count cannot prove that every
+    // migration ran the same parent and child.
+    if (argc == 2 && !strcmp(argv[1], "--finish")) {
+        int fd = open("/finish", O_CREAT | O_EXCL | O_WRONLY, 0600);
+        return fd < 0 || close(fd);
+    }
+    int soak = argc == 4 && !strcmp(argv[3], "--soak");
     pid_t child = 0;
     int inherited = -1, independent = -1, journal = -1;
     unsigned char *view = MAP_FAILED;
@@ -15,7 +23,7 @@ int main(int argc, char **argv) {
         // Same inode, two independent opens, and a dup inherited across fork. Only
         // the first description must follow the seek and F_SETFL in the child.
         inherited = open("/usr/bin/counter", O_RDONLY);
-        if (argc == 3 && !strcmp(argv[2], "--shared-image")) {
+        if (argc >= 3 && !strcmp(argv[2], "--shared-image")) {
             view = mmap(NULL, 4096, PROT_READ, MAP_SHARED, inherited, 0);
             if (view == MAP_FAILED || view[0] != 127 ||
                 !mprotect(view, 4096, PROT_WRITE) || errno != EACCES) return 15;
@@ -39,7 +47,7 @@ int main(int argc, char **argv) {
             for (unsigned tries = 0; ; ++tries) {
                 int n = (int)pread(journal, &byte, 1, 64);
                 if (n == 1 && byte == 'R') break;
-                if (n != 0 || tries >= 500) _exit(13);
+                if (n != 0 || tries >= (soak ? 90000u : 500u)) _exit(13);
                 usleep(20000);
             }
             if (pread(alias, &byte, 1, 3) != 1 || byte != 'F' ||
@@ -55,10 +63,29 @@ int main(int argc, char **argv) {
         if (independent < 0) return 8;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
-    for (int i = 1; i <= 12; ++i) {
-        if (child && i == 10 && pwrite(journal, "R", 1, 64) != 1) return 14;
-        printf("tick %d\n", i);
-        usleep(250000);
+    if (soak) {
+        int fd = open("/ticks", O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd < 0 || !child) return 17;
+        int i = 0;
+        while (access("/finish", F_OK)) {
+            if (errno != ENOENT || ++i > 18000) return 18;
+            if (lseek(fd, 0, SEEK_CUR) != (i - 1) * (off_t)sizeof(int) ||
+                write(fd, &i, sizeof(i)) != sizeof(i) || fsync(fd)) return 19;
+            printf("tick %d\n", i);
+            usleep(100000);
+        }
+        if (lseek(fd, 0, SEEK_SET)) return 20;
+        int value;
+        for (int n = 1; n <= i; ++n)
+            if (read(fd, &value, sizeof(value)) != sizeof(value) || value != n) return 21;
+        if (read(fd, &value, sizeof(value)) || close(fd)) return 22;
+        if (pwrite(journal, "R", 1, 64) != 1) return 14;
+    } else {
+        for (int i = 1; i <= 12; ++i) {
+            if (child && i == 10 && pwrite(journal, "R", 1, 64) != 1) return 14;
+            printf("tick %d\n", i);
+            usleep(250000);
+        }
     }
     int status;
     if (child && (waitpid(child, &status, 0) != child || status)) return 6;

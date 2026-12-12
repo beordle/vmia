@@ -132,22 +132,33 @@ class Authority:
 
     def transition(self, attempt, old, new):
         allowed = {("preparing", "cancelled"), ("preparing", "retiring"),
-                   ("retiring", "committed"), ("committed", "granted")}
+                   ("retiring", "committed")}
         require((old, new) in allowed, "invalid transfer")
         with self.transaction():
             cut = self.receipt(attempt)
             require(cut["phase"] == old, "attempt already decided")
-            head = self.check(cut["base"] + (old == "committed"), old)
-            require(head["owner"] == cut["target" if old == "committed" else "source"], "stale lease")
+            head = self.check(cut["base"], old)
+            require(head["owner"] == cut["source"], "stale lease")
             if new == "retiring":
                 require(cut["snapshot"], "unbound snapshot")
             if new == "committed":
                 require(self.retired(cut), "source supervisor did not confirm exit")
                 self.db.execute("UPDATE head SET revision=revision+1,owner=?,endpoint=?",
                                 (cut["target"], cut["endpoint"]))
-            phase = "active" if new in ("cancelled", "granted") else new
+            phase = "active" if new == "cancelled" else new
             self.db.execute("UPDATE head SET phase=?", (phase,))
             self.db.execute("UPDATE receipt SET phase=? WHERE attempt=?", (new, attempt))
+
+    def grant(self, attempt, instance):
+        # A previous READY standby may still be draining after controller loss.
+        # Only the winner can publish its physical name and send G.
+        with self.transaction():
+            cut = self.receipt(attempt)
+            require(cut["phase"] == "committed", "no unspent committed grant")
+            head = self.check(cut["base"] + 1, "committed")
+            require(head["owner"] == cut["target"] and head["endpoint"] == cut["endpoint"], "stale lease")
+            self.db.execute("UPDATE receipt SET target=?, phase='granted' WHERE attempt=?", (instance, attempt))
+            self.db.execute("UPDATE head SET owner=?, phase='active'", (instance,))
 
 
 @contextlib.contextmanager
@@ -261,12 +272,13 @@ def agent(args):
 def activate(auth, args, cut, path, source=None, timing=None):
     endpoint = cut["endpoint"]
     require(digest(path) == cut["snapshot"], "snapshot changed")
-    cmd = [endpoint, "receive"] if endpoint else restore(args, cut["target"], path, cut["snapshot"])
+    instance = cut["target"] if source is not None else token()
+    cmd = [endpoint, "receive"] if endpoint else restore(args, instance, path, cut["snapshot"])
     if timing:
         timing.append(time.monotonic_ns())
     with child(cmd) as target:
         if endpoint:
-            transmit(path, target.stdin, cut["target"], cut["snapshot"])
+            transmit(path, target.stdin, instance, cut["snapshot"])
         expect(target.stdout, b"READY\n")
         if timing:
             timing.extend([time.monotonic_ns(), path.stat().st_size])
@@ -283,8 +295,8 @@ def activate(auth, args, cut, path, source=None, timing=None):
         # After a crash in committed, the target can be staged again. Spend the
         # grant durably BEFORE writing G. Even a lost reply cannot repeat G.
         require(target.poll() is None, "lost committed standby")
-        auth.transition(attempt, "committed", "granted")
-        return auth.observe_exit(cut["target"], run_target(target, timing))
+        auth.grant(attempt, instance)
+        return auth.observe_exit(instance, run_target(target, timing))
 
 
 def move(auth, args):

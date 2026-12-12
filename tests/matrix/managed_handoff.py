@@ -38,7 +38,7 @@ def ledger(store):
     # Lost source acknowledgement leaves neither side eligible for a new grant.
     other = Authority(store)
     denied(lambda: other.transition("move", "preparing", "cancelled"))
-    denied(lambda: other.transition("move", "committed", "granted"))
+    denied(lambda: other.grant("move", cut["target"]))
     denied(lambda: db.transition("move", "retiring", "committed"))
     other.observe_exit("wrong-owner", 0)
     other.observe_exit("a", 125)
@@ -48,8 +48,12 @@ def ledger(store):
     db.db.close()  # lose the reply to commit
     require(other.head()["owner"] == cut["target"], "wrong owner after reopening")
     denied(lambda: other.transition("move", "retiring", "committed"))
-    other.transition("move", "committed", "granted")
-    denied(lambda: Authority(store).transition("move", "committed", "granted"))
+    other.grant("move", "replacement")
+    stale = Authority(store)
+    denied(lambda: stale.grant("move", cut["target"]))
+    stale.observe_exit(cut["target"], 0)
+    require(other.check(1, "active")["owner"] == stale.receipt("move")["target"] == "replacement",
+            "stale standby affected grant")
     denied(lambda: other.reserve(0, "old", ""))
 
 
