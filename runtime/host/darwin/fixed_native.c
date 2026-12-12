@@ -1234,6 +1234,7 @@ static const char *darwin_syscall_name(int64_t number) {
     case 73:  return "munmap";
     case 74:  return "mprotect";
     case 75:  return "madvise";
+    case 78:  return "mincore";
     case 92:  return "fcntl";
     case 197: return "mmap";
     case 202: return "sysctl";

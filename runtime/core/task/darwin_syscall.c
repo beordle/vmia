@@ -1195,6 +1195,33 @@ static int64_t darwin_xattr(KernelTask *task, const GuestMemory *memory, const u
     return kernel_files_operation(task->process->files, memory, operation, request);
 }
 
+// Darwin accepts an unaligned start and reports holes as nonresident. As in mm_mincore,
+// mapped guest pages count as resident regardless of their current access permissions.
+static int darwin_mincore(const GuestMemory *memory, uint64_t address, uint64_t length, uint64_t vector) {
+    enum { INCORE = 1, ANONYMOUS = 0x80 };
+    if (!length) return 0;
+    if (!guest_user_range((GuestAddress){address}, length)) return -LINUX_EINVAL;
+    uint64_t page = memory->page_size, mask = page - 1;
+    uint64_t start = address & ~mask, end = (address + length + mask) & ~mask;
+    uint64_t count = (end - start) / page;
+    if (count > SIZE_MAX || guest_memory_prefix(memory, (GuestAddress){vector}, (size_t)count, GUEST_WRITE) != count)
+        return -LINUX_EFAULT;
+
+    // Fill by region so a large sparse query needs only one pass over the guest mappings.
+    guest_memory_fill(memory, vector, ANONYMOUS, (size_t)count);
+    for (size_t i = 0; i <= memory->region_count; ++i) {
+        const GuestRegion *region = i == memory->region_count ? &memory->stack : &memory->regions[i];
+        uint64_t lo = region->start.value, hi = lo + region->size;
+        if (!region->size || hi <= start || lo >= end) continue;
+        uint64_t first = lo > start ? (lo - start) / page : 0;
+        uint64_t limit = hi < end ? (hi - start + mask) / page : count;
+        int flags = INCORE;
+        if (region == &memory->stack || (region->permissions & GUEST_ANONYMOUS)) flags |= ANONYMOUS;
+        guest_memory_fill(memory, vector + first, flags, (size_t)(limit - first));
+    }
+    return 0;
+}
+
 static int darwin_madvise(const GuestMemory *memory, uint64_t address, uint64_t length, int advice) {
     enum { ZERO_WIRED_PAGES = 6, FREE_REUSABLE = 7, CAN_REUSE = 9, PAGEOUT = 10, MADV_ZERO = 11 };
     // The supported advice only affects reclamation and paging. Keeping the pages
@@ -12507,6 +12534,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     }
     case 75: result.value = darwin_madvise(memory, args[0], args[1], (int)args[2]); break;
+    case 78: result.value = darwin_mincore(memory, args[0], args[1], args[2]); break;
     case 95: case 408: call.number = 82; break; // fsync, fsync_nocancel
     case 131: call.number = 32; break;          // flock
     case 81:                                 // getpgrp
