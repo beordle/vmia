@@ -100,6 +100,11 @@ python3 -B tests/android/cold_boot.py "$vmia" "$rootfs" "$new_report_dir" --runs
 
 启动脚本检测到 32 位 `cameraserver` 时，只在临时副本中把它设为不随服务类自动启动，撤销 `android.hardware.camera` 特性声明，并设置 `config.disable_cameraservice=true`。Android 10 的 [CameraBase](https://android.googlesource.com/platform/frameworks/av/+/android-10.0.0_r1/camera/CameraBase.cpp#113) 和 [CameraManager](https://android.googlesource.com/platform/frameworks/base/+/android-10.0.0_r1/core/java/android/hardware/camera2/CameraManager.java#924) 都读取该属性。两个应用照常接收广播，查询得到零台相机后自行关闭相机入口。这个配置没有实现相机、ARM32 执行或完整媒体栈。
 
+`results.json` 的 `process_start_timeouts` 单列未在期限内向 ActivityManager 报到的进程。
+脚本合并 `am_process_start_timeout` 和 `am_kill` 的 `start timeout` 记录，保留 PID 和进程名。
+可用 `vmia trace timeline boot.vmtrace --pid PID --json` 对照调度和阻塞事件。
+进程可能被重新拉起，这个列表独立于 ANR 和启动通过条件。检查应用启动质量时还需核对后续的 `am_proc_bound`。
+
 `cold_boot.py` 对每轮检查 DropBox 的 `*_anr`、事件日志的 `am_anr` 和 `am_kill` 的 `bg anr` 原因，任一命中即失败。`results.json` 的 `anr` 分开报告 DropBox 计数和日志中去重的进程名。同一事件可同时出现于多个来源。复查时会尝试将客体 `/data/anr/anr_*` 保存到本轮的 `anr.txt`，可配合 [统一跟踪](tracing.md) 的 `--anr` 分析。核对 `guest.log` 中两个接收器的进程启动记录以及 `Finished processing BOOT_COMPLETED for u0`，可以区分广播已处理和观察窗口过短。日志和等待快照都可能被覆盖，空记录本身不能证明广播已完成。
 
 ### 验证 Android 应用联网

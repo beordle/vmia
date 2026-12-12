@@ -35,6 +35,19 @@ def anr_evidence(tags, guest):
     return evidence
 
 
+def process_start_timeouts(guest):
+    # One incident can leave both entries. Retain the PID for trace timeline --pid.
+    incidents = {}
+    for line in guest.splitlines():
+        match = re.search(r"\bam_process_start_timeout\s*:\s*\[\d+,(\d+),\d+,([^,\]]+)\]", line)
+        if not match:
+            match = re.search(r"\bam_kill\s*:\s*\[\d+,(\d+),([^,]+),-?\d+,start timeout\]", line)
+        if match:
+            pid, name = int(match[1]), match[2]
+            incidents[pid, name] = {"pid": pid, "process": name}
+    return list(incidents.values())
+
+
 def sample(vm, state, out, n):
     path = state / "boot.vmtrace"
     if not path.is_file():
@@ -110,7 +123,7 @@ def attempt(args, out):
     result.update(before=before, after=after, ce=read(state / "ce-available"), dropbox=tags,
                   successful_reads=success, queries=len(reads), limits=Counter(limits.values()),
                   dead_system=guest.count("DeadSystemException"), samples=len(waits),
-                  anr=anr_evidence(tags, guest))
+                  anr=anr_evidence(tags, guest), process_start_timeouts=process_start_timeouts(guest))
     if waits:
         info = json.loads(read(waits[-1]))["metadata"]
         result["trace"] = info

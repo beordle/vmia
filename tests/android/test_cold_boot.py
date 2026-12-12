@@ -1,7 +1,7 @@
 """Host-only checks for the evidence retained by ReDroid cold boots."""
 import unittest
 
-from cold_boot import anr_evidence
+from cold_boot import anr_evidence, process_start_timeouts
 
 
 class AnrEvidenceTest(unittest.TestCase):
@@ -17,6 +17,16 @@ class AnrEvidenceTest(unittest.TestCase):
                          {"processes": ["app:worker"]})
         self.assertEqual(anr_evidence({}, "I am_kill : [0,1490,com.android.gallery3d,915,bg anr]"),
                          {"processes": ["com.android.gallery3d"]})
+
+    def test_attach_timeout_is_distinct_from_anr(self):
+        guest = """I am_process_start_timeout: [0,1026,10035,android.process.acore]
+I am_kill : [0,1026,android.process.acore,-10000,start timeout]
+I am_kill : [0,1035,app:service,-10000,start timeout]
+I am_kill : [0,1200,com.android.nfc,0,change com.android.nfc]"""
+        self.assertEqual(process_start_timeouts(guest), [
+            {"pid": 1026, "process": "android.process.acore"},
+            {"pid": 1035, "process": "app:service"}])
+        self.assertEqual(anr_evidence({}, guest), {})
 
     def test_package_change_is_not_an_anr(self):
         self.assertEqual(anr_evidence({"system_server_wtf": 3},
