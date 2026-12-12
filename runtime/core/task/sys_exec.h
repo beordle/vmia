@@ -19,6 +19,7 @@ typedef struct {
     GuestFileDescription *file; // the ELF file open, with a reference
     size_t argc, envc;
     char **argv, **envp; // NULL-terminated, each string malloc'ed
+    uint16_t darwin_release_policy; // active policy slot to release when this image is installed
 } KernelExec;
 
 // From host strings: the first program of a process.

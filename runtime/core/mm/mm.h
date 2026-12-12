@@ -51,6 +51,9 @@ int mm_record_map(GuestMemory *memory, uint64_t start, uint64_t size, unsigned p
 // this process holds (kernel_object_get): the list keeps the hold.
 int mm_record_map_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
                          KernelObjectId object, uint64_t offset);
+// Prepare the region split, replace the host backing, then publish the new shared mapping.
+int mm_replace_shared_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
+                             KernelObjectId object, int (*replace)(void *), void *context);
 // The same for a private mapping the host made of `source`'s file from `source_offset` on (a
 // source's MmHost.map), of program image `object` (none: KernelObjectId 0) from `offset` on: where the
 // host keeps files (MmHost.file_keep), the region names the file too (GuestRegion.file), and a fork
@@ -65,6 +68,8 @@ int mm_record_unmap(GuestMemory *memory, uint64_t start, uint64_t size);
 // mm_record_protect: the tracked bytes of [start, start + size) now have the access bits
 // `access` (GUEST_READ | GUEST_WRITE | GUEST_EXEC); each region keeps its other flags.
 int mm_record_protect(GuestMemory *memory, uint64_t start, uint64_t size, unsigned access);
+// Add restrictions to an existing mapping while preserving its backing and protection.
+int mm_record_restrict(GuestMemory *memory, uint64_t start, uint64_t size, unsigned restrictions);
 
 // The highest address A in [low, high - size] such that [A, A + size) is free and A is a
 // multiple of the page size, or 0 when there is none. low (nonzero), high and size are page

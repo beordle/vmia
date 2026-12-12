@@ -1,6 +1,8 @@
 #include "instance_jobs.h"
+#include "gpu_ipc.h"
 #include "host_abilities.h"
 #include "../posix/ipc.h"
+#include "abi/darwin/iokit.h"
 #include "../posix/dialer_host.h"
 #include "core/net/egress.h"
 #include "core/net/socket_state.h"
@@ -75,7 +77,7 @@ int darwin_child_cpu_times(int broker, pid_t child, DarwinChildCpuTimes *times) 
 }
 
 // Format on the trusted side before the descriptor is offered to any worker.
-static int create_shared(int *fd) {
+static int create_shared(int *fd, int boot_darwin, int external_darwin_root, unsigned sandbox_schema) {
     int64_t handle;
     int error = host_memory_create(sizeof(KernelInstanceShared), &handle);
     if (error) return error;
@@ -84,7 +86,12 @@ static int create_shared(int *fd) {
     KernelLocalInstance *format = shared ? calloc(1, sizeof(*format)) : NULL;
     if (format) {
         error = kernel_local_instance_init(format, shared, 1, NULL, NULL, NULL);
-        if (!error) kernel_local_instance_destroy(format);
+        if (!error) {
+            if (boot_darwin) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
+            if (external_darwin_root) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
+            shared->processes.darwin_sandbox_schema = sandbox_schema;
+            kernel_local_instance_destroy(format);
+        }
         free(format);
     } else if (!error) error = -LINUX_ENOMEM;
     if (shared) host_memory_unmap(shared, sizeof(*shared));
@@ -100,15 +107,21 @@ static void camera_wake(void *context, int64_t host, _Atomic uint32_t *word) {
         os_sync_wake_by_address_all(word, sizeof(*word), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
 }
 
-static void camera_yield(void) { sched_yield(); }
+static void shared_table_yield(void) { sched_yield(); }
 static int member_host(InstanceJobs *jobs, int64_t host) {
     return host == getpid() || kernel_ptable_pid_of_host(&jobs->table, host) != 0;
 }
 
-static int camera_alive(void *context, int64_t host) {
+static int shared_table_alive(void *context, int64_t host) {
     InstanceJobs *jobs = context;
     instance_jobs_reap(jobs);
     return member_host(jobs, host);
+}
+
+static void attach_shared_table(InstanceJobs *jobs, KernelInstanceShared *shared, KernelProcessTable *table) {
+    static const KernelProcessTableHost host = {.yield = shared_table_yield, .alive = shared_table_alive};
+    kernel_ptable_attach(table, &shared->processes, &host, jobs);
+    table->lock_host = getpid();
 }
 
 int instance_jobs_camera(InstanceJobs *jobs, int present) {
@@ -116,7 +129,7 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
     KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
     if (!shared) return ENOMEM;
     static const KernelWakeHost wake_host = {.wake = camera_wake};
-    static const KernelProcessTableHost process_host = {.yield = camera_yield, .alive = camera_alive};
+    static const KernelProcessTableHost process_host = {.yield = shared_table_yield, .alive = shared_table_alive};
     // The supervisor's own view of the instance, for as long as the change takes.
     KernelLocalInstance *view = malloc(sizeof(*view));
     int error = view ? kernel_local_instance_init(view, shared, 0, &process_host, &wake_host, jobs) : -LINUX_ENOMEM;
@@ -133,6 +146,19 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
 
 static void start_dials(InstanceJobs *jobs, const char *egress);
 
+int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int external_darwin_root,
+                                   unsigned sandbox_schema) {
+    if (instance->shared_fd < 0) return EINVAL;
+    KernelInstanceShared *shared = host_memory_map(instance->shared_fd, sizeof(*shared));
+    if (!shared) return ENOMEM;
+    if (boot_darwin) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
+    if (external_darwin_root) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
+    if (getenv("ELFRUN_UNSANDBOXED")) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_UNSANDBOXED;
+    shared->processes.darwin_sandbox_schema = sandbox_schema;
+    host_memory_unmap(shared, sizeof(*shared));
+    return 0;
+}
+
 int instance_jobs_init(InstanceJobs *instance, const char *egress) {
     *instance = (InstanceJobs){.events = kqueue(), .shared_fd = -1};
     if (instance->events < 0) return errno;
@@ -140,7 +166,7 @@ int instance_jobs_init(InstanceJobs *instance, const char *egress) {
     instance->records = calloc(1, sizeof(*instance->records));
     instance->holds = calloc(1, sizeof(*instance->holds));
     if (!instance->records || !instance->holds) return ENOMEM;
-    int error = create_shared(&instance->shared_fd);
+    int error = create_shared(&instance->shared_fd, 0, 0, 0);
     if (error) {
         return error == -LINUX_ENOMEM ? ENOMEM : EIO;
     }
@@ -201,6 +227,123 @@ static const KernelBrokerHost broker_host = {
     .member = broker_member, .take = broker_take, .give = broker_give, .drop = broker_drop,
 };
 
+static void instance_jobs_wake_host_requests(InstanceJobs *jobs, KernelInstanceShared *shared) {
+    static const KernelWakeHost wake_host = {.wake = camera_wake};
+    static const KernelProcessTableHost process_host = {.yield = shared_table_yield, .alive = shared_table_alive};
+    KernelProcessTable table;
+    KernelWake wake;
+    kernel_ptable_attach(&table, &shared->processes, &process_host, jobs);
+    table.lock_host = getpid();
+    kernel_wake_init(&wake, &shared->wake, &table, &wake_host, NULL);
+    kernel_wake_notify(&wake, &shared->events.host_requests, GUEST_EVENT_IN);
+    kernel_wake_destroy(&wake);
+}
+
+void instance_jobs_pointer(InstanceJobs *jobs, uint32_t x, uint32_t y, uint32_t buttons) {
+    if (x > DARWIN_HID_POINTER_AXIS_MAX || y > DARWIN_HID_POINTER_AXIS_MAX ||
+        ((buttons & 0xffu) & ~DARWIN_HID_POINTER_BUTTONS)) return;
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    if (!shared) return;
+    atomic_store(&shared->darwin_pointer, x | ((uint64_t)y << 16) | ((uint64_t)(buttons & 0xffffffu) << 32));
+    atomic_fetch_add_explicit(&shared->channels.activity_seq, 1, memory_order_release);
+    instance_jobs_wake_host_requests(jobs, shared);
+    host_memory_unmap(shared, sizeof(*shared));
+}
+
+void instance_jobs_keyboard(InstanceJobs *jobs, uint64_t report) {
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    if (!shared) return;
+    atomic_store(&shared->darwin_keyboard, report);
+    atomic_fetch_add_explicit(&shared->channels.activity_seq, 1, memory_order_release);
+    instance_jobs_wake_host_requests(jobs, shared);
+    host_memory_unmap(shared, sizeof(*shared));
+}
+
+void instance_jobs_clipboard_set(InstanceJobs *jobs, const char *utf8, uint32_t length) {
+    if (length > KERNEL_DARWIN_CLIPBOARD_MAX) length = KERNEL_DARWIN_CLIPBOARD_MAX;
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    if (!shared) return;
+    KernelProcessTable table;
+    attach_shared_table(jobs, shared, &table);
+    KernelDarwinClipboard *cb = &shared->darwin_clipboard;
+    kernel_ptable_lock_word(&table, &cb->lock);
+    if (length && utf8) memcpy(cb->text, utf8, length);
+    cb->length = length;
+    cb->origin = 1; // host
+    atomic_store(&cb->serial, atomic_load(&cb->serial) + 1);
+    kernel_ptable_unlock_word(&cb->lock);
+    host_memory_unmap(shared, sizeof(*shared));
+}
+
+int instance_jobs_clipboard_get(InstanceJobs *jobs, uint64_t previous, DarwinInstanceClipboardReply *reply,
+                                char *buf, size_t cap) {
+    *reply = (DarwinInstanceClipboardReply){0};
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    if (!shared) { reply->error = ENOMEM; return ENOMEM; }
+    KernelProcessTable table;
+    attach_shared_table(jobs, shared, &table);
+    KernelDarwinClipboard *cb = &shared->darwin_clipboard;
+    kernel_ptable_lock_word(&table, &cb->lock);
+    uint64_t serial = atomic_load(&cb->serial);
+    if (!serial || serial == previous) {
+        reply->error = EAGAIN;
+    } else {
+        uint32_t len = cb->length;
+        if (len > KERNEL_DARWIN_CLIPBOARD_MAX) len = KERNEL_DARWIN_CLIPBOARD_MAX;
+        if (len > cap) len = (uint32_t)cap;
+        if (len && buf) memcpy(buf, cb->text, len);
+        reply->serial = serial;
+        reply->length = len;
+        reply->origin = cb->origin;
+    }
+    kernel_ptable_unlock_word(&cb->lock);
+    host_memory_unmap(shared, sizeof(*shared));
+    return reply->error;
+}
+
+void instance_jobs_display_resize(InstanceJobs *jobs, uint32_t width, uint32_t height, uint32_t scale) {
+    if (width < 320 || width > 7680 || height < 240 || height > 4320) return;
+    if (scale < 1 || scale > 4) scale = 1;
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    if (!shared) return;
+    atomic_store(&shared->darwin_display_mode, (uint64_t)width | ((uint64_t)height << 16) | ((uint64_t)scale << 32));
+    host_memory_unmap(shared, sizeof(*shared));
+}
+
+int instance_jobs_display_frame(InstanceJobs *jobs, uint64_t previous, DarwinInstanceFrame *frame, int *file) {
+    *file = -1;
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    if (!shared) return ENOMEM;
+    KernelProcessTable table;
+    KernelObjects objects;
+    attach_shared_table(jobs, shared, &table);
+    kernel_objects_attach(&objects, &shared->objects, &table);
+
+    // Replacement retires the previous backing. Duplicate the descriptor while the
+    // scanout still owns it so the viewer can map it after we unlock.
+    KernelDarwinScanout *scanout = &shared->darwin_scanout;
+    kernel_ptable_lock_word(&table, &scanout->lock);
+    KernelObjectId surface = scanout->surface;
+    uint64_t serial = ((uint64_t)surface.generation << 32) | surface.index;
+    int error = EAGAIN;
+    if (kernel_object_valid(surface) && serial != previous) {
+        KernelObjectKey key;
+        int64_t handle;
+        if (kernel_object_key(&objects, surface, &key) || key.kind != KERNEL_OBJECT_DARWIN_SURFACE ||
+            kernel_broker_hold_fetch(jobs->holds, &broker_host, jobs, getpid(), (int64_t)key.key[0], 0, &handle)) {
+            error = EIO;
+        } else {
+            *frame = (DarwinInstanceFrame){.serial = serial, .pixel_offset = scanout->pixel_offset,
+                                           .width = scanout->width, .height = scanout->height, .stride = scanout->stride};
+            *file = (int)handle;
+            error = 0;
+        }
+    }
+    kernel_ptable_unlock_word(&scanout->lock);
+    host_memory_unmap(shared, sizeof(*shared));
+    return error;
+}
+
 // ---- Dials ----------------------------------------------------------------------------------------
 
 struct InstanceDials {
@@ -219,7 +362,7 @@ static void dial_done(void *context, const KernelDialEnd *end) {
     int published = 0;
     if (shared) {
         static const KernelWakeHost wake_host = {.wake = camera_wake};
-        static const KernelProcessTableHost process_host = {.yield = camera_yield, .alive = camera_alive};
+        static const KernelProcessTableHost process_host = {.yield = shared_table_yield, .alive = shared_table_alive};
         KernelProcessTable table;
         KernelWake wake;
         kernel_ptable_attach(&table, &shared->processes, &process_host, jobs);
@@ -441,6 +584,7 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         return 0;
     }
     if (request->operation == JOB_INSTANCE_DEATH_EPOCH) {
+        instance_jobs_reap(instance);
         reply->value = (int32_t)instance->death_epoch;
         return 0;
     }
@@ -463,6 +607,11 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         if (!port || port != request->serial_port) return ENOTTY;
         if ((uint32_t)request->argument == KERNEL_TCGETS) return darwin_tty_get_mode(argument, &reply->mode);
         return darwin_serial_control(argument, (uint32_t)request->argument, request->target, &reply->value);
+    }
+    case JOB_GPU_CONNECT: {
+        if (darwin_gpu_server_ensure_listener() != 0) return EIO;
+        reply->value = (int64_t)getpid();
+        return 0;
     }
     default:
         return EINVAL;

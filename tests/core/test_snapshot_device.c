@@ -66,47 +66,59 @@ static int fake_audio_restore(void *ctx, uint16_t format_version, const struct K
     return 0;
 }
 
+static void check_tlv_roundtrip(FakeAudioDev *src, FakeAudioDev *dst, int expected) {
+    SnapshotBuffer buf = {0};
+    SnapshotWriter w;
+    snapshot_writer_init(&w, snapshot_collect, &buf);
+    snapshot_begin(&w, SNAPSHOT_DEVICE, 0);
+    CHECK_EQ(fake_audio_save(src, &w), 0);
+    snapshot_end(&w);
+    CHECK_EQ(snapshot_writer_finish(&w), 0);
+    snapshot_writer_release(&w);
+
+    SnapshotReader reader, body;
+    uint32_t type, flags;
+    int error = snapshot_reader_init(&reader, buf.data, buf.size);
+    CHECK_EQ(error, 0);
+    if (!error) {
+        int next = snapshot_next(&reader, &type, &flags, &body);
+        CHECK_EQ(next, 1);
+        if (next == 1) {
+            CHECK_EQ(type, SNAPSHOT_DEVICE);
+            CHECK_EQ(fake_audio_restore(dst, 1, NULL, NULL, &body), expected);
+        }
+    }
+    free(buf.data);
+}
+
 static void test_tlv_roundtrip_and_unknown_policy(void) {
     FakeAudioDev src = {.rate = 48000, .channels = 2, .label = "pulse0", .emit_unknown_skippable = 1};
-    SnapshotBuffer buf;
-    snapshot_buffer_init(&buf);
-    SnapshotWriter w;
-    snapshot_writer_init(&w, &buf);
-    CHECK_EQ(fake_audio_save(&src, &w), 0);
-
     FakeAudioDev dst = {0};
-    SnapshotReader r = {.data = buf.data, .size = buf.size};
-    CHECK_EQ(fake_audio_restore(&dst, 1, NULL, NULL, &r), 0);
+    check_tlv_roundtrip(&src, &dst, 0);
     CHECK_EQ(dst.restored, 1);
     CHECK_EQ(dst.rate, 48000);
     CHECK_EQ(dst.channels, 2);
     CHECK(strcmp(dst.label, "pulse0") == 0);
-    snapshot_buffer_destroy(&buf);
 
     // Unknown REQUIRED tag must fail fast with -LINUX_ENOTSUP.
     src.emit_unknown_required = 1;
-    snapshot_buffer_init(&buf);
-    snapshot_writer_init(&w, &buf);
-    CHECK_EQ(fake_audio_save(&src, &w), 0);
-    memset(&dst, 0, sizeof(dst));
-    r = (SnapshotReader){.data = buf.data, .size = buf.size};
-    CHECK_EQ(fake_audio_restore(&dst, 1, NULL, NULL, &r), -LINUX_ENOTSUP);
+    dst = (FakeAudioDev){0};
+    check_tlv_roundtrip(&src, &dst, -LINUX_ENOTSUP);
     CHECK_EQ(dst.restored, 0);
-    snapshot_buffer_destroy(&buf);
 }
 
 static void collect_device_sections(const SnapshotBuffer *buf, KernelSnapshotDeviceInbox *inbox) {
-    SnapshotSource src;
-    SnapshotReader base = {.data = buf->data, .size = buf->size};
-    snapshot_source_memory(&src, base.data, base.size);
-    SnapshotStream s;
-    CHECK_EQ(snapshot_open_source(&s, &src), 0);
-    SnapshotSection sec;
-    SnapshotReader body;
-    while (snapshot_next(&s, &sec, &body) > 0) {
-        if (sec.type == SNAPSHOT_DEVICE) CHECK_EQ(kernel_snapshot_device_inbox_push(inbox, &body), 0);
+    SnapshotReader reader, body;
+    int error = snapshot_reader_init(&reader, buf->data, buf->size);
+    CHECK_EQ(error, 0);
+    if (error) return;
+
+    uint32_t type, flags;
+    int next;
+    while ((next = snapshot_next(&reader, &type, &flags, &body)) > 0) {
+        if (type == SNAPSHOT_DEVICE) CHECK_EQ(kernel_snapshot_device_inbox_push(inbox, &body), 0);
     }
-    snapshot_close(&s);
+    CHECK_EQ(next, 0);
 }
 
 static void test_devices_registry_dispatch_and_policies(void) {
@@ -136,12 +148,12 @@ static void test_devices_registry_dispatch_and_policies(void) {
     CHECK_EQ(kernel_snapshot_devices_add(&save_devs, &d_req), 0);
     CHECK_EQ(kernel_snapshot_devices_add(&save_devs, &d_opt), 0);
 
-    SnapshotBuffer buf;
-    snapshot_buffer_init(&buf);
+    SnapshotBuffer buf = {0};
     SnapshotWriter w;
-    snapshot_writer_init(&w, &buf);
+    snapshot_writer_init(&w, snapshot_collect, &buf);
     CHECK_EQ(kernel_snapshot_devices_save(&save_devs, &w), 0);
-    CHECK_EQ(snapshot_finish(&w), 0);
+    CHECK_EQ(snapshot_writer_finish(&w), 0);
+    snapshot_writer_release(&w);
     kernel_snapshot_devices_destroy(&save_devs);
 
     KernelSnapshotDeviceInbox inbox;
@@ -183,7 +195,7 @@ static void test_devices_registry_dispatch_and_policies(void) {
     kernel_snapshot_devices_destroy(&restore_devs);
 
     kernel_snapshot_device_inbox_destroy(&inbox);
-    snapshot_buffer_destroy(&buf);
+    free(buf.data);
 }
 
 static void test_x86_64_wow64_context_roundtrip(void) {

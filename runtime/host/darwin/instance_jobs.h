@@ -4,6 +4,7 @@
 #include "core/instance/process_table.h"
 #include "core/instance/broker.h"
 #include "core/net/dialer.h"
+#include "instance_control.h"
 #include "serial.h"
 #include "tty_mode.h"
 #include <sys/types.h>
@@ -19,6 +20,7 @@ enum DarwinJobOperation {
     JOB_SERIAL_LIST, JOB_SERIAL_OPEN, JOB_SERIAL_IDENTIFY, JOB_SERIAL_CONTROL, JOB_CHECKPOINT_RESTORED,
     JOB_CHECKPOINT_REJECTED, JOB_INSTANCE_HOST_MEMBER, JOB_WAIT_USAGE,
     JOB_INSTANCE_EXIT, JOB_INSTANCE_EXIT_ACK,
+    JOB_GPU_CONNECT,
 };
 enum { JOB_FORK_INHERIT_PARENT = 1 };
 
@@ -83,10 +85,19 @@ void instance_jobs_dial_step(InstanceJobs *jobs, uintptr_t socket);
 // `egress` is the instance's egress setting (core/net/egress.h), whose proxy the service dials through;
 // NULL: no proxy.
 int instance_jobs_init(InstanceJobs *instance, const char *egress);
+int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int external_darwin_root,
+                                   unsigned sandbox_schema);
 void instance_jobs_destroy(InstanceJobs *instance);
 void instance_jobs_reap(InstanceJobs *instance);
 int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest);
 int instance_jobs_camera(InstanceJobs *instance, int present);
+void instance_jobs_pointer(InstanceJobs *instance, uint32_t x, uint32_t y, uint32_t buttons);
+void instance_jobs_keyboard(InstanceJobs *instance, uint64_t report);
+void instance_jobs_clipboard_set(InstanceJobs *instance, const char *utf8, uint32_t length);
+int instance_jobs_clipboard_get(InstanceJobs *instance, uint64_t previous, DarwinInstanceClipboardReply *reply,
+                                char *buf, size_t cap);
+void instance_jobs_display_resize(InstanceJobs *instance, uint32_t width, uint32_t height, uint32_t scale);
+int instance_jobs_display_frame(InstanceJobs *instance, uint64_t previous, DarwinInstanceFrame *frame, int *file);
 void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int reply, int argument);
 void instance_jobs_broker(InstanceJobs *instance, const KernelBrokerRequest *request, int reply, int argument);
 int instance_job_call(int broker, JobRequest request, int argument, JobReply *reply, int *file);

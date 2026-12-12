@@ -64,7 +64,7 @@ typedef struct {
 int guest_window_linear(GuestWindowTables *window, const GuestWindowHost *host, uint64_t size);
 
 // A chunked window of chunks of 2^shift bytes, with the arena [0, arena) (rounded up to a chunk) in
-// one piece. 0, or a negative Linux errno.
+// one piece. Host slots fit in GUEST_WINDOW_HOST_BITS. 0, or a negative Linux errno.
 int guest_window_chunked_init(GuestWindowTables *window, const GuestWindowHost *host, unsigned shift,
                               uint64_t arena);
 

@@ -1,14 +1,12 @@
 # VMIA
 
-**Run unmodified Linux ELF programs anywhere — Linux, macOS, Windows, iOS, browsers (WebAssembly), and 8 MiB ESP32-S3 — with no VM daemon, no container runtime, and no root.**
+VMIA runs supported Linux ELF programs in user space without root or a container runtime. It can save a running workload to a local checkpoint and resume it later.
 
-Checkpoint a supported Linux workload started by VMIA and resume it from a local snapshot. Compatible targets can also load snapshot pages on demand over HTTP `206 Range`.
+**Get VMIA Alpha** from the [download index](https://wisp.me/downloads/) or [GitHub Releases](https://github.com/beordle/vmia/releases). Extract the archive for your host and follow the Quick Start inside it.
 
-Use the **native CLI for trusted programs, root filesystems, and snapshots**. Run untrusted workloads inside a separately configured OS sandbox or VM. See the [security model](SECURITY.md) for native, browser, and relay deployments.
+**Release-tested** on Linux x86-64 and Apple Silicon macOS with matching Linux guests, using Shadow for ELF execution, checkpoint and restore. Linux AArch64, macOS Rosetta, Windows x64 and ARM64, and WebAssembly archives are previews. See [Alpha release support](RELEASE_SUPPORT.md) for what each archive is checked for.
 
-| **1.1×** native CPU | **4.6×** faster `fork+exec` | **~200 ms** browser boot | **1.6 MiB** RAM floor |
-| :---: | :---: | :---: | :---: |
-| Linux x86-64 Shadow JIT | macOS `--engine hv` vs. `/bin/sh` | Unmodified Alpine in Wasm | 64-bit Linux on ESP32-S3 |
+Use the native CLI for trusted programs, root filesystems, and snapshots. Run untrusted workloads inside a separately configured OS sandbox or VM. See the [security model](SECURITY.md).
 
 ```text
                 Unmodified Linux ELF + RootFS (Alpine / Debian / ...)
@@ -45,7 +43,7 @@ Apple HV (M:N)       (VEH lazy pager)           MT (SAB) / no-COOP    (8 MiB PSR
 
 ### 1. Get a native CLI
 
-Use Linux x86-64 or Apple Silicon macOS. If you have a matching [release archive](RELEASE_SUPPORT.md), extract it and change into the directory containing `vmia`. Keep the macOS worker bundle beside the executable.
+On Linux x86-64 or Apple Silicon macOS, extract the matching [Alpha archive](https://wisp.me/downloads/) and change into the directory containing `vmia`. Keep the macOS worker bundle beside the executable.
 
 To build from a repository checkout on Apple Silicon, install the Xcode Command Line Tools and run this block from the checkout.
 
@@ -140,21 +138,6 @@ See the [Cookbook](docs/cookbook.md) for macOS `--engine hv`, guest mount and eg
 
 ---
 
-## Headline Benchmarks
-
-| Environment | Workload | Result | Context |
-| --- | --- | ---: | --- |
-| **Linux x86-64** (`shadow`) | CPU interpreter loop / TCP RTT | **1.1×** / **1.2×** native | SQLite / Python / `git`: 2.2–2.8× native |
-| **macOS M1 Max** (`--engine hv`) | `sh fork+exec ×50` | **119.8 ms** | **4.6× faster** than native macOS `/bin/sh` (553.5 ms) |
-| **Wasm AArch64** (cold JIT) | TabBench `fs-walk` (9,755 × 10) | **1.54s** (**6.88×** native) | Cross-`fork+exec` AOT cache (`unkernel` 7.8×, `CheerpX` 8.9×) |
-| **Wasm AArch64** (cold JIT) | TabBench `gzip` (50 MB) | **14.23s** (**8.18×** native) | `unkernel` 10.0×, `CheerpX` 3.6× |
-| **Wasm AArch64** (cold JIT) | Zstd 1.6.0 (20 MB `-3`) / SQLite 50k | **3.03s** / **2.69s** | 6.6 MB/s pipe in Wasm; bit-exact vs. native |
-| **Wasm x86-64** (cold JIT) | Python 3.12 (5-workload suite) | **5.44s** (`9.94s` wall) | `py-fib30` 1.70s (12.8× native); iOS WebKit safe |
-
-Full tables, methodology, and native baselines: **[docs/benchmarks.md](docs/benchmarks.md)**.
-
----
-
 ## Platform Support
 
 The Alpha release acceptance check exercises Linux x86-64 and Apple Silicon macOS with their matching Linux guests. See [release support and preview artifacts](RELEASE_SUPPORT.md).
@@ -177,11 +160,14 @@ Per-feature status across all 10 `Host × ISA` targets: **[Capability Matrix](te
 Local development and GitHub Actions share one task graph via [moon](https://moonrepo.dev/) (`moon.yml`):
 
 ```sh
+moon run vmia:release-preflight      # Release baseline and native archive acceptance
 moon run vmia:check-quick            # layout + core/gles ASan unit tests + JS syntax + guest GLES
 moon run vmia:build-all              # parallel cross-compile of all host targets
 moon run vmia:live-wasm-mixed-node   # dual-arch Wasm E2E (Python 3.12, SQLite, Zstd, CPU/crypto)
 moon run vmia:live-macos             # macOS Apple Silicon suite (shadow + hv + Rosetta + GPU/Audio/GUI/GDB)
 ```
+
+Version-tag releases run the full Linux core suite and the Linux x86-64 and Apple Silicon macOS release baselines on the tagged commit. Uploads to wisp.me require those checks and verification of the packaged release archives. A manual run of the release workflow builds and verifies the bundle in GitHub Actions.
 
 Conformance & stress testing includes external Linux suites under [tests/external/](tests/external/) (gVisor syscall tests and LTP), Go runtime preemption/stress (`moon run vmia:ci-go`), LeakSanitizer CI, and dual-arch QEMU + Wasm E2E suites.
 

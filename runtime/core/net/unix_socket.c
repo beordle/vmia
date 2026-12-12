@@ -150,6 +150,12 @@ int kernel_unix_file(const GuestFdResource *resource, uint32_t *ref, unsigned *o
     return 1;
 }
 
+int kernel_unix_is_dgram(const GuestFdResource *resource) {
+    if (!resource || resource->ops != &unix_file_ops) return 0;
+    const UnixFile *file = resource->metadata;
+    return file->type == KERNEL_UNIX_DGRAM;
+}
+
 int kernel_unix_file_adopt(KernelUnix *view, uint32_t ref, unsigned open_flags, GuestFdResource *out) {
     return make_file(view, ref, open_flags, out);
 }
@@ -354,8 +360,13 @@ static int receive_parkable(void *context) {
     return 1;
 }
 
-static int64_t receive_transfer(UnixFile *file, Transfer *transfer, int nonblock) {
+static int64_t receive_transfer(UnixFile *file, Transfer *transfer, int nonblock, int socket_call) {
     if (transfer->flags & LINUX_MSG_ERRQUEUE) return -LINUX_EAGAIN; // AF_UNIX has no error queue
+    if (socket_call && file->type == KERNEL_UNIX_DGRAM) {
+        int error = guest_socket_sandbox_inbound();
+        KernelUnixName peer;
+        if (error && kernel_unix_name(file->view, file->ref, 1, &peer)) return error;
+    }
     if (file->type == KERNEL_UNIX_STREAM) {
         int64_t target = 1;
         if (!nonblock) {
@@ -385,7 +396,7 @@ static int nonblocking(const UnixFile *file, unsigned flags) {
 static int64_t unix_read(void *obj, void *buf, size_t len, unsigned open_flags) {
     UnixFile *file = obj;
     Transfer transfer = {.buffer = buf, .total = len};
-    return receive_transfer(file, &transfer, nonblocking(file, open_flags));
+    return receive_transfer(file, &transfer, nonblocking(file, open_flags), 0);
 }
 
 // read and readv write straight into guest memory, as recvmsg does, so that one that took some
@@ -400,7 +411,7 @@ static int unix_read_guest(void *obj, const GuestMemory *memory, const GuestIOVe
     for (size_t index = 0; index < count; ++index) total += (size_t)vectors[index].length;
     UnixFile *file = obj;
     Transfer transfer = {.memory = memory, .vectors = vectors, .count = count, .total = total};
-    *result = receive_transfer(file, &transfer, nonblocking(file, 0));
+    *result = receive_transfer(file, &transfer, nonblocking(file, 0), 0);
     return 1;
 }
 
@@ -667,14 +678,14 @@ static int unix_snapshot_restore(KernelSnapshotRestore *restore, uint32_t versio
     if ((h.state != KERNEL_TRANSPORT_CONNECTED || h.type == KERNEL_UNIX_DGRAM) &&
         (h.name.kind == KERNEL_UNIX_NAME_ABSTRACT || h.name.kind == KERNEL_UNIX_NAME_PATH)) {
         error = kernel_unix_bind(view, new_ref, &h.name);
-        if (error) {
+        if (error && error != -LINUX_EADDRINUSE) {
             kernel_unix_drop(view, new_ref, view->table->self);
             return error;
         }
     }
     if (h.state == KERNEL_TRANSPORT_LISTENING) {
         error = kernel_unix_listen(view, new_ref, (int)h.backlog, &h.credentials);
-        if (error) {
+        if (error && error != -LINUX_EINVAL) {
             kernel_unix_drop(view, new_ref, view->table->self);
             return error;
         }
@@ -914,7 +925,8 @@ static int path_node(const GuestSockets *sockets, Address *address, int make) {
                                     &path);
     if (error) return error;
     KernelStat status;
-    error = kernel_unix_path_node(&path, kernel_files_umask(files), make, &status);
+    error = guest_socket_sandbox_address(make, &path);
+    if (!error) error = kernel_unix_path_node(&path, kernel_files_umask(files), make, &status);
     if (!error) {
         address->name.device = status.dev;
         address->name.inode = status.ino;
@@ -937,7 +949,7 @@ static void path_unmake(const GuestSockets *sockets, const Address *address) {
 // The destination of connect or sendto, found.
 static int target_name(const GuestSockets *sockets, Address *address) {
     if (address->autobind) return -LINUX_EINVAL;
-    return address->abstract ? 0 : path_node(sockets, address, 0);
+    return address->abstract ? guest_socket_sandbox_address(0, NULL) : path_node(sockets, address, 0);
 }
 
 // Writes `name` as a sockaddr_un to (buffer, *length), as accept, getsockname and recvfrom do:
@@ -998,6 +1010,11 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, Instance 
         GuestFileDescription *description = guest_fd_acquire(sockets->files, fds[index]);
         if (!description) {
             error = -LINUX_EBADF;
+            break;
+        }
+        if (guest_file_guard_flags(description) & GUEST_FD_GUARD_SOCKET) {
+            guest_file_release(description);
+            error = -LINUX_EPERM;
             break;
         }
         const GuestFdResource *resource = guest_file_resource(description);
@@ -1435,7 +1452,8 @@ static int64_t receive_message(UnixFile *file, const GuestSockets *sockets, uint
     }
     Transfer transfer = {.memory = sockets->memory, .vectors = vectors, .count = (size_t)message.vector_count,
                          .total = total, .flags = flags, .received = rights, .capacity = capacity};
-    int64_t result = receive_transfer(file, &transfer, nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0));
+    int64_t result = receive_transfer(file, &transfer,
+                                      nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0), 1);
     kernel_call_free(vectors);
     if (result < 0) {
         kernel_call_free(rights);
@@ -1604,6 +1622,10 @@ static int64_t do_bind(UnixFile *file, const GuestSockets *sockets, uint64_t add
     int error = read_address(sockets, address_value, length, &address);
     if (error) return error;
     if (address.unspecified) return -LINUX_EINVAL;
+    if (address.autobind || address.abstract) {
+        error = guest_socket_sandbox_address(1, NULL);
+        if (error) return error;
+    }
     // As Linux: a path's node is made first (EADDRINUSE before EINVAL for a bound socket), and
     // goes again when the bind fails.
     if (address.autobind) {
@@ -1691,7 +1713,8 @@ static int64_t unix_socket_call(void *obj, const struct GuestSockets *sockets, u
         GuestIOVec vector = {.base = {args[1]}, .length = args[2] > INT32_MAX ? INT32_MAX : args[2]};
         Transfer transfer = {.memory = sockets->memory, .vectors = &vector, .count = 1, .total = (size_t)vector.length,
                              .flags = flags};
-        int64_t result = receive_transfer(file, &transfer, nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0));
+        int64_t result = receive_transfer(file, &transfer,
+                                         nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0), 1);
         if (result < 0) return result;
         if (args[4]) {
             int none = transfer.info.from.kind == KERNEL_UNIX_NAME_NONE;

@@ -548,12 +548,14 @@ static int (*fchmod_broker)(int fd, unsigned mode);
 static int (*fchmodat_broker)(int dir, const char *name, unsigned mode);
 static HostOwnerBroker owner_broker;
 static int (*futimens_broker)(int fd, const struct timespec times[2]);
+static ssize_t (*fd_locks_broker)(int fd, char *out, size_t cap);
 
 void host_file_set_caged(int caged) { host_file_caged = caged; }
 void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode)) { fchmod_broker = fn; }
 void host_file_set_fchmodat_broker(int (*fn)(int dir, const char *name, unsigned mode)) { fchmodat_broker = fn; }
 void host_file_set_owner_broker(HostOwnerBroker broker) { owner_broker = broker; }
 void host_file_set_futimens_broker(int (*fn)(int fd, const struct timespec times[2])) { futimens_broker = fn; }
+void host_file_set_fd_locks_broker(ssize_t (*fn)(int fd, char *out, size_t cap)) { fd_locks_broker = fn; }
 
 // No records are kept: --debug test-owner-unsupported (a host file system without attributes, for
 // the tests of what a chown does there), or a caged worker that no broker keeps them for.
@@ -1105,19 +1107,43 @@ static int parse_held_lock(const char *line, KernelHeldLock *lock) {
 static int file_held_locks(void *object, KernelHeldLock *held, size_t capacity) {
 #ifdef __linux__
     HostFile *file = object;
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", file->fd);
-    FILE *info = fopen(path, "re");
-    if (!info) return (int)result_of(-1);
-    char line[256];
-    int count = 0;
-    while (fgets(line, sizeof(line), info)) {
-        KernelHeldLock lock;
-        if (strncmp(line, "lock:", 5) || !parse_held_lock(line, &lock)) continue;
-        if ((size_t)count < capacity) held[count] = lock;
-        ++count;
+    // The descriptor's fdinfo: from the broker for a caged worker, else read here.
+    char text[4096];
+    if (fd_locks_broker) {
+        if (fd_locks_broker(file->fd, text, sizeof(text)) < 0) return (int)result_of(-1);
+    } else {
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", file->fd);
+        int info = open(path, O_RDONLY | O_CLOEXEC);
+        if (info < 0) return (int)result_of(-1);
+        size_t size = 0;
+        int failed = 0;
+        while (size < sizeof(text) - 1) {
+            ssize_t got = read(info, text + size, sizeof(text) - 1 - size);
+            if (got < 0 && errno == EINTR) continue;
+            if (got < 0) failed = errno;
+            if (got <= 0) break;
+            size += (size_t)got;
+        }
+        char extra;
+        int whole = size < sizeof(text) - 1 || read(info, &extra, 1) == 0;
+        close(info);
+        if (failed) return -linux_errno_from_posix(failed);
+        if (!whole) return -LINUX_ENOSPC; // more locks than are read: never a short list
+        text[size] = 0;
     }
-    fclose(info);
+    int count = 0;
+    for (char *line = text; *line;) {
+        char *end = strchr(line, '\n');
+        if (end) *end = 0;
+        KernelHeldLock lock;
+        if (!strncmp(line, "lock:", 5) && parse_held_lock(line, &lock)) {
+            if ((size_t)count < capacity) held[count] = lock;
+            ++count;
+        }
+        if (!end) break;
+        line = end + 1;
+    }
     return count;
 #else
     (void)object, (void)held, (void)capacity;
@@ -1479,6 +1505,19 @@ static int file_backing(void *obj, int64_t *host_file, uint64_t *offset, uint64_
     return 0;
 }
 
+static int64_t file_getxattr(void *obj, const char *name, void *out, size_t size) {
+    const HostFile *file = obj;
+    if (file->fd < 0) return -LINUX_EBADF;
+    if (!name || !*name) return -LINUX_EINVAL;
+    if (!strncmp(name, "user.vmia.", sizeof("user.vmia.") - 1)) return -LINUX_ENODATA;
+#ifdef __APPLE__
+    ssize_t got = fgetxattr(file->fd, name, size ? out : NULL, size, 0, 0);
+#else
+    ssize_t got = fgetxattr(file->fd, name, size ? out : NULL, size);
+#endif
+    return got < 0 ? -linux_errno_from_posix(errno) : (int64_t)got;
+}
+
 const KernelFileOps host_file_ops = {
 #ifdef __linux__
     .reopen = reopen_pipe,
@@ -1509,6 +1548,7 @@ const KernelFileOps host_file_ops = {
     .time_granularity = file_time_granularity,
     .pipe_capacity = file_pipe_capacity,
     .statfs = file_statfs,
+    .getxattr = file_getxattr,
     .fsync = file_fsync,
     .chmod = file_chmod,
     .chown = file_chown,

@@ -1,0 +1,432 @@
+#ifndef VMIA_CORE_DARWIN_SYSCALL_H
+#define VMIA_CORE_DARWIN_SYSCALL_H
+
+#include "core/gpu/gpu.h"
+#include "core/guest.h"
+#include "core/host.h"
+#include "core/host_sync.h"
+#include "core/instance/process_table.h"
+#include "abi/darwin/bootstrap.h"
+#include "abi/darwin/cache.h"
+#include "abi/darwin/iokit.h"
+#include "abi/darwin/wire.h"
+
+struct DarwinSemaphoreWait;
+struct DarwinWorkqueueWait;
+struct DarwinMachPacket;
+struct DarwinMachWait;
+struct KernelChannels;
+struct KernelProcess;
+struct DarwinMutexWait;
+struct DarwinRwlockWait;
+struct DarwinSurface;
+struct DarwinSandboxReference;
+struct MmSource;
+struct KernelThreadBlocker;
+struct SnapshotWriter;
+struct SnapshotReader;
+enum { DARWIN_PORT_PAGE = 64, DARWIN_PORT_PAGES = 256, DARWIN_PORTS = DARWIN_PORT_PAGE * DARWIN_PORT_PAGES,
+       DARWIN_PORT_WORDS = DARWIN_PORTS / 64 };
+enum {
+    DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
+    DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE, DARWIN_PORT_DEAD,
+    DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME, DARWIN_PORT_AUDIT_SESSION, DARWIN_PORT_FILEPORT,
+};
+
+typedef struct {
+    uint64_t pc, sp, tls, registers[6];
+} DarwinThreadStart;
+
+enum { DARWIN_TRACE_RING = 32 };
+
+typedef struct {
+    int64_t number;
+    int64_t ret;
+    int64_t enter_ns;
+    int64_t dur_ns;
+    uint64_t arg0, arg1, pc;
+} DarwinTraceEntry;
+
+typedef struct {
+    uint64_t stack_bottom, pthread;
+    uint64_t workloop;
+    uint32_t self_port, special_reply_port, priority, voucher;
+    unsigned restart_pending, event_manager;
+    // Live diagnostic snapshot & per-thread lock-free syscall flight recorder.
+    int64_t trace_syscall;
+    int64_t trace_enter_ns;
+    uint64_t trace_arg0, trace_arg1, trace_pc, trace_fp;
+    unsigned trace_in_syscall;
+    uint32_t trace_ring_pos;
+    DarwinTraceEntry trace_ring[DARWIN_TRACE_RING];
+    int abi_lock_held;
+    uint8_t cancel_state; // bit 0: canceled, bit 1: cancel disabled
+} DarwinAbiThread;
+
+enum { DARWIN_WORKQ_WORKLOOPS_MAX = 1024 };
+
+typedef struct {
+    uint64_t id;
+    uint64_t dq_addr;
+    unsigned spawning;
+    uint32_t event_count;
+} DarwinWorkloop;
+
+typedef struct {
+    DarwinKevent event;
+    uint64_t workloop;
+    unsigned enabled, pending, dispatching, subscribed_notes;
+    unsigned process_watch;
+    KernelProcessLifecycle lifecycle;
+    struct KernelThreadBlocker *sync_waiter;
+    int64_t timer_deadline_ns;
+    int64_t timer_interval_ns;
+} DarwinWorkqueueEvent;
+
+enum {
+    DARWIN_WORKQ_EVENTS_MAX = 8192,
+    DARWIN_WORKQ_HASH_SIZE = 16384,
+    DARWIN_WORKQ_BITSET_WORDS = DARWIN_WORKQ_EVENTS_MAX / 64,
+};
+
+typedef struct {
+    uint64_t pthread_entry, workqueue_entry;
+    DarwinPthreadRegistration registration;
+    DarwinWorkqueueConfig config;
+    unsigned pthread_size, opened, workers;
+    unsigned memory_pressure_started;
+    uint32_t event_manager_dispatching;
+    uint32_t pending[2][7];
+    struct DarwinWorkqueueWait *idle;
+    DarwinWorkloop workloops[DARWIN_WORKQ_WORKLOOPS_MAX];
+    DarwinWorkqueueEvent events[DARWIN_WORKQ_EVENTS_MAX];
+    size_t event_high_water;
+    uint64_t pending_bits[DARWIN_WORKQ_BITSET_WORDS];
+    uint64_t timer_bits[DARWIN_WORKQ_BITSET_WORDS];
+    uint64_t proc_watch_bits[DARWIN_WORKQ_BITSET_WORDS];
+    uint64_t fd_watch_bits[DARWIN_WORKQ_BITSET_WORDS];
+    uint16_t event_hash[DARWIN_WORKQ_HASH_SIZE]; // 0 = empty, idx + 1 = events[idx]
+    uint16_t mach_hash[DARWIN_WORKQ_HASH_SIZE];  // 0 = empty, idx + 1 = EVFILT_MACHPORT events[idx]
+    uint16_t free_slots[DARWIN_WORKQ_EVENTS_MAX];
+    uint16_t free_count;
+} DarwinWorkqueue;
+
+typedef struct {
+    int32_t type, fd, flags_or_target;
+    uint16_t mode;
+    char path[1024];
+} DarwinSpawnFileAction;
+
+typedef struct {
+    uint32_t channel;
+    int cleared;
+} DarwinBootstrapPort;
+
+typedef struct {
+    uint64_t exec[6];
+    KernelDarwinCoalitionMembership coalitions;
+    DarwinBootstrapPort bootstrap;
+    uint32_t registered_channels[3];
+    uint32_t registered_count;
+    int set_bootstrap, set_registered, set_exec, disclaim_responsibility;
+    uint16_t flags;
+    uint32_t default_signals, signal_mask;
+    int32_t pgroup, audit_session;
+    int set_uid, set_gid, set_groups, set_login;
+    uint32_t uid, gid, ngroups, groups[16];
+    char login[KERNEL_DARWIN_LOGIN_BYTES];
+    uint32_t file_count;
+    DarwinSpawnFileAction *files;
+} DarwinSpawnRequest;
+
+typedef struct {
+    uint32_t mount_flags, volume_format, volume_format_valid;
+    uint64_t extended_flags;
+} DarwinFileVolume;
+
+enum {
+    DARWIN_SERVICE_FLAG_NONE = 0,
+    DARWIN_SERVICE_FLAG_WRITABLE_MEM = 1u << 0, // memory entries returned by this service may map RW
+    DARWIN_SERVICE_FLAG_GRAPHICS = 1u << 1,     // graphics-capable external service
+};
+
+typedef struct {
+    int64_t (*spawn)(struct KernelTask *task, const DarwinSpawnRequest *request);
+    void (*coalition_write_limit_exceeded)(uint64_t id, uint64_t threshold_bytes);
+    int (*sysctl_mib)(const char *name, int *mib, size_t *count);
+    int (*sysctl_read)(const char *name, void *data, size_t *size);
+    int (*host_priorities)(int32_t result[8]);
+    int (*timebase)(uint32_t result[2]);
+    uint64_t (*absolute_ticks)(void); // Same clock and units as the guest's mach_absolute_time.
+    uint64_t (*continuous_ticks)(void); // Same clock and units as the guest's mach_continuous_time.
+    void (*entropy)(void *data, size_t size);
+    int (*register_signature)(const GuestMemory *memory, int fd, uint64_t address);
+    int (*validate_library)(const GuestMemory *memory, int fd, uint64_t address);
+    int64_t (*fsgetpath)(int32_t fsid0, int32_t fsid1, uint64_t objid, char *buf, size_t size);
+    int (*immutable_code)(const GuestFdResource *file);
+    int (*file_volume)(const GuestFdResource *file, DarwinFileVolume *volume);
+    int (*root_device_status)(uint64_t *status);
+    int (*sandbox_builtin)(const char *name, uint8_t *output, size_t *size);
+    int (*map_shared_cache)(GuestMemory *memory, const CacheFile *files, size_t file_count,
+                            uint64_t mappings, size_t mapping_count, uint64_t *base, int *protected_code);
+    int64_t (*map_shared_object)(const struct MmSource *source, uint64_t offset, uint64_t size, unsigned protection);
+    void (*unlock_before_wait)(void);
+    void (*lock_after_wait)(void);
+    // Optional external Mach service transport (host bridge in host/darwin/ or built-in
+    // compositor in display/). core/ owns guest Mach names, rights, queues, and wakeups and
+    // stays agnostic to display protocols.
+    int (*service_lookup)(const char *name, uint32_t *endpoint, uint32_t *flags);
+    int (*service_has_graphics)(void);
+    int (*service_exchange)(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity, uint32_t options);
+    void (*service_discard)(void *message);
+    int (*service_receiver_open)(uint32_t name, uint32_t *endpoint, uintptr_t *receiver);
+    int (*service_receiver_adopt)(uint32_t name, uint32_t endpoint, uintptr_t *receiver);
+    void (*service_receiver_close)(uintptr_t receiver);
+    int (*map_memory_entry)(uint32_t endpoint, uint64_t address, uint64_t size, uint64_t offset,
+                              uint32_t protection, uint32_t maximum);
+    int (*reserve_guard_at)(const GuestMemory *memory, uint64_t address, uint64_t size); // exact, with no replacement
+    void (*release_guard_at)(const GuestMemory *memory, uint64_t address, uint64_t size);
+    int (*remap_private)(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size);
+    int (*remap_shared)(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size,
+                        uint32_t *maximum);
+    int (*iokit_accelerator_enabled)(void);
+    int (*iokit_open_accelerator)(uint32_t *endpoint);
+    const KernelGpuBackend *gpu_backend;
+    uint32_t (*iokit_trap)(uint32_t endpoint, uint32_t index, uint64_t p1, uint64_t p2,
+                           uint64_t p3, uint64_t p4, uint64_t p5, uint64_t p6);
+    uint32_t (*host_task_port)(void);
+    int (*remap_host_into_guest)(const GuestMemory *memory, uint64_t target, uint64_t host_source,
+                                 uint64_t size, uint32_t *maximum);
+    int (*query_host_iokit_region)(uint64_t host_address, uint64_t *region_base, uint64_t *region_size);
+    void (*unmap_host)(uint64_t host_address, uint64_t size);
+    int (*surface_create_host)(DarwinSurfaceLayout *layout,
+                               uint32_t *host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size);
+    int (*surface_lookup_host)(uint32_t host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size);
+    int (*surface_copy_host_pixels)(void *host_ref, uint8_t *dst, uint32_t width, uint32_t height,
+                                    uint32_t dst_stride);
+    void (*surface_release_host)(void *host_ref);
+    void (*service_release)(uint32_t endpoint);
+    int (*thread_start)(struct KernelTask *parent, const DarwinThreadStart *start,
+                        const DarwinAbiThread *thread);
+    int (*thread_rendezvous)(struct KernelTask *caller);
+    int (*futex_wait_until)(const GuestMemory *memory, uint64_t address, uint32_t expected,
+                            const KernelTimespec *deadline, uint32_t tid);
+    int (*memory_pressure_subscribe)(void);
+    int (*diag_fd)(void);
+    void (*diag_log)(const char *tag, int64_t a, int64_t b, int64_t c);
+} DarwinHost;
+
+// The guest name and rights are owned by VMIA. Only service entries carry an opaque host endpoint.
+typedef struct {
+    uint64_t guard;
+    // A spawn watchport associates this receive right with a child task before
+    // check-in. Its identity distinguishes a later task using the same PID.
+    uint64_t watch_identity;
+    int32_t watch_pid;
+    uint32_t name, options, queue_limit, send_refs, send_once_refs;
+    uint32_t kind, slot, dead_refs;
+    uint32_t endpoint, sequence;
+    uint32_t channel;
+    KernelObjectId object; // shared memory referenced by a surface or named memory port
+    int32_t channel_owner;
+    uint64_t *members; // Allocated for a port set on its first insertion.
+    uint32_t sets;    // Receive rights count the sets that contain them.
+    uint32_t timer;
+    uint64_t timer_expiration;
+    int64_t timer_deadline;
+    uintptr_t receiver;
+    uint32_t service_flags;
+    uint16_t iokit_object;
+    uint32_t iokit_matches, iokit_remaining;
+    uint32_t framebuffer_completed_swap, framebuffer_pending_swap;
+    int32_t count;
+    struct DarwinSemaphoreWait *waiters;
+    struct DarwinMachPacket *messages, *last_message;
+    struct DarwinMachWait *receivers, *senders;
+    unsigned message_count, make_send_count;
+    uint32_t dead_name_notify; // MACH_NOTIFY_DEAD_NAME target port name in this task
+    uint32_t no_senders_notify; // MACH_NOTIFY_NO_SENDERS target port name in this task
+    uint32_t no_senders_sync;
+    uint32_t send_possible_notify; // MACH_NOTIFY_SEND_POSSIBLE target port name in this task
+    uint8_t send_possible_armed;
+    uint8_t counted_sender; // 1 if this remote port incremented channel->send_count
+} DarwinPort;
+
+typedef struct {
+    uint64_t address;
+    struct DarwinMutexWait *waiters;
+    uint32_t grant, grants;
+} DarwinMutexQueue;
+
+typedef struct {
+    uint64_t address;
+    struct DarwinCondWait *waiters;
+    uint32_t lword, sword, preposts;
+} DarwinCondQueue;
+
+typedef struct {
+    uint64_t address;
+    struct DarwinRwlockWait *waiters;
+    uint32_t useq;
+    uint32_t writer_lseq;
+    int has_useq;
+    int writer_active;
+    int read_mode;
+} DarwinRwlockQueue;
+
+enum DarwinPlatformCode {
+    DARWIN_PLATFORM_CODE_UNKNOWN, DARWIN_PLATFORM_CODE_EXEC, DARWIN_PLATFORM_CODE_VERIFIED,
+};
+
+enum {
+    DARWIN_CACHE_BACKINGS_MAX = 256,
+    DARWIN_SHARED_EVENTS_MAX = 64,
+    DARWIN_SHARED_EVENT_LISTENERS_MAX = 32,
+    DARWIN_SHARED_EVENT_WAITERS_MAX = 64,
+};
+
+typedef struct {
+    uint32_t active;
+    uint32_t port_name;
+    uint32_t options;
+    uint32_t reserved;
+    uint64_t trace_id;
+    uint64_t value_va;
+} DarwinSharedEvent;
+
+typedef struct {
+    uint32_t active;
+    uint32_t wake_port;
+    uint64_t listener_obj;
+    uint64_t refs[8];
+} DarwinSharedEventListener;
+
+typedef struct {
+    uint32_t active;
+    uint32_t event_port;
+    uint64_t listener_obj;
+    uint64_t event_obj;
+    uint64_t block_copy;
+    uint64_t target_value;
+} DarwinSharedEventWaiter;
+
+typedef struct {
+    uint64_t guest_start;
+    uint64_t size;
+    uint64_t file_offset;
+    uint64_t slide_info_offset;
+    uint64_t slide_info_size;
+    uint64_t cache_first;
+    uint64_t cache_guest_base;
+    uint64_t cache_span;
+    uint8_t writable;
+    char path[256];
+    char slide_info_path[256];
+} DarwinCacheBacking;
+
+typedef struct {
+    uint64_t shared_cache_base;
+    DarwinCacheBacking cache_backings[DARWIN_CACHE_BACKINGS_MAX];
+    uint32_t cache_backing_count;
+    enum DarwinPlatformCode platform_code;
+    uint8_t executable_signer[32];
+    int executable_signer_verified;
+    uint32_t next_port, host_refs, bootstrap_refs;
+    DarwinBootstrapPort bootstrap;
+    uint32_t task_access_channel;
+    uint32_t clock_refs[2];
+    uint32_t registered_ports[3];
+    struct KernelChannels *channels;
+    unsigned char *poll_mach_buf;
+    unsigned polling_mach, poll_mach_again, mach_poll_dirty;
+    uint64_t last_mach_poll_seq;
+    uint64_t last_mach_notify_seq;
+    uint32_t notify_watch_count;
+    uint8_t channel_notify_armed;
+    struct DarwinKeventWait *kevent_waiters;
+    uint32_t *active_channel_ports;
+    size_t active_channel_count, active_channel_cap;
+    uint32_t restartable_count, restartable_sync;
+    uint32_t audit_graphics, audit_refs;
+    uint32_t last_activity_id;
+    struct Instance *memory_instance;
+    struct DarwinSurface *surfaces;
+    KernelGpuContext gpu;
+    int gpu_ready;
+    struct {
+        uint32_t wake_port;
+        uint32_t queue_size;
+        uint64_t queue_addr;
+        uint64_t last_raw;
+        int has_last;
+    } hid_queues[2]; // [0] = pointer, [1] = keyboard
+    uint64_t shared_event_page;
+    uint64_t shared_event_next_trace_id;
+    DarwinSharedEvent shared_events[DARWIN_SHARED_EVENTS_MAX];
+    DarwinSharedEventListener shared_event_listeners[DARWIN_SHARED_EVENT_LISTENERS_MAX];
+    DarwinSharedEventWaiter shared_event_waiters[DARWIN_SHARED_EVENT_WAITERS_MAX];
+    struct DarwinSandboxReference *sandbox_references;
+    uint64_t last_sandbox_reference;
+    unsigned sandbox_reference_count;
+    int storage_folders;
+    uint8_t executable_uuid[16];
+    DarwinRestartableRange restartable[64];
+    DarwinMutexQueue mutexes[64];
+    DarwinCondQueue conds[64];
+    DarwinRwlockQueue rwlocks[64];
+    struct {
+        int kq;
+        int16_t filter;
+        uint16_t active;
+        uint16_t flags;
+        uint32_t fflags;
+        uint64_t ident, udata;
+        uint64_t ext[2];
+        int64_t deadline_ns, period_ns;
+        uint8_t triggered;
+    } kevents[1024];
+    struct {
+        uint64_t host_base, guest_base, size;
+    } host_remaps[128];
+    uint32_t host_remap_count;
+    uint32_t port_slots;
+    DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
+    DarwinWorkqueue workqueue;
+    KernelMutex abi_lock;
+    int abi_lock_ready;
+} DarwinAbiState;
+
+void kernel_darwin_abi_init(struct KernelProcess *process);
+void kernel_darwin_abi_lock(struct KernelProcess *process);
+void kernel_darwin_abi_unlock(struct KernelProcess *process);
+void kernel_darwin_wait_unlock(struct KernelTask *task, const DarwinHost *darwin);
+void kernel_darwin_wait_lock(struct KernelTask *task, const DarwinHost *darwin);
+GuestSyscallResult kernel_darwin_linux_syscall(struct KernelTask *task, const GuestSyscall *call);
+GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task,
+                                        const DarwinHost *darwin,
+                                        int64_t number, const uint64_t args[8], uint64_t *tls,
+                                        uint64_t *second_result, DarwinThreadStart *continuation);
+int darwin_abi_errno(int error);
+int32_t kernel_darwin_wait_status(int32_t status);
+void kernel_darwin_drain_pending_signals(struct KernelTask *task);
+int kernel_darwin_spawn_apply(struct KernelTask *task, const DarwinSpawnRequest *request);
+uint64_t kernel_darwin_recover_pc(struct KernelTask *task, uint64_t pc);
+void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered);
+void kernel_darwin_fork(DarwinAbiState *state);
+void kernel_darwin_set_platform_code(struct KernelProcess *process, enum DarwinPlatformCode code);
+void kernel_darwin_poll_mach(struct KernelTask *task, const DarwinHost *darwin);
+uint32_t kernel_darwin_thread_port(DarwinAbiState *state);
+void kernel_darwin_discard_thread_port(DarwinAbiState *state, uint32_t name);
+int kernel_darwin_voucher_valid(DarwinAbiState *state, uint32_t name);
+DarwinPort *kernel_darwin_receive_port(DarwinAbiState *state, uint32_t name);
+int kernel_darwin_receive_message(struct KernelTask *task, const DarwinHost *darwin,
+                                   DarwinPort *port, uint64_t address,
+                                   uint32_t capacity, uint32_t options, uint32_t *size);
+int kernel_darwin_ingest_mach(struct KernelTask *task, const DarwinHost *darwin,
+                              uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity);
+void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue);
+void kernel_darwin_snapshot_save(struct SnapshotWriter *out, const struct KernelProcess *process);
+int kernel_darwin_snapshot_restore(struct SnapshotReader *in, unsigned version, struct KernelProcess *process,
+                                   struct KernelTask *const *tasks, size_t task_count);
+
+#endif

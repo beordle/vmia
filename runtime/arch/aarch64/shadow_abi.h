@@ -110,6 +110,7 @@
 // minus their start, so that both grow with a flag-free maximum and a zeroed state is empty.
 #define FN_SYNC_FLO (FN_COUNTS + 8 * FN_COUNT_SLOTS)
 #define FN_SYNC_HI (FN_SYNC_FLO + 8)
+#define FN_GUEST_APRR (FN_SYNC_HI + 8)
 #define FN_SYNC_EMPTY 0x7fffffffffffffff
 // The CTR_EL0 the guest reads: IminLine and DminLine 4 (lines of 16 words, FN_ICACHE_LINE bytes),
 // L1Ip PIPT, and DIC and IDC clear, so that a guest must clean the data cache to the point of
@@ -168,6 +169,11 @@
 #define FN_TRAP_SYNC 5        // a DSB or ISB with code named (FN_SYNC_HI): the engine drops it
 #define FN_TRAP_DEBUG_BREAK 6 // software breakpoint set by vdebug (GDB/LLDB RSP)
 #define FN_TRAP_DEBUG_STEP 7  // single-step completion trap for vdebug (GDB/LLDB RSP)
+
+#define FN_TRAP_SP_ALIGNMENT 9 // misaligned SP used as a memory base: SIGBUS, BUS_ADRALN
+
+// ESR_EL1 for an AArch64 SP alignment fault: EC 0x26, IL set, ISS zero.
+#define FN_ESR_SP_ALIGNMENT 0x9a000000
 
 #ifdef __ASSEMBLER__
 // Save guest registers into AArch64ThreadState pointed to by x28.

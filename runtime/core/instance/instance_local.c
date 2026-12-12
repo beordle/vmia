@@ -11,6 +11,12 @@
 
 static KernelLocalInstance *local_of(Instance *instance) { return (KernelLocalInstance *)instance; }
 
+static void channel_space_changed(void *context) {
+    KernelLocalInstance *local = context;
+    kernel_wake_notify(&local->wake, &local->shared->events.channel_space, GUEST_EVENT_OUT);
+    kernel_wake_notify(&local->wake, &local->shared->events.channel_notify, GUEST_EVENT_IN);
+}
+
 // The loopback table is guarded by its lock word, taken as the process table takes its own.
 static int64_t local_loopback(Instance *instance, KernelLoopbackOperation operation, KernelLoopbackName *name,
                               KernelLoopbackName *other) {
@@ -117,6 +123,12 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .pipe_payloads = &shared->pipe_payloads, .inet_sockets = &shared->inet_sockets,
                      .camera = &shared->camera, .binder = &shared->binder, .mmap_rnd_bits = &shared->mmap_rnd_bits,
                      .uevents = &shared->uevents,
+                     .darwin_scanout = &shared->darwin_scanout, .darwin_pointer = &shared->darwin_pointer,
+                     .darwin_keyboard = &shared->darwin_keyboard,
+                     .darwin_display_mode = &shared->darwin_display_mode,
+                     .darwin_clipboard = &shared->darwin_clipboard,
+                     .darwin_host_ports = &shared->darwin_host_ports,
+                     .darwin_devices = &shared->darwin_devices,
                      .netlink = &shared->netlink},
         .shared = shared,
         .dns_map = {.apply = local_dns_map},
@@ -125,6 +137,8 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
     kernel_mutex_init(&local->fuse_devices.lock);
     kernel_wake_init(&local->wake, &shared->wake, &local->processes, wake, context);
+    local->channels.space_changed = channel_space_changed;
+    local->channels.space_context = local;
     local->processes.ring = ring_host;
     local->processes.ring_context = &local->wake;
     local->processes.transfers = &shared->transfers;
@@ -137,6 +151,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     local->unix_sockets.reap_descriptions = reap_unix_descriptions;
     local->unix_sockets.context = &local->instance;
     kernel_objects_attach(&local->objects, &shared->objects, &local->processes);
+    local->channels.objects = &local->objects;
     guest_description_files_init(&local->description_files, local->description_entries, KERNEL_OBJECTS);
     kernel_futex_shared_attach(&local->futexes, &shared->futexes, &local->processes, &local->wake);
     // Attaching writes nothing to the shared records: until the first perf_event_open, its pages
@@ -258,6 +273,7 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
     kernel_futex_shared_process_gone(instance->futexes, pid);
     kernel_objects_process_gone(instance->objects, pid);
+    kernel_instance_reap_darwin_backings(instance);
     if (instance->unix_sockets) kernel_transport_sweep_owners(instance->unix_sockets);
     kernel_perf_process_gone(instance->perf, pid);
     kernel_udp_reap(instance);
@@ -266,7 +282,10 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     kernel_shared_fifo_reap(instance);
     kernel_pty_reap(instance); // a master its process held hangs its replica up
     kernel_instance_file_locks_reap(instance, 0); // OFD locks follow their description's last reference
-    if (instance->events) kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_IN);
+    if (instance->events) {
+        kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_IN);
+        kernel_wake_notify(instance->wake, &instance->events->host_requests, GUEST_EVENT_IN);
+    }
     if (instance->task_exits) kernel_wake_notify(instance->wake, instance->task_exits, GUEST_EVENT_IN);
     if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
     return pid;
@@ -280,4 +299,22 @@ int kernel_instance_process_host(Instance *instance, int32_t pid, int64_t *host)
         return -LINUX_ESRCH;
     *host = record.host;
     return 0;
+}
+
+void kernel_instance_reap_darwin_backings(Instance *instance) {
+    if (!instance || !instance->release_handle) return;
+    int64_t hold;
+    while ((hold = kernel_object_take_retired_darwin_backing(instance->objects)) > 0)
+        instance->release_handle(instance, hold);
+}
+
+int kernel_instance_register_darwin_backing(Instance *instance, uint32_t kind, int64_t handle, uint64_t size,
+                                           KernelObjectKey *key, KernelObjectId *object) {
+    int64_t hold;
+    int error = instance->hold_handle(instance, handle, &hold);
+    if (error) return error;
+    *key = (KernelObjectKey){.kind = kind, .key = {(uint64_t)hold, size}};
+    error = kernel_object_get(instance->objects, key, object);
+    if (error) instance->release_handle(instance, hold);
+    return error;
 }

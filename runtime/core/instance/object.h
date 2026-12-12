@@ -53,6 +53,9 @@ enum {
     KERNEL_OBJECT_NETLINK = 10, // a netlink socket's open description, indexed in KernelNetlinkShared
     KERNEL_OBJECT_HOST_FIFO_END = 11, // a FIFO end of a marker file in a host directory (core/fs/hostfs.h)
     KERNEL_OBJECT_PTY_END = 12, // a pseudo-terminal end's open description, indexed in KernelPtyArea (core/tty/pty.h)
+    KERNEL_OBJECT_DARWIN_SURFACE = 13, // key[0] is the broker's backing hold, key[1] its allocated size
+    KERNEL_OBJECT_DARWIN_MEMORY = 14, // the same key for a shareable anonymous Mach mapping
+    KERNEL_OBJECT_DARWIN_FILEPORT = 15, // Darwin fileport_makeport/makefd (unix endpoint or broker handle)
 };
 
 typedef struct {
@@ -109,6 +112,7 @@ typedef struct {
     uint32_t records_used, holds_used; // never used beyond
     uint32_t free_record, free_hold;   // index + 1
     _Atomic uint32_t retired_descriptions; // index + 1, awaiting tmpfs's release of their backing refs
+    uint32_t retired_darwin_backings; // index + 1, awaiting release of a broker hold
     KernelObjectRecord records[KERNEL_OBJECTS]; // record 0 is never used: index 0 is "none"
     KernelObjectHold holds[KERNEL_OBJECT_HOLDS];
 } KernelObjectTable;
@@ -165,6 +169,9 @@ int kernel_object_has_writable_mapping(KernelObjects *view, KernelObjectId id);
 int kernel_object_inflight_take(KernelObjects *view, KernelObjectId id);
 int kernel_object_inflight_drop(KernelObjects *view, KernelObjectId id); // true if retired
 int kernel_object_receipt_take(KernelObjects *view, KernelObjectId id);
+// Give a Mach memory or surface port its own hold, independently of its mapped views.
+int kernel_object_darwin_memory_reference(KernelObjects *view, KernelObjectId id);
+int kernel_object_darwin_backing_attach(KernelObjects *view, KernelObjectId id);
 int kernel_object_receipt_drop(KernelObjects *view, KernelObjectId id); // true if retired
 // Private state can coexist with normal holds only. Queued rights and receipts
 // exclude it, as does a completed SCM_RIGHTS installation.
@@ -173,6 +180,7 @@ void kernel_object_right_installed(KernelObjects *view, KernelObjectId id);
 // Removes one unheld description's ID from the table, or returns {0, 0}. Only tmpfs calls
 // this, under its store lock, before releasing the inode and name held by the ID's record.
 KernelObjectId kernel_object_take_retired_description(KernelObjects *view, uint32_t *aux_slot_out);
+int64_t kernel_object_take_retired_darwin_backing(KernelObjects *view);
 // The key of `id`: 0, or -ESTALE.
 int kernel_object_key(KernelObjects *view, KernelObjectId id, KernelObjectKey *out);
 // Process `pid` is gone: its holds go, and the objects only it held.

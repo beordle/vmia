@@ -357,7 +357,7 @@ u32 个数, 然后每个进程和线程一条嵌套记录：
 | HOST_STREAM | 64 | worker 的哪个标准流（Linux 按 dev/ino 认出 fd 0–2；Windows 按 `GetStdHandle` 打开时的标记）、打开标志 | 绑定到新 worker 自己的标准流 |
 | HOST_PIPE | 65 | 管道的键、哪一端、打开标志和未读字节；第 1 版起记录队列容量，第 2 版记录 guest 创建者 UID/GID | 按键配对，以保存的容量创建管道，再写回字节。第 0 版沿用宿主默认容量，必要时为排队字节扩容 |
 
-`AF_UNIX` socket 不按 CLOSED 处理：它的队列、对端和传递中的文件在实例的共享内存里（14-unix-sockets.md），恢复成重置的 socket 会悄悄丢掉排队的数据。所以进程持有 `AF_UNIX` socket（包括 `socketpair`）时快照拒绝，消息指明描述符（"descriptor N (socket:[…]) is an AF_UNIX socket: AF_UNIX sockets are not saved"；`tests/linux/run.sh` 的 `snapshot-unix`）。保存它们的计划见 14-unix-sockets.md 第 10 节。
+`AF_UNIX` socket 不按 CLOSED 处理：它的队列、对端和传递中的文件在实例的共享内存里（14-unix-sockets.md），恢复成重置的 socket 会悄悄丢掉排队的数据。所以快照连同排队的消息一起保存它（`unix_snapshot`，274880a9 起），恢复时在实例的区域里重建；保存不了的情况（消息里带着正在传递的描述符、监听 socket 还有没 accept 的连接、其它状态）拒绝，消息指明描述符（"descriptor N (socket:[…]) is an AF_UNIX socket a snapshot cannot carry (...)"）。`tests/linux/run.sh` 的 `snapshot-unix` 检查恢复后的进程读得到快照前写进 `socketpair` 的字节。详见 14-unix-sockets.md 第 10 节。
 
 Linux 用 `tee()` 复制宿主管道的内容，Windows 用 `PeekNamedPipe`。两者共用 HOST_PIPE 记录，以字节流表示未读数据。Linux 和 Windows x86-64 worker 新建的匿名管道使用实例共享队列。core 用 PIPE 记录保存创建者的文件系统 UID/GID、权限和缓冲槽，恢复时各端按队列键关联，各打开描述恢复自己的状态标志。异步接收者在恢复后的 guest 进程表里按编号和生命周期身份匹配，身份已经消失的接收者会被清除。读取第 3 版时按快照进程表中的编号补齐身份。即使原注册 FD 已关闭也保留 `si_fd`。恢复先去掉用来重建队列的临时对端，再启用订阅。早期共享管道写出的 HOST_PIPE 第 2 版仍由原有恢复路径读取。缺少快照钩子的文件（设备、procfs 的目录等）会让快照失败，错误信息给出 fd 号和名字。
 

@@ -67,6 +67,10 @@ typedef struct {
     unsigned window_shift;      // a chunked window's chunk (the others' is not part of it)
     const GuestCpuModel *cpu;   // what MRS of the ID registers reads; NULL: the armv8 baseline
     const GuestIsaPolicy *isa;  // the instruction set the guest is held to; NULL: none
+    uint8_t darwin_syscalls;
+    uint8_t redirect_low_window;
+    uint8_t fixed_window_bits;
+    uint8_t fixed_window_tail_bits;
 } AArch64AotTarget;
 
 // The translator's fingerprint for `target` (share.h, ShadowShareFingerprint): what an engine

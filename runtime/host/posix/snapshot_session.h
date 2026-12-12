@@ -35,8 +35,13 @@ void posix_snapshot_leader_abort(Instance *inst, unsigned count);
 
 // Host-specific callbacks for a peer worker participating in a multi-process snapshot.
 typedef struct PosixSnapshotPeerOps {
+    // Called before freezing the peer's guest threads (optional; may be NULL).
+    // Used to quiesce host async relays (e.g. Darwin Mach poll/workqueue spawners) before locks are held.
+    void (*before_freeze)(void *opaque, KernelProcess *process);
     // Called after the peer's guest threads are frozen (optional; may be NULL).
     void (*after_freeze)(void *opaque, KernelProcess *process);
+    // Called after the peer's guest threads are resumed on abort (optional; may be NULL).
+    void (*after_resume)(void *opaque, KernelProcess *process);
     // Populates `save` and `memory` for `kernel_snapshot_capture` (required).
     // Returns NULL on success, or a human-readable refusal reason on failure.
     const char *(*prepare)(void *opaque, KernelSnapshotSave *save, MmSpace *memory);
@@ -56,3 +61,10 @@ void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOp
 int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore *restore, unsigned member_idx,
                                           unsigned member_count, int restore_error,
                                           void (*on_leader_ready)(void *opaque), void *opaque);
+
+// Instance-wide snapshot freeze gate for fork/execve entry points on POSIX workers (Darwin & Linux).
+// Prevents spawning new processes or starting execve while the instance is entering/in a
+// multi-process snapshot freeze. Releases locks while waiting and returns -LINUX_ERESTARTNOINTR
+// once this process enters freezing so the caller rewinds to the syscall instruction and parks
+// cleanly at the safepoint.
+int posix_snapshot_freeze_gate(KernelTask *task);

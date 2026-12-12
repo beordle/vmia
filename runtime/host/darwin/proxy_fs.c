@@ -2,6 +2,7 @@
 
 #include "proxy_fs.h"
 #include "darwin_file.h"
+#include "../../core/event/kernel_lock.h"
 #include "../posix/host_file.h"
 #include "host/posix/errno_map.h"
 
@@ -18,13 +19,23 @@ static RootfsNode node_at(const ProxyFs *fs, KernelFsNode node) {
     return (RootfsNode){.fd = (int)(intptr_t)node.handle, .mount = fs->mount};
 }
 
+static int proxy_rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, int *file) {
+    // Only drop locks around blocking supervisor IPC when the caller holds shared
+    // (read-only) locks; never drop an exclusive KSYS_LOCK_FD write lock mid-mutation.
+    int shared = kernel_lock_files_shared(kernel_current);
+    if (shared) kernel_block_begin_current();
+    int error = rootfs_call(channel, request, reply, file);
+    if (shared) kernel_block_end_current();
+    return error;
+}
+
 // One request about `path` below `dir`; the reply's descriptor, if any, in *file.
 static int call(const ProxyFs *fs, enum RootfsQuery query, KernelFsNode dir, const char *path, uint64_t flags,
                 uint32_t mode, RootfsReply *reply, int *file) {
     RootfsRequest request = {.query = query, .nodes = {node_at(fs, dir), {-1, fs->mount}}, .paths = {path, ""},
                              .flags = flags, .mode = mode};
     int unused;
-    return -rootfs_call(fs->channel, &request, reply, file ? file : &unused);
+    return -proxy_rootfs_call(fs->channel, &request, reply, file ? file : &unused);
 }
 
 static int opened_file(const ProxyFs *fs, int fd, uint64_t kflags, KernelOpened *out);
@@ -44,6 +55,7 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
 
 // The open file of `fd`, which the launcher opened for `kflags`.
 static int opened_file(const ProxyFs *fs, int fd, uint64_t kflags, KernelOpened *out) {
+    if (kflags & KOPEN_PATH) return darwin_proxy_file(fd, fs, kflags, &out->resource);
     // The launcher opened it without waiting; the open file is shared with it, and takes the
     // guest's flag now.
     int error, flags = fcntl(fd, F_GETFL);
@@ -116,6 +128,11 @@ static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     RootfsReply reply;
     return call(opaque, ROOTFS_MKDIR, dir, path, 0, mode, &reply, NULL);
+}
+
+static int fs_set_dir_attribute(void *opaque, KernelFsNode dir, unsigned attribute, uint32_t value) {
+    RootfsReply reply;
+    return call(opaque, ROOTFS_SET_DIR_ATTRIBUTE, dir, "", value, attribute, &reply, NULL);
 }
 
 static int fs_mknod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
@@ -216,6 +233,23 @@ static void fs_node_release(void *opaque, KernelFsNode node) {
 
 static const KernelFsNode ROOT_NODE = {.handle = (uintptr_t)(intptr_t)-1};
 
+int proxy_fs_measure_platform_code(const ProxyFs *fs, const GuestFdResource *file,
+                                   uint8_t digest[SHA256_DIGEST_BYTES]) {
+    if (darwin_file_owner(file) != fs || file->kind != GUEST_FILE_NATIVE) return -LINUX_EACCES;
+    RootfsReply reply;
+    KernelFsNode node = {.handle = file->handle};
+    int error = call(fs, ROOTFS_MEASURE_PLATFORM_CODE, node, "", 0, 0, &reply, NULL);
+    if (!error) memcpy(digest, reply.code_digest, SHA256_DIGEST_BYTES);
+    return error;
+}
+
+int proxy_fs_verify_platform_text(const ProxyFs *fs, const GuestFdResource *file, uint64_t offset, uint64_t length) {
+    if (darwin_file_owner(file) != fs || file->kind != GUEST_FILE_NATIVE) return -LINUX_EACCES;
+    if (!length || length > UINT32_MAX) return -LINUX_EINVAL;
+    RootfsReply reply;
+    return call(fs, ROOTFS_VERIFY_PLATFORM_TEXT, (KernelFsNode){.handle = file->handle},
+                "", offset, (uint32_t)length, &reply, NULL);
+}
 static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
     RootfsReply reply;
     int fd = -1;
@@ -250,6 +284,7 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
 
 const KernelFsOps proxy_fs_ops = {
     .open = fs_open,
+    .open_exclusive = fs_open,
     .open_whole = fs_open_whole,
     .lookup = fs_lookup,
     .stat = fs_stat,
@@ -265,6 +300,7 @@ const KernelFsOps proxy_fs_ops = {
     .chmod = fs_chmod,
     .chown = fs_chown,
     .utimens = fs_utimens,
+    .set_dir_attribute = fs_set_dir_attribute,
     .describe = fs_describe,
     .describe_file = fs_describe_file,
     .node_of = fs_node_of,
@@ -345,14 +381,18 @@ const KernelHostfsLower proxy_fs_hostfs = {
 _Static_assert(ROOTFS_PREFIX_MAX == sizeof(((KernelMount *)0)->prefix), "a launcher mount's prefix is a mount table's");
 
 int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *instance, const KernelBlockHooks *block,
-                  const char *root_url, KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX]) {
+                  const char *root_url, KernelMountPlan *plan, KernelMountPlanDir dirs[ROOTFS_MOUNT_MAX],
+                  DarwinBootCode *boot_code) {
     *plan = (KernelMountPlan){.dirs = dirs};
+    int direct = getenv("ELFRUN_UNSANDBOXED") != NULL;
+    if (direct) umask(0);
     unsigned count = 1;
     for (unsigned mount = 0; mount < count; ++mount) {
         RootfsReply reply = {0};
         int received_fd = -1;
         RootfsRequest request = {.query = ROOTFS_MOUNTS, .nodes = {{-1, 0}, {-1, 0}}, .flags = mount};
         if (rootfs_call(channel, &request, &reply, &received_fd)) return -LINUX_EIO;
+        if (mount == 0 && boot_code) *boot_code = reply.mounts.boot_code;
         count = reply.mounts.count;
         if (!count || count > ROOTFS_MOUNT_MAX) {
             if (received_fd >= 0) close(received_fd);
@@ -432,9 +472,33 @@ int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *in
             continue;
         }
         if (received_fd >= 0) close(received_fd);
-        kernel_hostfs_init(&fs[mount].host, &proxy_fs_hostfs, &fs[mount], ROOT_NODE, instance, block);
-        KernelFsLayer layer = {kernel_hostfs_ops(&fs[mount].host), &fs[mount].host, ROOT_NODE};
         unsigned flags = given & ROOTFS_WRITABLE ? 0 : KERNEL_MOUNT_READ_ONLY;
+        KernelFsLayer layer;
+        if (direct && reply.mounts.host_path[0] &&
+            !dir_fs_init(&fs[mount].direct, reply.mounts.host_path, block)) {
+            fs[mount].is_direct = 1;
+            KernelFsNode root = dir_fs_root(&fs[mount].direct);
+            if (mount == 0 && (flags & KERNEL_MOUNT_READ_ONLY)) {
+                KernelStat status;
+                if (!dir_fs_ops.stat(&fs[mount].direct, root, "", 0, &status)) {
+                    fs[mount].has_root_device = 1;
+                    fs[mount].root_device = status.dev;
+                }
+            }
+            kernel_hostfs_init(&fs[mount].host, &dir_fs_hostfs, &fs[mount].direct, root, instance, block);
+            fs[mount].direct.hostfs = &fs[mount].host;
+            layer = (KernelFsLayer){kernel_hostfs_ops(&fs[mount].host), &fs[mount].host, root};
+        } else {
+            if (mount == 0 && (flags & KERNEL_MOUNT_READ_ONLY)) {
+                KernelStat status;
+                if (!fs_stat(&fs[mount], ROOT_NODE, "", 0, &status)) {
+                    fs[mount].has_root_device = 1;
+                    fs[mount].root_device = status.dev;
+                }
+            }
+            kernel_hostfs_init(&fs[mount].host, &proxy_fs_hostfs, &fs[mount], ROOT_NODE, instance, block);
+            layer = (KernelFsLayer){kernel_hostfs_ops(&fs[mount].host), &fs[mount].host, ROOT_NODE};
+        }
         if (given & ROOTFS_IMMUTABLE) {
             int error = kernel_indexfs_init_layer(&fs[mount].index, layer);
             if (error) return error;
@@ -486,4 +550,41 @@ int proxy_fs_file_owner(const void *fs, int fd, KernelOwner *owner) {
     if (error) return error;
     if (reply.record.has) *owner = reply.record.owner;
     return reply.record.has;
+}
+
+int proxy_fs_file_chown(const ProxyFs *fs, int fd, uint32_t uid, uint32_t gid, uint32_t mode) {
+    RootfsRequest request = {.query = ROOTFS_CHOWN_FD, .nodes = {{fd, fs->mount}, {-1, fs->mount}},
+                              .paths = {"", ""}, .uid = uid, .gid = gid, .mode = mode};
+    RootfsReply reply;
+    int unused;
+    return -rootfs_call(fs->channel, &request, &reply, &unused);
+}
+
+int proxy_fs_file_utimens(const ProxyFs *fs, int fd, const KernelTimespec times[2]) {
+    RootfsRequest request = {.query = ROOTFS_TIMES_FD, .nodes = {{fd, fs->mount}, {-1, fs->mount}},
+                             .paths = {"", ""}, .times = {times[0], times[1]}};
+    RootfsReply reply;
+    int unused;
+    return -rootfs_call(fs->channel, &request, &reply, &unused);
+}
+
+int64_t proxy_fs_file_getxattr(const ProxyFs *fs, int fd, const char *name, void *out, size_t capacity) {
+    RootfsReply reply;
+    int value;
+    int error = call(fs, ROOTFS_GETXATTR_FD, (KernelFsNode){.handle = (uintptr_t)(intptr_t)fd}, name,
+                     capacity, 0, &reply, &value);
+    if (error) return error;
+    if (!capacity || !reply.xattr_size) {
+        if (value >= 0) close(value);
+        return (int64_t)reply.xattr_size;
+    }
+    if (value < 0) return -LINUX_EIO;
+    if (reply.xattr_size > capacity) {
+        close(value);
+        return -LINUX_EIO;
+    }
+    ssize_t size;
+    do { size = pread(value, out, (size_t)reply.xattr_size, 0); } while (size < 0 && errno == EINTR);
+    close(value);
+    return size == (ssize_t)reply.xattr_size ? size : -LINUX_EIO;
 }

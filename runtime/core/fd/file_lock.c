@@ -289,6 +289,21 @@ size_t kernel_file_locks_held(const void *owner, KernelHeldLock *held, size_t ca
     return count;
 }
 
+void kernel_file_locks_before_fork(void) {
+    ensure_initialized();
+    kernel_mutex_lock(&table.lock);
+}
+
+void kernel_file_locks_after_fork_parent(void) {
+    if (atomic_load_explicit(&table.state, memory_order_acquire) == 2) kernel_mutex_unlock(&table.lock);
+}
+
+void kernel_file_locks_forked(void) {
+    if (atomic_load_explicit(&table.state, memory_order_acquire) != 2) return;
+    kernel_mutex_init(&table.lock);
+    kernel_wq_forked(&table.waiters);
+}
+
 // Follow a bounded chain of POSIX owners, as Linux does. Resolve each wait against the current
 // lock set so an unlock or range change cannot leave a stale dependency before the waiter wakes.
 static int posix_lock_cycle(const KernelInstanceLocks *locks, size_t used, const KernelLockRecord *request,

@@ -87,6 +87,8 @@ void kernel_epoll_registry_init(KernelEpollRegistry *reg, GuestFdTable *files,
 void kernel_epoll_on_file_destroy(KernelEpollRegistry *reg, const GuestFileDescription *file);
 // In the child of a POSIX fork, reset epoll control queues and release references held by the
 // parent's sleeping epoll_wait and poll threads.
+void kernel_epoll_before_fork(KernelEpollRegistry *reg);
+void kernel_epoll_after_fork_parent(KernelEpollRegistry *reg);
 void kernel_epoll_forked(KernelEpollRegistry *reg);
 
 // Pure core eventfd2 & timerfd (zero host pipes, zero background threads).

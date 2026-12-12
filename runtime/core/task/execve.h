@@ -20,6 +20,8 @@
 #include "core/task/task.h"
 
 typedef struct KernelExecHost {
+    // Optional, in A: custom binary format preparation (e.g. Mach-O on Darwin). NULL uses ELF.
+    int (*prepare)(void *context, KernelFiles *files, KernelProgram *program);
     // Optional, in A: whether this host can run `program` at all. 0, or a negative errno (ENOEXEC).
     int (*check)(void *context, const KernelProgram *program);
     // A vfork child's program runs in a process of its own. 1 with *result the call's value (the

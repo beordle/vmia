@@ -504,40 +504,72 @@ static void set_bsd_result(AArch64ThreadState *state, uint64_t x0, uint64_t x1, 
     else state->saved_nzcv &= ~UINT64_C(0x20000000);
 }
 
+static char **traced_argv(char *self, const char *path, char *const *guest_argv, char *gdb_port) {
+    size_t argc = 0;
+    if (guest_argv) while (guest_argv[argc]) ++argc;
+    char **argv = calloc(argc + 13, sizeof(*argv));
+    if (!argv) return NULL;
+
+    size_t next = 0;
+    argv[next++] = self;
+    if (g_vtrace.opts.audit_path) {
+        argv[next++] = "--session";
+        argv[next++] = (char *)g_vtrace.opts.session;
+        argv[next++] = "--audit-log";
+        argv[next++] = (char *)g_vtrace.opts.audit_path;
+    } else if (g_vtrace.opts.quiet) {
+        argv[next++] = "-q";
+    }
+    if (gdb_port) {
+        argv[next++] = "--gdb";
+        argv[next++] = gdb_port;
+    }
+    if (argc) {
+        argv[next++] = "--argv0";
+        argv[next++] = guest_argv[0];
+    }
+    argv[next++] = "--";
+    argv[next++] = (char *)path;
+    for (size_t i = 1; i < argc; ++i) argv[next++] = guest_argv[i];
+    return argv;
+}
+
 static int reexec_under_vtrace(const char *path, char *const *guest_argv, char *const *guest_envp) {
-    char self_path[PATH_MAX];
-    uint32_t self_sz = sizeof(self_path);
-    if (_NSGetExecutablePath(self_path, &self_sz) != 0) return -ENOENT;
+    char self[PATH_MAX];
+    uint32_t size = sizeof(self);
+    if (_NSGetExecutablePath(self, &size)) return -ENOENT;
+    char port[16];
+    snprintf(port, sizeof(port), "%d", g_vtrace.opts.gdb_port);
+    char **argv = traced_argv(self, path, guest_argv, g_vtrace.opts.gdb_port > 0 ? port : NULL);
+    if (!argv) return -ENOMEM;
+    execve(self, argv, guest_envp ? guest_envp : environ);
+    int error = errno;
+    free(argv);
+    return -error;
+}
 
-    size_t gargc = 0;
-    if (guest_argv) {
-        while (guest_argv[gargc] != NULL) gargc++;
+static void spawn_under_vtrace(AArch64ThreadState *state, const uint64_t args[8]) {
+    char self[PATH_MAX];
+    uint32_t size = sizeof(self);
+    if (_NSGetExecutablePath(self, &size)) {
+        set_bsd_result(state, ENOENT, 0, 1);
+        return;
     }
-    char **new_argv = calloc(gargc + 10, sizeof(char *));
-    if (!new_argv) return -ENOMEM;
-
-    size_t idx = 0;
-    new_argv[idx++] = self_path;
-    if (g_vtrace.opts.quiet) new_argv[idx++] = "-q";
-    char port_buf[16];
-    if (g_vtrace.opts.gdb_port > 0) {
-        snprintf(port_buf, sizeof(port_buf), "%d", g_vtrace.opts.gdb_port);
-        new_argv[idx++] = "--gdb";
-        new_argv[idx++] = port_buf;
+    char **argv = traced_argv(self, (const char *)(uintptr_t)args[1], (char *const *)(uintptr_t)args[3], NULL);
+    if (!argv) {
+        set_bsd_result(state, ENOMEM, 0, 1);
+        return;
     }
-    if (gargc > 0 && guest_argv[0]) {
-        new_argv[idx++] = "--argv0";
-        new_argv[idx++] = guest_argv[0];
-    }
-    new_argv[idx++] = "--";
-    new_argv[idx++] = (char *)path;
-    for (size_t k = 1; k < gargc; ++k) new_argv[idx++] = guest_argv[k];
-    new_argv[idx] = NULL;
-
-    execve(self_path, new_argv, guest_envp ? guest_envp : environ);
-    int err = errno;
-    free(new_argv);
-    return -err;
+    uint64_t host_args[8];
+    memcpy(host_args, args, sizeof(host_args));
+    host_args[1] = (uintptr_t)self;
+    host_args[3] = (uintptr_t)argv;
+    uint64_t rx0 = 0, rx1 = 0;
+    int carry = 0;
+    // Keep the caller's file actions, attributes, and environment.
+    host_svc80(host_args, 244, &rx0, &rx1, &carry);
+    free(argv);
+    set_bsd_result(state, rx0, rx1, carry);
 }
 
 void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
@@ -602,6 +634,7 @@ void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
                     void *buf = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE,
                                      MAP_PRIVATE | MAP_ANON, -1, 0);
                     uint64_t addr = (buf == MAP_FAILED) ? 0 : (uint64_t)(uintptr_t)buf;
+                    if (addr) vtrace_hv_track(addr, alloc_sz, 0, 0);
                     uint64_t period = UINT64_C(1000000000);
                     uint32_t bits = 0x1200u;
                     uint32_t rsize = 52u;
@@ -673,6 +706,13 @@ void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
             }
         }
         state->saved_x[0] = rx0;
+        if (g_vtrace.opts.use_hv && msgh_id_pre == 4811 && vm_size && rx0 == 0) {
+            uint32_t rc;
+            uint64_t address;
+            memcpy(&rc, (const unsigned char *)(uintptr_t)args[0] + 32, 4);
+            memcpy(&address, (const unsigned char *)(uintptr_t)args[0] + 36, 8);
+            if (!rc && address) vtrace_hv_track(address, vm_size, 0, 0);
+        }
         if (msgh_id_pre == 4811 && g_vtrace.opts.trace_enabled && !g_vtrace.opts.quiet) {
             uint32_t rc = (args[0] >= 0x10000) ? ((const uint32_t *)(uintptr_t)args[0])[8] : 0;
             uint64_t out_addr = 0;
@@ -692,6 +732,12 @@ void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
         num = (int64_t)args[0];
         for (int i = 0; i < 7; ++i) args[i] = args[i + 1];
         args[7] = 0;
+    }
+
+    if (g_vtrace.opts.use_hv && (num == 2 || num == 59 || num == 66 || num == 244)) {
+        set_bsd_result(state, ENOTSUP, 0, 1);
+        log_syscall(num, args, ENOTSUP, 1, 0, NULL);
+        return;
     }
 
     // Intercepted BSD syscalls.
@@ -741,13 +787,50 @@ void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
     }
 
     if (num == 366) { // bsdthread_register
+        // The guest libpthread passes its own TSD layout to the kernel at startup.
         g_vtrace.guest_bsdthread_start = args[0];
         g_vtrace.guest_wqthread_start = args[1];
         g_vtrace.guest_pthread_size = args[2];
-        set_bsd_result(state, 0, 0, 0);
-        log_syscall(num, args, 0, 0, 0, "intercept");
+        // Prefix of libpthread's Darwin pthread registration record. Its version is its size.
+        struct {
+            uint64_t size, dispatch_queue_offset, main_qos;
+            uint32_t tsd_offset, return_to_kernel_offset, mach_self_offset;
+        } registration = {0};
+        const size_t prefix = offsetof(__typeof__(registration), mach_self_offset) + sizeof(uint32_t);
+        if (args[3] && args[4] >= prefix) {
+            memcpy(&registration, (const void *)(uintptr_t)args[3], prefix);
+            uint64_t port_end = (uint64_t)registration.tsd_offset + registration.mach_self_offset + sizeof(uint64_t);
+            if (registration.size == args[4] && port_end <= g_vtrace.guest_pthread_size) {
+                g_vtrace.guest_tsd_offset = registration.tsd_offset;
+                g_vtrace.guest_mach_self_offset = registration.mach_self_offset;
+            }
+        }
+        uint32_t features = vtrace_workqueue_features();
+        set_bsd_result(state, features, 0, 0);
+        log_syscall(num, args, features, 0, 0, "intercept");
         return;
     }
+
+    if (!g_vtrace.opts.use_hv) {
+        uint64_t result = 0;
+        int error = vtrace_workqueue_syscall(num, args, &result);
+        if (error >= 0) {
+            if (error) result = (uint64_t)error;
+            set_bsd_result(state, result, 0, error != 0);
+            log_syscall(num, args, result, error != 0, 0, "workqueue");
+            return;
+        }
+    }
+
+    if (num == 360 && g_vtrace.guest_bsdthread_start) { // bsdthread_create
+        int error = g_vtrace.opts.use_hv ? vtrace_hv_start_thread(args) : vtrace_dbt_start_thread(args);
+        uint64_t result = error ? (uint64_t)error : args[3];
+        set_bsd_result(state, result, 0, error != 0);
+        log_syscall(num, args, result, error != 0, 0, NULL);
+        return;
+    }
+
+    if (num == 361) vtrace_pthread_finish(args); // bsdthread_terminate
 
     if (num == 59) { // execve: re-exec under vtrace_darwin so tracing continues!
         const char *path = (const char *)(uintptr_t)args[0];
@@ -762,6 +845,11 @@ void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
         int rc = reexec_under_vtrace(path, gargv, genvp);
         set_bsd_result(state, (uint64_t)(-rc), 0, 1);
         log_syscall(num, args, (uint64_t)(-rc), 1, 0, "follow exec failed");
+        return;
+    }
+
+    if (num == 244 && g_vtrace.opts.audit_path && args[1]) {
+        spawn_under_vtrace(state, args);
         return;
     }
 
@@ -807,7 +895,7 @@ void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
         host_svc80(host_args, num, &rx0, &rx1, &carry);
         set_bsd_result(state, rx0, rx1, carry);
         if (!carry && rx0 != UINT64_MAX && args[1] > 0) {
-            vtrace_dbt_invalidate(rx0, (size_t)args[1]);
+            if (!g_vtrace.opts.use_hv) vtrace_dbt_invalidate(rx0, (size_t)args[1]);
         }
         log_syscall(num, args, rx0, carry, 0, NULL);
         return;
@@ -824,7 +912,7 @@ void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
         host_svc80(host_args, num, &rx0, &rx1, &carry);
         set_bsd_result(state, rx0, rx1, carry);
         if (!carry && args[1] > 0) {
-            vtrace_dbt_invalidate(args[0], (size_t)args[1]);
+            if (!g_vtrace.opts.use_hv) vtrace_dbt_invalidate(args[0], (size_t)args[1]);
         }
         log_syscall(num, args, rx0, carry, 0, NULL);
         return;
@@ -836,7 +924,7 @@ void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
         host_svc80(args, num, &rx0, &rx1, &carry);
         set_bsd_result(state, rx0, rx1, carry);
         if (!carry && args[1] > 0) {
-            vtrace_dbt_invalidate(args[0], (size_t)args[1]);
+            if (!g_vtrace.opts.use_hv) vtrace_dbt_invalidate(args[0], (size_t)args[1]);
         }
         log_syscall(num, args, rx0, carry, 0, NULL);
         return;
@@ -847,5 +935,6 @@ void vtrace_handle_darwin_svc(AArch64ThreadState *state, uint64_t pc) {
     int carry = 0;
     host_svc80(args, num, &rx0, &rx1, &carry);
     set_bsd_result(state, rx0, rx1, carry);
+    if (!carry && g_vtrace.opts.audit_path) vtrace_audit_file(num, args, rx0);
     log_syscall(num, args, rx0, carry, 0, NULL);
 }

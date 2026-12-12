@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -24,7 +25,7 @@ typedef struct {
     uint32_t node_fds; // bit i: node i comes with a descriptor
     uint32_t lengths[2];
     uint64_t flags;
-    uint32_t mode;
+    uint32_t mode, uid, gid;
     KernelTimespec times[2];
     KernelOwner owner;
     int32_t stage;
@@ -170,7 +171,8 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
         .magic = ROOTFS_REQUEST_MAGIC, .query = query,
         .mounts = {request->nodes[0].mount, request->nodes[1].mount},
         .lengths = {(uint32_t)first_length, (uint32_t)next_length},
-        .flags = request->flags, .mode = request->mode, .times = {request->times[0], request->times[1]},
+        .flags = request->flags, .mode = request->mode, .uid = request->uid, .gid = request->gid,
+        .times = {request->times[0], request->times[1]},
         .owner = request->owner, .stage = request->stage,
     }};
     int fds[4];
@@ -252,7 +254,8 @@ static int unpack(const Rootfs *fs, const RootfsMessage *message, size_t bytes, 
         memchr(payload + first, 0, second - 1))
         return EINVAL;
     *request = (RootfsRequest){.query = query, .paths = {payload, payload + first}, .flags = packet->flags,
-                               .mode = packet->mode, .times = {packet->times[0], packet->times[1]},
+                               .mode = packet->mode, .uid = packet->uid, .gid = packet->gid,
+                               .times = {packet->times[0], packet->times[1]},
                                .owner = packet->owner, .stage = packet->stage};
     size_t used = 1;
     // Only the queries of two paths take a second node.
@@ -283,12 +286,15 @@ static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes
         if (request.flags < fs->count) {
             reply->mounts.flags = fs->mounts[request.flags].flags;
             strcpy(reply->mounts.prefix, fs->mounts[request.flags].prefix);
+            snprintf(reply->mounts.host_path, sizeof(reply->mounts.host_path), "%s",
+                     fs->mounts[request.flags].dir.host_path);
             if ((fs->mounts[request.flags].flags & ROOTFS_PACK) && fs->mounts[request.flags].pack_fd >= 0) {
                 int duped = fcntl(fs->mounts[request.flags].pack_fd, F_DUPFD_CLOEXEC, 0);
                 if (duped < 0) return linux_errno_from_posix(errno);
                 *file = duped;
             }
         }
+        reply->mounts.boot_code = fs->boot_code;
         return 0;
     }
     return -rootfs_answer(fs, &request, reply, file);

@@ -14,12 +14,12 @@ target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64
 # macOS's vmia (host/darwin/launch.c): the command, and the worker of its instances, whose copy in
 # ELFRuntimeWorker.app is signed into the App Sandbox (build.sh). The x86-64 one, which Rosetta runs,
 # is its own worker (build_macos_rosetta.sh).
-target darwin-vmia: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
-target darwin-x86_64-vmia: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
+target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
+target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 abi-darwin darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
 # aarch64-ios.
-target ios-aarch64-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 ios-worker gpu-gles-native gpu-ios display-kernel display-headless display-darwin fetch fetch-darwin
+target ios-aarch64-worker: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 ios-worker gpu-gles-native gpu-ios display-kernel display-headless display-darwin fetch fetch-darwin
 # Optional: 32-bit (WoW64) code of that worker run on Unicorn, linked in only with VMIA_X86_COMPAT_UNICORN
 # (build_macos_rosetta.sh).
 target darwin-x86_64-compat: macos-x86_64-compat
@@ -196,6 +196,7 @@ core/instance/broker_role.c
 abi/cpu_model.c
 abi/isa_policy.c
 abi/signal_layout.c
+abi/darwin/sandbox.c
 
 # What tests need beyond the sections they test.
 [test-support]
@@ -217,6 +218,8 @@ core/mm/guest_memory.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
 core/mm/guest_window.c
+core/mm/mm.c
+core/snapshot/lazy.c
 core/util/debug_options.c
 
 # The ELF suite's native FD table unit, linked with the host section's synchronization code.
@@ -370,6 +373,18 @@ abi/x86_64/ptrace.c
 [abi-aarch64]
 abi/aarch64/signal_frame.c
 abi/aarch64/ptrace.c
+
+[abi-darwin]
+abi/darwin/bootstrap.c
+abi/darwin/iokit.c
+abi/darwin/macho.c
+abi/darwin/cache.c
+core/gpu/gpu.c
+core/task/darwin_devices.c
+core/task/darwin_program.c
+core/task/darwin_surface.c
+core/task/darwin_syscall.c
+core/task/darwin_workqueue.c
 
 [macos-x86_64-compat]
 host/darwin/compat_x86.c
@@ -561,6 +576,8 @@ host/darwin/rootfs_ipc.c
 host/posix/ipc.c
 host/posix/dialer_host.c
 host/darwin/instance_jobs.c
+host/darwin/gpu_server.c
+host/darwin/gpu_proxy.c
 host/darwin/instance_service.c
 host/darwin/tty_mode.c
 host/darwin/serial_control.c
@@ -570,43 +587,108 @@ host/posix/usage.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c
 
+[macos-instance-control]
+host/darwin/instance_control.c
+host/posix/ipc.c
+
 # What both AArch64 Darwin workers (macOS, iOS) run guest processes with: the AArch64 shadow
 # engine's host (fixed_native.c, shadow_share.c) and the processes as the workers assemble them
 # (aarch64_guest.h).
 [darwin-aarch64]
 host/darwin/aarch64_guest.c
+host/darwin/shared_cache.c
 host/darwin/fixed_native.c
+host/darwin/guest_primitives.c
 host/darwin/shadow_share.c
 
 # The macOS AArch64 worker: a process its instance's supervisor spawns.
 [macos-worker]
 worker/darwin_aarch64.c
 host/darwin/hv_aarch64.c
+host/darwin/hv_aarch64_vm.c
 host/darwin/worker_start.c
 
 # The iOS AArch64 worker: a library in an app's process, which creates no process.
 [ios-worker]
 worker/ios_aarch64.c
 
+# Cross-platform pure-C Mach-O code signature verifier (abi/darwin/codesign.h).
+[darwin-codesign]
+include third_party/mbedtls/vmia
+include third_party/mbedtls/include
+abi/darwin/codesign.c
+third_party/mbedtls/library/aes.c
+third_party/mbedtls/library/aesce.c
+third_party/mbedtls/library/aesni.c
+third_party/mbedtls/library/asn1parse.c
+third_party/mbedtls/library/asn1write.c
+third_party/mbedtls/library/base64.c
+third_party/mbedtls/library/bignum.c
+third_party/mbedtls/library/bignum_core.c
+third_party/mbedtls/library/chacha20.c
+third_party/mbedtls/library/chachapoly.c
+third_party/mbedtls/library/cipher.c
+third_party/mbedtls/library/cipher_wrap.c
+third_party/mbedtls/library/constant_time.c
+third_party/mbedtls/library/ctr_drbg.c
+third_party/mbedtls/library/ecdh.c
+third_party/mbedtls/library/ecdsa.c
+third_party/mbedtls/library/ecp.c
+third_party/mbedtls/library/ecp_curves.c
+third_party/mbedtls/library/entropy.c
+third_party/mbedtls/library/entropy_poll.c
+third_party/mbedtls/library/gcm.c
+third_party/mbedtls/library/md.c
+third_party/mbedtls/library/oid.c
+third_party/mbedtls/library/pem.c
+third_party/mbedtls/library/pk.c
+third_party/mbedtls/library/pk_ecc.c
+third_party/mbedtls/library/pk_wrap.c
+third_party/mbedtls/library/pkparse.c
+third_party/mbedtls/library/platform.c
+third_party/mbedtls/library/platform_util.c
+third_party/mbedtls/library/poly1305.c
+third_party/mbedtls/library/psa_crypto.c
+third_party/mbedtls/library/psa_crypto_aead.c
+third_party/mbedtls/library/psa_crypto_cipher.c
+third_party/mbedtls/library/psa_crypto_client.c
+third_party/mbedtls/library/psa_crypto_driver_wrappers_no_static.c
+third_party/mbedtls/library/psa_crypto_ecp.c
+third_party/mbedtls/library/psa_crypto_hash.c
+third_party/mbedtls/library/psa_crypto_mac.c
+third_party/mbedtls/library/psa_crypto_random.c
+third_party/mbedtls/library/psa_crypto_rsa.c
+third_party/mbedtls/library/psa_crypto_slot_management.c
+third_party/mbedtls/library/psa_util.c
+third_party/mbedtls/library/rsa.c
+third_party/mbedtls/library/rsa_alt_helpers.c
+third_party/mbedtls/library/sha256.c
+third_party/mbedtls/library/sha512.c
+
 # What starts and serves an instance on macOS (host/darwin/instance.h): vmia's part
 # (core/instance/launch.h), the supervisor, which holds the guest's host directories as DirFs
 # (host/darwin/rootfs.h), and the worker's start record.
 [macos-instance]
+host/darwin/boot_ios.c
+host/darwin/darwin_trace.c
 host/darwin/launch.c
 host/darwin/sandbox.c
 host/darwin/worker_start.c
 host/posix/control.c
 host/darwin/instance.c
+host/darwin/instance_control.c
+host/darwin/darwin_display.c
 host/darwin/process.c
 host/darwin/rootfs.c
 host/darwin/rootfs_ipc.c
 host/darwin/instance_jobs.c
+host/darwin/gpu_server.c
+host/darwin/gpu_proxy.c
 host/darwin/instance_service.c
 host/darwin/tty_mode.c
 host/darwin/serial_control.c
 host/posix/serial.c
 host/darwin/serial_discovery.c
-host/posix/ipc.c
 host/posix/dialer_host.c
 host/posix/host_file.c
 host/posix/dir_fs.c

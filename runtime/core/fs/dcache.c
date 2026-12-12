@@ -561,8 +561,15 @@ void kernel_dcache_forget_fs(const void *fs) {
 }
 
 void kernel_dcache_forked(void) {
+    // Another parent thread may have been mid-mutation of buckets/recency lists at fork(),
+    // so drop all inherited entries rather than merely clearing the spinlocks.
+    memset(&cache, 0, sizeof(cache));
     atomic_flag_clear_explicit(&cache.lock, memory_order_release);
-    for (unsigned index = 0; index < STRIPES; ++index) stripe_unlock(&stripes[index]);
+    for (unsigned index = 0; index < STRIPES; ++index) {
+        stripes[index].hits = 0;
+        stripes[index].misses = 0;
+        stripe_unlock(&stripes[index]);
+    }
     kernel_owner_forked();
 }
 

@@ -12,7 +12,11 @@ enum {
     WORKER_START_FD = 7, // what it runs, and how (worker_start.h)
     WORKER_READY_FD = 8, // where it says its program is about to run, when its start record says so
     WORKER_RESTORE_FD = 9, // a restore: the snapshot it continues, a file
-    WORKER_FIRST_FREE_FD = 10,
+    WORKER_CACHE_READ_FD = 10, WORKER_CACHE_WRITE_FD = 11,
+    WORKER_FIRST_FREE_FD = 12,
+    WORKER_TRACE = 1, WORKER_SYSCALL_STATS = 2, WORKER_NO_WRITE_WATCH = 32,
+    WORKER_DARWIN_INIT = 64, // trusted launcher only
+    WORKER_OPTIONS = WORKER_TRACE | WORKER_SYSCALL_STATS | WORKER_NO_WRITE_WATCH,
 };
 
 // The one argument a worker is started with: its role (host/darwin/launch.c, instance_role).

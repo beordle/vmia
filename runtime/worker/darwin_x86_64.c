@@ -276,7 +276,13 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     X86Thread *child = NULL;
     if (posix_memalign((void **)&child, 64, sizeof(*child))) return -LINUX_ENOMEM;
     memset(child, 0, sizeof(*child));
-    kernel_task_clone(&child->thread.task, current);
+    kernel_task_clone(&child->thread.task, current, 1);
+    int files_error = kernel_task_clone_files(&child->thread.task, current, args[0]);
+    if (files_error) {
+        kernel_task_release(&child->thread.task);
+        free(child);
+        return files_error;
+    }
     child->clear_tid = args[0] & KERNEL_CLONE_CHILD_CLEARTID ? args[3] : 0;
     x86_shadow_thread_clone(&child->state, &parent->state, NULL, args[1]);
     if (args[0] & KERNEL_CLONE_SETTLS) child->state.fs_base = args[4];
@@ -303,7 +309,8 @@ static void end_thread(X86Thread *thread, int status) {
     uint64_t address = thread->clear_tid;
     uint32_t zero = 0;
     if (address && !guest_copy_out(&worker.memory, address, &zero, sizeof(zero)))
-        darwin_futex_wake_word(&worker.memory, address, 1);
+        darwin_futex_wake_word(darwin_guest_futex_table(thread->thread.task.process), &worker.memory,
+                               address, 1);
     darwin_guest_thread_detach(&thread->thread);
     if (!--worker.threads) {
         darwin_guest_on_exit(status);

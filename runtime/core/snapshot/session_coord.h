@@ -12,8 +12,9 @@
 #include <stdint.h>
 
 enum {
-    SNAPSHOT_SESSION_LIMIT = 16,
-    SNAPSHOT_SESSION_OBJECT_LIMIT = 512,
+    SNAPSHOT_SESSION_LIMIT = 256,
+    SNAPSHOT_SESSION_OBJECT_LIMIT = 8192,
+    SNAPSHOT_DARWIN_BACKINGS_MAX = 2048,
 };
 
 enum {
@@ -58,8 +59,19 @@ typedef struct {
 } KernelSnapshotSharedEntry;
 
 typedef struct {
+    uint32_t old_index;
+    uint32_t old_generation;
+    uint32_t kind; // KERNEL_OBJECT_DARWIN_MEMORY or KERNEL_OBJECT_DARWIN_SURFACE
+    uint32_t reserved;
+    uint64_t size;
+    int64_t handle_id;     // broker hold_handle id of the restored backing
+    KernelObjectId new_id; // restored KernelObjectId in Instance.objects
+} KernelSnapshotDarwinBacking;
+
+typedef struct {
     _Atomic uint32_t epoch;       // incremented per checkpoint round
     _Atomic uint32_t state;       // SNAPSHOT_COORD_*
+    _Atomic uint32_t capture_active; // concurrency limiter during SNAPSHOT_COORD_CAPTURING
     uint32_t same_cpu;
     uint32_t member_count;
     KernelWakePoint wake;         // rung on every state/member/barrier transition
@@ -69,9 +81,24 @@ typedef struct {
     _Atomic uint32_t restore_arrived;      // count of workers at the start barrier
     _Atomic uint32_t restore_go;           // 1 = all workers resume guest code; 2 = abort
     KernelSnapshotSharedEntry shared_files[SNAPSHOT_SESSION_OBJECT_LIMIT + 1];
+    uint32_t darwin_backing_count;
+    KernelSnapshotDarwinBacking darwin_backings[SNAPSHOT_DARWIN_BACKINGS_MAX];
 } KernelSnapshotCoord;
 
 // Shared multi-worker restore barrier helpers (used by Darwin AArch64/x86-64 and Linux x86-64).
+static inline const KernelSnapshotDarwinBacking *snapshot_coord_find_darwin_backing(
+    const KernelSnapshotCoord *coord, uint32_t old_index, uint32_t old_generation) {
+    if (!coord || !old_index) return NULL;
+    uint32_t count = coord->darwin_backing_count;
+    if (count > SNAPSHOT_DARWIN_BACKINGS_MAX) count = SNAPSHOT_DARWIN_BACKINGS_MAX;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (coord->darwin_backings[i].old_index == old_index &&
+            coord->darwin_backings[i].old_generation == old_generation)
+            return &coord->darwin_backings[i];
+    }
+    return NULL;
+}
+
 static inline int snapshot_coord_restore_wait_leader(KernelSnapshotCoord *coord, unsigned timeout_ms,
                                                      void (*sleep_1ms)(void)) {
     uint32_t lr = atomic_load_explicit(&coord->restore_leader_ready, memory_order_acquire);

@@ -8,6 +8,7 @@
 // core/syscall.c calls them on the process's KernelFiles (KernelProcess.files), with the arguments
 // as it normalizes them (below).
 
+#include "core/fd/file_lock.h"
 #include "core/fd/files.h"
 #include "core/guest.h"
 
@@ -41,6 +42,25 @@ enum { KERNEL_TIMES_TIMESPEC = 0, KERNEL_TIMES_TIMEVAL = 1, KERNEL_TIMES_UTIMBUF
 int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, KernelFileCall op,
                                const uint64_t args[6]);
 
+// openat can prohibit symbolic links and can open a directory with search access alone.
+enum { KERNEL_OPEN_SEARCH = 0x100 };
+int64_t kernel_files_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                            unsigned path_flags);
+int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                                    unsigned path_flags, uint64_t guard, unsigned guard_flags);
+int64_t kernel_files_unlinkat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                              unsigned path_flags);
+
+// Checks the guest's policy before making a new executable mapping of an open file.
+int kernel_files_check_exec_map(const KernelFiles *files, int fd);
+// Checks execution of the retained program or a script's retained interpreter.
+int kernel_files_check_exec(const KernelFiles *files, const GuestFileDescription *file, int interpreter,
+                            uint16_t *release_policy);
+
+// Update the named entry, or the open file if address is zero. NULL times means now.
+int64_t kernel_files_set_times(KernelFiles *files, const GuestMemory *memory, int fd, uint64_t address,
+                               uint64_t flags, const KernelTimespec times[2]);
+
 // Creates an instance-shared pipe owned by the caller's filesystem credentials.
 struct Instance;
 int kernel_files_pipe(struct Instance *instance, GuestFdTable *files, const GuestMemory *memory,
@@ -70,6 +90,9 @@ int kernel_files_locks_held(KernelFiles *files, struct KernelProcess *process, c
 int kernel_files_lock_retake(KernelFiles *files, struct KernelProcess *process, GuestFileDescription *file,
                              const KernelHeldLock *lock);
 
+// POSIX / OFD byte-range lock on open `fd` using a host-memory LinuxFlock struct (for Darwin ABI translation).
+int64_t kernel_files_fcntl_lock(KernelFiles *files, int fd, int command, LinuxFlock *lock);
+
 // chdir to `path`, a host string: for setting a process's first working directory.
 int kernel_files_chdir(KernelFiles *files, const char *path);
 int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint64_t address);
@@ -84,6 +107,7 @@ int kernel_files_mkdir(const KernelPath *path, uint32_t mode);
 // Opens guest path `path` (a host string) for the host itself, with open flags `kflags`: the open
 // file, with a reference, in *file. Returns 0 or a negative errno.
 int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file);
+int kernel_files_open_action(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file);
 
 // The whole contents of a file that execve loads: a view the host mapped (KernelFileOps.view),
 // or a copy. Read-only either way. With what the file was before any of it was read: its stat,
@@ -107,5 +131,7 @@ int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes);
 void kernel_file_bytes_release(KernelFileBytes *bytes);
 // The stat of an open file, as fstat reports it.
 int kernel_file_stat(const GuestFileDescription *file, KernelStat *out);
+int kernel_files_stat_at(KernelFiles *files, const GuestMemory *memory, int dirfd, uint64_t address,
+                         unsigned flags, KernelStat *out);
 
 #endif

@@ -191,8 +191,9 @@ static MmFile *keep_file(const MmSpace *space, const MmSource *source, unsigned 
 // (RECORD_FLAGS). A region that straddles a bound splits in two, so the new list has at most two
 // more entries than the old one. An object that no region names any more is let go of
 // (core/instance/object.h), and a file that none names (MmFile).
-static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, unsigned mask,
-                  KernelObjectId object, uint64_t offset, MmFile *file, uint64_t file_offset) {
+static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, unsigned mask,
+                         KernelObjectId object, uint64_t offset, MmFile *file, uint64_t file_offset,
+                         int (*replace)(void *), void *context) {
     if (!size || size > UINT64_MAX - start) return -LINUX_EINVAL;
     uint64_t end = start + size;
     size_t count = memory->region_count;
@@ -220,6 +221,13 @@ static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, 
         updated[used++] = (GuestRegion){.start = {start}, .size = size, .permissions = bits, .object = object,
                                         .offset = kernel_object_valid(object) ? offset : 0, .file = file,
                                         .file_offset = file ? file_offset : 0};
+    if (replace) {
+        int error = replace(context);
+        if (error) {
+            free(updated);
+            return error;
+        }
+    }
     GuestRegion *old = memory->regions;
     memory->regions = updated;
     memory->region_count = coalesce(updated, used);
@@ -235,6 +243,17 @@ static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, 
     }
     free(old);
     return 0;
+}
+
+static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, unsigned mask,
+                  KernelObjectId object, uint64_t offset, MmFile *file, uint64_t file_offset) {
+    return record_change(memory, start, size, mode, bits, mask, object, offset, file, file_offset, NULL, NULL);
+}
+
+int mm_replace_shared_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
+                             KernelObjectId object, int (*replace)(void *), void *context) {
+    return record_change(memory, start, size, RECORD_MAP, permissions | GUEST_SHARED, 0,
+                         object, 0, NULL, 0, replace, context);
 }
 
 static const KernelObjectId no_object;
@@ -263,6 +282,10 @@ int mm_record_unmap(GuestMemory *memory, uint64_t start, uint64_t size) {
 int mm_record_protect(GuestMemory *memory, uint64_t start, uint64_t size, unsigned access) {
     return record(memory, start, size, RECORD_FLAGS, access, GUEST_READ | GUEST_WRITE | GUEST_EXEC, no_object, 0,
                   NULL, 0);
+}
+
+int mm_record_restrict(GuestMemory *memory, uint64_t start, uint64_t size, unsigned restrictions) {
+    return record(memory, start, size, RECORD_FLAGS, restrictions, restrictions, no_object, 0, NULL, 0);
 }
 
 // What `region` takes from the layout: a shared mapping takes the whole granules it touches (mm.h).
@@ -540,7 +563,7 @@ static int64_t place(const MmSpace *space, uint64_t hint, uint64_t low, uint64_t
     // taken: Windows has no room there, and the layout is the same on every host (mm.h).
     uint64_t span = size > UINT64_MAX - lead ? 0 : span_of(size + lead, alignment), at = hint & ~(alignment - 1);
     int shared = space->shared_low && at >= space->shared_low && at >= high;
-    int window = space->use_window_arena && at >= space->low;
+    int window = space->use_window_arena && at >= low;
     if (hint && span && (shared || window) && at <= space->high && span <= space->high - at &&
         find_free(space->memory, at, at + span, span, alignment) == at) {
         int error = take_new(&mapping, at + lead, size);
@@ -647,6 +670,11 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
     int64_t address;
     do address = place(space, start, low, high, size, alignment, lead, access, host_flags, source, offset);
     while (address == -LINUX_ENOMEM && size <= UINT64_MAX - lead && enlarge(&space, &larger, size + lead, &low, &high));
+    if (address == -LINUX_ENOMEM && !(flags & MAP_32BIT) &&
+        space->use_window_arena && space->arena_end && space->arena_end < space->high) {
+        address = place(space, start, space->arena_end, space->high, size, alignment, lead,
+                        access, host_flags, source, offset);
+    }
     if (address < 0) return address;
     // A new view of a shared object can write code the engine translated from another view.
     if (permissions & GUEST_SHARED) exec_invalidate(space->memory, (uint64_t)address, (size_t)size);
@@ -754,6 +782,8 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     unsigned requested = permissions & (protection & 1 ? ~0u : ~(unsigned)GUEST_READ);
     unsigned forbidden = requested << GUEST_MAY_NOT_SHIFT;
     if (permissions & GUEST_WRITE) forbidden |= GUEST_SHARED_NO_WRITE;
+    if (permissions) forbidden |= GUEST_NO_ACCESS;
+    if (permissions & GUEST_EXEC) forbidden |= GUEST_NO_EXEC;
     if (forbidden && touches(memory, start, size, forbidden)) return -LINUX_EACCES;
     if (stack < 0) {
         int error = split_stack(memory);

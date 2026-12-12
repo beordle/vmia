@@ -906,7 +906,14 @@ static int64_t clone_thread(KernelTask *task, const uint64_t args[6]) {
     if (!child) return -LINUX_ENOMEM;
     child->process = self;
     ir_interp_init(&child->interp);
-    kernel_task_clone(&child->task, task);
+    kernel_task_clone(&child->task, task, 1);
+    int files_error = kernel_task_clone_files(&child->task, task, request.flags);
+    if (files_error) {
+        kernel_task_release(&child->task);
+        ir_interp_destroy(&child->interp);
+        free(child);
+        return files_error;
+    }
     child->task.tid = (int32_t)args[5];
     child->s = parent->s;
     child->s.gpr[X86_RAX] = 0;

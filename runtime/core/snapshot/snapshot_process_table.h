@@ -22,6 +22,8 @@
 // ordered table of namespaces after the process records. Each namespace has an
 // ID, parent, canonical owner/group, depth, reference count, creation and setgroups
 // flags, and its UID and GID extents. Version 0 and 1 tasks start in the initial namespace.
+// Version 4 adds the instance's Darwin boot salt, hostname and task login names.
+// Version 5 adds the instance's Darwin Jetsam properties path.
 //
 // Version 0 was the table's memory as it was (KernelPidTable with its magic, version and size),
 // which two builds laid out differently: table version 2, with 104-byte records and no credentials
@@ -37,7 +39,7 @@
 #include "core/instance/process_table.h"
 #include "core/snapshot/snapshot.h"
 
-enum { SNAPSHOT_PROCESS_TABLE_VERSION = 3 };
+enum { SNAPSHOT_PROCESS_TABLE_VERSION = 7 };
 
 // Tables that have never held a user namespace can still be read by a version 1 worker.
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table);

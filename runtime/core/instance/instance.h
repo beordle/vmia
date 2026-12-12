@@ -73,6 +73,66 @@ typedef struct {
     KernelKeeper entries[KERNEL_PID_SLOTS]; // at most one per process, as the table holds them
 } KernelKeepers;
 
+typedef struct {
+    _Atomic uint32_t lock;
+    KernelObjectId surface; // An instance-owned reference keeps the last frame after the publisher exits.
+    uint64_t publisher;
+    uint64_t pixel_offset;
+    uint32_t width, height, stride;
+} KernelDarwinScanout;
+
+enum { KERNEL_DARWIN_CLIPBOARD_MAX = 4096 };
+typedef struct {
+    _Atomic uint32_t lock;
+    uint32_t length;
+    uint32_t origin; // 1 = host, 2 = guest
+    uint32_t reserved;
+    _Atomic uint64_t serial;
+    char text[KERNEL_DARWIN_CLIPBOARD_MAX];
+} KernelDarwinClipboard;
+
+enum { KERNEL_DARWIN_HOST_PORTS = 36 };
+typedef struct {
+    _Atomic uint32_t channels[KERNEL_DARWIN_HOST_PORTS];
+} KernelDarwinHostPorts;
+
+enum {
+    KERNEL_DARWIN_NVRAM_MAX = 32,
+    KERNEL_DARWIN_NVRAM_KEY_MAX = 64,
+    KERNEL_DARWIN_NVRAM_VAL_MAX = 256,
+    KERNEL_DARWIN_SMC_KEYS_MAX = 24,
+    KERNEL_DARWIN_VSND_STREAMS = 2,
+};
+
+typedef struct {
+    uint8_t used;
+    uint8_t pad[3];
+    uint32_t type;
+    uint32_t size;
+    char key[KERNEL_DARWIN_NVRAM_KEY_MAX];
+    uint8_t value[KERNEL_DARWIN_NVRAM_VAL_MAX];
+} KernelDarwinNvramEntry;
+
+typedef struct {
+    uint32_t sample_rate; // 0 = default (48000)
+    uint32_t channels;    // 0 = default (2)
+    uint32_t host_stream;
+    int32_t running;
+} KernelDarwinVsndStream;
+
+// Pointer-free, zero-initialized = default mutable state for virtual Darwin IOKit devices
+// (AppleARMBacklight, AppleVirtIOSound, IODTNVRAM, AppleSMC), shared across all guest processes.
+typedef struct KernelDarwinDevices {
+    _Atomic uint32_t lock;
+    uint32_t bl_initialized; // 0 = defaults (brightness=512, nits=300)
+    uint64_t bl_brightness;
+    uint64_t bl_nits_current;
+    KernelDarwinVsndStream vsnd_streams[KERNEL_DARWIN_VSND_STREAMS];
+    KernelDarwinNvramEntry nvram[KERNEL_DARWIN_NVRAM_MAX];
+    uint8_t smc_override_valid[KERNEL_DARWIN_SMC_KEYS_MAX];
+    uint8_t smc_override_value[KERNEL_DARWIN_SMC_KEYS_MAX][8];
+} KernelDarwinDevices;
+
 // What a process sees of its instance. Every process of every worker has one
 // (kernel_local_instance_init): the members that are the instance's shared state are always set;
 // the host's functions are NULL where no broker serves them, and the loopback network and egress
@@ -87,6 +147,13 @@ struct Instance {
     KernelCamera *camera;
     KernelBinder *binder;
     _Atomic uint32_t *mmap_rnd_bits; // system-wide ASLR policy, or the default when zero
+    KernelDarwinScanout *darwin_scanout;
+    _Atomic uint64_t *darwin_pointer; // x, y, buttons and scroll deltas
+    _Atomic uint64_t *darwin_keyboard; // 8-byte standard USB HID Boot Keyboard report
+    _Atomic uint64_t *darwin_display_mode; // width | (height << 16) | (scale << 32)
+    KernelDarwinClipboard *darwin_clipboard;
+    KernelDarwinHostPorts *darwin_host_ports;
+    KernelDarwinDevices *darwin_devices;
     // The GPU (core/gpu/virtgpu.h), host state of this process that the worker made: NULL where the
     // instance has none, and then there is no /dev/dri.
     struct KernelGpu *gpu;
@@ -289,6 +356,13 @@ typedef struct {
     KernelCamera camera;
     KernelBinder binder;
     _Atomic uint32_t mmap_rnd_bits;
+    KernelDarwinScanout darwin_scanout; // transient display contents
+    _Atomic uint64_t darwin_pointer;   // transient virtual HID input state
+    _Atomic uint64_t darwin_keyboard;  // transient virtual USB HID keyboard report
+    _Atomic uint64_t darwin_display_mode; // transient requested display mode (w, h, scale)
+    KernelDarwinClipboard darwin_clipboard; // transient bidirectional host<->guest clipboard
+    KernelDarwinHostPorts darwin_host_ports; // transient Mach names resolved via instance channels
+    KernelDarwinDevices darwin_devices; // virtual IOKit device mutable state (backlight, audio, NVRAM, SMC)
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
@@ -351,6 +425,9 @@ void kernel_local_instance_forked(KernelLocalInstance *local);
 // (core/event/futex.h), its holds on objects (core/instance/object.h) and its doorbell (core/event/wake.h). Workers call this, never the table alone. A host process that was not one
 // of the instance's is ignored, but for its part as a keeper: a keeper that is gone keeps nothing.
 // Returns the guest pid when this caller performed reaping, or 0 when already reported.
+void kernel_instance_reap_darwin_backings(Instance *instance);
+int kernel_instance_register_darwin_backing(Instance *instance, uint32_t kind, int64_t handle, uint64_t size,
+                                           KernelObjectKey *key, KernelObjectId *object);
 int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
                                      uint64_t system_ns);
 

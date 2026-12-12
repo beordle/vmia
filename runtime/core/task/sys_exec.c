@@ -104,14 +104,16 @@ static int prepend(KernelExec *exec, size_t count, char *const front[], size_t d
 }
 
 // Reads the file at exec->path, or exec->file when it is already open, then each "#!"
-// interpreter in turn, until an ELF file.
+// interpreter in turn, until a binary. Authorize the retained file before reading it.
 static int load(KernelFiles *files, KernelExec *exec) {
     char current[KERNEL_PATH_MAX];
     strcpy(current, exec->path);
     for (int depth = 0;; ++depth) {
         int opened = !exec->file;
-        int error = exec->file ? kernel_file_load(exec->file, &exec->contents)
-                               : kernel_files_load(files, current, &exec->contents, &exec->file);
+        int error = opened ? kernel_files_open(files, current, KOPEN_RDONLY, &exec->file) : 0;
+        uint16_t release_policy = 0;
+        if (!error) error = kernel_files_check_exec(files, exec->file, depth != 0, &release_policy);
+        if (!error) error = kernel_file_load(exec->file, &exec->contents);
         if (error) return error;
         if (kernel_path_normalize(files->fs->cwd.path, current, exec->program,
                                   sizeof(exec->program), NULL))
@@ -127,6 +129,7 @@ static int load(KernelFiles *files, KernelExec *exec) {
         if (!matched_bm &&
             !kernel_exec_shebang((const char *)exec->contents.data, exec->contents.size, interpreter, argument,
                                  &has_argument)) {
+            exec->darwin_release_policy = release_policy;
             // A file opened here is named as Linux names it, by the path its links lead to: that of
             // /bin/busybox for /bin/sh, of the program itself for /proc/self/exe.
             char named[KERNEL_PATH_MAX];
@@ -215,6 +218,15 @@ int kernel_exec_copy(KernelFiles *files, const GuestMemory *memory, uint64_t pat
     if (!error) error = guest_copy_string_vector(memory, argv, arguments, ARGUMENT_SLOTS, &cursor, &remaining, &argc);
     if (!error)
         error = guest_copy_string_vector(memory, envp, environment, ARGUMENT_SLOTS, &cursor, &remaining, &envc);
+    if (!error) {
+        const char *oslog = getenv("ELFRUN_OSLOG_STDERR");
+        if (oslog && *oslog && (!strcmp(oslog, "*") || strstr(name, oslog)) && envc + 1 < ARGUMENT_SLOTS) {
+            int has_var = 0;
+            for (size_t i = 0; i < envc; ++i)
+                if (!strncmp(environment[i], "ACTIVITY_LOG_STDERR=", 20)) { has_var = 1; break; }
+            if (!has_var) environment[envc++] = "ACTIVITY_LOG_STDERR=1";
+        }
+    }
     if (!error) error = kernel_exec_open(files, name, argc, arguments, envc, environment, out);
     free(environment);
     free(arguments);

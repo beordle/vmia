@@ -25,6 +25,10 @@ typedef struct {
     // prepare a specific in-process guest for SNAPSHOT_SESSION capture.
     KernelInprocess *inprocess;
     const char *(*prepare_process)(KernelProcess *process, KernelSnapshotSave *save, MmSpace *memory);
+    // Optional: quiesce/resume host async relay callbacks (Mach poll/ingest, memory pressure)
+    // before freezing / after resuming so no relay mutates memory->regions or spawns workqueue
+    // threads while the process is frozen for snapshot capture.
+    void (*quiesce_relays)(int enable);
     int diagnostic_fd; // where the gate says what only the worker can tell
 } DarwinSnapshotEngine;
 

@@ -298,6 +298,9 @@ int snapshot_lazy_fill_from_buffer(SnapshotLazy *lazy, const unsigned char *buf,
 //   0  if `address` is not covered by any missing chunk (caller passes to watch/guest fault),
 //  <0  on fatal read/verification/fill error.
 int snapshot_lazy_fault(SnapshotLazy *lazy, uint64_t address);
+// Returns 1 if `address` belongs to a chunk already in SNAPSHOT_CHUNK_READY (e.g. filled by another
+// thread while this thread's fault was in flight), else 0.
+int snapshot_lazy_chunk_ready(SnapshotLazy *lazy, uint64_t address);
 
 // Ensures every missing chunk overlapping [start, start + size) is filled before a host syscall
 // accesses guest memory directly. Returns 0 or a negative Linux errno.

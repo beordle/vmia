@@ -1307,6 +1307,7 @@ static const KernelFsOps fuse_ops = {
     .open = fuse_open,
     .stat = fuse_stat,
     .statfs = fuse_statfs,
+    .statfs_needs_server = 1,
     .readlink = fuse_readlink,
     .mkdir = fuse_mkdir,
     .mknod = fuse_mknod,

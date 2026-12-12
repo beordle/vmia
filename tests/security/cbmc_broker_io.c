@@ -77,6 +77,9 @@ enum {
     BIO_REGDIR = 14,
     BIO_FCHMOD = 15,
     BIO_OWNER = 16,
+    BIO_FDLOCKS = 17,
+    BIO_PAGEMAP = 18,
+    VERIF_PAGEMAP_MAX = 512, // entries of one answer: its 4096 bytes
     // core/fd/owner.h's KERNEL_OWNER_MAX; host/posix/host_file.h's HostOwnerOp.
     VERIF_OWNER_MAX = 24,
     HOST_OWNER_STAT = 0,
@@ -267,6 +270,13 @@ static long mock_owner_attribute(int dirfd, const char *name, int nofollow, int 
     long got = nondet_int();
     if (got > (long)room) got = (long)room; // the host writes no more than the room it is given
     return got;
+}
+
+// The sender's own /proc files (fdinfo, pagemap), named by the broker from the sender's verified pid:
+// never a name the worker sent, never another process.
+static int mock_sender_proc(int64_t sender, int64_t verified) {
+    __CPROVER_assert(sender == verified, "a /proc read names the sender itself");
+    return nondet_int();
 }
 
 // ---- Exact Logic Under Verification (from runtime/host/linux/broker.c) -------------------------
@@ -472,6 +482,28 @@ static void serve_broker_io_framing_model(uint32_t subop, int32_t arg1, uint32_t
         long done = op == HOST_OWNER_SET ? mock_owner_attribute(fds[1], n1, !itself, op, value, len2, 0, is_ro)
                                          : mock_owner_attribute(fds[1], n1, !itself, op, NULL, 0, room, is_ro);
         if (done > 0) __CPROVER_assert((size_t)done <= sizeof(reply), "owner reply fits the reply's data");
+    } else if (subop == BIO_FDLOCKS) {
+        // sender_fd_locks: no name, no descriptor used; the sender's own fdinfo; the answer bounded.
+        int64_t sender = nondet_int();
+        if (len1 || len2 || arg1 < 0) return;
+        (void)mock_sender_proc(sender, sender);
+        size_t length = (size_t)nondet_uint();
+        if (length > VERIF_DATA_CAP) return; // sender_fd_locks answers -ENOSPC past the room
+        __CPROVER_assert(length <= VERIF_DATA_CAP, "fdinfo lock lines fit the reply");
+    } else if (subop == BIO_PAGEMAP) {
+        // sender_pagemap: the first page in d1 (8 bytes), a count within one answer, flags alone.
+        int64_t sender = nondet_int();
+        uint64_t first;
+        if (len1 != sizeof(first) || len2) return;
+        memcpy(&first, d1, sizeof(first));
+        if (arg1 <= 0 || arg1 > VERIF_PAGEMAP_MAX || first > UINT64_MAX / sizeof(uint64_t)) return;
+        (void)mock_sender_proc(sender, sender);
+        uint64_t offset = first * sizeof(uint64_t);
+        (void)offset;
+        uint64_t entry = ((uint64_t)nondet_uint() << 32) | nondet_uint();
+        entry &= ~((UINT64_C(1) << 55) - 1);
+        __CPROVER_assert((entry & ((UINT64_C(1) << 55) - 1)) == 0, "no frame number leaves the broker");
+        __CPROVER_assert((size_t)arg1 * sizeof(uint64_t) <= 4096, "pagemap answer fits the reply");
     } else if (subop == BIO_FDPATH) {
         if (count < 2 || fds[1] < 10 || fds[1] >= 10 + VERIF_DIR_CAP) return;
         assert_valid_dir_fd(fds[1]);

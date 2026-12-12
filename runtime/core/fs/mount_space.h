@@ -102,8 +102,8 @@ int kernel_mount_space_propagation(struct Instance *instance, const KernelFiles 
                                    int recursive, KernelMountPropagation propagation);
 void kernel_mount_space_peers(struct Instance *instance, const KernelFiles *files, KernelMountPeer *peers);
 enum { KERNEL_MOUNTNS_INODE = 4026531840u, KERNEL_MOUNTNS_DYNAMIC_INODE = 4026831840u, KERNEL_RUNTIME_MOUNT_ID_BASE = 65536u };
-// Removes the mount at `prefix` and propagates the event. A lazy detach includes its subtree.
-int kernel_mount_space_remove(struct Instance *instance, const char *prefix, int detach, int force);
+// Removes only the matching mount ID at expected->prefix and propagates the event. Detach includes its subtree.
+int kernel_mount_space_remove(struct Instance *instance, const KernelMountRecord *expected, int detach, int force);
 // The record mounted at `prefix`: 0 or -EINVAL.
 int kernel_mount_space_find(struct Instance *instance, const char *prefix, KernelMountRecord *out);
 // Some record of the table, when it has any (a snapshot refuses then): 0 or -ENOENT.

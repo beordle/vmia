@@ -21,6 +21,10 @@ struct GuestFileDescription {
     // guest_file_atomic_position: 0 not asked yet, else POSITION_KNOWN and the file's answer. Every
     // thread that asks computes the same, so a race only asks twice.
     uint8_t atomic_position; // atomic
+    // A guarded open cannot be duplicated. Keep its immutable guard with that file description.
+    uint8_t guard_flags;
+    uint8_t nosigpipe; // atomic: Darwin SO_NOSIGPIPE / F_SETNOSIGPIPE
+    uint64_t guard;
     const struct KernelProcess *lease_holder; // atomic; guest_file_lease_holder
 };
 
@@ -95,6 +99,7 @@ void guest_fd_table_init(GuestFdTable *table) {
 }
 
 void guest_fd_table_after_fork(GuestFdTable *table) {
+    __atomic_store_n(&table->lock, 0, __ATOMIC_RELAXED);
     table->posix_lock_pid = 0;
     table->shared_owner_pid = 0;
 }
@@ -129,6 +134,20 @@ unsigned guest_file_atomic_position(GuestFileDescription *file) {
 
 const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
     return file ? &file->resource : NULL;
+}
+
+unsigned guest_file_guard_flags(const GuestFileDescription *file) { return file ? file->guard_flags : 0; }
+uint64_t guest_file_guard(const GuestFileDescription *file) { return file ? file->guard : 0; }
+void guest_file_set_guard(GuestFileDescription *file, uint64_t guard, unsigned flags) {
+    if (!file) return;
+    file->guard = guard;
+    file->guard_flags = flags;
+}
+int guest_file_nosigpipe(const GuestFileDescription *file) {
+    return file ? __atomic_load_n(&file->nosigpipe, __ATOMIC_RELAXED) != 0 : 0;
+}
+void guest_file_set_nosigpipe(GuestFileDescription *file, int enabled) {
+    if (file) __atomic_store_n(&file->nosigpipe, enabled ? 1u : 0u, __ATOMIC_RELAXED);
 }
 
 GuestFileAsync *guest_file_async(GuestFileDescription *file) { return &file->async; }
@@ -343,10 +362,19 @@ static void release_file(GuestFileDescription *file, void (*final_close)(GuestFd
 
 void guest_file_release(GuestFileDescription *file) { release_file(file, NULL); }
 
-static int close_where(GuestFdTable *table, int fd, int concurrent_only, void (*final_close)(GuestFdResource)) {
+static int close_where(GuestFdTable *table, int fd, int concurrent_only, void (*final_close)(GuestFdResource),
+                       int user, const uint64_t *guard) {
     if (!in_range(fd)) return -LINUX_EBADF;
     table_lock(table);
     GuestFileDescription *file = table->entries[fd].file;
+    if (file && user) {
+        int denied = guard ? (!file->guard_flags ? -LINUX_EINVAL : *guard != file->guard ? -LINUX_EPERM : 0)
+                           : (file->guard_flags & GUEST_FD_GUARD_CLOSE) ? -LINUX_EPERM : 0;
+        if (denied) {
+            table_unlock(table);
+            return denied;
+        }
+    }
     if (file && concurrent_only && !(file->resource.ops && file->resource.ops->concurrent)) {
         table_unlock(table);
         return 1;
@@ -363,13 +391,17 @@ static int close_where(GuestFdTable *table, int fd, int concurrent_only, void (*
     return 0;
 }
 
-int guest_fd_close(GuestFdTable *table, int fd) { return close_where(table, fd, 0, NULL); }
+int guest_fd_close(GuestFdTable *table, int fd) { return close_where(table, fd, 0, NULL, 0, NULL); }
 
-int guest_fd_close_with(GuestFdTable *table, int fd, void (*final_close)(GuestFdResource)) {
-    return close_where(table, fd, 0, final_close);
+int guest_fd_close_user(GuestFdTable *table, int fd, const uint64_t *guard) {
+    return close_where(table, fd, 0, NULL, 1, guard);
 }
 
-int guest_fd_close_concurrent(GuestFdTable *table, int fd) { return close_where(table, fd, 1, NULL); }
+int guest_fd_close_with(GuestFdTable *table, int fd, void (*final_close)(GuestFdResource)) {
+    return close_where(table, fd, 0, final_close, 0, NULL);
+}
+
+int guest_fd_close_concurrent(GuestFdTable *table, int fd) { return close_where(table, fd, 1, NULL, 1, NULL); }
 
 // Under `lock`: descriptor `fd` names `file` from now on; what it named before, for the caller to
 // let go of.
@@ -383,6 +415,11 @@ static GuestFileDescription *publish(GuestFdTable *table, int fd, GuestFileDescr
 
 static int install(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags) {
     table_lock(table);
+    if (guest_file_guard_flags(table->entries[fd].file) & GUEST_FD_GUARD_CLOSE) {
+        table_unlock(table);
+        guest_file_release(file);
+        return -LINUX_EPERM;
+    }
     GuestFileDescription *before = publish(table, fd, file, flags);
     table_unlock(table);
     if (before) {
@@ -417,7 +454,19 @@ int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags) 
     return file ? install_free(table, 0, file, flags) : -LINUX_ENOMEM;
 }
 
+int guest_fd_add_guarded(GuestFdTable *table, GuestFdResource resource, uint64_t guard, unsigned guard_flags) {
+    GuestFileDescription *file = guest_file_create(table, resource);
+    if (!file) return -LINUX_ENOMEM;
+    file->guard = guard;
+    file->guard_flags = guard_flags;
+    return install_free(table, 0, file, GUEST_FD_CLOEXEC);
+}
+
 int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned flags) {
+    if (file->guard_flags) {
+        guest_file_release(file);
+        return -LINUX_EPERM;
+    }
     return install_free(table, 0, file, flags);
 }
 
@@ -456,12 +505,33 @@ void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy) {
 }
 
 void guest_fd_table_forked(GuestFdTable *table) {
+    __atomic_store_n(&table->lock, 0, __ATOMIC_RELAXED);
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
         kernel_mutex_init(&table->entries[fd].file->position);
 }
 
 void guest_fd_table_close_all(GuestFdTable *table) {
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) guest_fd_close(table, fd);
+}
+
+void guest_fd_table_commit_copy(GuestFdTable *table, GuestFdTable *copy,
+                                const uint64_t replaced[GUEST_FD_BITMAP_WORDS]) {
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
+        if (!copy->entries[fd].file || (replaced[fd / 64] & (UINT64_C(1) << (fd % 64))))
+            guest_fd_close(table, fd);
+    for (int fd = guest_fd_next(copy, 0); fd >= 0; fd = guest_fd_next(copy, fd + 1)) {
+        GuestFdEntry next = copy->entries[fd];
+        copy->entries[fd] = (GuestFdEntry){0};
+        table_lock(table);
+        GuestFileDescription *before = publish(table, fd, next.file, next.flags);
+        table_unlock(table);
+        if (before) {
+            if (before != next.file && table->posix_lock_pid)
+                kernel_file_locks_close_fd(table, &before->resource);
+            guest_file_release(before);
+        }
+    }
+    memset(copy->used_bitmap, 0, sizeof(copy->used_bitmap));
 }
 
 void guest_fd_table_restore(GuestFdTable *table, GuestFdTable *saved) {
@@ -492,6 +562,11 @@ void guest_fd_close_on_exec(GuestFdTable *table) {
     }
 }
 
+void guest_fd_close_on_fork(GuestFdTable *table) {
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
+        if (guest_file_guard_flags(guest_fd_file(table, fd))) guest_fd_close(table, fd);
+}
+
 int guest_fd_get_flags(const GuestFdTable *table, int fd) {
     if (!in_range(fd)) return -LINUX_EBADF;
     GuestFdTable *locked = (GuestFdTable *)table;
@@ -504,16 +579,21 @@ int guest_fd_get_flags(const GuestFdTable *table, int fd) {
 int guest_fd_set_flags(GuestFdTable *table, int fd, unsigned flags) {
     if (!in_range(fd)) return -LINUX_EBADF;
     table_lock(table);
-    int found = table->entries[fd].file != NULL;
-    if (found) table->entries[fd].flags = flags & GUEST_FD_CLOEXEC;
+    GuestFileDescription *file = table->entries[fd].file;
+    int error = !file ? -LINUX_EBADF : file->guard_flags && !(flags & GUEST_FD_CLOEXEC) ? -LINUX_EPERM : 0;
+    if (!error) table->entries[fd].flags = flags & GUEST_FD_CLOEXEC;
     table_unlock(table);
-    return found ? 0 : -LINUX_EBADF;
+    return error;
 }
 
 int guest_fd_dup(GuestFdTable *table, int fd, int first, unsigned flags) {
     if (!guest_fd_file(table, fd)) return -LINUX_EBADF;
     if (first < 0 || first >= effective_limit(table)) return -LINUX_EINVAL;
     GuestFileDescription *file = guest_fd_acquire(table, fd);
+    if (guest_file_guard_flags(file) & GUEST_FD_GUARD_DUP) {
+        guest_file_release(file);
+        return -LINUX_EPERM;
+    }
     return file ? install_free(table, first, file, flags) : -LINUX_EBADF; // closed meanwhile
 }
 
@@ -521,6 +601,10 @@ int guest_fd_dup_exact(GuestFdTable *table, int fd, int target, unsigned flags) 
     if (!guest_fd_file(table, fd) || target < 0 || target >= effective_limit(table)) return -LINUX_EBADF;
     if (fd == target || (flags & ~GUEST_FD_CLOEXEC)) return -LINUX_EINVAL;
     GuestFileDescription *file = guest_fd_acquire(table, fd);
+    if (guest_file_guard_flags(file) & GUEST_FD_GUARD_DUP) {
+        guest_file_release(file);
+        return -LINUX_EPERM;
+    }
     return file ? install(table, target, file, flags) : -LINUX_EBADF; // closed meanwhile
 }
 

@@ -52,6 +52,9 @@ static int retire_if_unheld(KernelObjectTable *table, KernelObjectRecord *record
         // they hold the tmpfs lock. Queue the backing references for a worker to release.
         record->next_free = atomic_load(&table->retired_descriptions);
         atomic_store(&table->retired_descriptions, (uint32_t)(record - table->records) + 1);
+    } else if (record->kind == KERNEL_OBJECT_DARWIN_SURFACE || record->kind == KERNEL_OBJECT_DARWIN_MEMORY) {
+        record->next_free = table->retired_darwin_backings;
+        table->retired_darwin_backings = (uint32_t)(record - table->records) + 1;
     } else {
         free_record(table, record);
     }
@@ -119,7 +122,8 @@ static KernelObjectRecord *new_record(KernelObjectTable *table, const KernelObje
 static KernelObjectRecord *find(KernelObjectTable *table, const KernelObjectKey *key) {
     for (uint32_t index = 1; index < table->records_used; ++index) {
         KernelObjectRecord *record = &table->records[index];
-        if (record->kind == key->kind && record->key[0] == key->key[0] && record->key[1] == key->key[1])
+        if ((record->holds || record->inflight) && record->kind == key->kind &&
+            record->key[0] == key->key[0] && record->key[1] == key->key[1])
             return record;
     }
     return NULL;
@@ -222,6 +226,32 @@ int kernel_object_receipt_take(KernelObjects *view, KernelObjectId id) {
     if (hold) ++hold->receipts;
     unlock(view);
     return hold ? 0 : -LINUX_ENOMEM;
+}
+
+int kernel_object_darwin_memory_reference(KernelObjects *view, KernelObjectId id) {
+    lock(view);
+    KernelObjectRecord *record = record_of(view->table, id);
+    KernelObjectHold *hold = record &&
+        (record->kind == KERNEL_OBJECT_DARWIN_SURFACE || record->kind == KERNEL_OBJECT_DARWIN_MEMORY ||
+         record->kind == KERNEL_OBJECT_DARWIN_FILEPORT) ?
+        hold_of(view->table, id.index, view->processes->self, NULL) : NULL;
+    int error = !hold ? -LINUX_ESTALE : hold->receipts == UINT32_MAX ? -LINUX_ENOSPC : 0;
+    if (!error) ++hold->receipts;
+    unlock(view);
+    return error;
+}
+
+int kernel_object_darwin_backing_attach(KernelObjects *view, KernelObjectId id) {
+    lock(view);
+    KernelObjectRecord *record = record_of(view->table, id);
+    KernelObjectHold *hold = record &&
+        (record->kind == KERNEL_OBJECT_DARWIN_SURFACE || record->kind == KERNEL_OBJECT_DARWIN_MEMORY ||
+         record->kind == KERNEL_OBJECT_DARWIN_FILEPORT) ?
+        ensure_hold(view->table, id.index, view->processes->self) : NULL;
+    int error = !hold ? -LINUX_ESTALE : hold->receipts == UINT32_MAX ? -LINUX_ENOSPC : 0;
+    if (!error) ++hold->receipts;
+    unlock(view);
+    return error;
 }
 
 int kernel_object_receipt_drop(KernelObjects *view, KernelObjectId id) {
@@ -341,6 +371,22 @@ KernelObjectId kernel_object_take_retired_description(KernelObjects *view, uint3
     }
     unlock(view);
     return id;
+}
+
+int64_t kernel_object_take_retired_darwin_backing(KernelObjects *view) {
+    if (!view) return 0;
+    KernelObjectTable *table = view->table;
+    lock(view);
+    uint32_t head = table->retired_darwin_backings;
+    int64_t backing = 0;
+    if (head) {
+        KernelObjectRecord *record = &table->records[head - 1];
+        backing = (int64_t)record->key[0];
+        table->retired_darwin_backings = record->next_free;
+        free_record(table, record);
+    }
+    unlock(view);
+    return backing;
 }
 
 void kernel_object_put(KernelObjects *view, KernelObjectId id) {

@@ -11,8 +11,12 @@
 // this process: `stop`, `exec`, `snapshot` of its first process (the worker's checkpoint gate,
 // process.h), and the simulated camera.
 
+#include "boot_ios.h"
 #include "checkpoint_channel.h"
+#include "darwin_display.h"
+#include "darwin_trace.h"
 #include "instance.h"
+#include "instance_control.h"
 #include "process.h"
 #include "rootfs.h"
 #include "serial.h"
@@ -29,8 +33,10 @@
 #include "core/host_sandbox.h"
 #include "core/instance/launch.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <poll.h>
@@ -61,7 +67,355 @@ static int fail(const char *format, ...) {
 
 // ---- The executable's roles -----------------------------------------------------------------------
 
+// Forward declaration for worker_path (used by boot-darwin and instance_run).
+static int worker_path(char worker[PATH_MAX], int unsandboxed);
+
+static int copy_file_mode(const char *src, const char *dst, mode_t mode) {
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    if (in < 0) return -1;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (out < 0) { close(in); return -1; }
+    unsigned char buf[16384];
+    ssize_t n;
+    int err = 0;
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w <= 0) { err = -1; break; }
+            off += w;
+        }
+        if (err) break;
+    }
+    if (n < 0) err = -1;
+    close(out);
+    close(in);
+    return err;
+}
+
+static void install_guest_camera_plugin(const char *worker, const char *upper) {
+    char dir[PATH_MAX];
+    const char *marker = strstr(worker, "/ELFRuntimeWorker.app/");
+    size_t dlen = marker ? (size_t)(marker - worker) : 0;
+    if (!dlen) {
+        const char *slash = strrchr(worker, '/');
+        if (!slash || slash == worker) return;
+        dlen = (size_t)(slash - worker);
+    }
+    if (dlen >= sizeof(dir)) return;
+    memcpy(dir, worker, dlen);
+    dir[dlen] = '\0';
+
+    char src_plist[PATH_MAX], src_bin[PATH_MAX];
+    if (snprintf(src_plist, sizeof(src_plist), "%s/VMIACamera.plugin/Contents/Info.plist", dir) >= (int)sizeof(src_plist) ||
+        snprintf(src_bin, sizeof(src_bin), "%s/VMIACamera.plugin/Contents/MacOS/VMIACamera", dir) >= (int)sizeof(src_bin))
+        return;
+    if (access(src_plist, R_OK) != 0 || access(src_bin, R_OK) != 0) return;
+
+    const char *dirs[] = {
+        "Library", "Library/CoreMediaIO", "Library/CoreMediaIO/Plug-Ins", "Library/CoreMediaIO/Plug-Ins/DAL",
+        "Library/CoreMediaIO/Plug-Ins/DAL/VMIACamera.plugin",
+        "Library/CoreMediaIO/Plug-Ins/DAL/VMIACamera.plugin/Contents",
+        "Library/CoreMediaIO/Plug-Ins/DAL/VMIACamera.plugin/Contents/MacOS",
+    };
+    char path[PATH_MAX];
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        if (snprintf(path, sizeof(path), "%s/%s", upper, dirs[i]) < (int)sizeof(path))
+            (void)mkdir(path, 0755);
+    }
+    if (snprintf(path, sizeof(path), "%s/Library/CoreMediaIO/Plug-Ins/DAL/.wh..wh..opq", upper) < (int)sizeof(path)) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        if (fd >= 0) close(fd);
+    }
+    if (snprintf(path, sizeof(path), "%s/Library/CoreMediaIO/Plug-Ins/DAL/VMIACamera.plugin/Contents/Info.plist", upper) < (int)sizeof(path))
+        (void)copy_file_mode(src_plist, path, 0644);
+    if (snprintf(path, sizeof(path), "%s/Library/CoreMediaIO/Plug-Ins/DAL/VMIACamera.plugin/Contents/MacOS/VMIACamera", upper) < (int)sizeof(path))
+        (void)copy_file_mode(src_bin, path, 0755);
+}
+
+static int role_boot_darwin(int argc, char **argv) {
+    const char *rootfs = NULL;
+    const char *control = NULL;
+    const char *upper = NULL;
+    const char *restore_path = NULL;
+    int restore_lazy = 0;
+    int unsandboxed = 0;
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "--control") && i + 1 < argc) {
+            control = argv[++i];
+        } else if (!strcmp(argv[i], "--upper") && i + 1 < argc) {
+            upper = argv[++i];
+        } else if (!strcmp(argv[i], "--restore") && i + 1 < argc) {
+            restore_path = argv[++i];
+        } else if (!strcmp(argv[i], "--lazy")) {
+            restore_lazy = 1;
+        } else if (!strcmp(argv[i], "--unsandboxed")) {
+            unsandboxed = 1;
+        } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            fputs("usage: vmia boot-darwin ROOTFS [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stdout);
+            return 0;
+        } else if (!rootfs && argv[i][0] != '-') {
+            rootfs = argv[i];
+        } else {
+            fprintf(stderr, "vmia: boot-darwin: unexpected argument '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (!rootfs) {
+        fputs("usage: vmia boot-darwin ROOTFS [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stderr);
+        return 2;
+    }
+    if (upper) {
+        setenv("ELFRUN_ROOT_UPPER", upper, 1);
+        if (!strcmp(rootfs, "/")) {
+            char path[PATH_MAX];
+            // Isolate host-installed third-party LaunchDaemons/LaunchAgents/helpers, host /Users,
+            // and host /Volumes when reusing host / as read-only lower (keeps /System/* intact).
+            const char *opaque_dirs[] = {
+                "Library/LaunchDaemons",
+                "Library/LaunchAgents",
+                "Library/PrivilegedHelperTools",
+                "Library/StartupItems",
+                "Users",
+                "Volumes",
+            };
+            if (snprintf(path, sizeof(path), "%s/Library", upper) < (int)sizeof(path)) (void)mkdir(path, 0755);
+            for (size_t d = 0; d < sizeof(opaque_dirs) / sizeof(opaque_dirs[0]); ++d) {
+                if (snprintf(path, sizeof(path), "%s/%s", upper, opaque_dirs[d]) < (int)sizeof(path))
+                    (void)mkdir(path, 0755);
+                if (snprintf(path, sizeof(path), "%s/%s/.wh..wh..opq", upper, opaque_dirs[d]) < (int)sizeof(path)) {
+                    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+                    if (fd >= 0) close(fd);
+                }
+            }
+            if (snprintf(path, sizeof(path), "%s/Users/Shared", upper) < (int)sizeof(path))
+                (void)mkdir(path, 01777);
+            // Also whiteout the current host user's dslocal record so guest opendirectoryd/loginwindow
+            // only sees guest users (e.g. vmia) and system accounts, never the host user.
+            const char *host_user = getenv("USER");
+            if (host_user && host_user[0] && strcmp(host_user, "root") != 0 && strcmp(host_user, "vmia") != 0) {
+                const char *ds_parts[] = {"private/var/db", "private/var/db/dslocal",
+                                          "private/var/db/dslocal/nodes", "private/var/db/dslocal/nodes/Default",
+                                          "private/var/db/dslocal/nodes/Default/users"};
+                for (size_t p = 0; p < sizeof(ds_parts) / sizeof(ds_parts[0]); ++p) {
+                    if (snprintf(path, sizeof(path), "%s/%s", upper, ds_parts[p]) < (int)sizeof(path))
+                        (void)mkdir(path, 0755);
+                }
+                if (snprintf(path, sizeof(path), "%s/private/var/db/dslocal/nodes/Default/users/.wh.%s.plist",
+                             upper, host_user) < (int)sizeof(path)) {
+                    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+                    if (fd >= 0) close(fd);
+                }
+            }
+        }
+    }
+    if (!getenv("ELFRUN_GRAPHICS")) setenv("ELFRUN_GRAPHICS", "1", 0);
+    if (unsandboxed) setenv("ELFRUN_UNSANDBOXED", "1", 1);
+    char worker[PATH_MAX];
+    int error = worker_path(worker, unsandboxed);
+    if (error) return fail("worker binary unavailable (%s)", strerror(error));
+    if (upper && !strcmp(rootfs, "/")) {
+        // Audio uses Apple's built-in /System/Library/Audio/Plug-Ins/HAL/AppleVirtIOSound.driver
+        // matched natively via in-kernel IOKit (zero rootfs modification).
+        install_guest_camera_plugin(worker, upper);
+    }
+    if (restore_path) return instance_boot_darwin_restore(worker, rootfs, control, restore_path, restore_lazy);
+    return instance_boot_darwin(worker, rootfs, control);
+}
+
+static int role_snapshot_darwin(int argc, char **argv) {
+    const char *control = NULL;
+    const char *output = NULL;
+    uint32_t options = 0;
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            fputs("usage: vmia snapshot-darwin CONTROL_SOCKET OUTPUT.vmia [--stop]\n", stdout);
+            return 0;
+        } else if (!strcmp(argv[i], "--stop")) {
+            options |= DARWIN_SNAPSHOT_STOP;
+        } else if (!control && argv[i][0] != '-') {
+            control = argv[i];
+        } else if (!output && argv[i][0] != '-') {
+            output = argv[i];
+        } else {
+            fprintf(stderr, "vmia: snapshot-darwin: unexpected argument '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (!control || !output) {
+        fputs("usage: vmia snapshot-darwin CONTROL_SOCKET OUTPUT.vmia [--stop]\n", stderr);
+        return 2;
+    }
+    int fd = open(output, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return fail("cannot create %s: %s", output, strerror(errno));
+    DarwinInstanceSnapshotReply reply = {0};
+    int err = darwin_instance_snapshot(control, fd, options, &reply);
+    close(fd);
+    if (err) {
+        unlink(output);
+        if (reply.message[0]) return fail("snapshot-darwin failed: %s (%s)", reply.message, strerror(err));
+        return fail("snapshot-darwin failed: %s", strerror(err));
+    }
+    fprintf(stderr, "vmia: snapshot saved to %s (%llu bytes)\n", output, (unsigned long long)reply.bytes);
+    return 0;
+}
+
+static int role_exec_darwin(int argc, char **argv) {
+    if (argc < 4 || !strcmp(argv[2], "-h") || !strcmp(argv[2], "--help")) {
+        fputs("usage: vmia exec-darwin CONTROL_SOCKET [--user UID:GID] COMMAND [ARGS...]\n", stderr);
+        return (argc >= 3 && (!strcmp(argv[2], "-h") || !strcmp(argv[2], "--help"))) ? 0 : 2;
+    }
+    const char *control = argv[2];
+    const char *user = "0:0";
+    int cmd_idx = 3;
+    if (cmd_idx + 1 < argc && !strcmp(argv[cmd_idx], "--user")) {
+        user = argv[cmd_idx + 1];
+        cmd_idx += 2;
+    }
+    if (cmd_idx >= argc) {
+        fputs("usage: vmia exec-darwin CONTROL_SOCKET [--user UID:GID] COMMAND [ARGS...]\n", stderr);
+        return 2;
+    }
+    static const char *const exec_debug[] = {"window=chunked:8", "window-fork=host"};
+    WorkerStart start = {
+        .argv = {.items = (const char **)&argv[cmd_idx], .count = (size_t)(argc - cmd_idx)},
+        .debug = {.items = (const char **)exec_debug, .count = 2},
+        .user = user,
+        .allow_setuid = true,
+        .gpu = RUN_GPU_OFF,
+        .audio = true,
+    };
+    char *record = NULL;
+    size_t size = 0;
+    if (worker_start_encode(&start, &record, &size)) return fail("cannot encode exec-darwin start record");
+    int streams[3] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
+    int32_t status = 0;
+    int rc = instance_member(control, record, size, streams, NULL, -1, &status);
+    free(record);
+    if (rc) return rc;
+    return (status & 0x7f) ? 128 + (status & 0x7f) : ((status >> 8) & 0xff);
+}
+
+static int role_inspect_darwin(int argc, char **argv) {
+    int crashes_only = 0;
+    const char *filter = NULL;
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            fputs("usage: vmia inspect-darwin [--crashes] [COMM_OR_PID]\n"
+                  "  Triggers live SIGINFO flight-recorder snapshots for all Darwin workers\n"
+                  "  (or lists recorded crash reports with --crashes) from $VMIA_DIAG_DIR (/tmp/vmia-diag).\n",
+                  stdout);
+            return 0;
+        }
+        if (!strcmp(argv[i], "--crashes")) crashes_only = 1;
+        else if (!filter) filter = argv[i];
+        else {
+            fprintf(stderr, "vmia: inspect-darwin: unexpected argument '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    const char *dir = getenv("VMIA_DIAG_DIR");
+    if (!dir || !*dir) dir = "/tmp/vmia-diag";
+    if (!crashes_only) {
+        // Remove stale inspect files and signal all live vmia workers.
+        DIR *d = opendir(dir);
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d))) {
+                if (!strncmp(ent->d_name, "inspect-", 8)) {
+                    char path[PATH_MAX];
+                    snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+                    unlink(path);
+                }
+            }
+            closedir(d);
+        }
+        int n = proc_listallpids(NULL, 0);
+        if (n > 0) {
+            pid_t *pids = calloc((size_t)n, sizeof(*pids));
+            if (pids) {
+                int count = proc_listallpids(pids, n * (int)sizeof(*pids));
+                char self_path[PATH_MAX] = "";
+                uint32_t self_len = sizeof(self_path);
+                (void)_NSGetExecutablePath(self_path, &self_len);
+                const char *self_base = strrchr(self_path, '/');
+                self_base = self_base ? self_base + 1 : self_path;
+                for (int i = 0; i < count; ++i) {
+                    if (pids[i] <= 1 || pids[i] == getpid()) continue;
+                    char ppath[PROC_PIDPATHINFO_MAXSIZE] = "";
+                    if (proc_pidpath(pids[i], ppath, sizeof(ppath)) <= 0) continue;
+                    const char *base = strrchr(ppath, '/');
+                    base = base ? base + 1 : ppath;
+                    if (!strcmp(base, self_base) || !strcmp(base, "vmia") || !strcmp(base, "ELFRuntimeWorker"))
+                        (void)kill(pids[i], SIGINFO);
+                }
+                free(pids);
+            }
+        }
+        usleep(300000);
+    }
+    const char *prefix = crashes_only ? "crash-" : "inspect-";
+    size_t plen = strlen(prefix);
+    DIR *d = opendir(dir);
+    if (!d) {
+        fprintf(stderr, "vmia: inspect-darwin: cannot open %s: %s\n", dir, strerror(errno));
+        return 1;
+    }
+    int shown = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d))) {
+        if (strncmp(ent->d_name, prefix, plen)) continue;
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        char header[512] = "";
+        if (!fgets(header, sizeof(header), f)) {
+            fclose(f);
+            continue;
+        }
+        if (filter && !strstr(ent->d_name, filter) && !strstr(header, filter)) {
+            fclose(f);
+            continue;
+        }
+        ++shown;
+        if (!filter && !crashes_only) {
+            // Compact one-line summary per process when no filter is given.
+            fputs(header, stdout);
+        } else {
+            fputs(header, stdout);
+            char line[1024];
+            while (fgets(line, sizeof(line), f)) fputs(line, stdout);
+            fputc('\n', stdout);
+        }
+        fclose(f);
+    }
+    closedir(d);
+    if (!shown) printf("(no %s reports matching %s in %s)\n", crashes_only ? "crash" : "inspect", filter ? filter : "*", dir);
+    return 0;
+}
+
 int instance_role(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "boot-darwin")) return role_boot_darwin(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "boot-ios")) return role_boot_ios(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "snapshot-darwin")) return role_snapshot_darwin(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "exec-darwin")) return role_exec_darwin(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "inspect-darwin")) return role_inspect_darwin(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "trace-darwin")) return role_trace_darwin(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "stop-darwin")) {
+        if (argc != 3) {
+            fputs("usage: vmia stop-darwin CONTROL_SOCKET\n", stderr);
+            return 2;
+        }
+        return instance_stop(argv[2]);
+    }
+    if (argc >= 2 && !strcmp(argv[1], "display")) {
+        if (argc != 3 || !strcmp(argv[2], "-h") || !strcmp(argv[2], "--help")) {
+            fputs("usage: vmia display CONTROL_SOCKET\n", stderr);
+            return argc == 3 ? 0 : 2;
+        }
+        return darwin_display_viewer(argv[2]);
+    }
     if (argc != 2 || strcmp(argv[1], WORKER_ROLE)) return -1;
     // Only a supervisor starts a worker (process.c), with its start record.
     char *bytes = NULL;
@@ -72,7 +426,7 @@ int instance_role(int argc, char **argv) {
         return INSTANCE_FAILED;
     }
     close(WORKER_START_FD);
-    if (!start.unsafe) {
+    if (!start.unsafe && !getenv("ELFRUN_UNSANDBOXED")) {
         int want_hv = 0;
 #if defined(__aarch64__)
         want_hv = !start.engine || strcmp(start.engine, "shadow") != 0;

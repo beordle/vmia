@@ -117,7 +117,7 @@ static void check_pipe_high_count_and_two_page_shrink(void) {
     //   Linux-compatible 2-page (8 KiB) soft-limit shrinking instead of ENFILE.
     enum { COUNT = 1600 };
     GuestFdTable files;
-    guest_fd_init(&files);
+    guest_fd_table_init(&files);
     guest_fd_set_limit(&files, COUNT * 2 + 16);
 
     int (*fds)[2] = calloc(COUNT, sizeof(*fds));
@@ -173,7 +173,7 @@ static void check_pipe_high_count_and_two_page_shrink(void) {
     guest_fd_close(&files, pair[0]);
     guest_fd_close(&files, pair[1]);
 
-    guest_fd_destroy(&files);
+    guest_fd_table_close_all(&files);
     kernel_local_instance_destroy(local);
     free(local);
     munmap(shared, sizeof(*shared));

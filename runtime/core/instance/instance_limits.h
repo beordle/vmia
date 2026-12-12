@@ -13,10 +13,10 @@
 #include "host_instance_limits.h"
 
 #ifndef HOST_CHANNELS
-#define HOST_CHANNELS 16
+#define HOST_CHANNELS 2048
 #endif
 #ifndef HOST_CHANNEL_SLOTS
-#define HOST_CHANNEL_SLOTS 64
+#define HOST_CHANNEL_SLOTS 1024
 #endif
 #ifndef HOST_CHANNEL_DATA
 #define HOST_CHANNEL_DATA (128 * 1024)
@@ -28,7 +28,7 @@
 #define HOST_WAKE_DOORBELLS 1024
 #endif
 #ifndef HOST_UNIX_ENDPOINTS
-#define HOST_UNIX_ENDPOINTS 1024
+#define HOST_UNIX_ENDPOINTS 4096
 #endif
 #ifndef HOST_UNIX_MESSAGES
 #define HOST_UNIX_MESSAGES 8192
@@ -89,11 +89,13 @@
 #endif
 
 enum {
-    // Message channels (core/instance/channel.h), one per FUSE connection: opening /dev/fuse beyond this
-    // fails with ENFILE (the system's table of open files is full).
+    // Shared message channels (core/instance/channel.h) for FUSE connections and exported Mach
+    // receive ports. Darwin boot publishes system services and opens several reply and logging
+    // ports per active process.
+    KERNEL_CHANNEL_USER_SLOTS = HOST_CHANNELS < 16 ? HOST_CHANNELS : 16,
     KERNEL_CHANNELS = HOST_CHANNELS,
-    // Messages in flight across all channels. A caller waits for a free one (Linux's requests
-    // wait for the connection's background slots too); never an error.
+    // Messages in flight across all channels. Darwin boot starts many services concurrently,
+    // and their Mach requests, notifications, and replies share this pool.
     KERNEL_CHANNEL_SLOTS = HOST_CHANNEL_SLOTS,
     // Processes holding one channel's receiving end (/dev/fuse descriptions, which fork passes on):
     // ENFILE beyond.

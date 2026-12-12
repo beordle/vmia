@@ -13,6 +13,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -356,6 +357,13 @@ static int file_stat(void *object, KernelStat *out) {
 
 static int file_statfs(void *object, KernelStatfs *out) { return host_file_ops.statfs(inner(object), out); }
 
+static int64_t file_getxattr(void *object, const char *name, void *out, size_t size) {
+    const DarwinFile *file = object;
+    const ProxyFs *fs = proxy_of(file);
+    return fs ? proxy_fs_file_getxattr(fs, host_fd(file), name, out, size)
+              : host_file_ops.getxattr(inner(object), name, out, size);
+}
+
 static int file_fsync(void *object, int data_only) {
     if (path_only(object)) return -LINUX_EBADF;
     return host_file_ops.fsync(inner(object), data_only);
@@ -369,9 +377,19 @@ static int file_chmod(void *object, uint32_t mode) {
     return fs ? proxy_fs_file_chmod(fs, host_fd(file), mode) : host_file_ops.chmod(file->file.metadata, mode);
 }
 
+static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
+    DarwinFile *file = object;
+    if (file->path_flags) return -LINUX_EBADF;
+    const ProxyFs *fs = proxy_of(file);
+    return fs ? proxy_fs_file_chown(fs, host_fd(file), uid, gid, mode)
+              : host_file_ops.chown(file->file.metadata, uid, gid, mode);
+}
+
 static int file_utimens(void *object, const KernelTimespec times[2]) {
     if (path_only(object)) return -LINUX_EBADF;
-    return host_file_ops.utimens(inner(object), times);
+    DarwinFile *file = object;
+    const ProxyFs *fs = proxy_of(file);
+    return fs ? proxy_fs_file_utimens(fs, host_fd(file), times) : host_file_ops.utimens(inner(file), times);
 }
 
 static int64_t file_fcntl(void *object, uint32_t command, uint64_t argument) {
@@ -460,8 +478,10 @@ const KernelFileOps darwin_file_ops = {
     .get_flags = file_get_flags,
     .stat = file_stat,
     .statfs = file_statfs,
+    .getxattr = file_getxattr,
     .fsync = file_fsync,
     .chmod = file_chmod,
+    .chown = file_chown,
     .utimens = file_utimens,
     .fcntl = file_fcntl,
     .pipe_capacity = file_pipe_capacity,
@@ -641,7 +661,12 @@ int darwin_memfd_file(int fd, const char *name, uint32_t seals, GuestFdResource 
 }
 
 const void *darwin_file_owner(const GuestFdResource *file) {
-    return file->ops == &darwin_file_ops ? proxy_of(file->metadata) : NULL;
+    if (file->ops == &darwin_file_ops) return proxy_of(file->metadata);
+    if (file->ops == &host_file_ops) {
+        const void *dir = host_file_owner(file);
+        if (dir) return (const char *)dir - offsetof(ProxyFs, direct);
+    }
+    return NULL;
 }
 
 int darwin_file_poll_fd(const GuestFdResource *file) {
@@ -649,6 +674,7 @@ int darwin_file_poll_fd(const GuestFdResource *file) {
 }
 
 int darwin_file_mappable(const GuestFdResource *file) {
+    if (file->ops == &host_file_ops) return host_file_fd(file);
     if (file->ops != &darwin_file_ops || path_only(file->metadata)) return -1;
     return file->kind == GUEST_FILE_NATIVE || file->kind == GUEST_FILE_STREAM ? (int)file->handle : -1;
 }
@@ -684,6 +710,7 @@ static int devices_open(void *opaque, KernelFsNode dir, const char *path, uint64
     (void)dir;
     const KernelMount *root = opaque;
     *out = (KernelOpened){0};
+    if (!strcmp(path, "oslog") || !strcmp(path, "oslog_stream")) return -LINUX_ENOENT;
     char lower[KERNEL_PATH_MAX];
     int error = lower_path(path, lower, sizeof(lower));
     if (error || !root || !root->ops->open) return error ? error : -LINUX_ENOENT;
@@ -693,6 +720,7 @@ static int devices_open(void *opaque, KernelFsNode dir, const char *path, uint64
 static int devices_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
     (void)dir;
     const KernelMount *root = opaque;
+    if (!strcmp(path, "oslog") || !strcmp(path, "oslog_stream")) return -LINUX_ENOENT;
     char lower[KERNEL_PATH_MAX];
     int error = lower_path(path, lower, sizeof(lower));
     if (error || !root || !root->ops->stat) return error ? error : -LINUX_ENOENT;

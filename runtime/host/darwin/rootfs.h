@@ -13,6 +13,7 @@
 
 #include "../../core/types.h"
 #include "core/instance/run_spec.h"
+#include "core/task/program.h"
 #include "../../core/fd/owner.h"
 #include "../posix/dir_fs.h"
 
@@ -60,6 +61,13 @@ enum RootfsQuery {
     // request's owner (the record), stage. A regular file comes back as the reply's descriptor; the
     // reply's outcome is KERNEL_HOSTFS_STAGES when the launcher must stage and was not let.
     ROOTFS_CREATE,
+    ROOTFS_ROOT_DEVICE_STATUS, // read-only boot volume query on the configured lower root
+    ROOTFS_SET_DIR_ATTRIBUTE, // open upper directory node, attribute kind and value
+    ROOTFS_CHOWN_FD, // open file node, guest owner and mode
+    ROOTFS_TIMES_FD, // open file node and times
+    ROOTFS_GETXATTR_FD, // open file node, attribute name and capacity
+    ROOTFS_MEASURE_PLATFORM_CODE, // Apple-signed executable from the lower root
+    ROOTFS_VERIFY_PLATFORM_TEXT, // lower-root library descriptor, flags = file offset, mode = length
     ROOTFS_QUERY_COUNT,
 };
 
@@ -67,7 +75,7 @@ enum RootfsQuery {
 // (--upper) when there is one, /tmp, then each -v. The worker mounts each at its prefix, but an
 // upper layer: it goes over the mount before it, which has the same prefix, as an overlay
 // (core/fs/overlayfs.h).
-enum { ROOTFS_MOUNT_MAX = 16 };
+enum { ROOT_MOUNT = 0, ROOTFS_MOUNT_MAX = 16 };
 // The longest guest path a mount of the launcher's is at (ProxyFs.prefix, with its NUL), as long
 // as a mount table's (KernelMount.prefix).
 enum { ROOTFS_PREFIX_MAX = 64 };
@@ -94,7 +102,7 @@ typedef struct {
     RootfsNode nodes[2];
     const char *paths[2];
     uint64_t flags;
-    uint32_t mode;
+    uint32_t mode, uid, gid;
     KernelTimespec times[2];
     KernelOwner owner; // ROOTFS_RECORD_WRITE, ROOTFS_CHOWN (uid and gid), ROOTFS_CREATE
     int stage;         // ROOTFS_CREATE (KERNEL_HOSTFS_STAGE_*)
@@ -110,6 +118,9 @@ typedef struct {
     union {
         KernelStat stat;
         KernelStatfs statfs;
+        uint64_t root_device_status;
+        uint64_t xattr_size;
+        uint8_t code_digest[SHA256_DIGEST_BYTES];
         char path[ROOTFS_PATH_MAX]; // READLINK and DESCRIBE, NUL-terminated
         struct {
             int has; // 1 with `owner`, 0 when the file has none
@@ -119,6 +130,8 @@ typedef struct {
             unsigned count; // how many mounts there are
             unsigned flags; // the asked one's (ROOTFS_WRITABLE ...), when it is one
             char prefix[ROOTFS_PREFIX_MAX];
+            char host_path[ROOTFS_PATH_MAX]; // backing host directory for unsandboxed direct DirFs
+            DarwinBootCode boot_code;
         } mounts;
     };
 } RootfsReply;
@@ -148,7 +161,8 @@ typedef struct {
 typedef struct {
     RootfsMount mounts[ROOTFS_MOUNT_MAX];
     unsigned count;
-    char scratch[64]; // broker-owned /tmp, removed at teardown
+    DarwinBootCode boot_code;
+    char scratch[64]; // broker-owned mounts, removed at teardown
 } Rootfs;
 
 // What an instance's guest sees of the host's directories: each host directory, where, and how.
@@ -159,6 +173,8 @@ typedef struct {
         unsigned flags; // ROOTFS_WRITABLE, ROOTFS_IMMUTABLE, ROOTFS_UPPER
     } mounts[ROOTFS_MOUNT_MAX - 1];
     unsigned count;
+    int boot_darwin;
+    int external_darwin_root;
 } RootfsConfig;
 // The host directories of `spec` (--root, --upper, -v) as a Darwin instance holds them. 0, or
 // EINVAL with why in `message`.
@@ -168,6 +184,8 @@ int rootfs_config_from_spec(const RunSpec *spec, RootfsConfig *config, char *mes
 // scratch directory belongs to the launcher. Otherwise the broker creates and removes its own
 // scratch directory. Returns 0, or -1 with errno set.
 int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_directory);
+int rootfs_boot_darwin(Rootfs *fs, const char *root);
+unsigned rootfs_darwin_sandbox_schema(const Rootfs *fs);
 void rootfs_destroy(Rootfs *fs);
 
 // Answers the file system queries; `nodes` are checked already. Returns 0 or a negative Linux errno.

@@ -229,6 +229,17 @@ static int hostfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kf
     return error ? error : open_marker(hostfs, kflags, out);
 }
 
+static int hostfs_open_exclusive(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                                 const KernelNewOwner *owner, KernelOpened *out) {
+    KernelHostfs *hostfs = of(fs);
+    uint64_t flags = kflags | KOPEN_CREAT | KOPEN_EXCL;
+    KernelOwner record;
+    if (hostfs->lower->write_record && new_record(hostfs, owner, mode, 0, &record))
+        return open_creating(hostfs, dir, path, flags, mode, &record, out);
+    int error = lower_ops(hostfs)->open_exclusive(hostfs->fs, dir, path, flags, mode, owner, out);
+    return error ? error : open_marker(hostfs, flags, out);
+}
+
 static int hostfs_mkdir(void *fs, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
     KernelHostfs *hostfs = of(fs);
     const KernelFsOps *ops = lower_ops(hostfs);
@@ -404,6 +415,10 @@ static int hostfs_snapshot(void *fs, KernelFsSnapshot *out) {
     KernelHostfs *h = of(fs);
     return lower_ops(h)->snapshot(h->fs, out);
 }
+static int hostfs_set_dir_attribute(void *fs, KernelFsNode dir, unsigned attribute, uint32_t value) {
+    KernelHostfs *h = of(fs);
+    return lower_ops(h)->set_dir_attribute(h->fs, dir, attribute, value);
+}
 
 #define TAKE(member) .member = lower->ops->member ? hostfs_##member : NULL
 
@@ -411,9 +426,9 @@ void kernel_hostfs_init(KernelHostfs *hostfs, const KernelHostfsLower *lower, vo
                         struct Instance *instance, const KernelBlockHooks *block) {
     *hostfs = (KernelHostfs){
         .ops = {
-            TAKE(open), TAKE(stat), TAKE(open_whole), TAKE(stat_whole), TAKE(lookup), TAKE(cache_policy),
-            TAKE(revalidate), TAKE(statfs), TAKE(readlink), TAKE(mkdir), TAKE(unlink), TAKE(rename), TAKE(link),
-            TAKE(symlink), TAKE(link_file), TAKE(chmod), TAKE(chown), TAKE(utimens), TAKE(describe), TAKE(node_of),
+            TAKE(open), TAKE(open_exclusive), TAKE(stat), TAKE(open_whole), TAKE(stat_whole), TAKE(lookup), TAKE(cache_policy),
+            TAKE(revalidate), TAKE(statfs), .statfs_needs_server = lower->ops->statfs_needs_server, TAKE(readlink), TAKE(mkdir), TAKE(unlink), TAKE(rename), TAKE(link),
+            TAKE(symlink), TAKE(link_file), TAKE(chmod), TAKE(chown), TAKE(utimens), TAKE(set_dir_attribute), TAKE(describe), TAKE(node_of),
             TAKE(node_release), TAKE(owns), TAKE(adopt), TAKE(adopt_description), TAKE(describe_file),
             TAKE(tmpfile), TAKE(getxattr), TAKE(setxattr), TAKE(listxattr), TAKE(removexattr), TAKE(access),
             TAKE(decides_permissions), TAKE(snapshot),

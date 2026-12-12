@@ -3,7 +3,7 @@
 #include "core/fs/cloudfs.h"
 #include "core/fs/vmia_ctl.h"
 #include "core/instance/instance.h"
-#include "test.h"
+#include "check.h"
 
 #include <string.h>
 
@@ -28,12 +28,15 @@ static int dummy_manifest_commit(void *ctx, const char *ws_id, uint64_t base_rev
 }
 
 static void run_cmd(Instance *inst, const char *cmd, char *out, size_t cap) {
+    out[0] = '\0';
     KernelOpened opened;
-    CHECK_EQ(kernel_vmia_ctl_open(inst, KOPEN_RDWR, &opened), 0);
+    int error = kernel_vmia_ctl_open(inst, KOPEN_RDWR, &opened);
+    CHECK_EQ(error, 0);
+    if (error) return;
     CHECK_EQ(opened.resource.ops->write(opened.resource.metadata, cmd, strlen(cmd), 0), (int64_t)strlen(cmd));
     int64_t n = opened.resource.ops->read(opened.resource.metadata, out, cap - 1, 0);
     CHECK(n > 0);
-    out[n] = '\0';
+    if (n > 0) out[n] = '\0';
     kernel_opened_release(&opened);
 }
 
@@ -77,5 +80,5 @@ int main(void) {
     CHECK(strncmp(buf, "ERR unknown command", 19) == 0);
 
     kernel_cloudfs_destroy(&ws);
-    return test_summary("vmia_dev");
+    return check_result();
 }

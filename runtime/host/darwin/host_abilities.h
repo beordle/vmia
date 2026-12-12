@@ -48,6 +48,8 @@ bool darwin_host_probe_code(void);
 // ends: a second instance in the same host process is not supported yet.
 _Noreturn void darwin_host_end(int status);
 void darwin_host_set_end(void (*end)(void *context, int status), void *context);
+// Optional best-effort cleanup (e.g. flushing translation cache) invoked right before _exit.
+void darwin_host_set_cleanup(void (*cleanup)(void));
 
 // Makes the calling thread's MAP_JIT memory writable (0) or executable (1): Apple silicon's
 // per-thread W^X switch. Absent from the iOS SDK, and never needed there: an iOS worker has no

@@ -1,5 +1,14 @@
 # VMIA Alpha release support
 
+## Before tagging a release
+
+1. Check **Release baseline** in the [release preflight workflow](.github/workflows/release-preflight.yml). It runs on pull requests targeting `main` and pushes to `main`. The baseline checks layout, the CLI, the download index, and native release archives on Linux x86-64 and Apple Silicon macOS. Linux also runs core unit tests for archives, memory, scheduling, signals, tasks, and snapshots.
+2. Run the [release workflow](.github/workflows/release.yml) manually on the candidate ref. Use the intended version label in the `tag` input. Verify that both runner jobs pass and that the combined workflow artifact contains all seven archives and `SHA256SUMS.txt`. A manual run stops at the workflow artifact.
+
+Run the same baseline locally with `moon run vmia:release-preflight` on either release-tested host. It needs Moon, Zig 0.15.2, Python 3.12 or later, Node.js, and the host C toolchain. The native archive test uses a compiled ELF fixture and a temporary state directory.
+
+Run `moon run vmia:unit-core` on Linux for the full core unit suite.
+
 ## Release-tested configurations
 
 | Host | Guest | What the release check runs |
@@ -13,7 +22,7 @@ Linux AArch64, macOS Rosetta, Windows x64 and ARM64, and the WebAssembly modules
 
 ## Archives and checksums
 
-Each archive includes `BUILD-INFO`, the VMIA license, the security policy, [third-party notices](THIRD_PARTY_NOTICES.md), and the license texts of the bundled runtime components. The GitHub Release provides `SHA256SUMS.txt` for the archives. Published tags are prereleases during Alpha.
+Each archive includes a Quick Start, `BUILD-INFO`, the VMIA license, the security policy, [third-party notices](THIRD_PARTY_NOTICES.md), and the license texts of the bundled runtime components. The GitHub Release provides `SHA256SUMS.txt` for the archives. Packaged Quick Starts link to source documentation at the release tag. Dry-run bundles use their build commit when there is no matching tag. Published tags are prereleases during Alpha.
 
 A version tag builds the archives, verifies the uploaded bytes on both runners, and publishes an Alpha prerelease only after verification passes. A manual release workflow dispatch exercises the same build and verification steps and uploads workflow artifacts.
 

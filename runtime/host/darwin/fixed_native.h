@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_MACOS_FIXED_NATIVE_H
 
 #include "../../core/guest.h"
+#include "core/task/darwin_syscall.h"
 #include "core/task/image.h"
 #include "core/util/debug_options.h"
 #include "core/task/inprocess.h"
@@ -22,6 +23,8 @@ const char *fixed_native_install(DarwinGuestSpace *space, KernelProcess *process
                                  const ElfImage *interpreter, const KernelImageFile *interpreter_file,
                                  const char *path, size_t argc, char **argv, size_t envc, char **envp,
                                  GuestAddress *sp, GuestAddress *entry);
+const char *fixed_native_install_program(DarwinGuestSpace *space, const KernelProgram *image,
+                                         GuestAddress *sp, GuestAddress *entry);
 
 // The CPU the guest is shown (abi/cpu_model.h): the baseline `name` names (--cpu), or NULL for the
 // default one. Once, before the first program is installed. NULL, or why not.
@@ -46,8 +49,20 @@ void fixed_native_reset(DarwinGuestSpace *space);
 const DarwinSnapshotEngine *fixed_native_snapshot_engine(void);
 // The address space of the guest process whose memory `process` runs in.
 DarwinGuestSpace *fixed_native_space(const KernelProcess *process);
+void fixed_native_before_fork(void);
+void fixed_native_after_fork(int in_child);
 void fixed_native_fork_child(int host_writes);
+int64_t fixed_native_console_write(const void *buffer, size_t length);
 void fixed_native_set_pending_exec(GuestAddress sp, GuestAddress entry);
+int fixed_native_exec_ready(void);
+int fixed_native_start_darwin_thread(struct KernelTask *parent, const DarwinThreadStart *start,
+                                      const DarwinAbiThread *thread);
+int fixed_native_darwin_rendezvous(struct KernelTask *caller);
+int fixed_native_darwin_futex_wait_until(const GuestMemory *memory, uint64_t address, uint32_t expected,
+                                        const KernelTimespec *deadline, uint32_t tid);
+int fixed_native_subscribe_memory_pressure(void);
+void fixed_native_poll_mach_locked(void);
+int fixed_native_ingest_mach(uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity);
 
 
 // Several guest processes in this host process (refactor/22-single-process.md, section 15): the

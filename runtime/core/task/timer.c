@@ -212,7 +212,7 @@ static void post_all(KernelTimers *timers, const Firing *firings, size_t count) 
         int signo = (int)firing->info.ssi_signo;
         Timer *timer = firing->timer < 0 ? &timers->real : &timers->posix[firing->timer];
         kernel_mutex_lock(&timers->lock);
-        if (timer->arming != firing->arming) {
+        if (timers->stopping || timer->arming != firing->arming) {
             kernel_mutex_unlock(&timers->lock);
             continue;
         }

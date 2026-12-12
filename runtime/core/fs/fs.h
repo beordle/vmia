@@ -9,6 +9,8 @@
 #include "core/types.h"
 
 enum { KERNEL_PATH_MAX = 4096 };
+enum { KERNEL_DIR_FILE_FLAGS, KERNEL_DIR_STORAGE_LABEL };
+enum { KERNEL_STORAGE_LABEL_FOLDERS = 1, KERNEL_STORAGE_LABEL_DATAVAULT = 2 };
 
 // A directory inside one file system. The file system decides what the fields mean (a host
 // directory descriptor, an in-memory node). Nodes the mount table holds are borrowed; a node a
@@ -79,6 +81,10 @@ typedef struct KernelFsOps {
     // `owner` is who a file that the open makes (KOPEN_CREAT) belongs to (KernelNewOwner).
     int (*open)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                 const KernelNewOwner *owner, KernelOpened *out);
+    // Open with O_CREAT|O_EXCL, guaranteeing a new file even if the name is found or
+    // replaced concurrently. Used when a policy only authorizes creating the file.
+    int (*open_exclusive)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                          const KernelNewOwner *owner, KernelOpened *out);
     int (*stat)(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out);
     // open of `path`, one or more components below `dir`, with the host walking all of them in
     // one call that follows no symbolic link (core/fd/files.c, "Whole paths"): what a deep path
@@ -110,6 +116,8 @@ typedef struct KernelFsOps {
     // is, 0 when it is not or cannot be told.
     int (*revalidate)(void *fs, KernelFsNode dir, const char *name, const KernelStat *cached);
     int (*statfs)(void *fs, KernelFsNode dir, const char *path, KernelStatfs *out);
+    // The statistics request waits for a guest userspace filesystem server.
+    int statfs_needs_server;
     int64_t (*readlink)(void *fs, KernelFsNode dir, const char *path, char *out, size_t cap);
     int (*mkdir)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner);
     int (*mknod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
@@ -136,6 +144,8 @@ typedef struct KernelFsOps {
     // core/ has applied umask to mkdir's and open's mode, and replaced UTIME_NOW in `times` by
     // the current time; a time whose nsec is KERNEL_UTIME_OMIT stays as it is.
     int (*utimens)(void *fs, KernelFsNode dir, const char *path, const KernelTimespec times[2], int nofollow);
+    // Set metadata on the directory node itself. The syscall has checked credentials.
+    int (*set_dir_attribute)(void *fs, KernelFsNode dir, unsigned attribute, uint32_t value);
     // The path of `node` inside this file system: "/" for its root, else "/a/b".
     int (*describe)(void *fs, KernelFsNode node, char *out, size_t cap);
     // The directory that `file`, an open file of this file system, is; for openat(dirfd) and
@@ -212,7 +222,7 @@ enum { KERNEL_FS_ACCESS_BY_MODE = 1 };
 // of opening the path (KernelOpened.existing) instead.
 enum { KERNEL_FS_STAT_OPENED = 1 };
 
-enum { KERNEL_UTIME_OMIT = (1 << 30) - 2 }; // Linux UTIME_OMIT
+enum { KERNEL_UTIME_OMIT = (1 << 30) - 2, KERNEL_UTIME_NOW = (1 << 30) - 1 };
 enum { KERNEL_RENAME_NOREPLACE = 1, KERNEL_RENAME_EXCHANGE = 2 }; // rename's flags, as Linux's
 
 enum { KERNEL_MOUNT_READ_ONLY = 1, KERNEL_MOUNT_NOSUID = 2, KERNEL_MOUNT_NODEV = 4, KERNEL_MOUNT_NOEXEC = 8 };

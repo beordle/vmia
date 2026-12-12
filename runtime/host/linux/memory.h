@@ -104,6 +104,10 @@ int64_t linux_memory_reserve(LinuxAddressSpace *space, uint64_t start, uint64_t 
 // restore). The caller holds the process lock, and no other thread runs.
 MmSpace linux_memory_view(LinuxAddressSpace *space);
 
+// `count` (at most 512) of this process's /proc/self/pagemap entries from host page `first`, read
+// here or, for a caged worker, by the broker (flags only, no frame numbers). 0 or -errno.
+int linux_memory_pagemap(uint64_t first, size_t count, uint64_t *entries);
+
 // Snapshots (KernelSnapshotSave.untouched): marks the pages of the space's [start, start + size) that
 // this process has never touched (neither present nor swapped out, /proc/self/pagemap). 0 or -errno.
 int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map);

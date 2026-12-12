@@ -18,6 +18,7 @@ static int stated;
 
 static void (*end_hook)(void *context, int status);
 static void *end_context;
+static void (*cleanup_hook)(void);
 static _Atomic int host_ended;
 
 bool darwin_host_probe_code(void) {
@@ -54,7 +55,14 @@ void darwin_host_set_end(void (*end)(void *context, int status), void *context) 
     atomic_store(&host_ended, 0);
 }
 
+void darwin_host_set_cleanup(void (*cleanup)(void)) { cleanup_hook = cleanup; }
+
 _Noreturn void darwin_host_end(int status) {
+    if (cleanup_hook) {
+        void (*fn)(void) = cleanup_hook;
+        cleanup_hook = NULL;
+        fn();
+    }
     if (darwin_host_abilities()->owns_process || !end_hook) _exit(status);
     // Once per instance: notify the embedder and terminate this thread cleanly so the embedder
     // can join it and tear down the instance.
