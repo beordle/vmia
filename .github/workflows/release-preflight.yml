@@ -50,6 +50,16 @@ jobs:
         with:
           persist-credentials: false
       - run: sh tests/release/windows_fixture.sh dist/windows-smoke
+      - name: Build Windows host unit tests on manual runs
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          sh tests/windows/run.sh --build-only "$RUNNER_TEMP/windows-tests"
+          mkdir -p dist/windows-smoke/tests
+          cp "$RUNNER_TEMP"/windows-tests/test_*.exe dist/windows-smoke/tests/
+          curl -fsSL -o "$RUNNER_TEMP/alpine.tar.gz" \
+            https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz
+          echo "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239  $RUNNER_TEMP/alpine.tar.gz" | sha256sum -c -
+          python3 runtime/tools/pack_rootfs.py "$RUNNER_TEMP/alpine.tar.gz" dist/windows-smoke/alpine.pack
       - uses: actions/upload-artifact@v4
         with:
           name: windows-smoke
@@ -71,3 +81,24 @@ jobs:
         shell: powershell
         run: |
           & (Join-Path $env:RUNNER_TEMP 'vmia-smoke/windows_smoke.ps1')
+      - name: Run Alpine BusyBox with the default sandbox
+        if: github.event_name == 'workflow_dispatch'
+        shell: powershell
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP 'vmia-smoke'
+          $env:VMIA_HOME = Join-Path $work 'state'
+          $vmia = Join-Path $work 'vmia-windows-x86_64/vmia.exe'
+          $arch = & $vmia run --root (Join-Path $work 'alpine.pack') /bin/busybox uname -m
+          if ($LASTEXITCODE -ne 0 -or $arch -cne 'x86_64') { throw "Unexpected Alpine result ($LASTEXITCODE) $arch" }
+          $arch
+      - name: Run Windows host unit tests
+        if: github.event_name == 'workflow_dispatch'
+        shell: powershell
+        run: |
+          $tests = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'vmia-smoke/tests/test_*.exe'))
+          if (!$tests.Count) { throw 'Missing Windows host tests' }
+          foreach ($test in $tests) {
+            Write-Output $test.Name
+            & $test.FullName
+            if ($LASTEXITCODE -ne 0) { throw "$($test.Name) failed ($LASTEXITCODE)" }
+          }

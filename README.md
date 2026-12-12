@@ -149,7 +149,7 @@ The Alpha release acceptance check exercises Linux x86-64 and Apple Silicon macO
 | **WebAssembly (Browser / Node)** | x86-64 + AArch64 (unified single `vmia.wasm`) | Auto-detects ELF `e_machine` (`x86-64` & `AArch64`) in one `vmia.wasm` / `vmia-mt.wasm`, online Wasm JIT, V8 tail calls / WebKit 10-deep fallback, WebGPU/Vulkan/WebAudio/Wayland, Wisp relay, WebRTC P2P migration |
 | **iOS (Simulator / App)** | AArch64 | `VMIA.xcframework`, no-JIT threaded execution, EAGL GPU, CoreAudio, PTY *(Simulator verified; device ongoing)* |
 | **ESP32-S3 (8 MiB PSRAM)** | x86-64 | Flash XIP `ELFROOT3`, lwIP sockets, COS lazy restore *(QEMU 9.2.2 verified; physical board pending)* |
-| **Windows x64 / ARM64** | x86-64 / AArch64 | Shadow JIT, VEH lazy restore, WASAPI *(x64 verified under Wine; native Windows & ARM64 pending)* |
+| **Windows x64 / ARM64** | x86-64 / AArch64 | [Windows x64 AppContainer](docs/cookbook.md#windows-x64-with-the-default-appcontainer) and Shadow tested on Windows Server 2025. ARM64 cross-compiled only |
 
 Per-feature status across all 10 `Host × ISA` targets: **[Capability Matrix](tests/matrix/CAPABILITY_MATRIX.md)** · **[Platform Baseline](tests/elf-runtime/BASELINE.md)**.
 

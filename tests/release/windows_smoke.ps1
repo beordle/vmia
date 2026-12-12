@@ -42,7 +42,8 @@ try {
     if (-not $first.Wait(15000) -or $first.Result -cne 'tick 1') { throw 'Named counter failed to start' }
     & $vmia snapshot --exit source $snapshot
     if ($LASTEXITCODE -ne 0) { throw "Snapshot failed ($LASTEXITCODE)" }
-    if (-not $source.WaitForExit(15000) -or $source.ExitCode -ne 0) { throw 'Source did not exit cleanly' }
+    if (-not $source.WaitForExit(15000)) { throw 'Snapshot committed but the source did not exit' }
+    if ($source.ExitCode -ne 0) { throw "Source exited with status $($source.ExitCode)" }
     $before = @($first.Result)
     while (($line = $source.StandardOutput.ReadLine()) -ne $null) { $before += $line }
     $after = @(& $vmia restore --engine shadow --name target --root $pack $snapshot)

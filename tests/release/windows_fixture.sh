@@ -15,9 +15,4 @@ mkdir -p "$build/root/usr/bin"
     -Wl,-z,max-page-size=4096 tests/matrix/counter.c -o "$build/root/usr/bin/counter"
 # Pack the fixture so the launcher can hand over one read-only file handle.
 # This requires no changes to directory permissions on the Windows host.
-python3 - "$build/root" "$out/counter.pack" <<'PY'
-from pathlib import Path
-import sys
-from runtime.tools.pack_rootfs import pack_rootfs
-pack_rootfs(Path(sys.argv[1]), Path(sys.argv[2]), ['.'])
-PY
+python3 runtime/tools/pack_rootfs.py "$build/root" "$out/counter.pack"

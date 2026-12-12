@@ -85,10 +85,10 @@ sed -e "s|](tests/|]($source_docs/tests/|g" -e "s|](\.github/|]($source_docs/.gi
                 '' '```sh' './vmia --version' './vmia run --root /path/to/rootfs:ro /bin/busybox uname -m' '```'
             ;;
         windows-*)
-            printf '%s\n' 'This preview archive is checked for contents and build metadata. Use a trusted Alpine root filesystem for the guest architecture. In PowerShell, run the following commands from the extracted directory.' \
-                '' '```powershell'
+            printf '%s\n' 'Use a trusted Alpine rootfs pack for the guest architecture. The source checkout includes a packing tool. Run the first command from the checkout and the PowerShell commands in the extracted VMIA directory after copying the pack there.' \
+                '' '```sh' 'python3 runtime/tools/pack_rootfs.py alpine.tar.gz alpine.pack' '```' '' '```powershell'
             printf '.\\%s --version\n' "$exe"
-            printf '.\\%s run --root "C:\\path\\to\\rootfs:ro" /bin/busybox uname -m\n' "$exe"
+            printf '.\\%s run --root .\\alpine.pack /bin/busybox uname -m\n' "$exe"
             printf '%s\n' '```'
             ;;
         wasm)

@@ -2,7 +2,7 @@
 
 ## Before tagging a release
 
-1. Check the [release preflight workflow](.github/workflows/release-preflight.yml) on the candidate commit. It runs on pushes to `main` and manual dispatches of trusted refs. Linux checks layout, the CLI, the download index, the native archive and the full core suite. When enabled, the Windows x64 runner executes a Linux ELF using a cross-built development executable. The service-session smoke test uses `--sandbox none` for the trusted counter. Windows AppContainer and release archive execution require separate validation.
+1. Check the [release preflight workflow](.github/workflows/release-preflight.yml) on the candidate commit. It runs on pushes to `main` and manual dispatches of trusted refs. Linux checks layout, the CLI, the download index, the native archive and the full core suite. When enabled, the Windows x64 runner extracts a separately built preflight ZIP, checks its version and AppContainer isolation, and executes a packed Linux ELF with Shadow. The tagged Windows archive remains a preview.
 2. Confirm the self-hosted Linux x64 and macOS ARM64 runners are online and labeled `vmia`. Set the repository variable `VMIA_MACOS_RUNNER=true` after provisioning the Apple Silicon host. Full builds require both hosts even when daily preflight runs only on Linux and Windows.
 3. Run the [release workflow](.github/workflows/release.yml) manually on the candidate ref. Use the intended version label in the `tag` input. Verify that all required jobs pass and that the combined workflow artifact contains all seven archives and `SHA256SUMS.txt`. A manual run stops at the workflow artifact.
 

@@ -20,8 +20,27 @@ sh runtime/tools/build_macos_rosetta.sh /tmp/vmia-x64
 
 # Windows x64 / ARM64 (cross-compiled with zig)
 sh runtime/tools/build_windows.sh /tmp/vmia-win64
-sh runtime/tools/build_windows.sh --arch aarch64 /tmp/vmia-win-arm64
+sh runtime/tools/build_windows.sh /tmp/vmia-win-arm64 --arch aarch64
 ```
+
+### Windows x64 with the default AppContainer
+
+For a headless Windows host, use a packed x86-64 Linux filesystem. The launcher opens the pack once and hands its file handle to the worker. Directory mounts also require Windows to authorize access to the individual files inside them.
+
+To prepare a pack from a trusted Alpine x86-64 minirootfs tarball, run this command from a source checkout with Python 3. Copy the resulting file next to the extracted Windows executable.
+
+```sh
+python3 runtime/tools/pack_rootfs.py alpine.tar.gz alpine.pack
+```
+
+From PowerShell in the extracted directory, run a program with the default sandbox.
+
+```powershell
+.\vmia.exe --version
+.\vmia.exe run --engine shadow --root .\alpine.pack /bin/busybox uname -m
+```
+
+The expected architecture is `x86_64`. For an offline check of a development build, stage the test bundle on a Linux build host with `sh tests/release/windows_fixture.sh dist/windows-smoke`. Copy the entire directory to Windows and run `.\windows_smoke.ps1` inside it. This uses the included counter and requires no Alpine download.
 
 ---
 
