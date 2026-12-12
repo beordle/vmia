@@ -254,14 +254,21 @@ static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launc
                                    allowed, count * sizeof(*allowed), NULL, NULL))
         error = GetLastError();
     PROCESS_INFORMATION child;
-    // Windows may need SystemRoot to initialize an AppContainer. Do not inherit
-    // the launcher's environment (which may include credentials).
-    wchar_t environment[MAX_PATH + 16] = L"SystemRoot=";
-    if (!error) {
-        size_t prefix = wcslen(environment);
-        UINT length = GetWindowsDirectoryW(environment + prefix, MAX_PATH);
+    // AppContainer process creation needs the profile paths in the explicit
+    // environment block. Never inherit the launcher's credentials or temp paths.
+    wchar_t environment[4 * MAX_PATH + 128] = {0};
+    if (!error && sid) {
+        wchar_t windows[MAX_PATH];
+        UINT length = GetWindowsDirectoryW(windows, MAX_PATH);
         if (!length) error = GetLastError();
         else if (length >= MAX_PATH) error = ERROR_BUFFER_OVERFLOW;
+        else {
+            size_t capacity = sizeof(environment) / sizeof(environment[0]);
+            int used = swprintf(environment, capacity,
+                                L"LOCALAPPDATA=%ls\\AC%lcSystemRoot=%ls%lcTEMP=%ls\\AC\\Temp%lcTMP=%ls\\AC\\Temp",
+                                folder, 0, windows, 0, folder, 0, folder);
+            if (used < 0 || (size_t)used + 2 > capacity) error = ERROR_BUFFER_OVERFLOW;
+        }
     }
     if (!error && !CreateProcessW(program, command->value, NULL, NULL, count != 0,
                                   EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
