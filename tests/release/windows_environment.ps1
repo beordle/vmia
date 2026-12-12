@@ -101,3 +101,34 @@ $link = & $vmia shell -v "$mount,ro" -w /work -- git ls-tree HEAD data.json
 if ($LASTEXITCODE -or $link -notmatch '^120000 blob ') { throw 'Git symlink mode lost' }
 Assert-AccessRestored
 Write-Output 'Python, Node and Git shared one Windows project across shell launches'
+
+# Compare complete commands on the same runner, including shell startup.
+$files = Join-Path $project 'files'
+New-Item -Type Directory -Path $files | Out-Null
+1..128 | ForEach-Object { [IO.File]::WriteAllText((Join-Path $files "$_.txt"), 'vmia') }
+@'
+from pathlib import Path
+files = list(Path("files").iterdir())
+assert len(files) == 128 and sum(len(f.read_bytes()) for f in files) == 512
+'@ | Set-Content -Encoding Ascii -Path (Join-Path $project 'scan.py')
+@'
+const fs = require("node:fs");
+const files = fs.readdirSync("files");
+if (files.length !== 128 || files.reduce((n, f) => n + fs.readFileSync("files/" + f).length, 0) !== 512) process.exit(1);
+'@ | Set-Content -Encoding Ascii -Path (Join-Path $project 'scan.js')
+& $vmia shell -v $mount -w /work -- git add files
+if ($LASTEXITCODE) { throw 'Cannot stage scan fixtures' }
+function Measure-Project([string]$PathSpec) {
+    foreach ($command in @('python3 scan.py', 'git status --porcelain', 'node scan.js')) {
+        $words = $command.Split(' ')
+        $samples = @(foreach ($i in 0..3) {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            & $vmia shell -v $PathSpec -w /work -- @words | Out-Null
+            if ($LASTEXITCODE) { throw "Project scan failed for $command" }
+            if ($i) { $timer.ElapsedMilliseconds }
+        })
+        $median = ($samples | Sort-Object)[1]
+        Write-Output "Project scan $command median ${median}ms after warm-up, samples $samples"
+    }
+}
+Measure-Project $mount
