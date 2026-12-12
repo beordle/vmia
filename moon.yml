@@ -26,13 +26,9 @@ tasks:
   # ---- 1. Common / Static / Unit --------------------------------------------------------------
   layout:
     command: 'sh runtime/tools/check_layout.sh'
-    inputs:
-      - 'runtime/sources.txt'
-      - 'runtime/tools/layout_rules.txt'
-      - 'runtime/tools/globals.txt'
-      - 'runtime/tools/check_layout.sh'
-      - 'tests/matrix/run.sh'
-      - 'tests/matrix/prepare_rootfs.sh'
+    # The layout includes untracked files, so a manifest-only cache key is insufficient.
+    options:
+      cache: false
 
   unit-cli:
     command: 'sh tests/cli/run.sh'

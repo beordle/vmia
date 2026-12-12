@@ -11732,27 +11732,22 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
                 darwin_charge_write(task, darwin, (int)args[0], (uint64_t)result.value);
                 if ((int)args[0] == 2 && (number == 4 || number == 397 || number == 121 || number == 412)) {
                     const char *oslog = getenv("ELFRUN_OSLOG_STDERR");
-                    if (oslog && *oslog) {
-                        extern int vmia_diag_fd(void);
-                        extern int dprintf(int, const char *, ...);
-                        int dfd = vmia_diag_fd();
-                        if (dfd >= 0) {
-                            if (number == 4 || number == 397) {
-                                char buf[1024];
-                                size_t n = (size_t)result.value < sizeof(buf) ? (size_t)result.value : sizeof(buf);
-                                if (!guest_copy_in(task->process->memory, args[1], buf, n))
-                                    dprintf(dfd, "%.*s", (int)n, buf);
-                            } else {
-                                struct { uint64_t base, len; } iov[16];
-                                int cnt = (int)args[2];
-                                if (cnt > 16) cnt = 16;
-                                if (cnt > 0 && !guest_copy_in(task->process->memory, args[1], iov, (size_t)cnt * sizeof(iov[0]))) {
-                                    for (int i = 0; i < cnt; ++i) {
-                                        char buf[1024];
-                                        size_t n = iov[i].len < sizeof(buf) ? (size_t)iov[i].len : sizeof(buf);
-                                        if (n && !guest_copy_in(task->process->memory, iov[i].base, buf, n))
-                                            dprintf(dfd, "%.*s", (int)n, buf);
-                                    }
+                    if (oslog && *oslog && darwin && darwin->trace_stderr) {
+                        if (number == 4 || number == 397) {
+                            char buf[1024];
+                            size_t n = (size_t)result.value < sizeof(buf) ? (size_t)result.value : sizeof(buf);
+                            if (!guest_copy_in(task->process->memory, args[1], buf, n))
+                                darwin->trace_stderr(buf, n);
+                        } else {
+                            struct { uint64_t base, len; } iov[16];
+                            int cnt = (int)args[2];
+                            if (cnt > 16) cnt = 16;
+                            if (cnt > 0 && !guest_copy_in(task->process->memory, args[1], iov, (size_t)cnt * sizeof(iov[0]))) {
+                                for (int i = 0; i < cnt; ++i) {
+                                    char buf[1024];
+                                    size_t n = iov[i].len < sizeof(buf) ? (size_t)iov[i].len : sizeof(buf);
+                                    if (n && !guest_copy_in(task->process->memory, iov[i].base, buf, n))
+                                        darwin->trace_stderr(buf, n);
                                 }
                             }
                         }

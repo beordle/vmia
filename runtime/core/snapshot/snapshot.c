@@ -1,6 +1,5 @@
 // Snapshots of a guest process, and restoring one (core/snapshot/snapshot.h, refactor/11-snapshot.md).
 
-#include "abi/darwin/cache.h"
 #include "core/host_memory.h"
 #include "core/snapshot/session_coord.h"
 #include "core/snapshot/snapshot.h"
@@ -919,7 +918,7 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, G
                     }
                     if (gdone == page &&
                         (!slide_buf ||
-                         darwin_cache_rebase_v5_page(clean_buf, page, (uint32_t)pidx, slide_buf,
+                         save->darwin->rebase_page(clean_buf, page, (uint32_t)pidx, slide_buf,
                                                      (size_t)rw_cache->slide_info_size, rw_cache->cache_first,
                                                      (uintptr_t)rw_cache->cache_guest_base, rw_cache->cache_span,
                                                      snapshot_identity_sign) == 0)) {
@@ -1802,6 +1801,10 @@ static int put_threads(KernelSnapshotSave *save, SnapshotWriter *out) {
 int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     save->message[0] = 0;
     KernelProcess *process = save->process;
+    bool darwin_state = process->darwin.shared_cache_base || process->darwin.port_slots ||
+                        process->darwin.workqueue.opened;
+    if (!save->darwin && (darwin_state || process->darwin.cache_backing_count || process->darwin.channels))
+        return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save Darwin state");
     if (!process->abi || !process->abi->context_encode)
         return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save a guest's registers");
     if (save->memory && save->memory->memory && snapshot_lazy_active(save->memory->memory->lazy) &&
@@ -1858,8 +1861,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (!error) error = put_threads(save, out);
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER && process->darwin.channels)
         kernel_channels_snapshot_save(out, process->darwin.channels);
-    if (!error && (process->darwin.shared_cache_base || process->darwin.port_slots || process->darwin.workqueue.opened))
-        kernel_darwin_snapshot_save(out, process);
+    if (!error && darwin_state) save->darwin->save(out, process);
     if (!error && save->extra_save) {
         error = save->extra_save(save->host, out);
         if (error && !save->message[0]) FAIL(save, error, "cannot save extra worker state");
@@ -2282,6 +2284,7 @@ static unsigned char *rebase_guest_page_at(void *ctx, uint64_t byte_offset) {
 
 static int restore_ro_file_rebased_region(KernelSnapshotRestore *restore, RestoreState *state, SnapshotReader *in,
                                           GuestRegion region, int writable) {
+    if (!restore->darwin) return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore a Darwin cache");
     char path[KERNEL_PATH_MAX], slide_path[KERNEL_PATH_MAX];
     snapshot_get_string(in, path, sizeof(path));
     uint64_t file_offset = snapshot_get_u64(in);
@@ -2334,7 +2337,7 @@ static int restore_ro_file_rebased_region(KernelSnapshotRestore *restore, Restor
         }
         if (!error) {
             RebaseGuestCtx rctx = {.memory = memory, .start = region.start.value};
-            error = darwin_cache_rebase_v5_pages(rebase_guest_page_at, &rctx, (size_t)region.size,
+            error = restore->darwin->rebase_pages(rebase_guest_page_at, &rctx, (size_t)region.size,
                                                  info_buf, (size_t)slide_size,
                                                  cache_first, (uintptr_t)cache_guest_base, cache_span,
                                                  snapshot_identity_sign);
@@ -3354,7 +3357,8 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, RestoreState 
 static int restore_darwin_process(KernelSnapshotRestore *restore, RestoreState *state, unsigned version,
                                   SnapshotReader *in) {
     if (version != 1 && version != 2) return -LINUX_ENOTSUP;
-    return kernel_darwin_snapshot_restore(in, version, restore->process, state->tasks, state->task_count);
+    if (!restore->darwin) return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore Darwin state");
+    return restore->darwin->restore(in, version, restore->process, state->tasks, state->task_count);
 }
 
 static int restore_darwin_channels(KernelSnapshotRestore *restore, RestoreState *state, unsigned version,

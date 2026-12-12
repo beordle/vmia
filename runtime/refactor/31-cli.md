@@ -319,3 +319,10 @@ $VMIA_HOME/
 1. **默认环境的代理。** `VMIA_PROXY` 删除后，双击启动的桌面应用没有地方写 `--egress`（命令行上的 `vmia shell --egress …` 可以；第一次使用时取镜像走宿主自己的网络设置，见第 2.1 节）。需要 `$VMIA_HOME/config` 之类的持久设置，还是由应用的界面在启动时给出？倾向后者，配置文件等到真的需要时再加。
 2. **`vmia device`** 的形状在第 3 步定了（见"进度"）：`device list` 和 `device NAME WORDS...`。macOS 的 `serial-list` 在第 4 步成为 `vmia device list`；`instance-camera` 成为 `vmia device NAME camera-attach|detach`，要等 macOS 的实例有名字。
 3. **Linux 上的 AArch64 worker** 基线里只有一个用例通过，没有构建脚本。命令行为它留了 `--platform`，本文不涉及它的实现。
+
+### 已有实验环境变量的迁移范围
+
+58c7fa0c 已有一批未登记的 Darwin 引导、worker 进程间传递与调试开关。
+environment_known.txt 逐文件记录原有读取点及模拟器提供的环境信息。
+这些兼容项还需迁移到 RunSpec、启动记录和调试选项。不得新增环境变量设置，
+移除读取时同时删除清单项。布局检查会拒绝未登记的读取和过期条目。

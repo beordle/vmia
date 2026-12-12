@@ -15,6 +15,7 @@
 // `diagnostic_fd` when `trace` is set (aarch64_guest_set_diagnostics).
 extern const DarwinGuestEngine aarch64_guest_engine;
 void aarch64_guest_set_diagnostics(int diagnostic_fd, int trace);
+void aarch64_guest_trace_stderr(const char *data, size_t size);
 
 // From now on, before the root's first program runs (no other guest thread runs yet), a fork makes
 // the child in this host process and a vfork child's execve starts its program in a new one
