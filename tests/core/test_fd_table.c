@@ -1,8 +1,12 @@
 #include "core/fd/fd_table.h"
+#include "core/event/kernel_lock.h"
+#include "core/task/task.h"
 
 #include <assert.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdatomic.h>
+#include <unistd.h>
 
 static uintptr_t last_closed;
 static int closes;     // atomic: the threads below close too
@@ -77,7 +81,58 @@ static void check_threads(void) {
     assert(finalizers - finalizers_before == THREADS * ROUNDS + 1);
 }
 
+// Binder installs rights while holding its own lock below KSYS_LOCK_FD.
+// If contention on adoption drops the outer locks, another ioctl can enter
+// and wait for Binder while the receiver tries to reacquire the file table.
+typedef struct {
+    KernelProcess process;
+    GuestDescriptionFiles wrappers;
+    _Atomic int entered;
+} Adoption;
+
+static void *receive_right(void *argument) {
+    Adoption *a = argument;
+    KernelTask task = {.process = &a->process};
+    kernel_current = &task;
+    kernel_lock_acquire(&task, KSYS_LOCK_FD);
+    atomic_store(&a->entered, 1);
+    guest_description_adopt_lock(&a->wrappers);
+    guest_description_adopt_unlock(&a->wrappers);
+    kernel_lock_release(&task);
+    kernel_current = NULL;
+    return NULL;
+}
+
+static void check_contended_adoption(void) {
+    Adoption a = {0};
+    kernel_locks_init(&a.process.locks);
+    GuestFileDescription *entries[1] = {0};
+    guest_description_files_init(&a.wrappers, entries, 1);
+    guest_description_adopt_lock(&a.wrappers);
+    pthread_t receiver;
+    assert(!pthread_create(&receiver, NULL, receive_right, &a));
+    while (!atomic_load(&a.entered)) usleep(1000);
+    // Probe rather than block, so the broken lock order fails without hanging.
+    int leaked = 0;
+    for (int i = 0; i < 25; ++i) {
+        if (kernel_rwlock_try_read_lock(&a.process.locks.files)) {
+            kernel_rwlock_read_unlock(&a.process.locks.files);
+            leaked = 1;
+            break;
+        }
+        usleep(1000);
+    }
+    guest_description_adopt_unlock(&a.wrappers);
+    pthread_join(receiver, NULL);
+    guest_description_files_destroy(&a.wrappers);
+    kernel_rwlock_destroy(&a.process.locks.mm);
+    kernel_rwlock_destroy(&a.process.locks.files);
+    kernel_mutex_destroy(&a.process.locks.signals);
+    assert(!leaked);
+}
+
 int main(void) {
+    check_contended_adoption();
     GuestFdTable files;
     guest_fd_table_init(&files);
     files.on_file_destroy = on_file_destroy;
