@@ -2386,7 +2386,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
     KernelSnapshotRestore restore = {
         .process = &self->process, .files = &self->kernel_files, .memory = &space, .proc = &worker.mounts.vfs.proc,
         .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
-        .translator = &LINUX_ISA_TRANSLATOR,
+        .translator = &LINUX_ISA_TRANSLATOR, .prefault_threads = !is_http && !is_tcp,
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .remap = remap, .thread = restore_thread, .host = self,

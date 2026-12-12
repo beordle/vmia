@@ -663,7 +663,7 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
             .open_base_source = snapshot_http_open_base_source,
             .extra_section = win32_extra_section_cb,
             .extra_section_ctx = &dev_inbox,
-            .lazy = lazy, .source_base = m_offset};
+            .lazy = lazy, .prefault_threads = !restore_url, .source_base = m_offset};
         int error = 0;
         if (grouped && index) {
             KernelProcessTable *table = kernel_process_table(process->process);
