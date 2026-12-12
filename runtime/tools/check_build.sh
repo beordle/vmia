@@ -809,7 +809,7 @@ check_I() {
             fail I "iOS Simulator framebuffer"
             return
         fi
-        for probe in dispatch-read task-threads cs-identity sandbox-path; do
+        for probe in dispatch-read task-threads cs-identity sandbox-path mincore; do
             if ! {
                 src=$(runtime_target_sources "$runtime" "test-darwin-$probe") &&
                 xcrun clang -Wall -Wextra -Werror -O2 "$src" -o "$out/I.$probe" &&

@@ -29,6 +29,7 @@ target darwin-x86_64-compat: macos-x86_64-compat
 target test-darwin-dispatch-read: test-darwin-dispatch-read
 target test-darwin-guarded-db: test-darwin-guarded-db
 target test-darwin-cs-identity: test-darwin-cs-identity
+target test-darwin-mincore: test-darwin-mincore
 target test-darwin-sandbox-path: test-darwin-sandbox-path
 target test-darwin-task-threads: test-darwin-task-threads
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
@@ -1139,6 +1140,9 @@ host/linux/leak_check.c
 
 [test-darwin-cs-identity]
 ../tests/elf-runtime/fixtures/darwin_cs_identity.c
+
+[test-darwin-mincore]
+../tests/elf-runtime/fixtures/darwin_mincore.c
 
 [test-darwin-sandbox-path]
 ../tests/elf-runtime/fixtures/darwin_sandbox_path.c
