@@ -2,7 +2,6 @@
 #include "preflight.h"
 #include "core/host_preflight.h"
 #include "core/snapshot/preflight.h"
-#include "core/util/sha256.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -22,52 +21,8 @@ static int inventory(const SnapshotSource *source, void *out) {
     return *result ? 0 : -1;
 }
 
-typedef struct {
-    char full[65], index[65];
-} Digests;
-
-static void finish(Sha256 *ctx, char *out) {
-    unsigned char hash[SHA256_DIGEST_BYTES];
-    sha256_final(ctx, hash);
-    for (size_t i = 0; i < sizeof(hash); ++i) snprintf(out + 2 * i, 3, "%02x", hash[i]);
-}
-
-// Large streaming imagefs sources may have recorded only size + index/pool. That match
-// can explain a mismatch, but can never establish that the payload is the same.
 static int pack_digest(const SnapshotSource *source, void *out) {
-    Digests *digests = out;
-    unsigned char buf[65536];
-    Sha256 full, index;
-    sha256_init(&full);
-    sha256_init(&index);
-    uint64_t pool = 0;
-    for (uint64_t pos = 0; pos < source->size;) {
-        size_t n = source->size - pos > sizeof(buf) ? sizeof(buf) : (size_t)(source->size - pos);
-        if (source->read(source->context, pos, n, buf)) return -1;
-        if (!pos) {
-            if (n < 24 || memcmp(buf, "ELFROOT", 7) || buf[7] < '1' || buf[7] > '3') return -1;
-            if (source->size > (16u << 20)) {
-                SnapshotReader header = {.data = buf, .size = n, .position = 16};
-                pool = snapshot_get_u64(&header);
-                if (pool > source->size) return -1;
-                sha256_update(&index, &source->size, sizeof(source->size));
-            }
-        }
-        sha256_update(&full, buf, n);
-        if (pos < pool) sha256_update(&index, buf, pool - pos < n ? (size_t)(pool - pos) : n);
-        pos += n;
-    }
-    if (!source->size) return -1;
-    finish(&full, digests->full);
-    if (pool) finish(&index, digests->index);
-    return 0;
-}
-
-static int builtin(const char *kind) {
-    const char *const known[] = {"tmpfs", "devfs", "procfs", "sysfs", "tracefs", "etc-identity", "binfmt_misc"};
-    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i)
-        if (!strcmp(kind, known[i])) return 1;
-    return 0;
+    return snapshot_pack_digest(source, out);
 }
 
 static void print_use(const SnapshotUse *u) {
@@ -87,7 +42,7 @@ static int check_mount(const SnapshotMount *mount, const RunMount *target) {
     putchar(' ');
     name(kind);
     printf(" %s ", ro ? "ro" : "rw");
-    if (builtin(kind)) {
+    if (snapshot_internal_fs(kind)) {
         if (!target) { puts("INTERNAL"); return 0; }
         puts("BLOCKED unexpected external binding");
         return 1;
@@ -106,14 +61,17 @@ static int check_mount(const SnapshotMount *mount, const RunMount *target) {
     }
     if (pack) {
         if (overlay) id += sizeof(lower) - 1;
-        Digests hash = {0};
-        if (strcmp(mount->prefix, "/") || ro == overlay || preflight_read_file(target->host, pack_digest, &hash)) {
+        if (mount->fs.pack == KERNEL_PACK_INDEX) {
+            puts("UNVERIFIED only the pack index was recorded");
+            return 1;
+        }
+        char hash[65];
+        if (strcmp(mount->prefix, "/") || ro == overlay || preflight_read_file(target->host, pack_digest, hash)) {
             puts("BLOCKED expected a readable local root pack");
             return 1;
         }
-        if (strcmp(hash.full, id)) {
-            puts(*hash.index && !strcmp(hash.index, id) ? "UNVERIFIED only the pack index matches" :
-                                                        "BLOCKED full SHA-256 does not match recorded identity");
+        if (!mount->fs.pack || strcmp(hash, id)) {
+            puts("BLOCKED full SHA-256 does not match recorded identity");
             return 1;
         }
         puts(overlay ? "MATCH lower pack SHA-256, internal tmpfs upper" : "MATCH pack SHA-256");

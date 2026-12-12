@@ -2,6 +2,7 @@
 #include "preflight.h"
 #include "format.h"
 #include "lazy.h"
+#include "core/util/sha256.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -116,7 +117,8 @@ static int mount_record(Member *m, SnapshotReader in) {
     if (!string(&in, entry.fs.kind, sizeof(entry.fs.kind)) || !entry.fs.kind[0] ||
         !string(&in, entry.fs.identity, sizeof(entry.fs.identity))) return 0;
     entry.fs.rebind = snapshot_get_u8(&in);
-    if (in.error || snapshot_more(&in) || entry.fs.rebind > 1) return 0;
+    entry.fs.pack = snapshot_get_u8(&in);
+    if (in.error || snapshot_more(&in) || entry.fs.rebind > 1 || entry.fs.pack > KERNEL_PACK_PINNED_SHA256) return 0;
     unsigned i = 0;
     while (i < inv->count && strcmp(inv->mounts[i].prefix, entry.prefix)) ++i;
     if (i == KERNEL_MOUNT_MAX || (m->mounts & (1u << i))) return 0;
@@ -127,7 +129,7 @@ static int mount_record(Member *m, SnapshotReader in) {
         return 1;
     }
     SnapshotMount *first = &inv->mounts[i];
-    return first->flags == entry.flags && !strcmp(first->fs.kind, entry.fs.kind) &&
+    return first->flags == entry.flags && first->fs.pack == entry.fs.pack && !strcmp(first->fs.kind, entry.fs.kind) &&
            !strcmp(first->fs.identity, entry.fs.identity) && first->fs.rebind == entry.fs.rebind;
 }
 
@@ -171,7 +173,7 @@ static int inspect(Member *m, unsigned type, unsigned version, SnapshotReader in
     }
     case SNAPSHOT_PROCESS: return process(m, in);
     case SNAPSHOT_REGION: return region(m, in);
-    case SNAPSHOT_MOUNT: return mount_record(m, in);
+    case SNAPSHOT_MOUNT: return version == 1 && mount_record(m, in);
     case SNAPSHOT_FILE:
     case SNAPSHOT_FILE_REFERENCE: return description(m, in, type == SNAPSHOT_FILE_REFERENCE);
     case SNAPSHOT_FILE_LOCK: {
@@ -213,6 +215,11 @@ static int walk(Member *m, const SnapshotSource *src) {
         if (!snapshot_section_supported(type, flags)) return 0;
         uint64_t take = length;
         switch (type) {
+        case SNAPSHOT_BASE_REF:
+        case SNAPSHOT_PAGE_REF:
+            m->inventory->external_pages = 1;
+            pos += length;
+            continue;
         case SNAPSHOT_FILE:
             // Non-path descriptions may include entire unlinked files.
             if (take < 16 || src->read(src->context, pos, 16, header)) return 0;
@@ -309,6 +316,68 @@ SnapshotInventory *snapshot_inventory(const SnapshotSource *source) {
     if (ok) return inv;
     snapshot_inventory_free(inv);
     return NULL;
+}
+
+int snapshot_internal_fs(const char *kind) {
+    const char *const known[] = {"tmpfs", "devfs", "procfs", "sysfs", "tracefs", "etc-identity", "binfmt_misc"};
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i)
+        if (!strcmp(kind, known[i])) return 1;
+    return 0;
+}
+
+int snapshot_pack_digest(const SnapshotSource *source, char hex[65]) {
+    if (source->size < 24) return -1;
+    Sha256 full;
+    unsigned char buf[65536], hash[SHA256_DIGEST_BYTES];
+    sha256_init(&full);
+    for (uint64_t pos = 0; pos < source->size;) {
+        size_t n = source->size - pos > sizeof(buf) ? sizeof(buf) : (size_t)(source->size - pos);
+        if (source->read(source->context, pos, n, buf)) return -1;
+        if (!pos && (memcmp(buf, "ELFROOT", 7) || buf[7] < '1' || buf[7] > '3')) return -1;
+        sha256_update(&full, buf, n);
+        pos += n;
+    }
+    sha256_final(&full, hash);
+    const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(hash); ++i) {
+        hex[2 * i] = digits[hash[i] >> 4];
+        hex[2 * i + 1] = digits[hash[i] & 15];
+    }
+    hex[64] = 0;
+    return 0;
+}
+
+static const char *bind_pack(const SnapshotInventory *inv, const SnapshotSource *pack, int ro) {
+    const SnapshotMount *root = NULL;
+    if (inv->external_pages) return "snapshot references an external page source";
+    for (unsigned i = 0; i < inv->count; ++i) {
+        const SnapshotMount *mount = &inv->mounts[i];
+        if (!strcmp(mount->prefix, "/")) root = mount;
+        else if (!snapshot_internal_fs(mount->fs.kind) || mount->fs.pack || mount->fs.rebind)
+            return "snapshot requires an unverified external mount";
+    }
+    if (!root || root->fs.rebind || root->fs.pack != KERNEL_PACK_PINNED_SHA256)
+        return "source pack was not pinned (start with run --handoff)";
+    if (root->flags != (ro ? KERNEL_MOUNT_READ_ONLY : 0) ||
+        strcmp(root->fs.kind, ro ? "imagefs" : "overlay"))
+        return "pack mount mode differs (check :ro)";
+    const char lower[] = "tmpfs:/,imagefs:";
+    const char *id = root->fs.identity;
+    if (!ro) {
+        if (strncmp(id, lower, sizeof(lower) - 1)) return "unsupported overlay";
+        id += sizeof(lower) - 1;
+    }
+    char hash[65];
+    if (snapshot_pack_digest(pack, hash)) return "cannot read root pack";
+    return strcmp(hash, id) ? "full SHA-256 does not match recorded identity" : NULL;
+}
+
+const char *snapshot_handoff_check(const SnapshotSource *snapshot, const SnapshotSource *pack, int read_only) {
+    SnapshotInventory *inv = snapshot_inventory(snapshot);
+    if (!inv) return "invalid snapshot metadata or inconsistent session mounts";
+    const char *error = bind_pack(inv, pack, read_only);
+    snapshot_inventory_free(inv);
+    return error;
 }
 
 static unsigned fold(unsigned char c) {

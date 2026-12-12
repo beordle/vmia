@@ -38,7 +38,7 @@ $start = New-Object System.Diagnostics.ProcessStartInfo
 $start.FileName = $vmia
 $start.UseShellExecute = $false
 $start.RedirectStandardOutput = $true
-$start.Arguments = 'run --name source --engine shadow --root "' + $pack + '" /usr/bin/counter'
+$start.Arguments = 'run --handoff --name source --engine shadow --root "' + $pack + '" /usr/bin/counter'
 $source = [System.Diagnostics.Process]::Start($start)
 try {
     $first = $source.StandardOutput.ReadLineAsync()
@@ -66,7 +66,9 @@ try {
     if ($LASTEXITCODE -ne 1 -or !($different -match 'BLOCKED full SHA-256')) {
         throw "Same-sized replacement pack should block preflight ($different)"
     }
-    $after = @(& $vmia restore --engine shadow --name target --root $pack $snapshot)
+    $denied = @(& $vmia restore --handoff --lazy --root $changed $snapshot)
+    if ($LASTEXITCODE -eq 0 -or ($denied -match '^tick ')) { throw "Unexpected handoff with changed pack" }
+    $after = @(& $vmia restore --handoff --engine shadow --name target --root $pack $snapshot)
     if ($LASTEXITCODE -ne 0 -or !$after.Count) { throw "Restore failed ($LASTEXITCODE)" }
     if ((($before + $after) -join "`n") -cne ($expected -join "`n")) { throw 'Counter discontinuity' }
     Write-Output "Windows checkpoint $($before[-1]) -> $($after[0]) ... DONE"

@@ -54,7 +54,23 @@ def check_mounts(vmia, snapshot, work):
     print("Mount preflight rejected missing, changed and replaced directory content", flush=True)
 
 
-def run_local(vmia, rootfs, source, target):
+def check_handoff(vmia, rootfs, snapshot, work, env, engine, before, after, command):
+    changed = work / "changed.pack"
+    data = bytearray(Path(rootfs).read_bytes())
+    data[-1] ^= 1
+    changed.write_bytes(data)
+    for mode in ("--eager", "--lazy"):
+        args = [vmia, "restore", "--handoff", mode, "--engine", engine]
+        for root, why in ((changed, "full SHA-256"), (f"{rootfs}:ro", "mount mode")):
+            result = subprocess.run([*args, "--root", root, snapshot], env=env, text=True,
+                                    capture_output=True, timeout=10)
+            if result.returncode == 0 or why not in result.stderr or "tick " in result.stdout:
+                raise RuntimeError(f"unexpected handoff: {result}")
+        command([*args[1:], "--name", "target", "--root", rootfs, snapshot], after)
+        check_ticks(f"pinned pack {mode}", before, after)
+
+
+def run_local(vmia, rootfs, source, target, handoff=False):
     host = platform.system().replace("Darwin", "macOS")
     label = f"{host} {source} -> {target}"
     with tempfile.TemporaryDirectory(prefix="vmia-mig.", dir="/tmp") as tmp:
@@ -68,9 +84,14 @@ def run_local(vmia, rootfs, source, target):
                 subprocess.run([vmia, *args], env=env, stdin=subprocess.DEVNULL,
                                stdout=output, stderr=subprocess.STDOUT, check=True, timeout=30)
 
+        source_root = rootfs
+        if handoff:
+            source_root = work / "source.pack"
+            source_root.write_bytes(Path(rootfs).read_bytes())
         with before.open("w") as output:
-            guest = subprocess.Popen([vmia, "run", "--name", "source", "--engine", source,
-                                      "--root", rootfs, "/usr/bin/counter"], env=env,
+            flags = ["--handoff"] if handoff else []
+            guest = subprocess.Popen([vmia, "run", *flags, "--name", "source", "--engine", source,
+                                      "--root", source_root, "/usr/bin/counter"], env=env,
                                      stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 10
@@ -78,9 +99,19 @@ def run_local(vmia, rootfs, source, target):
                 if guest.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError(f"{label}: source did not reach tick 1")
                 time.sleep(0.02)
+            if handoff:
+                # Even an in-place write before the first snapshot must leave the running image intact.
+                with source_root.open("r+b") as pack:
+                    pack.seek(-1, os.SEEK_END)
+                    changed = pack.read(1)[0] ^ 1
+                    pack.seek(-1, os.SEEK_END)
+                    pack.write(bytes([changed]))
             command(["snapshot", "--exit", "source", snapshot], save_log)
             if guest.wait(timeout=10) != 0:
                 raise RuntimeError(f"{label}: source exited with status {guest.returncode}")
+            if handoff:
+                check_handoff(vmia, rootfs, snapshot, work, env, target, before, after, command)
+                return
             if Path(rootfs).is_dir():
                 check_mounts(vmia, snapshot, work)
             command(["restore", "--name", "target", "--engine", target, "--root", rootfs, snapshot], after)
@@ -110,6 +141,7 @@ def main():
     check.add_argument("before", type=Path)
     check.add_argument("after", type=Path)
     local = actions.add_parser("local", aliases=["darwin"])
+    local.add_argument("--handoff", action="store_true")
     local.add_argument("vmia")
     local.add_argument("rootfs")
     local.add_argument("source", choices=("shadow", "hv"))
@@ -119,7 +151,7 @@ def main():
         if args.action == "check":
             check_ticks(args.label, args.before, args.after)
         else:
-            run_local(args.vmia, args.rootfs, args.source, args.target)
+            run_local(args.vmia, args.rootfs, args.source, args.target, args.handoff)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1

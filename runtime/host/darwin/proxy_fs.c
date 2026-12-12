@@ -463,6 +463,7 @@ int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *in
             fs[mount].pack_fd = received_fd;
             fs[mount].pack_bytes = pack_bytes;
             fs[mount].pack_size = pack_size;
+            fs[mount].image.pinned = (given & ROOTFS_PINNED) != 0;
             fs[mount].image.host_file = received_fd;
             plan->root = (KernelFsLayer){kernel_indexfs_ops_of(&fs[mount].image.index), &fs[mount].image.index,
                                          kernel_imagefs_root(&fs[mount].image)};

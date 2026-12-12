@@ -22,6 +22,7 @@
 #include "serial.h"
 #include "worker_start.h"
 #include "host/posix/control.h"
+#include "host/posix/preflight.h"
 #include "host/posix/detach.h"
 #include "host/posix/postcopy_tcp.h"
 #include "host/posix/snapshot_lazy.h"
@@ -1053,8 +1054,18 @@ int instance_run(const RunSpec *spec) {
 
     unsigned restore_members = 1;
     uint32_t restore_member_pids[SNAPSHOT_SESSION_LIMIT] = {0};
+    rootfs.pinned_pack = -1;
+    if (spec->handoff) {
+        const char *why = posix_handoff_open(spec->root.host, spec->restore, spec->root.read_only,
+                                             &rootfs.pinned_pack, &image);
+        if (why) {
+            fail("handoff: %s", why);
+            goto done;
+        }
+        rootfs.mounts[0].flags |= ROOTFS_PINNED;
+    }
     if (spec->restore && !is_remote_restore_url(spec->restore)) {
-        if ((image = open(spec->restore, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) {
+        if (!spec->handoff && (image = open(spec->restore, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) {
             fail("cannot open the snapshot %s: %s", spec->restore, strerror(errno));
             goto done;
         }
@@ -1172,7 +1183,7 @@ done:
     while (channel.execs) pthread_cond_wait(&channel.idle, &channel.lock);
     pthread_mutex_unlock(&channel.lock);
     posix_control_release(&channel.name);
-    const int fds[] = {image, gate[0], gate[1], stream[0], stream[1], channel.wake[0], channel.wake[1]};
+    const int fds[] = {rootfs.pinned_pack, image, gate[0], gate[1], stream[0], stream[1], channel.wake[0], channel.wake[1]};
     for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); ++i)
         if (fds[i] >= 0) close(fds[i]);
     free(record);

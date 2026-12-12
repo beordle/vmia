@@ -35,6 +35,7 @@ const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWork
     mounts->rootfs_url = options->start.root_url;
     int has_pack = mounts->rootfs != NULL || mounts->rootfs_url != NULL;
     mounts->rootfs_upper = has_pack && options->rootfs_upper != INVALID_HANDLE_VALUE ? options->rootfs_upper : NULL;
+    mounts->pinned_pack = options->start.pinned_pack;
     mounts->rootfs_writable = has_pack && (options->rootfs_writable || mounts->rootfs_upper);
     const char *failure = NULL;
     for (size_t index = 0; !failure && index < options->mount_count; ++index) {
@@ -95,6 +96,7 @@ static int open_pack(WindowsMounts *mounts, KernelFsLayer *layer) {
         return -1;
     }
     // Kept open for as long as the worker runs, as the view is.
+    mounts->image.pinned = mounts->pinned_pack;
     if (views) mounts->image.host_file = (int64_t)(uintptr_t)section;
     *layer = (KernelFsLayer){kernel_indexfs_ops_of(&mounts->image.index), &mounts->image.index,
                              kernel_imagefs_root(&mounts->image)};
@@ -162,6 +164,7 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
 int windows_mounts_inherit(const WindowsMounts *mounts, WindowsSnapshot *snapshot, WindowsMountsRecord *record) {
     *record = (WindowsMountsRecord){.rootfs = (uintptr_t)mounts->rootfs, .rootfs_upper = (uintptr_t)mounts->rootfs_upper,
                                     .host_count = mounts->host_count,
+                                    .pinned_pack = (uint32_t)mounts->pinned_pack,
                                     .rootfs_writable = (uint32_t)mounts->rootfs_writable};
     int error = 0;
     for (size_t index = 0; !error && index < mounts->host_count; ++index) {
@@ -182,6 +185,7 @@ int windows_mounts_inherit(const WindowsMounts *mounts, WindowsSnapshot *snapsho
 void windows_mounts_adopt(WindowsMounts *mounts, const WindowsMountsRecord *record) {
     *mounts = (WindowsMounts){.rootfs = (void *)(uintptr_t)record->rootfs,
                               .rootfs_upper = record->rootfs ? (void *)(uintptr_t)record->rootfs_upper : NULL,
+                              .pinned_pack = record->pinned_pack != 0,
                               .rootfs_writable = record->rootfs && record->rootfs_writable};
     mounts->host_count = record->host_count < WINDOWS_WORKER_MOUNTS ? (size_t)record->host_count : WINDOWS_WORKER_MOUNTS;
     for (size_t index = 0; index < mounts->host_count; ++index) {

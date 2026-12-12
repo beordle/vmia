@@ -405,6 +405,9 @@ static int source_describe_file(void *instance, const GuestFdResource *resource,
 static int source_snapshot(void *instance, KernelFsSnapshot *out) {
     KernelImageFs *fs = instance;
     strcpy(out->kind, "imagefs");
+    int index_only = !fs->source.bytes && fs->size > (16u << 20) && fs->bytes;
+    out->pack = index_only ? KERNEL_PACK_INDEX :
+                fs->source.bytes && fs->pinned ? KERNEL_PACK_PINNED_SHA256 : KERNEL_PACK_SHA256;
     if (fs->has_snapshot_identity) {
         memcpy(out->identity, fs->snapshot_identity, sizeof(fs->snapshot_identity));
         return 0;
@@ -412,7 +415,7 @@ static int source_snapshot(void *instance, KernelFsSnapshot *out) {
     unsigned char digest[SHA256_DIGEST_BYTES];
     if (fs->source.bytes) {
         sha256(fs->source.bytes, fs->size, digest);
-    } else if (fs->size > (16u << 20) && fs->bytes) {
+    } else if (index_only) {
         // Lazy/streaming large pack (e.g. 1.9 GiB HTTP Range): hash size + in-memory header/index/pool
         // instead of fetching gigabytes of cold payloads.
         uint64_t pool_end = le64(fs->bytes + 16);

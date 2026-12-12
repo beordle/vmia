@@ -57,6 +57,13 @@ static int unavailable(char *message, size_t capacity, const char *setting) {
 
 int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size_t capacity) {
     char text[160];
+    if (spec->handoff) {
+        if (!host->snapshot || spec->root_kind != RUN_ROOT_PACK || !spec->root.host ||
+            strstr(spec->root.host, "://") || (spec->restore && strstr(spec->restore, "://")))
+            return refuse(message, capacity, "--handoff", "requires a local root pack and local snapshot files");
+        if (spec->mount_count || spec->upper || spec->remap.count)
+            return refuse(message, capacity, "--handoff", "cannot use -v, --upper or --remap");
+    }
     if (spec->platform && strcmp(spec->platform, host->platform)) {
         snprintf(text, sizeof(text), "this vmia runs %s", host->platform);
         return refuse(message, capacity, "--platform", text);

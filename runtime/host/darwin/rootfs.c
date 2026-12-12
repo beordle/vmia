@@ -604,7 +604,7 @@ int rootfs_config_from_spec(const RunSpec *spec, RootfsConfig *config, char *mes
     return error;
 }
 
-static int add_mount(Rootfs *fs, const char *host, const char *guest, unsigned flags) {
+static int add_mount(Rootfs *fs, const char *host, const char *guest, unsigned flags, int pinned) {
     // The user selects the directories, which may themselves be host symbolic links.
     RootfsMount *mount = &fs->mounts[fs->count];
     *mount = (RootfsMount){.flags = flags, .pack_fd = -1};
@@ -618,7 +618,7 @@ static int add_mount(Rootfs *fs, const char *host, const char *guest, unsigned f
             ++fs->count;
             return 0;
         }
-        int fd = open(host, O_RDONLY | O_CLOEXEC);
+        int fd = flags & ROOTFS_PINNED ? fcntl(pinned, F_DUPFD_CLOEXEC, 3) : open(host, O_RDONLY | O_CLOEXEC);
         if (fd < 0) return errno;
         struct stat st;
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) {
@@ -687,21 +687,21 @@ int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_dire
         unsigned flags = config->mounts[i].flags;
         // An upper layer goes over the mount before it, at its place.
         if ((flags & ROOTFS_UPPER) && strcmp(config->mounts[i].guest, fs->mounts[fs->count - 1].prefix)) error = EINVAL;
-        if (!error) error = add_mount(fs, config->mounts[i].host, config->mounts[i].guest, flags);
+        if (!error) error = add_mount(fs, config->mounts[i].host, config->mounts[i].guest, flags, config->pinned_pack);
         if (!error && i == 0 && auto_upper) {
             if (fs->count >= ROOTFS_MOUNT_MAX) error = EINVAL;
-            else error = add_mount(fs, auto_upper, "/", ROOTFS_WRITABLE | ROOTFS_UPPER);
+            else error = add_mount(fs, auto_upper, "/", ROOTFS_WRITABLE | ROOTFS_UPPER, -1);
         }
         // /tmp and per-boot ephemeral /private/var/run after the root and its upper layer.
         int root_done = i + 1 == config->count || !(config->mounts[i + 1].flags & ROOTFS_UPPER);
         if (!error && i <= 1 && tmp && root_done) {
             if (fs->count >= ROOTFS_MOUNT_MAX) error = EINVAL;
-            else error = add_mount(fs, scratch_directory, "/tmp", ROOTFS_WRITABLE | ROOTFS_SCRATCH);
+            else error = add_mount(fs, scratch_directory, "/tmp", ROOTFS_WRITABLE | ROOTFS_SCRATCH, -1);
             tmp = 0;
         }
         if (!error && i <= 1 && var_run_dir && root_done) {
             if (fs->count >= ROOTFS_MOUNT_MAX) error = EINVAL;
-            else error = add_mount(fs, var_run_dir, "/private/var/run", ROOTFS_WRITABLE | ROOTFS_SCRATCH);
+            else error = add_mount(fs, var_run_dir, "/private/var/run", ROOTFS_WRITABLE | ROOTFS_SCRATCH, -1);
             var_run_dir = NULL;
         }
     }

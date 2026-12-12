@@ -87,6 +87,7 @@ enum {
     ROOTFS_SCRATCH = 1u << 3,   // the launcher's own directory: a restore takes another (KernelFsSnapshot.rebind)
     ROOTFS_PACK = 1u << 4,      // a read-only ELFROOT3 rootfs pack (core/fs/imagefs.h), fd passed to worker
     ROOTFS_PACK_URL = 1u << 5,  // remote http(s):// ELFROOT3 rootfs pack URL (opened by worker via HTTP Range)
+    ROOTFS_PINNED = 1u << 7,    // private local pack inherited from the launcher
     ROOTFS_EMPTY = 1u << 6,     // an empty in-memory tmpfs root (--root scratch / unnamed)
 };
 
@@ -175,6 +176,7 @@ typedef struct {
     unsigned count;
     int boot_darwin;
     int external_darwin_root;
+    int pinned_pack;
 } RootfsConfig;
 // The host directories of `spec` (--root, --upper, -v) as a Darwin instance holds them. 0, or
 // EINVAL with why in `message`.
