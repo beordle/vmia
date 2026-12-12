@@ -988,6 +988,13 @@ static const DarwinIOProperty darwin_dev_storage_props[] = {
     {"Preferred Block Size", &stor_block_size, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_block_size)},
 };
 
+// The virtual boot volume is identified by this UUID in both getattrlist
+// (16 bytes in network order) and the IOMedia registry (canonical string).
+const uint8_t darwin_device_media_uuid[16] = {
+    0, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0x02, 0x56, 0x4d, 0x49, 0x41, 0x10,
+};
+static const char media_uuid_string[] = "00000000-0000-1000-8000-02564D494110";
+
 static const DarwinIOProperty darwin_dev_media_props[] = {
     {"IOClass", "AppleAPFSVolume", DARWIN_IO_PROPERTY_STRING, sizeof("AppleAPFSVolume") - 1},
     {"BSD Name", "disk1s1", DARWIN_IO_PROPERTY_STRING, sizeof("disk1s1") - 1},
@@ -995,8 +1002,7 @@ static const DarwinIOProperty darwin_dev_media_props[] = {
     {"BSD Minor", &stor_bsd_minor, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_minor)},
     {"BSD Unit", &stor_bsd_unit, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_unit)},
     {"Content", "Apple_APFS", DARWIN_IO_PROPERTY_STRING, sizeof("Apple_APFS") - 1},
-    {"UUID", "00000000-0000-1000-8000-02564D494110", DARWIN_IO_PROPERTY_STRING,
-     sizeof("00000000-0000-1000-8000-02564D494110") - 1},
+    {"UUID", media_uuid_string, DARWIN_IO_PROPERTY_STRING, sizeof(media_uuid_string) - 1},
     {"Size", &stor_size_bytes, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_size_bytes)},
     {"Preferred Block Size", &stor_block_size, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_block_size)},
     {"Leaf", &stor_true, DARWIN_IO_PROPERTY_BOOL, 0},

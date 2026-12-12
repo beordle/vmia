@@ -14,6 +14,7 @@
 #include "core/event/shared_pipe.h"
 #include "core/fd/sys_file.h"
 #include "core/fs/overlayfs.h"
+#include "core/fs/dcache.h"
 #include "core/fs/tmpfs.h"
 #include "core/host_memory.h"
 #include "core/snapshot/session_coord.h"
@@ -477,7 +478,8 @@ static const char *darwin_volume_root(KernelFiles *files, const KernelMount *mou
 }
 
 static uint32_t darwin_mount_type(const KernelMount *mount, const char *mounted_on) {
-    if ((mount && mount->ops == &kernel_overlayfs_ops) || (mounted_on && !strcmp(mounted_on, "/"))) return 22u;
+    if ((mount && (mount->ops == &kernel_overlayfs_ops || !strcmp(mount->prefix, "/"))) ||
+        (mounted_on && !strcmp(mounted_on, "/"))) return 22u;
     return mounted_on && !strcmp(mounted_on, "/dev") ? 19u : 20u;
 }
 
@@ -557,6 +559,145 @@ static int darwin_fstatfs(KernelTask *task, const GuestMemory *memory, int fd, u
     return error;
 }
 
+typedef struct {
+    const GuestMemory *memory;
+    uint64_t output;
+    size_t count, capacity;
+    int nowait;
+    uint64_t devices[KERNEL_MOUNT_MAX * 2];
+    KernelStatfs overlay_status;
+    DarwinVolumeCache *collect;
+} DarwinMountList;
+
+// CarbonCore's FileIDTree needs one entry per device. Explicit mounts take
+// precedence over backing devices discovered beneath the same guest root.
+static int darwin_append_mount(DarwinMountList *list, const KernelMount *mount, KernelFsNode node,
+                               const char *rest, const char *name) {
+    KernelStat st = {0};
+    if (!mount->ops->stat || mount->ops->stat(mount->fs, node, rest, 1, &st) ||
+        (st.mode & KERNEL_S_IFMT) != KERNEL_S_IFDIR) return 0;
+    darwin_volume_identity(&st, mount);
+    for (size_t i = 0; i < list->count; ++i)
+        if (list->devices[i] == st.dev) return 0;
+    if (list->output) {
+        KernelStatfs status = {0};
+        // NOWAIT must still enumerate a mount when its server cannot supply statistics.
+        // All paths on the root overlay report space on the same upper.
+        if (mount->ops == &kernel_overlayfs_ops && !strcmp(mount->prefix, "/") && list->count) {
+            status = list->overlay_status;
+        } else if (mount->ops->statfs && !(list->nowait && mount->ops->statfs_needs_server) &&
+            mount->ops->statfs(mount->fs, node, rest, &status)) {
+            if (!list->nowait) return 0;
+            status = (KernelStatfs){0};
+        }
+        if (!list->count) list->overlay_status = status;
+        int error = darwin_put_statfs(list->memory, list->output + list->count * sizeof(DarwinStatfs64),
+                                      mount, name, &status, st.dev);
+        if (error) return error;
+    }
+    list->devices[list->count++] = st.dev;
+    DarwinVolumeCache *cache = list->collect;
+    if (cache) {
+        if (cache->count == sizeof(cache->entries) / sizeof(cache->entries[0]) ||
+            strlen(name) >= sizeof(cache->entries[0].path)) {
+            list->collect = NULL; // Never reuse a truncated scan.
+        } else {
+            cache->entries[cache->count].device = st.dev;
+            strcpy(cache->entries[cache->count++].path, name);
+        }
+    }
+    return 0;
+}
+
+// Darwin's auxiliary volumes can be mounted inside a single DirFs or
+// overlay. Discover them through guest directory entries and path resolution
+// so a whiteout, symlink or inaccessible directory cannot expose a lower mount.
+static int darwin_system_volumes(KernelFiles *files, const KernelMount *root, DarwinMountList *list) {
+    const char directory[] = "/System/Volumes";
+    GuestFileDescription *dir;
+    if (kernel_files_open(files, directory, KOPEN_DIRECTORY | KOPEN_NOFOLLOW, &dir)) {
+        list->collect = NULL;
+        return 0;
+    }
+    const GuestFdResource *resource = guest_file_resource(dir);
+    int error = 0;
+    unsigned char entries[2048];
+    while (resource->ops && resource->ops->getdents && list->count < list->capacity && !error) {
+        int64_t n = kernel_overlayfs_volume_dirents(resource, entries, sizeof(entries));
+        if (n < 0) list->collect = NULL;
+        if (n <= 0) break;
+        for (size_t at = 0; at < (size_t)n && list->count < list->capacity;) {
+            enum { LINUX_NAME = 19 };
+            uint16_t length;
+            if ((size_t)n - at <= LINUX_NAME) { error = -LINUX_EIO; break; }
+            memcpy(&length, entries + at + 16, sizeof(length));
+            if (length <= LINUX_NAME || length > (size_t)n - at) { error = -LINUX_EIO; break; }
+            const char *leaf = (const char *)entries + at + LINUX_NAME;
+            at += length;
+            if (!memchr(leaf, 0, length - LINUX_NAME)) { error = -LINUX_EIO; break; }
+            if (!*leaf || !strcmp(leaf, ".") || !strcmp(leaf, "..") || strchr(leaf, '/')) continue;
+            char name[DARWIN_PATH_MAX];
+            size_t size = strlen(leaf) + 1;
+            if (size > sizeof(name) - sizeof(directory)) continue;
+            memcpy(name, directory, sizeof(directory) - 1);
+            name[sizeof(directory) - 1] = '/';
+            memcpy(name + sizeof(directory), leaf, size);
+            KernelPath path;
+            if (kernel_path_resolve(files, KERNEL_AT_FDCWD, name, 0, &path)) continue;
+            if (path.mount == root)
+                error = darwin_append_mount(list, path.mount, path.node, path.rest, name);
+            kernel_path_release(&path);
+            if (error) break;
+        }
+    }
+    guest_file_release(dir);
+    return error;
+}
+
+// A count followed by a fetch is common. Do not serialize filesystem I/O
+// on the Mach ABI lock or make another thread wait for a scan in progress.
+static int darwin_auxiliary_mounts(KernelTask *task, const KernelMount *root, DarwinMountList *list) {
+    KernelFiles *files = task->process->files;
+    DarwinVolumeCache *cache = &task->process->darwin.volume_cache;
+    if (root->ops != &kernel_overlayfs_ops || files->fs->root.mount ||
+        !list->count || __atomic_exchange_n(&cache->busy, 1, __ATOMIC_ACQUIRE))
+        return darwin_system_volumes(files, root, list);
+
+    const KernelCredentials *cred = kernel_task_cred(task);
+    uint64_t generation = kernel_dcache_generation();
+    int error = 0;
+    if (list->nowait && cache->expires > kernel_clock_monotonic_ns() &&
+        cache->generation == generation && cache->space == files->fs->space_seen &&
+        cache->mount_id == files->fs->next_mountinfo_id && cache->root_device == list->devices[0] &&
+        cache->uid == cred->fsuid && cache->gid == cred->fsgid) {
+        for (unsigned i = 0; i < cache->count && list->count < list->capacity; ++i) {
+            if (list->output) {
+                error = darwin_put_statfs(list->memory, list->output + list->count * sizeof(DarwinStatfs64),
+                                          root, cache->entries[i].path, &list->overlay_status, cache->entries[i].device);
+                if (error) break;
+            }
+            ++list->count;
+        }
+    } else {
+        cache->expires = 0;
+        cache->count = 0;
+        list->collect = cache;
+        error = darwin_system_volumes(files, root, list);
+        if (!error && list->collect && list->count < list->capacity && generation == kernel_dcache_generation()) {
+            cache->generation = generation;
+            cache->space = files->fs->space_seen;
+            cache->mount_id = files->fs->next_mountinfo_id;
+            cache->uid = cred->fsuid;
+            cache->gid = cred->fsgid;
+            cache->root_device = list->devices[0];
+            // Bound staleness of mount changes outside the guest namespace.
+            cache->expires = kernel_clock_monotonic_ns() + 200000000;
+        }
+    }
+    __atomic_store_n(&cache->busy, 0, __ATOMIC_RELEASE);
+    return error;
+}
+
 static int64_t darwin_getfsstat(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]) {
     enum { MNT_WAIT = 1, MNT_NOWAIT = 2, MNT_DWAIT = 4 };
     KernelFiles *files = task->process->files;
@@ -568,17 +709,14 @@ static int64_t darwin_getfsstat(KernelTask *task, const GuestMemory *memory, con
     KernelPath root;
     int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, "/", KERNEL_PATH_FOLLOW, &root);
     if (error) return error;
-    int64_t count = 0;
-    const size_t capacity = (size_t)length / sizeof(DarwinStatfs64);
+    DarwinMountList list = {.memory = memory, .output = args[0], .nowait = nowait};
+    list.capacity = sizeof(list.devices) / sizeof(list.devices[0]);
+    if (list.output && (size_t)length / sizeof(DarwinStatfs64) < list.capacity)
+        list.capacity = (size_t)length / sizeof(DarwinStatfs64);
     const char *prefix = files->fs->root.path;
     const size_t prefix_length = strlen(prefix);
-    // CarbonCore's FileIDTree indexes mounted volumes by st_dev and aborts if two entries share
-    // a device ID (e.g. single-file bind mounts like /etc/resolv.conf or synthetic st_dev=0 mounts).
-    // Emit "/" first (matching XNU), skip non-directory mounts, and deduplicate by st_dev.
-    uint64_t seen_devs[KERNEL_MOUNT_MAX];
-    size_t seen_count = 0;
     for (int pass = 0; pass < 2 && !error; ++pass) {
-        for (unsigned i = 0; i < files->fs->mount_count; ++i) {
+        for (unsigned i = 0; i < files->fs->mount_count && list.count < list.capacity; ++i) {
             const KernelMount *mount = &files->fs->mounts[i];
             if (mount->detached) continue;
             if ((pass == 0) != (mount == root.mount)) continue;
@@ -591,35 +729,14 @@ static int64_t darwin_getfsstat(KernelTask *task, const GuestMemory *memory, con
             }
             KernelFsNode node = mount == root.mount ? root.node : mount->root;
             const char *rest = mount == root.mount ? root.rest : "";
-            KernelStat st = {0};
-            if (!mount->ops->stat || mount->ops->stat(mount->fs, node, rest, 0, &st) ||
-                (st.mode & KERNEL_S_IFMT) != KERNEL_S_IFDIR) continue;
-            darwin_volume_identity(&st, mount);
-            if (mount != root.mount) {
-                int dup = 0;
-                for (size_t s = 0; s < seen_count; ++s)
-                    if (seen_devs[s] == st.dev) { dup = 1; break; }
-                if (dup) continue;
-            }
-            if (seen_count < sizeof(seen_devs) / sizeof(seen_devs[0])) seen_devs[seen_count++] = st.dev;
-            if (args[0]) {
-                if ((uint64_t)count >= capacity) break;
-                KernelStatfs status = {0};
-                // NOWAIT must still enumerate a mount when its server cannot supply statistics.
-                if (mount->ops->statfs && !(nowait && mount->ops->statfs_needs_server) &&
-                    mount->ops->statfs(mount->fs, node, rest, &status)) {
-                    if (!nowait) continue;
-                    status = (KernelStatfs){0};
-                }
-                error = darwin_put_statfs(memory, args[0] + (uint64_t)count * sizeof(DarwinStatfs64),
-                                          mount, name, &status, st.dev);
-                if (error) break;
-            }
-            ++count;
+            error = darwin_append_mount(&list, mount, node, rest, name);
+            if (error) break;
         }
     }
+    if (!error && list.count < list.capacity)
+        error = darwin_auxiliary_mounts(task, root.mount, &list);
     kernel_path_release(&root);
-    return error ? error : count;
+    return error ? error : (int64_t)list.count;
 }
 
 static int64_t darwin_dirents(const GuestFdResource *resource, const GuestMemory *memory,
@@ -914,8 +1031,15 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
         const char *rest = NULL;
         const char *lookup_path = (fullpath && *fullpath) ? fullpath : (path_hint && *path_hint ? path_hint : "/");
         if (files) mount = kernel_files_find_mount(files, lookup_path, &rest);
+        // Some generated descriptors have an owner but no printable path.
+        // Their fallback name "/" must not supply the boot volume's UUID.
+        if (owner && owner != mount) {
+            mount = owner;
+            lookup_path = owner->prefix;
+            rest = "";
+        }
         mounted_on = darwin_volume_root(files, mount, lookup_path, st->dev, volume_root);
-        const int is_apfs = (mount && mount->ops == &kernel_overlayfs_ops) || !strcmp(mounted_on, "/");
+        const int is_apfs = darwin_mount_type(mount, mounted_on) == 22u;
         fstype_name = is_apfs ? "apfs" : "vmia";
         mounted_from = is_apfs ? "/dev/disk1s1" : fstype_name;
         if (strcmp(mounted_on, "/") != 0) {
@@ -986,9 +1110,13 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
         if (vol & DARWIN_VOL_UUID) {
             uint64_t device = st->dev;
             uint8_t uuid[16] = {'V', 'M', 0, 0, 0, 0, 0x80, 0, 0x80, 'I', 'A', 0};
-            for (unsigned i = 0; i < 4; ++i) {
-                uuid[2 + i] = (uint8_t)(device >> (8 * i));
-                uuid[12 + i] = (uint8_t)(device >> (32 + 8 * i));
+            if (!strcmp(mounted_on, "/")) {
+                memcpy(uuid, darwin_device_media_uuid, sizeof(uuid));
+            } else {
+                for (unsigned i = 0; i < 4; ++i) {
+                    uuid[2 + i] = (uint8_t)(device >> (8 * i));
+                    uuid[12 + i] = (uint8_t)(device >> (32 + 8 * i));
+                }
             }
             memcpy(out + pos, uuid, sizeof(uuid));
             pos += sizeof(uuid);

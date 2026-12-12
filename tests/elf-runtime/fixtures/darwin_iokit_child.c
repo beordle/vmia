@@ -13,7 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/attr.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <uuid/uuid.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -370,14 +373,28 @@ static int verify_surface_transfer(char *path) {
 }
 
 static int verify_storage(mach_port_t main_port) {
-    io_service_t disk = IOServiceGetMatchingService(main_port, IOBSDNameMatching(main_port, 0, "disk1s1"));
+    struct statfs root;
+    if (statfs("/", &root) || strncmp(root.f_mntfromname, "/dev/", 5)) return 1;
+    io_service_t disk = IOServiceGetMatchingService(main_port, IOBSDNameMatching(main_port, 0, root.f_mntfromname + 5));
     io_service_t media = IOServiceGetMatchingService(main_port, IOServiceMatching("IOMedia"));
     uint64_t disk_id, media_id;
     if (!disk || !media || IORegistryEntryGetRegistryEntryID(disk, &disk_id) ||
         IORegistryEntryGetRegistryEntryID(media, &media_id) || disk_id != media_id ||
-        IOObjectRelease(disk) || IOObjectRelease(media) ||
         IOServiceGetMatchingService(main_port, IOBSDNameMatching(main_port, 0, "vmia-absent-disk"))) return 1;
-    return 0;
+    struct attrlist attrs = {.bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_INFO | ATTR_VOL_UUID};
+    struct { uint32_t length; uuid_t uuid; } volume = {0};
+    if (getattrlist("/", &attrs, &volume, sizeof(volume), 0) || volume.length != sizeof(volume)) return 1;
+    CFTypeRef value = IORegistryEntryCreateCFProperty(disk, CFSTR("UUID"), NULL, 0);
+    char text[37];
+    uuid_t uuid;
+    int same = value && CFGetTypeID(value) == CFStringGetTypeID() &&
+               CFStringGetCString(value, text, sizeof(text), kCFStringEncodingASCII) &&
+               !uuid_parse(text, uuid) && !uuid_is_null(uuid) && !uuid_compare(uuid, volume.uuid);
+    if (value) CFRelease(value);
+    IOObjectRelease(disk);
+    IOObjectRelease(media);
+    if (!same) fputs("Root volume and IOMedia UUID differ\n", stderr);
+    return !same;
 }
 
 int main(int argc, char **argv) {
@@ -386,7 +403,7 @@ int main(int argc, char **argv) {
     mach_port_t main_port;
     if (IOMainPort(MACH_PORT_NULL, &main_port) || !main_port) return 1;
     if (verify_storage(main_port)) {
-        fprintf(stderr, "BSD disk name and IOMedia did not resolve to the same registry entry\n");
+        fprintf(stderr, "Inconsistent storage identity across statfs, IOMedia and getattrlist\n");
         return 61;
     }
     if (argc == 2 && !strcmp(argv[1], "--storage")) return mach_port_deallocate(mach_task_self(), main_port) != 0;

@@ -9,6 +9,7 @@
 #include <sys/attr.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -291,8 +292,28 @@ static int check_descendant(const char *name, const char *root) {
 // CoreServices looks up volume metadata by the fsid returned by getfsstat.
 static int check_mount_ids(void) {
     struct statfs mounts[32];
-    int count = getfsstat(mounts, sizeof(mounts), MNT_NOWAIT);
-    if (count <= 0 || count != getfsstat(NULL, 0, MNT_NOWAIT)) return 1;
+    struct { uint32_t size; unsigned char uuid[16]; } volumes[32] = {0}, descriptor;
+    // Neither a short read nor an earlier count may truncate a later snapshot.
+    struct statfs first;
+    if (getfsstat(&first, sizeof(first), MNT_NOWAIT) != 1 || strcmp(first.f_mntonname, "/")) return 1;
+    int count = getfsstat(NULL, 0, MNT_NOWAIT);
+    if (count <= 0 || count != getfsstat(mounts, sizeof(mounts), MNT_NOWAIT)) return 1;
+    if (getfsstat(&first, sizeof(first), MNT_NOWAIT) != 1 || strcmp(first.f_mntonname, "/") ||
+        getfsstat(NULL, 0, MNT_WAIT) != count || getfsstat(mounts, sizeof(mounts), MNT_NOWAIT) != count) return 1;
+    // DesktopServices resolves a node through the enumerated mount, even
+    // when statfs can already identify its backing filesystem by path.
+    const char *preboot = "/System/Volumes/Preboot";
+    struct statfs nested;
+    if (!statfs(preboot, &nested) && !strcmp(nested.f_mntonname, preboot)) {
+        int found = 0;
+        for (int i = 0; i < count; ++i)
+            if (!strcmp(mounts[i].f_mntonname, preboot) &&
+                !memcmp(&mounts[i].f_fsid, &nested.f_fsid, sizeof(fsid_t))) found = 1;
+        if (!found) {
+            fputs("Preboot missing from getfsstat despite a distinct statfs mount\n", stderr);
+            return 4;
+        }
+    }
     int devfs = 0, procfs = 0;
     int failed = 0;
     for (int i = 0; i < count; ++i) {
@@ -314,6 +335,20 @@ static int check_mount_ids(void) {
             fprintf(stderr, "Inconsistent descriptor volume identity at %s\n", path);
             failed = 1;
         }
+        struct attrlist volume = {.bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_INFO | ATTR_VOL_UUID};
+        if (getattrlist(path, &volume, &volumes[i], sizeof(volumes[i]), 0) ||
+            volumes[i].size != sizeof(volumes[i]) || fd < 0 ||
+            fgetattrlist(fd, &volume, &descriptor, sizeof(descriptor), 0) ||
+            memcmp(&descriptor, &volumes[i], sizeof(descriptor))) {
+            fprintf(stderr, "Volume UUID does not round trip at %s\n", path);
+            failed = 1;
+        }
+        for (int j = 0; j < i; ++j) {
+            if (!memcmp(volumes[j].uuid, volumes[i].uuid, sizeof(volumes[i].uuid))) {
+                fprintf(stderr, "Shared UUID on distinct mounts %s and %s\n", mounts[j].f_mntonname, path);
+                failed = 1;
+            }
+        }
         if (fd >= 0) close(fd);
         if (stat(path, &st) || st.st_dev != mounts[i].f_fsid.val[0] ||
             statfs(path, &fs) || getattrlist(path, &request, &reply, sizeof(reply), 0) ||
@@ -330,10 +365,46 @@ static int check_mount_ids(void) {
     return failed;
 }
 
+static int compare_times(const void *left, const void *right) {
+    uint64_t a = *(const uint64_t *)left, b = *(const uint64_t *)right;
+    return (a > b) - (a < b);
+}
+
+// Exercise count + fetch with an unchanged mount table. Scheduling noise
+// makes the timing informational. Only consistency determines success.
+static int measure_mounts(void) {
+    struct statfs mounts[64];
+    uint64_t times[100];
+    int count = getfsstat(mounts, sizeof(mounts), MNT_NOWAIT);
+    if (count <= 0) return 1;
+    for (int i = 0; i < 100; ++i) {
+        uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        if (getfsstat(NULL, 0, MNT_NOWAIT) != count ||
+            getfsstat(mounts, sizeof(mounts), MNT_NOWAIT) != count) return 1;
+        times[i] = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+    }
+    qsort(times, 100, sizeof(times[0]), compare_times);
+    printf("getfsstat count + fetch (%d mounts) median %.1f us, p95 %.1f us\n",
+           count, (times[49] + times[50]) / 2000.0, times[94] / 1000.0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--descendant"))
         return check_descendant(argv[2], argv[3]);
+    if (argc == 2 && !strcmp(argv[1], "--measure-mounts")) return measure_mounts();
     if (argc == 2 && !strcmp(argv[1], "--mount-ids")) return check_mount_ids();
+    if (argc == 2 && !strcmp(argv[1], "--hidden-volume")) {
+        const char *hidden = "/System/Volumes/VM";
+        struct stat st;
+        struct statfs mounts[32];
+        if (stat(hidden, &st) != -1 || errno != ENOENT) return 1;
+        int count = getfsstat(mounts, sizeof(mounts), MNT_NOWAIT);
+        if (count <= 0 || count != getfsstat(NULL, 0, MNT_NOWAIT)) return 2;
+        for (int i = 0; i < count; ++i)
+            if (!strcmp(mounts[i].f_mntonname, hidden)) return 3;
+        return 0;
+    }
     // Give the private directory an explicit guest owner. The two hosts
     // can map an unmarked directory to different default identities.
     if (argc == 2 && !strcmp(argv[1], "--set-owner")) {

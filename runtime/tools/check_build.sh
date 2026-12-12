@@ -177,6 +177,9 @@ tests/elf-runtime/fixtures/darwin_sha256.c I
 runtime/third_party/mbedtls/vmia/mbedtls/mbedtls_config.h I
 tests/elf-runtime/fixtures/darwin_iokit_child.c I
 tests/elf-runtime/darwin_boot_storage.sh I
+tests/elf-runtime/fixtures/darwin_disk_description.c I
+tests/elf-runtime/darwin_finder_paths.sh I
+tests/elf-runtime/fixtures/darwin_finder_paths.c I
 tests/elf-runtime/darwin_abi_smoke.sh I
 tests/elf-runtime/darwin_desktop.py I
 tests/elf-runtime/test_darwin_desktop.py I
@@ -902,6 +905,9 @@ check_I() {
             volume_native=$(mktemp -d "$out/volume-native.XXXXXX") &&
             "$volume_test" "$(cd "$volume_native" && pwd -P)" &&
             sh -n "$runtime/../tests/elf-runtime/darwin_boot_storage.sh" &&
+            xcrun clang -arch arm64 -Wall -Wextra -Werror -fsyntax-only "$runtime/../tests/elf-runtime/fixtures/darwin_disk_description.c" &&
+            sh -n "$runtime/../tests/elf-runtime/darwin_finder_paths.sh" &&
+            xcrun clang -arch arm64 -Wall -Wextra -Werror -fsyntax-only "$runtime/../tests/elf-runtime/fixtures/darwin_finder_paths.c" &&
             sh -n "$runtime/../tests/elf-runtime/darwin_abi_smoke.sh" &&
             python3 -B "$runtime/../tests/elf-runtime/test_darwin_desktop.py" &&
             sh "$runtime/tools/build_macos.sh" "$out/I.worker" &&
@@ -913,6 +919,7 @@ check_I() {
             volume_upper=$(mktemp -d "$out/volume-upper.XXXXXX") &&
             mkdir -p "$volume_upper/System" "$volume_upper/Users/vmia/Desktop" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --mount-ids &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --measure-mounts &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" /Users/vmia/Desktop &&
             preboot=/System/Volumes/Preboot &&
             if [ -d "$preboot/Cryptexes" ]; then
@@ -920,6 +927,9 @@ check_I() {
                 "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" \
                     "$volume_test" --descendant "$preboot/Cryptexes" "$preboot"
             fi &&
+            mkdir -p "$volume_upper/System/Volumes" &&
+            touch "$volume_upper/System/Volumes/.wh.VM" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --hidden-volume &&
             merged=$(mktemp -d "$out/volume-merged.XXXXXX") &&
             mkdir -p "$merged/upper/System/Library/cross" "$merged/upper/usr/bin" "$merged/upper/bin" "$merged/mount/dir" &&
             touch "$merged/upper/bin/.wh.ls" "$merged/upper/usr/bin/.wh..wh..opq" "$merged/upper/usr/bin/upper-only" &&

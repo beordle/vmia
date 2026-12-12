@@ -344,8 +344,20 @@ typedef struct {
     char slide_info_path[256];
 } DarwinCacheBacking;
 
+// Short-lived MNT_NOWAIT view of the auxiliary volumes in an overlay.
+// Store only guest paths and device IDs, never open resources or space counts.
+typedef struct {
+    int busy;
+    unsigned count;
+    uint32_t space, mount_id, uid, gid;
+    int64_t expires;
+    uint64_t generation, root_device;
+    struct { uint64_t device; char path[64]; } entries[16];
+} DarwinVolumeCache;
+
 typedef struct {
     uint64_t shared_cache_base;
+    DarwinVolumeCache volume_cache;
     DarwinCacheBacking cache_backings[DARWIN_CACHE_BACKINGS_MAX];
     uint32_t cache_backing_count;
     enum DarwinPlatformCode platform_code;

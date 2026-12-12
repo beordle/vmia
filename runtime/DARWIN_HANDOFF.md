@@ -112,6 +112,7 @@ finder=/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
 ```sh
 sh tests/elf-runtime/darwin_boot_metal.sh "$vmia" "$upper" "$control"
 sh tests/elf-runtime/darwin_boot_storage.sh "$vmia" "$upper" "$control"
+sh tests/elf-runtime/darwin_finder_paths.sh "$vmia" "$upper" "$control"
 python3 tests/elf-runtime/darwin_desktop.py "$vmia" "$upper" "$control" login "$out/login.png"
 # 在来宾正常登录后执行。其他测试用户请传 --uid、--gid 和 --folder。
 python3 tests/elf-runtime/darwin_desktop.py "$vmia" "$upper" "$control" desktop "$out/desktop.png"
@@ -140,6 +141,49 @@ Metal 和存储检查通过，故障线程中 `getfsstat` 的返回值从 3 变�
 WindowServer 没有异常退出，SecurityAgent 没有启动，终帧为黑屏。
 两阶段探针均先报告目录服务 SIGSEGV。后续应将不创建用户的冷启动与建用户场景分开，
 并保留首次崩溃和重启的不同堆栈。共享缓存偏移只适用于该系统版本，测试不依赖具体地址。
+
+#### 辅助卷回归（2026-12-13，macOS 26.0.1）
+
+在 `c305f158f` 上，`statfs` 能识别 `/System/Volumes` 下 6 个独立的辅助卷，
+`getfsstat` 却只列出了根卷和 6 个虚拟挂载。登录前以 501 运行
+`darwin_finder_paths.sh`，它从目录枚举候选项，用系统的 `NodeCopyFromURL` 和
+`NodeCopyPathName` 依次取路径。该检查依赖当前系统上的 DesktopServicesPriv 私有接口，
+需要完整来宾和 LaunchServices，首次调用可能等待数分钟。检查 I 只编译检查该探针。
+
+修复前根卷转换成功，Hardware、Preboot、Update、VM 各自可独立复现 Finder 的
+`0x624a070` 故障。修复后挂载表返回 13 项，根卷和 Hardware、Preboot、Update、
+VM、iSCPreboot、xarts 的路径转换连续两次通过。登录前以 501 启动独立 Finder，
+观察 195 秒后主动发 SIGTERM 结束，退出 143。未复现此前的 SIGSEGV。
+当时没有图形用户域，仍反复出现 `com.apple.FileProvider` 查找失败。
+
+同一来宾启动约 10 分钟后才创建测试用户。此前 `id vmia` 和 `dscl` 读取用户均正常。
+`sysadminctl` 显示 `Creating user record` 后约 1 秒，`opendirectoryd` 仍在
+`0x629e54` 处崩溃。launchd 重启服务一次，之后约 6 分钟内没有再次异常退出。
+登录界面能够选择测试用户并显示密码框，`id` 返回 UID 502，但主目录未生成，
+`sysadminctl` 到停机时仍未成功返回。没有尝试输入密码。`gui/502` 未创建。
+此时运行登录检查仍会报告目录服务首次 SIGSEGV。应使用全新的写入层分别验证
+只读已有用户、创建标准用户和登录后的桌面，避免复用残留的用户记录。
+
+加入 `MNT_NOWAIT` 缓存后另用全新写入层冷启动，仅查询已有用户。首次路径检查
+耗时约 584 秒，重复检查约 3.9 秒，两次均通过。等待期间，路径检查和 loginwindow
+的线程在等同步 XPC 回复。一次系统 lsd 主线程采样显示
+`LSDatabaseBuilder createAndSeedLocalDatabase:` → `_LSRegisterPluginNode` →
+`FileIDTree_FlushPendingEvents` → `FileIDTree_GetCurrentFModWatchEventID_rpc`。
+该样本说明冷启动时在建立 LaunchServices 数据库，不能据此把整段延迟归给一次 RPC。
+测试同时有编译和其他负载，不能用两轮冷启动耗时衡量挂载缓存的收益。
+这次开机约 14 分钟后显示登录界面，登录阶段的 30 秒检查通过，目录服务没有重启。
+未验证登录后桌面。以上完整系统实测在合入 `542cb22f4` 前完成，合入后重新构建并
+复测卷、IOKit、Mach、mach-platform 和桌面判定用例，未重跑完整启动。
+
+另有一个独立的磁盘描述检查，在有 Disk Arbitration 服务的完整来宾内执行。
+
+```sh
+sh tests/elf-runtime/darwin_boot_storage.sh "$vmia" "$upper" "$control" --disk-description
+```
+
+原生系统通过路径、BSD 名和 IOMedia 构造 DADisk，三种方式均获得非空磁盘描述。
+来宾的根卷 UUID 已与 IOMedia 一致，三种方式都能找到磁盘，描述仍为空，检查返回 1。
+检查不要求特定的磁盘编号或字段数量。尚未证明该差异和目录服务崩溃之间存在因果关系。
 
 ## 下一步可选优化
 

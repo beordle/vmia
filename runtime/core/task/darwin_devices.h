@@ -40,6 +40,7 @@ DarwinDevicePropertyTable darwin_device_als_properties(void);
 DarwinDevicePropertyTable darwin_device_virtio_sound_properties(void);
 DarwinDevicePropertyTable darwin_device_storage_device_properties(void);
 DarwinDevicePropertyTable darwin_device_media_properties(void);
+extern const uint8_t darwin_device_media_uuid[16];
 DarwinDevicePropertyTable darwin_device_usb_controller_properties(void);
 DarwinDevicePropertyTable darwin_device_bluetooth_properties(void);
 DarwinDevicePropertyTable darwin_device_consumer_hid_properties(void);
