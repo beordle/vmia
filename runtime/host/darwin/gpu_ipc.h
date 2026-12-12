@@ -69,8 +69,7 @@ int darwin_gpu_server_start(int sock_fd);
 int darwin_gpu_server_ensure_listener(void);
 
 // Worker-side KernelGpuBackend: proxies to the clean supervisor GPU server over
-// JOB_GPU_CONNECT when running inside boot-darwin, or falls back to in-process
-// darwin_host_metal_backend for standalone `vmia run`.
+// JOB_GPU_CONNECT. In-process Metal is only available without an instance broker.
 extern const KernelGpuBackend darwin_host_gpu_proxy_backend;
 
 #endif
