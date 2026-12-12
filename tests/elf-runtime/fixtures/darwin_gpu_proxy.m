@@ -29,8 +29,8 @@ int main(void) {
     CHECK(!proxy->context_create());
     @autoreleasepool {
         if (!MTLCopyAllDevices().count) {
-            puts("Darwin GPU proxy: connection failure passed, Metal readback skipped (no device)");
-            return 0;
+            puts("Darwin GPU proxy: connection failure passed, Metal readback and guest skipped (no device)");
+            return 77;
         }
     }
     int pair[2];
