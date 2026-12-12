@@ -44,7 +44,7 @@ struct KernelTask;
 #include "core/instance/instance_limits.h"
 
 #ifndef HOST_PID_SLOTS
-#define HOST_PID_SLOTS 1024
+#define HOST_PID_SLOTS 2048
 #endif
 #ifndef HOST_QUEUED_SIGNALS
 #define HOST_QUEUED_SIGNALS 1024
@@ -203,6 +203,7 @@ typedef struct {
     uint8_t darwin_executable_uuid[16];
     uint16_t darwin_dirty_flags; // activity tracking options and current dirty state
     uint16_t darwin_sandbox; // one-based immutable policy slot shared with fork descendants
+    uint8_t darwin_sandbox_permissive; // --unsandboxed fallback: sandbox_check(pid, NULL, 0) reports 1
     uint8_t darwin_platform_binary;
     int8_t darwin_nice;
     uint8_t darwin_disk_policy, darwin_bg_disk_policy; // process policies inherited on fork

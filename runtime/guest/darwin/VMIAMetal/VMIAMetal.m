@@ -2329,6 +2329,8 @@ static void vmia_adopt_protocol(const char *className, const char *protocolName)
     }
     _caps.name[sizeof(_caps.name) - 1] = '\0';
     _name = [NSString stringWithUTF8String:_caps.name];
+    if (!_name.length || ![_name containsString:@"Apple"])
+        _name = @"Apple VMIA Virtual GPU";
     uint64_t entryID = 0;
     if (IORegistryEntryGetRegistryEntryID(port, &entryID) == KERN_SUCCESS && entryID != 0)
         _caps.registry_id = entryID;
@@ -2373,7 +2375,7 @@ static void vmia_adopt_protocol(const char *className, const char *protocolName)
 - (id)_acceleratorService { return _acceleratorService; }
 - (io_service_t)acceleratorPort { return _acceleratorPort; }
 - (unsigned long long)featureProfile { return 8; }
-- (NSString *)name { return _name ?: @"VMIA Virtual GPU"; }
+- (NSString *)name { return _name ?: @"Apple VMIA Virtual GPU"; }
 - (uint64_t)registryID { return _caps.registry_id ? _caps.registry_id : 0x100000100ull; }
 - (id)_deviceWrapper { return self; }
 - (BOOL)hasUnifiedMemory { return (_caps.flags & 2u) != 0; }
@@ -3050,7 +3052,7 @@ static void vmia_adopt_protocol(const char *className, const char *protocolName)
 - (BOOL)supportsTextureWriteRoundingMode:(MTLTextureSwizzle)mode { (void)mode; return YES; }
 - (NSString *)vendorName { return @"VMIA"; }
 - (NSString *)familyName { return @"Apple9"; }
-- (NSString *)productName { return @"VMIA Virtual GPU"; }
+- (NSString *)productName { return @"Apple VMIA Virtual GPU"; }
 - (id<MTLLibrary>)newDefaultLibrary {
     return [self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nil];
 }

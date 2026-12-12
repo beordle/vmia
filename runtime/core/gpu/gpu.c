@@ -147,7 +147,7 @@ static void fill_default_caps(const KernelGpuContext *ctx, VmiaGpuCaps *caps) {
     caps->max_threads_per_threadgroup = 1024;
     caps->recommended_max_working_set_size = UINT64_C(2) * 1024 * 1024 * 1024;
     caps->registry_id = UINT64_C(0x10000000c);
-    const char *name = "VMIA Virtual GPU";
+    const char *name = "Apple VMIA Virtual GPU";
     memcpy(caps->name, name, strlen(name) + 1);
     if (ctx->backend && ctx->backend->get_caps && ctx->backend_ctx) {
         caps->flags |= 1u; // has_host_backend
