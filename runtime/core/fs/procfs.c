@@ -1,12 +1,14 @@
 // procfs (core/kernfs.h): /proc as the process sees it.
 
 #include "core/fs/mount_space.h"
+#include "core/sys_misc.h"
 #include "kernfs.h"
 #include "abi/darwin/sandbox.h"
 #include "core/fd/shared_status.h"
 #include "core/fs/proc_mem.h"
 #include "core/fs/proc_userns.h"
 #include "core/fs/binder.h"
+#include <ctype.h>
 #include "../abi_wire.h"
 #include "../linux_errno.h"
 #include "core/event/kernel_lock.h"
@@ -188,7 +190,7 @@ static char *cpuinfo(const KernelProcFs *fs, size_t *length) {
 }
 
 static char *uptime(size_t *length) {
-    double seconds = (double)kernel_clock_monotonic_ns() / 1e9;
+    double seconds = (double)kernel_clock_boottime_ns() / 1e9;
     char line[64];
     snprintf(line, sizeof(line), "%.2f %.2f\n", seconds, seconds * 4.0);
     return copy_text(line, length);
@@ -212,10 +214,6 @@ static const struct {
     uint64_t ino;
     const char *text;
 } fixed_files[] = {
-    {"meminfo", 1002,
-     "MemTotal:        8388608 kB\nMemFree:         6291456 kB\nMemAvailable:    6291456 kB\n"
-     "Buffers:          262144 kB\nCached:          1048576 kB\nSwapTotal:             0 kB\n"
-     "SwapFree:              0 kB\n"},
     {"version", 1004, "Linux version 6.6.0-vmia (gcc 14.2.0) #1 SMP\n"},
     {"loadavg", 1005, "0.05 0.05 0.05 1/16 1\n"},
     {"stat", 1006, "cpu  100 0 100 10000 0 0 0 0 0 0\ncpu0 25 0 25 2500 0 0 0 0 0 0\nbtime 1700000000\n"},
@@ -356,13 +354,24 @@ typedef struct {
     KernelWaiterQueue wait;
     unsigned flags;
     int privileged;
+    Instance *instance;
     _Atomic int armed;
     size_t position;
 } MemoryPressure;
 
 static int pressure_stat(void *object, KernelStat *out) {
-    (void)object;
+    Instance *instance = object ? ((MemoryPressure *)object)->instance : NULL;
     *out = (KernelStat){.ino = 1601, .mode = 0100666, .nlink = 1, .blksize = 4096};
+    if (instance && instance->pressure_attr) {
+        kernel_ptable_lock_word(instance->processes, &instance->power->lock);
+        KernelAttribute a = *instance->pressure_attr;
+        kernel_ptable_unlock_word(&instance->power->lock);
+        if (a.changed) {
+            out->uid = a.uid;
+            out->gid = a.gid;
+            out->mode = 0100000 | a.mode;
+        } else if (instance->psi_legacy) out->mode = 0100444;
+    }
     return 0;
 }
 
@@ -391,9 +400,17 @@ static int64_t pressure_write(void *object, const void *bytes, size_t length, un
     unsigned threshold, window;
     if (sscanf(line, "some %u %u", &threshold, &window) != 2 &&
         sscanf(line, "full %u %u", &threshold, &window) != 2) return -LINUX_EINVAL;
+    // The old ABI uses file permissions and a 500 ms minimum. Modern
+    // unprivileged monitors run at the 2 s averaging cadence.
+    int legacy = file->instance && file->instance->psi_legacy;
+    int error = 0;
     if (!threshold || threshold > window || window > 10000000 ||
-        (!file->privileged && window % 2000000)) return -LINUX_EINVAL;
-    if (atomic_exchange(&file->armed, 1)) return -LINUX_EBUSY;
+        (legacy ? window < 500000 : (!file->privileged && window % 2000000))) error = -LINUX_EINVAL;
+    else if (atomic_exchange(&file->armed, 1)) error = -LINUX_EBUSY;
+    if (kernel_current && kernel_current->record.log)
+        record_ipc(kernel_current, REC_PSI, window, 0, 0, 0, 0, threshold, error,
+                   (line[0] == 'f') | (file->privileged << 1) | (legacy << 2));
+    if (error) return error;
     return (int64_t)length;
 }
 
@@ -418,9 +435,43 @@ static void pressure_close(void *object) {
     free(file);
 }
 
-static int pressure_open(uint64_t flags, KernelOpened *out) {
+static int pressure_chown(void *context, KernelFsNode dir, const char *path, uint32_t uid,
+                          uint32_t gid, uint32_t mode, int nofollow) {
+    (void)nofollow;
+    KernelProcFs *fs = context;
+    char full[KERNEL_PATH_MAX];
+    int error = kernel_generated_path(dir, path, full, sizeof(full));
+    if (error) return error;
+    Instance *i = fs->instance;
+    if (!i || !i->pressure_attr || !resident_pressure(fs) || strcmp(full, "pressure/memory")) return -LINUX_EPERM;
+    kernel_ptable_lock_word(i->processes, &i->power->lock);
+    KernelAttribute *a = i->pressure_attr;
+    if (uid != UINT32_MAX) a->uid = uid;
+    if (gid != UINT32_MAX) a->gid = gid;
+    a->mode = mode & 07777;
+    a->changed = 1;
+    kernel_ptable_unlock_word(&i->power->lock);
+    return 0;
+}
+
+static int pressure_chmod(void *fs, KernelFsNode dir, const char *path, uint32_t mode, int nofollow) {
+    return pressure_chown(fs, dir, path, UINT32_MAX, UINT32_MAX, mode, nofollow);
+}
+
+static int pressure_fchmod(void *object, uint32_t mode) {
+    MemoryPressure *f = object;
+    Instance *i = f->instance;
+    if (!i || !i->pressure_attr) return -LINUX_EPERM;
+    kernel_ptable_lock_word(i->processes, &i->power->lock);
+    i->pressure_attr->mode = mode & 07777;
+    i->pressure_attr->changed = 1;
+    kernel_ptable_unlock_word(&i->power->lock);
+    return 0;
+}
+
+static int pressure_open(Instance *instance, uint64_t flags, KernelOpened *out) {
     static const KernelFileOps ops = {
-        .scope = KSCOPE_PROCESS, .get_flags = pressure_flags, .stat = pressure_stat,
+        .scope = KSCOPE_PROCESS, .get_flags = pressure_flags, .stat = pressure_stat, .chmod = pressure_fchmod,
         .read = pressure_read, .write = pressure_write, .lseek = pressure_seek,
         .poll_mask = pressure_poll, .wait_queue = pressure_wait, .close = pressure_close,
     };
@@ -428,6 +479,7 @@ static int pressure_open(uint64_t flags, KernelOpened *out) {
     MemoryPressure *file = calloc(1, sizeof(*file));
     if (!file) return -LINUX_ENOMEM;
     file->flags = (unsigned)flags;
+    file->instance = instance;
     file->privileged = kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_RESOURCE);
     kernel_wq_init(&file->wait);
     atomic_init(&file->armed, 0);
@@ -584,6 +636,91 @@ static int view_of(const KernelProcFs *fs, int32_t id, KernelPidView *out) {
     return 0;
 }
 
+typedef struct {
+    KernelProcessTable *table;
+    int32_t tid;
+    uint64_t identity;
+    size_t position;
+    unsigned flags;
+    KernelStat status;
+} OomFile;
+
+static void oom_status(const Target *target, KernelStat *out) {
+    const KernelPidRecord *t = &target->view.task;
+    const KernelPidRecord *p = &target->view.process;
+    *out = (KernelStat){.ino = process_ino(t->id, FILE_OOM_SCORE_ADJ), .mode = 0100644,
+                        .nlink = 1, .blksize = 4096};
+    if (p->dumpable == 1) {
+        out->uid = t->cred.euid;
+        out->gid = t->cred.egid;
+    }
+}
+
+static int oom_stat(void *object, KernelStat *out) {
+    *out = ((OomFile *)object)->status;
+    return 0;
+}
+
+static int64_t oom_read(void *object, void *buffer, size_t length, unsigned flags) {
+    (void)flags;
+    OomFile *file = object;
+    int value;
+    int error = kernel_ptable_oom_adj(file->table, file->tid, file->identity, &value, 0, 0);
+    if (error) return error;
+    char line[16];
+    size_t size = (size_t)snprintf(line, sizeof(line), "%d\n", value);
+    if (file->position >= size) return 0;
+    if (length > size - file->position) length = size - file->position;
+    memcpy(buffer, line + file->position, length);
+    file->position += length;
+    return (int64_t)length;
+}
+
+static int64_t oom_write(void *object, const void *bytes, size_t length, unsigned flags) {
+    (void)flags;
+    OomFile *file = object;
+    if (!length) return 0;
+    char line[32], *end;
+    if (length >= sizeof(line)) length = sizeof(line) - 1;
+    memcpy(line, bytes, length);
+    line[length] = 0;
+    long parsed = strtol(line, &end, 0);
+    if (end == line || parsed < -1000 || parsed > 1000) return -LINUX_EINVAL;
+    while (isspace((unsigned char)*end)) ++end;
+    if (*end) return -LINUX_EINVAL;
+    int value = (int)parsed;
+    const KernelCredentials *cred = kernel_cred_current();
+    int privileged = !cred->user_namespace && kernel_cred_capable(cred, KERNEL_CAP_SYS_RESOURCE);
+    int error = kernel_ptable_oom_adj(file->table, file->tid, file->identity, &value, 1, privileged);
+    if (kernel_current && kernel_current->record.log)
+        record_ipc(kernel_current, REC_OOM_ADJ, file->identity, 0, 0, 0, file->tid,
+                   (uint32_t)value, error, (unsigned)privileged);
+    return error ? error : (int64_t)length;
+}
+
+static int oom_flags(void *object) { return (int)((OomFile *)object)->flags; }
+static int64_t oom_seek(void *object, int64_t offset, int whence) {
+    return proc_seek_position(&((OomFile *)object)->position, offset, whence);
+}
+
+static int oom_open(KernelProcessTable *table, const Target *target, uint64_t flags, KernelOpened *out) {
+    static const KernelFileOps ops = {
+        .scope = KSCOPE_PROCESS, .stat = oom_stat, .read = oom_read, .write = oom_write,
+        .get_flags = oom_flags, .lseek = oom_seek, .close = free,
+    };
+    if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+    if ((flags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
+    OomFile *file = calloc(1, sizeof(*file));
+    if (!file) return -LINUX_ENOMEM;
+    file->tid = target->view.task.id;
+    file->identity = target->view.task.identity;
+    file->table = table;
+    file->flags = (unsigned)flags;
+    oom_status(target, &file->status);
+    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &ops, .metadata = file}};
+    return 0;
+}
+
 // A pid or tid at the start of `text`, followed by its end or a slash: the id and what follows.
 static int32_t leading_id(const char *text, const char **rest) {
     int64_t value = 0;
@@ -660,13 +797,21 @@ static char state_of(const Target *target, const char **name) {
     return *name = "running", 'R';
 }
 
+static uint64_t virtual_size(const GuestMemory *memory) {
+    if (!memory) return 0;
+    uint64_t size = memory->stack.size;
+    for (size_t m = 0; m < memory->region_count; ++m) size += memory->regions[m].size;
+    return size;
+}
+
 static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *length) {
     const KernelPidRecord *task = &target->view.task, *process = &target->view.process;
     const char *name;
     char state = state_of(target, &name);
-    // The process's memory is known only to itself.
-    unsigned long long size = target->own ? 67108864 : 0, resident = target->own ? 4096 : 0;
+    size_t page = fs->memory && fs->memory->page_size ? fs->memory->page_size : 4096;
+    unsigned long long resident = target->view.resident / page;
     const GuestMemory *memory = target->own ? own_memory(fs) : NULL;
+    unsigned long long size = virtual_size(memory);
     unsigned long long start_stack = memory ? memory->start_stack.value : 0;
     uint64_t user_ns = task->user_ns, system_ns = task->system_ns;
     if (target->own && task->id == process->id && fs->local_cpu_times)
@@ -684,7 +829,7 @@ static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *
     return text_finish(&text, failed, length);
 }
 
-static char *process_status(const Target *target, size_t *length) {
+static char *process_status(const KernelProcFs *fs, const Target *target, size_t *length) {
     const KernelPidRecord *task = &target->view.task, *process = &target->view.process;
     const char *name;
     char state = state_of(target, &name);
@@ -722,7 +867,10 @@ static char *process_status(const Target *target, size_t *length) {
                              (unsigned long long)cred->cap_inheritable, (unsigned long long)cred->cap_permitted,
                              (unsigned long long)cred->cap_effective, (unsigned long long)cred->cap_bounding,
                              (unsigned long long)cred->cap_ambient, (unsigned)cred->no_new_privs);
-    if (!failed && target->own) failed = text_append(&text, "VmSize:\t65536 kB\nVmRSS:\t16384 kB\n");
+    if (!failed && target->own && target->view.process.state != KERNEL_PID_ZOMBIE)
+        failed = text_append(&text, "VmSize:\t%llu kB\n", (unsigned long long)(virtual_size(own_memory(fs)) / 1024));
+    if (!failed && target->view.process.state != KERNEL_PID_ZOMBIE)
+        failed = text_append(&text, "VmRSS:\t%llu kB\n", (unsigned long long)(target->view.resident / 1024));
     if (!failed) failed = text_append(&text, "Threads:\t%d\n", target->view.threads);
     return text_finish(&text, failed, length);
 }
@@ -813,7 +961,7 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
     char line[256];
     switch (what) {
     case FILE_STAT: *data = process_stat(fs, target, length); break;
-    case FILE_STATUS: *data = process_status(target, length); break;
+    case FILE_STATUS: *data = process_status(fs, target, length); break;
     case FILE_COMM:
         snprintf(line, sizeof(line), "%s\n", target->view.task.comm);
         *data = copy_text(line, length);
@@ -832,7 +980,16 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         break;
     case FILE_ENVIRON: *data = copy_text("", length); break;
     case FILE_MAPS: *data = maps(fs, length); break;
-    case FILE_STATM: *data = copy_text("16384 4096 1024 512 0 3072 0\n", length); break;
+    case FILE_STATM: {
+        const GuestMemory *memory = own_memory(fs);
+        size_t page = memory && memory->page_size ? memory->page_size : 4096;
+        uint64_t size = target->own ? virtual_size(memory) : 0;
+        // No per-page file/anonymous breakdown is published by the worker.
+        snprintf(line, sizeof(line), "%llu %llu 0 0 0 0 0\n", (unsigned long long)(size / page),
+                 (unsigned long long)(target->view.resident / page));
+        *data = copy_text(line, length);
+        break;
+    }
     case FILE_OOM_SCORE_ADJ: *data = copy_text("0\n", length); break;
     case FILE_MOUNTINFO: case FILE_MOUNTS:
         *data = mounts_text(fs, what == FILE_MOUNTINFO, length);
@@ -874,6 +1031,18 @@ static int descriptor_number(const char *text) {
 // 0 when there is none.
 static char *generate(const KernelProcFs *fs, const char *path, size_t *length, uint64_t *ino) {
     *ino = 0;
+    if (!strcmp(path, "meminfo")) {
+        *ino = 1002;
+        uint64_t resident;
+        kernel_ptable_usage(process_table(fs), &resident);
+        unsigned long long free_kb = kernel_free_kb(resident);
+        char report[512];
+        snprintf(report, sizeof(report),
+                 "MemTotal:       %8d kB\nMemFree:        %8llu kB\nMemAvailable:   %8llu kB\n"
+                 "Buffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\n"
+                 "SwapFree:              0 kB\n", KERNEL_RAM_KB, free_kb, free_kb);
+        return copy_text(report, length);
+    }
     if (!strcmp(path, "binder/trace")) {
         *ino = 1501;
         return kernel_binder_trace_render(fs->instance, 1, length);
@@ -1531,7 +1700,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if (in_process < 0) return in_process;
     if (!in_process) {
         int setting = proc_sysctl_find(fs, path);
-        if (resident_pressure(fs) && !strcmp(path, "pressure/memory")) return pressure_open(kflags, out);
+        if (resident_pressure(fs) && !strcmp(path, "pressure/memory")) return pressure_open(fs->instance, kflags, out);
         if (setting >= 0) return proc_sysctl_open(fs, (unsigned)setting, kflags, out);
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
         static const KernelDirEntry net[] = {
@@ -1605,6 +1774,8 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if (entry < 0) return -LINUX_ENOENT;
     if (forbidden(&target, entry)) return -LINUX_EACCES;
     ProcessEntry what = process_entries[entry].what;
+    if (!slash && what == FILE_OOM_SCORE_ADJ && process_table(fs))
+        return oom_open(process_table(fs), &target, kflags, out);
     if (!slash && userns_entry(what)) {
         if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
         KernelUserNsFileKind kind = what == FILE_UID_MAP ? KERNEL_USERNS_UID :
@@ -1701,7 +1872,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     }
     if (!strcmp(path, "sysvipc")) return directory_stat(out, 1400, 0040555u, 2), 0;
     if (resident_pressure(fs) && !strcmp(path, "pressure")) return directory_stat(out, 1600, 0040555u, 2), 0;
-    if (resident_pressure(fs) && !strcmp(path, "pressure/memory")) return pressure_stat(NULL, out);
+    if (resident_pressure(fs) && !strcmp(path, "pressure/memory")) return pressure_stat(&(MemoryPressure){.instance = fs->instance}, out);
     if (!strcmp(path, "binder")) return directory_stat(out, 1500, 0040555u, 2), 0;
     if (sys_directory(fs, path)) return directory_stat(out, sys_ino(path), 0040555u, 2), 0;
     int setting = proc_sysctl_find(fs, path);
@@ -1774,6 +1945,9 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     }
     if (slash) return -LINUX_ENOENT;
     switch (what) {
+    case FILE_OOM_SCORE_ADJ:
+        if (process_table(fs)) return oom_status(&target, out), 0;
+        break;
     case FILE_UID_MAP: case FILE_GID_MAP: case FILE_SETGROUPS:
         return directory_stat(out, process_ino(id, what), 0100644u, 1), 0;
     case DIR_FD: case DIR_FDINFO: return directory_stat(out, process_ino(id, what), 0040500u, 2), 0;
@@ -1935,7 +2109,7 @@ const KernelFsOps kernel_procfs_ops = {
     .concurrent = 1,
     .owns = procfs_owns,
     .adopt_description = procfs_adopt,
-    .open = procfs_open,
+    .open = procfs_open, .chmod = pressure_chmod, .chown = pressure_chown,
     .stat = procfs_stat,
     .statfs = procfs_statfs,
     .readlink = procfs_readlink,

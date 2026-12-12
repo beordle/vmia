@@ -231,7 +231,23 @@ static void test_memfd_snapshot(void) {
         guest_resource_close(reopened);
     }
     free(stream.data);
+
+    // Model a last close paused after its wrapper ceased to be discoverable.
+    // A concurrent transfer of the same open description installs a replacement
+    // before the old wrapper's close callback releases its process hold.
+    KernelObjectId id = {0};
+    CHECK_EQ(kernel_tmpfs_share_file(file, NULL, 0, &id), 1);
+    CHECK_EQ(kernel_object_inflight_take(local.instance.objects, id), 0);
+    guest_description_forget(local.instance.description_files, id.index, guest_fd_file(&table, fd));
+    int replacement = kernel_tmpfs_install_right(&local.instance, &table, id, 0);
+    CHECK(replacement >= 0 && replacement != fd);
+    CHECK_EQ(kernel_object_inflight_drop(local.instance.objects, id), 0);
+    CHECK_EQ(guest_fd_close(&table, fd), 0);
+    int held = kernel_object_held(local.instance.objects, id, local.processes.self);
+    CHECK(held);
+    if (held && replacement >= 0) CHECK(same(guest_fd_get(&table, replacement), "anon", 0));
     guest_fd_table_close_all(&table);
+    CHECK(!kernel_object_held(local.instance.objects, id, local.processes.self));
     CHECK_EQ(kernel_tmpfs_destroy(&restored), 0);
     CHECK_EQ(kernel_tmpfs_destroy(&view), 0);
     kernel_local_instance_destroy(&local);

@@ -523,8 +523,10 @@ static int64_t map(WorkerProcess *self, GuestFdTable *table, const uint64_t args
     int64_t result;
     if (args[3] & MAP_ANONYMOUS) result = linux_memory_map(&self->space, args, NULL);
     else {
-        const GuestFdResource *file = guest_fd_get(table, (int)(uint32_t)args[4]);
-        result = file ? map_open_file(self, file, args) : -LINUX_EBADF;
+        GuestFileDescription *file = guest_fd_acquire(table, (int)(uint32_t)args[4]);
+        if (!file) return -LINUX_EBADF;
+        result = map_open_file(self, guest_file_resource(file), args);
+        guest_file_release(file);
     }
     if (result >= 0 && (args[3] & MAP_TYPE) != MAP_PRIVATE) keep_shared_memory(self);
     return result;

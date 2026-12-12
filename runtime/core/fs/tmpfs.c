@@ -1496,6 +1496,14 @@ static void file_close(void *object) {
     TmpFile *file = object;
     KernelTmpFs *fs = file->fs;
     int shared = kernel_object_valid(file->description);
+    if (shared && !file->released) {
+        // A received right can replace this dying wrapper before close runs.
+        // Serialize with adoption before taking the store lock (adoption
+        // itself enters the store). The process owns just one object hold.
+        guest_description_put(fs->instance->description_files, fs->instance->objects,
+                              file->description, file->wrapper);
+        file->released = 1;
+    }
     lock(fs);
     forget_file_locked(file);
     unlock(fs);

@@ -1,6 +1,7 @@
 // The instance's mount namespace (core/fs/mount_space.h).
 
 #include "core/fs/mount_space.h"
+#include "core/instance/record.h"
 #include "core/fd/files.h"
 #include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
@@ -10,6 +11,7 @@
 #include "core/fs/binfmt_misc.h"
 #include "core/fs/indexfs.h"
 #include "core/fs/tmpfs.h"
+#include "core/fs/power.h"
 #include "core/instance/instance.h"
 
 #include <stdatomic.h>
@@ -28,7 +30,7 @@ static const KernelFsType tmp_bind_type = {
     .root_reference = kernel_tmpfs_bind_reference,
 };
 static const KernelFsType *const types[] = {&kernel_fuse_fs_type, &kernel_binfmt_fs_type, &kernel_tmpfs_type,
-                                             &bind_type, &tmp_bind_type, &kernel_fuse_bind_type};
+                                             &kernel_debugfs_type, &bind_type, &tmp_bind_type, &kernel_fuse_bind_type};
 enum { TYPE_COUNT = sizeof(types) / sizeof(types[0]), BIND_TYPE = TYPE_COUNT - 3,
        TMP_BIND_TYPE = TYPE_COUNT - 2, FUSE_BIND_TYPE = TYPE_COUNT - 1 };
 
@@ -452,7 +454,11 @@ int kernel_mount_space_clone(KernelFiles *files, Instance *instance) {
         files->fs->mount_space = space;
     }
     unlock(instance);
-    if (!space) return -LINUX_ENOSPC;
+    if (!space) {
+        record_limit(kernel_current, POOL_MOUNT_NAMESPACES, KERNEL_MOUNT_NAMESPACES,
+                     KERNEL_MOUNT_NAMESPACES, 1, -LINUX_ENOSPC);
+        return -LINUX_ENOSPC;
+    }
     kernel_files_sync(files, instance);
     return 0;
 }

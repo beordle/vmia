@@ -569,11 +569,7 @@ static int timerfd_permitted(int clockid) {
 
 static int64_t timer_now_ns(int clockid) {
     if (clockid == KERNEL_CLOCK_REALTIME) return kernel_clock_realtime_ns();
-    if (clockid == KERNEL_CLOCK_BOOTTIME) {
-        int64_t time[2];
-        if (!host_clock_sample(KERNEL_CLOCK_BOOTTIME, 0, time))
-            return time[0] * EPOLL_NSEC_PER_SEC + time[1] + kernel_clock_offset_ns();
-    }
+    if (clockid == KERNEL_CLOCK_BOOTTIME) return kernel_clock_boottime_ns();
     return kernel_clock_monotonic_ns();
 }
 

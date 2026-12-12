@@ -1,6 +1,7 @@
 // sysfs and the default /etc files (core/kernfs.h): small generated file systems without state.
 
 #include "kernfs.h"
+#include "core/fs/power.h"
 #include "../abi_wire.h"
 #include "core/task/cred.h"
 #include "core/task/sys_cred.h"
@@ -125,6 +126,7 @@ static const Entry sys_entries[] = {
     {"", 3000, NULL},
     {"devices", 3000, NULL},
     {"kernel", 3010, NULL},
+    {"kernel/debug", 3011, NULL},
     {"devices/system", 3000, NULL},
     {CPU_ROOT, CPU_ROOT_INO, NULL},
     {CPU_ROOT "/online", CPU_ONLINE_INO, cpu_range},
@@ -368,6 +370,16 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
     uint64_t ino;
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
+    if (!strcmp(full, "kernel")) {
+        KernelDirEntry *items = calloc(3, sizeof(*items));
+        if (!items) return -LINUX_ENOMEM;
+        items[0] = (KernelDirEntry){".", 3010, KERNEL_DT_DIR};
+        items[1] = (KernelDirEntry){"..", 3000, KERNEL_DT_DIR};
+        items[2] = (KernelDirEntry){"debug", 3011, KERNEL_DT_DIR};
+        return kernel_listing_open(&kernel_sysfs_ops, sys_entries, full, items, 3, 3010, LINUX_SYSFS_MAGIC, kflags, out);
+    }
+    if (!strcmp(full, "power") || !strncmp(full, "power/", 6))
+        return kernel_power_open(sys_entries, full, kflags, out);
     uint64_t cpu = cpu_inode(full);
     if (!strcmp(full, CPU_ROOT)) cpu = CPU_ROOT_INO;
     if (cpu) return cpu_listing(full, cpu, kflags, out);
@@ -405,6 +417,7 @@ static int sysfs_stat(void *fs, KernelFsNode dir, const char *path, int nofollow
     uint64_t ino;
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
+    if (!strcmp(full, "power") || !strncmp(full, "power/", 6)) return kernel_power_stat(full, out);
     uint64_t cpu = cpu_inode(full);
     if (cpu) {
         *out = (KernelStat){.ino = cpu, .blksize = 4096, .mode = 0040555u, .nlink = 2};
@@ -477,7 +490,7 @@ const KernelFsOps kernel_sysfs_ops = {
     .concurrent = 1,
     .owns = sysfs_owns,
     .adopt_description = sysfs_adopt,
-    .open = sysfs_open,
+    .open = sysfs_open, .chmod = kernel_power_chmod, .chown = kernel_power_chown,
     .stat = sysfs_stat,
     .statfs = sysfs_statfs,
     .readlink = sysfs_readlink,

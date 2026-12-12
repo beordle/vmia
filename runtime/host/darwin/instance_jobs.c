@@ -14,6 +14,8 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <mach/mach_time.h>
+#include <mach/mach.h>
+#include <mach/host_notify.h>
 #include <os/os_sync_wait_on_address.h>
 #include <sched.h>
 #include <signal.h>
@@ -124,7 +126,8 @@ static void attach_shared_table(InstanceJobs *jobs, KernelInstanceShared *shared
     table->lock_host = getpid();
 }
 
-int instance_jobs_camera(InstanceJobs *jobs, int present) {
+enum InstanceChange { CAMERA_REMOVE, CAMERA_ADD, WATCH_CALENDAR, CALENDAR_SET };
+static int instance_change(InstanceJobs *jobs, enum InstanceChange change) {
     if (jobs->restoring) return EBUSY;
     KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
     if (!shared) return ENOMEM;
@@ -135,7 +138,9 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
     int error = view ? kernel_local_instance_init(view, shared, 0, &process_host, &wake_host, jobs) : -LINUX_ENOMEM;
     if (!error) {
         view->processes.lock_host = getpid();
-        error = kernel_camera_set(&view->instance, present != 0);
+        if (change == WATCH_CALENDAR) kernel_timerfd_monitor_realtime(&view->instance);
+        else if (change == CALENDAR_SET) kernel_timerfd_realtime_changed(&view->instance);
+        else error = kernel_camera_set(&view->instance, change == CAMERA_ADD);
         kernel_local_instance_destroy(view);
     }
     free(view);
@@ -159,6 +164,38 @@ int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int 
     return 0;
 }
 
+int instance_jobs_camera(InstanceJobs *jobs, int present) {
+    return instance_change(jobs, present ? CAMERA_ADD : CAMERA_REMOVE);
+}
+
+// Mach consumes one send-once right per discontinuous calendar change.
+// Re-arm before waking readers. Rate adjustments alone must not cancel
+// absolute realtime timerfds.
+static int watch_calendar(mach_port_t port) {
+    mach_port_t host = mach_host_self();
+    kern_return_t result = host_request_notification(host, HOST_NOTIFY_CALENDAR_SET, port);
+    mach_port_deallocate(mach_task_self(), host);
+    return result == KERN_SUCCESS;
+}
+
+static void read_calendar(InstanceJobs *jobs) {
+    if (!jobs->calendar_port || jobs->restoring) return;
+    struct { mach_msg_header_t header; mach_msg_max_trailer_t trailer; } msg;
+    mach_msg_return_t result = mach_msg(&msg.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                                       0, sizeof(msg), jobs->calendar_port, 0, MACH_PORT_NULL);
+    if (result != MACH_MSG_SUCCESS) return;
+    if (msg.header.msgh_id == HOST_CALENDAR_SET_REPLYID) {
+        if (!watch_calendar(jobs->calendar_port)) {
+            KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+            if (shared) {
+                atomic_store(&shared->events.realtime_monitored, 0);
+                host_memory_unmap(shared, sizeof(*shared));
+            }
+        }
+        instance_change(jobs, CALENDAR_SET);
+    }
+}
+
 int instance_jobs_init(InstanceJobs *instance, const char *egress) {
     *instance = (InstanceJobs){.events = kqueue(), .shared_fd = -1, .record_fd = -1};
     if (instance->events < 0) return errno;
@@ -172,11 +209,18 @@ int instance_jobs_init(InstanceJobs *instance, const char *egress) {
     }
     kernel_ptable_format(instance->records);
     kernel_ptable_attach(&instance->table, instance->records, NULL, NULL);
+    mach_port_t port;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) == KERN_SUCCESS) {
+        if (watch_calendar(port) && !instance_change(instance, WATCH_CALENDAR)) instance->calendar_port = port;
+        else mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
+    }
     start_dials(instance, egress);
     return 0;
 }
 
 void instance_jobs_destroy(InstanceJobs *instance) {
+    if (instance->calendar_port) mach_port_mod_refs(mach_task_self(), instance->calendar_port, MACH_PORT_RIGHT_RECEIVE, -1);
+    instance->calendar_port = MACH_PORT_NULL;
     while (instance->exit_watches) {
         InstanceExitWatch *watch = instance->exit_watches;
         instance->exit_watches = watch->next;
@@ -449,6 +493,7 @@ static void record_exit(InstanceExitWatch *watch, const struct kevent *event) {
 }
 
 void instance_jobs_reap(InstanceJobs *instance) {
+    read_calendar(instance);
     struct timespec now = {0};
     struct kevent ready[32];
     int count;

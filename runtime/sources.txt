@@ -122,6 +122,7 @@ core/fs/camera.c
 core/audio/dsp.c
 core/gpu/virtgpu.c
 core/fs/sysfs.c
+core/fs/power.c
 core/fs/tmpfs.c
 core/fs/hostfs.c
 core/fs/imagefs.c

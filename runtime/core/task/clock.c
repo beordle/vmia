@@ -10,6 +10,24 @@
 #include <stdatomic.h>
 
 static _Atomic int64_t offset;
+static _Atomic int64_t prior_suspend;
+
+void kernel_clock_start(int64_t monotonic, int64_t boottime) {
+    kernel_clock_set_offset_ns(-monotonic);
+    atomic_store(&prior_suspend, boottime - monotonic);
+}
+
+static int64_t clock_offset(uint32_t clock) {
+    int64_t result = kernel_clock_offset_ns();
+    if (clock == KERNEL_CLOCK_BOOTTIME) result -= atomic_load(&prior_suspend);
+    return result;
+}
+
+int64_t kernel_clock_boottime_ns(void) {
+    int64_t time[2];
+    if (host_clock_sample(KERNEL_CLOCK_BOOTTIME, 0, time)) return kernel_clock_monotonic_ns();
+    return time[0] * INT64_C(1000000000) + time[1] + clock_offset(KERNEL_CLOCK_BOOTTIME);
+}
 
 int64_t kernel_clock_monotonic_ns(void) {
     return host_clock_monotonic_ns() + atomic_load_explicit(&offset, memory_order_relaxed);
@@ -63,7 +81,7 @@ static int sleep_clock_now(KernelTask *task, uint32_t clock, int64_t *now) {
         int64_t time[2];
         int error = host_clock_sample(clock, 0, time);
         if (error) return error;
-        *now = sleep_time_ns((KernelTimespec){time[0], time[1]}) + kernel_clock_offset_ns();
+        *now = sleep_time_ns((KernelTimespec){time[0], time[1]}) + clock_offset(clock);
     }
     return 0;
 }
@@ -345,9 +363,10 @@ int64_t kernel_clock_call(KernelTask *task, KernelClockCall call, const uint64_t
         error = host_clock_sample(clock, resolution, value);
         if (error == -LINUX_EINVAL && clock == KERNEL_CLOCK_TAI)
             error = host_clock_sample(KERNEL_CLOCK_REALTIME, resolution, value);
-        if (!error && !resolution && kernel_clock_is_monotonic(clock) && kernel_clock_offset_ns()) {
+        if (!error && !resolution && kernel_clock_is_monotonic(clock) && clock_offset(clock)) {
             // The host's own clock; the guest's runs ahead of it by the offset.
-            int64_t ns = value[0] * NS_PER_SECOND + value[1] + kernel_clock_offset_ns();
+            int64_t ns = value[0] * NS_PER_SECOND + value[1] + clock_offset(clock);
+            if (ns < 0) ns = 0; // the coarse clock can predate the first tick
             value[0] = ns / NS_PER_SECOND;
             value[1] = ns % NS_PER_SECOND;
         }

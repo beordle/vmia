@@ -22,11 +22,11 @@ vmia trace export /tmp/boot.vmtrace > run.perfetto.json
 
 ```sh
 vmia trace timeline "$log" --kind resource.limit
-vmia trace timeline "$log" --resource binder.nodes --json
+vmia trace timeline "$log" --resource mount.namespaces --json
 vmia trace timeline "$log" --resource binder.async --json
 ```
 
-`--kind` 匹配事件名前缀，`--resource` 精确匹配资源名。已接入的槽位包括 Binder 的 `nodes`、`refs`、`threads`、`events`、`deaths`、`transactions`。字节资源包括接收端映射 `binder.mapping`、单向事务配额 `binder.async`、实例存储池 `binder.arena`。其余分配器仍需逐个接入。若历史已覆盖，没有看到失败事件不能证明未发生过失败。
+`--kind` 匹配事件名前缀，`--resource` 精确匹配资源名。已接入的槽位包括 `mount.namespaces`、`power.sources` 和 Binder 的 `nodes`、`refs`、`threads`、`events`、`deaths`、`transactions`。字节资源包括接收端映射 `binder.mapping`、单向事务配额 `binder.async`、实例存储池 `binder.arena`。其余分配器仍需逐个接入。若历史已覆盖，没有看到失败事件不能证明未发生过失败。
 
 ## 离线报告
 
@@ -43,6 +43,10 @@ python3 runtime/tools/trace_report.py vmia "$log" --pid 215 > process.json
 - `waits` 默认为查询时刻的等待，`--chain TID` 只沿当前可确认的依赖查询。用 `--waits-json` 可回看同一会话的历史采样，报告会检查会话编号。等待快照与时间线分别采样，观察时间见 `wait_metadata` 和 `metadata`。
 - `--elf PROCESS:BIAS:PATH` 可重复指定。PROCESS 是录制中的 `process` 身份，BIAS 是该映像的运行时加载偏移。例如 `--elf 42:0:/tmp/probe` 适用于身份 42 下未重定位的可执行文件。只解析小端 ELF64 的函数符号表，地址超出符号范围或符号缺失时保留原始 PC。请使用同一进程本次 exec 的文件和偏移。
 - 可选的 `--anr PATH` 按 Android 转储的 PID 和系统线程号 sysTid 给等待记录附上栈帧。使用同时采集的转储，跨启动或线程号复用可能误配。报告不推断普通 futex 的持有者。
+
+## Linux 接口事件
+
+`memory.psi` 记录注册监控窗口的结果。object 是微秒窗口，code 是微秒阈值，flags 的低三位依次标识 full、打开时有 CAP_SYS_RESOURCE、使用 5.10 窗口规则。`memory.oom_adj` 记录目标和分数变更，按有符号 32 位数读 code。`power.acquire`、`power.release` 和 `power.stats` 记录唤醒源操作和统计读取。容量失败共用 `resource.limit`，不用从调用返回码猜分配器。
 
 ## 先定义要回答的问题
 

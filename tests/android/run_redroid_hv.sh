@@ -2,6 +2,7 @@
 # ReDroid 10 ARM64 smoke check on macOS Hypervisor.framework.
 # Usage: sh tests/android/run_redroid_hv.sh VMIA REDROID_ROOTFS [VCPUS]
 # VMIA_ANDROID_STABLE_SECONDS requires the same system_server after this interval.
+# VMIA_ANDROID_CHECK_USER=1 requires unlocked credential storage and saves guest diagnostics.
 # VMIA_ANDROID_RECORD=waits or full writes a live recording to $state/boot.vmtrace.
 # Set VMIA_ANDROID_TRACE=1 to record the shared Binder trace in the state directory.
 # Set VMIA_ANDROID_SCREENSHOT=1 to capture the display before the instance exits.
@@ -84,7 +85,7 @@ patch_instruction(state / 'system/lib64/android.hardware.media.omx@1.0.so',
 patch_instruction(state / 'system/bin/vold',
                   0x2707e, bytes.fromhex('0032'), bytes.fromhex('1f2a'))
 PY
-set -- "$vmia" run --name redroid --engine hv --debug aarch64-4k --debug "hv-vcpus=$vcpus"
+set -- "$vmia" run --name redroid --engine hv --debug aarch64-4k --debug psi-5.10 --debug boot-clock --debug "hv-vcpus=$vcpus"
 if [ "${VMIA_ANDROID_TRACE:-0}" = 1 ]; then set -- "$@" --trace=binder; fi
 case "${VMIA_ANDROID_RECORD:-off}" in
     off) ;;
@@ -131,9 +132,18 @@ while [ "$i" -lt 200 ] && kill -0 "$runner" 2>/dev/null; do
             sleep "$stable"
             server_identity after >"$state/server-after"
             cmp "$state/server-before" "$state/server-after"
+            if [ "${VMIA_ANDROID_CHECK_USER:-0}" = 1 ]; then
+                timeout -s KILL 15 "$vmia" exec redroid /system/bin/getprop sys.user.0.ce_available \
+                    >"$state/ce-available" 2>>"$state/exec.err"
+                grep -qx true "$state/ce-available"
+                timeout -s KILL 15 "$vmia" exec redroid /system/bin/cat /proc/binder/stats \
+                    >"$state/binder-stats.log" 2>>"$state/exec.err"
+                timeout -s KILL 15 "$vmia" exec redroid /system/bin/logcat -b events -b crash -d \
+                    >"$state/guest.log" 2>>"$state/exec.err" || true
+            fi
             timeout -s KILL 15 "$vmia" exec redroid /system/bin/ls /data/system/dropbox \
                 >"$state/dropbox.log" 2>>"$state/exec.err"
-            if grep -E '^system_server_(watchdog|crash)@' "$state/dropbox.log" >&2; then exit 1; fi
+            if grep -E '^system_server_(watchdog|crash|native_crash)@' "$state/dropbox.log" >&2; then exit 1; fi
         fi
         boot_complete || exit 1
         printf '%s\n' "$value"

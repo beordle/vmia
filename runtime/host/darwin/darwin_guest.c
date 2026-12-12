@@ -1393,11 +1393,9 @@ static int64_t managed_map(void *space, const uint64_t args[6], const MmSource *
     return mm_map(space, args, source);
 }
 
-static int64_t map_managed_guest(const uint64_t args[6]) {
+static int64_t map_managed_guest(const GuestFdResource *resource, const uint64_t args[6]) {
     MmSpace space = memory_space();
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(&space, args, NULL);
-    const GuestFdResource *resource = guest_fd_get(kernel_task_files(kernel_current)->table, (int)(uint32_t)args[4]);
-    if (!resource) return -LINUX_EBADF;
     if (resource->ops && resource->ops->mmap) return resource->ops->mmap(resource->metadata, args, managed_map, &space);
     if (kernel_tmpfs_is_memfd(resource) || kernel_tmpfs_is_darwin_shm(resource))
         return kernel_tmpfs_object_map(resource, args, managed_map, &space);
@@ -1429,7 +1427,12 @@ static int64_t map_managed_guest(const uint64_t args[6]) {
         uint64_t capacity, identity;
         int error = resource->ops->memory_object(resource->metadata, end, &at[5], &handle, &capacity, &identity);
         if (error) return error;
-        MmSource source = {.host_file = handle, .writable = 1};
+        // MAP_SHARED futexes on an ordinary tmpfs file are keyed by the
+        // backing inode and offset, including a reader's read-only mapping.
+        int access = resource->ops->get_flags ? resource->ops->get_flags(resource->metadata) & O_ACCMODE : O_RDWR;
+        if (access == O_WRONLY) return -LINUX_EACCES;
+        MmSource source = {.host_file = handle, .writable = access == O_RDWR,
+                           .shared_no_write = access == O_RDONLY, .object = kernel_object_tmpfs_key(identity)};
         return mm_map(&space, at, &source);
     }
     if (fd < 0) return -LINUX_ENODEV;
@@ -1504,7 +1507,7 @@ int darwin_guest_sandbox_builtin(const char *name, uint8_t *output, size_t *size
 }
 
 static int64_t map_guest_backing(void *context, const uint64_t args[6], const MmSource *source) {
-    GuestFdTable *files = context;
+    GuestFileDescription *file = context;
     DarwinMapping mapping = {.fd = -1};
     size_t mask = current()->memory->page_size - 1;
     if (!args[1] || args[1] > SIZE_MAX - mask) return -LINUX_EINVAL;
@@ -1526,10 +1529,11 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     if (!can_protect(args[2])) return -LINUX_EINVAL;
     if ((args[5] & mask) || args[5] > INT64_MAX) return -LINUX_EINVAL;
 
-    const GuestFdResource *res = !is_anon && files ? guest_fd_get(files, (int)(uint32_t)args[4]) : NULL;
+    const GuestFdResource *res = guest_file_resource(file);
     const void *pack_copy = NULL;
     size_t pack_copy_size = 0;
     uint64_t pack_file_offset = args[5];
+    KernelObjectKey backing = {0};
 
     if (!is_anon) {
         if (!source && !res) return -LINUX_EBADF;
@@ -1601,6 +1605,7 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
             if (error) return error;
             mapping.fd = (int)handle;
             mapping.offset = at;
+            backing = kernel_object_tmpfs_key(inode);
             object_access = res->ops->get_flags(res->metadata) & O_ACCMODE;
         }
         if (mapping.fd < 0) return -LINUX_ENODEV;
@@ -1642,8 +1647,9 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
         if (!cache_probe && (!readonly || proxy_fs_verify_platform_text(lower, res, mapping.offset, size)))
             kernel_darwin_set_platform_code(&current()->process, DARWIN_PLATFORM_CODE_UNKNOWN);
     }
-    if (source && is_shared && current()->memory->objects && source->object.kind != KERNEL_OBJECT_NONE) {
-        int error = kernel_object_get(current()->memory->objects, &source->object, &mapping.object);
+    if (source) backing = source->object;
+    if (is_shared && current()->memory->objects && backing.kind != KERNEL_OBJECT_NONE) {
+        int error = kernel_object_get(current()->memory->objects, &backing, &mapping.object);
         if (error) return error;
     }
     uint64_t map_prot = pack_copy ? 3u : args[2];
@@ -1728,14 +1734,13 @@ int64_t darwin_guest_map_shared_object(const MmSource *source, uint64_t offset, 
     return map_guest_backing(NULL, args, source);
 }
 
-static int64_t map_guest(GuestFdTable *files, const uint64_t args[6]) {
-    const GuestFdResource *resource = args[3] & LINUX_MAP_ANONYMOUS ? NULL :
-                                      guest_fd_get(files, (int)(uint32_t)args[4]);
+static int64_t map_guest(GuestFileDescription *file, const uint64_t args[6]) {
+    const GuestFdResource *resource = guest_file_resource(file);
     if (resource && resource->ops && resource->ops->mmap)
-        return resource->ops->mmap(resource->metadata, args, map_guest_backing, files);
+        return resource->ops->mmap(resource->metadata, args, map_guest_backing, file);
     if (resource && (kernel_tmpfs_is_memfd(resource) || kernel_tmpfs_is_darwin_shm(resource)))
-        return kernel_tmpfs_object_map(resource, args, map_guest_backing, files);
-    return map_guest_backing(files, args, NULL);
+        return kernel_tmpfs_object_map(resource, args, map_guest_backing, file);
+    return map_guest_backing(file, args, NULL);
 }
 
 static GuestRegion region_slice(GuestRegion region, uint64_t start, uint64_t size) {
@@ -2368,7 +2373,16 @@ int64_t darwin_guest_futex(KernelTask *caller, const uint64_t args[6]) {
 // process's alone (its descriptors outside core, its limits, a fork of it) it does not have: ENOSYS.
 
 static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
-    return memory_managed() ? map_managed_guest(args) : map_guest(kernel_task_files(task)->table, args);
+    // MM_FILE permits a concurrent close. Keep this open description through
+    // the entire map, including callbacks, even if the fd number is reused.
+    GuestFileDescription *file = NULL;
+    if (!(args[3] & LINUX_MAP_ANONYMOUS)) {
+        file = guest_fd_acquire(kernel_task_files(task)->table, (int)(uint32_t)args[4]);
+        if (!file) return -LINUX_EBADF;
+    }
+    int64_t result = memory_managed() ? map_managed_guest(guest_file_resource(file), args) : map_guest(file, args);
+    if (file) guest_file_release(file);
+    return result;
 }
 
 static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
@@ -2490,7 +2504,7 @@ static int64_t task_futex(KernelTask *task, const uint64_t args[6]) {
 int64_t darwin_guest_map_file(KernelTask *caller, const GuestFdResource *file, const uint64_t args[6]) {
     (void)caller;
     if (!kernel_tmpfs_is_memfd(file) && !kernel_tmpfs_is_darwin_shm(file)) return -LINUX_ENODEV;
-    if (!memory_managed()) return kernel_tmpfs_object_map(file, args, map_guest_backing, kernel_task_files(kernel_current)->table);
+    if (!memory_managed()) return kernel_tmpfs_object_map(file, args, map_guest_backing, NULL);
     MmSpace space = memory_space();
     return kernel_tmpfs_object_map(file, args, managed_map, &space);
 }
