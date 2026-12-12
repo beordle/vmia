@@ -22,6 +22,7 @@ enum {
     GUEST_SYSV_SHARED = 512,    // a view of a System V IPC shared-memory segment
     GUEST_NO_ACCESS = 1024,    // a reservation whose maximum protection is none
     GUEST_NO_EXEC = 2048,      // a mapped view whose maximum protection excludes execute
+    GUEST_IMAGE_COPY = 4096,   // shared, immutable image bytes with no external backing to reopen
 };
 
 typedef struct {

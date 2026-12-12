@@ -73,7 +73,7 @@ def exercise(work, vmia, pack):
             stack.callback(lambda: proc.kill() if proc.poll() is None else None)
             return proc
 
-        source = launch([*script, "run", *base, "--", "/usr/bin/counter", "--fork"])
+        source = launch([*script, "run", *base, "--", "/usr/bin/counter", "--fork", "--shared-image"])
         require(source.stdout.readline() == b"tick 1\n", "source did not start")
         # Target dies before READY. The source should resume even on controller EOF.
         failed = subprocess.run([*move, "--to", "/usr/bin/false"], env=env, capture_output=True, timeout=30)

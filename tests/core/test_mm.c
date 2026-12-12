@@ -214,6 +214,21 @@ static void system_calls(void) {
     grow_shared[2] = PAGE;
     CHECK_EQ(mm_remap(&copying, grow_shared), shared);
 
+    // Immutable image bytes can back a shared read-only view or a writable
+    // private copy. A later protection change cannot upgrade the shared view.
+    MmSource image = {.host_file = -1, .contents = "ELF", .length = 3};
+    uint64_t view[6] = {0, PAGE, PROT_RW, 1, 3, 0};
+    CHECK_EQ(mm_map(&space, view, &image), -LINUX_EACCES);
+    view[2] = 1;
+    int64_t address = mm_map(&space, view, &image);
+    CHECK(address > 0);
+    CHECK_EQ(permissions_at(&memory, (uint64_t)address), GUEST_READ | GUEST_SHARED | GUEST_SHARED_NO_WRITE | GUEST_IMAGE_COPY);
+    CHECK_EQ(mm_protect(&space, (uint64_t)address, PAGE, PROT_RW), -LINUX_EACCES);
+    CHECK_EQ(mm_unmap(&space, (uint64_t)address, PAGE), 0);
+    view[2] = PROT_RW;
+    view[3] = 2;
+    CHECK(mm_map(&space, view, &image) > 0);
+
     free(memory.regions);
 }
 
