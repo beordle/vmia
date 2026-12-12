@@ -42,6 +42,8 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -971,7 +973,39 @@ static int start_record(const RunSpec *spec, char **record, size_t *size) {
     return error;
 }
 
+// Only the supervisor's private datagram socket speaks the framebuffer protocol.
+// The public socket of a named run is a stream for ps, stop, exec and snapshot.
+static int spawn_framebuffer_viewer(pid_t *viewer, char *control) {
+    char executable[PATH_MAX];
+    uint32_t size = sizeof(executable);
+    if (_NSGetExecutablePath(executable, &size)) return ENAMETOOLONG;
+    char *argv[] = {executable, "display", control, NULL};
+    posix_spawnattr_t attr;
+    int error = posix_spawnattr_init(&attr);
+    if (error) return error;
+    posix_spawn_file_actions_t actions;
+    error = posix_spawn_file_actions_init(&actions);
+    if (!error) {
+        error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+        for (int fd = 0; !error && fd <= STDERR_FILENO; ++fd)
+            if (fcntl(fd, F_GETFD) >= 0) error = posix_spawn_file_actions_addinherit_np(&actions, fd);
+        if (!error) error = posix_spawn(viewer, executable, &actions, &attr, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    posix_spawnattr_destroy(&attr);
+    return error;
+}
+
 int instance_run(const RunSpec *spec) {
+    // The viewer consumes Darwin scanout directly. No Wayland server in the worker.
+    int framebuffer = spec->gui && !strcmp(spec->gui, "framebuffer");
+    RunSpec local;
+    if (framebuffer) {
+        local = *spec;
+        local.gui = NULL;
+        spec = &local;
+    }
+    pid_t viewer = -1;
     const char *refused = unsupported(spec);
     if (refused) return fail("%s", refused);
     // -d: the instance is the child's; this process waits until its first worker says it runs
@@ -1041,7 +1075,9 @@ int instance_run(const RunSpec *spec) {
             goto done;
         }
     }
-    if (spec->name && instance_host.snapshot) {
+    // Shadow's checkpoint reservation cannot map dyld_sim's fixed shared cache.
+    // Keep ps/exec/stop available without putting a framebuffer guest in that layout.
+    if (spec->name && instance_host.snapshot && !framebuffer) {
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, gate) || socketpair(AF_UNIX, SOCK_STREAM, 0, stream)) {
             fail("cannot make the checkpoint channel: %s", strerror(errno));
             goto done;
@@ -1067,6 +1103,10 @@ int instance_run(const RunSpec *spec) {
     }
     if ((error = instance_private_start(&own, worker, &rootfs, &settings))) {
         fail("cannot start the instance: %s", strerror(error));
+        goto done;
+    }
+    if (framebuffer && (error = spawn_framebuffer_viewer(&viewer, own.control))) {
+        fail("cannot start the framebuffer viewer: %s", strerror(error));
         goto done;
     }
     if (spec->name) {
@@ -1122,6 +1162,11 @@ done:
         pthread_join(channel.thread, NULL);
     }
     instance_private_stop(&own);
+    if (viewer > 0) {
+        // A closed window may have already ended the viewer.
+        kill(viewer, SIGTERM);
+        while (waitpid(viewer, NULL, 0) < 0 && errno == EINTR) {}
+    }
     // The instance has ended, and with it every exec'd process: their threads answer their clients.
     pthread_mutex_lock(&channel.lock);
     while (channel.execs) pthread_cond_wait(&channel.idle, &channel.lock);

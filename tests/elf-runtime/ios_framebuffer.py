@@ -1,0 +1,156 @@
+"""Check simulated and cross-process IOSurface presentation on Shadow."""
+import argparse
+import os
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import tempfile
+import time
+import uuid
+
+
+def check(vm, work, cache=None):
+    env = dict(os.environ, VMIA_HOME=str(work))
+    udid = str(uuid.uuid4()).upper()
+    # Let boot-ios discover the installed runtime and generate its plists. --debug
+    # help stops vmia run before launchd_sim, so this test starts no system jobs.
+    opts = ["--cache", cache] if cache else []
+    result = subprocess.run([vm, "boot-ios", "--gui", "--udid", udid, *opts, "--debug", "help"], env=env,
+                            capture_output=True, text=True, timeout=15)
+    if result.returncode:
+        if "no installed iOS Simulator" in result.stderr or "no dyld_sim_shared_cache" in result.stderr:
+            print("SKIP iOS framebuffer: missing Simulator runtime or cache")
+            return
+        raise RuntimeError(result.stderr)
+    data = work / "ios-default"
+    plist = data / "var/run/launchd_bootstrap.plist"
+    config = plistlib.loads(plist.read_bytes())
+    bootstrap = config["Bootstrap"]
+    daemon_dir = data / "var/run/vmia-daemons"
+    assert bootstrap["Paths"] == ["/vmia-jobs", "/vmia-ios/System/Library/LaunchDaemons"]
+    runtime = re.search(r"boot-ios runtime=(.+) \(iOS ", result.stderr).group(1)
+    daemon = plistlib.loads((daemon_dir / "com.vmia.iosurface.remote.plist").read_bytes())
+    assert daemon["MachServices"]["com.apple.IOSurface.Remote"]
+    assert daemon["ProgramArguments"] == ["/VMIA/VMIASurfaceRemote"]
+    assert "StandardErrorPath" not in daemon
+    for key in ("Child", "ChildDefaults", "Self"):
+        assert "IOSURFACE_REMOTE_EMULATED" not in bootstrap[key]
+        warnings = Path(bootstrap[key]["SIMULATOR_MEMORY_WARNINGS"])
+        assert warnings == data / "var/run/memory_warning_simulation" and warnings.is_file()
+    for key in ("Child", "ChildDefaults"):
+        home = Path(bootstrap[key]["CFFIXED_USER_HOME"])
+        assert str(home) == bootstrap[key]["HOME"] and home == data / "var/mobile"
+        assert (home / "Library/Caches").is_dir()
+    if os.stat("/dev/console").st_uid != os.getuid():
+        print("SKIP iOS presentation: no logged-in desktop for this user")
+        return
+
+    clients = work / "clients"
+    clients.mkdir()
+    client = clients / "client"
+    source = Path(__file__).with_name("fixtures") / "ios_framebuffer.m"
+    subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-O2", "-Wall", "-Wextra",
+                    "-Werror", "-fobjc-arc", "-target", "arm64-apple-ios18.0-simulator", source,
+                    "-framework", "Foundation", "-framework", "IOSurface", "-framework",
+                    "CoreGraphics", "-o", client], check=True)
+    # Isolate framebuffer transport from XPC. The real remote service needs launchd_sim.
+    child = bootstrap["Child"]
+    common = [vm, "run", "--name", "test-ios", "--gui=framebuffer", "--engine", "shadow",
+              "--root", "/:ro", "-v", f"{work}:{work}", "-v", f"{runtime}:/vmia-ios:ro",
+              "-v", f"{vm.parent}:/vmia-ios/VMIA:ro", "--egress", "deny", "--sandbox", "none"]
+    common += ["-e", f"HOME={data}"]
+    for key in ("SIMULATOR_ROOT", "SIMULATOR_SHARED_RESOURCES_DIRECTORY", "SIMULATOR_LOG_ROOT", "TMPDIR"):
+        common += ["-e", f"{key}={child[key]}"]
+    # Cold mappings of both dyld simulator cache files can take minutes
+    # under memory pressure. Each case exits as soon as its checks finish.
+    startup_timeout = 240
+    screenshot = work / "frame.png"
+    env["VMIA_GUI_DUMP_PNG"] = str(screenshot)
+    args = common.copy()
+    for key in ("DYLD_ROOT_PATH", "DYLD_SHARED_CACHE_DIR", "DYLD_SHARED_REGION"):
+        args += ["-e", f"{key}={child[key]}"]
+    args += ["-e", "IOSURFACE_REMOTE_EMULATED=1", "-e", "XPC_NULL_BOOTSTRAP=1",
+             client, child["SIMULATOR_FRAMEBUFFER_FRAMEWORK"], screenshot]
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE, text=True, env=env) as proc:
+        try:
+            _, log = proc.communicate(timeout=startup_timeout)
+        except subprocess.TimeoutExpired:
+            subprocess.run([vm, "stop", "test-ios"], env=env, timeout=10)
+            proc.kill()
+            raise
+    if proc.returncode or "vmia: display: first frame " not in log:
+        raise RuntimeError(f"viewer did not present a frame (exit {proc.returncode})\n{log}")
+    assert screenshot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    screenshot.unlink()
+    assert "kr_begin=0 kr_end=0" in (data / "Library/Logs/sfb.log").read_text()
+    assert not (work / "run/test-ios").exists()
+    print("iOS framebuffer: boot configuration and named client presentation passed")
+    if not re.search(r"\(iOS 26\.", result.stderr):
+        print("SKIP remote IOSurface: test targets the iOS 26 wire format")
+        return
+
+    # Load just the service and writer. The writer spawns a reader, then presents
+    # only after that process finds the same surface and verifies every pixel.
+    sfb = data / "Library/Logs/sfb.log"
+    sfb.unlink()
+    bootstrap["Paths"] = ["/vmia-jobs"]
+    plist.write_bytes(plistlib.dumps(config))
+    job = dict(Label="com.vmia.test", RunAtLoad=True,
+               ProgramArguments=["/Tests/client", child["SIMULATOR_FRAMEBUFFER_FRAMEWORK"],
+                                 str(screenshot), "/vmia-ios/Tests/client"])
+    (daemon_dir / "com.vmia.test.plist").write_bytes(plistlib.dumps(job))
+    args = common + ["-v", f"{daemon_dir}:/vmia-jobs:ro", "-v", f"{clients}:/vmia-ios/Tests:ro",
+                     "-v", f"{data}/var/tmp:/private/var/tmp"]
+    for key in ("SIMULATOR_UDID", "XPC_SIMULATOR_LAUNCHD_NAME"):
+        args += ["-e", f"{key}={child[key]}"]
+    args += ["-e", "IOS_CACHE=" + child["DYLD_SHARED_CACHE_DIR"].rstrip("/"),
+             "-e", f"IOS_BOOTSTRAP_PLIST={plist}", "/bin/sh", "-c",
+             '/bin/sleep 0.1 & export XPC_SIMULATOR_HOLDING_TANK_HACK=$! DYLD_ROOT_PATH="$SIMULATOR_ROOT" '
+             'DYLD_SHARED_CACHE_DIR="$IOS_CACHE" DYLD_SHARED_REGION=use; '
+             'exec "$SIMULATOR_ROOT/sbin/launchd_sim" "$IOS_BOOTSTRAP_PLIST"']
+    launch_log = data / f"var/tmp/com.apple.CoreSimulator.SimDevice.{udid}/launchd.log"
+    host_log = work / "host.log"
+    with host_log.open("wb") as output, subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=output, stderr=output, env=env) as proc:
+        deadline = time.monotonic() + startup_timeout
+        exited = None
+        try:
+            while proc.poll() is None and time.monotonic() < deadline:
+                if launch_log.exists():
+                    exited = re.search(r"com\.vmia\.test .*exited due to (.*)", launch_log.read_text(errors="replace"))
+                    if exited and (not exited[1].startswith("exit(0)") or
+                                   b"vmia: display: first frame " in host_log.read_bytes()):
+                        break
+                time.sleep(0.2)
+        finally:
+            if proc.poll() is None:
+                try:
+                    subprocess.run([vm, "stop", "test-ios"], env=env, timeout=10, stderr=subprocess.DEVNULL)
+                    proc.wait(timeout=10)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+    log = host_log.read_text(errors="replace")
+    if not exited or not exited[1].startswith("exit(0)") or "vmia: display: first frame " not in log:
+        status = exited[1] if exited else "no client exit"
+        frames = sfb.read_text() if sfb.exists() else "missing sfb.log"
+        raise RuntimeError(f"remote IOSurface: {status}\n{frames[-1000:]}\n{log[-1500:]}")
+    assert screenshot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert "320x640 kr_begin=0 kr_end=0" in sfb.read_text()
+    assert not (work / "run/test-ios").exists()
+    print("iOS framebuffer: remote IOSurface shared pixels and host presentation passed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("vmia", type=Path)
+    parser.add_argument("--cache", type=Path, help="use this boot-ios simulator cache directory")
+    args = parser.parse_args()
+    binary = args.vmia.resolve()
+    if not (binary.parent / "VMIASurfaceRemote").is_file():
+        print("SKIP iOS framebuffer: Simulator companions were not built")
+    else:
+        with tempfile.TemporaryDirectory(prefix="vmia-fb-", dir="/private/tmp") as directory:
+            check(binary, Path(directory), args.cache.resolve() if args.cache else None)
