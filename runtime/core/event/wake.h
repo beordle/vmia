@@ -42,6 +42,7 @@ typedef struct {
 // In the instance's shared memory (core/instance/instance.h). Pointer-free; zeroed is formatted.
 typedef struct {
     KernelWakeDoorbell doorbells[KERNEL_WAKE_DOORBELLS];
+    _Atomic int16_t pid_doorbell[KERNEL_PID_MAX]; // slot + 1 for guest pid, 0 when none
 } KernelWakeArea;
 
 // What a host thread runs (KernelWakeHost.thread): run(argument). The caller keeps it for as long
@@ -132,6 +133,8 @@ void kernel_wake_set_receiver(KernelWake *wake, void (*receive)(void *), void *c
 // thread does each time it wakes, between two slices. Before the doorbell is taken (the first arm,
 // kernel_wake_set_receiver).
 void kernel_wake_use_sched(KernelWake *wake, KernelSched *sched);
+// Rings the doorbell of guest process `pid` in O(1): its relay runs. Nothing when it has none yet.
+void kernel_wake_ring_pid(KernelWake *wake, int32_t pid);
 // Rings the doorbell of host process `host`: its relay runs. Nothing when it has none yet (it takes
 // what it was sent as it takes one, kernel_wake_set_receiver).
 void kernel_wake_ring_host(KernelWake *wake, int64_t host);
@@ -144,6 +147,8 @@ void kernel_wake_watch(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint
 void kernel_wake_unwatch(KernelWake *wake, KernelWakeWatch *watch);
 // This process may wait for `point`: what it waits for was not ready.
 void kernel_wake_arm(KernelWake *wake, KernelWakePoint *point);
+// This process no longer needs notifications from `point`.
+void kernel_wake_disarm(KernelWake *wake, KernelWakePoint *point);
 // What waiters of `point` wait for changed: GUEST_EVENT_IN, _HUP, _RDHUP and _ERR are the
 // readers' side, GUEST_EVENT_OUT (and _HUP, _ERR) the writers'. Call with no lock held but the
 // caller's own file locks.

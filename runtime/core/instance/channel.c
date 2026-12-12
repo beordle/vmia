@@ -133,7 +133,8 @@ static void wake_receivers(Wakeups *wakeups, KernelChannel *channel, uint32_t ha
     for (unsigned i = 0; i < KERNEL_CHANNEL_HOLDERS; ++i)
         if (channel->holders[i].count && wakeups->count < sizeof(wakeups->notices) / sizeof(wakeups->notices[0]))
             wakeups->notices[wakeups->count++] = (KernelPidNotice){
-                .pid = channel->holders[i].pid, .host = channel->holders[i].host, .events = &channel->event};
+                .pid = channel->holders[i].pid, .host = channel->holders[i].host,
+                .doorbell = 1, .events = &channel->event};
     wakeups->listened = handle;
 }
 

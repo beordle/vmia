@@ -443,14 +443,14 @@ static void refresh_fd_watch(KernelProcess *process, DarwinWorkqueueEvent *slot)
     }
 }
 
-static int64_t next_timer_deadline(const KernelProcess *process) {
+static int64_t next_timer_deadline(const KernelProcess *process, int check_fd) {
     const DarwinWorkqueue *queue = &process->darwin.workqueue;
     int64_t earliest = -1;
     int has_fd_watch = 0;
     size_t max_w = (queue->event_high_water + 63) >> 6;
     if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
     for (size_t w = 0; w < max_w; ++w) {
-        if (queue->fd_watch_bits[w]) has_fd_watch = 1;
+        if (check_fd && queue->fd_watch_bits[w]) has_fd_watch = 1;
         uint64_t bits = queue->timer_bits[w];
         while (bits) {
             unsigned bit = (unsigned)__builtin_ctzll(bits);
@@ -462,7 +462,7 @@ static int64_t next_timer_deadline(const KernelProcess *process) {
         }
     }
     if (has_fd_watch) {
-        int64_t poll_at = kernel_clock_monotonic_ns() + 20000000LL; // 20ms FD readiness poll
+        int64_t poll_at = kernel_clock_monotonic_ns() + 20000000LL; // 20ms FD readiness poll (head idle worker only)
         if (earliest < 0 || poll_at < earliest) earliest = poll_at;
     }
     return earliest;
@@ -833,11 +833,7 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
                 frozen_out = 1;
                 break;
             }
-            int64_t deadline = next_timer_deadline(task->process);
-            if (queue->idle == &wait && task->process->darwin.notify_watch_count > 0) {
-                int64_t poll_at = kernel_clock_monotonic_ns() + 50000000LL;
-                if (deadline < 0 || poll_at < deadline) deadline = poll_at;
-            }
+            int64_t deadline = next_timer_deadline(task->process, queue->idle == &wait);
             kernel_darwin_wait_unlock(task, darwin);
             kernel_blocker_wait_interruptible(&wait.blocker, deadline);
             kernel_darwin_wait_lock(task, darwin);
@@ -1129,7 +1125,7 @@ static int dispatch_pending_event(KernelTask *task, const DarwinHost *darwin) {
     for (;;) {
         DarwinWorkqueueEvent *event = pending_event(task->process);
         if (!event) {
-            if (next_timer_deadline(task->process) > 0 && queue->idle) {
+            if (next_timer_deadline(task->process, 1) > 0 && queue->idle) {
                 kernel_blocker_signal(&queue->idle->blocker, 0);
             }
             return 0;

@@ -330,6 +330,10 @@ typedef struct {
     uint64_t last_mach_poll_seq;
     uint64_t last_mach_notify_seq;
     uint32_t notify_watch_count;
+    uint8_t channel_notify_armed;
+    struct DarwinKeventWait *kevent_waiters;
+    uint32_t *active_channel_ports;
+    size_t active_channel_count, active_channel_cap;
     uint32_t restartable_count, restartable_sync;
     uint32_t audit_graphics, audit_refs;
     uint32_t last_activity_id;
