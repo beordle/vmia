@@ -106,10 +106,19 @@ void record_step(KernelTask *task, RecordKind kind, int64_t value) {
         e->since = e->time;
         break;
     case REC_PARK: case REC_HOLD:
+        e->since = e->time;
         e->deadline = value > 0 ? (uint64_t)kernel_clock_to_host(KERNEL_CLOCK_MONOTONIC, value) : 0;
         break;
-    case REC_READY: case REC_YIELD:
-        e->reason = kind == REC_READY ? (unsigned)value : 0;
+    case REC_READY:
+        e->reason = (unsigned)value;
+        // The history interval ends here. Live state and REC_RUN instead
+        // measure time queued for dispatch, starting at this transition.
+        record_emit(r, e);
+        e->since = e->time;
+        record_update(r, 0);
+        return;
+    case REC_YIELD:
+        e->reason = 0;
         e->since = e->time;
         break;
     case REC_RUN:

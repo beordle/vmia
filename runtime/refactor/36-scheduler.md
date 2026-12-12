@@ -108,6 +108,12 @@ worker 实现 `KernelSchedRun`：把一个线程跑一个时间片，按 1:1 线
 
 HV 的信号中继持有 `KSYS_LOCK_SIGNAL` 遍历线程组。另一个 vCPU 看到退出标记后，必须取得同一组锁才能摘链并递减存活线程数。否则摘链清空 `next_task` 会提前截断遍历，后面的线程可能一直停在 futex 上。最后一个线程在释放锁后执行进程清理。
 
+### 宿主轮询和实例内连接
+
+`poll`、`pselect6` 和 `epoll_wait` 建立原生等待时，从套接字当前的传输端取得句柄并保存到等待副本。仅使用实例内传输的 TCP 流没有宿主描述符，POSIX 的 `poll` 忽略其负数 FD。它仍在实例队列上订阅，读写、关闭和超时都能结束等待。原生 HV 的空闲循环和 POSIX 阻塞等待共用 `host_events_wait_entry`，按打开文件描述获取包装文件的 FD，并转换 PRI、RDNORM 和 WRNORM 等事件。
+
+检查 I 的 `hv_poll_local` 在宿主标准输入为 EOF 时等待一个没有数据的本地 TCP 流，再验证数据可读。修复前一次 80 ms 的等待产生超过一万次重试，修复后统一跟踪只记录一次定时器唤醒。可以对照 `sched.ready` 的 `reason`、`wait` 和 `duration_ns` 检查重试来源。
+
 ### M:N 的 CPU 时间和执行预算
 
 Darwin HV 为每次调度提供当前 pthread 的句柄。core 在进程 CPU 锁下保存当次的起始用户态和系统态计数，归还 worker 前将差值累加到客体线程，并撤销句柄。读取运行中的线程时加上未结算的差值，休眠中的线程只读累计值。退出时在摘链的同一临界区把用量并入进程的已结束线程总量。线程 CPU 时钟、进程 CPU 时钟、getrusage、times 和 perf task-clock 共享这份记账。用户态和系统态划分沿用宿主采样精度，不能据此计算客体 EL0 的指令执行时长。

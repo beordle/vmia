@@ -44,8 +44,14 @@ int main(void) {
         CHECK_EQ(state->event.wait, i + 1);
         CHECK_EQ(state->event.transaction, 42);
         CHECK_EQ(state->event.parent, 77);
+        uint64_t parked = state->event.time;
         record_step(&task, REC_READY, REC_WORD);
+        const RecordEvent *ready = &s->slots[(s->next - 1) % RECORD_CAPACITY].event;
+        CHECK_EQ(ready->kind, REC_READY);
+        CHECK_EQ(ready->since, parked);
+        CHECK_EQ(state->event.since, ready->time);
         record_step(&task, REC_RUN, i);
+        CHECK_EQ(task.record.queue_ns, state->event.time - ready->time);
         record_step(&task, REC_UNBLOCK, 0);
         record_enter(&task, REC_LINUX_ARM, 29, 123);
         CHECK_EQ(state->event.kind, REC_RETRY);

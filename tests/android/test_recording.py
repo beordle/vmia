@@ -25,11 +25,22 @@ def check(vm, tmp):
     def query(kind, path, *args):
         return json.loads(cli("trace", kind, path, *args, "--json"))
 
-    for program in ("devices", "record_wait", "boot_kernel", "timerfd_cancel_on_set", "hv_sched_wake"):
-        base = here.parent / "elf-runtime/fixtures" if program.startswith(("timerfd", "hv_sched")) else here
+    for program in ("devices", "record_wait", "boot_kernel", "timerfd_cancel_on_set", "hv_sched_wake",
+                    "hv_poll_local"):
+        base = here.parent / "elf-runtime/fixtures" if program.startswith(("timerfd", "hv_")) else here
         subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", "-O2", "-UNDEBUG", "-Wall",
                         "-Wextra", "-Werror", base / (program + ".c"), "-o", root / program], check=True)
     run = ["run", "--engine", "hv", "--debug", "aarch64-4k", "--root", str(root) + ":immutable"]
+    # A local stream has no host fd. With stdin at EOF, polling fd 0 by
+    # mistake would generate thousands of retries during this single wait.
+    local = tmp / "local.vmtrace"
+    subprocess.run([vm, *run, "--record", local, "/hv_poll_local"], env=env,
+                   stdin=subprocess.DEVNULL, check=True, timeout=20)
+    timeline = query("timeline", local)
+    assert not any(timeline["metadata"][k] for k in ("lost", "gaps", "overwritten"))
+    ready = [e for e in timeline["events"] if e["event"] == "sched.ready" and e["syscall"] == "pselect6"]
+    assert ready and ready[-1]["reason"] == "timer" and len(ready) <= 2, ready
+    assert all(e["duration_ns"] > 0 for e in ready)
     # Pipe traffic must not wake the unrelated gate reader every round.
     # Track a single sleeper so shard wrap cannot hide a broadcast storm.
     for slots in ("1", "4"):

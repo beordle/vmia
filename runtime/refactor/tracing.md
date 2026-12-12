@@ -107,7 +107,7 @@ python3 runtime/tools/trace_report.py vmia "$log" --pid 215 > process.json
 ## 身份与因果
 
 - 以会话号和进程表分配的 `identity` 区分同名线程和复用的 PID/TID。无进程表身份时使用会话内独立编号。恢复时新建文件和会话。头部保存单调时钟与实时时钟的锚点，时间字段以纳秒计。分片内用 `source` 和 `seq` 定位，跨分片按时间展示。时间接近本身无法证明因果关系。
-- 系统调用以线程身份和 `call` 关联。`KERNEL_PARK` 重入分发产生 `sys.retry`，每次阻塞另有 `wait` 编号。依次查看 `sched.block`、`sched.park`、`sched.ready`、`sched.run`、`hv.enter` 可以区分阻塞、排队和再次执行。同步 FUSE 等待期间的执行名额出借另记为 `sched.lend`。
+- 系统调用以线程身份和 `call` 关联。`KERNEL_PARK` 重入分发产生 `sys.retry`，每次阻塞另有 `wait` 编号。依次查看 `sched.block`、`sched.park`、`sched.ready`、`sched.run`、`hv.enter` 可以区分阻塞、排队和再次执行。历史中的 `sched.ready.duration_ns` 从停放或挂起算到就绪，`sched.run.duration_ns` 从就绪算到实际分派。实时 `waits` 对就绪线程只显示当前排队时间。同步 FUSE 等待期间的执行名额出借另记为 `sched.lend`。
 - Binder 保存请求、投递、回复、释放、引用、通知排队和读取。同步请求被接收后单独保留投递关系，直到事务结束。单向事务不建立等待回复的边。`flags` 中 1 表示单向，2 表示回复，4 表示系统调用中断。Mach 的发送、路由、实际接收以及 workqueue 分派单独记录。唤醒 futex 的线程不一定是持锁者。
 
 ## 文件和一致性

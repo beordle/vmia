@@ -42,6 +42,7 @@
 #include "engine/shadow/aarch64.h"
 #include "engine/shadow/gdb_rsp.h"
 #include "host/darwin/darwin_guest.h"
+#include "host/posix/host_events.h"
 #include "host/posix/pty_bridge.h"
 #include "host/darwin/fixed_native.h"
 #include "host/darwin/snapshot_gate.h"
@@ -751,11 +752,7 @@ static void hv_sched_idle(void *ctx, const KernelSchedNative *natives, size_t co
     size_t idx = 1;
     for (size_t i = 0; i < count && idx < total; ++i) {
         for (size_t j = 0; j < natives[i].count && idx < total; ++j) {
-            KernelHostWait *hw = &natives[i].waits[j];
-            short ev = 0;
-            if (hw->events & 1) ev |= POLLIN;
-            if (hw->events & 4) ev |= POLLOUT;
-            fds[idx++] = (struct pollfd){.fd = (int)hw->resource.handle, .events = ev};
+            fds[idx++] = host_events_wait_entry(&natives[i].waits[j]);
         }
     }
 
