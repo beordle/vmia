@@ -971,10 +971,14 @@ int main(int argc, char **argv) {
                  0, MACH_PORT_NULL) != KERN_SUCCESS || dispatch_semaphore_wait(fixture.receipt, DISPATCH_TIME_FOREVER))
         return 1;
     if (verify_port_set()) return 3;
-    int page_size;
+    int page_size, page_mib[] = {CTL_HW, HW_PAGESIZE};
     size_t length = sizeof(page_size);
-    if (sysctlbyname("hw.pagesize", &page_size, &length, NULL, 0) || page_size <= 0 ||
+    if (sysctl(page_mib, 2, &page_size, &length, NULL, 0) || length != sizeof(page_size) ||
         getpagesize() != page_size) return 5;
+    int64_t wide_page_size = 0;
+    length = sizeof(wide_page_size);
+    if (sysctlbyname("hw.pagesize", &wide_page_size, &length, NULL, 0) ||
+        length != sizeof(wide_page_size) || page_size != wide_page_size) return 5;
     if (verify_shared_remap((size_t)page_size)) return 5;
     if (verify_guard_mapping((size_t)page_size)) return 6;
     if (verify_purgable_mapping((size_t)page_size) || verify_vm_region_order((size_t)page_size)) return 21;

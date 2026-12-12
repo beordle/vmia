@@ -16,6 +16,8 @@ uint32_t kernel_darwin_surface_trap(struct KernelTask *task, uint32_t connection
                                    const uint64_t args[8]);
 uint32_t kernel_darwin_surface_drop(struct KernelTask *task, uint32_t connection, uint32_t id);
 void kernel_darwin_surface_forget(DarwinAbiState *state, int release);
+int kernel_darwin_surface_send(struct KernelTask *task, const DarwinHost *darwin, KernelObjectId object,
+                               uint32_t *endpoint);
 int kernel_darwin_surface_backing_fd(struct KernelTask *task, uint64_t guest_va,
                                      int *out_fd, uint64_t *out_offset, uint64_t *out_total_size);
 

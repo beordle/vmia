@@ -161,6 +161,16 @@ static const DarwinGuestSettings *given;
 
 void darwin_guest_set_settings(const DarwinGuestSettings *settings) { given = settings; }
 
+int darwin_guest_host_display(void) { return given && given->gui_host; }
+
+int32_t darwin_guest_display_session(void) {
+    audit_token_t token;
+    mach_msg_type_number_t count = TASK_AUDIT_TOKEN_COUNT;
+    if (task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&token, &count) != KERN_SUCCESS ||
+        count != TASK_AUDIT_TOKEN_COUNT) return 0;
+    return (int32_t)token.val[6];
+}
+
 static int configure_egress(Instance *instance) {
     unsigned line = 0;
     const char *error = kernel_egress_setup(&darwin_egress, given ? given->egress : NULL, given ? given->dns : NULL,

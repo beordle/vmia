@@ -347,6 +347,20 @@ static void test_environment(void) {
     }
     free(env.items);
 
+    spec.gui = "host";
+    CHECK_EQ(run_spec_environment(&spec, caller, &env), 0);
+    CHECK_EQ(env.count, 4);
+    free(env.items);
+    spec.gui = "";
+    CHECK_EQ(run_spec_environment(&spec, caller, &env), 0);
+    CHECK_EQ(env.count, 6);
+    if (env.count == 6) {
+        CHECK_STR(env.items[4], "XDG_RUNTIME_DIR=" RUN_DISPLAY_RUNTIME_DIR);
+        CHECK_STR(env.items[5], "WAYLAND_DISPLAY=" RUN_DISPLAY_WAYLAND);
+    }
+    free(env.items);
+    spec.gui = NULL;
+
     // -e sets, passes on, replaces what is there, and is nothing for a name the caller lacks.
     const char *settings[] = {"A=1", "EDITOR", "HOME=/work", "MISSING", "A=2"};
     spec.env = (RunStrings){settings, 5};
@@ -425,6 +439,10 @@ static void test_host(void) {
     CHECK_HOST(parse("run", "--name", "app", "--root", "/srv", "/bin/true", NULL), &full_host, "");
     CHECK_HOST(parse("run", "-p", "80:80", "--root", "/srv", "/bin/true", NULL), &bare_host, "-p: is not available");
     CHECK_HOST(parse("run", "--gui", "--root", "/srv", "/bin/true", NULL), &bare_host, "--gui: is not available");
+    CHECK_HOST(parse("run", "--gui=host", "--root", "/srv", "/bin/true", NULL), &full_host, "--gui=host:");
+    RunHost bridge_host = full_host;
+    bridge_host.gui_host = true;
+    CHECK_HOST(parse("run", "--gui=host", "--root", "/srv", "/bin/true", NULL), &bridge_host, "");
     CHECK_HOST(parse("run", "--audio", "--root", "/srv", "/bin/true", NULL), &bare_host, "--audio: is not available");
     CHECK_HOST(parse("run", "--serial", "COM7", "/dev/ttyUSB0", "--root", "/srv", "/bin/true", NULL), &bare_host,
                "--serial: is not available");

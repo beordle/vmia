@@ -3,10 +3,17 @@
 #include <stdio.h>
 #include <unistd.h>
 
+#ifndef VMIA_APPKIT_SMOKE_FD
+#define VMIA_APPKIT_SMOKE_FD 9
+#endif
+
 @interface Fixture : NSObject <NSWindowDelegate>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) NSButton *button;
 @property(nonatomic) int result;
+#if VMIA_APPKIT_SMOKE_ONSCREEN
+@property(nonatomic) unsigned attempts;
+#endif
 - (void)openWindow;
 @end
 
@@ -31,6 +38,23 @@
 
 #if VMIA_APPKIT_SMOKE_EVENTS
 - (void)performClickAndClose {
+#if VMIA_APPKIT_SMOKE_ONSCREEN
+    // NSWindow.isVisible can be true before the window joins a visible workspace.
+    CGWindowID target = (CGWindowID)self.window.windowNumber;
+    NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, target));
+    NSDictionary *info = list.firstObject;
+    if ([info[(id)kCGWindowNumber] unsignedIntValue] != target || ![info[(id)kCGWindowIsOnscreen] boolValue]) {
+        if (++self.attempts < 100) {
+            [self performSelector:@selector(performClickAndClose) withObject:nil afterDelay:0.1];
+            return;
+        }
+        fputs("AppKit window did not reach the screen\n", stderr);
+        self.result = 5;
+        [self.window performClose:nil];
+        return;
+    }
+    fprintf(stderr, "Quartz window %u on screen\n", target);
+#endif
     [self.button performClick:nil];
     [self.window performClose:nil];
 }
@@ -38,7 +62,7 @@
 
 - (void)send:(NSButton *)sender {
     static const char message[] = "Darwin child wrote this\n";
-    ssize_t written = write(9, message, sizeof(message) - 1);
+    ssize_t written = write(VMIA_APPKIT_SMOKE_FD, message, sizeof(message) - 1);
     self.result = written == sizeof(message) - 1 ? 0 : 1;
     fprintf(stderr, "AppKit button wrote %zd bytes\n", written);
     sender.enabled = NO;
@@ -48,6 +72,11 @@
     (void)notification;
     fputs("AppKit closed window\n", stderr);
     [NSApp stop:nil];
+#if VMIA_APPKIT_SMOKE_ONSCREEN
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
+                                  modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+                                        subtype:0 data1:0 data2:0] atStart:YES];
+#endif
 }
 @end
 
@@ -64,7 +93,12 @@ int main(void) {
         [fixture openWindow];
         if (fixture.window.windowNumber <= 0 || !fixture.window.isVisible) return 3;
 #if VMIA_APPKIT_SMOKE_EVENTS
+#if VMIA_APPKIT_SMOKE_ONSCREEN
+        [fixture performSelector:@selector(performClickAndClose) withObject:nil afterDelay:0.2];
+        [app run];
+#else
         [fixture performClickAndClose];
+#endif
         if (fixture.window.isVisible) return 4;
 #else
         fputs("AppKit entering run loop\n", stderr);
