@@ -150,6 +150,9 @@ tests/elf-runtime/suite.py          U
 tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/ios_framebuffer.py I
+tests/elf-runtime/ios_navigation.py I
+tests/elf-runtime/test_ios_navigation.py I
+tests/elf-runtime/test_darwin_hid_click.py I
 tests/elf-runtime/fixtures/ios_framebuffer.* I
 tests/elf-runtime/fixtures/ios_metal.m I
 runtime/guest/darwin/VMIAMetal/*    I
@@ -167,6 +170,11 @@ runtime/host/darwin/launch.* BGI
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
 tests/elf-runtime/fixtures/darwin_sha256.c I
 runtime/third_party/mbedtls/vmia/mbedtls/mbedtls_config.h I
+tests/elf-runtime/fixtures/darwin_iokit_child.c I
+tests/elf-runtime/darwin_boot_storage.sh I
+tests/elf-runtime/darwin_abi_smoke.sh I
+tests/elf-runtime/darwin_desktop.py I
+tests/elf-runtime/test_darwin_desktop.py I
 tests/perf/darwin_ipc.c I
 tests/elf-runtime/fixtures/darwin_dispatch_read.* I
 tests/elf-runtime/fixtures/darwin_task_threads.* I
@@ -845,7 +853,8 @@ check_darwin_gpu_proxy() {
     VMIA_DARWIN_HOST_GPU=0 "$darwin_vm" run --engine shadow --egress deny --root /:ro \
         /bin/sh -c '"$1" & child=$!; "$1" && wait "$child"' check-gpu "$out/I.gpu-guest" &&
     python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --metal-only &&
-    python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --remote-metal --icon-first
+    python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --remote-metal --icon-first &&
+    python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --remote-metal --icon-first --auto-device
 }
 
 check_I() {
@@ -872,10 +881,18 @@ check_I() {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_volume_attrs.c" -framework CoreFoundation -o "$volume_test" &&
             volume_native=$(mktemp -d "$out/volume-native.XXXXXX") &&
             "$volume_test" "$(cd "$volume_native" && pwd -P)" &&
+            sh -n "$runtime/../tests/elf-runtime/darwin_boot_storage.sh" &&
+            sh -n "$runtime/../tests/elf-runtime/darwin_abi_smoke.sh" &&
+            python3 -B "$runtime/../tests/elf-runtime/test_darwin_desktop.py" &&
             sh "$runtime/tools/build_macos.sh" "$out/I.worker" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" --mount-ids &&
+            xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations "$runtime/../tests/elf-runtime/fixtures/darwin_iokit_child.c" \
+                -framework IOKit -framework CoreFoundation -framework IOSurface -o "$out/I.iokit" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.iokit" --storage &&
             volume_upper=$(mktemp -d "$out/volume-upper.XXXXXX") &&
             mkdir -p "$volume_upper/System" "$volume_upper/Users/vmia/Desktop" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --mount-ids &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" /Users/vmia/Desktop &&
             preboot=/System/Volumes/Preboot &&
             if [ -d "$preboot/Cryptexes" ]; then
@@ -927,6 +944,18 @@ check_I() {
             fi
         else
             printf '%s\n' '    HV recording test skipped (needs zig)'
+        fi
+        if ! python3 -B "$runtime/../tests/elf-runtime/test_darwin_hid_click.py" "$darwin_vm"; then
+            fail I "Darwin viewer click delivery"
+            return
+        fi
+        if ! python3 -B "$runtime/../tests/elf-runtime/test_ios_navigation.py"; then
+            fail I "iOS Settings navigation captures"
+            return
+        fi
+        if ! python3 -B "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --hid-only; then
+            fail I "iOS Settings viewport and edge swipe"
+            return
         fi
         if ! python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm"; then
             fail I "iOS Simulator framebuffer"

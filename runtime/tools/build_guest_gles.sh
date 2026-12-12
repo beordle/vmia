@@ -3,7 +3,7 @@
 # (libGLESv2.so.2 and libEGL.so.1) with zero libc dependency.
 #
 # Usage:
-#   sh runtime/tools/build_guest_gles.sh OUT_DIR [ARCH]
+#   sh runtime/tools/build_guest_gles.sh OUT_DIR [ARCH] [--strip-debug]
 #
 # ARCH is x86_64, aarch64, or all (default: all).
 # Output layout:
@@ -12,12 +12,13 @@
 set -eu
 
 if [ $# -lt 1 ]; then
-    echo "usage: $0 OUT_DIR [x86_64|aarch64|all]" >&2
+    echo "usage: $0 OUT_DIR [x86_64|aarch64|all] [--strip-debug]" >&2
     exit 2
 fi
 
 OUT_DIR="$1"
 ARCH="${2:-all}"
+strip_debug="${3:-}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 RUNTIME="$ROOT/runtime"
 . "$RUNTIME/tools/sources.sh"
@@ -33,6 +34,10 @@ build_one() {
     dir="$OUT_DIR/$arch"
     mkdir -p "$dir"
     CFLAGS="-target $target -shared -fPIC -nostdlib -fno-builtin -O2 -Wall -Wextra -Werror -I$RUNTIME -I$RUNTIME/guest/gles"
+    # The Wasm linker cannot strip debug paths from ELF libraries embedded as data.
+    if [ "$strip_debug" = "--strip-debug" ]; then
+        CFLAGS="$CFLAGS -g0 -Wl,--strip-debug"
+    fi
     # shellcheck disable=SC2086
     "$ZIG" cc $CFLAGS \
         -Wl,-soname,libGLESv2.so.2 -Wl,--no-undefined \

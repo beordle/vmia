@@ -377,12 +377,32 @@ CoreServices 获取卷信息时，先单独请求 `ATTR_VOL_CAPABILITIES`，再�
 目录或文件属性不能混在同一请求中，`FSOPT_PACK_INVAL_ATTRS` 要求同时请求
 `ATTR_CMN_RETURNED_ATTRS`。
 
+Foundation 原子写入前用 `FSOPT_NOFOLLOW` 查询对象类型、访问位、完整路径和
+`ATTR_FILE_LINKCOUNT`。路径与描述符入口都从 `KernelStat.nlink` 返回 32 位链接数，
+放在固定的通用字段之后、变长路径之前。目录不占用这个字段，返回属性集也不含此位。
+同一选择器查询尚未创建的文件时返回 ENOENT。先前在查找路径前就拒绝所有文件属性，
+iOS 26.1 的原子写入因此得到 ENOTSUP 和 NSCocoaErrorDomain 512。
+检查 I 的 `darwin_volume_attrs.c` 对照原生 macOS，分别验证新文件、已有文件、
+单独请求链接数的文件描述符、返回字段掩码以及目录布局。
+
 合并目录在 `KernelStat` 中另存最下层的设备号和完整 inode。Darwin 的
 `stat`、目录枚举、属性和卷标识使用这对值，普通文件仍用其所在层的标识。
 Linux 和内部目录缓存继续使用 overlay 匿名设备及带层号的 inode。
 这样即便根目录和下层的嵌套卷都经由同一个 overlay 打开，CarbonCore 的
 FileIDTree 也能按设备号区分两者。卷能力和标识查询不需要读取剩余空间，
 只有请求容量、块大小或文件计数时才额外调用文件系统的 `statfs`。
+
+部分虚拟文件系统在内部使用设备号零。Darwin 通过挂载点路径得到与
+`statfs` 一致的合成设备号，先赋值再对 `getfsstat` 去重，避免 `/dev`、
+`/proc` 等互相覆盖。路径查询在同一次解析中带回挂载点。描述符查询根据资源的
+`owns` 或 `describe_file` 确认挂载点，`binfmt_misc` 能描述目录、控制文件和规则。
+`ATTR_CMN_FSID` 的第二个字与挂载类型一致。这个转换仅用于 Darwin 返回值。
+
+检查 I 的 `--mount-ids` 分别在只读根和叠加层上核对挂载表、设备号与卷标识。
+`--storage` 用 `IOBSDNameMatching` 的顶层 `BSD Name` 属性查询虚拟磁盘，
+比较 IOMedia 注册表 ID，并排除不存在的名称。这项检查只覆盖设备匹配。
+嵌套设备能够按路径查询，仍不会自动加入显式挂载表。对已启动的来宾另行运行
+[存储和桌面检查](../DARWIN_HANDOFF.md)，确认登录和 Finder 行为。
 
 显式挂载使用来宾挂载表。根挂载内的对象若与根设备不同，沿解析后的来宾
 路径向上找设备号变化的位置，供 `statfs`、`fstatfs` 和卷属性共用。卷根返回

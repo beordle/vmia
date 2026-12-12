@@ -1,0 +1,99 @@
+"""Exercise the desktop probe without starting a guest."""
+from pathlib import Path
+from types import SimpleNamespace
+import subprocess
+import unittest
+from unittest.mock import patch
+
+import darwin_desktop as desktop
+
+
+LOGIN = "(system/com.apple.loginwindow.DEF [7]) <Notice>: Successfully spawned loginwindow[7] because ipc"
+
+AGENT = ("(system/com.apple.security.agent.login.ABC [17]) <Notice>: "
+         "Successfully spawned SecurityAgent[17] because ipc")
+
+
+class DesktopTests(unittest.TestCase):
+    def test_login_label(self):
+        self.assertEqual(desktop.spawned_service(AGENT, "com.apple.security.agent.login", "SecurityAgent"),
+                         "system/com.apple.security.agent.login.ABC")
+        with self.assertRaises(RuntimeError):
+            desktop.spawned_service(LOGIN, "com.apple.security.agent.login", "SecurityAgent")
+
+    def test_latest_loginwindow(self):
+        history = "\n".join([LOGIN, LOGIN.replace("DEF", "NEW"), LOGIN.replace("Successfully", "Never")])
+        self.assertEqual(desktop.spawned_service(history, "com.apple.loginwindow", "loginwindow"),
+                         "system/com.apple.loginwindow.NEW")
+
+    def test_restarted_service(self):
+        with self.assertRaisesRegex(RuntimeError, "started 2 times"):
+            desktop.service_pid("\tstate = running\n\tpid = 13\n\truns = 2\n", "opendirectoryd")
+
+    def test_first_directory_failure_before_login(self):
+        history = ("(system/com.apple.opendirectoryd [73]) <Notice>: exited due to SIGSEGV, ran for 0ms\n"
+                   "(system/com.apple.opendirectoryd [3229]) <Notice>: exited due to exit(133), ran for 0ms")
+        with self.assertRaisesRegex(RuntimeError, "opendirectoryd exited due to SIGSEGV"):
+            desktop.check_service_exits(history, 501)
+        with self.assertRaisesRegex(RuntimeError, r"exit\(133\)"):
+            desktop.check_service_exits(history.splitlines()[1], 501)
+
+    def test_filter_guest_service_exits(self):
+        desktop.check_service_exits("(gui/502/com.apple.Finder [7]) exited due to SIGSEGV", 501)
+        desktop.check_service_exits("(system/com.apple.loginwindow.X [7]) exited due to exit(0)", 501)
+        with self.assertRaisesRegex(RuntimeError, "loginwindow.X exited due to SIGABRT"):
+            desktop.check_service_exits("(system/com.apple.loginwindow.X [7]) exited due to SIGABRT", 501)
+
+    def test_black_and_cursor_frames(self):
+        for pixels in (0, 66):
+            with self.assertRaises(RuntimeError):
+                desktop.check_frame(f"frame serial=1 1280x720 stride=5120 nonblack={pixels}")
+
+    def run_probe(self, second_finder=23, open_status=0, gui_status=0, stage="desktop"):
+        args = SimpleNamespace(vm="vmia", control=Path("control"), upper=Path("upper"), stage=stage,
+                               uid=501, gid=20, folder="/Users/vmia", timeout=2, observe=1, frame=Path("frame"))
+        pids = iter([1, 2, 7, 17] * 2 if stage == "login" else [1, 2, 7, 23, 24, 1, 2, 7, second_finder, 24])
+        calls = []
+
+        def guest(cmd, **kwargs):
+            calls.append(cmd)
+            if gui_status and "gui/501/com.apple.Finder" in cmd:
+                return subprocess.CompletedProcess(cmd, gui_status, "Could not print domain")
+            if "/usr/bin/open" in cmd:
+                return subprocess.CompletedProcess(cmd, open_status, "")
+            if cmd[1] == "trace-darwin":
+                return subprocess.CompletedProcess(cmd, 0, "1280x720 stride=5120 nonblack=921557")
+            return subprocess.CompletedProcess(cmd, 0, f"\tpid = {next(pids)}\n\tstate = running\n")
+
+        with patch.object(Path, "is_socket", return_value=True), patch.object(Path, "read_text", return_value=LOGIN + "\n" + AGENT), \
+             patch.object(desktop.time, "sleep"), patch.object(subprocess, "run", side_effect=guest), patch("builtins.print"):
+            desktop.check(args)
+        return calls
+
+    def test_desktop_requires_gui_and_open(self):
+        calls = self.run_probe()
+        self.assertIn("system/com.apple.loginwindow.DEF", calls[2])
+        self.assertIn("gui/501/com.apple.Finder", calls[3])
+        self.assertIn("gui/501/com.apple.Dock.agent", calls[4])
+        self.assertIn("/usr/bin/open", calls[5])
+        self.assertEqual(calls[-1][1:3], ["trace-darwin", "screen"])
+        with self.assertRaisesRegex(RuntimeError, "exited 1"):
+            self.run_probe(open_status=1)
+
+    def test_missing_gui_domain(self):
+        with self.assertRaisesRegex(RuntimeError, "gui/501/com.apple.Finder exited 125"):
+            self.run_probe(gui_status=125)
+
+    def test_login_probe(self):
+        calls = self.run_probe(stage="login")
+        self.assertEqual(calls[3][-1], "system/com.apple.security.agent.login.ABC")
+        self.assertEqual(calls[:4], calls[4:8])
+        self.assertEqual(calls[8][1], "trace-darwin")
+
+    def test_finder_relaunch(self):
+        with self.assertRaisesRegex(RuntimeError, "Finder restarted"):
+            self.run_probe(second_finder=25)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,121 @@
+"""Offline regression tests for the two Settings round trips."""
+import contextlib
+import io
+import struct
+import unittest
+
+from ios_navigation import check, measure
+
+
+def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False, search=False):
+    # Minimal BMP with marks in the title and label regions. No Apple assets
+    # or simulator installation required. Coordinates are viewer pixels.
+    pixels = bytearray(b"\xff" * (1280 * 720 * 3))
+    header = bytearray(54)
+    struct.pack_into("<2sI4xIIiiHHI", header, 0, b"BM", 54 + len(pixels), 54, 40,
+                     1280, 720 if bottom_up else -720, 1, 24, 0)
+
+    def mark(x, y, width, height, value=0):
+        for line in range(y, y + height):
+            row = 719 - line if bottom_up else line
+            start = (row * 1280 + x) * 3
+            pixels[start:start + width * 3] = bytes([value]) * width * 3
+
+    if general:
+        mark(502, 160, 62, 10)
+        for y in (315, 359, 403, 479, 523, 567, 611):
+            mark(536, y, 85, 9)
+        if button:
+            mark(501, 32, 4, 14)
+    else:
+        mark(490, 72, 115, 12)
+        for y in (235, 279, 323, 367, 411, 455, 499, 572):
+            mark(536, y - 4, 85, 9)
+            if y == 323 and faint_siri:
+                mark(500, y - 11, 23, 23, 235)
+                mark(504, y - 6, 12, 12, 255)
+                continue
+            mark(500, y - 11, 23, 23, 222)
+            if icons:
+                mark(504, y - 6, 12, 12, 64)
+    if search:
+        mark(515, 670, 5, 8, 150)
+        mark(540, 671, 20, 5, 150)
+        mark(752, 670, 6, 6, 150)
+    return measure(header + pixels, "fixture")
+
+
+class SettingsNavigationTest(unittest.TestCase):
+    def setUp(self):
+        self.root = frame(False)
+        self.general = frame(True)
+        self.frames = [self.root, self.general, frame(False, bottom_up=True), self.general, self.root]
+
+    def compare(self, **options):
+        with contextlib.redirect_stdout(io.StringIO()):
+            check(self.frames, **options)
+
+    def test_two_returns(self):
+        self.compare(require_icons=True, require_back_button=True)
+
+    def test_late_icons_do_not_change_page_identity(self):
+        self.frames[0] = frame(False, icons=False)
+        self.compare()
+        with self.assertRaisesRegex(ValueError, "start: 8/8 Settings icons"):
+            self.compare(require_icons=True)
+
+    def test_faint_catalog_icon_after_second_return(self):
+        self.frames[4] = frame(False, faint_siri=True)
+        self.assertEqual(self.frames[4].missing, ["Apple Intelligence & Siri"])
+        self.compare(require_back_button=True)
+        with self.assertRaisesRegex(ValueError, "back 2: 1/8 Settings icons"):
+            self.compare(require_icons=True)
+
+    def test_second_return_stuck_even_when_button_missing(self):
+        self.frames[3] = self.frames[4] = frame(True, button=False)
+        with self.assertRaises(ValueError) as result:
+            self.compare(require_back_button=True)
+        self.assertIn("open 2: blank back button", str(result.exception))
+        self.assertIn("back 2: expected Settings, observed General", str(result.exception))
+
+    def test_search_dismissal_does_not_count_as_return(self):
+        self.frames[3] = frame(True, search=True, bottom_up=True)
+        self.frames[4] = self.general
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaisesRegex(
+                ValueError, "back 2: expected Settings, observed General"):
+            check(self.frames)
+        self.assertIn("open 2: Search is visible over General", output.getvalue())
+        self.assertIn("back 2: Search disappeared but General remained", output.getvalue())
+        self.assertNotIn("open 1: Search", output.getvalue())
+        self.frames[4] = self.root
+        self.compare()
+
+    def test_swipe_recovery_does_not_hide_second_tap_failure(self):
+        self.frames[4] = self.general
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaisesRegex(
+                ValueError, "back 2: expected Settings, observed General"):
+            check(self.frames, after_swipe=self.root)
+        self.assertIn("swipe restored Settings after the failed tap", output.getvalue())
+        with self.assertRaises(ValueError) as result:
+            self.compare(after_swipe=self.general)
+        self.assertIn("back 2: expected Settings", str(result.exception))
+        self.assertIn("swipe: expected Settings", str(result.exception))
+
+    def test_extra_swipe_requires_failed_tap(self):
+        with self.assertRaisesRegex(ValueError, "swipe requires a separate failed tap"):
+            self.compare(after_swipe=self.root)
+
+    def test_reversed_references(self):
+        with self.assertRaisesRegex(ValueError, "start: expected Settings"):
+            self.frames = [self.general, self.root, self.general, self.root, self.general]
+            self.compare()
+
+    def test_truncated_image(self):
+        with self.assertRaisesRegex(ValueError, "incomplete BMP"):
+            measure(b"BM", "truncated")
+
+
+if __name__ == "__main__":
+    unittest.main()

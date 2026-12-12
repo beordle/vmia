@@ -78,10 +78,18 @@ static void test_vfs(void) {
     GuestFdResource reg = {0}, st = {0}, rule = {0};
     KernelOpened opened = {0};
 
+    char path[64] = {0};
+    CHECK_EQ(kernel_binfmt_fs_ops.open(&bm, (KernelFsNode){0}, "", 0, 0, NULL, &opened), 0);
+    CHECK_EQ(kernel_binfmt_fs_ops.describe_file(&bm, &opened.resource, path, sizeof(path)), 0);
+    CHECK(!strcmp(path, "/"));
+    kernel_opened_release(&opened);
+
     // register is write-only.
     CHECK_EQ(kernel_binfmt_fs_ops.open(&bm, (KernelFsNode){0}, "register", 0 /* O_RDONLY */, 0, NULL, &opened), -LINUX_EACCES);
     CHECK_EQ(kernel_binfmt_fs_ops.open(&bm, (KernelFsNode){0}, "register", 1 /* O_WRONLY */, 0, NULL, &opened), 0);
     reg = opened.resource;
+    CHECK_EQ(kernel_binfmt_fs_ops.describe_file(&bm, &reg, path, sizeof(path)), 0);
+    CHECK(!strcmp(path, "/register"));
     const char *spec = ":WinePE:M::MZ::/usr/bin/wine:P\n";
     CHECK_EQ(reg.ops->write(reg.metadata, spec, strlen(spec), 1), (int64_t)strlen(spec));
     reg.ops->close(reg.metadata);
@@ -89,6 +97,8 @@ static void test_vfs(void) {
     // Read back status and WinePE entry.
     CHECK_EQ(kernel_binfmt_fs_ops.open(&bm, (KernelFsNode){0}, "status", 0, 0, NULL, &opened), 0);
     st = opened.resource;
+    CHECK_EQ(kernel_binfmt_fs_ops.describe_file(&bm, &st, path, sizeof(path)), 0);
+    CHECK(!strcmp(path, "/status"));
     char buf[256];
     int64_t n = st.ops->read(st.metadata, buf, sizeof(buf) - 1, 0);
     CHECK(n > 0);
@@ -98,12 +108,15 @@ static void test_vfs(void) {
 
     CHECK_EQ(kernel_binfmt_fs_ops.open(&bm, (KernelFsNode){0}, "WinePE", 2 /* O_RDWR */, 0, NULL, &opened), 0);
     rule = opened.resource;
+    CHECK_EQ(kernel_binfmt_fs_ops.describe_file(&bm, &rule, path, sizeof(path)), 0);
+    CHECK(!strcmp(path, "/WinePE"));
     n = rule.ops->read(rule.metadata, buf, sizeof(buf) - 1, 0);
     CHECK(n > 0);
     buf[n > 0 ? n : 0] = '\0';
     CHECK(strstr(buf, "enabled\ninterpreter /usr/bin/wine\nflags: P\noffset 0\nmagic 4d5a\n") != NULL);
     // Delete rule via VFS write "-1".
     CHECK_EQ(rule.ops->write(rule.metadata, "-1\n", 3, 2), 3);
+    CHECK_EQ(kernel_binfmt_fs_ops.describe_file(&bm, &rule, path, 2), -LINUX_ENAMETOOLONG);
     rule.ops->close(rule.metadata);
 
     KernelStat ks;

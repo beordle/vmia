@@ -46,6 +46,44 @@ static int check_mount_status(const char *path, uint32_t expected) {
            result.type != 2 || result.mount != expected;
 }
 
+// Foundation asks for this set before it atomically replaces a cache file.
+// Rejecting the file selector even on an absent path prevents first writes.
+static int check_file_links(void) {
+    const char path[] = "/bin/ls";
+    struct attrlist request = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_OBJTYPE | ATTR_CMN_ACCESSMASK | ATTR_CMN_FULLPATH,
+        .fileattr = ATTR_FILE_LINKCOUNT,
+    };
+    struct {
+        uint32_t size, type, mode;
+        attrreference_t path;
+        uint32_t links;
+        char bytes[1024];
+    } reply = {0};
+    if (!getattrlist("/bin/vmia-missing-cache-entry", &request, &reply, sizeof(reply), FSOPT_NOFOLLOW) ||
+        errno != ENOENT) return 1;
+    struct stat st;
+    if (lstat(path, &st) || getattrlist(path, &request, &reply, sizeof(reply), FSOPT_NOFOLLOW) ||
+        reply.type != 1 || reply.mode != st.st_mode || reply.links != st.st_nlink ||
+        reply.path.attr_dataoffset != sizeof(attrreference_t) + sizeof(uint32_t) ||
+        reply.path.attr_length != sizeof(path) || memcmp(reply.bytes, path, sizeof(path))) return 2;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 3;
+    request.commonattr = 0;
+    struct { uint32_t size, links; } only = {0};
+    int error = fgetattrlist(fd, &request, &only, sizeof(only), 0);
+    close(fd);
+    if (error || only.size != sizeof(only) || only.links != st.st_nlink) return 4;
+    request.commonattr = ATTR_CMN_RETURNED_ATTRS;
+    struct { uint32_t size; attribute_set_t set; uint32_t links; } selected = {0};
+    if (getattrlist(path, &request, &selected, sizeof(selected), 0) ||
+        selected.set.fileattr != ATTR_FILE_LINKCOUNT || selected.links != st.st_nlink) return 5;
+    if (getattrlist("/", &request, &selected, sizeof(selected), 0) ||
+        selected.set.fileattr || selected.size != sizeof(uint32_t) + sizeof(attribute_set_t)) return 6;
+    return 0;
+}
+
 static int check_capabilities(void) {
     struct attrlist request = {.bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_CAPABILITIES};
     struct { uint32_t size; vol_capabilities_attr_t caps; } reply = {0};
@@ -250,9 +288,52 @@ static int check_descendant(const char *name, const char *root) {
            strcmp(by_name.f_mntonname, root) || strcmp(by_fd.f_mntonname, root);
 }
 
+// CoreServices looks up volume metadata by the fsid returned by getfsstat.
+static int check_mount_ids(void) {
+    struct statfs mounts[32];
+    int count = getfsstat(mounts, sizeof(mounts), MNT_NOWAIT);
+    if (count <= 0 || count != getfsstat(NULL, 0, MNT_NOWAIT)) return 1;
+    int devfs = 0, procfs = 0;
+    int failed = 0;
+    for (int i = 0; i < count; ++i) {
+        const char *path = mounts[i].f_mntonname;
+        devfs |= !strcmp(path, "/dev");
+        procfs |= !strcmp(path, "/proc");
+        struct stat st;
+        for (int j = 0; j < i; ++j) {
+            if (mounts[i].f_fsid.val[0] == mounts[j].f_fsid.val[0]) return 2;
+        }
+        struct attrlist request = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FSID};
+        struct { uint32_t size; fsid_t id; } reply = {0};
+        struct statfs fs;
+        int fd = open(path, O_RDONLY | O_DIRECTORY);
+        if (fd < 0 || fstat(fd, &st) || st.st_dev != mounts[i].f_fsid.val[0] ||
+            fstatfs(fd, &fs) || fgetattrlist(fd, &request, &reply, sizeof(reply), 0) ||
+            reply.size != sizeof(reply) || memcmp(&reply.id, &fs.f_fsid, sizeof(fsid_t)) ||
+            memcmp(&reply.id, &mounts[i].f_fsid, sizeof(fsid_t))) {
+            fprintf(stderr, "Inconsistent descriptor volume identity at %s\n", path);
+            failed = 1;
+        }
+        if (fd >= 0) close(fd);
+        if (stat(path, &st) || st.st_dev != mounts[i].f_fsid.val[0] ||
+            statfs(path, &fs) || getattrlist(path, &request, &reply, sizeof(reply), 0) ||
+            reply.size != sizeof(reply) || memcmp(&reply.id, &fs.f_fsid, sizeof(fsid_t)) ||
+            memcmp(&reply.id, &mounts[i].f_fsid, sizeof(fsid_t))) {
+            fprintf(stderr, "Inconsistent mounted volume identity at %s\n", path);
+            failed = 1;
+        }
+    }
+    if (!devfs || !procfs) {
+        fputs("Synthetic mounts missing from getfsstat\n", stderr);
+        return 3;
+    }
+    return failed;
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--descendant"))
         return check_descendant(argv[2], argv[3]);
+    if (argc == 2 && !strcmp(argv[1], "--mount-ids")) return check_mount_ids();
     // Give the private directory an explicit guest owner. The two hosts
     // can map an unmarked directory to different default identities.
     if (argc == 2 && !strcmp(argv[1], "--set-owner")) {
@@ -285,6 +366,11 @@ int main(int argc, char **argv) {
         return 14;
     }
     if (argc == 2 && (check_mount_status(argv[1], 0) || check_directory_url(argv[1], "/"))) return 12;
+    int link_error = check_file_links();
+    if (link_error) {
+        fprintf(stderr, "File link attribute case %d failed\n", link_error);
+        return 15;
+    }
     if (check_path_resolution()) {
         fputs("Incorrect attribute path resolution\n", stderr);
         return 13;

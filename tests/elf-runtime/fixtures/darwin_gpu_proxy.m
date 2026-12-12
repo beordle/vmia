@@ -83,11 +83,43 @@ static int check_surface_blits(KernelGpuContext *context, int fd, unsigned char 
     return failed;
 }
 
+// The broker may hand off a socket before the Metal device and queue exist.
+// A closed peer or an incomplete capability reply must not publish a device.
+static int check_startup(const KernelGpuBackend *proxy) {
+    enum { CLOSED, ERROR_REPLY, SHORT_REPLY, WRONG_VERSION, ZERO_LIMITS };
+    for (int mode = CLOSED; mode <= ZERO_LIMITS; ++mode) {
+        int pair[2];
+        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+        if (mode != CLOSED) {
+            VmiaGpuCaps caps = {.protocol_version = VMIA_GPU_PROTOCOL_VERSION};
+            if (mode != ZERO_LIMITS) {
+                caps.max_threads_per_threadgroup = 1024;
+                caps.max_texture_dimension_2d = 16384;
+            }
+            if (mode == WRONG_VERSION) ++caps.protocol_version;
+            GpuIpcResp reply = {.magic = GPU_IPC_MAGIC, .payload_len = sizeof(caps)};
+            if (mode == ERROR_REPLY) reply.status = -1;
+            if (mode == SHORT_REPLY) reply.payload_len = sizeof(caps.protocol_version);
+            CHECK(write(pair[0], &reply, sizeof(reply)) == sizeof(reply));
+            CHECK(write(pair[0], &caps, reply.payload_len) == reply.payload_len);
+            CHECK(!shutdown(pair[0], SHUT_WR));
+        } else {
+            close(pair[0]);
+        }
+        endpoint = pair[1];
+        CHECK(!proxy->context_create());
+        CHECK(endpoint == -1);
+        if (mode != CLOSED) close(pair[0]);
+    }
+    return 0;
+}
+
 int main(void) {
     alarm(20);
     const KernelGpuBackend *proxy = &darwin_host_gpu_proxy_backend;
     // An attached worker that cannot connect must never create its own device.
     CHECK(!proxy->context_create());
+    CHECK(!check_startup(proxy));
     @autoreleasepool {
         if (!MTLCopyAllDevices().count) {
             puts("Darwin GPU proxy: connection failure passed, Metal readback and guest skipped (no device)");
@@ -107,6 +139,7 @@ int main(void) {
     VmiaGpuCaps caps = {0};
     proxy->get_caps(ctx, &caps);
     CHECK(caps.protocol_version == VMIA_GPU_PROTOCOL_VERSION);
+    CHECK(caps.max_threads_per_threadgroup && caps.max_texture_dimension_2d);
     size_t page = (size_t)getpagesize();
     uint64_t size = 0;
     int fd = -1;

@@ -1,0 +1,160 @@
+"""Check five settled Settings captures from the 1280x720 Simulator viewer on macOS."""
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+
+SETTINGS = {"General": 235, "Accessibility": 279, "Apple Intelligence & Siri": 323,
+            "Camera": 367, "Home Screen & App Library": 411, "Search": 455,
+            "StandBy": 499, "Screen Time": 572}
+GENERAL = {"About": 318, "Screen Capture": 362, "Local Capture": 406, "AutoFill & Passwords": 482,
+           "Dictionary": 526, "Fonts": 570, "Keyboard": 614, "Language & Region": 658}
+
+
+@dataclass
+class Frame:
+    pixels: bytes
+    page: str
+    missing: list
+    back_detail: bool
+    search_visible: bool
+
+
+def decode(png, bmp):
+    # sips decodes the PNG without requiring a third-party image library.
+    subprocess.run(["sips", "-s", "format", "bmp", png, "--out", bmp],
+                   stdout=subprocess.DEVNULL, check=True)
+    return bmp.read_bytes()
+
+
+def capture(png, bmp):
+    return measure(decode(png, bmp), png)
+
+
+def viewer_patch(data, name):
+    if len(data) < 54:
+        raise ValueError(f"{name}: incomplete BMP")
+    offset, _, width, height, planes, bits, compression = struct.unpack_from("<IIiiHHI", data, 10)
+    if (data[:2] != b"BM" or (width, abs(height), planes, bits, compression) != (1280, 720, 1, 24, 0)
+            or offset < 54 or len(data) < offset + 720 * 1280 * 3):
+        raise ValueError(f"{name}: expected a 1280x720 viewer capture")
+
+    def patch(x, y, w, h):
+        rows = bytearray()
+        for line in range(y, y + h):
+            start = offset + ((line if height < 0 else 719 - line) * width + x) * 3
+            rows.extend(data[start:start + 3 * w])
+        return rows
+
+    return patch
+
+
+def measure(data, name):
+    patch = viewer_patch(data, name)
+
+    def ink(*region):
+        return sum(v < 120 for v in patch(*region)[1::3])
+
+    def detail(*region):
+        # Exclude rounded corners and ignore a few outliers in each channel.
+        pixels = patch(*region)
+        for channel in range(3):
+            values = sorted(pixels[channel::3])
+            if values[-12] - values[11] >= 40:
+                return True
+        return False
+
+    # Page identity must be independent of icon loading. Use title and row
+    # text locations in the default English light-mode layout.
+    title = ink(488, 66, 126, 24)
+    if title > 350 and ink(534, 224, 58, 22) > 60:
+        page, slots = "Settings", SETTINGS
+    elif title < 100 and ink(501, 154, 79, 20) > 150 and ink(534, 349, 122, 24) > 120:
+        page, slots = "General", GENERAL
+    else:
+        page, slots = "unknown", {}
+    missing = [label for label, center in slots.items() if not detail(502, center - 9, 18, 18)]
+    # Keep the heading and the label column. Omit the header artwork, list
+    # icons, status bar and search field, which can all update independently.
+    pixels = patch(482, 65, 315, 25)[1::3] + patch(534, 154, 263, 481)[1::3]
+    if sum(v > 225 for v in pixels) < len(pixels) * 0.8 or sum(v < 100 for v in pixels) < 500:
+        page = "unknown"
+    # Search can remain over General after the second push. Check the
+    # label and both glyphs independently of the title and list identity.
+    def search_ink(*region):
+        return sum(v < 190 for v in patch(*region)[1::3])
+
+    search = (search_ink(536, 670, 48, 13) >= 70 and search_ink(514, 670, 17, 14) >= 20
+              and search_ink(750, 668, 15, 17) >= 25)
+    return Frame(bytes(pixels), page, missing, detail(485, 26, 37, 30), search)
+
+
+def difference(a, b):
+    return sum(abs(x - y) > 32 for x, y in zip(a.pixels, b.pixels))
+
+
+def check(frames, require_icons=False, require_back_button=False, after_swipe=None):
+    root, general, back, general2, back2 = frames
+    separation = difference(root, general)
+    failures = []
+    for step, frame, page, reference in (("start", root, "Settings", root),
+                                          ("open 1", general, "General", general),
+                                          ("back 1", back, "Settings", root),
+                                          ("open 2", general2, "General", general),
+                                          ("back 2", back2, "Settings", root)):
+        changed = difference(frame, reference)
+        print(f"{step}: {frame.page}, {changed} changed text-area pixels")
+        if frame.page != page or changed > separation // 4:
+            failures.append(f"{step}: expected {page}, observed {frame.page} ({changed} pixels changed)")
+            continue
+        if frame.missing:
+            print(f"  blank or low-detail icons: {', '.join(frame.missing)}")
+            if require_icons and page == "Settings":
+                failures.append(f"{step}: {len(frame.missing)}/8 Settings icons lack detail")
+        else:
+            print("  all eight icon slots have detail")
+        if page == "General" and not frame.back_detail:
+            print("  back button area lacks detail")
+            if require_back_button:
+                failures.append(f"{step}: blank back button area")
+    for number, opened, returned in ((1, general, back), (2, general2, back2)):
+        if opened.page == "General" and opened.search_visible:
+            print(f"open {number}: Search is visible over General")
+            if returned.page == "General" and not returned.search_visible:
+                print(f"back {number}: Search disappeared but General remained")
+    if after_swipe is not None:
+        # A subsequent swipe cannot turn a failed back button into a pass.
+        changed = difference(after_swipe, root)
+        print(f"after swipe: {after_swipe.page}, {changed} changed text-area pixels")
+        if back2.page != "General":
+            failures.append("swipe requires a separate failed tap capture on General")
+        elif after_swipe.page != "Settings" or changed > separation // 4:
+            failures.append(f"swipe: expected Settings, observed {after_swipe.page}")
+        else:
+            print("swipe restored Settings after the failed tap")
+    if separation < 3000:
+        failures.append("first open did not produce a distinct General page")
+    if failures:
+        raise ValueError("\n".join(failures))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("settings", "general", "back", "general2", "back2"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--require-icons", action="store_true", help="also reject blank Settings icon slots")
+    parser.add_argument("--require-back-button", action="store_true", help="also reject blank back button areas")
+    parser.add_argument("--after-swipe", type=Path,
+                        help="optional separate capture after a failed second tap and a left-edge swipe")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            paths = (args.settings, args.general, args.back, args.general2, args.back2)
+            frames = [capture(path, Path(folder) / f"{i}.bmp") for i, path in enumerate(paths)]
+            swiped = capture(args.after_swipe, Path(folder) / "swipe.bmp") if args.after_swipe else None
+            check(frames, args.require_icons, args.require_back_button, swiped)
+        except ValueError as error:
+            parser.error(str(error))

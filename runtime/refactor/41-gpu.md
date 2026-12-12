@@ -260,3 +260,82 @@ sh tests/elf-runtime/darwin_boot_metal.sh "$out/vmia" "$upper" "$control"
 ```
 
 该测试只验证设备发现。桌面验收还需要核对用户会话、Finder 与 Dock 的存活情况和实际帧缓冲。
+
+### 7.7 模拟器自动发现虚拟 Metal 设备
+
+iOS 26.1（23B86）精简启动时，SpringBoard 和 backboardd 都请求了
+`com.apple.metal.simulator` 及对应的进程专用服务。客体没有这些宿主服务。
+同一环境下，省略显式注册的客户端从 `MTLCreateSystemDefaultDevice` 得到 nil。
+7.4 的显式注册用例无法检测这个问题。
+
+`boot-ios --metal` 是实验选项。它将 RuntimeRoot 和配套程序只读挂载到客体的
+`/ios` 和 `/ios/VMIA`，把构建目录中的驱动挂到该根下的
+`System/Library/PrivateFrameworks/MTLSimDriver.framework`。较短的根路径使驱动挂载点
+不超过 63 字节。驱动是签名的 VMIASimMetal 的副本。原版模拟器和共享缓存保持不变。
+切换模式时请使用独立的测试数据目录，避免复用指向不同根路径的应用注册记录。
+默认启动继续使用 7.4 描述的系统驱动。本选项需要同时构建 VMIASurfaceRemote。
+
+Metal 调用驱动的 `MTLCreateSimulatorDevice`，驱动只打开 IOAccelVMIA，返回设备给
+Metal 自己登记。工厂不能递归查询默认设备。SpringBoard 可在 Objective-C 的
+`+load` 期间触发加载，此时驱动的 `+load` 尚未运行。工厂在返回设备前显式执行
+可重复的协议注册，否则 `MTLAddDevice` 会因设备不符合 MTLDeviceSPI 而中止。
+启用选项时为模拟器的 Child 和 ChildDefaults 写入 `CI_ENABLE_METAL_DAG=0`，
+让 Core Image 从源码编译内核。驱动尚未实现函数拼接。
+
+```sh
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only --icon-first --auto-device
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --remote-metal --icon-first --auto-device
+```
+
+第二条纳入检查 I。客户端从自身的 `+load` 请求设备，在 main 中复查对象身份、
+设备类和 MTLDeviceSPI，再核对齿轮、返回箭头和重复齿轮的像素。自动发现路径不调用
+`vmia_sim_metal_register`。这些检查独立于桌面和实际的图标服务进程。
+
+### 7.8 IOSurface 通知与命令完成
+
+本机 23B86 的 arm64 模拟器 IOSurface 中，`IOSurfaceClientSetSurfaceNotify` 和
+`IOSurfaceClientRemoveSurfaceNotify` 直接返回 `0xe00002c7`（不支持）。注册失败时
+框架自身打印错误。该调用不会进入 VMIA 的远程服务，不能通过修改服务端通知处理来纠正。
+保留原始错误，独立检查它出现后共享像素是否可见。
+
+`ios_metal.m` 在图标测试后，用同一块 64×64 BGRA8 IOSurface 连续完成红色、绿色两次清屏。
+每次都在命令缓冲的完成回调内检查状态、只读锁定表面并核对全部 4096 个像素。
+只有读回第一帧后才提交第二帧。这里验证命令完成与像素可见性，未实现 IOSurface 通知。
+
+### 7.9 设置首页的图标资源与缓存
+
+第 7.7 节的 `--auto-device` 用例在 iOS 26.1 上还会读取系统
+`MobileCoreTypes.bundle` 中的类型声明。通用、辅助功能、相机、主屏幕、搜索、
+待机显示和屏幕使用时间使用各自的 `ISGraphicIconConfiguration`。Apple Intelligence
+与 Siri 使用类型声明指定的分层图标，从同一目录的 `Assets.car` 加载。
+
+客户端读回八张 64×64 的位图，要求内容互异。取中央 48×48 区域检查不透明像素数
+和水平相邻像素的颜色变化，避免把圆角边框和纯色占位当成图案。七个符号图标还要求
+足够的绿色通道跨度，辅助功能和屏幕使用时间检查彩色像素。
+
+23B86 的分层图标在两个用例中有明显差异。独立客户端使用空的 XPC 引导端口和
+模拟表面，在中央区域测得绿色通道 235–255，彩色像素为 0。保留低对比度警告。
+由 launchd 启动、带远程 IOSurface 服务的客户端连续两次测得 64–255 和 1247 个
+彩色像素。远程测试要求该图标的绿色通道跨度至少为 40，彩色像素超过 256 个，
+仅有白色轮廓会失败。两组配置有多处差异，尚未隔离影响颜色的具体条件。
+资源测试通过仍需按[显示验收](40-display.md) 检查实际列表的图标和两次返回。
+
+客户端也在临时目录中用 Foundation 原子写入两版不同的二进制属性列表，每次读回
+并核对内容。首次创建和覆盖已有文件会触发不同的文件属性查询，见
+[文件系统](03-files.md)。此用例不启动桌面，也不验证图标服务进程的缓存命中。
+
+### 7.10 虚拟 Metal 设备初始化
+
+代理得到套接字时，服务端线程可能刚启动。服务端必须先创建 Metal 上下文和资源表，
+任一失败就关闭连接。代理在 `IOServiceOpen` 返回前请求一次设备能力，检查响应状态、
+长度、协议版本、线程组上限和二维纹理上限。只有成功后才保存本连接的能力并提供设备。
+失败时关闭连接，不切换到其他执行模式。
+
+原服务端自行填充能力，省略了最大线程组大小和二维纹理上限。现在服务端与独立运行的
+设备都用 `VMIA_GPU_OP_GET_CAPS`，由同一处填写虚拟设备的限制，代理连接继续保留其
+原有注册表编号。驱动分别报告服务查找、打开和能力查询失败。
+
+检查 I 的 `darwin_gpu_proxy.m` 覆盖对端关闭、错误响应、短响应、版本不匹配、上限为零，
+再用真实 Metal 队列检查设备能力和像素读回。`darwin_gpu_guest.c` 从客户进程复查上限。
+`ios_metal.m` 分开检查 `+load` 和 main 得到的设备、对象身份和最大线程组宽度。
+这些检查不能确定此前一次设备获取失败时在哪个阶段返回了空对象，也不代表设置页已完成合成。

@@ -134,8 +134,8 @@ int kernel_file_stat(const GuestFileDescription *file, KernelStat *out);
 // As stat_at, with a writable path buffer for whole-path retries. Optionally return
 // the absolute name reached by the same walk (including symlink resolution).
 int kernel_files_stat_named(KernelFiles *files, int dirfd, char name[KERNEL_PATH_MAX], unsigned flags,
-                            KernelStat *out, char *absolute, size_t capacity);
+                            KernelStat *out, const KernelMount **mount, char *absolute, size_t capacity);
 int kernel_files_stat_at(KernelFiles *files, const GuestMemory *memory, int dirfd, uint64_t address,
-                         unsigned flags, KernelStat *out);
+                         unsigned flags, KernelStat *out, const KernelMount **mount);
 
 #endif

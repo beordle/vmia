@@ -21,6 +21,7 @@ int main(void) {
     size_t size = sizeof(caps);
     CHECK(!IOConnectCallStructMethod(device, VMIA_GPU_OP_GET_CAPS, NULL, 0, &caps, &size));
     CHECK(size == sizeof(caps) && caps.protocol_version == VMIA_GPU_PROTOCOL_VERSION);
+    CHECK(caps.max_threads_per_threadgroup && caps.max_texture_dimension_2d);
     size_t page = (size_t)getpagesize();
     uint64_t request[] = {page, 0, 0}, buffer[2] = {0};
     uint32_t count = 2;

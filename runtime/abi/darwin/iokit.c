@@ -432,7 +432,9 @@ int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match, 
         else if (!strcmp(key, "IOResourceMatch")) output = match->resource;
         else if (!strcmp(key, "IONameMatch")) output = match->name;
         if (!output) {
-            if (flat_properties) {
+            // IOBSDNameMatching emits a top-level BSD Name property, without
+            // an IOPropertyMatch dictionary or an IOProviderClass constraint.
+            if (flat_properties || !strcmp(key, "BSD Name")) {
                 const uint8_t *saved_bytes = bytes;
                 size_t saved_size = size;
                 if (read_prop_match_value(&bytes, &size, key, i + 1 == count, match)) continue;

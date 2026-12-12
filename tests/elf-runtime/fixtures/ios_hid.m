@@ -11,9 +11,22 @@
 
 static CFTypeRef touchscreen;
 static dispatch_semaphore_t released;
-static unsigned gesture, samples;
-static double previousX;
+static _Atomic unsigned gesture;
+static unsigned samples;
+enum { edgeGesture = 3 + 3 * 4, expectedGestures = edgeGesture + 1 };
 static bool valid = true;
+
+// Independent expected geometry in the 1280x720 viewer. The small framebuffer
+// client and the default Settings screen have different pillarboxes.
+#if VMIA_TEST_SETTINGS_VIEWPORT
+enum { viewLeft = 474, viewWidth = 332 };
+#else
+enum { viewLeft = 460, viewWidth = 360 };
+#endif
+
+static double touch_x(int x) {
+    return (double)(x - viewLeft) / viewWidth;
+}
 
 void _IOHIDEventSystemAddService(CFTypeRef system, CFTypeRef service) {
     Boolean (*conforms)(CFTypeRef, uint32_t, uint32_t) = dlsym(RTLD_DEFAULT, "IOHIDServiceConformsTo");
@@ -38,33 +51,45 @@ void _IOHIDServiceDispatchEvent(CFTypeRef service, CFTypeRef event) {
     CFTypeRef finger = CFArrayGetValueAtIndex(list, 0);
     double x = axis(finger, 0xb0000), y = axis(finger, 0xb0001);
     bool down = field(finger, 0xb0009) != 0;
-    // The 320x640 screen occupies x=[460,820) of the 1280x720 scanout.
     if (!gesture) {
-        if (fabs(x - 0.75) > 0.001 || fabs(y - 0.25) > 0.001 || down != (samples == 0)) valid = false;
+        if (fabs(x - touch_x(730)) > 0.001 || fabs(y - 0.25) > 0.001 || down != (samples == 0)) valid = false;
+    } else if (gesture >= 3 && gesture < edgeGesture) {
+        // Three bursts of two trips into General and back, crossing the ring boundary.
+        bool back = gesture % 2 == 0;
+        double targetX = touch_x(back ? 506 : 626);
+        double targetY = (back ? 40 : 233) / 720.0;
+        if (fabs(x - targetX) > 0.001 || fabs(y - targetY) > 0.001 ||
+            down != (samples == 0)) valid = false;
     } else {
-        // Polling may coalesce intermediate moves, but both endpoints,
-        // at least one intermediate position and the direction must survive.
-        bool left = gesture == 1;
-        double start = ((left ? 745 : 537) - 460) / 360.0;
-        double end = ((left ? 537 : 745) - 460) / 360.0;
-        if (fabs(y - 512 / 720.0) > 0.001 || (!samples && fabs(x - start) > 0.001) ||
-            (samples && (left ? x > previousX : x < previousX)) ||
-            (!down && (samples < 3 || fabs(x - end) > 0.001))) valid = false;
-        previousX = x;
+        // Check the two page swipes and the separate Settings edge gesture.
+        bool left = gesture == 1, edge = gesture == edgeGesture;
+        double start = touch_x(edge ? 477 : (left ? 745 : 537));
+        double end = touch_x(edge ? 733 : (left ? 537 : 745));
+        double expectedX = down ? start + (end - start) * samples / 16 : end;
+        if (fabs(y - (edge ? 360 : 512) / 720.0) > 0.001 || fabs(x - expectedX) > 0.001 ||
+            down != (samples < 17)) valid = false;
     }
+    if (!valid)
+        fprintf(stderr, "HID mismatch at gesture %u sample %u: x=%.5f y=%.5f down=%d\n",
+                gesture, samples, x, y, down);
     if (down) {
         ++samples;
     } else {
         samples = 0;
-        if (++gesture == 3) dispatch_semaphore_signal(released);
+        if (++gesture == expectedGestures) dispatch_semaphore_signal(released);
     }
 }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc != 3 || !dlopen(argv[1], RTLD_NOW)) return 1;
+#if VMIA_TEST_SETTINGS_VIEWPORT
+        setenv("SIMULATOR_MAINSCREEN_WIDTH", "1179", 1);
+        setenv("SIMULATOR_MAINSCREEN_HEIGHT", "2556", 1);
+#else
         setenv("SIMULATOR_MAINSCREEN_WIDTH", "320", 1);
         setenv("SIMULATOR_MAINSCREEN_HEIGHT", "640", 1);
+#endif
         released = dispatch_semaphore_create(0);
         id<HIDManager> manager __attribute__((objc_precise_lifetime)) =
             [(id<HIDManager>)[NSClassFromString(@"VMIASimHIDManager") alloc] initUsingHIDService:kCFBooleanTrue error:NULL];
@@ -72,7 +97,10 @@ int main(int argc, char **argv) {
         FILE *ready = fopen(argv[2], "w");
         if (!ready) return 3;
         fclose(ready);
-        if (dispatch_semaphore_wait(released, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) return 4;
-        return valid && gesture == 3 ? 0 : 5;
+        if (dispatch_semaphore_wait(released, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) {
+            fprintf(stderr, "HID timed out after %u gestures\n", gesture);
+            return 4;
+        }
+        return valid && gesture == expectedGestures ? 0 : 5;
     }
 }

@@ -122,6 +122,7 @@ static io_connect_t vmia_open_hid_client(const char *service_name, uint64_t *ent
     fn_CreateDigitizerFingerEvent _createTouch;
     fn_CreateKeyboardEvent _createKey;
     fn_DispatchEvent _dispatchEvent;
+    uint64_t _pointerSequence;
     uint8_t _prevButtons;
     uint16_t _prevX;
     uint16_t _prevY;
@@ -169,6 +170,10 @@ static io_connect_t vmia_open_hid_client(const char *service_name, uint64_t *ent
                  (void *)hidService, (int)getpid(), _ptrConn, _kbdConn,
                  (void *)_createTouch, (void *)_createKey, (void *)_dispatchEvent);
 
+    if (_touchService) {
+        _pointerSequence = UINT64_MAX;
+        [self pollPointer];
+    }
     if (_touchService || (_hidService && _dispatchEvent && _kbdConn && _createKey)) {
         _pollQueue = dispatch_queue_create("com.vmia.VMIASimHID.poll", DISPATCH_QUEUE_SERIAL);
         _pollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _pollQueue);
@@ -199,34 +204,39 @@ static io_connect_t vmia_open_hid_client(const char *service_name, uint64_t *ent
     CFRelease(hand);
 }
 
+- (void)pollPointer {
+    DarwinHIDPointerBatch batch;
+    size_t size = sizeof(batch);
+    if (IOConnectCallMethod(_ptrConn, DARWIN_HID_COPY_POINTER_REPORTS, &_pointerSequence, 1,
+                            NULL, 0, NULL, NULL, &batch, &size) != KERN_SUCCESS ||
+        size != sizeof(batch) || batch.count > sizeof(batch.reports) / sizeof(batch.reports[0])) return;
+    _pointerSequence = batch.sequence;
+    for (size_t i = 0; i < batch.count; ++i) {
+        uint64_t report = batch.reports[i];
+        uint8_t buttons = (report >> 32) & 1u;
+        uint16_t rx = (uint16_t)report;
+        uint16_t ry = (uint16_t)(report >> 16);
+        if (buttons != _prevButtons || (buttons && (rx != _prevX || ry != _prevY))) {
+            uint32_t mask = 0;
+            if (buttons != _prevButtons) mask |= kVMIADigitizerEventRange | kVMIADigitizerEventTouch;
+            if (rx != _prevX || ry != _prevY || buttons) mask |= kVMIADigitizerEventPosition;
+            double nx, ny;
+            int insideX = vmia_sim_axis(rx, _scanoutWidth, _view.x, _view.width, &nx);
+            int insideY = vmia_sim_axis(ry, _scanoutHeight, _view.y, _view.height, &ny);
+            if (buttons && !_prevButtons) _tracking = insideX && insideY;
+            if (_tracking) [self dispatchTouch:buttons mask:mask x:nx y:ny];
+            if (!buttons) _tracking = NO;
+            _prevButtons = buttons;
+            _prevX = rx;
+            _prevY = ry;
+        }
+    }
+}
+
 - (void)pollHostHID {
     if (!_hidService) return;
     uint64_t get_args[3] = {0, 0, 0};
-
-    if (_touchService) {
-        uint8_t report[7] = {0};
-        size_t out_sz = sizeof(report);
-        if (IOConnectCallMethod(_ptrConn, DARWIN_HID_GET_REPORT, get_args, 3,
-                                NULL, 0, NULL, NULL, report, &out_sz) == KERN_SUCCESS && out_sz >= 5) {
-            uint8_t buttons = report[0] & 1u;
-            uint16_t rx = (uint16_t)report[1] | ((uint16_t)report[2] << 8);
-            uint16_t ry = (uint16_t)report[3] | ((uint16_t)report[4] << 8);
-            if (buttons != _prevButtons || (buttons && (rx != _prevX || ry != _prevY))) {
-                uint32_t mask = 0;
-                if (buttons != _prevButtons) mask |= kVMIADigitizerEventRange | kVMIADigitizerEventTouch;
-                if (rx != _prevX || ry != _prevY || buttons) mask |= kVMIADigitizerEventPosition;
-                double nx, ny;
-                int insideX = vmia_sim_axis(rx, _scanoutWidth, _view.x, _view.width, &nx);
-                int insideY = vmia_sim_axis(ry, _scanoutHeight, _view.y, _view.height, &ny);
-                if (buttons && !_prevButtons) _tracking = insideX && insideY;
-                if (_tracking) [self dispatchTouch:buttons mask:mask x:nx y:ny];
-                if (!buttons) _tracking = NO;
-                _prevButtons = buttons;
-                _prevX = rx;
-                _prevY = ry;
-            }
-        }
-    }
+    if (_touchService) [self pollPointer];
 
     if (_kbdConn != MACH_PORT_NULL && _createKey && _dispatchEvent) {
         uint8_t report[8] = {0};
