@@ -263,7 +263,7 @@ KernelProcess *darwin_guest_process(void) { return &root.process; }
 
 enum { FAULT_SIGNALS = 1u << (SIGSEGV - 1) | 1u << (SIGBUS - 1) | 1u << (SIGILL - 1) | 1u << (SIGTRAP - 1) };
 
-static const DarwinSignalEngine *signal_engine;
+static _Atomic(const DarwinSignalEngine *) signal_engine;
 // What changes the processes' lists of threads (DarwinGuestProcess.threads) and the list of
 // processes takes. After core's locks and children_lock, before the engine's.
 static pthread_mutex_t threads_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -324,12 +324,25 @@ DarwinGuestThread *darwin_guest_thread_find(int32_t tid) {
 }
 
 void darwin_guest_kick(DarwinGuestThread *thread) {
+    const DarwinSignalEngine *engine = atomic_load_explicit(&signal_engine, memory_order_acquire);
+    if (engine && engine->kick_process) {
+        // Also called from catch_signal. Never enter the scheduler from here:
+        // the interrupted worker may own its lock. Change the wait word so a
+        // kick between the relay's scan and its sleep is not lost.
+        if (!atomic_exchange_explicit(&thread->kicked, 1, memory_order_acq_rel)) {
+            _Atomic uint32_t *events = &thread->task.process->signal_events;
+            atomic_fetch_add_explicit(events, 1, memory_order_release);
+            __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, events, 0);
+        }
+        return;
+    }
     darwin_futex_interrupt_tid((uint32_t)thread->tid);
     if (!atomic_exchange_explicit(&thread->kicked, 1, memory_order_acq_rel)) pthread_kill(thread->host, SIGURG);
 }
 
 static uint32_t engine_signals(void) {
-    return FAULT_SIGNALS | (signal_engine ? signal_engine->host_signals : 0);
+    const DarwinSignalEngine *engine = atomic_load_explicit(&signal_engine, memory_order_acquire);
+    return FAULT_SIGNALS | (engine ? engine->host_signals : 0);
 }
 
 // What the guest's handler gets for a Darwin signal: its number, who sent it and how.
@@ -376,7 +389,8 @@ static void catch_signal(int host, siginfo_t *info, void *context) {
         else
             kernel_signal_post(&self->process, thread ? &thread->task : NULL, HOST_SIGNAL_PROCESS, &record);
     }
-    if (thread && signal_engine && signal_engine->interrupt) signal_engine->interrupt(context);
+    const DarwinSignalEngine *engine = atomic_load_explicit(&signal_engine, memory_order_acquire);
+    if (thread && engine && engine->interrupt) engine->interrupt(context);
     errno = saved_errno;
 }
 
@@ -496,7 +510,7 @@ void darwin_guest_notify_mapped_file(GuestMemory *memory, uint64_t start, uint64
 }
 
 void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine) {
-    signal_engine = engine;
+    atomic_store_explicit(&signal_engine, engine, memory_order_release);
     kernel_signal_route_all(&root.process);
 }
 
@@ -514,10 +528,21 @@ static void *relay_signals(void *argument) {
     while (!atomic_load_explicit(&self->relay_stop, memory_order_acquire)) {
         uint32_t seen = atomic_load_explicit(&self->process.signal_events, memory_order_acquire);
         kernel_signalfd_wake(&self->process);
+        const DarwinSignalEngine *engine = atomic_load_explicit(&signal_engine, memory_order_acquire);
+        void (*kick)(KernelProcess *) = engine ? engine->kick_process : NULL;
+        int notify = 0;
         pthread_mutex_lock(&threads_lock);
-        for (DarwinGuestThread *thread = self->threads; thread; thread = thread->next)
-            if (kernel_signal_deliverable(&thread->task)) darwin_guest_kick(thread);
+        for (DarwinGuestThread *thread = self->threads; thread; thread = thread->next) {
+            if (kick) {
+                if (atomic_exchange_explicit(&thread->kicked, 0, memory_order_acq_rel) ||
+                    kernel_signal_deliverable(&thread->task)) {
+                    darwin_futex_interrupt_tid((uint32_t)thread->tid);
+                    notify = 1;
+                }
+            } else if (kernel_signal_deliverable(&thread->task)) darwin_guest_kick(thread);
+        }
         pthread_mutex_unlock(&threads_lock);
+        if (notify) kick(&self->process);
         if (atomic_load_explicit(&self->relay_stop, memory_order_acquire)) break;
         __ulock_wait2(UL_COMPARE_AND_WAIT, &self->process.signal_events, seen, 0, 0);
     }
@@ -1606,9 +1631,15 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
         if (!cache_probe && (!readonly || proxy_fs_verify_platform_text(lower, res, mapping.offset, size)))
             kernel_darwin_set_platform_code(&current()->process, DARWIN_PLATFORM_CODE_UNKNOWN);
     }
-    if (source && is_shared && current()->memory->objects && source->object.kind != KERNEL_OBJECT_NONE) {
-        int error = kernel_object_get(current()->memory->objects, &source->object, &mapping.object);
-        if (error) return error;
+    // As in mm_map, an anonymous shared mapping needs a unique instance
+    // object. Its descendants inherit that identity for cross-process futexes.
+    if (is_shared && current()->memory->objects) {
+        KernelObjectKey key = is_anon ? (KernelObjectKey){.kind = KERNEL_OBJECT_ANONYMOUS} :
+                              source ? source->object : (KernelObjectKey){0};
+        if (key.kind != KERNEL_OBJECT_NONE) {
+            int error = kernel_object_get(current()->memory->objects, &key, &mapping.object);
+            if (error) return error;
+        }
     }
     uint64_t map_prot = pack_copy ? 3u : args[2];
     if (is_fixed || is_fixed_noreplace) {

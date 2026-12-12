@@ -28,3 +28,7 @@ if [ "$output" != 'fixed ELF via HV' ]; then
     exit 1
 fi
 printf 'Fixed-address Linux ELF ran via HV.\n'
+
+"${ZIG:-zig}" cc -target aarch64-linux-musl -O2 -static -Wl,-z,max-page-size=16384 \
+    "$here/fixtures/futex_shared.c" -o "$scratch/root/futex_shared"
+VMIA_HOME="$scratch/state" "$vmia" run --engine hv --root "$scratch/root:ro" /futex_shared

@@ -90,6 +90,9 @@ typedef struct {
     // on a thread that runs guest code: may steer it (context: its ucontext_t) to
     // kernel_signal_deliver. NULL: the thread takes its signals at its next system call.
     void (*interrupt)(void *context);
+    // M:N engines have no fixed pthread for a guest thread. Their signal
+    // relay calls this outside the host signal handler and the thread list lock.
+    void (*kick_process)(KernelProcess *process);
 } DarwinSignalEngine;
 
 // The guest process this worker was started for (core/task/task.h), set up by darwin_guest_init: its descriptors

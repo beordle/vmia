@@ -83,10 +83,12 @@ enum {
     HV_SLICE_MS = 4,
 };
 
-static const uint64_t HV_GUEST_VA_SIZE = UINT64_C(8) << 30;
 static const uint64_t HV_PT_IPA_BASE = UINT64_C(0x200004000);
-static const uint64_t HV_PROC_IPA_BASE = UINT64_C(0x400000000);
-static const uint64_t HV_PROC_IPA_STRIDE = UINT64_C(8) << 30;
+// The default VM can have just 36 IPA bits. Share the space above the
+// vectors and page tables, instead of reserving 8 GiB per process slot.
+#define HV_DATA_BASE (UINT64_C(16) << 30)
+#define HV_DATA_LIMIT (UINT64_C(1) << 36)
+#define HV_IPA_WORDS ((HV_DATA_LIMIT - HV_DATA_BASE) / HV_PAGE_SIZE / 64)
 
 // ---- Forward Declarations & State ---------------------------------------------------------------
 
@@ -118,17 +120,13 @@ struct HvProcess {
     GuestFdTable *files;
     KernelFiles *kernel_files;
     int slot;
-    uint64_t ipa_base;
-    uint64_t next_ipa;
-    uint64_t *free_ipas;
-    size_t free_ipa_count;
-    size_t free_ipa_cap;
     uint64_t pt_ipa_base;
     unsigned char *pt_pool;
     size_t pt_used;
     uint64_t *l1_table;
     uint64_t l1_ipa;
     pthread_mutex_t pt_lock;
+    uint64_t address_space_id;
     _Atomic uint64_t tlb_gen;
     _Atomic size_t live_threads;
     int exit_code;
@@ -140,7 +138,7 @@ typedef struct {
     hv_vcpu_t vcpu;
     hv_vcpu_exit_t *exit;
     int vcpu_created;
-    HvProcess *last_proc;
+    uint64_t last_address_space_id;
     uint64_t last_tlb_gen;
     uint64_t slice_ticks;
     pthread_t host_thread;
@@ -154,6 +152,10 @@ static struct {
     HvProcess root;
     HvProcess *procs[HV_MAX_PROCS];
     pthread_mutex_t procs_lock;
+    uint64_t next_address_space_id;
+    pthread_mutex_t ipa_lock;
+    uint64_t used_ipas[HV_IPA_WORDS];
+    size_t ipa_hint;
 
     KernelInprocess *inprocess;
     KernelSched sched;
@@ -192,8 +194,9 @@ static int hv_proc_alloc_slot(HvProcess *proc) {
     for (int i = 0; i < HV_MAX_PROCS; ++i) {
         if (!hv.procs[i]) {
             hv.procs[i] = proc;
+            // Both the allocator address and the ASID slot can be reused.
+            proc->address_space_id = ++hv.next_address_space_id;
             proc->slot = i;
-            proc->ipa_base = HV_PROC_IPA_BASE + (uint64_t)i * HV_PROC_IPA_STRIDE;
             proc->pt_ipa_base = HV_PT_IPA_BASE + (uint64_t)i * (uint64_t)(HV_PROC_PT_PAGES * HV_PAGE_SIZE);
             pthread_mutex_unlock(&hv.procs_lock);
             return 0;
@@ -233,24 +236,34 @@ static uint64_t *pt_alloc_page_locked(HvProcess *proc, uint64_t *ipa_out) {
     return p;
 }
 
-static uint64_t proc_ipa_alloc_locked(HvProcess *proc) {
-    if (proc->free_ipa_count > 0) return proc->free_ipas[--proc->free_ipa_count];
-    if (proc->next_ipa + HV_PAGE_SIZE > proc->ipa_base + HV_GUEST_VA_SIZE) return 0;
-    uint64_t ipa = proc->next_ipa;
-    proc->next_ipa += HV_PAGE_SIZE;
-    return ipa;
+static uint64_t hv_ipa_alloc(void) {
+    pthread_mutex_lock(&hv.ipa_lock);
+    for (size_t i = 0; i < HV_IPA_WORDS; ++i) {
+        size_t word = hv.ipa_hint;
+        uint64_t available = ~hv.used_ipas[word];
+        if (available) {
+            unsigned bit = __builtin_ctzll(available);
+            hv.used_ipas[word] |= UINT64_C(1) << bit;
+            pthread_mutex_unlock(&hv.ipa_lock);
+            return HV_DATA_BASE + (word * 64 + bit) * HV_PAGE_SIZE;
+        }
+        hv.ipa_hint = (word + 1) % HV_IPA_WORDS;
+    }
+    pthread_mutex_unlock(&hv.ipa_lock);
+    return 0;
 }
 
-static void proc_ipa_free_locked(HvProcess *proc, uint64_t ipa) {
-    if (ipa < proc->ipa_base || ipa >= proc->ipa_base + HV_GUEST_VA_SIZE) return;
-    if (proc->free_ipa_count == proc->free_ipa_cap) {
-        size_t cap = proc->free_ipa_cap ? proc->free_ipa_cap * 2 : 256;
-        uint64_t *grown = realloc(proc->free_ipas, cap * sizeof(*grown));
-        if (!grown) return;
-        proc->free_ipas = grown;
-        proc->free_ipa_cap = cap;
-    }
-    proc->free_ipas[proc->free_ipa_count++] = ipa;
+static void hv_ipa_free(uint64_t ipa) {
+    size_t page = (ipa - HV_DATA_BASE) / HV_PAGE_SIZE;
+    pthread_mutex_lock(&hv.ipa_lock);
+    hv.used_ipas[page / 64] &= ~(UINT64_C(1) << (page % 64));
+    hv.ipa_hint = page / 64;
+    pthread_mutex_unlock(&hv.ipa_lock);
+}
+
+static void hv_ipa_unmap(uint64_t ipa) {
+    if (ipa >= HV_DATA_BASE && ipa < HV_DATA_LIMIT && hv.api.vm_unmap(ipa, HV_PAGE_SIZE) == HV_OK)
+        hv_ipa_free(ipa);
 }
 
 static uint64_t *pt_entry_locked(HvProcess *proc, uint64_t va, int create) {
@@ -288,10 +301,7 @@ static void pt_unmap_range(HvProcess *proc, uint64_t start, uint64_t len, int un
         if (l3[l3_idx] & PTE_VALID) {
             uint64_t ipa = l3[l3_idx] & 0x0000FFFFFFFFC000ULL;
             l3[l3_idx] = 0;
-            if (unmap_ipa && ipa >= proc->ipa_base && ipa < proc->ipa_base + HV_GUEST_VA_SIZE) {
-                hv.api.vm_unmap(ipa, HV_PAGE_SIZE);
-                proc_ipa_free_locked(proc, ipa);
-            }
+            if (unmap_ipa) hv_ipa_unmap(ipa);
         }
     }
     atomic_fetch_add_explicit(&proc->tlb_gen, 1, memory_order_release);
@@ -332,14 +342,11 @@ static void hv_proc_unmap_all_locked(HvProcess *proc) {
             for (size_t i3 = 0; i3 < HV_PT_ENTRIES; ++i3) {
                 if (!(l3[i3] & PTE_VALID)) continue;
                 uint64_t ipa = l3[i3] & 0x0000FFFFFFFFC000ULL;
-                if (ipa >= proc->ipa_base && ipa < proc->ipa_base + HV_GUEST_VA_SIZE)
-                    hv.api.vm_unmap(ipa, HV_PAGE_SIZE);
+                hv_ipa_unmap(ipa);
                 l3[i3] = 0;
             }
         }
     }
-    proc->next_ipa = proc->ipa_base;
-    proc->free_ipa_count = 0;
 }
 
 static void hv_proc_reset_pt(HvProcess *proc) {
@@ -384,6 +391,7 @@ static int hv_init_vm(void) {
         return -1;
     }
     pthread_mutex_init(&hv.procs_lock, NULL);
+    pthread_mutex_init(&hv.ipa_lock, NULL);
     pthread_mutex_init(&hv.workers_lock, NULL);
     if (pipe(hv.wake_pipe) != 0) return -1;
     fcntl(hv.wake_pipe[0], F_SETFL, O_NONBLOCK);
@@ -431,20 +439,20 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va) {
     if (!(perms & GUEST_EXEC)) pte_flags |= PTE_UXN;
 
     pthread_mutex_lock(&proc->pt_lock);
-    if (!proc->next_ipa) proc->next_ipa = proc->ipa_base;
     uint64_t ipa = pt_lookup_ipa_locked(proc, page_va);
     if (!ipa) {
-        ipa = proc_ipa_alloc_locked(proc);
+        ipa = hv_ipa_alloc();
         hv_return_t mr = ipa ? hv.api.vm_map(host_ptr, ipa, HV_PAGE_SIZE, HV_MEM_READ | HV_MEM_WRITE | HV_MEM_EXEC) : -1;
         if (!ipa || mr != HV_OK) {
             if (hv.trace) dprintf(hv.diagnostic_fd, "vmia hv demand_map %#llx: ipa=%#llx host=%p mr=%d\n",
                                   (unsigned long long)page_va, (unsigned long long)ipa, host_ptr, (int)mr);
-            if (ipa) proc_ipa_free_locked(proc, ipa);
+            if (ipa) hv_ipa_free(ipa);
             pthread_mutex_unlock(&proc->pt_lock);
             return -1;
         }
     }
     int err = pt_map_page_locked(proc, page_va, ipa, pte_flags);
+    if (err) hv_ipa_unmap(ipa);
     pthread_mutex_unlock(&proc->pt_lock);
     return err;
 }
@@ -631,14 +639,13 @@ static void hv_sched_idle(void *ctx, const KernelSchedNative *natives, size_t co
 
 // ---- Signal Engine & DarwinGuestEngine Hooks ----------------------------------------------------
 
-static void hv_interrupt_guest(void *opaque) {
-    DarwinGuestThread *target = opaque;
-    kernel_sched_kick(&hv.sched, target ? target->task.process : NULL);
+static void hv_kick_process(KernelProcess *process) {
+    kernel_sched_kick(&hv.sched, process);
     kernel_sched_notify(&hv.sched);
 }
 
 static const DarwinSignalEngine hv_signal_engine = {
-    .interrupt = hv_interrupt_guest,
+    .kick_process = hv_kick_process,
 };
 
 static const char *hv_check_program(const KernelProgram *program) {
@@ -1052,8 +1059,11 @@ static int hv_dispatch_syscall(HvThread *t) {
         kernel_sched_notify(&hv.sched);
     }
 
+    // A pending SIGCHLD may have taken SIGNAL (including MM_READ). Do
+    // not carry that read lock into the next clone or mapping change.
     kernel_signal_deliver(task);
     task->regs = NULL;
+    kernel_lock_release(task);
     return call.number == 124 /* sched_yield */ ? 3 : 0;
 }
 
@@ -1098,6 +1108,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
         return KERNEL_SLICE_HELD;
     }
     task->regs = NULL;
+    kernel_lock_release(task);
 
     if (task->exiting) {
         hv_thread_finish(t);
@@ -1117,11 +1128,13 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
 
     // Switch Stage-1 page table (TTBR0_EL1 with 16-bit ASID) if process changed.
     uint64_t proc_gen = atomic_load_explicit(&proc->tlb_gen, memory_order_acquire);
-    if (w->last_proc != proc || w->last_tlb_gen != proc_gen) {
+    if (w->last_address_space_id != proc->address_space_id || w->last_tlb_gen != proc_gen) {
         uint64_t ttbr0 = ((uint64_t)(proc->slot + 1) << 48) | proc->l1_ipa;
         hv.api.set_sys(w->vcpu, HV_SYS_TTBR0_EL1, ttbr0);
-        if (w->last_tlb_gen != proc_gen) t->need_tlbi = 1;
-        w->last_proc = proc;
+        // Guest translations may be global. A different process can have
+        // the same generation and still have different mappings.
+        t->need_tlbi = 1;
+        w->last_address_space_id = proc->address_space_id;
         w->last_tlb_gen = proc_gen;
     }
 
@@ -1157,6 +1170,8 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
             uint64_t cpsr = 0;
             hv.api.get_reg(w->vcpu, HV_REG_CPSR, &cpsr);
             int in_el1 = (cpsr & 0xFU) != 0;
+            // A cancellation can interrupt the TLB flush before eret.
+            if (in_el1) t->need_tlbi = 1;
             hv_save_context(w->vcpu, t, in_el1);
             task->regs = &t->regs;
             if (kernel_signal_hold(task, &t->regs, &t->sched.hold)) {
@@ -1164,9 +1179,22 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
             }
             kernel_signal_deliver(task);
             task->regs = NULL;
+            kernel_lock_release(task);
             return KERNEL_SLICE_YIELD;
         }
         if (reason != HV_EXIT_EXCEPTION) continue;
+
+        // ESR_EL1 describes a guest exception only after the vector HVC.
+        // A host-side fault in the trampoline must never replay the last SVC.
+        uint64_t syndrome = w->exit->exception.syndrome;
+        if (((syndrome >> 26) & 0x3f) != 0x16 || (syndrome & 0xffff) != HV_EXCEPTION_HVC_IMMEDIATE) {
+            dprintf(hv.diagnostic_fd, "vmia: unexpected HV exception %#llx [pid=%d]\n",
+                    (unsigned long long)syndrome, proc->process->pid);
+            hv_worker_arm_vtimer(w, 0);
+            proc->exit_code = 125;
+            hv_thread_finish(t);
+            return KERNEL_SLICE_GONE;
+        }
 
         uint64_t esr = 0, far = 0;
         hv.api.get_sys(w->vcpu, HV_SYS_ESR_EL1, &esr);
@@ -1188,6 +1216,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
             }
             kernel_signal_fault(task, 11 /* SIGSEGV */, 1, far);
             task->regs = NULL;
+            kernel_lock_release(task);
             hv_load_context(w->vcpu, t, 1);
             hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_BASE + 0x404);
             hv_worker_arm_vtimer(w, kernel_sched_has_runnable(&hv.sched));
@@ -1216,6 +1245,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
                 return KERNEL_SLICE_HELD;
             }
             task->regs = NULL;
+            kernel_lock_release(task);
             if (task->exiting) {
                 hv_worker_arm_vtimer(w, 0);
                 hv_thread_finish(t);
@@ -1246,6 +1276,7 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
             }
             kernel_signal_fault(task, 5 /* SIGTRAP */, 1, t->regs.pc);
             task->regs = NULL;
+            kernel_lock_release(task);
             hv_load_context(w->vcpu, t, 1);
             hv_arm_step(w, task);
             hv.api.set_reg(w->vcpu, HV_REG_PC, HV_EL1_BASE + 0x404);

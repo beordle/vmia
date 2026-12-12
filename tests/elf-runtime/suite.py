@@ -99,6 +99,7 @@ THREAD_CASES = {
     'thread.futex-timeout': ('futex_private.c', 'timeout', b'futex ETIMEDOUT OK\n'),
     'thread.futex-wake-blocked': ('futex_private.c', 'blocked', b'futex woke blocked waiter OK\n'),
     'thread.futex-wait-wake-race': ('futex_private.c', 'race', b'futex wait/wake OK\n'),
+    'thread.futex-shared-fork': ('futex_shared.c', None, b'shared futex across fork OK\n'),
     'signal.targeted-pending': ('signal_thread.c', 'pending', b'targeted pending and wait OK\n'),
     'signal.targeted-handler': ('signal_thread.c', 'cpu', b'directed handler rescued busy thread OK\n'),
     'signal.futex-eintr': ('signal_thread.c', 'futex', b'directed signal interrupted futex OK\n'),

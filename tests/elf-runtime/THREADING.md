@@ -16,7 +16,7 @@ Windows 首版用无 libc 的静态 ELF 验证每线程上下文。用例通过 
 
 1. 每线程保存 TID、Linux TLS、寄存器、信号 mask 和 `clear_child_tid`。虚拟 `x18` 位于对应客机栈区域的独立内存槽。首版要求由运行时分配线程栈；任意替代栈和栈切换需要进一步处理。
 2. Linux `clone` 解析同进程线程的 flags，启动宿主 `pthread`，建立子栈、TLS 和 TID。父线程得到 TID，子线程得到 0。支持线程 `exit`、进程 `exit_group` 和退出时的非私有 futex 通知。 [Linux clone(2)](https://man7.org/linux/man-pages/man2/clone.2.html) · [Linux set_tid_address(2)](https://man7.org/linux/man-pages/man2/set_tid_address.2.html)
-3. futex 的比较入队与唤醒共享锁，在正常宿主栈上阻塞。实现了当前地址空间内的 WAIT/WAKE 和相应 BITSET 分支。无争用的原子操作继续原生执行。跨地址空间共享 futex、robust mutex 和 glibc 客机还需要独立验收。
+3. futex 的比较入队与唤醒共享锁，在正常宿主栈上阻塞。实现了当前地址空间内的 WAIT/WAKE 和相应 BITSET 分支。无争用的原子操作继续原生执行。匿名共享映射支持 fork 后跨进程 WAIT/WAKE。文件共享映射、robust mutex 和 glibc 客机还需要独立验收。
 4. 客机线程组持有 TID 表和信号处理方式。每线程独立维护屏蔽和待处理信号。首版支持同组 `tgkill`、普通信号合并、同步等待和普通信号处理器。宿主内部信号仅触发上下文切换，运行时在正常宿主栈上交付客机信号。如果中断落在 `x18` 改写 stub 中，会延后到下一次安全入口。信号返回恢复通用寄存器、NEON、虚拟 `x18` 和原来的 mask。 [Linux tgkill(2)](https://man7.org/linux/man-pages/man2/tgkill.2.html) · [Linux sigtimedwait(2)](https://man7.org/linux/man-pages/man2/sigwaitinfo.2.html)
 5. 目前信号帧保存在运行时内部。带 `SA_SIGINFO` 的异步处理器、客机可访问的 `ucontext`、备用信号栈、`SA_RESTART`、实时信号队列和 job control 仍待实现。
 
@@ -31,6 +31,7 @@ Windows 首版用无 libc 的静态 ELF 验证每线程上下文。用例通过 
 | 4 | 四个客机线程经 `sched_yield` 系统调用后分别保有各自的 `x18` 和 TLS。独立单线程用例验证异步宿主信号。 | 两项已通过；并发的定向 Linux 信号待测 |
 | 5 | `tgkill` 只影响目标线程。屏蔽信号可同步接收，未屏蔽信号可中断纯计算循环或阻塞的 futex。 | `signal_thread.c` 覆盖三条路径 |
 | 6 | 最后一个线程退出时的进程状态，以及 `exit_group` 对所有同组线程的影响。 | 待补独立 fixture |
+| 7 | 匿名共享映射在 fork 后可以跨进程唤醒。私有操作、同偏移的其他映射和其他偏移不能唤醒该等待者。覆盖普通映射、`MAP_FIXED` 替换和 8 个并发子进程的唤醒与回收。 | `futex_shared.c` |
 
 第一轮验收以同一架构、同一 libc、同一 ELF 在 Linux 对照机和 Mac 运行时上的结果为准。记录宿主版本、客机架构和 libc 版本。争用测试设置外部超时，失败时保留退出码、stderr 和轮次，便于复现偶发问题。
 
@@ -39,20 +40,20 @@ Windows 首版用无 libc 的静态 ELF 验证每线程上下文。用例通过 
 在 ARM64 Alpine 3.21.3 Linux 下用 `build-base` 和 `linux-headers` 构建。`fixture_dir` 指向存放编译产物的目录，`sources` 指向本目录的 `fixtures`。
 
 ```sh
-for case in pthread_tls clone_tid futex_private signal_thread; do
+for case in pthread_tls clone_tid futex_private futex_shared signal_thread; do
   cc -O2 -Wall -Wextra -Werror -pthread -fPIE -pie -Wl,-z,max-page-size=65536 \
     "$sources/$case.c" -o "$fixture_dir/$case.elf"
 done
 ```
 
-用正式 macOS ELF worker 跑同一份 musl ELF。三个输入二进制分别是 `pthread_tls.elf`、`clone_tid.elf` 和 `futex_private.elf`。构建时生成并校验它们的 AOT 改写表，运行时通过普通的 rootfs 入口执行。把 `--backend` 换成 `linux-native`，可用同一个原版 musl loader 跑对照。
+用正式 macOS ELF worker 跑同一份 musl ELF。四个输入二进制分别是 `pthread_tls.elf`、`clone_tid.elf`、`futex_private.elf` 和 `futex_shared.elf`。构建时生成并校验它们的 AOT 改写表，运行时通过普通的 rootfs 入口执行。把 `--backend` 换成 `linux-native`，可用同一个原版 musl loader 跑对照。
 
 ```sh
 python3 tests/elf-runtime/suite.py --backend macos-runtime \
   --rootfs "$rootfs" --thread-fixtures "$fixture_dir" \
   --case thread.pthread-tls-join --case thread.clone-set-clear-tid \
   --case thread.futex-value-mismatch --case thread.futex-timeout \
-  --case thread.futex-wake-blocked --case thread.futex-wait-wake-race \
+  --case thread.futex-wake-blocked --case thread.futex-wait-wake-race --case thread.futex-shared-fork \
   --repeat 20 --json /tmp/elf-musl-threads.json
 ```
 

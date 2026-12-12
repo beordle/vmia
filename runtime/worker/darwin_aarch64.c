@@ -70,7 +70,7 @@ const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes
                                .publish = true, .gui = true, .gui_host = true, .gpu = true, .audio = true};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
-// (refactor/22-single-process.md, sections 13 and 14), off by default: the process's memory in one
+// (refactor/22-single-process.md, sections 13 and 14), used by default for fresh HV guests: the process's memory in one
 // (arch/window.h), as a host process that holds several guest processes keeps each; a linear one of
 // 4 GiB holds every access the guest makes (AARCH64_WINDOW_LINEAR_4G). Without one, the process
 // and its program decide as it is installed (darwin_space_fit): a position-independent program of a
@@ -84,7 +84,14 @@ static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *wi
     case WINDOW_SETTING_LINEAR: error = darwin_space_init_linear(space, page, window->bytes); break;
     case WINDOW_SETTING_CHUNKED: error = darwin_space_init_chunked(space, page, window->shift, window->bytes); break;
     default:
-        if (restoring || hv_aarch64_selected()) {
+        // HV forks inside one host process. Fixed-address ELF images cannot
+        // keep the checkpoint reservation and a direct host layout cannot be
+        // cloned. Give fresh HV guests a sparse window with an 8 GiB arena.
+        if (!restoring && hv_aarch64_selected()) {
+            error = darwin_space_init_chunked(space, page, WINDOW_SETTING_DEFAULT_SHIFT, UINT64_C(8) << 30);
+            break;
+        }
+        if (restoring) {
             if (darwin_space_init_reserved(space, page)) return "cannot reserve the snapshot's guest memory";
             space->snapshots = 1;
             return NULL;
