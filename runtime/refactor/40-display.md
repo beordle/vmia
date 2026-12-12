@@ -238,7 +238,17 @@ python3 tests/elf-runtime/claude_desktop_frame.py "$run"
 父进程能否收到退出事件并完成 `wait4`。修复等待掩码后，已观察到 zsh 退出，
 没有再看到它在信号等待中持续占用 CPU。补上普通队列的退出事件后，跟踪也
 确认了事件返回和随后的 `wait4`。部分启动仍会在 Helper 完成前超时，应用回退到
-`process.env`。首帧检查不验证环境提取是否成功，也不检查后台进程。
+`process.env`。首帧检查默认只验收显示。要同时捕获环境提取超时或失败，可执行
+
+```sh
+python3 tests/elf-runtime/claude_desktop_frame.py "$run" --reject-shell-fallback
+```
+
+此选项要求有 CCD 初始化记录，并在日志中出现环境提取失败或超时时返回非零状态。
+它可以与 `--reload` 一起使用。通过表示观察期内未记录失败，无法确认环境变量的内容。
+定位超时时，分别记录主进程启动 Helper、Helper 启动 shell、主进程终止 Helper 的时间。
+一次跟踪中，前两次启动相隔约 3.61 秒，之后约 1.37 秒主进程就终止了 Helper。
+这轮 shell 晚于 Helper 退出。
 
 #### 验证离线页按钮
 

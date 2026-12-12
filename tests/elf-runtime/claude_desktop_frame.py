@@ -28,7 +28,18 @@ def check_reload(lines):
     raise ValueError("no completed offline reload ahead of the scheduled retry")
 
 
-def check(run, reload=False):
+def check_shell_fallback(main):
+    # A missing CCD log would make an absence-only check pass vacuously.
+    if "[CCD] Initialized with version " not in main:
+        raise ValueError("missing CCD initialization record")
+    if "Shell environment extraction timed out" in main:
+        raise ValueError("Claude timed out extracting the shell environment")
+    if "Shell environment extraction failed" in main or "desktop_ccd_shell_env_extraction_failed" in main:
+        raise ValueError("Claude reported a shell environment extraction failure")
+    print("No shell environment extraction failure logged during startup")
+
+
+def check(run, reload=False, reject_shell_fallback=False):
     diagnostics = (run / "log").read_bytes()
     if not diagnostics:
         raise ValueError("empty worker log")
@@ -51,6 +62,8 @@ def check(run, reload=False):
             print(f"Claude Desktop offline frame: painted_ms={paint}, presented_ms={present}")
             if reload:
                 check_reload(lines)
+            if reject_shell_fallback:
+                check_shell_fallback(main)
             return
     raise ValueError("no shell timeline yet (normally emitted after one minute)")
 
@@ -59,8 +72,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--reload", action="store_true", help="also require an early offline retry after clicking Reload")
+    parser.add_argument("--reject-shell-fallback", action="store_true",
+                        help="require CCD initialization and reject a logged shell environment extraction failure")
     args = parser.parse_args()
     try:
-        check(args.run, args.reload)
+        check(args.run, args.reload, args.reject_shell_fallback)
     except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from None
