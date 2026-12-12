@@ -523,8 +523,9 @@ static int64_t darwin_dirents(const GuestFdResource *resource, const GuestMemory
         memcpy(&record_length, entry + 16, sizeof(record_length));
         if (record_length <= LINUX_NAME || record_length > (size_t)read - at) { error = -LINUX_EIO; break; }
         const char *name = (const char *)entry + LINUX_NAME;
-        size_t name_length = strnlen(name, record_length - LINUX_NAME);
-        if (name_length == record_length - LINUX_NAME || name_length >= DARWIN_PATH_MAX) { error = -LINUX_EIO; break; }
+        size_t available = record_length - LINUX_NAME;
+        size_t name_length = strnlen(name, available);
+        if (name_length == available || name_length >= DARWIN_PATH_MAX) { error = -LINUX_EIO; break; }
         uint16_t size = (uint16_t)((DARWIN_RECORD_BASE + name_length + 1 + 7) & ~7u);
         if (size > capacity - written) { if (!written) error = -LINUX_EINVAL; break; }
         unsigned char record[DARWIN_RECORD_BASE + DARWIN_PATH_MAX + 7] = {0};
@@ -4526,7 +4527,7 @@ static int darwin_host_clock_rpc(const GuestMemory *memory, DarwinAbiState *stat
     return result;
 }
 
-_Static_assert(DARWIN_HOST_LAST_USER_PORT < KERNEL_DARWIN_HOST_PORTS, "Darwin host special port table");
+_Static_assert((int)DARWIN_HOST_LAST_USER_PORT < (int)KERNEL_DARWIN_HOST_PORTS, "Darwin host special port table");
 
 static uint32_t darwin_host_port_channel(const KernelTask *task, unsigned which) {
     const Instance *instance = task->process->instance;

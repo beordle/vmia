@@ -254,9 +254,15 @@ static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launc
                                    allowed, count * sizeof(*allowed), NULL, NULL))
         error = GetLastError();
     PROCESS_INFORMATION child;
-    // Everything the worker needs is in its options: its Windows environment is empty. It starts
-    // once it is a member of the instance.
-    wchar_t environment[2] = {0, 0};
+    // Windows may need SystemRoot to initialize an AppContainer. Do not inherit
+    // the launcher's environment (which may include credentials).
+    wchar_t environment[MAX_PATH + 16] = L"SystemRoot=";
+    if (!error) {
+        size_t prefix = wcslen(environment);
+        UINT length = GetWindowsDirectoryW(environment + prefix, MAX_PATH);
+        if (!length) error = GetLastError();
+        else if (length >= MAX_PATH) error = ERROR_BUFFER_OVERFLOW;
+    }
     if (!error && !CreateProcessW(program, command->value, NULL, NULL, count != 0,
                                   EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
                                   environment, folder, &startup.StartupInfo, &child))
