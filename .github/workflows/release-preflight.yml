@@ -1,12 +1,15 @@
 name: release preflight
 
+# Only trusted pushes and maintainer dispatches may use persistent project hosts.
 on:
-  pull_request:
-    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
   workflow_call:
+    inputs:
+      full:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -16,21 +19,64 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  baseline:
-    name: Release baseline (${{ matrix.host }})
-    runs-on: ${{ matrix.host }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        host: [ubuntu-latest, macos-15]
+  linux:
+    name: Release baseline (Linux x64)
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-moon-zig
-      - name: Run the release baseline
-        run: moon run vmia:release-preflight
-      - name: Run the full Linux core suite
-        if: runner.os == 'Linux'
-        run: moon run vmia:unit-core
+      - run: sh tests/release/check_host.sh
+
+  macos:
+    name: Release baseline (macOS ARM64)
+    if: inputs.full || vars.VMIA_MACOS_RUNNER == 'true'
+    runs-on: [self-hosted, macOS, ARM64, vmia]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sh tests/release/check_host.sh
+
+  windows-build:
+    name: Cross-build Windows x64 and guest fixture
+    if: vars.VMIA_WINDOWS_RUNNER == 'true'
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sh tests/release/windows_fixture.sh dist/windows-smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke
+          path: dist/windows-smoke/
+          retention-days: 2
+          if-no-files-found: error
+
+  windows:
+    name: Run Linux ELF on Windows x64
+    needs: windows-build
+    runs-on: [self-hosted, Windows, X64, vmia]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-smoke
+          path: ${{ runner.temp }}/vmia-smoke
+      - name: Run the counter with fresh state
+        shell: powershell
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP 'vmia-smoke'
+          $env:VMIA_HOME = Join-Path $work 'state'
+          $vmia = Join-Path $work 'vmia.exe'
+          & $vmia --version
+          if ($LASTEXITCODE -ne 0) { throw 'vmia --version failed' }
+          $actual = & $vmia run --engine shadow --root (Join-Path $work 'root') /usr/bin/counter
+          if ($LASTEXITCODE -ne 0) { throw "vmia run failed ($LASTEXITCODE)" }
+          $expected = @(1..12 | ForEach-Object { "tick $_" }) + 'DONE'
+          $actual
+          if (($actual -join "`n") -cne ($expected -join "`n")) { throw 'Unexpected counter output' }
