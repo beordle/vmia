@@ -117,8 +117,10 @@ WebGL2 的三个缺口怎么补（都在宿主的 GL 层，virglrenderer 不改�
 物理设备直通默认关闭。运行时显式设置 `VMIA_DARWIN_HOST_GPU=0`，禁止将宿主的
 `IOAccelerator` 和全局 `IOSurfaceRoot` 直通给客户进程。虚拟设备仍可通过 Metal 执行命令。
 
-- 连接了实例代理的 worker 通过 `JOB_GPU_CONNECT` 取得服务端信息，再通过 Unix 域套接字
-  向 supervisor 提交 GPU 命令。连接失败返回 -1，worker 不在本进程创建 Metal 设备。
+- 连接了实例代理的 worker 创建一对 Unix 流套接字，随 `JOB_GPU_CONNECT` 把服务端交给
+  supervisor。supervisor 核对连接对端与请求者的进程号、套接字类型，复制描述符交给服务线程。
+  worker 收到确认前保留两端，回复不携带套接字。这样不需要连接临时目录中的监听路径，
+  也避免了早期版本在回复套接字上嵌套传递另一个套接字时出现的并发断连。连接失败返回 -1，worker 不在本进程创建 Metal 设备。
   虚拟 `IOAccelerator` 打开失败时返回 `DARWIN_IO_RETURN_NO_DEVICE`，不分配客户端端口，
   保留下一次打开时重新连接的机会。
 - 独立的 `vmia run` 没有实例代理。只有这种情况返回 `DARWIN_GPU_STANDALONE`，
@@ -127,5 +129,6 @@ WebGL2 的三个缺口怎么补（都在宿主的 GL 层，virglrenderer 不改�
 检查 I 的 `darwin_gpu_proxy.m` 在单个宿主进程内模拟连接失败和成功，使用真实代理和
 服务线程。客户端与服务端使用不同的缓冲区句柄。Metal 从共享页的偏移 64 起填充
 256 字节，等待 fence 后逐字节检查整页，并等待服务端释放资源。用例限时 20 秒。
-没有 Metal 设备时，检查会报告跳过回读。本次单独运行了该用例，没有启动完整桌面或
-执行跨进程的实例启动测试，也没有启用直通。
+接着运行 `darwin_gpu_guest.c`。它在 Shadow 进程里通过虚拟 IOKit 打开 `IOAccelVMIA`，
+由真实的 supervisor 处理共享页分配、填充和完成等待。客体核对整页，包括填充区以外的原值。
+没有 Metal 设备时，检查会报告跳过回读和客体测试。两项已单独验证，没有启动完整桌面或启用直通。

@@ -151,6 +151,7 @@ tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/ios_framebuffer.py I
 tests/elf-runtime/fixtures/ios_framebuffer.* I
 tests/elf-runtime/fixtures/darwin_gpu_proxy.m I
+tests/elf-runtime/fixtures/darwin_gpu_guest.c I
 runtime/guest/darwin/VMIASurfaceRemote/* I
 runtime/guest/darwin/VMIASimFramebuffer/* I
 runtime/guest/darwin/VMIASimHID/*    I
@@ -201,6 +202,7 @@ runtime/host/linux/*                AELR
 runtime/host/darwin/hv_aarch64*      BGI
 runtime/host/darwin/gpu_*           BGI
 runtime/host/darwin/instance_shared.* BGI
+runtime/host/darwin/instance_jobs.*  BGI
 runtime/host/darwin/*               BG
 runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
@@ -800,7 +802,15 @@ check_darwin_gpu_proxy() {
     gpu_flags=$(runtime_target_cflags "$runtime" test-darwin-gpu-proxy) &&
     xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$runtime" $gpu_flags $gpu_src \
         -framework Foundation -framework Metal -o "$out/I.gpu-proxy" &&
-    "$out/I.gpu-proxy"
+    gpu_guest=$(runtime_target_sources "$runtime" test-darwin-gpu-guest) &&
+    xcrun clang -O2 -Wall -Wextra -Werror -I "$runtime" "$gpu_guest" \
+        -framework CoreFoundation -framework IOKit -o "$out/I.gpu-guest" || return 1
+    "$out/I.gpu-proxy" || {
+        status=$?
+        if [ "$status" = 77 ]; then return 0; fi
+        return "$status"
+    }
+    VMIA_DARWIN_HOST_GPU=0 "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.gpu-guest"
 }
 
 check_I() {

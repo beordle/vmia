@@ -17,7 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -320,22 +319,19 @@ void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t host, int
 
 int darwin_instance_gpu_connect(void) {
     if (broker_channel < 0) return DARWIN_GPU_STANDALONE;
+    // Keep both ends alive until the supervisor acknowledges the server end.
+    // The reply carries no socket, so descriptor transfers are never nested.
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return -1;
     JobReply reply;
     int file = -1;
-    int error = instance_job_call(broker_channel, (JobRequest){.operation = JOB_GPU_CONNECT}, -1, &reply, &file);
+    int error = fcntl(pair[0], F_SETFD, FD_CLOEXEC) || fcntl(pair[1], F_SETFD, FD_CLOEXEC) ||
+        instance_job_call(broker_channel, (JobRequest){.operation = JOB_GPU_CONNECT}, pair[1], &reply, &file);
+    close(pair[1]);
     if (file >= 0) close(file);
-    if (error || reply.value <= 0) return -1;
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/vmia-gpu-%d.sock", (int)reply.value);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
+    if (error || file >= 0 || reply.value != 0) {
+        close(pair[0]);
         return -1;
     }
-    return fd;
+    return pair[0];
 }
-

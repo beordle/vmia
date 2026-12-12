@@ -605,8 +605,21 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
         return darwin_serial_control(argument, (uint32_t)request->argument, request->target, &reply->value);
     }
     case JOB_GPU_CONNECT: {
-        if (darwin_gpu_server_ensure_listener() != 0) return EIO;
-        reply->value = (int64_t)getpid();
+        // The request owns argument until the broker returns. Give the service
+        // its own reference to the worker's connected Unix stream.
+        pid_t peer;
+        int type;
+        socklen_t size = sizeof(peer);
+        if (argument < 0 || getsockopt(argument, SOL_LOCAL, LOCAL_PEERPID, &peer, &size) || peer != host)
+            return EINVAL;
+        size = sizeof(type);
+        if (getsockopt(argument, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_STREAM) return EINVAL;
+        int server = fcntl(argument, F_DUPFD_CLOEXEC, 0);
+        if (server < 0) return errno;
+        if (darwin_gpu_server_start(server)) {
+            close(server);
+            return EIO;
+        }
         return 0;
     }
     default:
