@@ -104,11 +104,14 @@ static int counted_lookup(void *fs, KernelFsNode dir, const char *name, KernelSt
 static void test_leaf_stat(KernelFiles *files) {
     static const KernelFsOps ops = {.stat = counted_stat, .lookup = counted_lookup};
     static unsigned calls;
-    CHECK(kernel_files_mount(files, "/measure", &ops, &calls, (KernelFsNode){0}, 0));
+    KernelMount *measure = kernel_files_mount(files, "/measure", &ops, &calls, (KernelFsNode){0}, 0);
+    CHECK(measure);
     for (unsigned i = 1; i <= 2; ++i) {
         char name[KERNEL_PATH_MAX] = "/measure/leaf", resolved[64] = {0};
         KernelStat status = {0};
-        CHECK_EQ(kernel_files_stat_named(files, KERNEL_AT_FDCWD, name, 0, &status, resolved, sizeof(resolved)), 0);
+        const KernelMount *owner = NULL;
+        CHECK_EQ(kernel_files_stat_named(files, KERNEL_AT_FDCWD, name, 0, &status, &owner, resolved, sizeof(resolved)), 0);
+        CHECK(owner == measure);
         CHECK(!strcmp(resolved, "/measure/leaf"));
         CHECK_EQ(status.ino, i);
         CHECK_EQ(calls, i);
@@ -141,13 +144,13 @@ static void test_tree_queries(void) {
         char resolved[64];
         for (unsigned i = 1; i <= 2; ++i) {
             char name[KERNEL_PATH_MAX] = "/a//b/leaf";
-            CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, name, 0, &st, resolved, sizeof(resolved)), 0);
+            CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, name, 0, &st, NULL, resolved, sizeof(resolved)), 0);
             CHECK(!strcmp(resolved, "/a/b/leaf"));
             CHECK_EQ(calls, i);
             CHECK_EQ(st.ino, i);
         }
         char slash[KERNEL_PATH_MAX] = "/a/b/leaf/";
-        CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, slash, 0, &st, resolved, sizeof(resolved)), -LINUX_ENOTDIR);
+        CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, slash, 0, &st, NULL, resolved, sizeof(resolved)), -LINUX_ENOTDIR);
         CHECK_EQ(calls, 3);
         const char *paths[] = {"/a/mounted/x", "/a/b/../x", "/etc/file"};
         for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {

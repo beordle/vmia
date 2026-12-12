@@ -1,6 +1,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CGGeometry.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/IOBSD.h>
 #include <IOSurface/IOSurface.h>
 #include <bsm/audit.h>
 #include <dlfcn.h>
@@ -368,11 +369,27 @@ static int verify_surface_transfer(char *path) {
            mach_port_mod_refs(task, ready_port, MACH_PORT_RIGHT_RECEIVE, -1);
 }
 
+static int verify_storage(mach_port_t main_port) {
+    io_service_t disk = IOServiceGetMatchingService(main_port, IOBSDNameMatching(main_port, 0, "disk1s1"));
+    io_service_t media = IOServiceGetMatchingService(main_port, IOServiceMatching("IOMedia"));
+    uint64_t disk_id, media_id;
+    if (!disk || !media || IORegistryEntryGetRegistryEntryID(disk, &disk_id) ||
+        IORegistryEntryGetRegistryEntryID(media, &media_id) || disk_id != media_id ||
+        IOObjectRelease(disk) || IOObjectRelease(media) ||
+        IOServiceGetMatchingService(main_port, IOBSDNameMatching(main_port, 0, "vmia-absent-disk"))) return 1;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "framebuffer-observer")) return verify_virtual_display(argv[0], 1);
     if (argc == 3 && !strcmp(argv[1], "surface-receiver")) return surface_receiver(atoi(argv[2]));
     mach_port_t main_port;
     if (IOMainPort(MACH_PORT_NULL, &main_port) || !main_port) return 1;
+    if (verify_storage(main_port)) {
+        fprintf(stderr, "BSD disk name and IOMedia did not resolve to the same registry entry\n");
+        return 61;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--storage")) return mach_port_deallocate(mach_task_self(), main_port) != 0;
     io_registry_entry_t root = IORegistryGetRootEntry(main_port);
     io_registry_entry_t platform = IORegistryEntryFromPath(main_port, "IOService:/");
     if (!root || !platform || root == platform) return 2;

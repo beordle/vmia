@@ -231,13 +231,13 @@ static int stat_at(KernelFiles *files, const GuestMemory *memory, uint64_t dirfd
 }
 
 int kernel_files_stat_named(KernelFiles *files, int dirfd, char name[KERNEL_PATH_MAX], unsigned flags,
-                            KernelStat *out, char *absolute, size_t capacity) {
-    return stat_name(files, dirfd, name, flags, out, NULL, absolute, capacity);
+                            KernelStat *out, const KernelMount **mount, char *absolute, size_t capacity) {
+    return stat_name(files, dirfd, name, flags, out, mount, absolute, capacity);
 }
 
 int kernel_files_stat_at(KernelFiles *files, const GuestMemory *memory, int dirfd, uint64_t address,
-                         unsigned flags, KernelStat *out) {
-    return stat_at(files, memory, (uint64_t)(int64_t)dirfd, address, flags, out, NULL);
+                         unsigned flags, KernelStat *out, const KernelMount **mount) {
+    return stat_at(files, memory, (uint64_t)(int64_t)dirfd, address, flags, out, mount);
 }
 
 // ---- Permissions (refactor/15-credentials.md, section 6) ----------------------------------------

@@ -199,7 +199,50 @@ static int check_merged_paths(void) {
     return 0;
 }
 
+// CoreServices looks up volume metadata by the fsid returned by getfsstat.
+static int check_mount_ids(void) {
+    struct statfs mounts[32];
+    int count = getfsstat(mounts, sizeof(mounts), MNT_NOWAIT);
+    if (count <= 0 || count != getfsstat(NULL, 0, MNT_NOWAIT)) return 1;
+    int devfs = 0, procfs = 0;
+    int failed = 0;
+    for (int i = 0; i < count; ++i) {
+        const char *path = mounts[i].f_mntonname;
+        devfs |= !strcmp(path, "/dev");
+        procfs |= !strcmp(path, "/proc");
+        struct stat st;
+        for (int j = 0; j < i; ++j) {
+            if (mounts[i].f_fsid.val[0] == mounts[j].f_fsid.val[0]) return 2;
+        }
+        struct attrlist request = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FSID};
+        struct { uint32_t size; fsid_t id; } reply = {0};
+        struct statfs fs;
+        int fd = open(path, O_RDONLY | O_DIRECTORY);
+        if (fd < 0 || fstat(fd, &st) || st.st_dev != mounts[i].f_fsid.val[0] ||
+            fstatfs(fd, &fs) || fgetattrlist(fd, &request, &reply, sizeof(reply), 0) ||
+            reply.size != sizeof(reply) || memcmp(&reply.id, &fs.f_fsid, sizeof(fsid_t)) ||
+            memcmp(&reply.id, &mounts[i].f_fsid, sizeof(fsid_t))) {
+            fprintf(stderr, "Inconsistent descriptor volume identity at %s\n", path);
+            failed = 1;
+        }
+        if (fd >= 0) close(fd);
+        if (stat(path, &st) || st.st_dev != mounts[i].f_fsid.val[0] ||
+            statfs(path, &fs) || getattrlist(path, &request, &reply, sizeof(reply), 0) ||
+            reply.size != sizeof(reply) || memcmp(&reply.id, &fs.f_fsid, sizeof(fsid_t)) ||
+            memcmp(&reply.id, &mounts[i].f_fsid, sizeof(fsid_t))) {
+            fprintf(stderr, "Inconsistent mounted volume identity at %s\n", path);
+            failed = 1;
+        }
+    }
+    if (!devfs || !procfs) {
+        fputs("Synthetic mounts missing from getfsstat\n", stderr);
+        return 3;
+    }
+    return failed;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--mount-ids")) return check_mount_ids();
     // Give the private directory an explicit guest owner. The two hosts
     // can map an unmarked directory to different default identities.
     if (argc == 2 && !strcmp(argv[1], "--set-owner")) {

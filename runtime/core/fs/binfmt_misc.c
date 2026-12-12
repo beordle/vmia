@@ -532,6 +532,15 @@ static int binfmt_fs_owns(void *fs, const GuestFdResource *file) {
     return ((const BinfmtFile *)file->metadata)->bm == fs;
 }
 
+static int binfmt_fs_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
+    if (!binfmt_fs_owns(fs, file)) return -LINUX_ENOENT;
+    const BinfmtFile *entry = file->metadata;
+    const char *name = entry->kind == BM_FILE_STATUS ? "status" :
+                       entry->kind == BM_FILE_REGISTER ? "register" : entry->name;
+    int length = snprintf(out, cap, "/%s", name);
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+}
+
 static int binfmt_fs_snapshot(void *fs, KernelFsSnapshot *out) {
     (void)fs;
     strcpy(out->kind, "binfmt_misc");
@@ -540,6 +549,7 @@ static int binfmt_fs_snapshot(void *fs, KernelFsSnapshot *out) {
 
 const KernelFsOps kernel_binfmt_fs_ops = {
     .owns = binfmt_fs_owns,
+    .describe_file = binfmt_fs_describe_file,
     .open = binfmt_fs_open,
     .stat = binfmt_fs_stat,
     .statfs = binfmt_fs_statfs,

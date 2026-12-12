@@ -168,6 +168,11 @@ runtime/host/darwin/launch.* BGI
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
 tests/elf-runtime/fixtures/darwin_sha256.c I
 runtime/third_party/mbedtls/vmia/mbedtls/mbedtls_config.h I
+tests/elf-runtime/fixtures/darwin_iokit_child.c I
+tests/elf-runtime/darwin_boot_storage.sh I
+tests/elf-runtime/darwin_abi_smoke.sh I
+tests/elf-runtime/darwin_desktop.py I
+tests/elf-runtime/test_darwin_desktop.py I
 tests/perf/darwin_ipc.c I
 tests/elf-runtime/fixtures/darwin_dispatch_read.* I
 tests/elf-runtime/fixtures/darwin_task_threads.* I
@@ -873,10 +878,18 @@ check_I() {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_volume_attrs.c" -framework CoreFoundation -o "$volume_test" &&
             volume_native=$(mktemp -d "$out/volume-native.XXXXXX") &&
             "$volume_test" "$(cd "$volume_native" && pwd -P)" &&
+            sh -n "$runtime/../tests/elf-runtime/darwin_boot_storage.sh" &&
+            sh -n "$runtime/../tests/elf-runtime/darwin_abi_smoke.sh" &&
+            python3 -B "$runtime/../tests/elf-runtime/test_darwin_desktop.py" &&
             sh "$runtime/tools/build_macos.sh" "$out/I.worker" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" --mount-ids &&
+            xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations "$runtime/../tests/elf-runtime/fixtures/darwin_iokit_child.c" \
+                -framework IOKit -framework CoreFoundation -framework IOSurface -o "$out/I.iokit" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.iokit" --storage &&
             volume_upper=$(mktemp -d "$out/volume-upper.XXXXXX") &&
             mkdir -p "$volume_upper/System" "$volume_upper/Users/vmia/Desktop" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --mount-ids &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" /Users/vmia/Desktop &&
             merged=$(mktemp -d "$out/volume-merged.XXXXXX") &&
             mkdir -p "$merged/upper/System/Library/cross" "$merged/upper/usr/bin" "$merged/upper/bin" "$merged/mount/dir" &&

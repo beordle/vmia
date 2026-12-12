@@ -146,8 +146,9 @@ mach)
     ;;
 iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
     if [ "$mode" = iokit ]; then
-        xcrun clang -arch arm64 -O2 "$fixtures/darwin_iokit_child.c" -framework IOKit -framework CoreFoundation \
+        xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations "$fixtures/darwin_iokit_child.c" -framework IOKit -framework CoreFoundation \
             -framework IOSurface -o "$out/root/iokit-child"
+        exec "$elfrun" run --engine shadow --egress deny --root /:ro --upper "$out/root" /parent /iokit-child
     elif [ "$mode" = overlay ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_workqueue_child.c" -o "$out/root/workqueue-child"
     elif [ "$mode" = file-flags ]; then
@@ -217,8 +218,6 @@ iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
     done
     if [ "$mode" = launchd ]; then
         "$elfrun" run --instance "$control" /parent
-    elif [ "$mode" = iokit ]; then
-        "$elfrun" run --instance "$control" /parent /iokit-child
     elif [ "$mode" = file-flags ]; then
         "$elfrun" run --instance "$control" /parent /file-flags-child
     elif [ "$mode" = sandbox-files ]; then

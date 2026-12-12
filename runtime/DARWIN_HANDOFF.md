@@ -97,6 +97,50 @@ finder=/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
 两次 `getfsstat`，各返回 3。尚未确认挂载表与故障之间的因果关系。旧的
 `HomeNode` 访问 `0x10` 需要在登录后的会话中另行验证。
 
+### 卷身份和桌面检查（2026-12-13）
+
+检查 I 的 `darwin_volume_attrs.c --mount-ids` 用来宾 `getfsstat(MNT_NOWAIT)`
+给出的挂载点逐项核对路径和描述符上的设备号、文件系统标识，要求设备号不重复、
+且能枚举到 `/dev` 和 `/proc`。这个断言用于 VMIA 的挂载表。
+宿主从 APFS 快照引导时，根目录与快照自身的设备号可能不同。
+`darwin_iokit_child.c --storage` 要求 BSD 名称和 IOMedia 类匹配到同一设备，未知名称不能命中。
+完整 IOKit 用例还会执行 Linux 父进程的 fork、exec、wait 和帧缓冲读写。
+
+用空白写入层启动独立 macOS 来宾。分阶段检查时沿用这次启动的写入层和控制套接字。以下变量指向
+`vmia` 可执行文件、该次启动的写入层、控制套接字和保存截图的已有目录。每个阶段在界面出现后执行。
+
+```sh
+sh tests/elf-runtime/darwin_boot_metal.sh "$vmia" "$upper" "$control"
+sh tests/elf-runtime/darwin_boot_storage.sh "$vmia" "$upper" "$control"
+python3 tests/elf-runtime/darwin_desktop.py "$vmia" "$upper" "$control" login "$out/login.png"
+# 在来宾正常登录后执行。其他测试用户请传 --uid、--gid 和 --folder。
+python3 tests/elf-runtime/darwin_desktop.py "$vmia" "$upper" "$control" desktop "$out/desktop.png"
+```
+
+两个阶段都会查询 WindowServer、opendirectoryd 和 loginwindow 的运行状态。脚本从来宾
+launchd 日志中获取 loginwindow 和登录阶段 SecurityAgent 的动态服务名。
+桌面阶段要求同一用户的 GUI 域中有 Finder 和 Dock，调用来宾 `open` 打开目录，再次核对进程号。默认观察 30 秒。
+检查前后读取本次启动的日志，优先报告关键服务的首次异常退出。服务重启、打开失败、
+黑帧或仅光标会判为失败。最终应查看截图确认用户列表，或菜单栏、Dock 和 Finder 窗口。
+单独的 Finder 进程、后台用户域和非黑像素计数均不能单独证明桌面可用。
+`python3 -B tests/elf-runtime/test_darwin_desktop.py` 使用模拟输出测试判定逻辑。
+
+#### 完整系统实测（macOS 26.0.1）
+
+在 `a0a50db36` 上直接启动 Finder，两次均在 `0x624a070` 崩溃。第二次已在来宾
+重建 `/Volumes/Macintosh HD` 根卷链接并确认可访问。带卷标识修复的版本使用全新写入层，
+Metal 和存储检查通过，故障线程中 `getfsstat` 的返回值从 3 变成 7。首次以 501
+直接启动 Finder 等待约 386 秒后退出 139。补齐 Desktop、Documents、Downloads 后
+再次启动，仍在相同偏移访问 `0x40`。这两次都是登录前的独立进程，尚未验证登录后的 Finder。
+
+在同一个一次性来宾内使用系统自带的 `sysadminctl` 创建本地标准测试用户。
+出现 `Creating user record` 后，`opendirectoryd` 在
+`CFArrayGetCount → CF_IS_OBJC` 访问空地址，缓存偏移 `0x629e54`。
+随后 8 次重启均退出 133，首份重启报告为 guest BRK。测试用户未建成。
+WindowServer 没有异常退出，SecurityAgent 没有启动，终帧为黑屏。
+两阶段探针均先报告目录服务 SIGSEGV。后续应将不创建用户的冷启动与建用户场景分开，
+并保留首次崩溃和重启的不同堆栈。共享缓存偏移只适用于该系统版本，测试不依赖具体地址。
+
 ## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。
