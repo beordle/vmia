@@ -167,7 +167,7 @@ moon run vmia:live-wasm-mixed-node   # dual-arch Wasm E2E (Python 3.12, SQLite, 
 moon run vmia:live-macos             # macOS Apple Silicon suite (shadow + hv + Rosetta + GPU/Audio/GUI/GDB)
 ```
 
-The [self-hosted runners](CONTRIBUTING.md#self-hosted-runners) run preflight on pushes to `main` and manual dispatches. Linux builds a Windows x64 executable and a Linux counter for the optional native Windows smoke test.
+The [self-hosted runners](CONTRIBUTING.md#self-hosted-runners) run preflight on pushes to `main` and manual dispatches. Linux builds a Windows x64 executable and Linux guest programs for the native Windows smoke test. Manual preflight also installs Python, Git and Node.js in Alpine and runs them against a [shared Windows project](docs/cookbook.md#work-with-a-windows-project).
 
 Version-tag releases run the full Linux core suite and the Linux x86-64 and Apple Silicon macOS release baselines on the tagged commit. Uploads to wisp.me require those checks and verification of the packaged release archives. A manual run of the release workflow builds and verifies the bundle in GitHub Actions.
 

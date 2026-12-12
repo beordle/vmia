@@ -41,6 +41,28 @@ The first launch downloads and verifies Alpine 3.21.3. Inside the shell, run `ec
 
 By default the image, home directory and packages live under `%LOCALAPPDATA%\VMIA`. To keep them elsewhere, set `$env:VMIA_HOME` to a dedicated location on NTFS before the first launch. VMIA initializes access for its own empty `home` and `packages` directories. It leaves access to explicit directory mounts under your control.
 
+#### Work with a Windows project
+
+From PowerShell, install the Linux tools once. Choose a dedicated NTFS project directory that you own.
+
+```powershell
+.\vmia.exe shell -- apk add python3 git nodejs
+$project = (Resolve-Path 'C:\work\my project').Path
+.\vmia.exe shell -v "${project}:/work:share" -w /work
+```
+
+The shell starts in `/work`. Edits and deletions there immediately affect the Windows files. To inspect a project without allowing guest writes, use a read-only mount.
+
+```powershell
+.\vmia.exe shell -v "${project}:/work:share,ro" -w /work -- git log -1
+```
+
+The `share` option grants the current AppContainer temporary access through an inheritable Windows access control entry. It requires permission to change the directory ACL. VMIA removes the entry on normal launcher exit, including a guest command that fails. Forcibly terminating the launcher can leave an entry for the old profile. Protected children may refuse inherited access. Plain `-v` keeps the existing ACL. Avoid sharing an entire drive or user profile.
+
+Linux symlinks created in these directories are regular files on Windows. VMIA stores the target text in the file and the link type in an NTFS extended attribute. Guest programs resolve absolute targets from the Linux root. Tools that discard extended attributes during copying lose the link type. VMIA does not translate native Windows junctions into guest links.
+
+#### Run a temporary session
+
 For a temporary session, use a packed x86-64 Linux filesystem. The launcher opens the pack once and hands its file handle to the worker. Directory mounts also require Windows to authorize access to the individual files inside them.
 
 To prepare a pack from a trusted Alpine x86-64 minirootfs tarball, run this command from a source checkout with Python 3. Copy the resulting file next to the extracted Windows executable.

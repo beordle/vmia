@@ -15,6 +15,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include "host/common/socket_addr.h"
+#include "route.h"
 
 static int failure(void) { return -linux_errno_from_wsa(WSAGetLastError()); }
 
@@ -146,11 +147,7 @@ static int connect_socket(KernelHostSocket socket, const KernelSockaddr *address
         if (WSAIoctl((SOCKET)socket, SIO_ROUTING_INTERFACE_QUERY, &native, (DWORD)length, &local,
                      sizeof(local), &bytes, NULL, NULL) == SOCKET_ERROR) {
             if (WSAGetLastError() == WSAENETUNREACH) return -LINUX_ENETUNREACH;
-        } else if (bytes >= sizeof(struct sockaddr_in6) && local.ss_family == AF_INET6 &&
-                   (destination->s6_addr[0] & 0xe0) == 0x20 &&
-                   IN6_IS_ADDR_LINKLOCAL(&((const struct sockaddr_in6 *)&local)->sin6_addr)) {
-            // An IPv4-only uplink can return a link-local source for global
-            // unicast. Routers cannot forward that source beyond this link.
+        } else if (windows_route_scope_mismatch(destination, &local, bytes)) {
             return -LINUX_ENETUNREACH;
         }
     }

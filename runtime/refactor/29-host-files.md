@@ -672,7 +672,7 @@ SQLite 在 WAL 模式下建表、插入数据、关闭和重新打开。Shadow �
 和写保护。此项不实现文件内容加密或新的文件系统隔离策略。模拟器的 SQLite 仍报告
 无法设置文件描述符的 confinement 属性，已观察到数据库可以落盘。
 
-### Windows 目录与链接的实机检查
+## 12. Windows 目录与链接的实机检查
 
 Windows 上的 `-v HOST:/work:share` 显式请求给本次 AppContainer 的独立 SID 添加临时访问项。可组合 `share,ro` 限制写入。
 启动器保留修改 ACL 的句柄，worker 只继承挂载句柄。正常退出时只撤销该 SID 的授权，保留其他授权。
