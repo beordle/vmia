@@ -107,6 +107,18 @@ python3 -B tests/android/cold_boot.py "$vmia" "$rootfs" "$new_report_dir" --runs
 
 `cold_boot.py` 对每轮检查 DropBox 的 `*_anr`、事件日志的 `am_anr` 和 `am_kill` 的 `bg anr` 原因，任一命中即失败。`results.json` 的 `anr` 分开报告 DropBox 计数和日志中去重的进程名。同一事件可同时出现于多个来源。复查时会尝试将客体 `/data/anr/anr_*` 保存到本轮的 `anr.txt`，可配合 [统一跟踪](tracing.md) 的 `--anr` 分析。核对 `guest.log` 中两个接收器的进程启动记录以及 `Finished processing BOOT_COMPLETED for u0`，可以区分广播已处理和观察窗口过短。日志和等待快照都可能被覆盖，空记录本身不能证明广播已完成。
 
+### 分析冷启动耗时
+
+在已有报告目录上执行以下命令，运行中的批次也能查看已结束的轮次。
+
+```sh
+python3 -B tests/android/boot_perf.py "$new_report_dir"
+```
+
+`first_seen_s` 是首次读到启动属性的时间，受查询间隔影响。`milestones_ms` 保留客体从开机起记录的里程碑，单位为毫秒。用相邻里程碑相减定位阶段。应用绑定耗时采用同一用户、PID 和进程名的 `am_proc_start` 与 `am_proc_bound` 日志时间之差。中位数和最近秩 P95 只计入完整样本，`slowest` 给出最慢样本的 PID。另查 `timeouts` 和 `unmatched_starts`，避免把重启成功或日志覆盖误读为无超时。缺少客体日志时 `timing` 为 null。
+
+排查排队时长要在应用启动期间保留 `boot.vmtrace`，用 `vmia trace timeline ... --tid PID --json` 对照主线程。只累计成对的 `sched.ready` 或 `sched.yield` 到下一次 `sched.run`，并裁剪到目标时间段。线程被派发后，宿主仍可能将其换出。执行线程上的墙钟时间不能直接当成 CPU 时间。记录覆盖时，缺失的区间不能推断为空闲。
+
 ### 验证 Android 应用联网
 
 在 Apple Silicon 上给冷启动测试设置 `VMIA_ANDROID_CHECK_NETWORK=1`。脚本读到
