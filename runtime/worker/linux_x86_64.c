@@ -2345,6 +2345,9 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
     if (guest_cpu_host(LINUX_GUEST_MACHINE, &host)) fail("cannot read the host CPU's features");
     MmSpace space = linux_memory_view(&self->space);
     int lazy_mode = worker.spec && worker.spec->restore_lazy;
+    // A managed cut is already pinned locally. Fault it in on demand, as
+    // on Windows and Darwin. There is no post-copy peer waiting for a drain.
+    int background_fetch = !worker.spec || !worker.spec->handoff;
 
     // Probe for multi-process SNAPSHOT_SESSION before loading any guest memory.
     SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
@@ -2444,7 +2447,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         restore.required_pid = (int32_t)span.pid;
         restore.source_base = span.offset;
         error = kernel_snapshot_restore_source(&restore, &member_src);
-        if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, 1))
+        if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, background_fetch))
             error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,
                                          "cannot start lazy snapshot pager");
         if (!error && !self->restoring.count)
@@ -2511,7 +2514,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         }
         error = kernel_snapshot_restore(&restore, data, (size_t)status.st_size);
     }
-    if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, 1))
+    if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, background_fetch))
         error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,
                                      "cannot start lazy snapshot pager");
     if (!error && !self->restoring.count) error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
