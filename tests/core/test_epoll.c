@@ -17,7 +17,6 @@
 #include "host/posix/host_file.h"
 
 #include <pthread.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
@@ -439,8 +438,7 @@ static void check_fifo_exclusive_source(KernelEpollRegistry *reg, Instance *inst
 }
 
 static void check_epoll_queue_lifetime(void) {
-    KernelInstanceShared *shared = calloc(1, sizeof(*shared));
-    CHECK(shared != NULL);
+    KernelInstanceShared *shared = test_instance_map();
     if (!shared) return;
     static GuestFdTable table;
     KernelLocalInstance local;
@@ -520,7 +518,7 @@ static void check_epoll_queue_lifetime(void) {
     guest_fd_table_close_all(&table);
     kernel_current = previous;
     kernel_local_instance_destroy(&local);
-    free(shared);
+    test_instance_unmap(shared);
 }
 
 typedef struct {
