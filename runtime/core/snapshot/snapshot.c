@@ -2596,6 +2596,19 @@ static int finish_memory(KernelSnapshotRestore *restore, const RestoreState *sta
         space->memory->lazy = restore->lazy;
         int error = snapshot_lazy_arm_all(restore->lazy);
         if (error) return FAIL(restore, error, "cannot arm lazy snapshot memory");
+        // Several threads can immediately enter the same translated code and
+        // access each other's stacks, futexes and allocator state. Install
+        // those pages under the restore barrier. Cold read-only data can
+        // still fault in later. Only chunks with saved bytes are touched.
+        if (restore->prefault_threads && state->task_count > 1) {
+            for (size_t i = 0; i < state->region_count; ++i) {
+                GuestRegion region = state->regions[i];
+                if (!(region.permissions & (GUEST_EXEC | GUEST_WRITE))) continue;
+                error = snapshot_lazy_ready(restore->lazy, region.start.value, region.size);
+                if (error) return FAIL(restore, error, "cannot prepare multithreaded memory at 0x%llx",
+                                       (unsigned long long)region.start.value);
+            }
+        }
     }
     return 0;
 }
@@ -3160,8 +3173,9 @@ static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, u
         return error;
     }
     kernel_task_set_tid(task, (int32_t)record.tid); // the process table's (restore_process_table)
-    if (!grow((void **)&state->tasks, &state->task_capacity, state->task_count, sizeof(*state->tasks)))
-        state->tasks[state->task_count++] = task;
+    if ((error = grow((void **)&state->tasks, &state->task_capacity, state->task_count, sizeof(*state->tasks))))
+        return FAIL(restore, error, "cannot retain restored threads");
+    state->tasks[state->task_count++] = task;
     kernel_cred_adopt(task);          // its credentials, and the instance's identity, likewise
     // Its name likewise, where the table keeps one; the process's otherwise. The host thread that
     // will run it takes the name as it starts (not this one, which restores every thread).

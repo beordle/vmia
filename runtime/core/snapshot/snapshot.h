@@ -521,6 +521,9 @@ struct KernelSnapshotRestore {
     // are registered for on-demand faulting instead of copied eagerly into guest memory; source_base
     // is the byte offset of the snapshot stream's start within the pager's SnapshotSource.
     struct SnapshotLazy *lazy;
+    // Local pagers whose fault path can temporarily expose a writable view.
+    // Prefault code and mutable memory before releasing multiple threads.
+    int prefault_threads;
     uint64_t source_base;
     // Optional cap in bytes on the initial offset-0 buffered fetch in kernel_snapshot_restore_source
     // (0 uses the default 1 MiB Hot Bundle window; memory-constrained hosts can pass e.g. 64 KiB).
