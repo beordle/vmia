@@ -38,6 +38,7 @@ DarwinDevicePropertyTable darwin_device_media_properties(void);
 DarwinDevicePropertyTable darwin_device_usb_controller_properties(void);
 DarwinDevicePropertyTable darwin_device_bluetooth_properties(void);
 DarwinDevicePropertyTable darwin_device_consumer_hid_properties(void);
+DarwinDevicePropertyTable darwin_device_watchdog_properties(void);
 
 // Multi-level IOKit class conformance checks for each modeled device.
 int darwin_device_nvram_conforms(const char *class_name);
@@ -53,6 +54,7 @@ int darwin_device_media_conforms(const char *class_name);
 int darwin_device_usb_controller_conforms(const char *class_name);
 int darwin_device_bluetooth_conforms(const char *class_name);
 int darwin_device_consumer_hid_conforms(const char *class_name);
+int darwin_device_watchdog_conforms(const char *class_name);
 
 struct KernelDarwinDevices;
 
@@ -83,5 +85,10 @@ uint32_t darwin_device_virtio_sound_call_method(struct KernelDarwinDevices *dev,
                                                 const DarwinIOMethod *method,
                                                 uint8_t *out_struct, size_t out_struct_cap, size_t *out_struct_size,
                                                 uint64_t *out_scalars, uint32_t *out_scalar_count);
+
+// Virtual IOWatchdogUserClient IOConnectCallMethod handler.
+uint32_t darwin_device_watchdog_call_method(const DarwinIOMethod *method,
+                                            uint8_t *out_struct, size_t out_struct_cap, size_t *out_struct_size,
+                                            uint64_t *out_scalars, uint32_t *out_scalar_count);
 
 #endif
