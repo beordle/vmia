@@ -742,6 +742,10 @@ static int shared_park(KernelTask *task, ParkedShared *parked) {
         wait->queue = &parked->watch.queue;
         wait->waiter.interest_mask = GUEST_EVENT_IN;
         kernel_wq_add(wait->queue, &wait->waiter);
+        // A relay prunes watches with no local waiter, including between park
+        // attempts. Subscribe after enqueue on every attempt. A wake before
+        // subscription is visible in the shared record under its current bucket.
+        kernel_wake_arm(view->wake, &w->wake);
         uint32_t bucket = atomic_load(&w->bucket);
         shared_lock(view, bucket);
         for (uint32_t owner; (owner = atomic_load(&w->bucket)) != bucket;) {
@@ -804,7 +808,6 @@ static int shared_wait(KernelFutexShared *view, KernelFutexKey key, const uint32
         atomic_store(&w->bucket, bucket);
         atomic_store(&w->state, SHARED_QUEUED);
         kernel_wake_watch(view->wake, &parked->watch, &w->wake);
-        kernel_wake_arm(view->wake, &w->wake);
         shared_lock(view, bucket);
         if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) {
             shared_unlock(view, bucket);

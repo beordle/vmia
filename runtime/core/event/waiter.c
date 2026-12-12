@@ -7,6 +7,7 @@
 
 void kernel_blocker_init(KernelThreadBlocker *b) {
     memset(b, 0, sizeof(*b));
+    atomic_init(&b->signaled, 0);
     kernel_mutex_init(&b->lock);
     kernel_cond_init(&b->cond);
 }
@@ -24,8 +25,8 @@ void kernel_blocker_destroy(KernelThreadBlocker *b) {
 
 void kernel_blocker_reset(KernelThreadBlocker *b) {
     kernel_mutex_lock(&b->lock);
-    b->signaled = 0;
     b->events = 0;
+    atomic_store_explicit(&b->signaled, 0, memory_order_release);
     kernel_mutex_unlock(&b->lock);
 }
 
@@ -33,8 +34,8 @@ void kernel_blocker_signal(KernelThreadBlocker *b, uint32_t events) {
     KernelWakeCallback cb = NULL;
     void *ctx = NULL;
     kernel_mutex_lock(&b->lock);
-    b->signaled = 1;
     b->events |= events;
+    atomic_store_explicit(&b->signaled, 1, memory_order_release);
     cb = b->wake_cb;
     ctx = b->wake_ctx;
     kernel_cond_signal(&b->cond);

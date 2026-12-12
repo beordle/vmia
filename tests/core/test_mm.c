@@ -753,6 +753,38 @@ static void file_mappings(void) {
     free(child.regions);
 }
 
+// Compare the top-down search with an exhaustive page bitmap, including loader order,
+// an intervening stack and shared views that reserve the whole 64 KiB granule.
+static void fragmented_search(void) {
+    enum { PAGES = 160, N = 47 };
+    GuestRegion ranges[N];
+    GuestMemory mem = empty();
+    mem.regions = ranges;
+    mem.region_count = N;
+    mem.stack = (GuestRegion){.start = {119 * PAGE}, .size = 3 * PAGE, .permissions = RW};
+    unsigned char busy[PAGES] = {0};
+    memset(busy + 119, 1, 3);
+    for (unsigned i = 0; i < N; ++i) {
+        unsigned page = 15 + 3 * ((i * 13) % N);
+        if (page >= 119 && page < 122) page = 118;
+        int shared = i % 15 == 0;
+        ranges[i] = (GuestRegion){.start = {page * PAGE}, .size = PAGE,
+                                  .permissions = RW | (shared ? GUEST_SHARED : 0)};
+        if (shared) memset(busy + (page & ~15u), 1, 16);
+        else busy[page] = 1;
+    }
+    for (unsigned high = 1; high <= PAGES; ++high) {
+        for (unsigned n = 1; n <= 9; ++n) {
+            unsigned run = 0, at = 0;
+            for (unsigned i = high - 1; i; --i) {
+                run = busy[i] ? 0 : run + 1;
+                if (run == n) { at = i; break; }
+            }
+            CHECK_EQ(mm_find_free(&mem, PAGE, high * PAGE, n * PAGE), at * PAGE);
+        }
+    }
+}
+
 int main(void) {
     GuestMemory memory = empty();
 
@@ -823,6 +855,7 @@ int main(void) {
 
     free(memory.regions);
     free(search.regions);
+    fragmented_search();
     system_calls();
     advise_discarding();
     shared_window();

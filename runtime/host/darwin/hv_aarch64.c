@@ -371,8 +371,11 @@ static void publish_resident(HvProcess *proc) {
 
 static void pt_unmap_range(HvProcess *proc, uint64_t start, size_t size) {
     uint64_t end = size > UINT64_MAX - start ? UINT64_MAX : start + size;
-    if (end > proc->space->high) end = proc->space->high;
-    if (start < proc->space->low) start = proc->space->low;
+    if (end > HV_EL1_VA) end = HV_EL1_VA;
+    if (darwin_space_managed(proc->space)) {
+        if (end > proc->space->high) end = proc->space->high;
+        if (start < proc->space->low) start = proc->space->low;
+    }
     if (start >= end) return;
     pthread_mutex_lock(&proc->pt_lock);
     if (pt_unmap_locked(proc, proc->l1_table, pt_top_shift(proc), start, end)) {
@@ -516,7 +519,11 @@ static int hv_init_vm(void) {
 static int hv_proc_demand_map(HvProcess *proc, uint64_t va, unsigned access) {
     GuestMemory *mem = &proc->space->memory;
     uint64_t page_va = va & ~(uint64_t)(mem->page_size - 1);
-    if (page_va < proc->space->low || page_va >= proc->space->high) return 1;
+    // A fixed ELF can use separate backing in DARWIN_SPACE_HOST, which
+    // has no arena bounds. Its region table still governs every access.
+    if (page_va >= HV_EL1_VA) return 1;
+    if (darwin_space_managed(proc->space) && (page_va < proc->space->low || page_va >= proc->space->high))
+        return 1;
 
     kernel_rwlock_read_lock(&proc->process->locks.mm);
     const GuestRegion *region = &mem->stack;
@@ -526,7 +533,7 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va, unsigned access) {
     }
     int fault = region ? 2 : 1;
     if (region && (region->permissions & access) == access) {
-        uintptr_t bytes = (uintptr_t)darwin_space_at(proc->space, page_va);
+        uintptr_t bytes = (uintptr_t)guest_memory_data(mem, page_va);
         if (bytes) {
             // EL0 translations are scoped to the ASID in TTBR0. The shared EL1 vectors
             // have the same mapping in every page table and stay global.
@@ -552,12 +559,18 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va, unsigned access) {
                     // only leaves in this guest block that share both the
                     // same region (permissions) and the same host page.
                     uint64_t base = page_va & ~(uint64_t)(HV_PAGE_SIZE - 1);
+                    // Under the mm read lock, a single backing extent gives all
+                    // sibling addresses. Split blocks still need per-leaf translation.
+                    int contiguous = mem->page_size < HV_PAGE_SIZE &&
+                                     guest_memory_piece(mem, base, HV_PAGE_SIZE) == HV_PAGE_SIZE;
                     uint64_t *leaves = entry - (page_va - base) / mem->page_size;
                     for (size_t off = 0; off < HV_PAGE_SIZE; off += mem->page_size) {
                         if (base + off - region->start.value >= region->size) continue;
                         uint64_t *leaf = &leaves[off / mem->page_size];
                         if (*leaf & PTE_VALID) continue;
-                        uintptr_t at = base + off == page_va ? bytes : (uintptr_t)darwin_space_at(proc->space, base + off);
+                        uintptr_t at = bytes;
+                        if (contiguous) at = bytes - (page_va - base) + off;
+                        else if (base + off != page_va) at = (uintptr_t)guest_memory_data(mem, base + off);
                         if (at - host >= HV_PAGE_SIZE) continue;
                         *leaf = (ipa + (at - host)) | PTE_VALID | PTE_PAGE | PTE_AF | PTE_SH_INNER | flags;
                         proc->resident += mem->page_size;
@@ -1119,7 +1132,7 @@ static void hv_thread_finish(HvThread *t) {
         kernel_rwlock_read_lock(&proc->process->locks.mm);
         if (!(t->clear_tid & 3) &&
             guest_memory_piece_prefix(&proc->space->memory, address, sizeof(uint32_t), GUEST_WRITE) == sizeof(uint32_t)) {
-            _Atomic uint32_t *word = (_Atomic uint32_t *)darwin_space_at(proc->space, t->clear_tid);
+            _Atomic uint32_t *word = (_Atomic uint32_t *)guest_memory_data(&proc->space->memory, t->clear_tid);
             if (word) atomic_store_explicit(word, 0, memory_order_release);
         } else {
             uint32_t zero = 0;
@@ -1134,10 +1147,13 @@ static void hv_thread_finish(HvThread *t) {
         kernel_lock_release(task);
         kernel_sched_notify(&hv.sched);
     }
-    kernel_task_release(task);
+    // The signal relay walks process->tasks while marking the whole group
+    // exiting. Detaching a marked thread must not cut that walk short by
+    // clearing next_task. Detach also releases the task's parked syscall.
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     darwin_guest_thread_detach(&t->dthread);
-
     size_t remaining = atomic_fetch_sub_explicit(&proc->live_threads, 1, memory_order_acq_rel) - 1;
+    kernel_lock_release(task);
     if (remaining == 0) {
         int32_t status = kernel_process_ending(proc->process);
         int signal = status & 0x7f;
