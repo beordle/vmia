@@ -120,10 +120,49 @@ static void check_processes(void) {
     kernel_wake_destroy(&wake);
 }
 
+// Darwin can use a native PID above the range of the guest PID allocator.
+static void check_targeted_ring(void) {
+    KernelWakeArea *area = &shared->area;
+    memset(area, 0, sizeof(*area));
+    KernelWake wake = {.area = area};
+    const int32_t high = KERNEL_PID_MAX + 7;
+    atomic_store(&area->doorbells[0].pid, 7);
+    atomic_store(&area->pid_doorbell[7], 1);
+    atomic_store(&area->doorbells[1].pid, high);
+    kernel_wake_ring_pid(&wake, high);
+    CHECK_EQ(atomic_load(&area->doorbells[1].ring), 1);
+    CHECK_EQ(atomic_load(&area->doorbells[0].ring), 0);
+    kernel_wake_process_gone(area, high);
+    kernel_wake_ring_pid(&wake, high);
+    kernel_wake_ring_pid(&wake, 7);
+    CHECK_EQ(atomic_load(&area->doorbells[1].ring), 1);
+    CHECK_EQ(atomic_load(&area->doorbells[0].ring), 1);
+}
+
+// A transient shared point may have several senders in one process. The last
+// one must disarm it: after unlinking it the relay cannot find the point again.
+static void check_last_sender(void) {
+    KernelWake wake;
+    KernelWakePoint space = {0};
+    KernelWakeWatch first, second;
+    kernel_wake_init(&wake, NULL, NULL, NULL, NULL);
+    atomic_store(&wake.doorbell, 1);
+    kernel_wake_watch(&wake, &first, &space);
+    kernel_wake_watch(&wake, &second, &space);
+    atomic_store(&space.watchers[0], 3); // this process and another
+    kernel_wake_unwatch_and_disarm(&wake, &first);
+    CHECK_EQ(atomic_load(&space.watchers[0]), 3);
+    kernel_wake_unwatch_and_disarm(&wake, &second);
+    CHECK_EQ(atomic_load(&space.watchers[0]), 1);
+    kernel_rwlock_destroy(&wake.lock);
+}
+
 int main(void) {
+    check_last_sender();
     shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shared == MAP_FAILED) return 1;
     check_local();
+    check_targeted_ring();
     check_processes();
     return check_result();
 }

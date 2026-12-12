@@ -228,11 +228,14 @@ static inline void event_trim_high_water(DarwinWorkqueue *queue) {
         --queue->event_high_water;
 }
 
-static DarwinWorkqueueEvent *event_alloc_slot(DarwinWorkqueue *queue) {
+// Lookup is speculative: EV_DELETE can miss and EV_ADD can fail validation.
+// Only event_index_add commits a free slot, under the same ABI lock.
+static DarwinWorkqueueEvent *event_free_slot(DarwinWorkqueue *queue) {
     while (queue->free_count) {
-        uint16_t idx = queue->free_slots[--queue->free_count];
+        uint16_t idx = queue->free_slots[queue->free_count - 1];
         if (idx < DARWIN_WORKQ_EVENTS_MAX && !queue->events[idx].event.filter)
             return &queue->events[idx];
+        --queue->free_count; // discard stale entries only
     }
     if (queue->event_high_water < DARWIN_WORKQ_EVENTS_MAX)
         return &queue->events[queue->event_high_water];
@@ -273,6 +276,8 @@ static int is_event_manager_event(const DarwinKevent *ev, uint64_t workloop);
 static void event_index_add(DarwinWorkqueue *queue, const DarwinWorkqueueEvent *slot, int is_new) {
     uint16_t idx = (uint16_t)(slot - queue->events);
     uint16_t val = (uint16_t)(idx + 1);
+    if (is_new && queue->free_count && queue->free_slots[queue->free_count - 1] == idx)
+        --queue->free_count;
     if ((size_t)idx + 1 > queue->event_high_water) queue->event_high_water = (size_t)idx + 1;
     hash_insert(queue->event_hash, event_hash_bucket(slot->workloop, slot->event.filter, slot->event.ident), val);
     if (slot->event.filter == EVFILT_MACHPORT)
@@ -320,6 +325,8 @@ static DarwinWorkqueueEvent *event_hash_find(DarwinWorkqueue *queue, uint64_t wo
 static void refresh_process_watch(KernelProcess *process, DarwinWorkqueueEvent *event) {
     if (!event->process_watch) return;
     KernelProcessTable *table = kernel_cred_table(process);
+    // Pending local state may need clearing after the interest mask changed.
+    if (!event->pending && !kernel_ptable_watch_ready(table, event->process_watch)) return;
     KernelProcessLifecycle pending;
     if (kernel_ptable_process_events(table, process->pid, event->process_watch, &pending)) return;
     event->lifecycle = pending;
@@ -981,7 +988,8 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         return -LINUX_EOPNOTSUPP;
     }
     DarwinWorkqueueEvent *found = event_hash_find(queue, workloop, event.filter, event.ident, event.udata);
-    DarwinWorkqueueEvent *empty = found ? NULL : event_alloc_slot(queue);
+    DarwinWorkqueueEvent *empty = !found && (event.flags & (EV_ADD | EV_DELETE)) == EV_ADD
+                                      ? event_free_slot(queue) : NULL;
     if (sync) return change_sync_waiter(task, darwin, workloop, &event, found, empty);
     if (event.flags & EV_DELETE) {
         if (!found) return workloop && (event.flags & EV_ADD) ? 0 : -LINUX_ENOENT;
