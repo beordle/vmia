@@ -7,7 +7,7 @@ import unittest
 from ios_navigation import check, measure
 
 
-def frame(general, *, icons=True, button=True, bottom_up=False):
+def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False):
     # Minimal BMP with marks in the title and label regions. No Apple assets
     # or simulator installation required. Coordinates are viewer pixels.
     pixels = bytearray(b"\xff" * (1280 * 720 * 3))
@@ -31,6 +31,10 @@ def frame(general, *, icons=True, button=True, bottom_up=False):
         mark(490, 72, 115, 12)
         for y in (235, 279, 323, 367, 411, 455, 499, 572):
             mark(536, y - 4, 85, 9)
+            if y == 323 and faint_siri:
+                mark(500, y - 11, 23, 23, 235)
+                mark(504, y - 6, 12, 12, 255)
+                continue
             mark(500, y - 11, 23, 23, 222)
             if icons:
                 mark(504, y - 6, 12, 12, 64)
@@ -54,6 +58,13 @@ class SettingsNavigationTest(unittest.TestCase):
         self.frames[0] = frame(False, icons=False)
         self.compare()
         with self.assertRaisesRegex(ValueError, "start: 8/8 Settings icons"):
+            self.compare(require_icons=True)
+
+    def test_faint_catalog_icon_after_second_return(self):
+        self.frames[4] = frame(False, faint_siri=True)
+        self.assertEqual(self.frames[4].missing, ["Apple Intelligence & Siri"])
+        self.compare(require_back_button=True)
+        with self.assertRaisesRegex(ValueError, "back 2: 1/8 Settings icons"):
             self.compare(require_icons=True)
 
     def test_second_return_stuck_even_when_button_missing(self):

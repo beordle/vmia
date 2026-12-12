@@ -8,6 +8,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 @protocol ShapeEffects
@@ -25,6 +26,8 @@
 @end
 
 @protocol SymbolResource
++ (id<SymbolResource>)graphicSymbolResourceWithRecipe:(NSDictionary *)recipe url:(NSURL *)url;
++ (id<SymbolResource>)assetCatalogResourceWithURL:(NSURL *)url imageName:(NSString *)name error:(NSError **)error;
 + (id<SymbolResource>)defaultResource;
 - (id<IconDescriptor>)descriptor;
 - (void)setSymbolName:(NSString *)name;
@@ -33,12 +36,7 @@
 
 // IconServices returns a wrapper even when the GPU's output never reaches
 // its IOSurface. Read the public CGImage pixels after the draw completes.
-static int draw_symbol(NSString *name, unsigned char *pixels) {
-    Class<SymbolResource> cls = NSClassFromString(@"ISGraphicSymbolResource");
-    CHECK(cls && [(Class)cls respondsToSelector:@selector(defaultResource)]);
-    id<SymbolResource> resource = [cls defaultResource];
-    [resource setSymbolName:name];
-    [resource.descriptor setName:name];
+static int read_resource(id<SymbolResource> resource, unsigned char *pixels) {
     __attribute__((objc_precise_lifetime)) id<SymbolImage> image =
         [resource imageForSize:CGSizeMake(32, 32) scale:2];
     CHECK([image respondsToSelector:@selector(CGImage)]);
@@ -52,6 +50,16 @@ static int draw_symbol(NSString *name, unsigned char *pixels) {
     CHECK(ctx);
     CGContextDrawImage(ctx, CGRectMake(0, 0, 64, 64), cg);
     CGContextRelease(ctx);
+    return 0;
+}
+
+static int draw_symbol(NSString *name, unsigned char *pixels) {
+    Class<SymbolResource> cls = NSClassFromString(@"ISGraphicSymbolResource");
+    CHECK(cls && [(Class)cls respondsToSelector:@selector(defaultResource)]);
+    id<SymbolResource> resource = [cls defaultResource];
+    [resource setSymbolName:name];
+    [resource.descriptor setName:name];
+    CHECK(!read_resource(resource, pixels));
     unsigned opaque = 0, clear = 0;
     for (size_t i = 3; i < 64 * 64 * 4; i += 4) {
         opaque += pixels[i] > 128;
@@ -76,6 +84,107 @@ static int check_icons(void) {
     fprintf(stderr, "IconServices: %u different opaque pixels, repeated gear matched\n", changed);
     return 0;
 }
+
+#if VMIA_TEST_EARLY_METAL
+// IconServices saves cache metadata with Foundation atomic writes. Check
+// both a new path and a replacement in this test instance's temporary area.
+static int check_cache_write(void) {
+    NSString *tmp = NSProcessInfo.processInfo.environment[@"TMPDIR"];
+    CHECK(tmp.length);
+    NSURL *url = [NSURL fileURLWithPath:[tmp stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
+    for (unsigned version = 1; version <= 2; ++version) {
+        NSError *error = nil;
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:@{@"version": @(version)}
+                                                                  format:NSPropertyListBinaryFormat_v1_0
+                                                                 options:0 error:&error];
+        CHECK(data);
+        BOOL ok = [data writeToURL:url options:NSDataWritingAtomic error:&error];
+        if (!ok) fprintf(stderr, "Settings cache: %s\n", error.description.UTF8String);
+        CHECK(ok && [data isEqualToData:[NSData dataWithContentsOfURL:url]]);
+    }
+    CHECK([[NSFileManager defaultManager] removeItemAtURL:url error:nil]);
+    fprintf(stderr, "Settings cache: atomic creation and replacement passed\n");
+    return 0;
+}
+
+// The 26.1 English Settings list uses seven symbol recipes and one named
+// asset. Read their system definitions, including colors and rendering mode.
+static int check_settings_rows(void) {
+    NSString *version = NSProcessInfo.processInfo.environment[@"SIMULATOR_RUNTIME_VERSION"];
+    if (![version isEqualToString:@"26.1"] && ![version hasPrefix:@"26.1."]) {
+        fprintf(stderr, "SKIP Settings icon recipes: fixture targets iOS 26.1\n");
+        return 0;
+    }
+    const char *root = getenv("SIMULATOR_ROOT");
+    CHECK(root);
+    NSString *bundle = [@(root) stringByAppendingPathComponent:@"System/Library/CoreServices/MobileCoreTypes.bundle"];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[bundle stringByAppendingPathComponent:@"Info.plist"]];
+    CHECK(info);
+    NSMutableDictionary *types = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"UTImportedTypeDeclarations", @"UTExportedTypeDeclarations"]) {
+        for (NSDictionary *entry in info[key]) {
+            if (entry[@"UTTypeIdentifier"] && entry[@"UTTypeIcons"])
+                types[entry[@"UTTypeIdentifier"]] = entry[@"UTTypeIcons"];
+        }
+    }
+    Class<SymbolResource> symbols = NSClassFromString(@"ISGraphicSymbolResource");
+    CHECK([(Class)symbols respondsToSelector:@selector(graphicSymbolResourceWithRecipe:url:)]);
+    NSMutableSet *images = [NSMutableSet set];
+    NSArray *rows = @[@"gear", @"accessibility", @"apple-intelligence", @"camera",
+                      @"home-screen", @"search", @"standby", @"screen-time"];
+    for (NSString *name in rows) @autoreleasepool {
+        BOOL app = [name isEqualToString:@"apple-intelligence"];
+        NSString *prefix = app ? @"com.apple.application-icon." : @"com.apple.graphic-icon.";
+        NSDictionary *icons = types[[prefix stringByAppendingString:name]];
+        fprintf(stderr, "Settings %s: ", name.UTF8String);
+        CHECK(icons);
+        id<SymbolResource> resource;
+        if (app) {
+            Class<SymbolResource> catalog = NSClassFromString(@"ISAssetCatalogResource");
+            CHECK([(Class)catalog respondsToSelector:@selector(assetCatalogResourceWithURL:imageName:error:)]);
+            NSURL *url = [NSURL fileURLWithPath:[bundle stringByAppendingPathComponent:@"Assets.car"]];
+            CHECK(icons[@"UTTypeIconName"]);
+            NSError *error = nil;
+            resource = [catalog assetCatalogResourceWithURL:url imageName:icons[@"UTTypeIconName"] error:&error];
+            if (!resource) fprintf(stderr, "%s\n", error.description.UTF8String);
+        } else {
+            CHECK(icons[@"ISGraphicIconConfiguration"]);
+            resource = [symbols graphicSymbolResourceWithRecipe:icons[@"ISGraphicIconConfiguration"] url:nil];
+        }
+        CHECK(resource);
+        unsigned char pixels[64 * 64 * 4] = {0};
+        CHECK(!read_resource(resource, pixels));
+        unsigned opaque = 0, low = 255, high = 0, chromatic = 0, edges = 0;
+        // Ignore the rounded border. A solid placeholder can be fully opaque.
+        for (unsigned y = 8; y < 56; ++y) {
+            for (unsigned x = 8; x < 56; ++x) {
+                const unsigned char *pixel = pixels + 4 * (y * 64 + x);
+                if (pixel[3] < 230) continue;
+                ++opaque;
+                low = MIN(low, pixel[1]);
+                high = MAX(high, pixel[1]);
+                chromatic += abs(pixel[0] - pixel[2]) > 40;
+                if (x > 8) {
+                    const unsigned char *previous = pixel - 4;
+                    if (previous[3] >= 230 && abs(pixel[1] - previous[1]) >= 5) ++edges;
+                }
+            }
+        }
+        fprintf(stderr, "%u opaque, green %u..%u, %u colored\n", opaque, low, high, chromatic);
+        // A stacked icon can have a very light outline. Verify the outline
+        // independently so an opaque vertical gradient alone cannot pass.
+        CHECK(opaque >= 1024 && edges > 20);
+        if (app && high < low + 40)
+            fprintf(stderr, "Settings %s: low contrast in catalog render\n", name.UTF8String);
+        if (!app) CHECK(high >= low + 40);
+        if ([name isEqualToString:@"accessibility"] || [name isEqualToString:@"screen-time"])
+            CHECK(chromatic > 256);
+        [images addObject:[NSData dataWithBytes:pixels length:sizeof(pixels)]];
+    }
+    CHECK(images.count == rows.count);
+    return 0;
+}
+#endif
 
 // Simulator notifications may be unavailable. Verify that the completion
 // handler can see each new frame on the same shared surface without a sleep.
@@ -220,6 +329,10 @@ int main(int argc, char **argv) {
             CHECK(dlopen(icons, RTLD_NOW));
             CHECK(!check_icons());
         }
+#if VMIA_TEST_EARLY_METAL
+        CHECK(!check_cache_write());
+        CHECK(!check_settings_rows());
+#endif
         CHECK(!check_surface_completion(device));
         CHECK([shape sharedCIContext] == context && MTLCreateSystemDefaultDevice() == device);
         return 0;
