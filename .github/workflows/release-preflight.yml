@@ -6,6 +6,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      live_handoff:
+        description: Run only the live Linux-Windows-Linux migration on paired private runners
+        type: boolean
+        default: false
       terminal_only:
         description: Run Windows archive, terminal and default environment checks
         type: boolean
@@ -24,8 +28,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  live:
+    if: github.event_name == 'workflow_dispatch' && inputs.live_handoff
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/live-handoff.yml
+
   linux:
-    if: ${{ !inputs.terminal_only }}
+    if: "!inputs.live_handoff && !inputs.terminal_only"
     name: Release baseline (Linux x64)
     runs-on: [self-hosted, Linux, X64, vmia]
     timeout-minutes: 40
@@ -37,7 +48,7 @@ jobs:
 
   macos:
     name: Release baseline (macOS ARM64)
-    if: inputs.full || (vars.VMIA_MACOS_RUNNER == 'true' && !inputs.terminal_only)
+    if: inputs.full || (!inputs.live_handoff && vars.VMIA_MACOS_RUNNER == 'true' && !inputs.terminal_only)
     runs-on: [self-hosted, macOS, ARM64, vmia]
     timeout-minutes: 40
     steps:
@@ -48,7 +59,7 @@ jobs:
 
   windows-build:
     name: Cross-build Windows x64 and guest fixture
-    if: vars.VMIA_WINDOWS_RUNNER == 'true'
+    if: "!inputs.live_handoff && vars.VMIA_WINDOWS_RUNNER == 'true'"
     runs-on: [self-hosted, Linux, X64, vmia]
     timeout-minutes: 30
     steps:

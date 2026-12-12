@@ -1,0 +1,70 @@
+name: Live managed handoff
+on: workflow_call
+permissions:
+  contents: read
+  actions: read
+
+# Each job keeps its private key in its own temporary directory. Only public
+# certificates and the static fixture travel via the workflow artifact service.
+jobs:
+  linux:
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build both launchers and a common guest image
+        run: sh tests/matrix/live_fixture.sh "$RUNNER_TEMP/live"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fixture-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/live/public/
+          if-no-files-found: error
+          retention-days: 1
+      - uses: ./.github/actions/live-peer
+        with:
+          artifact: client-${{ github.run_attempt }}
+      - name: Move live writers to Windows and back
+        run: |
+          cd "$RUNNER_TEMP/live"
+          timeout 600 python3 public/live_handoff.py test
+      - name: Remove test identity
+        if: always()
+        run: python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[1]).unlink(missing_ok=True)' "$RUNNER_TEMP/live/key.pem"
+  windows:
+    runs-on: [self-hosted, Windows, X64, vmia]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Create the Windows endpoint identity
+        shell: powershell
+        run: |
+          $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP live) -Force
+          $openssl = Join-Path (Split-Path (Split-Path (Get-Command git.exe).Source)) 'usr\bin\openssl.exe'
+          python tests/matrix/live_handoff.py identity windows $work.FullName $openssl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/live/windows.crt
+          if-no-files-found: error
+          retention-days: 1
+      - uses: ./.github/actions/live-peer
+        with:
+          artifact: fixture-${{ github.run_attempt }}
+      - name: Run the staging and source agents
+        shell: powershell
+        run: |
+          Set-Location (Join-Path $env:RUNNER_TEMP live)
+          python public/live_handoff.py windows
+      - name: Remove test identity
+        if: always()
+        shell: powershell
+        run: |
+          $key = Join-Path $env:RUNNER_TEMP 'live\key.pem'
+          if (Test-Path $key) { Remove-Item -LiteralPath $key }

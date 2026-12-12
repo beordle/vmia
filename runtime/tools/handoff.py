@@ -311,6 +311,7 @@ def main():
             if name != "run":
                 p.add_argument("--lazy", action="store_true")
         if name == "run":
+            p.add_argument("--cpu", help="guest CPU baseline supported on both hosts")
             p.add_argument("program", nargs="+")
         if name == "move":
             p.add_argument("--revision", type=int, required=True)
@@ -324,7 +325,8 @@ def main():
     if args.action == "run":
         owner = token()
         auth.db.execute("INSERT INTO head VALUES(1,0,?,?,'','active')", (owner, digest(args.root)))
-        status = subprocess.call([args.vmia, "run", "--handoff", "--name", owner, "--engine", args.engine,
+        cpu = ["--cpu", args.cpu] if args.cpu else []
+        status = subprocess.call([args.vmia, "run", "--handoff", *cpu, "--name", owner, "--engine", args.engine,
                                   "--root", args.root, *args.program], stdin=subprocess.DEVNULL)
         return auth.observe_exit(owner, status)
     if args.action == "move":
