@@ -147,7 +147,37 @@ static uint64_t listed_inode(const char *path, const char *name) {
 
 // The server holds only two layers. The middle layer is not part of this view.
 static int tree_stat(const char *path, KernelStat *out) {
-    return kernel_overlayfs_stat_tree(overlay.layers[0], overlay.layers[2], overlay.device, path, 0, out, NULL);
+    return kernel_overlayfs_stat_tree(overlay.layers[0], overlay.layers[2], overlay.device, path, 0, out, NULL, NULL);
+}
+
+static void test_tree_links(void) {
+    KernelFsLayer above = overlay.layers[0], below = overlay.layers[2];
+    KernelStat st;
+    char target[KERNEL_PATH_MAX] = {0};
+    CHECK_EQ(kernel_overlayfs_stat_tree(above, below, overlay.device, "etc/link", 1, &st, NULL, target),
+             KERNEL_FS_LINK);
+    CHECK(!strcmp(target, "/etc/hosts"));
+    CHECK_EQ(make_dir("/upper/links", 0755), 0);
+    CHECK_EQ(symlink_at("../usr", "/upper/links/alias"), 0);
+    KernelFsNode node;
+    target[0] = 0;
+    CHECK_EQ(kernel_overlayfs_stat_tree(above, below, overlay.device, "links/alias/lib/a", 1, &st, &node, target),
+             KERNEL_FS_LINK);
+    CHECK(!strcmp(target, "/links/../usr/lib/a"));
+    CHECK_EQ(tree_stat("links/alias/lib/a", &st), KERNEL_FS_WALK);
+    // A target that would overflow after appending the suffix must not
+    // produce a truncated redirect, even when the original path fits.
+    char long_path[KERNEL_PATH_MAX];
+    memset(long_path, 'x', sizeof(long_path));
+    memcpy(long_path, "links/alias/", 12);
+    long_path[sizeof(long_path) - 1] = 0;
+    CHECK_EQ(kernel_overlayfs_stat_tree(above, below, overlay.device, long_path, 1, &st, NULL, target),
+             KERNEL_FS_WALK);
+    CHECK_EQ(change_mode("/upper/links", 0700), 0);
+    CHECK_EQ(kernel_overlayfs_stat_tree(above, below, overlay.device, "links/alias/lib/a", 0, &st, NULL, target),
+             KERNEL_FS_WALK);
+    CHECK_EQ(unlink_at("/upper/links/alias", 0), 0);
+    CHECK_EQ(remove_dir("/upper/links"), 0);
 }
 
 static void test_tree_stat(void) {
@@ -172,7 +202,7 @@ static void test_tree_stat(void) {
     CHECK_EQ(tree_stat("locked/private", &status), KERNEL_FS_WALK);
     CHECK_EQ(tree_stat("locked/missing", &status), KERNEL_FS_WALK);
     CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], overlay.layers[2], overlay.device,
-                                        "locked/private", 1, &status, NULL), 0);
+                                        "locked/private", 1, &status, NULL, NULL), 0);
     CHECK_EQ(status.size, 1);
     CHECK_EQ(unlink_at("/upper/locked/private", 0), 0);
     CHECK_EQ(remove_dir("/upper/locked"), 0);
@@ -194,18 +224,18 @@ static void test_tree_descent(void) {
     lower.ops = &ops;
     KernelStat st;
     descents = 0;
-    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/lib/a", 1, &st, NULL), 0);
+    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/lib/a", 1, &st, NULL, NULL), 0);
     CHECK_EQ(st.size, 1);
     CHECK_EQ(descents, 1);
     descents = 0;
-    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/lib/a", 0, &st, NULL), 0);
-    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/../a", 1, &st, NULL),
+    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/lib/a", 0, &st, NULL, NULL), 0);
+    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/../a", 1, &st, NULL, NULL),
              KERNEL_FS_WALK);
-    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/.wh.lib/a", 1, &st, NULL),
+    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/.wh.lib/a", 1, &st, NULL, NULL),
              -LINUX_ENOENT);
     CHECK_EQ(make_dir("/upper/usr", 0755), 0);
     make_file("/upper/usr/.wh.lib", "");
-    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/lib/a", 1, &st, NULL),
+    CHECK_EQ(kernel_overlayfs_stat_tree(overlay.layers[0], lower, overlay.device, "usr/lib/a", 1, &st, NULL, NULL),
              -LINUX_ENOENT);
     CHECK_EQ(descents, 0);
     CHECK_EQ(unlink_at("/upper/usr/.wh.lib", 0), 0);
@@ -219,7 +249,7 @@ static void test_tree_directory(void) {
     KernelFsNode node;
     const char *path = "usr/lib";
     uint64_t generation = kernel_dcache_generation();
-    int result = kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, path, 1, &raw, &node);
+    int result = kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, path, 1, &raw, &node, NULL);
     CHECK_EQ(result, 0);
     if (!result) {
         KernelOpened opened = {0};
@@ -248,7 +278,7 @@ static void test_tree_directory(void) {
     // A lower file in a merged directory yields the lower parent, so the
     // regular layer open still runs with its normal flags and file owner.
     const char *leaf = "usr/lib/a";
-    result = kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, leaf, 1, &raw, &node);
+    result = kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, leaf, 1, &raw, &node, NULL);
     CHECK_EQ(result, 0);
     if (!result) {
         KernelOpened opened = {0};
@@ -264,7 +294,7 @@ static void test_tree_directory(void) {
     }
     const uint64_t flags[] = {KOPEN_DIRECTORY, KOPEN_WRONLY, KOPEN_TRUNC};
     for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); ++i) {
-        result = kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, leaf, 1, &raw, &node);
+        result = kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, leaf, 1, &raw, &node, NULL);
         CHECK_EQ(result, 0);
         if (result) continue;
         KernelOpened opened = {0};
@@ -273,12 +303,13 @@ static void test_tree_directory(void) {
         if (!result) kernel_opened_release(&opened);
     }
     make_file("/upper/usr/lib/.wh.a", "");
-    CHECK_EQ(kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, leaf, 1, &raw, &node), -LINUX_ENOENT);
+    CHECK_EQ(kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, leaf, 1, &raw, &node, NULL),
+             -LINUX_ENOENT);
     CHECK_EQ(unlink_at("/upper/usr/lib/.wh.a", 0), 0);
     make_file("/upper/usr/lib/a", "upper");
     const char *fallback[] = {"usr/lib", "etc/link", "usr/lib/a"};
     for (size_t i = 0; i < sizeof(fallback) / sizeof(fallback[0]); ++i)
-        CHECK_EQ(kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, fallback[i], 1, &raw, &node),
+        CHECK_EQ(kernel_overlayfs_stat_tree(two.layers[0], two.layers[1], two.device, fallback[i], 1, &raw, &node, NULL),
                  KERNEL_FS_WALK);
     CHECK_EQ(unlink_at("/upper/usr/lib/a", 0), 0);
     CHECK_EQ(remove_dir("/upper/usr/lib"), 0);
@@ -574,6 +605,7 @@ int main(void) {
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     setup();
     test_tree_stat();
+    test_tree_links();
     test_tree_descent();
     test_tree_directory();
     test_merge();

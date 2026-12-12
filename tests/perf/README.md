@@ -525,7 +525,8 @@ Omit `--before` to compare one build with native macOS. The probe checks the res
 of each call and never launches Finder. It measures a volume capability request on
 an open root descriptor, two combined directory mount and path queries, and the
 file identity and stat of the Finder bundle. Two deeper probes check access to its
-Resources directory and time an open, fstat and close. Each worker uses Shadow, denied network
+Resources directory and time an open, fstat and close. Two more time stat and open/close
+through the system links to the timezone file at `/etc/localtime`. Each worker uses Shadow, denied network
 egress, a read-only host lower layer, and its own temporary upper layer containing
 an empty `System` directory. The probe and write layers are removed after the run.
 

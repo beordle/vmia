@@ -31,12 +31,14 @@
 enum { KERNEL_MOUNT_MAX = 48, KERNEL_MOUNT_ROOT_MAX = 192 };
 
 // A single probe from the mount root, only for a regular file or directory
-// with searchable ancestors and no symlinks. -LINUX_ENOENT
-// means the name was absent. Other nonzero results request a normal walk.
-typedef int (*KernelTreeStat)(void *fs, const char *path, KernelStat *out);
+// with searchable ancestors. -LINUX_ENOENT means the name was absent.
+// KERNEL_FS_WALK requests a normal walk.
+// With a non-NULL redirect buffer, KERNEL_FS_LINK gives the next absolute
+// guest path after expanding a link. This is only used at the guest root.
+typedef int (*KernelTreeStat)(void *fs, const char *path, KernelStat *out, char *redirect);
 
 // Like stat_tree, for a read-only open by a caller with search override.
-typedef int (*KernelTreeOpen)(void *fs, const char *path, uint64_t kflags, KernelOpened *out);
+typedef int (*KernelTreeOpen)(void *fs, const char *path, uint64_t kflags, KernelOpened *out, char *redirect);
 
 typedef struct KernelMount {
     char prefix[64];          // where it is mounted, "/" or "/a/b"
@@ -276,6 +278,10 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo);
 // it is written. KERNEL_RESTART_EXCLUSIVE when it leads into a mount the call may not use (see
 // above), with nothing to release.
 int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out);
+// Start with *links already followed and return the count including this walk.
+// Keep it only when replacing the path with a link target. leaf is optional.
+int kernel_path_resolve_whole(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out,
+                              KernelStat *leaf, unsigned *links);
 // Also returns the path walked, in the instance's root coordinates. Do not pass KERNEL_PATH_WHOLE.
 int kernel_path_resolve_absolute(KernelFiles *files, const char *path, unsigned flags, KernelPath *out,
                                   char *absolute, size_t cap);

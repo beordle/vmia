@@ -101,14 +101,17 @@ typedef struct {
 extern const KernelFsOps kernel_overlayfs_ops;
 
 // Read a relative path locally on the server holding two directory layers.
-// No links, dot components or cross-request node cache. Private ancestors
+// No host link following, dot components or cross-request node cache. Private ancestors
 // require search_all (the caller can search every directory).
 // With lower_dir, transfer a lower-only directory or the retained lower
 // parent of a regular file, plus the original status of the final entry.
 // A file directly under the root has no owned parent and falls back.
-// Returns 0, -LINUX_ENOENT for a known miss, or KERNEL_FS_WALK for normal resolution.
+// With redirect (KERNEL_PATH_MAX bytes), return KERNEL_FS_LINK and the
+// absolute guest path after expanding one link, including the unwalked suffix.
+// Otherwise 0, -LINUX_ENOENT for a known miss, or KERNEL_FS_WALK for normal resolution.
 int kernel_overlayfs_stat_tree(KernelFsLayer upper, KernelFsLayer lower, uint32_t device,
-                               const char *path, int search_all, KernelStat *out, KernelFsNode *lower_dir);
+                               const char *path, int search_all, KernelStat *out, KernelFsNode *lower_dir,
+                               char *redirect);
 
 // Consume the node from the tree lookup, even on failure.
 int kernel_overlayfs_open_lower(KernelOverlayFs *fs, const char *path, uint64_t generation, KernelFsNode node,

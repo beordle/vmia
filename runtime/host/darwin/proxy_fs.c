@@ -235,30 +235,41 @@ static void fs_node_release(void *opaque, KernelFsNode node) {
 
 static const KernelFsNode ROOT_NODE = {.handle = (uintptr_t)(intptr_t)-1};
 
-static int proxy_overlay_open_tree(void *opaque, const char *path, uint64_t kflags, KernelOpened *out) {
+static int tree_redirect(const RootfsReply *reply, char *out) {
+    size_t n = strnlen(reply->path, sizeof(reply->path));
+    if (!out || reply->path[0] != '/' || n >= sizeof(reply->path)) return KERNEL_FS_WALK;
+    memcpy(out, reply->path, n + 1);
+    return KERNEL_FS_LINK;
+}
+
+static int proxy_overlay_open_tree(void *opaque, const char *path, uint64_t kflags, KernelOpened *out, char *redirect) {
     KernelOverlayFs *overlay = opaque;
     const KernelHostfs *lower = overlay->layers[1].fs;
     uint64_t generation = kernel_dcache_generation();
     RootfsReply reply;
     int fd = -1;
     enum RootfsQuery query = kflags & KOPEN_DIRECTORY ? ROOTFS_OVERLAY_OPEN_DIR : ROOTFS_OVERLAY_OPEN_READ;
-    if (call(lower->fs, query, ROOT_NODE, path, overlay->device, 1, &reply, &fd))
+    unsigned mode = ROOTFS_TREE_SEARCH_ALL | (redirect ? ROOTFS_TREE_REDIRECT : 0);
+    if (call(lower->fs, query, ROOT_NODE, path, overlay->device, mode, &reply, &fd))
         return KERNEL_FS_WALK;
     if (reply.outcome || fd < 0) {
         if (fd >= 0) close(fd);
+        if (reply.outcome == KERNEL_FS_LINK) return tree_redirect(&reply, redirect);
         return reply.outcome == -LINUX_ENOENT ? -LINUX_ENOENT : KERNEL_FS_WALK;
     }
     return kernel_overlayfs_open_lower(overlay, path, generation, (KernelFsNode){.handle = (uintptr_t)fd},
                                        &reply.stat, kflags, out);
 }
 
-static int proxy_overlay_stat_tree(void *opaque, const char *path, KernelStat *out) {
+static int proxy_overlay_stat_tree(void *opaque, const char *path, KernelStat *out, char *redirect) {
     const KernelOverlayFs *overlay = opaque;
     const KernelHostfs *lower = overlay->layers[1].fs;
     RootfsReply reply;
-    int search_all = kernel_cred_overrides(kernel_cred_current());
-    if (call(lower->fs, ROOTFS_OVERLAY_STAT, ROOT_NODE, path, overlay->device, search_all, &reply, NULL))
+    unsigned mode = kernel_cred_overrides(kernel_cred_current()) ? ROOTFS_TREE_SEARCH_ALL : 0;
+    if (redirect) mode |= ROOTFS_TREE_REDIRECT;
+    if (call(lower->fs, ROOTFS_OVERLAY_STAT, ROOT_NODE, path, overlay->device, mode, &reply, NULL))
         return KERNEL_FS_WALK;
+    if (reply.outcome == KERNEL_FS_LINK) return tree_redirect(&reply, redirect);
     if (reply.outcome) return reply.outcome;
     *out = reply.stat;
     return 0;

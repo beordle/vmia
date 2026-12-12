@@ -1019,6 +1019,12 @@ static int probe_lookup(void *opaque, KernelFsNode dir, const char *name, Kernel
     return 0;
 }
 
+static int64_t probe_readlink(void *opaque, KernelFsNode dir, const char *name, char *out, size_t cap) {
+    const ProbeLayer *layer = opaque;
+    RootfsNode node = {(int)(intptr_t)dir.handle, layer->mount};
+    return dir_fs_ops.readlink(mount_fs(layer->fs, node), fs_node(layer->fs, node), name, out, cap);
+}
+
 static void probe_release(void *opaque, KernelFsNode node) {
     (void)opaque;
     close((int)node.handle);
@@ -1036,7 +1042,7 @@ static int probe_descend(void *opaque, KernelFsNode dir, const char *path, Kerne
 }
 
 static const KernelFsOps probe_ops = {
-    .lookup = probe_lookup, .node_release = probe_release, .descend = probe_descend,
+    .lookup = probe_lookup, .readlink = probe_readlink, .node_release = probe_release, .descend = probe_descend,
 };
 
 static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *reply, int *file) {
@@ -1121,8 +1127,10 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         KernelFsLayer above = {&probe_ops, &upper, root}, below = {&probe_ops, &lower, root};
         KernelFsNode child;
         int opening = request->query != ROOTFS_OVERLAY_STAT;
-        reply->outcome = kernel_overlayfs_stat_tree(above, below, (uint32_t)request->flags, path,
-                                                    request->mode == 1, &reply->stat, opening ? &child : NULL);
+        int search_all = (request->mode & ROOTFS_TREE_SEARCH_ALL) != 0;
+        char *redirect = request->mode & ROOTFS_TREE_REDIRECT ? reply->path : NULL;
+        reply->outcome = kernel_overlayfs_stat_tree(above, below, (uint32_t)request->flags, path, search_all,
+                                                    &reply->stat, opening ? &child : NULL, redirect);
         if (opening && !reply->outcome) {
             if (request->query == ROOTFS_OVERLAY_OPEN_DIR && !S_ISDIR(reply->stat.mode)) {
                 probe_release(&lower, child);

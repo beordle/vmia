@@ -46,12 +46,16 @@ def main(vm):
         lower = profile / "lower" / "deep"
         lower.mkdir(parents=True)
         (lower / "alias").symlink_to("../../config/login", target_is_directory=True)
+        (profile / "entry").symlink_to(lower / "alias", target_is_directory=True)
+        (profile / "loop").symlink_to("loop")
         (data.parent / "label").write_text("native\n")
         expected.append(b"VMIA_MULTILINE=first\nsecond")
         script = [
             "export VMIA_MULTILINE=$'first\\nsecond'",
             'export VMIA_LOGIN_RESULT="$(/bin/echo from profile)"',
-            'read -r label < "$ZDOTDIR/lower/deep/alias/label" || exit 1',
+            '[[ -L "$ZDOTDIR/entry" && -d "$ZDOTDIR/entry/" && -f "$ZDOTDIR/entry/label" ]] || exit 1',
+            '[[ ! -e "$ZDOTDIR/entry/label/" && ! -e "$ZDOTDIR/loop" ]] || exit 1',
+            'read -r label < "$ZDOTDIR/entry/label" || exit 1',
             'export VMIA_LABEL="$label"',
             'values="$ZDOTDIR/config/login/values"',
             'exec 7< "$values" || exit 1',

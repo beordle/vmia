@@ -116,7 +116,8 @@ static void test_leaf_stat(KernelFiles *files) {
     }
 }
 
-static int counted_tree(void *fs, const char *path, KernelStat *out) {
+static int counted_tree(void *fs, const char *path, KernelStat *out, char *redirect) {
+    (void)redirect;
     unsigned *calls = fs;
     ++*calls;
     if (!strcmp(path, "gone/missing")) return -LINUX_ENOENT;
@@ -125,7 +126,8 @@ static int counted_tree(void *fs, const char *path, KernelStat *out) {
     return 0;
 }
 
-static int counted_open_tree(void *fs, const char *path, uint64_t flags, KernelOpened *out) {
+static int counted_open_tree(void *fs, const char *path, uint64_t flags, KernelOpened *out, char *redirect) {
+    (void)redirect;
     (void)path;
     (void)flags;
     (void)out;

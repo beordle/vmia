@@ -786,9 +786,10 @@ int kernel_path_relink(const KernelPath *path, const KernelFsLink *link, char *o
 
 // Walks `path` from where `at` is. Returns 0 with `at` at what the path names; sets *trailing
 // when its last component is followed by a slash.
-static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailing, KernelStat *leaf) {
+static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailing, KernelStat *leaf, unsigned links) {
     int error = kernel_walk_init(&at->walk, path);
     if (error) return error;
+    at->walk.links = links;
     for (;;) {
         int step = kernel_walk_next(&at->walk);
         if (step < 0) return step;
@@ -821,7 +822,18 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
             int ends_in_slash = *trailing;
             if (take_whole(at, name, at->walk.length, &ends_in_slash)) {
                 KernelStat status;
-                int result = at->mount->stat_tree(at->mount->fs, at->sub, &status);
+                char *redirect = (flags & KERNEL_PATH_FOLLOW) && !(flags & KERNEL_PATH_NO_SYMLINKS)
+                                     ? at->target : NULL;
+                int result = at->mount->stat_tree(at->mount->fs, at->sub, &status, redirect);
+                if (result == KERNEL_FS_LINK && redirect) {
+                    // The new name includes the entire suffix. Preserve a caller's
+                    // trailing slash and count the link just as follow_link does.
+                    at->walk.cursor = ends_in_slash ? "/" : "";
+                    error = kernel_walk_follow(&at->walk, redirect, strlen(redirect));
+                    if (error < 0) return error;
+                    if ((error = enter_root(at))) return error;
+                    continue;
+                }
                 if (!result || result == -LINUX_ENOENT) {
                     if (!result) *leaf = status;
                     else at->tree_miss = 1;
@@ -929,7 +941,7 @@ static void resolve_give(Resolve *at) {
 }
 
 static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out,
-                        char *absolute, size_t cap, KernelStat *leaf) {
+                        char *absolute, size_t cap, KernelStat *leaf, unsigned *links) {
     if (leaf) leaf->mode = 0;
     out->mount = NULL;
     out->node = (KernelFsNode){0};
@@ -982,7 +994,8 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
     if (!error) {
         size_t length = strlen(path);
         out->trailing_slash = length && path[length - 1] == '/';
-        error = walk_path(at, path, flags, &out->trailing_slash, leaf);
+        error = walk_path(at, path, flags, &out->trailing_slash, leaf, links ? *links : 0);
+        if (!error && links) *links = at->walk.links;
     }
     // All components, including symlinks and dirfd-relative names, now have a guest path.
     if (!error && task && task->process)
@@ -1023,17 +1036,22 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
 }
 
 int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out) {
-    return resolve_path(files, dirfd, path, flags, out, NULL, 0, NULL);
+    return resolve_path(files, dirfd, path, flags, out, NULL, 0, NULL, NULL);
+}
+
+int kernel_path_resolve_whole(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out,
+                              KernelStat *leaf, unsigned *links) {
+    return resolve_path(files, dirfd, path, flags, out, NULL, 0, leaf, links);
 }
 
 int kernel_path_resolve_stat(KernelFiles *files, int dirfd, const char *path, unsigned flags,
                              KernelPath *out, KernelStat *leaf) {
-    return resolve_path(files, dirfd, path, flags, out, NULL, 0, leaf);
+    return resolve_path(files, dirfd, path, flags, out, NULL, 0, leaf, NULL);
 }
 
 int kernel_path_resolve_absolute(KernelFiles *files, const char *path, unsigned flags, KernelPath *out,
                                   char *absolute, size_t cap) {
-    return resolve_path(files, KERNEL_AT_FDCWD, path, flags, out, absolute, cap, NULL);
+    return resolve_path(files, KERNEL_AT_FDCWD, path, flags, out, absolute, cap, NULL, NULL);
 }
 
 void kernel_path_release(KernelPath *path) {

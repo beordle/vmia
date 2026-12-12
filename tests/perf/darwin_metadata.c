@@ -57,6 +57,17 @@ static int resources_open(void) {
     return close(fd) || error;
 }
 
+// A login shell reads the timezone through a chain of system symlinks.
+static int timezone_stat(void) {
+    struct stat st;
+    return stat("/etc/localtime", &st) || !S_ISREG(st.st_mode);
+}
+
+static int timezone_open(void) {
+    int fd = open("/etc/localtime", O_RDONLY);
+    return fd < 0 || close(fd);
+}
+
 static int bundle_info(void) {
     struct attrlist list = {.bitmapcount = ATTR_BIT_MAP_COUNT,
                             .commonattr = ATTR_CMN_DEVID | ATTR_CMN_FILEID | ATTR_CMN_FULLPATH};
@@ -76,6 +87,7 @@ int main(void) {
         {"root.caps.fd", volume_caps}, {"root.mount", root_mount}, {"bundle.mount", bundle_mount},
         {"bundle.info", bundle_info}, {"bundle.stat", bundle_stat},
         {"resources.access", resources_access}, {"resources.open", resources_open},
+        {"timezone.stat", timezone_stat}, {"timezone.open", timezone_open},
     };
     root_fd = open("/", O_RDONLY | O_DIRECTORY);
     if (root_fd < 0) return 1;

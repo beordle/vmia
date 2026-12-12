@@ -410,11 +410,62 @@ static int count_lookup(void *fs, KernelFsNode dir, const char *name, KernelStat
     return kernel_tmpfs_ops.lookup(fs, dir, name, out, child);
 }
 
-static int access_tree(void *fs, const char *name, KernelStat *out) {
+static int access_tree(void *fs, const char *name, KernelStat *out, char *redirect) {
+    (void)redirect;
     ++tree_calls;
     if (!strcmp(name, "etc/absent")) return -LINUX_ENOENT;
     if (strcmp(name, "etc/conf")) return KERNEL_FS_WALK;
     return kernel_tmpfs_ops.stat(fs, (KernelFsNode){0}, name, 1, out);
+}
+
+// Emulate a root tree server. Real links remain in tmpfs for a fallback
+// walk and the final hop through the /data mount always uses that walk.
+static int redirect_tree(void *fs, const char *name, KernelStat *out, char *redirect) {
+    (void)out;
+    if (!redirect) return KERNEL_FS_WALK;
+    int64_t n = kernel_tmpfs_ops.readlink(fs, (KernelFsNode){0}, name, redirect, KERNEL_PATH_MAX);
+    if (n <= 0 || n >= KERNEL_PATH_MAX) return KERNEL_FS_WALK;
+    redirect[n] = 0;
+    ++tree_calls;
+    return KERNEL_FS_LINK;
+}
+
+static int redirect_open(void *fs, const char *name, uint64_t flags, KernelOpened *out, char *redirect) {
+    (void)flags;
+    (void)out;
+    return redirect_tree(fs, name, NULL, redirect);
+}
+
+static void test_tree_redirects(KernelMount *root) {
+    LinuxStatX86_64 st;
+    root->stat_tree = redirect_tree;
+    root->open_tree = redirect_open;
+    tree_calls = 0;
+    CHECK_EQ(stat_path("/etc/link", &st), 0);
+    CHECK_EQ(st.st_size, 4);
+    CHECK(!strcmp(contents("/etc/link"), "data"));
+    CHECK_EQ(tree_calls, 2);
+    CHECK_EQ(lstat_path("/etc/link", &st), 0);
+    CHECK_EQ(st.st_mode & 0170000, 0120000);
+    CHECK_EQ(open_path("/etc/link", KOPEN_NOFOLLOW, 0), -LINUX_ELOOP);
+    CHECK_EQ(tree_calls, 2);
+    CHECK_EQ(stat_path("/etc/link/", &st), -LINUX_ENOTDIR);
+    CHECK_EQ(open_path("/etc/link/", KOPEN_RDONLY, 0), -LINUX_ENOTDIR);
+
+    char target[64] = "/data/up", path[64];
+    for (unsigned i = 1; i <= KERNEL_LINKS_MAX; ++i) {
+        snprintf(path, sizeof(path), "/etc/hop-%u", i);
+        CHECK_EQ(symlink_at(target, path), 0);
+        if (i == KERNEL_LINKS_MAX - 1) {
+            CHECK_EQ(stat_path(path, &st), 0);
+            CHECK(!strcmp(contents(path), "conf"));
+        }
+        strcpy(target, path);
+    }
+    CHECK_EQ(stat_path(path, &st), -LINUX_ELOOP);
+    CHECK_EQ(open_path(path, KOPEN_RDONLY, 0), -LINUX_ELOOP);
+    root->open_tree = NULL;
+    root->stat_tree = NULL;
 }
 
 static int deny_access(void *fs, KernelFsNode dir, const char *name, int nofollow, unsigned mode) {
@@ -432,6 +483,7 @@ static void test_access_tree(void) {
         if (!strcmp(files.fs->mounts[i].prefix, "/")) root = &files.fs->mounts[i];
     CHECK(root);
     if (!root) return;
+    test_tree_redirects(root);
     KernelFsOps counted = kernel_tmpfs_ops;
     counted.lookup = count_lookup;
     root->ops = &counted;

@@ -504,15 +504,36 @@ static const char *descend_lower(KernelFsLayer lower, KernelFsNode *node, const 
     return last + 1;
 }
 
+// Return a guest path, never follow a link on the host. Even a relative
+// target has to restart at the guest root to see mounts and other layers.
+static int tree_link(KernelFsLayer layer, KernelFsNode node, const char *name, const char *start,
+                     const char *component, const char *rest, char *out) {
+    if (!layer.ops->readlink) return KERNEL_FS_WALK;
+    int64_t len = layer.ops->readlink(layer.fs, node, name, out, KERNEL_PATH_MAX);
+    if (len <= 0 || len >= KERNEL_PATH_MAX) return KERNEL_FS_WALK;
+    size_t prefix = out[0] == '/' ? 0 : 1 + (size_t)(component - start);
+    size_t suffix = strlen(rest);
+    if (prefix + (size_t)len + suffix >= KERNEL_PATH_MAX) return KERNEL_FS_WALK;
+    if (prefix) {
+        memmove(out + prefix, out, (size_t)len);
+        out[0] = '/';
+        memcpy(out + 1, start, prefix - 1);
+    }
+    memcpy(out + prefix + len, rest, suffix + 1);
+    return KERNEL_FS_LINK;
+}
+
 // Keep only the current directory's layer handles. step() applies the
 // same whiteout, opacity and bottom-inode rules as the regular walker.
 // Validate every component here as well: this path can come over IPC.
 int kernel_overlayfs_stat_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
-                               const char *path, int search_all, KernelStat *out, KernelFsNode *lower_dir) {
+                               const char *path, int search_all, KernelStat *out, KernelFsNode *lower_dir,
+                               char *redirect) {
     KernelOverlayFs fs = {.layers = {above, below}, .count = 2, .device = device};
     View parent = {.merge = bit(0) | bit(1), .layers = {above.root, below.root}};
     if (has_marker(&fs, 0, above.root, OPAQUE_NAME)) parent.merge = bit(0);
     Found held = {0};
+    const char *start = path;
     int can_descend = search_all && below.ops->descend && below.ops->node_release;
     int result = KERNEL_FS_WALK;
     while (*path) {
@@ -524,6 +545,11 @@ int kernel_overlayfs_stat_tree(KernelFsLayer above, KernelFsLayer below, uint32_
         name[len] = 0;
         Found next;
         if (step(&fs, &parent, name, WANT_NODES | (path[len] || lower_dir ? 0 : LEAF), &next)) break;
+        if (redirect && next.layer >= 0 && is_type(&next.status, MODE_LINK)) {
+            result = tree_link(fs.layers[next.layer], parent.layers[next.layer], name, start, path, path + len, redirect);
+            found_release(&fs, &next);
+            break;
+        }
         if (lower_dir && !path[len] && next.layer == 1 && is_type(&next.status, MODE_REGULAR) &&
             (held.owned & bit(1))) {
             // step checked the upper entry, whiteouts and opacity. Hand off
