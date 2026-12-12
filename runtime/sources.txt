@@ -957,6 +957,7 @@ display/display_cocoa.m
 # and windows_run_fork serve), the mounts and program images, memory, fork and snapshots.
 [windows-common]
 host/win32/launcher.c
+host/win32/shell_storage.c
 host/win32/state_dir.c
 host/win32/fetch.c
 host/win32/mounts.c

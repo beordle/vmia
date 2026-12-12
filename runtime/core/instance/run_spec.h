@@ -71,6 +71,7 @@ typedef struct {
     // (core/fs/root.h), or NULL. Then the root itself is never written, :ro or not. A pack without
     // it keeps the changes in memory, unless :ro, which is the pack alone.
     const char *upper;
+    bool managed_upper, managed_home; // only the default environment, never --upper or -v
     RunMount *mounts;
     size_t mount_count;
 

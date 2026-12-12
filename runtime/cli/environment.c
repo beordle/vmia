@@ -44,10 +44,12 @@ int default_environment_spec(RunSpec *spec, const DefaultEnvironment *environmen
     spec->root = (RunMount){.host = environment->root, .guest = "/", .read_only = true};
     spec->image = NULL;
     spec->upper = environment->layer;
+    spec->managed_upper = true;
     // A -v of the user's at /root takes home's place.
     int home = 1;
     for (size_t i = 0; i < spec->mount_count; ++i)
         if (!strcmp(spec->mounts[i].guest, "/root") || !strcmp(spec->mounts[i].guest, "/root/")) home = 0;
+    spec->managed_home = home;
     if (home) {
         RunMount mount = {.host = environment->home, .guest = "/root"};
         if (host->cache_policy) mount.cache = RUN_CACHE_REVALIDATE;
