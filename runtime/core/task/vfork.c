@@ -185,6 +185,9 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result) {
     KernelProcess *child = task->process;
     KernelVfork *record = child->vfork;
     KernelProcess *parent = record->parent;
+    // Stop the child's timer thread while child->vfork is still active and before re-attaching
+    // task to parent->tasks, since kernel_timers_end drops locks to join the timer thread.
+    kernel_timers_end(child, task);
     KernelProcessTable *table = kernel_process_table(child);
     if (record->exited) {
         *result = child->pid;
@@ -227,8 +230,6 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result) {
     kernel_signal_route_all(parent);
     kernel_signal_stop_woken(parent); // an execve or a freeze that waits for the thread
     parent->abi->context_load(task->regs, record->regs);
-    // The child's timer thread runs in this host process: it ends before the child's memory can go.
-    kernel_timers_end(child, task);
     return release_record(record);
 }
 

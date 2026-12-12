@@ -144,7 +144,14 @@ void darwin_instance_shared_import(KernelLocalInstance *local) {
     pthread_mutex_unlock(&import_lock);
 }
 
-void darwin_instance_shared_forked(void) { pthread_mutex_init(&import_lock, NULL); }
+void darwin_instance_shared_before_fork(void) { pthread_mutex_lock(&import_lock); }
+
+void darwin_instance_shared_after_fork_parent(void) { pthread_mutex_unlock(&import_lock); }
+
+void darwin_instance_shared_forked(void) {
+    memset(&import_lock, 0, sizeof(import_lock));
+    pthread_mutex_init(&import_lock, NULL);
+}
 
 static void import_exits(KernelLocalInstance *local) {
     JobReply reply;

@@ -183,16 +183,20 @@ void kernel_task_set_tid(KernelTask *task, int32_t tid) {
 }
 
 void kernel_task_unlink(KernelTask *task) {
+    kernel_cpu_lock(task->process);
+    int found = 0;
     for (KernelTask **link = &task->process->tasks; *link; link = &(*link)->next_task) {
         if (*link != task) continue;
-        kernel_cpu_lock(task->process);
         *link = task->next_task;
         task->next_task = NULL;
         kernel_cpu_leave(task);
-        kernel_cpu_unlock(task->process);
+        found = 1;
+        break;
+    }
+    kernel_cpu_unlock(task->process);
+    if (found) {
         kernel_signal_stop_woken(task->process);
         kernel_signal_retarget(task->process); // what it was to take, another takes
-        return;
     }
 }
 

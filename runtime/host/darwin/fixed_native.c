@@ -303,6 +303,10 @@ static void unlock_engine_state(void) { pthread_mutex_unlock(&engine.lock); }
 // The engine's locks made new in the child of a host fork, where only the forking thread goes on:
 // the forking thread holds the address space for writing, so no thread held them.
 static void engine_locks_init(void) {
+    memset(&engine.lock, 0, sizeof(engine.lock));
+    memset(&engine.wait_lock, 0, sizeof(engine.wait_lock));
+    memset(&engine.translated, 0, sizeof(engine.translated));
+    memset(&engine.rendezvous, 0, sizeof(engine.rendezvous));
     pthread_mutexattr_t attributes;
     pthread_mutexattr_init(&attributes);
     pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
@@ -313,6 +317,20 @@ static void engine_locks_init(void) {
     engine.wakes = 0;
     pthread_cond_init(&engine.rendezvous, NULL);
     engine.rendezvous_waiters = 0;
+}
+
+void fixed_native_before_fork(void) {
+    pthread_mutex_lock(&engine.lock);
+    pthread_mutex_lock(&engine.wait_lock);
+}
+
+void fixed_native_after_fork(int in_child) {
+    if (in_child) {
+        engine_locks_init();
+    } else {
+        pthread_mutex_unlock(&engine.wait_lock);
+        pthread_mutex_unlock(&engine.lock);
+    }
 }
 
 // Whether the guest process of `process` ends alone (core/task/inprocess.h): one of the host process's
@@ -1125,8 +1143,8 @@ static void *fn_thread_start(void *opaque) {
         GuestContext park_regs = {.v = st->arch.saved_v};
         aarch64_shadow_save_context(&park_regs, &st->arch, st->start_pc);
         kernel_signal_park(task, &park_regs);
-        kernel_lock_release(task);
         if (task->exiting) exit_thread(st, 0);
+        kernel_lock_release(task);
         st->start_pc = aarch64_shadow_load_context(&st->arch, &park_regs);
     } else {
         kernel_lock_release(task);
@@ -1683,6 +1701,7 @@ static void relay_memory_pressure(void *context) {
             proc->tasks && engine.memory_pressure_source == source) {
             KernelTask holder;
             init_holder_task(&holder, proc);
+            holder.darwin.abi_lock_held = 1;
             kernel_current = &holder;
             kernel_darwin_memory_pressure(&holder, &darwin_guest_primitives, notes);
             kernel_current = NULL;
@@ -1722,6 +1741,7 @@ void fixed_native_poll_mach_locked(void) {
             proc->tasks && engine.active && engine.darwin_image) {
             KernelTask holder;
             init_holder_task(&holder, proc);
+            holder.darwin.abi_lock_held = 1;
             kernel_current = &holder;
             kernel_darwin_poll_mach(&holder, &darwin_guest_primitives);
             kernel_darwin_workqueue_proc_ready(&holder, &darwin_guest_primitives);
@@ -1745,6 +1765,7 @@ int fixed_native_ingest_mach(uint32_t name, uintptr_t receiver, const void *mess
             proc->tasks && engine.darwin_image) {
             KernelTask holder;
             init_holder_task(&holder, proc);
+            holder.darwin.abi_lock_held = 1;
             kernel_current = &holder;
             accepted = kernel_darwin_ingest_mach(&holder, &darwin_guest_primitives,
                                                 name, receiver, message, capacity);
@@ -1915,17 +1936,19 @@ static _Noreturn void exit_thread(DarwinThread *state, int status) {
     lock_engine_state();
     aarch64_shadow_thread_exit(&state->arch);
     unlock_engine_state();
-    int last = --self->threads == 0;
-    if (last && !ends_alone(task->process)) {
+    if (self->threads == 1 && !ends_alone(task->process)) {
         darwin_guest_on_exit(status);
         report_stats();
         darwin_host_end(status);
     }
     darwin_guest_thread_detach(&state->thread);
-    // The first thread's storage is core's first task of the process until the process goes.
-    if (state != self->first) bury(state);
+    int last = --self->threads == 0;
+    int do_bury = (state != self->first);
     kernel_lock_release(task);
     if (last) process_ended(self, status);
+    // Publish onto engine.buried only after releasing all kernel locks and completing process_ended
+    // so reap_buried() -> pthread_join() can never deadlock against relaying or KSYS_LOCK_*.
+    if (do_bury) bury(state);
     pthread_exit(NULL);
 }
 
@@ -2262,7 +2285,10 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 task->tid, (unsigned)task->darwin.self_port,
                 (unsigned long long)(next_pc - 4), (long long)result.value, getpid());
     if (state->exec_pending) return enter_exec(self, state);
-    if (result.exited == GUEST_EXIT_THREAD) exit_thread(state, (int)result.value);
+    if (result.exited == GUEST_EXIT_THREAD) {
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        exit_thread(state, (int)result.value);
+    }
     if (result.exited) {
         int status = (int)result.value;
         if (ends_alone(task->process)) {
@@ -2310,8 +2336,11 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         GuestContext park_regs = {.v = arch->saved_v};
         aarch64_shadow_save_context(&park_regs, arch, next_pc);
         kernel_signal_park(task, &park_regs);
+        if (task->exiting) {
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+            exit_thread(state, 0);
+        }
         kernel_lock_release(task);
-        if (task->exiting) exit_thread(state, 0);
         next_pc = aarch64_shadow_load_context(arch, &park_regs);
     } else if (kernel_signal_deliverable(task)) {
         kernel_darwin_drain_pending_signals(task);
@@ -3619,14 +3648,16 @@ void fixed_native_process_release(KernelInprocessChild *child) {
     unlock_engine_state();
     engine_process = NULL;
     // Its first thread's storage: joined first when a host thread ran it (and may still be ending:
-    // this one, the last).
-    if (self->first) {
-        if (self->first->joinable) bury(self->first);
-        else free_thread_state(self->first);
-    }
+    // this one, the last). Bury only after darwin_guest_process_free() finishes so reap_buried()
+    // -> pthread_join() never blocks on a thread waiting for relaying == 0.
+    DarwinThread *first = self->first;
     darwin_space_destroy(self->space);
     if (self->process) darwin_guest_process_free(self->process);
     free(self);
+    if (first) {
+        if (first->joinable) bury(first);
+        else free_thread_state(first);
+    }
 }
 
 // The last thread of `self`, which ends alone, ended (exit_thread), with no lock held: core lets go

@@ -48,6 +48,8 @@ void fixed_native_reset(DarwinGuestSpace *space);
 const DarwinSnapshotEngine *fixed_native_snapshot_engine(void);
 // The address space of the guest process whose memory `process` runs in.
 DarwinGuestSpace *fixed_native_space(const KernelProcess *process);
+void fixed_native_before_fork(void);
+void fixed_native_after_fork(int in_child);
 void fixed_native_fork_child(int host_writes);
 int64_t fixed_native_console_write(const void *buffer, size_t length);
 void fixed_native_set_pending_exec(GuestAddress sp, GuestAddress entry);

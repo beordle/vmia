@@ -122,7 +122,8 @@ static KernelObjectRecord *new_record(KernelObjectTable *table, const KernelObje
 static KernelObjectRecord *find(KernelObjectTable *table, const KernelObjectKey *key) {
     for (uint32_t index = 1; index < table->records_used; ++index) {
         KernelObjectRecord *record = &table->records[index];
-        if (record->kind == key->kind && record->key[0] == key->key[0] && record->key[1] == key->key[1])
+        if ((record->holds || record->inflight) && record->kind == key->kind &&
+            record->key[0] == key->key[0] && record->key[1] == key->key[1])
             return record;
     }
     return NULL;
