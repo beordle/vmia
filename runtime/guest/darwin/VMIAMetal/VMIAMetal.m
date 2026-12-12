@@ -2538,6 +2538,24 @@ static void vmia_adopt_protocol(const char *className, const char *protocolName)
     void *base = IOSurfaceGetBaseAddressOfPlane(iosurface, plane);
     size_t bpr = IOSurfaceGetBytesPerRowOfPlane(iosurface, plane);
     size_t psize = IOSurfaceGetAllocSize(iosurface);
+#if TARGET_OS_SIMULATOR
+    // Simulator's local IOSurface implementation allocates anonymous pages.
+    // Turn the entire plane into a live shared mapping before the broker
+    // imports it. The mapping keeps the object alive after the port is gone.
+    size_t page = (size_t)getpagesize();
+    if (!plane && !IOSurfaceGetPlaneCount(iosurface) &&
+        base && base == IOSurfaceGetBaseAddress(iosurface) && !((uintptr_t)base % page) &&
+        psize && !(psize % page) && psize <= 64u * 1024 * 1024 && bpr && desc.height <= psize / bpr &&
+        desc.textureType == MTLTextureType2D && desc.width <= IOSurfaceGetWidth(iosurface) &&
+        desc.height <= IOSurfaceGetHeight(iosurface)) {
+        memory_object_size_t span = psize;
+        mach_port_t entry = MACH_PORT_NULL;
+        if (mach_make_memory_entry_64(mach_task_self(), &span, (memory_object_offset_t)base,
+                                      VM_PROT_READ | VM_PROT_WRITE, &entry, MACH_PORT_NULL) != KERN_SUCCESS)
+            return nil;
+        mach_port_deallocate(mach_task_self(), entry);
+    }
+#endif
     VmiaGpuTextureDesc td = {
         .texture_type = (uint32_t)desc.textureType,
         .pixel_format = (uint32_t)desc.pixelFormat,

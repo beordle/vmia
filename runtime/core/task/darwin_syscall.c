@@ -8649,11 +8649,37 @@ static void *darwin_gpu_resolve_guest(void *resolve_ctx, uint64_t guest_addr, si
     return guest_memory_data(memory, guest_addr);
 }
 
-static int darwin_gpu_resolve_surface_fd(void *resolve_ctx, uint64_t guest_addr,
+static int darwin_gpu_resolve_surface_fd(void *resolve_ctx, const VmiaGpuTextureDesc *desc,
                                          int *out_fd, uint64_t *out_offset, uint64_t *out_total_size) {
     const DarwinGpuResolveCtx *rctx = (const DarwinGpuResolveCtx *)resolve_ctx;
     if (!rctx || !rctx->task) return -1;
-    return kernel_darwin_surface_backing_fd(rctx->task, guest_addr, out_fd, out_offset, out_total_size);
+    KernelTask *task = rctx->task;
+    uint64_t addr = desc->guest_pixels_addr;
+    if (!kernel_darwin_surface_backing_fd(task, addr, out_fd, out_offset, out_total_size)) return 0;
+
+    // Simulator local IOSurfaces have no IOSurfaceRoot record. Accept only a
+    // whole writable Mach memory entry mapped at this exact pixel address.
+    const GuestMemory *memory = task->process->memory;
+    Instance *instance = task->process->instance;
+    size_t index;
+    if (!desc->has_surface || !desc->bytes_per_row || !desc->pixels_size ||
+        desc->height > desc->pixels_size / desc->bytes_per_row ||
+        !instance || !instance->objects || !instance->fetch_handle || !mm_find_region(memory, addr, &index))
+        return -1;
+    const GuestRegion *region = &memory->regions[index];
+    const unsigned required = GUEST_READ | GUEST_WRITE | GUEST_SHARED;
+    KernelObjectKey key;
+    int64_t handle = -1;
+    if (region->start.value != addr || region->offset || region->size != desc->pixels_size ||
+        (region->permissions & required) != required ||
+        kernel_object_key(instance->objects, region->object, &key) ||
+        key.kind != KERNEL_OBJECT_DARWIN_MEMORY || key.key[1] != desc->pixels_size ||
+        instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle))
+        return -1;
+    *out_fd = (int)handle;
+    *out_offset = 0;
+    *out_total_size = desc->pixels_size;
+    return 0;
 }
 
 static uint64_t darwin_gpu_map_shared_fd(void *resolve_ctx, int fd, uint64_t size) {

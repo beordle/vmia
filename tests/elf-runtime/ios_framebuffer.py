@@ -10,16 +10,17 @@ import time
 import uuid
 
 
-def check_metal(vm, work, runtime, child, env):
-    if not child["SIMULATOR_RUNTIME_VERSION"].startswith("26."):
-        print("SKIP iOS Metal: CoreUI fixture targets iOS 26")
-        return
-    client = work / "ios-metal"
+def build_metal(client):
     source = Path(__file__).with_name("fixtures") / "ios_metal.m"
     subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-O2", "-Wall", "-Wextra",
                     "-Werror", "-fobjc-arc", "-target", "arm64-apple-ios18.0-simulator", source,
                     "-framework", "Foundation", "-framework", "Metal", "-framework", "UIKit", "-framework", "CoreImage",
                     "-framework", "CoreGraphics", "-o", client], check=True)
+
+
+def check_metal(vm, work, runtime, child, env):
+    client = work / "ios-metal"
+    build_metal(client)
     # This client needs neither a viewer nor a named snapshot instance.
     args = [vm, "run", "--engine", "shadow", "--root", "/:ro", "-v", f"{work}:{work}",
             "-v", f"{runtime}:/vmia-ios:ro", "-v", f"{vm.parent}:/vmia-ios/VMIA:ro", "--egress", "deny", "--sandbox", "none"]
@@ -33,7 +34,7 @@ def check_metal(vm, work, runtime, child, env):
     subprocess.run(args, env=dict(env, VMIA_DARWIN_HOST_GPU="0"), check=True, timeout=240)
 
 
-def check(vm, work, cache=None, metal_only=False):
+def check(vm, work, cache=None, metal_only=False, remote_metal=False):
     env = dict(os.environ, VMIA_HOME=str(work))
     udid = str(uuid.uuid4()).upper()
     # Let boot-ios discover the installed runtime and generate its plists. --debug
@@ -65,6 +66,9 @@ def check(vm, work, cache=None, metal_only=False):
         home = Path(bootstrap[key]["CFFIXED_USER_HOME"])
         assert str(home) == bootstrap[key]["HOME"] and home == data / "var/mobile"
         assert (home / "Library/Caches").is_dir()
+    if (metal_only or remote_metal) and not bootstrap["Child"]["SIMULATOR_RUNTIME_VERSION"].startswith("26."):
+        print("SKIP iOS Metal: IconServices fixture targets iOS 26")
+        return
     if metal_only:
         check_metal(vm, work, runtime, bootstrap["Child"], env)
         return
@@ -74,13 +78,6 @@ def check(vm, work, cache=None, metal_only=False):
 
     clients = work / "clients"
     clients.mkdir()
-    client = clients / "client"
-    source = Path(__file__).with_name("fixtures") / "ios_framebuffer.m"
-    subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-O2", "-Wall", "-Wextra",
-                    "-Werror", "-fobjc-arc", "-target", "arm64-apple-ios18.0-simulator", source,
-                    "-framework", "Foundation", "-framework", "IOSurface", "-framework",
-                    "CoreGraphics", "-o", client], check=True)
-    # Isolate framebuffer transport from XPC. The real remote service needs launchd_sim.
     child = bootstrap["Child"]
     common = [vm, "run", "--name", "test-ios", "--gui=framebuffer", "--engine", "shadow",
               "--root", "/:ro", "-v", f"{work}:{work}", "-v", f"{runtime}:/vmia-ios:ro",
@@ -91,6 +88,24 @@ def check(vm, work, cache=None, metal_only=False):
     # Cold mappings of both dyld simulator cache files can take minutes
     # under memory pressure. Each case exits as soon as its checks finish.
     startup_timeout = 240
+    if remote_metal:
+        build_metal(clients / "ios-metal")
+        # Only this job selects source compilation. Let the simulator's
+        # IOSurface client connect to the real remote service via launchd.
+        job = dict(Label="com.vmia.test", RunAtLoad=True,
+                   EnvironmentVariables=dict(CI_ENABLE_METAL_DAG="0"),
+                   ProgramArguments=["/Tests/ios-metal", "/vmia-ios/VMIA/VMIASimMetal.dylib"])
+        env["VMIA_DARWIN_HOST_GPU"] = "0"
+        run_remote(vm, work, env, config, common, job, startup_timeout, present=False)
+        print("iOS Metal: IconServices rendered through remote IOSurface")
+        return
+
+    client = clients / "client"
+    source = Path(__file__).with_name("fixtures") / "ios_framebuffer.m"
+    subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-O2", "-Wall", "-Wextra",
+                    "-Werror", "-fobjc-arc", "-target", "arm64-apple-ios18.0-simulator", source,
+                    "-framework", "Foundation", "-framework", "IOSurface", "-framework",
+                    "CoreGraphics", "-o", client], check=True)
     screenshot = work / "frame.png"
     env["VMIA_GUI_DUMP_PNG"] = str(screenshot)
     args = common.copy()
@@ -163,11 +178,24 @@ def check(vm, work, cache=None, metal_only=False):
     # only after that process finds the same surface and verifies every pixel.
     sfb = data / "Library/Logs/sfb.log"
     sfb.unlink()
-    bootstrap["Paths"] = ["/vmia-jobs"]
-    plist.write_bytes(plistlib.dumps(config))
     job = dict(Label="com.vmia.test", RunAtLoad=True,
                ProgramArguments=["/Tests/client", child["SIMULATOR_FRAMEBUFFER_FRAMEWORK"],
                                  str(screenshot), "/vmia-ios/Tests/client"])
+    run_remote(vm, work, env, config, common, job, startup_timeout, present=True)
+    assert screenshot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert "320x640 kr_begin=0 kr_end=0" in sfb.read_text()
+    print("iOS framebuffer: remote IOSurface shared pixels and host presentation passed")
+
+
+def run_remote(vm, work, env, config, common, job, startup_timeout, *, present):
+    data = work / "ios-default"
+    plist = data / "var/run/launchd_bootstrap.plist"
+    clients = work / "clients"
+    bootstrap = config["Bootstrap"]
+    child = bootstrap["Child"]
+    daemon_dir = data / "var/run/vmia-daemons"
+    bootstrap["Paths"] = ["/vmia-jobs"]
+    plist.write_bytes(plistlib.dumps(config))
     (daemon_dir / "com.vmia.test.plist").write_bytes(plistlib.dumps(job))
     args = common + ["-v", f"{daemon_dir}:/vmia-jobs:ro", "-v", f"{clients}:/vmia-ios/Tests:ro",
                      "-v", f"{data}/var/tmp:/private/var/tmp"]
@@ -178,7 +206,7 @@ def check(vm, work, cache=None, metal_only=False):
              '/bin/sleep 0.1 & export XPC_SIMULATOR_HOLDING_TANK_HACK=$! DYLD_ROOT_PATH="$SIMULATOR_ROOT" '
              'DYLD_SHARED_CACHE_DIR="$IOS_CACHE" DYLD_SHARED_REGION=use; '
              'exec "$SIMULATOR_ROOT/sbin/launchd_sim" "$IOS_BOOTSTRAP_PLIST"']
-    launch_log = data / f"var/tmp/com.apple.CoreSimulator.SimDevice.{udid}/launchd.log"
+    launch_log = data / "var/tmp" / child["XPC_SIMULATOR_LAUNCHD_NAME"] / "launchd.log"
     host_log = work / "host.log"
     with host_log.open("wb") as output, subprocess.Popen(
             args, stdin=subprocess.DEVNULL, stdout=output, stderr=output, env=env) as proc:
@@ -188,7 +216,7 @@ def check(vm, work, cache=None, metal_only=False):
             while proc.poll() is None and time.monotonic() < deadline:
                 if launch_log.exists():
                     exited = re.search(r"com\.vmia\.test .*exited due to (.*)", launch_log.read_text(errors="replace"))
-                    if exited and (not exited[1].startswith("exit(0)") or
+                    if exited and (not present or not exited[1].startswith("exit(0)") or
                                    b"vmia: display: first frame " in host_log.read_bytes()):
                         break
                 time.sleep(0.2)
@@ -200,26 +228,29 @@ def check(vm, work, cache=None, metal_only=False):
                 finally:
                     if proc.poll() is None:
                         proc.kill()
+    assert not (work / "run/test-ios").exists()
     log = host_log.read_text(errors="replace")
-    if not exited or not exited[1].startswith("exit(0)") or "vmia: display: first frame " not in log:
+    sfb = data / "Library/Logs/sfb.log"
+    remote = launch_log.exists() and re.search(r"com\.vmia\.iosurface\.remote .*service state: running",
+                                              launch_log.read_text(errors="replace"))
+    if (not exited or not exited[1].startswith("exit(0)") or not remote or
+            (present and "vmia: display: first frame " not in log)):
         status = exited[1] if exited else "no client exit"
         frames = sfb.read_text() if sfb.exists() else "missing sfb.log"
-        raise RuntimeError(f"remote IOSurface: {status}\n{frames[-1000:]}\n{log[-1500:]}")
-    assert screenshot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-    assert "320x640 kr_begin=0 kr_end=0" in sfb.read_text()
-    assert not (work / "run/test-ios").exists()
-    print("iOS framebuffer: remote IOSurface shared pixels and host presentation passed")
+        raise RuntimeError(f"remote IOSurface: {status}, running={bool(remote)}\n{frames[-1000:]}\n{log[-1500:]}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("vmia", type=Path)
     parser.add_argument("--cache", type=Path, help="use this boot-ios simulator cache directory")
-    parser.add_argument("--metal-only", action="store_true", help="test CoreUI rendering without starting a viewer")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--remote-metal", action="store_true", help="test IconServices with the IOSurface service")
+    mode.add_argument("--metal-only", action="store_true", help="test CoreUI rendering without starting a viewer")
     args = parser.parse_args()
     binary = args.vmia.resolve()
     if not (binary.parent / "VMIASurfaceRemote").is_file():
         print("SKIP iOS framebuffer: Simulator companions were not built")
     else:
         with tempfile.TemporaryDirectory(prefix="vmia-fb-", dir="/private/tmp") as directory:
-            check(binary, Path(directory), args.cache.resolve() if args.cache else None, args.metal_only)
+            check(binary, Path(directory), args.cache.resolve() if args.cache else None, args.metal_only, args.remote_metal)

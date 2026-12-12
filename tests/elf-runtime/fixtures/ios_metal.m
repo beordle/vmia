@@ -14,6 +14,52 @@
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "Simulator Metal failed at %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 
+@protocol IconDescriptor
+- (void)setName:(NSString *)name;
+@end
+
+@protocol SymbolImage <NSObject>
+- (CGImageRef)CGImage;
+@end
+
+@protocol SymbolResource
++ (id<SymbolResource>)defaultResource;
+- (id<IconDescriptor>)descriptor;
+- (void)setSymbolName:(NSString *)name;
+- (id<SymbolImage>)imageForSize:(CGSize)size scale:(double)scale;
+@end
+
+// IconServices returns a wrapper even when the GPU's output never reaches
+// its IOSurface. Read the public CGImage pixels after the draw completes.
+static int draw_symbol(NSString *name, unsigned char *pixels) {
+    Class<SymbolResource> cls = NSClassFromString(@"ISGraphicSymbolResource");
+    CHECK(cls && [(Class)cls respondsToSelector:@selector(defaultResource)]);
+    id<SymbolResource> resource = [cls defaultResource];
+    [resource setSymbolName:name];
+    [resource.descriptor setName:name];
+    __attribute__((objc_precise_lifetime)) id<SymbolImage> image =
+        [resource imageForSize:CGSizeMake(32, 32) scale:2];
+    CHECK([image respondsToSelector:@selector(CGImage)]);
+    CGImageRef cg = [image CGImage];
+    CHECK(cg && CGImageGetWidth(cg) == 64 && CGImageGetHeight(cg) == 64);
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CHECK(space);
+    CGContextRef ctx = CGBitmapContextCreate(pixels, 64, 64, 8, 64 * 4, space,
+                                             (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(space);
+    CHECK(ctx);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, 64, 64), cg);
+    CGContextRelease(ctx);
+    unsigned opaque = 0, clear = 0;
+    for (size_t i = 3; i < 64 * 64 * 4; i += 4) {
+        opaque += pixels[i] > 128;
+        clear += pixels[i] == 0;
+    }
+    printf("IconServices %s: %u pixels above half alpha and %u clear pixels\n", name.UTF8String, opaque, clear);
+    CHECK(opaque > 64 && clear > 64);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         CHECK(argc == 2);
@@ -60,6 +106,19 @@ int main(int argc, char **argv) {
         }
         printf("iOS Simulator: CoreUI rendered 16 red pixels, gear has %u ink and %u clear pixels\n", ink, clear);
         CHECK(ink > 64 && clear > 64 && alpha[16 * 32 + 16] == 0);
+
+        CHECK(dlopen("/System/Library/PrivateFrameworks/IconServices.framework/IconServices", RTLD_NOW));
+        unsigned char first[64 * 64 * 4] = {0}, arrow[sizeof(first)] = {0}, repeat[sizeof(first)] = {0};
+        CHECK(!draw_symbol(@"gear", first));
+        CHECK(!draw_symbol(@"chevron.backward", arrow));
+        CHECK(!draw_symbol(@"gear", repeat));
+        // Both icons have the same rounded outline. Compare the color data.
+        unsigned changed = 0;
+        for (size_t i = 0; i < sizeof(first); i += 4)
+            changed += first[i + 3] == 255 && arrow[i + 3] == 255 && memcmp(first + i, arrow + i, 3) != 0;
+        CHECK(changed > 64);
+        CHECK(!memcmp(first, repeat, sizeof(first)));
+        printf("IconServices: %u different opaque pixels, repeated gear matched\n", changed);
         return 0;
     }
 }

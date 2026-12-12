@@ -164,3 +164,31 @@ Metal 设备时也得到空值。注册后，测试通过该上下文绘制 4×4
 测试只在这个客户端设置 `CI_ENABLE_METAL_DAG=0`，让 Core Image 从源码编译 Metal 着色器。
 默认函数拼接还需要 `bitCodeHash` 等接口。本次没有运行完整的桌面测试，尚未验证图标服务
 在系统启动中能否绘制图标，也没有验证设置第二次返回。
+
+### 7.3 IconServices 的像素回写
+
+先调用 `+[CUIShapeEffectStack sharedCIContext]` 再注册虚拟设备，iOS 26.1 的同一进程仍会得到
+空上下文。测试在第一次请求上下文前注册设备。仅验证 UIKit 齿轮会漏掉另一个问题。
+`-[ISGraphicSymbolResource imageForSize:scale:]` 能返回 64×64 的图像对象，但读出
+`CGImage` 时 4096 个像素全透明。此时直接读取齿轮的 Metal 纹理，32768 字节中有
+27712 个非零字节，对应的 IOSurface 中却没有非零字节。
+
+模拟器的本地 IOSurface 可以使用匿名页。跨进程代理无法通过客体地址访问这些页。
+模拟器驱动对页对齐、最大 64 MiB 的单平面二维图像申请可写 Mach 内存条目，保留原地址。
+远程服务的 XPC 共享映射已有内存条目。GPU 首先查找原有的 DarwinSurface，随后才
+接受映射起点、零偏移、完整大小、行跨度和读写共享权限均符合要求的 Mach 内存对象。
+代理按已有的共享纹理协议传递文件描述符，继续使用原来的 Metal 提交及回写路径。
+
+检查 I 的两条命令使用相同的图标客户端。第二条需要已登录的图形桌面，只让
+`launchd_sim` 加载远程 IOSurface 服务和客户端。保留帧缓冲配置，避免具名实例的
+快照预留区与模拟器共享缓存冲突。两条命令都关闭物理 GPU 直通。
+
+```sh
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --remote-metal
+```
+
+测试依次绘制齿轮、返回箭头、齿轮。前两张的圆角轮廓相同，测试要求至少 65 个完全不透明的
+像素颜色不同，并逐字节比较两次齿轮。iOS 26.1 本地实测有 1662 个不同的像素。
+本地模式还会报告 `IOSurfaceClientSetSurfaceNotify failed e00002c7`，通知功能尚未验证。
+这些用例调用系统框架的方法，未启动 `iconservicesagent` 或验证设置页第二次返回。

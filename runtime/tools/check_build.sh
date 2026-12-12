@@ -822,7 +822,8 @@ check_darwin_gpu_proxy() {
     # Open two independent streams on the same broker, including a fork child.
     VMIA_DARWIN_HOST_GPU=0 "$darwin_vm" run --engine shadow --egress deny --root /:ro \
         /bin/sh -c '"$1" & child=$!; "$1" && wait "$child"' check-gpu "$out/I.gpu-guest" &&
-    python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --metal-only
+    python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --metal-only &&
+    python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --remote-metal
 }
 
 check_I() {
