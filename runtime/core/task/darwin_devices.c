@@ -599,10 +599,16 @@ int darwin_device_power_source_conforms(const char *class_name) {
 // 4. Virtual System Management Controller (AppleSMC + AppleSMCClient)
 // ============================================================================
 
+static const uint64_t smc_pmu_primary = 1;
+static const uint64_t smc_pmu_zero = 0;
+
 static const DarwinIOProperty darwin_dev_smc_props[] = {
     {"IOClass", "AppleSMC", DARWIN_IO_PROPERTY_STRING, sizeof("AppleSMC") - 1},
     {"IOUserClientClass", "AppleSMCClient", DARWIN_IO_PROPERTY_STRING, sizeof("AppleSMCClient") - 1},
     {"smc-version", "2.0f1", DARWIN_IO_PROPERTY_STRING, sizeof("2.0f1") - 1},
+    {"IOPMUPrimary", &smc_pmu_primary, DARWIN_IO_PROPERTY_NUMBER, sizeof(smc_pmu_primary)},
+    {"IOPMUBootDebug", &smc_pmu_zero, DARWIN_IO_PROPERTY_NUMBER, sizeof(smc_pmu_zero)},
+    {"IOPMUBootErrorStage", &smc_pmu_zero, DARWIN_IO_PROPERTY_NUMBER, sizeof(smc_pmu_zero)},
 };
 
 DarwinDevicePropertyTable darwin_device_smc_properties(void) {
