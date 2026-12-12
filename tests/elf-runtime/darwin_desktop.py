@@ -46,6 +46,33 @@ def check_frame(output):
         raise RuntimeError("No usable frame (black or cursor only)")
 
 
+def check_account(command, name, uid, gid):
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name):
+        raise RuntimeError("Expected a local account short name")
+    if command("exec-darwin", "/usr/bin/id", "-u", name).strip() != str(uid):
+        raise RuntimeError(f"Unexpected UID for {name}")
+    info = command("exec-darwin", "/usr/bin/dscl", ".", "-read", f"/Users/{name}",
+                   "UniqueID", "PrimaryGroupID", "NFSHomeDirectory")
+    fields = dict(line.split(": ", 1) for line in info.splitlines() if ": " in line)
+    if fields.get("UniqueID") != str(uid) or fields.get("PrimaryGroupID") != str(gid):
+        raise RuntimeError(f"Unexpected directory record for {name}")
+    home = fields.get("NFSHomeDirectory", "")
+    if not home.startswith("/") or home == "/":
+        raise RuntimeError(f"Missing home path for {name}")
+    # Check the path inside the guest and with the new user's credentials.
+    # The host upper alone cannot tell us about mapped ownership.
+    user = ("exec-darwin", "--user", f"{uid}:{gid}")
+    if command(*user, "/usr/bin/stat", "-f", "%u %HT", home).strip() != f"{uid} Directory":
+        raise RuntimeError(f"{home} is not a directory owned by UID {uid}")
+    command(*user, "/bin/test", "-w", home)
+    command(*user, "/bin/test", "-x", home)
+    # DirectoryTools can fail after creating the directory but before
+    # installing the user's template. An empty home is not sufficient.
+    for child in ("Desktop", "Library"):
+        command(*user, "/bin/test", "-d", str(Path(home) / child))
+    print(f"Verified {name} ({uid}:{gid}) and guest home {home}", flush=True)
+
+
 def check(args):
     def command(action, *argv):
         result = subprocess.run([args.vm, action, args.control, *argv], timeout=args.timeout,
@@ -72,6 +99,8 @@ def check(args):
 
     initial = {label: inspect(label) for label in labels}
     print("Initial services", initial, flush=True)
+    if args.account:
+        check_account(command, args.account, args.uid, args.gid)
     if args.stage == "desktop":
         command("exec-darwin", "--user", f"{args.uid}:{args.gid}", "/usr/bin/open", "-a",
                 "/System/Library/CoreServices/Finder.app", args.folder)
@@ -96,6 +125,7 @@ def main():
     parser.add_argument("control", type=Path)
     parser.add_argument("stage", choices=["login", "desktop"])
     parser.add_argument("frame", type=Path, help="output PNG for manual inspection")
+    parser.add_argument("--account", help="check this local account and its guest home before observing the UI")
     parser.add_argument("--uid", type=int, default=501)
     parser.add_argument("--gid", type=int, default=20)
     parser.add_argument("--folder", default="/Users/vmia")

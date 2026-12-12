@@ -3,7 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import darwin_desktop as desktop
 
@@ -56,6 +56,31 @@ class DesktopTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "loginwindow.X exited due to SIGABRT"):
             desktop.check_service_exits("(system/com.apple.loginwindow.X [7]) exited due to SIGABRT", 501)
 
+    def test_guest_home(self):
+        record = "NFSHomeDirectory: /Users/Test User\nUniqueID: 502\nPrimaryGroupID: 20\n"
+        command = Mock(side_effect=["502\n", record, "502 Directory\n", "", "", "", ""])
+        with patch("builtins.print"):
+            desktop.check_account(command, "vmuitest", 502, 20)
+        self.assertEqual(command.call_args_list[2].args,
+                         ("exec-darwin", "--user", "502:20", "/usr/bin/stat", "-f", "%u %HT", "/Users/Test User"))
+        self.assertEqual([call.args[-2] for call in command.call_args_list[3:]], ["-w", "-x", "-d", "-d"])
+        self.assertEqual(command.call_args_list[-2].args[-1], "/Users/Test User/Desktop")
+        self.assertEqual(command.call_args_list[-1].args[-1], "/Users/Test User/Library")
+
+    def test_empty_home_after_template_failure(self):
+        record = "UniqueID: 502\nPrimaryGroupID: 20\nNFSHomeDirectory: /Users/vmuitest\n"
+        command = Mock(side_effect=["502", record, "502 Directory", "", "", RuntimeError("missing Desktop")])
+        with self.assertRaisesRegex(RuntimeError, "missing Desktop"):
+            desktop.check_account(command, "vmuitest", 502, 20)
+
+    def test_partial_account(self):
+        record = "UniqueID: 502\nPrimaryGroupID: 20\nNFSHomeDirectory: /Users/vmuitest\n"
+        for responses in (["501"], ["502", record.replace("20", "80")], ["502", "UniqueID: 502"],
+                          ["502", record, RuntimeError("ENOENT")], ["502", record, "0 Directory"],
+                          ["502", record, "502 Regular File"], ["502", record, "502 Directory", RuntimeError("EACCES")]):
+            with self.subTest(responses=responses), self.assertRaises(RuntimeError):
+                desktop.check_account(Mock(side_effect=responses), "vmuitest", 502, 20)
+
     def test_black_and_cursor_frames(self):
         for pixels in (0, 66):
             with self.assertRaises(RuntimeError):
@@ -63,7 +88,7 @@ class DesktopTests(unittest.TestCase):
 
     def run_probe(self, second_finder=23, open_status=0, gui_status=0, stage="desktop"):
         args = SimpleNamespace(vm="vmia", control=Path("control"), upper=Path("upper"), stage=stage,
-                               uid=501, gid=20, folder="/Users/vmia", timeout=2, observe=1, frame=Path("frame"))
+                               uid=501, gid=20, account=None, folder="/Users/vmia", timeout=2, observe=1, frame=Path("frame"))
         pids = iter([1, 2, 7, 17] * 2 if stage == "login" else [1, 2, 7, 23, 24, 1, 2, 7, second_finder, 24])
         calls = []
 

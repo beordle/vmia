@@ -118,6 +118,12 @@ python3 tests/elf-runtime/darwin_desktop.py "$vmia" "$upper" "$control" login "$
 python3 tests/elf-runtime/darwin_desktop.py "$vmia" "$upper" "$control" desktop "$out/desktop.png"
 ```
 
+在来宾创建标准用户后，两个阶段均可加 `--account vmuitest --uid 502 --gid 20`。
+桌面阶段还要把 `--folder` 指向该用户的目录。以本次创建得到的名字和编号为准。
+脚本核对来宾的 `id`、`dscl` 记录，并以该用户身份检查声明的主目录是否存在、
+属主是否相符、是否可写且可进入，以及模板中的 `Desktop` 和 `Library` 是否存在。
+账户检查不创建用户或输入登录信息。
+
 两个阶段都会查询 WindowServer、opendirectoryd 和 loginwindow 的运行状态。脚本从来宾
 launchd 日志中获取 loginwindow 和登录阶段 SecurityAgent 的动态服务名。
 桌面阶段要求同一用户的 GUI 域中有 Finder 和 Dock，调用来宾 `open` 打开目录，再次核对进程号。默认观察 30 秒。
@@ -279,6 +285,55 @@ FileIDTree 路径查询。样本不代表整段启动的耗时比例。以 Finde
 两构建还包含主线差异，结果有波动，未证实稳定提速。后续可在同一启动阶段复测
 `darwin_volume_attrs.c` 的 `--measure-bookmarks`。未跑所有平台检查。
 
+
+#### APFS 容器与新用户主目录（2026-12-13，macOS 26.0.1）
+
+跟进 `21c39a340`。原故障是 NULL 数组指针，长度为零的有效数组不会触发该访问。
+PlistFile 在 `0x290b0` 调用 `APFSVolumeListUUIDsOfUnlockRecords`。虚拟卷原先直接
+挂在块设备下，框架查询父级得到错误 79（EFTYPE）。辅助函数失败后返回 NULL，
+调用者在 `0x29d54` 把 NULL 传给 `CFArrayGetCount`。原生只对照了数据卷的注册表层级。
+虚拟设备补上独立的 APFS 容器及未加密卷的只读列表长度后，框架返回 0 和有效空数组。
+旧构建失败、新构建通过的探针已经并入 IOKit 的 `--storage`，不读宿主的解锁记录。
+
+第一次用新写入层冷启动（`76ea2669d`）。在等待 LaunchServices 建库的 36 次主线程
+采样中，17 次在 FileIDTree，10 次在向 diagnosticd 发送日志。Finder 路径探针通过根卷
+与 6 个辅助卷，耗时 378 秒，探针启动时间与之前不同。开机约 12 分钟出现登录界面。
+两次创建标准账户后 opendirectoryd 保持 PID 75，runs=1，未再触发上述崩溃。
+指定 `-home` 时建用户工具明确说明只登记路径。默认路径时，第二个用户的主目录创建请求
+报告 XPC 错误 4097。来宾 `createhomedir` 返回 0，但 DirectoryTools 报
+`Couldn't posix_spawn: error 45`，主目录为空。此时 UID、属主、可写检查仍会通过。
+选择 UID 503 并正常提交登录输入，约 90 秒后仍无 gui/503。未确认输入是否完整。
+
+第二次在同一台测试机上用上一轮的临时写入层副本启动，重新收集 launchd 日志。
+复制时一个 ColorSync 缓存没有读权限，DumpPanic 下一个目录的扩展属性未复制。
+加入 `chdir` 和 `fchdir` 文件操作后，未指定主目录的 UID 504 由系统自动建出
+Desktop、Library、Documents、Downloads 等目录。来宾内检查账户、属主和模板目录均通过。
+本轮完整启动早于调试构建的栈空间修正。最终构建另跑了原生与 Shadow 目录检查，
+以及 Mach、mach-platform、共享内存和 IOKit。未跑所有平台或旧快照恢复。
+
+用户创建的后续步骤仍受 Spotlight 影响。sysadminctl 在
+`-[ADMUser createHomeDirectoryWithParameters:]` 等待 writeconfig。后者在
+`_MDUserListChange → _MDAccessCopyClientPort` 同步等待，采样超过 160 秒。
+`launchctl print system/com.apple.metadata.mds` 显示 runs=43、上次退出码 1。
+仅在这台临时来宾内用 launchctl 暂时移出 mds，等待随即解除，sysadminctl 返回 0。
+约 8 秒后重新加载原 plist，mds 再次以 1 退出。没有把该干预加入运行时或自动化检查。
+后续要确认 mds 退出 1 的原因，并用全新写入层无干预复测。
+
+第二轮约 12 分钟显示用户列表。UID 504 的登录界面及账户检查通过，观察 30 秒。
+使用临时账户正常提交图形登录后，authorizationhost 启动。约 50 秒后桌面检查仍报告
+`gui/504` 不存在。此时 loginwindow 的一个线程同步等待 authd，authd 内一个线程在等
+信号量。两次截图和等待栈都不足以判定认证是否成功。未观察到目录服务、登录窗口或
+WindowServer 崩溃。另用普通文本检查“其他”用户名字段，简体拼音下反复报告
+`SCIM_Connection` 查找失败，切换到美式键盘后可输入。登录时密码框已经显示美式
+键盘，没有证据说明输入法导致该次登录失败。
+
+确认没有图形域后才以 504 单独启动 Finder。launchd 创建了 `user/504` 后台域，
+仍无 `gui/504`。同一 Finder 的不同线程分别等在 `_MDAccessCopyClientPort` 和
+`_LSCopyServerStore`。再次暂时移出 mds，前者消失而后者仍在，随后恢复 mds。
+约 70 秒内未复现 Finder 崩溃，停机时返回 137。未验证登录后 Finder 或 Dock。
+目前应先分别确认用户登录是否获准、用户图形域是否创建，然后再判定 Finder 启动。
+`test_darwin_desktop.py` 的 14 个用例通过。主目录模板检查在同一来宾中拒绝了
+上一轮留下的空目录，接受了完整的新主目录。
 
 ## 下一步可选优化
 
