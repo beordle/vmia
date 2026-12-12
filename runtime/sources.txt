@@ -26,6 +26,7 @@ target darwin-x86_64-compat: macos-x86_64-compat
 
 # Tests: tests/linux (the instance broker, the system call filter), tests/windows (the Windows host
 # layer), tests/arch (each translator with the CPU model it shows the guest).
+target test-darwin-sha256: test-darwin-sha256
 target test-darwin-dispatch-read: test-darwin-dispatch-read
 target test-darwin-guarded-db: test-darwin-guarded-db
 target test-darwin-cs-identity: test-darwin-cs-identity
@@ -1132,6 +1133,14 @@ host/linux/shadow_aarch64.c
 # (host/linux/leak_check.h); without LeakSanitizer linked it does nothing.
 [host-linux-leak-check]
 host/linux/leak_check.c
+
+[test-darwin-sha256]
+include third_party/mbedtls/vmia
+include third_party/mbedtls/include
+../tests/elf-runtime/fixtures/darwin_sha256.c
+core/util/sha256.c
+third_party/mbedtls/library/sha256.c
+third_party/mbedtls/library/platform_util.c
 
 [test-darwin-dispatch-read]
 ../tests/elf-runtime/fixtures/darwin_dispatch_read.c

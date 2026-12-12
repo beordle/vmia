@@ -159,6 +159,8 @@ runtime/host/darwin/boot_ios.* BGI
 runtime/host/darwin/darwin_display.* BGI
 runtime/host/darwin/launch.* BGI
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
+tests/elf-runtime/fixtures/darwin_sha256.c I
+runtime/third_party/mbedtls/vmia/mbedtls/mbedtls_config.h I
 tests/elf-runtime/fixtures/darwin_dispatch_read.* I
 tests/elf-runtime/fixtures/darwin_task_threads.* I
 tests/elf-runtime/fixtures/darwin_task_name.c I
@@ -802,6 +804,17 @@ check_I() {
         skip I "needs LLDB and python3"
     elif CC="$cc" bash "$runtime/tools/vtrace_darwin/test_vtrace_darwin.sh" >"$out/I.log" 2>&1; then
         sed 's/^/    /' "$out/I.log"
+        if ! {
+            src=$(runtime_target_sources "$runtime" test-darwin-sha256) &&
+            cflags=$(runtime_target_cflags "$runtime" test-darwin-sha256) &&
+            xcrun clang -O2 -Wall -Wextra -Werror -I "$runtime" $cflags $src -o "$out/I.sha256" &&
+            "$out/I.sha256"
+        } >"$out/I.sha256.log" 2>&1; then
+            tail -n 20 "$out/I.sha256.log"
+            fail I "Darwin SHA-256 page hashes"
+            return
+        fi
+        printf '%s\n' '    Darwin SHA-256 page hashes match the portable implementation'
         volume_test=$out/I.volume-attrs
         darwin_vm=$out/I.worker/vmia
         if ! {

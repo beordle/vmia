@@ -44,6 +44,12 @@ host/win32/fetch.c        Windows：Winsock、CertGetCertificateChain、WinHTTP 
 配置；`core/fetch/tls.c` 检查 `VMIA_MBEDTLS_CONFIG_H`，找错了就编译不过。Mbed TLS 的单元之间有同名的
 `static` 函数，不能像 zstd 那样合成一个单元，所以逐个列在 `[fetch]` 里。
 
+Apple ARM64 目标在编译器声明 SHA2 和 NEON 时启用 Mbed TLS 自带的
+`MBEDTLS_SHA256_USE_ARMV8_A_CRYPTO_ONLY`。TLS 和 Mach-O 的 CodeDirectory
+页哈希共用这个实现。验证的页范围、证书链和签名者匹配逻辑保持不变。
+其他目标沿用原配置。检查 I 的 `test-darwin-sha256` 用 core 的独立实现对照
+空输入、填充边界、未对齐地址和不同页长的摘要。
+
 ## 3. 宿主原语（`core/fetch/fetch_host.h`）
 
 - **TCP 连接**：`fetch_socket_connect/send/receive/close`。名字的每个地址依次试，单个地址至多 10 秒，

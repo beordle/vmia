@@ -33,6 +33,11 @@
 #define MBEDTLS_MD_C
 #define MBEDTLS_SHA224_C
 #define MBEDTLS_SHA256_C
+// Apple Silicon targets advertising SHA2 can use Mbed TLS's Armv8
+// compression function for both TLS and Mach-O CodeDirectory page hashes.
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_FEATURE_SHA2) && defined(__ARM_NEON)
+#define MBEDTLS_SHA256_USE_ARMV8_A_CRYPTO_ONLY
+#endif
 #define MBEDTLS_SHA384_C
 #define MBEDTLS_SHA512_C
 #define MBEDTLS_HKDF_C
