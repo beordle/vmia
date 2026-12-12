@@ -79,7 +79,8 @@ typedef struct KernelWakeWatch {
 // Darwin supplies its provider explicitly when the worker joins the shared instance.
 const KernelWakeHost *kernel_wake_host(void);
 
-// A process's view.
+// A process's view. Only the local index uses addresses, never the shared area.
+enum { KERNEL_WAKE_BUCKET_BITS = 8, KERNEL_WAKE_BUCKETS = 1 << KERNEL_WAKE_BUCKET_BITS };
 typedef struct {
     KernelWakeArea *area;
     KernelProcessTable *table; // who this process is (its `self`, and its record's host process)
@@ -93,7 +94,7 @@ typedef struct {
     // and unwatch and the relay's pass, read by the fan out that ends every notification, which
     // the threads of a process do beside each other (a send on one socket, a receive on another).
     KernelRwLock lock;
-    KernelWakeWatch *watches;
+    KernelWakeWatch *watches[KERNEL_WAKE_BUCKETS]; // watches of the same point are adjacent
     // An optional process-local service on the same relay. The callback returns the delay until
     // its next check, or -1 when it only needs to run on the next notification.
     KernelWakePoint *service_point;

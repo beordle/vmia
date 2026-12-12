@@ -31,7 +31,9 @@ void kernel_wake_forked(KernelWake *wake) {
     atomic_store(&wake->doorbell, -1);
     wake->relay = 0;
     wake->notify_sched = NULL;
-    for (KernelWakeWatch *watch = wake->watches; watch; watch = watch->next) kernel_wq_init(&watch->queue);
+    for (size_t i = 0; i < KERNEL_WAKE_BUCKETS; ++i)
+        for (KernelWakeWatch *watch = wake->watches[i]; watch; watch = watch->next)
+            kernel_wq_init(&watch->queue);
 }
 
 void kernel_wake_set_self(KernelWake *wake, int32_t pid, int64_t host) {
@@ -52,30 +54,46 @@ void kernel_wake_destroy(KernelWake *wake) {
     kernel_rwlock_destroy(&wake->lock);
 }
 
+static size_t bucket(const KernelWakePoint *point) {
+    uint32_t hash = (uint32_t)((uintptr_t)point >> 3) * UINT32_C(2654435769);
+    return hash >> (32 - KERNEL_WAKE_BUCKET_BITS);
+}
+
+static KernelWakeWatch *first_watch(KernelWake *wake, const KernelWakePoint *point) {
+    KernelWakeWatch *watch = wake->watches[bucket(point)];
+    while (watch && watch->point != point) watch = watch->next;
+    return watch;
+}
+
 void kernel_wake_watch(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint *point) {
     watch->point = point;
     watch->in_seen = atomic_load(&point->in);
     watch->out_seen = atomic_load(&point->out);
     kernel_wq_init(&watch->queue);
     kernel_rwlock_write_lock(&wake->lock);
-    watch->prev = NULL;
-    watch->next = wake->watches;
-    if (wake->watches) wake->watches->prev = watch;
-    wake->watches = watch;
+    // Insert before the first watch for this point, or start a new group.
+    KernelWakeWatch **head = &wake->watches[bucket(point)];
+    KernelWakeWatch *next = first_watch(wake, point);
+    if (!next) next = *head;
+    watch->prev = next ? next->prev : NULL;
+    watch->next = next;
+    if (watch->prev) watch->prev->next = watch;
+    else *head = watch;
+    if (next) next->prev = watch;
     kernel_rwlock_write_unlock(&wake->lock);
 }
 
 static void unwatch(KernelWake *wake, KernelWakeWatch *watch, int disarm_last) {
     kernel_rwlock_write_lock(&wake->lock);
     if (watch->prev) watch->prev->next = watch->next;
-    else wake->watches = watch->next;
+    else wake->watches[bucket(watch->point)] = watch->next;
     if (watch->next) watch->next->prev = watch->prev;
     if (disarm_last) {
         // Once the final watch is unlinked, fan_out cannot find this point to
         // clear its bit. Serialize the check and clear with new registrations.
-        KernelWakeWatch *other = wake->watches;
-        while (other && other->point != watch->point) other = other->next;
-        if (!other) kernel_wake_disarm(wake, watch->point);
+        if ((!watch->prev || watch->prev->point != watch->point) &&
+            (!watch->next || watch->next->point != watch->point))
+            kernel_wake_disarm(wake, watch->point);
     }
     kernel_rwlock_write_unlock(&wake->lock);
     kernel_wq_destroy(&watch->queue);
@@ -92,59 +110,66 @@ static int queue_busy(KernelWaiterQueue *queue) {
     return busy;
 }
 
-// Whether a watch of `point` (in this process, with wake->lock held) has a waiter.
-static int point_busy(KernelWake *wake, const KernelWakePoint *point) {
-    for (KernelWakeWatch *watch = wake->watches; watch; watch = watch->next)
-        if (watch->point == point && queue_busy(&watch->queue)) return 1;
+// All watches in [first, end) refer to one point, under the local index lock.
+static int point_busy(KernelWakeWatch *first, KernelWakeWatch *end) {
+    for (KernelWakeWatch *watch = first; watch != end; watch = watch->next)
+        if (queue_busy(&watch->queue)) return 1;
     return 0;
 }
 
-// Wakes the queues of the watches of `point` (NULL: of every point) that moved: each watch's last
-// seen counts are swapped for the point's, so that of two fan outs beside each other (under the
-// read side) only one wakes for a move. The relay (index >= 0) also stops this process's doorbell
-// being rung for a point none of its watches has a waiter on: its bit is cleared, and set again
-// when a waiter came meanwhile (it may have armed before the clear: it is woken to look again).
-// That pass holds the list for writing, so that two of it never clear and set one bit at once.
-static uint32_t fan_out(KernelWake *wake, const KernelWakePoint *point, int index) {
-    int relay = index >= 0 && !point;
+// Concurrent local senders share the read lock. Each watch consumes its own
+// changes, including when another watch was added after the count moved.
+static uint32_t notify_watch(KernelWakeWatch *watch, uint32_t *events_seen) {
+    uint32_t in = atomic_load(&watch->point->in), out = atomic_load(&watch->point->out);
+    uint32_t events = (in != atomic_exchange(&watch->in_seen, in) ? WAKE_IN : 0) |
+                      (out != atomic_exchange(&watch->out_seen, out) ? WAKE_OUT : 0);
+    if (!events) return 0;
+    ++*events_seen;
+    return kernel_wq_notify(&watch->queue, events);
+}
+
+static uint32_t notify_local(KernelWake *wake, const KernelWakePoint *point) {
+    uint32_t seen = 0, signaled = 0;
+    kernel_rwlock_read_lock(&wake->lock);
+    for (KernelWakeWatch *w = first_watch(wake, point); w && w->point == point; w = w->next)
+        signaled += notify_watch(w, &seen);
+    kernel_rwlock_read_unlock(&wake->lock);
+    return signaled;
+}
+
+// The relay sees a doorbell, not a particular point. Visit each group once.
+// Only the relay clears idle subscriptions here, under the write lock. A
+// waiter can enqueue and arm without that lock, so recheck after clearing
+// and wake the entire group if the waiter raced with the clear.
+static void fan_out(KernelWake *wake, int index) {
     uint32_t events_seen = 0, waiters_signaled = 0;
-    if (relay) kernel_rwlock_write_lock(&wake->lock);
-    else kernel_rwlock_read_lock(&wake->lock);
-    for (KernelWakeWatch *watch = wake->watches; watch; watch = watch->next) {
-        if (point && watch->point != point) continue;
-        uint32_t in = atomic_load(&watch->point->in), out = atomic_load(&watch->point->out);
-        uint32_t events = (in != atomic_exchange(&watch->in_seen, in) ? WAKE_IN : 0) |
-                          (out != atomic_exchange(&watch->out_seen, out) ? WAKE_OUT : 0);
-        if (events) {
-            waiters_signaled += kernel_wq_notify(&watch->queue, events);
-            ++events_seen;
-        }
-    }
-    if (relay) {
-        uint64_t bit = (uint64_t)1 << (index % 64);
-        for (KernelWakeWatch *watch = wake->watches; watch; watch = watch->next) {
-            _Atomic uint64_t *word = &watch->point->watchers[index / 64];
-            if (!(atomic_load(word) & bit) || point_busy(wake, watch->point)) continue;
+    uint64_t bit = UINT64_C(1) << (index % 64);
+    kernel_rwlock_write_lock(&wake->lock);
+    for (size_t i = 0; i < KERNEL_WAKE_BUCKETS; ++i) {
+        KernelWakeWatch *next = wake->watches[i];
+        while (next) {
+            KernelWakeWatch *first = next;
+            KernelWakePoint *point = first->point;
+            do {
+                waiters_signaled += notify_watch(next, &events_seen);
+                next = next->next;
+            } while (next && next->point == point);
+            _Atomic uint64_t *word = &point->watchers[index / 64];
+            if (!(atomic_load(word) & bit) || point_busy(first, next)) continue;
             atomic_fetch_and(word, ~bit);
-            if (!point_busy(wake, watch->point)) continue;
+            if (!point_busy(first, next)) continue;
             atomic_fetch_or(word, bit);
-            for (KernelWakeWatch *other = wake->watches; other; other = other->next)
-                if (other->point == watch->point) {
-                    waiters_signaled += kernel_wq_notify(&other->queue, WAKE_IN | WAKE_OUT);
-                    ++events_seen;
-                }
+            for (KernelWakeWatch *w = first; w != next; w = w->next) {
+                waiters_signaled += kernel_wq_notify(&w->queue, WAKE_IN | WAKE_OUT);
+                ++events_seen;
+            }
         }
-        kernel_rwlock_write_unlock(&wake->lock);
-    } else {
-        kernel_rwlock_read_unlock(&wake->lock);
     }
-    if (relay) {
-        KernelWakeDoorbell *bell = &wake->area->doorbells[index];
-        atomic_fetch_add(&bell->fanouts, 1);
-        atomic_fetch_add(&bell->events_seen, events_seen);
-        atomic_fetch_add(&bell->waiters_signaled, waiters_signaled);
-    }
-    return waiters_signaled;
+    kernel_rwlock_write_unlock(&wake->lock);
+    KernelWakeDoorbell *bell = &wake->area->doorbells[index];
+    atomic_fetch_add(&bell->fanouts, 1);
+    atomic_fetch_add(&bell->events_seen, events_seen);
+    atomic_fetch_add(&bell->waiters_signaled, waiters_signaled);
 }
 
 // What the relay does each time it wakes: the signals queued for the host process's processes, the
@@ -152,7 +177,7 @@ static uint32_t fan_out(KernelWake *wake, const KernelWakePoint *point, int inde
 // or -1.
 static int relay_pass(KernelWake *wake, int index) {
     if (wake->receive) wake->receive(wake->receive_context);
-    fan_out(wake, NULL, index);
+    fan_out(wake, index);
     // A cross-process notice can move a word wait without moving any watched
     // point. The host relay must ask the M:N scheduler to rescan both kinds.
     if (wake->notify_sched) {
@@ -359,7 +384,7 @@ void kernel_wake_notify(KernelWake *wake, KernelWakePoint *point, uint32_t event
     }
     // Without a doorbell this process has no relay either: its own waiters are woken here.
     if (wake && (local || own < 0)) {
-        uint32_t signaled = fan_out(wake, point, -1);
+        uint32_t signaled = notify_local(wake, point);
         // A local producer can signal a parked guest thread without ringing a
         // doorbell. Let the relay notify the M:N scheduler after this call.
         if (signaled && wake->notify_sched) {

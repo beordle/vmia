@@ -323,7 +323,8 @@ static void check_rearm(KernelObjectId object) {
     view_b[6] = 0;
     CHECK_EQ(wait_on(&owner, &view_b[6], 0), KERNEL_PARK);
     kernel_park_settle(&park_task);
-    KernelWakeWatch *watch = owner.wake.watches;
+    KernelWakeWatch *watch = NULL;
+    for (size_t i = 0; i < KERNEL_WAKE_BUCKETS && !watch; ++i) watch = owner.wake.watches[i];
     CHECK(watch != NULL);
     if (watch) {
         kernel_wake_disarm(&owner.wake, watch->point);
