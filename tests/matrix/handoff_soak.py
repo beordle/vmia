@@ -183,6 +183,15 @@ exec {shlex.join(tool)} "$@" --vmia {shlex.quote(str(vmia))}"""
              receipt=receipt() if auth else None)
         for proc, log in processes.items():
             emit(process=log.name, status=proc.poll(), diagnostics=log.read_text(errors="replace")[-2048:])
+        # Darwin workers have separate process groups. Ask the named
+        # supervisor to reap them before falling back to process-group cleanup.
+        if auth:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                head = auth.head()
+                if not (remote and head["endpoint"]):
+                    registry = root / ("peer" if head["endpoint"] else "home")
+                    subprocess.run([vmia, "stop", head["owner"]], env=dict(env, VMIA_HOME=str(registry)),
+                                   capture_output=True, timeout=5)
         raise
     finally:
         signal.alarm(0)

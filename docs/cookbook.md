@@ -160,7 +160,7 @@ Choose a CPU baseline supported on both hosts at launch. The x86-64 Linux and Wi
 
 Omit `--lazy` for eager restore. On Linux and Windows, a multithreaded guest restored lazily from a local snapshot loads executable and writable pages before its threads resume. Cold read-only data can still load on demand. Each successful transfer advances the revision. For another host, pass `--to /absolute/path/to/endpoint` to `move`. This trusted executable receives one argument. For `receive` it must run `python3 handoff.py receive --root base.pack --lazy` on the destination with an identical local pack. For `send` it runs `python3 handoff.py send` there to move the guest out again. Use the same remote instance registry for both. Relay binary stdin and stdout over a private authenticated connection without a terminal, banners or text conversion. Preserve exit status and route diagnostics to stderr. Keep the endpoint path stable. Omit `--to` to move back to the controller host.
 
-If the controller dies, check the attempt before acting. A stranded `preparing` attempt can be cancelled with `python3 handoff.py cancel --store ./job --attempt ATTEMPT`. A `committed` attempt has an unspent grant. Run `python3 handoff.py resume --store ./job --root base.pack --attempt ATTEMPT` to stage the same target again. A `retiring` record has no durable transfer decision. The controller refuses to guess whether the source exited. A `granted` record has spent its grant, even if the last reply was lost. Neither allows a second grant.
+If the controller dies, check the attempt before acting. A stranded `preparing` attempt can be cancelled with `python3 handoff.py cancel --store ./job --attempt ATTEMPT`. A `committed` attempt has an unspent grant. Run `python3 handoff.py resume --store ./job --root base.pack --attempt ATTEMPT` to stage the same cut on the same endpoint. Each recovery uses a fresh instance name so an old standby can still be exiting. Only the winner publishes its name and spends the grant, in one transaction. Read the active name from `status` after recovery. A `retiring` record has no durable transfer decision. The controller refuses to guess whether the source exited. A `granted` record has spent its grant, even if the last reply was lost. Neither allows a second grant.
 
 Keep the authority database, snapshots and endpoint wrappers private. Never clone the store, restore its snapshots manually or use a network filesystem for the database. Snapshots contain guest memory. This protects one managed pack and its private upper during transfer. It does not fence external services, shared directories or arbitrary copies launched outside the controller. Running writes remain in memory between cuts. The controller uses stdin for the protocol, so use a noninteractive guest.
 
@@ -169,6 +169,17 @@ Keep the authority database, snapshots and endpoint wrappers private. Never clon
 Dispatch `release-preflight.yml` with `live_handoff=true` from a trusted branch. Use one Linux x64 and one Windows x64 runner labelled `vmia`. The Windows runner needs a private route to TCP 47961 on the Linux runner. Limit access to that peer. The job makes no network policy changes. Both jobs need outbound access to Actions and the fixture downloads. They exchange only public certificates and the static guest fixture through workflow artifacts. Each attempt generates a fresh pair of identities. The test transfers guest snapshots directly over mutual TLS. A rerun needs both jobs.
 
 The [test](../tests/matrix/live_handoff.py) verifies sequential file writes, readback and ownership revisions. Its output gap is the interval between the last observed source line and the first target line on the controller. This includes the guest sleep interval and output transport. Snapshot size excludes the preinstalled pack and transport overhead.
+
+### Stressing a single writer for 100 round trips
+
+Use a trusted ref with the following workflow inputs. The first command runs on one self-hosted Linux runner with separate instance directories. The second runs on the private pair described above, then runs the regular live suite.
+
+```sh
+gh workflow run release-preflight.yml --ref BRANCH -f handoff_soak=true
+gh workflow run release-preflight.yml --ref BRANCH -f handoff_soak=true -f live_handoff=true
+```
+
+For a local Linux or macOS run, build [counter.c](../tests/matrix/counter.c) for the guest ISA and pack it as `/usr/bin/counter`. Run `python3 tests/matrix/handoff_soak.py /path/to/vmia /path/to/test.pack --rounds 100`. The [test](../tests/matrix/handoff_soak.py) keeps one parent and child alive for 200 transfers. It alternates eager and lazy restore, injects failures every 25 rounds starting with round 1, checks ownership and source exit after each grant, and reads the entire guest log back at the end. Each `soak` line contains JSON. An unexpected failure stops the run at the first affected transfer.
 
 ### Remote page loading outside managed handoff
 

@@ -103,6 +103,8 @@ def smoke(package, target, version_line, work):
                         *extra, vmia, pack, "shadow", "shadow"], check=True, timeout=90)
     subprocess.run([sys.executable, ROOT / "tests/matrix/managed_handoff.py", vmia, pack],
                    check=True, timeout=120)
+    subprocess.run([sys.executable, ROOT / "tests/matrix/handoff_soak.py", vmia, pack, "--rounds", "2"],
+                   check=True, timeout=180)
 
 
 def main():

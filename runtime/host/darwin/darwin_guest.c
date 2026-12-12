@@ -1003,7 +1003,14 @@ void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
     if (!restore->remap && given && given->remap) restore->remap = given->remap;
 }
 
+static _Atomic int has_spawned_children;
+
 int darwin_guest_checkpoint_restored(void) {
+    // Session members start in fresh host processes. A restored parent can
+    // already be in wait4 without ever forking in this worker. Keep importing
+    // the supervisor's exit events even when its guest pid is not 1.
+    if (kernel_ptable_needs_child_receiver(&shared_instance.processes, root.process.pid))
+        atomic_store(&has_spawned_children, 1);
     GuestFileDescription *master = NULL;
     if (!kernel_pty_attach_console(root.process.instance, &root.files, &master) && master) {
         int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
@@ -1107,8 +1114,6 @@ static void receive_child_signals(DarwinGuestProcess *self) {
     pthread_mutex_unlock(&threads_lock);
     kernel_signal_receive_children(&shared_instance.processes, &self->process, recipient);
 }
-
-static _Atomic int has_spawned_children;
 
 void darwin_guest_collect_children(void) {
     pthread_mutex_lock(&children_lock);
