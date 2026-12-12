@@ -49,7 +49,7 @@ def identity(side, directory, openssl):
         check(host in addresses and any(ipaddress.ip_address(host) in net for net in private),
               "live acceptance needs a private runner interface")
         with socket.socket() as listener:
-            listener.bind((host, 0))
+            listener.bind((host, 47961))
             (dest / "address.json").write_text(json.dumps(listener.getsockname()))
 
 
@@ -123,10 +123,13 @@ def endpoint(action):
         send(peer, (mode + "\n").encode())
         relay(src, peer)
         ready = peer.readline()
-        if mode == "crash" and not ready:
+        if mode == "crash":
+            check(ready == b"CRASHED\n", "target crash not confirmed")
+            Path("fault").write_text(mode)
             return 1
         check(ready == b"READY\n", "Windows restore failed")
         if mode == "drop":
+            Path("fault").write_text(mode)
             return 1  # lose this connection while all destination threads are parked
         send(dst, b"READY\n")
         if src.read(1) != b"G":
@@ -164,6 +167,7 @@ def serve(peer, mode):
             worker.wait(timeout=10)
             check(not worker.stdout.read(), "standby emitted guest output before crash")
             print("Windows: target agent killed before grant", flush=True)
+            send(peer, b"CRASHED\n")
             return
         send(peer, b"READY\n")
         if peer.read(1) != b"G":
@@ -262,6 +266,7 @@ def exercise(root, program, mode, failovers):
             Path("mode").write_text(failure)
             failed = subprocess.run(move, env=env, stdout=subprocess.PIPE, timeout=110)
             check(failed.returncode and not failed.stdout, "unexpected grant")
+            check(Path("fault").read_text() == failure, "did not reach injection point")
             authority.check(0, "active")
             log.append(line(src))
             print(f"{failure}: source continued at {log[-1].decode()}", flush=True)
