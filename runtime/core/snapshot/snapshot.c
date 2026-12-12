@@ -2012,6 +2012,7 @@ typedef struct {
     const KernelSnapshotFileKind *kind;
     uint32_t version;      // its record's
     SnapshotReader record; // after the kind id
+    unsigned char *owned_record; // streamed section held until the second pass
     KernelHeldLock *locks; // what it held (SNAPSHOT_FILE_LOCK), taken again once every file is in
     size_t lock_count;
 } RestoredFile;
@@ -3127,6 +3128,7 @@ static int finish_files(KernelSnapshotRestore *restore, RestoreState *state) {
                 FAIL(restore, error, "cannot finish restoring descriptor %d", fd);
             if (!error) error = retake_file_locks(restore, restored, fd);
         }
+        free(restored->owned_record);
         free(restored->locks);
         guest_file_release(restored->file);
     }
@@ -3834,7 +3836,18 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
             }
         }
         SnapshotReader in = {.data = payload, .size = (size_t)length, .position = 0, .error = 0};
+        size_t before = state.file_count;
         error = sections[index].read(restore, &state, version, &in);
+        // A streamed section normally dies here. A two-pass file such as
+        // epoll still needs its original bytes once every fd is installed.
+        // Session references borrow their record from the object directory.
+        if (state.file_count > before) {
+            RestoredFile *file = &state.files[before];
+            if (file->kind && file->kind->link && file->record.data == payload) {
+                file->owned_record = payload;
+                payload = NULL;
+            }
+        }
         free(payload);
         pos += length;
     }
