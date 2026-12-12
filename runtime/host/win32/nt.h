@@ -84,9 +84,11 @@ int nt_path_not_found(NtStatus status);
 // Returns its length in units (`out` is terminated), or a negative Linux errno.
 int nt_encode_name(const char *name, size_t length, wchar_t out[NT_NAME_MAX]);
 
+typedef enum { NT_EXISTING, NT_DESTINATION } NtNameUse;
+
 // Project components are literal UTF-8 or fail. The private codec is never consulted
 // for a project, including when the component looks like an encoded or staging name.
-int nt_host_name(NtDirectory root, const char *name, size_t length, wchar_t out[NT_NAME_MAX]);
+int nt_host_name(NtDirectory root, const char *name, size_t length, NtNameUse use, wchar_t out[NT_NAME_MAX]);
 int nt_decode_name(int project, const wchar_t *name, size_t length, char out[256]);
 
 // FILE_ATTRIBUTE_* of an open handle. 0 or a negative Linux errno.

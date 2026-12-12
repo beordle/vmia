@@ -115,6 +115,16 @@ os.rename("case.txt", "Case.txt")
 assert "Case.txt" in os.listdir(".") and Path("case.txt").read_text() == "case"
 for invalid in ("NUL.txt", "bad?", "name.", "a:b", "a\\b", "bad ", ".vx~:x"):
     try:
+        os.lstat(invalid)
+        raise AssertionError(invalid)
+    except FileNotFoundError:
+        pass
+    try:
+        open(invalid, "x").close()
+        raise AssertionError(invalid)
+    except OSError as exc:
+        assert exc.errno == errno.EINVAL, exc
+    try:
         os.rename("case.txt", invalid)
         raise AssertionError(invalid)
     except OSError as exc:

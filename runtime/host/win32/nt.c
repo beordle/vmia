@@ -261,8 +261,13 @@ static int project_name(const char *name, size_t length, wchar_t *out) {
     return units;
 }
 
-int nt_host_name(NtDirectory root, const char *name, size_t length, wchar_t out[NT_NAME_MAX]) {
-    if (root.project) return project_name(name, length, out);
+int nt_host_name(NtDirectory root, const char *name, size_t length, NtNameUse use, wchar_t out[NT_NAME_MAX]) {
+    if (root.project) {
+        int units = project_name(name, length, out);
+        // An unrepresentable component cannot already exist in this namespace.
+        // A lookup misses, but an attempt to publish that name is invalid.
+        return units == -LINUX_EINVAL && use == NT_EXISTING ? -LINUX_ENOENT : units;
+    }
     int units = nt_encode_name(name, length, out);
     if (units < 0) return units;
     // A name the codec keeps as it is, or one that has its encoded entry: as before.
@@ -378,7 +383,7 @@ NtStatus nt_create_with_owner(NtDirectory root, const wchar_t *name, size_t leng
 int nt_owner_read_at(NtDirectory dir, const char *name, KernelOwner *out) {
     if (!*name) return nt_owner_read(dir.handle, out);
     wchar_t leaf[NT_NAME_MAX];
-    int length = nt_host_name(dir, name, strlen(name), leaf);
+    int length = nt_host_name(dir, name, strlen(name), NT_EXISTING, leaf);
     if (length < 0) return length;
     HANDLE handle;
     NtStatus status = nt_open(dir, leaf, (size_t)length, FILE_READ_EA, 0, NT_FILE_OPEN, 0, &handle);

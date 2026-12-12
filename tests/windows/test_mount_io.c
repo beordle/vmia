@@ -11,12 +11,14 @@ static void project_names(HANDLE dir) {
     NtDirectory project = {.handle = dir, .project = 1};
     const char *invalid[] = {"NUL.txt", "com1", "CONOUT$", "LPT2 .txt", "file:stream", "back\\slash",
                              "COM\xc2\xb9.log", "Lpt\xc2\xb3", "x.", "space ", "bad?", "bad\xff"};
-    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i)
-        CHECK_EQ(nt_host_name(project, invalid[i], strlen(invalid[i]), leaf), -LINUX_EINVAL);
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        CHECK_EQ(nt_host_name(project, invalid[i], strlen(invalid[i]), NT_EXISTING, leaf), -LINUX_ENOENT);
+        CHECK_EQ(nt_host_name(project, invalid[i], strlen(invalid[i]), NT_DESTINATION, leaf), -LINUX_EINVAL);
+    }
     const char *literal[] = {"Makefile", ".vx~4142", ".vc~zz", ".vu~hidden", ".VU~x", "COM10", "read me"};
     for (size_t i = 0; i < sizeof(literal) / sizeof(*literal); ++i) {
         size_t n = strlen(literal[i]);
-        CHECK_EQ(nt_host_name(project, literal[i], n, leaf), n);
+        CHECK_EQ(nt_host_name(project, literal[i], n, NT_DESTINATION, leaf), n);
         char name[256];
         CHECK_EQ(nt_decode_name(1, leaf, n, name), n);
         CHECK(!strcmp(name, literal[i]));
@@ -50,6 +52,14 @@ int main(void) {
         CHECK_EQ(reply.result, -LINUX_EINVAL);
         CHECK(!reply.handle);
     }
+    strcpy(r.path, "HEAD:Host Note.txt");
+    windows_mount_serve(grants, self, &r, &reply);
+    CHECK_EQ(reply.result, -LINUX_ENOENT);
+    r.operation = MOUNT_OPEN;
+    r.flags = KOPEN_CREAT | KOPEN_RDWR;
+    windows_mount_serve(grants, self, &r, &reply);
+    CHECK_EQ(reply.result, -LINUX_EINVAL);
+    CHECK(!reply.handle);
     memset(r.path, 'x', sizeof(r.path));
     windows_mount_serve(grants, self, &r, &reply);
     CHECK_EQ(reply.result, -LINUX_ENAMETOOLONG);

@@ -37,11 +37,11 @@ static void walk_close(Walk *walk) {
 // Opens the directories of `path` below `dir` up to its last component, which it encodes. core/
 // gives no "." or ".." components and no empty ones. Release the walk with walk_close whatever
 // this returns.
-static int walk_path(const WindowsDirFs *opaque, KernelFsNode dir, const char *path, Walk *walk) {
+static int walk_path(const WindowsDirFs *opaque, KernelFsNode dir, const char *path, NtNameUse use, Walk *walk) {
     *walk = (Walk){.parent = {(HANDLE)dir.handle, opaque->project}};
     while (*path) {
         size_t count = strcspn(path, "/");
-        int length = nt_host_name(walk->parent, path, count, walk->leaf);
+        int length = nt_host_name(walk->parent, path, count, path[count] ? NT_EXISTING : use, walk->leaf);
         if (length < 0) return length;
         walk->length = (size_t)length;
         if (!path[count]) break;
@@ -65,7 +65,7 @@ static int open_leaf(const Walk *walk, ACCESS_MASK access, ULONG attributes, ULO
 // Opens what `path` below `dir` names, as it exists.
 static int open_path(const WindowsDirFs *opaque, KernelFsNode dir, const char *path, ACCESS_MASK access, ULONG options, HANDLE *out) {
     Walk walk;
-    int error = walk_path(opaque, dir, path, &walk);
+    int error = walk_path(opaque, dir, path, NT_EXISTING, &walk);
     if (!error) error = open_leaf(&walk, access, 0, NT_FILE_OPEN, options, out);
     walk_close(&walk);
     return error;
@@ -185,7 +185,7 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     if (((WindowsDirFs *)opaque)->read_only) request.optional &= ~(FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA);
     Walk walk;
     HANDLE handle = NULL;
-    error = walk_path(opaque, dir, path, &walk);
+    error = walk_path(opaque, dir, path, kflags & KOPEN_CREAT ? NT_DESTINATION : NT_EXISTING, &walk);
     if (!error) {
         NtStatus status = open_requested(walk.parent, walk.leaf, walk.length, &request, &handle);
         if (status < 0) error = -nt_errno(status);
@@ -305,7 +305,7 @@ static int fs_tmpfile(void *opaque, KernelFsNode dir, const char *path, uint64_t
 static int fs_link_file(void *opaque, const GuestFdResource *file, KernelFsNode to, const char *to_path) {
     if (windows_file_owner(file) != opaque) return -LINUX_EXDEV;
     Walk walk;
-    int error = walk_path(opaque, to, to_path, &walk);
+    int error = walk_path(opaque, to, to_path, NT_DESTINATION, &walk);
     if (!error && !walk.length) error = -LINUX_EEXIST;
     if (!error) {
         HANDLE handle = windows_file_handle(file);
@@ -337,7 +337,7 @@ static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelSta
     NtDirectory parent = {(HANDLE)dir.handle, ((WindowsDirFs *)opaque)->project};
     HANDLE handle;
     wchar_t leaf[NT_NAME_MAX];
-    int length = nt_host_name(parent, name, strlen(name), leaf);
+    int length = nt_host_name(parent, name, strlen(name), NT_EXISTING, leaf);
     if (length < 0) return length;
     NtStatus status = nt_open(parent, leaf, (size_t)length, FILE_READ_ATTRIBUTES | FILE_READ_EA, 0, NT_FILE_OPEN, 0,
                               &handle);
@@ -366,7 +366,7 @@ static int fs_revalidate(void *opaque, KernelFsNode dir, const char *name, const
     if (((WindowsDirFs *)opaque)->project) return 0;
     wchar_t leaf[NT_NAME_MAX];
     NtDirectory parent = {.handle = (HANDLE)dir.handle};
-    int length = nt_host_name(parent, name, strlen(name), leaf);
+    int length = nt_host_name(parent, name, strlen(name), NT_EXISTING, leaf);
     HANDLE handle;
     if (length < 0 ||
         nt_open(parent, leaf, (size_t)length, FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN, 0, &handle) < 0)
@@ -393,7 +393,7 @@ static int fs_statfs(void *opaque, KernelFsNode dir, const char *path, KernelSta
 static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const char *path,
                       const KernelNewOwner *owner) {
     Walk walk;
-    int error = walk_path(opaque, dir, path, &walk);
+    int error = walk_path(opaque, dir, path, NT_DESTINATION, &walk);
     if (!error && !walk.length) error = -LINUX_EEXIST;
     int64_t staged;
     if (!error) error = host_unnamed_create((int64_t)(intptr_t)walk.parent.handle, KOPEN_WRONLY, 0777, &staged);
@@ -431,7 +431,7 @@ static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     (void)mode;
     Walk walk;
     HANDLE handle;
-    int error = walk_path(opaque, dir, path, &walk);
+    int error = walk_path(opaque, dir, path, NT_DESTINATION, &walk);
     if (!error && !walk.length) error = -LINUX_EEXIST;
     if (!error) error = open_leaf(&walk, FILE_LIST_DIRECTORY, FILE_ATTRIBUTE_NORMAL, NT_FILE_CREATE, NT_FILE_DIRECTORY_FILE,
                                   &handle);
@@ -443,7 +443,7 @@ static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t m
 static int fs_unlink(void *opaque, KernelFsNode dir, const char *path, int remove_directory) {
     Walk walk;
     HANDLE handle;
-    int error = walk_path(opaque, dir, path, &walk);
+    int error = walk_path(opaque, dir, path, NT_EXISTING, &walk);
     if (!error && !walk.length) error = -LINUX_EBUSY;
     // The host answers ENOTDIR for rmdir of a file and EISDIR for unlink of a directory.
     if (!error)
@@ -476,8 +476,8 @@ static int fs_rename(void *opaque, KernelFsNode from, const char *from_path, Ker
     int replace = !(flags & KERNEL_RENAME_NOREPLACE), same = 0;
     Walk source, target;
     HANDLE handle = NULL;
-    int error = walk_path(opaque, from, from_path, &source);
-    int target_error = walk_path(opaque, to, to_path, &target);
+    int error = walk_path(opaque, from, from_path, NT_EXISTING, &source);
+    int target_error = walk_path(opaque, to, to_path, NT_DESTINATION, &target);
     if (!error) error = target_error;
     if (!error && (!source.length || !target.length)) error = -LINUX_EBUSY;
     if (!error) error = open_leaf(&source, DELETE | FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN, 0, &handle);
@@ -498,8 +498,8 @@ static int fs_link(void *opaque, KernelFsNode from, const char *from_path, Kerne
     (void)follow;
     Walk source, target;
     HANDLE handle = NULL;
-    int error = walk_path(opaque, from, from_path, &source);
-    int target_error = walk_path(opaque, to, to_path, &target);
+    int error = walk_path(opaque, from, from_path, NT_EXISTING, &source);
+    int target_error = walk_path(opaque, to, to_path, NT_DESTINATION, &target);
     if (!error) error = target_error;
     if (!error && !source.length) error = -LINUX_EPERM;
     if (!error && !target.length) error = -LINUX_EEXIST;
@@ -725,7 +725,7 @@ static int record_create(void *opaque, KernelFsNode dir, const char *path, uint3
     int error = directory ? 0 : open_request(kflags | KOPEN_CREAT | KOPEN_EXCL, mode, &request);
     Walk walk;
     HANDLE handle = NULL;
-    if (!error) error = walk_path(opaque, dir, path, &walk);
+    if (!error) error = walk_path(opaque, dir, path, NT_DESTINATION, &walk);
     else walk = (Walk){0};
     if (!error && !walk.length) error = -LINUX_EEXIST;
     if (!error) {

@@ -37,7 +37,7 @@ static int parent_of(WindowsDirFs *fs, const char *path, Parent *out) {
         NtDirectory current = {(HANDLE)out->dir.handle, fs->project};
         HANDLE next;
         wchar_t name[NT_NAME_MAX];
-        int length = nt_host_name(current, path, n, name);
+        int length = nt_host_name(current, path, n, NT_EXISTING, name);
         if (length < 0) return length;
         NtStatus status = nt_open(current, name, (size_t)length, FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
                                   0, NT_FILE_OPEN, NT_FILE_DIRECTORY_FILE, &next);
