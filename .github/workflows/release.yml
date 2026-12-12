@@ -18,12 +18,23 @@ env:
   VMIA_RELEASE_VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.tag || 'dev' }}
 
 jobs:
+  check-hosts:
+    runs-on: [self-hosted, Linux, X64, vmia]
+    steps:
+      - name: Require the Apple Silicon release host
+        if: vars.VMIA_MACOS_RUNNER != 'true'
+        run: |
+          echo "::error::Register the vmia macOS ARM64 runner and set VMIA_MACOS_RUNNER=true before a full release."
+          exit 1
+
   preflight:
+    needs: check-hosts
     uses: ./.github/workflows/release-preflight.yml
     with:
       full: true
 
   build-linux-cross:
+    needs: check-hosts
     runs-on: [self-hosted, Linux, X64, vmia]
     steps:
       - uses: actions/checkout@v4
@@ -44,6 +55,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
+    needs: check-hosts
     runs-on: [self-hosted, macOS, ARM64, vmia]
     steps:
       - uses: actions/checkout@v4
