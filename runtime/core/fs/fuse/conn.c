@@ -403,6 +403,8 @@ int64_t kernel_fuse_request(KernelFuseConn *conn, uint32_t opcode, uint64_t node
     if (!reply) return -LINUX_ENOMEM;
     InterruptContext context = {conn};
     KernelChannelCall call = {.interrupted = interrupted, .context = &context};
+    if (task && task->record.log)
+        record_ipc(task, REC_FUSE, conn->channel, unique, 0, 0, 0, opcode, 0, 0);
     int64_t result = kernel_channel_call(conn->channels, conn->channel, unique, PRIORITY_REQUEST, all, count + 1, reply,
                                          sizeof(FuseOutHeader) + capacity, task, &call);
     if (result >= 0) {

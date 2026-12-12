@@ -216,6 +216,8 @@ runtime/tools/build_macos.sh                    BG
 runtime/tools/build_macos_rosetta.sh      G
 runtime/display/*                   B
 tests/core/*                        EX
+tests/android/test_recording.py     I
+tests/android/record_wait.c         I
 tests/android/*                     L
 tests/cli/*                         E
 tests/arch/*                        X
@@ -804,6 +806,14 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin VFS volume attributes: passed on macOS and Shadow'
+        if command -v zig >/dev/null 2>&1; then
+            if ! python3 "$runtime/../tests/android/test_recording.py" "$darwin_vm"; then
+                fail I "VMIA recording on HV"
+                return
+            fi
+        else
+            printf '%s\n' '    HV recording test skipped (needs zig)'
+        fi
         if ! python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm"; then
             fail I "iOS Simulator framebuffer"
             return

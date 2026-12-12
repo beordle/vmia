@@ -1161,6 +1161,11 @@ static int hv_dispatch_syscall(HvThread *t) {
     task->regs = &t->regs;
 
     GuestSyscallResult result = {0};
+    int direct = call->number == 96 || call->number == 220 || call->number == 435;
+    if (task->record.log) {
+        task->record.current.pc = t->regs.pc;
+        if (direct) record_enter(task, REC_LINUX_ARM, (int)call->number, t->regs.pc);
+    }
     if (call->number == 96 /* set_tid_address */) {
         t->clear_tid = call->args[0];
         result.value = kernel_gettid(task);
@@ -1183,6 +1188,7 @@ static int hv_dispatch_syscall(HvThread *t) {
         result = linux_aarch64_syscall(task, call);
     }
 
+    if (direct && task->record.log) record_return(task, result.value, result.exited);
     if (hv.trace && result.value != KERNEL_PARK) {
         dprintf(hv.diagnostic_fd, "vmia hv syscall %llu(%#llx,%#llx,%#llx) = %lld [pid=%d tid=%d]\n",
                 (unsigned long long)call->number, (unsigned long long)call->args[0],
@@ -1335,7 +1341,10 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
     hv_worker_check_vtimer(w);
 
     for (;;) {
+        int recording = task->record.log && task->record.log->full;
+        if (recording) record_step(task, REC_HV, w->worker_id);
         hv_return_t r = hv.api.vcpu_run(w->vcpu);
+        if (recording) record_step(task, REC_HV_EXIT, r == HV_OK ? (int)w->exit->reason : -1);
         if (r != HV_OK) {
             dprintf(hv.diagnostic_fd, "vmia: hv_vcpu_run failed (%d)\n", (int)r);
             t->exit_code = 125;

@@ -1,6 +1,20 @@
 # VMIA 统一跟踪与等待诊断
 
-设计提案，尚未实现。首个验证场景是 macOS 原生 HV 上的 ReDroid 10 启动。目标是在一次采集里解释某个线程迟迟没有进展的原因，并让 Darwin 客体、Linux 客体和不同执行引擎能使用同一套查询。
+VMIA 在 macOS 和 Linux 上把实例内的跟踪事件写到同一个文件。客体卡死、控制连接断开或实例已退出时，宿主仍能直接查询。现有 `--trace`、`/proc/binder` 和 Darwin 专用崩溃报告都可独立使用。
+
+## 快速上手
+
+```sh
+vmia run --engine hv --record /tmp/boot.vmtrace --root "$ROOT" /init
+vmia trace waits /tmp/boot.vmtrace --comm system_server
+vmia trace waits /tmp/boot.vmtrace --chain 215 --json
+vmia trace timeline /tmp/boot.vmtrace --tx 223
+vmia trace export /tmp/boot.vmtrace --pid 215 > system-server.perfetto.json
+```
+
+运行时可在另一个终端查询。示例中的 TID、事务号和 PID 需换成现场值。`--tx` 匹配 Binder 事务或其直接关联的父编号，节点编号与事务号不同。`--pid`、`--tid`、`--comm` 精确匹配，`--kind binder.` 按事件名前缀过滤。`--chain` 单独用于 waits，只有当前投递记录与接收线程身份同时匹配才沿边继续。历史接收者和普通 futex 等待只提供线索。
+
+`run` 或 `restore` 时指定新的绝对路径。默认记录任务、等待、调度和 IPC，`--record-full` 增加逐次系统调用及 macOS HV 进出事件。`--record-tid N` 在采集端限制线程，可能缺少对端事件。建议首次排查保留所有线程。独立的 `vtrace_darwin --engine hv --record /tmp/mach.vmtrace -q /bin/echo hello` 也生成同一格式，单独计时。导出使用 Perfetto 可读的 Chrome Trace JSON，包含瞬时事件、耗时区间和 IPC 流。
 
 ## 先定义要回答的问题
 
@@ -31,28 +45,28 @@
 | [调度器](36-scheduler.md) 与 `host/darwin/hv_aarch64.c` | 等待、就绪、运行、让出执行名额，以及 HV 重新进入客体的边界 | 引擎私有调用、线程模型和 vCPU 细节 |
 | [Binder](43-android-devices.md) | 事务序号、节点、通知、活跃事务和两端线程 | Binder 协议、计数及现有 `/proc/binder` 输出 |
 | `host/darwin/fixed_native.c` 与 `darwin_trace.c` | 阻塞快照、关联对端、崩溃聚合和展示方式 | Mach 消息、端口、workqueue 和 dyld 符号化 |
-| [vtrace_darwin](40-vdebug.md) | 可选离线导入，标出其独立会话和时间基准 | 独立运行 Mach-O 程序和文件审计 |
+| [vtrace_darwin](40-vdebug.md) | 使用相同文件格式、独立会话和时间基准 | 独立运行 Mach-O 程序和文件审计 |
 | [perf](perf-events.md) | 共享采集位置，按需导出已有数据 | 客体控制的事件、过滤、继承、样本格式和丢失报告 |
 
 统一的是事件头、对象身份、时间和查询。保留带类型的载荷，例如 Binder 的事务和引用、Mach 的消息与接收权、futex 的等待键。日志、等待图和时间线从相同记录生成。现有命令与客体接口继续兼容。
 
 ## 身份与因果
 
-1. 每条记录带格式版本、实例与运行代次、来源、来源内序号、单调时间、客体进程与线程身份、事件种类。PID/TID 用来展示，结合进程表的 `identity` 区分复用。worker 与 vCPU 是一次运行的位置，线程迁移后身份保持不变。恢复快照时开启新代次，记录时钟映射，避免把快照前后的相同序号拼在一起。
-2. 每次逻辑系统调用有一个调用编号。HV 在 `KERNEL_PARK` 后重入分发，保留同一编号，每次等待另有序号。完成、被中断、线程退出分别记录。由 HV 直接处理的 clone、set_tid_address 等也应覆盖，避免入口和核心重复记录。内部重试与客体重新执行指令分开计数。
-3. 每个对象按作用域、种类、标识和生命周期区分。Binder 节点地址、槽位、文件描述符和端口名都可能复用。事务以实际序号关联，回复在原事务仍可辨认时写入原序号。引用通知关联节点代次与目标线程，记录排队与取走两个时刻。对象地址只作为可选诊断字段。
-4. 同步请求尚未被取走时，等待边指向目标队列。投递后有接收线程才指向该线程。单向事务不生成等待回复的边。持有缓冲区不代表服务仍在执行。普通 futex 的唤醒者未必是锁持有者。无持有者证据时，等待边停在对象。Mach 同样区分目标端口与实际处理线程。
-5. 用显式关联和来源内序号建立顺序。不同来源时间相近仅用于展示。中途开启、覆盖、写入失败和进程退出造成的缺口必须能识别。存在缺口时不能推出“从未唤醒”。
+- 以会话号和进程表分配的 `identity` 区分同名线程和复用的 PID/TID。无进程表身份时使用会话内独立编号。恢复时新建文件和会话。头部保存单调时钟与实时时钟的锚点，时间字段以纳秒计。分片内用 `source` 和 `seq` 定位，跨分片按时间展示。时间接近本身无法证明因果关系。
+- 系统调用以线程身份和 `call` 关联。`KERNEL_PARK` 重入分发产生 `sys.retry`，每次阻塞另有 `wait` 编号。依次查看 `sched.block`、`sched.park`、`sched.ready`、`sched.run`、`hv.enter` 可以区分阻塞、排队和再次执行。同步 FUSE 等待期间的执行名额出借另记为 `sched.lend`。
+- Binder 保存请求、投递、回复、释放、引用、通知排队和读取。同步请求被接收后单独保留投递关系，直到事务结束。单向事务不建立等待回复的边。`flags` 中 1 表示单向，2 表示回复，4 表示系统调用中断。Mach 的发送、路由、实际接收以及 workqueue 分派单独记录。唤醒 futex 的线程不一定是持锁者。
 
-## 采集成本与读取方式
+## 文件和一致性
 
-- 配置沿用 RunSpec 和 worker 启动记录。按实例开启，按事件类别和线程过滤。初版在启动时启用，运行中调整留到后续。关闭时复用现有工作字判断，调度器侧只检查开关，不读时钟、不分配记录。
-- 使用有容量上限的分片环，按写入线程分配，单独处理跨进程来源。先写内容再发布序号，读者检查覆盖和半写状态。每个来源报告覆写、丢弃与起止序号。异步信号处理只发出采集请求。锁内不分配内存、不格式化、不写文件、不等待消费端。保留 Binder 现有环作为第一阶段的数据源。
-- 采集器通过指定实例的控制通道读取。读取不能依赖客体 shell、Binder 服务或被诊断线程及时回应，超时后返回可用部分和缺失来源。默认不采集 Parcel、文件内容或宿主指针。符号化离线完成，ELF 用匹配的映射和 build ID，Darwin 用镜像及共享缓存身份。
-- 建议添加 `vmia trace waits`、`vmia trace timeline` 和 `vmia trace export` 三个查询入口，支持同一份离线记录。先输出可测试的结构化结果，再接 Perfetto。现有 `--trace` 文本格式保持兼容。
+[记录格式](../core/instance/record.h) 为小端 VMTRACE1。宿主以 0600 排他创建约 25 MiB 的文件，worker 共享映射。采集时不复制 Parcel 或文件内容，记录可能包含线程名、客体 PC 和地址。跨机器分享前应检查。关闭时不创建映射。
 
-## 交付次序与验收
+[写入端](../core/instance/record_ring.h) 按线程身份分成 64 个环，每个环 2048 条。写入先占槽，提交时发布偶数版本。另有 8192 个状态槽及 4096 个 Binder 投递槽，历史覆盖后仍可查询长时间等待。[读取端](../cli/trace.c) 校验版本和大小，两次读取一致的已提交槽才参与查询。跨线程状态没有全局原子性，强制终止后可能留下最后一次发布的状态。`observed_ns` 取查询可见的最近记录时间，等待时长以它为上界时刻。
 
-1. **Android 等待诊断**。先接 Binder、Linux 调用、调度器和 HV。覆盖多次 park 后成功、虚假唤醒、超时与信号中断、目标线程退出、地址复用、嵌套同步调用、单向事务和环覆盖。对同步 FUSE 等待单列借出执行名额的状态，不能把仍在 running_list 上的阻塞线程当作正在执行。
-2. **第二个客体**。让 Darwin 的 Mach 往返和 workqueue 通过同一查询展示。共享代码不解析 Mach 或 Binder 命令。用一组已知的等待关系验证两种客体，保留各自的专用字段。
-3. **成本与真实启动**。分别测关闭、仅等待、全量事件三种模式的启动时间、每秒事件、内存上限、丢失和调度延迟。在同一提交上重复冷启动，读取客体 `getprop sys.boot_completed`，复查 system_server 身份和 Watchdog 记录。跟踪开关不得改变测试结论。缺少符号时仍应能定位等待对象和时间段，最后才对目标 PC 做反汇编。
+`overwritten` 统计超出历史容量的预留次数，`lost` 统计未能发布的事件，`gaps` 表示本次读取遇到的缺口，`missing_states` 表示缺失或不稳定的状态。各项可能重叠。全量采集会加快覆盖，长启动过程应及时导出关键时间段。事件缺失时不能推断从未唤醒。
+
+## 回归与边界
+
+- [核心测试](../../tests/core/test_record.c) 检查调用重入、状态生命周期和环回绕。[通道测试](../../tests/core/test_channel.c) 检查 Mach 消息因优先级改变接收顺序时仍可关联原始序号。[macOS 原生 HV 集成测试](../../tests/android/test_recording.py) 检查 Binder 请求与通知、延迟回复、实时等待链、并发 exec、futex、过滤和导出。运行 `python3 tests/android/test_recording.py BUILD_DIR/vmia`。
+- [ReDroid 10 启动验证](43-android-devices.md) 分别使用 off、waits 和 full。读取两次客体属性，复查 system_server 和 Watchdog。
+- 采集配置在启动时确定。Windows 尚无写入端。通用查询保留原始 PC，未实现通用 ELF 符号化、Java 锁归属推断或自动死锁判定。Darwin 专用符号化保留原入口。
+- 本次运行验证使用 Apple Silicon 原生 HV，覆盖 Linux ELF、ReDroid 10 和独立 vtrace_darwin 执行 Mach-O。Linux 宿主仅交叉编译 AArch64，未运行原生 Linux 对照、Windows、完整 Darwin 客体或其 workqueue 端到端测试。

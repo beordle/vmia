@@ -10,6 +10,8 @@ const char vmia_usage[] =
     "       vmia --version\n"
     "       vmia run [OPTIONS] (IMAGE | --root DIR[:MODE]) [--] [COMMAND [ARG...]]\n"
     "       vmia exec [-i] [-t] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAME COMMAND [ARG...]\n"
+    "       vmia trace waits|timeline|export FILE [--pid N] [--tid N] [--kind PREFIX] [--tx N] [--json]\n"
+    "       vmia trace waits FILE --chain TID [--json]\n"
     "       vmia ps [-a]\n"
     "       vmia stop NAME...\n"
     "       vmia rm [-f] NAME...\n"
@@ -42,6 +44,9 @@ const char vmia_usage[] =
     "  --gui[=SETTINGS], --gpu, --audio, --serial HOST GUEST\n"
     "  --gui=host                  use macOS display services on Apple Silicon (experimental)\n"
     "  --sandbox KIND              the host's sandbox for the instance's processes\n"
+    "  --record /PATH             create a live, bounded VMIA recording (macOS and Linux)\n"
+    "  --record-full              include all syscall and HV entry/exit events\n"
+    "  --record-tid TID           record only this guest TID\n"
     "  --trace[=CATEGORIES]        trace system calls and Binder: fs, net, mem, proc, sig, sync, binder\n"
     "  --debug KEY[=VALUE]         a debugging switch; --debug help lists them\n"
     "\n"
@@ -97,6 +102,9 @@ static const Option options[] = {
     {"--serial", FOR_RUN | FOR_RESTORE, 2, false},
     {"--sandbox", FOR_RUN | FOR_RESTORE, 1, false},
     {"--unsafe", FOR_RUN | FOR_RESTORE, 0, false},
+    {"--record", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--record-full", FOR_RUN | FOR_RESTORE, 0, false},
+    {"--record-tid", FOR_RUN | FOR_RESTORE, 1, false},
     {"--trace", FOR_RUN | FOR_RESTORE, 1, true},
     {"--debug", FOR_RUN | FOR_RESTORE, 1, false},
     {"--remap", FOR_RESTORE, 1, false},
@@ -221,6 +229,16 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     else if (!strcmp(name, "--serial")) failed = run_spec_add_serial(spec, &(RunSerial){values[0], values[1]});
     else if (!strcmp(name, "--sandbox")) spec->sandbox = value;
     else if (!strcmp(name, "--unsafe")) spec->unsafe = true;
+    else if (!strcmp(name, "--record")) {
+        if (*value != '/') return wrong(report, "--record needs an absolute path");
+        spec->record = value;
+    } else if (!strcmp(name, "--record-full")) spec->record_full = 1;
+    else if (!strcmp(name, "--record-tid")) {
+        char *end;
+        long tid = strtol(value, &end, 10);
+        if (*end || tid <= 0 || tid > 2147483647) return wrong(report, "invalid recording TID");
+        spec->record_tid = (unsigned)tid;
+    }
     else if (!strcmp(name, "--trace")) spec->trace = value ? value : "";
     else if (!strcmp(name, "--debug")) {
         if (!strcmp(value, "help")) command->debug_help = true;

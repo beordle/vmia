@@ -2,6 +2,7 @@
 # ReDroid 10 ARM64 smoke check on macOS Hypervisor.framework.
 # Usage: sh tests/android/run_redroid_hv.sh VMIA REDROID_ROOTFS [VCPUS]
 # VMIA_ANDROID_STABLE_SECONDS requires the same system_server after this interval.
+# VMIA_ANDROID_RECORD=waits or full writes a live recording to $state/boot.vmtrace.
 # Set VMIA_ANDROID_TRACE=1 to record the shared Binder trace in the state directory.
 # Set VMIA_ANDROID_SCREENSHOT=1 to capture the display before the instance exits.
 # VMIA_ANDROID_SCREENSHOT_TIMEOUT sets the capture deadline in seconds (default 90).
@@ -85,6 +86,12 @@ patch_instruction(state / 'system/bin/vold',
 PY
 set -- "$vmia" run --name redroid --engine hv --debug aarch64-4k --debug "hv-vcpus=$vcpus"
 if [ "${VMIA_ANDROID_TRACE:-0}" = 1 ]; then set -- "$@" --trace=binder; fi
+case "${VMIA_ANDROID_RECORD:-off}" in
+    off) ;;
+    waits) set -- "$@" --record "$state/boot.vmtrace" ;;
+    full) set -- "$@" --record "$state/boot.vmtrace" --record-full ;;
+    *) echo 'VMIA_ANDROID_RECORD must be off, waits or full' >&2; exit 2 ;;
+esac
 "$@" \
     --root "$state/init.pack:rw" -v "$state/system:/system:immutable" -v "$state/vendor:/vendor:immutable" \
     -v "$state/probe:/boot-probe:ro" /boot-probe/launch-tmpfs-init /init \

@@ -11,6 +11,7 @@
 
 #include "abi/signal_layout.h"
 #include "core/task/cred.h"
+#include "core/instance/record.h"
 #include "core/task/darwin_syscall.h"
 #include "core/guest.h"
 #include "core/host.h"
@@ -214,6 +215,7 @@ typedef struct KernelTask {
     // changes (kernel_observe_bind); read before each call.
     _Atomic uint32_t *work;
     _Atomic uint32_t own_work;
+    TaskRecording record;
     // What its system call has to do on the way out besides returning (KERNEL_EXIT_*,
     // core/task/observe.h): only this host process's threads and signal handlers write it.
     _Atomic uint32_t exit_work;

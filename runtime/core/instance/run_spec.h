@@ -117,6 +117,8 @@ typedef struct {
     // hybrid execution on Linux x86-64). Default is false (safe by default).
     bool unsafe;
 
+    const char *record;
+    unsigned record_full, record_tid;
     const char *trace; // system call trace categories, or NULL; "" for all
     RunStrings debug;  // "KEY" or "KEY=VALUE" (core/util/debug_options.h)
 

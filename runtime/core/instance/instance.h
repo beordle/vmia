@@ -140,6 +140,7 @@ typedef struct KernelDarwinDevices {
 typedef struct Instance Instance;
 enum { KERNEL_ASLR_BITS_DEFAULT = 24, KERNEL_ASLR_BITS_MAX = 33 };
 struct Instance {
+    struct KernelRecording *record;
     // Instance membership and the owners of shared objects (core/instance/process_table.h).
     // Darwin's supervisor also holds a private table for authenticated host process control
     // (host/darwin/instance_jobs.c). On restore the logical PID stays bound to that worker.

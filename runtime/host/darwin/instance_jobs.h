@@ -20,7 +20,7 @@ enum DarwinJobOperation {
     JOB_SERIAL_LIST, JOB_SERIAL_OPEN, JOB_SERIAL_IDENTIFY, JOB_SERIAL_CONTROL, JOB_CHECKPOINT_RESTORED,
     JOB_CHECKPOINT_REJECTED, JOB_INSTANCE_HOST_MEMBER, JOB_WAIT_USAGE,
     JOB_INSTANCE_EXIT, JOB_INSTANCE_EXIT_ACK,
-    JOB_GPU_CONNECT,
+    JOB_GPU_CONNECT, JOB_RECORDING,
 };
 enum { JOB_FORK_INHERIT_PARENT = 1 };
 
@@ -42,6 +42,7 @@ typedef struct {
     union {
         LinuxTermios mode;
         uint64_t serial_ports;
+        struct { int recording, restoring; };
         DarwinChildCpuTimes child_times;
     };
 } JobReply;
@@ -56,6 +57,7 @@ typedef struct InstanceJobs {
     KernelPidTable *records;
     KernelProcessTable table;
     int events;
+    int record_fd;
     int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
     KernelBrokerHolds *holds;
     InstanceExitWatch *exit_watches;

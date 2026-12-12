@@ -67,7 +67,7 @@ typedef struct {
     uint32_t strong_refs, weak_refs, async_live;
     uint32_t notices;
     int32_t notice_tid;
-    uint64_t notice_sequence;
+    uint64_t notice_sequence, generation;
 } KernelBinderNode;
 
 typedef struct {
@@ -102,7 +102,7 @@ typedef struct {
     uint8_t target_held;
     uint16_t payload_blocks;
     uint32_t payload_block, async_charge;
-    uint64_t sequence;
+    uint64_t sequence, parent_sequence;
     KernelBinderFd fds[KERNEL_BINDER_FDS];
 } KernelBinderTransaction;
 
@@ -141,7 +141,7 @@ typedef struct {
     uint32_t payload_hint;
     uint8_t payload_used[HOST_BINDER_ARENA_BYTES / HOST_BINDER_ARENA_BLOCK];
     unsigned char payloads[HOST_BINDER_ARENA_BYTES];
-    uint64_t trace_next;
+    uint64_t trace_next, node_generation;
     uint8_t trace_enabled;
     uint64_t trace_counts[KERNEL_BINDER_TRACE_FAIL + 1];
     KernelBinderTraceEvent trace[KERNEL_BINDER_TRACE_EVENTS];

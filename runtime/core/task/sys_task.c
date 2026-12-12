@@ -213,6 +213,7 @@ void kernel_task_set_comm(KernelTask *task, const char *name) {
     size_t length = strnlen(name, sizeof(task->comm) - 1);
     memcpy(task->comm, name, length);
     memset(task->comm + length, 0, sizeof(task->comm) - length);
+    if (task->record.log) record_step(task, REC_NAME, 0);
     KernelProcessTable *table = kernel_process_table(task->process);
     if (table && task->tid > 0) kernel_ptable_set_comm(table, task->tid, task->comm);
     const Host *host = task->process->host;

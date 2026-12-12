@@ -110,10 +110,11 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `-p [ADDR:]HOST:GUEST[/tcp\|/udp]` | 发布端口 | `ELFRUN_PUBLISH` |
 | `--gui`、`--audio`、`--serial HOST GUEST` | 显示、音频、串口 | macOS `--gui`，Windows `--audio`、`--serial`；`--serial` 三个宿主都有，各宿主的做法见 `runtime/README.md` 的 "Host serial ports" |
 | `--sandbox appcontainer\|none` | 宿主沙箱；宿主没有的取值是错误 | Windows `--sandbox` |
+| `--record /PATH`、`--record-full`、`--record-tid N` | macOS 和 Linux 的[共享跟踪](tracing.md)，用 `vmia trace waits`、`timeline`、`export` 查询 | 无 |
 | `--trace[=CATEGORIES]` | 系统调用跟踪 | `ELFRUN_TRACE`、Windows `--trace` |
 | `--debug KEY[=VALUE]` | 调试开关，可重复 | 见第 3 节 |
 
-`restore` 接受其中只属于新宿主环境的那些（`--name`、`--root`、`--upper`、`-v`、`--egress`、`--dns`、`-p`、`--user`、`--trace`、`--debug`），加上 `--remap /GUEST`（今天的 `ELFRUN_SNAPSHOT_REMAP`）。程序、参数、环境变量和 CPU 都在快照里。根由 `--root DIR` 起的实例，恢复时要再给一次 `--root`：快照记的是根的种类和各层，不是宿主路径。
+`restore` 接受其中只属于新宿主环境的那些（`--name`、`--root`、`--upper`、`-v`、`--egress`、`--dns`、`-p`、`--user`、`--trace`、`--record` 及其选项、`--debug`），加上 `--remap /GUEST`（今天的 `ELFRUN_SNAPSHOT_REMAP`）。程序、参数、环境变量和 CPU 都在快照里。根由 `--root DIR` 起的实例，恢复时要再给一次 `--root`：快照记的是根的种类和各层，不是宿主路径。
 
 `--same-cpu`（今天的 `ELFRUN_SNAPSHOT_SAME_CPU`）是**拍**快照时的许可，属于 `vmia snapshot`：它允许给一个看见宿主 CPU（`--cpu host`）的实例拍一份只能在同样 CPU 上恢复的快照。恢复时没有什么可选的，快照自己带着它的 CPU。
 

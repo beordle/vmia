@@ -160,7 +160,7 @@ int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int 
 }
 
 int instance_jobs_init(InstanceJobs *instance, const char *egress) {
-    *instance = (InstanceJobs){.events = kqueue(), .shared_fd = -1};
+    *instance = (InstanceJobs){.events = kqueue(), .shared_fd = -1, .record_fd = -1};
     if (instance->events < 0) return errno;
     if (fcntl(instance->events, F_SETFD, FD_CLOEXEC)) return errno;
     instance->records = calloc(1, sizeof(*instance->records));
@@ -190,6 +190,8 @@ void instance_jobs_destroy(InstanceJobs *instance) {
         free(instance->holds);
         instance->holds = NULL;
     }
+    if (instance->record_fd >= 0) close(instance->record_fd);
+    instance->record_fd = -1;
     if (instance->shared_fd >= 0) close(instance->shared_fd);
     instance->shared_fd = -1;
     free(instance->dials);
@@ -497,7 +499,10 @@ int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest) {
         int32_t member;
         if (kernel_ptable_list(&instance->table, 0, 0, &member, 1)) return EBUSY;
     }
-    int32_t visible = guest > 0 ? guest : !guest && !instance->started ? 1 : host;
+    // The supervisor does not see M:N guest threads. Keep fresh exec workers out of
+    // their allocator's range, even after Darwin wraps its native PIDs.
+    if (!guest && instance->started && host > INT32_MAX - KERNEL_PID_MAX) return EOVERFLOW;
+    int32_t visible = guest > 0 ? guest : guest < 0 ? host : instance->started ? KERNEL_PID_MAX + host : 1;
     int error = register_process(instance, host, visible, 0, 0, 0, (struct timeval){0});
     if (error == EEXIST && guest > 0 && instance->restoring) {
         // Multi-process session restore: leader already restored SNAPSHOT_PROCESS_TABLE with this
@@ -570,7 +575,14 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
     // The sandboxed worker may wait for its own children but cannot query their CPU accounting.
     if (request->operation == JOB_WAIT_USAGE)
         return sample_native_child(host, request->target, &reply->child_times);
+    if (request->operation == JOB_RECORDING) {
+        if (instance->record_fd < 0) return ENOENT;
+        *file = fcntl(instance->record_fd, F_DUPFD_CLOEXEC, 0);
+        return *file < 0 ? errno : 0;
+    }
     if (request->operation == JOB_INSTANCE_SHARE) {
+        reply->recording = instance->record_fd >= 0;
+        reply->restoring = instance->restoring != 0;
         reply->value = sender;
         *file = fcntl(instance->shared_fd, F_DUPFD_CLOEXEC, 0);
         return *file < 0 ? errno : 0;
