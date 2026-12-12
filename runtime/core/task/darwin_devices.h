@@ -23,6 +23,11 @@ typedef struct {
     size_t count;
 } DarwinDevicePropertyTable;
 
+struct Instance;
+// At most one if_msghdr2, one IPv4 and one IPv6 address message per interface.
+enum { DARWIN_IFLIST_PER_INTERFACE = 180 + 60 + 104 };
+size_t darwin_device_iflist(struct Instance *instance, int family, int index, uint8_t *out);
+
 // Static property tables for each modeled device.
 DarwinDevicePropertyTable darwin_device_platform_properties(void);
 DarwinDevicePropertyTable darwin_device_nvram_properties(void);

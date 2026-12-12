@@ -8,6 +8,7 @@
 // here.
 
 #include "core/net/inet_local.h"
+#include "core/net/accounting.h"
 #include "core/guest.h"
 
 struct GuestSockets;
@@ -15,6 +16,8 @@ struct GuestSockets;
 // What a process has of an endpoint: its reference and the watch its waiters sleep on.
 typedef struct {
     KernelTransport *view;
+    struct Instance *instance;
+    const KernelSocketAccount *account;
     uint32_t ref;
     KernelWakeWatch watch;
 } KernelInetLocalFile;

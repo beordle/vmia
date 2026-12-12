@@ -20,6 +20,7 @@
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 #include "../net/identity.h"
+#include "core/net/socket.h"
 #include "../net/loopback.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
@@ -485,6 +486,71 @@ static int pressure_open(Instance *instance, uint64_t flags, KernelOpened *out) 
     atomic_init(&file->armed, 0);
     *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &ops, .metadata = file}};
     return 0;
+}
+
+// Android's legacy xt_qtaguid ABI. The socket layer has no dependency on procfs.
+enum { QTAG_STATS_GID = 3006, QTAG_ACCT_GID = 3007 };
+#define QTAG_DIR "net/xt_qtaguid"
+enum { QTAG_ALL = 1221, QTAG_FMT, QTAG_STATS, QTAG_CTRL };
+
+static int traffic_line(Text *text, const KernelNetTraffic *traffic) {
+    KernelNetCount rx = kernel_net_total(traffic, KNET_RX), tx = kernel_net_total(traffic, KNET_TX);
+    return text_append(text, " %llu %llu %llu %llu", (unsigned long long)rx.bytes, (unsigned long long)rx.units,
+                       (unsigned long long)tx.bytes, (unsigned long long)tx.units);
+}
+
+static int traffic_detail(Text *text, const KernelNetTraffic *traffic) {
+    if (traffic_line(text, traffic)) return -1;
+    for (unsigned d = 0; d < KNET_DIRECTIONS; d++) {
+        const KernelNetCount *flow = traffic->flow[d];
+        if (text_append(text, " %llu %llu %llu %llu 0 0",
+                        (unsigned long long)flow[KNET_TCP].bytes, (unsigned long long)flow[KNET_TCP].units,
+                        (unsigned long long)flow[KNET_UDP].bytes, (unsigned long long)flow[KNET_UDP].units)) return -1;
+    }
+    return text_append(text, "\n");
+}
+
+static int traffic_present(const KernelNetTraffic *traffic) {
+    return kernel_net_total(traffic, KNET_RX).units || kernel_net_total(traffic, KNET_TX).units;
+}
+
+static char *qtag_report(Instance *instance, unsigned kind, size_t *length) {
+    Text text;
+    if (!text_start(&text)) return NULL;
+    KernelNetTraffic totals[KNET_INTERFACES];
+    KernelNetRow *rows = kind == QTAG_STATS ? malloc(sizeof(*rows) * KNET_ACCOUNTS) : NULL;
+    if (kind == QTAG_STATS && !rows) return text_finish(&text, 1, length);
+    unsigned count = kernel_net_snapshot(instance, totals, rows, NULL);
+    const KernelCredentials *cred = kernel_cred_current();
+    int read_all = !cred->fsuid || kernel_cred_in_group(cred, QTAG_STATS_GID);
+    int failed = 0;
+    if (kind != QTAG_ALL)
+        failed = text_append(&text, "%s rx_tcp_bytes rx_tcp_packets rx_udp_bytes rx_udp_packets rx_other_bytes"
+                             " rx_other_packets tx_tcp_bytes tx_tcp_packets tx_udp_bytes tx_udp_packets"
+                             " tx_other_bytes tx_other_packets\n", kind == QTAG_FMT ?
+                             "ifname total_skb_rx_bytes total_skb_rx_packets total_skb_tx_bytes total_skb_tx_packets" :
+                             "idx iface acct_tag_hex uid_tag_int cnt_set rx_bytes rx_packets tx_bytes tx_packets");
+    unsigned index = 1; // the header is line 1; NetworkStatsFactory rejects gaps
+    for (unsigned i = 0; i < KNET_INTERFACES && !failed; i++) {
+        const char *name = kernel_net_identity.interfaces[i].name;
+        if (kind == QTAG_ALL) {
+            // Active interfaces have no retired counters. Live counts follow the four retired ones.
+            failed = text_append(&text, "%s 1 0 0 0 0", name) || traffic_line(&text, &totals[i]) || text_append(&text, "\n");
+        } else if (kind == QTAG_FMT) {
+            failed = text_append(&text, "%s", name) || traffic_detail(&text, &totals[i]);
+        } else for (unsigned j = 0; j < count && !failed; j++) {
+            const KernelNetRow *row = &rows[j];
+            if (row->uid != cred->fsuid && !read_all) continue;
+            if (!traffic_present(&row->traffic[i][0]) && !traffic_present(&row->traffic[i][1])) continue;
+            uint32_t uid = kernel_cred_guest_id(kernel_current, KERNEL_UID_MAP, row->uid);
+            for (unsigned set = 0; set < KNET_SETS && !failed; set++)
+                failed = text_append(&text, "%u %s 0x%llx %u %u", ++index, name,
+                                     (unsigned long long)row->tag << 32, uid, set) ||
+                         traffic_detail(&text, &row->traffic[i][set]);
+        }
+    }
+    free(rows);
+    return text_finish(&text, failed, length);
 }
 
 // The network as the guest sees it (core/net/identity.h): its interfaces, routes and host name,
@@ -1043,6 +1109,10 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
                  "SwapFree:              0 kB\n", KERNEL_RAM_KB, free_kb, free_kb);
         return copy_text(report, length);
     }
+    if (!strcmp(path, QTAG_DIR "/stats")) *ino = QTAG_STATS;
+    else if (!strcmp(path, QTAG_DIR "/iface_stat_all")) *ino = QTAG_ALL;
+    else if (!strcmp(path, QTAG_DIR "/iface_stat_fmt")) *ino = QTAG_FMT;
+    if (*ino) return qtag_report(fs->instance, (unsigned)*ino, length);
     if (!strcmp(path, "binder/trace")) {
         *ino = 1501;
         return kernel_binder_trace_render(fs->instance, 1, length);
@@ -1059,6 +1129,11 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
     for (size_t i = 0; i < sizeof(identity_files) / sizeof(identity_files[0]); ++i)
         if (!strcmp(path, identity_files[i].name)) {
             *ino = identity_files[i].ino;
+            if (identity_files[i].file == KERNEL_NET_PROC_DEV) {
+                KernelNetTraffic totals[KNET_INTERFACES];
+                kernel_net_snapshot(fs->instance, totals, NULL, NULL);
+                return kernel_net_render_dev(totals, length);
+            }
             return kernel_net_render(identity_files[i].file, length);
         }
     for (size_t i = 0; i < sizeof(socket_files) / sizeof(socket_files[0]); ++i)
@@ -1233,6 +1308,81 @@ static KernelFiles *proc_files(const KernelProcFs *fs) {
 static GuestFdTable *proc_fds(const KernelProcFs *fs) {
     KernelFiles *files = proc_files(fs);
     return files ? files->table : fs->files;
+}
+
+typedef struct {
+    KernelProcFs *fs;
+    unsigned flags;
+} QtagControl;
+
+static int qtag_stat(void *object, KernelStat *out) {
+    (void)object;
+    *out = (KernelStat){.ino = QTAG_CTRL, .mode = 0100222, .gid = QTAG_ACCT_GID, .nlink = 1, .blksize = 4096};
+    return 0;
+}
+
+// t fd [tag [uid]], u fd, s set uid, d tag [uid]. Decimal tags occupy bits 63..32.
+static int64_t qtag_write(void *object, const void *data, size_t size, unsigned flags) {
+    (void)flags;
+    QtagControl *ctrl = object;
+    if (!size || size > 128) return -LINUX_EINVAL;
+    const unsigned char *p = data, *end = p + size;
+    unsigned cmd = *p++, n = 0;
+    uint64_t args[3] = {0};
+    while (p < end) {
+        if (!isspace(*p)) return -LINUX_EINVAL;
+        while (p < end && isspace(*p)) p++;
+        if (p == end) break;
+        if (n == 3 || !isdigit(*p)) return -LINUX_EINVAL;
+        while (p < end && isdigit(*p)) {
+            unsigned digit = *p++ - '0';
+            if (args[n] > (UINT64_MAX - digit) / 10) return -LINUX_EINVAL;
+            args[n] = args[n] * 10 + digit;
+        }
+        n++;
+    }
+    if (!n || (cmd == 's' && (n != 2 || args[0] >= KNET_SETS)) ||
+        (cmd == 'u' && n != 1) || (cmd == 'd' && n > 2) ||
+        (cmd != 's' && cmd != 'u' && cmd != 'd' && cmd != 't')) return -LINUX_EINVAL;
+    const KernelCredentials *cred = kernel_cred_current();
+    unsigned uid_arg = cmd == 't' ? 2 : 1;
+    uint32_t uid = cred->fsuid;
+    if (n > uid_arg) {
+        if (args[uid_arg] >= UINT32_MAX) return -LINUX_EINVAL;
+        uid = kernel_cred_canonical_id(kernel_current, KERNEL_UID_MAP, (uint32_t)args[uid_arg]);
+        if (uid == UINT32_MAX) return -LINUX_EINVAL;
+    }
+    if ((cmd == 's' || uid != cred->fsuid) && cred->fsuid && !kernel_cred_in_group(cred, QTAG_ACCT_GID))
+        return -LINUX_EPERM;
+    uint64_t raw = cmd == 'd' ? args[0] : cmd == 't' ? args[1] : 0;
+    if ((uint32_t)raw) return -LINUX_EINVAL;
+    uint32_t tag = (uint32_t)(raw >> 32);
+    int result;
+    if (cmd == 's') result = kernel_net_set_counter(ctrl->fs->instance, uid, (unsigned)args[0]);
+    else if (cmd == 'd') result = kernel_net_delete(ctrl->fs->instance, uid, tag);
+    else {
+        if (args[0] >= GUEST_FD_LIMIT) return -LINUX_EBADF;
+        GuestFileDescription *file = guest_fd_acquire(proc_fds(ctrl->fs), (int)args[0]);
+        if (!file) return -LINUX_EBADF;
+        result = guest_socket_account_tag(*guest_file_resource(file), cmd == 'u', uid, tag);
+        guest_file_release(file);
+    }
+    return result ? result : (int64_t)size;
+}
+
+static int qtag_flags(void *object) { return (int)((QtagControl *)object)->flags; }
+
+static int qtag_open(KernelProcFs *fs, uint64_t flags, KernelOpened *out) {
+    static const KernelFileOps ops = {
+        .scope = KSCOPE_PROCESS, .get_flags = qtag_flags, .stat = qtag_stat, .write = qtag_write, .close = free,
+    };
+    if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+    if (!(flags & KOPEN_PATH) && (flags & KOPEN_ACCMODE) != KOPEN_WRONLY) return -LINUX_EACCES;
+    QtagControl *file = malloc(sizeof(*file));
+    if (!file) return -LINUX_ENOMEM;
+    *file = (QtagControl){.fs = fs, .flags = (unsigned)flags};
+    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &ops, .metadata = file}};
+    return 0;
 }
 
 static int descriptor_entries(const KernelProcFs *fs, const Target *target, ProcessEntry kind,
@@ -1701,11 +1851,18 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if (!in_process) {
         int setting = proc_sysctl_find(fs, path);
         if (resident_pressure(fs) && !strcmp(path, "pressure/memory")) return pressure_open(fs->instance, kflags, out);
+        if (!strcmp(path, QTAG_DIR "/ctrl")) return qtag_open(fs, kflags, out);
         if (setting >= 0) return proc_sysctl_open(fs, (unsigned)setting, kflags, out);
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
+        static const KernelDirEntry qtag[] = {
+            {".", 1220, KERNEL_DT_DIR}, {"..", 1200, KERNEL_DT_DIR}, {"stats", QTAG_STATS, KERNEL_DT_REG},
+            {"iface_stat_all", QTAG_ALL, KERNEL_DT_REG}, {"iface_stat_fmt", QTAG_FMT, KERNEL_DT_REG},
+            {"ctrl", QTAG_CTRL, KERNEL_DT_REG},
+        };
         static const KernelDirEntry net[] = {
             {".", 1200, KERNEL_DT_DIR},       {"..", 1000, KERNEL_DT_DIR},    {"dev", 1201, KERNEL_DT_REG},
             {"route", 1202, KERNEL_DT_REG},   {"if_inet6", 1203, KERNEL_DT_REG}, {"tcp", 1204, KERNEL_DT_REG},
+            {"xt_qtaguid", 1220, KERNEL_DT_DIR},
             {"tcp6", 1205, KERNEL_DT_REG},    {"udp", 1206, KERNEL_DT_REG},   {"udp6", 1207, KERNEL_DT_REG},
         };
         static const KernelDirEntry sysvipc[] = {
@@ -1722,6 +1879,11 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             ino = 1400;
             count = sizeof(sysvipc) / sizeof(sysvipc[0]);
             if ((entries = malloc(sizeof(sysvipc)))) memcpy(entries, sysvipc, sizeof(sysvipc));
+            else error = -LINUX_ENOMEM;
+        } else if (!strcmp(path, QTAG_DIR)) {
+            ino = 1220;
+            count = sizeof(qtag) / sizeof(qtag[0]);
+            if ((entries = malloc(sizeof(qtag)))) memcpy(entries, qtag, sizeof(qtag));
             else error = -LINUX_ENOMEM;
         } else if (!strcmp(path, "net")) {
             ino = 1200;
@@ -1865,6 +2027,9 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     memset(out, 0, sizeof(*out)); // root's, but a process's own files (below)
     out->blksize = 4096;
     if (!*path) return directory_stat(out, 1000, 0040555u, 2), 0;
+    if (!strcmp(path, QTAG_DIR)) return directory_stat(out, 1220, 0040555u, 2), 0;
+    if (!strcmp(path, QTAG_DIR "/ctrl")) return qtag_stat(NULL, out);
+    if (!strcmp(path, QTAG_DIR "/stats")) out->gid = QTAG_STATS_GID;
     if (!strcmp(path, "net")) return directory_stat(out, 1200, 0040555u, 2), 0;
     if (!strcmp(path, "mounts")) {
         if (nofollow) return directory_stat(out, 1102, 0120777u, 1), 0;

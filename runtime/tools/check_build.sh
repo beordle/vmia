@@ -163,6 +163,7 @@ tests/elf-runtime/fixtures/ios_swipe.c I
 runtime/host/darwin/boot_ios.* BGI
 runtime/host/darwin/darwin_display.* BGI
 runtime/host/darwin/launch.* BGI
+tests/elf-runtime/fixtures/darwin_net_accounting.c I
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
 tests/elf-runtime/fixtures/darwin_dispatch_read.* I
 tests/elf-runtime/fixtures/darwin_task_threads.* I
@@ -234,6 +235,8 @@ runtime/tools/build_macos.sh                    BGI
 runtime/tools/build_macos_rosetta.sh      G
 runtime/display/*                   B
 tests/core/*                        EX
+tests/android/accounting.c          I
+tests/net/accounting.py             I
 tests/android/test_recording.py     I
 tests/android/record_wait.c         I
 tests/android/boot_kernel.c         I
@@ -852,6 +855,10 @@ check_I() {
         fi
         sed 's/^/    /' "$out/I.gpu-proxy.log"
         if command -v zig >/dev/null 2>&1; then
+            if ! python3 "$runtime/../tests/net/accounting.py" "$darwin_vm"; then
+                fail I "guest socket accounting"
+                return
+            fi
             if ! python3 "$runtime/../tests/android/test_recording.py" "$darwin_vm"; then
                 fail I "VMIA recording on HV"
                 return
