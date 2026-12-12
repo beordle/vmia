@@ -5,6 +5,7 @@
 
 #include "check.h"
 #include "core/instance/channel.h"
+#include "core/task/task.h"
 #include "linux_errno.h"
 #include "core/instance/process_table.h"
 
@@ -100,6 +101,40 @@ static void check_records(void) {
     KernelChannelArea *other = calloc(1, sizeof(*other));
     CHECK_EQ(kernel_channel_check(other), -LINUX_EINVAL);
     free(other);
+}
+
+// The receiver may drain a higher-priority Mach packet first. Correlate by
+// the actual channel sequence even when neither message has a call ID.
+static void check_tracked_delivery(void) {
+    fresh_area();
+    uint32_t channel = (uint32_t)kernel_channel_open(&channels, table.self, getpid());
+    KernelRecording *log = calloc(1, sizeof(*log));
+    if (!log) abort();
+    static KernelTask sender;
+    sender.record.log = log;
+    sender.record.current = (RecordEvent){.abi = REC_DARWIN, .identity = 1};
+    KernelTask *saved = kernel_current;
+    kernel_current = &sender;
+    CHECK_EQ(send_text(channel, 0, 0, "a"), 0);
+    CHECK_EQ(send_text(channel, 0, 1, "b"), 0);
+    kernel_current = saved;
+    CHECK_EQ(log->shards[1].next, 2);
+    uint64_t sequence = 0;
+    char buffer[8];
+    for (int i = 1; i >= 0; --i) {
+        RecordEvent *sent = &log->shards[1].slots[i].event;
+        CHECK_EQ(sent->kind, REC_MACH_SEND);
+        CHECK_EQ(sent->object, channel);
+        CHECK_EQ(kernel_channel_receive_tracked(&channels, channel, buffer, sizeof(buffer),
+                                                NULL, NULL, &sequence), 2);
+        CHECK_EQ(buffer[0], 'a' + i);
+        CHECK(sequence && sequence == sent->transaction);
+    }
+    CHECK_EQ(kernel_channel_receive_tracked(&channels, channel, buffer, sizeof(buffer),
+                                            NULL, NULL, &sequence), -LINUX_EAGAIN);
+    CHECK_EQ(sequence, 0);
+    sender.record.log = NULL;
+    free(log);
 }
 
 static void check_one_way(void) {
@@ -491,6 +526,7 @@ int main(void) {
     setup();
     check_records();
     check_bindings();
+    check_tracked_delivery();
     check_one_way();
     check_calls();
     check_signals();

@@ -61,6 +61,7 @@ core/task/exec_hooks.c
 core/syscall.c
 core/syscall_fast.c
 core/trace.c
+core/instance/record.c
 core/sys_misc.c
 core/task/clock.c
 core/task/timer.c
@@ -236,10 +237,12 @@ core/event/wake.c
 core/task/sys_task.c
 core/task/observe.c
 core/task/seccomp.c
+core/instance/record.c
 
 # Exactly one host section goes into every build that compiles core/: the host's primitives for
 # core/.
 [host-darwin]
+host/posix/record_file.c
 include host/posix
 host/darwin/host_sync.c
 host/posix/kernel_thread.c
@@ -254,6 +257,7 @@ host/posix/snapshot_session.c
 host/common/postcopy_tcp.c
 
 [host-linux]
+host/posix/record_file.c
 include host/posix
 host/linux/host_sync.c
 host/posix/kernel_thread.c
@@ -928,6 +932,7 @@ host/darwin/fetch_trust.c
 # (a worker target's sections), it is that host's `vmia`.
 [cli-main]
 cli/main.c
+cli/trace.c
 cli/install.c
 cli/oci.c
 

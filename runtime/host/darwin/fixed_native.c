@@ -2144,6 +2144,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     task->darwin.trace_fp = arch->saved_x[29];
     task->darwin.trace_enter_ns = kernel_clock_monotonic_ns();
     task->darwin.trace_in_syscall = 1;
+    if (task->record.log) record_enter(task, REC_DARWIN, (int)number, next_pc - 4);
     if (engine.trace && engine.darwin_image && number == 328 && arch->saved_x[1] == 6) {
         dprintf(engine.diagnostic_fd, "elfrun Darwin abort tid=%d pc=%#llx lr=%#llx cache=%#llx worker=%d\n",
                 task->tid, (unsigned long long)(next_pc - 4), (unsigned long long)arch->saved_x[30],
@@ -2157,6 +2158,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     // must not resume a guest run loop with a port that teardown just destroyed.
     if (!result.exited && __atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE))
         result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
+    if (task->record.log) record_return(task, result.value, result.exited);
     task->darwin.trace_in_syscall = 0;
     if (engine.trace && old_platform_code != task->process->darwin.platform_code)
         dprintf(engine.diagnostic_fd, "elfrun Darwin platform identity verified=%d syscall=%lld worker=%d\n",

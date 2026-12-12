@@ -1664,8 +1664,12 @@ static __attribute__((noinline)) GuestSyscallResult run_observed(KernelTask *tas
         return (GuestSyscallResult){.value = -LINUX_ENOSYS}; // stops first, and runs again
     } else {
         int counted = (work & KERNEL_WORK_PERF) != 0;
+        if (task->record.log)
+            record_enter(task, machine == GUEST_AARCH64 ? REC_LINUX_ARM : REC_LINUX_X86,
+                         (int)call->number, task->record.current.pc);
         if (counted) kernel_perf_syscall_enter(task, call);
         result = run_call(task, call, machine, dispatch);
+        if (task->record.log) record_return(task, result.value, result.exited);
         // A call parked through the scheduler (M:1) has not returned: its run again does.
         if (counted && !result.exited && result.value != KERNEL_PARK) kernel_perf_syscall_exit(task, call, result.value);
     }

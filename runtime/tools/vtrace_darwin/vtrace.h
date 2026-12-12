@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 typedef struct {
+    struct KernelRecording *record;
     int trace_enabled;
     int trace_fd;
     int gdb_port;

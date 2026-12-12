@@ -1,4 +1,5 @@
 #include "instance_shared.h"
+#include "host/posix/record_file.h"
 #include "darwin_guest.h"
 #include "instance_jobs.h"
 #include "../posix/host_events.h"
@@ -298,11 +299,24 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
         return error;
     }
     int32_t pid = reply.value;
+    int restoring = reply.restoring;
+    if (reply.recording) {
+        int fd = -1;
+        error = instance_job_call(broker, (JobRequest){.operation = JOB_RECORDING}, -1, &reply, &fd);
+        if (!error && fd >= 0) local->instance.record = record_file_map(fd);
+        if (fd >= 0) close(fd);
+        if (!local->instance.record) {
+            kernel_local_instance_destroy(local);
+            host_memory_unmap(shared, sizeof(*shared));
+            return -LINUX_EIO;
+        }
+    }
     local->processes.lock_host = getpid();
     error = kernel_ptable_add_process(&local->processes, pid, 0, 17, local->processes.lock_host, 0, NULL);
-    if (error == -LINUX_EEXIST)
+    if (error == -LINUX_EEXIST && restoring)
         error = kernel_ptable_set_host(&local->processes, pid, local->processes.lock_host, 0);
     if (error < 0) {
+        if (local->instance.record) host_memory_unmap(local->instance.record, sizeof(*local->instance.record));
         kernel_local_instance_destroy(local);
         host_memory_unmap(shared, sizeof(*shared));
         return error;

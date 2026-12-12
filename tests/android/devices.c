@@ -155,7 +155,7 @@ static void send_fd_array(int fd, int shared) {
     binder_send(fd, BC_TRANSACTION_SG, &message, sizeof(message));
 }
 
-static void binder(void) {
+static void binder(int delay_reply) {
     int fd = binder_open();
     CHECK(ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) == 0);
     int child = fork();
@@ -229,6 +229,12 @@ static void binder(void) {
     strcpy(area, "from server");
     CHECK(close(shared) == 0);
     binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+    if (delay_reply) {
+        // The server has freed the request buffer but still owes the client a reply.
+        puts("reply pending");
+        fflush(stdout);
+        sleep(2);
+    }
     const char message[] = "pong";
     tx = (struct binder_transaction_data){.data_size = sizeof(message), .data.ptr.buffer = (uintptr_t)message};
     binder_send(fd, BC_REPLY, &tx, sizeof(tx));
@@ -544,7 +550,7 @@ static void binder_trace(void) {
 
 int main(int argc, char **argv) {
     ashmem();
-    binder();
+    binder(argc > 1 && !strcmp(argv[1], "--delay-reply"));
     binder_refs();
     binder_thread_order();
     binder_death_order();

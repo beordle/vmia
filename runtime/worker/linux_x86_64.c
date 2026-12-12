@@ -81,6 +81,7 @@
 // them exiting and kicks them, and each ends when it reaches the kernel (kernel_exec_end_threads):
 // at a system call (exit_thread) or a safe point (end_thread).
 
+#include "host/posix/record_file.h"
 #include "../host/linux/broker.h"
 #include "../host/posix/control.h"
 #include "../host/posix/detach.h"
@@ -726,6 +727,15 @@ static void receive_signals(KernelProcess *process) {
 // anonymous memory is charged whole as it is mapped; most of it (the tables sized for the most an
 // instance may hold, the engine's shared translations) a run never touches.
 static void open_instance(WorkerProcess *self) {
+    KernelRecording *recording = NULL;
+    if (worker.spec->record) {
+        int output;
+        if (record_file_create(worker.spec->record, worker.spec->record_full, worker.spec->record_tid, &output))
+            fail("cannot create instance recording");
+        recording = record_file_map(output);
+        close(output);
+        if (!recording) fail("cannot map instance recording");
+    }
     int fd = memfd_create("vmia-instance", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, (off_t)sizeof(KernelInstanceShared))) fail("cannot make the process table");
     KernelInstanceShared *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -750,6 +760,7 @@ static void open_instance(WorkerProcess *self) {
     if (kernel_local_instance_init(&worker.instance, shared, worker.multi, &linux_process_table_host,
                                    kernel_wake_host(), &worker.process_host))
         fail("cannot open the process table");
+    worker.instance.instance.record = recording;
     processes()->lock_host = getpid();
     kernel_host_ready_set_poll(&worker.instance.host_ready, host_events_poll_ready);
     if (worker.multi) {

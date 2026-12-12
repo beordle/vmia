@@ -1,0 +1,344 @@
+// Offline and live queries use the same bounded, versioned recording. No guest RPC.
+#include "trace.h"
+#include "core/instance/record.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    RecordEvent e;
+    uint64_t seq;
+    unsigned source;
+} Sample;
+
+typedef struct {
+    int waits, perfetto, json, pid, tid, chain;
+    uint64_t tx;
+    const char *kind, *comm;
+} Query;
+
+static const char *const kinds[REC_COUNT] = {
+    "unknown", "task.start", "task.name", "task.exec", "task.exit",
+    "sys.enter", "sys.return", "sys.retry", "sched.block", "sched.unblock",
+    "sched.park", "sched.hold", "sched.ready", "sched.run", "sched.yield", "sched.lend", "hv.enter", "hv.exit",
+    "futex.wait", "futex.wake", "fuse.request",
+    "binder.open", "binder.close", "binder.queue", "binder.deliver",
+    "binder.reply", "binder.free", "binder.notice", "binder.ref",
+    "binder.death", "binder.wait", "binder.fail", "binder.notify",
+    "binder.notice_queue", "mach.send", "mach.receive", "mach.wait", "workqueue.dispatch", "mach.route"
+};
+
+static const char *category(unsigned kind) {
+    return kind < REC_COUNT && kinds[kind] ? kinds[kind] : "unknown";
+}
+
+static int compare(const void *left, const void *right) {
+    const Sample *a = left, *b = right;
+    if (a->e.time != b->e.time) return a->e.time < b->e.time ? -1 : 1;
+    if (a->source != b->source) return a->source < b->source ? -1 : 1;
+    return (a->seq > b->seq) - (a->seq < b->seq);
+}
+
+static void quote(const char *text) {
+    putchar('"');
+    for (; *text; ++text) {
+        unsigned char c = (unsigned char)*text;
+        if (c == '"' || c == '\\') printf("\\%c", c);
+        else if (c >= 32 && c < 127) putchar(c);
+        else printf("\\u%04x", c);
+    }
+    putchar('"');
+}
+
+static const char *sysname(const RecordEvent *e) {
+    if (!e->call) return "-";
+    if (e->abi == REC_DARWIN) {
+        switch (e->number) {
+        case -47: return "mach_msg2_trap";
+        case -31: return "mach_msg_trap";
+        case 368: return "workq_kernreturn";
+        case 374: return "kevent_qos";
+        case 375: return "kevent_id";
+        default: return "darwin";
+        }
+    }
+    if (e->abi != REC_LINUX_ARM && e->abi != REC_LINUX_X86) return "unknown";
+    const char *s = record_syscall_name(e->abi, e->number);
+    return s ? s : "unknown";
+}
+
+static int match(const Query *q, const RecordEvent *e) {
+    if (q->tx && (e->resource < REC_BINDER_OPEN || e->resource > REC_BINDER_NOTICE_QUEUE ||
+                  (e->transaction != q->tx && e->parent != q->tx))) return 0;
+    return (!q->pid || q->pid == e->pid) && (!q->tid || q->tid == e->tid) &&
+           (!q->kind || !strncmp(category(e->kind), q->kind, strlen(q->kind))) &&
+           (!q->comm || !strcmp(q->comm, e->comm));
+}
+
+static const char *reason(unsigned value) {
+    switch (value) {
+    case REC_WORD: return "word";
+    case REC_TIMER: return "timer";
+    case REC_SIGNAL: return "signal";
+    case REC_STOP: return "exit";
+    case REC_IO: return "blocker";
+    default: return "unknown";
+    }
+}
+
+// A file may still be written. Accept only slots equal across two complete,
+// ordered reads, committed at both ends and belonging to this reservation.
+static int stable(const RecordSlot *a, const RecordSlot *b) {
+    return a->version && !(a->version & 1) && !memcmp(a, b, sizeof(*a)) &&
+           a->event.identity && a->event.kind && a->event.kind < REC_COUNT;
+}
+
+// Only infer a receiver from a matching transaction delivery. A one-way
+// transaction, a retained buffer or a notification does not imply a wait.
+static const char *dependency(RecordEvent *e, const Sample *history, size_t count,
+                              const KernelRecording *a, const KernelRecording *b, uint64_t *receiver) {
+    if (e->kind == REC_READY || e->kind == REC_YIELD) return "runnable";
+    if (e->kind == REC_ENTER || e->kind == REC_RETRY) return "in-syscall";
+    if (e->resource == REC_FUTEX_WAIT) return "futex";
+    if (e->resource == REC_FUSE) return "fuse";
+    if (e->resource == REC_MACH_WAIT) return "port";
+    if (e->resource != REC_BINDER_WAIT && e->resource != REC_BINDER_QUEUE) {
+        const char *name = sysname(e);
+        if (!strncmp(name, "epoll_", 6) || !strcmp(name, "poll") || !strcmp(name, "ppoll")) return "io-ready";
+        if (!strcmp(name, "clock_nanosleep") || !strcmp(name, "nanosleep")) return "timer";
+        return "unknown";
+    }
+    if (!e->transaction) return "binder-read";
+    for (unsigned i = 0; i < RECORD_DELIVERIES; ++i) {
+        const RecordSlot *slot = &a->deliveries[i];
+        if (slot->owner != e->transaction || slot->event.transaction != e->transaction ||
+            !stable(slot, &b->deliveries[i])) continue;
+        *receiver = slot->event.identity;
+        e->peer_tid = slot->event.tid;
+        e->peer_pid = slot->event.pid;
+        return "binder-thread";
+    }
+    // Historical evidence can identify a last receiver, but cannot prove
+    // it still owns the request. Never follow that edge to a reused TID.
+    for (size_t i = count; i; --i) {
+        const RecordEvent *peer = &history[i - 1].e;
+        if (peer->kind == REC_BINDER_REPLY && peer->parent == e->transaction) {
+            e->peer_tid = 0;
+            return "reply-queued";
+        }
+        if (peer->kind == REC_BINDER_DELIVER && peer->transaction == e->transaction) {
+            e->peer_tid = peer->tid;
+            e->peer_pid = peer->pid;
+            break;
+        }
+    }
+    return e->peer_tid ? "binder-last-receiver" : "binder-target";
+}
+
+static int waiting(const RecordEvent *e) {
+    switch (e->kind) {
+    case REC_BLOCK: case REC_PARK: case REC_HOLD: case REC_READY: case REC_YIELD:
+    case REC_LEND: case REC_ENTER: case REC_RETRY: case REC_MACH_WAIT:
+    case REC_BINDER_WAIT: case REC_FUSE: case REC_FUTEX_WAIT:
+        return 1;
+    default: return 0;
+    }
+}
+
+static void render(const Query *q, const Sample *s, const char *edge, uint64_t now) {
+    const RecordEvent *e = &s->e;
+    uint64_t start = e->since ? e->since : e->entered ? e->entered : e->time;
+    uint64_t duration = 0;
+    if (q->waits && now >= start) duration = now - start;
+    else if (e->kind == REC_RETURN && e->entered && e->time >= e->entered) duration = e->time - e->entered;
+    else if ((e->kind == REC_READY || e->kind == REC_RUN) && e->since && e->time >= e->since)
+        duration = e->time - e->since;
+    if (!q->json && !q->perfetto) {
+        printf("%" PRIu64 " %u/%" PRIu64 " %d:%d@%" PRIu64 " ", e->time, s->source, s->seq,
+               e->pid, e->tid, e->identity);
+        quote(e->comm);
+        printf(" %s %s(%d) call=%" PRIu64 " wait=%" PRIu64 " worker=%d",
+               category(e->kind), sysname(e), e->number, e->call, e->wait, e->worker);
+        if (edge) printf(" waiting=%s", edge);
+        if (duration) printf(" duration_ns=%" PRIu64, duration);
+        if (e->resource) printf(" resource=%s object=%" PRIu64, category(e->resource), e->object);
+        if (e->peer_pid || e->peer_tid) printf(" peer=%d:%d", e->peer_pid, e->peer_tid);
+        if (e->transaction) printf(" tx=%" PRIu64, e->transaction);
+        if (e->parent) printf(" parent=%" PRIu64, e->parent);
+        if (e->kind == REC_READY) printf(" reason=%s", reason(e->reason));
+        printf(" code=%u result=%" PRId64 " flags=%u\n", e->code, e->result, e->flags);
+        return;
+    }
+    if (q->perfetto) {
+        const char *name = category(e->kind);
+        if (duration) name = e->kind == REC_RUN ? "sched.runnable" :
+                             e->kind == REC_READY ? "sched.blocked" : sysname(e);
+        printf("{\"name\":\"%s\",\"cat\":\"vmia\",\"pid\":%d,\"tid\":%d,\"ts\":%" PRIu64 ".%03u,",
+               name, e->pid, e->tid, (e->time - duration) / 1000, (unsigned)((e->time - duration) % 1000));
+        if (duration) printf("\"ph\":\"X\",\"dur\":%" PRIu64 ".%03u,", duration / 1000, (unsigned)(duration % 1000));
+        else printf("\"ph\":\"i\",\"s\":\"t\",");
+        printf("\"args\":");
+    }
+    printf("{\"time_ns\":%" PRIu64 ",\"source\":%u,\"seq\":%" PRIu64 ",\"event\":\"%s\",\"comm\":",
+           e->time, s->source, s->seq, category(e->kind));
+    quote(e->comm);
+    printf(",\"pid\":%d,\"tid\":%d,\"identity\":%" PRIu64 ",\"process\":%" PRIu64
+           ",\"abi\":%u,\"worker\":%d,\"call\":%" PRIu64 ",\"syscall\":\"%s\",\"nr\":%d,\"pc\":%" PRIu64
+           ",\"wait\":%" PRIu64 ",\"duration_ns\":%" PRIu64 ",\"deadline_ns\":%" PRIu64
+           ",\"resource\":\"%s\",\"object\":%" PRIu64 ",\"tx\":%" PRIu64 ",\"parent\":%" PRIu64
+           ",\"peer_pid\":%d,\"peer_tid\":%d,\"code\":%u,\"result\":%" PRId64
+           ",\"flags\":%u,\"reason\":\"%s\",\"dependency\":\"%s\"}",
+           e->pid, e->tid, e->identity, e->process, e->abi, e->worker, e->call, sysname(e), e->number, e->pc,
+           e->wait, duration, e->deadline, category(e->resource), e->object, e->transaction, e->parent,
+           e->peer_pid, e->peer_tid, e->code, e->result, e->flags, reason(e->reason), edge ? edge : "");
+    if (q->perfetto) {
+        putchar('}');
+        // Chrome trace flow IDs join queue and delivery on the receiving track.
+        // Keep Mach and Binder sequence spaces separate.
+        int binder = e->kind == REC_BINDER_QUEUE || e->kind == REC_BINDER_REPLY || e->kind == REC_BINDER_DELIVER;
+        int mach = e->kind == REC_MACH_SEND || e->kind == REC_MACH_RECEIVE;
+        if (e->transaction && (binder || mach)) {
+            int receive = e->kind == REC_BINDER_DELIVER || e->kind == REC_MACH_RECEIVE;
+            printf(",{\"ph\":\"%s\",\"name\":\"%s\",\"cat\":\"vmia.ipc\",\"id\":\"0x%016" PRIx64
+                   "\",\"ts\":%" PRIu64 ".%03u,\"pid\":%d,\"tid\":%d%s}",
+                   receive ? "f" : "s", mach ? "mach" : "binder", e->transaction,
+                   e->time / 1000, (unsigned)(e->time % 1000), e->pid, e->tid, receive ? ",\"bp\":\"e\"" : "");
+        }
+    }
+}
+
+static int read_log(FILE *file, KernelRecording *r) {
+    if (fseek(file, 0, SEEK_SET) || fread(r, 1, sizeof(*r), file) != sizeof(*r) || fgetc(file) != EOF)
+        return -1;
+    return r->magic == RECORD_MAGIC && r->version == RECORD_VERSION && r->size == sizeof(*r) ? 0 : -1;
+}
+
+static int query(FILE *file, const Query *q, KernelRecording *a, KernelRecording *b, Sample *rows) {
+    if (read_log(file, a) || read_log(file, b) || a->session != b->session) {
+        fputs("vmia trace: incomplete, changed or unsupported recording\n", stderr);
+        return 1;
+    }
+    uint64_t now = a->origin, overwritten = 0, lost = 0, gaps = 0, missing = a->dropped_states;
+    size_t count = 0;
+    for (unsigned i = 0; i < RECORD_SHARDS; ++i) {
+        const RecordShard *shard = &a->shards[i];
+        uint64_t n = shard->next;
+        lost += shard->lost;
+        if (n > RECORD_CAPACITY) overwritten += n - RECORD_CAPACITY;
+        for (unsigned j = 0; j < RECORD_CAPACITY && j < n; ++j) {
+            uint64_t seq = n - j;
+            unsigned slot = (unsigned)((seq - 1) % RECORD_CAPACITY);
+            const RecordSlot *s = &shard->slots[slot];
+            if (!stable(s, &b->shards[i].slots[slot]) || s->version / 2 != seq) {
+                ++gaps;
+                continue;
+            }
+            rows[count] = (Sample){s->event, seq, i};
+            rows[count++].e.comm[15] = 0;
+            if (s->event.time > now) now = s->event.time;
+        }
+    }
+    qsort(rows, count, sizeof(*rows), compare);
+    size_t first = 0, end = count;
+    if (q->waits) {
+        first = count;
+        for (unsigned i = 0; i < RECORD_TASKS; ++i) {
+            const RecordSlot *s = &a->states[i];
+            if (!s->owner) continue;
+            if (!stable(s, &b->states[i]) || s->owner != s->event.identity) {
+                ++missing;
+                continue;
+            }
+            if (s->event.time > now) now = s->event.time;
+            if (!waiting(&s->event)) continue;
+            rows[end] = (Sample){s->event, s->version / 2, RECORD_SHARDS + i};
+            rows[end++].e.comm[15] = 0;
+        }
+        qsort(rows + first, end - first, sizeof(*rows), compare);
+    }
+    if (q->json || q->perfetto) {
+        printf("{\"metadata\":{\"version\":%u,\"session\":\"%016" PRIx64 "\",\"origin_ns\":%" PRIu64
+               ",\"wall_ns\":%" PRIu64 ",\"observed_ns\":%" PRIu64 ",\"full\":%u,\"filter_tid\":%u,"
+               "\"overwritten\":%" PRIu64 ",\"lost\":%" PRIu64 ",\"gaps\":%" PRIu64
+               ",\"missing_states\":%" PRIu64 "},\"%s\":[", RECORD_VERSION, a->session, a->origin, a->wall,
+               now, a->full, a->filter_tid, overwritten, lost, gaps, missing, q->perfetto ? "traceEvents" : "events");
+    } else {
+        printf("session=%016" PRIx64 " observed_ns=%" PRIu64 " overwritten=%" PRIu64
+               " lost=%" PRIu64 " gaps=%" PRIu64 " missing_states=%" PRIu64 "\n",
+               a->session, now, overwritten, lost, gaps, missing);
+    }
+    int printed = 0;
+    uint64_t next = 0;
+    for (size_t i = first; i < end; ++i) {
+        Sample *s = &rows[i];
+        if (next ? s->e.identity != next : !match(q, &s->e)) continue;
+        if (q->chain) {
+            // Remove each visited snapshot from consideration, including on a cycle.
+            Sample found = *s;
+            *s = rows[first];
+            rows[first] = found;
+            s = &rows[first++];
+        }
+        if ((q->perfetto || q->json) && printed) putchar(',');
+        uint64_t receiver = 0;
+        const char *edge = q->waits ? dependency(&s->e, rows, count, a, b, &receiver) : NULL;
+        render(q, s, edge, now);
+        printed = 1;
+        if (q->chain) {
+            if (!receiver) break;
+            next = receiver;
+            i = first - 1;
+        }
+    }
+    if (q->json || q->perfetto) puts("]}");
+    return fflush(stdout) || ferror(stdout) ? 1 : 0;
+}
+
+int vmia_trace(int argc, char **argv) {
+    if (argc < 4) goto usage;
+    Query q = {.perfetto = !strcmp(argv[2], "export"), .waits = !strcmp(argv[2], "waits")};
+    if (!q.perfetto && !q.waits && strcmp(argv[2], "timeline")) goto usage;
+    for (int i = 4; i < argc; ++i) {
+        const char *option = argv[i];
+        if (!strcmp(option, "--json")) q.json = 1;
+        else if (++i >= argc) goto usage;
+        else if (!strcmp(option, "--tx")) {
+            char *end;
+            q.tx = strtoull(argv[i], &end, 10);
+            if (*end || !q.tx || argv[i][0] == '-') goto usage;
+        }
+        else if (!strcmp(option, "--kind")) q.kind = argv[i];
+        else if (!strcmp(option, "--comm")) q.comm = argv[i];
+        else {
+            char *end;
+            long id = strtol(argv[i], &end, 10);
+            if (*end || id < 1 || id > 2147483647) goto usage;
+            if (!strcmp(option, "--chain") && q.waits) q.chain = q.tid = (int)id;
+            else if (!strcmp(option, "--pid")) q.pid = (int)id;
+            else if (!strcmp(option, "--tid")) q.tid = (int)id;
+            else goto usage;
+        }
+    }
+    if (q.chain && (q.pid || q.tid != q.chain || q.kind || q.comm || q.tx)) goto usage;
+    FILE *file = fopen(argv[3], "rb");
+    if (!file) {
+        perror("vmia trace");
+        return 1;
+    }
+    KernelRecording *a = malloc(sizeof(*a)), *b = malloc(sizeof(*b));
+    Sample *rows = malloc((RECORD_SHARDS * RECORD_CAPACITY + RECORD_TASKS) * sizeof(*rows));
+    int result = 1;
+    if (a && b && rows) result = query(file, &q, a, b, rows);
+    else fputs("vmia trace: out of memory\n", stderr);
+    free(a);
+    free(b);
+    free(rows);
+    fclose(file);
+    return result;
+
+usage:
+    fputs("usage: vmia trace waits|timeline|export FILE [--pid N] [--tid N] [--comm NAME] [--kind PREFIX] [--tx N] [--chain TID] [--json]\n", stderr);
+    return 2;
+}
