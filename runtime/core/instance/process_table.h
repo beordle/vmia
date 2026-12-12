@@ -70,7 +70,9 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 26,
+    KERNEL_PID_TABLE_VERSION = 27,
+    KERNEL_DARWIN_CONTAINERS = 128,
+    KERNEL_DARWIN_CONTAINER_TOKEN = 33, // 128 random bits as hex, plus NUL
     KERNEL_PROC_WATCHES = HOST_PROC_WATCHES,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
@@ -209,6 +211,10 @@ typedef struct {
     uint16_t darwin_sandbox; // one-based immutable policy slot shared with fork descendants
     uint8_t darwin_sandbox_permissive; // --unsandboxed fallback: sandbox_check(pid, NULL, 0) reports 1
     uint8_t darwin_platform_binary;
+    // Process-local app container. A pending token becomes a handle on consumption.
+    uint16_t darwin_container_slot;
+    char darwin_container_token[KERNEL_DARWIN_CONTAINER_TOKEN];
+    uint64_t darwin_container_handle;
     int8_t darwin_nice;
     uint8_t darwin_disk_policy, darwin_bg_disk_policy; // process policies inherited on fork
     uint8_t darwin_thread_disk_policy; // first thread's in a process record
@@ -385,6 +391,12 @@ typedef struct {
 } KernelDarwinSandboxPolicy;
 
 typedef struct {
+    uint32_t owner;
+    char path[KERNEL_PID_EXE];
+    char identity[sizeof(((KernelDarwinEntitlements *)0)->identity)];
+} KernelDarwinContainer;
+
+typedef struct {
     uint32_t magic, version, size;
     uint32_t flags;        // KERNEL_PID_TABLE_*
     _Atomic uint32_t lock; // 0, or the process lock token (process_table.c)
@@ -409,6 +421,9 @@ typedef struct {
     KernelProcessWatch process_watches[KERNEL_PROC_WATCHES];
     uint64_t last_darwin_coalition;
     KernelDarwinCoalition darwin_coalitions[KERNEL_DARWIN_COALITIONS];
+    // Append-only during a boot. The count publishes immutable entries to path walkers.
+    _Atomic uint32_t darwin_container_count;
+    KernelDarwinContainer darwin_containers[KERNEL_DARWIN_CONTAINERS];
     unsigned darwin_sandbox_schema;
     int32_t darwin_init;
     uint64_t darwin_init_identity;
@@ -581,6 +596,14 @@ int kernel_ptable_darwin_priority(KernelProcessTable *table, int32_t observer, c
 enum KernelDarwinDiskScope { DARWIN_DISK_PROCESS, DARWIN_DISK_THREAD, DARWIN_DISK_BACKGROUND };
 int kernel_ptable_darwin_disk_policy(KernelProcessTable *table, int32_t pid, int32_t tid,
                                     enum KernelDarwinDiskScope scope, int set, int32_t *policy);
+// Caller has verified the platform app-container authority entitlement.
+int kernel_ptable_register_darwin_container(KernelProcessTable *table, int32_t pid, uint32_t owner, const char *path);
+int kernel_ptable_issue_darwin_container(KernelProcessTable *table, int32_t issuer, int32_t pid, uint32_t version,
+                                         const char *path, const char token[KERNEL_DARWIN_CONTAINER_TOKEN]);
+int kernel_ptable_consume_darwin_container(KernelProcessTable *table, int32_t pid,
+                                           const char token[KERNEL_DARWIN_CONTAINER_TOKEN], uint64_t handle);
+int kernel_ptable_release_darwin_container(KernelProcessTable *table, int32_t pid, uint64_t handle);
+int kernel_ptable_darwin_container_access(KernelProcessTable *table, int32_t pid, uint32_t uid, const char *path);
 int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size);
 void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, int verified);
 struct DarwinSandboxFile;

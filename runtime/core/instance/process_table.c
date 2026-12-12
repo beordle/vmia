@@ -2755,6 +2755,134 @@ int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, 
     return result;
 }
 
+int kernel_ptable_register_darwin_container(KernelProcessTable *table, int32_t pid, uint32_t owner, const char *path) {
+    if (!table || !(table->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) ||
+        table->records->darwin_sandbox_schema != DARWIN_SANDBOX_MACOS_25A362) return -LINUX_EOPNOTSUPP;
+    KernelDarwinContainer entry = {.owner = owner};
+    if (strlen(path) >= sizeof(entry.path) ||
+        !darwin_sandbox_container_id(path, entry.identity, sizeof(entry.identity))) return -LINUX_EINVAL;
+    strcpy(entry.path, path);
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidRecord *process = live_process(records, pid);
+    int result = -LINUX_EPERM;
+    if (process && !process->exiting && process->darwin_platform_binary && process->cred.euid == owner) {
+        uint32_t count = atomic_load_explicit(&records->darwin_container_count, memory_order_relaxed);
+        for (uint32_t i = 0; i < count; ++i) {
+            const KernelDarwinContainer *old = &records->darwin_containers[i];
+            if (!darwin_sandbox_path_contains(old->path, path)) continue;
+            result = old->owner == owner && !strcmp(old->identity, entry.identity) ? 0 : -LINUX_EPERM;
+            goto done;
+        }
+        result = -LINUX_ENOSPC;
+        if (count < KERNEL_DARWIN_CONTAINERS) {
+            records->darwin_containers[count] = entry;
+            atomic_store_explicit(&records->darwin_container_count, count + 1, memory_order_release);
+            result = 0;
+        }
+    }
+done:
+    unlock(table);
+    return result;
+}
+
+static int container_allowed(const KernelPidTable *records, const KernelPidRecord *process,
+                             const KernelDarwinContainer *entry, uint32_t uid) {
+    if (!process || process->exiting || !process->darwin_platform_binary || uid != entry->owner) return 0;
+    const char *identity = records->darwin_entitlements[process - records->records].identity;
+    if (process->cred.euid != entry->owner) return 0;
+    if (!strcmp(identity, "com.apple.secinitd")) return 1;
+    return process->darwin_container_handle && !strcmp(identity, entry->identity) &&
+           process->darwin_container_slot == 1 + (entry - records->darwin_containers);
+}
+
+static const KernelDarwinContainer *container_for_path(const KernelPidTable *records, const char *path) {
+    uint32_t count = atomic_load_explicit(&records->darwin_container_count, memory_order_acquire);
+    if (!count || (!darwin_sandbox_path_contains("/Users", path) &&
+                   !darwin_sandbox_path_contains("/private/var/root", path))) return NULL;
+    for (uint32_t i = 0; i < count; ++i)
+        if (darwin_sandbox_path_contains(records->darwin_containers[i].path, path)) return &records->darwin_containers[i];
+    return NULL;
+}
+
+static void clear_darwin_container(KernelPidRecord *process) {
+    process->darwin_container_slot = 0;
+    process->darwin_container_handle = 0;
+    memset(process->darwin_container_token, 0, sizeof(process->darwin_container_token));
+}
+
+int kernel_ptable_issue_darwin_container(KernelProcessTable *table, int32_t issuer, int32_t pid, uint32_t version,
+                                         const char *path, const char token[KERNEL_DARWIN_CONTAINER_TOKEN]) {
+    if (!table || !version || !token[0]) return -LINUX_EINVAL;
+    KernelPidTable *records = table->records;
+    const KernelDarwinContainer *entry = container_for_path(records, path);
+    if (!entry || strcmp(entry->path, path)) return -LINUX_EPERM;
+    lock(table);
+    const KernelPidRecord *source = live_process(records, issuer);
+    KernelPidRecord *target = live_process(records, pidns_resolve(records, pidns_for(records, issuer), pid));
+    int result = -LINUX_ESRCH;
+    if (target && !target->exiting && kernel_darwin_process_version(target) == version) {
+        result = -LINUX_EPERM;
+        if (source && !source->exiting && source->darwin_platform_binary && source->cred.euid == entry->owner &&
+            !strcmp(records->darwin_entitlements[source - records->records].identity, "com.apple.secinitd") &&
+            target->darwin_platform_binary && target->cred.euid == entry->owner &&
+            !strcmp(records->darwin_entitlements[target - records->records].identity, entry->identity)) {
+            result = -LINUX_EBUSY;
+            if (!target->darwin_container_handle) {
+                target->darwin_container_slot = 1 + (entry - records->darwin_containers);
+                memcpy(target->darwin_container_token, token, sizeof(target->darwin_container_token));
+                result = 0;
+            }
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_consume_darwin_container(KernelProcessTable *table, int32_t pid,
+                                           const char token[KERNEL_DARWIN_CONTAINER_TOKEN], uint64_t handle) {
+    if (!table || !handle || !token[0]) return -LINUX_EINVAL;
+    KernelPidTable *records = table->records;
+    lock(table);
+    KernelPidRecord *target = live_process(records, pid);
+    int result = -LINUX_EPERM;
+    if (target && !target->exiting && target->darwin_platform_binary && target->darwin_container_slot &&
+        !memcmp(target->darwin_container_token, token, sizeof(target->darwin_container_token))) {
+        const KernelDarwinContainer *entry = &records->darwin_containers[target->darwin_container_slot - 1];
+        if (target->cred.euid == entry->owner &&
+            !strcmp(records->darwin_entitlements[target - records->records].identity, entry->identity)) {
+            memset(target->darwin_container_token, 0, sizeof(target->darwin_container_token));
+            target->darwin_container_handle = handle;
+            result = 0;
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_release_darwin_container(KernelProcessTable *table, int32_t pid, uint64_t handle) {
+    if (!table || !handle) return -LINUX_EINVAL;
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    int result = -LINUX_EINVAL;
+    if (process && !process->exiting && process->darwin_container_handle == handle) {
+        clear_darwin_container(process);
+        result = 0;
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_darwin_container_access(KernelProcessTable *table, int32_t pid, uint32_t uid, const char *path) {
+    if (!table) return 0;
+    const KernelDarwinContainer *entry = container_for_path(table->records, path);
+    if (!entry) return 0;
+    lock(table);
+    int allowed = container_allowed(table->records, live_process(table->records, pid), entry, uid);
+    unlock(table);
+    return allowed ? 0 : -LINUX_EPERM;
+}
+
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
                                      unsigned operation, unsigned filter, const char *argument, const char *mount_path) {
     if (!table) return -LINUX_ENOSYS;
@@ -2764,6 +2892,11 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
     int result = -LINUX_ESRCH;
     if (process && !process->exiting && (version < 0 || (uint32_t)version == kernel_darwin_process_version(process))) {
         size_t slot = (size_t)(process - records->records);
+        const KernelDarwinContainer *entry = mount_path && argument ? container_for_path(records, argument) : NULL;
+        if (entry && !container_allowed(records, process, entry, process->cred.euid)) {
+            unlock(table);
+            return 1;
+        }
         // Apple's com.apple.opendirectoryd-deny-default.sb omits com.apple.bsd.dirhelper because
         // dirhelper calls getpwuid(0) back into opendirectoryd; denying the lookup avoids that deadlock.
         if (operation == DARWIN_SANDBOX_MACH_LOOKUP && argument && !strcmp(argument, "com.apple.bsd.dirhelper") &&
@@ -2872,6 +3005,7 @@ void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, ui
     KernelPidRecord *process = live_process(table->records, pid);
     if (process && !process->exiting) {
         if (process->darwin_sandbox == release_policy) drop_darwin_sandbox(table->records, process);
+        clear_darwin_container(process);
         process->darwin_platform_binary = 0;
         process->darwin_build_platform = build_platform;
         process->darwin_audit_version = kernel_darwin_pid_version(++table->records->last_identity);
@@ -2940,6 +3074,14 @@ int kernel_ptable_darwin_sandbox_file(KernelProcessTable *table, int32_t pid, en
         [KERNEL_DARWIN_SANDBOX_CHROOT] = DARWIN_SANDBOX_FILE_CHROOT,
     };
     if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
+    // Do not let rename or unlink detach a protected subtree from its registered name.
+    if (op == KERNEL_DARWIN_SANDBOX_UNLINK && table) {
+        const KernelPidTable *records = table->records;
+        uint32_t count = atomic_load_explicit(&records->darwin_container_count, memory_order_acquire);
+        if (count && (!file || !file->path)) return 1;
+        for (uint32_t i = 0; i < count; ++i)
+            if (darwin_sandbox_path_contains(file->path, records->darwin_containers[i].path)) return 1;
+    }
     return process_sandbox_access_context(table, pid, operations[op], DARWIN_SANDBOX_PATH, NULL, 0,
                                           NULL, NULL, file, NULL);
 }

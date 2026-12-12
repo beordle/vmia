@@ -196,6 +196,8 @@ const char *kernel_mount_relative_path(const KernelMount *mount, const char *pat
 // The mount a normalized absolute path is in, with the path below the mount's prefix; NULL when
 // no mount holds it.
 const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char *path, const char **rest);
+// Resolve name and ownership using the same retained directory node.
+int kernel_files_directory_info(KernelFiles *files, int fd, char *out, size_t cap, KernelStat *status);
 // The absolute guest path of the directory open as `fd`.
 int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t cap);
 // Makes directory `node` of `mount` the working directory, recording its path as the file system

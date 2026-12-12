@@ -10,6 +10,14 @@
 #include "abi/darwin/cache.h"
 #include "abi/darwin/iokit.h"
 #include "abi/darwin/wire.h"
+#include "abi/darwin/sandbox.h"
+
+// A successful directory label operation precedes fchflags, which carries no label.
+typedef struct {
+    uint64_t dev, ino;
+    uint32_t owner;
+    char name[DARWIN_SANDBOX_STORAGE_LABEL_SIZE];
+} DarwinVaultLabel;
 
 struct DarwinSemaphoreWait;
 struct DarwinWorkqueueWait;
@@ -381,6 +389,7 @@ typedef struct {
     uint64_t last_sandbox_reference;
     unsigned sandbox_reference_count;
     int storage_folders;
+    DarwinVaultLabel pending_vault;
     uint8_t executable_uuid[16];
     DarwinRestartableRange restartable[64];
     DarwinMutexQueue mutexes[64];

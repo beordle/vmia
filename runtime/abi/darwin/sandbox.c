@@ -564,6 +564,44 @@ unsigned darwin_sandbox_shm_operation(const char *name) {
     return 0;
 }
 
+static int container_component(const char *name, size_t length) {
+    if (!length || name[0] == '.' || name[length - 1] == '.') return 0;
+    for (size_t i = 0; i < length; ++i) {
+        unsigned c = ascii_lower((unsigned char)name[i]);
+        if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '.' && c != '-' && c != '_') return 0;
+    }
+    return 1;
+}
+
+int darwin_sandbox_container_id(const char *path, char *identity, size_t capacity) {
+    static const char users[] = "/Users/", root[] = "/private/var/root", containers[] = "/Library/Containers/";
+    const char *home;
+    if (!strncmp(path, users, sizeof(users) - 1)) {
+        const char *user = path + sizeof(users) - 1;
+        home = strchr(user, '/');
+        if (!home || !container_component(user, (size_t)(home - user))) return 0;
+    } else if (!strncmp(path, root, sizeof(root) - 1)) {
+        home = path + sizeof(root) - 1;
+    } else return 0;
+    if (strncmp(home, containers, sizeof(containers) - 1)) return 0;
+    const char *name = home + sizeof(containers) - 1, *end = strchr(name, '/');
+    if (!end || strcmp(end, "/Data")) return 0;
+    size_t length = (size_t)(end - name);
+    if (length >= capacity || !container_component(name, length)) return 0;
+    memcpy(identity, name, length);
+    identity[length] = 0;
+    return 1;
+}
+
+// Match whole path components, including alternate ASCII case on Darwin volumes.
+int darwin_sandbox_path_contains(const char *directory, const char *path) {
+    if (!*directory) return 0;
+    if (directory[0] == '/' && !directory[1]) return path[0] == '/';
+    while (*directory)
+        if (ascii_lower((unsigned char)*directory++) != ascii_lower((unsigned char)*path++)) return 0;
+    return !*path || *path == '/';
+}
+
 int darwin_sandbox_vault_key(const char *path, const char *label, char key[DARWIN_SANDBOX_STORAGE_KEY_SIZE]) {
     static const char base[] = "/private/var/folders/";
     static const char prefix[] = "com.apple.rootless.storage.";
@@ -574,11 +612,13 @@ int darwin_sandbox_vault_key(const char *path, const char *label, char key[DARWI
     const char *user = strchr(end + 1, '/');
     if (!user || user == end + 1 || strncmp(user, "/0/", 3)) return 0;
     const char *leaf = user + 3;
-    size_t length = strlen(leaf);
-    if (!length || length >= DARWIN_SANDBOX_STORAGE_LABEL_SIZE || strchr(leaf, '/') ||
-        !strcmp(leaf, "folders") || (label && strcmp(label, leaf))) return 0;
+    if (!*leaf || strchr(leaf, '/') || !strcmp(leaf, "folders") || !strcmp(leaf, ".") || !strcmp(leaf, "..")) return 0;
+    if (!label) label = leaf;
+    size_t length = strlen(label);
+    if (length >= DARWIN_SANDBOX_STORAGE_LABEL_SIZE || !container_component(label, length) ||
+        !strcmp(label, "folders")) return 0;
     memcpy(key, prefix, sizeof(prefix) - 1);
-    memcpy(key + sizeof(prefix) - 1, leaf, length + 1);
+    memcpy(key + sizeof(prefix) - 1, label, length + 1);
     return 1;
 }
 
@@ -900,7 +940,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
             continue;
         }
         if (node[1] == SANDBOX_EXTENSION) {
-            // No guest process holds consumed sandbox extensions yet, so extension predicates never match.
+            // Container grants guard registered directories separately. Generic profile extensions remain unsupported.
             coverage[i] = (PATH_RULE | CREATE_RULE | XATTR_RULE) & coverage[no];
             continue;
         }

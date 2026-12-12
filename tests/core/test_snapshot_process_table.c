@@ -4,6 +4,7 @@
 // fresh process gets on the restoring worker; and damaged payloads are refused.
 
 #include "check.h"
+#include "abi/darwin/sandbox.h"
 #include "linux_errno.h"
 #include "core/snapshot/snapshot_process_table.h"
 
@@ -377,7 +378,99 @@ static void check_version_7(void) {
     free(records);
 }
 
+static void check_version_8(void) {
+    static const char path[] = "/Users/test/Library/Containers/com.example.app/Data";
+    static const char file[] = "/Users/test/Library/Containers/com.example.app/Data/Documents/file";
+    KernelPidTable *records = empty_table();
+    KernelProcessTable table;
+    kernel_ptable_attach(&table, records, NULL, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "/bin/test"), 1);
+    records->flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
+    records->darwin_sandbox_schema = DARWIN_SANDBOX_MACOS_25A362;
+    KernelCredentials owner = kernel_cred_make(501, 20);
+    CHECK_EQ(kernel_ptable_set_cred(&table, 1, &owner), 0);
+    CHECK_EQ(kernel_ptable_register_darwin_container(&table, 1, 501, path), -LINUX_EPERM);
+    kernel_ptable_set_darwin_platform(&table, 1, 1);
+    CHECK_EQ(kernel_ptable_register_darwin_container(&table, 1, 502, path), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_register_darwin_container(&table, 1, 501, file), -LINUX_EINVAL);
+    CHECK_EQ(kernel_ptable_register_darwin_container(&table, 1, 501, path), 0);
+    CHECK_EQ(kernel_ptable_register_darwin_container(&table, 1, 501, path), 0);
+    CHECK_EQ(records->darwin_container_count, 1);
+    CHECK_EQ(kernel_ptable_darwin_container_access(&table, 1, 501, file), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_darwin_container_access(&table, 1, 501,
+             "/users/test/library/containers/com.example.app/data"), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_darwin_container_access(&table, 1, 501,
+             "/Users/test/Library/Containers/com.example.app/Data2"), 0);
+    CHECK_EQ(kernel_ptable_darwin_sandbox_path(&table, 1, KERNEL_DARWIN_SANDBOX_UNLINK,
+             "/Users/test/Library/Containers/com.example.app", NULL), 1);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 600, 601, NULL), 2);
+    kernel_ptable_finish_darwin_exec(&table, 2, 0, NULL, 0, NULL, 0, NULL, "com.apple.secinitd", NULL, 0, 0);
+    kernel_ptable_set_darwin_platform(&table, 2, 1);
+    CHECK_EQ(kernel_ptable_darwin_container_access(&table, 2, 501, file), 0);
+    KernelPidRecord target;
+    CHECK_EQ(kernel_ptable_get(&table, 1, &target), 0);
+    uint32_t version = kernel_darwin_process_version(&target);
+    static const char token[KERNEL_DARWIN_CONTAINER_TOKEN] = "0123456789abcdef0123456789abcdef";
+    static const char other[KERNEL_DARWIN_CONTAINER_TOKEN] = "0123456789abcdef0123456789abcdee";
+    CHECK_EQ(kernel_ptable_issue_darwin_container(&table, 2, 1, version, path, token), -LINUX_EPERM);
+    kernel_ptable_finish_darwin_exec(&table, 1, 0, NULL, 0, NULL, 0, NULL, "com.example.app", NULL, 0, 0);
+    CHECK_EQ(kernel_ptable_issue_darwin_container(&table, 2, 1, version, path, token), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_get(&table, 1, &target), 0);
+    version = kernel_darwin_process_version(&target);
+    CHECK_EQ(kernel_ptable_issue_darwin_container(&table, 2, 1, version, path, token), -LINUX_EPERM);
+    kernel_ptable_set_darwin_platform(&table, 1, 1);
+    CHECK_EQ(kernel_ptable_issue_darwin_container(&table, 1, 1, version, path, token), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_issue_darwin_container(&table, 2, 1, version, file, token), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_issue_darwin_container(&table, 2, 1, version, path, token), 0);
+    CHECK_EQ(kernel_ptable_darwin_container_access(&table, 1, 501, file), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_consume_darwin_container(&table, 2, token, 25), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_consume_darwin_container(&table, 1, other, 25), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_consume_darwin_container(&table, 1, token, 25), 0);
+    CHECK_EQ(kernel_ptable_consume_darwin_container(&table, 1, token, 26), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_issue_darwin_container(&table, 2, 1, version, path, other), -LINUX_EBUSY);
+    CHECK_EQ(kernel_ptable_darwin_container_access(&table, 1, 501, file), 0);
+    CHECK_EQ(kernel_ptable_darwin_container_access(&table, 1, 502, file), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_release_darwin_container(&table, 1, 26), -LINUX_EINVAL);
+    CHECK_EQ(kernel_ptable_release_darwin_container(&table, 1, 25), 0);
+    CHECK_EQ(kernel_ptable_darwin_container_access(&table, 1, 501, file), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_issue_darwin_container(&table, 2, 1, version, path, other), 0);
+    CHECK_EQ(kernel_ptable_consume_darwin_container(&table, 1, other, 27), 0);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 700, 701, NULL), 3);
+    CHECK_EQ(kernel_ptable_darwin_container_access(&table, 3, 501, file), -LINUX_EPERM);
+    CHECK_EQ(kernel_snapshot_process_table_version(records), 8);
+    SnapshotWriter writer;
+    Stream stream = {0};
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SECTION, 0);
+    kernel_snapshot_put_process_table(&writer, records);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+    // Even executing the same signed image starts a new authorization lifetime.
+    kernel_ptable_finish_darwin_exec(&table, 1, 0, NULL, 0, NULL, 0, NULL, "com.example.app", NULL, 0, 0);
+    kernel_ptable_set_darwin_platform(&table, 1, 1);
+    CHECK_EQ(kernel_ptable_release_darwin_container(&table, 1, 27), -LINUX_EINVAL);
+    CHECK_EQ(kernel_ptable_darwin_container_access(&table, 1, 501, file), -LINUX_EPERM);
+    SnapshotReader reader, payload;
+    uint32_t type, flags;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
+    int error;
+    KernelPidTable *restored = read_payload(payload.data, payload.size, 8, &error);
+    CHECK_EQ(error, 0);
+    kernel_ptable_attach(&table, restored, NULL, NULL);
+    CHECK_EQ(restored->darwin_container_count, 1);
+    CHECK_EQ(kernel_ptable_release_darwin_container(&table, 1, 27), -LINUX_EINVAL);
+    CHECK_EQ(kernel_ptable_darwin_container_access(&table, 1, 501, file), -LINUX_EPERM);
+    free(restored);
+    free(read_payload(payload.data, payload.size - 1, 8, &error));
+    CHECK_EQ(error, -LINUX_EINVAL);
+    free(stream.data);
+    free(records);
+}
+
 int main(void) {
+    check_version_8();
     check_version_7();
     check_darwin_process_state(0);
     check_darwin_process_state(1);

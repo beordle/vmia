@@ -1,6 +1,7 @@
 // The PROCESS_TABLE section of a snapshot (core/snapshot/snapshot_process_table.h).
 
 #include "core/snapshot/snapshot_process_table.h"
+#include "abi/darwin/sandbox.h"
 #include "core/linux_errno.h"
 
 #include <string.h>
@@ -126,6 +127,7 @@ static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces 
 }
 
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
+    if (atomic_load_explicit(&table->darwin_container_count, memory_order_acquire)) return 8;
     if ((table->flags & KERNEL_PID_TABLE_DARWIN_BOOT) || table->darwin_init || table->last_darwin_coalition)
         return 7;
     for (size_t i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i)
@@ -184,6 +186,14 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
         snapshot_put_bytes(out, table->pid_namespaces, sizeof(table->pid_namespaces));
         snapshot_put_bytes(out, table->darwin_coalitions, sizeof(table->darwin_coalitions));
         snapshot_put_bytes(out, table->darwin_sandbox_policies, sizeof(table->darwin_sandbox_policies));
+    }
+    if (version >= 8) {
+        uint32_t count = atomic_load_explicit(&table->darwin_container_count, memory_order_acquire);
+        snapshot_put_u32(out, count);
+        for (uint32_t i = 0; i < count; ++i) {
+            snapshot_put_u32(out, table->darwin_containers[i].owner);
+            snapshot_put_string(out, table->darwin_containers[i].path);
+        }
     }
 }
 
@@ -563,6 +573,22 @@ int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, Kern
             if (table->pid_namespaces[ns].id > max_ns) max_ns = table->pid_namespaces[ns].id;
         __atomic_store_n(&table->last_pid_namespace, max_ns, __ATOMIC_RELEASE);
         if ((error = in->error)) *why = "the Darwin boot process table state is damaged";
+    }
+    if (!error && version >= 8) {
+        uint32_t count = snapshot_get_u32(in);
+        if (in->error || !count || count > KERNEL_DARWIN_CONTAINERS || !(table->flags & KERNEL_PID_TABLE_DARWIN_BOOT) ||
+            table->darwin_sandbox_schema != DARWIN_SANDBOX_MACOS_25A362) error = -LINUX_EINVAL;
+        for (uint32_t i = 0; !error && i < count; ++i) {
+            KernelDarwinContainer *entry = &table->darwin_containers[i];
+            entry->owner = snapshot_get_u32(in);
+            snapshot_get_string(in, entry->path, sizeof(entry->path));
+            if (in->error || !darwin_sandbox_container_id(entry->path, entry->identity, sizeof(entry->identity)))
+                error = -LINUX_EINVAL;
+            for (uint32_t j = 0; !error && j < i; ++j)
+                if (darwin_sandbox_path_contains(table->darwin_containers[j].path, entry->path)) error = -LINUX_EINVAL;
+        }
+        if (error) *why = "invalid Darwin app container list";
+        else atomic_store_explicit(&table->darwin_container_count, count, memory_order_release);
     }
     if (!error && snapshot_more(in)) {
         *why = "trailing bytes in process table";

@@ -6,6 +6,7 @@
 // which paths are left to a file system to walk whole (KERNEL_PATH_WHOLE).
 
 #include "guest_calls.h"
+#include "abi/darwin/sandbox.h"
 #include "fs/builtin.h"
 #include "core/event/kernel_lock.h"
 #include "core/instance/instance.h"
@@ -402,6 +403,64 @@ static void test_whole_paths(void) {
     CHECK_EQ(whole_calls, 0);
 }
 
+static void test_container_resolution(void) {
+    static const char base[] = "/Users/test/Library/Containers/com.example.app/Data";
+    static const char file[] = "/Users/test/Library/Containers/com.example.app/Data/value";
+    CHECK_EQ(make_dir("/Users", 0755), 0);
+    CHECK_EQ(make_dir("/Users/test", 0755), 0);
+    CHECK_EQ(make_dir("/Users/test/Library", 0755), 0);
+    CHECK_EQ(make_dir("/Users/test/Library/Containers", 0755), 0);
+    CHECK_EQ(make_dir("/Users/test/Library/Containers/com.example.app", 0755), 0);
+    CHECK_EQ(make_dir(base, 0755), 0);
+    make_file(file, "private");
+    CHECK_EQ(symlink_at(file, "/data/alias"), 0);
+    int64_t dirfd = open_path(base, KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    CHECK(dirfd >= 0);
+
+    KernelPidTable *records = calloc(1, sizeof(*records));
+    if (!records) abort();
+    KernelProcessTable processes;
+    kernel_ptable_format(records);
+    kernel_ptable_attach(&processes, records, NULL, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&processes, 42, 0, 17, 0, 0, "/bin/app"), 42);
+    records->flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
+    records->darwin_sandbox_schema = DARWIN_SANDBOX_MACOS_25A362;
+    kernel_ptable_set_darwin_platform(&processes, 42, 1);
+    CHECK_EQ(kernel_ptable_register_darwin_container(&processes, 42, 0, base), 0);
+    KernelLeaseTable leases = {0};
+    kernel_lease_format(&leases);
+    instance.leases = &leases;
+    instance.processes = &processes;
+    process.pid = 42;
+    kernel_current = &task;
+    CHECK_EQ(open_path(file, KOPEN_RDONLY, 0), -LINUX_EPERM);
+    CHECK_EQ(open_path("/data/alias", KOPEN_RDONLY, 0), -LINUX_EPERM);
+    CHECK_EQ(open_at(dirfd, "value", KOPEN_RDONLY, 0), -LINUX_EPERM);
+    CHECK_EQ(rename_at("/Users/test/Library/Containers/com.example.app", "/Users/test/moved", 0), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_add_process(&processes, 43, 42, 17, 0, 0, "/bin/issuer"), 43);
+    kernel_ptable_finish_darwin_exec(&processes, 43, 0, NULL, 0, NULL, 0, NULL, "com.apple.secinitd", NULL, 0, 0);
+    kernel_ptable_set_darwin_platform(&processes, 43, 1);
+    kernel_ptable_finish_darwin_exec(&processes, 42, 0, NULL, 0, NULL, 0, NULL, "com.example.app", NULL, 0, 0);
+    kernel_ptable_set_darwin_platform(&processes, 42, 1);
+    KernelPidRecord target;
+    CHECK_EQ(kernel_ptable_get(&processes, 42, &target), 0);
+    static const char token[KERNEL_DARWIN_CONTAINER_TOKEN] = "0123456789abcdef0123456789abcdef";
+    CHECK_EQ(kernel_ptable_issue_darwin_container(&processes, 43, 42, kernel_darwin_process_version(&target),
+                                                 base, token), 0);
+    CHECK_EQ(open_path(file, KOPEN_RDONLY, 0), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_consume_darwin_container(&processes, 42, token, 100), 0);
+    int64_t fd = open_path("/data/alias", KOPEN_RDONLY, 0);
+    CHECK(fd >= 0);
+    if (fd >= 0) close_fd(fd);
+    CHECK_EQ(kernel_ptable_release_darwin_container(&processes, 42, 100), 0);
+    CHECK_EQ(open_at(dirfd, "value", KOPEN_RDONLY, 0), -LINUX_EPERM);
+    kernel_current = NULL;
+    instance.processes = NULL;
+    instance.leases = NULL;
+    free(records);
+    close_fd(dirfd);
+}
+
 int main(void) {
     setup();
     test_links_across_mounts();
@@ -411,6 +470,7 @@ int main(void) {
     test_magic_links();
     test_shared_calls();
     test_whole_paths();
+    test_container_resolution();
     guest_fd_table_close_all(&table);
     return check_result();
 }

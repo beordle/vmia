@@ -879,6 +879,10 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
         out->trailing_slash = length && path[length - 1] == '/';
         error = walk_path(at, path, flags, &out->trailing_slash);
     }
+    // All components, including symlinks and dirfd-relative names, now have a guest path.
+    if (!error && task && task->process)
+        error = kernel_ptable_darwin_container_access(kernel_cred_table(task->process), task->process->pid,
+                                                      kernel_task_cred(task)->euid, at->absolute);
     if (!error) {
         out->mount = at->mount;
         out->node = at->here.node;
@@ -926,14 +930,19 @@ void kernel_path_changed(const KernelPath *path) {
     else kernel_dcache_changed(journal, mount, path->id, path->rest);
 }
 
-int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t cap) {
+int kernel_files_directory_info(KernelFiles *files, int fd, char *out, size_t cap, KernelStat *status) {
     const KernelMount *mount;
     KernelFsNode node;
     int error = directory_of(files, fd, &mount, &node);
     if (error) return error;
     error = absolute_path(mount, node, out, cap);
+    if (!error && status) error = mount->ops->stat(mount->fs, node, "", 1, status);
     release_node(mount, node);
     return error;
+}
+
+int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t cap) {
+    return kernel_files_directory_info(files, fd, out, cap, NULL);
 }
 
 int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsNode node, int owned) {
