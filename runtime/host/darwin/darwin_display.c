@@ -245,13 +245,14 @@ static int present_instance_frame(InstanceDisplay *viewer, int file, const Darwi
     HostDisplayHal *hal = &viewer->hal;
     if (first) atomic_store(&viewer->extent, frame->width | ((uint64_t)frame->height << 32));
     if (first && hal->win_create(hal->ctx, 1, (int32_t)frame->width, (int32_t)frame->height,
-                                "VMIA macOS", 0, (HostPopupPlacement){0},
+                                "VMIA", 0, (HostPopupPlacement){0},
                                 (HostWindowPolicy){.native_resize = 1})) {
         munmap((void *)view, size);
         return EIO;
     }
     hal->win_present_argb(hal->ctx, 1, view + frame->pixel_offset, (int32_t)frame->width, (int32_t)frame->height,
                           (int32_t)frame->stride, 1, 0);
+    if (first) fprintf(stderr, "vmia: display: first frame %ux%u\n", frame->width, frame->height);
     munmap((void *)view, size);
     return 0;
 }
