@@ -78,6 +78,8 @@ typedef struct {
     uint32_t packets_used; // never used beyond
     uint32_t next_port;   // the last port autobind handed out
     uint32_t nflog_families;
+    // Per-family eth0 neighbour parameters. No host ARP or ND table is exposed.
+    struct { _Atomic int32_t retrans_ms, ucast_solicit; } uplink_neigh[2];
     _Atomic uint32_t uplink_disable_ipv6;
     _Atomic int32_t uplink_use_tempaddr;
     _Atomic uint32_t uplink_unassigned; // zero at instance creation: the configured IPv4 address is present

@@ -16,11 +16,15 @@ def check(vm, tmp):
     run = [vm, "run", "--root", str(root) + ":immutable"]
     hv = [*run, "--engine", "hv", "--debug", "aarch64-4k", "/accounting"]
     cflags = ["-O2", "-Wall", "-Wextra", "-Werror"]
-    for fixture in ("android/accounting.c", "android/xtables.c", "net/uplink.c", "net/routing.c"):
+    for fixture in ("android/accounting.c", "android/xtables.c", "net/uplink.c", "net/routing.c",
+                    "net/tcp_memory.c", "linux/inet_local.c", "elf-runtime/fixtures/tcp_connect_state.c",
+                    "elf-runtime/fixtures/tcp_inq.c", "elf-runtime/fixtures/tcp_queued_bytes.c",
+                    "elf-runtime/fixtures/tcp_recvmmsg.c", "elf-runtime/fixtures/tcp_timestamp.c"):
         binary = Path(fixture).stem
-        subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", *cflags,
+        subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", *cflags, "-UNDEBUG",
                         tests / fixture, "-o", root / binary], check=True)
-        subprocess.run([*hv[:-1], "/" + binary], check=True, env=env, timeout=30)
+        args = ["all"] if binary == "inet_local" else []
+        subprocess.run([*hv[:-1], "/" + binary, *args], check=True, env=env, timeout=90)
     subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", *cflags,
                     tests / "linux/scope.c", "-o", root / "scope"], check=True)
     subprocess.run([*hv[:-1], "/scope", "--inet-rights"], check=True, env=env, timeout=60)

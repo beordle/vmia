@@ -236,10 +236,14 @@ static const struct {
 _Static_assert(KERNEL_PID_MAX == 32768, "/proc/sys/kernel/pid_max shows KERNEL_PID_MAX");
 
 enum { SYSCTL_MMAP_RND, SYSCTL_MMAP_COMPAT, SYSCTL_KPTR_RESTRICT,
-       SYSCTL_DISABLE_IPV6, SYSCTL_USE_TEMPADDR, SYSCTL_LIMIT };
+       SYSCTL_DISABLE_IPV6, SYSCTL_USE_TEMPADDR, SYSCTL_TCP_RMEM, SYSCTL_TCP_WMEM,
+       SYSCTL_ARP_RETRANS, SYSCTL_ARP_UCAST, SYSCTL_ND_RETRANS, SYSCTL_ND_UCAST, SYSCTL_LIMIT };
 static const char *const sysctl_names[SYSCTL_LIMIT] = {
     "sys/vm/mmap_rnd_bits", "sys/vm/mmap_rnd_compat_bits", "sys/kernel/kptr_restrict",
     "sys/net/ipv6/conf/eth0/disable_ipv6", "sys/net/ipv6/conf/eth0/use_tempaddr",
+    "sys/net/ipv4/tcp_rmem", "sys/net/ipv4/tcp_wmem",
+    "sys/net/ipv4/neigh/eth0/retrans_time_ms", "sys/net/ipv4/neigh/eth0/ucast_solicit",
+    "sys/net/ipv6/neigh/eth0/retrans_time_ms", "sys/net/ipv6/neigh/eth0/ucast_solicit",
 };
 
 typedef struct {
@@ -252,6 +256,8 @@ static int proc_sysctl_find(const KernelProcFs *fs, const char *path) {
     if (!fs->instance) return -1;
     for (int i = 0; i < SYSCTL_LIMIT; ++i) {
         if (strcmp(path, sysctl_names[i])) continue;
+        if (i == SYSCTL_TCP_RMEM || i == SYSCTL_TCP_WMEM)
+            return fs->instance->unix_sockets && fs->instance->unix_sockets->area ? i : -1;
         if (i >= SYSCTL_DISABLE_IPV6) return fs->instance->netlink ? i : -1;
         return fs->memory && fs->memory->window && fs->memory->window->subpages &&
                fs->instance->mmap_rnd_bits ? i : -1;
@@ -268,7 +274,20 @@ static int proc_sysctl_stat(void *object, KernelStat *out) {
     return 0;
 }
 
+static _Atomic int32_t *proc_neighbor_parameter(const ProcSysctl *file) {
+    KernelNetlinkShared *table = file->instance->netlink;
+    switch (file->setting) {
+    case SYSCTL_ARP_RETRANS: return &table->uplink_neigh[0].retrans_ms;
+    case SYSCTL_ARP_UCAST: return &table->uplink_neigh[0].ucast_solicit;
+    case SYSCTL_ND_RETRANS: return &table->uplink_neigh[1].retrans_ms;
+    case SYSCTL_ND_UCAST: return &table->uplink_neigh[1].ucast_solicit;
+    default: return NULL;
+    }
+}
+
 static int32_t proc_sysctl_get(const ProcSysctl *file) {
+    _Atomic int32_t *neighbor = proc_neighbor_parameter(file);
+    if (neighbor) return atomic_load(neighbor);
     switch (file->setting) {
     case SYSCTL_DISABLE_IPV6: return atomic_load(&file->instance->netlink->uplink_disable_ipv6);
     case SYSCTL_USE_TEMPADDR: return atomic_load(&file->instance->netlink->uplink_use_tempaddr);
@@ -283,12 +302,55 @@ static int32_t proc_sysctl_get(const ProcSysctl *file) {
     }
 }
 
+static _Atomic uint32_t *tcp_vector(const ProcSysctl *file) {
+    if (file->setting == SYSCTL_TCP_RMEM) return file->instance->unix_sockets->area->tcp_rmem;
+    if (file->setting == SYSCTL_TCP_WMEM) return file->instance->unix_sockets->area->tcp_wmem;
+    return NULL;
+}
+
+// proc_dointvec_minmax with SYSCTL_ONE. A short vector replaces its prefix. Values
+// before an invalid token are already committed, as in Linux's per-integer conversion.
+static int64_t tcp_vector_write(ProcSysctl *file, _Atomic uint32_t *values, const char *buf, size_t len) {
+    if (file->position) {
+        file->position += len;
+        return (int64_t)len;
+    }
+    size_t pos = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        while (pos < len && isspace((unsigned char)buf[pos])) ++pos;
+        if (pos == len) {
+            if (!i) return -LINUX_EINVAL;
+            break;
+        }
+        char token[22];
+        size_t start = pos;
+        while (pos < len && !isspace((unsigned char)buf[pos])) {
+            if (pos - start == sizeof(token) - 1) return -LINUX_EINVAL;
+            token[pos - start] = buf[pos];
+            ++pos;
+        }
+        token[pos - start] = 0;
+        if (!isdigit((unsigned char)token[0])) return -LINUX_EINVAL;
+        char *end;
+        unsigned long n = strtoul(token, &end, 0);
+        if (end != token + (pos - start) || !n || n > INT32_MAX) return -LINUX_EINVAL;
+        atomic_store(values + i, (uint32_t)n);
+    }
+    while (pos < len && isspace((unsigned char)buf[pos])) ++pos;
+    file->position = pos;
+    return (int64_t)pos;
+}
+
 static int64_t proc_sysctl_read(void *object, void *buffer, size_t length, unsigned flags) {
     (void)flags;
     ProcSysctl *file = object;
     if ((file->flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EBADF;
-    char value[16];
-    size_t size = (size_t)snprintf(value, sizeof(value), "%d\n", proc_sysctl_get(file));
+    char value[40];
+    _Atomic uint32_t *v = tcp_vector(file);
+    if (v && file->position) return 0;
+    size_t size = v ? (size_t)snprintf(value, sizeof(value), "%u\t%u\t%u\n",
+                                       atomic_load(v), atomic_load(v + 1), atomic_load(v + 2))
+                    : (size_t)snprintf(value, sizeof(value), "%d\n", proc_sysctl_get(file));
     if (file->position >= size) return 0;
     if (length > size - file->position) length = size - file->position;
     memcpy(buffer, value + file->position, length);
@@ -303,6 +365,8 @@ static int64_t proc_sysctl_write(void *object, const void *bytes, size_t length,
     int capability = file->setting >= SYSCTL_DISABLE_IPV6 ? KERNEL_CAP_NET_ADMIN : KERNEL_CAP_SYS_ADMIN;
     if (!kernel_cred_capable(kernel_cred_current(), capability)) return -LINUX_EPERM;
     if (!length) return 0;
+    _Atomic uint32_t *v = tcp_vector(file);
+    if (v) return tcp_vector_write(file, v, bytes, length);
     char value[16];
     if (file->position || length >= sizeof(value)) return -LINUX_EINVAL;
     memcpy(value, bytes, length);
@@ -312,7 +376,11 @@ static int64_t proc_sysctl_write(void *object, const void *bytes, size_t length,
     if (end == value || number < INT32_MIN || number > INT32_MAX) return -LINUX_EINVAL;
     end += strspn(end, " \t\r\n");
     if (end != value + length) return -LINUX_EINVAL;
-    if (file->setting == SYSCTL_DISABLE_IPV6) {
+    _Atomic int32_t *neighbor = proc_neighbor_parameter(file);
+    if (neighbor) {
+        if (number < 0) return -LINUX_EINVAL;
+        atomic_store(neighbor, (int32_t)number);
+    } else if (file->setting == SYSCTL_DISABLE_IPV6) {
         if (number != 0 && number != 1) return -LINUX_EINVAL;
         atomic_store(&file->instance->netlink->uplink_disable_ipv6, (uint32_t)number);
     } else if (file->setting == SYSCTL_USE_TEMPADDR) {

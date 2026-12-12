@@ -83,6 +83,11 @@ static int sysctl(const char *name, const char *value, const char *expected, int
 }
 
 int main(void) {
+    CHECK(!sysctl("/proc/sys/net/ipv4/neigh/eth0/retrans_time_ms", "750", "750\n", 0));
+    CHECK(!sysctl("/proc/sys/net/ipv6/neigh/eth0/retrans_time_ms", "500", "500\n", 0));
+    CHECK(!sysctl("/proc/sys/net/ipv4/neigh/eth0/retrans_time_ms", "-1", "750\n", EINVAL));
+    CHECK(!sysctl("/proc/sys/net/ipv4/neigh/eth0/ucast_solicit", "0", "0\n", 0));
+    CHECK(!sysctl("/proc/sys/net/ipv6/neigh/eth0/ucast_solicit", "-1", "3\n", EINVAL));
     CHECK(!sysctl(CONF "use_tempaddr", "2", "2\n", 0));
     CHECK(!sysctl(CONF "use_tempaddr", "-1\n", "-1\n", 0));
     CHECK(!sysctl(CONF "disable_ipv6", "1", "1\n", 0));

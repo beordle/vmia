@@ -86,6 +86,11 @@ static int ipv6_reference(const struct rule *rule) {
 int main(void) {
     int fd = socket(AF_INET, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_RAW);
     CHECK(fd >= 0);
+    struct ipt_getinfo raw = {.name = "raw"};
+    socklen_t rlen = sizeof(raw);
+    CHECK(!getsockopt(fd, IPPROTO_IP, IPT_SO_GET_INFO, &raw, &rlen));
+    CHECK(raw.valid_hooks == 9 && raw.num_entries == 3);
+    CHECK(raw.hook_entry[NF_INET_PRE_ROUTING] == 0 && raw.hook_entry[NF_INET_LOCAL_OUT] > 0);
     struct ipt_getinfo mangle = {.name = "mangle"};
     socklen_t mlen = sizeof(mangle);
     CHECK(!getsockopt(fd, IPPROTO_IP, IPT_SO_GET_INFO, &mangle, &mlen));
@@ -156,6 +161,16 @@ int main(void) {
     CHECK(!setsockopt(tx, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)));
     CHECK(sendto(tx, "hello", 5, 0, (void *)&addr, sizeof(addr)) == 5);
     CHECK(remaining() == 4);
+    size_t rawsize = sizeof(struct ipt_get_entries) + raw.size;
+    struct ipt_get_entries *rawtable = calloc(1, rawsize);
+    CHECK(rawtable);
+    strcpy(rawtable->name, "raw");
+    rawtable->size = raw.size;
+    rlen = rawsize;
+    CHECK(!getsockopt(fd, IPPROTO_IP, IPT_SO_GET_ENTRIES, rawtable, &rlen));
+    struct ipt_entry *output = (void *)((char *)rawtable->entrytable + raw.hook_entry[NF_INET_LOCAL_OUT]);
+    CHECK(output->counters.pcnt == 2 && output->counters.bcnt == 6);
+
     CHECK(!ipv6_reference(&rule) && remaining() == 4);
     int tx6 = socket(AF_INET6, SOCK_DGRAM, 0);
     struct sockaddr_in6 to6 = {.sin6_family = AF_INET6, .sin6_port = htons(9000), .sin6_addr = IN6ADDR_LOOPBACK_INIT};
@@ -190,6 +205,9 @@ int main(void) {
     message.msg_controllen = sizeof(control);
     CHECK(recvmsg(events, &message, 0) == 208 && message.msg_controllen == sizeof(control));
     CHECK(!listener.nl_pid && listener.nl_groups == 1 && ((struct nlmsghdr *)event)->nlmsg_type == 112);
+    uint32_t hook;
+    memcpy(&hook, event + NLMSG_HDRLEN + 24, sizeof(hook));
+    CHECK(hook == NF_INET_LOCAL_OUT);
     CHECK(!strcmp((char *)event + 16 + 44, "lo") && !strcmp((char *)event + 16 + 72, "testBytes"));
     CHECK(sendto(tx, "x", 1, 0, (void *)&addr, sizeof(addr)) == 1 && remaining() == 0);
     CHECK(recv(events, event, sizeof(event), MSG_DONTWAIT) == -1 && errno == EAGAIN);
@@ -222,6 +240,36 @@ int main(void) {
     memcpy(dst + offset + sizeof(rule), src + offset, info.size - offset);
     CHECK(!setsockopt(fd, IPPROTO_IP, IPT_SO_SET_REPLACE, set, size));
     CHECK(write(q, "7", 1) < 0 && errno == ENOENT && remaining() == 9);
+    // Share the live filter quota with raw PREROUTING. The notification must
+    // retain the hook that consumed it even after traversal advances to INPUT.
+    strcpy(set->name, raw.name);
+    set->valid_hooks = raw.valid_hooks;
+    set->num_counters = raw.num_entries;
+    set->num_entries = raw.num_entries + 1;
+    set->size = raw.size + sizeof(rule);
+    memcpy(set->hook_entry, raw.hook_entry, sizeof(raw.hook_entry));
+    memcpy(set->underflow, raw.underflow, sizeof(raw.underflow));
+    set->underflow[NF_INET_PRE_ROUTING] += sizeof(rule);
+    set->hook_entry[NF_INET_LOCAL_OUT] += sizeof(rule);
+    set->underflow[NF_INET_LOCAL_OUT] += sizeof(rule);
+    rule.target.verdict = sizeof(rule);
+    rule.mark = 0;
+    rule.quota = 100;
+    memcpy(dst, &rule, sizeof(rule));
+    memcpy(dst + sizeof(rule), rawtable->entrytable, raw.size);
+    free(rawtable);
+    CHECK(!setsockopt(fd, IPPROTO_IP, IPT_SO_SET_REPLACE, set, sizeof(*set) + set->size));
+    CHECK(remaining() == 9);
+    int rx = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(rx >= 0 && !bind(rx, (void *)&addr, sizeof(addr)));
+    mark = 0;
+    CHECK(!setsockopt(tx, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)));
+    CHECK(sendto(tx, "0123456789", 10, 0, (void *)&addr, sizeof(addr)) == 10);
+    CHECK(recv(rx, event, sizeof(event), MSG_DONTWAIT) == 10 && remaining() == 0);
+    CHECK(recv(events, event, sizeof(event), MSG_DONTWAIT) == 208);
+    memcpy(&hook, event + NLMSG_HDRLEN + 24, sizeof(hook));
+    CHECK(hook == NF_INET_PRE_ROUTING && !strcmp((char *)event + NLMSG_HDRLEN + 28, "lo"));
+    close(rx);
     CHECK(!setuid(10001));
     CHECK(socket(AF_INET, SOCK_RAW, IPPROTO_RAW) < 0 && errno == EPERM);
     len = sizeof(info);

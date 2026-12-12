@@ -140,16 +140,26 @@ When Darwin processes FIN and the subsequent reset between observations, core ca
 see only the reset. The gVisor close-then-send cases can return `ECONNRESET` in that
 window.
 
+Each instance stores `tcp_rmem` and `tcp_wmem` in its shared transport area.
+Writes to the IPv4 sysctl files update positive integers in order. A short write
+updates a prefix and a bad field leaves prior successful fields in place.
+New TCP sockets of either family sample the middle value. The [local transport](38-loopback.md)
+uses the last value to cap automatic growth. Explicit buffer options lock their
+respective directions. The first value is retained for readback. The pool does
+not implement Linux memory pressure reclamation. Host TCP providers manage their
+own native queues.
+
 TCP `FIONREAD` uses the file ioctl path and reports the native receive queue size without
 consuming bytes. Core supplies the Linux integer ABI, rejects listeners, and keeps SOCKS5
 handshake bytes private.
 
 `TCP_INQ` belongs to the shared open description and is inherited by accepted connections.
 After each successful `recvmsg` entry, core emits the Linux `TCP_CM_INQ` control message from
-the host's queued byte count and the observed peer FIN. Peeking leaves the queue intact,
+the local or native queued byte count and the observed peer FIN. Peeking leaves the queue intact,
 and a known FIN adds one to the hint. The control message follows the guest's buffer length
 and reports truncation independently of data delivery.
 
+The local transport timestamps coalesced stream data at enqueue when requested.
 The Linux host can supply a TCP receive timestamp through its native `recvmsg` control
 message. Core records the guest timestamp option on the open description, carries the
 last timestamp across partial reads, and writes the guest timestamp before `TCP_CM_INQ`.
@@ -272,7 +282,7 @@ links are lo0 and en0, matching the Darwin device names. The response contains
 host interfaces or multicast memberships.
 
 The Linux 64-bit xtables adapter in `core/net/xtables.c` consumes the same successful
-transfers. Each instance owns separate IPv4 and IPv6 `filter` and `mangle` tables and one pool of 64
+transfers. Each instance owns separate IPv4 and IPv6 `raw`, `filter` and `mangle` tables and one pool of 64
 named quotas. The control socket requires CAP_NET_RAW and table operations check
 CAP_NET_ADMIN in the initial user namespace. All access stays inside the instance. There
 is no host raw socket or host firewall access. The control descriptor is process-local.
@@ -290,14 +300,15 @@ is no host raw socket or host firewall access. The control descriptor is process
   passes marks to host sockets or selects host routing tables.
   The adapter handles chain calls, RETURN, ACCEPT, owner UID and socket existence, local
   marks, absence of IPsec and named quota2 matches. The transport has no forwarding
-  path, so FORWARD receives no transfers. Receive traverses mangle PREROUTING and
-  INPUT then filter INPUT. Send traverses mangle OUTPUT, filter OUTPUT and mangle
+  path, so FORWARD receives no transfers. Receive traverses raw PREROUTING,
+  mangle PREROUTING, mangle INPUT and filter INPUT. Send traverses raw OUTPUT,
+  mangle OUTPUT, filter OUTPUT and mangle
   POSTROUTING. Marks carry across these hooks for accounting. There is no second
-  route lookup after a MARK at transfer commit. DROP, NAT and raw remain unsupported.
-* A quota stays live across table replacement while either family still references it.
+  route lookup after a MARK at transfer commit. DROP, REJECT, connection tracking and NAT remain unsupported.
+* A quota stays live across table replacement while any family or table still references it.
   The last reference removes `/proc/net/xt_quota/NAME`. A stale descriptor cannot modify
   a new quota of the same name. Crossing zero sends one legacy ULOG notification on
-  NETLINK_NFLOG group 1 after releasing the table lock. Netlink SO_PASSCRED delivers
+  NETLINK_NFLOG group 1 after releasing the table lock, with the hook that exhausted the quota. Netlink SO_PASSCRED delivers
   SCM_CREDENTIALS on recvmsg, including for these kernel-originated notifications.
 
 Run `python3 -B tests/net/accounting.py /path/to/vmia` on Apple Silicon (check I). It
@@ -981,6 +992,10 @@ The Linux uplink has instance-local IPv6 controls at
 uplink prevents new IPv6 connections through it and leaves loopback intact. The
 temporary-address preference is retained. The virtual network advertises no SLAAC
 prefix, so changing this preference cannot create global IPv6 addresses.
+Each family also stores independent `retrans_time_ms` and `ucast_solicit` settings
+under `/proc/sys/net/{ipv4,ipv6}/neigh/eth0`. Defaults are 1000 ms and 3 probes.
+The socket uplink has no link-layer neighbor discovery, so the settings do not
+trigger ARP or ND packets or change host network settings.
 
 Socket addresses follow it. A socket bound to `10.0.2.15` is in the instance's loopback network
 (above): its host socket is on the host's loopback, and only the instance and published ports

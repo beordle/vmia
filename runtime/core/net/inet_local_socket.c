@@ -16,7 +16,6 @@
 enum {
     LINUX_MSG_OOB = 0x1, LINUX_MSG_PEEK = 0x2, LINUX_MSG_TRUNC = 0x20, LINUX_MSG_DONTWAIT = 0x40,
     LINUX_MSG_WAITALL = 0x100, LINUX_MSG_ERRQUEUE = 0x2000, LINUX_MSG_NOSIGNAL = 0x4000,
-    LINUX_SOL_TCP = 6, LINUX_TCP_CM_INQ = 36,
     VECTORS = 64, // host pieces of one try
 };
 
@@ -174,6 +173,11 @@ static int64_t try_receive(void *context, uint32_t *wait) {
         int64_t result = kernel_inet_local_receive(receiving->file->view, receiving->file->ref, host, count, total,
                                                    flags, &reading);
         receiving->peeked = reading.peeked;
+        if (result >= 0 && receiving->data->metadata) {
+            KernelInetReading *metadata = receiving->data->metadata;
+            if (result) metadata->arrival_ns = reading.arrival_ns;
+            metadata->inq = reading.inq;
+        }
         if (result == -LINUX_EAGAIN)
             return receiving->done >= receiving->target && receiving->done ? (int64_t)receiving->done : -LINUX_EAGAIN;
         if (result < 0) return receiving->done ? (int64_t)receiving->done : result;
@@ -252,7 +256,7 @@ int64_t kernel_inet_local_file_sendmsg(KernelInetLocalFile *file, const struct G
 }
 
 int64_t kernel_inet_local_file_recvmsg(KernelInetLocalFile *file, const struct GuestSockets *sockets, uint64_t address,
-                                       unsigned flags, const KernelInetLocalWait *how, int inq) {
+                                       unsigned flags, const KernelInetLocalWait *how, int inq, unsigned timestamp) {
     GuestSocketMessage message;
     if (guest_copy_in(sockets->memory, address, &message, sizeof(message))) return -LINUX_EFAULT;
     GuestIOVec *vectors;
@@ -261,31 +265,23 @@ int64_t kernel_inet_local_file_recvmsg(KernelInetLocalFile *file, const struct G
     if (error) return error;
     KernelInetLocalData data = {.memory = sockets->memory, .vectors = vectors, .count = (size_t)message.vector_count,
                                 .total = total};
+    KernelInetReading metadata = {0};
+    data.metadata = &metadata;
     int64_t result = kernel_inet_local_file_receive(file, &data, flags, how);
     kernel_call_free(vectors);
     if (result < 0) return result;
     uint32_t out_flags = flags & LINUX_MSG_OOB ? LINUX_MSG_OOB : 0;
-    uint64_t control_used = 0;
-    if (inq) {
-        // TCP_CM_INQ: what is left to read.
-        int64_t left = 0;
-        kernel_inet_local_get(file->view, file->ref, KERNEL_INET_OPTION_INQ, &left);
-        struct {
-            uint64_t length;
-            int32_t level, type;
-            int32_t value;
-            uint32_t padding;
-        } cmsg = {20, LINUX_SOL_TCP, LINUX_TCP_CM_INQ, (int32_t)left, 0};
-        if (message.control_length < 20) out_flags |= 0x8; // MSG_CTRUNC
-        else {
-            control_used = message.control_length < sizeof(cmsg) ? 20 : sizeof(cmsg);
-            if (guest_copy_out(sockets->memory, message.control, &cmsg, (size_t)control_used)) return -LINUX_EFAULT;
-        }
+    SocketReceiveTimestamp stamp = {0};
+    if (metadata.arrival_ns && timestamp) {
+        stamp.option = timestamp;
+        stamp.value.sec = metadata.arrival_ns / 1000000000;
+        stamp.value.nsec = metadata.arrival_ns % 1000000000;
     }
+    guest_socket_receive_control(sockets, &message, out_flags, stamp, inq ? metadata.inq : -1);
     uint32_t none = 0;
     if (guest_copy_out(sockets->memory, address + offsetof(GuestSocketMessage, name_length), &none, sizeof(none)) ||
-        guest_copy_out(sockets->memory, address + offsetof(GuestSocketMessage, control_length), &control_used, 8) ||
-        guest_copy_out(sockets->memory, address + offsetof(GuestSocketMessage, flags), &out_flags, 4))
+        guest_copy_out(sockets->memory, address + offsetof(GuestSocketMessage, control_length), &message.control_length, 8) ||
+        guest_copy_out(sockets->memory, address + offsetof(GuestSocketMessage, flags), &message.flags, 4))
         return -LINUX_EFAULT;
     return result;
 }
