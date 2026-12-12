@@ -228,7 +228,10 @@ already moved. A guest signal interrupts a timed call even with `SA_RESTART`.
 ## Socket accounting
 
 `core/net/accounting.h` defines the shared counters. Every instance starts empty. A socket
-description keeps its creator's filesystem UID and a reference to an optional account tag.
+description starts with its creator's filesystem UID and an optional account tag.
+After the usual ownership checks, fchown updates the shared socket's UID and GID.
+The new UID drives rule selection and untagged accounting. An explicit tag retains
+its own UID.
 Duplicate descriptors and holders in another process share the binding. Closing a socket
 does not discard accumulated traffic. Consumers call `kernel_net_snapshot` to copy the two
 interface totals and, optionally, the active UID and tag rows. Formatting and guest memory
@@ -269,7 +272,7 @@ links are lo0 and en0, matching the Darwin device names. The response contains
 host interfaces or multicast memberships.
 
 The Linux 64-bit xtables adapter in `core/net/xtables.c` consumes the same successful
-transfers. Each instance owns separate IPv4 and IPv6 `filter` tables and one pool of 64
+transfers. Each instance owns separate IPv4 and IPv6 `filter` and `mangle` tables and one pool of 64
 named quotas. The control socket requires CAP_NET_RAW and table operations check
 CAP_NET_ADMIN in the initial user namespace. All access stays inside the instance. There
 is no host raw socket or host firewall access. The control descriptor is process-local.
@@ -287,7 +290,10 @@ is no host raw socket or host firewall access. The control descriptor is process
   passes marks to host sockets or selects host routing tables.
   The adapter handles chain calls, RETURN, ACCEPT, owner UID and socket existence, local
   marks, absence of IPsec and named quota2 matches. The transport has no forwarding
-  path, so FORWARD receives no transfers. No DROP, NAT, raw or mangle support is implied.
+  path, so FORWARD receives no transfers. Receive traverses mangle PREROUTING and
+  INPUT then filter INPUT. Send traverses mangle OUTPUT, filter OUTPUT and mangle
+  POSTROUTING. Marks carry across these hooks for accounting. There is no second
+  route lookup after a MARK at transfer commit. DROP, NAT and raw remain unsupported.
 * A quota stays live across table replacement while either family still references it.
   The last reference removes `/proc/net/xt_quota/NAME`. A stale descriptor cannot modify
   a new quota of the same name. Crossing zero sends one legacy ULOG notification on
@@ -987,6 +993,47 @@ query to them is an ordinary message to port 53, which reaches `KernelEgress.dns
 left alone, is routed like any other. A guest that names a loopback name server reaches it too, and
 the hook sees that query before the instance's loopback does; left alone, it goes to the instance's
 socket on that port, or is dropped when there is none.
+
+## Policy routing
+
+Each instance has its own Linux routing policy database and forwarding tables in
+`KernelNetlinkShared`. The netlink table lock serializes rule edits, route edits,
+address changes, lookups and dumps. The tables contain guest interface indices and
+addresses. No operation installs a host route, changes a host mark or opens a host
+netlink socket. Once a guest route permits unicast, the existing transport and
+egress policy decide how to reach that destination.
+
+* `core/net/netlink.c` accepts a connection to kernel port zero and assigns the local
+  port at connect time. A gathered writev carries one request. Rule and route
+  mutations require CAP_NET_ADMIN. Validate attributes and interface indices before
+  changing state. Respond with a sequenced NLMSG_ERROR for errors or requested
+  acknowledgments, and notify subscribers to the corresponding route or rule group.
+  RTM_GETRULE and RTM_GETROUTE dumps support both IP families. A single route query
+  looks up a flow. The table attribute carries all 32 bits even for IDs over 255.
+  `/proc/net/route` reports only IPv4 routes in the main table.
+* `core/net/routing.c` starts with local and main lookups and the IPv4 default-table
+  rule. Rules run in increasing priority order. Equal priorities retain insertion
+  order. Selectors include source and destination prefixes, masked mark, socket UID
+  range, input and output device names and inversion. Locally generated traffic
+  has input device lo. SO_BINDTODEVICE supplies an explicit output interface.
+* A table selects the longest matching prefix then the lowest metric. An absent
+  route or a throw continues to the next rule. Prohibit returns EACCES, blackhole
+  returns EINVAL and an unreachable rule or exhausted search returns ENETUNREACH.
+  An unreachable route returns EHOSTUNREACH. See [ip-rule(8)](https://man7.org/linux/man-pages/man8/ip-rule.8.html)
+  and [ip-route(8)](https://man7.org/linux/man-pages/man8/ip-route.8.html).
+* TCP connect and unicast UDP check guest policy, including the path to the DNS
+  hook. A UDP connect to destination port zero selects a route, local address and
+  ephemeral port without making a native connection. It leaves getpeername reporting
+  ENOTCONN. This matters on hosts that reject port zero.
+
+The model targets local traffic on one configured uplink. There are 128 rule slots
+and 128 route slots across both families, with room reserved for lease renewal.
+The transport supports a direct uplink or the configured IPv4 gateway. Multipath,
+arbitrary gateways, forwarding, XFRM, rule jumps, port selectors and checkpointing
+of policy changes are outside this implementation. Established streams retain their
+transport. `tests/net/routing.c` runs under Apple Silicon HV in check I. It uses a
+disposable instance and needs no external traffic. The privileged test has not
+been compared with a native Linux network namespace on this host.
 
 ## Snapshots and restore
 

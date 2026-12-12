@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { XT_INPUT = 1, XT_FORWARD = 2, XT_OUTPUT = 3, XT_FILTER = 14, XT_HEADER = 32,
+enum { XT_INPUT = 1, XT_FORWARD = 2, XT_OUTPUT = 3, XT_FILTER = 14, XT_MANGLE = 31, XT_HEADER = 32,
        XT_ACCEPT = -2, XT_RETURN = -5, XT_STACK = 32, XT_STEPS = KXT_RULES * XT_STACK };
 typedef struct { uint64_t packets, bytes; } Counters;
 // ipt_replace places count and size *before* the two hook arrays, unlike ipt_getinfo.
@@ -43,18 +43,20 @@ static KernelXtState *lock(Instance *i) {
 }
 static void unlock(KernelXtState *xt) { kernel_ptable_unlock_word(&xt->lock); }
 
-// An empty filter consists of the three unconditional policies and the terminal ERROR entry.
-static KernelXtFilter *initial(KernelXtState *xt, unsigned v6) {
-    KernelXtFilter *f = &xt->filter[v6];
+// One unconditional policy per valid hook, followed by the terminal ERROR entry.
+static KernelXtFilter *initial(KernelXtState *xt, unsigned v6, int mangle) {
+    KernelXtFilter *f = mangle ? &xt->mangle[v6] : &xt->filter[v6];
     if (f->info.count) return f;
-    KernelXtInfo info = {.name = "filter", .hooks = XT_FILTER, .count = 4};
-    for (unsigned hook = XT_INPUT; hook <= 4; hook++) {
+    KernelXtInfo info = {.hooks = mangle ? XT_MANGLE : XT_FILTER, .count = mangle ? 6 : 4};
+    strcpy(info.name, mangle ? "mangle" : "filter");
+    unsigned end = mangle ? 5 : 4;
+    for (unsigned hook = mangle ? 0 : XT_INPUT; hook <= end; hook++) {
         uint8_t *e = f->bytes + info.size;
-        uint16_t off = (uint16_t)header(v6), length = off + (hook == 4 ? 64 : 40);
+        uint16_t off = (uint16_t)header(v6), length = off + (hook == end ? 64 : 40);
         memcpy(e + offsets(v6), &off, 2);
         memcpy(e + offsets(v6) + 2, &length, 2);
         Extension t = {.size = (uint16_t)(length - off)};
-        if (hook == 4) {
+        if (hook == end) {
             strcpy(t.name, "ERROR");
             memcpy(e + off + XT_HEADER, "ERROR", 6);
         } else {
@@ -141,7 +143,9 @@ static int check_paths(const KernelXtFilter *f, unsigned v6, Rule *rules) {
 
 static int validate(KernelXtFilter *f, unsigned v6) {
     const KernelXtInfo *info = &f->info;
-    if (info->hooks != XT_FILTER || info->count < 4 || info->count > KXT_RULES) return -LINUX_EINVAL;
+    int mangle = !strcmp(info->name, "mangle");
+    if (info->hooks != (mangle ? XT_MANGLE : XT_FILTER) || info->count < (mangle ? 6u : 4u) ||
+        info->count > KXT_RULES) return -LINUX_EINVAL;
     Rule rules[KXT_RULES + 1] = {0};
     unsigned pos = 0, h = header(v6);
     for (unsigned n = 0; n < info->count; n++) {
@@ -180,7 +184,8 @@ static int validate(KernelXtFilter *f, unsigned v6) {
         pos += len;
     }
     if (pos != info->size) return -LINUX_EINVAL;
-    for (unsigned hook = XT_INPUT; hook <= XT_OUTPUT; hook++) {
+    for (unsigned hook = 0; hook < 5; hook++) {
+        if (!(info->hooks & (1u << hook))) continue;
         unsigned first = info->start[hook], last = info->policy[hook];
         unsigned seen = 0;
         for (unsigned j = 1; j <= info->count; j++) {
@@ -232,7 +237,7 @@ unsigned kernel_xt_names(Instance *i, KernelXtQuota *out) {
 static int update_quotas(KernelXtState *xt, const KernelXtFilter *f, unsigned v6) {
     KernelXtQuota rows[KXT_QUOTAS];
     uint32_t generation = xt->generation;
-    unsigned count = 0, bit = 1u << v6;
+    unsigned count = 0, bit = 1u << (v6 + (f->info.hooks == XT_MANGLE ? 2 : 0));
     for (unsigned n = 0; n < KXT_QUOTAS; n++) {
         KernelXtQuota row = xt->quotas[n];
         row.families &= ~bit;
@@ -288,7 +293,7 @@ static int replace(Instance *i, GuestMemory *mem, unsigned v6, const Replace *r,
     Counters *old = malloc(bytes);
     if (!old) return -LINUX_ENOMEM;
     KernelXtState *xt = lock(i);
-    KernelXtFilter *current = initial(xt, v6);
+    KernelXtFilter *current = initial(xt, v6, f->info.hooks == XT_MANGLE);
     error = r->count == current->info.count ? update_quotas(xt, f, v6) : -LINUX_EAGAIN;
     if (!error) {
         counters(current, v6, old, 0);
@@ -315,11 +320,12 @@ static int option(Instance *i, GuestMemory *mem, unsigned v6, int get, unsigned 
     Get request;
     if (size < sizeof(request)) return -LINUX_EINVAL;
     if (guest_copy_in(mem, address, &request, sizeof(request))) return -LINUX_EFAULT;
-    if (strncmp(request.name, "filter", sizeof(request.name))) return -LINUX_ENOENT;
+    int mangle = !strncmp(request.name, "mangle", sizeof(request.name));
+    if (!mangle && strncmp(request.name, "filter", sizeof(request.name))) return -LINUX_ENOENT;
     if (get && opt == 64) {
         if (size != sizeof(KernelXtInfo)) return -LINUX_EINVAL;
         KernelXtState *xt = lock(i);
-        KernelXtInfo info = initial(xt, v6)->info;
+        KernelXtInfo info = initial(xt, v6, mangle)->info;
         unlock(xt);
         return guest_copy_out(mem, address, &info, sizeof(info)) ? -LINUX_EFAULT : 0;
     }
@@ -327,11 +333,12 @@ static int option(Instance *i, GuestMemory *mem, unsigned v6, int get, unsigned 
         Replace r;
         if (size < sizeof(r) || size > sizeof(r) + KXT_BYTES) return -LINUX_EINVAL;
         if (guest_copy_in(mem, address, &r, sizeof(r))) return -LINUX_EFAULT;
-        if (strncmp(r.name, "filter", sizeof(r.name)) || r.size != size - sizeof(r))
+        if (strncmp(r.name, request.name, sizeof(r.name)) || r.size != size - sizeof(r))
             return -LINUX_EINVAL;
         KernelXtFilter *f = malloc(sizeof(*f));
         if (!f) return -LINUX_ENOMEM;
-        f->info = (KernelXtInfo){.name = "filter", .hooks = r.hooks, .count = r.entries, .size = r.size};
+        f->info = (KernelXtInfo){.hooks = r.hooks, .count = r.entries, .size = r.size};
+        strcpy(f->info.name, request.name);
         memcpy(f->info.start, r.start, sizeof(r.start));
         memcpy(f->info.policy, r.policy, sizeof(r.policy));
         int error = guest_copy_in(mem, address + sizeof(r), f->bytes, r.size) ?
@@ -349,7 +356,7 @@ static int option(Instance *i, GuestMemory *mem, unsigned v6, int get, unsigned 
     if (!get && guest_copy_in(mem, address, buffer, bytes)) error = -LINUX_EFAULT;
     else {
         KernelXtState *xt = lock(i);
-        KernelXtFilter *f = initial(xt, v6);
+        KernelXtFilter *f = initial(xt, v6, mangle);
         if (get) {
             if (request.size != f->info.size) error = -LINUX_EAGAIN;
             else memcpy(buffer, f->bytes, bytes);
@@ -446,6 +453,32 @@ static int applies(KernelXtState *xt, const uint8_t *e, unsigned v6, Transfer *x
     return 1;
 }
 
+static void traverse(KernelXtState *xt, KernelXtFilter *f, unsigned v6, Transfer *x) {
+    unsigned pos = f->info.start[x->hook], stack[XT_STACK], depth = 0;
+    for (unsigned steps = 0; pos < f->info.size && steps < XT_STEPS; steps++) {
+        uint8_t *e = f->bytes + pos;
+        pos += next(e, v6);
+        if (!applies(xt, e, v6, x)) continue;
+        uint8_t *p = e + header(v6) - sizeof(Counters);
+        Counters c;
+        memcpy(&c, p, sizeof(c));
+        c.packets++;
+        c.bytes += x->bytes;
+        memcpy(p, &c, sizeof(c));
+        const uint8_t *t = e + target(e, v6);
+        if (*name_of(t)) {
+            if (strcmp(name_of(t), "MARK")) break;
+            x->mark = (x->mark & ~word(t + 36)) ^ word(t + 32);
+        } else if (verdict(t) == XT_ACCEPT) break;
+        else if (verdict(t) == XT_RETURN) pos = depth ? stack[--depth] : f->info.policy[x->hook];
+        else if ((unsigned)verdict(t) != pos) {
+            if (depth == XT_STACK) break;
+            stack[depth++] = pos;
+            pos = (unsigned)verdict(t);
+        }
+    }
+}
+
 void kernel_xt_charge(Instance *i, unsigned v6, unsigned link, unsigned protocol,
                       unsigned writing, uint32_t uid, uint32_t mark, uint64_t bytes) {
     if (link >= KNET_INTERFACES || v6 > 1 || !(atomic_load(&i->inet_sockets->xt.active) & (1u << v6))) return;
@@ -454,29 +487,18 @@ void kernel_xt_charge(Instance *i, unsigned v6, unsigned link, unsigned protocol
     const char *name = kernel_net_identity.interfaces[link].name;
     strcpy(writing ? x.out : x.in, name);
     KernelXtState *xt = lock(i);
-    KernelXtFilter *f = &xt->filter[v6];
-    unsigned pos = f->info.start[x.hook], stack[XT_STACK], depth = 0;
-    for (unsigned steps = 0; pos < f->info.size && steps < XT_STEPS; steps++) {
-        uint8_t *e = f->bytes + pos;
-        pos += next(e, v6);
-        if (!applies(xt, e, v6, &x)) continue;
-        uint8_t *p = e + header(v6) - sizeof(Counters);
-        Counters c;
-        memcpy(&c, p, sizeof(c));
-        c.packets++;
-        c.bytes += bytes;
-        memcpy(p, &c, sizeof(c));
-        const uint8_t *t = e + target(e, v6);
-        if (*name_of(t)) {
-            if (strcmp(name_of(t), "MARK")) break;
-            x.mark = (x.mark & ~word(t + 36)) ^ word(t + 32);
-        } else if (verdict(t) == XT_ACCEPT) break;
-        else if (verdict(t) == XT_RETURN) pos = depth ? stack[--depth] : f->info.policy[x.hook];
-        else if ((unsigned)verdict(t) != pos) {
-            if (depth == XT_STACK) break;
-            stack[depth++] = pos;
-            pos = (unsigned)verdict(t);
-        }
+    // The mark is packet-local and survives a table boundary. ACCEPT ends just that table.
+    if (!writing) {
+        x.hook = 0; // PREROUTING
+        traverse(xt, &xt->mangle[v6], v6, &x);
+        x.hook = XT_INPUT;
+    }
+    traverse(xt, &xt->mangle[v6], v6, &x);
+    traverse(xt, &xt->filter[v6], v6, &x);
+    if (writing) {
+        x.hook = 4; // POSTROUTING
+        traverse(xt, &xt->mangle[v6], v6, &x);
+        x.hook = XT_OUTPUT;
     }
     unlock(xt);
     for (unsigned n = 0; n < x.count; n++) kernel_netlink_quota(i, x.hook, x.in, x.out, x.alerts[n]);

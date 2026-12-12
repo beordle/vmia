@@ -72,6 +72,7 @@ typedef struct {
 typedef struct {
     KernelInetNames net;
     KernelSocketAccount account;
+    _Atomic uint32_t bound_if, group;
     uint64_t inode;
     unsigned family, type; // immutable after the description is published
     KernelSocketPeer routed_peer;

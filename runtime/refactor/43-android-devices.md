@@ -123,11 +123,37 @@ Android 10 的 [InterfaceController.setCfg](https://android.googlesource.com/pla
 `onProvisioningFailure(): 5`，应同时检查 `interfaceSetIPv6PrivacyExtensions`、
 `interfaceSetEnableIPv6` 和 `/proc/sys/net/ipv6/conf/eth0/`，确认地址恢复后没有重复清理。
 
-框架显示 `CONNECTED` 后还要核对 `netd` 日志。当前模型能恢复静态地址和直连网关，
-仍缺少 Android 策略路由所需的完整内核接口。若 `RouteController` 初始化失败，
-检查 `networkAddInterface` 的 `EOPNOTSUPP` 和后续 `networkAddRoute` 的 `ENODEV`。
-即使 `networkSetDefault` 成功，解析器仍可能报告 `resNetworkQuery failed: ENONET`。
-排查时分开验证网关收发、路由安装和域名解析。
+### 策略路由与外网验证
+
+[RouteController](https://android.googlesource.com/platform/system/netd/+/refs/tags/android-10.0.0_r1/server/RouteController.cpp)
+通过 [NetlinkCommands](https://android.googlesource.com/platform/system/netd/+/refs/tags/android-10.0.0_r1/server/NetlinkCommands.cpp)
+连接内核端口，先枚举并删除非零优先级规则，再安装物理网络规则和接口路由。
+在客体执行 `ip rule`、`ip -6 rule` 和 `ip route show table eth0`。
+`ip route get 8.8.8.8` 应命中接口表，经 `10.0.2.2` 出口，源地址为 `10.0.2.15`。
+`iptables -t mangle -nvx -L routectrl_mangle_INPUT` 可检查入站 MARK 和计数。
+实现范围见[内核策略路由](10-network.md#policy-routing)。
+
+[DnsUtils](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-10.0.0_r1/core/java/android/net/util/DnsUtils.java#342)
+先用指定网络的 UDP Socket 连接目的端口 0。若两个地址族均失败，
+[DnsResolver](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-10.0.0_r1/core/java/android/net/DnsResolver.java#345)
+可在发起查询前返回 ENONET。若异步查询成功，应用仍报 UnknownHostException，
+要检查 [AI_ADDRCONFIG 的源地址探测](https://android.googlesource.com/platform/bionic/+/refs/tags/android-10.0.0_r1/libc/dns/net/getaddrinfo.c#1813)
+能否设置 SO_MARK、将 Socket 所有者改为调用 UID、连接端口 0。只测 root 会漏掉后两者组合引发的问题。
+
+需要外网时设置 `ANDROID_NDK_HOME` 指向装有 arm64 原生 clang 的 Android NDK
+（本次使用 r27），在 Apple Silicon 上运行以下命令。默认回归不访问公共测试站点。
+
+```sh
+VMIA_ANDROID_CHECK_NETWORK=1 VMIA_ANDROID_CHECK_INTERNET=1 \
+  python3 -B tests/android/cold_boot.py "$vmia" "$rootfs" "$new_report_dir" --runs 1 --stable-seconds 150
+```
+
+`internet.log` 来自客体的 `/boot-probe/internet`。它切换到 UID 1073 和 inet 组，
+用 Bionic 的 AI_ADDRCONFIG 查询 example.com，使用镜像内的 BoringSSL 和系统 CA
+校验证书链与主机名，检查 HTTPS 200 和页面标题。测试只覆盖 IPv4，受外网和证书有效期影响。
+另用 `logcat -b all -d` 核对 NetworkMonitor 的 PROBE_DNS、PROBE_HTTP、PROBE_HTTPS
+和 ConnectivityService 的 validation passed，再查 `dumpsys connectivity` 的
+`lastValidated`。系统探测站点与外网测试站点彼此独立。普通 DNS 成功也不代表 DNS over TLS 可用。
 
 ### 网络计费与 NetworkStats
 

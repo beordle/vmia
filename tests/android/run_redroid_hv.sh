@@ -5,6 +5,7 @@
 # VMIA_ANDROID_CHECK_NETWORK=1 exercises the Android nc client through the instance gateway.
 # VMIA_ANDROID_CHECK_USER=1 requires unlocked credential storage and saves guest diagnostics.
 # VMIA_ANDROID_RECORD=waits or full writes a live recording to $state/boot.vmtrace.
+# VMIA_ANDROID_CHECK_INTERNET=1 checks Internet DNS and verified HTTPS using the guest's libraries.
 # Set VMIA_ANDROID_TRACE=1 to record the shared Binder trace in the state directory.
 # Set VMIA_ANDROID_SCREENSHOT=1 to capture the display before the instance exits.
 # VMIA_ANDROID_SCREENSHOT_TIMEOUT sets the capture deadline in seconds (default 90).
@@ -26,6 +27,13 @@ state=$(mktemp -d /tmp/vmia-redroid-hv.XXXX)
 echo "$state"
 export VMIA_HOME="$state"
 mkdir -p "$state/probe"
+if [ "${VMIA_ANDROID_CHECK_INTERNET:-0}" = 1 ]; then
+    : "${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME for the guest HTTPS probe}"
+    clang="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang"
+    arch -arm64 "$clang" --target=aarch64-linux-android29 -O2 -Wall -Wextra -Werror \
+        "$here/internet.c" "$root/system/lib64/libssl.so" "$root/system/lib64/libcrypto.so" \
+        -o "$state/probe/internet"
+fi
 # The two large read-only partitions remain file-backed. Pack the small
 # init ramdisk so VMIA can use a fresh tmpfs upper for the root mount.
 cp -cRp "$root" "$state/root"
@@ -144,6 +152,13 @@ while [ "$i" -lt 200 ] && kill -0 "$runner" 2>/dev/null; do
         if [ "${VMIA_ANDROID_CHECK_NETWORK:-0}" = 1 ]; then
             python3 -B "$here/check_network.py" "$vmia" >"$state/network.log" 2>&1 || {
                 cat "$state/network.log" >&2
+                exit 1
+            }
+        fi
+        if [ "${VMIA_ANDROID_CHECK_INTERNET:-0}" = 1 ]; then
+            timeout -s KILL 45 "$vmia" exec redroid /boot-probe/internet >"$state/internet.log" 2>&1 &&
+                grep -q '^HTTPS https://example.com/ 200 Example Domain' "$state/internet.log" || {
+                cat "$state/internet.log" >&2
                 exit 1
             }
         fi
