@@ -23,6 +23,9 @@ Set-Content -LiteralPath $marker -Value 'host-only'
 if ($LASTEXITCODE -ne 77) { throw "AppContainer marker check failed ($LASTEXITCODE)" }
 Write-Output 'AppContainer denied access to the host marker'
 
+& $vmia run --root $pack /usr/bin/overlay-fork
+if ($LASTEXITCODE) { throw "Overlay directory fork failed ($LASTEXITCODE)" }
+
 $expected = @(1..12 | ForEach-Object { "tick $_" }) + 'DONE'
 $actual = & $vmia run --engine shadow --root $pack /usr/bin/counter
 if ($LASTEXITCODE -ne 0) { throw "vmia run failed ($LASTEXITCODE)" }

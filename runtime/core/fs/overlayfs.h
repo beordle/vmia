@@ -100,6 +100,18 @@ typedef struct {
 
 extern const KernelFsOps kernel_overlayfs_ops;
 
+// A merged directory has no native handle. Carry its position and flags with the
+// name and inode, and reject a replacement at that name in the new worker.
+typedef struct {
+    char path[KERNEL_PATH_MAX];
+    uint64_t ino;
+    int64_t position;
+    unsigned flags;
+} KernelOverlayDirectory;
+
+int kernel_overlayfs_directory(const KernelOverlayFs *fs, const GuestFdResource *file, KernelOverlayDirectory *record);
+int kernel_overlayfs_reopen(KernelOverlayFs *fs, const KernelOverlayDirectory *record, GuestFdResource *file);
+
 // Stacks `upper`, which must be writable, on `lowers` (top first). Returns 0, or -LINUX_EINVAL
 // for no lower layer, more than KERNEL_OVERLAY_LAYERS_MAX layers, or a layer without lookup, stat or
 // open or that is not KernelFsOps.concurrent. The layers must outlive it.

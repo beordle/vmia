@@ -15,6 +15,8 @@ mkdir -p "$build/root/usr/bin"
     -Wl,-z,max-page-size=4096 tests/matrix/counter.c -o "$build/root/usr/bin/counter"
 "${ZIG:-zig}" cc -target x86_64-linux-musl -O2 -Wall -Wextra -Werror -fPIE -static -pie \
     -Wl,-z,max-page-size=4096 tests/release/terminal_guest.c -o "$build/root/usr/bin/terminal"
+"${ZIG:-zig}" cc -target x86_64-linux-musl -O2 -Wall -Wextra -Werror -fPIE -static -pie \
+    -Wl,-z,max-page-size=4096 tests/release/overlay_fork.c -o "$build/root/usr/bin/overlay-fork"
 "${ZIG:-zig}" cc -target x86_64-windows-gnu -std=c11 -O2 -Wall -Wextra -Werror \
     tests/release/windows_terminal.c -o "$out/terminal.exe"
 # Pack the fixture so the launcher can hand over one read-only file handle.
