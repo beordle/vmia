@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_CORE_NET_SOCKET_STATE_H
 
 #include "core/net/identity.h"
+#include "core/net/accounting.h"
 #include "core/net/sockopt.h"
 #include "core/net/socket_options.h"
 #include "core/instance/instance_limits.h"
@@ -69,6 +70,7 @@ typedef struct {
 
 typedef struct {
     KernelInetNames net;
+    KernelSocketAccount account;
     uint64_t inode;
     unsigned family, type; // immutable after the description is published
     KernelSocketPeer routed_peer;
@@ -130,6 +132,7 @@ typedef struct {
 // of each socket's state uses its description lock. Publication and reuse of a description
 // synchronize with the queue lock, so a sender needs no second description lock or reference.
 typedef struct {
+    KernelNetAccounting accounting;
     _Atomic uint32_t udp_lock;
     uint64_t udp_sequence;
     uint16_t dns_used;

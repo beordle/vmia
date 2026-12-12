@@ -31,7 +31,8 @@ One function says it, `kernel_net_classify` (`core/net/identity.h`), and every p
 
 ## No network stack in the runtime
 
-A guest `AF_INET` or `AF_INET6` socket is a host socket, as before. There is no userspace TCP/IP
+External `AF_INET` and `AF_INET6` connections use host sockets. The instance handles local
+connections on its own transport (see [38-loopback](38-loopback.md)). There is no userspace TCP/IP
 stack (no TUN device, no lwIP, no smoltcp) between the guest and the host. Control happens at the
 system calls that choose a destination.
 
@@ -223,6 +224,54 @@ monotonic deadline per socket transfer or accept/connect wait and passes the rem
 the host's readiness wait. A negative timeval second allows one attempt, and a zero timeval
 leaves the wait unbounded. Finite waits return `EAGAIN` on expiry unless stream bytes have
 already moved. A guest signal interrupts a timed call even with `SA_RESTART`.
+
+## Socket accounting
+
+`core/net/accounting.h` defines the shared counters. Every instance starts empty. A socket
+description keeps its creator's filesystem UID and a reference to an optional account tag.
+Duplicate descriptors and holders in another process share the binding. Closing a socket
+does not discard accumulated traffic. Consumers call `kernel_net_snapshot` to copy the two
+interface totals and, optionally, the active UID and tag rows. Formatting and guest memory
+access happen after the accounting lock is released.
+
+* Local TCP counts progress inside `inet_local_socket.c`, so resuming a parked write skips
+  bytes already charged. Host TCP counts at successful transfer, including the guest side
+  of DNS. Proxy negotiation and headers are outside the guest payload.
+* UDP uses the guest destination before routing and the restored source on receive. A
+  consumed datagram counts at its original length, even when the caller's buffer truncates
+  it. An empty datagram counts as one transfer. Peeks, errors, TCP EOF, AF_UNIX and Binder
+  do not contribute.
+* Counts describe socket payload. TCP units in packet columns are successful transport
+  transfers. Segmentation, retransmission, ACKs and headers are invisible here. Receive
+  accounting happens when a socket consumes data, so unread input does not advance it.
+  The instance lock serializes updates. No packet capture or additional payload copy is
+  involved. Counters are transient and reset on a fresh instance.
+
+Linux reads interface totals from `/proc/net/dev`. Android's `/proc/net/xt_qtaguid` view
+also exposes `iface_stat_all`, `iface_stat_fmt`, per-UID `stats` and a write-only `ctrl`.
+The control commands are `t FD [TAG [UID]]`, `u FD`, `s SET UID`, and `d TAG [UID]`.
+Tags are decimal with the lower 32 bits clear. Tag zero is the UID total, which includes
+all tagged traffic. Do not sum tagged rows with their parent. Set 0 and 1 are independent.
+Deleting a UID invalidates its tag references even if the same slots are reused.
+The caller sees its own rows unless it is root or in the stats group (3006). Root and
+the accounting group (3007) may attribute traffic to other UIDs and change sets.
+This subset omits the legacy device's process tracking and the control file's tag listing.
+
+The 2048 account slots are shared by UID totals and tag rows. At capacity an explicit
+allocation returns ENOSPC. Completed traffic still contributes to interface totals.
+`kernel_net_snapshot` exposes the count of transfers that lacked a UID row. Trace
+`resource.limit` with pool `net.accounts` for exhaustion. Deletion frees capacity.
+
+Darwin reads the same interface totals from the six-element `CTL_NET / PF_ROUTE / 0 /
+family / NET_RT_IFLIST2 / index` sysctl. Index 0 requests all interfaces. The virtual
+links are lo0 and en0, matching the Darwin device names. The response contains
+`RTM_IFINFO2` and the configured IPv4 and IPv6 address records. It does not enumerate
+host interfaces or multicast memberships.
+
+Run `python3 -B tests/net/accounting.py /path/to/vmia` on Apple Silicon (check I). It
+exercises the Linux HV guest, a TCP peer on the host's loopback via 10.0.2.2, capacity
+tracing and a freestanding Mach-O using the Darwin SDK's routing structures. The
+core test `test_net_accounting` also checks instance isolation and slot reuse.
 
 ## The handler
 

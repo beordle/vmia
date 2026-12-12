@@ -21,6 +21,8 @@ enum {
 };
 
 void kernel_inet_local_file_init(KernelInetLocalFile *file, KernelTransport *view, uint32_t ref) {
+    file->instance = NULL;
+    file->account = NULL;
     file->view = view;
     file->ref = ref;
     kernel_wake_watch(view->wake, &file->watch, kernel_transport_point(view, ref));
@@ -108,6 +110,8 @@ static int64_t try_send(void *context, uint32_t *wait) {
         int64_t result = kernel_inet_local_send(sending->file->view, sending->file->ref, host, count, total, flags, wait);
         if (result == -LINUX_EAGAIN && sending->done && sending->nonblock) return (int64_t)sending->done;
         if (result < 0) return result;
+        // Account only new progress. A parked send may resume with done > 0.
+        kernel_net_charge(sending->file->instance, sending->file->account, KNET_LO, KNET_TCP, KNET_TX, (uint64_t)result);
         sending->done += (size_t)result;
         if (sending->done == sending->data->total) return (int64_t)sending->done;
         if ((size_t)result < total) {
@@ -174,6 +178,9 @@ static int64_t try_receive(void *context, uint32_t *wait) {
             return receiving->done >= receiving->target && receiving->done ? (int64_t)receiving->done : -LINUX_EAGAIN;
         if (result < 0) return receiving->done ? (int64_t)receiving->done : result;
         if (!result) return (int64_t)receiving->done; // the end, or the urgent mark after some
+        if (!(flags & LINUX_MSG_PEEK))
+            kernel_net_charge(receiving->file->instance, receiving->file->account, KNET_LO, KNET_TCP, KNET_RX,
+                              (uint64_t)result);
         receiving->done += (size_t)result;
         if ((flags & LINUX_MSG_OOB) || receiving->done >= receiving->data->total) return (int64_t)receiving->done;
         if ((size_t)result == total) continue; // the pieces of this try are full: the next ones

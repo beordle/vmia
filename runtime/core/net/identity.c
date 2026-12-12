@@ -179,6 +179,21 @@ static void netmask(uint8_t prefix, uint8_t out[4]) {
     }
 }
 
+char *kernel_net_render_dev(const KernelNetTraffic *totals, size_t *length) {
+    Text text = {0};
+    _Static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == KNET_INTERFACES, "interface accounting");
+    add(&text, "Inter-|   Receive                                                |  Transmit\n"
+               " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo "
+               "colls carrier compressed\n");
+    for (unsigned i = 0; i < KNET_INTERFACES; ++i) {
+        KernelNetCount rx = kernel_net_total(&totals[i], KNET_RX), tx = kernel_net_total(&totals[i], KNET_TX);
+        add(&text, "%6s: %7llu %7llu    0    0    0     0          0         0 %8llu %7llu    0    0    0     0       0          0\n",
+            interfaces[i].name, (unsigned long long)rx.bytes, (unsigned long long)rx.units,
+            (unsigned long long)tx.bytes, (unsigned long long)tx.units);
+    }
+    return finish(&text, length);
+}
+
 char *kernel_net_render(KernelNetFile file, size_t *length) {
     const KernelNetIdentity *identity = &kernel_net_identity;
     Text text = {0};
@@ -199,13 +214,7 @@ char *kernel_net_render(KernelNetFile file, size_t *length) {
         for (size_t i = 0; i < identity->nameserver_count; ++i) add(&text, "nameserver %s\n", identity->nameservers[i]);
         break;
     case KERNEL_NET_PROC_DEV:
-        add(&text, "Inter-|   Receive                                                |  Transmit\n"
-                   " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo "
-                   "colls carrier compressed\n");
-        for (size_t i = 0; i < identity->interface_count; ++i)
-            add(&text, "%6s: %7d %7d %4d %4d %4d %5d %10d %9d %8d %7d %4d %4d %4d %5d %7d %10d\n",
-                identity->interfaces[i].name, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        break;
+        return kernel_net_render_dev((KernelNetTraffic[KNET_INTERFACES]){0}, length);
     case KERNEL_NET_PROC_ROUTE: {
         const KernelNetInterface *uplink = identity->uplink;
         uint8_t mask[4], network[4];

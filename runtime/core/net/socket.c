@@ -381,6 +381,22 @@ static int socket_is_udp(const SocketObject *socket) {
     return socket->type == LINUX_DGRAM && (socket->family == LINUX_AF_INET || socket->family == LINUX_AF_INET6);
 }
 
+// Host streams need not have published their description yet. They still
+// contribute to the same instance as local and cross-process sockets.
+static Instance *account_instance(const SocketObject *socket) {
+    if (socket->instance) return socket->instance;
+    return kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
+}
+
+int guest_socket_account_tag(GuestFdResource resource, int remove, uint32_t uid, uint32_t tag) {
+    if (!guest_socket_resource(resource)) return -LINUX_ENOTSOCK;
+    SocketObject *socket = resource.metadata;
+    if (!socket_is_tcp(socket) && !socket_is_udp(socket)) return -LINUX_EOPNOTSUPP;
+    Instance *instance = account_instance(socket);
+    KernelSocketAccount *account = &socket->state->account;
+    return remove ? kernel_net_untag(instance, account) : kernel_net_tag(instance, account, uid, tag);
+}
+
 static enum DarwinSandboxSocket socket_sandbox_transport(const SocketObject *socket) {
     if (socket_is_tcp(socket)) return DARWIN_SANDBOX_SOCKET_TCP;
     if (socket_is_udp(socket)) return DARWIN_SANDBOX_SOCKET_UDP;
@@ -676,6 +692,7 @@ static int wrap_socket(const GuestSockets *sockets, NativeSocket handle, unsigne
     if (!object) { close_socket(handle); return -12; }
     *object = (SocketObject){.handle = handle, .inode = (uint64_t)handle, .waits = socket_waits(sockets), .flags = flags,
                              .family = family, .type = type, .state = &object->local_state};
+    object->local_state.account.owner = kernel_cred_current()->fsuid;
     kernel_inet_options_init(&object->local_state.options);
     if (socket_is_tcp(object)) kernel_wq_init(&object->tcp_waiters);
     configure_udp_timestamp(object);
@@ -2377,6 +2394,22 @@ static int packet_receive_policy(SocketObject *socket) {
     return error;
 }
 
+// Classify the original guest address, before the gateway or proxy rewrites it.
+static unsigned packet_interface(const SocketObject *socket, const KernelSockaddr *peer, SocketLength size) {
+    KernelNetAddress address;
+    if (size) {
+        KernelNetEndpoint endpoint = {0};
+        endpoint_of(peer, &endpoint);
+        address = kernel_net_endpoint_address(&endpoint);
+    } else if (socket->state->net.connected) {
+        address = socket->state->net.peer.address;
+    } else {
+        return KNET_UPLINK;
+    }
+    KernelNetClass where = kernel_net_classify(&address);
+    return where == KERNEL_NET_ANY || where == KERNEL_NET_LOOPBACK || where == KERNEL_NET_GUEST ? KNET_LO : KNET_UPLINK;
+}
+
 static int64_t transfer_packet(const GuestSockets *sockets, SocketObject *socket, void *data, size_t size,
                                KernelSockaddr *peer, SocketLength *peer_size,
                                unsigned flags, enum SocketPacketOperation operation, SocketReceiveTimestamp *timestamp) {
@@ -2395,9 +2428,14 @@ static int64_t transfer_packet(const GuestSockets *sockets, SocketObject *socket
     int64_t deadline = socket_deadline(socket, writing, (flags & LINUX_MSG_DONTWAIT) != 0);
     KernelTimespec arrival = {.nsec = -1};
     int pending = writing ? 0 : socket_take_pending_error(socket);
+    unsigned link = writing ? packet_interface(socket, peer, *peer_size) : KNET_UPLINK;
     int64_t result = writing ? send_packet(sockets, socket, data, size, peer, peer_size, mode, deadline) : -pending;
     if (!writing && !pending)
         result = receive_packet(sockets, socket, data, size, peer, peer_size, mode, deadline, &arrival);
+    if (socket_is_udp(socket) && result >= 0 && (writing || (!mode && *peer_size))) {
+        if (!writing) link = packet_interface(socket, peer, *peer_size);
+        kernel_net_charge(account_instance(socket), &socket->state->account, link, KNET_UDP, writing, (uint64_t)result);
+    }
     if (!writing && result >= 0 && *peer_size && socket_is_udp(socket)) {
         unsigned option = socket->state->receive_timestamp;
         if (!option) {
@@ -2868,8 +2906,12 @@ static int64_t transfer_stream(const GuestSockets *sockets, SocketObject *object
     int64_t deadline = socket_deadline(object, writing, urgent || (flags & LINUX_MSG_DONTWAIT));
     int64_t result = stream_ready(sockets, object, deadline, writing);
     if (result) return result;
-    if (writing && object->egress && object->egress->replies != BAD_SOCKET)
-        return dns_stream_write(sockets, object, buffer, size);
+    if (writing && object->egress && object->egress->replies != BAD_SOCKET) {
+        result = dns_stream_write(sockets, object, buffer, size);
+        if (result > 0) kernel_net_charge(account_instance(object), &object->state->account,
+                                          KNET_UPLINK, KNET_TCP, KNET_TX, (uint64_t)result);
+        return result;
+    }
     int peek = (flags & LINUX_MSG_PEEK) != 0;
     int tcp = socket_is_tcp(object);
     int discard = tcp && !writing && (flags & LINUX_MSG_TRUNC);
@@ -2958,6 +3000,9 @@ static int64_t transfer_stream(const GuestSockets *sockets, SocketObject *object
             if (moved && native < 0 && !result) break;
         }
         if (result > 0) {
+            if (tcp && !peek)
+                kernel_net_charge(account_instance(object), &object->state->account, KNET_UPLINK,
+                                  KNET_TCP, writing, (uint64_t)result);
             moved = offset + (size_t)result;
             if (output && !peek) {
                 size_t copied = socket_read_window(output, scratch, (size_t)result);
@@ -3368,6 +3413,8 @@ static KernelInetLocalFile *socket_local_file(SocketObject *socket, int locked) 
         KernelTransport *view = socket_transport(socket);
         if (!atomic_load(&socket->lo_ref) && view) {
             kernel_inet_local_file_init(&socket->lo, view, ref);
+            socket->lo.instance = socket->instance;
+            socket->lo.account = &socket->state->account;
             atomic_store_explicit(&socket->lo_ref, ref, memory_order_release);
         }
         if (!locked) socket_state_unlock(socket);

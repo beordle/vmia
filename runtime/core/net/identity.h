@@ -14,6 +14,7 @@
 // loopback network (core/net/loopback.h); every other address is outside, where egress goes.
 
 #include "../guest.h"
+#include "core/net/accounting.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -121,6 +122,7 @@ typedef enum {
 } KernelNetFile;
 
 // The contents of `file` (malloc'd), or NULL without memory.
+char *kernel_net_render_dev(const KernelNetTraffic *totals, size_t *length);
 char *kernel_net_render(KernelNetFile file, size_t *length);
 // /sys/class/net/<interface>/<attribute> (address, mtu, ifindex, flags, type, operstate, carrier),
 // or NULL with *length 0 when there is no such file; NULL with *length 1 without memory.

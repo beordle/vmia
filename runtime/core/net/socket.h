@@ -63,6 +63,7 @@ static inline int32_t guest_socket_receive_low_water(int32_t value) {
 }
 
 int guest_socket_resource(GuestFdResource resource);
+int guest_socket_account_tag(GuestFdResource resource, int remove, uint32_t uid, uint32_t tag);
 // Whether a socket moves its bytes on the instance's transport (a TCP socket on its loopback,
 // refactor/38-loopback.md), with *ref its endpoint: what an epoll watches it by.
 int guest_socket_local_endpoint(const GuestFdResource *resource, uint32_t *ref);

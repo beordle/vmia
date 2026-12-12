@@ -35,7 +35,7 @@ static const char *pool_name(unsigned id) {
     static const char *const pools[] = {
         "unknown", "binder.nodes", "binder.refs", "binder.events", "binder.transactions",
         "binder.mapping", "binder.async", "binder.arena", "mount.namespaces", "power.sources",
-        "binder.threads", "binder.deaths"
+        "binder.threads", "binder.deaths", "net.accounts"
     };
     _Static_assert(sizeof(pools) / sizeof(*pools) == POOL_COUNT, "pool names");
     return id < POOL_COUNT ? pools[id] : pools[0];

@@ -141,6 +141,7 @@ core/fs/fuse/fusefs.c
 core/fs/overlayfs.c
 core/net/netlink.c
 core/net/identity.c
+core/net/accounting.c
 core/net/loopback.c
 core/net/transport.c
 core/net/transport_wait.c
