@@ -10,6 +10,9 @@ import time
 
 def check(vm, tmp):
     here = Path(__file__).resolve().parent
+    tools = here.parents[1] / "runtime/tools"
+    sys.path.insert(0, str(tools))
+    from trace_report import Elf, android_frames, summarize
     root = tmp / "fixtures"
     root.mkdir()
     home = tmp / "home"
@@ -61,6 +64,13 @@ def check(vm, tmp):
     exported = query("export", path)["traceEvents"]
     assert {"i", "X", "s", "f"} <= {e["ph"] for e in exported}
     assert all(e.get("dur", 0) >= 0 for e in exported)
+    report = json.loads(subprocess.check_output(
+        [sys.executable, "-B", tools / "trace_report.py", vm, path], timeout=20))
+    assert report["limits"]["binder.mapping"]["last"] == limits[0]
+    assert report["latency"]["binder.queue"]["count"] == len(queues)
+    assert report["latency"]["binder.service"]["count"] == len([e for e in events if e["event"] == "binder.reply"])
+    assert report["latency"]["hv.slice"]["count"] and report["hv_exit_reasons"]
+    assert report["latency"]["sched.runnable"]["p95_ns"] >= 0
     short = tmp / "short"
     short.write_bytes(b"bad recording")
     for command in (["trace", "timeline", short], [*run, "--record", path, "/devices"]):
@@ -97,6 +107,14 @@ def check(vm, tmp):
             time.sleep(0.02)
         assert waits and waits[0]["dependency"] == "futex", waits
         assert waits[0]["deadline_ns"] > waits[0]["time_ns"]
+        saved = dict(metadata={"session": "fixture"}, events=waits)
+        image = Elf(root / "record_wait", 0)
+        frames = android_frames('----- pid 1 at test -----\n"sample" tid=77\n | sysTid=1\n  at sample.wait()\n')
+        assert (1, 77) not in frames
+        annotated = summarize(saved, saved, images=[(waits[0]["process"], image)], frames=frames)
+        row = annotated["waits"][0]
+        assert row["anr_frames"] == ["at sample.wait()"] and row.get("symbol", "").startswith("record_wait!"), row
+        assert image.lookup(0) is None
         assert child.wait(timeout=30) == 0
     after = query("timeline", live)
     assert after["metadata"]["overwritten"] > 0

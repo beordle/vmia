@@ -209,6 +209,7 @@ runtime/tools/build_linux.sh        LR
 runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
 runtime/tools/pack_rootfs.py        SMVH
+runtime/tools/trace_report.py       I
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/darwin_*             BG
 runtime/worker/ios_*                G

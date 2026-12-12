@@ -28,6 +28,22 @@ vmia trace timeline "$log" --resource binder.async --json
 
 `--kind` 匹配事件名前缀，`--resource` 精确匹配资源名。已接入的槽位包括 Binder 的 `nodes`、`refs`、`threads`、`events`、`deaths`、`transactions`。字节资源包括接收端映射 `binder.mapping`、单向事务配额 `binder.async`、实例存储池 `binder.arena`。其余分配器仍需逐个接入。若历史已覆盖，没有看到失败事件不能证明未发生过失败。
 
+## 离线报告
+
+在仓库根目录运行以下命令。报告只需 Python 3.9 以上的标准库和 VMIA 的读取器。录制文件名由用户指定，与客体系统和执行引擎无关。
+
+~~~sh
+vmia trace waits "$log" --json > waits.json
+python3 runtime/tools/trace_report.py vmia "$log" --waits-json waits.json > report.json
+python3 runtime/tools/trace_report.py vmia "$log" --pid 215 > process.json
+~~~
+
+- `counts` 和 `limits` 汇总历史事件和容量失败。先检查 `metadata` 中的覆盖、丢失和缺口，再解释数据。默认录制只保留涉及等待或关联事务的部分系统调用返回，分析所有调用或 HV 执行区间时要在启动时加 `--record-full`。
+- `latency` 给出保留样本数、P50、P95 和最慢样本的原始事件坐标。报告用同一次录制中的 IPC 序号匹配发出与投递，按回复的父编号匹配 Binder 服务区间，服务耗时包含嵌套调用。按 PID 或 TID 筛选时，涉及该线程或进程的跨端区间保留两端。HV 区间只接受同一线程、同一分片相邻的进入和退出。缺少起点的结束事件计入 `missing_starts`。
+- `waits` 默认为查询时刻的等待，`--chain TID` 只沿当前可确认的依赖查询。用 `--waits-json` 可回看同一会话的历史采样，报告会检查会话编号。等待快照与时间线分别采样，观察时间见 `wait_metadata` 和 `metadata`。
+- `--elf PROCESS:BIAS:PATH` 可重复指定。PROCESS 是录制中的 `process` 身份，BIAS 是该映像的运行时加载偏移。例如 `--elf 42:0:/tmp/probe` 适用于身份 42 下未重定位的可执行文件。只解析小端 ELF64 的函数符号表，地址超出符号范围或符号缺失时保留原始 PC。请使用同一进程本次 exec 的文件和偏移。
+- 可选的 `--anr PATH` 按 Android 转储的 PID 和系统线程号 sysTid 给等待记录附上栈帧。使用同时采集的转储，跨启动或线程号复用可能误配。报告不推断普通 futex 的持有者。
+
 ## 先定义要回答的问题
 
 以 system_server 的一次同步 Binder 调用为例。客户端提交了什么请求，服务端什么时候取走，哪一个线程在处理，回复是否已经到达，客户端何时恢复执行？如果服务端又阻塞了，沿着它的等待对象继续查。把总耗时分成排队、服务、回复后等待执行等区间，保留各段的原始事件编号。嵌套调用需要区分自身时间和包含子调用的时间。
@@ -80,5 +96,5 @@ vmia trace timeline "$log" --resource binder.async --json
 
 - [核心测试](../../tests/core/test_record.c) 检查调用重入、状态生命周期和环回绕。[通道测试](../../tests/core/test_channel.c) 检查 Mach 消息因优先级改变接收顺序时仍可关联原始序号。[macOS 原生 HV 集成测试](../../tests/android/test_recording.py) 检查 Binder 请求与通知、延迟回复、实时等待链、并发 exec、futex、过滤和导出。运行 `python3 tests/android/test_recording.py BUILD_DIR/vmia`。
 - [ReDroid 10 启动验证](43-android-devices.md) 分别使用 off、waits 和 full。读取两次客体属性，复查 system_server 和 Watchdog。
-- 采集配置在启动时确定。Windows 尚无写入端。通用查询保留原始 PC，未实现通用 ELF 符号化、Java 锁归属推断或自动死锁判定。Darwin 专用符号化保留原入口。
+- 采集配置在启动时确定。Windows 尚无写入端。通用查询保留原始 PC，可按给定加载偏移解析 ELF64 函数，尚未实现自动映射重建、Java 锁归属推断或自动死锁判定。Darwin 专用符号化保留原入口。
 - 本次运行验证使用 Apple Silicon 原生 HV，覆盖 Linux ELF、ReDroid 10 和独立 vtrace_darwin 执行 Mach-O。Linux 宿主仅交叉编译 AArch64，未运行原生 Linux 对照、Windows、完整 Darwin 客体或其 workqueue 端到端测试。
