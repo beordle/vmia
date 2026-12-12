@@ -288,6 +288,9 @@ int64_t kernel_channel_receive_objects(KernelChannels *channels, uint32_t channe
 // answered, or never was), -EINVAL for a reply longer than KERNEL_CHANNEL_PAYLOAD.
 int kernel_channel_reply(KernelChannels *channels, uint32_t channel, uint64_t id, const KernelChannelPart *parts,
                          size_t count);
+// Poll hint only. A positive result requires a nonblocking receive to recheck
+// the handle and ownership under the channel lock. Never use it for notifications.
+int kernel_channel_may_receive(KernelChannels *channels, uint32_t channel);
 // Whether a receive would not sleep: a message is queued, or the channel is shut or aborted.
 int kernel_channel_ready(KernelChannels *channels, uint32_t channel);
 int kernel_channel_is_dead(KernelChannels *channels, uint32_t channel);

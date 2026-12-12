@@ -3067,7 +3067,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
             // XNU allows send-once replies to bypass MACH_PORT_QLIMIT_ZERO (0).
             uint32_t limit = port->queue_limit ? port->queue_limit : 1;
             if (port->channel_owner != task->process->pid || port->message_count >= limit ||
-                !kernel_channel_ready(state->channels, port->channel)) continue;
+                !kernel_channel_may_receive(state->channels, port->channel)) continue;
             if (!message) {
                 message = malloc(capacity);
                 state->poll_mach_buf = message;
@@ -3079,7 +3079,9 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
             uint32_t saved_name = port->name;
             uint32_t saved_channel = port->channel;
             int32_t self_pid = task->process->pid;
-            while (port->message_count < limit) {
+            // The nonblocking receive below does the definitive check under the
+            // lock. After draining the last packet, skip a final empty receive.
+            do {
                 KernelChannelObjects objects = {0};
                 int64_t length = kernel_channel_receive_objects(state->channels, port->channel, message, capacity, task,
                                                                  &objects);
@@ -3135,7 +3137,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                 // re-verify the port slot was not destroyed or reassigned while unlocked.
                 if (port->name != saved_name || port->channel != saved_channel || port->channel_owner != self_pid)
                     break;
-            }
+            } while (port->message_count < limit && kernel_channel_may_receive(state->channels, port->channel));
         }
         if (state->active_channel_ports) state->active_channel_count = out_idx;
         // A worker spawn may have dropped the ABI lock and armed another port.
