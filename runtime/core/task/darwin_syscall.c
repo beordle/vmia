@@ -2419,6 +2419,16 @@ static void darwin_send_dead_name_msg(KernelTask *task, const DarwinHost *darwin
     }
 }
 
+// Send-possible registration also watches for death, but queue space matters only
+// after a failed nonblocking send. Arm before checking capacity to avoid missing a drain.
+static void darwin_watch_writable(KernelTask *task, DarwinAbiState *state, int enable) {
+    Instance *inst = task->process->instance;
+    if (!inst || !inst->wake || !inst->events || state->channel_writable_armed == enable) return;
+    if (enable) kernel_wake_arm(inst->wake, &inst->events->channel_writable);
+    else kernel_wake_disarm(inst->wake, &inst->events->channel_writable);
+    state->channel_writable_armed = enable;
+}
+
 static void darwin_sync_channel_notify_arm(KernelTask *task, DarwinAbiState *state) {
     Instance *inst = task && task->process ? task->process->instance : NULL;
     if (!inst || !inst->wake || !inst->events) return;
@@ -2965,6 +2975,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
         state->last_mach_poll_seq = pseq;
         state->last_mach_notify_seq = nseq;
         uint32_t watches = 0;
+        int waiting_for_space = 0;
         size_t out_idx = 0;
         const size_t scan_count = state->active_channel_ports ? state->active_channel_count : state->port_slots;
         for (size_t idx = 0; idx < scan_count; ++idx) {
@@ -2985,9 +2996,11 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                 ++watches;
             }
             if (port->send_possible_notify && port->send_possible_armed) {
+                darwin_watch_writable(task, state, 1);
                 if (!port->channel || kernel_channel_can_send(state->channels, port->channel)) {
                     darwin_deliver_send_possible(task, darwin, port);
                 } else {
+                    waiting_for_space = 1;
                     ++watches;
                 }
             }
@@ -3073,6 +3086,8 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
             }
         }
         if (state->active_channel_ports) state->active_channel_count = out_idx;
+        // A worker spawn may have dropped the ABI lock and armed another port.
+        if (!waiting_for_space && !state->mach_poll_dirty) darwin_watch_writable(task, state, 0);
         state->notify_watch_count = watches;
         darwin_sync_channel_notify_arm(task, state);
     } while (state->poll_mach_again);
@@ -3595,8 +3610,8 @@ static int darwin_mach_send_channel(KernelTask *task, const DarwinHost *darwin,
     }
     if (port->kind == DARWIN_PORT_RECEIVE) kernel_darwin_poll_mach(task, darwin);
     darwin_mach_forget_unreferenced(state, port);
-    Instance *instance = task->process->instance;
-    kernel_wake_notify(instance->wake, &instance->events->host_requests, GUEST_EVENT_IN);
+    // Both queue_message and kernel_channel_send_moves already ring the receiving
+    // holders after publishing the packet. Do not wake every worker's service relay.
     return DARWIN_KERN_SUCCESS;
 }
 
@@ -3626,6 +3641,7 @@ static int darwin_mach_send_wait(KernelTask *task, const DarwinHost *darwin,
     if ((options & MACH_SEND_TIMEOUT) && !timeout) {
         if ((options & 0x80u) && port->send_possible_notify) {
             port->send_possible_armed = 1;
+            darwin_watch_writable(task, &task->process->darwin, 1);
             ++task->process->darwin.notify_watch_count;
             task->process->darwin.mach_poll_dirty = 1;
             darwin_sync_channel_notify_arm(task, &task->process->darwin);
@@ -3662,7 +3678,7 @@ static int darwin_mach_send_wait(KernelTask *task, const DarwinHost *darwin,
         }
     }
     kernel_wq_remove(&watch.queue, &waiter);
-    kernel_wake_unwatch(instance->wake, &watch);
+    kernel_wake_unwatch_and_disarm(instance->wake, &watch);
     kernel_blocker_destroy(&blocker);
 out:
     free(original);
@@ -3726,6 +3742,7 @@ static int darwin_mach_send_local(KernelTask *task, const DarwinHost *darwin,
         if ((options & MACH_SEND_TIMEOUT) && !timeout) {
             if ((options & 0x80u /* MACH_SEND_NOTIFY */) && port->send_possible_notify) {
                 port->send_possible_armed = 1;
+                darwin_watch_writable(task, state, 1);
                 ++state->notify_watch_count;
                 state->mach_poll_dirty = 1;
                 darwin_sync_channel_notify_arm(task, state);
@@ -12846,12 +12863,15 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
         kernel_gpu_context_destroy(&state->gpu);
         state->gpu_ready = 0;
     }
-    if (state->channel_notify_armed) {
+    if (state->channel_notify_armed || state->channel_writable_armed) {
         Instance *inst = state->memory_instance;
         if (!inst && kernel_current && kernel_current->process && &kernel_current->process->darwin == state)
             inst = kernel_current->process->instance;
-        if (inst && inst->wake && inst->events) kernel_wake_disarm(inst->wake, &inst->events->channel_notify);
-        state->channel_notify_armed = 0;
+        if (inst && inst->wake && inst->events) {
+            kernel_wake_disarm(inst->wake, &inst->events->channel_notify);
+            kernel_wake_disarm(inst->wake, &inst->events->channel_writable);
+        }
+        state->channel_notify_armed = state->channel_writable_armed = 0;
     }
     kernel_darwin_surface_forget(state, 1);
     kernel_instance_reap_darwin_backings(state->memory_instance);

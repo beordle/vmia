@@ -1227,7 +1227,43 @@ static void check_reaped_status(void) {
     free(records);
 }
 
+// An empty watch can skip the table lock. A stale acknowledgment must never
+// suppress an event delivered between the read and the acknowledgment.
+static void check_watch_ready(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 1, 0, SIGCHLD_, 500, 0, NULL), 1);
+    int32_t child = fork_of(&table, 1);
+    int watch = kernel_ptable_watch(&table, 1, child, KERNEL_PROC_FORK | KERNEL_PROC_EXEC, NULL, 0);
+    CHECK(watch > 0);
+    CHECK(!kernel_ptable_watch_ready(&table, watch));
+    CHECK(fork_of(&table, child) > 0);
+    CHECK(kernel_ptable_watch_ready(&table, watch));
+    KernelProcessLifecycle pending = {0};
+    CHECK_EQ(kernel_ptable_process_events(&table, 1, watch, &pending), 0);
+    CHECK_EQ(pending.events, KERNEL_PROC_FORK);
+    CHECK_EQ(kernel_ptable_set_program(&table, child, "new", NULL, 0, NULL, NULL), 0);
+    kernel_ptable_ack_process_events(&table, 1, watch, pending.revision);
+    CHECK(kernel_ptable_watch_ready(&table, watch));
+    CHECK_EQ(kernel_ptable_process_events(&table, 1, watch, &pending), 0);
+    CHECK_EQ(pending.events, KERNEL_PROC_FORK | KERNEL_PROC_EXEC);
+    kernel_ptable_ack_process_events(&table, 1, watch, pending.revision);
+    CHECK(!kernel_ptable_watch_ready(&table, watch));
+    kernel_ptable_exit(&table, child, EXITED_3);
+    CHECK(kernel_ptable_watch_ready(&table, watch));
+    CHECK_EQ(kernel_ptable_process_events(&table, 1, watch, &pending), 0);
+    CHECK(pending.ended && !pending.events);
+    kernel_ptable_unwatch(&table, 1, watch);
+    CHECK(!kernel_ptable_watch_ready(&table, watch));
+    CHECK_EQ(kernel_ptable_watch(&table, 1, child, KERNEL_PROC_EXIT, NULL, 0), watch);
+    CHECK(kernel_ptable_watch_ready(&table, watch));
+    CHECK_EQ(kernel_ptable_process_events(&table, 1, watch, &pending), 0);
+    CHECK(pending.ended && pending.events == KERNEL_PROC_EXIT && pending.status == EXITED_3);
+    free(records);
+}
+
 int main(void) {
+    check_watch_ready();
     check_allocation();
     check_reaped_status();
     check_exit_and_wait();

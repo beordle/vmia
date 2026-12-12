@@ -133,7 +133,8 @@ void kernel_wake_set_receiver(KernelWake *wake, void (*receive)(void *), void *c
 // thread does each time it wakes, between two slices. Before the doorbell is taken (the first arm,
 // kernel_wake_set_receiver).
 void kernel_wake_use_sched(KernelWake *wake, KernelSched *sched);
-// Rings the doorbell of guest process `pid` in O(1): its relay runs. Nothing when it has none yet.
+// Rings the doorbell of guest process `pid` if present. Allocated PIDs use the direct
+// index. Host-assigned IDs outside its range use a bounded scan.
 void kernel_wake_ring_pid(KernelWake *wake, int32_t pid);
 // Rings the doorbell of host process `host`: its relay runs. Nothing when it has none yet (it takes
 // what it was sent as it takes one, kernel_wake_set_receiver).
@@ -145,6 +146,9 @@ void kernel_wake_service_arm(KernelWake *wake, int enabled);
 // Starts and ends watching `point` (its queue is where this process's waiters sleep).
 void kernel_wake_watch(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint *point);
 void kernel_wake_unwatch(KernelWake *wake, KernelWakeWatch *watch);
+// For temporary watches on a long-lived point with no independent subscriptions.
+// Disarm this process only when the last watch of that point is removed.
+void kernel_wake_unwatch_and_disarm(KernelWake *wake, KernelWakeWatch *watch);
 // This process may wait for `point`: what it waits for was not ready.
 void kernel_wake_arm(KernelWake *wake, KernelWakePoint *point);
 // This process no longer needs notifications from `point`.
