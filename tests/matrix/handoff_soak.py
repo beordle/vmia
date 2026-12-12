@@ -29,7 +29,7 @@ def exercise(root, vmia, pack, rounds, remote, cpu):
     tool = [sys.executable, str(TOOLS / "handoff.py")]
     store = root / "ledger"
     base = ["--store", store, "--vmia", vmia, "--root", pack]
-    env = dict(os.environ, VMIA_HOME=str(root / "home"))
+    env = dict(os.environ, VMIA_HOME=str(root / "home"), VMIA_HANDOFF_PROFILE="1")
     endpoint = root / "endpoint"
     if remote:
         command = 'exec ' + shlex.join([sys.executable, str(HERE / "live_handoff.py"), "endpoint"]) + ' "$1"'
@@ -117,12 +117,12 @@ exec {shlex.join(tool)} "$@" --vmia {shlex.quote(str(vmia))}"""
             restart = not forward and cycle % 25 == 1
             if restart:
                 cmd = [sys.executable, HERE / "crash_after_commit.py", TOOLS, *cmd[2:]]
-            last = time.monotonic()
+            launched = last = time.monotonic_ns()
             candidate = launch(cmd, str(leg))
             # A failed attempt can leave the source alive indefinitely. Observe
             # both processes while draining the last writes, not just source EOF.
             for line in current.stdout:
-                last = time.monotonic()
+                last = time.monotonic_ns()
                 read_tick(line)
                 if candidate.poll() not in (None, 77 if restart else 0):
                     raise RuntimeError("move exited while source was still writing")
@@ -143,7 +143,20 @@ exec {shlex.join(tool)} "$@" --vmia {shlex.quote(str(vmia))}"""
                 candidate = launch(resume, str(leg) + "-resume")
             phase = "first-output"
             read_tick(candidate.stdout.readline())
-            gap = round((time.monotonic() - last) * 1000)
+            observed = time.monotonic_ns()
+            gap = round((observed - last) / 1e6)
+            timing = {}
+            if not restart:
+                for line in processes[candidate].read_text(errors="replace").splitlines():
+                    if line.startswith(("handoff timing ", "handoff link ", "handoff check ")):
+                        timing.update(json.loads(line.split(" ", 2)[2]))
+                # Both supervisors and the observer share the authority's monotonic clock.
+                grant = timing.pop("grant_ns")
+                request = timing.pop("request_ns")
+                timing.update(launch_to_request_ms=round((request - launched) / 1e6),
+                              request_to_first_ms=round((observed - request) / 1e6),
+                              grant_to_first_ms=round((observed - grant) / 1e6),
+                              source_overlap_ms=round((last - launched) / 1e6))
             gaps.append(gap)
             current = candidate
             phase = "verify"
@@ -160,7 +173,8 @@ exec {shlex.join(tool)} "$@" --vmia {shlex.quote(str(vmia))}"""
                 emit(leg=leg, fault="commit-crash", result="resumed-once", tick=tick)
             path = store / (cut["attempt"] + ".snap")
             emit(round=cycle, leg=leg, target="peer" if forward else "home", lazy=lazy,
-                 tick=tick, gap_ms=gap, snapshot_bytes=path.stat().st_size, attempt=cut["attempt"])
+                 tick=tick, gap_ms=gap, snapshot_bytes=path.stat().st_size, attempt=cut["attempt"],
+                 instance=new["owner"], timing=timing)
         phase = "finish"
         signal.alarm(60)
         subprocess.run([vmia, "exec", new["owner"], "/usr/bin/counter", "--finish"],

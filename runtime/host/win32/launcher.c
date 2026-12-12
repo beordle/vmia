@@ -721,7 +721,16 @@ static int read_spec(const RunSpec *spec, Request *request) {
                 win32_snapshot_source_file_init(&src, &s, worker->snapshot) ||
                 win32_snapshot_source_file_init(&target, &t, worker->rootfs))
                 return fail("handoff: cannot pin local inputs");
+            LARGE_INTEGER start, end, frequency;
+            int profile = getenv("VMIA_HANDOFF_PROFILE") != NULL;
+            if (profile) QueryPerformanceCounter(&start);
             const char *why = snapshot_handoff_check(&src, &target, spec->root.read_only, spec->standby);
+            if (profile) {
+                QueryPerformanceCounter(&end);
+                QueryPerformanceFrequency(&frequency);
+                fprintf(stderr, "handoff check {\"check_ms\":%.2f}\n",
+                        (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart);
+            }
             if (why) return fail("handoff: %s", why);
         }
     }

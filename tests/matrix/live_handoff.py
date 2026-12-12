@@ -100,7 +100,9 @@ def relay(src, dst):
 def endpoint(action):
     # Invoked via handoff.py --to. Forward only the protocol's known messages.
     src, dst = sys.stdin.buffer, sys.stdout.buffer
+    start = time.monotonic_ns()
     with accept(150 if action == "ping" else 60) as peer:
+        connected = time.monotonic_ns()
         if action == "ping":
             send(peer, b"ping\n")
             check(peer.readline() == b"READY\n", "paired runner not ready")
@@ -130,7 +132,13 @@ def endpoint(action):
         mode = Path("mode").read_text()
         send(peer, (mode + "\n").encode())
         relay(src, peer)
+        relayed = time.monotonic_ns()
         ready = peer.readline()
+        print("handoff link", json.dumps({
+            "connect_ms": (connected - start) // 1000000,
+            "relay_ms": (relayed - connected) // 1000000,
+            "reply_ms": (time.monotonic_ns() - relayed) // 1000000,
+        }), file=sys.stderr, flush=True)
         if mode == "crash":
             check(ready == b"CRASHED\n", "target crash not confirmed")
             Path("fault").write_text(mode)
@@ -157,7 +165,7 @@ def serve(peer, mode):
     import handoff
     cmd = [sys.executable, TOOL, "send" if mode == "send" else "receive", "--vmia", PUBLIC / "vmia.exe"]
     if mode != "send":
-        cmd += ["--root", PACK]
+        cmd += ["--root", PACK, "--timings"]
         if mode == "lazy":
             cmd.append("--lazy")
     with handoff.child(cmd) as worker:
@@ -210,6 +218,7 @@ def windows():
             errors.append(str(exc))
 
     os.environ["VMIA_HOME"] = str(Path("state").absolute())
+    os.environ["VMIA_HANDOFF_PROFILE"] = "1"
     deadline = time.monotonic() + 180
     last_error = None
     while time.monotonic() < deadline:
