@@ -151,7 +151,10 @@ int darwin_shared_write(const DarwinSharedBanks *banks, void *destination, const
         !place_of(banks, (uintptr_t)destination, &place, &offset))
         return 0;
     if (offset % BANK < HEADER) {
-        // The engine's own header: written once, as the engine starts.
+        // The engine's own header: written once, as the engine starts. Skip mprotect when
+        // identical bytes are already present so attaching an in-process child never strips
+        // PROT_EXEC from a live shared bank header.
+        if (memcmp(destination, source, size) == 0) return 1;
         void *page = (void *)(banks->places[place] + (offset / BANK) * (uintptr_t)BANK);
         if (mprotect(page, HEADER, PROT_READ | PROT_WRITE) == 0) {
             memcpy(destination, source, size);
