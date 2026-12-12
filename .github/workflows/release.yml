@@ -20,11 +20,15 @@ env:
 jobs:
   preflight:
     uses: ./.github/workflows/release-preflight.yml
+    with:
+      full: true
 
   build-linux-cross:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, vmia]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-moon-zig
         with:
           node: 'false'
@@ -40,9 +44,11 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64, vmia]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-moon-zig
         with:
           node: 'false'
@@ -63,15 +69,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
+          - os: Linux
+            arch: X64
             artifact: release-linux-cross
             targets: linux-x86_64 linux-aarch64 windows-x86_64 windows-aarch64 wasm
-          - runner: macos-15
+          - os: macOS
+            arch: ARM64
             artifact: release-macos
             targets: macos-arm64 macos-rosetta-x86_64
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, '${{ matrix.os }}', '${{ matrix.arch }}', vmia]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-moon-zig
         with:
           node: 'false'
@@ -92,18 +102,18 @@ jobs:
 
   publish:
     needs: [preflight, verify]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, vmia]
     steps:
       - name: Download verified archives
         uses: actions/download-artifact@v4
         with:
           pattern: release-*
-          path: dist
+          path: ${{ runner.temp }}/verified
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
         run: |
-          cd dist
+          cd "$RUNNER_TEMP/verified"
           sha256sum *.tar.gz *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -111,7 +121,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: vmia-release-${{ env.VMIA_RELEASE_VERSION }}
-          path: dist/*
+          path: ${{ runner.temp }}/verified/*
           if-no-files-found: error
 
   publish-wisp:
@@ -119,7 +129,7 @@ jobs:
     if: >-
       github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
       needs.preflight.result == 'success' && needs.publish.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, vmia]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -128,18 +138,18 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: vmia-release-${{ env.VMIA_RELEASE_VERSION }}
-          path: dist
+          path: ${{ runner.temp }}/verified
       - name: Upload and verify downloads on wisp.me
         env:
           R2_ACCOUNT_ID: ${{ vars.WISP_R2_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.WISP_R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.WISP_R2_SECRET_ACCESS_KEY }}
-        run: sh runtime/embed/web/cloudflare/downloads/publish.sh "$VMIA_RELEASE_VERSION" dist
+        run: sh runtime/embed/web/cloudflare/downloads/publish.sh "$VMIA_RELEASE_VERSION" "$RUNNER_TEMP/verified"
 
   publish-github:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [publish-wisp]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, vmia]
     permissions:
       contents: write
     steps:
@@ -147,7 +157,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: vmia-release-${{ env.VMIA_RELEASE_VERSION }}
-          path: dist
+          path: ${{ runner.temp }}/verified
       - name: Publish GitHub Alpha prerelease
         uses: softprops/action-gh-release@v2
         with:
@@ -160,6 +170,6 @@ jobs:
 
             [Checksums on wisp.me](https://wisp.me/downloads/${{ env.VMIA_RELEASE_VERSION }}/SHA256SUMS.txt)
           files: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/SHA256SUMS.txt
+            ${{ runner.temp }}/verified/*.tar.gz
+            ${{ runner.temp }}/verified/*.zip
+            ${{ runner.temp }}/verified/SHA256SUMS.txt

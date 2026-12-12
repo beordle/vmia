@@ -8,9 +8,11 @@ permissions:
 
 jobs:
   fixtures:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, vmia]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -19,8 +21,7 @@ jobs:
           go-version: '1.25.0'
           cache: false
       - run: |
-          python -m pip install --target "$RUNNER_TEMP/zigpkg" ziglang==0.15.2
-          export ZIG="$RUNNER_TEMP/zigpkg/ziglang/zig"
+          sh tests/release/check_tools.sh --no-node
           out="$RUNNER_TEMP/platform-binaries"
           python tests/elf-runtime/baseline_probe.py build "$out/fixtures" --arch x86_64 --arch aarch64
           python tests/elf-runtime/go_fixtures.py "$out/go-fixtures" --arch x86_64 --arch aarch64
@@ -40,20 +41,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - host: ubuntu-latest
-            lane: linux-native-x86_64
-          - host: ubuntu-24.04-arm
-            lane: linux-native-aarch64
-          - host: macos-15
-            lane: macos-arm64
-          - host: windows-2025
-            lane: windows-x64
-          - host: windows-11-arm
-            lane: windows-arm64
-    runs-on: ${{ matrix.host }}
+        lane: ${{ fromJSON(vars.VMIA_PROBE_LANES || '["linux-native-x86_64","windows-x64"]') }}
+    runs-on:
+      - self-hosted
+      - vmia
+      - ${{ startsWith(matrix.lane, 'windows-') && 'Windows' || startsWith(matrix.lane, 'macos-') && 'macOS' || 'Linux' }}
+      - ${{ (endsWith(matrix.lane, 'arm64') || endsWith(matrix.lane, 'aarch64')) && 'ARM64' || 'X64' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -104,6 +101,7 @@ jobs:
             windows-arm64)
               probe --platform "$LANE" --worker "$binaries/windows-arm64/vmia-arm64.exe"
               ;;
+            *) echo "Unknown platform $LANE" >&2; exit 2 ;;
           esac
       - name: Run FD table and socket regressions
         if: ${{ !cancelled() && (startsWith(matrix.lane, 'linux-native-') || matrix.lane == 'macos-arm64') }}
@@ -137,6 +135,8 @@ jobs:
       VMIA_CROSSOVER_SERIAL_PREFIX: ${{ vars.VMIA_CROSSOVER_SERIAL_PREFIX }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
