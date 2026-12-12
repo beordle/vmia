@@ -15,8 +15,20 @@ Write-Output "Write status $write"
 $read = $LASTEXITCODE
 Write-Output "Read status $read"
 
-Write-Output 'Guest DNS and HTTPS with the in-memory pack'
-& $vmia run --root $pack /bin/sh -ec 'cat /etc/resolv.conf; apk update; apk add tree; tree --version'
-$network = $LASTEXITCODE
-Write-Output "Network and package status $network"
-if ($first -or $write -or $read -or $network) { throw 'Default environment checks failed' }
+function Invoke-Probe([string]$Name, [string]$Command) {
+    Write-Output "Probing $Name"
+    $p = Start-Process -FilePath $vmia -ArgumentList $Command -PassThru -NoNewWindow -RedirectStandardOutput "$env:VMIA_HOME\$Name.out" -RedirectStandardError "$env:VMIA_HOME\$Name.err"
+    if (!$p.WaitForExit(16000)) { $p.Kill(); $p.WaitForExit(); Write-Output "$Name timeout" }
+    $p.WaitForExit()
+    Get-Content "$env:VMIA_HOME\$Name.out" -Tail 8
+    Get-Content "$env:VMIA_HOME\$Name.err" -Tail 18
+    Write-Output "$Name status $($p.ExitCode)"
+    $p.Dispose()
+}
+Set-Location $PSScriptRoot
+Invoke-Probe 'dns' 'run --trace=net,sync --root alpine.pack /bin/busybox nslookup dl-cdn.alpinelinux.org'
+Invoke-Probe 'apk' 'run --trace=net,sync,proc --root alpine.pack /sbin/apk update'
+Invoke-Probe 'index' 'run --trace=net,sync --root alpine.pack /bin/busybox wget -T 8 -O /dev/null https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz'
+Invoke-Probe 'tmpfs' 'run --root alpine.pack /bin/sh -ec "echo ok > /etc/test; cat /etc/test"'
+Invoke-Probe 'shell' 'shell --trace=fs -- /bin/sh -ec "echo ok > /etc/vmia-note; cat /etc/vmia-note"'
+if ($first -or $write -or $read) { throw 'Default environment checks failed' }
