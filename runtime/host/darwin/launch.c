@@ -33,6 +33,7 @@
 #include "core/host_sandbox.h"
 #include "core/instance/launch.h"
 
+#include <copyfile.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -41,6 +42,7 @@
 #include <mach-o/dyld.h>
 #include <poll.h>
 #include <pthread.h>
+#include <removefile.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -51,6 +53,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <termios.h>
 #include <unistd.h>
@@ -95,7 +98,42 @@ static int copy_file_mode(const char *src, const char *dst, mode_t mode) {
     return err;
 }
 
-static void install_guest_camera_plugin(const char *worker, const char *upper) {
+// Metal discovers the driver through /System/Library/Extensions. Publish the entire
+// signed bundle together, without hiding lower extensions or replacing a guest copy.
+static int install_guest_metal_plugin(const char *dir, const char *upper) {
+    char src[PATH_MAX], path[PATH_MAX], dst[PATH_MAX], staging[PATH_MAX];
+    if (snprintf(src, sizeof(src), "%s/VMIAMetal.bundle", dir) >= (int)sizeof(src))
+        return ENAMETOOLONG;
+    struct stat st;
+    if (lstat(src, &st)) return errno == ENOENT ? 0 : errno;
+    if (!S_ISDIR(st.st_mode)) return ENOTDIR;
+
+    const char *parents[] = {"System", "System/Library", "System/Library/Extensions"};
+    for (size_t i = 0; i < sizeof(parents) / sizeof(parents[0]); ++i) {
+        if (snprintf(path, sizeof(path), "%s/%s", upper, parents[i]) >= (int)sizeof(path))
+            return ENAMETOOLONG;
+        if (mkdir(path, 0755) && errno != EEXIST) return errno;
+        if (lstat(path, &st)) return errno;
+        if (!S_ISDIR(st.st_mode)) return ENOTDIR;
+    }
+    if (snprintf(dst, sizeof(dst), "%s/VMIAMetal.bundle", path) >= (int)sizeof(dst) ||
+        snprintf(staging, sizeof(staging), "%s/.vmia-metal.XXXXXX", path) >= (int)sizeof(staging))
+        return ENAMETOOLONG;
+    if (!lstat(dst, &st)) return 0;
+    if (errno != ENOENT) return errno;
+    if (!mkdtemp(staging)) return errno;
+    int error = 0;
+    if (snprintf(path, sizeof(path), "%s/VMIAMetal.bundle", staging) >= (int)sizeof(path))
+        error = ENAMETOOLONG;
+    else if (copyfile(src, path, NULL, COPYFILE_RECURSIVE | COPYFILE_DATA | COPYFILE_STAT | COPYFILE_NOFOLLOW))
+        error = errno;
+    else if (renamex_np(path, dst, RENAME_EXCL) && errno != EEXIST)
+        error = errno;
+    removefile(staging, NULL, REMOVEFILE_RECURSIVE);
+    return error;
+}
+
+static void install_guest_plugins(const char *worker, const char *upper) {
     char dir[PATH_MAX];
     const char *marker = strstr(worker, "/ELFRuntimeWorker.app/");
     size_t dlen = marker ? (size_t)(marker - worker) : 0;
@@ -107,6 +145,9 @@ static void install_guest_camera_plugin(const char *worker, const char *upper) {
     if (dlen >= sizeof(dir)) return;
     memcpy(dir, worker, dlen);
     dir[dlen] = '\0';
+
+    int error = install_guest_metal_plugin(dir, upper);
+    if (error) fprintf(stderr, "vmia: cannot install guest VMIAMetal.bundle (%s)\n", strerror(error));
 
     char src_plist[PATH_MAX], src_bin[PATH_MAX];
     if (snprintf(src_plist, sizeof(src_plist), "%s/VMIACamera.plugin/Contents/Info.plist", dir) >= (int)sizeof(src_plist) ||
@@ -225,7 +266,7 @@ static int role_boot_darwin(int argc, char **argv) {
     if (upper && !strcmp(rootfs, "/")) {
         // Audio uses Apple's built-in /System/Library/Audio/Plug-Ins/HAL/AppleVirtIOSound.driver
         // matched natively via in-kernel IOKit (zero rootfs modification).
-        install_guest_camera_plugin(worker, upper);
+        install_guest_plugins(worker, upper);
     }
     if (settings.record_full && !settings.record) return 2;
     if (restore_path || settings.record) return instance_boot_darwin_restore(worker, rootfs, control, restore_path, restore_lazy, &settings);

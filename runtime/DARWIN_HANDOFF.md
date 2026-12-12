@@ -74,9 +74,30 @@
 4. **帧缓冲全像素验证**：
    用控制 socket 拉取 `darwin_instance_display_frame`，检查 `serial`、`width×height` 与全像素非黑计数，区分"未出帧 (`err=35`)"、"纯黑帧 (`alpha=255, RGB=0`)"与"已渲染 UI"。
 
-## 下一步可选优化
+## Finder 启动回归（2026-12-12，macOS 26.0.1）
 
-完整 macOS 26 锁屏 / 登录界面已稳定点亮并实现核心/GUI 守护进程全程零崩溃、零 SIGBUS。后续可继续推进：
+在 `2a4752f92` 上使用空白写入层，WindowServer 在 Metal 合成能力检查处反复收到
+`SIGABRT`。将构建目录的签名 `VMIAMetal.bundle` 补入来宾后，下一次启动显示了登录界面。
+新构建的设备检查见 [GPU 测试说明](refactor/41-gpu.md)。在本轮实例里创建测试用户时
+`opendirectoryd` 两次在 `CFArrayGetCount` 崩溃，未建立图形会话。
+
+以下对照只在一次性完整来宾内执行。先确认显示登录界面，在没有 `gui/501` 时通过
+`exec-darwin` 直接启动 Finder。首次运行可能需要等待用户级 `lsd` 登记应用，保留启动日志和
+本实例的崩溃报告。用同一写入层补齐用户目录后再运行一次。
+
+```sh
+finder=/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
+"$vmia" exec-darwin "$control" --user 501:20 "$finder"
+"$vmia" exec-darwin "$control" --user 501:20 /bin/mkdir -p /Users/vmia/Desktop /Users/vmia/Documents /Users/vmia/Downloads
+"$vmia" exec-darwin "$control" --user 501:20 "$finder"
+```
+
+两次均在 `NodeCopyPathName → TNode::GetPath → TNode::GetFullPOSIXPathDetails` 收到
+`SIGSEGV`，访问地址 `0x40`，本机共享缓存偏移 `0x624a070`。两次的故障线程都刚完成
+两次 `getfsstat`，各返回 3。尚未确认挂载表与故障之间的因果关系。旧的
+`HomeNode` 访问 `0x10` 需要在登录后的会话中另行验证。
+
+## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。
 2. **`systemstats` 空转优化**：排查 `libsysmon` 周期性采集循环中的 Mach MIG 调用，进一步降低后台待机 CPU。
