@@ -1,17 +1,32 @@
 #include "core/task/darwin_devices.h"
+#include "core/instance/instance.h"
 
+#include <stdatomic.h>
 #include <string.h>
+
+static void darwin_dev_lock(KernelDarwinDevices *dev) {
+    if (!dev) return;
+    uint32_t expected = 0;
+    while (!atomic_compare_exchange_weak_explicit(&dev->lock, &expected, 1u,
+                                                  memory_order_acquire, memory_order_relaxed))
+        expected = 0;
+}
+
+static void darwin_dev_unlock(KernelDarwinDevices *dev) {
+    if (!dev) return;
+    atomic_store_explicit(&dev->lock, 0u, memory_order_release);
+}
 
 // ============================================================================
 // 1. Virtual Display Backlight (AppleARMBacklight)
 // ============================================================================
 
-static uint64_t bl_brightness = 512;
+static const uint64_t bl_brightness_default = 512;
 static const uint64_t bl_brightness_min = 0;
 static const uint64_t bl_brightness_max = 1024;
 static const uint64_t bl_nits_min = 2;
 static const uint64_t bl_nits_max = 500;
-static uint64_t bl_nits_current = 300;
+static const uint64_t bl_nits_default = 300;
 static const uint64_t bl_true = 1;
 
 static const DarwinIOProperty darwin_dev_backlight_props[] = {
@@ -20,16 +35,37 @@ static const DarwinIOProperty darwin_dev_backlight_props[] = {
      sizeof("AppleARMBacklightUserClient") - 1},
     {"backlight-enable", &bl_true, DARWIN_IO_PROPERTY_BOOL, 0},
     {"enable", &bl_true, DARWIN_IO_PROPERTY_BOOL, 0},
-    {"brightness", &bl_brightness, DARWIN_IO_PROPERTY_NUMBER, sizeof(bl_brightness)},
+    {"brightness", &bl_brightness_default, DARWIN_IO_PROPERTY_NUMBER, sizeof(bl_brightness_default)},
     {"brightness-min", &bl_brightness_min, DARWIN_IO_PROPERTY_NUMBER, sizeof(bl_brightness_min)},
     {"brightness-max", &bl_brightness_max, DARWIN_IO_PROPERTY_NUMBER, sizeof(bl_brightness_max)},
-    {"linear-brightness", &bl_brightness, DARWIN_IO_PROPERTY_NUMBER, sizeof(bl_brightness)},
+    {"linear-brightness", &bl_brightness_default, DARWIN_IO_PROPERTY_NUMBER, sizeof(bl_brightness_default)},
     {"linear-brightness-min", &bl_brightness_min, DARWIN_IO_PROPERTY_NUMBER, sizeof(bl_brightness_min)},
     {"linear-brightness-max", &bl_brightness_max, DARWIN_IO_PROPERTY_NUMBER, sizeof(bl_brightness_max)},
     {"nits-min", &bl_nits_min, DARWIN_IO_PROPERTY_NUMBER, sizeof(bl_nits_min)},
     {"nits-max", &bl_nits_max, DARWIN_IO_PROPERTY_NUMBER, sizeof(bl_nits_max)},
-    {"nits-current", &bl_nits_current, DARWIN_IO_PROPERTY_NUMBER, sizeof(bl_nits_current)},
+    {"nits-current", &bl_nits_default, DARWIN_IO_PROPERTY_NUMBER, sizeof(bl_nits_default)},
 };
+
+const DarwinIOProperty *darwin_device_backlight_get(const KernelDarwinDevices *dev, const char *key,
+                                                    DarwinIOProperty *storage) {
+    if (!key) return NULL;
+    if (dev && dev->bl_initialized && storage) {
+        if (!strcmp(key, "brightness") || !strcmp(key, "linear-brightness")) {
+            *storage = (DarwinIOProperty){key, &dev->bl_brightness, DARWIN_IO_PROPERTY_NUMBER,
+                                          sizeof(dev->bl_brightness)};
+            return storage;
+        }
+        if (!strcmp(key, "nits-current")) {
+            *storage = (DarwinIOProperty){key, &dev->bl_nits_current, DARWIN_IO_PROPERTY_NUMBER,
+                                          sizeof(dev->bl_nits_current)};
+            return storage;
+        }
+    }
+    size_t count = sizeof(darwin_dev_backlight_props) / sizeof(DarwinIOProperty);
+    for (size_t i = 0; i < count; ++i)
+        if (!strcmp(darwin_dev_backlight_props[i].key, key)) return &darwin_dev_backlight_props[i];
+    return NULL;
+}
 
 DarwinDevicePropertyTable darwin_device_backlight_properties(void) {
     return (DarwinDevicePropertyTable){
@@ -48,27 +84,40 @@ int darwin_device_backlight_conforms(const char *class_name) {
            !strcmp(class_name, "OSObject");
 }
 
-uint32_t darwin_device_backlight_call_method(const DarwinIOMethod *method,
+uint32_t darwin_device_backlight_call_method(KernelDarwinDevices *dev, const DarwinIOMethod *method,
                                              uint8_t *out_struct, size_t out_struct_cap, size_t *out_struct_size,
                                              uint64_t *out_scalars, uint32_t *out_scalar_count) {
     if (out_struct_size) *out_struct_size = 0;
     if (out_scalar_count) *out_scalar_count = 0;
     if (!method) return DARWIN_IO_RETURN_BAD_ARGUMENT;
 
+    uint64_t brightness = bl_brightness_default;
+    uint64_t nits = bl_nits_default;
+    darwin_dev_lock(dev);
+    if (dev && dev->bl_initialized) {
+        brightness = dev->bl_brightness;
+        nits = dev->bl_nits_current;
+    }
     // Update virtual brightness when a scalar setter is invoked (selector 1/2), and return
     // current brightness / nits on scalar queries.
     if (method->scalar_count >= 1 && method->scalars) {
         uint64_t val = 0;
         memcpy(&val, method->scalars, sizeof(val));
         if (val <= bl_brightness_max) {
-            bl_brightness = val;
-            bl_nits_current = bl_nits_min + (val * (bl_nits_max - bl_nits_min)) / bl_brightness_max;
+            brightness = val;
+            nits = bl_nits_min + (val * (bl_nits_max - bl_nits_min)) / bl_brightness_max;
+            if (dev) {
+                dev->bl_brightness = brightness;
+                dev->bl_nits_current = nits;
+                dev->bl_initialized = 1;
+            }
         }
     }
+    darwin_dev_unlock(dev);
     if (out_scalars && out_scalar_count && method->output_scalars) {
         memset(out_scalars, 0, method->output_scalars * sizeof(uint64_t));
-        out_scalars[0] = bl_brightness;
-        if (method->output_scalars >= 2) out_scalars[1] = bl_nits_current;
+        out_scalars[0] = brightness;
+        if (method->output_scalars >= 2) out_scalars[1] = nits;
         *out_scalar_count = method->output_scalars;
     }
     if (out_struct && out_struct_size && method->output_size && method->output_size <= out_struct_cap) {
@@ -212,19 +261,8 @@ enum {
     VSND_RATE_48000 = 7,
 };
 
-typedef struct {
-    uint32_t sample_rate;
-    uint32_t channels;
-    uint32_t host_stream;
-    int running;
-} VirtioSndStreamState;
-
-static VirtioSndStreamState vsnd_streams[2] = {
-    {.sample_rate = 48000, .channels = 2},
-    {.sample_rate = 48000, .channels = 2},
-};
-
-uint32_t darwin_device_virtio_sound_call_method(const HostAudio *audio, const DarwinIOMethod *method,
+uint32_t darwin_device_virtio_sound_call_method(KernelDarwinDevices *dev, const HostAudio *audio,
+                                                const DarwinIOMethod *method,
                                                 uint8_t *out_struct, size_t out_struct_cap, size_t *out_struct_size,
                                                 uint64_t *out_scalars, uint32_t *out_scalar_count) {
     if (out_struct_size) *out_struct_size = 0;
@@ -252,8 +290,11 @@ uint32_t darwin_device_virtio_sound_call_method(const HostAudio *audio, const Da
         return 0;
     }
 
-    if (stream_id >= 2) return DARWIN_IO_RETURN_BAD_ARGUMENT;
-    VirtioSndStreamState *st = &vsnd_streams[stream_id];
+    if (stream_id >= KERNEL_DARWIN_VSND_STREAMS) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    KernelDarwinVsndStream local_stream = {.sample_rate = 48000, .channels = 2};
+    KernelDarwinVsndStream *st = dev ? &dev->vsnd_streams[stream_id] : &local_stream;
+    if (!st->sample_rate) st->sample_rate = 48000;
+    if (!st->channels) st->channels = 2;
 
     if (method->selector == VSND_SEL_PCM_SET_PARAMS) {
         if (method->input && method->input_size >= 16) {
@@ -359,21 +400,6 @@ DarwinDevicePropertyTable darwin_device_platform_properties(void) {
 // 2. Virtual NVRAM (IODTNVRAM)
 // ============================================================================
 
-enum {
-    DARWIN_NVRAM_MAX_ENTRIES = 32,
-    DARWIN_NVRAM_KEY_MAX = 96,
-    DARWIN_NVRAM_VAL_MAX = 256,
-};
-
-typedef struct {
-    int used;
-    char key[DARWIN_NVRAM_KEY_MAX];
-    uint8_t value[DARWIN_NVRAM_VAL_MAX];
-    uint32_t type;
-    uint32_t size;
-    DarwinIOProperty prop;
-} DarwinNvramEntry;
-
 static const uint8_t nvram_audio_vol[] = {0x40};
 static const uint8_t nvram_audio_db[] = {0x00};
 static const uint8_t nvram_prev_lang[] = "en-US:0";
@@ -390,8 +416,6 @@ static const DarwinIOProperty darwin_dev_nvram_defaults[] = {
     {"auto-boot", nvram_auto_boot, DARWIN_IO_PROPERTY_DATA, sizeof(nvram_auto_boot) - 1},
 };
 
-static DarwinNvramEntry darwin_nvram_store[DARWIN_NVRAM_MAX_ENTRIES];
-
 DarwinDevicePropertyTable darwin_device_nvram_properties(void) {
     return (DarwinDevicePropertyTable){
         .properties = darwin_dev_nvram_defaults,
@@ -407,11 +431,21 @@ int darwin_device_nvram_conforms(const char *class_name) {
            !strcmp(class_name, "OSObject");
 }
 
-const DarwinIOProperty *darwin_device_nvram_get(const char *key) {
+const DarwinIOProperty *darwin_device_nvram_get(const KernelDarwinDevices *dev, const char *key,
+                                                DarwinIOProperty *storage) {
     if (!key) return NULL;
-    for (size_t i = 0; i < DARWIN_NVRAM_MAX_ENTRIES; ++i) {
-        if (darwin_nvram_store[i].used && !strcmp(darwin_nvram_store[i].key, key))
-            return &darwin_nvram_store[i].prop;
+    if (dev && storage) {
+        for (size_t i = 0; i < KERNEL_DARWIN_NVRAM_MAX; ++i) {
+            if (dev->nvram[i].used && !strcmp(dev->nvram[i].key, key)) {
+                *storage = (DarwinIOProperty){
+                    .key = dev->nvram[i].key,
+                    .value = dev->nvram[i].value,
+                    .type = dev->nvram[i].type,
+                    .size = dev->nvram[i].size,
+                };
+                return storage;
+            }
+        }
     }
     size_t count = sizeof(darwin_dev_nvram_defaults) / sizeof(DarwinIOProperty);
     for (size_t i = 0; i < count; ++i) {
@@ -421,61 +455,80 @@ const DarwinIOProperty *darwin_device_nvram_get(const char *key) {
     return NULL;
 }
 
-int darwin_device_nvram_set(const char *key, const void *value, uint32_t type, uint32_t size) {
+int darwin_device_nvram_set(KernelDarwinDevices *dev, const char *key,
+                            const void *value, uint32_t type, uint32_t size) {
     if (!key || !*key) return -1;
     // Standard Apple sync/delete pseudo-keys succeed as no-ops.
     if (!strcmp(key, "IONVRAM-SYNCNOW-PROPERTY") || !strcmp(key, "IONVRAM-FORCESYNCNOW-PROPERTY"))
         return 0;
+    if (!dev) return 0;
     size_t klen = strlen(key);
-    if (klen >= DARWIN_NVRAM_KEY_MAX || size > DARWIN_NVRAM_VAL_MAX) return -1;
+    if (klen >= KERNEL_DARWIN_NVRAM_KEY_MAX || size > KERNEL_DARWIN_NVRAM_VAL_MAX) return -1;
 
-    DarwinNvramEntry *slot = NULL;
-    for (size_t i = 0; i < DARWIN_NVRAM_MAX_ENTRIES; ++i) {
-        if (darwin_nvram_store[i].used && !strcmp(darwin_nvram_store[i].key, key)) {
-            slot = &darwin_nvram_store[i];
+    darwin_dev_lock(dev);
+    KernelDarwinNvramEntry *slot = NULL;
+    for (size_t i = 0; i < KERNEL_DARWIN_NVRAM_MAX; ++i) {
+        if (dev->nvram[i].used && !strcmp(dev->nvram[i].key, key)) {
+            slot = &dev->nvram[i];
             break;
         }
-        if (!slot && !darwin_nvram_store[i].used) slot = &darwin_nvram_store[i];
+        if (!slot && !dev->nvram[i].used) slot = &dev->nvram[i];
     }
-    if (!slot) return -1;
+    if (!slot) {
+        darwin_dev_unlock(dev);
+        return -1;
+    }
     slot->used = 1;
     memcpy(slot->key, key, klen + 1);
     if (size && value) memcpy(slot->value, value, size);
-    if (type == DARWIN_IO_PROPERTY_STRING && size < DARWIN_NVRAM_VAL_MAX) slot->value[size] = '\0';
+    if (type == DARWIN_IO_PROPERTY_STRING && size < KERNEL_DARWIN_NVRAM_VAL_MAX) slot->value[size] = '\0';
     slot->type = type;
     slot->size = size;
-    slot->prop = (DarwinIOProperty){
-        .key = slot->key,
-        .value = slot->value,
-        .type = slot->type,
-        .size = slot->size,
-    };
+    darwin_dev_unlock(dev);
     return 0;
 }
 
-size_t darwin_device_nvram_list(DarwinIOProperty *out, size_t max_count) {
+size_t darwin_device_nvram_list(const KernelDarwinDevices *dev, DarwinIOProperty *out, size_t max_count) {
     size_t n = 0;
     size_t def_count = sizeof(darwin_dev_nvram_defaults) / sizeof(DarwinIOProperty);
     for (size_t i = 0; i < def_count && n < max_count; ++i) {
-        const DarwinIOProperty *override = NULL;
-        for (size_t j = 0; j < DARWIN_NVRAM_MAX_ENTRIES; ++j) {
-            if (darwin_nvram_store[j].used && !strcmp(darwin_nvram_store[j].key, darwin_dev_nvram_defaults[i].key)) {
-                override = &darwin_nvram_store[j].prop;
-                break;
+        DarwinIOProperty override = {0};
+        int has_override = 0;
+        if (dev) {
+            for (size_t j = 0; j < KERNEL_DARWIN_NVRAM_MAX; ++j) {
+                if (dev->nvram[j].used && !strcmp(dev->nvram[j].key, darwin_dev_nvram_defaults[i].key)) {
+                    override = (DarwinIOProperty){
+                        .key = dev->nvram[j].key,
+                        .value = dev->nvram[j].value,
+                        .type = dev->nvram[j].type,
+                        .size = dev->nvram[j].size,
+                    };
+                    has_override = 1;
+                    break;
+                }
             }
         }
-        out[n++] = override ? *override : darwin_dev_nvram_defaults[i];
+        out[n++] = has_override ? override : darwin_dev_nvram_defaults[i];
     }
-    for (size_t j = 0; j < DARWIN_NVRAM_MAX_ENTRIES && n < max_count; ++j) {
-        if (!darwin_nvram_store[j].used) continue;
-        int is_default = 0;
-        for (size_t i = 0; i < def_count; ++i) {
-            if (!strcmp(darwin_nvram_store[j].key, darwin_dev_nvram_defaults[i].key)) {
-                is_default = 1;
-                break;
+    if (dev) {
+        for (size_t j = 0; j < KERNEL_DARWIN_NVRAM_MAX && n < max_count; ++j) {
+            if (!dev->nvram[j].used) continue;
+            int is_default = 0;
+            for (size_t i = 0; i < def_count; ++i) {
+                if (!strcmp(dev->nvram[j].key, darwin_dev_nvram_defaults[i].key)) {
+                    is_default = 1;
+                    break;
+                }
+            }
+            if (!is_default) {
+                out[n++] = (DarwinIOProperty){
+                    .key = dev->nvram[j].key,
+                    .value = dev->nvram[j].value,
+                    .type = dev->nvram[j].type,
+                    .size = dev->nvram[j].size,
+                };
             }
         }
-        if (!is_default) out[n++] = darwin_nvram_store[j].prop;
     }
     return n;
 }
@@ -630,7 +683,7 @@ typedef struct {
     uint8_t value[8];
 } DarwinSmcKeyEntry;
 
-static DarwinSmcKeyEntry darwin_smc_keys[] = {
+static const DarwinSmcKeyEntry darwin_smc_keys[] = {
     // Key count (#KEY) — patched dynamically on read
     {SMC_FOURCC('#', 'K', 'E', 'Y'), SMC_FOURCC('u', 'i', '3', '2'), 4, 0x80, {0, 0, 0, 16}},
     // SMC firmware revision
@@ -657,15 +710,18 @@ static DarwinSmcKeyEntry darwin_smc_keys[] = {
     {SMC_FOURCC('W', 'D', 'T', '0'), SMC_FOURCC('u', 'i', '3', '2'), 4, 0xc0, {0, 0, 0, 0}},
 };
 
-static DarwinSmcKeyEntry *darwin_smc_find_key(uint32_t key) {
+_Static_assert(sizeof(darwin_smc_keys) / sizeof(darwin_smc_keys[0]) <= KERNEL_DARWIN_SMC_KEYS_MAX,
+               "SMC key table fits in KernelDarwinDevices");
+
+static int darwin_smc_find_key_index(uint32_t key) {
     size_t count = sizeof(darwin_smc_keys) / sizeof(darwin_smc_keys[0]);
     for (size_t i = 0; i < count; ++i) {
-        if (darwin_smc_keys[i].key == key) return &darwin_smc_keys[i];
+        if (darwin_smc_keys[i].key == key) return (int)i;
     }
-    return NULL;
+    return -1;
 }
 
-uint32_t darwin_device_smc_call_method(const DarwinIOMethod *method,
+uint32_t darwin_device_smc_call_method(KernelDarwinDevices *dev, const DarwinIOMethod *method,
                                        uint8_t *out_struct, size_t out_struct_cap, size_t *out_struct_size,
                                        uint64_t *out_scalars, uint32_t *out_scalar_count) {
     if (out_struct_size) *out_struct_size = 0;
@@ -701,8 +757,9 @@ uint32_t darwin_device_smc_call_method(const DarwinIOMethod *method,
                 out.result = SMC_RESULT_KEY_NOT_FOUND;
             }
         } else if (in.data8 == SMC_CMD_GET_KEY_INFO) {
-            DarwinSmcKeyEntry *entry = darwin_smc_find_key(in.key);
-            if (entry) {
+            int idx = darwin_smc_find_key_index(in.key);
+            if (idx >= 0) {
+                const DarwinSmcKeyEntry *entry = &darwin_smc_keys[idx];
                 out.keyInfo.dataSize = entry->data_size;
                 out.keyInfo.dataType = entry->data_type;
                 out.keyInfo.dataAttributes = entry->data_attrs;
@@ -711,8 +768,9 @@ uint32_t darwin_device_smc_call_method(const DarwinIOMethod *method,
                 out.result = SMC_RESULT_KEY_NOT_FOUND;
             }
         } else if (in.data8 == SMC_CMD_READ_KEY) {
-            DarwinSmcKeyEntry *entry = darwin_smc_find_key(in.key);
-            if (entry) {
+            int idx = darwin_smc_find_key_index(in.key);
+            if (idx >= 0) {
+                const DarwinSmcKeyEntry *entry = &darwin_smc_keys[idx];
                 out.keyInfo.dataSize = entry->data_size;
                 out.keyInfo.dataType = entry->data_type;
                 out.keyInfo.dataAttributes = entry->data_attrs;
@@ -721,6 +779,10 @@ uint32_t darwin_device_smc_call_method(const DarwinIOMethod *method,
                     out.bytes[1] = (uint8_t)((key_count >> 16) & 0xff);
                     out.bytes[2] = (uint8_t)((key_count >> 8) & 0xff);
                     out.bytes[3] = (uint8_t)(key_count & 0xff);
+                } else if (dev && dev->smc_override_valid[idx]) {
+                    darwin_dev_lock(dev);
+                    memcpy(out.bytes, dev->smc_override_value[idx], entry->data_size);
+                    darwin_dev_unlock(dev);
                 } else {
                     memcpy(out.bytes, entry->value, entry->data_size);
                 }
@@ -729,9 +791,12 @@ uint32_t darwin_device_smc_call_method(const DarwinIOMethod *method,
                 out.result = SMC_RESULT_KEY_NOT_FOUND;
             }
         } else if (in.data8 == SMC_CMD_WRITE_KEY) {
-            DarwinSmcKeyEntry *entry = darwin_smc_find_key(in.key);
-            if (entry && entry->data_size <= sizeof(entry->value)) {
-                memcpy(entry->value, in.bytes, entry->data_size);
+            int idx = darwin_smc_find_key_index(in.key);
+            if (idx >= 0 && dev && darwin_smc_keys[idx].data_size <= sizeof(dev->smc_override_value[idx])) {
+                darwin_dev_lock(dev);
+                memcpy(dev->smc_override_value[idx], in.bytes, darwin_smc_keys[idx].data_size);
+                dev->smc_override_valid[idx] = 1;
+                darwin_dev_unlock(dev);
             }
             out.result = SMC_RESULT_OK;
         } else {
@@ -816,6 +881,187 @@ int darwin_device_net_controller_conforms(const char *class_name) {
 int darwin_device_net_interface_conforms(const char *class_name) {
     return !strcmp(class_name, "IOEthernetInterface") ||
            !strcmp(class_name, "IONetworkInterface") ||
+           !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
+
+// ============================================================================
+// Virtual Block Storage & APFS Volume (IOBlockStorageDevice + IOMedia disk1s1)
+// ============================================================================
+
+static const uint64_t stor_true = 1;
+static const uint64_t stor_false = 0;
+static const uint64_t stor_block_size = 4096;
+static const uint64_t stor_size_bytes = UINT64_C(256) << 30;
+static const uint64_t stor_bsd_major = 1;
+static const uint64_t stor_bsd_minor = 1;
+static const uint64_t stor_bsd_unit = 1;
+
+static const DarwinIOProperty darwin_dev_storage_props[] = {
+    {"IOClass", "VMIAVirtIOBlock", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAVirtIOBlock") - 1},
+    {"Product Name", "VMIA Virtual SSD", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA Virtual SSD") - 1},
+    {"Vendor Name", "VMIA", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA") - 1},
+    {"Medium Type", "Solid State", DARWIN_IO_PROPERTY_STRING, sizeof("Solid State") - 1},
+    {"Physical Interconnect", "Virtual Interface", DARWIN_IO_PROPERTY_STRING, sizeof("Virtual Interface") - 1},
+    {"Physical Interconnect Location", "Internal", DARWIN_IO_PROPERTY_STRING, sizeof("Internal") - 1},
+    {"Internal", &stor_true, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Removable", &stor_false, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Preferred Block Size", &stor_block_size, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_block_size)},
+};
+
+static const DarwinIOProperty darwin_dev_media_props[] = {
+    {"IOClass", "AppleAPFSVolume", DARWIN_IO_PROPERTY_STRING, sizeof("AppleAPFSVolume") - 1},
+    {"BSD Name", "disk1s1", DARWIN_IO_PROPERTY_STRING, sizeof("disk1s1") - 1},
+    {"BSD Major", &stor_bsd_major, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_major)},
+    {"BSD Minor", &stor_bsd_minor, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_minor)},
+    {"BSD Unit", &stor_bsd_unit, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_bsd_unit)},
+    {"Content", "Apple_APFS", DARWIN_IO_PROPERTY_STRING, sizeof("Apple_APFS") - 1},
+    {"UUID", "00000000-0000-1000-8000-02564D494110", DARWIN_IO_PROPERTY_STRING,
+     sizeof("00000000-0000-1000-8000-02564D494110") - 1},
+    {"Size", &stor_size_bytes, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_size_bytes)},
+    {"Preferred Block Size", &stor_block_size, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_block_size)},
+    {"Leaf", &stor_true, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Whole", &stor_false, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Writable", &stor_true, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Ejectable", &stor_false, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Removable", &stor_false, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Open", &stor_true, DARWIN_IO_PROPERTY_BOOL, 0},
+};
+
+DarwinDevicePropertyTable darwin_device_storage_device_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_storage_props,
+        .count = sizeof(darwin_dev_storage_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+DarwinDevicePropertyTable darwin_device_media_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_media_props,
+        .count = sizeof(darwin_dev_media_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+int darwin_device_storage_device_conforms(const char *class_name) {
+    return !strcmp(class_name, "VMIAVirtIOBlock") ||
+           !strcmp(class_name, "IOBlockStorageDevice") ||
+           !strcmp(class_name, "IOBlockStorageDriver") ||
+           !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
+
+int darwin_device_media_conforms(const char *class_name) {
+    return !strcmp(class_name, "AppleAPFSVolume") ||
+           !strcmp(class_name, "AppleAPFSMedia") ||
+           !strcmp(class_name, "IOMedia") ||
+           !strcmp(class_name, "IOStorage") ||
+           !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
+
+// ============================================================================
+// Virtual USB Host Controller, Bluetooth HCI, and Consumer Media-Keys HID
+// ============================================================================
+
+static const uint64_t usb_true = 1;
+static const uint64_t usb_location_id = 0x01000000;
+static const DarwinIOProperty darwin_dev_usb_props[] = {
+    {"IOClass", "VMIAUSBHostController", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAUSBHostController") - 1},
+    {"locationID", &usb_location_id, DARWIN_IO_PROPERTY_NUMBER, sizeof(usb_location_id)},
+    {"Built-In", &usb_true, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"USB Product Name", "VMIA Virtual USB Host Controller", DARWIN_IO_PROPERTY_STRING,
+     sizeof("VMIA Virtual USB Host Controller") - 1},
+};
+
+static const uint64_t bt_powered = 0;
+static const uint8_t bt_address[6] = {0x02, 0x56, 0x4d, 0x49, 0x41, 0x02};
+static const DarwinIOProperty darwin_dev_bt_props[] = {
+    {"IOClass", "VMIABluetoothHCI", DARWIN_IO_PROPERTY_STRING, sizeof("VMIABluetoothHCI") - 1},
+    {"BluetoothDeviceAddressData", bt_address, DARWIN_IO_PROPERTY_DATA, sizeof(bt_address)},
+    {"ControllerPowerState", &bt_powered, DARWIN_IO_PROPERTY_NUMBER, sizeof(bt_powered)},
+    {"Transport", "Virtual", DARWIN_IO_PROPERTY_STRING, sizeof("Virtual") - 1},
+};
+
+static const uint64_t cons_usage_page = 0x0c;
+static const uint64_t cons_usage = 0x01;
+static const uint64_t cons_vendor = 0x1234;
+static const uint64_t cons_product = 4;
+static const uint64_t cons_location_id = 0x103;
+static const uint64_t cons_true = 1;
+static const uint64_t cons_report_interval = 8000;
+
+static const DarwinIOProperty cons_usage_pair[] = {
+    {"DeviceUsagePage", &cons_usage_page, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_usage_page)},
+    {"DeviceUsage", &cons_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_usage)},
+};
+static const DarwinIOProperty cons_usage_pairs[] = {
+    {NULL, cons_usage_pair, DARWIN_IO_PROPERTY_DICT, sizeof(cons_usage_pair) / sizeof(DarwinIOProperty)},
+};
+
+static const DarwinIOProperty darwin_dev_consumer_hid_props[] = {
+    {"IOClass", "VMIAConsumerHID", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAConsumerHID") - 1},
+    {"IOProviderClass", "IOHIDDevice", DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDDevice") - 1},
+    {"LocationID", &cons_location_id, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_location_id)},
+    {"PrimaryUsagePage", &cons_usage_page, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_usage_page)},
+    {"PrimaryUsage", &cons_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_usage)},
+    {"VendorID", &cons_vendor, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_vendor)},
+    {"ProductID", &cons_product, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_product)},
+    {"Built-In", &cons_true, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"Transport", "Virtual", DARWIN_IO_PROPERTY_STRING, sizeof("Virtual") - 1},
+    {"Product", "VMIA Media Keys", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA Media Keys") - 1},
+    {"HIDServiceSupport", &cons_true, DARWIN_IO_PROPERTY_BOOL, 0},
+    {"ReportInterval", &cons_report_interval, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_report_interval)},
+    {"DeviceUsagePairs", cons_usage_pairs, DARWIN_IO_PROPERTY_ARRAY,
+     sizeof(cons_usage_pairs) / sizeof(DarwinIOProperty)},
+    {"IOUserClientClass", "IOHIDEventServiceUserClient", DARWIN_IO_PROPERTY_STRING,
+     sizeof("IOHIDEventServiceUserClient") - 1},
+};
+
+DarwinDevicePropertyTable darwin_device_usb_controller_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_usb_props,
+        .count = sizeof(darwin_dev_usb_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+DarwinDevicePropertyTable darwin_device_bluetooth_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_bt_props,
+        .count = sizeof(darwin_dev_bt_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+DarwinDevicePropertyTable darwin_device_consumer_hid_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_consumer_hid_props,
+        .count = sizeof(darwin_dev_consumer_hid_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+int darwin_device_usb_controller_conforms(const char *class_name) {
+    return !strcmp(class_name, "VMIAUSBHostController") ||
+           !strcmp(class_name, "IOUSBHostController") ||
+           !strcmp(class_name, "AppleUSBHostController") ||
+           !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
+
+int darwin_device_bluetooth_conforms(const char *class_name) {
+    return !strcmp(class_name, "VMIABluetoothHCI") ||
+           !strcmp(class_name, "IOBluetoothHCIController") ||
+           !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
+
+int darwin_device_consumer_hid_conforms(const char *class_name) {
+    return !strcmp(class_name, "VMIAConsumerHID") ||
+           !strcmp(class_name, "IOHIDEventService") ||
+           !strcmp(class_name, "IOHIDDevice") ||
            !strcmp(class_name, "IOService") ||
            !strcmp(class_name, "IORegistryEntry") ||
            !strcmp(class_name, "OSObject");

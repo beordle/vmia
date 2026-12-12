@@ -509,6 +509,8 @@ int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore 
                 }
             }
         }
+        if (restore->memory)
+            kernel_snapshot_finish_darwin_backings(inst, restore->memory->memory);
         kernel_snapshot_restore_release(restore);
         if (on_leader_ready) on_leader_ready(opaque);
         snapshot_coord_restore_leader_go(coord);

@@ -88,6 +88,7 @@ typedef struct {
     _Atomic uint32_t event; // the caller sleeps on it
     uint32_t length;     // the message's length, then the reply's
     int32_t error;       // the channel's own outcome: 0, or -ENOTCONN when aborted
+    uint32_t reply_channel; // optional Darwin SEND_ONCE reply channel to notify on abort
     KernelChannelObjects objects; // in-flight instance objects owned by the slot
 } KernelChannelSlot;
 
@@ -115,7 +116,9 @@ typedef struct {
     uint32_t references;  // holds that are not processes (a FUSE mount)
     int32_t shut_error;   // what receive answers once shut or aborted and empty; 0 while open
     uint32_t receive_in;  // carrier channel while a message holds this channel's receive right
+    int32_t receive_owner; // guest pid holding the staged message in its private queue, or 0
     uint32_t backup, backup_length, pending_backups;
+    int32_t send_once_holder; // guest pid holding the active Darwin SEND_ONCE right to this reply channel
     uint64_t backup_sequence;
     unsigned char backup_message[KERNEL_CHANNEL_BACKUP_MAX];
     KernelChannelHolder holders[KERNEL_CHANNEL_HOLDERS];
@@ -132,6 +135,8 @@ typedef struct {
     _Atomic uint64_t notify_seq;   // bumped on channel abort (dead_name) or slot free (send_possible)
     _Atomic uint64_t pid_activity_seq[KERNEL_CHANNEL_PID_BUCKETS]; // per-pid bucket queue/no-senders seq
     uint64_t sequence;
+    uint32_t free_hint;
+    uint64_t queued_bitmap[(KERNEL_CHANNEL_SLOTS + 63) / 64];
     KernelChannel channels[KERNEL_CHANNELS];
     // Only the channels opened with a user record consume this space (core/fs/fuse/conn.h).
     uint64_t users[KERNEL_CHANNEL_USER_SLOTS][KERNEL_CHANNEL_USER / 8];
@@ -172,6 +177,7 @@ typedef struct {
     const KernelChannelPart *parts;
     size_t count;
     const KernelChannelObjects *objects;
+    uint32_t reply_channel;
 } KernelChannelMessage;
 
 typedef struct {
@@ -180,7 +186,7 @@ typedef struct {
     size_t count;
 } KernelChannelMove;
 
-enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 7 }; // "KCHN"
+enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 10 }; // "KCHN"
 enum {
     KERNEL_CHANNEL_HANDLE_INDEX_BITS = 15,
     KERNEL_CHANNEL_HANDLE_INDEX_MASK = (1u << KERNEL_CHANNEL_HANDLE_INDEX_BITS) - 1,
@@ -239,6 +245,14 @@ int kernel_channel_send(KernelChannels *channels, uint32_t channel, uint64_t id,
                         const KernelChannelPart *parts, size_t count);
 // The same one-way send without waiting for a slot. Returns -EAGAIN if all slots are in use.
 int kernel_channel_try_send(KernelChannels *channels, uint32_t channel, const KernelChannelPart *parts, size_t count);
+// One-way send that also records an optional Darwin SEND_ONCE reply channel handle so that
+// channel abort or receiver death delivers MACH_NOTIFY_SEND_ONCE (71) to `reply_channel`.
+int kernel_channel_try_send_reply(KernelChannels *channels, uint32_t channel, const KernelChannelPart *parts,
+                                  size_t count, uint32_t reply_channel);
+// One-way send for Darwin SEND_ONCE replies and notifications: per XNU ipc_mqueue_send,
+// SEND_ONCE rights bypass per-port qlimit and may consume the global reply slot reserve.
+int kernel_channel_try_send_urgent(KernelChannels *channels, uint32_t channel, const KernelChannelPart *parts,
+                                   size_t count, uint32_t reply_channel);
 // Atomically queue a message and transfer the named receive holds from this
 // process to that message. Each private prefix precedes the channel's existing
 // shared queue. On error the receive holds and both queues are unchanged.
@@ -246,6 +260,7 @@ int kernel_channel_send_moves(KernelChannels *channels, uint32_t carrier, Kernel
                               const KernelChannelMove *moves, size_t count);
 // Claim all the message's receive holds, or none. Only the process receiving on
 // the carrier may claim or discard a hold. Discarding destroys its receive end.
+void kernel_channel_stage_moves(KernelChannels *channels, uint32_t carrier, const uint32_t *handles, size_t count);
 int kernel_channel_claim_moves(KernelChannels *channels, uint32_t carrier, const uint32_t *handles, size_t count);
 void kernel_channel_discard_move(KernelChannels *channels, uint32_t carrier, uint32_t handle);
 // A message whose receiver replies, with nobody waiting for the reply: it frees the slot (FUSE's
@@ -283,6 +298,10 @@ uint64_t kernel_channels_notify_seq(const KernelChannels *channels);
 // O(1) lock-free lookup of the root-namespace PID (process->pid) currently holding the receive
 // right (holders[0]) on `channel`, or 0 if unowned/invalid.
 int32_t kernel_channel_receiver_pid(const KernelChannels *channels, uint32_t channel);
+// O(1) lock-free diagnostic snapshot of a channel's ownership/queue state.
+void kernel_channel_debug_info(const KernelChannels *channels, uint32_t channel, uint32_t *state,
+                               uint32_t *receive_in, int32_t *receive_owner, uint32_t *queued,
+                               int32_t *send_once_holder);
 // O(1) lock-free check: whether root-namespace `pid` currently holds the receive right on `channel`.
 int kernel_channel_held_by(const KernelChannels *channels, uint32_t channel, int32_t pid);
 // Updates holder/sender host PIDs after multi-process snapshot restore.

@@ -240,6 +240,19 @@ int kernel_object_darwin_memory_reference(KernelObjects *view, KernelObjectId id
     return error;
 }
 
+int kernel_object_darwin_backing_attach(KernelObjects *view, KernelObjectId id) {
+    lock(view);
+    KernelObjectRecord *record = record_of(view->table, id);
+    KernelObjectHold *hold = record &&
+        (record->kind == KERNEL_OBJECT_DARWIN_SURFACE || record->kind == KERNEL_OBJECT_DARWIN_MEMORY ||
+         record->kind == KERNEL_OBJECT_DARWIN_FILEPORT) ?
+        ensure_hold(view->table, id.index, view->processes->self) : NULL;
+    int error = !hold ? -LINUX_ESTALE : hold->receipts == UINT32_MAX ? -LINUX_ENOSPC : 0;
+    if (!error) ++hold->receipts;
+    unlock(view);
+    return error;
+}
+
 int kernel_object_receipt_drop(KernelObjects *view, KernelObjectId id) {
     lock(view);
     uint32_t *link;
