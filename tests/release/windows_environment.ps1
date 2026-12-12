@@ -45,6 +45,17 @@ Assert-AccessUnchanged
 & $vmia run --root (Join-Path $PSScriptRoot 'counter.pack') -v $mount -w /work /usr/bin/guest-links
 if ($LASTEXITCODE) { throw "Linux link semantics failed ($LASTEXITCODE)" }
 Assert-AccessUnchanged
+# Host junctions are neither guest symlinks nor mount roots.
+$junction = Join-Path $project 'junction'
+New-Item -ItemType Junction -Path $junction -Target $homePath | Out-Null
+try {
+    & $vmia shell -v $mount -- /bin/sh -c 'if cat /work/junction/vmia-note; then exit 1; fi; exit 0'
+    if ($LASTEXITCODE) { throw 'Mounted directory followed a Windows junction' }
+    & $vmia shell -v "${junction}:/work" -- /bin/true
+    if (!$LASTEXITCODE) { throw 'Launcher accepted a junction as a project root' }
+} finally {
+    [IO.Directory]::Delete($junction)
+}
 & $vmia shell -v $mount -- /bin/sh -c 'exit 23'
 if ($LASTEXITCODE -ne 23) { throw 'Mounted guest exit status lost' }
 Assert-AccessUnchanged
@@ -115,6 +126,43 @@ const fs = require("node:fs");
 const files = fs.readdirSync("files");
 if (files.length !== 128 || files.reduce((n, f) => n + fs.readFileSync("files/" + f).length, 0) !== 512) process.exit(1);
 '@ | Set-Content -Encoding Ascii -Path (Join-Path $project 'scan.js')
+# Run workers concurrently and inspect the Windows ACLs while the mount is live.
+@'
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import time
+def read(i):
+    return Path("files", f"{i}.txt").read_bytes()
+with ThreadPoolExecutor(max_workers=8) as pool:
+    assert list(pool.map(read, range(1, 129))) == [b"vmia"] * 128
+Path("ready").touch()
+for _ in range(300):
+    if Path("finish").exists():
+        break
+    time.sleep(0.1)
+else:
+    raise RuntimeError("host did not respond")
+'@ | Set-Content -Encoding Ascii -Path (Join-Path $project 'parallel.py')
+$argsList = @('shell', '-v', ('"' + $mount + '"'), '-w', '/work', '--', 'python3', 'parallel.py')
+$child = Start-Process -FilePath $vmia -ArgumentList $argsList -PassThru -NoNewWindow
+try {
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while (!(Test-Path -LiteralPath (Join-Path $project 'ready'))) {
+        if ($child.HasExited -or [DateTime]::UtcNow -gt $deadline) { throw 'Concurrent reads failed' }
+        Start-Sleep -Milliseconds 100
+    }
+    Assert-AccessUnchanged
+    $value = & $vmia shell -v "${mount}:share,ro" -- /bin/cat /work/input
+    if ($LASTEXITCODE -or $value -cne 'host') { throw 'Legacy mount spelling failed' }
+    Assert-AccessUnchanged
+} finally {
+    [IO.File]::WriteAllText((Join-Path $project 'finish'), 'done')
+    if (!$child.WaitForExit(30000)) { throw 'Concurrent worker did not exit' }
+}
+if ($child.ExitCode) { throw "Concurrent worker failed ($($child.ExitCode))" }
+Assert-AccessUnchanged
+Write-Output 'Concurrent reads and live ACL checks passed'
+
 & $vmia shell -v $mount -w /work -- git add files
 if ($LASTEXITCODE) { throw 'Cannot stage scan fixtures' }
 function Measure-Project([string]$PathSpec) {
@@ -131,5 +179,3 @@ function Measure-Project([string]$PathSpec) {
     }
 }
 Measure-Project $mount
-Write-Output "Direct ACL comparison"
-Measure-Project "${mount}:share"

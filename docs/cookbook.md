@@ -48,16 +48,16 @@ From PowerShell, install the Linux tools once. Choose a dedicated NTFS project d
 ```powershell
 .\vmia.exe shell -- apk add python3 git nodejs
 $project = (Resolve-Path 'C:\work\my project').Path
-.\vmia.exe shell -v "${project}:/work:share" -w /work
+.\vmia.exe shell -v "${project}:/work" -w /work
 ```
 
 The shell starts in `/work`. Edits and deletions there immediately affect the Windows files. To inspect a project without allowing guest writes, use a read-only mount.
 
 ```powershell
-.\vmia.exe shell -v "${project}:/work:share,ro" -w /work -- git log -1
+.\vmia.exe shell -v "${project}:/work:ro" -w /work -- git log -1
 ```
 
-The `share` option grants the current AppContainer temporary access through an inheritable Windows access control entry. It requires permission to change the directory ACL. VMIA removes the entry on normal launcher exit, including a guest command that fails. Forcibly terminating the launcher can leave an entry for the old profile. Protected children may refuse inherited access. Plain `-v` keeps the existing ACL. Avoid sharing an entire drive or user profile.
+In the default Windows sandbox, the instance broker opens files under the selected directory with your Windows permissions. The worker reads and writes the opened files directly. VMIA leaves project ACLs unchanged, including during a session. Older commands with `:share` and `:share,ro` use the same broker. Choose a project folder to limit which files the guest can change.
 
 Linux symlinks created in these directories are regular files on Windows. VMIA stores the target text in the file and the link type in an NTFS extended attribute. Guest programs resolve absolute targets from the Linux root. Tools that discard extended attributes during copying lose the link type. VMIA does not translate native Windows junctions into guest links.
 

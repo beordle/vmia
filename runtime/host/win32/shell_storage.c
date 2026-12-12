@@ -28,10 +28,10 @@ static DWORD capability(const BY_HANDLE_FILE_INFORMATION *info, WindowsShellStor
     return error;
 }
 
-static DWORD edit_access(HANDLE handle, PACL current, PSID sid, DWORD rights, int remove) {
+static DWORD edit_access(HANDLE handle, PACL current, PSID sid, DWORD rights) {
     EXPLICIT_ACCESSW access = {
         .grfAccessPermissions = rights,
-        .grfAccessMode = remove ? REVOKE_ACCESS : GRANT_ACCESS,
+        .grfAccessMode = GRANT_ACCESS,
         .grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
     BuildTrusteeWithSidW(&access.Trustee, sid);
@@ -71,23 +71,7 @@ static DWORD grant(HANDLE handle, PACL current, PSID sid) {
     DWORD error = GetLastError();
     if (error != ERROR_NO_MORE_FILES && error != ERROR_FILE_NOT_FOUND) return error;
     return edit_access(handle, current, sid, FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE |
-                       FILE_DELETE_CHILD | DELETE, 0);
-}
-
-DWORD windows_share_directory(HANDLE directory, PSID sid, int read_only, int remove) {
-    BY_HANDLE_FILE_INFORMATION info;
-    if (!GetFileInformationByHandle(directory, &info)) return GetLastError();
-    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-        return ERROR_BAD_PATHNAME;
-    PSECURITY_DESCRIPTOR descriptor = NULL;
-    PACL acl = NULL;
-    DWORD error = GetSecurityInfo(directory, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &acl, NULL, &descriptor);
-    if (!error && !acl) error = ERROR_INVALID_ACL;
-    DWORD rights = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-    if (!read_only) rights |= FILE_GENERIC_WRITE | FILE_DELETE_CHILD | DELETE;
-    if (!error) error = edit_access(directory, acl, sid, rights, remove);
-    LocalFree(descriptor);
-    return error;
+                       FILE_DELETE_CHILD | DELETE);
 }
 
 DWORD windows_shell_storage(HANDLE directory, WindowsShellStorage *storage) {

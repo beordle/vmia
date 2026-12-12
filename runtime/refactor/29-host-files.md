@@ -674,8 +674,18 @@ SQLite 在 WAL 模式下建表、插入数据、关闭和重新打开。Shadow �
 
 ## 12. Windows 目录与链接的实机检查
 
-Windows 上的 `-v HOST:/work:share` 显式请求给本次 AppContainer 的独立 SID 添加临时访问项。可组合 `share,ro` 限制写入。
-启动器保留修改 ACL 的句柄，worker 只继承挂载句柄。正常退出时只撤销该 SID 的授权，保留其他授权。
-原有 `-v` 和 `--root` 不改 ACL。受保护的子项可能不继承授权。强制终止启动器可能留下旧 SID 的访问项。
+默认 AppContainer 下，启动器在接纳首个 worker 前将显式 `-v HOST:/work` 的目录句柄和只读标志登记到实例 broker。
+普通挂载和兼容写法 `:share` 都无需修改项目 ACL。`:ro` 和 `:share,ro` 都由 VFS 和 broker 分别检查只读限制。
+自动管理的 home、packages 仍使用目录 capability，镜像包由 worker 直接读取。显式 `--root` 和 `--upper` 的语义不变。
+
+文件请求复用实例管道的成员检查。每个 worker 按需打开最多八条独立连接，不占用控制请求的连接。
+请求只指定挂载编号和相对名称。broker 从已登记的根逐级打开目录，拒绝点组件和中间的 Windows 重解析点，
+把最后一个分量交给已有的 NT 目录操作。冒号和反斜线通过文件名编码保存。链接目标是 guest 数据，由 core 解析。
+打开成功后，broker 把句柄复制给发起请求的进程。读写、映射、fstat 和目录枚举直接使用该句柄。
+管道中断后不自动重放请求，以免重复执行已经生效的更名或创建。fork 子进程保留挂载编号，另建自己的管道连接。
+
+当前实现根据目录句柄重新取得挂载内相对路径。目录并发改名时可能需要重试。
+代理挂载尚不支持 `O_TMPFILE` 和基于打开句柄的 `linkat(AT_EMPTY_PATH)`，普通路径硬链接由 broker 处理。
+
 链接使用未命名宿主文件暂存，写好链接文本和 VMIA.OWNER 后才发布，读目录通过 NTFS 扩展属性识别类型。
 原生 Windows 重解析点不作为 Linux 链接使用。

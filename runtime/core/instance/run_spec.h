@@ -38,7 +38,7 @@ typedef struct {
     bool read_only;
     bool immutable; // nothing changes it while the instance runs, the instance included: read-only
     RunCache cache;
-    bool share; // -v with explicit temporary AppContainer access
+    bool share; // legacy spelling for an explicit Windows AppContainer mount
 } RunMount;
 
 typedef struct {

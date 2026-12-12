@@ -50,8 +50,6 @@ typedef struct {
     SandboxMode sandbox;
     WindowsShellStorage storage[2];
     unsigned storage_count;
-    // Launcher-only handles for explicit -v ...:share, indexed like worker.mounts.
-    HANDLE shares[WINDOWS_WORKER_MOUNTS];
     int network; // the AppContainer's network capabilities: unless the egress setting is deny and no port is published
     int audio;
     int audio_stats; // --debug shadow-stats: host audio reports its counters too
@@ -401,11 +399,11 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         // The broker makes every proxied connection with the setting's credentials; the worker
         // routes by the setting and keeps none.
         if (worker.start.egress) kernel_egress_strip_credentials((char *)worker.start.egress);
+        if (kernel_identity_setup(worker.start.user, worker.start.allow_setuid ? "1" : NULL))
+            return report("invalid mount identity", ERROR_INVALID_PARAMETER);
         for (unsigned i = 0; i < worker.mount_count; ++i) {
             const WindowsWorkerMount *mount = &worker.mounts[i];
             if (!mount->brokered) continue;
-            if (kernel_identity_setup(worker.start.user, worker.start.allow_setuid ? "1" : NULL))
-                return report("invalid mount identity", ERROR_INVALID_PARAMETER);
             error = windows_broker_mount(i, mount->root, mount->read_only);
             if (error) return report("register broker mount", error);
         }
@@ -480,25 +478,7 @@ static int run_sandbox(const Launch *launch, const wchar_t *probe) {
     wchar_t path[ARGUMENT_LIMIT];
     int result = stage_worker(sid, &folder, path, sizeof(path) / sizeof(path[0]));
     if (!result) {
-        size_t prepared = 0;
-        while (launch && prepared < launch->worker.mount_count) {
-            HANDLE directory = launch->shares[prepared];
-            if (directory) {
-                DWORD error = windows_share_directory(directory, sid, launch->worker.mounts[prepared].read_only, 0);
-                if (error) {
-                    result = report("grant temporary mount access", error);
-                    break;
-                }
-            }
-            ++prepared;
-        }
-        if (!result) result = launch_worker(sid, folder, path, launch, probe);
-        while (prepared) {
-            HANDLE directory = launch->shares[--prepared];
-            if (!directory) continue;
-            DWORD error = windows_share_directory(directory, sid, 0, 1);
-            if (error) result = report("remove temporary mount access", error);
-        }
+        result = launch_worker(sid, folder, path, launch, probe);
         DeleteFileW(path);
     }
     windows_ole32()->CoTaskMemFree(folder);
@@ -538,7 +518,7 @@ static void close_handle(HANDLE handle) {
 
 // A host file or directory the worker inherits, by its UTF-8 path. INVALID_HANDLE_VALUE, with the
 // Windows error as GetLastError gives it.
-static HANDLE open_host(const char *path, int directory, WindowsShellStorage *storage, HANDLE *share) {
+static HANDLE open_host(const char *path, int directory, WindowsShellStorage *storage, int brokered) {
     wchar_t *wide = windows_wide_from_utf8(path);
     if (!wide) {
         SetLastError(ERROR_NO_UNICODE_TRANSLATION);
@@ -546,23 +526,22 @@ static HANDLE open_host(const char *path, int directory, WindowsShellStorage *st
     }
     SECURITY_ATTRIBUTES security = {.nLength = sizeof(security), .bInheritHandle = TRUE};
     // A directory for host/win32/dir_fs.h.
-    int prepare = storage || share;
+    DWORD attributes = FILE_FLAG_BACKUP_SEMANTICS;
+    if (storage || brokered) attributes |= FILE_FLAG_OPEN_REPARSE_POINT;
     HANDLE handle = directory
-                        ? CreateFileW(wide, WINDOWS_DIR_FS_ROOT_ACCESS | (prepare ? READ_CONTROL | WRITE_DAC : 0),
+                        ? CreateFileW(wide, WINDOWS_DIR_FS_ROOT_ACCESS | (storage ? READ_CONTROL | WRITE_DAC : 0),
                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                      prepare ? NULL : &security, OPEN_EXISTING,
-                                      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL)
+                                      storage ? NULL : &security, OPEN_EXISTING, attributes, NULL)
                         : CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ, &security, OPEN_EXISTING,
                                       FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD error = GetLastError();
-    if (prepare && handle != INVALID_HANDLE_VALUE) {
+    if (storage && handle != INVALID_HANDLE_VALUE) {
         // The inheritable copy has only the rights of a normal mount, never WRITE_DAC.
         HANDLE inherited = INVALID_HANDLE_VALUE;
-        error = storage ? windows_shell_storage(handle, storage) : ERROR_SUCCESS;
+        error = windows_shell_storage(handle, storage);
         if (!error && !DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &inherited,
                                        WINDOWS_DIR_FS_ROOT_ACCESS, TRUE, 0)) error = GetLastError();
-        if (!error && share) *share = handle;
-        else CloseHandle(handle);
+        CloseHandle(handle);
         handle = error ? INVALID_HANDLE_VALUE : inherited;
     }
     free(wide);
@@ -583,7 +562,6 @@ static void close_request(Request *request) {
     WindowsWorkerOptions *worker = &request->launch.worker;
     close_handle(worker->rootfs);
     close_handle(worker->rootfs_upper);
-    for (size_t i = 0; i < worker->mount_count; ++i) close_handle(request->launch.shares[i]);
     for (size_t index = 0; index < worker->mount_count; ++index) close_handle(worker->mounts[index].root);
     close_handle(worker->snapshot);
     close_handle(worker->control);
@@ -615,19 +593,17 @@ static char **caller_environment(void) {
     return environment;
 }
 
-// A host directory in the guest (--root, -v): the launcher opens it, with the caller's access, and
-// the worker inherits the handle. Windows still checks each file the worker opens below it against
-// the AppContainer's token, so a sandboxed worker also needs the directory to grant its
-// AppContainer access. Only automatic shell storage gets a capability. An immutable one is read-only, and its
-// names and stats are kept in the worker (core/fs/indexfs.h).
-static int add_mount(WindowsWorkerOptions *worker, const RunMount *mount, WindowsShellStorage *storage, HANDLE *share) {
+// Only automatic shell storage gets a capability. The broker handles path
+// operations on explicit AppContainer mounts. The worker keeps the directory
+// handle for listings, path descriptions and passing the mount on to children.
+static int add_mount(WindowsWorkerOptions *worker, const RunMount *mount, WindowsShellStorage *storage, int brokered) {
     if (worker->mount_count == WINDOWS_WORKER_MOUNTS)
         return fail("an instance takes at most %d host directories", (int)WINDOWS_WORKER_MOUNTS);
-    HANDLE root = open_host(mount->host, 1, storage, share);
+    HANDLE root = open_host(mount->host, 1, storage, brokered);
     if (root == INVALID_HANDLE_VALUE) return fail("cannot open the directory %s (0x%lx)", mount->host, GetLastError());
     worker->mounts[worker->mount_count++] = (WindowsWorkerMount){
         .guest_path = mount->guest, .root = root, .read_only = mount->read_only || mount->immutable,
-        .immutable = mount->immutable};
+        .immutable = mount->immutable, .brokered = brokered};
     return 0;
 }
 
@@ -639,16 +615,16 @@ static int set_root(WindowsWorkerOptions *worker, const RunSpec *spec, WindowsSh
     if (run_spec_empty_root(spec)) return 0;
     const RunMount *root = &spec->root;
     if (spec->root_kind == RUN_ROOT_DIRECTORY) {
-        if (add_mount(worker, root, NULL, NULL)) return -1;
+        if (add_mount(worker, root, NULL, 0)) return -1;
     } else if (!strncmp(root->host, "http://", 7) || !strncmp(root->host, "https://", 8)) {
         worker->start.root_url = root->host;
         worker->rootfs_writable = !root->read_only;
-    } else if ((worker->rootfs = open_host(root->host, 0, NULL, NULL)) == INVALID_HANDLE_VALUE) {
+    } else if ((worker->rootfs = open_host(root->host, 0, NULL, 0)) == INVALID_HANDLE_VALUE) {
         return fail("cannot open the rootfs pack %s (0x%lx)", root->host, GetLastError());
     } else {
         worker->rootfs_writable = !root->read_only;
     }
-    if (spec->upper && (worker->rootfs_upper = open_host(spec->upper, 1, storage, NULL)) == INVALID_HANDLE_VALUE)
+    if (spec->upper && (worker->rootfs_upper = open_host(spec->upper, 1, storage, 0)) == INVALID_HANDLE_VALUE)
         return fail("cannot open the upper directory %s (0x%lx)", spec->upper, GetLastError());
     return 0;
 }
@@ -661,7 +637,7 @@ static int set_dns(Request *request, const char *setting) {
         request->launch.worker.start.dns = setting;
         return 0;
     }
-    HANDLE file = open_host(path, 0, NULL, NULL);
+    HANDLE file = open_host(path, 0, NULL, 0);
     if (file == INVALID_HANDLE_VALUE) return fail("--dns: cannot open the rules file %s (0x%lx)", path, GetLastError());
     DWORD read = 0, error = ERROR_SUCCESS;
     if (!(request->dns = malloc(KERNEL_DNS_RULES_FILE_MAX + 2))) error = ERROR_NOT_ENOUGH_MEMORY;
@@ -738,10 +714,7 @@ static int read_spec(const RunSpec *spec, Request *request) {
             if (launch->storage_count >= 2) return fail("duplicate managed home directory");
             home = &launch->storage[launch->storage_count++];
         }
-        HANDLE *share = NULL;
-        if (mount->share && worker->mount_count < WINDOWS_WORKER_MOUNTS) share = &launch->shares[worker->mount_count];
-        error = add_mount(worker, mount, home, share);
-        if (!error && sandboxed && !home && !share) worker->mounts[worker->mount_count - 1].brokered = 1;
+        error = add_mount(worker, mount, home, sandboxed && !home);
     }
     if (!error) error = set_serials(launch, spec);
     if (!error) error = set_egress(request, spec->egress, spec->publish.count != 0);
@@ -765,7 +738,7 @@ static int read_spec(const RunSpec *spec, Request *request) {
             strncmp(spec->restore, "tcp://", 6) == 0) {
             worker->start.restore_url = spec->restore;
             worker->snapshot = INVALID_HANDLE_VALUE;
-        } else if ((worker->snapshot = open_host(spec->restore, 0, NULL, NULL)) == INVALID_HANDLE_VALUE) {
+        } else if ((worker->snapshot = open_host(spec->restore, 0, NULL, 0)) == INVALID_HANDLE_VALUE) {
             return fail("cannot open the snapshot %s (0x%lx)", spec->restore, GetLastError());
         }
     } else {

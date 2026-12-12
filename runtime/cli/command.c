@@ -45,7 +45,7 @@ const char vmia_usage[] =
     "  --trace[=CATEGORIES]        trace system calls: fs, net, mem, proc, sig, sync\n"
     "  --debug KEY[=VALUE]         a debugging switch; --debug help lists them\n"
     "\n"
-    "Windows -v accepts share to grant the AppContainer temporary directory access (combine with ro for read only).\n"
+    "Windows AppContainer mounts use the instance broker. Use -v HOST:/work:ro for read-only access.\n"
     "MODE is a list of ro, rw, immutable and cache=trust|revalidate|none, separated by commas.\n"
     "The guest starts with PATH, HOME, TERM and LANG of its own, and what -e and --env-host add.\n"
     "A COMMAND without a slash is looked for in the guest's PATH.\n"
