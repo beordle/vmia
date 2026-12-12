@@ -96,7 +96,12 @@ void record_step(KernelTask *task, RecordKind kind, int64_t value) {
     e->time = host_clock_monotonic_ns();
     e->result = value;
     switch (kind) {
+    case REC_UNBLOCK:
+        if (r->sync_start) r->sync_ns += e->time - r->sync_start;
+        r->sync_start = 0;
+        break;
     case REC_BLOCK:
+        if (r->dispatch) r->sync_start = e->time;
         e->wait = ++r->waits;
         e->since = e->time;
         break;
@@ -108,6 +113,9 @@ void record_step(KernelTask *task, RecordKind kind, int64_t value) {
         e->since = e->time;
         break;
     case REC_RUN:
+        r->dispatch = e->time;
+        r->queue_ns = e->since && e->time >= e->since ? e->time - e->since : 0;
+        r->sync_start = r->sync_ns = 0;
         e->worker = (int)value;
         break;
     case REC_START: case REC_NAME: case REC_EXEC:
@@ -116,6 +124,25 @@ void record_step(KernelTask *task, RecordKind kind, int64_t value) {
     default: break;
     }
     record_update(r, 1);
+}
+
+// History only: preserve a parked syscall's live dependency and wait identity.
+void record_slice(KernelTask *task, uint64_t cpu_ns, unsigned outcome, unsigned depth) {
+    TaskRecording *r = &task->record;
+    if (!r->log || !r->dispatch) return;
+    RecordEvent e = r->current;
+    e.kind = REC_SLICE;
+    e.time = host_clock_monotonic_ns();
+    e.since = r->dispatch;
+    e.slice.cpu_ns = cpu_ns;
+    e.slice.queue_ns = r->queue_ns;
+    e.slice.sync_ns = r->sync_ns;
+    e.code = outcome;
+    e.flags = depth;
+    e.peer_pid = e.peer_tid = e.reason = e.resource = 0;
+    e.result = 0;
+    record_emit(r, &e);
+    r->dispatch = 0;
 }
 
 // Capture the allocator's observation without changing the task's wait edge.

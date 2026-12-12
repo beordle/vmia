@@ -488,10 +488,11 @@ static int end_alone(KernelProcess *process, int signal) {
 static int cpu_time(KernelTask *task, uint64_t *user_ns, uint64_t *system_ns) {
     const DarwinGuestThread *thread = (const DarwinGuestThread *)task;
     *user_ns = *system_ns = 0;
-    if (!thread->host) return 0; // not attached yet
+    pthread_t owner = task->cpu_sliced ? (pthread_t)task->cpu_worker : thread->host;
+    if (!owner) return 0; // not attached or not dispatched
     thread_basic_info_data_t info;
     mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
-    if (thread_info(pthread_mach_thread_np(thread->host), THREAD_BASIC_INFO, (thread_info_t)&info, &count) !=
+    if (thread_info(pthread_mach_thread_np(owner), THREAD_BASIC_INFO, (thread_info_t)&info, &count) !=
         KERN_SUCCESS)
         return -LINUX_ESRCH;
     *user_ns = (uint64_t)info.user_time.seconds * 1000000000 + (uint64_t)info.user_time.microseconds * 1000;

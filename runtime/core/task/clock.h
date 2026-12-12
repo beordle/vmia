@@ -134,6 +134,9 @@ void kernel_cpu_unlock(struct KernelProcess *process);
 // `task` joins its process, or leaves it, as it goes on or off its list: under kernel_cpu_lock,
 // from kernel_task_link, kernel_task_alone and kernel_task_unlink.
 void kernel_cpu_join(struct KernelTask *task);
+void kernel_cpu_slice_begin(struct KernelTask *task, uintptr_t worker);
+uint64_t kernel_cpu_slice_used(struct KernelTask *task);
+uint64_t kernel_cpu_slice_end(struct KernelTask *task);
 void kernel_cpu_leave(struct KernelTask *task);
 // A fork child's process, which the host forked (its threads were its parent's): it has used none.
 // On its only thread, before any other runs (kernel_signal_on_fork, kernel_process_forked).

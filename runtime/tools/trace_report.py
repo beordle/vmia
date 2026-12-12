@@ -112,6 +112,12 @@ def summarize(history, snapshot, pid=None, tid=None, images=(), frames=None):
                 pool.update(count=pool["count"] + 1, last=e)
             if kind == "binder.fail" and e["result"] < 0:
                 errors[str(e["result"])] += 1
+            if kind == "sched.slice":
+                for field in ("cpu_ns", "off_cpu_ns", "queue_ns", "sync_ns"):
+                    label = "sched." + field[:-3]
+                    metrics[label].append(e[field])
+                    if label not in maxima or e[field] > maxima[label]["ns"]:
+                        maxima[label] = dict(ns=e[field], end=brief(e))
             if kind == "hv.exit":
                 exits[str(e["result"])] += 1
             if kind in ("sys.return", "sched.ready", "sched.run") and e["duration_ns"]:
@@ -145,7 +151,7 @@ def summarize(history, snapshot, pid=None, tid=None, images=(), frames=None):
     for label, samples in metrics.items():
         samples.sort()
         count = len(samples)
-        stats[label] = dict(count=count, p50_ns=samples[(count - 1) // 2],
+        stats[label] = dict(count=count, total_ns=sum(samples), p50_ns=samples[(count - 1) // 2],
                             p95_ns=samples[(95 * count - 1) // 100], slowest=maxima[label])
     waits = []
     for e in snapshot["events"]:

@@ -1,8 +1,8 @@
 #ifndef ELF_RUNTIME_CORE_SCHED_SCHED_H
 #define ELF_RUNTIME_CORE_SCHED_SCHED_H
 
-// The scheduler of M:1 (refactor/36-scheduler.md): every guest thread of a process runs on one host
-// thread, which may not wait anywhere but in one host primitive (KernelSchedHost.idle). What a
+// The M:1 and M:N scheduler (refactor/36-scheduler.md). A worker can run
+// other tasks while a guest system call waits. What a
 // thread waits for is never on a C stack: a system call that has to wait parks (core/event/park.h)
 // and returns to the scheduler, a thread stopped at a safe point asks once and returns its
 // KernelHoldWait (kernel_signal_hold). The scheduler keeps them, finds when each may go on, and
@@ -35,9 +35,8 @@
 // doorbell (core/event/wake.c), a word watch (KernelSchedWatch). Both run between two slices, as
 // their threads would have run beside the guest's.
 //
-// It runs between two slices, when no thread holds a kernel lock: a slice ends only where a 1:1
-// thread would have let go of them or slept without them. Not thread-safe: one host thread runs a
-// scheduler and the threads it has.
+// M:N workers share the queues under sched->lock. A worker runs its slice without
+// that lock. A wait producer can therefore take it without a reverse dependency.
 
 #include "core/event/park.h"
 #include "core/host_sync.h"
@@ -62,8 +61,7 @@ typedef enum {
     KERNEL_SCHED_M_TO_N,   // several host threads/vCPUs sharing one scheduler with shared memory
 } KernelSchedModel;
 
-// The model for a host that can do `caps`. M:N, several M:1 schedulers on host threads that share
-// memory, is later work (34-wasm.md 6.3); until then a host that can block runs 1:1.
+// Default model by host capability. Engines with a worker pool opt into M:N explicitly.
 KernelSchedModel kernel_sched_model(KernelSchedCaps caps);
 
 // Host resources one parked call waits for (KernelPark.natives), and the blocker to signal once
@@ -89,6 +87,8 @@ typedef struct KernelSchedHost {
     // Permit a synchronous wait to lend its execution slot until the slice returns.
     // The host must yield that slice before returning to guest code.
     void (*ensure_workers)(void *context, size_t count);
+    // Stable handle for HostThread.cpu_time while this guest owns the worker.
+    uintptr_t (*cpu_worker)(void);
     size_t parallelism;
     void *context;
 } KernelSchedHost;
@@ -140,12 +140,15 @@ typedef struct KernelSchedThread {
     uint32_t signals_seen;
     unsigned blocked : 1; // between kernel_block_begin and kernel_block_end: S in /proc
     unsigned lent : 1;    // waiting on a host stack, or unwinding that call
+    unsigned slice_reason; // optional reason supplied by the execution engine
+    unsigned polled : 1; // poller holds the native wait storage
     unsigned due : 1;     // its deadline passed
     uint32_t worker_id;   // worker running this thread while state == KERNEL_THREAD_RUNNING
     uint8_t pin_worker0;  // if nonzero, only worker 0 may dequeue this thread (e.g. browser GPU owner)
     KernelSchedTimer timer;
     struct KernelSched *sched;
     struct KernelSchedThread *next, *prev;
+    struct KernelSchedThread *passive_next, **passive_link;
 } KernelSchedThread;
 
 // The worker runs `thread` for one slice: where it was preempted, or its parked call again (the
@@ -161,7 +164,9 @@ typedef struct KernelSched {
     KernelCond wakeup;
     KernelSchedThread *runnable, *runnable_tail; // the run queue
     KernelSchedThread *running_list;             // threads currently executing on workers
-    KernelSchedThread *waiting;                  // parked and held
+    KernelSchedThread *waiting[64]; // process hash, matched against signal_events
+    _Atomic uint64_t signals_pending;
+    KernelSchedThread *passive; // words, native descriptors and uninstrumented waits
     KernelSchedTimer *timers;                    // the time queue, earliest first
     KernelSchedWatch *watches;                   // the word watches
     size_t threads;
@@ -210,6 +215,11 @@ void kernel_sched_run_worker(KernelSched *sched, uint32_t worker_id);
 int kernel_sched_has_runnable(const KernelSched *sched);
 // Whether a running worker must return to the scheduler so queued threads or events can advance.
 int kernel_sched_needs_service(KernelSched *sched);
+// At a wall timer interrupt, how much of the CPU quantum can still run?
+uint64_t kernel_sched_remaining(KernelSchedThread *thread, uint64_t budget_ns, uint64_t used_ns);
+// The signal path only publishes an epoch hint. It cannot acquire locks.
+void kernel_sched_signal_changed(KernelSched *sched, const struct KernelProcess *process);
+void kernel_sched_blocker_ready(void *context, uint32_t events);
 // Wakes idle workers and the poller (e.g. after a cross-thread futex wake or external signal).
 void kernel_sched_notify(KernelSched *sched);
 // Preempts all workers currently running threads of `process` (NULL: all processes).

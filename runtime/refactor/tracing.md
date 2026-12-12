@@ -16,6 +16,28 @@ vmia trace export /tmp/boot.vmtrace > run.perfetto.json
 
 `run` 或 `restore` 时指定新的绝对路径。默认记录任务、等待、调度和 IPC，`--record-full` 增加逐次系统调用及 macOS HV 进出事件。`--record-tid N` 在采集端限制线程，可能缺少对端事件。建议首次排查保留所有线程。独立的 `vtrace_darwin --engine hv --record /tmp/mach.vmtrace -q /bin/echo hello` 也生成同一格式，单独计时。导出使用 Perfetto 可读的 Chrome Trace JSON，包含瞬时事件、耗时区间和 IPC 流。
 
+## 调度延迟和 CPU 用量
+
+```sh
+vmia trace timeline /tmp/boot.vmtrace --kind sched.slice --tid 123 --json
+vmia trace export /tmp/boot.vmtrace --kind sched.slice > /tmp/slices.json
+python3 runtime/tools/trace_report.py "$(command -v vmia)" /tmp/boot.vmtrace --tid 123
+```
+
+提供 worker CPU 计数的 M:N 后端在时间片归还时写一条 `sched.slice`。普通记录模式即可。事件只写历史，不改变当前等待关系。导出到 Perfetto 时，区间覆盖此次调度，前面的排队区间仍看 `sched.run`。线程退出时最后一段 CPU 用量计入进程，但退出路径不保证有末片事件。
+
+| 字段 | 读法 |
+| --- | --- |
+| `queue_ns` | 本次获得 worker 之前，在就绪队列中的时间。与相应 `sched.run` 的 duration_ns 表示同一区间，只算一次。 |
+| `runnable` | 取走该任务后仍在就绪队列里的线程数。 |
+| `duration_ns` | 从调度开始到本次返回的宿主单调时间。 |
+| `cpu_ns` | 归属此线程的 worker CPU 时间，包括代办系统调用的开销。 |
+| `off_cpu_ns` | 区间时长减去 CPU 用量，下限为零。包含宿主抢占、锁等待和同步阻塞，单独看这个差值无法确定抢占时间。 |
+| `sync_ns` | 片内明确标记的同步阻塞区间。与 off_cpu_ns 可能重叠，不能直接相加。 |
+| `outcome` | quantum 表示用完预算，service 表示需要交回调度器检查事件，kick 表示外部打断，yield 表示主动让出或归还借出的名额，park 和 hold 分别表示等待系统调用和安全点停止。 |
+
+离线报告中的 `sched.cpu`、`sched.off_cpu`、`sched.queue`、`sched.sync` 提供样本数、总量、P50、P95 和最大值对应的原始事件。总量只覆盖留存的样本。比较短测试前核对 metadata 中的 overwritten、gaps、lost，长时间启动可用 `--record-tid` 缩小范围或分段保存，再按 session、source、seq 去重。
+
 ## 容量诊断
 
 `resource.limit` 是内核分配失败时的瞬时事件。各分配器在判断失败时记录同一时刻的已用量 `used`、上限 `capacity`、本次请求 `requested`、单位 `unit` 和负错误码 `result`。三个量均按分配器实际计费口径统计。若总空闲量够但找不到连续区间，申请仍可能失败。按 `identity` 和 `call` 对应同一次系统调用，避免用接近的时间猜归属。该事件不改写当前等待，也不占用事务编号。

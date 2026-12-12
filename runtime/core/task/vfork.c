@@ -145,6 +145,7 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, uint64_t flags
     process->abi = parent->abi;
     process->host = parent->host;
     process->instance = parent->instance;
+    process->mn_sched = parent->mn_sched;
     process->memory = parent->memory;
     process->futex_words = parent->futex_words;
     process->vdso_sigreturn = parent->vdso_sigreturn;

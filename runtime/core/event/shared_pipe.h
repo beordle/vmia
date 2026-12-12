@@ -78,7 +78,9 @@ typedef struct {
     // Bumped by a process of the instance that makes the first marker file of a host directory
     // mount (core/fs/hostfs.h): the others' hostfs look at the mount's root again.
     _Atomic uint32_t host_markers;
-    KernelWakePoint changed;
+    // Stable per-slot counters. Reopening a FIFO must not reset a remote
+    // subscription or broadcast to readers of an unrelated pipe.
+    KernelWakePoint changed[KERNEL_INSTANCE_FIFOS];
     KERNEL_SLOT_POOL_STORAGE(end_pool, KERNEL_PIPE_ENDS);
     KERNEL_SLOT_POOL_STORAGE(pipe_pool, KERNEL_INSTANCE_FIFOS);
     KernelSharedFifoEnd ends[KERNEL_PIPE_ENDS];
