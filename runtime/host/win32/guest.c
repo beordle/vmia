@@ -1743,10 +1743,6 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
     error = windows_snapshot_ready(options->snapshot_index);
     if (!options->snapshot_index) kernel_snapshot_finish_session_tmpfs(&self->kernel_files);
     if (error) return reject("session restore was aborted");
-    // The PTY needs the task, process table and object pool of the joined instance.
-    if (options->start.tty && win_pty_bridge_start(&self->main_thread.guest.task, &self->files,
-                                                  options->start.tty_cols, options->start.tty_rows))
-        return reject("cannot allocate the pseudo-terminal");
     windows_worker_ready(options->ready);
     return enter_guest();
 }

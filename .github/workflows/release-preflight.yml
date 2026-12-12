@@ -62,6 +62,9 @@ jobs:
           sh tests/windows/run.sh --build-only "$RUNNER_TEMP/windows-tests"
           mkdir -p dist/windows-smoke/tests
           cp "$RUNNER_TEMP"/windows-tests/test_*.exe dist/windows-smoke/tests/
+      - name: Pack Alpine for manual Windows checks
+        if: github.event_name == 'workflow_dispatch'
+        run: |
           curl -fsSL -o "$RUNNER_TEMP/alpine.tar.gz" \
             https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz
           echo "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239  $RUNNER_TEMP/alpine.tar.gz" | sha256sum -c -
@@ -94,8 +97,8 @@ jobs:
           $env:VMIA_HOME = Join-Path $PWD 'state'
           .\terminal.exe
           if ($LASTEXITCODE -ne 0) { throw "ConPTY failed ($LASTEXITCODE)" }
-      - name: Run Alpine BusyBox with the default sandbox
-        if: github.event_name == 'workflow_dispatch' && !inputs.terminal_only
+      - name: Run Alpine BusyBox and an interactive shell with the default sandbox
+        if: github.event_name == 'workflow_dispatch'
         shell: powershell
         run: |
           $work = Join-Path $env:RUNNER_TEMP 'vmia-smoke'
@@ -104,6 +107,9 @@ jobs:
           $arch = & $vmia run --root (Join-Path $work 'alpine.pack') /bin/busybox uname -m
           if ($LASTEXITCODE -ne 0 -or $arch -cne 'x86_64') { throw "Unexpected Alpine result ($LASTEXITCODE) $arch" }
           $arch
+          Set-Location $work
+          .\terminal.exe alpine
+          if ($LASTEXITCODE -ne 0) { throw "Interactive shell failed ($LASTEXITCODE)" }
       - name: Run Windows host unit tests
         if: github.event_name == 'workflow_dispatch' && !inputs.terminal_only
         shell: powershell

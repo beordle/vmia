@@ -18,6 +18,29 @@ static _Noreturn void fail(const char *why) {
     exit(1);
 }
 
+// Run inside the pseudoconsole. The service's own standard streams may be
+// redirected. Open the actual console, and compare its settings after VMIA exits.
+static int client(wchar_t *command) {
+    SECURITY_ATTRIBUTES inherit = {.nLength = sizeof(inherit), .bInheritHandle = TRUE};
+    DWORD access = GENERIC_READ | GENERIC_WRITE, share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    HANDLE in = CreateFileW(L"CONIN$", access, share, &inherit, OPEN_EXISTING, 0, NULL);
+    HANDLE out = CreateFileW(L"CONOUT$", access, share, &inherit, OPEN_EXISTING, 0, NULL);
+    DWORD before_in, before_out, after_in, after_out;
+    if (!GetConsoleMode(in, &before_in) || !GetConsoleMode(out, &before_out)) fail("inspect console");
+    UINT in_cp = GetConsoleCP(), out_cp = GetConsoleOutputCP();
+    STARTUPINFOW si = {.cb = sizeof(si), .dwFlags = STARTF_USESTDHANDLES,
+                       .hStdInput = in, .hStdOutput = out, .hStdError = out};
+    PROCESS_INFORMATION child;
+    if (!CreateProcessW(NULL, command, NULL, NULL, TRUE, 0, NULL, NULL, &si, &child)) fail("start vmia");
+    DWORD status;
+    if (WaitForSingleObject(child.hProcess, 90000) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(child.hProcess, &status)) fail("wait for vmia");
+    if (!GetConsoleMode(in, &after_in) || !GetConsoleMode(out, &after_out) ||
+        before_in != after_in || before_out != after_out || in_cp != GetConsoleCP() || out_cp != GetConsoleOutputCP())
+        fail("console settings changed");
+    return (int)status;
+}
+
 static void start(Session *s, wchar_t *command) {
     HANDLE in, out;
     if (!CreatePipe(&in, &s->input, NULL, 0) || !CreatePipe(&s->output, &out, NULL, 0)) fail("create pipes");
@@ -84,8 +107,6 @@ static void exercise(Session *s) {
 }
 
 static void finish(Session *s) {
-    send_keys(s, "q");
-    expect(s, "TTY_DONE");
     DWORD status;
     if (WaitForSingleObject(s->process, 10000) != WAIT_OBJECT_0 ||
         !GetExitCodeProcess(s->process, &status) || status) fail("guest exit");
@@ -95,18 +116,40 @@ static void finish(Session *s) {
     ClosePseudoConsole(s->console);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    Session run = {0}, exec = {0};
     wchar_t first[] = L".\\vmia-windows-x86_64\\vmia.exe run -it --name term --root counter.pack /usr/bin/terminal";
     wchar_t second[] = L".\\vmia-windows-x86_64\\vmia.exe exec -it term /usr/bin/terminal";
+    wchar_t shell[] = L".\\vmia-windows-x86_64\\vmia.exe run -it --root alpine.pack -e PS1=VMIA_READY /bin/sh -i";
+    if (argc == 2) {
+        if (!strcmp(argv[1], "run")) return client(first);
+        if (!strcmp(argv[1], "exec")) return client(second);
+        if (!strcmp(argv[1], "shell")) return client(shell);
+        if (strcmp(argv[1], "alpine")) return 2;
+        Session sh = {0};
+        wchar_t command[] = L".\\terminal.exe shell";
+        start(&sh, command);
+        expect(&sh, "VMIA_READY");
+        send_keys(&sh, "cat /etc/alpine-rel\t\r");
+        expect(&sh, "3.21.3");
+        send_keys(&sh, "exit\r");
+        finish(&sh);
+        puts("Alpine interactive shell and filename completion passed");
+        return 0;
+    }
+    Session run = {0}, exec = {0};
+    wchar_t a[] = L".\\terminal.exe run", b[] = L".\\terminal.exe exec";
     puts("run -it");
-    start(&run, first);
+    start(&run, a);
     exercise(&run);
     puts("exec -it");
-    start(&exec, second);
+    start(&exec, b);
     exercise(&exec);
+    send_keys(&exec, "q");
+    expect(&exec, "TTY_DONE");
     finish(&exec);
+    send_keys(&run, "q");
+    expect(&run, "TTY_DONE");
     finish(&run);
     puts("ConPTY passed");
     return 0;
