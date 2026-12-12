@@ -88,7 +88,7 @@ if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
     xcrun --sdk iphonesimulator clang -O2 -Wall -Wextra -Werror -fobjc-arc -bundle \
         -target arm64-apple-ios18.0-simulator \
         "$source_dir/guest/darwin/VMIASimHID/VMIASimHID.m" \
-        -framework CoreFoundation -framework Foundation \
+        -framework CoreFoundation -framework Foundation -framework IOKit \
         -o "$hid_bundle/Contents/MacOS/VMIASimHID"
     codesign --force --sign - "$hid_bundle"
 fi

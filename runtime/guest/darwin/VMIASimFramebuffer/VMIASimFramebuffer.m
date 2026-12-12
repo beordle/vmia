@@ -68,6 +68,7 @@ static uint64_t g_presented_frames = 0;
 static uint32_t g_scanout_id = 0;
 static uint8_t *g_scanout_pixels = NULL;
 static uint32_t g_scanout_w = 0, g_scanout_h = 0, g_scanout_bpr = 0;
+static uint32_t g_fb_w = 0, g_fb_h = 0;
 
 static void vmia_sfb_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void vmia_sfb_log(const char *fmt, ...) {
@@ -106,7 +107,16 @@ static io_connect_t vmia_fb_connect(void) {
             IOObjectRelease(svc);
             if (kr == KERN_SUCCESS) {
                 g_fb_connect = conn;
-                vmia_sfb_log("VMIASimFramebuffer: opened VMIAFramebuffer IOKit client=%u\n", conn);
+                uint64_t dims[2] = {0, 0};
+                uint32_t out_cnt = 2;
+                if (IOConnectCallMethod(conn, 8 /* DARWIN_FRAMEBUFFER_GET_DISPLAY_SIZE */,
+                                        NULL, 0, NULL, 0, dims, &out_cnt, NULL, NULL) == KERN_SUCCESS &&
+                    dims[0] >= 320 && dims[1] >= 240) {
+                    g_fb_w = (uint32_t)dims[0];
+                    g_fb_h = (uint32_t)dims[1];
+                }
+                vmia_sfb_log("VMIASimFramebuffer: opened VMIAFramebuffer IOKit client=%u display=%ux%u\n",
+                             conn, g_fb_w, g_fb_h);
             } else {
                 vmia_sfb_log("VMIASimFramebuffer: IOServiceOpen failed kr=%#x\n", kr);
             }
@@ -172,18 +182,43 @@ static void vmia_fb_present_surface(IOSurfaceRef surface) {
     size_t w = IOSurfaceGetWidth(surface);
     size_t h = IOSurfaceGetHeight(surface);
     io_connect_t conn = vmia_fb_connect();
+    uint32_t target_w = g_fb_w ? g_fb_w : (uint32_t)w;
+    uint32_t target_h = g_fb_h ? g_fb_h : (uint32_t)h;
     uint32_t present_sid = sid;
-    uint32_t ks = vmia_ensure_scanout_surface(w, h);
-    if (ks != 0 && g_scanout_pixels) {
+    uint32_t ks = vmia_ensure_scanout_surface(target_w, target_h);
+    if (ks != 0 && g_scanout_pixels && w > 0 && h > 0) {
         if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == KERN_SUCCESS) {
             const uint8_t *src = (const uint8_t *)IOSurfaceGetBaseAddress(surface);
             size_t src_bpr = IOSurfaceGetBytesPerRow(surface);
-            size_t copy_row = w * 4u;
-            if (copy_row > src_bpr) copy_row = src_bpr;
-            if (copy_row > g_scanout_bpr) copy_row = g_scanout_bpr;
             if (src) {
-                for (size_t y = 0; y < h; ++y)
-                    memcpy(g_scanout_pixels + y * g_scanout_bpr, src + y * src_bpr, copy_row);
+                if (w == g_scanout_w && h == g_scanout_h) {
+                    size_t copy_row = w * 4u;
+                    if (copy_row > src_bpr) copy_row = src_bpr;
+                    if (copy_row > g_scanout_bpr) copy_row = g_scanout_bpr;
+                    for (size_t y = 0; y < h; ++y)
+                        memcpy(g_scanout_pixels + y * g_scanout_bpr, src + y * src_bpr, copy_row);
+                } else {
+                    // Aspect-fit letterbox/pillarbox scaling from iOS portrait frame into host scanout.
+                    memset(g_scanout_pixels, 0, (size_t)g_scanout_bpr * g_scanout_h);
+                    double sx = (double)g_scanout_w / (double)w;
+                    double sy = (double)g_scanout_h / (double)h;
+                    double scale = sx < sy ? sx : sy;
+                    uint32_t dst_w = (uint32_t)((double)w * scale);
+                    uint32_t dst_h = (uint32_t)((double)h * scale);
+                    if (dst_w > g_scanout_w) dst_w = g_scanout_w;
+                    if (dst_h > g_scanout_h) dst_h = g_scanout_h;
+                    uint32_t off_x = (g_scanout_w - dst_w) / 2u;
+                    uint32_t off_y = (g_scanout_h - dst_h) / 2u;
+                    for (uint32_t dy = 0; dy < dst_h; ++dy) {
+                        size_t sy_idx = (size_t)((uint64_t)dy * h / dst_h);
+                        const uint32_t *srow = (const uint32_t *)(src + sy_idx * src_bpr);
+                        uint32_t *drow = (uint32_t *)(g_scanout_pixels + (off_y + dy) * g_scanout_bpr) + off_x;
+                        for (uint32_t dx = 0; dx < dst_w; ++dx) {
+                            size_t sx_idx = (size_t)((uint64_t)dx * w / dst_w);
+                            drow[dx] = srow[sx_idx];
+                        }
+                    }
+                }
             }
             IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
             present_sid = ks;
