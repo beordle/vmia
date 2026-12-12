@@ -7478,6 +7478,14 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
     if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
     if (capacity < sizeof(OpenReply)) return 0x10004004; // MACH_RCV_TOO_LARGE
     DarwinAbiState *state = &task->process->darwin;
+    if (object == IO_ACCELERATOR && !state->gpu_ready) {
+        kernel_gpu_context_init(&state->gpu, darwin ? darwin->gpu_backend : NULL);
+        if (state->gpu.backend && state->gpu.backend->context_create && !state->gpu.backend_ctx) {
+            kernel_gpu_context_destroy(&state->gpu);
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_DEVICE, NULL, 0);
+        }
+        state->gpu_ready = 1;
+    }
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
     if (!name) return DARWIN_KERN_NO_SPACE;
     DarwinPort *port = darwin_port(state, name);
@@ -7494,13 +7502,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
     if (object == IO_BACKLIGHT) port->iokit_object = IO_BACKLIGHT_CLIENT;
     if (object == IO_VIRTIO_SOUND) port->iokit_object = IO_VIRTIO_SOUND_CLIENT;
     if (object == IO_WATCHDOG) port->iokit_object = IO_WATCHDOG_CLIENT;
-    if (object == IO_ACCELERATOR) {
-        port->iokit_object = IO_ACCELERATOR_CLIENT;
-        if (!state->gpu_ready) {
-            kernel_gpu_context_init(&state->gpu, darwin ? darwin->gpu_backend : NULL);
-            state->gpu_ready = 1;
-        }
-    }
+    if (object == IO_ACCELERATOR) port->iokit_object = IO_ACCELERATOR_CLIENT;
     port->send_refs = 1;
     header.bits |= 0x80000000u;
     header.size = offsetof(OpenReply, trailer_type);

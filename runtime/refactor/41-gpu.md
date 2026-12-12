@@ -109,5 +109,23 @@ WebGL2 的三个缺口怎么补（都在宿主的 GL 层，virglrenderer 不改�
 | wasm 后端（virglrenderer + WebGL2） | 编进 `vmia.wasm`，Chromium 里在 WebGL2 上初始化成功；guest 程序经它出图没做成：Alpine 的 Mesa 拖着 154 MB 的 libLLVM，先是 128 MiB 窗口放不下（已修，地址空间按需长大），再是装载在解释器里要几分钟。浏览器改走转发，见 `42-gles.md` |
 | GLES API 转发 | 设计和路线：`42-gles.md` |
 | 合成器收 dmabuf（`zwp_linux_dmabuf_v1`），GPU 资源直接上屏 | 未做 |
-| 多进程宿主（Linux、macOS、Windows 的 worker）上设备的归属：命令要到实例里唯一拿着 GPU 的那一方 | 未做；M:1 的 wasm 没有这个问题 |
+| 多进程宿主（Linux、macOS、Windows 的 worker）上 virtio-gpu 设备的归属：命令要到实例里唯一拿着 GPU 的那一方 | 未做；M:1 的 wasm 没有这个问题 |
 | Venus（Vulkan） | 未做；只对原生宿主有意义，落不到 WebGPU 上 |
+
+## 7. Darwin 客户端的 Metal 加速
+
+物理设备直通默认关闭。运行时显式设置 `VMIA_DARWIN_HOST_GPU=0`，禁止将宿主的
+`IOAccelerator` 和全局 `IOSurfaceRoot` 直通给客户进程。虚拟设备仍可通过 Metal 执行命令。
+
+- 连接了实例代理的 worker 通过 `JOB_GPU_CONNECT` 取得服务端信息，再通过 Unix 域套接字
+  向 supervisor 提交 GPU 命令。连接失败返回 -1，worker 不在本进程创建 Metal 设备。
+  虚拟 `IOAccelerator` 打开失败时返回 `DARWIN_IO_RETURN_NO_DEVICE`，不分配客户端端口，
+  保留下一次打开时重新连接的机会。
+- 独立的 `vmia run` 没有实例代理。只有这种情况返回 `DARWIN_GPU_STANDALONE`，
+  允许进程内的 Metal 后端处理命令。此路径同样无需打开物理设备直通。
+
+检查 I 的 `darwin_gpu_proxy.m` 在单个宿主进程内模拟连接失败和成功，使用真实代理和
+服务线程。客户端与服务端使用不同的缓冲区句柄。Metal 从共享页的偏移 64 起填充
+256 字节，等待 fence 后逐字节检查整页，并等待服务端释放资源。用例限时 20 秒。
+没有 Metal 设备时，检查会报告跳过回读。本次单独运行了该用例，没有启动完整桌面或
+执行跨进程的实例启动测试，也没有启用直通。

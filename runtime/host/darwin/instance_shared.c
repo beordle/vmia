@@ -319,7 +319,7 @@ void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t host, int
 }
 
 int darwin_instance_gpu_connect(void) {
-    if (broker_channel < 0) return -1;
+    if (broker_channel < 0) return DARWIN_GPU_STANDALONE;
     JobReply reply;
     int file = -1;
     int error = instance_job_call(broker_channel, (JobRequest){.operation = JOB_GPU_CONNECT}, -1, &reply, &file);

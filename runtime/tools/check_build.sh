@@ -29,7 +29,7 @@
 #    worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios)
 # I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
-#    pthread and child process writes (Apple Silicon macOS with LLDB and python3). With Zig,
+#    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
 # E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
@@ -150,6 +150,7 @@ tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/ios_framebuffer.py I
 tests/elf-runtime/fixtures/ios_framebuffer.* I
+tests/elf-runtime/fixtures/darwin_gpu_proxy.m I
 runtime/guest/darwin/VMIASurfaceRemote/* I
 runtime/guest/darwin/VMIASimFramebuffer/* I
 runtime/guest/darwin/VMIASimHID/*    I
@@ -198,6 +199,8 @@ runtime/host/linux/leak_check.*     ALK
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/hv_aarch64*      BGI
+runtime/host/darwin/gpu_*           BGI
+runtime/host/darwin/instance_shared.* BGI
 runtime/host/darwin/*               BG
 runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
@@ -792,6 +795,14 @@ check_R() {
     fi
 }
 
+check_darwin_gpu_proxy() {
+    gpu_src=$(runtime_target_sources "$runtime" test-darwin-gpu-proxy) &&
+    gpu_flags=$(runtime_target_cflags "$runtime" test-darwin-gpu-proxy) &&
+    xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$runtime" $gpu_flags $gpu_src \
+        -framework Foundation -framework Metal -o "$out/I.gpu-proxy" &&
+    "$out/I.gpu-proxy"
+}
+
 check_I() {
     if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
         skip I "needs Apple Silicon macOS"
@@ -812,6 +823,12 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin VFS volume attributes: passed on macOS and Shadow'
+        if ! check_darwin_gpu_proxy >"$out/I.gpu-proxy.log" 2>&1; then
+            sed 's/^/    /' "$out/I.gpu-proxy.log" | tail -n 40
+            fail I "Darwin GPU proxy"
+            return
+        fi
+        sed 's/^/    /' "$out/I.gpu-proxy.log"
         if ! python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm"; then
             fail I "iOS Simulator framebuffer"
             return

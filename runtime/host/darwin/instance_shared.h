@@ -19,7 +19,9 @@ void darwin_instance_wait_word(_Atomic uint32_t *word, uint32_t seen, int timeou
 void darwin_instance_ack_exit(int32_t pid, int32_t host, uint64_t identity);
 // Host process `host` of the instance ended with `status`, as this worker knows.
 void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t host, int status);
-// Opens a dedicated socketpair to the clean supervisor Metal GPU server, or returns -1 if unattached.
+// A standalone process has no broker. A managed worker must distinguish that
+// from a failed connection to its supervisor, which returns -1.
+enum { DARWIN_GPU_STANDALONE = -2 };
 int darwin_instance_gpu_connect(void);
 
 #endif
