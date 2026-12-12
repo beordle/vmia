@@ -135,7 +135,13 @@ static void *gpu_server_thread(void *arg) {
     int sock = (int)(intptr_t)arg;
     KernelGpuContext gctx;
     kernel_gpu_context_init(&gctx, &darwin_host_metal_backend);
-    ServerBacking *backings = calloc(VMIA_GPU_MAX_HANDLES, sizeof(ServerBacking));
+    ServerBacking *backings = gctx.backend_ctx ? calloc(VMIA_GPU_MAX_HANDLES, sizeof(ServerBacking)) : NULL;
+    if (!backings) {
+        // Never advertise default capabilities without a usable device and queue.
+        kernel_gpu_context_destroy(&gctx);
+        close(sock);
+        return NULL;
+    }
 
     for (;;) {
         GpuIpcReq req;
@@ -167,14 +173,11 @@ static void *gpu_server_thread(void *arg) {
         switch (req.op) {
         case GPU_IPC_GET_CAPS: {
             VmiaGpuCaps caps;
-            memset(&caps, 0, sizeof(caps));
-            caps.protocol_version = VMIA_GPU_PROTOCOL_VERSION;
-            caps.flags = 3u;
+            // Use the same virtual device limits as a standalone worker.
+            size_t size = sizeof(caps);
+            if (kernel_gpu_dispatch(&gctx, VMIA_GPU_OP_GET_CAPS, NULL, NULL, 0, NULL, 0,
+                                    NULL, NULL, &caps, &size) || size != sizeof(caps)) break;
             caps.registry_id = UINT64_C(0x100000100);
-            caps.max_buffer_length = UINT64_C(256) * 1024 * 1024;
-            caps.recommended_max_working_set_size = UINT64_C(2) * 1024 * 1024 * 1024;
-            strlcpy(caps.name, "VMIA Virtual GPU", sizeof(caps.name));
-            if (be && be->get_caps && bctx) be->get_caps(bctx, &caps);
             memcpy(out_buf, &caps, sizeof(caps));
             out_len = sizeof(caps);
             resp.status = 0;

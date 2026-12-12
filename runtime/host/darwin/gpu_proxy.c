@@ -25,6 +25,7 @@ enum { PROXY_MAX_SHADOW_BUFS = 512 };
 typedef struct {
     int sock;              // >= 0: proxied to clean supervisor gpu_server; < 0: direct in-process Metal
     void *direct_ctx;      // used only when sock < 0 (standalone `vmia run`)
+    VmiaGpuCaps caps;      // immutable for the lifetime of the supervisor connection
     pthread_mutex_t lock;
     ProxyShadowBuf shadow_bufs[PROXY_MAX_SHADOW_BUFS];
 } GpuProxyCtx;
@@ -145,8 +146,16 @@ static void *proxy_context_create(void) {
     pctx->sock = darwin_instance_gpu_connect();
     if (pctx->sock >= 0) {
         int one = 1;
-        setsockopt(pctx->sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-        return pctx;
+        // A successful broker reply only means the server thread started.
+        // Complete the device query before IOServiceOpen publishes a client.
+        GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_GET_CAPS};
+        GpuIpcResp resp = {0};
+        if (!setsockopt(pctx->sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) &&
+            !proxy_rpc(pctx, &req, NULL, -1, &resp, &pctx->caps, sizeof(pctx->caps), NULL) &&
+            resp.payload_len == sizeof(pctx->caps) && pctx->caps.protocol_version == VMIA_GPU_PROTOCOL_VERSION &&
+            pctx->caps.max_threads_per_threadgroup && pctx->caps.max_texture_dimension_2d)
+            return pctx;
+        close(pctx->sock);
     }
     // An unavailable supervisor must not switch an attached worker to a
     // different Metal execution model. Only standalone runs own a device.
@@ -181,9 +190,7 @@ static void proxy_get_caps(void *vctx, VmiaGpuCaps *caps) {
         darwin_host_metal_backend.get_caps(pctx->direct_ctx, caps);
         return;
     }
-    GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_GET_CAPS};
-    GpuIpcResp resp = {0};
-    proxy_rpc(pctx, &req, NULL, -1, &resp, caps, sizeof(*caps), NULL);
+    *caps = pctx->caps;
 }
 
 static void *proxy_buffer_create(void *vctx, void *shared_host_va, uint64_t length, uint32_t options) {

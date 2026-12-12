@@ -2342,10 +2342,15 @@ static void vmia_adopt_metal_protocols(void) {
     _acceleratorPort = port;
     _connect = MACH_PORT_NULL;
     kern_return_t kr = IOServiceOpen(port, mach_task_self(), 0, &_connect);
-    if (kr != KERN_SUCCESS || !_connect) return nil;
+    if (kr != KERN_SUCCESS || !_connect) {
+        fprintf(stderr, "[VMIAMetal] IOAccelVMIA open failed: 0x%x\n", kr);
+        return nil;
+    }
     size_t capsSize = sizeof(_caps);
     kr = IOConnectCallStructMethod(_connect, VMIA_GPU_OP_GET_CAPS, NULL, 0, &_caps, &capsSize);
-    if (kr != KERN_SUCCESS || _caps.protocol_version != VMIA_GPU_PROTOCOL_VERSION) {
+    if (kr != KERN_SUCCESS || capsSize != sizeof(_caps) || _caps.protocol_version != VMIA_GPU_PROTOCOL_VERSION) {
+        fprintf(stderr, "[VMIAMetal] capability query failed: 0x%x, %zu bytes, version %u\n",
+                kr, capsSize, _caps.protocol_version);
         IOServiceClose(_connect);
         _connect = MACH_PORT_NULL;
         return nil;
@@ -3373,7 +3378,10 @@ id<MTLDevice> MTLCreateSimulatorDevice(void) {
     vmia_adopt_metal_protocols();
     CFMutableDictionaryRef match = IOServiceMatching("IOAccelVMIA");
     io_service_t port = match ? IOServiceGetMatchingService(MACH_PORT_NULL, match) : MACH_PORT_NULL;
-    if (!port) return nil;
+    if (!port) {
+        fprintf(stderr, "[VMIAMetal] IOAccelVMIA service not found\n");
+        return nil;
+    }
     return [[VMIAMetalDevice alloc] initWithAcceleratorPort:port];
 }
 

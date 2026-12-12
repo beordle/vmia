@@ -270,7 +270,16 @@ int main(int argc, char **argv) {
 #if VMIA_TEST_EARLY_METAL
         CHECK(!strcmp(argv[1], "--auto-device"));
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        CHECK(device && device == earlyDevice);
+        if (!device || device != earlyDevice) {
+            fprintf(stderr, "Metal early=%s main=%s same=%d driverLoaded=%d\n",
+                    earlyDevice ? object_getClassName(earlyDevice) : "nil",
+                    device ? object_getClassName(device) : "nil",
+                    device == earlyDevice, NSClassFromString(@"VMIAMetalDevice") != Nil);
+        }
+        CHECK(earlyDevice);
+        CHECK(device);
+        CHECK(device == earlyDevice);
+        CHECK(device.maxThreadsPerThreadgroup.width > 0);
         Protocol *spi = NSProtocolFromString(@"MTLDeviceSPI");
         CHECK(spi && [device conformsToProtocol:spi]);
         fprintf(stderr, "Metal discovered %s during +load with MTLDeviceSPI\n", class_getName([device class]));
