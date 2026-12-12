@@ -100,12 +100,14 @@ def exercise(work, vmia, pack):
         back = launch([*script, "move", *base, "--revision", "1", "--timings"], stderr=subprocess.PIPE)
         middle = [first, *target.stdout.read().splitlines()]
         suffix = back.stdout.read().splitlines()
-        require(target.wait(timeout=30) == back.wait(timeout=30) == 0, "round trip failed")
+        statuses = target.wait(timeout=30), back.wait(timeout=30)
+        diagnostics = back.stderr.read().decode(errors="replace")
+        require(statuses == (0, 0), f"round trip failed {statuses}: {diagnostics} {prefix} {middle} {suffix}")
         ticks = [f"tick {i}".encode() for i in range(1, 13)] + [b"DONE"]
         require(suffix and prefix + middle + suffix == ticks, f"counter discontinuity {prefix} {middle} {suffix}")
         require(auth.check(2, "finished")["endpoint"] == "", "wrong endpoint after return")
-        reports = [json.loads(row[len(b"handoff timing "):]) for row in back.stderr
-                   if row.startswith(b"handoff timing ")]
+        reports = [json.loads(row[len("handoff timing "):]) for row in diagnostics.splitlines()
+                   if row.startswith("handoff timing ")]
         require(len(reports) == 1, "expected one timing report")
         timing = reports[0]
         snapshot = auth.db.execute("SELECT attempt FROM receipt WHERE base=1 AND phase='granted'").fetchone()
