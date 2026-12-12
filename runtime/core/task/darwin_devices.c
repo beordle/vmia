@@ -1114,3 +1114,108 @@ uint32_t darwin_device_watchdog_call_method(const DarwinIOMethod *method,
     *out_struct_size = nstruct;
     return 0;
 }
+
+// ============================================================================
+// 11. Virtual Apple Silicon DeviceTree /chosen Node (IODeviceTree:/chosen)
+// ============================================================================
+
+static const uint8_t chosen_u32_zero[4] = {0, 0, 0, 0};
+static const uint8_t chosen_u32_one[4] = {1, 0, 0, 0};
+static const uint8_t chosen_chip_id[4] = {0x01, 0x60, 0x00, 0x00}; // Apple M1 Pro (t6001)
+static const uint8_t chosen_board_id[4] = {0x08, 0x00, 0x00, 0x00};
+static const uint8_t chosen_ecid[8] = {0x1e, 0x80, 0x9a, 0x02, 0x84, 0x19, 0x08, 0x00};
+static const uint8_t chosen_boot_nonce[8] = {0x0a, 0x28, 0x37, 0xb4, 0x93, 0x30, 0xf8, 0x75};
+static const uint8_t chosen_dram_size[8] = {0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00}; // 16 GiB
+static const uint8_t chosen_manifest_hash[48] = {
+    0x75, 0x4f, 0xd9, 0x3d, 0x46, 0x74, 0xc1, 0x29, 0xd7, 0x35, 0x30, 0x32,
+    0x9c, 0x77, 0x33, 0xe1, 0x30, 0x70, 0x5d, 0xd0, 0xb8, 0xa1, 0xb0, 0xb6,
+    0xcd, 0xe1, 0xc5, 0xde, 0x1d, 0x56, 0x56, 0xa2, 0x45, 0xbc, 0x06, 0xbd,
+    0x0d, 0xba, 0x3d, 0x60, 0x8c, 0x56, 0xfa, 0xf0, 0x92, 0x64, 0x5f, 0xe4,
+};
+static const uint64_t chosen_num_one = 1;
+
+static const DarwinIOProperty darwin_dev_chosen_props[] = {
+    {"name", "chosen", DARWIN_IO_PROPERTY_DATA, sizeof("chosen")},
+    {"chip-id", chosen_chip_id, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_chip_id)},
+    {"board-id", chosen_board_id, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_board_id)},
+    {"chip-epoch", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"unique-chip-id", chosen_ecid, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_ecid)},
+    {"die-id", chosen_ecid, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_ecid)},
+    {"secure-boot", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"security-domain", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"certificate-production-status", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"certificate-security-mode", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"effective-production-status-ap", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"effective-security-mode-ap", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"effective-production-status-sep", &chosen_num_one, DARWIN_IO_PROPERTY_NUMBER, sizeof(chosen_num_one)},
+    {"effective-security-mode-sep", &chosen_num_one, DARWIN_IO_PROPERTY_NUMBER, sizeof(chosen_num_one)},
+    {"mix-n-match-prevention-status", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"production-cert", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"internal-use-only-unit", chosen_u32_zero, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_zero)},
+    {"debug-enabled", chosen_u32_zero, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_zero)},
+    {"crypto-hash-method", "sha2-384", DARWIN_IO_PROPERTY_DATA, sizeof("sha2-384")},
+    {"image4-supported", "", DARWIN_IO_PROPERTY_DATA, 0},
+    {"image4-cert-type", chosen_u32_zero, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_zero)},
+    {"boot-manifest-hash", chosen_manifest_hash, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_manifest_hash)},
+    {"boot-nonce", chosen_boot_nonce, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_boot_nonce)},
+    {"boot-uuid", "B06C6681-11FF-4807-89FF-CC791CA9F7B1", DARWIN_IO_PROPERTY_DATA,
+     sizeof("B06C6681-11FF-4807-89FF-CC791CA9F7B1")},
+    {"dram-size", chosen_dram_size, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_dram_size)},
+};
+
+DarwinDevicePropertyTable darwin_device_chosen_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_chosen_props,
+        .count = sizeof(darwin_dev_chosen_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+int darwin_device_chosen_conforms(const char *class_name) {
+    return !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
+
+static const uint8_t manifest_u64_one[8] = {1, 0, 0, 0, 0, 0, 0, 0};
+static const uint8_t manifest_chip[8] = {0x01, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+static const uint8_t manifest_bord[8] = {0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+static const uint8_t manifest_snon[20] = {
+    0x4c, 0x2a, 0x12, 0xd0, 0x7d, 0xc8, 0x38, 0xf4, 0x8b, 0x25,
+    0xe5, 0x77, 0x54, 0xff, 0x03, 0x2f, 0xf8, 0xdf, 0x1c, 0x61,
+};
+static const uint8_t manifest_srvn[20] = {
+    0x56, 0xa7, 0x7f, 0x85, 0x9a, 0xcf, 0x56, 0x5a, 0xb9, 0x25,
+    0x98, 0x57, 0xd3, 0x33, 0x74, 0x9f, 0x08, 0xe1, 0xb0, 0x3f,
+};
+static const uint8_t manifest_snuf[32] = {
+    0xdf, 0x5b, 0x66, 0x9c, 0xc5, 0x1e, 0xb8, 0xbc, 0x8c, 0x9d, 0x7d, 0xa4, 0xd1, 0xe6, 0x81, 0x68,
+    0xb3, 0xa1, 0xe9, 0xe1, 0xad, 0xdf, 0x36, 0xda, 0x47, 0xc6, 0x02, 0x20, 0x38, 0xb3, 0xa8, 0xd1,
+};
+
+static const DarwinIOProperty darwin_dev_manifest_props[] = {
+    {"name", "manifest-properties", DARWIN_IO_PROPERTY_DATA, sizeof("manifest-properties")},
+    {"CHIP", manifest_chip, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_chip)},
+    {"BORD", manifest_bord, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_bord)},
+    {"ECID", chosen_ecid, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_ecid)},
+    {"SDOM", manifest_u64_one, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_u64_one)},
+    {"CEPO", manifest_u64_one, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_u64_one)},
+    {"CPRO", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"CSEC", chosen_u32_one, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_u32_one)},
+    {"BNCH", chosen_manifest_hash, DARWIN_IO_PROPERTY_DATA, sizeof(chosen_manifest_hash)},
+    {"snon", manifest_snon, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_snon)},
+    {"snuf", manifest_snuf, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_snuf)},
+    {"srvn", manifest_srvn, DARWIN_IO_PROPERTY_DATA, sizeof(manifest_srvn)},
+    {"prtp", "MacBookPro18,4", DARWIN_IO_PROPERTY_DATA, sizeof("MacBookPro18,4")},
+    {"tagt", "J314cAP", DARWIN_IO_PROPERTY_DATA, sizeof("J314cAP")},
+    {"tatp", "j314c", DARWIN_IO_PROPERTY_DATA, sizeof("j314c")},
+    {"sdkp", "macosx", DARWIN_IO_PROPERTY_DATA, sizeof("macosx")},
+    {"apmv", "26.0.1", DARWIN_IO_PROPERTY_DATA, sizeof("26.0.1")},
+    {"love", "25.1.362.0.0,0", DARWIN_IO_PROPERTY_DATA, sizeof("25.1.362.0.0,0")},
+};
+
+DarwinDevicePropertyTable darwin_device_manifest_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_manifest_props,
+        .count = sizeof(darwin_dev_manifest_props) / sizeof(DarwinIOProperty),
+    };
+}
