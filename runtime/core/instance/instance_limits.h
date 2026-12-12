@@ -18,6 +18,9 @@
 #ifndef HOST_CHANNEL_SLOTS
 #define HOST_CHANNEL_SLOTS 1024
 #endif
+#ifndef HOST_CHANNEL_OBJECTS
+#define HOST_CHANNEL_OBJECTS 16
+#endif
 #ifndef HOST_CHANNEL_DATA
 #define HOST_CHANNEL_DATA (128 * 1024)
 #endif
@@ -97,6 +100,7 @@ enum {
     // Messages in flight across all channels. Darwin boot starts many services concurrently,
     // and their Mach requests, notifications, and replies share this pool.
     KERNEL_CHANNEL_SLOTS = HOST_CHANNEL_SLOTS,
+    KERNEL_CHANNEL_OBJECTS = HOST_CHANNEL_OBJECTS,
     // Processes holding one channel's receiving end (/dev/fuse descriptions, which fork passes on):
     // ENFILE beyond.
     KERNEL_CHANNEL_HOLDERS = 16,
