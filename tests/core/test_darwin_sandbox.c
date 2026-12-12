@@ -600,6 +600,24 @@ static void check_any_uuid(void) {
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
 }
 
+static void check_app_container(void) {
+    char id[40];
+    const char *data = "/Users/test/Library/Containers/com.example.agent/Data";
+    CHECK(darwin_sandbox_container_id(data, id, sizeof(id)));
+    CHECK(!strcmp(id, "com.example.agent"));
+    CHECK(!darwin_sandbox_container_id(data, id, strlen("com.example.agent")));
+    CHECK(darwin_sandbox_container_id("/private/var/root/Library/Containers/test/Data", id, sizeof(id)));
+    CHECK(!darwin_sandbox_container_id("/Users/test/Library/Containers/test", id, sizeof(id)));
+    CHECK(!darwin_sandbox_container_id("/Users/test/Library/Containers/../Data", id, sizeof(id)));
+    CHECK(!darwin_sandbox_container_id("/Users/../Library/Containers/test/Data", id, sizeof(id)));
+    CHECK(!darwin_sandbox_container_id("/Users/test/Library/Containers/test/Data/sub", id, sizeof(id)));
+    CHECK(!darwin_sandbox_container_id("/tmp/Library/Containers/test/Data", id, sizeof(id)));
+    CHECK(darwin_sandbox_path_contains(data, data));
+    CHECK(darwin_sandbox_path_contains(data, "/users/TEST/Library/Containers/com.example.agent/Data/a"));
+    CHECK(!darwin_sandbox_path_contains(data, "/Users/test/Library/Containers/com.example.agent/Data2"));
+    CHECK(!darwin_sandbox_path_contains(data, "/Users/test"));
+}
+
 static void check_vault_key(void) {
     static const char path[] = "/private/var/folders/zz/user/0/test.example.dv";
     char key[DARWIN_SANDBOX_STORAGE_KEY_SIZE];
@@ -607,7 +625,13 @@ static void check_vault_key(void) {
     CHECK(!strcmp(key, "com.apple.rootless.storage.test.example.dv"));
     CHECK(darwin_sandbox_vault_key(path, NULL, key));
     CHECK(!strcmp(key, "com.apple.rootless.storage.test.example.dv"));
-    CHECK(!darwin_sandbox_vault_key(path, "test.example", key));
+    CHECK(darwin_sandbox_vault_key("/private/var/folders/zz/user/0/Store", "test.example", key));
+    CHECK(!strcmp(key, "com.apple.rootless.storage.test.example"));
+    CHECK(!darwin_sandbox_vault_key(path, "folders", key));
+    CHECK(!darwin_sandbox_vault_key(path, "bad/name", key));
+    CHECK(!darwin_sandbox_vault_key(path, "", key));
+    CHECK(!darwin_sandbox_vault_key(path, "..", key));
+    CHECK(!darwin_sandbox_vault_key("/private/var/folders/zz/user/0/a/sub", "test.example", key));
     CHECK(!darwin_sandbox_vault_key("/private/var/folders/zz/user/0/folders", NULL, key));
     CHECK(!darwin_sandbox_vault_key("/private/var/folders/zz/user/0/name/sub", NULL, key));
     CHECK(!darwin_sandbox_vault_key("/private/var/folders/zz/user/T/name", NULL, key));
@@ -622,6 +646,7 @@ static void check_vault_key(void) {
 }
 
 int main(void) {
+    check_app_container();
     check_vault_key();
     check_builtin();
     check_admission();

@@ -373,14 +373,25 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 
 打开目录后，`kernel_files_set_dir_attribute` 在同一个目录节点上取得路径和属性，
 将两者交给调用方做权限检查。Darwin 用户服务在 `/private/var/folders/<分组>/<用户>/0/`
-下建立自己的数据目录。对于非 root 调用，目录必须属于当前有效用户，目录名与请求的
-存储标签一致，且已验证的平台进程的 DER 权利中必须有对应的
-`com.apple.rootless.storage.<目录名>` 布尔授权。进程表无法提供可信签名时拒绝操作。
+下建立自己的数据目录。对于非 root 调用，目录必须属于当前有效用户，已验证的平台
+进程的 DER 权利中必须有对应的 `com.apple.rootless.storage.<标签>` 布尔授权。
+标签可与目录名不同。进程表无法提供可信签名时拒绝操作。
+
+`fchflags` 的调用参数没有标签。成功设置标签后，进程暂存最近一次操作的设备号、
+目录 inode、属主和标签。后续设置标志时，若上述目录信息一致，按暂存标签重新验证
+授权，否则继续按目录名验证。成功设置标志、fork 子进程及 exec 会清除暂存项，
+快照不保存它。交错设置多个不同名标签时只保留最近一项。
+
+`setattrlist`、`fsetattrlist` 和 `setattrlistat` 在只请求 `ATTR_CMN_FLAGS` 时共用
+`fchflags` 的检查和目录写入。路径调用按 `FSOPT_NOFOLLOW` 处理最后一个分量。
+`getattrlist` 按照 `stat` 的映射返回 Darwin 标志位。标志与时间戳混合的写入请求
+仍返回不支持，避免只完成部分操作。
+
 存储标签及 `UF_DATAVAULT` 各自仍受文件沙箱检查。该路径不允许设置或清除
 `SF_NOUNLINK`，也不允许普通用户设置 `folders` 标签。元数据写入实例的 upper 层。
 
 范围限于上述目录结构，未实现完整的 Darwin 存储策略。
-`test_darwin_sandbox.c` 覆盖目录层级、标签匹配和长度边界。检查 I 的
+`test_darwin_sandbox.c` 覆盖目录层级、独立标签和长度边界。检查 I 的
 `darwin_vault_owner.c` 覆盖目录属主缺少签名授权的情况。Apple Silicon 上的完整系统
 启动另行验证了已授权的用户服务创建目录及保存数据库。未跑完整检查 I 或跨平台测试。
 

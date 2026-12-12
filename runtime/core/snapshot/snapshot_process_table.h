@@ -39,7 +39,9 @@
 #include "core/instance/process_table.h"
 #include "core/snapshot/snapshot.h"
 
-enum { SNAPSHOT_PROCESS_TABLE_VERSION = 7 };
+// Version 8 appends registered Darwin app container paths and canonical owners.
+// No executable trust is restored with the directory restrictions.
+enum { SNAPSHOT_PROCESS_TABLE_VERSION = 8 };
 
 // Tables that have never held a user namespace can still be read by a version 1 worker.
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table);

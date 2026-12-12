@@ -8,9 +8,13 @@ enum {
     DARWIN_SANDBOX_APPLY_PROFILE = 0,
     DARWIN_SANDBOX_APPLY_BUILTIN = 1,
     DARWIN_SANDBOX_CHECK = 2,
+    DARWIN_SANDBOX_EXTENSION_ISSUE = 5,
+    DARWIN_SANDBOX_EXTENSION_CONSUME = 6,
+    DARWIN_SANDBOX_EXTENSION_RELEASE = 7,
     DARWIN_SANDBOX_QUERY_BUILTIN = 22,
     DARWIN_SANDBOX_REFERENCE_RETAIN = 0x1c,
     DARWIN_SANDBOX_REFERENCE_RELEASE = 0x1d,
+    DARWIN_SANDBOX_REGISTER_APP_CONTAINER = 0x4b,
     DARWIN_SANDBOX_SET_STORAGE_LABEL = 0x105,
     DARWIN_SANDBOX_PROFILE_MAX = 1024 * 1024,
     DARWIN_SANDBOX_NO_FILTER = 0,
@@ -129,8 +133,12 @@ int darwin_sandbox_builtin_profile(const uint8_t *bytes, size_t size, const char
                                    uint8_t *output, size_t *output_size);
 unsigned darwin_sandbox_mach_operation(const char *name);
 unsigned darwin_sandbox_shm_operation(const char *name);
-// Convert the resolved directory name to the required boolean entitlement. Only
-// fchflags omits the label. The caller separately checks ownership and signature.
+// The platform app's signing identifier is the component immediately above Data.
+int darwin_sandbox_container_id(const char *path, char *identity, size_t capacity);
+int darwin_sandbox_path_contains(const char *directory, const char *path);
+
+// Validate the resolved directory and derive the entitlement from the storage
+// label, falling back to the leaf for flag-only calls. Caller verifies ownership and signature.
 enum {
     DARWIN_SANDBOX_STORAGE_LABEL_SIZE = 64,
     DARWIN_SANDBOX_STORAGE_KEY_SIZE = sizeof("com.apple.rootless.storage.") - 1 + DARWIN_SANDBOX_STORAGE_LABEL_SIZE,
