@@ -49,7 +49,10 @@ def identity(side, directory, openssl):
         check(host in addresses and any(ipaddress.ip_address(host) in net for net in private),
               "live acceptance needs a private runner interface")
         with socket.socket() as listener:
+            # Match accept() when a preceding test has sockets in TIME_WAIT.
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind((host, 47961))
+            listener.listen(1)
             (dest / "address.json").write_text(json.dumps(listener.getsockname()))
 
 
