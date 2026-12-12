@@ -16,7 +16,7 @@ def check(vm, tmp):
     run = [vm, "run", "--root", str(root) + ":immutable"]
     hv = [*run, "--engine", "hv", "--debug", "aarch64-4k", "/accounting"]
     cflags = ["-O2", "-Wall", "-Wextra", "-Werror"]
-    for fixture in ("android/accounting.c", "android/xtables.c", "net/uplink.c"):
+    for fixture in ("android/accounting.c", "android/xtables.c", "net/uplink.c", "net/routing.c"):
         binary = Path(fixture).stem
         subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", *cflags,
                         tests / fixture, "-o", root / binary], check=True)

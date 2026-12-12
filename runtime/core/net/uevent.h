@@ -2,6 +2,7 @@
 #define VMIA_CORE_NET_UEVENT_H
 
 #include "core/event/wake.h"
+#include "core/net/routing.h"
 #include "core/instance/slot_pool.h"
 #include "core/instance/instance_limits.h"
 #include "core/types.h"
@@ -80,6 +81,7 @@ typedef struct {
     _Atomic uint32_t uplink_disable_ipv6;
     _Atomic int32_t uplink_use_tempaddr;
     _Atomic uint32_t uplink_unassigned; // zero at instance creation: the configured IPv4 address is present
+    KernelRouting routing;
     KERNEL_SLOT_POOL_STORAGE(record_pool, KERNEL_NETLINK_SOCKETS);
     KernelNetlinkRecord records[KERNEL_NETLINK_SOCKETS];
     KernelNetlinkPacket packets[KERNEL_NETLINK_PACKETS];

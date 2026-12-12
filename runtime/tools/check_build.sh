@@ -239,6 +239,8 @@ tests/android/accounting.c          I
 tests/android/xtables.c             I
 tests/net/accounting.py             I
 tests/net/uplink.c                  I
+tests/net/routing.c                 I
+tests/android/internet.c           I
 tests/android/test_recording.py     I
 tests/android/record_wait.c         I
 tests/android/boot_kernel.c         I
@@ -857,6 +859,11 @@ check_I() {
         fi
         sed 's/^/    /' "$out/I.gpu-proxy.log"
         if command -v zig >/dev/null 2>&1; then
+            if ! zig cc -target aarch64-linux-musl -std=gnu11 -Wall -Wextra -Werror -c -o "$out/I.internet.o" \
+                "$runtime/../tests/android/internet.c"; then
+                fail I "Android Internet probe"
+                return
+            fi
             if ! python3 "$runtime/../tests/net/accounting.py" "$darwin_vm"; then
                 fail I "guest socket accounting"
                 return

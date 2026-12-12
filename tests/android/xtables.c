@@ -86,6 +86,14 @@ static int ipv6_reference(const struct rule *rule) {
 int main(void) {
     int fd = socket(AF_INET, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_RAW);
     CHECK(fd >= 0);
+    struct ipt_getinfo mangle = {.name = "mangle"};
+    socklen_t mlen = sizeof(mangle);
+    CHECK(!getsockopt(fd, IPPROTO_IP, IPT_SO_GET_INFO, &mangle, &mlen));
+    CHECK(mangle.valid_hooks == 31 && mangle.num_entries == 6);
+    for (int i = 0; i < 5; ++i) {
+        CHECK(mangle.hook_entry[i] == mangle.underflow[i]);
+        if (i) CHECK(mangle.hook_entry[i] > mangle.hook_entry[i-1]);
+    }
     struct ipt_getinfo info = {.name = "filter"};
     socklen_t len = sizeof(info);
     CHECK(!getsockopt(fd, IPPROTO_IP, IPT_SO_GET_INFO, &info, &len));

@@ -2,6 +2,7 @@
 
 #include "identity.h"
 #include "core/net/netlink.h"
+#include "core/net/routing.h"
 #include "../linux_errno.h"
 
 #include <stdarg.h>
@@ -221,17 +222,21 @@ char *kernel_net_render_instance(const struct Instance *instance, KernelNetFile 
     case KERNEL_NET_PROC_DEV:
         return kernel_net_render_dev((KernelNetTraffic[KNET_INTERFACES]){0}, length);
     case KERNEL_NET_PROC_ROUTE: {
-        const KernelNetInterface *uplink = identity->uplink;
-        uint8_t mask[4], network[4];
-        netmask(uplink->ipv4_prefix, mask);
-        for (int i = 0; i < 4; ++i) network[i] = uplink->ipv4[i] & mask[i];
         add(&text, "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
-        if (!kernel_net_uplink_assigned(instance)) break;
-        // RTF_UP | RTF_GATEWAY, then RTF_UP.
-        add(&text, "%s\t%08X\t%08X\t%04X\t0\t0\t0\t%08X\t0\t0\t0\n", uplink->name, 0u,
-            route_word(identity->gateway), 3u, 0u);
-        add(&text, "%s\t%08X\t%08X\t%04X\t0\t0\t0\t%08X\t0\t0\t0\n", uplink->name, route_word(network), 0u, 1u,
-            route_word(mask));
+        KernelRoute *routes = malloc(KRT_MAX_ROUTES * sizeof(*routes));
+        if (!routes) { free(text.data); return NULL; }
+        unsigned count = kernel_route_main(instance, routes);
+        for (unsigned i = 0; i < count; i++) {
+            const KernelRoute *r = routes + i;
+            const KernelNetInterface *dev = kernel_net_interface(NULL, r->oif);
+            uint8_t mask[4];
+            netmask(r->prefix, mask);
+            uint32_t gw = route_word(r->gateway);
+            unsigned flags = 1 | (gw ? 2 : 0) | (r->prefix == 32 ? 4 : 0) | (r->type == KRT_UNREACHABLE ? 512 : 0);
+            add(&text, "%s\t%08X\t%08X\t%04X\t0\t0\t%u\t%08X\t0\t0\t0\n", dev ? dev->name : "*",
+                route_word(r->dst), gw, flags, r->metric, route_word(mask));
+        }
+        free(routes);
         break;
     }
     case KERNEL_NET_PROC_IF_INET6:

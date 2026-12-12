@@ -54,7 +54,8 @@ void kernel_net_charge(Instance *instance, const KernelSocketAccount *account,
     if (!table) return;
     add(&table->totals[interface_id], protocol, writing, bytes);
     KernelNetRow *tag = bound_row(table, account);
-    KernelNetRow *base = lookup(table, tag ? tag->uid : account->owner, 0);
+    uint32_t owner = atomic_load(&account->owner);
+    KernelNetRow *base = lookup(table, tag ? tag->uid : owner, 0);
     if (base) {
         unsigned set = base->active_set;
         add(&base->traffic[interface_id][set], protocol, writing, bytes);
@@ -64,7 +65,7 @@ void kernel_net_charge(Instance *instance, const KernelSocketAccount *account,
         table->unattributed++;
     }
     kernel_ptable_unlock_word(&table->lock);
-    kernel_xt_charge(instance, account->ipv6, interface_id, protocol, writing, account->owner, atomic_load(&account->mark), bytes);
+    kernel_xt_charge(instance, account->ipv6, interface_id, protocol, writing, owner, atomic_load(&account->mark), bytes);
 }
 
 int kernel_net_tag(Instance *instance, KernelSocketAccount *account, uint32_t uid, uint32_t tag) {
