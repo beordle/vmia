@@ -178,7 +178,7 @@ static int quote_handle(CommandLine *line, HANDLE handle) {
 // this process is (host/win32/broker.h) for as long as the worker runs; without, to probe that it
 // cannot open the host file `probe`.
 static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launch *launch,
-                        const WindowsWorkerOptions *settings, const wchar_t *probe, wchar_t *desktop, HANDLE *started) {
+                        const WindowsWorkerOptions *settings, const wchar_t *probe, HANDLE *started) {
     HANDLE options = NULL;
     WindowsWorkerOptions worker = {0};
     if (launch) {
@@ -197,7 +197,6 @@ static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launc
     }
 
     STARTUPINFOEXW startup = {.StartupInfo.cb = sizeof(startup)};
-    startup.StartupInfo.lpDesktop = desktop;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     HANDLE streams[3] = {0};
     const DWORD stream_names[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
@@ -255,22 +254,9 @@ static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launc
                                    allowed, count * sizeof(*allowed), NULL, NULL))
         error = GetLastError();
     PROCESS_INFORMATION child;
-    // AppContainer process creation needs the profile paths in the explicit
-    // environment block. Never inherit the launcher's credentials or temp paths.
-    wchar_t environment[4 * MAX_PATH + 128] = {0};
-    if (!error && sid) {
-        wchar_t windows[MAX_PATH];
-        UINT length = GetWindowsDirectoryW(windows, MAX_PATH);
-        if (!length) error = GetLastError();
-        else if (length >= MAX_PATH) error = ERROR_BUFFER_OVERFLOW;
-        else {
-            size_t capacity = sizeof(environment) / sizeof(environment[0]);
-            int used = swprintf(environment, capacity,
-                                L"LOCALAPPDATA=%ls\\AC%lcSystemRoot=%ls%lcTEMP=%ls\\AC\\Temp%lcTMP=%ls\\AC\\Temp",
-                                folder, 0, windows, 0, folder, 0, folder);
-            if (used < 0 || (size_t)used + 2 > capacity) error = ERROR_BUFFER_OVERFLOW;
-        }
-    }
+    // Everything the worker needs is in its options: its Windows environment is empty. It starts
+    // once it is a member of the instance.
+    wchar_t environment[2] = {0, 0};
     if (!error && !CreateProcessW(program, command->value, NULL, NULL, count != 0,
                                   EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
                                   environment, folder, &startup.StartupInfo, &child))
@@ -337,8 +323,7 @@ static int wait_restorer(HANDLE process, WindowsCheckpointMember *member) {
     return 0;
 }
 
-static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launch *launch, const wchar_t *probe,
-                         wchar_t *desktop) {
+static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launch *launch, const wchar_t *probe) {
     WindowsWorkerOptions worker = {0};
     SnapshotSession session;
     int grouped = 0;
@@ -396,7 +381,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     }
     if (!grouped) {
         HANDLE child;
-        int error = spawn_worker(sid, folder, program, launch, &worker, probe, desktop, &child);
+        int error = spawn_worker(sid, folder, program, launch, &worker, probe, &child);
         if (error) return error;
         int status = serve_control(launch, child);
         if (status) TerminateProcess(child, 125);
@@ -421,7 +406,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
             worker.start.ready = false;
             worker.start.publish = (RunStrings){0};
         }
-        status = spawn_worker(sid, folder, program, launch, &worker, probe, desktop, &children[i]);
+        status = spawn_worker(sid, folder, program, launch, &worker, probe, &children[i]);
         if (!status) status = wait_restorer(children[i], &checkpoint->member[i]);
         if (worker.start.trace) fprintf(stderr, "vmia: session member %u preparation status %d\n", i, status);
     }
@@ -447,46 +432,6 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     return status;
 }
 
-// A service's noninteractive desktop is inaccessible to AppContainer USER32.
-// Create a private window station and desktop for this profile only, before
-// starting broker threads. Never change the service's own desktop permissions.
-typedef struct {
-    HWINSTA station;
-    HDESK desktop;
-    wchar_t name[96];
-} WorkerDesktop;
-
-static DWORD prepare_desktop(WorkerDesktop *out, const wchar_t *profile, PSID sid) {
-    HWINSTA original = GetProcessWindowStation();
-    USEROBJECTFLAGS flags;
-    DWORD size;
-    if (!GetUserObjectInformationW(original, UOI_FLAGS, &flags, sizeof(flags), &size)) return GetLastError();
-    if (flags.dwFlags & WSF_VISIBLE) return ERROR_SUCCESS;
-
-    LPWSTR package;
-    if (!ConvertSidToStringSidW(sid, &package)) return GetLastError();
-    wchar_t acl[512];
-    int length = swprintf(acl, 512, L"D:P(A;;GA;;;OW)(A;;GA;;;%ls)S:(ML;;NW;;;LW)", package);
-    LocalFree(package);
-    if (length < 0 || length >= 512) return ERROR_BUFFER_OVERFLOW;
-    PSECURITY_DESCRIPTOR descriptor;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, SDDL_REVISION_1, &descriptor, NULL))
-        return GetLastError();
-    SECURITY_ATTRIBUTES attributes = {sizeof(attributes), descriptor, FALSE};
-    DWORD error = ERROR_SUCCESS;
-    out->station = CreateWindowStationW(profile, CWF_CREATE_ONLY, WINSTA_ALL_ACCESS, &attributes);
-    if (!out->station || !SetProcessWindowStation(out->station)) {
-        error = GetLastError();
-    } else {
-        out->desktop = CreateDesktopW(L"Worker", NULL, NULL, 0, GENERIC_ALL, &attributes);
-        if (!out->desktop) error = GetLastError();
-        if (!SetProcessWindowStation(original)) error = GetLastError();
-    }
-    LocalFree(descriptor);
-    if (!error) swprintf(out->name, 96, L"%ls\\Worker", profile);
-    return error;
-}
-
 static int run_sandbox(const Launch *launch, const wchar_t *probe) {
     wchar_t profile[80];
     LARGE_INTEGER now;
@@ -501,12 +446,7 @@ static int run_sandbox(const Launch *launch, const wchar_t *probe) {
     wchar_t path[ARGUMENT_LIMIT];
     int result = stage_worker(sid, &folder, path, sizeof(path) / sizeof(path[0]));
     if (!result) {
-        WorkerDesktop desktop = {0};
-        DWORD error = prepare_desktop(&desktop, profile, sid);
-        result = error ? report("prepare AppContainer desktop", error)
-                       : launch_worker(sid, folder, path, launch, probe, desktop.desktop ? desktop.name : NULL);
-        if (desktop.desktop) CloseDesktop(desktop.desktop);
-        if (desktop.station) CloseWindowStation(desktop.station);
+        result = launch_worker(sid, folder, path, launch, probe);
         DeleteFileW(path);
     }
     CoTaskMemFree(folder);
@@ -774,7 +714,7 @@ static int run_unsandboxed(const Launch *launch) {
     wchar_t program[ARGUMENT_LIMIT];
     DWORD count = GetModuleFileNameW(NULL, program, ARGUMENT_LIMIT);
     if (!count || count == ARGUMENT_LIMIT) return report("locate launcher executable", GetLastError());
-    return launch_worker(NULL, NULL, program, launch, NULL, NULL);
+    return launch_worker(NULL, NULL, program, launch, NULL);
 }
 
 // ---- vmia run -d (core/instance/launch.h) --------------------------------------------------------
