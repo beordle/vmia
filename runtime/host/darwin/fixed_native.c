@@ -168,6 +168,11 @@ static struct {
     pthread_mutex_t wait_lock;
     pthread_cond_t translated;
     uint64_t wakes;
+    // Dedicated condvar paired strictly with `lock` (never `wait_lock`) for thread rendezvous
+    // (fixed_native_darwin_rendezvous), signaled by on_shadow_leave() whenever a thread leaves
+    // translated code while waiters are present.
+    pthread_cond_t rendezvous;
+    uint32_t rendezvous_waiters;
     uint64_t syscalls; // atomically
     int diagnostic_fd, trace, seccomp_trace, active, watch_enabled;
     int darwin_image;
@@ -306,6 +311,8 @@ static void engine_locks_init(void) {
     pthread_mutex_init(&engine.wait_lock, NULL);
     pthread_cond_init(&engine.translated, NULL);
     engine.wakes = 0;
+    pthread_cond_init(&engine.rendezvous, NULL);
+    engine.rendezvous_waiters = 0;
 }
 
 // Whether the guest process of `process` ends alone (core/task/inprocess.h): one of the host process's
@@ -2730,31 +2737,40 @@ static void request_reentry(AArch64ThreadState *state) {
     if (!pthread_equal(thread->host, pthread_self())) darwin_guest_kick(thread);
 }
 
+static void on_shadow_leave(AArch64ThreadState *state) {
+    (void)state;
+    if (engine.rendezvous_waiters) pthread_cond_broadcast(&engine.rendezvous);
+}
+
+static int thread_restart_pending(const AArch64ThreadState *state) {
+    const DarwinThread *thread = (const DarwinThread *)state;
+    return __atomic_load_n(&thread->thread.task.darwin.restart_pending, __ATOMIC_ACQUIRE) != 0;
+}
+
 int fixed_native_darwin_rendezvous(KernelTask *caller) {
+    FixedProcess *self = process_of(caller->process);
+    DarwinThread *caller_thread = running_thread();
     const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + UINT64_C(1000000000);
     const struct timespec retry = {.tv_nsec = 1000000};
     int status = DARWIN_KERN_SUCCESS;
-    lock_engine();
+    // Hold only `engine.lock` (leaf), never the process's `mm` read lock, so a concurrent
+    // KSYS_LOCK_ALL writer cannot deadlock kicked threads entering a safe point via lock_engine().
+    // Enumerate `self->shadow->active` (maintained under `engine.lock`) rather than `process->tasks`.
+    lock_engine_state();
+    ++engine.rendezvous_waiters;
     for (;;) {
-        int waiting = 0;
-        for (KernelTask *task = caller->process->tasks; task; task = task->next_task) {
-            if (task == caller || !task->darwin.restart_pending) continue;
-            DarwinThread *thread = find_thread_by_tid_locked(task->tid);
-            // A thread already outside translated code cannot access guest data from the range.
-            // The shadow engine applies its pending PC change before it resumes guest code.
-            if (!thread || !thread->arch.shadow_link) continue;
-            atomic_store_explicit(&thread->arch.shadow_reentry, 1, memory_order_relaxed);
-            request_reentry(&thread->arch);
-            waiting = 1;
-        }
+        size_t waiting = aarch64_shadow_rendezvous_kick_locked(self->shadow,
+                                                               caller_thread ? &caller_thread->arch : NULL,
+                                                               thread_restart_pending);
         if (!waiting) break;
         if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) {
             status = DARWIN_KERN_OPERATION_TIMED_OUT;
             break;
         }
-        pthread_cond_timedwait_relative_np(&engine.translated, &engine.lock, &retry);
+        pthread_cond_timedwait_relative_np(&engine.rendezvous, &engine.lock, &retry);
     }
-    unlock_engine();
+    --engine.rendezvous_waiters;
+    unlock_engine_state();
     return status;
 }
 
@@ -3111,6 +3127,7 @@ static AArch64ShadowHost shadow_host = {
     .wait = wait_engine,
     .wake = wake_engine,
     .request_reentry = request_reentry,
+    .on_leave = on_shadow_leave,
     .recover_pc = guest_recovery_pc,
     .task = task_of_state,
     .fatal = fatal_guest_stop,

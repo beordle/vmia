@@ -109,6 +109,9 @@ typedef struct {
     // Optional. Interrupt a thread still pinning retired code so the host can send it through its
     // usual asynchronous trampoline at an exact guest instruction boundary.
     void (*request_reentry)(AArch64ThreadState *state);
+    // Optional. Called under the host's engine lock right after a thread leaves translated code
+    // (aarch64_shadow_leave_locked), so the host can wake any rendezvous waiters immediately.
+    void (*on_leave)(AArch64ThreadState *state);
     uint64_t (*recover_pc)(AArch64ThreadState *state, uint64_t pc);
     // The task of the thread whose state is `state`.
     KernelTask *(*task)(AArch64ThreadState *state);
@@ -254,6 +257,12 @@ void aarch64_shadow_thread_exit(AArch64ThreadState *state);
 // the engine lock held before a syscall or signal handler can block. Faults that resume the host
 // PC and direct misses that still hold a patch site are still pinned.
 void aarch64_shadow_leave_locked(AArch64ThreadState *state);
+// Requests reentry for every active thread in `engine` (other than `caller`) for which
+// `predicate(thread)` returns non-zero (NULL: all other active threads). Returns the count of
+// matching threads still inside translated code. Caller holds the engine state lock.
+size_t aarch64_shadow_rendezvous_kick_locked(AArch64ShadowSpace *engine,
+                                             const AArch64ThreadState *caller,
+                                             int (*predicate)(const AArch64ThreadState *));
 // Guest memory [start, start + size) changes (core/task/exec_hooks.h): its translations, watches and
 // patched branches to it go, and with them all of shared code.
 void aarch64_shadow_invalidate(AArch64ShadowSpace *engine, uint64_t start, size_t size);

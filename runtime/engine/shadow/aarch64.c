@@ -462,9 +462,25 @@ void aarch64_shadow_leave_locked(AArch64ThreadState *state) {
     state->shadow_link = NULL;
     state->shadow_next = NULL;
     atomic_store_explicit(&state->shadow_reentry, 0, memory_order_relaxed);
+    if (engine->host->on_leave) engine->host->on_leave(state);
     // This can be the last user before the guest blocks indefinitely in the host.
     collect_banks(engine);
     drop_return_stacks(engine);
+}
+
+size_t aarch64_shadow_rendezvous_kick_locked(AArch64ShadowSpace *engine,
+                                             const AArch64ThreadState *caller,
+                                             int (*predicate)(const AArch64ThreadState *)) {
+    if (!engine) return 0;
+    size_t waiting = 0;
+    for (AArch64ThreadState *thread = engine->active; thread; thread = thread->shadow_next) {
+        if (thread == caller) continue;
+        if (predicate && !predicate(thread)) continue;
+        atomic_store_explicit(&thread->shadow_reentry, 1, memory_order_relaxed);
+        if (engine->host->request_reentry) engine->host->request_reentry(thread);
+        ++waiting;
+    }
+    return waiting;
 }
 
 static void evict_page_from_table(AArch64ShadowSpace *engine, uint64_t guest_page) {
