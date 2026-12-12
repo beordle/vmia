@@ -369,6 +369,21 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 
 **umask 的两处注意。** 代理进程只在 `MKDIR` 和带 `O_CREAT` 的 `OPEN` 时清掉自己的 umask（`rootfs_ipc.c:176`）；`MKFIFO` 可能被应用两次 umask（待确认）。`core/` 应用 umask 之后，代理一侧应当对所有创建类请求都清掉自己的 umask。
 
+#### Darwin 用户数据目录的存储标签
+
+打开目录后，`kernel_files_set_dir_attribute` 在同一个目录节点上取得路径和属性，
+将两者交给调用方做权限检查。Darwin 用户服务在 `/private/var/folders/<分组>/<用户>/0/`
+下建立自己的数据目录。对于非 root 调用，目录必须属于当前有效用户，目录名与请求的
+存储标签一致，且已验证的平台进程的 DER 权利中必须有对应的
+`com.apple.rootless.storage.<目录名>` 布尔授权。进程表无法提供可信签名时拒绝操作。
+存储标签及 `UF_DATAVAULT` 各自仍受文件沙箱检查。该路径不允许设置或清除
+`SF_NOUNLINK`，也不允许普通用户设置 `folders` 标签。元数据写入实例的 upper 层。
+
+范围限于上述目录结构，未实现完整的 Darwin 存储策略。
+`test_darwin_sandbox.c` 覆盖目录层级、标签匹配和长度边界。检查 I 的
+`darwin_vault_owner.c` 覆盖目录属主缺少签名授权的情况。Apple Silicon 上的完整系统
+启动另行验证了已授权的用户服务创建目录及保存数据库。未跑完整检查 I 或跨平台测试。
+
 ### Windows 的实现
 
 两个文件系统各自实现 `KernelFsOps`：`windows/image_fs.c`（只读的打包 rootfs）和 `windows/dir_fs.c`（宿主目录）。Windows 没有目录句柄，两者的 `KernelFsNode.handle` 都指向一个引用计数的、相对本文件系统根的规范化路径字符串。

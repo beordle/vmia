@@ -206,8 +206,9 @@ int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsN
 int kernel_files_set_cwd_path(KernelFiles *files, KernelPath *path);
 // Makes the directory open as `fd` the working directory.
 int kernel_files_fchdir(KernelFiles *files, int fd);
-typedef int (*KernelDirectoryAttributeCheck)(void *context, const char *path, const char *mount_path);
-// The check receives the path of the same retained directory that will be modified.
+typedef int (*KernelDirectoryAttributeCheck)(void *context, const char *path, const char *mount_path,
+                                             const KernelStat *status);
+// The check receives the path and status of the same retained directory that will be modified.
 int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value,
                                   KernelDirectoryAttributeCheck check, void *context);
 // A file that travels between processes of the instance (KernelFsOps.owns): the key of the mount

@@ -174,13 +174,13 @@ int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribut
     if (error) return error;
     if (mount->flags & KERNEL_MOUNT_READ_ONLY) error = -LINUX_EROFS;
     else if (!mount->ops->set_dir_attribute) error = -LINUX_EOPNOTSUPP;
+    KernelStat status;
+    if (!error) error = mount->ops->stat(mount->fs, node, "", 1, &status);
     if (!error && check) {
         char name[KERNEL_PATH_MAX];
         error = absolute_path(mount, node, name, sizeof(name));
-        if (!error) error = check(context, name, kernel_mount_relative_path(mount, name));
+        if (!error) error = check(context, name, kernel_mount_relative_path(mount, name), &status);
     }
-    KernelStat status;
-    if (!error) error = mount->ops->stat(mount->fs, node, "", 1, &status);
     if (!error) error = mount->ops->set_dir_attribute(mount->fs, node, attribute, value);
     if (!error) kernel_files_file_changed(&status);
     release_node(mount, node);

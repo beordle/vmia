@@ -345,8 +345,27 @@ static int darwin_stat(KernelTask *task, const GuestMemory *memory, const uint64
     return guest_copy_out(memory, output, &result, sizeof(result));
 }
 
-static int darwin_check_file_flags(void *context, const char *path, const char *mount_path) {
+// The process table exposes DER entitlements only for verified platform code.
+static int darwin_has_entitlement(KernelTask *task, const char *name) {
+    KernelDarwinEntitlements entitlements;
+    int result = kernel_ptable_darwin_signature(kernel_cred_table(task->process), task->process->pid,
+                                                kernel_getpid(task), 0, NULL, &entitlements, KERNEL_DARWIN_SIGNING_BLOBS);
+    return !result && darwin_der_entitlement_enabled(entitlements.bytes, entitlements.size, name);
+}
+
+// A per-user data vault is a direct child of the user's Darwin data directory.
+// Match the actual open directory, not the path the caller originally used.
+static int darwin_user_vault(KernelTask *task, const char *path, const KernelStat *status, const char *label) {
+    if (status->uid != kernel_task_cred(task)->euid || (status->file_flags & KERNEL_FILE_NOUNLINK))
+        return 0;
+    char key[DARWIN_SANDBOX_STORAGE_KEY_SIZE];
+    return darwin_sandbox_vault_key(path, label, key) && darwin_has_entitlement(task, key);
+}
+
+static int darwin_check_file_flags(void *context, const char *path, const char *mount_path, const KernelStat *status) {
     KernelTask *task = context;
+    if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 &&
+        !darwin_user_vault(task, path, status, NULL)) return -LINUX_EPERM;
     const DarwinSandboxFile file = {.path = path, .mount_path = mount_path, .mode = 0040000};
     int access = kernel_ptable_darwin_sandbox_file(kernel_cred_table(task->process), task->process->pid,
                                                   KERNEL_DARWIN_SANDBOX_FLAGS, &file);
@@ -355,14 +374,15 @@ static int darwin_check_file_flags(void *context, const char *path, const char *
 
 static int darwin_fchflags(KernelTask *task, int fd, uint32_t flags) {
     if (flags & ~(DARWIN_SF_NOUNLINK | DARWIN_UF_DATAVAULT)) return -LINUX_EOPNOTSUPP;
-    if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) return -LINUX_EPERM;
+    int user = kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0;
+    if (user && flags != DARWIN_UF_DATAVAULT) return -LINUX_EPERM;
     int access = kernel_ptable_darwin_sandbox_file(kernel_cred_table(task->process), task->process->pid,
                                                   KERNEL_DARWIN_SANDBOX_FLAGS, NULL);
     if (access < 0) return access;
     uint32_t kflags = (flags & DARWIN_SF_NOUNLINK ? KERNEL_FILE_NOUNLINK : 0) |
                       (flags & DARWIN_UF_DATAVAULT ? KERNEL_FILE_DATAVAULT : 0);
     return kernel_files_set_dir_attribute(task->process->files, fd, KERNEL_DIR_FILE_FLAGS, kflags,
-                                          access ? darwin_check_file_flags : NULL, task);
+                                          (user || access) ? darwin_check_file_flags : NULL, task);
 }
 
 static int32_t darwin_mount_fsid0(const KernelMount *mount, const char *mounted_on, const KernelStatfs *status,
@@ -3067,7 +3087,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
             // XNU allows send-once replies to bypass MACH_PORT_QLIMIT_ZERO (0).
             uint32_t limit = port->queue_limit ? port->queue_limit : 1;
             if (port->channel_owner != task->process->pid || port->message_count >= limit ||
-                !kernel_channel_ready(state->channels, port->channel)) continue;
+                !kernel_channel_may_receive(state->channels, port->channel)) continue;
             if (!message) {
                 message = malloc(capacity);
                 state->poll_mach_buf = message;
@@ -3079,7 +3099,9 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
             uint32_t saved_name = port->name;
             uint32_t saved_channel = port->channel;
             int32_t self_pid = task->process->pid;
-            while (port->message_count < limit) {
+            // The nonblocking receive below does the definitive check under the
+            // lock. After draining the last packet, skip a final empty receive.
+            do {
                 KernelChannelObjects objects = {0};
                 int64_t length = kernel_channel_receive_objects(state->channels, port->channel, message, capacity, task,
                                                                  &objects);
@@ -3135,7 +3157,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                 // re-verify the port slot was not destroyed or reassigned while unlocked.
                 if (port->name != saved_name || port->channel != saved_channel || port->channel_owner != self_pid)
                     break;
-            }
+            } while (port->message_count < limit && kernel_channel_may_receive(state->channels, port->channel));
         }
         if (state->active_channel_ports) state->active_channel_count = out_idx;
         // A worker spawn may have dropped the ABI lock and armed another port.
@@ -10174,10 +10196,20 @@ static int darwin_spawn_mac(const GuestMemory *memory, uint64_t address, uint64_
     return 0;
 }
 
-static int darwin_check_storage_scope(void *context, const char *path, const char *mount_path) {
+typedef struct {
+    KernelTask *task;
+    const char *label;
+} DarwinStorageRequest;
+
+static int darwin_check_storage_scope(void *context, const char *path, const char *mount_path,
+                                      const KernelStat *status) {
+    const DarwinStorageRequest *request = context;
+    KernelTask *task = request->task;
     const char *relative = kernel_path_below(path, "/private/var/folders");
     if (!relative || !*relative) return -LINUX_EPERM;
-    const KernelProcess *process = context;
+    if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 &&
+        !darwin_user_vault(task, path, status, request->label)) return -LINUX_EPERM;
+    const KernelProcess *process = task->process;
     const DarwinSandboxFile file = {.path = path, .mount_path = mount_path, .mode = 0040000};
     int access = kernel_ptable_darwin_sandbox_file(kernel_cred_table(process), process->pid,
                                                   KERNEL_DARWIN_SANDBOX_WRITE_XATTR, &file);
@@ -10185,25 +10217,26 @@ static int darwin_check_storage_scope(void *context, const char *path, const cha
 }
 
 static int darwin_rootless_storage(KernelTask *task, uint64_t address) {
-    if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) return -LINUX_EPERM;
     const GuestMemory *memory = task->process->memory;
     struct { uint64_t fd, label; } request;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
     if (request.fd > INT32_MAX) return -LINUX_EBADF;
-    char label[64];
+    char label[DARWIN_SANDBOX_STORAGE_LABEL_SIZE];
     int error = guest_copy_string(memory, request.label, label, sizeof(label));
     if (error) return error;
     uint32_t kind = 0;
     if (!strcmp(label, "folders")) {
-        if (!task->process->darwin.storage_folders) return -LINUX_EPERM;
+        if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 ||
+            !task->process->darwin.storage_folders) return -LINUX_EPERM;
         kind = KERNEL_STORAGE_LABEL_FOLDERS;
     } else if (*label) {
         kind = KERNEL_STORAGE_LABEL_DATAVAULT;
     } else {
         return -LINUX_EOPNOTSUPP;
     }
+    DarwinStorageRequest scope = {task, label};
     return kernel_files_set_dir_attribute(task->process->files, (int)request.fd, KERNEL_DIR_STORAGE_LABEL,
-                                          kind, darwin_check_storage_scope, task->process);
+                                          kind, darwin_check_storage_scope, &scope);
 }
 
 static int darwin_sandbox_apply(KernelTask *task, uint64_t address) {
@@ -10285,10 +10318,7 @@ typedef struct DarwinSandboxReference {
 
 static int darwin_sandbox_reference_authorized(KernelTask *task) {
     static const char entitlement[] = "com.apple.private.security.sandbox-reference";
-    KernelDarwinEntitlements entitlements;
-    int result = kernel_ptable_darwin_signature(kernel_cred_table(task->process), task->process->pid,
-                                                kernel_getpid(task), 0, NULL, &entitlements, KERNEL_DARWIN_SIGNING_BLOBS);
-    return !result && darwin_der_entitlement_enabled(entitlements.bytes, entitlements.size, entitlement);
+    return darwin_has_entitlement(task, entitlement);
 }
 
 static DarwinSandboxReference **darwin_sandbox_reference_slot(DarwinAbiState *state, uint64_t handle) {

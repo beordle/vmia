@@ -564,6 +564,24 @@ unsigned darwin_sandbox_shm_operation(const char *name) {
     return 0;
 }
 
+int darwin_sandbox_vault_key(const char *path, const char *label, char key[DARWIN_SANDBOX_STORAGE_KEY_SIZE]) {
+    static const char base[] = "/private/var/folders/";
+    static const char prefix[] = "com.apple.rootless.storage.";
+    if (strncmp(path, base, sizeof(base) - 1)) return 0;
+    const char *bucket = path + sizeof(base) - 1;
+    const char *end = strchr(bucket, '/');
+    if (!end || end - bucket != 2) return 0;
+    const char *user = strchr(end + 1, '/');
+    if (!user || user == end + 1 || strncmp(user, "/0/", 3)) return 0;
+    const char *leaf = user + 3;
+    size_t length = strlen(leaf);
+    if (!length || length >= DARWIN_SANDBOX_STORAGE_LABEL_SIZE || strchr(leaf, '/') ||
+        !strcmp(leaf, "folders") || (label && strcmp(label, leaf))) return 0;
+    memcpy(key, prefix, sizeof(prefix) - 1);
+    memcpy(key + sizeof(prefix) - 1, leaf, length + 1);
+    return 1;
+}
+
 unsigned darwin_sandbox_path_operation(const char *name) {
     if (!strcmp(name, "file-chroot")) return DARWIN_SANDBOX_FILE_CHROOT;
     if (!strcmp(name, "file-map-executable")) return DARWIN_SANDBOX_FILE_MAP_EXECUTABLE;
