@@ -34,13 +34,7 @@
 - (id<SymbolImage>)imageForSize:(CGSize)size scale:(double)scale;
 @end
 
-// IconServices returns a wrapper even when the GPU's output never reaches
-// its IOSurface. Read the public CGImage pixels after the draw completes.
-static int read_resource(id<SymbolResource> resource, unsigned char *pixels) {
-    __attribute__((objc_precise_lifetime)) id<SymbolImage> image =
-        [resource imageForSize:CGSizeMake(32, 32) scale:2];
-    CHECK([image respondsToSelector:@selector(CGImage)]);
-    CGImageRef cg = [image CGImage];
+static int read_bitmap(CGImageRef cg, unsigned char *pixels) {
     CHECK(cg && CGImageGetWidth(cg) == 64 && CGImageGetHeight(cg) == 64);
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     CHECK(space);
@@ -51,6 +45,16 @@ static int read_resource(id<SymbolResource> resource, unsigned char *pixels) {
     CGContextDrawImage(ctx, CGRectMake(0, 0, 64, 64), cg);
     CGContextRelease(ctx);
     return 0;
+}
+
+// IconServices returns a wrapper even when the GPU's output never reaches
+// its IOSurface. Read the public CGImage pixels after the draw completes.
+static int read_resource(id<SymbolResource> resource, unsigned char *pixels) {
+    __attribute__((objc_precise_lifetime)) id<SymbolImage> image =
+        [resource imageForSize:CGSizeMake(32, 32) scale:2];
+    CHECK([image respondsToSelector:@selector(CGImage)]);
+    CGImageRef cg = [image CGImage];
+    return read_bitmap(cg, pixels);
 }
 
 static int draw_symbol(NSString *name, unsigned char *pixels) {
@@ -86,6 +90,57 @@ static int check_icons(void) {
 }
 
 #if VMIA_TEST_EARLY_METAL
+// ISIcon is a class cluster. The factory resolves the type via IconServices,
+// unlike the direct resource test which already has the symbol recipe.
+@interface ISIcon : NSObject
+- (instancetype)initWithType:(NSString *)type;
+- (CGImageRef)CGImageForDescriptor:(id)descriptor;
+@end
+
+@interface ISImageDescriptor : NSObject
+- (instancetype)initWithSize:(CGSize)size scale:(CGFloat)scale;
+@end
+
+static int check_agent(void) {
+    ISImageDescriptor *desc = [(ISImageDescriptor *)[NSClassFromString(@"ISImageDescriptor") alloc]
+                               initWithSize:CGSizeMake(32, 32) scale:2];
+    CHECK(desc);
+    unsigned char first[64 * 64 * 4] = {0};
+    unsigned index = 0;
+    bool valid = true;
+    for (NSString *name in @[@"gear", @"accessibility", @"gear"]) @autoreleasepool {
+        NSString *type = [@"com.apple.graphic-icon." stringByAppendingString:name];
+        __attribute__((objc_precise_lifetime)) ISIcon *icon =
+            [(ISIcon *)[NSClassFromString(@"ISIcon") alloc] initWithType:type];
+        CHECK([icon respondsToSelector:@selector(CGImageForDescriptor:)]);
+        unsigned char pixels[sizeof(first)] = {0};
+        CHECK(!read_bitmap([icon CGImageForDescriptor:desc], pixels));
+        unsigned opaque = 0, colored = 0, changed = 0, low = 255, high = 0, alpha = 0;
+        for (unsigned y = 8; y < 56; ++y) {
+            for (unsigned x = 8; x < 56; ++x) {
+                unsigned offset = 4 * (y * 64 + x);
+                const unsigned char *pixel = pixels + offset;
+                changed += memcmp(pixel, first + offset, 4) != 0;
+                alpha = MAX(alpha, pixel[3]);
+                if (pixel[3] < 230) continue;
+                ++opaque;
+                low = MIN(low, pixel[1]);
+                high = MAX(high, pixel[1]);
+                colored += abs(pixel[0] - pixel[2]) > 40;
+            }
+        }
+        fprintf(stderr, "Agent %s: peak alpha %u, %u opaque, green span %u, %u colored, %u different from first\n",
+                name.UTF8String, alpha, opaque, opaque ? high - low : 0, colored, index ? changed : 0);
+        valid &= opaque >= 1024 && high >= low + 40;
+        if (!index) memcpy(first, pixels, sizeof(first));
+        else if (index == 1) valid &= colored > 256 && changed > 256;
+        else valid &= !memcmp(first, pixels, sizeof(first));
+        ++index;
+    }
+    CHECK(valid);
+    return 0;
+}
+
 // IconServices saves cache metadata with Foundation atomic writes. Check
 // both a new path and a replacement in this test instance's temporary area.
 static int check_cache_write(void) {
@@ -260,6 +315,14 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         const char *coreui = "/System/Library/PrivateFrameworks/CoreUI.framework/CoreUI";
         const char *icons = "/System/Library/PrivateFrameworks/IconServices.framework/IconServices";
+#if VMIA_TEST_EARLY_METAL
+        if (argc == 4 && !strcmp(argv[2], "--icon-agent")) {
+            if (!freopen(argv[3], "w", stderr)) return 1;
+            setvbuf(stderr, NULL, _IONBF, 0);
+            CHECK(dlopen(icons, RTLD_NOW));
+            return check_agent();
+        }
+#endif
         int icon_first = (argc == 3 || argc == 4) && !strcmp(argv[2], "--icon-first");
         CHECK(argc == 2 || icon_first);
         if (icon_first) {

@@ -17,6 +17,12 @@ class IconAgentTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "has no recorded running event"):
             check_icon_agent([event(13, "service state: spawning")])
 
+    def test_spawn_error_precedes_proxy_exit(self):
+        events = [event(12, "Service could not initialize: posix_spawn(iconservicesagent), error 0x2d"),
+                  event(12, "exited due to exit(78), ran for 0ms")]
+        with self.assertRaisesRegex(RuntimeError, "posix_spawn.*0x2d"):
+            check_icon_agent(events)
+
     def test_restart_and_client_success_do_not_hide_abort(self):
         lookup = "failed lookup: name = com.apple.containermanagerd.system, requestor = iconservicesage[13]"
         events = [

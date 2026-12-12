@@ -21,6 +21,8 @@ def check_icon_agent(lines):
         if not event:
             continue
         pid, status = event.groups()
+        if status.startswith("Service could not initialize:"):
+            raise RuntimeError(f"iconservicesagent[{pid}] {status}")
         if status.startswith("exited due to ") and not status.startswith("exited due to exit(0)"):
             names = sorted(name for requester, name in missing if requester == pid)
             detail = f" (prior failed lookups include {', '.join(names)})" if names else ""

@@ -354,3 +354,30 @@ python3 tests/elf-runtime/ios_icon_agent.py "$log"
 `iconservicesage`。独立探针的请求进程在异常退出前多次找不到
 `com.apple.containermanagerd.system`。客户端首次查询 `com.apple.lsd.mapdb` 失败
 晚于这次退出约 72 毫秒。两者来自不同进程，不能混作同一个错误。
+
+### 7.12 通过系统图标服务取图
+
+下列诊断只在 iOS 26.1 运行。它启动虚拟 Metal、远程 IOSurface、系统容器服务、
+图标服务和客户端，不启动桌面或 `lsd`。故障复现独立于检查 I 的图标资源测试。
+
+```sh
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --icon-agent
+```
+
+客户端通过 `ISIcon` 按类型依次请求通用、辅助功能、通用，检查每张 64×64 图像
+中央 48×48 区域的透明度和颜色，比较两张通用图像是否完全相同。检查同时读取
+launchd 的启动和退出记录。不要给服务指定单独的 `StandardErrorPath`。在本次
+测试的构建中，该设置使 xpcproxy_sim 的 posix_spawn 返回 0x2d 并以 78 退出。
+测试通过启动端保留诊断，检查器优先报告启动失败的具体原因。
+
+在 23B86 精简环境中，去掉 `com.apple.containermanagerd.system` 后，图标服务
+两次报告缓存路径查询失败（51），随后把空路径传给 NSURL，因 NSInvalidArgumentException
+收到 SIGABRT。客户端仍然取到三张尺寸正确的图像。加入系统容器服务后，图标服务
+取得 `systemgroup.com.apple.lsd.iconscache` 并写出可解析的 `__cache_info__`。
+未再观察到该退出，但三次取图的中央区域最高 alpha 都是 145，未达到 230 的阈值。
+此时诊断仍应失败，防止把占位图判为成功。
+
+另一次实验只添加 `lsd` 和精简的只读应用、扩展目录时，`lsd` 取得了系统容器，
+因缺少用户容器而主动退出。再启用 `com.apple.containermanagerd` 后，已观察到
+应用和扩展注册。宿主内存保护在客户端取图前停止了该次实验。此处的缓存路径问题
+只解释精简环境的退出，尚未验证真实设置页的图标与第二次返回。
