@@ -2,10 +2,51 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+// Keep unrelated objects mapped across close and fork. Reopen them in
+// the child in reverse order so descriptor reuse cannot hide aliasing.
+static int distinct_objects(size_t page) {
+    enum { COUNT = 24 };
+    uint64_t *views[COUNT];
+    char name[32];
+    size_t size = 2 * page, last = size / sizeof(uint64_t) - 1;
+    for (unsigned i = 0; i < COUNT; ++i) {
+        snprintf(name, sizeof(name), "vmia-shm-%u", i);
+        int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (fd < 0 || ftruncate(fd, size)) return 1;
+        views[i] = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (views[i] == MAP_FAILED || close(fd)) return 1;
+        views[i][2] = 1 + i;
+        views[i][last] = 100 + i;
+    }
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (!child) {
+        for (int i = COUNT - 1; i >= 0; --i) {
+            snprintf(name, sizeof(name), "vmia-shm-%u", (unsigned)i);
+            int fd = shm_open(name, O_RDONLY);
+            if (fd < 0) _exit(1);
+            const uint64_t *readback = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+            if (readback == MAP_FAILED || close(fd) || readback[2] != 1u + i ||
+                readback[last] != 100u + i || munmap((void *)readback, size)) _exit(2);
+            views[i][last] += 100;
+        }
+        _exit(0);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || status) return 1;
+    for (unsigned i = 0; i < COUNT; ++i) {
+        snprintf(name, sizeof(name), "vmia-shm-%u", i);
+        if (shm_unlink(name) || views[i][2] != 1 + i || views[i][last] != 200 + i ||
+            munmap(views[i], size)) return 1;
+    }
+    return 0;
+}
 
 static int peer(const char *name, size_t page) {
     int fd = shm_open(name, O_RDWR);
@@ -41,6 +82,7 @@ static int install_policy(void) {
 int main(int argc, char *argv[]) {
     size_t page = (size_t)getpagesize();
     if (argc == 2) return peer(argv[1], page);
+    if (distinct_objects(page)) return 9;
     const char *name = "/vmia/shm";
     int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0 || fcntl(fd, F_GETFD) != FD_CLOEXEC ||

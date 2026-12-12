@@ -7,6 +7,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <mach/mach.h>
+#include <mach/mig.h>
+#include <mach/mig_errors.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <stddef.h>
@@ -51,6 +53,27 @@ static int verify_registry_and_audit_policy(io_registry_entry_t platform, io_reg
     if (!allowed) return 1;
     CFRelease(allowed);
     return 0;
+}
+
+// IOIteratorReset returns void, so also check the MIG reply. A reset can
+// rewind the cursor and still report an error to the caller.
+static int verify_reset_reply(io_iterator_t iterator) {
+    enum { IO_ITERATOR_RESET = 2803 };
+    mach_port_t reply = mig_get_reply_port();
+    if (!MACH_PORT_VALID(reply)) return 1;
+    struct {
+        mig_reply_error_t msg;
+        mach_msg_trailer_t trailer;
+    } buffer = {.msg.Head = {
+        .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+        .msgh_local_port = reply, .msgh_remote_port = iterator, .msgh_id = IO_ITERATOR_RESET,
+    }};
+    kern_return_t kr = mach_msg(&buffer.msg.Head, MACH_SEND_MSG | MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                                sizeof(mach_msg_header_t), sizeof(buffer), reply, 5000, MACH_PORT_NULL);
+    if (kr) mig_dealloc_reply_port(reply);
+    else mig_put_reply_port(reply);
+    return kr || buffer.msg.Head.msgh_id != IO_ITERATOR_RESET + 100 ||
+           buffer.msg.Head.msgh_size != sizeof(buffer.msg) || buffer.msg.RetCode != KERN_SUCCESS;
 }
 
 static int verify_iterator(io_iterator_t iterator, uint64_t expected) {
@@ -372,6 +395,57 @@ static int verify_surface_transfer(char *path) {
            mach_port_mod_refs(task, ready_port, MACH_PORT_RIGHT_RECEIVE, -1);
 }
 
+// Disk Arbitration walks from a mounted medium to its block provider.
+// Use the same calls on a real boot disk and on the virtual registry.
+static int check_block_provider(io_service_t media) {
+    const char *plane = kIOServicePlane;
+    CFTypeRef icon = IORegistryEntrySearchCFProperty(media, plane, CFSTR("IOMediaIcon"), NULL,
+                                                    kIORegistryIterateRecursively | kIORegistryIterateParents);
+    int valid_icon = icon && CFGetTypeID(icon) == CFDictionaryGetTypeID() &&
+                     CFDictionaryContainsKey(icon, CFSTR("CFBundleIdentifier")) &&
+                     CFDictionaryContainsKey(icon, CFSTR("IOBundleResourceFile"));
+    if (icon) CFRelease(icon);
+    if (!valid_icon) fputs("No inherited media icon dictionary\n", stderr);
+
+    io_iterator_t iter;
+    kern_return_t kr = IORegistryEntryCreateIterator(media, plane,
+        kIORegistryIterateRecursively | kIORegistryIterateParents, &iter);
+    if (kr) {
+        fprintf(stderr, "Failed to walk storage parents (%#x)\n", kr);
+        return 1;
+    }
+    io_registry_entry_t direct = 0;
+    if (IORegistryEntryGetParentEntry(media, plane, &direct)) return 1;
+    io_iterator_t parents;
+    uint64_t direct_id;
+    if (IORegistryEntryGetRegistryEntryID(direct, &direct_id) ||
+        IORegistryEntryCreateIterator(media, plane, kIORegistryIterateParents, &parents) ||
+        verify_iterator(parents, direct_id)) return 1;
+    for (int pass = 0; pass < 2; ++pass) {
+        int count = 0, found = 0;
+        for (io_registry_entry_t obj; (obj = IOIteratorNext(iter));) {
+            ++count;
+            if ((count == 1 && !IOObjectIsEqualTo(obj, direct)) || IOObjectIsEqualTo(media, obj) || count > 128)
+                return 1;
+            if (IOObjectConformsTo(obj, "IOBlockStorageDevice")) {
+                CFTypeRef protocol = IORegistryEntryCreateCFProperty(obj, CFSTR("Protocol Characteristics"), NULL, 0);
+                found = protocol && CFGetTypeID(protocol) == CFDictionaryGetTypeID() &&
+                        CFDictionaryContainsKey(protocol, CFSTR("Physical Interconnect"));
+                if (protocol) CFRelease(protocol);
+            }
+            IOObjectRelease(obj);
+        }
+        if (!found) {
+            fputs("No block storage provider with protocol characteristics\n", stderr);
+            return 1;
+        }
+        IOIteratorReset(iter);
+    }
+    IOObjectRelease(direct);
+    IOObjectRelease(iter);
+    return !valid_icon;
+}
+
 static int verify_storage(mach_port_t main_port) {
     struct statfs root;
     if (statfs("/", &root) || strncmp(root.f_mntfromname, "/dev/", 5)) return 1;
@@ -391,10 +465,25 @@ static int verify_storage(mach_port_t main_port) {
                CFStringGetCString(value, text, sizeof(text), kCFStringEncodingASCII) &&
                !uuid_parse(text, uuid) && !uuid_is_null(uuid) && !uuid_compare(uuid, volume.uuid);
     if (value) CFRelease(value);
+    int provider_error = check_block_provider(media);
+    io_registry_entry_t provider = 0;
+    io_iterator_t children;
+    if (IORegistryEntryGetParentEntry(media, kIOServicePlane, &provider) ||
+        IORegistryEntryCreateIterator(provider, kIOServicePlane, kIORegistryIterateRecursively, &children)) {
+        provider_error = 1;
+    } else {
+        // Exercise the VMIA wire reply only on the synthetic service.
+        if (IOObjectConformsTo(provider, "VMIAVirtIOBlock") && verify_reset_reply(children)) {
+            fputs("Invalid iterator reset reply\n", stderr);
+            provider_error = 1;
+        }
+        if (verify_iterator(children, media_id)) provider_error = 1;
+    }
+    if (provider) IOObjectRelease(provider);
     IOObjectRelease(disk);
     IOObjectRelease(media);
     if (!same) fputs("Root volume and IOMedia UUID differ\n", stderr);
-    return !same;
+    return !same || provider_error;
 }
 
 int main(int argc, char **argv) {

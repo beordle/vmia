@@ -175,7 +175,8 @@ iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
     elif [ "$mode" = sandbox-sysctl ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_sysctl_child.c" -o "$out/root/sysctl-child"
     elif [ "$mode" = shm ]; then
-        xcrun clang -arch arm64 -O2 "$fixtures/darwin_shm_child.c" -o "$out/root/shm-child"
+        xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror "$fixtures/darwin_shm_child.c" -o "$out/root/shm-child"
+        exec "$elfrun" run --engine shadow --egress deny --root "$macos_root:ro" --upper "$out/root" /parent /shm-child
     else
         # PID 1 tries the system cache path before the OS Cryptex has been set up in the guest.
         cache=/System/Library/dyld
@@ -228,8 +229,6 @@ iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
         "$elfrun" run --instance "$control" /parent /sandbox-map-child
     elif [ "$mode" = sandbox-sysctl ]; then
         "$elfrun" run --instance "$control" /parent /sysctl-child
-    elif [ "$mode" = shm ]; then
-        "$elfrun" run --instance "$control" /parent /shm-child
     else
         "$elfrun" run --instance "$control" /bin/sh -c 'printf "Apple shell entered\n" > /vmia-boot-ok'
         [ "$(cat "$out/root/vmia-boot-ok")" = "Apple shell entered" ]

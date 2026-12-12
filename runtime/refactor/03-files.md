@@ -409,6 +409,17 @@ FileIDTree 也能按设备号区分两者。卷能力和标识查询不需要读
 比较 IOMedia 注册表 ID，并排除不存在的名称。虚拟根卷的 `ATTR_VOL_UUID` 和
 IOMedia 的 UUID 使用同一个标识。其余卷沿用各自的设备标识。检查不依赖宿主磁盘编号。
 
+虚拟块设备在 IOService 平面提供 `IOMediaIcon`、`Protocol Characteristics` 和
+`Device Characteristics` 三组字典，介质可以沿父级查到图标。
+`IORegistryEntryCreateIterator` 按平面和方向返回直接或递归的邻接项。注册表固定且最多
+32 项，每个迭代器独立保存起点、平面、遍历选项和剩余位图。每次取下一项时按深度优先
+顺序重新走树，标记已见节点防止回环，成功回复后再清除该位。重置不改变其他迭代器。
+普通匹配迭代器仍按原来的匹配位图返回。没有增加快照字段，未实现动态设备变化通知或
+手动进入、退出子树的迭代操作。检查 I 验证直接和递归父级、从提供者返回介质以及重置。
+由于公开的 `IOIteratorReset` 没有返回值，虚拟设备测试另外核对 MIG 复位回复的状态。
+完整来宾的存储检查支持 `--disk-description` 和更严格的 `--volume`，后者还要求
+挂载路径、卷类型和卷 UUID，详见 `runtime/DARWIN_HANDOFF.md`。
+
 Darwin 的 `getfsstat` 先列出显式挂载，再通过来宾 VFS 枚举 `/System/Volumes` 下的
 直接子目录。只有根挂载内、具有独立设备号的可见目录才补入表中。忽略符号链接、白化项、
 已列出的设备和其他显式挂载。这样 DesktopServices 通过目录和挂载表得到同一个卷。
@@ -550,6 +561,12 @@ Windows 把 section 的句柄复制一份做视图（`MmSource.object`，`window
 `after_fork` 里为链表上的每个文件各加一份（子进程有它们的副本）；Linux worker 退出时不关 fd，用 `kernel_vfs_exit`
 先放掉。Windows 的 `fork` 子进程按 inode 重新打开父进程的 tmpfs 描述符（`PART_TMPFS_FILES`）。目录句柄
 （`KernelFsNode`）不持有引用：带着节点的代数，节点没了就失效（`ENOENT`）。
+
+Darwin 的 `darwin_abi_smoke.sh` 在 `shm` 模式下使用只读系统根和独立写入层。
+检查 I 在有 Zig 时运行这个用例。父进程保留 24 个各两页的 POSIX 共享对象映射，
+每次映射后关闭描述符。子进程反序只读重开，核对页首附近和第二页末端的标记，
+通过继承的可写映射更新第二页。父进程等待退出后解除名字并检查每个映射的独立内容。
+这项检查不模拟完整启动期间所有系统服务的并发访问。
 
 测试：`tests/core/test_tmpfs.c`（语义）、`tests/core/test_tmpfs_memory.c`（映射与读写一致、增长读为零、快照往返）、
 `tests/linux/shm.c`（`shm_open`、`O_EXCL`、`MAP_SHARED` 跨 `fork`、按名字打开、`exec` 后共享、映射着删除；

@@ -976,13 +976,29 @@ static const uint64_t stor_bsd_major = 1;
 static const uint64_t stor_bsd_minor = 1;
 static const uint64_t stor_bsd_unit = 1;
 
-static const DarwinIOProperty darwin_dev_storage_props[] = {
-    {"IOClass", "VMIAVirtIOBlock", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAVirtIOBlock") - 1},
+// These are dictionaries on the provider. A medium inherits its icon by
+// searching its ancestors in the IOService plane.
+static const DarwinIOProperty storage_icon[] = {
+    {"CFBundleIdentifier", "com.apple.iokit.IOStorageFamily", DARWIN_IO_PROPERTY_STRING, sizeof("com.apple.iokit.IOStorageFamily") - 1},
+    {"IOBundleResourceFile", "Internal.icns", DARWIN_IO_PROPERTY_STRING, sizeof("Internal.icns") - 1},
+};
+
+static const DarwinIOProperty storage_protocol[] = {
+    {"Physical Interconnect", "Virtual Interface", DARWIN_IO_PROPERTY_STRING, sizeof("Virtual Interface") - 1},
+    {"Physical Interconnect Location", "Internal", DARWIN_IO_PROPERTY_STRING, sizeof("Internal") - 1},
+};
+
+static const DarwinIOProperty storage_device[] = {
     {"Product Name", "VMIA Virtual SSD", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA Virtual SSD") - 1},
     {"Vendor Name", "VMIA", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA") - 1},
     {"Medium Type", "Solid State", DARWIN_IO_PROPERTY_STRING, sizeof("Solid State") - 1},
-    {"Physical Interconnect", "Virtual Interface", DARWIN_IO_PROPERTY_STRING, sizeof("Virtual Interface") - 1},
-    {"Physical Interconnect Location", "Internal", DARWIN_IO_PROPERTY_STRING, sizeof("Internal") - 1},
+};
+
+static const DarwinIOProperty darwin_dev_storage_props[] = {
+    {"IOClass", "VMIAVirtIOBlock", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAVirtIOBlock") - 1},
+    {"IOMediaIcon", storage_icon, DARWIN_IO_PROPERTY_DICT, sizeof(storage_icon) / sizeof(storage_icon[0])},
+    {"Protocol Characteristics", storage_protocol, DARWIN_IO_PROPERTY_DICT, sizeof(storage_protocol) / sizeof(storage_protocol[0])},
+    {"Device Characteristics", storage_device, DARWIN_IO_PROPERTY_DICT, sizeof(storage_device) / sizeof(storage_device[0])},
     {"Internal", &stor_true, DARWIN_IO_PROPERTY_BOOL, 0},
     {"Removable", &stor_false, DARWIN_IO_PROPERTY_BOOL, 0},
     {"Preferred Block Size", &stor_block_size, DARWIN_IO_PROPERTY_NUMBER, sizeof(stor_block_size)},

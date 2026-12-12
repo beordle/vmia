@@ -111,7 +111,7 @@ finder=/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
 
 ```sh
 sh tests/elf-runtime/darwin_boot_metal.sh "$vmia" "$upper" "$control"
-sh tests/elf-runtime/darwin_boot_storage.sh "$vmia" "$upper" "$control"
+sh tests/elf-runtime/darwin_boot_storage.sh "$vmia" "$upper" "$control" --disk-description
 sh tests/elf-runtime/darwin_finder_paths.sh "$vmia" "$upper" "$control"
 python3 tests/elf-runtime/darwin_desktop.py "$vmia" "$upper" "$control" login "$out/login.png"
 # 在来宾正常登录后执行。其他测试用户请传 --uid、--gid 和 --folder。
@@ -182,8 +182,58 @@ sh tests/elf-runtime/darwin_boot_storage.sh "$vmia" "$upper" "$control" --disk-d
 ```
 
 原生系统通过路径、BSD 名和 IOMedia 构造 DADisk，三种方式均获得非空磁盘描述。
-来宾的根卷 UUID 已与 IOMedia 一致，三种方式都能找到磁盘，描述仍为空，检查返回 1。
+补齐注册表遍历之前，来宾根卷 UUID 已与 IOMedia 一致，三种方式都能找到磁盘，描述仍为空，检查返回 1。
 检查不要求特定的磁盘编号或字段数量。尚未证明该差异和目录服务崩溃之间存在因果关系。
+
+#### Disk Arbitration 回归（2026-12-13，macOS 26.0.1）
+
+原生系统能从根介质继承 `IOMediaIcon`，沿父级找到 `IOBlockStorageDevice`。
+旧来宾前一项为空，后一项的 `IORegistryEntryCreateIterator` 返回 `0xe00002c2`。
+在虚拟块设备上发布标准字典并补齐注册表遍历后，来宾三种方式都得到 26 个字段，
+包括匹配的 `DAMediaBSDName` 和介质 UUID。原生对照为 35 个字段。
+检查核对返回的 BSD 名称，避免只创建 DADisk 对象就判成功。来宾仍缺少
+`DAVolumePath`、`DAVolumeKind` 和 `DAVolumeUUID`，介质可见不代表挂载卷信息完整。
+
+一次带临时诊断的启动中，WindowServer、lsd、opendirectoryd 和 loginwindow
+先后在 `libsystem_featureflags` 异常退出，共同地址为 `0x70102a1ba0`。
+只读检查发现来宾功能标记共享表的文件头和长度均不合法。该次目录服务异常早于
+创建用户记录，需与 `CFArrayGetCount` 的故障分开记录。未查明写入来源。
+`sh tests/elf-runtime/darwin_abi_smoke.sh "$vmia" "$out/shm" shm` 可独立复测共享对象。
+
+在合入 `3adeafe43` 后使用全新写入层和无诊断插桩的构建启动。Metal、磁盘描述和
+Finder 路径检查通过，根卷及 6 个辅助卷首次约 499 秒，复测约 3.5 秒。
+以 501 独立启动 Finder，运行 123 秒未复现崩溃，随后主动发 SIGTERM，退出 143。
+登录前仍重复报告 FileProvider 连接错误。该进程不属于登录后的用户图形会话。
+
+本次在开机约 8 分半后创建标准测试用户。约 9 秒后目录服务再次在
+`0x629e54` 访问空地址，调用者为 PlistFile 的 `0x29d58`。该调用点将上一个
+函数返回的空值传给 `CFArrayGetCount`。前后读取功能标记共享表，表头和计数均正常。
+磁盘描述非空不足以消除该故障。launchd 重启目录服务后，`id` 和 `dscl` 可以查到
+UID 502 及声明的主目录，来宾内的 `stat /Users/vmuitest` 仍返回 ENOENT。
+`launchctl print gui/502/com.apple.Finder` 报告图形域不存在。
+`darwin_desktop.py` 的登录检查按预期拒绝这次启动，报告目录服务首次 SIGSEGV。
+
+本次登录前仅有光标。使用 `vmia trace-darwin waitgraph` 多次采样发现
+SecurityAgent 主线程同步等待 storagekitd 回复超过 160 秒，storagekitd 的一个工作线程
+同时在等信号量。另有 diskarbitrationd 线程在等同步 XPC 回复，接收者未知。
+sysadminctl 主线程在 `CFOpenDirectory` 的 `transaction_simple` 等待信号量超过 6 分钟。
+目前无法证明这些等待有同一原因。
+
+只在这次临时来宾内尝试用 launchctl 重启 storagekitd，launchd 报终止操作未实现。
+SIGTERM 后仍在等待，主动结束旧进程后由 launchd 重新拉起。约 17 秒后出现登录界面，
+按 Esc 能看到测试用户。未输入密码，未进入桌面。不能将这次干预计作正常冷启动通过，
+也不要把强制重启服务加入启动流程。完整启动之后另修正了迭代器复位的 MIG 回复，
+用新版重跑了 IOKit 等定向检查，未用该版本再启动完整系统。
+
+来宾内 `diskutil info /` 能返回设备编号，却报告没有文件系统。可单独要求验证挂载卷。
+
+```sh
+sh tests/elf-runtime/darwin_boot_storage.sh "$vmia" "$upper" "$control" --volume
+```
+
+该选项在介质检查之外要求卷路径为根目录，文件系统类型非空，并且卷 UUID 类型正确。
+三种构造方式在原生对照均通过，来宾直接运行磁盘探针时三项均缺，返回 1。
+下一步应在全新写入层上对照只读已有用户的启动，跟踪存储服务的同步请求与回复。
 
 ## 下一步可选优化
 

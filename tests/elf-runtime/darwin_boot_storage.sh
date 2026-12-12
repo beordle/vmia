@@ -1,9 +1,9 @@
 #!/bin/sh
 # Check volume identities in a live disposable boot-darwin guest.
 set -eu
-if [ "$#" -lt 3 ] || [ "$#" -gt 4 ] || { [ "$#" = 4 ] && [ "$4" != --disk-description ]; } ||
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ] || { [ "$#" = 4 ] && [ "$4" != --disk-description ] && [ "$4" != --volume ]; } ||
    [ ! -d "$2" ] || [ ! -S "$3" ]; then
-    echo "usage: $0 VMIA UPPER CONTROL_SOCKET [--disk-description]" >&2
+    echo "usage: $0 VMIA UPPER CONTROL_SOCKET [--disk-description|--volume]" >&2
     exit 2
 fi
 fixtures=$(dirname "$0")/fixtures
@@ -19,5 +19,9 @@ echo "Guest volume identities and IOMedia lookup passed"
 if [ "$#" = 4 ]; then
     xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror "$fixtures/darwin_disk_description.c" \
         -framework DiskArbitration -framework IOKit -framework CoreFoundation -o "$probe/disk"
-    "$1" exec-darwin "$3" "/${probe##*/}/disk"
+    if [ "$4" = --volume ]; then
+        "$1" exec-darwin "$3" "/${probe##*/}/disk" --volume
+    else
+        "$1" exec-darwin "$3" "/${probe##*/}/disk"
+    fi
 fi

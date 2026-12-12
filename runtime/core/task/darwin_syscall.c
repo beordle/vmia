@@ -7168,7 +7168,7 @@ enum { IO_MAIN, IO_ITERATOR, IO_REGISTRY_ROOT, IO_PLATFORM, IO_RESOURCES, IO_SUR
        IO_HID_CLIENT, IO_HID_OPEN_CLIENT, IO_HID_KBD_CLIENT, IO_HID_KBD_OPEN_CLIENT,
        IO_HID_EVENT_POINTER_CLIENT, IO_HID_EVENT_KBD_CLIENT,
        IO_HID_SYSTEM_CLIENT, IO_PM_ROOT_DOMAIN_CLIENT, IO_ACCELERATOR_CLIENT, IO_SMC_CLIENT,
-       IO_BACKLIGHT_CLIENT, IO_VIRTIO_SOUND_CLIENT, IO_WATCHDOG_CLIENT };
+       IO_BACKLIGHT_CLIENT, IO_VIRTIO_SOUND_CLIENT, IO_WATCHDOG_CLIENT, IO_REGISTRY_ITERATOR };
 enum { IO_SERVICE_PLANE, IO_DEVICE_TREE_PLANE, IO_POWER_PLANE, IO_PLANE_COUNT };
 
 _Static_assert(IO_REGISTRY_END <= 32, "registry entries fit in the iterator mask");
@@ -7570,15 +7570,37 @@ static const DarwinIOProperty *darwin_iokit_find_property(const KernelDarwinDevi
     return NULL;
 }
 
+enum { IO_WALK_RECURSIVE = 1, IO_WALK_PARENTS = 2 };
+
+// The registry is immutable and fits in a 32-bit mask. Replaying the
+// depth-first walk avoids storing pointers or a traversal stack in a port.
+// For a registry iterator iokit_matches describes the start, plane and
+// flags. iokit_remaining excludes each entry after a successful reply.
+static unsigned darwin_iokit_walk(unsigned start, unsigned plane, unsigned flags,
+                                  uint32_t remaining, uint32_t *seen) {
+    const DarwinRegistryPlaneEntry *location = &darwin_io_registry[start].planes[plane];
+    uint32_t links = flags & IO_WALK_PARENTS ? location->parents : location->children;
+    for (unsigned i = IO_REGISTRY_ROOT; i < IO_REGISTRY_END; ++i) {
+        uint32_t bit = 1u << i;
+        if (!(links & bit) || (*seen & bit)) continue;
+        *seen |= bit;
+        if (remaining & bit) return i;
+        if (flags & IO_WALK_RECURSIVE) {
+            unsigned child = darwin_iokit_walk(i, plane, flags, remaining, seen);
+            if (child) return child;
+        }
+    }
+    return 0;
+}
+
 static const DarwinIOProperty *darwin_iokit_search_property(const KernelDarwinDevices *dev, unsigned object,
                                                             const char *key, int plane, uint32_t options,
                                                             DarwinIOProperty *storage) {
-    enum { RECURSIVE = 1, PARENTS = 2 };
     const DarwinRegistryEntry *entry = &darwin_io_registry[object];
     const DarwinIOProperty *property = darwin_iokit_find_property(dev, object, key, storage);
-    if (property || !(options & RECURSIVE) || plane < 0) return property;
+    if (property || !(options & IO_WALK_RECURSIVE) || plane < 0) return property;
     const DarwinRegistryPlaneEntry *location = &entry->planes[plane];
-    uint32_t links = options & PARENTS ? location->parents : location->children;
+    uint32_t links = options & IO_WALK_PARENTS ? location->parents : location->children;
     for (unsigned index = IO_REGISTRY_ROOT; index < IO_REGISTRY_END; ++index) {
         if (!(links & (1u << index))) continue;
         property = darwin_iokit_search_property(dev, index, key, plane, options, storage);
@@ -7629,7 +7651,7 @@ static int darwin_iokit_port_reply(KernelTask *task, const DarwinHost *darwin, u
         return result;
     }
     DarwinPort *port = NULL;
-    if (object != IO_ITERATOR) {
+    if (object != IO_ITERATOR && object != IO_REGISTRY_ITERATOR) {
         for (size_t i = 0; i < state->port_slots; ++i) {
             DarwinPort *candidate = darwin_port_at(state, i);
             if (candidate->kind == DARWIN_PORT_IOKIT && candidate->iokit_object == object) {
@@ -7645,7 +7667,8 @@ static int darwin_iokit_port_reply(KernelTask *task, const DarwinHost *darwin, u
         port = darwin_port(state, name);
         port->kind = DARWIN_PORT_IOKIT;
         port->iokit_object = (uint16_t)object;
-        port->iokit_matches = port->iokit_remaining = matches;
+        port->iokit_matches = matches;
+        port->iokit_remaining = object == IO_REGISTRY_ITERATOR ? UINT32_MAX : matches;
     }
     if (port->send_refs == UINT16_MAX) return DARWIN_KERN_NO_SPACE;
     int result = darwin_port_reply(task->process->memory, address, header.local_port, port->name, header.id);
@@ -7673,7 +7696,7 @@ static uint32_t darwin_iokit_import_port(DarwinAbiState *state, const DarwinHost
         return name;
     }
     DarwinPort *port = NULL;
-    if (object != IO_ITERATOR) {
+    if (object != IO_ITERATOR && object != IO_REGISTRY_ITERATOR) {
         for (size_t i = 0; i < state->port_slots; ++i) {
             DarwinPort *candidate = darwin_port_at(state, i);
             if (candidate->kind == DARWIN_PORT_IOKIT && candidate->iokit_object == object) {
@@ -9301,7 +9324,18 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
     if (object == IO_WATCHDOG_CLIENT)
         return darwin_watchdog_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     uint32_t status = DARWIN_IO_RETURN_BAD_ARGUMENT;
-    if (object == IO_MAIN) {
+    if (id == DARWIN_IO_ENTRY_CREATE_ITERATOR && object >= IO_REGISTRY_ROOT && object < IO_REGISTRY_END) {
+        const char *plane = darwin_iokit_read_string(&args, &arg_size, DARWIN_IO_NAME_MAX);
+        int index = plane ? darwin_iokit_plane(plane) : -1;
+        if (index >= 0 && arg_size == sizeof(uint32_t)) {
+            uint32_t flags;
+            memcpy(&flags, args, sizeof(flags));
+            if (!(flags & ~(IO_WALK_RECURSIVE | IO_WALK_PARENTS))) {
+                uint32_t walk = object | ((uint32_t)index << 8) | (flags << 16);
+                return darwin_iokit_port_reply(task, darwin, address, capacity, header, IO_REGISTRY_ITERATOR, walk);
+            }
+        }
+    } else if (object == IO_MAIN) {
         if (id == DARWIN_IO_GET_ROOT_ENTRY && sent == HEADER)
             return darwin_iokit_port_reply(task, darwin, address, capacity, header, IO_REGISTRY_ROOT, 0);
         if (id == DARWIN_IO_SERVER_VERSION && sent == HEADER) {
@@ -9335,10 +9369,20 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
                 }
             }
         }
-    } else if (object == IO_ITERATOR && sent == HEADER) {
+    } else if ((object == IO_ITERATOR || object == IO_REGISTRY_ITERATOR) && sent == HEADER) {
         if (id == DARWIN_IO_ITERATOR_NEXT) {
-            for (unsigned entry = IO_REGISTRY_ROOT; entry < IO_REGISTRY_END; ++entry) {
-                if (!(port->iokit_remaining & (1u << entry))) continue;
+            unsigned entry = 0;
+            if (object == IO_REGISTRY_ITERATOR) {
+                unsigned start = port->iokit_matches & 255, plane = (port->iokit_matches >> 8) & 255;
+                if (start >= IO_REGISTRY_ROOT && start < IO_REGISTRY_END && plane < IO_PLANE_COUNT) {
+                    uint32_t seen = 1u << start;
+                    entry = darwin_iokit_walk(start, plane, port->iokit_matches >> 16, port->iokit_remaining, &seen);
+                }
+            } else {
+                for (unsigned i = IO_REGISTRY_ROOT; i < IO_REGISTRY_END; ++i)
+                    if (port->iokit_remaining & (1u << i)) { entry = i; break; }
+            }
+            if (entry) {
                 int result = darwin_iokit_port_reply(task, darwin, address, capacity, header, entry, 0);
                 if (!result) port->iokit_remaining &= ~(1u << entry);
                 return result;
@@ -9346,7 +9390,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             status = DARWIN_IO_RETURN_NO_DEVICE;
         } else if (id == DARWIN_IO_ITERATOR_RESET) {
             int result = darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
-            if (!result) port->iokit_remaining = port->iokit_matches;
+            if (!result) port->iokit_remaining = object == IO_REGISTRY_ITERATOR ? UINT32_MAX : port->iokit_matches;
             return result;
         } else if (id == DARWIN_IO_ITERATOR_IS_VALID) {
             const uint32_t valid = 1; // The VMIA registry currently has no mutable devices.

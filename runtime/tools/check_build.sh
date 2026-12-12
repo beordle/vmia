@@ -176,6 +176,7 @@ tests/elf-runtime/fixtures/darwin_volume_attrs.c I
 tests/elf-runtime/fixtures/darwin_sha256.c I
 runtime/third_party/mbedtls/vmia/mbedtls/mbedtls_config.h I
 tests/elf-runtime/fixtures/darwin_iokit_child.c I
+tests/elf-runtime/fixtures/darwin_shm_child.c I
 tests/elf-runtime/darwin_boot_storage.sh I
 tests/elf-runtime/fixtures/darwin_disk_description.c I
 tests/elf-runtime/darwin_finder_paths.sh I
@@ -981,12 +982,16 @@ check_I() {
                 fail I "guest socket accounting"
                 return
             fi
+            if ! sh "$runtime/../tests/elf-runtime/darwin_abi_smoke.sh" "$darwin_vm" "$out/I.shm" shm; then
+                fail I "Darwin POSIX shared memory"
+                return
+            fi
             if ! python3 "$runtime/../tests/android/test_recording.py" "$darwin_vm"; then
                 fail I "VMIA recording on HV"
                 return
             fi
         else
-            printf '%s\n' '    HV recording test skipped (needs zig)'
+            printf '%s\n' '    Darwin shared memory and HV recording tests skipped (need zig)'
         fi
         if ! python3 -B "$runtime/../tests/elf-runtime/test_darwin_hid_click.py" "$darwin_vm"; then
             fail I "Darwin viewer click delivery"
