@@ -11,7 +11,8 @@
 
 static CFTypeRef touchscreen;
 static dispatch_semaphore_t released;
-static unsigned contacts;
+static unsigned gesture, samples;
+static double previousX;
 static bool valid = true;
 
 void _IOHIDEventSystemAddService(CFTypeRef system, CFTypeRef service) {
@@ -38,9 +39,25 @@ void _IOHIDServiceDispatchEvent(CFTypeRef service, CFTypeRef event) {
     double x = axis(finger, 0xb0000), y = axis(finger, 0xb0001);
     bool down = field(finger, 0xb0009) != 0;
     // The 320x640 screen occupies x=[460,820) of the 1280x720 scanout.
-    if (fabs(x - 0.75) > 0.001 || fabs(y - 0.25) > 0.001 || down != (contacts == 0)) valid = false;
-    ++contacts;
-    if (!down) dispatch_semaphore_signal(released);
+    if (!gesture) {
+        if (fabs(x - 0.75) > 0.001 || fabs(y - 0.25) > 0.001 || down != (samples == 0)) valid = false;
+    } else {
+        // Polling may coalesce intermediate moves, but both endpoints,
+        // at least one intermediate position and the direction must survive.
+        bool left = gesture == 1;
+        double start = ((left ? 745 : 537) - 460) / 360.0;
+        double end = ((left ? 537 : 745) - 460) / 360.0;
+        if (fabs(y - 512 / 720.0) > 0.001 || (!samples && fabs(x - start) > 0.001) ||
+            (samples && (left ? x > previousX : x < previousX)) ||
+            (!down && (samples < 3 || fabs(x - end) > 0.001))) valid = false;
+        previousX = x;
+    }
+    if (down) {
+        ++samples;
+    } else {
+        samples = 0;
+        if (++gesture == 3) dispatch_semaphore_signal(released);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -56,6 +73,6 @@ int main(int argc, char **argv) {
         if (!ready) return 3;
         fclose(ready);
         if (dispatch_semaphore_wait(released, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) return 4;
-        return valid && contacts == 2 ? 0 : 5;
+        return valid && gesture == 3 ? 0 : 5;
     }
 }

@@ -6091,13 +6091,17 @@ static int darwin_remote_map_rpc(KernelTask *task, const DarwinHost *darwin, con
            DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
 }
 
-static int darwin_private_text_remap(KernelProcess *process, const DarwinHost *darwin, const DarwinRemapRequest *request,
-                                     uint64_t reply_address) {
-    GuestMemory *memory = process->memory;
-    enum { RETURN_DATA_ADDR = 0x100000 };
+static int darwin_fixed_remap(GuestMemory *memory, const DarwinHost *darwin, const DarwinRemapRequest *request,
+                              uint64_t reply_address, DarwinRemapReply *reply) {
+    enum { RETURN_DATA_ADDR = 0x100000, ANON_RW = GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS };
     const uint64_t mask = memory->page_size - 1;
-    if (!darwin->remap_private || request->copy != 1 || request->inheritance || request->mask ||
-        (request->flags & ~RETURN_DATA_ADDR) != DARWIN_VM_FLAGS_OVERWRITE) return DARWIN_KERN_NOT_SUPPORTED;
+    if (request->mask || (request->flags & ~RETURN_DATA_ADDR) != DARWIN_VM_FLAGS_OVERWRITE)
+        return DARWIN_KERN_NOT_SUPPORTED;
+    if (request->copy) {
+        if (!darwin->remap_private || request->copy != 1 || request->inheritance) return DARWIN_KERN_NOT_SUPPORTED;
+    } else if (!darwin->remap_shared || request->inheritance != VM_INHERIT_NONE) {
+        return DARWIN_KERN_NOT_SUPPORTED;
+    }
     uint64_t size = request->size, source = request->source, target = request->target;
     if (!size || ((source | target | size) & mask) || !guest_user_range((GuestAddress){source}, size) ||
         !guest_user_range((GuestAddress){target}, size) ||
@@ -6107,10 +6111,28 @@ static int darwin_private_text_remap(KernelProcess *process, const DarwinHost *d
     if (!mm_find_region(memory, source, &source_index) || !mm_find_region(memory, target, &target_index))
         return DARWIN_KERN_INVALID_ADDRESS;
     GuestRegion from = memory->regions[source_index], to = memory->regions[target_index];
-    if (source + size > from.start.value + from.size || target + size > to.start.value + to.size ||
-        (from.permissions & (GUEST_READ | GUEST_EXEC | GUEST_WRITE)) != (GUEST_READ | GUEST_EXEC) ||
-        to.permissions != (GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS) || kernel_object_valid(to.object))
+    if (target + size > to.start.value + to.size || to.permissions != ANON_RW || kernel_object_valid(to.object))
         return DARWIN_KERN_PROTECTION_FAILURE;
+    if (request->copy) {
+        if (source + size > from.start.value + from.size ||
+            (from.permissions & (GUEST_READ | GUEST_EXEC | GUEST_WRITE)) != (GUEST_READ | GUEST_EXEC))
+            return DARWIN_KERN_PROTECTION_FAILURE;
+    } else {
+        // A growing arena can contain a previous non-inherited alias followed
+        // by fresh anonymous pages. Only replace a disjoint, single host span
+        // so a failed host remap cannot leave a partially overwritten target.
+        if ((source < target + size && target < source + size) ||
+            guest_memory_piece(memory, source, size) != size || guest_memory_piece(memory, target, size) != size)
+            return DARWIN_KERN_INVALID_ADDRESS;
+        uint64_t at = source;
+        while (at < source + size) {
+            if (!mm_find_region(memory, at, &source_index)) return DARWIN_KERN_INVALID_ADDRESS;
+            const GuestRegion *part = &memory->regions[source_index];
+            if ((part->permissions & ~GUEST_DONTFORK) != ANON_RW || kernel_object_valid(part->object))
+                return DARWIN_KERN_PROTECTION_FAILURE;
+            at = part->start.value + part->size;
+        }
+    }
 
     // Prepare the replacement in VMIA before asking the backend to change the mapping. The
     // target is private anonymous memory, so the staged layout does not change object ownership.
@@ -6120,8 +6142,14 @@ static int darwin_private_text_remap(KernelProcess *process, const DarwinHost *d
     if (!updated.regions) return DARWIN_KERN_NO_SPACE;
     memcpy(updated.regions, memory->regions, bytes);
     int result = DARWIN_KERN_NO_SPACE;
-    if (!mm_record_map(&updated, target, size, GUEST_READ | GUEST_EXEC)) {
-        result = darwin->remap_private(memory, target, source, size);
+    unsigned permissions = request->copy ? GUEST_READ | GUEST_EXEC : ANON_RW | GUEST_DONTFORK;
+    if (!mm_record_map(&updated, target, size, permissions)) {
+        if (request->copy) {
+            result = darwin->remap_private(memory, target, source, size);
+        } else {
+            reply->protection = DARWIN_PROT_DEFAULT;
+            result = darwin->remap_shared(memory, target, source, size, &reply->maximum);
+        }
     }
     if (result) {
         free(updated.regions);
@@ -6202,9 +6230,10 @@ static int darwin_remap_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t
     DarwinRemapReply reply = {.ndr = {[4] = 1}, .address = request.target, .protection = 5, .maximum = 5,
                               .trailer_size = 8};
     int result;
-    if (request.copy) {
+    int fixed = (request.flags & DARWIN_VM_FLAGS_OVERWRITE) != 0;
+    if (fixed || request.copy) {
         kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
-        result = darwin_private_text_remap(task->process, darwin, &request, address);
+        result = darwin_fixed_remap(memory, darwin, &request, address, &reply);
         kernel_lock_release(task);
     } else {
         result = darwin_shared_remap(task, darwin, &request, &reply);
@@ -6217,7 +6246,7 @@ static int darwin_remap_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t
     reply_header.size = offsetof(DarwinRemapReply, trailer_type);
     reply.header = reply_header;
     if (!guest_copy_out(memory, address, &reply, sizeof(reply))) return DARWIN_KERN_SUCCESS;
-    if (!request.copy) darwin_mach_unmap(task, reply.address, request.size);
+    if (!fixed && !request.copy) darwin_mach_unmap(task, reply.address, request.size);
     return DARWIN_KERN_INVALID_ADDRESS;
 }
 

@@ -155,6 +155,7 @@ runtime/guest/darwin/VMIASimFramebuffer/* I
 runtime/guest/darwin/VMIASimHID/*    I
 runtime/guest/darwin/sim_screen.h   I
 tests/elf-runtime/fixtures/ios_hid.m I
+tests/elf-runtime/fixtures/ios_swipe.c I
 runtime/host/darwin/boot_ios.* BGI
 runtime/host/darwin/darwin_display.* BGI
 runtime/host/darwin/launch.* BGI
@@ -170,6 +171,7 @@ tests/elf-runtime/fixtures/darwin_workqueue_slots.c I
 tests/elf-runtime/fixtures/darwin_bootstrap_retry.* I
 tests/elf-runtime/fixtures/darwin_appkit_child.* I
 tests/elf-runtime/fixtures/darwin_shared_entry.c I
+tests/elf-runtime/fixtures/darwin_fixed_remap.c I
 tests/elf-runtime/fixtures/darwin_authenticated_load.c I
 tests/elf-runtime/*                 -
 tests/perf/*                        -
@@ -920,18 +922,20 @@ check_I() {
         else
             printf '%s\n' '    Darwin host display skipped (no local GUI session)'
         fi
-        shared_entry=$out/I.shared-entry
-        if ! {
-            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_shared_entry.c" -o "$shared_entry" &&
-            "$shared_entry" &&
-            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$shared_entry" &&
-            "$darwin_vm" run --engine shadow --egress deny --root /:ro --debug window=chunked:8 --debug window-fork=host "$shared_entry"
-        } >"$out/I.shared-entry.log" 2>&1; then
-            sed 's/^/    /' "$out/I.shared-entry.log" | tail -n 40
-            fail I "Darwin shared memory entry"
-            return
-        fi
-        printf '%s\n' '    Darwin shared memory entry: passed on macOS and both Shadow layouts'
+        for memory_case in shared_entry fixed_remap; do
+            memory_test=$out/I.$memory_case
+            if ! {
+                xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_$memory_case.c" -o "$memory_test" &&
+                "$memory_test" &&
+                "$darwin_vm" run --engine shadow --egress deny --root /:ro "$memory_test" &&
+                "$darwin_vm" run --engine shadow --egress deny --root /:ro --debug window=chunked:8 --debug window-fork=host "$memory_test"
+            } >"$memory_test.log" 2>&1; then
+                sed 's/^/    /' "$memory_test.log" | tail -n 40
+                fail I "Darwin $memory_case"
+                return
+            fi
+            printf '    Darwin %s: passed on macOS and both Shadow layouts\n' "$memory_case"
+        done
         authenticated_load=$out/I.authenticated-load
         if ! {
             xcrun clang -O2 -Wall -Wextra -Werror -march=armv8.3-a "$runtime/../tests/elf-runtime/fixtures/darwin_authenticated_load.c" -o "$authenticated_load" &&

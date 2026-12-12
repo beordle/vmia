@@ -316,3 +316,53 @@ iOS 26.1 的 SpringBoard 会把多个端口和带外数据一起提交给 BackBo
 检查 I 的 `darwin_shared_entry` 在单条消息中转移 24 个不同内存条目的发送权，
 发送前已撤销原始映射，接收后逐一映射并核对内容与顺序。原生 macOS 和两种
 Shadow 布局运行同一用例。这个用例没有运行 SpringBoard，也不检查图标绘制。
+
+### 7.7 扩容时在固定地址建立别名
+
+SwiftUI 的 AttributeGraph 扩容会先用 `mmap` 分配四倍大小的新区域，再用
+`vm_remap` 把新区域的前段映射到旧页。请求的 `copy` 为假，标志为
+`VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE`，继承方式为 `VM_INHERIT_NONE`。
+原地址继续可写，简单复制字节会使两个地址的写入互不可见。
+
+在地址空间写锁下逐段验证源范围。允许读写匿名页和上一次扩容留下的不继承别名
+相邻。目标须为单段私有读写匿名内存。源和目标各自须能用一段宿主地址表示，
+且不能重叠。预先建立新区域表，宿主重映射成功后再发布，仅将覆盖的前段标为
+`GUEST_DONTFORK`。这条路径不处理文件、已有命名对象、跨宿主窗口的区域或
+其他继承模式。没有验证快照恢复能保留别名。
+
+检查 I 的 `darwin_fixed_remap.c` 连续从一页扩到四页和十六页，验证双向写入、
+子进程保留原映射和末页但没有新别名前缀、解除旧映射后新地址仍然可读，以及
+源区间中间有空洞时拒绝覆盖并保留目标字节。原生 macOS、Shadow 默认布局和
+`window=chunked:8` 配合 `window-fork=host` 使用相同用例。
+
+### 7.8 主屏和设置的交互验收
+
+检查 I 的 `ios_framebuffer.py` 编译 `ios_swipe.c`，向测试子进程的查看器发送
+黑边点击、屏内点击、左滑和右滑。`ios_hid.m` 检查两次滑动的起点、移动方向、
+至少一个中间位置和松开坐标。轮询可合并移动事件，因此不要求固定的样本数。
+
+完整桌面另在安装了 iOS 26.1 的 Apple Silicon Mac 上验收。使用独立测试实例、
+只读 RuntimeRoot 和可写测试数据，给查看器设置 `VMIA_GUI_DUMP_PNG`，保留
+SpringBoard 与 backboardd 日志。下列坐标对应 1280×720 查看器居中显示
+1179×2556 竖屏和默认英文图标布局。若布局不同，先在截图里确认点击位置。
+`control` 指向此实例 `vmia display` 进程的控制套接字，`vm` 为构建出的 vmia 路径。
+
+```sh
+work=$(mktemp -d)
+xcrun clang -O2 -Wall -Wextra -Werror -I runtime tests/elf-runtime/fixtures/ios_swipe.c \
+    runtime/host/darwin/instance_control.c runtime/host/posix/ipc.c -o "$work/swipe"
+```
+
+各步等画面稳定后另存一张 PNG 再继续。启动图、全黑和仅有状态栏都判为失败。
+
+| 步骤 | 操作 | 通过条件 |
+| --- | --- | --- |
+| 首屏 | 等待 BackBoard 将屏幕交给 SpringBoard | 状态栏下有可读的应用名、图标和页码点 |
+| 左滑 | `"$work/swipe" "$control" left` | 日志页码变为 1，画面出现 Fitness、Contacts 等第二页应用 |
+| 右滑 | `"$work/swipe" "$control" right` | 日志页码回到 0，画面恢复首页应用 |
+| 打开设置 | `"$vm" trace-darwin hid "$control" click 755 362` | Preferences 进入前台，画面可读到 Settings 和 General |
+| 打开通用 | `"$vm" trace-darwin hid "$control" click 626 233` | 显示 General 列表，Preferences 未因扩容而退出 |
+| 返回 | 点击通用页面左上角的返回键 | 回到 Settings 列表，进程没有重启 |
+
+单独记录图标占位、组件等待、首次加载时间和后台进程退出。页码日志或进程启动
+记录不能替代截图，状态栏时钟变化也不能证明桌面刷新。
