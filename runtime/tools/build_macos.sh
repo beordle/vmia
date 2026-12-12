@@ -79,6 +79,8 @@ if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
         -framework Foundation -framework Metal -framework IOSurface -framework IOKit \
         -o "$build_dir/VMIASimMetal.dylib"
     codesign --force --sign - "$build_dir/VMIASimMetal.dylib"
+    mkdir -p "$build_dir/MTLSimDriver.framework"
+    cp "$build_dir/VMIASimMetal.dylib" "$build_dir/MTLSimDriver.framework/MTLSimDriver"
     sfb_framework="$build_dir/VMIASimFramebuffer.framework"
     mkdir -p "$sfb_framework"
     xcrun --sdk iphonesimulator clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib \

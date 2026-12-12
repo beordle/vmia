@@ -2315,7 +2315,7 @@ static void vmia_adopt_protocol(const char *className, const char *protocolName)
     if (cls && proto && !class_conformsToProtocol(cls, proto)) class_addProtocol(cls, proto);
 }
 
-+ (void)load {
+static void vmia_adopt_metal_protocols(void) {
     vmia_adopt_protocol("VMIAMetalDevice", "MTLDeviceSPI");
     vmia_adopt_protocol("VMIAMetalResource", "MTLResourceSPI");
     vmia_adopt_protocol("VMIAMetalBuffer", "MTLBufferSPI");
@@ -2330,6 +2330,10 @@ static void vmia_adopt_protocol(const char *className, const char *protocolName)
     vmia_adopt_protocol("VMIAMetalRenderCommandEncoder", "MTLRenderCommandEncoderSPI");
     vmia_adopt_protocol("VMIAMetalComputeCommandEncoder", "MTLComputeCommandEncoderSPI");
     vmia_adopt_protocol("VMIAMetalBlitCommandEncoder", "MTLBlitCommandEncoderSPI");
+}
+
++ (void)load {
+    vmia_adopt_metal_protocols();
 }
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
@@ -3361,18 +3365,26 @@ static void vmia_adopt_protocol(const char *className, const char *protocolName)
 #pragma clang diagnostic pop
 
 #if TARGET_OS_SIMULATOR
-// Called explicitly by Simulator clients before creating any CIContext.
-// Preserve an existing device. Only register the VMIA virtual service.
+// Called by Simulator Metal while it populates its device list. Do not
+// recurse into MTLCreateSystemDefaultDevice or add the device a second time.
+id<MTLDevice> MTLCreateSimulatorDevice(void) {
+    // A caller already in +load can enter the factory before our own +load.
+    // Metal checks MTLDeviceSPI immediately on return.
+    vmia_adopt_metal_protocols();
+    CFMutableDictionaryRef match = IOServiceMatching("IOAccelVMIA");
+    io_service_t port = match ? IOServiceGetMatchingService(MACH_PORT_NULL, match) : MACH_PORT_NULL;
+    if (!port) return nil;
+    return [[VMIAMetalDevice alloc] initWithAcceleratorPort:port];
+}
+
+// Standalone clients can also explicitly register before creating a CIContext.
 int vmia_sim_metal_register(void) {
     @synchronized ([VMIAMetalDevice class]) {
         id<MTLDevice> current = MTLCreateSystemDefaultDevice();
         if (current) return [current isKindOfClass:[VMIAMetalDevice class]];
         void (*add)(id<MTLDevice>) = dlsym(RTLD_DEFAULT, "MTLAddDevice");
         if (!add) return 0;
-        CFMutableDictionaryRef match = IOServiceMatching("IOAccelVMIA");
-        io_service_t port = match ? IOServiceGetMatchingService(MACH_PORT_NULL, match) : MACH_PORT_NULL;
-        if (!port) return 0;
-        VMIAMetalDevice *device = [[VMIAMetalDevice alloc] initWithAcceleratorPort:port];
+        id<MTLDevice> device = MTLCreateSimulatorDevice();
         if (!device) return 0;
         add(device);
         return MTLCreateSystemDefaultDevice() == device;

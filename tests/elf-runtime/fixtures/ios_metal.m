@@ -3,7 +3,9 @@
 #import <CoreImage/CoreImage.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
@@ -75,6 +77,71 @@ static int check_icons(void) {
     return 0;
 }
 
+// Simulator notifications may be unavailable. Verify that the completion
+// handler can see each new frame on the same shared surface without a sleep.
+static int check_surface_completion(id<MTLDevice> device) {
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        @"IOSurfaceWidth": @64, @"IOSurfaceHeight": @64, @"IOSurfaceBytesPerElement": @4,
+        @"IOSurfaceBytesPerRow": @256, @"IOSurfacePixelFormat": @(0x42475241)
+    });
+    CHECK(surface);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                 width:64 height:64 mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    CHECK(texture && queue);
+    for (unsigned frame = 0; frame < 2; ++frame) {
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(!frame, frame, 0, 1);
+        id<MTLCommandBuffer> buffer = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
+        CHECK(encoder);
+        [encoder endEncoding];
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block unsigned matched = 0;
+        [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            if (completed.status == MTLCommandBufferStatusCompleted && !completed.error &&
+                !IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL)) {
+                const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+                size_t stride = IOSurfaceGetBytesPerRow(surface);
+                for (unsigned y = 0; base && y < 64; ++y) {
+                    const uint32_t *row = (const uint32_t *)(base + y * stride);
+                    for (unsigned x = 0; x < 64; ++x)
+                        matched += row[x] == (frame ? 0xff00ff00u : 0xffff0000u);
+                }
+                if (IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL)) matched = 0;
+            }
+            dispatch_semaphore_signal(done);
+        }];
+        [buffer commit];
+        CHECK(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
+        fprintf(stderr, "IOSurface completion %u: %u/4096 pixels matched\n", frame + 1, matched);
+        CHECK(matched == 4096);
+    }
+    CFRelease(surface);
+    return 0;
+}
+
+#if VMIA_TEST_EARLY_METAL
+// SpringBoard can ask Metal for a device from another class's +load.
+// A driver relying solely on its own +load fails Metal's SPI check here.
+static id<MTLDevice> earlyDevice;
+@interface EarlyMetalClient : NSObject
+@end
+@implementation EarlyMetalClient
++ (void)load {
+    @autoreleasepool {
+        earlyDevice = MTLCreateSystemDefaultDevice();
+    }
+}
+@end
+#endif
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         const char *coreui = "/System/Library/PrivateFrameworks/CoreUI.framework/CoreUI";
@@ -82,25 +149,32 @@ int main(int argc, char **argv) {
         int icon_first = (argc == 3 || argc == 4) && !strcmp(argv[2], "--icon-first");
         CHECK(argc == 2 || icon_first);
         if (icon_first) {
-            // The service links both frameworks before its first draw. Load
-            // them before the driver, without querying the shared context.
+            // Load both frameworks before requesting the shared context.
             if (argc == 4) {
                 if (!freopen(argv[3], "w", stderr)) return 1;
                 setvbuf(stderr, NULL, _IONBF, 0);
             }
-            fprintf(stderr, "Loading CoreUI and IconServices before device registration\n");
+            fprintf(stderr, "Loading CoreUI and IconServices\n");
             CHECK(dlopen(coreui, RTLD_NOW));
             CHECK(dlopen(icons, RTLD_NOW));
-            fprintf(stderr, "Registering the virtual device\n");
         }
+#if VMIA_TEST_EARLY_METAL
+        CHECK(!strcmp(argv[1], "--auto-device"));
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        CHECK(device && device == earlyDevice);
+        Protocol *spi = NSProtocolFromString(@"MTLDeviceSPI");
+        CHECK(spi && [device conformsToProtocol:spi]);
+        fprintf(stderr, "Metal discovered %s during +load with MTLDeviceSPI\n", class_getName([device class]));
+#else
         void *driver = dlopen(argv[1], RTLD_NOW);
         if (!driver) fprintf(stderr, "%s\n", dlerror());
         CHECK(driver);
         int (*register_device)(void) = dlsym(driver, "vmia_sim_metal_register");
         CHECK(register_device && register_device());
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        CHECK(device && [device isKindOfClass:NSClassFromString(@"VMIAMetalDevice")]);
         CHECK(register_device() && MTLCreateSystemDefaultDevice() == device);
+#endif
+        CHECK(device && [device isKindOfClass:NSClassFromString(@"VMIAMetalDevice")]);
 
         if (!icon_first) CHECK(dlopen(coreui, RTLD_NOW));
         if (icon_first) fprintf(stderr, "Requesting the first shared CoreUI context\n");
@@ -146,6 +220,7 @@ int main(int argc, char **argv) {
             CHECK(dlopen(icons, RTLD_NOW));
             CHECK(!check_icons());
         }
+        CHECK(!check_surface_completion(device));
         CHECK([shape sharedCIContext] == context && MTLCreateSystemDefaultDevice() == device);
         return 0;
     }

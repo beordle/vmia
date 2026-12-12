@@ -260,3 +260,44 @@ sh tests/elf-runtime/darwin_boot_metal.sh "$out/vmia" "$upper" "$control"
 ```
 
 该测试只验证设备发现。桌面验收还需要核对用户会话、Finder 与 Dock 的存活情况和实际帧缓冲。
+
+### 7.7 模拟器自动发现虚拟 Metal 设备
+
+iOS 26.1（23B86）精简启动时，SpringBoard 和 backboardd 都请求了
+`com.apple.metal.simulator` 及对应的进程专用服务。客体没有这些宿主服务。
+同一环境下，省略显式注册的客户端从 `MTLCreateSystemDefaultDevice` 得到 nil。
+7.4 的显式注册用例无法检测这个问题。
+
+`boot-ios --metal` 是实验选项。它将 RuntimeRoot 和配套程序只读挂载到客体的
+`/ios` 和 `/ios/VMIA`，把构建目录中的驱动挂到该根下的
+`System/Library/PrivateFrameworks/MTLSimDriver.framework`。较短的根路径使驱动挂载点
+不超过 63 字节。驱动是签名的 VMIASimMetal 的副本。原版模拟器和共享缓存保持不变。
+切换模式时请使用独立的测试数据目录，避免复用指向不同根路径的应用注册记录。
+默认启动继续使用 7.4 描述的系统驱动。本选项需要同时构建 VMIASurfaceRemote。
+
+Metal 调用驱动的 `MTLCreateSimulatorDevice`，驱动只打开 IOAccelVMIA，返回设备给
+Metal 自己登记。工厂不能递归查询默认设备。SpringBoard 可在 Objective-C 的
+`+load` 期间触发加载，此时驱动的 `+load` 尚未运行。工厂在返回设备前显式执行
+可重复的协议注册，否则 `MTLAddDevice` 会因设备不符合 MTLDeviceSPI 而中止。
+启用选项时为模拟器的 Child 和 ChildDefaults 写入 `CI_ENABLE_METAL_DAG=0`，
+让 Core Image 从源码编译内核。驱动尚未实现函数拼接。
+
+```sh
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only --icon-first --auto-device
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --remote-metal --icon-first --auto-device
+```
+
+第二条纳入检查 I。客户端从自身的 `+load` 请求设备，在 main 中复查对象身份、
+设备类和 MTLDeviceSPI，再核对齿轮、返回箭头和重复齿轮的像素。自动发现路径不调用
+`vmia_sim_metal_register`。这些检查独立于桌面和实际的图标服务进程。
+
+### 7.8 IOSurface 通知与命令完成
+
+本机 23B86 的 arm64 模拟器 IOSurface 中，`IOSurfaceClientSetSurfaceNotify` 和
+`IOSurfaceClientRemoveSurfaceNotify` 直接返回 `0xe00002c7`（不支持）。注册失败时
+框架自身打印错误。该调用不会进入 VMIA 的远程服务，不能通过修改服务端通知处理来纠正。
+保留原始错误，独立检查它出现后共享像素是否可见。
+
+`ios_metal.m` 在图标测试后，用同一块 64×64 BGRA8 IOSurface 连续完成红色、绿色两次清屏。
+每次都在命令缓冲的完成回调内检查状态、只读锁定表面并核对全部 4096 个像素。
+只有读回第一帧后才提交第二帧。这里验证命令完成与像素可见性，未实现 IOSurface 通知。

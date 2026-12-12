@@ -10,38 +10,51 @@ import time
 import uuid
 
 
-def build_metal(client):
+def build_metal(client, auto_device):
     source = Path(__file__).with_name("fixtures") / "ios_metal.m"
     subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-O2", "-Wall", "-Wextra",
-                    "-Werror", "-fobjc-arc", "-target", "arm64-apple-ios18.0-simulator", source,
+                    f"-DVMIA_TEST_EARLY_METAL={int(auto_device)}", "-Werror", "-fobjc-arc",
+                    "-target", "arm64-apple-ios18.0-simulator", source,
                     "-framework", "Foundation", "-framework", "Metal", "-framework", "UIKit", "-framework", "CoreImage",
-                    "-framework", "CoreGraphics", "-o", client], check=True)
+                    "-framework", "CoreGraphics", "-framework", "IOSurface", "-o", client], check=True)
 
 
-def check_metal(vm, work, runtime, child, env, icon_first):
+def simulator_mounts(vm, runtime, root, auto_device):
+    mounts = ["-v", f"{runtime}:{root}:ro", "-v", f"{vm.parent}:{root}/VMIA:ro"]
+    if auto_device:
+        driver = vm.parent / "MTLSimDriver.framework"
+        mounts += ["-v", f"{driver}:{root}/System/Library/PrivateFrameworks/MTLSimDriver.framework:ro"]
+    return mounts
+
+
+def check_metal(vm, work, runtime, child, env, icon_first, auto_device):
     client = work / "ios-metal"
-    build_metal(client)
+    build_metal(client, auto_device)
     # This client needs neither a viewer nor a named snapshot instance.
     args = [vm, "run", "--engine", "shadow", "--root", "/:ro", "-v", f"{work}:{work}",
-            "-v", f"{runtime}:/vmia-ios:ro", "-v", f"{vm.parent}:/vmia-ios/VMIA:ro", "--egress", "deny", "--sandbox", "none"]
+            *simulator_mounts(vm, runtime, child["SIMULATOR_ROOT"], auto_device),
+            "--egress", "deny", "--sandbox", "none"]
     for key, value in child.items():
         if isinstance(value, str):
             args.extend(["-e", f"{key}={value}"])
-    # Compile Core Image kernels from source. Function stitching is not yet
-    # implemented by VMIAMetal. Keep this selection local to the test.
+    # The automatic case must get the Core Image mode from boot-ios.
+    if not auto_device:
+        args.extend(["-e", "CI_ENABLE_METAL_DAG=0"])
     args.extend(["-e", "XPC_NULL_BOOTSTRAP=1", "-e", "IOSURFACE_REMOTE_EMULATED=1",
-                 "-e", "CI_ENABLE_METAL_DAG=0", client, vm.parent / "VMIASimMetal.dylib"])
+                 client, "--auto-device" if auto_device else vm.parent / "VMIASimMetal.dylib"])
     if icon_first:
         args.append("--icon-first")
-    subprocess.run(args, env=dict(env, VMIA_DARWIN_HOST_GPU="0"), check=True, timeout=240)
+    subprocess.run(args, env=env, check=True, timeout=240)
 
 
-def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first=False):
-    env = dict(os.environ, VMIA_HOME=str(work))
+def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first=False, auto_device=False):
+    env = dict(os.environ, VMIA_HOME=str(work), VMIA_DARWIN_HOST_GPU="0")
     udid = str(uuid.uuid4()).upper()
     # Let boot-ios discover the installed runtime and generate its plists. --debug
     # help stops vmia run before launchd_sim, so this test starts no system jobs.
     opts = ["--cache", cache] if cache else []
+    if auto_device:
+        opts.append("--metal")
     result = subprocess.run([vm, "boot-ios", "--gui", "--udid", udid, *opts, "--debug", "help"], env=env,
                             capture_output=True, text=True, timeout=15)
     if result.returncode:
@@ -54,17 +67,20 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
     config = plistlib.loads(plist.read_bytes())
     bootstrap = config["Bootstrap"]
     daemon_dir = data / "var/run/vmia-daemons"
-    assert bootstrap["Paths"] == ["/vmia-jobs", "/vmia-ios/System/Library/LaunchDaemons"]
+    root = "/ios" if auto_device else "/vmia-ios"
+    assert bootstrap["Paths"] == ["/vmia-jobs", f"{root}/System/Library/LaunchDaemons"]
     runtime = re.search(r"boot-ios runtime=(.+) \(iOS ", result.stderr).group(1)
     daemon = plistlib.loads((daemon_dir / "com.vmia.iosurface.remote.plist").read_bytes())
     assert daemon["MachServices"]["com.apple.IOSurface.Remote"]
     assert daemon["ProgramArguments"] == ["/VMIA/VMIASurfaceRemote"]
     assert "StandardErrorPath" not in daemon
     for key in ("Child", "ChildDefaults", "Self"):
+        assert bootstrap[key]["SIMULATOR_ROOT"] == root
         assert "IOSURFACE_REMOTE_EMULATED" not in bootstrap[key]
         warnings = Path(bootstrap[key]["SIMULATOR_MEMORY_WARNINGS"])
         assert warnings == data / "var/run/memory_warning_simulation" and warnings.is_file()
     for key in ("Child", "ChildDefaults"):
+        assert bootstrap[key].get("CI_ENABLE_METAL_DAG") == ("0" if auto_device else None)
         home = Path(bootstrap[key]["CFFIXED_USER_HOME"])
         assert str(home) == bootstrap[key]["HOME"] and home == data / "var/mobile"
         assert (home / "Library/Caches").is_dir()
@@ -72,7 +88,7 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
         print("SKIP iOS Metal: IconServices fixture targets iOS 26")
         return
     if metal_only:
-        check_metal(vm, work, runtime, bootstrap["Child"], env, icon_first)
+        check_metal(vm, work, runtime, bootstrap["Child"], env, icon_first, auto_device)
         return
     if os.stat("/dev/console").st_uid != os.getuid():
         print("SKIP iOS presentation: no logged-in desktop for this user")
@@ -82,8 +98,8 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
     clients.mkdir()
     child = bootstrap["Child"]
     common = [vm, "run", "--name", "test-ios", "--gui=framebuffer", "--engine", "shadow",
-              "--root", "/:ro", "-v", f"{work}:{work}", "-v", f"{runtime}:/vmia-ios:ro",
-              "-v", f"{vm.parent}:/vmia-ios/VMIA:ro", "--egress", "deny", "--sandbox", "none"]
+              "--root", "/:ro", "-v", f"{work}:{work}",
+              *simulator_mounts(vm, runtime, root, auto_device), "--egress", "deny", "--sandbox", "none"]
     common += ["-e", f"HOME={data}"]
     for key in ("SIMULATOR_ROOT", "SIMULATOR_SHARED_RESOURCES_DIRECTORY", "SIMULATOR_LOG_ROOT", "TMPDIR"):
         common += ["-e", f"{key}={child[key]}"]
@@ -91,16 +107,15 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
     # under memory pressure. Each case exits as soon as its checks finish.
     startup_timeout = 240
     if remote_metal:
-        build_metal(clients / "ios-metal")
-        # Only this job selects source compilation. Let the simulator's
-        # IOSurface client connect to the real remote service via launchd.
+        build_metal(clients / "ios-metal", auto_device)
+        # Use the remote IOSurface service through launchd in both modes.
         report = work / "icon-first.log"
-        arguments = ["/Tests/ios-metal", "/vmia-ios/VMIA/VMIASimMetal.dylib"]
+        arguments = ["/Tests/ios-metal", "--auto-device" if auto_device else f"{root}/VMIA/VMIASimMetal.dylib"]
         if icon_first:
             arguments.extend(["--icon-first", str(report)])
-        job = dict(Label="com.vmia.test", RunAtLoad=True,
-                   EnvironmentVariables=dict(CI_ENABLE_METAL_DAG="0"), ProgramArguments=arguments)
-        env["VMIA_DARWIN_HOST_GPU"] = "0"
+        job = dict(Label="com.vmia.test", RunAtLoad=True, ProgramArguments=arguments)
+        if not auto_device:
+            job["EnvironmentVariables"] = dict(CI_ENABLE_METAL_DAG="0")
         try:
             run_remote(vm, work, env, config, common, job, startup_timeout, present=False)
         finally:
@@ -207,7 +222,7 @@ def run_remote(vm, work, env, config, common, job, startup_timeout, *, present):
     bootstrap["Paths"] = ["/vmia-jobs"]
     plist.write_bytes(plistlib.dumps(config))
     (daemon_dir / "com.vmia.test.plist").write_bytes(plistlib.dumps(job))
-    args = common + ["-v", f"{daemon_dir}:/vmia-jobs:ro", "-v", f"{clients}:/vmia-ios/Tests:ro",
+    args = common + ["-v", f"{daemon_dir}:/vmia-jobs:ro", "-v", f"{clients}:{child['SIMULATOR_ROOT']}/Tests:ro",
                      "-v", f"{data}/var/tmp:/private/var/tmp"]
     for key in ("SIMULATOR_UDID", "XPC_SIMULATOR_LAUNCHD_NAME"):
         args += ["-e", f"{key}={child[key]}"]
@@ -258,7 +273,10 @@ if __name__ == "__main__":
     mode.add_argument("--remote-metal", action="store_true", help="test IconServices with the IOSurface service")
     mode.add_argument("--metal-only", action="store_true", help="test CoreUI rendering without starting a viewer")
     parser.add_argument("--icon-first", action="store_true", help="load IconServices first and draw icons before UIKit")
+    parser.add_argument("--auto-device", action="store_true", help="request the guest Metal driver during +load")
     args = parser.parse_args()
+    if args.auto_device and not (args.metal_only or args.remote_metal):
+        parser.error("--auto-device requires --metal-only or --remote-metal")
     if args.icon_first and not (args.metal_only or args.remote_metal):
         parser.error("--icon-first requires --metal-only or --remote-metal")
     binary = args.vmia.resolve()
@@ -267,4 +285,4 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory(prefix="vmia-fb-", dir="/private/tmp") as directory:
             check(binary, Path(directory), args.cache.resolve() if args.cache else None,
-                  args.metal_only, args.remote_metal, args.icon_first)
+                  args.metal_only, args.remote_metal, args.icon_first, args.auto_device)
