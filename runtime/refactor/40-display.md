@@ -189,6 +189,23 @@ Darwin 的 `posix_spawn` 直接替换映像，未经过 `kernel_execve`。新映
 SIGUSR1 和掩码恢复。原生 macOS 运行一次，Shadow 运行三次。检查未覆盖所有
 信号的扩展字段、调试器介入和处理函数运行期间的快照恢复。
 
+#### 临时信号掩码和子进程退出事件
+
+登录 shell 在执行命令替换时可能只在等待期间放开 SIGCHLD。旧实现中，Darwin
+调用返回前还没有把寄存器交给公共信号代码，`sigsuspend` 和 `pselect` 提前恢复
+了原掩码。相同的待决信号反复让等待返回 `EINTR`，处理函数却没有执行。
+Shadow 现在把临时掩码留到返回安全点。进入处理函数时保存原掩码，若另一线程
+已取走信号则直接恢复。正常超时仍在调用中恢复。检查 I 的 `darwin_signal_wait`
+分别测试两个等待接口，并用 `/bin/zsh -fc` 验证命令替换能取到输出并退出。
+
+Claude 主进程和 Helper 还会用普通 kqueue 监听 `EVFILT_PROC / NOTE_EXIT`。
+此前注册仅检查 PID，事件不会送达。现在普通队列和工作队列使用相同的进程表
+监听及状态编码，按进程身份保存退出事件。事件不消费 `waitpid` 的退出状态。
+进程事件通知唤醒等待中的纯虚拟队列，混合描述符队列沿用已有的限时轮询。
+删除监听、关闭队列、替换映像和送出一次性事件都会释放相应监听。
+检查 I 的 `darwin_kevent_proc` 覆盖重复注册、删除、关闭、先收事件或先回收
+子进程两种顺序、`NOTE_EXITSTATUS` 和一次性送达。
+
 #### 复现 Electron 离线出窗
 
 在 Apple Silicon 的登录桌面中构建上面的 `$out/vmia`，将 `app` 指向本机已装好或
@@ -217,9 +234,11 @@ python3 tests/elf-runtime/claude_desktop_frame.py "$run"
 可追加 `--js-flags=--jitless` 做对照。两种配置均有过白屏或提前退出，尚未验证
 长期稳定性、联网登录或硬件加速。启用默认 GPU 时曾在 EGL 初始化失败后显示空白窗口。
 
-排查时还要留意 `Shell environment extraction timed out`。曾观察到 Claude 回退到
-`process.env` 后，读取环境的 zsh 子进程仍占用 CPU。两次采样均显示主线程反复
-执行信号相关调用，未见它阻塞在地址空间读写锁上。首帧检查不覆盖这类残留进程。
+排查时分别核对应用的 `Shell environment extraction timed out`、zsh 是否退出、
+父进程能否收到退出事件并完成 `wait4`。修复等待掩码后，已观察到 zsh 退出，
+没有再看到它在信号等待中持续占用 CPU。补上普通队列的退出事件后，跟踪也
+确认了事件返回和随后的 `wait4`。部分启动仍会在 Helper 完成前超时，应用回退到
+`process.env`。首帧检查不验证环境提取是否成功，也不检查后台进程。
 
 #### 验证离线页按钮
 

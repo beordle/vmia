@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/wait.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
@@ -59,6 +60,34 @@ static int signals(void) {
     if (sigprocmask(SIG_BLOCK, &mask, &old) || kill(getpid(), SIGUSR1) || received) return 4;
     if (sigprocmask(SIG_SETMASK, &old, NULL) || received != SIGUSR1 || invalid) return 5;
     if (sigprocmask(SIG_BLOCK, NULL, &current) || sigismember(&current, SIGUSR1)) return 6;
+    return 0;
+}
+
+// zsh blocks SIGCHLD outside the wait. Restoring that mask before delivery
+// makes the next wait see the same pending signal and return EINTR forever.
+static void count_signal(int sig) {
+    if (sig == SIGUSR1) ++received;
+}
+
+static int masked_wait(int use_select) {
+    struct sigaction action = {.sa_handler = count_signal};
+    sigset_t blocked, temporary, current;
+    sigemptyset(&action.sa_mask);
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR1);
+    if (sigaction(SIGUSR1, &action, NULL) || sigprocmask(SIG_BLOCK, &blocked, &temporary)) return 21;
+    sigdelset(&temporary, SIGUSR1);
+    for (int i = 1; i <= 3; ++i) {
+        if (kill(getpid(), SIGUSR1) || received != i - 1) return 22;
+        struct timespec timeout = {.tv_nsec = 100000000};
+        int result = use_select ? pselect(0, NULL, NULL, NULL, &timeout, &temporary) : sigsuspend(&temporary);
+        if (result != -1 || errno != EINTR || received != i) return 23;
+        if (sigprocmask(SIG_BLOCK, NULL, &current) || !sigismember(&current, SIGUSR1)) return 24;
+    }
+    // A timeout has no signal frame to restore the old mask.
+    struct timespec zero = {0};
+    if (use_select && (pselect(0, NULL, NULL, NULL, &zero, &temporary) ||
+                       sigprocmask(SIG_BLOCK, NULL, &current) || !sigismember(&current, SIGUSR1))) return 25;
     return 0;
 }
 
@@ -131,6 +160,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "mappings")) result = mappings();
     else if (!strcmp(argv[1], "spawn")) result = spawn(argv[0]);
     else if (!strcmp(argv[1], "check")) result = check_actions(1);
+    else if (!strcmp(argv[1], "sigsuspend")) result = masked_wait(0);
+    else if (!strcmp(argv[1], "pselect")) result = masked_wait(1);
     else return 14;
     if (result) fprintf(stderr, "%s failed at step %d\n", argv[1], result);
     return result;

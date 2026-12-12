@@ -403,7 +403,11 @@ typedef struct {
         uint32_t fflags;
         uint64_t ident, udata;
         uint64_t ext[2];
-        int64_t deadline_ns, period_ns;
+        int64_t deadline_ns;
+        union {
+            int64_t period_ns;
+            unsigned process_watch;
+        };
         uint8_t triggered;
         uint32_t fd_generation;
     } kevents[1024];
@@ -439,6 +443,8 @@ void kernel_darwin_worker_exit(struct KernelProcess *process, const DarwinHost *
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered);
 void kernel_darwin_fork(DarwinAbiState *state);
 void kernel_darwin_set_platform_code(struct KernelProcess *process, enum DarwinPlatformCode code);
+void kernel_darwin_kevent_proc_ready(struct KernelProcess *process);
+void kernel_darwin_kevent_proc_reset(struct KernelProcess *process);
 void kernel_darwin_poll_mach(struct KernelTask *task, const DarwinHost *darwin);
 uint32_t kernel_darwin_thread_port(DarwinAbiState *state);
 void kernel_darwin_discard_thread_port(DarwinAbiState *state, uint32_t name);

@@ -661,6 +661,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
     engine.darwin_image = image ? image->darwin_macho : 0;
     select_signal_abi(self, process);
     kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_UNKNOWN);
+    kernel_darwin_kevent_proc_reset(process);
     kernel_darwin_workqueue_proc_reset(process);
     kernel_darwin_reset(&process->darwin, &darwin_guest_primitives, engine.darwin_image);
     if (image && image->darwin_signer_verified) {
@@ -1854,6 +1855,7 @@ void fixed_native_poll_mach_locked(void) {
             holder.darwin.abi_lock_held = 1;
             kernel_current = &holder;
             kernel_darwin_poll_mach(&holder, &darwin_guest_primitives);
+            kernel_darwin_kevent_proc_ready(proc);
             kernel_darwin_workqueue_proc_ready(&holder, &darwin_guest_primitives);
             kernel_current = NULL;
         }
@@ -2453,7 +2455,9 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         darwin_thread_upcall(arch, &continuation);
         next_pc = continuation.pc;
     }
-    if (kernel_signal_deliverable(task)) {
+    // A sibling may have taken a shared signal since a masked wait returned.
+    // Delivery also restores the saved mask when no handler runs.
+    if (task->has_saved_mask || kernel_signal_deliverable(task)) {
         GuestContext regs = {.v = arch->saved_v};
         aarch64_shadow_save_context(&regs, arch, next_pc);
         kernel_thread_safe_point(&thread_host, task, &regs, NULL);

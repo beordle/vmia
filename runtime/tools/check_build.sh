@@ -168,6 +168,7 @@ tests/elf-runtime/fixtures/darwin_channel_wake.c I
 tests/elf-runtime/fixtures/darwin_vault_owner.c I
 tests/elf-runtime/fixtures/darwin_kevent_exit.c I
 tests/elf-runtime/fixtures/darwin_kevent_close.c I
+tests/elf-runtime/fixtures/darwin_kevent_proc.c I
 tests/elf-runtime/fixtures/darwin_signal_wait.c I
 tests/elf-runtime/darwin_concurrent.py I
 tests/elf-runtime/fixtures/darwin_workqueue_slots.c I
@@ -890,6 +891,16 @@ check_I() {
         fi
         printf '%s\n' '    Darwin kevent descriptor lifetime: passed on macOS and Shadow'
         concurrent="$runtime/../tests/elf-runtime/darwin_concurrent.py"
+        kevent_proc=$out/I.kevent-proc
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_kevent_proc.c" -o "$kevent_proc" &&
+            python3 "$concurrent" "$darwin_vm" "$kevent_proc" "kevent process exit" 3
+        } >"$out/I.kevent-proc.log" 2>&1; then
+            sed 's/^/    /' "$out/I.kevent-proc.log" | tail -n 40
+            fail I "Darwin kevent process exit"
+            return
+        fi
+        printf '%s\n' '    Darwin kevent process exit: passed on macOS and Shadow'
         kevent_exit=$out/I.kevent-exit
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_kevent_exit.c" -o "$kevent_exit" &&
@@ -905,7 +916,10 @@ check_I() {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_signal_wait.c" -o "$signal_wait" &&
             python3 "$concurrent" "$darwin_vm" "$signal_wait" "signal delivery" 3 signals &&
             python3 "$concurrent" "$darwin_vm" "$signal_wait" "spawn signal actions" 3 spawn &&
-            python3 "$concurrent" "$darwin_vm" "$signal_wait" "wait4 during mmap" 3 mappings
+            python3 "$concurrent" "$darwin_vm" "$signal_wait" sigsuspend 3 sigsuspend &&
+            python3 "$concurrent" "$darwin_vm" "$signal_wait" pselect 3 pselect &&
+            python3 "$concurrent" "$darwin_vm" "$signal_wait" "wait4 during mmap" 3 mappings &&
+            python3 "$concurrent" "$darwin_vm" /bin/zsh "zsh command substitution" 3 -fc 'v=$(/bin/echo done) && [[ $v == done ]]'
         } >"$out/I.signal-wait.log" 2>&1; then
             sed 's/^/    /' "$out/I.signal-wait.log" | tail -n 40
             fail I "Darwin signal return and concurrent wait4"

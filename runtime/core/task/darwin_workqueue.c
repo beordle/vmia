@@ -337,8 +337,18 @@ static void refresh_process_watch(KernelProcess *process, DarwinWorkqueueEvent *
     }
 }
 
-static void format_process_event(const DarwinWorkqueueEvent *event, DarwinKevent *ready) {
-    const KernelProcessLifecycle *lifecycle = &event->lifecycle;
+int kernel_darwin_proc_watch(KernelTask *task, uint64_t pid, uint32_t notes, unsigned previous) {
+    if (!pid || pid > INT32_MAX) return -LINUX_ESRCH;
+    if (notes & ~(NOTE_FORK | NOTE_EXEC | NOTE_EXIT | NOTE_EXITSTATUS)) return -LINUX_EOPNOTSUPP;
+    uint32_t interest = (notes & NOTE_FORK ? KERNEL_PROC_FORK : 0) |
+                        (notes & NOTE_EXEC ? KERNEL_PROC_EXEC : 0) |
+                        (notes & (NOTE_EXIT | NOTE_EXITSTATUS) ? KERNEL_PROC_EXIT : 0);
+    const KernelCredentials *cred = notes & NOTE_EXITSTATUS ? kernel_task_cred(task) : NULL;
+    return kernel_ptable_watch(kernel_cred_table(task->process), task->process->pid, (int32_t)pid,
+                               interest, cred, previous);
+}
+
+void kernel_darwin_proc_event(const KernelProcessLifecycle *lifecycle, DarwinKevent *ready) {
     uint32_t notes = ready->fflags;
     ready->fflags = (lifecycle->events & KERNEL_PROC_FORK ? NOTE_FORK : 0) |
                     (lifecycle->events & KERNEL_PROC_EXEC ? NOTE_EXEC : 0);
@@ -632,7 +642,7 @@ static int workqueue_entry(KernelTask *task, const DarwinHost *darwin,
         return 0;
     }
     DarwinKevent ready = event->event;
-    if (ready.filter == EVFILT_PROC) format_process_event(event, &ready);
+    if (ready.filter == EVFILT_PROC) kernel_darwin_proc_event(&event->lifecycle, &ready);
     if (ready.filter == EVFILT_TIMER) {
         ready.data = 1;
     }
@@ -1017,12 +1027,7 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         if (!found) found = empty;
         if (!found) return -LINUX_ENOSPC;
         if (event.filter == EVFILT_PROC) {
-            uint32_t interest = (event.fflags & NOTE_FORK ? KERNEL_PROC_FORK : 0) |
-                                (event.fflags & NOTE_EXEC ? KERNEL_PROC_EXEC : 0) |
-                                (event.fflags & (NOTE_EXIT | NOTE_EXITSTATUS) ? KERNEL_PROC_EXIT : 0);
-            const KernelCredentials *status_cred = event.fflags & NOTE_EXITSTATUS ? kernel_task_cred(task) : NULL;
-            int watch = kernel_ptable_watch(kernel_cred_table(task->process), task->process->pid,
-                                             (int32_t)event.ident, interest, status_cred, found->process_watch);
+            int watch = kernel_darwin_proc_watch(task, event.ident, event.fflags, found->process_watch);
             if (watch < 0) return watch;
             found->process_watch = (unsigned)watch;
         }
@@ -1339,7 +1344,7 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
                 DarwinWorkqueueEvent *pending = &queue->events[(w << 6) | bit];
                 if (pending->workloop != workloop || !pending->pending || !pending->enabled) continue;
             DarwinKevent ready = pending->event;
-            if (ready.filter == EVFILT_PROC) format_process_event(pending, &ready);
+            if (ready.filter == EVFILT_PROC) kernel_darwin_proc_event(&pending->lifecycle, &ready);
             if (ready.filter == EVFILT_TIMER) {
                 ready.data = 1;
                 ready.fflags = 0;
