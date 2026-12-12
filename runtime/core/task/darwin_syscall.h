@@ -342,7 +342,7 @@ typedef struct {
     uint64_t last_mach_poll_seq;
     uint64_t last_mach_notify_seq;
     uint32_t notify_watch_count;
-    uint8_t channel_notify_armed;
+    uint8_t channel_notify_armed, channel_writable_armed;
     struct DarwinKeventWait *kevent_waiters;
     uint32_t *active_channel_ports;
     size_t active_channel_count, active_channel_cap;

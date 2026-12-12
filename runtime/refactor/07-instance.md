@@ -304,6 +304,39 @@ set_tid_address answers are gone, as are the Windows worker's. kill, tkill, tgki
 siginfo forms resolve guest ids to host identities in core (`kernel_process_signal`), so
 process groups and `kill(-1)` work on every host with a table. `F_GETLK` reports guest pids.
 
+**Darwin 消息通道的唤醒。** 普通消息、一次性回复以及携带接收权的消息入队后，
+通道在锁内记录接收者，释放锁后通知接收者的 relay。再向 `host_requests` 广播会让每个
+worker 检查信号、进程事件和端口，导致它们争用共享进程表。发送路径只用通道已有的通知。
+分配器范围内的 PID 直接查表。宿主分配的 PID 可能超过索引范围，此时按完整 PID 在
+doorbell 数组中查找，不能等下一次周期轮询。
+
+发送者等待队列空间时在 `channel_space` 上临时注册。最后一个临时监听移除后，
+relay 已无法通过监听列表清掉该进程的订阅位。为此，`kernel_wake_unwatch_and_disarm`
+在持有监听列表写锁时检查是否还有同一唤醒点的其他监听，只在没有时清除本进程的位。
+这个接口只用于没有独立订阅的长期唤醒点，普通文件描述符的关闭路径不额外扫描列表。
+
+释放槽位时，`channel_space` 通知阻塞发送者，`channel_writable` 通知非阻塞发送失败后
+等待 `MACH_NOTIFY_SEND_POSSIBLE` 的进程。后者先订阅再检查可写性。发送与可写判断共用每个通道的容量和全局预留量，
+避免释放一个槽位后仍按较小的旧容量继续等待。仅注册端口失效通知
+的进程只需订阅 `channel_notify`，通道中止时才唤醒。端口失效和可写通知仍按事件种类
+广播给订阅者，尚未按单个端口索引。进程退出和其他实例级服务仍使用原有通知。
+
+`tests/core/test_wake.c` 检查大 PID 定向唤醒、进程退出以及多个发送者相继取消监听。
+`tests/elf-runtime/fixtures/darwin_channel_wake.c` 在 Shadow 中通过 fork 继承注册的发送权，
+验证满队列恢复、顺序和失效通知（检查 I）。本次在 Apple Silicon 上单独运行新增用例，未运行完整 Linux 核心测试或其他宿主测试。
+
+**进程事件轮询。** 每次 workqueue 调度都会遍历进程监听。每个 `KernelProcessWatch`
+用一个原子标志表示有事件或目标已经退出，写入者在进程表锁内发布。工作队列没有本地
+待处理事件且标志为零时可跳过加锁。有本地事件时仍须核对订阅掩码的变更，有新事件
+时仍须在锁内验证观察者、读取内容、按版本确认。即使未订阅退出也要发布目标结束，
+以便回收监听。`tests/core/test_process_table.c` 覆盖过期确认、退出和复用监听槽位。
+
+**Darwin 工作队列槽位。** 只有成功注册新事件时才从空闲栈移走槽位。查找空位不消耗
+有效条目。删除不存在的监听，或校验失败的新增请求，都不会改变可用容量。此前，
+两个有效监听交替释放和注册，每次释放后再发一次相同的删除请求，即可在标识符
+8193 上收到 ENOSPC。`tests/elf-runtime/fixtures/darwin_workqueue_slots.c` 在检查 I 中
+验证这个序列，并检查失败删除仍返回 ENOENT。
+
 **Tests.** `tests/core/test_process_table.c`: allocation and wrap-around, fork, exit, wait
 (pid, -pgid, -1, WNOHANG, WNOWAIT, `__WCLONE`), `SA_NOCLDWAIT`, stop and continue, reparenting to
 pid 1 and to a subreaper, process groups and sessions, terminals, signal routing, execve from a

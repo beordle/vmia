@@ -374,6 +374,7 @@ typedef struct {
 typedef struct {
     uint64_t observer, target;
     uint32_t interest;
+    _Atomic uint32_t ready; // negative polling hint only, payload always read under the table lock
     KernelProcessLifecycle pending;
 } KernelProcessWatch;
 
@@ -646,6 +647,11 @@ static inline uint32_t kernel_darwin_process_version(const KernelPidRecord *proc
 // observer consumes the event. Updating a watch keeps its target. Return a positive watch number.
 int kernel_ptable_watch(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t events,
                         const KernelCredentials *status_cred, unsigned previous);
+// For a registered watch. A positive hint still needs the locked ownership and revision check.
+static inline int kernel_ptable_watch_ready(const KernelProcessTable *table, unsigned watch) {
+    return table && watch && watch <= KERNEL_PROC_WATCHES &&
+           atomic_load_explicit(&table->records->process_watches[watch - 1].ready, memory_order_acquire);
+}
 int kernel_ptable_process_events(KernelProcessTable *table, int32_t observer, unsigned watch,
                                  KernelProcessLifecycle *event);
 void kernel_ptable_ack_process_events(KernelProcessTable *table, int32_t observer, unsigned watch, uint64_t revision);

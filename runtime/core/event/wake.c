@@ -64,16 +64,25 @@ void kernel_wake_watch(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint
     kernel_rwlock_write_unlock(&wake->lock);
 }
 
-// The watch's bit stays: another watch of the same point may need it, and the relay clears it
-// when no watch of the point has a waiter (fan_out).
-void kernel_wake_unwatch(KernelWake *wake, KernelWakeWatch *watch) {
+static void unwatch(KernelWake *wake, KernelWakeWatch *watch, int disarm_last) {
     kernel_rwlock_write_lock(&wake->lock);
     if (watch->prev) watch->prev->next = watch->next;
     else wake->watches = watch->next;
     if (watch->next) watch->next->prev = watch->prev;
+    if (disarm_last) {
+        // Once the final watch is unlinked, fan_out cannot find this point to
+        // clear its bit. Serialize the check and clear with new registrations.
+        KernelWakeWatch *other = wake->watches;
+        while (other && other->point != watch->point) other = other->next;
+        if (!other) kernel_wake_disarm(wake, watch->point);
+    }
     kernel_rwlock_write_unlock(&wake->lock);
     kernel_wq_destroy(&watch->queue);
 }
+
+void kernel_wake_unwatch(KernelWake *wake, KernelWakeWatch *watch) { unwatch(wake, watch, 0); }
+
+void kernel_wake_unwatch_and_disarm(KernelWake *wake, KernelWakeWatch *watch) { unwatch(wake, watch, 1); }
 
 static int queue_busy(KernelWaiterQueue *queue) {
     kernel_mutex_lock(&queue->lock);
@@ -265,7 +274,18 @@ void kernel_wake_ring_self(KernelWake *wake) {
 }
 
 void kernel_wake_ring_pid(KernelWake *wake, int32_t pid) {
-    if (!wake || !wake->area || pid <= 0 || pid >= KERNEL_PID_MAX) return;
+    if (!wake || !wake->area || pid <= 0) return;
+    // Native IDs can exceed the allocator's range. They have a doorbell but
+    // no entry in pid_doorbell. Match the full ID, never a truncated index.
+    if (pid >= KERNEL_PID_MAX) {
+        for (int index = 0; index < KERNEL_WAKE_DOORBELLS; ++index) {
+            if (atomic_load_explicit(&wake->area->doorbells[index].pid, memory_order_acquire) == pid) {
+                ring_doorbell(wake, index);
+                return;
+            }
+        }
+        return;
+    }
     int slot = (int)atomic_load_explicit(&wake->area->pid_doorbell[pid], memory_order_acquire) - 1;
     if (slot >= 0 && slot < KERNEL_WAKE_DOORBELLS &&
         atomic_load_explicit(&wake->area->doorbells[slot].pid, memory_order_acquire) == pid)

@@ -496,10 +496,22 @@ static void ns_files_exit(KernelPidTable *records, int32_t pid) {
     }
 }
 
+// Publish even an unrequested exit: the observer needs to retire that watch.
+static void sync_watch_ready(KernelProcessWatch *watch) {
+    atomic_store_explicit(&watch->ready, watch->pending.events || watch->pending.ended, memory_order_release);
+}
+
+static void clear_process_watch(KernelProcessWatch *watch) {
+    watch->observer = watch->target = 0;
+    watch->interest = 0;
+    watch->pending = (KernelProcessLifecycle){0};
+    sync_watch_ready(watch);
+}
+
 static void forget_process_watches(KernelPidTable *records, uint64_t observer) {
     for (unsigned i = 0; i < records->process_watches_used; ++i) {
         KernelProcessWatch *watch = &records->process_watches[i];
-        if (watch->observer == observer) *watch = (KernelProcessWatch){0};
+        if (watch->observer == observer) clear_process_watch(watch);
     }
 }
 
@@ -515,6 +527,7 @@ static int publish_process_event(KernelPidTable *records, const KernelPidRecord 
             watch->pending.status = status;
         }
         ++watch->pending.revision;
+        sync_watch_ready(watch);
         published = 1;
     }
     return published;
@@ -1286,6 +1299,7 @@ int kernel_ptable_watch(KernelProcessTable *table, int32_t observer, int32_t pid
             else {
                 watch->interest = events;
                 watch->pending.events &= events;
+                sync_watch_ready(watch);
                 result = (int)previous;
             }
         }
@@ -1296,10 +1310,13 @@ int kernel_ptable_watch(KernelProcessTable *table, int32_t observer, int32_t pid
             for (unsigned i = 0; i < KERNEL_PROC_WATCHES; ++i) {
                 KernelProcessWatch *watch = &records->process_watches[i];
                 if (watch->observer) continue;
-                *watch = (KernelProcessWatch){.observer = owner->identity, .target = target->identity, .interest = events};
+                watch->observer = owner->identity;
+                watch->target = target->identity;
+                watch->interest = events;
                 if (target->state == KERNEL_PID_ZOMBIE)
                     watch->pending = (KernelProcessLifecycle){.revision = 1, .events = events & KERNEL_PROC_EXIT,
                                                                .status = target->status, .ended = 1};
+                sync_watch_ready(watch);
                 if (records->process_watches_used <= i) records->process_watches_used = i + 1;
                 result = (int)i + 1;
                 break;
@@ -1324,7 +1341,10 @@ void kernel_ptable_ack_process_events(KernelProcessTable *table, int32_t observe
     if (!table) return;
     lock(table);
     KernelProcessWatch *record = process_watch(table->records, live_process(table->records, observer), watch);
-    if (record && record->pending.revision == revision) record->pending.events = 0;
+    if (record && record->pending.revision == revision) {
+        record->pending.events = 0;
+        sync_watch_ready(record);
+    }
     unlock(table);
 }
 
@@ -1332,7 +1352,7 @@ void kernel_ptable_unwatch(KernelProcessTable *table, int32_t observer, unsigned
     if (!table) return;
     lock(table);
     KernelProcessWatch *record = process_watch(table->records, live_process(table->records, observer), watch);
-    if (record) *record = (KernelProcessWatch){0};
+    if (record) clear_process_watch(record);
     unlock(table);
 }
 
