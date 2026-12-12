@@ -126,7 +126,9 @@ typedef struct {
     uint64_t exec[6];
     KernelDarwinCoalitionMembership coalitions;
     DarwinBootstrapPort bootstrap;
-    int set_bootstrap, set_exec, disclaim_responsibility;
+    uint32_t registered_channels[3];
+    uint32_t registered_count;
+    int set_bootstrap, set_registered, set_exec, disclaim_responsibility;
     uint16_t flags;
     uint32_t default_signals, signal_mask;
     int32_t pgroup, audit_session;
