@@ -100,9 +100,14 @@ static NtStatus open_with_ea(HANDLE root, const wchar_t *name, size_t length, AC
     // No OBJ_CASE_INSENSITIVE: encoded names (core/fs/namecodec.h) match exactly.
     NtObjectAttributes object = {.Length = sizeof(object), .RootDirectory = root, .ObjectName = &string};
     NtIoStatusBlock status;
-    return ntdll.create(out, access | SYNCHRONIZE, &object, &status, NULL, attributes,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, disposition,
-                        options | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT, ea, ea_size);
+    NtStatus result = ntdll.create(out, access | SYNCHRONIZE, &object, &status, NULL, attributes,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, disposition,
+                                   options | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT, ea, ea_size);
+    // NTFS can check the requested file type before reporting a name collision.
+    // For an exclusive create the existing name wins, even if it is a directory.
+    if (disposition == NT_FILE_CREATE && result == STATUS_FILE_IS_A_DIRECTORY_)
+        return STATUS_OBJECT_NAME_COLLISION_;
+    return result;
 }
 
 NtStatus nt_open(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,

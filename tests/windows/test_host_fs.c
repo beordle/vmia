@@ -396,16 +396,20 @@ static void test_attributes(void) {
     CHECK_EQ(status.st_atime_sec, 1000000000);
     CHECK_EQ(status.st_mtime_sec, 1300000000);
 
-    // No write bit: read-only on the host.
+    // Native volumes with extended attributes keep the exact guest mode in VMIA.OWNER.
+    // Wine and volumes without EAs can only represent the host read-only bit.
+    int wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != NULL;
+    DWORD flags = 0;
+    if (!wine) CHECK(GetVolumeInformationByHandleW(fs.root, NULL, 0, NULL, NULL, &flags, NULL, 0));
+    int full_mode = (flags & FILE_SUPPORTS_EXTENDED_ATTRIBUTES) != 0;
     CHECK_EQ(call(KFILE_FCHMODAT, CWD, guest_string("/hello"), 0444, 0, 0), 0);
     CHECK_EQ(stat_path("/hello", &status), 0);
-    CHECK_EQ(status.st_mode, 0100555);
+    CHECK_EQ(status.st_mode, full_mode ? 0100444 : 0100555);
     // Wine runs as a Unix user, who may be root: a read-only file is writable then.
-    if (!GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version"))
-        CHECK_EQ(open_path("/hello", KOPEN_WRONLY), -LINUX_EACCES);
+    if (!wine) CHECK_EQ(open_path("/hello", KOPEN_WRONLY), -LINUX_EACCES);
     CHECK_EQ(call(KFILE_FCHMOD, (uint64_t)fd, 0644, 0, 0, 0), 0);
     CHECK_EQ(stat_path("/hello", &status), 0);
-    CHECK_EQ(status.st_mode, 0100755);
+    CHECK_EQ(status.st_mode, full_mode ? 0100644 : 0100755);
     close_fd(fd);
     // A file created without write bits is read-only, yet writable through the descriptor that made it.
     fd = open_at(CWD, "/sealed", KOPEN_WRONLY | KOPEN_CREAT, 0444);

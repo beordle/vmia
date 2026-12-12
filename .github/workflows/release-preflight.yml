@@ -97,8 +97,10 @@ jobs:
         run: |
           $tests = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'vmia-smoke/tests/test_*.exe'))
           if (!$tests.Count) { throw 'Missing Windows host tests' }
+          $failed = @()
           foreach ($test in $tests) {
             Write-Output $test.Name
             & $test.FullName
-            if ($LASTEXITCODE -ne 0) { throw "$($test.Name) failed ($LASTEXITCODE)" }
+            if ($LASTEXITCODE -ne 0) { $failed += "$($test.Name) ($LASTEXITCODE)" }
           }
+          if ($failed.Count) { throw "Failed Windows tests: $($failed -join ', ')" }
