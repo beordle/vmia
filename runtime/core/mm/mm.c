@@ -703,7 +703,13 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
     unsigned permissions = guest_permissions(protection) | (anonymous ? GUEST_ANONYMOUS : 0) |
                            (type == MAP_PRIVATE ? 0 : GUEST_SHARED) | (flags & MAP_LOCKED ? GUEST_LOCKED : 0) |
                            memory->default_flags;
-    if ((permissions & GUEST_SHARED) && source && source->shared_no_write) {
+    // A copied image view has no writable backing. Preserve this limit across
+    // mprotect and snapshot restore even on hosts that use anonymous pages.
+    if ((permissions & GUEST_SHARED) && source && source->contents && source->host_file == -1 &&
+        source->object.kind == KERNEL_OBJECT_NONE && !source->writable) {
+        if (permissions & GUEST_WRITE) return -LINUX_EACCES;
+        permissions |= GUEST_SHARED_NO_WRITE;
+    } else if ((permissions & GUEST_SHARED) && source && source->shared_no_write) {
         if (permissions & GUEST_WRITE) return -LINUX_EPERM;
         permissions |= GUEST_SHARED_NO_WRITE;
     }

@@ -16,6 +16,8 @@ VMIA_HOME="$out/build-home" "$out/linux/vmia" run --root "$out/root:rw" \
     /sbin/apk add --no-cache --no-scripts python3 nodejs
 test -x "$out/root/usr/bin/python3"
 test -x "$out/root/usr/bin/node"
+"${ZIG:-zig}" cc -target x86_64-linux-musl -O2 -fPIE -static -pie -Wl,-z,max-page-size=4096 \
+    tests/matrix/counter.c -o "$out/root/usr/bin/counter"
 cp tests/matrix/live_writer.* "$out/root/"
 python3 runtime/tools/pack_rootfs.py "$out/root" "$out/public/guest.pack"
 sha256sum "$out/public/guest.pack"

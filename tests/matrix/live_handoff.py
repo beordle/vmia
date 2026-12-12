@@ -325,15 +325,20 @@ def exercise(root, program, mode, failovers, recover=False):
         log.extend(dst.stdout.read().splitlines())
         check(dst.wait(timeout=30) == 0, "return failed")
         authority.check(2, "finished")
-        check(log == [str(i).encode() for i in range(1, 61)] + [b"VERIFIED"], log)
-        print("PASS", program, "60 ordered durable writes, revisions 0->1->2", flush=True)
+        if "--fork" in program:
+            check(log == [f"tick {i}".encode() for i in range(1, 13)] + [b"DONE"], log)
+            print("PASS fork, dup, independent opens, shared cursors and flags", flush=True)
+        else:
+            check(log == [str(i).encode() for i in range(1, 61)] + [b"VERIFIED"], log)
+            print("PASS", program, "60 ordered writes and readback, revisions 0->1->2", flush=True)
 
 
 def test():
     python = ["/usr/bin/python3", "-B", "/live_writer.py"]
     cases = [(python, "lazy", ["drop", "crash"], False),
              (["/usr/bin/node", "/live_writer.js"], "eager", [], False),
-             (python, "eager", [], True)]
+             (python, "eager", [], True),
+             (["/usr/bin/counter", "--fork", "--shared-image"], "lazy", [], False)]
     failures = []
     try:
         for program, mode, faults, recover in cases:
