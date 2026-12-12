@@ -16,7 +16,7 @@ typedef struct {
 typedef struct {
     int waits, perfetto, json, pid, tid, chain;
     uint64_t tx;
-    const char *kind, *comm;
+    const char *kind, *comm, *resource;
 } Query;
 
 static const char *const kinds[REC_COUNT] = {
@@ -27,8 +27,23 @@ static const char *const kinds[REC_COUNT] = {
     "binder.open", "binder.close", "binder.queue", "binder.deliver",
     "binder.reply", "binder.free", "binder.notice", "binder.ref",
     "binder.death", "binder.wait", "binder.fail", "binder.notify",
-    "binder.notice_queue", "mach.send", "mach.receive", "mach.wait", "workqueue.dispatch", "mach.route"
+    "binder.notice_queue", "mach.send", "mach.receive", "mach.wait", "workqueue.dispatch", "mach.route",
+    "memory.psi", "memory.oom_adj", "power.acquire", "power.release", "power.stats", "resource.limit"
 };
+
+static const char *pool_name(unsigned id) {
+    static const char *const pools[] = {
+        "unknown", "binder.nodes", "binder.refs", "binder.events", "binder.transactions",
+        "binder.mapping", "binder.async", "binder.arena", "mount.namespaces", "power.sources",
+        "binder.threads", "binder.deaths"
+    };
+    _Static_assert(sizeof(pools) / sizeof(*pools) == POOL_COUNT, "pool names");
+    return id < POOL_COUNT ? pools[id] : pools[0];
+}
+
+static const char *pool_unit(unsigned id) {
+    return id == POOL_BINDER_MAP || id == POOL_BINDER_ASYNC || id == POOL_BINDER_ARENA ? "bytes" : "slots";
+}
 
 static const char *category(unsigned kind) {
     return kind < REC_COUNT && kinds[kind] ? kinds[kind] : "unknown";
@@ -69,11 +84,16 @@ static const char *sysname(const RecordEvent *e) {
     return s ? s : "unknown";
 }
 
+static const char *resource_name(const RecordEvent *e) {
+    return e->kind == REC_LIMIT ? pool_name(e->code) : category(e->resource);
+}
+
 static int match(const Query *q, const RecordEvent *e) {
     if (q->tx && (e->resource < REC_BINDER_OPEN || e->resource > REC_BINDER_NOTICE_QUEUE ||
                   (e->transaction != q->tx && e->parent != q->tx))) return 0;
     return (!q->pid || q->pid == e->pid) && (!q->tid || q->tid == e->tid) &&
            (!q->kind || !strncmp(category(e->kind), q->kind, strlen(q->kind))) &&
+           (!q->resource || !strcmp(resource_name(e), q->resource)) &&
            (!q->comm || !strcmp(q->comm, e->comm));
 }
 
@@ -163,6 +183,12 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
                category(e->kind), sysname(e), e->number, e->call, e->wait, e->worker);
         if (edge) printf(" waiting=%s", edge);
         if (duration) printf(" duration_ns=%" PRIu64, duration);
+        if (e->kind == REC_LIMIT) {
+            printf(" resource=%s used=%" PRIu64 " capacity=%" PRIu64 " requested=%" PRIu64
+                   " unit=%s result=%" PRId64 "\n", pool_name(e->code), e->limit.used,
+                   e->limit.capacity, e->limit.requested, pool_unit(e->code), e->result);
+            return;
+        }
         if (e->resource) printf(" resource=%s object=%" PRIu64, category(e->resource), e->object);
         if (e->peer_pid || e->peer_tid) printf(" peer=%d:%d", e->peer_pid, e->peer_tid);
         if (e->transaction) printf(" tx=%" PRIu64, e->transaction);
@@ -184,6 +210,15 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
     printf("{\"time_ns\":%" PRIu64 ",\"source\":%u,\"seq\":%" PRIu64 ",\"event\":\"%s\",\"comm\":",
            e->time, s->source, s->seq, category(e->kind));
     quote(e->comm);
+    const char *resource = resource_name(e);
+    RecordEvent plain;
+    if (e->kind == REC_LIMIT) {
+        printf(",\"used\":%" PRIu64 ",\"capacity\":%" PRIu64 ",\"requested\":%" PRIu64
+               ",\"unit\":\"%s\"", e->limit.used, e->limit.capacity, e->limit.requested, pool_unit(e->code));
+        plain = *e;
+        plain.object = plain.transaction = plain.parent = 0;
+        e = &plain;
+    }
     printf(",\"pid\":%d,\"tid\":%d,\"identity\":%" PRIu64 ",\"process\":%" PRIu64
            ",\"abi\":%u,\"worker\":%d,\"call\":%" PRIu64 ",\"syscall\":\"%s\",\"nr\":%d,\"pc\":%" PRIu64
            ",\"wait\":%" PRIu64 ",\"duration_ns\":%" PRIu64 ",\"deadline_ns\":%" PRIu64
@@ -191,7 +226,7 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
            ",\"peer_pid\":%d,\"peer_tid\":%d,\"code\":%u,\"result\":%" PRId64
            ",\"flags\":%u,\"reason\":\"%s\",\"dependency\":\"%s\"}",
            e->pid, e->tid, e->identity, e->process, e->abi, e->worker, e->call, sysname(e), e->number, e->pc,
-           e->wait, duration, e->deadline, category(e->resource), e->object, e->transaction, e->parent,
+           e->wait, duration, e->deadline, resource, e->object, e->transaction, e->parent,
            e->peer_pid, e->peer_tid, e->code, e->result, e->flags, reason(e->reason), edge ? edge : "");
     if (q->perfetto) {
         putchar('}');
@@ -309,6 +344,7 @@ int vmia_trace(int argc, char **argv) {
             q.tx = strtoull(argv[i], &end, 10);
             if (*end || !q.tx || argv[i][0] == '-') goto usage;
         }
+        else if (!strcmp(option, "--resource")) q.resource = argv[i];
         else if (!strcmp(option, "--kind")) q.kind = argv[i];
         else if (!strcmp(option, "--comm")) q.comm = argv[i];
         else {
@@ -321,7 +357,7 @@ int vmia_trace(int argc, char **argv) {
             else goto usage;
         }
     }
-    if (q.chain && (q.pid || q.tid != q.chain || q.kind || q.comm || q.tx)) goto usage;
+    if (q.chain && (q.pid || q.tid != q.chain || q.kind || q.comm || q.resource || q.tx)) goto usage;
     FILE *file = fopen(argv[3], "rb");
     if (!file) {
         perror("vmia trace");
@@ -339,6 +375,6 @@ int vmia_trace(int argc, char **argv) {
     return result;
 
 usage:
-    fputs("usage: vmia trace waits|timeline|export FILE [--pid N] [--tid N] [--comm NAME] [--kind PREFIX] [--tx N] [--chain TID] [--json]\n", stderr);
+    fputs("usage: vmia trace waits|timeline|export FILE [--pid N] [--tid N] [--comm NAME] [--kind PREFIX] [--resource NAME] [--tx N] [--chain TID] [--json]\n", stderr);
     return 2;
 }

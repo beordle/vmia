@@ -5,16 +5,28 @@ VMIA 在 macOS 和 Linux 上把实例内的跟踪事件写到同一个文件。�
 ## 快速上手
 
 ```sh
-vmia run --engine hv --record /tmp/boot.vmtrace --root "$ROOT" /init
-vmia trace waits /tmp/boot.vmtrace --comm system_server
+vmia run --record /tmp/boot.vmtrace --root "$ROOT" /bin/busybox sleep 60
+vmia trace waits /tmp/boot.vmtrace
+vmia trace timeline /tmp/boot.vmtrace --kind resource.limit --json
 vmia trace waits /tmp/boot.vmtrace --chain 215 --json
-vmia trace timeline /tmp/boot.vmtrace --tx 223
-vmia trace export /tmp/boot.vmtrace --pid 215 > system-server.perfetto.json
+vmia trace export /tmp/boot.vmtrace > run.perfetto.json
 ```
 
 运行时可在另一个终端查询。示例中的 TID、事务号和 PID 需换成现场值。`--tx` 匹配 Binder 事务或其直接关联的父编号，节点编号与事务号不同。`--pid`、`--tid`、`--comm` 精确匹配，`--kind binder.` 按事件名前缀过滤。`--chain` 单独用于 waits，只有当前投递记录与接收线程身份同时匹配才沿边继续。历史接收者和普通 futex 等待只提供线索。
 
 `run` 或 `restore` 时指定新的绝对路径。默认记录任务、等待、调度和 IPC，`--record-full` 增加逐次系统调用及 macOS HV 进出事件。`--record-tid N` 在采集端限制线程，可能缺少对端事件。建议首次排查保留所有线程。独立的 `vtrace_darwin --engine hv --record /tmp/mach.vmtrace -q /bin/echo hello` 也生成同一格式，单独计时。导出使用 Perfetto 可读的 Chrome Trace JSON，包含瞬时事件、耗时区间和 IPC 流。
+
+## 容量诊断
+
+`resource.limit` 是内核分配失败时的瞬时事件。各分配器在判断失败时记录同一时刻的已用量 `used`、上限 `capacity`、本次请求 `requested`、单位 `unit` 和负错误码 `result`。三个量均按分配器实际计费口径统计。若总空闲量够但找不到连续区间，申请仍可能失败。按 `identity` 和 `call` 对应同一次系统调用，避免用接近的时间猜归属。该事件不改写当前等待，也不占用事务编号。
+
+```sh
+vmia trace timeline "$log" --kind resource.limit
+vmia trace timeline "$log" --resource binder.nodes --json
+vmia trace timeline "$log" --resource binder.async --json
+```
+
+`--kind` 匹配事件名前缀，`--resource` 精确匹配资源名。已接入的槽位包括 Binder 的 `nodes`、`refs`、`threads`、`events`、`deaths`、`transactions`。字节资源包括接收端映射 `binder.mapping`、单向事务配额 `binder.async`、实例存储池 `binder.arena`。其余分配器仍需逐个接入。若历史已覆盖，没有看到失败事件不能证明未发生过失败。
 
 ## 先定义要回答的问题
 

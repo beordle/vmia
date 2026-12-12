@@ -8,7 +8,7 @@ struct Instance;
 
 #ifndef HOST_BINDER_PAYLOAD
 #define HOST_BINDER_PROCS 256
-#define HOST_BINDER_NODES 1024
+#define HOST_BINDER_NODES 4096
 #define HOST_BINDER_REFS 4096
 #define HOST_BINDER_EVENTS 2048
 #define HOST_BINDER_TRANSACTIONS 4096
@@ -131,6 +131,8 @@ typedef struct {
     uint32_t manager_uids[KERNEL_BINDER_DOMAINS];
     uint8_t manager_uid_set[KERNEL_BINDER_DOMAINS];
     KernelBinderProc procs[KERNEL_BINDER_PROCS];
+    uint32_t nodes_used; // high water mark, including holes
+    uint64_t notices[(KERNEL_BINDER_NODES + 63) / 64];
     KernelBinderNode nodes[KERNEL_BINDER_NODES];
     KernelBinderRef refs[KERNEL_BINDER_REFS];
     KernelBinderDeath deaths[KERNEL_BINDER_REFS];

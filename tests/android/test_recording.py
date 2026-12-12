@@ -38,6 +38,13 @@ def check(vm, tmp):
     names = {e["event"] for e in events}
     assert {"binder.queue", "binder.deliver", "binder.reply", "binder.notify", "binder.fail",
             "binder.notice_queue", "binder.notice", "sys.retry", "sched.ready", "hv.enter"} <= names
+    limits = [e for e in events if e["event"] == "resource.limit"]
+    assert [(e["resource"], e["capacity"], e["requested"]) for e in limits] == [
+        ("binder.mapping", 131072, 131080), ("binder.async", 65536, 65640)], limits
+    assert all(e["unit"] == "bytes" and e["result"] == -28 and
+               e["used"] == e["tx"] == e["parent"] == 0 for e in limits)
+    assert query("timeline", path, "--resource", "binder.mapping")["events"] == limits[:1]
+    assert [e["args"] for e in query("export", path, "--kind", "resource.limit")["traceEvents"]] == limits
     queues = {e["tx"]: e for e in events if e["event"] == "binder.queue"}
     notices = {e["tx"]: e for e in events if e["event"] == "binder.notice_queue"}
     for e in events:

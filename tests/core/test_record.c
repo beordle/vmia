@@ -24,6 +24,19 @@ int main(void) {
     record_enter(&task, REC_LINUX_ARM, 29, 123);
     record_ipc(&task, REC_BINDER_WAIT, 3, 42, 77, 12, 0, 5, 0, 0);
     uint64_t entered = state->event.entered;
+    RecordShard *s = &log_area.shards[11];
+    uint64_t head = s->next;
+    record_limit(&task, POOL_MOUNT_NAMESPACES, 128, 128, 1, -28);
+    CHECK_EQ(s->next, head + 1);
+    const RecordEvent *limit = &s->slots[head % RECORD_CAPACITY].event;
+    CHECK_EQ(limit->kind, REC_LIMIT);
+    CHECK_EQ(limit->code, POOL_MOUNT_NAMESPACES);
+    CHECK_EQ(limit->limit.used, 128);
+    CHECK_EQ(limit->limit.capacity, 128);
+    CHECK_EQ(limit->limit.requested, 1);
+    CHECK_EQ(limit->result, -28);
+    CHECK_EQ(state->event.kind, REC_BINDER_WAIT);
+    CHECK_EQ(task.record.current.transaction, 42);
     for (unsigned i = 0; i < 3; ++i) {
         record_return(&task, KERNEL_PARK, 0);
         record_step(&task, REC_BLOCK, 0);
@@ -39,7 +52,6 @@ int main(void) {
         CHECK_EQ(state->event.entered, entered);
         CHECK_EQ(state->event.call, 1);
     }
-    RecordShard *s = &log_area.shards[11];
     for (unsigned i = 0; i < RECORD_CAPACITY; ++i) record_emit(&task.record, &state->event);
     CHECK(s->next > RECORD_CAPACITY);
     CHECK_EQ(state->event.transaction, 42);
