@@ -59,6 +59,10 @@ The shell starts in `/work`. Edits and deletions there immediately affect the Wi
 
 In the default Windows sandbox, the instance broker opens files under the selected directory with your Windows permissions. The worker reads and writes the opened files directly. VMIA leaves project ACLs unchanged, including during a session. Older commands with `:share` and `:share,ro` use the same broker. Choose a project folder to limit which files the guest can change.
 
+VMIA keeps Windows-compatible project names such as `README.md`, `Source Files`, `说明.txt` and `.git/HEAD` in their original spelling. You can alternate between Git for Windows and Linux Git in the same checkout. Let one command finish before the other changes the index.
+
+For a checkout shared with Windows, avoid names that differ only by case, Windows device names such as `NUL` and characters such as `:`. VMIA stores unrepresentable names and conflicting spellings under reversible `.vx~` or `.vc~` names. Windows tools see those storage names. VMIA still reads older encoded files in place. Mounting an older repository does not convert its encoded Git metadata.
+
 Linux symlinks created in these directories are regular files on Windows. VMIA stores the target text in the file and the link type in an NTFS extended attribute. Guest programs resolve absolute targets from the Linux root. Tools that discard extended attributes during copying lose the link type. VMIA does not translate native Windows junctions into guest links.
 
 #### Run a temporary session

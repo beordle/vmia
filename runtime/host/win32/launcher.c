@@ -710,12 +710,13 @@ static int read_spec(const RunSpec *spec, Request *request) {
     for (size_t index = 0; !error && index < spec->mount_count; ++index) {
         const RunMount *mount = &spec->mounts[index];
         WindowsShellStorage *home = NULL;
-        if (spec->managed_home && sandboxed && !strcmp(mount->guest, "/root")) {
+        int managed = spec->managed_home && !strcmp(mount->guest, "/root");
+        if (managed && sandboxed) {
             if (launch->storage_count >= 2) return fail("duplicate managed home directory");
             home = &launch->storage[launch->storage_count++];
         }
         error = add_mount(worker, mount, home, sandboxed && !home);
-        if (!error) worker->mounts[worker->mount_count - 1].project = !(spec->managed_home && !strcmp(mount->guest, "/root"));
+        if (!error) worker->mounts[worker->mount_count - 1].project = !managed;
     }
     if (!error) error = set_serials(launch, spec);
     if (!error) error = set_egress(request, spec->egress, spec->publish.count != 0);

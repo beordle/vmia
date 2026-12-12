@@ -1,9 +1,26 @@
 // Exercise the grant itself, independently of the guest VFS's read-only checks.
 #include "../core/check.h"
 #include "host/win32/mount_io.h"
+#include "host/win32/nt.h"
 #include "core/linux_errno.h"
 
 #include <string.h>
+
+static void project_names(HANDLE dir) {
+    wchar_t leaf[NT_NAME_MAX];
+    const char *escaped[] = {"NUL.txt", "com1", "CONOUT$", "LPT2 .txt", "file:stream", "back\\slash",
+                             ".vx~4142", ".vc~zz", ".vu~hidden", "x.", "space ", "bad\xff"};
+    for (size_t i = 0; i < sizeof(escaped) / sizeof(*escaped); ++i) {
+        int n = nt_project_name(dir, escaped[i], strlen(escaped[i]), leaf, NULL);
+        CHECK(n > 4 && !wcsncmp(leaf, L".vx~", 4));
+        if (n <= 0) continue;
+        char name[256];
+        CHECK_EQ(nt_decode_name(leaf, (size_t)n, name), strlen(escaped[i]));
+        CHECK(!strcmp(name, escaped[i]));
+    }
+    CHECK_EQ(nt_project_name(dir, "Makefile", 8, leaf, NULL), 8);
+    CHECK(!wcscmp(leaf, L"Makefile"));
+}
 
 int main(void) {
     wchar_t base[MAX_PATH], root[MAX_PATH];
@@ -11,6 +28,7 @@ int main(void) {
         !DeleteFileW(root) || !CreateDirectoryW(root, NULL)) return 2;
     WindowsDirFs fs;
     if (windows_dir_fs_init(&fs, root, NULL)) return 2;
+    project_names(fs.root);
     WindowsMountGrant grants[WINDOWS_WORKER_MOUNTS] = {{.root = fs.root}};
     HANDLE self = GetCurrentProcess();
     WindowsMountRequest r = {.magic = WINDOWS_MOUNT_MAGIC, .slot = 1, .operation = MOUNT_LOOKUP};

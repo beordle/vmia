@@ -82,10 +82,18 @@ Write-Output "Developer package installation elapsed $($clock.ElapsedMillisecond
 $repo = Join-Path $env:VMIA_HOME 'Shared Git'
 New-Item -ItemType Directory -Path $repo | Out-Null
 $repoMount = "${repo}:/work"
-$hostGit = Get-Command git.exe -ErrorAction SilentlyContinue
-if ($hostGit) { & $hostGit.Source --version } else { Write-Output 'Git for Windows unavailable on PATH' }
+$hostGit = (Get-Command git.exe -ErrorAction Stop).Source
+& $hostGit --version
+# Older releases encoded Legacy.txt. Read and update it through the guest
+# without rewriting the existing host name or creating a second entry.
+$old = Join-Path $repo '.vx~4c65676163792e747874'
+[IO.File]::WriteAllText($old, 'legacy')
+$legacy = & $vmia shell -v $repoMount -w /work -- /bin/sh -ec 'cat Legacy.txt; printf updated > Legacy.txt'
+if ($LASTEXITCODE -or $legacy -cne 'legacy' -or [IO.File]::ReadAllText($old) -cne 'updated' -or
+    (Test-Path -LiteralPath (Join-Path $repo 'Legacy.txt'))) { throw 'Legacy filename compatibility failed' }
+Remove-Item -LiteralPath $old
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'guest_names.sh') -Destination $repo
-& $vmia shell -v $repoMount -w /work -- /bin/sh -ex guest_names.sh
+& $vmia shell -v $repoMount -w /work -- /bin/sh -e guest_names.sh
 if ($LASTEXITCODE) { throw 'Guest filename tests failed' }
 Remove-Item (Join-Path $repo 'guest_names.sh')
 $chinese = [string][char]0x8bf4 + [char]0x660e + '.txt'
@@ -95,13 +103,13 @@ if (Compare-Object $expected $names -CaseSensitive) { throw "Unexpected host spe
 if ([IO.File]::ReadAllText((Join-Path $repo "Source Files/$chinese")) -cne 'guest') { throw 'Unicode filename changed' }
 & $vmia shell -v $repoMount -w /work -- /bin/sh -ec 'git init -b main; git add .; git -c user.name=VMIA -c user.email=test@example.invalid commit -m guest'
 if ($LASTEXITCODE -or !(Test-Path -LiteralPath (Join-Path $repo '.git/HEAD'))) { throw 'Missing native Git HEAD' }
-if (!$hostGit) { throw 'Git for Windows required for shared checkout acceptance' }
 function Invoke-ProjectGit {
-    & $hostGit.Source -C $repo -c user.name=VMIA -c user.email=test@example.invalid @args
+    & $hostGit -C $repo -c user.name=VMIA -c user.email=test@example.invalid @args
     if ($LASTEXITCODE) { throw "Git for Windows failed ($args)" }
 }
 if ((Invoke-ProjectGit show HEAD:README.md) -cne 'hello') { throw 'Windows Git cannot read guest commit' }
-if (Invoke-ProjectGit status --porcelain) { throw 'Windows Git saw unexpected changes' }
+$windowsChanges = Invoke-ProjectGit status --porcelain
+if ($windowsChanges) { throw "Windows Git saw unexpected changes ($windowsChanges)" }
 [IO.File]::WriteAllText((Join-Path $repo 'Host Note.txt'), 'native')
 Invoke-ProjectGit add -- 'Host Note.txt'
 Invoke-ProjectGit commit -m host
@@ -110,6 +118,24 @@ if ($LASTEXITCODE -or $noteText -cne 'native') { throw 'Guest Git cannot read Wi
 $changes = & $vmia shell -v $repoMount -w /work -- git status --porcelain
 if ($LASTEXITCODE -or $changes) { throw "Guest Git saw unexpected changes ($changes)" }
 Write-Output 'Windows and guest Git exchanged commits in one clean checkout'
+
+# A Windows-created repository supplies the other direction, including
+# case-preserving branch names, index updates and a checkout by the host.
+$repo = Join-Path $env:VMIA_HOME 'Windows Git'
+New-Item -ItemType Directory -Path $repo | Out-Null
+$repoMount = "${repo}:/work"
+Invoke-ProjectGit init -b main
+[IO.File]::WriteAllText((Join-Path $repo 'Original.txt'), 'windows')
+Invoke-ProjectGit add Original.txt
+Invoke-ProjectGit commit -m windows
+& $vmia shell -v $repoMount -w /work -- /bin/sh -ec 'git switch -c Feature; git mv Original.txt Updated.txt; git -c user.name=VMIA -c user.email=test@example.invalid commit -m rename'
+if ($LASTEXITCODE) { throw 'Guest cannot update a Windows-created repository' }
+if ((Invoke-ProjectGit branch --show-current) -cne 'Feature') { throw 'Branch spelling lost' }
+if ((Invoke-ProjectGit show HEAD:Updated.txt) -cne 'windows') { throw 'Renamed file not readable on Windows' }
+Invoke-ProjectGit switch main
+$back = & $vmia shell -v $repoMount -w /work -- /bin/sh -ec 'test ! -e Updated.txt; cat Original.txt'
+if ($LASTEXITCODE -or $back -cne 'windows') { throw 'Guest did not see host checkout' }
+Write-Output 'Windows-created repository passed branch, rename and checkout checks'
 
 # PowerShell supplies source, Python writes JSON, Node consumes it through a
 # guest symlink, Git records both in the mounted directory. Fresh workers each time.

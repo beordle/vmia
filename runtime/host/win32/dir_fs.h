@@ -11,8 +11,8 @@
 // directory through a host link. A deep path is opened in one call where it can (KernelFsOps.open_whole:
 // one NtCreateFile, its final path checked to have passed no reparse point). core/ resolves "." and
 // ".." before a path gets here. Names are
-// stored with core/fs/namecodec.h, so case-sensitive Linux names, and names Windows forbids, survive
-// on NTFS.
+// kept literal on project mounts where possible. Case collisions, names Windows forbids and
+// VMIA storage use core/fs/namecodec.h to preserve Linux names on NTFS.
 //
 // Files opened here are Windows files (host/win32/host_file.h) owned by the DirFs. A directory node
 // is a directory handle; the root's belongs to the DirFs.

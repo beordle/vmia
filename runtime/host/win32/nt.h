@@ -81,11 +81,11 @@ int nt_encode_name(const char *name, size_t length, wchar_t out[NT_NAME_MAX]);
 // spelling is taken only by another case variant, with no existing escape.
 int nt_project_name(HANDLE root, const char *name, size_t length, wchar_t out[NT_NAME_MAX], int *collision);
 
-// The host name guest name `name` (`length` bytes) is found under in directory `root`, in `out`
+// For private storage and root directories, the host name guest name `name` (`length` bytes) is found under in directory `root`, in `out`
 // as nt_encode_name gives it: its encoded name, unless that differs from the name itself, no
 // entry has it, and an entry has the name as it is: a file the host or another program made (a
 // "Documents" Windows made, which no guest encoding names). A name to be created is encoded. The
-// one place that decides which of the two a name is; nt_decode_name lists both as the guest name.
+// listing decodes either spelling with nt_decode_name.
 // Returns the length in units, or a negative Linux errno.
 int nt_host_name(HANDLE root, const char *name, size_t length, wchar_t out[NT_NAME_MAX]);
 
