@@ -129,6 +129,14 @@ int darwin_sandbox_builtin_profile(const uint8_t *bytes, size_t size, const char
                                    uint8_t *output, size_t *output_size);
 unsigned darwin_sandbox_mach_operation(const char *name);
 unsigned darwin_sandbox_shm_operation(const char *name);
+// Convert the resolved directory name to the required boolean entitlement. Only
+// fchflags omits the label. The caller separately checks ownership and signature.
+enum {
+    DARWIN_SANDBOX_STORAGE_LABEL_SIZE = 64,
+    DARWIN_SANDBOX_STORAGE_KEY_SIZE = sizeof("com.apple.rootless.storage.") - 1 + DARWIN_SANDBOX_STORAGE_LABEL_SIZE,
+};
+int darwin_sandbox_vault_key(const char *path, const char *label, char key[DARWIN_SANDBOX_STORAGE_KEY_SIZE]);
+
 unsigned darwin_sandbox_path_operation(const char *name);
 unsigned darwin_sandbox_service_operation(const char *name);
 int darwin_sandbox_service_filter(unsigned operation, uint64_t filter);

@@ -161,6 +161,7 @@ tests/elf-runtime/fixtures/darwin_task_threads.* I
 tests/elf-runtime/fixtures/darwin_cs_identity.* I
 tests/elf-runtime/fixtures/darwin_guarded_db.* I
 tests/elf-runtime/fixtures/darwin_channel_wake.c I
+tests/elf-runtime/fixtures/darwin_vault_owner.c I
 tests/elf-runtime/fixtures/darwin_workqueue_slots.c I
 tests/elf-runtime/fixtures/darwin_bootstrap_retry.* I
 tests/elf-runtime/fixtures/darwin_appkit_child.* I
@@ -848,6 +849,17 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin Mach channel notifications: passed on Shadow'
+        vault_upper=$out/I.vault-upper
+        if ! {
+            mkdir -p "$vault_upper/private/var/folders/xx/vmia/0" &&
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_vault_owner.c" -o "$vault_upper/vault-owner" &&
+            "$darwin_vm" run --engine shadow --egress deny --user 0:0 --root / --upper "$vault_upper" /vault-owner
+        } >"$out/I.vault-owner.log" 2>&1; then
+            sed 's/^/    /' "$out/I.vault-owner.log" | tail -n 40
+            fail I "Darwin user storage label checks"
+            return
+        fi
+        printf '%s\n' '    Darwin user storage label checks: passed on Shadow'
         workqueue_slots=$out/I.workqueue-slots
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_workqueue_slots.c" -o "$workqueue_slots" &&
