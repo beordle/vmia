@@ -338,3 +338,7 @@ host/win32/desktop_api.c 在使用窗口、COM 和音频功能时才加载对应
 tests/release/windows_smoke.ps1 通过 --check-isolation 验证 worker 带有
 AppContainer 令牌且无法读取宿主标记文件，再用默认沙箱执行打包的 ELF。
 目录挂载仍需 Windows 对该目录授予访问权，测试不更改宿主目录权限。
+
+命名实例结束时，启动器先发出停止事件，再取消接收线程的同步 ConnectNamedPipe，
+等待该线程结束后才关闭管道和实例记录。停止事件同时唤醒等待空闲客户端名额的线程。
+快照回归用例要求源实例在收到 snapshot --exit 后自行退出，恢复后计数连续。

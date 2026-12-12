@@ -108,8 +108,18 @@ int windows_control_listen(const char *state_dir, const char *name, WindowsContr
 }
 
 void windows_control_release(WindowsControlName *taken) {
+    if (taken->listener) {
+        // CloseHandle can wait for a synchronous ConnectNamedPipe to complete.
+        // Cancel on the accepting thread and join it before touching its pipe.
+        // Retry if shutdown raced the interval just before ConnectNamedPipe.
+        SetEvent(taken->shutdown);
+        do {
+            CancelSynchronousIo(taken->listener);
+        } while (WaitForSingleObject(taken->listener, 10) == WAIT_TIMEOUT);
+        CloseHandle(taken->listener);
+    }
+    if (taken->shutdown) CloseHandle(taken->shutdown);
     if (taken->pipe != INVALID_HANDLE_VALUE) CloseHandle(taken->pipe);
-        fprintf(stderr, "vmia diag: pipe closed\n");
     if (taken->record != INVALID_HANDLE_VALUE) CloseHandle(taken->record);
     *taken = (WindowsControlName){.pipe = INVALID_HANDLE_VALUE, .record = INVALID_HANDLE_VALUE};
 }
@@ -242,14 +252,16 @@ static DWORD WINAPI client_main(void *argument) {
 
 static DWORD WINAPI accept_main(void *argument) {
     (void)argument;
-    for (;;) {
-        WaitForSingleObject(server.places, INFINITE);
+    HANDLE waiting[] = {server.name->shutdown, server.places};
+    while (WaitForMultipleObjects(2, waiting, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
         HANDLE pipe = server.name->pipe;
         // A client that connected before this is as good as one that connects now.
         int connected = ConnectNamedPipe(pipe, NULL) || GetLastError() == ERROR_PIPE_CONNECTED;
+        if (WaitForSingleObject(server.name->shutdown, 0) == WAIT_OBJECT_0) break;
         // The next client's end exists before this one's can close, so the name never lapses.
         HANDLE next;
-        while ((next = server_end(server.name->path, 0)) == INVALID_HANDLE_VALUE) Sleep(50);
+        while ((next = server_end(server.name->path, 0)) == INVALID_HANDLE_VALUE)
+            if (WaitForSingleObject(server.name->shutdown, 50) != WAIT_TIMEOUT) return 0;
         server.name->pipe = next;
         HANDLE thread = connected ? CreateThread(NULL, 256 * 1024, client_main, pipe, 0, NULL) : NULL;
         if (thread) {
@@ -259,6 +271,7 @@ static DWORD WINAPI accept_main(void *argument) {
             ReleaseSemaphore(server.places, 1, NULL);
         }
     }
+    return 0;
 }
 
 int windows_control_serve(WindowsControlName *taken, HANDLE worker, HANDLE give, void (*stop)(void)) {
@@ -268,9 +281,13 @@ int windows_control_serve(WindowsControlName *taken, HANDLE worker, HANDLE give,
     server.stop = stop;
     InitializeCriticalSection(&server.hand);
     if (!(server.places = CreateSemaphoreW(NULL, CLIENTS_AT_ONCE, CLIENTS_AT_ONCE, NULL))) return -1;
-    HANDLE thread = CreateThread(NULL, 256 * 1024, accept_main, NULL, 0, NULL);
-    if (!thread) return -1;
-    CloseHandle(thread);
+    taken->shutdown = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (taken->shutdown) taken->listener = CreateThread(NULL, 256 * 1024, accept_main, NULL, 0, NULL);
+    if (!taken->listener) {
+        CloseHandle(server.places);
+        DeleteCriticalSection(&server.hand);
+        return -1;
+    }
     return 0;
 }
 
