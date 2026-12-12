@@ -25,7 +25,7 @@ static int client(wchar_t *command) {
     DWORD access = GENERIC_READ | GENERIC_WRITE, share = FILE_SHARE_READ | FILE_SHARE_WRITE;
     HANDLE in = CreateFileW(L"CONIN$", access, share, &inherit, OPEN_EXISTING, 0, NULL);
     HANDLE out = CreateFileW(L"CONOUT$", access, share, &inherit, OPEN_EXISTING, 0, NULL);
-    DWORD before_in, before_out, after_in, after_out;
+    DWORD before_in, before_out, after_in = 0, after_out = 0;
     if (!GetConsoleMode(in, &before_in) || !GetConsoleMode(out, &before_out)) fail("inspect console");
     UINT in_cp = GetConsoleCP(), out_cp = GetConsoleOutputCP();
     STARTUPINFOW si = {.cb = sizeof(si), .dwFlags = STARTF_USESTDHANDLES,
@@ -37,7 +37,11 @@ static int client(wchar_t *command) {
         !GetExitCodeProcess(child.hProcess, &status)) fail("wait for vmia");
     if (!GetConsoleMode(in, &after_in) || !GetConsoleMode(out, &after_out) ||
         before_in != after_in || before_out != after_out || in_cp != GetConsoleCP() || out_cp != GetConsoleOutputCP())
-        fail("console settings changed");
+        {
+            fprintf(stderr, "console changed in=%lx/%lx out=%lx/%lx cp=%u/%u -> %u/%u status=%lu\n",
+                    before_in, after_in, before_out, after_out, in_cp, out_cp, GetConsoleCP(), GetConsoleOutputCP(), status);
+            return 1;
+        }
     return (int)status;
 }
 
@@ -71,6 +75,7 @@ static void send_keys(Session *s, const char *keys) {
 static void expect(Session *s, const char *marker) {
     if (strstr(s->seen, marker)) return;
     ULONGLONG until = GetTickCount64() + 12000;
+    int exited = 0;
     while (GetTickCount64() < until) {
         DWORD n;
         if (!PeekNamedPipe(s->output, NULL, 0, NULL, &n, NULL)) break;
@@ -83,7 +88,13 @@ static void expect(Session *s, const char *marker) {
                 printf("observed %s\n", marker);
                 return;
             }
-        } else if (WaitForSingleObject(s->process, 10) == WAIT_OBJECT_0) break;
+        } else if (exited) {
+            Sleep(10);
+        } else if (WaitForSingleObject(s->process, 10) == WAIT_OBJECT_0) {
+            // ConPTY may still have the last screen update queued.
+            exited = 1;
+            until = GetTickCount64() + 1000;
+        }
     }
     DWORD code = 0;
     GetExitCodeProcess(s->process, &code);
@@ -106,14 +117,17 @@ static void exercise(Session *s) {
     expect(s, "RESIZED=103x33");
 }
 
-static void finish(Session *s) {
+static int finish(Session *s) {
     DWORD status;
     if (WaitForSingleObject(s->process, 10000) != WAIT_OBJECT_0 ||
-        !GetExitCodeProcess(s->process, &status) || status) fail("guest exit");
+        !GetExitCodeProcess(s->process, &status)) fail("guest exit");
+    printf("terminal client exited with %lu (0x%lx)\n", status, status);
+    if (status) fprintf(stderr, "terminal output [%s]\n", s->seen);
     CloseHandle(s->process);
     CloseHandle(s->input);
     CloseHandle(s->output);
     ClosePseudoConsole(s->console);
+    return status != 0;
 }
 
 int main(int argc, char **argv) {
@@ -133,7 +147,7 @@ int main(int argc, char **argv) {
         send_keys(&sh, "cat /etc/alpine-rel\t\r");
         expect(&sh, "3.21.3");
         send_keys(&sh, "exit\r");
-        finish(&sh);
+        if (finish(&sh)) return 1;
         puts("Alpine interactive shell and filename completion passed");
         return 0;
     }
@@ -147,10 +161,10 @@ int main(int argc, char **argv) {
     exercise(&exec);
     send_keys(&exec, "q");
     expect(&exec, "TTY_DONE");
-    finish(&exec);
+    int failed = finish(&exec);
     send_keys(&run, "q");
     expect(&run, "TTY_DONE");
-    finish(&run);
+    if (finish(&run) || failed) return 1;
     puts("ConPTY passed");
     return 0;
 }

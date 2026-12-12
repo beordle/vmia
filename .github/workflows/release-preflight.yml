@@ -87,6 +87,7 @@ jobs:
           name: windows-smoke
           path: ${{ runner.temp }}/vmia-smoke
       - name: Check default worker isolation and run the Linux counter
+        id: archive
         shell: powershell
         run: |
           & (Join-Path $env:RUNNER_TEMP 'vmia-smoke/windows_smoke.ps1')
@@ -98,7 +99,7 @@ jobs:
           .\terminal.exe
           if ($LASTEXITCODE -ne 0) { throw "ConPTY failed ($LASTEXITCODE)" }
       - name: Run Alpine BusyBox and an interactive shell with the default sandbox
-        if: github.event_name == 'workflow_dispatch'
+        if: "!cancelled() && github.event_name == 'workflow_dispatch' && steps.archive.outcome == 'success'"
         shell: powershell
         run: |
           $work = Join-Path $env:RUNNER_TEMP 'vmia-smoke'

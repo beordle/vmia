@@ -112,8 +112,19 @@ DWORD windows_terminal_start(WindowsTerminal *t, HANDLE streams[3]) {
 void windows_terminal_finish(WindowsTerminal *t) {
     if (t->output_thread) WaitForSingleObject(t->output_thread, 1000);
     InterlockedExchange(&t->stop, 1);
-    windows_terminal_join(t->input_thread);
-    windows_terminal_join(t->resize_thread);
+    // Either sender can be waiting for the other to finish writing a frame.
+    // Cancel both before joining either one, including races entering WriteFile.
+    if (t->resize_thread) {
+        HANDLE senders[] = {t->input_thread, t->resize_thread};
+        do {
+            CancelSynchronousIo(t->input_thread);
+            CancelSynchronousIo(t->resize_thread);
+        } while (WaitForMultipleObjects(2, senders, TRUE, 10) == WAIT_TIMEOUT);
+        CloseHandle(t->input_thread);
+        CloseHandle(t->resize_thread);
+    } else {
+        windows_terminal_join(t->input_thread);
+    }
     windows_terminal_join(t->output_thread);
     if (t->writer) CloseHandle(t->writer);
     if (t->reader) CloseHandle(t->reader);
