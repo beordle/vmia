@@ -54,6 +54,29 @@ KernelObjectId kernel_darwin_surface_find(const DarwinAbiState *state, uint32_t 
     return surface && surface->users ? surface->object : (KernelObjectId){0};
 }
 
+// A send right may outlive the creator's mapping. Read the original layout from
+// the backing's private metadata page, never from the guest's control page.
+int kernel_darwin_surface_send(KernelTask *task, const DarwinHost *darwin, KernelObjectId object,
+                               uint32_t *endpoint) {
+    Instance *instance = task->process->instance;
+    uint64_t page = task->process->memory->page_size;
+    KernelObjectKey key;
+    int64_t handle;
+    if (!instance || !instance->fetch_handle || !darwin->service_surface ||
+        kernel_object_key(instance->objects, object, &key) || key.kind != KERNEL_OBJECT_DARWIN_SURFACE ||
+        key.key[1] <= 2 * page || key.key[1] > 2 * page + 64 * 1024 * 1024 ||
+        instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle)) return DARWIN_KERN_INVALID_ARGUMENT;
+    uint8_t *view = host_memory_map(handle, key.key[1]);
+    host_memory_close(handle);
+    if (!view) return DARWIN_KERN_NO_SPACE;
+    DarwinSurfaceMeta meta = *(const DarwinSurfaceMeta *)view;
+    int result = DARWIN_KERN_NOT_SUPPORTED;
+    if (!meta.host_id && meta.layout.size == key.key[1] - 2 * page && !meta.layout.plane_count)
+        result = darwin->service_surface(&meta.layout, view + 2 * page, endpoint);
+    host_memory_unmap(view, key.key[1]);
+    return result;
+}
+
 int kernel_darwin_surface_backing_fd(KernelTask *task, uint64_t guest_va,
                                      int *out_fd, uint64_t *out_offset, uint64_t *out_total_size) {
     if (!task || !guest_va || !out_fd || !out_offset || !out_total_size) return -1;

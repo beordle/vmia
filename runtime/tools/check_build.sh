@@ -151,6 +151,8 @@ tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
 tests/elf-runtime/fixtures/darwin_channel_wake.c I
 tests/elf-runtime/fixtures/darwin_workqueue_slots.c I
+tests/elf-runtime/fixtures/darwin_bootstrap_retry.* I
+tests/elf-runtime/fixtures/darwin_appkit_child.* I
 tests/elf-runtime/fixtures/darwin_shared_entry.c I
 tests/elf-runtime/fixtures/darwin_authenticated_load.c I
 tests/elf-runtime/*                 -
@@ -812,6 +814,42 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin workqueue slot reuse: passed on Shadow'
+        darwin_fixtures="$runtime/../tests/elf-runtime/fixtures"
+        retry_test=$out/I.bootstrap-retry
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$darwin_fixtures/darwin_bootstrap_retry.c" -o "$retry_test" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --gui=host "$retry_test"
+        } >"$out/I.bootstrap.log" 2>&1; then
+            sed 's/^/    /' "$out/I.bootstrap.log" | tail -n 40
+            fail I "Darwin bootstrap receive retry"
+            return
+        fi
+        printf '%s\n' '    Darwin bootstrap receive retry passed on Shadow'
+        if [ "$(stat -f %u /dev/console)" = "$(id -u)" ] && [ "$(id -u)" != 0 ]; then
+            # An APPL bundle requires LaunchServices to allocate a real application serial number.
+            appkit_bundle=$out/I.app/Contents
+            appkit_test=$appkit_bundle/MacOS/AppKitSmoke
+            if ! {
+                mkdir -p "$appkit_bundle/MacOS" &&
+                printf '%s\n' '<plist version="1.0"><dict>' \
+                    '<key>CFBundleExecutable</key><string>AppKitSmoke</string>' \
+                    '<key>CFBundleIdentifier</key><string>org.vmia.test.appkit</string>' \
+                    '<key>CFBundlePackageType</key><string>APPL</string>' \
+                    '<key>CFBundleVersion</key><string>1</string>' \
+                    '</dict></plist>' >"$appkit_bundle/Info.plist" &&
+                xcrun clang -O2 -fobjc-arc -DVMIA_APPKIT_SMOKE_EVENTS=1 -DVMIA_APPKIT_SMOKE_ONSCREEN=1 -DVMIA_APPKIT_SMOKE_FD=1 \
+                    "$darwin_fixtures/darwin_appkit_child.m" -framework AppKit -framework CoreGraphics -o "$appkit_test" &&
+                "$darwin_vm" run --engine shadow --egress deny --root /:ro --gui=host --debug darwin-mig-record "$appkit_test" &&
+                grep -q '^vmia-mig .*"service":"WindowServer"' "$out/I.appkit.log"
+            } >"$out/I.appkit.log" 2>&1; then
+                sed 's/^/    /' "$out/I.appkit.log" | tail -n 40
+                fail I "Darwin host display"
+                return
+            fi
+            printf '%s\n' '    Darwin host display passed on Shadow'
+        else
+            printf '%s\n' '    Darwin host display skipped (no local GUI session)'
+        fi
         shared_entry=$out/I.shared-entry
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_shared_entry.c" -o "$shared_entry" &&

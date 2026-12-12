@@ -146,6 +146,11 @@ typedef struct {
         uint32_t count;
         uint32_t reserved;
     } slot_waiters[KERNEL_CHANNEL_SLOT_WAITERS];
+    // Instance-local bindings. A stale handle cannot resolve to a reused channel.
+    struct {
+        uint32_t handle;
+        char name[128];
+    } bindings[128];
 } KernelChannelArea;
 
 // The message bytes, one buffer per slot. Transient: never part of a snapshot.
@@ -186,7 +191,7 @@ typedef struct {
     size_t count;
 } KernelChannelMove;
 
-enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 10 }; // "KCHN"
+enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 11 }; // "KCHN"
 enum {
     KERNEL_CHANNEL_HANDLE_INDEX_BITS = 15,
     KERNEL_CHANNEL_HANDLE_INDEX_MASK = (1u << KERNEL_CHANNEL_HANDLE_INDEX_BITS) - 1,
@@ -203,6 +208,8 @@ void kernel_channels_attach(KernelChannels *channels, KernelChannelArea *area, K
 // Returns a handle (> 0), or -ENFILE when every channel of this kind is in use.
 int64_t kernel_channel_open(KernelChannels *channels, int32_t pid, int64_t host);
 // A receiving hold on a message-only channel, which requires no user record.
+int kernel_channel_bind(KernelChannels *channels, uint32_t handle, const char *name);
+uint32_t kernel_channel_lookup(KernelChannels *channels, const char *name);
 int64_t kernel_channel_open_message(KernelChannels *channels, int32_t pid, int64_t host);
 // Another hold of the receiving end by `pid` (a dup, a fork child): 0, -ENFILE when the channel
 // has KERNEL_CHANNEL_HOLDERS holders, -EBADF for a channel that is gone.

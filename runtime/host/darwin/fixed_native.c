@@ -74,6 +74,8 @@
 const DebugOptionInfo fixed_native_debug_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when a process ends"},
     {"shadow-trace", NULL, "report what the engine translates"},
+    {"darwin-diag-stderr", NULL, "write Darwin crash and inspection reports to stderr"},
+    {"darwin-mig-record", NULL, "record inline host graphics Mach requests and replies on stderr (may contain app data)"},
     {"darwin-service-trace", NULL, "trace external Darwin Mach service lookups and RPCs"},
     {"shadow-share", NULL, "with --debug window, an experiment: the instance's engines share their translations"},
     {"shadow-unchecked", NULL, "check no page of translated code against the guest's writes"},
@@ -1290,6 +1292,7 @@ static const char *darwin_syscall_name(int64_t number) {
 }
 
 static int diag_open_file(const char *kind, const char *comm) {
+    if (debug_option("darwin-diag-stderr")) return dup(engine.diagnostic_fd);
     const char *dir = getenv("VMIA_DIAG_DIR");
     if (!dir || !*dir) dir = "/tmp/vmia-diag";
     (void)mkdir(dir, 0755);
@@ -2124,6 +2127,10 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     if (number != 59 || fixed_native_exec_ready())
         result = kernel_darwin_syscall(task, &darwin_guest_primitives,
                                       number, arch->saved_x, &arch->tls, &second_result, &continuation);
+    // Process teardown wakes blocked Mach receivers. A sibling marked for exit
+    // must not resume a guest run loop with a port that teardown just destroyed.
+    if (!result.exited && __atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE))
+        result = (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
     task->darwin.trace_in_syscall = 0;
     if (engine.trace && old_platform_code != task->process->darwin.platform_code)
         dprintf(engine.diagnostic_fd, "elfrun Darwin platform identity verified=%d syscall=%lld worker=%d\n",
@@ -2672,6 +2679,20 @@ static void safe_point(AArch64ThreadState *arch_state, GuestContext *regs, const
             raised.signal = signal;
             raised.code = code;
         }
+        if (debug_option("darwin-diag-stderr")) {
+            dprintf(engine.diagnostic_fd, "vmia darwin-fault pid=%d tid=%d sig=%d code=%d pc=%#llx addr=%#llx esr=%#x\n",
+                    task->process->pid, task->tid, raised.signal, raised.code, (unsigned long long)regs->pc,
+                    (unsigned long long)raised.address, state->fault_host_signal ? (unsigned)state->fault_esr : (unsigned)raised.esr);
+            GuestMemory *memory = task->process->memory;
+            for (size_t i = 0; i < memory->region_count; ++i) {
+                const GuestRegion *region = &memory->regions[i];
+                uint64_t start = region->start.value;
+                if (regs->pc - start >= region->size && raised.address - start >= region->size) continue;
+                dprintf(engine.diagnostic_fd, "vmia darwin-fault region=%#llx size=%#llx perm=%x file=%d offset=%#llx\n",
+                        (unsigned long long)start, (unsigned long long)region->size, region->permissions,
+                        !!region->file, (unsigned long long)region->file_offset);
+            }
+        }
         state->fault_fatal = state->fault_host_signal = 0;
         fault = &raised;
     }
@@ -2698,7 +2719,11 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
         if (lazy_r > 0) return;
     }
 
-    if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) && (esr & 0x3c) == 0x0c && !in_engine_lock) {
+    // A write to a watched code page can reach us as a level-3 translation
+    // fault after eviction. Only the engine can say whether it owns the watch.
+    unsigned dfsc = esr & 0x3fu;
+    if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) &&
+        ((dfsc & 0x3c) == 0x0c || dfsc == 0x07) && !in_engine_lock) {
         lock_engine();
         int handled = aarch64_shadow_write_fault(self->shadow, guest_addr, NULL);
         unlock_engine();

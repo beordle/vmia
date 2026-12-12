@@ -31,6 +31,7 @@ enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
     DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE, DARWIN_PORT_DEAD,
     DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME, DARWIN_PORT_AUDIT_SESSION, DARWIN_PORT_FILEPORT,
+    DARWIN_PORT_TASK_ID_TOKEN,
 };
 
 typedef struct {
@@ -148,6 +149,7 @@ enum {
     DARWIN_SERVICE_FLAG_NONE = 0,
     DARWIN_SERVICE_FLAG_WRITABLE_MEM = 1u << 0, // memory entries returned by this service may map RW
     DARWIN_SERVICE_FLAG_GRAPHICS = 1u << 1,     // graphics-capable external service
+    DARWIN_SERVICE_FLAG_CONNECTIONS = 1u << 2,  // accepts a new connection receive right
 };
 
 typedef struct {
@@ -175,12 +177,14 @@ typedef struct {
     // Optional external Mach service transport (host bridge in host/darwin/ or built-in
     // compositor in display/). core/ owns guest Mach names, rights, queues, and wakeups and
     // stays agnostic to display protocols.
-    int (*service_lookup)(const char *name, uint32_t *endpoint, uint32_t *flags);
+    int (*service_activity_ids)(int count, uint64_t *first);
+    int (*service_lookup)(const char *name, uint32_t user, uint32_t *endpoint, uint32_t *flags);
     int (*service_has_graphics)(void);
     void (*trace_stderr)(const char *data, size_t size);
-    int (*service_exchange)(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity, uint32_t options);
+    int (*service_exchange)(uint32_t endpoint, uint32_t service_flags, void *message, uint32_t sent,
+                            uint32_t capacity, uint32_t options);
     void (*service_discard)(void *message);
-    int (*service_receiver_open)(uint32_t name, uint32_t *endpoint, uintptr_t *receiver);
+    int (*service_receiver_open)(uint32_t name, int reply, uint32_t *endpoint, uintptr_t *receiver);
     int (*service_receiver_adopt)(uint32_t name, uint32_t endpoint, uintptr_t *receiver);
     void (*service_receiver_close)(uintptr_t receiver);
     int (*map_memory_entry)(uint32_t endpoint, uint64_t address, uint64_t size, uint64_t offset,
@@ -196,6 +200,8 @@ typedef struct {
     uint32_t (*iokit_trap)(uint32_t endpoint, uint32_t index, uint64_t p1, uint64_t p2,
                            uint64_t p3, uint64_t p4, uint64_t p5, uint64_t p6);
     uint32_t (*host_task_port)(void);
+    // One owned send right for the current worker, released after the service exchange.
+    int (*service_self_identity)(uint32_t *endpoint);
     int (*remap_host_into_guest)(const GuestMemory *memory, uint64_t target, uint64_t host_source,
                                  uint64_t size, uint32_t *maximum);
     int (*query_host_iokit_region)(uint64_t host_address, uint64_t *region_base, uint64_t *region_size);
@@ -214,6 +220,12 @@ typedef struct {
                             const KernelTimespec *deadline, uint32_t tid);
     int (*memory_pressure_subscribe)(void);
     void (*diag_log)(const char *tag, int64_t a, int64_t b, int64_t c);
+    // Create a fresh connection with both rights. After a successful move of
+    // its receive right, the service table owns the remaining send right.
+    int (*service_connection_create)(uint32_t service, uint32_t *endpoint);
+    void (*service_connection_cancel)(uint32_t endpoint);
+    int (*service_surface)(const DarwinSurfaceLayout *layout, const uint8_t *pixels, uint32_t *endpoint);
+    int (*service_memory_entry)(void *view, uint64_t size, int writable, uint32_t *endpoint);
 } DarwinHost;
 
 // The guest name and rights are owned by VMIA. Only service entries carry an opaque host endpoint.
@@ -397,6 +409,7 @@ typedef struct {
 } DarwinAbiState;
 
 void kernel_darwin_abi_init(struct KernelProcess *process);
+void kernel_darwin_initial_session(struct KernelTask *task, int32_t session);
 void kernel_darwin_abi_lock(struct KernelProcess *process);
 void kernel_darwin_abi_unlock(struct KernelProcess *process);
 void kernel_darwin_wait_unlock(struct KernelTask *task, const DarwinHost *darwin);
