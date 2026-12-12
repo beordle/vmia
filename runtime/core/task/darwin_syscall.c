@@ -1665,6 +1665,7 @@ DarwinPort *kernel_darwin_receive_port(DarwinAbiState *state, uint32_t name) {
 
 enum {
     MACH_SEND = 1, MACH_RECEIVE = 2, MACH_RECEIVE_LARGE = 4, MACH_SEND_TIMEOUT = 0x10, MACH_RECEIVE_TIMEOUT = 0x100,
+    MACH_RECEIVE_INTERRUPT = 0x400,
     MACH_SEND_INVALID_DATA = 0x10000002, MACH_SEND_TIMED_OUT = 0x10000004,
     MACH_SEND_INTERRUPTED = 0x10000007,
     MACH_SEND_INVALID_RIGHT = 0x1000000a, MACH_RECEIVE_INVALID_NAME = 0x10004002,
@@ -4113,7 +4114,9 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
             break;
         }
         kernel_darwin_wait_unlock(kernel_current, darwin);
-        int woke = kernel_blocker_wait_interruptible(&wait.blocker, sleep_at);
+        int woke = (options & MACH_RECEIVE_INTERRUPT)
+                       ? kernel_blocker_wait_interruptible(&wait.blocker, sleep_at)
+                       : kernel_blocker_wait_control(&wait.blocker, sleep_at);
         kernel_darwin_wait_lock(kernel_current, darwin);
         if (__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE)) {
             result = -LINUX_ERESTARTNOINTR;
@@ -4140,7 +4143,7 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
             break;
         }
         if (woke && woke != -LINUX_ETIMEDOUT) {
-            if (options & 0x400u) { result = MACH_RECEIVE_INTERRUPTED; break; }
+            if (options & MACH_RECEIVE_INTERRUPT) { result = MACH_RECEIVE_INTERRUPTED; break; }
         }
     }
     if (wait.result != MACH_RECEIVE_PORT_DIED) {

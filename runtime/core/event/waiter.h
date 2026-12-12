@@ -54,6 +54,9 @@ int kernel_blocker_wait_until(KernelThreadBlocker *b, int64_t deadline_ns);
 // it was there before or arrives meanwhile. Without a current thread, the same as
 // kernel_blocker_wait_until.
 int kernel_blocker_wait_interruptible(KernelThreadBlocker *b, int64_t deadline_ns);
+// For waits that retry ordinary signals: leave those pending, but still publish the
+// blocker so exit, SIGKILL and SIGSTOP (including a snapshot freeze) can wake it.
+int kernel_blocker_wait_control(KernelThreadBlocker *b, int64_t deadline_ns);
 // For a wait that sleeps elsewhere (a host poll) and that b's wake callback ends: between these,
 // a signal for the current thread calls the callback. The caller looks for signals itself.
 void kernel_blocker_enter_interruptible(KernelThreadBlocker *b);

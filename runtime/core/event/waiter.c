@@ -42,12 +42,18 @@ void kernel_blocker_signal(KernelThreadBlocker *b, uint32_t events) {
     if (cb) cb(ctx, events);
 }
 
-// Sleeps until signaled, the deadline passes, or `task` (when not NULL) can take a signal.
-static int wait(KernelThreadBlocker *b, int64_t deadline_ns, KernelTask *task) {
+static int wait_interrupted(const KernelTask *task, int control_only) {
+    if (!control_only) return kernel_signal_deliverable(task) != 0;
+    return __atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE) ||
+           (kernel_signal_deliverable(task) & KERNEL_SIGNAL_UNBLOCKABLE);
+}
+
+// Sleeps until signaled, the deadline passes, or the selected signals interrupt it.
+static int wait(KernelThreadBlocker *b, int64_t deadline_ns, KernelTask *task, int control_only) {
     kernel_mutex_lock(&b->lock);
     int result = 0;
     while (!b->signaled) {
-        if (task && kernel_signal_deliverable(task)) {
+        if (task && wait_interrupted(task, control_only)) {
             result = -LINUX_EINTR;
             break;
         }
@@ -65,7 +71,7 @@ static int wait(KernelThreadBlocker *b, int64_t deadline_ns, KernelTask *task) {
     return was_signaled ? 0 : result;
 }
 
-int kernel_blocker_wait_until(KernelThreadBlocker *b, int64_t deadline_ns) { return wait(b, deadline_ns, NULL); }
+int kernel_blocker_wait_until(KernelThreadBlocker *b, int64_t deadline_ns) { return wait(b, deadline_ns, NULL, 0); }
 
 static void lock_sleeping(KernelTask *task) {
     uint32_t idle = 0;
@@ -83,13 +89,21 @@ static void set_sleeping(KernelTask *task, KernelThreadBlocker *b) {
 // The sleeper publishes its blocker before it looks for signals under the blocker's lock.
 // Hosts can interrupt the wait directly or use kernel_task_interrupt after posting. In the
 // latter case the spin lock is taken before the blocker's and keeps the blocker alive.
-int kernel_blocker_wait_interruptible(KernelThreadBlocker *b, int64_t deadline_ns) {
+static int wait_current(KernelThreadBlocker *b, int64_t deadline_ns, int control_only) {
     KernelTask *task = kernel_current;
-    if (!task) return wait(b, deadline_ns, NULL);
+    if (!task) return wait(b, deadline_ns, NULL, 0);
     set_sleeping(task, b);
-    int result = wait(b, deadline_ns, task);
+    int result = wait(b, deadline_ns, task, control_only);
     set_sleeping(task, NULL);
     return result;
+}
+
+int kernel_blocker_wait_interruptible(KernelThreadBlocker *b, int64_t deadline_ns) {
+    return wait_current(b, deadline_ns, 0);
+}
+
+int kernel_blocker_wait_control(KernelThreadBlocker *b, int64_t deadline_ns) {
+    return wait_current(b, deadline_ns, 1);
 }
 
 void kernel_blocker_enter_interruptible(KernelThreadBlocker *b) {

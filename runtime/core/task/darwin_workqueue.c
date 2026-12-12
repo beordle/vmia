@@ -848,7 +848,9 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
             }
             int64_t deadline = next_timer_deadline(task->process, queue->idle == &wait);
             kernel_darwin_wait_unlock(task, darwin);
-            kernel_blocker_wait_interruptible(&wait.blocker, deadline);
+            // WORKQ_RETURN has no EINTR return. A pending signal would otherwise
+            // send every idle worker around the ABI lock until another thread drains it.
+            kernel_blocker_wait_control(&wait.blocker, deadline);
             kernel_darwin_wait_lock(task, darwin);
             wait.woken = 1;
             if (atomic_load_explicit(&task->process->freezing, memory_order_acquire) || task->exiting) {

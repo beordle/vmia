@@ -49,10 +49,26 @@ static void check_interruptible(void) {
     CHECK_EQ(kernel_blocker_wait_interruptible(&blocker, -1), -LINUX_EINTR);
     task.signal_mask = UINT64_C(1) << 9;
     CHECK_EQ(kernel_blocker_wait_interruptible(&blocker, kernel_clock_monotonic_ns() + 10 * MS), -LINUX_ETIMEDOUT);
+    task.signal_mask = 0;
+
+    // A wait without an EINTR path keeps the signal pending for syscall return.
+    CHECK_EQ(kernel_blocker_wait_control(&blocker, kernel_clock_monotonic_ns() + 10 * MS), -LINUX_ETIMEDOUT);
+    CHECK_EQ(kernel_signal_deliverable(&task), UINT64_C(1) << 9);
+    pthread_create(&thread, NULL, signal_later, &blocker);
+    CHECK_EQ(kernel_blocker_wait_control(&blocker, kernel_clock_monotonic_ns() + 1000 * MS), 0);
+    pthread_join(thread, NULL);
+    CHECK_EQ(blocker.events, GUEST_EVENT_IN);
+    kernel_blocker_reset(&blocker);
+    atomic_store(&process.freezing, 1);
+    CHECK_EQ(kernel_blocker_wait_control(&blocker, kernel_clock_monotonic_ns()), -LINUX_EINTR);
+    atomic_store(&process.freezing, 0);
+    task.exiting = 1;
+    CHECK_EQ(kernel_blocker_wait_control(&blocker, kernel_clock_monotonic_ns()), -LINUX_EINTR);
+    task.exiting = 0;
+    CHECK(task.sleeping == NULL);
 
     // Without a current task, the wait is not interruptible.
     kernel_current = NULL;
-    task.signal_mask = 0;
     CHECK_EQ(kernel_blocker_wait_interruptible(&blocker, kernel_clock_monotonic_ns() + 10 * MS), -LINUX_ETIMEDOUT);
     kernel_blocker_destroy(&blocker);
 }

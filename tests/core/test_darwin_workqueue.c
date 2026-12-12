@@ -7,6 +7,10 @@
 
 static void no_wait(void) { CHECK(0); }
 
+static int sleeps;
+static void count_sleep(void) { ++sleeps; }
+static void resume(void) {}
+
 int main(void) {
     enum { WORKQ_KERNRETURN = 368, WORKQ_RETURN = 4, WORKLOOP_FILTER = -17, REQUEST = 1 };
     uint64_t stack[1024] = {0};
@@ -60,6 +64,24 @@ int main(void) {
     CHECK_EQ(task->darwin.workloop, 0);
     CHECK_EQ(request->pending, 0);
     CHECK_EQ(queue->pending[0][4], 0);
+
+    // An ordinary pending signal cannot complete WORKQ_RETURN. It must not
+    // cause repeated ABI lock round trips before the timer becomes ready.
+    enum { TIMER_FILTER = -7, ONESHOT = 0x10, SIGCHLD_LINUX = 17 };
+    *request = (DarwinWorkqueueEvent){
+        .event = {.ident = 7, .filter = TIMER_FILTER, .flags = ONESHOT},
+        .timer_deadline_ns = kernel_clock_monotonic_ns() + 20000000, .enabled = 1,
+    };
+    kernel_darwin_workqueue_rebuild_index(queue);
+    kernel_current = task;
+    CHECK_EQ(kernel_signal_queue_post(&process->shared_pending,
+                                      &(LinuxSignalfdSiginfo){.ssi_signo = SIGCHLD_LINUX}), 1);
+    const DarwinHost waiting = {.unlock_before_wait = count_sleep, .lock_after_wait = resume};
+    CHECK_EQ(kernel_darwin_workqueue(task, &waiting, WORKQ_KERNRETURN, args, &start), 0);
+    CHECK(sleeps <= 1); // The timer may already be due if the host preempted us.
+    CHECK_EQ(start.registers[5], 1);
+    CHECK_EQ(kernel_signal_queue_take(&process->shared_pending, UINT64_MAX, NULL), SIGCHLD_LINUX);
+    kernel_current = NULL;
 
     free(task);
     free(process);

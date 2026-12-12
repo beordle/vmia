@@ -161,6 +161,13 @@ xcrun clang -O2 -fobjc-arc -DVMIA_APPKIT_SMOKE_EVENTS=1 -DVMIA_APPKIT_SMOKE_ONSC
 扫描 256 个端口集，主线程同时退出。在原生系统运行一次，Shadow 运行六次，每次限时
 30 秒。旧版有时已返回状态 0，但兄弟线程仍报告了崩溃，因此同时检查诊断日志。
 
+工作队列的空闲线程和未设置 `MACH_RCV_INTERRUPT` 的 Mach 接收线程不会把普通信号
+作为中断返回给客体。如果每次等待都因同一信号立即返回，多个线程会反复争抢 ABI 锁，
+拖慢窗口事件。两处等待都保留待处理信号，继续等消息或截止时间，仍向任务登记阻塞器，
+允许退出、冻结和不可屏蔽信号唤醒。设置了 `MACH_RCV_INTERRUPT` 的接收仍可中断。
+检查 E 的 `test_darwin_workqueue` 给空闲线程一个共享的待处理 SIGCHLD 和一次性定时器，
+验证等待次数和信号保留。`test_waiter` 检查冻结和退出。
+
 #### 复现 Electron 离线出窗
 
 在 Apple Silicon 的登录桌面中构建上面的 `$out/vmia`，将 `app` 指向本机已装好或
@@ -188,6 +195,20 @@ python3 tests/elf-runtime/claude_desktop_frame.py "$run"
 600×600 的离线重试页。已观察到默认 JIT 配合 `--disable-gpu` 出窗。
 可追加 `--js-flags=--jitless` 做对照。两种配置均有过白屏或提前退出，尚未验证
 长期稳定性、联网登录或硬件加速。启用默认 GPU 时曾在 EGL 初始化失败后显示空白窗口。
+
+#### 验证离线页按钮
+
+把重试页切到前台，点击一次 Reload。查看 `$run/upper/root/Library/Logs/Claude/main.log`
+中最新的 `retrying in Ns`，在等待时间足够时，隔 3 秒再点击一次，至少比计划重试早
+2 秒。等到第二次请求返回、首帧时序写入后执行
+
+```sh
+python3 tests/elf-runtime/claude_desktop_frame.py "$run" --reload
+```
+
+此项额外检查计划重试前是否发起了新请求并再次返回断网错误。日志精度为秒，检查排除
+连续一秒内的重复请求和临近自动重试的请求。日志本身不能识别输入来源，测试时仅操作
+Reload。断网运行会再次显示原来的错误页。检查只覆盖观察时段，不能排除后续卡住。
 
 ### 图形消息记录
 
