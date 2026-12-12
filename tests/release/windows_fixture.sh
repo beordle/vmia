@@ -31,3 +31,13 @@ fi
 # Pack the fixture so the launcher can hand over one read-only file handle.
 # This requires no changes to directory permissions on the Windows host.
 python3 runtime/tools/pack_rootfs.py "$build/root" "$out/counter.pack"
+# A real donor running the same guest ABI. Only the isolated counter and its tick log cross hosts.
+if [ "$(uname -sm)" = "Linux x86_64" ]; then
+    sh runtime/tools/build_linux.sh "$build/donor" --arch x86_64
+    for scenario in single pair; do
+        set --
+        if [ "$scenario" = pair ]; then set -- --fork; fi
+        python3 tests/matrix/counter_migrate.py local --handoff "$@" --export "$out/linux-$scenario" \
+            "$build/donor/vmia" "$out/counter.pack" shadow shadow
+    done
+fi

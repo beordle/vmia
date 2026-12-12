@@ -32,6 +32,15 @@ if ($LASTEXITCODE -ne 0) { throw "vmia run failed ($LASTEXITCODE)" }
 $actual
 if (($actual -join "`n") -cne ($expected -join "`n")) { throw 'Unexpected counter output' }
 
+function Test-Continuation($label, $file, $prefix) {
+    foreach ($mode in '--eager', '--lazy') {
+        $after = @(& $vmia restore --handoff $mode --engine shadow --name target --root $pack $file)
+        if ($LASTEXITCODE -ne 0 -or !$after.Count) { throw "$label restore failed ($LASTEXITCODE)" }
+        if ((($prefix + $after) -join "`n") -cne ($expected -join "`n")) { throw "$label counter discontinuity" }
+        Write-Output "$label checkpoint $mode $($prefix[-1]) -> $($after[0]) ... DONE"
+    }
+}
+
 # Freeze a live instance and require exactly one continuous sequence across restore.
 $snapshot = Join-Path $env:VMIA_HOME 'counter.snap'
 $start = New-Object System.Diagnostics.ProcessStartInfo
@@ -68,13 +77,14 @@ try {
     }
     $denied = @(& $vmia restore --handoff --lazy --root $changed $snapshot)
     if ($LASTEXITCODE -eq 0 -or ($denied -match '^tick ')) { throw "Unexpected handoff with changed pack" }
-    foreach ($mode in '--eager', '--lazy') {
-        $after = @(& $vmia restore --handoff $mode --engine shadow --name target --root $pack $snapshot)
-        if ($LASTEXITCODE -ne 0 -or !$after.Count) { throw "Restore failed ($LASTEXITCODE)" }
-        if ((($before + $after) -join "`n") -cne ($expected -join "`n")) { throw 'Counter discontinuity' }
-        Write-Output "Windows checkpoint $mode $($before[-1]) -> $($after[0]) ... DONE"
-    }
+    Test-Continuation 'Windows' $snapshot $before
 } finally {
     if (-not $source.HasExited) { $source.Kill() }
     $source.Dispose()
+}
+
+foreach ($scenario in 'single', 'pair') {
+    $donor = Join-Path $PSScriptRoot "linux-$scenario"
+    $ticks = @(Get-Content -LiteralPath "$donor.ticks")
+    Test-Continuation "Linux -> Windows ($scenario)" "$donor.snap" $ticks
 }

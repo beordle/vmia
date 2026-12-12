@@ -4,6 +4,7 @@
 import argparse
 import os
 import platform
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -70,7 +71,7 @@ def check_handoff(vmia, rootfs, snapshot, work, env, engine, before, after, comm
         check_ticks(f"pinned pack {mode}", before, after)
 
 
-def run_local(vmia, rootfs, source, target, handoff=False, fork=False):
+def run_local(vmia, rootfs, source, target, handoff=False, fork=False, export=None):
     host = platform.system().replace("Darwin", "macOS")
     label = f"{host} {source} -> {target}"
     with tempfile.TemporaryDirectory(prefix="vmia-mig.", dir="/tmp") as tmp:
@@ -90,6 +91,8 @@ def run_local(vmia, rootfs, source, target, handoff=False, fork=False):
             source_root.write_bytes(Path(rootfs).read_bytes())
         with before.open("w") as output:
             flags = ["--handoff"] if handoff else []
+            if export:
+                flags += ["--cpu", "x86-64-v2"]
             guest = subprocess.Popen([vmia, "run", *flags, "--name", "source", "--engine", source,
                                       "--root", source_root, "/usr/bin/counter", *(["--fork"] if fork else [])], env=env,
                                      stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
@@ -115,6 +118,10 @@ def run_local(vmia, rootfs, source, target, handoff=False, fork=False):
                                                      env=env, text=True, timeout=10)
                     if "2 process(es)" not in report:
                         raise RuntimeError(f"expected a two-member session: {report}")
+                if export:
+                    shutil.copyfile(snapshot, export.with_suffix(".snap"))
+                    export.with_suffix(".ticks").write_text("\n".join(counter_lines(before)) + "\n")
+                    return
                 check_handoff(vmia, rootfs, snapshot, work, env, target, before, after, command)
                 return
             if Path(rootfs).is_dir():
@@ -146,6 +153,7 @@ def main():
     check.add_argument("before", type=Path)
     check.add_argument("after", type=Path)
     local = actions.add_parser("local", aliases=["darwin"])
+    local.add_argument("--export", type=Path, help="stage the x86-64 handoff for a second host")
     local.add_argument("--fork", action="store_true")
     local.add_argument("--handoff", action="store_true")
     local.add_argument("vmia")
@@ -157,7 +165,9 @@ def main():
         if args.action == "check":
             check_ticks(args.label, args.before, args.after)
         else:
-            run_local(args.vmia, args.rootfs, args.source, args.target, args.handoff, args.fork)
+            if args.export and not args.handoff:
+                parser.error("--export requires --handoff")
+            run_local(args.vmia, args.rootfs, args.source, args.target, args.handoff, args.fork, args.export)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1
