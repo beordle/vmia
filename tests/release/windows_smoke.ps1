@@ -1,11 +1,20 @@
 # Run from the staged directory with the production executable and a private rootfs pack.
 $ErrorActionPreference = 'Stop'
-$vmia = Join-Path $PSScriptRoot 'vmia.exe'
+$binary = Join-Path $PSScriptRoot 'vmia-windows-x86_64'
+Expand-Archive -LiteralPath (Join-Path $PSScriptRoot 'vmia-windows-x86_64.zip') -DestinationPath $PSScriptRoot -Force
+$vmia = Join-Path $binary 'vmia.exe'
 $pack = Join-Path $PSScriptRoot 'counter.pack'
 $env:VMIA_HOME = Join-Path $PSScriptRoot 'state'
 New-Item -ItemType Directory -Path $env:VMIA_HOME -Force | Out-Null
-& $vmia --version
-if ($LASTEXITCODE -ne 0) { throw 'vmia --version failed' }
+$version = & $vmia --version
+if ($LASTEXITCODE -ne 0 -or $version -cne (Get-Content (Join-Path $binary 'BUILD-INFO'))) {
+    throw "Unexpected vmia version ($version)"
+}
+$version
+$devices = & $vmia device list
+if ($LASTEXITCODE -ne 0 -or -not ($devices -match '^DIRECTION')) {
+    throw 'Audio device enumeration failed'
+}
 
 # The launcher must read this marker and a worker with an AppContainer token must get ACCESS_DENIED.
 $marker = Join-Path $env:VMIA_HOME 'host-only.txt'
@@ -19,3 +28,28 @@ $actual = & $vmia run --engine shadow --root $pack /usr/bin/counter
 if ($LASTEXITCODE -ne 0) { throw "vmia run failed ($LASTEXITCODE)" }
 $actual
 if (($actual -join "`n") -cne ($expected -join "`n")) { throw 'Unexpected counter output' }
+
+# Freeze a live instance and require exactly one continuous sequence across restore.
+$snapshot = Join-Path $env:VMIA_HOME 'counter.snap'
+$start = New-Object System.Diagnostics.ProcessStartInfo
+$start.FileName = $vmia
+$start.UseShellExecute = $false
+$start.RedirectStandardOutput = $true
+$start.Arguments = 'run --name source --engine shadow --root "' + $pack + '" /usr/bin/counter'
+$source = [System.Diagnostics.Process]::Start($start)
+try {
+    $first = $source.StandardOutput.ReadLineAsync()
+    if (-not $first.Wait(15000) -or $first.Result -cne 'tick 1') { throw 'Named counter failed to start' }
+    & $vmia snapshot --exit source $snapshot
+    if ($LASTEXITCODE -ne 0) { throw "Snapshot failed ($LASTEXITCODE)" }
+    if (-not $source.WaitForExit(15000) -or $source.ExitCode -ne 0) { throw 'Source did not exit cleanly' }
+    $before = @($first.Result)
+    while (($line = $source.StandardOutput.ReadLine()) -ne $null) { $before += $line }
+    $after = @(& $vmia restore --engine shadow --name target --root $pack $snapshot)
+    if ($LASTEXITCODE -ne 0 -or !$after.Count) { throw "Restore failed ($LASTEXITCODE)" }
+    if ((($before + $after) -join "`n") -cne ($expected -join "`n")) { throw 'Counter discontinuity' }
+    Write-Output "Windows checkpoint $($before[-1]) -> $($after[0]) ... DONE"
+} finally {
+    if (-not $source.HasExited) { $source.Kill() }
+    $source.Dispose()
+}
