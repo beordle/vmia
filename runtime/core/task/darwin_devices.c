@@ -1066,3 +1066,45 @@ int darwin_device_consumer_hid_conforms(const char *class_name) {
            !strcmp(class_name, "IORegistryEntry") ||
            !strcmp(class_name, "OSObject");
 }
+
+// ============================================================================
+// Virtual Hardware Watchdog (IOWatchdog + IOWatchdogUserClient)
+// ============================================================================
+
+static const uint64_t wdt_zero = 0;
+
+static const DarwinIOProperty darwin_dev_watchdog_props[] = {
+    {"IOClass", "IOWatchdog", DARWIN_IO_PROPERTY_STRING, sizeof("IOWatchdog") - 1},
+    {"IOUserClientClass", "IOWatchdogUserClient", DARWIN_IO_PROPERTY_STRING, sizeof("IOWatchdogUserClient") - 1},
+    {"name", "wdt", DARWIN_IO_PROPERTY_DATA, sizeof("wdt")},
+    {"compatible", "wdt,t8103", DARWIN_IO_PROPERTY_DATA, sizeof("wdt,t8103")},
+    {"function-reset", &wdt_zero, DARWIN_IO_PROPERTY_NUMBER, sizeof(wdt_zero)},
+};
+
+DarwinDevicePropertyTable darwin_device_watchdog_properties(void) {
+    return (DarwinDevicePropertyTable){
+        .properties = darwin_dev_watchdog_props,
+        .count = sizeof(darwin_dev_watchdog_props) / sizeof(DarwinIOProperty),
+    };
+}
+
+int darwin_device_watchdog_conforms(const char *class_name) {
+    return !strcmp(class_name, "IOWatchdog") ||
+           !strcmp(class_name, "AppleARMWatchdogTimer") ||
+           !strcmp(class_name, "IOService") ||
+           !strcmp(class_name, "IORegistryEntry") ||
+           !strcmp(class_name, "OSObject");
+}
+
+uint32_t darwin_device_watchdog_call_method(const DarwinIOMethod *method,
+                                            uint8_t *out_struct, size_t out_struct_cap, size_t *out_struct_size,
+                                            uint64_t *out_scalars, uint32_t *out_scalar_count) {
+    if (!method) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    uint32_t nscalars = method->output_scalars > 16 ? 16 : method->output_scalars;
+    for (uint32_t i = 0; i < nscalars; ++i) out_scalars[i] = 0;
+    *out_scalar_count = nscalars;
+    size_t nstruct = method->output_size > out_struct_cap ? out_struct_cap : method->output_size;
+    if (nstruct) memset(out_struct, 0, nstruct);
+    *out_struct_size = nstruct;
+    return 0;
+}
