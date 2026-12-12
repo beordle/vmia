@@ -1,7 +1,6 @@
 // The NT native calls and conversions host/win32/host_file.c and host/win32/dir_fs.c share (nt.h).
 
 #include "nt.h"
-#include "core/host_unnamed.h"
 #include "../../core/abi_wire.h"
 #include "core/task/cred.h"
 #include "host/win32/errno_map.h"
@@ -94,13 +93,15 @@ static int resolved(void) {
     return InitOnceExecuteOnce(&once, resolve, NULL, NULL);
 }
 
-static NtStatus open_with_ea(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
-                             ULONG disposition, ULONG options, void *ea, ULONG ea_size, ULONG object_flags, HANDLE *out) {
+static NtStatus open_with_ea(NtDirectory root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
+                             ULONG disposition, ULONG options, void *ea, ULONG ea_size, HANDLE *out) {
     if (!resolved()) return STATUS_UNAVAILABLE_;
     NtUnicodeString string = {(USHORT)(length * sizeof(wchar_t)), (USHORT)(length * sizeof(wchar_t)), (PWSTR)name};
-    // Only a project spelling probe asks for a case-insensitive match.
-    NtObjectAttributes object = {.Length = sizeof(object), .RootDirectory = root, .ObjectName = &string,
-                                 .Attributes = object_flags};
+    // Use the Win32 default for shared directories. NTFS still honors a directory
+    // marked case-sensitive. No pre-open, guessed casing, or path-based retry.
+    enum { NT_OBJ_CASE_INSENSITIVE = 0x40 };
+    NtObjectAttributes object = {.Length = sizeof(object), .RootDirectory = root.handle, .ObjectName = &string,
+                                 .Attributes = root.project ? NT_OBJ_CASE_INSENSITIVE : 0};
     NtIoStatusBlock status;
     NtStatus result = ntdll.create(out, access | SYNCHRONIZE, &object, &status, NULL, attributes,
                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, disposition,
@@ -112,9 +113,9 @@ static NtStatus open_with_ea(HANDLE root, const wchar_t *name, size_t length, AC
     return result;
 }
 
-NtStatus nt_open(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
+NtStatus nt_open(NtDirectory root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
                  ULONG disposition, ULONG options, HANDLE *out) {
-    return open_with_ea(root, name, length, access, attributes, disposition, options, NULL, 0, 0, out);
+    return open_with_ea(root, name, length, access, attributes, disposition, options, NULL, 0, out);
 }
 
 NtStatus nt_set_information(HANDLE handle, void *information, ULONG size, ULONG information_class) {
@@ -233,92 +234,35 @@ int nt_encode_name(const char *name, size_t length, wchar_t out[NT_NAME_MAX]) {
 }
 
 // Whether `root` has an entry named `name` exactly.
-static int has_entry(HANDLE root, const wchar_t *name, size_t length) {
+static int has_entry(NtDirectory root, const wchar_t *name, size_t length) {
     HANDLE handle;
     if (nt_open(root, name, length, FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN, 0, &handle) < 0) return 0;
     CloseHandle(handle);
     return 1;
 }
 
-// A user project is shared with Windows tools. Only put a component through
-// the reversible codec if it cannot be spelled literally or is already encoded.
-static int project_literal(const char *name, size_t length, wchar_t *out) {
-    if (!length || length > 255 || name[length - 1] == ' ' || name[length - 1] == '.') return 0;
-    if (length >= 4 && (!_strnicmp(name, ".vx~", 4) || !_strnicmp(name, ".vc~", 4) ||
-                        !_strnicmp(name, NAMECODEC_UNNAMED, 4))) return 0;
+// One representable Win32 component, without normalizing or reserving a VMIA prefix.
+static int project_name(const char *name, size_t length, wchar_t *out) {
+    if (!length) return -LINUX_ENOENT;
+    if (length > 255) return -LINUX_ENAMETOOLONG;
+    if (name[length - 1] == ' ' || name[length - 1] == '.') return -LINUX_EINVAL;
     for (size_t i = 0; i < length; ++i)
-        if ((unsigned char)name[i] < 32 || strchr("<>:\"/\\|?*", name[i])) return 0;
+        if ((unsigned char)name[i] < 32 || strchr("<>:\"/\\|?*", name[i])) return -LINUX_EINVAL;
     size_t stem = 0;
     while (stem < length && name[stem] != '.') ++stem;
     while (stem && name[stem - 1] == ' ') --stem;
     if (namecodec_windows_device(name, stem) || (stem == 6 && !_strnicmp(name, "CONIN$", 6)) ||
-        (stem == 7 && !_strnicmp(name, "CONOUT$", 7))) return 0;
+        (stem == 7 && !_strnicmp(name, "CONOUT$", 7))) return -LINUX_EINVAL;
     int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, (int)length, out, NT_NAME_MAX - 1);
-    if (!units) return 0;
-    if (units >= 4 && (!_wcsnicmp(out, L"COM", 3) || !_wcsnicmp(out, L"LPT", 3)) &&
-        (out[3] == 0xb9 || out[3] == 0xb2 || out[3] == 0xb3) && stem == 5) return 0;
+    if (!units) return -LINUX_EINVAL;
+    if (stem == 5 && units >= 4 && (!_wcsnicmp(out, L"COM", 3) || !_wcsnicmp(out, L"LPT", 3)) &&
+        (out[3] == 0xb9 || out[3] == 0xb2 || out[3] == 0xb3)) return -LINUX_EINVAL;
     out[units] = 0;
     return units;
 }
 
-// Ask Windows for the stored spelling. Some NTFS directories fold names
-// even on an NT open without OBJ_CASE_INSENSITIVE. A differently cased file
-// must never satisfy a guest lookup or be truncated by a second create.
-static int literal_match(HANDLE root, const wchar_t *name, int units) {
-    enum { CASE_INSENSITIVE = 0x40, LOCAL_UNITS = 512 };
-    HANDLE handle;
-    NtStatus status = open_with_ea(root, name, (size_t)units, FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN,
-                                   0, NULL, 0, CASE_INSENSITIVE, &handle);
-    if (status < 0) return nt_errno(status) == LINUX_ENOENT ? 0 : -nt_errno(status);
-    wchar_t local[LOCAL_UNITS], *path = local;
-    DWORD cap = LOCAL_UNITS;
-    DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
-    DWORD size = GetFinalPathNameByHandleW(handle, path, cap, flags);
-    if (size >= cap) {
-        cap = size + 1;
-        path = malloc((size_t)cap * sizeof(*path));
-        if (!path) {
-            CloseHandle(handle);
-            return -LINUX_ENOMEM;
-        }
-        size = GetFinalPathNameByHandleW(handle, path, cap, flags);
-    }
-    int result = -LINUX_EIO;
-    if (size && size < cap) {
-        const wchar_t *leaf = wcsrchr(path, L'\\');
-        if (leaf) result = !wcscmp(leaf + 1, name) ? 1 : 2;
-    }
-    if (path != local) free(path);
-    CloseHandle(handle);
-    return result;
-}
-
-int nt_project_name(HANDLE root, const char *name, size_t length, wchar_t out[NT_NAME_MAX], int *collision) {
-    if (collision) *collision = 0;
-    if (!length || length > 255) return length ? -LINUX_ENAMETOOLONG : -LINUX_ENOENT;
-    int units = project_literal(name, length, out);
-    int match = units ? literal_match(root, out, units) : 0;
-    if (match < 0) return match;
-    if (match == 1) return units;
-
-    // Look for old spellings even if the other half of a case collision
-    // has since been removed. Neither a lookup nor a mount migrates a file.
-    char bytes[NT_NAME_MAX];
-    int size = namecodec_escape(name, length, bytes, sizeof(bytes));
-    if (size < 0) return size;
-    wchar_t escaped[NT_NAME_MAX];
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, size, escaped, NT_NAME_MAX - 1);
-    if (!n) return -LINUX_ENAMETOOLONG;
-    if (units && !has_entry(root, escaped, (size_t)n)) {
-        if (!match) return units;
-        if (collision) *collision = 1;
-    }
-    memcpy(out, escaped, (size_t)n * sizeof(*out));
-    out[n] = 0;
-    return n;
-}
-
-int nt_host_name(HANDLE root, const char *name, size_t length, wchar_t out[NT_NAME_MAX]) {
+int nt_host_name(NtDirectory root, const char *name, size_t length, wchar_t out[NT_NAME_MAX]) {
+    if (root.project) return project_name(name, length, out);
     int units = nt_encode_name(name, length, out);
     if (units < 0) return units;
     // A name the codec keeps as it is, or one that has its encoded entry: as before.
@@ -339,13 +283,17 @@ int nt_host_name(HANDLE root, const char *name, size_t length, wchar_t out[NT_NA
     return plain_units;
 }
 
-int nt_decode_name(const wchar_t *name, size_t length, char out[256]) {
+int nt_decode_name(int project, const wchar_t *name, size_t length, char out[256]) {
     char host[NT_NAME_MAX * 3];
     int size = length ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, (int)length, host, sizeof(host),
                                             NULL, NULL)
                       : 0;
     if (size <= 0) return -LINUX_EINVAL;
-    return namecodec_decode(host, (size_t)size, out, 256);
+    if (!project) return namecodec_decode(host, (size_t)size, out, 256);
+    if (size > 255) return -LINUX_ENAMETOOLONG;
+    memcpy(out, host, (size_t)size);
+    out[size] = 0;
+    return size;
 }
 
 // ---- Attributes -------------------------------------------------------------------------------
@@ -413,7 +361,7 @@ static int owner_write(HANDLE handle, const KernelOwner *owner) {
 
 int nt_owner_write(HANDLE handle, const KernelOwner *owner) { return owner_write(handle, owner); }
 
-NtStatus nt_create_with_owner(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
+NtStatus nt_create_with_owner(NtDirectory root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
                               ULONG options, const KernelOwner *owner, HANDLE *out) {
     // FILE_FULL_EA_INFORMATION of VMIA.OWNER, as owner_write sets it.
     _Alignas(8) unsigned char full[EA_HEADER + sizeof(KERNEL_OWNER_EA) + KERNEL_OWNER_MAX] = {0};
@@ -422,13 +370,13 @@ NtStatus nt_create_with_owner(HANDLE root, const wchar_t *name, size_t length, A
     size_t value = kernel_owner_encode(owner, full + EA_HEADER + sizeof(KERNEL_OWNER_EA));
     full[6] = (unsigned char)value;
     NtStatus status = open_with_ea(root, name, length, access, attributes, NT_FILE_CREATE, options, full,
-                                   (ULONG)(EA_HEADER + sizeof(KERNEL_OWNER_EA) + value), 0, out);
+                                   (ULONG)(EA_HEADER + sizeof(KERNEL_OWNER_EA) + value), out);
     // A volume without extended attributes (FAT, a network share): nt_unsupported says so.
     return status == STATUS_EAS_NOT_SUPPORTED_ ? STATUS_NOT_SUPPORTED_ : status;
 }
 
-int nt_owner_read_at(HANDLE dir, const char *name, KernelOwner *out) {
-    if (!*name) return nt_owner_read(dir, out);
+int nt_owner_read_at(NtDirectory dir, const char *name, KernelOwner *out) {
+    if (!*name) return nt_owner_read(dir.handle, out);
     wchar_t leaf[NT_NAME_MAX];
     int length = nt_host_name(dir, name, strlen(name), leaf);
     if (length < 0) return length;
@@ -541,12 +489,6 @@ int nt_stat(HANDLE handle, DWORD type, KernelStat *out) {
     out->dev_minor = (stat.serial & 0xff) | (stat.serial >> 12 & ~0xffu);
     out->ino = (uint64_t)stat.id.QuadPart;
     out->nlink = stat.links ? stat.links : 1;
-    // An unnamed file's staging name (core/host_unnamed.h) is no link the guest has: a hidden file
-    // until it is named, and one with another name too after, while a host without POSIX deletes
-    // keeps the staging name until the file's last handle closes.
-    if (!directory && ((stat.attributes & FILE_ATTRIBUTE_HIDDEN) || stat.links > 1) &&
-        host_unnamed_staged((int64_t)(intptr_t)handle))
-        --out->nlink;
     out->size = directory ? 4096 : stat.end.QuadPart;
     out->blocks = (directory ? 4096 : stat.allocated.QuadPart) / 512;
     out->atime = unix_time(stat.accessed);

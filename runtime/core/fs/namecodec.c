@@ -67,11 +67,6 @@ int namecodec_encode(const char *guest_name, size_t guest_len, char *host_out, s
         host_out[guest_len] = '\0';
         return (int)guest_len;
     }
-    return namecodec_escape(guest_name, guest_len, host_out, host_cap);
-}
-
-int namecodec_escape(const char *guest_name, size_t guest_len, char *host_out, size_t host_cap) {
-    if (!guest_name || !guest_len || !host_out || !host_cap) return -LINUX_EINVAL;
     // Use hex encoding (.vx~) when result fits within 255 bytes (<= 125 input bytes).
     static const char hex[] = "0123456789abcdef";
     if (guest_len <= 125) {

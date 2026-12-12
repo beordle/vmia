@@ -84,24 +84,73 @@ New-Item -ItemType Directory -Path $repo | Out-Null
 $repoMount = "${repo}:/work"
 $hostGit = (Get-Command git.exe -ErrorAction Stop).Source
 & $hostGit --version
-# Older releases encoded Legacy.txt. Read and update it through the guest
-# without rewriting the existing host name or creating a second entry.
-$old = Join-Path $repo '.vx~4c65676163792e747874'
-[IO.File]::WriteAllText($old, 'legacy')
-$legacy = & $vmia shell -v $repoMount -w /work -- /bin/sh -ec 'cat Legacy.txt; printf updated > Legacy.txt'
-if ($LASTEXITCODE -or $legacy -cne 'legacy' -or [IO.File]::ReadAllText($old) -cne 'updated' -or
-    (Test-Path -LiteralPath (Join-Path $repo 'Legacy.txt'))) { throw 'Legacy filename compatibility failed' }
-Remove-Item -LiteralPath $old
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'guest_names.sh') -Destination $repo
-& $vmia shell -v $repoMount -w /work -- /bin/sh -e guest_names.sh
-if ($LASTEXITCODE) { throw 'Guest filename tests failed' }
+# A native prefix is ordinary data. Test lookup, listing, fd paths, link counts
+# and case-only rename through real Linux syscalls with the default broker.
+$probe = Join-Path $repo 'probe.py'
+@'
+import errno, os
+from pathlib import Path
+assert Path(".vx~4142").read_text() == "native"
+assert not Path("AB").exists()
+Path("AB").write_text("different")
+assert set(os.listdir(".")) >= {".vx~4142", "AB"}
+with open(".vx~4142") as f:
+    assert os.readlink("/proc/self/fd/" + str(f.fileno())).endswith("/.vx~4142")
+    assert f.read() == "native"
+Path("AB").unlink()
+p = Path(".vu~l0123456789abcdef01234567")
+p.write_text("user")
+os.link(p, "peer")
+assert p.stat().st_nlink == 2
+assert Path("peer").read_text() == "user"
+Path("peer").unlink()
+p.unlink()
+Path("case.txt").write_text("case")
+try:
+    open("CASE.txt", "x").close()
+    raise AssertionError("exclusive create accepted alias")
+except FileExistsError:
+    pass
+os.rename("case.txt", "Case.txt")
+assert "Case.txt" in os.listdir(".") and Path("case.txt").read_text() == "case"
+for invalid in ("NUL.txt", "bad?", "name.", "a:b", "a\\b", "bad ", ".vx~:x"):
+    try:
+        os.rename("case.txt", invalid)
+        raise AssertionError(invalid)
+    except OSError as exc:
+        assert exc.errno == errno.EINVAL, exc
+'@ | Set-Content -Encoding Ascii -Path $probe
+$literal = Join-Path $repo '.vx~4142'
+[IO.File]::WriteAllText($literal, 'native')
+& $vmia shell -v $repoMount -w /work -- python3 probe.py
+if ($LASTEXITCODE -or [IO.File]::ReadAllText($literal) -cne 'native') { throw 'Native Windows name probe failed' }
+Remove-Item -LiteralPath $probe
+Remove-Item -LiteralPath $literal
+$caseRead = & $vmia shell -v "${repoMount}:immutable" -- cat /work/CASE.TXT
+if ($LASTEXITCODE -or $caseRead -cne 'case') { throw 'Immutable mount lost native lookup' }
+$script = Join-Path $PSScriptRoot 'guest_names.sh'
+Copy-Item -LiteralPath $script -Destination $repo
+& $vmia shell -v $repoMount -w /work -- /bin/sh -e guest_names.sh insensitive
+if ($LASTEXITCODE) { throw 'Ordinary Windows directory name tests failed' }
+& $vmia shell -v $repoMount -w /root -- /bin/sh -ec 'mkdir names; cd names; sh /work/guest_names.sh linux'
+if ($LASTEXITCODE) { throw 'Private storage lost Linux filenames' }
+# Only change the flag on an empty, disposable fixture. No changes to user directories.
+$sensitive = Join-Path $env:VMIA_HOME 'Sensitive'
+New-Item -ItemType Directory -Path $sensitive | Out-Null
+& fsutil.exe file setCaseSensitiveInfo $sensitive enable
+if ($LASTEXITCODE -eq 0) {
+    & $vmia shell -v $repoMount -v "${sensitive}:/s" -w /s -- /bin/sh -e /work/guest_names.sh sensitive
+    if ($LASTEXITCODE) { throw 'Case-sensitive NTFS name tests failed' }
+} else {
+    Write-Warning 'SKIP case-sensitive NTFS test: this host cannot enable the flag on an empty directory'
+}
 Remove-Item (Join-Path $repo 'guest_names.sh')
 $chinese = [string][char]0x8bf4 + [char]0x660e + '.txt'
 $expected = @('README.md', 'Makefile', 'Final.txt', 'Case.txt', 'Source Files')
 $names = @(Get-ChildItem -LiteralPath $repo -Force -Name)
 if (Compare-Object $expected $names -CaseSensitive) { throw "Unexpected host spellings ($names)" }
 if ([IO.File]::ReadAllText((Join-Path $repo "Source Files/$chinese")) -cne 'guest') { throw 'Unicode filename changed' }
-& $vmia shell -v $repoMount -w /work -- /bin/sh -ec 'git init -b main; git add .; git -c user.name=VMIA -c user.email=test@example.invalid commit -m guest'
+& $vmia shell -v $repoMount -w /work -- /bin/sh -ec 'git init -b main; test $(git config --bool core.ignorecase) = true; git add .; git -c user.name=VMIA -c user.email=test@example.invalid commit -m guest'
 if ($LASTEXITCODE -or !(Test-Path -LiteralPath (Join-Path $repo '.git/HEAD'))) { throw 'Missing native Git HEAD' }
 function Invoke-ProjectGit {
     & $hostGit -C $repo -c user.name=VMIA -c user.email=test@example.invalid @args

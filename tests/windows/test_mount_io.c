@@ -8,18 +8,22 @@
 
 static void project_names(HANDLE dir) {
     wchar_t leaf[NT_NAME_MAX];
-    const char *escaped[] = {"NUL.txt", "com1", "CONOUT$", "LPT2 .txt", "file:stream", "back\\slash",
-                             ".vx~4142", ".vc~zz", ".vu~hidden", "x.", "space ", "bad\xff"};
-    for (size_t i = 0; i < sizeof(escaped) / sizeof(*escaped); ++i) {
-        int n = nt_project_name(dir, escaped[i], strlen(escaped[i]), leaf, NULL);
-        CHECK(n > 4 && !wcsncmp(leaf, L".vx~", 4));
-        if (n <= 0) continue;
+    NtDirectory project = {.handle = dir, .project = 1};
+    const char *invalid[] = {"NUL.txt", "com1", "CONOUT$", "LPT2 .txt", "file:stream", "back\\slash",
+                             "COM\xc2\xb9.log", "Lpt\xc2\xb3", "x.", "space ", "bad?", "bad\xff"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i)
+        CHECK_EQ(nt_host_name(project, invalid[i], strlen(invalid[i]), leaf), -LINUX_EINVAL);
+    const char *literal[] = {"Makefile", ".vx~4142", ".vc~zz", ".vu~hidden", ".VU~x", "COM10", "read me"};
+    for (size_t i = 0; i < sizeof(literal) / sizeof(*literal); ++i) {
+        size_t n = strlen(literal[i]);
+        CHECK_EQ(nt_host_name(project, literal[i], n, leaf), n);
         char name[256];
-        CHECK_EQ(nt_decode_name(leaf, (size_t)n, name), strlen(escaped[i]));
-        CHECK(!strcmp(name, escaped[i]));
+        CHECK_EQ(nt_decode_name(1, leaf, n, name), n);
+        CHECK(!strcmp(name, literal[i]));
     }
-    CHECK_EQ(nt_project_name(dir, "Makefile", 8, leaf, NULL), 8);
-    CHECK(!wcscmp(leaf, L"Makefile"));
+    char name[256];
+    CHECK_EQ(nt_decode_name(0, L".vx~4142", 8, name), 2);
+    CHECK(!strcmp(name, "AB"));
 }
 
 int main(void) {

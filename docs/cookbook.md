@@ -61,7 +61,9 @@ In the default Windows sandbox, the instance broker opens files under the select
 
 VMIA keeps Windows-compatible project names such as `README.md`, `Source Files`, `说明.txt` and `.git/HEAD` in their original spelling. You can alternate between Git for Windows and Linux Git in the same checkout. Let one command finish before the other changes the index.
 
-For a checkout shared with Windows, avoid names that differ only by case, Windows device names such as `NUL` and characters such as `:`. VMIA stores unrepresentable names and conflicting spellings under reversible `.vx~` or `.vc~` names. Windows tools see those storage names. VMIA still reads older encoded files in place. Mounting an older repository does not convert its encoded Git metadata.
+An explicit Windows `-v` mount follows the native parent directory's lookup rules, including on `:ro` and `:immutable` mounts. In a typical Windows directory, writing `makefile` can overwrite `Makefile`. A case-sensitive directory can hold both files. Git probes this when initializing a checkout. VMIA leaves the Git configuration and directory flags alone.
+
+Guest components must be valid UTF-8, at most 255 bytes and representable as Windows names. Device names such as `NUL`, forbidden characters such as `:` and trailing dots or spaces fail. Files beginning with `.vx~`, `.vc~` or `.vu~` are ordinary files with those exact names. There is no legacy decoding or conversion. For repositories requiring Linux-only names or two case variants, use a fresh checkout in the private shell home or another filesystem that supports them.
 
 Linux symlinks created in these directories are regular files on Windows. VMIA stores the target text in the file and the link type in an NTFS extended attribute. Guest programs resolve absolute targets from the Linux root. Tools that discard extended attributes during copying lose the link type. VMIA does not translate native Windows junctions into guest links.
 

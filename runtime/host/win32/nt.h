@@ -33,11 +33,18 @@ enum {
     NT_NAME_MAX = 512,
 };
 
+// Keep the naming policy attached to the parent, including intermediate directories.
+// Project paths use native Windows lookup. Root and private storage use the Linux codec.
+typedef struct {
+    HANDLE handle;
+    int project;
+} NtDirectory;
+
 // Opens `name` (`length` UTF-16 units, not terminated; 0 opens `root` itself again) relative to
-// directory handle `root`, case-sensitively, sharing read, write and delete, synchronously and
+// directory handle `root`, sharing read, write and delete, synchronously and
 // without following a reparse point in the last component; `options` adds NT_FILE_* options.
 // `attributes` are those of a file it creates. Returns the NTSTATUS.
-NtStatus nt_open(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
+NtStatus nt_open(NtDirectory root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
                  ULONG disposition, ULONG options, HANDLE *out);
 
 // NtSetInformationFile: for the classes that take a directory handle and a name relative to it,
@@ -77,21 +84,10 @@ int nt_path_not_found(NtStatus status);
 // Returns its length in units (`out` is terminated), or a negative Linux errno.
 int nt_encode_name(const char *name, size_t length, wchar_t out[NT_NAME_MAX]);
 
-// Explicit project mounts prefer literal names. A collision means that the
-// spelling is taken only by another case variant, with no existing escape.
-int nt_project_name(HANDLE root, const char *name, size_t length, wchar_t out[NT_NAME_MAX], int *collision);
-
-// For private storage and root directories, the host name guest name `name` (`length` bytes) is found under in directory `root`, in `out`
-// as nt_encode_name gives it: its encoded name, unless that differs from the name itself, no
-// entry has it, and an entry has the name as it is: a file the host or another program made (a
-// "Documents" Windows made, which no guest encoding names). A name to be created is encoded. The
-// listing decodes either spelling with nt_decode_name.
-// Returns the length in units, or a negative Linux errno.
-int nt_host_name(HANDLE root, const char *name, size_t length, wchar_t out[NT_NAME_MAX]);
-
-// The guest name of host name `name` (`length` UTF-16 units), terminated, at most 255 bytes.
-// Returns its length, or a negative Linux errno for a name the guest cannot see.
-int nt_decode_name(const wchar_t *name, size_t length, char out[256]);
+// Project components are literal UTF-8 or fail. The private codec is never consulted
+// for a project, including when the component looks like an encoded or staging name.
+int nt_host_name(NtDirectory root, const char *name, size_t length, wchar_t out[NT_NAME_MAX]);
+int nt_decode_name(int project, const wchar_t *name, size_t length, char out[256]);
 
 // FILE_ATTRIBUTE_* of an open handle. 0 or a negative Linux errno.
 int nt_attributes(HANDLE handle, DWORD *attributes);
@@ -125,10 +121,10 @@ int nt_owner_read(HANDLE handle, KernelOwner *out);
 int nt_owner_write(HANDLE handle, const KernelOwner *owner);
 // Makes `name` (NT_FILE_CREATE: STATUS_OBJECT_NAME_COLLISION when it exists) with the attribute
 // `owner` in the same call (NtCreateFile's EA buffer): the file never has its name without it.
-NtStatus nt_create_with_owner(HANDLE root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
+NtStatus nt_create_with_owner(NtDirectory root, const wchar_t *name, size_t length, ACCESS_MASK access, ULONG attributes,
                               ULONG options, const KernelOwner *owner, HANDLE *out);
 // nt_owner_read of entry `name` (a guest name, NUL-terminated) of directory `dir`, or of `dir` for "".
-int nt_owner_read_at(HANDLE dir, const char *name, KernelOwner *out);
+int nt_owner_read_at(NtDirectory dir, const char *name, KernelOwner *out);
 // chown: records `uid`, `gid` and permission bits `mode` (07777) in the attribute (FILE_WRITE_EA).
 // -EPERM where the host keeps no attribute and the owner is not the standard user's.
 int nt_set_owner(HANDLE handle, uint32_t uid, uint32_t gid, uint32_t mode);

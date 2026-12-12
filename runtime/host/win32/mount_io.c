@@ -34,9 +34,10 @@ static int parent_of(WindowsDirFs *fs, const char *path, Parent *out) {
         if (n > 255) return -LINUX_ENAMETOOLONG;
         if (!path[n]) break;
         if (!path[n + 1]) return -LINUX_EINVAL;
-        HANDLE current = (HANDLE)out->dir.handle, next;
+        NtDirectory current = {(HANDLE)out->dir.handle, fs->project};
+        HANDLE next;
         wchar_t name[NT_NAME_MAX];
-        int length = nt_project_name(current, path, n, name, NULL);
+        int length = nt_host_name(current, path, n, name);
         if (length < 0) return length;
         NtStatus status = nt_open(current, name, (size_t)length, FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
                                   0, NT_FILE_OPEN, NT_FILE_DIRECTORY_FILE, &next);

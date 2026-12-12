@@ -1,11 +1,11 @@
 // Unnamed host files on Windows (core/host_unnamed.h). Windows cannot name a file whose names are
 // gone, so an unnamed file keeps a staging name in the directory itself until it is named: a hidden,
 // temporary file opened to be deleted when its last handle closes, which the host does, in whichever
-// process, crash or not. Its host name is in the namespace the name codec keeps for staging names
+// process, crash or not. In private storage the name codec reserves a staging namespace
 // (NAMECODEC_UNNAMED, core/fs/namecodec.h): no guest name encodes to it and it decodes to none, so no
 // listing or lookup of the guest finds it.
 //
-// The staging name says what the file is: NAMECODEC_UNNAMED, then "l" for one that may be named
+// For a known staged handle, the name says what the file is: NAMECODEC_UNNAMED, then "l" for one that may be named
 // (made without O_EXCL) or "x", then what makes it unique. A handle knows its path, so any process
 // that has the file open, however it came by the handle, knows whether it is staged and whether it
 // may be named. Named, it is a file as any other: its staging name goes (Linux's I_LINKABLE ends
@@ -40,7 +40,7 @@ int host_unnamed_create(int64_t dir, uint64_t kflags, uint32_t mode, int64_t *fi
                               kflags & KOPEN_EXCL ? L'x' : L'l', (unsigned long)GetCurrentProcessId(),
                               (unsigned long)InterlockedIncrement(&made), (unsigned long)now.LowPart);
         HANDLE handle;
-        NtStatus status = nt_open((HANDLE)(intptr_t)dir, name, (size_t)length, access,
+        NtStatus status = nt_open((NtDirectory){.handle = (HANDLE)(intptr_t)dir}, name, (size_t)length, access,
                                   FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY, NT_FILE_CREATE,
                                   NT_FILE_NON_DIRECTORY_FILE | NT_FILE_DELETE_ON_CLOSE, &handle);
         if (status >= 0) {

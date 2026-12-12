@@ -22,7 +22,7 @@ mkdir -p "$build/root/usr/bin"
 if [ "$(uname -sm)" = "Linux x86_64" ]; then
     mkdir "$build/names"
     script=$PWD/tests/release/guest_names.sh
-    (cd "$build/names" && sh "$script")
+    (cd "$build/names" && sh "$script" linux)
     mkdir "$build/native"
     (cd "$build/native" && "$build/root/usr/bin/guest-links")
 fi

@@ -64,7 +64,9 @@ static int open_host(WindowsMounts *mounts, WindowsHostMount *host, KernelFsLaye
     const KernelHostfsLower *lower = host->slot ? windows_mount_proxy(&host->proxy) : &windows_dir_fs_hostfs;
     kernel_hostfs_init(&host->hostfs, lower, &host->fs, windows_dir_fs_root(&host->fs), NULL, mounts->block);
     *layer = (KernelFsLayer){kernel_hostfs_ops(&host->hostfs), &host->hostfs, windows_dir_fs_root(&host->fs)};
-    if (host->immutable) {
+    // The byte-keyed immutable index cannot reproduce native directory lookups.
+    // A project still has its read-only grant and mount flag.
+    if (host->immutable && !host->project) {
         if (kernel_indexfs_init_layer(&host->index, *layer)) return -1;
         *layer = (KernelFsLayer){kernel_indexfs_ops_of(&host->index), &host->index, kernel_indexfs_root(&host->index)};
     }
