@@ -19,6 +19,7 @@ import threading
 import time
 import traceback
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # also for isolated Windows Python
 PUBLIC = Path("public").absolute()
 PACK = PUBLIC / "guest.pack"
 TOOL = PUBLIC / "handoff.py"
@@ -110,7 +111,10 @@ def endpoint(action):
         mode = Path("mode").read_text()
         send(peer, (mode + "\n").encode())
         relay(src, peer)
-        check(peer.readline() == b"READY\n", "Windows restore failed")
+        ready = peer.readline()
+        if mode == "crash" and not ready:
+            return 1
+        check(ready == b"READY\n", "Windows restore failed")
         if mode == "drop":
             return 1  # lose this connection while all destination threads are parked
         send(dst, b"READY\n")
