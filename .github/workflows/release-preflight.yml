@@ -111,6 +111,12 @@ jobs:
           Set-Location $work
           .\terminal.exe alpine
           if ($LASTEXITCODE -ne 0) { throw "Interactive shell failed ($LASTEXITCODE)" }
+      - name: Check Windows first launch, persistent storage and Alpine packages
+        if: github.event_name == 'workflow_dispatch'
+        timeout-minutes: 4
+        shell: powershell
+        run: |
+          & (Join-Path $env:RUNNER_TEMP 'vmia-smoke/windows_environment.ps1')
       - name: Run Windows host unit tests
         if: github.event_name == 'workflow_dispatch' && !inputs.terminal_only
         shell: powershell
