@@ -250,16 +250,20 @@ static KernelRwLock *engine_mm(void) {
     return &(process->shared_locks ? process->shared_locks : &process->locks)->mm;
 }
 
+static _Thread_local int in_engine_lock;
+
 static void lock_engine(void) {
     KernelRwLock *mm = engine_mm();
     if (mm) kernel_rwlock_read_lock(mm);
     pthread_mutex_lock(&engine.lock);
+    in_engine_lock = 1;
     held_mm = mm;
 }
 
 static void unlock_engine(void) {
     KernelRwLock *mm = held_mm;
     held_mm = NULL;
+    in_engine_lock = 0;
     pthread_mutex_unlock(&engine.lock);
     if (mm) kernel_rwlock_read_unlock(mm);
 }
@@ -271,6 +275,7 @@ static int trylock_engine(void) {
         if (mm) kernel_rwlock_read_unlock(mm);
         return 0;
     }
+    in_engine_lock = 1;
     held_mm = mm;
     return 1;
 }
@@ -297,8 +302,14 @@ static void wake_engine(void) {
 // The engine's lock alone, for what of its state reads no guest memory (a thread's attachment and
 // end, the spaces of processes that ended): the address space may be one whose `mm` the thread holds
 // for writing (a process it makes or lets go of under that process's ALL class).
-static void lock_engine_state(void) { pthread_mutex_lock(&engine.lock); }
-static void unlock_engine_state(void) { pthread_mutex_unlock(&engine.lock); }
+static void lock_engine_state(void) {
+    pthread_mutex_lock(&engine.lock);
+    in_engine_lock = 1;
+}
+static void unlock_engine_state(void) {
+    in_engine_lock = 0;
+    pthread_mutex_unlock(&engine.lock);
+}
 
 // The engine's locks made new in the child of a host fork, where only the forking thread goes on:
 // the forking thread holds the address space for writing, so no thread held them.
@@ -2686,7 +2697,7 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
         if (lazy_r > 0) return;
     }
 
-    if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) && (esr & 0x3c) == 0x0c) {
+    if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) && (esr & 0x3c) == 0x0c && !in_engine_lock) {
         lock_engine();
         int handled = aarch64_shadow_write_fault(self->shadow, guest_addr, NULL);
         unlock_engine();
@@ -2704,41 +2715,36 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
 
     uint64_t guest_pc = pc;
     int in_shadow = aarch64_shadow_find(self->shadow, pc, &guest_pc);
-    int linux_sig, code;
-    classify_fault(&self->space->memory, sig, esr, guest_addr, &linux_sig, &code);
-    // A fault the guest's handler takes, which it does not block (Linux's force_sig would end
-    // the process for one it blocks or ignores, as below): the handler runs at the faulting
-    // instruction.
+    // Defer handled guest faults in translated code straight to safe_point so classify_fault()
+    // and kernel_signal_post() run in normal thread context under KSYS_LOCK_SIGNAL (with mm read
+    // lock), avoiding unlocked memory->regions traversal and async-signal-unsafe mutex locks.
     DarwinThread *state = running_thread();
     if (state && in_shadow) {
         KernelTask *task = &state->thread.task;
-        uint64_t handler = kernel_signal_action(task->process, linux_sig)->handler;
-        if (handler != KERNEL_SIG_DFL && handler != KERNEL_SIG_IGN &&
-            !(task->signal_mask & UINT64_C(1) << (linux_sig - 1))) {
-            if (darwin_space_window(self->space)) {
-                // Its guest address is the engine's to find, from the instruction and the guest's
-                // registers, at the safe point the thread goes to (safe_point).
-                state->fault_host_signal = sig;
-                state->fault_esr = esr;
-                aarch64_shadow_defer_fault(&state->arch, linux_sig, code, raw_addr);
-                divert_to_signals(state, uc, guest_pc);
-                return;
-            }
-            // The thread faulted in translated code, where it holds no lock.
-            LinuxSignalfdSiginfo fault = {.ssi_signo = (uint32_t)linux_sig, .ssi_code = code, .ssi_addr = guest_addr};
-            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-            kernel_signal_post(task->process, task, HOST_SIGNAL_THREAD, &fault);
-            kernel_lock_release(task);
+        uint64_t segv_h = __atomic_load_n(&task->process->actions[11 - 1].handler, __ATOMIC_ACQUIRE);
+        uint64_t bus_h = __atomic_load_n(&task->process->actions[7 - 1].handler, __ATOMIC_ACQUIRE);
+        int segv_handled = segv_h != KERNEL_SIG_DFL && segv_h != KERNEL_SIG_IGN &&
+                           !(task->signal_mask & (UINT64_C(1) << (11 - 1)));
+        int bus_handled = bus_h != KERNEL_SIG_DFL && bus_h != KERNEL_SIG_IGN &&
+                          !(task->signal_mask & (UINT64_C(1) << (7 - 1)));
+        if (segv_handled || bus_handled) {
+            int init_sig = (sig == SIGBUS && bus_handled) ? 7 : 11;
+            state->fault_host_signal = sig;
+            state->fault_esr = esr;
+            aarch64_shadow_defer_fault(&state->arch, init_sig, 1 /* SEGV_MAPERR */,
+                                       darwin_space_window(self->space) ? raw_addr : guest_addr);
             divert_to_signals(state, uc, guest_pc);
             return;
         }
         // A debugger's session sees the fault first, at the thread's safe point (gdb_rsp_take_fault).
         if (gdb_rsp_active()) {
-            gdb_rsp_arm_fault(linux_sig);
+            gdb_rsp_arm_fault(sig == SIGBUS ? 7 : 11);
             divert_to_signals(state, uc, guest_pc);
             return;
         }
     }
+    int linux_sig, code;
+    classify_fault(&self->space->memory, sig, esr, guest_addr, &linux_sig, &code);
     uint32_t guest_insn = 0;
     guest_copy_in(&self->space->memory, guest_pc, &guest_insn, sizeof(guest_insn));
     dprintf(engine.diagnostic_fd,
@@ -2973,8 +2979,13 @@ static void darwin_shared_cache_keep(void) {
     if (shared_cache_write_fd < 0 || !shared_banks.base || !shared_engine_banks.area) return;
     const ShadowShareArea *area = shared_engine_banks.area;
     if ((long)area->entry_count < shared_cache_loaded + SHADOW_CACHE_GROWTH + shared_cache_loaded / 16) return;
-    // Serialize writes across forked workers using flock on the inherited staging file descriptor.
-    if (flock(shared_cache_write_fd, LOCK_EX) != 0) return;
+    // Serialize writes across forked workers using per-process POSIX record locks (fcntl F_SETLKW):
+    // flock(2) is per open file description, which is shared across fork() and does not serialize workers.
+    struct flock wlock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0};
+    while (fcntl(shared_cache_write_fd, F_SETLKW, &wlock) != 0) {
+        if (errno != EINTR) return;
+    }
+    struct flock wunlock = {.l_type = F_UNLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0};
     if (shared_banks.mode == DARWIN_SHADOW_SHARE_JIT) {
         struct stat st;
         uint64_t code_bytes = 0;
@@ -2982,12 +2993,12 @@ static void darwin_shared_cache_keep(void) {
             if (area->banks[i].code > SHADOW_SHARED_HEADER_BYTES)
                 code_bytes += area->banks[i].code - SHADOW_SHARED_HEADER_BYTES;
         if (fstat(shared_cache_write_fd, &st) == 0 && (uint64_t)st.st_size >= code_bytes + sizeof(ShadowCacheHeader)) {
-            flock(shared_cache_write_fd, LOCK_UN);
+            (void)fcntl(shared_cache_write_fd, F_SETLK, &wunlock);
             return;
         }
     }
     if (ftruncate(shared_cache_write_fd, 0) != 0 || lseek(shared_cache_write_fd, 0, SEEK_SET) != 0) {
-        flock(shared_cache_write_fd, LOCK_UN);
+        (void)fcntl(shared_cache_write_fd, F_SETLK, &wunlock);
         return;
     }
     ShadowCacheBanks cb = darwin_cache_banks(shared_engine_banks.area, shared_lock, shared_unlock);
@@ -2998,7 +3009,7 @@ static void darwin_shared_cache_keep(void) {
     } else if (saved != SHADOW_CACHE_UNCHANGED) {
         ftruncate(shared_cache_write_fd, 0);
     }
-    flock(shared_cache_write_fd, LOCK_UN);
+    (void)fcntl(shared_cache_write_fd, F_SETLK, &wunlock);
 }
 
 static void darwin_shared_cache_load(void *area) {
