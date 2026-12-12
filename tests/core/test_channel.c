@@ -471,9 +471,26 @@ static void check_object_attachments(void) {
     free(records);
 }
 
+static void check_bindings(void) {
+    fresh_area();
+    int64_t first = kernel_channel_open_message(&channels, table.self, getpid());
+    int64_t second = kernel_channel_open_message(&channels, table.self, getpid());
+    CHECK(first > 0 && second > 0);
+    CHECK_EQ(kernel_channel_lookup(&channels, "fixture"), 0);
+    CHECK_EQ(kernel_channel_bind(&channels, (uint32_t)first, "fixture"), 0);
+    CHECK_EQ(kernel_channel_bind(&channels, (uint32_t)second, "fixture"), -LINUX_EEXIST);
+    CHECK_EQ(kernel_channel_lookup(&channels, "fixture"), first);
+    kernel_channel_release(&channels, (uint32_t)first, table.self);
+    CHECK_EQ(kernel_channel_lookup(&channels, "fixture"), 0);
+    CHECK_EQ(kernel_channel_bind(&channels, (uint32_t)second, "fixture"), 0);
+    CHECK_EQ(kernel_channel_lookup(&channels, "fixture"), second);
+    kernel_channel_release(&channels, (uint32_t)second, table.self);
+}
+
 int main(void) {
     setup();
     check_records();
+    check_bindings();
     check_one_way();
     check_calls();
     check_signals();

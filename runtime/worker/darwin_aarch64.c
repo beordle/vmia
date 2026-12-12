@@ -69,7 +69,7 @@ const DebugOptionInfo *const instance_debug_options[] = {
 static const char *const sandboxes[] = {"app-sandbox", "none", NULL};
 const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true,
                                .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
-                               .publish = true, .gui = true, .gpu = true, .audio = true};
+                               .publish = true, .gui = true, .gui_host = true, .gpu = true, .audio = true};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
 // (refactor/22-single-process.md, sections 13 and 14), off by default: the process's memory in one
@@ -151,6 +151,7 @@ int darwin_worker_main(const WorkerStart *start) {
     settings.root_url = start->root_url;
     settings.publish = start->publish.items;
     settings.publish_count = start->publish.count;
+    settings.gui_host = start->gui && !strcmp(start->gui, "host");
     darwin_guest_set_settings(&settings);
     WindowSetting window;
     const char *memory_error = window_setting_from_debug(&window);
@@ -197,6 +198,9 @@ int darwin_worker_main(const WorkerStart *start) {
         if (!table || (boot_darwin ? kernel_ptable_darwin_start_init(table, process->pid)
                                    : kernel_ptable_darwin_join_init(table, process->pid)))
             return report("cannot enter the Darwin boot PID namespace");
+        // Host GUI services register clients in the calling worker's own login session.
+        if (settings.gui_host && !boot_darwin && !kernel_ptable_darwin_external_root(table))
+            kernel_darwin_initial_session(&main_thread.task, darwin_guest_display_session());
     }
     if (start->tty && !restoring) {
         int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
@@ -229,7 +233,7 @@ int darwin_worker_main(const WorkerStart *start) {
                 return report("cannot initialize /dev/dsp");
         }
     }
-    if (start->gui) {
+    if (start->gui && !settings.gui_host) {
         char why[160] = "cannot initialize display";
         if (!darwin_gui_start(start->gui, darwin_guest_process()->instance, darwin_guest_process()->files,
                               debug_option("wayland") != NULL, why, sizeof(why)))

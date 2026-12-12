@@ -54,7 +54,10 @@ int64_t uname_guest(KernelTask *task, GuestAddress address, const char *machine)
     };
     // The node and domain names are the guest's network identity's (core/net/identity.h).
     char hostname[KERNEL_HOSTNAME_BYTES] = {0};
-    kernel_ptable_hostname(kernel_cred_table(task->process), hostname, 0);
+    KernelProcessTable *table = kernel_cred_table(task->process);
+    if (table && kernel_ptable_darwin_sandbox_sysctl(table, task->process->pid, "kern.hostname", 0))
+        return -LINUX_EPERM;
+    kernel_ptable_hostname(table, hostname, 0);
     const char *name = hostname[0] ? hostname : kernel_net_identity.hostname;
     snprintf(fields.nodename, sizeof(fields.nodename), "%.*s", (int)sizeof(fields.nodename) - 1, name);
     snprintf(fields.domainname, sizeof(fields.domainname), "%s", kernel_net_identity.domainname);

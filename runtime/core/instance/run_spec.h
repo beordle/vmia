@@ -157,7 +157,7 @@ typedef struct {
     // --egress ws:// and wss://: connections as streams of a Wisp relay, which the host opens
     // (KernelHostNet.connect_relay; refactor/40-wisp.md).
     bool relay_egress;
-    bool gui, gpu, audio, serial;
+    bool gui, gui_host, gpu, audio, serial;
 } RunHost;
 
 // The name of the image that is an empty root.
@@ -191,7 +191,7 @@ int run_strings_remap(const RunStrings *remap, char **out);
 // the caller frees (the array, not the strings): the caller's whole environment with --env-host,
 // otherwise PATH, HOME and LANG of the guest's own and the caller's TERM; then what -e sets or
 // passes on, each name once, the last setting of it. `caller` is the caller's environment, ended
-// by NULL. With a display (--gui, on a host that makes it), XDG_RUNTIME_DIR and WAYLAND_DISPLAY
+// by NULL. With a Wayland display (--gui except --gui=host), XDG_RUNTIME_DIR and WAYLAND_DISPLAY
 // name it, before -e. Returns 0, or -1 when memory runs out.
 int run_spec_environment(const RunSpec *spec, char *const *caller, RunStrings *out);
 

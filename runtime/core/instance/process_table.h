@@ -629,7 +629,7 @@ int kernel_ptable_darwin_sandbox_host_port(KernelProcessTable *table, int32_t pi
 int kernel_ptable_darwin_sandbox_setugid(KernelProcessTable *table, int32_t pid);
 int kernel_ptable_darwin_sandbox_fork(KernelProcessTable *table, int32_t pid);
 int kernel_ptable_darwin_sandbox_codesign(KernelProcessTable *table, int32_t observer, int32_t target, int entitlements);
-int kernel_ptable_darwin_sandbox_sysctl_write(KernelProcessTable *table, int32_t pid, const char *name);
+int kernel_ptable_darwin_sandbox_sysctl(KernelProcessTable *table, int32_t pid, const char *name, int write);
 int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command);
 int kernel_ptable_darwin_sandbox_camera(KernelProcessTable *table, int32_t pid);
 int kernel_ptable_darwin_sandbox_info(KernelProcessTable *table, int32_t pid, const char *type);

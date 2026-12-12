@@ -40,6 +40,7 @@ const char vmia_usage[] =
     "  --dns RULES                 what becomes of the guest's DNS queries\n"
     "  -p [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]\n"
     "  --gui[=SETTINGS], --gpu, --audio, --serial HOST GUEST\n"
+    "  --gui=host                  use macOS display services on Apple Silicon (experimental)\n"
     "  --sandbox KIND              the host's sandbox for the instance's processes\n"
     "  --trace[=CATEGORIES]        trace system calls and Binder: fs, net, mem, proc, sig, sync, binder\n"
     "  --debug KEY[=VALUE]         a debugging switch; --debug help lists them\n"

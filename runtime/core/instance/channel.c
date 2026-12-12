@@ -36,7 +36,7 @@ void kernel_channel_lock(KernelChannels *channels) { kernel_ptable_lock_word(cha
 void kernel_channel_unlock(KernelChannels *channels) { kernel_ptable_unlock_word(&channels->area->lock); }
 
 // The channel a handle names, or NULL when it is free or another one now.
-static KernelChannel *channel_of(KernelChannels *channels, uint32_t handle) {
+static KernelChannel *channel_of(const KernelChannels *channels, uint32_t handle) {
     uint32_t index = (handle & HANDLE_INDEX_MASK) - 1;
     if (index >= KERNEL_CHANNELS) return NULL;
     KernelChannel *channel = &channels->area->channels[index];
@@ -216,6 +216,47 @@ int64_t kernel_channel_open(KernelChannels *channels, int32_t pid, int64_t host)
 
 int64_t kernel_channel_open_message(KernelChannels *channels, int32_t pid, int64_t host) {
     return open_channel(channels, pid, host, KERNEL_CHANNEL_USER_SLOTS, KERNEL_CHANNELS);
+}
+
+// Names live only in this instance. Channel generations and receive-right
+// lifetime determine validity, including after a worker exits unexpectedly.
+static uint32_t find_binding(KernelChannels *channels, const char *name, uint32_t *available) {
+    KernelChannelArea *area = channels->area;
+    for (size_t i = 0; i < sizeof(area->bindings) / sizeof(area->bindings[0]); ++i) {
+        uint32_t handle = area->bindings[i].handle;
+        KernelChannel *ch = channel_of(channels, handle);
+        if (!ch || ch->state != KERNEL_CHANNEL_OPEN) {
+            if (available) *available = (uint32_t)i;
+        } else if (!strcmp(area->bindings[i].name, name)) {
+            return handle;
+        }
+    }
+    return 0;
+}
+
+int kernel_channel_bind(KernelChannels *channels, uint32_t handle, const char *name) {
+    KernelChannelArea *area = channels->area;
+    if (!name || !*name || strlen(name) >= sizeof(area->bindings[0].name)) return -LINUX_EINVAL;
+    kernel_channel_lock(channels);
+    uint32_t slot = UINT32_MAX;
+    KernelChannel *ch = channel_of(channels, handle);
+    int error = 0;
+    if (!ch || ch->state != KERNEL_CHANNEL_OPEN) error = -LINUX_EBADF;
+    else if (find_binding(channels, name, &slot)) error = -LINUX_EEXIST;
+    else if (slot == UINT32_MAX) error = -LINUX_ENOSPC;
+    else {
+        memcpy(area->bindings[slot].name, name, strlen(name) + 1);
+        area->bindings[slot].handle = handle;
+    }
+    kernel_channel_unlock(channels);
+    return error;
+}
+
+uint32_t kernel_channel_lookup(KernelChannels *channels, const char *name) {
+    kernel_channel_lock(channels);
+    uint32_t handle = find_binding(channels, name, NULL);
+    kernel_channel_unlock(channels);
+    return handle;
 }
 
 int kernel_channel_hold(KernelChannels *channels, uint32_t handle, int32_t pid, int64_t host) {
@@ -1287,6 +1328,13 @@ void kernel_channels_snapshot_save(SnapshotWriter *out, const KernelChannels *ch
         if (channels->payloads && s->length && s->length <= KERNEL_CHANNEL_PAYLOAD)
             snapshot_put_bytes(out, channels->payloads->bytes[i], s->length);
     }
+    for (size_t i = 0; i < sizeof(area->bindings) / sizeof(area->bindings[0]); ++i) {
+        uint32_t handle = area->bindings[i].handle;
+        KernelChannel *bound = channel_of(channels, handle);
+        if (!bound || bound->state != KERNEL_CHANNEL_OPEN) continue;
+        snapshot_put_u32(out, handle);
+        snapshot_put_bytes(out, area->bindings[i].name, sizeof(area->bindings[i].name));
+    }
     snapshot_end(out);
 }
 
@@ -1358,6 +1406,15 @@ int kernel_channels_snapshot_restore(SnapshotReader *in, KernelChannels *channel
                 rem -= n;
             }
         }
+    }
+    // Older sections have no named channels after the slots.
+    memset(area->bindings, 0, sizeof(area->bindings));
+    while (!in->error && in->position < in->size) {
+        uint32_t handle = snapshot_get_u32(in);
+        char name[sizeof(area->bindings[0].name)];
+        snapshot_get_bytes(in, name, sizeof(name));
+        if (in->error || !memchr(name, 0, sizeof(name)) || kernel_channel_bind(channels, handle, name))
+            return -LINUX_EINVAL;
     }
     atomic_fetch_add_explicit(&area->activity_seq, 1, memory_order_release);
     atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);

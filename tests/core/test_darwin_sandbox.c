@@ -168,8 +168,8 @@ static void check_admission(void) {
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
 }
 
-static void check_sysctl_write(void) {
-    enum { OPERATIONS = 195, NODE_OFFSET = 408, SYSCTL_READ = 160 };
+static void check_sysctl(void) {
+    enum { OPERATIONS = 195, NODE_OFFSET = 408 };
     uint8_t bytes[NODE_OFFSET + sizeof(bytecode) - 24] = {0};
     memcpy(bytes, bytecode, 16);
     bytes[4] = OPERATIONS;
@@ -185,8 +185,28 @@ static void check_sysctl_write(void) {
                                         "svc.a"), 0);
     CHECK_EQ(darwin_sandbox_name_decision(&profile, DARWIN_SANDBOX_SYSCTL_WRITE, DARWIN_SANDBOX_SYSCTL_NAME,
                                         "SVC.a"), 1);
-    bytes[16 + 2 * SYSCTL_READ] = 0; // requires checks on the related Linux read paths
-    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[16 + 2 * DARWIN_SANDBOX_SYSCTL_READ] = 0;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_name_decision(&profile, DARWIN_SANDBOX_SYSCTL_READ, DARWIN_SANDBOX_SYSCTL_NAME,
+                                           "svc.a"), 0);
+    CHECK_EQ(darwin_sandbox_name_decision(&profile, DARWIN_SANDBOX_SYSCTL_READ, DARWIN_SANDBOX_SYSCTL_NAME,
+                                           "SVC.a"), 1);
+}
+
+static void check_system_socket(void) {
+    enum { OPERATIONS = 195, NODES = 408 };
+    uint8_t bytes[NODES + 24] = {0};
+    bytes[2] = 3;
+    bytes[4] = OPERATIONS;
+    for (unsigned i = 0; i < OPERATIONS; ++i) bytes[16 + 2 * i] = 1;
+    bytes[16 + 2 * DARWIN_SANDBOX_SYSTEM_SOCKET] = 0;
+    const uint8_t nodes[] = {0, 11, 32, 0, 1, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0};
+    memcpy(bytes + NODES, nodes, sizeof(nodes));
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_name_decision(&profile, DARWIN_SANDBOX_SYSTEM_SOCKET,
+                                           DARWIN_SANDBOX_NO_FILTER, ""), 1);
 }
 
 static void check_local_socket(void) {
@@ -224,6 +244,13 @@ static void check_local_socket(void) {
     bytes[DATA + 2] = 0;
     bytes[16 + DARWIN_SANDBOX_NETWORK_OUTBOUND * 2] = 1;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[16 + DARWIN_SANDBOX_NETWORK_INBOUND * 2] = 3;
+    bytes[NODES + 9] = 9; // remote UDP
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_socket_decision(&profile, DARWIN_SANDBOX_NETWORK_OUTBOUND, NULL,
+                                           DARWIN_SANDBOX_SOCKET_TCP), 1);
+    CHECK_EQ(darwin_sandbox_socket_decision(&profile, DARWIN_SANDBOX_NETWORK_OUTBOUND, NULL,
+                                           DARWIN_SANDBOX_SOCKET_UDP), 0);
 }
 
 static void check_path(void) {
@@ -302,6 +329,23 @@ static void check_byte_class(void) {
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/elsewhere"), -LINUX_EINVAL);
     bytes[PATTERN_OFFSET + 8] |= 0x80; // repeating classes use a different encoding
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo/3.txt"), -LINUX_EOPNOTSUPP);
+}
+
+static void check_mach_groups(void) {
+    // A group of two service names, with case-sensitive literal comparison.
+    static const uint8_t groups[] = {6, 0x40, 'X', 15, 0, 15, 10, 5, 0x40, 'y', 15, 0, 15, 10};
+    uint8_t bytes[50 + sizeof(groups)] = {0};
+    memcpy(bytes, bytecode, 48);
+    bytes[48] = sizeof(groups);
+    memcpy(bytes + 50, groups, sizeof(groups));
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(decision(&profile, "X"), 0);
+    CHECK_EQ(decision(&profile, "y"), 0);
+    CHECK_EQ(decision(&profile, "x"), 1);
+    CHECK_EQ(decision(&profile, "y.extra"), 1);
+    bytes[sizeof(bytes)-1] = 0xff;
+    CHECK(decision(&profile, "X") < 0);
 }
 
 static void check_path_groups(void) {
@@ -552,11 +596,13 @@ int main(void) {
     check_mount_relative_path();
     check_vnode_type_write();
     check_any_uuid();
-    check_sysctl_write();
+    check_sysctl();
+    check_system_socket();
     check_local_socket();
     check_path();
     check_wide_alternative();
     check_byte_class();
+    check_mach_groups();
     check_path_groups();
     check_path_component();
     DarwinSandboxProfile profile;
