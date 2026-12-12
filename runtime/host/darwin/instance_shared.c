@@ -1,4 +1,6 @@
 #include "instance_shared.h"
+#include "core/util/debug_options.h"
+#include "core/task/clock.h"
 #include "host/posix/record_file.h"
 #include "darwin_guest.h"
 #include "instance_jobs.h"
@@ -298,8 +300,21 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
         host_memory_unmap(shared, sizeof(*shared));
         return error;
     }
+    local->processes.lock_host = getpid();
     int32_t pid = reply.value;
     int restoring = reply.restoring;
+    if (!restoring && debug_option("boot-clock")) {
+        // One origin for PID 1 and later exec workers. A fork inherits it.
+        kernel_ptable_lock_word(&local->processes, &shared->power.lock);
+        if (!shared->boot_mono_ns) {
+            int64_t t[2];
+            shared->boot_mono_ns = host_clock_monotonic_ns();
+            shared->boot_continuous_ns = host_clock_sample(KERNEL_CLOCK_BOOTTIME, 0, t)
+                ? shared->boot_mono_ns : t[0] * INT64_C(1000000000) + t[1];
+        }
+        kernel_clock_start(shared->boot_mono_ns, shared->boot_continuous_ns);
+        kernel_ptable_unlock_word(&shared->power.lock);
+    }
     if (reply.recording) {
         int fd = -1;
         error = instance_job_call(broker, (JobRequest){.operation = JOB_RECORDING}, -1, &reply, &fd);
@@ -311,7 +326,6 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
             return -LINUX_EIO;
         }
     }
-    local->processes.lock_host = getpid();
     error = kernel_ptable_add_process(&local->processes, pid, 0, 17, local->processes.lock_host, 0, NULL);
     if (error == -LINUX_EEXIST && restoring)
         error = kernel_ptable_set_host(&local->processes, pid, local->processes.lock_host, 0);

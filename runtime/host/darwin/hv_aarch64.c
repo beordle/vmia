@@ -68,6 +68,8 @@
 
 const DebugOptionInfo hv_aarch64_debug_options[] = {
     {"engine", "VALUE", "alias for --engine (auto, shadow, or hv)"},
+    {"boot-clock", NULL, "start guest monotonic and boot clocks when the instance begins"},
+    {"psi-5.10", NULL, "use Linux 5.10 memory PSI trigger windows"},
     {"aarch64-4k", NULL, "use 4 KiB AArch64 guest pages with --engine hv"},
     {"hv-vcpus", "N", "maximum concurrent guest vCPUs in the hv M:N pool (default: min(host CPUs, 16))"},
     {NULL, NULL, NULL},
@@ -146,6 +148,7 @@ struct HvProcess {
     uint64_t *l1_table;
     uint64_t l1_ipa;
     pthread_mutex_t pt_lock;
+    uint64_t resident; // bytes covered by valid EL0 PTEs under pt_lock
     _Atomic uint64_t tlb_gen;
     _Atomic size_t live_threads;
     int exit_code;
@@ -324,6 +327,7 @@ static void pt_drop_leaf_locked(HvProcess *proc, uint64_t *table, size_t index, 
     uint64_t ipa = table[index] & mask;
     table[index] = 0;
     if (ipa < proc->ipa_base || ipa >= proc->ipa_base + HV_GUEST_VA_SIZE) return;
+    proc->resident -= proc->space->memory.page_size;
     size_t count = HV_PAGE_SIZE / proc->space->memory.page_size;
     size_t first = index & ~(count - 1);
     for (size_t i = first; i < first + count; ++i)
@@ -359,14 +363,22 @@ static int pt_unmap_locked(HvProcess *proc, uint64_t *table, unsigned shift, uin
     return changed;
 }
 
+static void publish_resident(HvProcess *proc) {
+    KernelProcessTable *table = proc->process->instance->processes;
+    _Atomic uint64_t *counter = table ? kernel_ptable_resident(table, proc->process->pid) : NULL;
+    if (counter) atomic_store_explicit(counter, proc->resident, memory_order_relaxed);
+}
+
 static void pt_unmap_range(HvProcess *proc, uint64_t start, size_t size) {
     uint64_t end = size > UINT64_MAX - start ? UINT64_MAX : start + size;
     if (end > proc->space->high) end = proc->space->high;
     if (start < proc->space->low) start = proc->space->low;
     if (start >= end) return;
     pthread_mutex_lock(&proc->pt_lock);
-    if (pt_unmap_locked(proc, proc->l1_table, pt_top_shift(proc), start, end))
+    if (pt_unmap_locked(proc, proc->l1_table, pt_top_shift(proc), start, end)) {
+        publish_resident(proc);
         atomic_store_explicit(&proc->tlb_gen, next_tlb_generation(), memory_order_release);
+    }
     pthread_mutex_unlock(&proc->pt_lock);
 }
 
@@ -548,7 +560,9 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va, unsigned access) {
                         uintptr_t at = base + off == page_va ? bytes : (uintptr_t)darwin_space_at(proc->space, base + off);
                         if (at - host >= HV_PAGE_SIZE) continue;
                         *leaf = (ipa + (at - host)) | PTE_VALID | PTE_PAGE | PTE_AF | PTE_SH_INNER | flags;
+                        proc->resident += mem->page_size;
                     }
+                    publish_resident(proc);
                     fault = 0;
                 } else {
                     if (hv.trace)
@@ -1522,6 +1536,7 @@ static int hv_setup_common(DarwinGuestSpace *space, int diagnostic_fd, int trace
     hv.root.slot = -1;
     hv.root.space = space;
     hv.root.process = darwin_guest_process();
+    hv.root.process->instance->psi_legacy = debug_option("psi-5.10") != NULL;
     if (hv_proc_alloc_slot(&hv.root) != 0) return -1;
     if (hv_proc_init_pt(&hv.root) != 0) return -1;
 

@@ -55,7 +55,7 @@ ARM64 Linux 和 Apple Silicon macOS 的设备测试已通过。ARM64 Linux 使�
 
 原始镜像在 ARM64 Linux 的 VMIA 中已完成属性区初始化并创建 `/dev/socket/property_service`。macOS 原生 HV 用 4 KiB guest 页，通过了单页权限、固定地址替换、共享映射、多个并行子进程及 exec 地址随机化测试。Apple Silicon 上的 ReDroid 10 ARM64 使用 `zygote64`、软件图形栈及兼容的初始 API 级别配置，在原生 HV 中启动到客体 `getprop sys.boot_completed` 返回 `1`；脚本复读第二次仍为 `1`。可用 `sh tests/android/run_redroid_hv.sh BUILD_DIR/vmia REDROID_ROOTFS` 重现，脚本在 APFS 克隆副本中调整启动属性，并把每次客体 `getprop` 结果写到输出的临时目录。原镜像的 32 位 `app_process32` 在 AArch64 worker 上报 `ENOEXEC`，因此这次验证只启用了 64 位 zygote。当前验证不覆盖 32 位 Android 应用。
 
-图形界面尚未验证成功：实际 `screencap` 得到 720×1280 纯黑图像，用户 0 为 `RUNNING_LOCKED`。ReDroid 10 的 OMX HAL 和 `mediaserver` 都是 32 位 ARM 可执行文件，当前 Apple Silicon HV 的 64 位 guest 路径无法执行。SystemUI 等待 `media.player` 并触发 ANR。启动脚本仅在克隆的 `/system/lib64/android.hardware.media.omx@1.0.so` 中把 `IOmxStore::getService` 的重试参数改为 false，令已有的缺失服务处理返回，避免该等待永久阻塞；这不提供 OMX 或 `media.player`。脚本也在克隆的 vold 中恢复 SIGCHLD 的正常处理，以便 FUSE helper 可以被回收。两处补丁都检查原始指令字节，不能匹配时立即失败；原镜像保持不变。
+较早版本的图形检查中，实际 `screencap` 得到 720×1280 纯黑图像，用户 0 为 `RUNNING_LOCKED`。ReDroid 10 的 OMX HAL 和 `mediaserver` 都是 32 位 ARM 可执行文件，当前 Apple Silicon HV 的 64 位 guest 路径无法执行。SystemUI 等待 `media.player` 并触发 ANR。启动脚本仅在克隆的 `/system/lib64/android.hardware.media.omx@1.0.so` 中把 `IOmxStore::getService` 的重试参数改为 false，令已有的缺失服务处理返回，避免该等待永久阻塞；这不提供 OMX 或 `media.player`。脚本也在克隆的 vold 中恢复 SIGCHLD 的正常处理，以便 FUSE helper 可以被回收。两处补丁都检查原始指令字节，不能匹配时立即失败；原镜像保持不变。
 
 ## Watchdog 与启动复查
 
@@ -66,7 +66,30 @@ ReDroid 的 lmkd 缺少压力监控接口时会退出。ActivityManager 每次�
 使用展开的 ReDroid 10 目录，保留 OCI 层中的空目录、符号链接和权限。非 root 属主通过 VMIA 的 `user.vmia.owner` 记录，见 15-credentials.md。例如 `/system/bin/logd` 需要保留 1036:1036。避免直接把丢失所有属主的目录用于日志诊断。
 
 ```sh
-VMIA_ANDROID_STABLE_SECONDS=70 sh tests/android/run_redroid_hv.sh "$vmia" "$rootfs" 2
+VMIA_ANDROID_STABLE_SECONDS=150 VMIA_ANDROID_CHECK_USER=1 VMIA_ANDROID_RECORD=waits \
+  sh tests/android/run_redroid_hv.sh "$vmia" "$rootfs" 4
+python3 -B tests/android/cold_boot.py "$vmia" "$rootfs" "$new_report_dir" --runs 10
 ```
 
 每轮只将初始根目录打包为 ELFROOT3，挂上独立的 tmpfs 写层和空的 /data。/system 和 /vendor 由只读目录副本提供，保留文件映射，避免访问其余根目录时反复向宿主代理查询路径。指定复查间隔后，脚本在两次客体 getprop 之间按 /proc/PID/comm 辨认 system_server，比对其 PID 和父 PID，检查本轮 DropBox 中是否有 system_server_watchdog 或 system_server_crash。boot-completed.log 记录每次查询的宿主时间、退出状态和属性值。这项检查不验证图形界面或应用可用性。
+
+### 从等待链定位系统服务重启
+
+在一次失败的启动中，`android.fg` 等待事务 26000，调用码 52。服务端 `vold` 的 21 号线程停在 futex 上。ANR 中的 `IVold.prepareUserStorage` 和 init 已经处理的 `selinux.restorecon_recursive` 指向同一次属性更新。Darwin 映射普通 tmpfs 文件时丢失了后端对象身份，两个进程看到同一份字节，却没有等在同一把共享 futex 上。现在两个映射路径都保留对象键和偏移。回归让子进程以只读方式在另一地址映射第二页，关闭描述符后验证第一页不能唤醒它，第二页可以。
+
+另一条路径发生在接收文件描述符与最后一次关闭交错时。映射操作持有打开文件的引用直到回调返回。tmpfs 通过进程的描述表按包装对象身份释放持有权，避免旧包装对象撤销刚刚接收的新引用。测试覆盖描述符被替换、映射关闭以及最后一次释放。
+
+实例内仍有固定资源上限。实际加压中同一次 ioctl 先记录 `resource.limit`，随即记录 `binder.fail`。当时 1024 个节点槽位全部占用，申请量为 1。现在默认节点上限为 4096，持有死节点的引用仍占槽。两轮工作选择只扫描通知位图中的候选节点，仍按线程队列优先和工作序号选择。独立测试验证映射和单向配额失败后预算可继续使用。
+
+### 启动时钟、内存和电源
+
+- ReDroid 脚本明确选择 `--debug boot-clock`。各 worker 使用同一实例的单调时钟与包含休眠时间的启动时钟原点，实时日历保持宿主时间。macOS 使用 Mach 的日历设置通知支持绝对实时 timerfd 的 CANCEL_ON_SET。测试覆盖正常到期和模拟跳变，没有手动更改宿主系统时间。
+- `sysinfo` 与 `/proc/meminfo` 共用 8 GiB 的客体预算。Darwin HV 以有效 EL0 页表项估算 RSS，跨进程发布到进程表，进程退出后不再累计。共享别名可能重复计入，未跟踪的引擎没有该驻留数据。预算减去驻留量是估算值，不能替代 PSS、宿主可回收量或真实的内存压力。
+- `oom_score_adj` 由线程组共享，fork 时继承，打开文件绑定任务身份。进程表快照版本 8 保存分数和普通用户的调整下限。注册 PSI 的默认规则参考 [Linux 6.6](https://raw.githubusercontent.com/torvalds/linux/v6.6/kernel/sched/psi.c)。ReDroid 的 [LowMemDetector](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/android-10.0.0_r1/services/core/jni/com_android_server_am_LowMemDetector.cpp) 使用 1 秒窗口，脚本通过 `--debug psi-5.10` 选择 [Linux 5.10](https://raw.githubusercontent.com/torvalds/linux/v5.10/kernel/sched/psi.c) 的 500 毫秒到 10 秒规则。init 可以设置该文件的属主和权限。
+- `/sys/power/wake_lock`、`wake_unlock` 和调试文件系统的 `wakeup_sources` 共用实例状态。遵循 [Linux wake lock](https://raw.githubusercontent.com/torvalds/linux/v5.10/kernel/power/wakelock.c) 的权限和超时接口。重复获取、解锁、超时次数与活动时间在读写时结算。当前只提供用户唤醒源，最多 128 个名称，不驱动宿主休眠。debugfs 仅支持这里需要的文件，根目录使用 0755，尚未完整实现挂载选项。挂载命名空间的实例上限为 128，回归同时保持 20 个子命名空间存活。
+
+### 连续冷启动的判据
+
+`cold_boot.py` 只在 Apple Silicon macOS 运行。每轮使用新目录和同一份二进制，保存 SHA-256、两次成功读取的时间、system_server 和父进程身份、用户 0 的凭据存储状态、DropBox 标签、客体日志和内核跟踪。遇到失败立即退出，不跳过失败轮次。默认观察时间 150 秒。记录结果在新目录的 `results.json` 和各轮子目录中，运行期间每隔约 10 秒保留等待快照和容量事件。历史是有限环，采样可能遗漏已覆盖的短事件。
+
+启动验收要求两次 `getprop sys.boot_completed` 均返回 `1`、`sys.user.0.ce_available=true`、system_server 与父进程 PID 一致，且未发现系统服务崩溃、Watchdog、容量事件或 DeadSystemException。应用 ANR、StrictMode 和其他 DropBox 标签单列。Camera2 和 Gallery3D 的开机接收器调用 `Camera.getNumberOfCameras`，等待未发布的 `media.camera`。这个镜像的 cameraserver 和 mediaserver 为 ARM32。64 位路径不覆盖相机、完整媒体栈或所有应用正常运行。NetworkStats 的按 UID 计费后端也尚未实现。

@@ -43,6 +43,7 @@
 #include "core/tty/pty.h"
 #include "core/snapshot/session_coord.h"
 #include "core/fs/binfmt_misc.h"
+#include "core/instance/power.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -147,6 +148,9 @@ struct Instance {
     KernelProcessTable *processes;
     KernelCamera *camera;
     KernelBinder *binder;
+    KernelPower *power;
+    KernelAttribute *pressure_attr;
+    int psi_legacy; // pre-5.16 Linux PSI trigger windows
     _Atomic uint32_t *mmap_rnd_bits; // system-wide ASLR policy, or the default when zero
     KernelDarwinScanout *darwin_scanout;
     _Atomic uint64_t *darwin_pointer; // x, y, buttons and scroll deltas
@@ -356,6 +360,9 @@ typedef struct {
     KernelSharedSockets inet_sockets;
     KernelCamera camera;
     KernelBinder binder;
+    int64_t boot_mono_ns, boot_continuous_ns;
+    KernelPower power;
+    KernelAttribute pressure_attr;
     _Atomic uint32_t mmap_rnd_bits;
     KernelDarwinScanout darwin_scanout; // transient display contents
     _Atomic uint64_t darwin_pointer;   // transient virtual HID input state

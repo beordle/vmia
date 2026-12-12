@@ -4,6 +4,7 @@
 #include "sys_misc.h"
 #include "abi/darwin/sandbox.h"
 #include "core/task/seccomp.h"
+#include "core/task/clock.h"
 #include "linux_errno.h"
 #include "fs/kernfs.h"
 #include "net/identity.h"
@@ -88,11 +89,14 @@ typedef struct {
 
 int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address) {
     LinuxSysinfo64 info = {0};
-    info.uptime = 3600;
-    info.totalram = UINT64_C(16) * 1024 * 1024 * 1024;
-    info.freeram  = UINT64_C(8)  * 1024 * 1024 * 1024;
-    info.bufferram = UINT64_C(512) * 1024 * 1024;
-    info.procs = 64;
+    int64_t now = kernel_clock_boottime_ns();
+    info.uptime = now / 1000000000 + !!(now % 1000000000);
+    KernelProcessTable *table = kernel_current ? kernel_process_table(kernel_current->process) : NULL;
+    uint64_t resident;
+    unsigned count = kernel_ptable_usage(table, &resident);
+    info.procs = count > UINT16_MAX ? UINT16_MAX : (uint16_t)count;
+    info.totalram = (uint64_t)KERNEL_RAM_KB * 1024;
+    info.freeram = kernel_free_kb(resident) * 1024;
     info.mem_unit = 1;
     if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(info), GUEST_WRITE) != sizeof(info))
         return -LINUX_EFAULT;

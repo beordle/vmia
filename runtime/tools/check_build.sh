@@ -219,6 +219,8 @@ runtime/display/*                   B
 tests/core/*                        EX
 tests/android/test_recording.py     I
 tests/android/record_wait.c         I
+tests/android/boot_kernel.c         I
+tests/android/cold_boot.py          I
 tests/android/*                     L
 tests/cli/*                         E
 tests/arch/*                        X

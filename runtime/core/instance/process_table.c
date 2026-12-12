@@ -809,6 +809,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
         if (error) result = error, record = NULL;
     }
     if (record) {
+        atomic_store(&records->resident[record - records->records], 0);
         uint64_t identity = ++records->last_identity;
         int32_t parent_tid = parent && creator_tid != parent->id ? creator_tid : 0;
         if (inherit_parent) {
@@ -829,6 +830,8 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
         KernelDarwinEntitlements *entitlements = &records->darwin_entitlements[record - records->records];
         memset(entitlements, 0, sizeof(*entitlements));
         if (creator) {
+            record->oom_score_adj = creator->oom_score_adj;
+            record->oom_score_adj_min = creator->oom_score_adj_min;
             record->pgid = creator->pgid;
             record->group_identity = creator->group_identity;
             record->sid = creator->sid;
@@ -1559,6 +1562,26 @@ int kernel_ptable_core_limit(KernelProcessTable *table, int32_t pid, const uint6
     }
     unlock(table);
     return result;
+}
+
+// An open /proc/TID file refers to one task allocation. Threads observe their
+// group's value. A privileged change also sets the unprivileged lower bound.
+int kernel_ptable_oom_adj(KernelProcessTable *table, int32_t tid, uint64_t identity, int *value,
+                          int write, int privileged) {
+    lock(table);
+    KernelPidRecord *t = find(table->records, tid);
+    KernelPidRecord *p = t && t->identity == identity ? live_process(table->records, t->tgid) : NULL;
+    int error = 0;
+    if (!p) error = -LINUX_ESRCH;
+    else if (!write) *value = p->oom_score_adj;
+    else if (*value < -1000 || *value > 1000) error = -LINUX_EINVAL;
+    else if (!privileged && *value < p->oom_score_adj_min) error = -LINUX_EPERM;
+    else {
+        p->oom_score_adj = (int16_t)*value;
+        if (privileged) p->oom_score_adj_min = (int16_t)*value;
+    }
+    unlock(table);
+    return error;
 }
 
 int kernel_ptable_dumpable(KernelProcessTable *table, int32_t pid, int set) {
@@ -3068,6 +3091,29 @@ int kernel_ptable_reaped_status(KernelProcessTable *table, int32_t observer, uin
     return error;
 }
 
+_Atomic uint64_t *kernel_ptable_resident(KernelProcessTable *table, int32_t pid) {
+    _Atomic uint32_t *work = kernel_ptable_work(table, pid);
+    if (!work) return NULL;
+    const KernelPidRecord *p = (const KernelPidRecord *)((char *)work - offsetof(KernelPidRecord, work));
+    return &table->records->resident[p - table->records->records];
+}
+
+unsigned kernel_ptable_usage(KernelProcessTable *table, uint64_t *resident) {
+    unsigned tasks = 0;
+    *resident = 0;
+    if (!table) return 1;
+    lock(table);
+    for (unsigned i = 0; i < used_slots(table->records); ++i) {
+        const KernelPidRecord *p = &table->records->records[i];
+        if (p->state == KERNEL_PID_FREE || p->state == KERNEL_PID_ZOMBIE) continue;
+        ++tasks;
+        if (p->kind == KERNEL_PID_PROCESS)
+            *resident += atomic_load_explicit(&table->records->resident[i], memory_order_relaxed);
+    }
+    unlock(table);
+    return tasks;
+}
+
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max) {
     int count = 0;
     lock(table);
@@ -3110,7 +3156,10 @@ int kernel_ptable_view(KernelProcessTable *table, int32_t id, KernelPidView *out
     KernelPidRecord *task = find(records, id);
     KernelPidRecord *process = task ? find_process(records, task->tgid) : NULL;
     if (process) {
-        *out = (KernelPidView){.task = *task, .process = *process, .program = *program_of(records, process),
+        *out = (KernelPidView){.task = *task, .process = *process,
+                               .resident = process->state == KERNEL_PID_ZOMBIE ? 0 :
+                                   atomic_load(&records->resident[process - records->records]),
+                               .program = *program_of(records, process),
                                .threads = 1, .foreground = -1};
         for (unsigned index = 0; index < used_slots(records); ++index) {
             const KernelPidRecord *record = &records->records[index];

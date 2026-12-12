@@ -36,6 +36,8 @@ enum {
 // Nanoseconds of the guest's monotonic clock, and of the realtime clock (the host's).
 int64_t kernel_clock_monotonic_ns(void);
 int64_t kernel_clock_realtime_ns(void);
+int64_t kernel_clock_boottime_ns(void);
+void kernel_clock_start(int64_t monotonic, int64_t boottime);
 
 // The host's monotonic clock and its realtime clock, in nanoseconds (each host's host_sync.c). The
 // monotonic clock does not advance while the host is asleep.

@@ -73,6 +73,10 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
         snapshot_put_u16(out, record->darwin_sandbox);
         snapshot_put_u8(out, record->darwin_platform_binary);
         snapshot_put_bytes(out, record->darwin_executable_uuid, sizeof(record->darwin_executable_uuid));
+        if (version >= 8) {
+            snapshot_put_u16(out, (uint16_t)(record->oom_score_adj + 1000));
+            snapshot_put_u16(out, (uint16_t)(record->oom_score_adj_min + 1000));
+        }
     } else {
         if (record->parent_tid || record->leader_exited || record->children_user_ns || record->children_system_ns) {
             snapshot_put_u32(out, (uint32_t)record->parent_tid);
@@ -125,6 +129,8 @@ static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces 
 }
 
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (table->records[i].oom_score_adj || table->records[i].oom_score_adj_min) return 8;
     if ((table->flags & KERNEL_PID_TABLE_DARWIN_BOOT) || table->darwin_init || table->last_darwin_coalition)
         return 7;
     for (size_t i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i)
@@ -263,6 +269,13 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
             record->darwin_sandbox = snapshot_get_u16(in);
             record->darwin_platform_binary = snapshot_get_u8(in);
             snapshot_get_bytes(in, record->darwin_executable_uuid, sizeof(record->darwin_executable_uuid));
+            if (version >= 8) {
+                int adj = (int)snapshot_get_u16(in) - 1000;
+                int min = (int)snapshot_get_u16(in) - 1000;
+                if (adj > 1000 || min > adj) in->error = -LINUX_EINVAL;
+                record->oom_score_adj = (int16_t)adj;
+                record->oom_score_adj_min = (int16_t)min;
+            }
         } else {
             if (snapshot_more(in)) {
                 record->parent_tid = (int32_t)snapshot_get_u32(in);

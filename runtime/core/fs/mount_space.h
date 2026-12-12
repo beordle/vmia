@@ -74,7 +74,9 @@ typedef struct KernelFsType {
 
 // Formats zeroed memory as an empty table: writes its generation only (core/instance/instance.h, "Zeroed is
 // empty").
-enum { KERNEL_MOUNT_NAMESPACES = 16 };
+// Reserve space for one private mount view per HV address space and the
+// initial namespace. An application launcher may keep all of them live.
+enum { KERNEL_MOUNT_NAMESPACES = 128 };
 void kernel_mount_space_format(KernelMountSpace *space);
 uint32_t kernel_mount_space_inode(const KernelFiles *files);
 int kernel_mount_space_clone(struct KernelFiles *files, struct Instance *instance);

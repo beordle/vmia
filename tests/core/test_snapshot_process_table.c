@@ -43,6 +43,52 @@ static KernelPidTable *read_payload(const void *data, size_t size, uint32_t vers
     return table;
 }
 
+static void check_oom_adjustment(void) {
+    KernelPidTable *records = empty_table();
+    KernelProcessTable table;
+    kernel_ptable_attach(&table, records, NULL, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 50, 51, "init"), 1);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 1, 52), 2);
+    KernelPidRecord thread;
+    CHECK_EQ(kernel_ptable_get(&table, 2, &thread), 0);
+    int value = -800;
+    CHECK_EQ(kernel_ptable_oom_adj(&table, 2, thread.identity + 1, &value, 1, 1), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_oom_adj(&table, 2, thread.identity, &value, 1, 1), 0);
+    value = -801;
+    CHECK_EQ(kernel_ptable_oom_adj(&table, 2, thread.identity, &value, 1, 0), -LINUX_EPERM);
+    value = 500;
+    CHECK_EQ(kernel_ptable_oom_adj(&table, 2, thread.identity, &value, 1, 0), 0);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 2, SIGCHLD_, 53, 54, "child"), 3);
+    CHECK_EQ(kernel_snapshot_process_table_version(records), 8);
+
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SECTION, 0);
+    kernel_snapshot_put_process_table(&writer, records);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+    SnapshotReader reader, payload;
+    uint32_t type, flags;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
+    int error;
+    KernelPidTable *back = read_payload(payload.data, payload.size, 8, &error);
+    CHECK_EQ(error, 0);
+    KernelProcessTable restored;
+    kernel_ptable_attach(&restored, back, NULL, NULL);
+    for (int id = 1; id <= 3; id += 2) {
+        KernelPidRecord process;
+        CHECK_EQ(kernel_ptable_get(&restored, id, &process), 0);
+        CHECK_EQ(process.oom_score_adj, 500);
+        CHECK_EQ(process.oom_score_adj_min, -800);
+    }
+    free(back);
+    free(stream.data);
+    free(records);
+}
+
 static void check_version_1(void) {
     KernelIdentity identity = {1000, 100, 1};
     kernel_identity_configure(&identity);
@@ -353,6 +399,7 @@ int main(void) {
     check_version_7();
     check_darwin_process_state(0);
     check_darwin_process_state(1);
+    check_oom_adjustment();
     check_version_1();
     check_version_0(2);
     check_version_0(3);

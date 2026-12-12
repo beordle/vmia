@@ -25,10 +25,25 @@ def check(vm, tmp):
     def query(kind, path, *args):
         return json.loads(cli("trace", kind, path, *args, "--json"))
 
-    for program in ("devices", "record_wait"):
+    for program in ("devices", "record_wait", "boot_kernel", "timerfd_cancel_on_set"):
+        base = here.parent / "elf-runtime/fixtures" if program.startswith("timerfd") else here
         subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", "-O2", "-Wall",
-                        "-Wextra", "-Werror", here / (program + ".c"), "-o", root / program], check=True)
+                        "-Wextra", "-Werror", base / (program + ".c"), "-o", root / program], check=True)
     run = ["run", "--engine", "hv", "--debug", "aarch64-4k", "--root", str(root) + ":immutable"]
+    kernel = tmp / "boot.vmtrace"
+    cli(*run, "--debug", "boot-clock", "--record", kernel, "/boot_kernel")
+    seen = {e["event"] for e in query("timeline", kernel)["events"]}
+    assert {"memory.oom_adj", "power.stats", "power.acquire", "power.release", "futex.wake"} <= seen, seen
+    pools = query("timeline", kernel, "--resource", "power.sources")["events"]
+    assert len(pools) == 1 and pools[0]["used"] == pools[0]["capacity"] == 128
+    assert pools[0]["requested"] == 1 and pools[0]["unit"] == "slots"
+    cli(*run, "/boot_kernel", "namespaces")
+    cli(*run, "/boot_kernel", "psi")
+    legacy = tmp / "psi.vmtrace"
+    cli(*run, "--debug", "psi-5.10", "--record", legacy, "/boot_kernel", "psi", "legacy")
+    assert any(e["event"] == "memory.psi" and e["flags"] & 4 and e["object"] == 1000000
+               for e in query("timeline", legacy)["events"])
+    cli(*run, "/timerfd_cancel_on_set", "expire")
     path = tmp / "devices.vmtrace"
     cli(*run, "--trace=binder", "--record", path, "--record-full", "/devices", "--check-trace")
     result = query("timeline", path)

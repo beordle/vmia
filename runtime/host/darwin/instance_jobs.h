@@ -57,6 +57,7 @@ typedef struct InstanceJobs {
     KernelPidTable *records;
     KernelProcessTable table;
     int events;
+    unsigned calendar_port; // HOST_NOTIFY_CALENDAR_SET receive right
     int record_fd;
     int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
     KernelBrokerHolds *holds;
