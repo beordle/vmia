@@ -1,6 +1,7 @@
 // A process's file state, mount view and path resolution (core/fd/files.h).
 
 #include "files.h"
+#include "core/fd/file_lock.h"
 #include "core/fs/dcache.h"
 #include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
@@ -1179,7 +1180,10 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo) {
 
 void kernel_files_after_fork(KernelFiles *files, int in_child) {
     GuestFdTable *table = files->table;
-    if (in_child) guest_fd_table_forked(table); // position locks another thread of the parent held
+    if (in_child) {
+        guest_fd_table_forked(table); // position locks another thread of the parent held
+        kernel_file_locks_forked();   // table.lock & stack waiters from parent threads
+    }
     size_t count;
     GuestFileDescription **found = descriptions_with(table, 0, &count);
     if (found) {

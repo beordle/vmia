@@ -32,6 +32,7 @@
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/exec_hooks.h"
+#include "core/fd/file_lock.h"
 #include "core/event/futex.h"
 #include "../../core/host_sync.h"
 #include "core/mm/mm.h"
@@ -1264,11 +1265,16 @@ static pid_t fork_host_child(sigset_t *mask) {
     // the engine's last).
     pthread_mutex_lock(&children_lock);
     pthread_mutex_lock(&threads_lock);
+    darwin_instance_shared_before_fork();
     if (task.engine->before_fork) task.engine->before_fork();
+    kernel_file_locks_before_fork();
     kernel_epoll_before_fork(host_events_registry());
     pid_t pid = fork();
     int error = errno;
-    if (pid) kernel_epoll_after_fork_parent(host_events_registry());
+    if (pid) {
+        kernel_epoll_after_fork_parent(host_events_registry());
+        kernel_file_locks_after_fork_parent();
+    }
     if (task.engine->after_fork) task.engine->after_fork(!pid);
     if (!pid) {
         memset(&threads_lock, 0, sizeof(threads_lock));
@@ -1280,6 +1286,7 @@ static pid_t fork_host_child(sigset_t *mask) {
         task.child_events = -1;
         while (task.host_children) forget_host_child(&task.host_children);
     } else {
+        darwin_instance_shared_after_fork_parent();
         pthread_mutex_unlock(&threads_lock);
         pthread_mutex_unlock(&children_lock);
         pthread_sigmask(SIG_SETMASK, mask, NULL);
@@ -2059,6 +2066,7 @@ int64_t darwin_guest_spawn(KernelTask *caller, const DarwinSpawnRequest *request
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, outcome)) return -darwin_linux_errno(errno);
     fcntl(outcome[0], F_SETFD, FD_CLOEXEC);
     fcntl(outcome[1], F_SETFD, FD_CLOEXEC);
+    kernel_lock_acquire(caller, KSYS_LOCK_ALL);
     int64_t pid = kernel_clone_guest(caller, (KernelCloneArgs){.flags = 17}, KERNEL_TASK_PROCESS);
     if (!pid) {
         kernel_lock_release(caller);

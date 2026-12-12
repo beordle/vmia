@@ -823,6 +823,9 @@ static void deliver_after(KernelTask *task, GuestContext *regs, uint64_t number,
     for (;; signal = 0) {
         if (!signal) {
             if (!(signal = take_signal(task, ~task->signal_mask, &info))) break;
+            // A signal may arrive after exit_work()'s initial deliverable check: upgrade to SIGNAL
+            // before touching ptrace state, shared_dispositions, or process->tasks.
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
             // The tracer passes the signal on, replaces it or suppresses it.
             if (kernel_ptrace_traced(task)) {
                 if (kernel_ptrace_stop_signal(task, number == (uint64_t)NO_SYSCALL ? -1 : (int64_t)number, &info)) {
@@ -1317,6 +1320,7 @@ int64_t kernel_sigreturn(KernelTask *task) {
     if (process->abi->signal_frame_pop(process->memory, signal_layout(process), regs, &mask, &altstack)) {
         // A frame that cannot be read back (or holds state the CPU would refuse) ends the thread;
         // what it says of the mask and the alternate stack is not to be trusted either.
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
         set_action(process, SIGSEGV_, (LinuxSigAction){0});
         default_action(process, SIGSEGV_);
         return process->abi->syscall_value(regs);

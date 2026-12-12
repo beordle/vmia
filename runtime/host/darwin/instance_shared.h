@@ -9,7 +9,9 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker);
 // in its guest parent's worker), and those of processes it no longer has. Takes a lock of its own,
 // after the process's.
 void darwin_instance_shared_import(KernelLocalInstance *local);
-// In the child of a host fork: another thread may have been importing as the parent forked.
+// Serialize import_lock across host fork(); in child, re-initialize it cleanly.
+void darwin_instance_shared_before_fork(void);
+void darwin_instance_shared_after_fork_parent(void);
 void darwin_instance_shared_forked(void);
 // Sleeps until *word is no longer `seen`, at most `timeout_ms` (-1: no limit); a host signal may end
 // it early.

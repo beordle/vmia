@@ -53,6 +53,7 @@ static void fork_child(void) { fixed_native_fork_child(1); }
 
 const DarwinGuestEngine aarch64_guest_engine = {
     .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64, .check = check_program, .replace = replace_program,
+    .before_fork = fixed_native_before_fork, .after_fork = fixed_native_after_fork,
     .forked = fork_child,
 };
 

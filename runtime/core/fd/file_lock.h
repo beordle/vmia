@@ -146,6 +146,12 @@ void kernel_file_locks_release(const void *owner);
 // returns how many there are.
 size_t kernel_file_locks_held(const void *owner, KernelHeldLock *held, size_t capacity);
 
+// Fork hooks for the host-process lock table: before_fork / after_fork_parent serialize table.lock
+// across host fork(), and forked re-initializes table.lock and clears stale stack waiters in child.
+void kernel_file_locks_before_fork(void);
+void kernel_file_locks_after_fork_parent(void);
+void kernel_file_locks_forked(void);
+
 struct Instance;
 
 typedef struct {

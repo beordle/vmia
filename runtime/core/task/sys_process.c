@@ -700,7 +700,7 @@ int kernel_terminal_access(KernelTask *task, const GuestFdResource *resource, Ke
     if (!background || kernel_ptable_job(table, pid, JOB_GET_GROUP, 0, 0, 0, &group)) return 0;
     if (access == KERNEL_TERMINAL_WRITE && !stops_output(resource)) return 0;
     int signal = access == KERNEL_TERMINAL_READ ? LINUX_SIGTTIN : LINUX_SIGTTOU;
-    if (kernel_signal_action(task->process, signal)->handler == KERNEL_SIG_IGN ||
+    if (__atomic_load_n(&task->process->actions[signal - 1].handler, __ATOMIC_ACQUIRE) == KERNEL_SIG_IGN ||
         (task->signal_mask & (UINT64_C(1) << (signal - 1))))
         return access == KERNEL_TERMINAL_READ ? -LINUX_EIO : 0;
     // An orphaned group would stay stopped, with nobody of its session to continue it.
