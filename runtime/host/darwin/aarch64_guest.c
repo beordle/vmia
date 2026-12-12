@@ -21,7 +21,9 @@ void aarch64_guest_set_diagnostics(int diagnostic_fd, int trace) {
     diagnostics.diagnostic_fd = diagnostic_fd;
     diagnostics.trace = trace;
 }
-int aarch64_guest_diagnostic_fd(void) { return diagnostics.diagnostic_fd; }
+void aarch64_guest_trace_stderr(const char *data, size_t size) {
+    if (diagnostics.diagnostic_fd >= 0) dprintf(diagnostics.diagnostic_fd, "%.*s", (int)size, data);
+}
 
 // Checks a program core/ prepared (core/task/program.h). Returns NULL, or what keeps it from running.
 static const char *check_program(const KernelProgram *program) {

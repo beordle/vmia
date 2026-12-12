@@ -163,7 +163,7 @@ typedef struct KernelChannels {
     void (*listener)(void *context, uint32_t channel);
     void *listener_context;
     // This view's notification for senders waiting for shared queue space.
-    void (*space_changed)(void *context);
+    void (*space_changed)(void *context, int aborted);
     void *space_context;
 } KernelChannels;
 

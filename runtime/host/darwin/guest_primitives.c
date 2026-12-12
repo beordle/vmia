@@ -1,9 +1,9 @@
 #include "guest_primitives.h"
+#include "aarch64_guest.h"
 #include "gpu_ipc.h"
 #include "gpu_metal.h"
 #include "fixed_native.h"
 #include "darwin_guest.h"
-#include "aarch64_guest.h"
 #include "shared_cache.h"
 #include "darwin_file.h"
 #include "proxy_fs.h"
@@ -684,13 +684,13 @@ const DarwinHost darwin_guest_primitives = {
     .file_volume = host_file_volume,
     .root_device_status = darwin_guest_root_device_status,
     .sandbox_builtin = darwin_guest_sandbox_builtin,
-    .diag_fd = aarch64_guest_diagnostic_fd,
     .map_shared_cache = darwin_shared_cache_map,
     .map_shared_object = darwin_guest_map_shared_object,
     .unlock_before_wait = darwin_guest_unlock_for_wait,
     .lock_after_wait = darwin_guest_lock_after_wait,
     .service_lookup = host_service_lookup,
     .service_has_graphics = host_service_has_graphics,
+    .trace_stderr = aarch64_guest_trace_stderr,
     .service_exchange = host_service_exchange,
     .service_discard = host_service_discard,
     .service_receiver_open = host_service_receiver_open,

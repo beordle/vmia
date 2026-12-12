@@ -1056,6 +1056,25 @@ display/display_headless.c
 [display-darwin]
 display/gui_darwin.c
 
+# Standalone Darwin units built with their own SDK, ARC and bundle flags.
+[darwin-metal]
+host/darwin/gpu_metal.m
+
+[guest-metal]
+guest/darwin/VMIAMetal/VMIAMetal.m
+
+[guest-audio]
+guest/darwin/VMIAAudio/VMIAAudio.c
+
+[guest-camera]
+guest/darwin/VMIACamera/VMIACamera.c
+
+[guest-sim-framebuffer]
+guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m
+
+[guest-sim-hid]
+guest/darwin/VMIASimHID/VMIASimHID.m
+
 [display-cocoa]
 display/display_cocoa.m
 

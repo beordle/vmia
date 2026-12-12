@@ -166,7 +166,7 @@ done <"$tmp/listed"
 
 # 4, the other side: the build and test scripts name compilation units only through sources.txt.
 # A line that reads a source file as data says so with a comment "# data".
-grep -rnE --exclude-dir=legacy --exclude-dir=vtrace_darwin --include='*.sh' --include='*.py' '(\$runtime|runtime)/[A-Za-z0-9_./-]*\.(c|S|m)\b' \
+grep -rnE --exclude-dir=legacy --exclude-dir=vtrace_darwin --include='*.sh' --include='*.py' '(^|[^A-Za-z0-9_-])(\$runtime|runtime)/([A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(c|S|m)\b' \
         . ../tests 2>/dev/null | grep -vE '^[^:]*:[0-9]+:[[:space:]]*#|# data' >"$tmp/listed-by-hand" || :
 while read -r line; do
     printf 'check_layout: %s: a compilation unit written out by hand; use a target of sources.txt\n' "$line" >&2
@@ -222,16 +222,28 @@ cd ..
 # those that start as an executable does: ELF, Mach-O (both byte orders, 32 and 64 bits, universal)
 # or PE ("MZ").
 if [ "$in_git" -eq 1 ]; then
-    git ls-files -z --cached --others --exclude-standard | xargs -0 sh -c 'for f; do [ -f "$f" ] && [ ! -L "$f" ] && printf "%s\n" "$f"; done' sh >"$tmp/repo"
+    git ls-files -z --cached --others --exclude-standard >"$tmp/repo"
 else
-    find . -name .git -prune -o -type f -print | sed 's|^\./||' >"$tmp/repo"
+    find . -name .git -prune -o -type f -print0 >"$tmp/repo"
 fi
-while read -r path; do
-    magic=$(od -An -tx1 -N4 "$path" 2>/dev/null | tr -d ' \n')
-    case $magic in
-        7f454c46|cffaedfe|feedfacf|cefaedfe|feedface|cafebabe|4d5a*)
-            printf 'check_layout: %s is an executable; build outputs are not committed\n' "$path" >&2
-            status=1 ;;
-    esac
-done <"$tmp/repo"
+# One reader for all files. Preserve NUL-delimited paths, including newlines.
+python3 - "$tmp/repo" <<'PYTHON' || status=1
+import os
+import sys
+
+magic = tuple(bytes.fromhex(value) for value in (
+    "7f454c46", "cffaedfe", "feedfacf", "cefaedfe", "feedface", "cafebabe", "4d5a"
+))
+bad = False
+with open(sys.argv[1], "rb") as paths:
+    for path in paths.read().split(b"\0"):
+        if not path or os.path.islink(path) or not os.path.isfile(path):
+            continue
+        with open(path, "rb") as source:
+            if source.read(4).startswith(magic):
+                print(f"check_layout: {os.fsdecode(path)} is an executable; build outputs are not committed",
+                      file=sys.stderr)
+                bad = True
+sys.exit(int(bad))
+PYTHON
 exit "$status"

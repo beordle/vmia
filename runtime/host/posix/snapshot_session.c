@@ -390,9 +390,10 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
         if (atomic_load_explicit(&coord->state, memory_order_acquire) != SNAPSHOT_COORD_CAPTURING) {
             err = -LINUX_EINTR;
         } else {
-            FILE *tmp = tmpfile();
+            FILE *tmp = ops->open_stream ? ops->open_stream() : tmpfile();
             if (!tmp) {
-                err = -LINUX_ENOMEM;
+                snprintf(save.message, sizeof(save.message), "cannot open peer snapshot stream: %s", strerror(errno));
+                err = -LINUX_EIO;
             } else {
                 PeerTmpStream stream = {.file = tmp, .bytes = 0};
                 SnapshotWriter writer;
@@ -419,9 +420,10 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
 
         if (err) {
             me->error = err;
+            if (!save.message[0]) snprintf(save.message, sizeof(save.message), "peer capture failed (%d)", err);
             // The member's message is shorter than the save's: the reason is cut, not lost.
             snprintf(me->message, sizeof(me->message), "%.*s", (int)sizeof(me->message) - 1,
-                     save.message[0] ? save.message : "peer capture failed");
+                     save.message);
             atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_FAILED, memory_order_release);
             coord_ring(inst);
         } else {

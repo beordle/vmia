@@ -149,6 +149,8 @@ tests/elf-runtime/suite.py          U
 tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
+tests/elf-runtime/fixtures/darwin_channel_wake.c I
+tests/elf-runtime/fixtures/darwin_workqueue_slots.c I
 tests/elf-runtime/fixtures/darwin_shared_entry.c I
 tests/elf-runtime/fixtures/darwin_authenticated_load.c I
 tests/elf-runtime/*                 -
@@ -791,6 +793,26 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin VFS volume attributes: passed on macOS and Shadow'
+        channel_wake=$out/I.channel-wake
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_channel_wake.c" -o "$channel_wake" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$channel_wake"
+        } >"$out/I.channel-wake.log" 2>&1; then
+            sed 's/^/    /' "$out/I.channel-wake.log" | tail -n 40
+            fail I "Darwin Mach channel notifications"
+            return
+        fi
+        printf '%s\n' '    Darwin Mach channel notifications: passed on Shadow'
+        workqueue_slots=$out/I.workqueue-slots
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_workqueue_slots.c" -o "$workqueue_slots" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$workqueue_slots"
+        } >"$out/I.workqueue-slots.log" 2>&1; then
+            sed 's/^/    /' "$out/I.workqueue-slots.log" | tail -n 40
+            fail I "Darwin workqueue slot reuse"
+            return
+        fi
+        printf '%s\n' '    Darwin workqueue slot reuse: passed on Shadow'
         shared_entry=$out/I.shared-entry
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_shared_entry.c" -o "$shared_entry" &&

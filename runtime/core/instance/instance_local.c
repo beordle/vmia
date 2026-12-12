@@ -11,10 +11,12 @@
 
 static KernelLocalInstance *local_of(Instance *instance) { return (KernelLocalInstance *)instance; }
 
-static void channel_space_changed(void *context) {
+static void channel_space_changed(void *context, int aborted) {
     KernelLocalInstance *local = context;
     kernel_wake_notify(&local->wake, &local->shared->events.channel_space, GUEST_EVENT_OUT);
-    kernel_wake_notify(&local->wake, &local->shared->events.channel_notify, GUEST_EVENT_IN);
+    kernel_wake_notify(&local->wake, &local->shared->events.channel_writable, GUEST_EVENT_IN);
+    // A normal dequeue cannot turn a send right into a dead name.
+    if (aborted) kernel_wake_notify(&local->wake, &local->shared->events.channel_notify, GUEST_EVENT_IN);
 }
 
 // The loopback table is guarded by its lock word, taken as the process table takes its own.

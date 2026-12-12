@@ -1997,11 +1997,26 @@ static const char *linux_peer_prepare(void *opaque, KernelSnapshotSave *save, Mm
     return NULL;
 }
 
+// The Linux worker has no writable host temporary directory. A private
+// anonymous file can be streamed to the broker without opening a pathname.
+static FILE *linux_peer_stream(void) {
+    int fd = memfd_create("vmia-peer-snapshot", MFD_CLOEXEC);
+    if (fd < 0) return NULL;
+    FILE *stream = fdopen(fd, "w+b");
+    if (!stream) {
+        int error = errno;
+        close(fd);
+        errno = error;
+    }
+    return stream;
+}
+
 static void *linux_peer_checkpoint_main(void *arg) {
     WorkerProcess *self = arg;
     const PosixSnapshotPeerOps ops = {
         .after_freeze = linux_peer_after_freeze,
         .prepare = linux_peer_prepare,
+        .open_stream = linux_peer_stream,
     };
     posix_snapshot_peer_serve(&self->process, &ops, self);
     return NULL;
@@ -2070,7 +2085,12 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
 
     int multi = count > 1 && coord && inst->fetch_handle;
     int error = 0;
-    if (multi) error = posix_snapshot_leader_prepare(inst, same_cpu, pids, count, message, capacity);
+    if (multi) {
+        error = posix_snapshot_leader_prepare(inst, same_cpu, pids, count, message, capacity);
+        // The freeze barrier may have admitted new children or removed exited peers.
+        count = coord->member_count;
+        for (unsigned i = 0; i < count; ++i) pids[i] = (uint32_t)coord->members[i].pid;
+    }
 
     if (!error) {
         LinuxSessionSaveCtx ctx = {
@@ -2088,7 +2108,7 @@ static void resume_snapshot(void *host, int end) {
     WorkerProcess *self = host;
     Instance *inst = self->process.instance;
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
-    int multi = coord && coord->member_count > 1 &&
+    int multi = coord && coord->member_count > 0 &&
                 atomic_load_explicit(&coord->state, memory_order_acquire) != SNAPSHOT_COORD_IDLE;
     if (end) {
         if (multi) posix_snapshot_leader_commit(inst);

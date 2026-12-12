@@ -318,18 +318,39 @@ static void check_darwin_process_state(int responsibility) {
     free(records);
 }
 
-int main(void) {
+static void check_version_7(void) {
     KernelPidTable *records = empty_table();
-    records->darwin_sandbox_policies[0].references = 1;
+    records->darwin_sandbox_policies[0] = (KernelDarwinSandboxPolicy){.references = 1, .size = 2, .bytes = {7, 42}};
+    CHECK_EQ(kernel_snapshot_process_table_version(records), 7);
     SnapshotWriter writer;
     Stream stream = {0};
     snapshot_writer_init(&writer, collect, &stream);
     snapshot_begin(&writer, SECTION, 0);
     kernel_snapshot_put_process_table(&writer, records);
-    CHECK_EQ(writer.error, -LINUX_ENOTSUP);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
     snapshot_writer_release(&writer);
+
+    SnapshotReader reader, payload;
+    uint32_t type, flags;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
+    int error;
+    KernelPidTable *restored = read_payload(payload.data, payload.size, 7, &error);
+    CHECK_EQ(error, 0);
+    CHECK_EQ(restored->darwin_sandbox_policies[0].references, 1);
+    CHECK_EQ(restored->darwin_sandbox_policies[0].size, 2);
+    CHECK_EQ(restored->darwin_sandbox_policies[0].bytes[0], 7);
+    CHECK_EQ(restored->darwin_sandbox_policies[0].bytes[1], 42);
+    free(restored);
+    free(read_payload(payload.data, payload.size - 1, 7, &error));
+    CHECK_EQ(error, -LINUX_EINVAL);
     free(stream.data);
     free(records);
+}
+
+int main(void) {
+    check_version_7();
     check_darwin_process_state(0);
     check_darwin_process_state(1);
     check_version_1();
