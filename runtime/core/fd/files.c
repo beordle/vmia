@@ -777,7 +777,7 @@ int kernel_path_relink(const KernelPath *path, const KernelFsLink *link, char *o
 
 // Walks `path` from where `at` is. Returns 0 with `at` at what the path names; sets *trailing
 // when its last component is followed by a slash.
-static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailing) {
+static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailing, KernelStat *leaf) {
     int error = kernel_walk_init(&at->walk, path);
     if (error) return error;
     for (;;) {
@@ -803,6 +803,23 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
             if ((error = enter_mount(at, mount))) return error;
             continue;
         }
+        // A server holding both layers can do a metadata walk locally.
+        // Keep take_whole's mount, fallback and dot-component exclusions.
+        // On a miss restore the candidate and let the normal walk decide.
+        if (leaf && !last && !at->lexical && at->mount->stat_tree && !at->files->root.mount &&
+            at_mount_root(at) && at->absolute_length == 1 && at->policy <= KERNEL_FS_CACHE_REVALIDATE) {
+            int ends_in_slash = *trailing;
+            if (take_whole(at, name, at->walk.length, &ends_in_slash)) {
+                KernelStat status;
+                if (!at->mount->stat_tree(at->mount->fs, at->sub, &status)) {
+                    *leaf = status;
+                    *trailing = ends_in_slash;
+                    return 0;
+                }
+                at->sub[0] = 0;
+                at->absolute[at->candidate_length] = 0;
+            }
+        }
         if (may_take_whole(at, flags) && take_whole(at, name, at->walk.length, trailing)) {
             at->whole = 1;
             return 0;
@@ -815,8 +832,14 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         KernelStat status;
         ResolveLevel child;
         int by_node = walks_nodes(at) && !at->sub[0];
-        error = by_node ? lookup_entry(at, name, &status, last ? NULL : &child) : ask_stat(at, name, 1, &status);
+        // For stat, a fresh probe for a final symlink also answers the
+        // caller's question for regular files and directories. Never hand
+        // out a cached stat here: revalidation may not check access time.
+        int probe = leaf && last && by_node && at->policy <= KERNEL_FS_CACHE_REVALIDATE;
+        error = by_node && !probe ? lookup_entry(at, name, &status, last ? NULL : &child)
+                                  : ask_stat(at, name, 1, &status);
         uint32_t type = error ? 0 : status.mode & 0170000;
+        if (probe && (type == KERNEL_S_IFDIR || type == KERNEL_S_IFREG)) *leaf = status;
         if (by_node && !error && !last && type == 0040000) {
             // Search permission in the directory the walk goes on in.
             if ((error = kernel_cred_permission(kernel_cred_current(), status.mode, status.uid, status.gid,
@@ -893,7 +916,8 @@ static void resolve_give(Resolve *at) {
 }
 
 static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out,
-                        char *absolute, size_t cap) {
+                        char *absolute, size_t cap, KernelStat *leaf) {
+    if (leaf) leaf->mode = 0;
     out->mount = NULL;
     out->node = (KernelFsNode){0};
     out->node_owned = out->trailing_slash = out->has_id = out->has_status = out->whole = 0;
@@ -944,7 +968,7 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
     if (!error) {
         size_t length = strlen(path);
         out->trailing_slash = length && path[length - 1] == '/';
-        error = walk_path(at, path, flags, &out->trailing_slash);
+        error = walk_path(at, path, flags, &out->trailing_slash, leaf);
     }
     // All components, including symlinks and dirfd-relative names, now have a guest path.
     if (!error && task && task->process)
@@ -984,12 +1008,17 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
 }
 
 int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out) {
-    return resolve_path(files, dirfd, path, flags, out, NULL, 0);
+    return resolve_path(files, dirfd, path, flags, out, NULL, 0, NULL);
+}
+
+int kernel_path_resolve_stat(KernelFiles *files, int dirfd, const char *path, unsigned flags,
+                             KernelPath *out, KernelStat *leaf) {
+    return resolve_path(files, dirfd, path, flags, out, NULL, 0, leaf);
 }
 
 int kernel_path_resolve_absolute(KernelFiles *files, const char *path, unsigned flags, KernelPath *out,
                                   char *absolute, size_t cap) {
-    return resolve_path(files, KERNEL_AT_FDCWD, path, flags, out, absolute, cap);
+    return resolve_path(files, KERNEL_AT_FDCWD, path, flags, out, absolute, cap, NULL);
 }
 
 void kernel_path_release(KernelPath *path) {

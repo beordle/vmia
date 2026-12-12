@@ -30,6 +30,10 @@
 // Mounts in one process's table: the worker's start-up mounts and the instance's run-time ones.
 enum { KERNEL_MOUNT_MAX = 48, KERNEL_MOUNT_ROOT_MAX = 192 };
 
+// A single probe from the mount root, only for a regular file or directory
+// with universally searchable ancestors and no symlinks. Nonzero means walk.
+typedef int (*KernelTreeStat)(void *fs, const char *path, KernelStat *out);
+
 typedef struct KernelMount {
     char prefix[64];          // where it is mounted, "/" or "/a/b"
     const KernelFsOps *ops;
@@ -56,6 +60,7 @@ typedef struct KernelMount {
     int has_root_id;
     // strlen(prefix): a walk compares only a path of this length with the prefix.
     uint32_t prefix_length;
+    KernelTreeStat stat_tree;
 } KernelMount;
 
 struct KernelDentry;
@@ -268,6 +273,10 @@ int kernel_path_resolve_absolute(KernelFiles *files, const char *path, unsigned 
                                   char *absolute, size_t cap);
 // A resolved entry's absolute name in the guest mount namespace, including a missing last component.
 int kernel_path_guest_name(const KernelPath *path, char *out, size_t size);
+// A metadata caller may reuse a fresh final stat from this walk. On
+// success leaf->mode is zero when the caller still has to stat the result.
+int kernel_path_resolve_stat(KernelFiles *files, int dirfd, const char *path, unsigned flags,
+                             KernelPath *out, KernelStat *leaf);
 void kernel_path_release(KernelPath *path);
 // After a call that changed the entry `path` names (made, removed or renamed it, or changed its
 // mode, owner or attributes), once its file system made the change: what the directory entry

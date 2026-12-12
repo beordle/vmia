@@ -233,6 +233,16 @@ static void fs_node_release(void *opaque, KernelFsNode node) {
 
 static const KernelFsNode ROOT_NODE = {.handle = (uintptr_t)(intptr_t)-1};
 
+static int proxy_overlay_stat_tree(void *opaque, const char *path, KernelStat *out) {
+    const KernelOverlayFs *overlay = opaque;
+    const KernelHostfs *lower = overlay->layers[1].fs;
+    RootfsReply reply;
+    if (call(lower->fs, ROOTFS_OVERLAY_STAT, ROOT_NODE, path, overlay->device, 0, &reply, NULL) || reply.outcome)
+        return KERNEL_FS_WALK;
+    *out = reply.stat;
+    return 0;
+}
+
 int proxy_fs_measure_platform_code(const ProxyFs *fs, const GuestFdResource *file,
                                    uint8_t digest[SHA256_DIGEST_BYTES]) {
     if (darwin_file_owner(file) != fs || file->kind != GUEST_FILE_NATIVE) return -LINUX_EACCES;
@@ -517,6 +527,9 @@ int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *in
             dirs[plan->dir_count++] = (KernelMountPlanDir){fs[mount].prefix, layer, flags};
         }
     }
+    if (plan->root_is_host && plan->upper == KERNEL_MOUNT_UPPER_DIR &&
+        !((fs[0].flags | fs[1].flags) & ROOTFS_IMMUTABLE) && !fs[0].is_direct && !fs[1].is_direct)
+        plan->overlay_stat_tree = proxy_overlay_stat_tree;
     return 0;
 }
 

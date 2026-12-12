@@ -139,6 +139,61 @@ static void check_targeted_ring(void) {
     CHECK_EQ(atomic_load(&area->doorbells[0].ring), 1);
 }
 
+// A notify may win before the receiving thread reaches the host wait.
+// A second receiver must not overwrite that wake until the first disarms.
+typedef struct {
+    int waits, wakes;
+    _Atomic uint32_t *word;
+} ChannelProbe;
+
+static void channel_sleep(void *context, _Atomic uint32_t *word, uint32_t seen, int64_t duration) {
+    ChannelProbe *probe = context;
+    CHECK(word == probe->word);
+    CHECK_EQ(atomic_load(word), seen);
+    CHECK_EQ(duration, -1);
+    ++probe->waits;
+}
+
+static void channel_wake(void *context, int64_t host, _Atomic uint32_t *word) {
+    ChannelProbe *probe = context;
+    CHECK(word == probe->word);
+    CHECK_EQ(host, 42);
+    ++probe->wakes;
+}
+
+static void check_channel_wait(void) {
+    KernelWakeArea *area = &shared->area;
+    memset(area, 0, sizeof(*area));
+    KernelWakeDoorbell *bell = &area->doorbells[0];
+    atomic_store(&bell->pid, 7);
+    atomic_store(&bell->host, 42);
+    atomic_store(&area->pid_doorbell[7], 1);
+    ChannelProbe probe = {.word = &bell->channel};
+    const KernelWakeHost host = {.wait_ns = channel_sleep, .wake = channel_wake};
+    KernelWake wake = {.area = area, .host = &host, .context = &probe};
+    KernelChannelWait first, second;
+    CHECK(kernel_wake_channel_arm(&wake, 23, &first));
+    CHECK(!kernel_wake_channel_arm(&wake, 24, &second));
+    CHECK(!kernel_wake_channel_notify(&wake, 8, 23));
+    CHECK(!kernel_wake_channel_notify(&wake, 7, 24));
+    CHECK(kernel_wake_channel_notify(&wake, 7, 23));
+    CHECK(!kernel_wake_channel_notify(&wake, 7, 23));
+    CHECK(!kernel_wake_channel_arm(&wake, 23, &second));
+    kernel_wake_channel_wait(&first, -1);
+    CHECK_EQ(probe.waits, 0);
+    CHECK_EQ(probe.wakes, 1);
+    kernel_wake_channel_disarm(&first);
+    CHECK(kernel_wake_channel_arm(&wake, 24, &second));
+    kernel_wake_channel_wait(&second, 0);
+    CHECK_EQ(probe.waits, 0);
+    kernel_wake_channel_wait(&second, -1);
+    CHECK_EQ(probe.waits, 1);
+    kernel_wake_channel_interrupt(&second, 0);
+    CHECK_EQ(probe.wakes, 2);
+    kernel_wake_channel_disarm(&second);
+    CHECK(!kernel_wake_channel_notify(&wake, 7, 24));
+}
+
 // A transient shared point may have several senders in one process. The last
 // one must disarm it: after unlinking it the relay cannot find the point again.
 static void check_last_sender(void) {
@@ -163,6 +218,7 @@ int main(void) {
     if (shared == MAP_FAILED) return 1;
     check_local();
     check_targeted_ring();
+    check_channel_wait();
     check_processes();
     return check_result();
 }

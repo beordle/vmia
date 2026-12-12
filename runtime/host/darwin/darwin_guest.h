@@ -19,7 +19,8 @@ void darwin_guest_child_notice(void *context, const KernelPidNotice *notice);
 // what the relay does at each service, which takes what it needs; and the table host's collect,
 // wait and receive (core/instance/process_table.h, KernelProcessTableHost), in a wait's call
 // (receive takes the process's SIGNAL locks, to the end of the call).
-void darwin_guest_service_children(void);
+// Returns the next deferred scan in milliseconds, or -1 when none is pending.
+int darwin_guest_service_children(void);
 void darwin_guest_quiesce_relays(int enable);
 void darwin_guest_collect_children(void);
 int darwin_guest_wait_children(KernelTask *waiter, _Atomic uint32_t *events, uint32_t seen);

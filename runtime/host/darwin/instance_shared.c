@@ -200,22 +200,28 @@ static void import_exits(KernelLocalInstance *local) {
 // The supervisor never follows data from the instance mapping.
 static int service_instance(void *context) {
     KernelLocalInstance *local = context;
-    darwin_guest_service_children();
+    int child_ms = darwin_guest_service_children();
     int poll_ms = kernel_host_ready_sample(&local->host_ready);
+    if (child_ms >= 0 && (poll_ms < 0 || child_ms < poll_ms)) poll_ms = child_ms;
     return poll_ms >= 0 && poll_ms < 250 ? poll_ms : 250;
 }
 
-void darwin_instance_wait_word(_Atomic uint32_t *word, uint32_t seen, int timeout_ms) {
-    if (!timeout_ms || atomic_load(word) != seen) return;
+static void wait_word_ns(void *context, _Atomic uint32_t *word, uint32_t seen, int64_t duration) {
+    (void)context;
+    if (!duration || atomic_load(word) != seen) return;
     if (__builtin_available(macOS 14.4, *)) {
-        if (timeout_ms < 0)
+        if (duration < 0)
             os_sync_wait_on_address(word, seen, sizeof(*word), OS_SYNC_WAIT_ON_ADDRESS_SHARED);
         else
             os_sync_wait_on_address_with_timeout(word, seen, sizeof(*word), OS_SYNC_WAIT_ON_ADDRESS_SHARED,
-                                                OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)timeout_ms * 1000000);
+                                                OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)duration);
     } else {
         nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
     }
+}
+
+void darwin_instance_wait_word(_Atomic uint32_t *word, uint32_t seen, int timeout_ms) {
+    wait_word_ns(NULL, word, seen, (int64_t)timeout_ms * 1000000);
 }
 
 static void wait_word(void *context, _Atomic uint32_t *word, uint32_t seen, int timeout_ms) {
@@ -244,18 +250,22 @@ static int relay_thread(void *context, const KernelWakeThread *start) {
     return -linux_errno_from_posix(error);
 }
 
-static const KernelWakeHost wake_host = {.wait = wait_word, .wake = wake_word, .thread = relay_thread};
+static const KernelWakeHost wake_host = {
+    .wait = wait_word, .wake = wake_word, .thread = relay_thread, .wait_ns = wait_word_ns,
+};
 
 // The table holds the signal (core/instance/process_table.h, notify): this wakes the waits, and
 // the recipient's relay for a SIGCHLD in the child mailbox.
 static void notify_parent(void *context, const KernelPidNotice *notice) {
     KernelLocalInstance *local = context;
+    int remote = notice->channel && notice->pid > 0 && notice->pid != local->processes.self;
+    if (remote && kernel_wake_channel_notify(&local->wake, notice->pid, notice->channel)) return;
     wake_word(context, notice->host, notice->events);
     // M:N guest threads can be parked on this word; their host workers are
     // polling the scheduler, not sleeping in os_sync_wait_on_address.
     kernel_wake_ring_host(&local->wake, notice->host);
     if (notice->mailbox) kernel_wake_notify(&local->wake, &local->shared->events.host_requests, GUEST_EVENT_IN);
-    else if (notice->doorbell && notice->pid > 0 && notice->pid != local->processes.self)
+    else if (remote)
         kernel_wake_ring_pid(&local->wake, notice->pid);
 }
 

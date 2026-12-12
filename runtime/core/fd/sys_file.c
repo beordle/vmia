@@ -197,30 +197,42 @@ static int stat_file(KernelFiles *files, int fd, KernelStat *out) {
     return error;
 }
 
+static int stat_name(KernelFiles *files, int dirfd, char name[KERNEL_PATH_MAX], uint64_t flags,
+                     KernelStat *out, const KernelMount **mount, char *absolute, size_t capacity) {
+    if (mount) *mount = NULL;
+    if (!*name && (flags & KERNEL_AT_EMPTY_PATH) && dirfd != KERNEL_AT_FDCWD)
+        return stat_file(files, dirfd, out);
+    KernelPath path;
+    KernelFsLink link;
+    // A whole-path server can return stat directly but not the resolved guest name.
+    unsigned whole = absolute ? 0 : KERNEL_PATH_WHOLE, links = 0;
+    unsigned walk = (flags & KERNEL_AT_EMPTY_PATH ? KERNEL_PATH_EMPTY_OK : 0) |
+                    (flags & KERNEL_AT_SYMLINK_NOFOLLOW ? 0 : KERNEL_PATH_FOLLOW);
+    int error;
+again:
+    error = kernel_path_resolve_stat(files, dirfd, name, walk | whole, &path, out);
+    if (error) return error;
+    if (!out->mode)
+        error = stat_resolved_link(&path, (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash, out, &link);
+    if (resolve_again(&path, error, &link, name, &whole, &links)) goto again;
+    if (!error && path.trailing_slash && !is_directory(out)) error = -LINUX_ENOTDIR;
+    if (!error && absolute) error = kernel_path_guest_name(&path, absolute, capacity);
+    if (mount) *mount = path.mount;
+    kernel_path_release(&path);
+    return error;
+}
+
 static int stat_at(KernelFiles *files, const GuestMemory *memory, uint64_t dirfd, uint64_t address, uint64_t flags,
                    KernelStat *out, const KernelMount **mount) {
     char name[KERNEL_PATH_MAX];
     int error = guest_copy_string(memory, address, name, sizeof(name));
     if (error) return error;
-    if (mount) *mount = NULL;
-    if (!*name && (flags & KERNEL_AT_EMPTY_PATH) && (int)dirfd != KERNEL_AT_FDCWD) {
-        return stat_file(files, (int)dirfd, out);
-    }
-    KernelPath path;
-    KernelFsLink link;
-    unsigned whole = KERNEL_PATH_WHOLE, links = 0;
-again:
-    error = kernel_path_resolve(files, (int)dirfd, name,
-                                (flags & KERNEL_AT_EMPTY_PATH ? KERNEL_PATH_EMPTY_OK : 0) |
-                                    (flags & KERNEL_AT_SYMLINK_NOFOLLOW ? 0 : KERNEL_PATH_FOLLOW) | whole,
-                                &path);
-    if (error) return error;
-    error = stat_resolved_link(&path, (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash, out, &link);
-    if (resolve_again(&path, error, &link, name, &whole, &links)) goto again;
-    if (!error && path.trailing_slash && !is_directory(out)) error = -LINUX_ENOTDIR;
-    if (mount) *mount = path.mount;
-    kernel_path_release(&path);
-    return error;
+    return stat_name(files, (int)dirfd, name, flags, out, mount, NULL, 0);
+}
+
+int kernel_files_stat_named(KernelFiles *files, int dirfd, char name[KERNEL_PATH_MAX], unsigned flags,
+                            KernelStat *out, char *absolute, size_t capacity) {
+    return stat_name(files, dirfd, name, flags, out, NULL, absolute, capacity);
 }
 
 int kernel_files_stat_at(KernelFiles *files, const GuestMemory *memory, int dirfd, uint64_t address,

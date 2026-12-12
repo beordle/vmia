@@ -169,6 +169,36 @@ static void check_tracked_delivery(void) {
     free(log);
 }
 
+// Serial traffic should not fault in a new shared payload page for every
+// packet. Alternate channels, reusing a hole while an older message is live.
+static void check_slot_reuse(void) {
+    fresh_area();
+    uint32_t a = (uint32_t)kernel_channel_open_message(&channels, table.self, getpid());
+    uint32_t b = (uint32_t)kernel_channel_open_message(&channels, table.self, getpid());
+    char buffer[16];
+    CHECK_EQ(send_text(a, 1, 0, "first"), 0);
+    CHECK_EQ(send_text(a, 2, 0, "second"), 0);
+    CHECK_EQ(kernel_channel_receive(&channels, a, buffer, sizeof(buffer), 1, NULL), 6);
+    CHECK(!strcmp(buffer, "first"));
+    for (unsigned i = 0; i < 32; ++i) {
+        CHECK_EQ(send_text(b, 3, 0, "other"), 0);
+        CHECK_EQ(kernel_channel_receive(&channels, b, buffer, sizeof(buffer), 1, NULL), 6);
+        CHECK(!strcmp(buffer, "other"));
+    }
+    CHECK_EQ(send_text(a, 4, 0, "last"), 0);
+    CHECK_EQ(kernel_channel_receive(&channels, a, buffer, sizeof(buffer), 1, NULL), 7);
+    CHECK(!strcmp(buffer, "second"));
+    CHECK_EQ(kernel_channel_receive(&channels, a, buffer, sizeof(buffer), 1, NULL), 5);
+    CHECK(!strcmp(buffer, "last"));
+    unsigned touched = 0;
+    for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i)
+        if (shared->area.slots[i].sequence) ++touched;
+    CHECK_EQ(touched, 2);
+    CHECK_EQ(atomic_load(&shared->area.used_slots), 0);
+    kernel_channel_release(&channels, a, table.self);
+    kernel_channel_release(&channels, b, table.self);
+}
+
 static void check_one_way(void) {
     fresh_area();
     int64_t channel = kernel_channel_open(&channels, table.self, getpid());
@@ -563,6 +593,7 @@ int main(void) {
     check_bindings();
     check_receive_hint();
     check_tracked_delivery();
+    check_slot_reuse();
     check_one_way();
     check_calls();
     check_signals();

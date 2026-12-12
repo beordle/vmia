@@ -237,6 +237,7 @@ static int doorbell(KernelWake *wake) {
         }
         atomic_store_explicit(&bell->host, record.host, memory_order_relaxed);
         atomic_store_explicit(&bell->sleeping, 0, memory_order_relaxed);
+        atomic_store_explicit(&bell->channel, 0, memory_order_relaxed);
         if (claimed_new) atomic_store_explicit(&bell->pid, wake->pid, memory_order_release);
         if (wake->pid > 0 && wake->pid < KERNEL_PID_MAX)
             atomic_store_explicit(&wake->area->pid_doorbell[wake->pid], (int16_t)(index + 1), memory_order_release);
@@ -296,23 +297,69 @@ void kernel_wake_ring_self(KernelWake *wake) {
     if (wake->area && index >= 0) ring_doorbell(wake, index);
 }
 
-void kernel_wake_ring_pid(KernelWake *wake, int32_t pid) {
-    if (!wake || !wake->area || pid <= 0) return;
+static int pid_slot(KernelWake *wake, int32_t pid) {
+    if (!wake || !wake->area || pid <= 0) return -1;
     // Native IDs can exceed the allocator's range. They have a doorbell but
     // no entry in pid_doorbell. Match the full ID, never a truncated index.
     if (pid >= KERNEL_PID_MAX) {
         for (int index = 0; index < KERNEL_WAKE_DOORBELLS; ++index) {
-            if (atomic_load_explicit(&wake->area->doorbells[index].pid, memory_order_acquire) == pid) {
-                ring_doorbell(wake, index);
-                return;
-            }
+            if (atomic_load_explicit(&wake->area->doorbells[index].pid, memory_order_acquire) == pid) return index;
         }
-        return;
+        return -1;
     }
     int slot = (int)atomic_load_explicit(&wake->area->pid_doorbell[pid], memory_order_acquire) - 1;
     if (slot >= 0 && slot < KERNEL_WAKE_DOORBELLS &&
         atomic_load_explicit(&wake->area->doorbells[slot].pid, memory_order_acquire) == pid)
-        ring_doorbell(wake, slot);
+        return slot;
+    return -1;
+}
+
+void kernel_wake_ring_pid(KernelWake *wake, int32_t pid) {
+    int slot = pid_slot(wake, pid);
+    if (slot >= 0) ring_doorbell(wake, slot);
+}
+
+int kernel_wake_channel_arm(KernelWake *wake, uint32_t channel, KernelChannelWait *wait) {
+    if (!wake || !wake->area || !wake->host || !wake->host->wait_ns || !wake->host->wake ||
+        wake->sched || !channel || channel == UINT32_MAX) return 0;
+    int slot = atomic_load(&wake->doorbell);
+    if (slot < 0) return 0;
+    KernelWakeDoorbell *bell = &wake->area->doorbells[slot];
+    uint32_t idle = 0;
+    if (!atomic_compare_exchange_strong(&bell->channel, &idle, channel)) return 0;
+    *wait = (KernelChannelWait){wake, bell, channel};
+    return 1;
+}
+
+static int notify_channel(KernelWake *wake, KernelWakeDoorbell *bell, uint32_t channel) {
+    // Keep the slot reserved until its owner has left the host wait. Otherwise
+    // a second waiter on the same channel could restore the old value (ABA).
+    if (!atomic_compare_exchange_strong(&bell->channel, &channel, UINT32_MAX)) return 0;
+    wake->host->wake(wake->context, atomic_load(&bell->host), &bell->channel);
+    return 1;
+}
+
+int kernel_wake_channel_notify(KernelWake *wake, int32_t pid, uint32_t channel) {
+    int slot = pid_slot(wake, pid);
+    if (slot < 0 || !wake->host || !wake->host->wake || !channel || channel == UINT32_MAX) return 0;
+    return notify_channel(wake, &wake->area->doorbells[slot], channel);
+}
+
+void kernel_wake_channel_interrupt(void *context, uint32_t events) {
+    (void)events;
+    KernelChannelWait *wait = context;
+    notify_channel(wait->wake, wait->bell, wait->channel);
+}
+
+void kernel_wake_channel_wait(KernelChannelWait *wait, int64_t deadline_ns) {
+    if (atomic_load(&wait->bell->channel) != wait->channel) return;
+    int64_t duration = deadline_ns < 0 ? -1 : deadline_ns - kernel_clock_monotonic_ns();
+    if (deadline_ns >= 0 && duration <= 0) return;
+    wait->wake->host->wait_ns(wait->wake->context, &wait->bell->channel, wait->channel, duration);
+}
+
+void kernel_wake_channel_disarm(KernelChannelWait *wait) {
+    atomic_store(&wait->bell->channel, 0);
 }
 
 void kernel_wake_ring_host(KernelWake *wake, int64_t host) {

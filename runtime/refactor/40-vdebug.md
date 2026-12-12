@@ -147,8 +147,8 @@ Darwin 内核通过 `KERN_OSTYPE` 和 `kern.ostype` 报告客体系统名 `Darwi
 `KERN_VERSION` 报告当前所用 Darwin 系统库对应的宿主内核版本字符串，供 `uname()` 使用。
 
 Darwin VFS 在路径和描述符上共用卷属性的打包逻辑。它报告 VFS 支持的卷属性、
-能力和 UUID，按 Darwin 的固定字段顺序写入结果。UUID 由客体设备号派生，overlay
-上的卷按 overlay 设备号标识。可用的宿主只读和 sealed 信息仍由已有文件原语取得。
+能力和 UUID，按 Darwin 的固定字段顺序写入结果。UUID 由客体设备号派生，合并目录
+使用提供其 inode 的底层卷设备号（见 `03-files.md`）。可用的宿主只读和 sealed 信息仍由已有文件原语取得。
 检查 I 在原生 macOS 和 Shadow 比较路径与描述符的属性布局，以及短缓冲区返回的
 完整长度。
 

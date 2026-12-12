@@ -178,10 +178,13 @@ Claude Desktop 19.9903.1 在这个配置下显示 600×600 的离线重试页。
 
 ### 写时复制根目录
 
-在本机以 `--root /:ro --upper DIR` 启动时，实测 CarbonCore 枚举卷时会中止。
+早期以 `--root /:ro --upper DIR` 启动时，CarbonCore 登记卷时会中止。
 把宿主已有的 Preboot 卷以相同路径单独只读挂载
 （`-v /System/Volumes/Preboot:/System/Volumes/Preboot:ro`）后能越过该调用。
-这是诊断对照，运行时没有自动添加宿主目录。仍需验证覆盖层内的嵌套卷语义。
+这是诊断对照，运行时没有自动添加宿主目录。现在 Darwin 使用合并目录的底层
+设备号和 inode，检查 I 不加额外挂载即可取得根目录的文件标识。macOS 25A362
+上单独调用 CoreServices 验证了根卷和 Preboot 各自的卷引用。此测试未覆盖
+完整图形会话的应用注册和桌面显示。
 
 ## 7. iOS Simulator 的帧缓冲显示（Apple Silicon）
 

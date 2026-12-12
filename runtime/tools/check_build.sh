@@ -164,6 +164,7 @@ runtime/host/darwin/boot_ios.* BGI
 runtime/host/darwin/darwin_display.* BGI
 runtime/host/darwin/launch.* BGI
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
+tests/perf/darwin_ipc.c I
 tests/elf-runtime/fixtures/darwin_dispatch_read.* I
 tests/elf-runtime/fixtures/darwin_task_threads.* I
 tests/elf-runtime/fixtures/darwin_task_name.c I
@@ -836,16 +837,45 @@ check_I() {
         volume_test=$out/I.volume-attrs
         darwin_vm=$out/I.worker/vmia
         if ! {
-            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_volume_attrs.c" -o "$volume_test" &&
-            "$volume_test" &&
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_volume_attrs.c" -framework CoreFoundation -o "$volume_test" &&
+            volume_native=$(mktemp -d "$out/volume-native.XXXXXX") &&
+            "$volume_test" "$(cd "$volume_native" && pwd -P)" &&
             sh "$runtime/tools/build_macos.sh" "$out/I.worker" &&
-            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test"
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" &&
+            volume_upper=$(mktemp -d "$out/volume-upper.XXXXXX") &&
+            mkdir -p "$volume_upper/System" "$volume_upper/Users/vmia/Desktop" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" /Users/vmia/Desktop &&
+            merged=$(mktemp -d "$out/volume-merged.XXXXXX") &&
+            mkdir -p "$merged/upper/System/Library/cross" "$merged/upper/usr/bin" "$merged/upper/bin" "$merged/mount/dir" &&
+            touch "$merged/upper/bin/.wh.ls" "$merged/upper/usr/bin/.wh..wh..opq" "$merged/upper/usr/bin/upper-only" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$merged/upper" \
+                -v "$merged/mount:/System/Library/cross:ro" "$volume_test" --merged &&
+            mkdir -p "$merged/upper/locked" "$merged/upper/public" &&
+            chmod 700 "$merged/upper/locked" &&
+            chmod 755 "$merged/upper" "$merged/upper/public" &&
+            touch "$merged/upper/locked/child" "$merged/upper/public/child" &&
+            cp "$volume_test" "$merged/upper/volume-test" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$merged/upper" \
+                --user 0:0 /volume-test --set-owner &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$merged/upper" \
+                --user 12345:12345 /volume-test --permissions
         } >"$out/I.volume.log" 2>&1; then
             sed 's/^/    /' "$out/I.volume.log" | tail -n 40
             fail I "Darwin VFS volume attributes"
             return
         fi
         printf '%s\n' '    Darwin VFS volume attributes: passed on macOS and Shadow'
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/perf/darwin_ipc.c" -o "$out/I.ipc" &&
+            "$out/I.ipc" --check >"$out/I.ipc.native" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.ipc" --check >"$out/I.ipc.shadow" &&
+            cmp "$out/I.ipc.native" "$out/I.ipc.shadow"
+        } >"$out/I.ipc.log" 2>&1; then
+            tail -n 40 "$out/I.ipc.log"
+            fail I "Darwin Mach IPC and pipe handoffs"
+            return
+        fi
+        sed 's/^/    /' "$out/I.ipc.shadow"
         if ! check_darwin_gpu_proxy >"$out/I.gpu-proxy.log" 2>&1; then
             sed 's/^/    /' "$out/I.gpu-proxy.log" | tail -n 40
             fail I "Darwin GPU proxy"

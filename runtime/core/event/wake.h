@@ -33,7 +33,7 @@ typedef struct {
 
 typedef struct {
     _Atomic int32_t pid; // the guest process it belongs to; 0 when free, -1 while claiming
-    uint32_t reserved;
+    _Atomic uint32_t channel; // one direct receiver, zero when idle, UINT32_MAX after notification
     _Atomic int64_t host; // its host process, where the host's wake goes
     _Atomic uint32_t ring;
     _Atomic uint32_t sleeping;
@@ -62,6 +62,9 @@ typedef struct {
     void (*wait)(void *context, _Atomic uint32_t *word, uint32_t seen, int timeout_ms);
     // Wakes whoever of host process `host` sleeps on `word` (a doorbell's ring).
     void (*wake)(void *context, int64_t host, _Atomic uint32_t *word);
+    // Optional single wait on a shared word by a guest thread. May return
+    // early. Negative duration means no deadline. Uses the same wake as above.
+    void (*wait_ns)(void *context, _Atomic uint32_t *word, uint32_t seen, int64_t duration);
     // Runs start->run(start->argument) on a new host thread that takes no guest signal and never
     // ends; `start` is the caller's, for good. 0 or a negative Linux errno.
     int (*thread)(void *context, const KernelWakeThread *start);
@@ -141,6 +144,21 @@ void kernel_wake_notify_scheduler(KernelWake *wake, KernelSched *sched);
 // Rings the doorbell of guest process `pid` if present. Allocated PIDs use the direct
 // index. Host-assigned IDs outside its range use a bounded scan.
 void kernel_wake_ring_pid(KernelWake *wake, int32_t pid);
+// One receiver per process can wait directly on a channel handle. Arm before
+// rechecking readiness. A successful notify transfers the duty to poll the
+// channel to that receiver. All other notifications still go through the relay.
+typedef struct {
+    KernelWake *wake;
+    KernelWakeDoorbell *bell;
+    uint32_t channel;
+} KernelChannelWait;
+
+int kernel_wake_channel_arm(KernelWake *wake, uint32_t channel, KernelChannelWait *wait);
+int kernel_wake_channel_notify(KernelWake *wake, int32_t pid, uint32_t channel);
+void kernel_wake_channel_interrupt(void *context, uint32_t events);
+void kernel_wake_channel_wait(KernelChannelWait *wait, int64_t deadline_ns);
+void kernel_wake_channel_disarm(KernelChannelWait *wait);
+
 // Rings the doorbell of host process `host`: its relay runs. Nothing when it has none yet (it takes
 // what it was sent as it takes one, kernel_wake_set_receiver).
 void kernel_wake_ring_host(KernelWake *wake, int64_t host);

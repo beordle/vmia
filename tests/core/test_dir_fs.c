@@ -131,6 +131,9 @@ int main(void) {
     CHECK_EQ(dir_fs_ops.open(&fs, top, "absolute", KOPEN_RDONLY | KOPEN_NOFOLLOW, 0, NULL, &opened), -LINUX_ELOOP);
 
     KernelStat status;
+    CHECK_EQ(dir_fs_ops.stat(&fs, top, "sub/missing", 1, &status), -LINUX_ENOENT);
+    CHECK_EQ(dir_fs_ops.stat(&fs, top, "escape/secret", 1, &status), -LINUX_ENOENT);
+    CHECK_EQ(dir_fs_ops.stat(&fs, top, "sub/../secret", 1, &status), 0);
     CHECK_EQ(dir_fs_ops.stat(&fs, top, "sub/up", 1, &status), 0);
     CHECK_EQ(status.mode & 0170000, 0120000);
     char target[64];

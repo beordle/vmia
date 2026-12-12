@@ -100,6 +100,8 @@ enum {
     // Messages in flight across all channels. Darwin boot starts many services concurrently,
     // and their Mach requests, notifications, and replies share this pool.
     KERNEL_CHANNEL_SLOTS = HOST_CHANNEL_SLOTS,
+    // Non-urgent one-way sends on a channel with a claimed receiver.
+    KERNEL_CHANNEL_QUEUE_LIMIT = KERNEL_CHANNEL_SLOTS >= 2048 ? 256 : 64,
     KERNEL_CHANNEL_OBJECTS = HOST_CHANNEL_OBJECTS,
     // Processes holding one channel's receiving end (/dev/fuse descriptions, which fork passes on):
     // ENFILE beyond.

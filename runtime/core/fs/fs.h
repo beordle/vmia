@@ -109,6 +109,9 @@ typedef struct KernelFsOps {
     // that holds it, never a path to walk again. It has no magic links (KERNEL_FS_STAT_OPENED).
     // NULL: core/ asks stat of each prefix below the node it started from.
     int (*lookup)(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child);
+    // Like lookup, but may omit directory file flags. Only for identity
+    // checks or when the caller reads those flags itself. Optional.
+    int (*lookup_identity)(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child);
     // What core/ may keep of what lookup answers (KernelFsCachePolicy, core/fs/dcache.h). NULL: nothing.
     int (*cache_policy)(void *fs);
     // For KERNEL_FS_CACHE_REVALIDATE: whether entry `name` of `dir` is still the file `cached`

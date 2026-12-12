@@ -444,8 +444,8 @@ static void apply_dir_flags_at(int parent, const char *name, int nofollow, Kerne
 }
 #endif
 
-static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
-    DirFs *fs = opaque;
+static int fs_lookup_identity(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    (void)opaque;
     int parent = (int)dir.handle;
     struct stat status;
     if (sys_fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW)) return failure();
@@ -455,18 +455,20 @@ static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelSta
         // One name below a directory of the file system, not a link: still inside the root.
         int fd = sys_openat(parent, name, DIRECTORY_FLAGS | O_NOFOLLOW, 0);
         if (fd < 0) return failure();
-#ifdef __APPLE__
-        if (fs->confined) apply_dir_flags_fd(fd, out);
-#endif
         *child = (KernelFsNode){.handle = (uintptr_t)fd};
     }
+    return 0;
+}
+
+static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    int error = fs_lookup_identity(opaque, dir, name, out, child);
 #ifdef __APPLE__
-    else if (fs->confined && S_ISDIR(status.st_mode)) {
-        apply_dir_flags_at(parent, name, 1, out);
+    if (!error && ((DirFs *)opaque)->confined && S_ISDIR(out->mode)) {
+        if (child) apply_dir_flags_fd((int)child->handle, out);
+        else apply_dir_flags_at((int)dir.handle, name, 1, out);
     }
 #endif
-    (void)fs;
-    return 0;
+    return error;
 }
 
 static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
@@ -658,9 +660,22 @@ static int fs_link_file(void *opaque, const GuestFdResource *file, KernelFsNode 
 
 static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
     DirFs *fs = opaque;
+    struct stat status;
+#if defined(__APPLE__) && defined(AT_SYMLINK_NOFOLLOW_ANY) && defined(AT_RESOLVE_BENEATH)
+    // A two-name miss (e.g. an absent opacity marker) needs no new
+    // descriptor. Let the ordinary walk handle links, dot components,
+    // unsupported hosts and every positive result, including owner records.
+    if (fs->confined && !dir_fs_broker && nofollow) {
+        const char *slash = strchr(path, '/');
+        if (slash && slash > path && slash - path <= KERNEL_NAME_MAX && slash[1] &&
+            !strchr(slash + 1, '/') && strlen(slash + 1) <= KERNEL_NAME_MAX &&
+            strncmp(path, "./", 2) && strncmp(path, "../", 3) && strcmp(slash + 1, ".") && strcmp(slash + 1, "..") &&
+            sys_fstatat((int)dir.handle, path, &status, AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH) && errno == ENOENT)
+            return -LINUX_ENOENT;
+    }
+#endif
     Walk walk;
     int error = walk_lazily(fs, dir, path, !nofollow, 1, &walk);
-    struct stat status;
     if (!error && sys_fstatat(walk_top(&walk), walk.name, &status, walk.nofollow ? AT_SYMLINK_NOFOLLOW : 0))
         error = failure();
     if (!error && walk.unresolved && S_ISLNK(status.st_mode)) {
@@ -999,6 +1014,7 @@ const KernelFsOps dir_fs_ops = {
 #endif
     .stat = fs_stat,
     .lookup = fs_lookup,
+    .lookup_identity = fs_lookup_identity,
     .cache_policy = fs_cache_policy,
     .revalidate = fs_revalidate,
     .statfs = fs_statfs,

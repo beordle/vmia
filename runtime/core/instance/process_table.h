@@ -465,7 +465,7 @@ typedef struct {
     int32_t pid;        // the process to tell
     int64_t host;       // its host process
     int mailbox;       // the signal is already pending in the recipient's shared mailbox
-    int doorbell;      // also ring notice->pid's relay doorbell (e.g. Mach channel message arrived)
+    uint32_t channel;   // notify the receiver waiting for this handle, or its process relay
     int64_t child_receiver; // optional host wake target for SIGCHLD published in the table
     _Atomic uint32_t *events;
     int signal;         // 0: wake only

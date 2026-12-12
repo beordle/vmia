@@ -152,6 +152,7 @@ static struct {
     int trace_fd;
     const DarwinGuestEngine *engine;
     DarwinHostChild *host_children;
+    _Atomic int64_t child_rescan_ns; // relay only, cleared on a native child event
     int child_events; // the kqueue that watches them, -1 until the first fork
 } task = {.trace_fd = -1, .child_events = -1};
 static KernelMountTable mounts; // the guest's mount table, core's (core/fs/mount_plan.h)
@@ -721,7 +722,13 @@ static int64_t exec_guest(KernelTask *caller, const uint64_t args[6], const Darw
             result = task.engine->exec_spawn(&program, set_exec);
         } else {
             if (set_exec) result = kernel_darwin_spawn_apply(caller, set_exec);
-            if (!result) result = task.engine->replace(&program);
+            if (!result) {
+                // Spawn and SETEXEC reach replace without kernel_execve.
+                // Close only after all file actions have succeeded, so a
+                // dup2 can still preserve the descriptor it was given.
+                guest_fd_close_on_exec(files->table);
+                result = task.engine->replace(&program);
+            }
         }
     }
     if (!result) darwin_guest_show_program(&program);
@@ -1172,15 +1179,27 @@ void darwin_guest_quiesce_relays(int enable) {
 }
 
 // The doorbell's relay: for each guest process of the host process, under its SIGNAL locks.
-void darwin_guest_service_children(void) {
-    if (atomic_load_explicit(&child_relay_quiesce, memory_order_acquire)) return;
+int darwin_guest_service_children(void) {
+    if (atomic_load_explicit(&child_relay_quiesce, memory_order_acquire)) return -1;
     atomic_fetch_add_explicit(&child_relay_in_flight, 1, memory_order_acq_rel);
     if (atomic_load_explicit(&child_relay_quiesce, memory_order_acquire)) {
         atomic_fetch_sub_explicit(&child_relay_in_flight, 1, memory_order_release);
-        return;
+        return -1;
     }
-    if (shared_instance.processes.self == 1 || atomic_load(&has_spawned_children))
-        darwin_guest_collect_children();
+    // One doorbell serves Mach, pipes, signals and child events. An
+    // unrelated wake need not make a synchronous supervisor call for
+    // every message. Coalesce only opportunistic scans during a burst.
+    // Return a short retry for the last skipped scan even if traffic stops.
+    int retry_ms = -1;
+    if (shared_instance.processes.self == 1 || atomic_load(&has_spawned_children)) {
+        int64_t now = kernel_clock_monotonic_ns();
+        if (now >= atomic_load(&task.child_rescan_ns)) {
+            atomic_store(&task.child_rescan_ns, now + 1000000);
+            darwin_guest_collect_children();
+        } else {
+            retry_ms = 1;
+        }
+    }
     // A process that leaves the list meanwhile is not freed before this pass ends
     // (darwin_guest_process_free waits for `relaying`).
     pthread_mutex_lock(&threads_lock);
@@ -1206,6 +1225,7 @@ void darwin_guest_service_children(void) {
 #if defined(__aarch64__)
     fixed_native_poll_mach_locked();
 #endif
+    return retry_ms;
 }
 
 int darwin_guest_wait_children(KernelTask *waiter, _Atomic uint32_t *events, uint32_t seen) {
@@ -1262,6 +1282,10 @@ static void *relay_child_events(void *argument) {
         pthread_mutex_lock(&children_lock);
         collect_host_children();
         pthread_mutex_unlock(&children_lock);
+        // A real exit takes precedence over batching. The native parent
+        // reaps here, the supervisor still supplies the guest exit status.
+        atomic_store(&task.child_rescan_ns, 0);
+        kernel_wake_ring_self(&shared_instance.wake);
     }
 }
 
@@ -1341,6 +1365,7 @@ static pid_t fork_host_child(sigset_t *mask) {
         darwin_instance_shared_forked();
         relaying = 0;
         task.child_events = -1;
+        atomic_store(&task.child_rescan_ns, 0);
         while (task.host_children) forget_host_child(&task.host_children);
     } else {
         darwin_instance_shared_after_fork_parent();
