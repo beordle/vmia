@@ -2303,12 +2303,29 @@ static void darwin_mach_signal_receivers(DarwinAbiState *state, DarwinPort *port
 typedef struct DarwinKeventWait {
     struct DarwinKeventWait *next;
     int kq;
-    KernelThreadBlocker blocker;
+    KernelThreadBlocker *blocker;
+    const GuestPollFd *fds;
+    size_t count;
 } DarwinKeventWait;
+
+static void kevent_unlink_wait(DarwinAbiState *state, DarwinKeventWait *wait) {
+    DarwinKeventWait **entry = &state->kevent_waiters;
+    while (*entry && *entry != wait) entry = &(*entry)->next;
+    if (*entry) *entry = wait->next;
+}
 
 static void darwin_kevent_wake_all(DarwinAbiState *state, int kq) {
     for (DarwinKeventWait *w = state->kevent_waiters; w; w = w->next) {
-        if (kq < 0 || w->kq == kq) kernel_blocker_signal(&w->blocker, 0);
+        if (!w->fds) {
+            if (kq < 0 || w->kq == kq) kernel_blocker_signal(w->blocker, 0);
+        } else if (kq >= 0) {
+            for (size_t i = 0; i < w->count; ++i) {
+                if (w->fds[i].fd == kq && (w->fds[i].events & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM))) {
+                    kernel_blocker_signal(w->blocker, 0);
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -11566,17 +11583,16 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
             }
             int64_t sleep_at = deadline_ns;
             if (earliest_timer >= 0 && (sleep_at < 0 || earliest_timer < sleep_at)) sleep_at = earliest_timer;
-            DarwinKeventWait kwait = {.next = state->kevent_waiters, .kq = kq};
-            kernel_blocker_init(&kwait.blocker);
+            KernelThreadBlocker blocker;
+            kernel_blocker_init(&blocker);
+            DarwinKeventWait kwait = {.next = state->kevent_waiters, .kq = kq, .blocker = &blocker};
             state->kevent_waiters = &kwait;
             kernel_darwin_abi_unlock(task->process);
-            int woke = kernel_blocker_wait_interruptible(&kwait.blocker, sleep_at);
+            int woke = kernel_blocker_wait_interruptible(&blocker, sleep_at);
             kernel_darwin_abi_lock(task->process);
-            DarwinKeventWait **entry = &state->kevent_waiters;
-            while (*entry && *entry != &kwait) entry = &(*entry)->next;
-            if (*entry == &kwait) *entry = kwait.next;
+            kevent_unlink_wait(state, &kwait);
             kernel_darwin_abi_unlock(task->process);
-            kernel_blocker_destroy(&kwait.blocker);
+            kernel_blocker_destroy(&blocker);
             if (woke && woke != -LINUX_ETIMEDOUT) return -LINUX_EINTR;
             continue;
         }
@@ -11625,6 +11641,63 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
     }
 }
 
+// Darwin run loops poll a kqueue descriptor before draining it with kevent.
+// Descriptor filters already participate through epoll. Process exit and
+// user notifications live in the ABI state and must remain pending here.
+typedef struct {
+    KernelProcess *process;
+    DarwinKeventWait wait;
+} DarwinPoll;
+
+static size_t darwin_poll_scan(void *context, GuestPollFd *fds, size_t count, KernelThreadBlocker *blocker) {
+    enum { EV_DISABLE = 0x0008, EVFILT_USER = -10 };
+    DarwinPoll *poll = context;
+    KernelProcess *process = poll->process;
+    DarwinAbiState *state = &process->darwin;
+    size_t added = 0;
+    kernel_darwin_abi_lock(process);
+    for (size_t s = 0; s < sizeof(state->kevents) / sizeof(state->kevents[0]); ++s) {
+        if (!state->kevents[s].active || (state->kevents[s].flags & EV_DISABLE)) continue;
+        if (state->kevents[s].filter == DARWIN_EVFILT_PROC) {
+            KernelProcessTable *table = kernel_cred_table(process);
+            unsigned watch = state->kevents[s].process_watch;
+            KernelProcessLifecycle pending;
+            if (!kernel_ptable_watch_ready(table, watch) ||
+                kernel_ptable_process_events(table, process->pid, watch, &pending) || !pending.events) continue;
+        } else if (state->kevents[s].filter != EVFILT_USER || !state->kevents[s].triggered) continue;
+        for (size_t i = 0; i < count; ++i) {
+            if (fds[i].fd != state->kevents[s].kq || fds[i].fd < 0) continue;
+            uint16_t events = fds[i].events & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM);
+            if (!events || (fds[i].revents & 0x20 /* POLLNVAL */)) continue;
+            if (!fds[i].revents) ++added;
+            fds[i].revents |= events;
+        }
+    }
+    if (blocker) {
+        poll->wait = (DarwinKeventWait){.next = state->kevent_waiters, .fds = fds, .count = count,
+                                       .blocker = blocker};
+        state->kevent_waiters = &poll->wait;
+    }
+    kernel_darwin_abi_unlock(process);
+    return added;
+}
+
+static void darwin_poll_disarm(void *context) {
+    DarwinPoll *poll = context;
+    kernel_darwin_abi_lock(poll->process);
+    kevent_unlink_wait(&poll->process->darwin, &poll->wait);
+    kernel_darwin_abi_unlock(poll->process);
+}
+
+static int64_t darwin_poll_files(KernelTask *task, GuestPollFd *fds, size_t count, int64_t *remaining) {
+    const GuestFdEventOps *events = task->process->host->events;
+    GuestFdTable *files = kernel_process_fds(task->process);
+    if (!count || !events->poll_with) return events->poll(files, fds, count, remaining);
+    DarwinPoll poll = {.process = task->process};
+    GuestPollSource source = {.context = &poll, .scan = darwin_poll_scan, .disarm = darwin_poll_disarm};
+    return events->poll_with(files, fds, count, remaining, &source);
+}
+
 static int64_t darwin_poll(KernelTask *task, const uint64_t args[8]) {
     const GuestMemory *memory = task->process->memory;
     const uint64_t addr = args[0];
@@ -11641,7 +11714,7 @@ static int64_t darwin_poll(KernelTask *task, const uint64_t args[8]) {
         ret = -LINUX_EFAULT;
     } else {
         int64_t rem = timeout_ms < 0 ? -1 : (int64_t)timeout_ms * 1000000LL;
-        ret = (task->process->host ? task->process->host->events : NULL)->poll((task->process->files ? task->process->files->table : NULL), fds, nfds, &rem);
+        ret = darwin_poll_files(task, fds, nfds, &rem);
         if (ret >= 0 && nfds && guest_copy_out(memory, addr, fds, (size_t)nfds * sizeof(GuestPollFd)))
             ret = -LINUX_EFAULT;
     }
@@ -11700,7 +11773,7 @@ static int64_t darwin_select(KernelTask *task, const uint64_t args[8], int is_ps
         if (eaddr && (ebits[fd / 8] & (1u << (fd % 8)))) ev |= GUEST_EVENT_PRI;
         if (ev) fds[count++] = (GuestPollFd){.fd = fd, .events = ev};
     }
-    int64_t ret = (task->process->host ? task->process->host->events : NULL)->poll((task->process->files ? task->process->files->table : NULL), fds, count, &rem);
+    int64_t ret = darwin_poll_files(task, fds, count, &rem);
     if (sigaddr) darwin_wait_mask_end(task, ret);
     if (ret < 0) return ret;
     memset(rbits, 0, bytes);

@@ -183,8 +183,14 @@ static int64_t poll_files(GuestFdTable *files, GuestPollFd *fds, size_t count, i
     return kernel_poll_fds(&registry, files, fds, count, remaining_ns);
 }
 
+static int64_t poll_with(GuestFdTable *files, GuestPollFd *fds, size_t count, int64_t *remaining_ns,
+                         const GuestPollSource *source) {
+    return kernel_poll_fds_with(&registry, files, fds, count, remaining_ns, source);
+}
+
 const GuestFdEventOps host_events = {
-    .create = create, .counter = counter, .control = control, .wait = wait_events, .poll = poll_files};
+    .create = create, .counter = counter, .control = control, .wait = wait_events, .poll = poll_files,
+    .poll_with = poll_with};
 
 void host_events_init_with_fd(GuestFdTable *files, const KernelBlockHooks *block,
                               int (*lookup)(const GuestFdResource *)) {

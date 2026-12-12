@@ -206,6 +206,14 @@ Claude 主进程和 Helper 还会用普通 kqueue 监听 `EVFILT_PROC / NOTE_EXI
 检查 I 的 `darwin_kevent_proc` 覆盖重复注册、删除、关闭、先收事件或先回收
 子进程两种顺序、`NOTE_EXITSTATUS` 和一次性送达。
 
+另一个线程可以先用 `poll` 或 `select` 等待 kqueue 描述符可读，再由主线程
+调用 `kevent` 取出事件。描述符过滤器由 epoll 报告，`EVFILT_PROC` 和
+`EVFILT_USER` 的就绪状态保存在 Darwin ABI 中。POSIX 的 `poll_with`
+把两处的读就绪位合并，同一项只计一次。休眠之前在 ABI 锁内复查并登记
+同一个 blocker，醒来后在锁内摘除。查询不消费事件，也不回收子进程。
+`darwin_kevent_proc` 还覆盖两次查询后取走事件、禁用和重新启用用户事件、
+与普通管道同时可读。这里没有扩展 `poll` 对 Mach 端口和定时器过滤器的支持。
+
 #### 复现 Electron 离线出窗
 
 在 Apple Silicon 的登录桌面中构建上面的 `$out/vmia`，将 `app` 指向本机已装好或

@@ -2350,10 +2350,14 @@ static KernelHostReadyLocal *refresh_poll_host_ready(KernelEpollRegistry *reg, G
 
 int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestFdTable *files, GuestPollFd *fds, size_t count,
                         int64_t *remaining_ns) {
-    // Where the call may, the wait parks (core/event/park.h): its waits are the thread's, and its
-    // timeout is fixed when the call first ran.
+    return kernel_poll_fds_with(reg, files, fds, count, remaining_ns, NULL);
+}
+
+int64_t kernel_poll_fds_with(KernelEpollRegistry *reg, GuestFdTable *files, GuestPollFd *fds, size_t count,
+                             int64_t *remaining_ns, const GuestPollSource *source) {
+    // A supplemental subscription is scoped to this call, never to a parked task.
     KernelTask *task = kernel_current;
-    int parking = may_park(task);
+    int parking = !source && may_park(task);
     int64_t start_ns = kernel_clock_monotonic_ns();
     int64_t user_deadline_ns = -1;
     if (remaining_ns && *remaining_ns >= 0) {
@@ -2407,6 +2411,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestFdTable *files, GuestPoll
                 has_other_native = 1;
         }
 
+        if (source) ready_count += source->scan(source->context, fds, count, NULL);
         if (ready_count > 0 || (remaining_ns && *remaining_ns == 0)) break;
         if (user_deadline_ns >= 0 && kernel_clock_monotonic_ns() >= user_deadline_ns) break;
         if (signal_pending()) {
@@ -2465,6 +2470,12 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestFdTable *files, GuestPoll
         if (recheck_host) {
             int64_t cap = kernel_clock_monotonic_ns() + EDGE_RECHECK_NS;
             if (effective_deadline_ns < 0 || cap < effective_deadline_ns) effective_deadline_ns = cap;
+        }
+        // Register and recheck under the source lock so a notification
+        // during descriptor setup cannot get lost before the wait.
+        if (!any_ready_after_sub && source && source->scan(source->context, fds, count, &blocker)) {
+            source->disarm(source->context);
+            any_ready_after_sub = 1;
         }
         if (any_ready_after_sub) {
             unsubscribe_all(subs, nsubs);
@@ -2536,7 +2547,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestFdTable *files, GuestPoll
         sleep_on(reg, &blocker, natives, nnatives, has_other_native || host_sock_count > 0, effective_deadline_ns,
                  subs, nsubs, NULL);
 #endif
-
+        if (source) source->disarm(source->context);
         unsubscribe_all(subs, nsubs);
         if (subs != stack_subs) kernel_call_free(subs);
         if (natives != stack_natives) kernel_call_free(natives);

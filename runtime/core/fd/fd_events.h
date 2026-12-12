@@ -33,6 +33,17 @@ typedef struct {
     uint16_t events, revents;
 } GuestPollFd;
 
+// Additional readiness supplied by a guest ABI, e.g. kqueue process
+// watches. Scan merges bits into revents and counts newly ready entries.
+// With a blocker it also subscribes under the same lock as the scan.
+// The caller pairs each such scan with disarm, including on an immediate hit.
+struct KernelThreadBlocker;
+typedef struct {
+    void *context;
+    size_t (*scan)(void *context, GuestPollFd *fds, size_t count, struct KernelThreadBlocker *blocker);
+    void (*disarm)(void *context);
+} GuestPollSource;
+
 // Each works on the descriptors of the calling process, `files` (its KernelProcess.files): where several
 // guest processes share a host process, they share these operations, not a descriptor table.
 typedef struct GuestFdEventOps {
@@ -42,6 +53,8 @@ typedef struct GuestFdEventOps {
     // Absolute guest monotonic time in ns, 0 for a nonblocking check or -1 for no deadline.
     int64_t (*wait)(GuestFdTable *files, int queue, GuestFdEvent *events, size_t capacity, int64_t deadline_ns);
     int64_t (*poll)(GuestFdTable *files, GuestPollFd *fds, size_t count, int64_t *remaining_ns);
+    int64_t (*poll_with)(GuestFdTable *files, GuestPollFd *fds, size_t count, int64_t *remaining_ns,
+                         const GuestPollSource *source);
 } GuestFdEventOps;
 
 typedef struct GuestFdWatch {

@@ -119,5 +119,7 @@ extern const struct KernelSnapshotFileKind kernel_eventfd_snapshot_kind, kernel_
 // Unified poll / ppoll / pselect6 backend.
 int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestFdTable *files, GuestPollFd *fds, size_t count,
                         int64_t *remaining_ns);
+int64_t kernel_poll_fds_with(KernelEpollRegistry *reg, GuestFdTable *files, GuestPollFd *fds, size_t count,
+                             int64_t *remaining_ns, const GuestPollSource *source);
 
 #endif
