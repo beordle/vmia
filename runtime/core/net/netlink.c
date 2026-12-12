@@ -33,6 +33,9 @@ enum {
     RTM_NEWLINK   = 16,
     RTM_GETLINK   = 18,
     RTM_NEWADDR   = 20,
+    RTM_DELADDR   = 21,
+    RTMGRP_IPV4_IFADDR = 0x10,
+    NLM_F_EXCL    = 0x200,
     RTM_GETADDR   = 22,
     RTM_NEWROUTE  = 24,
     RTM_GETROUTE  = 26,
@@ -233,6 +236,7 @@ static void nl_enqueue(NetlinkSocket *nl, const void *data, size_t len) {
     KernelNetlinkPacket *packet = &table->packets[index - 1];
     packet->next = 0;
     packet->length = (uint32_t)len;
+    packet->groups = 0;
     memcpy(packet->bytes, data, len);
     KernelNetlinkRecord *record = nl->record;
     if (record->tail) *packet_next(table, record->tail) = index;
@@ -274,12 +278,14 @@ static void emit_newlink(NetlinkSocket *nl, uint32_t seq, uint32_t pid, const Ke
     emit_end(nl, &b);
 }
 
-static void emit_newaddr4(NetlinkSocket *nl, uint32_t seq, uint32_t pid, const KernelNetInterface *device) {
+static void emit_addr4(NetlinkSocket *nl, uint32_t seq, uint32_t pid, const KernelNetInterface *device,
+                       unsigned type, unsigned groups) {
     NlBuilder b;
     LinuxIfAddrMsg ifa = {.ifa_family = LINUX_AF_INET_NL, .ifa_prefixlen = device->ipv4_prefix,
                           .ifa_flags = 0x80, // IFA_F_PERMANENT
                           .ifa_scope = is_loopback(device) ? 254 : 0, .ifa_index = (uint32_t)device->index};
-    emit_begin(&b, RTM_NEWADDR, seq, pid, &ifa, sizeof(ifa));
+    emit_begin(&b, type, seq, pid, &ifa, sizeof(ifa));
+    if (groups) memset(b.buf + offsetof(LinuxNlMsgHdr, nlmsg_flags), 0, 2);
     nlb_add_attr(&b, IFA_ADDRESS, device->ipv4, 4);
     nlb_add_attr(&b, IFA_LOCAL, device->ipv4, 4);
     if (!is_loopback(device)) {
@@ -293,6 +299,7 @@ static void emit_newaddr4(NetlinkSocket *nl, uint32_t seq, uint32_t pid, const K
     }
     nlb_add_attr(&b, IFA_LABEL, device->name, strlen(device->name) + 1);
     emit_end(nl, &b);
+    if (groups && !nl->overflow) nl->table->packets[nl->record->tail - 1].groups = groups;
 }
 
 static void emit_newaddr6(NetlinkSocket *nl, uint32_t seq, uint32_t pid, const KernelNetInterface *device) {
@@ -356,6 +363,33 @@ static void emit_done(NetlinkSocket *nl, uint32_t seq, uint32_t pid) {
 
 static void notify_readers(NetlinkSocket *nl) {
     kernel_wake_notify(nl->instance->wake, &nl->record->readable, GUEST_EVENT_IN);
+}
+
+int kernel_net_uplink_assigned(const Instance *instance) {
+    return !instance || !instance->netlink || !atomic_load(&instance->netlink->uplink_unassigned);
+}
+
+// Serialize address changes, dumps and multicast delivery under the same instance lock.
+static void uplink_locked(Instance *instance, int present) {
+    if (kernel_net_uplink_assigned(instance) == present) return;
+    NetlinkSocket nl = {.instance = instance, .table = instance->netlink};
+    atomic_store(&nl.table->uplink_unassigned, !present);
+    for (uint32_t index = nl.table->used; index; index = nl.record->next_used) {
+        nl.record = &nl.table->records[index - 1];
+        if (nl.record->protocol != LINUX_NETLINK_ROUTE || !(nl.record->groups & RTMGRP_IPV4_IFADDR)) continue;
+        nl.overflow = 0;
+        emit_addr4(&nl, 0, 0, kernel_net_identity.uplink, present ? RTM_NEWADDR : RTM_DELADDR, RTMGRP_IPV4_IFADDR);
+        if (!nl.overflow) notify_readers(&nl);
+    }
+}
+
+int kernel_net_uplink_set(Instance *instance, int present) {
+    if (!instance || !instance->netlink) return present ? 0 : -LINUX_EOPNOTSUPP;
+    NetlinkSocket nl = {.instance = instance, .table = instance->netlink};
+    table_lock(&nl);
+    uplink_locked(instance, present);
+    table_unlock(&nl);
+    return 0;
 }
 
 // Android quota2 uses the legacy ULOG format on NETLINK_NFLOG group 1.
@@ -463,15 +497,7 @@ static int nflog_config(NetlinkSocket *nl, const unsigned char *bytes, size_t le
     return 0;
 }
 
-static void nfnetlink_request(NetlinkSocket *nl, const LinuxNlMsgHdr *request, const void *buf, size_t len) {
-    if (!(request->nlmsg_flags & NLM_F_REQUEST)) return;
-    if (request->nlmsg_len < sizeof(*request) || request->nlmsg_len > len) return;
-    int result = -LINUX_EPERM;
-    if (kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_NET_ADMIN)) {
-        result = request->nlmsg_type == NFLOG_CONFIG
-            ? nflog_config(nl, (const unsigned char *)buf + sizeof(*request), request->nlmsg_len - sizeof(*request))
-            : -LINUX_EOPNOTSUPP;
-    }
+static void nl_ack(NetlinkSocket *nl, const LinuxNlMsgHdr *request, int result) {
     if (!result && !(request->nlmsg_flags & NLM_F_ACK)) return;
     struct {
         LinuxNlMsgHdr header;
@@ -484,6 +510,61 @@ static void nfnetlink_request(NetlinkSocket *nl, const LinuxNlMsgHdr *request, c
         .request = *request,
     };
     nl_enqueue(nl, &ack, sizeof(ack));
+}
+
+// Address mutations are restricted to the IPv4 lease backed by this transport. Validate
+// all attributes before changing visibility, including the broadcast address if supplied.
+static int route_address(NetlinkSocket *nl, const LinuxNlMsgHdr *request, const uint8_t *buf) {
+    if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_NET_ADMIN)) return -LINUX_EPERM;
+    LinuxIfAddrMsg m;
+    unsigned pos = sizeof(*request) + sizeof(m);
+    if (request->nlmsg_len < pos) return -LINUX_EINVAL;
+    memcpy(&m, buf + sizeof(*request), sizeof(m));
+    if (m.ifa_family != LINUX_AF_INET_NL) return -LINUX_EAFNOSUPPORT;
+    const KernelNetInterface *device = kernel_net_interface(NULL, (int32_t)m.ifa_index);
+    if (!device) return -LINUX_ENODEV;
+    if (m.ifa_prefixlen > 32) return -LINUX_EINVAL;
+    if (device != kernel_net_identity.uplink || m.ifa_prefixlen != device->ipv4_prefix ||
+        m.ifa_scope || (m.ifa_flags & ~0x80u)) return -LINUX_EOPNOTSUPP;
+    int address = 0, add = request->nlmsg_type == RTM_NEWADDR;
+    while (pos < request->nlmsg_len) {
+        LinuxRtAttr attr;
+        unsigned left = request->nlmsg_len - pos;
+        if (left < sizeof(attr)) return -LINUX_EINVAL;
+        memcpy(&attr, buf + pos, sizeof(attr));
+        if (attr.rta_len < sizeof(attr) || attr.rta_len > left) return -LINUX_EINVAL;
+        const uint8_t *data = buf + pos + sizeof(attr);
+        if (attr.rta_type != IFA_LOCAL && attr.rta_type != IFA_ADDRESS && attr.rta_type != IFA_BROADCAST)
+            return -LINUX_EOPNOTSUPP;
+        if (attr.rta_len != sizeof(attr) + 4) return -LINUX_EINVAL;
+        if (attr.rta_type == IFA_BROADCAST) {
+            uint32_t mask = m.ifa_prefixlen ? UINT32_MAX << (32 - m.ifa_prefixlen) : 0;
+            for (unsigned j = 0; j < 4; j++)
+                if (data[j] != (uint8_t)(device->ipv4[j] | (~mask >> (24 - j * 8)))) return -LINUX_EOPNOTSUPP;
+        } else {
+            if (memcmp(device->ipv4, data, 4)) return add ? -LINUX_EOPNOTSUPP : -LINUX_EADDRNOTAVAIL;
+            address = 1;
+        }
+        pos += nl_align4(attr.rta_len);
+    }
+    if (!address) return -LINUX_EINVAL;
+    int present = kernel_net_uplink_assigned(nl->instance);
+    if (!add && !present) return -LINUX_EADDRNOTAVAIL;
+    if (add && present && (request->nlmsg_flags & NLM_F_EXCL)) return -LINUX_EEXIST;
+    uplink_locked(nl->instance, add);
+    return 0;
+}
+
+static void nfnetlink_request(NetlinkSocket *nl, const LinuxNlMsgHdr *request, const void *buf, size_t len) {
+    if (!(request->nlmsg_flags & NLM_F_REQUEST)) return;
+    if (request->nlmsg_len < sizeof(*request) || request->nlmsg_len > len) return;
+    int result = -LINUX_EPERM;
+    if (kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_NET_ADMIN)) {
+        result = request->nlmsg_type == NFLOG_CONFIG
+            ? nflog_config(nl, (const unsigned char *)buf + sizeof(*request), request->nlmsg_len - sizeof(*request))
+            : -LINUX_EOPNOTSUPP;
+    }
+    nl_ack(nl, request, result);
 }
 
 static int nl_handle_request(NetlinkSocket *nl, const void *buf, size_t len) {
@@ -507,19 +588,23 @@ static int nl_handle_request(NetlinkSocket *nl, const void *buf, size_t len) {
         // that takes its place); AF_UNSPEC is every family.
         uint8_t family = len > sizeof(req) ? ((const uint8_t *)buf)[sizeof(req)] : 0;
         const KernelNetIdentity *identity = &kernel_net_identity;
-        if (req.nlmsg_type == RTM_GETLINK) {
+        if (req.nlmsg_type == RTM_NEWADDR || req.nlmsg_type == RTM_DELADDR) {
+            if ((req.nlmsg_flags & NLM_F_REQUEST) && req.nlmsg_len >= sizeof(req) && req.nlmsg_len <= len)
+                nl_ack(nl, &req, route_address(nl, &req, buf));
+        } else if (req.nlmsg_type == RTM_GETLINK) {
             for (size_t i = 0; i < identity->interface_count; ++i)
                 emit_newlink(nl, seq, pid, &identity->interfaces[i], hide_link_address);
             emit_done(nl, seq, pid);
         } else if (req.nlmsg_type == RTM_GETADDR) {
             for (size_t i = 0; i < identity->interface_count; ++i) {
                 const KernelNetInterface *device = &identity->interfaces[i];
-                if (family != LINUX_AF_INET6_NL) emit_newaddr4(nl, seq, pid, device);
+                if (family != LINUX_AF_INET6_NL && (device != identity->uplink || kernel_net_uplink_assigned(nl->instance)))
+                    emit_addr4(nl, seq, pid, device, RTM_NEWADDR, 0);
                 if (family != LINUX_AF_INET_NL && device->ipv6_prefix) emit_newaddr6(nl, seq, pid, device);
             }
             emit_done(nl, seq, pid);
         } else if (req.nlmsg_type == RTM_GETROUTE) {
-            if (family != LINUX_AF_INET6_NL) emit_routes(nl, seq, pid);
+            if (family != LINUX_AF_INET6_NL && kernel_net_uplink_assigned(nl->instance)) emit_routes(nl, seq, pid);
             emit_done(nl, seq, pid);
         } else {
             emit_done(nl, seq, pid);
@@ -681,7 +766,7 @@ static int64_t nl_read_pkt(NetlinkSocket *nl, void *buf, size_t len, uint32_t fl
         groups = 1;
     } else {
         KernelNetlinkPacket *packet = &table->packets[index - 1];
-        if (record->protocol == LINUX_NETLINK_NFLOG) groups = 1;
+        groups = record->protocol == LINUX_NETLINK_NFLOG ? 1 : packet->groups;
         full_len = packet->length;
         copy = full_len < len ? full_len : len;
         if (copy) memcpy(buf, packet->bytes, copy);

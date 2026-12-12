@@ -238,6 +238,7 @@ tests/core/*                        EX
 tests/android/accounting.c          I
 tests/android/xtables.c             I
 tests/net/accounting.py             I
+tests/net/uplink.c                  I
 tests/android/test_recording.py     I
 tests/android/record_wait.c         I
 tests/android/boot_kernel.c         I
@@ -248,7 +249,7 @@ tests/arch/*                        X
 tests/windows/*                     WS
 tests/linux/net.c                   LN
 tests/linux/loopback.c              LN
-tests/linux/scope*                  LS
+tests/linux/scope*                  ILS
 tests/linux/share.c                 LS
 tests/linux/known_failures.sh       LS
 tests/linux/*                       LK

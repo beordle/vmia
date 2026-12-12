@@ -122,6 +122,8 @@ typedef enum {
 } KernelNetFile;
 
 // The contents of `file` (malloc'd), or NULL without memory.
+struct Instance;
+char *kernel_net_render_instance(const struct Instance *instance, KernelNetFile file, size_t *length);
 char *kernel_net_render_dev(const KernelNetTraffic *totals, size_t *length);
 char *kernel_net_render(KernelNetFile file, size_t *length);
 // /sys/class/net/<interface>/<attribute> (address, mtu, ifindex, flags, type, operstate, carrier),
@@ -133,9 +135,11 @@ extern const char *const kernel_net_sys_attributes[];
 
 // ---- Interface ioctls ---------------------------------------------------------------------------
 
-// Whether `request` is one of the interface ioctls (SIOCGIF*), which any socket answers.
+enum { KERNEL_NET_HIDE_LINK = 1, KERNEL_NET_ADMIN = 2 };
+// Whether `request` is an interface ioctl, which any socket answers.
 int kernel_net_ioctl_request(uint32_t request);
 // Answers it: the struct ifreq or ifconf at `argument` in `memory`. 0 or a negative Linux errno.
-int64_t kernel_net_ioctl(const GuestMemory *memory, uint32_t request, uint64_t argument, int hide_link_address);
+int64_t kernel_net_ioctl(struct Instance *instance, const GuestMemory *memory, uint32_t request, uint64_t argument,
+                         unsigned access);
 
 #endif

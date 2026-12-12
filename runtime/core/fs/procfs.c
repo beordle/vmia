@@ -235,9 +235,11 @@ static const struct {
 };
 _Static_assert(KERNEL_PID_MAX == 32768, "/proc/sys/kernel/pid_max shows KERNEL_PID_MAX");
 
-enum { SYSCTL_MMAP_RND, SYSCTL_MMAP_COMPAT, SYSCTL_KPTR_RESTRICT, SYSCTL_LIMIT };
+enum { SYSCTL_MMAP_RND, SYSCTL_MMAP_COMPAT, SYSCTL_KPTR_RESTRICT,
+       SYSCTL_DISABLE_IPV6, SYSCTL_USE_TEMPADDR, SYSCTL_LIMIT };
 static const char *const sysctl_names[SYSCTL_LIMIT] = {
     "sys/vm/mmap_rnd_bits", "sys/vm/mmap_rnd_compat_bits", "sys/kernel/kptr_restrict",
+    "sys/net/ipv6/conf/eth0/disable_ipv6", "sys/net/ipv6/conf/eth0/use_tempaddr",
 };
 
 typedef struct {
@@ -247,10 +249,13 @@ typedef struct {
 } ProcSysctl;
 
 static int proc_sysctl_find(const KernelProcFs *fs, const char *path) {
-    if (!fs->memory || !fs->memory->window || !fs->memory->window->subpages ||
-        !fs->instance || !fs->instance->mmap_rnd_bits) return -1;
-    for (int i = 0; i < SYSCTL_LIMIT; ++i)
-        if (!strcmp(path, sysctl_names[i])) return i;
+    if (!fs->instance) return -1;
+    for (int i = 0; i < SYSCTL_LIMIT; ++i) {
+        if (strcmp(path, sysctl_names[i])) continue;
+        if (i >= SYSCTL_DISABLE_IPV6) return fs->instance->netlink ? i : -1;
+        return fs->memory && fs->memory->window && fs->memory->window->subpages &&
+               fs->instance->mmap_rnd_bits ? i : -1;
+    }
     return -1;
 }
 
@@ -263,8 +268,10 @@ static int proc_sysctl_stat(void *object, KernelStat *out) {
     return 0;
 }
 
-static unsigned proc_sysctl_get(const ProcSysctl *file) {
+static int32_t proc_sysctl_get(const ProcSysctl *file) {
     switch (file->setting) {
+    case SYSCTL_DISABLE_IPV6: return atomic_load(&file->instance->netlink->uplink_disable_ipv6);
+    case SYSCTL_USE_TEMPADDR: return atomic_load(&file->instance->netlink->uplink_use_tempaddr);
     case SYSCTL_MMAP_RND: {
         unsigned bits = atomic_load(file->instance->mmap_rnd_bits);
         return bits ? bits : KERNEL_ASLR_BITS_DEFAULT;
@@ -279,8 +286,9 @@ static unsigned proc_sysctl_get(const ProcSysctl *file) {
 static int64_t proc_sysctl_read(void *object, void *buffer, size_t length, unsigned flags) {
     (void)flags;
     ProcSysctl *file = object;
+    if ((file->flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EBADF;
     char value[16];
-    size_t size = (size_t)snprintf(value, sizeof(value), "%u\n", proc_sysctl_get(file));
+    size_t size = (size_t)snprintf(value, sizeof(value), "%d\n", proc_sysctl_get(file));
     if (file->position >= size) return 0;
     if (length > size - file->position) length = size - file->position;
     memcpy(buffer, value + file->position, length);
@@ -291,18 +299,26 @@ static int64_t proc_sysctl_read(void *object, void *buffer, size_t length, unsig
 static int64_t proc_sysctl_write(void *object, const void *bytes, size_t length, unsigned flags) {
     (void)flags;
     ProcSysctl *file = object;
-    if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+    if (!(file->flags & KOPEN_ACCMODE)) return -LINUX_EBADF;
+    int capability = file->setting >= SYSCTL_DISABLE_IPV6 ? KERNEL_CAP_NET_ADMIN : KERNEL_CAP_SYS_ADMIN;
+    if (!kernel_cred_capable(kernel_cred_current(), capability)) return -LINUX_EPERM;
     if (!length) return 0;
     char value[16];
     if (file->position || length >= sizeof(value)) return -LINUX_EINVAL;
     memcpy(value, bytes, length);
     value[length] = 0;
     char *end;
-    unsigned long number = strtoul(value, &end, 10);
-    if (end == value) return -LINUX_EINVAL;
+    long number = strtol(value, &end, 10);
+    if (end == value || number < INT32_MIN || number > INT32_MAX) return -LINUX_EINVAL;
     end += strspn(end, " \t\r\n");
     if (end != value + length) return -LINUX_EINVAL;
-    if (file->setting == SYSCTL_MMAP_RND) {
+    if (file->setting == SYSCTL_DISABLE_IPV6) {
+        if (number != 0 && number != 1) return -LINUX_EINVAL;
+        atomic_store(&file->instance->netlink->uplink_disable_ipv6, (uint32_t)number);
+    } else if (file->setting == SYSCTL_USE_TEMPADDR) {
+        // RFC 4941 preference for future autoconfiguration. No SLAAC prefix is advertised.
+        atomic_store(&file->instance->netlink->uplink_use_tempaddr, (int32_t)number);
+    } else if (file->setting == SYSCTL_MMAP_RND) {
         if (number < KERNEL_ASLR_BITS_DEFAULT || number > KERNEL_ASLR_BITS_MAX) return -LINUX_EINVAL;
         atomic_store(file->instance->mmap_rnd_bits, (uint32_t)number);
     } else if (number != proc_sysctl_get(file)) {
@@ -1135,7 +1151,7 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
                 kernel_net_snapshot(fs->instance, totals, NULL, NULL);
                 return kernel_net_render_dev(totals, length);
             }
-            return kernel_net_render(identity_files[i].file, length);
+            return kernel_net_render_instance(fs->instance, identity_files[i].file, length);
         }
     for (size_t i = 0; i < sizeof(socket_files) / sizeof(socket_files[0]); ++i)
         if (!strcmp(path, socket_files[i].name)) {
@@ -1171,8 +1187,8 @@ static size_t sys_names(const KernelProcFs *fs, const char **names) {
         if (!strncmp(identity_files[i].name, "sys/", 4)) names[count++] = identity_files[i].name;
     names[count++] = "sys/fs/lease-break-time";
     names[count++] = "sys/fs/binfmt_misc/status";
-    if (proc_sysctl_find(fs, sysctl_names[0]) >= 0)
-        for (size_t i = 0; i < SYSCTL_LIMIT; ++i) names[count++] = sysctl_names[i];
+    for (size_t i = 0; i < SYSCTL_LIMIT; ++i)
+        if (proc_sysctl_find(fs, sysctl_names[i]) >= 0) names[count++] = sysctl_names[i];
     return count;
 }
 enum { SYS_NAMES = sizeof(fixed_files) / sizeof(fixed_files[0]) + sizeof(identity_files) / sizeof(identity_files[0]) +

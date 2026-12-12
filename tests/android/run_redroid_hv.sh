@@ -2,6 +2,7 @@
 # ReDroid 10 ARM64 smoke check on macOS Hypervisor.framework.
 # Usage: sh tests/android/run_redroid_hv.sh VMIA REDROID_ROOTFS [VCPUS]
 # VMIA_ANDROID_STABLE_SECONDS requires the same system_server after this interval.
+# VMIA_ANDROID_CHECK_NETWORK=1 exercises the Android nc client through the instance gateway.
 # VMIA_ANDROID_CHECK_USER=1 requires unlocked credential storage and saves guest diagnostics.
 # VMIA_ANDROID_RECORD=waits or full writes a live recording to $state/boot.vmtrace.
 # Set VMIA_ANDROID_TRACE=1 to record the shared Binder trace in the state directory.
@@ -140,6 +141,12 @@ sleep 20
 i=0
 while [ "$i" -lt 200 ] && kill -0 "$runner" 2>/dev/null; do
     if boot_complete; then
+        if [ "${VMIA_ANDROID_CHECK_NETWORK:-0}" = 1 ]; then
+            python3 -B "$here/check_network.py" "$vmia" >"$state/network.log" 2>&1 || {
+                cat "$state/network.log" >&2
+                exit 1
+            }
+        fi
         if [ "$stable" -gt 0 ]; then
             server_identity before >"$state/server-before"
             sleep "$stable"

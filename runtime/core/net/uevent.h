@@ -66,7 +66,7 @@ typedef struct {
 
 typedef struct {
     uint32_t next; // in a list: the socket's replies, or the free ones (index + 1)
-    uint32_t length;
+    uint32_t length, groups;
     unsigned char bytes[KERNEL_NETLINK_PACKET];
 } KernelNetlinkPacket;
 
@@ -77,6 +77,9 @@ typedef struct {
     uint32_t packets_used; // never used beyond
     uint32_t next_port;   // the last port autobind handed out
     uint32_t nflog_families;
+    _Atomic uint32_t uplink_disable_ipv6;
+    _Atomic int32_t uplink_use_tempaddr;
+    _Atomic uint32_t uplink_unassigned; // zero at instance creation: the configured IPv4 address is present
     KERNEL_SLOT_POOL_STORAGE(record_pool, KERNEL_NETLINK_SOCKETS);
     KernelNetlinkRecord records[KERNEL_NETLINK_SOCKETS];
     KernelNetlinkPacket packets[KERNEL_NETLINK_PACKETS];

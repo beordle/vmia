@@ -129,46 +129,64 @@ static void check_ioctl(void) {
 
     memset(guest.request, 0, sizeof(guest.request));
     memcpy(guest.request, "eth0", 5);
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x8915, request, 0), 0);
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x8915, request, 0), 0);
     CHECK_EQ(guest.request[16], 2); // AF_INET
     CHECK(!memcmp(guest.request + 20, (const uint8_t[]){10, 0, 2, 15}, 4));
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x891b, request, 0), 0); // SIOCGIFNETMASK
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x891b, request, 0), 0); // SIOCGIFNETMASK
     CHECK(!memcmp(guest.request + 20, (const uint8_t[]){255, 255, 255, 0}, 4));
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x8919, request, 0), 0); // SIOCGIFBRDADDR
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x8919, request, 0), 0); // SIOCGIFBRDADDR
     CHECK(!memcmp(guest.request + 20, (const uint8_t[]){10, 0, 2, 255}, 4));
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x8927, request, 0), 0); // SIOCGIFHWADDR
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x8927, request, 0), 0); // SIOCGIFHWADDR
     CHECK_EQ(guest.request[16] | guest.request[17] << 8, 1); // ARPHRD_ETHER
     CHECK(!memcmp(guest.request + 18, (const uint8_t[]){2, 0, 0, 0, 0, 1}, 6));
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x8927, request, 1), 0);
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x8927, request, 1), 0);
     CHECK(!memcmp(guest.request + 18, (const uint8_t[]){2, 0, 0, 0, 0, 0}, 6));
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x8921, request, 0), 0); // SIOCGIFMTU
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x8921, request, 0), 0); // SIOCGIFMTU
     CHECK_EQ(guest.request[16] | guest.request[17] << 8, 1500);
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x8933, request, 0), 0); // SIOCGIFINDEX
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x8933, request, 0), 0); // SIOCGIFINDEX
     CHECK_EQ(guest.request[16], 2);
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x8913, request, 0), 0); // SIOCGIFFLAGS: up and running
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x8913, request, 0), 0); // SIOCGIFFLAGS: up and running
     CHECK_EQ((guest.request[16] | guest.request[17] << 8) & 0x41, 0x41);
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x8914, request, 0), -LINUX_EPERM); // SIOCSIFFLAGS
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x8914, request, 0), -LINUX_EPERM); // SIOCSIFFLAGS
+    // Each set consumes a read-only ifreq. Reapplying the current identity is permitted,
+    // while a change must fail without altering what the next reader observes.
+    const uint32_t getters[] = {0x8913, 0x8915, 0x891b, 0x8921};
+    for (unsigned n = 0; n < 4; n++) {
+        uint32_t get = getters[n], set = get + 1;
+        CHECK(kernel_net_ioctl_request(set));
+        CHECK_EQ(kernel_net_ioctl(NULL, &memory, get, request, 0), 0);
+        unsigned byte = n == 1 || n == 2 ? 23 : 16;
+        uint8_t original = guest.request[byte];
+        region.permissions = GUEST_READ;
+        CHECK_EQ(kernel_net_ioctl(NULL, &memory, set, request, 0), -LINUX_EPERM);
+        CHECK_EQ(kernel_net_ioctl(NULL, &memory, set, request, KERNEL_NET_ADMIN), 0);
+        guest.request[byte] ^= 1;
+        CHECK_EQ(kernel_net_ioctl(NULL, &memory, set, request, KERNEL_NET_ADMIN), -LINUX_EOPNOTSUPP);
+        region.permissions = GUEST_READ | GUEST_WRITE;
+        CHECK_EQ(kernel_net_ioctl(NULL, &memory, get, request, 0), 0);
+        CHECK_EQ(guest.request[byte], original);
+    }
 
     memset(guest.request, 0, sizeof(guest.request));
     guest.request[16] = 1;
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x8910, request, 0), 0); // SIOCGIFNAME of index 1
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x8910, request, 0), 0); // SIOCGIFNAME of index 1
     CHECK(!strcmp((const char *)guest.request, "lo"));
     memcpy(guest.request, "eth9", 5);
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x8915, request, 0), -LINUX_ENODEV);
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x8915, 16, 0), -LINUX_EFAULT);
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x8915, request, 0), -LINUX_ENODEV);
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x8915, 16, 0), -LINUX_EFAULT);
 
     // SIOCGIFCONF: the interfaces with an IPv4 address, then only the size with a NULL buffer.
     uint64_t list = (uintptr_t)guest.list;
     int32_t size = (int32_t)sizeof(guest.list);
     memcpy(guest.conf, &size, 4);
     memcpy(guest.conf + 8, &list, 8);
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x8912, (uintptr_t)guest.conf, 0), 0);
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x8912, (uintptr_t)guest.conf, 0), 0);
     memcpy(&size, guest.conf, 4);
     CHECK_EQ(size, 80);
     CHECK(!strcmp((const char *)guest.list, "lo") && !strcmp((const char *)guest.list + 40, "eth0"));
     CHECK(!memcmp(guest.list + 40 + 20, (const uint8_t[]){10, 0, 2, 15}, 4));
     memset(guest.conf + 8, 0, 8);
-    CHECK_EQ(kernel_net_ioctl(&memory, 0x8912, (uintptr_t)guest.conf, 0), 0);
+    CHECK_EQ(kernel_net_ioctl(NULL, &memory, 0x8912, (uintptr_t)guest.conf, 0), 0);
     memcpy(&size, guest.conf, 4);
     CHECK_EQ(size, 80);
 }

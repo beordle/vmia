@@ -10,7 +10,7 @@ enum {
     LINUX_SO_LINGER = 13,
     LINUX_SO_RCVLOWAT = 18, LINUX_SO_SNDLOWAT = 19,
     LINUX_SO_RCVTIMEO_OLD = 20, LINUX_SO_SNDTIMEO_OLD = 21,
-    LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
+    LINUX_SO_MARK = 36, LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
     LINUX_SO_RCVTIMEO_NEW = 66, LINUX_SO_SNDTIMEO_NEW = 67,
 };
 
@@ -84,6 +84,9 @@ int guest_socket_handoff_get(const GuestSockets *sockets, struct Instance *insta
                              struct SnapshotReader *in, GuestFdResource *out);
 // AF_UNIX transport. Export is called while the sender holds its local file. Install is
 // called under the receiver's FD lock and while the receive operation holds its receipt.
+// Native-handle SCM_RIGHTS also carries an instance description. Adoption consumes the handle.
+int guest_socket_right_adopt(const GuestSockets *sockets, struct Instance *instance, KernelObjectId description,
+                              uintptr_t handle, GuestFdResource *out);
 int guest_socket_right_export(const GuestFdResource *resource, KernelObjectId *description);
 int guest_socket_right_install(const GuestSockets *sockets, struct Instance *instance, KernelObjectId description,
                                unsigned fd_flags);

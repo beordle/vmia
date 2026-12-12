@@ -187,7 +187,8 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     Instance *instance = socket->instance;
     // The host process's hold goes with its last wrapper (guest_description_put): a right the host
     // process received meanwhile made another.
-    GuestDescriptionFiles *wrappers = instance && instance->fetch_socket ? instance->description_files : NULL;
+    GuestDescriptionFiles *wrappers = instance && (instance->fetch_socket || instance->unix_host_handle)
+                                          ? instance->description_files : NULL;
     if (atomic_load(&socket->lo_ref)) kernel_inet_local_file_destroy(&socket->lo);
     if (socket->watch.point) kernel_wake_unwatch(instance->wake, &socket->watch);
     if (socket->dns_watching) kernel_wake_unwatch(socket->dns_watching->wake, &socket->dns_watch);
@@ -493,7 +494,8 @@ static void socket_watch_ready(SocketObject *socket, unsigned kind) {
 static void socket_description_created(void *obj, GuestFileDescription *file) {
     SocketObject *socket = obj;
     socket->file = file;
-    if (socket->instance && socket->instance->fetch_socket && socket->instance->description_files &&
+    if (socket->instance && (socket->instance->fetch_socket || socket->instance->unix_host_handle) &&
+        socket->instance->description_files &&
         kernel_object_valid(socket->description))
         guest_description_publish(socket->instance->description_files, socket->description.index, file);
 }
@@ -622,6 +624,27 @@ int guest_socket_handoff_get(const GuestSockets *sockets, Instance *instance, ui
         return in->error;
     }
     return adopt_socket(sockets, instance, native, state, out);
+}
+
+int guest_socket_right_adopt(const GuestSockets *sockets, Instance *instance, KernelObjectId description,
+                              uintptr_t handle, GuestFdResource *out) {
+    KernelObjects *objects = instance->objects;
+    int error = kernel_object_hold(objects, description, objects->processes->self, 0);
+    if (error) {
+        close_socket((NativeSocket)handle);
+        return error;
+    }
+    const KernelSocketState *shared = kernel_socket_state_of(instance, description);
+    if (!shared) {
+        close_socket((NativeSocket)handle);
+        error = -LINUX_ESTALE;
+    } else {
+        SocketHandoffState state = {.description = description, .inode = shared->inode,
+                                    .family = shared->family, .type = shared->type};
+        error = adopt_socket(sockets, instance, handle, state, out);
+    }
+    if (error) kernel_object_put(objects, description);
+    return error;
 }
 
 int guest_socket_right_export(const GuestFdResource *resource, KernelObjectId *description) {
@@ -3570,6 +3593,7 @@ static int64_t local_accept(const GuestSockets *sockets, SocketObject *listener,
     KernelSocketState *state = socket->state;
     socket_state_lock(listener);
     state->connected_stream = 1;
+    atomic_store(&state->account.mark, atomic_load(&listener->state->account.mark));
     state->linger = listener->state->linger;
     atomic_store(&state->receive_low_water, atomic_load(&listener->state->receive_low_water));
     state->sndbuf = listener->state->sndbuf;
@@ -4125,10 +4149,18 @@ static uint32_t ipv4_group_key(const uint8_t bytes[4]) {
     return key;
 }
 
+static int route_unavailable(Instance *instance, const KernelNetAddress *address, KernelNetClass where) {
+    if (where == KERNEL_NET_ANY || where == KERNEL_NET_LOOPBACK) return 0;
+    if (kernel_net_is_ipv4(address)) return !kernel_net_uplink_assigned(instance);
+    return instance && instance->netlink && atomic_load(&instance->netlink->uplink_disable_ipv6);
+}
+
 // A private TCP bind reserves a guest name. Attach a host address when a
 // connection or listener needs a transport. UDP and published ports bind now.
 static int loopback_bind(SocketObject *socket, Instance *instance, KernelNetSockaddr wanted) {
     if (socket->state->net.bound) return -LINUX_EINVAL;
+    if (kernel_net_classify(&wanted.address) == KERNEL_NET_GUEST && !kernel_net_uplink_assigned(instance))
+        return -LINUX_EADDRNOTAVAIL;
     if (kernel_net_classify(&wanted.address) == KERNEL_NET_OUTSIDE &&
         !(loopback_protocol(socket) == KERNEL_LOOPBACK_UDP && is_ipv4_multicast(&wanted)))
         return -LINUX_EADDRNOTAVAIL;
@@ -4292,6 +4324,7 @@ static int loopback_connect(const GuestSockets *sockets, GuestFdResource resourc
     unsigned family = sockaddr_of(address, &destination);
     if (family != socket->family) return socket->family == LINUX_AF_INET ? -LINUX_EAFNOSUPPORT : -LINUX_EINVAL;
     KernelNetClass where = kernel_net_classify(&destination.address);
+    if (route_unavailable(instance, &destination.address, where)) return -LINUX_ENETUNREACH;
     if (where == KERNEL_NET_OUTSIDE || where == KERNEL_NET_HOST) {
         int error = socket->state->net.id ? loopback_leave(socket, instance) : 0;
         socket->state->net.connected = 0;
@@ -4445,6 +4478,7 @@ static int loopback_destination(SocketObject *socket, KernelSockaddr *peer, Sock
         if (is_limited_broadcast(&destination)) return loopback_broadcast(socket, instance, &destination, bytes, length);
         if (is_ipv4_multicast(&destination)) return loopback_multicast(socket, instance, &destination, bytes, length);
         KernelNetClass where = kernel_net_classify(&destination.address);
+        if (route_unavailable(instance, &destination.address, where)) return -LINUX_ENETUNREACH;
         if (where == KERNEL_NET_OUTSIDE || where == KERNEL_NET_HOST) {
             if (socket->state->net.id && kernel_net_classify(&socket->state->net.local.address) == KERNEL_NET_LOOPBACK)
                 return -LINUX_ENETUNREACH;
@@ -4715,6 +4749,7 @@ static int accept_guest(const GuestSockets *sockets, GuestFdResource resource, c
     if (fd >= 0) {
         SocketObject *socket = guest_fd_get(sockets->files, fd)->metadata;
         socket->state->connected_stream = 1;
+        atomic_store(&socket->state->account.mark, atomic_load(&object->state->account.mark));
         socket->state->linger = object->state->linger;
         atomic_store(&socket->state->receive_low_water, atomic_load(&object->state->receive_low_water));
         socket->state->rcvbuf = object->state->rcvbuf;
@@ -4877,6 +4912,26 @@ static int inet_option(const GuestSockets *sockets, SocketObject *socket, Native
 
 static int socket_option(const GuestSockets *sockets, SocketObject *socket, NativeSocket handle,
                          const uint64_t args[6], int reading) {
+    if (args[1] == LINUX_SOL_SOCKET && args[2] == LINUX_SO_MARK) {
+        // Keep the mark on the shared description. In particular, netd receives a socket
+        // via SCM_RIGHTS and marks it on behalf of the original process.
+        uint32_t value;
+        if (reading) {
+            uint32_t capacity;
+            int error = output_capacity(sockets, args[4], sizeof(value), &capacity);
+            if (error) return error;
+            value = atomic_load(&socket->state->account.mark);
+            return write_output(sockets, args[3], args[4], capacity, &value, capacity);
+        }
+        if ((int32_t)args[4] < (int32_t)sizeof(value)) return -LINUX_EINVAL;
+        int error = read_value(sockets, args[3], &value, sizeof(value));
+        if (error) return error;
+        const KernelCredentials *cred = kernel_cred_current();
+        if (!kernel_cred_capable(cred, KERNEL_CAP_NET_ADMIN) && !kernel_cred_capable(cred, KERNEL_CAP_NET_RAW))
+            return -LINUX_EPERM;
+        atomic_store(&socket->state->account.mark, value);
+        return 0;
+    }
     if (reading && args[1] == LINUX_SOL_SOCKET && args[2] == 4) {
         uint32_t capacity;
         int value;
