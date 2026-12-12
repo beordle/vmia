@@ -3067,7 +3067,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
         if (writing) {
             if (args[5] > sizeof(peer)) return -22;
             error = read_address(sockets, args[4], (uint32_t)args[5], &peer, &peer_size);
-            if (!error) error = guest_socket_sandbox_address(0, NULL);
+            if (!error) error = socket_sandbox(DARWIN_SANDBOX_NETWORK_OUTBOUND, NULL, socket_sandbox_transport(socket));
         } else {
             error = output_capacity(sockets, args[5], LINUX_INET6_BYTES, &capacity);
             if (!error && !writable(sockets, args[4], capacity)) error = -14;
@@ -3180,7 +3180,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
     if (message.name && packet) {
         if (writing) {
             error = read_address(sockets, message.name, message.name_length, &peer, &peer_size);
-            if (!error) error = guest_socket_sandbox_address(0, NULL);
+            if (!error) error = socket_sandbox(DARWIN_SANDBOX_NETWORK_OUTBOUND, NULL, socket_sandbox_transport(socket));
             if (error) return error;
         } else if (!writable(sockets, message.name, capacity)) return -14;
     } else if (message.name && writing) {
@@ -5104,8 +5104,8 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
             return loopback_disconnect(object);
         error = read_address(sockets, args[1], (uint32_t)args[2], &address, &size);
         if (error) return error;
-        error = op == KSOCK_BIND ? socket_sandbox(DARWIN_SANDBOX_NETWORK_BIND, NULL, socket_sandbox_transport(object))
-                                 : guest_socket_sandbox_address(0, NULL);
+        error = socket_sandbox(op == KSOCK_BIND ? DARWIN_SANDBOX_NETWORK_BIND : DARWIN_SANDBOX_NETWORK_OUTBOUND,
+                               NULL, socket_sandbox_transport(object));
         if (error) return error;
         if (op == KSOCK_CONNECT && socket_is_tcp(object)) {
             error = tcp_connect_retry(object);

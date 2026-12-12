@@ -91,4 +91,10 @@ if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
         -framework CoreFoundation -framework Foundation -framework IOKit \
         -o "$hid_bundle/Contents/MacOS/VMIASimHID"
     codesign --force --sign - "$hid_bundle"
+    xcrun --sdk iphonesimulator clang -O2 -Wall -Wextra -Werror -fobjc-arc \
+        -target arm64-apple-ios18.0-simulator \
+        "$(runtime_sources "$source_dir" ios-surface-remote)" \
+        -framework Foundation -framework IOKit \
+        -o "$build_dir/VMIASurfaceRemote"
+    codesign --force --sign - "$build_dir/VMIASurfaceRemote"
 fi

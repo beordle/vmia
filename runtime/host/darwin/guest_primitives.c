@@ -5,7 +5,6 @@
 #include "fixed_native.h"
 #include "darwin_guest.h"
 #include "shared_cache.h"
-#include "darwin_guest.h"
 #include "darwin_file.h"
 #include "proxy_fs.h"
 #include "abi/darwin/wire.h"
@@ -13,9 +12,11 @@
 #include "host/posix/errno_map.h"
 
 #include <errno.h>
+#include <unistd.h>
 #include <fcntl.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <IOSurface/IOSurface.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -453,17 +454,35 @@ static int host_file_volume(const GuestFdResource *file, DarwinFileVolume *volum
     return 0;
 }
 
+// This transport tag follows ports imported from the render server.
+enum { HOST_RENDER_SERVER = 1u << 16 };
+
 // Route A (macOS host-bridge) external Mach service allowlist.
-// Lives exclusively in host/darwin/; core/ only routes generic DARWIN_PORT_SERVICE endpoints.
+// Enabled explicitly by --gui=host. The guest kernel owns the Mach rights.
 static int host_service_flags_for(const char *name, uint32_t *flags) {
     if (!name) return 0;
+    if (!strcmp(name, "com.apple.system.notification_center")) {
+        *flags = DARWIN_SERVICE_FLAG_NONE;
+        return 1;
+    }
+    if (!darwin_guest_host_display()) return 0;
     if (!strcmp(name, "com.apple.windowserver.active") ||
         !strcmp(name, "com.apple.windowserver") ||
         !strcmp(name, "com.apple.CARenderServer")) {
         *flags = DARWIN_SERVICE_FLAG_WRITABLE_MEM | DARWIN_SERVICE_FLAG_GRAPHICS;
+        if (!strcmp(name, "com.apple.CARenderServer")) *flags |= HOST_RENDER_SERVER;
         return 1;
     }
-    if (!strcmp(name, "com.apple.system.notification_center") ||
+    // CarbonCore must resolve volume IDs in the guest filesystem namespace.
+    if (!strcmp(name, "com.apple.coreservices.launchservicesd")) {
+        *flags = DARWIN_SERVICE_FLAG_CONNECTIONS;
+        return 1;
+    }
+    if (!strcmp(name, "com.apple.dock.server") ||
+        !strcmp(name, "com.apple.fonts") ||
+        !strcmp(name, "com.apple.iohideventsystem") ||
+        !strcmp(name, "com.apple.tsm.uiserver") ||
+        !strcmp(name, "com.apple.pasteboard.1") ||
         !strcmp(name, "com.apple.DiskArbitration.diskarbitrationd")) {
         *flags = DARWIN_SERVICE_FLAG_NONE;
         return 1;
@@ -471,12 +490,28 @@ static int host_service_flags_for(const char *name, uint32_t *flags) {
     return 0;
 }
 
-static int host_service_lookup(const char *name, uint32_t *endpoint, uint32_t *flags) {
+static int host_service_activity_ids(int count, uint64_t *first) {
+    if (!darwin_guest_host_display()) return KERN_NOT_SUPPORTED;
+    return mach_generate_activity_id(mach_task_self(), count, first);
+}
+
+static int host_service_lookup(const char *name, uint32_t user, uint32_t *endpoint, uint32_t *flags) {
+    int trace = debug_option("darwin-service-trace") ||
+                (getenv("ELFRUN_TRACE") && !strcmp(getenv("ELFRUN_TRACE"), "1"));
     uint32_t svc_flags = 0;
-    if (!host_service_flags_for(name, &svc_flags)) return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
+    // Resolve WindowManagement only in this worker's own login domain.
+    // Never route a guest-supplied UID to another user's bootstrap namespace.
+    if (user && user == geteuid() && darwin_guest_host_display() &&
+        !strcmp(name, "com.apple.windowmanager.server")) {
+        svc_flags = DARWIN_SERVICE_FLAG_CONNECTIONS;
+    } else if (user || !host_service_flags_for(name, &svc_flags)) {
+        if (trace)
+            dprintf(STDERR_FILENO, "vmia darwin-service lookup %s -> DENIED\n", name ? name : "(null)");
+        return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
+    }
     mach_port_t port = MACH_PORT_NULL;
     kern_return_t result = bootstrap_look_up(bootstrap_port, name, &port);
-    if (debug_option("darwin-service-trace") || (getenv("ELFRUN_TRACE") && !strcmp(getenv("ELFRUN_TRACE"), "1")))
+    if (trace)
         dprintf(STDERR_FILENO, "vmia darwin-service lookup %s -> kr=%d port=0x%x\n", name, result, (unsigned)port);
     if (result != KERN_SUCCESS) return result;
     if (!MACH_PORT_VALID(port)) return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
@@ -486,11 +521,79 @@ static int host_service_lookup(const char *name, uint32_t *endpoint, uint32_t *f
 }
 
 static int host_service_has_graphics(void) {
+    if (!darwin_guest_host_display()) return 0;
     mach_port_t port = MACH_PORT_NULL;
     kern_return_t result = bootstrap_look_up(bootstrap_port, "com.apple.windowserver.active", &port);
     if (result != KERN_SUCCESS || !MACH_PORT_VALID(port)) return 0;
     mach_port_deallocate(mach_task_self(), port);
     return 1;
+}
+
+static int host_service_self_identity(uint32_t *endpoint) {
+    if (!darwin_guest_host_display()) return KERN_NOT_SUPPORTED;
+    return task_create_identity_token(mach_task_self(), endpoint);
+}
+
+static int host_service_connection_create(uint32_t service, uint32_t *endpoint) {
+    mach_port_options_t opts = {.flags = MPO_CONNECTION_PORT | MPO_INSERT_SEND_RIGHT,
+                                .service_port_name = service};
+    return mach_port_construct(mach_task_self(), &opts, 0, endpoint);
+}
+
+static void host_service_connection_cancel(uint32_t endpoint) {
+    mach_port_destruct(mach_task_self(), endpoint, -1, 0);
+}
+
+// Publish a private snapshot for the render server. No global surface ID or
+// host GPU connection is exposed to the guest.
+static int host_service_surface(const DarwinSurfaceLayout *layout, const uint8_t *pixels, uint32_t *endpoint) {
+    uint64_t bytes = (uint64_t)layout->height * layout->bytes_per_row;
+    if (!layout->width || !layout->height || !layout->bytes_per_element || bytes > layout->size ||
+        (uint64_t)layout->width * layout->bytes_per_element > layout->bytes_per_row) return KERN_INVALID_ARGUMENT;
+    const void *keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement,
+                          kIOSurfaceBytesPerRow, kIOSurfacePixelFormat};
+    int64_t values[] = {layout->width, layout->height, layout->bytes_per_element,
+                        layout->bytes_per_row, layout->pixel_format};
+    CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+                                                             &kCFTypeDictionaryValueCallBacks);
+    if (!props) return KERN_RESOURCE_SHORTAGE;
+    for (size_t i = 0; i < sizeof(values) / sizeof(*values); ++i) {
+        CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt64Type, &values[i]);
+        if (!number) {
+            CFRelease(props);
+            return KERN_RESOURCE_SHORTAGE;
+        }
+        CFDictionarySetValue(props, keys[i], number);
+        CFRelease(number);
+    }
+    IOSurfaceRef surface = IOSurfaceCreate(props);
+    CFRelease(props);
+    if (!surface) return KERN_FAILURE;
+    int result = KERN_FAILURE;
+    if (IOSurfaceGetAllocSize(surface) >= bytes && IOSurfaceGetBytesPerRow(surface) == layout->bytes_per_row &&
+        !IOSurfaceLock(surface, 0, NULL)) {
+        void *base = IOSurfaceGetBaseAddress(surface);
+        if (base) memcpy(base, pixels, bytes);
+        if (!IOSurfaceUnlock(surface, 0, NULL) && base) {
+            *endpoint = IOSurfaceCreateMachPort(surface);
+            if (MACH_PORT_VALID(*endpoint)) result = KERN_SUCCESS;
+        }
+    }
+    CFRelease(surface);
+    return result;
+}
+
+static int host_service_memory_entry(void *view, uint64_t size, int writable, uint32_t *endpoint) {
+    memory_object_size_t length = size;
+    vm_prot_t access = writable ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ;
+    kern_return_t result = mach_make_memory_entry_64(mach_task_self(), &length, (uintptr_t)view,
+                                                     access, endpoint, MACH_PORT_NULL);
+    if (!result && length != size) {
+        mach_port_deallocate(mach_task_self(), *endpoint);
+        *endpoint = MACH_PORT_NULL;
+        return KERN_INVALID_ARGUMENT;
+    }
+    return result;
 }
 
 static void host_service_release(uint32_t endpoint) {
@@ -502,12 +605,12 @@ extern mach_msg_return_t mach_msg2_internal(void *data, uint64_t option64, uint6
                                             uint64_t desc_count_and_rcv_name, uint64_t rcv_size_and_priority,
                                             uint64_t timeout);
 
-static int host_service_exchange(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity,
-                                 uint32_t options) {
+static int host_service_call(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity,
+                             uint32_t options) {
     mach_msg_header_t *header = message;
     uint32_t req_id = (uint32_t)header->msgh_id;
     int trace = debug_option("darwin-service-trace") != NULL;
-    mach_port_t reply = MACH_PORT_NULL;
+    mach_port_t reply = header->msgh_local_port;
     mach_port_options_t allocation = {.flags = MPO_REPLY_PORT};
     kern_return_t result;
     if (capacity) {
@@ -516,7 +619,7 @@ static int host_service_exchange(uint32_t endpoint, void *message, uint32_t sent
     }
 
     uint32_t bits = (header->msgh_bits & MACH_MSGH_BITS_COMPLEX) |
-                    MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, capacity ? MACH_MSG_TYPE_MAKE_SEND_ONCE : 0);
+                    MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, reply ? MACH_MSG_TYPE_MAKE_SEND_ONCE : 0);
     header->msgh_bits = bits;
     header->msgh_remote_port = endpoint;
     header->msgh_local_port = reply;
@@ -543,7 +646,8 @@ static int host_service_exchange(uint32_t endpoint, void *message, uint32_t sent
         return result;
     }
     if (!capacity) {
-        result = mach_msg(header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sent, 0, 0, 1000, MACH_PORT_NULL);
+        result = mach_msg(header, MACH_SEND_MSG | MACH_SEND_TIMEOUT | (reply ? options & MACH_MSG_STRICT_REPLY : 0),
+                          sent, 0, 0, 1000, MACH_PORT_NULL);
         if (trace)
             dprintf(STDERR_FILENO, "vmia darwin-service send ep=0x%x id=0x%x(%u) sent=%u -> kr=%d\n",
                     endpoint, req_id, req_id, sent, result);
@@ -558,6 +662,45 @@ static int host_service_exchange(uint32_t endpoint, void *message, uint32_t sent
         dprintf(STDERR_FILENO, "vmia darwin-service rpc ep=0x%x id=0x%x(%u) sent=%u -> kr=%d rep_id=0x%x rep_sz=%u\n",
                 endpoint, req_id, req_id, sent, result, !result ? (unsigned)header->msgh_id : 0u,
                 !result ? (unsigned)header->msgh_size : 0u);
+    return result;
+}
+
+static char *record_inline(char *out, const unsigned char *bytes, uint32_t size) {
+    static const char digits[] = "0123456789abcdef";
+    for (uint32_t i = 0; i < size; ++i) {
+        *out++ = digits[bytes[i] >> 4];
+        *out++ = digits[bytes[i] & 15];
+    }
+    return out;
+}
+
+// Capture each exchange as one JSON line. The receive overwrites the request.
+// Never follow out-of-line addresses or record a failed receive as a reply.
+static int host_service_exchange(uint32_t endpoint, uint32_t flags, void *message, uint32_t sent,
+                                 uint32_t capacity, uint32_t options) {
+    if (!(flags & DARWIN_SERVICE_FLAG_GRAPHICS) || !debug_option("darwin-mig-record"))
+        return host_service_call(endpoint, message, sent, capacity, options);
+    mach_msg_header_t *header = message;
+    int id = header->msgh_id;
+    char *line = malloc(384 + 2 * ((size_t)sent + capacity));
+    if (!line) return host_service_call(endpoint, message, sent, capacity, options);
+    char *pos = line + snprintf(line, 256, "vmia-mig {\"pid\":%d,\"service\":\"%s\",\"endpoint\":%u,"
+                               "\"id\":%d,\"request\":\"", getpid(),
+                               flags & HOST_RENDER_SERVER ? "CARenderServer" : "WindowServer", endpoint, id);
+    pos = record_inline(pos, message, sent);
+    int result = host_service_call(endpoint, message, sent, capacity, options);
+    int received = !result && capacity && header->msgh_size >= sizeof(*header) && header->msgh_size <= capacity;
+    pos += snprintf(pos, 128, "\",\"kr\":%d,\"reply_id\":%d,\"reply\":\"", result, received ? header->msgh_id : 0);
+    if (received) pos = record_inline(pos, message, header->msgh_size);
+    memcpy(pos, "\"}\n", 3);
+    size_t length = (size_t)(pos - line) + 3;
+    for (size_t offset = 0; offset < length;) {
+        ssize_t n = write(STDERR_FILENO, line + offset, length - offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        offset += (size_t)n;
+    }
+    free(line);
     return result;
 }
 
@@ -579,6 +722,9 @@ static void display_receive(void *context) {
     while (!dispatch_source_testcancel(receiver->source)) {
         mach_msg_option_t options = MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT);
         if (mach_msg(header, options, 0, (mach_msg_size_t)capacity, receiver->endpoint, 0, MACH_PORT_NULL)) break;
+        if (debug_option("darwin-service-trace"))
+            dprintf(STDERR_FILENO, "vmia darwin-service received port=0x%x id=0x%x size=%u bits=0x%x\n",
+                    receiver->guest_name, (unsigned)header->msgh_id, header->msgh_size, header->msgh_bits);
         if (!fixed_native_ingest_mach(receiver->guest_name, (uintptr_t)receiver, header, (uint32_t)capacity))
             mach_msg_destroy(header);
     }
@@ -611,8 +757,8 @@ static int host_service_receiver_adopt(uint32_t name, uint32_t endpoint, uintptr
     return KERN_SUCCESS;
 }
 
-static int host_service_receiver_open(uint32_t name, uint32_t *endpoint, uintptr_t *handle) {
-    mach_port_options_t allocation = {0};
+static int host_service_receiver_open(uint32_t name, int reply, uint32_t *endpoint, uintptr_t *handle) {
+    mach_port_options_t allocation = {.flags = reply ? MPO_REPLY_PORT : 0};
     kern_return_t result = mach_port_construct(mach_task_self(), &allocation, 0, endpoint);
     if (result) return result;
     result = host_service_receiver_adopt(name, *endpoint, handle);
@@ -689,6 +835,7 @@ const DarwinHost darwin_guest_primitives = {
     .map_shared_object = darwin_guest_map_shared_object,
     .unlock_before_wait = darwin_guest_unlock_for_wait,
     .lock_after_wait = darwin_guest_lock_after_wait,
+    .service_activity_ids = host_service_activity_ids,
     .service_lookup = host_service_lookup,
     .service_has_graphics = host_service_has_graphics,
     .trace_stderr = aarch64_guest_trace_stderr,
@@ -707,6 +854,7 @@ const DarwinHost darwin_guest_primitives = {
     .gpu_backend = &darwin_host_gpu_proxy_backend,
     .iokit_trap = host_iokit_trap,
     .host_task_port = host_task_port,
+    .service_self_identity = host_service_self_identity,
     .remap_host_into_guest = host_remap_host_into_guest,
     .query_host_iokit_region = host_query_iokit_region,
     .unmap_host = host_unmap_host,
@@ -715,6 +863,10 @@ const DarwinHost darwin_guest_primitives = {
     .surface_copy_host_pixels = host_surface_copy_pixels,
     .surface_release_host = host_surface_release,
     .service_release = host_service_release,
+    .service_connection_create = host_service_connection_create,
+    .service_connection_cancel = host_service_connection_cancel,
+    .service_surface = host_service_surface,
+    .service_memory_entry = host_service_memory_entry,
     .thread_start = fixed_native_start_darwin_thread,
     .thread_rendezvous = fixed_native_darwin_rendezvous,
     .futex_wait_until = fixed_native_darwin_futex_wait_until,

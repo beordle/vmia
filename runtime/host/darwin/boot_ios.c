@@ -2,6 +2,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <stdio.h>
@@ -10,6 +11,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#define IOS_USER_HOME "/var/mobile"
+#define IOS_MEMORY_WARNINGS "/var/run/memory_warning_simulation"
 
 static int dir_exists(const char *path) {
     struct stat st;
@@ -153,13 +157,14 @@ static void write_env_dict(FILE *f, const char *runtime_root, const char *cache_
                            const char *data_dir, const char *udid,
                            const char *ios_ver, const char *ios_build,
                            unsigned width, unsigned height,
-                           const char *sfb_path, const char *hid_path) {
+                           const char *sfb_path, const char *hid_path,
+                           int emulate_iosurface) {
     char buf[PATH_MAX + 128];
     write_kv(f, "DYLD_ROOT_PATH", runtime_root);
     snprintf(buf, sizeof(buf), "%s/", cache_dir);
     write_kv(f, "DYLD_SHARED_CACHE_DIR", buf);
     write_kv(f, "DYLD_SHARED_REGION", "use");
-    write_kv(f, "IOSURFACE_REMOTE_EMULATED", "1");
+    if (emulate_iosurface) write_kv(f, "IOSURFACE_REMOTE_EMULATED", "1");
     write_kv(f, "IPHONE_SHARED_RESOURCES_DIRECTORY", data_dir);
     write_kv(f, "IPHONE_SIMULATOR_ROOT", runtime_root);
     write_kv(f, "LS_ENABLE_BUNDLE_LOCALIZATION_CACHING", "1");
@@ -182,7 +187,7 @@ static void write_env_dict(FILE *f, const char *runtime_root, const char *cache_
     write_kv(f, "SIMULATOR_MAINSCREEN_SCALE", "3.000000");
     snprintf(buf, sizeof(buf), "%u", width);
     write_kv(f, "SIMULATOR_MAINSCREEN_WIDTH", buf);
-    snprintf(buf, sizeof(buf), "%s/var/run/memory_warning_simulation", data_dir);
+    snprintf(buf, sizeof(buf), "%s" IOS_MEMORY_WARNINGS, data_dir);
     write_kv(f, "SIMULATOR_MEMORY_WARNINGS", buf);
     write_kv(f, "SIMULATOR_MODEL_IDENTIFIER", "iPhone17,1");
     write_kv(f, "SIMULATOR_PRODUCT_CLASS", "D93");
@@ -197,14 +202,44 @@ static void write_env_dict(FILE *f, const char *runtime_root, const char *cache_
     write_kv(f, "XPC_SIMULATOR_LAUNCHD_NAME", buf);
 }
 
+// xpcproxy_sim prefixes ProgramArguments[0] with DYLD_ROOT_PATH. Expose the
+// companions under that guest root without writing to the installed runtime.
+#define IOS_ROOT "/vmia-ios"
+#define IOS_JOBS "/vmia-jobs"
+#define IOS_COMPANIONS "/VMIA"
+
+static int write_surface_remote_daemon_plist(const char *plist_path) {
+    FILE *f = fopen(plist_path, "wb");
+    if (!f) return -1;
+    fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+          "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+          "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+          "<plist version=\"1.0\">\n"
+          "<dict>\n"
+          "\t<key>Label</key>\n\t<string>com.vmia.iosurface.remote</string>\n"
+          "\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>", f);
+    fputs(IOS_COMPANIONS "/VMIASurfaceRemote</string>\n\t</array>\n"
+          "\t<key>MachServices</key>\n\t<dict>\n"
+          "\t\t<key>com.apple.IOSurface.Remote</key>\n\t\t<true/>\n"
+          "\t</dict>\n"
+          "\t<key>RunAtLoad</key>\n\t<true/>\n"
+          "\t<key>KeepAlive</key>\n\t<true/>\n"
+          "</dict>\n</plist>\n", f);
+    return fclose(f) == 0 ? 0 : -1;
+}
+
 static int write_bootstrap_plist(const char *plist_path,
                                  const char *runtime_root, const char *cache_dir,
                                  const char *data_dir, const char *udid,
                                  const char *ios_ver, const char *ios_build,
                                  unsigned width, unsigned height,
-                                 const char *sfb_path, const char *hid_path) {
+                                 const char *sfb_path, const char *hid_path,
+                                 int has_surface_remote) {
     FILE *f = fopen(plist_path, "wb");
     if (!f) return -1;
+    int emulate_iosurface = !has_surface_remote;
+    char user_home[PATH_MAX];
+    snprintf(user_home, sizeof(user_home), "%s" IOS_USER_HOME, data_dir);
     fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
           "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
           "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -214,14 +249,23 @@ static int write_bootstrap_plist(const char *plist_path,
           "\t<key>Bootstrap</key>\n\t<dict>\n"
           "\t\t<key>BinaryOrderPreference</key>\n\t\t<string>arm64</string>\n"
           "\t\t<key>Child</key>\n\t\t<dict>\n", f);
-    write_env_dict(f, runtime_root, cache_dir, data_dir, udid, ios_ver, ios_build, width, height, sfb_path, hid_path);
+    write_kv(f, "HOME", user_home);
+    write_kv(f, "CFFIXED_USER_HOME", user_home);
+    write_env_dict(f, runtime_root, cache_dir, data_dir, udid, ios_ver, ios_build,
+                   width, height, sfb_path, hid_path, emulate_iosurface);
     fputs("\t\t</dict>\n\t\t<key>ChildDefaults</key>\n\t\t<dict>\n", f);
-    write_env_dict(f, runtime_root, cache_dir, data_dir, udid, ios_ver, ios_build, width, height, sfb_path, hid_path);
-    fputs("\t\t</dict>\n\t\t<key>Paths</key>\n\t\t<array>\n\t\t\t<string>", f);
+    write_kv(f, "HOME", user_home);
+    write_kv(f, "CFFIXED_USER_HOME", user_home);
+    write_env_dict(f, runtime_root, cache_dir, data_dir, udid, ios_ver, ios_build,
+                   width, height, sfb_path, hid_path, emulate_iosurface);
+    fputs("\t\t</dict>\n\t\t<key>Paths</key>\n\t\t<array>\n", f);
+    if (has_surface_remote) fputs("\t\t\t<string>" IOS_JOBS "</string>\n", f);
+    fputs("\t\t\t<string>", f);
     xml_escape_write(f, runtime_root);
     fputs("/System/Library/LaunchDaemons</string>\n\t\t</array>\n"
           "\t\t<key>Self</key>\n\t\t<dict>\n", f);
-    write_env_dict(f, runtime_root, cache_dir, data_dir, udid, ios_ver, ios_build, width, height, sfb_path, hid_path);
+    write_env_dict(f, runtime_root, cache_dir, data_dir, udid, ios_ver, ios_build,
+                   width, height, sfb_path, hid_path, emulate_iosurface);
     fputs("\t\t</dict>\n\t</dict>\n"
           "\t<key>LogServiceLifecycle</key>\n\t<true/>\n"
           "\t<key>LogToConsole</key>\n\t<true/>\n"
@@ -231,18 +275,20 @@ static int write_bootstrap_plist(const char *plist_path,
 
 static void boot_ios_usage(FILE *out) {
     fputs("usage: vmia boot-ios [OPTIONS]\n"
+          "  --name NAME            instance name with --gui for ps/stop (default: ios)\n"
           "  --runtime DIR          iOS Simulator RuntimeRoot (default: auto-detect latest installed)\n"
           "  --cache DIR            dyld_sim_shared_cache_arm64 directory (default: auto-detect)\n"
           "  --data DIR             writable simulator data directory (default: $VMIA_HOME/ios-default)\n"
           "  --size WxH             main display pixel dimensions (default: 1179x2556)\n"
           "  --udid UUID            simulator UDID (default: 00000000-0000-4000-8000-000000000001)\n"
-          "  --gui                  enable host Cocoa display window (VMIAFramebuffer)\n"
+          "  --gui                  open host Cocoa display window via vmia display\n"
           "  --unsandboxed          run worker without macOS App Sandbox\n"
           "  --engine auto|shadow   execution engine (default: shadow)\n"
           "  --debug KEY[=VALUE]    forward a debugging switch to vmia run\n", out);
 }
 
 int role_boot_ios(int argc, char **argv) {
+    const char *name = NULL;
     const char *runtime_arg = NULL;
     const char *cache_arg = NULL;
     const char *data_arg = NULL;
@@ -258,6 +304,8 @@ int role_boot_ios(int argc, char **argv) {
         if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
             boot_ios_usage(stdout);
             return 0;
+        } else if (!strcmp(argv[i], "--name") && i + 1 < argc) {
+            name = argv[++i];
         } else if (!strcmp(argv[i], "--runtime") && i + 1 < argc) {
             runtime_arg = argv[++i];
         } else if (!strcmp(argv[i], "--cache") && i + 1 < argc) {
@@ -287,6 +335,11 @@ int role_boot_ios(int argc, char **argv) {
             fprintf(stderr, "vmia: boot-ios: unexpected argument '%s'\n", argv[i]);
             return 2;
         }
+    }
+
+    if (name && !gui) {
+        fputs("vmia: boot-ios: --name requires --gui\n", stderr);
+        return 2;
     }
 
     char runtime_root[PATH_MAX] = "";
@@ -338,12 +391,37 @@ int role_boot_ios(int argc, char **argv) {
     }
 
     const char *subdirs[] = {"tmp", "var/run", "var/run/simulatoraudio", "var/tmp",
-                             "Library/Logs", "Library/LaunchDaemons"};
+                             "Library/Logs", "var/run/vmia-daemons"};
     for (size_t i = 0; i < sizeof(subdirs) / sizeof(subdirs[0]); ++i) {
         char p[PATH_MAX];
         if (snprintf(p, sizeof(p), "%s/%s", data_dir, subdirs[i]) < (int)sizeof(p))
             (void)mkdir_p(p);
     }
+
+    // CoreFoundation would otherwise resolve the guest user's cache directory
+    // under /var/empty. Keep service homes inside the selected device data.
+    char caches[PATH_MAX];
+    if (snprintf(caches, sizeof(caches), "%s" IOS_USER_HOME "/Library/Caches", data_dir) >= (int)sizeof(caches) ||
+        mkdir_p(caches) || !dir_exists(caches)) {
+        fputs("vmia: boot-ios: cannot prepare user caches\n", stderr);
+        return 125;
+    }
+
+    // Simulator libdispatch opens this vnode with O_EVTONLY when QuartzCore
+    // subscribes to memory pressure. Keep the inode and data across boots.
+    char warnings_path[PATH_MAX];
+    if (snprintf(warnings_path, sizeof(warnings_path), "%s" IOS_MEMORY_WARNINGS, data_dir) >= (int)sizeof(warnings_path)) {
+        fputs("vmia: boot-ios: memory warning path too long\n", stderr);
+        return 125;
+    }
+    int warnings_fd = open(warnings_path, O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
+    struct stat warnings_stat;
+    if (warnings_fd < 0 || fstat(warnings_fd, &warnings_stat) || !S_ISREG(warnings_stat.st_mode)) {
+        if (warnings_fd >= 0) close(warnings_fd);
+        fprintf(stderr, "vmia: boot-ios: cannot prepare memory warning file '%s'\n", warnings_path);
+        return 125;
+    }
+    close(warnings_fd);
 
     // Locate vmia executable and companion VMIASimFramebuffer / VMIASimHID bundles beside it.
     char self_raw[PATH_MAX] = "", self_path[PATH_MAX] = "", self_dir[PATH_MAX] = "";
@@ -356,7 +434,7 @@ int role_boot_ios(int argc, char **argv) {
     char *slash = strrchr(self_dir, '/');
     if (slash) *slash = '\0';
 
-    char sfb_path[PATH_MAX] = "", hid_path[PATH_MAX] = "";
+    char sfb_path[PATH_MAX] = "", hid_path[PATH_MAX] = "", surface_remote_path[PATH_MAX] = "";
     char cand[PATH_MAX];
     if (snprintf(cand, sizeof(cand), "%s/VMIASimFramebuffer.framework/VMIASimFramebuffer", self_dir) < (int)sizeof(cand) &&
         file_exists(cand)) {
@@ -366,11 +444,32 @@ int role_boot_ios(int argc, char **argv) {
         dir_exists(cand)) {
         snprintf(hid_path, sizeof(hid_path), "%s", cand);
     }
+    if (snprintf(cand, sizeof(cand), "%s/VMIASurfaceRemote", self_dir) < (int)sizeof(cand) &&
+        file_exists(cand)) {
+        snprintf(surface_remote_path, sizeof(surface_remote_path), "%s", cand);
+    }
+
+    int has_surface_remote = surface_remote_path[0] != 0;
+    const char *guest_root = has_surface_remote ? IOS_ROOT : runtime_root;
+    char jobs_mount[PATH_MAX + 64], runtime_mount[PATH_MAX + 64], companion_mount[PATH_MAX + 64];
+    if (has_surface_remote) {
+        char daemon_plist[PATH_MAX];
+        if (snprintf(daemon_plist, sizeof(daemon_plist),
+                     "%s/var/run/vmia-daemons/com.vmia.iosurface.remote.plist", data_dir) >= (int)sizeof(daemon_plist) ||
+            write_surface_remote_daemon_plist(daemon_plist)) {
+            fputs("vmia: boot-ios: cannot write IOSurface service configuration\n", stderr);
+            return 125;
+        }
+        snprintf(jobs_mount, sizeof(jobs_mount), "%s/var/run/vmia-daemons:" IOS_JOBS ":ro", data_dir);
+        snprintf(runtime_mount, sizeof(runtime_mount), "%s:" IOS_ROOT ":ro", runtime_root);
+        snprintf(companion_mount, sizeof(companion_mount), "%s:" IOS_ROOT IOS_COMPANIONS ":ro", self_dir);
+    }
 
     char plist_path[PATH_MAX];
     if (snprintf(plist_path, sizeof(plist_path), "%s/var/run/launchd_bootstrap.plist", data_dir) >= (int)sizeof(plist_path) ||
-        write_bootstrap_plist(plist_path, runtime_root, cache_dir, data_dir, udid,
-                              ios_ver, ios_build, width, height, sfb_path, hid_path)) {
+        write_bootstrap_plist(plist_path, guest_root, cache_dir, data_dir, udid,
+                              ios_ver, ios_build, width, height, sfb_path, hid_path,
+                              has_surface_remote)) {
         fprintf(stderr, "vmia: boot-ios: failed to write %s\n", plist_path);
         return 125;
     }
@@ -379,14 +478,13 @@ int role_boot_ios(int argc, char **argv) {
             runtime_root, ios_ver, ios_build, width, height);
     if (sfb_path[0]) fprintf(stderr, "vmia: boot-ios framebuffer=%s\n", sfb_path);
     if (hid_path[0]) fprintf(stderr, "vmia: boot-ios hid=%s\n", hid_path);
-
-    if (gui) setenv("ELFRUN_GRAPHICS", "1", 1);
+    if (has_surface_remote) fprintf(stderr, "vmia: boot-ios surface-remote=%s\n", surface_remote_path);
 
     // Build `vmia run` arguments and exec ourselves so signal handling & engine flags stay unified.
     char env_sim_root[PATH_MAX + 32], env_shared[PATH_MAX + 48], env_log[PATH_MAX + 32];
     char env_udid[128], env_home[PATH_MAX + 16], env_tmp[PATH_MAX + 16];
     char env_launchd_name[160], env_cache[PATH_MAX + 32], env_plist[PATH_MAX + 32];
-    snprintf(env_sim_root, sizeof(env_sim_root), "SIMULATOR_ROOT=%s", runtime_root);
+    snprintf(env_sim_root, sizeof(env_sim_root), "SIMULATOR_ROOT=%s", guest_root);
     snprintf(env_shared, sizeof(env_shared), "SIMULATOR_SHARED_RESOURCES_DIRECTORY=%s", data_dir);
     snprintf(env_log, sizeof(env_log), "SIMULATOR_LOG_ROOT=%s/Library/Logs", data_dir);
     snprintf(env_udid, sizeof(env_udid), "SIMULATOR_UDID=%s", udid);
@@ -401,11 +499,15 @@ int role_boot_ios(int argc, char **argv) {
     int n = 0;
     run_argv[n++] = self_path;
     run_argv[n++] = "run";
+    if (gui) {
+        run_argv[n++] = "--gui=framebuffer";
+        run_argv[n++] = "--name";
+        run_argv[n++] = name ? name : "ios";
+    }
     if (unsandboxed) {
         run_argv[n++] = "--sandbox";
         run_argv[n++] = "none";
     }
-    if (gui) run_argv[n++] = "--gui";
     run_argv[n++] = "--engine";
     run_argv[n++] = engine;
     for (int i = 0; i < debug_count; ++i) {
@@ -414,6 +516,11 @@ int role_boot_ios(int argc, char **argv) {
     }
     run_argv[n++] = "--root";
     run_argv[n++] = "/";
+    if (has_surface_remote) {
+        run_argv[n++] = "-v"; run_argv[n++] = jobs_mount;
+        run_argv[n++] = "-v"; run_argv[n++] = runtime_mount;
+        run_argv[n++] = "-v"; run_argv[n++] = companion_mount;
+    }
     run_argv[n++] = "-e"; run_argv[n++] = env_sim_root;
     run_argv[n++] = "-e"; run_argv[n++] = env_shared;
     run_argv[n++] = "-e"; run_argv[n++] = env_log;

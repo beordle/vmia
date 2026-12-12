@@ -2998,9 +2998,9 @@ int kernel_ptable_darwin_sandbox_fork(KernelProcessTable *table, int32_t pid) {
     return access > 0 ? -LINUX_EPERM : access;
 }
 
-int kernel_ptable_darwin_sandbox_sysctl_write(KernelProcessTable *table, int32_t pid, const char *name) {
-    return process_sandbox_access(table, pid, DARWIN_SANDBOX_SYSCTL_WRITE, DARWIN_SANDBOX_SYSCTL_NAME,
-                                  name, 0, NULL, NULL);
+int kernel_ptable_darwin_sandbox_sysctl(KernelProcessTable *table, int32_t pid, const char *name, int write) {
+    unsigned op = write ? DARWIN_SANDBOX_SYSCTL_WRITE : DARWIN_SANDBOX_SYSCTL_READ;
+    return process_sandbox_access(table, pid, op, DARWIN_SANDBOX_SYSCTL_NAME, name, 0, NULL, NULL);
 }
 
 int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command) {
