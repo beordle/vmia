@@ -280,7 +280,12 @@ is no host raw socket or host firewall access. The control descriptor is process
   unsupported matches or verdicts. A changed entry count returns EAGAIN. The old counters
   go back to the caller in rule order. Each table holds at most 64 KiB of entries.
 * INPUT and OUTPUT use the socket owner, interface, protocol and payload length. The
-  adapter handles chain calls, RETURN, ACCEPT, owner UID and socket existence, local
+  initial mark for OUTPUT comes from SO_MARK on the open socket description. A mark
+  set through a duplicate or SCM_RIGHTS is visible to every holder. Accepted connections
+  inherit their listener's mark. Setting it requires CAP_NET_ADMIN or CAP_NET_RAW.
+  INPUT starts with zero. MARK changes only the current transfer. The adapter never
+  passes marks to host sockets or selects host routing tables.
+  The adapter handles chain calls, RETURN, ACCEPT, owner UID and socket existence, local
   marks, absence of IPsec and named quota2 matches. The transport has no forwarding
   path, so FORWARD receives no transfers. No DROP, NAT, raw or mangle support is implied.
 * A quota stays live across table replacement while either family still references it.
@@ -940,7 +945,7 @@ Every way the kernel tells the guest about its network answers from that one tab
   and `if_nameindex` read;
 - the interface ioctls on any socket (`SIOCGIFNAME`, `SIOCGIFCONF`, `SIOCGIFFLAGS`, `SIOCGIFADDR`,
   `SIOCGIFDSTADDR`, `SIOCGIFBRDADDR`, `SIOCGIFNETMASK`, `SIOCGIFMETRIC`, `SIOCGIFMTU`,
-  `SIOCGIFHWADDR`, `SIOCGIFINDEX`, `SIOCGIFTXQLEN`, `SIOCGIFMAP`; setting flags is `EPERM`): what
+  `SIOCGIFHWADDR`, `SIOCGIFINDEX`, `SIOCGIFTXQLEN`, `SIOCGIFMAP`), which
   `ifconfig` reads;
 - `/proc/net/dev`, `route`, `if_inet6`, `/proc/sys/kernel/hostname` and `domainname`;
 - `/sys/class/net/<interface>/` (`address`, `addr_len`, `broadcast`, `carrier`, `flags`,
@@ -950,6 +955,26 @@ Every way the kernel tells the guest about its network answers from that one tab
   mounted read-only over the root file system's as a container runtime does
   (`KERNEL_BUILTIN_IDENTITY`, which core's mount table has on every host, `core/fs/mount_plan.h`);
 - the names `core/net/socket.c` reports for sockets.
+
+The instance can release and reacquire its configured IPv4 address. An address of
+`0.0.0.0` with `SIOCSIFADDR` clears the uplink. The ioctl and `RTM_NEWADDR` /
+`RTM_DELADDR` share one state. Address updates, dumps and notifications to
+`RTMGRP_IPV4_IFADDR` are serialized by the netlink table lock. Until the lease returns,
+the IPv4 address and uplink routes disappear from Linux interface queries, route dumps
+and `/proc/net/route`. Binding that address fails. The interface and its link stay up.
+The address is reserved for the guest even while unassigned, so traffic cannot escape
+to a host with the same address. No live connection migration is attempted.
+
+Interface changes require CAP_NET_ADMIN in the initial user namespace. Reapplying the
+configured mask, MTU or flags succeeds. Replacing the configured address with a different
+lease or changing those link properties is unsupported. These setters only read the
+caller's ifreq. The host interfaces are never configured by guest requests.
+
+The Linux uplink has instance-local IPv6 controls at
+`/proc/sys/net/ipv6/conf/eth0/{disable_ipv6,use_tempaddr}`. Disabling IPv6 on the
+uplink prevents new IPv6 connections through it and leaves loopback intact. The
+temporary-address preference is retained. The virtual network advertises no SLAAC
+prefix, so changing this preference cannot create global IPv6 addresses.
 
 Socket addresses follow it. A socket bound to `10.0.2.15` is in the instance's loopback network
 (above): its host socket is on the host's loopback, and only the instance and published ports

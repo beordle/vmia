@@ -64,7 +64,7 @@ void kernel_net_charge(Instance *instance, const KernelSocketAccount *account,
         table->unattributed++;
     }
     kernel_ptable_unlock_word(&table->lock);
-    kernel_xt_charge(instance, account->ipv6, interface_id, protocol, writing, account->owner, bytes);
+    kernel_xt_charge(instance, account->ipv6, interface_id, protocol, writing, account->owner, atomic_load(&account->mark), bytes);
 }
 
 int kernel_net_tag(Instance *instance, KernelSocketAccount *account, uint32_t uid, uint32_t tag) {

@@ -32,7 +32,7 @@ struct Instance;
 struct GuestSockets;
 int kernel_xt_socket(const struct GuestSockets *sockets, unsigned family, unsigned type);
 void kernel_xt_charge(struct Instance *instance, unsigned ipv6, unsigned link, unsigned protocol,
-                      unsigned writing, uint32_t uid, uint64_t bytes);
+                      unsigned writing, uint32_t uid, uint32_t mark, uint64_t bytes);
 int kernel_xt_quota(struct Instance *instance, const char *name, uint32_t *generation, uint64_t *value, int write);
 unsigned kernel_xt_names(struct Instance *instance, KernelXtQuota *out);
 

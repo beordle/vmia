@@ -16,6 +16,9 @@ enum {
 // description (fork, SCM_RIGHTS, exec) reads its one queue, and ports are unique in the instance.
 
 struct Instance;
+// The instance owns one fixed uplink lease. The address can be removed and added again.
+int kernel_net_uplink_assigned(const struct Instance *instance);
+int kernel_net_uplink_set(struct Instance *instance, int present);
 void kernel_netlink_quota(struct Instance *instance, unsigned hook, const char *in, const char *out, const char *name);
 
 // A new socket of the calling process, installed as a GUEST_FILE_KERNEL descriptor. It has no port

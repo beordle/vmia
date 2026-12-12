@@ -102,6 +102,33 @@ python3 -B tests/android/cold_boot.py "$vmia" "$rootfs" "$new_report_dir" --runs
 
 `cold_boot.py` 对每轮检查 DropBox 的 `*_anr`、事件日志的 `am_anr` 和 `am_kill` 的 `bg anr` 原因，任一命中即失败。`results.json` 的 `anr` 分开报告 DropBox 计数和日志中去重的进程名。同一事件可同时出现于多个来源。复查时会尝试将客体 `/data/anr/anr_*` 保存到本轮的 `anr.txt`，可配合 [统一跟踪](tracing.md) 的 `--anr` 分析。核对 `guest.log` 中两个接收器的进程启动记录以及 `Finished processing BOOT_COMPLETED for u0`，可以区分广播已处理和观察窗口过短。日志和等待快照都可能被覆盖，空记录本身不能证明广播已完成。
 
+### 验证 Android 应用联网
+
+在 Apple Silicon 上给冷启动测试设置 `VMIA_ANDROID_CHECK_NETWORK=1`。脚本读到
+`sys.boot_completed=1` 后，通过客体自带的 `nc` 向 `10.0.2.2` 发送 10 字节，宿主回环上
+的临时 TCP 服务回复 8 字节，结果保存在每次运行的 `network.log`。也可以在实例运行时
+设置对应的 `VMIA_HOME`，执行 `python3 -B tests/android/check_network.py /path/to/vmia`。
+这个检查覆盖 Bionic 的连接路径。静态 musl 客体可以直接调用内核，单独运行它无法发现
+Bionic 和 `netd` 之间的 `SO_MARK` 故障。该测试不需要外网，也不证明 DNS 或互联网可用。
+
+另用 `dumpsys ethernet` 的 `Tracking interfaces` 查看网卡是否被框架接管，用
+`dumpsys connectivity` 检查默认网络。仅查看静态的 IP Configurations 无法确认接管成功。
+Android 10 的 [InterfaceController.setCfg](https://android.googlesource.com/platform/system/netd/+/refs/tags/android-10.0.0_r1/server/InterfaceController.cpp#479)
+先用 `SIOCSIFADDR` 清空 IPv4 地址，再由
+[ifc_add_address](https://android.googlesource.com/platform/system/core/+/refs/tags/android-10.0.0_r1/libnetutils/ifc_utils.c#256)
+发送 `RTM_NEWADDR` 并等待内核确认。可对照 `interfaceSetCfg` 日志和 `ip addr show eth0` 排查。
+
+[IpClient](https://android.googlesource.com/platform/packages/modules/NetworkStack/+/refs/tags/android-10.0.0_r1/src/android/net/ip/IpClient.java#1470)
+启动时还会清理旧地址，并在静态 IPv4 配置前设置 IPv6 隐私选项。若出现
+`onProvisioningFailure(): 5`，应同时检查 `interfaceSetIPv6PrivacyExtensions`、
+`interfaceSetEnableIPv6` 和 `/proc/sys/net/ipv6/conf/eth0/`，确认地址恢复后没有重复清理。
+
+框架显示 `CONNECTED` 后还要核对 `netd` 日志。当前模型能恢复静态地址和直连网关，
+仍缺少 Android 策略路由所需的完整内核接口。若 `RouteController` 初始化失败，
+检查 `networkAddInterface` 的 `EOPNOTSUPP` 和后续 `networkAddRoute` 的 `ENODEV`。
+即使 `networkSetDefault` 成功，解析器仍可能报告 `resNetworkQuery failed: ENONET`。
+排查时分开验证网关收发、路由安装和域名解析。
+
 ### 网络计费与 NetworkStats
 
 [内核 Socket 计费](10-network.md#socket-accounting) 为接口汇总和 UID 明细提供同源计数。复查时让客体通过 10.0.2.2 与宿主回环上的 TCP 服务收发已知长度的数据，同时检查 `/proc/net/dev` 和 `/proc/net/xt_qtaguid/{iface_stat_all,iface_stat_fmt,stats}`。本版 ReDroid 10 的 `INetworkManagementService` 入口 34、35、36 分别是设备汇总、xt 汇总和 UID 明细。其他镜像需要先核对其 AIDL 顺序。

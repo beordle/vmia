@@ -394,7 +394,8 @@ int kernel_xt_socket(const GuestSockets *sockets, unsigned family, unsigned type
 }
 
 // Local socket traffic enters INPUT or OUTPUT once at transport commit. There are no
-// forwarded packets, IPsec transforms or persistent packet marks in this transport.
+// forwarded packets or IPsec transforms. OUTPUT starts with sk_mark. A MARK target
+// modifies only the current transfer, never the underlying socket or a receiving socket.
 typedef struct {
     unsigned hook, protocol, mark, uid;
     uint64_t bytes;
@@ -446,10 +447,10 @@ static int applies(KernelXtState *xt, const uint8_t *e, unsigned v6, Transfer *x
 }
 
 void kernel_xt_charge(Instance *i, unsigned v6, unsigned link, unsigned protocol,
-                      unsigned writing, uint32_t uid, uint64_t bytes) {
+                      unsigned writing, uint32_t uid, uint32_t mark, uint64_t bytes) {
     if (link >= KNET_INTERFACES || v6 > 1 || !(atomic_load(&i->inet_sockets->xt.active) & (1u << v6))) return;
     Transfer x = {.hook = writing ? XT_OUTPUT : XT_INPUT, .protocol = protocol == KNET_TCP ? 6 : 17,
-                  .uid = uid, .bytes = bytes};
+                  .uid = uid, .mark = writing ? mark : 0, .bytes = bytes};
     const char *name = kernel_net_identity.interfaces[link].name;
     strcpy(writing ? x.out : x.in, name);
     KernelXtState *xt = lock(i);

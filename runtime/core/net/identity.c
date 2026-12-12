@@ -1,6 +1,7 @@
 // The guest's network identity (identity.h).
 
 #include "identity.h"
+#include "core/net/netlink.h"
 #include "../linux_errno.h"
 
 #include <stdarg.h>
@@ -195,6 +196,10 @@ char *kernel_net_render_dev(const KernelNetTraffic *totals, size_t *length) {
 }
 
 char *kernel_net_render(KernelNetFile file, size_t *length) {
+    return kernel_net_render_instance(NULL, file, length);
+}
+
+char *kernel_net_render_instance(const struct Instance *instance, KernelNetFile file, size_t *length) {
     const KernelNetIdentity *identity = &kernel_net_identity;
     Text text = {0};
     switch (file) {
@@ -221,6 +226,7 @@ char *kernel_net_render(KernelNetFile file, size_t *length) {
         netmask(uplink->ipv4_prefix, mask);
         for (int i = 0; i < 4; ++i) network[i] = uplink->ipv4[i] & mask[i];
         add(&text, "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
+        if (!kernel_net_uplink_assigned(instance)) break;
         // RTF_UP | RTF_GATEWAY, then RTF_UP.
         add(&text, "%s\t%08X\t%08X\t%04X\t0\t0\t0\t%08X\t0\t0\t0\n", uplink->name, 0u,
             route_word(identity->gateway), 3u, 0u);
@@ -286,11 +292,14 @@ enum {
     SIOCGIFFLAGS = 0x8913,
     SIOCSIFFLAGS = 0x8914,
     SIOCGIFADDR = 0x8915,
+    SIOCSIFADDR = 0x8916,
     SIOCGIFDSTADDR = 0x8917,
     SIOCGIFBRDADDR = 0x8919,
     SIOCGIFNETMASK = 0x891b,
+    SIOCSIFNETMASK = 0x891c,
     SIOCGIFMETRIC = 0x891d,
     SIOCGIFMTU = 0x8921,
+    SIOCSIFMTU = 0x8922,
     SIOCGIFHWADDR = 0x8927,
     SIOCGIFINDEX = 0x8933,
     SIOCGIFTXQLEN = 0x8942,
@@ -301,6 +310,7 @@ enum {
 
 int kernel_net_ioctl_request(uint32_t request) {
     switch (request) {
+    case SIOCSIFADDR: case SIOCSIFNETMASK: case SIOCSIFMTU:
     case SIOCGIFNAME: case SIOCGIFCONF: case SIOCGIFFLAGS: case SIOCSIFFLAGS: case SIOCGIFADDR:
     case SIOCGIFDSTADDR: case SIOCGIFBRDADDR: case SIOCGIFNETMASK: case SIOCGIFMETRIC: case SIOCGIFMTU:
     case SIOCGIFHWADDR: case SIOCGIFINDEX: case SIOCGIFTXQLEN: case SIOCGIFMAP:
@@ -320,7 +330,7 @@ static int accessible(const GuestMemory *memory, uint64_t address, size_t size, 
     return guest_memory_prefix(memory, (GuestAddress){address}, size, access) == size;
 }
 
-static int64_t interface_list(const GuestMemory *memory, uint64_t argument) {
+static int64_t interface_list(const GuestMemory *memory, uint64_t argument, int uplink) {
     if (!accessible(memory, argument, IFCONF_SIZE, GUEST_READ | GUEST_WRITE)) return -LINUX_EFAULT;
     int32_t capacity;
     uint64_t buffer;
@@ -329,6 +339,7 @@ static int64_t interface_list(const GuestMemory *memory, uint64_t argument) {
     // The interfaces with an IPv4 address, one struct ifreq each; without a buffer, the size.
     int32_t used = 0;
     for (size_t i = 0; i < kernel_net_identity.interface_count; ++i) {
+        if (!uplink && &interfaces[i] == kernel_net_identity.uplink) continue;
         if (buffer && used + IFREQ_SIZE > capacity) break;
         if (buffer) {
             uint8_t request[IFREQ_SIZE] = {0};
@@ -344,7 +355,7 @@ static int64_t interface_list(const GuestMemory *memory, uint64_t argument) {
 }
 
 // A request about one interface, on its struct ifreq.
-static int64_t interface_request(uint32_t request, uint8_t *ifreq, int hide_link_address) {
+static int64_t interface_request(struct Instance *instance, uint32_t request, uint8_t *ifreq, int hide_link_address) {
     uint8_t *field = ifreq + 16;
     const KernelNetInterface *device;
     if (request == SIOCGIFNAME) {
@@ -358,6 +369,12 @@ static int64_t interface_request(uint32_t request, uint8_t *ifreq, int hide_link
     char name[17] = {0};
     memcpy(name, ifreq, 16);
     if (!(device = kernel_net_interface(name, 0))) return -LINUX_ENODEV;
+    if (device == kernel_net_identity.uplink && !kernel_net_uplink_assigned(instance)) {
+        switch (request) {
+        case SIOCGIFADDR: case SIOCGIFNETMASK: case SIOCGIFBRDADDR: case SIOCGIFDSTADDR: case SIOCSIFNETMASK:
+            return -LINUX_EADDRNOTAVAIL;
+        }
+    }
     int32_t value;
     switch (request) {
     case SIOCGIFFLAGS: {
@@ -365,7 +382,30 @@ static int64_t interface_request(uint32_t request, uint8_t *ifreq, int hide_link
         memcpy(field, &flags, 2);
         return 0;
     }
-    case SIOCSIFFLAGS: return -LINUX_EPERM;
+    // The identity is fixed. A privileged client can reapply the configured values,
+    // but cannot change an address or bring down a link still used by the transport.
+    case SIOCSIFFLAGS: {
+        uint16_t flags;
+        memcpy(&flags, field, sizeof(flags));
+        // Ignore read-only driver flags such as IFF_RUNNING and IFF_BROADCAST.
+        unsigned writable = IFF_UP | 0x4 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | IFF_MULTICAST | 0x2000 | 0x4000;
+        return ((device->flags ^ flags) & writable) ? -LINUX_EOPNOTSUPP : 0;
+    }
+    case SIOCSIFADDR: case SIOCSIFNETMASK: {
+        if (field[0] != LINUX_AF_INET || field[1]) return -LINUX_EINVAL;
+        if (device == kernel_net_identity.uplink && request == SIOCSIFADDR) {
+            if (!memcmp(field + 4, (uint8_t[4]){0}, 4)) return kernel_net_uplink_set(instance, 0);
+            if (!memcmp(field + 4, device->ipv4, 4)) return kernel_net_uplink_set(instance, 1);
+            return -LINUX_EOPNOTSUPP;
+        }
+        uint8_t mask[4];
+        netmask(device->ipv4_prefix, mask);
+        const uint8_t *expected = request == SIOCSIFADDR ? device->ipv4 : mask;
+        return memcmp(field + 4, expected, 4) ? -LINUX_EOPNOTSUPP : 0;
+    }
+    case SIOCSIFMTU:
+        memcpy(&value, field, 4);
+        return value == (int32_t)device->mtu ? 0 : -LINUX_EOPNOTSUPP;
     case SIOCGIFADDR: put_ipv4(field, device->ipv4); return 0;
     case SIOCGIFDSTADDR: put_ipv4(field, device->ipv4); return 0;
     case SIOCGIFNETMASK: {
@@ -397,12 +437,15 @@ static int64_t interface_request(uint32_t request, uint8_t *ifreq, int hide_link
     return 0;
 }
 
-int64_t kernel_net_ioctl(const GuestMemory *memory, uint32_t request, uint64_t argument, int hide_link_address) {
-    if (request == SIOCGIFCONF) return interface_list(memory, argument);
-    if (!accessible(memory, argument, IFREQ_SIZE, GUEST_READ | GUEST_WRITE)) return -LINUX_EFAULT;
+int64_t kernel_net_ioctl(struct Instance *instance, const GuestMemory *memory, uint32_t request, uint64_t argument,
+                         unsigned access) {
+    if (request == SIOCGIFCONF) return interface_list(memory, argument, kernel_net_uplink_assigned(instance));
+    int setting = request == SIOCSIFFLAGS || request == SIOCSIFADDR || request == SIOCSIFNETMASK || request == SIOCSIFMTU;
+    if (!accessible(memory, argument, IFREQ_SIZE, setting ? GUEST_READ : GUEST_READ | GUEST_WRITE)) return -LINUX_EFAULT;
+    if (setting && !(access & KERNEL_NET_ADMIN)) return -LINUX_EPERM;
     uint8_t ifreq[IFREQ_SIZE];
     guest_memory_read(memory, argument, ifreq, sizeof ifreq);
-    int64_t result = interface_request(request, ifreq, hide_link_address);
-    if (!result) guest_memory_write(memory, argument, ifreq, sizeof ifreq);
+    int64_t result = interface_request(instance, request, ifreq, access & KERNEL_NET_HIDE_LINK);
+    if (!setting && !result) guest_memory_write(memory, argument, ifreq, sizeof ifreq);
     return result;
 }

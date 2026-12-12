@@ -16,12 +16,14 @@ def check(vm, tmp):
     run = [vm, "run", "--root", str(root) + ":immutable"]
     hv = [*run, "--engine", "hv", "--debug", "aarch64-4k", "/accounting"]
     cflags = ["-O2", "-Wall", "-Wextra", "-Werror"]
+    for fixture in ("android/accounting.c", "android/xtables.c", "net/uplink.c"):
+        binary = Path(fixture).stem
+        subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", *cflags,
+                        tests / fixture, "-o", root / binary], check=True)
+        subprocess.run([*hv[:-1], "/" + binary], check=True, env=env, timeout=30)
     subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", *cflags,
-                    tests / "android/accounting.c", "-o", root / "accounting"], check=True)
-    subprocess.run(hv, check=True, env=env, timeout=30)
-    subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", *cflags,
-                    tests / "android/xtables.c", "-o", root / "xtables"], check=True)
-    subprocess.run([*hv[:-1], "/xtables"], check=True, env=env, timeout=30)
+                    tests / "linux/scope.c", "-o", root / "scope"], check=True)
+    subprocess.run([*hv[:-1], "/scope", "--inet-rights"], check=True, env=env, timeout=60)
     trace = tmp / "accounts.vmtrace"
     subprocess.run([*hv[:-1], "--record", trace, hv[-1], "capacity"], check=True, env=env, timeout=30)
     events = json.loads(subprocess.check_output([vm, "trace", "timeline", trace, "--kind", "resource.limit",

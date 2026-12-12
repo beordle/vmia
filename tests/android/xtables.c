@@ -25,6 +25,9 @@ static long remaining(void) {
 
 struct rule {
     unsigned char entry[sizeof(struct ipt_entry)];
+    unsigned char mark_match[sizeof(struct xt_entry_match)];
+    uint32_t mark, mask;
+    unsigned char invert, padding[7];
     unsigned char match[sizeof(struct xt_entry_match)];
     char name[15];
     unsigned char flags;
@@ -98,9 +101,15 @@ int main(void) {
     unsigned offset = info.hook_entry[NF_INET_LOCAL_OUT];
     struct ipt_entry *entry = (void *)rule.entry;
     struct xt_entry_match *match = (void *)rule.match;
+    struct xt_entry_match *selector = (void *)rule.mark_match;
+    selector->u.user.match_size = offsetof(struct rule, match) - sizeof(rule.entry);
+    strcpy(selector->u.user.name, "mark");
+    selector->u.user.revision = 1;
+    rule.mark = 0x1200;
+    rule.mask = 0xff00;
     entry->target_offset = offsetof(struct rule, target);
     entry->next_offset = sizeof(rule);
-    match->u.user.match_size = entry->target_offset - sizeof(rule.entry);
+    match->u.user.match_size = entry->target_offset - offsetof(struct rule, match);
     strcpy(match->u.user.name, "quota2");
     match->u.user.revision = 3;
     rule.target.target.u.user.target_size = sizeof(rule.target);
@@ -134,17 +143,21 @@ int main(void) {
     CHECK(!setsockopt(events, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)));
     int tx = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(9000), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    CHECK(tx >= 0 && sendto(tx, "hello", 5, 0, (void *)&addr, sizeof(addr)) == 5);
+    CHECK(tx >= 0 && sendto(tx, "a", 1, 0, (void *)&addr, sizeof(addr)) == 1 && remaining() == 9);
+    uint32_t mark = 0x1234;
+    CHECK(!setsockopt(tx, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)));
+    CHECK(sendto(tx, "hello", 5, 0, (void *)&addr, sizeof(addr)) == 5);
     CHECK(remaining() == 4);
     CHECK(!ipv6_reference(&rule) && remaining() == 4);
     int tx6 = socket(AF_INET6, SOCK_DGRAM, 0);
     struct sockaddr_in6 to6 = {.sin6_family = AF_INET6, .sin6_port = htons(9000), .sin6_addr = IN6ADDR_LOOPBACK_INIT};
-    CHECK(tx6 >= 0 && sendto(tx6, "v6", 2, 0, (void *)&to6, sizeof(to6)) == 2 && remaining() == 2);
+    CHECK(tx6 >= 0 && !setsockopt(tx6, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)));
+    CHECK(sendto(tx6, "v6", 2, 0, (void *)&to6, sizeof(to6)) == 2 && remaining() == 2);
     close(tx6);
     // A libiptc commit replaces the whole table and then restores the carried counters.
     set->num_counters = 5;
     CHECK(!setsockopt(fd, IPPROTO_IP, IPT_SO_SET_REPLACE, set, size));
-    CHECK(remaining() == 2 && old[3].pcnt == 1 && old[3].bcnt == 5);
+    CHECK(remaining() == 2 && old[3].pcnt == 2 && old[3].bcnt == 6);
     size_t add_size = sizeof(struct xt_counters_info) + sizeof(old);
     struct xt_counters_info *add = calloc(1, add_size);
     CHECK(add);
@@ -190,7 +203,7 @@ int main(void) {
     memcpy(dst, src, info.size);
     CHECK(!setsockopt(fd, IPPROTO_IP, IPT_SO_SET_REPLACE, set, sizeof(*set) + info.size));
     CHECK(old[2].pcnt == 2 && old[2].bcnt == 6);
-    CHECK(old[3].pcnt == 3 && old[3].bcnt == 11);
+    CHECK(old[3].pcnt == 4 && old[3].bcnt == 12);
     CHECK(remaining() == 0 && !ipv6_reference(NULL));
     CHECK(remaining() == -1 && errno == ENOENT);
     set->num_counters = info.num_entries;
