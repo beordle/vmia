@@ -18,7 +18,7 @@ def build_metal(client):
                     "-framework", "CoreGraphics", "-o", client], check=True)
 
 
-def check_metal(vm, work, runtime, child, env):
+def check_metal(vm, work, runtime, child, env, icon_first):
     client = work / "ios-metal"
     build_metal(client)
     # This client needs neither a viewer nor a named snapshot instance.
@@ -31,10 +31,12 @@ def check_metal(vm, work, runtime, child, env):
     # implemented by VMIAMetal. Keep this selection local to the test.
     args.extend(["-e", "XPC_NULL_BOOTSTRAP=1", "-e", "IOSURFACE_REMOTE_EMULATED=1",
                  "-e", "CI_ENABLE_METAL_DAG=0", client, vm.parent / "VMIASimMetal.dylib"])
+    if icon_first:
+        args.append("--icon-first")
     subprocess.run(args, env=dict(env, VMIA_DARWIN_HOST_GPU="0"), check=True, timeout=240)
 
 
-def check(vm, work, cache=None, metal_only=False, remote_metal=False):
+def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first=False):
     env = dict(os.environ, VMIA_HOME=str(work))
     udid = str(uuid.uuid4()).upper()
     # Let boot-ios discover the installed runtime and generate its plists. --debug
@@ -70,7 +72,7 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False):
         print("SKIP iOS Metal: IconServices fixture targets iOS 26")
         return
     if metal_only:
-        check_metal(vm, work, runtime, bootstrap["Child"], env)
+        check_metal(vm, work, runtime, bootstrap["Child"], env, icon_first)
         return
     if os.stat("/dev/console").st_uid != os.getuid():
         print("SKIP iOS presentation: no logged-in desktop for this user")
@@ -92,11 +94,19 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False):
         build_metal(clients / "ios-metal")
         # Only this job selects source compilation. Let the simulator's
         # IOSurface client connect to the real remote service via launchd.
+        report = work / "icon-first.log"
+        arguments = ["/Tests/ios-metal", "/vmia-ios/VMIA/VMIASimMetal.dylib"]
+        if icon_first:
+            arguments.extend(["--icon-first", str(report)])
         job = dict(Label="com.vmia.test", RunAtLoad=True,
-                   EnvironmentVariables=dict(CI_ENABLE_METAL_DAG="0"),
-                   ProgramArguments=["/Tests/ios-metal", "/vmia-ios/VMIA/VMIASimMetal.dylib"])
+                   EnvironmentVariables=dict(CI_ENABLE_METAL_DAG="0"), ProgramArguments=arguments)
         env["VMIA_DARWIN_HOST_GPU"] = "0"
-        run_remote(vm, work, env, config, common, job, startup_timeout, present=False)
+        try:
+            run_remote(vm, work, env, config, common, job, startup_timeout, present=False)
+        finally:
+            # Preserve the failing stage even when launchd only reports exit(1).
+            if report.is_file():
+                print(report.read_text(errors="replace")[-2000:], end="", flush=True)
         print("iOS Metal: IconServices rendered through remote IOSurface")
         return
 
@@ -247,10 +257,14 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--remote-metal", action="store_true", help="test IconServices with the IOSurface service")
     mode.add_argument("--metal-only", action="store_true", help="test CoreUI rendering without starting a viewer")
+    parser.add_argument("--icon-first", action="store_true", help="load IconServices first and draw icons before UIKit")
     args = parser.parse_args()
+    if args.icon_first and not (args.metal_only or args.remote_metal):
+        parser.error("--icon-first requires --metal-only or --remote-metal")
     binary = args.vmia.resolve()
     if not (binary.parent / "VMIASurfaceRemote").is_file():
         print("SKIP iOS framebuffer: Simulator companions were not built")
     else:
         with tempfile.TemporaryDirectory(prefix="vmia-fb-", dir="/private/tmp") as directory:
-            check(binary, Path(directory), args.cache.resolve() if args.cache else None, args.metal_only, args.remote_metal)
+            check(binary, Path(directory), args.cache.resolve() if args.cache else None,
+                  args.metal_only, args.remote_metal, args.icon_first)

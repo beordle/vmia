@@ -192,3 +192,29 @@ VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" 
 像素颜色不同，并逐字节比较两次齿轮。iOS 26.1 本地实测有 1662 个不同的像素。
 本地模式还会报告 `IOSurfaceClientSetSurfaceNotify failed e00002c7`，通知功能尚未验证。
 这些用例调用系统框架的方法，未启动 `iconservicesagent` 或验证设置页第二次返回。
+
+### 7.4 首次绘制的顺序
+
+iOS 26.1（23B86）的 `iconservicesagent` 直接链接 Metal、CoreUI 和 IconServices。
+该版 Metal 初始化设备数组时读取 `MetalSimulatorEnabled`，按框架路径打开
+`MTLSimDriver`，向 `MTLCreateSimulatorDevice` 请求设备，返回非空时才调用
+`MTLAddDevice`。本机模拟器共享缓存的索引包含这个驱动。尚未验证系统服务实际
+选择的设备，也不能仅根据磁盘上存在一个驱动文件推断它已被加载。
+
+检查 I 本地保持先注册设备、绘制色块和 UIKit 齿轮、再调用 IconServices 的顺序。
+远程用例加上 `--icon-first`。此时客户端先加载 CoreUI 和 IconServices，再显式注册
+VMIA 设备，检查首次取得的共享上下文，在色块和 UIKit 绘制前完成图标像素检查。
+两种顺序都复查上下文和设备是否保持一致。远程客户端把进度和断言写入临时目录，
+即便 launchd 只报告退出码，运行器也能输出最后执行的步骤。
+
+在同一种 IOSurface 模式下分别运行带和不带 `--icon-first` 的命令，可以单独比较
+两种启动顺序。各次调用都创建独立进程，以免沿用上次的上下文。
+
+```sh
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only --icon-first
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --remote-metal --icon-first
+```
+
+用例只在自建客户端中调整加载和绘制顺序。未向系统服务加载驱动，未修改模拟器共享缓存。
+新增顺序通过了 Objective-C 语法检查及模拟启动参数、错误日志的检查。宿主机重启后
+负载过高，未执行该顺序的虚拟机测试，也未复测完整桌面或设置页返回。
