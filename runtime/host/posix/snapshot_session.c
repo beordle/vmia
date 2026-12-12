@@ -519,7 +519,10 @@ int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore 
             atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
             return error;
         }
-        snapshot_coord_restore_leader_go(coord);
+        if (snapshot_coord_restore_leader_go(coord)) {
+            snprintf(restore->message, sizeof(restore->message), "peer left before the handoff grant");
+            return -LINUX_ECANCELED;
+        }
         return 0;
     }
     if (snapshot_coord_restore_peer_wait(coord, 60000, posix_snapshot_sleep_1ms) != 0) {

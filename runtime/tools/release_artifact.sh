@@ -57,6 +57,10 @@ case "$target" in
         ;;
 esac
 
+if [ "$target" != wasm ]; then
+    cp "$tools/handoff.py" "$stage/"
+fi
+
 # Published bundles point to their tag. Preflight and dry-run labels can use the build commit.
 doc_ref=$commit
 if [ "$(git -C "$root" rev-parse --quiet --verify "refs/tags/$version^{commit}")" = "$commit" ]; then
@@ -95,6 +99,9 @@ sed -e "s|](tests/|]($source_docs/tests/|g" -e "s|](\.github/|]($source_docs/.gi
             printf '%s\n' 'This preview archive contains `vmia.wasm` and `vmia-mt.wasm` for a browser or Node.js embedder. Both modules support x86-64 and AArch64 guests. Use the cookbook for the browser runner and a trusted root filesystem.'
             ;;
     esac
+    if [ "$target" != wasm ]; then
+        printf '\n%s\n' 'For controlled transfers of a pinned pack and its private writable upper, see [handoff.py](handoff.py) and the cookbook. The optional controller uses Python 3 with SQLite.'
+    fi
     printf '\n%s\n\n' 'Use trusted programs, root filesystems, and snapshots. See the [security policy](SECURITY.md) for the trust model.'
     printf '%s\n\n' 'Check the archive against `SHA256SUMS.txt` from the same release. [BUILD-INFO](BUILD-INFO) records the version and commit.'
     printf '%s\n' '## Documentation' '' '- [Alpha release support](RELEASE_SUPPORT.md)' '- [Third-party notices](THIRD_PARTY_NOTICES.md)'

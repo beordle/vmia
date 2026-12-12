@@ -387,8 +387,8 @@ static const KernelFileOps file_ops = {
     .view = file_view,
     .unview = file_unview,
     .close = file_close,
-    // The image's bytes never change, the position is under the file's lock, and the flags
-    // change only under the tables alone (F_SETFL).
+    // Immutable bytes. Position changes use the local lock until promotion,
+    // then the shared description's atomic cursor.
     .concurrent = 1,
 };
 
@@ -548,7 +548,10 @@ static int reopen(KernelImageFs *fs, uint64_t record, const char *path, unsigned
     size_t index = (size_t)(record >> 16);
     const char *name = path_at(fs, index);
     KernelStat stat = {.mode = record_at(fs, index).mode};
-    if (!is_type(stat.mode, MODE_REGULAR) || strlen(name) != (record & 0xffff) ||
+    // An inherited O_PATH descriptor can name the link itself. Pinned
+    // snapshot records of kind IMAGE must always identify regular files.
+    int link = !path && (flags & KOPEN_PATH) && is_type(stat.mode, MODE_LINK);
+    if ((!link && !is_type(stat.mode, MODE_REGULAR)) || strlen(name) != (record & 0xffff) ||
         (path && strcmp(name, path))) return -LINUX_ESTALE;
     KernelOpened opened;
     int error = source_open(fs, name, record, &stat, flags, &opened);
@@ -560,7 +563,8 @@ int kernel_imagefs_adopt(Instance *instance, KernelObjectId id, GuestFdResource 
     KernelSharedStatus status;
     int error = kernel_shared_status_adopt(&status, instance, id);
     if (error) return error;
-    error = reopen(instance->root_image, kernel_shared_status_identity(&status), NULL, 0, out);
+    error = reopen(instance->root_image, kernel_shared_status_identity(&status), NULL,
+                   kernel_shared_status_flags(&status), out);
     if (!error) ((ImageFile *)out->metadata)->status = status;
     return error;
 }

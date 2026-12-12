@@ -142,6 +142,26 @@ vmia restore --handoff --lazy --root base.pack app.snap
 
 Use `:ro` on both roots for a read-only guest root, or omit it on both for a private tmpfs upper. Use `--eager` to restore memory immediately. The launcher checks every session member against the pinned pack before any worker restores guest paths. Local snapshots from an ordinary run, directory binds, persistent uppers, remaps and remote page sources cannot be used for this transfer. On POSIX allow temporary space for both inputs even with lazy memory. On Windows keep the files available under a read-only sharing lock. This is a stopped-source transfer. It provides neither rollback after `--exit` nor exclusive ownership of external services. Recreate snapshots written with the previous mount format.
 
+### Transfer the writable upper with a single controller
+
+Native packages include [handoff.py](../runtime/tools/handoff.py). Use Python 3 with SQLite and a private local directory on **one** trusted controller. The initial directory must not exist. The example uses an executable named `vmia` on PATH and a long-running guest. You can also pass `--vmia /path/to/vmia`. Keep the same local `VMIA_HOME` for the controller commands.
+
+```sh
+# Terminal 1. Run in the foreground with a private writable tmpfs over the pack.
+python3 handoff.py run --store ./job --root base.pack -- /usr/bin/my-worker
+# Terminal 2. Stage the new worker and transfer revision 0. The guest output continues here.
+python3 handoff.py move --store ./job --root base.pack --revision 0 --lazy
+# Another terminal can check progress or look up the last attempt.
+python3 handoff.py status --store ./job
+python3 handoff.py status --store ./job --attempt ATTEMPT
+```
+
+Omit `--lazy` for eager restore. Each successful transfer advances the revision. For another host, pass `--to /absolute/path/to/endpoint` to `move`. This trusted executable receives one argument. For `receive` it must run `python3 handoff.py receive --root base.pack --lazy` on the destination with an identical local pack. For `send` it runs `python3 handoff.py send` there to move the guest out again. Use the same remote instance registry for both. Relay binary stdin and stdout over a private authenticated connection without a terminal, banners or text conversion. Preserve exit status and route diagnostics to stderr. Keep the endpoint path stable. Omit `--to` to move back to the controller host.
+
+If the controller dies, check the attempt before acting. A stranded `preparing` attempt can be cancelled with `python3 handoff.py cancel --store ./job --attempt ATTEMPT`. A `committed` attempt has an unspent grant. Run `python3 handoff.py resume --store ./job --root base.pack --attempt ATTEMPT` to stage the same target again. A `retiring` record lacks confirmation from the source. A `granted` record has spent its grant, even if the last reply was lost. Neither allows a second grant.
+
+Keep the authority database, snapshots and endpoint wrappers private. Never clone the store, restore its snapshots manually or use a network filesystem for the database. Snapshots contain guest memory. This protects one managed pack and its private upper during transfer. It does not fence external services, shared directories or arbitrary copies launched outside the controller. Running writes remain in memory between cuts. The controller uses stdin for the protocol, so use a noninteractive guest.
+
 For remote lazy restore, first upload the trusted `.snap` to an HTTPS endpoint that serves byte-range requests with `206 Partial Content`. Pass that URL in place of the local snapshot path to `vmia restore --lazy` and supply the matching root filesystem on the destination. See the [lazy restore design and compatibility notes](../runtime/refactor/43-lazy-snapshot-cos.md).
 
 ---

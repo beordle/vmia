@@ -138,8 +138,11 @@ static inline int snapshot_coord_restore_leader_wait(KernelSnapshotCoord *coord,
     return 0;
 }
 
-static inline void snapshot_coord_restore_leader_go(KernelSnapshotCoord *coord) {
-    atomic_store_explicit(&coord->restore_go, 1, memory_order_release);
+static inline int snapshot_coord_restore_leader_go(KernelSnapshotCoord *coord) {
+    // A peer can time out while the leader is waiting for a controller grant.
+    // Never replace an abort with a late release.
+    uint32_t pending = 0;
+    return atomic_compare_exchange_strong(&coord->restore_go, &pending, 1) ? 0 : -1;
 }
 
 static inline int snapshot_coord_restore_peer_wait(KernelSnapshotCoord *coord, unsigned timeout_ms,
@@ -152,6 +155,7 @@ static inline int snapshot_coord_restore_peer_wait(KernelSnapshotCoord *coord, u
         ++waited_ms;
         go = atomic_load_explicit(&coord->restore_go, memory_order_acquire);
     }
+    if (!go && atomic_compare_exchange_strong(&coord->restore_go, &go, 2)) return -1;
     return go == 1 ? 0 : -1;
 }
 

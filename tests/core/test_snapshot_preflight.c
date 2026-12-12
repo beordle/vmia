@@ -1,5 +1,6 @@
 // The inspector can only read the ranges of a SnapshotSource. No files, VFS or restore callbacks.
 #include "check.h"
+#include "core/snapshot/session_coord.h"
 #include "core/snapshot/preflight.h"
 #include "core/snapshot/format.h"
 #include "core/snapshot/lazy.h"
@@ -137,6 +138,15 @@ static void handoff(void) {
 }
 
 int main(void) {
+    KernelSnapshotCoord *coord = calloc(1, sizeof(*coord));
+    if (!coord) return 1;
+    CHECK_EQ(snapshot_coord_restore_peer_wait(coord, 0, NULL), -1);
+    CHECK_EQ(snapshot_coord_restore_leader_go(coord), -1);
+    CHECK_EQ(atomic_load(&coord->restore_go), 2);
+    atomic_store(&coord->restore_go, 0);
+    CHECK_EQ(snapshot_coord_restore_leader_go(coord), 0);
+    CHECK_EQ(snapshot_coord_restore_peer_wait(coord, 0, NULL), 0);
+    free(coord);
     handoff();
     SnapshotBuffer pieces[] = {member(42, 0, NULL, KERNEL_PACK_NONE), member(51, 1, NULL, KERNEL_PACK_NONE)};
     SnapshotSource src = {.context = &pieces[0], .size = pieces[0].size, .read = read_metadata};

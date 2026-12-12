@@ -72,6 +72,8 @@ def verify_contents(package, target, version, commit, version_line):
                 if module.read(8) != b"\0asm\x01\0\0\0":
                     raise RuntimeError(f"invalid WebAssembly module: {name}")
         return
+    if (package / "handoff.py").read_bytes() != (ROOT / "runtime/tools/handoff.py").read_bytes():
+        raise RuntimeError("unexpected handoff controller")
     for name in NATIVE[target]:
         if (version_line + "\0").encode() not in (package / name).read_bytes():
             raise RuntimeError(f"missing embedded build metadata: {name}")
