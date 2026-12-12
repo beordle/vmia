@@ -235,6 +235,7 @@ tests/linux/*                       LK
 tests/leak/*                        K
 tests/net/*                         LN
 tests/matrix/managed_handoff.py     L
+tests/matrix/crash_after_commit.py  L
 tests/matrix/counter*               L
 runtime/tools/handoff.py            L
 tests/migrate/hosts.sh              L

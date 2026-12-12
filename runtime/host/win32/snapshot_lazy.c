@@ -1,4 +1,5 @@
 #include "host/win32/snapshot_lazy.h"
+#include "host/win32/memory.h"
 
 #include "core/linux_errno.h"
 
@@ -80,10 +81,8 @@ static void win32_lazy_wake(void *ctx) {
 static int win32_lazy_arm(void *ctx, uint64_t start, size_t length, int shared) {
     (void)shared;
     Win32SnapshotLazyHost *host = ctx;
-    void *addr = guest_memory_data(host->memory, start);
-    DWORD old_prot = 0;
-    if (!VirtualProtect(addr, length, PAGE_NOACCESS, &old_prot)) return -LINUX_EACCES;
-    return 0;
+    // A snapshot chunk can span multiple reservations. VirtualProtect cannot.
+    return windows_commit(host->memory, start, length, PAGE_NOACCESS);
 }
 
 static int win32_lazy_fill(void *ctx, uint64_t start, size_t length, const void *data,
@@ -92,16 +91,15 @@ static int win32_lazy_fill(void *ctx, uint64_t start, size_t length, const void 
     Win32SnapshotLazyHost *host = ctx;
     void *addr = guest_memory_data(host->memory, start);
     DWORD final_prot = win32_prot_from_guest(perms);
-    DWORD old_prot = 0;
 
     // Suspend other guest threads around the temporary RW window so they never observe half-filled
     // pages. No allocation or locking happens while threads are suspended.
     if (host->suspend_others) host->suspend_others(host->worker);
-    int ok = VirtualProtect(addr, length, PAGE_READWRITE, &old_prot) != 0;
+    int ok = !windows_commit(host->memory, start, length, PAGE_READWRITE);
     if (ok) {
         memcpy(addr, data, length);
         if (final_prot != PAGE_READWRITE) {
-            ok = VirtualProtect(addr, length, final_prot, &old_prot) != 0;
+            ok = !windows_commit(host->memory, start, length, final_prot);
         }
     }
     if (host->resume_others) host->resume_others(host->worker);
@@ -111,9 +109,7 @@ static int win32_lazy_fill(void *ctx, uint64_t start, size_t length, const void 
 static void win32_lazy_unarm(void *ctx, uint64_t start, size_t length, unsigned perms, int shared) {
     (void)shared;
     Win32SnapshotLazyHost *host = ctx;
-    void *addr = guest_memory_data(host->memory, start);
-    DWORD old_prot = 0;
-    (void)VirtualProtect(addr, length, win32_prot_from_guest(perms), &old_prot);
+    (void)windows_commit(host->memory, start, length, win32_prot_from_guest(perms));
 }
 
 static void win32_lazy_fatal(void *ctx, uint64_t address, const char *reason) {
