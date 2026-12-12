@@ -15,6 +15,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#ifdef __APPLE__
+#include <sys/xattr.h>
+#endif
 #include <unistd.h>
 #include <sys/syscall.h>
 
@@ -420,19 +423,49 @@ static int walk_again(const DirFs *fs, KernelFsNode dir, const char *path, Walk 
 
 // ---- File system operations -----------------------------------------------------------------
 
+#ifdef __APPLE__
+static void apply_dir_flags_fd(int fd, KernelStat *out) {
+    uint32_t value = 0;
+    ssize_t got = fgetxattr(fd, "user.vmia.dirflags", &value, sizeof(value), 0, 0);
+    if (got == (ssize_t)sizeof(value))
+        out->file_flags = value & (KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT);
+}
+
+static void apply_dir_flags_at(int parent, const char *name, int nofollow, KernelStat *out) {
+    if (!strcmp(name, ".")) {
+        apply_dir_flags_fd(parent, out);
+        return;
+    }
+    int fd = sys_openat(parent, name, DIRECTORY_FLAGS | (nofollow ? O_NOFOLLOW : 0), 0);
+    if (fd >= 0) {
+        apply_dir_flags_fd(fd, out);
+        close(fd);
+    }
+}
+#endif
+
 static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
-    (void)opaque;
+    DirFs *fs = opaque;
     int parent = (int)dir.handle;
     struct stat status;
     if (sys_fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW)) return failure();
     host_stat_to_kernel(&status, out);
-    host_owner_apply_at(parent, name, 1, out);
+    if (status.st_uid == getuid()) host_owner_apply_at(parent, name, 1, out);
     if (child && S_ISDIR(status.st_mode)) {
         // One name below a directory of the file system, not a link: still inside the root.
         int fd = sys_openat(parent, name, DIRECTORY_FLAGS | O_NOFOLLOW, 0);
         if (fd < 0) return failure();
+#ifdef __APPLE__
+        if (fs->confined) apply_dir_flags_fd(fd, out);
+#endif
         *child = (KernelFsNode){.handle = (uintptr_t)fd};
     }
+#ifdef __APPLE__
+    else if (fs->confined && S_ISDIR(status.st_mode)) {
+        apply_dir_flags_at(parent, name, 1, out);
+    }
+#endif
+    (void)fs;
     return 0;
 }
 
@@ -457,6 +490,14 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     int error = walk_lazily(fs, dir, path, follow, !(kflags & KOPEN_PATH), &walk);
     for (int again = 0; !error; again = 1) {
         int nofollow = walk.nofollow ? O_NOFOLLOW : 0;
+#ifdef __APPLE__
+        if (kflags & KOPEN_PATH) {
+            flags |= O_EVTONLY;
+            // O_SYMLINK opens the link itself. The host rejects it combined with O_NOFOLLOW.
+            if (nofollow) nofollow = O_SYMLINK;
+            flags &= ~O_NOFOLLOW;
+        }
+#endif
         // Opening a FIFO waits for the other end.
         block_begin(fs);
         int fd = open_at(walk_top(&walk), walk.name, flags | nofollow, (mode_t)(mode & 07777));
@@ -575,7 +616,7 @@ static int fs_stat_whole(void *opaque, KernelFsNode dir, const char *path, int n
         error = read_link(parent, last, link);
     } else {
         host_stat_to_kernel(&status, out);
-        host_owner_apply_at(parent, last, 1, out);
+        if (status.st_uid == getuid()) host_owner_apply_at(parent, last, 1, out);
     }
     close_parent(dir, parent);
     return error;
@@ -629,7 +670,11 @@ static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollo
     }
     if (!error) {
         host_stat_to_kernel(&status, out);
-        host_owner_apply_at(walk_top(&walk), walk.name, walk.nofollow, out);
+        if (status.st_uid == getuid()) host_owner_apply_at(walk_top(&walk), walk.name, walk.nofollow, out);
+#ifdef __APPLE__
+        if (fs->confined && S_ISDIR(status.st_mode))
+            apply_dir_flags_at(walk_top(&walk), walk.name, walk.nofollow, out);
+#endif
     }
     walk_close(&walk);
     return error;
@@ -777,7 +822,10 @@ static int fs_chmod(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     if (!error && walk.nofollow && !sys_fstatat(walk_top(&walk), walk.name, &status, AT_SYMLINK_NOFOLLOW) &&
         S_ISLNK(status.st_mode))
         error = -LINUX_EOPNOTSUPP;
-    if (!error && sys_fchmodat(walk_top(&walk), walk.name, (mode_t)(mode & 07777))) error = failure();
+    if (!error && ((nofollow && walk.nofollow && !dir_fs_broker)
+                       ? fchmodat(walk_top(&walk), walk.name, (mode_t)(mode & 07777), AT_SYMLINK_NOFOLLOW)
+                       : sys_fchmodat(walk_top(&walk), walk.name, (mode_t)(mode & 07777))))
+        error = failure();
     if (!error) host_owner_chmod_at(walk_top(&walk), walk.name, walk.nofollow, mode);
     walk_close(&walk);
     return error;
@@ -909,9 +957,42 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
     return 0;
 }
 
+static int fs_set_dir_attribute(void *opaque, KernelFsNode dir, unsigned attribute, uint32_t value) {
+    (void)opaque;
+#ifdef __APPLE__
+    static const char DIRECTORY_FLAGS_ATTR[] = "user.vmia.dirflags";
+    static const char STORAGE_LABEL_ATTR[] = "user.vmia.rootless";
+    int fd = (int)dir.handle;
+    if (fd < 0) return -LINUX_EBADF;
+    struct stat status;
+    if (fstat(fd, &status)) return failure();
+    if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
+    if (!status.st_nlink) return -LINUX_ENOENT;
+    if (attribute == KERNEL_DIR_FILE_FLAGS) {
+        if (value & ~(KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT)) return -LINUX_EINVAL;
+        if (value) return fsetxattr(fd, DIRECTORY_FLAGS_ATTR, &value, sizeof(value), 0, 0) ? failure() : 0;
+        if (fgetxattr(fd, STORAGE_LABEL_ATTR, NULL, 0, 0, 0) >= 0) return -LINUX_EPERM;
+        if (errno != ENOATTR) return failure();
+        return fremovexattr(fd, DIRECTORY_FLAGS_ATTR, 0) && errno != ENOATTR ? failure() : 0;
+    }
+    if (attribute == KERNEL_DIR_STORAGE_LABEL &&
+        (value == KERNEL_STORAGE_LABEL_FOLDERS || value == KERNEL_STORAGE_LABEL_DATAVAULT)) {
+        const char *label = value == KERNEL_STORAGE_LABEL_FOLDERS ? "folders" : "datavault";
+        return fsetxattr(fd, STORAGE_LABEL_ATTR, label, strlen(label), 0, 0) ? failure() : 0;
+    }
+    return -LINUX_EOPNOTSUPP;
+#else
+    (void)dir;
+    (void)attribute;
+    (void)value;
+    return -LINUX_EOPNOTSUPP;
+#endif
+}
+
 const KernelFsOps dir_fs_ops = {
     .concurrent = 1,
     .open = fs_open,
+    .open_exclusive = fs_open,
 #ifdef WHOLE_PATHS
     .open_whole = fs_open_whole,
     .stat_whole = fs_stat_whole,
@@ -933,6 +1014,7 @@ const KernelFsOps dir_fs_ops = {
     .chmod = fs_chmod,
     .chown = fs_chown,
     .utimens = fs_utimens,
+    .set_dir_attribute = fs_set_dir_attribute,
     .describe = fs_describe,
     .describe_file = fs_describe_file,
     .node_of = fs_node_of,

@@ -151,7 +151,7 @@ typedef struct KernelTaskFdTable {
 
 void kernel_task_clone(KernelTask *child, const KernelTask *parent, int thread) {
     *child = (KernelTask){.process = parent->process, .signal_mask = parent->signal_mask, .cred = parent->cred,
-                          .has_cred = parent->has_cred, .perf = parent->perf};
+                          .has_cred = parent->has_cred, .secure_exec = parent->secure_exec, .perf = parent->perf};
     memcpy(child->comm, parent->comm, sizeof(child->comm)); // the host's new thread has its creator's too
     atomic_store(&child->seccomp, kernel_seccomp_retain(atomic_load(&parent->seccomp)));
     atomic_store(&child->seccomp_sync_nnp, atomic_load(&parent->seccomp_sync_nnp));
@@ -253,16 +253,20 @@ void kernel_task_set_tid(KernelTask *task, int32_t tid) {
 }
 
 void kernel_task_unlink(KernelTask *task) {
+    kernel_cpu_lock(task->process);
+    int found = 0;
     for (KernelTask **link = &task->process->tasks; *link; link = &(*link)->next_task) {
         if (*link != task) continue;
-        kernel_cpu_lock(task->process);
         *link = task->next_task;
         task->next_task = NULL;
         kernel_cpu_leave(task);
-        kernel_cpu_unlock(task->process);
+        found = 1;
+        break;
+    }
+    kernel_cpu_unlock(task->process);
+    if (found) {
         kernel_signal_stop_woken(task->process);
         kernel_signal_retarget(task->process); // what it was to take, another takes
-        return;
     }
 }
 

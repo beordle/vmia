@@ -123,6 +123,7 @@ typedef struct AArch64ThreadState {
     uint64_t ret_stack[FN_RET_SLOTS][2]; // FN_RET_STACK: guest return address, host address
     uint64_t counts[FN_COUNT_SLOTS];     // FN_COUNTS: the counting build's (AArch64CountKind)
     uint64_t sync_flo, sync_hi;          // FN_SYNC_FLO, FN_SYNC_HI: code named by IC IVAU
+    uint64_t guest_aprr;                 // FN_GUEST_APRR: virtualized Darwin APRR_EL0 (S3_6_C15_C1_5)
     // Protected by the engine lock: the engine's return generation the thread's return stack is of
     // (engine/shadow/aarch64.c, drop_return_stacks), and the guest pc of the thread's last
     // aarch64_shadow_save_context.
@@ -151,7 +152,7 @@ typedef struct AArch64ThreadState {
     // (engine/shadow/aarch64.h, aarch64_shadow_defer_fault): its Linux signal (0: none), code and
     // address as the host reported it, which the engine makes the guest's there.
     int fault_signal, fault_code;
-    uint64_t fault_address;
+    uint64_t fault_address, fault_esr;
     // Protected by the engine lock: the code space of the instance's shared banks the thread
     // translates shared units into (engine/shadow/aarch64.c, "Shared translations").
     ShadowCodeSpace shared_space;
@@ -160,13 +161,25 @@ typedef struct AArch64ThreadState {
     AArch64ThreadedRegs threaded;
 } AArch64ThreadState;
 
-// The guest's stack pointer, a guest address (in a window, saved_sp is the host's), which whatever
-// reads or sets the guest's SP outside translated code goes through.
+// EL0 data addresses may carry a tag in bits 63:56. Bit 55 is part of the address.
+enum { AARCH64_TBI_ADDRESS_BITS = 56 };
+static inline uint64_t aarch64_untag_address(uint64_t address) {
+    return address & ((UINT64_C(1) << AARCH64_TBI_ADDRESS_BITS) - 1);
+}
+
+// A chunked window's reverse lookup uses the address while the returned SP keeps its tag.
+static inline uint64_t aarch64_window_guest_sp(const GuestWindow *window, uint64_t sp) {
+    if (!window) return sp;
+    uint64_t address = guest_window_chunked(window) ? aarch64_untag_address(sp) : sp;
+    return guest_window_guest(window, (uintptr_t)address) + (sp - address);
+}
 static inline uint64_t aarch64_guest_sp(const AArch64ThreadState *state) {
-    return state->window ? guest_window_guest(state->window, (uintptr_t)state->saved_sp) : state->saved_sp;
+    return aarch64_window_guest_sp(state->window, state->saved_sp);
 }
 static inline void aarch64_set_guest_sp(AArch64ThreadState *state, uint64_t sp) {
-    state->saved_sp = state->window ? guest_window_host(state->window, sp) : sp;
+    const GuestWindow *window = state->window;
+    uint64_t address = window && guest_window_chunked(window) ? aarch64_untag_address(sp) : sp;
+    state->saved_sp = window ? guest_window_host(window, address) + (sp - address) : sp;
 }
 // saved_x and the rest from saved_sp on hold the guest's registers only from a trampoline to the
 // return into translated code: meanwhile translated code may use saved_x[n] to keep xn while it
@@ -238,8 +251,10 @@ typedef struct {
     uintptr_t bank_base;         // executable bank base (holds trampolines at offset 0)
     uintptr_t shadow_base;       // target address where emitted shadow code will be placed
     uintptr_t fixed_bias;        // host_bias for guest addresses < 4 GiB (when redirect_low_window != 0)
-    int redirect_low_window;     // non-zero to redirect < 4 GiB memory accesses via x27 (fixed_bias)
     int darwin_syscalls;         // non-zero: Darwin SVC #0x80, TPIDRRO_EL0 TLS, and arm64e PAC/AUT
+    int redirect_low_window;     // non-zero to redirect < 4 GiB memory accesses via x27 (fixed_bias)
+    unsigned fixed_window_bits; // optional window size as a power of two, default 32
+    unsigned fixed_window_tail_bits; // optional unredirected tail, as a power of two
     int immutable;               // non-zero for read-only RX code pages (enables direct cross-page patching)
     const GuestCpuModel *cpu;    // what MRS of the CPU ID registers reads; NULL for the armv8 baseline
     const GuestIsaPolicy *isa;   // the instruction set the guest is held to (insn_isa.h); NULL: none
@@ -263,7 +278,7 @@ typedef struct {
     // (0: none): x27 holds the window's base (FN_FIXED_BIAS, 4 GiB aligned), or a chunked window's
     // delta table (GuestWindow.delta), every access of guest memory adds what it gives, and SP is
     // the host address of the guest's stack pointer. A chunked window's chunks are 2^window_shift
-    // bytes, 12 <= window_shift <= 32. Not with redirect_low_window. Decided as the page is
+    // bytes, 12 <= window_shift <= 40. Not with redirect_low_window. Decided as the page is
     // translated: the code of a page without it is the same, word for word.
     int window;
     unsigned window_shift;

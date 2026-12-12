@@ -158,6 +158,7 @@ typedef struct {
     GuestFdTable *files;
     struct KernelTmpFs *storage;
     KernelSerialDevices serial;
+    int64_t (*write_console)(const void *buffer, size_t length);
     // /dev/tty: opens terminal `terminal` (a device number, KernelFileOps.terminal), the caller's
     // controlling terminal in the process table, with `kflags` (O_NOCTTY added): 0, or -ENXIO when
     // the host cannot reach it. NULL leaves /dev/tty to the file system below (the host's).

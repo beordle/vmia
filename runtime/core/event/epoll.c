@@ -1691,7 +1691,17 @@ typedef struct SleepHolds {
     GuestFileDescription *ep;
 } SleepHolds;
 
+void kernel_epoll_before_fork(KernelEpollRegistry *reg) {
+    if (reg) destroy_lock(reg);
+}
+
+void kernel_epoll_after_fork_parent(KernelEpollRegistry *reg) {
+    if (reg) destroy_unlock(reg);
+}
+
 void kernel_epoll_forked(KernelEpollRegistry *reg) {
+    if (!reg) return;
+    __atomic_store_n(&reg->destroying, 0, __ATOMIC_RELAXED);
     for (KernelEpoll *ep = reg->epolls; ep; ep = ep->next) kernel_wq_forked(&ep->ctrl_wq);
     for (SleepHolds *holds = reg->sleeping; holds; holds = holds->next) {
         for (size_t i = 0; i < holds->count; ++i)

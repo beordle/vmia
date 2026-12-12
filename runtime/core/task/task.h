@@ -11,6 +11,7 @@
 
 #include "abi/signal_layout.h"
 #include "core/task/cred.h"
+#include "core/task/darwin_syscall.h"
 #include "core/guest.h"
 #include "core/host.h"
 #include "core/event/kernel_lock.h"
@@ -47,6 +48,10 @@ typedef struct KernelProcess {
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
     // both together (HostMem; host/linux/memory.h, host/win32/memory.c, macOS's execution memory).
     GuestMemory *memory;
+    // Mach names belong to the process. Exec installs a fresh namespace for the new image.
+    DarwinAbiState darwin;
+    DarwinAuditInfo darwin_audit; // the guest audit session survives exec
+    uint32_t darwin_task_qos[2]; // base latency and throughput policies of the task
     // Where the waiters of its futex words sleep for the futexes whose words hold tids, PI
     // futexes and robust lists, which core/ keeps in the process table's tids (core/task/sys_process.h,
     // core/event/futex.h): the process's own futex table, or the host's futexes (Linux). NULL, or no
@@ -200,6 +205,7 @@ typedef struct KernelTask {
     KernelFiles private_files; // after unshare(CLONE_NEWNS), also owns the task's cwd and root
     struct KernelTaskFdTable *private_fd_table; // CLONE_THREAD without CLONE_FILES
     KernelProcess *files_owner; // a vfork temporarily changes process on this same task
+    DarwinAbiThread darwin;
     // The guest's tid (gettid), from the process table: the pid for a process's first thread.
     // Once the task is in its process (kernel_task_link), changed only through kernel_task_set_tid.
     int32_t tid;
@@ -218,6 +224,7 @@ typedef struct KernelTask {
     // During a system call, its GuestSyscall.regs: the guest's registers, or NULL.
     struct GuestContext *regs;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
+    uint8_t suppress_sigpipe; // Darwin SO_NOSIGPIPE / F_SETNOSIGPIPE active for current write/send
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
     // alternate stack. A call that runs with a temporary mask (sigsuspend, ppoll) keeps the
     // thread's own in saved_mask until the signals it let in are delivered. Other threads read the

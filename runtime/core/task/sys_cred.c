@@ -22,6 +22,10 @@ const KernelCredentials *kernel_cred_current(void) { return kernel_task_cred(ker
 uint32_t guest_effective_uid(void) { return kernel_cred_current()->euid; }
 uint32_t guest_effective_gid(void) { return kernel_cred_current()->egid; }
 
+KernelProcessTable *kernel_cred_table(const KernelProcess *process) {
+    return kernel_process_table(process);
+}
+
 int64_t kernel_sys_unshare(KernelTask *task, uint64_t flags) {
     if (!flags) return 0;
     if (flags == KERNEL_CLONE_NEWNS || flags == (KERNEL_CLONE_NEWNS | KERNEL_CLONE_FS)) {
@@ -70,6 +74,11 @@ uint32_t kernel_cred_guest_id(const KernelTask *task, KernelIdType type, uint32_
 
 uint32_t kernel_cred_canonical_id(const KernelTask *task, KernelIdType type, uint32_t id) {
     return translate_id(task, type, id, 0);
+}
+
+int kernel_cred_darwin_system_info(const KernelTask *task, const char *type) {
+    if (!task || !task->process) return 0;
+    return kernel_ptable_darwin_sandbox_info(kernel_cred_table(task->process), task->process->pid, type);
 }
 
 void kernel_cred_commit(KernelTask *task, const KernelCredentials *cred) {

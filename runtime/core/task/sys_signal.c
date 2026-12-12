@@ -199,6 +199,22 @@ static void set_action(KernelProcess *process, int signal, LinuxSigAction action
     }
 }
 
+void kernel_signal_default_mask(KernelTask *task, uint64_t mask) {
+    mask &= ~KERNEL_SIGNAL_UNBLOCKABLE;
+    while (mask) {
+        int signal = __builtin_ctzll(mask) + 1;
+        set_action(task->process, signal, (LinuxSigAction){0});
+        mask &= mask - 1;
+    }
+}
+
+int kernel_signal_set_action(KernelProcess *process, int signal, LinuxSigAction update) {
+    if (signal < 1 || signal > 64 || signal == KERNEL_SIGKILL || signal == KERNEL_SIGSTOP) return -LINUX_EINVAL;
+    update.mask &= ~KERNEL_SIGNAL_UNBLOCKABLE;
+    set_action(process, signal, update);
+    return 0;
+}
+
 int64_t kernel_sigaction(KernelTask *task, uint64_t signal, uint64_t act, uint64_t oldact, uint64_t sigsetsize) {
     const GuestMemory *memory = task->process->memory;
     if (sigsetsize != sizeof(uint64_t) || signal < 1 || signal > 64) return -LINUX_EINVAL;
@@ -676,7 +692,7 @@ static int init_ignores_sigpipe(KernelProcess *process) {
 }
 
 void kernel_signal_broken_pipe(KernelTask *task) {
-    if (!task || !task->process || !task->process->host) return;
+    if (!task || task->suppress_sigpipe || !task->process || !task->process->host) return;
     // Namespace init may still take a blocked SIGPIPE through sigwait or signalfd.
     if (!(task->signal_mask & signal_bit(SIGPIPE_)) && !kernel_ptrace_traced(task) &&
         init_ignores_sigpipe(task->process)) return;
@@ -815,6 +831,9 @@ static void deliver_after(KernelTask *task, GuestContext *regs, uint64_t number,
     for (;; signal = 0) {
         if (!signal) {
             if (!(signal = take_signal(task, ~task->signal_mask, &info))) break;
+            // A signal may arrive after exit_work()'s initial deliverable check: upgrade to SIGNAL
+            // before touching ptrace state, shared_dispositions, or process->tasks.
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
             // The tracer passes the signal on, replaces it or suppresses it.
             if (kernel_ptrace_traced(task)) {
                 if (kernel_ptrace_stop_signal(task, number == (uint64_t)NO_SYSCALL ? -1 : (int64_t)number, &info)) {
@@ -1310,6 +1329,7 @@ int64_t kernel_sigreturn(KernelTask *task) {
     if (process->abi->signal_frame_pop(process->memory, signal_layout(process), regs, &mask, &altstack)) {
         // A frame that cannot be read back (or holds state the CPU would refuse) ends the thread;
         // what it says of the mask and the alternate stack is not to be trusted either.
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
         set_action(process, SIGSEGV_, (LinuxSigAction){0});
         default_action(process, SIGSEGV_);
         return process->abi->syscall_value(regs);
@@ -1349,9 +1369,14 @@ int64_t kernel_sigsuspend(KernelTask *task, uint64_t mask, uint64_t sigsetsize) 
     uint64_t wait_mask;
     if (sigsetsize != sizeof(uint64_t)) return -LINUX_EINVAL;
     if (guest_copy_in(process->memory, mask, &wait_mask, sizeof(wait_mask))) return -LINUX_EFAULT;
+    return kernel_sigsuspend_mask(task, wait_mask);
+}
+
+int64_t kernel_sigsuspend_mask(KernelTask *task, uint64_t mask) {
+    if (!delivers(task->process)) return -LINUX_ENOSYS;
     // In force until the call returns, and after, until the signals it let in are delivered; once
     // only, however often a parked call runs again.
-    kernel_signal_wait_mask_begin(task, wait_mask);
+    kernel_signal_wait_mask_begin(task, mask);
     return wait_deliverable(task);
 }
 

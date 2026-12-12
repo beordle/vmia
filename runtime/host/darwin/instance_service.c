@@ -16,20 +16,126 @@ static int64_t service_now_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+static void *fs_shard_loop(void *argument) {
+    InstanceFsShard *shard = argument;
+    int local[INSTANCE_SHARD_LIMIT];
+    size_t local_count = 0;
+    struct pollfd pollers[1 + INSTANCE_SHARD_LIMIT];
+    for (;;) {
+        pollers[0] = (struct pollfd){shard->wake[0], POLLIN, 0};
+        for (size_t i = 0; i < local_count; ++i)
+            pollers[1 + i] = (struct pollfd){local[i], POLLIN, 0};
+        if (poll(pollers, 1 + local_count, -1) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        size_t write_idx = 0;
+        for (size_t i = 0; i < local_count; ++i) {
+            int fd = local[i];
+            short rev = pollers[1 + i].revents;
+            int dead = 0;
+            if (rev & POLLIN) {
+                int r;
+                while ((r = rootfs_serve_direct(shard->root, fd)) > 0) {}
+                if (r < 0) dead = 1;
+            }
+            if (rev & (POLLHUP | POLLERR | POLLNVAL)) dead = 1;
+            if (dead) close(fd);
+            else local[write_idx++] = fd;
+        }
+        local_count = write_idx;
+        if (pollers[0].revents & POLLIN) {
+            char drain[32];
+            while (read(shard->wake[0], drain, sizeof(drain)) > 0) {}
+            pthread_mutex_lock(&shard->lock);
+            int stopping = shard->stop;
+            for (size_t i = 0; i < shard->pending_count; ++i) {
+                if (local_count < INSTANCE_SHARD_LIMIT) local[local_count++] = shard->pending[i];
+                else close(shard->pending[i]);
+            }
+            shard->pending_count = 0;
+            pthread_mutex_unlock(&shard->lock);
+            if (stopping) break;
+        }
+    }
+    for (size_t i = 0; i < local_count; ++i) close(local[i]);
+    return NULL;
+}
+
+static int fs_shard_attach(InstanceService *service, int fd) {
+    for (size_t tries = 0; tries < INSTANCE_FS_SHARDS; ++tries) {
+        InstanceFsShard *shard = &service->shards[(service->next_shard++) % INSTANCE_FS_SHARDS];
+        if (!shard->started) continue;
+        pthread_mutex_lock(&shard->lock);
+        int ok = !shard->stop && shard->pending_count < INSTANCE_SHARD_LIMIT;
+        if (ok) shard->pending[shard->pending_count++] = fd;
+        pthread_mutex_unlock(&shard->lock);
+        if (ok) {
+            char byte = 1;
+            ssize_t ignored = write(shard->wake[1], &byte, 1);
+            (void)ignored;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, const char *scratch,
                           const HostSerialConfig *serial, const char *egress) {
     *service = (InstanceService){.jobs = {.events = -1, .shared_fd = -1}, .broker = {-1, -1}, .stop = {-1, -1}};
+    for (size_t i = 0; i < INSTANCE_FS_SHARDS; ++i) {
+        service->shards[i].wake[0] = -1;
+        service->shards[i].wake[1] = -1;
+    }
     if (rootfs_init(&service->root, rootfs, scratch)) return errno;
     int error = instance_jobs_init(&service->jobs, egress);
     service->jobs.serial = serial;
     if (!error && socketpair(AF_UNIX, SOCK_DGRAM, 0, service->broker)) error = errno;
     for (int end = 0; !error && end < 2; ++end)
         if (fcntl(service->broker[end], F_SETFD, FD_CLOEXEC)) error = errno;
+    if (!error) {
+        umask(0);
+        sigset_t all, saved;
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &saved);
+        for (size_t i = 0; i < INSTANCE_FS_SHARDS; ++i) {
+            InstanceFsShard *shard = &service->shards[i];
+            shard->root = &service->root;
+            pthread_mutex_init(&shard->lock, NULL);
+            if (pipe(shard->wake) == 0) {
+                fcntl(shard->wake[0], F_SETFD, FD_CLOEXEC);
+                fcntl(shard->wake[1], F_SETFD, FD_CLOEXEC);
+                fcntl(shard->wake[0], F_SETFL, O_NONBLOCK);
+                if (pthread_create(&shard->thread, NULL, fs_shard_loop, shard) == 0)
+                    shard->started = 1;
+            }
+        }
+        pthread_sigmask(SIG_SETMASK, &saved, NULL);
+    }
     if (error) instance_service_destroy(service);
     return error;
 }
 
 void instance_service_destroy(InstanceService *service) {
+    for (size_t i = 0; i < INSTANCE_FS_SHARDS; ++i) {
+        InstanceFsShard *shard = &service->shards[i];
+        if (shard->started) {
+            pthread_mutex_lock(&shard->lock);
+            shard->stop = 1;
+            pthread_mutex_unlock(&shard->lock);
+            char byte = 1;
+            ssize_t ignored = write(shard->wake[1], &byte, 1);
+            (void)ignored;
+            pthread_join(shard->thread, NULL);
+            shard->started = 0;
+        }
+        for (size_t j = 0; j < shard->pending_count; ++j) close(shard->pending[j]);
+        shard->pending_count = 0;
+        if (shard->wake[0] >= 0) close(shard->wake[0]);
+        if (shard->wake[1] >= 0) close(shard->wake[1]);
+        shard->wake[0] = shard->wake[1] = -1;
+        pthread_mutex_destroy(&shard->lock);
+    }
     instance_jobs_destroy(&service->jobs);
     for (size_t i = 0; i < service->direct_count; ++i) close(service->direct[i]);
     service->direct_count = 0;
@@ -85,7 +191,10 @@ void instance_service_step(InstanceService *service, const struct pollfd *ready,
             int *slot = service->direct_count < INSTANCE_DIRECT_LIMIT ? &attached : NULL;
             if (!rootfs_serve_one(&service->root, service->broker[0], &service->jobs, slot)) break;
             served_fs = 1;
-            if (attached >= 0) service->direct[service->direct_count++] = attached;
+            if (attached >= 0) {
+                if (!fs_shard_attach(service, attached))
+                    service->direct[service->direct_count++] = attached;
+            }
         }
     }
 

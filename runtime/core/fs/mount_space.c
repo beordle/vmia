@@ -350,12 +350,13 @@ static void remove_mount(Instance *instance, KernelMountSpace *space, KernelMoun
     unmount_if_last(instance, &removed, force);
 }
 
-int kernel_mount_space_remove(Instance *instance, const char *prefix, int detach, int force) {
+int kernel_mount_space_remove(Instance *instance, const KernelMountRecord *expected, int detach, int force) {
+    const char *prefix = expected->prefix;
     int error = lock(instance);
     if (error) return error;
     KernelMountSpace *origin = caller_space(instance);
     KernelMountRecord *record = record_at(origin, prefix);
-    if (!record) error = -LINUX_EINVAL;
+    if (!record || record->id != expected->id) error = -LINUX_EINVAL;
     else if (!detach && submount(origin, prefix)) error = -LINUX_EBUSY;
     if (error) {
         unlock(instance);

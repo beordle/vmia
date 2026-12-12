@@ -475,7 +475,8 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
     // The object's offset may be another than the file's (KernelFileOps.memory_object).
     uint64_t args[6] = {given[0], given[1], given[2], given[3], given[4], given[5]};
     if (file->ops && file->ops->mmap) return file->ops->mmap(file->metadata, args, map_memfd, &self->space);
-    if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, &self->space);
+    if (kernel_tmpfs_is_memfd(file) || kernel_tmpfs_is_darwin_shm(file))
+        return kernel_tmpfs_object_map(file, args, map_memfd, &self->space);
     // A file of a rootfs pack (core/fs/imagefs.h): its bytes, which never change, are copied.
     const void *bytes;
     size_t size;
@@ -1088,6 +1089,8 @@ static void become_child_process(KernelTask *task, int32_t pid) {
 // (start_vfork); otherwise a host fork of this worker, in which the calling thread is the only one
 // and continues on `stack` when one is given. Returns the host pid in the parent.
 static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
+    int gate_err = posix_snapshot_freeze_gate(task);
+    if (gate_err) return gate_err;
     LinuxGuestThread *thread = &task_thread(task)->guest;
     WorkerProcess *self = worker_process(task->process);
     KernelCloneArgs request = {.flags = args[0], .stack = args[1], .parent_tid = args[2],
@@ -1308,6 +1311,10 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     (void)context;
     LinuxGuestThread *thread = &task_thread(task)->guest;
     WorkerProcess *self = worker_process(task->process);
+    if (self->space.memory.lazy) {
+        self->space.memory.lazy = NULL;
+        linux_snapshot_lazy_stop(&self->lazy_host);
+    }
     worker.engine->exec(self->engine);
     linux_memory_reset(&self->space);
     thread->guest_fs = 0;
@@ -1327,6 +1334,8 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
 static const KernelExecHost exec_host = {.start_elsewhere = exec_elsewhere, .replace = exec_replace};
 
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
+    int gate_err = posix_snapshot_freeze_gate(task);
+    if (gate_err) return gate_err;
     return kernel_execve(task, task->process->files, task->process->memory, args, &exec_host, NULL);
 }
 
@@ -2715,13 +2724,15 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
     if (spec->unsafe || worker.multi || restore || spec->gpu || spec->gui || spec->audio ||
         debug_option("no-seccomp"))
         return;
-    // Both Linux 5.13+ (Landlock) and pre-5.13 Linux (Brokered I/O) route socket(), fchmod() and
-    // futimens() through the broker (which refuses the last two on a read-only mount) and enforce the same pure-additive worker allowlist + graylist with
+    // Both Linux 5.13+ (Landlock) and pre-5.13 Linux (Brokered I/O) route socket(), fchmod(),
+    // futimens() (the broker refuses these two on a read-only mount) and a descriptor's locks
+    // (its /proc fdinfo, which no Landlock rule opens) through the broker and enforce the same pure-additive worker allowlist + graylist with
     // default SECCOMP_RET_KILL_PROCESS (host/linux/syscall_policy.h).
     host_file_set_caged(1);
     // Owner records (core/fd/owner.h): the cage has no attribute calls, so the broker keeps them.
     host_file_set_owner_broker(linux_broker_owner);
     host_file_set_futimens_broker(linux_broker_futimens);
+    host_file_set_fd_locks_broker(linux_broker_fd_locks);
     host_file_set_fchmod_broker(linux_broker_fchmod);
     posix_host_net_set_socket_broker(linux_broker_socket);
     if (linux_sandbox_landlock_active()) {

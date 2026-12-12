@@ -421,6 +421,9 @@ static int step(KernelOverlayFs *fs, const View *dir, const char *name, unsigned
         KernelFsNode child = {0};
         int error = ask(fs, layer, dir->layers[layer], name, &status, flags & WANT_NODES ? &child : NULL);
         if (error) {
+            if (layer > 0 && (flags & WANT_NODES) && (error == -LINUX_EPERM || error == -LINUX_EACCES) &&
+                out->layer == 0 && merging)
+                continue;
             if (error != -LINUX_ENOENT && error != -LINUX_ENOTDIR) {
                 found_release(fs, out);
                 return error;
@@ -1135,13 +1138,35 @@ static int open_directory(KernelOverlayFs *fs, Where *at, Found *found, uint64_t
 
 // ---- KernelFsOps --------------------------------------------------------------------------------
 
-static int overlay_open(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
-                        const KernelNewOwner *owner, KernelOpened *out) {
+static int open_entry(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
+                      const KernelNewOwner *owner, KernelOpened *out, int exclusive_create) {
     KernelOverlayFs *fs = instance;
     Where at;
     Found found;
     *out = (KernelOpened){0};
     int error = resolve(fs, node, path, WANT_NODES, &at, &found);
+    if ((error == -LINUX_EPERM || error == -LINUX_EACCES) && fs->count > 1 && upper(fs)->ops->mkdir) {
+        // A read-only lower host directory (e.g. macOS SIP-protected /private/var/db/com.apple.security.cryptexd)
+        // can stat cleanly while denying host open(). Materialize an opaque directory in the writable upper layer.
+        if (!resolve(fs, node, path, 0, &at, &found)) {
+            int materialized = 0;
+            if (found.layer > 0 && is_directory(&found.status) && at.name[0]) {
+                int covered = 0;
+                const KernelFsLayer *top = upper(fs);
+                const KernelNewOwner dir_owner = owner_of(&found.status);
+                int mk_err = prepare_new(fs, &at, &covered);
+                if (!mk_err)
+                    mk_err = top->ops->mkdir(top->fs, at.dir.layers[0], at.name,
+                                             (found.status.mode & 07777u) | 0700u, &dir_owner);
+                if (!mk_err || mk_err == -LINUX_EEXIST) {
+                    (void)make_opaque(fs, at.dir.layers[0], at.name);
+                    materialized = 1;
+                }
+            }
+            done(fs, &at, &found);
+            if (materialized) error = resolve(fs, node, path, WANT_NODES, &at, &found);
+        }
+    }
     if (error) return error;
     int create = (kflags & KOPEN_CREAT) != 0;
     const KernelStat *status = &found.status;
@@ -1151,8 +1176,13 @@ static int overlay_open(void *instance, KernelFsNode node, const char *path, uin
         int covered;
         if (!create) error = -LINUX_ENOENT;
         else if (kflags & KOPEN_DIRECTORY) error = -LINUX_EINVAL;
-        else if (!(error = prepare_new(fs, &at, &covered)))
-            error = open_in(fs, 0, at.dir.layers[0], at.name, kflags, mode, owner, out);
+        else if (exclusive_create && !upper(fs)->ops->open_exclusive) error = -LINUX_EPERM;
+        else if (!(error = prepare_new(fs, &at, &covered))) {
+            const KernelFsLayer *layer = upper(fs);
+            error = exclusive_create
+                ? layer->ops->open_exclusive(layer->fs, at.dir.layers[0], at.name, kflags, mode, owner, out)
+                : open_in(fs, 0, at.dir.layers[0], at.name, kflags, mode, owner, out);
+        }
     } else if (create && (kflags & KOPEN_EXCL)) {
         error = -LINUX_EEXIST;
     } else if (is_directory(status)) {
@@ -1172,6 +1202,16 @@ static int overlay_open(void *instance, KernelFsNode node, const char *path, uin
     }
     done(fs, &at, &found);
     return error;
+}
+
+static int overlay_open(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
+                        const KernelNewOwner *owner, KernelOpened *out) {
+    return open_entry(instance, node, path, kflags, mode, owner, out, 0);
+}
+
+static int overlay_open_exclusive(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
+                                  const KernelNewOwner *owner, KernelOpened *out) {
+    return open_entry(instance, node, path, kflags | KOPEN_CREAT | KOPEN_EXCL, mode, owner, out, 1);
 }
 
 static int overlay_tmpfile(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
@@ -1268,7 +1308,9 @@ static int overlay_statfs(void *instance, KernelFsNode node, const char *path, K
     int error = resolve_existing(fs, node, path, 0, &at, &found);
     if (error) return error;
     done(fs, &at, &found);
-    return statfs_upper(fs, out);
+    error = statfs_upper(fs, out);
+    if (!error) out->f_fsid[0] = (int32_t)fs->device;
+    return error;
 }
 
 static int64_t overlay_readlink(void *instance, KernelFsNode node, const char *path, char *out, size_t cap) {
@@ -1350,6 +1392,7 @@ static int overlay_unlink(void *instance, KernelFsNode node, const char *path, i
     if (!*at.name) error = remove_directory ? -LINUX_EBUSY : -LINUX_EISDIR;
     else if (remove_directory && !directory) error = -LINUX_ENOTDIR;
     else if (!remove_directory && directory) error = -LINUX_EISDIR;
+    else if (found.status.file_flags & KERNEL_FILE_NOUNLINK) error = -LINUX_EPERM;
     else if (directory) error = check_empty(fs, &found);
     if (!error) error = copy_up_directory(fs, at.dir.node);
     if (!error) error = view_load(fs, at.dir.node, &at.dir);
@@ -1373,6 +1416,8 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
     if ((flags & KERNEL_RENAME_EXCHANGE) && !exists) return -LINUX_ENOENT;
     if ((flags & KERNEL_RENAME_NOREPLACE) && exists) return -LINUX_EEXIST;
     if (!strcmp(source->full, target->full)) return 0;
+    if ((moved->status.file_flags | (exists ? replaced->status.file_flags : 0)) & KERNEL_FILE_NOUNLINK)
+        return -LINUX_EPERM;
     size_t length = strlen(source->full);
     if (!strncmp(target->full, source->full, length) && target->full[length] == '/') return -LINUX_EINVAL; // below itself
     int moves_directory = is_directory(&moved->status), replaces_directory = exists && is_directory(&replaced->status);
@@ -1409,7 +1454,8 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
     if (moves_directory && (covered || (exists && (replaced->layer || replaced->below))) &&
         (error = make_marker(fs, moved->child[0], OPAQUE_NAME)))
         return error;
-    error = rename_upper(fs, source->dir.layers[0], source->name, target->dir.layers[0], target->name, 0);
+    error = rename_upper(fs, source->dir.layers[0], source->name, target->dir.layers[0], target->name,
+                         flags & KERNEL_RENAME_NOREPLACE);
     if (error) return error;
     // Its nodes now have another path (refresh).
     if (moves_directory) kernel_files_node_changed(found_id(fs, moved));
@@ -1542,6 +1588,17 @@ static int overlay_utimens(void *instance, KernelFsNode node, const char *path, 
     return change_path(instance, node, path, &(Change){.kind = 2, .times = times});
 }
 
+static int overlay_set_dir_attribute(void *instance, KernelFsNode node, unsigned attribute, uint32_t value) {
+    KernelOverlayFs *fs = instance;
+    const KernelFsLayer *layer = upper(fs);
+    if (!layer->ops->set_dir_attribute) return -LINUX_EOPNOTSUPP;
+    View view;
+    int error = view_load(fs, node_at(fs, node), &view);
+    if (error) return error;
+    if (!(view.merge & bit(0))) return -LINUX_EROFS;
+    return layer->ops->set_dir_attribute(layer->fs, view.layers[0], attribute, value);
+}
+
 static int directory_statfs(void *object, KernelStatfs *out) { return statfs_upper(((OverlayDir *)object)->fs, out); }
 
 static int directory_chmod(void *object, uint32_t mode) {
@@ -1624,6 +1681,7 @@ static int overlay_snapshot(void *instance, KernelFsSnapshot *out) {
 
 const KernelFsOps kernel_overlayfs_ops = {
     .open = overlay_open,
+    .open_exclusive = overlay_open_exclusive,
     .stat = overlay_stat,
     .lookup = overlay_lookup,
     .cache_policy = overlay_cache_policy,
@@ -1640,6 +1698,7 @@ const KernelFsOps kernel_overlayfs_ops = {
     .chmod = overlay_chmod,
     .chown = overlay_chown,
     .utimens = overlay_utimens,
+    .set_dir_attribute = overlay_set_dir_attribute,
     .describe = overlay_describe,
     .node_of = overlay_node_of,
     .node_release = overlay_node_release,

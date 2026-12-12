@@ -29,14 +29,66 @@ cflags="$(runtime_target_cflags "$source_dir" darwin-vmia) ${EXTRA_CFLAGS:-}"
 cocoa_src=$(runtime_sources "$source_dir" display-cocoa)
 cocoa_obj="$build_dir/display_cocoa.o"
 xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -c $cocoa_src -o "$cocoa_obj"
+gpu_metal_obj="$build_dir/gpu_metal.o"
+xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -c "$source_dir/host/darwin/gpu_metal.m" -o "$gpu_metal_obj"
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
-xcrun clang -O2 -Wall -Wextra -Werror -DVMIA_HAS_COCOA -I "$source_dir" $cflags $sources "$cocoa_obj" \
+xcrun clang -O2 -Wall -Wextra -Werror -DVMIA_HAS_COCOA -I "$source_dir" $cflags $sources "$cocoa_obj" "$gpu_metal_obj" \
     -framework IOKit -framework CoreFoundation -framework CFNetwork -framework Security \
-    -framework Cocoa -framework QuartzCore -framework IOSurface -framework ImageIO -o "$build_dir/vmia"
-rm -f "$cocoa_obj"
+    -framework Cocoa -framework QuartzCore -framework IOSurface -framework ImageIO -framework Metal -o "$build_dir/vmia"
+rm -f "$cocoa_obj" "$gpu_metal_obj"
 cp "$build_dir/vmia" "$bundle/Contents/MacOS/ELFRuntimeWorker"
 codesign --force --sign - --entitlements "$source_dir/host/darwin/hv.plist" "$build_dir/vmia"
 # The sandbox grants the network on every build: whether the guest has one is the instance's egress
 # setting (vmia run --egress, core/net/egress.h; deny keeps it off), the same on every host.
-codesign --force --sign - --options runtime --entitlements "$source_dir/host/darwin/sandbox.plist" "$bundle"
+entitlements="$source_dir/host/darwin/sandbox.plist"
+if [ "${ELFRUN_BUILD_SHARED_CODE:-0}" = "1" ]; then
+    entitlements="$build_dir/sandbox-share.plist"
+    cp "$source_dir/host/darwin/sandbox.plist" "$entitlements"
+    /usr/libexec/PlistBuddy -c 'Add :com.apple.security.cs.allow-unsigned-executable-memory bool true' "$entitlements"
+fi
+codesign --force --sign - --options runtime --entitlements "$entitlements" "$bundle"
 codesign --verify --strict "$bundle"
+metal_bundle="$build_dir/VMIAMetal.bundle"
+mkdir -p "$metal_bundle/Contents/MacOS"
+cp "$source_dir/guest/darwin/VMIAMetal/Info.plist" "$metal_bundle/Contents/Info.plist"
+xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -bundle -arch arm64 -arch arm64e -I "$source_dir" \
+    "$source_dir/guest/darwin/VMIAMetal/VMIAMetal.m" \
+    -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
+    -o "$metal_bundle/Contents/MacOS/VMIAMetal"
+codesign --force --sign - "$metal_bundle"
+audio_bundle="$build_dir/VMIAAudio.driver"
+mkdir -p "$audio_bundle/Contents/MacOS"
+cp "$source_dir/guest/darwin/VMIAAudio/Info.plist" "$audio_bundle/Contents/Info.plist"
+xcrun clang -O2 -Wall -Wextra -Werror -bundle -arch arm64 -arch arm64e \
+    "$source_dir/guest/darwin/VMIAAudio/VMIAAudio.c" \
+    -framework CoreFoundation \
+    -o "$audio_bundle/Contents/MacOS/VMIAAudio"
+codesign --force --sign - "$audio_bundle"
+camera_bundle="$build_dir/VMIACamera.plugin"
+mkdir -p "$camera_bundle/Contents/MacOS"
+cp "$source_dir/guest/darwin/VMIACamera/Info.plist" "$camera_bundle/Contents/Info.plist"
+xcrun clang -O2 -Wall -Wextra -Werror -bundle -arch arm64 -arch arm64e \
+    "$source_dir/guest/darwin/VMIACamera/VMIACamera.c" \
+    -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework CoreMediaIO \
+    -o "$camera_bundle/Contents/MacOS/VMIACamera"
+codesign --force --sign - "$camera_bundle"
+if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+    sfb_framework="$build_dir/VMIASimFramebuffer.framework"
+    mkdir -p "$sfb_framework"
+    xcrun --sdk iphonesimulator clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib \
+        -target arm64-apple-ios18.0-simulator \
+        -install_name "@rpath/VMIASimFramebuffer.framework/VMIASimFramebuffer" \
+        "$source_dir/guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m" \
+        -framework CoreFoundation -framework CoreGraphics -framework Foundation -framework IOSurface -framework IOKit \
+        -o "$sfb_framework/VMIASimFramebuffer"
+    codesign --force --sign - "$sfb_framework/VMIASimFramebuffer"
+    hid_bundle="$build_dir/VMIASimHID.bundle"
+    mkdir -p "$hid_bundle/Contents/MacOS"
+    cp "$source_dir/guest/darwin/VMIASimHID/Info.plist" "$hid_bundle/Contents/Info.plist"
+    xcrun --sdk iphonesimulator clang -O2 -Wall -Wextra -Werror -fobjc-arc -bundle \
+        -target arm64-apple-ios18.0-simulator \
+        "$source_dir/guest/darwin/VMIASimHID/VMIASimHID.m" \
+        -framework CoreFoundation -framework Foundation -framework IOKit \
+        -o "$hid_bundle/Contents/MacOS/VMIASimHID"
+    codesign --force --sign - "$hid_bundle"
+fi

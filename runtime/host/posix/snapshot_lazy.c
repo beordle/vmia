@@ -98,8 +98,14 @@ static void posix_lazy_wake(void *ctx) {
 static int posix_lazy_arm(void *ctx, uint64_t start, size_t length, int shared) {
     (void)shared;
     PosixSnapshotLazyHost *host = ctx;
-    void *addr = guest_memory_data(host->memory, start);
-    if (mprotect(addr, length, PROT_NONE) != 0) return -LINUX_EACCES;
+    size_t done = 0;
+    while (done < length) {
+        size_t piece = guest_memory_piece(host->memory, start + done, length - done);
+        if (!piece) return -LINUX_EFAULT;
+        void *addr = guest_memory_data(host->memory, start + done);
+        if (mprotect(addr, piece, PROT_NONE) != 0) return -LINUX_EACCES;
+        done += piece;
+    }
     return 0;
 }
 
@@ -169,16 +175,31 @@ static int posix_lazy_fill(void *ctx, uint64_t start, size_t length, const void 
                            unsigned perms, int shared) {
     (void)shared;
     PosixSnapshotLazyHost *host = ctx;
-    void *addr = guest_memory_data(host->memory, start);
     int final_prot = host_prot_from_guest(perms);
-    return write_into_protected(host, addr, length, data, final_prot);
+    size_t done = 0;
+    while (done < length) {
+        size_t piece = guest_memory_piece(host->memory, start + done, length - done);
+        if (!piece) return -LINUX_EFAULT;
+        void *addr = guest_memory_data(host->memory, start + done);
+        int err = write_into_protected(host, addr, piece, (const unsigned char *)data + done, final_prot);
+        if (err) return err;
+        done += piece;
+    }
+    return 0;
 }
 
 static void posix_lazy_unarm(void *ctx, uint64_t start, size_t length, unsigned perms, int shared) {
     (void)shared;
     PosixSnapshotLazyHost *host = ctx;
-    void *addr = guest_memory_data(host->memory, start);
-    (void)mprotect(addr, length, host_prot_from_guest(perms));
+    int final_prot = host_prot_from_guest(perms);
+    size_t done = 0;
+    while (done < length) {
+        size_t piece = guest_memory_piece(host->memory, start + done, length - done);
+        if (!piece) break;
+        void *addr = guest_memory_data(host->memory, start + done);
+        (void)apply_final_prot(addr, piece, final_prot);
+        done += piece;
+    }
 }
 
 static void posix_lazy_fatal(void *ctx, uint64_t address, const char *reason) {
@@ -243,7 +264,9 @@ static void *pager_service_main(void *arg) {
             FaultRequest req;
             if (read_full(host->req_pipe[0], &req, sizeof(req)) != 0) break;
             if (req.kind == 1) break;
-            int32_t reply = (int32_t)snapshot_lazy_fault(host->lazy, req.addr);
+            int32_t reply = req.kind == 2
+                                ? (int32_t)snapshot_lazy_chunk_ready(host->lazy, req.addr)
+                                : (int32_t)snapshot_lazy_fault(host->lazy, req.addr);
             if (write_full(host->ack_pipe[1], &reply, sizeof(reply)) != 0) break;
             continue;
         }
@@ -266,6 +289,7 @@ int posix_snapshot_lazy_host_init(PosixSnapshotLazyHost *host, const GuestMemory
     host->mem_fd = -1;
     host->req_pipe[0] = host->req_pipe[1] = -1;
     host->ack_pipe[0] = host->ack_pipe[1] = -1;
+    atomic_flag_clear(&host->pipe_lock);
     host->fatal_exit = 1;
 
     if (pthread_mutex_init(&host->lock, NULL) != 0) return -LINUX_ENOMEM;
@@ -339,12 +363,25 @@ void posix_snapshot_lazy_host_destroy(PosixSnapshotLazyHost *host) {
     pthread_mutex_destroy(&host->lock);
 }
 
+static int posix_lazy_pipe_rpc(PosixSnapshotLazyHost *host, uint64_t fault_addr, uint32_t kind) {
+    while (atomic_flag_test_and_set_explicit(&host->pipe_lock, memory_order_acquire)) {}
+    FaultRequest req = {.addr = fault_addr, .kind = kind, .pad = 0};
+    int32_t reply = -LINUX_EIO;
+    if (write_full(host->req_pipe[1], &req, sizeof(req)) == 0 &&
+        read_full(host->ack_pipe[0], &reply, sizeof(reply)) != 0)
+        reply = -LINUX_EIO;
+    atomic_flag_clear_explicit(&host->pipe_lock, memory_order_release);
+    return (int)reply;
+}
+
 int posix_snapshot_lazy_fault(PosixSnapshotLazyHost *host, uint64_t fault_addr) {
     if (!host || !host->lazy || !snapshot_lazy_active(host->lazy)) return 0;
     if (!host->service_running || is_forked_child(host)) return snapshot_lazy_fault(host->lazy, fault_addr);
-    FaultRequest req = {.addr = fault_addr, .kind = 0, .pad = 0};
-    if (write_full(host->req_pipe[1], &req, sizeof(req)) != 0) return -LINUX_EIO;
-    int32_t reply = 0;
-    if (read_full(host->ack_pipe[0], &reply, sizeof(reply)) != 0) return -LINUX_EIO;
-    return (int)reply;
+    return posix_lazy_pipe_rpc(host, fault_addr, 0);
+}
+
+int posix_snapshot_lazy_chunk_ready(PosixSnapshotLazyHost *host, uint64_t fault_addr) {
+    if (!host || !host->lazy) return 0;
+    if (!host->service_running || is_forked_child(host)) return snapshot_lazy_chunk_ready(host->lazy, fault_addr);
+    return posix_lazy_pipe_rpc(host, fault_addr, 2);
 }

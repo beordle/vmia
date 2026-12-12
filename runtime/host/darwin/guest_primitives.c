@@ -1,0 +1,722 @@
+#include "guest_primitives.h"
+#include "gpu_ipc.h"
+#include "gpu_metal.h"
+#include "fixed_native.h"
+#include "darwin_guest.h"
+#include "aarch64_guest.h"
+#include "shared_cache.h"
+#include "darwin_file.h"
+#include "proxy_fs.h"
+#include "abi/darwin/wire.h"
+#include "core/util/debug_options.h"
+#include "host/posix/errno_map.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <dispatch/dispatch.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/mach_vm.h>
+#include <servers/bootstrap.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <sys/attr.h>
+#include <sys/fsgetpath.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+
+static int host_mib(const char *name, int *mib, size_t *count) {
+    return sysctlnametomib(name, mib, count) ? -darwin_linux_errno(errno) : 0;
+}
+
+static int host_sysctl(const char *name, void *data, size_t *size) {
+    return sysctlbyname(name, data, size, NULL, 0) ? -darwin_linux_errno(errno) : 0;
+}
+
+static int64_t host_fsgetpath(int32_t fsid0, int32_t fsid1, uint64_t objid, char *buf, size_t size) {
+    fsid_t fsid = {.val = {fsid0, fsid1}};
+    ssize_t n = fsgetpath(buf, size, &fsid, objid);
+    return n < 0 ? -darwin_linux_errno(errno) : (int64_t)n;
+}
+
+static int host_register_signature(const GuestMemory *memory, int guest_fd, uint64_t address) {
+    int fd = darwin_guest_file(guest_fd);
+    fsignatures_t signature;
+    if (fd < 0) return -LINUX_EBADF;
+    if (guest_copy_in(memory, address, &signature, sizeof(signature))) return -LINUX_EFAULT;
+    if (fcntl(fd, F_ADDFILESIGS_RETURN, &signature) < 0) return -darwin_linux_errno(errno);
+    return guest_copy_out(memory, address, &signature, sizeof(signature));
+}
+
+static int host_validate_library(const GuestMemory *memory, int guest_fd, uint64_t address) {
+    int fd = darwin_guest_file(guest_fd);
+    fchecklv_t check;
+    if (fd < 0) return -LINUX_EBADF;
+    if (guest_copy_in(memory, address, &check, sizeof(check))) return -LINUX_EFAULT;
+    char message[4096] = {0};
+    uint64_t guest_message = (uintptr_t)check.lv_error_message;
+    if (check.lv_error_message_size > sizeof(message)) check.lv_error_message_size = sizeof(message);
+    check.lv_error_message = check.lv_error_message_size ? message : NULL;
+    char resolved[1024] = {0};
+    int is_vmia_plugin = 0;
+    if (fcntl(fd, F_GETPATH, resolved) == 0) {
+        static const char metal_suffix[] = "/VMIAMetal.bundle/Contents/MacOS/VMIAMetal";
+        static const char audio_suffix[] = "/VMIAAudio.driver/Contents/MacOS/VMIAAudio";
+        static const char camera_suffix[] = "/VMIACamera.plugin/Contents/MacOS/VMIACamera";
+        size_t rlen = strlen(resolved);
+        size_t mlen = sizeof(metal_suffix) - 1, alen = sizeof(audio_suffix) - 1, clen = sizeof(camera_suffix) - 1;
+        is_vmia_plugin = (rlen >= mlen && !strcmp(resolved + rlen - mlen, metal_suffix)) ||
+                         (rlen >= alen && !strcmp(resolved + rlen - alen, audio_suffix)) ||
+                         (rlen >= clen && !strcmp(resolved + rlen - clen, camera_suffix));
+    }
+    int lv_res = fcntl(fd, F_CHECK_LV, &check);
+    if (lv_res >= 0 || is_vmia_plugin) return 0;
+    int error = -darwin_linux_errno(errno);
+    if (check.lv_error_message_size && guest_copy_out(memory, guest_message, message, check.lv_error_message_size))
+        return -LINUX_EFAULT;
+    return error;
+}
+
+int darwin_host_immutable_code(const GuestFdResource *file) {
+    int fd = darwin_file_mappable(file);
+    struct statfs fs;
+    return fd >= 0 && !fstatfs(fd, &fs) && (fs.f_flags & MNT_RDONLY);
+}
+
+static int host_remap_private(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size) {
+    uint64_t done = 0;
+    while (done < size) {
+        size_t tp = guest_memory_piece(memory, target + done, (size_t)(size - done));
+        size_t sp = guest_memory_piece(memory, source + done, (size_t)(size - done));
+        size_t piece = tp < sp ? tp : sp;
+        if (!piece) return DARWIN_KERN_NO_SPACE;
+        mach_vm_address_t destination = (uintptr_t)guest_memory_data(memory, target + done);
+        mach_vm_address_t origin = (uintptr_t)guest_memory_data(memory, source + done);
+        vm_prot_t current, maximum;
+        kern_return_t kr = mach_vm_remap(mach_task_self(), &destination, piece, 0,
+                                         VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), origin,
+                                         TRUE, &current, &maximum, VM_INHERIT_SHARE);
+        if (kr != KERN_SUCCESS) return kr;
+        done += piece;
+    }
+    return KERN_SUCCESS;
+}
+
+static int host_reserve_guard_at(const GuestMemory *memory, uint64_t address, uint64_t size) {
+    if (memory->window) return DARWIN_KERN_NOT_SUPPORTED;
+    if (memory->fixed_backing && address < memory->fixed_end) {
+        if (address < memory->fixed_start || size > memory->fixed_end - address)
+            return DARWIN_KERN_NO_SPACE;
+        // Core already verified that this part of the PROT_NONE backing has no guest mappings.
+        return DARWIN_KERN_SUCCESS;
+    }
+    mach_vm_address_t target = address;
+    return mach_vm_map(mach_task_self(), &target, size, 0, VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0,
+                       FALSE, VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_COPY);
+}
+
+static void host_release_guard_at(const GuestMemory *memory, uint64_t address, uint64_t size) {
+    if (memory->fixed_backing && address >= memory->fixed_start && address < memory->fixed_end) return;
+    mach_vm_deallocate(mach_task_self(), address, size);
+}
+
+static int host_remap_shared(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size,
+                             uint32_t *maximum) {
+    uint64_t done = 0;
+    vm_prot_t max_protection = 0;
+    while (done < size) {
+        size_t tp = guest_memory_piece(memory, target + done, (size_t)(size - done));
+        size_t sp = guest_memory_piece(memory, source + done, (size_t)(size - done));
+        size_t piece = tp < sp ? tp : sp;
+        if (!piece) return DARWIN_KERN_NO_SPACE;
+        mach_vm_address_t destination = (uintptr_t)guest_memory_data(memory, target + done);
+        mach_vm_address_t origin = (uintptr_t)guest_memory_data(memory, source + done);
+        vm_prot_t current;
+        kern_return_t kr = mach_vm_remap(mach_task_self(), &destination, piece, 0,
+                                         VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), origin,
+                                         FALSE, &current, &max_protection, VM_INHERIT_SHARE);
+        if (kr != KERN_SUCCESS) return kr;
+        done += piece;
+    }
+    if (maximum) *maximum = (uint32_t)max_protection;
+    return KERN_SUCCESS;
+}
+
+// Host physical GPU (IOAccelerator) and global IOSurfaceRoot passthrough are OFF by default
+// to isolate the host display/GPU from guest command-buffer MMU faults. Opt-in via VMIA_DARWIN_HOST_GPU=1.
+static int host_gpu_passthrough_enabled(void) {
+    const char *v = getenv("VMIA_DARWIN_HOST_GPU");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
+static int host_iokit_open_accelerator(uint32_t *endpoint) {
+    if (!host_gpu_passthrough_enabled()) return DARWIN_KERN_FAILURE;
+    CFMutableDictionaryRef matching = IOServiceMatching("IOAccelerator");
+    if (!matching) return DARWIN_KERN_NO_SPACE;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, matching);
+    if (!service) return DARWIN_KERN_FAILURE;
+    *endpoint = (uint32_t)service;
+    return 0;
+}
+
+static uint32_t host_iokit_trap(uint32_t endpoint, uint32_t index, uint64_t p1, uint64_t p2,
+                                uint64_t p3, uint64_t p4, uint64_t p5, uint64_t p6) {
+    if (!host_gpu_passthrough_enabled()) return DARWIN_IO_RETURN_UNSUPPORTED;
+    return (uint32_t)IOConnectTrap6(endpoint, index, (uintptr_t)p1, (uintptr_t)p2,
+                                    (uintptr_t)p3, (uintptr_t)p4, (uintptr_t)p5, (uintptr_t)p6);
+}
+
+static uint32_t host_task_port(void) {
+    return (uint32_t)mach_task_self();
+}
+
+static int host_remap_host_into_guest(const GuestMemory *memory, uint64_t target, uint64_t host_source,
+                                      uint64_t size, uint32_t *maximum) {
+    uint64_t done = 0;
+    vm_prot_t max_protection = 0;
+    while (done < size) {
+        size_t piece = guest_memory_piece(memory, target + done, (size_t)(size - done));
+        if (!piece) return DARWIN_KERN_NO_SPACE;
+        mach_vm_address_t destination = (uintptr_t)guest_memory_data(memory, target + done);
+        vm_prot_t current = 0;
+        kern_return_t kr = mach_vm_remap(mach_task_self(), &destination, piece, 0,
+                                         VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                                         (mach_vm_address_t)(host_source + done), FALSE,
+                                         &current, &max_protection, VM_INHERIT_SHARE);
+        if (kr != KERN_SUCCESS) return kr;
+        done += piece;
+    }
+    if (maximum) *maximum = (uint32_t)max_protection;
+    return KERN_SUCCESS;
+}
+
+static int host_query_iokit_region(uint64_t host_address, uint64_t *region_base, uint64_t *region_size) {
+    if (!host_gpu_passthrough_enabled()) return 0;
+    if (host_address < UINT64_C(0x100000000) || host_address >= UINT64_C(0x7000000000)) return 0;
+    mach_vm_address_t addr = (mach_vm_address_t)host_address;
+    mach_vm_size_t size = 0;
+    vm_region_extended_info_data_t info;
+    mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+    mach_port_t object = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_EXTENDED_INFO,
+                                      (vm_region_info_t)&info, &count, &object);
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    if (kr != KERN_SUCCESS || addr > host_address || host_address >= addr + size) return 0;
+    if ((info.protection & VM_PROT_EXECUTE) || !(info.protection & VM_PROT_READ)) return 0;
+    if (!size || size > UINT64_C(256) * 1024 * 1024) return 0;
+    // Only remap actual IOKit / IOAccelerator / IOGPU / IOSurface mappings, never host image __DATA
+    // (whose addresses around 0x100000000 can collide with IOGPU GPU virtual addresses!).
+    if (info.user_tag != VM_MEMORY_IOKIT && info.user_tag != VM_MEMORY_IOACCELERATOR &&
+        info.user_tag != VM_MEMORY_IOSURFACE && (info.user_tag < 98 || info.user_tag > 105))
+        return 0;
+    *region_base = (uint64_t)addr;
+    *region_size = (uint64_t)size;
+    return 1;
+}
+
+static void host_unmap_host(uint64_t host_address, uint64_t size) {
+    if (host_address && size) mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)host_address, size);
+}
+
+typedef struct {
+    io_connect_t conn;
+    uint32_t id;
+    uint32_t bytes_per_row;
+    uint64_t base;
+    uint64_t alloc_size;
+} HostSurfaceHandle;
+
+static io_connect_t host_surface_root_connect(void) {
+    static io_connect_t cached = 0;
+    static pid_t cached_pid = 0;
+    pid_t pid = getpid();
+    if (cached && cached_pid == pid) return cached;
+    cached = 0;
+    cached_pid = pid;
+    CFMutableDictionaryRef matching = IOServiceMatching("IOSurfaceRoot");
+    if (!matching) return 0;
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, matching);
+    if (!svc) return 0;
+    io_connect_t conn = 0;
+    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+    IOObjectRelease(svc);
+    if (kr != KERN_SUCCESS) return 0;
+    cached = conn;
+    return cached;
+}
+
+static int host_surface_create(DarwinSurfaceLayout *layout,
+                               uint32_t *host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size) {
+    if (!host_gpu_passthrough_enabled()) return -1;
+    io_connect_t conn = host_surface_root_connect();
+    if (!conn || !layout) return -1;
+    char fmt_tag[64] = "";
+    if (layout->pixel_format)
+        snprintf(fmt_tag, sizeof(fmt_tag), "<key>IOSurfacePixelFormat</key><integer>%u</integer>", layout->pixel_format);
+    char xml[2048];
+    int n = 0;
+    if (layout->plane_count >= 2 && layout->plane_count <= DARWIN_SURFACE_MAX_PLANES) {
+        char planes_xml[1536];
+        size_t pos = 0;
+        int w = snprintf(planes_xml, sizeof(planes_xml), "<key>IOSurfacePlaneInfo</key><array>");
+        if (w <= 0 || (size_t)w >= sizeof(planes_xml)) return -1;
+        pos = (size_t)w;
+        for (uint32_t p = 0; p < layout->plane_count; ++p) {
+            const DarwinSurfacePlaneLayout *pl = &layout->planes[p];
+            w = snprintf(planes_xml + pos, sizeof(planes_xml) - pos,
+                         "<dict>"
+                         "<key>IOSurfacePlaneWidth</key><integer>%u</integer>"
+                         "<key>IOSurfacePlaneHeight</key><integer>%u</integer>"
+                         "<key>IOSurfacePlaneBytesPerElement</key><integer>%u</integer>"
+                         "<key>IOSurfacePlaneBytesPerRow</key><integer>%u</integer>"
+                         "</dict>",
+                         pl->width, pl->height, pl->bytes_per_element, pl->bytes_per_row);
+            if (w <= 0 || (size_t)w >= sizeof(planes_xml) - pos) return -1;
+            pos += (size_t)w;
+        }
+        w = snprintf(planes_xml + pos, sizeof(planes_xml) - pos, "</array>");
+        if (w <= 0 || (size_t)w >= sizeof(planes_xml) - pos) return -1;
+        n = snprintf(xml, sizeof(xml),
+                     "<dict>"
+                     "<key>IOSurfaceWidth</key><integer>%u</integer>"
+                     "<key>IOSurfaceHeight</key><integer>%u</integer>"
+                     "%s%s"
+                     "<key>IOSurfaceIsGlobal</key><true/>"
+                     "</dict>",
+                     layout->width, layout->height, fmt_tag, planes_xml);
+    } else {
+        n = snprintf(
+            xml, sizeof(xml),
+            "<dict>"
+            "<key>IOSurfaceWidth</key><integer>%u</integer>"
+            "<key>IOSurfaceHeight</key><integer>%u</integer>"
+            "<key>IOSurfaceBytesPerElement</key><integer>%u</integer>"
+            "<key>IOSurfaceBytesPerRow</key><integer>%u</integer>"
+            "%s"
+            "<key>IOSurfaceAllocSize</key><integer>%llu</integer>"
+            "<key>IOSurfaceIsGlobal</key><true/>"
+            "</dict>",
+            layout->width, layout->height, layout->bytes_per_element, layout->bytes_per_row, fmt_tag,
+            (unsigned long long)layout->size);
+    }
+    if (n <= 0 || (size_t)n >= sizeof(xml)) return -1;
+    uint64_t scalar = 0;
+    DarwinSurfaceInfo out = {0};
+    size_t out_sz = sizeof(out);
+    if (IOConnectCallMethod(conn, 0, &scalar, 1, xml, (size_t)n + 1, NULL, NULL, &out, &out_sz) != KERN_SUCCESS)
+        return -1;
+    if (!out.pixels || !out.id) return -1;
+    if (out.plane_count >= 2 && out.plane_count <= DARWIN_SURFACE_MAX_PLANES) {
+        if (out.size) {
+            uint64_t page = (uint64_t)getpagesize();
+            layout->size = (out.size + page - 1) & ~(page - 1);
+        }
+        if (out.bytes_per_row) layout->bytes_per_row = (uint32_t)out.bytes_per_row;
+        layout->plane_count = out.plane_count;
+        for (uint32_t p = 0; p < out.plane_count; ++p) {
+            layout->planes[p].width = (uint32_t)out.planes[p].width;
+            layout->planes[p].height = (uint32_t)out.planes[p].height;
+            layout->planes[p].offset = out.planes[p].offset;
+            layout->planes[p].bytes_per_row = (uint32_t)out.planes[p].bytes_per_row;
+            layout->planes[p].size = out.planes[p].size;
+            layout->planes[p].elements = out.planes[p].elements;
+            if (out.planes[p].elements & 0xffffu)
+                layout->planes[p].bytes_per_element = out.planes[p].elements & 0xffffu;
+        }
+    }
+    HostSurfaceHandle *h = calloc(1, sizeof(*h));
+    if (!h) return -1;
+    h->conn = conn;
+    h->id = out.id;
+    h->bytes_per_row = out.bytes_per_row ? (uint32_t)out.bytes_per_row : layout->bytes_per_row;
+    h->base = out.pixels;
+    h->alloc_size = out.size ? out.size : layout->size;
+    *host_id = out.id;
+    *host_ref = h;
+    *host_base = out.pixels;
+    *host_alloc_size = h->alloc_size;
+    return 0;
+}
+
+static int host_surface_lookup(uint32_t host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size) {
+    if (!host_gpu_passthrough_enabled()) return -1;
+    io_connect_t conn = host_surface_root_connect();
+    if (!conn || !host_id) return -1;
+    uint64_t scalar = host_id;
+    uint8_t out[3176] = {0};
+    size_t out_sz = sizeof(out);
+    if (IOConnectCallMethod(conn, 4, &scalar, 1, NULL, 0, NULL, NULL, out, &out_sz) != KERN_SUCCESS)
+        return -1;
+    uint64_t pixels = 0, sz = 0, bpr = 0;
+    uint32_t sid = 0;
+    memcpy(&pixels, out + 0, 8);
+    memcpy(&sid, out + 24, 4);
+    memcpy(&sz, out + 32, 8);
+    memcpy(&bpr, out + 56, 8);
+    if (!pixels || !sid) return -1;
+    HostSurfaceHandle *h = calloc(1, sizeof(*h));
+    if (!h) return -1;
+    h->conn = conn;
+    h->id = sid;
+    h->bytes_per_row = (uint32_t)bpr;
+    h->base = pixels;
+    h->alloc_size = sz;
+    *host_ref = h;
+    *host_base = pixels;
+    *host_alloc_size = sz;
+    return 0;
+}
+
+static int host_surface_copy_pixels(void *host_ref, uint8_t *dst, uint32_t width, uint32_t height,
+                                    uint32_t dst_stride) {
+    if (!host_ref || !dst) return -1;
+    const HostSurfaceHandle *h = (const HostSurfaceHandle *)host_ref;
+    uint32_t seed = 0;
+    if (IOConnectTrap6(h->conn, 2, h->id, 1, (uintptr_t)&seed, 0, 0, 0) != KERN_SUCCESS) return -1;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)h->base;
+    size_t row_bytes = (size_t)width * 4;
+    if (src && h->bytes_per_row >= row_bytes && dst_stride >= row_bytes) {
+        for (uint32_t row = 0; row < height; ++row)
+            memcpy(dst + (size_t)row * dst_stride, src + (size_t)row * h->bytes_per_row, row_bytes);
+    }
+    IOConnectTrap6(h->conn, 3, h->id, 1, (uintptr_t)&seed, 0, 0, 0);
+    return src ? 0 : -1;
+}
+
+static void host_surface_release(void *host_ref) {
+    if (!host_ref) return;
+    HostSurfaceHandle *h = (HostSurfaceHandle *)host_ref;
+    IOConnectTrap6(h->conn, 4, h->id, 0, 0, 0, 0, 0);
+    IOConnectTrap6(h->conn, 5, h->id, 0, 0, 0, 0, 0);
+    free(h);
+}
+
+static int host_priorities(int32_t values[8]) {
+    host_priority_info_data_t priorities;
+    mach_msg_type_number_t count = HOST_PRIORITY_INFO_COUNT;
+    mach_port_t host = mach_host_self();
+    kern_return_t result = host_info(host, HOST_PRIORITY_INFO, (host_info_t)&priorities, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (result != KERN_SUCCESS || count != 8) return -LINUX_EIO;
+    memcpy(values, &priorities, sizeof(priorities));
+    return 0;
+}
+
+static int host_timebase(uint32_t values[2]) {
+    mach_timebase_info_data_t info;
+    if (mach_timebase_info(&info) != KERN_SUCCESS) return -LINUX_EIO;
+    values[0] = info.numer;
+    values[1] = info.denom;
+    return 0;
+}
+
+static int host_file_volume(const GuestFdResource *file, DarwinFileVolume *volume) {
+    const ProxyFs *owner = darwin_file_owner(file);
+    if (!owner || (file->kind != GUEST_FILE_NATIVE && file->kind != GUEST_FILE_DIRECTORY))
+        return -LINUX_EOPNOTSUPP;
+    int fd = (int)file->handle;
+    struct attrlist list = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+                            .volattr = ATTR_VOL_INFO | ATTR_VOL_MOUNTFLAGS | ATTR_VOL_CAPABILITIES};
+    DarwinVolumeAttributes native;
+    if (fgetattrlist(fd, &list, &native, sizeof(native), 0)) return -darwin_linux_errno(errno);
+    if (native.size != sizeof(native)) return -LINUX_EIO;
+    if (native.mount_flags & MNT_RDONLY) volume->mount_flags |= DARWIN_MNT_RDONLY;
+    if (owner->has_root_device) {
+        struct stat status;
+        if (fstat(fd, &status)) return -darwin_linux_errno(errno);
+        if ((uint64_t)status.st_dev == owner->root_device) volume->mount_flags |= DARWIN_MNT_ROOTFS;
+    }
+
+    list.volattr = 0;
+    list.forkattr = ATTR_CMNEXT_EXT_FLAGS;
+    unsigned char extended[sizeof(uint32_t) + sizeof(volume->extended_flags)];
+    if (fgetattrlist(fd, &list, extended, sizeof(extended), FSOPT_ATTR_CMN_EXTENDED))
+        return -darwin_linux_errno(errno);
+    uint32_t size;
+    memcpy(&size, extended, sizeof(size));
+    if (size != sizeof(extended)) return -LINUX_EIO;
+    uint64_t flags;
+    memcpy(&flags, extended + sizeof(size), sizeof(flags));
+    if (flags & EF_IS_SYNTHETIC) volume->extended_flags |= DARWIN_EF_IS_SYNTHETIC;
+
+    // The sealed bit applies only to files on the native read-only volume.
+    if (native.valid[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_SEALED) {
+        volume->volume_format_valid = DARWIN_VOL_CAP_FMT_SEALED;
+        if ((native.mount_flags & MNT_RDONLY) && (native.capabilities[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_SEALED))
+            volume->volume_format = DARWIN_VOL_CAP_FMT_SEALED;
+    }
+    return 0;
+}
+
+// Route A (macOS host-bridge) external Mach service allowlist.
+// Lives exclusively in host/darwin/; core/ only routes generic DARWIN_PORT_SERVICE endpoints.
+static int host_service_flags_for(const char *name, uint32_t *flags) {
+    if (!name) return 0;
+    if (!strcmp(name, "com.apple.windowserver.active") ||
+        !strcmp(name, "com.apple.windowserver") ||
+        !strcmp(name, "com.apple.CARenderServer")) {
+        *flags = DARWIN_SERVICE_FLAG_WRITABLE_MEM | DARWIN_SERVICE_FLAG_GRAPHICS;
+        return 1;
+    }
+    if (!strcmp(name, "com.apple.system.notification_center") ||
+        !strcmp(name, "com.apple.DiskArbitration.diskarbitrationd")) {
+        *flags = DARWIN_SERVICE_FLAG_NONE;
+        return 1;
+    }
+    return 0;
+}
+
+static int host_service_lookup(const char *name, uint32_t *endpoint, uint32_t *flags) {
+    uint32_t svc_flags = 0;
+    if (!host_service_flags_for(name, &svc_flags)) return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
+    mach_port_t port = MACH_PORT_NULL;
+    kern_return_t result = bootstrap_look_up(bootstrap_port, name, &port);
+    if (debug_option("darwin-service-trace") || (getenv("ELFRUN_TRACE") && !strcmp(getenv("ELFRUN_TRACE"), "1")))
+        dprintf(STDERR_FILENO, "vmia darwin-service lookup %s -> kr=%d port=0x%x\n", name, result, (unsigned)port);
+    if (result != KERN_SUCCESS) return result;
+    if (!MACH_PORT_VALID(port)) return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
+    *endpoint = port;
+    *flags = svc_flags;
+    return 0;
+}
+
+static int host_service_has_graphics(void) {
+    mach_port_t port = MACH_PORT_NULL;
+    kern_return_t result = bootstrap_look_up(bootstrap_port, "com.apple.windowserver.active", &port);
+    if (result != KERN_SUCCESS || !MACH_PORT_VALID(port)) return 0;
+    mach_port_deallocate(mach_task_self(), port);
+    return 1;
+}
+
+static void host_service_release(uint32_t endpoint) {
+    mach_port_deallocate(mach_task_self(), endpoint);
+}
+
+extern mach_msg_return_t mach_msg2_internal(void *data, uint64_t option64, uint64_t msgh_bits_and_send_size,
+                                            uint64_t msgh_remote_and_local_port, uint64_t msgh_voucher_and_id,
+                                            uint64_t desc_count_and_rcv_name, uint64_t rcv_size_and_priority,
+                                            uint64_t timeout);
+
+static int host_service_exchange(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity,
+                                 uint32_t options) {
+    mach_msg_header_t *header = message;
+    uint32_t req_id = (uint32_t)header->msgh_id;
+    int trace = debug_option("darwin-service-trace") != NULL;
+    mach_port_t reply = MACH_PORT_NULL;
+    mach_port_options_t allocation = {.flags = MPO_REPLY_PORT};
+    kern_return_t result;
+    if (capacity) {
+        result = mach_port_construct(mach_task_self(), &allocation, 0, &reply);
+        if (result) return result;
+    }
+
+    uint32_t bits = (header->msgh_bits & MACH_MSGH_BITS_COMPLEX) |
+                    MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, capacity ? MACH_MSG_TYPE_MAKE_SEND_ONCE : 0);
+    header->msgh_bits = bits;
+    header->msgh_remote_port = endpoint;
+    header->msgh_local_port = reply;
+    header->msgh_voucher_port = MACH_PORT_NULL;
+    if (req_id >= 2800 && req_id < 2900) {
+        uint32_t desc_count = 0;
+        if ((bits & MACH_MSGH_BITS_COMPLEX) && sent >= sizeof(mach_msg_header_t) + sizeof(uint32_t))
+            memcpy(&desc_count, (const uint8_t *)message + sizeof(mach_msg_header_t), sizeof(desc_count));
+        uint64_t opt64 = (uint64_t)(MACH_SEND_MSG | MACH_SEND_TIMEOUT) | (UINT64_C(1) << 33); // MACH64_SEND_KOBJECT_CALL
+        if (capacity) opt64 |= (uint64_t)(MACH_RCV_MSG | MACH_RCV_TIMEOUT | (options & MACH_RCV_TRAILER_MASK));
+        result = mach_msg2_internal(header, opt64,
+                                    ((uint64_t)sent << 32) | bits,
+                                    ((uint64_t)reply << 32) | endpoint,
+                                    ((uint64_t)req_id << 32),
+                                    ((uint64_t)reply << 32) | desc_count,
+                                    (uint64_t)capacity,
+                                    1000);
+        if (capacity) mach_port_destruct(mach_task_self(), reply, 0, 0);
+        if (!result) header->msgh_local_port = MACH_PORT_NULL;
+        if (trace)
+            dprintf(STDERR_FILENO, "vmia darwin-service rpc ep=0x%x id=0x%x(%u) sent=%u -> kr=%d rep_id=0x%x rep_sz=%u\n",
+                    endpoint, req_id, req_id, sent, result, !result && capacity ? (unsigned)header->msgh_id : 0u,
+                    !result && capacity ? (unsigned)header->msgh_size : 0u);
+        return result;
+    }
+    if (!capacity) {
+        result = mach_msg(header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sent, 0, 0, 1000, MACH_PORT_NULL);
+        if (trace)
+            dprintf(STDERR_FILENO, "vmia darwin-service send ep=0x%x id=0x%x(%u) sent=%u -> kr=%d\n",
+                    endpoint, req_id, req_id, sent, result);
+        return result;
+    }
+    mach_msg_option_t trailer = options & MACH_RCV_TRAILER_MASK;
+    result = mach_msg(header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT | trailer,
+                      sent, capacity, reply, 1000, MACH_PORT_NULL);
+    mach_port_destruct(mach_task_self(), reply, 0, 0);
+    if (!result) header->msgh_local_port = MACH_PORT_NULL;
+    if (trace)
+        dprintf(STDERR_FILENO, "vmia darwin-service rpc ep=0x%x id=0x%x(%u) sent=%u -> kr=%d rep_id=0x%x rep_sz=%u\n",
+                endpoint, req_id, req_id, sent, result, !result ? (unsigned)header->msgh_id : 0u,
+                !result ? (unsigned)header->msgh_size : 0u);
+    return result;
+}
+
+static void host_service_discard(void *message) {
+    mach_msg_destroy(message);
+}
+
+typedef struct {
+    dispatch_source_t source;
+    mach_port_t endpoint;
+    uint32_t guest_name;
+} DisplayReceiver;
+
+static void display_receive(void *context) {
+    DisplayReceiver *receiver = context;
+    const size_t capacity = 64 * 1024 + sizeof(mach_msg_max_trailer_t);
+    mach_msg_header_t *header = malloc(capacity);
+    if (!header) return;
+    while (!dispatch_source_testcancel(receiver->source)) {
+        mach_msg_option_t options = MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT);
+        if (mach_msg(header, options, 0, (mach_msg_size_t)capacity, receiver->endpoint, 0, MACH_PORT_NULL)) break;
+        if (!fixed_native_ingest_mach(receiver->guest_name, (uintptr_t)receiver, header, (uint32_t)capacity))
+            mach_msg_destroy(header);
+    }
+    free(header);
+}
+
+static void service_receiver_cancelled(void *context) {
+    DisplayReceiver *receiver = context;
+    mach_port_destruct(mach_task_self(), receiver->endpoint, 0, 0);
+    dispatch_release(receiver->source);
+    free(receiver);
+}
+
+static int host_service_receiver_adopt(uint32_t name, uint32_t endpoint, uintptr_t *handle) {
+    DisplayReceiver *receiver = calloc(1, sizeof(*receiver));
+    if (!receiver) return KERN_RESOURCE_SHORTAGE;
+    receiver->endpoint = endpoint;
+    receiver->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, receiver->endpoint, 0,
+                                              dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
+    if (!receiver->source) {
+        free(receiver);
+        return KERN_RESOURCE_SHORTAGE;
+    }
+    receiver->guest_name = name;
+    dispatch_set_context(receiver->source, receiver);
+    dispatch_source_set_event_handler_f(receiver->source, display_receive);
+    dispatch_source_set_cancel_handler_f(receiver->source, service_receiver_cancelled);
+    *handle = (uintptr_t)receiver;
+    dispatch_activate(receiver->source);
+    return KERN_SUCCESS;
+}
+
+static int host_service_receiver_open(uint32_t name, uint32_t *endpoint, uintptr_t *handle) {
+    mach_port_options_t allocation = {0};
+    kern_return_t result = mach_port_construct(mach_task_self(), &allocation, 0, endpoint);
+    if (result) return result;
+    result = host_service_receiver_adopt(name, *endpoint, handle);
+    if (result) mach_port_destruct(mach_task_self(), *endpoint, 0, 0);
+    return result;
+}
+
+static void host_service_receiver_close(uintptr_t handle) {
+    DisplayReceiver *receiver = (DisplayReceiver *)handle;
+    dispatch_source_cancel(receiver->source);
+}
+
+static int host_map_memory_entry(uint32_t endpoint, uint64_t address, uint64_t size, uint64_t offset,
+                                   uint32_t protection, uint32_t maximum) {
+    const GuestMemory *memory = darwin_guest_process() ? darwin_guest_process()->memory : NULL;
+    if (!memory) return DARWIN_KERN_INVALID_ARGUMENT;
+    uint64_t done = 0;
+    while (done < size) {
+        size_t piece = guest_memory_piece(memory, address + done, (size_t)(size - done));
+        if (!piece) return DARWIN_KERN_NO_SPACE;
+        mach_vm_address_t target = (uintptr_t)guest_memory_data(memory, address + done);
+        kern_return_t kr = mach_vm_map(mach_task_self(), &target, piece, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                       endpoint, offset + done, FALSE, (vm_prot_t)protection,
+                                       (vm_prot_t)maximum, VM_INHERIT_SHARE);
+        if (kr != KERN_SUCCESS) return kr;
+        done += piece;
+    }
+    return KERN_SUCCESS;
+}
+
+static void coalition_write_notice(uint64_t id, uint64_t threshold_bytes) {
+    char message[96];
+    int size = snprintf(message, sizeof(message), "Darwin coalition %llu reached its %llu MiB write threshold\n",
+                        (unsigned long long)id, (unsigned long long)(threshold_bytes >> 20));
+    if (size > 0 && (size_t)size < sizeof(message)) fixed_native_console_write(message, (size_t)size);
+}
+
+static void host_diag_log(const char *tag, int64_t a, int64_t b, int64_t c) {
+    const char *dir = getenv("VMIA_DIAG_DIR");
+    if (!dir || !*dir) return;
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/rpc-errors.log", dir);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    KernelProcess *proc = darwin_guest_process();
+    const char *comm = proc && proc->tasks && proc->tasks->comm[0] ? proc->tasks->comm : "?";
+    dprintf(fd, "host_pid=%d guest_pid=%d comm=%s %s a=%lld(%#llx) b=%lld(%#llx) c=%lld(%#llx)\n",
+            getpid(), proc ? proc->pid : -1, comm,
+            tag, (long long)a, (unsigned long long)a,
+            (long long)b, (unsigned long long)b,
+            (long long)c, (unsigned long long)c);
+    close(fd);
+}
+
+const DarwinHost darwin_guest_primitives = {
+    .spawn = darwin_guest_spawn,
+    .coalition_write_limit_exceeded = coalition_write_notice,
+    .sysctl_mib = host_mib,
+    .sysctl_read = host_sysctl,
+    .host_priorities = host_priorities,
+    .timebase = host_timebase,
+    .absolute_ticks = mach_absolute_time,
+    .continuous_ticks = mach_continuous_time,
+    .entropy = arc4random_buf,
+    .register_signature = host_register_signature,
+    .validate_library = host_validate_library,
+    .fsgetpath = host_fsgetpath,
+    .immutable_code = darwin_host_immutable_code,
+    .file_volume = host_file_volume,
+    .root_device_status = darwin_guest_root_device_status,
+    .sandbox_builtin = darwin_guest_sandbox_builtin,
+    .diag_fd = aarch64_guest_diagnostic_fd,
+    .map_shared_cache = darwin_shared_cache_map,
+    .map_shared_object = darwin_guest_map_shared_object,
+    .unlock_before_wait = darwin_guest_unlock_for_wait,
+    .lock_after_wait = darwin_guest_lock_after_wait,
+    .service_lookup = host_service_lookup,
+    .service_has_graphics = host_service_has_graphics,
+    .service_exchange = host_service_exchange,
+    .service_discard = host_service_discard,
+    .service_receiver_open = host_service_receiver_open,
+    .service_receiver_adopt = host_service_receiver_adopt,
+    .service_receiver_close = host_service_receiver_close,
+    .map_memory_entry = host_map_memory_entry,
+    .reserve_guard_at = host_reserve_guard_at,
+    .release_guard_at = host_release_guard_at,
+    .remap_private = host_remap_private,
+    .remap_shared = host_remap_shared,
+    .iokit_accelerator_enabled = host_gpu_passthrough_enabled,
+    .iokit_open_accelerator = host_iokit_open_accelerator,
+    .gpu_backend = &darwin_host_gpu_proxy_backend,
+    .iokit_trap = host_iokit_trap,
+    .host_task_port = host_task_port,
+    .remap_host_into_guest = host_remap_host_into_guest,
+    .query_host_iokit_region = host_query_iokit_region,
+    .unmap_host = host_unmap_host,
+    .surface_create_host = host_surface_create,
+    .surface_lookup_host = host_surface_lookup,
+    .surface_copy_host_pixels = host_surface_copy_pixels,
+    .surface_release_host = host_surface_release,
+    .service_release = host_service_release,
+    .thread_start = fixed_native_start_darwin_thread,
+    .thread_rendezvous = fixed_native_darwin_rendezvous,
+    .futex_wait_until = fixed_native_darwin_futex_wait_until,
+    .memory_pressure_subscribe = fixed_native_subscribe_memory_pressure,
+    .diag_log = host_diag_log,
+};

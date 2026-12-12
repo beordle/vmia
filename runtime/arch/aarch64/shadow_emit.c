@@ -6,7 +6,6 @@
 #include <string.h>
 
 enum {
-    FN_LOW_WINDOW = UINT64_C(1) << 32,
     FN_MAX_STUBS = FN_CODE_WORDS + 1,
     FN_NOP = 0xd503201fu,
     FN_BR_X26 = 0xd61f0340u,
@@ -88,8 +87,8 @@ typedef struct {
     uintptr_t bank_base;
     uintptr_t shadow_base;
     uintptr_t fixed_bias;
-    int redirect_low_window;
     int darwin_syscalls;
+    unsigned fixed_window_bits, fixed_window_tail_bits;
     int immutable;
     int ahead_of_time; // AArch64TranslateRequest.ahead_of_time
     int window;        // AArch64TranslateRequest.window
@@ -309,15 +308,31 @@ static void emit_wrapped_plain(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
     emit_vreg_epilogue(c, &wrap);
 }
 
+// Produce zero if address is in the redirected window, without changing NZCV.
+// Ignore the AArch64 TBI top byte [63:56] via UBFX (imms=55) so tagged pointers
+// into the low window (e.g. Objective-C/xzone_malloc pointers with bit 63 set)
+// still take the fixed_bias redirect.
+static void emit_window_test(EmitCtx *c, unsigned result, unsigned address) {
+    unsigned shift = c->fixed_window_bits;
+    unsigned tail = c->fixed_window_tail_bits;
+    if (tail) {
+        emit(c, 0xd340dc00u | (tail << 16) | (address << 5) | result); // ubfx bits [55:tail]
+        emit(c, 0x91000400u | (result << 5) | result); // add #1 to exclude the top chunk
+        address = result;
+        shift -= tail;
+    }
+    emit(c, 0xd340dc00u | (shift << 16) | (address << 5) | result); // ubfx bits [55:shift]
+}
+
 static void emit_mem_redirect(EmitCtx *c, uint32_t insn, unsigned rn, int writeback) {
-    if (!c->redirect_low_window) {
+    if (!c->fixed_window_bits) {
         emit(c, insn);
         return;
     }
     uint32_t low_insn = (insn & ~(31u << 5)) | (26u << 5);
     // The memory base value 31 denotes SP. LSR's register 31 denotes ZR.
     if (rn == 31) emit(c, 0x910003fau); // mov x26, sp
-    emit(c, 0xd360fc00u | ((rn == 31 ? 26u : rn) << 5) | 26u); // lsr x26, x<base>, #32
+    emit_window_test(c, 26, rn == 31 ? 26u : rn);
     uint32_t cbz_idx = (uint32_t)c->len;
     emit(c, FN_NOP); // Patched to `cbz x26, Llow_stub`
     emit(c, insn);   // High-address fast path (straight-line)
@@ -345,8 +360,27 @@ static void emit_wrapped_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, uns
     emit_vreg_epilogue(c, &wrap);
 }
 
+static int64_t emit_window_base(EmitCtx *c, unsigned base, int64_t disp);
+
+// Translate the effective guest address in x26 into a host address in x26,
+// unified across chunked/linear GuestWindow and legacy fixed_window_bits modes.
+static void emit_effective_address_redirect(EmitCtx *c, uint32_t avoid) {
+    unsigned tmp = 9;
+    while ((avoid & (1u << tmp)) || tmp == 26 || tmp == 27 || tmp == 28) ++tmp;
+    emit(c, str_x28(tmp, FN_SCRATCH3));
+    if (c->window != AARCH64_WINDOW_NONE) {
+        emit(c, mov_reg64(tmp, 26));
+        (void)emit_window_base(c, tmp, 0);
+    } else {
+        emit_window_test(c, tmp, 26);
+        emit(c, 0xb5000040u | tmp); // cbnz past the bias
+        emit(c, 0x8b1b035au);      // add x26, x26, x27
+    }
+    emit(c, ldr_x28(tmp, FN_SCRATCH3));
+}
+
 static void emit_reg_offset_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
-    if (!c->redirect_low_window) {
+    if (!c->fixed_window_bits) {
         emit_wrapped_plain(c, insn, plan);
         return;
     }
@@ -365,21 +399,48 @@ static void emit_reg_offset_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan) 
     unsigned shift = s_bit ? scale : 0u;
 
     uint32_t avoid = (n > 0 ? wrap.used_mask : 0u) | (1u << rn) | (1u << rm) | (vec ? 0u : (1u << rt));
-    unsigned tmp = 9;
-    for (unsigned cand = 9; cand <= 15; ++cand) {
-        if (!(avoid & (1u << cand))) { tmp = cand; break; }
-    }
-
     if (n > 0) emit_vreg_prologue(c, &wrap);
     emit(c, 0x8b200000u | (rm << 16) | (option << 13) | (shift << 10) | (rn << 5) | 26u);
-    emit(c, str_x28(tmp, FN_SCRATCH3));
-    emit(c, 0xd360ff40u | tmp);
-    emit(c, 0xb5000040u | tmp);
-    emit(c, 0x8b1b035au);
-    emit(c, ldr_x28(tmp, FN_SCRATCH3));
+    emit_effective_address_redirect(c, avoid);
     uint32_t uimm0 = (rw & 0xc4c0001fu) | 0x39000000u | (26u << 5);
     emit(c, uimm0);
     if (n > 0) emit_vreg_epilogue(c, &wrap);
+}
+
+static void plan_add(RegPlan *p, unsigned shift, unsigned reg, unsigned access) {
+    if (reg == 31 || !access) return;
+    p->fields[p->count++] = (RegField){shift, reg, access};
+}
+
+static void emit_authenticated_load(EmitCtx *c, uint32_t insn, unsigned rn, unsigned rt) {
+    // When writeback overlaps the destination, ARM permits suppressing writeback.
+    int writeback = (insn & 0x800u) && rn != rt;
+    RegPlan plan = {0};
+    plan_add(&plan, 5, rn, writeback ? RU_RW : RU_READ);
+    plan_add(&plan, 0, rt, RU_WRITE);
+    if ((!c->fixed_window_bits && c->window == AARCH64_WINDOW_NONE) || rn == 31) {
+        emit_wrapped_plain(c, insn, &plan);
+        return;
+    }
+    VregWrap wrap;
+    prepare_vreg_wrap(&plan, &wrap);
+    uint32_t rewritten = rewrite_vregs(insn, &plan, &wrap);
+    rn = (rewritten >> 5) & 31u;
+    rt = rewritten & 31u;
+    // Authentication and writeback use the guest address. Only the memory access uses host translation.
+    emit_vreg_prologue(c, &wrap);
+    emit(c, mov_reg64(26, rn));
+    emit(c, 0xdac13bfau | ((insn >> 13) & 0x400u)); // AUTDZA/AUTDZB x26
+    unsigned immediate = ((insn >> 13) & 0x200u) | ((insn >> 12) & 0x1ffu);
+    int64_t offset = sign_ext(immediate, 10) * 8;
+    if (offset == -4096) emit(c, 0xd140075au); // sub x26, x26, #1, lsl #12
+    else if (offset < 0) emit(c, 0xd100035au | ((uint32_t)-offset << 10));
+    else if (offset) emit(c, 0x9100035au | ((uint32_t)offset << 10));
+    if (writeback) emit(c, str_x28(26, FN_SCRATCH2));
+    emit_effective_address_redirect(c, wrap.used_mask | (1u << rn) | (1u << rt));
+    emit(c, 0xf9400340u | rt); // ldr Xt, [x26]
+    if (writeback) emit(c, ldr_x28(rn, FN_SCRATCH2));
+    emit_vreg_epilogue(c, &wrap);
 }
 
 static void patch(EmitCtx *c, size_t at, uint32_t insn) {
@@ -727,6 +788,40 @@ static void add_site(EmitCtx *c, int kind, uint64_t pc, TargetSrc target, uint64
     emit(c, FN_NOP); // a branch to the stub (emit_site_stubs)
 }
 
+// Apple arm64e uses authenticated branches to guest addresses. Authenticate with the host CPU,
+// then give the resulting guest PC to the usual shadow lookup. The signed guest register is
+// untouched, including LR on RETAA/RETAB.
+static int emit_authenticated_branch(EmitCtx *c, uint32_t insn, uint64_t pc) {
+    int ret = (insn & ~0x400u) == 0xd65f0bffu;
+    int zero = (insn & 0xffdff81fu) == 0xd61f081fu;
+    int reg = (insn & 0xffdff800u) == 0xd71f0800u;
+    if (!ret && !zero && !reg) return 0;
+    unsigned target = ret ? 30u : (insn >> 5) & 31u;
+    unsigned modifier = ret ? 31u : insn & 31u;
+    uint32_t key = insn & 0x400u;
+    if (target == 31) return 0;
+    int target_slot = vreg_slot(target);
+    if (target_slot >= 0) emit(c, ldr_x28(26, (unsigned)target_slot * 8));
+    else emit(c, mov_reg64(26, target));
+
+    if (zero) {
+        emit(c, 0xdac133fau | key); // AUTIZA/AUTIZB x26
+    } else {
+        int modifier_slot = vreg_slot(modifier);
+        if (modifier_slot >= 0) {
+            emit(c, str_x28(16, FN_SCRATCH2));
+            emit(c, ldr_x28(16, (unsigned)modifier_slot * 8));
+            modifier = 16;
+        }
+        emit(c, 0xdac1101au | key | (modifier << 5)); // AUTIA/AUTIB x26, Xn|SP
+        if (modifier_slot >= 0) emit(c, ldr_x28(16, FN_SCRATCH2));
+    }
+    emit(c, str_x28(26, FN_BRANCH_TARGET));
+    int kind = ret ? SITE_RET : ((insn & 0x200000u) ? SITE_BLR : SITE_BR);
+    add_site(c, kind, pc, (TargetSrc){.slot = FN_BRANCH_TARGET}, 0);
+    return 1;
+}
+
 static void emit_trap_insn(EmitCtx *c, uint64_t guest_pc, uint64_t kind) {
     add_site(c, SITE_TRAP, guest_pc, (TargetSrc){.slot = -1}, kind);
 }
@@ -894,9 +989,10 @@ static void emit_barrier(EmitCtx *c, uint32_t insn, uint64_t pc, int is_isb) {
 // memory tags, SVE and SME, which access memory the translator does not rewrite.
 //
 // AARCH64_WINDOW_CHUNKED: x27 holds the delta table (arch/window.h), and an access adds the delta
-// of its address's chunk, which it reads from the table with the address's 32 bits from bit
-// window_shift up; the reverse table below it gives SP's guest address. The guest address is
-// computed in x26 only to find the chunk, and the access keeps its own offset:
+// of its address's chunk. The table index takes up to 32 bits starting at window_shift,
+// excluding the top-byte tag. The reverse table below it gives SP's guest address. The guest
+// address is computed in x26 only to find the chunk, and the access keeps its own offset
+// (examples below use a shift at most 24):
 //
 //      ldr  x0, [x1]               ubfx x26, x1, #shift, #32
 //                                  ldr  x26, [x27, x26, lsl #3]
@@ -944,7 +1040,8 @@ static uint32_t window_reg_offset(const EmitCtx *c, uint32_t insn, unsigned inde
 
 // x<dst> = the delta of the chunk of guest address x<reg>, from the table at x27 (chunked).
 static void emit_chunk_delta(EmitCtx *c, unsigned dst, unsigned reg) {
-    emit(c, ubfx64(dst, reg, c->window_shift, 32));
+    unsigned shift = c->window_shift, width = AARCH64_TBI_ADDRESS_BITS - shift;
+    emit(c, ubfx64(dst, reg, shift, width < 32 ? width : 32));
     emit(c, 0xf8607800u | dst << 16 | 27u << 5 | dst); // ldr x<dst>, [x27, x<dst>, lsl #3]
 }
 
@@ -1243,13 +1340,13 @@ static void emit_lse(EmitCtx *c, uint32_t insn) {
         emit(c, 0xd53b4200u | flags); // mrs flags, nzcv
     }
 
-    // x26 = the address, redirected as every other access below 4 GiB.
+    // x26 = the address, redirected as every other access in the fixed window.
     int slot = vreg_slot(rn);
     if (rn == 31) emit(c, 0x910003fau); // mov x26, sp
     else if (slot >= 0) emit(c, ldr_x28(26, (unsigned)slot * 8));
     else emit(c, mov_reg64(26, rn));
-    if (c->redirect_low_window && rn != 31) {
-        emit(c, 0xd360ff40u | status); // lsr status, x26, #32
+    if (c->fixed_window_bits && rn != 31) {
+        emit_window_test(c, status, 26);
         emit(c, 0xb5000040u | status); // cbnz status, 1f
         emit(c, 0x8b1b035au);          // add x26, x26, x27
     }
@@ -1350,7 +1447,9 @@ static void emit_literal(EmitCtx *c, const AArch64Decoded *d) {
     unsigned vec = (insn >> 26) & 1u;
     unsigned opc = insn >> 30;
     uint64_t gaddr = d->address;
-    uint64_t haddr = (c->redirect_low_window && gaddr < FN_LOW_WINDOW) ? (gaddr + c->fixed_bias) : gaddr;
+    uint64_t window = c->fixed_window_bits ? UINT64_C(1) << c->fixed_window_bits : 0;
+    if (c->fixed_window_tail_bits) window -= UINT64_C(1) << c->fixed_window_tail_bits;
+    int redirect_lit = c->fixed_window_bits && gaddr < window;
     static const uint32_t lit_ldr[2][4] = {
         {0xb9400000u, 0xf9400000u, 0xb9800000u, 0},
         {0xbd400000u, 0xfd400000u, 0x3dc00000u, 0},
@@ -1377,7 +1476,8 @@ static void emit_literal(EmitCtx *c, const AArch64Decoded *d) {
         }
         return;
     }
-    emit_mov_imm64(c, 26, haddr);
+    emit_mov_imm64(c, 26, gaddr);
+    if (redirect_lit) emit(c, add_x26(26, 27));
     if (!vec) {
         int slot = vreg_slot(rd);
         if (slot >= 0) {
@@ -1394,9 +1494,9 @@ static void emit_dc_zva(EmitCtx *c, unsigned rd) {
     if (slot >= 0) emit(c, ldr_x28(26, (unsigned)slot * 8));
     else if (rd == 31) emit_mov_imm64(c, 26, 0);
     else emit(c, mov_reg64(26, rd));
-    if (c->redirect_low_window) {
+    if (c->fixed_window_bits) {
         emit(c, str_x28(9, FN_SCRATCH3));
-        emit(c, 0xd360ff49u);
+        emit_window_test(c, 9, 26);
         emit(c, 0xb5000049u);
         emit(c, 0x8b1b035au);
         emit(c, ldr_x28(9, FN_SCRATCH3));
@@ -1413,38 +1513,6 @@ static void emit_dc_zva(EmitCtx *c, unsigned rd) {
 }
 
 // The translation of one guest instruction, as the front end (decode.h) classified it.
-// Apple arm64e uses authenticated branches to guest addresses. Authenticate with the host CPU,
-// then give the resulting guest PC to the usual shadow lookup.
-static int emit_authenticated_branch(EmitCtx *c, uint32_t insn, uint64_t pc) {
-    int ret = (insn & ~0x400u) == 0xd65f0bffu;
-    int zero = (insn & 0xffdff81fu) == 0xd61f081fu;
-    int reg = (insn & 0xffdff800u) == 0xd71f0800u;
-    if (!ret && !zero && !reg) return 0;
-    unsigned target = ret ? 30u : (insn >> 5) & 31u;
-    unsigned modifier = ret ? 31u : insn & 31u;
-    uint32_t key = insn & 0x400u;
-    if (target == 31) return 0;
-    int target_slot = vreg_slot(target);
-    if (target_slot >= 0) emit(c, ldr_x28(26, (unsigned)target_slot * 8));
-    else emit(c, mov_reg64(26, target));
-    if (zero) {
-        emit(c, 0xdac133fau | key); // AUTIZA/AUTIZB x26
-    } else {
-        int modifier_slot = vreg_slot(modifier);
-        if (modifier_slot >= 0) {
-            emit(c, str_x28(16, FN_SCRATCH2));
-            emit(c, ldr_x28(16, (unsigned)modifier_slot * 8));
-            modifier = 16;
-        }
-        emit(c, 0xdac1101au | key | (modifier << 5)); // AUTIA/AUTIB x26, Xn|SP
-        if (modifier_slot >= 0) emit(c, ldr_x28(16, FN_SCRATCH2));
-    }
-    emit(c, str_x28(26, FN_BRANCH_TARGET));
-    int kind = ret ? SITE_RET : ((insn & 0x200000u) ? SITE_BLR : SITE_BR);
-    add_site(c, kind, pc, (TargetSrc){.slot = FN_BRANCH_TARGET}, 0);
-    return 1;
-}
-
 static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
     if (c->single_step) {
         if (pc == c->single_step_pc + 4) {
@@ -1463,53 +1531,86 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             }
         }
     }
-    if (c->darwin_syscalls) {
-        if (emit_authenticated_branch(c, insn, pc)) return;
-        if (insn == 0xd4001001u) {
-            add_site(c, SITE_SVC, pc, (TargetSrc){.slot = -1}, 0);
+    {
+        unsigned raw_rd = insn & 31u, raw_rn = (insn >> 5) & 31u;
+        if (c->darwin_syscalls && emit_authenticated_branch(c, insn, pc)) return;
+        if ((insn & 0xff200400u) == 0xf8200400u) {
+            emit_authenticated_load(c, insn, raw_rn, raw_rd);
             return;
         }
-        if ((insn & 0xffc00000u) == 0xd5000000u) {
+        if ((insn & 0xffff8000u) == 0xdac10000u) {
+            // PAC, AUT and XPAC modify their destination's existing pointer.
+            RegPlan plan = {0};
+            plan_add(&plan, 0, raw_rd, RU_RW);
+            plan_add(&plan, 5, raw_rn, RU_READ);
+            emit_wrapped_plain(c, insn, &plan);
+            return;
+        }
+        if (c->darwin_syscalls && (insn & 0xffe0001fu) == 0xd4000001u) {
+            if (insn == 0xd4001001u) add_site(c, SITE_SVC, pc, (TargetSrc){.slot = -1}, 0);
+            else emit_trap_insn(c, pc, FN_TRAP_RAW_SVC);
+            return;
+        }
+        if (c->darwin_syscalls && (insn & 0xffc00000u) == 0xd5000000u) {
             uint32_t sysop = insn & ~31u;
-            unsigned rd = insn & 31u;
             if (sysop == 0xd53bd040u) { // MRS Xt, TPIDR_EL0 -> CPU/cluster 0
-                if (rd != 31) {
-                    int slot = vreg_slot(rd);
+                if (raw_rd != 31) {
+                    int slot = vreg_slot(raw_rd);
                     if (slot >= 0) emit(c, str_x28(31, (unsigned)slot * 8));
-                    else emit(c, mov_reg64(rd, 31));
+                    else emit(c, mov_reg64(raw_rd, 31));
                 }
                 return;
             }
             if (sysop == 0xd51bd040u) return; // MSR TPIDR_EL0, Xt -> NOP
             if (sysop == 0xd53bd060u) { // MRS Xt, TPIDRRO_EL0 -> FN_TLS
-                if (rd != 31) {
-                    int slot = vreg_slot(rd);
+                if (raw_rd != 31) {
+                    int slot = vreg_slot(raw_rd);
                     if (slot >= 0) {
                         emit(c, ldr_x28(26, FN_TLS));
                         emit(c, str_x28(26, (unsigned)slot * 8));
                     } else {
-                        emit(c, ldr_x28(rd, FN_TLS));
+                        emit(c, ldr_x28(raw_rd, FN_TLS));
                     }
                 }
                 return;
             }
-        }
-        if ((insn & 0xffff8000u) == 0xdac10000u) {
-            unsigned rd = insn & 31u, rn = (insn >> 5) & 31u;
-            RegPlan plan = {.count = 0};
-            if (rd != 31) plan.fields[plan.count++] = (RegField){0, rd, RU_RW};
-            if (rn != 31) plan.fields[plan.count++] = (RegField){5, rn, RU_READ};
-            emit_wrapped_plain(c, insn, &plan);
-            return;
-        }
-        if ((insn & 0xff200400u) == 0xf8200400u) {
-            unsigned rd = insn & 31u, rn = (insn >> 5) & 31u;
-            int writeback = (insn & 0x800u) && rn != rd;
-            RegPlan plan = {.count = 0};
-            if (rn != 31) plan.fields[plan.count++] = (RegField){5, rn, writeback ? RU_RW : RU_READ};
-            if (rd != 31) plan.fields[plan.count++] = (RegField){0, rd, RU_WRITE};
-            emit_wrapped_plain(c, insn, &plan);
-            return;
+            // Apple Silicon EL0 system registers used by Darwin dyld/libSystem:
+            // S3_4_C15_C10_6 (monotonic timebase) and S3_6_C15_C1_5 (APRR/TPRO).
+            if (sysop == 0xd53cfac0u) {
+                RegPlan plan = {0};
+                plan_add(&plan, 0, raw_rd, RU_WRITE);
+                emit_wrapped_plain(c, insn, &plan);
+                return;
+            }
+            if (sysop == 0xd53ef1a0u) {
+                // Virtualized MRS Xt, S3_6_C15_C1_5 (APRR_EL0): return per-thread guest_aprr
+                // when non-zero, else fall back to host APRR_EL0 so initial reads match host.
+                if (raw_rd != 31) {
+                    emit(c, ldr_x28(26, FN_GUEST_APRR));
+                    emit(c, 0xb5000040u | 26u);        // cbnz x26, +8
+                    emit(c, 0xd53ef1a0u | 26u);        // mrs x26, S3_6_c15_c1_5
+                    int slot = vreg_slot(raw_rd);
+                    if (slot >= 0) emit(c, str_x28(26, (unsigned)slot * 8));
+                    else emit(c, mov_reg64(raw_rd, 26));
+                }
+                return;
+            }
+            if (sysop == 0xd51ef1a0u) {
+                // Virtualized MSR S3_6_C15_C1_5, Xt (APRR_EL0): record in per-thread guest_aprr
+                // without toggling host MAP_JIT execute permission (which backs Shadow's JIT cache).
+                if (raw_rd == 31) {
+                    emit(c, str_x28(31, FN_GUEST_APRR));
+                } else {
+                    int slot = vreg_slot(raw_rd);
+                    if (slot >= 0) {
+                        emit(c, ldr_x28(26, (unsigned)slot * 8));
+                        emit(c, str_x28(26, FN_GUEST_APRR));
+                    } else {
+                        emit(c, str_x28(raw_rd, FN_GUEST_APRR));
+                    }
+                }
+                return;
+            }
         }
     }
     AArch64Decoded d;
@@ -1585,7 +1686,11 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
     case AARCH64_DECODED_BARRIER: emit_barrier(c, insn, pc, d.isb); return;
     case AARCH64_DECODED_READ_TLS: {
         int slot = vreg_slot(rd);
-        if (slot >= 0) {
+        if (c->darwin_syscalls) {
+            // Darwin puts the CPU and cluster numbers in TPIDR_EL0. Both are zero for this guest.
+            if (slot >= 0) emit(c, str_x28(31, (unsigned)slot * 8));
+            else emit(c, mov_reg64(rd, 31));
+        } else if (slot >= 0) {
             emit(c, ldr_x28(26, FN_TLS));
             emit(c, str_x28(26, (unsigned)slot * 8));
         } else {
@@ -1594,6 +1699,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
         return;
     }
     case AARCH64_DECODED_WRITE_TLS: {
+        if (c->darwin_syscalls) return; // guest CPU and cluster remain selected by VMIA
         if (rd == 31) {
             emit(c, str_x28(31, FN_TLS));
             return;
@@ -1745,7 +1851,7 @@ static AArch64OffsetMap save_word_offsets(const uint32_t words[FN_CODE_WORDS]) {
 int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateResult *out) {
     if (req->window < AARCH64_WINDOW_NONE || req->window > AARCH64_WINDOW_CHUNKED ||
         (req->window && req->redirect_low_window) ||
-        (req->window == AARCH64_WINDOW_CHUNKED && (req->window_shift < 12 || req->window_shift > 32)))
+        (req->window == AARCH64_WINDOW_CHUNKED && (req->window_shift < 12 || req->window_shift > 40)))
         return -1;
     size_t cap = FN_MAX_TRANSLATION_WORDS;
     if (req->max_code_bytes && req->max_code_bytes / 4 < cap) cap = req->max_code_bytes / 4;
@@ -1771,7 +1877,9 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .stub_pcs = stub_pcs_tmp, .stub_pc_count = 0,
         .guest_page = req->guest_page, .bank_base = req->bank_base,
         .shadow_base = req->shadow_base, .fixed_bias = req->fixed_bias,
-        .redirect_low_window = req->redirect_low_window, .darwin_syscalls = req->darwin_syscalls, .immutable = req->immutable,
+        .fixed_window_bits = req->redirect_low_window ? (req->fixed_window_bits ? req->fixed_window_bits : 32) : 0,
+        .fixed_window_tail_bits = req->fixed_window_tail_bits, .immutable = req->immutable,
+        .darwin_syscalls = req->darwin_syscalls,
         .ahead_of_time = req->ahead_of_time, .window = req->window, .window_shift = req->window_shift,
         .overflow = 0, .cpu = req->cpu, .isa = req->isa,
         .breakpoints = req->breakpoints, .breakpoint_count = req->breakpoint_count,

@@ -3,6 +3,7 @@
 
 #include "core/fs/mount_space.h"
 #include "core/instance/process_table.h"
+#include "abi/darwin/sandbox.h"
 #include "core/linux_errno.h"
 #include "core/event/park.h"
 #include "core/host_sync.h"
@@ -54,6 +55,7 @@ typedef struct {
     unsigned hangup_count;
     int32_t namespace_members[KERNEL_PID_SLOTS]; // what the end of a namespace's init kills
     unsigned namespace_member_count;
+    int lifecycle;
 } Notices;
 
 // ---- The lock -----------------------------------------------------------------------------------
@@ -119,6 +121,44 @@ void kernel_ptable_unlock_word(_Atomic uint32_t *word) { atomic_store_explicit(w
 static void lock(KernelProcessTable *table) { kernel_ptable_lock_word(table, &table->records->lock); }
 static void unlock(KernelProcessTable *table) { kernel_ptable_unlock_word(&table->records->lock); }
 
+int kernel_ptable_hostname(KernelProcessTable *table, char hostname[KERNEL_HOSTNAME_BYTES], int set) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    if (set) memcpy(table->records->hostname, hostname, KERNEL_HOSTNAME_BYTES);
+    else memcpy(hostname, table->records->hostname, KERNEL_HOSTNAME_BYTES);
+    unlock(table);
+    return 0;
+}
+
+int kernel_ptable_darwin_mempath(KernelProcessTable *table, char mempath[KERNEL_DARWIN_MEMPATH_BYTES], int set) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    if (set) memcpy(table->records->darwin_mempath, mempath, KERNEL_DARWIN_MEMPATH_BYTES);
+    else memcpy(mempath, table->records->darwin_mempath, KERNEL_DARWIN_MEMPATH_BYTES);
+    unlock(table);
+    return 0;
+}
+
+int kernel_ptable_darwin_external_root(KernelProcessTable *table) {
+    if (!table) return 0;
+    lock(table);
+    int external = (table->records->flags & KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT) != 0;
+    unlock(table);
+    return external;
+}
+
+void kernel_ptable_darwin_boot_salt(KernelProcessTable *table, uint64_t salt[2]) {
+    lock(table);
+    uint64_t *shared = table->records->darwin_boot_salt;
+    if (!shared[0] && !shared[1]) {
+        shared[0] = salt[0];
+        shared[1] = salt[1];
+    }
+    salt[0] = shared[0];
+    salt[1] = shared[1];
+    unlock(table);
+}
+
 static void signal_group(KernelProcessTable *table, int32_t pgid, int signal);
 static void detach_tracees(KernelProcessTable *table, Notices *notices, int32_t tracer, int32_t tgid);
 static KernelPtraceRecord *trace_at(KernelPidTable *records, const KernelPidRecord *record);
@@ -169,6 +209,152 @@ static KernelPidRecord *live_process(KernelPidTable *records, int32_t pid) {
                          *record##_after_used = record + used_slots(table_records);                 \
          record < record##_after_used; ++record)                                                    \
         if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_PROCESS)
+
+static KernelDarwinCoalition *find_coalition(KernelPidTable *records, uint64_t id) {
+    if (id)
+        for (size_t i = 0; i < KERNEL_DARWIN_COALITIONS; ++i)
+            if (records->darwin_coalitions[i].id == id) return &records->darwin_coalitions[i];
+    return NULL;
+}
+
+static int coalition_has_members(KernelPidTable *records, const KernelDarwinCoalition *coalition) {
+    FOR_EACH_PROCESS(records, process) {
+        if (process->state != KERNEL_PID_ZOMBIE && process->darwin_coalitions.id[coalition->type] == coalition->id)
+            return 1;
+    }
+    return 0;
+}
+
+int kernel_ptable_create_coalition(KernelProcessTable *table, int32_t pid, unsigned flags, uint64_t *id) {
+    if (!table) return -LINUX_ENOSYS;
+    unsigned type = (flags >> 4) & 15u;
+    if ((flags & ~0xff3u) || type >= KERNEL_DARWIN_COALITION_TYPES) return -LINUX_EINVAL;
+    lock(table);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *owner = live_process(records, pid);
+    int error = owner ? -LINUX_ENOSPC : -LINUX_ESRCH;
+    if (owner && records->last_darwin_coalition != UINT64_MAX) {
+        for (size_t i = 0; i < KERNEL_DARWIN_COALITIONS; ++i) {
+            KernelDarwinCoalition *coalition = &records->darwin_coalitions[i];
+            if (coalition->id) {
+                KernelPidRecord *previous = live_process(records, coalition->owner_pid);
+                if ((previous && previous->identity == coalition->owner) || coalition_has_members(records, coalition))
+                    continue;
+            }
+            *id = ++records->last_darwin_coalition;
+            *coalition = (KernelDarwinCoalition){.id = *id, .owner = owner->identity, .owner_pid = pid,
+                                               .flags = flags, .type = type};
+            error = 0;
+            break;
+        }
+    }
+    unlock(table);
+    return error;
+}
+
+int kernel_ptable_end_coalition(KernelProcessTable *table, int32_t pid, uint64_t id, int reap) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *caller = live_process(records, pid);
+    KernelDarwinCoalition *coalition = find_coalition(records, id);
+    int error = 0;
+    if (!coalition || !caller) error = -LINUX_ESRCH;
+    else if (coalition->owner != caller->identity) error = -LINUX_EPERM;
+    else if (reap) {
+        if (!coalition->terminating || coalition_has_members(records, coalition)) error = -LINUX_EBUSY;
+        else *coalition = (KernelDarwinCoalition){0};
+    } else if (coalition->terminating) error = -LINUX_EALREADY;
+    else coalition->terminating = 1;
+    unlock(table);
+    return error;
+}
+
+int kernel_ptable_name_coalition(KernelProcessTable *table, int32_t pid, uint64_t id, const char *name) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    KernelPidRecord *caller = live_process(table->records, pid);
+    KernelDarwinCoalition *coalition = find_coalition(table->records, id);
+    int error = 0;
+    if (!coalition || !caller) error = -LINUX_ESRCH;
+    else if (coalition->owner != caller->identity) error = -LINUX_EPERM;
+    else if (coalition->type != 1) error = -LINUX_EINVAL; // only a Jetsam coalition has a name
+    else {
+        memset(coalition->name, 0, sizeof(coalition->name));
+        size_t length = strlen(name);
+        if (length >= sizeof(coalition->name)) length = sizeof(coalition->name) - 1;
+        memcpy(coalition->name, name, length);
+    }
+    unlock(table);
+    return error;
+}
+
+#define COALITION_MAX_WRITE_BYTES (UINT64_C(1) << 44)
+
+int kernel_ptable_set_coalition_write_limit(KernelProcessTable *table, int32_t pid, uint64_t id, int64_t mib) {
+    if (!table) return -LINUX_ENOSYS;
+    if (mib < -1 || !mib || mib > (int64_t)(COALITION_MAX_WRITE_BYTES >> 20)) return -LINUX_EINVAL;
+    lock(table);
+    KernelPidRecord *caller = live_process(table->records, pid);
+    KernelDarwinCoalition *coalition = find_coalition(table->records, id);
+    int error = 0;
+    if (!coalition || !caller) error = -LINUX_ESRCH;
+    else if (coalition->owner != caller->identity) error = -LINUX_EPERM;
+    else if (coalition->type != 0) error = -LINUX_EINVAL;
+    else {
+        coalition->write_threshold = mib > 0 ? (uint64_t)mib << 20 : 0;
+        coalition->write_bytes = 0;
+        coalition->write_epoch_ns = kernel_clock_monotonic_ns();
+    }
+    unlock(table);
+    return error;
+}
+
+uint64_t kernel_ptable_charge_coalition_write(KernelProcessTable *table, uint64_t id, uint64_t bytes) {
+    const int64_t day_ns = INT64_C(86400000000000);
+    lock(table);
+    KernelDarwinCoalition *coalition = find_coalition(table->records, id);
+    uint64_t exceeded = 0;
+    if (coalition && coalition->write_threshold) {
+        int64_t now = kernel_clock_monotonic_ns();
+        if (now - coalition->write_epoch_ns >= day_ns) {
+            coalition->write_bytes = 0;
+            coalition->write_epoch_ns = now;
+        }
+        coalition->write_bytes = bytes > UINT64_MAX - coalition->write_bytes ? UINT64_MAX : coalition->write_bytes + bytes;
+        if (coalition->write_bytes >= coalition->write_threshold) {
+            exceeded = coalition->write_threshold;
+            coalition->write_threshold = exceeded <= COALITION_MAX_WRITE_BYTES / 4 ? exceeded * 4 : 0;
+        }
+    }
+    unlock(table);
+    return exceeded;
+}
+
+int kernel_ptable_join_spawn_coalitions(KernelProcessTable *table, int32_t pid,
+                                        const KernelDarwinCoalitionMembership *membership) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *child = live_process(records, pid);
+    KernelPidRecord *parent = child ? live_process(records, child->parent) : NULL;
+    int error = parent ? 0 : -LINUX_ESRCH;
+    for (unsigned type = 0; !error && type < KERNEL_DARWIN_COALITION_TYPES; ++type) {
+        if (!membership->id[type]) continue;
+        const KernelDarwinCoalition *coalition = find_coalition(records, membership->id[type]);
+        if (!coalition || coalition->terminating) error = -LINUX_ESRCH;
+        else if (coalition->owner != parent->identity) error = -LINUX_EPERM;
+        else if (coalition->type != type || membership->role[type] > 3) error = -LINUX_EINVAL;
+    }
+    if (!error)
+        for (unsigned type = 0; type < KERNEL_DARWIN_COALITION_TYPES; ++type) {
+            if (!membership->id[type]) continue;
+            child->darwin_coalitions.id[type] = membership->id[type];
+            child->darwin_coalitions.role[type] = membership->role[type];
+        }
+    unlock(table);
+    return error;
+}
 
 // Linux does not hand out an id that is still some group's or session's.
 static int in_use(KernelPidTable *records, int32_t id) {
@@ -311,6 +497,42 @@ static void ns_files_exit(KernelPidTable *records, int32_t pid) {
     }
 }
 
+static void forget_process_watches(KernelPidTable *records, uint64_t observer) {
+    for (unsigned i = 0; i < records->process_watches_used; ++i) {
+        KernelProcessWatch *watch = &records->process_watches[i];
+        if (watch->observer == observer) *watch = (KernelProcessWatch){0};
+    }
+}
+
+static int publish_process_event(KernelPidTable *records, const KernelPidRecord *target, uint32_t event, int status) {
+    int published = 0;
+    for (unsigned i = 0; i < records->process_watches_used; ++i) {
+        KernelProcessWatch *watch = &records->process_watches[i];
+        if (watch->target != target->identity || (!(watch->interest & event) && event != KERNEL_PROC_EXIT))
+            continue;
+        watch->pending.events |= watch->interest & event;
+        if (event == KERNEL_PROC_EXIT) {
+            watch->pending.ended = 1;
+            watch->pending.status = status;
+        }
+        ++watch->pending.revision;
+        published = 1;
+    }
+    return published;
+}
+
+static void wake_lifecycle(KernelProcessTable *table, int published) {
+    if (published && table->host && table->host->lifecycle) table->host->lifecycle(table->context);
+}
+
+static void drop_darwin_sandbox(KernelPidTable *records, KernelPidRecord *record) {
+    record->darwin_sandbox_permissive = 0;
+    if (record->darwin_sandbox) {
+        --records->darwin_sandbox_policies[record->darwin_sandbox - 1].references;
+        record->darwin_sandbox = 0;
+    }
+}
+
 static void drop_queued(KernelPidTable *records, unsigned slot);
 
 static void release(KernelPidTable *records, KernelPidRecord *record) {
@@ -319,8 +541,12 @@ static void release(KernelPidTable *records, KernelPidRecord *record) {
         records->exits[records->exits_next++ % KERNEL_PID_EXITS] =
             (KernelPidExit){.identity = record->identity, .status = record->status,
                             .pid_namespace = record->pid_namespace};
-    if (record->kind == KERNEL_PID_PROCESS) drop_queued(records, (unsigned)(record - records->records));
-    if (record->kind == KERNEL_PID_PROCESS) ns_files_exit(records, record->id);
+    if (record->kind == KERNEL_PID_PROCESS) {
+        drop_queued(records, (unsigned)(record - records->records));
+        drop_darwin_sandbox(records, record);
+        ns_files_exit(records, record->id);
+        forget_process_watches(records, record->identity);
+    }
     if (record->cred.user_namespace) kernel_userns_release(&records->user_namespaces, record->cred.user_namespace);
     pidns_put(records, record->pid_namespace);
     records->child_signals[record - records->records].info.ssi_signo = 0;
@@ -420,12 +646,15 @@ static KernelPidNotice *wake_parent(KernelPidTable *records, Notices *notices, i
     atomic_fetch_add_explicit(&parent->events, 1, memory_order_release);
     KernelPidNotice *notice = NULL;
     for (unsigned index = 0; index < notices->count; ++index)
-        if (notices->notices[index].pid == parent->id) notice = &notices->notices[index];
-    if (!notice && notices->count < NOTICES) notice = &notices->notices[notices->count++];
-    if (notice) {
-        int64_t child_receiver = notice->child_receiver;
-        *notice = (KernelPidNotice){.pid = parent->id, .host = parent->host, .events = &parent->events,
-                                    .child_receiver = child_receiver};
+        if (notices->notices[index].pid == parent->id) {
+            notice = &notices->notices[index];
+            notice->host = parent->host;
+            notice->events = &parent->events;
+            return notice;
+        }
+    if (notices->count < NOTICES) {
+        notice = &notices->notices[notices->count++];
+        *notice = (KernelPidNotice){.pid = parent->id, .host = parent->host, .events = &parent->events};
     }
     return notice;
 }
@@ -446,18 +675,19 @@ static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t p
     const KernelPidRecord *parent = find_process(records, parent_id);
     uint32_t uid = kernel_userns_from_canonical(&records->user_namespaces, parent->cred.user_namespace,
                                                 KERNEL_UID_MAP, child->cred.uid);
-    notice->signal = child->exit_signal;
+    int sig = child->exit_signal;
     // Stops and continues are always reported with SIGCHLD, whatever the exit signal, and so is
     // anything to a tracer that is not the parent (Linux's exit_notify, ptrace_reparented).
     int job_change = code == CLD_STOPPED || code == CLD_CONTINUED || code == CLD_TRAPPED;
     int tracer = child->parent != parent_id;
-    if (job_change || tracer) notice->signal = LINUX_SIGCHLD;
-    if (notice->signal == LINUX_SIGCHLD &&
+    if (job_change || tracer) sig = LINUX_SIGCHLD;
+    if (sig == LINUX_SIGCHLD &&
         ((parent->sigchld_policy & KERNEL_SIGCHLD_IGNORE) ||
          (job_change && (parent->sigchld_policy & KERNEL_SIGCHLD_NOSTOP)))) {
-        notice->signal = 0;
         return;
     }
+    if (!sig) return;
+    notice->signal = sig;
     notice->info = (LinuxSignalfdSiginfo){
         .ssi_signo = (uint32_t)notice->signal, .ssi_code = code,
         .child_event = notice->signal && notice->signal != LINUX_SIGCHLD,
@@ -484,6 +714,7 @@ static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t p
 // waitable, and their parents' waits look again: a wait never returns a child before the signal
 // its end sent has gone out to the parent.
 static void deliver(KernelProcessTable *table, const Notices *notices) {
+    wake_lifecycle(table, notices->lifecycle);
     // SIGKILL from the kernel, for the processes of a namespace whose init ended.
     const LinuxSignalfdSiginfo kill = {.ssi_signo = 9, .ssi_code = SI_KERNEL_};
     for (unsigned i = 0; i < notices->namespace_member_count; ++i)
@@ -578,12 +809,31 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             .host = host, .host_thread = host_thread, .start_ns = (uint64_t)kernel_clock_monotonic_ns(),
             .identity = identity, .group_identity = identity,
             .core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT,
+            .darwin_parent_identity = parent ? parent->identity : 0,
+            .darwin_parent_version = parent ? kernel_darwin_process_version(parent) : 0,
             .work = KERNEL_PID_WORK_NEW,
         };
+        KernelDarwinEntitlements *entitlements = &records->darwin_entitlements[record - records->records];
+        memset(entitlements, 0, sizeof(*entitlements));
         if (creator) {
             record->pgid = creator->pgid;
             record->group_identity = creator->group_identity;
             record->sid = creator->sid;
+            memcpy(record->darwin_login, creator->darwin_login, sizeof(record->darwin_login));
+            memcpy(record->darwin_coalitions.id, creator->darwin_coalitions.id, sizeof(record->darwin_coalitions.id));
+            record->darwin_responsible_pid = creator->darwin_responsible_pid;
+            record->darwin_responsible_identity = creator->darwin_responsible_identity;
+            record->darwin_sandbox = creator->darwin_sandbox;
+            record->darwin_sandbox_permissive = creator->darwin_sandbox_permissive;
+            record->darwin_platform_binary = creator->darwin_platform_binary;
+            record->darwin_nice = creator->darwin_nice;
+            record->darwin_disk_policy = creator->darwin_disk_policy;
+            record->darwin_bg_disk_policy = creator->darwin_bg_disk_policy;
+            const KernelDarwinEntitlements *inherited = &records->darwin_entitlements[creator - records->records];
+            *entitlements = *inherited;
+            if (record->darwin_sandbox) ++records->darwin_sandbox_policies[record->darwin_sandbox - 1].references;
+            memcpy(record->darwin_executable_uuid, creator->darwin_executable_uuid,
+                   sizeof(record->darwin_executable_uuid));
             record->terminal = creator->terminal;
             record->cred = creator->cred;
             record->pid_namespace = creator->pid_namespace;
@@ -607,7 +857,9 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
         }
         if (comm) copy_comm(record->comm, comm);
     }
+    int published = record && creator ? publish_process_event(records, creator, KERNEL_PROC_FORK, 0) : 0;
     unlock(table);
+    wake_lifecycle(table, published);
     return result;
 }
 
@@ -653,7 +905,7 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_
     return tid;
 }
 
-int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, int32_t creator_pid) {
+static int new_pid_namespace(KernelProcessTable *table, int32_t child, int32_t creator_pid, int darwin_init) {
     KernelPidTable *records = table->records;
     lock(table);
     KernelPidRecord *process = live_process(records, child);
@@ -663,7 +915,11 @@ int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, in
     for (unsigned i = 0; i < KERNEL_PID_NAMESPACES && !slot; ++i)
         if (!records->pid_namespaces[i].id) slot = &records->pid_namespaces[i];
     int error;
-    if (!process || !creator || process->pid_namespace != creator->pid_namespace) error = -LINUX_EINVAL;
+    if (!process ||
+        (creator_pid && (!creator || process->pid_namespace != creator->pid_namespace)) ||
+        (!creator_pid && (process->parent || process->pid_namespace))) error = -LINUX_EINVAL;
+    else if (darwin_init && (!(records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) || records->darwin_init))
+        error = -LINUX_EINVAL;
     else if (!kernel_cred_effective_cap(&process->cred, KERNEL_CAP_SYS_ADMIN)) error = -LINUX_EPERM;
     else if (!slot || records->last_pid_namespace == UINT32_MAX || (parent && parent->depth == KERNEL_PID_NS_DEPTH))
         error = -LINUX_ENOSPC;
@@ -677,10 +933,65 @@ int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, in
                                      .init = child, .last = 1, .depth = parent ? parent->depth + 1 : 1};
         process->pid_namespace = slot->id;
         process->ns_pid[slot->depth - 1] = 1;
+        if (!creator_pid) {
+            // A directly loaded init has no parent session to inherit. Its first
+            // setsid creates the guest session and process group.
+            process->pgid = process->sid = 0;
+            process->group_identity = 0;
+        }
+        if (darwin_init) {
+            records->darwin_init = child;
+            records->darwin_init_identity = process->identity;
+        }
         __atomic_store_n(&records->last_pid_namespace, id, __ATOMIC_RELEASE);
     }
     unlock(table);
     return error;
+}
+
+int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, int32_t creator_pid) {
+    return new_pid_namespace(table, child, creator_pid, 0);
+}
+
+int kernel_ptable_darwin_start_init(KernelProcessTable *table, int32_t pid) {
+    return new_pid_namespace(table, pid, 0, 1);
+}
+
+int kernel_ptable_darwin_join_init(KernelProcessTable *table, int32_t pid) {
+    lock(table);
+    KernelPidTable *records = table->records;
+    int error = 0;
+    if ((records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) && !records->darwin_init) error = -LINUX_EAGAIN;
+    if (records->darwin_init) {
+        const KernelPidRecord *init = live_process(records, records->darwin_init);
+        KernelPidRecord *member = live_process(records, pid);
+        KernelPidNamespace *ns = init ? pidns_find(records, init->pid_namespace) : NULL;
+        if (!init || init->identity != records->darwin_init_identity || !ns || ns->dead) error = -LINUX_ESRCH;
+        else if (!member || member->parent || member->pid_namespace) error = -LINUX_EINVAL;
+        else {
+            uint16_t ids[KERNEL_PID_NS_DEPTH] = {0};
+            error = pidns_assign(records, init, ids);
+            if (!error) {
+                ++ns->references;
+                member->pid_namespace = ns->id;
+                memcpy(member->ns_pid, ids, sizeof(ids));
+                memcpy(member->ns_pgid, ids, sizeof(ids));
+                memcpy(member->ns_sid, ids, sizeof(ids));
+            }
+        }
+    }
+    unlock(table);
+    return error;
+}
+
+int kernel_ptable_darwin_is_init(KernelProcessTable *table, int32_t pid) {
+    if (!table) return 0;
+    lock(table);
+    const KernelPidRecord *process = live_process(table->records, pid);
+    int init = process && table->records->darwin_init == pid &&
+               table->records->darwin_init_identity == process->identity;
+    unlock(table);
+    return init;
 }
 
 static int have_pid_namespaces(KernelProcessTable *table) {
@@ -743,6 +1054,287 @@ int32_t kernel_ptable_pid_resolve(KernelProcessTable *table, int32_t observer, i
     int32_t result = pidns_resolve(table->records, pidns_for(table->records, observer), visible);
     unlock(table);
     return result;
+}
+
+void kernel_ptable_darwin_responsibility_on_exec(KernelProcessTable *table, int32_t pid, int disclaim) {
+    if (!table) return;
+    lock(table);
+    KernelPidRecord *record = live_process(table->records, pid);
+    if (record && (disclaim || !record->darwin_responsible_identity)) {
+        record->darwin_responsible_pid = pid;
+        record->darwin_responsible_identity = record->identity;
+    }
+    unlock(table);
+}
+
+int kernel_ptable_darwin_responsibility(KernelProcessTable *table, int32_t observer, int32_t target,
+                                       uint64_t *pid, uint64_t *identity) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    if (target <= 0) return -LINUX_ESRCH;
+    lock(table);
+    KernelPidTable *records = table->records;
+    const KernelPidNamespace *ns = pidns_for(records, observer);
+    const KernelPidRecord *process = live_process(records, pidns_resolve(records, ns, target));
+    int error = -LINUX_ESRCH;
+    if (process) {
+        int32_t owner = process->darwin_responsible_pid ? process->darwin_responsible_pid : process->id;
+        *identity = process->darwin_responsible_identity ? process->darwin_responsible_identity : process->identity;
+        const KernelPidRecord *record = live_process(records, owner);
+        *pid = record && record->identity == *identity ? (uint64_t)pidns_visible(records, ns, owner) : 0;
+        if (!*pid) *identity = 0;
+        error = 0;
+    }
+    unlock(table);
+    return error;
+}
+
+static int darwin_dirty_change(KernelPidRecord *process, int self, uint32_t operation, uint32_t flags) {
+    enum {
+        TRACKED = 1, ALLOWS_IDLE_EXIT = 2, DEFER = 4, LAUNCH_IN_PROGRESS = 8, DEFER_ALWAYS = 0x10,
+        SHUTDOWN_ON_CLEAN = 0x20, IS_DIRTY = 0x100, REPORT_DIRTY = 4,
+        DEFERRALS = DEFER | DEFER_ALWAYS,
+    };
+    uint16_t state = process->darwin_dirty_flags;
+    if (operation != KERNEL_DARWIN_DIRTY_GET && process->exiting) return -LINUX_EBUSY;
+    switch (operation) {
+    case KERNEL_DARWIN_DIRTY_TRACK:
+        if (flags & SHUTDOWN_ON_CLEAN) return -LINUX_EOPNOTSUPP; // requires an idle termination policy
+        if (flags & ~(TRACKED | ALLOWS_IDLE_EXIT | DEFERRALS | LAUNCH_IN_PROGRESS) ||
+            ((flags & (ALLOWS_IDLE_EXIT | LAUNCH_IN_PROGRESS)) && !(flags & TRACKED)) ||
+            ((flags & DEFERRALS) && (!(flags & ALLOWS_IDLE_EXIT) || (flags & DEFERRALS) == DEFERRALS)))
+            return -LINUX_EINVAL;
+        process->darwin_dirty_flags = state | flags;
+        return 0;
+    case KERNEL_DARWIN_DIRTY_SET:
+        if (!self) return -LINUX_EOPNOTSUPP; // remote dirty updates participate in shutdown
+        if (!(state & TRACKED)) return -LINUX_EINVAL;
+        if (!!flags == !!(state & IS_DIRTY)) return -LINUX_EALREADY;
+        process->darwin_dirty_flags = flags ? state | IS_DIRTY : state & ~IS_DIRTY;
+        return 0;
+    case KERNEL_DARWIN_DIRTY_GET:
+        return (state & (TRACKED | ALLOWS_IDLE_EXIT | LAUNCH_IN_PROGRESS)) |
+               (state & IS_DIRTY ? REPORT_DIRTY : 0);
+    case KERNEL_DARWIN_DIRTY_CLEAR:
+        if (!(state & TRACKED) || !(flags & (LAUNCH_IN_PROGRESS | DEFERRALS))) return -LINUX_EINVAL;
+        if (flags & DEFERRALS) state &= ~DEFERRALS;
+        if (flags & LAUNCH_IN_PROGRESS) state &= ~LAUNCH_IN_PROGRESS;
+        process->darwin_dirty_flags = state;
+        return 0;
+    default:
+        return -LINUX_EINVAL;
+    }
+}
+
+static int sandbox_process_target(const KernelPidTable *records, const KernelPidRecord *actor,
+                                  unsigned operation, unsigned relation) {
+    if (!actor || !actor->darwin_sandbox) return 0;
+    const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[actor->darwin_sandbox - 1];
+    DarwinSandboxProfile profile;
+    int denied = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
+    if (!denied) denied = darwin_sandbox_target_decision(&profile, operation, relation);
+    return denied ? -LINUX_EPERM : 0;
+}
+
+static unsigned process_relation(int32_t observer, const KernelPidRecord *target) {
+    if (!target) return 0;
+    if (target->id == observer) return DARWIN_SANDBOX_TARGET_SELF;
+    return target->parent == observer ? DARWIN_SANDBOX_TARGET_CHILD : 0;
+}
+
+int kernel_ptable_darwin_proc_access(KernelProcessTable *table, int32_t observer, int32_t target,
+                                     unsigned operation) {
+    if (!table || !table->records->darwin_sandbox_schema) return 0;
+    lock(table);
+    KernelPidTable *records = table->records;
+    const KernelPidRecord *actor = live_process(records, observer);
+    const KernelPidRecord *process = target == observer ? actor : find_process(records, target);
+    int result = sandbox_process_target(records, actor, operation, process_relation(observer, process));
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int32_t target,
+                              const KernelCredentials *caller, uint32_t operation, uint32_t flags) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    lock(table);
+    KernelPidTable *records = table->records;
+    int32_t pid = pidns_resolve(records, pidns_for(records, observer), target);
+    KernelPidRecord *process = find_process(records, pid);
+    int result = -LINUX_ESRCH;
+    if (process && (operation == KERNEL_DARWIN_DIRTY_GET || process->state != KERNEL_PID_ZOMBIE)) {
+        const int self = observer == pid;
+        result = 0;
+        if (!self && operation == KERNEL_DARWIN_DIRTY_TRACK && process->parent != observer &&
+            !kernel_userns_capable(&records->user_namespaces, caller, process->cred.user_namespace, KERNEL_CAP_KILL))
+            result = -LINUX_EPERM;
+        if (!self && (operation == KERNEL_DARWIN_DIRTY_SET || operation == KERNEL_DARWIN_DIRTY_CLEAR))
+            result = kernel_cred_may_signal(caller, process->cred.uid, process->cred.suid, 9, 0);
+        if (!result)
+            result = sandbox_process_target(records, live_process(records, observer),
+                                            DARWIN_SANDBOX_PROCESS_DIRTYCONTROL, process_relation(observer, process));
+        if (!result) result = darwin_dirty_change(process, self, operation, flags);
+    }
+    unlock(table);
+    return result;
+}
+
+static int darwin_set_priority(KernelPidTable *records, const KernelPidRecord *actor, KernelPidRecord *target,
+                               const KernelCredentials *caller, int nice) {
+    int error = sandbox_process_target(records, actor, DARWIN_SANDBOX_SYSTEM_SCHED, process_relation(actor->id, target));
+    if (error) return error;
+    int privileged = kernel_userns_capable(&records->user_namespaces, caller, target->cred.user_namespace,
+                                           KERNEL_CAP_SYS_NICE);
+    if (target->cred.euid != caller->euid && target->cred.euid != caller->uid && !privileged) return -LINUX_EPERM;
+    if (nice < target->darwin_nice && !privileged) return -LINUX_EACCES;
+    target->darwin_nice = (int8_t)nice;
+    return 0;
+}
+
+int kernel_ptable_darwin_priority(KernelProcessTable *table, int32_t observer, const KernelCredentials *caller,
+                                 enum KernelDarwinPriorityScope scope, uint32_t who, int set, int *nice) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    enum { NICE_MIN = -20, NICE_MAX = 20 };
+    if (set && *nice < NICE_MIN) *nice = NICE_MIN;
+    if (set && *nice > NICE_MAX) *nice = NICE_MAX;
+    lock(table);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *actor = live_process(records, observer);
+    int result = -LINUX_ESRCH;
+    if (actor && scope == DARWIN_PRIORITY_PROCESS) {
+        const KernelPidNamespace *ns = pidns_for(records, observer);
+        KernelPidRecord *target = who ? live_process(records, pidns_resolve(records, ns, (int32_t)who)) : actor;
+        if (target) {
+            result = set ? darwin_set_priority(records, actor, target, caller, *nice) : 0;
+            if (!set) *nice = target->darwin_nice;
+        }
+    } else if (actor) {
+        const KernelPidNamespace *ns = pidns_for(records, observer);
+        int32_t group = scope == DARWIN_PRIORITY_GROUP
+            ? (who ? pidns_group(records, ns, (int32_t)who, 0, 1) : actor->pgid) : 0;
+        int minimum = NICE_MAX;
+        FOR_EACH_PROCESS(records, target) {
+            if (target->state == KERNEL_PID_ZOMBIE || target->exiting ||
+                !pidns_visible(records, ns, target->id)) continue;
+            if (scope == DARWIN_PRIORITY_GROUP ? !group || target->pgid != group : target->cred.euid != who) continue;
+            if (result == -LINUX_ESRCH) result = 0;
+            if (set) {
+                int error = darwin_set_priority(records, actor, target, caller, *nice);
+                if (error && !result) result = error;
+            } else if (target->darwin_nice < minimum) {
+                minimum = target->darwin_nice;
+            }
+        }
+        if (!set && !result) *nice = minimum;
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_darwin_disk_policy(KernelProcessTable *table, int32_t pid, int32_t tid,
+                                    enum KernelDarwinDiskScope scope, int set, int32_t *policy) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    enum { DISK_DEFAULT, DISK_IMPORTANT, DISK_PASSIVE, DISK_THROTTLE, DISK_UTILITY, DISK_STANDARD };
+    lock(table);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *process = live_process(records, pid);
+    int result = process ? sandbox_process_target(records, process,
+        set ? DARWIN_SANDBOX_IOPOLICY_SET : DARWIN_SANDBOX_IOPOLICY_GET, DARWIN_SANDBOX_TARGET_SELF) : -LINUX_ESRCH;
+    if (!result) {
+        uint8_t *stored = &process->darwin_disk_policy;
+        if (scope == DARWIN_DISK_BACKGROUND) stored = &process->darwin_bg_disk_policy;
+        if (scope == DARWIN_DISK_THREAD) {
+            KernelPidRecord *thread = find(records, tid);
+            stored = thread && thread->tgid == pid ? &thread->darwin_thread_disk_policy : NULL;
+        }
+        if (!stored) {
+            result = -LINUX_ESRCH;
+        } else if (!set) {
+            *policy = scope == DARWIN_DISK_BACKGROUND && *stored == DISK_DEFAULT ? DISK_UTILITY : *stored;
+        } else if (*policy < DISK_DEFAULT || *policy > DISK_STANDARD ||
+                   (scope == DARWIN_DISK_BACKGROUND && *policy != DISK_DEFAULT &&
+                    *policy != DISK_THROTTLE && *policy != DISK_UTILITY)) {
+            result = -LINUX_EINVAL;
+        } else {
+            *stored = *policy == DISK_IMPORTANT ? DISK_DEFAULT : (uint8_t)*policy;
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+static KernelProcessWatch *process_watch(KernelPidTable *records, const KernelPidRecord *owner, unsigned watch) {
+    if (!owner || !watch || watch > records->process_watches_used) return NULL;
+    KernelProcessWatch *record = &records->process_watches[watch - 1];
+    return record->observer == owner->identity ? record : NULL;
+}
+
+int kernel_ptable_watch(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t events,
+                        const KernelCredentials *status_cred, unsigned previous) {
+    if (!table || pid <= 0) return -LINUX_ESRCH;
+    lock(table);
+    KernelPidTable *records = table->records;
+    const KernelPidRecord *owner = live_process(records, observer);
+    int32_t target_id = pidns_resolve(records, pidns_for(records, observer), pid);
+    const KernelPidRecord *target = find_process(records, target_id);
+    int status_allowed = !status_cred || (target && (target->parent == observer ||
+                         !kernel_cred_may_signal(status_cred, target->cred.uid, target->cred.suid, 0, 0)));
+    int result = -LINUX_ESRCH;
+    if (previous) {
+        KernelProcessWatch *watch = process_watch(records, owner, previous);
+        if (watch) {
+            if (!status_allowed || (status_cred && target->identity != watch->target))
+                result = -LINUX_EPERM;
+            else {
+                watch->interest = events;
+                watch->pending.events &= events;
+                result = (int)previous;
+            }
+        }
+    } else if (owner && target) {
+        if (!status_allowed) result = -LINUX_EPERM;
+        else {
+            result = -LINUX_ENOSPC;
+            for (unsigned i = 0; i < KERNEL_PROC_WATCHES; ++i) {
+                KernelProcessWatch *watch = &records->process_watches[i];
+                if (watch->observer) continue;
+                *watch = (KernelProcessWatch){.observer = owner->identity, .target = target->identity, .interest = events};
+                if (target->state == KERNEL_PID_ZOMBIE)
+                    watch->pending = (KernelProcessLifecycle){.revision = 1, .events = events & KERNEL_PROC_EXIT,
+                                                               .status = target->status, .ended = 1};
+                if (records->process_watches_used <= i) records->process_watches_used = i + 1;
+                result = (int)i + 1;
+                break;
+            }
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_process_events(KernelProcessTable *table, int32_t observer, unsigned watch,
+                                 KernelProcessLifecycle *event) {
+    if (!table) return -LINUX_ESRCH;
+    lock(table);
+    const KernelProcessWatch *record = process_watch(table->records, live_process(table->records, observer), watch);
+    if (record) *event = record->pending;
+    unlock(table);
+    return record ? 0 : -LINUX_ESRCH;
+}
+
+void kernel_ptable_ack_process_events(KernelProcessTable *table, int32_t observer, unsigned watch, uint64_t revision) {
+    if (!table) return;
+    lock(table);
+    KernelProcessWatch *record = process_watch(table->records, live_process(table->records, observer), watch);
+    if (record && record->pending.revision == revision) record->pending.events = 0;
+    unlock(table);
+}
+
+void kernel_ptable_unwatch(KernelProcessTable *table, int32_t observer, unsigned watch) {
+    if (!table) return;
+    lock(table);
+    KernelProcessWatch *record = process_watch(table->records, live_process(table->records, observer), watch);
+    if (record) *record = (KernelProcessWatch){0};
+    unlock(table);
 }
 
 int32_t kernel_ptable_group_visible(KernelProcessTable *table, int32_t observer, int32_t target, int session) {
@@ -852,7 +1444,7 @@ static void remove_threads(KernelPidTable *records, Notices *notices, int32_t pi
 }
 
 int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char *comm, const char *exe,
-                              size_t argc, char *const argv[]) {
+                              size_t argc, char *const argv[], const uint8_t *darwin_uuid) {
     KernelPidProgram program = {0};
     size_t length = exe ? strlen(exe) : 0;
     if (length < sizeof(program.exe)) memcpy(program.exe, exe, length);
@@ -870,8 +1462,12 @@ int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char
     if (process) {
         *program_of(table->records, process) = program;
         if (comm) copy_comm(process->comm, comm);
+        if (darwin_uuid) memcpy(process->darwin_executable_uuid, darwin_uuid, sizeof(process->darwin_executable_uuid));
+        else memset(process->darwin_executable_uuid, 0, sizeof(process->darwin_executable_uuid));
     }
+    int published = process ? publish_process_event(table->records, process, KERNEL_PROC_EXEC, 0) : 0;
     unlock(table);
+    wake_lifecycle(table, published);
     return process ? 0 : -LINUX_ESRCH;
 }
 
@@ -1697,6 +2293,8 @@ static void end_process(KernelProcessTable *table, KernelPidRecord *process, int
     process->state = KERNEL_PID_ZOMBIE;
     process->status = with_core_bit(process, status);
     status = process->status;
+    forget_process_watches(records, process->identity);
+    notices->lifecycle |= publish_process_event(records, process, KERNEL_PROC_EXIT, status);
     process->flags &= (uint8_t)~(KERNEL_PID_REPORT_STOP | KERNEL_PID_REPORT_CONT);
     if (process->sid == process->id && process->terminal) leader_hangup(records, process->terminal, 1, notices);
     int32_t reaper = reaper_of(records, process);
@@ -1941,6 +2539,488 @@ int kernel_ptable_get(KernelProcessTable *table, int32_t id, KernelPidRecord *ou
     return record ? 0 : -LINUX_ESRCH;
 }
 
+int kernel_ptable_darwin_pidinfo(KernelProcessTable *table, int32_t observer, int32_t pid, int include_zombie,
+                                 const KernelCredentials *same_user, KernelPidRecord *out) {
+    if (pid <= 0) return -LINUX_ESRCH;
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidNamespace *ns = pidns_for(records, observer);
+    const KernelPidRecord *record = find_process(records, pidns_resolve(records, ns, pid));
+    int result = -LINUX_ESRCH;
+    if (record && (include_zombie || record->state != KERNEL_PID_ZOMBIE)) {
+        result = sandbox_process_target(records, live_process(records, observer), DARWIN_SANDBOX_PROCESS_PIDINFO,
+                                        process_relation(observer, record));
+        if (!result && same_user && same_user->euid != record->cred.euid &&
+            !kernel_userns_capable(&records->user_namespaces, same_user, record->cred.user_namespace, KERNEL_CAP_SYS_PTRACE))
+            result = -LINUX_EPERM;
+        if (!result) {
+            memcpy(out, record, sizeof(*out));
+            out->id = pid;
+            out->parent = pidns_visible(records, ns, record->parent);
+            out->pgid = pidns_group(records, ns, record->pgid, 0, 0);
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_darwin_pidpath(KernelProcessTable *table, int32_t observer, int32_t pid,
+                                 char *out, size_t capacity) {
+    if (pid <= 0) return -LINUX_ESRCH;
+    if (!capacity) return -LINUX_ENOMEM;
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidNamespace *ns = pidns_for(records, observer);
+    const KernelPidRecord *record = find_process(records, pidns_resolve(records, ns, pid));
+    int result = -LINUX_ESRCH;
+    if (record && record->state != KERNEL_PID_ZOMBIE) {
+        result = sandbox_process_target(records, live_process(records, observer), DARWIN_SANDBOX_PROCESS_PIDINFO,
+                                        process_relation(observer, record));
+        if (!result) {
+            const char *exe = program_of(records, record)->exe;
+            size_t length = strlen(exe);
+            if (!length) result = -LINUX_ENOENT;
+            else if (length >= capacity) result = -LINUX_ENOMEM;
+            else memcpy(out, exe, length + 1);
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_darwin_listpids(KernelProcessTable *table, int32_t observer, unsigned type, uint32_t filter,
+                                  int32_t *ids, unsigned capacity) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    KernelPidTable *records = table->records;
+    int count = sandbox_process_target(records, live_process(records, observer), DARWIN_SANDBOX_PROCESS_LISTPIDS, 0);
+    if (count || (ids && !capacity)) {
+        unlock(table);
+        return count ? count : -LINUX_ENOMEM;
+    }
+    const KernelPidNamespace *ns = pidns_for(records, observer);
+    FOR_EACH_PROCESS(records, record) {
+        int32_t pid = pidns_visible(records, ns, record->id);
+        if (!pid) continue;
+        if (ids) {
+            switch (type) {
+            case KERNEL_DARWIN_PROC_ALL: break;
+            case KERNEL_DARWIN_PROC_PGRP:
+                if ((uint32_t)(ns ? record->ns_pgid[ns->depth - 1] : record->pgid) != filter) continue;
+                break;
+            case KERNEL_DARWIN_PROC_UID:
+                if (record->cred.euid != filter) continue;
+                break;
+            case KERNEL_DARWIN_PROC_RUID:
+                if (record->cred.uid != filter) continue;
+                break;
+            case KERNEL_DARWIN_PROC_PPID:
+                if ((uint32_t)pidns_visible(records, ns, record->parent) != filter) continue;
+                break;
+            default:
+                // There are no Darwin device numbers for controlling TTYs or kdebug-marked processes.
+                continue;
+            }
+            ids[count] = pid;
+        }
+        ++count;
+        if (ids && (unsigned)count == capacity) break;
+    }
+    unlock(table);
+    return count;
+}
+
+int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    KernelPidTable *records = table->records;
+    if (!records->darwin_sandbox_schema) return 0;
+    int permissive = 0;
+    if (!bytes || size > KERNEL_DARWIN_SANDBOX_BYTES) {
+        if (!(records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED)) return -LINUX_E2BIG;
+        permissive = 1;
+    } else {
+        DarwinSandboxProfile profile;
+        int result = darwin_sandbox_profile_decode(bytes, size, &profile);
+        if (!result) result = darwin_sandbox_check_guest_profile(&profile, records->darwin_sandbox_schema);
+        if (result == -LINUX_EOPNOTSUPP && (records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED))
+            permissive = 1;
+        else if (result)
+            return result;
+    }
+
+    lock(table);
+    KernelPidRecord *process = live_process(records, pid);
+    int result = -LINUX_ESRCH;
+    if (process && !process->exiting) {
+        if (permissive) {
+            if (!process->darwin_sandbox) process->darwin_sandbox_permissive = 1;
+            result = 0;
+        } else {
+            // Replacing a live profile could remove restrictions. Stacking is not implemented.
+            result = -LINUX_EPERM;
+            if (!process->darwin_sandbox) {
+                unsigned free_slot = KERNEL_DARWIN_SANDBOX_SLOTS, match = KERNEL_DARWIN_SANDBOX_SLOTS;
+                for (unsigned i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i) {
+                    const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[i];
+                    if (!policy->references) {
+                        if (free_slot == KERNEL_DARWIN_SANDBOX_SLOTS) free_slot = i;
+                    } else if (policy->size == size && !memcmp(policy->bytes, bytes, size)) {
+                        match = i;
+                        break;
+                    }
+                }
+                unsigned slot = match == KERNEL_DARWIN_SANDBOX_SLOTS ? free_slot : match;
+                result = -LINUX_ENOSPC;
+                if (slot < KERNEL_DARWIN_SANDBOX_SLOTS) {
+                    KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[slot];
+                    if (!policy->references) {
+                        memcpy(policy->bytes, bytes, size);
+                        policy->size = (uint16_t)size;
+                    }
+                    ++policy->references;
+                    process->darwin_sandbox = (uint16_t)(slot + 1);
+                    result = 0;
+                }
+            }
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, int verified) {
+    if (!table) return;
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    if (process && !process->exiting) process->darwin_platform_binary = !!verified;
+    unlock(table);
+}
+
+int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
+                                  uint32_t *status, KernelDarwinEntitlements *entitlements) {
+    enum {
+        CS_VALID = 1, CS_DYLD_PLATFORM = 0x200, CS_ENTITLEMENTS_VALIDATED = 0x4000,
+        CS_PLATFORM_BINARY = 0x04000000, CS_SIGNED = 0x20000000,
+    };
+    if (!table) return -LINUX_ENOSYS;
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidRecord *process = live_process(records, pidns_resolve(records, pidns_for(records, observer), pid));
+    int result = -LINUX_ESRCH;
+    if (process && !process->exiting && (!version || version == kernel_darwin_process_version(process))) {
+        const KernelDarwinEntitlements *source = &records->darwin_entitlements[process - records->records];
+        if (status) {
+            *status = process->darwin_platform_binary
+                          ? CS_VALID | CS_DYLD_PLATFORM | CS_SIGNED | CS_PLATFORM_BINARY
+                          : 0;
+            if (*status && ((source->size && source->size <= sizeof(source->bytes)) ||
+                            (source->xml_size && source->xml_size <= sizeof(source->xml_bytes))))
+                *status |= CS_ENTITLEMENTS_VALIDATED;
+            result = 0;
+        } else if (!process->darwin_platform_binary) result = -LINUX_EINVAL;
+        else if (source->size > sizeof(source->bytes)) result = -LINUX_EOVERFLOW;
+        else {
+            entitlements->size = source->size;
+            entitlements->xml_size = source->xml_size <= sizeof(source->xml_bytes) ? source->xml_size : 0;
+            entitlements->has_cdhash = source->has_cdhash;
+            memcpy(entitlements->cdhash, source->cdhash, sizeof(entitlements->cdhash));
+            memcpy(entitlements->identity, source->identity, sizeof(entitlements->identity));
+            memcpy(entitlements->team_id, source->team_id, sizeof(entitlements->team_id));
+            if (source->size) memcpy(entitlements->bytes, source->bytes, source->size);
+            if (entitlements->xml_size) memcpy(entitlements->xml_bytes, source->xml_bytes, entitlements->xml_size);
+            result = 0;
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
+                                     unsigned operation, unsigned filter, const char *argument, const char *mount_path) {
+    if (!table) return -LINUX_ENOSYS;
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidRecord *process = live_process(records, pidns_resolve(records, pidns_for(records, observer), pid));
+    int result = -LINUX_ESRCH;
+    if (process && !process->exiting && (version < 0 || (uint32_t)version == kernel_darwin_process_version(process))) {
+        size_t slot = (size_t)(process - records->records);
+        // Apple's com.apple.opendirectoryd-deny-default.sb omits com.apple.bsd.dirhelper because
+        // dirhelper calls getpwuid(0) back into opendirectoryd; denying the lookup avoids that deadlock.
+        if (operation == DARWIN_SANDBOX_MACH_LOOKUP && argument && !strcmp(argument, "com.apple.bsd.dirhelper") &&
+            (!strcmp(records->darwin_entitlements[slot].identity, "com.apple.opendirectoryd") ||
+             !strcmp(records->programs[slot].exe, "/usr/libexec/opendirectoryd"))) {
+            result = 1;
+        } else if (!operation && !process->darwin_sandbox && process->darwin_sandbox_permissive) {
+            result = 1;
+        } else {
+            const KernelDarwinSandboxPolicy *policy = process->darwin_sandbox
+                ? &records->darwin_sandbox_policies[process->darwin_sandbox - 1] : NULL;
+            result = darwin_sandbox_query_decision(policy ? policy->bytes : NULL, policy ? policy->size : 0,
+                process->darwin_platform_binary ? DARWIN_SANDBOX_PLATFORM : DARWIN_SANDBOX_PLATFORM_UNKNOWN,
+                operation, filter, argument, mount_path);
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_capture_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
+                                        KernelDarwinSandboxPolicy *snapshot, int *platform) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    KernelPidTable *records = table->records;
+    const KernelPidRecord *process = live_process(records, pidns_resolve(records, pidns_for(records, observer), pid));
+    int result = -LINUX_ESRCH;
+    if (process && !process->exiting && version && version == kernel_darwin_process_version(process)) {
+        *platform = process->darwin_platform_binary;
+        snapshot->size = 0;
+        if (process->darwin_sandbox) {
+            const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[process->darwin_sandbox - 1];
+            snapshot->size = policy->size;
+            memcpy(snapshot->bytes, policy->bytes, policy->size);
+        }
+        result = 0;
+    }
+    unlock(table);
+    return result;
+}
+
+static int process_sandbox_access_context(KernelProcessTable *table, int32_t pid, unsigned operation,
+                                          unsigned filter, const char *argument, uint32_t selector,
+                                          const DarwinSandboxIOClient *client, uint16_t *release_policy,
+                                          const DarwinSandboxFile *file, const char *subject_path) {
+    if (!table || table->records->darwin_sandbox_schema != DARWIN_SANDBOX_MACOS_25A362) return 0;
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidRecord *process = live_process(records, pid);
+    int result = -LINUX_ESRCH;
+    if (process && !process->exiting) {
+        result = 0;
+        if (process->darwin_sandbox) {
+            const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[process->darwin_sandbox - 1];
+            DarwinSandboxProfile profile;
+            result = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
+            if (!result) {
+                if (client)
+                    result = darwin_sandbox_iokit_open_decision(&profile, client);
+                else if (operation == DARWIN_SANDBOX_NETWORK_BIND || operation == DARWIN_SANDBOX_NETWORK_INBOUND ||
+                         operation == DARWIN_SANDBOX_NETWORK_OUTBOUND)
+                    result = darwin_sandbox_socket_decision(&profile, operation, argument, selector);
+                else if (release_policy)
+                    result = darwin_sandbox_exec_decision(&profile, operation, file, subject_path);
+                else if (filter == DARWIN_SANDBOX_PATH)
+                    result = darwin_sandbox_file_decision(&profile, operation, file);
+                else if (filter == DARWIN_SANDBOX_FSCTL_COMMAND)
+                    result = darwin_sandbox_fsctl_decision(&profile, selector);
+                else
+                    result = darwin_sandbox_name_decision(&profile, operation, filter, argument);
+            }
+            if (result < 0) result = 1;
+            if (result == DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE && release_policy) {
+                *release_policy = process->darwin_sandbox;
+                result = 0;
+            }
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+static int process_sandbox_access(KernelProcessTable *table, int32_t pid, unsigned operation,
+                                  unsigned filter, const char *argument, uint32_t selector,
+                                  const DarwinSandboxIOClient *client, uint16_t *release_policy) {
+    return process_sandbox_access_context(table, pid, operation, filter, argument, selector,
+                                          client, release_policy, NULL, NULL);
+}
+
+int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, int interpreter,
+                                     const DarwinSandboxFile *file, const char *subject_path, uint16_t *release_policy) {
+    unsigned operation = interpreter ? DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER : DARWIN_SANDBOX_PROCESS_EXEC;
+    *release_policy = 0;
+    return process_sandbox_access_context(table, pid, operation, DARWIN_SANDBOX_PATH, NULL, 0, NULL,
+                                          release_policy, file, subject_path);
+}
+
+void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy,
+                                     const void *entitlements, uint32_t size,
+                                     const void *xml_entitlements, uint32_t xml_size,
+                                     const uint8_t *cdhash, const char *identity, const char *team_id) {
+    if (!table) return;
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    if (process && !process->exiting) {
+        if (process->darwin_sandbox == release_policy) drop_darwin_sandbox(table->records, process);
+        process->darwin_platform_binary = 0;
+        process->darwin_audit_version = kernel_darwin_pid_version(++table->records->last_identity);
+        KernelDarwinEntitlements *record = &table->records->darwin_entitlements[process - table->records->records];
+        memset(record, 0, sizeof(*record));
+        record->size = size;
+        record->xml_size = xml_size;
+        record->has_cdhash = cdhash != NULL;
+        if (cdhash) memcpy(record->cdhash, cdhash, sizeof(record->cdhash));
+        if (identity && identity[0]) {
+            size_t len = strlen(identity);
+            if (len >= sizeof(record->identity)) len = sizeof(record->identity) - 1;
+            memcpy(record->identity, identity, len);
+        }
+        if (team_id && team_id[0]) {
+            size_t len = strlen(team_id);
+            if (len >= sizeof(record->team_id)) len = sizeof(record->team_id) - 1;
+            memcpy(record->team_id, team_id, len);
+        }
+        if (size && size <= sizeof(record->bytes)) memcpy(record->bytes, entitlements, size);
+        if (xml_size && xml_size <= sizeof(record->xml_bytes)) memcpy(record->xml_bytes, xml_entitlements, xml_size);
+    }
+    unlock(table);
+}
+
+int kernel_ptable_darwin_sandbox_signal(KernelProcessTable *table, int32_t caller, const KernelSignalTarget *target) {
+    if (!table || table->records->darwin_sandbox_schema != DARWIN_SANDBOX_MACOS_25A362 || target->tgid == caller)
+        return 0;
+    lock(table);
+    KernelPidTable *records = table->records;
+    const KernelPidRecord *sender = live_process(records, caller);
+    const KernelPidRecord *recipient = find(records, target->id);
+    int result = 0;
+    if (!sender || !recipient || recipient->identity != target->identity) {
+        result = -LINUX_ESRCH;
+    } else if (sender->darwin_sandbox) {
+        const KernelPidRecord *process = find_process(records, target->tgid);
+        unsigned relation = process && process->parent == caller ? DARWIN_SANDBOX_TARGET_CHILD : 0;
+        result = sandbox_process_target(records, sender, DARWIN_SANDBOX_SIGNAL, relation);
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_darwin_sandbox_file(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
+                                     const DarwinSandboxFile *file) {
+    static const unsigned operations[] = {
+        [KERNEL_DARWIN_SANDBOX_FLAGS] = DARWIN_SANDBOX_FILE_WRITE_FLAGS,
+        [KERNEL_DARWIN_SANDBOX_UNLINK] = DARWIN_SANDBOX_FILE_WRITE_UNLINK,
+        [KERNEL_DARWIN_SANDBOX_CREATE] = DARWIN_SANDBOX_FILE_WRITE_CREATE,
+        [KERNEL_DARWIN_SANDBOX_READ_DATA] = DARWIN_SANDBOX_FILE_READ_DATA,
+        [KERNEL_DARWIN_SANDBOX_WRITE_DATA] = DARWIN_SANDBOX_FILE_WRITE_DATA,
+        [KERNEL_DARWIN_SANDBOX_WRITE_MODE] = DARWIN_SANDBOX_FILE_WRITE_MODE,
+        [KERNEL_DARWIN_SANDBOX_WRITE_OWNER] = DARWIN_SANDBOX_FILE_WRITE_OWNER,
+        [KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE] = DARWIN_SANDBOX_FILE_MAP_EXECUTABLE,
+        [KERNEL_DARWIN_SANDBOX_WRITE_TIMES] = DARWIN_SANDBOX_FILE_WRITE_TIMES,
+        [KERNEL_DARWIN_SANDBOX_IOCTL] = DARWIN_SANDBOX_FILE_IOCTL,
+        [KERNEL_DARWIN_SANDBOX_EXEC] = DARWIN_SANDBOX_PROCESS_EXEC,
+        [KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER] = DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER,
+        [KERNEL_DARWIN_SANDBOX_READ_XATTR] = DARWIN_SANDBOX_FILE_READ_XATTR,
+        [KERNEL_DARWIN_SANDBOX_WRITE_XATTR] = DARWIN_SANDBOX_FILE_WRITE_XATTR,
+        [KERNEL_DARWIN_SANDBOX_WRITE_ACL] = DARWIN_SANDBOX_FILE_WRITE_ACL,
+        [KERNEL_DARWIN_SANDBOX_MOUNT] = DARWIN_SANDBOX_FILE_MOUNT,
+        [KERNEL_DARWIN_SANDBOX_UNMOUNT] = DARWIN_SANDBOX_FILE_UNMOUNT,
+        [KERNEL_DARWIN_SANDBOX_CHROOT] = DARWIN_SANDBOX_FILE_CHROOT,
+    };
+    if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
+    return process_sandbox_access_context(table, pid, operations[op], DARWIN_SANDBOX_PATH, NULL, 0,
+                                          NULL, NULL, file, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
+                                     const char *path, const char *mount_path) {
+    const DarwinSandboxFile file = {.path = path, .mount_path = mount_path};
+    return kernel_ptable_darwin_sandbox_file(table, pid, op, &file);
+}
+
+int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, unsigned operation,
+                                       const char *path, unsigned socket) {
+    if (operation == DARWIN_SANDBOX_NETWORK_BIND || operation == DARWIN_SANDBOX_NETWORK_INBOUND ||
+        operation == DARWIN_SANDBOX_NETWORK_OUTBOUND)
+        return process_sandbox_access(table, pid, operation, DARWIN_SANDBOX_PATH, path, socket, NULL, NULL);
+    return process_sandbox_access(table, pid, operation, DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_shm(KernelProcessTable *table, int32_t pid,
+                                    enum KernelDarwinSandboxShmOp op, const char *name) {
+    static const unsigned operations[] = {
+        [KERNEL_DARWIN_SHM_READ] = DARWIN_SANDBOX_SHM_READ,
+        [KERNEL_DARWIN_SHM_CREATE] = DARWIN_SANDBOX_SHM_CREATE,
+        [KERNEL_DARWIN_SHM_WRITE] = DARWIN_SANDBOX_SHM_WRITE_DATA,
+        [KERNEL_DARWIN_SHM_UNLINK] = DARWIN_SANDBOX_SHM_UNLINK,
+    };
+    if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
+    return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_POSIX_NAME, name, 0, NULL, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_sysv(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxSysVOp op) {
+    static const unsigned operations[] = {
+        [KERNEL_DARWIN_SYSV_MSG] = DARWIN_SANDBOX_SYSV_MSG,
+        [KERNEL_DARWIN_SYSV_SEM] = DARWIN_SANDBOX_SYSV_SEM,
+        [KERNEL_DARWIN_SYSV_SHM] = DARWIN_SANDBOX_SYSV_SHM,
+    };
+    if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
+    return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_host_port(KernelProcessTable *table, int32_t pid) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_HOST_SPECIAL_PORT_SET,
+                                  DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_codesign(KernelProcessTable *table, int32_t observer, int32_t target, int entitlements) {
+    unsigned operation = entitlements ? DARWIN_SANDBOX_CS_DER_GET : DARWIN_SANDBOX_CS_STATUS_GET;
+    int result = process_sandbox_access(table, observer, operation, DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+    if (result > 0) {
+        lock(table);
+        KernelPidTable *records = table->records;
+        const KernelPidRecord *obs = live_process(records, observer);
+        const KernelPidRecord *tgt = find_process(records, pidns_resolve(records, pidns_for(records, observer), target));
+        unsigned rel = tgt ? process_relation(observer, tgt) : 0;
+        result = sandbox_process_target(records, obs, DARWIN_SANDBOX_PROCESS_CODESIGNATURE, rel);
+        unlock(table);
+    }
+    return result;
+}
+
+int kernel_ptable_darwin_sandbox_setugid(KernelProcessTable *table, int32_t pid) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_SETUGID, DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_fork(KernelProcessTable *table, int32_t pid) {
+    int access = process_sandbox_access(table, pid, DARWIN_SANDBOX_PROCESS_FORK,
+                                        DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+    return access > 0 ? -LINUX_EPERM : access;
+}
+
+int kernel_ptable_darwin_sandbox_sysctl_write(KernelProcessTable *table, int32_t pid, const char *name) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_SYSCTL_WRITE, DARWIN_SANDBOX_SYSCTL_NAME,
+                                  name, 0, NULL, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_SYSTEM_FSCTL, DARWIN_SANDBOX_FSCTL_COMMAND,
+                                  NULL, command, NULL, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_camera(KernelProcessTable *table, int32_t pid) {
+    int access = process_sandbox_access(table, pid, DARWIN_SANDBOX_DEVICE_CAMERA,
+                                        DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+    return access > 0 ? -LINUX_EPERM : access;
+}
+
+int kernel_ptable_darwin_sandbox_info(KernelProcessTable *table, int32_t pid, const char *type) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_SYSTEM_INFO, DARWIN_SANDBOX_INFO_TYPE, type, 0, NULL, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_iokit_open(KernelProcessTable *table, int32_t pid,
+                                          const DarwinSandboxIOClient *client) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_IO_OPEN_USER_CLIENT, 0, NULL, 0, client, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_iokit_property(KernelProcessTable *table, int32_t pid, const char *key) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_IO_GET_PROPERTIES, DARWIN_SANDBOX_IOKIT_PROPERTY,
+                                  key, 0, NULL, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_audit(KernelProcessTable *table, int32_t pid) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_SYSTEM_AUDIT, DARWIN_SANDBOX_NO_FILTER,
+                                  "", 0, NULL, NULL);
+}
+
 void kernel_ptable_pidfd_made(KernelProcessTable *table, int32_t pid, uint64_t identity) {
     lock(table);
     KernelPidRecord *record = find_process(table->records, pid);
@@ -2026,7 +3106,19 @@ int kernel_ptable_view(KernelProcessTable *table, int32_t id, KernelPidView *out
 
 int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host) {
     if (!table || !host) return 0;
+    const uint32_t bucket = (uint32_t)(((uint64_t)host * UINT64_C(0x9e3779b97f4a7c15)) >> 53) & 2047u;
+    const uint32_t hint = __atomic_load_n(&table->records->host_index[bucket], __ATOMIC_RELAXED);
+    if (hint > 0 && hint <= KERNEL_PID_SLOTS) {
+        const KernelPidRecord *record = &table->records->records[hint - 1];
+        if (__atomic_load_n(&record->kind, __ATOMIC_RELAXED) == KERNEL_PID_PROCESS &&
+            __atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE &&
+            __atomic_load_n(&record->host, __ATOMIC_RELAXED) == host) {
+            int32_t id = __atomic_load_n(&record->id, __ATOMIC_RELAXED);
+            if (id > 0) return id;
+        }
+    }
     int32_t found = 0;
+    uint32_t best_slot = 0;
     for (unsigned index = 0; index < used_slots(table->records); ++index) {
         const KernelPidRecord *record = &table->records->records[index];
         if (__atomic_load_n(&record->kind, __ATOMIC_RELAXED) != KERNEL_PID_PROCESS ||
@@ -2036,8 +3128,12 @@ int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host)
         int32_t id = __atomic_load_n(&record->id, __ATOMIC_RELAXED);
         // A vfork child shares its waiting parent's host process: the parent, the lower id, is
         // the host process's own.
-        if (!found || id < found) found = id;
+        if (!found || id < found) {
+            found = id;
+            best_slot = index + 1;
+        }
     }
+    if (best_slot) __atomic_store_n(&table->records->host_index[bucket], best_slot, __ATOMIC_RELAXED);
     return found;
 }
 
@@ -2288,15 +3384,9 @@ int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller_id, int
         KernelPidRecord *record = find(records, pidns_resolve(records, ns, pid));
         if (record && record->kind == KERNEL_PID_THREAD) record = find_process(records, record->tgid);
         if (record && max > 0) out[count++] = target_of(records, record);
-    } else if (pid == -1) {
-        FOR_EACH_PROCESS(records, record) {
-            if (count == max) break;
-            if (record->id != 1 && record->id != caller_id && record->state != KERNEL_PID_ZOMBIE)
-                out[count++] = target_of(records, record);
-        }
     } else {
         KernelPidRecord *caller = find_process(records, caller_id);
-        int32_t group = pid == 0 ? (caller ? caller->pgid : 0) : pidns_group(records, ns, -pid, 0, 1);
+        int32_t group = pid == 0 && caller ? caller->pgid : pid < -1 ? pidns_group(records, ns, -pid, 0, 1) : 0;
         FOR_EACH_PROCESS(records, record) {
             if (count == max) break;
             if (!pidns_contains(records, ns, record->pid_namespace)) continue;
@@ -2494,6 +3584,21 @@ int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, i
 }
 
 // ---- Process groups, sessions and terminals -----------------------------------------------------
+
+int kernel_ptable_darwin_login(KernelProcessTable *table, int32_t pid,
+                              char login[KERNEL_DARWIN_LOGIN_BYTES], int set) {
+    if (!table) return -LINUX_ESRCH;
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    if (process && set) {
+        FOR_EACH_PROCESS(table->records, record)
+            if (record->sid == process->sid) memcpy(record->darwin_login, login, KERNEL_DARWIN_LOGIN_BYTES);
+    } else if (process) {
+        memcpy(login, process->darwin_login, KERNEL_DARWIN_LOGIN_BYTES);
+    }
+    unlock(table);
+    return process ? 0 : -LINUX_ESRCH;
+}
 
 // Makes `process` the leader of a new session and group (setsid).
 static int enter_session(KernelPidTable *records, KernelPidRecord *process) {

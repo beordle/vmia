@@ -55,6 +55,8 @@ static int mount_attached(const KernelFiles *files, uint32_t id) {
     return 0;
 }
 
+static int sandbox_mount_target(KernelFiles *files, const char *prefix);
+
 static int64_t bind_mount(Instance *instance, KernelFiles *files, const GuestMemory *memory,
                           const uint64_t args[6], uint64_t flags) {
     if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
@@ -63,6 +65,10 @@ static int64_t bind_mount(Instance *instance, KernelFiles *files, const GuestMem
     int error = target_of(files, memory, args[1], KERNEL_PATH_FOLLOW, &target, record.prefix, sizeof(record.prefix));
     if (error) return error;
     const KernelMount *parent = target.mount;
+    if ((error = sandbox_mount_target(files, record.prefix))) {
+        kernel_path_release(&target);
+        return error;
+    }
     if (flags & MS_REMOUNT) {
         error = *target.rest || !parent->bind_origin ? -LINUX_EINVAL
                     : kernel_mount_space_remount_bind(instance, parent->runtime_id, mount_flags(flags));
@@ -74,6 +80,7 @@ static int64_t bind_mount(Instance *instance, KernelFiles *files, const GuestMem
     error = parent->ops->stat ? parent->ops->stat(parent->fs, target.node, target.rest, 0, &status) : -LINUX_ENOENT;
     kernel_path_release(&target);
     if (error) return error < 0 ? error : -LINUX_ENOENT;
+    if (status.file_flags & KERNEL_FILE_NOUNLINK) return -LINUX_EPERM;
     if (kernel_dirent_type(status.mode) != KERNEL_DT_DIR) return -LINUX_ENOTDIR;
 
     char path[KERNEL_PATH_MAX];
@@ -128,9 +135,10 @@ static int64_t bind_mount(Instance *instance, KernelFiles *files, const GuestMem
         kernel_mount_bind_cancel(instance, &record);
         return id;
     }
+    record.id = (uint32_t)id;
     kernel_files_sync(files, instance);
     if (!mount_attached(files, (uint32_t)id)) {
-        kernel_mount_space_remove(instance, record.prefix, 1, 0);
+        kernel_mount_space_remove(instance, &record, 1, 0);
         kernel_files_sync(files, instance);
         return -LINUX_ENOSPC;
     }
@@ -163,11 +171,34 @@ static int64_t bind_mount(Instance *instance, KernelFiles *files, const GuestMem
         if (!mount_attached(files, (uint32_t)child_id)) { error = -LINUX_ENOSPC; break; }
     }
     if (error) {
-        kernel_mount_space_remove(instance, record.prefix, 1, 0);
+        kernel_mount_space_remove(instance, &record, 1, 0);
         kernel_files_sync(files, instance);
         return error;
     }
     return 0;
+}
+
+static int sandbox_mount_access(enum KernelDarwinSandboxPathOp operation, const char *path, const KernelMount *mount) {
+    KernelProcess *process = kernel_current->process;
+    const char *relative = mount ? kernel_mount_relative_path(mount, path) : NULL;
+    return kernel_ptable_darwin_sandbox_path(kernel_cred_table(process), process->pid, operation, path, relative);
+}
+
+static int sandbox_mount_target(KernelFiles *files, const char *prefix) {
+    int access = sandbox_mount_access(KERNEL_DARWIN_SANDBOX_MOUNT, NULL, NULL);
+    if (access <= 0) return access;
+    access = sandbox_mount_access(KERNEL_DARWIN_SANDBOX_MOUNT, prefix, kernel_files_find_mount(files, prefix, NULL));
+    if (access) return access > 0 ? -LINUX_EPERM : access;
+    // The namespace publishes the literal mount prefix. Also check the vnode reached
+    // through that path so an alias cannot make a restricted target mountable.
+    KernelPath target;
+    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, prefix, KERNEL_PATH_FOLLOW, &target);
+    if (error) return error;
+    char resolved[KERNEL_PATH_MAX];
+    error = kernel_path_guest_name(&target, resolved, sizeof(resolved));
+    if (!error) error = sandbox_mount_access(KERNEL_DARWIN_SANDBOX_MOUNT, resolved, target.mount);
+    kernel_path_release(&target);
+    return error > 0 ? -LINUX_EPERM : error;
 }
 
 int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
@@ -183,6 +214,10 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
         char prefix[sizeof(((KernelMount *)0)->prefix)];
         int error = target_of(files, memory, args[1], KERNEL_PATH_FOLLOW, &path, prefix, sizeof(prefix));
         if (error) return error;
+        if ((error = sandbox_mount_target(files, prefix))) {
+            kernel_path_release(&path);
+            return error;
+        }
         KernelMountPropagation kind = propagation == MS_SHARED ? KERNEL_PROP_SHARED
                                    : propagation == MS_SLAVE ? KERNEL_PROP_SLAVE
                                    : propagation == MS_UNBINDABLE ? KERNEL_PROP_UNBINDABLE : KERNEL_PROP_PRIVATE;
@@ -220,6 +255,8 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
     kernel_path_release(&path);
     if (error) return error < 0 ? error : -LINUX_ENOENT;
     if (type == &kernel_tmpfs_type && kernel_dirent_type(status.mode) != KERNEL_DT_DIR) return -LINUX_ENOTDIR;
+    if (status.file_flags & KERNEL_FILE_NOUNLINK) return -LINUX_EPERM;
+    if ((error = sandbox_mount_target(files, record.prefix))) return error;
 
     char source[KERNEL_PATH_MAX] = "";
     if (args[0] && (error = guest_copy_string(memory, args[0], source, sizeof(source)))) return error;
@@ -265,6 +302,9 @@ int64_t kernel_sys_umount(KernelFiles *files, const GuestMemory *memory, const u
     const KernelCredentials *cred = kernel_cred_current();
     if (!kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN) && (uint32_t)record.owner_uid != cred->euid)
         return -LINUX_EPERM;
+    const KernelMount *mount = kernel_files_find_mount(files, record.prefix, NULL);
+    int access = sandbox_mount_access(KERNEL_DARWIN_SANDBOX_UNMOUNT, record.prefix, mount);
+    if (access) return access > 0 ? -LINUX_EPERM : access;
     // MNT_EXPIRE marks a mount that is not in use; the instance's mounts are always in use by its
     // daemon, as Linux finds a FUSE mount whose daemon holds it.
     if (flags & MNT_EXPIRE) return -LINUX_EAGAIN;
@@ -280,7 +320,7 @@ int64_t kernel_sys_umount(KernelFiles *files, const GuestMemory *memory, const u
             (files->fs->root.mount && files->fs->root.mount->runtime_id == record.id) || type->busy(instance, &record))
             return -LINUX_EBUSY;
     }
-    error = kernel_mount_space_remove(instance, prefix, (flags & MNT_DETACH) != 0, (flags & MNT_FORCE) != 0);
+    error = kernel_mount_space_remove(instance, &record, (flags & MNT_DETACH) != 0, (flags & MNT_FORCE) != 0);
     if (error) return error;
     kernel_files_sync(files, instance);
     return 0;

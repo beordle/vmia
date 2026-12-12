@@ -1,4 +1,5 @@
 #include "guest.h"
+#include "abi/darwin/sandbox.h"
 #include "abi/guest_abi.h"
 #include "abi_wire.h"
 #include "core/task/clock.h"
@@ -8,6 +9,7 @@
 #include "core/event/futex.h"
 #include "core/perf/perf.h"
 #include "core/instance/instance.h"
+#include "core/ipc/sysvipc.h"
 #include "core/mm/mm.h"
 #include "core/fs/mount_space.h"
 #include "net/identity.h"
@@ -90,6 +92,10 @@ static int64_t socket_call(KernelTask *task, KernelSocketCall op, const uint64_t
 // The mapping calls, the worker's (HostMem).
 static int64_t mmap_guest(KernelTask *task, const uint64_t args[6]) {
     const HostMem *mem = mem_of(task);
+    if (!(args[3] & LINUX_MAP_ANONYMOUS) && (args[2] & mm_linux_prot_from_perms(GUEST_EXEC))) {
+        int error = kernel_files_check_exec_map(files_of(task), (int)(uint32_t)args[4]);
+        if (error) return error;
+    }
     return mem->map ? mem->map(task, args) : -LINUX_ENOSYS;
 }
 
@@ -357,6 +363,10 @@ int64_t kernel_clone_guest(KernelTask *task, KernelCloneArgs request, int kind) 
     uint64_t flags = request.flags;
     int error = kernel_clone_check_namespaces(task, flags);
     if (error) return error;
+    if (kind == KERNEL_TASK_PROCESS) {
+        error = kernel_ptable_darwin_sandbox_fork(kernel_cred_table(task->process), task->process->pid);
+        if (error) return error;
+    }
     if ((flags & KERNEL_CLONE_PARENT_SETTID) && !tid_word(memory, request.parent_tid)) return -LINUX_EFAULT;
     if ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) && !tid_word(memory, request.child_tid))
         return -LINUX_EFAULT;
@@ -563,8 +573,12 @@ static int dup3_guest(GuestFdTable *files, const uint64_t args[6]) {
 
 // close: beside the other KSYS_LOCK_PATH calls where the open file allows it (fd_table.h, "Locking").
 static int64_t close_guest(KernelTask *task, int fd) {
-    if (!kernel_lock_files_shared(task)) return guest_socket_close_fd(table_of(task), fd);
-    int result = guest_fd_close_concurrent(table_of(task), fd);
+    GuestFdTable *files = table_of(task);
+    if (!kernel_lock_files_shared(task)) {
+        if (guest_file_guard_flags(guest_fd_file(files, fd))) return guest_fd_close_user(files, fd, NULL);
+        return guest_socket_close_fd(files, fd);
+    }
+    int result = guest_fd_close_concurrent(files, fd);
     return result == 1 ? KERNEL_RESTART_EXCLUSIVE : result;
 }
 
@@ -1105,7 +1119,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 157: return (GuestSyscallResult){.value = job_control(task, JOB_SET_SESSION, args)};
     case 158: return (GuestSyscallResult){.value = kernel_sys_getgroups(task, args[0], args[1])};
     case 159: return (GuestSyscallResult){.value = kernel_sys_setgroups(task, args[0], args[1])};
-    case 160: return (GuestSyscallResult){.value = uname_guest(memory, (GuestAddress){args[0]}, "aarch64")};
+    case 160: return (GuestSyscallResult){.value = uname_guest(task, (GuestAddress){args[0]}, "aarch64")};
     case 163: { // getrlimit
         if ((uint32_t)args[0] == LINUX_RLIMIT_CORE && kernel_process_table(task->process))
             return (GuestSyscallResult){.value = core_limit(task, 0, args[1])};
@@ -1298,11 +1312,16 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 59: return (GuestSyscallResult){.value = execve_parking(task, args)};
     case 60: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
     case 61: return (GuestSyscallResult){.value = kernel_wait4(task, args)};
-    case 101: return (GuestSyscallResult){.value = kernel_sys_ptrace(task, args)};
+    case 101: {
+        int32_t pid = task->process->pid;
+        int error = kernel_ptable_darwin_proc_access(kernel_cred_table(task->process), pid, 0,
+                                                    DARWIN_SANDBOX_SYSTEM_DEBUG);
+        return (GuestSyscallResult){.value = error ? error : kernel_sys_ptrace(task, args)};
+    }
     case 310: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 0)};
     case 311: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 1)};
     case 62: return (GuestSyscallResult){.value = kernel_kill(task, args[0], args[1])};
-    case 63: return (GuestSyscallResult){.value = uname_guest(memory, (GuestAddress){args[0]}, "x86_64")};
+    case 63: return (GuestSyscallResult){.value = uname_guest(task, (GuestAddress){args[0]}, "x86_64")};
     case 72: return (GuestSyscallResult){.value = fcntl_guest(task, GUEST_X86_64, args)};
     case 73: return (GuestSyscallResult){.value = file_call(task, KFILE_FLOCK, args)};
     case 74: case 75: return (GuestSyscallResult){.value = file_call(task, KFILE_FSYNC, args)};

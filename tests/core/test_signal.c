@@ -87,7 +87,7 @@ static void check_exec_and_clone(KernelTask *task) {
     CHECK_EQ(kernel_signal_action(&process, SIGUSR1_)->handler, KERNEL_SIG_DFL);
 
     KernelTask child;
-    kernel_task_clone(&child, task);
+    kernel_task_clone(&child, task, 1);
     CHECK(child.process == &process);
     CHECK_EQ(child.signal_mask, task->signal_mask);
 }

@@ -11,15 +11,23 @@
 #include "core/snapshot/snapshot.h"
 #include "window_memory.h"
 
+int64_t darwin_guest_spawn(KernelTask *caller, const DarwinSpawnRequest *request);
+void darwin_guest_unlock_for_wait(void);
+void darwin_guest_lock_after_wait(void);
+void darwin_guest_child_notice(void *context, const KernelPidNotice *notice);
 // The process's children as the instance's table sees them (darwin_guest.c, "Host children"):
 // what the relay does at each service, which takes what it needs; and the table host's collect,
 // wait and receive (core/instance/process_table.h, KernelProcessTableHost), in a wait's call
 // (receive takes the process's SIGNAL locks, to the end of the call).
 void darwin_guest_service_children(void);
+void darwin_guest_quiesce_relays(int enable);
 void darwin_guest_collect_children(void);
 int darwin_guest_wait_children(KernelTask *waiter, _Atomic uint32_t *events, uint32_t seen);
 void darwin_guest_receive_child_signals(void);
 void darwin_guest_after_fork_ready(void);
+typedef void (*DarwinMappedFileHook)(void *backend, uint64_t start, uint64_t size, uint64_t offset, int fd);
+void darwin_guest_set_mapped_file_hook(DarwinMappedFileHook hook);
+void darwin_guest_notify_mapped_file(GuestMemory *memory, uint64_t start, uint64_t size, uint64_t offset, int fd);
 // The engine that runs the process's guest code (fixed_native.c for AArch64 guests, x86_engine.c for
 // x86-64 ones): the guest's architecture, and what the process asks of the engine.
 typedef struct {
@@ -35,6 +43,8 @@ typedef struct {
     // a negative errno: the process ends with SIGSEGV). The caller keeps `program`.
     int (*build)(KernelProgram *program);
     int (*replace)(KernelProgram *program);
+    // Optional: replaces the running program for Darwin posix_spawn(POSIX_SPAWN_SETEXEC).
+    int (*exec_spawn)(KernelProgram *program, const DarwinSpawnRequest *set_exec);
     // In a fork child that goes on running the parent's program (an inline vfork's execve): the
     // engine's state, of which only the calling thread's is left.
     void (*forked)(void);
@@ -190,6 +200,11 @@ int darwin_darwin_to_linux_sig(int dsig);
 // The host descriptor of guest descriptor `fd` when the guest may map it (darwin_file_mappable),
 // else -1.
 int darwin_guest_file(int fd);
+int darwin_guest_lower_file(int fd);
+int darwin_guest_trace_fd(void);
+int darwin_guest_root_device_status(uint64_t *status);
+int darwin_guest_sandbox_builtin(const char *name, uint8_t *output, size_t *size);
+int64_t darwin_guest_map_shared_object(const struct MmSource *source, uint64_t offset, uint64_t size, unsigned protection);
 int darwin_linux_errno(int error);
 
 #endif

@@ -88,6 +88,12 @@ enum {
     // Generic virtual device state section (core/snapshot/device.h): device_type, instance_name,
     // format_version, flags (REQUIRED/OPTIONAL), and device-owned TLV stream.
     SNAPSHOT_DEVICE = 28,
+    // Per-process Darwin ABI state (Mach ports, workqueue, HID queues, per-thread Darwin state).
+    SNAPSHOT_DARWIN_PROCESS = 29,
+    // Session-level Darwin/instance KernelChannels state (open channels, holders, queued slots/payloads).
+    SNAPSHOT_DARWIN_CHANNELS = 30,
+    // Session-level Darwin shared memory & IOSurface backings (KERNEL_OBJECT_DARWIN_MEMORY/SURFACE).
+    SNAPSHOT_DARWIN_BACKINGS = 31,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
@@ -240,6 +246,7 @@ int kernel_snapshot_session_restore(const struct SnapshotSource *source,
                                     char *err_msg, size_t err_cap);
 // The leader drops staging references after every member has imported its tmpfs files and mappings.
 void kernel_snapshot_finish_session_tmpfs(const KernelFiles *files);
+void kernel_snapshot_finish_darwin_backings(struct Instance *inst, struct GuestMemory *memory);
 void snapshot_get_bytes(SnapshotReader *reader, void *out, size_t size);
 // `size` bytes in place, or NULL past the end.
 const void *snapshot_get_view(SnapshotReader *reader, size_t size);

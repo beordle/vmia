@@ -436,7 +436,8 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 
 int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *file, const uint64_t args[6]) {
     if (file->ops && file->ops->mmap) return file->ops->mmap(file->metadata, args, map_memfd, image);
-    if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, image);
+    if (kernel_tmpfs_is_memfd(file) || kernel_tmpfs_is_darwin_shm(file))
+        return kernel_tmpfs_object_map(file, args, map_memfd, image);
     const void *bytes;
     size_t size;
     if (!kernel_imagefs_contents(file, &bytes, &size)) {

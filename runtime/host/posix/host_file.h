@@ -108,6 +108,9 @@ void host_file_set_owner_broker(HostOwnerBroker broker);
 void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode));
 void host_file_set_fchmodat_broker(int (*fn)(int dir, const char *name, unsigned mode));
 void host_file_set_futimens_broker(int (*fn)(int fd, const struct timespec times[2]));
+// The locks a caged worker holds on an open file (a snapshot's list) come from the broker, which
+// reads the worker's /proc fdinfo: the cage opens no /proc path.
+void host_file_set_fd_locks_broker(ssize_t (*fn)(int fd, char *out, size_t cap));
 // The record itself, for core/fs/hostfs.h: read (1 with *out, 0 when the file has none, or a negative
 // Linux errno) and written (NULL removes it; -LINUX_EPERM where the host keeps none). Never follows
 // `name`.

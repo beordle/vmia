@@ -96,7 +96,7 @@ int kernel_process_enter_outside(KernelTask *task, KernelFiles *files, const Con
 void kernel_process_show(KernelProcess *process, const KernelExec *program) {
     KernelProcessTable *table = kernel_process_table(process);
     if (table && process->pid > 0)
-        kernel_ptable_set_program(table, process->pid, program->path, program->program, program->argc, program->argv);
+        kernel_ptable_set_program(table, process->pid, program->path, program->program, program->argc, program->argv, NULL);
 }
 
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread) {
@@ -506,7 +506,10 @@ int64_t kernel_waitid(KernelTask *task, const GuestFdTable *files, const uint64_
 // ---- Signals ------------------------------------------------------------------------------------
 
 // May `sender` signal `target` (kill(2)'s check_kill_permission)? Its own process always.
-static int may_signal(const KernelTask *sender, int32_t session, const KernelSignalTarget *target, int signal) {
+int kernel_process_may_signal(const KernelTask *sender, KernelProcessTable *table, int32_t session,
+                              const KernelSignalTarget *target, int signal) {
+    int error = kernel_ptable_darwin_sandbox_signal(table, sender->process->pid, target);
+    if (error) return error;
     if (target->tgid == sender->process->pid) return 0;
     return kernel_cred_may_signal(kernel_task_cred(sender), target->uid, target->suid, signal,
                                   session && target->sid == session);
@@ -550,7 +553,7 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
         if (!target) return -LINUX_ESRCH;
         KernelSignalTarget thread;
         int error = kernel_ptable_thread_target(table, group, target, &thread);
-        if (!error) error = may_signal(sender, session, &thread, signal);
+        if (!error) error = kernel_process_may_signal(sender, table, session, &thread, signal);
         if (error) return error;
         if (!kernel_ptable_init_signal_allowed(table, sender->process->pid, thread.tgid, signal)) return 0;
         // Nothing left to signal, or not started yet: as if it had arrived and been dropped.
@@ -573,7 +576,7 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
     for (int index = 0; index < count; ++index) {
         // A group or everyone: those the sender may not signal are left out, and EPERM only when
         // that is all of them.
-        int64_t error = may_signal(sender, session, &targets[index], signal);
+        int64_t error = kernel_process_may_signal(sender, table, session, &targets[index], signal);
         if (!error && !targets[index].zombie && targets[index].host &&
             kernel_ptable_init_signal_allowed(table, sender->process->pid, targets[index].tgid, signal))
             error = kernel_process_queue_signal(table, sender, &targets[index], 0, info);
@@ -699,7 +702,7 @@ int kernel_terminal_access(KernelTask *task, const GuestFdResource *resource, Ke
     if (!background || kernel_ptable_job(table, pid, JOB_GET_GROUP, 0, 0, 0, &group)) return 0;
     if (access == KERNEL_TERMINAL_WRITE && !stops_output(resource)) return 0;
     int signal = access == KERNEL_TERMINAL_READ ? LINUX_SIGTTIN : LINUX_SIGTTOU;
-    if (kernel_signal_action(task->process, signal)->handler == KERNEL_SIG_IGN ||
+    if (__atomic_load_n(&task->process->actions[signal - 1].handler, __ATOMIC_ACQUIRE) == KERNEL_SIG_IGN ||
         (task->signal_mask & (UINT64_C(1) << (signal - 1))))
         return access == KERNEL_TERMINAL_READ ? -LINUX_EIO : 0;
     // An orphaned group would stay stopped, with nobody of its session to continue it.

@@ -161,7 +161,8 @@ int darwin_worker_main(const WorkerStart *start) {
         return report("--user is not UID or UID:GID");
     execution.trace = debug_option("shadow-trace") != NULL;
     execution.diagnostic_fd = STDERR_FILENO;
-    if (execution.trace || debug_option("shadow-stats")) {
+    if (execution.trace || debug_option("shadow-stats") || getenv("ELFRUN_SYSCALL_STATS") ||
+        getenv("ELFRUN_TRACE_PROC") || getenv("ELFRUN_OSLOG_STDERR")) {
         // Guest dup2 and close may replace standard error after a fork.
         int fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);
         if (fd >= 0) execution.diagnostic_fd = fd;
@@ -186,6 +187,17 @@ int darwin_worker_main(const WorkerStart *start) {
         snapshots = 0;
         darwin_space_randomize(&execution.space, darwin_guest_process()->instance);
     }
+    int boot_darwin = getenv("ELFRUN_DARWIN_INIT") != NULL;
+    if (!restoring) {
+        KernelProcess *process = darwin_guest_process();
+        KernelProcessTable *table = kernel_cred_table(process);
+        if (!boot_darwin && table && table->records &&
+            (table->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) && !table->records->darwin_init)
+            boot_darwin = 1;
+        if (!table || (boot_darwin ? kernel_ptable_darwin_start_init(table, process->pid)
+                                   : kernel_ptable_darwin_join_init(table, process->pid)))
+            return report("cannot enter the Darwin boot PID namespace");
+    }
     if (start->tty && !restoring) {
         int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
         int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
@@ -195,7 +207,7 @@ int darwin_worker_main(const WorkerStart *start) {
             posix_pty_bridge_start(&main_thread.task, table, in_dup, out_dup, -1, start->tty_cols, start->tty_rows))
             return report("cannot allocate the exec pseudo-terminal");
     }
-    if (start->gpu != RUN_GPU_OFF) {
+    if (start->gpu != RUN_GPU_OFF && !boot_darwin) {
         char why[160] = "cannot initialize GPU";
         DarwinGles *gles = darwin_gles_start(why, sizeof(why));
         if (!gles) {
@@ -209,9 +221,13 @@ int darwin_worker_main(const WorkerStart *start) {
     if (start->audio) {
         char why[160] = "cannot initialize audio";
         DarwinAudio *audio = darwin_audio_start(why, sizeof(why));
-        if (!audio) return report(why);
-        darwin_guest_process()->instance->audio = kernel_audio_new(darwin_audio_host(audio));
-        if (!darwin_guest_process()->instance->audio) return report("cannot initialize /dev/dsp");
+        if (!audio) {
+            if (!boot_darwin) return report(why);
+        } else {
+            darwin_guest_process()->instance->audio = kernel_audio_new(darwin_audio_host(audio));
+            if (!darwin_guest_process()->instance->audio && !boot_darwin)
+                return report("cannot initialize /dev/dsp");
+        }
     }
     if (start->gui) {
         char why[160] = "cannot initialize display";
@@ -234,8 +250,8 @@ int darwin_worker_main(const WorkerStart *start) {
     GuestAddress sp, entry;
     char message[256];
     const char *error = aarch64_guest_first_program(&execution.space, start->argv.count, (char *const *)start->argv.items,
-                                                    start->env.count, (char *const *)start->env.items, &sp, &entry,
-                                                    message, sizeof(message));
+                                                    boot_darwin ? 0 : start->env.count, (char *const *)start->env.items,
+                                                    &sp, &entry, message, sizeof(message));
     if (error) return report(error);
     worker_start_ready(start);
     if (hv_aarch64_selected())

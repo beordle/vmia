@@ -14,6 +14,8 @@ void darwin_futex_interrupt_tid(KernelFutexTable *table, uint32_t tid);
 void darwin_futex_exit_robust_list(KernelFutexTable *table, const GuestMemory *memory,
                                    uint64_t head_addr, uint32_t tid);
 void darwin_futex_reset_after_fork(KernelFutexTable *table);
+int darwin_futex_wait_until(KernelFutexTable *table, const GuestMemory *memory, pthread_mutex_t *lock,
+                            uint64_t address, uint32_t expected, const KernelTimespec *deadline, uint32_t tid);
 // The futexes of the instance's shared mappings wait in its table (core/event/futex.h,
 // KernelFutexShared), where another process of the instance wakes them, as on Linux and Windows;
 // the others stay this process's. Kept across fork (darwin_futex_reset_after_fork).

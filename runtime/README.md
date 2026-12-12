@@ -16,6 +16,81 @@ The Apple Silicon macOS worker runs AArch64 Linux code through its shadow transl
 
 Historical compatibility desktop/checkpoint builds were archived at the `legacy-archive` git tag.
 
+## Experimental Darwin boot on Apple Silicon
+
+```sh
+elfrun boot-darwin --rootfs /path/to/macos-rootfs
+```
+
+Pass a mounted macOS root with its matching dyld cache and system files. On the validation Mac, `/` selects its installed macOS root. The launcher mounts the root read-only, creates a temporary upper layer, and loads the supplied root's original `/sbin/launchd` as PID 1 in the VMIA core. Ctrl+C stops the instance and removes its temporary layer.
+
+To reuse warm guest state (such as `securityd` MDS databases, `opendirectoryd` local nodes, and `authd` state) across boots, point `ELFRUN_ROOT_UPPER` at a persistent host directory. The launcher keeps existing files in place and leaves the directory on exit.
+
+```sh
+ELFRUN_ROOT_UPPER=/path/to/upper elfrun boot-darwin --rootfs /path/to/macos-rootfs
+```
+
+### Apple Silicon translation cache trade-offs
+
+The shadow engine's cross-process cache index ([engine/shadow/share.c](engine/shadow/share.c)) and on-disk persistence ([engine/shadow/share_cache.c](engine/shadow/share_cache.c)) are platform-independent. On Apple Silicon macOS, however, `MAP_JIT` mappings are enforced as per-thread W^X by hardware APRR and cannot be shared across processes as common physical pages. This leaves two host-backend strategies, both confined entirely to `host/darwin/` with no impact on Linux or Windows portability:
+
+| Aspect | Route A: Dual-mapped RX + RW alias (`host/darwin/shadow_share.c`) | Route B: Pure `MAP_JIT` + `share_cache` |
+| --- | --- | --- |
+| **On-disk cache persistence** | **Supported.** `share_cache` reads cached machine code as plain data into the RW alias; it does not `mmap(PROT_EXEC)` unsigned files. | **Supported.** `share_cache` reads cached machine code into each process's `MAP_JIT` pool under `pthread_jit_write_protect_np`. |
+| **Live cross-process sharing** | **Supported.** All workers in an instance share one set of physical code pages with zero copy. | **Not supported.** `MAP_JIT` pages are private to each worker process; reuse across processes happens via disk cache on launch. |
+| **Memory footprint** | **Low** (1 physical copy shared across all guest daemons). | **Higher** (1 private copy per worker process). |
+| **W^X security** | **Weaker.** Keeps a live host RW alias to executable pages (isolated from the guest by `ELFRUN_WINDOW`, but a broader host attack surface). | **Stronger.** Hardware APRR enforces W^X per thread with no persistent RW alias. |
+| **Distribution & signing** | Works with local ad-hoc signing. Hardened Runtime / Developer ID notarization requires `com.apple.security.cs.allow-unsigned-executable-memory`; disallowed on the Mac App Store and iOS. | Requires only `com.apple.security.cs.allow-jit`, which is standard for Hardened Runtime and Developer ID notarization. |
+
+In short, Route A optimizes multi-daemon memory footprint and live cross-process reuse at the expense of hardware W^X and stricter distribution entitlements, whereas Route B keeps Apple's standard `allow-jit` security model at the expense of per-process code duplication. Both routes support on-disk translation caching without external compilers or shell hooks.
+
+Select the mode at runtime with `ELFRUN_SHADOW_SHARE` (`auto` / `1` default: try Route A, automatically fall back to Route B via `csops` if Hardened Runtime lacks `allow-unsigned-executable-memory`; `dual` to force Route A; `jit` to force Route B; `0` to disable) and enable on-disk persistence with `ELFRUN_CACHE_DIR=/path/to/cache`. To sign the local worker bundle with `allow-unsigned-executable-memory` for Route A, build with `ELFRUN_BUILD_SHARED_CODE=1 sh runtime/build.sh BUILD_DIR`.
+
+To view the virtual display, start the instance with a control socket. Run the viewer in another terminal.
+
+```sh
+elfrun boot-darwin --rootfs /path/to/macos-rootfs --instance /path/to/control.sock
+vmia display /path/to/control.sock
+```
+
+The host window appears after the first guest frame. Closing it disconnects the viewer. Use `elfrun instance-stop /path/to/control.sock` to shut down the instance.
+
+Use `ELFRUN_TRACE=1` to trace guest system calls and child program loads. On the installed macOS root, `com.apple.nfsconf` ran the original `/sbin/mount_nfs configupdate` and exited successfully. The original `syslogd` activated `com.apple.system.logger`. The original `dirhelper` daemon registers with guest `launchd` after setting up activity tracking in the VMIA process table.
+
+On macOS build `25A362` the boot smoke test checks that the original Mach-O `launchd` starts as guest PID 1 and launches `com.apple.xpc.smd` from the same root.
+
+```sh
+sh tests/elf-runtime/darwin_abi_smoke.sh /absolute/path/to/elfrun work/darwin-boot boot-darwin /path/to/macos-rootfs
+```
+
+Each boot starts with an empty `/private/var/folders` in the upper layer. On the installed macOS root, the original `dirhelper` creates the boot user's cache tree with its `folders` storage label and `SF_NOUNLINK` flags. The macOS launcher verifies the Apple signatures of `dirhelper` and dyld and supplies their digests to the core. The core matches the actual executable and interpreter loaded from the read-only root and limits label assignment to descendants of `/private/var/folders`. The protection prevents guest deletion, renaming or replacement of the marked directories.
+
+Guest `launchd` loads the original WindowServer service definition. On macOS build `25A362`, the core can install compiled profiles that restrict Mach lookup and registration by name and file changes by path. The core supplies the `mach-lookup` and `mach-register` decisions for guest `launchd` through `sandbox_check`, including a guest PID generation check for audit-token queries. The common VFS enforces `file-write-create` before creating entries, `file-write-flags` on the retained directory, and `file-write-unlink` before removing or replacing entries. Process policies survive `fork` and `exec`, including a transition from a Darwin Mach-O to a Linux ELF.
+
+Darwin's numeric and named sysctl calls share the same guest controls. Mutating `kern.hostname` or `hw.mempath` requires both guest privileges and an allowed `sysctl-write` rule for the resolved name. The `sandbox-sysctl` smoke test verifies the write policy through both syscall forms and checks the resulting values. Profiles may deny `dynamic-code-generation` because guest `MAP_JIT` mappings are unavailable.
+
+The shared process table enforces the guest's `signal` rules whenever a guest sends a signal or probes a target with signal zero. It distinguishes a direct child from other processes, and self-signals remain allowed as on Darwin. The `sandbox-files` smoke test exercises this from the original Darwin library and after replacing a Mach-O with a Linux ELF.
+
+The VFS enforces `file-write-data` when opening an existing file for writing, truncating it by path, or checking `W_OK`. A process may still use a writable descriptor it acquired before installing the policy, including for `ftruncate` and shared mappings. When the policy authorizes only creation, the VFS requires an atomic exclusive create. When the policy authorizes only opening an existing file, the VFS removes `O_CREAT` before opening it.
+
+The VFS checks `file-write-mode`, `file-write-owner` and `file-write-times` when changing permissions, ownership or access and modification timestamps. Descriptor-based changes check the retained file's current guest path. A restriction requiring a path denies a descriptor that no longer has a stable name.
+
+The core translates Darwin's supported descriptor and terminal `ioctl` commands into the shared FD operations. Device controls such as setting terminal geometry use the descriptor's guest path for `file-ioctl`. The root volume status query via `fsctl` or `ffsctl` checks `system-fsctl` by command group and number before asking the rootfs adapter.
+
+The core checks `file-map-executable` when a file is first mapped with execute permission and when mapping the dyld shared cache. Original dyld can query the same rule by path to report a denied mapping. The `sandbox-mmap` smoke test loads an Apple-signed library from the rootfs, calls an exported function, and verifies that dyld reports a Sandbox denial for a second library.
+
+Darwin `getxattr` and `fgetxattr` use the common VFS check for `file-read-xattr`. The macOS rootfs broker reads the value by open descriptor after the core authorizes the operation. A path lookup may follow a symlink to the target or select the symlink itself. Listing attribute names and resource-fork reads with a nonzero offset remain unsupported on the macOS rootfs adapter.
+
+The shared exec loader checks `process-exec` on the initial executable and `process-exec-interpreter` on each shebang interpreter. It resolves these checks against the retained open file and preserves the profile across exec. Profiles that request a sandbox transition at exec remain unsupported.
+
+Path decisions support literal, prefix and subpath patterns with ASCII case folding. The matcher supports long alternatives, fixed-width byte classes and groups that combine anchored and unanchored alternatives. The public Darwin guest evaluates `system-attribute apple-internal` as false. Creation decisions also use the vnode type. A rename or hard link with a pathname source requires the destination rule to allow every supported type because the filesystem may see a different source entry at commit. The core rejects profiles with restrictions outside the operation hooks it supports. The original WindowServer profile still needs additional file, device, and process policy hooks. Guest WindowServer startup and GUI are pending.
+
+Apple's original IOKit framework and `ioreg` can query the VMIA device registry through guest Mach rights. The registry publishes `IOService` and `IODeviceTree` planes. Clients can look up paths, match by provider class or published resource name, traverse the registry, and read binary property snapshots. The original `IOMobileFramebuffer` framework discovers one guest display through the device tree and the initial matching notification, opens its user client, and reads its 1280 by 720 pixel size. It can submit one full-screen BGRA layer from an IOSurface. VMIA copies the pixels into the instance's scanout buffer before completing the swap. The submitting process can read the frame back into a separate IOSurface. The macOS viewer presents the scanout through the existing Cocoa display adapter. Guest input is pending.
+
+The registry also publishes `IOSurfaceRoot`. The original IOSurface framework finds it by service name, opens a VMIA-managed Mach connection and queries dimension limits, row stride and alignment. The core applies the guest's `iokit-open-user-client` rules to the client and service class hierarchies. Inside a VMIA instance, `IOSurfaceCreate` can allocate a packed pixel buffer and a control page through the core VM. The core handles the framework's lock, unlock and release traps. `IOSurfaceCreateMachPort` exports a guest send right and `IOSurfaceLookupFromMachPort` maps the same VMIA backing in the receiving process. The Mach queue retains the backing while the right is in transit. The `iokit` smoke test checks pixel and seed changes in two original framework clients, release after the guest replaces a page at the buffer address, and import after the creating process releases its references. Multi-plane surfaces are pending.
+
+Darwin's named POSIX shared memory uses the instance's tmpfs objects and FD table. Names are distinct from filesystem paths. The core checks the guest's Sandbox rules on creation, reopening, sizing, mapping and removal. The `shm` smoke test shares a mapping across a Darwin fork and exec and checks the rules for the name used by WindowServer's watchdog. Checkpointing Darwin shared-memory objects is pending.
+
 ## vmia on macOS
 
 `vmia` on macOS is the command of every other host (`cli/main.c`; the options are `vmia --help`'s and AGENTS.md's) and, started by an instance's supervisor, the worker of its processes too (`host/darwin/launch.c`, `instance_role`). Two builds, both compiled with `-Wall -Wextra -Werror` from `sources.txt` targets:

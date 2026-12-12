@@ -257,6 +257,64 @@ static void check_clone_parent(void) {
     free(records);
 }
 
+static void check_parentless_init_session(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    int32_t init = 501;
+    KernelCredentials root = kernel_cred_make(0, 0);
+    CHECK_EQ(kernel_ptable_add_process(&table, init, 0, SIGCHLD_, init, init, "/sbin/launchd"), init);
+    CHECK_EQ(kernel_ptable_set_cred(&table, init, &root), 0);
+    CHECK_EQ(kernel_ptable_new_pid_namespace(&table, init, 0), 0);
+    CHECK_EQ(kernel_ptable_pid_visible(&table, init, init), 1);
+    CHECK_EQ(kernel_ptable_group_visible(&table, init, init, 1), 0);
+    int32_t session;
+    CHECK_EQ(kernel_ptable_job(&table, init, JOB_SET_SESSION, 0, 0, 0, &session), 0);
+    CHECK_EQ(session, init);
+    CHECK_EQ(kernel_ptable_group_visible(&table, init, init, 1), 1);
+    CHECK_EQ(kernel_ptable_job(&table, init, JOB_SET_SESSION, 0, 0, 0, &session), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_new_pid_namespace(&table, init, 0), -LINUX_EINVAL);
+    free(records);
+}
+
+static void check_child_exit_identity(void) {
+    KernelProcessTable table;
+    KernelProcessTableHost mailbox = recording;
+    mailbox.child_signal_mailbox = 1;
+    KernelPidTable *records = new_table(&table, &mailbox);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL), 1);
+    int32_t child = fork_of(&table, 1);
+
+    KernelPidRecord record;
+    CHECK_EQ(kernel_ptable_get(&table, child, &record), 0);
+    record.cred.uid = 1234;
+    CHECK_EQ(kernel_ptable_set_cred(&table, child, &record.cred), 0);
+    kernel_ptable_sigchld(&table, 1, KERNEL_SIGCHLD_AUTOREAP);
+    kernel_ptable_exit(&table, child, EXITED_3);
+    CHECK_EQ(kernel_ptable_get(&table, child, &record), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, NULL, NULL), -LINUX_ECHILD);
+    LinuxSignalfdSiginfo info = {0};
+    CHECK_EQ(kernel_ptable_take_child_signal(&table, child, &info, NULL), 0);
+    CHECK_EQ(kernel_ptable_take_child_signal(&table, 1, &info, NULL), 1);
+    CHECK_EQ(info.ssi_pid, (uint32_t)child);
+    CHECK_EQ(info.ssi_uid, 1234);
+    CHECK_EQ(info.ssi_status, 3);
+    CHECK_EQ(kernel_ptable_take_child_signal(&table, 1, &info, NULL), 0);
+
+    child = fork_of(&table, 1);
+    kernel_ptable_sigchld(&table, 1, KERNEL_SIGCHLD_IGNORE);
+    kernel_ptable_exit(&table, child, EXITED_0);
+    kernel_ptable_sigchld(&table, 1, KERNEL_SIGCHLD_AUTOREAP);
+    CHECK_EQ(kernel_ptable_take_child_signal(&table, 1, &info, NULL), 0);
+
+    child = fork_of(&table, 1);
+    kernel_ptable_exit(&table, child, EXITED_3);
+    CHECK(kernel_ptable_needs_child_receiver(&table, 1));
+    kernel_ptable_exit(&table, 1, EXITED_0);
+    CHECK_EQ(kernel_ptable_take_child_signal(&table, 1, &info, NULL), 0);
+    CHECK_EQ(records->child_signals[0].info.ssi_signo, 0);
+    free(records);
+}
+
 static void check_child_signal_mailbox(void) {
     const KernelProcessTableHost mailbox_host = {
         .child_signal_mailbox = 1, .alive = host_alive, .notify = record_notice,
@@ -715,8 +773,8 @@ static void check_programs(void) {
     KernelPidTable *records = new_table(&table, NULL);
     kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL);
     char *argv[] = {"/bin/sh", "-c", "sleep 1", NULL};
-    CHECK_EQ(kernel_ptable_set_program(&table, 1, "/bin/sh", "/bin/busybox", 3, argv), 0);
-    CHECK_EQ(kernel_ptable_set_program(&table, 99, "x", "/x", 0, NULL), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_set_program(&table, 1, "/bin/sh", "/bin/busybox", 3, argv, NULL), 0);
+    CHECK_EQ(kernel_ptable_set_program(&table, 99, "x", "/x", 0, NULL, NULL), -LINUX_ESRCH);
     // A fork child runs its parent's program until it calls execve.
     int32_t child = fork_of(&table, 1);
     int32_t thread = kernel_ptable_add_thread(&table, child, 7), other = kernel_ptable_add_thread(&table, child, 8);
@@ -746,7 +804,7 @@ static void check_programs(void) {
     memset(long_exe, 'e', sizeof(long_exe) - 1);
     long_exe[0] = '/';
     long_exe[sizeof(long_exe) - 1] = 0;
-    CHECK_EQ(kernel_ptable_set_program(&table, child, "prog", long_exe, 2, long_argv), 0);
+    CHECK_EQ(kernel_ptable_set_program(&table, child, "prog", long_exe, 2, long_argv, NULL), 0);
     CHECK_EQ(kernel_ptable_view(&table, child, &view), 0);
     CHECK_EQ(view.program.cmdline_length, (uint32_t)KERNEL_PID_CMDLINE);
     CHECK(!memcmp(view.program.cmdline, "prog\0aaa", 8) && !view.program.cmdline[KERNEL_PID_CMDLINE - 1]);
@@ -1073,6 +1131,40 @@ static void check_core_dumps(void) {
     free(records);
 }
 
+static void check_darwin_coalitions(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, "launchd"), 1);
+    uint64_t resource, jetsam;
+    CHECK_EQ(kernel_ptable_create_coalition(&table, 1, 0x400, &resource), 0);
+    CHECK_EQ(kernel_ptable_create_coalition(&table, 1, 0x410, &jetsam), 0);
+    CHECK(resource && jetsam && resource != jetsam);
+    CHECK_EQ(kernel_ptable_name_coalition(&table, 1, jetsam, "service"), 0);
+    CHECK_EQ(kernel_ptable_name_coalition(&table, 1, resource, "service"), -LINUX_EINVAL);
+    CHECK_EQ(kernel_ptable_set_coalition_write_limit(&table, 1, jetsam, 1), -LINUX_EINVAL);
+    CHECK_EQ(kernel_ptable_set_coalition_write_limit(&table, 1, resource, 1), 0);
+    CHECK_EQ(kernel_ptable_charge_coalition_write(&table, resource, 1024), 0);
+    CHECK_EQ(kernel_ptable_charge_coalition_write(&table, resource, (1u << 20) - 1024), 1u << 20);
+    CHECK_EQ(kernel_ptable_charge_coalition_write(&table, resource, 1), 0);
+    int32_t child = fork_of(&table, 1);
+    KernelDarwinCoalitionMembership membership = {.id = {resource, jetsam}, .role = {1, 1}};
+    CHECK_EQ(kernel_ptable_join_spawn_coalitions(&table, child, &membership), 0);
+    CHECK_EQ(kernel_ptable_end_coalition(&table, child, resource, 0), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_end_coalition(&table, 1, resource, 0), 0);
+    CHECK_EQ(kernel_ptable_end_coalition(&table, 1, resource, 1), -LINUX_EBUSY);
+    int32_t grandchild = fork_of(&table, child);
+    KernelPidRecord record;
+    CHECK_EQ(kernel_ptable_get(&table, grandchild, &record), 0);
+    CHECK_EQ(record.darwin_coalitions.id[0], resource);
+    CHECK_EQ(record.darwin_coalitions.role[0], 0);
+    CHECK_EQ(kernel_ptable_join_spawn_coalitions(&table, fork_of(&table, 1), &membership), -LINUX_ESRCH);
+    kernel_ptable_exit(&table, child, 0);
+    kernel_ptable_exit(&table, grandchild, 0);
+    CHECK_EQ(kernel_ptable_end_coalition(&table, 1, resource, 1), 0);
+    CHECK_EQ(kernel_ptable_end_coalition(&table, 1, resource, 1), -LINUX_ESRCH);
+    free(records);
+}
+
 // A process a pidfd names keeps its wait status past its reaping (PIDFD_INFO_EXIT), by the identity
 // of its allocation; one no pidfd names does not, and the table keeps the last KERNEL_PID_EXITS.
 static void check_reaped_status(void) {
@@ -1135,6 +1227,8 @@ int main(void) {
     check_exit_and_wait();
     check_clone_signal_policy();
     check_clone_parent();
+    check_parentless_init_session();
+    check_child_exit_identity();
     check_child_signal_mailbox();
     check_observed_child_job();
     check_stop_and_continue();
@@ -1153,5 +1247,6 @@ int main(void) {
     check_notice_pending();
     check_robust_lists();
     check_core_dumps();
+    check_darwin_coalitions();
     return check_result();
 }

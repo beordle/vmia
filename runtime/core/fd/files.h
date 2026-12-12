@@ -97,6 +97,7 @@ typedef struct KernelFiles {
     struct KernelFdTableShare *table_share;
     GuestMachine machine;
     KernelFsContext *fs;
+    struct KernelTmpFs *darwin_shm;
     // Drop and retake the process locks around a call that blocks in the host.
     const KernelBlockHooks *block;
 } KernelFiles;
@@ -128,7 +129,7 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
                                 KernelFsNode root, unsigned flags);
 
 // A path resolved to a directory of one mount and a path below it.
-typedef struct {
+typedef struct KernelPath {
     const KernelMount *mount;
     KernelFsNode node;
     int node_owned;           // release node with kernel_path_release
@@ -164,6 +165,7 @@ enum {
     // KernelFsOps.open_whole and stat_whole). A result of KERNEL_FS_WALK from either, or any
     // error but ENOENT and ENOTDIR, sends the caller to resolve the path again without it.
     KERNEL_PATH_WHOLE = 8,
+    KERNEL_PATH_NO_SYMLINKS = 16,
 };
 
 // The guest path to resolve next for a whole path (KernelPath.whole) whose last component is a
@@ -194,6 +196,11 @@ int kernel_files_may_use(const KernelFsOps *ops);
 // lower layer (KernelMount.fallback), that describes its files (KernelFsOps.describe_file).
 // Returns 0, -LINUX_ENOENT when no mount knows the file, or KERNEL_RESTART_EXCLUSIVE.
 int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap);
+// Also returns the guest mount presenting the file. A mount's lower layer shares its namespace.
+int kernel_files_describe_file_mount(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap,
+                                     const KernelMount **owner);
+// The part of an absolute guest path below a known mount, with a leading slash.
+const char *kernel_mount_relative_path(const KernelMount *mount, const char *path);
 
 // The mount a normalized absolute path is in, with the path below the mount's prefix; NULL when
 // no mount holds it.
@@ -209,6 +216,10 @@ int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsN
 int kernel_files_set_cwd_path(KernelFiles *files, KernelPath *path);
 // Makes the directory open as `fd` the working directory.
 int kernel_files_fchdir(KernelFiles *files, int fd);
+typedef int (*KernelDirectoryAttributeCheck)(void *context, const char *path, const char *mount_path);
+// The check receives the path of the same retained directory that will be modified.
+int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value,
+                                  KernelDirectoryAttributeCheck check, void *context);
 // A file that travels between processes of the instance (KernelFsOps.owns): the key of the mount
 // whose file system opened `file`, which the receiving process finds its own copy of the mount by
 // (0: none), and the receiver's side, which makes that mount's open file again: of `handle`, the
@@ -252,6 +263,8 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
 // Also returns the path walked, in the instance's root coordinates. Do not pass KERNEL_PATH_WHOLE.
 int kernel_path_resolve_absolute(KernelFiles *files, const char *path, unsigned flags, KernelPath *out,
                                   char *absolute, size_t cap);
+// A resolved entry's absolute name in the guest mount namespace, including a missing last component.
+int kernel_path_guest_name(const KernelPath *path, char *out, size_t size);
 void kernel_path_release(KernelPath *path);
 // After a call that changed the entry `path` names (made, removed or renamed it, or changed its
 // mode, owner or attributes), once its file system made the change: what the directory entry

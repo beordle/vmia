@@ -56,6 +56,8 @@ void kernel_signal_wait_mask_end(KernelTask *task, int64_t result);
 // Dispositions under the SIGNAL class's locks. The async arrival path reads the process's
 // handler cache instead. A copy is used for fork, exec handoff and snapshot serialization.
 const LinuxSigAction *kernel_signal_action(const KernelProcess *process, int signal);
+int kernel_signal_set_action(KernelProcess *process, int signal, LinuxSigAction update);
+void kernel_signal_default_mask(KernelTask *task, uint64_t mask);
 void kernel_signal_copy_actions(const KernelProcess *process, LinuxSigAction actions[64]);
 // CLONE_CLEAR_SIGHAND for a child's private table, including a fork handoff.
 void kernel_signal_clear_actions(LinuxSigAction actions[64]);
@@ -280,6 +282,7 @@ int64_t kernel_sigreturn(KernelTask *task);
 int64_t kernel_sigaltstack(KernelTask *task, uint64_t ss, uint64_t old_ss);
 // rt_sigsuspend(mask, sigsetsize): waits with `mask` until a signal is deliverable.
 int64_t kernel_sigsuspend(KernelTask *task, uint64_t mask, uint64_t sigsetsize);
+int64_t kernel_sigsuspend_mask(KernelTask *task, uint64_t mask);
 // pause: waits with the thread's own mask.
 int64_t kernel_pause(KernelTask *task);
 // rt_sigpending(set, sigsetsize).

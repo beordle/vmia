@@ -55,7 +55,7 @@ static int64_t map_file_pread(const MmSpace *view, const GuestFdResource *file, 
 
 static int64_t map_shared_file(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6]) {
     enum { LINUX_PROT_WRITE = 2 };
-    if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd_cb, (void *)view);
+    if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_object_map(file, args, map_memfd_cb, (void *)view);
     const void *bytes;
     size_t size;
     if (!kernel_imagefs_contents(file, &bytes, &size)) {

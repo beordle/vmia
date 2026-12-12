@@ -2,6 +2,7 @@
 // process's name, sched_getaffinity, sched_getparam, getcpu, getrandom, splice's answer, chroot,
 // signalfd's arguments, and inotify's stand-in (sys_misc.h).
 #include "sys_misc.h"
+#include "abi/darwin/sandbox.h"
 #include "core/task/seccomp.h"
 #include "linux_errno.h"
 #include "fs/kernfs.h"
@@ -44,14 +45,18 @@ int64_t getrandom_guest(KernelTask *task, const uint64_t args[6]) {
     return done || !count ? (int64_t)done : -LINUX_EFAULT;
 }
 
-int64_t uname_guest(const GuestMemory *memory, GuestAddress address, const char *machine) {
+int64_t uname_guest(KernelTask *task, GuestAddress address, const char *machine) {
+    const GuestMemory *memory = task->process->memory;
     LinuxUtsname fields = {
         .sysname = "Linux",
         .release = "6.6.0",
         .version = "#1",
     };
     // The node and domain names are the guest's network identity's (core/net/identity.h).
-    snprintf(fields.nodename, sizeof(fields.nodename), "%s", kernel_net_identity.hostname);
+    char hostname[KERNEL_HOSTNAME_BYTES] = {0};
+    kernel_ptable_hostname(kernel_cred_table(task->process), hostname, 0);
+    const char *name = hostname[0] ? hostname : kernel_net_identity.hostname;
+    snprintf(fields.nodename, sizeof(fields.nodename), "%.*s", (int)sizeof(fields.nodename) - 1, name);
     snprintf(fields.domainname, sizeof(fields.domainname), "%s", kernel_net_identity.domainname);
     memcpy(fields.machine, machine, strlen(machine) + 1);
     if (guest_memory_prefix(memory, address, sizeof(fields), GUEST_WRITE) != sizeof(fields))
@@ -119,6 +124,10 @@ static int64_t thread_name(KernelTask *task, int setting, uint64_t address) {
         guest_memory_write(memory, address, task->comm, sizeof(task->comm));
         return 0;
     }
+    int32_t pid = task->process->pid;
+    int error = kernel_ptable_darwin_proc_access(kernel_cred_table(task->process), pid, pid,
+                                                DARWIN_SANDBOX_PROCESS_SETCONTROL);
+    if (error) return error;
     char name[sizeof(task->comm)] = {0};
     size_t readable = guest_memory_prefix(memory, (GuestAddress){address}, sizeof(name) - 1, GUEST_READ);
     if (!readable) return -LINUX_EFAULT;

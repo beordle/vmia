@@ -372,6 +372,8 @@ int snapshot_lazy_add(SnapshotLazy *lazy, uint64_t start, uint64_t length,
     return snapshot_lazy_add_from(lazy, 0, start, length, source_offset, stored_length, codec, shared, sha256);
 }
 
+static int fetch_and_fill_locked(SnapshotLazy *lazy, size_t idx, int reason, int report_fatal);
+
 int snapshot_lazy_arm_all(SnapshotLazy *lazy) {
     if (!lazy || !lazy->ops || !lazy->ops->arm) return 0;
     lazy_lock(lazy);
@@ -381,6 +383,13 @@ int snapshot_lazy_arm_all(SnapshotLazy *lazy) {
         if (c->state != SNAPSHOT_CHUNK_MISSING) continue;
         err = lazy->ops->arm(lazy->host, c->start, (size_t)c->length, c->shared);
         if (err) break;
+    }
+    // Shared mappings (MAP_SHARED: e.g. libdispatch/logd firehose buffers, IOSurfaces)
+    // must be hydrated eagerly before the restore barrier opens so a later-faulting
+    // process cannot overwrite live writes made by an earlier process with stale bytes.
+    for (size_t i = 0; !err && i < lazy->count; ++i) {
+        if (lazy->chunks[i].state == SNAPSHOT_CHUNK_MISSING && lazy->chunks[i].shared)
+            err = fetch_and_fill_locked(lazy, i, 1 /* FILL_REASON_READY */, 0);
     }
     if (!err) lazy->armed = 1;
     lazy_unlock(lazy);
@@ -566,14 +575,17 @@ static int fetch_and_fill_locked(SnapshotLazy *lazy, size_t idx, int reason, int
 // Ensures chunk covering `address` is filled. Caller holds lazy_lock.
 // Returns 1 if address belonged to a missing/fetching chunk (now filled), 0 if not found/already ready, <0 on error.
 static int ensure_address_locked(SnapshotLazy *lazy, uint64_t address, int reason, int report_fatal) {
+    int waited = 0;
     for (;;) {
         size_t idx = lower_bound_chunk(lazy, address);
         if (idx >= lazy->count) return 0;
         SnapshotLazyChunk *c = &lazy->chunks[idx];
         if (address < c->start || address >= c->start + c->length) return 0;
-        if (c->state == SNAPSHOT_CHUNK_READY || c->state == SNAPSHOT_CHUNK_DROPPED) return 0;
+        if (c->state == SNAPSHOT_CHUNK_DROPPED) return 0;
+        if (c->state == SNAPSHOT_CHUNK_READY) return waited ? 1 : 0;
         if (c->state == SNAPSHOT_CHUNK_FETCHING) {
             c->priority = 1;
+            waited = 1;
             lazy_wait(lazy);
             continue;
         }
@@ -584,6 +596,17 @@ static int ensure_address_locked(SnapshotLazy *lazy, uint64_t address, int reaso
 }
 
 // ---- Public operations --------------------------------------------------------------------------
+
+int snapshot_lazy_chunk_ready(SnapshotLazy *lazy, uint64_t address) {
+    if (!lazy) return 0;
+    lazy_lock(lazy);
+    size_t idx = lower_bound_chunk(lazy, address);
+    int ready = (idx < lazy->count && address >= lazy->chunks[idx].start &&
+                 address < lazy->chunks[idx].start + lazy->chunks[idx].length &&
+                 lazy->chunks[idx].state == SNAPSHOT_CHUNK_READY);
+    lazy_unlock(lazy);
+    return ready;
+}
 
 int snapshot_lazy_fault(SnapshotLazy *lazy, uint64_t address) {
     if (!snapshot_lazy_active(lazy)) return 0;

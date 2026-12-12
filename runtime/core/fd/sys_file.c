@@ -16,6 +16,7 @@
 #include "core/net/identity.h"
 #include "core/event/pipe.h"
 #include "core/event/shared_pipe.h"
+#include "core/fs/kernfs.h"
 #include "core/fs/sys_mount.h"
 #include "core/fd/owner.h"
 #include "core/task/sys_cred.h"
@@ -23,6 +24,7 @@
 #include "core/task/task.h"
 #include "core/task/call_memory.h"
 #include "core/task/clock.h"
+#include "abi/darwin/sandbox.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +40,7 @@ enum {
     MODE_CHARACTER = 0020000,
     MODE_FIFO = 0010000,
     MODE_SETGID = 02000,
+    MODE_SETUGID = 06000,
 };
 
 static int is_directory(const KernelStat *status) { return (status->mode & MODE_TYPE) == MODE_DIRECTORY; }
@@ -89,25 +92,14 @@ static int resolve_at(KernelFiles *files, const GuestMemory *memory, uint64_t di
 // prefix. -LINUX_ENOENT when the fallback does not cover it, KERNEL_RESTART_EXCLUSIVE when it does
 // and the call may not use its file system (kernel_files_may_use).
 static int fallback_path(const KernelPath *path, char *out, size_t cap) {
-    const KernelMount *mount = path->mount;
     char absolute[KERNEL_PATH_MAX];
-    strcpy(absolute, strcmp(mount->prefix, "/") ? mount->prefix : "");
-    int at_root = path->node.handle == mount->root.handle && path->node.aux == mount->root.aux;
-    if (!at_root) {
-        char directory[KERNEL_PATH_MAX];
-        if (!mount->ops->describe) return -LINUX_ENOENT;
-        int error = mount->ops->describe(mount->fs, path->node, directory, sizeof(directory));
-        if (error) return error;
-        if (strlen(absolute) + strlen(directory) >= sizeof(absolute)) return -LINUX_ENAMETOOLONG;
-        if (strcmp(directory, "/")) strcat(absolute, directory);
-    }
-    if (strlen(absolute) + strlen(path->rest) + 2 > sizeof(absolute)) return -LINUX_ENAMETOOLONG;
-    if (*path->rest || !*absolute) strcat(strcat(absolute, "/"), path->rest);
-    const char *below = kernel_path_below(absolute, mount->fallback->prefix);
+    int error = kernel_path_guest_name(path, absolute, sizeof(absolute));
+    if (error) return error;
+    const char *below = kernel_path_below(absolute, path->mount->fallback->prefix);
     if (!below) return -LINUX_ENOENT;
     if (strlen(below) >= cap) return -LINUX_ENAMETOOLONG;
     strcpy(out, below);
-    return kernel_files_may_use(mount->fallback->ops);
+    return kernel_files_may_use(path->mount->fallback->ops);
 }
 
 static int read_only(const KernelPath *path) { return (path->mount->flags & KERNEL_MOUNT_READ_ONLY) != 0; }
@@ -229,6 +221,11 @@ again:
     if (mount) *mount = path.mount;
     kernel_path_release(&path);
     return error;
+}
+
+int kernel_files_stat_at(KernelFiles *files, const GuestMemory *memory, int dirfd, uint64_t address,
+                         unsigned flags, KernelStat *out) {
+    return stat_at(files, memory, (uint64_t)(int64_t)dirfd, address, flags, out, NULL);
 }
 
 // ---- Permissions (refactor/15-credentials.md, section 6) ----------------------------------------
@@ -354,6 +351,61 @@ static int check_delete(const KernelPath *path) {
     return kernel_cred_may_delete(caller(), &dir, &victim);
 }
 
+// A NULL entry checks whether the operation can be restricted by the current policy.
+static int sandbox_named_path_access(enum KernelDarwinSandboxPathOp op, const KernelPath *entry, uint32_t mode,
+                                     const char *attribute) {
+    if (!kernel_current) return 0;
+    KernelProcess *process = kernel_current->process;
+    char path[KERNEL_PATH_MAX];
+    if (entry) {
+        int error = kernel_path_guest_name(entry, path, sizeof(path));
+        if (error) return error;
+    }
+    KernelProcessTable *table = kernel_cred_table(process);
+    const DarwinSandboxFile file = {
+        .path = entry ? path : NULL,
+        .mount_path = entry ? kernel_mount_relative_path(entry->mount, path) : NULL,
+        .xattr = attribute,
+        .mode = mode,
+    };
+    return kernel_ptable_darwin_sandbox_file(table, process->pid, op, &file);
+}
+
+static int sandbox_path_access(enum KernelDarwinSandboxPathOp op, const KernelPath *entry, uint32_t mode) {
+    return sandbox_named_path_access(op, entry, mode, NULL);
+}
+
+static int sandbox_create_access(const KernelPath *path, uint32_t mode) {
+    int access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_CREATE, NULL, 0);
+    return access <= 0 ? access : sandbox_path_access(KERNEL_DARWIN_SANDBOX_CREATE, path, mode);
+}
+
+static int sandbox_setugid(void) {
+    if (!kernel_current) return 0;
+    KernelProcess *process = kernel_current->process;
+    return kernel_ptable_darwin_sandbox_setugid(kernel_cred_table(process), process->pid);
+}
+
+static uint32_t sandbox_creation_mode(uint32_t mode) {
+    return (mode & MODE_SETUGID) && sandbox_setugid() ? mode & ~(uint32_t)MODE_SETUGID : mode;
+}
+
+static int sandbox_check_create(const KernelPath *path, uint32_t mode) {
+    int access = sandbox_create_access(path, mode);
+    if (access <= 0) return access;
+    KernelStat status;
+    return !stat_resolved(path, 1, &status) ? -LINUX_EEXIST : -LINUX_EPERM;
+}
+
+static int sandbox_check_unlink(const KernelPath *path, int remove_directory) {
+    int access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_UNLINK, NULL, 0);
+    if (access > 0) access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_UNLINK, path, remove_directory ? MODE_DIRECTORY : 0);
+    if (access <= 0) return access;
+    KernelStat status;
+    int error = stat_resolved(path, 1, &status);
+    return error ? error : -LINUX_EPERM;
+}
+
 // What opening with `kflags` asks of an existing file (KERNEL_MAY_*).
 static unsigned open_access(uint64_t kflags) {
     if (kflags & KOPEN_PATH) return 0;
@@ -367,9 +419,48 @@ static unsigned open_access(uint64_t kflags) {
     return access;
 }
 
+static int sandbox_denied_open(const KernelPath *path, uint64_t kflags) {
+    KernelStat status;
+    int error = stat_resolved(path, 1, &status);
+    if (error) return error;
+    if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
+    if (is_directory(&status) && (open_access(kflags) & KERNEL_MAY_WRITE)) return -LINUX_EISDIR;
+    if ((status.mode & MODE_TYPE) == MODE_LINK && (kflags & KOPEN_NOFOLLOW)) return -LINUX_ELOOP;
+    return -LINUX_EPERM;
+}
+
+// Access to file data is authorized when the descriptor is opened. Later I/O uses its rights.
+static int sandbox_open_data(const KernelPath *path, uint64_t *kflags, int *create_only,
+                             enum KernelDarwinSandboxPathOp op, unsigned mode) {
+    if (!(open_access(*kflags) & mode)) return 0;
+    int access = sandbox_path_access(op, NULL, 0);
+    if (access <= 0) return access;
+    KernelStat status;
+    int stat_error = stat_resolved(path, 1, &status);
+    access = sandbox_path_access(op, path, stat_error ? 0 : status.mode);
+    if (access < 0) return access;
+    if (access) {
+        int error = sandbox_denied_open(path, *kflags);
+        if (error != -LINUX_ENOENT || !(*kflags & KOPEN_CREAT)) return error;
+    }
+    // Resolution has already followed any permitted final symlink. Do not follow a replacement
+    // between checking the resolved name and the filesystem's open.
+    *kflags |= KOPEN_NOFOLLOW;
+    *create_only |= access != 0;
+    return 0;
+}
+
+static int open_new_file(const KernelPath *path, uint64_t kflags, uint32_t mode, const KernelNewOwner *owner,
+                         KernelOpened *opened) {
+    const KernelMount *mount = path->mount;
+    if (!mount->ops->open_exclusive) return -LINUX_EPERM;
+    int error = mount->ops->open_exclusive(mount->fs, path->node, path->rest, kflags | KOPEN_EXCL, mode, owner, opened);
+    return error == -LINUX_EEXIST && !(kflags & KOPEN_EXCL) ? sandbox_denied_open(path, kflags) : error;
+}
+
 // open: the access the flags ask of the file `path` names, or, when it does not exist and
 // O_CREAT makes it, creating it (*creating, with its directory for stamp_owner).
-static int check_open(const KernelPath *path, uint64_t kflags, int nofollow, int *creating, KernelStat *dir,
+static int check_open(const KernelPath *path, uint64_t kflags, int nofollow, int search, int *creating, KernelStat *dir,
                       int *have_dir) {
     *creating = *have_dir = 0;
     // A whole path is resolved for a caller that needs no check (core/fd/files.c, "Whole paths").
@@ -383,7 +474,7 @@ static int check_open(const KernelPath *path, uint64_t kflags, int nofollow, int
     if (error == KERNEL_RESTART_EXCLUSIVE) return error;
     if (error) return 0; // the open reports it
     if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return 0; // EEXIST
-    unsigned access = open_access(kflags);
+    unsigned access = search ? KERNEL_MAY_EXECUTE : open_access(kflags);
     if (!access || kernel_cred_overrides(caller())) return 0;
     uint32_t type = status.mode & MODE_TYPE;
     if (type == MODE_DIRECTORY && (access & KERNEL_MAY_WRITE)) return 0; // EISDIR, the open's
@@ -411,6 +502,10 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     else if (have_dir && !is_directory(&dir)) error = -LINUX_ENOTDIR;
     else if (have_dir && !unchecked(&path, 0))
         error = kernel_cred_permission(caller(), dir.mode, dir.uid, dir.gid, KERNEL_MAY_WRITE | KERNEL_MAY_EXECUTE);
+    if (!error) {
+        int access = sandbox_create_access(&path, MODE_REGULAR);
+        error = access > 0 ? -LINUX_EPERM : access;
+    }
     if (error) {
         kernel_path_release(&path);
         return error;
@@ -418,17 +513,25 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     error = read_only(&path)        ? -LINUX_EROFS
             : !mount->ops->tmpfile ? -LINUX_EOPNOTSUPP
                                    : mount->ops->tmpfile(mount->fs, path.node, path.rest, kflags & ~(uint64_t)KOPEN_TMPFILE,
-                                                         (uint32_t)args[3] & 07777 & ~kernel_files_umask(files), &opened);
+                                                         sandbox_creation_mode((uint32_t)args[3] & 07777 &
+                                                                               ~kernel_files_umask(files)), &opened);
     if (!error) stamp_file_owner(&path, kernel_opened_resource(&opened), &dir, have_dir);
     kernel_path_release(&path);
     return error ? error : kernel_files_install(files->table, &opened, kflags);
 }
 
-static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                                    unsigned path_flags, uint64_t guard, unsigned guard_flags) {
+    int search = (path_flags & KERNEL_OPEN_SEARCH) != 0;
+    path_flags &= ~KERNEL_OPEN_SEARCH;
     uint64_t kflags = args[2];
-    if (kflags & KOPEN_TMPFILE_BIT) return open_tmpfile(files, memory, args);
+    if (guard && (kflags & KOPEN_TMPFILE_BIT))
+        return -LINUX_EOPNOTSUPP;
+    if (kflags & KOPEN_TMPFILE_BIT)
+        return path_flags ? -LINUX_EOPNOTSUPP : open_tmpfile(files, memory, args);
     if (kflags & KOPEN_PATH) kflags &= KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW | KOPEN_CLOEXEC;
-    uint32_t mode = kflags & KOPEN_CREAT ? (uint32_t)args[3] & 07777 & ~kernel_files_umask(files) : 0;
+    uint32_t mode = kflags & KOPEN_CREAT
+        ? sandbox_creation_mode((uint32_t)args[3] & 07777 & ~kernel_files_umask(files)) : 0;
     // O_CREAT with O_EXCL makes the name, so a link there is not followed, as O_NOFOLLOW.
     int exclusive = (kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL);
     unsigned follow = (kflags & KOPEN_NOFOLLOW) || exclusive ? 0 : KERNEL_PATH_FOLLOW;
@@ -436,25 +539,48 @@ static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const u
     int error = guest_copy_string(memory, args[1], name, sizeof(name));
     if (error) return error;
     // An open that makes nothing may leave a deep path to its file system (KERNEL_PATH_WHOLE).
-    unsigned whole = kflags & KOPEN_CREAT ? 0 : KERNEL_PATH_WHOLE, links = 0;
+    unsigned whole = (kflags & KOPEN_CREAT) || path_flags ? 0 : KERNEL_PATH_WHOLE, links = 0;
     KernelPath path;
     KernelFsLink link;
 again:
-    error = kernel_path_resolve(files, (int)args[0], name, follow | whole, &path);
+    error = kernel_path_resolve(files, (int)args[0], name, follow | path_flags | whole, &path);
     if (error) return error;
     if (path.trailing_slash) {
         if (kflags & KOPEN_CREAT) error = -LINUX_EISDIR;
         kflags |= KOPEN_DIRECTORY;
     }
+    int create_denied = 0;
+    if (!error && (kflags & KOPEN_CREAT)) {
+        int access = sandbox_create_access(&path, MODE_REGULAR);
+        if (access < 0) error = access;
+        else if (access > 0 && exclusive) {
+            KernelStat status;
+            error = !stat_resolved(&path, 1, &status) ? -LINUX_EEXIST : -LINUX_EPERM;
+        } else if (access > 0) {
+            // Opening an existing file is still permitted. The actual open must not create
+            // the path if another process removes it before the filesystem receives the call.
+            kflags &= ~(uint64_t)KOPEN_CREAT;
+            create_denied = 1;
+        }
+    }
     KernelOpened opened = {0};
+    uint64_t open_flags = kflags;
+    int create_only = 0;
     int creating = 0, have_dir = 0;
     KernelStat dir;
-    if (!error) error = check_open(&path, kflags, !follow, &creating, &dir, &have_dir);
+    if (!error)
+        error = sandbox_open_data(&path, &open_flags, &create_only, KERNEL_DARWIN_SANDBOX_READ_DATA, KERNEL_MAY_READ);
+    if (!error)
+        error = sandbox_open_data(&path, &open_flags, &create_only, KERNEL_DARWIN_SANDBOX_WRITE_DATA, KERNEL_MAY_WRITE);
+    if (!error && create_only) error = check_create(&path, &dir, &have_dir);
+    else if (!error)
+        error = check_open(&path, open_flags, !follow || (open_flags & KOPEN_NOFOLLOW), search, &creating, &dir,
+                           &have_dir);
     if (!error && read_only(&path)) {
-        if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC)) error = -LINUX_EROFS;
+        if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC) || create_only) error = -LINUX_EROFS;
         else if (kflags & KOPEN_CREAT) {
             // Only an existing file opens; creating one would need write access.
-            error = open_resolved(&path, kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL), &opened);
+            error = open_resolved(&path, open_flags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL), &opened);
             if (error == -LINUX_ENOENT) error = -LINUX_EROFS;
             else if (!error && (kflags & KOPEN_EXCL)) {
                 kernel_opened_release(&opened);
@@ -467,10 +593,14 @@ again:
     // Whoever an O_CREAT makes the file for, from the moment it has its name (KernelNewOwner).
     KernelNewOwner owner;
     uint32_t made = KERNEL_S_IFREG | mode;
-    if (kflags & KOPEN_CREAT) new_owner(&dir, have_dir, &made, &owner);
+    if (open_flags & KOPEN_CREAT) new_owner(&dir, have_dir, &made, &owner);
     if (!error)
-        error = open_resolved_link(&path, kflags, made & 07777, kflags & KOPEN_CREAT ? &owner : NULL, &opened, &link);
+        error = create_only
+                    ? open_new_file(&path, open_flags, made & 07777, &owner, &opened)
+                    : open_resolved_link(&path, open_flags, made & 07777, open_flags & KOPEN_CREAT ? &owner : NULL,
+                                         &opened, &link);
     if (resolve_again(&path, error, &link, name, &whole, &links)) goto again;
+    if (create_denied && error == -LINUX_ENOENT) error = -LINUX_EPERM;
     if (!error && (kflags & KOPEN_CREAT)) kernel_path_changed(&path);
     kernel_path_release(&path);
     if (error) return error;
@@ -483,8 +613,23 @@ again:
     // with O_DIRECTORY is a directory: no need to ask (a host fstat per opendir).
     if (!opened.existing && !(kflags & (KOPEN_NOCTTY | KOPEN_PATH | KOPEN_DIRECTORY)))
         kernel_terminal_opened(kernel_current, &opened.resource);
-    return kernel_files_install(files->table, &opened, kflags);
+    if (!guard) return kernel_files_install(files->table, &opened, kflags);
+    if (opened.existing) {
+        kernel_opened_release(&opened);
+        return -LINUX_EPERM;
+    }
+    return guest_fd_add_guarded(files->table, opened.resource, guard, guard_flags);
 }
+
+int64_t kernel_files_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                            unsigned path_flags) {
+    return kernel_files_openat_guarded(files, memory, args, path_flags, 0, 0);
+}
+
+static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    return kernel_files_openat(files, memory, args, 0);
+}
+
 
 static int64_t sys_statat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     if (args[3] & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH | KERNEL_AT_NO_AUTOMOUNT))
@@ -524,6 +669,27 @@ static int permitted(const KernelStat *status, unsigned mode) {
     return kernel_fs_permitted(status->mode, status->uid, status->gid, mode);
 }
 
+static int sandbox_access_data(KernelFiles *files, int fd, const char *name, uint64_t flags,
+                               enum KernelDarwinSandboxPathOp op) {
+    int access = sandbox_path_access(op, NULL, 0);
+    if (access <= 0) return access;
+    int nofollow = (flags & KERNEL_AT_SYMLINK_NOFOLLOW) != 0;
+    KernelPath path;
+    int error = kernel_path_resolve(files, fd, name, nofollow ? 0 : KERNEL_PATH_FOLLOW, &path);
+    if (error) return error;
+    KernelStat status;
+    error = stat_resolved(&path, nofollow && !path.trailing_slash, &status);
+    if (!error) {
+        access = sandbox_path_access(op, &path, status.mode);
+        if (access > 0)
+            error = path.trailing_slash && !is_directory(&status) ? -LINUX_ENOTDIR : -LINUX_EPERM;
+        else
+            error = access;
+    }
+    kernel_path_release(&path);
+    return error;
+}
+
 static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     uint64_t mode = args[2];
     if (mode & ~(uint64_t)7) return -LINUX_EINVAL;
@@ -534,6 +700,14 @@ static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const
         char name[KERNEL_PATH_MAX];
         int error = guest_copy_string(memory, args[1], name, sizeof(name));
         if (error) return error;
+        if (*name && (mode & ACCESS_READ)) {
+            error = sandbox_access_data(files, (int)args[0], name, args[3], KERNEL_DARWIN_SANDBOX_READ_DATA);
+            if (error) return error;
+        }
+        if (*name && (mode & ACCESS_WRITE)) {
+            error = sandbox_access_data(files, (int)args[0], name, args[3], KERNEL_DARWIN_SANDBOX_WRITE_DATA);
+            if (error) return error;
+        }
         KernelPath path;
         if (*name && !kernel_path_resolve(files, (int)args[0], name, 0, &path)) {
             int result = KERNEL_FS_ACCESS_BY_MODE;
@@ -630,7 +804,8 @@ int kernel_files_mkdir(const KernelPath *path, uint32_t mode) {
     KernelStat dir;
     int have_dir;
     int error = check_create(path, &dir, &have_dir);
-    mode = MODE_DIRECTORY | (mode & 07777);
+    if (!error) error = sandbox_check_create(path, MODE_DIRECTORY);
+    mode = MODE_DIRECTORY | sandbox_creation_mode(mode & 07777);
     KernelNewOwner owner;
     new_owner(&dir, have_dir, &mode, &owner);
     if (!error)
@@ -656,6 +831,11 @@ int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device) {
     KernelStat dir;
     int have_dir;
     int error = check_create(path, &dir, &have_dir);
+    if (!error) error = sandbox_check_create(path, mode);
+    if (!error && (mode & MODE_SETUGID)) {
+        int access = sandbox_setugid();
+        if (access) error = access > 0 ? -LINUX_EPERM : access;
+    }
     KernelNewOwner owner;
     new_owner(&dir, have_dir, &mode, &owner);
     if (!error)
@@ -692,18 +872,26 @@ static int64_t sys_mknodat(KernelFiles *files, const GuestMemory *memory, const 
     return error;
 }
 
-static int64_t sys_unlinkat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+int64_t kernel_files_unlinkat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                              unsigned path_flags) {
     if (args[2] & ~(uint64_t)KERNEL_AT_REMOVEDIR) return -LINUX_EINVAL;
     int remove_directory = (args[2] & KERNEL_AT_REMOVEDIR) != 0;
     KernelPath path;
-    int error = resolve_change(files, memory, args[0], args[1], KERNEL_PATH_ENTRY, &path);
+    int error = resolve_change(files, memory, args[0], args[1], KERNEL_PATH_ENTRY | path_flags, &path);
     if (error) return error == -LINUX_EBUSY && !remove_directory ? -LINUX_EISDIR : error;
     const KernelMount *mount = path.mount;
+    if (path_flags & KERNEL_PATH_NO_SYMLINKS) {
+        KernelStat status;
+        if (!stat_resolved(&path, 1, &status) && (status.mode & MODE_TYPE) == MODE_LINK) {
+            kernel_path_release(&path);
+            return -LINUX_ELOOP;
+        }
+    }
     if (path.trailing_slash && !remove_directory) {
         KernelStat status;
         error = stat_resolved(&path, 1, &status);
         if (!error) error = is_directory(&status) ? -LINUX_EISDIR : -LINUX_ENOTDIR;
-    } else if (!(error = check_delete(&path))) {
+    } else if (!(error = check_delete(&path)) && !(error = sandbox_check_unlink(&path, remove_directory))) {
         error = mount->ops->unlink ? mount->ops->unlink(mount->fs, path.node, path.rest, remove_directory)
                                    : -LINUX_EPERM;
         if (!error) kernel_path_changed(&path);
@@ -753,6 +941,48 @@ static int check_rename(const KernelPath *from, const KernelPath *to, unsigned f
     return kernel_cred_permission(caller(), source.mode, source.uid, source.gid, KERNEL_MAY_WRITE);
 }
 
+static int sandbox_rename_flags(const KernelPath *from, const KernelPath *to, unsigned *flags) {
+    int access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_UNLINK, NULL, 0);
+    if (access <= 0) return access;
+    access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_UNLINK, from, 0);
+    if (access < 0) return access;
+    KernelStat status;
+    if (access > 0) {
+        int error = stat_resolved(from, 1, &status);
+        if (error) return error;
+        if ((*flags & KERNEL_RENAME_NOREPLACE) && !stat_resolved(to, 1, &status)) return -LINUX_EEXIST;
+        return -LINUX_EPERM;
+    }
+    if (*flags & KERNEL_RENAME_NOREPLACE) return 0;
+    access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_UNLINK, to, 0);
+    if (access <= 0) return access;
+    if (*flags & KERNEL_RENAME_EXCHANGE) {
+        int error = stat_resolved(to, 1, &status);
+        return error ? error : -LINUX_EPERM;
+    }
+    // The backend must guarantee it cannot replace a destination that another process
+    // creates before the rename reaches the filesystem.
+    *flags |= KERNEL_RENAME_NOREPLACE;
+    return 1;
+}
+
+static int sandbox_rename_create(const KernelPath *from, const KernelPath *to, unsigned flags) {
+    // A pathname identifies the source by name until the filesystem executes the rename.
+    // Check that the destination permits any type that the filesystem might find there.
+    int access = sandbox_create_access(to, 0);
+    if (!access && (flags & KERNEL_RENAME_EXCHANGE)) access = sandbox_create_access(from, 0);
+    if (access <= 0) return access;
+    KernelStat status;
+    int error = stat_resolved(from, 1, &status);
+    if (error) return error;
+    if ((flags & KERNEL_RENAME_NOREPLACE) && !stat_resolved(to, 1, &status)) return -LINUX_EEXIST;
+    if (flags & KERNEL_RENAME_EXCHANGE) {
+        error = stat_resolved(to, 1, &status);
+        if (error) return error;
+    }
+    return -LINUX_EPERM;
+}
+
 static int64_t sys_renameat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     unsigned flags = (unsigned)args[4];
     if (flags & ~(unsigned)(KERNEL_RENAME_NOREPLACE | KERNEL_RENAME_EXCHANGE)) return -LINUX_EINVAL;
@@ -762,9 +992,16 @@ static int64_t sys_renameat(KernelFiles *files, const GuestMemory *memory, const
     if (error) return error;
     const KernelMount *mount = from.mount;
     error = check_rename(&from, &to, flags);
+    if (!error) error = sandbox_rename_create(&from, &to, flags);
+    int exclusive = 0;
+    if (!error) {
+        exclusive = sandbox_rename_flags(&from, &to, &flags);
+        if (exclusive < 0) error = exclusive;
+    }
     if (!error)
         error = mount->ops->rename ? mount->ops->rename(mount->fs, from.node, from.rest, to.node, to.rest, flags)
                                    : -LINUX_EPERM;
+    if (exclusive > 0 && error == -LINUX_EEXIST) error = -LINUX_EPERM;
     if (!error) {
         kernel_path_changed(&from);
         kernel_path_changed(&to);
@@ -785,7 +1022,12 @@ static int link_open_file(KernelFiles *files, const GuestMemory *memory, const u
     int have_dir;
     KernelStat status;
     error = to.trailing_slash ? -LINUX_ENOENT : check_create(&to, &dir, &have_dir);
-    if (!error && !stat_resource(file, &status) && is_directory(&status)) error = -LINUX_EPERM;
+    uint32_t mode = 0;
+    if (!error && !stat_resource(file, &status)) {
+        mode = status.mode & MODE_TYPE;
+        if (is_directory(&status)) error = -LINUX_EPERM;
+    }
+    if (!error) error = sandbox_check_create(&to, mode);
     if (!error) error = mount->ops->link_file ? mount->ops->link_file(mount->fs, file, to.node, to.rest) : -LINUX_EPERM;
     if (!error) kernel_path_changed(&to);
     kernel_path_release(&to);
@@ -846,6 +1088,7 @@ static int64_t sys_linkat(KernelFiles *files, const GuestMemory *memory, const u
     KernelStat existing;
     error = to.trailing_slash ? -LINUX_ENOENT : check_create(&to, &dir, &have_dir);
     if (!error && from.mount != to.mount) error = stat_resolved(&to, 1, &existing) ? -LINUX_EXDEV : -LINUX_EEXIST;
+    if (!error) error = sandbox_check_create(&to, 0); // A pathname source may change before the link runs.
     if (!error)
         error = mount->ops->link ? mount->ops->link(mount->fs, from.node, from.rest, to.node, to.rest, follow)
                                  : -LINUX_EPERM;
@@ -867,6 +1110,7 @@ static int64_t sys_symlinkat(KernelFiles *files, const GuestMemory *memory, cons
     KernelStat dir;
     int have_dir = 0;
     error = path.trailing_slash ? -LINUX_ENOENT : check_create(&path, &dir, &have_dir);
+    if (!error) error = sandbox_check_create(&path, MODE_LINK);
     uint32_t mode = MODE_LINK | 0777;
     KernelNewOwner owner;
     new_owner(&dir, have_dir, &mode, &owner);
@@ -878,15 +1122,108 @@ static int64_t sys_symlinkat(KernelFiles *files, const GuestMemory *memory, cons
     return error;
 }
 
-static int chmod_open_file(const GuestFdResource *resource, uint32_t mode) {
-    if (!resource->ops || !resource->ops->chmod) return -LINUX_EPERM;
+static int sandbox_metadata_path(enum KernelDarwinSandboxPathOp op, const KernelPath *path, int *nofollow,
+                                 const char *attribute) {
+    int access = sandbox_named_path_access(op, NULL, 0, attribute);
+    if (access <= 0) return access;
     KernelStat status;
-    if (resource->ops->stat && !resource->ops->stat(resource->metadata, &status)) {
+    int error = stat_resolved(path, 1, &status);
+    if (error) return error;
+    if (path->trailing_slash && !is_directory(&status)) return -LINUX_ENOTDIR;
+    access = sandbox_named_path_access(op, path, status.mode, attribute);
+    if (access) return access > 0 ? -LINUX_EPERM : access;
+    // The path walker already resolved permitted final symlinks. Keep the mutation at that name.
+    *nofollow = 1;
+    return 0;
+}
+
+// Use the executable held by the kernel, even if the caller arrived through another name.
+static const char *sandbox_exec_subject(const KernelFiles *files, char path[KERNEL_PATH_MAX]) {
+    for (unsigned i = 0; i < files->fs->mount_count; ++i) {
+        const KernelMount *mount = &files->fs->mounts[i];
+        if (mount->ops != &kernel_procfs_ops) continue;
+        const KernelProcFs *proc = mount->fs;
+        if (!proc->exe_file) break;
+        const GuestFdResource *file = guest_file_resource(proc->exe_file);
+        KernelStat status;
+        if (!kernel_file_stat(proc->exe_file, &status) && status.nlink &&
+            !kernel_files_describe_file(files, file, path, KERNEL_PATH_MAX)) return path;
+        break;
+    }
+    return NULL;
+}
+
+static int sandbox_open_file_access(const KernelFiles *files, enum KernelDarwinSandboxPathOp op,
+                                    const GuestFdResource *file, uint16_t *release_policy, const char *attribute) {
+    int access = sandbox_named_path_access(op, NULL, 0, attribute);
+    if (access <= 0) return access;
+    if (!files) return -LINUX_EPERM;
+    if (!file) return -LINUX_EBADF;
+    KernelStat status;
+    char path[KERNEL_PATH_MAX];
+    DarwinSandboxFile resolved = {.xattr = attribute};
+    if (access != DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE || !release_policy) {
+        const KernelMount *mount;
+        if (!file->ops || !file->ops->stat || file->ops->stat(file->metadata, &status) || !status.nlink ||
+            kernel_files_describe_file_mount(files, file, path, sizeof(path), &mount)) return -LINUX_EPERM;
+        resolved.path = path;
+        resolved.mount_path = kernel_mount_relative_path(mount, path);
+        resolved.mode = status.mode;
+    }
+    KernelProcess *process = kernel_current->process;
+    KernelProcessTable *table = kernel_cred_table(process);
+    if (release_policy) {
+        char subject[KERNEL_PATH_MAX];
+        const char *subject_path = resolved.path ? sandbox_exec_subject(files, subject) : NULL;
+        access = kernel_ptable_prepare_darwin_exec(table, process->pid, op == KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER,
+                                                  &resolved, subject_path, release_policy);
+    } else {
+        access = kernel_ptable_darwin_sandbox_file(table, process->pid, op, &resolved);
+    }
+    return access > 0 ? -LINUX_EPERM : access;
+}
+
+static int sandbox_file_access(const KernelFiles *files, enum KernelDarwinSandboxPathOp op, int fd) {
+    return sandbox_open_file_access(files, op, files ? guest_fd_get(files->table, fd) : NULL, NULL, NULL);
+}
+
+int kernel_files_check_exec_map(const KernelFiles *files, int fd) {
+    return sandbox_file_access(files, KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE, fd);
+}
+
+int kernel_files_check_exec(const KernelFiles *files, const GuestFileDescription *file, int interpreter,
+                            uint16_t *release_policy) {
+    enum KernelDarwinSandboxPathOp operation = interpreter ? KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER :
+                                                           KERNEL_DARWIN_SANDBOX_EXEC;
+    *release_policy = 0;
+    return sandbox_open_file_access(files, operation, guest_file_resource(file), release_policy, NULL);
+}
+
+// A positive result means the existing mode can be returned without a mutation.
+static int sandbox_chmod_mode(uint32_t mode, int stat_error, const KernelStat *status) {
+    int access = sandbox_setugid();
+    if (access <= 0) return access;
+    if (stat_error) return stat_error;
+    if (!((mode | status->mode) & MODE_SETUGID)) return 0;
+    // A backend chmod takes the complete mode. Restrict it even when the sampled
+    // old bits match the request, since another worker can change them before the call.
+    return mode == (status->mode & 07777) ? 1 : -LINUX_EPERM;
+}
+
+static int chmod_open_file(KernelFiles *files, const GuestFdResource *resource, uint32_t mode) {
+    if (!resource->ops || !resource->ops->chmod) return -LINUX_EPERM;
+    int error = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_MODE, resource, NULL, NULL);
+    if (error) return error;
+    KernelStat status;
+    int stat_error = resource->ops->stat ? resource->ops->stat(resource->metadata, &status) : -LINUX_EOPNOTSUPP;
+    if (!stat_error) {
         if ((status.mode & MODE_TYPE) == MODE_LINK) return -LINUX_EOPNOTSUPP;
-        int error = kernel_cred_may_chmod(caller(), &status, &mode);
+        error = kernel_cred_may_chmod(caller(), &status, &mode);
         if (error) return error;
     }
-    int error = resource->ops->chmod(resource->metadata, mode);
+    error = sandbox_chmod_mode(mode, stat_error, &status);
+    if (error) return error > 0 ? 0 : error;
+    error = resource->ops->chmod(resource->metadata, mode);
     if (!error && resource->ops->stat && !resource->ops->stat(resource->metadata, &status))
         kernel_files_file_changed(&status);
     return error;
@@ -897,7 +1234,7 @@ static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
     if (!resource) return -LINUX_EBADF;
     if (resource->ops && resource->ops->get_flags && (resource->ops->get_flags(resource->metadata) & KOPEN_PATH))
         return -LINUX_EBADF;
-    return chmod_open_file(resource, (uint32_t)args[1] & 07777);
+    return chmod_open_file(files, resource, (uint32_t)args[1] & 07777);
 }
 
 // fchmodat2(dirfd, path, mode, flags); fchmodat and chmod come with flags 0.
@@ -910,7 +1247,7 @@ static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const
     if (error) return error;
     if (!*name && (flags & KERNEL_AT_EMPTY_PATH) && (int)args[0] != KERNEL_AT_FDCWD) {
         const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
-        return resource ? chmod_open_file(resource, mode) : -LINUX_EBADF;
+        return resource ? chmod_open_file(files, resource, mode) : -LINUX_EBADF;
     }
     KernelPath path;
     error = kernel_path_resolve(files, (int)args[0], name,
@@ -922,21 +1259,28 @@ static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const
     int nofollow = (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash;
     KernelOpened opened;
     if (!nofollow && magic_link_open(&path, &opened)) {
-        error = chmod_open_file(kernel_opened_resource(&opened), mode);
+        error = chmod_open_file(files, kernel_opened_resource(&opened), mode);
         kernel_opened_release(&opened);
         kernel_path_release(&path);
         return error;
     }
     KernelStat status;
+    error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_MODE, &path, &nofollow, NULL);
+    if (error) { kernel_path_release(&path); return error; }
+    int stat_error = stat_resolved(&path, nofollow, &status);
     if (read_only(&path)) error = -LINUX_EROFS;
     // A symbolic link's mode cannot change, as on Linux.
-    else if (nofollow && !stat_resolved(&path, 1, &status) && (status.mode & MODE_TYPE) == 0120000)
+    else if (nofollow && !stat_error && (status.mode & MODE_TYPE) == MODE_LINK)
         error = -LINUX_EOPNOTSUPP;
-    else if (!decides_itself(&path) && !stat_resolved(&path, nofollow, &status) &&
-             (error = kernel_cred_may_chmod(caller(), &status, &mode)))
-        ;
-    else error = mount->ops->chmod ? mount->ops->chmod(mount->fs, path.node, path.rest, mode, nofollow) : -LINUX_EPERM;
-    if (!error) kernel_path_changed(&path);
+    else if (!decides_itself(&path) && !stat_error) error = kernel_cred_may_chmod(caller(), &status, &mode);
+    if (!error) {
+        error = sandbox_chmod_mode(mode, stat_error, &status);
+        if (error > 0) error = 0;
+        else if (!error) {
+            error = mount->ops->chmod ? mount->ops->chmod(mount->fs, path.node, path.rest, mode, nofollow) : -LINUX_EPERM;
+            if (!error) kernel_path_changed(&path);
+        }
+    }
     kernel_path_release(&path);
     return error;
 }
@@ -955,7 +1299,8 @@ static int64_t sys_fchown(KernelFiles *files, const uint64_t args[6]) {
     if (!resource) return -LINUX_EBADF;
     KernelStat status;
     if (!resource->ops || !resource->ops->stat || !resource->ops->chown) return -LINUX_EPERM;
-    int error = resource->ops->stat(resource->metadata, &status);
+    int error = sandbox_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_OWNER, (int)args[0]);
+    if (!error) error = resource->ops->stat(resource->metadata, &status);
     if (error) return error;
     uint32_t uid, gid, mode;
     if ((error = chown_ids(args[1], args[2], &uid, &gid))) return error;
@@ -985,6 +1330,7 @@ static int64_t sys_fchownat(KernelFiles *files, const GuestMemory *memory, const
     KernelStat status;
     uint32_t uid, gid, mode = 0;
     error = chown_ids(args[2], args[3], &uid, &gid);
+    if (!error) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_OWNER, &path, &nofollow, NULL);
     if (error) { kernel_path_release(&path); return error; }
     if (read_only(&path)) error = -LINUX_EROFS;
     else if (!(error = stat_resolved(&path, nofollow, &status))) {
@@ -1005,83 +1351,94 @@ static int64_t sys_fchownat(KernelFiles *files, const GuestMemory *memory, const
     return error;
 }
 
-// The times utimensat, utimes and utime set, which args[4] says how the guest wrote at args[2]
-// (KERNEL_TIMES_*); with args[2] NULL, now. Each comes back a timespec, UTIME_NOW replaced.
-// *explicit_times: a time is given, neither now nor omitted; *touch: both are now; *nothing: both
-// are omitted (kernel_cred_may_utimes).
-static int read_times(const GuestMemory *memory, const uint64_t args[6], KernelTimespec times[2],
-                      int *explicit_times, int *touch, int *nothing) {
-    enum { UTIME_NOW = (1 << 30) - 1, NANOSECONDS = 1000000000, MICROSECONDS = 1000000 };
-    times[0] = times[1] = (KernelTimespec){0, UTIME_NOW};
+// Decode Linux's three timestamp layouts into the common timespec representation.
+static int read_times(const GuestMemory *memory, uint64_t address, unsigned layout, KernelTimespec times[2]) {
+    enum { MICROSECONDS = 1000000 };
     int64_t words[4];
-    if (args[2] && get(memory, args[2], words, args[4] == KERNEL_TIMES_UTIMBUF ? 2 * sizeof(*words) : sizeof(words)))
+    if (get(memory, address, words, layout == KERNEL_TIMES_UTIMBUF ? 2 * sizeof(*words) : sizeof(words)))
         return -LINUX_EFAULT;
-    for (int i = 0; i < 2 && args[2]; ++i) {
-        if (args[4] == KERNEL_TIMES_UTIMBUF) {
+    for (int i = 0; i < 2; ++i) {
+        if (layout == KERNEL_TIMES_UTIMBUF) {
             times[i] = (KernelTimespec){words[i], 0};
-        } else if (args[4] == KERNEL_TIMES_TIMEVAL) {
+        } else if (layout == KERNEL_TIMES_TIMEVAL) {
             if (words[2 * i + 1] < 0 || words[2 * i + 1] >= MICROSECONDS) return -LINUX_EINVAL;
             times[i] = (KernelTimespec){words[2 * i], words[2 * i + 1] * 1000};
         } else {
             times[i] = (KernelTimespec){words[2 * i], words[2 * i + 1]};
-            if (times[i].nsec != UTIME_NOW && times[i].nsec != KERNEL_UTIME_OMIT &&
-                (times[i].nsec < 0 || times[i].nsec >= NANOSECONDS))
-                return -LINUX_EINVAL;
         }
     }
-    *explicit_times = (times[0].nsec != UTIME_NOW && times[0].nsec != KERNEL_UTIME_OMIT) ||
-                      (times[1].nsec != UTIME_NOW && times[1].nsec != KERNEL_UTIME_OMIT);
-    *touch = times[0].nsec == UTIME_NOW && times[1].nsec == UTIME_NOW;
-    *nothing = times[0].nsec == KERNEL_UTIME_OMIT && times[1].nsec == KERNEL_UTIME_OMIT;
-    int64_t now_ns = kernel_clock_realtime_ns();
-    KernelTimespec now = {now_ns / NANOSECONDS, now_ns % NANOSECONDS};
-    for (int i = 0; i < 2; ++i)
-        if (times[i].nsec == UTIME_NOW) times[i] = now;
     return 0;
 }
 
-// utimensat(dirfd, path, times, flags); utimes and utime come as utimensat(AT_FDCWD, path,
-// times, 0) with their layout of `times` in args[4].
-static int64_t sys_utimensat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    if (args[3] & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
-    KernelTimespec times[2];
-    int explicit_times, touch, nothing;
-    int invalid = read_times(memory, args, times, &explicit_times, &touch, &nothing);
-    if (invalid) return invalid;
+int64_t kernel_files_set_times(KernelFiles *files, const GuestMemory *memory, int fd, uint64_t address,
+                               uint64_t flags, const KernelTimespec requested[2]) {
+    if (!files) return -LINUX_ENOSYS;
+    if (flags & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
+    KernelTimespec times[2] = {{0, KERNEL_UTIME_NOW}, {0, KERNEL_UTIME_NOW}};
+    if (requested) memcpy(times, requested, sizeof(times));
+    int explicit_times = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        int64_t nsec = times[i].nsec;
+        if (nsec == KERNEL_UTIME_NOW || nsec == KERNEL_UTIME_OMIT) continue;
+        if (nsec < 0 || nsec >= 1000000000) return -LINUX_EINVAL;
+        explicit_times = 1;
+    }
+    int touch = times[0].nsec == KERNEL_UTIME_NOW && times[1].nsec == KERNEL_UTIME_NOW;
+    int nothing = times[0].nsec == KERNEL_UTIME_OMIT && times[1].nsec == KERNEL_UTIME_OMIT;
+    int64_t now_ns = kernel_clock_realtime_ns();
+    KernelTimespec now = {now_ns / INT64_C(1000000000), now_ns % INT64_C(1000000000)};
+    for (unsigned i = 0; i < 2; ++i)
+        if (times[i].nsec == KERNEL_UTIME_NOW) times[i] = now;
+
     char name[KERNEL_PATH_MAX] = "";
-    if (args[1]) {
-        int error = guest_copy_string(memory, args[1], name, sizeof(name));
+    if (address) {
+        int error = guest_copy_string(memory, address, name, sizeof(name));
         if (error) return error;
     }
-    if (!args[1] || (!*name && (args[3] & KERNEL_AT_EMPTY_PATH))) {
+    if (!address || (!*name && (flags & KERNEL_AT_EMPTY_PATH))) {
         // futimens: the open file itself
-        if ((int)args[0] == KERNEL_AT_FDCWD) return args[1] ? -LINUX_ENOENT : -LINUX_EFAULT;
-        const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+        if (fd == KERNEL_AT_FDCWD) return address ? -LINUX_ENOENT : -LINUX_EFAULT;
+        const GuestFdResource *resource = guest_fd_get(files->table, fd);
         if (!resource) return -LINUX_EBADF;
         if (nothing) return 0;
+        int error = sandbox_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_TIMES, fd);
+        if (error) return error;
         KernelStat status;
-        if (resource->ops && resource->ops->stat && !resource->ops->stat(resource->metadata, &status)) {
-            int error = kernel_cred_may_utimes(caller(), &status, explicit_times, touch);
+        int have_stat = resource->ops && resource->ops->stat && !resource->ops->stat(resource->metadata, &status);
+        if (have_stat) {
+            error = kernel_cred_may_utimes(caller(), &status, explicit_times, touch);
             if (error) return error;
         }
-        return resource->ops && resource->ops->utimens ? resource->ops->utimens(resource->metadata, times)
-                                                       : -LINUX_EPERM;
+        error = resource->ops && resource->ops->utimens ? resource->ops->utimens(resource->metadata, times)
+                                                        : -LINUX_EPERM;
+        if (!error && have_stat) kernel_files_file_changed(&status);
+        return error;
     }
     KernelPath path;
-    int nofollow = (args[3] & KERNEL_AT_SYMLINK_NOFOLLOW) != 0;
-    int error = kernel_path_resolve(files, (int)args[0], name, nofollow ? 0 : KERNEL_PATH_FOLLOW, &path);
+    int nofollow = (flags & KERNEL_AT_SYMLINK_NOFOLLOW) != 0;
+    int error = kernel_path_resolve(files, fd, name, nofollow ? 0 : KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
     const KernelMount *mount = path.mount;
     KernelStat status;
-    if (nothing) error = 0;
-    else if (read_only(&path)) error = -LINUX_EROFS;
-    else if (!unchecked(&path, 1) && !stat_resolved(&path, nofollow, &status) &&
-             (error = kernel_cred_may_utimes(caller(), &status, explicit_times, touch)))
-        ;
-    else error = mount->ops->utimens ? mount->ops->utimens(mount->fs, path.node, path.rest, times, nofollow)
-                                     : -LINUX_EPERM;
+    if (!nothing) {
+        error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_TIMES, &path, &nofollow, NULL);
+        if (!error && read_only(&path)) error = -LINUX_EROFS;
+        if (!error && !unchecked(&path, 1) && !stat_resolved(&path, nofollow, &status))
+            error = kernel_cred_may_utimes(caller(), &status, explicit_times, touch);
+        if (!error) error = mount->ops->utimens ? mount->ops->utimens(mount->fs, path.node, path.rest, times, nofollow)
+                                                : -LINUX_EPERM;
+        if (!error) kernel_path_changed(&path);
+    }
     kernel_path_release(&path);
     return error;
+}
+
+static int64_t sys_utimensat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    if (args[3] & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
+    KernelTimespec times[2];
+    int error = args[2] ? read_times(memory, args[2], (unsigned)args[4], times) : 0;
+    if (error) return error;
+    return kernel_files_set_times(files, memory, (int)args[0], args[1], args[3], args[2] ? times : NULL);
 }
 
 // ---- The working directory and umask --------------------------------------------------------------
@@ -1148,6 +1505,11 @@ int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint6
     if (!error && !unchecked(&path, 0)) error = kernel_cred_permission(caller(), status.mode, status.uid, status.gid,
                                                                       KERNEL_MAY_EXECUTE);
     if (!error && !kernel_cred_effective_cap(caller(), KERNEL_CAP_SYS_CHROOT)) error = -LINUX_EPERM;
+    if (!error) {
+        int access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_CHROOT, NULL, 0);
+        if (access > 0) access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_CHROOT, &path, status.mode);
+        if (access) error = access < 0 ? access : -LINUX_EPERM;
+    }
     KernelOpened opened;
     if (!error) error = open_resolved(&path, KOPEN_PATH | KOPEN_DIRECTORY, &opened);
     const KernelMount *mount = path.mount;
@@ -1362,7 +1724,11 @@ static int64_t sys_truncate(KernelFiles *files, const GuestMemory *memory, const
             error = kernel_cred_permission(caller(), status.mode, status.uid, status.gid, KERNEL_MAY_WRITE);
     }
     KernelOpened opened;
-    if (!error) error = open_resolved(&path, KOPEN_WRONLY | KOPEN_NOCTTY | KOPEN_NONBLOCK, &opened);
+    uint64_t flags = KOPEN_WRONLY | KOPEN_NOCTTY | KOPEN_NONBLOCK;
+    int create_only = 0;
+    if (!error)
+        error = sandbox_open_data(&path, &flags, &create_only, KERNEL_DARWIN_SANDBOX_WRITE_DATA, KERNEL_MAY_WRITE);
+    if (!error) error = open_resolved(&path, flags, &opened);
     kernel_path_release(&path);
     if (error) return error;
     const GuestFdResource *resource = kernel_opened_resource(&opened);
@@ -1530,11 +1896,13 @@ static int lock_in_core(KernelFiles *files, KernelProcess *process, const GuestF
     return result;
 }
 
-// F_GETLK, F_SETLK, F_SETLKW and their F_OFD_ forms, with the struct flock at `address`.
-static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int fd, int flags,
-                              int command, uint64_t address) {
-    LinuxFlock request;
-    if (get(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
+// F_GETLK, F_SETLK, F_SETLKW and their F_OFD_ forms, operating on a host-memory LinuxFlock.
+int64_t kernel_files_fcntl_lock(KernelFiles *files, int fd, int command, LinuxFlock *lock) {
+    if (!files || !files->table || !lock) return -LINUX_EBADF;
+    const GuestFdResource *check = guest_fd_get(files->table, fd);
+    int flags = opened_file_flags(check);
+    if (flags < 0) return flags;
+    LinuxFlock request = *lock;
     int testing = command == LINUX_F_GETLK || command == LINUX_F_OFD_GETLK;
     if (request.type != LINUX_F_RDLCK && request.type != LINUX_F_WRLCK && request.type != LINUX_F_UNLCK)
         return -LINUX_EINVAL;
@@ -1566,12 +1934,25 @@ static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int
     guest_file_release(file);
     if (result || !testing) return result;
     if (answer.type == LINUX_F_UNLCK) {
-        // With no conflict, Linux returns the original request with only l_type changed.
         request.type = LINUX_F_UNLCK;
-        return put(memory, address, &request, sizeof(request));
+        *lock = request;
+        return 0;
     }
     if (!instance_pid && answer.pid > 0) answer.pid = kernel_pid_of_host(answer.pid);
-    return put(memory, address, &answer, sizeof(answer));
+    *lock = answer;
+    return 0;
+}
+
+// F_GETLK, F_SETLK, F_SETLKW and their F_OFD_ forms, with the struct flock at `address`.
+static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int fd, int flags,
+                              int command, uint64_t address) {
+    (void)flags;
+    LinuxFlock request;
+    if (get(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
+    int64_t result = kernel_files_fcntl_lock(files, fd, command, &request);
+    int testing = command == LINUX_F_GETLK || command == LINUX_F_OFD_GETLK;
+    if (result || !testing) return result;
+    return put(memory, address, &request, sizeof(request));
 }
 
 // ---- Locks a snapshot saves ----------------------------------------------------------------------
@@ -1779,6 +2160,11 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         return set_open_flags(resource, flags);
     }
     }
+    // Generic descriptor controls and read-only terminal geometry do not require a vnode ioctl grant.
+    if (request != KERNEL_FIONREAD && request != KERNEL_TIOCGWINSZ && resource->kind != GUEST_FILE_SOCKET) {
+        int error = sandbox_file_access(files, KERNEL_DARWIN_SANDBOX_IOCTL, fd);
+        if (error) return error;
+    }
     if (resource->ops && resource->ops->ioctl_guest) {
         GuestFileDescription *description = guest_fd_acquire(files->table, fd);
         return description ? device_ioctl(description, memory, request, args[2]) : -LINUX_EBADF;
@@ -1800,7 +2186,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         if (!resource->ops || !resource->ops->stat || resource->ops->stat(resource->metadata, &status) ||
             (status.mode & 0170000u) != 0140000u)
             return -LINUX_ENOTTY;
-        return kernel_net_ioctl(memory, request, args[2]);
+        int hide_link_address = kernel_cred_darwin_system_info(kernel_current, "net.link.addr") != 0;
+        return kernel_net_ioctl(memory, request, args[2], hide_link_address);
     }
     // Job control on the process table's terminals (core/task/sys_process.h, "Terminals"), in guest
     // ids; other terminals answer these themselves.
@@ -1867,8 +2254,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
 
 // The file an xattr call names (args[0] and args[5], KFILE_XATTR_*). A descriptor is named by the
 // path its mount describes it by (KernelFsOps.describe_file): one no mount describes has none.
-static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], KernelPath *path,
-                      int *nofollow) {
+static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                      KernelPath *path, int *nofollow) {
     char name[KERNEL_PATH_MAX];
     int error;
     *nofollow = args[5] == KFILE_XATTR_LINK;
@@ -1880,7 +2267,39 @@ static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint6
     } else if ((error = guest_copy_string(memory, args[0], name, sizeof(name)))) {
         return error;
     }
-    return kernel_path_resolve(files, KERNEL_AT_FDCWD, name, *nofollow ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW, path);
+    unsigned flags = *nofollow ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW;
+    return kernel_path_resolve(files, KERNEL_AT_FDCWD, name, flags, path);
+}
+
+static int64_t get_open_xattr(KernelFiles *files, const GuestFdResource *file, const char *name,
+                             void *buffer, size_t size) {
+    int error = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_READ_XATTR, file, NULL, name);
+    if (error) return error;
+    if (!file->ops || !file->ops->getxattr) return -LINUX_EOPNOTSUPP;
+    KernelStat status;
+    error = stat_resource(file, &status);
+    if (!error) error = kernel_cred_permission(caller(), status.mode, status.uid, status.gid, KERNEL_MAY_READ);
+    if (error) return error;
+    return file->ops->getxattr(file->metadata, name, buffer, size);
+}
+
+static int64_t get_path_xattr(KernelFiles *files, const KernelPath *path, const char *name,
+                             void *buffer, size_t size) {
+    int nofollow = 1;
+    int error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_READ_XATTR, path, &nofollow, name);
+    if (error) return error;
+    const KernelFsOps *ops = path->mount->ops;
+    if (ops->getxattr)
+        return ops->getxattr(path->mount->fs, path->node, path->rest, nofollow, name, buffer, size);
+
+    KernelOpened opened;
+    unsigned flags = KOPEN_PATH | KOPEN_NOFOLLOW | KOPEN_NONBLOCK;
+    if (path->trailing_slash) flags |= KOPEN_DIRECTORY;
+    error = open_resolved(path, flags, &opened);
+    if (error) return error;
+    int64_t result = get_open_xattr(files, kernel_opened_resource(&opened), name, buffer, size);
+    kernel_opened_release(&opened);
+    return result;
 }
 
 static int xattr_name(const GuestMemory *memory, uint64_t address, char *out) {
@@ -1911,18 +2330,34 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
         free(buffer);
         return op == KFILE_GETXATTR ? -LINUX_ENODATA : -LINUX_EPERM;
     }
-    int64_t result = -LINUX_EOPNOTSUPP;
+    int64_t result;
+    const int writing = op == KFILE_SETXATTR || op == KFILE_REMOVEXATTR;
+    const int restricted = writing && sandbox_named_path_access(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, NULL, 0, name);
+    const int restricted_list = op == KFILE_LISTXATTR && sandbox_path_access(KERNEL_DARWIN_SANDBOX_READ_XATTR, NULL, 0);
+    // These attributes may change an ACL on the filesystem backing the guest path.
+    const int acl = writing && (!strcmp(name, "com.apple.system.Security") ||
+        !strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default"));
+    const int restricted_acl = acl && sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_ACL, NULL, 0);
     if (args[5] == KFILE_XATTR_FD) {
-        const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
-        if (!resource) {
-            free(buffer);
-            return -LINUX_EBADF;
+        const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
+        if (!file) {
+            result = -LINUX_EBADF;
+            goto finish;
         }
-        if (resource->ops && resource->ops->xattr) {
+        if (op == KFILE_GETXATTR && file->ops && file->ops->getxattr) {
+            result = get_open_xattr(files, file, name, buffer, size);
+            goto finish;
+        }
+        result = sandbox_open_file_access(files, writing ? KERNEL_DARWIN_SANDBOX_WRITE_XATTR
+                                                         : KERNEL_DARWIN_SANDBOX_READ_XATTR, file, NULL, name);
+        if (!result && restricted_acl)
+            result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_ACL, file, NULL, NULL);
+        if (result) goto finish;
+        if (file->ops && file->ops->xattr) {
             KernelXattrOperation operation = op == KFILE_SETXATTR ? KXATTR_SET : op == KFILE_GETXATTR ? KXATTR_GET
                                            : op == KFILE_LISTXATTR ? KXATTR_LIST : KXATTR_REMOVE;
-            result = resource->ops->xattr(resource->metadata, operation, name, buffer, size, (unsigned)args[4]);
-            goto done;
+            result = file->ops->xattr(file->metadata, operation, name, buffer, size, (unsigned)args[4]);
+            goto finish;
         }
     }
     KernelPath path;
@@ -1932,15 +2367,24 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
         free(buffer);
         return error;
     }
+    if (restricted) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, &path, &nofollow, name);
+    if (!error && restricted_acl) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_ACL, &path, &nofollow, NULL);
+    if (!error && restricted_list) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_READ_XATTR, &path, &nofollow, NULL);
+    if (error) {
+        kernel_path_release(&path);
+        free(buffer);
+        return error;
+    }
     const KernelFsOps *ops = path.mount->ops;
     void *fs = path.mount->fs;
+    result = -LINUX_EOPNOTSUPP;
     switch (op) {
     case KFILE_SETXATTR:
         if (read_only(&path)) result = -LINUX_EROFS;
         else if (ops->setxattr) result = ops->setxattr(fs, path.node, path.rest, nofollow, name, buffer, size, (int)args[4]);
         break;
     case KFILE_GETXATTR:
-        if (ops->getxattr) result = ops->getxattr(fs, path.node, path.rest, nofollow, name, buffer, size);
+        result = get_path_xattr(files, &path, name, buffer, size);
         break;
     case KFILE_LISTXATTR:
         if (ops->listxattr) result = ops->listxattr(fs, path.node, path.rest, nofollow, (char *)buffer, size);
@@ -1951,7 +2395,7 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
         break;
     }
     kernel_path_release(&path);
-done:
+finish:
     if (result > 0 && size && (op == KFILE_GETXATTR || op == KFILE_LISTXATTR)) {
         if ((size_t)result > size) result = -LINUX_ERANGE;
         else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;
@@ -2275,7 +2719,7 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Ke
     case KFILE_GETCWD: return sys_getcwd(files, memory, args);
     case KFILE_CHDIR: return sys_chdir(files, memory, args);
     case KFILE_FCHDIR: return kernel_files_fchdir(files, (int)args[0]);
-    case KFILE_UNLINKAT: return sys_unlinkat(files, memory, args);
+    case KFILE_UNLINKAT: return kernel_files_unlinkat(files, memory, args, 0);
     case KFILE_MKDIRAT: return sys_mkdirat(files, memory, args);
     case KFILE_MKNODAT: return sys_mknodat(files, memory, args);
     case KFILE_UMASK: {
@@ -2435,17 +2879,34 @@ void kernel_file_bytes_release(KernelFileBytes *bytes) {
     *bytes = (KernelFileBytes){0};
 }
 
-int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file) {
+static int files_open(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file,
+                      int check_read) {
     KernelPath resolved;
-    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW, &resolved);
+    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, path,
+                                    check_read && (kflags & KOPEN_NOFOLLOW) ? 0 : KERNEL_PATH_FOLLOW, &resolved);
     if (error) return error;
     KernelOpened opened;
     // A trailing slash ("/" itself among them) names a directory, as O_DIRECTORY does.
-    error = open_resolved(&resolved, resolved.trailing_slash ? kflags | KOPEN_DIRECTORY : kflags, &opened);
+    if (resolved.trailing_slash) kflags |= KOPEN_DIRECTORY;
+    int create_only = 0;
+    if (check_read)
+        error = sandbox_open_data(&resolved, &kflags, &create_only, KERNEL_DARWIN_SANDBOX_READ_DATA, KERNEL_MAY_READ);
+    if (!error)
+        error = sandbox_open_data(&resolved, &kflags, &create_only, KERNEL_DARWIN_SANDBOX_WRITE_DATA, KERNEL_MAY_WRITE);
+    if (!error) error = create_only ? open_new_file(&resolved, kflags, 0, NULL, &opened)
+                                    : open_resolved(&resolved, kflags, &opened);
     kernel_path_release(&resolved);
     if (error) return error;
     *file = opened.existing ? opened.existing : guest_file_create(files->table, opened.resource);
     return *file ? 0 : -LINUX_ENOMEM;
+}
+
+int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file) {
+    return files_open(files, path, kflags, file, 0);
+}
+
+int kernel_files_open_action(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file) {
+    return files_open(files, path, kflags, file, 1);
 }
 
 int kernel_files_load(KernelFiles *files, const char *path, KernelFileBytes *bytes, GuestFileDescription **file) {

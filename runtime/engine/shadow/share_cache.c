@@ -31,8 +31,9 @@ static void fill_cells(const ShadowCacheBanks *banks, const ShadowShareArea *are
 long shadow_cache_load(const ShadowCacheBanks *banks, ShadowCacheRead read, void *context, uint64_t file_size) {
     ShadowCacheHeader header;
     if (file_size < sizeof(header) || read(context, &header, sizeof(header))) return -1;
+    uint64_t expected_base = banks->position_independent ? 0 : (uint64_t)banks->base;
     if (header.magic != SHADOW_CACHE_MAGIC || header.format != SHADOW_CACHE_FORMAT || header.bank_count != banks->count ||
-        header.base != banks->base || memcmp(header.build, banks->build, sizeof(header.build)) ||
+        header.base != expected_base || memcmp(header.build, banks->build, sizeof(header.build)) ||
         header.area_bytes != sizeof(ShadowShareArea) || header.entry_bytes != sizeof(ShadowShareEntry) ||
         header.region_bytes != sizeof(ShadowShareRegionKey) || header.total_bytes != file_size ||
         header.bank_count > SHADOW_SHARED_MAX_BANKS)
@@ -75,7 +76,7 @@ ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, long loaded, u
         area->full || (long)area->entry_count < loaded + SHADOW_CACHE_GROWTH + loaded / 16)
         goto done;
     ShadowCacheHeader header = {.magic = SHADOW_CACHE_MAGIC, .format = SHADOW_CACHE_FORMAT, .bank_count = area->bank_count,
-                             .base = banks->base, .area_bytes = sizeof(ShadowShareArea),
+                             .base = banks->position_independent ? 0 : (uint64_t)banks->base, .area_bytes = sizeof(ShadowShareArea),
                              .entry_bytes = sizeof(ShadowShareEntry), .region_bytes = sizeof(ShadowShareRegionKey)};
     memcpy(header.build, banks->build, sizeof(header.build));
     uint64_t code = 0;

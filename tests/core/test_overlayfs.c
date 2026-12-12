@@ -302,6 +302,16 @@ static void test_directories(void) {
     CHECK_EQ(remove_dir("/"), -LINUX_EBUSY);
 }
 
+// Another writer creates the destination after the overlay checked for its absence.
+static int rename_after_create(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to,
+                               const char *to_path, unsigned flags) {
+    KernelOpened entry;
+    int error = kernel_tmpfs_ops.open(fs, to, to_path, KOPEN_CREAT | KOPEN_EXCL | KOPEN_WRONLY, 0600, &entry);
+    if (error) return error;
+    kernel_opened_release(&entry);
+    return kernel_tmpfs_ops.rename(fs, from, from_path, to, to_path, flags);
+}
+
 static void test_rename(void) {
     // A directory of a lower layer cannot move.
     CHECK_EQ(rename_at("/bin", "/bin2", 0), -LINUX_EXDEV);
@@ -334,6 +344,13 @@ static void test_rename(void) {
     make_file("/p", "p");
     make_file("/q", "q");
     CHECK_EQ(rename_at("/p", "/q", KERNEL_RENAME_NOREPLACE), -LINUX_EEXIST);
+    KernelFsOps competing_upper = kernel_tmpfs_ops;
+    competing_upper.rename = rename_after_create;
+    overlay.layers[0].ops = &competing_upper;
+    CHECK_EQ(rename_at("/p", "/rename-race-target", KERNEL_RENAME_NOREPLACE), -LINUX_EEXIST);
+    overlay.layers[0].ops = &kernel_tmpfs_ops;
+    CHECK(!strcmp(contents("/p"), "p"));
+    CHECK(exists("/upper/rename-race-target") && !*contents("/upper/rename-race-target"));
     CHECK_EQ(rename_at("/new2", "/new2/sub", 0), -LINUX_EINVAL);
     CHECK_EQ(rename_at("/p", "/bin", 0), -LINUX_EISDIR);
     CHECK_EQ(rename_at("/new2", "/p", 0), -LINUX_ENOTDIR);

@@ -20,7 +20,9 @@ enum {
     GUEST_ANONYMOUS = 8, GUEST_DONTFORK = 16, GUEST_WIPEONFORK = 32, GUEST_SHARED = 64, GUEST_LOCKED = 128,
     GUEST_SHARED_NO_WRITE = 256, // a shared view that cannot be upgraded to writable
     GUEST_SYSV_SHARED = 512,    // a view of a System V IPC shared-memory segment
-    GUEST_MAY_NOT_SHIFT = 10,   // shifted GUEST_READ/WRITE/EXEC that mprotect cannot add
+    GUEST_NO_ACCESS = 1024,    // a reservation whose maximum protection is none
+    GUEST_NO_EXEC = 2048,      // a mapped view whose maximum protection excludes execute
+    GUEST_MAY_NOT_SHIFT = 12,   // shifted GUEST_READ/WRITE/EXEC that mprotect cannot add
 };
 
 typedef struct {
@@ -159,6 +161,7 @@ typedef struct {
     // Whether the engine has the guest's registers at the instruction. When not, the guest
     // cannot handle it, and its process ends with it (a vfork child alone).
     int precise;
+    uint64_t esr;     // AArch64 signal frame syndrome, when known
 } KernelGuestFault;
 
 enum { GUEST_EXIT_PROCESS = 1, GUEST_EXIT_THREAD = 2 };

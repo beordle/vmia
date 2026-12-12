@@ -74,4 +74,108 @@ AArch64 引擎是持着引擎锁停下的（`aarch64_shadow_gdb_stop_locked`）�
 - **检查 L**：`tests/vdebug/run.sh` 用这次构建的 `vmia` 和 `VMIA_TEST_ROOTFS`。gdb 六例：从第一条指令单步（`rip` 前进），继续后客机输出与原生相同，gdb 报 `exited normally`；一个静态程序在断点处停下，`rax` 是断点前写进去的 `0x42`，再继续就以 `SIGSEGV` 停在出错的指令上；寄存器（`xmm0` 的低 64 位、`st0` 为 1、`fctrl` 为 `0x37f`，`set $rdi = 7` 之后程序以退出码 7 结束，gdb 报 `exited with code 07`）；fork（`sh -c '/bin/busybox false; echo forked-ok'`：子进程退出码 1，不能打断父进程的会话，gdb 看到父进程 `exited normally`）；threads（手写的两线程静态程序：一个线程在内存里计数，另一个等它数到 1000 后在断点处停下；`info threads` 列出两个线程，隔 0.3 秒读两次计数相同，说明计数的线程也停了，切到它读到它自己的 `rip`，`si` 单步的是它、停止报告给它、`rip` 前进一条指令，最后 gdb 写内存里的标志让程序退出）；window-fork（`--debug window=chunked`，一个程序 fork，父子都经过同一个断点：只有父进程停下，`rbx` 里 fork 的返回值不是 0，gdb 看到父进程 `exited normally`）。lldb 一例：单步和继续。没有上一版的修改时，退出的三例和 fork 一例失败；没有这一版的修改时，threads 失败（`info threads` 只有一个线程，`Unknown thread 2`），window-fork 让 gdb 自己断言失败退出（子进程的停止被报给它）（都检查过）。修的时候发现会话的引擎指针会被子进程的引擎覆盖，子进程结束后父进程再停下就用到已释放的引擎，宿主段错误：`gdb_rsp_set_engine` 只认会话的进程。两个调试器都没有、或没有 `VMIA_TEST_ROOTFS` 时，L 说明跳过了这部分，不算失败；只有一个时跑那一个的用例。
 - macOS：`tests/vdebug/test_vdebug_arm64.sh`、`test_vdebug_x86_64.sh` 驱动 macOS 的 `vmia run --debug gdb=PORT`，这里**没有跑过**；macOS 的 worker 和 `vmia` 只编译过（检查 B、G），iOS 的只编译过（检查 G）。
 - Windows：x64 和 ARM64 的退出包、x64 的 `windows_run_fork` 放开会话**只编译过**，没有在 wine 或 Windows 上用调试器跑过。
-- `tools/vtrace_darwin/` 也用这个协议（它自己的翻译器，没有引擎对象，失效回调忽略引擎参数）；只用 zig 编译过它的文件，没有在 macOS 上跑过，也不在任何检查里。
+- **检查 I** 在 Apple Silicon macOS 上运行 `tools/vtrace_darwin/test_vtrace_darwin.sh`。覆盖系统 `echo`、`ls`、`uname`、LLDB 单步和断点，以及并发的文件审计。传一个 Codex CLI 路径可以加跑 `codex --version` 对照。
+
+## 6. Darwin 原生程序的会话文件审计
+
+`vtrace_darwin` 在自己的进程内翻译启动的 Mach-O 程序。Darwin 翻译器保留 commpage
+所选的 `ACNTVCT_EL0` 计时指令。普通 pthread 使用一个挂起创建的宿主 pthread，宿主
+保留原生 TSD，翻译后的线程使用 guest 单独的 TSD 和寄存器状态。线程退出回到宿主的
+pthread 入口清理。进程内的线程共用翻译缓存，发布后的代码不会在其他线程仍可能运行
+它时被覆盖。LLDB 远程模式当前仅支持单线程。
+
+启动参数为 `--session ID --audit-log PATH`。每个启动目标固定使用一个 ID。同一个
+日志可以接收多个会话的追加写入。直接的 `execve` 和 `posix_spawn` 延续 ID，后者
+把原来的文件动作、属性和环境交给宿主内核。日志记录成功的普通文件写入、带创建或
+截断标志的打开、截断、重命名和删除，包含路径、PID、父 PID、操作及写入字节数。
+审计模式关闭原有调用参数预览，文件内容不进入日志。
+
+范围限于显式启动并能被翻译的原生程序。共享映射写入、任意 fork 进程树、对运行中
+进程的附加，以及同一个 App Server 内多个 Codex 会话的自动识别均未验证。整个
+Codex App Server 与 Codex 桌面壳（本机的 `ChatGPT.app`）都在 guest libpthread
+查询 workqueue 支持时触发同一个初始化断言。
+可以在原生 App Server 的受沙箱子命令入口显式启动 tracer，并传入调用方持有的会话
+ID。这样可追踪该命令的写入，App Server 自己的文件 API 仍在 tracer 外执行。
+
+在 SIP 开启的 Apple Silicon macOS 26.0.1 上验证了 `codex-cli 0.174.0-alpha.17`
+的版本命令，以及两个原生 Codex App Server 通过受沙箱命令各自启动的复制操作。
+
+
+### Apple Silicon HV
+
+`vtrace_darwin --engine hv /bin/echo hello-hv` 用现有 Mach-O 装载器和 Darwin
+系统调用分发启动真实的系统 `echo`。Linux HV worker 和此模式共用 Hypervisor
+API、EL1 异常入口以及 16 KiB 页表查找。内存按 Mach-O、栈、共享缓存和 guest
+申请的映射登记。Darwin 的 vCPU 配置启用数据地址的 top-byte-ignore，dyld
+共享缓存的认证重定位由同一个 vCPU 使用 guest PAC 密钥完成。指令指针认证的
+A 密钥按主程序的 Mach-O 子类型启用，让普通 arm64 程序的间接跳转收到普通地址。
+异常入口使用非零 HVC 编号，避免有效的 guest `x0` 值被硬件虚拟机当成固件调用号。
+
+这是单进程的开发工具路径。它以调用者权限代理宿主 Darwin 系统调用，应只用于
+受信任的程序。Shadow 仍是默认模式，支持远程调试和跟踪子进程。
+两种引擎共用 Darwin pthread 的启动和退出逻辑。HV 为每个 guest pthread 创建
+独立的 vCPU 和 TLS，所有线程共用页表与 guest PAC 密钥。修改映射时暂停正在运行
+的 vCPU，修改完成后，受影响的 vCPU 在继续执行前刷新 TLB。线程退出时释放
+vCPU 和待回收的栈，再通知等待 join 的线程。对 Hypervisor 无法直接映射的已知
+只读共享页，HV 使用页副本。
+
+检查 I 同时验证两条路径。macOS `/bin/echo` 经 HV 原样输出，Linux 固定地址
+ELF 验证页故障使用 `GuestMemory` 解析独立 backing，再将其映射到 vCPU。
+pthread 用例在宿主原生执行、Shadow 和 HV 下分别运行，覆盖并发启动、TLS 隔离、
+显式退出、从线程入口返回以及 join。
+
+SIP 开启时，Codex CLI `0.174.0-alpha.17` 的 `--version` 和 `--help` 在两种
+引擎下均成功退出。交互启动在 HV 下止于 `hv_vm_map` 返回 `HV_ERROR`，失败页
+来自只读 Mach 映射。在 Shadow 下，交互启动止于 Darwin 库内的 `brk #0xb001`。
+
+## 7. 用 Darwin 应用内核运行签名桌面程序
+
+完整 Darwin Shadow worker 按客体可执行文件的签名身份执行库验证。对于来自宿主
+只读卷的签名 arm64 主程序，VMIA 验证实际装入的 Mach-O slice 并保存签名证书的
+指纹。dyld 请求 `F_CHECK_LV` 时，内核重新验证已打开的只读库文件中指定的
+slice，只接受同一张签名证书。宿主提供文件内容和底层卷是否只读的事实，签名
+身份由 VMIA 的代码签名验证器判断。
+
+这一实现覆盖同证书签名的只读应用包。其他签名布局、可写卷上的应用包和恢复后
+对签名身份的重新确认仍需验证。`mach_port_deallocate` 对当前 task 的空端口
+和 dead-name 哨兵按 Darwin 语义成功返回，这也允许客户端释放 `mach_vm_region`
+返回的空对象端口。
+`mach_vm_region` 按地址查找覆盖查询点或紧随其后的映射。固定地址上的重映射
+可能让内部记录的顺序不同于地址顺序。Darwin Mach 测试覆盖这种情况下返回的
+区间与访问权限。
+Darwin 内核通过 `KERN_OSTYPE` 和 `kern.ostype` 报告客体系统名 `Darwin`。
+`KERN_VERSION` 报告当前所用 Darwin 系统库对应的宿主内核版本字符串，供 `uname()` 使用。
+
+Darwin VFS 在路径和描述符上共用卷属性的打包逻辑。它报告 VFS 支持的卷属性、
+能力和 UUID，按 Darwin 的固定字段顺序写入结果。UUID 由客体设备号派生，overlay
+上的卷按 overlay 设备号标识。可用的宿主只读和 sealed 信息仍由已有文件原语取得。
+检查 I 在原生 macOS 和 Shadow 比较路径与描述符的属性布局，以及短缓冲区返回的
+完整长度。
+
+SIP 开启时，Claude Desktop 19.9903.1 的三个卷属性查询都成功。将宿主 Preboot
+以只读方式单独挂到 `/System/Volumes/Preboot` 后，CarbonCore 能区分它和
+overlay 根卷，AppKit 继续初始化。HIServices 在登记应用时因拿不到 Launch Services
+的应用序号（ASN）而终止。宿主能查到 `com.apple.coreservices.launchservicesd`，
+Darwin 客体 bootstrap 还没有这个端点。
+
+
+Darwin 为私有映射中的一段建立实时共享 memory entry 时，用同一个 backing
+映射原地址和别名，只替换导出的页，保留原有访问权限。VMIA 先准备好拆分后的地址
+区间记录，宿主重映射成功后再发布记录。检查 I 在原生 macOS 和 Shadow 上验证
+双向写入可见，并检查两边的相邻页。
+
+Shadow 的 LDRAA/LDRAB 按客体地址完成认证与写回，再通过 GuestWindow 转换
+实际访存地址。检查 I 覆盖带偏移和写回的认证加载。
+
+在 SIP 开启的本机 macOS 26.0.1 上，修复共享页与认证加载后，客体 launchd
+启动 launchservicesd 与 runningboardd。最小 AppKit 程序成功创建 NSApplication，
+GetCurrentProcess 返回 0，进程序号为 0x2002。测试主线程成功退出后，后台事件线程
+仍可能在 CoreFoundation 触发 BRK，退出竞态尚未修复。
+
+同一实例中的官方 Claude Desktop 19.9903.1 进入 V8 初始化，随后因 sandbox
+虚拟地址预留失败而终止。跟踪记录了带 MAP_NORESERVE（0x40）的 mmap 请求连续返回
+EINVAL。此次验证尚未显示 Claude 窗口。
+
+完整系统服务启动后的第二次测试同样取得 AppKit 的有效 ASN。Claude 在更早的
+虚拟内存预留步骤触发 BRK，日志显示 32 GiB 的 PROT_NONE 映射成功，随后两个
+16 GiB 映射请求返回 ENOMEM。两次测试均尚未验证 Claude 出窗口。

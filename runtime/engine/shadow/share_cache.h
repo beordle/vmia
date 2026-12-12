@@ -42,6 +42,9 @@ typedef struct {
     // What made the translations: the worker's build (the host's: its executable's identity). A file
     // of another build is not taken.
     uint64_t build[4];
+    // Non-zero when every translation in the banks is position-independent with respect to `base`
+    // (AArch64): the file stores header.base = 0 and loads at any bank base address.
+    int position_independent;
 } ShadowCacheBanks;
 
 // The file's header.

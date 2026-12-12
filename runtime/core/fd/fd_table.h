@@ -225,6 +225,8 @@ typedef struct KernelFileOps {
     int (*chown)(void *obj, uint32_t uid, uint32_t gid, uint32_t mode);
     // As KernelFsOps.utimens: UTIME_NOW already replaced, KERNEL_UTIME_OMIT kept.
     int (*utimens)(void *obj, const KernelTimespec times[2]);
+    // Read the attribute of this open file. Size zero queries the value's length.
+    int64_t (*getxattr)(void *obj, const char *name, void *out, size_t size);
     // Advisory locks that the file takes in the host, so that other processes see them: flock(2)
     // with LINUX_LOCK_* `operation`, and the fcntl lock commands LINUX_F_GETLK .. LINUX_F_OFD_SETLKW
     // with a Linux struct flock (core/fd/file_lock.h), which a GETLK command fills in. A wait drops
@@ -499,6 +501,8 @@ int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned 
 // The same at descriptor `fd`, closing what it held.
 int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags);
 int guest_fd_close(GuestFdTable *table, int fd);
+int guest_fd_close_user(GuestFdTable *table, int fd, const uint64_t *guard);
+void guest_fd_close_on_fork(GuestFdTable *table);
 // The same for a call that holds the table only for reading (see "Locking"): 1, having done
 // nothing, when the open file is not KernelFileOps.concurrent.
 int guest_fd_close_concurrent(GuestFdTable *table, int fd);
@@ -510,12 +514,27 @@ int guest_fd_next(const GuestFdTable *table, int fd);
 // `copy`, an empty (zeroed) table, gets the descriptors of `table`, each with a reference of its
 // own: what a new process started with vfork has, until it calls execve or exits.
 void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy);
+// Consume a descriptor-table copy after applying changes while the process's
+// file table is exclusively owned. Keep locks on descriptors that stay open.
+void guest_fd_table_commit_copy(GuestFdTable *table, GuestFdTable *copy,
+                                const uint64_t replaced[GUEST_FD_BITMAP_WORDS]);
 // Closes every descriptor of `table`.
 void guest_fd_table_close_all(GuestFdTable *table);
 // Closes every descriptor of `table` and moves `saved` (a copy) into it.
 void guest_fd_table_restore(GuestFdTable *table, GuestFdTable *saved);
 int guest_fd_get_flags(const GuestFdTable *table, int fd);
 int guest_fd_set_flags(GuestFdTable *table, int fd, unsigned flags);
+enum {
+    GUEST_FD_GUARD_CLOSE = 1, GUEST_FD_GUARD_DUP = 2, GUEST_FD_GUARD_SOCKET = 4,
+    GUEST_FD_GUARD_FILEPORT = 8, GUEST_FD_GUARD_WRITE = 16,
+    GUEST_FD_GUARD_ALL = 31,
+};
+unsigned guest_file_guard_flags(const GuestFileDescription *file);
+uint64_t guest_file_guard(const GuestFileDescription *file);
+void guest_file_set_guard(GuestFileDescription *file, uint64_t guard, unsigned flags);
+int guest_file_nosigpipe(const GuestFileDescription *file);
+void guest_file_set_nosigpipe(GuestFileDescription *file, int enabled);
+int guest_fd_add_guarded(GuestFdTable *table, GuestFdResource resource, uint64_t guard, unsigned guard_flags);
 int guest_fd_dup(GuestFdTable *table, int fd, int first, unsigned flags);
 int guest_fd_dup_exact(GuestFdTable *table, int fd, int target, unsigned flags);
 

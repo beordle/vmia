@@ -11,14 +11,19 @@
 #include <errno.h>
 #include <os/os_sync_wait_on_address.h>
 #include <sched.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
 
 // The broker channel is inherited by fork, and each call has its own reply socket.
-static int broker_channel;
+static int broker_channel = -1;
 static uint32_t death_epoch;
 
 static int member_job(unsigned operation, pid_t target, JobReply *reply) {
@@ -107,9 +112,9 @@ static int alive(void *context, int64_t host) {
 }
 
 // The end of host process `record` as the supervisor attests it (JOB_INSTANCE_EXIT): imported into
-// the table by the guest parent's worker, whose threads and masks take its signal. 1 to look
-// again later (not ended yet, or another worker's to import), 0 when done; ESRCH when the
-// supervisor watches no end of it (the instance's first process, which reports its own).
+// the table by the guest parent's worker, whose threads and masks take its signal. 0 when done or
+// still alive (EAGAIN); -1 when a death was imported (caller should re-scan in case children were
+// reparented); positive errno on failure (ESRCH when the supervisor watches no end of it).
 static int import_child_exit(KernelLocalInstance *local, const KernelPidRecord *record) {
     if (record->flags & KERNEL_PID_HOST_GONE) {
         darwin_instance_ack_exit(record->id, (int32_t)record->host, record->identity);
@@ -117,15 +122,15 @@ static int import_child_exit(KernelLocalInstance *local, const KernelPidRecord *
     }
     JobReply exit;
     int error = exit_job(JOB_INSTANCE_EXIT, record->id, (int32_t)record->host, record->identity, &exit);
-    if (error) return error == EAGAIN ? 1 : error;
+    if (error) return error == EAGAIN ? 0 : error;
     // A pending death remains available after reparenting.
-    if (record->parent && record->parent != local->processes.self) return 1;
+    if (record->parent && record->parent != local->processes.self) return 0;
     int status = exit.value;
     if (WIFSIGNALED(status)) status = (status & 0x80) | darwin_darwin_to_linux_sig(WTERMSIG(status));
     kernel_instance_process_gone(&local->instance, record->host, status, exit.child_times.user_ns,
                                  exit.child_times.system_ns);
     darwin_instance_ack_exit(record->id, (int32_t)record->host, record->identity);
-    return 0;
+    return -1;
 }
 
 static void import_exits(KernelLocalInstance *local);
@@ -139,36 +144,52 @@ void darwin_instance_shared_import(KernelLocalInstance *local) {
     pthread_mutex_unlock(&import_lock);
 }
 
-void darwin_instance_shared_forked(void) { pthread_mutex_init(&import_lock, NULL); }
+void darwin_instance_shared_before_fork(void) { pthread_mutex_lock(&import_lock); }
+
+void darwin_instance_shared_after_fork_parent(void) { pthread_mutex_unlock(&import_lock); }
+
+void darwin_instance_shared_forked(void) {
+    memset(&import_lock, 0, sizeof(import_lock));
+    pthread_mutex_init(&import_lock, NULL);
+}
 
 static void import_exits(KernelLocalInstance *local) {
     JobReply reply;
     if (member_job(JOB_INSTANCE_DEATH_EPOCH, 0, &reply) || (uint32_t)reply.value == death_epoch) return;
-    int32_t ids[32], after = 0;
-    int count;
     int retry = 0;
-    while ((count = kernel_ptable_list(&local->processes, after, 0, ids, 32)) > 0) {
-        for (int i = 0; i < count; ++i) {
-            if (ids[i] == local->processes.self) continue;
-            KernelPidRecord record;
-            // A process of this host process (a vfork child on one of its threads, or one it runs
-            // beside its own: refactor/22-single-process.md, section 15) ends in it, not as a host
-            // process the supervisor watches.
-            if (kernel_ptable_get(&local->processes, ids[i], &record) || !record.host || record.host == getpid())
-                continue;
-            int error = import_child_exit(local, &record);
-            if (error == ESRCH) {
-                // An in-process child has no supervisor record of its own.
-                // Check whether the host worker still belongs to the instance.
-                JobReply member;
-                error = member_job(JOB_INSTANCE_HOST_MEMBER, (int32_t)record.host, &member);
-                if (!error && !member.value) darwin_instance_shared_exited(local, (int32_t)record.host, 0);
-                else if (error) retry = 1;
-            } else if (error) {
-                retry = 1;
+    for (int pass = 0; pass < 4; ++pass) {
+        int32_t ids[32], after = 0;
+        int count, imported = 0;
+        while ((count = kernel_ptable_list(&local->processes, after, 0, ids, 32)) > 0) {
+            for (int i = 0; i < count; ++i) {
+                if (ids[i] == local->processes.self) continue;
+                KernelPidRecord record;
+                // A process of this host process (a vfork child on one of its threads, or one it runs
+                // beside its own: refactor/22-single-process.md, section 15) ends in it, not as a host
+                // process the supervisor watches.
+                if (kernel_ptable_get(&local->processes, ids[i], &record) || !record.host || record.host == getpid())
+                    continue;
+                if (record.parent && record.parent != local->processes.self) continue;
+                int error = import_child_exit(local, &record);
+                if (error < 0) {
+                    imported = 1;
+                } else if (error == ESRCH) {
+                    // Not watched: gone once the supervisor no longer has it.
+                    JobReply member;
+                    error = member_job(JOB_INSTANCE_HOST_MEMBER, (int32_t)record.host, &member);
+                    if (!error && !member.value) {
+                        darwin_instance_shared_exited(local, (int32_t)record.host, 0);
+                        imported = 1;
+                    } else if (error) {
+                        retry = 1;
+                    }
+                } else if (error) {
+                    retry = 1;
+                }
             }
+            after = ids[count - 1];
         }
-        after = ids[count - 1];
+        if (!imported) break;
     }
     if (!retry) death_epoch = (uint32_t)reply.value;
 }
@@ -232,6 +253,13 @@ static void notify_parent(void *context, const KernelPidNotice *notice) {
     // polling the scheduler, not sleeping in os_sync_wait_on_address.
     kernel_wake_ring_host(&local->wake, notice->host);
     if (notice->mailbox) kernel_wake_notify(&local->wake, &local->shared->events.host_requests, GUEST_EVENT_IN);
+    else if (notice->doorbell && notice->pid > 0 && notice->pid != local->processes.self)
+        kernel_wake_ring_pid(&local->wake, notice->pid);
+}
+
+static void notify_lifecycle(void *context) {
+    KernelLocalInstance *local = context;
+    kernel_wake_notify(&local->wake, &local->shared->events.host_requests, GUEST_EVENT_IN);
 }
 
 static int wait_children(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen) {
@@ -251,7 +279,8 @@ static void receive_children(void *context) {
 
 static const KernelProcessTableHost process_host = {
     .child_signal_mailbox = 1, .yield = yield, .alive = alive, .wait = wait_children,
-    .collect = collect_children, .notify = notify_parent, .receive = receive_children,
+    .collect = collect_children, .notify = notify_parent, .lifecycle = notify_lifecycle,
+    .receive = receive_children,
 };
 
 int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
@@ -290,5 +319,26 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
 
 void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t host, int status) {
     kernel_instance_process_gone(&local->instance, host, status, 0, 0);
+}
+
+int darwin_instance_gpu_connect(void) {
+    if (broker_channel < 0) return -1;
+    JobReply reply;
+    int file = -1;
+    int error = instance_job_call(broker_channel, (JobRequest){.operation = JOB_GPU_CONNECT}, -1, &reply, &file);
+    if (file >= 0) close(file);
+    if (error || reply.value <= 0) return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/vmia-gpu-%d.sock", (int)reply.value);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 

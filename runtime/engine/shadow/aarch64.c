@@ -462,9 +462,25 @@ void aarch64_shadow_leave_locked(AArch64ThreadState *state) {
     state->shadow_link = NULL;
     state->shadow_next = NULL;
     atomic_store_explicit(&state->shadow_reentry, 0, memory_order_relaxed);
+    if (engine->host->on_leave) engine->host->on_leave(state);
     // This can be the last user before the guest blocks indefinitely in the host.
     collect_banks(engine);
     drop_return_stacks(engine);
+}
+
+size_t aarch64_shadow_rendezvous_kick_locked(AArch64ShadowSpace *engine,
+                                             const AArch64ThreadState *caller,
+                                             int (*predicate)(const AArch64ThreadState *)) {
+    if (!engine) return 0;
+    size_t waiting = 0;
+    for (AArch64ThreadState *thread = engine->active; thread; thread = thread->shadow_next) {
+        if (thread == caller) continue;
+        if (predicate && !predicate(thread)) continue;
+        atomic_store_explicit(&thread->shadow_reentry, 1, memory_order_relaxed);
+        if (engine->host->request_reentry) engine->host->request_reentry(thread);
+        ++waiting;
+    }
+    return waiting;
 }
 
 static void evict_page_from_table(AArch64ShadowSpace *engine, uint64_t guest_page) {
@@ -907,7 +923,11 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
         .source = copy, .guest_page = unit,
         .bank_base = (uintptr_t)bank->base, .shadow_base = space->code,
         .fixed_bias = fixed_bias(engine), .redirect_low_window = redirect_low_window(engine),
-        .immutable = !gdb_rsp_active(), .cpu = engine->host->cpu, .isa = engine->host->isa,
+        .fixed_window_bits = engine->host->fixed_window_bits ? *engine->host->fixed_window_bits : 0,
+        .fixed_window_tail_bits = engine->host->fixed_window_bits && *engine->host->fixed_window_bits
+            ? engine->host->fixed_window_tail_bits : 0,
+        .darwin_syscalls = engine->host->darwin_syscalls && *engine->host->darwin_syscalls,
+        .immutable = immutable, .cpu = engine->host->cpu, .isa = engine->host->isa,
         // A shared unit's code is followed by what the engine keeps of it (AArch64UnitMeta).
         .max_code_bytes = space->code_end - space->code - (shared ? SHARE_META_MAX : 0),
         .window = aarch64_shadow_window_mode(window_of(engine)),
@@ -983,6 +1003,13 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     atomic_store_explicit(&engine->table[table_index(unit)], page, memory_order_release);
     *out = page;
     return 0;
+}
+
+static uint64_t recover_pc(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t pc) {
+    if (!state || !engine->host->recover_pc) return pc;
+    uint64_t recovered = engine->host->recover_pc(state, pc);
+    if (recovered != pc) aarch64_return_stack_clear(state);
+    return recovered;
 }
 
 static const char AARCH64_TARGET_XML[] =
@@ -1146,6 +1173,8 @@ void aarch64_shadow_gdb_stop_locked(AArch64ShadowSpace *engine, AArch64ThreadSta
 // The translation of guest pc `guest_pc` (in the threaded tier, its operation), made if need be, for
 // `state`: aarch64_shadow_enter_locked.
 static uintptr_t enter_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc) {
+retry:
+    guest_pc = recover_pc(engine, state, guest_pc);
     if (gdb_rsp_active() && state) {
         gdb_rsp_set_engine(engine, engine->host->task(state));
         GuestContext regs = {.v = state->saved_v};
@@ -1175,6 +1204,11 @@ static uintptr_t enter_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadStat
 found:
     if (gdb_rsp_active() && state) gdb_rsp_after_enter_locked(engine->host->task(state));
     if (state) {
+        uint64_t recovered = recover_pc(engine, state, guest_pc);
+        if (recovered != guest_pc) {
+            guest_pc = recovered;
+            goto retry;
+        }
         pin_entry(engine, state);
         state->seen_gen = atomic_load_explicit(&engine->next_gen, memory_order_acquire);
     }
@@ -1228,7 +1262,7 @@ static uintptr_t lookup_unlocked(AArch64ShadowSpace *engine, AArch64ThreadState 
 }
 
 // SIGSEGV, SIGILL and SIGTRAP, as the guest knows them.
-enum { LINUX_SIGILL_ = 4, LINUX_SIGTRAP_ = 5, LINUX_SIGSEGV_ = 11 };
+enum { LINUX_SIGILL_ = 4, LINUX_SIGTRAP_ = 5, LINUX_SIGBUS_ = 7, LINUX_SIGSEGV_ = 11 };
 
 // The threaded tier's lookup (arch/aarch64/threaded.h): resolve_indirect's, of an operation. The
 // thread leaves the array it came from for good, so it says it runs code of the current epoch
@@ -1417,13 +1451,18 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
     }
     lock_engine(engine);
     aarch64_shadow_leave_locked(state);
+    guest_pc = recover_pc(engine, state, guest_pc);
     // A fault the worker left here (aarch64_shadow_defer_fault), with the guest's registers in the
     // state now: its address the guest's, read from guest code under the host's lock.
     KernelGuestFault fault = {.signal = state->fault_signal};
     if (fault.signal) {
         state->fault_signal = 0;
         fault.code = state->fault_code;
-        fault.address = aarch64_shadow_fault_address(engine, state, guest_pc, state->fault_address);
+        fault.esr = state->fault_esr;
+        if (fault.signal == LINUX_SIGBUS_ && fault.esr == FN_ESR_SP_ALIGNMENT)
+            fault.address = aarch64_guest_sp(state);
+        else
+            fault.address = aarch64_shadow_fault_address(engine, state, guest_pc, state->fault_address);
         fault.precise = 1;
     }
     int fault_sig = gdb_rsp_take_fault();
@@ -1455,15 +1494,16 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
                                            engine->host->task(state));
         pc = guest_pc;
         resumes = 1;
-    } else if (kind == FN_TRAP_ILLEGAL) {
-        // An instruction the guest's CPU model lacks: SIGILL with ILL_ILLOPN and si_addr at it, its
-        // handler entered with the registers as they were before it, as Linux's force_sig_fault
-        // does for an undefined instruction.
-        enum { ILL_ILLOPN_ = 2 };
+    } else if (kind == FN_TRAP_ILLEGAL || kind == FN_TRAP_SP_ALIGNMENT) {
+        // Enter the signal handler with the registers as they were at the instruction.
+        enum { ILL_ILLOPN_ = 2, BUS_ADRALN_ = 1 };
         unlock_engine(engine);
         GuestContext regs;
         aarch64_shadow_save_context(&regs, state, guest_pc);
         KernelGuestFault fault = {.signal = LINUX_SIGILL_, .code = ILL_ILLOPN_, .address = guest_pc, .precise = 1};
+        if (kind == FN_TRAP_SP_ALIGNMENT)
+            fault = (KernelGuestFault){.signal = LINUX_SIGBUS_, .code = BUS_ADRALN_, .address = regs.sp,
+                                       .esr = FN_ESR_SP_ALIGNMENT, .precise = 1};
         engine->host->safe_point(state, &regs, &fault);
         pc = aarch64_shadow_load_context(state, &regs);
         lock_engine(engine);
@@ -1479,7 +1519,8 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
     engine->host->unlock();
     if (shadow) return shadow;
     if (kind == FN_TRAP_SYNC) engine->host->fatal(guest_pc + 4, guest_pc + 4, LINUX_SIGSEGV_, "invalid instruction fetch");
-    if (kind == FN_TRAP_ILLEGAL) engine->host->fatal(pc, pc, LINUX_SIGSEGV_, "invalid signal handler PC");
+    if (kind == FN_TRAP_ILLEGAL || kind == FN_TRAP_SP_ALIGNMENT)
+        engine->host->fatal(pc, pc, LINUX_SIGSEGV_, "invalid signal handler PC");
     if (kind == FN_TRAP_RAW_SVC) engine->host->fatal(guest_pc, 0, LINUX_SIGILL_, "expected Linux SVC");
     if (kind == FN_TRAP_BRK) engine->host->fatal(guest_pc, guest_pc, LINUX_SIGTRAP_, "guest BRK");
     engine->host->fatal(guest_pc, guest_pc, LINUX_SIGILL_, "unsupported instruction");
@@ -1632,6 +1673,14 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     engine->returns_stale = 0;
 }
 
+void aarch64_shadow_share_reattach(AArch64ShadowSpace *engine) {
+    if (!engine->host->shared) return;
+    engine->share.out = 0;
+    engine->share.fingerprint_number = 0;
+    engine->share.fingerprint_refused = 0;
+    share_start(engine);
+}
+
 const AArch64ShadowStats *aarch64_shadow_stats(const AArch64ShadowSpace *engine) { return &engine->stats; }
 
 // The bytes of the shared banks the instance handed out (ShadowShareStats.shared_bytes).
@@ -1738,8 +1787,23 @@ static const ShadowShareLayout share_layout = {
 static void share_fingerprint_refresh(AArch64ShadowSpace *engine) {
     ShadowShareFingerprint f;
     const GuestWindow *window = window_of(engine);
-    AArch64AotTarget target = {.window = aarch64_shadow_window_mode(window), .window_shift = window ? window->shift : 0,
-                               .cpu = engine->host->cpu, .isa = engine->host->isa};
+    AArch64AotTarget target = {
+        .window = aarch64_shadow_window_mode(window),
+        .window_shift = window ? window->shift : 0,
+        .cpu = engine->host->cpu,
+        .isa = engine->host->isa,
+        .darwin_syscalls = (engine->host->darwin_syscalls && *engine->host->darwin_syscalls) ? 1 : 0,
+        .redirect_low_window = redirect_low_window(engine) ? 1 : 0,
+        .fixed_window_bits = (uint8_t)(redirect_low_window(engine)
+                                           ? (engine->host->fixed_window_bits && *engine->host->fixed_window_bits
+                                                  ? *engine->host->fixed_window_bits
+                                                  : 32)
+                                           : 0),
+        .fixed_window_tail_bits = (uint8_t)(redirect_low_window(engine) && engine->host->fixed_window_bits &&
+                                            *engine->host->fixed_window_bits
+                                                ? engine->host->fixed_window_tail_bits
+                                                : 0),
+    };
     aarch64_share_fingerprint(&target, 0, &f);
     if (!memcmp(&f, &engine->share.fingerprint, sizeof(f))) return;
     engine->share.fingerprint = f;
@@ -1843,11 +1907,9 @@ static int share_target_locked(AArch64ShadowSpace *engine, uint64_t unit, uint32
         engine->private_unit = 0;
         return 0;
     }
-    // Code without a window names a low window's host addresses (fixed_bias), and is the same in a
-    // view only in a window.
-    if (!window_of(engine) &&
-        (fixed_bias(engine) || redirect_low_window(engine) || engine->share.base != engine->share.banks->base))
-        return 0;
+    // Low-window redirection uses register x27 (no baked host bias), so unwindowed code is
+    // shareable at the banks' primary base; a secondary view still requires a guest window.
+    if (!window_of(engine) && engine->share.base != engine->share.banks->base) return 0;
     share_fingerprint_refresh(engine);
     uint64_t end;
     if (!shadow_share_target(&engine->share, engine->host->memory, 0, unit, region, &end) ||

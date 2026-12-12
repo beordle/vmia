@@ -23,6 +23,8 @@ typedef struct {
 
 _Static_assert(sizeof(GuestSocketMessage) == 56, "Linux socket message ABI");
 
+struct KernelPath;
+
 typedef struct GuestSockets {
     GuestMemory *memory;
     GuestFdTable *files;
@@ -35,6 +37,10 @@ typedef struct GuestSockets {
     void (*unlock)(void);
     void (*lock)(void);
 } GuestSockets;
+
+// A NULL path denotes an endpoint with no filesystem name.
+int guest_socket_sandbox_address(int bind, const struct KernelPath *path);
+int guest_socket_sandbox_inbound(void);
 
 // Linux SOL_SOCKET queries for the open socket's domain and protocol.
 int guest_socket_identity_option(const GuestSockets *sockets, const uint64_t args[6], int reading,

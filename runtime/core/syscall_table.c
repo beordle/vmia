@@ -152,7 +152,7 @@
     BOTH(getsockopt, 55, 209, FILE, 0)                                               \
     BOTH(accept4, 288, 242, FD, BLOCK)                                             \
     /* Memory */                                                                   \
-    BOTH(mmap, 9, 222, ALL, 0) /* a file mapping reads the descriptor table */     \
+    BOTH(mmap, 9, 222, MMF, 0) /* a file mapping reads the descriptor table */     \
     BOTH(mprotect, 10, 226, MMW, 0)                                                \
     BOTH(munmap, 11, 215, MMW, VFORK)                                              \
     BOTH(brk, 12, 214, MMW, 0)                                                     \
@@ -291,7 +291,8 @@
     BOTH(io_uring_setup, 425, 425, NONE, 0)                                        \
     BOTH(openat2, 437, 437, NONE, 0)
 
-enum { NONE = KSYS_LOCK_NONE, MMR = KSYS_LOCK_MM_READ, MMW = KSYS_LOCK_MM_WRITE, FD = KSYS_LOCK_FD, PATH = KSYS_LOCK_PATH,
+enum { NONE = KSYS_LOCK_NONE, MMR = KSYS_LOCK_MM_READ, MMW = KSYS_LOCK_MM_WRITE, MMF = KSYS_LOCK_MM_FILE,
+       FD = KSYS_LOCK_FD, PATH = KSYS_LOCK_PATH,
        FILE = KSYS_LOCK_FILE, SIGNAL = KSYS_LOCK_SIGNAL, ALL = KSYS_LOCK_ALL, BLOCK = KSYS_MAY_BLOCK, VFORK = KSYS_ENDS_VFORK };
 
 enum { SYSCALL_NUMBERS = 512 };

@@ -196,6 +196,31 @@ int kernel_broker_hold_release(KernelBrokerHolds *holds, const KernelBrokerHost 
     return error;
 }
 
+int kernel_broker_hold_fetch(KernelBrokerHolds *holds, const KernelBrokerHost *host, void *context,
+                             int64_t requester, int64_t id, int release, int64_t *handle) {
+    int64_t own;
+    int error = hold_find(holds, id, release, &own);
+    if (error) return error;
+    error = host->give(context, requester, own, handle);
+    if (release) host->drop(context, own);
+    return error;
+}
+
+int kernel_broker_hold_replace(KernelBrokerHolds *holds, const KernelBrokerHost *host, void *context,
+                               int64_t id, int64_t replacement) {
+    if (id <= 0) return -LINUX_EBADF;
+    lock_holds(holds);
+    unsigned slot = slot_of((uint64_t)id);
+    int error = holds->slots[slot].id == (uint64_t)id ? 0 : -LINUX_EBADF;
+    int64_t previous = -1;
+    if (!error) {
+        previous = holds->slots[slot].own;
+        holds->slots[slot].own = replacement;
+    }
+    unlock_holds(holds);
+    if (!error) host->drop(context, previous);
+    return error;
+}
 // ---- Serving ------------------------------------------------------------------------------------
 
 static int32_t serve(const KernelBrokerHost *host, void *context, KernelBrokerHolds *holds, int64_t requester,
@@ -228,13 +253,9 @@ static int32_t serve(const KernelBrokerHost *host, void *context, KernelBrokerHo
         if ((error = host->take(context, requester, request.handle, received, &own))) return error;
         if ((error = hold_add(holds, own, id))) host->drop(context, own);
         return error;
-    case KERNEL_BROKER_FETCH: {
-        int release = (request.reserved & KERNEL_BROKER_FETCH_RELEASE) != 0;
-        if ((error = hold_find(holds, request.handle, release, &own))) return error;
-        error = host->give(context, requester, own, handle);
-        if (release) host->drop(context, own);
-        return error;
-    }
+    case KERNEL_BROKER_FETCH:
+        return kernel_broker_hold_fetch(holds, host, context, requester, request.handle,
+                                        (request.reserved & KERNEL_BROKER_FETCH_RELEASE) != 0, handle);
     default: // KERNEL_BROKER_RELEASE
         return kernel_broker_hold_release(holds, host, context, request.handle);
     }

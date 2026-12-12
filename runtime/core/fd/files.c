@@ -1,6 +1,7 @@
 // A process's file state, mount view and path resolution (core/fd/files.h).
 
 #include "files.h"
+#include "core/fd/file_lock.h"
 #include "core/fs/dcache.h"
 #include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
@@ -127,7 +128,8 @@ static const KernelMount *find_mount(const KernelFsContext *context, const char 
 }
 
 const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char *path, const char **rest) {
-    return find_mount(files->fs, path, rest);
+    const char *unused;
+    return find_mount(files->fs, path, rest ? rest : &unused);
 }
 
 int kernel_files_has_bind_fd(const KernelFiles *files, uint32_t id) {
@@ -200,6 +202,53 @@ static int absolute_path(const KernelMount *mount, KernelFsNode node, char *out,
     strcat(out, tail);
     if (!*out) strcpy(out, "/");
     return 0;
+}
+
+const char *kernel_mount_relative_path(const KernelMount *mount, const char *path) {
+    const char *below = kernel_path_below(path, mount->prefix);
+    return below && *below ? below - 1 : below ? "/" : NULL;
+}
+
+int kernel_path_guest_name(const KernelPath *path, char *out, size_t size) {
+    const KernelMount *mount = path->mount;
+    if (path->node.handle == mount->root.handle && path->node.aux == mount->root.aux) {
+        size_t length = strlen(mount->prefix);
+        if (length >= size) return -LINUX_ENAMETOOLONG;
+        memcpy(out, mount->prefix, length + 1);
+    } else {
+        int error = absolute_path(mount, path->node, out, size);
+        if (error) return error;
+    }
+    if (!*path->rest) return 0;
+    size_t length = strlen(out), rest = strlen(path->rest);
+    if (length > 1 && out[length - 1] != '/') {
+        if (length + 1 >= size) return -LINUX_ENAMETOOLONG;
+        out[length++] = '/';
+    }
+    if (rest >= size - length) return -LINUX_ENAMETOOLONG;
+    memcpy(out + length, path->rest, rest + 1);
+    return 0;
+}
+
+int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value,
+                                  KernelDirectoryAttributeCheck check, void *context) {
+    const KernelMount *mount;
+    KernelFsNode node;
+    int error = directory_of(files, fd, &mount, &node);
+    if (error) return error;
+    if (mount->flags & KERNEL_MOUNT_READ_ONLY) error = -LINUX_EROFS;
+    else if (!mount->ops->set_dir_attribute) error = -LINUX_EOPNOTSUPP;
+    if (!error && check) {
+        char name[KERNEL_PATH_MAX];
+        error = absolute_path(mount, node, name, sizeof(name));
+        if (!error) error = check(context, name, kernel_mount_relative_path(mount, name));
+    }
+    KernelStat status;
+    if (!error) error = mount->ops->stat(mount->fs, node, "", 1, &status);
+    if (!error) error = mount->ops->set_dir_attribute(mount->fs, node, attribute, value);
+    if (!error) kernel_files_file_changed(&status);
+    release_node(mount, node);
+    return error;
 }
 
 // ---- Path resolution ---------------------------------------------------------------------------
@@ -779,6 +828,7 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
             continue;
         }
         if (!error && type == 0120000) {
+            if (flags & KERNEL_PATH_NO_SYMLINKS) return -LINUX_ELOOP;
             // A magic link opens what it names, which only its file system can do.
             if (last && !by_node && ask_stat(at, name, 0, &status) == KERNEL_FS_STAT_OPENED) {
                 if ((error = push(at, name))) return error;
@@ -1155,14 +1205,32 @@ static GuestFileDescription **descriptions_with(const KernelFiles *files, int pr
     GuestFileDescription *cwd = files->fs->cwd_file;
     size_t used = cwd != NULL;
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) ++used;
-    GuestFileDescription **found = malloc((used ? used : 1) * sizeof(*found));
+    size_t cap = used ? used : 1;
+    GuestFileDescription **found = malloc(cap * sizeof(*found));
     if (!found) return NULL;
     size_t total = 0;
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
-        GuestFileDescription *file = guest_fd_file(table, fd);
+        GuestFileDescription *file = guest_fd_acquire(table, fd);
+        if (!file) continue;
         const GuestFdResource *resource = guest_file_resource(file);
         const KernelFileOps *ops = resource ? resource->ops : NULL;
-        if (ops && (prepare ? ops->fork_prepare != NULL : ops->after_fork != NULL)) found[total++] = file;
+        if (!ops || !(prepare ? ops->fork_prepare != NULL : ops->after_fork != NULL)) {
+            guest_file_release(file);
+            continue;
+        }
+        if (total == cap) {
+            size_t next_cap = cap * 2;
+            GuestFileDescription **grown = realloc(found, next_cap * sizeof(*found));
+            if (!grown) {
+                guest_file_release(file);
+                for (size_t i = 0; i < total; ++i) guest_file_release(found[i]);
+                free(found);
+                return NULL;
+            }
+            found = grown;
+            cap = next_cap;
+        }
+        found[total++] = file;
     }
     if (cwd) {
         const KernelFileOps *ops = guest_file_resource(cwd)->ops;
@@ -1170,8 +1238,10 @@ static GuestFileDescription **descriptions_with(const KernelFiles *files, int pr
     }
     qsort(found, total, sizeof(*found), by_address);
     size_t unique = 0;
-    for (size_t index = 0; index < total; ++index)
+    for (size_t index = 0; index < total; ++index) {
         if (!unique || found[unique - 1] != found[index]) found[unique++] = found[index];
+        else guest_file_release(found[index]);
+    }
     *count = unique;
     return found;
 }
@@ -1184,12 +1254,16 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo) {
         // Rollback must work under memory pressure too. Visit each description by its first fd.
         GuestFdTable *table = files->table;
         for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
-            GuestFileDescription *file = guest_fd_file(table, fd);
+            GuestFileDescription *file = guest_fd_acquire(table, fd);
+            if (!file) continue;
             const GuestFdResource *resource = guest_file_resource(file);
-            if (!resource->ops || !resource->ops->fork_prepare) continue;
-            int first = guest_fd_next(table, 0);
-            while (guest_fd_file(table, first) != file) first = guest_fd_next(table, first + 1);
-            if (first == fd) resource->ops->fork_prepare(resource->metadata, child, 1);
+            if (resource && resource->ops && resource->ops->fork_prepare) {
+                int first = guest_fd_next(table, 0);
+                while (first >= 0 && first < fd && guest_fd_file(table, first) != file)
+                    first = guest_fd_next(table, first + 1);
+                if (first == fd) resource->ops->fork_prepare(resource->metadata, child, 1);
+            }
+            guest_file_release(file);
         }
         if (files->fs->cwd_file) {
             const GuestFdResource *cwd = guest_file_resource(files->fs->cwd_file);
@@ -1212,30 +1286,37 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo) {
         const GuestFdResource *resource = guest_file_resource(found[index]);
         resource->ops->fork_prepare(resource->metadata, child, 1);
     }
+    for (size_t i = 0; i < count; ++i) guest_file_release(found[i]);
     free(found);
     return error;
 }
 
 void kernel_files_after_fork(KernelFiles *files, int in_child) {
     GuestFdTable *table = files->table;
-    if (in_child) guest_fd_table_forked(table); // position locks another thread of the parent held
+    if (in_child) {
+        guest_fd_table_forked(table); // position locks another thread of the parent held
+        kernel_file_locks_forked();   // table.lock & stack waiters from parent threads
+    }
     size_t count;
     GuestFileDescription **found = descriptions_with(files, 0, &count);
-    if (!found) return;
-    for (size_t index = 0; index < count; ++index) {
-        GuestFileDescription *file = found[index];
-        const GuestFdResource *resource = guest_file_resource(file);
-        if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child) {
-            if (file == files->fs->cwd_file) {
-                drop_cwd(files->fs);
-                const KernelMount *mount = root_mount(files->fs);
-                if (mount) kernel_files_set_cwd(files, mount, mount->root, 0);
-            } else {
-                close_file(table, file);
+    if (found) {
+        for (size_t index = 0; index < count; ++index) {
+            GuestFileDescription *file = found[index];
+            const GuestFdResource *resource = guest_file_resource(file);
+            if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child) {
+                if (file == files->fs->cwd_file) {
+                    drop_cwd(files->fs);
+                    const KernelMount *mount = root_mount(files->fs);
+                    if (mount) kernel_files_set_cwd(files, mount, mount->root, 0);
+                } else {
+                    close_file(table, file);
+                }
             }
         }
+        for (size_t i = 0; i < count; ++i) guest_file_release(found[i]);
+        free(found);
     }
-    free(found);
+    if (in_child) guest_fd_close_on_fork(table);
 }
 
 // The absolute guest path of `file` when `mount`'s file system describes it: the mount's prefix,
@@ -1255,7 +1336,8 @@ static int describe_in(const KernelMount *mount, const GuestFdResource *file, ch
     return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
 }
 
-int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap) {
+int kernel_files_describe_file_mount(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap,
+                                     const KernelMount **owner) {
     const KernelFsContext *context = files->fs;
     for (unsigned i = 0; i < context->mount_count; ++i) {
         const KernelMount *mount = &context->mounts[i];
@@ -1263,9 +1345,14 @@ int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *
         int error = describe_in(mount, file, out, cap);
         // A file the lower layer opened (KernelMount.fallback) is its file system's.
         if (error == -LINUX_ENOENT && mount->fallback) error = describe_in(mount->fallback, file, out, cap);
+        if (!error && owner) *owner = mount;
         if (error != -LINUX_ENOENT) return error;
     }
     return -LINUX_ENOENT;
+}
+
+int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap) {
+    return kernel_files_describe_file_mount(files, file, out, cap, NULL);
 }
 
 // ---- A process's own copy: a vfork child's (core/task/vfork.h) ---------------------------------------
@@ -1287,7 +1374,8 @@ int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTa
     const KernelFsContext *source = files->fs;
     if (share) {
         ++files->fs->refs;
-        *child = (KernelFiles){.table = table, .machine = files->machine, .fs = files->fs, .block = files->block};
+        *child = (KernelFiles){.table = table, .machine = files->machine, .fs = files->fs,
+                               .darwin_shm = files->darwin_shm, .block = files->block};
         if (table == files->table && files->table_share) {
             child->table_share = files->table_share;
             atomic_fetch_add(&child->table_share->refs, 1);
@@ -1301,6 +1389,7 @@ int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTa
         child->table_share = files->table_share;
         atomic_fetch_add(&child->table_share->refs, 1);
     }
+    child->darwin_shm = files->darwin_shm;
     KernelFsContext *copy = child->fs;
     copy->umask = source->umask;
     copy->mount_instance = source->mount_instance;

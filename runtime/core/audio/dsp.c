@@ -35,6 +35,7 @@ struct KernelAudio {
 typedef struct {
     KernelAudio *audio;
     uint32_t stream;
+    uint32_t input_stream;
     uint32_t sample_rate;
     uint32_t channels;
     uint32_t bits;
@@ -54,6 +55,10 @@ void kernel_audio_free(KernelAudio *audio) {
     if (!audio) return;
     kernel_mutex_destroy(&audio->lock);
     free(audio);
+}
+
+const HostAudio *kernel_audio_host(const KernelAudio *audio) {
+    return audio ? &audio->host : NULL;
 }
 
 void kernel_audio_stat(KernelStat *status) {
@@ -88,6 +93,7 @@ static int64_t dsp_write(void *object, const void *buffer, size_t count, unsigne
     (void)flags;
     DspFile *f = object;
     KernelAudio *a = f->audio;
+    if (!a) return -LINUX_ENODEV;
     if (!count) return 0;
     kernel_mutex_lock(&a->lock);
     if (!f->stream) {
@@ -104,26 +110,54 @@ static int64_t dsp_write(void *object, const void *buffer, size_t count, unsigne
 }
 
 static int64_t dsp_read(void *object, void *buffer, size_t count, unsigned flags) {
-    (void)object; (void)buffer; (void)count; (void)flags;
-    return -LINUX_EPERM;
+    (void)flags;
+    DspFile *f = object;
+    KernelAudio *a = f->audio;
+    if (!a) return -LINUX_ENODEV;
+    if (!count) return 0;
+    if (!a->host.open_input || !a->host.read) return -LINUX_EPERM;
+    kernel_mutex_lock(&a->lock);
+    if (!f->input_stream) {
+        int64_t id = a->host.open_input(a->host.ctx, f->sample_rate, f->channels, f->bits);
+        if (id <= 0) {
+            kernel_mutex_unlock(&a->lock);
+            return id < 0 ? id : -LINUX_EIO;
+        }
+        f->input_stream = (uint32_t)id;
+    }
+    int64_t got = a->host.read(a->host.ctx, f->input_stream, buffer, count);
+    kernel_mutex_unlock(&a->lock);
+    return got;
 }
 
 static void dsp_close(void *object) {
     DspFile *f = object;
     KernelAudio *a = f->audio;
-    kernel_mutex_lock(&a->lock);
-    if (f->stream) {
-        if (a->host.drain) a->host.drain(a->host.ctx, f->stream);
-        a->host.close(a->host.ctx, f->stream);
-        f->stream = 0;
+    if (a && (f->stream || f->input_stream)) {
+        kernel_mutex_lock(&a->lock);
+        if (f->stream) {
+            if (a->host.drain) a->host.drain(a->host.ctx, f->stream);
+            a->host.close(a->host.ctx, f->stream);
+        }
+        if (f->input_stream && a->host.close_input) {
+            a->host.close_input(a->host.ctx, f->input_stream);
+        }
+        kernel_mutex_unlock(&a->lock);
     }
-    kernel_mutex_unlock(&a->lock);
     free(f);
 }
 
 static int dsp_describe(void *object, char *out, size_t capacity) {
     (void)object;
     return snprintf(out, capacity, "/dev/%s", KERNEL_AUDIO_NODE) < (int)capacity ? 0 : -LINUX_ENAMETOOLONG;
+}
+
+static int dsp_after_fork(void *object, int in_child) {
+    DspFile *f = object;
+    // The inherited backend may hold the parent's audio connection and locks.
+    // Retain the descriptor in the child, with its host stream detached.
+    if (in_child) f->audio = NULL;
+    return 0;
 }
 
 static const KernelFileOps dsp_file_ops = {
@@ -134,6 +168,7 @@ static const KernelFileOps dsp_file_ops = {
     .read = dsp_read,
     .write = dsp_write,
     .describe = dsp_describe,
+    .after_fork = dsp_after_fork,
     .close = dsp_close,
 };
 
@@ -159,6 +194,7 @@ int64_t kernel_audio_ioctl(const GuestFdResource *file, const GuestMemory *memor
     if (!kernel_audio_file(file) || !file->metadata) return -LINUX_ENOTTY;
     DspFile *f = file->metadata;
     KernelAudio *a = f->audio;
+    if (!a) return -LINUX_ENODEV;
     switch (request) {
     case OSS_SNDCTL_DSP_RESET:
         return 0;

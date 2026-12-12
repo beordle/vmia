@@ -57,7 +57,7 @@ static void check_version_1(void) {
     kernel_ptable_remove_thread(&table, 4);
     static const char cmdline[] = "sh\0-c\0true";
     char *argv[] = {"sh", "-c", "true"};
-    CHECK_EQ(kernel_ptable_set_program(&table, 2, "sh", "/bin/sh", 3, argv), 0);
+    CHECK_EQ(kernel_ptable_set_program(&table, 2, "sh", "/bin/sh", 3, argv, NULL), 0);
     CHECK_EQ(kernel_ptable_set_robust_list(&table, 3, 0x7fff1230), 0);
     KernelCredentials cred = kernel_cred_make(1000, 100);
     cred.ngroups = 2;
@@ -257,7 +257,81 @@ static void check_version_0(uint32_t table_version) {
     free(data);
 }
 
+static void check_darwin_process_state(int responsibility) {
+    KernelPidTable *records = empty_table();
+    KernelProcessTable table;
+    kernel_ptable_attach(&table, records, NULL, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "/sbin/launchd"), 1);
+    if (responsibility) kernel_ptable_darwin_responsibility_on_exec(&table, 1, 0);
+    char login[KERNEL_DARWIN_LOGIN_BYTES] = "root", child_login[KERNEL_DARWIN_LOGIN_BYTES];
+    CHECK_EQ(kernel_ptable_darwin_login(&table, 1, login, 1), 0);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 600, 601, NULL), 2);
+    CHECK_EQ(kernel_ptable_darwin_login(&table, 2, child_login, 0), 0);
+    CHECK(!strcmp(login, child_login));
+    char hostname[KERNEL_HOSTNAME_BYTES] = "localhost";
+    CHECK_EQ(kernel_ptable_hostname(&table, hostname, 1), 0);
+    CHECK_EQ(kernel_snapshot_process_table_version(records), responsibility ? 6 : 4);
+    records->flags |= KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
+    char mempath[KERNEL_DARWIN_MEMPATH_BYTES] = "/System/Library/LaunchDaemons/com.apple.jetsamproperties.NonUI.plist";
+    CHECK_EQ(kernel_ptable_darwin_mempath(&table, mempath, 1), 0);
+    uint64_t salt[2] = {23, 47}, other[2] = {71, 95};
+    kernel_ptable_darwin_boot_salt(&table, salt);
+    kernel_ptable_darwin_boot_salt(&table, other);
+    CHECK_EQ(other[0], 23);
+    CHECK_EQ(other[1], 47);
+
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SECTION, 0);
+    uint32_t version = responsibility ? 6 : 5;
+    CHECK_EQ(kernel_snapshot_process_table_version(records), version);
+    kernel_snapshot_put_process_table(&writer, records);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+    SnapshotReader reader, payload;
+    uint32_t type, flags;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
+    int error;
+    KernelPidTable *restored = read_payload(payload.data, payload.size, version, &error);
+    CHECK_EQ(error, 0);
+    CHECK_EQ(restored->darwin_boot_salt[0], 23);
+    CHECK_EQ(restored->darwin_boot_salt[1], 47);
+    CHECK(!strcmp(restored->hostname, hostname));
+    kernel_ptable_attach(&table, restored, NULL, NULL);
+    CHECK(kernel_ptable_darwin_external_root(&table));
+    CHECK(!strcmp(restored->darwin_mempath, mempath));
+    CHECK_EQ(kernel_ptable_darwin_login(&table, 2, child_login, 0), 0);
+    CHECK(!strcmp(login, child_login));
+    if (responsibility) {
+        KernelPidRecord init;
+        CHECK_EQ(kernel_ptable_get(&table, 1, &init), 0);
+        uint64_t pid, identity;
+        CHECK_EQ(kernel_ptable_darwin_responsibility(&table, 2, 2, &pid, &identity), 0);
+        CHECK_EQ(pid, 1);
+        CHECK_EQ(identity, init.identity);
+    }
+    free(restored);
+    free(stream.data);
+    free(records);
+}
+
 int main(void) {
+    KernelPidTable *records = empty_table();
+    records->darwin_sandbox_policies[0].references = 1;
+    SnapshotWriter writer;
+    Stream stream = {0};
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SECTION, 0);
+    kernel_snapshot_put_process_table(&writer, records);
+    CHECK_EQ(writer.error, -LINUX_ENOTSUP);
+    snapshot_writer_release(&writer);
+    free(stream.data);
+    free(records);
+    check_darwin_process_state(0);
+    check_darwin_process_state(1);
     check_version_1();
     check_version_0(2);
     check_version_0(3);

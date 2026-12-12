@@ -270,6 +270,8 @@ enum {
     BIO_REGDIR = 14,
     BIO_FCHMOD = 15,
     BIO_OWNER = 16,
+    BIO_FDLOCKS = 17,
+    BIO_PAGEMAP = 18,
     BIO_MAX_PAYLOAD = 4352,
     BIO_SHM_SLOTS = 16,
     BIO_SLOT_FREE = 0,
@@ -720,6 +722,35 @@ int linux_broker_fchmod(int fd, unsigned mode) {
     return bio_call(BIO_FCHMOD, 0, mode & 07777u, 0, NULL, 0, NULL, 0, &fd, 1, NULL, 0, NULL);
 }
 
+int linux_broker_pagemap(uint64_t first_page, size_t count, uint64_t *entries) {
+    BrokerIoReply rep;
+    if (count > sizeof(rep.data) / sizeof(uint64_t)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (bio_call(BIO_PAGEMAP, (int32_t)count, 0, 0, &first_page, sizeof(first_page), NULL, 0, NULL, 0, &rep,
+                 sizeof(rep), NULL))
+        return -1;
+    if (rep.data_len != count * sizeof(uint64_t)) {
+        errno = EIO;
+        return -1;
+    }
+    memcpy(entries, rep.data, rep.data_len);
+    return 0;
+}
+
+ssize_t linux_broker_fd_locks(int fd, char *out, size_t cap) {
+    BrokerIoReply rep;
+    if (bio_call(BIO_FDLOCKS, fd, 0, 0, NULL, 0, NULL, 0, NULL, 0, &rep, sizeof(rep), NULL)) return -1;
+    if (rep.data_len >= cap) {
+        errno = ENOSPC;
+        return -1;
+    }
+    memcpy(out, rep.data, rep.data_len);
+    out[rep.data_len] = 0;
+    return (ssize_t)rep.data_len;
+}
+
 int linux_broker_futimens(int fd, const struct timespec times[2]) {
     return bio_call(BIO_UTIMENSAT, 0, 0, 0, ".", 1, times, sizeof(struct timespec) * 2, &fd, 1, NULL, 0, NULL);
 }
@@ -1005,6 +1036,71 @@ static int open_fifo_later(int reply, int dir, const char *name, int flags, mode
     return 0;
 }
 
+// BIO_FDLOCKS: the "lock:" lines of the sender's own descriptor `number`, from its /proc fdinfo (a
+// POSIX lock's owner is the sender's file table, so a copy of the descriptor here would not show
+// it). Nothing but the sender's own descriptors, read only: no file is passed or checked (not every
+// kernel's fdinfo has an "ino:" to check it by). Their length, or a negative errno: -ENOSPC when
+// they do not all fit, so that no lock is left out unseen.
+static int sender_fd_locks(int64_t sender, int32_t number, unsigned char *out, size_t cap) {
+    if (number < 0) return -LINUX_EBADF;
+    char path[64], text[16384];
+    snprintf(path, sizeof(path), "/proc/%lld/fdinfo/%d", (long long)sender, (int)number);
+    int info = open(path, O_RDONLY | O_CLOEXEC);
+    if (info < 0) return errno == ENOENT ? -LINUX_EBADF : linux_error(errno);
+    size_t size = 0;
+    int failed = 0;
+    while (size < sizeof(text) - 1) {
+        ssize_t got = read(info, text + size, sizeof(text) - 1 - size);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) failed = errno;
+        if (got <= 0) break;
+        size += (size_t)got;
+    }
+    char extra;
+    int whole = size < sizeof(text) - 1 || read(info, &extra, 1) == 0;
+    close(info);
+    if (failed) return linux_error(failed);
+    if (!whole) return -LINUX_ENOSPC;
+    text[size] = 0;
+    size_t length = 0;
+    for (char *line = text; *line;) {
+        char *end = strchr(line, '\n');
+        size_t span = end ? (size_t)(end - line) + 1 : strlen(line);
+        if (!strncmp(line, "lock:", 5)) {
+            if (length + span > cap) return -LINUX_ENOSPC;
+            memcpy(out + length, line, span);
+            length += span;
+        }
+        line += span;
+    }
+    return (int)length;
+}
+
+// BIO_PAGEMAP: `count` of the sender's own /proc pagemap entries from page `first`, with nothing
+// but their flags (bits 55 to 63: present, swapped, a file's or shared page, soft-dirty, exclusive);
+// never a frame number. Their bytes' length, or a negative errno.
+static int sender_pagemap(int64_t sender, uint64_t first, int32_t count, unsigned char *out, size_t cap) {
+    enum { FLAG_BITS = 55 };
+    if (count <= 0 || (size_t)count > cap / sizeof(uint64_t) || first > UINT64_MAX / sizeof(uint64_t))
+        return -LINUX_EINVAL;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%lld/pagemap", (long long)sender);
+    int map = open(path, O_RDONLY | O_CLOEXEC);
+    if (map < 0) return linux_error(errno);
+    uint64_t entries[512];
+    size_t bytes = (size_t)count * sizeof(uint64_t);
+    ssize_t got;
+    do got = pread(map, entries, bytes, (off_t)(first * sizeof(uint64_t)));
+    while (got < 0 && errno == EINTR);
+    int failed = got < 0 ? errno : 0;
+    close(map);
+    if (failed) return linux_error(failed);
+    if ((size_t)got != bytes) return -LINUX_EIO;
+    for (int32_t i = 0; i < count; ++i) entries[i] &= ~((UINT64_C(1) << FLAG_BITS) - 1);
+    memcpy(out, entries, bytes);
+    return (int)bytes;
+}
+
 static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t size, const int *fds, size_t count) {
     BrokerIoReply rep;
     memset(&rep, 0, sizeof(rep));
@@ -1017,7 +1113,9 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     BrokerIoRequest req;
     memcpy(&req, msg, sizeof(req));
     if (req.subop == BIO_FSTATAT) rep_size = offsetof(BrokerIoReply, data) + sizeof(struct stat);
-    else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH || req.subop == BIO_OWNER) rep_size = sizeof(rep);
+    else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH || req.subop == BIO_OWNER ||
+             req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP)
+        rep_size = sizeof(rep);
     if (sizeof(req) + req.len1 + req.len2 != size) {
         rep.base.error = -LINUX_EINVAL;
         goto send;
@@ -1025,7 +1123,8 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     const unsigned char *d1 = msg + sizeof(req);
     const unsigned char *d2 = d1 + req.len1;
     char n1[256], n2[256];
-    if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR && req.subop != BIO_FCHMOD) {
+    if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR && req.subop != BIO_FCHMOD &&
+        req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP) {
         if (count < 2 || !valid_component((const char *)d1, req.len1)) {
             rep.base.error = -LINUX_EACCES;
             goto send;
@@ -1229,6 +1328,25 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
             found = (int32_t)idx;
         }
         rep.base.handle = found;
+        break;
+    }
+    case BIO_FDLOCKS: {
+        // Nothing but its own descriptor's lock lines: read only, a name the broker builds itself.
+        int got = req.len1 || req.len2 ? -LINUX_EINVAL : sender_fd_locks(sender, req.arg1, rep.data, sizeof(rep.data));
+        if (got < 0) err = got;
+        else rep.data_len = (uint32_t)got;
+        break;
+    }
+    case BIO_PAGEMAP: {
+        // The sender's own pages' flags: the first page in d1, read only.
+        uint64_t first;
+        int got = -LINUX_EINVAL;
+        if (req.len1 == sizeof(first) && !req.len2) {
+            memcpy(&first, d1, sizeof(first));
+            got = sender_pagemap(sender, first, req.arg1, rep.data, sizeof(rep.data));
+        }
+        if (got < 0) err = got;
+        else rep.data_len = (uint32_t)got;
         break;
     }
     case BIO_FCHMOD:

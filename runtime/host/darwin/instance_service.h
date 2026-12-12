@@ -21,7 +21,18 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-enum { INSTANCE_DIRECT_LIMIT = 32 };
+enum { INSTANCE_DIRECT_LIMIT = 256, INSTANCE_FS_SHARDS = 8, INSTANCE_SHARD_LIMIT = 256 };
+
+typedef struct InstanceFsShard {
+    const Rootfs *root;
+    pthread_mutex_t lock;
+    pthread_t thread;
+    int started;
+    int stop;
+    int wake[2];
+    int pending[INSTANCE_SHARD_LIMIT];
+    size_t pending_count;
+} InstanceFsShard;
 
 typedef struct InstanceService {
     Rootfs root;
@@ -29,7 +40,10 @@ typedef struct InstanceService {
     // The broker channel: [0] the service's end, [1] its members' (the workers'), which a supervisor
     // hands each worker it spawns and an in-process worker uses itself.
     int broker[2];
-    // Persistent direct worker channels (zero per-call socketpair / SCM_RIGHTS on stat/lookup).
+    // Sharded parallel VFS workers for persistent direct channels.
+    InstanceFsShard shards[INSTANCE_FS_SHARDS];
+    size_t next_shard;
+    // Fallback persistent direct worker channels.
     int direct[INSTANCE_DIRECT_LIMIT];
     size_t direct_count;
     int64_t last_reap_ns;

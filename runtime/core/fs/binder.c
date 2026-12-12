@@ -896,7 +896,7 @@ static int copy_fd_array(BinderFile *file, KernelBinderTransaction *tx, uint64_t
     BinderBuffer parent;
     if (buffer_at(binder, tx, array.parent, &parent) || array.parent_offset > parent.length ||
         array.num_fds > (parent.length - array.parent_offset) / sizeof(int32_t) ||
-        array.num_fds > KERNEL_BINDER_FDS - tx->fd_count)
+        array.num_fds > (uint64_t)(KERNEL_BINDER_FDS - tx->fd_count))
         return -LINUX_EINVAL;
     uint64_t at = parent.buffer + array.parent_offset;
     if (at > KERNEL_BINDER_PAYLOAD || array.num_fds > (KERNEL_BINDER_PAYLOAD - at) / sizeof(int32_t))

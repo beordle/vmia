@@ -86,7 +86,12 @@ static int64_t send_text(uint32_t channel, uint64_t id, uint32_t priority, const
 static void check_records(void) {
     // The records hold no payload: the message bytes are a region of their own, which a snapshot
     // never saves.
-    CHECK(sizeof(KernelChannelArea) < 64 * 1024);
+    // The POSIX pool now contains 16K channels. Bound both record types and
+    // the remaining metadata independently of the configured pool sizes.
+    CHECK(sizeof(KernelChannel) <= 512);
+    CHECK(sizeof(KernelChannelSlot) <= 256);
+    CHECK(sizeof(KernelChannelArea) - sizeof(shared->area.channels) - sizeof(shared->area.slots) <
+          1024 * 1024);
     CHECK_EQ(sizeof(KernelChannelPayloads), (size_t)KERNEL_CHANNEL_SLOTS * KERNEL_CHANNEL_PAYLOAD);
     CHECK_EQ(kernel_channel_check(&shared->area), 0);
     KernelChannelArea *other = calloc(1, sizeof(*other));
@@ -302,11 +307,15 @@ static void check_abort(void) {
 
 static void check_capacities(void) {
     fresh_area();
-    // Every channel in use: ENFILE.
+    // Record-backed and message-only channels reserve space independently.
     int64_t opened[KERNEL_CHANNELS];
-    for (int i = 0; i < KERNEL_CHANNELS; ++i) opened[i] = kernel_channel_open(&channels, table.self, getpid());
-    CHECK(opened[KERNEL_CHANNELS - 1] > 0);
+    for (int i = 0; i < KERNEL_CHANNEL_USER_SLOTS; ++i) opened[i] = kernel_channel_open(&channels, table.self, getpid());
+    CHECK(opened[KERNEL_CHANNEL_USER_SLOTS - 1] > 0);
     CHECK_EQ(kernel_channel_open(&channels, table.self, getpid()), -LINUX_ENFILE);
+    for (int i = KERNEL_CHANNEL_USER_SLOTS; i < KERNEL_CHANNELS; ++i)
+        opened[i] = kernel_channel_open_message(&channels, table.self, getpid());
+    CHECK(opened[KERNEL_CHANNELS - 1] > 0);
+    CHECK_EQ(kernel_channel_open_message(&channels, table.self, getpid()), -LINUX_ENFILE);
     for (int i = 1; i < KERNEL_CHANNELS; ++i) kernel_channel_release(&channels, (uint32_t)opened[i], table.self);
     uint32_t channel = (uint32_t)opened[0];
     // Every holder record in use: ENFILE.
@@ -316,6 +325,8 @@ static void check_capacities(void) {
     CHECK_EQ(kernel_channel_hold(&channels, channel, 100, getpid()), 0); // a holder holds again
     // Every slot in use: a sender sleeps until a receive frees one.
     for (int i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) CHECK_EQ(send_text(channel, (uint64_t)i, 0, "fill"), 0);
+    const KernelChannelPart part = {"try", sizeof("try")};
+    CHECK_EQ(kernel_channel_try_send(&channels, channel, &part, 1), -LINUX_EAGAIN);
     Caller blocked = {.channel = channel, .id = 1000};
     pthread_t calling;
     pthread_create(&calling, NULL, caller_main, &blocked);
@@ -354,9 +365,9 @@ static void check_process_gone(void) {
     CHECK_EQ(kernel_channel_receive(&channels, channel, buffer, sizeof(buffer), 0, NULL), 17);
     host_kill(child, SIGKILL_);
     waitpid(child, NULL, 0);
-    CHECK_EQ(shared->area.channels[(channel & 0xff) - 1].holders[1].count, 1);
+    CHECK_EQ(shared->area.channels[(channel & KERNEL_CHANNEL_HANDLE_INDEX_MASK) - 1].holders[1].count, 1);
     kernel_channel_process_gone(&channels, guest, child);
-    CHECK_EQ(shared->area.channels[(channel & 0xff) - 1].holders[1].count, 0);
+    CHECK_EQ(shared->area.channels[(channel & KERNEL_CHANNEL_HANDLE_INDEX_MASK) - 1].holders[1].count, 0);
     CHECK(!kernel_channel_aborted(&channels, channel)); // this process still holds it
     uint64_t id = 50;
     KernelChannelPart part = {&id, sizeof(id)};
@@ -368,6 +379,95 @@ static void check_process_gone(void) {
     CHECK_EQ(send_text(channel, 52, 0, "after"), -LINUX_ENOTCONN);
 }
 
+static void check_receive_moves(void) {
+    fresh_area();
+    const int32_t sender = table.self;
+    const int32_t receiver = kernel_ptable_add_process(&table, 0, sender, SIGCHLD_, getpid(), 0, NULL);
+    uint32_t carrier = (uint32_t)kernel_channel_open_message(&channels, receiver, getpid());
+    uint32_t moved = (uint32_t)kernel_channel_open_message(&channels, sender, getpid());
+    const KernelChannelPart part = {&moved, sizeof(moved)}, queued = {"head", sizeof("head")};
+    const KernelChannelMessage prefix = {.parts = &queued, .count = 1}, message = {.parts = &part, .count = 1};
+    const KernelChannelMove transfer = {.channel = moved, .prefix = &prefix, .count = 1};
+    CHECK_EQ(kernel_channel_send_moves(&channels, moved, message, &transfer, 1), -LINUX_EINVAL);
+    CHECK_EQ(send_text(moved, 0, 0, "queued"), 0);
+    CHECK_EQ(kernel_channel_send_moves(&channels, carrier, message, &transfer, 1), 0);
+    CHECK_EQ(kernel_channel_claim_moves(&channels, carrier, &moved, 1), -LINUX_EPERM);
+    char buffer[32];
+    CHECK_EQ(kernel_channel_receive(&channels, moved, buffer, sizeof(buffer), 1, NULL), -LINUX_EAGAIN);
+    CHECK_EQ(send_text(moved, 0, 0, "tail"), 0);
+    kernel_channel_process_gone(&channels, sender, getpid());
+    table.self = receiver;
+    uint32_t payload = 0;
+    CHECK_EQ(kernel_channel_receive(&channels, carrier, &payload, sizeof(payload), 1, NULL), sizeof(payload));
+    CHECK_EQ(payload, moved);
+    CHECK_EQ(kernel_channel_claim_moves(&channels, carrier, &payload, 1), 0);
+    static const char *const expected[] = {"head", "queued", "tail"};
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+        CHECK_EQ(kernel_channel_receive(&channels, moved, buffer, sizeof(buffer), 1, NULL), strlen(expected[i]) + 1);
+        CHECK(!strcmp(buffer, expected[i]));
+    }
+    kernel_channel_release(&channels, moved, receiver);
+    CHECK(kernel_channel_aborted(&channels, moved));
+    table.self = sender;
+
+    uint32_t abandoned = (uint32_t)kernel_channel_open_message(&channels, sender, getpid());
+    uint32_t nested = (uint32_t)kernel_channel_open_message(&channels, sender, getpid());
+    KernelChannelMove drop = {.channel = nested};
+    CHECK_EQ(kernel_channel_send_moves(&channels, abandoned, message, &drop, 1), 0);
+    drop.channel = abandoned;
+    CHECK_EQ(kernel_channel_send_moves(&channels, carrier, message, &drop, 1), 0);
+    kernel_channel_release(&channels, carrier, receiver);
+    CHECK(kernel_channel_aborted(&channels, abandoned));
+    CHECK(kernel_channel_aborted(&channels, nested));
+}
+
+static void check_object_attachments(void) {
+    fresh_area();
+    KernelObjectTable *records = calloc(1, sizeof(*records));
+    if (!records) abort();
+    KernelObjects objects;
+    kernel_object_table_format(records);
+    kernel_objects_attach(&objects, records, &table);
+    channels.objects = &objects;
+
+    int32_t sender = table.self;
+    int32_t receiver = kernel_ptable_add_process(&table, 0, sender, SIGCHLD_, getpid(), 0, NULL);
+    uint32_t carrier = (uint32_t)kernel_channel_open_message(&channels, receiver, getpid());
+    const KernelObjectKey key = {.kind = KERNEL_OBJECT_DARWIN_SURFACE, .key = {17, 65536}};
+    KernelObjectId surface = {0};
+    CHECK_EQ(kernel_object_get(&objects, &key, &surface), 0);
+
+    const KernelChannelPart part = {"surface", sizeof("surface")};
+    KernelChannelObjects attached = {.count = 2, .ids = {surface, {0}}};
+    const KernelChannelMessage message = {.parts = &part, .count = 1, .objects = &attached};
+    CHECK_EQ(kernel_channel_send_moves(&channels, carrier, message, NULL, 0), -LINUX_ESTALE);
+    --attached.count;
+    CHECK_EQ(kernel_channel_send_moves(&channels, carrier, message, NULL, 0), 0);
+    CHECK_EQ(kernel_channel_send_moves(&channels, carrier, message, NULL, 0), 0);
+    kernel_object_put(&objects, surface);
+    CHECK_EQ(kernel_object_take_retired_darwin_backing(&objects), 0);
+
+    char received[sizeof("surface")];
+    KernelChannelObjects receipt;
+    CHECK_EQ(kernel_channel_receive_objects(&channels, carrier, received, sizeof(received), NULL, &receipt),
+             -LINUX_EPERM);
+    table.self = receiver;
+    CHECK_EQ(kernel_channel_receive_objects(&channels, carrier, received, sizeof(received), NULL, &receipt),
+             sizeof(received));
+    CHECK_EQ(receipt.count, 1);
+    CHECK(kernel_object_same(receipt.ids[0], surface));
+    CHECK(!strcmp(received, "surface"));
+    kernel_channel_process_gone(&channels, receiver, getpid()); // discard the second queued reference
+    CHECK_EQ(kernel_object_take_retired_darwin_backing(&objects), 0);
+    kernel_objects_process_gone(&objects, receiver); // discard the first, already received reference
+    CHECK_EQ(kernel_object_take_retired_darwin_backing(&objects), key.key[0]);
+    CHECK_EQ(kernel_object_take_retired_darwin_backing(&objects), 0);
+
+    table.self = sender;
+    channels.objects = NULL;
+    free(records);
+}
+
 int main(void) {
     setup();
     check_records();
@@ -377,5 +477,7 @@ int main(void) {
     check_abort();
     check_capacities();
     check_process_gone();
+    check_receive_moves();
+    check_object_attachments();
     return check_result();
 }
