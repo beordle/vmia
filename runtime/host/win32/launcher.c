@@ -400,6 +400,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         int status = serve_control(launch, child);
         if (status) TerminateProcess(child, 125);
         else status = wait_worker(child);
+        fprintf(stderr, "vmia diag: worker ended\n");
         CloseHandle(child);
         if (launch && launch->audio) windows_audio_stop();
         return status;
@@ -467,6 +468,7 @@ static int run_sandbox(const Launch *launch, const wchar_t *probe) {
     windows_ole32()->CoTaskMemFree(folder);
     FreeSid(sid);
     DeleteAppContainerProfile(profile);
+        fprintf(stderr, "vmia diag: profile deleted\n");
     return result;
 }
 
@@ -859,6 +861,7 @@ int instance_run(const RunSpec *spec) {
     }
 #endif
     close_request(&request);
+        fprintf(stderr, "vmia diag: request closed\n");
     return result;
 }
 

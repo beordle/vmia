@@ -109,6 +109,7 @@ int windows_control_listen(const char *state_dir, const char *name, WindowsContr
 
 void windows_control_release(WindowsControlName *taken) {
     if (taken->pipe != INVALID_HANDLE_VALUE) CloseHandle(taken->pipe);
+        fprintf(stderr, "vmia diag: pipe closed\n");
     if (taken->record != INVALID_HANDLE_VALUE) CloseHandle(taken->record);
     *taken = (WindowsControlName){.pipe = INVALID_HANDLE_VALUE, .record = INVALID_HANDLE_VALUE};
 }

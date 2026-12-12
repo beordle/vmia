@@ -136,6 +136,7 @@ static DWORD WINAPI checkpoint_member(void *argument) {
         }
         if (phase() != WIN_CHECKPOINT_FREEZE) {
             change_member_state(member, WIN_MEMBER_DONE);
+        fprintf(stderr, "vmia diag: member done\n");
             continue;
         }
         kernel_snapshot_freeze(&task);
@@ -153,6 +154,7 @@ static DWORD WINAPI checkpoint_member(void *argument) {
         int end = phase() == WIN_CHECKPOINT_EXIT;
         if (!end) kernel_snapshot_resume(&task);
         change_member_state(member, WIN_MEMBER_DONE);
+        fprintf(stderr, "vmia diag: member done\n");
         if (end) {
             if (slot) ExitProcess(0);
             return 0;
@@ -295,7 +297,9 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
 // The process ends because a command said so: the client reads its answer first.
 static _Noreturn void end_process(UINT status) {
     windows_control_flush();
+        fprintf(stderr, "vmia diag: flushed\n");
     windows_record_exit_usage(served->process);
+        fprintf(stderr, "vmia diag: usage recorded\n");
     ExitProcess(status);
 }
 
@@ -327,6 +331,7 @@ static void resume_after_snapshot(void *host, int end) {
     if (participant) {
         if (phase() != WIN_CHECKPOINT_FREEZE && phase() != WIN_CHECKPOINT_CAPTURE) return;
         InterlockedExchange(&windows_checkpoint->phase, end ? WIN_CHECKPOINT_EXIT : WIN_CHECKPOINT_ABORT);
+        fprintf(stderr, "vmia diag: phase changed\n");
         for (unsigned i = 0; i < windows_checkpoint->count; ++i) {
             WindowsCheckpointMember *member = &windows_checkpoint->member[i];
             LONG ticket = member_ticket(member);
