@@ -462,7 +462,8 @@ static int host_service_flags_for(const char *name, uint32_t *flags) {
         *flags = DARWIN_SERVICE_FLAG_WRITABLE_MEM | DARWIN_SERVICE_FLAG_GRAPHICS;
         return 1;
     }
-    if (!strcmp(name, "com.apple.system.notification_center")) {
+    if (!strcmp(name, "com.apple.system.notification_center") ||
+        !strcmp(name, "com.apple.DiskArbitration.diskarbitrationd")) {
         *flags = DARWIN_SERVICE_FLAG_NONE;
         return 1;
     }
@@ -475,7 +476,7 @@ static int host_service_lookup(const char *name, uint32_t *endpoint, uint32_t *f
     mach_port_t port = MACH_PORT_NULL;
     kern_return_t result = bootstrap_look_up(bootstrap_port, name, &port);
     if (debug_option("darwin-service-trace") || (getenv("ELFRUN_TRACE") && !strcmp(getenv("ELFRUN_TRACE"), "1")))
-        fprintf(stderr, "vmia darwin-service lookup %s -> kr=%d port=0x%x\n", name, result, (unsigned)port);
+        dprintf(STDERR_FILENO, "vmia darwin-service lookup %s -> kr=%d port=0x%x\n", name, result, (unsigned)port);
     if (result != KERN_SUCCESS) return result;
     if (!MACH_PORT_VALID(port)) return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
     *endpoint = port;
@@ -535,7 +536,7 @@ static int host_service_exchange(uint32_t endpoint, void *message, uint32_t sent
         if (capacity) mach_port_destruct(mach_task_self(), reply, 0, 0);
         if (!result) header->msgh_local_port = MACH_PORT_NULL;
         if (trace)
-            fprintf(stderr, "vmia darwin-service rpc ep=0x%x id=0x%x(%u) sent=%u -> kr=%d rep_id=0x%x rep_sz=%u\n",
+            dprintf(STDERR_FILENO, "vmia darwin-service rpc ep=0x%x id=0x%x(%u) sent=%u -> kr=%d rep_id=0x%x rep_sz=%u\n",
                     endpoint, req_id, req_id, sent, result, !result && capacity ? (unsigned)header->msgh_id : 0u,
                     !result && capacity ? (unsigned)header->msgh_size : 0u);
         return result;
@@ -543,7 +544,7 @@ static int host_service_exchange(uint32_t endpoint, void *message, uint32_t sent
     if (!capacity) {
         result = mach_msg(header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sent, 0, 0, 1000, MACH_PORT_NULL);
         if (trace)
-            fprintf(stderr, "vmia darwin-service send ep=0x%x id=0x%x(%u) sent=%u -> kr=%d\n",
+            dprintf(STDERR_FILENO, "vmia darwin-service send ep=0x%x id=0x%x(%u) sent=%u -> kr=%d\n",
                     endpoint, req_id, req_id, sent, result);
         return result;
     }
@@ -553,7 +554,7 @@ static int host_service_exchange(uint32_t endpoint, void *message, uint32_t sent
     mach_port_destruct(mach_task_self(), reply, 0, 0);
     if (!result) header->msgh_local_port = MACH_PORT_NULL;
     if (trace)
-        fprintf(stderr, "vmia darwin-service rpc ep=0x%x id=0x%x(%u) sent=%u -> kr=%d rep_id=0x%x rep_sz=%u\n",
+        dprintf(STDERR_FILENO, "vmia darwin-service rpc ep=0x%x id=0x%x(%u) sent=%u -> kr=%d rep_id=0x%x rep_sz=%u\n",
                 endpoint, req_id, req_id, sent, result, !result ? (unsigned)header->msgh_id : 0u,
                 !result ? (unsigned)header->msgh_size : 0u);
     return result;
