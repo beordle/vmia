@@ -4,14 +4,22 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
+#include <errno.h>
 
 int main(int argc, char **argv) {
     pid_t child = 0;
     int inherited = -1, independent = -1, journal = -1;
-    if (argc == 2 && !strcmp(argv[1], "--fork")) {
+    unsigned char *view = MAP_FAILED;
+    if (argc >= 2 && !strcmp(argv[1], "--fork")) {
         // Same inode, two independent opens, and a dup inherited across fork. Only
         // the first description must follow the seek and F_SETFL in the child.
         inherited = open("/usr/bin/counter", O_RDONLY);
+        if (argc == 3 && !strcmp(argv[2], "--shared-image")) {
+            view = mmap(NULL, 4096, PROT_READ, MAP_SHARED, inherited, 0);
+            if (view == MAP_FAILED || view[0] != 127 ||
+                !mprotect(view, 4096, PROT_WRITE) || errno != EACCES) return 15;
+        }
         int alias = dup(inherited);
         unsigned char byte;
         if (alias < 0 || read(inherited, &byte, 1) != 1 || byte != 127) return 7;
@@ -67,6 +75,8 @@ int main(int argc, char **argv) {
         }
         if (read(independent, &b, 1) != 1 || b != 127 || (fcntl(independent, F_GETFL) & O_NONBLOCK)) return 10;
     }
+    if (view != MAP_FAILED && (view[0] != 127 || !mprotect(view, 4096, PROT_WRITE) || errno != EACCES))
+        return 16;
     printf("DONE\n");
     return 0;
 }

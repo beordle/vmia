@@ -89,7 +89,6 @@ static int win32_lazy_fill(void *ctx, uint64_t start, size_t length, const void 
                            unsigned perms, int shared) {
     (void)shared;
     Win32SnapshotLazyHost *host = ctx;
-    void *addr = guest_memory_data(host->memory, start);
     DWORD final_prot = win32_prot_from_guest(perms);
 
     // Suspend other guest threads around the temporary RW window so they never observe half-filled
@@ -97,7 +96,7 @@ static int win32_lazy_fill(void *ctx, uint64_t start, size_t length, const void 
     if (host->suspend_others) host->suspend_others(host->worker);
     int ok = !windows_commit(host->memory, start, length, PAGE_READWRITE);
     if (ok) {
-        memcpy(addr, data, length);
+        windows_copy_to_guest(host->memory, start, data, length);
         if (final_prot != PAGE_READWRITE) {
             ok = !windows_commit(host->memory, start, length, final_prot);
         }

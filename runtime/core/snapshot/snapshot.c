@@ -2483,7 +2483,13 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
             state->shared_end = end;
             state->shared_object = (KernelObjectId){0, 0};
             KernelObjectKey anonymous = {.kind = KERNEL_OBJECT_ANONYMOUS};
-            if (memory->objects && (error = kernel_object_get(memory->objects, &anonymous, &state->shared_object)))
+            // REGION_MEMORY carries copied image bytes inline. A read-only
+            // image has no object ID on the source. Inventing one here would
+            // reclassify it as an external file on the next snapshot.
+            bool image = (region.permissions & (GUEST_ANONYMOUS | GUEST_SHARED_NO_WRITE | GUEST_WRITE)) ==
+                         GUEST_SHARED_NO_WRITE;
+            if (!image && memory->objects &&
+                (error = kernel_object_get(memory->objects, &anonymous, &state->shared_object)))
                 return FAIL(restore, error, "cannot keep the shared memory at 0x%llx", (unsigned long long)start);
         }
     }

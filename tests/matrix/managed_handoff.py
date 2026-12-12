@@ -67,8 +67,8 @@ def exercise(work, vmia, pack):
                      ' --root ' + shlex.quote(pack) + ' --lazy\n')
     agent.chmod(0o700)
     with contextlib.ExitStack() as stack:
-        def launch(argv):
-            proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE)
+        def launch(argv, stderr=None):
+            proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=stderr)
             stack.enter_context(proc)
             stack.callback(lambda: proc.kill() if proc.poll() is None else None)
             return proc
@@ -97,13 +97,21 @@ def exercise(work, vmia, pack):
         stale = subprocess.run(move, env=env, capture_output=True, timeout=10)
         require(stale.returncode and b"stale revision" in stale.stderr, "stale owner allowed")
         # Move the very same guest back via the endpoint's send operation.
-        back = launch([*script, "move", *base, "--revision", "1"])
+        back = launch([*script, "move", *base, "--revision", "1", "--timings"], stderr=subprocess.PIPE)
         middle = [first, *target.stdout.read().splitlines()]
         suffix = back.stdout.read().splitlines()
         require(target.wait(timeout=30) == back.wait(timeout=30) == 0, "round trip failed")
         ticks = [f"tick {i}".encode() for i in range(1, 13)] + [b"DONE"]
         require(suffix and prefix + middle + suffix == ticks, f"counter discontinuity {prefix} {middle} {suffix}")
         require(auth.check(2, "finished")["endpoint"] == "", "wrong endpoint after return")
+        reports = [json.loads(row[len(b"handoff timing "):]) for row in back.stderr
+                   if row.startswith(b"handoff timing ")]
+        require(len(reports) == 1, "expected one timing report")
+        timing = reports[0]
+        snapshot = auth.db.execute("SELECT attempt FROM receipt WHERE base=1 AND phase='granted'").fetchone()
+        require(timing["snapshot_bytes"] == (store / (snapshot[0] + ".snap")).stat().st_size, "wrong cut size")
+        require(timing["request_to_grant_ms"] >= timing["received_to_grant_ms"] >=
+                timing["stage_to_ready_ms"] + timing["ready_to_grant_ms"] >= 0, "invalid handoff timing")
         print("managed handoff: aborted standby, source resumed, two transfers, one continuous counter")
 
 
