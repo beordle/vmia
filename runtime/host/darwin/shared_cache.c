@@ -1,6 +1,7 @@
 #include "shared_cache.h"
 #include "abi/darwin/cache.h"
 #include "darwin_guest.h"
+#include "darwin_vm.h"
 #include "window_memory.h"
 #include "host/posix/errno_map.h"
 
@@ -18,11 +19,13 @@
 typedef struct {
     CacheMapping mapping;
     int fd;
+    dev_t device;
+    ino_t inode;
 } CacheSegment;
 
 typedef struct {
     int enforcing;
-    unsigned files, protected_files;
+    unsigned files, protected_files, immutable_files;
     int has_text;
 } CacheProvenance;
 
@@ -96,8 +99,10 @@ static int read_segments(const GuestMemory *memory, const CacheFile *files, size
             size_t table_size = header.mapping_count * sizeof(*layout);
             if (pread(fd, layout, table_size, header.mapping_offset) != (ssize_t)table_size) return -LINUX_ENOEXEC;
             ++provenance->files;
-            if (provenance->enforcing && darwin_guest_lower_file(file->fd) && protected_cache_file(fd, &st, &header))
-                ++provenance->protected_files;
+            if (provenance->enforcing && protected_cache_file(fd, &st, &header)) {
+                ++provenance->immutable_files;
+                if (darwin_guest_lower_file(file->fd)) ++provenance->protected_files;
+            }
         }
         for (uint32_t j = 0; j < file->mapping_count; ++j, ++index) {
             CacheMapping *map = &segments[index].mapping;
@@ -115,6 +120,8 @@ static int read_segments(const GuestMemory *memory, const CacheFile *files, size
                 provenance->has_text = 1;
             }
             segments[index].fd = fd;
+            segments[index].device = st.st_dev;
+            segments[index].inode = st.st_ino;
         }
     }
     if (index != mapping_count) return -LINUX_EINVAL;
@@ -145,8 +152,70 @@ static int host_permissions(uint32_t prot) {
            (prot & VM_PROT_WRITE ? PROT_WRITE : 0);
 }
 
+// Save only the privately rebased segments, before the first guest can
+// modify them. All other segments are mapped afresh, including the dynamic
+// configuration block whose source is a guest pointer rather than a file.
+typedef struct {
+    CacheMapping mapping;
+    dev_t device;
+    ino_t inode;
+    int anonymous;
+    void *pages;
+} CacheImage;
+
+typedef struct DarwinCacheSeed {
+    uintptr_t base;
+    size_t count;
+    CacheImage images[];
+} DarwinCacheSeed;
+
+static int seed_matches(const DarwinCacheSeed *seed, const CacheSegment *segments, size_t count, uintptr_t base) {
+    if (!seed || seed->base != base || seed->count != count) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        const CacheImage *image = &seed->images[i];
+        CacheMapping key = segments[i].mapping;
+        if (segments[i].fd < 0) key.file_offset = 0;
+        if (image->anonymous != (segments[i].fd < 0) || image->device != segments[i].device || image->inode != segments[i].inode ||
+            memcmp(&image->mapping, &key, sizeof(key))) return 0;
+    }
+    return 1;
+}
+
+static DarwinCacheSeed *save_seed(const CacheSegment *segments, size_t count, uintptr_t base, uint64_t first) {
+    // One bounded snapshot per worker family. A failed allocation only
+    // leaves that segment to be rebased by each process.
+    uint64_t budget = UINT64_C(512) << 20;
+    if (count > DARWIN_CACHE_MAX_MAPPINGS) return NULL;
+    DarwinCacheSeed *seed = calloc(1, sizeof(*seed) + count * sizeof(CacheImage));
+    if (!seed) return NULL;
+    seed->base = base;
+    seed->count = count;
+    for (size_t i = 0; i < count; ++i) {
+        const CacheSegment *seg = &segments[i];
+        CacheImage *image = &seed->images[i];
+        image->mapping = seg->mapping;
+        image->device = seg->device;
+        image->inode = seg->inode;
+        image->anonymous = seg->fd < 0;
+        if (image->anonymous) image->mapping.file_offset = 0;
+        size_t size = seg->mapping.size;
+        if (!seg->mapping.slide_size || size > budget || !(seg->mapping.init_prot & VM_PROT_READ)) continue;
+        void *copy = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (copy == MAP_FAILED) continue;
+        uintptr_t source = base + (seg->mapping.address - first);
+        if (mach_vm_copy(mach_task_self(), source, size, (uintptr_t)copy) != KERN_SUCCESS ||
+            mprotect(copy, size, PROT_READ)) {
+            munmap(copy, size);
+            continue;
+        }
+        image->pages = copy;
+        budget -= size;
+    }
+    return seed;
+}
+
 static int map_segments(const GuestMemory *memory, const CacheSegment *segments, size_t count,
-                        unsigned char *region, uint64_t first, uint64_t span) {
+                        unsigned char *region, uint64_t first, uint64_t span, const DarwinCacheSeed *seed) {
     for (size_t i = 0; i < count; ++i) {
         const CacheMapping *map = &segments[i].mapping;
         int prot = host_permissions(map->init_prot) | ((map->slide_size || segments[i].fd < 0) ? PROT_WRITE : 0);
@@ -173,10 +242,16 @@ static int map_segments(const GuestMemory *memory, const CacheSegment *segments,
                 }
             }
             if (!info_mapped) return -LINUX_ENOEXEC;
-            const unsigned char *info = region + (map->slide_address - first);
-            int error = darwin_cache_rebase_v5(target, map->size, info, map->slide_size,
-                                               first, (uintptr_t)region, span, sign_cache_pointer);
-            if (error) return error;
+            const void *pages = seed ? seed->images[i].pages : NULL;
+            if (pages) {
+                if (mach_vm_copy(mach_task_self(), (uintptr_t)pages, map->size, (uintptr_t)target) != KERN_SUCCESS)
+                    return -LINUX_EIO;
+            } else {
+                const unsigned char *info = region + (map->slide_address - first);
+                int error = darwin_cache_rebase_v5(target, map->size, info, map->slide_size,
+                                                   first, (uintptr_t)region, span, sign_cache_pointer);
+                if (error) return error;
+            }
         }
         if ((map->slide_size || segments[i].fd < 0) &&
             mprotect(target, map->size, host_permissions(map->init_prot)))
@@ -258,7 +333,8 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
     CacheSegment *segments = calloc(count, sizeof(*segments));
     if (!segments) return -LINUX_ENOMEM;
     int trace = darwin_guest_trace_fd();
-    CacheProvenance provenance = {.enforcing = (protected_code || trace >= 0) && host_protects_system_files()};
+    DarwinCacheSeed **slot = memory->window ? NULL : darwin_guest_cache_seed(memory);
+    CacheProvenance provenance = {.enforcing = (slot || protected_code || trace >= 0) && host_protects_system_files()};
     int error = read_segments(memory, files, file_count, mappings, count, segments, &provenance);
     unsigned char *mapping = MAP_FAILED;
     uint64_t guest_base = 0;
@@ -285,11 +361,23 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
         } else {
             // Keep the guest cache separate from the worker's own library mappings. The guest dyld
             // learns the resulting slide through shared_region_check_np.
-            mapping = mmap((void *)UINT64_C(0x3000000000), span, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            // Pointer authentication depends on the actual address. An ordinary
+            // mmap hint may miss, in which case rebase the original files.
+            if (!provenance.has_text || provenance.immutable_files != provenance.files) slot = NULL;
+            const DarwinCacheSeed *seed = slot ? *slot : NULL;
+            // Leave room for exec-time allocations below a reusable mapping.
+            uintptr_t hint = slot ? UINT64_C(0x7800000000) : UINT64_C(0x3000000000);
+            if (seed) hint = seed->base;
+            mapping = mmap((void *)hint, span, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
             if (mapping == MAP_FAILED) error = -darwin_linux_errno(errno);
             else {
                 guest_base = (uintptr_t)mapping;
-                error = map_segments(memory, segments, count, mapping, first, span);
+                if (!seed_matches(seed, segments, count, guest_base)) seed = NULL;
+                error = map_segments(memory, segments, count, mapping, first, span, seed);
+                // A failed copy may have changed part of the destination.
+                // Start over from clean file mappings before applying fixups.
+                if (error && seed) error = map_segments(memory, segments, count, mapping, first, span, NULL);
+                if (!error && slot && !*slot) *slot = save_seed(segments, count, guest_base, first);
             }
         }
     }

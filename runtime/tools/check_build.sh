@@ -180,6 +180,7 @@ tests/elf-runtime/fixtures/darwin_kevent_close.c I
 tests/elf-runtime/fixtures/darwin_kevent_proc.c I
 tests/elf-runtime/fixtures/darwin_signal_wait.c I
 tests/elf-runtime/darwin_concurrent.py I
+tests/elf-runtime/darwin_shell_env.py I
 tests/elf-runtime/fixtures/darwin_workqueue_slots.c I
 tests/elf-runtime/fixtures/darwin_bootstrap_retry.* I
 tests/elf-runtime/fixtures/darwin_appkit_child.* I
@@ -1032,6 +1033,12 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin signal return and concurrent wait4: passed on macOS and Shadow'
+        if ! python3 "$runtime/../tests/elf-runtime/darwin_shell_env.py" "$darwin_vm" >"$out/I.shell-env.log" 2>&1; then
+            tail -n 12 "$out/I.shell-env.log"
+            fail I "Darwin login shell environment"
+            return
+        fi
+        cat "$out/I.shell-env.log"
         workqueue_slots=$out/I.workqueue-slots
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_workqueue_slots.c" -o "$workqueue_slots" &&

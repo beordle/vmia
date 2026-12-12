@@ -29,14 +29,17 @@ def check_reload(lines):
 
 
 def check_shell_fallback(main):
-    # A missing CCD log would make an absence-only check pass vacuously.
+    # Require the consumer to acknowledge the result, even if the window painted.
     if "[CCD] Initialized with version " not in main:
         raise ValueError("missing CCD initialization record")
     if "Shell environment extraction timed out" in main:
         raise ValueError("Claude timed out extracting the shell environment")
     if "Shell environment extraction failed" in main or "desktop_ccd_shell_env_extraction_failed" in main:
         raise ValueError("Claude reported a shell environment extraction failure")
-    print("No shell environment extraction failure logged during startup")
+    success = re.search(r"\[CCD\] Resolved ([1-9][0-9]*) login-shell env vars", main)
+    if not success:
+        raise ValueError("no positive CCD login-shell environment result")
+    print(f"CCD resolved {success[1]} login-shell variables")
 
 
 def check(run, reload=False, reject_shell_fallback=False):
@@ -73,7 +76,7 @@ if __name__ == "__main__":
     parser.add_argument("run", type=Path)
     parser.add_argument("--reload", action="store_true", help="also require an early offline retry after clicking Reload")
     parser.add_argument("--reject-shell-fallback", action="store_true",
-                        help="require CCD initialization and reject a logged shell environment extraction failure")
+                        help="require CCD to resolve login-shell variables without a logged extraction failure")
     args = parser.parse_args()
     try:
         check(args.run, args.reload, args.reject_shell_fallback)

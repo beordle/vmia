@@ -93,6 +93,7 @@ typedef struct DarwinGuestProcess {
     GuestFdTable files;
     KernelFiles kernel_files;
     KernelFutexTable futexes;
+    struct DarwinCacheSeed *cache_seed; // immutable, inherited by host fork across guest exec
     GuestSockets sockets;  // over its memory and files (KernelProcess.files, .sockets)
     uint64_t brk;
     uint64_t image_base;
@@ -1505,6 +1506,13 @@ int darwin_guest_file(int fd) {
 int darwin_guest_lower_file(int fd) {
     const GuestFdResource *file = guest_fd_get(&current()->files, fd);
     return file && darwin_file_owner(file) == &task.mounts[0];
+}
+
+struct DarwinCacheSeed **darwin_guest_cache_seed(const GuestMemory *memory) {
+    // A standalone worker owns one host address space until _exit. The
+    // address-space write lock serializes cache installation against fork.
+    if (inprocess || memory != root.memory || !darwin_host_abilities()->owns_process) return NULL;
+    return &root.cache_seed;
 }
 
 int darwin_guest_trace_fd(void) { return task.trace_fd; }

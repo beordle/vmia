@@ -205,6 +205,7 @@ int darwin_darwin_to_linux_sig(int dsig);
 // else -1.
 int darwin_guest_file(int fd);
 int darwin_guest_lower_file(int fd);
+struct DarwinCacheSeed **darwin_guest_cache_seed(const GuestMemory *memory);
 int darwin_guest_trace_fd(void);
 int darwin_guest_root_device_status(uint64_t *status);
 int darwin_guest_sandbox_builtin(const char *name, uint8_t *output, size_t *size);
