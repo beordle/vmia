@@ -10,10 +10,11 @@ import time
 import uuid
 
 
-def build_metal(client, auto_device):
+def build_metal(client, auto_device, *, remote=False):
     source = Path(__file__).with_name("fixtures") / "ios_metal.m"
     subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-O2", "-Wall", "-Wextra",
-                    f"-DVMIA_TEST_EARLY_METAL={int(auto_device)}", "-Werror", "-fobjc-arc",
+                    f"-DVMIA_TEST_EARLY_METAL={int(auto_device)}", f"-DVMIA_TEST_REMOTE_METAL={int(remote)}",
+                    "-Werror", "-fobjc-arc",
                     "-target", "arm64-apple-ios18.0-simulator", source,
                     "-framework", "Foundation", "-framework", "Metal", "-framework", "UIKit", "-framework", "CoreImage",
                     "-framework", "CoreGraphics", "-framework", "IOSurface", "-o", client], check=True)
@@ -107,7 +108,7 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
     # under memory pressure. Each case exits as soon as its checks finish.
     startup_timeout = 240
     if remote_metal:
-        build_metal(clients / "ios-metal", auto_device)
+        build_metal(clients / "ios-metal", auto_device, remote=True)
         # Use the remote IOSurface service through launchd in both modes.
         report = work / "icon-first.log"
         arguments = ["/Tests/ios-metal", "--auto-device" if auto_device else f"{root}/VMIA/VMIASimMetal.dylib"]

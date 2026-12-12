@@ -174,11 +174,16 @@ static int check_settings_rows(void) {
         // A stacked icon can have a very light outline. Verify the outline
         // independently so an opaque vertical gradient alone cannot pass.
         CHECK(opaque >= 1024 && edges > 20);
-        if (app && high < low + 40)
-            fprintf(stderr, "Settings %s: low contrast in catalog render\n", name.UTF8String);
-        if (!app) CHECK(high >= low + 40);
-        if ([name isEqualToString:@"accessibility"] || [name isEqualToString:@"screen-time"])
-            CHECK(chromatic > 256);
+        // The isolated client can see only the pale catalog outline. The
+        // launchd client with the remote service must render the color layers.
+        if (app && !VMIA_TEST_REMOTE_METAL) {
+            if (high < low + 40)
+                fprintf(stderr, "Settings %s: low contrast in catalog render\n", name.UTF8String);
+        } else {
+            CHECK(high >= low + 40);
+            if (app || [name isEqualToString:@"accessibility"] || [name isEqualToString:@"screen-time"])
+                CHECK(chromatic > 256);
+        }
         [images addObject:[NSData dataWithBytes:pixels length:sizeof(pixels)]];
     }
     CHECK(images.count == rows.count);
