@@ -14,6 +14,7 @@ static KernelLocalInstance *local_of(Instance *instance) { return (KernelLocalIn
 static void channel_space_changed(void *context) {
     KernelLocalInstance *local = context;
     kernel_wake_notify(&local->wake, &local->shared->events.channel_space, GUEST_EVENT_OUT);
+    kernel_wake_notify(&local->wake, &local->shared->events.channel_notify, GUEST_EVENT_IN);
 }
 
 // The loopback table is guarded by its lock word, taken as the process table takes its own.

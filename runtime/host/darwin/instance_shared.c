@@ -243,6 +243,8 @@ static void notify_parent(void *context, const KernelPidNotice *notice) {
     KernelLocalInstance *local = context;
     wake_word(context, notice->host, notice->events);
     if (notice->mailbox) kernel_wake_notify(&local->wake, &local->shared->events.host_requests, GUEST_EVENT_IN);
+    else if (notice->doorbell && notice->pid > 0 && notice->pid != local->processes.self)
+        kernel_wake_ring_pid(&local->wake, notice->pid);
 }
 
 static void notify_lifecycle(void *context) {

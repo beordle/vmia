@@ -201,6 +201,8 @@ static int doorbell(KernelWake *wake) {
         }
         bell->host = record.host;
         atomic_store(&bell->sleeping, 0);
+        if (wake->pid > 0 && wake->pid < KERNEL_PID_MAX)
+            atomic_store_explicit(&wake->area->pid_doorbell[wake->pid], (int16_t)(index + 1), memory_order_release);
         atomic_store(&wake->doorbell, index);
         if (!wake->relay && wake->sched) {
             // Its first pass at the next step: the watch sees a ring other than the one it has.
@@ -221,6 +223,14 @@ void kernel_wake_arm(KernelWake *wake, KernelWakePoint *point) {
     if (index < 0) return;
     uint64_t bit = (uint64_t)1 << (index % 64);
     if (!(atomic_load(&point->watchers[index / 64]) & bit)) atomic_fetch_or(&point->watchers[index / 64], bit);
+}
+
+void kernel_wake_disarm(KernelWake *wake, KernelWakePoint *point) {
+    if (!wake || !point) return;
+    int index = atomic_load(&wake->doorbell);
+    if (index < 0) return;
+    uint64_t bit = UINT64_C(1) << (index % 64);
+    if (atomic_load(&point->watchers[index / 64]) & bit) atomic_fetch_and(&point->watchers[index / 64], ~bit);
 }
 
 void kernel_wake_set_service(KernelWake *wake, KernelWakePoint *point, int (*service)(void *), void *context) {
@@ -247,6 +257,14 @@ void kernel_wake_set_receiver(KernelWake *wake, void (*receive)(void *), void *c
 void kernel_wake_ring_self(KernelWake *wake) {
     int index = atomic_load(&wake->doorbell);
     if (wake->area && index >= 0) ring_doorbell(wake, index);
+}
+
+void kernel_wake_ring_pid(KernelWake *wake, int32_t pid) {
+    if (!wake || !wake->area || pid <= 0 || pid >= KERNEL_PID_MAX) return;
+    int slot = (int)atomic_load_explicit(&wake->area->pid_doorbell[pid], memory_order_acquire) - 1;
+    if (slot >= 0 && slot < KERNEL_WAKE_DOORBELLS &&
+        atomic_load_explicit(&wake->area->doorbells[slot].pid, memory_order_acquire) == pid)
+        ring_doorbell(wake, slot);
 }
 
 void kernel_wake_ring_host(KernelWake *wake, int64_t host) {
@@ -296,6 +314,7 @@ void kernel_wake_notify(KernelWake *wake, KernelWakePoint *point, uint32_t event
 
 void kernel_wake_process_gone(KernelWakeArea *area, int32_t pid) {
     if (!area || pid <= 0) return;
+    if (pid < KERNEL_PID_MAX) atomic_store_explicit(&area->pid_doorbell[pid], 0, memory_order_release);
     for (int slot = 0; slot < KERNEL_WAKE_DOORBELLS; ++slot) {
         int32_t expected = pid;
         if (atomic_compare_exchange_strong(&area->doorbells[slot].pid, &expected, 0)) return;
