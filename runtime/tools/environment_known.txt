@@ -23,11 +23,11 @@ display/display_cocoa.m VMIA_SCALE
 
 # Simulator-provided screen geometry/log path and launcher home/user identity.
 guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m SIMULATOR_LOG_ROOT
-guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m SIMULATOR_MAINSCREEN_HEIGHT
-guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m SIMULATOR_MAINSCREEN_PITCH
 guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m SIMULATOR_MAINSCREEN_SCALE
-guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m SIMULATOR_MAINSCREEN_WIDTH
 guest/darwin/VMIASimHID/VMIASimHID.m SIMULATOR_LOG_ROOT
+guest/darwin/sim_screen.h SIMULATOR_MAINSCREEN_HEIGHT
+guest/darwin/sim_screen.h SIMULATOR_MAINSCREEN_PITCH
+guest/darwin/sim_screen.h SIMULATOR_MAINSCREEN_WIDTH
 host/darwin/boot_ios.c HOME
 host/darwin/boot_ios.c VMIA_HOME
 host/darwin/launch.c USER

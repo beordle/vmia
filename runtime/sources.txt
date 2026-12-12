@@ -32,6 +32,7 @@ target test-darwin-cs-identity: test-darwin-cs-identity
 target test-darwin-mincore: test-darwin-mincore
 target test-darwin-sandbox-path: test-darwin-sandbox-path
 target test-darwin-task-threads: test-darwin-task-threads
+target test-darwin-task-name: test-darwin-task-name
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
@@ -1138,6 +1139,9 @@ host/linux/leak_check.c
 
 [test-darwin-dispatch-read]
 ../tests/elf-runtime/fixtures/darwin_dispatch_read.c
+
+[test-darwin-task-name]
+../tests/elf-runtime/fixtures/darwin_task_name.c
 
 [test-darwin-task-threads]
 ../tests/elf-runtime/fixtures/darwin_task_threads.c

@@ -77,7 +77,7 @@ from host/gles: host/gles core/host_gpu.h core/linux_errno.h
 # Host-independent Vulkan command-stream decoder (HOST_GPU_CAPSET_VULKAN).
 from host/vulkan: host/vulkan core/host_gpu.h core/linux_errno.h
 # Bare-syscall guest GLES/EGL driver (refactor/42-gles.md): only itself and the wire protocol.
-from guest/darwin: core/gpu/gpu.h
+from guest/darwin: core/gpu/gpu.h guest/darwin/sim_screen.h abi/darwin/iokit.h
 from guest/gles: guest/gles host/gles/gles_proto.h
 # Bare-syscall guest Vulkan ICD: only itself, bare Linux syscall wrappers, and the Vulkan wire protocol.
 from guest/vulkan: guest/vulkan guest/gles/sys_linux.h host/vulkan/vk_proto.h

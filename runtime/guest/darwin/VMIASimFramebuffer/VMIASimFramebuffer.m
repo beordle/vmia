@@ -5,6 +5,7 @@
 // forwards submitted IOSurface frames directly to VMIA's IOMobileFramebuffer (VMIAFramebuffer)
 // IOKit user client so host Cocoa display renders iOS SpringBoard / UIKit zero-copy.
 
+#include "../sim_screen.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -18,19 +19,6 @@
 #import <stdlib.h>
 #import <string.h>
 
-// IOKit C entrypoints (linked from IOKit.framework; iOS Simulator headers omit IOKitLib.h).
-typedef mach_port_t io_object_t;
-typedef io_object_t io_service_t;
-typedef io_object_t io_connect_t;
-extern CFMutableDictionaryRef IOServiceMatching(const char *name);
-extern io_service_t IOServiceGetMatchingService(mach_port_t mainPort, CFDictionaryRef matching);
-extern kern_return_t IOServiceOpen(io_service_t service, task_port_t owningTask, uint32_t type, io_connect_t *connect);
-extern kern_return_t IOObjectRelease(io_object_t object);
-extern kern_return_t IOConnectCallMethod(mach_port_t connection, uint32_t selector,
-                                         const uint64_t *input, uint32_t inputCnt,
-                                         const void *inputStruct, size_t inputStructCnt,
-                                         uint64_t *output, uint32_t *outputCnt,
-                                         void *outputStruct, size_t *outputStructCnt);
 extern CFDataRef IOCFSerialize(CFTypeRef object, CFOptionFlags options);
 enum { kVMIACreateBinarySerialize = 1 };
 
@@ -103,35 +91,12 @@ static void vmia_sfb_ctor(void) {
 
 static io_connect_t vmia_fb_connect(void) {
     dispatch_once(&g_fb_once, ^{
-        CFMutableDictionaryRef match = IOServiceMatching("IOMobileFramebuffer");
-        if (!match) return;
-        io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL, match);
-        if (!svc) {
-            match = IOServiceMatching("VMIAFramebuffer");
-            if (match) svc = IOServiceGetMatchingService(MACH_PORT_NULL, match);
-        }
-        if (svc) {
-            io_connect_t conn = MACH_PORT_NULL;
-            kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
-            IOObjectRelease(svc);
-            if (kr == KERN_SUCCESS) {
-                g_fb_connect = conn;
-                uint64_t dims[2] = {0, 0};
-                uint32_t out_cnt = 2;
-                if (IOConnectCallMethod(conn, 8 /* DARWIN_FRAMEBUFFER_GET_DISPLAY_SIZE */,
-                                        NULL, 0, NULL, 0, dims, &out_cnt, NULL, NULL) == KERN_SUCCESS &&
-                    dims[0] >= 320 && dims[1] >= 240) {
-                    g_fb_w = (uint32_t)dims[0];
-                    g_fb_h = (uint32_t)dims[1];
-                }
-                vmia_sfb_log("VMIASimFramebuffer: opened VMIAFramebuffer IOKit client=%u display=%ux%u\n",
-                             conn, g_fb_w, g_fb_h);
-            } else {
-                vmia_sfb_log("VMIASimFramebuffer: IOServiceOpen failed kr=%#x\n", kr);
-            }
-        } else {
-            vmia_sfb_log("VMIASimFramebuffer: IOMobileFramebuffer service not found\n");
-        }
+        g_fb_connect = vmia_sim_open_display(&g_fb_w, &g_fb_h);
+        if (g_fb_connect)
+            vmia_sfb_log("VMIASimFramebuffer: opened VMIAFramebuffer IOKit client=%u display=%ux%u\n",
+                         g_fb_connect, g_fb_w, g_fb_h);
+        else
+            vmia_sfb_log("VMIASimFramebuffer: could not open IOMobileFramebuffer\n");
         CFMutableDictionaryRef smatch = IOServiceMatching("IOSurfaceRoot");
         if (smatch) {
             io_service_t ssvc = IOServiceGetMatchingService(MACH_PORT_NULL, smatch);
@@ -209,15 +174,9 @@ static void vmia_fb_present_surface(IOSurfaceRef surface) {
                 } else {
                     // Aspect-fit letterbox/pillarbox scaling from iOS portrait frame into host scanout.
                     memset(g_scanout_pixels, 0, (size_t)g_scanout_bpr * g_scanout_h);
-                    double sx = (double)g_scanout_w / (double)w;
-                    double sy = (double)g_scanout_h / (double)h;
-                    double scale = sx < sy ? sx : sy;
-                    uint32_t dst_w = (uint32_t)((double)w * scale);
-                    uint32_t dst_h = (uint32_t)((double)h * scale);
-                    if (dst_w > g_scanout_w) dst_w = g_scanout_w;
-                    if (dst_h > g_scanout_h) dst_h = g_scanout_h;
-                    uint32_t off_x = (g_scanout_w - dst_w) / 2u;
-                    uint32_t off_y = (g_scanout_h - dst_h) / 2u;
+                    VMIASimViewport view = vmia_sim_viewport((uint32_t)w, (uint32_t)h, g_scanout_w, g_scanout_h);
+                    uint32_t dst_w = view.width, dst_h = view.height;
+                    uint32_t off_x = view.x, off_y = view.y;
                     for (uint32_t dy = 0; dy < dst_h; ++dy) {
                         size_t sy_idx = (size_t)((uint64_t)dy * h / dst_h);
                         const uint32_t *srow = (const uint32_t *)(src + sy_idx * src_bpr);
@@ -254,19 +213,6 @@ static void vmia_fb_present_surface(IOSurfaceRef surface) {
         vmia_sfb_log("VMIASimFramebuffer: frame #%llu sid=%u->%u %zux%zu kr_begin=%#x kr_end=%#x\n",
                      (unsigned long long)g_presented_frames, sid, present_sid, w, h, kr_begin, kr_end);
     }
-}
-
-static void vmia_screen_dims(uint32_t *out_w, uint32_t *out_h, uint32_t *out_ppi) {
-    uint32_t w = 1179, h = 2556, ppi = 460;
-    const char *ew = getenv("SIMULATOR_MAINSCREEN_WIDTH");
-    const char *eh = getenv("SIMULATOR_MAINSCREEN_HEIGHT");
-    const char *ep = getenv("SIMULATOR_MAINSCREEN_PITCH");
-    if (ew && atoi(ew) >= 320 && atoi(ew) <= 8192) w = (uint32_t)atoi(ew);
-    if (eh && atoi(eh) >= 320 && atoi(eh) <= 8192) h = (uint32_t)atoi(eh);
-    if (ep && atoi(ep) >= 72 && atoi(ep) <= 1000) ppi = (uint32_t)atoi(ep);
-    if (out_w) *out_w = w;
-    if (out_h) *out_h = h;
-    if (out_ppi) *out_ppi = ppi;
 }
 
 // ---- CoreFoundation-bridged SFB objects -----------------------------------------------------------
