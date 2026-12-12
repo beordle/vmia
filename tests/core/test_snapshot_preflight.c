@@ -72,18 +72,20 @@ static SnapshotBuffer member(unsigned pid, int peer, const char *digest, KernelP
     }
     snapshot_begin(&w, SNAPSHOT_FILE, SNAPSHOT_REQUIRED);
     snapshot_put_u32(&w, 0);
-    snapshot_put_u64(&w, 42); // description shared across both processes
+    snapshot_put_u64(&w, digest ? pid : 42); // description shared across both processes
     snapshot_put_u32(&w, KERNEL_SNAPSHOT_FILE_PATH);
     snapshot_put_string(&w, "/work/Foo");
     snapshot_put_bytes(&w, zeros, 20);
     snapshot_put_u64(&w, 7);
-    snapshot_put_u64(&w, 100);
+    snapshot_put_u64(&w, digest && peer == 1 ? 101 : 100);
     snapshot_end(&w);
-    snapshot_begin(&w, SNAPSHOT_FILE_LOCK, SNAPSHOT_REQUIRED);
-    snapshot_put_u32(&w, 0);
-    snapshot_put_u32(&w, 1);
-    snapshot_put_bytes(&w, zeros, 18);
-    snapshot_end(&w);
+    if (!digest || peer == 3) {
+        snapshot_begin(&w, SNAPSHOT_FILE_LOCK, SNAPSHOT_REQUIRED);
+        snapshot_put_u32(&w, 0);
+        snapshot_put_u32(&w, 1);
+        snapshot_put_bytes(&w, zeros, 18);
+        snapshot_end(&w);
+    }
     for (int fd = 5; fd <= 6; ++fd) {
         snapshot_begin(&w, SNAPSHOT_DESCRIPTOR, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1));
         snapshot_put_u32(&w, fd);
@@ -110,11 +112,11 @@ static void handoff(void) {
     SnapshotSource pack = {.context = &buf, .size = buf.size, .read = read_metadata};
     char id[65];
     CHECK_EQ(snapshot_pack_digest(&pack, id), 0);
-    for (int mode = 0; mode < 4; ++mode) {
+    for (int mode = 0; mode < 6; ++mode) {
         KernelPackProof proof = mode == 1 ? KERNEL_PACK_INDEX :
                                 mode == 2 ? KERNEL_PACK_SHA256 : KERNEL_PACK_PINNED_SHA256;
         SnapshotBuffer a = member(42, 0, id, proof);
-        SnapshotBuffer b = member(51, 1, mode == 3 ? "wrong" : id, proof);
+        SnapshotBuffer b = member(51, mode >= 4 ? mode - 2 : 1, mode == 3 ? "wrong" : id, proof);
         SnapshotMember members[] = {{.pid = 42, .image = {.data = a.data, .size = a.size}},
                                     {.pid = 51, .image = {.data = b.data, .size = b.size}}};
         SnapshotBuffer envelope = {0};

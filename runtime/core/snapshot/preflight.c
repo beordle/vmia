@@ -106,19 +106,24 @@ static int region(Member *m, SnapshotReader in) {
     return !in.error && !snapshot_more(&in);
 }
 
-static int mount_record(Member *m, SnapshotReader in) {
+int snapshot_read_mount(SnapshotReader *in, unsigned version, char *prefix, size_t capacity,
+                        unsigned *flags, KernelFsSnapshot *fs) {
+    char normalized[sizeof(((KernelMount *)0)->prefix)];
+    if (version != 1 || !string(in, prefix, capacity) ||
+        kernel_path_normalize("/", prefix, normalized, sizeof(normalized), NULL) ||
+        strcmp(normalized, prefix)) return 0;
+    *flags = snapshot_get_u32(in);
+    if (!string(in, fs->kind, sizeof(fs->kind)) || !fs->kind[0] ||
+        !string(in, fs->identity, sizeof(fs->identity))) return 0;
+    fs->rebind = snapshot_get_u8(in);
+    fs->pack = snapshot_get_u8(in);
+    return !in->error && !snapshot_more(in) && fs->rebind <= 1 && fs->pack <= KERNEL_PACK_PINNED_SHA256;
+}
+
+static int mount_record(Member *m, SnapshotReader in, unsigned version) {
     SnapshotInventory *inv = m->inventory;
     SnapshotMount entry = {0};
-    char normalized[sizeof(entry.prefix)];
-    if (!string(&in, entry.prefix, sizeof(entry.prefix)) ||
-        kernel_path_normalize("/", entry.prefix, normalized, sizeof(normalized), NULL) ||
-        strcmp(normalized, entry.prefix)) return 0;
-    entry.flags = snapshot_get_u32(&in);
-    if (!string(&in, entry.fs.kind, sizeof(entry.fs.kind)) || !entry.fs.kind[0] ||
-        !string(&in, entry.fs.identity, sizeof(entry.fs.identity))) return 0;
-    entry.fs.rebind = snapshot_get_u8(&in);
-    entry.fs.pack = snapshot_get_u8(&in);
-    if (in.error || snapshot_more(&in) || entry.fs.rebind > 1 || entry.fs.pack > KERNEL_PACK_PINNED_SHA256) return 0;
+    if (!snapshot_read_mount(&in, version, entry.prefix, sizeof(entry.prefix), &entry.flags, &entry.fs)) return 0;
     unsigned i = 0;
     while (i < inv->count && strcmp(inv->mounts[i].prefix, entry.prefix)) ++i;
     if (i == KERNEL_MOUNT_MAX || (m->mounts & (1u << i))) return 0;
@@ -173,7 +178,7 @@ static int inspect(Member *m, unsigned type, unsigned version, SnapshotReader in
     }
     case SNAPSHOT_PROCESS: return process(m, in);
     case SNAPSHOT_REGION: return region(m, in);
-    case SNAPSHOT_MOUNT: return version == 1 && mount_record(m, in);
+    case SNAPSHOT_MOUNT: return mount_record(m, in, version);
     case SNAPSHOT_FILE:
     case SNAPSHOT_FILE_REFERENCE: return description(m, in, type == SNAPSHOT_FILE_REFERENCE);
     case SNAPSHOT_FILE_LOCK: {
@@ -347,6 +352,44 @@ int snapshot_pack_digest(const SnapshotSource *source, char hex[65]) {
     return 0;
 }
 
+static int by_inode(const void *left, const void *right) {
+    const SnapshotUse *a = *(const SnapshotUse *const *)left, *b = *(const SnapshotUse *const *)right;
+    if (a->dev != b->dev) return a->dev < b->dev ? -1 : 1;
+    if (a->ino != b->ino) return a->ino < b->ino ? -1 : 1;
+    return 0;
+}
+
+// Native workers do not have a shared open-description cursor for imagefs. An inherited
+// fd can have different session ids in each worker, so comparing ids alone is insufficient.
+static const char *check_cursors(const SnapshotInventory *inv) {
+    size_t count = 0;
+    for (unsigned i = 0; i < inv->count; ++i) {
+        for (const SnapshotUse *u = inv->mounts[i].uses; u; u = u->next) {
+            if (u->locks) return "cannot transfer locks on named files";
+            if (inv->members < 2 || u->fd < 0) continue;
+            if (!u->ino) return "unidentified open file in session";
+            ++count;
+        }
+    }
+    if (count < 2) return NULL;
+    const SnapshotUse **files = malloc(count * sizeof(*files));
+    if (!files) return "out of memory checking open files";
+    count = 0;
+    for (unsigned i = 0; i < inv->count; ++i)
+        for (const SnapshotUse *u = inv->mounts[i].uses; u; u = u->next)
+            if (u->fd >= 0) files[count++] = u;
+    qsort(files, count, sizeof(*files), by_inode);
+    const char *error = NULL;
+    for (size_t i = 1; i < count; ++i) {
+        if (files[i - 1]->pid != files[i]->pid && !by_inode(files + i - 1, files + i)) {
+            error = "cannot prove independent file offsets across session members";
+            break;
+        }
+    }
+    free(files);
+    return error;
+}
+
 static const char *bind_pack(const SnapshotInventory *inv, const SnapshotSource *pack, int ro) {
     const SnapshotMount *root = NULL;
     if (inv->external_pages) return "snapshot references an external page source";
@@ -367,6 +410,8 @@ static const char *bind_pack(const SnapshotInventory *inv, const SnapshotSource 
         if (strncmp(id, lower, sizeof(lower) - 1)) return "unsupported overlay";
         id += sizeof(lower) - 1;
     }
+    const char *error = check_cursors(inv);
+    if (error) return error;
     char hash[65];
     if (snapshot_pack_digest(pack, hash)) return "cannot read root pack";
     return strcmp(hash, id) ? "full SHA-256 does not match recorded identity" : NULL;

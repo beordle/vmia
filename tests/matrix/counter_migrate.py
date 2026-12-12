@@ -70,7 +70,7 @@ def check_handoff(vmia, rootfs, snapshot, work, env, engine, before, after, comm
         check_ticks(f"pinned pack {mode}", before, after)
 
 
-def run_local(vmia, rootfs, source, target, handoff=False):
+def run_local(vmia, rootfs, source, target, handoff=False, fork=False):
     host = platform.system().replace("Darwin", "macOS")
     label = f"{host} {source} -> {target}"
     with tempfile.TemporaryDirectory(prefix="vmia-mig.", dir="/tmp") as tmp:
@@ -91,7 +91,7 @@ def run_local(vmia, rootfs, source, target, handoff=False):
         with before.open("w") as output:
             flags = ["--handoff"] if handoff else []
             guest = subprocess.Popen([vmia, "run", *flags, "--name", "source", "--engine", source,
-                                      "--root", source_root, "/usr/bin/counter"], env=env,
+                                      "--root", source_root, "/usr/bin/counter", *(["--fork"] if fork else [])], env=env,
                                      stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 10
@@ -110,6 +110,11 @@ def run_local(vmia, rootfs, source, target, handoff=False):
             if guest.wait(timeout=10) != 0:
                 raise RuntimeError(f"{label}: source exited with status {guest.returncode}")
             if handoff:
+                if fork:
+                    report = subprocess.check_output([vmia, "preflight", "--root", rootfs, snapshot],
+                                                     env=env, text=True, timeout=10)
+                    if "2 process(es)" not in report:
+                        raise RuntimeError(f"expected a two-member session: {report}")
                 check_handoff(vmia, rootfs, snapshot, work, env, target, before, after, command)
                 return
             if Path(rootfs).is_dir():
@@ -141,6 +146,7 @@ def main():
     check.add_argument("before", type=Path)
     check.add_argument("after", type=Path)
     local = actions.add_parser("local", aliases=["darwin"])
+    local.add_argument("--fork", action="store_true")
     local.add_argument("--handoff", action="store_true")
     local.add_argument("vmia")
     local.add_argument("rootfs")
@@ -151,7 +157,7 @@ def main():
         if args.action == "check":
             check_ticks(args.label, args.before, args.after)
         else:
-            run_local(args.vmia, args.rootfs, args.source, args.target, args.handoff)
+            run_local(args.vmia, args.rootfs, args.source, args.target, args.handoff, args.fork)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1

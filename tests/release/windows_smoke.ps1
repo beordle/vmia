@@ -68,10 +68,12 @@ try {
     }
     $denied = @(& $vmia restore --handoff --lazy --root $changed $snapshot)
     if ($LASTEXITCODE -eq 0 -or ($denied -match '^tick ')) { throw "Unexpected handoff with changed pack" }
-    $after = @(& $vmia restore --handoff --engine shadow --name target --root $pack $snapshot)
-    if ($LASTEXITCODE -ne 0 -or !$after.Count) { throw "Restore failed ($LASTEXITCODE)" }
-    if ((($before + $after) -join "`n") -cne ($expected -join "`n")) { throw 'Counter discontinuity' }
-    Write-Output "Windows checkpoint $($before[-1]) -> $($after[0]) ... DONE"
+    foreach ($mode in '--eager', '--lazy') {
+        $after = @(& $vmia restore --handoff $mode --engine shadow --name target --root $pack $snapshot)
+        if ($LASTEXITCODE -ne 0 -or !$after.Count) { throw "Restore failed ($LASTEXITCODE)" }
+        if ((($before + $after) -join "`n") -cne ($expected -join "`n")) { throw 'Counter discontinuity' }
+        Write-Output "Windows checkpoint $mode $($before[-1]) -> $($after[0]) ... DONE"
+    }
 } finally {
     if (-not $source.HasExited) { $source.Kill() }
     $source.Dispose()

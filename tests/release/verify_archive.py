@@ -96,8 +96,9 @@ def smoke(package, target, version_line, work):
                     vmia, guest_root, "shadow", "shadow"], check=True, timeout=90)
     pack = work / "counter.pack"
     subprocess.run([sys.executable, ROOT / "runtime/tools/pack_rootfs.py", guest_root, pack], check=True, timeout=30)
-    subprocess.run([sys.executable, ROOT / "tests/matrix/counter_migrate.py", "local", "--handoff",
-                    vmia, pack, "shadow", "shadow"], check=True, timeout=90)
+    for extra in ([], ["--fork"]):
+        subprocess.run([sys.executable, ROOT / "tests/matrix/counter_migrate.py", "local", "--handoff",
+                        *extra, vmia, pack, "shadow", "shadow"], check=True, timeout=90)
 
 
 def main():
