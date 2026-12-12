@@ -41,7 +41,15 @@ function Invoke-Gate($arguments, $marker, [byte]$decision, $abort) {
     $info.UseShellExecute = $false
     $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true
-    $proc = [System.Diagnostics.Process]::Start($info)
+    # .NET Framework's Process.Start constructs an auto-flushing StreamWriter
+    # even when we use BaseStream. Select an encoding with no byte-order mark.
+    $encoding = [Console]::InputEncoding
+    try {
+        [Console]::InputEncoding = [System.Text.Encoding]::ASCII
+        $proc = [System.Diagnostics.Process]::Start($info)
+    } finally {
+        [Console]::InputEncoding = $encoding
+    }
     try {
         $ready = $proc.StandardOutput.ReadLineAsync()
         if (!$ready.Wait(30000) -or $ready.Result -cne $marker -or $proc.HasExited) {

@@ -41,7 +41,6 @@ static const char *const exemptions[][2] = {
                                        "instance whose processes share one host process (M:1) has a GPU, where "
                                        "parent and child share the description (refactor/41-gpu.md)"},
     {"core/gpu/virtgpu.c:gpu_buffer_ops", "an exported buffer names its resource, of the same one GPU"},
-    {"core/fs/imagefs.c:file_ops", "a read-only image file: only the offset is copied instead of shared"},
     {"core/fs/indexfs.c:directory_ops", "an open directory of an immutable layer is the directory and a position: a "
                                         "copy lists the same entries; only the offset is not shared"},
     {"core/fs/indexfs.c:serial_directory_ops", "the same, of an index whose source does not allow threads at once"},
