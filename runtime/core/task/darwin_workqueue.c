@@ -576,17 +576,19 @@ static DarwinWorkqueueEvent *pending_event(KernelProcess *process) {
             if (mgr_busy && is_event_manager_event(&ev->event, workloop)) continue;
             if (workloop_is_busy(process, workloop)) continue;
             if (ev->event.filter == EVFILT_WORKLOOP && ev->event.ext[1]) {
-                uint64_t guard = ev->event.ext[2] & UINT64_C(0x600000001);
-                uint64_t current = 0;
-                if (guard &&
-                    !guest_copy_in(process->memory, ev->event.ext[1], &current, sizeof(current)) &&
-                    ((current ^ ev->event.ext[3]) & guard)) {
-                    // DISPATCH_QUEUE_ENQUEUED (bit 0) or DISPATCH_QUEUE_ROLE_MASK (bits 37-38)
-                    // changed in userspace since NOTE_WL_REQUEST was registered; dispatching a
-                    // servicer now would trip libdispatch "Invalid wlh state".
-                    // Other dq_state bits (QoS override, waiter, owner) may legitimately change.
-                    wq_set_pending(queue, ev, 0);
-                    continue;
+                const uint64_t enqueued = 1, role = UINT64_C(3) << 37, owner = UINT64_C(0xfffffffc);
+                uint64_t guard = ev->event.ext[2] & (enqueued | role);
+                uint64_t current;
+                if (guard && !guest_copy_in(process->memory, ev->event.ext[1], &current, sizeof(current))) {
+                    // The enqueue bit or queue role changed since registration. QoS and
+                    // waiter bits may change without invalidating the request.
+                    if ((current ^ ev->event.ext[3]) & guard) {
+                        wq_set_pending(queue, ev, 0);
+                        continue;
+                    }
+                    // A synchronous drainer need not be a bound workqueue thread. Leave
+                    // its request pending until the owner releases or deletes it.
+                    if ((guard & current & enqueued) && (current & owner)) continue;
                 }
             }
             return ev;
