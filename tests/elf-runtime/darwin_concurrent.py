@@ -1,4 +1,4 @@
-"""Check the native exit status and detect faults racing a successful Shadow exit."""
+"""Bound concurrent Darwin tests and detect faults racing a successful Shadow exit."""
 
 import os
 import signal
@@ -16,7 +16,7 @@ def run(label, command):
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            raise SystemExit(f"{label} timed out during concurrent exit") from None
+            raise SystemExit(f"{label} timed out") from None
     # _exit(0) can win the race to report status while a sibling is already faulting.
     if proc.returncode or b"VMIA DARWIN CRASH" in output or b"translated ARM64 stopped" in output:
         sys.stderr.buffer.write(output)
@@ -24,9 +24,9 @@ def run(label, command):
 
 
 if __name__ == "__main__":
-    vmia, fixture = sys.argv[1:]
-    run("native kevent64", [fixture])
-    for attempt in range(1, 7):
-        run(f"Shadow kevent64 attempt {attempt}",
+    vmia, fixture, label, repeats, *args = sys.argv[1:]
+    run(f"native {label}", [fixture, *args])
+    for attempt in range(1, int(repeats) + 1):
+        run(f"Shadow {label} attempt {attempt}",
             [vmia, "run", "--engine", "shadow", "--egress", "deny", "--root", "/:ro",
-             "--debug", "darwin-diag-stderr", fixture])
+             "--debug", "darwin-diag-stderr", fixture, *args])

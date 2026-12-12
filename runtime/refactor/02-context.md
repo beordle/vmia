@@ -268,6 +268,21 @@ void kernel_block_end(KernelTask *task);
 
 macOS：已迁移，是 `KERNEL_LOCKS_FINE`，不是这里原来计划的粗粒度；做法见 06-hosts.md 的"Darwin 的锁"。
 
+#### Darwin 上的并发等待和内存映射
+
+在 Apple Silicon 上，四个线程反复执行 `mmap` 和 `munmap`，主线程同时
+`fork`、`wait4` 并处理 SIGCHLD，曾复现所有读写线程都停在 `pthread_rwlock`
+的情况。临时计数显示读、写和翻译器持锁次数均已归零。采样能确定等待位置，
+无法单凭采样确定宿主内部的原因。
+
+Darwin 和 Linux 现在共用 `host/posix/host_sync_host.h` 的原子读写锁。读者数、
+写者和等待标记都在同一个 32 位字里。Darwin 用进程私有的 `__ulock_wait2`
+按值等待，最后一个读者或写者解锁时唤醒等待者。睡眠被打断后重新检查锁字，
+唤醒被打断时重试。地址空间、文件表和事件唤醒表使用同一个实现。
+
+检查 I 的 `darwin_signal_wait mappings` 用四个映射线程和 12 轮子进程退出检验
+进度。原生 macOS 运行一次，Shadow 运行三次，每次限时 30 秒。
+
 ### 2.9 syscall 描述表
 
 **现状。** `core/linux.c` 里是两个巨大的 `switch`，aarch64 和 x86-64 各一个，一共 563 个 `case`。同一个 syscall 在两个架构上号码不同，所以每个处理逻辑都要在两处各接一次，x86-64 一侧漏接了不少（见缺陷清单的"两个架构的分发表不对齐"）。

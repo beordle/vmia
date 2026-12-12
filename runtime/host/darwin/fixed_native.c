@@ -135,6 +135,7 @@ typedef struct DarwinThread {
 typedef struct FixedProcess {
     DarwinGuestSpace *space; // its memory (space->owner is this)
     DarwinGuestSpace own_space;
+    GuestAbi macho_abi;
     AArch64ShadowSpace *shadow; // the engine of space->memory
     AArch64ShadowHost host;     // what the engine asks of this process's memory
     // A fixed-address program's low window outside core/mm (in the host's own memory only).
@@ -558,6 +559,97 @@ static void map_darwin_commpage(DarwinGuestSpace *space) {
     }
 }
 
+// Mach-O uses libsystem's signal trampoline, including for signals delivered
+// between translated instructions. Keep the interrupted red zone intact. All
+// pointers in these records are guest addresses, never host stack pointers.
+typedef struct {
+    ucontext_t context;
+    siginfo_t info;
+    _STRUCT_MCONTEXT64 machine;
+} DarwinSignalFrame;
+
+static int darwin_signal_frame(const GuestMemory *memory, GuestContext *regs, const KernelSignalDelivery *d) {
+    enum { RED_ZONE = 128, UC_FLAVOR = 30 };
+    uint64_t top = d->stack ? d->stack : regs->sp;
+    if (!d->action.restorer || top < sizeof(DarwinSignalFrame) + RED_ZONE) return -LINUX_EFAULT;
+    uint64_t sp = (top - RED_ZONE - sizeof(DarwinSignalFrame)) & ~UINT64_C(15);
+    if (sp < d->stack_base) return -LINUX_EFAULT;
+    DarwinSignalFrame frame = {0};
+    ucontext_t *uc = &frame.context;
+    uc->uc_sigmask = (sigset_t)kernel_darwin_signal_mask(d->saved_mask, 1);
+    uc->uc_onstack = !!(d->altstack.ss_flags & LINUX_SS_ONSTACK);
+    uc->uc_stack.ss_sp = (void *)(uintptr_t)d->altstack.ss_sp;
+    uc->uc_stack.ss_size = d->altstack.ss_size;
+    uc->uc_stack.ss_flags = d->altstack.ss_size ? uc->uc_onstack : SS_DISABLE;
+    uc->uc_mcsize = sizeof(frame.machine);
+    uc->uc_mcontext = (mcontext_t)(uintptr_t)(sp + offsetof(DarwinSignalFrame, machine));
+    uint64_t bit = kernel_darwin_signal_mask(UINT64_C(1) << (d->signal - 1), 1);
+    if (!bit) return -LINUX_EINVAL;
+    frame.info.si_signo = __builtin_ctzll(bit) + 1;
+    frame.info.si_code = d->info.ssi_code == LINUX_SI_USER || d->info.ssi_code == LINUX_SI_TKILL
+                             ? SI_USER : d->info.ssi_code;
+    frame.info.si_pid = d->info.ssi_pid;
+    frame.info.si_uid = d->info.ssi_uid;
+    frame.info.si_status = d->info.ssi_status;
+    if (frame.info.si_signo == SIGCHLD && (frame.info.si_code == CLD_KILLED || frame.info.si_code == CLD_DUMPED))
+        frame.info.si_status = kernel_darwin_wait_status(frame.info.si_status);
+    frame.info.si_addr = (void *)(uintptr_t)d->info.ssi_addr;
+    _STRUCT_ARM_THREAD_STATE64 *ss = &frame.machine.__ss;
+    memcpy(ss->__x, regs->x, sizeof(ss->__x));
+    ss->__fp = regs->x[29];
+    ss->__lr = regs->x[30];
+    ss->__sp = regs->sp;
+    ss->__pc = regs->pc;
+    ss->__cpsr = (uint32_t)regs->pstate;
+    frame.machine.__es.__far = d->info.ssi_addr;
+    frame.machine.__es.__esr = (uint32_t)d->fault_esr;
+    frame.machine.__ns.__fpsr = regs->fpsr;
+    frame.machine.__ns.__fpcr = regs->fpcr;
+    if (regs->v) memcpy(frame.machine.__ns.__v, regs->v, sizeof(frame.machine.__ns.__v));
+    if (guest_copy_out(memory, sp, &frame, sizeof(frame))) return -LINUX_EFAULT;
+    regs->sp = sp;
+    regs->pc = d->action.restorer;
+    regs->x[0] = d->action.handler;
+    regs->x[1] = UC_FLAVOR;
+    regs->x[2] = frame.info.si_signo;
+    regs->x[3] = sp + offsetof(DarwinSignalFrame, info);
+    regs->x[4] = sp + offsetof(DarwinSignalFrame, context);
+    regs->x[5] = 0;
+    return 0;
+}
+
+// sigreturn takes a pointer to the saved ucontext. Read the complete guest
+// state before committing any of it, and restore only the guest's NZCV bits.
+static int darwin_sigreturn(KernelTask *task, AArch64ThreadState *arch, uint64_t *pc) {
+    const GuestMemory *memory = task->process->memory;
+    ucontext_t uc;
+    _STRUCT_MCONTEXT64 mc;
+    if (guest_copy_in(memory, arch->saved_x[0], &uc, sizeof(uc)) ||
+        uc.uc_mcsize != sizeof(mc) ||
+        guest_copy_in(memory, (uintptr_t)uc.uc_mcontext, &mc, sizeof(mc))) return -LINUX_EFAULT;
+    const _STRUCT_ARM_THREAD_STATE64 *ss = &mc.__ss;
+    if (ss->__pc & 3) return -LINUX_EINVAL;
+    GuestContext regs = {.pc = ss->__pc, .sp = ss->__sp, .pstate = ss->__cpsr & 0xf0000000u,
+                         .fpsr = mc.__ns.__fpsr, .fpcr = mc.__ns.__fpcr, .v = arch->saved_v};
+    memcpy(regs.x, ss->__x, sizeof(ss->__x));
+    regs.x[29] = ss->__fp;
+    regs.x[30] = ss->__lr;
+    memcpy(regs.v, mc.__ns.__v, sizeof(mc.__ns.__v));
+    kernel_signal_swap_mask(task, kernel_darwin_signal_mask(uc.uc_sigmask, 0));
+    *pc = aarch64_shadow_load_context(arch, &regs);
+    return 0;
+}
+
+static void select_signal_abi(FixedProcess *self, KernelProcess *process) {
+    if (engine.darwin_image) {
+        self->macho_abi = guest_abi_aarch64;
+        self->macho_abi.signal_frame_push = darwin_signal_frame;
+        process->abi = &self->macho_abi;
+    } else {
+        process->abi = &guest_abi_aarch64;
+    }
+}
+
 static const char *install_program_impl(DarwinGuestSpace *space, const KernelProgram *image,
                                         const ElfImage *program, const KernelImageFile *program_file,
                                         const ElfImage *interpreter, const KernelImageFile *interpreter_file,
@@ -567,6 +659,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, const KernelPro
     GuestMemory *memory = &space->memory;
     KernelProcess *process = self->process ? self->process : darwin_guest_process();
     engine.darwin_image = image ? image->darwin_macho : 0;
+    select_signal_abi(self, process);
     kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_UNKNOWN);
     kernel_darwin_workqueue_proc_reset(process);
     kernel_darwin_reset(&process->darwin, &darwin_guest_primitives, engine.darwin_image);
@@ -2126,7 +2219,12 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 (unsigned long long)task->process->darwin.shared_cache_base, getpid());
         trace_darwin_frames(task->process->memory, "abort", arch->saved_x[29]);
     }
-    if (number != 59 || fixed_native_exec_ready())
+    enum { DARWIN_SIGRETURN = 184 };
+    if (number == DARWIN_SIGRETURN) {
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        result.value = darwin_sigreturn(task, arch, &next_pc);
+        kernel_lock_release(task);
+    } else if (number != 59 || fixed_native_exec_ready())
         result = kernel_darwin_syscall(task, &darwin_guest_primitives,
                                       number, arch->saved_x, &arch->tls, &second_result, &continuation);
     // Process teardown wakes blocked Mach receivers. A sibling marked for exit
@@ -2324,7 +2422,9 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         darwin_host_end(status);
     }
     const uint64_t carry = UINT64_C(1) << 29;
-    if (result.value == -LINUX_ERESTARTNOINTR) {
+    if (number == DARWIN_SIGRETURN && !result.value) {
+        // The trampoline restored x0, x1 and NZCV along with the other registers.
+    } else if (result.value == -LINUX_ERESTARTNOINTR) {
         // Rewind to the svc #0x80 instruction so after snapshot thaw/restore the thread
         // seamlessly re-enters the blocking Darwin syscall/workqueue wait.
         // For WQOPS_THREAD_KEVENT_RETURN (0x100), the kevent changes were already applied
@@ -2353,18 +2453,14 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         darwin_thread_upcall(arch, &continuation);
         next_pc = continuation.pc;
     }
-    if (atomic_load_explicit(&task->process->freezing, memory_order_acquire)) {
-        GuestContext park_regs = {.v = arch->saved_v};
-        aarch64_shadow_save_context(&park_regs, arch, next_pc);
-        kernel_signal_park(task, &park_regs);
-        if (task->exiting) {
-            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-            exit_thread(state, 0);
-        }
+    if (kernel_signal_deliverable(task)) {
+        GuestContext regs = {.v = arch->saved_v};
+        aarch64_shadow_save_context(&regs, arch, next_pc);
+        kernel_thread_safe_point(&thread_host, task, &regs, NULL);
+        next_pc = aarch64_shadow_load_context(arch, &regs);
+    } else if (task->locks_held) {
+        // A local kill may take SIGNAL even when the target blocks the signal.
         kernel_lock_release(task);
-        next_pc = aarch64_shadow_load_context(arch, &park_regs);
-    } else if (kernel_signal_deliverable(task)) {
-        kernel_darwin_drain_pending_signals(task);
     }
     uintptr_t shadow = enter_guest(self, arch, next_pc);
     if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid Darwin syscall continuation PC");
@@ -3407,6 +3503,7 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
         (pt && pt->records && (pt->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)))
         engine.darwin_image = 1;
     if (start_engine(memory_space, diagnostic_fd, trace)) return 125;
+    select_signal_abi(&engine.root, gp);
     map_darwin_commpage(memory_space);
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_AARCH64, &host)) return 125;

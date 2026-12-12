@@ -9962,20 +9962,7 @@ int32_t kernel_darwin_wait_status(int32_t status) {
     return status;
 }
 
-void kernel_darwin_drain_pending_signals(KernelTask *task) {
-    if (!task || !task->process) return;
-    uint64_t deliverable = kernel_signal_deliverable(task);
-    uint64_t keep = (UINT64_C(1) << (KERNEL_SIGKILL - 1)) | (UINT64_C(1) << (KERNEL_SIGSTOP - 1));
-    uint64_t drain = deliverable & ~keep;
-    if (!drain) return;
-    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
-    LinuxSignalfdSiginfo info;
-    while (kernel_signal_queue_take(&task->pending, drain, &info) > 0) {}
-    while (kernel_signal_queue_take(&task->process->shared_pending, drain, &info) > 0) {}
-    kernel_lock_release(task);
-}
-
-static uint64_t darwin_signal_mask(uint64_t value, int encode) {
+uint64_t kernel_darwin_signal_mask(uint64_t value, int encode) {
     uint64_t mask = 0;
     for (unsigned linux_signal = 1; linux_signal < sizeof(darwin_signal_numbers); ++linux_signal) {
         unsigned darwin = darwin_signal_numbers[linux_signal];
@@ -10148,9 +10135,9 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
         }
     }
     if (request->flags & DARWIN_SPAWN_DEFAULT_SIGNALS)
-        kernel_signal_default_mask(task, darwin_signal_mask(request->default_signals, 0));
+        kernel_signal_default_mask(task, kernel_darwin_signal_mask(request->default_signals, 0));
     if (request->flags & DARWIN_SPAWN_SIGNAL_MASK)
-        kernel_signal_swap_mask(task, darwin_signal_mask(request->signal_mask, 0));
+        kernel_signal_swap_mask(task, kernel_darwin_signal_mask(request->signal_mask, 0));
     if (request->flags & DARWIN_SPAWN_SETPGROUP) {
         GuestSyscall pg = {.number = 154, .args = {0, (uint64_t)(int64_t)request->pgroup}};
         kernel_darwin_linux_syscall(task, &pg);
@@ -10845,7 +10832,7 @@ static int darwin_sigaction(KernelTask *task, const uint64_t args[8]) {
     const GuestMemory *memory = task->process->memory;
     int signum = (int)(int32_t)args[0];
     if (signum < 1 || signum >= 32) return -LINUX_EINVAL;
-    uint64_t linux_mask = darwin_signal_mask(UINT64_C(1) << (unsigned)(signum - 1), 0);
+    uint64_t linux_mask = kernel_darwin_signal_mask(UINT64_C(1) << (unsigned)(signum - 1), 0);
     if (!linux_mask) return -LINUX_EINVAL;
     int linux_sig = __builtin_ctzll(linux_mask) + 1;
     if (args[1] && (linux_sig == KERNEL_SIGKILL || linux_sig == KERNEL_SIGSTOP)) return -LINUX_EINVAL;
@@ -10870,7 +10857,7 @@ static int darwin_sigaction(KernelTask *task, const uint64_t args[8]) {
         if (cur->flags & L_SA_SIGINFO) dflags |= D_SA_SIGINFO;
         struct { uint64_t handler; uint32_t mask; int32_t flags; } osa = {
             .handler = cur->handler,
-            .mask = (uint32_t)darwin_signal_mask(cur->mask, 1),
+            .mask = (uint32_t)kernel_darwin_signal_mask(cur->mask, 1),
             .flags = (int32_t)dflags,
         };
         if (guest_copy_out(memory, args[2], &osa, sizeof(osa))) return -LINUX_EFAULT;
@@ -10888,7 +10875,7 @@ static int darwin_sigaction(KernelTask *task, const uint64_t args[8]) {
             .handler = nsa.handler,
             .flags = lflags,
             .restorer = nsa.tramp,
-            .mask = darwin_signal_mask(nsa.mask, 0),
+            .mask = kernel_darwin_signal_mask(nsa.mask, 0),
         };
         return kernel_signal_set_action(task->process, linux_sig, update);
     }
@@ -10904,10 +10891,10 @@ static int darwin_sigprocmask(KernelTask *task, const uint64_t args[8]) {
         if (guest_copy_in(memory, args[1], &next, sizeof(next))) return -LINUX_EFAULT;
     }
     uint64_t previous = task->signal_mask;
-    uint32_t old = (uint32_t)darwin_signal_mask(previous, 1);
+    uint32_t old = (uint32_t)kernel_darwin_signal_mask(previous, 1);
     if (args[2] && guest_copy_out(memory, args[2], &old, sizeof(old))) return -LINUX_EFAULT;
     if (args[1]) {
-        uint64_t mask = darwin_signal_mask(next, 0);
+        uint64_t mask = kernel_darwin_signal_mask(next, 0);
         if (args[0] == BLOCK) mask |= previous;
         if (args[0] == UNBLOCK) mask = previous & ~mask;
         kernel_signal_swap_mask(task, mask);
@@ -11643,7 +11630,7 @@ static int64_t darwin_select(KernelTask *task, const uint64_t args[8], int is_ps
         uint32_t dmask = 0;
         if (guest_copy_in(memory, sigaddr, &dmask, sizeof(dmask))) return -LINUX_EFAULT;
         saved_mask = task->signal_mask;
-        kernel_signal_swap_mask(task, darwin_signal_mask(dmask, 0));
+        kernel_signal_swap_mask(task, kernel_darwin_signal_mask(dmask, 0));
         mask_swapped = 1;
     }
     GuestPollFd fds[1024];
@@ -12373,7 +12360,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         }
         break;
     case 111: case 410: // sigsuspend takes a mask value
-        result.value = kernel_sigsuspend_mask(task, darwin_signal_mask((uint32_t)args[0], 0));
+        result.value = kernel_sigsuspend_mask(task, kernel_darwin_signal_mask((uint32_t)args[0], 0));
         kernel_signal_wait_mask_end(task, result.value);
         kernel_lock_release(task);
         break;
@@ -12585,7 +12572,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         unsigned signal = (uint32_t)args[1];
         result.value = signal >= 32 ? -LINUX_EINVAL : -LINUX_EOPNOTSUPP;
         if (signal >= 32 || !kernel_cred_table(task->process)) break;
-        uint64_t linux_mask = signal ? darwin_signal_mask(UINT64_C(1) << (signal - 1), 0) : 0;
+        uint64_t linux_mask = signal ? kernel_darwin_signal_mask(UINT64_C(1) << (signal - 1), 0) : 0;
         if (!signal || linux_mask)
             result.value = kernel_kill(task, (int32_t)args[0], linux_mask ? __builtin_ctzll(linux_mask) + 1 : 0);
         break;
@@ -12614,12 +12601,16 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 39: call.number = 173; break;         // getppid
     case 41: call.number = 23; break;          // dup
     case 43: call.number = 177; break;         // getegid
-    case 46: result.value = darwin_sigaction(task, args); break;
+    case 46:
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        result.value = darwin_sigaction(task, args);
+        kernel_lock_release(task);
+        break;
     case 48: case 329: result.value = darwin_sigprocmask(task, args); break;
     case 52: { // sigpending
         uint64_t pending = (kernel_signal_queue_pending(&task->pending) |
                             kernel_signal_queue_pending(&task->process->shared_pending)) & task->signal_mask;
-        uint32_t dmask = (uint32_t)darwin_signal_mask(pending, 1);
+        uint32_t dmask = (uint32_t)kernel_darwin_signal_mask(pending, 1);
         result.value = guest_copy_out(memory, args[0], &dmask, sizeof(dmask)) ? -LINUX_EFAULT : 0;
         break;
     }
@@ -12651,7 +12642,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         if (sig < 0 || sig > 31) { result.value = -LINUX_EINVAL; break; }
         int lsig = 0;
         if (sig) {
-            uint64_t lmask = darwin_signal_mask(UINT64_C(1) << (unsigned)(sig - 1), 0);
+            uint64_t lmask = kernel_darwin_signal_mask(UINT64_C(1) << (unsigned)(sig - 1), 0);
             if (!lmask) { result.value = -LINUX_EINVAL; break; }
             lsig = __builtin_ctzll(lmask) + 1;
         }

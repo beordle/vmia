@@ -168,6 +168,27 @@ xcrun clang -O2 -fobjc-arc -DVMIA_APPKIT_SMOKE_EVENTS=1 -DVMIA_APPKIT_SMOKE_ONSC
 检查 E 的 `test_darwin_workqueue` 给空闲线程一个共享的待处理 SIGCHLD 和一次性定时器，
 验证等待次数和信号保留。`test_waiter` 检查冻结和退出。
 
+#### Mach-O 冷启动期间的信号
+
+Darwin AArch64 Shadow 在安装 Mach-O 映像时选择进程自己的信号帧构造函数。
+异步中断和系统调用返回都在安全点处理待决信号。此前异步中断尝试构造 Linux
+信号帧，Mach-O 没有 Linux vDSO 的返回地址，构造失败会触发 SIGSEGV。
+系统调用返回还可能直接清掉信号，导致应用收不到子进程退出通知。
+
+信号帧放在客体栈或已登记的备用栈上，保留栈顶以下 128 字节。运行时把
+`siginfo_t`、`ucontext_t` 和 ARM64 寄存器状态写入客体内存，跳到客体
+`sigaction` 提供的 trampoline。`sigreturn` 从客体地址读完上下文，再恢复
+通用寄存器、向量寄存器、浮点状态、NZCV 和信号掩码。ELF 保留自己的信号帧。
+
+Darwin 的 `posix_spawn` 直接替换映像，未经过 `kernel_execve`。新映像安装成功后，
+在进入客体前调用 `kernel_signal_on_exec` 清除自定义处理函数和备用栈，保留
+`SIG_IGN`。否则新进程在 dyld 加载期间可能调用旧映像中尚未映射的处理函数。
+检查 I 的 `darwin_signal_wait spawn` 检查这些状态，同时验证父进程不受影响。
+
+检查 I 的 `darwin_signal_wait signals` 覆盖 SIGCHLD、备用栈、屏蔽后再放开的
+SIGUSR1 和掩码恢复。原生 macOS 运行一次，Shadow 运行三次。检查未覆盖所有
+信号的扩展字段、调试器介入和处理函数运行期间的快照恢复。
+
 #### 复现 Electron 离线出窗
 
 在 Apple Silicon 的登录桌面中构建上面的 `$out/vmia`，将 `app` 指向本机已装好或
@@ -195,6 +216,10 @@ python3 tests/elf-runtime/claude_desktop_frame.py "$run"
 600×600 的离线重试页。已观察到默认 JIT 配合 `--disable-gpu` 出窗。
 可追加 `--js-flags=--jitless` 做对照。两种配置均有过白屏或提前退出，尚未验证
 长期稳定性、联网登录或硬件加速。启用默认 GPU 时曾在 EGL 初始化失败后显示空白窗口。
+
+排查时还要留意 `Shell environment extraction timed out`。曾观察到 Claude 回退到
+`process.env` 后，读取环境的 zsh 子进程仍占用 CPU。两次采样均显示主线程反复
+执行信号相关调用，未见它阻塞在地址空间读写锁上。首帧检查不覆盖这类残留进程。
 
 #### 验证离线页按钮
 

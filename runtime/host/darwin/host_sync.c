@@ -1,11 +1,22 @@
 // core/host_sync.h for Darwin.
 
 #include "../posix/host_sync_posix.h"
+#include "ulock.h"
 
 #include <unistd.h>
 
 #include <sched.h>
 #include <stdlib.h>
+
+// Keep ownership in the worker's atomic word. A thread interrupted by a guest
+// signal must recheck that word on return, including after an interrupted sleep.
+void kernel_rwlock_sleep(KernelRwLock *l, uint32_t seen) {
+    __ulock_wait2(UL_COMPARE_AND_WAIT, &l->word, seen, 0, 0);
+}
+
+void kernel_rwlock_wake_all(KernelRwLock *l) {
+    while (__ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, &l->word, 0) < 0 && errno == EINTR) {}
+}
 
 void kernel_mutex_init_fair(KernelMutex *m) {
     pthread_mutexattr_t attributes;

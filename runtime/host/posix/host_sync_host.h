@@ -6,7 +6,7 @@
 #include <pthread.h>
 #include <string.h>
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <stdatomic.h>
 #include <stdint.h>
 #endif
@@ -33,8 +33,8 @@ static inline int kernel_mutex_trylock(KernelMutex *m) { return pthread_mutex_tr
 // Writers first: a system call that changes the descriptor table or the address space waits for
 // the calls under way only, not for every call that comes after it (core/event/kernel_lock.h). No
 // reader takes one of these twice.
-#if defined(__linux__)
-// On Linux a word of the process's own and the host's futex: a reader that finds no writer takes
+#if defined(__linux__) || defined(__APPLE__)
+// A private word and a host wait on its value: a reader that finds no writer takes
 // it with one compare-and-swap and lets go of it with one subtraction, inline. Every file system
 // call takes one (`files`), and glibc's rwlock, a call and more atomic operations on each side,
 // was a few percent of a single thread's stat.
@@ -56,7 +56,7 @@ enum {
 static inline void kernel_rwlock_init(KernelRwLock *l) { atomic_init(&l->word, 0); }
 static inline void kernel_rwlock_destroy(KernelRwLock *l) { (void)l; }
 
-// The futex (host/linux/host_sync.c): sleeps while the word is `seen`; wakes all who sleep.
+// host/{linux,darwin}/host_sync.c: sleeps while the word is `seen`; wakes all who sleep.
 void kernel_rwlock_sleep(KernelRwLock *l, uint32_t seen);
 void kernel_rwlock_wake_all(KernelRwLock *l);
 

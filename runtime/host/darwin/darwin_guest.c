@@ -14,6 +14,7 @@
 #include "window_memory.h"
 #include "darwin_file.h"
 #include "fixed_native.h"
+#include "ulock.h"
 #include "../posix/usage.h"
 #include "guest_futex.h"
 #include "guest_services.h"
@@ -259,12 +260,6 @@ KernelProcess *darwin_guest_process(void) { return &root.process; }
 // posted: the signalfds look again, and the threads that can take a signal leave their waits
 // (darwin_guest_kick). Signals the guest sends its own process and threads go straight to the
 // kernel; other processes get them through Darwin's kill, which has no real-time signals.
-
-// libsystem_kernel's futex, which a signal handler may wake. The timeout is in nanoseconds, 0 for
-// none.
-enum { UL_COMPARE_AND_WAIT = 1, ULF_WAKE_ALL = 0x100 };
-extern int __ulock_wait2(uint32_t operation, void *address, uint64_t value, uint64_t timeout_ns, uint64_t value2);
-extern int __ulock_wake(uint32_t operation, void *address, uint64_t wake_value);
 
 enum { FAULT_SIGNALS = 1u << (SIGSEGV - 1) | 1u << (SIGBUS - 1) | 1u << (SIGILL - 1) | 1u << (SIGTRAP - 1) };
 
@@ -708,7 +703,14 @@ static int64_t exec_guest(KernelTask *caller, const uint64_t args[6], const Darw
             if (!result) result = task.engine->replace(&program);
         }
     }
-    if (!result) darwin_guest_show_program(&program);
+    if (!result) {
+        // This spawn path replaces the image without going through kernel_execve.
+        // No handler or alternate stack from the old image can run in the new one.
+        kernel_lock_acquire(caller, KSYS_LOCK_SIGNAL);
+        kernel_signal_on_exec(caller);
+        kernel_lock_release(caller);
+        darwin_guest_show_program(&program);
+    }
     kernel_program_release(&program);
     if (ready >= 0) {
         if (result) _exit(126);
