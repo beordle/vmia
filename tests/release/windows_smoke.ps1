@@ -49,6 +49,23 @@ try {
     if ($source.ExitCode -ne 0) { throw "Source exited with status $($source.ExitCode)" }
     $before = @($first.Result)
     while (($line = $source.StandardOutput.ReadLine()) -ne $null) { $before += $line }
+    $report = @(& $vmia preflight --root $pack $snapshot)
+    if ($LASTEXITCODE -ne 0 -or !($report -match 'MATCH .*pack SHA-256') -or ($report -match '^tick ')) {
+        throw "Unexpected mount inventory ($report)"
+    }
+    $report
+    $missing = @(& $vmia preflight $snapshot)
+    if ($LASTEXITCODE -ne 1 -or !($missing -match 'BLOCKED missing target binding')) {
+        throw "Missing pack should block preflight ($missing)"
+    }
+    $changed = Join-Path $env:VMIA_HOME 'changed.pack'
+    $bytes = [System.IO.File]::ReadAllBytes($pack)
+    $bytes[-1] = $bytes[-1] -bxor 1
+    [System.IO.File]::WriteAllBytes($changed, $bytes)
+    $different = @(& $vmia preflight --root $changed $snapshot)
+    if ($LASTEXITCODE -ne 1 -or !($different -match 'BLOCKED full SHA-256')) {
+        throw "Same-sized replacement pack should block preflight ($different)"
+    }
     $after = @(& $vmia restore --engine shadow --name target --root $pack $snapshot)
     if ($LASTEXITCODE -ne 0 -or !$after.Count) { throw "Restore failed ($LASTEXITCODE)" }
     if ((($before + $after) -join "`n") -cne ($expected -join "`n")) { throw 'Counter discontinuity' }

@@ -358,6 +358,8 @@ groups and sessions in a table of its own (`macos/instance_jobs.c`). Refactor/07
 
 guest 能看到的单调时间都来自 `kernel_clock_monotonic_ns`（宿主时钟加偏移），所以恢复后时钟接着走。pid 和 tid 是进程表的编号，表的字节原样进入快照。
 
+[共享目录的热插拔与跨宿主迁移提案](47-hostfs-handoff.md) 将普通共享目录视为外部依赖。原生 CLI 的 `vmia preflight` 可单独检查本地快照的挂载依赖，现有恢复流程不变。
+
 ## 并发模型
 
 **锁属于 kernel。** `KernelProcess` 持有 `core/waiter.h` 定义的各级锁。syscall 分发器按描述表里的 `lock` 字段在调用处理函数之前加锁、之后解锁。处理函数在可能阻塞之前调用 `kernel_block_begin(task)`，它释放分发器加的锁并通知 engine；返回前调用 `kernel_block_end(task)`。

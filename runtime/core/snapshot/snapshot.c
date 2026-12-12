@@ -2,7 +2,7 @@
 
 #include "core/host_memory.h"
 #include "core/snapshot/session_coord.h"
-#include "core/snapshot/snapshot.h"
+#include "core/snapshot/format.h"
 #include "core/snapshot/lazy.h"
 #include "core/task/darwin_syscall.h"
 #include "core/util/sha256.h"
@@ -537,18 +537,6 @@ int kernel_snapshot_get_host_pipe(SnapshotReader *in, uint32_t version, KernelSn
 
 static uint32_t section_version(uint32_t type);
 
-// What a REGION maps, a u8 after the fields every region has (a record that ends before it, as
-// every region record of older builds does, is REGION_MEMORY). Numbers are never reused.
-enum {
-    REGION_MEMORY = 0,    // memory whose pages the PAGES sections after it hold; nothing follows
-    REGION_TMPFS_FILE = 1, // a shared mapping of a tmpfs file: the mount's name, the inode, the offset
-    REGION_PATH_FILE = 2,  // a shared mapping reopened from the same regular file by guest path
-    REGION_SYSV_SHM = 3,   // a view of the System V namespace recorded before memory
-    REGION_RO_FILE = 4,    // clean read-only private file mapping (e.g. dyld_shared_cache): guest path + offset
-    REGION_RO_FILE_REBASED = 5, // read-only dyld_shared_cache segment with v5 slide rebase on restore
-    REGION_RW_FILE_REBASED = 6, // writable dyld_shared_cache segment rebased on restore + dirty-page delta
-    REGION_DARWIN_BACKING = 7,  // shared Darwin Mach memory entry or IOSurface backing (SNAPSHOT_DARWIN_BACKINGS)
-};
 
 static uint64_t snapshot_identity_sign(uint64_t target, uint64_t modifier, int data_key) {
     (void)modifier;
@@ -3415,6 +3403,11 @@ static int section_index(uint32_t type) {
 static uint32_t section_version(uint32_t type) {
     int index = section_index(type);
     return index < 0 ? 0 : sections[index].version;
+}
+
+int snapshot_section_supported(uint32_t type, uint32_t flags) {
+    int index = section_index(type);
+    return index < 0 ? !(flags & SNAPSHOT_REQUIRED) : snapshot_version_of(flags) <= sections[index].version;
 }
 
 int kernel_snapshot_machine(const void *data, size_t size, GuestMachine *machine) {

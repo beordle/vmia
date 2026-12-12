@@ -4,6 +4,7 @@
 // variable the runtime has, and carries out the commands.
 
 #include "command.h"
+#include "preflight.h"
 #include "environment.h"
 #include "oci.h"
 
@@ -141,6 +142,7 @@ static int carry_out(int argc, char **argv) {
         puts("vmia " VMIA_BUILD_VERSION " (" VMIA_BUILD_COMMIT ")");
         return 0;
     }
+    if (command.kind == VMIA_PREFLIGHT) return vmia_preflight(command.snapshot, &command.spec);
     if (command.debug_help) {
         puts("Debugging switches (--debug KEY or --debug KEY=VALUE):");
         debug_options_print(stdout, instance_debug_options);

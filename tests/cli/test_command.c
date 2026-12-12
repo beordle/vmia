@@ -510,6 +510,19 @@ static void test_host(void) {
 }
 
 static void test_restore(void) {
+    Line check = parse("preflight", "--root", "/x.pack:ro", "-v", "C:/src:/work:ro", "app.snap", NULL);
+    CHECK_EQ(check.result, 0);
+    CHECK_EQ(check.command.kind, VMIA_PREFLIGHT);
+    CHECK_STR(check.command.snapshot, "app.snap");
+    CHECK(!check.command.spec.restore);
+    CHECK_EQ(check.command.spec.mount_count, 1);
+    CHECK_STR(check.command.spec.mounts[0].guest, "/work");
+    CHECK(check.command.spec.mounts[0].read_only && check.command.spec.root.read_only);
+    done(&check);
+    CHECK_REFUSED(parse("preflight", NULL), "one snapshot");
+    CHECK_REFUSED(parse("preflight", "--remap", "/", "x", NULL), "does not take");
+    CHECK_REFUSED(parse("preflight", "--root", "/a", "--root", "/b", "x", NULL), "duplicate");
+
     Line line = parse("restore", "--name", "web", "--root", "/srv/alpine", "--remap", "/", "--remap", "/data",
                       "s3://bucket/app.snap", NULL);
     CHECK_EQ(line.result, 0);

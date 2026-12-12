@@ -23,6 +23,37 @@ def check_ticks(label, before, after):
     print(f"{label}: {pre[-1]} -> {post[0]} ... DONE", flush=True)
 
 
+def check_mounts(vmia, snapshot, work):
+    # A private target with no executable. Inspection must only need the mount root.
+    target, state = work / "target-root", work / "unused-home"
+    target.mkdir()
+    exe = target / "usr/bin/counter"
+
+    def expect(message, *options):
+        result = subprocess.run([vmia, "preflight", *options, snapshot], text=True,
+                                env=dict(os.environ, VMIA_HOME=str(state)), capture_output=True, timeout=10)
+        if (result.returncode != 1 or message not in result.stdout or "tick " in result.stdout
+                or "exe /usr/bin/counter" not in result.stdout or state.exists()):
+            raise RuntimeError(f"unexpected mount preflight: {result}")
+
+    expect("BLOCKED missing target binding")
+    expect("UNVERIFIED no pinned content version", "--root", target)
+    expect("BLOCKED target mode", "--root", f"{target}:ro")
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"first")
+    before = exe.stat()
+    exe.write_bytes(b"other")
+    assert exe.stat().st_ino == before.st_ino and exe.stat().st_size == before.st_size
+    expect("UNVERIFIED no pinned content version", "--root", target)
+    replaced = exe.with_suffix(".new")
+    replaced.write_bytes(b"third")
+    replaced.replace(exe)
+    assert exe.stat().st_ino != before.st_ino
+    expect("UNVERIFIED no pinned content version", "--root", target)
+    assert exe.read_bytes() == b"third" and list(target.iterdir()) == [target / "usr"]
+    print("Mount preflight rejected missing, changed and replaced directory content", flush=True)
+
+
 def run_local(vmia, rootfs, source, target):
     host = platform.system().replace("Darwin", "macOS")
     label = f"{host} {source} -> {target}"
@@ -50,6 +81,8 @@ def run_local(vmia, rootfs, source, target):
             command(["snapshot", "--exit", "source", snapshot], save_log)
             if guest.wait(timeout=10) != 0:
                 raise RuntimeError(f"{label}: source exited with status {guest.returncode}")
+            if Path(rootfs).is_dir():
+                check_mounts(vmia, snapshot, work)
             command(["restore", "--name", "target", "--engine", target, "--root", rootfs, snapshot], after)
             check_ticks(label, before, after)
         except (OSError, RuntimeError, subprocess.SubprocessError):

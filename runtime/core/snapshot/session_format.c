@@ -1,4 +1,4 @@
-#include "snapshot.h"
+#include "format.h"
 #include "core/snapshot/lazy.h"
 #include "core/linux_errno.h"
 
@@ -226,7 +226,17 @@ void snapshot_session_source_release(SnapshotSessionSource *out) {
     *out = (SnapshotSessionSource){0};
 }
 
+static int read_session(const SnapshotSource *source, SnapshotSessionSource *out, int metadata);
+
 int snapshot_session_read_source(const SnapshotSource *source, SnapshotSessionSource *out) {
+    return read_session(source, out, 0);
+}
+
+int snapshot_session_read_metadata(const SnapshotSource *source, SnapshotSessionSource *out) {
+    return read_session(source, out, 1);
+}
+
+static int read_session(const SnapshotSource *source, SnapshotSessionSource *out, int metadata) {
     if (!out) return -LINUX_EINVAL;
     *out = (SnapshotSessionSource){0};
     if (!source || !source->read || source->size < 32) return -LINUX_EINVAL;
@@ -272,13 +282,23 @@ int snapshot_session_read_source(const SnapshotSource *source, SnapshotSessionSo
             err = -LINUX_EINVAL;
             goto fail;
         }
-        unsigned char *buf = malloc((size_t)len);
+        // Session objects can contain entire tmpfs images or unlinked files. Inspection
+        // only needs the object type, file kind and (for PATH) the name and identity.
+        size_t take = (size_t)len;
+        if (metadata) {
+            unsigned char prefix[8];
+            if ((err = source->read(source->context, pos, sizeof(prefix), prefix))) goto fail;
+            if (session_le32(prefix) != SNAPSHOT_FILE || session_le32(prefix + 4) != KERNEL_SNAPSHOT_FILE_PATH)
+                take = sizeof(prefix);
+            else if (take > KERNEL_PATH_MAX + 64) { err = -LINUX_EINVAL; goto fail; }
+        }
+        unsigned char *buf = malloc(take);
         if (!buf) { err = -LINUX_ENOMEM; goto fail; }
         out->object_bufs[i] = buf;
-        if ((err = source->read(source->context, pos, (size_t)len, buf))) goto fail;
+        if ((err = source->read(source->context, pos, take, buf))) goto fail;
         pos += len;
 
-        SnapshotReader rec = {.data = buf, .size = (size_t)len, .position = 0};
+        SnapshotReader rec = {.data = buf, .size = take, .position = 0};
         uint32_t kind = snapshot_get_u32(&rec);
         if ((kind != SNAPSHOT_FILE && kind != SNAPSHOT_TMPFS && kind != SNAPSHOT_OBJECT_PIPE) ||
             rec.size - rec.position < 4) {
@@ -319,7 +339,7 @@ int snapshot_session_read_source(const SnapshotSource *source, SnapshotSessionSo
     if (pos > source->size || source->size - pos < 16) { err = -LINUX_EINVAL; goto fail; }
     unsigned char end_hdr[16];
     if ((err = source->read(source->context, pos, sizeof(end_hdr), end_hdr))) goto fail;
-    if (session_le32(end_hdr) != SNAPSHOT_END || session_le64(end_hdr + 8) != 0) {
+    if ((metadata && source->size - pos != 16) || session_le32(end_hdr) != SNAPSHOT_END || session_le64(end_hdr + 8) != 0) {
         err = -LINUX_EINVAL;
         goto fail;
     }

@@ -118,6 +118,17 @@ For an offline check of a development build, stage the test bundle on a Linux bu
 
 Start with the [local checkpoint demo](../README.md#2-checkpoint-and-resume-a-live-counter) for a complete run from an empty Alpine setup. `vmia snapshot` saves running workloads started by VMIA. For a directory-backed guest, give `restore` the root filesystem and any required bind mounts again.
 
+Inspect a trusted local snapshot on the destination without starting a worker or reopening guest paths.
+
+```sh
+vmia preflight app.snap
+vmia preflight --root base.pack -v /srv/project:/work:ro app.snap
+```
+
+The first command lists dependencies and reports missing bindings. Supply the same guest mount points and access modes on the destination. A local pack can match by full SHA-256. Ordinary host directories remain `UNVERIFIED` even with `:ro` or `:immutable` because the snapshot has no pinned content version. An external writable upper layer is also unverified.
+
+Exit 0 covers mount evidence only. Exit 1 means a blocked or unverified binding. Exit 2 means invalid arguments or unreadable, inconsistent or unsupported metadata. This [read-only diagnostic](../runtime/refactor/47-hostfs-handoff.md) skips page payloads and does not change `restore` or authorize a handoff.
+
 For remote lazy restore, first upload the trusted `.snap` to an HTTPS endpoint that serves byte-range requests with `206 Partial Content`. Pass that URL in place of the local snapshot path to `vmia restore --lazy` and supply the matching root filesystem on the destination. See the [lazy restore design and compatibility notes](../runtime/refactor/43-lazy-snapshot-cos.md).
 
 ---
