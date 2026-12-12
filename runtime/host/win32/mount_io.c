@@ -28,7 +28,6 @@ static int ordinary(HANDLE handle) {
 static int parent_of(WindowsDirFs *fs, const char *path, Parent *out) {
     *out = (Parent){windows_dir_fs_root(fs), path};
     if (!memchr(path, 0, KERNEL_PATH_MAX)) return -LINUX_ENAMETOOLONG;
-    if (strpbrk(path, "\\:")) return -LINUX_EINVAL;
     while (*path) {
         size_t n = strcspn(path, "/");
         if (!n || (n == 1 && path[0] == '.') || (n == 2 && !memcmp(path, "..", 2))) return -LINUX_EINVAL;

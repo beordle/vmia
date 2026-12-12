@@ -248,7 +248,9 @@ int nt_host_name(HANDLE root, const char *name, size_t length, wchar_t out[NT_NA
     if (has_entry(root, out, (size_t)units)) return units;
     // The name as it is, which only names a host entry when it has no separator the host takes for
     // one (the guest's names have no '/') and is valid UTF-8.
-    if (memchr(name, '\\', length)) return units;
+    // A colon is a guest filename byte (e.g. Git probes HEAD:file), never
+    // a Windows stream selector. Both it and backslash stay encoded.
+    if (memchr(name, '\\', length) || memchr(name, ':', length)) return units;
     wchar_t plain[NT_NAME_MAX];
     int plain_units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, (int)length, plain, NT_NAME_MAX - 1);
     if (plain_units <= 0 || !has_entry(root, plain, (size_t)plain_units)) return units;

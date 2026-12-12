@@ -23,33 +23,32 @@ Write-Output 'Explicit mount preserved managed home ACLs'
 .\terminal.exe default
 if ($LASTEXITCODE) { throw 'Interactive login failed' }
 
-# Only :share asks for an inheritable ACE for this launch. Check the original
-# ACL of both an existing file and the directory after the worker exits.
+# Check ACLs of both an existing file and its directory during and after a mount.
 $project = Join-Path $env:VMIA_HOME 'project with spaces'
 New-Item -Type Directory -Path $project | Out-Null
 $note = Join-Path $project 'input'
 Set-Content -Encoding Ascii -NoNewline -Path $note -Value 'host'
 $before = (Get-Acl $project).Sddl
 $fileBefore = (Get-Acl $note).Sddl
-function Assert-AccessRestored {
+function Assert-AccessUnchanged {
     if ((Get-Acl $project).Sddl -cne $before -or (Get-Acl $note).Sddl -cne $fileBefore) {
-        throw 'Mount permissions changed after exit'
+        throw 'Mount permissions changed'
     }
 }
 $mount = "${project}:/work"
 & $vmia shell -v $mount -w /work -- /bin/sh -ec 'cat input > output; ln -s /etc/alpine-release version; cat version'
 if ($LASTEXITCODE -or (Get-Content (Join-Path $project 'output')) -cne 'host') { throw 'Mount writeback failed' }
-Assert-AccessRestored
+Assert-AccessUnchanged
 $release = & $vmia shell -v "${mount}:ro" -w /work -- /bin/sh -ec 'cat version; if echo unwanted > input; then exit 1; fi'
 if ($LASTEXITCODE -or $release -cne '3.21.3' -or (Get-Content $note) -cne 'host') { throw 'Read-only mount failed' }
-Assert-AccessRestored
+Assert-AccessUnchanged
 & $vmia run --root (Join-Path $PSScriptRoot 'counter.pack') -v $mount -w /work /usr/bin/guest-links
 if ($LASTEXITCODE) { throw "Linux link semantics failed ($LASTEXITCODE)" }
-Assert-AccessRestored
+Assert-AccessUnchanged
 & $vmia shell -v $mount -- /bin/sh -c 'exit 23'
 if ($LASTEXITCODE -ne 23) { throw 'Mounted guest exit status lost' }
-Assert-AccessRestored
-Write-Output 'Read-write and read-only mounts restored access after guest exit'
+Assert-AccessUnchanged
+Write-Output 'Read-write and read-only mounts preserved permissions'
 
 $clock = [Diagnostics.Stopwatch]::StartNew()
 & $vmia shell -- /bin/busybox wget -T 10 -O /dev/null https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz
@@ -99,7 +98,7 @@ $result = & $vmia shell -v "${mount}:ro" -w /work -- git show HEAD:result.txt
 if ($LASTEXITCODE -or $result -cne 'verified') { throw 'Git readback failed' }
 $link = & $vmia shell -v "${mount}:ro" -w /work -- git ls-tree HEAD data.json
 if ($LASTEXITCODE -or $link -notmatch '^120000 blob ') { throw 'Git symlink mode lost' }
-Assert-AccessRestored
+Assert-AccessUnchanged
 Write-Output 'Python, Node and Git shared one Windows project across shell launches'
 
 # Compare complete commands on the same runner, including shell startup.
