@@ -40,7 +40,23 @@ From PowerShell in the extracted directory, run a program with the default sandb
 .\vmia.exe run --engine shadow --root .\alpine.pack /bin/busybox uname -m
 ```
 
-The expected architecture is `x86_64`. For an offline check of a development build, stage the test bundle on a Linux build host with `sh tests/release/windows_fixture.sh dist/windows-smoke`. Copy the entire directory to Windows and run `.\windows_smoke.ps1` inside it. This uses the included counter and requires no Alpine download.
+The expected architecture is `x86_64`. Start an interactive Alpine shell in the same PowerShell window.
+
+```powershell
+.\vmia.exe run -it --name demo --root .\alpine.pack /bin/sh -i
+```
+
+In a second PowerShell window in the same directory, open another shell in the running instance.
+
+```powershell
+.\vmia.exe exec -it demo /bin/sh -i
+```
+
+Try `stty size`, resize the window and run it again. Type `cat /etc/alpine-rel`, press Tab, then Enter.
+Exit the second shell first. Exiting the first shell ends the instance. Changes to the packed filesystem
+live in memory for this session.
+
+For an offline check of a development build, stage the test bundle on a Linux build host with `sh tests/release/windows_fixture.sh dist/windows-smoke`. Copy the entire directory to Windows and run `.\windows_smoke.ps1` inside it. Then run `$env:VMIA_HOME = "$PWD\state"` and `.\terminal.exe` from the same directory. The tests use the included guest programs and require no Alpine download.
 
 ---
 

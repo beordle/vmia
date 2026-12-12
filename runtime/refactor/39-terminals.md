@@ -62,7 +62,7 @@ master 那边边读边收，写一次返回 200000（`pty.c` 的 `bulk-output`�
 | --- | --- | --- |
 | Linux x86-64 | core（`KERNEL_BUILTIN_PTS`） | `tests/linux/pty.c`、`tty.c`（作业控制、busybox sh 的交互模式）都通过。宿主的终端名（`-t` 时的 stdin、`/dev/pts/N` 中 core 没有的编号）仍经 devfs 的退回到宿主。 |
 | wasm | core | 唯一的终端来源。 |
-| Windows x64、ARM64 | core | 挂载表由 core 建（`core/fs/mount_plan.h`），`KERNEL_BUILTIN_PTS` 在每个宿主上都开着。只编译过：本机没有 wine，S、N、M 没跑。 |
+| Windows x64、ARM64 | core | 挂载表由 core 建（`core/fs/mount_plan.h`），`KERNEL_BUILTIN_PTS` 在每个宿主上都开着。x64 用原生 ConPTY 测试 run 和 exec，ARM64 仅交叉编译。 |
 | macOS | core | 同上；core 没有的名字仍退回 `darwin_devices_ops`（根的 `dev/` 和实例的终端）。只编译过。 |
 
 原生 worker 用 core 的伪终端，而不是宿主的，理由是第 1 节的三条：同一份语义，guest 的进程组
@@ -229,3 +229,8 @@ Windows 的 exec 客户端可以来自另一个控制台。terminal.c 将控制�
 只交给 worker 可复制的管道。exec -t 的输入管道按顺序传递按键和窗口大小：
 三个 16 位字段分别为字节数、列数、行数。字节数为零表示调整大小，否则随后是
 最多 1024 字节的输入。输出管道是字节流。普通 exec 和 run 不用这层封装。
+
+当进程已经进入 kernel_ptable_begin_exit，信号入队仍报告成功，但不再投递。
+这样在退出清理时关闭 PTY master 不会让 SIGHUP 替换进程的退出状态。正常运行的
+会话首进程仍接收挂断信号。test_process_table.c 同时检查两条路径，原生 Windows
+预检检查 run 和 exec 返回 0、Alpine 交互式 shell 执行 exit 37 后返回 37。

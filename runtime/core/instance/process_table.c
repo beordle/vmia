@@ -3760,7 +3760,9 @@ int kernel_ptable_queue_signal(KernelProcessTable *table, int32_t pid, int32_t t
     KernelPidRecord *process = live_process(records, pid);
     int64_t host = process && !(process->flags & KERNEL_PID_HOST_GONE) ? process->host : 0;
     int error = process ? 0 : -LINUX_ESRCH;
-    if (process && process->state == KERNEL_PID_ZOMBIE) error = 1; // as if it arrived and was dropped
+    // begin_exit stops delivery before file teardown. A PTY closing here can
+    // send the session leader SIGHUP while its wait status is already decided.
+    if (process && (process->exiting || process->state == KERNEL_PID_ZOMBIE)) error = 1;
     KernelQueuedSignals *list = process ? &records->queued_lists[process - records->records] : NULL;
     // As Linux's prepare_signal decides as a signal is sent: a SIGCONT discards the stops still
     // on their way. A stop keeps the SIGCONTs before it: a SIGCONT continues the process as it

@@ -103,11 +103,12 @@ The only environment variable vmia reads for itself is `VMIA_HOME`, its state di
 the sockets of named instances and the translations kept between runs.
 
 `vmia ps` lists the running instances that have a name, and `vmia stop NAME` ends one.
-`vmia exec [-i] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
+`vmia exec [-i] [-t] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
 named instance: it has no parent there and a session of its own, its
 environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
-`-i`, and its exit status is vmia's. `-t` is not there yet; on Windows it has run under wine
-only, and on macOS it is compiled only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, images (but the
+`-i` or `-t`, and its exit status is vmia's. Use `exec -it` for an interactive terminal.
+The Windows x64 preflight drives `run -it` and `exec -it` from independent ConPTY sessions
+(`runtime/refactor/39-terminals.md`). On Linux, images (but the
 default environment's) are not there yet: vmia says so and exits.
 
 `vmia run -d` returns once the first process is about to run its program, printing the instance's

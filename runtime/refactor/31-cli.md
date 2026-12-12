@@ -183,7 +183,7 @@ worker/         组装一个 guest 进程；不解析命令行
 ### 5.1 `vmia exec`
 
 ```
-vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAME PROGRAM [ARG...]
+vmia exec [-i] [-t] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAME PROGRAM [ARG...]
 ```
 
 **协议**（`core/instance/control.h`，与宿主无关）。客户端发 `exec` 这一行，然后一个 `CONTROL_REQUEST` 帧：参数、环境、可选的工作目录和用户（`ControlExec`，`kernel_control_exec_encode`；上限 `CONTROL_REQUEST_BYTES`、`CONTROL_EXEC_STRINGS`，解码对每个字节都做检查）。三个标准流不在帧里：它们是宿主的句柄，随帧由传输带过去（Linux 是帧头上的 `SCM_RIGHTS`；Windows 是 `exec` 这一行之后、帧之前的三个句柄值，各八字节，是它们在客户端进程里的值，由读这一行的启动器从客户端复制进 worker，见下表）。答复只有两种：没有进程起来时是 `CONTROL_FAILED`（为什么，文本）；起来了就什么都不答，直到它结束时一个 `CONTROL_EXITED`：四字节，Linux 的 wait status。客户端用 `kernel_control_exec_wait` 等，用 `kernel_control_shell_status` 换成 shell 的 `$?`（`exit 7` 是 7，被 SIGKILL 是 137）。实例先于进程结束时客户端读到连接关闭，报"the instance ended before the process did"并以 125 返回。
@@ -192,7 +192,9 @@ vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAM
 
 **环境是调用者的，不是实例的。** 默认四个变量加 `-e`、`--env-host`，与 `vmia run` 完全一样（`run_spec_environment`），由宿主的 `instance_exec` 组装（Windows 的环境是 UTF-16，所以不在 `cli/`）。不取实例的环境（实例的第一个进程的环境在 guest 里会变），给一个可预期的环境更好。`-w` 缺省是 `/`，`--user` 缺省是实例启动时的身份（`kernel_cred_initial`）。
 
-**标准流。** 不带 `-i` 时标准输入是 `/dev/null`，带 `-i` 是调用者的；标准输出和标准错误总是调用者的。三个句柄在新进程里是普通的宿主文件（`host_file_open`），与 `vmia run` 的第一个进程相同。`-t`（给新进程一个终端）还没有：它需要一个 pty 由客户端转发，报"not available yet"。
+**标准流。** 普通 exec 默认从空设备读，`-i` 接入调用者的标准输入。
+`exec -it` 使用独立的 core 伪终端。Windows 的客户端持有实际控制台，通过管道转发
+按键、窗口尺寸和输出，详见 39-terminals.md。
 
 **每个宿主的原语。** 协议、预留 pid、打开程序都在 core；宿主只负责"在实例里 fork 出一个能跑 guest 的进程，并在它结束时把 wait status 交回客户端"：
 
@@ -261,7 +263,7 @@ $VMIA_HOME/
 **第 2 步的后一半还没做：**
 
 - 快照仍由第一个进程自己拍，所以仍只对单进程实例成立。多进程快照是 broker 经成员通道让各 worker 冻结并交出状态（[13-broker.md](13-broker.md) 第 11 节），端点已经在 broker，客户端和协议不用再变。
-- `vmia rm`。`-d` 后来在三个宿主上实现了（5.2）。`vmia exec` 在 Linux 上已实现（5.1）：第一个进程收下请求，由 zygote fork，标准流经控制通道用 `SCM_RIGHTS` 传进去；Windows 后来也实现了（第 3 步）；`-t` 还没有。
+- `vmia rm`。`-d` 后来在三个宿主上实现了（5.2）。`vmia exec` 在 Linux 上已实现（5.1）：第一个进程收下请求，由 zygote fork，标准流经控制通道用 `SCM_RIGHTS` 传进去；Windows 后来也实现了（第 3 步）。
 - `core/` 不再读环境：`core/trace.c` 的 `ELFRUN_TRACE` 回退已删除，`linux_trace_parse` 只解析给它的文本。读环境的地方都列在 `tools/environment_known.txt`，`check_layout.sh` 检查（第 3 节）；macOS 的那些行在第 4 步删掉。
 - macOS 的 worker 不再从环境读调试开关：起初由启动器把 `ELFRUN_SHADOW_*`、`ELFRUN_GDB`、`ELFRUN_WINDOW*` 换成 worker 命令行上的 `--debug=`，第 4 步之后经启动记录（`WorkerStart`，第 3 节）。原来做这件事的 `worker/unmigrated_debug.h` 已删除。
 - 其余设计文档里凡是写 Linux、Windows worker 的 `ELFRUN_*` 变量和旧选项的地方，按第 3 节的表读；各篇在下次改到它们时更新。

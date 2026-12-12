@@ -656,6 +656,22 @@ static void check_terminal_signals(void) {
     CHECK_EQ(sent.hosts[0], 902);
     CHECK_EQ(sent.signals[0], 1);
     CHECK_EQ(kernel_ptable_job(&table, foreground, JOB_TTY_CURRENT, 0, 0, 0, &value), -LINUX_ENXIO);
+    // Closing the PTY master signals a live leader, but must not replace the
+    // exit status when it is the leader itself tearing down its files.
+    for (int exiting = 0; exiting <= 1; ++exiting) {
+        uint32_t terminal = 10 + exiting;
+        leader = session_with_job(&table, terminal, &foreground);
+        if (exiting) kernel_ptable_begin_exit(&table, leader);
+        sent.count = 0;
+        kernel_ptable_hangup_session(&table, terminal);
+        CHECK_EQ(sent.count, exiting ? 0u : 2u);
+        if (!exiting) {
+            CHECK_EQ(sent.pids[0], leader);
+            CHECK_EQ(sent.signals[0], 1);
+            CHECK_EQ(sent.signals[1], 18);
+        }
+        CHECK_EQ(kernel_ptable_job(&table, foreground, JOB_TTY_CURRENT, 0, 0, 0, &value), -LINUX_ENXIO);
+    }
     // A parent that ends orphans its child's group, in which a process is stopped: SIGHUP and
     // SIGCONT. One that is not stopped gets nothing.
     int32_t session = fork_of(&table, 1);

@@ -36,12 +36,11 @@ static int client(wchar_t *command) {
     if (WaitForSingleObject(child.hProcess, 90000) != WAIT_OBJECT_0 ||
         !GetExitCodeProcess(child.hProcess, &status)) fail("wait for vmia");
     if (!GetConsoleMode(in, &after_in) || !GetConsoleMode(out, &after_out) ||
-        before_in != after_in || before_out != after_out || in_cp != GetConsoleCP() || out_cp != GetConsoleOutputCP())
-        {
-            fprintf(stderr, "console changed in=%lx/%lx out=%lx/%lx cp=%u/%u -> %u/%u status=%lu\n",
-                    before_in, after_in, before_out, after_out, in_cp, out_cp, GetConsoleCP(), GetConsoleOutputCP(), status);
-            return 1;
-        }
+        before_in != after_in || before_out != after_out || in_cp != GetConsoleCP() || out_cp != GetConsoleOutputCP()) {
+        fprintf(stderr, "console changed in=%lx/%lx out=%lx/%lx cp=%u/%u -> %u/%u status=%lu\n",
+                before_in, after_in, before_out, after_out, in_cp, out_cp, GetConsoleCP(), GetConsoleOutputCP(), status);
+        return 1;
+    }
     return (int)status;
 }
 
@@ -117,17 +116,17 @@ static void exercise(Session *s) {
     expect(s, "RESIZED=103x33");
 }
 
-static int finish(Session *s) {
+static int finish(Session *s, DWORD expected) {
     DWORD status;
     if (WaitForSingleObject(s->process, 10000) != WAIT_OBJECT_0 ||
         !GetExitCodeProcess(s->process, &status)) fail("guest exit");
     printf("terminal client exited with %lu (0x%lx)\n", status, status);
-    if (status) fprintf(stderr, "terminal output [%s]\n", s->seen);
+    if (status != expected) fprintf(stderr, "terminal output [%s]\n", s->seen);
     CloseHandle(s->process);
     CloseHandle(s->input);
     CloseHandle(s->output);
     ClosePseudoConsole(s->console);
-    return status != 0;
+    return status != expected;
 }
 
 int main(int argc, char **argv) {
@@ -146,8 +145,8 @@ int main(int argc, char **argv) {
         expect(&sh, "VMIA_READY");
         send_keys(&sh, "cat /etc/alpine-rel\t\r");
         expect(&sh, "3.21.3");
-        send_keys(&sh, "exit\r");
-        if (finish(&sh)) return 1;
+        send_keys(&sh, "exit 37\r");
+        if (finish(&sh, 37)) return 1;
         puts("Alpine interactive shell and filename completion passed");
         return 0;
     }
@@ -161,10 +160,10 @@ int main(int argc, char **argv) {
     exercise(&exec);
     send_keys(&exec, "q");
     expect(&exec, "TTY_DONE");
-    int failed = finish(&exec);
+    int failed = finish(&exec, 0);
     send_keys(&run, "q");
     expect(&run, "TTY_DONE");
-    if (finish(&run) || failed) return 1;
+    if (finish(&run, 0) || failed) return 1;
     puts("ConPTY passed");
     return 0;
 }
