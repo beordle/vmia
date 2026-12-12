@@ -73,6 +73,12 @@ xcrun clang -O2 -Wall -Wextra -Werror -bundle -arch arm64 -arch arm64e \
     -o "$camera_bundle/Contents/MacOS/VMIACamera"
 codesign --force --sign - "$camera_bundle"
 if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+    xcrun --sdk iphonesimulator clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib \
+        -target arm64-apple-ios18.0-simulator -I "$source_dir" \
+        -install_name "@rpath/VMIASimMetal.dylib" "$(runtime_sources "$source_dir" guest-metal)" \
+        -framework Foundation -framework Metal -framework IOSurface -framework IOKit \
+        -o "$build_dir/VMIASimMetal.dylib"
+    codesign --force --sign - "$build_dir/VMIASimMetal.dylib"
     sfb_framework="$build_dir/VMIASimFramebuffer.framework"
     mkdir -p "$sfb_framework"
     xcrun --sdk iphonesimulator clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib \

@@ -8666,7 +8666,11 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
     if (id != DARWIN_IO_CONNECT_METHOD)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
     DarwinIOMethod request;
-    if (!darwin_iokit_method(args, arg_size, &request) || request.output_scalars > 16 || request.output_size > 1024)
+    uint64_t output_address, output_capacity;
+    if (!darwin_iokit_method_output(args, arg_size, &request, &output_address, &output_capacity) ||
+        request.output_size > 1024 ||
+        (output_capacity && (request.selector != VMIA_GPU_OP_GET_LIBRARY_FUNCTIONS ||
+                             output_capacity > 65536 || output_address > UINT64_MAX - output_capacity)))
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
     uint64_t in_scalars[16] = {0};
     for (uint32_t i = 0; i < request.scalar_count && i < 16; ++i)
@@ -8674,7 +8678,12 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
     uint64_t out_scalars[16] = {0};
     uint32_t out_scalar_count = request.output_scalars;
     uint8_t out_struct[1024] = {0};
-    size_t out_struct_size = request.output_size;
+    // Function names can exceed the inline MIG reply. Stage them outside
+    // guest memory and copy only the bytes actually returned by Metal.
+    size_t out_struct_size = output_capacity ? (size_t)output_capacity : request.output_size;
+    uint8_t *output = output_capacity ? malloc(out_struct_size) : out_struct;
+    if (!output)
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_MEMORY, NULL, 0);
     DarwinGpuResolveCtx rctx = {.task = task, .darwin = darwin};
     KernelGpuResolveOps rops = {
         .ctx = &rctx,
@@ -8689,7 +8698,18 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
                                   in_scalars, request.scalar_count,
                                   request.input, request.input_size,
                                   out_scalars, &out_scalar_count,
-                                  out_struct, &out_struct_size);
+                                  output, &out_struct_size);
+    uint64_t written = 0;
+    if (output_capacity) {
+        if (!err && (out_struct_size > output_capacity ||
+                     (out_struct_size && guest_copy_out(memory, output_address, output, out_struct_size)))) {
+            free(output);
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+        }
+        free(output);
+        written = out_struct_size;
+        out_struct_size = 0;
+    }
     if (err)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
     uint8_t body[1280] = {0};
@@ -8700,7 +8720,9 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
     memcpy(body + offset, &out_scalar_count, 4);
     offset += 4;
     if (out_scalar_count) memcpy(body + offset, out_scalars, (size_t)out_scalar_count * sizeof(uint64_t));
-    offset += (size_t)out_scalar_count * sizeof(uint64_t) + 8;
+    offset += (size_t)out_scalar_count * sizeof(uint64_t);
+    memcpy(body + offset, &written, sizeof(written));
+    offset += sizeof(written);
     return darwin_iokit_reply(memory, address, capacity, header, 0, body, offset);
 }
 

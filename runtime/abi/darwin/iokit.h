@@ -128,6 +128,9 @@ _Static_assert(sizeof(DarwinSurfaceInfo) == DARWIN_SURFACE_INFO_SIZE, "Darwin IO
 
 int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match, int flat_properties);
 int darwin_iokit_method(const uint8_t *bytes, size_t size, DarwinIOMethod *method);
+// Only clients that implement a guest copy-out may opt into out-of-line output.
+int darwin_iokit_method_output(const uint8_t *bytes, size_t size, DarwinIOMethod *method,
+                               uint64_t *address, uint64_t *capacity);
 uint32_t darwin_iokit_framebuffer_swap(const uint8_t *bytes, size_t size, uint32_t swap, uint32_t *surface);
 uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t page, DarwinSurfaceLayout *out);
 size_t darwin_iokit_properties(uint8_t *bytes, size_t capacity, const DarwinIOProperty *properties,

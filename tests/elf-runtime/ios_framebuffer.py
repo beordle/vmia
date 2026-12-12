@@ -10,7 +10,30 @@ import time
 import uuid
 
 
-def check(vm, work, cache=None):
+def check_metal(vm, work, runtime, child, env):
+    if not child["SIMULATOR_RUNTIME_VERSION"].startswith("26."):
+        print("SKIP iOS Metal: CoreUI fixture targets iOS 26")
+        return
+    client = work / "ios-metal"
+    source = Path(__file__).with_name("fixtures") / "ios_metal.m"
+    subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-O2", "-Wall", "-Wextra",
+                    "-Werror", "-fobjc-arc", "-target", "arm64-apple-ios18.0-simulator", source,
+                    "-framework", "Foundation", "-framework", "Metal", "-framework", "UIKit", "-framework", "CoreImage",
+                    "-framework", "CoreGraphics", "-o", client], check=True)
+    # This client needs neither a viewer nor a named snapshot instance.
+    args = [vm, "run", "--engine", "shadow", "--root", "/:ro", "-v", f"{work}:{work}",
+            "-v", f"{runtime}:/vmia-ios:ro", "-v", f"{vm.parent}:/vmia-ios/VMIA:ro", "--egress", "deny", "--sandbox", "none"]
+    for key, value in child.items():
+        if isinstance(value, str):
+            args.extend(["-e", f"{key}={value}"])
+    # Compile Core Image kernels from source. Function stitching is not yet
+    # implemented by VMIAMetal. Keep this selection local to the test.
+    args.extend(["-e", "XPC_NULL_BOOTSTRAP=1", "-e", "IOSURFACE_REMOTE_EMULATED=1",
+                 "-e", "CI_ENABLE_METAL_DAG=0", client, vm.parent / "VMIASimMetal.dylib"])
+    subprocess.run(args, env=dict(env, VMIA_DARWIN_HOST_GPU="0"), check=True, timeout=240)
+
+
+def check(vm, work, cache=None, metal_only=False):
     env = dict(os.environ, VMIA_HOME=str(work))
     udid = str(uuid.uuid4()).upper()
     # Let boot-ios discover the installed runtime and generate its plists. --debug
@@ -42,6 +65,9 @@ def check(vm, work, cache=None):
         home = Path(bootstrap[key]["CFFIXED_USER_HOME"])
         assert str(home) == bootstrap[key]["HOME"] and home == data / "var/mobile"
         assert (home / "Library/Caches").is_dir()
+    if metal_only:
+        check_metal(vm, work, runtime, bootstrap["Child"], env)
+        return
     if os.stat("/dev/console").st_uid != os.getuid():
         print("SKIP iOS presentation: no logged-in desktop for this user")
         return
@@ -189,10 +215,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("vmia", type=Path)
     parser.add_argument("--cache", type=Path, help="use this boot-ios simulator cache directory")
+    parser.add_argument("--metal-only", action="store_true", help="test CoreUI rendering without starting a viewer")
     args = parser.parse_args()
     binary = args.vmia.resolve()
     if not (binary.parent / "VMIASurfaceRemote").is_file():
         print("SKIP iOS framebuffer: Simulator companions were not built")
     else:
         with tempfile.TemporaryDirectory(prefix="vmia-fb-", dir="/private/tmp") as directory:
-            check(binary, Path(directory), args.cache.resolve() if args.cache else None)
+            check(binary, Path(directory), args.cache.resolve() if args.cache else None, args.metal_only)

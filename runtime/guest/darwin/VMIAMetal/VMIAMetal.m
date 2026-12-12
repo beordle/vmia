@@ -1,6 +1,15 @@
 #import <Foundation/Foundation.h>
+#if TARGET_OS_SIMULATOR
+#import <IOSurface/IOSurfaceRef.h>
+#include "../sim_screen.h"
+#include <dlfcn.h>
+extern kern_return_t IORegistryEntryGetRegistryEntryID(io_object_t, uint64_t *);
+extern kern_return_t IOConnectCallScalarMethod(io_connect_t, uint32_t, const uint64_t *, uint32_t, uint64_t *, uint32_t *);
+extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const void *, size_t, void *, size_t *);
+#else
 #import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurface.h>
+#endif
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -496,13 +505,17 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 - (id<MTLResource>)rootResource { return _buffer ? (id<MTLResource>)_buffer : (id<MTLResource>)_parentTexture; }
 - (id<MTLTexture>)remoteStorageTexture { return nil; }
 - (id<MTLTexture>)newRemoteTextureViewForDevice:(id<MTLDevice>)device { (void)device; return nil; }
+#if !TARGET_OS_SIMULATOR
 - (MTLSharedTextureHandle *)newSharedTextureHandle { return nil; }
+#endif
 - (MTLTextureSwizzleChannels)swizzle { return _desc ? _desc.swizzle : MTLTextureSwizzleChannelsDefault; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 - (MTLResourceID)gpuResourceID { return (MTLResourceID){(uint64_t)_handle}; }
 - (BOOL)isShareable { return _surface != NULL; }
 - (BOOL)allowGPUOptimizedContents { return YES; }
+#if !TARGET_OS_SIMULATOR
 - (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
+#endif
 - (id<MTLTexture>)createViewWithFormat:(MTLPixelFormat)pixelFormat type:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange swizzle:(const MTLTextureSwizzleChannels *)swizzle {
     if (!_device || !_device->_connect || !_handle) return (id<MTLTexture>)self;
     VmiaGpuTextureDesc td = {
@@ -555,11 +568,13 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange swizzle:(MTLTextureSwizzleChannels)swizzle {
     return [self createViewWithFormat:pixelFormat type:textureType levels:levelRange slices:sliceRange swizzle:&swizzle];
 }
+#if !TARGET_OS_SIMULATOR
 - (id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)desc {
     if (!desc) return (id<MTLTexture>)self;
     MTLTextureSwizzleChannels sw = desc.swizzle;
     return [self createViewWithFormat:desc.pixelFormat type:desc.textureType levels:desc.levelRange slices:desc.sliceRange swizzle:&sw];
 }
+#endif
 - (void)getBytes:(void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
     if (!pixelBytes || !region.size.width || !region.size.height) return;
     if (!_surface && _handle && _device && _device->_connect) {
@@ -1646,7 +1661,11 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __nonnull [__nonnull])r count:(NSUInteger)c afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
     (void)r; (void)c;
-    [self memoryBarrierWithScope:(MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets | MTLBarrierScopeBuffers) afterStages:a beforeStages:b];
+    MTLBarrierScope scope = MTLBarrierScopeTextures | MTLBarrierScopeBuffers;
+#if !TARGET_OS_SIMULATOR
+    scope |= MTLBarrierScopeRenderTargets;
+#endif
+    [self memoryBarrierWithScope:scope afterStages:a beforeStages:b];
 }
 - (void)textureBarrier {
     VmiaGpuCmdBarrier cmd = {{VMIA_GPU_CMD_MEMORY_BARRIER, sizeof(cmd)}, 0, 0, 0, 0};
@@ -2317,14 +2336,14 @@ static void vmia_adopt_protocol(const char *className, const char *protocolName)
     self = [super init];
     if (!self) return nil;
     _acceleratorPort = port;
-    _connect = IO_OBJECT_NULL;
+    _connect = MACH_PORT_NULL;
     kern_return_t kr = IOServiceOpen(port, mach_task_self(), 0, &_connect);
     if (kr != KERN_SUCCESS || !_connect) return nil;
     size_t capsSize = sizeof(_caps);
     kr = IOConnectCallStructMethod(_connect, VMIA_GPU_OP_GET_CAPS, NULL, 0, &_caps, &capsSize);
     if (kr != KERN_SUCCESS || _caps.protocol_version != VMIA_GPU_PROTOCOL_VERSION) {
         IOServiceClose(_connect);
-        _connect = IO_OBJECT_NULL;
+        _connect = MACH_PORT_NULL;
         return nil;
     }
     _caps.name[sizeof(_caps.name) - 1] = '\0';
@@ -2349,6 +2368,9 @@ static void vmia_adopt_protocol(const char *className, const char *protocolName)
 
 - (void)dealloc {
     if (_connect) IOServiceClose(_connect);
+#if TARGET_OS_SIMULATOR
+    if (_acceleratorPort) IOObjectRelease(_acceleratorPort);
+#endif
 }
 
 - (void)destroyHandle:(uint32_t)handle {
@@ -3022,7 +3044,9 @@ static void vmia_adopt_protocol(const char *className, const char *protocolName)
 - (uint64_t)sharedMemorySize { return [self recommendedMaxWorkingSetSize]; }
 - (uint64_t)dedicatedMemorySize { return 0; }
 - (uint64_t)maxTransferRate { return 0; }
+#if !TARGET_OS_SIMULATOR
 - (MTLDeviceLocation)location { return MTLDeviceLocationBuiltIn; }
+#endif
 - (NSUInteger)locationNumber { return 0; }
 - (uint64_t)peerGroupID { return 0; }
 - (uint32_t)peerIndex { return 0; }
@@ -3317,3 +3341,23 @@ static void vmia_adopt_protocol(const char *className, const char *protocolName)
 
 @end
 #pragma clang diagnostic pop
+
+#if TARGET_OS_SIMULATOR
+// Called explicitly by Simulator clients before creating any CIContext.
+// Preserve an existing device. Only register the VMIA virtual service.
+int vmia_sim_metal_register(void) {
+    @synchronized ([VMIAMetalDevice class]) {
+        id<MTLDevice> current = MTLCreateSystemDefaultDevice();
+        if (current) return [current isKindOfClass:[VMIAMetalDevice class]];
+        void (*add)(id<MTLDevice>) = dlsym(RTLD_DEFAULT, "MTLAddDevice");
+        if (!add) return 0;
+        CFMutableDictionaryRef match = IOServiceMatching("IOAccelVMIA");
+        io_service_t port = match ? IOServiceGetMatchingService(MACH_PORT_NULL, match) : MACH_PORT_NULL;
+        if (!port) return 0;
+        VMIAMetalDevice *device = [[VMIAMetalDevice alloc] initWithAcceleratorPort:port];
+        if (!device) return 0;
+        add(device);
+        return MTLCreateSystemDefaultDevice() == device;
+    }
+}
+#endif

@@ -56,6 +56,7 @@ typedef struct InstanceJobs {
     KernelPidTable *records;
     KernelProcessTable table;
     int events;
+    int gpu_channel; // borrowed from the private supervisor, zero for a local service
     int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
     KernelBrokerHolds *holds;
     InstanceExitWatch *exit_watches;
