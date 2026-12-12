@@ -7,7 +7,7 @@ import unittest
 from ios_navigation import check, measure
 
 
-def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False):
+def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False, search=False):
     # Minimal BMP with marks in the title and label regions. No Apple assets
     # or simulator installation required. Coordinates are viewer pixels.
     pixels = bytearray(b"\xff" * (1280 * 720 * 3))
@@ -38,6 +38,10 @@ def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False
             mark(500, y - 11, 23, 23, 222)
             if icons:
                 mark(504, y - 6, 12, 12, 64)
+    if search:
+        mark(515, 670, 5, 8, 150)
+        mark(540, 671, 20, 5, 150)
+        mark(752, 670, 6, 6, 150)
     return measure(header + pixels, "fixture")
 
 
@@ -73,6 +77,19 @@ class SettingsNavigationTest(unittest.TestCase):
             self.compare(require_back_button=True)
         self.assertIn("open 2: blank back button", str(result.exception))
         self.assertIn("back 2: expected Settings, observed General", str(result.exception))
+
+    def test_search_dismissal_does_not_count_as_return(self):
+        self.frames[3] = frame(True, search=True, bottom_up=True)
+        self.frames[4] = self.general
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaisesRegex(
+                ValueError, "back 2: expected Settings, observed General"):
+            check(self.frames)
+        self.assertIn("open 2: Search is visible over General", output.getvalue())
+        self.assertIn("back 2: Search disappeared but General remained", output.getvalue())
+        self.assertNotIn("open 1: Search", output.getvalue())
+        self.frames[4] = self.root
+        self.compare()
 
     def test_reversed_references(self):
         with self.assertRaisesRegex(ValueError, "start: expected Settings"):

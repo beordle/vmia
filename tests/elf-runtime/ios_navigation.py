@@ -20,6 +20,7 @@ class Frame:
     page: str
     missing: list
     back_detail: bool
+    search_visible: bool
 
 
 def capture(png, bmp):
@@ -71,7 +72,14 @@ def measure(data, name):
     pixels = patch(482, 65, 315, 25)[1::3] + patch(534, 154, 263, 481)[1::3]
     if sum(v > 225 for v in pixels) < len(pixels) * 0.8 or sum(v < 100 for v in pixels) < 500:
         page = "unknown"
-    return Frame(bytes(pixels), page, missing, detail(485, 26, 37, 30))
+    # Search can remain over General after the second push. Check the
+    # label and both glyphs independently of the title and list identity.
+    def search_ink(*region):
+        return sum(v < 190 for v in patch(*region)[1::3])
+
+    search = (search_ink(536, 670, 48, 13) >= 70 and search_ink(514, 670, 17, 14) >= 20
+              and search_ink(750, 668, 15, 17) >= 25)
+    return Frame(bytes(pixels), page, missing, detail(485, 26, 37, 30), search)
 
 
 def difference(a, b):
@@ -102,6 +110,11 @@ def check(frames, require_icons=False, require_back_button=False):
             print("  back button area lacks detail")
             if require_back_button:
                 failures.append(f"{step}: blank back button area")
+    for number, opened, returned in ((1, general, back), (2, general2, back2)):
+        if opened.page == "General" and opened.search_visible:
+            print(f"open {number}: Search is visible over General")
+            if returned.page == "General" and not returned.search_visible:
+                print(f"back {number}: Search disappeared but General remained")
     if separation < 3000:
         failures.append("first open did not produce a distinct General page")
     if failures:
