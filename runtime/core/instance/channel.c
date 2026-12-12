@@ -106,11 +106,11 @@ static uint32_t handle_of(const KernelChannels *channels, const KernelChannel *c
 
 // At most one wake-up for each process a change concerns, sent once the lock is released.
 typedef struct {
-    KernelPidNotice notices[256];
+    KernelPidNotice notices[512];
     unsigned count;
     uint32_t listened; // the channel this process's listener is told of, or 0
     int space_changed;
-    uint32_t send_once[64]; // Darwin SEND_ONCE reply channels to notify after unlock
+    uint32_t send_once[1024]; // Darwin SEND_ONCE reply channels to notify after unlock
     unsigned send_once_count;
 } Wakeups;
 
