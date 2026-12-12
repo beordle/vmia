@@ -46,6 +46,7 @@ typedef struct {
     void *rootfs;
     const char *rootfs_url; // optional http(s):// URL for remote ELFROOT3 rootfs pack
     int rootfs_writable, pinned_pack;
+    char pack_hash[65];
     void *rootfs_upper; // the overlay's upper layer in place of a tmpfs, or NULL
     WindowsHostMount host[WINDOWS_WORKER_MOUNTS];
     size_t host_count;

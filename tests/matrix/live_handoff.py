@@ -72,6 +72,7 @@ def accept(timeout=60):
         server.settimeout(timeout)
         conn, _ = server.accept()
     with conn:
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         conn.settimeout(120)
         with context.wrap_socket(conn, server_side=True) as secured:
             with secured.makefile("rwb") as stream:
@@ -131,12 +132,19 @@ def endpoint(action):
         check(action == "receive", "unsupported request")
         mode = Path("mode").read_text()
         send(peer, (mode + "\n").encode())
+        send(peer, src.readline(32))
+        frame = peer.readline(80)
+        check(frame.startswith(b"PINNED "), "Windows pack pin failed")
+        send(dst, frame)
+        if not src.peek(1):
+            return 1
+        incoming = time.monotonic_ns()
         relay(src, peer)
         relayed = time.monotonic_ns()
         ready = peer.readline()
         print("handoff link", json.dumps({
             "connect_ms": (connected - start) // 1000000,
-            "relay_ms": (relayed - connected) // 1000000,
+            "relay_ms": (relayed - incoming) // 1000000,
             "reply_ms": (time.monotonic_ns() - relayed) // 1000000,
         }), file=sys.stderr, flush=True)
         if mode == "crash":
@@ -175,6 +183,10 @@ def serve(peer, mode):
             if peer.read(1) == b"C":
                 handoff.retire(worker)
                 send(peer, b"RETIRED\n")
+            return
+        send(worker.stdin, peer.readline(32))
+        send(peer, handoff.pinned(worker))
+        if not peer.peek(1):
             return
         relay(peer, worker.stdin)
         handoff.expect(worker.stdout, b"READY\n")
@@ -218,7 +230,6 @@ def windows():
             errors.append(str(exc))
 
     os.environ["VMIA_HOME"] = str(Path("state").absolute())
-    os.environ["VMIA_HANDOFF_PROFILE"] = "1"
     deadline = time.monotonic() + 180
     last_error = None
     while time.monotonic() < deadline:
@@ -229,6 +240,7 @@ def windows():
             time.sleep(0.2)
             continue
         deadline = time.monotonic() + 180
+        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         raw.settimeout(120)
         sock = ctx.wrap_socket(raw, server_hostname="vmia-linux")
         with sock.makefile("rb", buffering=0) as stream:

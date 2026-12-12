@@ -743,6 +743,25 @@ static int read_spec(const RunSpec *spec, Request *request) {
             return fail("--audio needs the instance's own /tmp, which %s is in the place of", mount);
     }
 
+    const char *digest = spec->standby;
+    char cut[65];
+    if (spec->handoff) {
+        // open_host grants FILE_SHARE_READ only. Pass this same handle and its
+        // digest to every worker. No snapshot path is opened before PINNED.
+        if (GetFileType(worker->rootfs) != FILE_TYPE_DISK) return fail("handoff: expected local pack");
+        worker->start.pinned_pack = true;
+        if (spec->restore) {
+            SnapshotSource target;
+            Win32SnapshotFileSource file;
+            if (win32_snapshot_source_file_init(&target, &file, worker->rootfs) ||
+                snapshot_pack_digest(&target, worker->pack_hash))
+                return fail("handoff: cannot hash pinned root pack");
+            if (digest && !strcmp(digest, "-")) {
+                if (handoff_wait_cut(worker->pack_hash, cut)) return fail("handoff: missing standby snapshot digest");
+                digest = cut;
+            }
+        }
+    }
     if (spec->restore) {
         // The snapshot has the program, its arguments, its environment and its CPU.
         worker->start.restore = true;
@@ -763,29 +782,14 @@ static int read_spec(const RunSpec *spec, Request *request) {
         worker->start.argv = spec->argv;
         worker->start.env = request->environment;
     }
-    if (spec->handoff) {
-        // open_host grants FILE_SHARE_READ only. Pass those exact handles to every worker.
-        if (GetFileType(worker->rootfs) != FILE_TYPE_DISK) return fail("handoff: expected local pack");
-        worker->start.pinned_pack = true;
-        if (spec->restore) {
-            SnapshotSource src, target;
-            Win32SnapshotFileSource s, t;
-            if (GetFileType(worker->snapshot) != FILE_TYPE_DISK ||
-                win32_snapshot_source_file_init(&src, &s, worker->snapshot) ||
-                win32_snapshot_source_file_init(&target, &t, worker->rootfs))
-                return fail("handoff: cannot pin local inputs");
-            LARGE_INTEGER start, end, frequency;
-            int profile = getenv("VMIA_HANDOFF_PROFILE") != NULL;
-            if (profile) QueryPerformanceCounter(&start);
-            const char *why = snapshot_handoff_check(&src, &target, spec->root.read_only, spec->standby);
-            if (profile) {
-                QueryPerformanceCounter(&end);
-                QueryPerformanceFrequency(&frequency);
-                fprintf(stderr, "handoff check {\"check_ms\":%.2f}\n",
-                        (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart);
-            }
-            if (why) return fail("handoff: %s", why);
-        }
+    if (spec->handoff && spec->restore) {
+        SnapshotSource src;
+        Win32SnapshotFileSource file;
+        if (GetFileType(worker->snapshot) != FILE_TYPE_DISK ||
+            win32_snapshot_source_file_init(&src, &file, worker->snapshot))
+            return fail("handoff: cannot pin local snapshot");
+        const char *why = snapshot_handoff_check(&src, worker->pack_hash, spec->root.read_only, digest);
+        if (why) return fail("handoff: %s", why);
     }
     if (spec->name) {
         char message[CONTROL_MESSAGE_BYTES];

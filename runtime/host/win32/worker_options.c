@@ -17,7 +17,7 @@ enum {
 enum { MOUNT_READ_ONLY = 1, MOUNT_IMMUTABLE = 2, MOUNT_BROKERED = 4, MOUNT_PROJECT = 8 };
 enum { HANDLE_ROOTFS, HANDLE_ROOTFS_UPPER, HANDLE_INSTANCE, HANDLE_SNAPSHOT, HANDLE_CONTROL, HANDLE_READY, HANDLE_COUNT };
 
-static const char MAGIC[] = "VMIAWOPB"; // the header holds its 8 characters, not the NUL
+static const char MAGIC[] = "VMIAWOPC"; // the header holds its 8 characters, not the NUL
 
 typedef struct {
     char magic[8];
@@ -29,6 +29,7 @@ typedef struct {
     uint32_t flags;
     uint32_t mount_count;
     uint32_t snapshot_index;
+    char pack_hash[65];
 } Header;
 
 char *windows_utf8_from_wide(const wchar_t *text) {
@@ -105,6 +106,7 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
                                         (mount->brokered ? MOUNT_BROKERED : 0) | (mount->project ? MOUNT_PROJECT : 0);
         }
         memcpy(header.magic, MAGIC, sizeof(header.magic));
+        memcpy(header.pack_hash, options->pack_hash, sizeof(header.pack_hash));
         memcpy(view, &header, sizeof(header));
         unsigned char *cursor = view + sizeof(header);
         if (options->broker) cursor = put_string(cursor, options->broker);
@@ -171,6 +173,13 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
         .ready = handle_from(header.handles[HANDLE_READY]),
         .storage = text,
     };
+    if (start.pinned_pack && start.restore) {
+        memcpy(options->pack_hash, header.pack_hash, 64);
+        if (strspn(options->pack_hash, "0123456789abcdef") != 64) {
+            windows_worker_options_free(options);
+            return ERROR_INVALID_DATA;
+        }
+    }
     for (size_t index = 0; index < header.mount_count; ++index)
         options->mounts[index] = (WindowsWorkerMount){
             .guest_path = mount_paths[index],

@@ -36,6 +36,7 @@ const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWork
     int has_pack = mounts->rootfs != NULL || mounts->rootfs_url != NULL;
     mounts->rootfs_upper = has_pack && options->rootfs_upper != INVALID_HANDLE_VALUE ? options->rootfs_upper : NULL;
     mounts->pinned_pack = options->start.pinned_pack;
+    memcpy(mounts->pack_hash, options->pack_hash, sizeof(mounts->pack_hash));
     mounts->rootfs_writable = has_pack && (options->rootfs_writable || mounts->rootfs_upper);
     const char *failure = NULL;
     for (size_t index = 0; !failure && index < options->mount_count; ++index) {
@@ -97,6 +98,10 @@ static int open_pack(WindowsMounts *mounts, KernelFsLayer *layer) {
     }
     // Kept open for as long as the worker runs, as the view is.
     mounts->image.pinned = mounts->pinned_pack;
+    if (mounts->image.pinned && mounts->pack_hash[0]) {
+        memcpy(mounts->image.snapshot_identity, mounts->pack_hash, sizeof(mounts->pack_hash));
+        mounts->image.has_snapshot_identity = 1;
+    }
     if (views) mounts->image.host_file = (int64_t)(uintptr_t)section;
     *layer = (KernelFsLayer){kernel_indexfs_ops_of(&mounts->image.index), &mounts->image.index,
                              kernel_imagefs_root(&mounts->image)};

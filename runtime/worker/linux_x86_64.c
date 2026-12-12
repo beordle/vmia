@@ -324,6 +324,7 @@ static struct {
     DirFs root;
     KernelIndexFs root_index;
     int pack;
+    char pack_hash[65];
     void *pack_bytes;
     size_t pack_size;
     SnapshotHttpImageFs http_image;
@@ -1662,6 +1663,10 @@ static KernelFsLayer open_pack(const char *path) {
     if (worker.pack_bytes == MAP_FAILED) fail_setting("--root", "cannot map the rootfs pack");
     if (kernel_imagefs_init(&worker.image, worker.pack_bytes, worker.pack_size)) fail_setting("--root", "not a rootfs pack");
     worker.image.pinned = worker.spec->handoff;
+    if (worker.image.pinned && worker.pack_hash[0]) {
+        memcpy(worker.image.snapshot_identity, worker.pack_hash, sizeof(worker.pack_hash));
+        worker.image.has_snapshot_identity = 1;
+    }
     worker.image.host_file = worker.pack;
     return (KernelFsLayer){kernel_indexfs_ops_of(&worker.image.index), &worker.image.index, kernel_imagefs_root(&worker.image)};
 }
@@ -2823,7 +2828,7 @@ int instance_run(const RunSpec *spec) {
     worker.spec = spec;
     if (spec->handoff) {
         const char *why = posix_handoff_open(spec->root.host, spec->restore, spec->root.read_only, spec->standby,
-                                             &worker.pack, &worker.restore_fd);
+                                             &worker.pack, &worker.restore_fd, worker.pack_hash);
         if (why) fail_setting("--handoff", why);
     }
     linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));

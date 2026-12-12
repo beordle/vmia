@@ -29,15 +29,18 @@ def exercise(root, vmia, pack, rounds, remote, cpu):
     tool = [sys.executable, str(TOOLS / "handoff.py")]
     store = root / "ledger"
     base = ["--store", store, "--vmia", vmia, "--root", pack]
-    env = dict(os.environ, VMIA_HOME=str(root / "home"), VMIA_HANDOFF_PROFILE="1")
+    env = dict(os.environ, VMIA_HOME=str(root / "home"))
     endpoint = root / "endpoint"
     if remote:
         command = 'exec ' + shlex.join([sys.executable, str(HERE / "live_handoff.py"), "endpoint"]) + ' "$1"'
     else:
         command = f"""export VMIA_HOME={shlex.quote(str(root / 'peer'))}
 if [ "$1" = receive ]; then
-    set -- "$1" --root {shlex.quote(str(pack))}
-    if [ "$(cat {shlex.quote(str(root / 'mode'))})" = lazy ]; then set -- "$@" --lazy; fi
+    mode=$(cat {shlex.quote(str(root / 'mode'))})
+    pack={shlex.quote(str(pack))}
+    if [ "$mode" = reject ]; then pack="$pack:ro"; fi
+    set -- "$1" --root "$pack"
+    if [ "$mode" = lazy ]; then set -- "$@" --lazy; fi
 fi
 exec {shlex.join(tool)} "$@" --vmia {shlex.quote(str(vmia))}"""
     endpoint.write_text("#!/bin/sh\nset -eu\n" + command + "\n")
@@ -101,8 +104,7 @@ exec {shlex.join(tool)} "$@" --vmia {shlex.quote(str(vmia))}"""
                 mode.write_text(phase)
                 if remote:
                     Path("fault").unlink(missing_ok=True)
-                failed = subprocess.run(cmd if remote else [*cmd[:-1], "/usr/bin/false"],
-                                        env=env, capture_output=True, timeout=60)
+                failed = subprocess.run(cmd, env=env, capture_output=True, timeout=60)
                 cut = receipt()
                 require(failed.returncode != 0 and not failed.stdout and cut and
                         cut["phase"] == "cancelled" and cut["base"] == revision and
@@ -110,6 +112,8 @@ exec {shlex.join(tool)} "$@" --vmia {shlex.quote(str(vmia))}"""
                         auth.head() == head, f"failed rollback: {failed.stderr[-512:]!r}")
                 if remote:
                     require(Path("fault").read_text() == phase, "missed fault injection")
+                else:
+                    require(b"mount mode" in failed.stderr, "missed target rejection")
                 read_tick(current.stdout.readline())
                 emit(leg=leg, fault=phase, result="cancelled", tick=tick)
             phase = "transfer"
@@ -148,7 +152,7 @@ exec {shlex.join(tool)} "$@" --vmia {shlex.quote(str(vmia))}"""
             timing = {}
             if not restart:
                 for line in processes[candidate].read_text(errors="replace").splitlines():
-                    if line.startswith(("handoff timing ", "handoff link ", "handoff check ")):
+                    if line.startswith(("handoff timing ", "handoff link ")):
                         timing.update(json.loads(line.split(" ", 2)[2]))
                 # Both supervisors and the observer share the authority's monotonic clock.
                 grant = timing.pop("grant_ns")

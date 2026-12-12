@@ -398,7 +398,7 @@ static const char *check_cursors(const SnapshotInventory *inv) {
     return error;
 }
 
-static const char *bind_pack(const SnapshotInventory *inv, const SnapshotSource *pack, int ro) {
+static const char *bind_pack(const SnapshotInventory *inv, const char *hash, int ro) {
     const SnapshotMount *root = NULL;
     if (inv->external_pages) return "snapshot references an external page source";
     for (unsigned i = 0; i < inv->count; ++i) {
@@ -420,19 +420,18 @@ static const char *bind_pack(const SnapshotInventory *inv, const SnapshotSource 
     }
     const char *error = check_cursors(inv);
     if (error) return error;
-    char hash[65];
-    if (snapshot_pack_digest(pack, hash)) return "cannot read root pack";
+    if (!hash || strlen(hash) != 64) return "missing pinned pack digest";
     return strcmp(hash, id) ? "full SHA-256 does not match recorded identity" : NULL;
 }
 
-const char *snapshot_handoff_check(const SnapshotSource *snapshot, const SnapshotSource *pack, int read_only,
+const char *snapshot_handoff_check(const SnapshotSource *snapshot, const char pack_sha256[65], int read_only,
                                    const char *expected_sha256) {
     char actual[65];
     if (expected_sha256 && (source_digest(snapshot, actual, 0) || strcmp(actual, expected_sha256)))
         return "snapshot SHA-256 does not match the transfer";
     SnapshotInventory *inv = snapshot_inventory(snapshot);
     if (!inv) return "invalid snapshot metadata or inconsistent session mounts";
-    const char *error = bind_pack(inv, pack, read_only);
+    const char *error = bind_pack(inv, pack_sha256, read_only);
     snapshot_inventory_free(inv);
     return error;
 }

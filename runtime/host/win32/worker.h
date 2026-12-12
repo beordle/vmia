@@ -52,6 +52,7 @@ typedef struct {
     // commands of an instance that has a name on (host/win32/control.h); absent: none.
     HANDLE snapshot;
     unsigned snapshot_index;
+    char pack_hash[65]; // launcher digest of the inherited read-locked rootfs handle
     HANDLE control;
     // The launcher started the worker in no AppContainer (--sandbox none), which the worker then
     // does not require of itself or its fork children; 0: it must run in one.

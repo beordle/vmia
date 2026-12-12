@@ -522,6 +522,10 @@ static void test_host(void) {
 static void test_restore(void) {
     CHECK_REFUSED(parse("run", "--standby", "scratch", "a", NULL), "does not take");
     CHECK_REFUSED(parse("restore", "--standby", "bad", "a", NULL), "snapshot SHA-256");
+    Line staged = parse("restore", "--handoff", "--standby", "-", "--root", "base.pack", "pending.snap", NULL);
+    CHECK_EQ(staged.result, 0);
+    CHECK_STR(staged.command.spec.standby, "-");
+    done(&staged);
     Line pinned = parse("restore", "--handoff", "--standby", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--lazy", "--root", "base.pack:ro", "app.snap", NULL);
     CHECK_EQ(pinned.result, 0);
     CHECK(pinned.command.spec.standby && pinned.command.spec.handoff && pinned.command.spec.restore_lazy && pinned.command.spec.root.read_only);
