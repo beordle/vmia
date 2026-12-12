@@ -2,6 +2,7 @@
 """Check that the counter really continued across a checkpoint."""
 
 import argparse
+import hashlib
 import os
 import platform
 import shutil
@@ -67,7 +68,12 @@ def check_handoff(vmia, rootfs, snapshot, work, env, engine, before, after, comm
                                     capture_output=True, timeout=10)
             if result.returncode == 0 or why not in result.stderr or "tick " in result.stdout:
                 raise RuntimeError(f"unexpected handoff: {result}")
-        gate = [*args, "--standby", "--name", "target", "--root", rootfs, snapshot]
+        case = ["--name", "target", "--root", rootfs, snapshot]
+        wrong = subprocess.run([*args, "--standby", "0" * 64, *case], env=env, input=b"G",
+                               capture_output=True, timeout=10)
+        if not wrong.returncode or wrong.stdout or b"snapshot SHA-256" not in wrong.stderr:
+            raise RuntimeError(f"accepted wrong snapshot: {wrong}")
+        gate = [*args, "--standby", hashlib.sha256(snapshot.read_bytes()).hexdigest(), *case]
         denied = subprocess.run(gate, env=env, input=b"", capture_output=True, timeout=20)
         if not denied.returncode or denied.stdout.splitlines() != [b"READY"]:
             raise RuntimeError(f"standby ran without a grant: {denied}")

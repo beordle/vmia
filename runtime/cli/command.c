@@ -26,7 +26,7 @@ const char vmia_usage[] =
     "  --name NAME                 the name exec, snapshot and stop find the instance by\n"
     "  -i, -t, -d, --rm            standard input, a terminal, in the background, remove when it ends\n"
     "  --tty-size COLUMNSxROWS     the size of the terminal -t gives, where vmia makes it (the browser's)\n"
-    "  --standby                   require a controller grant before running a handoff restore\n"
+    "  --standby SHA256            pin the exact snapshot and wait for a controller grant\n"
     "  --handoff                   pin local pack for run or verify pinned pack on restore\n"
     "  --root DIR|PACK[:MODE]      a directory or pack as the guest's root\n"
     "  --upper DIR                 a host directory that takes what the guest changes of the root\n"
@@ -105,7 +105,7 @@ static const Option options[] = {
     {"--trace", FOR_RUN | FOR_RESTORE, 1, true},
     {"--debug", FOR_RUN | FOR_RESTORE, 1, false},
     {"--remap", FOR_RESTORE, 1, false},
-    {"--standby", FOR_RESTORE, 0, false},
+    {"--standby", FOR_RESTORE, 1, false},
     {"--handoff", FOR_RUN | FOR_RESTORE, 0, false},
     {"--lazy", FOR_RESTORE, 0, false},
     {"--eager", FOR_RESTORE, 0, false},
@@ -239,7 +239,11 @@ static int apply(const Report *report, const Option *option, char **values, RunS
         if (*value != '/' || strchr(value, ',')) return wrong(report, "--remap: expected an absolute guest path without a comma");
         failed = run_strings_add(&spec->remap, value);
     } else if (!strcmp(name, "--handoff")) spec->handoff = true;
-    else if (!strcmp(name, "--standby")) spec->standby = true;
+    else if (!strcmp(name, "--standby")) {
+        if (strlen(value) != 64 || strspn(value, "0123456789abcdef") != 64)
+            return wrong(report, "--standby requires a lowercase snapshot SHA-256");
+        spec->standby = value;
+    }
     else if (!strcmp(name, "--lazy")) spec->restore_lazy = true;
     else if (!strcmp(name, "--eager")) spec->restore_lazy = false;
     return failed ? no_memory(report) : 0;

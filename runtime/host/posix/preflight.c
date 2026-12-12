@@ -91,7 +91,8 @@ done:
     return ok ? reader : -1;
 }
 
-const char *posix_handoff_open(const char *root, const char *restore, int ro, int *pack, int *image) {
+const char *posix_handoff_open(const char *root, const char *restore, int ro, const char *digest,
+                               int *pack, int *image) {
     *image = -1;
     *pack = pin_file(root);
     if (*pack < 0) return "cannot pin local root pack";
@@ -102,7 +103,7 @@ const char *posix_handoff_open(const char *root, const char *restore, int ro, in
     const char *error = "cannot pin local snapshot";
     if (*image >= 0 && !posix_snapshot_source_file_init(&src, &s, *image) &&
         !posix_snapshot_source_file_init(&target, &t, *pack))
-        error = snapshot_handoff_check(&src, &target, ro);
+        error = snapshot_handoff_check(&src, &target, ro, digest);
     if (error) {
         close(*pack);
         if (*image >= 0) close(*image);

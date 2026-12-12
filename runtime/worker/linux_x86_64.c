@@ -2816,7 +2816,7 @@ int instance_run(const RunSpec *spec) {
     int restore = spec->restore != NULL;
     worker.spec = spec;
     if (spec->handoff) {
-        const char *why = posix_handoff_open(spec->root.host, spec->restore, spec->root.read_only,
+        const char *why = posix_handoff_open(spec->root.host, spec->restore, spec->root.read_only, spec->standby,
                                              &worker.pack, &worker.restore_fd);
         if (why) fail_setting("--handoff", why);
     }

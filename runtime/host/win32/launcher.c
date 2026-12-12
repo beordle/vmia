@@ -747,7 +747,7 @@ static int read_spec(const RunSpec *spec, Request *request) {
         // The snapshot has the program, its arguments, its environment and its CPU.
         worker->start.restore = true;
         worker->start.restore_lazy = spec->restore_lazy;
-        worker->start.standby = spec->standby;
+        worker->start.standby = spec->standby != NULL;
         worker->start.cpu = NULL;
         if (strncmp(spec->restore, "http://", 7) == 0 || strncmp(spec->restore, "https://", 8) == 0 ||
             strncmp(spec->restore, "tcp://", 6) == 0) {
@@ -774,7 +774,7 @@ static int read_spec(const RunSpec *spec, Request *request) {
                 win32_snapshot_source_file_init(&src, &s, worker->snapshot) ||
                 win32_snapshot_source_file_init(&target, &t, worker->rootfs))
                 return fail("handoff: cannot pin local inputs");
-            const char *why = snapshot_handoff_check(&src, &target, spec->root.read_only);
+            const char *why = snapshot_handoff_check(&src, &target, spec->root.read_only, spec->standby);
             if (why) return fail("handoff: %s", why);
         }
     }

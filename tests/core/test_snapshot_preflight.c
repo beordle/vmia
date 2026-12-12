@@ -125,10 +125,10 @@ static void handoff(void) {
         CHECK_EQ(snapshot_session_write(&writer, members, 2), 0);
         snapshot_writer_release(&writer);
         SnapshotSource src = {.context = &envelope, .size = envelope.size, .read = read_metadata};
-        CHECK_EQ(snapshot_handoff_check(&src, &pack, 1) == NULL, mode == 0);
-        CHECK(snapshot_handoff_check(&src, &pack, 0));
+        CHECK_EQ(snapshot_handoff_check(&src, &pack, 1, NULL) == NULL, mode == 0);
+        CHECK(snapshot_handoff_check(&src, &pack, 0, NULL));
         data[31] ^= 1;
-        CHECK(snapshot_handoff_check(&src, &pack, 1));
+        CHECK(snapshot_handoff_check(&src, &pack, 1, NULL));
         data[31] ^= 1;
         free(a.data);
         free(b.data);

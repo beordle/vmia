@@ -428,7 +428,7 @@ static Line as_pack(Line line) {
 
 static void test_host(void) {
     CHECK_HOST(as_pack(parse("run", "--handoff", "--root", "a.pack", "/bin/a", NULL)), &full_host, "");
-    CHECK_HOST(as_pack(parse("restore", "--standby", "--root", "a.pack", "a", NULL)),
+    CHECK_HOST(as_pack(parse("restore", "--standby", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--root", "a.pack", "a", NULL)),
                &snapshot_host, "foreground --handoff");
     CHECK_HOST(parse("run", "--handoff", "--root", "/srv", "/bin/a", NULL), &snapshot_host, "local root pack");
     CHECK_HOST(as_pack(parse("restore", "--handoff", "--root", "a.pack", "https://srv/a", NULL)),
@@ -521,7 +521,8 @@ static void test_host(void) {
 
 static void test_restore(void) {
     CHECK_REFUSED(parse("run", "--standby", "scratch", "a", NULL), "does not take");
-    Line pinned = parse("restore", "--handoff", "--standby", "--lazy", "--root", "base.pack:ro", "app.snap", NULL);
+    CHECK_REFUSED(parse("restore", "--standby", "bad", "a", NULL), "snapshot SHA-256");
+    Line pinned = parse("restore", "--handoff", "--standby", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--lazy", "--root", "base.pack:ro", "app.snap", NULL);
     CHECK_EQ(pinned.result, 0);
     CHECK(pinned.command.spec.standby && pinned.command.spec.handoff && pinned.command.spec.restore_lazy && pinned.command.spec.root.read_only);
     done(&pinned);

@@ -32,14 +32,42 @@ if ($LASTEXITCODE -ne 0) { throw "vmia run failed ($LASTEXITCODE)" }
 $actual
 if (($actual -join "`n") -cne ($expected -join "`n")) { throw 'Unexpected counter output' }
 
+# Speak the controller's binary protocol directly. A PowerShell text pipeline
+# can add an encoding preamble and line terminator to the one-byte grant.
+function Invoke-Gate($arguments, $marker, [byte]$decision, $abort) {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $vmia
+    $info.Arguments = $arguments
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $proc = [System.Diagnostics.Process]::Start($info)
+    try {
+        $ready = $proc.StandardOutput.ReadLineAsync()
+        if (!$ready.Wait(30000) -or $ready.Result -cne $marker -or $proc.HasExited) {
+            throw "Did not stop at $marker"
+        }
+        $pipe = $proc.StandardInput.BaseStream
+        $pipe.WriteByte($decision)
+        $pipe.Flush()
+        $result = $proc.StandardOutput.ReadToEndAsync()
+        if (!$proc.WaitForExit(30000) -or !$result.Wait(5000)) { throw "$marker timeout" }
+        if (($proc.ExitCode -ne 0) -ne $abort) { throw "$marker returned $($proc.ExitCode)" }
+        if ($abort -and $result.Result.Length) { throw 'Guest ran despite aborted grant' }
+        $result.Result -split '\r?\n' | Where-Object { $_ }
+    } finally {
+        if (!$proc.HasExited) { $proc.Kill() }
+        $proc.Dispose()
+    }
+}
+
 function Test-Continuation($label, $file, $prefix) {
+    $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
     foreach ($mode in '--eager', '--lazy') {
-        $blocked = @('A' | & $vmia restore --handoff --standby $mode --engine shadow --name target --root $pack $file)
-        if (!$LASTEXITCODE -or ($blocked -join '') -cne 'READY') { throw "$label ran before grant" }
-        $lines = @('G' | & $vmia restore --handoff --standby $mode --engine shadow --name target --root $pack $file)
-        if ($lines[0] -cne 'READY') { throw "$label missing standby barrier" }
-        $after = @($lines | Select-Object -Skip 1)
-        if ($LASTEXITCODE -ne 0 -or !$after.Count) { throw "$label restore failed ($LASTEXITCODE)" }
+        $cmd = "restore --handoff --standby $digest $mode --engine shadow --name target --root " +
+               '"' + $pack + '" "' + $file + '"'
+        Invoke-Gate $cmd 'READY' 65 $true
+        $after = @(Invoke-Gate $cmd 'READY' 71 $false)
         if ((($prefix + $after) -join "`n") -cne ($expected -join "`n")) { throw "$label counter discontinuity" }
         Write-Output "$label checkpoint $mode $($prefix[-1]) -> $($after[0]) ... DONE"
     }
@@ -56,9 +84,7 @@ $source = [System.Diagnostics.Process]::Start($start)
 try {
     $first = $source.StandardOutput.ReadLineAsync()
     if (-not $first.Wait(15000) -or $first.Result -cne 'tick 1') { throw 'Named counter failed to start' }
-    $held = @('C' | & $vmia snapshot --hold source $snapshot)
-    if (($held -join '') -cne 'FROZEN') { throw 'Source did not freeze' }
-    if ($LASTEXITCODE -ne 0) { throw "Snapshot failed ($LASTEXITCODE)" }
+    Invoke-Gate ('snapshot --hold source "' + $snapshot + '"') 'FROZEN' 67 $false
     if (-not $source.WaitForExit(15000)) { throw 'Snapshot committed but the source did not exit' }
     if ($source.ExitCode -ne 0) { throw "Source exited with status $($source.ExitCode)" }
     $before = @($first.Result)
