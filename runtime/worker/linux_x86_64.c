@@ -2071,7 +2071,12 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
 
     int multi = count > 1 && coord && inst->fetch_handle;
     int error = 0;
-    if (multi) error = posix_snapshot_leader_prepare(inst, same_cpu, pids, count, message, capacity);
+    if (multi) {
+        error = posix_snapshot_leader_prepare(inst, same_cpu, pids, count, message, capacity);
+        // The freeze barrier may have admitted new children or removed exited peers.
+        count = coord->member_count;
+        for (unsigned i = 0; i < count; ++i) pids[i] = (uint32_t)coord->members[i].pid;
+    }
 
     if (!error) {
         LinuxSessionSaveCtx ctx = {
@@ -2089,7 +2094,7 @@ static void resume_snapshot(void *host, int end) {
     WorkerProcess *self = host;
     Instance *inst = self->process.instance;
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
-    int multi = coord && coord->member_count > 1 &&
+    int multi = coord && coord->member_count > 0 &&
                 atomic_load_explicit(&coord->state, memory_order_acquire) != SNAPSHOT_COORD_IDLE;
     if (end) {
         if (multi) posix_snapshot_leader_commit(inst);
