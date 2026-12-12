@@ -2356,7 +2356,7 @@ static int darwin_port_mod_refs(DarwinAbiState *state, const DarwinHost *darwin,
 
 // Private receive-right metadata in the shared Mach queue's descriptor padding.
 static const uint32_t MACH_CHANNEL_SERVICE_RECEIVE = UINT32_C(0x80000000);
-static const uint32_t MACH_CHANNEL_SERVICE_REPLY = UINT32_C(0x40000000);
+static const uint32_t MACH_CHANNEL_ENFORCE_REPLY = UINT32_C(0x40000000);
 static const uint32_t MACH_CHANNEL_SERVICE_RETURN = UINT32_C(0x20000000);
 
 static void darwin_deliver_no_senders(KernelTask *task, const DarwinHost *darwin,
@@ -2591,9 +2591,9 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
         .id = MACH_NOTIFY_PORT_DESTROYED}};
     const uint32_t count = 1;
     DarwinMachPortDescriptor right = {.name = port->channel, .pad = port->queue_limit, .disposition = MACH_MOVE_RECEIVE};
+    if (port->options & DARWIN_MPO_ENFORCE_REPLY_PORT) right.pad |= MACH_CHANNEL_ENFORCE_REPLY;
     if (type == DARWIN_MPO_SERVICE_PORT) {
         right.pad |= MACH_CHANNEL_SERVICE_RECEIVE | MACH_CHANNEL_SERVICE_RETURN;
-        if (port->options & DARWIN_MPO_ENFORCE_REPLY_PORT) right.pad |= MACH_CHANNEL_SERVICE_REPLY;
         if (port->options & DARWIN_MPO_CONTEXT_AS_GUARD) {
             envelope.backup_name = port->name;
             envelope.backup_guard = port->guard;
@@ -2931,11 +2931,11 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
             port->channel_owner = task->process->pid;
             state->mach_poll_dirty = 1;
             port->queue_limit = received[i].metadata &
-                ~(MACH_CHANNEL_SERVICE_RECEIVE | MACH_CHANNEL_SERVICE_REPLY | MACH_CHANNEL_SERVICE_RETURN);
+                ~(MACH_CHANNEL_SERVICE_RECEIVE | MACH_CHANNEL_ENFORCE_REPLY | MACH_CHANNEL_SERVICE_RETURN);
+            port->options = (received[i].metadata & MACH_CHANNEL_ENFORCE_REPLY) ? DARWIN_MPO_ENFORCE_REPLY_PORT : 0;
             if (received[i].metadata & MACH_CHANNEL_SERVICE_RECEIVE) {
-                port->options = DARWIN_MPO_SERVICE_PORT;
+                port->options |= DARWIN_MPO_SERVICE_PORT;
                 if (!(received[i].metadata & MACH_CHANNEL_SERVICE_RETURN)) port->options |= DARWIN_MPO_IMMOVABLE_RECEIVE;
-                if (received[i].metadata & MACH_CHANNEL_SERVICE_REPLY) port->options |= DARWIN_MPO_ENFORCE_REPLY_PORT;
                 // The returned service right regains its original manager's strict guard.
                 if ((received[i].metadata & MACH_CHANNEL_SERVICE_RETURN) && packet->backup_name) {
                     port->options |= DARWIN_MPO_CONTEXT_AS_GUARD | DARWIN_MPO_STRICT;
@@ -3275,6 +3275,7 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
                         if (moves->receive[j] == port) return MACH_SEND_INVALID_RIGHT;
                     moves->receive[moves->receives++] = port;
                     guarded.context = port->queue_limit;
+                    if (port->options & DARWIN_MPO_ENFORCE_REPLY_PORT) guarded.context |= MACH_CHANNEL_ENFORCE_REPLY;
                 } else if (g_make_so || guarded.disposition == MACH_MAKE_SEND) {
                     if (port->kind != DARWIN_PORT_RECEIVE) return MACH_SEND_INVALID_RIGHT;
                 } else if (g_move_so) {
@@ -3406,10 +3407,9 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
                                        type == DARWIN_MPO_CONNECTION_PORT_WITH_PORT_ARRAY;
                 // Ordinary moves clear the old receiver's guard. The initial process may
                 // hand off a service port once, after which the receive right is immovable.
-                // XPC clients also hand off connection receive rights in the w00t handshake.
+                // Reply enforcement constrains replies, not transfer of the receive right.
                 if (port->kind != DARWIN_PORT_RECEIVE || port == destination ||
                     (port->options & DARWIN_MPO_IMMOVABLE_RECEIVE) ||
-                    (!service && !connection && (port->options & DARWIN_MPO_ENFORCE_REPLY_PORT)) ||
                     (type && !connection && (!service || !darwin_manages_service_ports(task))) ||
                     port->receiver || port->timer) return MACH_SEND_INVALID_RIGHT;
                 if (moves->receives >= MACH_CHANNEL_DESCRIPTORS) return MACH_SEND_INVALID_RIGHT;
@@ -3417,10 +3417,8 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
                     if (moves->receive[j] == port) return MACH_SEND_INVALID_RIGHT;
                 moves->receive[moves->receives++] = port;
                 descriptor.pad = port->queue_limit;
-                if (service) {
-                    descriptor.pad |= MACH_CHANNEL_SERVICE_RECEIVE;
-                    if (port->options & DARWIN_MPO_ENFORCE_REPLY_PORT) descriptor.pad |= MACH_CHANNEL_SERVICE_REPLY;
-                }
+                if (service) descriptor.pad |= MACH_CHANNEL_SERVICE_RECEIVE;
+                if (port->options & DARWIN_MPO_ENFORCE_REPLY_PORT) descriptor.pad |= MACH_CHANNEL_ENFORCE_REPLY;
             } else if (making_send_once) {
                 if (port->kind != DARWIN_PORT_RECEIVE) return MACH_SEND_INVALID_RIGHT;
             } else if (moving_send_once) {
@@ -4057,7 +4055,12 @@ uint32_t kernel_darwin_thread_port(DarwinAbiState *state) {
 
 void kernel_darwin_discard_thread_port(DarwinAbiState *state, uint32_t name) {
     DarwinPort *port = darwin_port(state, name);
-    if (port && port->kind == DARWIN_PORT_THREAD) *port = (DarwinPort){0};
+    if (!port || port->kind != DARWIN_PORT_THREAD) return;
+    // The thread owns one reference. Outstanding copies in task_threads
+    // replies remain deallocatable after the thread has terminated.
+    uint32_t copies = port->send_refs ? port->send_refs - 1 : 0;
+    if (copies) *port = (DarwinPort){.name = name, .slot = port->slot, .kind = DARWIN_PORT_DEAD, .dead_refs = copies};
+    else *port = (DarwinPort){0};
 }
 
 int kernel_darwin_voucher_valid(DarwinAbiState *state, uint32_t name) {
@@ -9064,6 +9067,88 @@ static int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
     return DARWIN_MACH_SEND_INVALID_DEST;
 }
 
+// The initial thread has a reserved name. Give it the same port accounting
+// as pthread and workqueue threads without changing the name seen by libpthread.
+static DarwinPort *darwin_thread_right(DarwinAbiState *state, uint32_t name) {
+    DarwinPort *port = darwin_port(state, name);
+    if (!port && name == DARWIN_THREAD_SELF) {
+        uint32_t allocated = kernel_darwin_thread_port(state);
+        if (!allocated) return NULL;
+        port = darwin_port(state, allocated);
+        port->name = name;
+    }
+    return port && port->kind == DARWIN_PORT_THREAD ? port : NULL;
+}
+
+static int darwin_task_threads(KernelTask *task, uint64_t address, uint32_t local, uint32_t sent, uint32_t capacity) {
+    typedef struct {
+        DarwinMachHeader header;
+        uint32_t descriptors;
+        DarwinMachOolDescriptor ports;
+        uint8_t ndr[8];
+        uint32_t count, trailer_type, trailer_size;
+    } ThreadsReply;
+    _Static_assert(offsetof(ThreadsReply, trailer_type) == 56, "task_threads MIG reply");
+    if (sent != sizeof(DarwinMachHeader) || capacity < sizeof(ThreadsReply)) return DARWIN_KERN_INVALID_ARGUMENT;
+    DarwinAbiState *state = &task->process->darwin;
+    const GuestMemory *memory = task->process->memory;
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    uint32_t count = 0;
+    for (KernelTask *t = task->process->tasks; t; t = t->next_task)
+        if (!t->exiting) ++count;
+    uint32_t *names = count ? malloc(count * sizeof(*names)) : NULL;
+    uint32_t n = 0;
+    if (names) {
+        for (KernelTask *t = task->process->tasks; t && n < count; t = t->next_task) {
+            if (t->exiting) continue;
+            names[n++] = t->darwin.self_port ? t->darwin.self_port : DARWIN_THREAD_SELF;
+        }
+    }
+    kernel_lock_release(task);
+    if (!names || n != count) {
+        free(names);
+        return DARWIN_KERN_NO_SPACE;
+    }
+
+    uint64_t bytes = count * sizeof(*names);
+    uint64_t size = (bytes + memory->page_size - 1) & ~(uint64_t)(memory->page_size - 1);
+    GuestSyscall map = {.number = 222, .args = {0, size, DARWIN_PROT_DEFAULT,
+                                               2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
+    int64_t mapped = kernel_darwin_linux_syscall(task, &map).value;
+    if (mapped < 0) {
+        free(names);
+        return DARWIN_KERN_NO_SPACE;
+    }
+    // Mapping drops the ABI lock. A captured thread may have exited in
+    // the interim, in which case its right is delivered as MACH_PORT_DEAD.
+    for (uint32_t i = 0; i < count; ++i) {
+        DarwinPort *port = darwin_thread_right(state, names[i]);
+        if (!port) names[i] = UINT32_MAX;
+        else if (port->send_refs == UINT16_MAX) {
+            free(names);
+            darwin_mach_unmap(task, (uint64_t)mapped, size);
+            return DARWIN_KERN_NO_SPACE;
+        }
+    }
+    ThreadsReply reply = {
+        .header = {.bits = 0x80000000u | 18u << 8, .size = offsetof(ThreadsReply, trailer_type),
+                   .local_port = local, .id = 3502},
+        .descriptors = 1,
+        .ports = {.address = (uint64_t)mapped, .deallocate = 1, .pad = MACH_MOVE_SEND, .type = 2, .size = count},
+        .ndr = {[4] = 1}, .count = count, .trailer_size = 8,
+    };
+    int error = guest_copy_out(memory, (uint64_t)mapped, names, bytes) ||
+                guest_copy_out(memory, address, &reply, sizeof(reply));
+    if (error) {
+        darwin_mach_unmap(task, (uint64_t)mapped, size);
+    } else {
+        for (uint32_t i = 0; i < count; ++i)
+            if (names[i] != UINT32_MAX) ++darwin_port(state, names[i])->send_refs;
+    }
+    free(names);
+    return error ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+}
+
 static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]) {
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = &task->process->darwin;
@@ -9124,7 +9209,7 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         if (id == 708 && sent == sizeof(DarwinMachHeader) && capacity >= sizeof(DarwinMachPortReply)) {
             // iOS Simulator launchd_sim bootstrap check-in (MIG 708 -> 808):
             // return a fresh receive right so launchd_sim can register it as its simulator bootstrap port.
-            uint32_t sim_port = darwin_receive_port(state, 0, 0, 0);
+            uint32_t sim_port = darwin_receive_port(state, 0, 5, 0);
             if (!sim_port) return DARWIN_KERN_NO_SPACE;
             DarwinMachPortReply response = {
                 .header = {.bits = 0x80000000u | (18u << 8),
@@ -9178,6 +9263,8 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         return darwin_port_is_connection_for_service(memory, state, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3242)
         return darwin_port_assert_guard(memory, state, args[0], local, sent, capacity);
+    if (destination == DARWIN_TASK_SELF && id == 3402)
+        return darwin_task_threads(task, receive_address, local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3403)
         return darwin_register_ports(task, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3404)
@@ -11823,9 +11910,13 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         if (!result.value && args[1] == task->darwin.special_reply_port) task->darwin.special_reply_port = 0;
         break;
     case -26: result.value = darwin_receive_port(state, 0, 5, 0); break;
-    case -27:
-        result.value = task->darwin.self_port ? task->darwin.self_port : DARWIN_THREAD_SELF;
+    case -27: {
+        uint32_t name = task->darwin.self_port ? task->darwin.self_port : DARWIN_THREAD_SELF;
+        DarwinPort *port = darwin_thread_right(state, name);
+        if (port && port->send_refs < UINT16_MAX) ++port->send_refs;
+        result.value = port ? name : DARWIN_MACH_PORT_NULL;
         break;
+    }
     case -29:
         result.value = DARWIN_MACH_PORT_NULL;
         if (state->host_refs < UINT16_MAX) {

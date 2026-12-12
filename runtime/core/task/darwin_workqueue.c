@@ -676,7 +676,10 @@ static void consume_event(KernelProcess *process, DarwinWorkqueueEvent *event) {
     if (event->event.flags & EV_ONESHOT) {
         event_clear_slot(&process->darwin.workqueue, event);
     } else {
+        // FD readiness is a sample. Recheck it after delivery, including when
+        // EV_DISPATCH is re-enabled after the handler drained the descriptor.
         if ((event->event.flags & EV_CLEAR) || event->event.filter == EVFILT_MEMORYSTATUS ||
+            event->event.filter == EVFILT_READ || event->event.filter == EVFILT_WRITE ||
             event->event.filter == EVFILT_WORKLOOP)
             wq_set_pending(&process->darwin.workqueue, event, 0);
         if (event->event.filter == EVFILT_MEMORYSTATUS) event->event.fflags = 0;
@@ -855,7 +858,13 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
             job = event ? 4 : take_job(queue);
         } while (!job);
         DarwinWorkqueueWait **entry = &queue->idle;
-        while (*entry != &wait) entry = &(*entry)->next;
+        // Process teardown can reset the whole ABI state while this worker
+        // sleeps. A detached waiter must not splice its old list back in.
+        while (*entry && *entry != &wait) entry = &(*entry)->next;
+        if (!*entry) {
+            kernel_blocker_destroy(&wait.blocker);
+            return -LINUX_ERESTARTNOINTR;
+        }
         *entry = wait.next;
         kernel_blocker_destroy(&wait.blocker);
         // If we were the head idle worker (the only one polling timers/FDs) and another idle

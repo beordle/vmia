@@ -26,6 +26,8 @@ target darwin-x86_64-compat: macos-x86_64-compat
 
 # Tests: tests/linux (the instance broker, the system call filter), tests/windows (the Windows host
 # layer), tests/arch (each translator with the CPU model it shows the guest).
+target test-darwin-dispatch-read: test-darwin-dispatch-read
+target test-darwin-task-threads: test-darwin-task-threads
 # vmia.wasm (tools/build_wasm.sh): core/ with the WebAssembly host, the IR and its x86-64 front end
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
@@ -1077,6 +1079,10 @@ guest/darwin/VMIASimHID/VMIASimHID.m
 [display-cocoa]
 display/display_cocoa.m
 
+# Separate iOS Simulator executable, built beside vmia with the iphonesimulator SDK.
+[ios-surface-remote]
+guest/darwin/VMIASurfaceRemote/VMIASurfaceRemote.m
+
 # Linux --gui runner and dynamic X11 display (dlopen libX11.so.6, zero link dependency).
 [display-x11]
 display/display_x11.c
@@ -1121,3 +1127,9 @@ host/linux/shadow_aarch64.c
 # (host/linux/leak_check.h); without LeakSanitizer linked it does nothing.
 [host-linux-leak-check]
 host/linux/leak_check.c
+
+[test-darwin-dispatch-read]
+../tests/elf-runtime/fixtures/darwin_dispatch_read.c
+
+[test-darwin-task-threads]
+../tests/elf-runtime/fixtures/darwin_task_threads.c
