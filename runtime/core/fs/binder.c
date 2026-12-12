@@ -61,6 +61,7 @@ enum {
     NODE_HAS_WEAK = 1, NODE_HAS_STRONG = 2, NODE_PENDING_WEAK = 4, NODE_PENDING_STRONG = 8,
     DEATH_ARMED = 1, DEATH_QUEUED, DEATH_DELIVERED, DEATH_CLEAR_QUEUED,
     BINDER_MAP_MAX = 4 * 1024 * 1024,
+    BINDER_ARENA_BLOCKS = HOST_BINDER_ARENA_BYTES / HOST_BINDER_ARENA_BLOCK,
 };
 #undef BINDER_IO
 #undef BC
@@ -115,6 +116,9 @@ const char *const kernel_binder_names[KERNEL_BINDER_DOMAINS] = {"binder", "hwbin
 
 static KernelBinderTransaction *pending_reply(KernelBinder *binder, uint32_t proc, int32_t tid);
 static int awaiting_reply(const KernelBinder *binder, uint32_t proc, int32_t tid);
+static unsigned next_transaction(const KernelBinder *binder, unsigned start);
+static uint64_t buffer_size(const KernelBinderTransaction *tx);
+static uint64_t buffer_offset(KernelBinder *binder, uint32_t proc, uint64_t size, uint64_t length);
 
 static void lock(Instance *instance) {
     kernel_ptable_lock_word(instance->processes, &instance->binder->lock);
@@ -246,6 +250,7 @@ char *kernel_binder_trace_render(Instance *instance, int events, size_t *length)
     size_t bell_count = 0;
     size_t active_tx_count = 0;
     unsigned tx_state[4] = {0}, tx_buffer_live = 0, tx_responses = 0, tx_oneway = 0;
+    unsigned payload_blocks = 0, async_used = 0, reserved = 0;
     uint32_t changed = 0;
     uint64_t next;
     uint64_t counts[KERNEL_BINDER_TRACE_FAIL + 1];
@@ -261,7 +266,11 @@ char *kernel_binder_trace_render(Instance *instance, int events, size_t *length)
         uint64_t sequence = next - count + i + 1;
         copy[i] = binder->trace[(sequence - 1) % KERNEL_BINDER_TRACE_EVENTS];
     }
-    for (unsigned i = 0; i < KERNEL_BINDER_PROCS; ++i) procs += binder->procs[i].pid != 0;
+    for (unsigned i = 0; i < KERNEL_BINDER_PROCS; ++i) {
+        procs += binder->procs[i].pid != 0;
+        async_used += binder->procs[i].async_used;
+    }
+    for (unsigned i = 0; i < BINDER_ARENA_BLOCKS; ++i) payload_blocks += binder->payload_used[i] != 0;
     for (unsigned i = 0; i < KERNEL_BINDER_NODES; ++i) {
         nodes += binder->nodes[i].owner != 0;
         notices += binder->nodes[i].notice_sequence != 0;
@@ -276,6 +285,7 @@ char *kernel_binder_trace_render(Instance *instance, int events, size_t *length)
         tx_buffer_live += transaction->buffer_live != 0;
         tx_responses += transaction->response_to != 0;
         tx_oneway += transaction->one_way != 0;
+        reserved += transaction->buffer_reserved != 0;
         active_tx[active_tx_count].sequence = transaction->sequence;
         active_tx[active_tx_count].from = transaction->from;
         active_tx[active_tx_count].to = transaction->to;
@@ -361,6 +371,10 @@ char *kernel_binder_trace_render(Instance *instance, int events, size_t *length)
                  "tx_states=queued:%u delivered:%u replied:%u buffer_live:%u responses:%u oneway:%u\n",
                  tx_state[TX_QUEUED], tx_state[TX_DELIVERED], tx_state[TX_REPLIED],
                  tx_buffer_live, tx_responses, tx_oneway);
+    if (n < 0 || (size_t)n >= capacity - used) return free(copy), free(out), NULL;
+    used += (size_t)n;
+    n = snprintf(out + used, capacity - used, "allocator=reserved:%u async_bytes:%u payload_blocks:%u/%u\n",
+                 reserved, async_used, payload_blocks, BINDER_ARENA_BLOCKS);
     if (n < 0 || (size_t)n >= capacity - used) return free(copy), free(out), NULL;
     used += (size_t)n;
     n = snprintf(out + used, capacity - used, "changed=%u active_bells=%zu\n", changed, bell_count);
@@ -710,7 +724,8 @@ static int translate_object(BinderFile *file, KernelBinderTransaction *tx, Binde
 
 static KernelBinderTransaction *pending_reply(KernelBinder *binder, uint32_t proc, int32_t tid) {
     KernelBinderTransaction *pending = NULL;
-    for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
+    for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
+         i = next_transaction(binder, i + 1)) {
         KernelBinderTransaction *tx = &binder->transactions[i];
         if (tx->state != TX_DELIVERED || tx->one_way || tx->response_to || tx->to != proc || tx->to_tid != tid)
             continue;
@@ -719,8 +734,31 @@ static KernelBinderTransaction *pending_reply(KernelBinder *binder, uint32_t pro
     return pending;
 }
 
-static void finish_request(KernelBinderTransaction *tx) {
-    tx->state = tx->buffer_live ? TX_REPLIED : 0;
+static void transaction_state(KernelBinder *binder, KernelBinderTransaction *tx, uint8_t state) {
+    uint32_t index = (uint32_t)(tx - binder->transactions);
+    uint64_t bit = UINT64_C(1) << (index & 63);
+    tx->state = state;
+    if (state) binder->transaction_live[index / 64] |= bit;
+    else binder->transaction_live[index / 64] &= ~bit;
+}
+
+static unsigned next_transaction(const KernelBinder *binder, unsigned start) {
+    for (unsigned word = start / 64; word < (KERNEL_BINDER_TRANSACTIONS + 63) / 64; ++word) {
+        uint64_t bits = binder->transaction_live[word] & (UINT64_MAX << (start & 63));
+        if (bits) return word * 64 + (unsigned)__builtin_ctzll(bits);
+        start = (word + 1) * 64;
+    }
+    return KERNEL_BINDER_TRANSACTIONS;
+}
+
+static void finish_request(KernelBinder *binder, KernelBinderTransaction *tx) {
+    transaction_state(binder, tx, tx->buffer_live ? TX_REPLIED : 0);
+}
+
+static void fail_pending_reply(KernelBinder *binder, KernelBinderTransaction *pending) {
+    if (!pending) return;
+    if (pending->from) post(binder, pending->from, pending->from_tid, BR_FAILED_REPLY, 0, 0);
+    finish_request(binder, pending);
 }
 
 // Synchronous callbacks return to the waiting thread when the target is an
@@ -733,18 +771,60 @@ static int32_t target_thread(KernelBinder *binder, KernelBinderTransaction *pare
     return 0;
 }
 
-static uint64_t parcel_offset(const KernelBinderTransaction *tx, uint64_t index) {
+static unsigned char *transaction_payload(KernelBinder *binder, const KernelBinderTransaction *tx) {
+    return binder->payloads + (size_t)tx->payload_block * HOST_BINDER_ARENA_BLOCK;
+}
+
+static int allocate_payload(KernelBinder *binder, KernelBinderTransaction *tx, uint64_t length) {
+    uint32_t needed = (uint32_t)((length ? length : 8) + HOST_BINDER_ARENA_BLOCK - 1) / HOST_BINDER_ARENA_BLOCK;
+    if (needed > BINDER_ARENA_BLOCKS) return -LINUX_ENOSPC;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        uint32_t at = pass ? 0 : binder->payload_hint;
+        uint32_t end = pass ? binder->payload_hint : BINDER_ARENA_BLOCKS;
+        while (at + needed <= end) {
+            uint32_t occupied = 0;
+            while (occupied < needed && !binder->payload_used[at + occupied]) ++occupied;
+            if (occupied == needed) {
+                memset(binder->payload_used + at, 1, needed);
+                tx->payload_block = at;
+                tx->payload_blocks = (uint16_t)needed;
+                binder->payload_hint = at + needed == BINDER_ARENA_BLOCKS ? 0 : at + needed;
+                return 0;
+            }
+            at += occupied + 1;
+        }
+    }
+    return -LINUX_ENOSPC;
+}
+
+static void release_payload(KernelBinder *binder, KernelBinderTransaction *tx) {
+    if (!tx->payload_blocks) return;
+    memset(binder->payload_used + tx->payload_block, 0, tx->payload_blocks);
+    tx->payload_blocks = 0;
+}
+
+static void release_allocation(KernelBinder *binder, KernelBinderTransaction *tx) {
+    release_payload(binder, tx);
+    if (tx->async_charge) {
+        KernelBinderProc *target = &binder->procs[tx->to - 1];
+        target->async_used -= tx->async_charge;
+        tx->async_charge = 0;
+    }
+}
+
+static uint64_t parcel_offset(KernelBinder *binder, const KernelBinderTransaction *tx, uint64_t index) {
     uint64_t offset;
-    memcpy(&offset, tx->payload + align_buffer(tx->data_size) + index * sizeof(offset), sizeof(offset));
+    memcpy(&offset, transaction_payload(binder, tx) + align_buffer(tx->data_size) + index * sizeof(offset), sizeof(offset));
     return offset;
 }
 
 // Transactions own the references in the translated portion of their buffer,
 // independent of the receiving application's BC_* reference counts.
 static void release_buffer_refs(KernelBinder *binder, KernelBinderTransaction *tx) {
+    unsigned char *payload = transaction_payload(binder, tx);
     for (uint32_t i = 0; i < tx->translated_objects; ++i) {
         BinderObject object;
-        memcpy(&object, tx->payload + parcel_offset(tx, i), sizeof(object));
+        memcpy(&object, payload + parcel_offset(binder, tx, i), sizeof(object));
         if (object.type == BINDER_TYPE_HANDLE || object.type == BINDER_TYPE_WEAK_HANDLE) {
             KernelBinderRef *ref = find_ref(binder, tx->to, (uint32_t)object.value);
             if (ref) decrement_ref(binder, ref, object.type == BINDER_TYPE_HANDLE);
@@ -760,58 +840,61 @@ static void release_buffer_refs(KernelBinder *binder, KernelBinderTransaction *t
     }
 }
 
-static int buffer_at(const KernelBinderTransaction *tx, uint64_t index, BinderBuffer *buffer) {
-    uint64_t where = parcel_offset(tx, index);
+static int buffer_at(KernelBinder *binder, const KernelBinderTransaction *tx, uint64_t index, BinderBuffer *buffer) {
+    uint64_t where = parcel_offset(binder, tx, index);
     if (where > tx->data_size || tx->data_size - where < sizeof(*buffer)) return -LINUX_EINVAL;
-    memcpy(buffer, tx->payload + where, sizeof(*buffer));
+    memcpy(buffer, transaction_payload(binder, tx) + where, sizeof(*buffer));
     return buffer->type == BINDER_TYPE_PTR ? 0 : -LINUX_EINVAL;
 }
 
 // The receiver may fix up the preceding buffer, or resume at an ancestor
 // after the slot that linked the last child. This prevents overlapping fixups.
-static int validate_parent(const KernelBinderTransaction *tx, const BinderBuffer *buffer, uint64_t index,
+static int validate_parent(KernelBinder *binder, const KernelBinderTransaction *tx, const BinderBuffer *buffer, uint64_t index,
                            uint64_t last) {
     if (buffer->parent >= index) return -LINUX_EINVAL;
     uint64_t minimum = 0;
     while (last != buffer->parent) {
         BinderBuffer previous;
-        if (last >= index || buffer_at(tx, last, &previous) || !(previous.flags & BINDER_BUFFER_HAS_PARENT))
+        if (last >= index || buffer_at(binder, tx, last, &previous) || !(previous.flags & BINDER_BUFFER_HAS_PARENT))
             return -LINUX_EINVAL;
         minimum = previous.parent_offset + sizeof(uint64_t);
         last = previous.parent;
     }
     BinderBuffer parent;
-    if (buffer_at(tx, last, &parent) || buffer->parent_offset < minimum ||
+    if (buffer_at(binder, tx, last, &parent) || buffer->parent_offset < minimum ||
         buffer->parent_offset > parent.length || parent.length - buffer->parent_offset < sizeof(uint64_t))
         return -LINUX_EINVAL;
     return 0;
 }
 
-static int copy_buffer(KernelBinderTransaction *tx, const GuestMemory *memory, uint64_t index, uint64_t offset,
+static int copy_buffer(KernelBinder *binder, KernelBinderTransaction *tx, const GuestMemory *memory, uint64_t index, uint64_t offset,
                        uint64_t last, uint64_t *next, uint64_t limit) {
     BinderBuffer buffer;
-    memcpy(&buffer, tx->payload + offset, sizeof(buffer));
+    unsigned char *payload = transaction_payload(binder, tx);
+    memcpy(&buffer, payload + offset, sizeof(buffer));
     if ((buffer.flags & ~BINDER_BUFFER_HAS_PARENT) || buffer.length > limit - *next ||
         align_buffer(buffer.length) > limit - *next)
         return -LINUX_EINVAL;
-    if ((buffer.flags & BINDER_BUFFER_HAS_PARENT) && validate_parent(tx, &buffer, index, last))
+    if ((buffer.flags & BINDER_BUFFER_HAS_PARENT) && validate_parent(binder, tx, &buffer, index, last))
         return -LINUX_EINVAL;
-    if (buffer.length && guest_copy_in(memory, buffer.buffer, tx->payload + *next, (size_t)buffer.length))
+    if (buffer.length && guest_copy_in(memory, buffer.buffer, payload + *next, (size_t)buffer.length))
         return -LINUX_EFAULT;
     buffer.buffer = *next; // a relative offset, patched to the receiver's mapping when delivered
     *next += align_buffer(buffer.length);
-    memcpy(tx->payload + offset, &buffer, sizeof(buffer));
+    memcpy(payload + offset, &buffer, sizeof(buffer));
     return 0;
 }
 
 static int copy_fd_array(BinderFile *file, KernelBinderTransaction *tx, uint64_t index, uint64_t offset,
                          int accept_fds) {
     BinderFdArray array;
-    memcpy(&array, tx->payload + offset, sizeof(array));
+    KernelBinder *binder = file->instance->binder;
+    unsigned char *payload = transaction_payload(binder, tx);
+    memcpy(&array, payload + offset, sizeof(array));
     if (!accept_fds) return -LINUX_EPERM;
     if (array.parent >= index || (array.parent_offset & 3)) return -LINUX_EINVAL;
     BinderBuffer parent;
-    if (buffer_at(tx, array.parent, &parent) || array.parent_offset > parent.length ||
+    if (buffer_at(binder, tx, array.parent, &parent) || array.parent_offset > parent.length ||
         array.num_fds > (parent.length - array.parent_offset) / sizeof(int32_t) ||
         array.num_fds > KERNEL_BINDER_FDS - tx->fd_count)
         return -LINUX_EINVAL;
@@ -821,7 +904,7 @@ static int copy_fd_array(BinderFile *file, KernelBinderTransaction *tx, uint64_t
     for (uint64_t i = 0; i < array.num_fds; ++i) {
         int32_t fd;
         uint32_t position = (uint32_t)(at + i * sizeof(fd));
-        memcpy(&fd, tx->payload + position, sizeof(fd));
+        memcpy(&fd, payload + position, sizeof(fd));
         int error = hold_fd(file, tx, position, fd, 1);
         if (error) return error;
     }
@@ -856,7 +939,7 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
     if (!to || !(binder->procs[to - 1].flags & PROC_MAPPED)) {
         trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, to, node, data->code,
                     -LINUX_ESRCH, 0, 0, 0);
-        if (reply && pending) finish_request(pending);
+        if (reply && pending) finish_request(binder, pending);
         return post(binder, file->id, tid, BR_DEAD_REPLY, 0, 0);
     }
     if (data->data_size > KERNEL_BINDER_PAYLOAD ||
@@ -865,18 +948,24 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
         extra > KERNEL_BINDER_PAYLOAD - align_buffer(data->data_size) - data->offsets_size) {
         trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, to, node, data->code,
                     -LINUX_EINVAL, 0, data->data_size, data->offsets_size);
+        if (reply) fail_pending_reply(binder, pending);
         return post(binder, file->id, tid, BR_FAILED_REPLY, 0, 0);
     }
     uint64_t padded = align_buffer(data->data_size);
     KernelBinderTransaction *tx = NULL;
-    for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i)
-        if (!binder->transactions[i].state) { tx = &binder->transactions[i]; break; }
+    for (unsigned word = 0; word < (KERNEL_BINDER_TRANSACTIONS + 63) / 64 && !tx; ++word) {
+        uint64_t free = ~binder->transaction_live[word];
+        if (!free) continue;
+        unsigned index = word * 64 + (unsigned)__builtin_ctzll(free);
+        if (index < KERNEL_BINDER_TRANSACTIONS) tx = &binder->transactions[index];
+    }
     if (!tx) {
         trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, to, node, data->code,
                     -LINUX_ENOSPC, 0, 0, 0);
+        if (reply) fail_pending_reply(binder, pending);
         return post(binder, file->id, tid, BR_FAILED_REPLY, 0, 0);
     }
-    memset(tx, 0, offsetof(KernelBinderTransaction, payload));
+    memset(tx, 0, sizeof(*tx));
     tx->from = file->id;
     tx->to = to;
     tx->from_tid = tid;
@@ -890,25 +979,46 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
     tx->offsets_size = (uint32_t)data->offsets_size;
     tx->extra_size = (uint32_t)extra;
     if (reply) tx->response_to = 1;
-    if ((data->data_size && guest_copy_in(memory, data->data, tx->payload, (size_t)data->data_size)) ||
-        (data->offsets_size && guest_copy_in(memory, data->offsets, tx->payload + padded, (size_t)data->offsets_size)))
+    uint64_t size = buffer_size(tx);
+    KernelBinderProc *receiver = &binder->procs[to - 1];
+    uint64_t at = buffer_offset(binder, to, receiver->mapped_size, size);
+    uint64_t charge = size + 104; // Linux's async quota also accounts for the binder_buffer record.
+    if (at == UINT64_MAX || (tx->one_way &&
+        (receiver->async_used > receiver->mapped_size / 2 ||
+         charge > receiver->mapped_size / 2 - receiver->async_used)) ||
+        allocate_payload(binder, tx, size)) {
+        trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, to, node, data->code,
+                    -LINUX_ENOSPC, 0, size, receiver->mapped_size);
+        if (reply) fail_pending_reply(binder, pending);
+        return post(binder, file->id, tid, BR_FAILED_REPLY, 0, 0);
+    }
+    tx->buffer_offset = (uint32_t)at;
+    tx->buffer_reserved = 1;
+    if (tx->one_way) receiver->async_used += tx->async_charge = (uint32_t)charge;
+    unsigned char *payload = transaction_payload(binder, tx);
+    if ((data->data_size && guest_copy_in(memory, data->data, payload, (size_t)data->data_size)) ||
+        (data->offsets_size && guest_copy_in(memory, data->offsets, payload + padded, (size_t)data->offsets_size))) {
+        release_allocation(binder, tx);
+        tx->buffer_reserved = 0;
+        if (reply) fail_pending_reply(binder, pending);
         return -LINUX_EFAULT;
-    memset(tx->payload + data->data_size, 0, (size_t)(padded - data->data_size));
+    }
+    memset(payload + data->data_size, 0, (size_t)(padded - data->data_size));
     uint64_t next = padded + data->offsets_size, limit = next + extra;
-    memset(tx->payload + next, 0, (size_t)extra);
+    memset(payload + next, 0, (size_t)extra);
     uint64_t previous = 0, last_buffer = UINT64_MAX;
     int error = 0;
     for (uint64_t i = 0; !error && i < data->offsets_size / sizeof(uint64_t); ++i) {
-        uint64_t offset = parcel_offset(tx, i);
+        uint64_t offset = parcel_offset(binder, tx, i);
         BinderObject object;
         if (offset < previous || (offset & 3) || offset > data->data_size || data->data_size - offset < sizeof(object)) {
             error = -LINUX_EINVAL;
             break;
         }
-        memcpy(&object, tx->payload + offset, sizeof(object));
+        memcpy(&object, payload + offset, sizeof(object));
         if (object.type == BINDER_TYPE_PTR) {
             error = data->data_size - offset < sizeof(BinderBuffer) ? -LINUX_EINVAL
-                         : copy_buffer(tx, memory, i, offset, last_buffer, &next, limit);
+                         : copy_buffer(binder, tx, memory, i, offset, last_buffer, &next, limit);
             last_buffer = i;
             previous = offset + sizeof(BinderBuffer);
         } else if (object.type == BINDER_TYPE_FDA) {
@@ -917,7 +1027,7 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
             previous = offset + sizeof(BinderFdArray);
         } else {
             error = translate_object(file, tx, &object, (uint32_t)offset, accept_fds);
-            memcpy(tx->payload + offset, &object, sizeof(object));
+            memcpy(payload + offset, &object, sizeof(object));
             previous = offset + sizeof(object);
         }
         if (!error) ++tx->translated_objects;
@@ -932,23 +1042,23 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
                     error, 0, tx->data_size, tx->offsets_size);
         release_buffer_refs(binder, tx);
         release_rights(instance, tx);
-        if (reply) {
-            post(binder, pending->from, pending->from_tid, BR_FAILED_REPLY, 0, 0);
-            finish_request(pending);
-        }
+        release_allocation(binder, tx);
+        tx->buffer_reserved = 0;
+        if (reply) fail_pending_reply(binder, pending);
         return post(binder, file->id, tid, BR_FAILED_REPLY, 0, 0);
     }
-    tx->state = TX_QUEUED;
+    transaction_state(binder, tx, TX_QUEUED);
     tx->sequence = ++binder->sequence;
     trace_event(binder, reply ? KERNEL_BINDER_TRACE_REPLY : KERNEL_BINDER_TRACE_QUEUE,
                 file->id, to, node, tx->code, 0, tx->sequence, tx->data_size, tx->offsets_size);
-    if (reply) finish_request(pending);
+    if (reply) finish_request(binder, pending);
     return 0;
 }
 
 static void free_buffer(BinderFile *file, uint64_t address) {
     KernelBinder *binder = file->instance->binder;
-    for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
+    for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
+         i = next_transaction(binder, i + 1)) {
         KernelBinderTransaction *tx = &binder->transactions[i];
         if (!tx->buffer_live || tx->to != file->id || address != file->address + tx->buffer_offset) continue;
         if (tx->flags & TF_CLEAR_BUF) {
@@ -956,11 +1066,14 @@ static void free_buffer(BinderFile *file, uint64_t address) {
             memset(file->view + tx->buffer_offset, 0, (size_t)size);
             host_memory_publish(file->backing, tx->buffer_offset, size);
         }
+        if (tx->one_way && tx->node) --binder->nodes[tx->node - 1].async_live;
         release_buffer_refs(binder, tx);
         trace_event(binder, KERNEL_BINDER_TRACE_FREE, file->id, tx->from, tx->node,
                     tx->code, 0, tx->sequence, address, 0);
         tx->buffer_live = 0;
-        if (tx->one_way || tx->state == TX_REPLIED || tx->response_to) tx->state = 0;
+        tx->buffer_reserved = 0;
+        release_allocation(binder, tx);
+        if (tx->one_way || tx->state == TX_REPLIED || tx->response_to) transaction_state(binder, tx, 0);
         return;
     }
 }
@@ -988,7 +1101,12 @@ static void thread_exit(Instance *instance, uint32_t proc, int32_t tid) {
         if (!tx->response_to && !tx->one_way && tx->state != TX_REPLIED && tx->from)
             post(binder, tx->from, tx->from_tid, BR_DEAD_REPLY, 0, 0);
         release_rights(instance, tx);
-        finish_request(tx);
+        if (!tx->buffer_live) {
+            release_buffer_refs(binder, tx);
+            release_allocation(binder, tx);
+            tx->buffer_reserved = 0;
+        }
+        finish_request(binder, tx);
     }
 }
 
@@ -1146,19 +1264,26 @@ static uint64_t buffer_size(const KernelBinderTransaction *tx) {
     return length ? length : 8;
 }
 
-static uint64_t buffer_offset(const BinderFile *file, uint64_t length) {
-    const KernelBinder *binder = file->instance->binder;
-    uint64_t at = 0;
-    while (at <= file->size && length <= file->size - at) {
-        uint64_t next = at;
-        for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
-            const KernelBinderTransaction *tx = &binder->transactions[i];
-            if (!tx->buffer_live || tx->to != file->id) continue;
-            uint64_t end = tx->buffer_offset + buffer_size(tx);
-            if (tx->buffer_offset < at + length && end > next) next = end;
+static uint64_t buffer_offset(KernelBinder *binder, uint32_t proc, uint64_t size, uint64_t length) {
+    uint64_t hint = binder->procs[proc - 1].buffer_hint;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        uint64_t at = pass ? 0 : hint;
+        uint64_t limit = pass ? hint : size;
+        while (at <= limit && length <= limit - at) {
+            uint64_t next = at;
+            for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
+                 i = next_transaction(binder, i + 1)) {
+                const KernelBinderTransaction *tx = &binder->transactions[i];
+                if (!tx->buffer_reserved || tx->to != proc) continue;
+                uint64_t end = tx->buffer_offset + buffer_size(tx);
+                if (tx->buffer_offset < at + length && end > next) next = end;
+            }
+            if (at == next) {
+                binder->procs[proc - 1].buffer_hint = at + length == size ? 0 : (uint32_t)(at + length);
+                return at;
+            }
+            at = next;
         }
-        if (at == next) return at;
-        at = next;
     }
     return UINT64_MAX;
 }
@@ -1204,16 +1329,16 @@ static int32_t sender_pid(const BinderFile *file, const KernelBinderTransaction 
     return kernel_ptable_pid_visible(instance->processes, file->pid, instance->binder->procs[tx->from - 1].pid);
 }
 
-static void fixup_buffers(const KernelBinderTransaction *tx, unsigned char *view, uint64_t base) {
+static void fixup_buffers(KernelBinder *binder, const KernelBinderTransaction *tx, unsigned char *view, uint64_t base) {
     for (uint64_t i = 0; i < tx->offsets_size / sizeof(uint64_t); ++i) {
         BinderBuffer buffer;
-        if (buffer_at(tx, i, &buffer)) continue;
+        if (buffer_at(binder, tx, i, &buffer)) continue;
         uint64_t address = base + buffer.buffer;
-        uint64_t offset = parcel_offset(tx, i) + offsetof(BinderBuffer, buffer);
+        uint64_t offset = parcel_offset(binder, tx, i) + offsetof(BinderBuffer, buffer);
         memcpy(view + offset, &address, sizeof(address));
         if (buffer.flags & BINDER_BUFFER_HAS_PARENT) {
             BinderBuffer parent;
-            if (!buffer_at(tx, buffer.parent, &parent))
+            if (!buffer_at(binder, tx, buffer.parent, &parent))
                 memcpy(view + parent.buffer + buffer.parent_offset, &address, sizeof(address));
         }
     }
@@ -1224,15 +1349,17 @@ static int deliver(BinderFile *file, const GuestMemory *memory, uint64_t address
     uint32_t code = tx->response_to ? BR_REPLY : BR_TRANSACTION;
     unsigned char output[sizeof(code) + sizeof(BinderTransaction)];
     int32_t tid = kernel_current->tid;
-    uint64_t length = buffer_size(tx), at = buffer_offset(file, length);
-    if (!file->view || at == UINT64_MAX) {
+    uint64_t length = buffer_size(tx), at = tx->buffer_offset;
+    if (!file->view || !tx->buffer_reserved || at > file->size || length > file->size - at) {
         trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, tx->from, tx->node,
                     tx->code, -LINUX_ENOSPC, tx->sequence, length, file->size);
         if (!tx->one_way && !tx->response_to && tx->from)
             post(binder, tx->from, tx->from_tid, BR_FAILED_REPLY, 0, 0);
         release_buffer_refs(binder, tx);
         release_rights(file->instance, tx);
-        tx->state = 0;
+        release_allocation(binder, tx);
+        tx->buffer_reserved = 0;
+        transaction_state(binder, tx, 0);
         code = BR_FAILED_REPLY;
         return guest_copy_out(memory, address, &code, sizeof(code)) ? -LINUX_EFAULT : (int)sizeof(code);
     }
@@ -1257,9 +1384,9 @@ static int deliver(BinderFile *file, const GuestMemory *memory, uint64_t address
     if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(output), GUEST_WRITE) != sizeof(output))
         return -LINUX_EFAULT;
     unsigned char *view = file->view + at;
-    if (tx->data_size || tx->offsets_size) memcpy(view, tx->payload, (size_t)length);
+    if (tx->data_size || tx->offsets_size) memcpy(view, transaction_payload(binder, tx), (size_t)length);
     else memset(view, 0, (size_t)length);
-    fixup_buffers(tx, view, data.data);
+    fixup_buffers(binder, tx, view, data.data);
     int descriptors[KERNEL_BINDER_FDS], error = 0;
     unsigned installed = 0;
     while (installed < tx->fd_count) {
@@ -1292,22 +1419,26 @@ static int deliver(BinderFile *file, const GuestMemory *memory, uint64_t address
             post(binder, tx->from, tx->from_tid, BR_FAILED_REPLY, 0, 0);
         release_buffer_refs(binder, tx);
         release_rights(file->instance, tx);
-        tx->state = 0;
+        release_allocation(binder, tx);
+        tx->buffer_reserved = 0;
+        transaction_state(binder, tx, 0);
         code = BR_FAILED_REPLY;
         return guest_copy_out(memory, address, &code, sizeof(code)) ? -LINUX_EFAULT : (int)sizeof(code);
     }
     release_rights(file->instance, tx);
-    tx->buffer_offset = (uint32_t)at;
     tx->buffer_live = 1;
+    if (tx->one_way && tx->node) ++binder->nodes[tx->node - 1].async_live;
     tx->to_tid = tid;
-    tx->state = TX_DELIVERED;
+    transaction_state(binder, tx, TX_DELIVERED);
     trace_event(binder, KERNEL_BINDER_TRACE_DELIVER, file->id, tx->from, tx->node,
                 tx->code, (int)code, tx->sequence, data.data, data.offsets);
     return (int)sizeof(output);
 }
 
 static int pending_oneway(const KernelBinder *binder, const KernelBinderTransaction *queued) {
-    for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
+    if (queued->node) return binder->nodes[queued->node - 1].async_live != 0;
+    for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
+         i = next_transaction(binder, i + 1)) {
         const KernelBinderTransaction *tx = &binder->transactions[i];
         if (tx->buffer_live && tx->one_way && tx->to == queued->to && tx->node == queued->node) return 1;
     }
@@ -1315,7 +1446,8 @@ static int pending_oneway(const KernelBinder *binder, const KernelBinderTransact
 }
 
 static int awaiting_reply(const KernelBinder *binder, uint32_t proc, int32_t tid) {
-    for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
+    for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
+         i = next_transaction(binder, i + 1)) {
         const KernelBinderTransaction *tx = &binder->transactions[i];
         if (!tx->one_way && !tx->response_to && tx->from == proc && tx->from_tid == tid &&
             (tx->state == TX_QUEUED || tx->state == TX_DELIVERED)) return 1;
@@ -1347,7 +1479,8 @@ static void ready_work(BinderFile *file, KernelBinderEvent **event, KernelBinder
         if (candidate->owner == file->id && candidate->notice_tid == tid && candidate->notice_sequence &&
             candidate->notice_sequence < thread_sequence) thread_sequence = candidate->notice_sequence;
     }
-    for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
+    for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
+         i = next_transaction(binder, i + 1)) {
         KernelBinderTransaction *candidate = &binder->transactions[i];
         if (candidate->state == TX_QUEUED && candidate->to == file->id && candidate->to_tid == tid &&
             candidate->to_tid && candidate->sequence < thread_sequence) thread_sequence = candidate->sequence;
@@ -1363,7 +1496,8 @@ static void ready_work(BinderFile *file, KernelBinderEvent **event, KernelBinder
             sequence = candidate->sequence;
         }
     }
-    for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
+    for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
+         i = next_transaction(binder, i + 1)) {
         KernelBinderTransaction *candidate = &binder->transactions[i];
         if (candidate->state != TX_QUEUED || candidate->to != file->id) continue;
         if (candidate->to_tid ? candidate->to_tid != tid : !looper) continue;
@@ -1703,6 +1837,7 @@ static int64_t binder_mmap(void *object, const uint64_t args[6], KernelFileMap m
                 file->backing = handle;
                 file->view = view;
                 instance->binder->procs[file->id - 1].flags |= PROC_MAPPED;
+                instance->binder->procs[file->id - 1].mapped_size = (uint32_t)size;
                 unlock(instance);
                 return address;
             }
@@ -1733,14 +1868,20 @@ static void close_endpoint(Instance *instance, uint32_t id) {
         if (tx->to == id) {
             if (tx->from && tx->from != id && !tx->response_to && !tx->one_way && tx->state != TX_REPLIED)
                 post(binder, tx->from, tx->from_tid, BR_DEAD_REPLY, 0, 0);
+            if (tx->buffer_live && tx->one_way && tx->node) --binder->nodes[tx->node - 1].async_live;
             release_buffer_refs(binder, tx);
             release_rights(instance, tx);
-            tx->state = tx->buffer_live = 0;
+            release_allocation(binder, tx);
+            tx->buffer_reserved = 0;
+            transaction_state(binder, tx, 0);
+            tx->buffer_live = 0;
         } else if (tx->from == id) {
             if (!tx->one_way && !tx->response_to && tx->state == TX_QUEUED) {
                 release_buffer_refs(binder, tx);
                 release_rights(instance, tx);
-                tx->state = 0;
+                release_allocation(binder, tx);
+                tx->buffer_reserved = 0;
+                transaction_state(binder, tx, 0);
             }
             tx->from = 0;
         }

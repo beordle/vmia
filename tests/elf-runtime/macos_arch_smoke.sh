@@ -43,6 +43,9 @@ check_arm64() {
         "$root/tests/android/binder_interrupt.c" -o "$out/binder-interrupt" || return
     "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:immutable" /binder-interrupt || return
     "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror \
+        "$root/tests/android/binder_isolation.c" -o "$out/binder-isolation" || return
+    "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:immutable" /binder-isolation || return
+    "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror \
         "$root/tests/android/bind_mount.c" -o "$out/bind-mount" || return
     mkdir -p "$out/input/package/sub" || return
     touch "$out/input/package/sub/file" || return

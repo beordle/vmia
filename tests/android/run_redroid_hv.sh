@@ -43,10 +43,29 @@ for name in ('default.prop', 'build.prop'):
                         'ro.vendor.product.cpu.abilist32=')
     text = text.replace('ro.product.first_api_level=29', 'ro.product.first_api_level=27')
     if name == 'build.prop':
-        text += '\nro.hardware.egl=swiftshader\nro.hardware.gralloc=redroid\nro.hardware.vulkan=pastel\n'
+        text += ('\nro.hardware.egl=swiftshader\nro.hardware.gralloc=redroid\n'
+                 'ro.hardware.vulkan=pastel\ndebug.stagefright.ccodec=1\n')
     (state / 'upper/vendor' / name).write_text(text)
 primary = (root / 'init.zygote64_32.rc').read_text().split('service zygote_secondary ', 1)[0]
 (state / 'upper/init.zygote64.rc').write_text(primary)
+
+def patch_instruction(path, offset, before, after):
+    data = bytearray(path.read_bytes())
+    if data[offset:offset + len(before)] != before:
+        raise RuntimeError(f'unrecognized ReDroid 10 binary: {path} at {offset:#x}')
+    data[offset:offset + len(after)] = after
+    path.write_bytes(data)
+
+# ReDroid's 32-bit OMX service cannot run in this 64-bit guest. Its 64-bit
+# client otherwise waits forever for IOmxStore and stalls SystemUI. Let the
+# existing null-service handling run, while Codec2 provides software codecs.
+patch_instruction(state / 'system/lib64/android.hardware.media.omx@1.0.so',
+                  0x66ed0, bytes.fromhex('e1030032'), bytes.fromhex('e1031f2a'))
+
+# This ReDroid vold build ignores SIGCHLD and cannot reap the FUSE helper.
+# Restore its normal wait path; VMIA still implements Linux wait semantics.
+patch_instruction(state / 'system/bin/vold',
+                  0x2707e, bytes.fromhex('0032'), bytes.fromhex('1f2a'))
 PY
 set -- "$vmia" run --name redroid --engine hv --debug aarch64-4k --debug "hv-vcpus=$vcpus"
 if [ "${VMIA_ANDROID_TRACE:-0}" = 1 ]; then set -- "$@" --trace=binder; fi
