@@ -217,6 +217,7 @@ def windows():
             last_error = error
             time.sleep(0.2)
             continue
+        deadline = time.monotonic() + 180
         raw.settimeout(120)
         sock = ctx.wrap_socket(raw, server_hostname="vmia-linux")
         with sock.makefile("rb", buffering=0) as stream:
@@ -336,8 +337,12 @@ def exercise(root, program, mode, failovers, recover=False):
 
 def test():
     python = ["/usr/bin/python3", "-B", "/live_writer.py"]
+    node = ["/usr/bin/node", "/live_writer.js"]
+    # Repeat the multithreaded workload in both directions. Each run has an
+    # independent store. A subsequent pass can never mask a failed transfer.
     cases = [(python, "lazy", ["drop", "crash"], False),
-             (["/usr/bin/node", "/live_writer.js"], "eager", [], False),
+             (node, "eager", [], False), (node, "lazy", [], False),
+             (node, "eager", [], False), (node, "lazy", [], False),
              (python, "eager", [], True),
              (["/usr/bin/counter", "--fork", "--shared-image"], "lazy", [], False)]
     failures = []
@@ -349,7 +354,7 @@ def test():
                     exercise(Path(work), program, mode, faults, recover)
             except Exception:
                 traceback.print_exc()
-                failures.append(program)
+                failures.append((program, mode, recover))
     finally:
         endpoint("stop")
     check(not failures, failures)
