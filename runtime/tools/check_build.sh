@@ -370,6 +370,7 @@ tests/net/*                         LN
 examples/coding-agent/*             L
 tests/matrix/managed_handoff.py     L
 tests/matrix/crash_after_commit.py  L
+tests/matrix/live_*                L
 tests/matrix/counter*               L
 runtime/tools/handoff.py            L
 tests/migrate/hosts.sh              L

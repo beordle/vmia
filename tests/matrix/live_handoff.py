@@ -63,13 +63,13 @@ def tls(server):
 
 
 @contextlib.contextmanager
-def accept():
+def accept(timeout=60):
     context = tls(True)
     with socket.socket() as server:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind(address())
         server.listen(1)
-        server.settimeout(60)
+        server.settimeout(timeout)
         conn, _ = server.accept()
     with conn:
         conn.settimeout(120)
@@ -90,6 +90,7 @@ def send(stream, data):
 def relay(src, dst):
     import handoff
     header = src.readline(160)
+    check(len(header.split()) == 3, "peer did not supply a snapshot header")
     _, size, _ = header.split()
     send(dst, header)
     handoff.copy_cut(src, dst, int(size))
@@ -99,7 +100,7 @@ def relay(src, dst):
 def endpoint(action):
     # Invoked via handoff.py --to. Forward only the protocol's known messages.
     src, dst = sys.stdin.buffer, sys.stdout.buffer
-    with accept() as peer:
+    with accept(150 if action == "ping" else 60) as peer:
         if action == "ping":
             send(peer, b"ping\n")
             check(peer.readline() == b"READY\n", "paired runner not ready")

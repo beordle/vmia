@@ -574,6 +574,29 @@ static DarwinGuestSpace *owner(const MmSpace *space) { return space->context; }
 static int window_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                       const MmSource *source, uint64_t offset) {
     int fd = source ? (int)source->host_file : -1;
+    if (source && source->contents) {
+        // A packed file has bytes but no Darwin fd. The final partial page
+        // keeps the zero tail of its anonymous mapping. Copy across slots
+        // before exposing the requested protections to the guest.
+        DarwinGuestSpace *self = owner(space);
+        int native = MAP_ANON | (flags & MM_SHARED ? MAP_SHARED : MAP_PRIVATE);
+        int error = map_range(self, start, size, PROT_READ | PROT_WRITE, native, -1, 0);
+        if (error) return error;
+        if (offset < source->length) {
+            uint64_t length = source->length - offset;
+            if (length > size) length = size;
+            for (uint64_t done = 0; done < length;) {
+                size_t piece = guest_window_piece(&self->window.view, start + done, length - done);
+                memcpy(darwin_space_at(self, start + done), (const char *)source->contents + offset + done, piece);
+                done += piece;
+            }
+        }
+        int protection = host_protection(access);
+        if (protection != (PROT_READ | PROT_WRITE))
+            error = guest_window_each_piece(&self->window.view, start, size, protect_piece, &protection);
+        if (error) unmap_range(self, start, size);
+        return error;
+    }
     if (source && fd < 0) return -LINUX_ENOTSUP;
     if (owner(space)->kind == DARWIN_SPACE_SUBPAGES && source && source->immutable_file)
         flags &= ~MM_SHARED; // HV must wire a writable host view even for a read-only Stage-2 mapping.

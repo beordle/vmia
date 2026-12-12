@@ -1201,7 +1201,9 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
             if (err) return FAIL(save, err, "out of memory planning snapshot regions");
             continue;
         }
-        bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED &&
+        bool image = (region.permissions & GUEST_IMAGE_COPY) && !region.object.generation &&
+                     (region.permissions & (GUEST_WRITE | GUEST_SHARED_NO_WRITE)) == GUEST_SHARED_NO_WRITE;
+        bool external = !image && (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED &&
                         (save->mapped_file || (region.permissions & GUEST_WRITE) || region.object.generation);
         if ((region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == (GUEST_SHARED | GUEST_ANONYMOUS) &&
             !external && !darwin_proc && save->session_member != SNAPSHOT_STANDALONE)
@@ -2449,6 +2451,11 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
                     (unsigned long long)region.size, (unsigned long long)space->low, (unsigned long long)space->high);
     // What the region maps, where the record goes on (REGION_*): absent in older snapshots.
     uint8_t kind = in->position < in->size ? snapshot_get_u8(in) : REGION_MEMORY;
+    if ((region.permissions & GUEST_IMAGE_COPY) &&
+        (stack || kind != REGION_MEMORY ||
+         (region.permissions & (GUEST_SHARED | GUEST_SHARED_NO_WRITE | GUEST_WRITE | GUEST_ANONYMOUS)) !=
+             (GUEST_SHARED | GUEST_SHARED_NO_WRITE)))
+        return FAIL(restore, -LINUX_EINVAL, "invalid immutable image mapping");
     if (!stack && kind == REGION_PATH_FILE) return restore_path_region(restore, state, in, region);
     if (!stack && kind == REGION_RO_FILE) return restore_ro_file_region(restore, state, in, region);
     if (!stack && kind == REGION_RO_FILE_REBASED) return restore_ro_file_rebased_region(restore, state, in, region, 0);
@@ -2486,9 +2493,7 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
             // REGION_MEMORY carries copied image bytes inline. A read-only
             // image has no object ID on the source. Inventing one here would
             // reclassify it as an external file on the next snapshot.
-            bool image = (region.permissions & (GUEST_ANONYMOUS | GUEST_SHARED_NO_WRITE | GUEST_WRITE)) ==
-                         GUEST_SHARED_NO_WRITE;
-            if (!image && memory->objects &&
+            if (!(region.permissions & GUEST_IMAGE_COPY) && memory->objects &&
                 (error = kernel_object_get(memory->objects, &anonymous, &state->shared_object)))
                 return FAIL(restore, error, "cannot keep the shared memory at 0x%llx", (unsigned long long)start);
         }

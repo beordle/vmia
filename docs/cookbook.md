@@ -76,11 +76,21 @@ python3 handoff.py status --store ./job
 python3 handoff.py status --store ./job --attempt ATTEMPT
 ```
 
+Choose a CPU baseline supported on both hosts at launch. The x86-64 Linux and Windows test uses `run --cpu x86-64-v2`. Add `--timings` to `move` to log the snapshot size and elapsed milliseconds on stderr. The controller measures from requesting the cut to sending the grant, including staging and network waits. This interval does not measure guest downtime. The application may keep writing while the request is in flight.
+
 Omit `--lazy` for eager restore. Each successful transfer advances the revision. For another host, pass `--to /absolute/path/to/endpoint` to `move`. This trusted executable receives one argument. For `receive` it must run `python3 handoff.py receive --root base.pack --lazy` on the destination with an identical local pack. For `send` it runs `python3 handoff.py send` there to move the guest out again. Use the same remote instance registry for both. Relay binary stdin and stdout over a private authenticated connection without a terminal, banners or text conversion. Preserve exit status and route diagnostics to stderr. Keep the endpoint path stable. Omit `--to` to move back to the controller host.
 
 If the controller dies, check the attempt before acting. A stranded `preparing` attempt can be cancelled with `python3 handoff.py cancel --store ./job --attempt ATTEMPT`. A `committed` attempt has an unspent grant. Run `python3 handoff.py resume --store ./job --root base.pack --attempt ATTEMPT` to stage the same target again. A `retiring` record has no durable transfer decision. The controller refuses to guess whether the source exited. A `granted` record has spent its grant, even if the last reply was lost. Neither allows a second grant.
 
 Keep the authority database, snapshots and endpoint wrappers private. Never clone the store, restore its snapshots manually or use a network filesystem for the database. Snapshots contain guest memory. This protects one managed pack and its private upper during transfer. It does not fence external services, shared directories or arbitrary copies launched outside the controller. Running writes remain in memory between cuts. The controller uses stdin for the protocol, so use a noninteractive guest.
+
+### Testing a live transfer on two self-hosted runners
+
+Dispatch `release-preflight.yml` with `live_handoff=true` from a trusted branch. Use one Linux x64 and one Windows x64 runner labelled `vmia`. The Windows runner needs a private route to TCP 47961 on the Linux runner. Limit access to that peer. The job makes no network policy changes. Both jobs need outbound access to Actions and the fixture downloads. They exchange only public certificates and the static guest fixture through workflow artifacts. Each attempt generates a fresh pair of identities. The test transfers guest snapshots directly over mutual TLS. A rerun needs both jobs.
+
+The [test](../tests/matrix/live_handoff.py) verifies sequential file writes, readback and ownership revisions. Its output gap is the interval between the last observed source line and the first target line on the controller. This includes the guest sleep interval and output transport. Snapshot size excludes the preinstalled pack and transport overhead.
+
+### Remote page loading outside managed handoff
 
 For remote lazy restore, first upload the trusted `.snap` to an HTTPS endpoint that serves byte-range requests with `206 Partial Content`. Pass that URL in place of the local snapshot path to `vmia restore --lazy` and supply the matching root filesystem on the destination. See the [lazy restore design and compatibility notes](../runtime/refactor/43-lazy-snapshot-cos.md).
 
