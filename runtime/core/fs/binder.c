@@ -1600,7 +1600,11 @@ static int64_t write_read(BinderFile *file, const GuestMemory *memory, uint64_t 
     if (guest_memory_prefix(memory, (GuestAddress){argument}, sizeof(io), GUEST_WRITE) != sizeof(io))
         return -LINUX_EFAULT;
     int64_t result = write_commands(file, memory, &io);
+    uint64_t read_consumed = io.read_consumed;
     if (!result && io.read_consumed < io.read_size) result = read_commands(file, memory, &io);
+    // Linux only advances read_consumed when binder_thread_read succeeds. BR_NOOP may
+    // already be in the buffer when a blocking read is interrupted or parked.
+    if (result < 0) io.read_consumed = read_consumed;
     if (result < 0 && result != KERNEL_PARK) {
         lock(file->instance);
         trace_event(file->instance->binder, KERNEL_BINDER_TRACE_FAIL, file->id, 0, 0,
