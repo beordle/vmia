@@ -112,23 +112,11 @@ def lost_reply(work, vmia, pack):
     env = dict(os.environ, VMIA_HOME=str(work / "home"))
     script = [sys.executable, str(TOOLS / "handoff.py")]
     base = ["--store", store, "--vmia", vmia, "--root", pack]
-    # Simulate controller death after the durable decision, before writing G.
-    crash = """
-import sys, os
-sys.path.insert(0, sys.argv.pop(1))
-import handoff
-transition = handoff.Authority.transition
-def injected(self, attempt, old, new):
-    transition(self, attempt, old, new)
-    if new == 'committed':
-        os._exit(77)
-handoff.Authority.transition = injected
-handoff.main()
-"""
+    crash = Path(__file__).with_name("crash_after_commit.py")
     with subprocess.Popen([*script, "run", *base, "--", "/usr/bin/counter"],
                           stdout=subprocess.PIPE, env=env) as source:
         require(source.stdout.readline() == b"tick 1\n", "source did not start")
-        outcome = subprocess.run([sys.executable, "-c", crash, TOOLS, "move", *base, "--revision", "0"],
+        outcome = subprocess.run([sys.executable, crash, TOOLS, "move", *base, "--revision", "0"],
                                  env=env, capture_output=True, timeout=30)
         require(outcome.returncode == 77 and not outcome.stdout, f"failed crash injection: {outcome}")
         require(source.wait(timeout=10) == 0, "source still running")

@@ -1212,9 +1212,16 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
         unsigned char digest[SHA256_DIGEST_BYTES];
         if (external && !save->mapped_file) {
             if (darwin_proc) external = false;
-            else return FAIL(save, -LINUX_ENOTSUP,
-                             "a shared file mapping at 0x%llx: only shared mappings of tmpfs files are saved",
-                             (unsigned long long)region.start.value);
+            else {
+                KernelObjectKey key = {0};
+                if (memory->objects && kernel_object_valid(region.object))
+                    (void)kernel_object_key(memory->objects, region.object, &key);
+                return FAIL(save, -LINUX_ENOTSUP,
+                            "a shared file mapping at 0x%llx (size %llu, flags %#x, object %u): "
+                            "only shared mappings of tmpfs files are saved",
+                            (unsigned long long)region.start.value, (unsigned long long)region.size,
+                            region.permissions, key.kind);
+            }
         }
         if (external) {
             int err = save->mapped_file(save->host, &region, path, sizeof(path), &file);

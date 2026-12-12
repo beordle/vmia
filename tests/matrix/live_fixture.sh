@@ -4,7 +4,7 @@ set -eu
 out=$1
 mkdir -p "$out/public" "$out/root"
 python3 tests/matrix/live_handoff.py identity linux "$out" openssl
-cp tests/matrix/live_handoff.py runtime/tools/handoff.py "$out/public/"
+cp tests/matrix/crash_after_commit.py tests/matrix/live_handoff.py runtime/tools/handoff.py "$out/public/"
 sh runtime/tools/build_linux.sh "$out/linux" --arch x86_64
 sh runtime/tools/build_windows.sh "$out/win"
 cp "$out/win/vmia.exe" "$out/public/"

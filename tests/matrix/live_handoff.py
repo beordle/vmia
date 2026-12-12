@@ -112,6 +112,13 @@ def endpoint(action):
         if action == "send":
             send(peer, b"send\n")
             send(peer, src.readline(32))
+            if Path("mode").read_text() == "source-drop":
+                # A whole cut proves the remote source is frozen. Disconnect
+                # before the authority receives it or sends a retirement.
+                with open(os.devnull, "wb") as sink:
+                    relay(peer, sink)
+                Path("fault").write_text("source-drop")
+                return 1
             relay(peer, dst)
             if src.read(1) != b"C":
                 return 1
@@ -235,7 +242,7 @@ def windows():
     raise RuntimeError("timed out waiting for a controller request") from last_error
 
 
-def exercise(root, program, mode, failovers):
+def exercise(root, program, mode, failovers, recover=False):
     import handoff
     store = root / "ledger"
     base = ["--store", store, "--vmia", Path("linux/vmia").absolute(), "--root", PACK]
@@ -271,18 +278,32 @@ def exercise(root, program, mode, failovers):
             log.append(line(src))
             print(f"{failure}: source continued at {log[-1].decode()}", flush=True)
 
-        def transfer(before, cmd, label):
+        def transfer(before, cmd, label, restart=False):
             log.append(line(before))
             start = time.monotonic()
+            last = start
+            if restart:
+                cmd = [sys.executable, PUBLIC / "crash_after_commit.py", PUBLIC, *cmd[2:]]
             after = launch(cmd)
+            for entry in before.stdout:
+                last = time.monotonic()
+                log.append(entry.strip())
             check(before.wait(timeout=110) == 0, "source did not retire")
-            extra = before.stdout.read().splitlines()
-            log.extend(extra)
+            if restart:
+                check(after.wait(timeout=30) == 77 and not after.stdout.read(), "missed controller crash")
+                status = json.loads(subprocess.check_output([*tool, "status", "--store", store], env=env))
+                check(status["phase"] == "committed", "lost transfer decision")
+                resume = [*tool, "resume", *base, "--attempt", status["last_attempt"]]
+                after = launch(resume)
             first = line(after)
-            elapsed = time.monotonic() - start
+            now = time.monotonic()
             log.append(first)
-            print(f"{label}: request to first output {elapsed*1000:.0f} ms, "
-                  f"{(log[-2], first)}, extra source writes={len(extra)}", flush=True)
+            print(f"{label}: request to first output {(now-start)*1000:.0f} ms, "
+                  f"output gap {(now-last)*1000:.0f} ms, {(log[-2], first)}", flush=True)
+            if restart:
+                replay = subprocess.run(resume, env=env, capture_output=True, timeout=15)
+                check(replay.returncode and b"unspent" in replay.stderr and not replay.stdout, "grant replay")
+                print("PASS controller restarted after commit, grant replay denied", flush=True)
             return after
 
         Path("mode").write_text(mode)
@@ -291,7 +312,16 @@ def exercise(root, program, mode, failovers):
         back = [*tool, "move", *base, "--timings", "--revision", "1"]
         if mode == "eager":
             back.append("--lazy")
-        dst = transfer(mid, back, "Windows -> Linux")
+        if recover:
+            Path("mode").write_text("source-drop")
+            failed = subprocess.run(back, env=env, capture_output=True, timeout=110)
+            check(failed.returncode and not failed.stdout and Path("fault").read_text() == "source-drop",
+                  "source link failure did not interrupt handoff")
+            authority.check(1, "active")
+            log.append(line(mid))
+            print("Windows: continued after source link loss", flush=True)
+            Path("mode").write_text(mode)
+        dst = transfer(mid, back, "Windows -> Linux", recover)
         log.extend(dst.stdout.read().splitlines())
         check(dst.wait(timeout=30) == 0, "return failed")
         authority.check(2, "finished")
@@ -300,15 +330,17 @@ def exercise(root, program, mode, failovers):
 
 
 def test():
-    cases = [(["/usr/bin/python3", "-B", "/live_writer.py"], "lazy", ["drop", "crash"]),
-             (["/usr/bin/node", "/live_writer.js"], "eager", [])]
+    python = ["/usr/bin/python3", "-B", "/live_writer.py"]
+    cases = [(python, "lazy", ["drop", "crash"], False),
+             (["/usr/bin/node", "/live_writer.js"], "eager", [], False),
+             (python, "eager", [], True)]
     failures = []
     try:
-        for program, mode, faults in cases:
+        for program, mode, faults, recover in cases:
             print("Live handoff", program, mode, flush=True)
             try:
                 with tempfile.TemporaryDirectory(dir="/tmp") as work:
-                    exercise(Path(work), program, mode, faults)
+                    exercise(Path(work), program, mode, faults, recover)
             except Exception:
                 traceback.print_exc()
                 failures.append(program)
