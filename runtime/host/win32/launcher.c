@@ -832,6 +832,36 @@ static int start_detached(const RunSpec *spec) {
     return status;
 }
 
+// The guest PTY handles echo, line editing and signals. Change only real console
+// streams, in the caller, so a worker failure still restores the original modes.
+typedef struct {
+    HANDLE input, output;
+    DWORD in_mode, out_mode;
+    UINT in_cp, out_cp;
+} ConsoleMode;
+
+static void enter_console(ConsoleMode *saved, HANDLE input, HANDLE output, bool interactive) {
+    if (GetConsoleMode(output, &saved->out_mode)) {
+        saved->out_cp = GetConsoleOutputCP();
+        if (saved->out_cp) SetConsoleOutputCP(CP_UTF8);
+        DWORD mode = saved->out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        if (SetConsoleMode(output, mode)) saved->output = output;
+    }
+    if (interactive && GetConsoleMode(input, &saved->in_mode)) {
+        saved->in_cp = GetConsoleCP();
+        if (saved->in_cp) SetConsoleCP(CP_UTF8);
+        DWORD mode = saved->in_mode & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
+        if (SetConsoleMode(input, mode | ENABLE_VIRTUAL_TERMINAL_INPUT)) saved->input = input;
+    }
+}
+
+static void leave_console(const ConsoleMode *saved) {
+    if (saved->input) SetConsoleMode(saved->input, saved->in_mode);
+    if (saved->output) SetConsoleMode(saved->output, saved->out_mode);
+    if (saved->in_cp) SetConsoleCP(saved->in_cp);
+    if (saved->out_cp) SetConsoleOutputCP(saved->out_cp);
+}
+
 int instance_run(const RunSpec *spec) {
     if (spec->engine && strcmp(spec->engine, "hv") == 0) {
         fputs("vmia: --engine hv is only supported on macOS Apple Silicon\n", stderr);
@@ -845,6 +875,9 @@ int instance_run(const RunSpec *spec) {
         !DuplicateHandle(GetCurrentProcess(), detached.ready, GetCurrentProcess(), &request.launch.worker.ready, 0, TRUE,
                          DUPLICATE_SAME_ACCESS))
         result = report("-d: hand the worker its pipe", GetLastError());
+    ConsoleMode console = {0};
+    if (!result && spec->tty)
+        enter_console(&console, GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE), spec->interactive);
     if (!result) request.launch.worker.start.ready = request.launch.worker.ready != INVALID_HANDLE_VALUE;
 #ifdef ELF_RUNTIME_ENGINE_TEST
     if (!result) result = run_unsandboxed(&request.launch);
@@ -858,6 +891,7 @@ int instance_run(const RunSpec *spec) {
         result = run_sandbox(&request.launch, NULL);
     }
 #endif
+    leave_console(&console);
     close_request(&request);
     return result;
 }
@@ -920,37 +954,14 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
         return fail("exec: cannot open NUL (0x%lx)", GetLastError());
     }
     HANDLE stdout_h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD saved_in_mode = 0, saved_out_mode = 0;
-    UINT saved_in_cp = 0, saved_out_cp = 0;
-    int restore_in = 0, restore_out = 0, restore_cp = 0;
-    if (spec->tty) {
-        saved_in_cp = GetConsoleCP();
-        saved_out_cp = GetConsoleOutputCP();
-        if (saved_in_cp || saved_out_cp) {
-            SetConsoleCP(CP_UTF8);
-            SetConsoleOutputCP(CP_UTF8);
-            restore_cp = 1;
-        }
-        if (GetConsoleMode(stdout_h, &saved_out_mode)) {
-            if (SetConsoleMode(stdout_h, saved_out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) restore_out = 1;
-        }
-        if (spec->interactive && GetConsoleMode(input, &saved_in_mode)) {
-            DWORD raw_mode = (saved_in_mode & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT)) |
-                             ENABLE_VIRTUAL_TERMINAL_INPUT;
-            if (SetConsoleMode(input, raw_mode)) restore_in = 1;
-        }
-    }
+    ConsoleMode console = {0};
+    if (spec->tty) enter_console(&console, input, stdout_h, spec->interactive);
     HANDLE streams[3] = {input, stdout_h, GetStdHandle(STD_ERROR_HANDLE)};
     char message[CONTROL_MESSAGE_BYTES + 64];
     int32_t status = 0;
     int result = windows_control_exec_request(state_dir, name, request, size, streams, &status, message, sizeof(message));
-    if (restore_in) SetConsoleMode(input, saved_in_mode);
-    if (restore_out) SetConsoleMode(stdout_h, saved_out_mode);
-    if (restore_cp) {
-        if (saved_in_cp) SetConsoleCP(saved_in_cp);
-        if (saved_out_cp) SetConsoleOutputCP(saved_out_cp);
-    }
-    if (!spec->interactive) CloseHandle(input);
+    leave_console(&console);
+    if (!take_stdin) CloseHandle(input);
     free(request);
     if (result == CONTROL_OK) return kernel_control_shell_status(status);
     return fail("%s", message);

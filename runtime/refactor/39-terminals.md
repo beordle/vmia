@@ -212,3 +212,15 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 - 槽位之间用合法 HTML 注释（`<!-- ... -->`）占位填充；`--patch-rootfs FILE.html NEW.pack` 在 `0x00200000` 原地替换 `rootfs`，前 2 MiB（`shell` + `wasm`）字节级不变。
 - `file://` 下浏览器发出的 WebSocket `Origin` 为 `null`；`runtime/embed/wisp/cloudflare/wrangler.jsonc` 默认 `ALLOWED_ORIGINS` 为 `https://wisp.me,null`，离线双击的 HTML 可直连 `wss://proxy.wisp.me/` 出网。
 - 回归测试：`tests/web/test_single_html.sh`（H1 固定偏移与 `--patch-rootfs`、H2 离线厚包 Chrome `file://` 启动、H3 2.0 MiB 轻壳 `file://` + 远程 CORS `--rootfs-url`、H4 页面内 Snapshot → Load `.snap` 闭环）。未验项：iOS 文件 App 无法以 Safari 打开本地 `.html`（需走 HTTPS 链接或 iOS App `WKWebView`）；桌面 Safari 实机已手动确认可打开，自动化测试目前跑在 headless Chrome。
+
+### Windows 控制台和 guest 终端
+
+在 Windows 上，首个进程加入实例并取得进程表和对象池后，才能创建 core 的伪终端。
+启动器在 run 和 exec 共用一套控制台设置。交互式输入交给 guest 行规程做回显、
+编辑和信号处理，真实控制台使用 UTF-8 与 VT，命令结束后恢复原来的模式与代码页。
+重定向的句柄不修改控制台设置。worker 退出时先取消阻塞的输入，再由唯一的输出线程
+排空剩余字节。输出仍然阻塞时取消写入，两个线程都结束才释放 master。
+
+tests/release/windows_terminal.c 在服务会话里创建两个独立的 ConPTY，分别运行
+run -it 和 exec -it。tests/release/terminal_guest.c 检查三个标准流、按键、UTF-8、
+SIGINT、窗口大小及 SIGWINCH。测试不依赖交互式桌面。
