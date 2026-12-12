@@ -39,6 +39,11 @@ bind 支持 immutable 启动挂载和实例共享 tmpfs 里的目录。tmpfs bin
 
 ## 实测进度
 
+阻塞的 `BINDER_WRITE_READ` 被信号打断时，`BR_NOOP` 虽已写入读取缓冲区，但 Linux 不推进
+`read_consumed`。VMIA 在错误返回及内部停放时恢复读取前的计数；ARM64 HV 和 shadow
+的中断回归验证了 `EINTR` 与零计数。此前跟踪显示 SurfaceFlinger 的单向事务积压占满
+全局事务槽，令 servicemanager 的无关回复失败；事务存储仍需按目标进程资源隔离。
+
 macOS 原生 HV 的阻塞 FUSE 读现在停放 guest 线程，不会长期占住有限的宿主 vCPU worker。跨进程 channel 事件会通知目标 worker 的调度器重新检查被停放的字等待。ReDroid 启动时曾观测到 64 个 Binder 事务槽全部占用，其中多数是接收方尚未释放的回复缓冲区，因此扩大了实例事务池；这不改变回复缓冲区的释放时机。
 
 ARM64 Linux 和 Apple Silicon macOS 的设备测试已通过。ARM64 Linux 使用 ReDroid 10 的原装 Bionic、`servicemanager` 和 `service list` 成功完成一次跨进程查询。验证镜像的 OCI manifest 是 `sha256:f41e76f39b5e6343a1608a1c76b117e2f3469f60db068bf8db9b5b6c808724cc`。

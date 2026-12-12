@@ -39,6 +39,9 @@ check_arm64() {
     "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror \
         "$root/tests/android/proc_filesystems.c" -o "$out/proc-filesystems" || return
     "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:immutable" /proc-filesystems || return
+    "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror -pthread \
+        "$root/tests/android/binder_interrupt.c" -o "$out/binder-interrupt" || return
+    "$out/arm64-worker/vmia" run --engine hv --debug aarch64-4k --root "$out:immutable" /binder-interrupt || return
     "${ZIG:-zig}" cc -target aarch64-linux-musl -static -fPIE -pie -Wall -Wextra -Werror \
         "$root/tests/android/bind_mount.c" -o "$out/bind-mount" || return
     mkdir -p "$out/input/package/sub" || return
