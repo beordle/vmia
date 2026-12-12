@@ -138,11 +138,21 @@ if ($LASTEXITCODE) { throw 'Private storage lost Linux filenames' }
 $sensitive = Join-Path $env:VMIA_HOME 'Sensitive'
 New-Item -ItemType Directory -Path $sensitive | Out-Null
 & fsutil.exe file setCaseSensitiveInfo $sensitive enable
-if ($LASTEXITCODE -eq 0) {
+# fsutil may return 0 after reporting access denied. Check actual native lookup
+# in the disposable fixture, independently of VMIA, locale and exit status.
+$testFile = Join-Path $sensitive 'NativeProbe'
+[IO.File]::WriteAllText($testFile, 'probe')
+try {
+    if ([IO.File]::ReadAllText($testFile) -cne 'probe') { throw 'Cannot read native probe' }
+    $folds = [IO.File]::Exists((Join-Path $sensitive 'nativeprobe'))
+} finally {
+    [IO.File]::Delete($testFile)
+}
+if (-not $folds) {
     & $vmia shell -v $repoMount -v "${sensitive}:/s" -w /s -- /bin/sh -e /work/guest_names.sh sensitive
     if ($LASTEXITCODE) { throw 'Case-sensitive NTFS name tests failed' }
 } else {
-    Write-Warning 'SKIP case-sensitive NTFS test: this host cannot enable the flag on an empty directory'
+    Write-Warning 'SKIP case-sensitive NTFS test: native lookup still folds case on this host'
 }
 Remove-Item (Join-Path $repo 'guest_names.sh')
 $chinese = [string][char]0x8bf4 + [char]0x660e + '.txt'
