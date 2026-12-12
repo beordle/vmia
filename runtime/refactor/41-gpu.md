@@ -244,3 +244,19 @@ Metal 命令完成时，代理把目标纹理的第 0 层、第 0 个切片整�
 | 缓冲区 | 48×16，完整覆盖 | 0 | 0 |
 
 旧纹理中个别字节可能恰好与底色相同。用例要求完整匹配，不依赖旧版的错误数量。
+
+### 7.6 macOS 完整启动的 Metal 设备
+
+`boot-darwin / --upper DIR` 在启动 launchd 前把构建目录中的签名
+`VMIAMetal.bundle` 安装到写入层的 `System/Library/Extensions`。先复制到同一目录下的
+临时目录，再以 `RENAME_EXCL` 发布。保留写入层已有的插件和下层的其他扩展。
+更新驱动后用新的写入层回归。指定其他系统卷时由该卷提供驱动。
+
+对使用空白写入层启动的实例执行下列命令。脚本核对插件签名与构建产物的内容，
+再由来宾调用 `MTLCreateSystemDefaultDevice`，检查结果属于 `VMIAMetalDevice`。
+
+```sh
+sh tests/elf-runtime/darwin_boot_metal.sh "$out/vmia" "$upper" "$control"
+```
+
+该测试只验证设备发现。桌面验收还需要核对用户会话、Finder 与 Dock 的存活情况和实际帧缓冲。
