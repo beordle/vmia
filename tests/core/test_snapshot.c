@@ -277,7 +277,27 @@ static void check_seccomp_snapshot(void) {
     kernel_seccomp_clear(&dst);
 }
 
+// A worker without abi-darwin must refuse the extension before writing any part
+// of the stream, even when only a dyld cache backing is present.
+static void check_missing_darwin_extension(void) {
+    KernelProcess *process = calloc(1, sizeof(*process));
+    CHECK(process != NULL);
+    if (!process) return;
+    KernelSnapshotSave save = {.process = process};
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    process->darwin.cache_backing_count = 1;
+    CHECK_EQ(kernel_snapshot_save(&save, &writer), -LINUX_ENOTSUP);
+    CHECK(strstr(save.message, "Darwin") != NULL);
+    CHECK_EQ(stream.size, 0);
+    snapshot_writer_release(&writer);
+    free(stream.data);
+    free(process);
+}
+
 int main(void) {
+    check_missing_darwin_extension();
     check_records();
     check_session_directory();
     check_seccomp_snapshot();

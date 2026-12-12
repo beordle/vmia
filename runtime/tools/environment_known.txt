@@ -4,9 +4,9 @@
 # a getenv (secure_getenv, _wgetenv, GetEnvironmentVariable) without a line here, and on a line
 # that no longer has its call.
 #
-# Two kinds. A fact of the host, which no command line says, may be added with a reason here.
-# The rest is macOS's display (display/), which no command line starts until --gui comes to
-# macOS's (refactor/31-cli.md, section 7, step 4): remove those lines, never add them.
+# Facts supplied by the host may be added with a reason. The existing display and
+# experimental boot reads below are migration debt. Remove entries as the callers
+# move to RunSpec / worker start records, never add new settings here.
 
 # Facts of the host.
 cli/install.c *                  # HTTPS_PROXY, NO_PROXY, SSL_CERT_FILE, SSL_CERT_DIR (refactor/34-fetch.md)
@@ -20,3 +20,52 @@ host/win32/launcher.c LOCALAPPDATA
 # remove lines, never add them.
 display/display_cocoa.m VMIA_GUI_DUMP_PNG
 display/display_cocoa.m VMIA_SCALE
+
+# Simulator-provided screen geometry/log path and launcher home/user identity.
+guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m SIMULATOR_LOG_ROOT
+guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m SIMULATOR_MAINSCREEN_HEIGHT
+guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m SIMULATOR_MAINSCREEN_PITCH
+guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m SIMULATOR_MAINSCREEN_WIDTH
+guest/darwin/VMIASimHID/VMIASimHID.m SIMULATOR_LOG_ROOT
+host/darwin/boot_ios.c HOME
+host/darwin/boot_ios.c VMIA_HOME
+host/darwin/launch.c USER
+
+# Pre-existing Darwin boot, worker IPC, and diagnostic settings at 58c7fa0c.
+# A file/variable pair is removed as soon as the corresponding read goes away.
+core/task/darwin_syscall.c ELFRUN_GRAPHICS
+core/task/darwin_syscall.c ELFRUN_LAUNCHD_PLIST
+core/task/darwin_syscall.c ELFRUN_OSLOG_STDERR
+core/task/sys_exec.c ELFRUN_OSLOG_STDERR
+host/darwin/aarch64_guest.c ELFRUN_DARWIN_INIT
+host/darwin/fixed_native.c ELFRUN_DARWIN_INIT
+host/darwin/fixed_native.c ELFRUN_SHADOW_CACHE_READ
+host/darwin/fixed_native.c ELFRUN_SHADOW_CACHE_WRITE
+host/darwin/fixed_native.c ELFRUN_SHADOW_SHARE
+host/darwin/fixed_native.c ELFRUN_SHADOW_TRACE
+host/darwin/fixed_native.c ELFRUN_TRACE_PROC
+host/darwin/fixed_native.c VMIA_DIAG_DIR
+host/darwin/gpu_metal.m VMIA_GPU_TRACE
+host/darwin/guest_primitives.c ELFRUN_TRACE
+host/darwin/guest_primitives.c VMIA_DARWIN_HOST_GPU
+host/darwin/guest_primitives.c VMIA_DIAG_DIR
+host/darwin/instance.c ELFRUN_TRACE
+host/darwin/instance_jobs.c ELFRUN_UNSANDBOXED
+host/darwin/launch.c ELFRUN_GRAPHICS
+host/darwin/launch.c ELFRUN_UNSANDBOXED
+host/darwin/launch.c VMIA_DIAG_DIR
+host/darwin/process.c ELFRUN_CACHE_DIR
+host/darwin/process.c ELFRUN_GRAPHICS
+host/darwin/process.c ELFRUN_OSLOG_STDERR
+host/darwin/process.c ELFRUN_TRACE_PROC
+host/darwin/process.c ELFRUN_UNSANDBOXED
+host/darwin/proxy_fs.c ELFRUN_UNSANDBOXED
+host/darwin/rootfs.c ELFRUN_LAUNCHD_ALLOW
+host/darwin/rootfs.c ELFRUN_LAUNCHD_PLIST
+host/darwin/rootfs.c ELFRUN_ROOT_UPPER
+host/darwin/rootfs.c ELFRUN_TRACE
+host/posix/snapshot_session.c VMIA_SNAP_PROF
+worker/darwin_aarch64.c ELFRUN_DARWIN_INIT
+worker/darwin_aarch64.c ELFRUN_OSLOG_STDERR
+worker/darwin_aarch64.c ELFRUN_SYSCALL_STATS
+worker/darwin_aarch64.c ELFRUN_TRACE_PROC

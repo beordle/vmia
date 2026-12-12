@@ -1,4 +1,5 @@
 #include "guest_primitives.h"
+#include "aarch64_guest.h"
 #include "gpu_ipc.h"
 #include "gpu_metal.h"
 #include "fixed_native.h"
@@ -690,6 +691,7 @@ const DarwinHost darwin_guest_primitives = {
     .lock_after_wait = darwin_guest_lock_after_wait,
     .service_lookup = host_service_lookup,
     .service_has_graphics = host_service_has_graphics,
+    .trace_stderr = aarch64_guest_trace_stderr,
     .service_exchange = host_service_exchange,
     .service_discard = host_service_discard,
     .service_receiver_open = host_service_receiver_open,

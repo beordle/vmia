@@ -420,3 +420,11 @@ target win32-host-tests:     core host-win32 abi-x86_64
 - **Windows ARM64 的写监视有一个竞争。** 两个线程同时写同一个受监视的页时，第二个线程的异常到 VEH 时监视已经被第一个解除，`aarch64_shadow_unwatch` 返回 0，VEH 把它当作 guest 的故障，进程结束；macOS 的 `aarch64_shadow_write_fault` 在这种情况下返回 1，让写重试。合并引擎时保持了两边各自的行为（第 10、11 步只搬不改），修正（Windows 也走 `aarch64_shadow_write_fault`）要在真机上验证，和第 12 步一起做。（已改：写监视合并进 `engine/shadow/watch.c` 时 `aarch64_shadow_unwatch` 删去，Windows VEH 也调 `aarch64_shadow_write_fault`；仍待 Windows ARM64 真机验证。）
 - **检查 N 偶发失败。** wine 下 `net-refused` 的 `refused-einprogress` 用例在一次运行里失败（`Connection refused`），重跑两次都通过，和本文的改动无关（那次提交只改了名字）。
 - **`claude/ext-suites` 分支的 `tests/external/README.md`** 提到旧路径 `runtime/linux/`、`windows/build_x86_64_shadow.sh`，只是说明文字；那个分支合并时改成 `worker/linux_x86_64.c`、`tools/build_windows.sh`。
+
+### Darwin guest 与构建检查
+
+Darwin guest 的签名验证依赖 Mbed TLS 与 SHA-256，Mach 设备和文件系统使用显式的
+GPU、音频与沙箱接口。Metal 宿主单元和五个 guest 插件分别列入 sources.txt，
+由构建脚本选择对应 SDK 和链接选项。检查手写单元路径时区分 runtime/ 与 elf-runtime/。
+可执行文件检查用 Python 3 一次读取 NUL 分隔的文件清单，逐文件检查前四个字节。
+Moon 每次运行布局检查，以覆盖新增和未跟踪文件。
