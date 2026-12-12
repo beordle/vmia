@@ -1,6 +1,7 @@
 #!/bin/sh
 # ReDroid 10 ARM64 smoke check on macOS Hypervisor.framework.
 # Usage: sh tests/android/run_redroid_hv.sh VMIA REDROID_ROOTFS [VCPUS]
+# VMIA_ANDROID_STABLE_SECONDS requires the same system_server after this interval.
 # Set VMIA_ANDROID_TRACE=1 to record the shared Binder trace in the state directory.
 # Set VMIA_ANDROID_SCREENSHOT=1 to capture the display before the instance exits.
 # VMIA_ANDROID_SCREENSHOT_TIMEOUT sets the capture deadline in seconds (default 90).
@@ -13,6 +14,10 @@ fi
 vmia=$1
 root=$2
 vcpus=${3:-4}
+stable=${VMIA_ANDROID_STABLE_SECONDS:-0}
+case "$stable" in
+    *[!0-9]*) echo 'invalid VMIA_ANDROID_STABLE_SECONDS' >&2; exit 2 ;;
+esac
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 state=$(mktemp -d /tmp/vmia-redroid-hv.XXXX)
 echo "$state"
@@ -75,15 +80,45 @@ if [ "${VMIA_ANDROID_TRACE:-0}" = 1 ]; then set -- "$@" --trace=binder; fi
     androidboot.hardware=redroid androidboot.redroid_gpu_mode=guest >"$state/boot.log" 2>&1 &
 runner=$!
 trap '"$vmia" stop redroid >"$state/stop.log" 2>&1 || true' EXIT
+# The executable name remains app_process64 after Zygote forks. Inspect the
+# leader's comm to distinguish system_server from other UID 1000 processes.
+server_identity() {
+    timeout -s KILL 20 "$vmia" exec redroid /system/bin/ps -A -o PID,PPID,UID,NAME \
+        >"$state/ps-$1" 2>>"$state/exec.err" || return 1
+    for candidate in $(awk '$3 == 1000 && $2 > 1 {print $1}' "$state/ps-$1"); do
+        name=$(timeout -s KILL 15 "$vmia" exec redroid /system/bin/cat "/proc/$candidate/comm" \
+            2>>"$state/exec.err") || continue
+        if [ "$name" = system_server ]; then
+            awk -v pid="$candidate" '$1 == pid {print $1, $2}' "$state/ps-$1"
+            return 0
+        fi
+    done
+    return 1
+}
+
+boot_complete() {
+    code=0
+    value=$(timeout -s KILL 15 "$vmia" exec redroid /system/bin/getprop sys.boot_completed \
+        2>>"$state/exec.err") || code=$?
+    printf '%s status=%s sys.boot_completed=%s\n' "$(date +%s)" "$code" "$value" >>"$state/boot-completed.log"
+    [ "$code" -eq 0 ] && [ "$value" = 1 ]
+}
+
 sleep 20
 i=0
 while [ "$i" -lt 200 ] && kill -0 "$runner" 2>/dev/null; do
-    code=0
-    value=$(timeout -s KILL 4 "$vmia" exec redroid /system/bin/getprop sys.boot_completed \
-        2>>"$state/exec.err") || code=$?
-    printf 'status=%s sys.boot_completed=%s\n' "$code" "$value" >>"$state/boot-completed.log"
-    if [ "$code" -eq 0 ] && [ "$value" = 1 ]; then
-        "$vmia" exec redroid /system/bin/getprop sys.boot_completed 2>>"$state/exec.err"
+    if boot_complete; then
+        if [ "$stable" -gt 0 ]; then
+            server_identity before >"$state/server-before"
+            sleep "$stable"
+            server_identity after >"$state/server-after"
+            cmp "$state/server-before" "$state/server-after"
+            timeout -s KILL 15 "$vmia" exec redroid /system/bin/ls /data/system/dropbox \
+                >"$state/dropbox.log" 2>>"$state/exec.err"
+            if grep -E '^system_server_(watchdog|crash)@' "$state/dropbox.log" >&2; then exit 1; fi
+        fi
+        boot_complete || exit 1
+        printf '%s\n' "$value"
         if [ "${VMIA_ANDROID_SCREENSHOT:-0}" = 1 ]; then
             sleep "${VMIA_ANDROID_SCREENSHOT_DELAY:-0}"
             screen_status=0
@@ -115,5 +150,5 @@ if [ "${VMIA_ANDROID_TRACE:-0}" = 1 ]; then
     timeout -s KILL 15 "$vmia" exec redroid /system/bin/cat /proc/binder/trace \
         >"$state/binder-trace.log" 2>>"$state/exec.err" || true
 fi
-tail -4 "$state/boot-completed.log"
+tail -4 "$state/boot.log" "$state/boot-completed.log"
 exit 1

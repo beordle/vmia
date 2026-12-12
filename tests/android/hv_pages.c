@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -20,6 +21,33 @@
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: ", __LINE__); perror(#expr); return 1; } } while (0)
 
 enum { PAGE = 4096, CHILDREN = 8 };
+
+// Resident HV guests have no guest reclaim stalls. Monitor ownership is
+// per open file description, including across dup and epoll registration.
+static int check_pressure(void) {
+    const char path[] = "/proc/pressure/memory";
+    const char trigger[] = "some 100000 2000000";
+    const char bad[] = "full 3000000 2000000";
+    int fd = open(path, O_RDWR | O_NONBLOCK);
+    CHECK(fd >= 0);
+    char report[160] = {0};
+    CHECK(read(fd, report, sizeof(report) - 1) > 0);
+    CHECK(strstr(report, "some avg10=") && strstr(report, "\nfull avg10="));
+    CHECK(write(fd, bad, sizeof(bad)) < 0 && errno == EINVAL);
+    CHECK(write(fd, trigger, sizeof(trigger)) == sizeof(trigger));
+    int copy = dup(fd);
+    CHECK(copy >= 0 && !close(fd));
+    CHECK(write(copy, trigger, sizeof(trigger)) < 0 && errno == EBUSY);
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event event = {.events = EPOLLPRI};
+    CHECK(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, copy, &event));
+    CHECK(epoll_wait(ep, &event, 1, 0) == 0);
+    int other = open(path, O_WRONLY);
+    const char full[] = "full 200000 2000000";
+    CHECK(other >= 0 && write(other, full, sizeof(full)) == sizeof(full));
+    CHECK(!close(other) && !close(copy) && !close(ep));
+    return 0;
+}
 
 static int check_start_stack(uintptr_t *base) {
     char line[1024];
@@ -80,20 +108,48 @@ static int check_init_sigpipe(void) {
     return 0;
 }
 
+static volatile sig_atomic_t ack_fd;
+
+static void acknowledge_signal(int signal) {
+    int saved = errno;
+    received = signal;
+    if (write(ack_fd, "a", 1) != 1) _exit(1);
+    errno = saved;
+}
+
+// Waiting a fixed number of milliseconds can put the signal before the
+// parent's read, or let data arrive before the signal handler runs.
+static int await_blocked_read(pid_t parent) {
+    char path[64], line[256];
+    snprintf(path, sizeof(path), "/proc/%d/stat", parent);
+    for (int i = 0; i < 1000; ++i) {
+        FILE *stat = fopen(path, "r");
+        if (!stat) return -1;
+        char *end = fgets(line, sizeof(line), stat) ? strrchr(line, ')') : NULL;
+        fclose(stat);
+        if (!end) return -1;
+        if (!strncmp(end, ") S ", 4)) return 0;
+        usleep(1000);
+    }
+    return -1;
+}
+
 static int check_interrupted_read(int flags) {
-    struct sigaction action = {.sa_handler = on_signal, .sa_flags = flags};
+    struct sigaction action = {.sa_handler = acknowledge_signal, .sa_flags = flags};
     int ready[2], data[2];
     received = 0;
     CHECK(!sigaction(SIGUSR1, &action, NULL) && !pipe(ready) && !pipe(data));
+    ack_fd = ready[1];
     pid_t parent = getpid();
     pid_t child = fork();
     CHECK(child >= 0);
     if (!child) {
         char byte;
-        if (read(ready[0], &byte, 1) != 1 || usleep(25000) || kill(parent, SIGUSR1) ||
-            usleep(25000) || write(data[1], "d", 1) != 1) _exit(1);
+        if (read(ready[0], &byte, 1) != 1 || await_blocked_read(parent) || kill(parent, SIGUSR1) ||
+            read(ready[0], &byte, 1) != 1 || byte != 'a' || write(data[1], "d", 1) != 1) _exit(1);
         _exit(0);
     }
+    CHECK(!close(data[1]));
     CHECK(write(ready[1], "r", 1) == 1);
     char byte;
     ssize_t result = read(data[0], &byte, 1);
@@ -105,7 +161,7 @@ static int check_interrupted_read(int flags) {
     int status;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
     CHECK(received == SIGUSR1);
-    CHECK(!close(ready[0]) && !close(ready[1]) && !close(data[0]) && !close(data[1]));
+    CHECK(!close(ready[0]) && !close(ready[1]) && !close(data[0]));
     return 0;
 }
 
@@ -254,6 +310,7 @@ int main(int argc, char **argv) {
         return (uintptr_t)&argc == strtoull(argv[1], NULL, 16);
     }
     CHECK(sysconf(_SC_PAGESIZE) == PAGE);
+    CHECK(!check_pressure());
     if (getpid() == 1) CHECK(!check_init_sigpipe());
     CHECK(!check_interrupted_read(0) && !check_interrupted_read(SA_RESTART));
     CHECK(!check_syscall_preemption() && !check_sleep_preemption());

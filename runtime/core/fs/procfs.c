@@ -11,6 +11,8 @@
 #include "../linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/event/pipe.h"
+#include "core/event/waiter.h"
+#include "core/fd/fd_events.h"
 #include "core/fd/files.h"
 #include "core/fd/sys_file.h"
 #include "core/instance/instance.h"
@@ -310,17 +312,20 @@ static int64_t proc_sysctl_write(void *object, const void *bytes, size_t length,
     return (int64_t)length;
 }
 
-static int64_t proc_sysctl_seek(void *object, int64_t offset, int whence) {
-    ProcSysctl *file = object;
+static int64_t proc_seek_position(size_t *position, int64_t offset, int whence) {
     if (whence == 1) {
-        if (offset > INT64_MAX - (int64_t)file->position) return -LINUX_EINVAL;
-        offset += (int64_t)file->position;
+        if (offset > INT64_MAX - (int64_t)*position) return -LINUX_EINVAL;
+        offset += (int64_t)*position;
     } else if (whence != 0) {
         return -LINUX_EINVAL;
     }
     if (offset < 0 || (uint64_t)offset > SIZE_MAX) return -LINUX_EINVAL;
-    file->position = (size_t)offset;
+    *position = (size_t)offset;
     return offset;
+}
+
+static int64_t proc_sysctl_seek(void *object, int64_t offset, int whence) {
+    return proc_seek_position(&((ProcSysctl *)object)->position, offset, whence);
 }
 
 static int proc_sysctl_flags(void *object) { return (int)((ProcSysctl *)object)->flags; }
@@ -336,6 +341,97 @@ static int proc_sysctl_open(KernelProcFs *fs, unsigned setting, uint64_t flags, 
     if (!file) return -LINUX_ENOMEM;
     *file = (ProcSysctl){.instance = fs->instance, .setting = setting, .flags = (unsigned)flags};
     *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &proc_sysctl_ops, .metadata = file}};
+    return 0;
+}
+
+// PSI measures time spent in guest reclaim, not host load or time off CPU.
+// A resident guest has no swap pager, direct reclaim or reclaim workers.
+// Its stall totals stay zero, so an armed trigger cannot generate POLLPRI.
+// Do not advertise this model for a pager that can actually stall.
+static int resident_pressure(const KernelProcFs *fs) {
+    return fs->memory && !fs->memory->swap && fs->memory->window && fs->memory->window->subpages;
+}
+
+typedef struct {
+    KernelWaiterQueue wait;
+    unsigned flags;
+    int privileged;
+    _Atomic int armed;
+    size_t position;
+} MemoryPressure;
+
+static int pressure_stat(void *object, KernelStat *out) {
+    (void)object;
+    *out = (KernelStat){.ino = 1601, .mode = 0100666, .nlink = 1, .blksize = 4096};
+    return 0;
+}
+
+static int64_t pressure_read(void *object, void *buffer, size_t length, unsigned flags) {
+    (void)flags;
+    MemoryPressure *file = object;
+    static const char report[] = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+                                 "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+    if (file->position >= sizeof(report) - 1) return 0;
+    size_t available = sizeof(report) - 1 - file->position;
+    if (length > available) length = available;
+    memcpy(buffer, report + file->position, length);
+    file->position += length;
+    return (int64_t)length;
+}
+
+static int64_t pressure_write(void *object, const void *bytes, size_t length, unsigned flags) {
+    (void)flags;
+    MemoryPressure *file = object;
+    if (!length) return 0;
+    if (atomic_load(&file->armed)) return -LINUX_EBUSY;
+    char line[32];
+    size_t n = length < sizeof(line) - 1 ? length : sizeof(line) - 1;
+    memcpy(line, bytes, n);
+    line[n] = 0;
+    unsigned threshold, window;
+    if (sscanf(line, "some %u %u", &threshold, &window) != 2 &&
+        sscanf(line, "full %u %u", &threshold, &window) != 2) return -LINUX_EINVAL;
+    if (!threshold || threshold > window || window > 10000000 ||
+        (!file->privileged && window % 2000000)) return -LINUX_EINVAL;
+    if (atomic_exchange(&file->armed, 1)) return -LINUX_EBUSY;
+    return (int64_t)length;
+}
+
+static int64_t pressure_seek(void *object, int64_t offset, int whence) {
+    return proc_seek_position(&((MemoryPressure *)object)->position, offset, whence);
+}
+
+static uint32_t pressure_poll(void *object) {
+    MemoryPressure *file = object;
+    return GUEST_EVENT_DEFAULT_POLL | (atomic_load(&file->armed) ? 0 : GUEST_EVENT_ERR | GUEST_EVENT_PRI);
+}
+
+static KernelWaiterQueue *pressure_wait(void *object, int for_write) {
+    return for_write ? NULL : &((MemoryPressure *)object)->wait;
+}
+
+static int pressure_flags(void *object) { return (int)((MemoryPressure *)object)->flags; }
+
+static void pressure_close(void *object) {
+    MemoryPressure *file = object;
+    kernel_wq_destroy(&file->wait);
+    free(file);
+}
+
+static int pressure_open(uint64_t flags, KernelOpened *out) {
+    static const KernelFileOps ops = {
+        .scope = KSCOPE_PROCESS, .get_flags = pressure_flags, .stat = pressure_stat,
+        .read = pressure_read, .write = pressure_write, .lseek = pressure_seek,
+        .poll_mask = pressure_poll, .wait_queue = pressure_wait, .close = pressure_close,
+    };
+    if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+    MemoryPressure *file = calloc(1, sizeof(*file));
+    if (!file) return -LINUX_ENOMEM;
+    file->flags = (unsigned)flags;
+    file->privileged = kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_RESOURCE);
+    kernel_wq_init(&file->wait);
+    atomic_init(&file->armed, 0);
+    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &ops, .metadata = file}};
     return 0;
 }
 
@@ -922,10 +1018,12 @@ static int root_entries(const KernelProcFs *fs, KernelDirEntry **entries, size_t
         {"stat", 1006, KERNEL_DT_REG}, {"net", 1200, KERNEL_DT_DIR}, {"sys", 1300, KERNEL_DT_DIR},
         {"filesystems", 1010, KERNEL_DT_REG},
         {"sysvipc", 1400, KERNEL_DT_DIR}, {"binder", 1500, KERNEL_DT_DIR},
+        {"pressure", 1600, KERNEL_DT_DIR}, // optional, keep last
     };
     *count = sizeof(root) / sizeof(root[0]);
     if (!(*entries = malloc(sizeof(root)))) return -LINUX_ENOMEM;
     memcpy(*entries, root, sizeof(root));
+    if (!resident_pressure(fs)) --(*count);
     KernelProcessTable *table = process_table(fs);
     int32_t own = (int32_t)pid_of(fs);
     if (!table) return list_numbers(entries, count, &own, 1);
@@ -1433,6 +1531,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if (in_process < 0) return in_process;
     if (!in_process) {
         int setting = proc_sysctl_find(fs, path);
+        if (resident_pressure(fs) && !strcmp(path, "pressure/memory")) return pressure_open(kflags, out);
         if (setting >= 0) return proc_sysctl_open(fs, (unsigned)setting, kflags, out);
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
         static const KernelDirEntry net[] = {
@@ -1459,6 +1558,14 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             ino = 1200;
             count = sizeof(net) / sizeof(net[0]);
             if ((entries = malloc(sizeof(net)))) memcpy(entries, net, sizeof(net));
+            else error = -LINUX_ENOMEM;
+        } else if (resident_pressure(fs) && !strcmp(path, "pressure")) {
+            static const KernelDirEntry pressure[] = {
+                {".", 1600, KERNEL_DT_DIR}, {"..", 1000, KERNEL_DT_DIR}, {"memory", 1601, KERNEL_DT_REG},
+            };
+            ino = 1600;
+            count = sizeof(pressure) / sizeof(pressure[0]);
+            if ((entries = malloc(sizeof(pressure)))) memcpy(entries, pressure, sizeof(pressure));
             else error = -LINUX_ENOMEM;
         } else if (!strcmp(path, "binder")) {
             ino = 1500;
@@ -1593,6 +1700,8 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         return procfs_stat(instance, (KernelFsNode){0}, "self/mounts", 0, out);
     }
     if (!strcmp(path, "sysvipc")) return directory_stat(out, 1400, 0040555u, 2), 0;
+    if (resident_pressure(fs) && !strcmp(path, "pressure")) return directory_stat(out, 1600, 0040555u, 2), 0;
+    if (resident_pressure(fs) && !strcmp(path, "pressure/memory")) return pressure_stat(NULL, out);
     if (!strcmp(path, "binder")) return directory_stat(out, 1500, 0040555u, 2), 0;
     if (sys_directory(fs, path)) return directory_stat(out, sys_ino(path), 0040555u, 2), 0;
     int setting = proc_sysctl_find(fs, path);
