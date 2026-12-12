@@ -10,6 +10,10 @@ on:
         description: Run only the live Linux-Windows-Linux migration on paired private runners
         type: boolean
         default: false
+      handoff_soak:
+        description: Run 100 round trips locally on Linux, or across both runners with live_handoff
+        type: boolean
+        default: false
       terminal_only:
         description: Run Windows archive, terminal and default environment checks
         type: boolean
@@ -34,9 +38,30 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/live-handoff.yml
+    with:
+      soak: ${{ inputs.handoff_soak }}
+
+  local-soak:
+    if: github.event_name == 'workflow_dispatch' && inputs.handoff_soak && !inputs.live_handoff
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stress the local multi-process handoff
+        run: |
+          out="$RUNNER_TEMP/soak"
+          sh runtime/tools/build_linux.sh "$out/linux" --arch x86_64
+          mkdir -p "$out/root/usr/bin"
+          "${ZIG:-zig}" cc -target x86_64-linux-musl -O2 -fPIE -static -pie -Wl,-z,max-page-size=4096 \
+            tests/matrix/counter.c -o "$out/root/usr/bin/counter"
+          python3 runtime/tools/pack_rootfs.py "$out/root" "$out/test.pack"
+          python3 tests/matrix/handoff_soak.py "$out/linux/vmia" "$out/test.pack"
+
 
   linux:
-    if: "!inputs.live_handoff && !inputs.terminal_only"
+    if: "!inputs.live_handoff && !inputs.handoff_soak && !inputs.terminal_only"
     name: Release baseline (Linux x64)
     runs-on: [self-hosted, Linux, X64, vmia]
     timeout-minutes: 40
@@ -48,7 +73,7 @@ jobs:
 
   macos:
     name: Release baseline (macOS ARM64)
-    if: inputs.full || (!inputs.live_handoff && vars.VMIA_MACOS_RUNNER == 'true' && !inputs.terminal_only)
+    if: inputs.full || (!inputs.live_handoff && !inputs.handoff_soak && vars.VMIA_MACOS_RUNNER == 'true' && !inputs.terminal_only)
     runs-on: [self-hosted, macOS, ARM64, vmia]
     timeout-minutes: 40
     steps:
@@ -59,7 +84,7 @@ jobs:
 
   windows-build:
     name: Cross-build Windows x64 and guest fixture
-    if: "!inputs.live_handoff && vars.VMIA_WINDOWS_RUNNER == 'true'"
+    if: "!inputs.live_handoff && !inputs.handoff_soak && vars.VMIA_WINDOWS_RUNNER == 'true'"
     runs-on: [self-hosted, Linux, X64, vmia]
     timeout-minutes: 30
     steps:

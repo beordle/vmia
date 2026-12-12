@@ -235,6 +235,7 @@ tests/linux/*                       LK
 tests/leak/*                        K
 tests/net/*                         LN
 tests/matrix/managed_handoff.py     L
+tests/matrix/handoff_soak.py        L
 tests/matrix/crash_after_commit.py  L
 tests/matrix/live_*                L
 tests/matrix/counter*               L
@@ -630,7 +631,8 @@ check_L() {
                  "$zig" cc -target x86_64-linux-musl -O2 -fPIE -static -pie -Wl,-z,max-page-size=4096 \
                      "$runtime/../tests/matrix/counter.c" -o "$out/L/managed/usr/bin/counter" &&
                  python3 "$runtime/tools/pack_rootfs.py" "$out/L/managed" "$out/L/managed.pack" &&
-                 python3 "$runtime/../tests/matrix/managed_handoff.py" "$out/L/vmia" "$out/L/managed.pack"; } \
+                 python3 "$runtime/../tests/matrix/managed_handoff.py" "$out/L/vmia" "$out/L/managed.pack" &&
+                 python3 "$runtime/../tests/matrix/handoff_soak.py" "$out/L/vmia" "$out/L/managed.pack" --rounds 2; } \
                  >"$out/L.managed.log" 2>&1; then
             tail -n 40 "$out/L.managed.log"
             fail L "managed snapshot handoff"
