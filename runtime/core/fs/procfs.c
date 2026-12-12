@@ -21,6 +21,7 @@
 #include "core/snapshot/snapshot.h"
 #include "../net/identity.h"
 #include "core/net/socket.h"
+#include "core/net/xtables.h"
 #include "../net/loopback.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
@@ -1385,6 +1386,99 @@ static int qtag_open(KernelProcFs *fs, uint64_t flags, KernelOpened *out) {
     return 0;
 }
 
+#define QUOTA_DIR "net/xt_quota"
+typedef struct {
+    Instance *instance;
+    uint32_t generation;
+    unsigned flags;
+    size_t position;
+    char name[KXT_NAME];
+} QuotaFile;
+
+static uint64_t quota_ino(uint32_t generation) { return (UINT64_C(1) << 40) + generation; }
+static int quota_stat(void *obj, KernelStat *out) {
+    QuotaFile *file = obj;
+    *out = (KernelStat){.ino = quota_ino(file->generation), .mode = 0100644, .nlink = 1, .blksize = 4096};
+    return 0;
+}
+
+static int64_t quota_read(void *obj, void *buffer, size_t length, unsigned flags) {
+    (void)flags;
+    QuotaFile *file = obj;
+    if ((file->flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EBADF;
+    uint64_t value;
+    int error = kernel_xt_quota(file->instance, file->name, &file->generation, &value, 0);
+    if (error) return error;
+    char line[24];
+    size_t size = (size_t)snprintf(line, sizeof(line), "%llu\n", (unsigned long long)value);
+    if (file->position >= size) return 0;
+    if (length > size - file->position) length = size - file->position;
+    memcpy(buffer, line + file->position, length);
+    file->position += length;
+    return (int64_t)length;
+}
+
+static int64_t quota_write(void *obj, const void *buffer, size_t length, unsigned flags) {
+    (void)flags;
+    QuotaFile *file = obj;
+    if (!(file->flags & KOPEN_ACCMODE)) return -LINUX_EBADF;
+    const uint8_t *p = buffer;
+    if (!length || length > 21) return -LINUX_EINVAL;
+    size_t digits = length - (p[length - 1] == '\n');
+    if (!digits) return -LINUX_EINVAL;
+    uint64_t value = 0;
+    for (size_t n = 0; n < digits; n++) {
+        unsigned digit = p[n] - '0';
+        if (digit > 9 || value > (UINT64_MAX - digit) / 10) return -LINUX_EINVAL;
+        value = value * 10 + digit;
+    }
+    int error = kernel_xt_quota(file->instance, file->name, &file->generation, &value, 1);
+    return error ? error : (int64_t)length;
+}
+
+static int quota_flags(void *obj) { return (int)((QuotaFile *)obj)->flags; }
+static int64_t quota_seek(void *obj, int64_t offset, int whence) {
+    return proc_seek_position(&((QuotaFile *)obj)->position, offset, whence);
+}
+
+static int quota_open(KernelProcFs *fs, const char *name, uint64_t flags, KernelOpened *out) {
+    static const KernelFileOps ops = {
+        .scope = KSCOPE_PROCESS, .get_flags = quota_flags, .stat = quota_stat, .read = quota_read,
+        .write = quota_write, .lseek = quota_seek, .close = free,
+    };
+    uint32_t generation = 0;
+    uint64_t value;
+    int error = kernel_xt_quota(fs->instance, name, &generation, &value, 0);
+    if (error) return error;
+    if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+    const KernelCredentials *cred = kernel_cred_current();
+    if (!(flags & KOPEN_PATH) && (flags & KOPEN_ACCMODE) && cred->fsuid &&
+        !kernel_cred_capable(cred, KERNEL_CAP_DAC_OVERRIDE)) return -LINUX_EACCES;
+    QuotaFile *file = malloc(sizeof(*file));
+    if (!file) return -LINUX_ENOMEM;
+    *file = (QuotaFile){.instance = fs->instance, .generation = generation, .flags = (unsigned)flags};
+    strcpy(file->name, name);
+    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &ops, .metadata = file}};
+    return 0;
+}
+
+static int quota_entries(Instance *instance, KernelDirEntry **entries, size_t *count) {
+    KernelXtQuota names[KXT_QUOTAS];
+    unsigned n = kernel_xt_names(instance, names);
+    *count = n + 2;
+    KernelDirEntry *dir = calloc(*count, sizeof(*dir));
+    if (!dir) return -LINUX_ENOMEM;
+    dir[0] = (KernelDirEntry){".", 1230, KERNEL_DT_DIR};
+    dir[1] = (KernelDirEntry){"..", 1200, KERNEL_DT_DIR};
+    for (unsigned j = 0; j < n; j++) {
+        dir[j+2].ino = quota_ino(names[j].generation);
+        dir[j+2].type = KERNEL_DT_REG;
+        strcpy(dir[j+2].name, names[j].name);
+    }
+    *entries = dir;
+    return 0;
+}
+
 static int descriptor_entries(const KernelProcFs *fs, const Target *target, ProcessEntry kind,
                               KernelDirEntry **entries, size_t *count) {
     int32_t id = target->view.task.id;
@@ -1851,6 +1945,8 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if (!in_process) {
         int setting = proc_sysctl_find(fs, path);
         if (resident_pressure(fs) && !strcmp(path, "pressure/memory")) return pressure_open(fs->instance, kflags, out);
+        if (!strncmp(path, QUOTA_DIR "/", sizeof(QUOTA_DIR)))
+            return quota_open(fs, path + sizeof(QUOTA_DIR), kflags, out);
         if (!strcmp(path, QTAG_DIR "/ctrl")) return qtag_open(fs, kflags, out);
         if (setting >= 0) return proc_sysctl_open(fs, (unsigned)setting, kflags, out);
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
@@ -1862,7 +1958,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         static const KernelDirEntry net[] = {
             {".", 1200, KERNEL_DT_DIR},       {"..", 1000, KERNEL_DT_DIR},    {"dev", 1201, KERNEL_DT_REG},
             {"route", 1202, KERNEL_DT_REG},   {"if_inet6", 1203, KERNEL_DT_REG}, {"tcp", 1204, KERNEL_DT_REG},
-            {"xt_qtaguid", 1220, KERNEL_DT_DIR},
+            {"xt_quota", 1230, KERNEL_DT_DIR}, {"xt_qtaguid", 1220, KERNEL_DT_DIR},
             {"tcp6", 1205, KERNEL_DT_REG},    {"udp", 1206, KERNEL_DT_REG},   {"udp6", 1207, KERNEL_DT_REG},
         };
         static const KernelDirEntry sysvipc[] = {
@@ -1880,6 +1976,9 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             count = sizeof(sysvipc) / sizeof(sysvipc[0]);
             if ((entries = malloc(sizeof(sysvipc)))) memcpy(entries, sysvipc, sizeof(sysvipc));
             else error = -LINUX_ENOMEM;
+        } else if (!strcmp(path, QUOTA_DIR)) {
+            ino = 1230;
+            error = quota_entries(fs->instance, &entries, &count);
         } else if (!strcmp(path, QTAG_DIR)) {
             ino = 1220;
             count = sizeof(qtag) / sizeof(qtag[0]);
@@ -2027,6 +2126,13 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     memset(out, 0, sizeof(*out)); // root's, but a process's own files (below)
     out->blksize = 4096;
     if (!*path) return directory_stat(out, 1000, 0040555u, 2), 0;
+    if (!strcmp(path, QUOTA_DIR)) return directory_stat(out, 1230, 0040555u, 2), 0;
+    if (!strncmp(path, QUOTA_DIR "/", sizeof(QUOTA_DIR))) {
+        QuotaFile file = {0};
+        uint64_t value;
+        error = kernel_xt_quota(fs->instance, path + sizeof(QUOTA_DIR), &file.generation, &value, 0);
+        return error ? error : quota_stat(&file, out);
+    }
     if (!strcmp(path, QTAG_DIR)) return directory_stat(out, 1220, 0040555u, 2), 0;
     if (!strcmp(path, QTAG_DIR "/ctrl")) return qtag_stat(NULL, out);
     if (!strcmp(path, QTAG_DIR "/stats")) out->gid = QTAG_STATS_GID;

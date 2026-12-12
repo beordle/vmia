@@ -268,9 +268,30 @@ links are lo0 and en0, matching the Darwin device names. The response contains
 `RTM_IFINFO2` and the configured IPv4 and IPv6 address records. It does not enumerate
 host interfaces or multicast memberships.
 
+The Linux 64-bit xtables adapter in `core/net/xtables.c` consumes the same successful
+transfers. Each instance owns separate IPv4 and IPv6 `filter` tables and one pool of 64
+named quotas. The control socket requires CAP_NET_RAW and table operations check
+CAP_NET_ADMIN in the initial user namespace. All access stays inside the instance. There
+is no host raw socket or host firewall access. The control descriptor is process-local.
+
+* libiptc reads GET_INFO and GET_ENTRIES, then uses REPLACE and ADD_COUNTERS. The
+  replacement and query structures have different layouts. Validate all entry boundaries,
+  policies and jumps before swapping a table. Reject cycles, excessive traversal and
+  unsupported matches or verdicts. A changed entry count returns EAGAIN. The old counters
+  go back to the caller in rule order. Each table holds at most 64 KiB of entries.
+* INPUT and OUTPUT use the socket owner, interface, protocol and payload length. The
+  adapter handles chain calls, RETURN, ACCEPT, owner UID and socket existence, local
+  marks, absence of IPsec and named quota2 matches. The transport has no forwarding
+  path, so FORWARD receives no transfers. No DROP, NAT, raw or mangle support is implied.
+* A quota stays live across table replacement while either family still references it.
+  The last reference removes `/proc/net/xt_quota/NAME`. A stale descriptor cannot modify
+  a new quota of the same name. Crossing zero sends one legacy ULOG notification on
+  NETLINK_NFLOG group 1 after releasing the table lock. Netlink SO_PASSCRED delivers
+  SCM_CREDENTIALS on recvmsg, including for these kernel-originated notifications.
+
 Run `python3 -B tests/net/accounting.py /path/to/vmia` on Apple Silicon (check I). It
 exercises the Linux HV guest, a TCP peer on the host's loopback via 10.0.2.2, capacity
-tracing and a freestanding Mach-O using the Darwin SDK's routing structures. The
+tracing, xtables lifecycle and notifications, and a freestanding Mach-O using the Darwin SDK's routing structures. The
 core test `test_net_accounting` also checks instance isolation and slot reuse.
 
 ## The handler

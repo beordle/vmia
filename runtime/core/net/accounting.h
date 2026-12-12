@@ -21,7 +21,7 @@ static inline KernelNetCount kernel_net_total(const KernelNetTraffic *traffic, u
 }
 
 // Kept on the open description. A deleted tag cannot reattach to a reused slot.
-typedef struct { uint32_t owner, slot, generation; } KernelSocketAccount;
+typedef struct { uint32_t owner, slot, generation, ipv6; } KernelSocketAccount;
 typedef struct {
     uint32_t uid, tag, generation;
     uint8_t live, active_set;

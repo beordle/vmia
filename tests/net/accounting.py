@@ -19,6 +19,9 @@ def check(vm, tmp):
     subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", *cflags,
                     tests / "android/accounting.c", "-o", root / "accounting"], check=True)
     subprocess.run(hv, check=True, env=env, timeout=30)
+    subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", *cflags,
+                    tests / "android/xtables.c", "-o", root / "xtables"], check=True)
+    subprocess.run([*hv[:-1], "/xtables"], check=True, env=env, timeout=30)
     trace = tmp / "accounts.vmtrace"
     subprocess.run([*hv[:-1], "--record", trace, hv[-1], "capacity"], check=True, env=env, timeout=30)
     events = json.loads(subprocess.check_output([vm, "trace", "timeline", trace, "--kind", "resource.limit",
