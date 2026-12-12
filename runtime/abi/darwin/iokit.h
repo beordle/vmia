@@ -73,8 +73,16 @@ enum {
     DARWIN_HID_CONNECT_MANAGER = 0x00484944,
     DARWIN_HID_CONNECT_EVENT_SERVICE = 0x65737563, // 'esuc' (kIOHIDEventServiceUserClientType)
     DARWIN_HID_OPEN = 1, DARWIN_HID_CLOSE = 2, DARWIN_HID_GET_REPORT = 12,
+    DARWIN_HID_COPY_POINTER_REPORTS = 0x564d5052, // 'VMPR', VMIA Simulator client
     DARWIN_HID_POINTER_AXIS_MAX = 32767, DARWIN_HID_POINTER_BUTTONS = 7,
 };
+
+// Input is the last consumed sequence or UINT64_MAX for the current state.
+// Each report packs x and y in 16 bits each, followed by buttons and scroll.
+typedef struct {
+    uint64_t sequence, count;
+    uint64_t reports[32];
+} DarwinHIDPointerBatch;
 
 typedef struct {
     uint32_t selector, scalar_count, input_size, output_size, output_scalars;

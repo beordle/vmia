@@ -103,6 +103,7 @@ enum {
     KERNEL_DARWIN_NVRAM_VAL_MAX = 256,
     KERNEL_DARWIN_SMC_KEYS_MAX = 24,
     KERNEL_DARWIN_VSND_STREAMS = 2,
+    KERNEL_DARWIN_POINTER_HISTORY = 64,
 };
 
 typedef struct {
@@ -132,6 +133,9 @@ typedef struct KernelDarwinDevices {
     KernelDarwinNvramEntry nvram[KERNEL_DARWIN_NVRAM_MAX];
     uint8_t smc_override_valid[KERNEL_DARWIN_SMC_KEYS_MAX];
     uint8_t smc_override_value[KERNEL_DARWIN_SMC_KEYS_MAX][8];
+    // Transient. The display control loop is the sole producer.
+    _Atomic uint64_t pointer_sequence;
+    _Atomic uint64_t pointer_reports[KERNEL_DARWIN_POINTER_HISTORY];
 } KernelDarwinDevices;
 
 // What a process sees of its instance. Every process of every worker has one

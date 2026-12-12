@@ -187,7 +187,7 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
                 for x in (100, 730):
                     subprocess.run([vm, "trace-darwin", "hid", control,
                                     "click", str(x), "180"], env=env, check=True, timeout=5)
-                for direction in ("left", "right"):
+                for direction in ("left", "right", "taps", "taps", "taps"):
                     time.sleep(0.1)
                     subprocess.run([swipe, control, direction], env=env, check=True, timeout=5)
             _, log = proc.communicate(timeout=15)
@@ -197,7 +197,7 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
                 proc.kill()
     if proc.returncode or not ready.exists():
         raise RuntimeError(f"simulator touch failed (exit {proc.returncode})\n{log}")
-    print("iOS HID: virtual touchscreen, pillarbox rejection, mapped click and both swipes passed")
+    print("iOS HID: virtual touchscreen, pillarbox rejection, mapped click, both swipes and six rapid tap pairs passed")
 
     # Load just the service and writer. The writer spawns a reader, then presents
     # only after that process finds the same surface and verifies every pixel.

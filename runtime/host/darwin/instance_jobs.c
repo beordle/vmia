@@ -290,7 +290,12 @@ void instance_jobs_pointer(InstanceJobs *jobs, uint32_t x, uint32_t y, uint32_t 
         ((buttons & 0xffu) & ~DARWIN_HID_POINTER_BUTTONS)) return;
     KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
     if (!shared) return;
-    atomic_store(&shared->darwin_pointer, x | ((uint64_t)y << 16) | ((uint64_t)(buttons & 0xffffffu) << 32));
+    uint64_t report = x | ((uint64_t)y << 16) | ((uint64_t)(buttons & 0xffffffu) << 32);
+    atomic_store(&shared->darwin_pointer, report);
+    KernelDarwinDevices *devices = &shared->darwin_devices;
+    uint64_t next = atomic_load(&devices->pointer_sequence) + 1;
+    atomic_store(&devices->pointer_reports[next % KERNEL_DARWIN_POINTER_HISTORY], report);
+    atomic_store(&devices->pointer_sequence, next);
     atomic_fetch_add_explicit(&shared->channels.activity_seq, 1, memory_order_release);
     instance_jobs_wake_host_requests(jobs, shared);
     host_memory_unmap(shared, sizeof(*shared));

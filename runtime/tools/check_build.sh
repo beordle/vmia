@@ -150,6 +150,7 @@ tests/elf-runtime/suite.py          U
 tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/ios_framebuffer.py I
+tests/elf-runtime/ios_navigation.py I
 tests/elf-runtime/fixtures/ios_framebuffer.* I
 tests/elf-runtime/fixtures/ios_metal.m I
 runtime/guest/darwin/VMIAMetal/*    I

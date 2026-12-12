@@ -8197,6 +8197,38 @@ static int darwin_hid_client_rpc(KernelTask *task, DarwinPort *port, uint64_t ad
         }
         return result;
     }
+    if (request.selector == DARWIN_HID_COPY_POINTER_REPORTS && !is_kbd) {
+        if (port->iokit_object != IO_HID_OPEN_CLIENT)
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NOT_OPEN, NULL, 0);
+        if (request.scalar_count != 1 || request.output_size < sizeof(DarwinHIDPointerBatch))
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+        Instance *instance = task->process->instance;
+        KernelDarwinDevices *devices = instance ? instance->darwin_devices : NULL;
+        if (!devices)
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_NO_DEVICE, NULL, 0);
+        uint64_t cursor;
+        memcpy(&cursor, request.scalars, sizeof(cursor));
+        uint64_t end = atomic_load(&devices->pointer_sequence);
+        DarwinHIDPointerBatch batch = {0};
+        // A new or lagging reader starts at the current state. Reserve one
+        // slot for the producer, which writes before publishing its sequence.
+        if (cursor > end || end - cursor >= KERNEL_DARWIN_POINTER_HISTORY) cursor = end - 1;
+        uint64_t count = end - cursor;
+        size_t limit = sizeof(batch.reports) / sizeof(batch.reports[0]);
+        batch.count = count < limit ? count : limit;
+        batch.sequence = cursor + batch.count;
+        for (size_t i = 0; i < batch.count; ++i)
+            batch.reports[i] = atomic_load(&devices->pointer_reports[(cursor + 1 + i) % KERNEL_DARWIN_POINTER_HISTORY]);
+        if (atomic_load(&devices->pointer_sequence) - cursor >= KERNEL_DARWIN_POINTER_HISTORY)
+            return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BUSY, NULL, 0);
+        struct {
+            uint32_t size;
+            uint8_t data[sizeof(batch)];
+            uint32_t scalar_count, ool_size[2];
+        } body = {.size = sizeof(batch)};
+        memcpy(body.data, &batch, sizeof(batch));
+        return darwin_iokit_reply(memory, address, capacity, header, 0, &body, sizeof(body));
+    }
     if (request.selector != DARWIN_HID_GET_REPORT)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
     uint32_t report_size = is_kbd ? 8u : 5u;

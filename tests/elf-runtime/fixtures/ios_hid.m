@@ -11,8 +11,9 @@
 
 static CFTypeRef touchscreen;
 static dispatch_semaphore_t released;
-static unsigned gesture, samples;
-static double previousX;
+static _Atomic unsigned gesture;
+static unsigned samples;
+enum { expectedGestures = 3 + 3 * 4 };
 static bool valid = true;
 
 void _IOHIDEventSystemAddService(CFTypeRef system, CFTypeRef service) {
@@ -41,22 +42,30 @@ void _IOHIDServiceDispatchEvent(CFTypeRef service, CFTypeRef event) {
     // The 320x640 screen occupies x=[460,820) of the 1280x720 scanout.
     if (!gesture) {
         if (fabs(x - 0.75) > 0.001 || fabs(y - 0.25) > 0.001 || down != (samples == 0)) valid = false;
+    } else if (gesture >= 3) {
+        // Three bursts of two trips into General and back, crossing the ring boundary.
+        bool back = gesture % 2 == 0;
+        double targetX = ((back ? 506 : 626) - 460) / 360.0;
+        double targetY = (back ? 40 : 233) / 720.0;
+        if (fabs(x - targetX) > 0.001 || fabs(y - targetY) > 0.001 ||
+            down != (samples == 0)) valid = false;
     } else {
-        // Polling may coalesce intermediate moves, but both endpoints,
-        // at least one intermediate position and the direction must survive.
+        // Check every step of the two fixed-length swipes.
         bool left = gesture == 1;
         double start = ((left ? 745 : 537) - 460) / 360.0;
         double end = ((left ? 537 : 745) - 460) / 360.0;
-        if (fabs(y - 512 / 720.0) > 0.001 || (!samples && fabs(x - start) > 0.001) ||
-            (samples && (left ? x > previousX : x < previousX)) ||
-            (!down && (samples < 3 || fabs(x - end) > 0.001))) valid = false;
-        previousX = x;
+        double expectedX = down ? start + (end - start) * samples / 16 : end;
+        if (fabs(y - 512 / 720.0) > 0.001 || fabs(x - expectedX) > 0.001 ||
+            down != (samples < 17)) valid = false;
     }
+    if (!valid)
+        fprintf(stderr, "HID mismatch at gesture %u sample %u: x=%.5f y=%.5f down=%d\n",
+                gesture, samples, x, y, down);
     if (down) {
         ++samples;
     } else {
         samples = 0;
-        if (++gesture == 3) dispatch_semaphore_signal(released);
+        if (++gesture == expectedGestures) dispatch_semaphore_signal(released);
     }
 }
 
@@ -72,7 +81,10 @@ int main(int argc, char **argv) {
         FILE *ready = fopen(argv[2], "w");
         if (!ready) return 3;
         fclose(ready);
-        if (dispatch_semaphore_wait(released, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) return 4;
-        return valid && gesture == 3 ? 0 : 5;
+        if (dispatch_semaphore_wait(released, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) {
+            fprintf(stderr, "HID timed out after %u gestures\n", gesture);
+            return 4;
+        }
+        return valid && gesture == expectedGestures ? 0 : 5;
     }
 }
