@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import signal
 import shutil
 import subprocess
@@ -18,6 +19,33 @@ def read(path):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def anr_evidence(tags, guest):
+    # Logcat can lose the am_anr event while retaining the subsequent kill.
+    # Keep process names and DropBox counts separate to avoid double counting.
+    evidence = {tag: n for tag, n in tags.items() if tag.endswith("_anr")}
+    processes = set()
+    for line in guest.splitlines():
+        match = re.search(r"\b(am_anr|am_kill)\s*:\s*\[\d+,\d+,([^,]+),", line)
+        if match and (match[1] == "am_anr" or line.rstrip().endswith(",bg anr]")):
+            processes.add(match[2])
+    if processes:
+        evidence["processes"] = sorted(processes)
+    return evidence
+
+
+def process_start_timeouts(guest):
+    # One incident can leave both entries. Retain the PID for trace timeline --pid.
+    incidents = {}
+    for line in guest.splitlines():
+        match = re.search(r"\bam_process_start_timeout\s*:\s*\[\d+,(\d+),\d+,([^,\]]+)\]", line)
+        if not match:
+            match = re.search(r"\bam_kill\s*:\s*\[\d+,(\d+),([^,]+),-?\d+,start timeout\]", line)
+        if match:
+            pid, name = int(match[1]), match[2]
+            incidents[pid, name] = {"pid": pid, "process": name}
+    return list(incidents.values())
 
 
 def sample(vm, state, out, n):
@@ -79,7 +107,7 @@ def attempt(args, out):
     sample(args.vm, state, out, n)
     for name in ("boot.vmtrace", "boot.log", "boot-completed.log", "dropbox.log", "guest.log",
                  "binder-stats.log", "ps-before", "ps-after", "server-before", "server-after",
-                 "ce-available", "exec.err", "stop.log"):
+                 "ce-available", "anr.txt", "network.log", "internet.log", "exec.err", "stop.log"):
         if (state / name).is_file():
             shutil.copyfile(state / name, out / name)
     reads = read(state / "boot-completed.log").splitlines()
@@ -94,7 +122,8 @@ def attempt(args, out):
     waits = sorted(out.glob("waits-*.json"))
     result.update(before=before, after=after, ce=read(state / "ce-available"), dropbox=tags,
                   successful_reads=success, queries=len(reads), limits=Counter(limits.values()),
-                  dead_system=guest.count("DeadSystemException"), samples=len(waits))
+                  dead_system=guest.count("DeadSystemException"), samples=len(waits),
+                  anr=anr_evidence(tags, guest), process_start_timeouts=process_start_timeouts(guest))
     if waits:
         info = json.loads(read(waits[-1]))["metadata"]
         result["trace"] = info
@@ -103,7 +132,7 @@ def attempt(args, out):
     result["passed"] = bool(child.returncode == 0 and before and before == after and result["ce"] == "true"
                             and len(success) >= 2 and reads[-1].endswith(" status=0 sys.boot_completed=1")
                             and success[-1] - success[0] >= args.stable_seconds
-                            and waits and not limits and not result["dead_system"])
+                            and waits and not limits and not result["dead_system"] and not result["anr"])
     return result
 
 

@@ -2,6 +2,7 @@
 #define VMIA_CORE_NET_UEVENT_H
 
 #include "core/event/wake.h"
+#include "core/net/routing.h"
 #include "core/instance/slot_pool.h"
 #include "core/instance/instance_limits.h"
 #include "core/types.h"
@@ -66,7 +67,7 @@ typedef struct {
 
 typedef struct {
     uint32_t next; // in a list: the socket's replies, or the free ones (index + 1)
-    uint32_t length;
+    uint32_t length, groups;
     unsigned char bytes[KERNEL_NETLINK_PACKET];
 } KernelNetlinkPacket;
 
@@ -77,6 +78,12 @@ typedef struct {
     uint32_t packets_used; // never used beyond
     uint32_t next_port;   // the last port autobind handed out
     uint32_t nflog_families;
+    // Per-family eth0 neighbour parameters. No host ARP or ND table is exposed.
+    struct { _Atomic int32_t retrans_ms, ucast_solicit; } uplink_neigh[2];
+    _Atomic uint32_t uplink_disable_ipv6;
+    _Atomic int32_t uplink_use_tempaddr;
+    _Atomic uint32_t uplink_unassigned; // zero at instance creation: the configured IPv4 address is present
+    KernelRouting routing;
     KERNEL_SLOT_POOL_STORAGE(record_pool, KERNEL_NETLINK_SOCKETS);
     KernelNetlinkRecord records[KERNEL_NETLINK_SOCKETS];
     KernelNetlinkPacket packets[KERNEL_NETLINK_PACKETS];

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Regression for demand-mapping fixed-address Linux ELF image pages on Apple HV.
+# Apple HV regressions for ELF mappings, guest page faults and thread group exit.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -32,3 +32,22 @@ printf 'Fixed-address Linux ELF ran via HV.\n'
 "${ZIG:-zig}" cc -target aarch64-linux-musl -O2 -static -Wl,-z,max-page-size=16384 \
     "$here/fixtures/futex_shared.c" -o "$scratch/root/futex_shared"
 VMIA_HOME="$scratch/state" "$vmia" run --engine hv --root "$scratch/root:ro" /futex_shared
+
+python3 - "$scratch/root/pages" <<'PY'
+from pathlib import Path
+import sys
+Path(sys.argv[1]).write_bytes(b''.join(bytes([n]) * 4096 for n in range(65)))
+PY
+
+build_fixture() {
+    "${ZIG:-zig}" cc -target aarch64-linux-musl -O2 -UNDEBUG -fPIE -pie -static -Wall -Wextra -Werror \
+        -Wl,-z,max-page-size=16384 "$here/fixtures/$1.c" -o "$scratch/root/$1"
+}
+build_fixture hv_fault_range
+build_fixture hv_group_exit
+run_hv() {
+    VMIA_HOME="$scratch/state" "$vmia" run --engine hv --root "$scratch/root:immutable" "$@"
+}
+run_hv --debug aarch64-4k /hv_fault_range 4096
+run_hv /hv_fault_range 16384
+run_hv --debug aarch64-4k --debug hv-vcpus=4 /hv_group_exit

@@ -92,4 +92,105 @@ python3 -B tests/android/cold_boot.py "$vmia" "$rootfs" "$new_report_dir" --runs
 
 `cold_boot.py` 只在 Apple Silicon macOS 运行。每轮使用新目录和同一份二进制，保存 SHA-256、两次成功读取的时间、system_server 和父进程身份、用户 0 的凭据存储状态、DropBox 标签、客体日志和内核跟踪。遇到失败立即退出，不跳过失败轮次。默认观察时间 150 秒。记录结果在新目录的 `results.json` 和各轮子目录中，运行期间每隔约 10 秒保留等待快照和容量事件。历史是有限环，采样可能遗漏已覆盖的短事件。
 
-启动验收要求两次 `getprop sys.boot_completed` 均返回 `1`、`sys.user.0.ce_available=true`、system_server 与父进程 PID 一致，且未发现系统服务崩溃、Watchdog、容量事件或 DeadSystemException。应用 ANR、StrictMode 和其他 DropBox 标签单列。Camera2 和 Gallery3D 的开机接收器调用 `Camera.getNumberOfCameras`，等待未发布的 `media.camera`。这个镜像的 cameraserver 和 mediaserver 为 ARM32。64 位路径不覆盖相机、完整媒体栈或所有应用正常运行。NetworkStats 的按 UID 计费后端也尚未实现。
+启动验收要求两次 `getprop sys.boot_completed` 均返回 `1`、`sys.user.0.ce_available=true`、system_server 与父进程 PID 一致，且未发现系统服务崩溃、Watchdog、容量事件、DeadSystemException 或 ANR。StrictMode 和其他 DropBox 标签单列。
+
+### 开机广播与应用 ANR
+
+`sys.boot_completed=1` 时，应用仍可能在处理开机广播。原配置下 Camera2 和 Gallery3D 先后启动 `DisableCameraReceiver`，各自约 60 秒后超时。按 `am_proc_start` 的 PID 核对同一轮 `waits-*.json`，两个主线程反复停在 `nanosleep`。ANR 栈中的 `Camera.getNumberOfCameras()` 和服务管理器日志把等待目标指向 `media.camera`。该镜像声明有相机，却没有相机 HAL，ARM32 的 `cameraserver` 也无法在此 AArch64 路径执行。
+
+启动脚本检测到 32 位 `cameraserver` 时，只在临时副本中把它设为不随服务类自动启动，撤销 `android.hardware.camera` 特性声明，并设置 `config.disable_cameraservice=true`。Android 10 的 [CameraBase](https://android.googlesource.com/platform/frameworks/av/+/android-10.0.0_r1/camera/CameraBase.cpp#113) 和 [CameraManager](https://android.googlesource.com/platform/frameworks/base/+/android-10.0.0_r1/core/java/android/hardware/camera2/CameraManager.java#924) 都读取该属性。两个应用照常接收广播，查询得到零台相机后自行关闭相机入口。这个配置没有实现相机、ARM32 执行或完整媒体栈。
+
+`results.json` 的 `process_start_timeouts` 单列未在期限内向 ActivityManager 报到的进程。
+脚本合并 `am_process_start_timeout` 和 `am_kill` 的 `start timeout` 记录，保留 PID 和进程名。
+可用 `vmia trace timeline boot.vmtrace --pid PID --json` 对照调度和阻塞事件。
+进程可能被重新拉起，这个列表独立于 ANR 和启动通过条件。检查应用启动质量时还需核对后续的 `am_proc_bound`。
+
+`cold_boot.py` 对每轮检查 DropBox 的 `*_anr`、事件日志的 `am_anr` 和 `am_kill` 的 `bg anr` 原因，任一命中即失败。`results.json` 的 `anr` 分开报告 DropBox 计数和日志中去重的进程名。同一事件可同时出现于多个来源。复查时会尝试将客体 `/data/anr/anr_*` 保存到本轮的 `anr.txt`，可配合 [统一跟踪](tracing.md) 的 `--anr` 分析。核对 `guest.log` 中两个接收器的进程启动记录以及 `Finished processing BOOT_COMPLETED for u0`，可以区分广播已处理和观察窗口过短。日志和等待快照都可能被覆盖，空记录本身不能证明广播已完成。
+
+### 分析冷启动耗时
+
+在已有报告目录上执行以下命令，运行中的批次也能查看已结束的轮次。
+
+```sh
+python3 -B tests/android/boot_perf.py "$new_report_dir"
+```
+
+`first_seen_s` 是首次读到启动属性的时间，受查询间隔影响。`milestones_ms` 保留客体从开机起记录的里程碑，单位为毫秒。用相邻里程碑相减定位阶段。应用绑定耗时采用同一用户、PID 和进程名的 `am_proc_start` 与 `am_proc_bound` 日志时间之差。中位数和最近秩 P95 只计入完整样本，`slowest` 给出最慢样本的 PID。另查 `timeouts` 和 `unmatched_starts`，避免把重启成功或日志覆盖误读为无超时。缺少客体日志时 `timing` 为 null。
+
+排查排队时长要在应用启动期间保留 `boot.vmtrace`，用 `vmia trace timeline ... --tid PID --json` 对照主线程。只累计成对的 `sched.ready` 或 `sched.yield` 到下一次 `sched.run`，并裁剪到目标时间段。线程被派发后，宿主仍可能将其换出。执行线程上的墙钟时间不能直接当成 CPU 时间。记录覆盖时，缺失的区间不能推断为空闲。
+
+### 验证 Android 应用联网
+
+在 Apple Silicon 上给冷启动测试设置 `VMIA_ANDROID_CHECK_NETWORK=1`。脚本读到
+`sys.boot_completed=1` 后，通过客体自带的 `nc` 向 `10.0.2.2` 发送 10 字节，宿主回环上
+的临时 TCP 服务回复 8 字节，结果保存在每次运行的 `network.log`。也可以在实例运行时
+设置对应的 `VMIA_HOME`，执行 `python3 -B tests/android/check_network.py /path/to/vmia`。
+这个检查覆盖 Bionic 的连接路径。静态 musl 客体可以直接调用内核，单独运行它无法发现
+Bionic 和 `netd` 之间的 `SO_MARK` 故障。该测试不需要外网，也不证明 DNS 或互联网可用。
+
+另用 `dumpsys ethernet` 的 `Tracking interfaces` 查看网卡是否被框架接管，用
+`dumpsys connectivity` 检查默认网络。仅查看静态的 IP Configurations 无法确认接管成功。
+Android 10 的 [InterfaceController.setCfg](https://android.googlesource.com/platform/system/netd/+/refs/tags/android-10.0.0_r1/server/InterfaceController.cpp#479)
+先用 `SIOCSIFADDR` 清空 IPv4 地址，再由
+[ifc_add_address](https://android.googlesource.com/platform/system/core/+/refs/tags/android-10.0.0_r1/libnetutils/ifc_utils.c#256)
+发送 `RTM_NEWADDR` 并等待内核确认。可对照 `interfaceSetCfg` 日志和 `ip addr show eth0` 排查。
+
+[IpClient](https://android.googlesource.com/platform/packages/modules/NetworkStack/+/refs/tags/android-10.0.0_r1/src/android/net/ip/IpClient.java#1470)
+启动时还会清理旧地址，并在静态 IPv4 配置前设置 IPv6 隐私选项。若出现
+`onProvisioningFailure(): 5`，应同时检查 `interfaceSetIPv6PrivacyExtensions`、
+`interfaceSetEnableIPv6` 和 `/proc/sys/net/ipv6/conf/eth0/`，确认地址恢复后没有重复清理。
+
+### 策略路由与外网验证
+
+[RouteController](https://android.googlesource.com/platform/system/netd/+/refs/tags/android-10.0.0_r1/server/RouteController.cpp)
+通过 [NetlinkCommands](https://android.googlesource.com/platform/system/netd/+/refs/tags/android-10.0.0_r1/server/NetlinkCommands.cpp)
+连接内核端口，先枚举并删除非零优先级规则，再安装物理网络规则和接口路由。
+在客体执行 `ip rule`、`ip -6 rule` 和 `ip route show table eth0`。
+`ip route get 8.8.8.8` 应命中接口表，经 `10.0.2.2` 出口，源地址为 `10.0.2.15`。
+`iptables -t mangle -nvx -L routectrl_mangle_INPUT` 可检查入站 MARK 和计数。
+用 `iptables -t raw -nvx -L bw_raw_PREROUTING` 和
+`iptables -t mangle -nvx -L bw_mangle_POSTROUTING` 对比外网请求前后的计数。
+计数单位是成功的套接字传输和有效载荷字节。防火墙的 DROP、连接跟踪和 NAT 仍会明确报错。
+
+`netd` 成功调用 `setTcpRWmemorySize` 后，可在客体读取
+`/proc/sys/net/ipv4/tcp_rmem` 和 `/proc/sys/net/ipv4/tcp_wmem`。
+本镜像以太网配置分别为 `524288 1048576 3145728` 和 `524288 1048576 2097152`。
+IpClient 还会通过 `setProcSysNet` 将 IPv4 和 IPv6 的
+`neigh/eth0/retrans_time_ms` 和 `ucast_solicit` 设为 750 和 5。
+这两个参数只保存在实例中，宿主负责物理链路上的邻居发现。
+
+实现范围见[内核策略路由](10-network.md#policy-routing)。
+
+[DnsUtils](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-10.0.0_r1/core/java/android/net/util/DnsUtils.java#342)
+先用指定网络的 UDP Socket 连接目的端口 0。若两个地址族均失败，
+[DnsResolver](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-10.0.0_r1/core/java/android/net/DnsResolver.java#345)
+可在发起查询前返回 ENONET。若异步查询成功，应用仍报 UnknownHostException，
+要检查 [AI_ADDRCONFIG 的源地址探测](https://android.googlesource.com/platform/bionic/+/refs/tags/android-10.0.0_r1/libc/dns/net/getaddrinfo.c#1813)
+能否设置 SO_MARK、将 Socket 所有者改为调用 UID、连接端口 0。只测 root 会漏掉后两者组合引发的问题。
+
+需要外网时设置 `ANDROID_NDK_HOME` 指向装有 arm64 原生 clang 的 Android NDK
+（本次使用 r27），在 Apple Silicon 上运行以下命令。默认回归不访问公共测试站点。
+
+```sh
+VMIA_ANDROID_CHECK_NETWORK=1 VMIA_ANDROID_CHECK_INTERNET=1 \
+  python3 -B tests/android/cold_boot.py "$vmia" "$rootfs" "$new_report_dir" --runs 1 --stable-seconds 150
+```
+
+`internet.log` 来自客体的 `/boot-probe/internet`。它切换到 UID 1073 和 inet 组，
+用 Bionic 的 AI_ADDRCONFIG 查询 example.com，使用镜像内的 BoringSSL 和系统 CA
+校验证书链与主机名，检查 HTTPS 200 和页面标题。测试只覆盖 IPv4，受外网和证书有效期影响。
+另用 `logcat -b all -d` 核对 NetworkMonitor 的 PROBE_DNS、PROBE_HTTP、PROBE_HTTPS
+和 ConnectivityService 的 validation passed，再查 `dumpsys connectivity` 的
+`lastValidated`。系统探测站点与外网测试站点彼此独立。普通 DNS 成功也不代表 DNS over TLS 可用。
+
+### 网络计费与 NetworkStats
+
+[内核 Socket 计费](10-network.md#socket-accounting) 为接口汇总和 UID 明细提供同源计数。复查时让客体通过 10.0.2.2 与宿主回环上的 TCP 服务收发已知长度的数据，同时检查 `/proc/net/dev` 和 `/proc/net/xt_qtaguid/{iface_stat_all,iface_stat_fmt,stats}`。本版 ReDroid 10 的 `INetworkManagementService` 入口 34、35、36 分别是设备汇总、xt 汇总和 UID 明细。其他镜像需要先核对其 AIDL 顺序。
+
+`dumpsys netstats --poll` 打印 `Forced poll` 只说明轮询已经触发。还要检查 `logcat` 和 `dumpsys dropbox --print system_server_wtf`。该镜像的 `service call network_management 38 i32 0` 查询共享网络统计。检查返回的 Parcel 无异常，且 `netd` 的 `tetherGetStats()` 调用成功。用 `iptables -nvx -L tetherctrl_counters` 和 `ip6tables -nvx -L tetherctrl_counters` 查看客体自己安装的链。VMIA 目前没有路由转发流量，空链对应空统计。
+
+用 `iptables -S bw_global_alert` 和 `ip6tables -S bw_global_alert` 核对规则。两者共享 `/proc/net/xt_quota/globalAlert` 的实时余额。客体发出 10 字节、收到 8 字节且没有其他流量时，余额应减少 18。这里的口径是套接字有效载荷。可在临时实例把余额设为 10 再发送 10 字节，检查归零通知、后续轮询和 `bandwidthSetGlobalAlert`。
+
+### 首次启动的 SystemUI 广播
+
+该镜像的 `TunerServiceImpl.upgradeTuner` 在设置版本低于 4 时，延迟五秒执行 `clearAllFromUser`，发出 `com.android.systemui.demo` 的 `exit` 命令。`ActivityManagerService.broadcastIntentLocked` 在两处调用 `checkBroadcastFromSystem`，同一次广播可能留下两条 `system_server_wtf`，栈中行号分别是 15338、15432。用 `dumpsys activity broadcasts` 对照发送者、投递次数和耗时。判断 ANR 还要看 `am_anr`、后台 ANR 杀进程记录和 DropBox 的 ANR 标签。

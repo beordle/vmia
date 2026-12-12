@@ -8,6 +8,7 @@
 // here.
 
 #include "core/net/inet_local.h"
+#include "core/net/accounting.h"
 #include "core/guest.h"
 
 struct GuestSockets;
@@ -15,6 +16,8 @@ struct GuestSockets;
 // What a process has of an endpoint: its reference and the watch its waiters sleep on.
 typedef struct {
     KernelTransport *view;
+    struct Instance *instance;
+    const KernelSocketAccount *account;
     uint32_t ref;
     KernelWakeWatch watch;
 } KernelInetLocalFile;
@@ -37,6 +40,7 @@ typedef struct {
     size_t count;
     void *buffer;
     size_t total;
+    KernelInetReading *metadata; // optional recvmsg result
 } KernelInetLocalData;
 
 // send and receive with Linux's MSG_* flags.
@@ -44,12 +48,11 @@ int64_t kernel_inet_local_file_send(KernelInetLocalFile *file, const KernelInetL
                                     const KernelInetLocalWait *how);
 int64_t kernel_inet_local_file_receive(KernelInetLocalFile *file, const KernelInetLocalData *data, unsigned flags,
                                        const KernelInetLocalWait *how);
-// sendmsg and recvmsg of the struct msghdr at `address`: no name is used or given, no control message
-// but TCP_INQ's (`inq`: TCP_INQ is on).
+// Local TCP recvmsg can report a receive timestamp and TCP_CM_INQ.
 int64_t kernel_inet_local_file_sendmsg(KernelInetLocalFile *file, const struct GuestSockets *sockets, uint64_t address,
                                        unsigned flags, const KernelInetLocalWait *how, int *short_send);
 int64_t kernel_inet_local_file_recvmsg(KernelInetLocalFile *file, const struct GuestSockets *sockets, uint64_t address,
-                                       unsigned flags, const KernelInetLocalWait *how, int inq);
+                                       unsigned flags, const KernelInetLocalWait *how, int inq, unsigned timestamp);
 // connect(2) to `listener`: kernel_inet_local_connect, then for a blocking one its wait (its
 // timeout ends it with EINPROGRESS).
 int kernel_inet_local_file_connect(KernelInetLocalFile *file, uint32_t listener, const KernelNetSockaddr *local,

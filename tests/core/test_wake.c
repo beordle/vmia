@@ -10,6 +10,7 @@
 #include "core/event/wake.h"
 
 #include <sched.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -70,6 +71,56 @@ static void check_local(void) {
     waiter_end(&wake, &reader);
     waiter_end(&wake, &writer);
     kernel_wake_destroy(&wake);
+}
+
+// More points than buckets, two watches per point registered in separate
+// passes. A colliding group must neither steal a local wake nor keep a
+// neighbour subscribed. The scheduled relay runs synchronously in this test.
+static void check_groups(void) {
+    enum { COUNT = KERNEL_WAKE_BUCKETS * 2 + 1 };
+    KernelWakePoint *points = calloc(COUNT, sizeof(*points));
+    Waiter *readers = calloc(COUNT, sizeof(*readers));
+    Waiter *writers = calloc(COUNT, sizeof(*writers));
+    CHECK(points && readers && writers);
+    if (!points || !readers || !writers) goto done;
+    KernelWake wake;
+    KernelSched sched;
+    memset(&shared->area, 0, sizeof(shared->area));
+    kernel_sched_init(&sched, NULL, NULL, NULL);
+    kernel_wake_init(&wake, &shared->area, NULL, NULL, NULL);
+    kernel_wake_set_self(&wake, 1, 1);
+    kernel_wake_use_sched(&wake, &sched);
+    for (int i = 0; i < COUNT; ++i) waiter_start(&wake, &readers[i], &points[i], GUEST_EVENT_IN);
+    for (int i = 0; i < COUNT; ++i) waiter_start(&wake, &writers[i], &points[i], GUEST_EVENT_OUT);
+    for (int i = 0; i < COUNT; ++i) {
+        // A remote producer moves the count. Only the relay should consume
+        // it, even when a local notification hashes to the same bucket.
+        atomic_fetch_add(&points[i].out, 1);
+    }
+    for (int i = 0; i < COUNT; i += 2) kernel_wake_notify(&wake, &points[i], GUEST_EVENT_IN);
+    for (int i = 0; i < COUNT; ++i) {
+        CHECK_EQ(atomic_load(&readers[i].blocker.signaled), !(i % 2));
+        CHECK_EQ(atomic_load(&writers[i].blocker.signaled), !(i % 2));
+        kernel_wq_remove(&writers[i].watch.queue, &writers[i].waiter);
+        if (i % 2) kernel_wq_remove(&readers[i].watch.queue, &readers[i].waiter);
+    }
+    wake.relay_watch.fire(&wake.relay_watch);
+    for (int i = 0; i < COUNT; ++i) {
+        CHECK_EQ(atomic_load(&points[i].watchers[0]), !(i % 2));
+        kernel_wake_unwatch_and_disarm(&wake, &writers[i].watch);
+        kernel_blocker_destroy(&writers[i].blocker);
+        CHECK_EQ(atomic_load(&points[i].watchers[0]), !(i % 2));
+        kernel_wq_remove(&readers[i].watch.queue, &readers[i].waiter);
+        kernel_wake_unwatch_and_disarm(&wake, &readers[i].watch);
+        kernel_blocker_destroy(&readers[i].blocker);
+        CHECK_EQ(atomic_load(&points[i].watchers[0]), 0);
+    }
+    kernel_wake_destroy(&wake);
+    kernel_sched_destroy(&sched);
+done:
+    free(writers);
+    free(readers);
+    free(points);
 }
 
 // Two real processes: the child waits for a value the parent sets, woken by its relay. Then the
@@ -217,6 +268,7 @@ int main(void) {
     shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shared == MAP_FAILED) return 1;
     check_local();
+    check_groups();
     check_targeted_ring();
     check_channel_wait();
     check_processes();

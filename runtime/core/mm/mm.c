@@ -121,7 +121,21 @@ static int by_start(const void *left, const void *right) {
 // Sorts `regions` by address and joins each region to the one before it when they touch and have
 // the same permissions. Returns how many remain.
 static size_t coalesce(GuestRegion *regions, size_t count) {
-    qsort(regions, count, sizeof(*regions), by_start);
+    // Splits preserve address order. A map appends one replacement, usually the
+    // only out-of-order item. Loader-provided lists can still require a full sort.
+    for (size_t i = 1; i < count; ++i) {
+        if (regions[i - 1].start.value <= regions[i].start.value) continue;
+        if (i + 1 == count) {
+            GuestRegion last = regions[i];
+            size_t at = i;
+            while (at && regions[at - 1].start.value > last.start.value) --at;
+            memmove(regions + at + 1, regions + at, (i - at) * sizeof(*regions));
+            regions[at] = last;
+        } else {
+            qsort(regions, count, sizeof(*regions), by_start);
+        }
+        break;
+    }
     size_t used = 0;
     for (size_t i = 0; i < count; ++i) {
         GuestRegion *last = used ? &regions[used - 1] : NULL;
@@ -310,16 +324,19 @@ static uint64_t find_free(const GuestMemory *memory, uint64_t low, uint64_t high
     if (!size || high < low || size > high - low) return 0;
     uint64_t candidate = (high - size) & ~(alignment - 1);
     while (candidate >= low) {
-        // Move below the lowest mapping that the candidate meets; every step lowers it.
-        uint64_t limit = candidate + size;
-        uint64_t lowest = limit;
-        if (takes(memory->stack, candidate, limit)) lowest = memory->stack.start.value;
-        for (size_t i = 0; i < memory->region_count; ++i)
-            if (takes(memory->regions[i], candidate, limit) && taken_start(memory->regions[i]) < lowest)
-                lowest = taken_start(memory->regions[i]);
-        if (lowest == limit) return candidate;
-        if (lowest < size) return 0;
-        candidate = (lowest - size) & ~(alignment - 1);
+        // Each collision rules out every fit down to the start of that reservation.
+        // Descend as we go, so one pass skips a whole sorted run. Repeat only if we
+        // moved, since the stack is separate and loader regions can be unordered.
+        uint64_t before = candidate;
+        for (size_t i = memory->region_count + 1; i; --i) {
+            const GuestRegion *r = i > memory->region_count ? &memory->stack : &memory->regions[i - 1];
+            if (!takes(*r, candidate, candidate + size)) continue;
+            uint64_t bound = taken_start(*r);
+            if (bound < size) return 0;
+            candidate = (bound - size) & ~(alignment - 1);
+            if (candidate < low) return 0;
+        }
+        if (candidate == before) return candidate;
     }
     return 0;
 }

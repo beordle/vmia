@@ -282,11 +282,10 @@ GuestFileDescription *guest_description_peek(const GuestDescriptionFiles *files,
 static _Thread_local GuestDescriptionFiles *adopting_held;
 
 void guest_description_adopt_lock(GuestDescriptionFiles *files) {
-    if (!kernel_mutex_trylock(&files->adopting)) {
-        kernel_block_begin_current();
-        kernel_mutex_lock(&files->adopting);
-        kernel_block_end_current();
-    }
+    // This mutex is inside the FD and Binder locks. Dropping the syscall
+    // locks here would admit a second ioctl that waits for Binder while
+    // the receiver still holding Binder tries to regain the file table.
+    kernel_mutex_lock(&files->adopting);
     adopting_held = files;
 }
 

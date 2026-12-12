@@ -2,6 +2,7 @@
 // the bytes in the queues, and who is woken when they change.
 
 #include "transport.h"
+#include "inet_local.h"
 #include "../linux_errno.h"
 #include "core/fd/fasync.h"
 #include "core/fd/fd_events.h"
@@ -470,6 +471,12 @@ void kernel_transport_finish_closing(KernelTransportOp *op) {
 void kernel_transport_format(KernelTransportArea *area) {
     area->magic = KERNEL_UNIX_AREA_MAGIC;
     area->version = KERNEL_UNIX_AREA_VERSION;
+    area->tcp_rmem[0] = 4096;
+    area->tcp_rmem[1] = KERNEL_INET_RCVBUF_DEFAULT;
+    area->tcp_rmem[2] = 6291456;
+    area->tcp_wmem[0] = 4096;
+    area->tcp_wmem[1] = KERNEL_INET_SNDBUF_DEFAULT;
+    area->tcp_wmem[2] = 4194304;
 }
 
 int kernel_transport_check(const KernelTransportArea *area) {

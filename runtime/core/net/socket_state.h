@@ -2,6 +2,8 @@
 #define ELF_RUNTIME_CORE_NET_SOCKET_STATE_H
 
 #include "core/net/identity.h"
+#include "core/net/accounting.h"
+#include "core/net/xtables.h"
 #include "core/net/sockopt.h"
 #include "core/net/socket_options.h"
 #include "core/instance/instance_limits.h"
@@ -69,6 +71,8 @@ typedef struct {
 
 typedef struct {
     KernelInetNames net;
+    KernelSocketAccount account;
+    _Atomic uint32_t bound_if, group;
     uint64_t inode;
     unsigned family, type; // immutable after the description is published
     KernelSocketPeer routed_peer;
@@ -76,6 +80,7 @@ typedef struct {
     int connecting; // connect has not returned success for a pending stream connection
     int connected_stream; // the transport is established or has been accepted
     int reuseport, sndbuf, rcvbuf, v6only;
+    uint32_t tcp_initial_send, tcp_initial_receive; // sampled at socket(), before first bind or listen
     int32_t tcp_maxseg; // TCP_MAXSEG asked for; 0: none
     KernelSocketLinger linger;
     _Atomic int32_t receive_low_water; // readiness readers need no description lock
@@ -130,6 +135,8 @@ typedef struct {
 // of each socket's state uses its description lock. Publication and reuse of a description
 // synchronize with the queue lock, so a sender needs no second description lock or reference.
 typedef struct {
+    KernelNetAccounting accounting;
+    KernelXtState xt;
     _Atomic uint32_t udp_lock;
     uint64_t udp_sequence;
     uint16_t dns_used;

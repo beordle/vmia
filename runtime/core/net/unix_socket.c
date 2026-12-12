@@ -1032,7 +1032,13 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, Instance 
                                                                        : KOPEN_RDWR;
             // Its description, where the instance keeps it (KernelFileOps.description).
             KernelObjectId shared = {0};
-            if (resource->ops && resource->ops->description && instance->description_files) {
+            int inet = guest_socket_resource(*resource);
+            if (inet) {
+                // The native handle by itself lacks the guest's mark, tags and bound names.
+                int described = resource->ops && resource->ops->poll_description && instance->description_files
+                                    ? resource->ops->poll_description(resource->metadata, 1, &shared) : 0;
+                if (described <= 0) error = described ? described : -LINUX_EOPNOTSUPP;
+            } else if (resource->ops && resource->ops->description && instance->description_files) {
                 int described = resource->ops->description(resource->metadata, 1, &shared);
                 if (described < 0) error = described;
                 else if (!described) shared = (KernelObjectId){0};
@@ -1040,7 +1046,7 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, Instance 
             if (!error) error = instance->hold_handle(instance, native, &hold);
             if (!error)
                 rights[index] = (KernelUnixRight){
-                    .kind = KERNEL_UNIX_RIGHT_HANDLE,
+                    .kind = KERNEL_UNIX_RIGHT_HANDLE, .inet = inet,
                     .open_flags = open_flags < 0 ? KOPEN_RDWR : (unsigned)open_flags,
                     .mount = sockets->kernel_files ? kernel_files_mount_key(sockets->kernel_files, resource) : 0,
                     .hold = hold,
@@ -1168,6 +1174,13 @@ static int install_host_file(KernelUnix *view, const GuestSockets *sockets, Inst
         return error;
     }
     GuestFdResource resource;
+    if (right->inet) {
+        error = guest_socket_right_adopt(sockets, instance, id, (uintptr_t)handle, &resource);
+        int fd = error ? error : guest_fd_add(sockets->files, resource, flags);
+        if (fd >= 0) kernel_object_right_installed(objects, id);
+        kernel_unix_right_drop(view, right, 1);
+        return fd;
+    }
     // A file of a mount: that mount's file again, as it was in the sender.
     error = right->mount && sockets->kernel_files
                 ? kernel_files_adopt(sockets->kernel_files, right->mount, handle, right->open_flags, &resource)

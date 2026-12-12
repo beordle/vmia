@@ -839,6 +839,78 @@ static const uint64_t net_if_unit = 0;
 static const uint64_t net_mtu = 1500;
 static const uint64_t net_packet_filters = 0x11;
 
+// Darwin NET_RT_IFLIST2 uses 4-byte aligned routing messages. The guest layout is
+// independent of the host SDK. The virtual Ethernet identity matches IOKit above.
+typedef struct {
+    uint16_t size;
+    uint8_t version, type;
+    uint32_t addresses, flags;
+    uint16_t index, reserved;
+} DarwinRouteHeader;
+
+typedef struct {
+    DarwinRouteHeader header;
+    uint32_t queue[4];
+    uint8_t type, type_len, physical, address_len, header_len, reserved[3];
+    uint32_t mtu, metric;
+    uint64_t baud, rx_units, rx_errors, tx_units, tx_errors, collisions, rx_bytes, tx_bytes;
+    uint8_t other[48];
+} DarwinInterfaceInfo;
+
+_Static_assert(sizeof(DarwinInterfaceInfo) == 160 && offsetof(DarwinInterfaceInfo, rx_bytes) == 96,
+               "Darwin if_msghdr2");
+
+static size_t interface_address(uint8_t *out, const KernelNetInterface *device, int ipv6, int loop) {
+    unsigned family = ipv6 ? 30 : 2, length = ipv6 ? 28 : 16, offset = ipv6 ? 8 : 4;
+    unsigned prefix = ipv6 ? device->ipv6_prefix : device->ipv4_prefix;
+    const uint8_t *ip = ipv6 ? device->ipv6 : device->ipv4;
+    unsigned mask_length = ipv6 ? 28 : offset + (prefix + 7) / 8;
+    unsigned mask_padded = (mask_length + 3) & ~3u;
+    unsigned size = 20 + mask_padded + 2 * length;
+    // RTM_NEWADDR, RTA_NETMASK | RTA_IFA | RTA_BRD (destination on lo0).
+    DarwinRouteHeader header = {(uint16_t)size, 5, 12, 0xa4, 1, (uint16_t)device->index, 0};
+    memset(out, 0, size);
+    memcpy(out, &header, sizeof(header));
+    uint8_t *mask = out + 20, *local = mask + mask_padded, *peer = local + length;
+    mask[0] = (uint8_t)mask_length;
+    mask[1] = local[1] = peer[1] = (uint8_t)family;
+    local[0] = peer[0] = (uint8_t)length;
+    for (unsigned i = 0; i < prefix; ++i) mask[offset + i / 8] |= (uint8_t)(0x80 >> (i % 8));
+    for (unsigned i = 0; i < (ipv6 ? 16u : 4u); ++i) {
+        local[offset + i] = ip[i];
+        peer[offset + i] = loop ? ip[i] : (uint8_t)(ip[i] | ~mask[offset + i]);
+    }
+    return size;
+}
+
+size_t darwin_device_iflist(struct Instance *instance, int family, int index, uint8_t *out) {
+    KernelNetTraffic traffic[KNET_INTERFACES];
+    kernel_net_snapshot(instance, traffic, NULL, NULL);
+    size_t used = 0;
+    for (unsigned i = 0; i < KNET_INTERFACES; i++) {
+        const KernelNetInterface *device = &kernel_net_identity.interfaces[i];
+        if (index && index != device->index) continue;
+        int loop = i == KNET_LO;
+        KernelNetCount rx = kernel_net_total(traffic + i, KNET_RX), tx = kernel_net_total(traffic + i, KNET_TX);
+        DarwinInterfaceInfo info = {
+            // RTM_IFINFO2, RTA_IFP, IFF_UP | RUNNING | MULTICAST and link-specific flags.
+            .header = {sizeof(info) + 20, 5, 0x12, 0x10, loop ? 0x8049u : 0x8843u, (uint16_t)device->index, 0},
+            .type = loop ? 24 : 6, .address_len = loop ? 0 : 6, .header_len = loop ? 4 : 14,
+            .mtu = device->mtu, .baud = loop ? 0 : net_link_speed, .rx_units = rx.units, .tx_units = tx.units,
+            .rx_bytes = rx.bytes, .tx_bytes = tx.bytes,
+        };
+        memcpy(out + used, &info, sizeof(info));
+        uint8_t link[20] = {20, 18, (uint8_t)device->index, 0, info.type, 3, info.address_len, 0};
+        memcpy(link + 8, loop ? "lo0" : "en0", 3);
+        if (!loop) memcpy(link + 11, net_mac_address, sizeof(net_mac_address));
+        memcpy(out + used + sizeof(info), link, sizeof(link));
+        used += info.header.size;
+        if (!family || family == 2) used += interface_address(out + used, device, 0, loop);
+        if ((!family || family == 30) && device->ipv6_prefix) used += interface_address(out + used, device, 1, loop);
+    }
+    return used;
+}
+
 static const DarwinIOProperty darwin_dev_net_ctrl_props[] = {
     {"IOClass", "VMIAEthernetController", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAEthernetController") - 1},
     {"IOMACAddress", net_mac_address, DARWIN_IO_PROPERTY_DATA, sizeof(net_mac_address)},

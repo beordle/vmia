@@ -141,7 +141,10 @@ core/fs/fuse/dev.c
 core/fs/fuse/fusefs.c
 core/fs/overlayfs.c
 core/net/netlink.c
+core/net/routing.c
 core/net/identity.c
+core/net/accounting.c
+core/net/xtables.c
 core/net/loopback.c
 core/net/transport.c
 core/net/transport_wait.c

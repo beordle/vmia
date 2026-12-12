@@ -5,6 +5,7 @@
 
 enum {
     LINUX_AF_NETLINK            = 16,
+    LINUX_NETLINK_NFLOG         = 5,
     LINUX_NETLINK_ROUTE         = 0,
     LINUX_NETLINK_NETFILTER     = 12,
     LINUX_NETLINK_KOBJECT_UEVENT = 15,
@@ -15,6 +16,10 @@ enum {
 // description (fork, SCM_RIGHTS, exec) reads its one queue, and ports are unique in the instance.
 
 struct Instance;
+// The instance owns one fixed uplink lease. The address can be removed and added again.
+int kernel_net_uplink_assigned(const struct Instance *instance);
+int kernel_net_uplink_set(struct Instance *instance, int present);
+void kernel_netlink_quota(struct Instance *instance, unsigned hook, const char *in, const char *out, const char *name);
 
 // A new socket of the calling process, installed as a GUEST_FILE_KERNEL descriptor. It has no port
 // until it binds or sends: then the process's pid when free (Linux's autobind).
@@ -27,7 +32,7 @@ int kernel_netlink_adopt(struct Instance *instance, KernelObjectId id, GuestFdRe
 void kernel_netlink_reap(struct Instance *instance);
 // The socket's immutable protocol, or -ENOPROTOOPT for a different kind of resource.
 int kernel_netlink_protocol(const GuestFdResource *file);
-// For NETLINK_KOBJECT_UEVENT. With value < 0, query the existing setting.
+// SO_PASSCRED belongs to the netlink description. With value < 0, query the existing setting.
 int kernel_netlink_passcred(const GuestFdResource *file, int value);
 int64_t kernel_netlink_recvmsg(const GuestFdResource *file, void *buf, size_t len, unsigned flags,
                                void *addr, uint32_t *addrlen, uint32_t *pid);

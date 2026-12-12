@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/select.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -117,6 +118,42 @@ static int check_signal_while_parking(void) {
     return woke;
 }
 
+// A wake during a full slice may defer its scan until the slot returns. It must
+// still publish the waiter before the scheduler can sleep, including after reset.
+static KernelSliceEnd notify_during_slice(void *ctx, KernelSchedThread *thread) {
+    MockThread *waiter = ctx;
+    if (thread == &waiter->sched) {
+        if (++waiter->parked_once == 3) return KERNEL_SLICE_GONE;
+        kernel_blocker_reset(&waiter->task.park.blocker);
+        return KERNEL_SLICE_PARKED;
+    }
+    kernel_blocker_signal(&waiter->task.park.blocker, 1);
+    kernel_sched_notify(thread->sched);
+    return KERNEL_SLICE_GONE;
+}
+
+static int check_notify_during_slice(size_t slots) {
+    KernelSchedHost host = {.parallelism = slots};
+    KernelSched sched;
+    KernelProcess proc = {0};
+    MockThread waiter = {.task.process = &proc}, sender = {.task.process = &proc};
+    waiter.task.park.deadline_ns = -1;
+    kernel_blocker_init(&waiter.task.park.blocker);
+    waiter.task.park.ready = 1;
+    kernel_sched_init(&sched, &host, notify_during_slice, &waiter);
+    kernel_sched_add(&sched, &waiter.sched, &waiter.task);
+    int64_t deadline;
+    int ok = kernel_sched_step(&sched, &deadline) == 1;
+    for (int i = 0; i < 2 && ok; ++i) {
+        kernel_sched_add(&sched, &sender.sched, &sender.task);
+        ok = kernel_sched_step(&sched, &deadline) == 1 && kernel_sched_has_runnable(&sched) &&
+             kernel_sched_step(&sched, &deadline) == 1 && !kernel_sched_has_runnable(&sched);
+    }
+    kernel_sched_destroy(&sched);
+    kernel_blocker_destroy(&waiter.task.park.blocker);
+    return ok && waiter.parked_once == 3;
+}
+
 static KernelSliceEnd run_slice(void *ctx, KernelSchedThread *st) {
     TestEnv *env = ctx;
     MockThread *mt = (MockThread *)st;
@@ -193,6 +230,10 @@ static void *kicker_main(void *arg) {
 }
 
 int main(void) {
+    if (!check_notify_during_slice(1) || !check_notify_during_slice(2)) {
+        fprintf(stderr, "lost a blocker notification during a slice\n");
+        return 1;
+    }
     if (!check_signal_while_parking()) {
         fprintf(stderr, "a signal sent just before parking did not wake the waiter\n");
         return 1;

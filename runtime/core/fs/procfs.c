@@ -20,6 +20,8 @@
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 #include "../net/identity.h"
+#include "core/net/socket.h"
+#include "core/net/xtables.h"
 #include "../net/loopback.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
@@ -233,9 +235,15 @@ static const struct {
 };
 _Static_assert(KERNEL_PID_MAX == 32768, "/proc/sys/kernel/pid_max shows KERNEL_PID_MAX");
 
-enum { SYSCTL_MMAP_RND, SYSCTL_MMAP_COMPAT, SYSCTL_KPTR_RESTRICT, SYSCTL_LIMIT };
+enum { SYSCTL_MMAP_RND, SYSCTL_MMAP_COMPAT, SYSCTL_KPTR_RESTRICT,
+       SYSCTL_DISABLE_IPV6, SYSCTL_USE_TEMPADDR, SYSCTL_TCP_RMEM, SYSCTL_TCP_WMEM,
+       SYSCTL_ARP_RETRANS, SYSCTL_ARP_UCAST, SYSCTL_ND_RETRANS, SYSCTL_ND_UCAST, SYSCTL_LIMIT };
 static const char *const sysctl_names[SYSCTL_LIMIT] = {
     "sys/vm/mmap_rnd_bits", "sys/vm/mmap_rnd_compat_bits", "sys/kernel/kptr_restrict",
+    "sys/net/ipv6/conf/eth0/disable_ipv6", "sys/net/ipv6/conf/eth0/use_tempaddr",
+    "sys/net/ipv4/tcp_rmem", "sys/net/ipv4/tcp_wmem",
+    "sys/net/ipv4/neigh/eth0/retrans_time_ms", "sys/net/ipv4/neigh/eth0/ucast_solicit",
+    "sys/net/ipv6/neigh/eth0/retrans_time_ms", "sys/net/ipv6/neigh/eth0/ucast_solicit",
 };
 
 typedef struct {
@@ -245,10 +253,15 @@ typedef struct {
 } ProcSysctl;
 
 static int proc_sysctl_find(const KernelProcFs *fs, const char *path) {
-    if (!fs->memory || !fs->memory->window || !fs->memory->window->subpages ||
-        !fs->instance || !fs->instance->mmap_rnd_bits) return -1;
-    for (int i = 0; i < SYSCTL_LIMIT; ++i)
-        if (!strcmp(path, sysctl_names[i])) return i;
+    if (!fs->instance) return -1;
+    for (int i = 0; i < SYSCTL_LIMIT; ++i) {
+        if (strcmp(path, sysctl_names[i])) continue;
+        if (i == SYSCTL_TCP_RMEM || i == SYSCTL_TCP_WMEM)
+            return fs->instance->unix_sockets && fs->instance->unix_sockets->area ? i : -1;
+        if (i >= SYSCTL_DISABLE_IPV6) return fs->instance->netlink ? i : -1;
+        return fs->memory && fs->memory->window && fs->memory->window->subpages &&
+               fs->instance->mmap_rnd_bits ? i : -1;
+    }
     return -1;
 }
 
@@ -261,8 +274,23 @@ static int proc_sysctl_stat(void *object, KernelStat *out) {
     return 0;
 }
 
-static unsigned proc_sysctl_get(const ProcSysctl *file) {
+static _Atomic int32_t *proc_neighbor_parameter(const ProcSysctl *file) {
+    KernelNetlinkShared *table = file->instance->netlink;
     switch (file->setting) {
+    case SYSCTL_ARP_RETRANS: return &table->uplink_neigh[0].retrans_ms;
+    case SYSCTL_ARP_UCAST: return &table->uplink_neigh[0].ucast_solicit;
+    case SYSCTL_ND_RETRANS: return &table->uplink_neigh[1].retrans_ms;
+    case SYSCTL_ND_UCAST: return &table->uplink_neigh[1].ucast_solicit;
+    default: return NULL;
+    }
+}
+
+static int32_t proc_sysctl_get(const ProcSysctl *file) {
+    _Atomic int32_t *neighbor = proc_neighbor_parameter(file);
+    if (neighbor) return atomic_load(neighbor);
+    switch (file->setting) {
+    case SYSCTL_DISABLE_IPV6: return atomic_load(&file->instance->netlink->uplink_disable_ipv6);
+    case SYSCTL_USE_TEMPADDR: return atomic_load(&file->instance->netlink->uplink_use_tempaddr);
     case SYSCTL_MMAP_RND: {
         unsigned bits = atomic_load(file->instance->mmap_rnd_bits);
         return bits ? bits : KERNEL_ASLR_BITS_DEFAULT;
@@ -274,11 +302,55 @@ static unsigned proc_sysctl_get(const ProcSysctl *file) {
     }
 }
 
+static _Atomic uint32_t *tcp_vector(const ProcSysctl *file) {
+    if (file->setting == SYSCTL_TCP_RMEM) return file->instance->unix_sockets->area->tcp_rmem;
+    if (file->setting == SYSCTL_TCP_WMEM) return file->instance->unix_sockets->area->tcp_wmem;
+    return NULL;
+}
+
+// proc_dointvec_minmax with SYSCTL_ONE. A short vector replaces its prefix. Values
+// before an invalid token are already committed, as in Linux's per-integer conversion.
+static int64_t tcp_vector_write(ProcSysctl *file, _Atomic uint32_t *values, const char *buf, size_t len) {
+    if (file->position) {
+        file->position += len;
+        return (int64_t)len;
+    }
+    size_t pos = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        while (pos < len && isspace((unsigned char)buf[pos])) ++pos;
+        if (pos == len) {
+            if (!i) return -LINUX_EINVAL;
+            break;
+        }
+        char token[22];
+        size_t start = pos;
+        while (pos < len && !isspace((unsigned char)buf[pos])) {
+            if (pos - start == sizeof(token) - 1) return -LINUX_EINVAL;
+            token[pos - start] = buf[pos];
+            ++pos;
+        }
+        token[pos - start] = 0;
+        if (!isdigit((unsigned char)token[0])) return -LINUX_EINVAL;
+        char *end;
+        unsigned long n = strtoul(token, &end, 0);
+        if (end != token + (pos - start) || !n || n > INT32_MAX) return -LINUX_EINVAL;
+        atomic_store(values + i, (uint32_t)n);
+    }
+    while (pos < len && isspace((unsigned char)buf[pos])) ++pos;
+    file->position = pos;
+    return (int64_t)pos;
+}
+
 static int64_t proc_sysctl_read(void *object, void *buffer, size_t length, unsigned flags) {
     (void)flags;
     ProcSysctl *file = object;
-    char value[16];
-    size_t size = (size_t)snprintf(value, sizeof(value), "%u\n", proc_sysctl_get(file));
+    if ((file->flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EBADF;
+    char value[40];
+    _Atomic uint32_t *v = tcp_vector(file);
+    if (v && file->position) return 0;
+    size_t size = v ? (size_t)snprintf(value, sizeof(value), "%u\t%u\t%u\n",
+                                       atomic_load(v), atomic_load(v + 1), atomic_load(v + 2))
+                    : (size_t)snprintf(value, sizeof(value), "%d\n", proc_sysctl_get(file));
     if (file->position >= size) return 0;
     if (length > size - file->position) length = size - file->position;
     memcpy(buffer, value + file->position, length);
@@ -289,18 +361,32 @@ static int64_t proc_sysctl_read(void *object, void *buffer, size_t length, unsig
 static int64_t proc_sysctl_write(void *object, const void *bytes, size_t length, unsigned flags) {
     (void)flags;
     ProcSysctl *file = object;
-    if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+    if (!(file->flags & KOPEN_ACCMODE)) return -LINUX_EBADF;
+    int capability = file->setting >= SYSCTL_DISABLE_IPV6 ? KERNEL_CAP_NET_ADMIN : KERNEL_CAP_SYS_ADMIN;
+    if (!kernel_cred_capable(kernel_cred_current(), capability)) return -LINUX_EPERM;
     if (!length) return 0;
+    _Atomic uint32_t *v = tcp_vector(file);
+    if (v) return tcp_vector_write(file, v, bytes, length);
     char value[16];
     if (file->position || length >= sizeof(value)) return -LINUX_EINVAL;
     memcpy(value, bytes, length);
     value[length] = 0;
     char *end;
-    unsigned long number = strtoul(value, &end, 10);
-    if (end == value) return -LINUX_EINVAL;
+    long number = strtol(value, &end, 10);
+    if (end == value || number < INT32_MIN || number > INT32_MAX) return -LINUX_EINVAL;
     end += strspn(end, " \t\r\n");
     if (end != value + length) return -LINUX_EINVAL;
-    if (file->setting == SYSCTL_MMAP_RND) {
+    _Atomic int32_t *neighbor = proc_neighbor_parameter(file);
+    if (neighbor) {
+        if (number < 0) return -LINUX_EINVAL;
+        atomic_store(neighbor, (int32_t)number);
+    } else if (file->setting == SYSCTL_DISABLE_IPV6) {
+        if (number != 0 && number != 1) return -LINUX_EINVAL;
+        atomic_store(&file->instance->netlink->uplink_disable_ipv6, (uint32_t)number);
+    } else if (file->setting == SYSCTL_USE_TEMPADDR) {
+        // RFC 4941 preference for future autoconfiguration. No SLAAC prefix is advertised.
+        atomic_store(&file->instance->netlink->uplink_use_tempaddr, (int32_t)number);
+    } else if (file->setting == SYSCTL_MMAP_RND) {
         if (number < KERNEL_ASLR_BITS_DEFAULT || number > KERNEL_ASLR_BITS_MAX) return -LINUX_EINVAL;
         atomic_store(file->instance->mmap_rnd_bits, (uint32_t)number);
     } else if (number != proc_sysctl_get(file)) {
@@ -491,6 +577,71 @@ static int pressure_open(Instance *instance, uint64_t flags, KernelOpened *out) 
     atomic_init(&file->armed, 0);
     *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &pressure_ops, .metadata = file}};
     return 0;
+}
+
+// Android's legacy xt_qtaguid ABI. The socket layer has no dependency on procfs.
+enum { QTAG_STATS_GID = 3006, QTAG_ACCT_GID = 3007 };
+#define QTAG_DIR "net/xt_qtaguid"
+enum { QTAG_ALL = 1221, QTAG_FMT, QTAG_STATS, QTAG_CTRL };
+
+static int traffic_line(Text *text, const KernelNetTraffic *traffic) {
+    KernelNetCount rx = kernel_net_total(traffic, KNET_RX), tx = kernel_net_total(traffic, KNET_TX);
+    return text_append(text, " %llu %llu %llu %llu", (unsigned long long)rx.bytes, (unsigned long long)rx.units,
+                       (unsigned long long)tx.bytes, (unsigned long long)tx.units);
+}
+
+static int traffic_detail(Text *text, const KernelNetTraffic *traffic) {
+    if (traffic_line(text, traffic)) return -1;
+    for (unsigned d = 0; d < KNET_DIRECTIONS; d++) {
+        const KernelNetCount *flow = traffic->flow[d];
+        if (text_append(text, " %llu %llu %llu %llu 0 0",
+                        (unsigned long long)flow[KNET_TCP].bytes, (unsigned long long)flow[KNET_TCP].units,
+                        (unsigned long long)flow[KNET_UDP].bytes, (unsigned long long)flow[KNET_UDP].units)) return -1;
+    }
+    return text_append(text, "\n");
+}
+
+static int traffic_present(const KernelNetTraffic *traffic) {
+    return kernel_net_total(traffic, KNET_RX).units || kernel_net_total(traffic, KNET_TX).units;
+}
+
+static char *qtag_report(Instance *instance, unsigned kind, size_t *length) {
+    Text text;
+    if (!text_start(&text)) return NULL;
+    KernelNetTraffic totals[KNET_INTERFACES];
+    KernelNetRow *rows = kind == QTAG_STATS ? malloc(sizeof(*rows) * KNET_ACCOUNTS) : NULL;
+    if (kind == QTAG_STATS && !rows) return text_finish(&text, 1, length);
+    unsigned count = kernel_net_snapshot(instance, totals, rows, NULL);
+    const KernelCredentials *cred = kernel_cred_current();
+    int read_all = !cred->fsuid || kernel_cred_in_group(cred, QTAG_STATS_GID);
+    int failed = 0;
+    if (kind != QTAG_ALL)
+        failed = text_append(&text, "%s rx_tcp_bytes rx_tcp_packets rx_udp_bytes rx_udp_packets rx_other_bytes"
+                             " rx_other_packets tx_tcp_bytes tx_tcp_packets tx_udp_bytes tx_udp_packets"
+                             " tx_other_bytes tx_other_packets\n", kind == QTAG_FMT ?
+                             "ifname total_skb_rx_bytes total_skb_rx_packets total_skb_tx_bytes total_skb_tx_packets" :
+                             "idx iface acct_tag_hex uid_tag_int cnt_set rx_bytes rx_packets tx_bytes tx_packets");
+    unsigned index = 1; // the header is line 1; NetworkStatsFactory rejects gaps
+    for (unsigned i = 0; i < KNET_INTERFACES && !failed; i++) {
+        const char *name = kernel_net_identity.interfaces[i].name;
+        if (kind == QTAG_ALL) {
+            // Active interfaces have no retired counters. Live counts follow the four retired ones.
+            failed = text_append(&text, "%s 1 0 0 0 0", name) || traffic_line(&text, &totals[i]) || text_append(&text, "\n");
+        } else if (kind == QTAG_FMT) {
+            failed = text_append(&text, "%s", name) || traffic_detail(&text, &totals[i]);
+        } else for (unsigned j = 0; j < count && !failed; j++) {
+            const KernelNetRow *row = &rows[j];
+            if (row->uid != cred->fsuid && !read_all) continue;
+            if (!traffic_present(&row->traffic[i][0]) && !traffic_present(&row->traffic[i][1])) continue;
+            uint32_t uid = kernel_cred_guest_id(kernel_current, KERNEL_UID_MAP, row->uid);
+            for (unsigned set = 0; set < KNET_SETS && !failed; set++)
+                failed = text_append(&text, "%u %s 0x%llx %u %u", ++index, name,
+                                     (unsigned long long)row->tag << 32, uid, set) ||
+                         traffic_detail(&text, &row->traffic[i][set]);
+        }
+    }
+    free(rows);
+    return text_finish(&text, failed, length);
 }
 
 // The network as the guest sees it (core/net/identity.h): its interfaces, routes and host name,
@@ -1049,6 +1200,10 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
                  "SwapFree:              0 kB\n", KERNEL_RAM_KB, free_kb, free_kb);
         return copy_text(report, length);
     }
+    if (!strcmp(path, QTAG_DIR "/stats")) *ino = QTAG_STATS;
+    else if (!strcmp(path, QTAG_DIR "/iface_stat_all")) *ino = QTAG_ALL;
+    else if (!strcmp(path, QTAG_DIR "/iface_stat_fmt")) *ino = QTAG_FMT;
+    if (*ino) return qtag_report(fs->instance, (unsigned)*ino, length);
     if (!strcmp(path, "binder/trace")) {
         *ino = 1501;
         return kernel_binder_trace_render(fs->instance, 1, length);
@@ -1065,7 +1220,12 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
     for (size_t i = 0; i < sizeof(identity_files) / sizeof(identity_files[0]); ++i)
         if (!strcmp(path, identity_files[i].name)) {
             *ino = identity_files[i].ino;
-            return kernel_net_render(identity_files[i].file, length);
+            if (identity_files[i].file == KERNEL_NET_PROC_DEV) {
+                KernelNetTraffic totals[KNET_INTERFACES];
+                kernel_net_snapshot(fs->instance, totals, NULL, NULL);
+                return kernel_net_render_dev(totals, length);
+            }
+            return kernel_net_render_instance(fs->instance, identity_files[i].file, length);
         }
     for (size_t i = 0; i < sizeof(socket_files) / sizeof(socket_files[0]); ++i)
         if (!strcmp(path, socket_files[i].name)) {
@@ -1101,8 +1261,8 @@ static size_t sys_names(const KernelProcFs *fs, const char **names) {
         if (!strncmp(identity_files[i].name, "sys/", 4)) names[count++] = identity_files[i].name;
     names[count++] = "sys/fs/lease-break-time";
     names[count++] = "sys/fs/binfmt_misc/status";
-    if (proc_sysctl_find(fs, sysctl_names[0]) >= 0)
-        for (size_t i = 0; i < SYSCTL_LIMIT; ++i) names[count++] = sysctl_names[i];
+    for (size_t i = 0; i < SYSCTL_LIMIT; ++i)
+        if (proc_sysctl_find(fs, sysctl_names[i]) >= 0) names[count++] = sysctl_names[i];
     return count;
 }
 enum { SYS_NAMES = sizeof(fixed_files) / sizeof(fixed_files[0]) + sizeof(identity_files) / sizeof(identity_files[0]) +
@@ -1239,6 +1399,174 @@ static KernelFiles *proc_files(const KernelProcFs *fs) {
 static GuestFdTable *proc_fds(const KernelProcFs *fs) {
     KernelFiles *files = proc_files(fs);
     return files ? files->table : fs->files;
+}
+
+typedef struct {
+    KernelProcFs *fs;
+    unsigned flags;
+} QtagControl;
+
+static int qtag_stat(void *object, KernelStat *out) {
+    (void)object;
+    *out = (KernelStat){.ino = QTAG_CTRL, .mode = 0100222, .gid = QTAG_ACCT_GID, .nlink = 1, .blksize = 4096};
+    return 0;
+}
+
+// t fd [tag [uid]], u fd, s set uid, d tag [uid]. Decimal tags occupy bits 63..32.
+static int64_t qtag_write(void *object, const void *data, size_t size, unsigned flags) {
+    (void)flags;
+    QtagControl *ctrl = object;
+    if (!size || size > 128) return -LINUX_EINVAL;
+    const unsigned char *p = data, *end = p + size;
+    unsigned cmd = *p++, n = 0;
+    uint64_t args[3] = {0};
+    while (p < end) {
+        if (!isspace(*p)) return -LINUX_EINVAL;
+        while (p < end && isspace(*p)) p++;
+        if (p == end) break;
+        if (n == 3 || !isdigit(*p)) return -LINUX_EINVAL;
+        while (p < end && isdigit(*p)) {
+            unsigned digit = *p++ - '0';
+            if (args[n] > (UINT64_MAX - digit) / 10) return -LINUX_EINVAL;
+            args[n] = args[n] * 10 + digit;
+        }
+        n++;
+    }
+    if (!n || (cmd == 's' && (n != 2 || args[0] >= KNET_SETS)) ||
+        (cmd == 'u' && n != 1) || (cmd == 'd' && n > 2) ||
+        (cmd != 's' && cmd != 'u' && cmd != 'd' && cmd != 't')) return -LINUX_EINVAL;
+    const KernelCredentials *cred = kernel_cred_current();
+    unsigned uid_arg = cmd == 't' ? 2 : 1;
+    uint32_t uid = cred->fsuid;
+    if (n > uid_arg) {
+        if (args[uid_arg] >= UINT32_MAX) return -LINUX_EINVAL;
+        uid = kernel_cred_canonical_id(kernel_current, KERNEL_UID_MAP, (uint32_t)args[uid_arg]);
+        if (uid == UINT32_MAX) return -LINUX_EINVAL;
+    }
+    if ((cmd == 's' || uid != cred->fsuid) && cred->fsuid && !kernel_cred_in_group(cred, QTAG_ACCT_GID))
+        return -LINUX_EPERM;
+    uint64_t raw = cmd == 'd' ? args[0] : cmd == 't' ? args[1] : 0;
+    if ((uint32_t)raw) return -LINUX_EINVAL;
+    uint32_t tag = (uint32_t)(raw >> 32);
+    int result;
+    if (cmd == 's') result = kernel_net_set_counter(ctrl->fs->instance, uid, (unsigned)args[0]);
+    else if (cmd == 'd') result = kernel_net_delete(ctrl->fs->instance, uid, tag);
+    else {
+        if (args[0] >= GUEST_FD_LIMIT) return -LINUX_EBADF;
+        GuestFileDescription *file = guest_fd_acquire(proc_fds(ctrl->fs), (int)args[0]);
+        if (!file) return -LINUX_EBADF;
+        result = guest_socket_account_tag(*guest_file_resource(file), cmd == 'u', uid, tag);
+        guest_file_release(file);
+    }
+    return result ? result : (int64_t)size;
+}
+
+static int qtag_flags(void *object) { return (int)((QtagControl *)object)->flags; }
+
+static int qtag_open(KernelProcFs *fs, uint64_t flags, KernelOpened *out) {
+    static const KernelFileOps ops = {
+        .scope = KSCOPE_PROCESS, .get_flags = qtag_flags, .stat = qtag_stat, .write = qtag_write, .close = free,
+    };
+    if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+    if (!(flags & KOPEN_PATH) && (flags & KOPEN_ACCMODE) != KOPEN_WRONLY) return -LINUX_EACCES;
+    QtagControl *file = malloc(sizeof(*file));
+    if (!file) return -LINUX_ENOMEM;
+    *file = (QtagControl){.fs = fs, .flags = (unsigned)flags};
+    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &ops, .metadata = file}};
+    return 0;
+}
+
+#define QUOTA_DIR "net/xt_quota"
+typedef struct {
+    Instance *instance;
+    uint32_t generation;
+    unsigned flags;
+    size_t position;
+    char name[KXT_NAME];
+} QuotaFile;
+
+static uint64_t quota_ino(uint32_t generation) { return (UINT64_C(1) << 40) + generation; }
+static int quota_stat(void *obj, KernelStat *out) {
+    QuotaFile *file = obj;
+    *out = (KernelStat){.ino = quota_ino(file->generation), .mode = 0100644, .nlink = 1, .blksize = 4096};
+    return 0;
+}
+
+static int64_t quota_read(void *obj, void *buffer, size_t length, unsigned flags) {
+    (void)flags;
+    QuotaFile *file = obj;
+    if ((file->flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EBADF;
+    uint64_t value;
+    int error = kernel_xt_quota(file->instance, file->name, &file->generation, &value, 0);
+    if (error) return error;
+    char line[24];
+    size_t size = (size_t)snprintf(line, sizeof(line), "%llu\n", (unsigned long long)value);
+    if (file->position >= size) return 0;
+    if (length > size - file->position) length = size - file->position;
+    memcpy(buffer, line + file->position, length);
+    file->position += length;
+    return (int64_t)length;
+}
+
+static int64_t quota_write(void *obj, const void *buffer, size_t length, unsigned flags) {
+    (void)flags;
+    QuotaFile *file = obj;
+    if (!(file->flags & KOPEN_ACCMODE)) return -LINUX_EBADF;
+    const uint8_t *p = buffer;
+    if (!length || length > 21) return -LINUX_EINVAL;
+    size_t digits = length - (p[length - 1] == '\n');
+    if (!digits) return -LINUX_EINVAL;
+    uint64_t value = 0;
+    for (size_t n = 0; n < digits; n++) {
+        unsigned digit = p[n] - '0';
+        if (digit > 9 || value > (UINT64_MAX - digit) / 10) return -LINUX_EINVAL;
+        value = value * 10 + digit;
+    }
+    int error = kernel_xt_quota(file->instance, file->name, &file->generation, &value, 1);
+    return error ? error : (int64_t)length;
+}
+
+static int quota_flags(void *obj) { return (int)((QuotaFile *)obj)->flags; }
+static int64_t quota_seek(void *obj, int64_t offset, int whence) {
+    return proc_seek_position(&((QuotaFile *)obj)->position, offset, whence);
+}
+
+static int quota_open(KernelProcFs *fs, const char *name, uint64_t flags, KernelOpened *out) {
+    static const KernelFileOps ops = {
+        .scope = KSCOPE_PROCESS, .get_flags = quota_flags, .stat = quota_stat, .read = quota_read,
+        .write = quota_write, .lseek = quota_seek, .close = free,
+    };
+    uint32_t generation = 0;
+    uint64_t value;
+    int error = kernel_xt_quota(fs->instance, name, &generation, &value, 0);
+    if (error) return error;
+    if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+    const KernelCredentials *cred = kernel_cred_current();
+    if (!(flags & KOPEN_PATH) && (flags & KOPEN_ACCMODE) && cred->fsuid &&
+        !kernel_cred_capable(cred, KERNEL_CAP_DAC_OVERRIDE)) return -LINUX_EACCES;
+    QuotaFile *file = malloc(sizeof(*file));
+    if (!file) return -LINUX_ENOMEM;
+    *file = (QuotaFile){.instance = fs->instance, .generation = generation, .flags = (unsigned)flags};
+    strcpy(file->name, name);
+    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &ops, .metadata = file}};
+    return 0;
+}
+
+static int quota_entries(Instance *instance, KernelDirEntry **entries, size_t *count) {
+    KernelXtQuota names[KXT_QUOTAS];
+    unsigned n = kernel_xt_names(instance, names);
+    *count = n + 2;
+    KernelDirEntry *dir = calloc(*count, sizeof(*dir));
+    if (!dir) return -LINUX_ENOMEM;
+    dir[0] = (KernelDirEntry){".", 1230, KERNEL_DT_DIR};
+    dir[1] = (KernelDirEntry){"..", 1200, KERNEL_DT_DIR};
+    for (unsigned j = 0; j < n; j++) {
+        dir[j+2].ino = quota_ino(names[j].generation);
+        dir[j+2].type = KERNEL_DT_REG;
+        strcpy(dir[j+2].name, names[j].name);
+    }
+    *entries = dir;
+    return 0;
 }
 
 static int descriptor_entries(const KernelProcFs *fs, const Target *target, ProcessEntry kind,
@@ -1707,11 +2035,20 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if (!in_process) {
         int setting = proc_sysctl_find(fs, path);
         if (resident_pressure(fs) && !strcmp(path, "pressure/memory")) return pressure_open(fs->instance, kflags, out);
+        if (!strncmp(path, QUOTA_DIR "/", sizeof(QUOTA_DIR)))
+            return quota_open(fs, path + sizeof(QUOTA_DIR), kflags, out);
+        if (!strcmp(path, QTAG_DIR "/ctrl")) return qtag_open(fs, kflags, out);
         if (setting >= 0) return proc_sysctl_open(fs, (unsigned)setting, kflags, out);
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
+        static const KernelDirEntry qtag[] = {
+            {".", 1220, KERNEL_DT_DIR}, {"..", 1200, KERNEL_DT_DIR}, {"stats", QTAG_STATS, KERNEL_DT_REG},
+            {"iface_stat_all", QTAG_ALL, KERNEL_DT_REG}, {"iface_stat_fmt", QTAG_FMT, KERNEL_DT_REG},
+            {"ctrl", QTAG_CTRL, KERNEL_DT_REG},
+        };
         static const KernelDirEntry net[] = {
             {".", 1200, KERNEL_DT_DIR},       {"..", 1000, KERNEL_DT_DIR},    {"dev", 1201, KERNEL_DT_REG},
             {"route", 1202, KERNEL_DT_REG},   {"if_inet6", 1203, KERNEL_DT_REG}, {"tcp", 1204, KERNEL_DT_REG},
+            {"xt_quota", 1230, KERNEL_DT_DIR}, {"xt_qtaguid", 1220, KERNEL_DT_DIR},
             {"tcp6", 1205, KERNEL_DT_REG},    {"udp", 1206, KERNEL_DT_REG},   {"udp6", 1207, KERNEL_DT_REG},
         };
         static const KernelDirEntry sysvipc[] = {
@@ -1728,6 +2065,14 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             ino = 1400;
             count = sizeof(sysvipc) / sizeof(sysvipc[0]);
             if ((entries = malloc(sizeof(sysvipc)))) memcpy(entries, sysvipc, sizeof(sysvipc));
+            else error = -LINUX_ENOMEM;
+        } else if (!strcmp(path, QUOTA_DIR)) {
+            ino = 1230;
+            error = quota_entries(fs->instance, &entries, &count);
+        } else if (!strcmp(path, QTAG_DIR)) {
+            ino = 1220;
+            count = sizeof(qtag) / sizeof(qtag[0]);
+            if ((entries = malloc(sizeof(qtag)))) memcpy(entries, qtag, sizeof(qtag));
             else error = -LINUX_ENOMEM;
         } else if (!strcmp(path, "net")) {
             ino = 1200;
@@ -1871,6 +2216,16 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     memset(out, 0, sizeof(*out)); // root's, but a process's own files (below)
     out->blksize = 4096;
     if (!*path) return directory_stat(out, 1000, 0040555u, 2), 0;
+    if (!strcmp(path, QUOTA_DIR)) return directory_stat(out, 1230, 0040555u, 2), 0;
+    if (!strncmp(path, QUOTA_DIR "/", sizeof(QUOTA_DIR))) {
+        QuotaFile file = {0};
+        uint64_t value;
+        error = kernel_xt_quota(fs->instance, path + sizeof(QUOTA_DIR), &file.generation, &value, 0);
+        return error ? error : quota_stat(&file, out);
+    }
+    if (!strcmp(path, QTAG_DIR)) return directory_stat(out, 1220, 0040555u, 2), 0;
+    if (!strcmp(path, QTAG_DIR "/ctrl")) return qtag_stat(NULL, out);
+    if (!strcmp(path, QTAG_DIR "/stats")) out->gid = QTAG_STATS_GID;
     if (!strcmp(path, "net")) return directory_stat(out, 1200, 0040555u, 2), 0;
     if (!strcmp(path, "mounts")) {
         if (nofollow) return directory_stat(out, 1102, 0120777u, 1), 0;

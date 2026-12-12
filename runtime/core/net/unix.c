@@ -166,9 +166,17 @@ static int description_right(const KernelUnixRight *right) {
     return right->kind != KERNEL_UNIX_RIGHT_ENDPOINT && kernel_object_valid(right->description);
 }
 
+// A broker handle carrying an INET description also owns its transport endpoint.
+// Dropping the last queued reference must wake the peer just like closing the last fd.
+static unsigned retired_kinds(const KernelUnixRight *right) {
+    unsigned mask = 1u << right->kind;
+    if (right->kind == KERNEL_UNIX_RIGHT_HANDLE && right->inet) mask |= 1u << KERNEL_UNIX_RIGHT_SOCKET;
+    return mask;
+}
+
 static void drop_description_right(Op *op, const KernelUnixRight *right) {
     if (kernel_object_inflight_drop(op->view->objects, right->description))
-        op->retired_rights |= 1u << right->kind;
+        op->retired_rights |= retired_kinds(right);
 }
 
 static void drop_right(Op *op, uint32_t index) {
@@ -1023,7 +1031,7 @@ void kernel_unix_right_drop(KernelUnix *view, const KernelUnixRight *right, int 
     }
     if (description_right(right) && kernel_object_receipt_drop(view->objects, right->description) &&
         view->reap_descriptions)
-        view->reap_descriptions(view->context, 1u << right->kind);
+        view->reap_descriptions(view->context, retired_kinds(right));
     if (right->kind == KERNEL_UNIX_RIGHT_HANDLE && !hold_taken && view->release_hold)
         view->release_hold(view->context, right->hold);
     else if (right->kind == KERNEL_UNIX_RIGHT_LOCAL_DESC && !hold_taken)

@@ -149,6 +149,8 @@ tests/elf-runtime/backends.py       U
 tests/elf-runtime/suite.py          U
 tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
+tests/elf-runtime/fixtures/hv_fault_range.c I
+tests/elf-runtime/fixtures/hv_group_exit.c I
 tests/elf-runtime/ios_framebuffer.py I
 tests/elf-runtime/ios_navigation.py I
 tests/elf-runtime/test_ios_navigation.py I
@@ -169,6 +171,7 @@ tests/elf-runtime/fixtures/ios_swipe.c I
 runtime/host/darwin/boot_ios.* BGI
 runtime/host/darwin/darwin_display.* BGI
 runtime/host/darwin/launch.* BGI
+tests/elf-runtime/fixtures/darwin_net_accounting.c I
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
 tests/elf-runtime/fixtures/darwin_sha256.c I
 runtime/third_party/mbedtls/vmia/mbedtls/mbedtls_config.h I
@@ -197,6 +200,11 @@ tests/elf-runtime/fixtures/darwin_appkit_child.* I
 tests/elf-runtime/fixtures/darwin_shared_entry.c I
 tests/elf-runtime/fixtures/darwin_fixed_remap.c I
 tests/elf-runtime/fixtures/darwin_authenticated_load.c I
+tests/elf-runtime/fixtures/tcp_connect_state.c I
+tests/elf-runtime/fixtures/tcp_inq.c I
+tests/elf-runtime/fixtures/tcp_queued_bytes.c I
+tests/elf-runtime/fixtures/tcp_recvmmsg.c I
+tests/elf-runtime/fixtures/tcp_timestamp.c I
 tests/elf-runtime/*                 -
 tests/perf/*                        -
 tests/apps/*                        -
@@ -256,17 +264,27 @@ runtime/tools/build_macos.sh                    BGI
 runtime/tools/build_macos_rosetta.sh      G
 runtime/display/*                   B
 tests/core/*                        EX
+tests/android/accounting.c          I
+tests/android/xtables.c             I
+tests/net/accounting.py             I
+tests/net/uplink.c                  I
+tests/net/routing.c                 I
+tests/net/tcp_memory.c              I
+tests/android/internet.c           I
 tests/android/test_recording.py     I
 tests/android/record_wait.c         I
 tests/android/boot_kernel.c         I
 tests/android/cold_boot.py          I
+tests/android/boot_perf.py          I
+tests/android/test_cold_boot.py     I
 tests/android/*                     L
 tests/cli/*                         E
 tests/arch/*                        X
 tests/windows/*                     WS
+tests/linux/inet_local.c            ILK
 tests/linux/net.c                   LN
 tests/linux/loopback.c              LN
-tests/linux/scope*                  LS
+tests/linux/scope*                  ILS
 tests/linux/share.c                 LS
 tests/linux/known_failures.sh       LS
 tests/linux/*                       LK
@@ -939,7 +957,20 @@ check_I() {
             return
         fi
         sed 's/^/    /' "$out/I.gpu-proxy.log"
+        if ! python3 -B "$runtime/../tests/android/test_cold_boot.py"; then
+            fail I "Android cold boot evidence"
+            return
+        fi
         if command -v zig >/dev/null 2>&1; then
+            if ! zig cc -target aarch64-linux-musl -std=gnu11 -Wall -Wextra -Werror -c -o "$out/I.internet.o" \
+                "$runtime/../tests/android/internet.c"; then
+                fail I "Android Internet probe"
+                return
+            fi
+            if ! python3 "$runtime/../tests/net/accounting.py" "$darwin_vm"; then
+                fail I "guest socket accounting"
+                return
+            fi
             if ! python3 "$runtime/../tests/android/test_recording.py" "$darwin_vm"; then
                 fail I "VMIA recording on HV"
                 return

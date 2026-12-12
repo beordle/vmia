@@ -31,7 +31,8 @@ One function says it, `kernel_net_classify` (`core/net/identity.h`), and every p
 
 ## No network stack in the runtime
 
-A guest `AF_INET` or `AF_INET6` socket is a host socket, as before. There is no userspace TCP/IP
+External `AF_INET` and `AF_INET6` connections use host sockets. The instance handles local
+connections on its own transport (see [38-loopback](38-loopback.md)). There is no userspace TCP/IP
 stack (no TUN device, no lwIP, no smoltcp) between the guest and the host. Control happens at the
 system calls that choose a destination.
 
@@ -139,16 +140,26 @@ When Darwin processes FIN and the subsequent reset between observations, core ca
 see only the reset. The gVisor close-then-send cases can return `ECONNRESET` in that
 window.
 
+Each instance stores `tcp_rmem` and `tcp_wmem` in its shared transport area.
+Writes to the IPv4 sysctl files update positive integers in order. A short write
+updates a prefix and a bad field leaves prior successful fields in place.
+New TCP sockets of either family sample the middle value. The [local transport](38-loopback.md)
+uses the last value to cap automatic growth. Explicit buffer options lock their
+respective directions. The first value is retained for readback. The pool does
+not implement Linux memory pressure reclamation. Host TCP providers manage their
+own native queues.
+
 TCP `FIONREAD` uses the file ioctl path and reports the native receive queue size without
 consuming bytes. Core supplies the Linux integer ABI, rejects listeners, and keeps SOCKS5
 handshake bytes private.
 
 `TCP_INQ` belongs to the shared open description and is inherited by accepted connections.
 After each successful `recvmsg` entry, core emits the Linux `TCP_CM_INQ` control message from
-the host's queued byte count and the observed peer FIN. Peeking leaves the queue intact,
+the local or native queued byte count and the observed peer FIN. Peeking leaves the queue intact,
 and a known FIN adds one to the hint. The control message follows the guest's buffer length
 and reports truncation independently of data delivery.
 
+The local transport timestamps coalesced stream data at enqueue when requested.
 The Linux host can supply a TCP receive timestamp through its native `recvmsg` control
 message. Core records the guest timestamp option on the open description, carries the
 last timestamp across partial reads, and writes the guest timestamp before `TCP_CM_INQ`.
@@ -223,6 +234,87 @@ monotonic deadline per socket transfer or accept/connect wait and passes the rem
 the host's readiness wait. A negative timeval second allows one attempt, and a zero timeval
 leaves the wait unbounded. Finite waits return `EAGAIN` on expiry unless stream bytes have
 already moved. A guest signal interrupts a timed call even with `SA_RESTART`.
+
+## Socket accounting
+
+`core/net/accounting.h` defines the shared counters. Every instance starts empty. A socket
+description starts with its creator's filesystem UID and an optional account tag.
+After the usual ownership checks, fchown updates the shared socket's UID and GID.
+The new UID drives rule selection and untagged accounting. An explicit tag retains
+its own UID.
+Duplicate descriptors and holders in another process share the binding. Closing a socket
+does not discard accumulated traffic. Consumers call `kernel_net_snapshot` to copy the two
+interface totals and, optionally, the active UID and tag rows. Formatting and guest memory
+access happen after the accounting lock is released.
+
+* Local TCP counts progress inside `inet_local_socket.c`, so resuming a parked write skips
+  bytes already charged. Host TCP counts at successful transfer, including the guest side
+  of DNS. Proxy negotiation and headers are outside the guest payload.
+* UDP uses the guest destination before routing and the restored source on receive. A
+  consumed datagram counts at its original length, even when the caller's buffer truncates
+  it. An empty datagram counts as one transfer. Peeks, errors, TCP EOF, AF_UNIX and Binder
+  do not contribute.
+* Counts describe socket payload. TCP units in packet columns are successful transport
+  transfers. Segmentation, retransmission, ACKs and headers are invisible here. Receive
+  accounting happens when a socket consumes data, so unread input does not advance it.
+  The instance lock serializes updates. No packet capture or additional payload copy is
+  involved. Counters are transient and reset on a fresh instance.
+
+Linux reads interface totals from `/proc/net/dev`. Android's `/proc/net/xt_qtaguid` view
+also exposes `iface_stat_all`, `iface_stat_fmt`, per-UID `stats` and a write-only `ctrl`.
+The control commands are `t FD [TAG [UID]]`, `u FD`, `s SET UID`, and `d TAG [UID]`.
+Tags are decimal with the lower 32 bits clear. Tag zero is the UID total, which includes
+all tagged traffic. Do not sum tagged rows with their parent. Set 0 and 1 are independent.
+Deleting a UID invalidates its tag references even if the same slots are reused.
+The caller sees its own rows unless it is root or in the stats group (3006). Root and
+the accounting group (3007) may attribute traffic to other UIDs and change sets.
+This subset omits the legacy device's process tracking and the control file's tag listing.
+
+The 2048 account slots are shared by UID totals and tag rows. At capacity an explicit
+allocation returns ENOSPC. Completed traffic still contributes to interface totals.
+`kernel_net_snapshot` exposes the count of transfers that lacked a UID row. Trace
+`resource.limit` with pool `net.accounts` for exhaustion. Deletion frees capacity.
+
+Darwin reads the same interface totals from the six-element `CTL_NET / PF_ROUTE / 0 /
+family / NET_RT_IFLIST2 / index` sysctl. Index 0 requests all interfaces. The virtual
+links are lo0 and en0, matching the Darwin device names. The response contains
+`RTM_IFINFO2` and the configured IPv4 and IPv6 address records. It does not enumerate
+host interfaces or multicast memberships.
+
+The Linux 64-bit xtables adapter in `core/net/xtables.c` consumes the same successful
+transfers. Each instance owns separate IPv4 and IPv6 `raw`, `filter` and `mangle` tables and one pool of 64
+named quotas. The control socket requires CAP_NET_RAW and table operations check
+CAP_NET_ADMIN in the initial user namespace. All access stays inside the instance. There
+is no host raw socket or host firewall access. The control descriptor is process-local.
+
+* libiptc reads GET_INFO and GET_ENTRIES, then uses REPLACE and ADD_COUNTERS. The
+  replacement and query structures have different layouts. Validate all entry boundaries,
+  policies and jumps before swapping a table. Reject cycles, excessive traversal and
+  unsupported matches or verdicts. A changed entry count returns EAGAIN. The old counters
+  go back to the caller in rule order. Each table holds at most 64 KiB of entries.
+* INPUT and OUTPUT use the socket owner, interface, protocol and payload length. The
+  initial mark for OUTPUT comes from SO_MARK on the open socket description. A mark
+  set through a duplicate or SCM_RIGHTS is visible to every holder. Accepted connections
+  inherit their listener's mark. Setting it requires CAP_NET_ADMIN or CAP_NET_RAW.
+  INPUT starts with zero. MARK changes only the current transfer. The adapter never
+  passes marks to host sockets or selects host routing tables.
+  The adapter handles chain calls, RETURN, ACCEPT, owner UID and socket existence, local
+  marks, absence of IPsec and named quota2 matches. The transport has no forwarding
+  path, so FORWARD receives no transfers. Receive traverses raw PREROUTING,
+  mangle PREROUTING, mangle INPUT and filter INPUT. Send traverses raw OUTPUT,
+  mangle OUTPUT, filter OUTPUT and mangle
+  POSTROUTING. Marks carry across these hooks for accounting. There is no second
+  route lookup after a MARK at transfer commit. DROP, REJECT, connection tracking and NAT remain unsupported.
+* A quota stays live across table replacement while any family or table still references it.
+  The last reference removes `/proc/net/xt_quota/NAME`. A stale descriptor cannot modify
+  a new quota of the same name. Crossing zero sends one legacy ULOG notification on
+  NETLINK_NFLOG group 1 after releasing the table lock, with the hook that exhausted the quota. Netlink SO_PASSCRED delivers
+  SCM_CREDENTIALS on recvmsg, including for these kernel-originated notifications.
+
+Run `python3 -B tests/net/accounting.py /path/to/vmia` on Apple Silicon (check I). It
+exercises the Linux HV guest, a TCP peer on the host's loopback via 10.0.2.2, capacity
+tracing, xtables lifecycle and notifications, and a freestanding Mach-O using the Darwin SDK's routing structures. The
+core test `test_net_accounting` also checks instance isolation and slot reuse.
 
 ## The handler
 
@@ -870,7 +962,7 @@ Every way the kernel tells the guest about its network answers from that one tab
   and `if_nameindex` read;
 - the interface ioctls on any socket (`SIOCGIFNAME`, `SIOCGIFCONF`, `SIOCGIFFLAGS`, `SIOCGIFADDR`,
   `SIOCGIFDSTADDR`, `SIOCGIFBRDADDR`, `SIOCGIFNETMASK`, `SIOCGIFMETRIC`, `SIOCGIFMTU`,
-  `SIOCGIFHWADDR`, `SIOCGIFINDEX`, `SIOCGIFTXQLEN`, `SIOCGIFMAP`; setting flags is `EPERM`): what
+  `SIOCGIFHWADDR`, `SIOCGIFINDEX`, `SIOCGIFTXQLEN`, `SIOCGIFMAP`), which
   `ifconfig` reads;
 - `/proc/net/dev`, `route`, `if_inet6`, `/proc/sys/kernel/hostname` and `domainname`;
 - `/sys/class/net/<interface>/` (`address`, `addr_len`, `broadcast`, `carrier`, `flags`,
@@ -880,6 +972,30 @@ Every way the kernel tells the guest about its network answers from that one tab
   mounted read-only over the root file system's as a container runtime does
   (`KERNEL_BUILTIN_IDENTITY`, which core's mount table has on every host, `core/fs/mount_plan.h`);
 - the names `core/net/socket.c` reports for sockets.
+
+The instance can release and reacquire its configured IPv4 address. An address of
+`0.0.0.0` with `SIOCSIFADDR` clears the uplink. The ioctl and `RTM_NEWADDR` /
+`RTM_DELADDR` share one state. Address updates, dumps and notifications to
+`RTMGRP_IPV4_IFADDR` are serialized by the netlink table lock. Until the lease returns,
+the IPv4 address and uplink routes disappear from Linux interface queries, route dumps
+and `/proc/net/route`. Binding that address fails. The interface and its link stay up.
+The address is reserved for the guest even while unassigned, so traffic cannot escape
+to a host with the same address. No live connection migration is attempted.
+
+Interface changes require CAP_NET_ADMIN in the initial user namespace. Reapplying the
+configured mask, MTU or flags succeeds. Replacing the configured address with a different
+lease or changing those link properties is unsupported. These setters only read the
+caller's ifreq. The host interfaces are never configured by guest requests.
+
+The Linux uplink has instance-local IPv6 controls at
+`/proc/sys/net/ipv6/conf/eth0/{disable_ipv6,use_tempaddr}`. Disabling IPv6 on the
+uplink prevents new IPv6 connections through it and leaves loopback intact. The
+temporary-address preference is retained. The virtual network advertises no SLAAC
+prefix, so changing this preference cannot create global IPv6 addresses.
+Each family also stores independent `retrans_time_ms` and `ucast_solicit` settings
+under `/proc/sys/net/{ipv4,ipv6}/neigh/eth0`. Defaults are 1000 ms and 3 probes.
+The socket uplink has no link-layer neighbor discovery, so the settings do not
+trigger ARP or ND packets or change host network settings.
 
 Socket addresses follow it. A socket bound to `10.0.2.15` is in the instance's loopback network
 (above): its host socket is on the host's loopback, and only the instance and published ports
@@ -892,6 +1008,47 @@ query to them is an ordinary message to port 53, which reaches `KernelEgress.dns
 left alone, is routed like any other. A guest that names a loopback name server reaches it too, and
 the hook sees that query before the instance's loopback does; left alone, it goes to the instance's
 socket on that port, or is dropped when there is none.
+
+## Policy routing
+
+Each instance has its own Linux routing policy database and forwarding tables in
+`KernelNetlinkShared`. The netlink table lock serializes rule edits, route edits,
+address changes, lookups and dumps. The tables contain guest interface indices and
+addresses. No operation installs a host route, changes a host mark or opens a host
+netlink socket. Once a guest route permits unicast, the existing transport and
+egress policy decide how to reach that destination.
+
+* `core/net/netlink.c` accepts a connection to kernel port zero and assigns the local
+  port at connect time. A gathered writev carries one request. Rule and route
+  mutations require CAP_NET_ADMIN. Validate attributes and interface indices before
+  changing state. Respond with a sequenced NLMSG_ERROR for errors or requested
+  acknowledgments, and notify subscribers to the corresponding route or rule group.
+  RTM_GETRULE and RTM_GETROUTE dumps support both IP families. A single route query
+  looks up a flow. The table attribute carries all 32 bits even for IDs over 255.
+  `/proc/net/route` reports only IPv4 routes in the main table.
+* `core/net/routing.c` starts with local and main lookups and the IPv4 default-table
+  rule. Rules run in increasing priority order. Equal priorities retain insertion
+  order. Selectors include source and destination prefixes, masked mark, socket UID
+  range, input and output device names and inversion. Locally generated traffic
+  has input device lo. SO_BINDTODEVICE supplies an explicit output interface.
+* A table selects the longest matching prefix then the lowest metric. An absent
+  route or a throw continues to the next rule. Prohibit returns EACCES, blackhole
+  returns EINVAL and an unreachable rule or exhausted search returns ENETUNREACH.
+  An unreachable route returns EHOSTUNREACH. See [ip-rule(8)](https://man7.org/linux/man-pages/man8/ip-rule.8.html)
+  and [ip-route(8)](https://man7.org/linux/man-pages/man8/ip-route.8.html).
+* TCP connect and unicast UDP check guest policy, including the path to the DNS
+  hook. A UDP connect to destination port zero selects a route, local address and
+  ephemeral port without making a native connection. It leaves getpeername reporting
+  ENOTCONN. This matters on hosts that reject port zero.
+
+The model targets local traffic on one configured uplink. There are 128 rule slots
+and 128 route slots across both families, with room reserved for lease renewal.
+The transport supports a direct uplink or the configured IPv4 gateway. Multipath,
+arbitrary gateways, forwarding, XFRM, rule jumps, port selectors and checkpointing
+of policy changes are outside this implementation. Established streams retain their
+transport. `tests/net/routing.c` runs under Apple Silicon HV in check I. It uses a
+disposable instance and needs no external traffic. The privileged test has not
+been compared with a native Linux network namespace on this host.
 
 ## Snapshots and restore
 

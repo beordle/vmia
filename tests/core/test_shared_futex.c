@@ -312,6 +312,34 @@ static void *private_waiter(void *argument) {
     return (void *)(intptr_t)wait_on(process, &private_words[0], 0);
 }
 
+// A relay can prune an empty watch after settle and before the call parks again.
+// Simulate that pass synchronously, so the test does not depend on host timing.
+static void check_rearm(KernelObjectId object) {
+    Process owner;
+    process_open(&owner, PARENT, view_b, object);
+    owner.wake.host = NULL;
+    kernel_current = &park_task;
+    int was_open = kernel_park_open(&park_task);
+    view_b[6] = 0;
+    CHECK_EQ(wait_on(&owner, &view_b[6], 0), KERNEL_PARK);
+    kernel_park_settle(&park_task);
+    KernelWakeWatch *watch = NULL;
+    for (size_t i = 0; i < KERNEL_WAKE_BUCKETS && !watch; ++i) watch = owner.wake.watches[i];
+    CHECK(watch != NULL);
+    if (watch) {
+        kernel_wake_disarm(&owner.wake, watch->point);
+        CHECK_EQ(wait_on(&owner, &view_b[6], 0), KERNEL_PARK);
+        CHECK_EQ(wake_on(&owner, &view_b[6], 1), 1);
+        CHECK(atomic_load(&park_task.park.blocker.signaled));
+        kernel_park_settle(&park_task);
+        CHECK_EQ(wait_on(&owner, &view_b[6], 0), 0);
+    }
+    kernel_park_close(&park_task, was_open);
+    kernel_park_release(&park_task);
+    kernel_current = NULL;
+    process_close(&owner);
+}
+
 static void check_processes(KernelObjectId object) {
     memset(&shared->futexes, 0, sizeof(shared->futexes));
     memset(&shared->area, 0, sizeof(shared->area));
@@ -321,6 +349,8 @@ static void check_processes(KernelObjectId object) {
     CHECK_EQ(kernel_ptable_add_process(&parent.table, 0, 0, 17, getpid(), 0, "parent"), PARENT);
     for (int child = 2; child <= 4; ++child)
         CHECK_EQ(kernel_ptable_add_process(&parent.table, 0, PARENT, 17, 0, 0, "child"), child);
+
+    check_rearm(object);
 
     // A wake in one process reaches a waiter in another, by object and offset: the child waits
     // at view_a, the parent wakes at view_b.

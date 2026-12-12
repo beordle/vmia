@@ -10,7 +10,7 @@ enum {
     LINUX_SO_LINGER = 13,
     LINUX_SO_RCVLOWAT = 18, LINUX_SO_SNDLOWAT = 19,
     LINUX_SO_RCVTIMEO_OLD = 20, LINUX_SO_SNDTIMEO_OLD = 21,
-    LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
+    LINUX_SO_BINDTODEVICE = 25, LINUX_SO_MARK = 36, LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
     LINUX_SO_RCVTIMEO_NEW = 66, LINUX_SO_SNDTIMEO_NEW = 67,
 };
 
@@ -38,6 +38,14 @@ typedef struct GuestSockets {
     void (*lock)(void);
 } GuestSockets;
 
+typedef struct {
+    KernelTimespec value;
+    unsigned option;
+} SocketReceiveTimestamp;
+
+void guest_socket_receive_control(const GuestSockets *sockets, GuestSocketMessage *message, uint32_t output_flags,
+                                  SocketReceiveTimestamp timestamp, int32_t inq);
+
 // A NULL path denotes an endpoint with no filesystem name.
 int guest_socket_sandbox_address(int bind, const struct KernelPath *path);
 int guest_socket_sandbox_inbound(void);
@@ -63,6 +71,7 @@ static inline int32_t guest_socket_receive_low_water(int32_t value) {
 }
 
 int guest_socket_resource(GuestFdResource resource);
+int guest_socket_account_tag(GuestFdResource resource, int remove, uint32_t uid, uint32_t tag);
 // Whether a socket moves its bytes on the instance's transport (a TCP socket on its loopback,
 // refactor/38-loopback.md), with *ref its endpoint: what an epoll watches it by.
 int guest_socket_local_endpoint(const GuestFdResource *resource, uint32_t *ref);
@@ -83,6 +92,9 @@ int guest_socket_handoff_get(const GuestSockets *sockets, struct Instance *insta
                              struct SnapshotReader *in, GuestFdResource *out);
 // AF_UNIX transport. Export is called while the sender holds its local file. Install is
 // called under the receiver's FD lock and while the receive operation holds its receipt.
+// Native-handle SCM_RIGHTS also carries an instance description. Adoption consumes the handle.
+int guest_socket_right_adopt(const GuestSockets *sockets, struct Instance *instance, KernelObjectId description,
+                              uintptr_t handle, GuestFdResource *out);
 int guest_socket_right_export(const GuestFdResource *resource, KernelObjectId *description);
 int guest_socket_right_install(const GuestSockets *sockets, struct Instance *instance, KernelObjectId description,
                                unsigned fd_flags);

@@ -11386,6 +11386,21 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
     } else {
         if (!count || count > DARWIN_CTL_MAXNAME) return -LINUX_EINVAL;
         if (guest_copy_in(memory, args[0], mib, count * sizeof(*mib))) return -LINUX_EFAULT;
+        // CTL_NET, PF_ROUTE, 0, family, NET_RT_IFLIST2, ifindex
+        if (count == 6 && mib[0] == 4 && mib[1] == 17 && !mib[2] && mib[4] == 6) {
+            if (args[4]) return -LINUX_EPERM;
+            int access = kernel_ptable_darwin_sandbox_sysctl(table, task->process->pid, "net.route", 0);
+            if (access) return access;
+            if (!args[3]) return -LINUX_EFAULT;
+            uint8_t list[KNET_INTERFACES * DARWIN_IFLIST_PER_INTERFACE];
+            size_t length = darwin_device_iflist(task->process->instance, mib[3], mib[5], list);
+            size_t capacity = length;
+            if (args[2] && guest_copy_in(memory, args[3], &capacity, sizeof(capacity))) return -LINUX_EFAULT;
+            size_t used = capacity < length ? capacity : length;
+            if ((args[2] && used && guest_copy_out(memory, args[2], list, used)) ||
+                guest_copy_out(memory, args[3], &used, sizeof(used))) return -LINUX_EFAULT;
+            return used < length ? -LINUX_ENOMEM : 0;
+        }
         if (count >= 3 && mib[0] == 1 && mib[1] == 14) // CTL_KERN, KERN_PROC
             return darwin_sysctl_kern_proc(task, mib, count, args);
     }

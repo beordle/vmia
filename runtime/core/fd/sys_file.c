@@ -2229,8 +2229,9 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         if (!resource->ops || !resource->ops->stat || resource->ops->stat(resource->metadata, &status) ||
             (status.mode & 0170000u) != 0140000u)
             return -LINUX_ENOTTY;
-        int hide_link_address = kernel_cred_darwin_system_info(kernel_current, "net.link.addr") != 0;
-        return kernel_net_ioctl(memory, request, args[2], hide_link_address);
+        unsigned access = kernel_cred_darwin_system_info(kernel_current, "net.link.addr") ? KERNEL_NET_HIDE_LINK : 0;
+        if (kernel_cred_capable(caller(), KERNEL_CAP_NET_ADMIN)) access |= KERNEL_NET_ADMIN;
+        return kernel_net_ioctl(kernel_current->process->instance, memory, request, args[2], access);
     }
     // Job control on the process table's terminals (core/task/sys_process.h, "Terminals"), in guest
     // ids; other terminals answer these themselves.

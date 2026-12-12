@@ -34,7 +34,7 @@ typedef void (*KernelWakeCallback)(void *ctx, uint32_t events);
 typedef struct KernelThreadBlocker {
     KernelMutex lock;
     KernelCond cond;
-    int signaled;
+    _Atomic int signaled; // scheduler observes readiness without taking every blocker lock
     uint32_t events;
     KernelWakeCallback wake_cb;
     void *wake_ctx;

@@ -312,6 +312,10 @@ set_tid_address answers are gone, as are the Windows worker's. kill, tkill, tgki
 siginfo forms resolve guest ids to host identities in core (`kernel_process_signal`), so
 process groups and `kill(-1)` work on every host with a table. `F_GETLK` reports guest pids.
 
+**同一进程内的等待点索引。** `KernelWake` 的 256 个桶只保存本进程的指针，不改变实例共享区。每个桶中，同一 `KernelWakePoint` 的监听项连续排列，依次保留各自的输入和输出序号。本地通知只查目标所在的桶。移除临时监听时，查看相邻两项即可判断当前进程是否还有该点的监听。
+
+跨进程通知只提供门铃序号。中继持写锁逐组检查，整次检查对监听项数为线性复杂度。一个组中有任意队列非空时，必须保留订阅。全部为空时，先清掉本进程的位，再检查一次。若有线程并发入队，则恢复订阅并通知这一组的所有队列。不同进程的订阅位各自保留。`test_wake.c` 使用多于桶数的等待点，交错注册两组监听，覆盖哈希冲突、独立通知、空队列清理和最后一次取消。
+
 **Darwin 消息通道的唤醒。** 普通消息、一次性回复以及携带接收权的消息入队后，
 通道在锁内记录接收者，释放锁后通知接收者的 relay。再向 `host_requests` 广播会让每个
 worker 检查信号、进程事件和端口，导致它们争用共享进程表。发送路径只用通道已有的通知。
