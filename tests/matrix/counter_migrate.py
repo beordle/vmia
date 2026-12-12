@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import os
 import platform
+import select
 import shutil
 from pathlib import Path
 import subprocess
@@ -61,6 +62,28 @@ def check_handoff(vmia, rootfs, snapshot, work, env, engine, before, after, comm
     data = bytearray(Path(rootfs).read_bytes())
     data[-1] ^= 1
     changed.write_bytes(data)
+    pinned = b"PINNED " + hashlib.sha256(Path(rootfs).read_bytes()).hexdigest().encode() + b"\n"
+    # A prepared receiver must use the same private pack after the source cut,
+    # even if another file replaces the path while the source is still writing.
+    if os.name == "posix":
+        target = work / "prepared.pack"
+        future = work / "future.snap"
+        shutil.copyfile(rootfs, target)
+        with subprocess.Popen([vmia, "restore", "--handoff", "--standby", "-", "--engine", engine,
+                               "--root", target, future], env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as receiver:
+            try:
+                if not select.select([receiver.stdout], [], [], 15)[0] or receiver.stdout.readline(80) != pinned:
+                    raise RuntimeError("receiver did not pin the pack before the snapshot existed")
+                target.unlink()
+                shutil.copyfile(changed, target)
+                shutil.copyfile(snapshot, future)
+                out, err = receiver.communicate(hashlib.sha256(snapshot.read_bytes()).hexdigest().encode(), timeout=20)
+                if not receiver.returncode or out != b"READY\n":
+                    raise RuntimeError(f"receiver reopened a replaced path or ran without G: {out!r} {err!r}")
+            finally:
+                if receiver.poll() is None:
+                    receiver.kill()
     for mode in ("--eager", "--lazy"):
         args = [vmia, "restore", "--handoff", mode, "--engine", engine]
         for root, why in ((changed, "full SHA-256"), (f"{rootfs}:ro", "mount mode")):
@@ -73,9 +96,7 @@ def check_handoff(vmia, rootfs, snapshot, work, env, engine, before, after, comm
                                capture_output=True, timeout=10)
         if not wrong.returncode or wrong.stdout or b"snapshot SHA-256" not in wrong.stderr:
             raise RuntimeError(f"accepted wrong snapshot: {wrong}")
-        # No snapshot exists yet during normal preparation. A truncated
-        # digest, early grant or mismatched snapshot must never reach READY.
-        pinned = b"PINNED " + hashlib.sha256(Path(rootfs).read_bytes()).hexdigest().encode() + b"\n"
+        # A truncated digest, early grant or mismatched snapshot must never reach READY.
         for reply in (b"", b"G", b"0" * 64):
             refused = subprocess.run([*args, "--standby", "-", *case], env=env, input=reply,
                                      capture_output=True, timeout=10)
