@@ -1176,6 +1176,35 @@ static void check_core_dumps(void) {
     free(records);
 }
 
+static void check_darwin_first_program(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 1, 0, SIGCHLD_, 500, 500, "client"), 1);
+    table.self = 1;
+    KernelPidRecord before, after;
+    CHECK_EQ(kernel_ptable_get(&table, 1, &before), 0);
+    CHECK_EQ(kernel_ptable_darwin_start_client(&table), 500);
+    CHECK_EQ(table.self, 500);
+    CHECK_EQ(kernel_ptable_pid_of_host(&table, 500), 500);
+    CHECK_EQ(kernel_ptable_get(&table, 1, &after), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_get(&table, 500, &after), 0);
+    CHECK_EQ(after.identity, before.identity);
+    CHECK_EQ(after.tgid, 500);
+    CHECK_EQ(after.pgid, 500);
+    CHECK_EQ(after.sid, 500);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 500, 501), 2);
+    CHECK_EQ(kernel_ptable_darwin_start_client(&table), -LINUX_EINVAL);
+    free(records);
+
+    records = new_table(&table, NULL);
+    records->flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
+    CHECK_EQ(kernel_ptable_add_process(&table, 1, 0, SIGCHLD_, 600, 600, "launchd"), 1);
+    table.self = 1;
+    CHECK_EQ(kernel_ptable_darwin_start_client(&table), -LINUX_EINVAL);
+    CHECK_EQ(kernel_ptable_pid_of_host(&table, 600), 1);
+    free(records);
+}
+
 static void check_darwin_coalitions(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, NULL);
@@ -1329,6 +1358,7 @@ int main(void) {
     check_notice_pending();
     check_robust_lists();
     check_core_dumps();
+    check_darwin_first_program();
     check_darwin_coalitions();
     return check_result();
 }

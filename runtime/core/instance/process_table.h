@@ -689,6 +689,8 @@ void kernel_ptable_unwatch(KernelProcessTable *table, int32_t observer, unsigned
 int32_t kernel_ptable_group_visible(KernelProcessTable *table, int32_t observer, int32_t target, int session);
 int32_t kernel_ptable_group_resolve(KernelProcessTable *table, int32_t observer, int32_t visible);
 uint32_t kernel_ptable_pidns_id(KernelProcessTable *table, int32_t pid);
+// Select a regular PID for the initial standalone Mach-O before executing it.
+int kernel_ptable_darwin_start_client(KernelProcessTable *table);
 int kernel_ptable_darwin_start_init(KernelProcessTable *table, int32_t pid);
 int kernel_ptable_darwin_join_init(KernelProcessTable *table, int32_t pid);
 int kernel_ptable_darwin_is_init(KernelProcessTable *table, int32_t pid);

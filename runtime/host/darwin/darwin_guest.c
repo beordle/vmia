@@ -811,9 +811,21 @@ int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, cha
     *program = (KernelProgram){0};
     int error = kernel_exec_search(&root.kernel_files, argv[0], argc, argv, envc, envp, &program->exec);
     if (error) return error;
-    return root.process.machine == GUEST_AARCH64
-               ? prepare_program(&root.kernel_files, program)
-               : kernel_program_prepare(&root.kernel_files, root.process.machine, program);
+    error = root.process.machine == GUEST_AARCH64
+                ? prepare_program(&root.kernel_files, program)
+                : kernel_program_prepare(&root.kernel_files, root.process.machine, program);
+    if (!error && program->darwin_macho && root.process.pid == 1 &&
+        !(shared_instance.processes.records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) {
+        int pid = kernel_ptable_darwin_start_client(&shared_instance.processes);
+        if (pid < 0) {
+            kernel_program_release(program);
+            return pid;
+        }
+        root.process.pid = pid;
+        current_thread->tid = pid;
+        kernel_task_set_tid(&current_thread->task, pid);
+    }
+    return error;
 }
 
 // The file systems are the host process's, built for the root: they show the root's program; another

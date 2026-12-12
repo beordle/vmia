@@ -970,6 +970,29 @@ int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, in
     return new_pid_namespace(table, child, creator_pid, 0);
 }
 
+int kernel_ptable_darwin_start_client(KernelProcessTable *table) {
+    // The supervisor registers the first worker before it knows whether the
+    // image is ELF or Mach-O. dyld treats PID 1 as launchd. Keep a standalone
+    // Mach-O in the root namespace with the worker's ordinary native PID.
+    lock(table);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *root = live_process(records, 1);
+    int result = -LINUX_EINVAL;
+    if (table->self == 1 && root && !root->parent && !root->pid_namespace &&
+        root->identity == records->last_identity &&
+        !(records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) && root->host > 1 && root->host <= INT32_MAX &&
+        !find(records, (int32_t)root->host)) {
+        result = (int32_t)root->host;
+        root->id = root->tgid = result;
+        if (root->pgid == 1) root->pgid = result;
+        if (root->sid == 1) root->sid = result;
+        if (!records->last) records->last = 1;
+        table->self = result;
+    }
+    unlock(table);
+    return result;
+}
+
 int kernel_ptable_darwin_start_init(KernelProcessTable *table, int32_t pid) {
     return new_pid_namespace(table, pid, 0, 1);
 }

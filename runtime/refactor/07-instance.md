@@ -284,7 +284,11 @@ working directory through the same procfs mount as its parent.
   and samples live CPU counters. The broker publishes the terminal status after host death.
   Core keeps the larger user and system counters from the worker and broker samples so a late
   host query that undercounts cannot replace the earlier sample.
-- macOS assigns PID 1 to the initial worker. A subsequent `vmia exec` uses
+- macOS initially assigns PID 1 before the worker has opened the program.
+  ELF and `boot-darwin` keep it. When the first program is a standalone
+  Mach-O, dyld would treat it as launchd. Before starting dyld the worker
+  switches that record, its leader IDs and the bootstrap thread to the native
+  worker PID. The process identity stays the same. A subsequent `vmia exec` uses
   `KERNEL_PID_MAX + host PID` so native PID wrap cannot alias a guest thread
   that only the shared allocator knows about. Only snapshot restore may bind
   a replacement worker to an existing shared PID.
