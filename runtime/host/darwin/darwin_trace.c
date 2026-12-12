@@ -243,8 +243,20 @@ static int trace_waitgraph(int argc, char **argv) {
                     int peer = atoi(pp + 9);
                     const char *ch = strstr(line, "ch=");
                     int ch_id = ch ? atoi(ch + 3) : 0;
-                    printf("    └── WAITING ON %s (pid=%d, ch=%d)\n",
-                           lookup_comm(procs, proc_count, peer), peer, ch_id);
+                    const char *st = strstr(line, "st=");
+                    if (st) {
+                        char extra[160] = "";
+                        const char *loc = strstr(st, " local=");
+                        size_t len = loc ? (size_t)(loc - st) : strlen(st);
+                        if (len >= sizeof(extra)) len = sizeof(extra) - 1;
+                        memcpy(extra, st, len);
+                        extra[len] = 0;
+                        printf("    └── WAITING ON %s (pid=%d, ch=%d %s)\n",
+                               lookup_comm(procs, proc_count, peer), peer, ch_id, extra);
+                    } else {
+                        printf("    └── WAITING ON %s (pid=%d, ch=%d)\n",
+                               lookup_comm(procs, proc_count, peer), peer, ch_id);
+                    }
                 } else {
                     char *nl = strchr(line, '\n');
                     if (nl) *nl = 0;
