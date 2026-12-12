@@ -146,6 +146,21 @@ xcrun clang -O2 -fobjc-arc -DVMIA_APPKIT_SMOKE_EVENTS=1 -DVMIA_APPKIT_SMOKE_ONSC
 观察到窗口号后仍需检查同一窗口的 `kCGWindowIsOnscreen`。以上自动测试没有覆盖
 真实鼠标事件、异步图形协议回放和其他宿主上的合成器。
 
+#### 关闭描述符和退出进程
+
+`kevent` 的读写监听绑定到描述符。即使副本仍然引用同一个打开文件，关闭原描述符或用
+`dup2` 替换它时，都要在旧描述符尚可解析时移除底层监听。投递事件时核对队列、槽位、
+过滤器和注册代数，丢弃等待期间失效的结果。未匹配的结果曾被作为描述符 0 上的读事件
+交给事件循环。数值相同的用户事件、Mach 端口等不随文件关闭而删除。
+检查 I 的 `darwin_kevent_close` 在原生 macOS 和 Shadow 中覆盖关闭、复用、失败与
+同号的 `dup2`、同编号用户事件和复用为普通文件后的延迟删除。
+
+独占宿主进程的 worker 退出时，先标记兄弟线程退出，再持有 ABI 锁清理跨进程引用和通知。
+线程可能仍在扫描端口表，也可能携带页内指针等待唤醒。端口页和锁由宿主在进程结束时
+收回。`exec` 和嵌入模式保留原有重置路径。检查 I 的 `darwin_kevent_exit` 用四个线程
+扫描 256 个端口集，主线程同时退出。在原生系统运行一次，Shadow 运行六次，每次限时
+30 秒。旧版有时已返回状态 0，但兄弟线程仍报告了崩溃，因此同时检查诊断日志。
+
 #### 复现 Electron 离线出窗
 
 在 Apple Silicon 的登录桌面中构建上面的 `$out/vmia`，将 `app` 指向本机已装好或
@@ -157,13 +172,22 @@ run=$(mktemp -d)
 mkdir "$run/upper"
 VMIA_HOME="$run" "$out/vmia" run --root /:ro --upper "$run/upper" --gui=host --egress deny \
     -v /System/Volumes/Preboot:/System/Volumes/Preboot:ro \
-    "$app/Contents/MacOS/Claude" --disable-gpu --js-flags=--jitless
+    --debug darwin-diag-stderr "$app/Contents/MacOS/Claude" --disable-gpu >"$run/log" 2>&1 &
+echo "$run"
 ```
 
-Claude Desktop 19.9903.1 在这个配置下显示 600×600 的离线重试页。
-`$run/upper/root/Library/Logs/Claude/main.log` 中的 `painted_ms` 和 `presented_ms`
-记录首帧时序。系统窗口列表和窗口截图用于独立验证上屏。未验证联网登录、硬件加速和
-常规 JIT 模式的稳定性。常规模式曾在启动期间退出。
+Claude Desktop 19.9903.1 约在启动一分钟后写出首帧时序。此时保留窗口并执行
+
+```sh
+python3 tests/elf-runtime/claude_desktop_frame.py "$run"
+```
+
+这是自备应用的手动集成检查。脚本读取新实例的诊断日志和应用日志，要求主窗口可见、
+出现断网记录，且 `painted_ms` 和 `presented_ms` 都有数值并且顺序正确。任一进程
+出现 VMIA 崩溃报告也会失败。检查不保存屏幕内容，仍需单独核对系统窗口列表和
+600×600 的离线重试页。已观察到默认 JIT 配合 `--disable-gpu` 出窗。
+可追加 `--js-flags=--jitless` 做对照。两种配置均有过白屏或提前退出，尚未验证
+长期稳定性、联网登录或硬件加速。启用默认 GPU 时曾在 EGL 初始化失败后显示空白窗口。
 
 ### 图形消息记录
 
@@ -260,6 +284,12 @@ Mach 和 IOSurface 通过宿主的 `map_shared_object` 导入共享对象，绕�
 检查 I 的 `darwin_shared_entry` 一边反复建立和撤销私有映射，一边映射共享对象、
 核对内容、枚举线程并释放返回的引用。在 Apple Silicon 上验证了原生 macOS 和
 两种 Shadow 布局。该测试覆盖这些入口，不能证明其他 Mach 消息路径都正确持锁。
+
+创建实时内存条目时，从查找原映射到替换区域表都持有地址空间写锁，在释放写锁后
+再通过系统调用撤销临时别名。记录不可继承属性、保护页及重映射也要串行更新区域表。
+共享重映射为目标分配空间时会放锁，恢复后重新核对源对象、权限、偏移和有效范围。
+`darwin_shared_entry` 交替使用共享与不继承映射，并在并发映射期间反复将私有页
+转换为实时共享条目。该压力测试覆盖了这些操作，未稳定复现 Electron 的内存分配故障。
 
 ### 7.4 跨进程的任务端口名
 

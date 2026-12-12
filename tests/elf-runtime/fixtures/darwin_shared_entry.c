@@ -27,12 +27,25 @@ static int concurrent_maps(mach_port_t self, mach_port_t entry, size_t page) {
         mach_vm_address_t address = 0;
         thread_act_array_t threads;
         mach_msg_type_number_t count;
+        // Exercise the second region-table update for non-inherited aliases, and
+        // the private-to-shared replacement while another thread maps pages.
+        vm_inherit_t inherit = i % 2 ? VM_INHERIT_NONE : VM_INHERIT_SHARE;
         if (mach_vm_map(self, &address, page, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE,
-                        VM_PROT_DEFAULT, VM_PROT_DEFAULT, VM_INHERIT_SHARE) ||
+                        VM_PROT_DEFAULT, VM_PROT_DEFAULT, inherit) ||
             *(volatile unsigned char *)(uintptr_t)address != 42 ||
             mach_vm_deallocate(self, address, page) || task_threads(self, &threads, &count)) {
             failed = 1;
             break;
+        }
+        if (i % 4 == 0) {
+            unsigned char *p = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            memory_object_size_t length = page;
+            mach_port_t live = MACH_PORT_NULL;
+            if (p == MAP_FAILED) { failed = 1; break; }
+            p[0] = 31;
+            if (mach_make_memory_entry_64(self, &length, (uintptr_t)p, MAP_MEM_VM_SHARE | VM_PROT_DEFAULT,
+                                          &live, MACH_PORT_NULL) || p[0] != 31 ||
+                mach_port_deallocate(self, live) || munmap(p, page)) failed = 1;
         }
         for (unsigned j = 0; j < count; ++j)
             if (MACH_PORT_VALID(threads[j]) && mach_port_deallocate(self, threads[j])) failed = 1;

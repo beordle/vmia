@@ -2237,13 +2237,14 @@ static void darwin_guest_on_exit_locked(int status, int signal_lock_held) {
     // to userspace and trapping (e.g. CFRunLoop BRK turning clean exit(0) into SIGTRAP).
     for (KernelTask *task = root.process.tasks; task; task = task->next_task)
         __atomic_store_n(&task->exiting, 1, __ATOMIC_RELEASE);
-    // Disarm the doorbell receiver and stop this process's signal/Mach relay before tearing down
-    // Mach ports or flushing the console PTY master, so fixed_native_poll_mach_locked cannot race
-    // with kernel_darwin_reset() and closing the master cannot race with _exit().
+    // Stop new doorbell callbacks. An in-flight Mach poll still owns the ABI lock.
     kernel_wake_set_receiver(&shared_instance.wake, NULL, NULL);
     kernel_wake_service_arm(&shared_instance.wake, 0);
     stop_relay(&root);
-    kernel_darwin_reset(&root.process.darwin, &darwin_guest_primitives, 0);
+    if (darwin_host_abilities()->owns_process)
+        kernel_darwin_worker_exit(&root.process, &darwin_guest_primitives);
+    else
+        kernel_darwin_reset(&root.process.darwin, &darwin_guest_primitives, 0);
     int held_signal = signal_lock_held ||
                       (kernel_current && kernel_current->process == &root.process &&
                        (kernel_current->locks_held & KERNEL_HELD_SIGNALS));

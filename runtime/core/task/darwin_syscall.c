@@ -5536,8 +5536,12 @@ static int darwin_vm_no_inherit(KernelTask *task, uint64_t address, uint64_t siz
                                unsigned restrictions) {
     GuestSyscall advice = {.number = 233, .args = {address, size, LINUX_MADV_DONTFORK}};
     if (kernel_darwin_linux_syscall(task, &advice).value) return DARWIN_KERN_NOT_SUPPORTED;
-    return mm_record_restrict(task->process->memory, address, size, GUEST_DONTFORK | restrictions)
-        ? DARWIN_KERN_NO_SPACE : DARWIN_KERN_SUCCESS;
+    // The syscall dropped its MM lock before returning. Mach's ABI lock does
+    // not serialize region replacement against a sibling's BSD mmap/munmap.
+    unsigned held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
+    int error = mm_record_restrict(task->process->memory, address, size, GUEST_DONTFORK | restrictions);
+    kernel_lock_narrow(task, held);
+    return error ? DARWIN_KERN_NO_SPACE : DARWIN_KERN_SUCCESS;
 }
 
 static int64_t darwin_map_shareable(KernelTask *task, const DarwinHost *darwin, uint64_t size) {
@@ -5645,7 +5649,10 @@ static int darwin_map_anonymous(KernelTask *task, const DarwinHost *darwin,
         }
         address = (uint64_t)mapped;
     }
-    if (mm_record_map(memory, address, size, GUEST_ANONYMOUS | GUEST_NO_ACCESS)) {
+    unsigned held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
+    int error = mm_record_map(memory, address, size, GUEST_ANONYMOUS | GUEST_NO_ACCESS);
+    kernel_lock_narrow(task, held);
+    if (error) {
         if (exact) darwin->release_guard_at(memory, address, size);
         else darwin_mach_unmap(task, address, size);
         return DARWIN_KERN_NO_SPACE;
@@ -5733,9 +5740,9 @@ static int darwin_remap_entry_backing(void *context) {
                                        mapping->size, &maximum);
 }
 
-static int darwin_make_entry_rpc(KernelTask *task, const DarwinHost *darwin,
+static int darwin_make_entry_locked(KernelTask *task, const DarwinHost *darwin,
                                  uint64_t request_address, uint64_t response_address, uint32_t local,
-                                 uint32_t sent, uint32_t capacity) {
+                                 uint32_t sent, uint32_t capacity, DarwinSharedEntryMapping *temporary) {
     enum {
         VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_COPY = 0x10, VM_PROT_IS_MASK = 0x40,
         MAP_MEM_NAMED_CREATE = 0x020000, MAP_MEM_PURGABLE = 0x040000,
@@ -5837,7 +5844,7 @@ static int darwin_make_entry_rpc(KernelTask *task, const DarwinHost *darwin,
                     DarwinSharedEntryMapping mapping = {darwin, memory, base_address, (uint64_t)tmp, aligned_size};
                     err = mm_replace_shared_object(memory, base_address, aligned_size, permissions, entry_object,
                                                    darwin_remap_entry_backing, &mapping);
-                    darwin_mach_unmap(task, (uint64_t)tmp, aligned_size);
+                    *temporary = mapping;
                     if (!err) mapped_in_process = 1;
                 } else {
                     err = (int)tmp;
@@ -5867,6 +5874,20 @@ static int darwin_make_entry_rpc(KernelTask *task, const DarwinHost *darwin,
     DarwinPort *port = darwin_port(state, name);
     if (!--port->send_refs) darwin_object_port_drop(state, port);
     return DARWIN_KERN_INVALID_ADDRESS;
+}
+
+static int darwin_make_entry_rpc(KernelTask *task, const DarwinHost *darwin,
+                                 uint64_t request_address, uint64_t response_address, uint32_t local,
+                                 uint32_t sent, uint32_t capacity) {
+    // Keep the source region stable from lookup through the live replacement.
+    // Unmap the temporary alias afterwards: the BSD dispatcher takes MM itself.
+    DarwinSharedEntryMapping temporary = {0};
+    unsigned held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
+    int result = darwin_make_entry_locked(task, darwin, request_address, response_address, local,
+                                          sent, capacity, &temporary);
+    kernel_lock_narrow(task, held);
+    if (temporary.size) darwin_mach_unmap(task, temporary.source, temporary.size);
+    return result;
 }
 
 static int darwin_memory_entry_rpc(KernelTask *task, const DarwinHost *darwin,
@@ -6109,10 +6130,14 @@ static int darwin_shared_remap(KernelTask *task, const DarwinHost *darwin,
     const uint64_t size = request->size, source = request->source;
     if (!darwin->remap_shared || request->inheritance || request->mask ||
         request->flags != DARWIN_VM_FLAGS_ANYWHERE) return DARWIN_KERN_NOT_SUPPORTED;
+    if (!size || ((source | size) & page_mask) || !guest_user_range((GuestAddress){source}, size))
+        return DARWIN_KERN_INVALID_ADDRESS;
     size_t index;
-    if (!size || ((source | size) & page_mask) || !guest_user_range((GuestAddress){source}, size) ||
-        !mm_find_region(memory, source, &index)) return DARWIN_KERN_INVALID_ADDRESS;
-    GuestRegion from = memory->regions[index];
+    unsigned held = kernel_lock_widen(task, KSYS_LOCK_MM_READ);
+    int found = mm_find_region(memory, source, &index);
+    GuestRegion from = found ? memory->regions[index] : (GuestRegion){0};
+    kernel_lock_narrow(task, held);
+    if (!found) return DARWIN_KERN_INVALID_ADDRESS;
     uint64_t offset = source - from.start.value;
     if (size > from.size - offset || from.offset > UINT64_MAX - offset) return DARWIN_KERN_INVALID_ADDRESS;
     if (!(from.permissions & GUEST_SHARED) || !(from.permissions & GUEST_READ) || (from.permissions & GUEST_EXEC))
@@ -6127,8 +6152,20 @@ static int darwin_shared_remap(KernelTask *task, const DarwinHost *darwin,
     unsigned permissions = from.permissions & (GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS | GUEST_SHARED |
                                                 GUEST_SHARED_NO_WRITE | GUEST_NO_EXEC);
     uint32_t maximum;
-    int result = mm_record_map_object(memory, (uint64_t)target, size, permissions, from.object, from.offset + offset)
-                 ? DARWIN_KERN_NO_SPACE : darwin->remap_shared(memory, (uint64_t)target, source, size, &maximum);
+    // Allocating the destination temporarily released the locks. Revalidate
+    // the source before publishing an alias of the original object.
+    held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
+    int result = DARWIN_KERN_INVALID_ADDRESS;
+    if (mm_find_region(memory, source, &index)) {
+        const GuestRegion *current = &memory->regions[index];
+        uint64_t delta = source - current->start.value;
+        if (kernel_object_same(current->object, from.object) && current->permissions == from.permissions &&
+            size <= current->size - delta && current->offset <= UINT64_MAX - delta &&
+            current->offset + delta == from.offset + offset)
+            result = mm_record_map_object(memory, (uint64_t)target, size, permissions, from.object, from.offset + offset)
+                     ? DARWIN_KERN_NO_SPACE : darwin->remap_shared(memory, (uint64_t)target, source, size, &maximum);
+    }
+    kernel_lock_narrow(task, held);
     if (result) {
         darwin_mach_unmap(task, (uint64_t)target, size);
     } else {
@@ -6153,8 +6190,14 @@ static int darwin_remap_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t
     DarwinMachHeader reply_header = {.bits = 18u << 8, .local_port = local, .id = request.header.id + 100};
     DarwinRemapReply reply = {.ndr = {[4] = 1}, .address = request.target, .protection = 5, .maximum = 5,
                               .trailer_size = 8};
-    int result = request.copy ? darwin_private_text_remap(task->process, darwin, &request, address)
-                              : darwin_shared_remap(task, darwin, &request, &reply);
+    int result;
+    if (request.copy) {
+        unsigned held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
+        result = darwin_private_text_remap(task->process, darwin, &request, address);
+        kernel_lock_narrow(task, held);
+    } else {
+        result = darwin_shared_remap(task, darwin, &request, &reply);
+    }
     if (result) {
         reply_header.size = offsetof(DarwinMachStatusReply, trailer_type);
         DarwinMachStatusReply error = {.header = reply_header, .ndr = {[4] = 1}, .result = result, .trailer_size = 8};
@@ -11136,12 +11179,47 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
     return 0;
 }
 
+enum { DARWIN_EVFILT_READ = -1, DARWIN_EVFILT_WRITE = -2 };
+
+// A kqueue registration belongs to the descriptor. The underlying epoll watch
+// can outlive it through a dup or an inherited file. Remove it while control()
+// can still resolve the old descriptor, before close or dup2 changes the table.
+static void darwin_kevent_detach(KernelTask *task, int fd, const uint64_t *guard) {
+    KernelProcess *process = task->process;
+    DarwinAbiState *state = &process->darwin;
+    GuestFdTable *files = kernel_process_fds(process);
+    if (!files || !state->abi_lock_ready) return;
+    const GuestFdEventOps *events = process->host ? process->host->events : NULL;
+    kernel_darwin_abi_lock(process);
+    const GuestFileDescription *file = guest_fd_file(files, fd);
+    unsigned flags = guest_file_guard_flags(file);
+    if (file && (guard ? flags && guest_file_guard(file) == *guard : !(flags & GUEST_FD_GUARD_CLOSE))) {
+        int cleared = 0;
+        for (size_t s = 0; s < sizeof(state->kevents) / sizeof(state->kevents[0]); ++s) {
+            if (!state->kevents[s].active) continue;
+            int kq = state->kevents[s].kq;
+            int filter = state->kevents[s].filter;
+            if (kq == fd) {
+                state->kevents[s].active = 0;
+                cleared = 1;
+            } else if ((filter == DARWIN_EVFILT_READ || filter == DARWIN_EVFILT_WRITE) &&
+                       state->kevents[s].ident == (uint64_t)fd) {
+                if (events && events->control)
+                    (void)events->control(files, kq, GUEST_EVENT_DEL, fd, (GuestFdEvent){0});
+                state->kevents[s].active = 0;
+            }
+        }
+        if (cleared) darwin_kevent_wake_all(state, fd);
+    }
+    kernel_darwin_abi_unlock(process);
+}
+
 static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8], int is_64) {
     enum {
         EV_ADD = 0x0001, EV_DELETE = 0x0002, EV_ENABLE = 0x0004, EV_DISABLE = 0x0008,
         EV_ONESHOT = 0x0010, EV_CLEAR = 0x0020, EV_RECEIPT = 0x0040, EV_DISPATCH = 0x0080,
         EV_ERROR = 0x4000, EV_EOF = 0x8000,
-        EVFILT_READ = -1, EVFILT_WRITE = -2, EVFILT_VNODE = -4, EVFILT_PROC = -5,
+        EVFILT_READ = DARWIN_EVFILT_READ, EVFILT_WRITE = DARWIN_EVFILT_WRITE, EVFILT_VNODE = -4, EVFILT_PROC = -5,
         EVFILT_SIGNAL = -6, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_USER = -10,
         KEVENT_FLAG_IMMEDIATE = 0x0001,
         NOTE_TRIGGER = 0x01000000u,
@@ -11191,70 +11269,56 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
         int err = 0;
         if (ev.filter == EVFILT_READ || ev.filter == EVFILT_WRITE) {
             int fd = (int)ev.ident;
-            if (ev.flags & EV_DELETE) {
-                int64_t r = (task->process->host ? task->process->host->events : NULL)->control((task->process->files ? task->process->files->table : NULL), kq, GUEST_EVENT_DEL, fd, (GuestFdEvent){0});
-                if (r < 0) err = (int)-r;
-                const size_t kevent_cap = sizeof(state->kevents) / sizeof(state->kevents[0]);
-                kernel_darwin_abi_lock(task->process);
-                for (size_t s = 0; s < kevent_cap; ++s) {
-                    if (state->kevents[s].active && state->kevents[s].kq == kq &&
-                        state->kevents[s].ident == ev.ident && state->kevents[s].filter == ev.filter)
-                        state->kevents[s].active = 0;
+            const GuestFdEventOps *events = task->process->host->events;
+            GuestFdTable *files = kernel_process_fds(task->process);
+            const size_t cap = sizeof(state->kevents) / sizeof(state->kevents[0]);
+            kernel_darwin_abi_lock(task->process);
+            size_t slot = cap, free_slot = cap;
+            for (size_t s = 0; s < cap; ++s) {
+                if (!state->kevents[s].active) {
+                    if (free_slot == cap) free_slot = s;
+                } else if (state->kevents[s].kq == kq && state->kevents[s].ident == ev.ident &&
+                           state->kevents[s].filter == ev.filter) {
+                    slot = s;
+                    break;
                 }
-                kernel_darwin_abi_unlock(task->process);
+            }
+            if (!guest_fd_file(files, fd)) {
+                err = LINUX_EBADF;
+            } else if (ev.flags & EV_DELETE) {
+                if (slot == cap) err = LINUX_ENOENT;
+                else {
+                    int64_t r = events->control(files, kq, GUEST_EVENT_DEL, fd, (GuestFdEvent){0});
+                    if (r < 0) err = (int)-r;
+                    if (!err || err == LINUX_ENOENT) state->kevents[slot].active = 0;
+                }
             } else if (ev.flags & (EV_ADD | EV_ENABLE)) {
-                const size_t kevent_cap = sizeof(state->kevents) / sizeof(state->kevents[0]);
-                kernel_darwin_abi_lock(task->process);
-                size_t slot = kevent_cap, free_slot = kevent_cap;
-                for (size_t s = 0; s < kevent_cap; ++s) {
-                    if (state->kevents[s].active && state->kevents[s].kq == kq &&
-                        state->kevents[s].ident == ev.ident && state->kevents[s].filter == ev.filter) {
-                        slot = s;
-                        break;
-                    }
-                    if (!state->kevents[s].active && free_slot == kevent_cap) free_slot = s;
-                }
-                int reserved_new = 0;
-                if (slot == kevent_cap) {
-                    slot = free_slot;
-                    if (slot < kevent_cap) {
-                        state->kevents[slot].kq = kq;
-                        state->kevents[slot].filter = ev.filter;
-                        state->kevents[slot].active = 1;
-                        state->kevents[slot].flags = EV_DISABLE;
-                        state->kevents[slot].ident = ev.ident;
-                        state->kevents[slot].udata = ev.udata;
-                        reserved_new = 1;
-                    }
-                }
-                kernel_darwin_abi_unlock(task->process);
-                uint32_t eflags = (ev.filter == EVFILT_READ ? GUEST_EVENT_IN : GUEST_EVENT_OUT) | GUEST_EVENT_RDHUP;
-                if (ev.flags & EV_CLEAR) eflags |= GUEST_EVENT_EDGE;
-                if (ev.flags & (EV_ONESHOT | EV_DISPATCH)) eflags |= GUEST_EVENT_ONESHOT;
-                uint64_t token = slot < kevent_cap ? (uint64_t)(slot + 1) : 0;
-                GuestFdEvent gev = {.flags = eflags, .data = token};
-                const GuestFdEventOps *ev_ops = task->process->host ? task->process->host->events : NULL;
-                GuestFdTable *fd_tbl = task->process->files ? task->process->files->table : NULL;
-                int64_t r = ev_ops ? ev_ops->control(fd_tbl, kq, GUEST_EVENT_ADD, fd, gev) : -LINUX_ENOSYS;
-                if (r == -LINUX_EEXIST && ev_ops) r = ev_ops->control(fd_tbl, kq, GUEST_EVENT_MOD, fd, gev);
-                if (r < 0) err = (int)-r;
-                if (slot < kevent_cap) {
-                    kernel_darwin_abi_lock(task->process);
-                    if (r < 0) {
-                        if (reserved_new) state->kevents[slot].active = 0;
-                    } else {
+                if (slot == cap) slot = free_slot;
+                if (slot == cap) err = LINUX_ENOMEM;
+                else {
+                    uint32_t eflags = (ev.filter == EVFILT_READ ? GUEST_EVENT_IN : GUEST_EVENT_OUT) | GUEST_EVENT_RDHUP;
+                    if (ev.flags & EV_CLEAR) eflags |= GUEST_EVENT_EDGE;
+                    if (ev.flags & (EV_ONESHOT | EV_DISPATCH)) eflags |= GUEST_EVENT_ONESHOT;
+                    uint32_t generation = state->kevents[slot].fd_generation + 1;
+                    GuestFdEvent event = {.flags = eflags, .data = ((uint64_t)generation << 32) | (slot + 1)};
+                    int64_t r = events->control(files, kq, GUEST_EVENT_ADD, fd, event);
+                    if (r == -LINUX_EEXIST) r = events->control(files, kq, GUEST_EVENT_MOD, fd, event);
+                    if (r < 0) err = (int)-r;
+                    else {
                         state->kevents[slot].kq = kq;
                         state->kevents[slot].filter = ev.filter;
                         state->kevents[slot].active = 1;
                         state->kevents[slot].flags = 0;
                         state->kevents[slot].ident = ev.ident;
                         state->kevents[slot].udata = ev.udata;
+                        state->kevents[slot].fd_generation = generation;
                     }
-                    kernel_darwin_abi_unlock(task->process);
                 }
-            } else if (ev.flags & EV_DISABLE) {
-                (void)(task->process->host ? task->process->host->events : NULL)->control((task->process->files ? task->process->files->table : NULL), kq, GUEST_EVENT_DEL, fd, (GuestFdEvent){0});
+            } else if ((ev.flags & EV_DISABLE) && slot < cap) {
+                (void)events->control(files, kq, GUEST_EVENT_DEL, fd, (GuestFdEvent){0});
+                state->kevents[slot].flags |= EV_DISABLE;
             }
+            kernel_darwin_abi_unlock(task->process);
         } else if (ev.filter == EVFILT_PROC) {
             if (ev.flags & EV_ADD) {
                 KernelProcessTable *table = kernel_cred_table(task->process);
@@ -11485,29 +11549,32 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
         int64_t n = events->wait(fd_table, kq, ready, cap, slice_deadline);
         if (n < 0) return n;
         if (n > 0) {
+            size_t delivered = 0;
             for (int64_t i = 0; i < n; ++i) {
-                DarwinKevent64 out = {0};
-                uint64_t tok = ready[i].data;
-                int matched = 0;
-                if (tok >= 1 && tok <= kevent_cap) {
-                    kernel_darwin_abi_lock(task->process);
-                    if (state->kevents[tok - 1].active) {
-                        out.ident = state->kevents[tok - 1].ident;
-                        out.filter = state->kevents[tok - 1].filter;
-                        out.udata = state->kevents[tok - 1].udata;
-                        matched = 1;
-                    }
+                // The queue was unlocked during wait. A close or re-registration
+                // may have retired this event, even if the slot is active again.
+                uint32_t slot = (uint32_t)ready[i].data - 1;
+                uint32_t generation = (uint32_t)(ready[i].data >> 32);
+                if (slot >= kevent_cap) continue;
+                kernel_darwin_abi_lock(task->process);
+                int16_t filter = state->kevents[slot].filter;
+                if (!state->kevents[slot].active || state->kevents[slot].kq != kq ||
+                    (state->kevents[slot].flags & EV_DISABLE) ||
+                    (filter != EVFILT_READ && filter != EVFILT_WRITE) ||
+                    state->kevents[slot].fd_generation != generation) {
                     kernel_darwin_abi_unlock(task->process);
+                    continue;
                 }
-                if (!matched) {
-                    out.filter = (ready[i].flags & GUEST_EVENT_OUT) && !(ready[i].flags & GUEST_EVENT_IN)
-                                 ? EVFILT_WRITE : EVFILT_READ;
-                }
+                DarwinKevent64 out = {.ident = state->kevents[slot].ident, .filter = filter,
+                                      .udata = state->kevents[slot].udata};
+                kernel_darwin_abi_unlock(task->process);
                 if (ready[i].flags & (GUEST_EVENT_HUP | GUEST_EVENT_RDHUP)) out.flags |= EV_EOF;
-                if (guest_copy_out(memory, eventlist + (uint64_t)i * entry_size, &out, entry_size))
+                if (guest_copy_out(memory, eventlist + delivered * entry_size, &out, entry_size))
                     return -LINUX_EFAULT;
+                ++delivered;
             }
-            return n;
+            if (delivered) return (int64_t)delivered;
+            if (deadline_ns < 0 || kernel_clock_monotonic_ns() < deadline_ns) continue;
         }
         if (!has_virtual || deadline_ns == 0 || (deadline_ns > 0 && kernel_clock_monotonic_ns() >= deadline_ns))
             return 0;
@@ -12338,6 +12405,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 442: { // guarded_close_np
         uint64_t guard;
         result.value = guest_copy_in(memory, args[1], &guard, sizeof(guard));
+        if (!result.value) darwin_kevent_detach(task, (int)args[0], &guard);
         if (!result.value) result.value = guest_fd_close_user((task->process->files ? task->process->files->table : NULL), (int)args[0], &guard);
         break;
     }
@@ -12409,27 +12477,10 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             call.number = 260;
         }
         break;
-    case 6: case 399: { // close, close_nocancel
-        int close_fd = (int)args[0];
+    case 6: case 399: // close, close_nocancel
+        darwin_kevent_detach(task, (int)args[0], NULL);
         call.number = 57;
-        result = kernel_darwin_linux_syscall(task, &call);
-        call.number = 0;
-        if (result.value == 0 && task->process->darwin.abi_lock_ready) {
-            DarwinAbiState *st = &task->process->darwin;
-            const size_t kevent_cap = sizeof(st->kevents) / sizeof(st->kevents[0]);
-            kernel_darwin_abi_lock(task->process);
-            int cleared = 0;
-            for (size_t s = 0; s < kevent_cap; ++s) {
-                if (st->kevents[s].active && st->kevents[s].kq == close_fd) {
-                    st->kevents[s].active = 0;
-                    cleared = 1;
-                }
-            }
-            if (cleared) darwin_kevent_wake_all(st, close_fd);
-            kernel_darwin_abi_unlock(task->process);
-        }
         break;
-    }
     case 9: // link follows its source symbolic link
         call.args[3] = args[1];
         call.args[1] = args[0];
@@ -12701,6 +12752,11 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             result.value = guest_fd_get_flags((task->process->files ? task->process->files->table : NULL), (int)call.args[0]);
             if (result.value >= 0) result.value = (int)call.args[0];
         } else {
+            GuestFdTable *files = kernel_process_fds(task->process);
+            const GuestFileDescription *source = guest_fd_file(files, (int)args[0]);
+            if (source && !(guest_file_guard_flags(source) & GUEST_FD_GUARD_DUP) &&
+                (!files->soft_limit || args[1] < (uint64_t)files->soft_limit))
+                darwin_kevent_detach(task, (int)args[1], NULL);
             call.args[2] = 0;
             call.number = 24;                // dup3
         }
@@ -13344,12 +13400,8 @@ void kernel_darwin_set_platform_code(KernelProcess *process, enum DarwinPlatform
                                           code == DARWIN_PLATFORM_CODE_VERIFIED);
 }
 
-void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered) {
+static void darwin_release_resources(DarwinAbiState *state, const DarwinHost *darwin) {
     state->pending_vault = (DarwinVaultLabel){0};
-    uint32_t handles[3] = {0};
-    DarwinBootstrapPort bootstrap = preserve_registered ? state->bootstrap : (DarwinBootstrapPort){0};
-    uint32_t access = preserve_registered ? state->task_access_channel : 0;
-    if (preserve_registered) darwin_inherit_registered(state, handles, 0);
     darwin_sandbox_references_clear(state);
     for (size_t i = 0; i < state->port_slots; ++i) {
         DarwinPort *port = darwin_port_at(state, i);
@@ -13384,6 +13436,32 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     }
     kernel_darwin_surface_forget(state, 1);
     kernel_instance_reap_darwin_backings(state->memory_instance);
+}
+
+// A dedicated worker is about to _exit. Finish cross-process notifications and release
+// shared resources, but keep the namespace locked until the host reclaims the process.
+// A sibling in kevent64 may still be walking port_pages, and Mach waiters can retain
+// pointers into those pages across a sleep. Never destroy their mutex or reopen it.
+void kernel_darwin_worker_exit(KernelProcess *process, const DarwinHost *darwin) {
+    DarwinAbiState *state = &process->darwin;
+    darwin_abi_lock_ensure(state);
+    if (!kernel_current || kernel_current->process != process || !kernel_current->darwin.abi_lock_held) {
+        if (!kernel_mutex_trylock(&state->abi_lock)) {
+            // A fatal signal can arrive with SIGNAL held. An ABI owner may need it to finish.
+            kernel_block_begin_current();
+            kernel_mutex_lock(&state->abi_lock);
+            kernel_block_end_current();
+        }
+    }
+    darwin_release_resources(state, darwin);
+}
+
+void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered) {
+    uint32_t handles[3] = {0};
+    DarwinBootstrapPort bootstrap = preserve_registered ? state->bootstrap : (DarwinBootstrapPort){0};
+    uint32_t access = preserve_registered ? state->task_access_channel : 0;
+    if (preserve_registered) darwin_inherit_registered(state, handles, 0);
+    darwin_release_resources(state, darwin);
     free(state->active_channel_ports);
     state->active_channel_ports = NULL;
     state->active_channel_count = state->active_channel_cap = 0;

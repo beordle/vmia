@@ -140,7 +140,7 @@ appkit|appkit-auto)
     ;;
 mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
     if [ "$mode" = mach ]; then
-        xcrun clang -arch arm64 -O2 -DVMIA_MACH_PLATFORM_SMOKE="$platform_test" \
+        xcrun clang -arch arm64 -O2 -I"$here/../../runtime/host/posix" -DVMIA_MACH_PLATFORM_SMOKE="$platform_test" \
             "$fixtures/darwin_mach_child.c" -o "$out/root/mach-child"
     elif [ "$mode" = iokit ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_iokit_child.c" -framework IOKit -framework CoreFoundation \

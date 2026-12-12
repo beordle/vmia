@@ -166,6 +166,9 @@ tests/elf-runtime/fixtures/darwin_cs_identity.* I
 tests/elf-runtime/fixtures/darwin_guarded_db.* I
 tests/elf-runtime/fixtures/darwin_channel_wake.c I
 tests/elf-runtime/fixtures/darwin_vault_owner.c I
+tests/elf-runtime/fixtures/darwin_kevent_exit.c I
+tests/elf-runtime/fixtures/darwin_kevent_close.c I
+tests/elf-runtime/darwin_kevent_exit.py I
 tests/elf-runtime/fixtures/darwin_workqueue_slots.c I
 tests/elf-runtime/fixtures/darwin_bootstrap_retry.* I
 tests/elf-runtime/fixtures/darwin_appkit_child.* I
@@ -874,6 +877,27 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin user storage label checks: passed on Shadow'
+        kevent_close=$out/I.kevent-close
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_kevent_close.c" -o "$kevent_close" &&
+            "$kevent_close" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$kevent_close"
+        } >"$out/I.kevent-close.log" 2>&1; then
+            sed 's/^/    /' "$out/I.kevent-close.log" | tail -n 40
+            fail I "Darwin kevent descriptor lifetime"
+            return
+        fi
+        printf '%s\n' '    Darwin kevent descriptor lifetime: passed on macOS and Shadow'
+        kevent_exit=$out/I.kevent-exit
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_kevent_exit.c" -o "$kevent_exit" &&
+            python3 "$runtime/../tests/elf-runtime/darwin_kevent_exit.py" "$darwin_vm" "$kevent_exit"
+        } >"$out/I.kevent-exit.log" 2>&1; then
+            sed 's/^/    /' "$out/I.kevent-exit.log" | tail -n 40
+            fail I "Darwin exit during concurrent Mach kevent scans"
+            return
+        fi
+        printf '%s\n' '    Darwin concurrent kevent exit: passed on macOS and Shadow'
         workqueue_slots=$out/I.workqueue-slots
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_workqueue_slots.c" -o "$workqueue_slots" &&
