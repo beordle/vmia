@@ -118,6 +118,25 @@ void record_step(KernelTask *task, RecordKind kind, int64_t value) {
     record_update(r, 1);
 }
 
+// Capture the allocator's observation without changing the task's wait edge.
+// Occupancy and the request use the same units, including allocator rounding.
+void record_limit(KernelTask *task, RecordPool pool, uint64_t used, uint64_t capacity,
+                  uint64_t requested, int error) {
+    if (!task || !task->record.log) return;
+    TaskRecording *r = &task->record;
+    RecordEvent e = r->current;
+    e.time = host_clock_monotonic_ns();
+    e.kind = e.resource = REC_LIMIT;
+    e.code = pool;
+    e.limit.used = used;
+    e.limit.capacity = capacity;
+    e.limit.requested = requested;
+    e.flags = e.reason = 0;
+    e.peer_pid = e.peer_tid = 0;
+    e.result = error;
+    record_emit(r, &e);
+}
+
 void record_ipc(KernelTask *task, RecordKind kind, uint64_t object, uint64_t transaction,
                 uint64_t parent, int peer_pid, int peer_tid, uint32_t code, int result, unsigned flags) {
     TaskRecording *r = &task->record;

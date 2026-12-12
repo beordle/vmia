@@ -16,6 +16,21 @@ The Apple Silicon macOS worker runs AArch64 Linux code through its shadow transl
 
 Historical compatibility desktop/checkpoint builds were archived at the `legacy-archive` git tag.
 
+## Kernel observability
+
+[VMIA tracing](refactor/tracing.md) uses a shared recording per instance.
+Start with `vmia run --record /absolute/new.vmtrace ...`, then query
+`vmia trace waits /absolute/new.vmtrace --json` while the guest is running.
+The same reader handles recordings from the standalone Darwin runner.
+Use `trace timeline` for history and `trace export` for Perfetto.
+
+Keep the event model in `core/instance/record.h`. Emit from the owner of the
+operation while its identity and result are known. For a bounded allocator,
+call `record_limit(task, pool, used, capacity, requested, error)` when allocation
+fails. Use consistent byte or slot units, including rounding. Register the pool
+name and unit in `cli/trace.c` and cover the failed allocation and recovery.
+The recorder does no synchronous file I/O in this path and leaves wait edges intact.
+
 ## Experimental Darwin boot on Apple Silicon
 
 ```sh

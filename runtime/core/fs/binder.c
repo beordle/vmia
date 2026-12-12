@@ -301,8 +301,8 @@ char *kernel_binder_trace_render(Instance *instance, int events, size_t *length)
         async_used += binder->procs[i].async_used;
     }
     for (unsigned i = 0; i < BINDER_ARENA_BLOCKS; ++i) payload_blocks += binder->payload_used[i] != 0;
-    for (unsigned i = 0; i < KERNEL_BINDER_NODES; ++i) {
-        nodes += binder->nodes[i].owner != 0;
+    for (unsigned i = 0; i < binder->nodes_used; ++i) {
+        nodes += binder->nodes[i].pointer != 0; // dead nodes still held by clients occupy slots
         notices += binder->nodes[i].notice_sequence != 0;
     }
     for (unsigned i = 0; i < KERNEL_BINDER_REFS; ++i) refs += binder->refs[i].proc != 0;
@@ -497,6 +497,8 @@ static KernelBinderThread *thread_of(KernelBinder *binder, uint32_t proc, int32_
         if (thread->proc == proc && thread->tid == tid) return thread;
         if (!thread->proc && !free_thread) free_thread = thread;
     }
+    if (create && !free_thread)
+        record_limit(kernel_current, POOL_BINDER_THREADS, KERNEL_BINDER_THREADS, KERNEL_BINDER_THREADS, 1, -LINUX_ENOSPC);
     if (!create || !free_thread) return NULL;
     *free_thread = (KernelBinderThread){.proc = proc, .tid = tid};
     return free_thread;
@@ -512,6 +514,7 @@ static int post(KernelBinder *binder, uint32_t proc, int32_t tid, uint32_t comma
         };
         return 0;
     }
+    record_limit(kernel_current, POOL_BINDER_EVENTS, KERNEL_BINDER_EVENTS, KERNEL_BINDER_EVENTS, 1, -LINUX_ENOSPC);
     trace_event(binder, KERNEL_BINDER_TRACE_FAIL, proc, 0, 0, command, -LINUX_ENOSPC, 0, ptr, cookie);
     return -LINUX_ENOSPC;
 }
@@ -525,6 +528,7 @@ static KernelBinderRef *find_ref(KernelBinder *binder, uint32_t proc, uint32_t n
 static KernelBinderDeath *new_death(KernelBinder *binder) {
     for (unsigned i = 0; i < KERNEL_BINDER_REFS; ++i)
         if (!binder->deaths[i].proc) return &binder->deaths[i];
+    record_limit(kernel_current, POOL_BINDER_DEATHS, KERNEL_BINDER_REFS, KERNEL_BINDER_REFS, 1, -LINUX_ENOSPC);
     return NULL;
 }
 
@@ -547,21 +551,24 @@ static int queue_clear_death(KernelBinder *binder, KernelBinderDeath *death, int
     return error;
 }
 
-static uint32_t find_node(KernelBinder *binder, uint32_t owner, const BinderObject *object) {
+static int find_node(KernelBinder *binder, uint32_t owner, const BinderObject *object) {
     unsigned available = 0;
-    for (unsigned i = 0; i < KERNEL_BINDER_NODES; ++i) {
+    for (unsigned i = 0; i < binder->nodes_used; ++i) {
         const KernelBinderNode *node = &binder->nodes[i];
         if (node->owner == owner && node->pointer == object->value)
-            return node->cookie == object->cookie ? i + 1 : 0;
+            return node->cookie == object->cookie ? (int)i + 1 : -LINUX_EINVAL;
         if (!node->owner && !node->pointer && !available) available = i + 1;
     }
+    if (!available && binder->nodes_used < KERNEL_BINDER_NODES) available = ++binder->nodes_used;
     if (available) {
         binder->nodes[available - 1] = (KernelBinderNode){
             .owner = owner, .flags = object->flags, .pointer = object->value, .cookie = object->cookie,
             .generation = ++binder->node_generation,
         };
     }
-    return available;
+    if (available) return (int)available;
+    record_limit(kernel_current, POOL_BINDER_NODES, KERNEL_BINDER_NODES, KERNEL_BINDER_NODES, 1, -LINUX_ENOSPC);
+    return -LINUX_ENOSPC;
 }
 
 // The owner takes one userspace reference per kind, regardless of how many
@@ -574,7 +581,10 @@ static unsigned node_interest(const KernelBinderNode *node) {
 }
 
 static void update_node(KernelBinder *binder, KernelBinderNode *node, int32_t tid) {
+    unsigned index = (unsigned)(node - binder->nodes);
+    uint64_t bit = UINT64_C(1) << (index % 64);
     unsigned interest = node_interest(node);
+    binder->notices[index / 64] &= ~bit;
     if (!interest && (!node->owner || !node->notices)) {
         *node = (KernelBinderNode){0};
         return;
@@ -583,7 +593,10 @@ static void update_node(KernelBinder *binder, KernelBinderNode *node, int32_t ti
     if (interest == (node->notices & (NODE_HAS_WEAK | NODE_HAS_STRONG))) {
         node->notice_sequence = 0;
         node->notice_tid = 0;
-    } else if (!node->notice_sequence || (tid && !node->notice_tid)) {
+        return;
+    }
+    binder->notices[index / 64] |= bit;
+    if (!node->notice_sequence || (tid && !node->notice_tid)) {
         wake_proc(binder, node->owner);
         node->notice_sequence = ++binder->sequence;
         node->notice_tid = tid;
@@ -625,6 +638,7 @@ static int take_ref(KernelBinder *binder, uint32_t proc, uint32_t id, int strong
         ++node->weak_refs; // each handle, including a strong-only handle, holds the node weakly
         return increment_ref(binder, ref, strong, tid);
     }
+    record_limit(kernel_current, POOL_BINDER_REFS, KERNEL_BINDER_REFS, KERNEL_BINDER_REFS, 1, -LINUX_ENOSPC);
     return -LINUX_ENOSPC;
 }
 
@@ -651,7 +665,7 @@ static void decrement_ref(KernelBinder *binder, KernelBinderRef *ref, int strong
 }
 
 static KernelBinderNode *lookup_node(KernelBinder *binder, uint32_t owner, uint64_t pointer, uint64_t cookie) {
-    for (unsigned i = 0; i < KERNEL_BINDER_NODES; ++i) {
+    for (unsigned i = 0; i < binder->nodes_used; ++i) {
         KernelBinderNode *node = &binder->nodes[i];
         if (node->owner == owner && node->pointer == pointer && node->cookie == cookie) return node;
     }
@@ -719,12 +733,15 @@ static int translate_object(BinderFile *file, KernelBinderTransaction *tx, Binde
     uint32_t id;
     int weak, exported = 0;
     switch (object->type) {
-    case BINDER_TYPE_BINDER: case BINDER_TYPE_WEAK_BINDER:
+    case BINDER_TYPE_BINDER: case BINDER_TYPE_WEAK_BINDER: {
         if (!object->value) return object->cookie ? -LINUX_EINVAL : 0;
         weak = object->type == BINDER_TYPE_WEAK_BINDER;
-        id = find_node(binder, tx->from, object);
+        int found = find_node(binder, tx->from, object);
+        if (found < 0) return found;
+        id = (uint32_t)found;
         exported = 1;
         break;
+    }
     case BINDER_TYPE_HANDLE: case BINDER_TYPE_WEAK_HANDLE: {
         weak = object->type == BINDER_TYPE_WEAK_HANDLE;
         id = (uint32_t)object->value;
@@ -737,7 +754,7 @@ static int translate_object(BinderFile *file, KernelBinderTransaction *tx, Binde
     default:
         return -LINUX_EOPNOTSUPP;
     }
-    if (!id) return -LINUX_ENOSPC;
+    if (!id) return -LINUX_EINVAL;
     KernelBinderNode *node = &binder->nodes[id - 1];
     if (!node->owner) return -LINUX_EPIPE;
     if (exported || node->owner != tx->to) {
@@ -801,6 +818,17 @@ static void transaction_state(KernelBinder *binder, KernelBinderTransaction *tx,
     else binder->transaction_live[index / 64] &= ~bit;
 }
 
+// Both passes over pending work see the same bitmap under the binder lock.
+// Notification order still comes from the per-work sequence number.
+static unsigned next_notice(const KernelBinder *binder, unsigned start) {
+    for (unsigned word = start / 64; word < (binder->nodes_used + 63) / 64; ++word) {
+        uint64_t bits = binder->notices[word] & (UINT64_MAX << (start & 63));
+        if (bits) return word * 64 + (unsigned)__builtin_ctzll(bits);
+        start = (word + 1) * 64;
+    }
+    return binder->nodes_used;
+}
+
 static unsigned next_transaction(const KernelBinder *binder, unsigned start) {
     for (unsigned word = start / 64; word < (KERNEL_BINDER_TRANSACTIONS + 63) / 64; ++word) {
         uint64_t bits = binder->transaction_live[word] & (UINT64_MAX << (start & 63));
@@ -839,7 +867,8 @@ static int allocate_payload(KernelBinder *binder, KernelBinderTransaction *tx, u
     if (needed > BINDER_ARENA_BLOCKS) return -LINUX_ENOSPC;
     for (unsigned pass = 0; pass < 2; ++pass) {
         uint32_t at = pass ? 0 : binder->payload_hint;
-        uint32_t end = pass ? binder->payload_hint : BINDER_ARENA_BLOCKS;
+        // A free extent may straddle the hint after another buffer was freed.
+        uint32_t end = BINDER_ARENA_BLOCKS;
         while (at + needed <= end) {
             uint32_t occupied = 0;
             while (occupied < needed && !binder->payload_used[at + occupied]) ++occupied;
@@ -1019,6 +1048,8 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
         if (index < KERNEL_BINDER_TRANSACTIONS) tx = &binder->transactions[index];
     }
     if (!tx) {
+        record_limit(kernel_current, POOL_BINDER_TX, KERNEL_BINDER_TRANSACTIONS, KERNEL_BINDER_TRANSACTIONS,
+                     1, -LINUX_ENOSPC);
         trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, to, node, data->code,
                     -LINUX_ENOSPC, 0, 0, 0);
         if (reply) fail_pending_reply(binder, pending);
@@ -1042,10 +1073,28 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
     KernelBinderProc *receiver = &binder->procs[to - 1];
     uint64_t at = buffer_offset(binder, to, receiver->mapped_size, size);
     uint64_t charge = size + 104; // Linux's async quota also accounts for the binder_buffer record.
-    if (at == UINT64_MAX || (tx->one_way &&
-        (receiver->async_used > receiver->mapped_size / 2 ||
-         charge > receiver->mapped_size / 2 - receiver->async_used)) ||
-        allocate_payload(binder, tx, size)) {
+    int quota = tx->one_way && (receiver->async_used > receiver->mapped_size / 2 ||
+                charge > receiver->mapped_size / 2 - receiver->async_used);
+    if (at == UINT64_MAX || quota || allocate_payload(binder, tx, size)) {
+        if (kernel_current && kernel_current->record.log) {
+            uint64_t used = 0;
+            if (at == UINT64_MAX) {
+                for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
+                     i = next_transaction(binder, i + 1)) {
+                    KernelBinderTransaction *other = &binder->transactions[i];
+                    if (other->buffer_reserved && other->to == to) used += buffer_size(other);
+                }
+                record_limit(kernel_current, POOL_BINDER_MAP, used, receiver->mapped_size, size, -LINUX_ENOSPC);
+            } else if (quota) {
+                record_limit(kernel_current, POOL_BINDER_ASYNC, receiver->async_used,
+                             receiver->mapped_size / 2, charge, -LINUX_ENOSPC);
+            } else {
+                for (unsigned i = 0; i < BINDER_ARENA_BLOCKS; ++i) used += binder->payload_used[i] != 0;
+                uint64_t block = HOST_BINDER_ARENA_BLOCK;
+                record_limit(kernel_current, POOL_BINDER_ARENA, used * block, HOST_BINDER_ARENA_BYTES,
+                             (size + block - 1) / block * block, -LINUX_ENOSPC);
+            }
+        }
         trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, to, node, data->code,
                     -LINUX_ENOSPC, 0, size, receiver->mapped_size);
         if (reply) fail_pending_reply(binder, pending);
@@ -1155,7 +1204,7 @@ static void thread_exit(Instance *instance, uint32_t proc, int32_t tid) {
             --binder->procs[proc - 1].started_threads;
         *thread = (KernelBinderThread){0};
     }
-    for (unsigned i = 0; i < KERNEL_BINDER_NODES; ++i) {
+    for (unsigned i = 0; i < binder->nodes_used; ++i) {
         KernelBinderNode *node = &binder->nodes[i];
         if (node->owner == proc && node->notice_tid == tid) {
             node->notice_tid = 0;
@@ -1341,7 +1390,7 @@ static uint64_t buffer_offset(KernelBinder *binder, uint32_t proc, uint64_t size
     uint64_t hint = binder->procs[proc - 1].buffer_hint;
     for (unsigned pass = 0; pass < 2; ++pass) {
         uint64_t at = pass ? 0 : hint;
-        uint64_t limit = pass ? hint : size;
+        uint64_t limit = size; // the wraparound search can cross the hint
         while (at <= limit && length <= limit - at) {
             uint64_t next = at;
             for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
@@ -1551,7 +1600,7 @@ static void ready_work(BinderFile *file, KernelBinderEvent **event, KernelBinder
         if (candidate->proc != file->id || (candidate->tid && candidate->tid != tid)) continue;
         if (candidate->tid && candidate->sequence < thread_sequence) thread_sequence = candidate->sequence;
     }
-    for (unsigned i = 0; i < KERNEL_BINDER_NODES; ++i) {
+    for (unsigned i = next_notice(binder, 0); i < binder->nodes_used; i = next_notice(binder, i + 1)) {
         KernelBinderNode *candidate = &binder->nodes[i];
         if (candidate->owner == file->id && candidate->notice_tid == tid && candidate->notice_sequence &&
             candidate->notice_sequence < thread_sequence) thread_sequence = candidate->notice_sequence;
@@ -1586,7 +1635,7 @@ static void ready_work(BinderFile *file, KernelBinderEvent **event, KernelBinder
         }
     }
     if (*tx) *event = NULL;
-    for (unsigned i = 0; i < KERNEL_BINDER_NODES; ++i) {
+    for (unsigned i = next_notice(binder, 0); i < binder->nodes_used; i = next_notice(binder, i + 1)) {
         KernelBinderNode *candidate = &binder->nodes[i];
         if (candidate->owner != file->id || !candidate->notice_sequence ||
             (candidate->notice_tid ? candidate->notice_tid != tid : !looper)) continue;
@@ -1989,7 +2038,7 @@ static void close_endpoint(Instance *instance, uint32_t id) {
             queue_death(binder, &binder->deaths[ref->death - 1]);
         }
     }
-    for (unsigned i = 0; i < KERNEL_BINDER_NODES; ++i) {
+    for (unsigned i = 0; i < binder->nodes_used; ++i) {
         KernelBinderNode *node = &binder->nodes[i];
         if (node->owner != id) continue;
         node->owner = 0;

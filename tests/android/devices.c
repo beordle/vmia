@@ -424,6 +424,28 @@ static void binder_refs(void) {
 }
 
 
+static void binder_capacity(void) {
+    int fd = binder_open();
+    CHECK(ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) == 0);
+    binder_send(fd, BC_ENTER_LOOPER, NULL, 0);
+    static unsigned char bytes[128 * 1024 + 8];
+    struct binder_transaction_data tx = {.data_size = sizeof(bytes), .data.ptr.buffer = (uintptr_t)bytes};
+    BinderReplies replies = {0};
+    binder_send(fd, BC_TRANSACTION, &tx, sizeof(tx));
+    expect_binder_command(fd, &replies, BR_FAILED_REPLY, NULL, 0);
+    tx.flags = TF_ONE_WAY;
+    tx.data_size = 64 * 1024;
+    binder_send(fd, BC_TRANSACTION, &tx, sizeof(tx));
+    expect_binder_command(fd, &replies, BR_FAILED_REPLY, NULL, 0);
+    // Rejected submissions must leave the receiver's budget available.
+    tx.data_size = 64 * 1024 - 104;
+    binder_send(fd, BC_TRANSACTION, &tx, sizeof(tx));
+    binder_receive(fd, BR_TRANSACTION, &tx);
+    CHECK(tx.data_size == 64 * 1024 - 104);
+    binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+    CHECK(!close(fd));
+}
+
 static void binder_thread_order(void) {
     int fd = binder_open();
     CHECK(ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) == 0);
@@ -552,6 +574,7 @@ int main(int argc, char **argv) {
     ashmem();
     binder(argc > 1 && !strcmp(argv[1], "--delay-reply"));
     binder_refs();
+    binder_capacity();
     binder_thread_order();
     binder_death_order();
     if (argc > 1 && !strcmp(argv[1], "--check-trace")) binder_trace();
