@@ -233,13 +233,6 @@ static uint32_t signal_events(const KernelTask *task) {
     return atomic_load_explicit(&task->process->signal_events, memory_order_acquire);
 }
 
-static int blocker_signaled(KernelThreadBlocker *blocker) {
-    kernel_mutex_lock(&blocker->lock);
-    int signaled = blocker->signaled;
-    kernel_mutex_unlock(&blocker->lock);
-    return signaled;
-}
-
 // Whether a parked or held thread is to look again. Early is harmless (the call or the hold looks
 // and stops again); late is not.
 static int ready(KernelSchedThread *thread) {
@@ -251,7 +244,9 @@ static int ready(KernelSchedThread *thread) {
         return atomic_load_explicit(thread->hold.word, memory_order_acquire) != thread->hold.seen;
     const KernelPark *park = &task->park;
     if (park->wait_word) return atomic_load_explicit(park->word, memory_order_acquire) != park->word_seen;
-    return park->ready && blocker_signaled(&task->park.blocker) ? REC_IO : 0;
+    // Only sample the signal bit. Reset, event consumption and callbacks still use
+    // the blocker lock, and a parked task cannot destroy it while on this list.
+    return park->ready && atomic_load_explicit(&park->blocker.signaled, memory_order_acquire) ? REC_IO : 0;
 }
 
 static void stop_locked(KernelSched *sched, KernelSchedThread *thread, KernelThreadState state) {
@@ -312,8 +307,19 @@ const KernelSchedNative *kernel_sched_natives(KernelSched *sched, size_t *count)
 
 // ---- Cross-worker notifications & kicking ---------------------------------------------------------
 
+static int can_run_locked(const KernelSched *sched) {
+    return !sched->host || !sched->host->parallelism ||
+           sched->running - sched->lent < sched->host->parallelism;
+}
+
 void kernel_sched_notify(KernelSched *sched) {
     kernel_mutex_lock(&sched->lock);
+    // If all execution slots are occupied, the first returning worker rescans
+    // the wait list under this lock. Lending a slot also wakes a worker/poller.
+    if (!can_run_locked(sched)) {
+        kernel_mutex_unlock(&sched->lock);
+        return;
+    }
     wake_ready_locked(sched);
     kernel_cond_broadcast(&sched->wakeup);
     int need_poller = sched->poller_active;
@@ -385,11 +391,6 @@ void kernel_sched_lend_worker(KernelTask *task) {
     kernel_mutex_unlock(&sched->lock);
     wake_poller_if_needed(sched, polling);
     if (grow) host->ensure_workers(host->context, target);
-}
-
-static int can_run_locked(const KernelSched *sched) {
-    return !sched->host || !sched->host->parallelism ||
-           sched->running - sched->lent < sched->host->parallelism;
 }
 
 int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *deadline_ns) {
