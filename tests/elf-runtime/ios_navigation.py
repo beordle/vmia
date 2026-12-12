@@ -23,14 +23,18 @@ class Frame:
     search_visible: bool
 
 
-def capture(png, bmp):
+def decode(png, bmp):
     # sips decodes the PNG without requiring a third-party image library.
     subprocess.run(["sips", "-s", "format", "bmp", png, "--out", bmp],
                    stdout=subprocess.DEVNULL, check=True)
-    return measure(bmp.read_bytes(), png)
+    return bmp.read_bytes()
 
 
-def measure(data, name):
+def capture(png, bmp):
+    return measure(decode(png, bmp), png)
+
+
+def viewer_patch(data, name):
     if len(data) < 54:
         raise ValueError(f"{name}: incomplete BMP")
     offset, _, width, height, planes, bits, compression = struct.unpack_from("<IIiiHHI", data, 10)
@@ -44,6 +48,12 @@ def measure(data, name):
             start = offset + ((line if height < 0 else 719 - line) * width + x) * 3
             rows.extend(data[start:start + 3 * w])
         return rows
+
+    return patch
+
+
+def measure(data, name):
+    patch = viewer_patch(data, name)
 
     def ink(*region):
         return sum(v < 120 for v in patch(*region)[1::3])

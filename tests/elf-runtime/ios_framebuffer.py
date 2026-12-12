@@ -9,6 +9,8 @@ import tempfile
 import time
 import uuid
 
+from ios_navigation import decode, viewer_patch
+
 
 def build_metal(client, auto_device, *, remote=False):
     source = Path(__file__).with_name("fixtures") / "ios_metal.m"
@@ -46,6 +48,26 @@ def check_metal(vm, work, runtime, child, env, icon_first, auto_device):
     if icon_first:
         args.append("--icon-first")
     subprocess.run(args, env=env, check=True, timeout=240)
+
+
+def check_frames(screenshot, sfb):
+    # BGR samples inside the 360x720 portrait viewport, in viewer coordinates.
+    colors = [(0, 0, 255), (0, 255, 0), (255, 0, 0), (255, 255, 255), (0, 0, 0)]
+    regions = {"back": (505, 41), "icon": (512, 234), "list": (640, 371), "search": (584, 677)}
+    swaps = re.findall(r"frame #(\d+) sid=(\d+->\d+) 320x640 kr_begin=0 kr_end=0", sfb.read_text())
+    assert [int(n) for n, _ in swaps] == [1, 2, 3, 4, 5], swaps
+    assert len({sid for _, sid in swaps}) == 1, swaps
+    for frame in range(5):
+        png = Path(f"{screenshot}.{frame}.png")
+        assert png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        patch = viewer_patch(decode(png, screenshot.with_suffix(".bmp")), png)
+        for i, (region, (x, y)) in enumerate(regions.items()):
+            expected = colors[(frame + i) % len(colors)]
+            pixels = patch(x - 3, y - 3, 7, 7)
+            for j in range(0, len(pixels), 3):
+                actual = tuple(pixels[j:j + 3])
+                if any(abs(a - b) > 8 for a, b in zip(actual, expected)):
+                    raise AssertionError(f"{png.name}: {region} expected BGR {expected}, got {actual}")
 
 
 def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first=False, auto_device=False, hid_only=False):
@@ -156,11 +178,10 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
             raise
     if proc.returncode or "vmia: display: first frame " not in log:
         raise RuntimeError(f"viewer did not present a frame (exit {proc.returncode})\n{log}")
-    assert screenshot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-    screenshot.unlink()
-    assert "kr_begin=0 kr_end=0" in (data / "Library/Logs/sfb.log").read_text()
+    sfb = data / "Library/Logs/sfb.log"
+    check_frames(screenshot, sfb)
     assert not (work / "run/test-ios").exists()
-    print("iOS framebuffer: boot configuration and named client presentation passed")
+    print("iOS framebuffer: boot configuration and five named client frames passed")
     if not re.search(r"\(iOS 26\.", result.stderr):
         print("SKIP HID and remote IOSurface: test targets the iOS 26 wire format")
         return
@@ -169,15 +190,15 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
 
     # Load just the service and writer. The writer spawns a reader, then presents
     # only after that process finds the same surface and verifies every pixel.
-    sfb = data / "Library/Logs/sfb.log"
     sfb.unlink()
+    screenshot = work / "remote-frame.png"
+    env["VMIA_GUI_DUMP_PNG"] = str(screenshot)
     job = dict(Label="com.vmia.test", RunAtLoad=True,
                ProgramArguments=["/Tests/client", child["SIMULATOR_FRAMEBUFFER_FRAMEWORK"],
                                  str(screenshot), "/vmia-ios/Tests/client"])
     run_remote(vm, work, env, config, common, job, startup_timeout, present=True)
-    assert screenshot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-    assert "320x640 kr_begin=0 kr_end=0" in sfb.read_text()
-    print("iOS framebuffer: remote IOSurface shared pixels and host presentation passed")
+    check_frames(screenshot, sfb)
+    print("iOS framebuffer: remote IOSurface shared pixels and five host frames passed")
 
 
 def check_hid(vm, work, env, child, args, startup_timeout, *, settings_viewport=False):

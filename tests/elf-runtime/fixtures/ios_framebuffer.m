@@ -3,6 +3,8 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
 #include <mach/mach_time.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -10,7 +12,18 @@
 
 extern char **environ;
 
-static uint32_t pixel(int x, int y) {
+enum { frame_count = 5 };
+
+static uint32_t pixel(int x, int y, int frame) {
+    // Tag each region independently so a partially updated frame also fails.
+    static const uint32_t colors[frame_count] = {
+        0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff, 0xff000000
+    };
+    static const int centers[][2] = {{40, 36}, {46, 208}, {160, 330}, {110, 602}};
+    for (size_t i = 0; i < sizeof(centers) / sizeof(centers[0]); ++i) {
+        if (abs(x - centers[i][0]) < 8 && abs(y - centers[i][1]) < 8)
+            return colors[(frame + i) % frame_count];
+    }
     return 0xff004488U + ((x / 2) << 16) + (y / 4) * 256;
 }
 
@@ -28,7 +41,7 @@ static int check_reader(uint32_t sid) {
     for (int y = 0; y < 640; ++y) {
         const uint32_t *row = (const uint32_t *)(bytes + y * IOSurfaceGetBytesPerRow(surface));
         for (int x = 0; x < 320; ++x)
-            if (row[x] != pixel(x, y)) return 8;
+            if (row[x] != pixel(x, y, 0)) return 8;
     }
     IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
     CFRelease(surface);
@@ -69,6 +82,21 @@ static bool check_mode(void *library, uint32_t *format) {
            mode[5] == 0x42475241 && mode[6] == 1 && mode[7] == 6000;
 }
 
+// The swap callback precedes Cocoa's atomic PNG write. Consume that file
+// before reusing the surface so one capture cannot acknowledge two frames.
+static bool collect_frame(const char *path, int frame) {
+    char saved[PATH_MAX];
+    int n = snprintf(saved, sizeof(saved), "%s.%d.png", path, frame);
+    if (n < 0 || (size_t)n >= sizeof(saved)) return false;
+    for (int i = 0; i < 200; ++i) {
+        if (!rename(path, saved)) return true;
+        if (errno != ENOENT) break;
+        usleep(50000);
+    }
+    fprintf(stderr, "framebuffer: capture %d: %s\n", frame, strerror(errno));
+    return false;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 3 && !strcmp(argv[1], "read")) return check_reader((uint32_t)strtoul(argv[2], NULL, 10));
@@ -96,41 +124,39 @@ int main(int argc, char **argv) {
         NSDictionary *props = @{@"IOSurfaceWidth": @320, @"IOSurfaceHeight": @640,
                                  @"IOSurfaceBytesPerElement": @4, @"IOSurfacePixelFormat": @(format)};
         IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
-        if (!valid_layout(surface) || IOSurfaceLock(surface, 0, NULL)) return 4;
-        uint8_t *pixels = IOSurfaceGetBaseAddress(surface);
-        if (!pixels) return 4;
-        for (int y = 0; y < 640; ++y) {
-            uint32_t *row = (uint32_t *)(pixels + y * IOSurfaceGetBytesPerRow(surface));
-            for (int x = 0; x < 320; ++x) row[x] = pixel(x, y);
-        }
-        if (IOSurfaceUnlock(surface, 0, NULL)) return 4;
-        if (argc == 4) {
-            int result = run_reader(argv[3], surface);
-            if (result) return result;
-        }
+        if (!valid_layout(surface)) return 4;
         dispatch_queue_t queue = dispatch_queue_create("test.swap", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(queue, &queue_key, &queue_key, NULL);
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        __block bool completed = false;
-        uint64_t start = mach_absolute_time();
-        if (!begin(chain, start, NULL) || !add(chain, surface, CGRectZero, CGRectZero, 0, NULL, NULL)) return 5;
-        set_callback(chain, &context_tag, queue,
-                     ^(CFErrorRef error, const void *swap, uint64_t first, uint64_t last, void *context) {
-            completed = !error && swap == chain && context == &context_tag && first == start &&
-                        last >= first && dispatch_get_specific(&queue_key) == &queue_key;
-            dispatch_semaphore_signal(done);
-        });
-        if (!submit(chain, NULL)) return 5;
-        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) ||
-            !completed) return 12;
+        for (int frame = 0; frame < frame_count; ++frame) {
+            if (IOSurfaceLock(surface, 0, NULL)) return 4;
+            uint8_t *pixels = IOSurfaceGetBaseAddress(surface);
+            if (!pixels) return 4;
+            for (int y = 0; y < 640; ++y) {
+                uint32_t *row = (uint32_t *)(pixels + y * IOSurfaceGetBytesPerRow(surface));
+                for (int x = 0; x < 320; ++x) row[x] = pixel(x, y, frame);
+            }
+            if (IOSurfaceUnlock(surface, 0, NULL)) return 4;
+            if (frame == 0 && argc == 4) {
+                int result = run_reader(argv[3], surface);
+                if (result) return result;
+            }
+            __block bool completed = false;
+            uint64_t start = mach_absolute_time();
+            if (!begin(chain, start, NULL) || !add(chain, surface, CGRectZero, CGRectZero, 0, NULL, NULL)) return 5;
+            set_callback(chain, &context_tag, queue,
+                         ^(CFErrorRef error, const void *swap, uint64_t first, uint64_t last, void *context) {
+                completed = !error && swap == chain && context == &context_tag && first == start &&
+                            last >= first && dispatch_get_specific(&queue_key) == &queue_key;
+                dispatch_semaphore_signal(done);
+            });
+            if (!submit(chain, NULL)) return 5;
+            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) ||
+                !completed) return 12;
+            if (!collect_frame(argv[2], frame)) return 13;
+        }
         CFRelease(surface);
         CFRelease(chain);
-        // The Cocoa viewer atomically writes its PNG after presenting. Keep
-        // the publisher alive until then, including on a busy host.
-        for (int i = 0; i < 200; ++i) {
-            if (!access(argv[2], F_OK)) return 0;
-            usleep(50000);
-        }
-        return 13;
+        return 0;
     }
 }
