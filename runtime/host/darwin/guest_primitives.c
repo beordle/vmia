@@ -8,6 +8,7 @@
 #include "darwin_file.h"
 #include "proxy_fs.h"
 #include "abi/darwin/wire.h"
+#include "core/util/debug_options.h"
 #include "host/posix/errno_map.h"
 
 #include <errno.h>
@@ -451,17 +452,43 @@ static int host_file_volume(const GuestFdResource *file, DarwinFileVolume *volum
     return 0;
 }
 
-static int host_display_service_lookup(enum DarwinDisplayService service, uint32_t *endpoint) {
-    const char *name = darwin_display_service_name(service);
-    if (!name) return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
+// Route A (macOS host-bridge) external Mach service allowlist.
+// Lives exclusively in host/darwin/; core/ only routes generic DARWIN_PORT_SERVICE endpoints.
+static int host_service_flags_for(const char *name, uint32_t *flags) {
+    if (!name) return 0;
+    if (!strcmp(name, "com.apple.windowserver.active") ||
+        !strcmp(name, "com.apple.windowserver") ||
+        !strcmp(name, "com.apple.CARenderServer")) {
+        *flags = DARWIN_SERVICE_FLAG_WRITABLE_MEM | DARWIN_SERVICE_FLAG_GRAPHICS;
+        return 1;
+    }
+    if (!strcmp(name, "com.apple.system.notification_center")) {
+        *flags = DARWIN_SERVICE_FLAG_NONE;
+        return 1;
+    }
+    return 0;
+}
+
+static int host_service_lookup(const char *name, uint32_t *endpoint, uint32_t *flags) {
+    uint32_t svc_flags = 0;
+    if (!host_service_flags_for(name, &svc_flags)) return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
     mach_port_t port = MACH_PORT_NULL;
     kern_return_t result = bootstrap_look_up(bootstrap_port, name, &port);
-    const char *trace = getenv("ELFRUN_TRACE");
-    if (trace && !strcmp(trace, "1")) fprintf(stderr, "elfrun host bootstrap %s -> %d\n", name, result);
+    if (debug_option("darwin-service-trace") || (getenv("ELFRUN_TRACE") && !strcmp(getenv("ELFRUN_TRACE"), "1")))
+        fprintf(stderr, "vmia darwin-service lookup %s -> kr=%d port=0x%x\n", name, result, (unsigned)port);
     if (result != KERN_SUCCESS) return result;
     if (!MACH_PORT_VALID(port)) return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
     *endpoint = port;
+    *flags = svc_flags;
     return 0;
+}
+
+static int host_service_has_graphics(void) {
+    mach_port_t port = MACH_PORT_NULL;
+    kern_return_t result = bootstrap_look_up(bootstrap_port, "com.apple.windowserver.active", &port);
+    if (result != KERN_SUCCESS || !MACH_PORT_VALID(port)) return 0;
+    mach_port_deallocate(mach_task_self(), port);
+    return 1;
 }
 
 static void host_service_release(uint32_t endpoint) {
@@ -473,9 +500,11 @@ extern mach_msg_return_t mach_msg2_internal(void *data, uint64_t option64, uint6
                                             uint64_t desc_count_and_rcv_name, uint64_t rcv_size_and_priority,
                                             uint64_t timeout);
 
-static int host_display_exchange(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity,
+static int host_service_exchange(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity,
                                  uint32_t options) {
     mach_msg_header_t *header = message;
+    uint32_t req_id = (uint32_t)header->msgh_id;
+    int trace = debug_option("darwin-service-trace") != NULL;
     mach_port_t reply = MACH_PORT_NULL;
     mach_port_options_t allocation = {.flags = MPO_REPLY_PORT};
     kern_return_t result;
@@ -490,7 +519,7 @@ static int host_display_exchange(uint32_t endpoint, void *message, uint32_t sent
     header->msgh_remote_port = endpoint;
     header->msgh_local_port = reply;
     header->msgh_voucher_port = MACH_PORT_NULL;
-    if (header->msgh_id >= 2800 && header->msgh_id < 2900) {
+    if (req_id >= 2800 && req_id < 2900) {
         uint32_t desc_count = 0;
         if ((bits & MACH_MSGH_BITS_COMPLEX) && sent >= sizeof(mach_msg_header_t) + sizeof(uint32_t))
             memcpy(&desc_count, (const uint8_t *)message + sizeof(mach_msg_header_t), sizeof(desc_count));
@@ -499,24 +528,38 @@ static int host_display_exchange(uint32_t endpoint, void *message, uint32_t sent
         result = mach_msg2_internal(header, opt64,
                                     ((uint64_t)sent << 32) | bits,
                                     ((uint64_t)reply << 32) | endpoint,
-                                    ((uint64_t)(uint32_t)header->msgh_id << 32),
+                                    ((uint64_t)req_id << 32),
                                     ((uint64_t)reply << 32) | desc_count,
                                     (uint64_t)capacity,
                                     1000);
         if (capacity) mach_port_destruct(mach_task_self(), reply, 0, 0);
         if (!result) header->msgh_local_port = MACH_PORT_NULL;
+        if (trace)
+            fprintf(stderr, "vmia darwin-service rpc ep=0x%x id=0x%x(%u) sent=%u -> kr=%d rep_id=0x%x rep_sz=%u\n",
+                    endpoint, req_id, req_id, sent, result, !result && capacity ? (unsigned)header->msgh_id : 0u,
+                    !result && capacity ? (unsigned)header->msgh_size : 0u);
         return result;
     }
-    if (!capacity) return mach_msg(header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sent, 0, 0, 1000, MACH_PORT_NULL);
+    if (!capacity) {
+        result = mach_msg(header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sent, 0, 0, 1000, MACH_PORT_NULL);
+        if (trace)
+            fprintf(stderr, "vmia darwin-service send ep=0x%x id=0x%x(%u) sent=%u -> kr=%d\n",
+                    endpoint, req_id, req_id, sent, result);
+        return result;
+    }
     mach_msg_option_t trailer = options & MACH_RCV_TRAILER_MASK;
     result = mach_msg(header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT | trailer,
                       sent, capacity, reply, 1000, MACH_PORT_NULL);
     mach_port_destruct(mach_task_self(), reply, 0, 0);
     if (!result) header->msgh_local_port = MACH_PORT_NULL;
+    if (trace)
+        fprintf(stderr, "vmia darwin-service rpc ep=0x%x id=0x%x(%u) sent=%u -> kr=%d rep_id=0x%x rep_sz=%u\n",
+                endpoint, req_id, req_id, sent, result, !result ? (unsigned)header->msgh_id : 0u,
+                !result ? (unsigned)header->msgh_size : 0u);
     return result;
 }
 
-static void host_display_discard(void *message) {
+static void host_service_discard(void *message) {
     mach_msg_destroy(message);
 }
 
@@ -540,14 +583,14 @@ static void display_receive(void *context) {
     free(header);
 }
 
-static void display_receiver_cancelled(void *context) {
+static void service_receiver_cancelled(void *context) {
     DisplayReceiver *receiver = context;
     mach_port_destruct(mach_task_self(), receiver->endpoint, 0, 0);
     dispatch_release(receiver->source);
     free(receiver);
 }
 
-static int host_display_receiver_adopt(uint32_t name, uint32_t endpoint, uintptr_t *handle) {
+static int host_service_receiver_adopt(uint32_t name, uint32_t endpoint, uintptr_t *handle) {
     DisplayReceiver *receiver = calloc(1, sizeof(*receiver));
     if (!receiver) return KERN_RESOURCE_SHORTAGE;
     receiver->endpoint = endpoint;
@@ -560,22 +603,22 @@ static int host_display_receiver_adopt(uint32_t name, uint32_t endpoint, uintptr
     receiver->guest_name = name;
     dispatch_set_context(receiver->source, receiver);
     dispatch_source_set_event_handler_f(receiver->source, display_receive);
-    dispatch_source_set_cancel_handler_f(receiver->source, display_receiver_cancelled);
+    dispatch_source_set_cancel_handler_f(receiver->source, service_receiver_cancelled);
     *handle = (uintptr_t)receiver;
     dispatch_activate(receiver->source);
     return KERN_SUCCESS;
 }
 
-static int host_display_receiver_open(uint32_t name, uint32_t *endpoint, uintptr_t *handle) {
+static int host_service_receiver_open(uint32_t name, uint32_t *endpoint, uintptr_t *handle) {
     mach_port_options_t allocation = {0};
     kern_return_t result = mach_port_construct(mach_task_self(), &allocation, 0, endpoint);
     if (result) return result;
-    result = host_display_receiver_adopt(name, *endpoint, handle);
+    result = host_service_receiver_adopt(name, *endpoint, handle);
     if (result) mach_port_destruct(mach_task_self(), *endpoint, 0, 0);
     return result;
 }
 
-static void host_display_receiver_close(uintptr_t handle) {
+static void host_service_receiver_close(uintptr_t handle) {
     DisplayReceiver *receiver = (DisplayReceiver *)handle;
     dispatch_source_cancel(receiver->source);
 }
@@ -596,40 +639,6 @@ static int host_map_memory_entry(uint32_t endpoint, uint64_t address, uint64_t s
         done += piece;
     }
     return KERN_SUCCESS;
-}
-
-static int host_windowserver_connect(uint32_t server, uint32_t *endpoint) {
-    mach_port_t local = MACH_PORT_NULL;
-    mach_port_options_t options = {.flags = MPO_REPLY_PORT};
-    kern_return_t result = mach_port_construct(mach_task_self(), &options, 0, &local);
-    if (result) return result;
-    struct {
-        mach_msg_header_t header;
-        mach_msg_body_t body;
-        mach_msg_port_descriptor_t connection;
-        mach_msg_max_trailer_t trailer;
-    } reply = {
-        .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
-                   .msgh_size = sizeof(mach_msg_header_t), .msgh_remote_port = server, .msgh_local_port = local,
-                   .msgh_id = DARWIN_WINDOWSERVER_CONNECT},
-    };
-    result = mach_msg(&reply.header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT,
-                      sizeof(reply.header), sizeof(reply), local, 1000, MACH_PORT_NULL);
-    if (result == MACH_MSG_SUCCESS) {
-        if (reply.header.msgh_id == DARWIN_WINDOWSERVER_CONNECT + 100 &&
-            (reply.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
-            reply.header.msgh_size == offsetof(__typeof__(reply), trailer) &&
-            reply.body.msgh_descriptor_count == 1 && reply.connection.type == MACH_MSG_PORT_DESCRIPTOR &&
-            reply.connection.disposition == MACH_MSG_TYPE_PORT_SEND && MACH_PORT_VALID(reply.connection.name)) {
-            *endpoint = reply.connection.name;
-            reply.connection.name = MACH_PORT_NULL;
-        } else {
-            result = DARWIN_KERN_NOT_SUPPORTED;
-        }
-        mach_msg_destroy(&reply.header);
-    }
-    mach_port_destruct(mach_task_self(), local, 0, 0);
-    return result;
 }
 
 static void coalition_write_notice(uint64_t id, uint64_t threshold_bytes) {
@@ -678,13 +687,13 @@ const DarwinHost darwin_guest_primitives = {
     .map_shared_object = darwin_guest_map_shared_object,
     .unlock_before_wait = darwin_guest_unlock_for_wait,
     .lock_after_wait = darwin_guest_lock_after_wait,
-    .display_service_lookup = host_display_service_lookup,
-    .windowserver_connect = host_windowserver_connect,
-    .display_exchange = host_display_exchange,
-    .display_discard = host_display_discard,
-    .display_receiver_open = host_display_receiver_open,
-    .display_receiver_adopt = host_display_receiver_adopt,
-    .display_receiver_close = host_display_receiver_close,
+    .service_lookup = host_service_lookup,
+    .service_has_graphics = host_service_has_graphics,
+    .service_exchange = host_service_exchange,
+    .service_discard = host_service_discard,
+    .service_receiver_open = host_service_receiver_open,
+    .service_receiver_adopt = host_service_receiver_adopt,
+    .service_receiver_close = host_service_receiver_close,
     .map_memory_entry = host_map_memory_entry,
     .reserve_guard_at = host_reserve_guard_at,
     .release_guard_at = host_release_guard_at,

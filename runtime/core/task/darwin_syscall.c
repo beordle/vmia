@@ -1286,7 +1286,7 @@ static int darwin_set_effective_id(KernelTask *task, KernelIdType type, uint32_t
     return 0;
 }
 
-static int darwin_display_bridge_allowed(const KernelTask *task) {
+static int darwin_external_service_allowed(const KernelTask *task) {
     return !kernel_ptable_darwin_external_root(kernel_cred_table(task->process));
 }
 
@@ -1295,14 +1295,12 @@ static DarwinAuditInfo darwin_audit_query(KernelTask *task, const DarwinHost *da
     DarwinAbiState *state = &task->process->darwin;
     DarwinAuditInfo info = darwin_audit_info(task);
     if (!state->audit_graphics) {
-        uint32_t endpoint = 0;
         state->audit_graphics = HEADLESS;
         if (kernel_ptable_darwin_external_root(kernel_cred_table(task->process)) &&
             (getenv("ELFRUN_GRAPHICS") || getenv("ELFRUN_LAUNCHD_PLIST"))) {
             state->audit_graphics = GRAPHICS;
-        } else if (darwin_display_bridge_allowed(task) && darwin->display_service_lookup && darwin->service_release &&
-            !darwin->display_service_lookup(DARWIN_DISPLAY_WINDOWSERVER_ACTIVE, &endpoint) && endpoint) {
-            darwin->service_release(endpoint);
+        } else if (darwin_external_service_allowed(task) && darwin->service_has_graphics &&
+                   darwin->service_has_graphics()) {
             state->audit_graphics = GRAPHICS;
         }
     }
@@ -1590,8 +1588,8 @@ typedef struct DarwinMachWait {
 static void darwin_mach_forget_unreferenced(DarwinAbiState *state, DarwinPort *port);
 static int darwin_mach_descriptor_count(const void *body, size_t size, uint32_t *count);
 
-static int darwin_display_reply(KernelTask *task, const DarwinHost *darwin,
-                                enum DarwinDisplayService service, unsigned char *native, uint32_t local,
+static int darwin_service_reply(KernelTask *task, const DarwinHost *darwin,
+                                uint32_t service_flags, unsigned char *native, uint32_t local,
                                 uint64_t address, uint32_t capacity);
 
 static void darwin_mach_release_objects(DarwinAbiState *state, const KernelChannelObjects *objects) {
@@ -1610,7 +1608,7 @@ static void darwin_mach_pop(DarwinAbiState *state, const DarwinHost *darwin, Dar
     if (port->channel_owner) state->mach_poll_dirty = 1;
     darwin_mach_release_objects(state, &packet->objects);
     if (packet->forwarded) {
-        darwin->display_discard(packet->forwarded);
+        if (darwin->service_discard) darwin->service_discard(packet->forwarded);
         free(packet->forwarded);
     }
     free(packet);
@@ -1743,7 +1741,7 @@ static void darwin_mach_drain_channel_send_once(DarwinAbiState *state, uint32_t 
 static void darwin_kevent_wake_all(DarwinAbiState *state, int kq);
 
 static void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, DarwinPort *port) {
-    if (port->receiver && darwin->display_receiver_close) darwin->display_receiver_close(port->receiver);
+    if (port->receiver && darwin->service_receiver_close) darwin->service_receiver_close(port->receiver);
     while (port->messages) darwin_mach_discard_packet(state, darwin, port);
     if (port->channel_owner && state->channels && port->channel_owner == state->channels->table->self) {
         darwin_mach_drain_channel_send_once(state, port->channel);
@@ -2138,7 +2136,7 @@ int kernel_darwin_receive_message(KernelTask *task, const DarwinHost *darwin,
         return MACH_RECEIVE_TOO_LARGE;
     }
     if (packet->forwarded) {
-        int result = darwin_display_reply(task, darwin, port->service, packet->forwarded,
+        int result = darwin_service_reply(task, darwin, port->service_flags, packet->forwarded,
                                           port->name, address, capacity);
         if (!result) ++port->sequence;
         darwin_mach_pop(&task->process->darwin, darwin, port);
@@ -5014,12 +5012,12 @@ static int64_t darwin_proc_info(KernelTask *task, const uint64_t args[6]) {
     return error ? error : (int64_t)size;
 }
 
-// Give the VMIA port table ownership of a host send right. Guest references share that right.
+// Give the VMIA port table ownership of an external service send right. Guest references share it.
 static DarwinPort *darwin_import_service(DarwinAbiState *state, const DarwinHost *darwin,
-                                         enum DarwinDisplayService service, uint32_t endpoint) {
+                                         uint32_t service_flags, uint32_t endpoint) {
     for (size_t i = 0; i < state->port_slots; ++i) {
         DarwinPort *port = darwin_port_at(state, i);
-        if (port->kind != DARWIN_PORT_SERVICE || port->endpoint != endpoint || port->service != service)
+        if (port->kind != DARWIN_PORT_SERVICE || port->endpoint != endpoint || port->service_flags != service_flags)
             continue;
         darwin->service_release(endpoint);
         return port->send_refs < UINT16_MAX ? port : NULL;
@@ -5031,7 +5029,7 @@ static DarwinPort *darwin_import_service(DarwinAbiState *state, const DarwinHost
     }
     DarwinPort *port = darwin_port(state, name);
     port->kind = DARWIN_PORT_SERVICE;
-    port->service = service;
+    port->service_flags = service_flags;
     port->endpoint = endpoint;
     return port;
 }
@@ -5052,9 +5050,8 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
     unsigned char message[DARWIN_BOOTSTRAP_MESSAGE_MAX];
     if (sent > sizeof(message)) return DARWIN_KERN_INVALID_ARGUMENT;
     if (guest_copy_in(memory, address, message, sent)) return DARWIN_KERN_INVALID_ADDRESS;
-    enum DarwinDisplayService service;
     const char *name;
-    if (!darwin_bootstrap_lookup_request(message, sent, DARWIN_BOOTSTRAP, &name, &service))
+    if (!darwin_bootstrap_lookup_request(message, sent, DARWIN_BOOTSTRAP, &name))
         return DARWIN_KERN_NOT_SUPPORTED;
 
     KernelProcessTable *table = kernel_cred_table(task->process);
@@ -5062,14 +5059,14 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
     int decision = kernel_ptable_check_darwin_sandbox(table, task->process->pid, (int32_t)pid, -1,
                                                      DARWIN_SANDBOX_MACH_LOOKUP,
                                                      DARWIN_SANDBOX_NAME_GLOBAL, name, NULL);
-    uint32_t endpoint = 0;
+    uint32_t endpoint = 0, service_flags = 0;
     int status = DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
     if (decision && decision != -LINUX_ENOSYS) status = DARWIN_BOOTSTRAP_NOT_PRIVILEGED;
-    else if (service && darwin_display_bridge_allowed(task) && darwin->display_service_lookup && darwin->service_release)
-        status = darwin->display_service_lookup(service, &endpoint);
+    else if (darwin_external_service_allowed(task) && darwin->service_lookup && darwin->service_release)
+        status = darwin->service_lookup(name, &endpoint, &service_flags);
     DarwinPort *port = NULL;
     if (!status) {
-        port = darwin_import_service(state, darwin, service, endpoint);
+        port = darwin_import_service(state, darwin, service_flags, endpoint);
         if (!port) return DARWIN_KERN_NO_SPACE;
     }
     uint32_t version = darwin_process_version(table, task->process->pid);
@@ -5079,22 +5076,6 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
                  guest_copy_out(memory, address, message, size) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
     if (!result) ++reply->sequence;
     if (port) darwin_finish_import(port, darwin, result);
-    return result;
-}
-
-static int darwin_windowserver_connect(KernelTask *task, const DarwinHost *darwin, uint64_t address,
-                                       const DarwinPort *server, uint32_t local, uint32_t sent, uint32_t capacity) {
-    if (sent != sizeof(DarwinMachHeader) || capacity < sizeof(DarwinMachPortReply))
-        return DARWIN_KERN_INVALID_ARGUMENT;
-    if (!darwin->windowserver_connect || !darwin->service_release) return DARWIN_KERN_NOT_SUPPORTED;
-    uint32_t endpoint = 0;
-    int result = darwin->windowserver_connect(server->endpoint, &endpoint);
-    if (result) return result;
-    DarwinPort *port = darwin_import_service(&task->process->darwin, darwin,
-                                             DARWIN_DISPLAY_WINDOWSERVER_CONNECTION, endpoint);
-    if (!port) return DARWIN_KERN_NO_SPACE;
-    result = darwin_port_reply(task->process->memory, address, local, port->name, DARWIN_WINDOWSERVER_CONNECT + 100);
-    darwin_finish_import(port, darwin, result);
     return result;
 }
 
@@ -5662,7 +5643,7 @@ static int darwin_memory_entry_rpc(KernelTask *task, const DarwinHost *darwin,
     }
     if (!darwin->map_memory_entry) return DARWIN_KERN_NOT_SUPPORTED;
     if (!entry || !entry->send_refs || entry->kind != DARWIN_PORT_SERVICE) return MACH_SEND_INVALID_RIGHT;
-    const uint32_t allowed = entry->service == DARWIN_DISPLAY_WINDOWSERVER_CONNECTION ? DARWIN_PROT_DEFAULT : 1u;
+    const uint32_t allowed = (entry->service_flags & DARWIN_SERVICE_FLAG_WRITABLE_MEM) ? DARWIN_PROT_DEFAULT : 1u;
     if (!request.size || request.size > 64 * 1024 * 1024 || request.mask ||
         request.flags != DARWIN_VM_FLAGS_ANYWHERE || request.copy || (request.maximum & ~allowed) ||
         (request.protection & ~request.maximum) ||
@@ -5912,8 +5893,8 @@ static int darwin_remap_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t
     return DARWIN_KERN_INVALID_ADDRESS;
 }
 
-static int darwin_display_reply(KernelTask *task, const DarwinHost *darwin,
-                                enum DarwinDisplayService service, unsigned char *native, uint32_t local,
+static int darwin_service_reply(KernelTask *task, const DarwinHost *darwin,
+                                uint32_t service_flags, unsigned char *native, uint32_t local,
                                 uint64_t address, uint32_t capacity) {
     DarwinMachHeader header;
     memcpy(&header, native, sizeof(header));
@@ -5957,22 +5938,22 @@ static int darwin_display_reply(KernelTask *task, const DarwinHost *darwin,
                 DarwinMachPortDescriptor descriptor;
                 memcpy(&descriptor, native + offset, sizeof(descriptor));
                 if (descriptor.name && descriptor.disposition == MACH_MOVE_SEND) {
-                    DarwinPort *port = darwin_import_service(&task->process->darwin, darwin, service, descriptor.name);
+                    DarwinPort *port = darwin_import_service(&task->process->darwin, darwin, service_flags, descriptor.name);
                     memset(native + offset, 0, sizeof(descriptor.name));
                     if (!port) { result = DARWIN_KERN_NO_SPACE; break; }
                     ++port->send_refs;
                     imported[imports].name = port->name;
                     imported[imports++].right = 0;
                     descriptor.name = port->name;
-                } else if (descriptor.name && descriptor.disposition == MACH_MOVE_RECEIVE && darwin->display_receiver_adopt) {
+                } else if (descriptor.name && descriptor.disposition == MACH_MOVE_RECEIVE && darwin->service_receiver_adopt) {
                     DarwinAbiState *state = &task->process->darwin;
                     uint32_t name = darwin_receive_port(state, 0, 16, 0);
                     if (!name) { result = DARWIN_KERN_NO_SPACE; break; }
                     DarwinPort *port = darwin_port(state, name);
-                    result = darwin->display_receiver_adopt(name, descriptor.name, &port->receiver);
+                    result = darwin->service_receiver_adopt(name, descriptor.name, &port->receiver);
                     if (result) { *port = (DarwinPort){0}; break; }
                     port->endpoint = descriptor.name;
-                    port->service = service;
+                    port->service_flags = service_flags;
                     memset(native + offset, 0, sizeof(descriptor.name));
                     imported[imports].name = name;
                     imported[imports++].right = 1;
@@ -6035,7 +6016,7 @@ typedef struct {
     uint32_t guest_size;
 } DarwinDisplayCopy;
 
-static int darwin_display_descriptors(KernelTask *task, const DarwinHost *darwin, enum DarwinDisplayService service,
+static int darwin_service_descriptors(KernelTask *task, const DarwinHost *darwin, uint32_t service_flags,
                                       unsigned char *message, uint32_t sent, DarwinDisplayCopy copies[16]) {
     DarwinAbiState *state = &task->process->darwin;
     size_t offset = sizeof(DarwinMachHeader);
@@ -6079,13 +6060,13 @@ static int darwin_display_descriptors(KernelTask *task, const DarwinHost *darwin
             if (!port) return MACH_SEND_INVALID_RIGHT;
             if (port->kind == DARWIN_PORT_SERVICE && port->send_refs && descriptor.disposition == MACH_COPY_SEND) {
                 descriptor.name = port->endpoint;
-            } else if (port->kind == DARWIN_PORT_RECEIVE && darwin->display_receiver_open &&
+            } else if (port->kind == DARWIN_PORT_RECEIVE && darwin->service_receiver_open &&
                        (descriptor.disposition == MACH_MAKE_SEND ||
                         (descriptor.disposition == MACH_COPY_SEND && port->send_refs))) {
                 if (!port->receiver) {
-                    int result = darwin->display_receiver_open(port->name, &port->endpoint, &port->receiver);
+                    int result = darwin->service_receiver_open(port->name, &port->endpoint, &port->receiver);
                     if (result) return result;
-                    port->service = service;
+                    port->service_flags = service_flags;
                 }
                 descriptor.name = port->endpoint;
                 descriptor.disposition = MACH_MAKE_SEND;
@@ -6133,10 +6114,10 @@ static uint64_t darwin_remap_host_pointer(KernelTask *task, const DarwinHost *da
     return (uint64_t)target + (host_addr - region_base);
 }
 
-static int darwin_display_rpc(KernelTask *task, const DarwinHost *darwin,
+static int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin,
                               DarwinPort *server, DarwinPort *reply, uint64_t address, uint32_t sent,
                               uint32_t capacity, uint32_t bits, uint32_t options, uint32_t id) {
-    if (!darwin->display_exchange || !darwin->display_discard || !darwin->service_release ||
+    if (!darwin->service_exchange || !darwin->service_discard || !darwin->service_release ||
         sent < sizeof(DarwinMachHeader) || sent > MACH_MESSAGE_MAX ||
         (bits & 255) != MACH_COPY_SEND || ((bits >> 8) & 255) != (reply ? 21u : 0u)) return DARWIN_KERN_NOT_SUPPORTED;
     unsigned char *native = calloc(1, MACH_MESSAGE_MAX + 128);
@@ -6144,7 +6125,7 @@ static int darwin_display_rpc(KernelTask *task, const DarwinHost *darwin,
     DarwinDisplayCopy copies[16] = {0};
     int result = guest_copy_in(task->process->memory, address, native, sent) ? MACH_SEND_INVALID_DATA : 0;
     if (!result && bits & 0x80000000u)
-        result = darwin_display_descriptors(task, darwin, server->service, native, sent, copies);
+        result = darwin_service_descriptors(task, darwin, server->service_flags, native, sent, copies);
     uint64_t ool_out_guest = 0, ool_out_size = 0;
     if (!result && id == 2865 && sent >= 40 && !(bits & 0x80000000u)) {
         GuestMemory *memory = task->process->memory;
@@ -6207,10 +6188,10 @@ static int darwin_display_rpc(KernelTask *task, const DarwinHost *darwin,
         DarwinMachHeader header = {.bits = bits, .size = sent, .id = (int32_t)id};
         memcpy(native, &header, sizeof(header));
         uint32_t endpoint = server->endpoint;
-        uint32_t service = server->service;
+        uint32_t service_flags = server->service_flags;
         uint32_t reply_name = reply ? reply->name : 0;
         kernel_darwin_wait_unlock(task, darwin);
-        result = darwin->display_exchange(endpoint, native, sent, reply_name ? MACH_MESSAGE_MAX + 128 : 0, options);
+        result = darwin->service_exchange(endpoint, native, sent, reply_name ? MACH_MESSAGE_MAX + 128 : 0, options);
         kernel_darwin_wait_lock(task, darwin);
         // A receive-side error can follow a successful send. In both cases the sender
         // transferred ownership of any guest ranges marked for deallocation.
@@ -6289,8 +6270,8 @@ static int darwin_display_rpc(KernelTask *task, const DarwinHost *darwin,
                     }
                 }
             }
-            result = darwin_display_reply(task, darwin, service, native, reply_name, address, capacity);
-            darwin->display_discard(native);
+            result = darwin_service_reply(task, darwin, service_flags, native, reply_name, address, capacity);
+            darwin->service_discard(native);
             if (!result) {
                 DarwinPort *rp = darwin_port(&task->process->darwin, reply_name);
                 if (rp) ++rp->sequence;
@@ -6815,7 +6796,7 @@ static int darwin_iokit_port_reply(KernelTask *task, const DarwinHost *darwin, u
         DarwinPort *port = darwin_port(state, name);
         port->kind = DARWIN_PORT_SERVICE;
         port->endpoint = endpoint;
-        port->service = DARWIN_DISPLAY_WINDOWSERVER;
+        port->service_flags = DARWIN_SERVICE_FLAG_NONE;
         port->iokit_object = IO_ACCELERATOR;
         int result = darwin_port_reply(task->process->memory, address, header.local_port, port->name, header.id);
         if (!result) ++port->send_refs;
@@ -6864,7 +6845,7 @@ static uint32_t darwin_iokit_import_port(DarwinAbiState *state, const DarwinHost
         DarwinPort *port = darwin_port(state, name);
         port->kind = DARWIN_PORT_SERVICE;
         port->endpoint = endpoint;
-        port->service = DARWIN_DISPLAY_WINDOWSERVER;
+        port->service_flags = DARWIN_SERVICE_FLAG_NONE;
         port->iokit_object = IO_ACCELERATOR;
         port->send_refs = 1;
         return name;
@@ -8856,7 +8837,7 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         return darwin_mach_receive_wait(task, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
     }
     if ((options & 3) == MACH_SEND && server && server->kind == DARWIN_PORT_SERVICE && server->send_refs)
-        return darwin_display_rpc(task, darwin, server, NULL, send_address, sent, 0, bits, options, id);
+        return darwin_service_rpc(task, darwin, server, NULL, send_address, sent, 0, bits, options, id);
     DarwinPort *reply = darwin_port(state, local);
     if ((args[1] & 3) != 3 || !reply || reply->kind != DARWIN_PORT_RECEIVE || local != receive)
         return DARWIN_KERN_NOT_SUPPORTED;
@@ -8884,14 +8865,8 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         }
         return DARWIN_KERN_SUCCESS;
     }
-    if (id == DARWIN_WINDOWSERVER_CONNECT && !vector && !(uint32_t)args[5]) {
-        const DarwinPort *server = darwin_port(state, destination);
-        if (server && server->kind == DARWIN_PORT_SERVICE && server->service == DARWIN_DISPLAY_WINDOWSERVER_ACTIVE &&
-            server->send_refs)
-            return darwin_windowserver_connect(task, darwin, args[0], server, local, sent, capacity);
-    }
     if (server && server->kind == DARWIN_PORT_SERVICE && server->send_refs && send_address == receive_address)
-        return darwin_display_rpc(task, darwin, server, reply, send_address, sent, capacity, bits, options, id);
+        return darwin_service_rpc(task, darwin, server, reply, send_address, sent, capacity, bits, options, id);
     if (vector) return DARWIN_KERN_NOT_SUPPORTED;
     if (server && server->kind == DARWIN_PORT_IOKIT && server->send_refs)
         return darwin_iokit_rpc(task, darwin, server, args[0], local, id, sent, capacity);
@@ -12931,7 +12906,7 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
         snapshot_put_u32(out, p->timer);
         snapshot_put_u64(out, p->timer_expiration);
         snapshot_put_u64(out, (uint64_t)p->timer_deadline);
-        snapshot_put_u32(out, (uint32_t)p->service);
+        snapshot_put_u32(out, p->service_flags);
         snapshot_put_u16(out, p->iokit_object);
         snapshot_put_u32(out, p->iokit_matches);
         snapshot_put_u32(out, p->iokit_remaining);
@@ -13085,7 +13060,7 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
         p->timer = snapshot_get_u32(in);
         p->timer_expiration = snapshot_get_u64(in);
         p->timer_deadline = (int64_t)snapshot_get_u64(in);
-        p->service = (enum DarwinDisplayService)snapshot_get_u32(in);
+        p->service_flags = snapshot_get_u32(in);
         p->iokit_object = snapshot_get_u16(in);
         if (version >= 2) {
             p->iokit_matches = snapshot_get_u32(in);

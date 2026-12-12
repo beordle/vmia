@@ -22,25 +22,8 @@ static uint64_t read_u64(const unsigned char *data) {
 
 static size_t aligned(size_t size) { return (size + 3) & ~(size_t)3; }
 
-const char *darwin_display_service_name(enum DarwinDisplayService service) {
-    switch (service) {
-    case DARWIN_DISPLAY_WINDOWSERVER_ACTIVE: return "com.apple.windowserver.active";
-    case DARWIN_DISPLAY_WINDOWSERVER: return "com.apple.windowserver";
-    case DARWIN_DISPLAY_CA_RENDER_SERVER: return "com.apple.CARenderServer";
-    case DARWIN_DISPLAY_NOTIFICATION: return "com.apple.system.notification_center";
-    default: return NULL;
-    }
-}
-
-static enum DarwinDisplayService display_service(const char *name) {
-    for (int service = DARWIN_DISPLAY_WINDOWSERVER_ACTIVE; service <= DARWIN_DISPLAY_NOTIFICATION; ++service)
-        if (!strcmp(name, darwin_display_service_name((enum DarwinDisplayService)service)))
-            return (enum DarwinDisplayService)service;
-    return DARWIN_DISPLAY_NONE;
-}
-
 int darwin_bootstrap_lookup_request(const void *message, size_t size,
-                                    uint32_t bootstrap, const char **name, enum DarwinDisplayService *service) {
+                                    uint32_t bootstrap, const char **name) {
     enum { COMPLEX_PREFIX = 40, XPC_PREFIX = 20 };
     const unsigned char *data = message;
     if (size < COMPLEX_PREFIX + XPC_PREFIX || size > DARWIN_BOOTSTRAP_MESSAGE_MAX) return 0;
@@ -72,7 +55,6 @@ int darwin_bootstrap_lookup_request(const void *message, size_t size,
             if (!length || length > 128 || aligned(length) > xpc_size - pos ||
                 memchr(xpc + pos, 0, length) != xpc + pos + length - 1) return 0;
             *name = (const char *)xpc + pos;
-            *service = display_service(*name);
             have_name = 1;
             pos += aligned(length);
         } else if (type == XPC_MACH_SEND && !strcmp(key, "domain-port")) {

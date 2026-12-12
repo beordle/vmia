@@ -74,6 +74,7 @@
 const DebugOptionInfo fixed_native_debug_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when a process ends"},
     {"shadow-trace", NULL, "report what the engine translates"},
+    {"darwin-service-trace", NULL, "trace external Darwin Mach service lookups and RPCs"},
     {"shadow-share", NULL, "with --debug window, an experiment: the instance's engines share their translations"},
     {"shadow-unchecked", NULL, "check no page of translated code against the guest's writes"},
     {"seccomp-trace", NULL, "report each system call a seccomp filter of the guest's blocks"},
