@@ -420,6 +420,17 @@ IOMedia 的 UUID 使用同一个标识。其余卷沿用各自的设备标识。
 完整来宾的存储检查支持 `--disk-description` 和更严格的 `--volume`，后者还要求
 挂载路径、卷类型和卷 UUID，详见 `runtime/DARWIN_HANDOFF.md`。
 
+虚拟 `IOResources` 发布 `com_apple_filesystems_lifs`，其客户端类为 `AppleLIFSUserClient`。
+连接沿用 IOKit 的打开检查。默认域通过结构方法 1 选择，输入为 40 字节，域名为空。
+随后 `IOConnectSetNotificationPort` 将本任务的接收端口登记在该连接上。
+各连接独立，只有回复成功才更新状态，关闭时清除。未实现命名域、向用户态文件系统
+发起挂载请求或传递块设备。根卷仍由来宾 VFS 提供。没有借用宿主 LiveFS 连接。
+
+注册表用完了 32 位掩码的最后一位。快照编解码交换 LiveFS 服务与 IOSurface 客户端的
+内部编号，保留旧的 IOSurface 编号及其余现有编号。连接状态与迭代器复用相同的两字存储。
+检查 I 的 IOKit 子进程检查服务父级、注册顺序、请求长度和连接隔离。
+原生对照只读取注册表，端口注册仅在虚拟设备上测试，未验证旧快照的完整启动恢复。
+
 Darwin 的 `getfsstat` 先列出显式挂载，再通过来宾 VFS 枚举 `/System/Volumes` 下的
 直接子目录。只有根挂载内、具有独立设备号的可见目录才补入表中。忽略符号链接、白化项、
 已列出的设备和其他显式挂载。这样 DesktopServices 通过目录和挂载表得到同一个卷。

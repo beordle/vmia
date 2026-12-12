@@ -32,7 +32,8 @@ def spawned_service(log, prefix, process):
 def check_service_exits(log, uid):
     # The caller supplies a fresh upper. A restart can create a new dynamic
     # label with runs=1, so also check the earlier service's exit reason.
-    service = (r"system/com\.apple\.(?:opendirectoryd|WindowServer|loginwindow\.[^ ]+|security\.agent\.login\.[^ ]+)"
+    service = (r"system/com\.apple\.(?:opendirectoryd|WindowServer|filesystems\.fskitd|"
+               r"diskarbitrationd|storagekitd|loginwindow\.[^ ]+|security\.agent\.login\.[^ ]+)"
                rf"|gui/{uid}/com\.apple\.(?:Finder|Dock\.agent)")
     failure = re.search(r"\((" + service + r") \[\d+\]\).*?exited due to (SIG[A-Z0-9]+|exit\([1-9]\d*\))", log)
     if failure:

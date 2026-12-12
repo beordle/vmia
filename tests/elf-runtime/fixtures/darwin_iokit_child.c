@@ -446,6 +446,47 @@ static int check_block_provider(io_service_t media) {
     return !valid_icon;
 }
 
+// Disk Arbitration asks FSKit to enumerate filesystem extensions at boot.
+// The filesystem service is published by IOResources, independently of media.
+static int verify_lifs_registry(mach_port_t main_port) {
+    io_service_t service = IOServiceGetMatchingService(main_port, IOServiceMatching("com_apple_filesystems_lifs"));
+    if (!service) {
+        fputs("No LiveFS service in IORegistry\n", stderr);
+        return 1;
+    }
+    CFTypeRef client = IORegistryEntryCreateCFProperty(service, CFSTR("IOUserClientClass"), NULL, 0);
+    io_registry_entry_t parent = 0;
+    int ok = client && CFEqual(client, CFSTR("AppleLIFSUserClient")) &&
+             !IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent) &&
+             IOObjectConformsTo(parent, "IOResources");
+    if (parent) IOObjectRelease(parent);
+    if (client) CFRelease(client);
+    IOObjectRelease(service);
+    return !ok;
+}
+
+// Only the virtual service participates in the default-domain registration
+// test. Do not change the native machine's filesystem service.
+static int verify_lifs_client(mach_port_t main_port) {
+    io_service_t block = IOServiceGetMatchingService(main_port, IOServiceMatching("VMIAVirtIOBlock"));
+    if (!block) return 1;
+    IOObjectRelease(block);
+    io_service_t service = IOServiceGetMatchingService(main_port, IOServiceMatching("com_apple_filesystems_lifs"));
+    io_connect_t first = 0, second = 0;
+    mach_port_t task = mach_task_self(), notify;
+    if (!service || IOServiceOpen(service, task, 0, &first) || IOServiceOpen(service, task, 0, &second) ||
+        first == second || mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &notify)) return 1;
+    char domain[40] = {0};
+    if (IOConnectSetNotificationPort(first, 0, notify, 0) == KERN_SUCCESS ||
+        IOConnectCallStructMethod(first, 1, domain, sizeof(domain) - 1, NULL, NULL) == KERN_SUCCESS ||
+        IOConnectCallStructMethod(first, 1, domain, sizeof(domain), NULL, NULL) ||
+        IOConnectSetNotificationPort(first, 1, notify, 0) == KERN_SUCCESS ||
+        IOConnectSetNotificationPort(first, 0, notify, 0) ||
+        IOConnectSetNotificationPort(second, 0, notify, 0) == KERN_SUCCESS) return 1;
+    return IOServiceClose(first) || IOServiceClose(second) || IOObjectRelease(service) ||
+           mach_port_mod_refs(task, notify, MACH_PORT_RIGHT_RECEIVE, -1);
+}
+
 static int verify_storage(mach_port_t main_port) {
     struct statfs root;
     if (statfs("/", &root) || strncmp(root.f_mntfromname, "/dev/", 5)) return 1;
@@ -491,6 +532,11 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "surface-receiver")) return surface_receiver(atoi(argv[2]));
     mach_port_t main_port;
     if (IOMainPort(MACH_PORT_NULL, &main_port) || !main_port) return 1;
+    if (verify_lifs_registry(main_port)) return 62;
+    if (verify_lifs_client(main_port)) {
+        fputs("LiveFS client registration failed\n", stderr);
+        return 63;
+    }
     if (verify_storage(main_port)) {
         fprintf(stderr, "Inconsistent storage identity across statfs, IOMedia and getattrlist\n");
         return 61;

@@ -257,7 +257,10 @@ typedef struct {
     uintptr_t receiver;
     uint32_t service_flags;
     uint16_t iokit_object;
-    uint32_t iokit_matches, iokit_remaining;
+    union {
+        struct { uint32_t iokit_matches, iokit_remaining; };
+        struct { uint32_t configured, notification; } lifs;
+    };
     uint32_t framebuffer_completed_swap, framebuffer_pending_swap;
     int32_t count;
     struct DarwinSemaphoreWait *waiters;

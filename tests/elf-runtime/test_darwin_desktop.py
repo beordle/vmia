@@ -38,6 +38,18 @@ class DesktopTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"exit\(133\)"):
             desktop.check_service_exits(history.splitlines()[1], 501)
 
+    def test_storage_startup_failure_before_login(self):
+        # An on-demand daemon may normally exit idle. A replacement PID
+        # must not obscure the original startup failure.
+        for label in ("filesystems.fskitd", "diskarbitrationd", "storagekitd"):
+            service = "system/com.apple." + label
+            history = (f"({service} [300]) <Notice>: exited due to exit(1), ran for 0ms\n"
+                       f"({service} [783]) <Notice>: Successfully spawned worker[783] because ipc")
+            with self.assertRaises(RuntimeError) as failure:
+                desktop.check_service_exits(history, 501)
+            self.assertIn(service + " exited due to exit(1)", str(failure.exception))
+            desktop.check_service_exits(history.replace("exit(1)", "exit(0)"), 501)
+
     def test_filter_guest_service_exits(self):
         desktop.check_service_exits("(gui/502/com.apple.Finder [7]) exited due to SIGSEGV", 501)
         desktop.check_service_exits("(system/com.apple.loginwindow.X [7]) exited due to exit(0)", 501)

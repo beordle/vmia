@@ -235,6 +235,28 @@ sh tests/elf-runtime/darwin_boot_storage.sh "$vmia" "$upper" "$control" --volume
 三种构造方式在原生对照均通过，来宾直接运行磁盘探针时三项均缺，返回 1。
 下一步应在全新写入层上对照只读已有用户的启动，跟踪存储服务的同步请求与回复。
 
+#### LiveFS 和登录等待（2026-12-13，macOS 26.0.1）
+
+在 `180263576` 上另用全新写入层冷启动，不创建用户。启动约 7 分钟内
+`com.apple.filesystems.fskitd` 以状态 1 退出 39 次，Disk Arbitration 的一个同步
+请求已等待约 400 秒。用 `trace-darwin waitgraph --filter diskarbitrationd`
+定位线程后，检查对应 inspect 文件里六帧之后的回溯。用 `trace-darwin sym` 解析
+相对共享缓存基址的偏移，可见 `FSClient setupConnection` 和
+`installedExtensionsForUser:replyHandler:`。原生 IOResources 下的 LiveFS 服务在
+来宾注册表中缺失，单独运行 fskitd 也在初始化阶段退出。
+
+加入 LiveFS 服务及默认域通知端口注册，再用全新写入层启动。仍只读已有用户。
+此时 fskitd 能完成服务端口配置，后续与 loginwindow 一样等待 LaunchServices。
+早期三种磁盘查询都只有 26 个字段。约 9 分钟后复测均为 28 个字段，卷路径是根目录，
+`diskutil info /` 显示已挂载。仍未报告卷类型和卷 UUID，`--volume` 检查失败。
+路径检查耗时约 476 秒，复测约 5.8 秒，根和 6 个辅助卷均通过。
+以 501 单独运行 Finder 约 116 秒后主动发 SIGTERM，退出 143。
+未复现崩溃，登录前仍有 FileProvider 连接错误。
+
+登录和桌面检查现在也识别 diskarbitrationd、fskitd 和 storagekitd 的非零退出或
+信号退出。按需服务正常空闲退出不算启动失败。请使用全新的写入层，避免旧日志干扰。
+本轮没有再执行建用户操作，不能据此判断目录服务的建用户故障已经修复。
+
 ## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。
