@@ -172,6 +172,14 @@ Dispatch `release-preflight.yml` with `live_handoff=true` from a trusted branch.
 
 The [test](../tests/matrix/live_handoff.py) verifies sequential file writes, readback and ownership revisions. Its output gap is the interval between the last observed source line and the first target line on the controller. This includes the guest sleep interval and output transport. Snapshot size excludes the preinstalled pack and transport overhead.
 
+To measure reuse on the same Node.js snapshots, enable the optional [offline check](../tests/matrix/handoff_bytes.py).
+
+```sh
+gh workflow run release-preflight.yml --ref BRANCH -f live_handoff=true -f handoff_bytes=true
+```
+
+The Linux job prints three `node bytes` JSON records per successful Node.js round trip. Compare `snapshot` with `encoded` for each direction using the shared pack. The third record models the same return snapshot with the outbound snapshot also available. Each reconstruction must match every byte of the original. The live transfer still sends the full snapshot. The encoded size includes references, residual data and metadata. The `files` counts are decoded page bytes credited to the first exact match in the pack. They cannot be subtracted from the compressed snapshot size.
+
 ### Stressing a single writer for 100 round trips
 
 Use a trusted ref with the following workflow inputs. The first command runs on one self-hosted Linux runner with separate instance directories. The second runs on the private pair described above, then runs the regular live suite.
