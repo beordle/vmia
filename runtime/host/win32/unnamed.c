@@ -71,13 +71,17 @@ static wchar_t staging_kind(HANDLE file) {
 }
 
 int host_unnamed_link(int64_t file, int64_t dir, const char *name) {
-    HANDLE handle = (HANDLE)(intptr_t)file;
-    wchar_t kind = staging_kind(handle);
-    if (kind == L'x') return -LINUX_ENOENT; // O_EXCL: never named
     wchar_t host[NT_NAME_MAX];
     int length = nt_encode_name(name, strlen(name), host);
     if (length < 0) return length;
-    NtStatus status = nt_link(handle, (HANDLE)(intptr_t)dir, host, (size_t)length);
+    return nt_publish_link((HANDLE)(intptr_t)file, (HANDLE)(intptr_t)dir, host, (size_t)length);
+}
+
+// Publish exactly the spelling selected by the mount's path walk.
+int nt_publish_link(HANDLE handle, HANDLE dir, const wchar_t *host, size_t length) {
+    wchar_t kind = staging_kind(handle);
+    if (kind == L'x') return -LINUX_ENOENT; // O_EXCL: never named
+    NtStatus status = nt_link(handle, dir, host, length);
     if (status < 0) return -nt_errno(status);
     if (!kind) return 0;
     // A file as any other now: neither hidden nor temporary, kept when its handles close, and

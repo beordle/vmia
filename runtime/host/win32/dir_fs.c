@@ -24,6 +24,7 @@ static int last_error(void) { return -linux_errno_from_win32(GetLastError()); }
 // Where a walk ended: host name `leaf` in directory `parent`; an empty leaf is `parent` itself.
 typedef struct {
     HANDLE parent;
+    int collision;
     int owned; // parent was opened by the walk
     wchar_t leaf[NT_NAME_MAX];
     size_t length;
@@ -37,11 +38,12 @@ static void walk_close(Walk *walk) {
 // Opens the directories of `path` below `dir` up to its last component, which it encodes. core/
 // gives no "." or ".." components and no empty ones. Release the walk with walk_close whatever
 // this returns.
-static int walk_path(KernelFsNode dir, const char *path, Walk *walk) {
+static int walk_path(const WindowsDirFs *opaque, KernelFsNode dir, const char *path, Walk *walk) {
     *walk = (Walk){.parent = (HANDLE)dir.handle};
     while (*path) {
         size_t count = strcspn(path, "/");
-        int length = nt_host_name(walk->parent, path, count, walk->leaf);
+        int length = opaque->project ? nt_project_name(walk->parent, path, count, walk->leaf, &walk->collision)
+                                     : nt_host_name(walk->parent, path, count, walk->leaf);
         if (length < 0) return length;
         walk->length = (size_t)length;
         if (!path[count]) break;
@@ -63,9 +65,9 @@ static int open_leaf(const Walk *walk, ACCESS_MASK access, ULONG attributes, ULO
 }
 
 // Opens what `path` below `dir` names, as it exists.
-static int open_path(KernelFsNode dir, const char *path, ACCESS_MASK access, ULONG options, HANDLE *out) {
+static int open_path(const WindowsDirFs *opaque, KernelFsNode dir, const char *path, ACCESS_MASK access, ULONG options, HANDLE *out) {
     Walk walk;
-    int error = walk_path(dir, path, &walk);
+    int error = walk_path(opaque, dir, path, &walk);
     if (!error) error = open_leaf(&walk, access, 0, NT_FILE_OPEN, options, out);
     walk_close(&walk);
     return error;
@@ -185,7 +187,7 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     if (((WindowsDirFs *)opaque)->read_only) request.optional &= ~(FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA);
     Walk walk;
     HANDLE handle = NULL;
-    error = walk_path(dir, path, &walk);
+    error = walk_path(opaque, dir, path, &walk);
     if (!error) {
         NtStatus status = open_requested(walk.parent, walk.leaf, walk.length, &request, &handle);
         if (status < 0) error = -nt_errno(status);
@@ -261,6 +263,7 @@ static int fs_open_whole(void *opaque, KernelFsNode dir, const char *path, uint6
                          KernelFsLink *link) {
     (void)link;
     *out = (KernelOpened){0};
+    if (((WindowsDirFs *)opaque)->project) return KERNEL_FS_WALK;
     OpenRequest request;
     HANDLE handle;
     int error = open_request(kflags, 0, &request);
@@ -270,7 +273,8 @@ static int fs_open_whole(void *opaque, KernelFsNode dir, const char *path, uint6
 
 static int fs_stat_whole(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out,
                          KernelFsLink *link) {
-    (void)opaque, (void)nofollow, (void)link;
+    (void)nofollow, (void)link;
+    if (((WindowsDirFs *)opaque)->project) return KERNEL_FS_WALK;
     // What fs_stat asks: the attributes, and the extended attributes that hold the mode and owner.
     OpenRequest request = {.access = FILE_READ_ATTRIBUTES, .optional = FILE_READ_EA, .disposition = NT_FILE_OPEN};
     HANDLE handle;
@@ -287,7 +291,7 @@ static int fs_tmpfile(void *opaque, KernelFsNode dir, const char *path, uint64_t
     WindowsDirFs *fs = opaque;
     *out = (KernelOpened){0};
     HANDLE directory = NULL;
-    int error = open_path(dir, path, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, NT_FILE_DIRECTORY_FILE, &directory);
+    int error = open_path(opaque, dir, path, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, NT_FILE_DIRECTORY_FILE, &directory);
     int64_t file;
     if (!error) error = host_unnamed_create((int64_t)(intptr_t)directory, kflags, mode, &file);
     if (directory) CloseHandle(directory);
@@ -300,21 +304,18 @@ static int fs_tmpfile(void *opaque, KernelFsNode dir, const char *path, uint64_t
 static int fs_link_file(void *opaque, const GuestFdResource *file, KernelFsNode to, const char *to_path) {
     if (windows_file_owner(file) != opaque) return -LINUX_EXDEV;
     Walk walk;
-    int error = walk_path(to, to_path, &walk);
+    int error = walk_path(opaque, to, to_path, &walk);
     if (!error && !walk.length) error = -LINUX_EEXIST;
-    const char *last = strrchr(to_path, '/');
-    if (!error)
-        error = host_unnamed_link((int64_t)(intptr_t)windows_file_handle(file), (int64_t)(intptr_t)walk.parent,
-                                  last ? last + 1 : to_path);
+    if (!error) error = nt_publish_link(windows_file_handle(file), walk.parent, walk.leaf, walk.length);
     walk_close(&walk);
     return error;
 }
 
 static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
-    (void)opaque, (void)nofollow;
+    (void)nofollow;
     HANDLE handle;
-    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_READ_EA, 0, &handle);
-    if (error == -LINUX_EACCES) error = open_path(dir, path, FILE_READ_ATTRIBUTES, 0, &handle);
+    int error = open_path(opaque, dir, path, FILE_READ_ATTRIBUTES | FILE_READ_EA, 0, &handle);
+    if (error == -LINUX_EACCES) error = open_path(opaque, dir, path, FILE_READ_ATTRIBUTES, 0, &handle);
     if (error) return error;
     error = nt_stat(handle, FILE_TYPE_DISK, out);
     CloseHandle(handle);
@@ -324,10 +325,10 @@ static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollo
 // One step of a walk (KernelFsOps.lookup): `name` opened relative to the directory's handle, as
 // NtCreateFile takes it, and kept open when it is a directory the walk goes on in.
 static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
-    (void)opaque;
     HANDLE parent = (HANDLE)dir.handle, handle;
     wchar_t leaf[NT_NAME_MAX];
-    int length = nt_host_name(parent, name, strlen(name), leaf);
+    int length = ((WindowsDirFs *)opaque)->project ? nt_project_name(parent, name, strlen(name), leaf, NULL)
+                                                     : nt_host_name(parent, name, strlen(name), leaf);
     if (length < 0) return length;
     NtStatus status = nt_open(parent, leaf, (size_t)length, FILE_READ_ATTRIBUTES | FILE_READ_EA, 0, NT_FILE_OPEN, 0,
                               &handle);
@@ -353,7 +354,7 @@ static int fs_cache_policy(void *opaque) { return ((const WindowsDirFs *)opaque)
 // host moves for a rename and for a change of attributes or of the extended attributes that hold
 // the mode and owner), and is still a directory or not. One open and two queries.
 static int fs_revalidate(void *opaque, KernelFsNode dir, const char *name, const KernelStat *cached) {
-    (void)opaque;
+    if (((WindowsDirFs *)opaque)->project) return 0;
     wchar_t leaf[NT_NAME_MAX];
     int length = nt_host_name((HANDLE)dir.handle, name, strlen(name), leaf);
     HANDLE handle;
@@ -369,9 +370,8 @@ static int fs_revalidate(void *opaque, KernelFsNode dir, const char *name, const
 }
 
 static int fs_statfs(void *opaque, KernelFsNode dir, const char *path, KernelStatfs *out) {
-    (void)opaque;
     HANDLE handle;
-    int error = open_path(dir, path, FILE_READ_ATTRIBUTES, 0, &handle);
+    int error = open_path(opaque, dir, path, FILE_READ_ATTRIBUTES, 0, &handle);
     if (error) return error;
     error = nt_statfs(handle, out);
     CloseHandle(handle);
@@ -382,9 +382,8 @@ static int fs_statfs(void *opaque, KernelFsNode dir, const char *path, KernelSta
 // file path publishes the completed data and VMIA.OWNER record together.
 static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const char *path,
                       const KernelNewOwner *owner) {
-    (void)opaque;
     Walk walk;
-    int error = walk_path(dir, path, &walk);
+    int error = walk_path(opaque, dir, path, &walk);
     if (!error && !walk.length) error = -LINUX_EEXIST;
     int64_t staged;
     if (!error) error = host_unnamed_create((int64_t)(intptr_t)walk.parent, KOPEN_WRONLY, 0777, &staged);
@@ -397,8 +396,7 @@ static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const 
         if (!WriteFile(handle, target, length, &written, NULL)) error = last_error();
         else if (written != length) error = -LINUX_EIO;
         if (!error) error = nt_owner_write(handle, &record);
-        const char *leaf = strrchr(path, '/');
-        if (!error) error = host_unnamed_link(staged, (int64_t)(intptr_t)walk.parent, leaf ? leaf + 1 : path);
+        if (!error) error = nt_publish_link(handle, walk.parent, walk.leaf, walk.length);
         CloseHandle(handle);
     }
     walk_close(&walk);
@@ -406,9 +404,8 @@ static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const 
 }
 
 static int64_t fs_readlink(void *opaque, KernelFsNode dir, const char *path, char *out, size_t cap) {
-    (void)opaque;
     HANDLE handle;
-    int error = open_path(dir, path, FILE_GENERIC_READ, 0, &handle);
+    int error = open_path(opaque, dir, path, FILE_GENERIC_READ, 0, &handle);
     if (error) return error;
     DWORD count = 0;
     if (!link_marker(handle)) error = -LINUX_EINVAL;
@@ -421,10 +418,10 @@ static int64_t fs_readlink(void *opaque, KernelFsNode dir, const char *path, cha
 // The host has no mode bits for a directory; `mode` is not kept.
 static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
     (void)owner; // kept by the file system above it (core/fs/hostfs.h)
-    (void)opaque, (void)mode;
+    (void)mode;
     Walk walk;
     HANDLE handle;
-    int error = walk_path(dir, path, &walk);
+    int error = walk_path(opaque, dir, path, &walk);
     if (!error && !walk.length) error = -LINUX_EEXIST;
     if (!error) error = open_leaf(&walk, FILE_LIST_DIRECTORY, FILE_ATTRIBUTE_NORMAL, NT_FILE_CREATE, NT_FILE_DIRECTORY_FILE,
                                   &handle);
@@ -434,10 +431,9 @@ static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t m
 }
 
 static int fs_unlink(void *opaque, KernelFsNode dir, const char *path, int remove_directory) {
-    (void)opaque;
     Walk walk;
     HANDLE handle;
-    int error = walk_path(dir, path, &walk);
+    int error = walk_path(opaque, dir, path, &walk);
     if (!error && !walk.length) error = -LINUX_EBUSY;
     // The host answers ENOTDIR for rmdir of a file and EISDIR for unlink of a directory.
     if (!error)
@@ -450,21 +446,41 @@ static int fs_unlink(void *opaque, KernelFsNode dir, const char *path, int remov
     return error;
 }
 
+// A case-only rename in one directory releases the very spelling that
+// blocked the destination. Keep the requested native name in that case.
+// A separate encoded destination, if present, is a normal replacement.
+static void case_rename(const Walk *source, Walk *target, const char *path) {
+    if (!target->collision) return;
+    const char *last = strrchr(path, '/');
+    const char *name = last ? last + 1 : path;
+    wchar_t leaf[NT_NAME_MAX];
+    int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, leaf, NT_NAME_MAX);
+    if (!units || CompareStringOrdinal(leaf, -1, source->leaf, -1, TRUE) != CSTR_EQUAL) return;
+    if (source->parent != target->parent) {
+        BY_HANDLE_FILE_INFORMATION a, b;
+        if (!GetFileInformationByHandle(source->parent, &a) || !GetFileInformationByHandle(target->parent, &b) ||
+            a.dwVolumeSerialNumber != b.dwVolumeSerialNumber || a.nFileIndexHigh != b.nFileIndexHigh ||
+            a.nFileIndexLow != b.nFileIndexLow) return;
+    }
+    memcpy(target->leaf, leaf, (size_t)units * sizeof(*leaf));
+    target->length = (size_t)units - 1;
+}
+
 // A directory replacing an empty one removes it first, so that rename is not atomic then.
 static int fs_rename(void *opaque, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
                      unsigned flags) {
-    (void)opaque;
     if (flags & KERNEL_RENAME_EXCHANGE) return -LINUX_EINVAL;
     int replace = !(flags & KERNEL_RENAME_NOREPLACE), same = 0;
     Walk source, target;
     HANDLE handle = NULL;
-    int error = walk_path(from, from_path, &source);
-    int target_error = walk_path(to, to_path, &target);
+    int error = walk_path(opaque, from, from_path, &source);
+    int target_error = walk_path(opaque, to, to_path, &target);
     if (!error) error = target_error;
     if (!error && (!source.length || !target.length)) error = -LINUX_EBUSY;
     if (!error) error = open_leaf(&source, DELETE | FILE_READ_ATTRIBUTES, 0, NT_FILE_OPEN, 0, &handle);
     if (!error && replace) error = prepare_replace(&target, handle, &same);
     if (!error && !same) {
+        case_rename(&source, &target, to_path);
         NtStatus status = nt_rename(handle, target.parent, target.leaf, target.length, replace);
         if (status < 0) error = -nt_errno(status);
     }
@@ -477,11 +493,11 @@ static int fs_rename(void *opaque, KernelFsNode from, const char *from_path, Ker
 // The guest walker resolves a followed link before calling us.
 static int fs_link(void *opaque, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
                    int follow) {
-    (void)opaque, (void)follow;
+    (void)follow;
     Walk source, target;
     HANDLE handle = NULL;
-    int error = walk_path(from, from_path, &source);
-    int target_error = walk_path(to, to_path, &target);
+    int error = walk_path(opaque, from, from_path, &source);
+    int target_error = walk_path(opaque, to, to_path, &target);
     if (!error) error = target_error;
     if (!error && !source.length) error = -LINUX_EPERM;
     if (!error && !target.length) error = -LINUX_EEXIST;
@@ -498,9 +514,9 @@ static int fs_link(void *opaque, KernelFsNode from, const char *from_path, Kerne
 }
 
 static int fs_chmod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, int nofollow) {
-    (void)opaque, (void)nofollow;
+    (void)nofollow;
     HANDLE handle;
-    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, 0,
+    int error = open_path(opaque, dir, path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, 0,
                           &handle);
     if (error) return error;
     error = nt_chmod(handle, mode);
@@ -510,9 +526,9 @@ static int fs_chmod(void *opaque, KernelFsNode dir, const char *path, uint32_t m
 
 static int fs_chown(void *opaque, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
                     int nofollow) {
-    (void)opaque, (void)nofollow;
+    (void)nofollow;
     HANDLE handle;
-    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, 0, &handle);
+    int error = open_path(opaque, dir, path, FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, 0, &handle);
     if (error) return error;
     error = nt_set_owner(handle, uid, gid, mode);
     CloseHandle(handle);
@@ -520,9 +536,9 @@ static int fs_chown(void *opaque, KernelFsNode dir, const char *path, uint32_t u
 }
 
 static int fs_utimens(void *opaque, KernelFsNode dir, const char *path, const KernelTimespec times[2], int nofollow) {
-    (void)opaque, (void)nofollow;
+    (void)nofollow;
     HANDLE handle;
-    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, 0, &handle);
+    int error = open_path(opaque, dir, path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, 0, &handle);
     if (error) return error;
     error = nt_set_times(handle, times);
     CloseHandle(handle);
@@ -669,9 +685,8 @@ const KernelFsOps windows_dir_fs_ops = {
 // ---- What hostfs needs (core/fs/hostfs.h) ------------------------------------------------------
 
 static int record_read(void *opaque, KernelFsNode dir, const char *path, KernelOwner *out) {
-    (void)opaque;
     HANDLE handle;
-    int error = open_path(dir, path, FILE_READ_EA, 0, &handle);
+    int error = open_path(opaque, dir, path, FILE_READ_EA, 0, &handle);
     if (error) return error;
     int has = nt_owner_read(handle, out);
     CloseHandle(handle);
@@ -679,9 +694,8 @@ static int record_read(void *opaque, KernelFsNode dir, const char *path, KernelO
 }
 
 static int record_write(void *opaque, KernelFsNode dir, const char *path, const KernelOwner *record) {
-    (void)opaque;
     HANDLE handle;
-    int error = open_path(dir, path, FILE_READ_EA | FILE_WRITE_EA, 0, &handle);
+    int error = open_path(opaque, dir, path, FILE_READ_EA | FILE_WRITE_EA, 0, &handle);
     if (error) return error;
     error = nt_owner_write(handle, record);
     CloseHandle(handle);
@@ -708,7 +722,7 @@ static int record_create(void *opaque, KernelFsNode dir, const char *path, uint3
     int error = directory ? 0 : open_request(kflags | KOPEN_CREAT | KOPEN_EXCL, mode, &request);
     Walk walk;
     HANDLE handle = NULL;
-    if (!error) error = walk_path(dir, path, &walk);
+    if (!error) error = walk_path(opaque, dir, path, &walk);
     else walk = (Walk){0};
     if (!error && !walk.length) error = -LINUX_EEXIST;
     if (!error) {

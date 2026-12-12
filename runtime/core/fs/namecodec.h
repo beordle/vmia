@@ -10,6 +10,9 @@
 //   prefixes are reversibly encoded using ".vx~" + hex (or compact CJK 14-bit for long names).
 // Returns encoded/decoded length on success, or negative Linux errno (-ENAMETOOLONG / -EINVAL).
 int namecodec_encode(const char *guest_name, size_t guest_len, char *host_out, size_t host_cap);
+// Force the reversible representation even for lowercase names on a case collision.
+int namecodec_escape(const char *guest_name, size_t guest_len, char *host_out, size_t host_cap);
+int namecodec_windows_device(const char *name, size_t len);
 int namecodec_decode(const char *host_name, size_t host_len, char *guest_out, size_t guest_cap);
 
 // The host names that are no guest's: ".vu~" and what follows, the staging names of unnamed files

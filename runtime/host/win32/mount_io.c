@@ -36,7 +36,7 @@ static int parent_of(WindowsDirFs *fs, const char *path, Parent *out) {
         if (!path[n + 1]) return -LINUX_EINVAL;
         HANDLE current = (HANDLE)out->dir.handle, next;
         wchar_t name[NT_NAME_MAX];
-        int length = nt_host_name(current, path, n, name);
+        int length = nt_project_name(current, path, n, name, NULL);
         if (length < 0) return length;
         NtStatus status = nt_open(current, name, (size_t)length, FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
                                   0, NT_FILE_OPEN, NT_FILE_DIRECTORY_FILE, &next);
@@ -140,7 +140,7 @@ void windows_mount_serve(const WindowsMountGrant grants[WINDOWS_WORKER_MOUNTS], 
     if (!member || r->magic != WINDOWS_MOUNT_MAGIC || !r->slot || r->slot > WINDOWS_WORKER_MOUNTS) return;
     const WindowsMountGrant *grant = &grants[r->slot - 1];
     if (!grant->root) return;
-    WindowsDirFs fs = {.root = grant->root, .read_only = grant->read_only};
+    WindowsDirFs fs = {.root = grant->root, .project = 1, .read_only = grant->read_only};
     Parent p;
     int error = parent_of(&fs, r->path, &p);
     reply->result = error ? error : serve_at(&fs, member, r, reply, p.dir, p.leaf);

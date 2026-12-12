@@ -33,6 +33,7 @@ typedef struct {
     int read_only;
     int immutable; // nothing changes it while the instance runs: mounted through `index`
     // Set when mounted.
+    int project;
     unsigned slot;
     WindowsMountProxy proxy;
     WindowsDirFs fs;
@@ -85,7 +86,7 @@ typedef struct {
     struct {
         uint64_t root;
         char path[WINDOWS_MOUNTS_PATH];
-        uint32_t read_only, immutable, slot;
+        uint32_t read_only, immutable, slot, project;
     } host[WINDOWS_WORKER_MOUNTS];
     uint32_t rootfs_writable;
 } WindowsMountsRecord;

@@ -64,6 +64,9 @@ int nt_remove_name(HANDLE handle);
 // Windows, or Wine), so that the caller falls back to an older one.
 int nt_unsupported(NtStatus status);
 
+// Link and finish an unnamed file using an already resolved component.
+int nt_publish_link(HANDLE handle, HANDLE dir, const wchar_t *host, size_t length);
+
 // A failed NTSTATUS as a positive Linux errno.
 int nt_errno(NtStatus status);
 // Whether a failed open of a path of several components found a component before the last
@@ -73,6 +76,10 @@ int nt_path_not_found(NtStatus status);
 // Guest file name component `name` (`length` bytes) as the UTF-16 host name it is stored under.
 // Returns its length in units (`out` is terminated), or a negative Linux errno.
 int nt_encode_name(const char *name, size_t length, wchar_t out[NT_NAME_MAX]);
+
+// Explicit project mounts prefer literal names. A collision means that the
+// spelling is taken only by another case variant, with no existing escape.
+int nt_project_name(HANDLE root, const char *name, size_t length, wchar_t out[NT_NAME_MAX], int *collision);
 
 // The host name guest name `name` (`length` bytes) is found under in directory `root`, in `out`
 // as nt_encode_name gives it: its encoded name, unless that differs from the name itself, no

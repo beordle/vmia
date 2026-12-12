@@ -41,6 +41,7 @@ const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWork
         const WindowsWorkerMount *mount = &options->mounts[index];
         failure = windows_mounts_host_directory(mounts, mount->root, mount->guest_path, mount->read_only,
                                                 mount->immutable);
+        if (!failure) mounts->host[mounts->host_count - 1].project = mount->project;
         if (!failure && mount->brokered) mounts->host[mounts->host_count - 1].slot = (unsigned)index + 1;
     }
     return failure;
@@ -59,6 +60,7 @@ static WindowsHostMount *host_root(WindowsMounts *mounts) {
 static int open_host(WindowsMounts *mounts, WindowsHostMount *host, KernelFsLayer *layer, unsigned *flags) {
     if (windows_dir_fs_adopt(&host->fs, host->root, mounts->block)) return -1;
     host->fs.slot = host->slot;
+    host->fs.project = host->project;
     const KernelHostfsLower *lower = host->slot ? windows_mount_proxy(&host->proxy) : &windows_dir_fs_hostfs;
     kernel_hostfs_init(&host->hostfs, lower, &host->fs, windows_dir_fs_root(&host->fs), NULL, mounts->block);
     *layer = (KernelFsLayer){kernel_hostfs_ops(&host->hostfs), &host->hostfs, windows_dir_fs_root(&host->fs)};
@@ -162,6 +164,7 @@ int windows_mounts_inherit(const WindowsMounts *mounts, WindowsSnapshot *snapsho
     int error = 0;
     for (size_t index = 0; !error && index < mounts->host_count; ++index) {
         const WindowsHostMount *host = &mounts->host[index];
+        record->host[index].project = (uint32_t)host->project;
         record->host[index].slot = host->slot;
         record->host[index].root = (uintptr_t)host->root;
         record->host[index].read_only = (uint32_t)host->read_only;
@@ -181,6 +184,7 @@ void windows_mounts_adopt(WindowsMounts *mounts, const WindowsMountsRecord *reco
     mounts->host_count = record->host_count < WINDOWS_WORKER_MOUNTS ? (size_t)record->host_count : WINDOWS_WORKER_MOUNTS;
     for (size_t index = 0; index < mounts->host_count; ++index) {
         WindowsHostMount *host = &mounts->host[index];
+        host->project = (int)record->host[index].project;
         host->slot = record->host[index].slot;
         host->root = (void *)(uintptr_t)record->host[index].root;
         host->read_only = (int)record->host[index].read_only;
