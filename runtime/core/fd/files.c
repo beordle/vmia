@@ -816,6 +816,7 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         // Keep take_whole's mount, fallback and dot-component exclusions.
         // On an inconclusive probe restore the candidate and walk normally.
         if (leaf && !last && !at->lexical && at->mount->stat_tree && !at->files->root.mount &&
+            (!(flags & KERNEL_PATH_ACCESS) || !at->mount->ops->access) &&
             at_mount_root(at) && at->absolute_length == 1 && at->policy <= KERNEL_FS_CACHE_REVALIDATE) {
             int ends_in_slash = *trailing;
             if (take_whole(at, name, at->walk.length, &ends_in_slash)) {

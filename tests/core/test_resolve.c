@@ -403,6 +403,55 @@ static void test_whole_paths(void) {
     CHECK_EQ(whole_calls, 0);
 }
 
+static unsigned tree_calls, lookup_calls;
+
+static int count_lookup(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    ++lookup_calls;
+    return kernel_tmpfs_ops.lookup(fs, dir, name, out, child);
+}
+
+static int access_tree(void *fs, const char *name, KernelStat *out) {
+    ++tree_calls;
+    if (!strcmp(name, "etc/absent")) return -LINUX_ENOENT;
+    if (strcmp(name, "etc/conf")) return KERNEL_FS_WALK;
+    return kernel_tmpfs_ops.stat(fs, (KernelFsNode){0}, name, 1, out);
+}
+
+static int deny_access(void *fs, KernelFsNode dir, const char *name, int nofollow, unsigned mode) {
+    (void)fs;
+    (void)dir;
+    (void)nofollow;
+    CHECK_EQ(mode, R_OK_);
+    CHECK(!strcmp(name, "conf"));
+    return -LINUX_EACCES;
+}
+
+static void test_access_tree(void) {
+    KernelMount *root = NULL;
+    for (size_t i = 0; i < files.fs->mount_count; ++i)
+        if (!strcmp(files.fs->mounts[i].prefix, "/")) root = &files.fs->mounts[i];
+    CHECK(root);
+    if (!root) return;
+    KernelFsOps counted = kernel_tmpfs_ops;
+    counted.lookup = count_lookup;
+    root->ops = &counted;
+    root->stat_tree = access_tree;
+    tree_calls = lookup_calls = 0;
+    CHECK_EQ(access_path("/etc/conf", R_OK_), 0);
+    CHECK_EQ(access_path("/etc/conf/", R_OK_), -LINUX_ENOTDIR);
+    CHECK_EQ(access_path("/etc/absent", X_OK_), -LINUX_ENOENT);
+    CHECK_EQ(tree_calls, 3);
+    CHECK_EQ(lookup_calls, 0);
+    CHECK_EQ(access_path("/lnkdir/f", R_OK_), 0);
+    // Filesystems that decide access must still see the parent and basename.
+    counted.access = deny_access;
+    tree_calls = 0;
+    CHECK_EQ(access_path("/etc/conf", R_OK_), -LINUX_EACCES);
+    CHECK_EQ(tree_calls, 0);
+    root->stat_tree = NULL;
+    root->ops = &kernel_tmpfs_ops;
+}
+
 static void test_container_resolution(void) {
     static const char base[] = "/Users/test/Library/Containers/com.example.app/Data";
     static const char file[] = "/Users/test/Library/Containers/com.example.app/Data/value";
@@ -464,6 +513,7 @@ static void test_container_resolution(void) {
 int main(void) {
     setup();
     test_links_across_mounts();
+    test_access_tree();
     test_last_component();
     test_directories();
     test_loops();

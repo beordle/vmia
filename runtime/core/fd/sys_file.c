@@ -706,6 +706,19 @@ static int sandbox_access_data(KernelFiles *files, int fd, const char *name, uin
     return error;
 }
 
+static int access_by_mode(const KernelMount *mount, const KernelStat *status, unsigned mode, uint64_t flags) {
+    if ((mode & ACCESS_WRITE) && mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) return -LINUX_EROFS;
+    // access(2) asks with the real ids, and the capabilities they bring, unless AT_EACCESS
+    // (faccessat's access_override_creds).
+    KernelCredentials cred = *kernel_cred_current();
+    if (!(flags & KERNEL_AT_EACCESS)) {
+        cred.fsuid = cred.uid;
+        cred.fsgid = cred.gid;
+        if (!(cred.securebits & KERNEL_SECBIT_NOROOT)) cred.cap_effective = cred.uid ? 0 : cred.cap_permitted;
+    }
+    return kernel_cred_permission(&cred, status->mode, status->uid, status->gid, (unsigned)mode);
+}
+
 static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     uint64_t mode = args[2];
     if (mode & ~(uint64_t)7) return -LINUX_EINVAL;
@@ -725,12 +738,20 @@ static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const
             if (error) return error;
         }
         KernelPath path;
-        if (*name && !kernel_path_resolve(files, (int)args[0], name, 0, &path)) {
+        if (*name) {
+            // A tree probe can resolve a non-link and fetch its mode together.
+            // Leave the final link for any filesystem-specific access operation.
+            KernelStat leaf;
+            error = kernel_path_resolve_stat(files, (int)args[0], name, KERNEL_PATH_ACCESS, &path, &leaf);
+            if (error) return error;
             int result = KERNEL_FS_ACCESS_BY_MODE;
             if (path.mount->ops->access) {
                 if ((mode & ACCESS_WRITE) && read_only(&path)) result = -LINUX_EROFS;
                 else result = path.mount->ops->access(path.mount->fs, path.node, path.rest,
                                                       (args[3] & KERNEL_AT_SYMLINK_NOFOLLOW) != 0, (unsigned)mode);
+            } else if (leaf.mode) {
+                result = path.trailing_slash && !is_directory(&leaf) ? -LINUX_ENOTDIR :
+                         access_by_mode(path.mount, &leaf, (unsigned)mode, args[3]);
             }
             kernel_path_release(&path);
             if (result != KERNEL_FS_ACCESS_BY_MODE) return result;
@@ -740,16 +761,7 @@ static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const
     const KernelMount *mount;
     int error = stat_at(files, memory, args[0], args[1], args[3], &status, &mount);
     if (error || !mode) return error;
-    if ((mode & ACCESS_WRITE) && mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) return -LINUX_EROFS;
-    // access(2) asks with the real ids, and the capabilities they bring, unless AT_EACCESS
-    // (faccessat's access_override_creds).
-    KernelCredentials cred = *kernel_cred_current();
-    if (!(args[3] & KERNEL_AT_EACCESS)) {
-        cred.fsuid = cred.uid;
-        cred.fsgid = cred.gid;
-        if (!(cred.securebits & KERNEL_SECBIT_NOROOT)) cred.cap_effective = cred.uid ? 0 : cred.cap_permitted;
-    }
-    return kernel_cred_permission(&cred, status.mode, status.uid, status.gid, (unsigned)mode);
+    return access_by_mode(mount, &status, (unsigned)mode, args[3]);
 }
 
 static int64_t sys_statfs(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {

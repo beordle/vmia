@@ -178,6 +178,7 @@ enum {
     KERNEL_PATH_WHOLE = 8,
     KERNEL_PATH_NO_SYMLINKS = 16,
     KERNEL_PATH_OPEN_READ = 32, // allow open_tree with the same retry rules as WHOLE
+    KERNEL_PATH_ACCESS = 64, // keep the parent and final name for a filesystem access callback
 };
 
 // The guest path to resolve next for a whole path (KernelPath.whole) whose last component is a
