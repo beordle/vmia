@@ -96,6 +96,36 @@ static void check_records(void) {
     free(other);
 }
 
+static void check_receive_hint(void) {
+    fresh_area();
+    uint32_t channel = (uint32_t)kernel_channel_open_message(&channels, table.self, getpid());
+    CHECK(!kernel_channel_may_receive(&channels, channel));
+    CHECK_EQ(send_text(channel, 1, 0, "one"), 0);
+    CHECK(kernel_channel_may_receive(&channels, channel));
+    char buffer[8];
+    KernelChannelObjects objects;
+    CHECK_EQ(kernel_channel_receive_objects(&channels, channel, buffer, sizeof(buffer), NULL, &objects), 4);
+    CHECK(!strcmp(buffer, "one"));
+    CHECK(!kernel_channel_may_receive(&channels, channel));
+    // A backup is deliverable even with zero ordinary messages in the queue.
+    uint32_t source = (uint32_t)kernel_channel_open_message(&channels, table.self, getpid());
+    CHECK_EQ(kernel_channel_set_backup(&channels, source, channel, "backup", 7), 0);
+    kernel_channel_release(&channels, source, table.self);
+    CHECK(kernel_channel_may_receive(&channels, channel));
+    CHECK_EQ(kernel_channel_receive_objects(&channels, channel, buffer, sizeof(buffer), NULL, &objects), 7);
+    CHECK(!strcmp(buffer, "backup"));
+    CHECK(!kernel_channel_may_receive(&channels, channel));
+    kernel_channel_shut(&channels, channel, -LINUX_ENODEV);
+    CHECK(kernel_channel_may_receive(&channels, channel));
+    CHECK_EQ(kernel_channel_receive_objects(&channels, channel, buffer, sizeof(buffer), NULL, &objects), -LINUX_ENODEV);
+    kernel_channel_release(&channels, channel, table.self);
+    uint32_t next = (uint32_t)kernel_channel_open_message(&channels, table.self, getpid());
+    CHECK(channel != next);
+    CHECK(kernel_channel_may_receive(&channels, channel));
+    CHECK(!kernel_channel_may_receive(&channels, next));
+    kernel_channel_release(&channels, next, table.self);
+}
+
 static void check_one_way(void) {
     fresh_area();
     int64_t channel = kernel_channel_open(&channels, table.self, getpid());
@@ -389,6 +419,9 @@ static void check_receive_moves(void) {
     CHECK_EQ(send_text(moved, 0, 0, "queued"), 0);
     CHECK_EQ(kernel_channel_send_moves(&channels, carrier, message, &transfer, 1), 0);
     CHECK_EQ(kernel_channel_claim_moves(&channels, carrier, &moved, 1), -LINUX_EPERM);
+    // A port in transit can have messages but cannot be received from yet.
+    CHECK(kernel_channel_may_receive(&channels, moved));
+    CHECK(!kernel_channel_ready(&channels, moved));
     char buffer[32];
     CHECK_EQ(kernel_channel_receive(&channels, moved, buffer, sizeof(buffer), 1, NULL), -LINUX_EAGAIN);
     CHECK_EQ(send_text(moved, 0, 0, "tail"), 0);
@@ -485,6 +518,7 @@ int main(void) {
     setup();
     check_records();
     check_bindings();
+    check_receive_hint();
     check_one_way();
     check_calls();
     check_signals();

@@ -1108,7 +1108,7 @@ int kernel_channel_wait_user(KernelChannels *channels, uint32_t handle, int (*re
     return result;
 }
 
-int kernel_channel_ready(KernelChannels *channels, uint32_t handle) {
+int kernel_channel_may_receive(KernelChannels *channels, uint32_t handle) {
     uint32_t index = (handle & HANDLE_INDEX_MASK) - 1;
     if (index < KERNEL_CHANNELS) {
         KernelChannel *ch = &channels->area->channels[index];
@@ -1118,6 +1118,11 @@ int kernel_channel_ready(KernelChannels *channels, uint32_t handle) {
             !ch->pending_backups && !ch->shut_error && !ch->receive_in)
             return 0;
     }
+    return 1;
+}
+
+int kernel_channel_ready(KernelChannels *channels, uint32_t handle) {
+    if (!kernel_channel_may_receive(channels, handle)) return 0;
     kernel_channel_lock(channels);
     KernelChannel *channel = channel_of(channels, handle);
     int ready = !channel || (!channel->receive_in &&
