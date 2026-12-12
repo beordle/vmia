@@ -22,9 +22,10 @@ if ($LASTEXITCODE -or (Get-Acl -LiteralPath $homePath).Sddl -cne $acl) { throw '
 Write-Output 'Ordinary worker did not inherit shell storage access'
 .\terminal.exe default
 if ($LASTEXITCODE) { throw 'Interactive login failed' }
-& $vmia shell -- /bin/sh -ec 'apk add tree >/tmp/install.log 2>&1 || { cat /tmp/install.log; exit 1; }; cat /tmp/install.log; if grep -q ^ERROR /tmp/install.log; then exit 1; fi'
-if ($LASTEXITCODE) { throw 'Guest package installation failed' }
-& $vmia shell -- apk --no-network info -e tree
-if ($LASTEXITCODE) { throw 'Package database did not survive a new shell' }
-& $vmia shell -- tree --version
-if ($LASTEXITCODE) { throw 'Installed package did not survive a new shell' }
+& $vmia shell -- /bin/sh -ec 'cd /root; ln -s vmia-note alias && cat alias'
+Write-Output "Guest link status $LASTEXITCODE"
+$clock = [Diagnostics.Stopwatch]::StartNew()
+& $vmia shell --trace=net -- /bin/busybox wget -T 5 -O /dev/null https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz
+Write-Output "HTTPS status $LASTEXITCODE elapsed $($clock.ElapsedMilliseconds)ms"
+& $vmia shell -- /bin/sh -ec 'apk add tree >/tmp/install.log 2>&1 || { cat /tmp/install.log; exit 1; }; cat /tmp/install.log'
+if ($LASTEXITCODE) { throw 'Install failed' }

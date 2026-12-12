@@ -10,6 +10,7 @@
 #include "host/win32/socket_handoff.h"
 
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <winsock2.h>
@@ -142,8 +143,12 @@ static int connect_socket(KernelHostSocket socket, const KernelSockaddr *address
     if (native.ss_family == AF_INET6 && !IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)&native)->sin6_addr)) {
         struct sockaddr_storage local;
         DWORD bytes;
-        if (WSAIoctl((SOCKET)socket, SIO_ROUTING_INTERFACE_QUERY, &native, (DWORD)length, &local,
-                     sizeof(local), &bytes, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAENETUNREACH)
+        int route = WSAIoctl((SOCKET)socket, SIO_ROUTING_INTERFACE_QUERY, &native, (DWORD)length, &local,
+                             sizeof(local), &bytes, NULL, NULL);
+        int wsa = route == SOCKET_ERROR ? WSAGetLastError() : 0;
+        fprintf(stderr, "IPv6 route query: %d returned %lu bytes, local scope %u\n", wsa, bytes,
+                !wsa ? ((struct sockaddr_in6 *)&local)->sin6_addr.s6_addr[0] : 0);
+        if (wsa == WSAENETUNREACH)
             return -LINUX_ENETUNREACH;
     }
     return connect((SOCKET)socket, (const struct sockaddr *)&native, length) ? failure() : 0;
