@@ -25,6 +25,24 @@ moon run vmia:live-wasm-node vmia:live-wasm-aarch64-node vmia:live-wasm-mt-node 
 moon run vmia:live-macos                                                          # macOS Apple Silicon (shadow, hv, Rosetta)
 ```
 
+## Self-hosted runners
+
+Run `sh tests/release/check_host.sh` from a Linux x64 or Apple Silicon checkout to reproduce the host checks locally. Install the tools above plus Python 3.12+, Git and a native C toolchain. The Linux job also runs the full core unit suite.
+
+Project runners use the default GitHub labels plus `vmia`. Register each runner separately with its own service account, installation directory and workspace. On shared machines limit CPU and memory and keep other projects' files and credentials inaccessible. Runners need outbound HTTPS access to GitHub and its artifact service.
+
+| Runner labels | Repository variable | Purpose |
+| --- | --- | --- |
+| `self-hosted, Linux, X64, vmia` | Always required | Preflight, cross-builds and packaging |
+| `self-hosted, Windows, X64, vmia` | `VMIA_WINDOWS_RUNNER=true` | Native smoke test with Windows PowerShell and the Linux job's artifacts |
+| `self-hosted, macOS, ARM64, vmia` | `VMIA_MACOS_RUNNER=true` | Apple Silicon preflight, required for full releases |
+
+The Windows smoke job runs the checked-in counter in a noninteractive service session with `--sandbox none`. It verifies the shadow engine only. Use an isolated interactive Windows host for AppContainer acceptance. Do not substitute external ELF files or root filesystems in this job.
+
+The separate runtime workflow needs additional tools including Clang, Wine and Bash. Its platform probes default to Linux x64 and Windows x64. Set `VMIA_PROBE_LANES` to a JSON array of provisioned lanes when changing that matrix.
+
+Persistent runners execute trusted pushes and manual runs only. Review the selected ref, including workflows and build scripts, before dispatching. Never run untrusted contributions on these machines. Before making the repository public, move untrusted builds to isolated disposable environments and review [GitHub's runner security guidance](https://docs.github.com/en/actions/reference/security/secure-use).
+
 ## Architecture & Coding Rules
 
 Please read [AGENTS.md](AGENTS.md) before making code changes. In short:

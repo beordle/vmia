@@ -388,6 +388,7 @@ void snapshot_heat_static_add(SnapshotStaticHeat *heat, uint64_t address, uint64
 
 typedef struct KernelSnapshotSave {
     KernelProcess *process;
+    const struct DarwinSnapshotOps *darwin; // optional guest ABI extension
     KernelFiles *files;
     const MmSpace *memory;      // its region list and stack; its host reads unreadable regions
     uint64_t brk_start, brk;    // the heap (core/mm/mm.h's mm_brk)
@@ -469,6 +470,7 @@ struct KernelSnapshotRestore {
     // instance, memory), with nothing mapped, no thread and no descriptor; and its mount table,
     // which the restore checks against the snapshot's.
     KernelProcess *process;
+    const struct DarwinSnapshotOps *darwin; // optional guest ABI extension
     KernelFiles *files;
     const MmSpace *memory;
     struct KernelProcFs *proc;           // optional

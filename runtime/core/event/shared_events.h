@@ -92,7 +92,8 @@ typedef struct {
     KernelWakePoint changed;
     KernelWakePoint host_requests;
     KernelWakePoint channel_space;
-    KernelWakePoint channel_notify;
+    KernelWakePoint channel_notify; // channel death
+    KernelWakePoint channel_writable; // armed send-possible notifications
     uint64_t host_poll_epoch;
     uint32_t watches_used, watches_free;
     uint32_t waits_used, waits_free;

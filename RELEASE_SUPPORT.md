@@ -2,12 +2,11 @@
 
 ## Before tagging a release
 
-1. Check **Release baseline** in the [release preflight workflow](.github/workflows/release-preflight.yml). It runs on pull requests targeting `main` and pushes to `main`. The baseline checks layout, the CLI, the download index, and native release archives on Linux x86-64 and Apple Silicon macOS. Linux also runs core unit tests for archives, memory, scheduling, signals, tasks, and snapshots.
-2. Run the [release workflow](.github/workflows/release.yml) manually on the candidate ref. Use the intended version label in the `tag` input. Verify that both runner jobs pass and that the combined workflow artifact contains all seven archives and `SHA256SUMS.txt`. A manual run stops at the workflow artifact.
+1. Check the [release preflight workflow](.github/workflows/release-preflight.yml) on the candidate commit. It runs on pushes to `main` and manual dispatches of trusted refs. Linux checks layout, the CLI, the download index, the native archive and the full core suite. When enabled, the Windows x64 runner executes a Linux ELF using a cross-built development executable. The service-session smoke test uses `--sandbox none` for the trusted counter. Windows AppContainer and release archive execution require separate validation.
+2. Confirm the self-hosted Linux x64 and macOS ARM64 runners are online and labeled `vmia`. Set the repository variable `VMIA_MACOS_RUNNER=true` after provisioning the Apple Silicon host. Full builds require both hosts even when daily preflight runs only on Linux and Windows.
+3. Run the [release workflow](.github/workflows/release.yml) manually on the candidate ref. Use the intended version label in the `tag` input. Verify that all required jobs pass and that the combined workflow artifact contains all seven archives and `SHA256SUMS.txt`. A manual run stops at the workflow artifact.
 
-Run the same baseline locally with `moon run vmia:release-preflight` on either release-tested host. It needs Moon, Zig 0.15.2, Python 3.12 or later, Node.js, and the host C toolchain. The native archive test uses a compiled ELF fixture and a temporary state directory.
-
-Run `moon run vmia:unit-core` on Linux for the full core unit suite.
+Run the same host checks locally with `sh tests/release/check_host.sh` on either release-tested host. It needs Moon 2.6.8, Zig 0.15.2, Python 3.12 or later, Node.js 22 or later and the host C toolchain. The native archive test uses a compiled ELF fixture and a temporary state directory.
 
 ## Release-tested configurations
 

@@ -306,7 +306,7 @@ static void test_directories(void) {
 static int rename_after_create(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to,
                                const char *to_path, unsigned flags) {
     KernelOpened entry;
-    int error = kernel_tmpfs_ops.open(fs, to, to_path, KOPEN_CREAT | KOPEN_EXCL | KOPEN_WRONLY, 0600, &entry);
+    int error = kernel_tmpfs_ops.open(fs, to, to_path, KOPEN_CREAT | KOPEN_EXCL | KOPEN_WRONLY, 0600, NULL, &entry);
     if (error) return error;
     kernel_opened_release(&entry);
     return kernel_tmpfs_ops.rename(fs, from, from_path, to, to_path, flags);

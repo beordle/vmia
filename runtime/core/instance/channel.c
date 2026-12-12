@@ -110,7 +110,7 @@ typedef struct {
     KernelPidNotice notices[512];
     unsigned count;
     uint32_t listened; // the channel this process's listener is told of, or 0
-    int space_changed;
+    int space_changed, aborted;
     uint32_t send_once[1024]; // Darwin SEND_ONCE reply channels to notify after unlock
     unsigned send_once_count;
 } Wakeups;
@@ -156,7 +156,8 @@ static void unlock_and_wake(KernelChannels *channels, const Wakeups *wakeups) {
     if (table->host && table->host->notify)
         for (unsigned i = 0; i < wakeups->count; ++i) table->host->notify(table->context, &wakeups->notices[i]);
     if (wakeups->listened && channels->listener) channels->listener(channels->listener_context, wakeups->listened);
-    if (wakeups->space_changed && channels->space_changed) channels->space_changed(channels->space_context);
+    if (wakeups->space_changed && channels->space_changed)
+        channels->space_changed(channels->space_context, wakeups->aborted);
     if (wakeups->send_once_count) {
         static const struct {
             uint32_t bits, size, remote_port, local_port, voucher_port, id;
@@ -301,6 +302,7 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
     }
     channel->backup = 0;
     channel->state = KERNEL_CHANNEL_ABORTED;
+    wakeups->aborted = 1;
     atomic_fetch_add_explicit(&area->notify_seq, 1, memory_order_release);
     atomic_fetch_add_explicit(&area->activity_seq, 1, memory_order_release);
     if (!channel->shut_error) channel->shut_error = shut_error;
@@ -589,6 +591,20 @@ static int queue_message(KernelChannels *channels, uint32_t handle, KernelChanne
     return error;
 }
 
+// A send-possible notification must use the same limits as the next send.
+// Unclaimed moved channels have a tighter limit so starting daemons cannot
+// exhaust the global pool while their receive rights are still in transit.
+static int channel_has_send_space(const KernelChannels *channels, const KernelChannel *ch) {
+    const unsigned max_per_channel = (ch && ch->receive_in) ? 16 :
+                                     (KERNEL_CHANNEL_SLOTS >= 2048 ? 256 : 64);
+    const unsigned global_slot_reserve = KERNEL_CHANNEL_SLOTS >= 512 ? 128 :
+                                         KERNEL_CHANNEL_SLOTS >= 256 ? 64 : 1;
+    unsigned per_chan = ch ? atomic_load_explicit(&ch->queued_count, memory_order_relaxed) : 0;
+    unsigned used = atomic_load_explicit(&channels->area->used_slots, memory_order_relaxed);
+    unsigned free_slots = used < KERNEL_CHANNEL_SLOTS ? KERNEL_CHANNEL_SLOTS - used : 0;
+    return per_chan < max_per_channel && free_slots > global_slot_reserve;
+}
+
 static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
                                 const KernelChannelPart *parts, size_t count, int kind, int nonblock,
                                 uint32_t reply_channel, int bypass_reserve) {
@@ -598,16 +614,7 @@ static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint6
     kernel_channel_lock(channels);
     if (kind == MESSAGE_ONE_WAY && nonblock && !bypass_reserve) {
         KernelChannel *ch = channel_of(channels, handle);
-        // Unclaimed moved channels (e.g. XPC peer ports queued in a starting daemon's service
-        // port) get a tight XNU-like qlimit so request floods cannot starve the global slot pool.
-        const unsigned max_per_channel = (ch && ch->receive_in) ? 16 :
-                                         (KERNEL_CHANNEL_SLOTS >= 2048 ? 256 : 64);
-        const unsigned global_slot_reserve = KERNEL_CHANNEL_SLOTS >= 512 ? 128 :
-                                             KERNEL_CHANNEL_SLOTS >= 256 ? 64 : 1;
-        unsigned per_chan = ch ? atomic_load_explicit(&ch->queued_count, memory_order_relaxed) : 0;
-        unsigned used = atomic_load_explicit(&channels->area->used_slots, memory_order_relaxed);
-        unsigned free_slots = used < KERNEL_CHANNEL_SLOTS ? KERNEL_CHANNEL_SLOTS - used : 0;
-        if (per_chan >= max_per_channel || free_slots <= global_slot_reserve) {
+        if (!channel_has_send_space(channels, ch)) {
             kernel_channel_unlock(channels);
             return -LINUX_EAGAIN;
         }
@@ -1367,14 +1374,7 @@ int kernel_channel_can_send(const KernelChannels *channels, uint32_t handle) {
     if (atomic_load_explicit(&ch->state, memory_order_acquire) != KERNEL_CHANNEL_OPEN ||
         ch->generation != (handle >> HANDLE_INDEX_BITS))
         return 0;
-    const unsigned max_per_channel = ch->receive_in ? 16 :
-                                     (KERNEL_CHANNEL_SLOTS >= 2048 ? 64 : 32);
-    const unsigned global_slot_reserve = KERNEL_CHANNEL_SLOTS >= 512 ? 128 :
-                                         KERNEL_CHANNEL_SLOTS >= 256 ? 64 : 1;
-    unsigned per_chan = atomic_load_explicit(&ch->queued_count, memory_order_relaxed);
-    unsigned used = atomic_load_explicit(&channels->area->used_slots, memory_order_relaxed);
-    unsigned free_slots = used < KERNEL_CHANNEL_SLOTS ? KERNEL_CHANNEL_SLOTS - used : 0;
-    return per_chan < max_per_channel && free_slots > global_slot_reserve;
+    return channel_has_send_space(channels, ch);
 }
 
 void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t host) {

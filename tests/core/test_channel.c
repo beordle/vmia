@@ -92,6 +92,9 @@ static void check_records(void) {
     CHECK(sizeof(KernelChannelSlot) <= 256);
     CHECK(sizeof(KernelChannelArea) - sizeof(shared->area.channels) - sizeof(shared->area.slots) <
           1024 * 1024);
+    // The record budget scales with the configured number of channels and slots.
+    CHECK(sizeof(KernelChannelArea) < (size_t)(KERNEL_CHANNELS + KERNEL_CHANNEL_SLOTS) * 1024);
+    CHECK(sizeof(KernelChannelArea) < sizeof(KernelChannelPayloads));
     CHECK_EQ(sizeof(KernelChannelPayloads), (size_t)KERNEL_CHANNEL_SLOTS * KERNEL_CHANNEL_PAYLOAD);
     CHECK_EQ(kernel_channel_check(&shared->area), 0);
     KernelChannelArea *other = calloc(1, sizeof(*other));

@@ -1,29 +1,19 @@
-name: Setup moon and zig
-description: Install Python, Node.js, zig 0.15.2, and moon 2.6.8 for unified local/CI tasks.
-
+name: Check moon and zig
+description: Verify the preinstalled toolchain on the project runner.
 inputs:
   node:
-    description: Whether to install Node.js (needed for js-syntax and wasm/wasm-mt tasks)
+    description: Require Node.js for JavaScript and WebAssembly tasks
     required: false
     default: 'true'
-
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
-    - if: inputs.node == 'true'
-      uses: actions/setup-node@v4
-      with:
-        node-version: '22'
-    - name: Install zig 0.15.2
-      shell: bash
+    - shell: bash
+      env:
+        CHECK_NODE: ${{ inputs.node }}
       run: |
-        python -m pip install --target "$RUNNER_TEMP/zigpkg" ziglang==0.15.2
-        echo "ZIG=$RUNNER_TEMP/zigpkg/ziglang/zig" >> "$GITHUB_ENV"
-    - name: Install moon 2.6.8
-      shell: bash
-      run: |
-        curl -fsSL https://moonrepo.dev/install/moon.sh | bash -s -- 2.6.8 --no-profile
-        echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+        if [ "$CHECK_NODE" = true ]; then
+          sh tests/release/check_tools.sh
+        else
+          sh tests/release/check_tools.sh --no-node
+        fi

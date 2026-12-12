@@ -655,3 +655,13 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 | Windows：恢复后的库列表 | 恢复的镜像没有"整体映射的库"列表（`WindowsImage.mapped`）：库的页都是匿名内存。拍摄时正在 `dlopen` 中途（已整体映射、还没逐段 `MAP_FIXED`）的库，恢复后的逐段映射找不到它，`dlopen` 失败 |
 | Windows：宿主目录里的名字 | Windows 的 `dir_fs` 把 Windows 文件系统不能原样存放的 guest 名字编码后再用（`core/fs/namecodec.h`：大写字母、保留字符、设备名等），而 Linux 的目录照原样存放。所以 Linux 上以宿主目录为根时用大写名字建的文件、目录（如 check_build 的输出目录 `OUT/M`），迁到 Windows worker 后在同一 guest 路径上找不到（`ENOENT`），反之亦然；恢复时 cwd 或打开的路径文件在这样的路径下则恢复失败。只用小写 ASCII 名字的路径两边相同（`tests/migrate/run.sh` 把 guest 按路径找的文件放在 `/tmp/vmia-migrate-PID`）；pack（imagefs）里的文件两边相同 |
 | Windows：符号链接 | Windows 的 `dir_fs` 没有符号链接：以宿主目录为根时，经符号链接的路径（如 Alpine 的 `/bin/sh`）打不开，用 pack 或 `/bin/busybox` |
+
+### Darwin 可选快照能力与 Linux 多进程暂存
+
+共享快照代码通过 `DarwinSnapshotOps` 使用 Darwin 进程编解码和 dyld cache 重定位。
+选择 `abi-darwin` 的 worker 在保存、恢复时提供这组操作。没有该能力的 worker
+在遇到相应进程状态或重定位区间时返回 ENOTSUP。流格式保持不变。
+
+POSIX 多进程采集由每个 peer 创建可寻址的私有流，再将描述符交给 broker。
+Linux worker 用匿名 memfd，避免依赖宿主临时目录的写权限。Darwin 仍用 tmpfile。
+Linux 验证入口为 `tests/snapshot-lazy/run_linux_qemu.sh`。

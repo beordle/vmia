@@ -37,7 +37,7 @@ objects_init() { # runtime
     _objects_ccache= _objects_hash= _objects_compiler=
     if [ "$_objects_cache" = off ]; then
         _objects_cache=
-    elif command -v ccache >/dev/null 2>&1; then
+    elif command -v ccache >/dev/null 2>&1 && ccache --version >/dev/null 2>&1; then
         _objects_ccache=ccache _objects_cache=
     elif printf '' | sha256sum >/dev/null 2>&1; then
         _objects_hash=sha256sum
