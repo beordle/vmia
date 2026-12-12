@@ -462,8 +462,8 @@ GuestFileDescription *guest_description_find(GuestDescriptionFiles *files, uint3
 // The wrapper of `index` without a reference, or NULL, for a caller that holds the process's files
 // for writing (KSYS_LOCK_FD): no thread of the process is in a call that could let it go.
 GuestFileDescription *guest_description_peek(const GuestDescriptionFiles *files, uint32_t index);
-// Around a find and the making of a wrapper when there is none. A thread that waits lets go of
-// the process's locks meanwhile (kernel_block_begin), as guest_file_position_lock does.
+// Around a find and the making of a wrapper when there is none. Acquire inside
+// the syscall locks. No dropping and reacquiring them in this critical section.
 void guest_description_adopt_lock(GuestDescriptionFiles *files);
 void guest_description_adopt_unlock(GuestDescriptionFiles *files);
 struct KernelObjects;

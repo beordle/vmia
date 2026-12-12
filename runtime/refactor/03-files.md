@@ -225,6 +225,12 @@ int (*host_mapping)(void *obj, HostMapSource *out);         // 阶段 4e 的 mem
 
 **验证用例。** `fixtures/fd_table.c`、`fd_events.c`；`rootfs.*`；`python.*`、`node.*`；`cli.*`（`vim`、`tmux` 覆盖终端 ioctl）；gVisor 的 `read`、`write`、`pread64`、`pwrite64`、`lseek`、`fcntl`、`ioctl`、`getdents`、`stat`、`flock`、`fallocate`、`ftruncate`、`fsync`。
 
+### 接收共享文件描述时的锁顺序
+
+同一宿主进程中的多个客体进程共享 `GuestDescriptionFiles`。接收文件和释放最后一个包装时，`adopting` 保护本地查找、创建和最后一份进程持有的交接。它位于系统调用锁之内。Binder 在接收方文件表中安装事务携带的描述符时，还持有 Binder 锁。此时若为等 `adopting` 而释放文件表锁，同进程的另一个 ioctl 就能取得文件表并等待 Binder。第一个线程再取文件表就会死锁。
+
+因此这段互斥区保持外层锁，不能跨越 `kernel_block_begin` 与 `kernel_block_end`。只保护共享描述的操作，不改变事务的描述符回滚或 `CLOEXEC` 规则。`tests/core/test_fd_table.c` 用并发接收和文件表读锁探测复现反向取锁条件。
+
 ## 3c 挂载表，收回按路径的操作
 
 **涉及的操作。** `OPENAT`、`ACCESSAT`、`STATAT`、`STATX`、`STATFS`、`READLINKAT`、`MKDIRAT`、`MKNODAT`、`UNLINKAT`、`RENAMEAT`、`LINKAT`、`SYMLINKAT`、`FCHMODAT`、`UTIMENSAT`、`CHDIR`、`FCHDIR`、`GETCWD`、`UMASK`。
