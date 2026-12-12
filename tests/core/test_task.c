@@ -42,7 +42,7 @@ static void check_clone(void) {
              KERNEL_TASK_PROCESS);
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | KERNEL_CLONE_FILES, &args),
              KERNEL_TASK_PROCESS);
-    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_FILES, &args), -LINUX_EINVAL);
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_FILES, &args), KERNEL_TASK_PROCESS);
     // CLONE_PIDFD: clone writes the descriptor where CLONE_PARENT_SETTID writes the tid, so not both;
     // a thread's names that thread (Linux 6.9 and later); not with CLONE_DETACHED.
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_PIDFD, &args), KERNEL_TASK_PROCESS);
@@ -60,9 +60,11 @@ static void check_clone(void) {
     // What Linux refuses.
     CHECK_EQ(decode(GUEST_X86_64, PTHREAD & ~(uint64_t)KERNEL_CLONE_SIGHAND, &args), -LINUX_EINVAL);
     CHECK_EQ(decode(GUEST_X86_64, KERNEL_CLONE_SIGHAND, &args), -LINUX_EINVAL);
-    // What this kernel does not do (a thread with its own files, memory shared without vfork, a
-    // namespace) is EINVAL after any applicable capability check.
-    CHECK_EQ(decode(GUEST_X86_64, PTHREAD & ~(uint64_t)KERNEL_CLONE_FILES, &args), -LINUX_EINVAL);
+    // CLONE_FILES and CLONE_FS are independent of thread membership.
+    CHECK_EQ(decode(GUEST_X86_64, PTHREAD & ~(uint64_t)KERNEL_CLONE_FILES, &args), KERNEL_TASK_THREAD);
+    CHECK_EQ(decode(GUEST_X86_64, PTHREAD & ~(uint64_t)KERNEL_CLONE_FS, &args), KERNEL_TASK_THREAD);
+    CHECK_EQ(decode(GUEST_X86_64, PTHREAD & ~(uint64_t)(KERNEL_CLONE_FS | KERNEL_CLONE_FILES), &args),
+             KERNEL_TASK_THREAD);
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_VM, &args), -LINUX_EINVAL);
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_VM | KERNEL_CLONE_FS | KERNEL_CLONE_FILES |
                                       KERNEL_CLONE_SIGHAND, &args), -LINUX_EINVAL);

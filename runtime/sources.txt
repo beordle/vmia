@@ -68,6 +68,7 @@ core/task/exec_hooks.c
 core/syscall.c
 core/syscall_fast.c
 core/trace.c
+core/instance/record.c
 core/sys_misc.c
 core/task/clock.c
 core/task/timer.c
@@ -123,10 +124,12 @@ core/fs/procfs.c
 core/fs/proc_mem.c
 core/fs/proc_userns.c
 core/fs/devfs.c
+core/fs/binder.c
 core/fs/camera.c
 core/audio/dsp.c
 core/gpu/virtgpu.c
 core/fs/sysfs.c
+core/fs/power.c
 core/fs/tmpfs.c
 core/fs/hostfs.c
 core/fs/imagefs.c
@@ -242,10 +245,12 @@ core/event/wake.c
 core/task/sys_task.c
 core/task/observe.c
 core/task/seccomp.c
+core/instance/record.c
 
 # Exactly one host section goes into every build that compiles core/: the host's primitives for
 # core/.
 [host-darwin]
+host/posix/record_file.c
 include host/posix
 host/darwin/host_sync.c
 host/posix/kernel_thread.c
@@ -260,6 +265,7 @@ host/posix/snapshot_session.c
 host/common/postcopy_tcp.c
 
 [host-linux]
+host/posix/record_file.c
 include host/posix
 host/linux/host_sync.c
 host/posix/kernel_thread.c
@@ -579,7 +585,6 @@ host/darwin/darwin_file.c
 host/darwin/proxy_fs.c
 host/posix/host_events.c
 host/darwin/guest_futex.c
-host/darwin/shared_cache.c
 host/darwin/rootfs.c
 host/darwin/rootfs_ipc.c
 host/posix/ipc.c
@@ -605,6 +610,7 @@ host/posix/ipc.c
 # (aarch64_guest.h).
 [darwin-aarch64]
 host/darwin/aarch64_guest.c
+host/darwin/shared_cache.c
 host/darwin/fixed_native.c
 host/darwin/guest_primitives.c
 host/darwin/shadow_share.c
@@ -934,6 +940,7 @@ host/darwin/fetch_trust.c
 # (a worker target's sections), it is that host's `vmia`.
 [cli-main]
 cli/main.c
+cli/trace.c
 cli/install.c
 cli/oci.c
 

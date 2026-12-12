@@ -622,6 +622,8 @@ static int workqueue_entry(KernelTask *task, const DarwinHost *darwin,
                            const DarwinWorkqueue *queue, DarwinAbiThread *thread,
                            uint32_t job, unsigned reused, const DarwinWorkqueueEvent *event, DarwinThreadStart *start) {
     const GuestMemory *memory = task->process->memory;
+    if (task->record.log)
+        record_ipc(task, REC_WORKQUEUE, thread->self_port, 0, 0, 0, 0, job, (int)reused, 0);
     *start = (DarwinThreadStart){
         .pc = queue->workqueue_entry, .sp = thread->pthread, .tls = thread->pthread + queue->registration.tsd_offset,
         .registers = {thread->pthread, thread->self_port, thread->stack_bottom, 0,

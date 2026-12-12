@@ -154,9 +154,12 @@ typedef struct MmSource {
     // The bytes at `contents` stay there, unchanged, while the instance runs (an image's file): a host
     // may read them when the guest does rather than copy them now (WebAssembly's, guest_paged_borrow).
     int lasting;
+    int immutable_file; // the file's contents cannot change for this instance
     // Whether the guest's open file may write the file, for a host whose handle does not say
     // (Windows): a shared mapping may only ever be writable when it may (else -LINUX_EACCES).
     int writable;
+    unsigned mapping_flags; // additional GuestRegion flags set by a device
+    unsigned forbidden_access; // device protection bits mprotect cannot add
     int shared_no_write; // a shared view may never gain write access (e.g. a sealed memfd)
     // What the file is (core/instance/object.h), for a shared mapping: a tmpfs file, whose bytes are a
     // memory object (KernelFileOps.memory_object), whose handle is `host_file` and whose size is

@@ -33,11 +33,13 @@ if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then
 fi
 cocoa_src=$(runtime_sources "$source_dir" display-cocoa)
 cocoa_obj="$stage/display_cocoa.o"
+gpu_metal_obj="$stage/gpu_metal.o"
+xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -c "$source_dir/host/darwin/gpu_metal.m" -o "$gpu_metal_obj"
 xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -c $cocoa_src -o "$cocoa_obj"
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
-xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -DVMIA_HAS_COCOA -I "$source_dir" $cflags $sources "$cocoa_obj" \
+xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -DVMIA_HAS_COCOA -I "$source_dir" $cflags $sources "$cocoa_obj" "$gpu_metal_obj" \
     -framework IOKit -framework CoreFoundation -framework CFNetwork -framework Security \
-    -framework Cocoa -framework QuartzCore -framework IOSurface -framework ImageIO \
+    -framework Cocoa -framework QuartzCore -framework IOSurface -framework ImageIO -framework Metal \
     -Wl,-pagezero_size,0x1000 "$@" -o "$stage/vmia"
 codesign --force --sign - "$stage/vmia"
 codesign --verify --strict "$stage/vmia"

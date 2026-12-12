@@ -8,6 +8,7 @@
 #include "../../host_sync.h"
 #include "core/instance/instance.h"
 #include "core/task/task.h"
+#include "core/task/sys_task.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -90,7 +91,7 @@ static KernelWaiterQueue *device_wait_queue(void *object, int for_write) {
 // 15) may be another than the one that opened the device; else the opener's.
 static GuestFdTable *caller_table(const FuseDevice *device) {
     const KernelTask *task = kernel_current;
-    GuestFdTable *table = task ? kernel_process_fds(task->process) : NULL;
+    GuestFdTable *table = task ? kernel_task_files(task)->table : NULL;
     return table ? table : device->table;
 }
 

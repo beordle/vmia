@@ -15,6 +15,7 @@
 #include "abi/cpu_model.h"
 #include "core/instance/channel.h"
 #include "core/instance/camera.h"
+#include "core/instance/binder_state.h"
 #include "core/instance/code_share.h"
 #include "core/ipc/sysvipc.h"
 #include "core/fs/dcache.h"
@@ -42,6 +43,7 @@
 #include "core/tty/pty.h"
 #include "core/snapshot/session_coord.h"
 #include "core/fs/binfmt_misc.h"
+#include "core/instance/power.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -137,12 +139,19 @@ typedef struct KernelDarwinDevices {
 // the host's functions are NULL where no broker serves them, and the loopback network and egress
 // where the instance has none.
 typedef struct Instance Instance;
+enum { KERNEL_ASLR_BITS_DEFAULT = 24, KERNEL_ASLR_BITS_MAX = 33 };
 struct Instance {
+    struct KernelRecording *record;
     // Instance membership and the owners of shared objects (core/instance/process_table.h).
     // Darwin's supervisor also holds a private table for authenticated host process control
     // (host/darwin/instance_jobs.c). On restore the logical PID stays bound to that worker.
     KernelProcessTable *processes;
     KernelCamera *camera;
+    KernelBinder *binder;
+    KernelPower *power;
+    KernelAttribute *pressure_attr;
+    int psi_legacy; // pre-5.16 Linux PSI trigger windows
+    _Atomic uint32_t *mmap_rnd_bits; // system-wide ASLR policy, or the default when zero
     KernelDarwinScanout *darwin_scanout;
     _Atomic uint64_t *darwin_pointer; // x, y, buttons and scroll deltas
     _Atomic uint64_t *darwin_keyboard; // 8-byte standard USB HID Boot Keyboard report
@@ -329,7 +338,7 @@ typedef struct {
     KernelDnsCache dns_cache;  // transient: no snapshot saves it
     KernelWakePoint dns_settled; // transient, as the wake area
     KernelChannelArea channels;
-    KernelMountSpace mounts;
+    KernelMountSpace mounts[KERNEL_MOUNT_NAMESPACES];
     KernelBinfmtMisc binfmt;
     KernelFuseShared fuse;
     KernelWakeArea wake;
@@ -350,6 +359,11 @@ typedef struct {
     KernelPtyArea ptys; // transient: a snapshot refuses while a terminal is open
     KernelSharedSockets inet_sockets;
     KernelCamera camera;
+    KernelBinder binder;
+    int64_t boot_mono_ns, boot_continuous_ns;
+    KernelPower power;
+    KernelAttribute pressure_attr;
+    _Atomic uint32_t mmap_rnd_bits;
     KernelDarwinScanout darwin_scanout; // transient display contents
     _Atomic uint64_t darwin_pointer;   // transient virtual HID input state
     _Atomic uint64_t darwin_keyboard;  // transient virtual USB HID keyboard report

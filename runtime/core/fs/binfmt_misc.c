@@ -571,6 +571,7 @@ static void bm_type_detach(void *fs) { (void)fs; }
 
 const KernelFsType kernel_binfmt_fs_type = {
     .name = "binfmt_misc",
+    .nodev = 1,
     .user_mountable = 0,
     .mount = bm_type_mount,
     .unmount = bm_type_unmount,

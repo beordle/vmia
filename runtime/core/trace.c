@@ -1,5 +1,6 @@
 // Tracing of system calls (--trace) and the names of the system calls it shows.
 #include "guest.h"
+#include "core/instance/record.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -28,6 +29,7 @@ unsigned linux_trace_parse(const char *setting) {
         else if (len == 4 && !memcmp(start, "proc", 4)) mask |= TRACE_CAT_PROC;
         else if (len == 3 && !memcmp(start, "sig", 3)) mask |= TRACE_CAT_SIG;
         else if (len == 4 && !memcmp(start, "sync", 4)) mask |= TRACE_CAT_SYNC;
+        else if (len == 6 && !memcmp(start, "binder", 6)) mask |= TRACE_CAT_BINDER;
     }
     return mask;
 }
@@ -361,6 +363,10 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
     }
     if (category) *category = cat;
     return name;
+}
+
+const char *record_syscall_name(unsigned abi, int number) {
+    return linux_syscall_name(abi == REC_LINUX_ARM ? GUEST_AARCH64 : GUEST_X86_64, (uint32_t)number, NULL);
 }
 
 GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall *call, GuestSyscallResult res) {

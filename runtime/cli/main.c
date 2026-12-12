@@ -4,6 +4,7 @@
 // variable the runtime has, and carries out the commands.
 
 #include "command.h"
+#include "trace.h"
 #include "environment.h"
 #include "oci.h"
 
@@ -80,6 +81,16 @@ static int detach_paths(RunSpec *spec, const char *state_dir) {
 // either way, so what the host cannot take is the instance's failure, not a usage error.
 static int start(RunSpec *spec, const char *state_dir) {
     char message[256];
+    if (!spec->record && (spec->record_full || spec->record_tid)) {
+        fputs("vmia: recording options require --record /PATH\n", stderr);
+        return EXIT_USAGE;
+    }
+#if !defined(__APPLE__) && !defined(__linux__)
+    if (spec->record) {
+        fputs("vmia: this host does not support recording\n", stderr);
+        return INSTANCE_FAILED;
+    }
+#endif
     spec->state_dir = state_dir;
     // --root names a directory, a local rootfs pack file, or an http(s):// rootfs pack URL.
     if (spec->root_kind == RUN_ROOT_DIRECTORY &&
@@ -119,6 +130,7 @@ static DefaultEnvironment environment;
 static int carry_out(int argc, char **argv);
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "trace")) return vmia_trace(argc, argv);
     int role = instance_role(argc, argv);
     if (role >= 0) return role;
     int status = carry_out(argc, argv);

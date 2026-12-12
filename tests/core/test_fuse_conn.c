@@ -389,12 +389,12 @@ static void check_mount_space(void) {
 
     KernelMountRecord record = {.type = index}, found;
     CHECK_EQ(kernel_mount_space_any(instance, &found), -LINUX_ENOENT);
-    uint32_t generation = atomic_load(&local.shared->mounts.generation);
+    uint32_t generation = atomic_load(&local.shared->mounts[0].generation);
     for (int i = 0; i < KERNEL_RUNTIME_MOUNTS; ++i) {
         snprintf(record.prefix, sizeof(record.prefix), "/mnt/%d", i);
         CHECK(kernel_mount_space_add(instance, &record) > 0);
     }
-    CHECK_EQ(atomic_load(&local.shared->mounts.generation), generation + KERNEL_RUNTIME_MOUNTS);
+    CHECK_EQ(atomic_load(&local.shared->mounts[0].generation), generation + KERNEL_RUNTIME_MOUNTS);
     CHECK_EQ(kernel_mount_space_add(instance, &record), -LINUX_EBUSY);
     snprintf(record.prefix, sizeof(record.prefix), "/mnt/full");
     CHECK_EQ(kernel_mount_space_add(instance, &record), -LINUX_ENOSPC);
@@ -405,14 +405,14 @@ static void check_mount_space(void) {
         char prefix[64];
         snprintf(prefix, sizeof(prefix), "/mnt/%d", i);
         CHECK_EQ(kernel_mount_space_find(instance, prefix, &found), 0);
-        CHECK_EQ(kernel_mount_space_remove(instance, &found), 0);
+        CHECK_EQ(kernel_mount_space_remove(instance, &found, 0, 0), 0);
     }
-    CHECK_EQ(kernel_mount_space_remove(instance, &found), -LINUX_EINVAL);
+    CHECK_EQ(kernel_mount_space_remove(instance, &found, 0, 0), -LINUX_EINVAL);
     CHECK_EQ(kernel_mount_space_any(instance, &found), -LINUX_ENOENT);
     CHECK(kernel_mount_space_add(instance, &found) > 0);
-    CHECK_EQ(kernel_mount_space_remove(instance, &found), -LINUX_EINVAL);
+    CHECK_EQ(kernel_mount_space_remove(instance, &found, 0, 0), -LINUX_EINVAL);
     CHECK_EQ(kernel_mount_space_find(instance, found.prefix, &found), 0);
-    CHECK_EQ(kernel_mount_space_remove(instance, &found), 0);
+    CHECK_EQ(kernel_mount_space_remove(instance, &found, 0, 0), 0);
 }
 
 int main(void) {

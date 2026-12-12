@@ -20,7 +20,7 @@ enum DarwinJobOperation {
     JOB_SERIAL_LIST, JOB_SERIAL_OPEN, JOB_SERIAL_IDENTIFY, JOB_SERIAL_CONTROL, JOB_CHECKPOINT_RESTORED,
     JOB_CHECKPOINT_REJECTED, JOB_INSTANCE_HOST_MEMBER, JOB_WAIT_USAGE,
     JOB_INSTANCE_EXIT, JOB_INSTANCE_EXIT_ACK,
-    JOB_GPU_CONNECT,
+    JOB_GPU_CONNECT, JOB_RECORDING,
 };
 enum { JOB_FORK_INHERIT_PARENT = 1 };
 
@@ -42,6 +42,7 @@ typedef struct {
     union {
         LinuxTermios mode;
         uint64_t serial_ports;
+        struct { int recording, restoring; };
         DarwinChildCpuTimes child_times;
     };
 } JobReply;
@@ -57,12 +58,15 @@ typedef struct InstanceJobs {
     KernelProcessTable table;
     int events;
     int gpu_channel; // borrowed from the private supervisor, zero for a local service
+    unsigned calendar_port; // HOST_NOTIFY_CALENDAR_SET receive right
+    int record_fd;
     int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
     KernelBrokerHolds *holds;
     InstanceExitWatch *exit_watches;
     unsigned exit_watch_count;
     uint32_t death_epoch;
     int32_t restoring;
+    int started; // the initial process received the instance's PID 1
     const HostSerialConfig *serial;
     InstanceDials *dials; // the connections it makes through the proxy; NULL: it does not dial
 } InstanceJobs;

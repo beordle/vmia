@@ -121,7 +121,7 @@ enum {
     KERNEL_FUSE_BACKING = 16,
     // Mounts made at run time (mount(2)) in the instance's mount namespace: ENOSPC beyond, as
     // Linux's fs.mount-max.
-    KERNEL_RUNTIME_MOUNTS = 8,
+    KERNEL_RUNTIME_MOUNTS = 32,
     // Processes that may wait for another's wake-up at once (core/event/wake.h): one doorbell each, as
     // many as the process table has records. Beyond, a process is woken only by its own.
     KERNEL_WAKE_DOORBELLS = HOST_WAKE_DOORBELLS,

@@ -11,12 +11,12 @@
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 #include "core/task/clock.h"
+#include "core/task/sys_cred.h"
 #include "core/task/task.h"
 #include "host/posix/host_events.h"
 #include "host/posix/host_file.h"
 
 #include <pthread.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
@@ -87,6 +87,37 @@ static int copy_timerfd_from_snapshot(GuestFdTable *table, int fd, uint32_t expe
     CHECK(!snapshot_more(&record));
     snapshot_writer_release(&writer);
     return error ? error : guest_fd_add(table, reopened, 0);
+}
+
+static void check_alarm_timerfds(GuestFdTable *table) {
+    KernelTask *task = kernel_current;
+    KernelCredentials saved = task->cred;
+    int had_cred = task->has_cred;
+    task->cred = *kernel_task_cred(task);
+    task->has_cred = 1;
+    const int clocks[] = {KERNEL_CLOCK_REALTIME_ALARM, KERNEL_CLOCK_BOOTTIME_ALARM};
+    KernelTimespec past[2] = {{0, 0}, {0, 1}};
+    for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); ++i) {
+        task->cred.cap_effective |= KERNEL_CAP_BIT(KERNEL_CAP_WAKE_ALARM);
+        int fd = (int)kernel_timerfd_create(table, clocks[i], KOPEN_NONBLOCK);
+        CHECK(fd >= 0);
+        if (fd < 0) break;
+        CHECK_EQ(kernel_timerfd_settime(table, fd, TIMER_ABSTIME, past, NULL), 0);
+        int restored = copy_timerfd_from_snapshot(table, fd, 1);
+        CHECK(restored >= 0);
+        if (restored >= 0) {
+            uint64_t ticks = 0;
+            CHECK_EQ(kernel_file_read(*guest_fd_get(table, restored), &ticks, sizeof(ticks), NULL), sizeof(ticks));
+            CHECK_EQ(ticks, 1);
+            CHECK_EQ(guest_fd_close(table, restored), 0);
+        }
+        task->cred.cap_effective &= ~KERNEL_CAP_BIT(KERNEL_CAP_WAKE_ALARM);
+        CHECK_EQ(kernel_timerfd_create(table, clocks[i], KOPEN_NONBLOCK), -LINUX_EPERM);
+        CHECK_EQ(kernel_timerfd_settime(table, fd, TIMER_ABSTIME, past, NULL), -LINUX_EPERM);
+        CHECK_EQ(guest_fd_close(table, fd), 0);
+    }
+    task->cred = saved;
+    task->has_cred = had_cred;
 }
 
 static void check_timerfd_clocks(GuestFdTable *table, KernelEpollRegistry *reg) {
@@ -407,8 +438,7 @@ static void check_fifo_exclusive_source(KernelEpollRegistry *reg, Instance *inst
 }
 
 static void check_epoll_queue_lifetime(void) {
-    KernelInstanceShared *shared = calloc(1, sizeof(*shared));
-    CHECK(shared != NULL);
+    KernelInstanceShared *shared = test_instance_map();
     if (!shared) return;
     static GuestFdTable table;
     KernelLocalInstance local;
@@ -488,7 +518,7 @@ static void check_epoll_queue_lifetime(void) {
     guest_fd_table_close_all(&table);
     kernel_current = previous;
     kernel_local_instance_destroy(&local);
-    free(shared);
+    test_instance_unmap(shared);
 }
 
 typedef struct {
@@ -546,6 +576,7 @@ int main(void) {
     CHECK(efd >= 0 && epfd >= 0);
     check_epoll_exclusive_validation(&reg, epfd, efd);
     check_fork_waiters(&reg, &instance.local, epfd, efd);
+    check_alarm_timerfds(&files);
 
     uint64_t value = 0;
     CHECK_EQ(kernel_file_read(at(efd), &value, sizeof(value), NULL), -LINUX_EAGAIN);

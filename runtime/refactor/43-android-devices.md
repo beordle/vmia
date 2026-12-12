@@ -1,0 +1,95 @@
+# Android 设备与用户态验证
+
+devfs 提供 `/dev/ashmem`、`/dev/binder`、`/dev/hwbinder` 和 `/dev/vndbinder`。设备由 VMIA 的 guest 内核实现，宿主无需安装 Android 设备驱动。
+
+ashmem 在 tmpfs 的匿名 inode 上保存区域大小、名称和保护掩码。每次打开新区域，复制描述符或传递 FD 时共享原有的区域。映射保留第一次创建时允许的访问权限，已有的可写映射可以继续写。支持 pin、unpin 和管理员显式清除未 pin 的页。尚未接宿主内存压力回收。
+
+Binder 的三个 context 分开注册 context manager。每个打开文件对应一份事务缓冲区和实例内的 endpoint。工作进程通过实例共享表投递事务和通知，接收方把数据写入自己的缓冲区，guest 以只读映射访问。实现覆盖 64 位协议、同步调用及回复、单向调用、标准 Binder 对象和句柄转换、FD 传递、节点强弱引用、死亡通知及 looper 线程池扩展。FD 复用 tmpfs 与实例内 pipe 的描述符传递、实例 broker 的句柄保留，也可转交实例内的 Unix socket 端点。事务描述符池有 4096 个槽，Parcel 数据使用独立的 64 MiB 共享区，单笔最多 256 KiB。投递时即在目标进程的映射中预留缓冲区；单向事务占用目标映射的一半作为配额，含缓冲区元数据，直至接收方发送 `BC_FREE_BUFFER` 才释放。scatter-gather 支持间接缓冲区、父缓冲区指针修正及 FD 数组。SELinux transaction context、binderfs 和活动设备的快照恢复尚未支持。
+
+节点的强弱引用分别计数。导出 Binder 对象时，节点通知固定投递到导出线程的待办队列；读取先清该线程队列，再读进程队列。仍被持有的强弱引用对应的 `BR_INCREFS`、`BR_ACQUIRE` 会先于同一导出线程的事务完成通知交给用户态；若最后一个强引用在通知送达前释放，Linux 会合并这次尚未送达的获取与释放。`BC_INCREFS_DONE` 和 `BC_ACQUIRE_DONE` 才撤销已送达通知阶段的引用保护。事务缓冲区持有翻译后的对象和目标节点引用，`BC_FREE_BUFFER` 或失败回滚时才释放。进程死亡按目标句柄投递 `BR_DEAD_BINDER`；清除通知若与死亡通知交错，则等 `BC_DEAD_BINDER_DONE` 后投递 `BR_CLEAR_DEATH_NOTIFICATION_DONE`。`tests/android/devices.c` 检查多对象顺序、完成通知、引用释放、失败回滚、死亡通知及线程池扩展。引用生命周期和通知队列对照 [Linux Binder 驱动](https://android.googlesource.com/kernel/common/+/refs/heads/android-mainline/drivers/android/binder.c)。
+
+## Binder 跟踪
+
+`/proc/binder/stats` 的 `total_*` 计数不会随环形记录覆写而清零。`tx_states` 显示排队、已投递、已回复及仍被接收方持有缓冲区的事务数；`allocator` 显示目标映射预留、单向配额及共享 Parcel 页的占用。
+`active_tx` 行保留实例事务槽中的来源、目标、状态、目标线程和回复关联，可用于在事件停止后查等待链。
+
+在 Apple Silicon 上运行 `VMIA_ANDROID_RECORD=waits VMIA_ANDROID_STABLE_SECONDS=70 sh tests/android/run_redroid_hv.sh BUILD_DIR/vmia REDROID_ROOTFS 4`，脚本打印的状态目录里会生成 `boot.vmtrace`。使用 `vmia trace waits FILE --comm system_server` 查主线程，使用 `vmia trace timeline FILE --pid PID --kind binder.` 查看整个进程的 Binder 事件。将 waits 改为 full 可增加每次系统调用和 HV 进出记录，默认 off。详见[统一跟踪](tracing.md)。
+
+运行时加 `--trace=binder`，可在 guest 中读取 `/proc/binder/trace` 和 `/proc/binder/stats`。前者是实例共享的 8192 条环形记录，按 `seq` 排序，跨 worker 记录 open、close、事务排队和投递、回复、缓冲区释放、引用和死亡通知、等待及失败路径；覆写条数见 `overwritten`。等待事件每轮实际工作只记录一次，避免无工作唤醒覆盖有用的事务事件。后者显示实例池用量、各 context manager 的等待线程和排队事务，以及跨进程唤醒门铃计数。跟踪默认关闭，不保存 Parcel 内容。`tx` 是事务序号，`wire` 是已识别的 `BC_*` 或 `BR_*` 命令。通知事件中的 `ptr`、`cookie` 是 guest Binder 对象身份值；事务排队显示数据及偏移表字节数，引用事件显示强弱引用计数；写入命令失败时它们分别显示命令游标和写缓冲区大小；`result` 在失败事件中是负 errno，在事务投递事件中是 `BR_*` 命令的整数值。读取的是打开文件时的快照，因此应在故障发生后重新打开。`VMIA_ANDROID_TRACE=1 sh tests/android/run_redroid_hv.sh BUILD_DIR/vmia REDROID_ROOTFS` 会启用跟踪，并在脚本状态目录中保存 `binder-trace.log` 与 `binder-stats.log`。
+
+Linux ARM64 用 `--debug aarch64-4k` 运行需要 4 KiB 页的 guest。Apple Silicon macOS 用 `--engine hv --debug aarch64-4k`。guest 的 Stage 1 采用 4 KiB 页，Hypervisor.framework 的 Stage 2 映射仍采用 16 KiB 宿主页。同一个按 16 KiB 对齐的客体地址块内，只有位于同一 guest 区域、指向同一宿主页的页表项才能复用一次 Stage 2 映射。单独撤销页表项后，最后一个使用该 IPA 的项消失时才解除宿主映射。Stage 1 页表分别控制每个 4 KiB 页的读写与执行权限，文件共享映射保留同一个后备对象。进程可以在 64 KiB 到 4 GiB 之间显式映射，普通分配用 8 GiB 高地址窗口。exec 时高地址窗口按实例的 `vm.mmap_rnd_bits` 设置重新选址，fork 保留父进程地址。目前 macOS 的 4 KiB HV 模式没有快照支持。ELF 装载接受只执行的 PT_LOAD。
+
+Hypervisor.framework 固定宿主文件页时要求宿主映射可写。immutable 文件的内容在实例的生命周期内固定，因此只读共享映射可以在宿主用私有视图，guest 仍保留它的共享映射标志及文件身份。可写共享映射继续直接使用后备文件。
+
+`tests/android/devices.c` 由 Linux guest 测试编译运行，检查 ashmem 跨映射读写、pin/purge 和 Binder 跨进程往返、单个 FD 与 FD 数组传递。`tests/android/servicemanager.sh` 另外使用 rootfs 中的 Android `servicemanager` 和 `service list` 检查实际 Bionic 客户端与服务端。ReDroid 10 ARM64 的 `system/apex` 已展开，运行前在 `/apex` 下按模块名链接；`com.android.runtime.debug` 应对应 `/apex/com.android.runtime`。
+
+## init 使用的文件系统
+
+`/dev` 的新目录、文件、链接和 socket 由实例共享的 tmpfs 保存，预置设备和 PTY 仍经各自的设备接口打开。`security.selinux` 随 tmpfs inode 保存，由具备 `CAP_SYS_ADMIN` 的 guest 进程写入。FD 上的扩展属性操作直接访问该 inode，硬链接、改名、解除链接和跨进程传递 FD 都不会换掉它。也支持 tmpfs 上的 `user.*` 和 `trusted.*`。标签可随 tmpfs 快照保存。VMIA 目前没有 SELinux 策略引擎。
+
+`mount("tmpfs")` 创建独立的 tmpfs，支持通过符号链接定位目标，以及 `mode`、`uid`、`gid`、`size`、`nr_blocks` 和 `nr_inodes` 选项。惰性卸载会从路径查找中摘除挂载树。已打开的 FD 和工作目录继续持有原挂载的 inode。
+
+`unshare(CLONE_NEWNS)` 为调用线程复制文件系统上下文和挂载表。fork 继承调用线程的挂载视图，线程的 cwd、umask 和根目录遵循 CLONE_FS 的共享关系。shared peer group 在实例范围内发布 mount 和 umount，slave 接收上游事件。当前最多容纳 16 个挂载命名空间。命名空间 inode 可通过 `/proc/PID/ns/mnt` 查看，尚不支持 `setns` 或 `clone(CLONE_NEWNS)`。
+
+bind 支持 immutable 启动挂载和实例共享 tmpfs 里的目录。tmpfs bind 持有原 inode，允许两个挂载点访问同一份数据。`MS_BIND | MS_REC` 会按父子顺序复制目录下的子挂载；FUSE 根目录的 bind 共用原连接和设备号，最后一个挂载卸载时才结束连接。`tests/linux/fuse.c` 的 `bind` 模式检查源挂载卸载后目标仍可访问。文件 bind、FUSE 子目录 bind、两个运行时挂载在同一路径上的堆叠和挂载命名空间快照尚未实现。
+
+`tests/android/init_fs.c` 检查 `/dev` 的标签、目录挂载、跨进程访问 inode、卸载后的 FD 和工作目录，以及反复挂载卸载。也检查以 `/proc/self/fd/N` 修改 socket inode 的权限，并通过 `mountinfo` 读取传播组。`tests/android/hv_pages.c` 同时核对 `/proc/self/stat` 发布的初始栈地址在 `/proc/self/maps` 的栈区间内。Bionic 用这两个文件确定主线程的栈边界。
+
+## 进程与 futex
+
+`CLONE_THREAD` 只要求 `CLONE_VM | CLONE_SIGHAND`，文件表与文件系统上下文分别由 `CLONE_FILES`、`CLONE_FS` 决定是否共享。非线程的 `CLONE_FILES` 进程共用带引用计数的文件表；`execve` 先解除共享，再关闭 `CLOEXEC` 描述符。vfork 子进程从共享文件表复制私有表后，转为正式进程时会放弃原共享表的引用。macOS 原生 HV 在单个宿主进程内运行多个 guest 进程，每个 guest 进程各有私有 futex 表；共享映射的 futex 仍使用实例共享表。这避免不同 guest 进程在相同虚拟地址上使用 `FUTEX_PRIVATE_FLAG` 时错误唤醒彼此。Linux worker 的普通宿主 fork 模式无法在两个宿主进程间共享用户态文件表，因此对这类进程 clone 返回 `EOPNOTSUPP`；其 window 模式运行同一套实例内语义。`tests/android/clone_thread_files.c`、`clone_process_shared.c`、`vfork_shared_files_exec.c`、`futex_private_process.c` 和 `child_signal.c` 检查这些语义。
+
+## 实测进度
+
+阻塞的 `BINDER_WRITE_READ` 被信号打断时，`BR_NOOP` 虽已写入读取缓冲区，但 Linux 不推进
+`read_consumed`。VMIA 在错误返回及内部停放时恢复读取前的计数；ARM64 HV 和 shadow
+的中断回归验证了 `EINTR` 与零计数。此前跟踪显示 SurfaceFlinger 的单向事务积压占满
+全局事务槽，令 servicemanager 的无关回复失败。独立的 Parcel 区和目标进程单向配额
+让忙碌的 hwbinder 接收方不能耗尽 `/dev/binder` 的事务描述符；`binder_isolation.c`
+以 700 笔未读取的单向事务和另一 context 的同步往返验证了这一点；还检查无效回复
+会通知原调用者并结束等待。旧实现会在后一场景中一直等待。
+
+macOS 原生 HV 的阻塞 FUSE 读现在停放 guest 线程，不会长期占住有限的宿主 vCPU worker。跨进程 channel 事件会通知目标 worker 的调度器重新检查被停放的字等待。ReDroid 启动时曾观测到 64 个 Binder 事务槽全部占用，其中多数是接收方尚未释放的回复缓冲区，因此扩大了实例事务池；这不改变回复缓冲区的释放时机。
+
+ARM64 Linux 和 Apple Silicon macOS 的设备测试已通过。ARM64 Linux 使用 ReDroid 10 的原装 Bionic、`servicemanager` 和 `service list` 成功完成一次跨进程查询。验证镜像的 OCI manifest 是 `sha256:f41e76f39b5e6343a1608a1c76b117e2f3469f60db068bf8db9b5b6c808724cc`。
+
+原始镜像在 ARM64 Linux 的 VMIA 中已完成属性区初始化并创建 `/dev/socket/property_service`。macOS 原生 HV 用 4 KiB guest 页，通过了单页权限、固定地址替换、共享映射、多个并行子进程及 exec 地址随机化测试。Apple Silicon 上的 ReDroid 10 ARM64 使用 `zygote64`、软件图形栈及兼容的初始 API 级别配置，在原生 HV 中启动到客体 `getprop sys.boot_completed` 返回 `1`；脚本复读第二次仍为 `1`。可用 `sh tests/android/run_redroid_hv.sh BUILD_DIR/vmia REDROID_ROOTFS` 重现，脚本在 APFS 克隆副本中调整启动属性，并把每次客体 `getprop` 结果写到输出的临时目录。原镜像的 32 位 `app_process32` 在 AArch64 worker 上报 `ENOEXEC`，因此这次验证只启用了 64 位 zygote。当前验证不覆盖 32 位 Android 应用。
+
+较早版本的图形检查中，实际 `screencap` 得到 720×1280 纯黑图像，用户 0 为 `RUNNING_LOCKED`。ReDroid 10 的 OMX HAL 和 `mediaserver` 都是 32 位 ARM 可执行文件，当前 Apple Silicon HV 的 64 位 guest 路径无法执行。SystemUI 等待 `media.player` 并触发 ANR。启动脚本仅在克隆的 `/system/lib64/android.hardware.media.omx@1.0.so` 中把 `IOmxStore::getService` 的重试参数改为 false，令已有的缺失服务处理返回，避免该等待永久阻塞；这不提供 OMX 或 `media.player`。脚本也在克隆的 vold 中恢复 SIGCHLD 的正常处理，以便 FUSE helper 可以被回收。两处补丁都检查原始指令字节，不能匹配时立即失败；原镜像保持不变。
+
+## Watchdog 与启动复查
+
+Binder 的等待点属于打开的设备端点。事务、回复、对象通知、线程退出后的工作转交、释放单向事务缓冲区都在锁内标记目的端点，解锁后逐一通知。同一轮可以唤醒多个端点。槽位被复用时保留等待点的序号和监听位，读者被唤醒后仍要检查本线程是否可以取得工作。
+
+ReDroid 的 lmkd 缺少压力监控接口时会退出。ActivityManager 每次更新 OOM 优先级都可能在持锁期间重试连接约 3 秒，权限控制器启动时会累积多次等待。4 KiB HV 的驻留内存模型提供 `/proc/pressure/memory`，每个打开文件描述独立注册 some 或 full 阈值，dup 共享注册，重复写入返回 EBUSY。该模型没有 guest 页面回收和交换等待，累计值为零，已注册的监控不会产生压力事件。宿主 CPU 排队不计入内存压力。这里没有建模宿主内存压力、低内存杀进程或带交换的 guest。
+
+使用展开的 ReDroid 10 目录，保留 OCI 层中的空目录、符号链接和权限。非 root 属主通过 VMIA 的 `user.vmia.owner` 记录，见 15-credentials.md。例如 `/system/bin/logd` 需要保留 1036:1036。避免直接把丢失所有属主的目录用于日志诊断。
+
+```sh
+VMIA_ANDROID_STABLE_SECONDS=150 VMIA_ANDROID_CHECK_USER=1 VMIA_ANDROID_RECORD=waits \
+  sh tests/android/run_redroid_hv.sh "$vmia" "$rootfs" 4
+python3 -B tests/android/cold_boot.py "$vmia" "$rootfs" "$new_report_dir" --runs 10
+```
+
+每轮只将初始根目录打包为 ELFROOT3，挂上独立的 tmpfs 写层和空的 /data。/system 和 /vendor 由只读目录副本提供，保留文件映射，避免访问其余根目录时反复向宿主代理查询路径。指定复查间隔后，脚本在两次客体 getprop 之间按 /proc/PID/comm 辨认 system_server，比对其 PID 和父 PID，检查本轮 DropBox 中是否有 system_server_watchdog 或 system_server_crash。boot-completed.log 记录每次查询的宿主时间、退出状态和属性值。这项检查不验证图形界面或应用可用性。
+
+### 从等待链定位系统服务重启
+
+在一次失败的启动中，`android.fg` 等待事务 26000，调用码 52。服务端 `vold` 的 21 号线程停在 futex 上。ANR 中的 `IVold.prepareUserStorage` 和 init 已经处理的 `selinux.restorecon_recursive` 指向同一次属性更新。Darwin 映射普通 tmpfs 文件时丢失了后端对象身份，两个进程看到同一份字节，却没有等在同一把共享 futex 上。现在两个映射路径都保留对象键和偏移。回归让子进程以只读方式在另一地址映射第二页，关闭描述符后验证第一页不能唤醒它，第二页可以。
+
+另一条路径发生在接收文件描述符与最后一次关闭交错时。映射操作持有打开文件的引用直到回调返回。tmpfs 通过进程的描述表按包装对象身份释放持有权，避免旧包装对象撤销刚刚接收的新引用。测试覆盖描述符被替换、映射关闭以及最后一次释放。
+
+实例内仍有固定资源上限。实际加压中同一次 ioctl 先记录 `resource.limit`，随即记录 `binder.fail`。当时 1024 个节点槽位全部占用，申请量为 1。现在默认节点上限为 4096，持有死节点的引用仍占槽。两轮工作选择只扫描通知位图中的候选节点，仍按线程队列优先和工作序号选择。独立测试验证映射和单向配额失败后预算可继续使用。
+
+### 启动时钟、内存和电源
+
+- ReDroid 脚本明确选择 `--debug boot-clock`。各 worker 使用同一实例的单调时钟与包含休眠时间的启动时钟原点，实时日历保持宿主时间。macOS 使用 Mach 的日历设置通知支持绝对实时 timerfd 的 CANCEL_ON_SET。测试覆盖正常到期和模拟跳变，没有手动更改宿主系统时间。
+- `sysinfo` 与 `/proc/meminfo` 共用 8 GiB 的客体预算。Darwin HV 以有效 EL0 页表项估算 RSS，跨进程发布到进程表，进程退出后不再累计。共享别名可能重复计入，未跟踪的引擎没有该驻留数据。预算减去驻留量是估算值，不能替代 PSS、宿主可回收量或真实的内存压力。
+- `oom_score_adj` 由线程组共享，fork 时继承，打开文件绑定任务身份。进程表快照版本 9 保存分数和普通用户的调整下限。注册 PSI 的默认规则参考 [Linux 6.6](https://raw.githubusercontent.com/torvalds/linux/v6.6/kernel/sched/psi.c)。ReDroid 的 [LowMemDetector](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/android-10.0.0_r1/services/core/jni/com_android_server_am_LowMemDetector.cpp) 使用 1 秒窗口，脚本通过 `--debug psi-5.10` 选择 [Linux 5.10](https://raw.githubusercontent.com/torvalds/linux/v5.10/kernel/sched/psi.c) 的 500 毫秒到 10 秒规则。init 可以设置该文件的属主和权限。
+- `/sys/power/wake_lock`、`wake_unlock` 和调试文件系统的 `wakeup_sources` 共用实例状态。遵循 [Linux wake lock](https://raw.githubusercontent.com/torvalds/linux/v5.10/kernel/power/wakelock.c) 的权限和超时接口。重复获取、解锁、超时次数与活动时间在读写时结算。当前只提供用户唤醒源，最多 128 个名称，不驱动宿主休眠。debugfs 仅支持这里需要的文件，根目录使用 0755，尚未完整实现挂载选项。挂载命名空间的实例上限为 128，回归同时保持 20 个子命名空间存活。
+
+### 连续冷启动的判据
+
+`cold_boot.py` 只在 Apple Silicon macOS 运行。每轮使用新目录和同一份二进制，保存 SHA-256、两次成功读取的时间、system_server 和父进程身份、用户 0 的凭据存储状态、DropBox 标签、客体日志和内核跟踪。遇到失败立即退出，不跳过失败轮次。默认观察时间 150 秒。记录结果在新目录的 `results.json` 和各轮子目录中，运行期间每隔约 10 秒保留等待快照和容量事件。历史是有限环，采样可能遗漏已覆盖的短事件。
+
+启动验收要求两次 `getprop sys.boot_completed` 均返回 `1`、`sys.user.0.ce_available=true`、system_server 与父进程 PID 一致，且未发现系统服务崩溃、Watchdog、容量事件或 DeadSystemException。应用 ANR、StrictMode 和其他 DropBox 标签单列。Camera2 和 Gallery3D 的开机接收器调用 `Camera.getNumberOfCameras`，等待未发布的 `media.camera`。这个镜像的 cameraserver 和 mediaserver 为 ARM32。64 位路径不覆盖相机、完整媒体栈或所有应用正常运行。NetworkStats 的按 UID 计费后端也尚未实现。

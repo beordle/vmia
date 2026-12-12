@@ -416,7 +416,7 @@ static _Noreturn void enter_vcpu(uint64_t pc, uint64_t sp, const AArch64ThreadSt
     // Plain arm64 callers use unsigned indirect branches, including calls into the arm64e cache.
     // Enable instruction-key A only for a main executable that uses the arm64e ABI.
     if (g_vtrace.main_arm64e) enable_pac |= 1ULL << 31;
-    hv_aarch64_prepare_vcpu(&hypervisor, cpu, HV_EL1_BASE, apple_tbi, enable_pac);
+    hv_aarch64_prepare_vcpu(&hypervisor, cpu, HV_EL1_BASE, HV_PAGE_SHIFT, apple_tbi, enable_pac);
     if ((get_sys(HV_SYS_TCR_EL1) & apple_tbi) != apple_tbi ||
         (get_sys(HV_SYS_SCTLR_EL1) & enable_pac) != enable_pac)
         fail("cannot configure Darwin pointer authentication");

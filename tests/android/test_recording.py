@@ -1,0 +1,143 @@
+"""Integration test for VMIA recording on Apple Silicon. Runs only native HV."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def check(vm, tmp):
+    here = Path(__file__).resolve().parent
+    tools = here.parents[1] / "runtime/tools"
+    sys.path.insert(0, str(tools))
+    from trace_report import Elf, android_frames, summarize
+    root = tmp / "fixtures"
+    root.mkdir()
+    home = tmp / "home"
+    home.mkdir()
+    env = dict(os.environ, VMIA_HOME=str(home))
+
+    def cli(*args):
+        return subprocess.check_output([vm, *args], env=env, timeout=40)
+
+    def query(kind, path, *args):
+        return json.loads(cli("trace", kind, path, *args, "--json"))
+
+    for program in ("devices", "record_wait", "boot_kernel", "timerfd_cancel_on_set"):
+        base = here.parent / "elf-runtime/fixtures" if program.startswith("timerfd") else here
+        subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", "-O2", "-Wall",
+                        "-Wextra", "-Werror", base / (program + ".c"), "-o", root / program], check=True)
+    run = ["run", "--engine", "hv", "--debug", "aarch64-4k", "--root", str(root) + ":immutable"]
+    kernel = tmp / "boot.vmtrace"
+    cli(*run, "--debug", "boot-clock", "--record", kernel, "/boot_kernel")
+    seen = {e["event"] for e in query("timeline", kernel)["events"]}
+    assert {"memory.oom_adj", "power.stats", "power.acquire", "power.release", "futex.wake"} <= seen, seen
+    pools = query("timeline", kernel, "--resource", "power.sources")["events"]
+    assert len(pools) == 1 and pools[0]["used"] == pools[0]["capacity"] == 128
+    assert pools[0]["requested"] == 1 and pools[0]["unit"] == "slots"
+    cli(*run, "/boot_kernel", "namespaces")
+    cli(*run, "/boot_kernel", "psi")
+    legacy = tmp / "psi.vmtrace"
+    cli(*run, "--debug", "psi-5.10", "--record", legacy, "/boot_kernel", "psi", "legacy")
+    assert any(e["event"] == "memory.psi" and e["flags"] & 4 and e["object"] == 1000000
+               for e in query("timeline", legacy)["events"])
+    cli(*run, "/timerfd_cancel_on_set", "expire")
+    path = tmp / "devices.vmtrace"
+    cli(*run, "--trace=binder", "--record", path, "--record-full", "/devices", "--check-trace")
+    result = query("timeline", path)
+    m = result["metadata"]
+    assert not any(m[k] for k in ("lost", "gaps", "overwritten", "missing_states")), m
+    events = result["events"]
+    assert m["origin_ns"] <= events[0]["time_ns"] <= events[-1]["time_ns"] <= m["observed_ns"]
+    assert len({(e["source"], e["seq"]) for e in events}) == len(events)
+    assert not query("waits", path)["events"]
+    names = {e["event"] for e in events}
+    assert {"binder.queue", "binder.deliver", "binder.reply", "binder.notify", "binder.fail",
+            "binder.notice_queue", "binder.notice", "sys.retry", "sched.ready", "hv.enter"} <= names
+    limits = [e for e in events if e["event"] == "resource.limit"]
+    assert [(e["resource"], e["capacity"], e["requested"]) for e in limits] == [
+        ("binder.mapping", 131072, 131080), ("binder.async", 65536, 65640)], limits
+    assert all(e["unit"] == "bytes" and e["result"] == -28 and
+               e["used"] == e["tx"] == e["parent"] == 0 for e in limits)
+    assert query("timeline", path, "--resource", "binder.mapping")["events"] == limits[:1]
+    assert [e["args"] for e in query("export", path, "--kind", "resource.limit")["traceEvents"]] == limits
+    queues = {e["tx"]: e for e in events if e["event"] == "binder.queue"}
+    notices = {e["tx"]: e for e in events if e["event"] == "binder.notice_queue"}
+    for e in events:
+        if e["event"] == "binder.reply":
+            assert not queues[e["parent"]]["flags"] & 1
+        if e["event"] == "binder.notice":
+            assert notices[e["tx"]]["object"] == e["object"] != 0
+    tx = next(e["parent"] for e in events if e["event"] == "binder.reply")
+    linked = query("timeline", path, "--tx", str(tx))["events"]
+    assert {"binder.queue", "binder.deliver", "binder.reply"} <= {e["event"] for e in linked}
+    entries = [(e["identity"], e["call"]) for e in events if e["event"] == "sys.enter"]
+    assert len(entries) == len(set(entries))
+    assert all((e["identity"], e["call"]) in entries for e in events if e["event"] == "sys.retry")
+    exported = query("export", path)["traceEvents"]
+    assert {"i", "X", "s", "f"} <= {e["ph"] for e in exported}
+    assert all(e.get("dur", 0) >= 0 for e in exported)
+    report = json.loads(subprocess.check_output(
+        [sys.executable, "-B", tools / "trace_report.py", vm, path], timeout=20))
+    assert report["limits"]["binder.mapping"]["last"] == limits[0]
+    assert report["latency"]["binder.queue"]["count"] == len(queues)
+    assert report["latency"]["binder.service"]["count"] == len([e for e in events if e["event"] == "binder.reply"])
+    assert report["latency"]["hv.slice"]["count"] and report["hv_exit_reasons"]
+    assert report["latency"]["sched.runnable"]["p95_ns"] >= 0
+    short = tmp / "short"
+    short.write_bytes(b"bad recording")
+    for command in (["trace", "timeline", short], [*run, "--record", path, "/devices"]):
+        status = subprocess.run([vm, *command], env=env, capture_output=True, timeout=15)
+        assert status.returncode, command
+    assert query("timeline", path)["metadata"]["session"] == m["session"]
+
+    pending = tmp / "binder.vmtrace"
+    with subprocess.Popen([vm, *run, "--record", pending, "/devices", "--delay-reply"],
+                          env=env, stdout=subprocess.PIPE) as child:
+        assert child.stdout.readline().strip() == b"reply pending"
+        for _ in range(20):
+            waits = query("waits", pending)["events"]
+            caller = next((e for e in waits if e["dependency"] == "binder-thread"), None)
+            if caller:
+                chain = query("waits", pending, "--chain", str(caller["tid"]))["events"]
+                if len(chain) == 2:
+                    break
+            time.sleep(0.02)
+        assert caller and len(chain) == 2, waits
+        assert chain[0]["peer_tid"] == chain[1]["tid"] and chain[0]["tx"]
+        assert child.wait(timeout=30) == 0
+    assert not query("waits", pending)["events"]
+
+    live = tmp / "live.vmtrace"
+    with subprocess.Popen([vm, *run, "--name", "record-wait", "--record", live, "--record-full", "--record-tid", "1", "/record_wait"],
+                          env=env, stdout=subprocess.PIPE) as child:
+        assert child.stdout.readline().strip() == b"waiting"
+        assert int(cli("exec", "record-wait", "/record_wait", "--probe")) >= 32768
+        for _ in range(20):
+            waits = query("waits", live, "--chain", "1")["events"]
+            if waits and waits[0]["dependency"] == "futex":
+                break
+            time.sleep(0.02)
+        assert waits and waits[0]["dependency"] == "futex", waits
+        assert waits[0]["deadline_ns"] > waits[0]["time_ns"]
+        saved = dict(metadata={"session": "fixture"}, events=waits)
+        image = Elf(root / "record_wait", 0)
+        frames = android_frames('----- pid 1 at test -----\n"sample" tid=77\n | sysTid=1\n  at sample.wait()\n')
+        assert (1, 77) not in frames
+        annotated = summarize(saved, saved, images=[(waits[0]["process"], image)], frames=frames)
+        row = annotated["waits"][0]
+        assert row["anr_frames"] == ["at sample.wait()"] and row.get("symbol", "").startswith("record_wait!"), row
+        assert image.lookup(0) is None
+        assert child.wait(timeout=30) == 0
+    after = query("timeline", live)
+    assert after["metadata"]["overwritten"] > 0
+    assert {e["tid"] for e in after["events"]} == {1}
+    assert not query("waits", live)["events"]
+    print("VMIA recording: Binder, live futex, scheduler retries, wrap, filters and Perfetto OK")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        check(str(Path(sys.argv[1]).resolve()), Path(directory))

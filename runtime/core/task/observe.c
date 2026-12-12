@@ -3,6 +3,7 @@
 #include "core/task/observe.h"
 
 #include "core/guest.h"
+#include "core/instance/instance.h"
 #include "core/perf/perf.h"
 #include "core/task/ptrace.h"
 #include "core/task/sys_process.h"
@@ -11,6 +12,10 @@ void kernel_observe_bind(KernelTask *task) {
     KernelProcessTable *table = task->process ? kernel_process_table(task->process) : NULL;
     _Atomic uint32_t *word = table && task->tid > 0 ? kernel_ptable_work(table, task->tid) : NULL;
     task->work = word ? word : &task->own_work;
+    if (task->process && task->process->instance && task->process->instance->record) {
+        KernelPidRecord *record = word ? (KernelPidRecord *)((char *)word - offsetof(KernelPidRecord, work)) : NULL;
+        record_bind(task, record ? record->identity : 0);
+    }
     atomic_fetch_or_explicit(task->work, KERNEL_WORK_REFRESH, memory_order_release);
     // Its signals and its own state are looked at too: a restored, execve'd or new thread may have
     // signals pending, a vfork child's thread a parent to come back to.
@@ -35,7 +40,7 @@ uint32_t kernel_observe_refresh(KernelTask *task) {
     atomic_fetch_and_explicit(task->work, ~(uint32_t)KERNEL_WORK_REFRESH, memory_order_acq_rel);
     uint32_t work = 0;
     if (atomic_load_explicit(&task->seccomp, memory_order_acquire)) work |= KERNEL_WORK_SECCOMP;
-    if (linux_trace_mask()) work |= KERNEL_WORK_TRACE;
+    if (linux_trace_mask() || task->record.log) work |= KERNEL_WORK_TRACE;
     if (kernel_perf_observes(task)) work |= KERNEL_WORK_PERF;
     if (kernel_ptrace_traced(task)) work |= KERNEL_WORK_PTRACE;
     const uint32_t mine = KERNEL_WORK_SECCOMP | KERNEL_WORK_PERF | KERNEL_WORK_TRACE | KERNEL_WORK_PTRACE;

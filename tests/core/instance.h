@@ -10,6 +10,21 @@
 #include "core/instance/instance.h"
 #include "core/task/task.h"
 
+#include <sys/mman.h>
+
+// A fresh mapping is zeroed, page-aligned and committed on demand. calloc
+// need not provide the cache-line alignment of KernelInstanceShared.
+static inline KernelInstanceShared *test_instance_map(void) {
+    void *memory = mmap(NULL, sizeof(KernelInstanceShared), PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(memory != MAP_FAILED);
+    return memory == MAP_FAILED ? NULL : memory;
+}
+
+static inline void test_instance_unmap(KernelInstanceShared *shared) {
+    CHECK_EQ(munmap(shared, sizeof(*shared)), 0);
+}
+
 typedef struct {
     KernelLocalInstance local;
     KernelProcess process;

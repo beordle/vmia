@@ -3,51 +3,32 @@
 #include "core/task/exec_hooks.h"
 #include "core/event/futex.h"
 
-static KernelFutexTable darwin_futex_table;
-static pthread_once_t darwin_futex_once = PTHREAD_ONCE_INIT;
-
-static void init_table_once(void) {
-    kernel_futex_init(&darwin_futex_table);
+void darwin_futex_share(KernelFutexTable *table, KernelFutexShared *shared) {
+    kernel_futex_init(table);
+    kernel_futex_share(table, shared);
 }
 
-static void ensure_initialized(void) {
-    pthread_once(&darwin_futex_once, init_table_once);
+void darwin_futex_reset_after_fork(KernelFutexTable *table) {
+    kernel_futex_reset_after_fork(table);
 }
 
-void darwin_futex_share(KernelFutexShared *shared) {
-    ensure_initialized();
-    kernel_futex_share(&darwin_futex_table, shared);
+int darwin_futex_wake_word(KernelFutexTable *table, const GuestMemory *memory, uint64_t address, int count) {
+    return kernel_futex_wake_word(table, memory, address, count);
 }
 
-void darwin_futex_reset_after_fork(void) {
-    kernel_futex_reset_after_fork(&darwin_futex_table);
+void darwin_futex_interrupt_tid(KernelFutexTable *table, uint32_t tid) {
+    kernel_futex_interrupt_tid(table, tid);
 }
 
-int darwin_futex_wake_word(const GuestMemory *memory, uint64_t address, int count) {
-    ensure_initialized();
-    return kernel_futex_wake_word(&darwin_futex_table, memory, address, count);
-}
-
-void darwin_futex_interrupt_all(void) {
-    ensure_initialized();
-    kernel_futex_interrupt_all(&darwin_futex_table);
-}
-
-void darwin_futex_interrupt_tid(uint32_t tid) {
-    ensure_initialized();
-    kernel_futex_interrupt_tid(&darwin_futex_table, tid);
-}
-
-void darwin_futex_exit_robust_list(const GuestMemory *memory, uint64_t head_addr, uint32_t tid) {
-    ensure_initialized();
+void darwin_futex_exit_robust_list(KernelFutexTable *table, const GuestMemory *memory,
+                                   uint64_t head_addr, uint32_t tid) {
     KernelFutexWords words;
-    kernel_futex_table_words(&words, &darwin_futex_table, NULL, 0);
+    kernel_futex_table_words(&words, table, NULL, 0);
     kernel_futex_exit_robust_list(&words, memory, head_addr, tid);
 }
 
-int64_t darwin_futex_tid(const GuestMemory *memory, const uint64_t args[6], uint32_t tid) {
-    ensure_initialized();
-    return kernel_futex_op_tid(&darwin_futex_table, memory, args, &kernel_block_hooks, tid);
+int64_t darwin_futex_tid(KernelFutexTable *table, const GuestMemory *memory, const uint64_t args[6], uint32_t tid) {
+    return kernel_futex_op_tid(table, memory, args, &kernel_block_hooks, tid);
 }
 
 typedef struct {
@@ -67,14 +48,13 @@ static void lock_process_lock(void *ctx) {
     exec_host_unblock(held->memory);
 }
 
-int darwin_futex_wait_until(const GuestMemory *memory, pthread_mutex_t *lock, uint64_t address, uint32_t expected,
-                            const KernelTimespec *deadline, uint32_t tid) {
-    ensure_initialized();
+int darwin_futex_wait_until(KernelFutexTable *table, const GuestMemory *memory, pthread_mutex_t *lock,
+                            uint64_t address, uint32_t expected, const KernelTimespec *deadline, uint32_t tid) {
     ProcessLock held = {.lock = lock, .memory = memory};
     const KernelFutexHooks hooks = {
         .unlock_before_sleep = lock ? unlock_process_lock : NULL,
         .lock_after_sleep    = lock ? lock_process_lock : NULL,
         .ctx                 = &held,
     };
-    return kernel_futex_wait_private(&darwin_futex_table, memory, address, expected, deadline, &hooks, tid);
+    return kernel_futex_wait_private(table, memory, address, expected, deadline, &hooks, tid);
 }

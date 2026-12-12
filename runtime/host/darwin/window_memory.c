@@ -9,9 +9,12 @@
 #include "window_memory.h"
 #include "abi/guest_abi.h"
 #include "host/posix/errno_map.h"
+#include "core/instance/instance.h"
 #include "core/instance/object.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <stdatomic.h>
 #include <mach/mach.h>
 #include "darwin_vm.h"
 #include <sched.h>
@@ -122,6 +125,201 @@ int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size) {
     return 0;
 }
 
+enum { SUBPAGE = 1 << GUEST_WINDOW_PAGE_SHIFT };
+
+// Consecutive guest pages in the same host mapping share an extent, including a
+// reservation that has no resident pages. Splitting an extent keeps the host view
+// alive until its final extent is gone.
+typedef struct {
+    _Atomic size_t refs;
+    void *base;
+    size_t size;
+    off_t offset;
+    int fd;
+    int flags;
+} DarwinSubpageBacking;
+
+typedef struct {
+    uint64_t start, end;
+    uintptr_t bytes;
+    DarwinSubpageBacking *backing;
+} DarwinSubpageExtent;
+
+typedef struct DarwinSubpageMappings {
+    DarwinSubpageExtent *extents;
+    size_t count, capacity;
+} DarwinSubpageMappings;
+
+// First extent whose end is above guest, or count.
+static size_t subpage_find(const DarwinSubpageMappings *mappings, uint64_t guest) {
+    size_t low = 0, high = mappings->count;
+    while (low < high) {
+        size_t index = low + (high - low) / 2;
+        if (mappings->extents[index].end <= guest) low = index + 1;
+        else high = index;
+    }
+    return low;
+}
+
+static uintptr_t subpage_host(const void *context, uint64_t guest) {
+    const DarwinSubpageMappings *mappings = context;
+    size_t index = subpage_find(mappings, guest);
+    if (index == mappings->count) return 0;
+    const DarwinSubpageExtent *extent = &mappings->extents[index];
+    return guest >= extent->start ? extent->bytes + (guest - extent->start) : 0;
+}
+
+static uint64_t subpage_piece(const void *context, uint64_t guest, uint64_t size) {
+    const DarwinSubpageMappings *mappings = context;
+    size_t index = subpage_find(mappings, guest);
+    if (index == mappings->count) return size;
+    const DarwinSubpageExtent *extent = &mappings->extents[index];
+    uint64_t end = guest < extent->start ? extent->start : extent->end;
+    return size < end - guest ? size : end - guest;
+}
+
+static void position_subpages(DarwinGuestSpace *space, uint64_t base) {
+    space->arena = base;
+    set_up(space, DARWIN_SPACE_SUBPAGES, WINDOW_LOW, DARWIN_HV_EL0_END, base + reserved_size());
+}
+
+int darwin_space_init_subpages(DarwinGuestSpace *space) {
+    darwin_space_init(space, SUBPAGE);
+    int error = window_host_init();
+    if (error) return error;
+    space->subpage_mappings = calloc(1, sizeof(*space->subpage_mappings));
+    if (!space->subpage_mappings) return -LINUX_ENOMEM;
+    space->window.view = (GuestWindow){.subpages = subpage_host, .subpage_piece = subpage_piece,
+                                     .subpage_context = space->subpage_mappings, .size = DARWIN_HV_EL0_END};
+    position_subpages(space, reserved_base());
+    return 0;
+}
+
+void darwin_space_randomize(DarwinGuestSpace *space, const Instance *instance) {
+    if (space->kind != DARWIN_SPACE_SUBPAGES || space->memory.region_count || space->memory.stack.size) return;
+    uint32_t bits = instance && instance->mmap_rnd_bits ? atomic_load(instance->mmap_rnd_bits) : 0;
+    if (!bits) bits = KERNEL_ASLR_BITS_DEFAULT;
+    uint64_t random;
+    arc4random_buf(&random, sizeof(random));
+    position_subpages(space, reserved_base() + (random & ((UINT64_C(1) << bits) - 1)) * SUBPAGE);
+}
+
+static int subpage_range(const DarwinGuestSpace *space, uint64_t start, uint64_t size) {
+    return start >= space->low && start <= space->high && size <= space->high - start &&
+           !((start | size) & (SUBPAGE - 1));
+}
+
+static void subpage_hold(DarwinSubpageBacking *backing) {
+    atomic_fetch_add_explicit(&backing->refs, 1, memory_order_relaxed);
+}
+
+static void subpage_put(DarwinSubpageBacking *backing) {
+    if (atomic_fetch_sub_explicit(&backing->refs, 1, memory_order_acq_rel) != 1) return;
+    munmap(backing->base, backing->size);
+    if (backing->fd >= 0) close(backing->fd);
+    free(backing);
+}
+
+static int subpage_reserve(DarwinSubpageMappings *mappings, size_t needed) {
+    if (needed <= mappings->capacity) return 0;
+    size_t capacity = mappings->capacity ? 2 * mappings->capacity : 32;
+    if (capacity < needed) capacity = needed;
+    if (capacity > SIZE_MAX / sizeof(*mappings->extents)) return -LINUX_ENOMEM;
+    DarwinSubpageExtent *extents = realloc(mappings->extents, capacity * sizeof(*extents));
+    if (!extents) return -LINUX_ENOMEM;
+    mappings->extents = extents;
+    mappings->capacity = capacity;
+    return 0;
+}
+
+// Remove the overlapping extents, keeping the fragments outside the range and
+// optionally taking ownership of one replacement extent. Allocation precedes mutation.
+static int subpage_replace(DarwinSubpageMappings *mappings, uint64_t start, uint64_t end,
+                           const DarwinSubpageExtent *replacement) {
+    size_t first = subpage_find(mappings, start), last = subpage_find(mappings, end - 1);
+    DarwinSubpageExtent *extents = mappings->extents;
+    if (last < mappings->count && extents[last].start < end) ++last;
+    DarwinSubpageExtent kept[3];
+    size_t count = 0;
+    if (first < last && extents[first].start < start) {
+        kept[count] = extents[first];
+        kept[count++].end = start;
+    }
+    if (replacement) kept[count++] = *replacement;
+    if (first < last && extents[last - 1].end > end) {
+        kept[count] = extents[last - 1];
+        kept[count].bytes += end - kept[count].start;
+        kept[count++].start = end;
+    }
+    size_t needed = mappings->count - (last - first) + count;
+    int error = subpage_reserve(mappings, needed);
+    if (error) return error;
+    extents = mappings->extents;
+    for (size_t i = 0; i < count; ++i)
+        if (!replacement || kept[i].start != start) subpage_hold(kept[i].backing);
+    for (size_t i = first; i < last; ++i) subpage_put(extents[i].backing);
+    if (last < mappings->count)
+        memmove(&extents[first + count], &extents[last], (mappings->count - last) * sizeof(*extents));
+    if (count) memcpy(&extents[first], kept, count * sizeof(*extents));
+    mappings->count = needed;
+    return 0;
+}
+
+static int subpage_unmap(DarwinGuestSpace *space, uint64_t start, uint64_t size) {
+    if (size > UINT64_MAX - start || (start | size) & (SUBPAGE - 1)) return -LINUX_EINVAL;
+    return size ? subpage_replace(space->subpage_mappings, start, start + size, NULL) : 0;
+}
+
+static void subpage_destroy(DarwinSubpageMappings *mappings) {
+    for (size_t i = 0; i < mappings->count; ++i) subpage_put(mappings->extents[i].backing);
+    free(mappings->extents);
+    free(mappings);
+}
+
+static int subpage_map(DarwinGuestSpace *space, uint64_t start, uint64_t size, int flags, int fd, off_t offset) {
+    if (!subpage_range(space, start, size) || !size || offset < 0 || (offset & (SUBPAGE - 1)))
+        return -LINUX_EINVAL;
+    size_t mask = window_host.page_size - 1;
+    size_t lead = (size_t)offset & mask;
+    if (size > SIZE_MAX - lead - mask) return -LINUX_ENOMEM;
+    size_t span = (size_t)(lead + size + mask) & ~mask;
+    off_t aligned = offset - (off_t)lead;
+    DarwinSubpageBacking *backing = malloc(sizeof(*backing));
+    if (!backing) return -LINUX_ENOMEM;
+    int kept = fd >= 0 ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
+    if (fd >= 0 && kept < 0) {
+        free(backing);
+        return -linux_errno_from_posix(errno);
+    }
+    // EL0 permissions are established by Stage-1. A private host view must be writable
+    // for a later private write even if the file descriptor is read-only.
+    int protection = PROT_READ | PROT_WRITE;
+    if (fd >= 0 && (flags & MAP_SHARED)) {
+        int status = fcntl(fd, F_GETFL);
+        if (status < 0) {
+            int error = errno;
+            close(kept);
+            free(backing);
+            return -linux_errno_from_posix(error);
+        }
+        if ((status & O_ACCMODE) == O_RDONLY) protection = PROT_READ;
+    }
+    void *base = mmap(NULL, span, protection, flags, fd, aligned);
+    if (base == MAP_FAILED) {
+        int error = errno;
+        if (kept >= 0) close(kept);
+        free(backing);
+        return -linux_errno_from_posix(error);
+    }
+    *backing = (DarwinSubpageBacking){.base = base, .size = span, .offset = aligned, .fd = kept, .flags = flags};
+    atomic_init(&backing->refs, 1);
+    DarwinSubpageExtent extent = {.start = start, .end = start + size, .bytes = (uintptr_t)base + lead,
+                                  .backing = backing};
+    int error = subpage_replace(space->subpage_mappings, start, start + size, &extent);
+    if (error) subpage_put(backing);
+    return error;
+}
+
 // Only the kind changes: what owns the space, and the files it keeps, stay.
 void darwin_space_fit(DarwinGuestSpace *space, int fixed) {
     if (space->kind == DARWIN_SPACE_RESERVED && space->size) return; // owned in-process clone
@@ -168,6 +366,11 @@ int darwin_space_init_like(DarwinGuestSpace *space, const DarwinGuestSpace *mode
     switch (model->kind) {
     case DARWIN_SPACE_LINEAR: return darwin_space_init_linear(space, page, model->size);
     case DARWIN_SPACE_CHUNKED: return darwin_space_init_chunked(space, page, model->shift, model->arena);
+    case DARWIN_SPACE_SUBPAGES: {
+        int error = darwin_space_init_subpages(space);
+        if (!error) position_subpages(space, model->arena);
+        return error;
+    }
     case DARWIN_SPACE_RESERVED: {
         // An in-process clone of the checkpoint reservation (e.g. hv_aarch64 fork): same guest
         // virtual range [reserved_base(), +reserved_size()) backed by its own host reservation,
@@ -193,6 +396,13 @@ int darwin_space_init_like(DarwinGuestSpace *space, const DarwinGuestSpace *mode
 }
 
 void darwin_space_destroy(DarwinGuestSpace *space) {
+    if (space->kind == DARWIN_SPACE_SUBPAGES) {
+        kernel_objects_forget(&space->memory);
+        subpage_destroy(space->subpage_mappings);
+        free(space->memory.regions);
+        *space = (DarwinGuestSpace){0};
+        return;
+    }
     if (space->kind == DARWIN_SPACE_RESERVED && space->size) {
         kernel_objects_forget(&space->memory);
         free(space->memory.regions);
@@ -274,6 +484,7 @@ static int unmap_piece(void *host, uint64_t guest, uint64_t size, void *context)
 
 // [start, start + size) reserved again.
 static int unmap_range(DarwinGuestSpace *space, uint64_t start, uint64_t size) {
+    if (space->kind == DARWIN_SPACE_SUBPAGES) return subpage_unmap(space, start, size);
     darwin_advice_unmapped(&space->advice, start, size);
     return guest_window_each_piece(&space->window.view, start, size, unmap_piece, NULL);
 }
@@ -282,6 +493,7 @@ static int unmap_range(DarwinGuestSpace *space, uint64_t start, uint64_t size) {
 // private file mapping's file kept for madvise (guest_advice.h).
 static int map_range(DarwinGuestSpace *space, uint64_t start, uint64_t size, int protection, int flags, int fd,
                      off_t offset) {
+    if (space->kind == DARWIN_SPACE_SUBPAGES) return subpage_map(space, start, size, flags, fd, offset);
     int error = guest_window_give_slots(&space->window, start, size);
     if (error) return error;
     MapPiece map = {protection, flags, fd, offset, start};
@@ -309,14 +521,15 @@ static int sync_piece(void *host, uint64_t guest, uint64_t size, void *context) 
 void *darwin_space_map(DarwinGuestSpace *space, void *hint, size_t size, int protection, int flags, int fd,
                        off_t offset) {
     if (!darwin_space_managed(space)) return mmap(hint, size, protection, flags, fd, offset);
-    uint64_t mask = window_host.page_size - 1, start = (uintptr_t)hint;
+    uint64_t mask = space->memory.page_size - 1, start = (uintptr_t)hint;
     if (!size || size > space->high - space->low) {
         errno = ENOMEM;
         return MAP_FAILED;
     }
     if (!(flags & MAP_FIXED)) {
         uint64_t aligned = (size + mask) & ~mask;
-        if (aligned > space->next - space->low) {
+        uint64_t base = space->kind == DARWIN_SPACE_SUBPAGES ? space->arena : space->low;
+        if (aligned > space->next - base) {
             errno = ENOMEM;
             return MAP_FAILED;
         }
@@ -345,6 +558,11 @@ void *darwin_space_at(const DarwinGuestSpace *space, uint64_t guest) {
     return (void *)guest_window_host(&space->window.view, guest);
 }
 
+int darwin_space_protect(DarwinGuestSpace *space, uint64_t guest, size_t size, int protection) {
+    if (space->kind == DARWIN_SPACE_SUBPAGES) return 0;
+    return mprotect(darwin_space_at(space, guest), size, protection);
+}
+
 void darwin_space_reset(DarwinGuestSpace *space) {
     if (darwin_space_managed(space) && !space->memory.region_count && !space->memory.stack.size)
         space->next = space->top;
@@ -358,6 +576,8 @@ static int window_map(const MmSpace *space, uint64_t start, uint64_t size, unsig
                       const MmSource *source, uint64_t offset) {
     int fd = source ? (int)source->host_file : -1;
     if (source && fd < 0) return -LINUX_ENOTSUP;
+    if (owner(space)->kind == DARWIN_SPACE_SUBPAGES && source && source->immutable_file)
+        flags &= ~MM_SHARED; // HV must wire a writable host view even for a read-only Stage-2 mapping.
     // Lazy chunk-slot allocation for PROT_NONE anonymous reservations in a chunked window:
     // unbacked chunks already fault on access (zero host VA / RAM), while any already-backed
     // sub-range is reset to PROT_NONE via unmap_range(). Promoting to readable/writable via
@@ -373,6 +593,7 @@ static int window_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
 }
 
 static int window_protect(const MmSpace *space, uint64_t start, uint64_t size, unsigned access) {
+    if (owner(space)->kind == DARWIN_SPACE_SUBPAGES) return 0;
     DarwinGuestSpace *self = owner(space);
     if (access && self->kind == DARWIN_SPACE_CHUNKED) {
         int error = guest_window_give_slots(&self->window, start, size);
@@ -383,12 +604,55 @@ static int window_protect(const MmSpace *space, uint64_t start, uint64_t size, u
 }
 
 static int window_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64_t flags) {
+    if (owner(space)->kind == DARWIN_SPACE_SUBPAGES) {
+        size_t mask = window_host.page_size - 1;
+        uintptr_t previous = 0;
+        for (uint64_t at = start; at < start + size; at += SUBPAGE) {
+            uintptr_t host = guest_window_host(&owner(space)->window.view, at) & ~mask;
+            if (!host || host == previous) continue;
+            int error = sync_piece((void *)host, at, window_host.page_size, &flags);
+            if (error) return error;
+            previous = host;
+        }
+        return 0;
+    }
     return guest_window_each_piece(&owner(space)->window.view, start, size, sync_piece, &flags);
 }
 
 static int window_advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice) {
     DarwinGuestSpace *self = owner(space);
-    return darwin_advice_advise(&self->advice, &self->window.view, space, start, size, advice);
+    if (self->kind != DARWIN_SPACE_SUBPAGES)
+        return darwin_advice_advise(&self->advice, &self->window.view, space, start, size, advice);
+    switch (advice) {
+    case 0: case 1: case 2: case 3: // access-pattern hints
+    case 10: case 11:               // DONTFORK and DOFORK, recorded by core
+    case 16: case 17:               // DONTDUMP and DODUMP
+    case 18: case 19:               // WIPEONFORK and KEEPONFORK, recorded by core
+        return 0;
+    case 4: case 24: // DONTNEED and DONTNEED_LOCKED
+        for (uint64_t at = start, end = start + size; at < end;) {
+            DarwinSubpageMappings *mappings = self->subpage_mappings;
+            size_t index = subpage_find(mappings, at);
+            if (index == mappings->count) break;
+            DarwinSubpageExtent extent = mappings->extents[index];
+            if (at < extent.start) at = extent.start;
+            uint64_t stop = extent.end < end ? extent.end : end;
+            if (at >= stop) break;
+            DarwinSubpageBacking *backing = extent.backing;
+            if (!(backing->flags & MAP_SHARED)) {
+                int flags = MAP_PRIVATE;
+                off_t offset = 0;
+                if (backing->fd < 0) flags |= MAP_ANON;
+                else offset = backing->offset + (off_t)(extent.bytes - (uintptr_t)backing->base + at - extent.start);
+                int error = subpage_map(self, at, stop - at, flags, backing->fd, offset);
+                if (error) return error;
+            }
+            at = stop;
+        }
+        return 0;
+    default:
+        return -LINUX_EINVAL;
+    }
 }
 
 // MmHost.share: the same pages as `from`'s shared mapping, a second mapping of them. mach_vm_remap
@@ -399,6 +663,24 @@ static int window_advise(const MmSpace *space, uint64_t start, uint64_t size, ui
 static int window_share(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
                         uint64_t from_start) {
     DarwinGuestSpace *self = owner(space);
+    if (self->kind == DARWIN_SPACE_SUBPAGES) {
+        DarwinGuestSpace *parent = owner(from);
+        if (parent->kind != DARWIN_SPACE_SUBPAGES || !subpage_range(self, start, size) ||
+            !subpage_range(parent, from_start, size)) return -LINUX_EINVAL;
+        DarwinSubpageMappings *origin = parent->subpage_mappings;
+        size_t index = subpage_find(origin, from_start);
+        if (!size) return 0;
+        if (index == origin->count || from_start < origin->extents[index].start ||
+            from_start + size > origin->extents[index].end) return -LINUX_EINVAL;
+        DarwinSubpageExtent extent = origin->extents[index];
+        extent.bytes += from_start - extent.start;
+        extent.start = start;
+        extent.end = start + size;
+        subpage_hold(extent.backing);
+        int error = subpage_replace(self->subpage_mappings, start, start + size, &extent);
+        if (error) subpage_put(extent.backing);
+        return error;
+    }
     int error = guest_window_give_slots(&self->window, start, size);
     if (error) return error;
     mach_vm_address_t target = guest_window_host(&self->window.view, start);
@@ -465,7 +747,7 @@ MmSpace darwin_space_mm(DarwinGuestSpace *space) {
     uint64_t aend = space->arena_end ? space->arena_end
                                      : (space->kind == DARWIN_SPACE_CHUNKED ? space->window.arena_end : 0);
     return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high, .use_window_arena = 1,
-                     .arena_low = space->arena_low, .arena_end = aend,
+                     .arena_low = space->arena_low, .arena_end = space->kind == DARWIN_SPACE_SUBPAGES ? space->top : aend,
                      .host = &window_mm_host, .context = space};
 }
 

@@ -18,7 +18,8 @@ extern const DebugOptionInfo fixed_native_debug_options[];
 
 // Loads `program` and its interpreter (`interpreter_file` NULL: none) from their files, through the
 // images the instance's processes share where they can (core/task/image.h).
-const char *fixed_native_install(DarwinGuestSpace *space, const ElfImage *program, const KernelImageFile *program_file,
+const char *fixed_native_install(DarwinGuestSpace *space, KernelProcess *process, const ElfImage *program,
+                                 const KernelImageFile *program_file,
                                  const ElfImage *interpreter, const KernelImageFile *interpreter_file,
                                  const char *path, size_t argc, char **argv, size_t envc, char **envp,
                                  GuestAddress *sp, GuestAddress *entry);

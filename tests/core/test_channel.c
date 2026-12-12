@@ -5,6 +5,7 @@
 
 #include "check.h"
 #include "core/instance/channel.h"
+#include "core/task/task.h"
 #include "linux_errno.h"
 #include "core/instance/process_table.h"
 
@@ -86,6 +87,14 @@ static int64_t send_text(uint32_t channel, uint64_t id, uint32_t priority, const
 static void check_records(void) {
     // The records hold no payload: the message bytes are a region of their own, which a snapshot
     // never saves.
+    // The POSIX pool now contains 16K channels. Bound both record types and
+    // the remaining metadata independently of the configured pool sizes.
+    CHECK(sizeof(KernelChannel) <= 512);
+    // The object array is host-sized (64 rights on POSIX, 16 by default).
+    // Keep the fixed overhead bounded independently of its capacity.
+    CHECK(sizeof(KernelChannelSlot) - sizeof(((KernelChannelSlot *)0)->objects.ids) <= 128);
+    CHECK(sizeof(KernelChannelArea) - sizeof(shared->area.channels) - sizeof(shared->area.slots) <
+          1024 * 1024);
     // The record budget scales with the configured number of channels and slots.
     CHECK(sizeof(KernelChannelArea) < (size_t)(KERNEL_CHANNELS + KERNEL_CHANNEL_SLOTS) * 1024);
     CHECK(sizeof(KernelChannelArea) < sizeof(KernelChannelPayloads));
@@ -124,6 +133,40 @@ static void check_receive_hint(void) {
     CHECK(kernel_channel_may_receive(&channels, channel));
     CHECK(!kernel_channel_may_receive(&channels, next));
     kernel_channel_release(&channels, next, table.self);
+}
+
+// The receiver may drain a higher-priority Mach packet first. Correlate by
+// the actual channel sequence even when neither message has a call ID.
+static void check_tracked_delivery(void) {
+    fresh_area();
+    uint32_t channel = (uint32_t)kernel_channel_open(&channels, table.self, getpid());
+    KernelRecording *log = calloc(1, sizeof(*log));
+    if (!log) abort();
+    static KernelTask sender;
+    sender.record.log = log;
+    sender.record.current = (RecordEvent){.abi = REC_DARWIN, .identity = 1};
+    KernelTask *saved = kernel_current;
+    kernel_current = &sender;
+    CHECK_EQ(send_text(channel, 0, 0, "a"), 0);
+    CHECK_EQ(send_text(channel, 0, 1, "b"), 0);
+    kernel_current = saved;
+    CHECK_EQ(log->shards[1].next, 2);
+    uint64_t sequence = 0;
+    char buffer[8];
+    for (int i = 1; i >= 0; --i) {
+        RecordEvent *sent = &log->shards[1].slots[i].event;
+        CHECK_EQ(sent->kind, REC_MACH_SEND);
+        CHECK_EQ(sent->object, channel);
+        CHECK_EQ(kernel_channel_receive_tracked(&channels, channel, buffer, sizeof(buffer),
+                                                NULL, NULL, &sequence), 2);
+        CHECK_EQ(buffer[0], 'a' + i);
+        CHECK(sequence && sequence == sent->transaction);
+    }
+    CHECK_EQ(kernel_channel_receive_tracked(&channels, channel, buffer, sizeof(buffer),
+                                            NULL, NULL, &sequence), -LINUX_EAGAIN);
+    CHECK_EQ(sequence, 0);
+    sender.record.log = NULL;
+    free(log);
 }
 
 static void check_one_way(void) {
@@ -519,6 +562,7 @@ int main(void) {
     check_records();
     check_bindings();
     check_receive_hint();
+    check_tracked_delivery();
     check_one_way();
     check_calls();
     check_signals();

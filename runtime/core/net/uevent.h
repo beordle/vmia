@@ -42,6 +42,13 @@ typedef struct {
 // pool. Pointer-free; zeroed is empty.
 enum { KERNEL_NETLINK_PACKETS = HOST_NETLINK_PACKETS, KERNEL_NETLINK_PACKET = 4096 };
 
+enum { KERNEL_NFLOG_GROUPS_PER_SOCKET = 16 };
+typedef struct {
+    uint32_t number; // group + 1, zero when unbound
+    uint32_t copy_range;
+    uint8_t copy_mode;
+} KernelNflogGroup;
+
 typedef struct {
     KernelObjectId id;   // its object; {0, 0} for a free record
     uint32_t protocol;   // LINUX_NETLINK_ROUTE ...
@@ -54,6 +61,7 @@ typedef struct {
     uint32_t reserved;
     uint64_t udev_cursor, camera_cursor; // how far it read the instance's queues (KernelUevents, the camera's)
     KernelWakePoint readable;            // a reply arrived
+    KernelNflogGroup nflog[KERNEL_NFLOG_GROUPS_PER_SOCKET];
 } KernelNetlinkRecord;
 
 typedef struct {
@@ -68,7 +76,7 @@ typedef struct {
     uint32_t free_packet; // index + 1
     uint32_t packets_used; // never used beyond
     uint32_t next_port;   // the last port autobind handed out
-    uint32_t reserved;
+    uint32_t nflog_families;
     KERNEL_SLOT_POOL_STORAGE(record_pool, KERNEL_NETLINK_SOCKETS);
     KernelNetlinkRecord records[KERNEL_NETLINK_SOCKETS];
     KernelNetlinkPacket packets[KERNEL_NETLINK_PACKETS];

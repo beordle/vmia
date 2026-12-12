@@ -226,6 +226,7 @@ runtime/tools/build_linux.sh        LR
 runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
 runtime/tools/pack_rootfs.py        SMVH
+runtime/tools/trace_report.py       I
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/darwin_*             BG
 runtime/worker/ios_*                G
@@ -233,6 +234,11 @@ runtime/tools/build_macos.sh                    BGI
 runtime/tools/build_macos_rosetta.sh      G
 runtime/display/*                   B
 tests/core/*                        EX
+tests/android/test_recording.py     I
+tests/android/record_wait.c         I
+tests/android/boot_kernel.c         I
+tests/android/cold_boot.py          I
+tests/android/*                     L
 tests/cli/*                         E
 tests/arch/*                        X
 tests/windows/*                     WS
@@ -845,6 +851,14 @@ check_I() {
             return
         fi
         sed 's/^/    /' "$out/I.gpu-proxy.log"
+        if command -v zig >/dev/null 2>&1; then
+            if ! python3 "$runtime/../tests/android/test_recording.py" "$darwin_vm"; then
+                fail I "VMIA recording on HV"
+                return
+            fi
+        else
+            printf '%s\n' '    HV recording test skipped (needs zig)'
+        fi
         if ! python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm"; then
             fail I "iOS Simulator framebuffer"
             return

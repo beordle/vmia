@@ -74,7 +74,11 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
         snapshot_put_u16(out, record->darwin_sandbox);
         snapshot_put_u8(out, record->darwin_platform_binary);
         snapshot_put_bytes(out, record->darwin_executable_uuid, sizeof(record->darwin_executable_uuid));
-        if (record->darwin_build_platform) snapshot_put_u32(out, record->darwin_build_platform);
+        if (version >= 9 || record->darwin_build_platform) snapshot_put_u32(out, record->darwin_build_platform);
+        if (version >= 9) {
+            snapshot_put_u16(out, (uint16_t)(record->oom_score_adj + 1000));
+            snapshot_put_u16(out, (uint16_t)(record->oom_score_adj_min + 1000));
+        }
     } else {
         if (record->parent_tid || record->leader_exited || record->children_user_ns || record->children_system_ns) {
             snapshot_put_u32(out, (uint32_t)record->parent_tid);
@@ -127,6 +131,8 @@ static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces 
 }
 
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (table->records[i].oom_score_adj || table->records[i].oom_score_adj_min) return 9;
     if (atomic_load_explicit(&table->darwin_container_count, memory_order_acquire)) return 8;
     if ((table->flags & KERNEL_PID_TABLE_DARWIN_BOOT) || table->darwin_init || table->last_darwin_coalition)
         return 7;
@@ -276,7 +282,14 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
             record->darwin_sandbox = snapshot_get_u16(in);
             record->darwin_platform_binary = snapshot_get_u8(in);
             snapshot_get_bytes(in, record->darwin_executable_uuid, sizeof(record->darwin_executable_uuid));
-            if (snapshot_more(in)) record->darwin_build_platform = snapshot_get_u32(in);
+            if (version >= 9 || snapshot_more(in)) record->darwin_build_platform = snapshot_get_u32(in);
+            if (version >= 9) {
+                int adj = (int)snapshot_get_u16(in) - 1000;
+                int min = (int)snapshot_get_u16(in) - 1000;
+                if (adj > 1000 || min > adj) in->error = -LINUX_EINVAL;
+                record->oom_score_adj = (int16_t)adj;
+                record->oom_score_adj_min = (int16_t)min;
+            }
         } else {
             if (snapshot_more(in)) {
                 record->parent_tid = (int32_t)snapshot_get_u32(in);
@@ -576,8 +589,11 @@ int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, Kern
     }
     if (!error && version >= 8) {
         uint32_t count = snapshot_get_u32(in);
-        if (in->error || !count || count > KERNEL_DARWIN_CONTAINERS || !(table->flags & KERNEL_PID_TABLE_DARWIN_BOOT) ||
-            table->darwin_sandbox_schema != DARWIN_SANDBOX_MACOS_25A362) error = -LINUX_EINVAL;
+        // Version 8 was emitted only for nonempty container registries.
+        // A version 9 Linux process table may carry OOM state alone.
+        if (in->error || (!count && version == 8) || count > KERNEL_DARWIN_CONTAINERS ||
+            (count && (!(table->flags & KERNEL_PID_TABLE_DARWIN_BOOT) ||
+                       table->darwin_sandbox_schema != DARWIN_SANDBOX_MACOS_25A362))) error = -LINUX_EINVAL;
         for (uint32_t i = 0; !error && i < count; ++i) {
             KernelDarwinContainer *entry = &table->darwin_containers[i];
             entry->owner = snapshot_get_u32(in);

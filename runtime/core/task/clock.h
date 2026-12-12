@@ -28,12 +28,16 @@ enum {
     KERNEL_CLOCK_REALTIME_COARSE = 5,
     KERNEL_CLOCK_MONOTONIC_COARSE = 6,
     KERNEL_CLOCK_BOOTTIME = 7,
+    KERNEL_CLOCK_REALTIME_ALARM = 8,
+    KERNEL_CLOCK_BOOTTIME_ALARM = 9,
     KERNEL_CLOCK_TAI = 11,
 };
 
 // Nanoseconds of the guest's monotonic clock, and of the realtime clock (the host's).
 int64_t kernel_clock_monotonic_ns(void);
 int64_t kernel_clock_realtime_ns(void);
+int64_t kernel_clock_boottime_ns(void);
+void kernel_clock_start(int64_t monotonic, int64_t boottime);
 
 // The host's monotonic clock and its realtime clock, in nanoseconds (each host's host_sync.c). The
 // monotonic clock does not advance while the host is asleep.
@@ -96,6 +100,8 @@ enum { KERNEL_RUSAGE_SELF = 0, KERNEL_RUSAGE_CHILDREN = -1, KERNEL_RUSAGE_THREAD
 // calling thread (KERNEL_RUSAGE_THREAD) or its children waited for (KERNEL_RUSAGE_CHILDREN). 0 or
 // a negative Linux errno.
 typedef int (*KernelHostUsage)(struct KernelTask *task, int who, KernelRusage *out);
+// Linux USER_HZ for times(), /proc CPU counters and AT_CLKTCK.
+enum { KERNEL_USER_HZ = 100 };
 // getrusage(who, address) and times(address), with Linux's semantics, on the host's usage (NULL:
 // ENOSYS). times returns the guest's monotonic clock in clock ticks (USER_HZ, 100 a second).
 // RUSAGE_SELF's and times' own CPU times are the process's (kernel_process_cpu) where the host

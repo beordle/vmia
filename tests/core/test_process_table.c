@@ -276,6 +276,45 @@ static void check_parentless_init_session(void) {
     free(records);
 }
 
+static void check_child_exit_identity(void) {
+    KernelProcessTable table;
+    KernelProcessTableHost mailbox = recording;
+    mailbox.child_signal_mailbox = 1;
+    KernelPidTable *records = new_table(&table, &mailbox);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL), 1);
+    int32_t child = fork_of(&table, 1);
+
+    KernelPidRecord record;
+    CHECK_EQ(kernel_ptable_get(&table, child, &record), 0);
+    record.cred.uid = 1234;
+    CHECK_EQ(kernel_ptable_set_cred(&table, child, &record.cred), 0);
+    kernel_ptable_sigchld(&table, 1, KERNEL_SIGCHLD_AUTOREAP);
+    kernel_ptable_exit(&table, child, EXITED_3);
+    CHECK_EQ(kernel_ptable_get(&table, child, &record), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, NULL, NULL), -LINUX_ECHILD);
+    LinuxSignalfdSiginfo info = {0};
+    CHECK_EQ(kernel_ptable_take_child_signal(&table, child, &info, NULL), 0);
+    CHECK_EQ(kernel_ptable_take_child_signal(&table, 1, &info, NULL), 1);
+    CHECK_EQ(info.ssi_pid, (uint32_t)child);
+    CHECK_EQ(info.ssi_uid, 1234);
+    CHECK_EQ(info.ssi_status, 3);
+    CHECK_EQ(kernel_ptable_take_child_signal(&table, 1, &info, NULL), 0);
+
+    child = fork_of(&table, 1);
+    kernel_ptable_sigchld(&table, 1, KERNEL_SIGCHLD_IGNORE);
+    kernel_ptable_exit(&table, child, EXITED_0);
+    kernel_ptable_sigchld(&table, 1, KERNEL_SIGCHLD_AUTOREAP);
+    CHECK_EQ(kernel_ptable_take_child_signal(&table, 1, &info, NULL), 0);
+
+    child = fork_of(&table, 1);
+    kernel_ptable_exit(&table, child, EXITED_3);
+    CHECK(kernel_ptable_needs_child_receiver(&table, 1));
+    kernel_ptable_exit(&table, 1, EXITED_0);
+    CHECK_EQ(kernel_ptable_take_child_signal(&table, 1, &info, NULL), 0);
+    CHECK_EQ(records->child_signals[0].info.ssi_signo, 0);
+    free(records);
+}
+
 static void check_exit_watch_identity(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, &recording);
@@ -1270,6 +1309,7 @@ int main(void) {
     check_clone_signal_policy();
     check_clone_parent();
     check_parentless_init_session();
+    check_child_exit_identity();
     check_exit_watch_identity();
     check_child_signal_mailbox();
     check_observed_child_job();

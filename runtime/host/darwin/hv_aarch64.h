@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_DARWIN_HV_AARCH64_H
 
 // Apple Hypervisor.framework AArch64 hardware execution backend (parallel to fixed_native.h).
-// Runs unmodified AArch64 Linux ELFs natively in EL0 with a 16 KiB Stage-1 page table over
+// Runs unmodified AArch64 Linux ELFs natively in EL0 with 16 KiB or 4 KiB Stage-1 pages over
 // DarwinGuestSpace, reusing 100% of core/ (syscalls, fs, net, GPU, audio) and interoperable
 // with fixed_native (shadow) snapshots for bidirectional live migration.
 

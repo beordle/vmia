@@ -136,6 +136,12 @@ static int install(KernelUnix *view, GuestFdTable *files, uint32_t ref, unsigned
     return guest_fd_add(files, resource, cloexec ? GUEST_FD_CLOEXEC : 0);
 }
 
+int kernel_unix_install_right(KernelUnix *view, GuestFdTable *files, uint32_t ref, unsigned open_flags,
+                              int cloexec) {
+    int error = kernel_unix_hold(view, ref, view->table->self);
+    return error ? error : install(view, files, ref, open_flags, cloexec);
+}
+
 int kernel_unix_file(const GuestFdResource *resource, uint32_t *ref, unsigned *open_flags) {
     if (!resource || resource->ops != &unix_file_ops) return 0;
     UnixFile *file = resource->metadata;

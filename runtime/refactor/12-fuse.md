@@ -1,9 +1,21 @@
 # FUSE inside the guest
 
-Status: implemented on the Linux worker and the Windows x64 worker, with the amendments below;
+Status: implemented on the Linux, Windows x64, and macOS ARM64 workers, with the amendments below;
 what is still missing is listed in 90-known-defects.md ("FUSE"). Tests: `tests/core/test_channel.c`,
 `tests/core/test_fuse_conn.c`, and the guest end-to-end test `tests/linux/fuse.c` (run by
-`tests/linux/run.sh` and `tools/wine_smoke.sh`).
+`tests/linux/run.sh` and `tools/wine_smoke.sh`; the ARM64 guest test also passes under macOS HV and shadow).
+
+The macOS `mmap` paths resolve `KernelFileOps.host_file` before asking for a native file
+descriptor. A FUSE passthrough open therefore maps its backing file for both `MAP_PRIVATE` and
+`MAP_SHARED`; mapping the FUSE descriptor itself has no host file and returns `ENODEV`. The
+end-to-end test maps and checks both forms of the passthrough open.
+
+`/proc/filesystems` enumerates the types in the guest's `mount(2)` registry, using each type's
+`nodev` bit; internal bind records are excluded, including the named FUSE bind record. Thus it reports `fuse`,
+`binfmt_misc`, and `tmpfs`, with no `sdcardfs` entry. Android's sdcard daemon reads this file to
+choose its FUSE path. It is a view of the guest's registered capabilities, independent of the
+host's filesystem list or the current mount table. The generic Linux smoke test checks that the
+file exists and lists `tmpfs`.
 
 Amendments made while implementing (they override the sections below where they differ):
 

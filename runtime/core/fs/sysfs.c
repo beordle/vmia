@@ -1,6 +1,7 @@
 // sysfs and the default /etc files (core/kernfs.h): small generated file systems without state.
 
 #include "kernfs.h"
+#include "core/fs/power.h"
 #include "../abi_wire.h"
 #include "core/task/cred.h"
 #include "core/task/sys_cred.h"
@@ -118,17 +119,55 @@ static char *cpu_range(size_t *length) {
     return copy_text(range, length);
 }
 
+#define CPU_ROOT "devices/system/cpu"
+enum { CPU_ROOT_INO = 3500, CPU_ONLINE_INO, CPU_POSSIBLE_INO, CPU_PRESENT_INO, CPU_FIRST_INO };
+
 static const Entry sys_entries[] = {
     {"", 3000, NULL},
     {"devices", 3000, NULL},
     {"kernel", 3010, NULL},
+    {"kernel/debug", 3011, NULL},
     {"devices/system", 3000, NULL},
-    {"devices/system/cpu", 3000, NULL},
-    {"devices/system/cpu/online", 3001, cpu_range},
-    {"devices/system/cpu/possible", 3001, cpu_range},
-    {"devices/system/cpu/present", 3001, cpu_range},
+    {CPU_ROOT, CPU_ROOT_INO, NULL},
+    {CPU_ROOT "/online", CPU_ONLINE_INO, cpu_range},
+    {CPU_ROOT "/possible", CPU_POSSIBLE_INO, cpu_range},
+    {CPU_ROOT "/present", CPU_PRESENT_INO, cpu_range},
 };
 enum { SYS_COUNT = sizeof(sys_entries) / sizeof(sys_entries[0]) };
+
+// The CPU IDs in the directory and the range attributes use the same guest inventory.
+static uint64_t cpu_inode(const char *path) {
+    static const char prefix[] = CPU_ROOT "/cpu";
+    if (strncmp(path, prefix, sizeof(prefix) - 1)) return 0;
+    const char *id = path + sizeof(prefix) - 1;
+    if (*id < '0' || *id > '9' || (*id == '0' && id[1])) return 0;
+    char *end;
+    unsigned long cpu = strtoul(id, &end, 10);
+    return !*end && cpu < (unsigned)kernel_online_cpus() ? CPU_FIRST_INO + cpu : 0;
+}
+
+static int cpu_listing(const char *path, uint64_t ino, uint64_t flags, KernelOpened *out) {
+    if (flags & KOPEN_CREAT) return -LINUX_EACCES;
+    int cpus = ino == CPU_ROOT_INO ? kernel_online_cpus() : 0;
+    KernelDirEntry *entries = calloc((size_t)cpus + 5, sizeof(*entries));
+    if (!entries) return -LINUX_ENOMEM;
+    size_t used = 0;
+    entries[used++] = (KernelDirEntry){".", ino, KERNEL_DT_DIR};
+    entries[used++] = (KernelDirEntry){"..", cpus ? 3000 : CPU_ROOT_INO, KERNEL_DT_DIR};
+    if (cpus) {
+        entries[used++] = (KernelDirEntry){"online", CPU_ONLINE_INO, KERNEL_DT_REG};
+        entries[used++] = (KernelDirEntry){"possible", CPU_POSSIBLE_INO, KERNEL_DT_REG};
+        entries[used++] = (KernelDirEntry){"present", CPU_PRESENT_INO, KERNEL_DT_REG};
+    }
+    for (int i = 0; i < cpus; ++i) {
+        KernelDirEntry *entry = &entries[used++];
+        *entry = (KernelDirEntry){.ino = (uint64_t)(CPU_FIRST_INO + i), .type = KERNEL_DT_DIR};
+        snprintf(entry->name, sizeof(entry->name), "cpu%d", i);
+    }
+    return kernel_listing_open(&kernel_sysfs_ops, sys_entries, path, entries, used, ino, LINUX_SYSFS_MAGIC, flags,
+                               out);
+}
+
 
 // A fixed node below /sys: a directory, a file of fixed contents, or a symbolic link to `value`.
 typedef struct {
@@ -331,6 +370,19 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
     uint64_t ino;
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
+    if (!strcmp(full, "kernel")) {
+        KernelDirEntry *items = calloc(3, sizeof(*items));
+        if (!items) return -LINUX_ENOMEM;
+        items[0] = (KernelDirEntry){".", 3010, KERNEL_DT_DIR};
+        items[1] = (KernelDirEntry){"..", 3000, KERNEL_DT_DIR};
+        items[2] = (KernelDirEntry){"debug", 3011, KERNEL_DT_DIR};
+        return kernel_listing_open(&kernel_sysfs_ops, sys_entries, full, items, 3, 3010, LINUX_SYSFS_MAGIC, kflags, out);
+    }
+    if (!strcmp(full, "power") || !strncmp(full, "power/", 6))
+        return kernel_power_open(sys_entries, full, kflags, out);
+    uint64_t cpu = cpu_inode(full);
+    if (!strcmp(full, CPU_ROOT)) cpu = CPU_ROOT_INO;
+    if (cpu) return cpu_listing(full, cpu, kflags, out);
     const SysNode *fixed = sys_node(full);
     if (fixed || !strcmp(full, "devices")) {
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
@@ -365,6 +417,12 @@ static int sysfs_stat(void *fs, KernelFsNode dir, const char *path, int nofollow
     uint64_t ino;
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
+    if (!strcmp(full, "power") || !strncmp(full, "power/", 6)) return kernel_power_stat(full, out);
+    uint64_t cpu = cpu_inode(full);
+    if (cpu) {
+        *out = (KernelStat){.ino = cpu, .blksize = 4096, .mode = 0040555u, .nlink = 2};
+        return 0;
+    }
     const SysNode *fixed = sys_node(full);
     if (fixed) {
         const uint32_t mode = fixed->type == KERNEL_DT_DIR ? 0040555u :
@@ -432,7 +490,7 @@ const KernelFsOps kernel_sysfs_ops = {
     .concurrent = 1,
     .owns = sysfs_owns,
     .adopt_description = sysfs_adopt,
-    .open = sysfs_open,
+    .open = sysfs_open, .chmod = kernel_power_chmod, .chown = kernel_power_chown,
     .stat = sysfs_stat,
     .statfs = sysfs_statfs,
     .readlink = sysfs_readlink,
