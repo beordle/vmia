@@ -4,6 +4,7 @@
 // unlinked files that are still open included.
 
 #include "check.h"
+#include "instance.h"
 #include "linux_errno.h"
 #include "core/task/exec_record.h"
 #include "fs/tmpfs.h"
@@ -171,8 +172,7 @@ static int release_memory(Instance *instance, int64_t hold) {
 
 static void test_memfd_snapshot(void) {
     enum { ADD_SEALS = 1033, GET_SEALS = 1034, SEAL_GROW = 4, ALLOW_SEALING = 2 };
-    KernelInstanceShared *shared = calloc(1, sizeof(*shared));
-    CHECK(shared != NULL);
+    KernelInstanceShared *shared = test_instance_map();
     if (!shared) return;
     static KernelLocalInstance local;
     static GuestFdTable table;
@@ -235,13 +235,12 @@ static void test_memfd_snapshot(void) {
     CHECK_EQ(kernel_tmpfs_destroy(&restored), 0);
     CHECK_EQ(kernel_tmpfs_destroy(&view), 0);
     kernel_local_instance_destroy(&local);
-    free(shared);
+    test_instance_unmap(shared);
 }
 
 // The clean worker path: an fd table is sent ahead of the child, which adopts its reserved holds.
 static void test_description_handoff(void) {
-    KernelInstanceShared *shared = calloc(1, sizeof(*shared));
-    CHECK(shared != NULL);
+    KernelInstanceShared *shared = test_instance_map();
     if (!shared) return;
     static KernelLocalInstance parent, child;
     static KernelTmpFs parent_fs, child_fs;
@@ -307,7 +306,7 @@ static void test_description_handoff(void) {
     guest_fd_table_close_all(&child_table);
     kernel_local_instance_destroy(&child);
     kernel_local_instance_destroy(&parent);
-    free(shared);
+    test_instance_unmap(shared);
 }
 
 int main(void) {
