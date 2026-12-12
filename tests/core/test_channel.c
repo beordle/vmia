@@ -86,7 +86,9 @@ static int64_t send_text(uint32_t channel, uint64_t id, uint32_t priority, const
 static void check_records(void) {
     // The records hold no payload: the message bytes are a region of their own, which a snapshot
     // never saves.
-    CHECK(sizeof(KernelChannelArea) < 1024 * 1024);
+    // The record budget scales with the configured number of channels and slots.
+    CHECK(sizeof(KernelChannelArea) < (size_t)(KERNEL_CHANNELS + KERNEL_CHANNEL_SLOTS) * 1024);
+    CHECK(sizeof(KernelChannelArea) < sizeof(KernelChannelPayloads));
     CHECK_EQ(sizeof(KernelChannelPayloads), (size_t)KERNEL_CHANNEL_SLOTS * KERNEL_CHANNEL_PAYLOAD);
     CHECK_EQ(kernel_channel_check(&shared->area), 0);
     KernelChannelArea *other = calloc(1, sizeof(*other));

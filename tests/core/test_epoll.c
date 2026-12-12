@@ -16,6 +16,7 @@
 #include "host/posix/host_file.h"
 
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
@@ -406,10 +407,12 @@ static void check_fifo_exclusive_source(KernelEpollRegistry *reg, Instance *inst
 }
 
 static void check_epoll_queue_lifetime(void) {
-    static KernelInstanceShared shared;
+    KernelInstanceShared *shared = calloc(1, sizeof(*shared));
+    CHECK(shared != NULL);
+    if (!shared) return;
     static GuestFdTable table;
     KernelLocalInstance local;
-    CHECK_EQ(kernel_local_instance_init(&local, &shared, 1, NULL, NULL, NULL), 0);
+    CHECK_EQ(kernel_local_instance_init(&local, shared, 1, NULL, NULL, NULL), 0);
     kernel_host_ready_set_poll(&local.host_ready, host_events_poll_ready);
     local.processes.self = 1;
     KernelProcess process = {.pid = 1, .instance = &local.instance};
@@ -439,7 +442,7 @@ static void check_epoll_queue_lifetime(void) {
     uint32_t event_slot = kernel_object_slot(&local.objects, id);
     CHECK(event_slot > 0 && event_slot <= KERNEL_EVENTS);
     KernelEventRecord *record = event_slot && event_slot <= KERNEL_EVENTS
-                                    ? &shared.events.records[event_slot - 1] : NULL;
+                                    ? &shared->events.records[event_slot - 1] : NULL;
     CHECK(record && kernel_object_same(record->id, id));
     KernelUnixCredentials credentials = {.pid = 1};
     const KernelUnixSendIdentity identity = {.sender = credentials};
@@ -474,7 +477,7 @@ static void check_epoll_queue_lifetime(void) {
     kernel_unix_drop(unix_view, pair[1], 1);
     CHECK(!kernel_object_live(&local.objects, id));
     CHECK(record && record->watch_head == 0);
-    CHECK_EQ(shared.events.watches_free, watch);
+    CHECK_EQ(shared->events.watches_free, watch);
     CHECK_EQ(kernel_unix_count(unix_view), 1);
     kernel_unix_drop(unix_view, pair[0], 1);
     check_timerfd_clocks(&table, &reg);
@@ -485,6 +488,7 @@ static void check_epoll_queue_lifetime(void) {
     guest_fd_table_close_all(&table);
     kernel_current = previous;
     kernel_local_instance_destroy(&local);
+    free(shared);
 }
 
 typedef struct {
