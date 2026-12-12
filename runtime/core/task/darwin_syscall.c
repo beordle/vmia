@@ -4969,10 +4969,10 @@ static int darwin_clock_time_rpc(const GuestMemory *memory, uint64_t address, ui
 }
 
 uint64_t kernel_darwin_recover_pc(KernelTask *task, uint64_t pc) {
-    if (!task->darwin.restart_pending) return pc;
-    task->darwin.restart_pending = 0;
+    if (!__atomic_exchange_n(&task->darwin.restart_pending, 0, __ATOMIC_ACQ_REL)) return pc;
     const DarwinAbiState *state = &task->process->darwin;
-    for (uint32_t i = 0; i < state->restartable_count; ++i) {
+    uint32_t count = __atomic_load_n(&state->restartable_count, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < count; ++i) {
         DarwinRestartableRange range = state->restartable[i];
         if (pc > range.location && pc < range.location + range.length)
             return range.location + range.recovery_offset;
@@ -4983,14 +4983,33 @@ uint64_t kernel_darwin_recover_pc(KernelTask *task, uint64_t pc) {
 static int darwin_restartable_sync(KernelTask *task, const DarwinHost *darwin) {
     KernelProcess *process = task->process;
     DarwinAbiState *state = &process->darwin;
-    if (!state->restartable_count || (process->tasks == task && !task->next_task)) return DARWIN_KERN_SUCCESS;
-    if (!darwin->thread_rendezvous) return DARWIN_KERN_NOT_SUPPORTED;
-    if (state->restartable_sync) return DARWIN_KERN_ALREADY_WAITING;
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    if (!state->restartable_count || (process->tasks == task && !task->next_task)) {
+        kernel_lock_release(task);
+        return DARWIN_KERN_SUCCESS;
+    }
+    if (!darwin->thread_rendezvous) {
+        kernel_lock_release(task);
+        return DARWIN_KERN_NOT_SUPPORTED;
+    }
+    if (state->restartable_sync) {
+        kernel_lock_release(task);
+        return DARWIN_KERN_ALREADY_WAITING;
+    }
     state->restartable_sync = 1;
     for (KernelTask *thread = process->tasks; thread; thread = thread->next_task)
-        if (thread != task) thread->darwin.restart_pending = 1;
+        if (thread != task) __atomic_store_n(&thread->darwin.restart_pending, 1, __ATOMIC_RELEASE);
+    kernel_lock_release(task);
+
     int result = darwin->thread_rendezvous(task);
+
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    if (result != DARWIN_KERN_SUCCESS) {
+        for (KernelTask *thread = process->tasks; thread; thread = thread->next_task)
+            if (thread != task) __atomic_store_n(&thread->darwin.restart_pending, 0, __ATOMIC_RELEASE);
+    }
     state->restartable_sync = 0;
+    kernel_lock_release(task);
     return result;
 }
 
@@ -5002,9 +5021,11 @@ static int darwin_restartable_rpc(KernelTask *task, const DarwinHost *darwin, ui
     DarwinRestartableRange ranges[sizeof(state->restartable) / sizeof(state->restartable[0])];
     uint32_t count = 0;
     if (id == 8000) {
-        if (process->tasks != task || task->next_task) return DARWIN_KERN_NOT_SUPPORTED;
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        int single_and_empty = (process->tasks == task && !task->next_task) && !state->restartable_count;
+        kernel_lock_release(task);
+        if (!single_and_empty) return DARWIN_KERN_NOT_SUPPORTED;
         if (sent < sizeof(DarwinRestartableRequest)) return DARWIN_KERN_INVALID_ARGUMENT;
-        if (state->restartable_count) return DARWIN_KERN_NOT_SUPPORTED;
         DarwinRestartableRequest request;
         if (guest_copy_in(process->memory, address, &request, sizeof(request)))
             return DARWIN_KERN_INVALID_ADDRESS;
@@ -5034,12 +5055,18 @@ static int darwin_restartable_rpc(KernelTask *task, const DarwinHost *darwin, ui
         .ndr = {[4] = 1}, .trailer_size = 8,
     };
     if (id == 8001) reply.result = darwin_restartable_sync(task, darwin);
+    if (count) {
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        if (process->tasks != task || task->next_task || state->restartable_count) {
+            kernel_lock_release(task);
+            return DARWIN_KERN_NOT_SUPPORTED;
+        }
+        memcpy(state->restartable, ranges, count * sizeof(ranges[0]));
+        __atomic_store_n(&state->restartable_count, count, __ATOMIC_RELEASE);
+        kernel_lock_release(task);
+    }
     if (guest_copy_out(process->memory, address, &reply, sizeof(reply)))
         return DARWIN_KERN_INVALID_ADDRESS;
-    if (count) {
-        memcpy(state->restartable, ranges, count * sizeof(ranges[0]));
-        state->restartable_count = count;
-    }
     return DARWIN_KERN_SUCCESS;
 }
 

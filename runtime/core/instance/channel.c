@@ -594,7 +594,7 @@ static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint6
         // Unclaimed moved channels (e.g. XPC peer ports queued in a starting daemon's service
         // port) get a tight XNU-like qlimit so request floods cannot starve the global slot pool.
         const unsigned max_per_channel = (ch && ch->receive_in) ? 16 :
-                                         (KERNEL_CHANNEL_SLOTS >= 2048 ? 64 : 32);
+                                         (KERNEL_CHANNEL_SLOTS >= 2048 ? 256 : 64);
         const unsigned global_slot_reserve = KERNEL_CHANNEL_SLOTS >= 512 ? 128 :
                                              KERNEL_CHANNEL_SLOTS >= 256 ? 64 : 1;
         unsigned per_chan = ch ? atomic_load_explicit(&ch->queued_count, memory_order_relaxed) : 0;
