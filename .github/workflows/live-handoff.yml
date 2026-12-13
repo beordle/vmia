@@ -24,6 +24,17 @@ jobs:
           persist-credentials: false
       - name: Build both launchers and a common guest image
         run: sh tests/matrix/live_fixture.sh "$RUNNER_TEMP/live"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 33066267e8fcf2cc694dc458cf4efa9f46b1e472
+          path: outputs/base-source
+      - name: Build reference Windows worker for the interleaved measurement
+        run: |
+          out="$RUNNER_TEMP/live"
+          EXTRA_CFLAGS=-DVMIA_HANDOFF_PROFILE sh outputs/base-source/runtime/tools/build_windows.sh "$out/base"
+          cp "$out/base/vmia.exe" "$out/public/baseline.exe"
+          sha256sum "$out/public/vmia.exe" "$out/public/baseline.exe"
       - name: Build the offline snapshot measurement codec
         if: inputs.measure_bytes
         run: |

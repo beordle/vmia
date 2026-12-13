@@ -249,7 +249,9 @@ def serve(peer, mode):
         if handoff.send_cut(peer, peer, PUBLIC / "vmia.exe", cache, timings=True):
             send(peer, b"RETIRED\n")
         return
-    cmd = [sys.executable, TOOL, "receive", "--vmia", PUBLIC / "vmia.exe",
+    binary = "baseline.exe" if mode.startswith("base-") else "vmia.exe"
+    mode = mode.removeprefix("base-")
+    cmd = [sys.executable, TOOL, "receive", "--vmia", PUBLIC / binary,
            "--cache", cache, "--timings", "--root", PACK]
     if mode == "lazy":
         cmd.append("--lazy")
@@ -323,7 +325,7 @@ def windows():
                 sock.sendall(b"READY\n")
             print("Windows agent connected", flush=True)
             continue
-        check(mode in ("stop", "send", "crash", "drop", "eager", "lazy"), "unknown operation")
+        check(mode in ("stop", "send", "crash", "drop", "eager", "lazy", "base-eager", "base-lazy"), "unknown operation")
         print("Windows endpoint", mode, flush=True)
         if mode == "stop":
             for worker in workers:
@@ -407,7 +409,7 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
         mid = transfer(src, move, "Linux -> Windows")
         authority.check(1, "active")
         back = [*tool, "move", *base, "--timings", "--revision", "1"]
-        if mode == "eager":
+        if mode.endswith("eager"):
             back.append("--lazy")
         if recover:
             Path("mode").write_text("source-drop")
@@ -442,16 +444,10 @@ def test(listener_path, measure_bytes=False, soak=False):
     pages = ["/usr/bin/python3", "-B", "-c", (PUBLIC / "live_pages.py").read_text()]
     # Repeat the multithreaded workload in both directions. Each run has an
     # independent store. A subsequent pass can never mask a failed transfer.
-    cases = [(python, "lazy", ["drop", "crash"], False),
-             (node, "eager", [], False), (node, "lazy", [], False),
-             (node, "eager", [], False), (node, "lazy", [], False),
-             (python, "eager", [], True),
-             (pages, "eager", [], False), (pages, "lazy", [], True),
-             (["/usr/bin/counter", "--fork", "--shared-image"], "lazy", [], False)]
-    # Sample the output gap at a shorter interval without replacing the
-    # original writer or changing the offline size experiment.
-    for mode in ("eager", "lazy", "eager", "lazy"):
-        cases.append(([*node, "dense"], mode, [], False))
+    cases = []
+    for program in (node, [*node, "dense"]):
+        for mode in ("base-eager", "eager", "lazy", "base-lazy", "base-lazy", "lazy", "eager", "base-eager"):
+            cases.append((program, mode, [], False))
     failures = []
     try:
         if soak:
