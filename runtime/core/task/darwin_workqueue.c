@@ -20,11 +20,13 @@ enum {
     BSDTHREAD_CTL_QOS_OVERRIDE_RESET = 0x200, BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH = 0x400,
     BSDTHREAD_CTL_QOS_DISPATCH_ASYNC_ADD = 0x401, BSDTHREAD_CTL_QOS_DISPATCH_ASYNC_RESET = 0x402,
     WORKQ_ALLOW_KILLSIGS = 0x1000, BSDTHREAD_CTL_DISPATCH_APPLY_ATTR = 0x2000,
-    WORKQ_RETURN = 4, WORKQ_NEW_SPI = 0x10, WORKQ_REQUEST = 0x20, WORKQ_KEVENT_RETURN = 0x40,
+    WORKQ_RETURN = 4, WORKQ_NEW_SPI = 0x10, WORKQ_REQUEST = 0x20, WORKQ_REQUEST_COOPERATIVE = 0x30,
+    WORKQ_KEVENT_RETURN = 0x40,
     WORKQ_WORKLOOP_RETURN = 0x100, WORKQ_SETUP_DISPATCH = 0x400,
     WORKQ_THREAD_PRIORITY_QOS = 0x4000, WORKQ_THREAD_OVERCOMMIT = 0x10000, WORKQ_THREAD_REUSE = 0x20000,
     WORKQ_THREAD_NEW_SPI = 0x40000, WORKQ_THREAD_KEVENT = 0x80000, WORKQ_THREAD_EVENT_MANAGER = 0x100000,
     WORKQ_THREAD_TSD_BASE_SET = 0x200000, WORKQ_THREAD_WORKLOOP = 0x400000,
+    WORKQ_THREAD_COOPERATIVE = 0x01000000,
     PTHREAD_PRIORITY_EVENT_MANAGER_FLAG = 0x02000000,
     PRIORITY_OVERCOMMIT = 0x80000000u, PRIORITY_QOS_MASK = 0x3f00,
     WORKQ_STACK = 512 * 1024, PTHREAD_OFFSET = 12 * 1024, WORKQ_WORKERS_MAX = 64,
@@ -177,13 +179,21 @@ static int64_t workqueue_configure(KernelTask *task, const uint64_t args[6]) {
     return 0;
 }
 
+// libdispatch selects a different root queue for each pool, even at the
+// same QoS. Cooperative requests use a separate operation, while
+// overcommit requests use a flag in the incoming pthread priority.
+static const uint32_t pool_flags[DARWIN_WORKQ_POOLS] = {
+    [DARWIN_WORKQ_OVERCOMMIT] = WORKQ_THREAD_OVERCOMMIT,
+    [DARWIN_WORKQ_COOPERATIVE] = WORKQ_THREAD_COOPERATIVE,
+};
+
 static uint32_t take_job(DarwinWorkqueue *queue) {
     for (unsigned qos = 6; qos; --qos) {
-        for (unsigned overcommit = 0; overcommit < 2; ++overcommit) {
-            uint32_t *jobs = &queue->pending[overcommit][qos];
+        for (unsigned pool = 0; pool < DARWIN_WORKQ_POOLS; ++pool) {
+            uint32_t *jobs = &queue->pending[pool][qos];
             if (!*jobs) continue;
             --*jobs;
-            return qos | (overcommit ? WORKQ_THREAD_OVERCOMMIT : 0);
+            return qos | pool_flags[pool];
         }
     }
     return 0;
@@ -801,10 +811,16 @@ static int64_t request_workers(KernelTask *task, const DarwinHost *darwin,
                                const uint64_t args[6]) {
     DarwinWorkqueue *queue = &task->process->darwin.workqueue;
     uint32_t priority = (uint32_t)args[3];
-    unsigned qos = priority_qos(priority), overcommit = (priority & PRIORITY_OVERCOMMIT) != 0;
-    if (!queue->opened || !darwin->thread_start || !qos || !args[2] || args[2] > INT32_MAX)
+    unsigned qos = priority_qos(priority);
+    if (!queue->opened || !darwin->thread_start || !qos || !args[2] || args[2] > UINT16_MAX)
         return -LINUX_EINVAL;
-    uint32_t *pending = &queue->pending[overcommit][qos];
+    unsigned pool = priority & PRIORITY_OVERCOMMIT ? DARWIN_WORKQ_OVERCOMMIT : DARWIN_WORKQ_NORMAL;
+    if (args[0] == WORKQ_REQUEST_COOPERATIVE) {
+        if (args[2] != 1) return -LINUX_ENOTSUP;
+        if (pool == DARWIN_WORKQ_OVERCOMMIT) return -LINUX_EINVAL;
+        pool = DARWIN_WORKQ_COOPERATIVE;
+    }
+    uint32_t *pending = &queue->pending[pool][qos];
     uint32_t count = (uint32_t)args[2];
     if (count > UINT32_MAX - *pending) return -LINUX_EAGAIN;
 
@@ -814,7 +830,7 @@ static int64_t request_workers(KernelTask *task, const DarwinHost *darwin,
 
     unsigned start = count - woken;
     while (start && queue->workers < WORKQ_WORKERS_MAX) {
-        uint32_t flags = qos | (overcommit ? WORKQ_THREAD_OVERCOMMIT : 0);
+        uint32_t flags = qos | pool_flags[pool];
         // Do not place spawned jobs in *pending before spawn_worker(): spawn_worker()
         // releases abi_lock around mmap/mprotect, and a returning worker calling take_job()
         // would steal the pending slot while spawn_worker() still launches a second thread,
@@ -838,7 +854,7 @@ static int dispatch_pending_event(KernelTask *task, const DarwinHost *darwin);
 
 static uint64_t total_pending_jobs(const DarwinWorkqueue *queue) {
     uint64_t total = 0;
-    for (unsigned o = 0; o < 2; ++o)
+    for (unsigned o = 0; o < DARWIN_WORKQ_POOLS; ++o)
         for (unsigned q = 1; q <= 6; ++q)
             total += queue->pending[o][q];
     return total;
@@ -852,9 +868,11 @@ static void dispatch_pending_jobs(KernelTask *task, const DarwinHost *darwin) {
         uint32_t job = take_job(queue);
         if (!job) return;
         if (spawn_worker(task, darwin, job, NULL)) {
-            unsigned overcommit = (job & WORKQ_THREAD_OVERCOMMIT) != 0;
+            unsigned pool = DARWIN_WORKQ_NORMAL;
+            if (job & WORKQ_THREAD_OVERCOMMIT) pool = DARWIN_WORKQ_OVERCOMMIT;
+            else if (job & WORKQ_THREAD_COOPERATIVE) pool = DARWIN_WORKQ_COOPERATIVE;
             unsigned qos = job & 7;
-            if (qos >= 1 && qos <= 6) ++queue->pending[overcommit][qos];
+            if (qos >= 1 && qos <= 6) ++queue->pending[pool][qos];
             return;
         }
         --need;
@@ -1525,7 +1543,7 @@ int64_t kernel_darwin_workqueue(KernelTask *task, const DarwinHost *darwin,
         queue->config.serial_number_offset = args[2];
         return 0;
     case WORKQ_SETUP_DISPATCH: return workqueue_configure(task, args);
-    case WORKQ_REQUEST: return request_workers(task, darwin, args);
+    case WORKQ_REQUEST: case WORKQ_REQUEST_COOPERATIVE: return request_workers(task, darwin, args);
     case WORKQ_KEVENT_RETURN: case WORKQ_WORKLOOP_RETURN:
         return return_with_changes(task, darwin, args, continuation);
     case WORKQ_RETURN: return return_worker(task, darwin, continuation);

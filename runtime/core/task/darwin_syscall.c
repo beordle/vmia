@@ -14939,8 +14939,12 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
             return;
         }
     }
-    snapshot_begin(out, SNAPSHOT_DARWIN_PROCESS,
-                   SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(4));
+    // Version 4 widened the IOKit masks. Only add a third pending
+    // pool (version 5) when a cooperative request needs to survive.
+    unsigned version = 4;
+    for (unsigned q = 1; q <= 6; ++q)
+        if (st->workqueue.pending[DARWIN_WORKQ_COOPERATIVE][q]) version = 5;
+    snapshot_begin(out, SNAPSHOT_DARWIN_PROCESS, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(version));
     snapshot_put_u64(out, st->shared_cache_base);
     snapshot_put_u32(out, (uint32_t)st->platform_code);
     snapshot_put_u32(out, st->next_port);
@@ -15050,7 +15054,7 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
     snapshot_put_u32(out, wq->opened);
     snapshot_put_u32(out, wq->workers);
     snapshot_put_u32(out, wq->memory_pressure_started);
-    snapshot_put_bytes(out, wq->pending, sizeof(wq->pending));
+    snapshot_put_bytes(out, wq->pending, version >= 5 ? sizeof(wq->pending) : 2 * sizeof(wq->pending[0]));
     uint32_t wl_count = 0;
     for (size_t i = 0; i < DARWIN_WORKQ_WORKLOOPS_MAX; ++i)
         if (wq->workloops[i].id) ++wl_count;
@@ -15231,7 +15235,7 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
     wq->opened = snapshot_get_u32(in);
     wq->workers = snapshot_get_u32(in);
     wq->memory_pressure_started = snapshot_get_u32(in);
-    snapshot_get_bytes(in, wq->pending, sizeof(wq->pending));
+    snapshot_get_bytes(in, wq->pending, version >= 5 ? sizeof(wq->pending) : 2 * sizeof(wq->pending[0]));
     uint32_t wl_count = snapshot_get_u32(in);
     if (wl_count > DARWIN_WORKQ_WORKLOOPS_MAX) return -LINUX_EINVAL;
     for (uint32_t i = 0; i < wl_count; ++i) {

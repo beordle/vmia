@@ -114,6 +114,10 @@ enum {
     DARWIN_WORKQ_EVENTS_MAX = 8192,
     DARWIN_WORKQ_HASH_SIZE = 16384,
     DARWIN_WORKQ_BITSET_WORDS = DARWIN_WORKQ_EVENTS_MAX / 64,
+    DARWIN_WORKQ_NORMAL = 0,
+    DARWIN_WORKQ_OVERCOMMIT = 1,
+    DARWIN_WORKQ_COOPERATIVE = 2,
+    DARWIN_WORKQ_POOLS = 3,
 };
 
 typedef struct {
@@ -123,7 +127,7 @@ typedef struct {
     unsigned pthread_size, opened, workers;
     unsigned memory_pressure_started;
     uint32_t event_manager_dispatching;
-    uint32_t pending[2][7];
+    uint32_t pending[DARWIN_WORKQ_POOLS][7];
     struct DarwinWorkqueueWait *idle;
     DarwinWorkloop workloops[DARWIN_WORKQ_WORKLOOPS_MAX];
     DarwinWorkqueueEvent events[DARWIN_WORKQ_EVENTS_MAX];

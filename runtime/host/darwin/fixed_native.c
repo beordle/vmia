@@ -1489,7 +1489,7 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
     int64_t now_ns = kernel_clock_monotonic_ns();
     const DarwinWorkqueue *wq = &process->darwin.workqueue;
     uint64_t pjobs = 0;
-    for (unsigned o = 0; o < 2; ++o)
+    for (unsigned o = 0; o < DARWIN_WORKQ_POOLS; ++o)
         for (unsigned q = 1; q <= 6; ++q) pjobs += wq->pending[o][q];
     dprintf(fd, "=== VMIA DARWIN INSPECT host_pid=%d guest_pid=%d comm=%s cache=%#llx ===\n",
             getpid(), process->pid, engine.exec_comm[0] ? engine.exec_comm : "?",

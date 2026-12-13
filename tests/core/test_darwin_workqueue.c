@@ -1,15 +1,104 @@
 // A returning worker must leave an owned request queued without delaying unrelated jobs.
 #include "check.h"
+#include "core/linux_errno.h"
+#include "core/snapshot/snapshot.h"
 #include "core/task/darwin_workqueue.h"
 #include "core/task/task.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 static void no_wait(void) { CHECK(0); }
 
 static int sleeps;
 static void count_sleep(void) { ++sleeps; }
 static void resume(void) {}
+
+typedef struct {
+    unsigned char bytes[8192];
+    size_t size;
+} Image;
+
+static int collect(void *context, const void *data, size_t size) {
+    Image *image = context;
+    if (size > sizeof(image->bytes) - image->size) return -LINUX_ENOMEM;
+    memcpy(image->bytes + image->size, data, size);
+    image->size += size;
+    return 0;
+}
+
+static void check_snapshot(KernelProcess *process, unsigned version) {
+    Image image = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &image);
+    kernel_darwin_snapshot_save(&writer, process);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+    SnapshotReader reader, payload;
+    uint32_t type = 0, flags = 0;
+    CHECK_EQ(snapshot_reader_init(&reader, image.bytes, image.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
+    CHECK_EQ(type, SNAPSHOT_DARWIN_PROCESS);
+    CHECK_EQ(flags >> 16, version);
+    KernelProcess *copy = calloc(1, sizeof(*copy));
+    CHECK(copy != NULL);
+    if (!copy) return;
+    CHECK_EQ(kernel_darwin_snapshot_restore(&payload, version, copy, NULL, 0), 0);
+    CHECK_EQ(payload.position, payload.size);
+    CHECK_EQ(copy->darwin.debug_control_channel, process->darwin.debug_control_channel);
+    CHECK_EQ(memcmp(copy->darwin.workqueue.pending, process->darwin.workqueue.pending,
+                    sizeof(copy->darwin.workqueue.pending)), 0);
+    kernel_mutex_destroy(&copy->darwin.abi_lock);
+    free(copy);
+}
+
+static int unexpected_spawn(KernelTask *task, const DarwinThreadStart *start, const DarwinAbiThread *thread) {
+    (void)task;
+    (void)start;
+    (void)thread;
+    CHECK(0);
+    return -LINUX_EAGAIN;
+}
+
+static void check_pools(KernelTask *task) {
+    enum { KERNRETURN = 368, RETURN = 4, REQUEST = 0x20, COOPERATIVE = 0x30,
+           REUSE = 0x20000, OVERCOMMIT_FLAG = 0x10000, COOPERATIVE_FLAG = 0x1000000 };
+    const DarwinHost host = {.thread_start = unexpected_spawn, .unlock_before_wait = no_wait,
+                             .lock_after_wait = no_wait};
+    DarwinThreadStart start;
+    DarwinWorkqueue *queue = &task->process->darwin.workqueue;
+    // At the worker limit all requests must survive until a worker returns.
+    queue->opened = 1;
+    queue->workers = 64;
+    check_snapshot(task->process, 4);
+    task->process->darwin.debug_control_channel = 5;
+    check_snapshot(task->process, 4);
+    task->process->darwin.debug_control_channel = 0;
+    uint64_t request[8] = {COOPERATIVE, 0, 2, 0x800};
+    CHECK_EQ(kernel_darwin_workqueue(task, &host, KERNRETURN, request, &start), -LINUX_ENOTSUP);
+    request[2] = 1;
+    request[3] |= 0x80000000u;
+    CHECK_EQ(kernel_darwin_workqueue(task, &host, KERNRETURN, request, &start), -LINUX_EINVAL);
+    request[3] = 0x800;
+    CHECK_EQ(kernel_darwin_workqueue(task, &host, KERNRETURN, request, &start), 0);
+    request[0] = REQUEST;
+    CHECK_EQ(kernel_darwin_workqueue(task, &host, KERNRETURN, request, &start), 0);
+    request[3] |= 0x80000000u;
+    CHECK_EQ(kernel_darwin_workqueue(task, &host, KERNRETURN, request, &start), 0);
+    check_snapshot(task->process, 5);
+    const uint64_t ret[8] = {RETURN};
+    unsigned seen = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK_EQ(kernel_darwin_workqueue(task, &host, KERNRETURN, ret, &start), 0);
+        uint32_t flags = (uint32_t)start.registers[4];
+        CHECK_EQ(flags & (REUSE | 7), REUSE | 4);
+        CHECK((flags & (COOPERATIVE_FLAG | OVERCOMMIT_FLAG)) != (COOPERATIVE_FLAG | OVERCOMMIT_FLAG));
+        seen |= flags & COOPERATIVE_FLAG ? 4 : flags & OVERCOMMIT_FLAG ? 2 : 1;
+    }
+    CHECK_EQ(seen, 7);
+    check_snapshot(task->process, 4);
+    queue->opened = queue->workers = 0;
+}
 
 int main(void) {
     enum { WORKQ_KERNRETURN = 368, WORKQ_RETURN = 4, WORKLOOP_FILTER = -17, REQUEST = 1 };
@@ -30,6 +119,7 @@ int main(void) {
     task->darwin.pthread = base + sizeof(stack);
     DarwinWorkqueue *queue = &process->darwin.workqueue;
     queue->pthread_size = 256;
+    check_pools(task);
     const DarwinHost host = {.unlock_before_wait = no_wait, .lock_after_wait = no_wait};
     DarwinThreadStart start;
     const uint64_t args[8] = {WORKQ_RETURN};

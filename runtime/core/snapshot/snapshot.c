@@ -3363,7 +3363,8 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, RestoreState 
 
 static int restore_darwin_process(KernelSnapshotRestore *restore, RestoreState *state, unsigned version,
                                   SnapshotReader *in) {
-    if (version != 1 && version != 2) return -LINUX_ENOTSUP;
+    // The section table checks the upper bound before dispatch.
+    if (!version) return -LINUX_ENOTSUP;
     if (!restore->darwin) return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore Darwin state");
     return restore->darwin->restore(in, version, restore->process, state->tasks, state->task_count);
 }
@@ -3408,7 +3409,7 @@ static const struct {
     {SNAPSHOT_FILE_LOCK, 0, "file locks", restore_file_lock},
     {SNAPSHOT_LAZY_TOC, 0, "lazy TOC", restore_lazy_toc},
     {SNAPSHOT_COLD_BLOB, 0, "cold pages", restore_cold_blob},
-    {SNAPSHOT_DARWIN_PROCESS, 4, "darwin process", restore_darwin_process},
+    {SNAPSHOT_DARWIN_PROCESS, 5, "darwin process", restore_darwin_process},
     {SNAPSHOT_DARWIN_CHANNELS, 2, "darwin channels", restore_darwin_channels},
     {SNAPSHOT_DARWIN_BACKINGS, 1, "darwin backings", restore_darwin_backings},
 };
