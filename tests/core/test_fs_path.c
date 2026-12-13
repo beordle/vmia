@@ -140,6 +140,82 @@ static int counted_open_tree(void *fs, const char *path, uint64_t flags, KernelO
     return KERNEL_FS_WALK;
 }
 
+// The tree server can validate the directories before a mount in one
+// request. It must never see the mount name, or decide what is below it.
+typedef struct {
+    unsigned probes, lookups;
+    int refuse;
+} PrefixFs;
+
+static int prefix_tree(void *fs, const char *path, unsigned flags, KernelStat *out, char *redirect) {
+    PrefixFs *prefix = fs;
+    ++prefix->probes;
+    CHECK(!strcmp(path, "a/b"));
+    CHECK(!flags && !redirect);
+    if (prefix->refuse) return KERNEL_FS_WALK;
+    *out = (KernelStat){.mode = KERNEL_S_IFDIR | 0755};
+    return 0;
+}
+
+static int prefix_lookup(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    (void)dir;
+    (void)child;
+    PrefixFs *prefix = fs;
+    ++prefix->lookups;
+    CHECK(!strcmp(name, "a") || (!prefix->refuse && !strcmp(name, "b")));
+    *out = (KernelStat){.mode = prefix->refuse ? (KERNEL_S_IFREG | 0644) : (KERNEL_S_IFDIR | 0755)};
+    return 0;
+}
+
+static int prefix_stat(void *fs, KernelFsNode dir, const char *name, int nofollow, KernelStat *out) {
+    (void)nofollow;
+    return prefix_lookup(fs, dir, name, out, NULL);
+}
+
+static void test_mount_prefix(void) {
+    GuestFdTable table;
+    guest_fd_table_init(&table);
+    KernelFiles files;
+    CHECK_EQ(kernel_files_init(&files, &table, GUEST_X86_64, NULL), 0);
+    const KernelFsOps ops = {.stat = prefix_stat, .lookup = prefix_lookup};
+    PrefixFs prefix = {0};
+    KernelMount *mounted = kernel_files_mount(&files, "/a/b/mnt", &fake_ops, NULL, (KernelFsNode){0}, 0);
+    KernelMount *root = kernel_files_mount(&files, "/", &ops, &prefix, (KernelFsNode){0}, 0);
+    CHECK(root && mounted);
+    if (root && mounted) {
+        root->stat_tree = prefix_tree;
+        KernelStat st;
+        KernelPath path;
+        const char *paths[] = {"/a//b/mnt/leaf", "/a/b//mnt/"};
+        for (unsigned i = 0; i < 2; ++i) {
+            int error = kernel_path_resolve_stat(&files, KERNEL_AT_FDCWD, paths[i], KERNEL_PATH_FOLLOW, &path, &st);
+            CHECK_EQ(error, 0);
+            if (!error) {
+                CHECK(path.mount == mounted);
+                CHECK(!strcmp(path.rest, i ? "" : "leaf"));
+                CHECK_EQ(path.trailing_slash, (int)i);
+                kernel_path_release(&path);
+            }
+        }
+        CHECK_EQ(prefix.probes, 2);
+        CHECK_EQ(prefix.lookups, 0);
+        // Re-probe on each call. On a link or ambiguous result, restart
+        // from the original component, even when it is now a regular file.
+        prefix.refuse = 1;
+        CHECK_EQ(kernel_path_resolve_stat(&files, KERNEL_AT_FDCWD, paths[0], KERNEL_PATH_FOLLOW, &path, &st),
+                 -LINUX_ENOTDIR);
+        CHECK_EQ(prefix.probes, 3);
+        CHECK_EQ(prefix.lookups, 1);
+        KernelMount fallback = {.prefix = "/a"};
+        root->fallback = &fallback;
+        CHECK_EQ(kernel_path_resolve_stat(&files, KERNEL_AT_FDCWD, paths[0], KERNEL_PATH_FOLLOW, &path, &st),
+                 -LINUX_ENOTDIR);
+        CHECK_EQ(prefix.probes, 3);
+        CHECK_EQ(prefix.lookups, 2);
+    }
+    kernel_files_release(&files);
+}
+
 static void test_tree_queries(void) {
     GuestFdTable table;
     guest_fd_table_init(&table);
@@ -193,6 +269,7 @@ static void test_tree_queries(void) {
 }
 
 int main(void) {
+    test_mount_prefix();
     test_tree_queries();
     GuestFdTable table;
     guest_fd_table_init(&table);

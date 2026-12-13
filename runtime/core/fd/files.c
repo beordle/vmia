@@ -703,7 +703,10 @@ static int follow_link(Resolve *at, const char *name, int by_node) {
 // The rest of the path, from component `name` (`length` bytes, where the walk is now: extend has
 // appended it) on, into at->sub for open_whole. 1 when it can be, 0 when the walk goes on by
 // component (sub "" and absolute as extend left it again).
-static int take_whole(Resolve *at, const char *name, size_t length, int *trailing) {
+// For a root tree probe, crossing may instead receive the next mount:
+// only its parent is probed, and the caller enters the mount itself.
+static int take_whole(Resolve *at, const char *name, size_t length, int *trailing,
+                      const KernelMount **crossing) {
     size_t used = length, end = at->candidate_length;
     memcpy(at->sub, name, length);
     const char *cursor = at->walk.cursor;
@@ -728,7 +731,24 @@ static int take_whole(Resolve *at, const char *name, size_t length, int *trailin
         at->absolute[end++] = '/';
         memcpy(at->absolute + end, cursor, step);
         end += step;
-        if (mount_at(at->files, at->absolute, end)) break;
+        const KernelMount *mount = mount_at(at->files, at->absolute, end);
+        if (mount) {
+            // A mount covers its own name. Validate only the prefix leading
+            // to it, with no link redirects and no saved result across walks.
+            size_t parent = used - step - 1;
+            const KernelMount *fallback = at->mount->fallback;
+            if (crossing && parent > length && !at->mount->detached &&
+                (!fallback || !kernel_path_below(mount->prefix, fallback->prefix))) {
+                at->sub[parent] = 0;
+                KernelStat dir;
+                if (!at->mount->stat_tree(at->mount->fs, at->sub, 0, &dir, NULL) && is_dir(&dir) &&
+                    !kernel_cred_permission(kernel_cred_current(), dir.mode, dir.uid, dir.gid, KERNEL_MAY_EXECUTE)) {
+                    *crossing = mount;
+                    at->walk.cursor = cursor + step;
+                }
+            }
+            break;
+        }
         cursor += step;
     }
     at->sub[0] = 0;
@@ -821,7 +841,8 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
             (!(flags & KERNEL_PATH_ACCESS) || !at->mount->ops->access) &&
             at_mount_root(at) && at->absolute_length == 1 && at->policy <= KERNEL_FS_CACHE_REVALIDATE) {
             int ends_in_slash = *trailing;
-            if (take_whole(at, name, at->walk.length, &ends_in_slash)) {
+            const KernelMount *crossing = NULL;
+            if (take_whole(at, name, at->walk.length, &ends_in_slash, &crossing)) {
                 KernelStat status;
                 unsigned query = 0;
                 if (!ends_in_slash && !(flags & (KERNEL_PATH_FOLLOW | KERNEL_PATH_ACCESS | KERNEL_PATH_NO_SYMLINKS)))
@@ -850,10 +871,13 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
                 }
                 at->sub[0] = 0;
                 at->absolute[at->candidate_length] = 0;
+            } else if (crossing) {
+                if ((error = enter_mount(at, crossing))) return error;
+                continue;
             }
         }
         unsigned op = whole_operation(at, flags);
-        if (op && take_whole(at, name, at->walk.length, trailing)) {
+        if (op && take_whole(at, name, at->walk.length, trailing, NULL)) {
             at->whole = op;
             return 0;
         }
