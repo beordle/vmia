@@ -316,6 +316,13 @@ Mach 导出端口弹出消息时只腾出本地容量。共享通道还有消息
 见 `tests/perf/README.md`。检查 I 对照原生和 Shadow 的连续收发及大端口表，
 另核对 Shadow 记录中的等待标记。未验证快照恢复及持续饱和下的尾延迟。
 
+Darwin 的映射由宿主 worker 继续更改。DarwinGuestSpace 初始化时关闭
+VMA 二分查找，保留顺序扫描。其他宿主继续使用索引。
+同一账户可写层的启动对照中，主线索引版在启动初期出现 lsd、
+loginwindow 和 opendirectoryd 崩溃，旧版与全局关闭索引的实验版运行
+213 秒都没有这三类服务退出。仅按 fixed_backing 回退的实验仍出现崩溃。这个对照只确定关联，具体映射竞争仍需
+单独定位。完整启动复测结果记录在 DARWIN_HANDOFF.md。
+
 工作队列处理 kevent 时，出错回执和系统调用本身返回 EFAULT 是两条路径。
 前者记为 KEVENT_ERROR，后者用 KEVENT_FAULT 标出读取变更、应用变更、
 写回执、读写长度、写事件或派发的阶段。每线程只保留最近一次，按调用序号

@@ -110,7 +110,7 @@ static void set_up(DarwinGuestSpace *space, DarwinSpaceKind kind, uint64_t start
 }
 
 void darwin_space_init(DarwinGuestSpace *space, size_t page_size) {
-    *space = (DarwinGuestSpace){.memory = {.page_size = page_size}, .kind = DARWIN_SPACE_HOST};
+    *space = (DarwinGuestSpace){.memory = {.page_size = page_size, .regions_index_disabled = 1}, .kind = DARWIN_SPACE_HOST};
 }
 
 int darwin_space_init_reserved(DarwinGuestSpace *space, size_t page_size) {

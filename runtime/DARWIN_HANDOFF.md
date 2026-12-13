@@ -756,6 +756,20 @@ VP 后端增加 VPS2 ChaCha20-Poly1305 加密记录，密钥从专用 FD 输入�
 这轮可写层复制有 ColorSync 缓存权限和 DumpPanic 扩展属性告警。
 完整检查 I、快照恢复和登录后 Finder 仍需验证。
 
+## 2026-12-13 固定映射与 VMA 索引对照
+
+同一已知测试账户层的独立克隆上，cfe8138ad 的构建运行 213 秒，
+lsd、loginwindow、opendirectoryd 均未退出。基于 d49124117 的实验版
+关闭 VMA 二分索引后，同样运行 213 秒，无上述服务退出，第 193 秒已出现
+少量非黑像素。原索引版此前运行至 752 秒，启动初期 lsd、
+loginwindow 多次崩溃，之后仍黑屏。实验版保留了 VMA 线性查找，
+说明索引路径与崩溃相关，尚未确定具体映射竞争。
+仅按 fixed_backing 回退的实验仍在启动初期出现 lsd 和其他进程
+SIGSEGV。DarwinGuestSpace 统一关闭索引后，第 643 秒显示 Desktop Test 密码框，
+opendirectoryd 未退出，SecurityAgent 已启动。监控第 651 秒主动停机，
+未输入密码，Finder 与 Dock 仍待验证。其他宿主保留索引。
+这个对照确认关闭索引能恢复登录界面，具体映射竞争仍需定位。
+
 ## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。
