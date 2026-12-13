@@ -243,6 +243,8 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
     count = 1;
     for (size_t index = 0; index < memory->region_count; ++index)
         if (!(guest_region_at(memory, index)->permissions & GUEST_DONTFORK)) regions[count++] = *guest_region_at(memory, index);
+    // The child receives the guest device, inode and offset, never a parent pointer.
+    for (size_t i = 0; i < count; ++i) regions[i].mapping.file = NULL;
     // A region may span several reservations (host/win32/memory.h).
     uint64_t (*reservations)[2] = NULL;
     size_t reserved = 0, capacity = 0;

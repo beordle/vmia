@@ -472,18 +472,20 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
 }
 
 // mmap of open file `file` (args[4], its descriptor, unused here).
-static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, const uint64_t given[6]) {
+static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, const uint64_t given[6],
+                             GuestMapping mapping) {
+    MmFileMap call = {&self->space, map_memfd, mapping};
     // The object's offset may be another than the file's (KernelFileOps.memory_object).
     uint64_t args[6] = {given[0], given[1], given[2], given[3], given[4], given[5]};
-    if (file->ops && file->ops->mmap) return file->ops->mmap(file->metadata, args, map_memfd, &self->space);
+    if (file->ops && file->ops->mmap) return file->ops->mmap(file->metadata, args, mm_map_backing, &call);
     if (kernel_tmpfs_is_memfd(file) || kernel_tmpfs_is_darwin_shm(file))
-        return kernel_tmpfs_object_map(file, args, map_memfd, &self->space);
+        return kernel_tmpfs_object_map(file, args, mm_map_backing, &call);
     // A file of a rootfs pack (core/fs/imagefs.h): its bytes, which never change, are copied.
     const void *bytes;
     size_t size;
     if (!kernel_imagefs_contents(file, &bytes, &size)) {
         MmSource copy = {.host_file = -1, .contents = bytes, .length = size};
-        return linux_memory_map(&self->space, args, &copy);
+        return mm_map_backing(&call, args, &copy);
     }
     if (kernel_imagefs_is_file(file)) {
         unsigned char *slice = NULL;
@@ -492,7 +494,7 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
         if (err) return err;
         uint64_t zero_off[6] = {args[0], args[1], args[2], args[3], args[4], 0};
         MmSource copy = {.host_file = -1, .contents = slice, .length = slice_len};
-        int64_t res = linux_memory_map(&self->space, zero_off, &copy);
+        int64_t res = mm_map_backing(&call, zero_off, &copy);
         free(slice);
         return res;
     }
@@ -514,7 +516,7 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
         source.object = kernel_object_host_file_key(&status);
     }
     if (source.host_file < 0) return -LINUX_ENODEV;
-    int64_t address = linux_memory_map(&self->space, args, &source);
+    int64_t address = mm_map_backing(&call, args, &source);
     if (address >= 0 && !shared && host_backed) mapped_code(self, host, (uint64_t)address, args);
     return address;
 }
@@ -525,7 +527,7 @@ static int64_t map(WorkerProcess *self, GuestFdTable *table, const uint64_t args
     else {
         GuestFileDescription *file = guest_fd_acquire(table, (int)(uint32_t)args[4]);
         if (!file) return -LINUX_EBADF;
-        result = map_open_file(self, guest_file_resource(file), args);
+        result = map_open_file(self, guest_file_resource(file), args, mm_file_mapping(file, args[5]));
         guest_file_release(file);
     }
     if (result >= 0 && (args[3] & MAP_TYPE) != MAP_PRIVATE) keep_shared_memory(self);
@@ -535,7 +537,7 @@ static int64_t map(WorkerProcess *self, GuestFdTable *table, const uint64_t args
 // HostMem.map_file: shmat's mapping of a System V segment's file.
 static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uint64_t args[6]) {
     WorkerProcess *self = worker_process(task->process);
-    int64_t result = map_open_file(self, file, args);
+    int64_t result = map_open_file(self, file, args, (GuestMapping){0});
     if (result >= 0 && (args[3] & MAP_TYPE) != MAP_PRIVATE) keep_shared_memory(self);
     return result;
 }

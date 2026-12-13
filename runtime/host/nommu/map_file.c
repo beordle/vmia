@@ -23,7 +23,7 @@ static int64_t map_memfd_cb(void *context, const uint64_t args[6], const MmSourc
     return mm_map((const MmSpace *)context, args, source);
 }
 
-static int64_t map_file_pread(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6],
+static int64_t map_file_pread(MmFileMap *call, const GuestFdResource *file, const uint64_t args[6],
                               int shared_no_write) {
     enum { LINUX_PROT_EXEC = 4 };
     if (!file->ops || !file->ops->pread || !file->ops->stat) return -LINUX_ENODEV;
@@ -48,14 +48,14 @@ static int64_t map_file_pread(const MmSpace *view, const GuestFdResource *file, 
     }
     uint64_t at[6] = {args[0], args[1], args[2], args[3], args[4], whole ? args[5] : 0};
     MmSource source = {.host_file = -1, .contents = copy, .length = length, .shared_no_write = shared_no_write};
-    int64_t address = mm_map(view, at, &source);
+    int64_t address = mm_map_backing(call, at, &source);
     free(copy);
     return address;
 }
 
-static int64_t map_shared_file(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6]) {
+static int64_t map_shared_file(MmFileMap *call, const GuestFdResource *file, const uint64_t args[6]) {
     enum { LINUX_PROT_WRITE = 2 };
-    if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_object_map(file, args, map_memfd_cb, (void *)view);
+    if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_object_map(file, args, mm_map_backing, call);
     const void *bytes;
     size_t size;
     if (!kernel_imagefs_contents(file, &bytes, &size)) {
@@ -63,7 +63,7 @@ static int64_t map_shared_file(const MmSpace *view, const GuestFdResource *file,
         MmSource source = {
             .host_file = -1, .contents = bytes, .length = size, .lasting = 1, .shared_no_write = 1,
         };
-        return mm_map(view, args, &source);
+        return mm_map_backing(call, args, &source);
     }
     if (file->ops && file->ops->memory_object) {
         int64_t handle;
@@ -72,15 +72,17 @@ static int64_t map_shared_file(const MmSpace *view, const GuestFdResource *file,
         int error = file->ops->memory_object(file->metadata, end, &at[5], &handle, &capacity, &identity);
         if (error) return error;
         MmSource source = {.host_file = handle, .length = capacity, .object = kernel_object_tmpfs_key(identity)};
-        return mm_map(view, at, &source);
+        return mm_map_backing(call, at, &source);
     }
     if (args[2] & LINUX_PROT_WRITE) return -LINUX_ENODEV;
-    return map_file_pread(view, file, args, 1);
+    return map_file_pread(call, file, args, 1);
 }
 
-int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6]) {
+int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6],
+                            GuestMapping mapping) {
+    MmFileMap call = {(void *)view, map_memfd_cb, mapping};
     enum { MAP_TYPE = 0xf, MAP_PRIVATE = 2 };
-    if ((args[3] & MAP_TYPE) != MAP_PRIVATE) return map_shared_file(view, file, args);
+    if ((args[3] & MAP_TYPE) != MAP_PRIVATE) return map_shared_file(&call, file, args);
 
     const void *bytes;
     size_t size;
@@ -96,7 +98,7 @@ int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, co
             .length = size,
             .lasting = 1,
         };
-        return mm_map(view, args, &source);
+        return mm_map_backing(&call, args, &source);
     }
 
     if (file->ops && file->ops->memory_object) {
@@ -115,11 +117,11 @@ int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, co
                 .length = object->capacity,
                 .lasting = 1,
             };
-            return mm_map(view, at, &source);
+            return mm_map_backing(&call, at, &source);
         }
     }
 
-    return map_file_pread(view, file, args, 0);
+    return map_file_pread(&call, file, args, 0);
 }
 
 int nommu_file_keep(int64_t host_file, int64_t *handle, uint64_t identity[2]) {

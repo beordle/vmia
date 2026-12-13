@@ -145,31 +145,62 @@ static const GuestMemory *own_memory(const KernelProcFs *fs) {
 // published, as one in another host process.
 static int made_for_caller(const KernelProcFs *fs) { return own_memory(fs) == fs->memory; }
 
-static int map_line(Text *text, GuestRegion region, int stack) {
-    return text_append(text, "%012llx-%012llx %c%c%c%c 00000000 00:00 0%s\n",
-                       (unsigned long long)region.start.value, (unsigned long long)(region.start.value + region.size),
-                       region.permissions & GUEST_READ ? 'r' : '-', region.permissions & GUEST_WRITE ? 'w' : '-',
-                       region.permissions & GUEST_EXEC ? 'x' : '-', region.permissions & GUEST_SHARED ? 's' : 'p',
-                       stack ? " [stack]" : "");
+static KernelFiles *proc_files(const KernelProcFs *fs);
+
+static int describe_open_file(const KernelProcFs *fs, const KernelFiles *files, const GuestFdResource *resource,
+                              char *out, size_t size) {
+    int error = files ? kernel_files_describe_file(files, resource, out, size) : -LINUX_ENOENT;
+    if (!error || error == KERNEL_RESTART_EXCLUSIVE) return error;
+    if (resource->ops && resource->ops->describe && !resource->ops->describe(resource->metadata, out, size)) return 0;
+    return fs->describe_host_fd ? fs->describe_host_fd(*resource, out, size) : -LINUX_ENOENT;
 }
 
-static char *maps(const KernelProcFs *fs, size_t *length) {
+static int map_line(Text *text, const KernelProcFs *fs, const KernelFiles *files, GuestRegion region, int stack) {
+    GuestMapping mapping = region.mapping;
+    // Decode the guest's Linux st_dev, even on hosts using another dev_t layout.
+    unsigned major = (mapping.dev >> 8) & 0xfff;
+    unsigned minor = (mapping.dev & 0xff) | ((mapping.dev >> 12) & 0xfff00);
+    if (text_append(text, "%012llx-%012llx %c%c%c%c %08llx %02x:%02x %llu",
+                    (unsigned long long)region.start.value, (unsigned long long)(region.start.value + region.size),
+                    region.permissions & GUEST_READ ? 'r' : '-', region.permissions & GUEST_WRITE ? 'w' : '-',
+                    region.permissions & GUEST_EXEC ? 'x' : '-', region.permissions & GUEST_SHARED ? 's' : 'p',
+                    (unsigned long long)mapping.offset, major, minor, (unsigned long long)mapping.ino)) return -1;
+    if (!mapping.file) return text_append(text, "%s\n", stack ? " [stack]" : "");
+    char name[KERNEL_PATH_MAX];
+    int error = describe_open_file(fs, files, guest_file_resource(mapping.file), name, sizeof(name));
+    if (error == KERNEL_RESTART_EXCLUSIVE) return error;
+    if (error) return text_append(text, "\n");
+    // A newline is the only escaped character in a Linux maps pathname.
+    const char *part = name, *newline;
+    if (text_append(text, " ")) return -1;
+    while ((newline = strchr(part, '\n'))) {
+        if (text_append(text, "%.*s\\012", (int)(newline - part), part)) return -1;
+        part = newline + 1;
+    }
+    return text_append(text, "%s\n", part);
+}
+
+static int maps(const KernelProcFs *fs, char **data, size_t *length) {
     Text text;
-    if (!text_start(&text)) return NULL;
+    if (!text_start(&text)) return -LINUX_ENOMEM;
     int failed = 0;
+    const KernelFiles *files = proc_files(fs);
+    if (!files) files = fs->mounts;
     const GuestMemory *memory = own_memory(fs);
     GuestRegion stack = memory ? memory->stack : (GuestRegion){0};
-    for (size_t i = 0; memory && i < memory->region_count && !failed; ++i) {
-        GuestRegion region = *guest_region_at(memory, i);
-        if (stack.size && stack.start.value < region.start.value) {
-            failed = map_line(&text, stack, 1);
+    for (const GuestRegion *r = memory ? guest_region_next(memory, NULL) : NULL; r && !failed;
+         r = guest_region_next(memory, r)) {
+        if (stack.size && stack.start.value < r->start.value) {
+            failed = map_line(&text, fs, files, stack, 1);
             stack.size = 0;
         }
-        int main_stack = memory->start_stack.value - region.start.value < region.size;
-        if (!failed) failed = map_line(&text, region, main_stack);
+        int main_stack = memory->start_stack.value - r->start.value < r->size;
+        if (!failed) failed = map_line(&text, fs, files, *r, main_stack);
     }
-    if (stack.size && !failed) failed = map_line(&text, stack, 1);
-    return text_finish(&text, failed, length);
+    if (stack.size && !failed) failed = map_line(&text, fs, files, stack, 1);
+    *data = text_finish(&text, failed, length);
+    if (failed == KERNEL_RESTART_EXCLUSIVE) return failed;
+    return *data ? 0 : -LINUX_ENOMEM;
 }
 
 
@@ -1041,7 +1072,6 @@ static char *copy_bytes(const void *bytes, size_t size, size_t *length) {
     return copy;
 }
 
-static KernelFiles *proc_files(const KernelProcFs *fs);
 
 static int mountinfo_path(Text *text, const char *path) {
     int failed = 0;
@@ -1136,7 +1166,7 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
             *data = copy_bytes(target->view.program.cmdline, target->view.program.cmdline_length, length);
         break;
     case FILE_ENVIRON: *data = copy_text("", length); break;
-    case FILE_MAPS: *data = maps(fs, length); break;
+    case FILE_MAPS: return maps(fs, data, length);
     case FILE_STATM: {
         const GuestMemory *memory = own_memory(fs);
         size_t page = memory && memory->page_size ? memory->page_size : 4096;
@@ -2416,15 +2446,12 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     const GuestFdResource *resource = guest_file_resource(file);
     // A file of a mounted file system has its path; any other object names itself. A mount the call
     // may not ask sends it back to run holding the tables alone (kernel_files_may_use).
-    int described = files ? kernel_files_describe_file(files, resource, link, sizeof(link)) : -LINUX_ENOENT;
+    int described = describe_open_file(fs, files, resource, link, sizeof(link));
     if (described == KERNEL_RESTART_EXCLUSIVE) {
         guest_file_release(file);
         return described;
     }
-    if (described &&
-        (!resource->ops || !resource->ops->describe ||
-         resource->ops->describe(resource->metadata, link, sizeof(link))) &&
-        (!fs->describe_host_fd || fs->describe_host_fd(*resource, link, sizeof(link))))
+    if (described)
         snprintf(link, sizeof(link), "anon_inode:[fd-%d]", fd);
     guest_file_release(file);
     return copy_link(link, out, cap);

@@ -294,7 +294,7 @@ void windows_image_release(WindowsImage *image) {
         elf_plan_destroy(&elf->segments);
     }
     kernel_objects_forget(&image->memory);
-    guest_regions_dispose(&image->memory);
+    mm_regions_release(&image->memory);
 }
 
 // ---- File mappings ------------------------------------------------------------------------------
@@ -309,7 +309,7 @@ enum { MAP_FILE_PRIVATE = 0x02, MAP_FILE_FIXED = 0x12, MAP_BSS_FIXED = 0x32 };
 // What a private file mapping copies from: an image file's own bytes (core/fs/imagefs.h), else a
 // copy read with pread, in `owned`.
 typedef struct {
-    const GuestFileDescription *identity;
+    GuestFileDescription *identity;
     const unsigned char *bytes;
     size_t size;
     void *owned;
@@ -436,15 +436,17 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
     return windows_mmap_file(&image->memory, &image->allocations, args, source);
 }
 
-int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *file, const uint64_t args[6]) {
-    if (file->ops && file->ops->mmap) return file->ops->mmap(file->metadata, args, map_memfd, image);
+static int64_t map_resource(WindowsImage *image, const GuestFdResource *file, const uint64_t args[6],
+                            GuestMapping mapping) {
+    MmFileMap call = {image, map_memfd, mapping};
+    if (file->ops && file->ops->mmap) return file->ops->mmap(file->metadata, args, mm_map_backing, &call);
     if (kernel_tmpfs_is_memfd(file) || kernel_tmpfs_is_darwin_shm(file))
-        return kernel_tmpfs_object_map(file, args, map_memfd, image);
+        return kernel_tmpfs_object_map(file, args, mm_map_backing, &call);
     const void *bytes;
     size_t size;
     if (!kernel_imagefs_contents(file, &bytes, &size)) {
         MmSource copy = {.host_file = -1, .contents = bytes, .length = size};
-        return windows_mmap_file(&image->memory, &image->allocations, args, &copy);
+        return mm_map_backing(&call, args, &copy);
     }
     int open_flags = file->ops && file->ops->get_flags ? file->ops->get_flags(file->metadata) : 0;
     // A file whose bytes are a memory object (a tmpfs file): its section.
@@ -456,7 +458,7 @@ int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *fil
         int error = file->ops->memory_object(file->metadata, end, &at[5], &object.host_file, &object.length, &identity);
         if (error) return error;
         object.object = kernel_object_tmpfs_key(identity);
-        return windows_mmap_file(&image->memory, &image->allocations, at, &object);
+        return mm_map_backing(&call, at, &object);
     }
     // The host file behind the open file: itself, or a FUSE passthrough open's backing file.
     const GuestFdResource *host = guest_resource_host_file(file);
@@ -470,7 +472,11 @@ int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *fil
     if ((flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EACCES;
     MmSource source = {.host_file = (int64_t)(uintptr_t)handle, .writable = (flags & KOPEN_ACCMODE) == KOPEN_RDWR,
                        .object = kernel_object_host_file_key(&status)};
-    return windows_mmap_file(&image->memory, &image->allocations, args, &source);
+    return mm_map_backing(&call, args, &source);
+}
+
+int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *file, const uint64_t args[6]) {
+    return map_resource(image, file, args, (GuestMapping){0});
 }
 
 static int in_mapped_elf(const WindowsImage *image, uint64_t address) {
@@ -505,16 +511,17 @@ int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, Gue
     uint64_t flags = args[3];
     uint64_t type = flags & MAP_TYPE;
     if (!(flags & MAP_ANONYMOUS) && (type == MAP_SHARED || type == MAP_SHARED_VALIDATE)) {
-        const GuestFdResource *file = guest_fd_get(files, (int)(uint32_t)args[4]);
-        return file ? windows_image_map_shared(image, file, args) : -LINUX_EBADF;
+        GuestFileDescription *file = guest_fd_file(files, (int)(uint32_t)args[4]);
+        return file ? map_resource(image, guest_file_resource(file), args, mm_file_mapping(file, args[5])) : -LINUX_EBADF;
     }
     if (!(flags & MAP_ANONYMOUS) && type == MAP_PRIVATE) {
-        const GuestFdResource *guest_file = guest_fd_get(files, (int)(uint32_t)args[4]);
+        GuestFileDescription *file = guest_fd_file(files, (int)(uint32_t)args[4]);
+        const GuestFdResource *guest_file = guest_file_resource(file);
         if (!guest_file) return -LINUX_EBADF;
         int elf_segment = flags == MAP_FILE_FIXED && in_mapped_elf(image, args[0]);
         int elf_library = flags == MAP_FILE_PRIVATE && !args[0] && !args[5] && is_elf_file(guest_file);
         if (!elf_segment && !elf_library) {
-            int64_t mapped = windows_image_map_shared(image, guest_file, args);
+            int64_t mapped = map_resource(image, guest_file, args, mm_file_mapping(file, args[5]));
             if (mapped >= 0 || (mapped != -LINUX_EINVAL && mapped != -LINUX_EEXIST && mapped != -LINUX_ENODEV) ||
                 (flags != MAP_FILE_PRIVATE && flags != MAP_FILE_FIXED))
                 return mapped;

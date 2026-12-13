@@ -21,7 +21,8 @@ typedef int (*NommuFillFn)(const MmSpace *view, uint64_t start, uint64_t length,
                            const unsigned char *bytes, int lasting);
 
 // Maps open file `file` into `view` according to Linux mmap(2) `args[6]`.
-int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6]);
+int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, const uint64_t args[6],
+                            GuestMapping mapping);
 
 // MmHost.file_keep / file_drop / unwritten hooks for no-MMU hosts.
 int nommu_file_keep(int64_t host_file, int64_t *handle, uint64_t identity[2]);

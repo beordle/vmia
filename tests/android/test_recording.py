@@ -26,11 +26,12 @@ def check(vm, tmp):
         return json.loads(cli("trace", kind, path, *args, "--json"))
 
     for program in ("devices", "record_wait", "boot_kernel", "timerfd_cancel_on_set", "hv_sched_wake",
-                    "hv_poll_local", "hv_map_range", "hv_vma"):
+                    "hv_poll_local", "hv_map_range", "hv_vma", "hv_maps"):
         base = here.parent / "elf-runtime/fixtures" if program.startswith(("timerfd", "hv_")) else here
         subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", "-O2", "-UNDEBUG", "-Wall",
                         "-Wextra", "-Werror", base / (program + ".c"), "-o", root / program], check=True)
     run = ["run", "--engine", "hv", "--debug", "aarch64-4k", "--root", str(root) + ":immutable"]
+    cli(*run, "/hv_maps")
     # A local stream has no host fd. With stdin at EOF, polling fd 0 by
     # mistake would generate thousands of retries during this single wait.
     local = tmp / "local.vmtrace"

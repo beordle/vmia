@@ -1260,7 +1260,43 @@ static void indexed_placement(uint64_t page) {
 }
 
 
+static void mapping_close(void *context) { ++*(unsigned *)context; }
+
+static void mapping_lifetime(void) {
+    static GuestFdTable table;
+    static const KernelFileOps ops = {.close = mapping_close};
+    unsigned closed = 0, calls = 0;
+    GuestFdResource resource = {.ops = &ops, .metadata = &closed};
+    GuestFileDescription *first = guest_file_create(&table, resource);
+    GuestFileDescription *second = guest_file_create(&table, resource);
+    CHECK(first && second);
+    GuestMemory memory = empty();
+    CHECK_EQ(mm_record_map(&memory, PAGE, 4 * PAGE, RW), 0);
+    GuestMapping mapping = {.file = first, .ino = 17, .dev = 3, .offset = PAGE};
+    CHECK_EQ(mm_record_mapping(&memory, PAGE, 3 * PAGE, mapping), 0);
+    guest_file_release(first);
+    mapping.file = second;
+    mapping.offset = 4 * PAGE;
+    CHECK_EQ(mm_record_mapping(&memory, 4 * PAGE, PAGE, mapping), 0);
+    guest_file_release(second);
+    // Separate opens of the same inode must not merge, even at consecutive offsets.
+    CHECK_EQ(memory.region_count, 2);
+    CHECK_EQ(mm_record_protect(&memory, 2 * PAGE, PAGE, RX), 0);
+    CHECK_EQ(memory.region_count, 4);
+    CHECK_EQ(mm_replace_private(&memory, PAGE, 4 * PAGE, RW, refuse_shared, &calls), -LINUX_EIO);
+    CHECK_EQ(calls, 1);
+    CHECK_EQ(closed, 0);
+    CHECK_EQ(guest_region_at(&memory, 2)->mapping.offset, 3 * PAGE);
+    CHECK_EQ(mm_record_protect(&memory, 2 * PAGE, PAGE, RW), 0);
+    CHECK_EQ(memory.region_count, 2);
+    CHECK_EQ(mm_record_unmap(&memory, PAGE, 3 * PAGE), 0);
+    CHECK_EQ(closed, 1);
+    mm_regions_release(&memory);
+    CHECK_EQ(closed, 2);
+}
+
 int main(void) {
+    mapping_lifetime();
     GuestMemory memory = empty();
 
     // A map over a hole adds one region.

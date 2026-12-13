@@ -449,7 +449,7 @@ void nommu_space_destroy(NommuSpace *space) {
     const NommuSpaceConfig *cfg = space->config;
     void *tables = space->tables;
     nommu_space_reset(space);
-    guest_regions_dispose(&space->memory);
+    mm_regions_release(&space->memory);
     if (cfg && cfg->free_tables) {
         cfg->free_tables(tables, guest_paged_table_bytes(cfg->chunk_shift, cfg->low_bytes));
     } else {

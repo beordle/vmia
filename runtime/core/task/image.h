@@ -62,8 +62,12 @@ struct GuestFileDescription;
 // image is not shared).
 typedef struct {
     const KernelFileBytes *bytes;
-    const struct GuestFileDescription *file;
+    struct GuestFileDescription *file;
 } KernelImageFile;
+
+// Attach the guest ELF file to the file-backed pages of each PT_LOAD,
+// independently of how the host supplied the bytes.
+int kernel_image_mappings(GuestMemory *memory, const KernelImageFile *file, const ElfImage *plan, uint64_t bias);
 
 // Whether `status`, a file's stat, names one version of its bytes for good, as the table above
 // asks of an image: every change to the file was more than one tick of its clock (`tick`,

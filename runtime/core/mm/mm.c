@@ -129,11 +129,40 @@ void mm_copy_readable(const GuestMemory *memory, void *dst_host, uint64_t src_gu
     }
 }
 
-enum { RECORD_MAP, RECORD_UNMAP, RECORD_FLAGS };
+enum { RECORD_MAP, RECORD_UNMAP, RECORD_FLAGS, RECORD_FILE };
 
 static int by_start(const void *left, const void *right) {
     uint64_t a = ((const GuestRegion *)left)->start.value, b = ((const GuestRegion *)right)->start.value;
     return a < b ? -1 : a > b;
+}
+
+GuestMapping mm_file_mapping(GuestFileDescription *file, uint64_t offset) {
+    const GuestFdResource *resource = guest_file_resource(file);
+    KernelStat st = {0};
+    if (!resource || !resource->ops || !resource->ops->stat || resource->ops->stat(resource->metadata, &st))
+        return (GuestMapping){0};
+    // Device mappings may install an unrelated backing object. Never prolong
+    // the lifetime of a driver endpoint just to describe that view.
+    return (GuestMapping){.file = (st.mode & 0170000) == 0100000 ? file : NULL,
+                          .offset = offset, .dev = st.dev, .ino = st.ino};
+}
+
+int64_t mm_map_backing(void *context, const uint64_t args[6], const MmSource *source) {
+    const MmFileMap *call = context;
+    if (!source) return call->map(call->context, args, NULL);
+    MmSource view = *source;
+    view.mapping = call->mapping;
+    return call->map(call->context, args, &view);
+}
+
+static GuestMapping advanced(GuestMapping mapping, uint64_t bytes) {
+    if (mapping.file || mapping.ino) mapping.offset += bytes;
+    return mapping;
+}
+
+static int consecutive(GuestMapping a, uint64_t size, GuestMapping b) {
+    return a.file == b.file && a.dev == b.dev && a.ino == b.ino &&
+           advanced(a, size).offset == b.offset;
 }
 
 // Sorts `regions` by address and joins each region to the one before it when they touch and have
@@ -163,6 +192,7 @@ static size_t coalesce(GuestRegion *regions, size_t count, unsigned *indexed) {
         if (last && last->start.value + last->size == regions[i].start.value &&
             last->permissions == regions[i].permissions && kernel_object_same(last->object, regions[i].object) &&
             (!kernel_object_valid(last->object) || last->offset + last->size == regions[i].offset) &&
+            consecutive(last->mapping, last->size, regions[i].mapping) &&
             last->file == regions[i].file && (!last->file || last->file_offset + last->size == regions[i].file_offset))
             last->size += regions[i].size;
         else
@@ -176,6 +206,7 @@ static size_t coalesce(GuestRegion *regions, size_t count, unsigned *indexed) {
 static GuestRegion piece(GuestRegion r, uint64_t at, uint64_t size, unsigned permissions) {
     return (GuestRegion){.start = {at}, .size = size, .permissions = permissions, .object = r.object,
                          .offset = kernel_object_valid(r.object) ? r.offset + (at - r.start.value) : 0,
+                         .mapping = advanced(r.mapping, at - r.start.value),
                          .file = r.file, .file_offset = r.file ? r.file_offset + (at - r.start.value) : 0};
 }
 
@@ -189,6 +220,22 @@ static void file_put(MmFile *file) {
     if (!file || __atomic_sub_fetch(&file->refs, 1, __ATOMIC_ACQ_REL)) return;
     file->drop(file->handle);
     free(file);
+}
+
+static void region_hold(const GuestRegion *r) {
+    file_hold(r->file);
+    if (r->mapping.file) guest_file_retain(r->mapping.file);
+}
+
+static void region_put(const GuestRegion *r) {
+    file_put(r->file);
+    if (r->mapping.file) guest_file_release(r->mapping.file);
+}
+
+void mm_regions_release(GuestMemory *memory) {
+    for (const GuestRegion *r = guest_region_next(memory, NULL); r; r = guest_region_next(memory, r))
+        region_put(r);
+    guest_regions_dispose(memory);
 }
 
 // The file of a private mapping of `source` with `permissions`, held once for the caller: the one a
@@ -222,12 +269,13 @@ static MmFile *keep_file(const MmSpace *space, const MmSource *source, unsigned 
 
 // Replaces the affected run with [start, end) changed by `mode`: mapped with permissions `bits`,
 // unmapped, or with the bits in `mask` of each region there replaced by those of `bits`
-// (RECORD_FLAGS). A disjoint list gains at most two entries. Overlapping loader
+// (RECORD_FLAGS), or given a guest file identity (RECORD_FILE) without changing
+// the backing. A disjoint list gains at most two entries. Overlapping loader
 // regions can each straddle both boundaries. An object that no region names any more is let go of
 // (core/instance/object.h), and a file that none names (MmFile).
 static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, unsigned mask,
                          KernelObjectId object, uint64_t offset, MmFile *file, uint64_t file_offset,
-                         int (*replace)(void *), void *context) {
+                         GuestMapping mapping, int (*replace)(void *), void *context) {
     if (!size || size > UINT64_MAX - start) return -LINUX_EINVAL;
     uint64_t end = start + size;
     size_t count = memory->region_count;
@@ -277,14 +325,17 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
         if (r.permissions & GUEST_SHARED) shared = 1;
         uint64_t from = low > start ? low : start, to = high < end ? high : end;
         if (low < from) updated[used++] = piece(r, low, from - low, r.permissions);
-        if (mode == RECORD_FLAGS)
-            updated[used++] = piece(r, from, to - from, (r.permissions & ~mask) | (bits & mask));
+        if (mode == RECORD_FLAGS || mode == RECORD_FILE) {
+            GuestRegion middle = piece(r, from, to - from, (r.permissions & ~mask) | (bits & mask));
+            if (mode == RECORD_FILE) middle.mapping = advanced(mapping, from - start);
+            updated[used++] = middle;
+        }
         if (high > to) updated[used++] = piece(r, to, high - to, r.permissions);
     }
     if (mode == RECORD_MAP)
         updated[used++] = (GuestRegion){.start = {start}, .size = size, .permissions = bits, .object = object,
                                         .offset = kernel_object_valid(object) ? offset : 0, .file = file,
-                                        .file_offset = file ? file_offset : 0};
+                                        .file_offset = file ? file_offset : 0, .mapping = mapping};
 
     // Stage only the changed run. No required allocation after replace,
     // and no modification of the live tree until the host has committed.
@@ -305,7 +356,7 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
         if (updated != local) free(updated);
         return error;
     }
-    for (size_t i = 0; i < used; ++i) file_hold(updated[i].file);
+    for (size_t i = 0; i < used; ++i) region_hold(&updated[i]);
     MmGapNode *removed = NULL;
     if (tree || staged) {
         MmInterval dirty = shared || (mask & GUEST_SHARED) ? mm_granule_interval(start, end) : (MmInterval){0};
@@ -324,8 +375,9 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
     cursor = removed;
     for (size_t i = first; i < after; ++i) {
         const GuestRegion *r = tree ? &cursor->region : old + i;
-        file_put(r->file);
-        if (mode != RECORD_FLAGS && memory->objects && r->start.value < end && r->start.value + r->size > start)
+        region_put(r);
+        if ((mode == RECORD_MAP || mode == RECORD_UNMAP) && memory->objects &&
+            r->start.value < end && r->start.value + r->size > start)
             kernel_objects_unlisted(memory, r->object);
         if (tree) cursor = cursor->next;
     }
@@ -335,52 +387,58 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
 }
 
 static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, unsigned mask,
-                  KernelObjectId object, uint64_t offset, MmFile *file, uint64_t file_offset) {
-    return record_change(memory, start, size, mode, bits, mask, object, offset, file, file_offset, NULL, NULL);
+                  KernelObjectId object, uint64_t offset, MmFile *file, uint64_t file_offset, GuestMapping mapping) {
+    return record_change(memory, start, size, mode, bits, mask, object, offset, file, file_offset, mapping, NULL, NULL);
 }
 
 int mm_replace_private(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
                        int (*replace)(void *), void *context) {
     return record_change(memory, start, size, RECORD_MAP, permissions, 0,
-                         (KernelObjectId){0}, 0, NULL, 0, replace, context);
+                         (KernelObjectId){0}, 0, NULL, 0, (GuestMapping){0}, replace, context);
 }
 
 int mm_replace_shared_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
                              KernelObjectId object, int (*replace)(void *), void *context) {
     return record_change(memory, start, size, RECORD_MAP, permissions | GUEST_SHARED, 0,
-                         object, 0, NULL, 0, replace, context);
+                         object, 0, NULL, 0, (GuestMapping){0}, replace, context);
 }
 
 static const KernelObjectId no_object;
 
 int mm_record_map(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions) {
-    return record(memory, start, size, RECORD_MAP, permissions, 0, no_object, 0, NULL, 0);
+    return record(memory, start, size, RECORD_MAP, permissions, 0, no_object, 0, NULL, 0, (GuestMapping){0});
 }
 
 int mm_record_map_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
                          KernelObjectId object, uint64_t offset) {
-    return record(memory, start, size, RECORD_MAP, permissions, 0, object, offset, NULL, 0);
+    return record(memory, start, size, RECORD_MAP, permissions, 0, object, offset, NULL, 0, (GuestMapping){0});
 }
 
 int mm_record_map_file(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions,
                        KernelObjectId object, uint64_t offset, const MmSource *source, uint64_t source_offset) {
     MmFile *file = keep_file(space, source, permissions);
-    int error = record(space->memory, start, size, RECORD_MAP, permissions, 0, object, offset, file, source_offset);
+    int error = record(space->memory, start, size, RECORD_MAP, permissions, 0, object, offset, file, source_offset,
+                       source ? source->mapping : (GuestMapping){0});
     file_put(file); // the region holds it now, or nothing does
     return error;
 }
 
+int mm_record_mapping(GuestMemory *memory, uint64_t start, uint64_t size, GuestMapping mapping) {
+    if (mapping.offset > UINT64_MAX - size) return -LINUX_EOVERFLOW;
+    return record(memory, start, size, RECORD_FILE, 0, 0, no_object, 0, NULL, 0, mapping);
+}
+
 int mm_record_unmap(GuestMemory *memory, uint64_t start, uint64_t size) {
-    return record(memory, start, size, RECORD_UNMAP, 0, 0, no_object, 0, NULL, 0);
+    return record(memory, start, size, RECORD_UNMAP, 0, 0, no_object, 0, NULL, 0, (GuestMapping){0});
 }
 
 int mm_record_protect(GuestMemory *memory, uint64_t start, uint64_t size, unsigned access) {
     return record(memory, start, size, RECORD_FLAGS, access, GUEST_READ | GUEST_WRITE | GUEST_EXEC, no_object, 0,
-                  NULL, 0);
+                  NULL, 0, (GuestMapping){0});
 }
 
 int mm_record_restrict(GuestMemory *memory, uint64_t start, uint64_t size, unsigned restrictions) {
-    return record(memory, start, size, RECORD_FLAGS, restrictions, restrictions, no_object, 0, NULL, 0);
+    return record(memory, start, size, RECORD_FLAGS, restrictions, restrictions, no_object, 0, NULL, 0, (GuestMapping){0});
 }
 
 // ---- The memory system calls ---------------------------------------------------------------------
@@ -589,8 +647,8 @@ static int64_t place(const MmSpace *space, MmPlacement request, int allow_upper,
 // mapping goes again, so that the host and the list still agree. A private mapping of a file names
 // `file` (which the caller holds) from `file_offset` on.
 static int64_t record_file(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions,
-                           KernelObjectId object, uint64_t offset, MmFile *file, uint64_t file_offset) {
-    int error = record(space->memory, start, size, RECORD_MAP, permissions, 0, object, offset, file, file_offset);
+                           KernelObjectId object, uint64_t offset, MmFile *file, uint64_t file_offset, GuestMapping mapping) {
+    int error = record(space->memory, start, size, RECORD_MAP, permissions, 0, object, offset, file, file_offset, mapping);
     if (!error) return (int64_t)start;
     space->host->unmap(space, start, size);
     mm_record_unmap(space->memory, start, size);
@@ -599,7 +657,7 @@ static int64_t record_file(const MmSpace *space, uint64_t start, uint64_t size, 
 
 static int64_t record_object(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions,
                              KernelObjectId object, uint64_t offset) {
-    return record_file(space, start, size, permissions, object, offset, NULL, 0);
+    return record_file(space, start, size, permissions, object, offset, NULL, 0, (GuestMapping){0});
 }
 
 static int64_t record_new(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions) {
@@ -611,7 +669,8 @@ static int64_t record_new(const MmSpace *space, uint64_t start, uint64_t size, u
 static int64_t record_source(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions,
                              KernelObjectId object, uint64_t offset, const MmSource *source) {
     MmFile *file = keep_file(space, source, permissions);
-    int64_t result = record_file(space, start, size, permissions, object, offset, file, offset);
+    int64_t result = record_file(space, start, size, permissions, object, offset, file, offset,
+                                 source ? source->mapping : (GuestMapping){0});
     file_put(file); // the region holds it now, or nothing does
     return result;
 }
@@ -715,7 +774,7 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
         offset = 0;
     } else if (!source) {
         return -LINUX_EBADF;
-    } else if (offset > UINT64_MAX - size) {
+    } else if (offset > UINT64_MAX - size || source->mapping.offset > UINT64_MAX - size) {
         return -LINUX_EOVERFLOW;
     }
     unsigned permissions = guest_permissions(protection) | (anonymous ? GUEST_ANONYMOUS : 0) |
@@ -815,7 +874,7 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
 // where the host moves it; a copy is anonymous memory.
 static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t new_size,
                         unsigned permissions, KernelObjectId object, uint64_t offset, MmFile *file,
-                        uint64_t file_offset, uint64_t flags, uint64_t target) {
+                        uint64_t file_offset, GuestMapping mapping, uint64_t flags, uint64_t target) {
     GuestMemory *memory = space->memory;
     const MmHost *host = space->host;
     int fixed = (flags & LINUX_MREMAP_FIXED) != 0, keep = (flags & LINUX_MREMAP_DONTUNMAP) != 0;
@@ -875,7 +934,7 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
     if (error) return error;
     // The destination is recorded before the old range goes, so that the host sees it in use.
     int64_t result = record_file(space, destination, new_size, permissions, object, offset,
-                                 host->move ? file : NULL, file_offset);
+                                 host->move ? file : NULL, file_offset, mapping);
     if (result < 0) return result;
     if (!host->move)
         error = keep ? host->map(space, old, old_size, access, MM_REPLACE, NULL, 0) : host->unmap(space, old, old_size);
@@ -904,6 +963,8 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
     // Everything else needs one mapping.
     GuestRegion region = *guest_region_at(memory, index);
     if (old_size > region.start.value + region.size - old) return -LINUX_EFAULT;
+    GuestMapping mapping = advanced(region.mapping, old - region.start.value);
+    if (mapping.offset > UINT64_MAX - new_size) return -LINUX_EOVERFLOW;
     unsigned permissions = region.permissions;
     // Only a host that moves mappings can grow or move a shared one: a copy would share nothing.
     if ((permissions & GUEST_SHARED) && !space->host->move) return -LINUX_ENOMEM;
@@ -921,7 +982,7 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
                 MmFile *file = space->host->move ? region.file : NULL;
                 error = record(memory, tail, grow, RECORD_MAP, permissions, 0, region.object,
                                region.offset + (tail - region.start.value), file,
-                               region.file_offset + (tail - region.start.value));
+                               region.file_offset + (tail - region.start.value), advanced(mapping, old_size));
                 if (!error) return (int64_t)old;
                 space->host->unmap(space, tail, grow);
                 return error;
@@ -930,11 +991,11 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
         if (!(flags & LINUX_MREMAP_MAYMOVE)) return -LINUX_ENOMEM;
     }
     // The file stays held while the old range goes.
-    file_hold(region.file);
+    region_hold(&region);
     int64_t moved = relocate(space, old, old_size, new_size, permissions, region.object,
                              region.offset + (old - region.start.value), region.file,
-                             region.file_offset + (old - region.start.value), flags, target);
-    file_put(region.file);
+                             region.file_offset + (old - region.start.value), mapping, flags, target);
+    region_put(&region);
     return moved;
 }
 
@@ -966,7 +1027,7 @@ static int fork_advice(const MmSpace *space, uint64_t start, uint64_t size, uint
         }
     }
     int error = space->host->advise(space, start, size, advice);
-    if (!error) error = record(memory, start, size, RECORD_FLAGS, set, flag, no_object, 0, NULL, 0);
+    if (!error) error = record(memory, start, size, RECORD_FLAGS, set, flag, no_object, 0, NULL, 0, (GuestMapping){0});
     if (!error && stack) memory->stack.permissions = (memory->stack.permissions & ~flag) | set;
     return error;
 }
@@ -1023,7 +1084,7 @@ int mm_lock(GuestMemory *memory, uint64_t start, uint64_t length, int lock) {
     if (!size) return 0;
     if (guest_memory_prefix(memory, (GuestAddress){first}, (size_t)size, 0) != size) return -LINUX_ENOMEM;
     unsigned set = lock ? GUEST_LOCKED : 0;
-    int error = record(memory, first, size, RECORD_FLAGS, set, GUEST_LOCKED, no_object, 0, NULL, 0);
+    int error = record(memory, first, size, RECORD_FLAGS, set, GUEST_LOCKED, no_object, 0, NULL, 0, (GuestMapping){0});
     if (!error && stack_overlap(memory, first, size) > 0)
         memory->stack.permissions = (memory->stack.permissions & ~(unsigned)GUEST_LOCKED) | set;
     return error;
@@ -1309,7 +1370,7 @@ static int fork_region(const MmSpace *child, const MmSpace *parent, GuestRegion 
     KernelObjects *objects = child->memory->objects;
     if (objects && kernel_object_valid(region.object)) kernel_object_hold(objects, region.object, objects->processes->self, 0);
     return record(child->memory, start, size, RECORD_MAP, region.permissions, 0, region.object, region.offset,
-                  region.file, region.file_offset);
+                  region.file, region.file_offset, region.mapping);
 }
 
 int mm_fork_copy(const MmSpace *child, const MmSpace *parent) {

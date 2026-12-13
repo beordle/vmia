@@ -169,7 +169,22 @@ typedef struct MmSource {
     // host file. A shared mapping's GuestRegion.object is the object of that key. Kind
     // KERNEL_OBJECT_NONE for a file no other process can share (a copy of its bytes).
     KernelObjectKey object;
+    GuestMapping mapping;
 } MmSource;
+
+// A single mmap call. Preserve the original file and offset even when the
+// backend supplies different arguments to the callback (e.g. a tmpfs slice).
+typedef struct {
+    void *context;
+    int64_t (*map)(void *, const uint64_t[6], const MmSource *);
+    GuestMapping mapping;
+} MmFileMap;
+
+GuestMapping mm_file_mapping(GuestFileDescription *file, uint64_t offset);
+int64_t mm_map_backing(void *context, const uint64_t args[6], const MmSource *source);
+// Label existing loader pages without changing their implementation or access.
+int mm_record_mapping(GuestMemory *memory, uint64_t start, uint64_t size, GuestMapping mapping);
+void mm_regions_release(GuestMemory *memory);
 
 enum {
     MM_REPLACE = 1, // map: guest mappings in the range are replaced, as MAP_FIXED does

@@ -1447,17 +1447,19 @@ static int64_t managed_map(void *space, const uint64_t args[6], const MmSource *
     return mm_map(space, args, source);
 }
 
-static int64_t map_managed_guest(const GuestFdResource *resource, const uint64_t args[6]) {
+static int64_t map_managed_guest(GuestFileDescription *file, const uint64_t args[6]) {
     MmSpace space = memory_space();
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(&space, args, NULL);
-    if (resource->ops && resource->ops->mmap) return resource->ops->mmap(resource->metadata, args, managed_map, &space);
+    const GuestFdResource *resource = guest_file_resource(file);
+    MmFileMap call = {&space, managed_map, mm_file_mapping(file, args[5])};
+    if (resource->ops && resource->ops->mmap) return resource->ops->mmap(resource->metadata, args, mm_map_backing, &call);
     if (kernel_tmpfs_is_memfd(resource) || kernel_tmpfs_is_darwin_shm(resource))
-        return kernel_tmpfs_object_map(resource, args, managed_map, &space);
+        return kernel_tmpfs_object_map(resource, args, mm_map_backing, &call);
     const void *pack_bytes;
     size_t pack_size;
     if (!kernel_imagefs_contents(resource, &pack_bytes, &pack_size)) {
         MmSource copy = {.host_file = -1, .contents = pack_bytes, .length = pack_size};
-        return mm_map(&space, args, &copy);
+        return mm_map_backing(&call, args, &copy);
     }
     if (kernel_imagefs_is_file(resource)) {
         unsigned char *slice = NULL;
@@ -1466,7 +1468,7 @@ static int64_t map_managed_guest(const GuestFdResource *resource, const uint64_t
         if (err) return err;
         uint64_t zero_off[6] = {args[0], args[1], args[2], args[3], args[4], 0};
         MmSource copy = {.host_file = -1, .contents = slice, .length = slice_len};
-        int64_t res = mm_map(&space, zero_off, &copy);
+        int64_t res = mm_map_backing(&call, zero_off, &copy);
         free(slice);
         return res;
     }
@@ -1487,7 +1489,7 @@ static int64_t map_managed_guest(const GuestFdResource *resource, const uint64_t
         if (access == O_WRONLY) return -LINUX_EACCES;
         MmSource source = {.host_file = handle, .writable = access == O_RDWR,
                            .shared_no_write = access == O_RDONLY, .object = kernel_object_tmpfs_key(identity)};
-        return mm_map(&space, at, &source);
+        return mm_map_backing(&call, at, &source);
     }
     if (fd < 0) return -LINUX_ENODEV;
     struct stat status;
@@ -1498,12 +1500,12 @@ static int64_t map_managed_guest(const GuestFdResource *resource, const uint64_t
     if ((mode & O_ACCMODE) == O_WRONLY) return -LINUX_EACCES;
     MmSource source = {.host_file = fd, .writable = (mode & O_ACCMODE) == O_RDWR,
                        .immutable_file = host->immutable_data != 0};
-    if ((args[3] & 0x0f) == 2) return mm_map(&space, args, &source);
+    if ((args[3] & 0x0f) == 2) return mm_map_backing(&call, args, &source);
     if (!source.writable && (args[2] & 2)) return -LINUX_EACCES;
     source.shared_no_write = !source.writable;
     if (current()->memory->objects)
         source.object = (KernelObjectKey){.kind = KERNEL_OBJECT_HOST_FILE, .key = {status.st_dev, status.st_ino}};
-    int64_t mapped = mm_map(&space, args, &source);
+    int64_t mapped = mm_map_backing(&call, args, &source);
     if (mapped >= 0 && current()->memory->objects)
         remember_snapshot_mapping(resource, kernel_object_lookup(current()->memory->objects, &source.object));
     return mapped;
@@ -2459,7 +2461,7 @@ static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
         file = guest_fd_acquire(kernel_task_files(task)->table, (int)(uint32_t)args[4]);
         if (!file) return -LINUX_EBADF;
     }
-    int64_t result = memory_managed() ? map_managed_guest(guest_file_resource(file), args) : map_guest(file, args);
+    int64_t result = memory_managed() ? map_managed_guest(file, args) : map_guest(file, args);
     if (file) guest_file_release(file);
     return result;
 }
