@@ -431,3 +431,67 @@ the platform identity, create credential providers or verify login.
 The fixture ran on this Mac and Shadow, including full guest discovery.
 It has not been validated on an Apple virtual machine publishing the VP
 drivers. No complete check I, snapshot run or Windows run was performed.
+
+## 16. Linux macOS guests as a reference for the VP services
+
+The useful distinction for VMIA is which kernel runs the drivers. The
+[OSX-KVM launch script](https://github.com/kholia/OSX-KVM/blob/master/OpenCore-Boot.sh)
+pairs x86-64 QEMU/KVM with OVMF and OpenCore. For an ARM64 comparison,
+[the Asahi experiment](https://github.com/steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64)
+pins its QEMU fork and firmware, starts an already installed guest and keeps
+the system disk, auxiliary disk and machine identity together. The
+[upstream VMApple instructions](https://www.qemu.org/docs/master/system/arm/vmapple.html)
+describe an older HVF configuration. Check the exact fork and guest build
+before comparing results.
+
+QEMU models the [machine](https://github.com/qemu/qemu/blob/master/hw/vmapple/vmapple.c)
+and distinguishes [auxiliary and root block devices](https://github.com/qemu/qemu/blob/master/hw/vmapple/virtio-blk.c).
+The guest boots its own kernel. In an earlier [public QEMU boot log](https://gist.github.com/zhuowei/6cd8b5cab15b5274cfc02186ac615095)
+the credential manager and key store drivers start and register their
+respective service classes. This historical example is independent of the
+Asahi experiment. Neither the existence of the auxiliary disk nor the
+presence of an AES device proves a credential transaction succeeded.
+
+For the user-space path, [Darling's server](https://github.com/darlinghq/darlingserver)
+uses portions of XNU in a server process. Its [kqueue channels](https://docs.darlinghq.org/internals/darlingserver/kqchannels.html)
+separate readiness notification from event retrieval. Compare the time
+between enqueue, receiver wakeup, ABI lock acquisition and consumption
+before changing VMIA's message path. A ready notification alone says
+nothing about whether the receiving process has consumed a message.
+
+### Reproducing the comparison
+
+Use one boot per input. The two reports have independent exit statuses.
+The first accepts verbose XNU serial output from a reference machine.
+The second reads the existing IOKit fixture's output captured inside the
+guest under test. Keep the original fixture's exit status separately.
+
+```sh
+python3 -B tests/elf-runtime/darwin_vp_report.py boot serial.log
+python3 -B tests/elf-runtime/darwin_vp_report.py services account-services.log
+```
+
+* Boot requires evidence that AppleVirtualPlatform loaded and that both VP
+  account drivers started and registered the expected service classes.
+  Missing verbose records are inconclusive. Boot evidence cannot establish
+  that an IOService instance was published.
+* Services uses the macOS 26 VP profile from section 15. It checks platform
+  matching, the IOKit resource, service parents, provider matches and driver
+  identities. A physical Mac can pass the generic account probe and differ
+  from this profile. AppleSEPManager is optional. An unavailable driver
+  identifier is inconclusive for a present service.
+* Exit 0 means the selected stage matched, 1 means an observed difference
+  and 2 means incomplete or malformed evidence. Raw log lines and unknown
+  values are never echoed. Neither stage opens a user client.
+* Run `darwin_account_events.py` during one disposable account creation and
+  `darwin_desktop.py` for the appropriate UI stage. An incomplete log stream,
+  a login screen or a background user domain cannot establish graphical login.
+  The [Reims boot check](https://github.com/steelbrain/reims-vgpu/blob/6179228984e33c643799b2249f5a5f6bea1d1fac/firmware/ambrosia/check-boot.sh)
+  checks processes and display content independently. Keep VMIA's visual
+  inspection until equivalent checks are validated on VMIA desktop frames.
+
+Check I runs the synthetic cases in `test_darwin_desktop.py`. The boot
+parser was exercised on selected public log records and the service parser
+on local native, Shadow and saved full-system captures. No Linux-hosted
+macOS guest, real VP registry positive sample, full check I or successful
+login was verified in this comparison.

@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import darwin_account_events as setup
 import darwin_desktop as desktop
+import darwin_vp_report as vp
 
 
 LOGIN = "(system/com.apple.loginwindow.DEF [7]) <Notice>: Successfully spawned loginwindow[7] because ipc"
@@ -56,6 +57,56 @@ class AccountEventTests(unittest.TestCase):
     def test_only_guest_directory_templates_in_order(self):
         setup.check_events(["header", "null", self.failure, self.create, self.change,
                             self.event("Change password failed with %d", "other"), "footer"])
+
+
+class VirtualPlatformTests(unittest.TestCase):
+    # Synthetic macOS VP topology. No authentication records or guest identifiers.
+    services = [
+        "IOPlatformExpertDevice AppleVirtualPlatformARM=1",
+        "IOResources IOKit=1",
+        "AppleKeyStore present=1 driver=com.apple.driver.AppleVPKeyStore parent_IOResources=1 provider_match=1",
+        "AppleCredentialManager present=1 driver=com.apple.driver.AppleVPCredentialManager parent_IOResources=1 provider_match=1",
+        "AppleVirtualPlatformARMPE present=1 driver=com.apple.driver.AppleVirtualPlatform parent_IOPlatformExpertDevice=1 provider_match=1",
+    ]
+
+    def test_boot_stages_are_distinct(self):
+        lines = ["Kext com.apple.driver.AppleVirtualPlatform is already loaded.",
+                 "Kext com.apple.driver.AppleVPCredentialManager is now started.",
+                 "Kext com.apple.driver.AppleVPCredentialManager registered class AppleCredentialManager.",
+                 "Kext com.apple.driver.AppleVPKeyStore registered class AppleKeyStoreUserClient.",
+                 "Kext com.apple.driver.AppleVPKeyStore successfully resolved dependencies."]
+        self.assertEqual(vp.boot(lines)[0], 2)
+        lines.append("Kext com.apple.driver.AppleVPKeyStore is now started.")
+        self.assertEqual(vp.boot(lines)[0], 2)
+        lines.append("Kext com.apple.driver.AppleVPKeyStore registered class AppleKeyStore.")
+        self.assertEqual(vp.boot(lines)[0], 0)
+        self.assertEqual(vp.services(lines)[0], 2)
+
+    def test_virtual_services_do_not_require_physical_sep(self):
+        self.assertEqual(vp.services(self.services)[0], 0)
+        self.assertEqual(vp.boot(self.services)[0], 2)
+
+    def test_physical_driver_is_not_a_vp_provider(self):
+        lines = self.services.copy()
+        lines[2] = lines[2].replace("AppleVPKeyStore", "AppleSEPKeyStore")
+        self.assertEqual(vp.services(lines)[0], 1)
+
+    def test_provider_requires_matching_parent_and_resource(self):
+        for index, field in [(0, "AppleVirtualPlatformARM"), (1, "IOKit"), (2, "provider_match"),
+                             (3, "parent_IOResources"), (4, "present")]:
+            lines = self.services.copy()
+            lines[index] = lines[index].replace(field + "=1", field + "=0")
+            with self.subTest(field=field):
+                self.assertEqual(vp.services(lines)[0], 1)
+
+    def test_incomplete_or_mixed_captures(self):
+        for lines in ([], self.services[:-1], self.services * 2,
+                      ["IOPlatformExpertDevice AppleVirtualPlatformARM=2"] + self.services[1:],
+                      ["IOPlatformExpertDevice AppleVirtualPlatformARM=1 AppleVirtualPlatformARM=0"] + self.services[1:],
+                      self.services[:2] + ["AppleKeyStore present=1"] + self.services[3:],
+                      [line.replace("com.apple.driver.AppleVPKeyStore", "-") for line in self.services]):
+            self.assertEqual(vp.services(lines)[0], 2)
+        self.assertNotIn("private data", str(vp.services(["private data"] + self.services)))
 
 
 class DesktopTests(unittest.TestCase):

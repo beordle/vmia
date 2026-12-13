@@ -558,6 +558,33 @@ macOS 构建、原生及 Shadow 注册表、IOKit、存储、notify、Mach、mac
 找不到 Linux 头文件，改用 Zig 的 x86_64-linux-gnu 目标后通过。
 未跑完整检查 I、快照、Windows 或发布上述 VP 驱动的 Apple 虚拟机。
 
+## 2026-12-13 Linux 上运行 macOS 的项目对照
+
+目标是找到 AppleVPKeyStore 在哪一层实现，以及怎样确认已经进入桌面。
+本次只做源码、日志和探针对照，未重新启动来宾。详细来源和命令见
+[凭据设计第 16 节](refactor/15-credentials.md#16-linux-macos-guests-as-a-reference-for-the-vp-services)。
+
+| 参照项目 | 可借鉴的开发方式 | 对 VMIA 的意义 |
+| --- | --- | --- |
+| [OSX-KVM](https://github.com/kholia/OSX-KVM/blob/master/OpenCore-Boot.sh) | 在 x86-64 上拆分固件、引导盘和系统盘 | 可借鉴可复现的启动配置，不能据此推断 ARM64 的 VP 服务 |
+| [Asahi Linux KVM 实验](https://github.com/steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64) | 固定 QEMU、固件和 GPU 版本，使用已安装系统的磁盘副本 | 最接近 Apple Silicon 完整系统的参照。项目报告显示 Finder 和 Dock，未证明从空账户开始创建用户 |
+| [aquarat 的 CI 来宾](https://github.com/aquarat/apple-macos-arm64-vm-guest) | 只读基线，每次任务使用独立副本，按启动、图形、应用分别验收 | 保留每次启动的服务 PID、画面和日志。其[性能记录](https://github.com/aquarat/apple-macos-arm64-vm-guest/blob/master/docs/PERFORMANCE.md)定位过 virtio 队列重叠，不能直接归因为本项目的 Mach 等待 |
+| [Darling](https://github.com/darlinghq/darlingserver) | 用户态服务端复用部分 XNU，分开处理通知与事件读取 | 适合对照 Mach 唤醒和事件消费，未找到可直接接入的 VP 凭据实现 |
+
+[独立的早期 QEMU 启动记录](https://gist.github.com/zhuowei/6cd8b5cab15b5274cfc02186ac615095)
+中能看到 AppleVPCredentialManager 与 AppleVPKeyStore 分别注册 AppleCredentialManager
+和 AppleKeyStore。对其中相关行运行 `darwin_vp_report.py boot` 返回 0，仅确认驱动与
+类注册阶段。此次重新跑本机 `--account-services` 返回 0，VP 专项对照返回 1，
+因为本机走物理驱动。重新跑 Shadow，并复核上轮完整系统的两次记录，VP 专项
+均返回 1。IOResources 的 IOKit 匹配通过，平台及两个账户服务缺失。
+
+下一次有完整 ARM64 参考来宾时，优先取得同版本、同一次启动的串口记录和
+`--account-services` 输出，核实驱动名、父节点和属性。分别记录账户操作、GUI 域、
+Finder 与 Dock 的 PID 和画面。VMIA 当前在 `darwin_io_registry` 这一层就缺少
+相应实例，`darwin_iokit_open` 也没有对应的服务实现。更改平台名称无法补齐
+服务行为。若保留用户态路线，应先定义独立于宿主、按实例隔离且可持久化的
+后端边界，再发布相应能力。未修改任何凭据、登录策略和运行时设备。
+
 ## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。
