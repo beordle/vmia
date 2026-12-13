@@ -12,6 +12,7 @@ typedef struct SnapshotUse {
     struct SnapshotUse *next;
     const char *kind;
     unsigned pid, locks, object;
+    int image;
     int fd;
     uint64_t dev, ino;
     char path[];

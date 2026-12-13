@@ -31,6 +31,7 @@
 #include "host/posix/errno_map.h"
 #include "host/posix/host_file.h"
 #include "host/posix/snapshot_session.h"
+#include "host/posix/handoff.h"
 #include "core/instance/launch.h"
 #include "core/util/debug_options.h"
 #include "engine/shadow/x86_64.h"
@@ -588,6 +589,15 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
     return 0;
 }
 
+static int restore_leader_ready(void *opaque, KernelSnapshotRestore *restore) {
+    const WorkerStart *start = opaque;
+    int error = darwin_restore_devices(restore);
+    if (!error && start && start->standby) error = handoff_exchange("READY\n", 6, 'G');
+    if (error == -LINUX_ECANCELED) snprintf(restore->message, sizeof(restore->message), "handoff cancelled");
+    return error;
+}
+
+
 // The snapshot at WORKER_RESTORE_FD into the empty process: its memory, files and threads, and the
 // CPU it recorded, which the guest is shown and held to. Into *threads, the threads, the first one
 // first. NULL, or why not (before any other thread of the guest runs).
@@ -699,7 +709,7 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
         error = kernel_snapshot_restore_source(&restore, &member_src);
         if (!error && !threads->count) error = -LINUX_EINVAL;
         error = posix_snapshot_restore_member_barrier(inst, &restore, start->restore_member,
-                                                      start->restore_member_count, error, NULL, NULL);
+                                                      start->restore_member_count, error, restore_leader_ready, (void *)start);
         snapshot_session_source_release(sess_src);
         free(sess_src);
     } else if (start->restore_url && !strncmp(start->restore_url, "tcp://", 6)) {
@@ -809,8 +819,7 @@ static const char *restore_snapshot(const WorkerStart *start, KernelSnapshotRest
         error = kernel_snapshot_restore(&restore, data, size);
         munmap(data, size);
     }
-    if (!error && threads->count && (!multi || start->restore_member == 0))
-        error = darwin_restore_devices(&restore);
+    if (!error && threads->count && !multi) error = restore_leader_ready((void *)start, &restore);
     if (error || !threads->count) {
         kernel_snapshot_device_inbox_destroy(&worker.dev_inbox);
         if (worker.lazy) {

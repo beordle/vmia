@@ -444,13 +444,6 @@ static int share_description(KernelSnapshotRestore *restore, unsigned id, GuestF
     Instance *instance = restore->process->instance;
     if (*file) {
         const GuestFdResource *resource = guest_file_resource(*file);
-        KernelObjectId tmpfs;
-        int shared = kernel_tmpfs_share_file(resource, NULL, 0, &tmpfs);
-        if (shared < 0) return shared;
-        if (shared) {
-            saved->status = tmpfs;
-            return 0;
-        }
         WindowsFileRecord record;
         int result = windows_file_snapshot_export(instance, resource, &record);
         if (result <= 0) return result;
@@ -471,12 +464,6 @@ static int share_description(KernelSnapshotRestore *restore, unsigned id, GuestF
         WindowsFileRecord record = *saved;
         record.handle = (uint64_t)handle;
         error = windows_file_snapshot_import(instance, &record, restore->block, &resource);
-    } else if (kernel_object_valid(saved->status)) {
-        KernelObjects *objects = instance->objects;
-        error = kernel_object_hold(objects, saved->status, objects->processes->self, 0);
-        if (error) return error;
-        error = kernel_tmpfs_adopt_description(instance, saved->status, NULL, &resource);
-        if (error) kernel_object_put(objects, saved->status);
     } else {
         return 0;
     }

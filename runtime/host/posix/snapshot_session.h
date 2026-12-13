@@ -63,7 +63,7 @@ void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOp
 // For peers (`member_idx > 0`), records host PID in `inst->processes` and waits for `leader_go`.
 int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore *restore, unsigned member_idx,
                                           unsigned member_count, int restore_error,
-                                          void (*on_leader_ready)(void *opaque), void *opaque);
+                                          int (*on_leader_ready)(void *opaque, KernelSnapshotRestore *restore), void *opaque);
 
 // Instance-wide snapshot freeze gate for fork/execve entry points on POSIX workers (Darwin & Linux).
 // Prevents spawning new processes or starting execve while the instance is entering/in a

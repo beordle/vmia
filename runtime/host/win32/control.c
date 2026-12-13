@@ -1,6 +1,7 @@
 // The Windows transport of an instance's control channel (control.h).
 
 #include "control.h"
+#include "handoff.h"
 #include "signals.h"
 #include "worker_options.h"
 #include "../../core/task/sys_process.h"
@@ -454,6 +455,7 @@ int windows_control_list(const char *state_dir, void (*each)(void *context, cons
 typedef struct {
     HANDLE file;
     wchar_t path[PATH_CHARS], partial[PATH_CHARS];
+    int hold;
 } FileSink;
 
 static int sink_write(void *sink, const void *data, size_t size) {
@@ -468,7 +470,7 @@ static int sink_publish(void *context) {
     if (!flushed || !MoveFileExW(sink->partial, sink->path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return -LINUX_EIO;
     sink->partial[0] = 0;
-    return 0;
+    return sink->hold ? handoff_exchange("FROZEN\n", 7, 'C') : 0;
 }
 
 static HANDLE connect_pipe(const wchar_t *path) {
@@ -515,6 +517,10 @@ int windows_control_request(const char *state_dir, const char *name, const char 
         }
     }
     ControlStream stream = {stream_read, stream_write, &pipe};
+    // The normal exit protocol keeps the source frozen until the
+    // controller authorizes the commit. Closing the stream resumes it.
+    sink.hold = !strcmp(command, "snapshot-hold");
+    if (sink.hold) command = "snapshot-exit";
     ControlSink control_sink = {sink_write, sink_publish, &sink};
     result = kernel_control_request(&stream, command, file ? &control_sink : NULL, message, capacity);
     if (sink.file != INVALID_HANDLE_VALUE) CloseHandle(sink.file);

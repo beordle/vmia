@@ -7,23 +7,37 @@
 
 int main(int argc, char **argv) {
     pid_t child = 0;
+    int inherited = -1, independent = -1, journal = -1;
     if (argc == 2 && !strcmp(argv[1], "--fork")) {
+        // Same inode, two independent opens, and a dup inherited across fork. Only
+        // the first description must follow the seek and F_SETFL in the child.
+        inherited = open("/usr/bin/counter", O_RDONLY);
+        int alias = dup(inherited);
+        unsigned char byte;
+        if (alias < 0 || read(inherited, &byte, 1) != 1 || byte != 127) return 7;
+        journal = open("/migration.log", O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (journal < 0 || write(journal, "S", 1) != 1) return 11;
         int ready[2];
         if (pipe(ready)) return 1;
         child = fork();
         if (child < 0) return 2;
-        unsigned char byte;
         if (!child) {
+            close(inherited);
             close(ready[0]);
             if (write(ready[1], "r", 1) != 1) _exit(3);
             close(ready[1]);
             usleep(1500000);
-            int fd = open("/usr/bin/counter", O_RDONLY);
-            _exit(fd < 0 || read(fd, &byte, 1) != 1 || byte != 127 ? 4 : 0);
+            if (pread(alias, &byte, 1, 3) != 1 || byte != 'F' ||
+                read(alias, &byte, 1) != 1 || byte != 'E' ||
+                fcntl(alias, F_SETFL, O_NONBLOCK) < 0 || write(journal, "C", 1) != 1) _exit(4);
+            _exit(0);
         }
         close(ready[1]);
         if (read(ready[0], &byte, 1) != 1 || read(ready[0], &byte, 1) != 0) return 5;
         close(ready[0]);
+        close(alias);
+        independent = open("/usr/bin/counter", O_RDONLY);
+        if (independent < 0) return 8;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
     for (int i = 1; i <= 12; ++i) {
@@ -32,6 +46,19 @@ int main(int argc, char **argv) {
     }
     int status;
     if (child && (waitpid(child, &status, 0) != child || status)) return 6;
+    if (child) {
+        char log[3];
+        if (write(journal, "P", 1) != 1 || pread(journal, log, sizeof(log), 0) != 3 ||
+            memcmp(log, "SCP", 3)) return 12;
+        unsigned char b;
+        int n = (int)read(inherited, &b, 1);
+        if (n != 1 || b != 'L' || !(fcntl(inherited, F_GETFL) & O_NONBLOCK)) {
+            fprintf(stderr, "inherited read=%d byte=%d flags=%d pos=%lld\n", n, b, fcntl(inherited, F_GETFL),
+                    (long long)lseek(inherited, 0, SEEK_CUR));
+            return 9;
+        }
+        if (read(independent, &b, 1) != 1 || b != 127 || (fcntl(independent, F_GETFL) & O_NONBLOCK)) return 10;
+    }
     printf("DONE\n");
     return 0;
 }

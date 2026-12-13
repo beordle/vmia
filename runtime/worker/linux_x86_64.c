@@ -96,6 +96,7 @@
 #include "../host/linux/snapshot_lazy.h"
 #include "../host/posix/postcopy_tcp.h"
 #include "host/posix/snapshot_session.h"
+#include "host/posix/handoff.h"
 #include "host/posix/preflight.h"
 #include "core/snapshot/http_source.h"
 #include "core/snapshot/session_coord.h"
@@ -2307,9 +2308,11 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 // Restores the snapshot at `path` into the empty process, and shows and holds the guest to the CPU
 // it recorded. --remap names the mounts that stand for the snapshot's whatever they are
 // (KernelSnapshotRestore.remap, which takes them as one list separated by commas).
-static void linux_restore_leader_ready(void *opaque) {
-    (void)opaque;
+static int linux_restore_leader_ready(void *opaque, KernelSnapshotRestore *restore) {
     linux_reaper_watch(&worker.process_host);
+    int error = linux_restore_devices(opaque, restore);
+    if (!error && worker.spec && worker.spec->standby) error = handoff_exchange("READY\n", 6, 'G');
+    return error;
 }
 
 static int snapshot_is_http(const char *path) {
@@ -2448,8 +2451,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
                                          "the snapshot member has no thread");
         error = posix_snapshot_restore_member_barrier(inst, &restore, my_index, member_count, error,
-                                                      linux_restore_leader_ready, NULL);
-        if (!error && my_index == 0) error = linux_restore_devices(self, &restore);
+                                                      linux_restore_leader_ready, self);
         if (!error && my_index > 0) {
             kernel_snapshot_restore_release(&restore);
             start_linux_peer_checkpoint_watcher(self);
@@ -2515,6 +2517,8 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
     if (!error && !self->restoring.count) error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
                                                                  "the snapshot has no thread");
     if (!error) error = linux_restore_devices(self, &restore);
+    if (!error && self->restoring.count && worker.spec && worker.spec->standby)
+        error = handoff_exchange("READY\n", 6, 'G');
     if (!error) {
         worker.cpu = restore.cpu;
 #if defined(__aarch64__)

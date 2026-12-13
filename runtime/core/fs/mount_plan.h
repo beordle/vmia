@@ -69,6 +69,7 @@ typedef struct {
 
 // What core keeps of a process's mount table.
 typedef struct {
+    struct KernelImageFs *root_image;
     KernelBuiltinMounts vfs;
     KernelGpuDriverMount gpu_driver;
     KernelOverlayFs overlay;

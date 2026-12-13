@@ -94,8 +94,9 @@ typedef struct KernelImageSource {
 
 // Starts with its index: a pointer to a KernelImageFs is the file system that kernel_indexfs_ops
 // mounts (KernelIndexFs).
-typedef struct {
+typedef struct KernelImageFs {
     KernelIndexFs index;
+    struct Instance *instance;
     KernelImageSource source;
     // The image's first part in memory, its header to pool_end: the source's bytes, or `copy`.
     const unsigned char *bytes;
@@ -115,6 +116,13 @@ typedef struct {
     int has_snapshot_identity;
     char snapshot_identity[65];
 } KernelImageFs;
+
+KernelImageFs *kernel_imagefs_of(const KernelFsOps *ops, void *fs);
+int kernel_imagefs_adopt(struct Instance *instance, KernelObjectId id, GuestFdResource *out);
+// A pinned regular file is saved by its pack record, even after a copy-up hides the path.
+int kernel_imagefs_description(const GuestFdResource *file, uint64_t *record, uint64_t *key);
+int kernel_imagefs_restore(struct Instance *instance, uint64_t record, const char *path, unsigned flags,
+                           uint64_t offset, GuestFdResource *out);
 
 // Checks the whole image (the format above, every offset and length in bounds) and makes `fs` the
 // file system it holds, read through `source`, which the caller keeps (and keeps working) while the

@@ -485,7 +485,7 @@ void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOp
 
 int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore *restore, unsigned member_idx,
                                           unsigned member_count, int restore_error,
-                                          void (*on_leader_ready)(void *opaque), void *opaque) {
+                                          int (*on_leader_ready)(void *opaque, KernelSnapshotRestore *restore), void *opaque) {
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
     if (!coord) return restore_error ? restore_error : -LINUX_EINVAL;
     if (restore_error) {
@@ -514,7 +514,11 @@ int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore 
         if (restore->memory)
             kernel_snapshot_finish_darwin_backings(inst, restore->memory->memory);
         kernel_snapshot_restore_release(restore);
-        if (on_leader_ready) on_leader_ready(opaque);
+        int error = on_leader_ready ? on_leader_ready(opaque, restore) : 0;
+        if (error) {
+            atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
+            return error;
+        }
         snapshot_coord_restore_leader_go(coord);
         return 0;
     }
