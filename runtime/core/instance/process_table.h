@@ -70,7 +70,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 27,
+    KERNEL_PID_TABLE_VERSION = 28,
     KERNEL_DARWIN_CONTAINERS = 128,
     KERNEL_DARWIN_CONTAINER_TOKEN = 33, // 128 random bits as hex, plus NUL
     KERNEL_PROC_WATCHES = HOST_PROC_WATCHES,
@@ -140,6 +140,11 @@ enum {
 // What a new record's thread has to do at its first system call, and what kernel_ptable_observe adds:
 // look again at everything (KERNEL_WORK_REFRESH of core/task/observe.h).
 enum { KERNEL_PID_WORK_NEW = 1 };
+
+typedef struct {
+    uint32_t role;
+    uint32_t suppression[9];
+} KernelDarwinTaskPolicy;
 
 // One process or thread. A process record stands for the thread group and for its first
 // thread (whose tid is the pid); the other threads have records of their own.
@@ -217,6 +222,7 @@ typedef struct {
     uint16_t darwin_container_slot;
     char darwin_container_token[KERNEL_DARWIN_CONTAINER_TOKEN];
     uint64_t darwin_container_handle;
+    KernelDarwinTaskPolicy darwin_task_policy;
     int8_t darwin_nice;
     uint8_t darwin_disk_policy, darwin_bg_disk_policy; // process policies inherited on fork
     uint8_t darwin_thread_disk_policy; // first thread's in a process record
@@ -596,6 +602,11 @@ int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int3
 enum KernelDarwinPriorityScope { DARWIN_PRIORITY_PROCESS, DARWIN_PRIORITY_GROUP, DARWIN_PRIORITY_USER };
 int kernel_ptable_darwin_priority(KernelProcessTable *table, int32_t observer, const KernelCredentials *caller,
                                  enum KernelDarwinPriorityScope scope, uint32_t who, int set, int *nice);
+// child == 0 selects the caller. Remote calls require a directly received
+// self right and the identity and image version recorded at receive time.
+int kernel_ptable_darwin_task_policy(KernelProcessTable *table, int32_t caller, int32_t child,
+                                     uint64_t identity, uint32_t version, int suppression, int set,
+                                     KernelDarwinTaskPolicy *policy);
 enum KernelDarwinDiskScope { DARWIN_DISK_PROCESS, DARWIN_DISK_THREAD, DARWIN_DISK_BACKGROUND };
 int kernel_ptable_darwin_disk_policy(KernelProcessTable *table, int32_t pid, int32_t tid,
                                     enum KernelDarwinDiskScope scope, int set, int32_t *policy);

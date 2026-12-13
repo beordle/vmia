@@ -47,13 +47,69 @@ def check_shell_fallback(main):
     print(f"CCD resolved {success[1]} login-shell variables")
 
 
-def check(run, reload=False, reject_shell_fallback=False):
-    diagnostics = (run / "log").read_bytes()
+def check_worker(diagnostics):
     if not diagnostics:
         raise ValueError("empty worker log")
-    if b"VMIA DARWIN CRASH" in diagnostics or b"translated ARM64 stopped" in diagnostics:
-        raise ValueError("worker reported a crash, including a possible helper failure")
+    marker = b"VMIA DARWIN CRASH"
+    if marker not in diagnostics:
+        if b"translated ARM64 stopped" in diagnostics:
+            raise ValueError("worker reported a crash: translated ARM64 stopped")
+        return
+
+    # Only the first report's own ring belongs to the faulting thread. INSPECT
+    # repeats rings for other threads, including unrelated errors.
+    report = diagnostics.partition(marker)[2].partition(b"\n===")[0].decode(errors="replace")
+    details = []
+    header = report.split("\n", 1)[0]
+    if "comm=Claude Helper (Renderer)" in header:
+        details.append("Renderer")
+    elif "comm=Claude Helper " in header:
+        details.append("Helper")
+    last = re.search(r"^ +RING\[-1\] (\w+\(-?\d+\))[^\n]*? = (-?\d+)[^\n]*(?:\n|$)", report, re.M)
+    if last:
+        result = " returned " + last[2] if last[2].startswith("-") else ""
+        details.append("last syscall " + last[1] + result)
+        lines = report[last.end():].splitlines()
+        if lines and re.fullmatch(r" +KEVENT_FAULT stage=[a-z-]+", lines[0]):
+            details.append(lines[0].strip())
+        elif lines and re.fullmatch(r" +KEVENT_ERROR filter=-?\d+ flags=\w+ fflags=\w+ errno=\d+", lines[0]):
+            details.append(lines[0].strip())
+            if len(lines) > 1 and re.fullmatch(
+                    r" +WORKLOOP_GUARD readable=[0-7]/8 cause=(unmapped|no-read-permission)", lines[1]):
+                details.append(lines[1].strip())
+    raise ValueError("worker reported a crash" + (": " + ", ".join(details) if details else ""))
+
+
+def check_ca_worker(main):
+    # A main-thread fallback also emits "prewarm finished".
+    fork = "[system-certificates] worker forked"
+    if main.count(fork) != 1:
+        raise ValueError("expected one system certificate worker launch")
+    if "[system-certificates] worker exited" in main or "[systemCAs] no worker answered" in main:
+        raise ValueError("system certificate worker exited or fell back to the main thread")
+    after = main.partition(fork)[2]
+    done = re.search(r"System CA prewarm finished in (\d+)ms", after)
+    if not done:
+        raise ValueError("missing system CA prewarm after worker launch")
+    if "open EIO" in after[:done.start()]:
+        raise ValueError("open EIO during system certificate worker startup")
+    print(f"System CA prewarm completed in {done[1]}ms without a logged fallback")
+
+
+def check_task_policy(diagnostics, main):
+    # Electron can forward a utility worker's stderr to main.log.
+    for policy in ("TASK_CATEGORY_POLICY", "TASK_SUPPRESSION_POLICY"):
+        marker = "task_policy_set " + policy + ":"
+        if marker.encode() in diagnostics or marker in main:
+            raise ValueError(f"task_policy_set failed for {policy}")
+
+
+def check(run, reload=False, reject_shell_fallback=False, require_ca_worker=False, reject_policy_errors=False):
+    diagnostics = (run / "log").read_bytes()
+    check_worker(diagnostics)
     main = (run / "upper/root/Library/Logs/Claude/main.log").read_text(errors="replace")
+    if reject_policy_errors:
+        check_task_policy(diagnostics, main)
     lines = main.splitlines()
     # A window created visible need not emit a separate show event.
     visible = "main window shown" in main or any(
@@ -72,6 +128,8 @@ def check(run, reload=False, reject_shell_fallback=False):
                 check_reload(lines)
             if reject_shell_fallback:
                 check_shell_fallback(main)
+            if require_ca_worker:
+                check_ca_worker(main)
             return
     raise ValueError("no shell timeline yet (normally emitted after one minute)")
 
@@ -82,6 +140,10 @@ if __name__ == "__main__":
     parser.add_argument("--reload", action="store_true", help="also require an early offline retry after clicking Reload")
     parser.add_argument("--reject-shell-fallback", action="store_true",
                         help="require CCD to resolve login-shell variables without a logged extraction failure")
+    parser.add_argument("--require-ca-worker", action="store_true",
+                        help="require system CA prewarm without worker exit or main-thread fallback")
+    parser.add_argument("--reject-policy-errors", action="store_true",
+                        help="reject task category or suppression errors in worker or application logs")
     args = parser.parse_args()
     if len({run.resolve() for run in args.run}) != len(args.run):
         parser.error("each launch requires a distinct run directory")
@@ -90,7 +152,7 @@ if __name__ == "__main__":
         if len(args.run) > 1:
             print(run.name, flush=True)
         try:
-            check(run, args.reload, args.reject_shell_fallback)
+            check(run, args.reload, args.reject_shell_fallback, args.require_ca_worker, args.reject_policy_errors)
         except (OSError, ValueError) as exc:
             if len(args.run) == 1:
                 raise SystemExit(str(exc)) from None

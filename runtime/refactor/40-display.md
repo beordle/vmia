@@ -358,6 +358,39 @@ python3 tests/elf-runtime/claude_desktop_frame.py "$run" --reject-shell-fallback
 python3 tests/elf-runtime/claude_desktop_frame.py --reject-shell-fallback "$run1" "$run2" "$run3"
 ```
 
+启动日志出现 `VMIA DARWIN CRASH` 时，验收脚本从首份崩溃报告提取出错线程的
+`RING[-1]`，在进程名可识别时注明 Helper 或 Renderer。系统调用直接返回负值时
+显示返回值。成功交付的错误回执则显示紧随该调用的 `KEVENT_ERROR` 及可用的
+`WORKLOOP_GUARD`。复制阶段失败时显示 `KEVENT_FAULT`。早先的调用和
+`INSPECT` 中其他线程的记录不会归到末次调用。末次调用仅供定位，不证明因果关系。
+缺少这些字段的崩溃仍判失败。
+
+Darwin 辅助进程可以通过自己的任务端口设置和读取 `TASK_CATEGORY_POLICY`。
+VMIA 在客体任务中保存前台、后台或默认应用角色。查询默认值返回
+`TASK_UNSPECIFIED`，不改变当前角色。返回数组以 16 个整数为上限，默认值标记和
+Mach 消息尾部紧跟实际返回的数组。无效设置保留旧值，fork 子进程从未指定角色开始。
+检查 I 的 `darwin_task_policy` 用同一个 SDK 程序在原生 macOS 和 Shadow 中验证角色切换、
+短请求、扩展数组、QoS 独立性及 fork 隔离。另按
+[XNU 的抑制策略布局](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/task_policy_private.h)
+处理 `TASK_SUPPRESSION_POLICY` 的 16 个整数，校验两项 QoS 等级，保存可读回的
+布尔开关及等级。这里只实现客体可见的状态，不改变宿主调度，不实际挂起进程。
+共享进程表版本升至 28。快照不保存新增的策略状态或端口授权。
+`--reject-policy-errors` 同时检查 worker 输出和应用主日志，后者也可能转发辅助进程的报错。
+
+系统证书预热期间，Electron 会把子进程的输出管道交给流接口。对管道调用
+`setsockopt` 时，共用的文件描述符层返回 Linux ENOTSOCK（88）。Darwin ABI 应当
+将它转换为 ENOTSOCK（38）。原先未匹配的错误会落到 EIO（5），此时两条管道
+分别报告 `open EIO`，证书辅助进程退出，主线程接管读取。检查 I 的
+`darwin_kevent_close` 同时验证管道上的 ENOTSOCK 和关闭后的 EBADF。
+
+主线程接管后也会记录预热完成。若要验证辅助进程，等待预热和首帧时间线都写入
+日志后执行下列命令。此项要求恰好一次启动、随后完成预热，且没有记录启动期间的
+`open EIO`、辅助进程退出或主线程回退。离线测试不验证远端证书链。
+
+```sh
+python3 tests/elf-runtime/claude_desktop_frame.py --reject-shell-fallback --require-ca-worker "$run"
+```
+
 定位时分别核对主进程启动 Helper、Helper 启动 shell、回收 shell 和主进程处理
 结果的时间。曾观察到 shell 在约 3.6 秒内完成，主线程却在同步扫描输入法目录，
 约 10 秒后才处理子进程事件。还有一类超时发生在 Helper 尚未启动 shell 时。
@@ -572,7 +605,16 @@ Mach 描述符导入、身份令牌转换和 `task_name_for_pid` 在已知目标
 
 检查 I 的 `darwin_task_name` 在 Shadow 中从子进程接收两份任务发送权，按 PID
 再取一次，核对三者端口名一致。故意传入无效输出地址后检查引用数仍为三，
-再逐份释放。没有在宿主上向其他进程请求任务权限。
+再逐份释放。单独按 PID 查询只产生任务名称，不能设置策略。若直接子进程主动发送
+自身任务端口，通道用独立的描述符类型标记这次传递。接收时核对发送方的审计 PID
+和映像版本，消息成功交付后才在接收方的同一端口名记录版本。该名称的所有现有
+引用共享此状态，全部释放后按 PID 重新取得的名称没有策略权限。转发普通名称不传递
+该标记。
+
+父进程仅能通过上述端口读写子进程的角色和抑制策略。访问共享进程表时在同一把锁下
+核对存活状态、父子关系、进程身份和映像版本。子进程 exec 后旧授权失效。检查 E 的
+`test_darwin_task_policy` 覆盖兄弟进程、错误身份、exec 和退出。检查 I 另在 Shadow
+验证由子进程读回父进程的设置，并在原生 macOS 和 Shadow 对照普通名称的拒绝结果。
 
 ### 7.5 模拟器主屏触控
 

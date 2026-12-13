@@ -6,6 +6,7 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
+import claude_desktop_frame as claude
 import darwin_account_events as setup
 import darwin_desktop as desktop
 import darwin_vp_report as vp
@@ -15,6 +16,73 @@ LOGIN = "(system/com.apple.loginwindow.DEF [7]) <Notice>: Successfully spawned l
 
 AGENT = ("(system/com.apple.security.agent.login.ABC [17]) <Notice>: "
          "Successfully spawned SecurityAgent[17] because ipc")
+
+
+class ClaudeWorkerTests(unittest.TestCase):
+    crash = b"=== VMIA DARWIN CRASH sig=5 comm=Claude Helper (Renderer) ===\n"
+    last = b"    RING[-1] workq_kernreturn(368)(0x100,0x1234) = 0 (177us) pc=0x5678\n"
+    receipt = b"      KEVENT_ERROR filter=-17 flags=0x4007 fflags=0x1 errno=14\n"
+    guard = b"      WORKLOOP_GUARD readable=4/8 cause=no-read-permission\n"
+
+    def test_guard_receipt(self):
+        with self.assertRaises(ValueError) as failure:
+            claude.check_worker(self.crash + self.last + self.receipt + self.guard)
+        message = str(failure.exception)
+        self.assertIn("Renderer, last syscall workq_kernreturn(368)", message)
+        self.assertIn("errno=14, WORKLOOP_GUARD readable=4/8 cause=no-read-permission", message)
+        self.assertNotIn("0x1234", message)
+
+    def test_failed_return_before_inspect(self):
+        report = self.crash + self.last.replace(b" = 0 ", b" = -14 ") + b"=== VMIA DARWIN INSPECT ===\n"
+        with self.assertRaisesRegex(ValueError, r"workq_kernreturn\(368\) returned -14"):
+            claude.check_worker(report)
+
+    def test_copy_fault(self):
+        with self.assertRaisesRegex(ValueError, "KEVENT_FAULT stage=change-read"):
+            claude.check_worker(self.crash + self.last + b"      KEVENT_FAULT stage=change-read\n")
+
+    def test_ignore_earlier_and_sibling_errors(self):
+        earlier = self.last.replace(b"[-1]", b"[-2]") + self.receipt
+        sibling = b"=== VMIA DARWIN INSPECT ===\n" + self.last + self.receipt + self.guard
+        for report in (self.crash, self.crash + earlier + self.last):
+            with self.assertRaises(ValueError) as failure:
+                claude.check_worker(report + sibling)
+            self.assertNotIn("KEVENT", str(failure.exception))
+
+    def test_policy_errors_in_both_logs(self):
+        claude.check_task_policy(b"ordinary output", "no errors")
+        for flavor in ("TASK_CATEGORY_POLICY", "TASK_SUPPRESSION_POLICY"):
+            error = f"task_policy_set {flavor}: (os/kern) invalid argument (4)"
+            for worker, main in ((error.encode(), ""), (b"", error)):
+                with self.assertRaisesRegex(ValueError, flavor):
+                    claude.check_task_policy(worker, main)
+
+    def test_worker_status(self):
+        claude.check_worker(b"ordinary output\n")
+        for log in (b"", b"translated ARM64 stopped", b"VMIA DARWIN CRASH"):
+            with self.assertRaises(ValueError):
+                claude.check_worker(log)
+
+
+class ClaudeCertificateTests(unittest.TestCase):
+    fork = "[system-certificates] worker forked\n"
+    done = "System CA prewarm finished in 867ms\n"
+
+    def test_prewarm(self):
+        with patch("builtins.print") as output:
+            claude.check_ca_worker(self.fork + self.done)
+            self.assertIn("867ms", output.call_args.args[0])
+
+    def test_fallback_can_also_finish(self):
+        for error in ("[system-certificates] worker exited (1)", "[systemCAs] no worker answered",
+                      "Error: open EIO"):
+            with self.subTest(error=error), self.assertRaises(ValueError):
+                claude.check_ca_worker(self.fork + error + "\n" + self.done)
+
+    def test_incomplete_or_repeated_launch(self):
+        for log in (self.done, self.done + self.fork, self.fork, self.fork * 2 + self.done):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                claude.check_ca_worker(log)
 
 
 class AccountEventTests(unittest.TestCase):

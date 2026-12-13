@@ -1,6 +1,7 @@
 // A task sent twice over a Mach channel and looked up by PID must have one
 // name in the receiver. Each import still contributes its own send reference.
 #include <mach/mach.h>
+#include <mach/task_policy.h>
 #include <stdio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -27,6 +28,15 @@ static int sender(int wait_fd) {
     CHECK(!mach_msg(&msg.header, MACH_SEND_MSG, sizeof(msg), 0, MACH_PORT_NULL, 0, MACH_PORT_NULL));
     char byte;
     CHECK(read(wait_fd, &byte, 1) == 0);
+    // Read the shared state from the child, not the parent's local port.
+    integer_t info[16] = {0};
+    boolean_t defaults = FALSE;
+    mach_msg_type_number_t size = 1;
+    CHECK(!task_policy_get(mach_task_self(), TASK_CATEGORY_POLICY, info, &size, &defaults));
+    CHECK(info[0] == TASK_BACKGROUND_APPLICATION);
+    size = 16;
+    CHECK(!task_policy_get(mach_task_self(), TASK_SUPPRESSION_POLICY, info, &size, &defaults));
+    CHECK(info[0] == 1 && info[2] == LATENCY_QOS_TIER_2);
     return 0;
 }
 
@@ -50,11 +60,25 @@ int main(void) {
     CHECK(!task_name_for_pid(task, child, &name));
     CHECK(MACH_PORT_VALID(name) && name == reply.msg.rights[0].name && name == reply.msg.rights[1].name);
     CHECK(task_name_for_pid(task, child, NULL) == KERN_INVALID_ADDRESS);
+    integer_t role = TASK_BACKGROUND_APPLICATION;
+    CHECK(!task_policy_set(reply.msg.rights[0].name, TASK_CATEGORY_POLICY, &role, 1));
+    integer_t suppression[16] = {1, 0, LATENCY_QOS_TIER_2};
+    CHECK(!task_policy_set(reply.msg.rights[1].name, TASK_SUPPRESSION_POLICY, suppression, 16));
+    boolean_t defaults = FALSE;
+    mach_msg_type_number_t size = 1;
+    integer_t value = 0;
+    CHECK(!task_policy_get(name, TASK_CATEGORY_POLICY, &value, &size, &defaults) && value == role);
+    CHECK(!task_policy_get(task, TASK_CATEGORY_POLICY, &value, &size, &defaults) && value == TASK_UNSPECIFIED);
     for (unsigned n = 3; n; --n) {
         mach_port_urefs_t refs = 0;
         CHECK(!mach_port_get_refs(task, name, MACH_PORT_RIGHT_SEND, &refs) && refs == n);
         CHECK(!mach_port_deallocate(task, name));
     }
+    // Reacquiring a name by PID after the last release must not restore policy access.
+    CHECK(!task_name_for_pid(task, child, &name));
+    role = TASK_FOREGROUND_APPLICATION;
+    CHECK(task_policy_set(name, TASK_CATEGORY_POLICY, &role, 1) == KERN_INVALID_ARGUMENT);
+    CHECK(!mach_port_deallocate(task, name));
     close(done[1]);
     CHECK(waitpid(child, &status, 0) == child && !status);
     return 0;

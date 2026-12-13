@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/event.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "kevent close failed at line %d: %s\n", __LINE__, #x); return 1; } } while (0)
@@ -17,12 +18,16 @@ static int watch(int queue, int fd) {
 int main(int argc, char **argv) {
     int a[2], b[2], queue = kqueue();
     CHECK(queue >= 0 && !pipe(a) && !pipe(b));
+    // A stream consumer probing a pipe must distinguish it from a closed descriptor.
+    int one = 1;
+    CHECK(setsockopt(a[0], SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) == -1 && errno == ENOTSOCK);
     int alias = dup(a[0]);
     CHECK(alias >= 0 && !watch(queue, a[0]));
     struct kevent change;
     EV_SET(&change, a[0], EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
     CHECK(!kevent(queue, &change, 1, NULL, 0, NULL));
     CHECK(!close(a[0]));
+    CHECK(setsockopt(a[0], SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) == -1 && errno == EBADF);
     CHECK(write(a[1], "a", 1) == 1);
     const struct timespec now = {0, 0};
     struct kevent events[4];

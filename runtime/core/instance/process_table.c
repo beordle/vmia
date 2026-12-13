@@ -1270,6 +1270,29 @@ int kernel_ptable_darwin_priority(KernelProcessTable *table, int32_t observer, c
     return result;
 }
 
+// The caller has already verified receipt of the child's self port. Check
+// the live parent/child relationship and image version under the update lock.
+int kernel_ptable_darwin_task_policy(KernelProcessTable *table, int32_t caller, int32_t child,
+                                     uint64_t identity, uint32_t version, int suppression, int set,
+                                     KernelDarwinTaskPolicy *policy) {
+    lock(table);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *owner = live_process(records, caller);
+    KernelPidRecord *target = child ? live_process(records, pidns_resolve(records, pidns_for(records, caller), child)) : owner;
+    int result = -LINUX_ESRCH;
+    if (owner && target && !target->exiting &&
+        (!child || (target->parent == caller && target->darwin_parent_identity == owner->identity &&
+                    target->identity == identity && kernel_darwin_process_version(target) == version))) {
+        KernelDarwinTaskPolicy *stored = &target->darwin_task_policy;
+        if (!set) *policy = *stored;
+        else if (suppression) memcpy(stored->suppression, policy->suppression, sizeof(stored->suppression));
+        else stored->role = policy->role;
+        result = 0;
+    }
+    unlock(table);
+    return result;
+}
+
 int kernel_ptable_darwin_disk_policy(KernelProcessTable *table, int32_t pid, int32_t tid,
                                     enum KernelDarwinDiskScope scope, int set, int32_t *policy) {
     if (!table) return -LINUX_EOPNOTSUPP;
@@ -3062,6 +3085,7 @@ void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, ui
         clear_darwin_container(process);
         process->darwin_platform_binary = 0;
         process->darwin_build_platform = build_platform;
+        process->darwin_task_policy = (KernelDarwinTaskPolicy){0};
         process->darwin_audit_version = kernel_darwin_pid_version(++table->records->last_identity);
         KernelDarwinEntitlements *record = &table->records->darwin_entitlements[process - table->records->records];
         memset(record, 0, sizeof(*record));

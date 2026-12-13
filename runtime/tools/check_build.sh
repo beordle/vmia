@@ -217,6 +217,7 @@ tests/elf-runtime/darwin_account_events.py I
 tests/elf-runtime/darwin_desktop.py I
 tests/elf-runtime/darwin_auth.py I
 tests/elf-runtime/darwin_vp_report.py I
+tests/elf-runtime/claude_desktop_frame.py I
 tests/elf-runtime/test_darwin_desktop.py I
 tests/perf/darwin_ipc.c I
 tests/perf/darwin_ipc.py I
@@ -238,6 +239,7 @@ tests/elf-runtime/fixtures/darwin_engine_contention.c I
 tests/elf-runtime/fixtures/darwin_thread_exit.c I
 runtime/host/darwin/fixed_native.* BGI
 tests/elf-runtime/fixtures/darwin_kevent_close.c I
+tests/elf-runtime/fixtures/darwin_task_policy.c I
 tests/elf-runtime/fixtures/darwin_kevent_proc.c I
 tests/elf-runtime/fixtures/darwin_signal_wait.c I
 tests/elf-runtime/fixtures/darwin_spawn_cwd.m I
@@ -1268,6 +1270,16 @@ check_I() {
         fi
         printf '%s\n' '    Darwin kevent descriptor lifetime: passed on macOS and Shadow'
         concurrent="$runtime/../tests/elf-runtime/darwin_concurrent.py"
+        task_policy=$out/I.task-policy
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_task_policy.c" -o "$task_policy" &&
+            python3 "$concurrent" "$darwin_vm" "$task_policy" "task category, suppression and QoS policies" 3
+        } >"$out/I.task-policy.log" 2>&1; then
+            sed 's/^/    /' "$out/I.task-policy.log" | tail -n 40
+            fail I "Darwin task category, suppression and QoS policies"
+            return
+        fi
+        printf '%s\n' '    Darwin task category, suppression and QoS policies: passed on macOS and Shadow'
         kevent_proc=$out/I.kevent-proc
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_kevent_proc.c" -o "$kevent_proc" &&

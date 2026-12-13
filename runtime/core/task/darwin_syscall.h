@@ -272,6 +272,7 @@ typedef struct {
     // A spawn watchport associates this receive right with a child task before
     // check-in. Its identity distinguishes a later task using the same PID.
     uint64_t watch_identity;
+    uint32_t task_policy_version; // only after delivery of a guest self right
     int32_t watch_pid;
     uint32_t name, options, queue_limit, send_refs, send_once_refs;
     uint32_t kind, slot, dead_refs;
@@ -491,6 +492,7 @@ typedef struct {
     uint32_t port_slots;
     uint16_t port_hints[256]; // Slot hints only. Validate the live name even after restore or reuse.
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
+    KernelDarwinTaskPolicy local_policy; // standalone tasks without a process table
     DarwinWorkqueue workqueue;
     KernelMutex abi_lock;
     int abi_lock_ready;

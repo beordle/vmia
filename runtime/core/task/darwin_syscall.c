@@ -43,6 +43,7 @@ int darwin_abi_errno(int error) {
     case LINUX_EOVERFLOW: return 84;
     case LINUX_ELOOP: return 62;
     case LINUX_EALREADY: return 37;
+    case LINUX_ENOTSOCK: return 38;
     case LINUX_ENAMETOOLONG: return 63;
     case LINUX_ESTALE: return 70;
     case LINUX_ETIMEDOUT: return 60;
@@ -2116,6 +2117,7 @@ enum {
     MACH_MOVE_RECEIVE = 16, MACH_MOVE_SEND = 17, MACH_MOVE_SEND_ONCE = 18,
     MACH_COPY_SEND = 19, MACH_MAKE_SEND = 20, MACH_MAKE_SEND_ONCE = 21,
     MACH_MESSAGE_MAX = 64 * 1024, MACH_CHANNEL_DESCRIPTORS = KERNEL_CHANNEL_OBJECTS,
+    MACH_CHANNEL_TASK_SELF = 250, // distinguish direct self transfers from name-only rights
     MACH_CHANNEL_TASK_ID_TOKEN = 251, // private descriptor type for a task identity token
     MACH_CHANNEL_IOKIT = 252, // private descriptor type for a sent IOKit service/accelerator port (payload = iokit_object)
     MACH_CHANNEL_AUDIT_SESSION = 253, // private descriptor type for a sent audit_session_t (payload = asid)
@@ -3228,6 +3230,7 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
     if (!body) return DARWIN_KERN_NO_SPACE;
     memcpy(body, packet->body, padded);
     uint32_t imported[MACH_CHANNEL_DESCRIPTORS], imports = 0;
+    uint32_t self_right = 0;
     uint32_t imported_once[MACH_CHANNEL_DESCRIPTORS], imports_once = 0;
     uint32_t handles[MACH_CHANNEL_DESCRIPTORS];
     struct { uint32_t name, metadata; } received[MACH_CHANNEL_DESCRIPTORS];
@@ -3416,24 +3419,30 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
             memcpy(at, &descriptor, sizeof(descriptor));
             continue;
         }
-        if ((descriptor.type == MACH_CHANNEL_TASK_NAME || descriptor.type == MACH_CHANNEL_TASK_ID_TOKEN ||
+        if ((descriptor.type == MACH_CHANNEL_TASK_SELF || descriptor.type == MACH_CHANNEL_TASK_NAME ||
+             descriptor.type == MACH_CHANNEL_TASK_ID_TOKEN ||
              descriptor.type == MACH_CHANNEL_AUDIT_SESSION) &&
             descriptor.disposition == MACH_MOVE_SEND) {
             uint32_t kind = descriptor.type == MACH_CHANNEL_AUDIT_SESSION ? DARWIN_PORT_AUDIT_SESSION :
                             descriptor.type == MACH_CHANNEL_TASK_ID_TOKEN ? DARWIN_PORT_TASK_ID_TOKEN : DARWIN_PORT_TASK_NAME;
             int32_t pid = (int32_t)descriptor.name;
             uint64_t identity = 0;
+            int direct = 0;
             if (kind != DARWIN_PORT_AUDIT_SESSION) {
                 KernelProcessTable *table = kernel_cred_table(task->process);
                 KernelPidRecord rec;
-                if (table && !kernel_ptable_darwin_pidinfo(table, task->process->pid, pid, 0, NULL, &rec))
+                if (table && !kernel_ptable_darwin_pidinfo(table, task->process->pid, pid, 0, NULL, &rec)) {
                     identity = rec.identity;
+                    direct = descriptor.type == MACH_CHANNEL_TASK_SELF && pid > 0 &&
+                             packet->audit[5] == (uint32_t)pid && packet->audit[7] == kernel_darwin_process_version(&rec);
+                }
             }
             DarwinPort *tp = darwin_task_send_right(state, kind, pid, identity);
             if (!tp) {
                 result = DARWIN_KERN_NO_SPACE;
                 break;
             }
+            if (direct) self_right = tp->name;
             imported[imports++] = tp->name;
             descriptor.name = tp->name;
             descriptor.type = 0;
@@ -3527,6 +3536,11 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
             if (port) darwin_mach_forget_unreferenced(state, port);
         }
     } else {
+        // No new authority on a failed copyout, including a reused name.
+        if (self_right) {
+            DarwinPort *port = darwin_port(state, self_right);
+            if (port) port->task_policy_version = packet->audit[7];
+        }
         for (size_t i = 0; i < receives; ++i) {
             DarwinPort *port = darwin_port(state, received[i].name);
             port->kind = DARWIN_PORT_RECEIVE;
@@ -3972,7 +3986,8 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
                     moves->send[moves->sends++] = tp;
                 }
             }
-            descriptor.type = task_port && task_port->kind == DARWIN_PORT_TASK_ID_TOKEN ?
+            descriptor.type = descriptor.name == DARWIN_TASK_SELF ? MACH_CHANNEL_TASK_SELF :
+                              task_port && task_port->kind == DARWIN_PORT_TASK_ID_TOKEN ?
                               MACH_CHANNEL_TASK_ID_TOKEN : MACH_CHANNEL_TASK_NAME;
             descriptor.name = (uint32_t)target_pid;
             descriptor.disposition = MACH_MOVE_SEND;
@@ -7471,40 +7486,79 @@ static int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin,
     return result;
 }
 
-static int darwin_task_qos(KernelTask *task, uint64_t address, uint32_t local, uint32_t sent, uint32_t capacity,
-                           uint32_t id) {
-    enum { TASK_POLICY_SET = 3420, TASK_BASE_QOS_POLICY = 8, QOS_COUNT = 2 };
+static int darwin_task_policy(KernelTask *task, const DarwinPort *target, uint64_t address, uint32_t local,
+                              uint32_t sent, uint32_t capacity, uint32_t id) {
+    enum { TASK_POLICY_SET = 3420, TASK_CATEGORY_POLICY = 1, TASK_SUPPRESSION_POLICY = 3,
+           TASK_BASE_QOS_POLICY = 8, QOS_COUNT = 2, MAX_WORDS = 16,
+           FOREGROUND = 1, BACKGROUND = 2, DEFAULT_APP = 7 };
     typedef struct {
         DarwinMachHeader header;
         uint8_t ndr[8];
         uint32_t flavor, count;
-        uint32_t qos[QOS_COUNT];
+        uint32_t info[MAX_WORDS];
     } PolicyRequest;
     typedef struct {
         DarwinMachHeader header;
         uint8_t ndr[8];
         int32_t result;
-        uint32_t count, qos[QOS_COUNT], get_default;
-        uint32_t trailer_type, trailer_size;
+        uint32_t count;
+        // The default flag and two trailer words immediately follow count words.
+        uint32_t words[MAX_WORDS + 3];
     } PolicyReply;
     const GuestMemory *memory = task->process->memory;
     const int set = id == TASK_POLICY_SET;
-    const size_t prefix = offsetof(PolicyRequest, qos);
+    const size_t prefix = offsetof(PolicyRequest, info);
     if (sent < prefix || capacity < sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ARGUMENT;
     PolicyRequest request = {0};
     if (guest_copy_in(memory, address, &request, prefix)) return DARWIN_KERN_INVALID_ADDRESS;
     size_t info_bytes = set ? (uint64_t)request.count * sizeof(uint32_t) : sizeof(uint32_t);
     if (info_bytes != sent - prefix) return DARWIN_KERN_INVALID_ARGUMENT;
-    int result = request.flavor != TASK_BASE_QOS_POLICY || request.count < QOS_COUNT ?
-                 DARWIN_KERN_INVALID_ARGUMENT : DARWIN_KERN_SUCCESS;
-    if (!result && guest_copy_in(memory, address + prefix, request.qos,
-                                 set ? sizeof(request.qos) : sizeof(request.qos[0])))
+    const int category = request.flavor == TASK_CATEGORY_POLICY;
+    const int suppression = request.flavor == TASK_SUPPRESSION_POLICY;
+    unsigned required = category ? 1 : suppression ? MAX_WORDS : QOS_COUNT;
+    int result = DARWIN_KERN_SUCCESS;
+    if ((!category && !suppression && request.flavor != TASK_BASE_QOS_POLICY) || request.count < required ||
+        (set && request.count > MAX_WORDS))
+        result = DARWIN_KERN_INVALID_ARGUMENT;
+    if (!result && guest_copy_in(memory, address + prefix, request.info,
+                                 (set ? required : 1) * sizeof(uint32_t)))
         return DARWIN_KERN_INVALID_ADDRESS;
-    if (set && !result) {
+    if (set && !result && category) {
+        uint32_t role = request.info[0];
+        if (role != FOREGROUND && role != BACKGROUND && role != DEFAULT_APP)
+            result = DARWIN_KERN_INVALID_ARGUMENT;
+    } else if (set && !result) {
         const uint32_t tag[QOS_COUNT] = {0xff0000, 0xfe0000};
+        const unsigned suppression_tier[QOS_COUNT] = {2, 6};
         for (size_t i = 0; i < QOS_COUNT; ++i) {
-            uint32_t tier = request.qos[i];
+            uint32_t tier = request.info[suppression ? suppression_tier[i] : i];
             if (tier && (tier <= tag[i] || tier > tag[i] + 6)) result = DARWIN_KERN_INVALID_ARGUMENT;
+        }
+    }
+    KernelDarwinTaskPolicy policy = {0};
+    if (target && (!target->task_policy_version || !target->watch_identity || target->watch_pid <= 0 ||
+                   (!category && !suppression)))
+        result = DARWIN_KERN_INVALID_ARGUMENT;
+    if (!result && (category || suppression)) {
+        if (set && category) policy.role = request.info[0];
+        if (set && suppression) {
+            // CPU limit, suspend hint and reserved words read back as zero.
+            uint32_t *v = request.info;
+            policy = (KernelDarwinTaskPolicy){.suppression = {
+                !!v[0], !!v[1], v[2], !!v[3], 0, 0, v[6], !!v[7], !!v[8]}};
+        }
+        KernelProcessTable *table = kernel_cred_table(task->process);
+        if (table) {
+            if (kernel_ptable_darwin_task_policy(table, task->process->pid, target ? target->watch_pid : 0,
+                    target ? target->watch_identity : 0, target ? target->task_policy_version : 0,
+                    suppression, set, &policy))
+                result = DARWIN_KERN_INVALID_ARGUMENT;
+        } else if (target) result = DARWIN_KERN_INVALID_ARGUMENT;
+        else {
+            KernelDarwinTaskPolicy *stored = &task->process->darwin.local_policy;
+            if (!set) policy = *stored;
+            else if (category) stored->role = policy.role;
+            else memcpy(stored->suppression, policy.suppression, sizeof(policy.suppression));
         }
     }
     DarwinMachHeader header = {.bits = 18u << 8, .local_port = local, .id = (int32_t)id + 100};
@@ -7512,14 +7566,24 @@ static int darwin_task_qos(KernelTask *task, uint64_t address, uint32_t local, u
         header.size = offsetof(DarwinMachStatusReply, trailer_type);
         DarwinMachStatusReply reply = {.header = header, .ndr = {[4] = 1}, .result = result, .trailer_size = 8};
         if (guest_copy_out(memory, address, &reply, sizeof(reply))) return DARWIN_KERN_INVALID_ADDRESS;
-        if (!result) memcpy(task->process->darwin_task_qos, request.qos, sizeof(request.qos));
+        if (!result && request.flavor == TASK_BASE_QOS_POLICY)
+            memcpy(task->process->darwin_task_qos, request.info, sizeof(task->process->darwin_task_qos));
     } else {
-        if (capacity < sizeof(PolicyReply)) return DARWIN_KERN_INVALID_ARGUMENT;
-        header.size = offsetof(PolicyReply, trailer_type);
-        PolicyReply reply = {.header = header, .ndr = {[4] = 1}, .count = QOS_COUNT,
-                             .get_default = request.qos[0] != 0, .trailer_size = 8};
-        if (!reply.get_default) memcpy(reply.qos, task->process->darwin_task_qos, sizeof(reply.qos));
-        if (guest_copy_out(memory, address, &reply, sizeof(reply))) return DARWIN_KERN_INVALID_ADDRESS;
+        // Darwin preserves a larger category output count, up to the MIG array limit.
+        unsigned count = category ? (request.count < MAX_WORDS ? request.count : MAX_WORDS) : required;
+        header.size = offsetof(PolicyReply, words) + (count + 1) * sizeof(uint32_t);
+        size_t bytes = header.size + 8;
+        if (capacity < bytes) return DARWIN_KERN_INVALID_ARGUMENT;
+        PolicyReply reply = {.header = header, .ndr = {[4] = 1}, .count = count};
+        reply.words[count] = request.info[0] != 0;
+        reply.words[count + 2] = 8;
+        if (!reply.words[count]) {
+            if (category) reply.words[0] = policy.role;
+            else if (suppression)
+                memcpy(reply.words, policy.suppression, sizeof(policy.suppression));
+            else memcpy(reply.words, task->process->darwin_task_qos, sizeof(task->process->darwin_task_qos));
+        }
+        if (guest_copy_out(memory, address, &reply, bytes)) return DARWIN_KERN_INVALID_ADDRESS;
     }
     return DARWIN_KERN_SUCCESS;
 }
@@ -10601,6 +10665,15 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         return darwin_iokit_rpc(task, darwin, server, args[0], local, id, sent, capacity);
     if (server && server->kind == DARWIN_PORT_TASK_ID_TOKEN && server->send_refs && id == 3458)
         return darwin_task_identity_token_rpc(task, server, args[0], local, id, sent, capacity);
+    if ((id == 3420 || id == 3421) && (destination == DARWIN_TASK_SELF ||
+        (server && server->kind == DARWIN_PORT_TASK_NAME && server->send_refs))) {
+        unsigned held = task->locks_held;
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        int status = darwin_task_policy(task, destination == DARWIN_TASK_SELF ? NULL : server,
+                                        args[0], local, sent, capacity, id);
+        kernel_lock_narrow(task, held);
+        return status;
+    }
     if (server && server->kind == DARWIN_PORT_TASK_NAME && server->send_refs) {
         if (id == 3405) return darwin_task_info(task, server, args[0], local, sent, capacity);
         if (id == 3457 || id == 3458)
@@ -10643,8 +10716,6 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         return darwin_semaphore_create(memory, state, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3419)
         return darwin_semaphore_destroy(memory, state, args[0], local, sent, capacity);
-    if (destination == DARWIN_TASK_SELF && (id == 3420 || id == 3421))
-        return darwin_task_qos(task, args[0], local, sent, capacity, id);
     if (destination == DARWIN_TASK_SELF && (id == 3457 || id == 3458))
         return darwin_task_identity_token_rpc(task, NULL, args[0], local, id, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 4811)
