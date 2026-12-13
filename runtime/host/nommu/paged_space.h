@@ -48,6 +48,10 @@ typedef struct NommuSpace {
 
 int nommu_space_init(NommuSpace *space, const NommuSpaceConfig *config, size_t page_size);
 void nommu_space_enable_64bit(NommuSpace *space);
+// Translation-only windows borrow 4 KiB frames from another page-table owner.
+// They have no VMIA regions, backing files, or brk. Never discard a managed mm this way.
+int nommu_space_cache_page(NommuSpace *space, uint64_t va, unsigned access, uintptr_t bytes);
+void nommu_space_discard_window(NommuSpace *space);
 void nommu_space_reset(NommuSpace *space);
 void nommu_space_destroy(NommuSpace *space);
 MmSpace nommu_space_view(NommuSpace *space);

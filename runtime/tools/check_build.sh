@@ -45,7 +45,8 @@
 #    this worker on both sides, as a Mac carries them to and from the Rosetta worker.
 #    examples/coding-agent runs checkpoint and TCP post-copy against native Python.
 #    Skipped on other machines.
-# V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
+# V  Test the external kernel CPU boundary (offline, no Linux image needed).
+#    vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
 #    (tests/wasm/run.sh), adaptive and path-guided JIT, translation cache sizing and executable
 #    fetch boundaries (tests/wasm/jit_policy.c), bounded JIT tiers, first-use L2, archive pruning and invalidation
@@ -273,6 +274,7 @@ runtime/arch/aarch64/*              BDGIX
 runtime/engine/*.h                  *
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/aot/*                VX
+runtime/host/nommu/paged_space.*    V
 runtime/engine/*                    CLR
 runtime/host/linux/leak_check.*     ALK
 runtime/host/posix/*                ABEGLR
@@ -296,6 +298,7 @@ tests/release/verify_archive.py     L
 runtime/tools/collect_notices.py    VH
 runtime/tools/release_notices.txt   VH
 LICENSES/*                          VH
+runtime/worker/external_aarch64.*   V
 runtime/worker/wasm_*               VH
 runtime/embed/web/*                 H
 runtime/embed/wisp/cloudflare/*     V
@@ -704,6 +707,7 @@ check_wasm_sdk() {
 check_V() {
     need_zig V || return 0
     if python3 "$runtime/../tests/release/test_distribution.py" >"$out/V.log" 2>&1 &&
+        ZIG="$zig" sh "$runtime/../tests/wasm/linux/build.sh" "$out/V-external" >>"$out/V.log" 2>&1 &&
         ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" >>"$out/V.log" 2>&1 &&
         ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" >>"$out/V.log" 2>&1 &&
         check_wasm_sdk >>"$out/V.log" 2>&1; then
