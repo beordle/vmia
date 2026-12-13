@@ -780,7 +780,13 @@ check_V() {
 check_H() {
     need_zig H || return 0
     if ZIG="$zig" sh "$runtime/../tests/web/run.sh" "$out/H" >"$out/H.log" 2>&1; then
-        grep -E '^web: .*(skipped|screenshot|aot: workload)' "$out/H.log" | sed 's/^/    /' || :
+        # A run that skipped says so in its verdict: the page was not tried.
+        reason=$(sed -n 's/^web: \(.*\): skipped$/\1/p' "$out/H.log" | head -n 1)
+        if [ -n "$reason" ]; then
+            skip H "$reason"
+            return 0
+        fi
+        grep -E '^web: .*(screenshot|aot: workload)' "$out/H.log" | sed 's/^/    /' || :
         pass H
     else
         sed 's/^/    /' "$out/H.log" | tail -n 30
