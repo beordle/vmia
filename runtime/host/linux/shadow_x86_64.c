@@ -1004,6 +1004,9 @@ __asm__(
 
 void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
     enum { RFLAGS_TF = 0x100, RFLAGS_AC = 0x40000 };
+    // The kernel's XSAVE of the frame drops an AMD CPU's x87 pointers, and sigreturn loads the
+    // frame's: a guest of AMD's gets them back where it goes on (a write watch, a page made).
+    x86_resume_x87_pointers(thread_state(linux_thread_current()), ((ucontext_t *)context)->uc_mcontext.fpregs);
     // A page of a chunked window's tables that translated code reads first: made, and the read goes
     // again (arch/window.h).
     // Translated code reads its own window's tables: the faulting thread's space's. (Another
