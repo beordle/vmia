@@ -240,6 +240,12 @@ def endpoint(action, path=None):
             send(dst, data)
 
 
+def advance(vmia, owner, phase, env=None):
+    # Only the newly active host advances the guest. The marker command is fixed.
+    subprocess.run([vmia, "exec", owner, "/bin/busybox", "touch", f"/stage-{phase}"],
+                   env=env, stdin=subprocess.DEVNULL, check=True, timeout=30)
+
+
 def serve(peer, mode):
     import handoff
     cache = Path("active-bases").absolute()
@@ -249,12 +255,15 @@ def serve(peer, mode):
         if handoff.send_cut(peer, peer, PUBLIC / "vmia.exe", cache, timings=True):
             send(peer, b"RETIRED\n")
         return
+    workload = mode.startswith("work-")
+    mode = mode.removeprefix("work-")
     cmd = [sys.executable, TOOL, "receive", "--vmia", PUBLIC / "vmia.exe",
            "--cache", cache, "--timings", "--root", PACK]
     if mode == "lazy":
         cmd.append("--lazy")
     with handoff.child(cmd) as worker:
-        send(worker.stdin, peer.readline(32))
+        owner, = handoff.read_owner(peer, False)
+        send(worker.stdin, (owner + "\n").encode("ascii"))
         send(peer, handoff.pinned(worker))
         if not peer.peek(1):
             return
@@ -280,6 +289,9 @@ def serve(peer, mode):
             if not data:
                 break
             send(peer, struct.pack("!i", len(data)) + data)
+            if workload:
+                advance(PUBLIC / "vmia.exe", owner, 1)
+                workload = False
         eof = time.perf_counter_ns()
         status = worker.wait(timeout=15)
         print("handoff agent-exit", eof, time.perf_counter_ns(), file=sys.stderr, flush=True)
@@ -323,7 +335,8 @@ def windows():
                 sock.sendall(b"READY\n")
             print("Windows agent connected", flush=True)
             continue
-        check(mode in ("stop", "send", "crash", "drop", "eager", "lazy"), "unknown operation")
+        check(mode in ("stop", "send", "crash", "drop", "eager", "lazy", "work-eager", "work-lazy"),
+              "unknown operation")
         print("Windows endpoint", mode, flush=True)
         if mode == "stop":
             for worker in workers:
@@ -339,10 +352,11 @@ def windows():
     raise RuntimeError("timed out waiting for a controller request") from last_error
 
 
-def exercise(root, program, mode, failovers, recover, measure_bytes, listener_path):
+def exercise(root, program, mode, failovers, recover, measure_bytes, listener_path, workload=None):
     import handoff
     store = root / "ledger"
-    base = ["--store", store, "--vmia", Path("linux/vmia").absolute(), "--root", PACK]
+    vmia = Path("linux/vmia").absolute()
+    base = ["--store", store, "--vmia", vmia, "--root", PACK]
     tool = [sys.executable, TOOL]
     wrapper = root / "endpoint"
     wrapper.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "endpoint"]) +
@@ -365,6 +379,9 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
 
         src = launch([*tool, "run", *base, "--cpu", "x86-64-v2", "--", *program])
         log = [line(src)]
+        if workload:
+            expected = Path(workload + ".expected").read_bytes().splitlines()
+            check(len(expected) == 3 and log == expected[:1], f"native phase 0 mismatch: {log}")
         authority = handoff.Authority(store)
         for failure in failovers:
             Path("mode").write_text(failure)
@@ -403,9 +420,13 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
                 print("PASS controller restarted after commit, grant replay denied", flush=True)
             return after
 
-        Path("mode").write_text(mode)
+        Path("mode").write_text("work-" + mode if workload else mode)
         mid = transfer(src, move, "Linux -> Windows")
         authority.check(1, "active")
+        if workload:
+            while log[-1].startswith(b"tick "):
+                log.append(line(mid))
+            check(log[-1] == expected[1], f"Windows phase 1 mismatch: {log[-1]}")
         back = [*tool, "move", *base, "--timings", "--revision", "1"]
         if mode == "eager":
             back.append("--lazy")
@@ -419,10 +440,23 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
             print("Windows: continued after source link loss", flush=True)
             Path("mode").write_text(mode)
         dst = transfer(mid, back, "Windows -> Linux", recover)
+        if workload:
+            advance(vmia, authority.check(2, "active")["owner"], 2, env)
         log.extend(dst.stdout.read().splitlines())
         check(dst.wait(timeout=30) == 0, "return failed")
         authority.check(2, "finished")
-        if "--fork" in program:
+        if workload:
+            phases = [x for x in log if not x.startswith(b"tick ")]
+            ticks = [x for x in log if x.startswith(b"tick ")]
+            check(phases == expected, f"native reference mismatch: {phases} != {expected}")
+            check(ticks == [f"tick {i}".encode() for i in range(1, len(ticks) + 1)], "discontinuous guest")
+            for revision in (0, 1):
+                rows = authority.db.execute("SELECT attempt FROM receipt WHERE base=?", (revision,)).fetchall()
+                check(len(rows) == 1, "unexpected retry")
+                cut = authority.receipt(rows[0][0])
+                check(cut["phase"] == "granted" and authority.retired(cut), "missing grant or exit witness")
+            print("PASS workload", workload, mode, len(ticks), "ticks", phases, flush=True)
+        elif "--fork" in program:
             check(log == [f"tick {i}".encode() for i in range(1, 13)] + [b"DONE"], log)
             print("PASS fork, dup, independent opens, shared cursors and flags", flush=True)
         else:
@@ -435,7 +469,7 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
                 handoff_bytes.measure(store, authority, PACK, "codec.so", mode)
 
 
-def test(listener_path, measure_bytes=False, soak=False):
+def test(listener_path, measure_bytes=False, soak=False, workloads=False):
     python = ["/usr/bin/python3", "-B", "/live_writer.py"]
     node = ["/usr/bin/node", "/live_writer.js"]
     # Pass the probe as source so the measured root pack stays unchanged.
@@ -452,16 +486,27 @@ def test(listener_path, measure_bytes=False, soak=False):
     # original writer or changing the offline size experiment.
     for mode in ("eager", "lazy", "eager", "lazy"):
         cases.append(([*node, "dense"], mode, [], False))
+    cases = [(program, mode, faults, recover, None) for program, mode, faults, recover in cases]
+    if workloads:
+        if not (measure_bytes or soak):
+            cases.clear()
+        programs = {"project": ["/usr/bin/python3", "-B", "/live_project.py", "/src"],
+                    "build": ["/usr/bin/node", "/live_build.mjs", "/src"]}
+        for n in (32, 128, 1024):
+            programs[f"memory-{n}"] = ["/usr/bin/live_memory", str(n)]
+        for name, program in programs.items():
+            for mode in ("eager", "lazy"):
+                cases.append((program, mode, [], False, name))
     failures = []
     try:
         if soak:
             subprocess.run([sys.executable, PUBLIC / "handoff_soak.py", "linux/vmia", PACK, "--cpu", "x86-64-v2",
                             "--remote", "--listener", listener_path], check=True, timeout=900)
-        for program, mode, faults, recover in cases:
+        for program, mode, faults, recover, workload in cases:
             print("Live handoff", program[:3] if "-c" in program else program, mode, flush=True)
             try:
                 with tempfile.TemporaryDirectory(dir="/tmp") as work:
-                    exercise(Path(work), program, mode, faults, recover, measure_bytes, listener_path)
+                    exercise(Path(work), program, mode, faults, recover, measure_bytes, listener_path, workload)
             except Exception:
                 traceback.print_exc()
                 failures.append((program, mode, recover))
@@ -480,4 +525,4 @@ if __name__ == "__main__":
         sys.exit(endpoint(*sys.argv[2:]))
     elif action == "test":
         with warm_listener() as path:
-            test(path, "--measure-bytes" in sys.argv[2:], "--soak" in sys.argv[2:])
+            test(path, "--measure-bytes" in sys.argv[2:], "--soak" in sys.argv[2:], "--workloads" in sys.argv[2:])
