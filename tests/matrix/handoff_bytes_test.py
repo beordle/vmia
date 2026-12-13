@@ -27,7 +27,7 @@ def test_wire(work):
             check(cached is None)
     for n, base in enumerate((None, io.BytesIO(fixture(b"B" * PAGE)), io.BytesIO(prior))):
         buf = io.BytesIO()
-        sent = handoff.transmit(source, buf, owner, sha, base)
+        sent = handoff.transmit(source, buf, owner, sha, handoff.index_runs(base))
         check((sent < len(current)) == (n == 2))
         check(len(buf.getvalue().split(b"\n", 1)[1]) == sent)
         buf.seek(0)
@@ -60,7 +60,8 @@ def test_wire(work):
     updated = mixed(b"Z" * (2 * PAGE), b"W" * PAGE)
     source.write_bytes(updated)
     wire = io.BytesIO()
-    sent = handoff.transmit(source, wire, owner, handoff.digest(source), io.BytesIO(base))
+    indexed = handoff.index_runs(io.BytesIO(base))
+    sent = handoff.transmit(source, wire, owner, handoff.digest(source), indexed)
     check(sent < len(updated))
     wire.seek(0)
     handoff.receive(wire, work / "mixed", io.BytesIO(base))
@@ -84,11 +85,23 @@ def test_large(work):
     wire = io.BytesIO()
     owner, sha = handoff.token(), handoff.digest(new)
     with handoff.cached_cut(old, handoff.digest(old)) as base:
-        sent = handoff.transmit(new, wire, owner, sha, base)
+        sent = handoff.transmit(new, wire, owner, sha, handoff.index_runs(base))
         check(64 * PAGE <= sent < 128 * PAGE)
         check(wire.tell() - sent < 160)
         wire.seek(0)
         check(handoff.receive(wire, work / "large", base) == (owner, sha, sent))
+        check(not wire.read())
+
+    # An actual literal span and patch above 64 MiB must also stream.
+    with new.open("ab") as f:
+        f.write(struct.pack("<IIQ", 1, 1, (64 << 20) + 1))
+        f.truncate(f.tell() + (64 << 20) + 1)
+    with old.open("rb") as base, tempfile.TemporaryFile(dir=work) as wire:
+        sha = handoff.digest(new)
+        sent = handoff.transmit(new, wire, owner, sha, handoff.index_runs(base))
+        check(64 << 20 < sent < 65 << 20)
+        wire.seek(0)
+        check(handoff.receive(wire, work / "literal", base) == (owner, sha, sent))
         check(not wire.read())
 
     # Exercise high offset bits without writing a multi-GiB fixture.
