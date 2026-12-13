@@ -6,7 +6,11 @@ name: regression
 #   gh workflow run regression.yml -f ref=main -f letters=X,L                 # Linux: two letters only
 #   gh workflow run regression.yml -f ref=8d6a1e42 -f wine=true -f go=true    # and the wine and Go suites
 #
-# or from the Actions tab (Run workflow). The suites run as runtime.yml runs them on main; the
+# or from the Actions tab (Run workflow). The runners' job-start hook (.github/runner/guard.sh)
+# refuses it as installed today: it runs only main's pushes and dispatches of the workflows it names,
+# and code of other refs is not to run on those shared machines unreviewed. Its policy is the host
+# administrator's to change, with this workflow and the refs it may check reviewed together.
+# The suites run as runtime.yml runs them on main; the
 # results are the run's, and nothing is merged into the platform baseline.
 on:
   workflow_dispatch:

@@ -200,11 +200,12 @@ moon run vmia:ci-wine            # exact GitHub Actions Wine suite (S, N, M)
 moon run vmia:ci-go              # exact GitHub Actions Go preemption & stress suite (U)
 ```
 
-On the project's own runners, `.github/workflows/regression.yml` runs these suites on any branch, tag
-or commit, as `runtime.yml` runs them on each push to main (both call `suites.yml`):
-`gh workflow run regression.yml -f ref=BRANCH` for `vmia:ci-linux`, `-f letters=X,L` for some letters
-of `check_build.sh` instead, `-f wine=true`, `-f go=true`, `-f macos=true` for the others. Only the
-maintainer can start it; the logs of a failed suite are the run's artifacts.
+`runtime.yml` runs these suites on the project's own runners on each push to main (it calls
+`suites.yml`). Those machines are shared with other projects, and their job-start hook
+(`.github/runner/guard.sh`, installed by the host's administrator) runs only reviewed code: pushes
+to main, a manual run on main and release tags. `.github/workflows/regression.yml` (the suites on
+any branch, tag or commit, or some letters of `check_build.sh`) is refused by that hook until its
+policy allows it; until then, run the suites locally before pushing to main.
 
 Underlying scripts (still usable directly when running a single letter or sanitizer):
 
