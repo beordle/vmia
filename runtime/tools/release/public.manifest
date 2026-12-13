@@ -28,8 +28,16 @@ runtime/DARWIN_HANDOFF.md
 # Self-hosted runner policy pinned to the private repository's numeric ID, the maintainer's
 # account ID and `repository.private == true`; every workflow runs on [self-hosted, ..., vmia]
 # runners shared with other projects. A public repository must not offer them to pull requests.
+# Its own checks are .github/workflows/ci.yml, on GitHub's hosted runners, which stays.
 .github/runner/
-.github/workflows/
+.github/workflows/npm-publish.yml
+.github/workflows/platform-baseline.yml
+.github/workflows/regression.yml
+.github/workflows/release-preflight.yml
+.github/workflows/release.yml
+.github/workflows/runtime.yml
+.github/workflows/suites.yml
+.github/workflows/wasm-sdk.yml
 .github/actionlint.yaml
 .github/actions/setup-moon-zig/
 tests/release/runner_policy.py

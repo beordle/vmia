@@ -22,6 +22,7 @@
    ID 和 `repository.private == true` 守门（`.github/runner/guard.sh`、`guard.ps1`、每个 workflow 的 `if:`）。
    公开仓库不能把自托管 runner 暴露给 PR，导出已把它们全部排除；发布前要写一套跑在 GitHub 托管 runner 上的
    workflow（至少 `check_build.sh --all-quick` 的 Linux 部分），并改掉引用它们的文档（第 3.3 节）。
+   **进展：** `.github/workflows/ci.yml` 已加：在 GitHub 托管的 `ubuntu-24.04` 上跑 `check_build.sh --all-quick`（Alpine minirootfs 由 `vmia import` 解开）；私有仓库里它不运行（`!github.event.repository.private`），导出清单只排除私有 workflow，保留它。尚未在托管 runner 上跑过。
 3. **导出树里仍有内部痕迹，需在源头改掉。** 导出的 `deny-text` 扫描命中：`runtime/tools/check_build.sh` 的
    `CHECK_BASE` 默认值是私有分支 `origin/claude/wonderful-gates-ph48lt`（这个会直接影响外部贡献者运行默认检查），
    `runtime/refactor/19-layout.md`、`42-gles.md` 里的私有分支名；另有若干分支名、不存在的私有文档

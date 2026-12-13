@@ -1,0 +1,55 @@
+# The public repository's checks, on GitHub's hosted runners: what check_build.sh --all-quick
+# runs, with the Linux guests on Alpine's minirootfs. The private repository runs the same suites
+# on its own runners (runtime.yml, regression.yml, suites.yml), which a public repository must not
+# offer to pull requests; this workflow does nothing there.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      ALPINE_URL: https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz
+      ALPINE_SHA256: 1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          set -eu
+          sudo apt-get update
+          # musl for the worker without zig, qemu for the aarch64 translator's guests, clang 18 for
+          # check K's leak checker, wine for the Windows worker's checks (S, N, M).
+          sudo apt-get install -y musl-tools qemu-user clang-18 libclang-rt-18-dev wine64 python3-pip
+          pip install --user ziglang==0.15.2
+          echo "ZIG=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" >>"$GITHUB_ENV"
+      - name: Alpine rootfs
+        run: |
+          set -eu
+          curl -fsSL -o "$RUNNER_TEMP/alpine.tar.gz" "$ALPINE_URL"
+          echo "$ALPINE_SHA256  $RUNNER_TEMP/alpine.tar.gz" | sha256sum -c -
+          # vmia unpacks it itself, keeping Alpine's absolute symbolic links inside the root.
+          sh runtime/tools/build_linux.sh "$RUNNER_TEMP/vmia"
+          VMIA_HOME="$RUNNER_TEMP/vmia-home" "$RUNNER_TEMP/vmia/vmia" import "$RUNNER_TEMP/alpine.tar.gz"
+          echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/vmia-home/images/default/rootfs" >>"$GITHUB_ENV"
+      - name: check_build --all-quick
+        run: sh runtime/tools/check_build.sh --all-quick "$RUNNER_TEMP/checks"
+      - name: Logs of a failed check
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checks
+          path: ${{ runner.temp }}/checks
+          retention-days: 14
