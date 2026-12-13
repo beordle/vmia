@@ -121,6 +121,61 @@ void kernel_ptable_unlock_word(_Atomic uint32_t *word) { atomic_store_explicit(w
 static void lock(KernelProcessTable *table) { kernel_ptable_lock_word(table, &table->records->lock); }
 static void unlock(KernelProcessTable *table) { kernel_ptable_unlock_word(&table->records->lock); }
 
+static void count_tasks(const KernelPidTable *records, KernelUsageSample *sample) {
+    sample->last_pid = records->last;
+    sample->tasks = sample->running = 0;
+    unsigned used = used_slots(records);
+    for (unsigned i = 0; i < used && i < KERNEL_PID_SLOTS; ++i) {
+        const KernelPidRecord *r = &records->records[i];
+        if (r->state != KERNEL_PID_RUNNING && r->state != KERNEL_PID_STOPPED) continue;
+        if (r->flags & KERNEL_PID_HOST_GONE) continue;
+        ++sample->tasks;
+        if (r->state == KERNEL_PID_RUNNING && !atomic_load_explicit(&r->sleeping, memory_order_acquire))
+            ++sample->running;
+    }
+}
+
+// The first worker can start and read /proc before the first timer tick.
+// Count tasks at read time without advancing the load averages.
+int kernel_ptable_usage(KernelProcessTable *table, KernelUsageSample *out) {
+    if (!table) return 0;
+    lock(table);
+    *out = table->records->usage;
+    if (out->capacity) count_tasks(table->records, out);
+    unlock(table);
+    return out->capacity != 0;
+}
+
+// The supervisor never waits for guest code or calls the host under the table
+// lock. If busy, keep the previous complete sample until the next tick.
+void kernel_ptable_sample(KernelProcessTable *table, KernelUsageSample sample, unsigned cpus) {
+    KernelPidTable *records = table->records;
+    if (!sample.capacity || !cpus || !kernel_ptable_try_lock_word(table, &records->lock)) return;
+    const KernelUsageSample *prev = &records->usage;
+    uint64_t capacity_ns = sample.elapsed_ns * cpus;
+    uint64_t busy = sample.user_ns + sample.system_ns;
+    sample.idle_ns = busy < capacity_ns ? capacity_ns - busy : 0;
+    if (sample.idle_ns < prev->idle_ns) sample.idle_ns = prev->idle_ns;
+    // 5-second samples, exp(-5 / seconds) in Q16. Exponentiation by squaring
+    // handles a delayed sample without looping through a laptop's sleep.
+    const uint32_t decay[] = {60296, 64453, 65173};
+    const uint64_t period = UINT64_C(5000000000);
+    uint64_t now = sample.elapsed_ns / period, then = prev->elapsed_ns / period;
+    if (now > then) count_tasks(records, &sample);
+    for (unsigned i = 0; i < 3; ++i) {
+        uint64_t weight = 65536, factor = decay[i];
+        for (uint64_t n = now > then ? now - then : 0; n; n >>= 1) {
+            if (n & 1) weight = (weight * factor + 32768) >> 16;
+            factor = (factor * factor + 32768) >> 16;
+        }
+        sample.loads[i] = (uint32_t)(((prev->loads[i] * weight + 32768) >> 16) +
+                                     sample.running * (65536 - weight));
+    }
+    sample.memory = prev->memory;
+    records->usage = sample;
+    unlock(table);
+}
+
 int kernel_ptable_hostname(KernelProcessTable *table, char hostname[KERNEL_HOSTNAME_BYTES], int set) {
     if (!table) return -LINUX_ENOSYS;
     lock(table);
@@ -209,6 +264,89 @@ static KernelPidRecord *live_process(KernelPidTable *records, int32_t pid) {
                          *record##_after_used = record + used_slots(table_records);                 \
          record < record##_after_used; ++record)                                                    \
         if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_PROCESS)
+
+size_t kernel_ptable_memory_members(KernelProcessTable *table, KernelMemoryMember *members, size_t capacity) {
+    size_t count = 0;
+    lock(table);
+    FOR_EACH_PROCESS(table->records, p) {
+        if (!p->mapped_bytes || p->state == KERNEL_PID_ZOMBIE || p->exiting || (p->flags & KERNEL_PID_HOST_GONE))
+            continue;
+        if (count == capacity) break;
+        members[count++] = (KernelMemoryMember){p->id, p->identity};
+    }
+    unlock(table);
+    return count;
+}
+
+void kernel_ptable_memory_publish(KernelProcessTable *table, KernelMemoryTotals totals) {
+    lock(table);
+    if (totals.at_ns > table->records->usage.memory.at_ns) table->records->usage.memory = totals;
+    unlock(table);
+}
+
+void kernel_ptable_mappings(KernelProcessTable *table, int32_t pid, uint64_t bytes, int dedicated) {
+    lock(table);
+    KernelPidRecord *p = live_process(table->records, pid);
+    if (p) {
+        p->mapped_bytes = bytes;
+        // Even a same-size MAP_FIXED replacement can change residency.
+        p->resident_at_ns = 0;
+        p->resident_bytes = 0;
+        p->dedicated_worker = dedicated;
+    }
+    unlock(table);
+}
+
+int kernel_ptable_resident(KernelProcessTable *table, int32_t pid, uint64_t identity, uint64_t bytes, int64_t now) {
+    lock(table);
+    KernelPidRecord *p = live_process(table->records, pid);
+    int error = -LINUX_ESRCH;
+    if (p && p->identity == identity && !p->exiting && !(p->flags & KERNEL_PID_HOST_GONE)) {
+        error = -LINUX_EIO;
+        if (bytes <= p->mapped_bytes) {
+            p->resident_bytes = bytes;
+            p->resident_at_ns = now;
+            error = 0;
+        }
+    }
+    unlock(table);
+    return error;
+}
+
+static uint32_t host_bucket(int64_t host) {
+    return (uint32_t)(((uint64_t)host * UINT64_C(0x9e3779b97f4a7c15)) >> 53) & 2047u;
+}
+
+static int sampled_worker(const KernelPidRecord *p, int64_t host) {
+    return p->kind == KERNEL_PID_PROCESS && p->host == host && p->dedicated_worker &&
+           (p->state == KERNEL_PID_RUNNING || p->state == KERNEL_PID_STOPPED) &&
+           !p->exiting && !(p->flags & KERNEL_PID_HOST_GONE);
+}
+
+void kernel_ptable_sample_worker(KernelProcessTable *table, int64_t host, uint64_t user_ns, uint64_t system_ns) {
+    if (!host || !kernel_ptable_try_lock_word(table, &table->records->lock)) return;
+    // A vfork child or an unreaped zombie can name the same host ID.
+    // Revalidate even a cached slot. A cold lookup uses only bounded indices.
+    KernelPidTable *records = table->records;
+    uint32_t *hint = &records->host_index[host_bucket(host)];
+    uint32_t slot = __atomic_load_n(hint, __ATOMIC_RELAXED);
+    KernelPidRecord *p = slot && slot <= KERNEL_PID_SLOTS ? &records->records[slot - 1] : NULL;
+    if (!p || !sampled_worker(p, host)) {
+        p = NULL;
+        unsigned used = used_slots(records);
+        for (unsigned i = 0; i < used && i < KERNEL_PID_SLOTS; ++i) {
+            if (!sampled_worker(&records->records[i], host)) continue;
+            p = &records->records[i];
+            __atomic_store_n(hint, i + 1, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+    if (p) {
+        if (p->user_ns < user_ns) p->user_ns = user_ns;
+        if (p->system_ns < system_ns) p->system_ns = system_ns;
+    }
+    unlock(table);
+}
 
 static KernelDarwinCoalition *find_coalition(KernelPidTable *records, uint64_t id) {
     if (id)
@@ -1392,6 +1530,9 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
         // kernel_ptable_host_exited), and the process must end with it, not live on unwaitable.
         if (host && host != record->host) {
             record->host_thread = host_thread;
+            record->resident_bytes = 0;
+            record->resident_at_ns = 0;
+            record->dedicated_worker = 0;
             record->flags &= (uint8_t)~KERNEL_PID_HOST_GONE;
             record->child_receiver = 0;
         } else if (host_thread) {
@@ -3245,14 +3386,14 @@ int kernel_ptable_reaped_status(KernelProcessTable *table, int32_t observer, uin
     return error;
 }
 
-_Atomic uint64_t *kernel_ptable_resident(KernelProcessTable *table, int32_t pid) {
+_Atomic uint64_t *kernel_ptable_resident_counter(KernelProcessTable *table, int32_t pid) {
     _Atomic uint32_t *work = kernel_ptable_work(table, pid);
     if (!work) return NULL;
     const KernelPidRecord *p = (const KernelPidRecord *)((char *)work - offsetof(KernelPidRecord, work));
     return &table->records->resident[p - table->records->records];
 }
 
-unsigned kernel_ptable_usage(KernelProcessTable *table, uint64_t *resident) {
+unsigned kernel_ptable_count_resident(KernelProcessTable *table, uint64_t *resident) {
     unsigned tasks = 0;
     *resident = 0;
     if (!table) return 1;
@@ -3329,7 +3470,7 @@ int kernel_ptable_view(KernelProcessTable *table, int32_t id, KernelPidView *out
 
 int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host) {
     if (!table || !host) return 0;
-    const uint32_t bucket = (uint32_t)(((uint64_t)host * UINT64_C(0x9e3779b97f4a7c15)) >> 53) & 2047u;
+    const uint32_t bucket = host_bucket(host);
     const uint32_t hint = __atomic_load_n(&table->records->host_index[bucket], __ATOMIC_RELAXED);
     if (hint > 0 && hint <= KERNEL_PID_SLOTS) {
         const KernelPidRecord *record = &table->records->records[hint - 1];
@@ -3965,7 +4106,9 @@ int kernel_ptable_queue_signal(KernelProcessTable *table, int32_t pid, int32_t t
     KernelPidRecord *process = live_process(records, pid);
     int64_t host = process && !(process->flags & KERNEL_PID_HOST_GONE) ? process->host : 0;
     int error = process ? 0 : -LINUX_ESRCH;
-    if (process && process->state == KERNEL_PID_ZOMBIE) error = 1; // as if it arrived and was dropped
+    // begin_exit stops delivery before file teardown. A PTY closing here can
+    // send the session leader SIGHUP while its wait status is already decided.
+    if (process && (process->exiting || process->state == KERNEL_PID_ZOMBIE)) error = 1;
     KernelQueuedSignals *list = process ? &records->queued_lists[process - records->records] : NULL;
     // As Linux's prepare_signal decides as a signal is sent: a SIGCONT discards the stops still
     // on their way. A stop keeps the SIGCONTs before it: a SIGCONT continues the process as it

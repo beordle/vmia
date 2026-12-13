@@ -5,6 +5,7 @@
 #include "core/event/epoll.h"
 #include "core/task/shared_file.h"
 #include "core/fs/tmpfs.h"
+#include "core/fs/overlayfs.h"
 #include "core/host.h"
 #include "core/instance/instance.h"
 #include "core/net/unix_socket.h"
@@ -47,6 +48,7 @@ enum {
     FILE_SOCKET,      // a native socket: u32 packet index, then the guest socket state
     FILE_STATUS,      // a shared file (KernelFileOps.share): u32 maker, u32 mount, u32 index, u32 generation, u64 identity
     FILE_PIDFD,       // a pidfd (core/task/pidfd.h): i32 pid, u64 identity, u32 flags
+    FILE_OVERLAY_DIRECTORY, // mount prefix, relative path, inode, position and flags
 };
 
 static int emit(void *context, const void *data, size_t size) {
@@ -115,6 +117,21 @@ static int put_file(KernelHandoff *handoff, const KernelFiles *files, const Gues
     unsigned open_flags;
     uint32_t ref;
     if (share_description) {
+        for (unsigned i = 0; files->fs && i < files->fs->mount_count; ++i) {
+            const KernelMount *mount = &files->fs->mounts[i];
+            if (mount->ops != &kernel_overlayfs_ops || mount->detached) continue;
+            KernelOverlayDirectory dir;
+            int found = kernel_overlayfs_directory(mount->fs, resource, &dir);
+            if (found < 0) return found;
+            if (!found) continue;
+            snapshot_put_u32(out, FILE_OVERLAY_DIRECTORY);
+            snapshot_put_string(out, mount->prefix);
+            snapshot_put_string(out, dir.path);
+            snapshot_put_u64(out, dir.ino);
+            snapshot_put_u64(out, (uint64_t)dir.position);
+            snapshot_put_u32(out, dir.flags);
+            return 1;
+        }
         int socket = put_socket(handoff, resource);
         if (socket) return socket;
         KernelSharedFile shared;
@@ -262,6 +279,22 @@ static int get_file(SnapshotReader *in, KernelFiles *files, KernelProcess *proce
         uint32_t index = snapshot_get_u32(in);
         if (in->error || !host || index >= count) return -LINUX_EINVAL;
         return host->get(files, instance, handles[index], in, out);
+    }
+    case FILE_OVERLAY_DIRECTORY: {
+        char prefix[sizeof(((KernelMount *)0)->prefix)];
+        KernelOverlayDirectory dir;
+        snapshot_get_string(in, prefix, sizeof(prefix));
+        snapshot_get_string(in, dir.path, sizeof(dir.path));
+        dir.ino = snapshot_get_u64(in);
+        dir.position = (int64_t)snapshot_get_u64(in);
+        dir.flags = snapshot_get_u32(in);
+        if (in->error) return in->error;
+        for (unsigned i = 0; files->fs && i < files->fs->mount_count; ++i) {
+            const KernelMount *mount = &files->fs->mounts[i];
+            if (!mount->detached && mount->ops == &kernel_overlayfs_ops && !strcmp(mount->prefix, prefix))
+                return kernel_overlayfs_reopen(mount->fs, &dir, out);
+        }
+        return -LINUX_ESTALE;
     }
     case FILE_TMPFS: {
         char name[KERNEL_TMPFS_MOUNT_NAME];

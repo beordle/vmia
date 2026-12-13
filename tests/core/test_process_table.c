@@ -45,6 +45,108 @@ static int32_t fork_of(KernelProcessTable *table, int32_t parent) {
     return kernel_ptable_add_process(table, 0, parent, SIGCHLD_, 1000 + parent, 0, NULL);
 }
 
+static void check_usage(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    KernelUsageSample got, sample = {.capacity = 4096, .user_ns = 1000000000};
+    CHECK(!kernel_ptable_usage(&table, &got));
+    kernel_ptable_sample(&table, sample, 2);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, "/bin/init"), 1);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 1, 501), 2);
+    uint32_t slot = 0;
+    kernel_ptable_set_sleeping(&table, 2, &slot, 1);
+    CHECK(kernel_ptable_usage(&table, &got));
+    CHECK_EQ(got.tasks, 2);
+    CHECK_EQ(got.running, 1);
+    CHECK_EQ(got.loads[0], 0);
+    sample.elapsed_ns = UINT64_C(5000000000);
+    kernel_ptable_sample(&table, sample, 2);
+    CHECK(kernel_ptable_usage(&table, &got));
+    CHECK_EQ(got.idle_ns, UINT64_C(9000000000));
+    CHECK_EQ(got.running, 1);
+    CHECK_EQ(got.tasks, 2);
+    CHECK_EQ(got.last_pid, 2);
+    kernel_ptable_memory_publish(&table, (KernelMemoryTotals){.resident = 1024, .at_ns = 10});
+    CHECK(kernel_ptable_usage(&table, &got));
+    CHECK_EQ(kernel_usage_free(&got), 3072);
+    CHECK_EQ(got.loads[0], 5240);
+    CHECK_EQ(got.loads[1], 1083);
+    CHECK_EQ(got.loads[2], 363);
+    // Contention cannot stall the supervisor or publish a partial sample.
+    sample.memory.resident = 5000;
+    kernel_ptable_lock_word(&table, &records->lock);
+    kernel_ptable_sample(&table, sample, 2);
+    kernel_ptable_unlock_word(&records->lock);
+    CHECK(kernel_ptable_usage(&table, &got));
+    CHECK_EQ(got.memory.resident, 1024);
+    kernel_ptable_set_sleeping(&table, 2, &slot, 0);
+    sample.elapsed_ns += 1000000000;
+    kernel_ptable_sample(&table, sample, 2);
+    CHECK(kernel_ptable_usage(&table, &got));
+    CHECK_EQ(got.running, 2);
+    CHECK_EQ(got.loads[0], 5240);
+    CHECK_EQ(kernel_usage_free(&got), 3072); // a CPU refresh preserves the reader's cache
+    kernel_ptable_memory_publish(&table, (KernelMemoryTotals){.resident = 5000, .at_ns = 11});
+    CHECK(kernel_ptable_usage(&table, &got));
+    CHECK_EQ(kernel_usage_free(&got), 0);
+    kernel_ptable_remove_thread(&table, 2);
+    slot = 0;
+    kernel_ptable_set_sleeping(&table, 1, &slot, 1);
+    sample.elapsed_ns = UINT64_C(20000000000);
+    kernel_ptable_sample(&table, sample, 2);
+    CHECK(kernel_ptable_usage(&table, &got));
+    CHECK_EQ(got.running, 0);
+    CHECK_EQ(got.tasks, 1);
+    CHECK(got.loads[0] < 5240 && got.loads[0] > 0);
+    free(records);
+}
+
+static void check_worker_usage(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 1, 0, SIGCHLD_, 10, 0, NULL), 1);
+    CHECK_EQ(kernel_ptable_add_process(&table, 2, 1, SIGCHLD_, 20, 0, NULL), 2);
+    kernel_ptable_mappings(&table, 2, 98304, 1);
+    kernel_ptable_sample_worker(&table, 20, 31, 7);
+    kernel_ptable_sample_worker(&table, 20, 21, 5);
+    KernelPidRecord p;
+    CHECK_EQ(kernel_ptable_get(&table, 2, &p), 0);
+    CHECK_EQ(p.user_ns, 31);
+    CHECK_EQ(p.system_ns, 7);
+    CHECK_EQ(p.resident_at_ns, 0);
+    CHECK_EQ(kernel_ptable_resident(&table, 2, p.identity, 4096, 100), 0);
+    CHECK_EQ(kernel_ptable_resident(&table, 2, p.identity, 98305, 101), -LINUX_EIO);
+    kernel_ptable_sample_worker(&table, 20, 31, 7);
+    CHECK_EQ(kernel_ptable_get(&table, 2, &p), 0);
+    CHECK_EQ(p.resident_bytes, 4096);
+    CHECK_EQ(p.resident_at_ns, 100);
+    kernel_ptable_mappings(&table, 2, 98304, 1);
+    CHECK_EQ(kernel_ptable_get(&table, 2, &p), 0);
+    CHECK_EQ(p.resident_at_ns, 0);
+    CHECK_EQ(p.resident_bytes, 0);
+    uint64_t previous = p.identity;
+    CHECK_EQ(kernel_ptable_host_exited(&table, 20, EXITED_0, 32, 7, NULL, NULL), 2);
+    // Host PID reused before the parent reaps its zombie. The cached slot
+    // still names the old process. Shared and exiting workers are skipped.
+    CHECK_EQ(kernel_ptable_add_process(&table, 3, 1, SIGCHLD_, 20, 0, NULL), 3);
+    kernel_ptable_mappings(&table, 3, 32768, 0);
+    kernel_ptable_sample_worker(&table, 20, 99, 88);
+    CHECK_EQ(kernel_ptable_get(&table, 3, &p), 0);
+    CHECK_EQ(p.user_ns, 0);
+    kernel_ptable_mappings(&table, 3, 32768, 1);
+    kernel_ptable_sample_worker(&table, 20, 3, 2);
+    kernel_ptable_begin_exit(&table, 3);
+    kernel_ptable_sample_worker(&table, 20, 87, 65);
+    CHECK_EQ(kernel_ptable_get(&table, 3, &p), 0);
+    CHECK_EQ(p.user_ns, 3);
+    CHECK_EQ(p.resident_bytes, 0);
+    CHECK_EQ(kernel_ptable_resident(&table, 3, previous, 4096, 200), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_resident(&table, 3, p.identity, 4096, 200), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_get(&table, 2, &p), 0);
+    CHECK_EQ(p.user_ns, 32);
+    free(records);
+}
+
 static void check_allocation(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, NULL);
@@ -695,6 +797,22 @@ static void check_terminal_signals(void) {
     CHECK_EQ(sent.hosts[0], 902);
     CHECK_EQ(sent.signals[0], 1);
     CHECK_EQ(kernel_ptable_job(&table, foreground, JOB_TTY_CURRENT, 0, 0, 0, &value), -LINUX_ENXIO);
+    // Closing the PTY master signals a live leader, but must not replace the
+    // exit status when it is the leader itself tearing down its files.
+    for (int exiting = 0; exiting <= 1; ++exiting) {
+        uint32_t terminal = 10 + exiting;
+        leader = session_with_job(&table, terminal, &foreground);
+        if (exiting) kernel_ptable_begin_exit(&table, leader);
+        sent.count = 0;
+        kernel_ptable_hangup_session(&table, terminal);
+        CHECK_EQ(sent.count, exiting ? 0u : 2u);
+        if (!exiting) {
+            CHECK_EQ(sent.pids[0], leader);
+            CHECK_EQ(sent.signals[0], 1);
+            CHECK_EQ(sent.signals[1], 18);
+        }
+        CHECK_EQ(kernel_ptable_job(&table, foreground, JOB_TTY_CURRENT, 0, 0, 0, &value), -LINUX_ENXIO);
+    }
     // A parent that ends orphans its child's group, in which a process is stopped: SIGHUP and
     // SIGCONT. One that is not stopped gets nothing.
     int32_t session = fork_of(&table, 1);
@@ -1303,6 +1421,8 @@ static void check_watch_ready(void) {
 
 int main(void) {
     check_watch_ready();
+    check_usage();
+    check_worker_usage();
     check_allocation();
     check_reaped_status();
     check_exit_and_wait();

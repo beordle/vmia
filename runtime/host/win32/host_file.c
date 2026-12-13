@@ -1,6 +1,7 @@
 // Windows handles as guest open files (host_file.h).
 
 #include "host_file.h"
+#include "core/host_unnamed.h"
 #include "file_locks.h"
 #include "host_pipe.h"
 #include "nt.h"
@@ -25,6 +26,7 @@ enum {
     LISTING_BYTES = 16 * 1024,
     TYPE_DIRECTORY = 4, // d_type: DT_DIR
     TYPE_REGULAR = 8,   // DT_REG
+    TYPE_LINK = 10,     // DT_LNK
     DEVPTS_MAGIC = 0x1cd1,
     // Where a disk transfer goes (disk_io): the file pointer, or the end of the file.
     AT_POINTER = -1,
@@ -307,6 +309,14 @@ static int file_positioned_io(void *object) {
 
 // ---- Directories ------------------------------------------------------------------------------
 
+static int entry_owner(WindowsFile *file, const char *name, KernelOwner *out) {
+    KernelHostfs *fs = file->hostfs;
+    if (fs && fs->lower->read_record)
+        return fs->lower->read_record(fs->fs, (KernelFsNode){.handle = (uintptr_t)file->handle}, name, out);
+    NtDirectory parent = {file->handle, !!(file->properties & WINDOWS_FILE_PROJECT)};
+    return nt_owner_read_at(parent, name, out);
+}
+
 // The next host entry the guest sees: 1, 0 at the end of the directory, or a negative errno.
 static int listing_next(WindowsFile *file, Entry *out) {
     for (;;) {
@@ -327,12 +337,18 @@ static int listing_next(WindowsFile *file, Entry *out) {
         if (info->NextEntryOffset) file->cursor += info->NextEntryOffset;
         else file->batch_left = 0;
         // The host's "." and "..", and names that are no guest name, are not listed.
-        int size = nt_decode_name(info->FileName, info->FileNameLength / sizeof(WCHAR), out->name);
+        int size = nt_decode_name(file->properties & WINDOWS_FILE_PROJECT, info->FileName,
+                                  info->FileNameLength / sizeof(WCHAR), out->name);
         if (size <= 0 || strlen(out->name) != (size_t)size || strchr(out->name, '/') || !strcmp(out->name, ".") ||
             !strcmp(out->name, ".."))
             continue;
         out->ino = (uint64_t)info->FileId.QuadPart;
         out->type = info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY ? TYPE_DIRECTORY : TYPE_REGULAR;
+        // Link markers can be moved between directories by the host. EaSize
+        // lets the common case of a plain host file avoid an extra open.
+        KernelOwner owner;
+        if (out->type == TYPE_REGULAR && info->EaSize && entry_owner(file, out->name, &owner) > 0 &&
+            owner.type == KERNEL_S_IFLNK) out->type = TYPE_LINK;
         return 1;
     }
 }
@@ -400,7 +416,7 @@ static int listing_seek(void *object, int64_t cookie) {
 static int listing_record(void *object, const char *name, KernelOwner *out) {
     WindowsFile *file = object;
     if (!file->hostfs || (!*name && !kernel_hostfs_nonliteral_possible(file->hostfs))) return 0;
-    return nt_owner_read_at(file->handle, name, out);
+    return entry_owner(file, name, out);
 }
 
 static const KernelListingSource listing_source = {.read = listing_read, .seek = listing_seek, .record = listing_record};
@@ -440,7 +456,12 @@ static int file_stat(void *object, KernelStat *out) {
         kernel_serial_stat(file->serial_port, out);
         return 0;
     }
-    return nt_stat(file->handle, file->type, out);
+    int error = nt_stat(file->handle, file->type, out);
+    // Only a handle created by O_TMPFILE can carry a staging link. User names
+    // beginning with .vu~ on a shared directory have ordinary link counts.
+    if (!error && (file->properties & WINDOWS_FILE_TMPFILE) && out->nlink &&
+        host_unnamed_staged((int64_t)(intptr_t)file->handle)) --out->nlink;
+    return error;
 }
 
 // How coarse the volume keeps change times (KernelFileOps.time_granularity): NTFS and ReFS stamp
@@ -874,6 +895,10 @@ uint64_t windows_file_snapshot_key(const GuestFdResource *resource) {
     return (uint64_t)file->status_id.generation << 32 | file->status_id.index;
 }
 
+int windows_file_tmpfile(const GuestFdResource *resource) {
+    return resource->ops == &windows_file_ops && (((WindowsFile *)resource->metadata)->properties & WINDOWS_FILE_TMPFILE);
+}
+
 int windows_file_inherited_disk(const GuestFdResource *resource) {
     if (resource->ops != &windows_file_ops) return 0;
     WindowsFile *file = resource->metadata;
@@ -895,6 +920,7 @@ int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *rec
 
 // What a record says of the file besides its handle: its description to locks, its pipe.
 static void adopt_rest(const WindowsFileRecord *record, GuestFdResource *out) {
+    ((WindowsFile *)out->metadata)->properties |= record->properties & (WINDOWS_FILE_TMPFILE | WINDOWS_FILE_PROJECT);
     if (record->description) windows_file_locks_adopt(&((WindowsFile *)out->metadata)->locks, record->description);
     windows_file_set_pipe(out, record->pipe);
 }

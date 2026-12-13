@@ -1,4 +1,5 @@
 #include "control.h"
+#include "handoff.h"
 
 #include "host/posix/errno_map.h"
 
@@ -320,21 +321,22 @@ static int stream_write(void *stream, const void *data, size_t size) { return wr
 
 ControlStream posix_control_stream(int *fd) { return (ControlStream){stream_read, stream_write, fd}; }
 
-// A snapshot on its way to `path`: written beside it, and renamed to it once it is whole and on
-// the disk, so that whoever sees `path` sees a whole snapshot.
+// Always publish a complete file by atomic rename, including deferred handoffs.
 typedef struct {
     int fd;
     const char *path;
     char partial[PATH_MAX];
+    int hold, defer_sync;
 } FileSink;
 
 static int sink_write(void *sink, const void *data, size_t size) { return write_all(((FileSink *)sink)->fd, data, size); }
 
 static int sink_publish(void *context) {
     FileSink *sink = context;
-    if (fsync(sink->fd) || rename(sink->partial, sink->path)) return -linux_errno_from_posix(errno);
+    if (!sink->defer_sync && fsync(sink->fd)) return -linux_errno_from_posix(errno);
+    if (rename(sink->partial, sink->path)) return -linux_errno_from_posix(errno);
     sink->partial[0] = 0;
-    return 0;
+    return sink->hold ? handoff_exchange("FROZEN\n", 7, 'C') : 0;
 }
 
 // Connects to the instance `name` of `state_dir`: the descriptor, or -1 with the reason in `message`
@@ -369,6 +371,13 @@ int posix_control_request(const char *state_dir, const char *name, const char *c
         }
     }
     ControlStream stream = posix_control_stream(&fd);
+    // The normal exit protocol keeps the source frozen until the
+    // controller authorizes the commit. Closing the stream resumes it.
+    // Only the managed controller may assume responsibility for durability
+    // before authorizing exit. The worker still sees a normal snapshot-exit.
+    sink.defer_sync = !strcmp(command, "snapshot-hold-deferred");
+    sink.hold = sink.defer_sync || !strcmp(command, "snapshot-hold");
+    if (sink.hold) command = "snapshot-exit";
     ControlSink control_sink = {sink_write, sink_publish, &sink};
     result = kernel_control_request(&stream, command, file ? &control_sink : NULL, message, capacity);
     if (sink.fd >= 0) close(sink.fd);

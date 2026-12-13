@@ -26,7 +26,7 @@
 | --- | --- | --- | --- |
 | 名字 | 原样 | 编码 `[a-z0-9._-]` 以外的一切（`nt_encode_name`，`nt.c:210`）；宿主自己建的名字靠 `nt_host_name`（`nt.c:229`）找到，每个要编码的名字多一到两次 `NtCreateFile` | 原样；APFS 默认大小写不敏感、规范化不敏感，`Makefile` 和 `makefile`、NFC 和 NFD 的同一个名字会撞 |
 | 属主、模式 | xattr `user.vmia.owner`（`host_file.c:458` 起） | EA `VMIA.OWNER`（`nt.h:110`） | launcher 有代码但没有请求：`proxy_fs_ops` 没有 `chown`，一律 `EPERM` |
-| 符号链接 | 宿主的 | `symlink` 为空（`EPERM`），`readlink` 永远 `EINVAL`（`dir_fs.c:248`） | 宿主的 |
+| 符号链接 | 宿主的 | NTFS 上用 VMIA.OWNER 标记普通文件，目标文本由 guest 解析 | 宿主的 |
 | FIFO、socket 节点 | 宿主的 `mknodat`；`user.` 扩展属性放不上，属主永远是标准用户（postgres 的 socket 显示成 root 的，`chmod` 得 `EPERM`） | 没有 `mknod`（`EPERM`），所以宿主目录里不能 `bind` AF_UNIX（`core/net/unix_socket.c:531` 走 `mknod`） | 只有 FIFO（`dir_fs.c:477`）；socket 走 launcher 自己的 `local_namespace` |
 | `RENAME_EXCHANGE` | `renameat2` | `EINVAL`（`dir_fs.c:292`） | `RENAME_SWAP` |
 | 目录替换目录 | 原子 | 先删目标再改名，不原子（`prepare_replace`，`dir_fs.c:85`） | 原子 |
@@ -671,3 +671,33 @@ typedef struct {
 SQLite 在 WAL 模式下建表、插入数据、关闭和重新打开。Shadow 还检查复制、普通关闭
 和写保护。此项不实现文件内容加密或新的文件系统隔离策略。模拟器的 SQLite 仍报告
 无法设置文件描述符的 confinement 属性，已观察到数据库可以落盘。
+
+## 12. Windows 目录与链接的实机检查
+
+默认 AppContainer 下，启动器在接纳首个 worker 前将显式 `-v HOST:/work` 的目录句柄和只读标志登记到实例 broker。
+普通挂载和兼容写法 `:share` 都无需修改项目 ACL。`:ro` 和 `:share,ro` 都由 VFS 和 broker 分别检查只读限制。
+自动管理的 home、packages 仍使用目录 capability，镜像包由 worker 直接读取。显式 `--root` 和 `--upper` 的语义不变。
+
+文件请求复用实例管道的成员检查。每个 worker 按需打开最多八条独立连接，不占用控制请求的连接。
+请求只指定挂载编号和相对名称。broker 从已登记的根逐级打开目录，拒绝点组件和中间的 Windows 重解析点，
+把最后一个分量交给已有的 NT 目录操作。冒号和反斜线通过文件名编码保存。链接目标是 guest 数据，由 core 解析。
+打开成功后，broker 把句柄复制给发起请求的进程。读写、映射、fstat 和目录枚举直接使用该句柄。
+管道中断后不自动重放请求，以免重复执行已经生效的更名或创建。fork 子进程保留挂载编号，另建自己的管道连接。
+
+当前实现根据目录句柄重新取得挂载内相对路径。目录并发改名时可能需要重试。
+代理挂载尚不支持 `O_TMPFILE` 和基于打开句柄的 `linkat(AT_EMPTY_PATH)`，普通路径硬链接由 broker 处理。
+
+链接使用未命名宿主文件暂存，写好链接文本和 VMIA.OWNER 后才发布，读目录通过 NTFS 扩展属性识别类型。
+原生 Windows 重解析点不作为 Linux 链接使用。
+
+## 13. Windows 项目文件名
+
+显式 `-v` 以本节为准，不采用第 2 节中对共享目录的编码、索引和自动转换设想。默认 home、包的上层和独立 Guest 根目录使用私有名字策略。标志由 launcher 选择，随挂载记录、进程交接和打开的目录句柄传递。broker 和直接访问共用同一套规则。
+
+`NtDirectory` 绑定父目录句柄和选名方式。项目名只做单分量校验和 UTF-8 到 UTF-16 转换。设备名、禁用字符、尾点、尾空格和无效 UTF-8 在查询时返回 `ENOENT`，创建、改名或链接的目标返回 `EINVAL`，超过 255 字节返回 `ENAMETOOLONG`。不探测编码副本，不迁移目录，不保留兼容开关。枚举和由句柄反查名字也按字面返回，`.vx~4142` 与 `AB` 可以独立存在。
+
+打开和带属主创建均使用原生 Windows 查找规则，父目录决定是否区分大小写。独占创建交给 NT 判定。仅改变拼写的改名需要让 NT 更新原名。同一挂载下的不同目录可以有不同规则，`:immutable` 保留只读限制，跳过按字节匹配的索引。VMIA 不探测写入、不改变目录大小写属性、也不设置 Git 配置。
+
+共享目录没有保留的暂存前缀。普通文件的链接计数和按句柄建立硬链接不根据名字推断暂存状态。仅真正的临时文件句柄有暂存标志。显式挂载没有不可见的暂存空间，直接挂载和 broker 均对 `O_TMPFILE` 返回 `EOPNOTSUPP`。Guest 符号链接继续使用带 EA 的标记文件。
+
+`tests/release/guest_names.sh` 分开检查原生 Linux、私有 home、Windows 普通和敏感目录。`windows_environment.ps1` 在临时目录测试两种 NTFS 行为，宿主不允许启用敏感目录时明示跳过。另测原生文件前缀、硬链接、大小写改名、独占创建和双向 Git 操作。

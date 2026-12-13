@@ -13,6 +13,8 @@
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
+#include "core/task/clock.h"
+#include "core/task/memory_usage.h"
 #include "core/task/sys_task.h"
 #include "core/host_sync.h"
 
@@ -87,16 +89,28 @@ typedef struct {
     uint32_t pad3;
 } LinuxSysinfo64;
 
-int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address) {
+int64_t sysinfo_guest(KernelTask *task, uint64_t address) {
+    const GuestMemory *memory = task->process->memory;
     LinuxSysinfo64 info = {0};
     int64_t now = kernel_clock_boottime_ns();
     info.uptime = now / 1000000000 + !!(now % 1000000000);
-    KernelProcessTable *table = kernel_current ? kernel_process_table(kernel_current->process) : NULL;
-    uint64_t resident;
-    unsigned count = kernel_ptable_usage(table, &resident);
-    info.procs = count > UINT16_MAX ? UINT16_MAX : (uint16_t)count;
-    info.totalram = (uint64_t)KERNEL_RAM_KB * 1024;
-    info.freeram = kernel_free_kb(resident) * 1024;
+    KernelProcessTable *table = kernel_process_table(task->process);
+    KernelUsageSample sample;
+    if (kernel_ptable_usage(table, &sample)) {
+        int error = kernel_memory_usage(task, &sample);
+        if (error) return error;
+        info.sharedram = sample.memory.shared;
+        for (unsigned i = 0; i < 3; ++i) info.loads[i] = sample.loads[i];
+        info.totalram = sample.capacity;
+        info.freeram = kernel_usage_free(&sample);
+        info.procs = (uint16_t)sample.tasks;
+    } else {
+        uint64_t resident;
+        unsigned count = kernel_ptable_count_resident(table, &resident);
+        info.procs = count > UINT16_MAX ? UINT16_MAX : (uint16_t)count;
+        info.totalram = (uint64_t)KERNEL_RAM_KB * 1024;
+        info.freeram = kernel_free_kb(resident) * 1024;
+    }
     info.mem_unit = 1;
     if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(info), GUEST_WRITE) != sizeof(info))
         return -LINUX_EFAULT;

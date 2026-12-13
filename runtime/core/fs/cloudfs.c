@@ -2,6 +2,7 @@
 
 #include "cloudfs.h"
 #include "../linux_errno.h"
+#include "../snapshot/snapshot.h"
 #include "../util/sha256.h"
 
 #include <stdio.h>
@@ -147,98 +148,85 @@ static int fetch_blob_bytes(KernelCloudFs *fs, const char *key, uint8_t **out_bu
     uint8_t *buf = malloc(fs->chunk_size ? fs->chunk_size : 1);
     if (!buf) return -LINUX_ENOMEM;
     size_t got = 0;
-    if (fs->has_cache && fs->cache.get &&
-        fs->cache.get(fs->cache.ctx, key, buf, fs->chunk_size, &got) == 0) {
-        *out_buf = buf;
-        *out_len = got;
-        return 0;
+    int cached = fs->has_cache && fs->cache.get &&
+                 !fs->cache.get(fs->cache.ctx, key, buf, fs->chunk_size, &got);
+    if (!cached) {
+        int err = fs->has_transport && fs->transport.blob_get
+                      ? fs->transport.blob_get(fs->transport.ctx, key, buf, fs->chunk_size, &got)
+                      : -LINUX_ENOENT;
+        if (err) { free(buf); return err; }
     }
-    if (!fs->has_transport || !fs->transport.blob_get) {
-        free(buf);
-        return -LINUX_ENOENT;
-    }
-    int err = fs->transport.blob_get(fs->transport.ctx, key, buf, fs->chunk_size, &got);
-    if (err < 0) {
-        free(buf);
-        return err;
-    }
-    if (fs->has_cache && fs->cache.put)
+    char actual[CLOUDFS_KEY_LEN + 1];
+    if (got > fs->chunk_size) { free(buf); return -LINUX_EIO; }
+    kernel_cloudfs_blob_key(fs->salt, fs->salt_len, buf, got, actual);
+    if (strcmp(key, actual)) { free(buf); return -LINUX_EIO; }
+    if (!cached && fs->has_cache && fs->cache.put)
         fs->cache.put(fs->cache.ctx, key, buf, got, 0);
     *out_buf = buf;
     *out_len = got;
     return 0;
 }
 
-// Simple line-oriented manifest format (zero external JSON parser dependency in core/):
-//   VMIAWS01\n
-//   F <size> <nchunks> <path>\n
-//     <64-hex-chunk-key> <chunk-len>\n
-//     ...
-static int parse_manifest_locked(KernelCloudFs *fs, const char *text, size_t len) {
-    for (size_t i = 0; i < fs->file_count; ++i) file_clear_chunks(fs, &fs->files[i]);
-    fs->file_count = 0;
-    fs->clean_mem_bytes = 0;
-    if (!text || len == 0) return 0;
-
-    const char *p = text;
-    const char *end = text + len;
-    const char *nl = memchr(p, '\n', (size_t)(end - p));
-    if (!nl || (size_t)(nl - p) < 8 || memcmp(p, "VMIAWS01", 8) != 0) return -LINUX_EINVAL;
-    p = nl + 1;
-
-    while (p < end) {
-        nl = memchr(p, '\n', (size_t)(end - p));
-        const char *line_end = nl ? nl : end;
-        if (p < line_end && *p == 'F' && (p + 1 < line_end && p[1] == ' ')) {
-            char line[512];
-            size_t llen = (size_t)(line_end - p);
-            if (llen >= sizeof(line)) llen = sizeof(line) - 1;
-            memcpy(line, p, llen);
-            line[llen] = '\0';
-            unsigned long long fsize = 0;
-            unsigned long nchunks = 0;
-            char fpath[CLOUDFS_PATH_MAX];
-            if (sscanf(line, "F %llu %lu %255s", &fsize, &nchunks, fpath) == 3) {
-                CloudFile *f = get_or_create_file_locked(fs, fpath);
-                if (!f) return -LINUX_ENOMEM;
-                f->size = (uint64_t)fsize;
-                if (ensure_chunk_slots_locked(f, (size_t)nchunks) < 0) return -LINUX_ENOMEM;
-                f->chunk_count = (size_t)nchunks;
-                p = nl ? nl + 1 : end;
-                for (size_t ci = 0; ci < (size_t)nchunks && p < end; ++ci) {
-                    const char *cnl = memchr(p, '\n', (size_t)(end - p));
-                    const char *cend = cnl ? cnl : end;
-                    char cline[160];
-                    size_t clen = (size_t)(cend - p);
-                    if (clen >= sizeof(cline)) clen = sizeof(cline) - 1;
-                    memcpy(cline, p, clen);
-                    cline[clen] = '\0';
-                    char key[CLOUDFS_KEY_LEN + 1];
-                    unsigned long klen = 0;
-                    if (sscanf(cline, " %64s %lu", key, &klen) == 2) {
-                        CloudChunk *c = chunk_new();
-                        if (!c) return -LINUX_ENOMEM;
-                        memcpy(c->key, key, CLOUDFS_KEY_LEN + 1);
-                        c->has_key = 1;
-                        c->len = (size_t)klen;
-                        f->chunks[ci] = c;
-                    }
-                    p = cnl ? cnl + 1 : end;
-                }
-                continue;
-            }
-        }
-        p = nl ? nl + 1 : end;
+// Length-prefixed paths preserve whitespace and newlines. Empty chunks represent holes.
+// Decode into a temporary table so malformed input never partially rebinds a workspace.
+static int parse_manifest_locked(KernelCloudFs *fs, const void *text, size_t len) {
+    SnapshotReader in = {.data = text, .size = len};
+    KernelCloudFs tmp = {0};
+    int err = -LINUX_EINVAL;
+    if (len && (len < 16 || memcmp(text, "VMIAWS02", 8))) return err;
+    if (len) {
+        in.position = 8;
+        if (snapshot_get_u64(&in) != fs->chunk_size) return err;
     }
+    while (snapshot_more(&in)) {
+        char path[CLOUDFS_PATH_MAX];
+        size_t start = in.position;
+        snapshot_get_string(&in, path, sizeof(path));
+        if (in.error || !path[0] || in.position - start != strlen(path) + 4) goto fail;
+        uint64_t size = snapshot_get_u64(&in);
+        uint64_t slots = snapshot_get_u64(&in);
+        if (in.error || slots > (len - in.position) / 8 ||
+            slots != size / fs->chunk_size + (size % fs->chunk_size != 0)) goto fail;
+        size_t count = tmp.file_count;
+        CloudFile *f = get_or_create_file_locked(&tmp, path);
+        if (!f || ensure_chunk_slots_locked(f, (size_t)slots)) { err = -LINUX_ENOMEM; goto fail; }
+        if (count == tmp.file_count) goto fail;
+        f->size = size;
+        for (size_t i = 0; i < slots; ++i) {
+            uint64_t bytes = snapshot_get_u64(&in);
+            if (in.error || bytes > fs->chunk_size || bytes > size - i * fs->chunk_size) goto fail;
+            CloudChunk *c = chunk_new();
+            if (!c) { err = -LINUX_ENOMEM; goto fail; }
+            f->chunks[f->chunk_count++] = c;
+            if (!bytes) continue;
+            snapshot_get_bytes(&in, c->key, CLOUDFS_KEY_LEN);
+            if (in.error || strspn(c->key, "0123456789abcdef") != CLOUDFS_KEY_LEN) goto fail;
+            c->has_key = 1;
+            c->len = (size_t)bytes;
+        }
+    }
+    for (size_t i = 0; i < fs->file_count; ++i) file_clear_chunks(fs, &fs->files[i]);
+    free(fs->files);
+    fs->files = tmp.files;
+    fs->file_count = tmp.file_count;
+    fs->file_cap = tmp.file_cap;
+    fs->clean_mem_bytes = fs->dirty_bytes = 0;
     return 0;
+fail:
+    for (size_t i = 0; i < tmp.file_count; ++i) file_clear_chunks(&tmp, &tmp.files[i]);
+    free(tmp.files);
+    return err;
 }
 
 int kernel_cloudfs_init(KernelCloudFs *fs, const char *ws_id, const char *lease,
                         const uint8_t *tenant_salt, size_t salt_len, size_t chunk_size,
                         const HostLocalCache *cache, const HostWorkspaceTransport *transport) {
-    if (!fs || !ws_id || !ws_id[0]) return -LINUX_EINVAL;
+    if (!fs || !ws_id || !ws_id[0] || strlen(ws_id) >= CLOUDFS_ID_MAX ||
+        (lease && strlen(lease) >= CLOUDFS_ID_MAX) || salt_len > sizeof(fs->salt) ||
+        (salt_len && !tenant_salt)) return -LINUX_EINVAL;
     memset(fs, 0, sizeof(*fs));
     kernel_mutex_init(&fs->lock);
+    fs->phase = lease && *lease ? CLOUD_ACTIVE : CLOUD_STANDBY;
     snprintf(fs->ws_id, sizeof(fs->ws_id), "%s", ws_id);
     if (lease) snprintf(fs->lease, sizeof(fs->lease), "%s", lease);
     if (tenant_salt && salt_len > 0) {
@@ -304,15 +292,22 @@ int kernel_cloudfs_load(KernelCloudFs *fs) {
     char mem_blob[CLOUDFS_KEY_LEN + 1];
     memset(mem_blob, 0, sizeof(mem_blob));
     size_t len = 0;
-    int err = fs->transport.manifest_get(fs->transport.ctx, fs->ws_id, &rev, mem_blob, buf, cap, &len);
-    if (err < 0) {
-        free(buf);
-        return err;
-    }
     kernel_mutex_lock(&fs->lock);
-    fs->head_rev = rev;
-    memcpy(fs->memory_blob, mem_blob, sizeof(fs->memory_blob));
-    err = parse_manifest_locked(fs, buf, len);
+    if (fs->phase != CLOUD_ACTIVE || fs->committing || fs->writers || fs->file_count || fs->head_rev) {
+        kernel_mutex_unlock(&fs->lock);
+        free(buf);
+        return -LINUX_EBUSY;
+    }
+    fs->phase = CLOUD_PREPARING;
+    kernel_mutex_unlock(&fs->lock);
+    int err = fs->transport.manifest_get(fs->transport.ctx, fs->ws_id, &rev, mem_blob, buf, cap, &len);
+    kernel_mutex_lock(&fs->lock);
+    if (!err) err = len > cap ? -LINUX_EIO : parse_manifest_locked(fs, buf, len);
+    if (!err) {
+        fs->head_rev = rev;
+        memcpy(fs->memory_blob, mem_blob, sizeof(fs->memory_blob));
+    }
+    fs->phase = CLOUD_ACTIVE;
     kernel_mutex_unlock(&fs->lock);
     free(buf);
     return err;
@@ -338,7 +333,7 @@ int kernel_cloudfs_dirty_status(KernelCloudFs *fs, uint64_t *out_dirty_bytes) {
     return over_soft;
 }
 
-int64_t kernel_cloudfs_write(KernelCloudFs *fs, const char *path, uint64_t offset, const void *data, size_t len) {
+static int64_t write_chunks(KernelCloudFs *fs, const char *path, uint64_t offset, const void *data, size_t len) {
     if (!fs || !path || !path[0]) return -LINUX_EINVAL;
     if (len == 0) return 0;
     // Cloud intranet WRITEBACK mode: apply hard-watermark backpressure to prevent OOM.
@@ -435,6 +430,21 @@ int64_t kernel_cloudfs_write(KernelCloudFs *fs, const char *path, uint64_t offse
     return (int64_t)written;
 }
 
+// The write may drop the mutex to fetch a partial chunk. Freeze must see that writer too.
+int64_t kernel_cloudfs_write(KernelCloudFs *fs, const char *path, uint64_t offset, const void *data, size_t len) {
+    if (!fs || !path || strlen(path) >= CLOUDFS_PATH_MAX || (!data && len) || len > UINT64_MAX - offset)
+        return -LINUX_EINVAL;
+    kernel_mutex_lock(&fs->lock);
+    if (fs->phase != CLOUD_ACTIVE) { kernel_mutex_unlock(&fs->lock); return -LINUX_EROFS; }
+    ++fs->writers;
+    kernel_mutex_unlock(&fs->lock);
+    int64_t rc = write_chunks(fs, path, offset, data, len);
+    kernel_mutex_lock(&fs->lock);
+    --fs->writers;
+    kernel_mutex_unlock(&fs->lock);
+    return rc;
+}
+
 int64_t kernel_cloudfs_read(KernelCloudFs *fs, const char *path, uint64_t offset, void *out, size_t len) {
     if (!fs || !path || !path[0]) return -LINUX_EINVAL;
     uint8_t *dst = out;
@@ -518,6 +528,7 @@ int64_t kernel_cloudfs_read(KernelCloudFs *fs, const char *path, uint64_t offset
 int kernel_cloudfs_unlink(KernelCloudFs *fs, const char *path) {
     if (!fs || !path) return -LINUX_EINVAL;
     kernel_mutex_lock(&fs->lock);
+    if (fs->phase != CLOUD_ACTIVE) { kernel_mutex_unlock(&fs->lock); return -LINUX_EROFS; }
     CloudFile *f = find_file_locked(fs, path);
     if (!f || f->deleted) { kernel_mutex_unlock(&fs->lock); return -LINUX_ENOENT; }
     file_clear_chunks(fs, f);
@@ -559,6 +570,8 @@ typedef struct {
 } PendingUpload;
 
 struct CloudCommitJob {
+    KernelCloudFs *owner;
+    int committed;
     char ws_id[CLOUDFS_ID_MAX];
     char lease[CLOUDFS_ID_MAX];
     char memory_blob[CLOUDFS_KEY_LEN + 1];
@@ -581,7 +594,7 @@ struct CloudCommitJob {
 
 static void free_cut(CutFile *cut, size_t ncut) {
     for (size_t i = 0; i < ncut; ++i) {
-        for (size_t j = 0; j < cut[i].chunk_count; ++j) chunk_put(cut[i].chunks[j]);
+        for (size_t j = 0; cut[i].chunks && j < cut[i].chunk_count; ++j) chunk_put(cut[i].chunks[j]);
         free(cut[i].chunks);
     }
     free(cut);
@@ -589,7 +602,11 @@ static void free_cut(CutFile *cut, size_t ncut) {
 
 void kernel_cloudfs_job_free(CloudCommitJob *job) {
     if (!job) return;
+    KernelCloudFs *fs = job->owner;
+    kernel_mutex_lock(&fs->lock);
     free_cut(job->cut, job->ncut);
+    fs->committing = 0;
+    kernel_mutex_unlock(&fs->lock);
     free(job->uploads);
     free(job->manifest);
     free(job);
@@ -604,16 +621,25 @@ void kernel_cloudfs_job_progress(const CloudCommitJob *job, uint64_t *uploaded_b
     if (total_chunks) *total_chunks = job->nuploads;
 }
 
-int kernel_cloudfs_cut_commit(KernelCloudFs *fs, const char *memory_blob, CloudCommitJob **out_job) {
+static int cut(KernelCloudFs *fs, const char *memory_blob, CloudCommitJob **out_job, CloudPhase phase) {
     if (!fs || !out_job || !fs->has_transport || !fs->transport.blob_put || !fs->transport.manifest_commit)
         return -LINUX_EINVAL;
     *out_job = NULL;
+    if (memory_blob && (strlen(memory_blob) != CLOUDFS_KEY_LEN ||
+                        strspn(memory_blob, "0123456789abcdef") != CLOUDFS_KEY_LEN)) return -LINUX_EINVAL;
 
     CloudCommitJob *job = calloc(1, sizeof(*job));
     if (!job) return -LINUX_ENOMEM;
 
     // Stage 1: O(1) COW snapshot cut under lock (only bumps refcounts & marks cow_frozen).
     kernel_mutex_lock(&fs->lock);
+    if (fs->phase != phase || fs->committing || fs->head_rev == UINT64_MAX) {
+        kernel_mutex_unlock(&fs->lock);
+        free(job);
+        return -LINUX_EBUSY;
+    }
+    fs->committing = 1;
+    job->owner = fs;
     job->base_rev = fs->head_rev;
     memcpy(job->ws_id, fs->ws_id, sizeof(job->ws_id));
     memcpy(job->lease, fs->lease, sizeof(job->lease));
@@ -659,24 +685,22 @@ int kernel_cloudfs_cut_commit(KernelCloudFs *fs, const char *memory_blob, CloudC
     kernel_mutex_unlock(&fs->lock);
 
     // Hash dirty chunks, pin locally, build manifest, and collect upload list.
-    size_t mcap = 4096 + nlive * 384;
-    for (size_t i = 0; i < nlive; ++i) mcap += job->cut[i].chunk_count * 96;
-    job->manifest = malloc(mcap);
-    if (!job->manifest) { kernel_cloudfs_job_free(job); return -LINUX_ENOMEM; }
-    job->manifest_len = (size_t)snprintf(job->manifest, mcap, "VMIAWS01\n");
-
+    SnapshotWriter manifest = {0};
     if (dirty_total > 0) {
         job->uploads = calloc(dirty_total, sizeof(*job->uploads));
         if (!job->uploads) { kernel_cloudfs_job_free(job); return -LINUX_ENOMEM; }
     }
 
+    snapshot_put_bytes(&manifest, "VMIAWS02", 8);
+    snapshot_put_u64(&manifest, fs->chunk_size);
     for (size_t i = 0; i < nlive; ++i) {
-        job->manifest_len += (size_t)snprintf(job->manifest + job->manifest_len, mcap - job->manifest_len,
-                                              "F %llu %zu %s\n", (unsigned long long)job->cut[i].size,
-                                              job->cut[i].chunk_count, job->cut[i].path);
+        snapshot_put_string(&manifest, job->cut[i].path);
+        snapshot_put_u64(&manifest, job->cut[i].size);
+        snapshot_put_u64(&manifest, job->cut[i].chunk_count);
         for (size_t j = 0; j < job->cut[i].chunk_count; ++j) {
             CloudChunk *c = job->cut[i].chunks[j];
-            if (!c) continue;
+            snapshot_put_u64(&manifest, c ? c->len : 0);
+            if (!c || !c->len) continue;
             if (!c->has_key) {
                 kernel_cloudfs_blob_key(fs->salt, fs->salt_len, c->data, c->len, c->key);
                 c->has_key = 1;
@@ -687,10 +711,12 @@ int kernel_cloudfs_cut_commit(KernelCloudFs *fs, const char *memory_blob, CloudC
                 job->uploads[job->nuploads++].chunk = c;
                 job->total_bytes += c->len;
             }
-            job->manifest_len += (size_t)snprintf(job->manifest + job->manifest_len, mcap - job->manifest_len,
-                                                  "  %s %zu\n", c->key, c->len);
+            snapshot_put_bytes(&manifest, c->key, CLOUDFS_KEY_LEN);
         }
     }
+    job->manifest = (char *)manifest.buffer;
+    job->manifest_len = manifest.used;
+    if (manifest.error) { kernel_cloudfs_job_free(job); return manifest.error; }
     kernel_cloudfs_blob_key(fs->salt, fs->salt_len, job->manifest, job->manifest_len, job->manifest_key);
 
     // Optional rsync-style batch dedup probe (POST /api/blobs/have): skip blobs R2 already holds!
@@ -717,10 +743,11 @@ int kernel_cloudfs_cut_commit(KernelCloudFs *fs, const char *memory_blob, CloudC
     return 0;
 }
 
-int kernel_cloudfs_push_step(KernelCloudFs *fs, CloudCommitJob *job, size_t max_chunks,
-                             char *conflict_ws_out, size_t conflict_ws_cap) {
-    if (!fs || !job || !fs->has_transport) return -LINUX_EINVAL;
+int kernel_cloudfs_cut_commit(KernelCloudFs *fs, const char *memory_blob, CloudCommitJob **out_job) {
+    return cut(fs, memory_blob, out_job, CLOUD_ACTIVE);
+}
 
+static int upload(KernelCloudFs *fs, CloudCommitJob *job, size_t max_chunks) {
     size_t sent = 0;
     for (size_t i = 0; i < job->nuploads; ++i) {
         if (job->uploads[i].uploaded) continue;
@@ -740,13 +767,21 @@ int kernel_cloudfs_push_step(KernelCloudFs *fs, CloudCommitJob *job, size_t max_
         job->manifest_uploaded = 1;
     }
 
-    // Stage 3: Single atomic pointer flip in D1 (with 409 Conflict auto-fork protection).
+    return 0;
+}
+
+int kernel_cloudfs_push_step(KernelCloudFs *fs, CloudCommitJob *job, size_t max_chunks,
+                             char *conflict_ws_out, size_t conflict_ws_cap) {
+    if (!fs || !job || job->owner != fs || job->committed) return -LINUX_EINVAL;
+    int rc = upload(fs, job, max_chunks);
+    if (rc) return rc;
+    // Ordinary offline edits may fork. A checkpoint or a fenced workspace must never rebind.
     uint64_t new_rev = 0;
     int result_code = 0;
     const char *mem = job->memory_blob[0] ? job->memory_blob : NULL;
     int err = fs->transport.manifest_commit(fs->transport.ctx, job->ws_id, job->base_rev, job->lease,
                                             job->manifest_key, mem, &new_rev);
-    if (err == -LINUX_EEXIST && fs->transport.workspace_fork) {
+    if (err == -LINUX_EEXIST && !mem && !fs->transport.handoff && fs->transport.workspace_fork) {
         char fork_ws[CLOUDFS_ID_MAX];
         char fork_lease[CLOUDFS_ID_MAX];
         memset(fork_ws, 0, sizeof(fork_ws));
@@ -769,8 +804,9 @@ int kernel_cloudfs_push_step(KernelCloudFs *fs, CloudCommitJob *job, size_t max_
 
     // Commit succeeded: update head_rev, clear dirty flags, unpin local cache, recompute dirty_bytes.
     kernel_mutex_lock(&fs->lock);
+    job->committed = 1;
     fs->head_rev = new_rev;
-    if (mem) snprintf(fs->memory_blob, sizeof(fs->memory_blob), "%s", mem);
+    memcpy(fs->memory_blob, job->memory_blob, sizeof(fs->memory_blob));
     for (size_t i = 0; i < job->nuploads; ++i) {
         CloudChunk *c = job->uploads[i].chunk;
         if (c && c->dirty) {
@@ -800,5 +836,180 @@ int kernel_cloudfs_commit(KernelCloudFs *fs, const char *memory_blob,
         evict_clean_chunks_locked(fs);
         kernel_mutex_unlock(&fs->lock);
     }
+    return err;
+}
+
+// A handoff stages immutable content only. The coordinator is the sole publisher, so
+// neither a delayed upload nor a retried ordinary commit can advance the workspace.
+int kernel_cloudfs_freeze(KernelCloudFs *fs) {
+    if (!fs || !fs->transport.handoff || !fs->transport.blob_put || !fs->transport.manifest_commit)
+        return -LINUX_ENOTSUP;
+    kernel_mutex_lock(&fs->lock);
+    int busy = fs->phase != CLOUD_ACTIVE || fs->writers || fs->committing;
+    if (!busy) fs->phase = CLOUD_FROZEN;
+    kernel_mutex_unlock(&fs->lock);
+    return busy ? -LINUX_EBUSY : 0;
+}
+
+int kernel_cloudfs_thaw(KernelCloudFs *fs) {
+    if (!fs) return -LINUX_EINVAL;
+    kernel_mutex_lock(&fs->lock);
+    int frozen = fs->phase == CLOUD_FROZEN;
+    if (frozen) fs->phase = CLOUD_ACTIVE;
+    kernel_mutex_unlock(&fs->lock);
+    return frozen ? 0 : -LINUX_EBUSY;
+}
+
+int kernel_cloudfs_prepare(KernelCloudFs *fs, const char *attempt, const void *memory, size_t size,
+                           CloudHandoff *offer) {
+    if (!fs || !attempt || !*attempt || strlen(attempt) >= CLOUDFS_ID_MAX || !memory || !size || !offer)
+        return -LINUX_EINVAL;
+    kernel_mutex_lock(&fs->lock);
+    if (fs->phase != CLOUD_FROZEN) { kernel_mutex_unlock(&fs->lock); return -LINUX_EBUSY; }
+    fs->phase = CLOUD_PREPARING;
+    kernel_mutex_unlock(&fs->lock);
+
+    CloudHandoff next = {0};
+    strcpy(next.attempt, attempt);
+    kernel_cloudfs_blob_key(fs->salt, fs->salt_len, memory, size, next.memory);
+    CloudCommitJob *job = NULL;
+    int err = cut(fs, next.memory, &job, CLOUD_PREPARING);
+    if (!err) err = upload(fs, job, 0);
+    if (!err) err = fs->transport.blob_put(fs->transport.ctx, next.memory, memory, size);
+    if (!err) {
+        strcpy(next.ws_id, job->ws_id);
+        next.base_rev = job->base_rev;
+        next.manifest_len = job->manifest_len;
+        strcpy(next.manifest, job->manifest_key);
+    }
+    kernel_cloudfs_job_free(job);
+    kernel_mutex_lock(&fs->lock);
+    if (!err) fs->offer = *offer = next;
+    fs->phase = err ? CLOUD_FROZEN : CLOUD_OFFERED;
+    kernel_mutex_unlock(&fs->lock);
+    return err;
+}
+
+static int valid_key(const char key[CLOUDFS_KEY_LEN + 1]) {
+    return !key[CLOUDFS_KEY_LEN] && strspn(key, "0123456789abcdef") == CLOUDFS_KEY_LEN;
+}
+
+static int valid_offer(const CloudHandoff *offer) {
+    return offer && offer->attempt[0] && memchr(offer->attempt, 0, sizeof(offer->attempt)) &&
+           offer->ws_id[0] && memchr(offer->ws_id, 0, sizeof(offer->ws_id)) && offer->base_rev != UINT64_MAX &&
+           valid_key(offer->memory) && valid_key(offer->manifest) &&
+           offer->manifest_len >= 16 && offer->manifest_len <= SIZE_MAX;
+}
+
+static int same_offer(const CloudHandoff *a, const CloudHandoff *b) {
+    return a->base_rev == b->base_rev && a->manifest_len == b->manifest_len &&
+           !strcmp(a->ws_id, b->ws_id) && !strcmp(a->attempt, b->attempt) &&
+           !strcmp(a->manifest, b->manifest) && !strcmp(a->memory, b->memory);
+}
+
+int kernel_cloudfs_decide(CloudHead *head, CloudReceipt *receipt, const CloudHandoff *offer, CloudRequest request,
+                          const char *source_lease, const char *fresh_lease, CloudDecision *decision,
+                          char grant[CLOUDFS_ID_MAX]) {
+    if (!head || !receipt || !decision || !grant || !valid_offer(offer) || strcmp(head->id, offer->ws_id) ||
+        (request != CLOUD_QUERY && request != CLOUD_TRANSFER && request != CLOUD_CANCEL)) return -LINUX_EINVAL;
+    *decision = CLOUD_UNDECIDED;
+    grant[0] = 0;
+    if (!source_lease && request != CLOUD_QUERY) return -LINUX_EACCES;
+    if (receipt->decision == CLOUD_UNDECIDED) {
+        if (request == CLOUD_QUERY) return 0;
+        if (!*source_lease || head->rev != offer->base_rev || strcmp(head->lease, source_lease))
+            return -LINUX_EEXIST;
+        if (request == CLOUD_TRANSFER) {
+            if (!fresh_lease || !*fresh_lease || strlen(fresh_lease) >= CLOUDFS_ID_MAX ||
+                !strcmp(fresh_lease, source_lease)) return -LINUX_EINVAL;
+            strcpy(head->lease, fresh_lease);
+            strcpy(head->manifest_key, offer->manifest);
+            strcpy(head->memory_blob, offer->memory);
+            ++head->rev;
+        }
+        receipt->offer = *offer;
+        receipt->decision = request == CLOUD_TRANSFER ? CLOUD_USE_TARGET : CLOUD_KEEP_SOURCE;
+        strcpy(receipt->owner, head->lease);
+    }
+    // A repeated request, including a late cancellation, cannot change a durable decision.
+    if (!same_offer(offer, &receipt->offer)) return -LINUX_EEXIST;
+    *decision = receipt->decision;
+    if ((*decision == CLOUD_KEEP_SOURCE) != (source_lease != NULL)) return 0;
+    if (head->rev != offer->base_rev + (*decision == CLOUD_USE_TARGET) || strcmp(head->lease, receipt->owner) ||
+        (source_lease && strcmp(head->lease, source_lease))) return -LINUX_ESTALE;
+    strcpy(grant, head->lease);
+    return 0;
+}
+
+int kernel_cloudfs_stage(KernelCloudFs *fs, const CloudHandoff *offer, const void *memory, size_t size) {
+    if (!fs || !fs->transport.handoff || !fs->transport.blob_get || !fs->transport.manifest_commit ||
+        !fs->transport.blob_put) return -LINUX_ENOTSUP;
+    if (!memory || !size || !valid_offer(offer)) return -LINUX_EINVAL;
+    char key[CLOUDFS_KEY_LEN + 1];
+    kernel_cloudfs_blob_key(fs->salt, fs->salt_len, memory, size, key);
+    if (strcmp(key, offer->memory)) return -LINUX_ESTALE;
+    kernel_mutex_lock(&fs->lock);
+    if (fs->phase != CLOUD_STANDBY || strcmp(offer->ws_id, fs->ws_id)) {
+        kernel_mutex_unlock(&fs->lock);
+        return -LINUX_ESTALE;
+    }
+    fs->phase = CLOUD_PREPARING;
+    kernel_mutex_unlock(&fs->lock);
+
+    // Never fetch the current head. It may already belong to a different cut.
+    size_t len = 0, cap = (size_t)offer->manifest_len;
+    void *manifest = malloc(cap);
+    int err = manifest ? fs->transport.blob_get(fs->transport.ctx, offer->manifest, manifest, cap, &len)
+                       : -LINUX_ENOMEM;
+    if (!err && len != cap) err = -LINUX_EIO;
+    if (!err) {
+        kernel_cloudfs_blob_key(fs->salt, fs->salt_len, manifest, len, key);
+        if (strcmp(key, offer->manifest)) err = -LINUX_EIO;
+    }
+    kernel_mutex_lock(&fs->lock);
+    if (!err) err = parse_manifest_locked(fs, manifest, len);
+    if (!err) {
+        fs->offer = *offer;
+        fs->head_rev = offer->base_rev + 1;
+        strcpy(fs->memory_blob, offer->memory);
+    }
+    fs->phase = err ? CLOUD_STANDBY : CLOUD_STAGED;
+    kernel_mutex_unlock(&fs->lock);
+    free(manifest);
+    return err;
+}
+
+int kernel_cloudfs_resolve(KernelCloudFs *fs, CloudRequest request) {
+    if (!fs || !fs->transport.handoff || (request != CLOUD_QUERY && request != CLOUD_TRANSFER &&
+                                          request != CLOUD_CANCEL)) return -LINUX_EINVAL;
+    kernel_mutex_lock(&fs->lock);
+    int source = fs->phase == CLOUD_OFFERED;
+    if (fs->resolving || (!source && (fs->phase != CLOUD_STAGED || request != CLOUD_QUERY))) {
+        kernel_mutex_unlock(&fs->lock);
+        return -LINUX_EBUSY;
+    }
+    fs->resolving = 1;
+    kernel_mutex_unlock(&fs->lock);
+
+    CloudDecision decision = CLOUD_UNDECIDED;
+    char grant[CLOUDFS_ID_MAX] = {0};
+    int err = fs->transport.handoff(fs->transport.ctx, &fs->offer, request, source ? fs->lease : NULL,
+                                    &decision, grant);
+    kernel_mutex_lock(&fs->lock);
+    fs->resolving = 0;
+    if (!err) {
+        if (decision == CLOUD_UNDECIDED) err = -LINUX_EAGAIN;
+        else if (decision != CLOUD_KEEP_SOURCE && decision != CLOUD_USE_TARGET) err = -LINUX_EIO;
+        else if ((decision == CLOUD_KEEP_SOURCE) != source) {
+            memset(fs->lease, 0, sizeof(fs->lease));
+            fs->phase = CLOUD_RETIRED;
+            err = -LINUX_ESTALE;
+        } else if (!grant[0] || !memchr(grant, 0, sizeof(grant))) err = -LINUX_EIO;
+        else {
+            strcpy(fs->lease, grant);
+            fs->phase = CLOUD_ACTIVE;
+        }
+    }
+    kernel_mutex_unlock(&fs->lock);
     return err;
 }

@@ -24,6 +24,8 @@ typedef struct {
     const char *guest_path;
     HANDLE root;
     int read_only;
+    int project; // explicit -v, including an unsandboxed one
+    int brokered; // an explicit sandboxed directory mount
     int immutable; // nothing changes it while the instance runs (core/fs/indexfs.h); read-only
 } WindowsWorkerMount;
 
@@ -50,6 +52,7 @@ typedef struct {
     // commands of an instance that has a name on (host/win32/control.h); absent: none.
     HANDLE snapshot;
     unsigned snapshot_index;
+    char pack_hash[65]; // launcher digest of the inherited read-locked rootfs handle
     HANDLE control;
     // The launcher started the worker in no AppContainer (--sandbox none), which the worker then
     // does not require of itself or its fork children; 0: it must run in one.

@@ -10,15 +10,14 @@
 // without following reparse points (FILE_OPEN_REPARSE_POINT): the guest cannot leave the
 // directory through a host link. A deep path is opened in one call where it can (KernelFsOps.open_whole:
 // one NtCreateFile, its final path checked to have passed no reparse point). core/ resolves "." and
-// ".." before a path gets here. Names are
-// stored with core/fs/namecodec.h, so case-sensitive Linux names, and names Windows forbids, survive
-// on NTFS.
+// ".." before a path gets here. Explicit -v uses native Windows names and directory case rules.
+// Private storage and guest root directories use core/fs/namecodec.h.
 //
 // Files opened here are Windows files (host/win32/host_file.h) owned by the DirFs. A directory node
 // is a directory handle; the root's belongs to the DirFs.
 //
-// The guest sees it through core/fs/hostfs.h: FIFOs and sockets are marker files there. Not yet:
-// symbolic links (symlink is EPERM, readlink EINVAL).
+// The guest sees it through core/fs/hostfs.h: FIFOs, sockets and Linux symlinks are markers.
+// Only core follows link targets. No native Windows link is created.
 
 #include "core/fd/files.h"
 #include "core/fs/hostfs.h"
@@ -33,6 +32,9 @@ typedef struct {
     // open, and a directory below which a handle is open may refuse to be renamed on NTFS, which
     // has not been tried on Windows itself yet.
     int cache;
+    int project; // literal names on explicitly mounted directories
+    unsigned slot; // 1-based broker mount, zero for local directories
+    int read_only; // do not request optional write access for a read-only grant
     // The hostfs over it (core/fs/hostfs.h), which its directories' listings ask whether a marker
     // file may be in them; NULL: none.
     KernelHostfs *hostfs;

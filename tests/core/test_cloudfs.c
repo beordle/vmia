@@ -20,13 +20,7 @@ typedef struct {
     int pinned;
 } MockBlob;
 
-typedef struct {
-    char id[CLOUDFS_ID_MAX];
-    char lease[CLOUDFS_ID_MAX];
-    uint64_t rev;
-    char manifest_key[CLOUDFS_KEY_LEN + 1];
-    char memory_blob[CLOUDFS_KEY_LEN + 1];
-} MockWorkspace;
+typedef CloudHead MockWorkspace;
 
 typedef struct {
     MockBlob blobs[256];
@@ -37,6 +31,8 @@ typedef struct {
     int put_calls;
     int get_calls;
     int cache_hits;
+    CloudReceipt receipt;
+    int offline, lose_ack;
 } MockCloud;
 
 static MockBlob *find_blob(MockCloud *m, const char *key) {
@@ -201,7 +197,7 @@ static void test_commit_crash_and_conflict_fork(void) {
 
     HostLocalCache hcache = {&cache, cache_get, cache_put, cache_unpin};
     HostWorkspaceTransport htrans = {
-        &cloud, mock_manifest_get, mock_manifest_commit, mock_workspace_fork, mock_blobs_have, mock_blob_get, mock_blob_put,
+        &cloud, mock_manifest_get, mock_manifest_commit, mock_workspace_fork, mock_blobs_have, mock_blob_get, mock_blob_put, NULL,
     };
 
     KernelCloudFs fs;
@@ -240,6 +236,9 @@ static void test_commit_crash_and_conflict_fork(void) {
     cloud.ws[0].rev = 2;
     char conflict_ws[CLOUDFS_ID_MAX];
     memset(conflict_ws, 0, sizeof(conflict_ws));
+    CHECK_EQ(kernel_cloudfs_commit(&fs, fs.memory_blob, conflict_ws, sizeof(conflict_ws)), -LINUX_EEXIST);
+    CHECK_EQ(cloud.nws, 1u);
+    CHECK(!strcmp(fs.ws_id, "ws-main") && !strcmp(fs.lease, "lease-1") && fs.head_rev == 1);
     CHECK_EQ(kernel_cloudfs_commit(&fs, NULL, conflict_ws, sizeof(conflict_ws)), 1);
     CHECK(conflict_ws[0] != '\0');
     CHECK(strcmp(fs.ws_id, conflict_ws) == 0);
@@ -266,7 +265,7 @@ static void test_rsync_resumable_and_backpressure(void) {
     snprintf(w0->lease, sizeof(w0->lease), "lease-r");
 
     HostWorkspaceTransport htrans = {
-        &cloud, mock_manifest_get, mock_manifest_commit, mock_workspace_fork, mock_blobs_have, mock_blob_get, mock_blob_put,
+        &cloud, mock_manifest_get, mock_manifest_commit, mock_workspace_fork, mock_blobs_have, mock_blob_get, mock_blob_put, NULL,
     };
     KernelCloudFs fs;
     CHECK_EQ(kernel_cloudfs_init(&fs, "ws-rsync", "lease-r", (const uint8_t *)"s", 1, 4096, NULL, &htrans), 0);
@@ -337,7 +336,7 @@ static void test_infinite_disk_eviction_and_statfs(void) {
     snprintf(w0->lease, sizeof(w0->lease), "lease-inf");
 
     HostWorkspaceTransport htrans = {
-        &cloud, mock_manifest_get, mock_manifest_commit, mock_workspace_fork, mock_blobs_have, mock_blob_get, mock_blob_put,
+        &cloud, mock_manifest_get, mock_manifest_commit, mock_workspace_fork, mock_blobs_have, mock_blob_get, mock_blob_put, NULL,
     };
     KernelCloudFs fs;
     CHECK_EQ(kernel_cloudfs_init(&fs, "ws-inf", "lease-inf", (const uint8_t *)"s", 1, 4096, NULL, &htrans), 0);
@@ -369,7 +368,105 @@ static void test_infinite_disk_eviction_and_statfs(void) {
     mock_cloud_free(&cloud);
 }
 
+// Model the host transaction. The receipt lives outside both client instances.
+static int mock_handoff(void *ctx, const CloudHandoff *offer, CloudRequest request, const char *lease,
+                        CloudDecision *decision, char grant[CLOUDFS_ID_MAX]) {
+    MockCloud *m = ctx;
+    if (m->offline) return -LINUX_EIO;
+    MockWorkspace *head = find_ws(m, offer->ws_id);
+    if (!head || !find_blob(m, offer->manifest) || !find_blob(m, offer->memory)) return -LINUX_ENOENT;
+    int rc = kernel_cloudfs_decide(head, &m->receipt, offer, request, lease, "destination", decision, grant);
+    if (!rc && m->lose_ack) { m->lose_ack = 0; return -LINUX_EIO; }
+    return rc;
+}
+
+static void test_handoff(int cancel) {
+    MockCloud cloud = {.nws = 1};
+    MockWorkspace *head = &cloud.ws[0];
+    strcpy(head->id, "project");
+    strcpy(head->lease, "source");
+    HostWorkspaceTransport transport = {&cloud, mock_manifest_get, mock_manifest_commit, mock_workspace_fork,
+                                         mock_blobs_have, mock_blob_get, mock_blob_put, mock_handoff};
+    KernelCloudFs src, dst;
+    CloudHandoff offer;
+    const char *path = "/work/a b\nc";
+    CHECK_EQ(kernel_cloudfs_init(&src, head->id, head->lease, NULL, 0, 4096, NULL, &transport), 0);
+    CHECK_EQ(kernel_cloudfs_write(&src, path, 4096, "a", 1), 1);
+    CloudCommitJob *job = NULL;
+    CHECK_EQ(kernel_cloudfs_cut_commit(&src, NULL, &job), 0);
+    CHECK_EQ(kernel_cloudfs_freeze(&src), -LINUX_EBUSY);
+    kernel_cloudfs_job_free(job);
+    CHECK_EQ(kernel_cloudfs_freeze(&src), 0);
+    CHECK_EQ(kernel_cloudfs_write(&src, path, 0, "b", 1), -LINUX_EROFS);
+    CHECK_EQ(kernel_cloudfs_unlink(&src, path), -LINUX_EROFS);
+    CHECK_EQ(kernel_cloudfs_commit(&src, NULL, NULL, 0), -LINUX_EBUSY);
+    cloud.fail_put_after = 1;
+    CHECK_EQ(kernel_cloudfs_prepare(&src, "attempt", "mem", 3, &offer), -LINUX_EIO);
+    CHECK_EQ(kernel_cloudfs_thaw(&src), 0);
+    CHECK_EQ(kernel_cloudfs_freeze(&src), 0);
+    CHECK_EQ(kernel_cloudfs_prepare(&src, "attempt", "mem", 3, &offer), 0);
+    CHECK_EQ(kernel_cloudfs_thaw(&src), -LINUX_EBUSY);
+    CHECK_EQ(head->rev, 0u);
+
+    CHECK_EQ(kernel_cloudfs_init(&dst, head->id, NULL, NULL, 0, 4096, NULL, &transport), 0);
+    CHECK_EQ(kernel_cloudfs_stage(&dst, &offer, "old", 3), -LINUX_ESTALE);
+    MockBlob *manifest = find_blob(&cloud, offer.manifest);
+    CHECK(manifest);
+    if (!manifest) return;
+    manifest->data[0] ^= 1;
+    CHECK_EQ(kernel_cloudfs_stage(&dst, &offer, "mem", 3), -LINUX_EIO);
+    manifest->data[0] ^= 1;
+    CHECK_EQ(kernel_cloudfs_stage(&dst, &offer, "mem", 3), 0);
+    CHECK_EQ(kernel_cloudfs_load(&dst), -LINUX_EBUSY);
+    CHECK_EQ(kernel_cloudfs_write(&dst, path, 0, "b", 1), -LINUX_EROFS);
+    CHECK_EQ(kernel_cloudfs_resolve(&dst, CLOUD_TRANSFER), -LINUX_EBUSY);
+    CHECK_EQ(kernel_cloudfs_resolve(&dst, CLOUD_QUERY), -LINUX_EAGAIN);
+    char got[2] = {1, 0};
+    CHECK_EQ(kernel_cloudfs_read(&dst, path, 4095, got, 2), 2);
+    CHECK(got[0] == 0 && got[1] == 'a');
+
+    cloud.offline = 1;
+    CHECK_EQ(kernel_cloudfs_resolve(&src, CLOUD_TRANSFER), -LINUX_EIO);
+    CHECK_EQ(src.phase, CLOUD_OFFERED);
+    CHECK_EQ(dst.phase, CLOUD_STAGED);
+    cloud.offline = 0;
+    head->rev++;
+    CHECK_EQ(kernel_cloudfs_resolve(&src, CLOUD_TRANSFER), -LINUX_EEXIST);
+    CHECK_EQ(cloud.nws, 1u);
+    CHECK_EQ(cloud.receipt.decision, CLOUD_UNDECIDED);
+    head->rev--;
+    if (cancel) kernel_cloudfs_destroy(&dst); // target crash before the decision
+    cloud.lose_ack = 1;
+    CHECK_EQ(kernel_cloudfs_resolve(&src, cancel ? CLOUD_CANCEL : CLOUD_TRANSFER), -LINUX_EIO);
+    CHECK_EQ(kernel_cloudfs_write(&src, path, 0, "x", 1), -LINUX_EROFS);
+    if (!cancel) kernel_cloudfs_destroy(&dst); // crash after commit, before learning the decision
+    CHECK_EQ(kernel_cloudfs_init(&dst, head->id, NULL, NULL, 0, 4096, NULL, &transport), 0);
+    CHECK_EQ(kernel_cloudfs_stage(&dst, &offer, "mem", 3), 0);
+    // Late opposite request cannot change ownership, even after losing the original reply.
+    CHECK_EQ(kernel_cloudfs_resolve(&src, cancel ? CLOUD_TRANSFER : CLOUD_CANCEL), cancel ? 0 : -LINUX_ESTALE);
+    CHECK_EQ(kernel_cloudfs_resolve(&dst, CLOUD_QUERY), cancel ? -LINUX_ESTALE : 0);
+    CHECK_EQ(head->rev, cancel ? 0u : 1u);
+    CHECK_EQ(kernel_cloudfs_write(&src, path, 0, "s", 1), cancel ? 1 : -LINUX_EROFS);
+    CHECK_EQ(kernel_cloudfs_write(&dst, path, 0, "t", 1), cancel ? -LINUX_EROFS : 1);
+    if (!cancel) {
+        CHECK(!strcmp(head->memory_blob, offer.memory) && !strcmp(head->manifest_key, offer.manifest));
+        uint64_t rev;
+        CHECK_EQ(mock_manifest_commit(&cloud, head->id, head->rev, "source", offer.manifest, NULL, &rev),
+                 -LINUX_EEXIST);
+        CHECK_EQ(kernel_cloudfs_commit(&dst, NULL, NULL, 0), 0);
+        CloudDecision decision;
+        char grant[CLOUDFS_ID_MAX];
+        CHECK_EQ(mock_handoff(&cloud, &offer, CLOUD_QUERY, NULL, &decision, grant), -LINUX_ESTALE);
+        CHECK(!grant[0]);
+    }
+    kernel_cloudfs_destroy(&src);
+    kernel_cloudfs_destroy(&dst);
+    mock_cloud_free(&cloud);
+}
+
 int main(void) {
+    test_handoff(0);
+    test_handoff(1);
     test_tenant_salt_isolation();
     test_commit_crash_and_conflict_fork();
     test_rsync_resumable_and_backpressure();

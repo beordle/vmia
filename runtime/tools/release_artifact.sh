@@ -57,6 +57,10 @@ case "$target" in
         ;;
 esac
 
+if [ "$target" != wasm ]; then
+    cp "$tools/handoff.py" "$stage/"
+fi
+
 # Published bundles point to their tag. Preflight and dry-run labels can use the build commit.
 doc_ref=$commit
 if [ "$(git -C "$root" rev-parse --quiet --verify "refs/tags/$version^{commit}")" = "$commit" ]; then
@@ -85,16 +89,25 @@ sed -e "s|](tests/|]($source_docs/tests/|g" -e "s|](\.github/|]($source_docs/.gi
                 '' '```sh' './vmia --version' './vmia run --root /path/to/rootfs:ro /bin/busybox uname -m' '```'
             ;;
         windows-*)
-            printf '%s\n' 'This preview archive is checked for contents and build metadata. Use a trusted Alpine root filesystem for the guest architecture. In PowerShell, run the following commands from the extracted directory.' \
-                '' '```powershell'
-            printf '.\\%s --version\n' "$exe"
-            printf '.\\%s run --root "C:\\path\\to\\rootfs:ro" /bin/busybox uname -m\n' "$exe"
-            printf '%s\n' '```'
+            if [ "$target" = windows-aarch64 ]; then
+                printf '%s\n\n' 'ARM64 preview. Cross-compiled only. Native testing covers x64.'
+            fi
+            printf 'Extract the ZIP and double-click `%s` to open a Linux shell. The first launch needs internet access to download and verify Alpine.\n\n' "$exe"
+            printf '%s\n' 'In the Linux shell, try the following commands.' '' '```sh' \
+                'cat /etc/alpine-release' 'echo hello > /root/note' 'exit' '```' ''
+            printf '%s\n' 'Open PowerShell in the extracted folder to read the saved file or start another shell.' '' '```powershell'
+            printf '.\\%s shell -- cat /root/note\n.\\%s shell\n' "$exe" "$exe"
+            printf '%s\n' '```' '' 'Your home and packages persist under `%LOCALAPPDATA%\VMIA`. Use Tab to complete a filename, Up to recall a command, Ctrl+C to interrupt a foreground command and Ctrl+D at an empty prompt to leave.' \
+                '' 'Setup shows download progress and retries temporary connection failures twice. In the Linux shell, run `apk add vim nano` to install both editors. BusyBox includes `top`. Press `q` to exit Top.' \
+                '' 'If setup fails, run the last command in PowerShell to see the error. Check internet access and write permissions, then retry.'
             ;;
         wasm)
             printf '%s\n' 'This preview archive contains `vmia.wasm` and `vmia-mt.wasm` for a browser or Node.js embedder. Both modules support x86-64 and AArch64 guests. Use the cookbook for the browser runner and a trusted root filesystem.'
             ;;
     esac
+    if [ "$target" != wasm ]; then
+        printf '\n%s\n' 'For controlled transfers of a pinned pack and its private writable upper, see [handoff.py](handoff.py) and the cookbook. The optional controller uses Python 3 with SQLite.'
+    fi
     printf '\n%s\n\n' 'Use trusted programs, root filesystems, and snapshots. See the [security policy](SECURITY.md) for the trust model.'
     printf '%s\n\n' 'Check the archive against `SHA256SUMS.txt` from the same release. [BUILD-INFO](BUILD-INFO) records the version and commit.'
     printf '%s\n' '## Documentation' '' '- [Alpha release support](RELEASE_SUPPORT.md)' '- [Third-party notices](THIRD_PARTY_NOTICES.md)'

@@ -7,10 +7,16 @@
 #include "audio.h"
 #include "audio_devices.h"
 #include "control.h"
+#include "handoff.h"
+#include "terminal.h"
+#include "shell_storage.h"
 #include "broker.h"
 #include "dir_fs.h"
+#include "core/task/cred.h"
 #include "fork.h"
 #include "snapshot.h"
+#include "snapshot_lazy.h"
+#include "core/snapshot/preflight.h"
 #include "host/win32/postcopy_tcp.h"
 #include "core/snapshot/http_source.h"
 #include "core/linux_errno.h"
@@ -19,15 +25,18 @@
 #include "../../core/net/egress.h"
 
 #include <limits.h>
+#include <locale.h>
 #include <objbase.h>
 #include <sddl.h>
 #include <userenv.h>
 
 #include <stdarg.h>
 #include <stdio.h>
+#include "core/task/clock.h"
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "desktop_api.h"
 
 enum { ARGUMENT_LIMIT = 32767 };
 
@@ -44,6 +53,8 @@ typedef enum { SANDBOX_APPCONTAINER, SANDBOX_NONE } SandboxMode;
 typedef struct {
     WindowsWorkerOptions worker;
     SandboxMode sandbox;
+    WindowsShellStorage storage[2];
+    unsigned storage_count;
     int network; // the AppContainer's network capabilities: unless the egress setting is deny and no port is published
     int audio;
     int audio_stats; // --debug shadow-stats: host audio reports its counters too
@@ -225,13 +236,17 @@ static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launc
         WinCapabilityInternetClientServerSid, WinCapabilityPrivateNetworkClientServerSid,
     };
     DWORD sid_storage[2][(SECURITY_MAX_SID_SIZE + sizeof(DWORD) - 1) / sizeof(DWORD)];
-    SID_AND_ATTRIBUTES capabilities[2];
+    SID_AND_ATTRIBUTES capabilities[4];
     if (sid && launch && launch->network) {
         for (size_t i = 0; i < 2 && !error; ++i) {
             DWORD size = sizeof(sid_storage[i]);
             if (!CreateWellKnownSid(network_types[i], NULL, sid_storage[i], &size)) error = GetLastError();
             capabilities[security.CapabilityCount++] = (SID_AND_ATTRIBUTES){sid_storage[i], SE_GROUP_ENABLED};
         }
+    }
+    if (sid && launch) {
+        for (unsigned i = 0; i < launch->storage_count; ++i)
+            capabilities[security.CapabilityCount++] = (SID_AND_ATTRIBUTES){(PSID)launch->storage[i].sid, SE_GROUP_ENABLED};
     }
     if (security.CapabilityCount) security.Capabilities = capabilities;
     SIZE_T bytes = 0;
@@ -254,9 +269,22 @@ static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launc
                                    allowed, count * sizeof(*allowed), NULL, NULL))
         error = GetLastError();
     PROCESS_INFORMATION child;
-    // Everything the worker needs is in its options: its Windows environment is empty. It starts
-    // once it is a member of the instance.
-    wchar_t environment[2] = {0, 0};
+    // The AppContainer runtime needs its profile paths during CreateProcessW.
+    // Supply only those paths and SystemRoot, never the launcher's environment.
+    wchar_t environment[4 * MAX_PATH + 128] = {0};
+    if (!error && sid) {
+        wchar_t windows[MAX_PATH];
+        UINT length = GetWindowsDirectoryW(windows, MAX_PATH);
+        if (!length) error = GetLastError();
+        else if (length >= MAX_PATH) error = ERROR_BUFFER_OVERFLOW;
+        else {
+            size_t capacity = sizeof(environment) / sizeof(environment[0]);
+            int used = swprintf(environment, capacity,
+                                L"LOCALAPPDATA=%ls\\AC%lcSystemRoot=%ls%lcTEMP=%ls\\AC\\Temp%lcTMP=%ls\\AC\\Temp",
+                                folder, 0, windows, 0, folder, 0, folder);
+            if (used < 0 || (size_t)used + 2 > capacity) error = ERROR_BUFFER_OVERFLOW;
+        }
+    }
     if (!error && !CreateProcessW(program, command->value, NULL, NULL, count != 0,
                                   EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
                                   environment, folder, &startup.StartupInfo, &child))
@@ -311,6 +339,9 @@ static int wait_worker(HANDLE process) {
     DWORD code = 125;
     if (WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0 || !GetExitCodeProcess(process, &code))
         code = report("wait for worker", GetLastError());
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff worker-exit %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     return (int)code;
 }
 
@@ -376,8 +407,24 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         // The broker makes every proxied connection with the setting's credentials; the worker
         // routes by the setting and keeps none.
         if (worker.start.egress) kernel_egress_strip_credentials((char *)worker.start.egress);
+        if (kernel_identity_setup(worker.start.user, worker.start.allow_setuid ? "1" : NULL))
+            return report("invalid mount identity", ERROR_INVALID_PARAMETER);
+        for (unsigned i = 0; i < worker.mount_count; ++i) {
+            const WindowsWorkerMount *mount = &worker.mounts[i];
+            if (!mount->brokered) continue;
+            error = windows_broker_mount(i, mount->root, mount->read_only);
+            if (error) return report("register broker mount", error);
+        }
         worker.instance = windows_broker_section();
         worker.broker = windows_broker_name();
+    }
+    // Even a single standby worker needs the session barrier: all restored
+    // threads must stay parked until the launcher receives the grant.
+    int standby = worker.start.standby;
+    worker.start.standby = false;
+    if (standby && !grouped) {
+        session = (SnapshotSession){.members = 1};
+        grouped = 1;
     }
     if (!grouped) {
         HANDLE child;
@@ -410,6 +457,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         if (!status) status = wait_restorer(children[i], &checkpoint->member[i]);
         if (worker.start.trace) fprintf(stderr, "vmia: session member %u preparation status %d\n", i, status);
     }
+    if (!status && standby && handoff_exchange("READY\n", 6, 'G')) status = 125;
     if (!status) {
         for (unsigned i = 0; i < SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
             windows_broker_drop_lease((int64_t)checkpoint->descriptions[i].handle);
@@ -433,6 +481,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
 }
 
 static int run_sandbox(const Launch *launch, const wchar_t *probe) {
+    if (!windows_ole32()) return report("load COM for AppContainer", ERROR_MOD_NOT_FOUND);
     wchar_t profile[80];
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
@@ -449,7 +498,7 @@ static int run_sandbox(const Launch *launch, const wchar_t *probe) {
         result = launch_worker(sid, folder, path, launch, probe);
         DeleteFileW(path);
     }
-    CoTaskMemFree(folder);
+    windows_ole32()->CoTaskMemFree(folder);
     FreeSid(sid);
     DeleteAppContainerProfile(profile);
     return result;
@@ -481,12 +530,12 @@ static int fail(const char *format, ...) {
 }
 
 static void close_handle(HANDLE handle) {
-    if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
 }
 
 // A host file or directory the worker inherits, by its UTF-8 path. INVALID_HANDLE_VALUE, with the
 // Windows error as GetLastError gives it.
-static HANDLE open_host(const char *path, int directory) {
+static HANDLE open_host(const char *path, int directory, WindowsShellStorage *storage, int brokered) {
     wchar_t *wide = windows_wide_from_utf8(path);
     if (!wide) {
         SetLastError(ERROR_NO_UNICODE_TRANSLATION);
@@ -494,13 +543,24 @@ static HANDLE open_host(const char *path, int directory) {
     }
     SECURITY_ATTRIBUTES security = {.nLength = sizeof(security), .bInheritHandle = TRUE};
     // A directory for host/win32/dir_fs.h.
+    DWORD attributes = FILE_FLAG_BACKUP_SEMANTICS;
+    if (storage || brokered) attributes |= FILE_FLAG_OPEN_REPARSE_POINT;
     HANDLE handle = directory
-                        ? CreateFileW(wide, WINDOWS_DIR_FS_ROOT_ACCESS,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security, OPEN_EXISTING,
-                                      FILE_FLAG_BACKUP_SEMANTICS, NULL)
+                        ? CreateFileW(wide, WINDOWS_DIR_FS_ROOT_ACCESS | (storage ? READ_CONTROL | WRITE_DAC : 0),
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      storage ? NULL : &security, OPEN_EXISTING, attributes, NULL)
                         : CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ, &security, OPEN_EXISTING,
                                       FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD error = GetLastError();
+    if (storage && handle != INVALID_HANDLE_VALUE) {
+        // The inheritable copy has only the rights of a normal mount, never WRITE_DAC.
+        HANDLE inherited = INVALID_HANDLE_VALUE;
+        error = windows_shell_storage(handle, storage);
+        if (!error && !DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &inherited,
+                                       WINDOWS_DIR_FS_ROOT_ACCESS, TRUE, 0)) error = GetLastError();
+        CloseHandle(handle);
+        handle = error ? INVALID_HANDLE_VALUE : inherited;
+    }
     free(wide);
     SetLastError(error);
     return handle;
@@ -537,32 +597,36 @@ static void close_request(Request *request) {
 // The caller's environment as "NAME=VALUE" strings in UTF-8, ended by NULL: without the entries
 // whose names start with "=" (the current directories of the Windows drives), and without those
 // that have no UTF-8 form. NULL when memory runs out.
-static char **caller_environment(void) {
+// Windows consoles normally supply no TERM. Our interactive bridge enables
+// VT sequences. Supply that capability only for a PTY, before explicit -e.
+static char **caller_environment(bool tty) {
     wchar_t *block = GetEnvironmentStringsW();
     if (!block) return NULL;
     size_t count = 0;
     for (const wchar_t *entry = block; *entry; entry += wcslen(entry) + 1) ++count;
-    char **environment = calloc(count + 1, sizeof(*environment));
+    char **environment = calloc(count + 1 + tty, sizeof(*environment));
     size_t used = 0;
-    for (const wchar_t *entry = block; environment && *entry; entry += wcslen(entry) + 1)
-        if (entry[0] != L'=' && (environment[used] = windows_utf8_from_wide(entry))) ++used;
+    for (const wchar_t *entry = block; environment && *entry; entry += wcslen(entry) + 1) {
+        if (entry[0] == L'=' || !(environment[used] = windows_utf8_from_wide(entry))) continue;
+        if (!strncmp(environment[used], "TERM=", 5)) tty = false;
+        ++used;
+    }
+    if (environment && tty) environment[used] = windows_utf8_from_wide(L"TERM=xterm-256color");
     FreeEnvironmentStringsW(block);
     return environment;
 }
 
-// A host directory in the guest (--root, -v): the launcher opens it, with the caller's access, and
-// the worker inherits the handle. Windows still checks each file the worker opens below it against
-// the AppContainer's token, so a sandboxed worker also needs the directory to grant its
-// AppContainer access, which the launcher does not do yet. An immutable one is read-only, and its
-// names and stats are kept in the worker (core/fs/indexfs.h).
-static int add_mount(WindowsWorkerOptions *worker, const RunMount *mount) {
+// Only automatic shell storage gets a capability. The broker handles path
+// operations on explicit AppContainer mounts. The worker keeps the directory
+// handle for listings, path descriptions and passing the mount on to children.
+static int add_mount(WindowsWorkerOptions *worker, const RunMount *mount, WindowsShellStorage *storage, int brokered) {
     if (worker->mount_count == WINDOWS_WORKER_MOUNTS)
         return fail("an instance takes at most %d host directories", (int)WINDOWS_WORKER_MOUNTS);
-    HANDLE root = open_host(mount->host, 1);
+    HANDLE root = open_host(mount->host, 1, storage, brokered);
     if (root == INVALID_HANDLE_VALUE) return fail("cannot open the directory %s (0x%lx)", mount->host, GetLastError());
     worker->mounts[worker->mount_count++] = (WindowsWorkerMount){
         .guest_path = mount->guest, .root = root, .read_only = mount->read_only || mount->immutable,
-        .immutable = mount->immutable};
+        .immutable = mount->immutable, .brokered = brokered};
     return 0;
 }
 
@@ -570,20 +634,20 @@ static int add_mount(WindowsWorkerOptions *worker, const RunMount *mount) {
 // directory, handed to the worker as the host directory at "/"; a rootfs pack; or, for the image
 // `scratch` and a restore that names no root, nothing. --upper's directory takes what the guest
 // changes of either of the first two.
-static int set_root(WindowsWorkerOptions *worker, const RunSpec *spec) {
+static int set_root(WindowsWorkerOptions *worker, const RunSpec *spec, WindowsShellStorage *storage) {
     if (run_spec_empty_root(spec)) return 0;
     const RunMount *root = &spec->root;
     if (spec->root_kind == RUN_ROOT_DIRECTORY) {
-        if (add_mount(worker, root)) return -1;
+        if (add_mount(worker, root, NULL, 0)) return -1;
     } else if (!strncmp(root->host, "http://", 7) || !strncmp(root->host, "https://", 8)) {
         worker->start.root_url = root->host;
         worker->rootfs_writable = !root->read_only;
-    } else if ((worker->rootfs = open_host(root->host, 0)) == INVALID_HANDLE_VALUE) {
+    } else if ((worker->rootfs = open_host(root->host, 0, NULL, 0)) == INVALID_HANDLE_VALUE) {
         return fail("cannot open the rootfs pack %s (0x%lx)", root->host, GetLastError());
     } else {
         worker->rootfs_writable = !root->read_only;
     }
-    if (spec->upper && (worker->rootfs_upper = open_host(spec->upper, 1)) == INVALID_HANDLE_VALUE)
+    if (spec->upper && (worker->rootfs_upper = open_host(spec->upper, 1, storage, 0)) == INVALID_HANDLE_VALUE)
         return fail("cannot open the upper directory %s (0x%lx)", spec->upper, GetLastError());
     return 0;
 }
@@ -596,7 +660,7 @@ static int set_dns(Request *request, const char *setting) {
         request->launch.worker.start.dns = setting;
         return 0;
     }
-    HANDLE file = open_host(path, 0);
+    HANDLE file = open_host(path, 0, NULL, 0);
     if (file == INVALID_HANDLE_VALUE) return fail("--dns: cannot open the rules file %s (0x%lx)", path, GetLastError());
     DWORD read = 0, error = ERROR_SUCCESS;
     if (!(request->dns = malloc(KERNEL_DNS_RULES_FILE_MAX + 2))) error = ERROR_NOT_ENOUGH_MEMORY;
@@ -663,8 +727,20 @@ static int read_spec(const RunSpec *spec, Request *request) {
     launch->audio = spec->audio;
     launch->audio_stats = debug_option("shadow-stats") != NULL;
 
-    int error = set_root(worker, spec);
-    for (size_t index = 0; !error && index < spec->mount_count; ++index) error = add_mount(worker, &spec->mounts[index]);
+    int sandboxed = launch->sandbox == SANDBOX_APPCONTAINER;
+    WindowsShellStorage *upper = spec->managed_upper && sandboxed ? &launch->storage[launch->storage_count++] : NULL;
+    int error = set_root(worker, spec, upper);
+    for (size_t index = 0; !error && index < spec->mount_count; ++index) {
+        const RunMount *mount = &spec->mounts[index];
+        WindowsShellStorage *home = NULL;
+        int managed = spec->managed_home && !strcmp(mount->guest, "/root");
+        if (managed && sandboxed) {
+            if (launch->storage_count >= 2) return fail("duplicate managed home directory");
+            home = &launch->storage[launch->storage_count++];
+        }
+        error = add_mount(worker, mount, home, sandboxed && !home);
+        if (!error) worker->mounts[worker->mount_count - 1].project = !managed;
+    }
     if (!error) error = set_serials(launch, spec);
     if (!error) error = set_egress(request, spec->egress, spec->publish.count != 0);
     if (!error && spec->dns) error = set_dns(request, spec->dns);
@@ -678,24 +754,53 @@ static int read_spec(const RunSpec *spec, Request *request) {
             return fail("--audio needs the instance's own /tmp, which %s is in the place of", mount);
     }
 
+    const char *digest = spec->standby;
+    char cut[65];
+    if (spec->handoff) {
+        // open_host grants FILE_SHARE_READ only. Pass this same handle and its
+        // digest to every worker. No snapshot path is opened before PINNED.
+        if (GetFileType(worker->rootfs) != FILE_TYPE_DISK) return fail("handoff: expected local pack");
+        worker->start.pinned_pack = true;
+        if (spec->restore) {
+            SnapshotSource target;
+            Win32SnapshotFileSource file;
+            if (win32_snapshot_source_file_init(&target, &file, worker->rootfs) ||
+                snapshot_pack_digest(&target, worker->pack_hash))
+                return fail("handoff: cannot hash pinned root pack");
+            if (digest && !strcmp(digest, "-")) {
+                if (handoff_wait_cut(worker->pack_hash, cut)) return fail("handoff: missing standby snapshot digest");
+                digest = cut;
+            }
+        }
+    }
     if (spec->restore) {
         // The snapshot has the program, its arguments, its environment and its CPU.
         worker->start.restore = true;
         worker->start.restore_lazy = spec->restore_lazy;
+        worker->start.standby = spec->standby != NULL;
         worker->start.cpu = NULL;
         if (strncmp(spec->restore, "http://", 7) == 0 || strncmp(spec->restore, "https://", 8) == 0 ||
             strncmp(spec->restore, "tcp://", 6) == 0) {
             worker->start.restore_url = spec->restore;
             worker->snapshot = INVALID_HANDLE_VALUE;
-        } else if ((worker->snapshot = open_host(spec->restore, 0)) == INVALID_HANDLE_VALUE) {
+        } else if ((worker->snapshot = open_host(spec->restore, 0, NULL, 0)) == INVALID_HANDLE_VALUE) {
             return fail("cannot open the snapshot %s (0x%lx)", spec->restore, GetLastError());
         }
     } else {
-        if (!(request->caller = caller_environment()) ||
+        if (!(request->caller = caller_environment(spec->tty)) ||
             run_spec_environment(spec, request->caller, &request->environment))
             return fail("out of memory");
         worker->start.argv = spec->argv;
         worker->start.env = request->environment;
+    }
+    if (spec->handoff && spec->restore) {
+        SnapshotSource src;
+        Win32SnapshotFileSource file;
+        if (GetFileType(worker->snapshot) != FILE_TYPE_DISK ||
+            win32_snapshot_source_file_init(&src, &file, worker->snapshot))
+            return fail("handoff: cannot pin local snapshot");
+        const char *why = snapshot_handoff_check(&src, worker->pack_hash, spec->root.read_only, digest);
+        if (why) return fail("handoff: %s", why);
     }
     if (spec->name) {
         char message[CONTROL_MESSAGE_BYTES];
@@ -817,6 +922,36 @@ static int start_detached(const RunSpec *spec) {
     return status;
 }
 
+// The guest PTY handles echo, line editing and signals. Change only real console
+// streams, in the caller, so a worker failure still restores the original modes.
+typedef struct {
+    HANDLE input, output;
+    DWORD in_mode, out_mode;
+    UINT in_cp, out_cp;
+} ConsoleMode;
+
+static void enter_console(ConsoleMode *saved, HANDLE input, HANDLE output, bool interactive) {
+    if (GetConsoleMode(output, &saved->out_mode)) {
+        saved->out_cp = GetConsoleOutputCP();
+        if (saved->out_cp) SetConsoleOutputCP(CP_UTF8);
+        DWORD mode = saved->out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        if (SetConsoleMode(output, mode)) saved->output = output;
+    }
+    if (interactive && GetConsoleMode(input, &saved->in_mode)) {
+        saved->in_cp = GetConsoleCP();
+        if (saved->in_cp) SetConsoleCP(CP_UTF8);
+        DWORD mode = saved->in_mode & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
+        if (SetConsoleMode(input, mode | ENABLE_VIRTUAL_TERMINAL_INPUT)) saved->input = input;
+    }
+}
+
+static void leave_console(const ConsoleMode *saved) {
+    if (saved->input) SetConsoleMode(saved->input, saved->in_mode);
+    if (saved->output) SetConsoleMode(saved->output, saved->out_mode);
+    if (saved->in_cp) SetConsoleCP(saved->in_cp);
+    if (saved->out_cp) SetConsoleOutputCP(saved->out_cp);
+}
+
 int instance_run(const RunSpec *spec) {
     if (spec->engine && strcmp(spec->engine, "hv") == 0) {
         fputs("vmia: --engine hv is only supported on macOS Apple Silicon\n", stderr);
@@ -830,6 +965,9 @@ int instance_run(const RunSpec *spec) {
         !DuplicateHandle(GetCurrentProcess(), detached.ready, GetCurrentProcess(), &request.launch.worker.ready, 0, TRUE,
                          DUPLICATE_SAME_ACCESS))
         result = report("-d: hand the worker its pipe", GetLastError());
+    ConsoleMode console = {0};
+    if (!result && spec->tty)
+        enter_console(&console, GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE), spec->interactive);
     if (!result) request.launch.worker.start.ready = request.launch.worker.ready != INVALID_HANDLE_VALUE;
 #ifdef ELF_RUNTIME_ENGINE_TEST
     if (!result) result = run_unsandboxed(&request.launch);
@@ -843,6 +981,7 @@ int instance_run(const RunSpec *spec) {
         result = run_sandbox(&request.launch, NULL);
     }
 #endif
+    leave_console(&console);
     close_request(&request);
     return result;
 }
@@ -861,7 +1000,7 @@ int instance_list(const char *state_dir, void (*each)(void *context, const Insta
 // (windows_control_exec). The environment is made here, from the caller's in UTF-8, as
 // instance_run makes the first process's.
 int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) {
-    char **caller = caller_environment();
+    char **caller = caller_environment(spec->tty);
     RunStrings environment = {0};
     if (!caller || run_spec_environment(spec, caller, &environment)) {
         for (char **entry = caller; entry && *entry; ++entry) free(*entry);
@@ -905,37 +1044,26 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
         return fail("exec: cannot open NUL (0x%lx)", GetLastError());
     }
     HANDLE stdout_h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD saved_in_mode = 0, saved_out_mode = 0;
-    UINT saved_in_cp = 0, saved_out_cp = 0;
-    int restore_in = 0, restore_out = 0, restore_cp = 0;
-    if (spec->tty) {
-        saved_in_cp = GetConsoleCP();
-        saved_out_cp = GetConsoleOutputCP();
-        if (saved_in_cp || saved_out_cp) {
-            SetConsoleCP(CP_UTF8);
-            SetConsoleOutputCP(CP_UTF8);
-            restore_cp = 1;
-        }
-        if (GetConsoleMode(stdout_h, &saved_out_mode)) {
-            if (SetConsoleMode(stdout_h, saved_out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) restore_out = 1;
-        }
-        if (spec->interactive && GetConsoleMode(input, &saved_in_mode)) {
-            DWORD raw_mode = (saved_in_mode & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT)) |
-                             ENABLE_VIRTUAL_TERMINAL_INPUT;
-            if (SetConsoleMode(input, raw_mode)) restore_in = 1;
-        }
-    }
+    ConsoleMode console = {0};
+    if (spec->tty) enter_console(&console, input, stdout_h, spec->interactive);
     HANDLE streams[3] = {input, stdout_h, GetStdHandle(STD_ERROR_HANDLE)};
     char message[CONTROL_MESSAGE_BYTES + 64];
     int32_t status = 0;
-    int result = windows_control_exec_request(state_dir, name, request, size, streams, &status, message, sizeof(message));
-    if (restore_in) SetConsoleMode(input, saved_in_mode);
-    if (restore_out) SetConsoleMode(stdout_h, saved_out_mode);
-    if (restore_cp) {
-        if (saved_in_cp) SetConsoleCP(saved_in_cp);
-        if (saved_out_cp) SetConsoleOutputCP(saved_out_cp);
+    WindowsTerminal terminal = {0};
+    DWORD terminal_error = spec->tty ? windows_terminal_start(&terminal, streams) : ERROR_SUCCESS;
+    if (terminal_error) {
+        leave_console(&console);
+        free(request);
+        return report("start exec terminal", terminal_error);
     }
-    if (!spec->interactive) CloseHandle(input);
+    int result = windows_control_exec_request(state_dir, name, request, size, streams, &status, message, sizeof(message));
+    if (spec->tty) {
+        CloseHandle(streams[0]);
+        CloseHandle(streams[1]);
+        windows_terminal_finish(&terminal);
+    }
+    leave_console(&console);
+    if (!take_stdin) CloseHandle(input);
     free(request);
     if (result == CONTROL_OK) return kernel_control_shell_status(status);
     return fail("%s", message);
@@ -976,6 +1104,16 @@ static void utf8_variable(const wchar_t *name, const char *narrow) {
     free(value);
 }
 
+// With Explorer there is no parent shell to keep a failed first launch visible.
+// Never read a redirected stream, or pause a command started in another shell.
+static bool own_console(void) {
+    DWORD mode, pid;
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) &&
+           GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode) &&
+           GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode) &&
+           GetConsoleProcessList(&pid, 1) == 1 && pid == GetCurrentProcessId();
+}
+
 int wmain(int argc, wchar_t **argv) {
     // A worker of an instance, which only this file starts.
     if (argc >= 2 && !wcscmp(argv[1], L"--fork")) return fork_worker(argc, argv);
@@ -1004,6 +1142,22 @@ int wmain(int argc, wchar_t **argv) {
             return 2;
         }
     if (!words) return report("read the command line", ERROR_NOT_ENOUGH_MEMORY);
+    // The CLI uses UTF-8 paths, including for the CRT calls that reopen a
+    // verified download and remove it. Console code pages only affect the TTY.
+    setlocale(LC_CTYPE, ".UTF8");
     utf8_variable(L"VMIA_HOME", "VMIA_HOME");
-    return main(argc, words);
+    if (argc != 1 || !own_console()) return main(argc, words);
+
+    UINT cp = GetConsoleOutputCP();
+    if (cp) SetConsoleOutputCP(CP_UTF8);
+    fputs("VMIA Linux shell   |   Tab completes paths   |   Type exit to close\n", stderr);
+    int status = main(argc, words);
+    if (status == INSTANCE_FAILED) {
+        fputs("\nRun vmia.exe shell from PowerShell to retry. Press Enter to close.\n", stderr);
+        wchar_t line[64];
+        DWORD count;
+        ReadConsoleW(GetStdHandle(STD_INPUT_HANDLE), line, 64, &count, NULL);
+    }
+    if (cp) SetConsoleOutputCP(cp);
+    return status;
 }

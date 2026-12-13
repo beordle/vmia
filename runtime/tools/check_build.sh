@@ -22,7 +22,8 @@
 #    core/, abi/, arch/ and engine/, every compilation unit in sources.txt, no committed
 #    executables), and core/ compiles with the host C compiler (Linux)
 # B  core/, display/, arch/aarch64/, the aarch64 engine and host/darwin/ compile for aarch64-macos (zig)
-# C  Windows x64 worker links (zig)
+# C  Windows x64 worker and the ConPTY acceptance driver link (zig). The native self-hosted
+#    release preflight runs the driver against the extracted ZIP on Windows.
 # D  Windows ARM64 worker links (zig)
 # G  macOS's vmia links, AArch64 and x86-64 for Rosetta, each also its instances' worker (zig;
 #    unsigned, catches missing symbols but those of the frameworks zig has no SDK for); the iOS
@@ -207,6 +208,7 @@ runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/aot/*                VX
 runtime/engine/*                    CLR
 runtime/host/linux/leak_check.*     ALK
+runtime/host/common/handoff.h       ABEGLRW
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/hv_aarch64*      BGI
@@ -258,6 +260,7 @@ tests/android/test_cold_boot.py     I
 tests/android/*                     L
 tests/cli/*                         E
 tests/arch/*                        X
+tests/release/windows_*             C
 tests/windows/*                     WS
 tests/linux/inet_local.c            ILK
 tests/linux/net.c                   LN
@@ -268,6 +271,13 @@ tests/linux/known_failures.sh       LS
 tests/linux/*                       LK
 tests/leak/*                        K
 tests/net/*                         LN
+tests/matrix/managed_handoff.py     L
+tests/matrix/handoff_soak.py        L
+tests/matrix/handoff_bytes*.py      L
+tests/matrix/crash_after_commit.py  L
+tests/matrix/live_*                L
+tests/matrix/counter*               L
+runtime/tools/handoff.py            L
 tests/migrate/hosts.sh              L
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
@@ -566,11 +576,13 @@ EOF
 
 check_C() {
     need_zig C || return 0
-    if sh "$runtime/tools/build_windows.sh" "$out/C" --zig "$zig" >"$out/C.log" 2>&1; then
+    if sh "$runtime/tools/build_windows.sh" "$out/C" --zig "$zig" >"$out/C.log" 2>&1 &&
+        "$zig" cc -target x86_64-windows-gnu -std=c11 -O2 -Wall -Wextra -Werror \
+            "$runtime/../tests/release/windows_terminal.c" -o "$out/C/terminal.exe" >>"$out/C.log" 2>&1; then
         pass C
     else
         sed 's/^/    /' "$out/C.log" | tail -n 30
-        fail C "Windows x64 worker"
+        fail C "Windows x64 worker and ConPTY driver"
     fi
 }
 
@@ -655,6 +667,16 @@ check_L() {
                  sh "$runtime/../tests/migrate/hosts.sh" restore "$out/L/vmia" "$out/L/hosts"; } >"$out/L.hosts.log" 2>&1; then
             sed 's/^/    /' "$out/L.hosts.log" | tail -n 40
             fail L "migration between hosts, by hand (tests/migrate/hosts.sh)"
+        elif ! { mkdir -p "$out/L/managed/usr/bin" &&
+                 "$zig" cc -target x86_64-linux-musl -O2 -fPIE -static -pie -Wl,-z,max-page-size=4096 \
+                     "$runtime/../tests/matrix/counter.c" -o "$out/L/managed/usr/bin/counter" &&
+                 python3 "$runtime/tools/pack_rootfs.py" "$out/L/managed" "$out/L/managed.pack" &&
+                 python3 -B "$runtime/../tests/matrix/handoff_bytes_test.py" "$out/L/managed.pack" &&
+                 python3 "$runtime/../tests/matrix/managed_handoff.py" "$out/L/vmia" "$out/L/managed.pack" &&
+                 python3 "$runtime/../tests/matrix/handoff_soak.py" "$out/L/vmia" "$out/L/managed.pack" --rounds 2; } \
+                 >"$out/L.managed.log" 2>&1; then
+            tail -n 40 "$out/L.managed.log"
+            fail L "managed snapshot handoff"
         elif [ -z "${VMIA_TEST_ROOTFS:-}" ]; then
             echo "    vdebug: skipped (no VMIA_TEST_ROOTFS)"
             pass L

@@ -13,6 +13,8 @@
 // the source.
 
 #include "imagefs.h"
+#include "core/fd/shared_status.h"
+#include "core/instance/instance.h"
 #include "kernfs.h"
 #include "../abi_wire.h"
 #include "core/fs/dcache.h"
@@ -52,8 +54,7 @@ typedef struct {
     const KernelImageFs *fs;
     Entry entry;
     KernelMutex lock;
-    int64_t position; // a byte offset
-    unsigned open_flags;
+    KernelSharedStatus status;
 } ImageFile;
 
 static uint64_t le64(const unsigned char *bytes) {
@@ -237,29 +238,49 @@ static int64_t file_read(void *object, void *buffer, size_t length, unsigned ope
     (void)open_flags;
     ImageFile *file = object;
     kernel_mutex_lock(&file->lock);
-    int64_t count = file_pread(object, buffer, length, file->position);
-    if (count > 0) file->position += count;
+    KernelDescriptionStatus *shared = file->status.status;
+    if (!shared) {
+        int64_t count = file_pread(object, buffer, length, (int64_t)file->status.position);
+        if (count > 0) file->status.position += (uint64_t)count;
+        kernel_mutex_unlock(&file->lock);
+        return count;
+    }
     kernel_mutex_unlock(&file->lock);
-    return count;
+    // Only memory-backed packs are promoted. Reserve exactly the available bytes with
+    // one atomic operation shared with lseek. No fallible I/O or process lock follows.
+    Record record = record_at(file->fs, file->entry.index);
+    uint64_t pos = atomic_load(&shared->position);
+    size_t n;
+    do {
+        if (pos >= record.length || !length) return 0;
+        n = record.length - pos < length ? (size_t)(record.length - pos) : length;
+    } while (!atomic_compare_exchange_weak(&shared->position, &pos, pos + n));
+    memcpy(buffer, file->fs->source.bytes + record.offset + pos, n);
+    return (int64_t)n;
 }
 
 static int64_t file_lseek(void *object, int64_t offset, int whence) {
     ImageFile *file = object;
     if (whence < 0 || whence > KERNEL_SEEK_HOLE) return -LINUX_EINVAL;
+    int64_t size = (int64_t)record_at(file->fs, file->entry.index).length;
     kernel_mutex_lock(&file->lock);
-    if (whence >= KERNEL_SEEK_DATA) {
-        int64_t found = kernel_seek_data_hole((int64_t)record_at(file->fs, file->entry.index).length, offset, whence);
-        if (found >= 0) file->position = found;
-        kernel_mutex_unlock(&file->lock);
-        return found;
-    }
-    int64_t base = whence == 0 ? 0 : whence == 1 ? file->position
-                                                 : (int64_t)record_at(file->fs, file->entry.index).length;
+    KernelDescriptionStatus *shared = file->status.status;
+    uint64_t pos = kernel_shared_status_position(&file->status);
     int64_t next;
-    int valid = !__builtin_add_overflow(base, offset, &next) && next >= 0;
-    if (valid) file->position = next;
+    do {
+        if (whence >= KERNEL_SEEK_DATA) next = kernel_seek_data_hole(size, offset, whence);
+        else {
+            int64_t base = whence == 0 ? 0 : whence == 1 ? (int64_t)pos : size;
+            if (__builtin_add_overflow(base, offset, &next) || next < 0) next = -LINUX_EINVAL;
+        }
+        if (next < 0) break;
+        if (!shared) {
+            file->status.position = (uint64_t)next;
+            break;
+        }
+    } while (!atomic_compare_exchange_weak(&shared->position, &pos, (uint64_t)next));
     kernel_mutex_unlock(&file->lock);
-    return valid ? next : -LINUX_EINVAL;
+    return next;
 }
 
 static int file_stat(void *object, KernelStat *out) {
@@ -279,11 +300,14 @@ static int file_statfs(void *object, KernelStatfs *out) {
     return 0;
 }
 
-static int file_get_flags(void *object) { return (int)((ImageFile *)object)->open_flags; }
+static int file_get_flags(void *object) {
+    ImageFile *file = object;
+    return (int)kernel_shared_status_flags(&file->status);
+}
 
 static int file_set_flags(void *object, unsigned flags) {
     ImageFile *file = object;
-    file->open_flags = (file->open_flags & ~(unsigned)KOPEN_NONBLOCK) | (flags & KOPEN_NONBLOCK);
+    kernel_shared_status_set_flags(&file->status, KOPEN_NONBLOCK, flags);
     return 0;
 }
 
@@ -311,11 +335,45 @@ static void file_unview(const unsigned char *view, size_t size) { (void)view, (v
 
 static void file_close(void *object) {
     ImageFile *file = object;
+    kernel_shared_status_close(&file->status);
     kernel_mutex_destroy(&file->lock);
     free(file);
 }
 
+static int file_share(void *object, int create, KernelObjectId *id, uint64_t *identity) {
+    ImageFile *file = object;
+    if (!file->fs->source.bytes) return 0;
+    *identity = 0;
+    kernel_mutex_lock(&file->lock);
+    int rc = kernel_shared_status_share(&file->status, file->fs->instance, create, id);
+    kernel_mutex_unlock(&file->lock);
+    return rc;
+}
+
+static void file_created(void *object, GuestFileDescription *wrapper) {
+    kernel_shared_status_created(&((ImageFile *)object)->status, wrapper);
+}
+
+static int file_prepare(void *object, int32_t child, int undo) {
+    ImageFile *file = object;
+    if (!file->fs->source.bytes) return 0;
+    kernel_mutex_lock(&file->lock);
+    int rc = kernel_shared_status_fork_prepare(&file->status, file->fs->instance, child, undo);
+    kernel_mutex_unlock(&file->lock);
+    return rc;
+}
+
+static int file_after_fork(void *object, int child) {
+    if (child) kernel_mutex_init(&((ImageFile *)object)->lock);
+    return 0;
+}
+
 static const KernelFileOps file_ops = {
+    .share = file_share,
+    .description_created = file_created,
+    .fork_prepare = file_prepare,
+    .after_fork = file_after_fork,
+    .remade_by = KERNEL_REMADE_BY_IMAGE,
     .scope = KSCOPE_PROCESS,
     .read = file_read,
     .pread = file_pread,
@@ -329,8 +387,8 @@ static const KernelFileOps file_ops = {
     .view = file_view,
     .unview = file_unview,
     .close = file_close,
-    // The image's bytes never change, the position is under the file's lock, and the flags
-    // change only under the tables alone (F_SETFL).
+    // Immutable bytes. Position changes use the local lock until promotion,
+    // then the shared description's atomic cursor.
     .concurrent = 1,
 };
 
@@ -379,8 +437,8 @@ static int source_open(void *instance, const char *path, uint64_t cookie, const 
     *file = (ImageFile){
         .fs = instance,
         .entry = entry_of(cookie, status->mode),
-        .open_flags = (unsigned)(kflags & (KOPEN_NONBLOCK | KOPEN_PATH)),
     };
+    kernel_shared_status_init(&file->status, (unsigned)(kflags & (KOPEN_NONBLOCK | KOPEN_PATH)), cookie);
     kernel_mutex_init(&file->lock);
     *out = (KernelOpened){.resource = {.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &file_ops}};
     return 0;
@@ -405,6 +463,9 @@ static int source_describe_file(void *instance, const GuestFdResource *resource,
 static int source_snapshot(void *instance, KernelFsSnapshot *out) {
     KernelImageFs *fs = instance;
     strcpy(out->kind, "imagefs");
+    int index_only = !fs->source.bytes && fs->size > (16u << 20) && fs->bytes;
+    out->pack = index_only ? KERNEL_PACK_INDEX :
+                fs->source.bytes && fs->pinned ? KERNEL_PACK_PINNED_SHA256 : KERNEL_PACK_SHA256;
     if (fs->has_snapshot_identity) {
         memcpy(out->identity, fs->snapshot_identity, sizeof(fs->snapshot_identity));
         return 0;
@@ -412,7 +473,7 @@ static int source_snapshot(void *instance, KernelFsSnapshot *out) {
     unsigned char digest[SHA256_DIGEST_BYTES];
     if (fs->source.bytes) {
         sha256(fs->source.bytes, fs->size, digest);
-    } else if (fs->size > (16u << 20) && fs->bytes) {
+    } else if (index_only) {
         // Lazy/streaming large pack (e.g. 1.9 GiB HTTP Range): hash size + in-memory header/index/pool
         // instead of fetching gigabytes of cold payloads.
         uint64_t pool_end = le64(fs->bytes + 16);
@@ -465,6 +526,57 @@ static const KernelIndexSource image_source = {
     .readlink = source_readlink,
     .concurrent = 1, // it only reads the image, which never changes
 };
+
+KernelImageFs *kernel_imagefs_of(const KernelFsOps *ops, void *fs) {
+    if (ops != &kernel_indexfs_ops && ops != &kernel_indexfs_serial_ops) return NULL;
+    KernelIndexFs *index = fs;
+    return index && index->source == &image_source ? index->object : NULL;
+}
+
+int kernel_imagefs_description(const GuestFdResource *resource, uint64_t *record, uint64_t *key) {
+    if (resource->ops != &file_ops) return 0;
+    ImageFile *file = resource->metadata;
+    if (!file->fs->pinned || !is_type(file->entry.mode, MODE_REGULAR)) return 0;
+    *record = cookie_of(file->entry);
+    KernelObjectId id = file->status.id;
+    *key = (uint64_t)id.generation << 32 | id.index;
+    return 1;
+}
+
+static int reopen(KernelImageFs *fs, uint64_t record, const char *path, unsigned flags, GuestFdResource *out) {
+    if (!fs || !fs->source.bytes || (record >> 16) >= fs->count) return -LINUX_ESTALE;
+    size_t index = (size_t)(record >> 16);
+    const char *name = path_at(fs, index);
+    KernelStat stat = {.mode = record_at(fs, index).mode};
+    // An inherited O_PATH descriptor can name the link itself. Pinned
+    // snapshot records of kind IMAGE must always identify regular files.
+    int link = !path && (flags & KOPEN_PATH) && is_type(stat.mode, MODE_LINK);
+    if ((!link && !is_type(stat.mode, MODE_REGULAR)) || strlen(name) != (record & 0xffff) ||
+        (path && strcmp(name, path))) return -LINUX_ESTALE;
+    KernelOpened opened;
+    int error = source_open(fs, name, record, &stat, flags, &opened);
+    if (!error) *out = opened.resource;
+    return error;
+}
+
+int kernel_imagefs_adopt(Instance *instance, KernelObjectId id, GuestFdResource *out) {
+    KernelSharedStatus status;
+    int error = kernel_shared_status_adopt(&status, instance, id);
+    if (error) return error;
+    error = reopen(instance->root_image, kernel_shared_status_identity(&status), NULL,
+                   kernel_shared_status_flags(&status), out);
+    if (!error) ((ImageFile *)out->metadata)->status = status;
+    return error;
+}
+
+int kernel_imagefs_restore(Instance *instance, uint64_t record, const char *path, unsigned flags,
+                           uint64_t offset, GuestFdResource *out) {
+    if (!instance || !instance->root_image || !instance->root_image->pinned || offset > INT64_MAX ||
+        flags & ~(unsigned)(KOPEN_NONBLOCK | KOPEN_PATH)) return -LINUX_EINVAL;
+    int error = reopen(instance->root_image, record, path, flags, out);
+    if (!error) ((ImageFile *)out->metadata)->status.position = offset;
+    return error;
+}
 
 KernelFsNode kernel_imagefs_root(const KernelImageFs *fs) { return kernel_indexfs_root(&fs->index); }
 
@@ -625,7 +737,69 @@ int kernel_imagefs_open(KernelImageFs *fs, const KernelImageSource *source) {
     return error ? refuse(fs, error) : 0;
 }
 
+// A bounded accelerator, never an identity check. Sample across each page for the
+// first probe and compare every byte before emitting a reference. Collisions,
+// allocation failure and unindexed pages simply take the normal snapshot path.
+enum { IMAGE_PAGE = 4096, PAGE_PROBES = 8, MAX_PAGE_SLOTS = 1 << 20 };
+
+static size_t page_hash(const unsigned char *data) {
+    uint64_t h = 0;
+    for (size_t i = 0; i < IMAGE_PAGE; i += 256) {
+        uint64_t word;
+        memcpy(&word, data + i, sizeof(word));
+        h = (h ^ word) * UINT64_C(0x9e3779b97f4a7c15);
+    }
+    return (size_t)(h ^ (h >> 32));
+}
+
+void kernel_imagefs_index_pages(KernelImageFs *fs) {
+    if (!fs->pinned || !fs->source.bytes || fs->page_offsets) return;
+    // A fresh run has no standby preflight. Bind the immutable root while
+    // mounting it, so the first freeze never hashes the entire pack.
+    if (!fs->has_snapshot_identity) {
+        KernelFsSnapshot identity = {0};
+        if (source_snapshot(fs, &identity)) return;
+    }
+    if (fs->size < IMAGE_PAGE) return;
+    size_t slots = 16;
+    while (slots < fs->size / IMAGE_PAGE * 2 && slots < MAX_PAGE_SLOTS) slots *= 2;
+    fs->page_offsets = calloc(slots, sizeof(size_t));
+    if (!fs->page_offsets) return;
+    // Bound indexing work even for images with overlapping file records.
+    size_t budget = slots / 2;
+    for (size_t i = 0; i < fs->count && budget; ++i) {
+        Record file = record_at(fs, i);
+        if (!is_type(file.mode, MODE_REGULAR)) continue;
+        for (size_t j = 0; j < file.length / IMAGE_PAGE && budget; ++j, --budget) {
+            size_t at = (size_t)file.offset + j * IMAGE_PAGE;
+            const unsigned char *page = fs->source.bytes + at;
+            size_t h = page_hash(page);
+            for (size_t k = 0; k < PAGE_PROBES; ++k) {
+                size_t *slot = &fs->page_offsets[(h + k) & (slots - 1)];
+                if (!*slot) { *slot = at; break; }
+                if (!memcmp(fs->source.bytes + *slot, page, IMAGE_PAGE)) break;
+            }
+        }
+    }
+    atomic_store_explicit(&fs->page_slots, slots, memory_order_release);
+}
+
+size_t kernel_imagefs_match_page(const KernelImageFs *fs, const void *data, size_t size) {
+    if (!fs || !fs->pinned || size != IMAGE_PAGE) return 0;
+    size_t slots = atomic_load_explicit(&fs->page_slots, memory_order_acquire);
+    if (!slots) return 0;
+    size_t h = page_hash(data);
+    for (size_t k = 0; k < PAGE_PROBES; ++k) {
+        size_t at = fs->page_offsets[(h + k) & (slots - 1)];
+        if (!at || !memcmp(fs->source.bytes + at, data, size)) return at;
+    }
+    return 0;
+}
+
 void kernel_imagefs_destroy(KernelImageFs *fs) {
+    free(fs->page_offsets);
+    fs->page_offsets = NULL;
+    fs->page_slots = 0;
     kernel_indexfs_destroy(&fs->index);
     free(fs->copy);
     fs->copy = NULL;

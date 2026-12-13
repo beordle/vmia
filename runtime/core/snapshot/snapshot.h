@@ -94,6 +94,8 @@ enum {
     SNAPSHOT_DARWIN_CHANNELS = 30,
     // Session-level Darwin shared memory & IOSurface backings (KERNEL_OBJECT_DARWIN_MEMORY/SURFACE).
     SNAPSHOT_DARWIN_BACKINGS = 31,
+    // Required, even for cold pages. u64 guest address, byte offset in pinned root, length.
+    SNAPSHOT_PACK_PAGES = 32,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
@@ -303,6 +305,7 @@ enum {
     KERNEL_SNAPSHOT_FILE_UNLINKED = 15,  // an unlinked regular file: flags, offset, mode, size, bytes
     KERNEL_SNAPSHOT_FILE_UNIX = 16,      // an AF_UNIX socket endpoint (core/net/unix_socket.c)
     KERNEL_SNAPSHOT_FILE_GPU = 17,       // a retired GPU render-node descriptor (core/gpu/virtgpu.c)
+    KERNEL_SNAPSHOT_FILE_IMAGE = 18, // pinned root image record and open description state
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on
     KERNEL_SNAPSHOT_FILE_HOST_STREAM = 64, // a standard stream of the worker (host/posix/host_file.c)
     KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds
@@ -424,6 +427,9 @@ typedef struct KernelSnapshotSave {
     // When nonzero, compress 64 KiB page runs with built-in LZ4 (SNAPSHOT_PAGES_COMPRESSED)
     // whenever compression shrinks the section; falls back to RAW SNAPSHOT_PAGES otherwise.
     int compress_blocks;
+#ifdef VMIA_HANDOFF_PROFILE
+    long long match_ns, compress_ns, matched_bytes, compressed_input, reused_bytes;
+#endif
     // Optional: emits worker/subsystem sections (e.g. SNAPSHOT_WAYLAND) before SNAPSHOT_END.
     int (*extra_save)(void *host, SnapshotWriter *out);
     char message[256]; // why the snapshot failed
@@ -520,6 +526,9 @@ struct KernelSnapshotRestore {
     // are registered for on-demand faulting instead of copied eagerly into guest memory; source_base
     // is the byte offset of the snapshot stream's start within the pager's SnapshotSource.
     struct SnapshotLazy *lazy;
+    // Local pagers whose fault path can temporarily expose a writable view.
+    // Prefault code and mutable memory before releasing multiple threads.
+    int prefault_threads;
     uint64_t source_base;
     // Optional cap in bytes on the initial offset-0 buffered fetch in kernel_snapshot_restore_source
     // (0 uses the default 1 MiB Hot Bundle window; memory-constrained hosts can pass e.g. 64 KiB).

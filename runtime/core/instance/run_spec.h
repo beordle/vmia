@@ -38,6 +38,7 @@ typedef struct {
     bool read_only;
     bool immutable; // nothing changes it while the instance runs, the instance included: read-only
     RunCache cache;
+    bool share; // legacy spelling for an explicit Windows AppContainer mount
 } RunMount;
 
 typedef struct {
@@ -71,6 +72,7 @@ typedef struct {
     // (core/fs/root.h), or NULL. Then the root itself is never written, :ro or not. A pack without
     // it keeps the changes in memory, unless :ro, which is the pack alone.
     const char *upper;
+    bool managed_upper, managed_home; // only the default environment, never --upper or -v
     RunMount *mounts;
     size_t mount_count;
 
@@ -124,6 +126,8 @@ typedef struct {
 
     // A restore: the snapshot to go on from, in place of a program.
     const char *restore;
+    const char *standby; // hold all guest threads until the controller grants execution
+    bool handoff; // pin the local pack, and validate all snapshot members on restore
     bool restore_lazy; // --lazy: restore memory pages on demand instead of eagerly
     RunStrings remap; // guest mount points taken from this specification whatever the snapshot recorded
 
@@ -150,6 +154,7 @@ typedef struct {
     // Images by name (`vmia run IMAGE ...`): the host finds the image the name gives, and says when
     // it has none of that name. The WebAssembly host's are what its embedder hands it.
     bool images;
+    bool share_mounts; // -v with share
     bool cache_policy; // --root and -v take cache=
     bool publish;      // -p
     bool detach;       // -d

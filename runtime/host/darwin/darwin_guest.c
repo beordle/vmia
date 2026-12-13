@@ -1023,7 +1023,14 @@ void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
     if (!restore->remap && given && given->remap) restore->remap = given->remap;
 }
 
+static _Atomic int has_spawned_children;
+
 int darwin_guest_checkpoint_restored(void) {
+    // Session members start in fresh host processes. A restored parent can
+    // already be in wait4 without ever forking in this worker. Keep importing
+    // the supervisor's exit events even when its guest pid is not 1.
+    if (kernel_ptable_needs_child_receiver(&shared_instance.processes, root.process.pid))
+        atomic_store(&has_spawned_children, 1);
     GuestFileDescription *master = NULL;
     if (!kernel_pty_attach_console(root.process.instance, &root.files, &master) && master) {
         int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
@@ -1127,8 +1134,6 @@ static void receive_child_signals(DarwinGuestProcess *self) {
     pthread_mutex_unlock(&threads_lock);
     kernel_signal_receive_children(&shared_instance.processes, &self->process, recipient);
 }
-
-static _Atomic int has_spawned_children;
 
 void darwin_guest_collect_children(void) {
     pthread_mutex_lock(&children_lock);
@@ -2076,6 +2081,14 @@ static int64_t fork_host(KernelTask *caller, const uint64_t args[6]) {
     if (result) return result;
     int ready[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) return -darwin_linux_errno(errno);
+    // Promotion changes process-local wrappers. Both sides must inherit the
+    // same description before the host makes a copy of the descriptor table.
+    result = kernel_files_fork_prepare(&current()->kernel_files, pid, 0);
+    if (result) {
+        close(ready[0]);
+        close(ready[1]);
+        return result;
+    }
     sigset_t previous;
     pid_t child = fork_host_child(&previous);
     if (!child) {
@@ -2103,8 +2116,7 @@ static int64_t fork_host(KernelTask *caller, const uint64_t args[6]) {
     int error = errno;
     close(ready[0]);
     result = child < 0 ? -darwin_linux_errno(error) : 0;
-    int files = 0, objects = 0;
-    if (!result) files = !(result = kernel_files_fork_prepare(&current()->kernel_files, pid, 0));
+    int objects = 0;
     if (!result) objects = !(result = kernel_objects_fork(current()->memory, pid, 0));
     if (!result) result = kernel_ptable_set_host(table, pid, child, 0);
     if (!result) result = watch_host_child(child, pid, record.identity);
@@ -2121,12 +2133,13 @@ static int64_t fork_host(KernelTask *caller, const uint64_t args[6]) {
         if (written != sizeof(byte)) result = -darwin_linux_errno(errno);
     }
     close(ready[1]);
+    if (child < 0) kernel_files_fork_prepare(&current()->kernel_files, pid, 1);
     if (child > 0 && result < 0) {
         // The child ends without running: closing `ready` ends its wait (_exit(125)).
         forget_host_pid(child);
         while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
         if (objects) kernel_objects_fork(current()->memory, pid, 1);
-        if (files) kernel_files_fork_prepare(&current()->kernel_files, pid, 1);
+        kernel_files_fork_prepare(&current()->kernel_files, pid, 1);
     }
     return result < 0 ? result : child;
 }

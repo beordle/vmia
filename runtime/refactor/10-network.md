@@ -1124,3 +1124,10 @@ DNS:
 - The audit callback is a core interface; no launcher sets one yet.
 - On macOS ARM64, DNS and egress settings require an instance. The Windows ARM64 worker
   still has no instance.
+
+### Windows IPv6 source selection
+
+Winsock may select a link-local source for a global unicast destination on an IPv4-only uplink.
+When the route query reports that mismatch for 2000::/3, return ENETUNREACH to both UDP probes and TCP connects.
+This lets the guest resolver choose a usable address. Link-local destinations, IPv4-mapped addresses
+and routable IPv6 sources retain Winsock behavior. The Windows preflight times a guest HTTPS fetch.

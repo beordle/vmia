@@ -256,6 +256,7 @@ struct Instance {
     KernelSharedEvents *events;
     KernelHostReadyLocal *host_ready;
     KernelSharedSockets *inet_sockets;
+    struct KernelImageFs *root_image; // local view of the instance pack, including under an overlay
     GuestDescriptionFiles *description_files; // this process's wrappers by object index (core/fd/fd_table.h)
     int (*export_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
     int (*fetch_socket)(Instance *instance, KernelObjectId description, uintptr_t *socket);

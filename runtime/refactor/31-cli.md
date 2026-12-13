@@ -81,11 +81,12 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
   - **安全。** 包里的名字在 `core/util/tar.c` 里规整成相对路径（去掉开头的 `/`、`.` 和空的部分），带 `..` 的整个包拒绝，不裁剪。POSIX 宿主（`host/posix/state_dir.c`）写每个条目时都从镜像目录逐级 `openat(O_NOFOLLOW)` 打开它的父目录，文件用 `O_CREAT|O_EXCL|O_NOFOLLOW` 创建，硬链接用不跟随的 `linkat`：从不经过任何符号链接，包括包自己刚建的那些。所以"先放一个指向外面的链接，再经它写文件"的包写不到镜像目录外面（`tests/linux` 的 `shell-import-evil`）。不保留属主（文件归调用者），去掉 set-user-ID 和 set-group-ID，保留粘滞位；设备节点不建（`/dev` 由实例自己提供）；目录的权限和时间在全部写完后才设置（只读目录里也能先写进去）。写进镜像旁边的临时目录，`commit` 时一次改名到位，失败或中断都不留半个镜像。
   - **为什么 vendor zstd，而 gzip 自己写。** zstd 的解码（FSE、Huffman、序列执行）复杂得多，自己写的风险和维护成本都不值得；上游的解码器是 BSD 许可、纯 C、不依赖别的库。`third_party/zstd/lib/` 是上游 `build/single_file_libs/zstddeclib-in.c` 拼接的那些文件，从发布包原样拷来，不改一个字节；`third_party/zstd/zstd_decoder.c` 是 vmia 自己的唯一编译单元，用 `#include` 把它们拼起来，设置与 `zstddeclib-in.c` 相同（不用汇编、不支持旧格式），并关掉上游代码在 vmia 的警告级别下的警告。版本、发布包的 SHA-256 和这些文件的摘要记在 `third_party/zstd/UPSTREAM.txt`，更新方法也在那里。`tools/layout_rules.txt` 的 `vendored` 一行告诉目录检查：这些 `.c` 不是独立的编译单元。DEFLATE 小而稳定（RFC 1951 不到十页），自己写的 inflate 约 400 行，按码长做规范 Huffman 解码，不建表，恶意输入改不坏任何表。
   - **取由运行时自己做。** 早先 POSIX 宿主调用宿主的 `curl`，这使静态的 vmia 依赖一个外部程序，Windows 和 iOS 上也没有等价物。现在 `core/fetch/` 自带 HTTP/1.1 客户端和内嵌的 Mbed TLS，证书由宿主的信任决定（Linux 读系统的 CA 包，macOS/iOS 用 `SecTrust`，Windows 用 CryptoAPI 的链校验），见 `34-fetch.md`。没有网络的机器仍用 `vmia import` 装手里的包。
-  - **Windows** 上还没有写目录树：Windows 的 `--root` 收的是 rootfs 包，把 tar 转成那种包（而不是解成目录）是下一步，现在 `instance_tree_begin` 报"此宿主上还没有"。
+  - **Windows** 首次启动把校验过的 Alpine 归档转为只读的 rootfs 包，保留符号链接和 Linux 权限。
 - **离线。** `vmia import ARCHIVE [default]` 从调用者手里的包（tar，未压缩或 zstd、gzip 压缩）装同一个镜像，不联网，不校验摘要（文件是调用者给的）。已经有镜像时拒绝，要换先删掉 `images/default/rootfs`。镜像名今天只能是 `default`：`run IMAGE` 还没有（第 6 节）。测试把 `images/default/rootfs` 做成指向测试 rootfs 的符号链接，或 `import` 一个现做的包，都不联网。
 - **取镜像走宿主的网络。** 下载由 vmia 进程自己做，用的是调用者的网络设置，不是 guest 的 `--egress`：读 `HTTPS_PROXY`/`https_proxy`、`NO_PROXY`/`no_proxy`、`SSL_CERT_FILE`、`SSL_CERT_DIR`（这几个变量是业界约定的名字，只在取镜像时读，不进 `RunSpec`）；没有设代理时用系统代理（Windows 的 IE 设置、macOS 的 CFNetwork）。第 8 节第 1 项（桌面应用的代理放在哪）不受影响。
-- **持久层。** home 是 `$VMIA_HOME/home`，挂在 `/root`（用户自己给了 `-v …:/root` 时由它代替）；宿主可能在 guest 运行时改它，所以在有 `cache=` 的宿主上它是 `cache=revalidate`。根上其余的改动（`apk add` 装的包、`/etc`、`/var`，也包括 `/tmp`）进 `$VMIA_HOME/packages`，即 `--upper`。两层都在第一次使用时创建，权限 0700。这与 `legacy/` 的 home/packages 划分相同，但不再有 legacy 自己的 whiteouts 目录：删除由 overlay 的上层记录（`core/fs/overlayfs.c`）。
+- **持久层。** home 是 `$VMIA_HOME/home`，挂在 `/root`（用户自己给了 `-v …:/root` 时由它代替）；宿主可能在 guest 运行时改它，所以在有 `cache=` 的宿主上它是 `cache=revalidate`。根上其余的改动（`apk add` 装的包、`/etc`、`/var`，也包括 `/tmp`）进 `$VMIA_HOME/packages`，即 `--upper`。两层都在第一次使用时创建，POSIX 上权限为 0700。这与 `legacy/` 的 home/packages 划分相同，但不再有 legacy 自己的 whiteouts 目录：删除由 overlay 的上层记录（`core/fs/overlayfs.c`）。
 - **程序。** 没有 CMD 时是 `/bin/sh -l`：登录 shell 读 Alpine 的 `/etc/profile`（提示符、`/etc/profile.d`），读调用者的标准输入和终端（`-i`、`-t`；Linux 宿主上 guest 本来就以调用者的终端为控制终端）。有 CMD 时直接运行它，不经 shell，与 `run` 相同。
+- **Windows 默认目录。** 启动器按卷、文件 ID 和创建时间给两个目录各派生一个独立的 capability SID。首次使用只给空目录添加可继承的访问项。启动器拒绝重解析点和没有相应授权的非空目录。临时 AppContainer 只接收本次使用的 capability 和普通挂载句柄。显式 `-v` 由实例 broker 按挂载目录打开文件，不改变目录 ACL。兼容旧参数 `share`，见 [29-host-files.md](29-host-files.md) 第 12 节。显式 `--upper` 沿用原有访问控制。Windows 的 fork 和 exec 记录按挂载点、相对路径、inode、标志和位置重新打开 overlay 目录，保留同一进程里 dup 的共享关系。跨进程的目录游标此后独立移动。
 - **程序名按 PATH 找。** `vmia shell apk add tree` 要能用，所以实例的第一个程序像 `execvp` 一样找：不含 `/` 的名字在 guest 环境的 `PATH` 里找（`core/task/sys_exec.h` 的 `kernel_exec_search`），`run` 也因此如此。Linux、Windows（`host/win32/image.c`）和 macOS（`host/darwin/darwin_guest.c`）的第一个程序都用它，`vmia exec` 的进程也是（`kernel_process_enter_outside`）。
 - **接受的选项**与 `run` 相同，只是 `--root`、`--upper` 和镜像名不行（它们就是默认环境本身），`-w` 覆盖 `/root`，`-v` 加在 home 之外。`--name` 可以给，快照也拍得了；恢复时要把上面的 `--root`、`--upper`、`-v` 原样给 `vmia restore`，`restore` 还没有"默认环境"的简写。
 - **已知的限制。** 同时开两个 `vmia shell` 共用 `packages`，而 `--upper` 的名字缓存是 `trust`（"只有本实例改它"），所以一个实例新建的文件另一个可能要重启后才看见；home 是 `revalidate`，没有这个问题。
@@ -184,7 +185,7 @@ worker/         组装一个 guest 进程；不解析命令行
 ### 5.1 `vmia exec`
 
 ```
-vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAME PROGRAM [ARG...]
+vmia exec [-i] [-t] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAME PROGRAM [ARG...]
 ```
 
 **协议**（`core/instance/control.h`，与宿主无关）。客户端发 `exec` 这一行，然后一个 `CONTROL_REQUEST` 帧：参数、环境、可选的工作目录和用户（`ControlExec`，`kernel_control_exec_encode`；上限 `CONTROL_REQUEST_BYTES`、`CONTROL_EXEC_STRINGS`，解码对每个字节都做检查）。三个标准流不在帧里：它们是宿主的句柄，随帧由传输带过去（Linux 是帧头上的 `SCM_RIGHTS`；Windows 是 `exec` 这一行之后、帧之前的三个句柄值，各八字节，是它们在客户端进程里的值，由读这一行的启动器从客户端复制进 worker，见下表）。答复只有两种：没有进程起来时是 `CONTROL_FAILED`（为什么，文本）；起来了就什么都不答，直到它结束时一个 `CONTROL_EXITED`：四字节，Linux 的 wait status。客户端用 `kernel_control_exec_wait` 等，用 `kernel_control_shell_status` 换成 shell 的 `$?`（`exit 7` 是 7，被 SIGKILL 是 137）。实例先于进程结束时客户端读到连接关闭，报"the instance ended before the process did"并以 125 返回。
@@ -193,7 +194,9 @@ vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAM
 
 **环境是调用者的，不是实例的。** 默认四个变量加 `-e`、`--env-host`，与 `vmia run` 完全一样（`run_spec_environment`），由宿主的 `instance_exec` 组装（Windows 的环境是 UTF-16，所以不在 `cli/`）。不取实例的环境（实例的第一个进程的环境在 guest 里会变），给一个可预期的环境更好。`-w` 缺省是 `/`，`--user` 缺省是实例启动时的身份（`kernel_cred_initial`）。
 
-**标准流。** 不带 `-i` 时标准输入是 `/dev/null`，带 `-i` 是调用者的；标准输出和标准错误总是调用者的。三个句柄在新进程里是普通的宿主文件（`host_file_open`），与 `vmia run` 的第一个进程相同。`-t`（给新进程一个终端）还没有：它需要一个 pty 由客户端转发，报"not available yet"。
+**标准流。** 普通 exec 默认从空设备读，`-i` 接入调用者的标准输入。
+`exec -it` 使用独立的 core 伪终端。Windows 的客户端持有实际控制台，通过管道转发
+按键、窗口尺寸和输出，详见 39-terminals.md。
 
 **每个宿主的原语。** 协议、预留 pid、打开程序都在 core；宿主只负责"在实例里 fork 出一个能跑 guest 的进程，并在它结束时把 wait status 交回客户端"：
 
@@ -262,7 +265,7 @@ $VMIA_HOME/
 **第 2 步的后一半还没做：**
 
 - 快照仍由第一个进程自己拍，所以仍只对单进程实例成立。多进程快照是 broker 经成员通道让各 worker 冻结并交出状态（[13-broker.md](13-broker.md) 第 11 节），端点已经在 broker，客户端和协议不用再变。
-- `vmia rm`。`-d` 后来在三个宿主上实现了（5.2）。`vmia exec` 在 Linux 上已实现（5.1）：第一个进程收下请求，由 zygote fork，标准流经控制通道用 `SCM_RIGHTS` 传进去；Windows 后来也实现了（第 3 步）；`-t` 还没有。
+- `vmia rm`。`-d` 后来在三个宿主上实现了（5.2）。`vmia exec` 在 Linux 上已实现（5.1）：第一个进程收下请求，由 zygote fork，标准流经控制通道用 `SCM_RIGHTS` 传进去；Windows 后来也实现了（第 3 步）。
 - `core/` 不再读环境：`core/trace.c` 的 `ELFRUN_TRACE` 回退已删除，`linux_trace_parse` 只解析给它的文本。读环境的地方都列在 `tools/environment_known.txt`，`check_layout.sh` 检查（第 3 节）；macOS 的那些行在第 4 步删掉。
 - macOS 的 worker 不再从环境读调试开关：起初由启动器把 `ELFRUN_SHADOW_*`、`ELFRUN_GDB`、`ELFRUN_WINDOW*` 换成 worker 命令行上的 `--debug=`，第 4 步之后经启动记录（`WorkerStart`，第 3 节）。原来做这件事的 `worker/unmigrated_debug.h` 已删除。
 - 其余设计文档里凡是写 Linux、Windows worker 的 `ELFRUN_*` 变量和旧选项的地方，按第 3 节的表读；各篇在下次改到它们时更新。
@@ -327,3 +330,19 @@ $VMIA_HOME/
 environment_known.txt 逐文件记录原有读取点及模拟器提供的环境信息。
 这些兼容项还需迁移到 RunSpec、启动记录和调试选项。不得新增环境变量设置，
 移除读取时同时删除清单项。布局检查会拒绝未登记的读取和过期条目。
+
+### Windows 后台会话的启动约束
+
+服务会话中的 AppContainer 不一定有可用的桌面。启动器、broker 和 worker
+共用一个可执行文件，命令行 worker 在进入 wmain 之前不能依赖 USER32 的初始化。
+host/win32/desktop_api.c 在使用窗口、COM 和音频功能时才加载对应的系统库。
+创建 AppContainer 时只传入系统目录和容器自己的数据、临时目录，guest 的环境
+仍由 RunSpec 单独构造。失败时保持报错，不自动切换为无沙箱模式。
+
+tests/release/windows_smoke.ps1 通过 --check-isolation 验证 worker 带有
+AppContainer 令牌且无法读取宿主标记文件，再用默认沙箱执行打包的 ELF。
+目录挂载仍需 Windows 对该目录授予访问权，测试不更改宿主目录权限。
+
+命名实例结束时，启动器先发出停止事件，再取消接收线程的同步 ConnectNamedPipe，
+等待该线程结束后才关闭管道和实例记录。停止事件同时唤醒等待空闲客户端名额的线程。
+快照回归用例要求源实例在收到 snapshot --exit 后自行退出，恢复后计数连续。

@@ -35,6 +35,8 @@ enum {
     // A duplicate of the worker's standard input (and WINDOWS_FILE_STDIN << 1, << 2: output,
     // error), which a snapshot records as that stream (KERNEL_SNAPSHOT_FILE_HOST_STREAM).
     WINDOWS_FILE_STDIN = 4,
+    WINDOWS_FILE_PROJECT = 32, // preserve literal directory entries across fork and handoff
+    WINDOWS_FILE_TMPFILE = 64, // opened by O_TMPFILE, may still have a staging name
 };
 
 extern const KernelFileOps windows_file_ops;
@@ -64,6 +66,7 @@ int windows_files_install_standard(GuestFdTable *files, const KernelBlockHooks *
 // the pipes of the instance's processes, which a snapshot records to pair them.
 void windows_file_set_pipe(const GuestFdResource *resource, uint64_t pipe);
 uint64_t windows_file_snapshot_key(const GuestFdResource *resource);
+int windows_file_tmpfile(const GuestFdResource *resource);
 int windows_file_inherited_disk(const GuestFdResource *resource);
 
 // ---- Snapshots (core/snapshot/snapshot.h) ------------------------------------------------------------------

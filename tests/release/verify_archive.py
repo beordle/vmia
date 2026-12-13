@@ -38,6 +38,11 @@ def verify_docs(package, target, version, commit):
     if f"]({source_docs}README.md)" not in quick_start:
         raise RuntimeError("Quick Start must link to the source README at the release ref")
 
+    if target.startswith("windows-"):
+        exe, = NATIVE[target]
+        if f"double-click `{exe}`" not in quick_start or f".\\{exe} shell\n" not in quick_start or "pack_rootfs.py" in quick_start:
+            raise RuntimeError("Windows Quick Start must start the bundled CLI without a source checkout")
+
     for name in ("THIRD_PARTY_NOTICES.md", "RELEASE_SUPPORT.md"):
         packaged = (package / name).read_text().replace(f"]({source_docs}", "](")
         if packaged != (ROOT / name).read_text():
@@ -72,6 +77,8 @@ def verify_contents(package, target, version, commit, version_line):
                 if module.read(8) != b"\0asm\x01\0\0\0":
                     raise RuntimeError(f"invalid WebAssembly module: {name}")
         return
+    if (package / "handoff.py").read_bytes() != (ROOT / "runtime/tools/handoff.py").read_bytes():
+        raise RuntimeError("unexpected handoff controller")
     for name in NATIVE[target]:
         if (version_line + "\0").encode() not in (package / name).read_bytes():
             raise RuntimeError(f"missing embedded build metadata: {name}")
@@ -94,6 +101,15 @@ def smoke(package, target, version_line, work):
                    check=True, timeout=90)
     subprocess.run([sys.executable, ROOT / "tests/matrix/counter_migrate.py", "local",
                     vmia, guest_root, "shadow", "shadow"], check=True, timeout=90)
+    pack = work / "counter.pack"
+    subprocess.run([sys.executable, ROOT / "runtime/tools/pack_rootfs.py", guest_root, pack], check=True, timeout=30)
+    for extra in ([], ["--fork"]):
+        subprocess.run([sys.executable, ROOT / "tests/matrix/counter_migrate.py", "local", "--handoff",
+                        *extra, vmia, pack, "shadow", "shadow"], check=True, timeout=90)
+    subprocess.run([sys.executable, ROOT / "tests/matrix/managed_handoff.py", vmia, pack],
+                   check=True, timeout=120)
+    subprocess.run([sys.executable, ROOT / "tests/matrix/handoff_soak.py", vmia, pack, "--rounds", "2"],
+                   check=True, timeout=180)
 
 
 def main():

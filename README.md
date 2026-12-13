@@ -43,6 +43,15 @@ Apple HV (M:N)       (VEH lazy pager)           MT (SAB) / no-COOP    (8 MiB PSR
 
 ### 1. Get a native CLI
 
+**Windows x64 preview** — Extract `vmia-windows-x86_64.zip` from the [downloads](https://wisp.me/downloads/) and double-click `vmia.exe`. The first launch downloads and verifies Alpine. In the Linux shell, run `echo hello > /root/note` and then `exit`. Open PowerShell in the extracted folder to read it back and reopen the shell.
+
+```powershell
+.\vmia.exe shell -- cat /root/note
+.\vmia.exe shell
+```
+
+Your home and installed packages persist under `%LOCALAPPDATA%\VMIA`. See the [Windows guide](docs/cookbook.md#windows-x64-with-the-default-appcontainer) for terminal shortcuts and sharing a project folder.
+
 On Linux x86-64 or Apple Silicon macOS, extract the matching [Alpha archive](https://wisp.me/downloads/) and change into the directory containing `vmia`. Keep the macOS worker bundle beside the executable.
 
 To build from a repository checkout on Apple Silicon, install the Xcode Command Line Tools and run this block from the checkout.
@@ -176,7 +185,7 @@ The Alpha release acceptance check exercises Linux x86-64 and Apple Silicon macO
 | **WebAssembly (Browser / Node)** | x86-64 + AArch64 (unified single `vmia.wasm`) | Auto-detects ELF `e_machine` (`x86-64` & `AArch64`) in one `vmia.wasm` / `vmia-mt.wasm`, online Wasm JIT, V8 tail calls / WebKit 10-deep fallback, WebGPU/Vulkan/WebAudio/Wayland, Wisp relay, WebRTC P2P migration |
 | **iOS (Simulator / App)** | AArch64 | `VMIA.xcframework`, no-JIT threaded execution, EAGL GPU, CoreAudio, PTY *(Simulator verified; device ongoing)* |
 | **ESP32-S3 (8 MiB PSRAM)** | x86-64 | Flash XIP `ELFROOT3`, lwIP sockets, COS lazy restore *(QEMU 9.2.2 verified; physical board pending)* |
-| **Windows x64 / ARM64** | x86-64 / AArch64 | Shadow JIT, VEH lazy restore, WASAPI *(x64 verified under Wine; native Windows & ARM64 pending)* |
+| **Windows x64 / ARM64** | x86-64 / AArch64 | [Windows x64 AppContainer](docs/cookbook.md#windows-x64-with-the-default-appcontainer) and Shadow tested on Windows Server 2025. ARM64 cross-compiled only |
 
 Per-feature status across all 10 `Host × ISA` targets: **[Capability Matrix](tests/matrix/CAPABILITY_MATRIX.md)** · **[Platform Baseline](tests/elf-runtime/BASELINE.md)**.
 
@@ -194,7 +203,7 @@ moon run vmia:live-wasm-mixed-node   # dual-arch Wasm E2E (Python 3.12, SQLite, 
 moon run vmia:live-macos             # macOS Apple Silicon suite (shadow + hv + Rosetta + GPU/Audio/GUI/GDB)
 ```
 
-The [self-hosted runners](CONTRIBUTING.md#self-hosted-runners) run preflight on pushes to `main` and manual dispatches. Linux builds a Windows x64 executable and a Linux counter for the optional native Windows smoke test.
+The [self-hosted runners](CONTRIBUTING.md#self-hosted-runners) run preflight on pushes to `main` and manual dispatches. Linux builds a Windows x64 executable and Linux guest programs for the native Windows smoke test. Manual preflight also installs Python, Git and Node.js in Alpine and runs them against a [shared Windows project](docs/cookbook.md#work-with-a-windows-project).
 
 Version-tag releases run the full Linux core suite and the Linux x86-64 and Apple Silicon macOS release baselines on the tagged commit. Uploads to wisp.me require those checks and verification of the packaged release archives. A manual run of the release workflow builds and verifies the bundle in GitHub Actions.
 

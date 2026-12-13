@@ -87,7 +87,7 @@ from host/win32: host/win32 host/common host/gles host/vulkan display core abi a
 # A worker assembles the display a host has from the compositor and the host's part of it.
 from worker: worker host core abi arch engine display
 # The command line fills in the instance's specification, which a host starts it from.
-from cli: cli core/instance/record.h display host/darwin/instance_control.h core/instance/run_spec.h core/instance/launch.h core/instance/control.h core/util/debug_options.h core/util/sha256.h core/host_sync.h core/util/archive.h core/util/tar.h core/util/byte_stream.h core/fetch/fetch.h
+from cli: cli core/instance/record.h core/host_preflight.h core/snapshot/preflight.h display host/darwin/instance_control.h core/instance/run_spec.h core/instance/launch.h core/instance/control.h core/util/debug_options.h core/util/sha256.h core/host_sync.h core/util/archive.h core/util/tar.h core/util/byte_stream.h core/fetch/fetch.h
 # The compositor's runner on the instance's own sockets (display/wayland_kernel.c) is a service of
 # the instance: its sockets, files and memory objects are core's.
 from display: display core

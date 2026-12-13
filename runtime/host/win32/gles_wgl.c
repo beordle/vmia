@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "desktop_api.h"
 
 typedef HGLRC (WINAPI *WglCreateContextFn)(HDC);
 typedef BOOL (WINAPI *WglDeleteContextFn)(HGLRC);
@@ -88,6 +89,10 @@ static void *wgl_resolve(void *ctx, const char *name) {
 }
 
 Win32Gles *win32_gles_start(char *why, size_t why_cap) {
+    if (!windows_user32()) {
+        if (why && why_cap) snprintf(why, why_cap, "Windows desktop not available for WGL");
+        return NULL;
+    }
     HMODULE gl = LoadLibraryA("opengl32.dll");
     if (!gl) {
         if (why && why_cap) snprintf(why, why_cap, "opengl32.dll not available");
@@ -108,8 +113,8 @@ Win32Gles *win32_gles_start(char *why, size_t why_cap) {
         return NULL;
     }
 
-    w->hwnd = CreateWindowExA(0, "STATIC", "vmia-gles", 0, 0, 0, 1, 1, NULL, NULL, NULL, NULL);
-    w->hdc = w->hwnd ? GetDC(w->hwnd) : NULL;
+    w->hwnd = windows_user32()->CreateWindowExA(0, "STATIC", "vmia-gles", 0, 0, 0, 1, 1, NULL, NULL, NULL, NULL);
+    w->hdc = w->hwnd ? windows_user32()->GetDC(w->hwnd) : NULL;
     if (!w->hdc) {
         if (why && why_cap) snprintf(why, why_cap, "failed to create hidden WGL device context");
         win32_gles_stop(w);
@@ -183,8 +188,8 @@ void win32_gles_stop(Win32Gles *w) {
     if (w->host_vk) host_vk_native_free(w->host_vk);
     if (w->host_gles) host_gles_free(w->host_gles);
     if (w->loader) gles_native_loader_free(w->loader);
-    if (w->hwnd && w->hdc) ReleaseDC(w->hwnd, w->hdc);
-    if (w->hwnd) DestroyWindow(w->hwnd);
+    if (w->hwnd && w->hdc) windows_user32()->ReleaseDC(w->hwnd, w->hdc);
+    if (w->hwnd) windows_user32()->DestroyWindow(w->hwnd);
     if (w->gdi_lib) FreeLibrary(w->gdi_lib);
     if (w->gl_lib) FreeLibrary(w->gl_lib);
     free(w);

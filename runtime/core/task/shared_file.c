@@ -1,6 +1,7 @@
 #include "core/task/shared_file.h"
 
 #include "core/linux_errno.h"
+#include "core/fs/imagefs.h"
 #include "core/instance/instance.h"
 #include "core/net/netlink.h"
 #include "core/task/signalfd.h"
@@ -21,6 +22,7 @@ int kernel_shared_file_adopt(const KernelFiles *files, KernelProcess *process, c
                              GuestFdResource *out) {
     if (!process) return -LINUX_ESTALE;
     switch (file->maker) {
+    case KERNEL_REMADE_BY_IMAGE: return kernel_imagefs_adopt(process->instance, file->id, out);
     case KERNEL_REMADE_BY_MOUNT:
         return kernel_files_adopt_description(files, file->mount, process->instance, file->id, file->identity, out);
     case KERNEL_REMADE_BY_SIGNALFD: return kernel_signalfd_adopt(process, file->id, out);

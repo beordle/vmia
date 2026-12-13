@@ -34,6 +34,7 @@
 // A name an instance holds.
 typedef struct {
     HANDLE pipe;   // the pipe's server end that waits for the next client; INVALID_HANDLE_VALUE: no name
+    HANDLE listener, shutdown; // join the accept thread before closing its synchronous pipe
     HANDLE record; // the record file, which Windows deletes when this closes
     wchar_t path[1024]; // the pipe's name, for the server ends of further clients
 } WindowsControlName;

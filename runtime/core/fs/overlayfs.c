@@ -1622,6 +1622,35 @@ static int describe_node(KernelOverlayFs *fs, OverlayNode *node, char *out, size
     return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
 }
 
+int kernel_overlayfs_directory(const KernelOverlayFs *fs, const GuestFdResource *file, KernelOverlayDirectory *record) {
+    OverlayDir *dir = own_directory(fs, file);
+    if (!dir) return 0;
+    View view;
+    int error = view_load(dir->fs, dir->node, &view);
+    if (error) return error;
+    strcpy(record->path, view.path);
+    record->ino = dir->status.ino;
+    record->flags = dir->open_flags;
+    record->position = dir->position;
+    return 1;
+}
+
+int kernel_overlayfs_reopen(KernelOverlayFs *fs, const KernelOverlayDirectory *record, GuestFdResource *file) {
+    if (record->position < 0 || (record->flags & ~(KOPEN_DIRECTORY | KOPEN_NONBLOCK | KOPEN_PATH))) return -LINUX_EINVAL;
+    KernelOpened opened;
+    int error = overlay_open(fs, kernel_overlayfs_root(fs), record->path, record->flags | KOPEN_DIRECTORY,
+                             0, NULL, &opened);
+    if (error) return error;
+    OverlayDir *dir = opened.resource.metadata;
+    if (dir->status.ino != record->ino) {
+        directory_close(dir);
+        return -LINUX_ESTALE;
+    }
+    dir->position = record->position;
+    *file = opened.resource;
+    return 0;
+}
+
 static int overlay_describe(void *instance, KernelFsNode node, char *out, size_t cap) {
     KernelOverlayFs *fs = instance;
     return describe_node(fs, node_at(fs, node), out, cap);
@@ -1670,6 +1699,8 @@ static int overlay_snapshot(void *instance, KernelFsSnapshot *out) {
                      what.identity[0] ? what.identity : "a file system whose state cannot be recorded");
             return error;
         }
+        if (layer == 1 && fs->count == 2 && !strcmp(out->identity, "tmpfs:/") && !strcmp(what.kind, "imagefs"))
+            out->pack = what.pack;
         out->rebind &= what.rebind != 0;
         int length = snprintf(out->identity + used, sizeof(out->identity) - used, "%s%s:%s", layer ? "," : "",
                               what.kind, what.identity);

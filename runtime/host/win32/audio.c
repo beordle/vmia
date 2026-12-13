@@ -9,6 +9,7 @@
 #include <mmsystem.h>
 #include <stdio.h>
 #include <string.h>
+#include "desktop_api.h"
 
 enum { RATE = 48000, PERIOD_MS = 10, MONO_BYTES = RATE * PERIOD_MS / 1000 * 2,
        STEREO_BYTES = MONO_BYTES * 2, QUEUE = 4 };
@@ -79,11 +80,11 @@ static void open_fifo(GuestFdResource *file, const char *name, unsigned directio
 
 static void retire_playback(void) {
     if (!audio.speaker) return;
-    waveOutReset(audio.speaker);
+    windows_winmm()->waveOutReset(audio.speaker);
     for (unsigned i = 0; i < QUEUE; ++i)
         if (audio.play[i].header.dwFlags & WHDR_PREPARED)
-            waveOutUnprepareHeader(audio.speaker, &audio.play[i].header, sizeof(WAVEHDR));
-    waveOutClose(audio.speaker);
+            windows_winmm()->waveOutUnprepareHeader(audio.speaker, &audio.play[i].header, sizeof(WAVEHDR));
+    windows_winmm()->waveOutClose(audio.speaker);
     audio.speaker = NULL;
     audio.next_play = 0;
     for (unsigned i = 0; i < QUEUE; ++i) {
@@ -94,11 +95,11 @@ static void retire_playback(void) {
 
 static void retire_capture(void) {
     if (!audio.microphone) return;
-    waveInReset(audio.microphone);
+    windows_winmm()->waveInReset(audio.microphone);
     for (unsigned i = 0; i < QUEUE; ++i)
         if (audio.record[i].header.dwFlags & WHDR_PREPARED)
-            waveInUnprepareHeader(audio.microphone, &audio.record[i].header, sizeof(WAVEHDR));
-    waveInClose(audio.microphone);
+            windows_winmm()->waveInUnprepareHeader(audio.microphone, &audio.record[i].header, sizeof(WAVEHDR));
+    windows_winmm()->waveInClose(audio.microphone);
     audio.microphone = NULL;
     audio.next_record = 0;
     for (unsigned i = 0; i < QUEUE; ++i) audio.record[i].header = (WAVEHDR){0};
@@ -109,7 +110,7 @@ static bool prepare_speaker(HWAVEOUT speaker) {
     for (unsigned i = 0; i < QUEUE; ++i) {
         AudioBuffer *buffer = &audio.play[i];
         buffer->header = (WAVEHDR){.lpData = buffer->data, .dwBufferLength = sizeof(buffer->data)};
-        if (waveOutPrepareHeader(audio.speaker, &buffer->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) return FALSE;
+        if (windows_winmm()->waveOutPrepareHeader(audio.speaker, &buffer->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) return FALSE;
     }
     return TRUE;
 }
@@ -119,10 +120,10 @@ static bool prepare_microphone(HWAVEIN microphone) {
     for (unsigned i = 0; i < QUEUE; ++i) {
         AudioBuffer *buffer = &audio.record[i];
         buffer->header = (WAVEHDR){.lpData = buffer->data, .dwBufferLength = MONO_BYTES};
-        if (waveInPrepareHeader(audio.microphone, &buffer->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR ||
-            waveInAddBuffer(audio.microphone, &buffer->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) return FALSE;
+        if (windows_winmm()->waveInPrepareHeader(audio.microphone, &buffer->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR ||
+            windows_winmm()->waveInAddBuffer(audio.microphone, &buffer->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) return FALSE;
     }
-    return waveInStart(audio.microphone) == MMSYSERR_NOERROR;
+    return windows_winmm()->waveInStart(audio.microphone) == MMSYSERR_NOERROR;
 }
 
 static void report_open(bool input, const char *id, UINT index) {
@@ -139,7 +140,7 @@ static bool open_speaker(void) {
     if (!windows_audio_resolve_device(false, audio.selected[0], &index)) return false;
     WAVEFORMATEX pcm = format(2);
     HWAVEOUT speaker;
-    if (waveOutOpen(&speaker, index, &pcm, 0, 0, CALLBACK_NULL) || !prepare_speaker(speaker))
+    if (windows_winmm()->waveOutOpen(&speaker, index, &pcm, 0, 0, CALLBACK_NULL) || !prepare_speaker(speaker))
         return false;
     report_open(false, audio.selected[0], index);
     return true;
@@ -150,7 +151,7 @@ static bool open_microphone(void) {
     if (!windows_audio_resolve_device(true, audio.selected[1], &index)) return false;
     WAVEFORMATEX pcm = format(1);
     HWAVEIN microphone;
-    if (waveInOpen(&microphone, index, &pcm, 0, 0, CALLBACK_NULL) || !prepare_microphone(microphone))
+    if (windows_winmm()->waveInOpen(&microphone, index, &pcm, 0, 0, CALLBACK_NULL) || !prepare_microphone(microphone))
         return false;
     report_open(true, audio.selected[1], index);
     return true;
@@ -170,7 +171,7 @@ static int open_error(MMRESULT error) {
 static int select_speaker(UINT index, const char *id) {
     HWAVEOUT replacement = NULL;
     WAVEFORMATEX pcm = format(2);
-    MMRESULT error = waveOutOpen(audio.speaker ? &replacement : NULL, index, &pcm, 0, 0,
+    MMRESULT error = windows_winmm()->waveOutOpen(audio.speaker ? &replacement : NULL, index, &pcm, 0, 0,
                                  audio.speaker ? CALLBACK_NULL : WAVE_FORMAT_QUERY);
     if (error) return open_error(error);
     if (replacement) {
@@ -189,7 +190,7 @@ static int select_speaker(UINT index, const char *id) {
 static int select_microphone(UINT index, const char *id) {
     HWAVEIN replacement = NULL;
     WAVEFORMATEX pcm = format(1);
-    MMRESULT error = waveInOpen(audio.microphone ? &replacement : NULL, index, &pcm, 0, 0,
+    MMRESULT error = windows_winmm()->waveInOpen(audio.microphone ? &replacement : NULL, index, &pcm, 0, 0,
                                 audio.microphone ? CALLBACK_NULL : WAVE_FORMAT_QUERY);
     if (error) return open_error(error);
     if (replacement) {
@@ -240,7 +241,7 @@ static void pump_playback(ULONGLONG now) {
         }
         if ((!audio.speaker && !open_speaker()) || count % 4) goto retry;
         buffer->header.dwBufferLength = (DWORD)count;
-        if (waveOutWrite(audio.speaker, &buffer->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) goto retry;
+        if (windows_winmm()->waveOutWrite(audio.speaker, &buffer->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) goto retry;
         buffer->pending = (DWORD)count;
         audio.last_play = now;
         audio.next_play = (audio.next_play + 1) % QUEUE;
@@ -269,7 +270,7 @@ static void pump_capture(ULONGLONG now) {
         int64_t count = kernel_file_write(audio.input, header->lpData, header->dwBytesRecorded, NULL);
         if (count > 0) audio.captured += (uint64_t)count;
         if (count < 0 && count != -LINUX_EAGAIN) goto retry;
-        if (waveInAddBuffer(audio.microphone, header, sizeof(*header)) != MMSYSERR_NOERROR) goto retry;
+        if (windows_winmm()->waveInAddBuffer(audio.microphone, header, sizeof(*header)) != MMSYSERR_NOERROR) goto retry;
         audio.next_record = (audio.next_record + 1) % QUEUE;
     }
     return;
@@ -379,6 +380,7 @@ static DWORD WINAPI audio_main(void *argument) {
 }
 
 DWORD windows_audio_start(struct Instance *instance, int stats) {
+    if (!windows_winmm()) return ERROR_MOD_NOT_FOUND;
     if (kernel_tmpfs_attach(&audio.tmp, instance, "/tmp")) return ERROR_INVALID_DATA;
     audio.stats = stats;
     strcpy(audio.selected[0], "default");

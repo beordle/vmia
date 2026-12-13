@@ -1,11 +1,11 @@
 // Unnamed host files on Windows (core/host_unnamed.h). Windows cannot name a file whose names are
 // gone, so an unnamed file keeps a staging name in the directory itself until it is named: a hidden,
 // temporary file opened to be deleted when its last handle closes, which the host does, in whichever
-// process, crash or not. Its host name is in the namespace the name codec keeps for staging names
+// process, crash or not. In private storage the name codec reserves a staging namespace
 // (NAMECODEC_UNNAMED, core/fs/namecodec.h): no guest name encodes to it and it decodes to none, so no
 // listing or lookup of the guest finds it.
 //
-// The staging name says what the file is: NAMECODEC_UNNAMED, then "l" for one that may be named
+// For a known staged handle, the name says what the file is: NAMECODEC_UNNAMED, then "l" for one that may be named
 // (made without O_EXCL) or "x", then what makes it unique. A handle knows its path, so any process
 // that has the file open, however it came by the handle, knows whether it is staged and whether it
 // may be named. Named, it is a file as any other: its staging name goes (Linux's I_LINKABLE ends
@@ -40,7 +40,7 @@ int host_unnamed_create(int64_t dir, uint64_t kflags, uint32_t mode, int64_t *fi
                               kflags & KOPEN_EXCL ? L'x' : L'l', (unsigned long)GetCurrentProcessId(),
                               (unsigned long)InterlockedIncrement(&made), (unsigned long)now.LowPart);
         HANDLE handle;
-        NtStatus status = nt_open((HANDLE)(intptr_t)dir, name, (size_t)length, access,
+        NtStatus status = nt_open((NtDirectory){.handle = (HANDLE)(intptr_t)dir}, name, (size_t)length, access,
                                   FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY, NT_FILE_CREATE,
                                   NT_FILE_NON_DIRECTORY_FILE | NT_FILE_DELETE_ON_CLOSE, &handle);
         if (status >= 0) {
@@ -71,13 +71,17 @@ static wchar_t staging_kind(HANDLE file) {
 }
 
 int host_unnamed_link(int64_t file, int64_t dir, const char *name) {
-    HANDLE handle = (HANDLE)(intptr_t)file;
-    wchar_t kind = staging_kind(handle);
-    if (kind == L'x') return -LINUX_ENOENT; // O_EXCL: never named
     wchar_t host[NT_NAME_MAX];
     int length = nt_encode_name(name, strlen(name), host);
     if (length < 0) return length;
-    NtStatus status = nt_link(handle, (HANDLE)(intptr_t)dir, host, (size_t)length);
+    return nt_publish_link((HANDLE)(intptr_t)file, (HANDLE)(intptr_t)dir, host, (size_t)length);
+}
+
+// Publish exactly the spelling selected by the mount's path walk.
+int nt_publish_link(HANDLE handle, HANDLE dir, const wchar_t *host, size_t length) {
+    wchar_t kind = staging_kind(handle);
+    if (kind == L'x') return -LINUX_ENOENT; // O_EXCL: never named
+    NtStatus status = nt_link(handle, dir, host, length);
     if (status < 0) return -nt_errno(status);
     if (!kind) return 0;
     // A file as any other now: neither hidden nor temporary, kept when its handles close, and

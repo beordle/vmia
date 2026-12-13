@@ -394,7 +394,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 拍摄时拒绝：
 
-- **其他进程。** 进程表里有本进程以外的进程（例如 shell 的后台子进程）时拒绝："the instance has another process (pid N): a snapshot holds one process, alone"。快照只含一个进程。
+- **其他进程。** 单进程快照仍拒绝同一实例中的其他活进程。已经退出、等待父进程回收的子进程没有需要冻结的工作进程。它的 PID、亲子关系和退出状态随进程表保存，恢复后父进程仍可用 `waitid(WNOWAIT)` 查看并用 `waitpid` 回收一次。多进程会话同样只为活进程启动工作进程。
 - **`vfork` 子进程正在运行。**
 - **宿主自己的 CPU。** guest 以 `host` 基线运行时拒绝，除非设置 `ELFRUN_SNAPSHOT_SAME_CPU=1`：此时快照只能在 CPU 特性不少于记录的机器上恢复。跨机器请用具名基线（`ELFRUN_CPU=x86-64-v2` 等）。
 - 共享文件映射、tmpfs、不能保存的文件（见上）。

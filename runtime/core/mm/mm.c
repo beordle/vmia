@@ -245,6 +245,7 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
     GuestRegion *old = memory->regions;
     memory->regions = updated;
     memory->region_count = coalesce(updated, used);
+    if (mode != RECORD_FLAGS) memory->size_published_to = 0;
     // Each region of the new list holds its file, then those of the old let go.
     for (size_t i = 0; i < memory->region_count; ++i) file_hold(updated[i].file);
     for (size_t i = 0; i < count; ++i) file_put(old[i].file);
@@ -734,7 +735,13 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
         if (requested & source->forbidden_access) return -LINUX_EACCES;
         permissions |= (source->forbidden_access << GUEST_MAY_NOT_SHIFT) | source->mapping_flags;
     }
-    if ((permissions & GUEST_SHARED) && source && source->shared_no_write) {
+    // A copied image view has no writable backing. Preserve this limit across
+    // mprotect and snapshot restore even on hosts that use anonymous pages.
+    if ((permissions & GUEST_SHARED) && source && source->contents && source->host_file == -1 &&
+        source->object.kind == KERNEL_OBJECT_NONE && !source->writable) {
+        if (permissions & GUEST_WRITE) return -LINUX_EACCES;
+        permissions |= GUEST_SHARED_NO_WRITE | GUEST_IMAGE_COPY;
+    } else if ((permissions & GUEST_SHARED) && source && source->shared_no_write) {
         if (permissions & GUEST_WRITE) return -LINUX_EPERM;
         permissions |= GUEST_SHARED_NO_WRITE;
     }
@@ -772,7 +779,10 @@ static int unmap_range(const MmSpace *space, uint64_t start, uint64_t size) {
     exec_invalidate(space->memory, start, (size_t)size);
     guest_memory_lazy_drop(space->memory, start, size);
     int error = unmap_guest(space, start, size);
-    if (!error && stack) space->memory->stack.size = 0;
+    if (!error && stack) {
+        space->memory->stack.size = 0;
+        space->memory->size_published_to = 0;
+    }
     return error;
 }
 

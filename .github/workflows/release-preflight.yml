@@ -5,6 +5,27 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      live_handoff:
+        description: Run only the live Linux-Windows-Linux migration on paired private runners
+        type: boolean
+        default: false
+      handoff_bytes:
+        description: With live_handoff, measure exact Node.js snapshot reuse after each round trip
+        type: boolean
+        default: false
+      handoff_workloads:
+        description: With live_handoff, run the memory, Git/Python and Node.js workload suite
+        type: boolean
+        default: false
+      handoff_soak:
+        description: Run 100 round trips locally on Linux, or across both runners with live_handoff
+        type: boolean
+        default: false
+      terminal_only:
+        description: Run Windows archive, terminal and default environment checks
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       full:
@@ -19,7 +40,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  live:
+    if: github.event_name == 'workflow_dispatch' && inputs.live_handoff
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/live-handoff.yml
+    with:
+      workloads: ${{ inputs.handoff_workloads }}
+      soak: ${{ inputs.handoff_soak }}
+      measure_bytes: ${{ inputs.handoff_bytes }}
+
+  local-soak:
+    if: github.event_name == 'workflow_dispatch' && inputs.handoff_soak && !inputs.live_handoff
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stress the local multi-process handoff
+        run: |
+          out="$RUNNER_TEMP/soak"
+          sh runtime/tools/build_linux.sh "$out/linux" --arch x86_64
+          mkdir -p "$out/root/usr/bin"
+          "${ZIG:-zig}" cc -target x86_64-linux-musl -O2 -fPIE -static -pie -Wl,-z,max-page-size=4096 \
+            tests/matrix/counter.c -o "$out/root/usr/bin/counter"
+          python3 runtime/tools/pack_rootfs.py "$out/root" "$out/test.pack"
+          python3 tests/matrix/handoff_soak.py "$out/linux/vmia" "$out/test.pack"
+
+
   linux:
+    if: "!inputs.live_handoff && !inputs.handoff_soak && !inputs.terminal_only"
     name: Release baseline (Linux x64)
     runs-on: [self-hosted, Linux, X64, vmia]
     timeout-minutes: 40
@@ -31,7 +83,7 @@ jobs:
 
   macos:
     name: Release baseline (macOS ARM64)
-    if: inputs.full || vars.VMIA_MACOS_RUNNER == 'true'
+    if: inputs.full || (!inputs.live_handoff && !inputs.handoff_soak && vars.VMIA_MACOS_RUNNER == 'true' && !inputs.terminal_only)
     runs-on: [self-hosted, macOS, ARM64, vmia]
     timeout-minutes: 40
     steps:
@@ -42,7 +94,7 @@ jobs:
 
   windows-build:
     name: Cross-build Windows x64 and guest fixture
-    if: vars.VMIA_WINDOWS_RUNNER == 'true'
+    if: "!inputs.live_handoff && !inputs.handoff_soak && vars.VMIA_WINDOWS_RUNNER == 'true'"
     runs-on: [self-hosted, Linux, X64, vmia]
     timeout-minutes: 30
     steps:
@@ -50,6 +102,19 @@ jobs:
         with:
           persist-credentials: false
       - run: sh tests/release/windows_fixture.sh dist/windows-smoke
+      - name: Build Windows host unit tests on manual runs
+        if: github.event_name == 'workflow_dispatch' && !inputs.terminal_only
+        run: |
+          sh tests/windows/run.sh --build-only "$RUNNER_TEMP/windows-tests"
+          mkdir -p dist/windows-smoke/tests
+          cp "$RUNNER_TEMP"/windows-tests/test_*.exe dist/windows-smoke/tests/
+      - name: Pack Alpine for manual Windows checks
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/alpine.tar.gz" \
+            https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz
+          echo "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239  $RUNNER_TEMP/alpine.tar.gz" | sha256sum -c -
+          python3 runtime/tools/pack_rootfs.py "$RUNNER_TEMP/alpine.tar.gz" dist/windows-smoke/alpine.pack
       - uses: actions/upload-artifact@v4
         with:
           name: windows-smoke
@@ -58,7 +123,7 @@ jobs:
           if-no-files-found: error
 
   windows:
-    name: Windows x64 shadow engine (trusted fixture only)
+    name: Windows x64 AppContainer and shadow engine
     needs: windows-build
     runs-on: [self-hosted, Windows, X64, vmia]
     timeout-minutes: 10
@@ -67,18 +132,47 @@ jobs:
         with:
           name: windows-smoke
           path: ${{ runner.temp }}/vmia-smoke
-      - name: Run trusted counter in service session without AppContainer
+      - name: Check default worker isolation and run the Linux counter
+        id: archive
+        shell: powershell
+        run: |
+          & (Join-Path $env:RUNNER_TEMP 'vmia-smoke/windows_smoke.ps1')
+      - name: Check interactive run and exec in separate Windows consoles
+        shell: powershell
+        run: |
+          Set-Location (Join-Path $env:RUNNER_TEMP 'vmia-smoke')
+          $env:VMIA_HOME = Join-Path $PWD 'state'
+          .\terminal.exe
+          if ($LASTEXITCODE -ne 0) { throw "ConPTY failed ($LASTEXITCODE)" }
+      - name: Run Alpine BusyBox and an interactive shell with the default sandbox
+        if: "!cancelled() && github.event_name == 'workflow_dispatch' && steps.archive.outcome == 'success'"
         shell: powershell
         run: |
           $work = Join-Path $env:RUNNER_TEMP 'vmia-smoke'
           $env:VMIA_HOME = Join-Path $work 'state'
-          $vmia = Join-Path $work 'vmia.exe'
-          & $vmia --version
-          if ($LASTEXITCODE -ne 0) { throw 'vmia --version failed' }
-          # Session 0 cannot initialize the AppContainer desktop. Run only the
-          # fixed, locally built counter, never a user-supplied image or ELF.
-          $actual = & $vmia run --engine shadow --sandbox none --root (Join-Path $work 'root') /usr/bin/counter
-          if ($LASTEXITCODE -ne 0) { throw "vmia run failed ($LASTEXITCODE)" }
-          $expected = @(1..12 | ForEach-Object { "tick $_" }) + 'DONE'
-          $actual
-          if (($actual -join "`n") -cne ($expected -join "`n")) { throw 'Unexpected counter output' }
+          $vmia = Join-Path $work 'vmia-windows-x86_64/vmia.exe'
+          $arch = & $vmia run --root (Join-Path $work 'alpine.pack') /bin/busybox uname -m
+          if ($LASTEXITCODE -ne 0 -or $arch -cne 'x86_64') { throw "Unexpected Alpine result ($LASTEXITCODE) $arch" }
+          $arch
+          Set-Location $work
+          .\terminal.exe alpine
+          if ($LASTEXITCODE -ne 0) { throw "Interactive shell failed ($LASTEXITCODE)" }
+      - name: Check Windows first launch, persistent storage and Alpine packages
+        if: github.event_name == 'workflow_dispatch'
+        timeout-minutes: 7
+        shell: powershell
+        run: |
+          & (Join-Path $env:RUNNER_TEMP 'vmia-smoke/windows_environment.ps1')
+      - name: Run Windows host unit tests
+        if: github.event_name == 'workflow_dispatch' && !inputs.terminal_only
+        shell: powershell
+        run: |
+          $tests = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'vmia-smoke/tests/test_*.exe'))
+          if (!$tests.Count) { throw 'Missing Windows host tests' }
+          $failed = @()
+          foreach ($test in $tests) {
+            Write-Output $test.Name
+            & $test.FullName
+            if ($LASTEXITCODE -ne 0) { $failed += "$($test.Name) ($LASTEXITCODE)" }
+          }
+          if ($failed.Count) { throw "Failed Windows tests: $($failed -join ', ')" }

@@ -15,6 +15,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include "host/common/socket_addr.h"
+#include "route.h"
 
 static int failure(void) { return -linux_errno_from_wsa(WSAGetLastError()); }
 
@@ -135,6 +136,21 @@ static int connect_socket(KernelHostSocket socket, const KernelSockaddr *address
     struct sockaddr_storage native;
     int length = to_native(address, size, &native);
     if (length < 0) return length;
+    // A nonblocking Winsock connect can return WSAEWOULDBLOCK even without an
+    // IPv6 route. Give address selection (including musl's UDP probes) Linux's
+    // immediate ENETUNREACH in that case. Leave mapped IPv4 and unsupported
+    // routing queries to Winsock.
+    if (native.ss_family == AF_INET6 && !IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)&native)->sin6_addr)) {
+        struct sockaddr_storage local = {0};
+        DWORD bytes = 0;
+        const struct in6_addr *destination = &((const struct sockaddr_in6 *)&native)->sin6_addr;
+        if (WSAIoctl((SOCKET)socket, SIO_ROUTING_INTERFACE_QUERY, &native, (DWORD)length, &local,
+                     sizeof(local), &bytes, NULL, NULL) == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAENETUNREACH) return -LINUX_ENETUNREACH;
+        } else if (windows_route_scope_mismatch(destination, &local, bytes)) {
+            return -LINUX_ENETUNREACH;
+        }
+    }
     return connect((SOCKET)socket, (const struct sockaddr *)&native, length) ? failure() : 0;
 }
 

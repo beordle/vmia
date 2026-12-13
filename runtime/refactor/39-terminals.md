@@ -62,7 +62,7 @@ master 那边边读边收，写一次返回 200000（`pty.c` 的 `bulk-output`�
 | --- | --- | --- |
 | Linux x86-64 | core（`KERNEL_BUILTIN_PTS`） | `tests/linux/pty.c`、`tty.c`（作业控制、busybox sh 的交互模式）都通过。宿主的终端名（`-t` 时的 stdin、`/dev/pts/N` 中 core 没有的编号）仍经 devfs 的退回到宿主。 |
 | wasm | core | 唯一的终端来源。 |
-| Windows x64、ARM64 | core | 挂载表由 core 建（`core/fs/mount_plan.h`），`KERNEL_BUILTIN_PTS` 在每个宿主上都开着。只编译过：本机没有 wine，S、N、M 没跑。 |
+| Windows x64、ARM64 | core | 挂载表由 core 建（`core/fs/mount_plan.h`），`KERNEL_BUILTIN_PTS` 在每个宿主上都开着。x64 用原生 ConPTY 测试 run 和 exec，ARM64 仅交叉编译。 |
 | macOS | core | 同上；core 没有的名字仍退回 `darwin_devices_ops`（根的 `dev/` 和实例的终端）。只编译过。 |
 
 原生 worker 用 core 的伪终端，而不是宿主的，理由是第 1 节的三条：同一份语义，guest 的进程组
@@ -212,3 +212,104 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 - 槽位之间用合法 HTML 注释（`<!-- ... -->`）占位填充；`--patch-rootfs FILE.html NEW.pack` 在 `0x00200000` 原地替换 `rootfs`，前 2 MiB（`shell` + `wasm`）字节级不变。
 - `file://` 下浏览器发出的 WebSocket `Origin` 为 `null`；`runtime/embed/wisp/cloudflare/wrangler.jsonc` 默认 `ALLOWED_ORIGINS` 为 `https://wisp.me,null`，离线双击的 HTML 可直连 `wss://proxy.wisp.me/` 出网。
 - 回归测试：`tests/web/test_single_html.sh`（H1 固定偏移与 `--patch-rootfs`、H2 离线厚包 Chrome `file://` 启动、H3 2.0 MiB 轻壳 `file://` + 远程 CORS `--rootfs-url`、H4 页面内 Snapshot → Load `.snap` 闭环）。未验项：iOS 文件 App 无法以 Safari 打开本地 `.html`（需走 HTTPS 链接或 iOS App `WKWebView`）；桌面 Safari 实机已手动确认可打开，自动化测试目前跑在 headless Chrome。
+
+### Windows 控制台和 guest 终端
+
+在 Windows 上，首个进程加入实例并取得进程表和对象池后，才能创建 core 的伪终端。
+启动器在 run 和 exec 共用一套控制台设置。交互式输入交给 guest 行规程做回显、
+编辑和信号处理，真实控制台使用 UTF-8 与 VT，命令结束后恢复原来的模式与代码页。
+重定向的句柄不修改控制台设置。worker 退出时先取消阻塞的输入，再由唯一的输出线程
+排空剩余字节。输出仍然阻塞时取消写入，两个线程都结束才释放 master。
+
+tests/release/windows_terminal.c 在服务会话里创建两个独立的 ConPTY，分别运行
+run -it 和 exec -it。tests/release/terminal_guest.c 检查三个标准流、按键、UTF-8、
+SIGINT、窗口大小及 SIGWINCH。测试不依赖交互式桌面。
+
+无参数启动复用 `vmia shell`。只有三个标准句柄都指向控制台且控制台中只有启动器
+一个进程时，启动器才显示用法提示，并在状态码 125 时等回车，避免错误随窗口消失。
+显式命令、已有命令行会话和重定向不等回车。此判断依据控制台的归属，无法辨别
+资源管理器与其他分配独立控制台的宿主，也无法区别客体主动返回的 125。
+下载、校验和安装期间，启动器使用 UTF-8 解释命令行路径。控制台代码页只影响显示
+和输入，不能代替文件路径的字符集设置。
+
+检查 C 交叉编译 Windows x64 启动器与 ConPTY 驱动，D 交叉编译 ARM64。
+手动 release preflight 在 x64 上从解压后的文件直接无参数启动，分别覆盖状态目录
+不可写与首次安装、Ctrl+D、持久化。Alpine 交互测试检查历史、清行、行内修改和中断
+前台命令。等前台子进程输出就绪标记后才发 Ctrl+C，等新提示符出现后再输入下一行。
+ConPTY 不覆盖资源管理器的界面、输入法或鼠标选择。
+
+分配 PTY 的 Windows 启动器为缺少 `TERM` 的调用环境补充 `xterm-256color`。
+run、shell 和 exec 复用这一规则。现有 `TERM` 和显式 `-e TERM=...` 优先，非 PTY 命令不补。
+手动预检在无 `TERM` 的环境下用真实登录 shell 运行 Vim、Nano 和 BusyBox top。
+检查 Vim 状态栏从 91×27 变成 104×32、两个编辑器保存的内容、top 调整尺寸后重绘，
+以及每个程序退出后的 `stty -g`。另用 Python 分配并写入 48 MiB、运行忙循环，检查 procfs、sysinfo 和批处理 top。
+
+Windows 的 exec 客户端可以来自另一个控制台。terminal.c 将控制台留在客户端，
+只交给 worker 可复制的管道。exec -t 的输入管道按顺序传递按键和窗口大小：
+三个 16 位字段分别为字节数、列数、行数。字节数为零表示调整大小，否则随后是
+最多 1024 字节的输入。输出管道是字节流。普通 exec 和 run 不用这层封装。
+
+当进程已经进入 kernel_ptable_begin_exit，信号入队仍报告成功，但不再投递。
+这样在退出清理时关闭 PTY master 不会让 SIGHUP 替换进程的退出状态。正常运行的
+会话首进程仍接收挂断信号。test_process_table.c 同时检查两条路径，原生 Windows
+预检检查 run 和 exec 返回 0、Alpine 交互式 shell 执行 exit 37 后返回 37。
+
+### Windows 实例的资源汇总
+
+同一实例的 shell、exec 和子进程共享进程表中的最新样本。broker 在恢复首个 worker 前发布初值，
+随后由现有的作业完成端口线程每秒采集一次 CPU 时间。采样拿不到进程表锁时保留上次结果，不阻塞退出通知。
+样本不写入快照，迁移后新 broker 从头累计。
+
+- `/proc/stat` 汇总 Windows Job 的用户态和内核态 CPU 时间，包含翻译开销和已退出 worker。
+  空闲时间由可用逻辑处理器数乘以经过时间，再扣除实例消耗的时间估算。没有逐核拆分。
+- `/proc/meminfo` 统计实例内的 guest 驻留页，`Shmem` 包含去重后的共享驻留页。没有 guest 提交量统计，省略 `Committed_AS`。
+  实例没有内存配额，`MemTotal` 取宿主物理内存作参照。`MemFree` 和 `MemAvailable`
+  都取参照值减去实例驻留量，下限为零。这个差额不反映宿主内存压力，也不保证能分配到。
+- `/proc/loadavg` 每五秒按进程表中的可运行线程数更新一次 1、5、15 分钟指数平均。
+  停止、睡眠和已退出的线程不计入负载，未单独统计 Linux 不可中断的 I/O 等待。
+  当前任务数在读取时统计。反复读取不影响平均值。`sysinfo` 共用负载、内存与任务统计。
+
+### Windows 进程行
+
+默认每个 guest 进程有独立的 Windows worker。worker 进入程序时发布首份读数。
+broker 每秒查询一次 GetProcessTimes，包含已退出线程的 CPU 时间。
+它持有进程句柄，按 host ID 查找仍存活的独占 worker，命中缓存也核对记录。
+等待回收的僵尸、正在退出的进程、共享父进程的 vfork 子进程都不接收采样。
+实验性的多进程共用 worker 模式没有拆分 CPU 时间。这里也没有逐线程 CPU 拆分。
+
+BusyBox top 默认列出 VSZ 和 %VSZ，来自 guest 映射总大小（含独立的初始栈）。
+在地址空间写锁内发布，映射或解除映射后重新计算。没有大小变化的权限调整沿用已有值。
+`/proc/PID/stat`、`status`、`statm` 分别按字节和页、KiB、页输出。
+
+### Windows 按需统计驻留内存
+
+进程目录中的 stat、status、statm 在打开文件生成内容时请求 RSS。枚举目录和查询文件属性不触发采样。
+三者共用进程表中的样本，最长缓存一秒。映射变化（包括同样大小的替换）与更换宿主进程会清空缓存。
+CPU 定时采样不读写 RSS。缓存不进入快照。
+
+本进程直接采样，跨进程请求由目标的现有 relay 经 KERNEL_REMOTE_RESIDENT 处理。
+请求携带 PID 的分配标识，目标核对后在地址空间读锁下采样，一起返回 VSZ 和 RSS。
+同一进程的并发采样由独立互斥锁串行化。扫描期间不持有共享进程表锁。
+
+只查询 guest 映射和初始栈对应的宿主页，不读取页内容。通常每批最多向 QueryWorkingSetEx
+查询 4096 个地址。映射达到 256 MiB 且 worker 工作集小于映射一半时，优先用 QueryWorkingSet
+枚举驻留页并与翻译后的地址范围匹配。临时缓冲区限制为 16 MiB。地址不连续、别名、工作集
+增长导致缓冲区不足等情况退回分批查询。共享页按映射计入每个进程，不能直接相加当作实例驻留量。
+statm 的共享页等其他分类尚未拆分。
+
+### 实例内存的按需去重
+
+读取 meminfo 或调用 sysinfo 时，core/task/memory_usage.c 复用一秒内的汇总样本。
+缓存过期后只枚举有地址空间的存活进程，持有进程表锁时只取成员标识。目标进程通过已有 relay
+回答请求。查询按进程依次完成，不冻结实例。各进程的读数可能有时间差，退出或映射变化
+可在下一次采样反映。没有查询时，broker 不检查工作集和私有提交量。
+
+普通映射和初始栈按驻留字节累加。只对带有效 KernelObjectId 的 GUEST_SHARED 映射
+传递页位图。按对象编号、代次和对象内页偏移合并，不同虚拟地址的别名和部分重叠都按页计一次。
+映射超过传输块时分批处理。查询方只为驻留页所在的区间分配临时位图，结束后释放。
+私有镜像页、写时复制和没有对象标识的映射按各自地址空间计量，不尝试推断 Windows 的物理共享。
+测试覆盖缓存命中、别名、高偏移、跨传输块和父子进程共享匿名映射。
+
+`tests/release/process_usage.py` 在原生 Linux 和 Windows 上的 guest 中检查父子进程的 CPU 差异，
+以及触碰和释放 48 MiB 映射时的 VSZ、RSS 变化。另用 384 MiB 映射检查只写入 24 MiB 时的驻留量。Windows 预检还用 busybox yes 检查
+top 连续刷新时的进程行。核心测试覆盖只读线程视图、进程退出和宿主 PID 复用。

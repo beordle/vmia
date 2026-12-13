@@ -70,7 +70,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 27,
+    KERNEL_PID_TABLE_VERSION = 31,
     KERNEL_DARWIN_CONTAINERS = 128,
     KERNEL_DARWIN_CONTAINER_TOKEN = 33, // 128 random bits as hex, plus NUL
     KERNEL_PROC_WATCHES = HOST_PROC_WATCHES,
@@ -167,7 +167,11 @@ typedef struct {
     // What the host needs to reach it: for a process, its host process; for a thread, its host
     // process and its host thread. Opaque to core/ (a host pid, a Windows process id...).
     int64_t host, host_thread;
-    uint64_t user_ns, system_ns; // process: the host's CPU accounting during exit and after death
+    uint64_t user_ns, system_ns; // process: cumulative CPU, including the final sample at exit
+    // Live memory counters belong to this binding only. Never stored in a snapshot.
+    uint64_t mapped_bytes, resident_bytes;
+    int64_t resident_at_ns; // host monotonic time, 0 until sampled for these mappings
+    int dedicated_worker; // this process alone may charge its host's CPU time
     uint64_t children_user_ns, children_system_ns; // process: CPU time credited by consuming guest waits
     uint64_t start_ns;  // when it was created, on the monotonic clock
     uint64_t identity; // each allocation of a numeric pid/tid has its own identity
@@ -392,6 +396,23 @@ typedef struct {
     uint8_t bytes[KERNEL_DARWIN_SANDBOX_BYTES];
 } KernelDarwinSandboxPolicy;
 
+// Guest memory is sampled by readers, independently of the supervisor's CPU
+// clock. Neither kind of sample is stored in a snapshot.
+typedef struct {
+    uint64_t resident, shared;
+    int64_t at_ns;
+} KernelMemoryTotals;
+
+typedef struct { int32_t pid; uint64_t identity; } KernelMemoryMember;
+typedef struct {
+    uint64_t elapsed_ns, user_ns, system_ns, idle_ns;
+    uint64_t capacity;
+    KernelMemoryTotals memory;
+    uint32_t loads[3]; // 16 fractional bits, as in sysinfo
+    unsigned running, tasks;
+    int32_t last_pid;
+} KernelUsageSample;
+
 typedef struct {
     uint32_t owner;
     char path[KERNEL_PID_EXE];
@@ -407,6 +428,7 @@ typedef struct {
     // The instance's standard user (core/task/cred.h, KernelIdentity): the owner of host files that
     // record none, and the identity its first process started with.
     uint32_t standard_uid, standard_gid;
+    KernelUsageSample usage;
     uint64_t last_identity; // increases even when the pid allocator wraps
     KernelPidTerminal terminals[KERNEL_PID_TERMINALS];
     KernelPidRecord records[KERNEL_PID_SLOTS];
@@ -899,11 +921,28 @@ void kernel_ptable_pidfd_made(KernelProcessTable *table, int32_t pid, uint64_t i
 // when the table does not have it (not reaped yet, named by no pidfd, or past the last
 // KERNEL_PID_EXITS).
 int kernel_ptable_reaped_status(KernelProcessTable *table, int32_t observer, uint64_t identity, int32_t *status);
+
+static inline uint64_t kernel_usage_free(const KernelUsageSample *s) {
+    return s->memory.resident < s->capacity ? s->capacity - s->memory.resident : 0;
+}
+// One summary for /proc and sysinfo. Returns 0 on hosts without a sampler.
+int kernel_ptable_usage(KernelProcessTable *table, KernelUsageSample *out);
+void kernel_ptable_sample(KernelProcessTable *table, KernelUsageSample sample, unsigned cpus);
+// Snapshot the identities of the live address spaces without holding the
+// process table lock across host queries or requests to a different worker.
+size_t kernel_ptable_memory_members(KernelProcessTable *table, KernelMemoryMember *members, size_t capacity);
+void kernel_ptable_memory_publish(KernelProcessTable *table, KernelMemoryTotals totals);
+void kernel_ptable_mappings(KernelProcessTable *table, int32_t pid, uint64_t bytes, int dedicated);
+// The supervisor pins the host until after publication. Never waits for a worker.
+void kernel_ptable_sample_worker(KernelProcessTable *table, int64_t host, uint64_t user_ns, uint64_t system_ns);
+// Only the address space owner publishes RSS, under the memory read lock.
+int kernel_ptable_resident(KernelProcessTable *table, int32_t pid, uint64_t identity, uint64_t bytes, int64_t now);
+
 // The ids of the processes (threads too with `threads`) from `after` up, in order, at most `max`:
 // how many. For /proc.
 // The counter is valid only during the life of the process leader.
-_Atomic uint64_t *kernel_ptable_resident(KernelProcessTable *table, int32_t pid);
-unsigned kernel_ptable_usage(KernelProcessTable *table, uint64_t *resident);
+_Atomic uint64_t *kernel_ptable_resident_counter(KernelProcessTable *table, int32_t pid);
+unsigned kernel_ptable_count_resident(KernelProcessTable *table, uint64_t *resident);
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max);
 // The ids of the threads of process `pid`, its own first, in order, at most `max`: how many, or
 // -ESRCH. For /proc/PID/task.

@@ -1,6 +1,7 @@
 // The Windows transport of an instance's control channel (control.h).
 
 #include "control.h"
+#include "handoff.h"
 #include "signals.h"
 #include "worker_options.h"
 #include "../../core/task/sys_process.h"
@@ -8,9 +9,11 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include "core/task/clock.h"
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "desktop_api.h"
 
 enum { PIPE_BYTES = 64 * 1024, PATH_CHARS = 1024 };
 
@@ -33,8 +36,8 @@ static int pipe_path(const char *state_dir, const char *name, wchar_t *out, size
     wchar_t full[PATH_CHARS];
     DWORD count = directory ? GetFullPathNameW(directory, PATH_CHARS, full, NULL) : 0;
     int length = -1;
-    if (count && count < PATH_CHARS && leaf && !wcspbrk(leaf, L"\\/:")) {
-        CharLowerBuffW(full, count);
+    if (count && count < PATH_CHARS && leaf && windows_user32() && !wcspbrk(leaf, L"\\/:")) {
+        windows_user32()->CharLowerBuffW(full, count);
         uint64_t hash = 0xcbf29ce484222325ull; // FNV-1a
         for (DWORD i = 0; i < count; ++i) {
             hash = (hash ^ (full[i] & 0xff)) * 0x100000001b3ull;
@@ -107,6 +110,17 @@ int windows_control_listen(const char *state_dir, const char *name, WindowsContr
 }
 
 void windows_control_release(WindowsControlName *taken) {
+    if (taken->listener) {
+        // CloseHandle can wait for a synchronous ConnectNamedPipe to complete.
+        // Cancel on the accepting thread and join it before touching its pipe.
+        // Retry if shutdown raced the interval just before ConnectNamedPipe.
+        SetEvent(taken->shutdown);
+        do {
+            CancelSynchronousIo(taken->listener);
+        } while (WaitForSingleObject(taken->listener, 10) == WAIT_TIMEOUT);
+        CloseHandle(taken->listener);
+    }
+    if (taken->shutdown) CloseHandle(taken->shutdown);
     if (taken->pipe != INVALID_HANDLE_VALUE) CloseHandle(taken->pipe);
     if (taken->record != INVALID_HANDLE_VALUE) CloseHandle(taken->record);
     *taken = (WindowsControlName){.pipe = INVALID_HANDLE_VALUE, .record = INVALID_HANDLE_VALUE};
@@ -240,14 +254,16 @@ static DWORD WINAPI client_main(void *argument) {
 
 static DWORD WINAPI accept_main(void *argument) {
     (void)argument;
-    for (;;) {
-        WaitForSingleObject(server.places, INFINITE);
+    HANDLE waiting[] = {server.name->shutdown, server.places};
+    while (WaitForMultipleObjects(2, waiting, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
         HANDLE pipe = server.name->pipe;
         // A client that connected before this is as good as one that connects now.
         int connected = ConnectNamedPipe(pipe, NULL) || GetLastError() == ERROR_PIPE_CONNECTED;
+        if (WaitForSingleObject(server.name->shutdown, 0) == WAIT_OBJECT_0) break;
         // The next client's end exists before this one's can close, so the name never lapses.
         HANDLE next;
-        while ((next = server_end(server.name->path, 0)) == INVALID_HANDLE_VALUE) Sleep(50);
+        while ((next = server_end(server.name->path, 0)) == INVALID_HANDLE_VALUE)
+            if (WaitForSingleObject(server.name->shutdown, 50) != WAIT_TIMEOUT) return 0;
         server.name->pipe = next;
         HANDLE thread = connected ? CreateThread(NULL, 256 * 1024, client_main, pipe, 0, NULL) : NULL;
         if (thread) {
@@ -257,6 +273,7 @@ static DWORD WINAPI accept_main(void *argument) {
             ReleaseSemaphore(server.places, 1, NULL);
         }
     }
+    return 0;
 }
 
 int windows_control_serve(WindowsControlName *taken, HANDLE worker, HANDLE give, void (*stop)(void)) {
@@ -266,9 +283,13 @@ int windows_control_serve(WindowsControlName *taken, HANDLE worker, HANDLE give,
     server.stop = stop;
     InitializeCriticalSection(&server.hand);
     if (!(server.places = CreateSemaphoreW(NULL, CLIENTS_AT_ONCE, CLIENTS_AT_ONCE, NULL))) return -1;
-    HANDLE thread = CreateThread(NULL, 256 * 1024, accept_main, NULL, 0, NULL);
-    if (!thread) return -1;
-    CloseHandle(thread);
+    taken->shutdown = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (taken->shutdown) taken->listener = CreateThread(NULL, 256 * 1024, accept_main, NULL, 0, NULL);
+    if (!taken->listener) {
+        CloseHandle(server.places);
+        DeleteCriticalSection(&server.hand);
+        return -1;
+    }
     return 0;
 }
 
@@ -454,6 +475,7 @@ int windows_control_list(const char *state_dir, void (*each)(void *context, cons
 typedef struct {
     HANDLE file;
     wchar_t path[PATH_CHARS], partial[PATH_CHARS];
+    int hold, defer_sync;
 } FileSink;
 
 static int sink_write(void *sink, const void *data, size_t size) {
@@ -462,13 +484,20 @@ static int sink_write(void *sink, const void *data, size_t size) {
 
 static int sink_publish(void *context) {
     FileSink *sink = context;
-    int flushed = FlushFileBuffers(sink->file);
-    CloseHandle(sink->file);
+#ifdef VMIA_HANDOFF_PROFILE
+    long long start = host_clock_monotonic_ns();
+#endif
+    DWORD flags = MOVEFILE_REPLACE_EXISTING;
+    if (!sink->defer_sync) flags |= MOVEFILE_WRITE_THROUGH;
+    int flushed = sink->defer_sync || FlushFileBuffers(sink->file);
+    int closed = CloseHandle(sink->file);
     sink->file = INVALID_HANDLE_VALUE;
-    if (!flushed || !MoveFileExW(sink->partial, sink->path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return -LINUX_EIO;
+    if (!flushed || !closed || !MoveFileExW(sink->partial, sink->path, flags)) return -LINUX_EIO;
     sink->partial[0] = 0;
-    return 0;
+#ifdef VMIA_HANDOFF_PROFILE
+    if (sink->hold) fprintf(stderr, "handoff publish %lld %lld\n", start, (long long)host_clock_monotonic_ns());
+#endif
+    return sink->hold ? handoff_exchange("FROZEN\n", 7, 'C') : 0;
 }
 
 static HANDLE connect_pipe(const wchar_t *path) {
@@ -515,6 +544,13 @@ int windows_control_request(const char *state_dir, const char *name, const char 
         }
     }
     ControlStream stream = {stream_read, stream_write, &pipe};
+    // The normal exit protocol keeps the source frozen until the
+    // controller authorizes the commit. Closing the stream resumes it.
+    // Only the managed controller may assume responsibility for durability
+    // before authorizing exit. The worker still sees a normal snapshot-exit.
+    sink.defer_sync = !strcmp(command, "snapshot-hold-deferred");
+    sink.hold = sink.defer_sync || !strcmp(command, "snapshot-hold");
+    if (sink.hold) command = "snapshot-exit";
     ControlSink control_sink = {sink_write, sink_publish, &sink};
     result = kernel_control_request(&stream, command, file ? &control_sink : NULL, message, capacity);
     if (sink.file != INVALID_HANDLE_VALUE) CloseHandle(sink.file);

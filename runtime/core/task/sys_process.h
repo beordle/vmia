@@ -17,6 +17,10 @@
 // The process table of `process`'s instance, or NULL.
 KernelProcessTable *kernel_process_table(const KernelProcess *process);
 
+// On entry or with the memory write lock held. Size matches the guest mappings
+// listed in /proc/PID/maps, including the separately tracked initial stack.
+void kernel_process_publish_memory(KernelProcess *process, int dedicated);
+
 // The instance's first process: `task` is its first thread, `host` and `host_thread` what the
 // host knows them by, `program` what it runs (kernel_process_show), or NULL when the host chooses
 // it later. Gives the process its pid (1 in a new instance) and the thread its tid. 0 or a

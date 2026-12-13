@@ -12,6 +12,7 @@ void kernel_locks_init(KernelLocks *locks) {
     kernel_rwlock_init(&locks->mm);
     kernel_rwlock_init(&locks->files);
     kernel_mutex_init(&locks->signals);
+    kernel_mutex_init(&locks->resident);
 }
 
 // The locks `cls` stands for, as KERNEL_HELD_* bits.

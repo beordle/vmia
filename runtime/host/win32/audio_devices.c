@@ -9,14 +9,15 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include "desktop_api.h"
 
 static UINT device_count(bool input) {
-    return input ? waveInGetNumDevs() : waveOutGetNumDevs();
+    return input ? windows_winmm()->waveInGetNumDevs() : windows_winmm()->waveOutGetNumDevs();
 }
 
 static MMRESULT device_message(bool input, UINT index, UINT message, DWORD_PTR first, DWORD_PTR second) {
-    return input ? waveInMessage((HWAVEIN)(UINT_PTR)index, message, first, second)
-                 : waveOutMessage((HWAVEOUT)(UINT_PTR)index, message, first, second);
+    return input ? windows_winmm()->waveInMessage((HWAVEIN)(UINT_PTR)index, message, first, second)
+                 : windows_winmm()->waveOutMessage((HWAVEOUT)(UINT_PTR)index, message, first, second);
 }
 
 static bool endpoint_id(bool input, UINT index, wchar_t out[WINDOWS_AUDIO_DEVICE_ID]) {
@@ -42,6 +43,7 @@ bool windows_audio_resolve_device(bool input, const char *id, UINT *index) {
         *index = WAVE_MAPPER;
         return true;
     }
+    if (!windows_winmm()) return false;
     UINT count = device_count(input);
     for (UINT i = 0; i < count; ++i) {
         wchar_t endpoint[WINDOWS_AUDIO_DEVICE_ID];
@@ -82,7 +84,7 @@ static void friendly_name(IMMDevice *device, char *name, int capacity) {
             if (bytes > 0 && bytes <= capacity)
                 WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.pwszVal, -1, name, capacity, NULL, NULL);
         }
-        PropVariantClear(&value);
+        windows_ole32()->PropVariantClear(&value);
         IPropertyStore_Release(properties);
     }
 }
@@ -111,8 +113,8 @@ static bool list_wave_devices(HANDLE console, bool input) {
     for (UINT i = 0; i < count; ++i) {
         WAVEINCAPSW capture = {0};
         WAVEOUTCAPSW playback = {0};
-        if (input ? waveInGetDevCapsW(i, &capture, sizeof(capture)) :
-                    waveOutGetDevCapsW(i, &playback, sizeof(playback))) continue;
+        if (input ? windows_winmm()->waveInGetDevCapsW(i, &capture, sizeof(capture)) :
+                    windows_winmm()->waveOutGetDevCapsW(i, &playback, sizeof(playback))) continue;
         wchar_t *product = input ? capture.szPname : playback.szPname;
         product[MAXPNAMELEN - 1] = 0;
         wchar_t endpoint[WINDOWS_AUDIO_DEVICE_ID];
@@ -145,19 +147,20 @@ static bool list_direction(IMMDeviceEnumerator *devices, HANDLE console, bool in
                 printed = print_device(console, input, id, preferred && !wcscmp(preferred, endpoint), name);
             }
         }
-        CoTaskMemFree(endpoint);
+        windows_ole32()->CoTaskMemFree(endpoint);
         IMMDevice_Release(device);
     }
-    CoTaskMemFree(preferred);
+    windows_ole32()->CoTaskMemFree(preferred);
     IMMDeviceCollection_Release(collection);
     return printed;
 }
 
 int windows_audio_list_devices(void) {
-    HRESULT initialized = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (!windows_winmm() || !windows_ole32()) return 1;
+    HRESULT initialized = windows_ole32()->CoInitializeEx(NULL, COINIT_MULTITHREADED);
     IMMDeviceEnumerator *devices = NULL;
     if (SUCCEEDED(initialized))
-        CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER, &IID_IMMDeviceEnumerator,
+        windows_ole32()->CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER, &IID_IMMDeviceEnumerator,
                          (void **)&devices);
     HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD mode;
@@ -166,6 +169,6 @@ int windows_audio_list_devices(void) {
                                                  "DIRECTION\tID\tDEFAULT\tNAME\n") &&
                    list_direction(devices, console, false) && list_direction(devices, console, true);
     if (devices) IMMDeviceEnumerator_Release(devices);
-    if (SUCCEEDED(initialized)) CoUninitialize();
+    if (SUCCEEDED(initialized)) windows_ole32()->CoUninitialize();
     return !printed || ferror(stdout) ? 1 : 0;
 }

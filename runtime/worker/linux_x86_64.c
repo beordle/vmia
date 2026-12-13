@@ -96,6 +96,8 @@
 #include "../host/linux/snapshot_lazy.h"
 #include "../host/posix/postcopy_tcp.h"
 #include "host/posix/snapshot_session.h"
+#include "host/posix/handoff.h"
+#include "host/posix/preflight.h"
 #include "core/snapshot/http_source.h"
 #include "core/snapshot/session_coord.h"
 #include "core/event/shared_pipe.h"
@@ -326,6 +328,7 @@ static struct {
     DirFs root;
     KernelIndexFs root_index;
     int pack;
+    char pack_hash[65];
     void *pack_bytes;
     size_t pack_size;
     SnapshotHttpImageFs http_image;
@@ -1679,13 +1682,18 @@ static KernelFsLayer open_pack(const char *path) {
                                kernel_imagefs_root(&worker.http_image.image)};
     }
     struct stat status;
-    worker.pack = open(path, O_RDONLY | O_CLOEXEC);
+    if (!worker.spec->handoff) worker.pack = open(path, O_RDONLY | O_CLOEXEC);
     if (worker.pack < 0 || fstat(worker.pack, &status) || !S_ISREG(status.st_mode) || !status.st_size)
         fail_setting("--root", "cannot open the rootfs pack");
     worker.pack_size = (size_t)status.st_size;
     worker.pack_bytes = mmap(NULL, worker.pack_size, PROT_READ, MAP_PRIVATE, worker.pack, 0);
     if (worker.pack_bytes == MAP_FAILED) fail_setting("--root", "cannot map the rootfs pack");
     if (kernel_imagefs_init(&worker.image, worker.pack_bytes, worker.pack_size)) fail_setting("--root", "not a rootfs pack");
+    worker.image.pinned = worker.spec->handoff;
+    if (worker.image.pinned && worker.pack_hash[0]) {
+        memcpy(worker.image.snapshot_identity, worker.pack_hash, sizeof(worker.pack_hash));
+        worker.image.has_snapshot_identity = 1;
+    }
     worker.image.host_file = worker.pack;
     return (KernelFsLayer){kernel_indexfs_ops_of(&worker.image.index), &worker.image.index, kernel_imagefs_root(&worker.image)};
 }
@@ -1955,35 +1963,46 @@ static int linux_restore_devices(WorkerProcess *self, KernelSnapshotRestore *res
     return err;
 }
 
+static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, SnapshotMemberRole role,
+                                 int (*emit)(void *, const void *, size_t), void *context,
+                                 char *err_msg, size_t err_cap) {
+    WorkerProcess *self = ctx->inproc_count > 1 ? ctx->inproc[index] : ctx->leader;
+    KernelTask *ctrl = ctx->inproc_count > 1 ? &ctx->inproc_ctrl[index] : ctx->control_task;
+    MmSpace space = linux_memory_view(&self->space);
+    KernelSnapshotSave save = {
+        .process = &self->process, .files = &self->kernel_files, .memory = &space,
+        .brk_start = self->space.brk_start, .brk = self->space.brk, .cpu = &worker.cpu,
+        .isa = &guest_isa, .same_cpu_only = ctx->same_cpu,
+        .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self,
+        .thread_state = thread_state, .session_member = role,
+        .description_key = role == SNAPSHOT_STANDALONE ? NULL : linux_description_key,
+        .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.gui) ? linux_extra_save_cb : NULL,
+        .compress_blocks = 1};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, emit, context);
+    int err = kernel_snapshot_capture(ctrl, &save, &writer);
+    snapshot_writer_release(&writer);
+    if (err) snprintf(err_msg, err_cap, "%s", save.message[0] ? save.message : "member capture failed");
+    return err;
+}
+
 static int linux_capture_member_cb(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
                                    SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
     (void)pid;
     LinuxSessionSaveCtx *ctx = host;
-    if (index == 0 || ctx->inproc_count > 1) {
-        WorkerProcess *self = ctx->inproc_count > 1 ? ctx->inproc[index] : ctx->leader;
-        KernelTask *ctrl = ctx->inproc_count > 1 ? &ctx->inproc_ctrl[index] : ctx->control_task;
-        MmSpace space = linux_memory_view(&self->space);
-        KernelSnapshotSave save = {
-            .process = &self->process, .files = &self->kernel_files, .memory = &space,
-            .brk_start = self->space.brk_start, .brk = self->space.brk, .cpu = &worker.cpu,
-            .isa = &guest_isa, .same_cpu_only = ctx->same_cpu,
-            .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self,
-            .thread_state = thread_state, .session_member = role,
-            .description_key = role == SNAPSHOT_STANDALONE ? NULL : linux_description_key,
-            .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.gui) ? linux_extra_save_cb : NULL,
-            .compress_blocks = 1};
-        SnapshotWriter writer;
-        snapshot_writer_init(&writer, snapshot_collect, out_buf);
-        int err = kernel_snapshot_capture(ctrl, &save, &writer);
-        snapshot_writer_release(&writer);
-        if (err) {
-            snprintf(err_msg, err_cap, "%s", save.message[0] ? save.message : "member capture failed");
-            free(out_buf->data);
-            *out_buf = (SnapshotBuffer){0};
-        }
-        return err;
-    }
+    if (index == 0 || ctx->inproc_count > 1)
+        return linux_capture_process(ctx, index, role, snapshot_collect, out_buf, err_msg, err_cap);
     return posix_snapshot_leader_fetch_peer(ctx->inst, index, out_buf, err_msg, err_cap);
+}
+
+// Only sessions need complete member images to deduplicate their shared objects.
+static int linux_emit_snapshot(LinuxSessionSaveCtx *ctx, const uint32_t *pids, unsigned count,
+                               int (*emit)(void *, const void *, size_t), void *context,
+                               char *message, size_t capacity) {
+    if (count == 1)
+        return linux_capture_process(ctx, 0, SNAPSHOT_STANDALONE, emit, context, message, capacity);
+    const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb};
+    return kernel_snapshot_session_save(emit, context, pids, count, &ops, ctx, message, capacity);
 }
 
 static void linux_peer_after_freeze(void *opaque, KernelProcess *process) {
@@ -2074,8 +2093,7 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
             kernel_signal_receive_children(processes(), &ctx.inproc[i]->process, NULL);
         }
         *control_task = ctx.inproc_ctrl[0];
-        const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb};
-        int err = kernel_snapshot_session_save(emit, context, pids, ctx.inproc_count, &ops, &ctx, message, capacity);
+        int err = linux_emit_snapshot(&ctx, pids, ctx.inproc_count, emit, context, message, capacity);
         for (unsigned i = 1; i < ctx.inproc_count; ++i) kernel_snapshot_resume(&ctx.inproc_ctrl[i]);
         return err;
     }
@@ -2109,8 +2127,7 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
         LinuxSessionSaveCtx ctx = {
             .leader = self, .control_task = control_task, .inst = inst, .same_cpu = same_cpu,
         };
-        const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb};
-        error = kernel_snapshot_session_save(emit, context, pids, count, &ops, &ctx, message, capacity);
+        error = linux_emit_snapshot(&ctx, pids, count, emit, context, message, capacity);
     }
     if (error && multi) posix_snapshot_leader_abort(inst, count);
     return error;
@@ -2318,9 +2335,11 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 // Restores the snapshot at `path` into the empty process, and shows and holds the guest to the CPU
 // it recorded. --remap names the mounts that stand for the snapshot's whatever they are
 // (KernelSnapshotRestore.remap, which takes them as one list separated by commas).
-static void linux_restore_leader_ready(void *opaque) {
-    (void)opaque;
+static int linux_restore_leader_ready(void *opaque, KernelSnapshotRestore *restore) {
     linux_reaper_watch(&worker.process_host);
+    int error = linux_restore_devices(opaque, restore);
+    if (!error && worker.spec && worker.spec->standby) error = handoff_exchange("READY\n", 6, 'G');
+    return error;
 }
 
 static int snapshot_is_http(const char *path) {
@@ -2353,6 +2372,9 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
     if (guest_cpu_host(LINUX_GUEST_MACHINE, &host)) fail("cannot read the host CPU's features");
     MmSpace space = linux_memory_view(&self->space);
     int lazy_mode = worker.spec && worker.spec->restore_lazy;
+    // A managed cut is already pinned locally. Fault it in on demand, as
+    // on Windows and Darwin. There is no post-copy peer waiting for a drain.
+    int background_fetch = !worker.spec || !worker.spec->handoff;
 
     // Probe for multi-process SNAPSHOT_SESSION before loading any guest memory.
     SnapshotSessionSource *sess_src = calloc(1, sizeof(*sess_src));
@@ -2390,7 +2412,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
     KernelSnapshotRestore restore = {
         .process = &self->process, .files = &self->kernel_files, .memory = &space, .proc = &worker.mounts.vfs.proc,
         .epolls = host_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
-        .translator = &LINUX_ISA_TRANSLATOR,
+        .translator = &LINUX_ISA_TRANSLATOR, .prefault_threads = !is_http && !is_tcp,
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .remap = remap, .thread = restore_thread, .host = self,
@@ -2410,6 +2432,9 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             if (child < 0) fail("cannot fork peer process for multi-process snapshot restore");
             if (child == 0) {
                 my_index = i;
+                // Otherwise start_control races the leader for the next command
+                // and can ask pid 1 to freeze as a peer with no peer watcher.
+                linux_broker_drop_control();
                 linux_broker_watch();
                 linux_signals_forked(&self->signals);
                 guest_vdso_clock_forked();
@@ -2451,15 +2476,14 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         restore.required_pid = (int32_t)span.pid;
         restore.source_base = span.offset;
         error = kernel_snapshot_restore_source(&restore, &member_src);
-        if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, 1))
+        if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, background_fetch))
             error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,
                                          "cannot start lazy snapshot pager");
         if (!error && !self->restoring.count)
             error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
                                          "the snapshot member has no thread");
         error = posix_snapshot_restore_member_barrier(inst, &restore, my_index, member_count, error,
-                                                      linux_restore_leader_ready, NULL);
-        if (!error && my_index == 0) error = linux_restore_devices(self, &restore);
+                                                      linux_restore_leader_ready, self);
         if (!error && my_index > 0) {
             kernel_snapshot_restore_release(&restore);
             start_linux_peer_checkpoint_watcher(self);
@@ -2519,12 +2543,14 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         }
         error = kernel_snapshot_restore(&restore, data, (size_t)status.st_size);
     }
-    if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, 1))
+    if (!error && lazy_mode && linux_snapshot_lazy_start(&self->lazy_host, &self->lazy, background_fetch))
         error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,
                                      "cannot start lazy snapshot pager");
     if (!error && !self->restoring.count) error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
                                                                  "the snapshot has no thread");
     if (!error) error = linux_restore_devices(self, &restore);
+    if (!error && self->restoring.count && worker.spec && worker.spec->standby)
+        error = handoff_exchange("READY\n", 6, 'G');
     if (!error) {
         worker.cpu = restore.cpu;
 #if defined(__aarch64__)
@@ -2815,6 +2841,12 @@ static void enter_linux_sandbox(const RunSpec *spec) {
     if (host_sandbox_enter(&policy)) fail("cannot enter the host sandbox");
 }
 
+static void open_handoff(const RunSpec *spec) {
+    const char *why = posix_handoff_open(spec->root.host, spec->restore, spec->root.read_only, spec->standby,
+                                         &worker.pack, &worker.restore_fd, worker.pack_hash);
+    if (why) fail_setting("--handoff", why);
+}
+
 int instance_run(const RunSpec *spec) {
     if (spec->engine && strcmp(spec->engine, "hv") == 0)
         fail("--engine hv is only supported on macOS Apple Silicon");
@@ -2839,6 +2871,8 @@ int instance_run(const RunSpec *spec) {
     }
     int restore = spec->restore != NULL;
     worker.spec = spec;
+    int waiting_for_cut = spec->handoff && spec->standby && !strcmp(spec->standby, "-");
+    if (spec->handoff && !waiting_for_cut) open_handoff(spec);
     linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
     // Who the guest's first process is (--user), and whether execve honors set-ID bits; a restore
     // takes both from its snapshot instead (kernel_cred_adopt).
@@ -2872,7 +2906,10 @@ int instance_run(const RunSpec *spec) {
     }
     take_name();
     open_instance(self);
-    if (restore && !snapshot_is_http(spec->restore) && !snapshot_is_tcp(spec->restore))
+    // Initialise the empty process table and broker before the standby
+    // announces PINNED. No snapshot is opened or guest started here.
+    if (waiting_for_cut) open_handoff(spec);
+    if (!spec->handoff && restore && !snapshot_is_http(spec->restore) && !snapshot_is_tcp(spec->restore))
         worker.restore_fd = open(spec->restore, O_RDONLY | O_CLOEXEC); // restore_snapshot says when it failed
     enter_linux_sandbox(spec);
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).

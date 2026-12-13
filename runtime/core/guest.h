@@ -23,6 +23,7 @@ enum {
     GUEST_NO_ACCESS = 1024,    // a reservation whose maximum protection is none
     GUEST_NO_EXEC = 2048,      // a mapped view whose maximum protection excludes execute
     GUEST_MAY_NOT_SHIFT = 12,   // shifted GUEST_READ/WRITE/EXEC that mprotect cannot add
+    GUEST_IMAGE_COPY = 1u << 15,   // shared, immutable image bytes with no external backing to reopen
 };
 
 typedef struct {
@@ -83,6 +84,9 @@ typedef struct GuestMemory {
     // Optional host page-reclaim/swap pager (e.g. ESP32 ZRAM-LZ4 + Flash swap), NULL on desktop.
     const struct GuestSwapOps *swap;
     void *swap_context;
+    // PID whose process table entry has this address space's current size.
+    // Map/unmap clears it. Permission-only changes leave the size alone.
+    int32_t size_published_to;
 } GuestMemory;
 
 typedef struct GuestSwapOps {

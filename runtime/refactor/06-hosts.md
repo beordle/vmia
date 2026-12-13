@@ -263,3 +263,11 @@ Windows x64 和 Windows ARM64 是同一个宿主（`host/win32/`），差别只�
 
 - 运行时有三个宿主：Darwin、Win32、Linux。
 - 整个回归套件可以在 CI 上运行。
+
+### Windows 目录的独占创建与权限
+
+在 Windows 上，NTFS 可能在检测到同名目录时先报告目标类型不匹配。
+仅当请求为 NT_FILE_CREATE 时，nt.c 将这个结果归为名字冲突，使普通创建和
+带 VMIA.OWNER 的独占创建都返回 Linux 的 EEXIST。非独占写目录仍返回 EISDIR。
+tests/windows/test_host_fs.c 同时检查这两个分支。原生支持扩展属性的卷用
+VMIA.OWNER 保存 chmod 的完整权限；Wine 或不支持扩展属性的卷仅以只读位近似。

@@ -1,0 +1,26 @@
+name: Wait for the paired runner
+description: Download only this attempt's public fixture or certificate
+inputs:
+  artifact:
+    description: Artifact in the current workflow run
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/github-script@v7
+      env:
+        PEER: ${{ inputs.artifact }}
+      with:
+        script: |
+          for (let n = 0; n < 100; ++n) {
+            const {data} = await github.rest.actions.listWorkflowRunArtifacts({
+              ...context.repo, run_id: context.runId, name: process.env.PEER
+            })
+            if (data.artifacts.some(a => a.name === process.env.PEER)) return
+            await new Promise(resolve => setTimeout(resolve, 5000))
+          }
+          core.setFailed('paired fixture not published')
+    - uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.artifact }}
+        path: ${{ runner.temp }}/live/public

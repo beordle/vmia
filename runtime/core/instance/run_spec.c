@@ -57,6 +57,15 @@ static int unavailable(char *message, size_t capacity, const char *setting) {
 
 int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size_t capacity) {
     char text[160];
+    if (spec->standby && (!spec->handoff || !spec->restore || spec->detach || spec->tty || spec->interactive))
+        return refuse(message, capacity, "--standby", "requires a foreground --handoff restore with dedicated stdin");
+    if (spec->handoff) {
+        if (!host->snapshot || spec->root_kind != RUN_ROOT_PACK || !spec->root.host ||
+            strstr(spec->root.host, "://") || (spec->restore && strstr(spec->restore, "://")))
+            return refuse(message, capacity, "--handoff", "requires a local root pack and local snapshot files");
+        if (spec->mount_count || spec->upper || spec->remap.count)
+            return refuse(message, capacity, "--handoff", "cannot use -v, --upper or --remap");
+    }
     if (spec->platform && strcmp(spec->platform, host->platform)) {
         snprintf(text, sizeof(text), "this vmia runs %s", host->platform);
         return refuse(message, capacity, "--platform", text);
@@ -82,6 +91,13 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
     if (spec->egress && (!strncmp(spec->egress, "ws://", 5) || !strncmp(spec->egress, "wss://", 6)) &&
         !host->relay_egress)
         return refuse(message, capacity, "--egress", "a Wisp relay is the WebAssembly host's way out; this host's is direct, socks5:// or http://");
+    if (spec->root.share) return refuse(message, capacity, "--root", "share is only available with -v");
+    for (size_t i = 0; i < spec->mount_count; ++i) {
+        if (!spec->mounts[i].share) continue;
+        if (!host->share_mounts) return unavailable(message, capacity, "-v with share");
+        if (spec->unsafe || strcmp(run_spec_sandbox(spec, host), "appcontainer"))
+            return refuse(message, capacity, "-v with share", "requires the AppContainer sandbox");
+    }
     if (!host->cache_policy) {
         if (spec->root_kind == RUN_ROOT_DIRECTORY && spec->root.cache != RUN_CACHE_DEFAULT)
             return unavailable(message, capacity, "--root with cache=");

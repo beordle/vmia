@@ -6,6 +6,8 @@
 #include "instance.h"
 #include "linux_errno.h"
 #include "core/event/epoll.h"
+#include "core/task/task.h"
+#include "core/task/memory_usage.h"
 #include "core/event/pipe.h"
 #include "core/instance/instance.h"
 #include "fs/builtin.h"
@@ -303,6 +305,104 @@ static void read_path(GuestFdTable *table, const char *path, char *buffer, size_
     if (fd >= 0) guest_fd_close(table, fd);
 }
 
+// Report all pages except the first of the second alias. A hole in one
+// mapping must not subtract a page present in another mapping.
+static unsigned scans;
+static int64_t resident_bits(const GuestMemory *memory, uint64_t bytes, uint64_t *bits) {
+    ++scans;
+    if (!bits) {
+        CHECK_EQ(memory->region_count, 2);
+        CHECK_EQ(bytes, 3 * 4096); // stack, image-backed private page, untracked page
+        return (int64_t)bytes;
+    }
+    CHECK_EQ(memory->region_count, 1);
+    CHECK_EQ(memory->stack.size, 0);
+    size_t first = memory->regions[0].offset == 63 * 4096 ? 1 : 0;
+    for (size_t i = first; i < bytes / 4096; ++i) bits[i / 64] |= UINT64_C(1) << (i % 64);
+    return (int64_t)(bytes - first * 4096);
+}
+
+static void check_memory_summary(Instance *instance, GuestFdTable *table) {
+    const uint64_t big = UINT64_C(1024) * 1024 * 1024;
+    GuestRegion regions[] = {
+        {.size = 4096, .object = {2, 7}},
+        {.size = 4096, .permissions = GUEST_SHARED},
+        {.size = 70 * 4096, .permissions = GUEST_SHARED, .object = {2, 7}, .offset = 4096},
+        {.size = 68 * 4096, .permissions = GUEST_SHARED, .object = {2, 7}, .offset = 63 * 4096},
+        {.size = 4096, .permissions = GUEST_SHARED, .object = {2, 8}, .offset = 4096},
+        {.size = big, .permissions = GUEST_SHARED, .object = {3, 1}, .offset = UINT64_C(1) << 42},
+    };
+    GuestMemory memory = {.regions = regions, .region_count = sizeof(regions) / sizeof(*regions),
+                          .stack = {.size = 4096}, .page_size = 4096};
+    HostMem mem = {.resident = resident_bits};
+    Host host = {.mem = &mem};
+    KernelProcess process = {.instance = instance, .pid = 42, .host = &host, .memory = &memory};
+    KernelTask task = {.process = &process, .tid = 42};
+    kernel_locks_init(&process.locks);
+    KernelTask *saved = kernel_current;
+    kernel_current = &task;
+    KernelProcessTable *pt = instance->processes;
+    kernel_ptable_mappings(pt, 43, 0, 1);
+    kernel_ptable_mappings(pt, 42, big + 142 * 4096, 1);
+    kernel_ptable_sample(pt, (KernelUsageSample){.capacity = 2 * big}, 2);
+    KernelStat st;
+    CHECK_EQ(try_stat("/proc/meminfo", 0, &st), 0);
+    char buffer[1024];
+    int error;
+    read_path(table, "/proc/stat", buffer, sizeof(buffer), &error);
+    CHECK(!error && !scans);
+    read_path(table, "/proc/meminfo", buffer, sizeof(buffer), &error);
+    CHECK(!error && strstr(buffer, "Shmem: 1049100 kB"));
+    CHECK(scans > 5); // 1 GiB, larger than one transfer
+    unsigned once = scans;
+    KernelUsageSample sample;
+    CHECK(kernel_ptable_usage(pt, &sample));
+    CHECK_EQ(kernel_memory_usage(&task, &sample), 0);
+    // Object (2,7) covers [1,71) union [63,131). Generation 8 adds one.
+    CHECK_EQ(sample.memory.shared, big + 131 * 4096);
+    CHECK_EQ(sample.memory.resident, big + 134 * 4096);
+    CHECK_EQ(scans, once);
+    kernel_current = saved;
+}
+
+static unsigned resident_queries;
+static int64_t count_resident(const GuestMemory *memory, uint64_t mapped, uint64_t *bits) {
+    CHECK(!bits);
+    CHECK_EQ(memory->page_size, 4096);
+    CHECK_EQ(mapped, 8192);
+    ++resident_queries;
+    return 4096;
+}
+
+static void check_resident_cache(Instance *instance, GuestFdTable *table) {
+    HostMem mem = {.resident = count_resident};
+    Host host = {.mem = &mem};
+    GuestMemory memory = {.page_size = 4096};
+    KernelProcess process = {.instance = instance, .pid = 42, .host = &host, .memory = &memory};
+    KernelTask task = {.process = &process, .tid = 42};
+    kernel_locks_init(&process.locks);
+    KernelTask *saved = kernel_current;
+    kernel_current = &task;
+    kernel_ptable_mappings(instance->processes, 42, 8192, 1);
+    KernelStat st;
+    int error;
+    char buffer[2048];
+    CHECK_EQ(try_stat("/proc/42/status", 0, &st), 0);
+    read_path(table, "/proc/42/comm", buffer, sizeof(buffer), &error);
+    CHECK(!error && resident_queries == 0);
+    read_path(table, "/proc/42/stat", buffer, sizeof(buffer), &error);
+    CHECK(!error && strstr(buffer, " 8192 1 "));
+    read_path(table, "/proc/42/status", buffer, sizeof(buffer), &error);
+    CHECK(!error && strstr(buffer, "VmRSS:\t4 kB\n"));
+    read_path(table, "/proc/42/statm", buffer, sizeof(buffer), &error);
+    CHECK(!error && !strcmp(buffer, "2 1 0 0 0 0 0\n"));
+    CHECK_EQ(resident_queries, 1);
+    kernel_ptable_mappings(instance->processes, 42, 8192, 1);
+    read_path(table, "/proc/42/statm", buffer, sizeof(buffer), &error);
+    CHECK(!error && resident_queries == 2);
+    kernel_current = saved;
+}
+
 // Every process of the instance's table has its /proc/PID; what only its own memory holds is
 // the process's alone.
 static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table) {
@@ -341,7 +441,19 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK(!error && !strncmp(buffer, "43 (sleep) S 42 42 42 0 -1 ", 27));
     read_path(table, "/proc/43/status", buffer, sizeof(buffer), &error);
     CHECK(strstr(buffer, "Name:\tsleep\n") && strstr(buffer, "PPid:\t42\n") && strstr(buffer, "Threads:\t2\n"));
-    CHECK(!strstr(buffer, "VmSize")); // its memory is not this process's to tell
+    CHECK(!strstr(buffer, "VmSize")); // no published memory yet
+    CHECK_EQ(kernel_ptable_set_host(&processes, 43, 200, 0), 0);
+    kernel_ptable_mappings(&processes, 43, 12 * 4096, 1);
+    kernel_ptable_sample_worker(&processes, 200, 250000000, 30000000);
+    KernelPidRecord owner;
+    CHECK_EQ(kernel_ptable_get(&processes, 43, &owner), 0);
+    CHECK_EQ(kernel_ptable_resident(&processes, 43, owner.identity, 5 * 4096, 100), 0);
+    read_path(table, "/proc/43/stat", buffer, sizeof(buffer), &error);
+    CHECK(!error && strstr(buffer, " 25 3 0 0 20 0 2 0 ") && strstr(buffer, " 49152 5 "));
+    read_path(table, "/proc/43/status", buffer, sizeof(buffer), &error);
+    CHECK(!error && strstr(buffer, "VmSize:\t48 kB\nVmRSS:\t20 kB\n"));
+    read_path(table, "/proc/43/statm", buffer, sizeof(buffer), &error);
+    CHECK(!error && !strcmp(buffer, "12 5 0 0 0 0 0\n"));
     read_path(table, "/proc/43/cmdline", buffer, sizeof(buffer), &error);
     CHECK(!error && !memcmp(buffer, "sleep\0" "30\0", 9));
     read_path(table, "/proc/43/comm", buffer, sizeof(buffer), &error);
@@ -370,6 +482,9 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     snprintf(expected, sizeof(expected), " . .. 43 %d", thread);
     CHECK(!strcmp(buffer, expected));
     char path[64];
+    snprintf(path, sizeof(path), "/proc/43/task/%d/statm", thread);
+    read_path(table, path, buffer, sizeof(buffer), &error);
+    CHECK(!error && !strcmp(buffer, "12 5 0 0 0 0 0\n"));
     snprintf(path, sizeof(path), "/proc/43/task/%d/stat", thread);
     read_path(table, path, buffer, sizeof(buffer), &error);
     snprintf(expected, sizeof(expected), "%d (sleep) R 42 ", thread);
@@ -428,6 +543,8 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK_EQ(buffer[0], '/');
     read_path(table, "/proc/42/environ", buffer, sizeof(buffer), &error);
     CHECK_EQ(error, 0);
+    check_resident_cache(&instance, table);
+    check_memory_summary(&instance, table);
     vfs->proc.instance = NULL;
     free(records);
 }

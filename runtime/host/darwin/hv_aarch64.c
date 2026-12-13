@@ -365,7 +365,7 @@ static int pt_unmap_locked(HvProcess *proc, uint64_t *table, unsigned shift, uin
 
 static void publish_resident(HvProcess *proc) {
     KernelProcessTable *table = proc->process->instance->processes;
-    _Atomic uint64_t *counter = table ? kernel_ptable_resident(table, proc->process->pid) : NULL;
+    _Atomic uint64_t *counter = table ? kernel_ptable_resident_counter(table, proc->process->pid) : NULL;
     if (counter) atomic_store_explicit(counter, proc->resident, memory_order_relaxed);
 }
 

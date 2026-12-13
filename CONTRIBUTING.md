@@ -37,7 +37,7 @@ Project runners use the default GitHub labels plus `vmia`. Register each runner 
 | `self-hosted, Windows, X64, vmia` | `VMIA_WINDOWS_RUNNER=true` | Native smoke test with Windows PowerShell and the Linux job's artifacts |
 | `self-hosted, macOS, ARM64, vmia` | `VMIA_MACOS_RUNNER=true` | Apple Silicon preflight, required for full releases |
 
-The Windows smoke job runs the checked-in counter in a noninteractive service session with `--sandbox none`. It verifies the shadow engine only. Use an isolated interactive Windows host for AppContainer acceptance. Do not substitute external ELF files or root filesystems in this job.
+The Windows smoke job extracts a preflight ZIP, checks its version, and exercises the default AppContainer in a background service session. It uses a packed fixture so no host directory permissions need to change. Manual runs also execute the Windows host tests and run BusyBox from a checksum-verified Alpine x86-64 image. The Linux staging host needs zip and Python 3.12+. See the [Windows recipe](docs/cookbook.md#windows-x64-with-the-default-appcontainer) for local reproduction.
 
 The separate runtime workflow needs additional tools including Clang, Wine and Bash. Its platform probes default to Linux x64 and Windows x64. Set `VMIA_PROBE_LANES` to a JSON array of provisioned lanes when changing that matrix.
 

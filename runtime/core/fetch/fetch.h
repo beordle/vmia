@@ -39,11 +39,14 @@ typedef struct {
     const char *accept;         // optional Accept header (NULL -> "*/*")
     const char *authorization;  // optional Authorization header (sent only to initial origin)
     int allow_http;             // nonzero: allow plain http:// (e.g., localhost registry)
+    // After a successful body write, with the sink's context. Total is -1 if unknown.
+    void (*progress)(void *context, uint64_t received, int64_t total);
 } FetchHeaders;
 
 typedef struct {
     int status;                 // HTTP status code (200, 401, etc.)
     char www_authenticate[512]; // WWW-Authenticate header on 401, or ""
+    int retryable;             // transient failure, safe to restart this GET with a fresh sink
 } FetchResponse;
 
 // Like fetch_url, with optional request headers and response metadata.

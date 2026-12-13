@@ -462,7 +462,9 @@ void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOp
     kernel_blocker_init(&blocker);
     kernel_wake_watch(inst->wake, &watch, &coord->wake);
 
-    uint32_t seen_epoch = atomic_load_explicit(&coord->epoch, memory_order_acquire);
+    // The first freeze can already be in progress when this thread starts.
+    // Only mark an epoch seen after checking its member list.
+    uint32_t seen_epoch = 0;
     for (;;) {
         uint32_t ep = atomic_load_explicit(&coord->epoch, memory_order_acquire);
         uint32_t st = atomic_load_explicit(&coord->state, memory_order_acquire);
@@ -485,7 +487,7 @@ void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOp
 
 int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore *restore, unsigned member_idx,
                                           unsigned member_count, int restore_error,
-                                          void (*on_leader_ready)(void *opaque), void *opaque) {
+                                          int (*on_leader_ready)(void *opaque, KernelSnapshotRestore *restore), void *opaque) {
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
     if (!coord) return restore_error ? restore_error : -LINUX_EINVAL;
     if (restore_error) {
@@ -514,8 +516,15 @@ int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore 
         if (restore->memory)
             kernel_snapshot_finish_darwin_backings(inst, restore->memory->memory);
         kernel_snapshot_restore_release(restore);
-        if (on_leader_ready) on_leader_ready(opaque);
-        snapshot_coord_restore_leader_go(coord);
+        int error = on_leader_ready ? on_leader_ready(opaque, restore) : 0;
+        if (error) {
+            atomic_store_explicit(&coord->restore_go, 2, memory_order_release);
+            return error;
+        }
+        if (snapshot_coord_restore_leader_go(coord)) {
+            snprintf(restore->message, sizeof(restore->message), "peer left before the handoff grant");
+            return -LINUX_ECANCELED;
+        }
         return 0;
     }
     if (snapshot_coord_restore_peer_wait(coord, 60000, posix_snapshot_sleep_1ms) != 0) {

@@ -60,8 +60,15 @@ int64_t host_thread_cpu_ns(void) {
 // own only.
 void host_thread_faults(uint64_t *minor, uint64_t *major) { (void)minor, (void)major; }
 
-// Four, as the guest has always been told on Windows; the processor count is not asked for yet.
-int host_online_cpus(void) { return 4; }
+// The processors available to this process, including any affinity restrictions.
+int host_online_cpus(void) {
+    DWORD_PTR allowed, system;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system) && allowed)
+        return __builtin_popcountll(allowed);
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return (int)info.dwNumberOfProcessors;
+}
 
 int64_t host_clock_realtime_ns(void) {
     FILETIME ft;

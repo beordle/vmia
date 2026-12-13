@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 
-static int is_win_reserved(const char *name, size_t len) {
+int namecodec_windows_device(const char *name, size_t len) {
     // Strip extension (anything from first '.')
     size_t base = len;
     for (size_t i = 0; i < len; ++i) {
@@ -34,7 +34,7 @@ static int needs_encoding(const char *name, size_t len) {
     if (len >= 4 && !memcmp(name, ".vc~", 4)) return 1;
     if (namecodec_is_unnamed(name, len)) return 1;
     if (name[len - 1] == '.' || name[len - 1] == ' ') return 1;
-    if (is_win_reserved(name, len)) return 1;
+    if (namecodec_windows_device(name, len)) return 1;
     for (size_t i = 0; i < len; ++i) {
         unsigned char c = (unsigned char)name[i];
         // Allow lowercase ASCII, digits, '.', '_', '-' verbatim (case-insensitive safe).

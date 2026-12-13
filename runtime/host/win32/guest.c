@@ -1,4 +1,5 @@
 #include "guest.h"
+#include "terminal.h"
 #include "worker.h"
 #include "memory.h"
 #include "window_memory.h"
@@ -415,6 +416,7 @@ static unsigned __stdcall enter_child(void *argument) {
         kernel_lock_release(task);
         kernel_ptable_set_host(&worker.instance.local.processes, self->process.pid, (int64_t)GetCurrentProcessId(),
                                self->process.pid);
+        kernel_process_publish_memory(&self->process, 0);
         if (thread->at_program) set_entry_state(self, thread, thread->entry, thread->sp);
     }
     engine->run(thread->engine);
@@ -1012,6 +1014,8 @@ static const char *restore_worker(WorkerProcess *self, const WindowsSnapshotView
     if (engine->load_settings) engine->load_settings(process->settings);
     kernel_clock_set_offset_ns(process->clock_offset);
     open_descriptor_table(self);
+    const char *broker = windows_snapshot_find(view, PART_BROKER, &size);
+    if (!broker || !size || broker[size - 1] || windows_broker_join(broker)) return "fork snapshot without its broker";
     windows_mounts_adopt(&worker.mounts, &process->mounts);
     const char *failure = mount_file_systems(self, engine->machine);
     if (failure) return failure;
@@ -1024,8 +1028,6 @@ static const char *restore_worker(WorkerProcess *self, const WindowsSnapshotView
     const char *dns = windows_snapshot_find(view, PART_DNS, &size);
     if (dns && (!size || dns[size - 1])) return "fork snapshot with malformed DNS rules";
     if ((failure = windows_instance_configure(&worker.instance, egress, dns))) return failure;
-    const char *broker = windows_snapshot_find(view, PART_BROKER, &size);
-    if (!broker || !size || broker[size - 1]) return "fork snapshot without its broker";
     if (join_instance(self, (HANDLE)(uintptr_t)process->processes, broker, process->pid))
         return "cannot set up the process's instance";
     return NULL;
@@ -1219,6 +1221,7 @@ static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
 }
 
 static const HostMem host_mem = {
+    .resident = windows_guest_resident,
     .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
     .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .map_file = map_file,
 };
@@ -1272,7 +1275,8 @@ typedef struct {
     HANDLE host_out;
     HANDLE in_thread;
     HANDLE out_thread;
-    volatile LONG stop;
+    int relayed;
+    volatile LONG stop, discard;
 } WinPtyBridge;
 
 static WinPtyBridge win_pty_bridge;
@@ -1285,8 +1289,13 @@ static void win_pty_drain_output(WinPtyBridge *b) {
     for (;;) {
         int64_t n = r->ops->read(r->metadata, buf, sizeof(buf), KOPEN_NONBLOCK);
         if (n <= 0) break;
-        DWORD written = 0;
-        if (b->host_out != INVALID_HANDLE_VALUE) WriteFile(b->host_out, buf, (DWORD)n, &written, NULL);
+        DWORD offset = 0;
+        while (offset < (DWORD)n) {
+            DWORD written;
+            if (InterlockedCompareExchange(&b->discard, 0, 0) ||
+                !WriteFile(b->host_out, buf + offset, (DWORD)n - offset, &written, NULL) || !written) return;
+            offset += written;
+        }
     }
 }
 
@@ -1323,13 +1332,20 @@ static DWORD WINAPI win_pty_out_thread(LPVOID opaque) {
 static DWORD WINAPI win_pty_in_thread(LPVOID opaque) {
     WinPtyBridge *b = opaque;
     const GuestFdResource *r = guest_file_resource(b->master);
-    unsigned char buf[1024];
+    WindowsTerminalInput frame;
     while (!InterlockedCompareExchange(&b->stop, 0, 0)) {
         DWORD got = 0;
-        if (!ReadFile(b->host_in, buf, sizeof(buf), &got, NULL) || got == 0) break;
+        if (b->relayed) {
+            if (!windows_terminal_read(b->host_in, &frame, &b->stop)) break;
+            if (!frame.size) {
+                (void)kernel_pty_resize(r, frame.cols, frame.rows);
+                continue;
+            }
+            got = frame.size;
+        } else if (!ReadFile(b->host_in, frame.data, sizeof(frame.data), &got, NULL) || !got) break;
         size_t off = 0;
         while (off < got && !InterlockedCompareExchange(&b->stop, 0, 0)) {
-            int64_t w = r->ops->write(r->metadata, buf + off, got - off, KOPEN_NONBLOCK);
+            int64_t w = r->ops->write(r->metadata, frame.data + off, got - off, KOPEN_NONBLOCK);
             if (w > 0) off += (size_t)w;
             else if (w == -LINUX_EAGAIN) Sleep(2);
             else return 0;
@@ -1338,17 +1354,29 @@ static DWORD WINAPI win_pty_in_thread(LPVOID opaque) {
     return 0;
 }
 
+// Only the output thread drains the master before the bridge releases it.
+static void win_pty_bridge_flush(void) {
+    WinPtyBridge *b = &win_pty_bridge;
+    if (!b->master) return;
+    InterlockedExchange(&b->stop, 1);
+    windows_terminal_join(b->in_thread);
+    if (b->out_thread && WaitForSingleObject(b->out_thread, 500) == WAIT_TIMEOUT)
+        InterlockedExchange(&b->discard, 1);
+    windows_terminal_join(b->out_thread);
+    guest_file_release(b->master);
+    *b = (WinPtyBridge){0};
+}
+
 static int win_pty_bridge_attach(GuestFileDescription *master) {
     if (!master) return -LINUX_EINVAL;
-    win_pty_bridge.master = master;
-    win_pty_bridge.host_in = GetStdHandle(STD_INPUT_HANDLE);
-    win_pty_bridge.host_out = GetStdHandle(STD_OUTPUT_HANDLE);
-    InterlockedExchange(&win_pty_bridge.stop, 0);
-    win_pty_bridge.out_thread = CreateThread(NULL, 0, win_pty_out_thread, &win_pty_bridge, 0, NULL);
-    win_pty_bridge.in_thread = CreateThread(NULL, 0, win_pty_in_thread, &win_pty_bridge, 0, NULL);
-    if (!win_pty_bridge.out_thread) {
-        guest_file_release(master);
-        win_pty_bridge.master = NULL;
+    WinPtyBridge *b = &win_pty_bridge;
+    b->master = master;
+    b->host_in = GetStdHandle(STD_INPUT_HANDLE);
+    b->host_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    b->out_thread = CreateThread(NULL, 0, win_pty_out_thread, b, 0, NULL);
+    if (b->out_thread) b->in_thread = CreateThread(NULL, 0, win_pty_in_thread, b, 0, NULL);
+    if (!b->in_thread) {
+        win_pty_bridge_flush();
         return -LINUX_EAGAIN;
     }
     return 0;
@@ -1369,19 +1397,6 @@ static int win_pty_bridge_start(KernelTask *task, GuestFdTable *table, unsigned 
     int err = kernel_pty_console(task, table, cols, rows, &master);
     if (err) return err;
     return win_pty_bridge_attach(master);
-}
-
-static void win_pty_bridge_flush(void) {
-    if (!win_pty_bridge.master) return;
-    InterlockedExchange(&win_pty_bridge.stop, 1);
-    if (win_pty_bridge.out_thread) {
-        WaitForSingleObject(win_pty_bridge.out_thread, 500);
-        CloseHandle(win_pty_bridge.out_thread);
-        win_pty_bridge.out_thread = NULL;
-    }
-    win_pty_drain_output(&win_pty_bridge);
-    guest_file_release(win_pty_bridge.master);
-    win_pty_bridge.master = NULL;
 }
 
 static _Noreturn void exit_process(KernelTask *task, unsigned status) {
@@ -1453,6 +1468,8 @@ void windows_guest_syscall(WindowsThread *thread, GuestSyscall *call, uint64_t p
     // core takes the locks of the call's class and returns with them held (core/event/kernel_lock.h). A
     // vfork child's exit holds them all: it ends in the table, and the thread is the parent's again.
     GuestSyscallResult result = engine->syscall(task, call);
+    if (!result.exited && (task->locks_held & KERNEL_HELD_MM_WRITE))
+        kernel_process_publish_memory(task->process, !worker.multi);
     const GuestMemory *memory = task->process->memory;
     if (!result.exited && !result.seccomp_blocked && engine->call_exits_thread &&
         engine->call_exits_thread(memory, call, result.value))
@@ -1528,7 +1545,16 @@ static int start_engine(WorkerProcess *self) {
 }
 
 // Runs the guest on the first thread, from the registers it was given. Never returns.
-static int enter_guest(void) { engine->run(active->engine); }
+static int enter_guest(void) {
+    KernelTask *task = &active->guest.task;
+    // Restored siblings may already be running.
+    kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
+    kernel_process_publish_memory(task->process, !worker.multi);
+    kernel_lock_release(task);
+    if (!worker.multi)
+        windows_sample_worker(&worker.instance.local.processes, GetCurrentProcess(), GetCurrentProcessId());
+    engine->run(active->engine);
+}
 
 // ---- Snapshots (core/snapshot/snapshot.h, refactor/11-snapshot.md) ----------------------------------------
 //
@@ -1697,8 +1723,8 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
     if (failure) return reject(failure);
     {
         GuestFileDescription *restored_pty = NULL;
-        if (!kernel_pty_attach_console(&worker.instance.local.instance, &self->files, &restored_pty) && restored_pty)
-            (void)win_pty_bridge_attach(restored_pty);
+        if (!kernel_pty_attach_console(&worker.instance.local.instance, &self->files, &restored_pty) &&
+            restored_pty && win_pty_bridge_attach(restored_pty)) return reject("cannot attach the restored pseudo-terminal");
     }
     engine->set_cpu(&worker.cpu, &isa);
     show_cpu();
@@ -1809,6 +1835,10 @@ static int start_guest(WorkerProcess *self, const WindowsWorkerOptions *options)
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
     if (error) return reject("cannot load the program into the guest");
     if ((error = open_process(self))) return error;
+    // The PTY needs the task, process table and object pool of the joined instance.
+    if (options->start.tty && win_pty_bridge_start(&self->main_thread.guest.task, &self->files,
+                                                  options->start.tty_cols, options->start.tty_rows))
+        return reject("cannot allocate the pseudo-terminal");
     windows_worker_ready(options->ready);
     return run_first_program(self, entry, sp, options->control);
 }
@@ -1863,6 +1893,7 @@ static int start_outside(WorkerProcess *self, WindowsSnapshotView *view) {
     ControlExec exec;
     if (!request || kernel_control_exec_decode(request, size, &exec)) return reject("the request is not one");
     if (exec.tty) {
+        win_pty_bridge.relayed = 1;
         if (win_pty_bridge_start(task, &self->files, exec.tty_cols, exec.tty_rows))
             return reject("cannot allocate the exec pseudo-terminal");
     } else if (windows_files_install_standard(&self->files, &kernel_block_hooks)) {
@@ -1989,6 +2020,7 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         return reject("cannot read the snapshot");
     if (restoring && choose_engine(machine)) return reject("the snapshot is of a guest architecture this host cannot run");
     kernel_futex_init(&self->futex);
+    if (windows_broker_join(options->broker)) return reject("cannot join the mount broker");
     const char *failure = windows_mounts_from_options(&worker.mounts, options);
     open_descriptor_table(self);
     if (!failure) failure = mount_file_systems(self, machine);
@@ -2014,13 +2046,8 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         if (!worker.gui) return reject(why);
     }
     if (!restoring) {
-        if (options->start.tty) {
-            if (win_pty_bridge_start(&self->main_thread.guest.task, &self->files, options->start.tty_cols,
-                                     options->start.tty_rows))
-                return reject("cannot allocate the pseudo-terminal");
-        } else if (windows_files_install_standard(&self->files, &kernel_block_hooks)) {
+        if (!options->start.tty && windows_files_install_standard(&self->files, &kernel_block_hooks))
             return reject("cannot duplicate worker standard streams");
-        }
         error = windows_image_find_program(options, &self->kernel_files, &self->program);
         if (!error) error = choose_program_engine(self, &self->program);
         if (error) {

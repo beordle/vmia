@@ -5,6 +5,7 @@
 
 #include "command.h"
 #include "trace.h"
+#include "preflight.h"
 #include "environment.h"
 #include "oci.h"
 
@@ -153,6 +154,7 @@ static int carry_out(int argc, char **argv) {
         puts("vmia " VMIA_BUILD_VERSION " (" VMIA_BUILD_COMMIT ")");
         return 0;
     }
+    if (command.kind == VMIA_PREFLIGHT) return vmia_preflight(command.snapshot, &command.spec);
     if (command.debug_help) {
         puts("Debugging switches (--debug KEY or --debug KEY=VALUE):");
         debug_options_print(stdout, instance_debug_options);
@@ -204,7 +206,10 @@ static int carry_out(int argc, char **argv) {
         return environment_rm(state_dir, &command.names);
     case VMIA_SNAPSHOT: {
         char word[32];
-        snprintf(word, sizeof(word), "snapshot%s%s", command.exit_after ? "-exit" : "", command.same_cpu ? " same-cpu" : "");
+        const char *action = command.defer_sync ? "-hold-deferred" : command.hold ? "-hold" :
+                             command.exit_after ? "-exit" : "";
+        snprintf(word, sizeof(word), "snapshot%s%s", action,
+                 command.same_cpu ? " same-cpu" : "");
         if (command.output && !strncmp(command.output, "tcp://", 6)) {
             char tmp_snap[4096];
             if (snprintf(tmp_snap, sizeof(tmp_snap), "%s/postcopy-%s.snap", state_dir,

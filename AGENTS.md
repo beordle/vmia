@@ -103,11 +103,12 @@ The only environment variable vmia reads for itself is `VMIA_HOME`, its state di
 the sockets of named instances and the translations kept between runs.
 
 `vmia ps` lists the running instances that have a name, and `vmia stop NAME` ends one.
-`vmia exec [-i] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
+`vmia exec [-i] [-t] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
 named instance: it has no parent there and a session of its own, its
 environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
-`-i`, and its exit status is vmia's. `-t` is not there yet; on Windows it has run under wine
-only, and on macOS it is compiled only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, images (but the
+`-i` or `-t`, and its exit status is vmia's. Use `exec -it` for an interactive terminal.
+The Windows x64 preflight drives `run -it` and `exec -it` from independent ConPTY sessions
+(`runtime/refactor/39-terminals.md`). On Linux, images (but the
 default environment's) are not there yet: vmia says so and exits.
 
 `vmia run -d` returns once the first process is about to run its program, printing the instance's
@@ -131,8 +132,9 @@ them; `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` and `SSL_CERT_DIR` are honoured
 `runtime/refactor/34-fetch.md`) and checks its SHA-256. vmia unpacks archives itself (`core/util/archive.h`:
 tar, plain or compressed with zstd or gzip; zstd's decoder, like Mbed TLS, is vendored in `runtime/third_party/`),
 never through a symbolic link. Offline, install the image from a file instead:
-`vmia import /tmp/alpine.tar.gz` (or `.tar.zst`). Tests do not use the network:
-they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image is not fetched yet.
+`vmia import /tmp/alpine.tar.gz` (or `.tar.zst`). Offline tests point `images/default/rootfs` at
+`VMIA_TEST_ROOTFS`. On Windows the launcher converts the download to a read-only pack.
+The manual Windows x64 preflight uses the network to exercise a fresh `VMIA_HOME`.
 
 ## What runs where
 
@@ -140,8 +142,8 @@ they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image i
 | --- | --- | --- | --- |
 | Linux x86-64 | x86-64 | `runtime/tools/build_linux.sh` | runs here as `vmia`; the reference for every other host |
 | macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/tools/build_macos.sh` (arm64 `vmia`, also its instances' worker), `runtime/tools/build_macos_rosetta.sh` (x86-64 `vmia`); needs Xcode | runs on a Mac only; from Linux it can be compiled, not run |
-| Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | runs under wine from Linux; native Windows results are not recorded yet |
-| Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh --arch aarch64` | links; has not been run |
+| Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | native x64 preflight checks AppContainer, a Linux counter and snapshot/restore; manual runs add Alpine and host tests |
+| Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh /tmp/vmia-arm64 --arch aarch64` | links; has not been run |
 | WebAssembly (Node, a browser page) | x86-64, on the IR interpreter | `runtime/tools/build_wasm.sh` (zig) writes `vmia.wasm`; `runtime/embed/js/node.mjs` runs it; `runtime/tools/build_web.sh ROOTFS OUT` makes the page's static directory, `node runtime/embed/web/serve.mjs OUT` serves it | runs here in Node: check V (`tests/wasm/run.sh`) runs `busybox sh -c 'ls / \| wc -l'` and a few more against the native answers; the page runs a login shell on a terminal in headless Chromium (check H, `tests/web/run.sh`); outbound TCP and DNS through a Wisp relay (`--egress wss://...`; the page's default relay from `build_web.sh --wisp`, or `?wisp=`; Node relay `runtime/embed/wisp/server.mjs`, Cloudflare Worker `runtime/embed/wisp/cloudflare/`; no UDP but DNS; `runtime/refactor/40-wisp.md`); an iPhone (iOS 27.2.1, in an app's web view) runs it with code made ahead of time; Firefox and other devices not tried (`runtime/refactor/39-terminals.md` section 6, `39-aot.md` section 10.7) |
 | iOS (in an app) | AArch64 | check G (`ios-aarch64-worker`, a static library; `worker/ios_aarch64.h`) | compiles for aarch64-ios against zig's Darwin headers; has not been run, and needs the threaded tier to run on a device (`runtime/refactor/06-hosts.md` section 6.4) |
 

@@ -14,7 +14,7 @@ enum { KERNEL_RAM_KB = 8 * 1024 * 1024 };
 static inline uint64_t kernel_free_kb(uint64_t resident) {
     return resident / 1024 < KERNEL_RAM_KB ? KERNEL_RAM_KB - resident / 1024 : 0;
 }
-int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address);
+int64_t sysinfo_guest(KernelTask *task, uint64_t address);
 int64_t prctl_guest(const uint64_t args[6]);
 int64_t prctl_task(KernelTask *task, const uint64_t args[6]);
 int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t args[6]);

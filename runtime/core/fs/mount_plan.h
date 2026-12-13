@@ -51,6 +51,7 @@ typedef struct {
     KernelFsLayer root;
     unsigned root_flags;  // KERNEL_MOUNT_READ_ONLY; with an upper layer the root is writable
     int root_is_host;     // `root` is a host directory, which holds its own /tmp
+    int defer_page_index; // host builds the optional snapshot index after restore
     KernelMountUpper upper;
     KernelFsLayer upper_dir;
     const KernelMountPlanDir *dirs;
@@ -65,6 +66,7 @@ typedef struct {
 
 // What core keeps of a process's mount table.
 typedef struct {
+    struct KernelImageFs *root_image;
     KernelBuiltinMounts vfs;
     KernelGpuDriverMount gpu_driver;
     KernelOverlayFs overlay;

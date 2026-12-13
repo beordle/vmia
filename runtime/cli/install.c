@@ -85,10 +85,31 @@ static const char *setting(const char *upper, const char *lower) {
     return value && *value ? value : NULL;
 }
 
-static int file_write(void *file, const void *data, size_t size) { return instance_file_write(file, data, size); }
+typedef struct {
+    InstanceFile *file;
+    uint64_t next_update;
+} Download;
 
-// Fetches `url` into the file `path`, which appears whole or not at all. The caller's network
-// settings are the conventional variables (refactor/34-fetch.md, section 5): the proxy (HTTPS_PROXY,
+static int file_write(void *context, const void *data, size_t size) {
+    Download *download = context;
+    return instance_file_write(download->file, data, size);
+}
+
+static void progress(void *context, uint64_t received, int64_t total) {
+    Download *download = context;
+    if (received < download->next_update && (total < 0 || received != (uint64_t)total)) return;
+    // Roughly twenty updates for a known length, or one per 128 KiB otherwise.
+    download->next_update = received + (total > 0 ? (uint64_t)total / 20 + 1 : 128 * 1024);
+    unsigned long long kib = (received + 1023) / 1024;
+    if (total > 0)
+        fprintf(stderr, "\rvmia: downloading Alpine %3u%%  %llu / %llu KiB",
+                (unsigned)(100 * received / (uint64_t)total), kib, ((unsigned long long)total + 1023) / 1024);
+    else
+        fprintf(stderr, "\rvmia: downloading Alpine %llu KiB", kib);
+    fflush(stderr);
+}
+
+// The caller's network settings are the conventional variables (refactor/34-fetch.md, section 5): the proxy (HTTPS_PROXY,
 // NO_PROXY, either case) and the trusted roots (SSL_CERT_FILE, SSL_CERT_DIR); else the host's own.
 void environment_fetch_settings(FetchSettings *out, uint64_t max_bytes) {
     *out = (FetchSettings){
@@ -100,19 +121,29 @@ void environment_fetch_settings(FetchSettings *out, uint64_t max_bytes) {
     };
 }
 
-static int download(const char *url, const char *path) {
-    InstanceFile *file = instance_file_begin(path);
-    if (!file) return INSTANCE_FAILED;
+static int download(const char *url, const char *path, int alpine) {
     FetchSettings settings;
     environment_fetch_settings(&settings, ARCHIVE_BYTES_MAX);
-    ByteSink sink = {file_write, file};
-    char message[1024];
-    if (fetch_url(&settings, url, &sink, message, sizeof(message))) {
-        fprintf(stderr, "vmia: cannot fetch %s: %s\nvmia: fetch the archive yourself and run vmia import FILE\n", url, message);
-        instance_file_abort(file);
-        return INSTANCE_FAILED;
+    FetchHeaders headers = {.progress = alpine && instance_stderr_terminal() ? progress : NULL};
+    for (unsigned attempt = 1;; ++attempt) {
+        Download state = {.file = instance_file_begin(path)};
+        if (!state.file) return INSTANCE_FAILED;
+        ByteSink sink = {file_write, &state};
+        FetchResponse response;
+        char message[1024];
+        int error = fetch_url_ex(&settings, url, &headers, &sink, &response, message, sizeof(message));
+        if (error == 1) snprintf(message, sizeof(message), "HTTP 401 Unauthorized");
+        if (state.next_update) fputc('\n', stderr);
+        if (!error) return instance_file_commit(state.file);
+        instance_file_abort(state.file);
+        if (!alpine || !response.retryable || attempt >= 3) {
+            fprintf(stderr, "vmia: cannot fetch %s: %s\nvmia: fetch the archive yourself and run vmia import FILE\n",
+                    url, message);
+            return INSTANCE_FAILED;
+        }
+        fprintf(stderr, "vmia: %s\nvmia: retrying in %u s (attempt %u/3)\n", message, attempt, attempt + 1);
+        instance_delay_seconds(attempt);
     }
-    return instance_file_commit(file);
 }
 
 // Fetches the pinned archive of `platform`, checks it, and unpacks it as the image.
@@ -128,7 +159,8 @@ static int fetch_image(const DefaultEnvironment *environment, const char *platfo
         return INSTANCE_FAILED;
     }
     fprintf(stderr, "vmia: the default environment is not installed: fetching %s\n", archive->url);
-    if (instance_make_directory(environment->downloads) || download(archive->url, file)) return INSTANCE_FAILED;
+    if (instance_make_directory(environment->downloads) || download(archive->url, file, 1)) return INSTANCE_FAILED;
+    if (instance_stderr_terminal()) fputs("vmia: verifying SHA-256 and installing Alpine\n", stderr);
     int status = digest_matches(file, archive->sha256) ? unpack(file, environment->root) : INSTANCE_FAILED;
     remove(file);
     return status;
@@ -315,7 +347,7 @@ int environment_pull(const DefaultEnvironment *environment, const char *state_di
             return INSTANCE_FAILED;
         }
         fprintf(stderr, "vmia: pulling %s (%s)\n", name, archive->url);
-        if (instance_make_directory(environment->downloads) || download(archive->url, file)) return INSTANCE_FAILED;
+        if (instance_make_directory(environment->downloads) || download(archive->url, file, 1)) return INSTANCE_FAILED;
         int status = digest_matches(file, archive->sha256) ? install_archive_or_pack(file, image_dir, root_path)
                                                            : INSTANCE_FAILED;
         remove(file);
@@ -391,7 +423,7 @@ int environment_pull(const DefaultEnvironment *environment, const char *state_di
         fprintf(stderr, "vmia: image '%s' is installed already (run vmia rm %s to replace it)\n", name, name);
         return INSTANCE_FAILED;
     }
-    if (instance_make_directory(environment->downloads) || download(url, file)) return INSTANCE_FAILED;
+    if (instance_make_directory(environment->downloads) || download(url, file, 0)) return INSTANCE_FAILED;
     int status = install_archive_or_pack(file, image_dir, root_path);
     remove(file);
     return status;

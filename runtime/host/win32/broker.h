@@ -42,6 +42,7 @@ DWORD windows_broker_start_audio(int stats);
 // Makes `process`, the instance's first worker, started suspended, a member, and starts serving
 // requests. 0, or a Windows error.
 DWORD windows_broker_admit(HANDLE process);
+DWORD windows_broker_mount(unsigned slot, HANDLE root, int read_only);
 
 // The egress setting (core/net/egress.h; NULL: directly), which the broker makes proxied
 // connections with (KERNEL_BROKER_DIAL): the proxy and its credentials are the broker's, never a

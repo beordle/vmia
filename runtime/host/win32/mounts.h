@@ -15,6 +15,7 @@
 #include "dir_fs.h"
 #include "fork.h"
 #include "worker.h"
+#include "mount_io.h"
 #include "core/fd/files.h"
 #include "../../core/fs/imagefs.h"
 #include "../../core/fs/indexfs.h"
@@ -32,6 +33,9 @@ typedef struct {
     int read_only;
     int immutable; // nothing changes it while the instance runs: mounted through `index`
     // Set when mounted.
+    int project;
+    unsigned slot;
+    WindowsMountProxy proxy;
     WindowsDirFs fs;
     KernelHostfs hostfs; // `fs` as the guest sees it (core/fs/hostfs.h)
     KernelIndexFs index;
@@ -41,7 +45,8 @@ typedef struct {
     // The sources: handles that belong to the mounts, NULL when absent.
     void *rootfs;
     const char *rootfs_url; // optional http(s):// URL for remote ELFROOT3 rootfs pack
-    int rootfs_writable;
+    int rootfs_writable, pinned_pack;
+    char pack_hash[65];
     void *rootfs_upper; // the overlay's upper layer in place of a tmpfs, or NULL
     WindowsHostMount host[WINDOWS_WORKER_MOUNTS];
     size_t host_count;
@@ -82,9 +87,9 @@ typedef struct {
     struct {
         uint64_t root;
         char path[WINDOWS_MOUNTS_PATH];
-        uint32_t read_only, immutable;
+        uint32_t read_only, immutable, slot, project;
     } host[WINDOWS_WORKER_MOUNTS];
-    uint32_t rootfs_writable;
+    uint32_t rootfs_writable, pinned_pack;
 } WindowsMountsRecord;
 
 // Fills `record` and lists the sources' handles in `snapshot` for a fork child. 0 or a negative

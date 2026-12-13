@@ -1,4 +1,6 @@
 #include "broker.h"
+#include "usage.h"
+#include "mount_io.h"
 #include "audio.h"
 #include "audio_devices.h"
 #include "children.h"
@@ -23,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "desktop_api.h"
 
 enum { PIPE_NAME_CHARS = 96 };
 
@@ -43,6 +46,9 @@ static struct {
     HANDLE section;                    // the instance's shared memory (KernelInstanceShared)
     KernelLocalInstance instance;      // over it: where deaths are reported
     int serving;
+    ULONGLONG accounting_start;
+    uint64_t capacity_bytes;
+    unsigned cpus;
     wchar_t pipe[PIPE_NAME_CHARS];
     char name[PIPE_NAME_CHARS];        // the pipe's, in UTF-8
     SECURITY_ATTRIBUTES security;      // the pipe's
@@ -51,6 +57,7 @@ static struct {
     Member *members;
     size_t count, capacity;
     WindowsSerialConfig serial;
+    WindowsMountGrant grants[WINDOWS_WORKER_MOUNTS];
     // The connections the broker makes through the proxy for the instance's descriptions
     // (KERNEL_BROKER_DIAL) are stepped on a thread of their own (run_dialer), which this wakes:
     SOCKET wake_in, wake_out; // a connection over the loopback: a byte on it wakes the thread
@@ -167,15 +174,43 @@ static void member_ended(DWORD pid) {
     if (process) CloseHandle(process);
 }
 
+// Sample the job once, irrespective of how many Linux pids share a worker.
+// Guest memory is measured only when a reader requests it.
+static void sample_job(ULONGLONG now) {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION cpu;
+    if (!QueryInformationJobObject(broker.job, JobObjectBasicAccountingInformation, &cpu, sizeof(cpu), NULL)) return;
+    if (!broker.capacity_bytes) {
+        // This is a reference capacity, not a periodic query of host free memory.
+        MEMORYSTATUSEX memory = {.dwLength = sizeof(memory)};
+        if (!GlobalMemoryStatusEx(&memory)) return;
+        broker.capacity_bytes = memory.ullTotalPhys;
+    }
+    KernelUsageSample sample = {.elapsed_ns = (now - broker.accounting_start) * 1000000,
+                                .user_ns = (uint64_t)cpu.TotalUserTime.QuadPart * 100,
+                                .system_ns = (uint64_t)cpu.TotalKernelTime.QuadPart * 100,
+                                .capacity = broker.capacity_bytes};
+    AcquireSRWLockShared(&broker.lock);
+    for (size_t i = 0; i < broker.count; ++i)
+        windows_sample_worker(&broker.instance.processes, broker.members[i].process, broker.members[i].pid);
+    ReleaseSRWLockShared(&broker.lock);
+    kernel_ptable_sample(&broker.instance.processes, sample, broker.cpus);
+}
+
 // The job's port: every process that joins the job (the first worker, which the launcher puts
 // there, and every process a member starts, which the host puts there) and every one that ends.
 static DWORD WINAPI watch_job(void *argument) {
     (void)argument;
+    ULONGLONG next = broker.accounting_start + 1000;
     for (;;) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= next) {
+            sample_job(now);
+            next = now + 1000;
+        }
         DWORD message;
         ULONG_PTR key;
         OVERLAPPED *detail;
-        if (!GetQueuedCompletionStatus(broker.port, &message, &key, &detail, INFINITE)) continue;
+        if (!GetQueuedCompletionStatus(broker.port, &message, &key, &detail, (DWORD)(next - now))) continue;
         DWORD pid = (DWORD)(uintptr_t)detail;
         if (message == JOB_OBJECT_MSG_NEW_PROCESS) {
             HANDLE process = hold(pid, 1);
@@ -398,14 +433,24 @@ static DWORD WINAPI serve_connection(void *argument) {
     if (GetNamedPipeClientProcessId(connection.pipe, &pid)) connection.requester = open_member(pid);
     if (!connection.requester) pid = 0; // refused: kernel_broker_serve answers -EPERM
     for (;;) {
-        unsigned char message[sizeof(SocketPinRequest) + 1];
+        _Static_assert(sizeof(WindowsMountRequest) > sizeof(SocketPinRequest), "broker message capacity");
+        _Alignas(WindowsMountRequest) unsigned char message[sizeof(WindowsMountRequest) + 1];
         DWORD size = 0;
         if (!ReadFile(connection.pipe, message, sizeof(message), &size, NULL)) {
             if (GetLastError() != ERROR_MORE_DATA) break;
             // Too long to be a request: the rest goes, and the message is refused as it is.
-            unsigned char rest[sizeof(message)];
+            unsigned char rest[1024];
             DWORD more;
             while (!ReadFile(connection.pipe, rest, sizeof(rest), &more, NULL) && GetLastError() == ERROR_MORE_DATA) {}
+        }
+        if (size == sizeof(WindowsMountRequest)) {
+            WindowsMountRequest request;
+            WindowsMountReply reply = {0};
+            memcpy(&request, message, sizeof(request));
+            windows_mount_serve(broker.grants, connection.requester, &request, &reply);
+            DWORD written;
+            if (!WriteFile(connection.pipe, &reply, sizeof(reply), &written, NULL) || written != sizeof(reply)) break;
+            continue;
         }
         SocketFetchReply response = {0};
         DWORD response_size = sizeof(response.reply);
@@ -582,24 +627,25 @@ static LRESULT CALLBACK realtime_window(HWND window, UINT message, WPARAM wparam
         kernel_timerfd_realtime_changed(&broker.instance.instance);
         return 0;
     }
-    return DefWindowProcW(window, message, wparam, lparam);
+    return windows_user32()->DefWindowProcW(window, message, wparam, lparam);
 }
 
 static DWORD WINAPI watch_realtime(void *ready) {
+    if (!windows_user32()) { SetEvent(ready); return 0; }
     const WNDCLASSW cls = {.lpfnWndProc = realtime_window, .hInstance = GetModuleHandleW(NULL),
                            .lpszClassName = L"VMIA.RealtimeMonitor"};
     HWND window = NULL;
-    if (RegisterClassW(&cls) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+    if (windows_user32()->RegisterClassW(&cls) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
         // WM_TIMECHANGE is broadcast to top-level windows, including hidden ones.
-        window = CreateWindowExW(0, cls.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0,
+        window = windows_user32()->CreateWindowExW(0, cls.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0,
                                  NULL, NULL, cls.hInstance, NULL);
     }
     if (window) kernel_timerfd_monitor_realtime(&broker.instance.instance);
     SetEvent(ready);
     if (!window) return 0;
     MSG message;
-    while (GetMessageW(&message, NULL, 0, 0) > 0) DispatchMessageW(&message);
-    DestroyWindow(window);
+    while (windows_user32()->GetMessageW(&message, NULL, 0, 0) > 0) windows_user32()->DispatchMessageW(&message);
+    windows_user32()->DestroyWindow(window);
     return 0;
 }
 
@@ -616,9 +662,28 @@ static void start_realtime_monitor(void) {
     CloseHandle(ready);
 }
 
+DWORD windows_broker_mount(unsigned slot, HANDLE root, int read_only) {
+    if (broker.serving || slot >= WINDOWS_WORKER_MOUNTS || broker.grants[slot].root) return ERROR_INVALID_PARAMETER;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(root, &info)) return GetLastError();
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        return ERROR_BAD_PATHNAME;
+    // Retain the grant until process exit, independent of launcher cleanup.
+    if (!DuplicateHandle(GetCurrentProcess(), root, GetCurrentProcess(), &broker.grants[slot].root,
+                         0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
+    broker.grants[slot].read_only = read_only;
+    return ERROR_SUCCESS;
+}
+
 DWORD windows_broker_admit(HANDLE process) {
     if (!AssignProcessToJobObject(broker.job, process)) return GetLastError();
     if (broker.serving) return ERROR_SUCCESS;
+    HANDLE first = hold(GetProcessId(process), 0);
+    if (first) CloseHandle(first);
+    // Publish before the launcher resumes the first worker.
+    broker.cpus = (unsigned)host_online_cpus();
+    broker.accounting_start = GetTickCount64();
+    sample_job(broker.accounting_start);
     LPTHREAD_START_ROUTINE serve[] = {watch_job, listen_pipe};
     for (size_t index = 0; index < sizeof(serve) / sizeof(*serve); ++index) {
         HANDLE thread = CreateThread(NULL, 64 * 1024, serve[index], NULL, 0, NULL);
@@ -637,9 +702,12 @@ static struct {
     wchar_t *pipe; // its name; NULL: no broker
     char *name;    // in UTF-8
     HANDLE connection;
+    struct { SRWLOCK lock; HANDLE pipe; } files[8];
 } member_state = {.lock = SRWLOCK_INIT};
 
 int windows_broker_join(const char *name) {
+    // Mounts can be consulted before the first guest program joins the instance.
+    if (member_state.pipe) return strcmp(name, member_state.name) ? -LINUX_EINVAL : 0;
     if (!(member_state.name = _strdup(name)) || !(member_state.pipe = windows_wide_from_utf8(name)))
         return -LINUX_ENOMEM;
     return 0;
@@ -674,6 +742,31 @@ static int call_locked(const void *request, DWORD length, void *reply, DWORD rep
         member_state.connection = NULL;
     }
     return ok ? 0 : -LINUX_EIO;
+}
+
+// File traffic has its own bounded pool of connections to the same authenticated
+// listener. Neither a slow file nor a busy control pipe serializes other lanes.
+// A failed write/read is never replayed: the operation may already have committed.
+int windows_mount_call(const WindowsMountRequest *request, WindowsMountReply *reply) {
+    if (!member_state.pipe) return -LINUX_EIO;
+    const unsigned count = sizeof(member_state.files) / sizeof(member_state.files[0]);
+    unsigned i = 0;
+    while (i < count && !TryAcquireSRWLockExclusive(&member_state.files[i].lock)) ++i;
+    if (i == count) {
+        i = (GetCurrentThreadId() >> 2) % count;
+        AcquireSRWLockExclusive(&member_state.files[i].lock);
+    }
+    HANDLE *pipe = &member_state.files[i].pipe;
+    if (!*pipe) *pipe = connect_broker();
+    DWORD bytes;
+    int ok = *pipe && WriteFile(*pipe, request, sizeof(*request), &bytes, NULL) && bytes == sizeof(*request) &&
+             ReadFile(*pipe, reply, sizeof(*reply), &bytes, NULL) && bytes == sizeof(*reply);
+    if (!ok && *pipe) {
+        CloseHandle(*pipe);
+        *pipe = NULL;
+    }
+    ReleaseSRWLockExclusive(&member_state.files[i].lock);
+    return ok ? reply->result : -LINUX_EIO;
 }
 
 static int call_message(const void *request, DWORD length, KernelBrokerReply *reply) {
