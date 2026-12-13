@@ -3661,6 +3661,7 @@ int kernel_snapshot_machine(const void *data, size_t size, GuestMachine *machine
     return 0;
 }
 
+static long long section_freq[128], section_times[128];
 int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size) {
     restore->message[0] = 0;
     // The directory entry cache is host state no snapshot holds: the restored process starts
@@ -3689,7 +3690,9 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
             error = FAIL(restore, -LINUX_ENOTSUP, "the snapshot's %s section is of version %u, newer than this worker reads (%u)",
                          sections[index].name, version, sections[index].version);
         } else {
+            long long clock_start = host_clock_monotonic_ns();
             error = sections[index].read(restore, &state, version, &in);
+            ++section_freq[index]; section_times[index] += host_clock_monotonic_ns() - clock_start;
         }
     }
     if (!error && more < 0) error = FAIL(restore, more, "the snapshot is truncated");
@@ -3705,6 +3708,7 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     }
     free(state.tmpfs);
     if (!error) error = finish_memory(restore, &state);
+    for (unsigned j=0;j<sizeof(sections)/sizeof(sections[0]);++j) if(section_times[j]>300000) fprintf(stderr,"handoff section %s %lld %lld\n",sections[j].name,section_freq[j],section_times[j]);
     if (!error) kernel_process_sigchld_changed(restore->process);
     free(state.lazy_toc);
     free(state.tasks);
@@ -3985,7 +3989,9 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
         }
         SnapshotReader in = {.data = payload, .size = (size_t)length, .position = 0, .error = 0};
         size_t before = state.file_count;
-        error = sections[index].read(restore, &state, version, &in);
+        long long clock_start = host_clock_monotonic_ns();
+            error = sections[index].read(restore, &state, version, &in);
+            ++section_freq[index]; section_times[index] += host_clock_monotonic_ns() - clock_start;
         // A streamed section normally dies here. A two-pass file such as
         // epoll still needs its original bytes once every fd is installed.
         // Session references borrow their record from the object directory.
@@ -4010,6 +4016,7 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
     }
     free(state.tmpfs);
     if (!error) error = finish_memory(restore, &state);
+    for (unsigned j=0;j<sizeof(sections)/sizeof(sections[0]);++j) if(section_times[j]>300000) fprintf(stderr,"handoff section %s %lld %lld\n",sections[j].name,section_freq[j],section_times[j]);
     if (!error && restore->lazy) {
         if (head_buf && restore->source_base == 0 && head_end > 0) {
             // Install every lazy chunk already downloaded inside the initial 1 MiB fetch (0 extra RTT, 0 wasted bytes).
