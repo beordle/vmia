@@ -2108,17 +2108,24 @@ expect_line shadow-inprocess-window-named stdout snapshot
 expect_line shadow-inprocess-window-named stdout 'ended 137'
 expect_line shadow-inprocess-window-named stdout '0'
 # A snapshot of an instance that holds one guest process in its one host process goes on in a new
-# instance (without a window); one that holds more is refused, and the instance goes on.
+# instance (without a window); one that holds more is saved as a session, as snapshot-processes is
+# without a window (refactor/11-snapshot.md, "会话快照模型"): a shell and the child it waits for go
+# on together. The root is the test rootfs: under --root / a glibc sleep maps its gconv cache shared,
+# which a snapshot refuses (snapshot-shared-file; 90-known-defects.md).
 test_name=shadow-inprocess-window-snapshot
 snapshot_run "$test_name" 'count 10' --debug window=chunked --cpu x86-64-v2 --root / "$out/snapshot" counter 60
-test_name=shadow-inprocess-window-snapshot-refused
-snapshot_run "$test_name" 'count 10' --debug window=chunked --cpu x86-64-v2 --root / /bin/sh -c \
-    "sleep 30 & exec $out/snapshot counter 600"
 expect shadow-inprocess-window-snapshot 0 $restore --root / "$out/shadow-inprocess-window-snapshot.snap"
 expect_line shadow-inprocess-window-snapshot stdout 'count 59'
 expect_line shadow-inprocess-window-snapshot stdout done
-expect_line shadow-inprocess-window-snapshot-refused-snapshot stderr \
-    'vmia: no snapshot: the instance has another process (pid [0-9]*): a snapshot holds one process, alone'
+if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    test_name=shadow-inprocess-window-snapshot-processes
+    snapshot_run "$test_name" started --debug window=chunked --cpu x86-64-v2 --root "$VMIA_TEST_ROOTFS" \
+        /bin/sh -c 'sleep 10 & echo started; wait $!; echo "waited $?"'
+    expect "$test_name" 0 $restore --root "$VMIA_TEST_ROOTFS" "$out/$test_name.snap"
+    expect_line "$test_name" stdout 'waited 0'
+else
+    printf 'shadow-inprocess-window-snapshot-processes: skipped (needs VMIA_TEST_ROOTFS)\n'
+fi
 # vmia exec (refactor/31-cli.md, section 5.1): one more process in a running instance, as nsenter
 # brings one into a namespace: it has no parent there (ppid 0) and a session of
 # its own, sees the instance's files, takes -w, -e, --user and, with -i, the caller's input, and

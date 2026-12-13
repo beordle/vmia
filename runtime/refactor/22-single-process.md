@@ -520,7 +520,7 @@ x86-64 的现状：RSP 当值带内存操作数（含远 RIP 相对）、`push r
   - `kernel_process_end_request(process, status)`：记下退出状态（第一个赢），敲门铃；异步信号安全，所以信号处理函数里也能调。`kernel_process_end_apply(process)`：在进程的 SIGNAL 锁下把所有线程标成 `exiting`、给它们挂一个 SIGKILL（让阻塞的等待醒来），踢它们。relay、`exit_group`、安全点和系统调用出口都调它。
   - 线程在系统调用出口和安全点看到 `exiting` 就结束（今天 execve 用的同一条路）。最后一个线程拆掉进程：从登记里拿掉，释放地址空间（对象的持有随映射走），关描述符（管道的另一端看到 EOF），`kernel_process_exit`（进程表记下退出状态，通知父进程，SIGCHLD 经子信号信箱），关引擎空间，释放窗口。
 - **登记和信号**（`KernelProcessSet`，每个宿主进程一份）：宿主进程跑的 guest 进程列表、根进程（宿主进程是为它起的：它结束时宿主进程结束，和今天一样，也就是实例的 1 号进程结束时整个实例结束）。门铃的 relay 扇出到每个进程（`kernel_process_set_relay`，代替单个 `kernel_signal_relay`）。宿主的信号处理表整个宿主进程只有一张：多进程时宿主捕获所有信号（`HostProc.route_signal` 不再设 `SIG_IGN`），core 按目标分发：线程自己引起的（SIGPIPE、SIGXFSZ）给线程所在的 guest 进程；终端的信号记在登记上，relay 交给前台进程组里的每个进程；从实例外面发给宿主进程的（broker 转来的 SIGTERM、SIGHUP）给根进程。实例里进程之间的信号本来就走进程表（`kernel_process_signal`），按 guest pid 排队，relay 把它交给对应的进程，不需要改。
-- **快照**：登记里多于一个进程时拒绝（`no snapshot: ...`）。
+- **快照**：登记里的进程一起存成会话快照（11-snapshot.md"会话快照模型"），恢复在不带窗口的新实例里接着跑；检查 L 的 `shadow-inprocess-window-snapshot-processes`（分块窗口里 shell 和它等待的子进程，2026-12-13 在 Linux 6.18 上跑过）。原来的"多于一个进程时拒绝"已不成立。`--root /` 下 glibc 程序（如 `sleep`）以 `MAP_SHARED` 映射 `gconv-modules.cache`，快照因宿主文件的共享映射被拒绝（90-known-defects.md、TODO.md），与窗口无关。
 
 ### 15.4 execve
 
