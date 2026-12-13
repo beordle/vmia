@@ -435,3 +435,186 @@ uint32_t ir_optimize(IrBlock *b) {
     mark_cold(b);
     return removed;
 }
+
+// ---- The canonical order (ir_canonical_order) ----------------------------------------------------
+
+// Operations that keep their place: those with an effect, and every call (one that only reads the
+// state is ordered against the PUTs as one that writes it).
+static int anchored(const IrOp *op) { return has_effect(op) || op->op == IR_CALL || op->op == IR_CALL_IF; }
+
+// Those after which a GET of the same bytes may read something else.
+static int writes_state(const IrOp *op) {
+    return op->op == IR_PUT || op->op == IR_LOAD_STATE || op->op == IR_CALL || op->op == IR_CALL_IF;
+}
+
+static uint64_t mix(uint64_t h, uint64_t v) {
+    h ^= v + UINT64_C(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
+    return h * UINT64_C(0xff51afd7ed558ccd);
+}
+
+typedef struct {
+    const IrBlock *b;
+    const uint32_t *epoch;   // of each operation: how many writers of the state come before it
+    const uint64_t *shape;   // of each: what it computes, from what (its operands' shapes), not where
+    IrValue *map;            // an operation's index in `out` (IR_NONE: not placed yet)
+    IrOp *out;
+    uint32_t *out_epoch;
+    uint32_t count;
+    IrValue *table;          // the values of `out` without effect, by what they compute
+    uint32_t table_mask;
+    IrValue *stack;
+    uint32_t insn;           // the instruction being placed
+} Canon;
+
+// Places operation `v`, whose operands are placed: one without effect that computes what a placed
+// one does (a GET of the same bytes with no writer between them) is that one.
+static void canon_place(Canon *k, IrValue v) {
+    const IrOp *src = &k->b->ops[v];
+    IrOp op = *src;
+    if (op.a != IR_NONE) op.a = k->map[op.a];
+    if (op.b != IR_NONE) op.b = k->map[op.b];
+    if (op.c != IR_NONE) op.c = k->map[op.c];
+    op.insn = k->insn;
+    uint32_t epoch = op.op == IR_GET ? k->epoch[v] : 0;
+    if (!anchored(src)) {
+        uint64_t h = mix(mix(mix(mix(mix(mix(op.op, op.ty), op.sty), op.aux), op.imm), op.a), epoch);
+        h = mix(mix(h, op.b), op.c);
+        uint32_t slot = (uint32_t)(h ^ (h >> 32)) & k->table_mask;
+        for (;; slot = (slot + 1) & k->table_mask) {
+            IrValue at = k->table[slot];
+            if (at == IR_NONE) {
+                k->table[slot] = k->count;
+                break;
+            }
+            const IrOp *p = &k->out[at];
+            if (p->op == op.op && p->ty == op.ty && p->sty == op.sty && p->aux == op.aux && p->imm == op.imm &&
+                p->a == op.a && p->b == op.b && p->c == op.c && p->flags == op.flags && k->out_epoch[at] == epoch) {
+                k->map[v] = at;
+                return;
+            }
+        }
+    }
+    k->out_epoch[k->count] = epoch;
+    k->map[v] = k->count;
+    k->out[k->count++] = op;
+}
+
+// Places `root` after what it uses that is not placed yet, operands a, b, c, depth first.
+static void canon_tree(Canon *k, IrValue root) {
+    if (root == IR_NONE || k->map[root] != IR_NONE) return;
+    uint32_t depth = 0;
+    k->stack[depth++] = root;
+    while (depth) {
+        IrValue v = k->stack[depth - 1];
+        if (k->map[v] != IR_NONE) {
+            --depth;
+            continue;
+        }
+        const IrOp *op = &k->b->ops[v];
+        const IrValue operands[3] = {op->a, op->b, op->c};
+        int pushed = 0;
+        for (int i = 0; i < 3 && !pushed; ++i)
+            if (operands[i] != IR_NONE && k->map[operands[i]] == IR_NONE) k->stack[depth++] = operands[i], pushed = 1;
+        if (!pushed) {
+            canon_place(k, v);
+            --depth;
+        }
+    }
+}
+
+typedef struct {
+    uint64_t shape;
+    IrValue v;
+} CanonRest;
+
+static int canon_by_shape(const void *x, const void *y) {
+    const CanonRest *a = x, *b = y;
+    return a->shape != b->shape ? (a->shape < b->shape ? -1 : 1) : (a->v > b->v) - (a->v < b->v);
+}
+
+// Places what is used of the operations [from, to) without effect (of epoch `epoch` only, unless it
+// is UINT32_MAX), by their shapes.
+static void canon_rest(Canon *k, const unsigned char *used, uint32_t from, uint32_t to, uint32_t epoch,
+                       CanonRest *list) {
+    uint32_t n = 0;
+    for (uint32_t i = from; i < to; ++i)
+        if (used[i] && k->map[i] == IR_NONE && !anchored(&k->b->ops[i]) && (epoch == UINT32_MAX || k->epoch[i] == epoch))
+            list[n++] = (CanonRest){k->shape[i], i};
+    qsort(list, n, sizeof *list, canon_by_shape);
+    for (uint32_t i = 0; i < n; ++i) canon_tree(k, list[i].v);
+}
+
+int ir_canonical_order(IrBlock *b) {
+    if (b->oom || !b->nops) return b->oom ? -1 : 0;
+    uint32_t n = b->nops, size = 2;
+    while (size < 2 * n) size *= 2;
+    uint32_t *epoch = malloc(n * sizeof *epoch);
+    uint64_t *shape = malloc(n * sizeof *shape);
+    unsigned char *used = calloc(n, 1);
+    IrValue *map = malloc(n * sizeof *map), *stack = malloc(n * sizeof *stack);
+    CanonRest *list = malloc(n * sizeof *list);
+    IrValue *table = malloc(size * sizeof *table);
+    IrOp *out = malloc(n * sizeof *out);
+    uint32_t *out_epoch = malloc(n * sizeof *out_epoch);
+    int result = -1;
+    if (!epoch || !shape || !used || !map || !stack || !list || !table || !out || !out_epoch) goto done;
+    uint32_t writers = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const IrOp *op = &b->ops[i];
+        const IrValue operands[3] = {op->a, op->b, op->c};
+        uint64_t h = mix(mix(mix(mix(op->op, op->ty), op->sty), op->aux), op->op == IR_GET ? writers : 0);
+        // A call's imm is its helper's address: what it is, not where, is its id.
+        if (op->op == IR_CALL || op->op == IR_CALL_IF) {
+            const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
+            h = mix(h, helper ? helper->id : UINT64_MAX);
+        } else {
+            h = mix(h, op->imm);
+        }
+        for (int k = 0; k < 3; ++k) {
+            if (operands[k] != IR_NONE && operands[k] >= i) goto done; // not well formed: left as it is
+            h = mix(h, operands[k] == IR_NONE ? UINT64_MAX : shape[operands[k]]);
+            if (operands[k] != IR_NONE) used[operands[k]] = 1;
+        }
+        shape[i] = h, epoch[i] = writers, map[i] = IR_NONE;
+        if (writes_state(op)) ++writers;
+    }
+    if (b->term.cond != IR_NONE && b->term.cond < n) used[b->term.cond] = 1;
+    if (b->term.target != IR_NONE && b->term.target < n) used[b->term.target] = 1;
+    for (uint32_t i = 0; i < size; ++i) table[i] = IR_NONE;
+    Canon k = {.b = b, .epoch = epoch, .shape = shape, .map = map, .out = out, .out_epoch = out_epoch,
+               .table = table, .table_mask = size - 1, .stack = stack};
+    // Instruction by instruction, its operations with effect in their order, each after what it uses;
+    // before a writer of the state, the GETs that come before it; at the instruction's end (before an
+    // EXIT_IF that ends it, which must stay last), what it computes that a later one uses.
+    for (uint32_t first = 0; first < n;) {
+        uint32_t end = first;
+        while (end < n && b->ops[end].insn == b->ops[first].insn) ++end;
+        k.insn = b->ops[first].insn;
+        uint32_t last = IR_NONE;
+        for (uint32_t i = first; i < end; ++i)
+            if (anchored(&b->ops[i])) last = i;
+        int rest_done = 0;
+        for (uint32_t i = first; i < end; ++i) {
+            const IrOp *op = &b->ops[i];
+            if (!anchored(op)) continue;
+            if (i == last && op->op == IR_EXIT_IF) {
+                canon_rest(&k, used, first, end, UINT32_MAX, list);
+                rest_done = 1;
+            }
+            const IrValue operands[3] = {op->a, op->b, op->c};
+            for (int o = 0; o < 3; ++o) canon_tree(&k, operands[o]);
+            if (writes_state(op)) canon_rest(&k, used, first, i, epoch[i], list);
+            canon_place(&k, i);
+        }
+        if (!rest_done) canon_rest(&k, used, first, end, UINT32_MAX, list);
+        first = end;
+    }
+    if (b->term.cond != IR_NONE && b->term.cond < n) b->term.cond = map[b->term.cond];
+    if (b->term.target != IR_NONE && b->term.target < n) b->term.target = map[b->term.target];
+    memcpy(b->ops, out, k.count * sizeof *out);
+    b->nops = k.count;
+    result = 0;
+done:
+    free(epoch), free(shape), free(used), free(map), free(stack), free(list), free(table), free(out), free(out_epoch);
+    return result;
+}

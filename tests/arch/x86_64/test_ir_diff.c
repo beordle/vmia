@@ -756,9 +756,15 @@ static int lift(IrBlock *b, uint64_t pc) {
     static unsigned lifts;
     // SSE floating point both ways: through the helper as the interpreter lifts it, and inline
     // behind guards as the compiled tiers do.
-    X86LiftOptions options = {.policy = &policy, .max_insns = program_count, .inline_float = (int)(++lifts & 1)};
-    char why[200];
-    if (x86_lift_block(b, pc, &src, &options) || ir_check(b, why, sizeof why)) {
+    // Every other pair, in the order ir_canonical_order gives the operations (before optimizing them,
+    // as the digest of the WebAssembly translator does: engine/aot/ir_wasm.c), which must do the same.
+    ++lifts;
+    int canonical = (int)((lifts >> 1) & 1);
+    X86LiftOptions options = {.policy = &policy, .max_insns = program_count, .inline_float = (int)(lifts & 1),
+                              .no_optimize = canonical};
+    char why[200] = "no canonical order";
+    if (x86_lift_block(b, pc, &src, &options) || (canonical && ir_canonical_order(b)) ||
+        (canonical && (ir_optimize(b), b->oom)) || ir_check(b, why, sizeof why)) {
         fprintf(stderr, "lift failed: %s\n", b->oom ? "out of memory" : why);
         ir_print(b, stderr);
         ++check_failures;

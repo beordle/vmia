@@ -93,35 +93,50 @@ void x86_64_wasm_translator(unsigned char digest[32]) {
         sha256_update(&hash, record, sizeof(record));
         if (helper) sha256_update(&hash, helper->name, strlen(helper->name) + 1);
     }
-    // The modules of the probe's blocks, from each of its bytes, for the default baseline's guest.
+    // The probe's blocks, from each of its bytes, for the default baseline's guest: what the front end
+    // made of each, in the order ir_canonical_order gives it, then optimized, and their module. Not
+    // in the order the front end made them in: that is its C compiler's (an operation's operands made
+    // in a call's arguments, in the order the compiler evaluates them), and the optimizer's results
+    // (its value numbering is a table that forgets) and so the module follow it; then vmia-aot-build
+    // built by GCC and vmia.wasm built by clang would name one translator with two digests, and the
+    // worker would refuse every image the tool made (refactor/39-aot.md, section 6, the translator's digest).
     GuestCpuModel cpu;
     GuestIsaPolicy isa;
     guest_cpu_model_init(&cpu, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL);
     guest_isa_policy_init(&isa, &cpu, &cpu, &x86_isa_translator);
     X86LiftSource source = {NULL, probe_fetch};
-    X86LiftOptions options = {.policy = &isa, .inline_float = 1};
+    X86LiftOptions options = {.policy = &isa, .inline_float = 1, .no_optimize = 1};
     IrBlock blocks[sizeof(probe_code)];
     const IrBlock *list[sizeof(probe_code)];
     size_t count = 0;
     for (size_t at = 0; at < sizeof(probe_code); ++at) {
         ir_block_init(&blocks[count], &x86_ir_guest);
         int failed = x86_lift_block(&blocks[count], PROBE_PC + at, &source, &options);
+        if (!failed && (ir_canonical_order(&blocks[count]) || blocks[count].oom)) failed = -2;
         sha256_update(&hash, &failed, sizeof(failed));
         if (failed) {
             ir_block_destroy(&blocks[count]);
             continue;
         }
+        ir_optimize(&blocks[count]);
         list[count] = &blocks[count];
         ++count;
     }
-    // What the front end made of each, and the size of their module: not the module's bytes nor the
-    // order of a block's operations, which differ between C compilers of the same source (an
-    // operation's operands made in a call's arguments, in the order the compiler evaluates them), so
-    // that a build tool compiled by one makes images the worker compiled by another takes.
     for (size_t i = 0; i < count; ++i) {
-        uint32_t ops[257] = {blocks[i].nops};
-        for (uint32_t o = 0; o < blocks[i].nops; ++o) ++ops[1 + blocks[i].ops[o].op];
-        sha256_update(&hash, ops, sizeof(ops));
+        const IrBlock *b = &blocks[i];
+        for (uint32_t o = 0; o < b->nops; ++o) {
+            const IrOp *op = &b->ops[o];
+            uint64_t imm = op->imm;
+            if (op->op == IR_CALL || op->op == IR_CALL_IF) { // the helper's address: its id instead
+                const IrHelper *helper = (const IrHelper *)(uintptr_t)op->imm;
+                imm = helper ? helper->id : UINT64_MAX;
+            }
+            uint64_t record[9] = {op->op, op->ty, op->sty, op->aux, op->flags, op->a, op->b, op->c, imm};
+            sha256_update(&hash, record, sizeof(record));
+        }
+        const IrTerm *t = &b->term;
+        uint64_t term[9] = {t->kind, t->hint, t->trap, t->no_chain, t->cond, t->target, t->pc, t->pc_false, t->info};
+        sha256_update(&hash, term, sizeof(term));
     }
     unsigned char *module = NULL;
     size_t size = 0;
@@ -129,6 +144,7 @@ void x86_64_wasm_translator(unsigned char digest[32]) {
     int made = ir_wasm_module(list, count, &module, &size, &why);
     uint64_t record[2] = {(uint64_t)made, made ? 0 : (uint64_t)size};
     sha256_update(&hash, record, sizeof(record));
+    if (!made) sha256_update(&hash, module, size);
     free(module);
     for (size_t i = 0; i < count; ++i) ir_block_destroy(&blocks[i]);
     sha256_final(&hash, translator_digest);

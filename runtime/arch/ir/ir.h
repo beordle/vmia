@@ -386,4 +386,14 @@ int ir_op_cold_put_applies(const IrBlock *b, uint32_t put, uint32_t at);
 // many operations it removed.
 uint32_t ir_optimize(IrBlock *b);
 
+// Puts the block's operations in an order that depends on what they compute, not on the order the
+// front end made them in (in which a C compiler's order of evaluating a call's arguments shows):
+// each instruction's operations with an effect (and its calls) stay in their order, each after what
+// it uses, depth first; a GET stays between the writers of the state it was between; what an
+// instruction computes for a later one comes at its end, by what it computes. Operations without
+// effect that compute the same (GETs of the same bytes between the same writers) become one, and
+// what nothing uses goes. The block does what it did. 0, or -1 (left as it was) without memory or
+// for a block that is not well formed.
+int ir_canonical_order(IrBlock *b);
+
 #endif
