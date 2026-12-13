@@ -62,9 +62,27 @@ static int read_stat(pid_t pid, char *state, pid_t *parent, long long children[2
     return 0;
 }
 
+// Whether host process `pid` has not ended. A zombie has ended: the process table's lock taken over
+// from a holder that is gone (core/instance/process_table.c, holder_gone) waits on this, and the
+// zombie's reaper may be the one that waits, which reaps nothing until it has the lock. A pidfd
+// tells an ended process from a running one without /proc, which a caged worker cannot open: it
+// polls readable once the process has ended, reaped or not (Linux 5.3); kill(2) cannot, as it
+// reaches a zombie.
+static int pidfd_alive(pid_t pid) {
+    int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+    if (fd < 0) return errno == ESRCH ? 0 : -1;
+    struct pollfd ended = {.fd = fd, .events = POLLIN};
+    int ready = poll(&ended, 1, 0);
+    close(fd);
+    return ready < 0 ? -1 : !(ready > 0 && (ended.revents & POLLIN));
+}
+
 int linux_host_alive(void *context, int64_t pid) {
     (void)context;
-    if (pid <= 0 || (kill((pid_t)pid, 0) && errno != EPERM)) return 0;
+    if (pid <= 0) return 0;
+    int alive = pidfd_alive((pid_t)pid);
+    if (alive >= 0) return alive;
+    if (kill((pid_t)pid, 0) && errno != EPERM) return 0;
     char state;
     pid_t parent;
     // Without /proc, what kill says.

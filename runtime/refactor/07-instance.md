@@ -135,7 +135,12 @@ records the host maps, which a single-process host simply does not share.
 
 **Lock.** A spin lock on the shared word, which holds the guest pid of the holder. A waiter
 yields to the host after a while; every 1024 yields it asks the host whether the holder's host
-process is alive (`KernelProcessTableHost.alive`) and takes the lock over from a dead one.
+process is alive (`KernelProcessTableHost.alive`) and takes the lock over from a dead one. A
+zombie is dead: its reaper may be the waiter itself, which reaps nothing until it has the lock
+(the Linux worker's zygote reaps its workers, and a worker that ended holding the lock deadlocked
+the instance). The Linux host asks a pidfd, which reads ended once the process has, reaped or not,
+and needs no /proc, which a caged worker cannot open (`linux_host_alive`); `kill(pid, 0)` alone
+reaches a zombie.
 Critical sections are short and never block; notifications are sent after the lock is released.
 The table lock is separate from the process's kernel locks (`core/kernel_lock.h`): the process
 calls take only MMR in `core/syscall_table.c` (getpid, getppid and gettid none), and wait4 and

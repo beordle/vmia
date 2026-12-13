@@ -26,6 +26,7 @@
 
 - **Wine 下 `wine_share` 的四个失败**（有 Wine 环境即可）。`patch`、`rejoin` 及其 `-unshared` 报 `"the thread never ran the patched code"`（`runtime/tools/wine_share.sh` 与 `tests/linux/share.c`）。
 - **检查 K（LeakSanitizer）在容器里的误报**（Linux 容器）：shadow 引擎分配报告附带 `"Running thread … was not suspended. False leaks are possible"`，需进一步确认。
+- **宿主进程持着进程表锁结束**（Linux 容器）：worker 的一个线程（例如信号中继正在取信号）还在进程表的临界区里，另一个线程就让整个宿主进程退出了，锁只能等别人接管（07-instance.md "Lock"）。2026-12-13 在 `vfork` 加 `execve` 的压力复现里遇到过（zygote 因此死锁，已修接管那一侧）。还没查：哪条退出路径会这样，以及接管之后表是否处于一致状态。退出前应当让本进程的线程都离开临界区（Linux 的 exit_group 等其他线程走到安全点），而不是依赖接管。
 - **检查 L 的三个既有失败**（Linux 容器）：`part-shared`、`shell-import-run`、`shell-import-run-stdout`。
 
 ## 4. 还没有的功能
