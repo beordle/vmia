@@ -239,6 +239,10 @@ class GeneralProxy:
                 f"leftItemsSupplementBackButton {' -> '.join(self.flags)}")
 
 
+def micros(t):
+    return ((t.hour * 60 + t.minute) * 60 + t.second) * 1000000 + t.microsecond
+
+
 def touch_description(events):
     """Only report one complete contact. The system region is not a UIKit control."""
     if len(events) != 3:
@@ -249,9 +253,6 @@ def touch_description(events):
     if not (pid == other == last and down <= entered <= up and contact and hit
             and re.match(rf"contact {contact[1]} presence: none\b", final)):
         return ""
-
-    def micros(t):
-        return ((t.hour * 60 + t.minute) * 60 + t.second) * 1000000 + t.microsecond
 
     return f", backboardd[{pid}] contact {(micros(up) - micros(down)) / 1000:.3f} ms in region {hit[1]}"
 
@@ -264,6 +265,7 @@ def general_dispatch(lines, start, end):
     record = re.compile(r"(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d+)[+-]\d+ (Preferences|backboardd)\[(\d+):\d+\] "
                         r"\[(Navigation|EventDispatch|View Controller Bridge|TouchEvents)\] (.*)")
     day = active = None
+    appeared = first_dispatch = None
     proxies = {}
     windows = []
     touch = []
@@ -297,6 +299,7 @@ def general_dispatch(lines, start, end):
                     raise ValueError("General appeared during the tap interval")
                 window = re.search(r"window of viewIfLoaded: <UIWindow: (0x[0-9a-fA-F]+);", message)
                 active = (pid, window[1]) if window else None
+                appeared = at
             elif "viewWillDisappear:" in message or "viewDidDisappear:" in message:
                 if at < begin:
                     active = None
@@ -316,11 +319,17 @@ def general_dispatch(lines, start, end):
         elif at >= begin and category == "EventDispatch":
             target = re.match(r"Sending UIEvent type: 0; subtype: 0; to window: <UIWindow: (0x[0-9a-fA-F]+)>", message)
             if target:
+                if not windows:
+                    first_dispatch = at
+                elif at < first_dispatch:
+                    raise ValueError("out-of-order window dispatches")
                 windows.append((pid, target[1]))
     if not active or windows != [active, active]:
         raise ValueError("expected exactly two dispatches to the visible General window")
     proxy = proxies.get(active[0])
+    elapsed = (micros(first_dispatch) - micros(appeared)) / 1000000
     return (f"Preferences[{active[0]}] window {active[1]}: two dispatches, {state}{selection}"
+            + f", first dispatch {elapsed:.3f} s after viewDidAppear"
             + touch_description(touch)
             + (proxy.describe() if proxy else ""))
 

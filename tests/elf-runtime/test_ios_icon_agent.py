@@ -6,7 +6,8 @@ import unittest
 from uuid import UUID
 
 from ios_icon_agent import (GENERAL_HEADER_DESCRIPTOR, ROW_DIGESTS, cached_bitmap, check_icon_agent,
-                            check_registration, check_row_readback, check_settings_cache, match_header, match_rows)
+                            check_registration, check_relaunch, check_row_readback, check_settings_cache,
+                            match_header, match_rows)
 
 
 def event(pid, status):
@@ -43,6 +44,36 @@ class SettingsCacheTest(unittest.TestCase):
         result = check_settings_cache(self.directory)
         self.assertEqual(result["gear"], (3969, 255, 0))
         self.assertEqual(result["accessibility"], (3969, 255, 1953))
+
+    def relaunch_events(self):
+        agent = "iconservicesagent[13:47] [default] "
+        start = "Successfully spawned Preferences[20]"
+        return [event(13, "service state: running"), agent + "Resetting icon cache ...", start, start,
+                *(agent + "ADDING_NEW_STORE_ENTRY with UUID: " + p.stem for p in self.files.values()),
+                *(agent + "ADDED_INDEX_ITEM: " + str(uid).upper() for uid in ROW_DIGESTS.values()),
+                "Successfully spawned Preferences[21]"]
+
+    def test_relaunch_after_interleaved_writes_and_duplicate_notices(self):
+        self.assertEqual(check_relaunch(self.relaunch_events(), self.directory), ("13", "20", "21"))
+
+    def test_relaunch_requires_both_row_uuids_and_completed_writes(self):
+        lines = self.relaunch_events()
+        header = lines[4].replace(self.files["gear"].stem, str(UUID(int=10)).upper())
+        for trace in (lines[:4] + [header] + lines[5:], lines[:-2] + lines[-2:][::-1]):
+            with self.subTest(trace=trace), self.assertRaisesRegex(RuntimeError, "before relaunch"):
+                check_relaunch(trace, self.directory)
+
+    def test_reset_or_service_restart_invalidates_relaunch(self):
+        lines = self.relaunch_events()
+        for record in (lines[1], lines[1].replace("13:47", "14:47"),
+                       event(13, "exited due to exit(0)"), event(14, "service state: running")):
+            with self.subTest(record=record), self.assertRaisesRegex(RuntimeError, "cache reset|service changed"):
+                check_relaunch(lines[:-1] + [record, lines[-1]], self.directory)
+
+    def test_cannot_substitute_navigation_for_a_second_process(self):
+        lines = self.relaunch_events()
+        with self.assertRaisesRegex(RuntimeError, "two distinct"):
+            check_relaunch(lines[:-1], self.directory)
 
     def test_full_client_readback(self):
         file = self.directory / "rows.raw"

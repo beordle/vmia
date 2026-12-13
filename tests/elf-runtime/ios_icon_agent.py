@@ -32,8 +32,7 @@ SETTINGS_DESCRIPTOR = UUID("32AFEB06-1183-3764-B197-7B175B199D11")
 GENERAL_HEADER_DESCRIPTOR = UUID("9E1D8C88-D314-329D-BE0F-1D262142B74B")
 
 
-def cached_bitmap(index, directory, name, *, header=False):
-    """Read the observed 29 pt row or 60 pt General header at 3x."""
+def cache_entry(index, name, *, header=False):
     points, descriptor = (60, GENERAL_HEADER_DESCRIPTOR) if header else (29, SETTINGS_DESCRIPTOR)
     key = (ROW_DIGESTS | GENERAL_DIGESTS)[name].bytes
     pos = index.find(key)
@@ -47,7 +46,14 @@ def cached_bitmap(index, directory, name, *, header=False):
         pos = index.find(key, pos + 1)
     if len(candidates) != 1:
         raise RuntimeError(f"{name}: expected one {points} pt cache entry, found {len(candidates)}")
-    path = directory / (str(candidates.pop()).upper() + ".isdata")
+    return candidates.pop()
+
+
+def cached_bitmap(index, directory, name, *, header=False):
+    """Read the observed 29 pt row or 60 pt General header at 3x."""
+    entry = cache_entry(index, name, header=header)
+    points = 60 if header else 29
+    path = directory / (str(entry).upper() + ".isdata")
     length = (points * 3) ** 2 * 4
     with path.open("rb") as source:
         data = source.read(48 + length + 1)
@@ -267,19 +273,72 @@ def check_icon_agent(lines, *, require_lsd=False):
         raise RuntimeError("iconservicesagent has no recorded running event")
 
 
+def check_relaunch(lines, directory):
+    """Require evidence that both indexed rows predate the second Preferences launch."""
+    index = read_index(directory)
+    entries = {name: str(cache_entry(index, name)).upper() for name in ROW_DIGESTS}
+    agent = None
+    clients = []
+    started = set()
+    indexed = set()
+    for line in lines:
+        if "iconservicesagent" in line:
+            state = re.search(r"/com\.apple\.iconservices\.iconservicesagent \[(\d+)\]\) <[^>]+>: (.*)", line)
+            if state:
+                pid, status = state.groups()
+                if status.startswith("exited due to") or (agent and pid != agent):
+                    raise RuntimeError("icon service changed during relaunch test")
+                if status.strip() == "service state: running":
+                    agent = pid
+            record = re.search(r"\biconservicesagent\[(\d+):\d+\] \[default\] (.*)", line)
+            if not record or not clients:
+                continue
+            if record[1] != agent:
+                raise RuntimeError("icon service changed during relaunch test")
+            message = record[2].strip()
+            if message.startswith("Resetting icon cache"):
+                raise RuntimeError("icon cache reset after first Settings launch")
+            # The gear also has a 60 pt entry. Match the exact store UUID
+            # before accepting the type digest, even with interleaved writes.
+            for name, uid in entries.items():
+                if message == f"ADDING_NEW_STORE_ENTRY with UUID: {uid}":
+                    started.add(name)
+                if name in started and message == f"ADDED_INDEX_ITEM: {str(ROW_DIGESTS[name]).upper()}":
+                    indexed.add(name)
+        elif "Successfully spawned Preferences[" in line:
+            spawn = re.search(r"Successfully spawned Preferences\[(\d+)\]", line)
+            if not spawn or spawn[1] in clients:  # launchd also mirrors notices to stderr
+                continue
+            if not agent:
+                raise RuntimeError("no running icon service before Settings")
+            if clients and indexed != entries.keys():
+                raise RuntimeError("both Settings rows must be indexed before relaunch")
+            clients.append(spawn[1])
+    if len(clients) != 2:
+        raise RuntimeError("expected two distinct Preferences processes")
+    return agent, *clients
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path, help="launchd.log or combined output from one Simulator run")
     parser.add_argument("--settings-cache", type=Path, help="also check a 23B86 Settings store.index directory")
     parser.add_argument("--settings-frame", type=Path, help="compare General and Accessibility with --settings-cache")
+    parser.add_argument("--relaunch-frame", type=Path, help="check Settings after relaunch with the same icon service")
     parser.add_argument("--general-frame", type=Path, help="compare reduced 23B86 General rows with --settings-cache")
     parser.add_argument("--general-header-frame", type=Path, help="compare the General placard with the 60 pt gear")
     args = parser.parse_args()
-    if (args.settings_frame or args.general_frame or args.general_header_frame) and not args.settings_cache:
+    frames = (("Settings", args.settings_frame, False), ("Settings", args.relaunch_frame, False),
+              ("General", args.general_frame, False), ("General", args.general_header_frame, True))
+    if not args.settings_cache and any(image for _, image, _ in frames):
         parser.error("frame checks require --settings-cache")
     try:
         with args.log.open(errors="replace") as source:
             check_icon_agent(source)
+            if args.relaunch_frame:
+                source.seek(0)
+                agent, first, second = check_relaunch(source, args.settings_cache)
+                print(f"iconservicesagent[{agent}] indexed Settings rows between Preferences[{first}] and [{second}]")
         if args.settings_cache:
             for name, (opaque, span, colored) in check_settings_cache(args.settings_cache).items():
                 print(f"{name}: cached 63x63 center, {opaque} opaque, green span {span}, {colored} colored")
@@ -287,12 +346,11 @@ if __name__ == "__main__":
         parser.exit(1, f"{args.log}: {error}\n")
     print(f"{args.log}: iconservicesagent ran without a recorded abnormal exit")
     failures = []
-    for page, image, header in (("Settings", args.settings_frame, False), ("General", args.general_frame, False),
-                                ("General", args.general_header_frame, True)):
+    for page, image, header in frames:
         if image:
             try:
                 for name, score in check_frame(args.settings_cache, image, page, header=header).items():
-                    print(f"{page} {name}: cache correlation {score:.3f}")
+                    print(f"{image.name} {page} {name}: cache correlation {score:.3f}")
             except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
                 failures.append(f"{image}: {error}")
     if failures:

@@ -20,6 +20,14 @@ class GeneralDispatchTest(unittest.TestCase):
     def report(self, lines):
         return general_dispatch(lines, "14:15:02", "14:15:04")
 
+    def test_dispatch_delay_uses_last_appearance_of_reopened_page(self):
+        self.assertIn("2.200 s after viewDidAppear", self.report(self.trace))
+        previous = [self.appear, self.leave.replace("03.100", "00.800")]
+        reopened = self.appear.replace("00.100", "01.750")
+        self.assertIn("0.550 s after viewDidAppear", self.report(previous + [reopened] + self.trace[1:]))
+        with self.assertRaisesRegex(ValueError, "out-of-order"):
+            self.report([self.appear, self.trace[2], self.trace[1]])
+
     def bridge(self, *messages):
         prefix = "2026-12-13 14:15:00.050+0800 Preferences[7:7] [View Controller Bridge] "
         return [prefix + message for message in messages]
