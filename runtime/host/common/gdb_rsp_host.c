@@ -7,6 +7,7 @@
 typedef SOCKET RspSocket;
 #define RSP_INVALID INVALID_SOCKET
 #define rsp_close(s) closesocket(s)
+#define rsp_socket socket
 #else
 #include <arpa/inet.h>
 #include <errno.h>
@@ -14,9 +15,12 @@ typedef SOCKET RspSocket;
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include "host/common/host_socket.h"
 typedef int RspSocket;
 #define RSP_INVALID (-1)
 #define rsp_close(s) close(s)
+// The worker's own sockets, which a caged worker gets from its broker (host/common/host_socket.h).
+#define rsp_socket host_socket
 #endif
 
 #include <stddef.h>
@@ -33,7 +37,7 @@ int gdb_rsp_host_listen(int port, int diagnostic_fd) {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return -1;
 #endif
-    RspSocket fd = socket(AF_INET, SOCK_STREAM, 0);
+    RspSocket fd = rsp_socket(AF_INET, SOCK_STREAM, 0);
     if (fd == RSP_INVALID) return -1;
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));

@@ -82,14 +82,6 @@ static int configure(KernelHostSocket socket) {
     return 0;
 }
 
-static int (*socket_broker)(int domain, int type, int protocol);
-
-void posix_host_net_set_socket_broker(int (*fn)(int domain, int type, int protocol)) { socket_broker = fn; }
-
-int posix_host_socket(int domain, int type, int protocol) {
-    return socket_broker ? socket_broker(domain, type, protocol) : socket(domain, type, protocol);
-}
-
 static int open_socket(unsigned family, unsigned type, KernelHostSocket *out) {
     if (offline_net) return host_offline_net_open(offline_net, family, type, out);
     int domain = family == LINUX_AF_INET ? AF_INET : family == LINUX_AF_INET6 ? AF_INET6 : -1;
@@ -97,7 +89,7 @@ static int open_socket(unsigned family, unsigned type, KernelHostSocket *out) {
     if (type != LINUX_STREAM && type != LINUX_DGRAM) return -LINUX_ESOCKTNOSUPPORT;
     int protocol = type == LINUX_DGRAM ? IPPROTO_UDP : IPPROTO_TCP;
     int stype = type == LINUX_DGRAM ? SOCK_DGRAM : SOCK_STREAM;
-    int fd = posix_host_socket(domain, stype, protocol);
+    int fd = host_socket(domain, stype, protocol);
     if (fd < 0) return failure();
     if (domain == AF_INET6) {
         int v6only = 0; // Linux's default

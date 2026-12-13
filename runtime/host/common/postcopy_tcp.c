@@ -12,6 +12,7 @@
 typedef SOCKET PcSocket;
 #define PC_INVALID INVALID_SOCKET
 #define pc_close(s) closesocket(s)
+#define pc_socket socket
 static void pc_ensure_net(void) {
     static LONG initialized = 0;
     if (InterlockedCompareExchange(&initialized, 1, 0) == 0) {
@@ -33,9 +34,12 @@ static void pc_ensure_net(void) {
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "host/common/host_socket.h"
 typedef int PcSocket;
 #define PC_INVALID (-1)
 #define pc_close(s) close(s)
+// The worker's own sockets, which a caged worker gets from its broker (host/common/host_socket.h).
+#define pc_socket host_socket
 static void pc_ensure_net(void) {}
 #endif
 
@@ -166,7 +170,7 @@ int host_postcopy_serve_tcp(const char *bind_addr, const unsigned char *snapshot
         if (err && err_cap) snprintf(err, err_cap, "cannot resolve %s:%u", host, (unsigned)port);
         return -LINUX_EINVAL;
     }
-    PcSocket lfd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    PcSocket lfd = pc_socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (lfd == PC_INVALID) {
         freeaddrinfo(res);
         if (err && err_cap) snprintf(err, err_cap, "cannot create postcopy socket");
@@ -328,7 +332,7 @@ int host_postcopy_connect_tcp(const char *url, SnapshotSource *out_source,
         if (err && err_cap) snprintf(err, err_cap, "cannot resolve %s:%u", host, (unsigned)port);
         return -LINUX_EHOSTUNREACH;
     }
-    PcSocket fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    PcSocket fd = pc_socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (fd == PC_INVALID) {
         freeaddrinfo(res);
         if (err && err_cap) snprintf(err, err_cap, "cannot create socket");

@@ -251,6 +251,7 @@ include host/wasm
 include host/posix
 core/util/sha256.c
 host/common/gdb_rsp_host.c
+host/posix/host_socket.c
 core/mm/guest_memory.c
 core/instance/record_mm.c
 core/mm/guest_paged.c
@@ -288,6 +289,7 @@ host/darwin/host_sync.c
 host/posix/kernel_thread.c
 host/posix/host_memory.c
 host/posix/host_net.c
+host/posix/host_socket.c
 host/common/offline_net.c
 host/common/gdb_rsp_host.c
 host/posix/poll_wait.c
@@ -305,6 +307,7 @@ host/posix/kernel_thread.c
 host/linux/host_wake.c
 host/posix/host_memory.c
 host/posix/host_net.c
+host/posix/host_socket.c
 host/common/offline_net.c
 host/common/gdb_rsp_host.c
 host/posix/poll_wait.c
