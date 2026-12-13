@@ -6,7 +6,7 @@ Cycles renders on the CPU, so you can run this example without a display or GPU.
 
 [![Three stacked tiles in navy, blue and teal with a white V on top](preview.png)](scene.py)
 
-This 600 × 400 frame came from the [native macOS run](../../README.md#render-with-blender).
+This 600 × 400 frame came from the [native macOS run](../guide.md#render-with-blender).
 It uses 24 samples and CPU denoising. The smaller frames below use two samples
 without denoising, so some grain is visible.
 
@@ -39,7 +39,7 @@ These are local runs. Windows and browser rendering are outside this comparison.
 
 ## Render one frame
 
-Follow the [quick start](../../README.md#quick-start) to build the CLI and
+Follow the [quick start](../guide.md#quick-start) to build the CLI and
 set `VMIA_BIN`. Run from the repository root with a trusted guest environment.
 The first install needs network access and about 550 MiB of space. VMIA keeps
 the installed packages for subsequent renders.

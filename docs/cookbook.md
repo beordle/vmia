@@ -39,7 +39,7 @@ sh runtime/tools/build_windows.sh --arch aarch64 /tmp/vmia-win-arm64
 
 ## 3. Live Snapshot & HTTP `206 Range` Lazy Restore
 
-Start with the [local checkpoint demo](../README.md#2-checkpoint-and-resume-a-live-counter) for a complete run from an empty Alpine setup. `vmia snapshot` saves running workloads started by VMIA. For a directory-backed guest, give `restore` the root filesystem and any required bind mounts again.
+Start with the [local checkpoint demo](guide.md#2-checkpoint-and-resume-a-live-counter) for a complete run from an empty Alpine setup. `vmia snapshot` saves running workloads started by VMIA. For a directory-backed guest, give `restore` the root filesystem and any required bind mounts again.
 
 For remote lazy restore, first upload the trusted `.snap` to an HTTPS endpoint that serves byte-range requests with `206 Partial Content`. Pass that URL in place of the local snapshot path to `vmia restore --lazy` and supply the matching root filesystem on the destination. See the [lazy restore design and compatibility notes](../runtime/refactor/43-lazy-snapshot-cos.md).
 
