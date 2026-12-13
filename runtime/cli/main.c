@@ -206,7 +206,9 @@ static int carry_out(int argc, char **argv) {
         return environment_rm(state_dir, &command.names);
     case VMIA_SNAPSHOT: {
         char word[32];
-        snprintf(word, sizeof(word), "snapshot%s%s", command.hold ? "-hold" : command.exit_after ? "-exit" : "",
+        const char *action = command.defer_sync ? "-hold-deferred" : command.hold ? "-hold" :
+                             command.exit_after ? "-exit" : "";
+        snprintf(word, sizeof(word), "snapshot%s%s", action,
                  command.same_cpu ? " same-cpu" : "");
         if (command.output && !strncmp(command.output, "tcp://", 6)) {
             char tmp_snap[4096];

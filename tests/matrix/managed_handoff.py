@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 
 TOOLS = Path(__file__).resolve().parents[2] / "runtime/tools"
 sys.path.insert(0, str(TOOLS))
@@ -61,6 +62,29 @@ def ledger(store):
             and other.receipt("slow")["phase"] == "cancelled", "exit during preparation lost")
     denied(lambda: other.bind("slow", "abc"))
     denied(lambda: other.transition("slow", "preparing", "cancelled"))
+
+
+def fail_sync():
+    """Hold the controller's file sync until a real standby reports READY."""
+    import handoff
+    ready = threading.Event()
+    stage = handoff.stage
+
+    def observe(*args):
+        stage(*args)
+        ready.set()
+
+    def fail(fd):
+        require(ready.wait(20), "sync did not overlap standby preparation")
+        raise OSError("injected sync failure after READY")
+
+    handoff.stage = observe
+    handoff.os.fsync = fail
+    try:
+        handoff.main()
+    except OSError as error:
+        sys.exit(str(error))
+    raise AssertionError("failed sync allowed handoff")
 
 
 def exercise(work, vmia, pack):
@@ -123,6 +147,17 @@ def exercise(work, vmia, pack):
         require(wrong.returncode and b"wrong target pack" in wrong.stderr and not wrong.stdout and
                 set(store.glob("*.snap")) == before and target.poll() is None, "return pin failure reached source")
         auth.check(1, "active")
+        # Even a ready receiver must be discarded if the authority cannot persist
+        # the reconstructed file. The same source must be able to retry.
+        head = auth.head()
+        failed = subprocess.run([sys.executable, __file__, "fail-sync", "move", *base, "--revision", "1"],
+                                env=env, capture_output=True, timeout=45)
+        require(failed.returncode and not failed.stdout and b"injected sync failure after READY" in failed.stderr,
+                f"missed sync failure: {failed.stderr!r}")
+        attempt = auth.db.execute("SELECT attempt FROM receipt ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+        require(auth.head() == head and auth.receipt(attempt)["phase"] == "cancelled" and target.poll() is None,
+                "sync failure retired source or spent grant")
+        print("managed handoff: failed sync after READY cancelled, source retained ownership")
         # Move the very same guest back via the endpoint's send operation.
         back = launch([*script, "move", *base, "--revision", "1", "--timings"], stderr=subprocess.PIPE)
         returned = back.stdout.readline().strip()
@@ -152,6 +187,8 @@ def exercise(work, vmia, pack):
         require(timing["snapshot_bytes"] == (store / (snapshot[0] + ".snap")).stat().st_size, "wrong cut size")
         require(timing["request_to_grant_ms"] >= timing["received_to_grant_ms"] >=
                 timing["stage_to_ready_ms"] + timing["ready_to_grant_ms"] >= 0, "invalid handoff timing")
+        require(0 <= timing["sync_tail_ms"] <= timing["sync_ms"] <= timing["request_to_grant_ms"],
+                "invalid sync timing")
         require(timing["request_ns"] <= timing["retire_ns"] <= timing["witness_ns"] <= timing["grant_ns"]
                 and timing["exit_polls"] >= 0 and timing["exit_wait_ms"] ==
                 (timing["witness_ns"] - timing["retire_ns"]) // 1_000_000, "invalid exit timing")
@@ -195,6 +232,9 @@ def lost_reply(work, vmia, pack):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "fail-sync":
+        del sys.argv[1]
+        fail_sync()
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         ledger(Path(directory) / "ledger")
         exercise(Path(directory), *sys.argv[1:])

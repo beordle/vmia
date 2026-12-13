@@ -587,7 +587,14 @@ static void test_instances(void) {
     CHECK_REFUSED(parse("exec", "--name", "x", "web", "ls", NULL), "exec does not take --name");
 
     line = parse("snapshot", "--hold", "web", "/tmp/web.snap", NULL);
-    CHECK(line.command.hold && !line.command.exit_after);
+    CHECK(line.command.hold && !line.command.exit_after && !line.command.defer_sync);
+    done(&line);
+    line = parse("snapshot", "--hold", "--defer-sync", "web", "/tmp/web.snap", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.hold && line.command.defer_sync);
+    done(&line);
+    CHECK_REFUSED(parse("snapshot", "--defer-sync", "web", "f", NULL), "requires --hold");
+    CHECK_REFUSED(parse("snapshot", "--exit", "--defer-sync", "web", "f", NULL), "requires --hold");
     CHECK_REFUSED(parse("snapshot", "--hold", "--exit", "web", "f", NULL), "without --exit");
     CHECK_REFUSED(parse("snapshot", "--hold", "web", "tcp://a", NULL), "local file");
     line = parse("snapshot", "--exit", "web", "/tmp/web.snap", NULL);

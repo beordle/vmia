@@ -456,7 +456,7 @@ int windows_control_list(const char *state_dir, void (*each)(void *context, cons
 typedef struct {
     HANDLE file;
     wchar_t path[PATH_CHARS], partial[PATH_CHARS];
-    int hold;
+    int hold, defer_sync;
 } FileSink;
 
 static int sink_write(void *sink, const void *data, size_t size) {
@@ -468,11 +468,12 @@ static int sink_publish(void *context) {
 #ifdef VMIA_HANDOFF_PROFILE
     long long start = host_clock_monotonic_ns();
 #endif
-    int flushed = FlushFileBuffers(sink->file);
-    CloseHandle(sink->file);
+    DWORD flags = MOVEFILE_REPLACE_EXISTING;
+    if (!sink->defer_sync) flags |= MOVEFILE_WRITE_THROUGH;
+    int flushed = sink->defer_sync || FlushFileBuffers(sink->file);
+    int closed = CloseHandle(sink->file);
     sink->file = INVALID_HANDLE_VALUE;
-    if (!flushed || !MoveFileExW(sink->partial, sink->path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return -LINUX_EIO;
+    if (!flushed || !closed || !MoveFileExW(sink->partial, sink->path, flags)) return -LINUX_EIO;
     sink->partial[0] = 0;
 #ifdef VMIA_HANDOFF_PROFILE
     if (sink->hold) fprintf(stderr, "handoff publish %lld %lld\n", start, (long long)host_clock_monotonic_ns());
@@ -526,7 +527,10 @@ int windows_control_request(const char *state_dir, const char *name, const char 
     ControlStream stream = {stream_read, stream_write, &pipe};
     // The normal exit protocol keeps the source frozen until the
     // controller authorizes the commit. Closing the stream resumes it.
-    sink.hold = !strcmp(command, "snapshot-hold");
+    // Only the managed controller may assume responsibility for durability
+    // before authorizing exit. The worker still sees a normal snapshot-exit.
+    sink.defer_sync = !strcmp(command, "snapshot-hold-deferred");
+    sink.hold = sink.defer_sync || !strcmp(command, "snapshot-hold");
     if (sink.hold) command = "snapshot-exit";
     ControlSink control_sink = {sink_write, sink_publish, &sink};
     result = kernel_control_request(&stream, command, file ? &control_sink : NULL, message, capacity);
