@@ -6,6 +6,7 @@
 #include "host/posix/kernel_thread.h"
 #include "zygote.h"
 #include "host/posix/errno_map.h"
+#include "host/posix/host_net_offline.h"
 #include "core/fd/fasync.h"
 #include "core/instance/process_table.h"
 #include "core/net/socket.h"
@@ -358,7 +359,7 @@ enum { ASYNC_SIGNAL = 63 };
 // The host descriptor of a host file or a socket; -1 for anything else.
 static int async_host_fd(const GuestFdResource *resource) {
     int fd = host_file_fd(resource);
-    if (fd < 0 && guest_socket_resource(*resource)) fd = (int)guest_socket_handle(*resource);
+    if (fd < 0 && guest_socket_resource(*resource)) fd = posix_host_socket_fd(guest_socket_handle(*resource));
     return fd;
 }
 

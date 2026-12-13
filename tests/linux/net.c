@@ -22,7 +22,10 @@
 //   net loopback PORT  the guest's loopback is the instance's own: 127.0.0.1:PORT, where a host
 //                      server listens, is refused; the gateway 10.0.2.2:PORT reaches it, directly,
 //                      never through the handler
-//   net denied         every destination refused: ENETUNREACH (--egress deny)
+//   net denied         every destination refused: ENETUNREACH (--egress deny), and binding to one
+//                      EADDRNOTAVAIL; the loopback still is the instance's own: a TCP server and
+//                      its client, and UDP, over 127.0.0.1 (natively: a network namespace whose
+//                      only interface is lo)
 //   net auth-denied    the server refuses the credentials: EACCES
 //   net environment    the egress setting is not in the guest's environment
 //   net fake-ip        DNS rules "blocked.test nxdomain; .test fake-ip": getaddrinfo gives a name
@@ -518,13 +521,50 @@ static void loopback(int port) {
 
 static void denied(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
+    check(fd >= 0, "denied-socket");
     struct sockaddr_in to = inet("192.0.2.10", 80);
     errno = 0;
     check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == -1 && errno == ENETUNREACH, "denied-tcp");
     close(fd);
     fd = socket(AF_INET, SOCK_DGRAM, 0);
+    check(fd >= 0, "denied-udp-socket");
     errno = 0;
     check(sendto(fd, "x", 1, 0, (struct sockaddr *)&to, sizeof(to)) == -1 && errno == ENETUNREACH, "denied-udp");
+    // No address but loopback's is the guest's to bind.
+    errno = 0;
+    check(bind(fd, (struct sockaddr *)&to, sizeof(to)) == -1 && errno == EADDRNOTAVAIL, "denied-bind-outside");
+    close(fd);
+
+    // The loopback is the instance's own, and stays: a TCP server and its client in this process.
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in local = inet("127.0.0.1", 0), peer;
+    socklen_t size = sizeof(local);
+    check(listener >= 0 && bind(listener, (struct sockaddr *)&local, sizeof(local)) == 0 &&
+              listen(listener, 4) == 0 && getsockname(listener, (struct sockaddr *)&local, &size) == 0 &&
+              local.sin_port != 0,
+          "denied-loopback-listen");
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    check(connect(client, (struct sockaddr *)&local, sizeof(local)) == 0, "denied-loopback-connect");
+    size = sizeof(peer);
+    int server = accept(listener, (struct sockaddr *)&peer, &size);
+    check(server >= 0 && peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK), "denied-loopback-accept");
+    char byte = 0;
+    check(write(client, "y", 1) == 1 && read(server, &byte, 1) == 1 && byte == 'y', "denied-loopback-tcp");
+    close(server);
+    close(client);
+    close(listener);
+
+    // And UDP to itself.
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    local = inet("127.0.0.1", 0);
+    size = sizeof(local);
+    check(fd >= 0 && bind(fd, (struct sockaddr *)&local, sizeof(local)) == 0 &&
+              getsockname(fd, (struct sockaddr *)&local, &size) == 0,
+          "denied-loopback-udp-bind");
+    byte = 0;
+    check(sendto(fd, "z", 1, 0, (struct sockaddr *)&local, sizeof(local)) == 1 && recv(fd, &byte, 1, 0) == 1 &&
+              byte == 'z',
+          "denied-loopback-udp");
     close(fd);
 }
 

@@ -130,6 +130,7 @@
 #include "core/task/clock.h"
 #include "core/event/epoll.h"
 #include "host/posix/errno_map.h"
+#include "host/posix/host_net_offline.h"
 #include "core/tty/pty.h"
 #include "host/posix/pty_bridge.h"
 #include "core/task/exec_record.h"
@@ -1783,6 +1784,10 @@ static void configure_egress(void) {
         _exit(EXIT_WORKER_FAILURE);
     }
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
+    // With nowhere to go, the guest's sockets are no host sockets (host/posix/host_net_offline.h):
+    // the sandbox of --egress deny lets the worker make none (refactor/45-sandbox.md), and the
+    // loopback is core's own (refactor/10-network.md, "No network on the host").
+    if (posix_host_net_set_offline(!kernel_egress_reaches_outside(&worker.egress))) fail("out of memory");
 }
 
 // The lowest address any mapping of this process starts at. The worker (a PIE), its heap,

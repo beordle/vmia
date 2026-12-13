@@ -116,6 +116,10 @@ net auth-denied "socks5://guest%20user:wrong@127.0.0.1:$socks_port" auth-denied
 # table through the section it inherits with the process table.
 check loopback-fork 'tcp6 done' 0 "$proxy" "$out/loopback" all
 net denied deny denied
+# With no network, the guest's sockets are still there (refactor/10-network.md, "No network on the
+# host"): its loopback across fork, and the socket options on it, as with one.
+check loopback-deny 'tcp6 done' 0 deny "$out/loopback" all
+net options-deny deny options
 # A published port (-p, refactor/10-network.md): a host process reaches the guest's listener at the
 # host port, and the guest sees it come from the gateway. Each worker has the instance's loopback
 # table publish it; tests/linux/run.sh also checks that an unpublished port is refused.

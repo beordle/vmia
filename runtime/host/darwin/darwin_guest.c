@@ -30,6 +30,7 @@
 #include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
 #include "host/posix/errno_map.h"
+#include "host/posix/host_net_offline.h"
 #include "host/posix/snapshot_session.h"
 #include "core/tty/pty.h"
 #include "host/posix/pty_bridge.h"
@@ -201,6 +202,13 @@ static int configure_egress(Instance *instance) {
         return -1;
     }
     instance->egress = kernel_egress_of(&darwin_egress);
+    // With nowhere to go, the guest's sockets are no host sockets (host_net_offline.h): the App
+    // Sandbox of --egress deny has no network (refactor/45-sandbox.md).
+    if (posix_host_net_set_offline(!kernel_egress_reaches_outside(&darwin_egress))) {
+        fprintf(stderr, "vmia: --egress: out of memory\n");
+        kernel_egress_release(&darwin_egress);
+        return -1;
+    }
     return 0;
 }
 
@@ -222,7 +230,11 @@ static int publish_ports(Instance *instance) {
 
 static int64_t unix_host_handle(const GuestFdResource *resource) {
     switch (resource->kind) {
-    case GUEST_FILE_SOCKET: return guest_socket_export_native(*resource);
+    case GUEST_FILE_SOCKET: {
+        // A socket of an instance with no network is no descriptor: it stays in its process.
+        int64_t handle = guest_socket_export_native(*resource);
+        return handle >= 0 && posix_host_net_is_offline((KernelHostSocket)handle) ? -1 : handle;
+    }
     case GUEST_FILE_NATIVE: case GUEST_FILE_DIRECTORY: case GUEST_FILE_STREAM: case GUEST_FILE_PTY_SLAVE:
         return (int64_t)resource->handle;
     default: return -1;

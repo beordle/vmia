@@ -7,19 +7,19 @@
 // Here a connection through the relay is opened (connect_relay) and its bytes and states are
 // moved; nothing of the protocol is.
 //
-// Every other socket leaves nothing: a connection or a datagram to another address is
-// -ENETUNREACH, and bind to one is -EADDRNOTAVAIL, as on a machine whose only interface is
-// loopback. A socket binds to loopback or the wildcard and listens there, but nothing connects to
-// it through the host (a connection to loopback is -ECONNREFUSED): the guest's loopback is core's
-// own, in memory (core/net/loopback.h). AF_UNIX sockets and socketpair's kernel sockets are core's
-// already and do not come here.
+// Every other socket leaves nothing: it is a socket of a host with no network
+// (host/common/offline_net.h), shared with the POSIX host's --egress deny, whose table this one
+// is, numbered from 0. A relayed socket is one of its sockets too, with the relay's state beside
+// it (WasmRelay). AF_UNIX sockets and socketpair's kernel sockets are core's already and do not
+// come here.
 //
-// The sockets are numbers, which also name a relayed one's stream to the embedder. Each keeps its
-// options, which read back as they were set. A parked call that waits on one is a native of the
-// scheduler's (KernelSchedNative): the worker looks at them between two steps (wasm_net_look), the
-// embedder having stepped the module again when a stream moved.
+// The sockets' numbers also name a relayed one's stream to the embedder. A parked call that waits
+// on one is a native of the scheduler's (KernelSchedNative): the worker looks at them between two
+// steps (wasm_net_look), the embedder having stepped the module again when a stream moved.
 
 #include "host/wasm/net_look.h"
+
+#include "host/common/offline_net.h"
 
 #include "core/net/host_net.h"
 #include "core/linux_errno.h"
@@ -29,7 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SOCKETS = 1024, OPTIONS = 16, LOCAL_PORT_BASE = 40000 };
+enum { LOCAL_PORT_BASE = 40000 };
 
 // The embedder's side of a relayed socket (runtime/embed/js/net.mjs). `id` is the socket's number;
 // the embedder forgets it at net_close, and may meet it again for another socket after that.
@@ -81,41 +81,41 @@ enum {
     NET_CLOSED = 1 << 5,   // the stream is over: nothing more is sent on it
 };
 
+// What a socket of the table has of the relay's: whether it is a stream of it (connect_relay),
+// and shutdown's, which a Wisp stream cannot tell the relay.
 typedef struct {
-    int used;
-    unsigned family, type;
-    struct { int level, name, value; } options[OPTIONS];
-    unsigned option_count;
-    int bound, listening;
-    int relayed;           // a stream of the relay (connect_relay)
-    int read_shut, write_shut; // shutdown's, which a Wisp stream cannot tell the relay
-    KernelSockaddr address; // what it is bound to
-} WasmSocket;
+    int relayed;
+    int read_shut, write_shut;
+} WasmRelay;
 
-static WasmSocket sockets[SOCKETS];
+static HostOfflineNet net; // base 0: a number is its index
+static WasmRelay relays[HOST_OFFLINE_SOCKETS];
 
-static WasmSocket *socket_of(KernelHostSocket socket) {
-    return socket < SOCKETS && sockets[socket].used ? &sockets[socket] : NULL;
+// The relay state of the open socket `socket`, or NULL.
+static WasmRelay *socket_of(KernelHostSocket socket) {
+    return host_offline_net_socket(&net, socket) ? &relays[host_offline_net_index(&net, socket)] : NULL;
+}
+
+// A relayed stream's state, or NULL for any other socket.
+static WasmRelay *relay_of(KernelHostSocket socket) {
+    WasmRelay *r = socket_of(socket);
+    return r && r->relayed ? r : NULL;
 }
 
 static int net_open(unsigned family, unsigned type, KernelHostSocket *out) {
-    if (family != LINUX_AF_INET && family != LINUX_AF_INET6) return -LINUX_EAFNOSUPPORT;
-    for (KernelHostSocket index = 0; index < SOCKETS; ++index)
-        if (!sockets[index].used) {
-            sockets[index] = (WasmSocket){.used = 1, .family = family, .type = type};
-            *out = index;
-            return 0;
-        }
-    return -LINUX_EMFILE;
+    int error = host_offline_net_open(&net, family, type, out);
+    if (!error) relays[host_offline_net_index(&net, *out)] = (WasmRelay){0};
+    return error;
 }
 
-static int net_configure(KernelHostSocket socket) { return socket_of(socket) ? 0 : -LINUX_EBADF; }
+static int net_configure(KernelHostSocket socket) { return host_offline_net_configure(&net, socket); }
 
 static void net_close(KernelHostSocket socket) {
-    WasmSocket *s = socket_of(socket);
-    if (!s) return;
-    if (s->relayed) net_import_close((uint32_t)socket);
-    *s = (WasmSocket){0};
+    WasmRelay *r = socket_of(socket);
+    if (!r) return;
+    if (r->relayed) net_import_close((uint32_t)socket);
+    *r = (WasmRelay){0};
+    host_offline_net_close(&net, socket);
 }
 
 static int net_pair(KernelHostSocket out[2]) {
@@ -123,32 +123,14 @@ static int net_pair(KernelHostSocket out[2]) {
     return -LINUX_EOPNOTSUPP; // core makes socketpair's sockets itself
 }
 
-// Whether `address` is the wildcard (`any`) or loopback: 127.0.0.0/8, ::1, ::ffff:127.0.0.0/104.
-static int local(const KernelSockaddr *address, uint32_t size, int any) {
-    static const uint8_t zero[16], mapped[12] = {[10] = 0xff, [11] = 0xff};
-    if (address->family == LINUX_AF_INET && size >= KERNEL_SOCKADDR_IN_SIZE)
-        return address->in.address[0] == 127 || (any && !memcmp(address->in.address, zero, 4));
-    if (address->family != LINUX_AF_INET6 || size < KERNEL_SOCKADDR_IN6_SIZE) return 0;
-    const uint8_t *a = address->in6.address;
-    if (!memcmp(a, zero, 15)) return a[15] == 1 || (any && a[15] == 0);
-    return !memcmp(a, mapped, 12) && a[12] == 127;
-}
-
 static int net_bind(KernelHostSocket socket, const KernelSockaddr *address, uint32_t size) {
-    WasmSocket *s = socket_of(socket);
-    if (!s) return -LINUX_EBADF;
-    if (s->bound || s->relayed) return -LINUX_EINVAL;
-    if (!local(address, size, 1)) return -LINUX_EADDRNOTAVAIL;
-    s->bound = 1;
-    memcpy(&s->address, address, size < sizeof(s->address) ? size : sizeof(s->address));
-    return 0;
+    if (relay_of(socket)) return -LINUX_EINVAL;
+    return host_offline_net_bind(&net, socket, address, size);
 }
 
 static int net_connect(KernelHostSocket socket, const KernelSockaddr *address, uint32_t size) {
-    WasmSocket *s = socket_of(socket);
-    if (!s) return -LINUX_EBADF;
-    if (s->relayed) return net_import_state((uint32_t)socket) & NET_OPEN ? -LINUX_EISCONN : -LINUX_EALREADY;
-    return local(address, size, 0) ? -LINUX_ECONNREFUSED : -LINUX_ENETUNREACH;
+    if (relay_of(socket)) return net_import_state((uint32_t)socket) & NET_OPEN ? -LINUX_EISCONN : -LINUX_EALREADY;
+    return host_offline_net_connect(&net, socket, address, size);
 }
 
 // The destination as text, as the relay is asked for it: a name, or an address in the form its
@@ -175,149 +157,105 @@ static size_t destination_text(const KernelNetEndpoint *destination, char *out, 
 
 static int net_connect_relay(KernelHostSocket socket, const KernelEgressProxy *proxy,
                              const KernelNetEndpoint *destination) {
-    WasmSocket *s = socket_of(socket);
+    HostOfflineSocket *s = host_offline_net_socket(&net, socket);
     if (!s) return -LINUX_EBADF;
     if (s->type != LINUX_STREAM) return -LINUX_ENETUNREACH; // UDP streams are not opened (40-wisp.md)
-    if (s->relayed) return -LINUX_EISCONN;
+    WasmRelay *r = socket_of(socket);
+    if (r->relayed) return -LINUX_EISCONN;
     char host[300];
     size_t length = destination_text(destination, host, sizeof(host));
     if (!length) return -LINUX_EINVAL;
     int32_t error = net_import_open((uint32_t)socket, proxy->relay, (uint32_t)strlen(proxy->relay), host,
                                     (uint32_t)length, destination->port);
     if (error) return error;
-    s->relayed = 1;
+    r->relayed = 1;
     return -LINUX_EINPROGRESS;
 }
 
-static int net_disconnect(KernelHostSocket socket) { return socket_of(socket) ? 0 : -LINUX_EBADF; }
+static int net_disconnect(KernelHostSocket socket) { return host_offline_net_disconnect(&net, socket); }
 
 static int net_listen(KernelHostSocket socket, int backlog) {
-    (void)backlog;
-    WasmSocket *s = socket_of(socket);
-    if (!s) return -LINUX_EBADF;
-    if (s->type != LINUX_STREAM || s->relayed) return -LINUX_EOPNOTSUPP;
-    s->listening = 1; // on its address, or the wildcard's port 0 as Linux's autobind
-    return 0;
+    if (relay_of(socket)) return -LINUX_EOPNOTSUPP;
+    return host_offline_net_listen(&net, socket, backlog);
 }
 
-// Nothing connects from outside: no connection waits.
 static int net_accept(KernelHostSocket socket, KernelSockaddr *peer, uint32_t *size, KernelHostSocket *out) {
-    (void)peer, (void)size, (void)out;
-    WasmSocket *s = socket_of(socket);
-    if (!s) return -LINUX_EBADF;
-    return s->listening ? -LINUX_EAGAIN : -LINUX_EINVAL;
+    return host_offline_net_accept(&net, socket, peer, size, out);
 }
 
-// What it is bound to, else the wildcard of its family, port 0, as Linux's. A relayed stream's
-// own end is the guest's eth0 address at a port of its own; its peer is what the guest asked for,
-// which core keeps (the routed peer): here only whether it has one.
+// A relayed stream's own end is the guest's eth0 address at a port of its own; its peer is what
+// the guest asked for, which core keeps (the routed peer): here only whether it has one. Any other
+// socket's are the table's.
 static int net_name(KernelHostSocket socket, int peer, unsigned family, KernelSockaddr *out, uint32_t *size) {
-    WasmSocket *s = socket_of(socket);
-    if (!s) return -LINUX_EBADF;
+    if (!relay_of(socket)) return host_offline_net_name(&net, socket, peer, family, out, size);
     memset(out, 0, sizeof(*out));
     out->family = (uint16_t)family;
     *size = family == LINUX_AF_INET6 ? KERNEL_SOCKADDR_IN6_SIZE : KERNEL_SOCKADDR_IN_SIZE;
-    uint32_t state = s->relayed ? net_import_state((uint32_t)socket) : 0;
-    if (peer) return state & NET_OPEN ? 0 : -LINUX_ENOTCONN;
-    if (s->relayed) {
-        KernelNetAddress guest = kernel_net_guest_address();
-        if (family == LINUX_AF_INET) memcpy(out->in.address, guest.bytes + 12, 4);
-        else memcpy(out->in6.address, guest.bytes, 16);
-        kernel_sockaddr_set_port(out, (uint16_t)(LOCAL_PORT_BASE + socket));
-        return 0;
-    }
-    if (s->bound) {
-        *out = s->address;
-        *size = out->family == LINUX_AF_INET6 ? KERNEL_SOCKADDR_IN6_SIZE : KERNEL_SOCKADDR_IN_SIZE;
-    }
+    if (peer) return net_import_state((uint32_t)socket) & NET_OPEN ? 0 : -LINUX_ENOTCONN;
+    KernelNetAddress guest = kernel_net_guest_address();
+    if (family == LINUX_AF_INET) memcpy(out->in.address, guest.bytes + 12, 4);
+    else memcpy(out->in6.address, guest.bytes, 16);
+    kernel_sockaddr_set_port(out, (uint16_t)(LOCAL_PORT_BASE + socket));
     return 0;
 }
 
 // A Wisp stream has no half close: shutdown is the socket's alone. SHUT_WR's FIN never reaches
 // the destination (refactor/40-wisp.md); the stream ends when the socket is closed.
 static int net_shutdown(KernelHostSocket socket, int how) {
-    WasmSocket *s = socket_of(socket);
-    if (!s) return -LINUX_EBADF;
-    if (!s->relayed || !(net_import_state((uint32_t)socket) & NET_OPEN)) return -LINUX_ENOTCONN;
-    if (how != 1) s->read_shut = 1;
-    if (how != 0) s->write_shut = 1;
+    WasmRelay *r = relay_of(socket);
+    if (!r) return host_offline_net_shutdown(&net, socket, how);
+    if (!(net_import_state((uint32_t)socket) & NET_OPEN)) return -LINUX_ENOTCONN;
+    if (how != 1) r->read_shut = 1;
+    if (how != 0) r->write_shut = 1;
     return 0;
 }
 
 static int64_t net_send(KernelHostSocket socket, const void *data, size_t size, unsigned flags,
                         const KernelSockaddr *to, uint32_t to_size) {
-    (void)to_size;
-    WasmSocket *s = socket_of(socket);
-    if (!s) return -LINUX_EBADF;
-    if (!s->relayed) return to ? -LINUX_ENETUNREACH : s->type == LINUX_STREAM ? -LINUX_EPIPE : -LINUX_EDESTADDRREQ;
+    WasmRelay *r = relay_of(socket);
+    if (!r) return host_offline_net_send(&net, socket, data, size, flags, to, to_size);
     if (flags & LINUX_MSG_OOB) return -LINUX_EOPNOTSUPP;
-    if (s->write_shut) return -LINUX_EPIPE;
+    if (r->write_shut) return -LINUX_EPIPE;
     if (!size) return 0;
     return net_import_send((uint32_t)socket, data, size > INT32_MAX ? INT32_MAX : (uint32_t)size);
 }
 
 static int64_t net_receive(KernelHostSocket socket, void *data, size_t size, unsigned flags, KernelSockaddr *from,
                            uint32_t *from_size, KernelTimespec *timestamp) {
-    (void)from, (void)from_size, (void)timestamp;
-    WasmSocket *s = socket_of(socket);
-    if (!s) return -LINUX_EBADF;
-    if (!s->relayed) return s->type == LINUX_STREAM ? -LINUX_ENOTCONN : -LINUX_EAGAIN;
+    WasmRelay *r = relay_of(socket);
+    if (!r) return host_offline_net_receive(&net, socket, data, size, flags, from, from_size, timestamp);
     if (flags & LINUX_MSG_OOB) return -LINUX_EINVAL;
-    if (s->read_shut && !(net_import_state((uint32_t)socket) & NET_DATA)) return 0;
+    if (r->read_shut && !(net_import_state((uint32_t)socket) & NET_DATA)) return 0;
     return net_import_receive((uint32_t)socket, data, size > INT32_MAX ? INT32_MAX : (uint32_t)size,
                               (flags & LINUX_MSG_PEEK) != 0);
 }
 
 static int net_get_option(KernelHostSocket socket, int level, int name, int *value) {
-    WasmSocket *s = socket_of(socket);
-    if (!s) return -LINUX_EBADF;
-    for (unsigned i = 0; i < s->option_count; ++i)
-        if (s->options[i].level == level && s->options[i].name == name) {
-            *value = s->options[i].value;
-            return 0;
-        }
-    *value = 0;
-    return 0;
+    return host_offline_net_get_option(&net, socket, level, name, value);
 }
 
 static int net_set_option(KernelHostSocket socket, int level, int name, int value) {
-    WasmSocket *s = socket_of(socket);
-    if (!s) return -LINUX_EBADF;
-    unsigned i = 0;
-    while (i < s->option_count && !(s->options[i].level == level && s->options[i].name == name)) ++i;
-    if (i == OPTIONS) return -LINUX_ENOBUFS;
-    if (i == s->option_count) ++s->option_count;
-    s->options[i].level = level, s->options[i].name = name, s->options[i].value = value;
-    return 0;
+    return host_offline_net_set_option(&net, socket, level, name, value);
 }
 
 static int net_apply(KernelHostSocket socket, const KernelSockApply *apply) {
-    (void)apply;
-    return socket_of(socket) ? 0 : -LINUX_EBADF;
+    return host_offline_net_apply(&net, socket, apply);
 }
 
 static int net_take_error(KernelHostSocket socket) {
-    WasmSocket *s = socket_of(socket);
-    if (!s) return -LINUX_EBADF;
-    return s->relayed ? net_import_error((uint32_t)socket, 1) : 0;
+    return relay_of(socket) ? net_import_error((uint32_t)socket, 1) : host_offline_net_take_error(&net, socket);
 }
 
 static int net_describe(KernelHostSocket socket, unsigned *family, unsigned *type, KernelSocketLinger *linger) {
-    WasmSocket *s = socket_of(socket);
-    if (!s) return -LINUX_EBADF;
-    *family = s->family, *type = s->type, *linger = (KernelSocketLinger){0};
-    return 0;
+    return host_offline_net_describe(&net, socket, family, type, linger);
 }
 
 // A relayed stream as Linux's TCP socket polls: nothing while the relay makes the connection;
 // then writable while the stream takes bytes, readable with bytes or at the end (RDHUP), and
-// failed (refused, or reset) readable, writable, ERR and HUP. Any other socket: nothing ever
-// arrives, and a listening one has no connection waiting; it may be written to (and fails then),
-// as Linux's.
+// failed (refused, or reset) readable, writable, ERR and HUP. Any other socket: the table's.
 static int64_t net_poll(KernelHostSocket socket, uint32_t events) {
-    WasmSocket *s = socket_of(socket);
-    if (!s) return KERNEL_NET_POLL_NVAL;
-    if (!s->relayed) return s->listening ? 0 : events & GUEST_EVENT_OUT;
+    WasmRelay *s = relay_of(socket);
+    if (!s) return host_offline_net_poll(&net, socket, events);
     uint32_t state = net_import_state((uint32_t)socket), ready = 0;
     if (state & NET_FAILED) {
         ready = GUEST_EVENT_IN | GUEST_EVENT_OUT | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP;
@@ -357,22 +295,18 @@ size_t wasm_net_look(const KernelSchedNative *natives, size_t count) {
 }
 
 static int64_t net_stream_queued(KernelHostSocket socket) {
-    WasmSocket *s = socket_of(socket);
-    if (!s) return -LINUX_EBADF;
-    return s->relayed ? (int64_t)net_import_queued((uint32_t)socket) : 0;
+    return relay_of(socket) ? (int64_t)net_import_queued((uint32_t)socket) : host_offline_net_stream_queued(&net, socket);
 }
 
-static int64_t net_datagram_queued(KernelHostSocket socket) { return socket_of(socket) ? 0 : -LINUX_EBADF; }
+static int64_t net_datagram_queued(KernelHostSocket socket) { return host_offline_net_datagram_queued(&net, socket); }
 
 static int net_stream_fin(KernelHostSocket socket) {
-    WasmSocket *s = socket_of(socket);
-    return s && s->relayed && (net_import_state((uint32_t)socket) & NET_END) != 0;
+    return relay_of(socket) && (net_import_state((uint32_t)socket) & NET_END) != 0;
 }
 
 // A probe that consumes nothing: 1 for the destination's end, -ECONNRESET for a reset.
 static int net_stream_end(KernelHostSocket socket) {
-    WasmSocket *s = socket_of(socket);
-    if (!s || !s->relayed) return 0;
+    if (!relay_of(socket)) return 0;
     uint32_t state = net_import_state((uint32_t)socket);
     if (state & NET_FAILED) return net_import_error((uint32_t)socket, 0) ? -LINUX_ECONNRESET : 1;
     return (state & NET_END) != 0;
@@ -381,13 +315,11 @@ static int net_stream_end(KernelHostSocket socket) {
 static int net_receive_capacity(KernelHostSocket socket) { (void)socket; return 0; }
 
 static int net_set_linger(KernelHostSocket socket, KernelSocketLinger linger) {
-    (void)linger;
-    return socket_of(socket) ? 0 : -LINUX_EBADF;
+    return host_offline_net_set_linger(&net, socket, linger);
 }
 
 static int net_set_udp_receive_buffer(KernelHostSocket socket, int requested, int *budget) {
-    (void)requested, (void)budget;
-    return socket_of(socket) ? 0 : -LINUX_EBADF;
+    return host_offline_net_set_udp_receive_buffer(&net, socket, requested, budget);
 }
 
 static int net_set_receive_timestamp(KernelHostSocket socket, int enabled, int datagram) {

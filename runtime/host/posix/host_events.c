@@ -4,6 +4,7 @@
 #include "host_file.h"
 #include "poll_wait.h"
 #include "host/posix/errno_map.h"
+#include "host/posix/host_net_offline.h"
 #include "core/net/host_net.h"
 #include "core/net/socket.h"
 
@@ -83,7 +84,7 @@ uint32_t host_events_poll_ready(uintptr_t handle, unsigned kind) {
 struct pollfd host_events_wait_entry(const KernelHostWait *wait) {
     // Both direct socket waits and poll/epoll snapshot their transport.
     // Wrapped host files retain their description for the borrow.
-    int fd = guest_socket_resource(wait->resource) ? (int)wait->resource.handle : file_fd(&wait->resource);
+    int fd = guest_socket_resource(wait->resource) ? posix_host_socket_fd(wait->resource.handle) : file_fd(&wait->resource);
     return (struct pollfd){.fd = fd, .events = native_poll_events(wait->events)};
 }
 

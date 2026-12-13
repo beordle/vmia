@@ -403,6 +403,69 @@ They are not in any guest-visible file, environment variable, argument or socket
 whose credentials must not be exposed to the guest at all needs an out-of-process proxy (a
 `localhost` relay that adds them) or an engine that isolates host memory.
 
+### No network on the host
+
+`deny` is a guest that has sockets and a loopback but no route outside, as a Linux machine whose
+only interface is `lo`: `socket` succeeds, `connect` and `sendto` to any destination that is not
+the instance's own fail with `ENETUNREACH` (the handler's `REFUSE`), `bind` to an address other
+than loopback or the wildcard fails with `EADDRNOTAVAIL`, and `127.0.0.1` and `::1` work as with
+any other setting, since the loopback is core's own (Loopback, below). `tests/linux/net.c denied`
+checks it all, and the native run is its oracle in a network namespace whose only interface is
+`lo` (`unshare -rn`, with `lo` up); `tests/net/run.sh` also runs `loopback all` (TCP and UDP
+across `fork`, both families) and `net options` under `deny` (check L).
+
+Under `deny` the worker's OS sandbox makes sure the worker itself, even taken over by the guest,
+reaches nothing either (45-sandbox.md): on Linux the broker refuses `AF_INET`/`AF_INET6`
+`socket()` (`BIO_SOCKET`), and the seccomp filter kills a direct one; macOS's sandbox profile has
+no network. So core's sockets cannot be the host's there. `core/net/socket.c` still keeps a host
+socket for every TCP or UDP socket (`KernelHostNet.open`), which a socket on the loopback holds
+but never moves data through. The host's backend makes those sockets without a host:
+
+- `host/common/offline_net.c` is a host with no network, the primitives of `core/net/host_net.h`
+  over a table of numbered sockets (`HostOfflineNet`): each keeps its family, type, options (read
+  back as set) and the address it bound (loopback or the wildcard); a connection to loopback is
+  `ECONNREFUSED`, anything else `ENETUNREACH`; nothing arrives, and a listener has no connection
+  waiting. It holds no Linux semantics (those stay in `core/net/socket.c`, unchanged) and no host
+  call, so every host can link it. Two do: the WebAssembly host's backend
+  (`host/wasm/host_net.c`), which has no sockets of its own and keeps a Wisp relay's streams on top
+  of it (its `WasmRelay` beside each number), and the POSIX one.
+- `host/posix/host_net.c` takes it when the worker says the instance reaches nothing outside
+  (`posix_host_net_set_offline(!kernel_egress_reaches_outside(...))`, from the Linux worker's
+  `configure_egress` and macOS's `darwin_guest.c`, before any guest socket). From then on `open`
+  makes the table's sockets; every other primitive hands a number of the table to it and a
+  descriptor to BSD sockets.
+
+**Why a dispatch by number, not a backend per instance.** `kernel_host_net` is one constant table
+per host, and `core/net/socket.c` reads its `quirks` and calls it in about a hundred places, many
+with a bare handle. Choosing a second table at instance setup would mean a writable pointer behind
+all of them, and the offline table would then need each host's quirks (`KERNEL_NET_FORK_COPIES`
+on POSIX, where a fork copies the worker's memory and so the table, as it copies descriptors; not
+on WebAssembly), and every host-side reader of a socket's handle (the native poll of
+`host/posix/host_events.c`, the SIGIO and SIGURG watch of `host/linux/signals.c`, the broker's
+socket export) would still have to tell the two kinds apart. The POSIX backend owns its handle
+space instead: the table's numbers start at `HOST_OFFLINE_NET_POSIX_BASE` (`0x80000000`), whose
+low 32 bits read as a negative `int`, so no descriptor is one, and a cast that slips through is
+one `poll(2)` skips and any other call refuses with `EBADF`. The host-side readers ask
+`posix_host_socket_fd`, which gives `-1` for one. Core does not know which kind a socket is, and
+the decision is still core's (`kernel_egress_reaches_outside`), made once by the worker that
+assembles the host and core. A wait on one (`KernelHostNet.wait`) ends at once if it is ready
+(writable) and otherwise sleeps on the rest: nothing but core changes it, and core wakes its own
+waiters.
+
+Not done, and not run:
+
+- A TCP or UDP socket cannot go to another process with `SCM_RIGHTS` under `deny`: the table is
+  the process's, and the broker's export refuses one (`EOPNOTSUPP`, `linux_broker_export_socket`;
+  macOS's `unix_host_handle` does not offer one). Across `fork` it is inherited, as a copy.
+- A published port (`-p`) is not reachable from the host under `deny` on Linux and macOS: its host
+  socket would have to be a real one, which the sandbox forbids (before, `socket()` failed with
+  `EACCES` there). Windows gives the AppContainer its network for a published port instead
+  (Published ports, below) and makes real sockets.
+- The gateway (`10.0.2.2`) is the host's loopback; under `deny` a connection to it is
+  `ECONNREFUSED`, as on the WebAssembly host.
+- Windows does not use the table: its AppContainer without network capabilities still makes
+  Winsock sockets. macOS: compiled only, not run on a Mac.
+
 ## HTTP CONNECT (RFC 9110 section 9.3.6, RFC 7617)
 
 For a network that offers only an HTTP proxy (a corporate one, a sandbox's), `core/net/http_connect.h`
@@ -919,6 +982,9 @@ port is published, even with `--egress deny`, so that host clients can connect. 
 host client on `127.0.0.1` reaches a listener in an AppContainer without a loopback exemption is
 not known (`--sandbox none` does not ask). On macOS `darwin_guest_init` enters them; compiled only,
 not run on a Mac. The Windows ARM64 worker does not publish.
+
+Under `--egress deny` the Linux and macOS workers make no host sockets (No network on the host,
+above), so a published port is not reachable from the host there.
 
 A guest socket that binds a published guest port on an address the host reaches (the wildcard or
 eth0's address, not `127.0.0.1`) binds its host socket at the published host

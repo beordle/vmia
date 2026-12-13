@@ -47,7 +47,7 @@
 - **`fork` / `clone`**：Linux `seccomp` + Landlock、macOS Seatbelt、Windows AppContainer + Job Object 均由操作系统内核单向强制继承给所有子进程/子线程，子进程无法逃逸。
 - **FUSE**：100% 用户态实现于 `core/fs/fuse`，不调用宿主机 `mount(2)` 或内核 `/dev/fuse`，在最严沙箱下零额外权限。
 - **Mount（`--root` / `--upper` / `-v` / `rootfs.pack`）**：启动前由 `RunSpec` 静态确定并映射进 `HostSandboxPolicy`；`rootfs.pack` 仅需只读打开单个镜像文件。
-- **网络（`--egress` / `-p`）**：`--egress deny` 在 OS 沙箱层禁绝出站；代理模式凭据仅驻留 broker，worker 无法绕过。
+- **网络（`--egress` / `-p`）**：`--egress deny` 在 OS 沙箱层禁绝出站；代理模式凭据仅驻留 broker，worker 无法绕过。沙箱禁绝的是宿主套接字，不是客体的：`--egress deny` 时 Linux 与 macOS 的 worker 由 `posix_host_net_set_offline` 改用无网络宿主的套接字表（`host/common/offline_net.c`，与 WebAssembly 宿主共用），客体 `socket()` 成功，出站 `connect`/`sendto` 得 `ENETUNREACH`，`127.0.0.1`/`::1` 回环由 core 在内存中实现照常可用（10-network.md “No network on the host”，`tests/net/run.sh` 的 `net-denied`、`net-loopback-deny`、`net-options-deny`）。broker 的 `BIO_SOCKET` 拒绝仍保留：被劫持的 worker 依旧拿不到任何宿主 `AF_INET`/`AF_INET6` 套接字。代价：`deny` 下 `-p` 发布端口在 Linux/macOS 上宿主不可达，跨进程 `SCM_RIGHTS` 传递 TCP/UDP 套接字得 `EOPNOTSUPP`。
 
 ### Darwin 客体的路径策略查询
 
@@ -92,7 +92,7 @@ Sandbox 的操作 5、6、7 支持来宾进程专属的 `com.apple.sandbox.conta
   3. macOS：`host/darwin/sandbox.c`（Seatbelt `(version 1) (deny default)`）并在本机 Mac 实测；
   4. Windows：对接现有 AppContainer + Job Object，补充 `--unsafe` 联动。
 - **阶段 2（Linux Brokered I/O + 极简 worker 笼子，已完成并实测）**：
-  1. 在 `host/linux/broker.{h,c}` 实现零信任 `LINUX_BROKER_IO` RPC（`BIO_OPENAT` / `BIO_FSTATAT` / `BIO_READLINKAT` / `BIO_MKDIRAT` / `BIO_MKNODAT` / `BIO_UNLINKAT` / `BIO_FCHMODAT` / `BIO_UTIMENSAT` / `BIO_SYMLINKAT` / `BIO_RENAMEAT2` / `BIO_LINKAT` / `BIO_FDPATH` / `BIO_SOCKET`），强制校验单段文件名（无 `'/'`、无 NUL、禁止 `".."`）并强制 `O_NOFOLLOW`，通过 `SCM_RIGHTS` 回传 fd；`--egress deny` 在 broker 侧拒绝 `AF_INET`/`AF_INET6` `socket()`；
+  1. 在 `host/linux/broker.{h,c}` 实现零信任 `LINUX_BROKER_IO` RPC（`BIO_OPENAT` / `BIO_FSTATAT` / `BIO_READLINKAT` / `BIO_MKDIRAT` / `BIO_MKNODAT` / `BIO_UNLINKAT` / `BIO_FCHMODAT` / `BIO_UTIMENSAT` / `BIO_SYMLINKAT` / `BIO_RENAMEAT2` / `BIO_LINKAT` / `BIO_FDPATH` / `BIO_SOCKET`），强制校验单段文件名（无 `'/'`、无 NUL、禁止 `".."`）并强制 `O_NOFOLLOW`，通过 `SCM_RIGHTS` 回传 fd；`--egress deny` 在 broker 侧拒绝 `AF_INET`/`AF_INET6` `socket()`（客体的 `socket()` 不因此失败：worker 此时不向宿主要套接字，见下文“网络”一条与 10-network.md “No network on the host”）；
   2. 在 `host/posix/dir_fs.{h,c}`、`host/posix/host_file.{h,c}` 与 `host/posix/host_net.c`（`host_net_broker.h`）接入可选零信任代理钩子，在 worker 锁定后关闭一切直接路径类/xattr/procfs 调用与 `socket(2)`；
   3. **纯加法白名单 + 参数灰名单 + 单源策略头文件（Single Source of Truth）**：
      - 在 `host/linux/syscall_policy.h` 维护唯一一份纯加法最小 worker 白名单（`vmia_worker_allowlist(out, cap, landlock_fs)`）、参数灰名单（`vmia_bpf_emit_graylist()`：拦截 `ioctl(TIOCSTI/TIOCLINUX)`、将 `kill`/`tgkill`/`rt_tgsigqueueinfo` 限制在 POSIX 默认 `Ign` 信号 `0`/`SIGCHLD(17)`/`SIGWINCH(28)`、`clone3 -> ENOSYS`、`userfaultfd -> ENOSYS`）以及 BST 字节码发射器（`vmia_bpf_emit_allow_bst()`，默认 `SECCOMP_RET_KILL_PROCESS`）；彻底消灭黑名单式补丁（删除旧 `harden_landlock_worker()`）与减法裁剪表；
@@ -105,7 +105,7 @@ Sandbox 的操作 5、6、7 支持来宾进程专属的 `com.apple.sandbox.conta
        - `node fib(34)`：**`133ms`**（对比纯 shadow `467ms` 提速 **3.51×**，与 `--unsafe` `133ms` 持平）；
        - `5000 × os.stat("/etc/hostname")`（Alpine rootfs）：**`29.7ms` (`5.94 µs/op`)**（对比 AF_UNIX `267.2ms` 提速 **9.0×**，距 `--unsafe` 本地直连 `28.6ms` 仅差 `+0.22 µs`）；
        - `python3 -c "import sqlite3, json, urllib.request"`：AF_UNIX `552ms` → 共享内存通道 **`381ms` (-31.0%)**；
-       - 纯加法最小白名单实机回归（`sh`、`python3` `sqlite3` + 回环 TCP + `subprocess` + `chmod`/`fchmod`、`:ro` 挂载 `open`/`fchmod` 全部 `EROFS`、`--egress deny` `EACCES`、`5000 × os.stat`）全部通过，零 `SIGSYS`；
+       - 纯加法最小白名单实机回归（`sh`、`python3` `sqlite3` + 回环 TCP + `subprocess` + `chmod`/`fchmod`、`:ro` 挂载 `open`/`fchmod` 全部 `EROFS`、`--egress deny` 下 broker 拒绝宿主 `socket()`（`EACCES`，worker 自身不可见）、`5000 × os.stat`）全部通过，零 `SIGSYS`；
      - Linux ARM64（`aarch64-linux-musl`）与 macOS arm64 交叉编译通过（Linux ARM64 与 Windows x64/ARM64 为编译级验证，未原生运行）。
   6. **CBMC 6.11.0 形式化验证六件套（全部单源直连生产代码，总计 4,908/4,908 条属性 `UNSATISFIABLE` + 4 项反空洞变异全部命中）**：
      - [cbmc_broker_io.c](../../tests/security/cbmc_broker_io.c)（**429/429**）：逐字节撕裂读取 + 拷贝后并发篡改 + AF_UNIX 完整解包/`BIO_REGDIR`/`BIO_FDPATH`/`BIO_FCHMOD`/`BIO_SOCKET` 协议白名单 + `--conversion-check`，并附 2 项反空洞变异测试（`-DINJECT_DOUBLE_FETCH_BUG` 与 `-DINJECT_LINKAT_FOLLOW_BUG` 均确认报反例）；

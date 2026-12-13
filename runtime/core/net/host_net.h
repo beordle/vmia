@@ -9,12 +9,15 @@
 // backend speaks Linux's language at this boundary: addresses in Linux's layout (KernelSockaddr),
 // options by Linux's level and number, flags as LINUX_MSG_*, readiness as GUEST_EVENT_* and every
 // error as a negative Linux errno; it turns them into its own and back. Three backends:
-//   - host/posix/host_net.c: BSD sockets, for Linux and macOS;
+//   - host/posix/host_net.c: BSD sockets, for Linux and macOS; when the instance's egress reaches
+//     nothing outside (--egress deny), the sockets of a host with no network instead
+//     (host/common/offline_net.h; refactor/10-network.md, "No network on the host"), whose
+//     handles are numbers no descriptor is;
 //   - host/win32/host_net.c: Winsock;
 //   - host/wasm/host_net.c: the WebAssembly host's, whose only way out is a Wisp relay's streams
-//     (refactor/40-wisp.md), which its embedder opens (connect_relay). Its handles are numbers of
-//     its own, its waits the scheduler's natives, and what it lacks it refuses (-ENOPROTOOPT,
-//     -EOPNOTSUPP), as a host without an option does.
+//     (refactor/40-wisp.md), which its embedder opens (connect_relay), over the sockets of a host
+//     with no network. Its handles are numbers of its own, its waits the scheduler's natives, and
+//     what it lacks it refuses (-ENOPROTOOPT, -EOPNOTSUPP), as a host without an option does.
 // The backend is chosen when the worker is linked: each defines kernel_host_net.
 //
 // A host's sockets differ from Linux's in what they report and when (a reset that a receive takes,

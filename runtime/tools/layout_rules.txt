@@ -67,7 +67,7 @@ from host/posix: host/posix host/common core abi
 from host/linux: host/linux host/posix host/gles host/vulkan core abi arch engine
 from host/darwin: host/darwin host/posix host/gles host/vulkan core abi arch engine display/display_cocoa.h
 from host/nommu: host/nommu core abi
-from host/wasm: host/wasm host/nommu core abi host/virgl host/gles host/vulkan third_party/virglrenderer/vmia/epoxy
+from host/wasm: host/wasm host/nommu host/common/offline_net.h core abi host/virgl host/gles host/vulkan third_party/virglrenderer/vmia/epoxy
 from host/esp32: host/esp32 host/nommu core abi
 from embed/esp32: embed/esp32 worker/esp32_x86_64.h host/esp32/memory.h
 # The GPU on virglrenderer (refactor/41-gpu.md), for every host whose GPU is a GLES.

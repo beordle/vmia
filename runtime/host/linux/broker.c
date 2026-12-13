@@ -6,6 +6,7 @@
 #include "core/instance/broker.h"
 #include "core/instance/broker_role.h"
 #include "host/posix/errno_map.h"
+#include "host/posix/host_net_offline.h"
 #include "../posix/ipc.h"
 #include "../posix/dialer_host.h"
 #include "core/net/dialer.h"
@@ -200,6 +201,8 @@ int linux_broker_pin_socket(Instance *instance, KernelObjectId description, uint
 
 int linux_broker_export_socket(Instance *instance, KernelObjectId description, uintptr_t socket) {
     (void)instance;
+    // A socket of an instance with no network is no descriptor: it stays in its process.
+    if (posix_host_net_is_offline(socket)) return -LINUX_EOPNOTSUPP;
     int file;
     int error = call(KERNEL_BROKER_EXPORT_SOCKET, kernel_broker_socket_key(description), 0, (int)socket, NULL, &file);
     if (file >= 0) close(file);

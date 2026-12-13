@@ -1,6 +1,12 @@
 // The host's sockets on POSIX (Linux and macOS): the backend of core/net/host_net.h. Linux's
 // numbers, layouts and errors at the boundary; BSD sockets inside.
+//
+// When the instance has no network (--egress deny, host_net_offline.h) the guest's new sockets are
+// a host's with no network (host/common/offline_net.h) instead: numbers of `offline_net`, which no
+// descriptor is. Every primitive below hands those to it first.
 #include "core/net/host_net.h"
+#include "host/common/offline_net.h"
+#include "host_net_offline.h"
 #include "host/posix/errno_map.h"
 #include "core/event/epoll.h"
 #include "core/fd/fd_events.h"
@@ -35,6 +41,23 @@
 
 static int failure(void) { return -linux_errno_from_posix(errno); }
 
+// The table of the sockets of an instance with no network; NULL while it has one.
+static HostOfflineNet *offline_net;
+
+int posix_host_net_set_offline(int offline) {
+    if (!offline || offline_net) return 0;
+    offline_net = calloc(1, sizeof(*offline_net));
+    if (!offline_net) return -LINUX_ENOMEM;
+    offline_net->base = HOST_OFFLINE_NET_POSIX_BASE;
+    return 0;
+}
+
+int posix_host_net_is_offline(KernelHostSocket socket) {
+    return offline_net && host_offline_net_owns(offline_net, socket);
+}
+
+#define OFFLINE(socket) posix_host_net_is_offline(socket)
+
 // ---- Addresses ----------------------------------------------------------------------------------
 
 static int to_native(const KernelSockaddr *in, uint32_t size, struct sockaddr_storage *out) {
@@ -49,6 +72,7 @@ static uint32_t from_native(const struct sockaddr_storage *in, socklen_t size, K
 // ---- Life -------------------------------------------------------------------------------------
 
 static int configure(KernelHostSocket socket) {
+    if (OFFLINE(socket)) return host_offline_net_configure(offline_net, socket);
     int fd = (int)socket;
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) || fcntl(fd, F_SETFL, O_NONBLOCK)) return failure();
 #ifdef SO_NOSIGPIPE
@@ -67,6 +91,7 @@ int posix_host_socket(int domain, int type, int protocol) {
 }
 
 static int open_socket(unsigned family, unsigned type, KernelHostSocket *out) {
+    if (offline_net) return host_offline_net_open(offline_net, family, type, out);
     int domain = family == LINUX_AF_INET ? AF_INET : family == LINUX_AF_INET6 ? AF_INET6 : -1;
     if (domain < 0) return -LINUX_EAFNOSUPPORT;
     if (type != LINUX_STREAM && type != LINUX_DGRAM) return -LINUX_ESOCKTNOSUPPORT;
@@ -87,7 +112,10 @@ static int open_socket(unsigned family, unsigned type, KernelHostSocket *out) {
     return 0;
 }
 
-static void close_socket(KernelHostSocket socket) { close((int)socket); }
+static void close_socket(KernelHostSocket socket) {
+    if (OFFLINE(socket)) host_offline_net_close(offline_net, socket);
+    else close((int)socket);
+}
 
 static int pair(KernelHostSocket out[2]) {
     int fds[2];
@@ -104,7 +132,9 @@ static int pair(KernelHostSocket out[2]) {
     return 0;
 }
 
+// A socket with no network is not moved: there is no descriptor to put in its place.
 static int move(KernelHostSocket fresh, KernelHostSocket target) {
+    if (OFFLINE(fresh) || OFFLINE(target)) return -LINUX_EOPNOTSUPP;
     if (dup2((int)fresh, (int)target) < 0) return failure();
     return configure(target);
 }
@@ -112,6 +142,7 @@ static int move(KernelHostSocket fresh, KernelHostSocket target) {
 // ---- Connections --------------------------------------------------------------------------------
 
 static int bind_socket(KernelHostSocket socket, const KernelSockaddr *address, uint32_t size) {
+    if (OFFLINE(socket)) return host_offline_net_bind(offline_net, socket, address, size);
     struct sockaddr_storage native;
     int length = to_native(address, size, &native);
     if (length < 0) return length;
@@ -119,6 +150,7 @@ static int bind_socket(KernelHostSocket socket, const KernelSockaddr *address, u
 }
 
 static int connect_socket(KernelHostSocket socket, const KernelSockaddr *address, uint32_t size) {
+    if (OFFLINE(socket)) return host_offline_net_connect(offline_net, socket, address, size);
     struct sockaddr_storage native;
     int length = to_native(address, size, &native);
     if (length < 0) return length;
@@ -126,6 +158,7 @@ static int connect_socket(KernelHostSocket socket, const KernelSockaddr *address
 }
 
 static int disconnect(KernelHostSocket socket) {
+    if (OFFLINE(socket)) return host_offline_net_disconnect(offline_net, socket);
     struct sockaddr unspecified = {.sa_family = AF_UNSPEC};
 #ifdef __APPLE__
     unspecified.sa_len = sizeof(unspecified);
@@ -133,9 +166,13 @@ static int disconnect(KernelHostSocket socket) {
     return connect((int)socket, &unspecified, sizeof(unspecified)) ? failure() : 0;
 }
 
-static int listen_socket(KernelHostSocket socket, int backlog) { return listen((int)socket, backlog) ? failure() : 0; }
+static int listen_socket(KernelHostSocket socket, int backlog) {
+    if (OFFLINE(socket)) return host_offline_net_listen(offline_net, socket, backlog);
+    return listen((int)socket, backlog) ? failure() : 0;
+}
 
 static int accept_socket(KernelHostSocket socket, KernelSockaddr *peer, uint32_t *size, KernelHostSocket *out) {
+    if (OFFLINE(socket)) return host_offline_net_accept(offline_net, socket, peer, size, out);
     struct sockaddr_storage native;
     socklen_t length = sizeof(native);
     int fd = accept((int)socket, (struct sockaddr *)&native, &length);
@@ -146,6 +183,7 @@ static int accept_socket(KernelHostSocket socket, KernelSockaddr *peer, uint32_t
 }
 
 static int name(KernelHostSocket socket, int peer, unsigned family, KernelSockaddr *out, uint32_t *size) {
+    if (OFFLINE(socket)) return host_offline_net_name(offline_net, socket, peer, family, out, size);
     (void)family;
     struct sockaddr_storage native;
     socklen_t length = sizeof(native);
@@ -157,6 +195,7 @@ static int name(KernelHostSocket socket, int peer, unsigned family, KernelSockad
 }
 
 static int shutdown_socket(KernelHostSocket socket, int how) {
+    if (OFFLINE(socket)) return host_offline_net_shutdown(offline_net, socket, how);
     return shutdown((int)socket, how == 0 ? SHUT_RD : how == 1 ? SHUT_WR : SHUT_RDWR) ? failure() : 0;
 }
 
@@ -178,6 +217,7 @@ static int connected_destination(int fd, const struct sockaddr *destination, soc
 
 static int64_t send_data(KernelHostSocket socket, const void *data, size_t size, unsigned flags,
                          const KernelSockaddr *to, uint32_t to_size) {
+    if (OFFLINE(socket)) return host_offline_net_send(offline_net, socket, data, size, flags, to, to_size);
     int mode = native_flags(flags);
 #ifdef MSG_NOSIGNAL
     mode |= MSG_NOSIGNAL; // elsewhere SO_NOSIGPIPE (configure)
@@ -204,6 +244,7 @@ static int64_t send_data(KernelHostSocket socket, const void *data, size_t size,
 
 static int64_t receive_data(KernelHostSocket socket, void *data, size_t size, unsigned flags, KernelSockaddr *from,
                             uint32_t *from_size, KernelTimespec *timestamp) {
+    if (OFFLINE(socket)) return host_offline_net_receive(offline_net, socket, data, size, flags, from, from_size, timestamp);
     int mode = native_flags(flags);
     struct sockaddr_storage native;
     socklen_t length = sizeof(native);
@@ -296,6 +337,7 @@ static int buffer_option(int level, int name) {
 }
 
 static int get_option(KernelHostSocket socket, int level, int name, int *value) {
+    if (OFFLINE(socket)) return host_offline_net_get_option(offline_net, socket, level, name, value);
     int native_level, option = native_option(level, name, &native_level);
     if (option < 0) return -LINUX_ENOPROTOOPT;
     socklen_t size = sizeof(*value);
@@ -309,6 +351,7 @@ static int get_option(KernelHostSocket socket, int level, int name, int *value) 
 }
 
 static int set_option(KernelHostSocket socket, int level, int name, int value) {
+    if (OFFLINE(socket)) return host_offline_net_set_option(offline_net, socket, level, name, value);
     int native_level, option = native_option(level, name, &native_level);
     if (option < 0) return -LINUX_ENOPROTOOPT;
     (void)buffer_option;
@@ -325,6 +368,7 @@ static void host_interface(const KernelSockApply *apply, struct in_addr *out) {
 }
 
 static int apply_option(KernelHostSocket socket, const KernelSockApply *apply) {
+    if (OFFLINE(socket)) return host_offline_net_apply(offline_net, socket, apply);
     int level = SOL_SOCKET, option = -1, value = apply->value;
     const void *data = &value;
     socklen_t size = sizeof(value);
@@ -444,6 +488,7 @@ static int apply_option(KernelHostSocket socket, const KernelSockApply *apply) {
 }
 
 static int take_error(KernelHostSocket socket) {
+    if (OFFLINE(socket)) return host_offline_net_take_error(offline_net, socket);
     int value;
     socklen_t size = sizeof(value);
     if (getsockopt((int)socket, SOL_SOCKET, SO_ERROR, &value, &size)) return failure();
@@ -452,6 +497,7 @@ static int take_error(KernelHostSocket socket) {
 
 #ifdef __linux__
 static int tcp_info(KernelHostSocket socket, void *info, uint32_t *size) {
+    if (OFFLINE(socket)) return -LINUX_ENOPROTOOPT;
     socklen_t length = *size;
     if (getsockopt((int)socket, IPPROTO_TCP, TCP_INFO, info, &length)) return failure();
     *size = length;
@@ -460,6 +506,7 @@ static int tcp_info(KernelHostSocket socket, void *info, uint32_t *size) {
 #endif
 
 static int describe(KernelHostSocket socket, unsigned *family, unsigned *type, KernelSocketLinger *linger) {
+    if (OFFLINE(socket)) return host_offline_net_describe(offline_net, socket, family, type, linger);
     int fd = (int)socket;
     struct sockaddr_storage address;
     socklen_t size = sizeof(address);
@@ -510,18 +557,26 @@ static uint32_t poll_result(short revents) {
 }
 
 static int64_t poll_socket(KernelHostSocket socket, uint32_t events) {
+    if (OFFLINE(socket)) return host_offline_net_poll(offline_net, socket, events);
     struct pollfd query = {.fd = (int)socket, .events = poll_events(events)};
     if (poll(&query, 1, 0) < 0) return failure();
     return poll_result(query.revents);
 }
 
-// KernelHostNet.wait: slot zero of the poll is the thread's wake pipe (poll_wait.h).
+// KernelHostNet.wait: slot zero of the poll is the thread's wake pipe (poll_wait.h). A socket with
+// no network is no descriptor (poll skips its negative one); one that is ready now ends the wait at
+// once, and nothing makes one ready later but core, which wakes its waiters itself.
 static void wait_sockets(KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker, int64_t deadline_ns) {
+    for (size_t i = 0; i < count; ++i) {
+        KernelHostSocket socket = waits[i].resource.handle;
+        if (OFFLINE(socket) && host_offline_net_poll(offline_net, socket, waits[i].events)) return;
+    }
     struct pollfd local[9];
     struct pollfd *entries = count < 9 ? local : malloc((count + 1) * sizeof(*entries));
     if (entries)
         for (size_t i = 0; i < count; ++i)
-            entries[i + 1] = (struct pollfd){.fd = (int)waits[i].resource.handle, .events = poll_events(waits[i].events)};
+            entries[i + 1] = (struct pollfd){.fd = posix_host_socket_fd(waits[i].resource.handle),
+                                             .events = poll_events(waits[i].events)};
     host_posix_poll_wait(entries, (nfds_t)count + 1, blocker, deadline_ns);
     if (entries != local) free(entries);
 }
@@ -529,11 +584,13 @@ static void wait_sockets(KernelHostWait *waits, size_t count, KernelThreadBlocke
 // ---- Queues and the host's own ways ---------------------------------------------------------------
 
 static int64_t stream_queued(KernelHostSocket socket) {
+    if (OFFLINE(socket)) return host_offline_net_stream_queued(offline_net, socket);
     int bytes;
     return ioctl((int)socket, FIONREAD, &bytes) ? failure() : bytes;
 }
 
 static int64_t datagram_queued(KernelHostSocket socket) {
+    if (OFFLINE(socket)) return host_offline_net_datagram_queued(offline_net, socket);
     int bytes;
 #ifdef __APPLE__
     socklen_t size = sizeof(bytes);
@@ -564,6 +621,7 @@ static int stream_state_saw_fin(int state) {
 }
 
 static int stream_fin(KernelHostSocket socket) {
+    if (OFFLINE(socket)) return 0;
     int state = stream_connection_state(socket);
 #ifdef HAVE_TCP_CONNECTION_STATE
     if (state == TCPS_CLOSED) return 1;
@@ -572,6 +630,7 @@ static int stream_fin(KernelHostSocket socket) {
 }
 
 static int stream_received_fin(KernelHostSocket socket) {
+    if (OFFLINE(socket)) return 0;
 #ifdef __linux__
     struct tcp_info info;
     socklen_t length = sizeof(info);
@@ -584,6 +643,7 @@ static int stream_received_fin(KernelHostSocket socket) {
 }
 
 static int stream_end(KernelHostSocket socket) {
+    if (OFFLINE(socket)) return 0;
     char byte;
     ssize_t count = recv((int)socket, &byte, 1, MSG_PEEK);
     if (!count) return 1;
@@ -593,6 +653,7 @@ static int stream_end(KernelHostSocket socket) {
 
 #ifdef __APPLE__
 static int udp_has_input(KernelHostSocket socket) {
+    if (OFFLINE(socket)) return 0;
     int bytes;
     socklen_t length = sizeof(bytes);
     if (!getsockopt((int)socket, SOL_SOCKET, SO_NREAD, &bytes, &length) && bytes > 0) return 1;
@@ -603,6 +664,7 @@ static int udp_has_input(KernelHostSocket socket) {
 }
 
 static int udp_poll(KernelHostSocket socket, uint32_t *ready, int take) {
+    if (OFFLINE(socket)) return (*ready &= ~(uint32_t)(GUEST_EVENT_IN | GUEST_EVENT_RDNORM), 0);
     int error = 0;
     socklen_t length = sizeof(error);
     if (take && getsockopt((int)socket, SOL_SOCKET, SO_ERROR, &error, &length)) error = 0;
@@ -611,6 +673,7 @@ static int udp_poll(KernelHostSocket socket, uint32_t *ready, int take) {
 }
 
 static int stream_close_wait(KernelHostSocket socket) {
+    if (OFFLINE(socket)) return 0;
 #ifdef HAVE_TCP_CONNECTION_STATE
     return stream_connection_state(socket) == TCPS_CLOSE_WAIT;
 #else
@@ -620,6 +683,7 @@ static int stream_close_wait(KernelHostSocket socket) {
 }
 
 static int stream_hangup_error(KernelHostSocket socket) {
+    if (OFFLINE(socket)) return 0;
     char byte;
     ssize_t count = recv((int)socket, &byte, 1, MSG_PEEK);
     if (count <= 0) return count < 0 && errno == ECONNRESET ? LINUX_ECONNRESET : 0;
@@ -638,6 +702,7 @@ static int stream_hangup_error(KernelHostSocket socket) {
 #endif
 
 static int receive_capacity(KernelHostSocket socket) {
+    if (OFFLINE(socket)) return 0;
     int bytes;
     socklen_t length = sizeof(bytes);
     if (getsockopt((int)socket, SOL_SOCKET, SO_RCVBUF, &bytes, &length)) return 0;
@@ -648,6 +713,7 @@ static int receive_capacity(KernelHostSocket socket) {
 }
 
 static int set_linger(KernelHostSocket socket, KernelSocketLinger linger) {
+    if (OFFLINE(socket)) return host_offline_net_set_linger(offline_net, socket, linger);
     int name = SO_LINGER;
 #if defined(__APPLE__) && defined(SO_LINGER_SEC)
     // Darwin stores linger in signed short kernel ticks. Saturate before conversion.
@@ -664,6 +730,7 @@ static int set_linger(KernelHostSocket socket, KernelSocketLinger linger) {
 }
 
 static int set_udp_receive_buffer(KernelHostSocket socket, int requested, int *budget) {
+    if (OFFLINE(socket)) return host_offline_net_set_udp_receive_buffer(offline_net, socket, requested, budget);
     int bytes = requested;
 #ifdef __APPLE__
     if (requested >= 0) {
@@ -688,6 +755,7 @@ static int set_udp_receive_buffer(KernelHostSocket socket, int requested, int *b
 }
 
 static int set_receive_timestamp(KernelHostSocket socket, int enabled, int datagram) {
+    if (OFFLINE(socket)) return -LINUX_ENOPROTOOPT;
 #ifdef __linux__
     (void)datagram;
     return setsockopt((int)socket, SOL_SOCKET, SO_TIMESTAMPNS, &enabled, sizeof(enabled)) ? failure() : 0;
