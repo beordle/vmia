@@ -435,14 +435,14 @@ check_B() {
     }
     files=$(
         printf '%s\n' "$darwin_files"
-        find "$runtime/core" "$runtime/display" -type f -name '*.c'
+        find "$runtime/core" "$runtime/display" -type f -name '*.c' ! -name '*_win32.c'
     )
     files=$(printf '%s\n' "$files" | LC_ALL=C sort -u)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
         $(runtime_target_cflags "$runtime" darwin-vmia)
     if [ -n "${MACOS_SDK:-}" ]; then
-        set -- "$@" -isysroot "$MACOS_SDK" -isystem "$MACOS_SDK/usr/include"
+        set -- "$@" -isysroot "$MACOS_SDK" -isystem "$MACOS_SDK/usr/include" -iframework "$MACOS_SDK/System/Library/Frameworks"
     else
         set -- "$@" -isystem "$runtime/tools/macos-sdk-stubs"
     fi
@@ -453,7 +453,7 @@ check_G() {
     need_zig G || return 0
     mkdir -p "$out/G"
     if [ -n "${MACOS_SDK:-}" ]; then
-        set -- -isysroot "$MACOS_SDK" -isystem "$MACOS_SDK/usr/include"
+        set -- -isysroot "$MACOS_SDK" -isystem "$MACOS_SDK/usr/include" -iframework "$MACOS_SDK/System/Library/Frameworks"
     else
         set -- -isystem "$runtime/tools/macos-sdk-stubs"
     fi
@@ -517,7 +517,7 @@ check_ios() {
     files=$(runtime_target_sources "$runtime" ios-aarch64-worker)
     cflags=$(runtime_target_cflags "$runtime" ios-aarch64-worker)
     if [ -n "${IOS_SDK:-}" ]; then
-        sdk="-isysroot $IOS_SDK"
+        sdk="-isysroot $IOS_SDK -isystem $IOS_SDK/usr/include -iframework $IOS_SDK/System/Library/Frameworks"
     else
         zig_lib=$("$zig" env | sed -n 's/.*lib_dir"\{0,1\} *[=:] *"\([^"]*\)".*/\1/p')
         # zig 0.15 keeps the Darwin headers in any-macos-any; later releases name it any-darwin-any.
