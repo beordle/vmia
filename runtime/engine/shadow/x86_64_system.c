@@ -789,6 +789,16 @@ static void vector_image(Insn *insn, unsigned group, int xsavec) {
     // What 32-bit code's leaves as it was: xmm8-15, the upper halves of ymm8-15 and zmm8-15, zmm16-31.
     uint64_t xcomp_bv = 0, offset, bytes;
     if (!fx) memcpy(&xcomp_bv, image + 520, 8);
+    // The x87 pointers as the guest's vendor's CPU saves them: an AMD one only while ES is set
+    // (refactor/37-ir.md, 11.6). An AMD host's does so itself; an Intel host's, for a guest that
+    // started on AMD's, is told here.
+    uint16_t fsw;
+    uint64_t xstate_bv = 1;
+    memcpy(&fsw, image + 2, 2);
+    if (!fx) memcpy(&xstate_bv, image + 512, 8); // the x87 state written (not left for its initial state)
+    if ((fx || (rfbm & xstate_bv & 1)) && guest_cpu_vendor(&x86_shadow_host(state)->policy.cpu) == GUEST_CPU_VENDOR_AMD &&
+        !(fsw & 0x80))
+        memset(image + 6, 0, 18); // FOP, FIP and FCS, FDP and FDS
     if (fx || rfbm & SSE) memcpy(image + 288, original + 288, 128);
     if (!fx && rfbm & AVX && (xstate_place(2, xcomp_bv, &offset, &bytes), bytes))
         memcpy(image + offset + 128, original + offset + 128, 128);

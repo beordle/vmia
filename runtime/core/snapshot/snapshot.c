@@ -345,7 +345,8 @@ static int get_signal_queue(SnapshotReader *in, KernelSignalQueue *queue) {
 
 // The CPU model: since HEADER's version 1 its feature words are counted, so that a build with more
 // of them reads an older model (the words it lacks are zero: no such feature); version 0 had the
-// six words of abi/cpu_model.h then.
+// six words of abi/cpu_model.h then. Version 2 adds the vendor after the words; an older model's is
+// Intel's, whose results every engine gave a guest before (abi/cpu_model.h, GuestCpuVendor).
 enum { HEADER_V0_CPU_WORDS = 6 };
 _Static_assert((int)GUEST_CPU_WORDS >= (int)HEADER_V0_CPU_WORDS, "a model holds at least the words version 0 recorded");
 
@@ -355,6 +356,7 @@ static void put_cpu(SnapshotWriter *out, const GuestCpuModel *cpu) {
     snapshot_put_u16(out, cpu->baseline);
     snapshot_put_u32(out, GUEST_CPU_WORDS);
     for (int i = 0; i < GUEST_CPU_WORDS; ++i) snapshot_put_u64(out, cpu->words[i]);
+    snapshot_put_u32(out, cpu->vendor);
 }
 
 // 0, or -LINUX_ENOTSUP for a model with features in words this build does not have.
@@ -368,6 +370,10 @@ static int get_cpu(SnapshotReader *in, uint32_t version, GuestCpuModel *cpu) {
         uint64_t word = snapshot_get_u64(in);
         if (i < GUEST_CPU_WORDS) cpu->words[i] = word;
         else unknown |= word != 0;
+    }
+    if (version >= 2) {
+        cpu->vendor = snapshot_get_u32(in);
+        unknown |= cpu->vendor > GUEST_CPU_VENDOR_AMD;
     }
     return unknown ? -LINUX_ENOTSUP : 0;
 }
@@ -3625,7 +3631,8 @@ static const struct {
     const char *name;
     SectionReader read;
 } sections[] = {
-    {SNAPSHOT_HEADER, 1, "header", restore_header}, // 1: the CPU model's feature words are counted
+    // 1: the CPU model's feature words are counted; 2: its vendor
+    {SNAPSHOT_HEADER, 2, "header", restore_header},
     {SNAPSHOT_CLOCK, 0, "clock", restore_clock},
     {SNAPSHOT_REGION, 0, "region", restore_region},
     {SNAPSHOT_PAGES, 0, "pages", restore_pages},

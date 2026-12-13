@@ -378,7 +378,7 @@ const char *guest_cpu_model_init(GuestCpuModel *model, GuestMachine machine, Gue
     if (!b) return "the CPU baseline is not one for the guest's architecture";
     if (host && host->machine != machine) return "the host CPU model is for another architecture";
     *model = (GuestCpuModel){.format = GUEST_CPU_MODEL_FORMAT, .machine = (uint16_t)machine,
-                             .baseline = (uint16_t)baseline};
+                             .baseline = (uint16_t)baseline, .vendor = host ? host->vendor : GUEST_CPU_VENDOR_INTEL};
     if (baseline == GUEST_CPU_HOST) {
         if (!host) return "the host CPU cannot be asked for its features";
         memcpy(model->words, host->words, sizeof(model->words));
@@ -435,6 +435,16 @@ size_t guest_cpu_features_text(const GuestCpuModel *model, char *out, size_t siz
         length += (size_t)snprintf(out + length, size - length, "%s%s", length ? " " : "", f->name);
     }
     return length;
+}
+
+// "GenuineIntel" and "AuthenticAMD" as CPUID leaf 0 has them in EBX, EDX, ECX.
+static const uint32_t vendor_intel[3] = {0x756e6547u, 0x49656e69u, 0x6c65746eu};
+static const uint32_t vendor_amd[3] = {0x68747541u, 0x69746e65u, 0x444d4163u};
+
+GuestCpuVendor guest_cpu_x86_vendor_of(uint32_t ebx, uint32_t edx, uint32_t ecx) {
+    if (ebx == vendor_amd[0] && edx == vendor_amd[1] && ecx == vendor_amd[2]) return GUEST_CPU_VENDOR_AMD;
+    if (ebx == 0x6f677948u && edx == 0x6e65476eu && ecx == 0x656e6975u) return GUEST_CPU_VENDOR_AMD; // HygonGenuine
+    return GUEST_CPU_VENDOR_INTEL;
 }
 
 static int is_x86_named(const GuestCpuModel *model) {
@@ -499,6 +509,8 @@ void guest_host_cpu_probe(GuestHostCpu *out) {
     *model = (GuestCpuModel){.format = GUEST_CPU_MODEL_FORMAT, .machine = GUEST_X86_64, .baseline = GUEST_CPU_HOST};
     out->model_known = 1;
     unsigned a, b, c, d, max = __get_cpuid_max(0, NULL);
+    __cpuid(0, a, b, c, d);
+    model->vendor = guest_cpu_x86_vendor_of(b, d, c);
     if (max >= 1) {
         __cpuid(1, a, b, c, d);
         model->words[GUEST_CPU_X86_LEAF1] = d | (uint64_t)c << 32;
@@ -609,6 +621,16 @@ void guest_cpu_x86_cpuid(const GuestCpuModel *model, uint32_t leaf, uint32_t sub
     if (!is_x86_named(model)) return;
     const uint64_t *w = model->words;
     switch (leaf) {
+    case 0: {
+        // Only between the two the model tells apart: a host that answers nothing (no host behind
+        // the engine) or another vendor stays as it is.
+        int intel = regs[1] == vendor_intel[0] && regs[3] == vendor_intel[1] && regs[2] == vendor_intel[2];
+        int amd = guest_cpu_x86_vendor_of(regs[1], regs[3], regs[2]) == GUEST_CPU_VENDOR_AMD;
+        const uint32_t *own = guest_cpu_vendor(model) == GUEST_CPU_VENDOR_AMD ? (intel ? vendor_amd : NULL)
+                                                                                : (amd ? vendor_intel : NULL);
+        if (own) regs[1] = own[0], regs[3] = own[1], regs[2] = own[2];
+        break;
+    }
     case 1:
         regs[2] &= (uint32_t)(w[GUEST_CPU_X86_LEAF1] >> 32);
         regs[3] &= (uint32_t)w[GUEST_CPU_X86_LEAF1];

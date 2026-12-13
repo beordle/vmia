@@ -1403,6 +1403,10 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
                 wr32(x->out + FX_FIP + 4, 0);
                 wr32(x->out + FX_FDP + 4, 0);
             }
+            // AMD's saves FOP, FIP and FDP only while an unmasked exception is pending (ES): APM
+            // vol. 5, FXSAVE; measured on Zen 4c, CPUID's XSaveErPtr notwithstanding.
+            if (x86_cpu_vendor(s) == GUEST_CPU_VENDOR_AMD && !(rd16(x->out + FX_FSW) & SW_ES))
+                memset(x->out + FX_FOP, 0, X86_FX_MXCSR - FX_FOP); // FOP, FIP (FCS), FDP (FDS)
             x->out_bytes = 464;
             x->store = 1;
         } else { // FXRSTOR
@@ -1413,7 +1417,12 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
                 wr32(image + FX_FDP + 4, 0);
             }
             x86_x87_normalize(image);
+            uint16_t fop = x->fop;
+            uint64_t fip = x->fip, fdp = x->fdp;
             load(x, image);
+            // AMD's loads them only when the image's ES (recomputed) is set: APM vol. 5, FXRSTOR.
+            if (x86_cpu_vendor(s) == GUEST_CPU_VENDOR_AMD && !(rd16(image + FX_FSW) & SW_ES))
+                x->fop = fop, x->fip = fip, x->fdp = fdp;
             x->fx_restore = 1;
         }
         return;
@@ -1639,7 +1648,14 @@ static uint64_t execute(void *state, uint64_t a, uint64_t addr, uint64_t value, 
                                            (x.fcw & SW_UE ? 0 : softfloat_extF80_wrapUnderflow));
     run(&x, (unsigned)a, s);
     softfloat_extF80_wrap = 0;
-    if (x.raised & ~fcw_before & SW_FLAGS) note_operand(&x, (unsigned)a & X86_X87_FOP, (a & X86_X87_MEM) != 0, addr);
+    // FOP and FDP: Intel's change only with an unmasked exception (CPUID FDP_EXCPTN_ONLY; FOP as
+    // since the Pentium 4 by default), AMD's with every non-control instruction (APM vol. 1, 6.3.5
+    // "Pointers and Opcode State"). FIP is the front end's (lift_x87.c), the same for both.
+    unsigned fop = (unsigned)a & X86_X87_FOP;
+    int mem = (a & X86_X87_MEM) != 0;
+    if ((x.raised & ~fcw_before & SW_FLAGS) ||
+        (x86_cpu_vendor(s) == GUEST_CPU_VENDOR_AMD && !(a & X86_X87_FXSAVE) && !x86_x87_is_control(fop, mem)))
+        note_operand(&x, fop, mem, addr);
     x.fsw |= (uint16_t)x.raised;
     if (!commit) {
         memcpy(s->scratch, x.out, x.out_bytes);

@@ -53,6 +53,11 @@ typedef struct X86CpuEnv {
     void *ctx;
 } X86CpuEnv;
 
+// The vendor whose results the helpers give where the architecture leaves them to it: the guest's
+// model's (GuestCpuModel.vendor), Intel's without one.
+struct X86CpuState;
+static inline GuestCpuVendor x86_cpu_vendor(const struct X86CpuState *s);
+
 // How a block left, for the engine (x86_cpu_run_block).
 typedef enum {
     X86_EXIT_MISS = 0,    // the guest goes on at rip, which may have no block yet
@@ -83,6 +88,10 @@ typedef struct X86CpuState {
     uint64_t gdt_tls[3];
     uint32_t compat;
 } X86CpuState;
+
+static inline GuestCpuVendor x86_cpu_vendor(const X86CpuState *s) {
+    return guest_cpu_vendor(s->env ? s->env->cpu : NULL);
+}
 
 enum {
     X86_FX_FCW = 0,

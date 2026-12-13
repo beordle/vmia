@@ -145,6 +145,9 @@ static void fpstate_image(const GuestSignalLayout *layout, const GuestContext *r
         memset(image + 32, 0, 128); // ST0..ST7
     }
     if (!(in_use & 2)) memset(image + 160, 0, 256); // XMM0..XMM15
+    uint16_t fsw;
+    memcpy(&fsw, image + 2, sizeof(fsw));
+    if (layout->x87_pointers_on_error && !(fsw & 0x80)) memset(image + 6, 0, 18); // FOP, FIP, FDP; ES is bit 7
     if (!guest->features) return;                   // FXSAVE: nothing in the software bytes
     FpxSwBytes sw = {.magic1 = FP_XSTATE_MAGIC1, .extended_size = guest_signal_x86_fpstate_bytes(layout),
                      .xfeatures = guest->features, .xstate_size = guest->size};
