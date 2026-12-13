@@ -347,7 +347,7 @@ target win32-host-tests:     core host-win32 abi-x86_64
 
 ## 5. 执行记录
 
-基于 `fc2b6fe`（`origin/claude/wonderful-gates-ph48lt`）。每个提交之后按 `check_build.sh` 的默认级别检查（由改动的路径选字母），涉及构建清单和搬家的提交跑过 `--full`（A B G C D E W X L S N M R）。
+基于 `fc2b6fe`。每个提交之后按 `check_build.sh` 的默认级别检查（由改动的路径选字母），涉及构建清单和搬家的提交跑过 `--full`（A B G C D E W X L S N M R）。
 
 ### 5.1 提交
 

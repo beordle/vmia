@@ -268,7 +268,7 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 
 | 待办 | 现状 | 处理 |
 | --- | --- | --- |
-| ~~x86-64 窗口改写中途的故障不精确（`--debug window`，实验）~~ | 已消除：借着 guest 寄存器的改写（RSP 当值带内存操作数、`push rsp`/`pop rsp`、串指令、`enter`、`leave`、chunked 的 `xlat`/`maskmov`/`mov moffs`）在每次访存前登记故障修复记录，chunked 下这些指令的故障地址由引擎反推（`tests/linux/window_fault.c`，与原生逐行一致）。剩下（与 aarch64 共有）：分块窗口里查表的地址超出 47 位时（设栈指针），表的保护区当场出故障，进程被结束 | 22-single-process.md 第 13 节"故障的精确性"的"尚缺"：保护区改成按需建、填"没有块"的值，等 `claude/stress-sweep` 进 main 后两种架构一起做 |
+| ~~x86-64 窗口改写中途的故障不精确（`--debug window`，实验）~~ | 已消除：借着 guest 寄存器的改写（RSP 当值带内存操作数、`push rsp`/`pop rsp`、串指令、`enter`、`leave`、chunked 的 `xlat`/`maskmov`/`mov moffs`）在每次访存前登记故障修复记录，chunked 下这些指令的故障地址由引擎反推（`tests/linux/window_fault.c`，与原生逐行一致）。剩下（与 aarch64 共有）：分块窗口里查表的地址超出 47 位时（设栈指针），表的保护区当场出故障，进程被结束 | 22-single-process.md 第 13 节"故障的精确性"的"尚缺"：保护区改成按需建、填"没有块"的值，等压力测试的改动进 main 后两种架构一起做 |
 | ~~Windows x64 窗口（槽和 reg 两种变体）里 `enter`、`leave` 和 RSP 当值的改写出故障时不精确~~ | 已消除：两种变体把借来的寄存器放进线程块的窗口字（`X86_WINDOW_WORD_HOLD`、`HOLD2`，新加的 `HOLD3`；槽变体也取全部 5 个字），不再放在 RSP 下方（`window.c` 的 `borrow`），`enter`、`leave`、RSP 当值、串指令、`xlat`、`moffs`、`maskmovdqu` 都是；`leave` 先把 `[rbp]` 读进 r11，再设 RSP 和 RBP；RSP 当值只借一个寄存器，不访存而会出故障的（`div rsp`）也登记了。按变体而不按宿主选，Linux worker 上的槽和 reg 跑的就是 Windows 的代码；GS 和分块窗口的输出不变。`window_fault.c` 加了 16 位 `leave` 和 `div rsp`，Linux 五种模式、wine 下普通、槽、reg 都与宿主内核逐行一致（22-single-process.md 第 16.8 节）。真 Windows 没有跑过 | — |
 | ~~普通模式和 GS 窗口里远 RIP 相对的整寄存器加载（`emit_far_rip_rel` 的 `whole_load`）出故障时不精确~~ | 已消除：目的寄存器的原值先像临时寄存器那样存起来（`emit_scratch_save`，红区下方，`frames_on_stack` 时 RSP 先降），访存登记修复记录，多一次存。`window_fault.c` 的 `load_rip` 改回 `mov`，另加 `movzx` 和 `add` 两行，Linux 的普通模式（静态和静态 PIE）、GS 窗口和 wine 下的普通模式都与宿主内核一致。普通模式的 `test_digest` 摘要随之改变 | — |
 | x86-64 影子引擎的多态返回比原生慢（awk、python 约 1.5–2 倍）：guest `ret` 翻成查表加 `jmp *`，用不上宿主的返回栈预测（RSB）。用宿主 `call`/`ret` 的设计 A（另一个宿主栈）和设计 B（宿主 `call` 到改槽的桩）在本机这台 KVM 虚拟机上测得更慢，没有采纳（perf-shadow.md 第 2 步）；沿直接调用追进被调函数对真实负载无效（第 16 步：awk 只有 10% 的返回能追，python 0.3%）；按 `rsb.c` 的形状重做的设计 B（第 17 步，分支 `host-calls-prototype`）返回表命中 100%，但单态的 `ret` 变长，awk 慢 5–19%，python 持平，也没有采纳 | 本机（虚拟机）不暴露 PMU，只能看总耗时，分不清是返回预测失败还是多出的访存。虚拟机里的分支预测器就是硬件的，`rsb.c` 的 b-mono 与原生相同，说明返回栈在虚拟机里照常工作；结论要在虚拟机上同样成立。微基准 `tests/perf/rsb.c` 只测分支形状，不需要翻译器 | 在暴露 PMU 的 x86 机器（物理机，或带 vPMU 的虚拟机：`perf stat -e branch-misses true` 能给出数字即可；Linux 用 `perf stat -e branches,branch-misses ./rsb b-poly`，Windows 用 WPR 的 PMU 源）上跑 `rsb`；`b-poly`、`a-poly` 接近 `native-poly` 再看设计 B 的 `ret` 能否短到与内联比较相当（第 17 步的原型在 `host-calls-prototype`，它的 `ret` 约 19 条指令，单态站点因此变慢；共享模式还缺共享区域的返回记录登记），用 calls.c 的 ret-poly、awk、python 的 py-calls/py-dicts 交替 A/B；Windows x64 worker 共用这个引擎，一并测 |
@@ -530,7 +530,7 @@ The Linux x86-64, Windows x64 and macOS x86-64 workers run `KERNEL_LOCKS_FINE` (
 
 ### Wine 下的 32 位 Windows 应用（Linux worker，QQ 音乐）
 
-Alpine rootfs 里的 Wine 11.8（新式 WoW64），由 Linux worker 运行 32 位的 QQMusic.exe（内嵌 Chromium 内核 qbcore.dll），网络经 broker 拨号（`ELFRUN_EGRESS` 设为容器的 HTTP 代理）。程序到达登录界面（二维码已生成），截图在分支 `claude/qqmusic-wine-evidence` 的 `evidence/qqmusic-wine-login.png`。排查中找到的：
+Alpine rootfs 里的 Wine 11.8（新式 WoW64），由 Linux worker 运行 32 位的 QQMusic.exe（内嵌 Chromium 内核 qbcore.dll），网络经 broker 拨号（`ELFRUN_EGRESS` 设为容器的 HTTP 代理）。程序到达登录界面（二维码已生成）。排查中找到的：
 
 | 现象 | 根因 | 归属与处理 |
 | --- | --- | --- |

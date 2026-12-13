@@ -138,7 +138,7 @@
 #   VMIA_CROSSOVER_BOTTLE  CrossOver bottle name or absolute path for check U on macOS
 #   VMIA_CROSSOVER_WINE    CrossOver Wine executable (default: the executable in /Applications/CrossOver.app)
 #   MIGRATE_ROOTFS  an Alpine root directory: check M also moves a busybox shell (tests/migrate/run.sh)
-#   CHECK_BASE the branch the default level compares with (default: origin/claude/wonderful-gates-ph48lt)
+#   CHECK_BASE the branch the default level compares with (default: origin/main)
 #   VMIA_OBJECT_CACHE  the cache of objects (default: ~/.cache/vmia/objects; off turns it off)
 #   BUILD_JOBS how many compilations one build runs at once (default: the CPU count)
 #   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
@@ -382,10 +382,10 @@ runtime/tools/vtrace_darwin/*       I
 '
 
 # The default level: the letters that the changes since the merge base with CHECK_BASE (default:
-# origin/claude/wonderful-gates-ph48lt) call for, committed or not, with the files git does not
+# origin/main) call for, committed or not, with the files git does not
 # track yet. Sets only, and prints one line that says which letters and for which paths.
 choose_by_changes() {
-    base_ref=${CHECK_BASE:-origin/claude/wonderful-gates-ph48lt}
+    base_ref=${CHECK_BASE:-origin/main}
     top=$(CDPATH= cd -- "$runtime/.." && pwd)
     if ! base=$(cd "$top" && git merge-base HEAD "$base_ref" 2>/dev/null); then
         only=$quick
