@@ -410,23 +410,24 @@ def transmit(path, stream, owner, *, sha=None, indexed=None):
     return encoded
 
 
-def unpack_cut(stream, dest, base):
+def unpack_cut(stream, dest, base, checksum=None):
     owner, size, sha, mode = stream.readline(160).decode("ascii").split()
     size = int(size)
     require(owner.isalnum() and len(owner) == 25 and len(sha) == 64, "bad offer")
-    checksum = hashlib.sha256()
     if mode == "delta64":
         apply_delta(stream, size, base, dest, checksum)
     else:
         require(mode == "full", "unknown encoding")
         copy_cut(stream, dest, size, checksum)
-    require(checksum.hexdigest() == sha, "snapshot digest mismatch")
     return owner, sha, size
 
 
 def receive(stream, path, base=None):
+    checksum = hashlib.sha256()
     with path.open("xb", buffering=WINDOW) as dest:
-        return unpack_cut(stream, dest, base)
+        owner, sha, size = unpack_cut(stream, dest, base, checksum)
+    require(checksum.hexdigest() == sha, "snapshot digest mismatch")
+    return owner, sha, size
 
 
 @contextlib.contextmanager
@@ -670,7 +671,7 @@ def move(auth, args):
                         send(source.stdin, f"{owner} {previous}\n".encode())
                         # Sync the original writing descriptor to catch writeback errors.
                         stream = files.enter_context(path.open("xb", buffering=WINDOW))
-                        sender, sha, received = unpack_cut(source.stdout, stream, base)
+                        sender, expected, received = unpack_cut(source.stdout, stream, base)
                         require(sender == owner, "wrong sender")
                         stream.flush()
                     else:
@@ -680,10 +681,11 @@ def move(auth, args):
                 # Even on a failed stage join the writer before closing its descriptor.
                 with ThreadPoolExecutor(max_workers=1) as worker:
                     sync = worker.submit(durable, stream, path)
-                    # Remote cuts were hashed during reconstruction. The native
-                    # standby independently checks the actual file before READY.
-                    if not endpoint:
-                        sha = digest(path)
+                    # Start writeback before hashing the authority's recovery
+                    # file. The standby independently checks its pinned copy.
+                    sha = digest(path)
+                    if endpoint:
+                        require(sha == expected, "snapshot digest mismatch")
                     timing = dict(prepare=preparing, request=start, cut=time.monotonic_ns(),
                                   received=received) if args.timings else None
                     cut = auth.bind(attempt, sha)
