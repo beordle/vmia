@@ -584,6 +584,10 @@ static void test_pinned_pages(void) {
     CHECK(fs.has_snapshot_identity && strlen(fs.snapshot_identity) == 64);
     CHECK_EQ(kernel_imagefs_match_page(&fs, bytes, 4096), size - 8192);
     CHECK_EQ(kernel_imagefs_match_page(&fs, bytes + 4096, 4096), size - 4096);
+    size_t slots = atomic_exchange(&fs.page_slots, 0); // builder has not published yet
+    CHECK_EQ(kernel_imagefs_match_page(&fs, bytes, 4096), 0);
+    atomic_store(&fs.page_slots, slots);
+    CHECK_EQ(kernel_imagefs_match_page(&fs, bytes, 4096), size - 8192);
     bytes[4095] = 'c';
     CHECK_EQ(kernel_imagefs_match_page(&fs, bytes, 4096), 0);
     CHECK_EQ(kernel_imagefs_match_page(&fs, bytes, 4095), 0);

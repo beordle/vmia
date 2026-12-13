@@ -59,7 +59,7 @@ const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountP
                                      const KernelMountProcess *process, struct Instance *instance) {
     memset(table, 0, sizeof(*table));
     table->root_image = kernel_imagefs_of(plan->root.ops, plan->root.fs);
-    if (table->root_image) kernel_imagefs_index_pages(table->root_image);
+    if (table->root_image && !plan->defer_page_index) kernel_imagefs_index_pages(table->root_image);
     const char *failed = mount_root(table, plan, files);
     if (failed) return failed;
     for (size_t i = 0; i < plan->dir_count; ++i) {

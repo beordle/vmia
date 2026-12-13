@@ -51,6 +51,7 @@ typedef struct {
     KernelFsLayer root;
     unsigned root_flags;  // KERNEL_MOUNT_READ_ONLY; with an upper layer the root is writable
     int root_is_host;     // `root` is a host directory, which holds its own /tmp
+    int defer_page_index; // host builds the optional snapshot index after restore
     KernelMountUpper upper;
     KernelFsLayer upper_dir;
     KernelTreeOpen overlay_open_tree;
