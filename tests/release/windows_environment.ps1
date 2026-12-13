@@ -86,9 +86,25 @@ if ($LASTEXITCODE) { throw 'Package database did not survive a new shell' }
 & $vmia shell -- tree --version
 if ($LASTEXITCODE) { throw 'Installed package did not survive a new shell' }
 $clock.Restart()
-& $vmia shell -- /bin/sh -ec 'apk add python3 git nodejs >/tmp/log 2>&1 || { cat /tmp/log; exit 1; }; cat /tmp/log; if grep -q ^ERROR /tmp/log; then exit 1; fi'
+& $vmia shell -- /bin/sh -ec 'apk add python3 git nodejs vim nano >/tmp/log 2>&1 || { cat /tmp/log; exit 1; }; cat /tmp/log; if grep -q ^ERROR /tmp/log; then exit 1; fi'
 if ($LASTEXITCODE) { throw 'Developer package installation failed' }
 Write-Output "Developer package installation elapsed $($clock.ElapsedMilliseconds)ms"
+
+# A normal Windows profile does not set TERM. Exercise all three programs
+# independently even if one fails.
+$oldTerm = $env:TERM
+$env:TERM = $null
+try {
+    $failed = @()
+    foreach ($program in 'vim','nano','top') {
+        Write-Output "Full-screen check $program"
+        .\terminal.exe $program
+        if ($LASTEXITCODE) { $failed += $program }
+    }
+    if ($failed.Count) { throw "Full-screen failures $failed" }
+} finally {
+    $env:TERM = $oldTerm
+}
 
 # Keep this checkout separate from symlink markers and performance fixtures.
 $repo = Join-Path $env:VMIA_HOME 'Shared Git'

@@ -9,7 +9,7 @@
 typedef struct {
     HPCON console;
     HANDLE input, output, process;
-    char seen[16384];
+    char seen[65536];
     size_t used;
 } Session;
 
@@ -160,6 +160,54 @@ static int finish(Session *s, DWORD expected) {
     return status != expected;
 }
 
+// Drive the programs from the login shell with their normal configuration.
+// Check on-disk edits and the restored PTY, not just the first frame.
+static int fullscreen(const char *app) {
+    Session sh = {0};
+    wchar_t command[] = L".\\terminal.exe login";
+    start(&sh, command);
+    expect(&sh, "#");
+    send_keys(&sh, "before=$(stty -g); echo terminal=$TERM\r");
+    if (!strcmp(app, "vim")) {
+        send_keys(&sh, "echo VIM_''SEED > v.txt; vim v.txt && echo vim''done\r");
+        expect(&sh, "VIM_SEED");
+        if (FAILED(ResizePseudoConsole(sh.console, (COORD){104, 32}))) fail("resize vim");
+        // vim must have seen SIGWINCH before it can satisfy this expression.
+        send_keys(&sh, ":echo &columns . 'by' . &lines\r");
+        expect(&sh, "104by32");
+        send_keys(&sh, "A-saved\033:wq\r");
+        expect(&sh, "vimdone");
+        send_keys(&sh, "test \"$(cat v.txt)\" = VIM_SEED-saved && echo file''ok\r");
+        expect(&sh, "fileok");
+    } else if (!strcmp(app, "nano")) {
+        send_keys(&sh, "echo NANO_''SEED > n.txt; nano n.txt && echo nano''done\r");
+        expect(&sh, "NANO_SEED");
+        if (FAILED(ResizePseudoConsole(sh.console, (COORD){103, 31}))) fail("resize nano");
+        send_keys(&sh, "\005-saved\017");
+        expect(&sh, "File Name to Write");
+        send_keys(&sh, "\r");
+        expect(&sh, "Wrote");
+        send_keys(&sh, "\030");
+        expect(&sh, "nanodone");
+        send_keys(&sh, "test \"$(cat n.txt)\" = NANO_SEED-saved && echo file''ok\r");
+        expect(&sh, "fileok");
+    } else {
+        send_keys(&sh, "top -d 1 && echo top''done\r");
+        expect(&sh, "PID");
+        expect(&sh, "COMMAND");
+        if (FAILED(ResizePseudoConsole(sh.console, (COORD){108, 35}))) fail("resize top");
+        sh.used = 0;
+        sh.seen[0] = 0;
+        expect(&sh, "PID");
+        send_keys(&sh, "q");
+        expect(&sh, "topdone");
+    }
+    send_keys(&sh, "test \"$(stty -g)\" = \"$before\" && echo restored''tty\r");
+    expect(&sh, "restoredtty");
+    send_keys(&sh, "exit 0\r");
+    return finish(&sh, 0);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     wchar_t first[] = L".\\vmia-windows-x86_64\\vmia.exe run -it --name term --root counter.pack /usr/bin/terminal";
@@ -168,6 +216,8 @@ int main(int argc, char **argv) {
     wchar_t bare[] = L".\\vmia-windows-x86_64\\vmia.exe";
     wchar_t login[] = L".\\vmia-windows-x86_64\\vmia.exe shell";
     if (argc == 2) {
+        if (!strcmp(argv[1], "vim") || !strcmp(argv[1], "nano") || !strcmp(argv[1], "top"))
+            return fullscreen(argv[1]);
         if (!strcmp(argv[1], "alone")) return client(bare, 1);
         if (!strcmp(argv[1], "bare")) return client(bare, 0);
         if (!strcmp(argv[1], "setup-error")) {
