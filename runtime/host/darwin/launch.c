@@ -16,6 +16,8 @@
 #include "darwin_display.h"
 #include "darwin_trace.h"
 #include "instance.h"
+#include "vp_store.h"
+#include <mbedtls/platform_util.h>
 #include "instance_control.h"
 #include "process.h"
 #include "rootfs.h"
@@ -184,9 +186,16 @@ static int role_boot_darwin(int argc, char **argv) {
     const char *restore_path = NULL;
     int restore_lazy = 0;
     int unsandboxed = 0;
+    int vp_fd = -1;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--control") && i + 1 < argc) {
             control = argv[++i];
+        } else if (!strcmp(argv[i], "--vp-key-fd") && i + 1 < argc) {
+            char *end;
+            long fd = strtol(argv[++i], &end, 10);
+            if (vp_fd >= 0 || *end || fd < 3 || fd > INT_MAX || fcntl((int)fd, F_SETFD, FD_CLOEXEC) < 0)
+                return 2;
+            vp_fd = (int)fd;
         } else if (!strcmp(argv[i], "--record") && i + 1 < argc) {
             settings.record = argv[++i];
             if (settings.record[0] != '/') return 2;
@@ -201,7 +210,7 @@ static int role_boot_darwin(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--unsandboxed")) {
             unsandboxed = 1;
         } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-            fputs("usage: vmia boot-darwin ROOTFS [--record /PATH] [--record-full] [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stdout);
+            fputs("usage: vmia boot-darwin ROOTFS [--vp-key-fd FD] [--record /PATH] [--record-full] [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stdout);
             return 0;
         } else if (!rootfs && argv[i][0] != '-') {
             rootfs = argv[i];
@@ -211,7 +220,7 @@ static int role_boot_darwin(int argc, char **argv) {
         }
     }
     if (!rootfs) {
-        fputs("usage: vmia boot-darwin ROOTFS [--record /PATH] [--record-full] [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stderr);
+        fputs("usage: vmia boot-darwin ROOTFS [--vp-key-fd FD] [--record /PATH] [--record-full] [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stderr);
         return 2;
     }
     if (upper) {
@@ -269,6 +278,28 @@ static int role_boot_darwin(int argc, char **argv) {
         install_guest_plugins(worker, upper);
     }
     if (settings.record_full && !settings.record) return 2;
+    if (vp_fd >= 0) {
+        // Consume and close before instance startup. Read one extra byte to
+        // reject accidental concatenation, without putting key material in argv.
+        unsigned char key[DARWIN_VP_KEY_SIZE + 1];
+        size_t used = 0;
+        while (used < sizeof(key)) {
+            ssize_t n = read(vp_fd, key + used, sizeof(key) - used);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) { used = 0; break; }
+            if (!n) break;
+            used += (size_t)n;
+        }
+        close(vp_fd);
+        int status;
+        if (used != DARWIN_VP_KEY_SIZE) status = fail("read VP key: expected 32 bytes");
+        else {
+            settings.vp_key = key;
+            status = instance_boot_darwin_restore(worker, rootfs, control, restore_path, restore_lazy, &settings);
+        }
+        mbedtls_platform_zeroize(key, sizeof(key));
+        return status;
+    }
     if (restore_path || settings.record) return instance_boot_darwin_restore(worker, rootfs, control, restore_path, restore_lazy, &settings);
     return instance_boot_darwin(worker, rootfs, control);
 }

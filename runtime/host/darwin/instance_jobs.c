@@ -184,13 +184,13 @@ static int instance_change(InstanceJobs *jobs, enum InstanceChange change) {
 static void start_dials(InstanceJobs *jobs, const char *egress);
 
 int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int external_darwin_root,
-                                   unsigned sandbox_schema, int upper_fd) {
+                                   unsigned sandbox_schema, int upper_fd, const uint8_t *vp_key) {
     if (instance->shared_fd < 0) return EINVAL;
     KernelInstanceShared *shared = host_memory_map(instance->shared_fd, sizeof(*shared));
     if (!shared) return ENOMEM;
     if (boot_darwin && upper_fd >= 0) {
         KernelDarwinIdentity *id = &shared->darwin_devices.identity;
-        int error = darwin_vp_store_init(&instance->vp_store, upper_fd, id->platform);
+        int error = darwin_vp_store_open(&instance->vp_store, upper_fd, id->platform, vp_key);
         if (error) {
             host_memory_unmap(shared, sizeof(*shared));
             return error;
@@ -268,6 +268,7 @@ int instance_jobs_init(InstanceJobs *instance, const char *egress) {
 }
 
 void instance_jobs_destroy(InstanceJobs *instance) {
+    darwin_vp_store_close(&instance->vp_store);
     close_calendar(instance, HOST_NOTIFY_CALENDAR_CHANGE);
     close_calendar(instance, HOST_NOTIFY_CALENDAR_SET);
     while (instance->exit_watches) {

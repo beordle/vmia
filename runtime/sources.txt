@@ -1163,6 +1163,13 @@ include third_party/mbedtls/include
 core/task/darwin_syscall.c
 
 [test-darwin-vp-store]
+include third_party/mbedtls/vmia
+include third_party/mbedtls/include
+third_party/mbedtls/library/chacha20.c
+third_party/mbedtls/library/chachapoly.c
+third_party/mbedtls/library/poly1305.c
+third_party/mbedtls/library/platform_util.c
+third_party/mbedtls/library/constant_time.c
 ../tests/elf-runtime/fixtures/darwin_vp_store.c
 host/darwin/vp_store.c
 

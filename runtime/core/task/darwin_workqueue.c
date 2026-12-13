@@ -1,5 +1,6 @@
 #include "core/task/darwin_workqueue.h"
 #include "core/linux_errno.h"
+#include "core/event/kernel_lock.h"
 #include "core/event/waiter.h"
 #include "core/fd/fd_table.h"
 #include "core/fd/files.h"
@@ -543,7 +544,27 @@ static int workloop_is_busy(KernelProcess *process, uint64_t id) {
     return wl && wl->spawning;
 }
 
-static DarwinWorkqueueEvent *pending_event(KernelProcess *process) {
+// The ABI lock protects the event, but a sibling can replace the VMA
+// array even when changing an unrelated mapping. Pin it for each copy.
+// Restore the caller's locks before dispatch, worker creation or a wait.
+static int workqueue_copy_in(KernelTask *task, uint64_t address, void *out, size_t size) {
+    unsigned held = task->locks_held;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int error = guest_copy_in(task->process->memory, address, out, size);
+    kernel_lock_narrow(task, held);
+    return error;
+}
+
+static int workqueue_copy_out(KernelTask *task, uint64_t address, const void *data, size_t size) {
+    unsigned held = task->locks_held;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int error = guest_copy_out(task->process->memory, address, data, size);
+    kernel_lock_narrow(task, held);
+    return error;
+}
+
+static DarwinWorkqueueEvent *pending_event(KernelTask *task) {
+    KernelProcess *process = task->process;
     DarwinWorkqueue *queue = &process->darwin.workqueue;
     int64_t now_mono = kernel_clock_monotonic_ns();
     size_t max_w = (queue->event_high_water + 63) >> 6;
@@ -589,7 +610,7 @@ static DarwinWorkqueueEvent *pending_event(KernelProcess *process) {
                 const uint64_t enqueued = 1, role = UINT64_C(3) << 37, owner = UINT64_C(0xfffffffc);
                 uint64_t guard = ev->event.ext[2] & (enqueued | role);
                 uint64_t current;
-                if (guard && !guest_copy_in(process->memory, ev->event.ext[1], &current, sizeof(current))) {
+                if (guard && !workqueue_copy_in(task, ev->event.ext[1], &current, sizeof(current))) {
                     // The enqueue bit or queue role changed since registration. QoS and
                     // waiter bits may change without invalidating the request.
                     if ((current ^ ev->event.ext[3]) & guard) {
@@ -631,7 +652,6 @@ static void receive_event(KernelTask *task, const DarwinHost *darwin,
 static int workqueue_entry(KernelTask *task, const DarwinHost *darwin,
                            const DarwinWorkqueue *queue, DarwinAbiThread *thread,
                            uint32_t job, unsigned reused, const DarwinWorkqueueEvent *event, DarwinThreadStart *start) {
-    const GuestMemory *memory = task->process->memory;
     if (task->record.log)
         record_ipc(task, REC_WORKQUEUE, thread->self_port, 0, 0, 0, 0, job, (int)reused, 0);
     *start = (DarwinThreadStart){
@@ -653,7 +673,7 @@ static int workqueue_entry(KernelTask *task, const DarwinHost *darwin,
     const uint64_t address = (thread->pthread - WORKQ_MAX_EVENTS * sizeof(ready)) & ~UINT64_C(15);
     uint64_t stack = address;
     if (event->workloop) {
-        if (guest_copy_out(memory, address - sizeof(event->workloop), &event->workloop, sizeof(event->workloop)))
+        if (workqueue_copy_out(task, address - sizeof(event->workloop), &event->workloop, sizeof(event->workloop)))
             return -LINUX_EFAULT;
         stack -= 16;
         start->registers[4] |= WORKQ_THREAD_WORKLOOP;
@@ -663,7 +683,7 @@ static int workqueue_entry(KernelTask *task, const DarwinHost *darwin,
         stack -= capacity;
         receive_event(task, darwin, &ready, stack, capacity);
     }
-    int result = guest_copy_out(memory, address, &ready, sizeof(ready));
+    int result = workqueue_copy_out(task, address, &ready, sizeof(ready));
     if (result) return result;
     thread->workloop = event->workloop;
     thread->event_manager = is_event_manager_event(&ready, event->workloop);
@@ -844,7 +864,7 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
 
     thread->workloop = 0;
     thread->event_manager = 0;
-    DarwinWorkqueueEvent *event = pending_event(task->process);
+    DarwinWorkqueueEvent *event = pending_event(task);
     uint32_t job = event ? 4 : take_job(queue);
     if (!job) {
         DarwinWorkqueueWait wait = {.next = queue->idle};
@@ -870,7 +890,7 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
                 break;
             }
             kernel_darwin_poll_mach(task, darwin);
-            event = pending_event(task->process);
+            event = pending_event(task);
             job = event ? 4 : take_job(queue);
         } while (!job);
         DarwinWorkqueueWait **entry = &queue->idle;
@@ -896,7 +916,7 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
     if (result) {
         continuation->pc = 0;
     } else {
-        if (pending_event(task->process)) (void)dispatch_pending_event(task, darwin);
+        if (pending_event(task)) (void)dispatch_pending_event(task, darwin);
         if (total_pending_jobs(queue)) dispatch_pending_jobs(task, darwin);
     }
     return result;
@@ -929,7 +949,7 @@ static int change_sync_waiter(KernelTask *task, const DarwinHost *darwin, uint64
     if (slot->event.fflags & NOTE_WL_SYNC_WAKE) return 0;
     if (slot->sync_waiter || !darwin->unlock_before_wait || !darwin->lock_after_wait) return -LINUX_EOPNOTSUPP;
     int result = 0;
-    if (pending_event(task->process)) {
+    if (pending_event(task)) {
         result = dispatch_pending_event(task, darwin);
         if (result) return result;
     }
@@ -950,14 +970,14 @@ static int change_sync_waiter(KernelTask *task, const DarwinHost *darwin, uint64
     return result;
 }
 
-static int change_sync_ipc(const GuestMemory *memory, uint64_t workloop, DarwinKevent *event) {
+static int change_sync_ipc(KernelTask *task, uint64_t workloop, DarwinKevent *event) {
     if (!workloop) return -LINUX_EOPNOTSUPP;
     if ((event->flags & EV_DELETE) || !(event->flags & EV_ADD)) return -LINUX_ENOENT;
     if (!(event->flags & EV_DISABLE) || (event->fflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)))
         return -LINUX_EINVAL;
     if (event->ext[1]) {
         uint64_t value;
-        if (guest_copy_in(memory, event->ext[1], &value, sizeof(value))) return -LINUX_EFAULT;
+        if (workqueue_copy_in(task, event->ext[1], &value, sizeof(value))) return -LINUX_EFAULT;
         uint64_t expected = event->ext[3];
         event->ext[3] = value;
         if ((value ^ expected) & event->ext[2])
@@ -977,7 +997,7 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
     int sync = 0;
     if (event.filter == EVFILT_WORKLOOP) {
         uint32_t command = event.fflags & NOTE_WL_COMMANDS;
-        if (command == NOTE_WL_SYNC_IPC) return change_sync_ipc(task->process->memory, workloop, change);
+        if (command == NOTE_WL_SYNC_IPC) return change_sync_ipc(task, workloop, change);
         sync = command == NOTE_WL_SYNC_WAIT || command == NOTE_WL_SYNC_WAKE;
         if (!workloop || (sync ? !event.ident || event.ident == workloop || event.ident > UINT32_MAX :
                                    event.ident != workloop || command != NOTE_WL_REQUEST))
@@ -986,7 +1006,7 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
             DarwinWorkloop *wl = workloop_get(task->process, workloop);
             if (wl) wl->dq_addr = event.ext[1];
             uint64_t current;
-            if (guest_copy_in(task->process->memory, event.ext[1], &current, sizeof(current))) return -LINUX_EFAULT;
+            if (workqueue_copy_in(task, event.ext[1], &current, sizeof(current))) return -LINUX_EFAULT;
             change->ext[3] = current;
             if (((current ^ event.ext[3]) & event.ext[2]) != 0) {
                 return (event.fflags & NOTE_WL_IGNORE_ESTALE) ? 0 : -LINUX_ESTALE;
@@ -1096,6 +1116,18 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
     return 0;
 }
 
+static int kevent_fault(KernelTask *task, const char *stage) {
+    DarwinAbiThread *thread = &task->darwin;
+    thread->kevent_fault_pos = thread->trace_ring_pos;
+    size_t i = 0;
+    while (stage[i] && i + 1 < sizeof(thread->kevent_fault_stage)) {
+        thread->kevent_fault_stage[i] = stage[i];
+        ++i;
+    }
+    thread->kevent_fault_stage[i] = 0;
+    return -LINUX_EFAULT;
+}
+
 static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
                              uint64_t workloop, uint64_t changes, uint64_t count,
                              uint64_t receipts, uint64_t capacity, int *touched_non_sync) {
@@ -1106,8 +1138,8 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
     int written = 0;
     for (uint64_t i = 0; i < count; ++i) {
         DarwinKevent event;
-        if (guest_copy_in(task->process->memory, changes + i * sizeof(event), &event, sizeof(event)))
-            return -LINUX_EFAULT;
+        if (workqueue_copy_in(task, changes + i * sizeof(event), &event, sizeof(event)))
+            return kevent_fault(task, "change-read");
         if (touched_non_sync) {
             uint32_t cmd = event.fflags & NOTE_WL_COMMANDS;
             int is_sync = event.filter == EVFILT_WORKLOOP &&
@@ -1116,11 +1148,14 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
         }
         int result = workqueue_event_change(task, darwin, workloop, &event);
         if (!result && !(event.flags & EV_RECEIPT)) continue;
-        if ((uint64_t)written == capacity) return result ? result : -LINUX_ENOMEM;
+        if ((uint64_t)written == capacity) {
+            if (result == -LINUX_EFAULT) return kevent_fault(task, "apply-change");
+            return result ? result : -LINUX_ENOMEM;
+        }
         event.flags |= EV_ERROR;
         event.data = result ? darwin_abi_errno(-result) : 0;
-        if (guest_copy_out(task->process->memory, receipts + (uint64_t)written * sizeof(event), &event, sizeof(event)))
-            return -LINUX_EFAULT;
+        if (workqueue_copy_out(task, receipts + (uint64_t)written * sizeof(event), &event, sizeof(event)))
+            return kevent_fault(task, "receipt-write");
         if (result) {
             DarwinAbiThread *thread = &task->darwin;
             thread->receipt_filter = event.filter;
@@ -1155,7 +1190,7 @@ static int return_with_changes(KernelTask *task, const DarwinHost *darwin, const
     }
     continuation->sp = address;
     if (workloop) {
-        if (guest_copy_out(task->process->memory, address - sizeof(workloop), &workloop, sizeof(workloop))) {
+        if (workqueue_copy_out(task, address - sizeof(workloop), &workloop, sizeof(workloop))) {
             continuation->pc = 0;
             return -LINUX_EFAULT;
         }
@@ -1171,7 +1206,7 @@ static int return_with_changes(KernelTask *task, const DarwinHost *darwin, const
 static int dispatch_pending_event(KernelTask *task, const DarwinHost *darwin) {
     DarwinWorkqueue *queue = &task->process->darwin.workqueue;
     for (;;) {
-        DarwinWorkqueueEvent *event = pending_event(task->process);
+        DarwinWorkqueueEvent *event = pending_event(task);
         if (!event) {
             if (next_timer_deadline(task->process, 1) > 0 && queue->idle) {
                 kernel_blocker_signal(&queue->idle->blocker, 0);
@@ -1328,7 +1363,6 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
     if (changes < 0) return changes;
     if (polling || touched_non_sync) kernel_darwin_poll_mach(task, darwin);
     if (polling && !changes) {
-        const GuestMemory *memory = task->process->memory;
         int64_t now_mono = kernel_clock_monotonic_ns();
         size_t max_w = (queue->event_high_water + 63) >> 6;
         if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
@@ -1361,21 +1395,22 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
             }
             if (ready.filter == EVFILT_MACHPORT) {
                 uint64_t available = 0;
-                if (args[6] && guest_copy_in(memory, args[6], &available, sizeof(available))) return -LINUX_EFAULT;
+                if (args[6] && workqueue_copy_in(task, args[6], &available, sizeof(available))) return kevent_fault(task, "size-read");
                 if (available > UINT32_MAX) return -LINUX_EINVAL;
                 receive_event(task, darwin, &ready, args[5], (uint32_t)available);
                 if (args[6] && !pending->event.ext[0] && (pending->event.fflags & 2) && ready.ext[1] <= available) {
                     available -= ready.ext[1];
-                    if (guest_copy_out(memory, args[6], &available, sizeof(available))) return -LINUX_EFAULT;
+                    if (workqueue_copy_out(task, args[6], &available, sizeof(available))) return kevent_fault(task, "size-write");
                 }
             }
-            if (guest_copy_out(memory, args[3], &ready, sizeof(ready))) return -LINUX_EFAULT;
+            if (workqueue_copy_out(task, args[3], &ready, sizeof(ready))) return kevent_fault(task, "event-write");
                 consume_event(task->process, pending);
                 return 1;
             }
         }
     }
     int result = (polling || touched_non_sync) ? dispatch_pending_event(task, darwin) : 0;
+    if (result == -LINUX_EFAULT) return kevent_fault(task, "dispatch");
     return result ? result : changes;
 }
 
@@ -1435,7 +1470,7 @@ int64_t kernel_darwin_workqueue(KernelTask *task, const DarwinHost *darwin,
         uint64_t cmd = args[0], addr = args[2], sz = args[3];
         if (!addr || sz < 16) return -LINUX_EINVAL;
         struct { uint32_t version, flags; uint64_t id; } params;
-        if (guest_copy_in(task->process->memory, addr, &params, sizeof(params))) return -LINUX_EFAULT;
+        if (workqueue_copy_in(task, addr, &params, sizeof(params))) return -LINUX_EFAULT;
         if (!params.id) return -LINUX_EINVAL;
         if (cmd == KQWL_CTL_ALLOC) {
             if (sz < 36) return -LINUX_EINVAL;

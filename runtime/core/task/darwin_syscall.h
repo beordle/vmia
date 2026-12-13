@@ -74,6 +74,10 @@ typedef struct {
     int16_t receipt_filter;
     uint16_t receipt_flags;
     int receipt_error;
+    // A failed kevent syscall has no error receipt. Keep its copy stage
+    // separate from a successfully delivered EV_ERROR.
+    uint32_t kevent_fault_pos;
+    char kevent_fault_stage[24];
     int abi_lock_held;
     // pthread_setugid_np changes this thread's view, never the process credential.
     uint8_t has_thread_ids;
@@ -407,7 +411,8 @@ typedef struct {
     uint32_t registered_ports[3];
     struct KernelChannels *channels;
     unsigned char *poll_mach_buf;
-    unsigned polling_mach, poll_mach_again, mach_poll_dirty;
+    unsigned polling_mach, poll_mach_again, mach_poll_dirty, mach_refill;
+    uint32_t free_port_hint; // Last released send-once slot, validated before reuse.
     uint64_t last_mach_poll_seq;
     uint64_t last_mach_notify_seq;
     uint32_t notify_watch_count;

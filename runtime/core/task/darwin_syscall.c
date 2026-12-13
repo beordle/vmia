@@ -1988,10 +1988,14 @@ static DarwinPort *darwin_port_at(DarwinAbiState *state, size_t index) {
 // Port names advance by four, independently of slot reuse. A hint avoids
 // scanning all pages for a hot name. A stale hint or hash collision has
 // no authority: the live port must still have the complete requested name.
+static size_t darwin_port_bucket(const DarwinAbiState *state, uint32_t name) {
+    _Static_assert(DARWIN_PORTS <= UINT16_MAX, "port hint must fit");
+    return ((name >> 2) ^ (name >> 10)) % (sizeof(state->port_hints) / sizeof(state->port_hints[0]));
+}
+
 static DarwinPort *darwin_port(DarwinAbiState *state, uint32_t name) {
     if (!name) return NULL;
-    _Static_assert(DARWIN_PORTS <= UINT16_MAX, "port hint must fit");
-    size_t bucket = ((name >> 2) ^ (name >> 10)) % (sizeof(state->port_hints) / sizeof(state->port_hints[0]));
+    size_t bucket = darwin_port_bucket(state, name);
     size_t slot = state->port_hints[bucket];
     if (slot < state->port_slots) {
         DarwinPort *port = darwin_port_at(state, slot);
@@ -2009,8 +2013,11 @@ static DarwinPort *darwin_port(DarwinAbiState *state, uint32_t name) {
 
 static uint32_t darwin_receive_port(DarwinAbiState *state, uint32_t options, uint32_t limit, uint64_t guard) {
     if (state->next_port >= (UINT32_MAX - 0x110u) / 4) return DARWIN_MACH_PORT_NULL;
-    uint32_t index = 0;
-    while (index < state->port_slots && darwin_port_at(state, index)->name) ++index;
+    uint32_t index = state->free_port_hint;
+    if (index >= state->port_slots || darwin_port_at(state, index)->name) {
+        index = 0;
+        while (index < state->port_slots && darwin_port_at(state, index)->name) ++index;
+    }
     if (index == state->port_slots) {
         if (index == DARWIN_PORTS) return DARWIN_MACH_PORT_NULL;
         if (index % DARWIN_PORT_PAGE == 0) {
@@ -2022,6 +2029,7 @@ static uint32_t darwin_receive_port(DarwinAbiState *state, uint32_t options, uin
     }
     // libpthread and os_unfair_lock reserve the low two bits of a thread port name.
     uint32_t name = 0x10f + 4 * ++state->next_port;
+    state->port_hints[darwin_port_bucket(state, name)] = (uint16_t)index;
     *darwin_port_at(state, index) = (DarwinPort){.guard = guard, .name = name, .slot = index, .options = options,
                                                .queue_limit = limit, .send_refs = (options & 0x10u) != 0};
     return name;
@@ -2163,7 +2171,12 @@ static void darwin_mach_pop(DarwinAbiState *state, const DarwinHost *darwin, Dar
     if (!port->messages) port->last_message = NULL;
     --port->message_count;
     if (port->senders) kernel_blocker_signal(&port->senders->blocker, 0);
-    if (port->channel_owner) state->mach_poll_dirty = 1;
+    // Removing a packet only creates queue capacity. It does not change
+    // membership in the active port list. Recheck for messages already
+    // present at the last poll, including pending no-senders delivery.
+    if (port->channel_owner && (port->no_senders_notify ||
+        (port->channel && state->channels && kernel_channel_may_receive(state->channels, port->channel))))
+        state->mach_refill = 1;
     darwin_mach_release_objects(state, &packet->objects);
     if (packet->forwarded) {
         if (darwin->service_discard) darwin->service_discard(packet->forwarded);
@@ -2838,6 +2851,7 @@ static void darwin_mach_forget_unreferenced(DarwinAbiState *state, DarwinPort *p
         if (state->registered_ports[i] == port->name) return;
     if (port->counted_sender && port->channel && state->channels)
         kernel_channel_sender_drop(state->channels, port->channel);
+    state->free_port_hint = port->slot;
     *port = (DarwinPort){0};
 }
 
@@ -3570,7 +3584,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
         darwin_hid_poll(task, darwin);
     uint64_t pseq = kernel_channels_pid_activity_seq(state->channels, task->process->pid) + 1;
     uint64_t nseq = state->notify_watch_count ? (kernel_channels_notify_seq(state->channels) + 1) : 0;
-    if (!state->mach_poll_dirty && pseq == state->last_mach_poll_seq && nseq == state->last_mach_notify_seq) return;
+    if (!state->mach_poll_dirty && !state->mach_refill && pseq == state->last_mach_poll_seq && nseq == state->last_mach_notify_seq) return;
     state->polling_mach = 1;
     unsigned char *message = state->poll_mach_buf;
     size_t capacity = sizeof(DarwinMachEnvelope) + MACH_MESSAGE_MAX;
@@ -3582,6 +3596,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
         pseq = kernel_channels_pid_activity_seq(state->channels, self_pid) + 1;
         nseq = state->notify_watch_count ? (kernel_channels_notify_seq(state->channels) + 1) : 0;
         state->mach_poll_dirty = 0;
+        state->mach_refill = 0;
         state->last_mach_poll_seq = pseq;
         state->last_mach_notify_seq = nseq;
         uint32_t watches = 0;
@@ -4567,6 +4582,15 @@ static void darwin_process_remote_maps(KernelTask *task, const DarwinHost *darwi
 // The ABI lock protects the receiver list and local delivery. Publish the
 // interrupt callback before dropping it, and leave the task's sleeping slot
 // before clearing the callback. A sender can win before the host wait starts.
+// Distinguish returning from the host wait from resuming under the ABI
+// lock. Keep the original wait identity and never dereference a port
+// while unlocked. The existing sched.unblock marks entry to the ABI lock.
+static void darwin_mach_relock(KernelTask *task, const DarwinHost *darwin, uint32_t channel, int direct) {
+    if (task->record.log) record_ipc(task, REC_MACH_WAKE, channel, 0, 0, 0, 0, direct, 0, 0);
+    kernel_darwin_wait_lock(task, darwin);
+    if (task->record.log) record_ipc(task, REC_MACH_LOCKED, channel, 0, 0, 0, 0, direct, 0, 0);
+}
+
 static int darwin_mach_wait_channel(KernelTask *task, const DarwinHost *darwin, KernelThreadBlocker *blocker,
                                     KernelChannelWait *direct, int64_t deadline) {
     blocker->wake_cb = kernel_wake_channel_interrupt;
@@ -4584,7 +4608,7 @@ static int darwin_mach_wait_channel(KernelTask *task, const DarwinHost *darwin, 
     }
     int interrupted = kernel_signal_deliverable(task) != 0;
     kernel_blocker_leave_interruptible();
-    kernel_darwin_wait_lock(kernel_current, darwin);
+    darwin_mach_relock(kernel_current, darwin, direct->channel, 1);
     kernel_wake_channel_disarm(direct);
     blocker->wake_cb = NULL;
     blocker->wake_ctx = NULL;
@@ -4636,11 +4660,12 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
         if (armed) {
             woke = darwin_mach_wait_channel(task, darwin, &wait.blocker, &direct, sleep_at);
         } else {
+            uint32_t channel = port->channel;
             kernel_darwin_wait_unlock(kernel_current, darwin);
             woke = (options & MACH_RECEIVE_INTERRUPT)
                        ? kernel_blocker_wait_interruptible(&wait.blocker, sleep_at)
                        : kernel_blocker_wait_control(&wait.blocker, sleep_at);
-            kernel_darwin_wait_lock(kernel_current, darwin);
+            darwin_mach_relock(kernel_current, darwin, channel, 0);
         }
         try_direct = 0;
         if (__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE)) {

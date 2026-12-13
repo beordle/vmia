@@ -35,7 +35,8 @@ static const char *const kinds[REC_COUNT] = {
     "binder.reply", "binder.free", "binder.notice", "binder.ref",
     "binder.death", "binder.wait", "binder.fail", "binder.notify",
     "binder.notice_queue", "mach.send", "mach.receive", "mach.wait", "workqueue.dispatch", "mach.route",
-    "memory.psi", "memory.oom_adj", "power.acquire", "power.release", "power.stats", "resource.limit", "sched.slice", "sched.wake", "memory.map", "sched.execution", "memory.vma"
+    "memory.psi", "memory.oom_adj", "power.acquire", "power.release", "power.stats", "resource.limit", "sched.slice", "sched.wake", "memory.map", "sched.execution", "memory.vma",
+    "mach.wake", "mach.locked"
 };
 
 static const char *pool_name(unsigned id) {

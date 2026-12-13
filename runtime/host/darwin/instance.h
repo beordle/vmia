@@ -18,6 +18,7 @@
 typedef struct {
     int gui_host; // synchronous file requests on behalf of a host GUI
     int gpu_channel; // private supervisor to original launcher, zero if served locally
+    const uint8_t *vp_key; // optional supervisor-only key for Darwin boot
     const char *record;
     unsigned record_full, record_tid;
     const char *egress; // the instance's egress setting (core/net/egress.h), for its dials; NULL: direct

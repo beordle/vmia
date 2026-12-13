@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -12,6 +13,21 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "VP store check failed at line %d\n", __LINE__); return 1; } } while (0)
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--seed")) {
+        int upper = open(argv[2], O_RDONLY | O_DIRECTORY);
+        CHECK(upper >= 0);
+        unsigned char key[DARWIN_VP_KEY_SIZE];
+        CHECK(fread(key, 1, sizeof(key), stdin) == sizeof(key) && getchar() == EOF);
+        DarwinVPStore store;
+        uuid_t candidate;
+        uuid_generate_random(candidate);
+        CHECK(!darwin_vp_store_open(&store, upper, candidate, key));
+        for (unsigned i = 0; i < DARWIN_VP_DOMAIN_COUNT; ++i)
+            CHECK(!darwin_vp_store_commit(&store, i, 0, &i, sizeof(i)));
+        darwin_vp_store_close(&store);
+        close(upper);
+        return 0;
+    }
     CHECK(argc == 3);
     int a = open(argv[1], O_RDONLY | O_DIRECTORY), b = open(argv[2], O_RDONLY | O_DIRECTORY);
     CHECK(a >= 0 && b >= 0);
@@ -75,6 +91,48 @@ int main(int argc, char **argv) {
     CHECK(darwin_vp_store_init(&reopened, a, one) == EINVAL);
     CHECK(darwin_vp_store_commit(&first, DARWIN_VP_KEYSTORE, 3, NULL, 0) == EINVAL);
     CHECK(fgetxattr(a, slot, raw, sizeof(raw), 0, 0) == sizeof(sample) && !memcmp(raw, sample, sizeof(sample)));
+    // Even a valid legacy credential record must not be accepted as keyed.
+    CHECK(!fremovexattr(a, slot, 0));
+    unsigned char key[32], wrong[32];
+    arc4random_buf(key, sizeof(key));
+    arc4random_buf(wrong, sizeof(wrong));
+    CHECK(darwin_vp_store_open(&reopened, a, one, key) == EACCES);
+    CHECK(!fremovexattr(a, other, 0));
+    CHECK(!darwin_vp_store_open(&first, a, one, key));
+    CHECK(!darwin_vp_store_commit(&first, DARWIN_VP_KEYSTORE, 0, sample, sizeof(sample)));
+    CHECK(darwin_vp_store_init(&reopened, a, one) == EACCES);
+    CHECK(darwin_vp_store_open(&reopened, a, one, wrong) == EACCES);
+    CHECK(!darwin_vp_store_open(&reopened, a, one, key));
+    n = sizeof(out);
+    CHECK(!darwin_vp_store_read(&reopened, DARWIN_VP_KEYSTORE, &rev, out, &n));
+    CHECK(n == sizeof(sample) && rev == 1 && !memcmp(out, sample, n));
+    len = fgetxattr(a, slot, raw, sizeof(raw), 0, 0);
+    CHECK(len > 40 && !memcmp(raw, "VPS2", 4));
+    raw[4] = DARWIN_VP_CREDENTIAL_MANAGER;
+    CHECK(!fsetxattr(a, other, raw, (size_t)len, 0, XATTR_CREATE));
+    CHECK(darwin_vp_store_open(&reopened, a, one, key) == EACCES);
+    CHECK(!fremovexattr(a, other, 0));
+    raw[4] = DARWIN_VP_KEYSTORE;
+    raw[40] ^= 1;
+    CHECK(!fsetxattr(a, slot, raw, (size_t)len, 0, XATTR_REPLACE));
+    CHECK(darwin_vp_store_open(&reopened, a, one, key) == EACCES);
+    raw[40] ^= 1;
+    raw[len - 1] ^= 1;
+    CHECK(!fsetxattr(a, slot, raw, (size_t)len, 0, XATTR_REPLACE));
+    memset(out, 0xab, sizeof(out));
+    CHECK(darwin_vp_store_read(&reopened, DARWIN_VP_KEYSTORE, &rev, out, &n) == EACCES && out[0] == 0xab);
+    CHECK(darwin_vp_store_commit(&reopened, DARWIN_VP_KEYSTORE, 1, NULL, 0) == EACCES);
+    raw[len - 1] ^= 1;
+    raw[24] ^= 2; // authenticated revision
+    CHECK(!fsetxattr(a, slot, raw, (size_t)len, 0, XATTR_REPLACE));
+    CHECK(darwin_vp_store_open(&reopened, a, one, key) == EACCES);
+    raw[24] ^= 2;
+    CHECK(!fsetxattr(a, slot, raw, (size_t)len, 0, XATTR_REPLACE));
+    CHECK(!darwin_vp_store_commit(&first, DARWIN_VP_KEYSTORE, 1, NULL, 0));
+    CHECK(!darwin_vp_store_read(&first, DARWIN_VP_KEYSTORE, &rev, NULL, &n) && rev == 2 && !n);
+    CHECK(darwin_vp_store_open(&reopened, a, one, wrong) == EACCES);
+    darwin_vp_store_close(&first);
+    darwin_vp_store_close(&reopened);
     close(a);
     close(b);
     return 0;

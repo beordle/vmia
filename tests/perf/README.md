@@ -583,6 +583,10 @@ scheduling. Subtracting them from Mach timings does not isolate a scheduler cost
 port. The probe then destroys and replaces the last port, verifies that its old
 name is invalid, and checks the remaining rights. Check I uses `--check` to
 exercise the same handoffs with fewer messages and verify close-on-exec.
+The check repeats the process handoff after allocating the extra ports and
+includes a train of 12 packets, longer than the default queue depth.
+Add `--crowded` to the benchmark command to measure the process handoff
+with those ports already allocated. This mode omits the thread case.
 Two receivers share the exported port and reply to delayed requests from
 the child. A receive then times out and a second thread sends locally to the
 same port. These checks impose no performance thresholds. The longer Mach
@@ -592,3 +596,27 @@ queue, receive-right transfers and process replacement.
 ```sh
 sh tests/elf-runtime/darwin_abi_smoke.sh /path/to/vmia "$(mktemp -d)" mach
 ```
+
+### FileIDTree RPC during Darwin boot
+
+Record with `boot-darwin --record /absolute/path/to/boot.rec`. Read a window
+while the system lsd is active, replacing 568 with the client PID from that
+recording. The ring can wrap before login.
+
+```sh
+vmia trace timeline /absolute/path/to/boot.rec --json |
+    python3 -B tests/perf/darwin_mach_rpc.py --pid 568 --id 17020
+```
+
+The tool joins request and reply transmissions by transaction and channel,
+checks the server PID and requires the reply on the original task and syscall
+with MIG ID 17120. It drops incomplete or ambiguous matches. The three
+intervals cover send to server receive, server receive to reply send, and
+reply send to client receive. They include scheduling and transport time.
+For a unique direct wait, the reply interval splits into time to the wake
+marker, reacquisition of runtime locks and remaining work through receive.
+The nested ABI estimate starts at the later of the two matching
+`sched.unblock` markers and includes tracing and scheduling overhead.
+Using `--kind mach` omits these markers. Counts vary by stage. Compare
+percentiles separately and check overwrites and gaps before drawing
+conclusions. This trace does not isolate time spent inside a shared queue.

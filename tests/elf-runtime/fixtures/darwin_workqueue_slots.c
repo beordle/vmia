@@ -6,6 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/event.h>
+#include <sys/mman.h>
 
 #include "../../../runtime/abi/darwin/wire.h"
 
@@ -55,6 +56,20 @@ int main(int argc, char **argv) {
     dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), done, worker);
     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) return 1;
     uint64_t loop = (uintptr_t)&loop;
+    if (argc == 2 && (!strcmp(argv[1], "--fault") || !strcmp(argv[1], "--fault-report"))) {
+        size_t page = (size_t)getpagesize();
+        void *unreadable = mmap(NULL, page, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (unreadable == MAP_FAILED) return 1;
+        DarwinKevent out = {0};
+        size_t available = 0;
+        int n = kevent_id(loop, unreadable, 1, &out, 1, NULL, &available, 0x403);
+        if (n != -1 || errno != EFAULT) {
+            fprintf(stderr, "inaccessible kevent change returned %d, errno %d\n", n, errno);
+            return 1;
+        }
+        if (!strcmp(argv[1], "--fault-report")) __builtin_trap();
+        return munmap(unreadable, page) != 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--receipt-report")) {
         // Run only under Shadow to check the diagnostic channel.
         if (change(loop, 42, EV_DELETE, ENOENT)) return 1;

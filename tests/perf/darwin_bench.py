@@ -29,7 +29,7 @@ def measure(command, direct, cases):
     return results
 
 
-def run(source_file, cases, unit, *, probe_args=()):
+def run(source_file, cases, unit, *, probe_args=(), crowded_cases=None):
     source = Path(source_file).with_suffix(".c")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("vmia", type=Path, help="build being measured")
@@ -38,7 +38,12 @@ def run(source_file, cases, unit, *, probe_args=()):
     parser.add_argument("--direct-unsandboxed", action="store_true",
                         help="run this trusted probe with direct directory access and no worker sandbox")
     parser.add_argument("--out", type=Path, help="write machine details and all samples as JSON")
+    if crowded_cases:
+        parser.add_argument("--crowded", action="store_true")
     args = parser.parse_args()
+    if crowded_cases and args.crowded:
+        cases = crowded_cases
+        probe_args = (*probe_args, "--crowded")
     if args.rounds < 1:
         parser.error("rounds must be positive")
     if platform.system() != "Darwin" or platform.machine() != "arm64":
@@ -50,6 +55,8 @@ def run(source_file, cases, unit, *, probe_args=()):
         "cpu": subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
         "macos": platform.mac_ver()[0],
     }
+    if crowded_cases and args.crowded:
+        machine["crowded"] = True
     samples = []
     with tempfile.TemporaryDirectory(prefix=f"{source.stem}-") as tmp:
         base = Path(tmp).resolve()

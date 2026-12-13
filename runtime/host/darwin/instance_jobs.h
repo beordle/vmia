@@ -92,7 +92,7 @@ void instance_jobs_dial_step(InstanceJobs *jobs, uintptr_t socket);
 // NULL: no proxy.
 int instance_jobs_init(InstanceJobs *instance, const char *egress);
 int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int external_darwin_root,
-                                   unsigned sandbox_schema, int upper_fd);
+                                   unsigned sandbox_schema, int upper_fd, const uint8_t *vp_key);
 void instance_jobs_destroy(InstanceJobs *instance);
 void instance_jobs_reap(InstanceJobs *instance);
 int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest);

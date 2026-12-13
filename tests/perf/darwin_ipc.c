@@ -96,6 +96,10 @@ static void *client(void *arg) {
     for (int i = 0; i < (BATCHES + 1) * iterations; ++i)
         pipe_exchange(pair->request[0], pair->response[1], i);
     if (checking && pair->request[1] == -1) {
+        // Send a train longer than the port's default depth while the
+        // parent drains it. Refill must not need another sender to wake the port.
+        for (uint32_t seq = 100; seq < 112; ++seq)
+            send_packet(pair->port, MACH_MSG_TYPE_COPY_SEND, MACH_PORT_NULL, seq);
         // Give the parent time to post both receivers, then exercise the
         // relay after the short direct wait. Neither delay decides success.
         for (uint32_t seq = 42; seq <= 43; ++seq) {
@@ -183,6 +187,8 @@ static void handoff(char *path) {
     }
     if (process) {
         if (checking) {
+            for (uint32_t seq = 100; seq < 112; ++seq)
+                REQUIRE(receive_packet(pair.port, seq) == MACH_PORT_NULL);
             REQUIRE(!pthread_create(&thread, NULL, receive_one, &pair));
             receive_one(&pair);
             REQUIRE(!pthread_join(thread, NULL));
@@ -222,7 +228,8 @@ int main(int argc, char **argv) {
     }
     checking = argc == 2 && !strcmp(argv[1], "--check");
     if (checking) iterations = 2;
-    if (argc < 2 || strcmp(argv[1], "--local")) {
+    int crowded = argc == 2 && !strcmp(argv[1], "--crowded");
+    if (!crowded && (argc < 2 || strcmp(argv[1], "--local"))) {
         handoff(argv[0]);
         handoff(NULL);
     }
@@ -230,6 +237,7 @@ int main(int argc, char **argv) {
     local("mach.local", first);
     mach_port_t ports[PORTS];
     for (int i = 0; i < PORTS; ++i) ports[i] = endpoint();
+    if (crowded || checking) handoff(argv[0]);
     local("mach.first", first);
     local("mach.last", ports[PORTS - 1]);
     // A cached slot may have been recycled between two lookups.

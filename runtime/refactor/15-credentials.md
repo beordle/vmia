@@ -644,3 +644,30 @@ with re-registration during delivery. The batch test substitutes the
 channel transport and leaves the host clock untouched. Real clock changes,
 snapshot restoration, the full check I and a post-login Finder session
 have not been verified.
+
+## 20. Authenticated VP records
+
+For keyed storage, pass a dedicated descriptor numbered 3 or higher to
+`boot-darwin --vp-key-fd FD`. The supervisor reads exactly 32 bytes and EOF
+before starting workers. Close the write end of a pipe after writing. Keep a
+separate random key for each VM outside the guest and its upper. Only the FD
+number belongs in the command line. The supervisor closes the FD and clears
+its key buffers at teardown. The shared instance identity retains the public
+platform UUID.
+
+VPS2 uses the bundled mbedTLS ChaCha20-Poly1305 implementation. The 40-byte
+header from section 19 with VPS2 magic is associated data. Ciphertext of the
+declared length is followed by a fresh random 12-byte nonce and a 16-byte
+tag. This also covers tombstones. Open validates both slots. Read and commit
+authenticate the current value before returning bytes or replacing it. Keyed
+mode rejects VPS1. Without a key the supervisor still accepts opaque VPS1
+records and rejects VPS2. There is no automatic migration. Empty slots carry
+no key verifier. Deleting a slot or replaying an older valid attribute is
+still possible without independent trusted state.
+
+Check I exercises both slots with synthetic data, invalid input lengths,
+wrong keys, header and payload changes, domain substitution, tombstones
+and boot into an empty lower. Production boot only opens the store. This
+implements storage for a future provider. The AppleKeyStore and
+AppleCredentialManager user clients, provisioning, rollback protection and
+post-login behavior remain unverified or unimplemented.

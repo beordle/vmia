@@ -200,6 +200,10 @@ tests/elf-runtime/darwin_desktop.py I
 tests/elf-runtime/darwin_vp_report.py I
 tests/elf-runtime/test_darwin_desktop.py I
 tests/perf/darwin_ipc.c I
+tests/perf/darwin_ipc.py I
+tests/perf/darwin_bench.py I
+tests/perf/darwin_mach_rpc.py I
+tests/perf/test_darwin_mach_rpc.py I
 tests/elf-runtime/fixtures/darwin_dispatch_read.* I
 tests/elf-runtime/fixtures/darwin_task_threads.* I
 tests/elf-runtime/fixtures/darwin_task_name.c I
@@ -944,13 +948,14 @@ check_I() {
             sh -n "$runtime/../tests/elf-runtime/darwin_abi_smoke.sh" &&
             python3 -B "$runtime/../tests/elf-runtime/test_darwin_desktop.py" &&
             sh "$runtime/tools/build_macos.sh" "$out/I.worker" &&
-            sh "$runtime/../tests/elf-runtime/darwin_boot_identity.sh" "$darwin_vm" &&
             src=$(runtime_target_sources "$runtime" test-darwin-calendar) &&
             cflags=$(runtime_target_cflags "$runtime" test-darwin-calendar) &&
             xcrun clang -arch arm64 -O1 -Wall -Wextra -Werror -I "$runtime" $cflags -Wl,-dead_strip $src -o "$out/I.calendar" &&
             "$out/I.calendar" &&
             src=$(runtime_target_sources "$runtime" test-darwin-vp-store) &&
-            xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -I "$runtime" $src -o "$out/I.vp-store" &&
+            cflags=$(runtime_target_cflags "$runtime" test-darwin-vp-store) &&
+            xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -I "$runtime" $cflags $src -o "$out/I.vp-store" &&
+            sh "$runtime/../tests/elf-runtime/darwin_boot_identity.sh" "$darwin_vm" "$out/I.vp-store" &&
             store_tmp=$(mktemp -d "$out/vp-store.XXXXXX") &&
             mkdir "$store_tmp/first" "$store_tmp/second" &&
             "$out/I.vp-store" "$store_tmp/first" "$store_tmp/second" &&
@@ -1018,8 +1023,11 @@ check_I() {
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/perf/darwin_ipc.c" -o "$out/I.ipc" &&
             "$out/I.ipc" --check >"$out/I.ipc.native" &&
-            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.ipc" --check >"$out/I.ipc.shadow" &&
-            cmp "$out/I.ipc.native" "$out/I.ipc.shadow"
+            ipc_dir=$(mktemp -d "$out/mach.XXXXXX") &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --record "$ipc_dir/trace" "$out/I.ipc" --check >"$out/I.ipc.shadow" &&
+            cmp "$out/I.ipc.native" "$out/I.ipc.shadow" &&
+            "$darwin_vm" trace timeline "$ipc_dir/trace" --kind mach --json |
+                python3 -B "$runtime/../tests/perf/test_darwin_mach_rpc.py" --timeline
         } >"$out/I.ipc.log" 2>&1; then
             tail -n 40 "$out/I.ipc.log"
             fail I "Darwin Mach IPC and pipe handoffs"
@@ -1274,6 +1282,18 @@ check_I() {
         workqueue_slots=$out/I.workqueue-slots
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_workqueue_slots.c" -o "$workqueue_slots" &&
+            "$workqueue_slots" --fault &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$workqueue_slots" --fault &&
+            (ulimit -c 0
+             fault_status=0
+             "$darwin_vm" run --engine shadow --egress deny --root /:ro --debug darwin-diag-stderr \
+                 "$workqueue_slots" --fault-report >"$out/I.fault-report" 2>&1 || fault_status=$?
+             [ "$fault_status" = 133 ] &&
+             awk '
+                 /KEVENT_FAULT stage=change-read$/ && fault { found = 1 }
+                 { fault = /RING.* kevent_id[(]375[)].* = -14 / }
+                 END { exit !found }
+             ' "$out/I.fault-report") &&
             "$workqueue_slots" --groups &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$workqueue_slots" --groups &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$workqueue_slots" &&
