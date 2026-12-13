@@ -1,0 +1,178 @@
+name: suites
+
+# The check suites of the project's own runners, one definition for every caller: runtime.yml runs
+# them all on each push to main; regression.yml runs the ones a maintainer picks, on any branch,
+# tag or commit. The caller decides who may run them (both admit the repository's maintainer
+# only): the runners are the project's machines and run the checked-out code as it is.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Branch, tag or commit to check out
+        type: string
+        required: true
+      linux:
+        description: Linux x86-64 (moon vmia:ci-linux, or the letters below)
+        type: boolean
+        default: true
+      letters:
+        description: Instead of vmia:ci-linux, these letters of runtime/tools/check_build.sh (A,E,X,L ...)
+        type: string
+        default: ''
+      macos:
+        description: macOS arm64 (moon vmia:ci-macos), where vars.VMIA_MACOS_RUNNER is 'true'
+        type: boolean
+        default: false
+      wine:
+        description: Windows x64 worker under wine (moon vmia:ci-wine)
+        type: boolean
+        default: false
+      go:
+        description: Go preemption and stress (moon vmia:ci-go), on Linux and on macOS where there is one
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    if: inputs.linux
+    # Layout, core/gles unit tests (gcc/clang/ASan/TSan), cross-host builds, Linux guest checks with
+    # LeakSanitizer (K), and Node live wasm and wasm-mt (worker_threads); or the letters asked for.
+    runs-on: [self-hosted, Linux, X64, vmia]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-moon-zig
+      # Alpine 3.21.3's minirootfs for the guest checks, checked against its SHA-256 and kept in the
+      # runner's tool cache; each job unpacks a fresh copy, since checks write into the root. Inline,
+      # not an action of the tree: an older ref checked out has no such action.
+      - name: Alpine x86-64 root file system for the Linux worker
+        run: |
+          sum=1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239
+          cache="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/vmia"
+          archive="$cache/alpine-minirootfs-3.21.3-x86_64.tar.gz"
+          mkdir -p "$cache"
+          if ! echo "$sum  $archive" | sha256sum -c - >/dev/null 2>&1; then
+              partial=$(mktemp "$cache/alpine.XXXXXX")
+              curl -fsSL -o "$partial" \
+                  https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz
+              echo "$sum  $partial" | sha256sum -c -
+              mv "$partial" "$archive"
+          fi
+          mkdir "$RUNNER_TEMP/alpine"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/alpine"
+          echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
+      - name: Run moon vmia:ci-linux
+        if: inputs.letters == ''
+        run: moon run vmia:ci-linux
+      - name: Run check_build.sh --only ${{ inputs.letters }}
+        if: inputs.letters != ''
+        env:
+          LETTERS: ${{ inputs.letters }}
+        run: |
+          case $LETTERS in *[!A-Za-z,]*) echo "letters: only letters and commas, not '$LETTERS'" >&2; exit 2 ;; esac
+          status=0
+          sh runtime/tools/check_build.sh --only "$LETTERS" "$RUNNER_TEMP/check" 2>&1 | tee "$RUNNER_TEMP/check.log" ||
+              status=$?
+          { echo '### check_build.sh --only '"$LETTERS"; echo '```'; grep -E '^check [A-Z]:' "$RUNNER_TEMP/check.log" || :
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs-linux
+          path: |
+            ${{ runner.temp }}/check.log
+            ${{ runner.temp }}/check/**/*.log
+            .moon/cache/out/**/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true
+
+  macos:
+    if: inputs.macos && vars.VMIA_MACOS_RUNNER == 'true'
+    # check-quick, arm64 and Rosetta builds, headless shadow/Rosetta live tests, rootfs pack,
+    # detach/exec, GDB RSP, and Node wasm and wasm-mt.
+    runs-on: [self-hosted, macOS, ARM64, vmia]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-moon-zig
+      - name: Run moon vmia:ci-macos
+        run: moon run vmia:ci-macos
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs-macos
+          path: .moon/cache/out/**/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true
+
+  wine:
+    if: inputs.wine
+    # Windows x64 shadow worker under wine: smoke (S), SOCKS5 sockets (N), cross-host snapshots (M).
+    runs-on: [self-hosted, Linux, X64, vmia]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-moon-zig
+        with:
+          node: 'false'
+      - name: Wine prefix
+        run: |
+          echo "WINEPREFIX=$RUNNER_TEMP/wineprefix" >> "$GITHUB_ENV"
+          WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEDEBUG=-all wineboot --init
+          wineserver=$(command -v wineserver wineserver-stable wineserver-development 2>/dev/null | head -n 1)
+          test -n "$wineserver" || wineserver=$(find /usr/lib /usr/libexec -name 'wineserver*' -type f -perm -u+x 2>/dev/null | head -n 1)
+          test -n "$wineserver" || { echo "wineserver not found" >&2; exit 1; }
+          WINEPREFIX="$RUNNER_TEMP/wineprefix" "$wineserver" --wait
+      - name: Run moon vmia:ci-wine
+        run: moon run vmia:ci-wine
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs-wine
+          path: .moon/cache/out/**/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true
+
+  go:
+    if: inputs.go
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(vars.VMIA_MACOS_RUNNER == 'true' && '["Linux","macOS"]' || '["Linux"]') }}
+    runs-on: [self-hosted, '${{ matrix.host }}', "${{ matrix.host == 'Linux' && 'X64' || 'ARM64' }}", vmia]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-moon-zig
+        with:
+          node: 'false'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.25.0'
+          cache: false
+      - name: Run moon vmia:ci-go
+        env:
+          VMIA_GO_OUT: ${{ runner.temp }}/go-regression
+        run: moon run vmia:ci-go
+      # platform-baseline (runtime.yml) merges these reports.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: platform-results-go-${{ matrix.host }}
+          path: ${{ runner.temp }}/go-regression/U/*.json
+          overwrite: true

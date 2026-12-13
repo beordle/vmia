@@ -11,99 +11,22 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    if: &trusted-main >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))
-    # Linux CI: layout, core/gles unit tests (gcc/clang/ASan/TSan), cross-host builds,
-    # Linux guest checks + LeakSanitizer (K), and Node live wasm + wasm-mt (worker_threads).
-    runs-on: [self-hosted, Linux, X64, vmia]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-moon-zig
-      - name: Alpine x86-64 root file system for the Linux worker
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/alpine.tar.gz" \
-            https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz
-          echo "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239  $RUNNER_TEMP/alpine.tar.gz" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/alpine"
-          tar -xzf "$RUNNER_TEMP/alpine.tar.gz" -C "$RUNNER_TEMP/alpine"
-          echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
-      - name: Run moon ci-linux
-        run: moon run vmia:ci-linux
-
-  macos:
+  # Every suite of suites.yml on the pushed commit: Linux (vmia:ci-linux), macOS where
+  # vars.VMIA_MACOS_RUNNER is 'true', the Windows x64 worker under wine, and Go on each host.
+  # regression.yml runs the same suites on any ref.
+  suites:
     if: >-
       github.repository_id == '1494010421' && github.event.repository.private == true &&
       github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)) &&
-      vars.VMIA_MACOS_RUNNER == 'true'
-    # macOS CI: check-quick, arm64 + Rosetta builds, headless shadow/rosetta live tests,
-    # rootfs pack, detach/exec, GDB RSP, and Node wasm + wasm-mt.
-    runs-on: [self-hosted, macOS, ARM64, vmia]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-moon-zig
-      - name: Run moon ci-macos
-        run: moon run vmia:ci-macos
-
-  wine-smoke:
-    if: *trusted-main
-    # Windows x64 shadow worker under wine: smoke (S), SOCKS5 sockets (N), cross-host snapshots (M).
-    runs-on: [self-hosted, Linux, X64, vmia]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-moon-zig
-        with:
-          node: 'false'
-      - name: Wine prefix
-        run: |
-          echo "WINEPREFIX=$RUNNER_TEMP/wineprefix" >> "$GITHUB_ENV"
-          WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEDEBUG=-all wineboot --init
-          wineserver=$(command -v wineserver wineserver-stable wineserver-development 2>/dev/null | head -n 1)
-          test -n "$wineserver" || wineserver=$(find /usr/lib /usr/libexec -name 'wineserver*' -type f -perm -u+x 2>/dev/null | head -n 1)
-          test -n "$wineserver" || { echo "wineserver not found" >&2; exit 1; }
-          WINEPREFIX="$RUNNER_TEMP/wineprefix" "$wineserver" --wait
-      - name: Run moon ci-wine
-        run: moon run vmia:ci-wine
-
-  go-regression:
-    if: *trusted-main
-    strategy:
-      fail-fast: false
-      matrix:
-        host: ${{ fromJSON(vars.VMIA_MACOS_RUNNER == 'true' && '["Linux","macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, '${{ matrix.host }}', "${{ matrix.host == 'Linux' && 'X64' || 'ARM64' }}", vmia]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-moon-zig
-        with:
-          node: 'false'
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.25.0'
-          cache: false
-      - name: Run moon ci-go
-        env:
-          VMIA_GO_OUT: ${{ runner.temp }}/go-regression
-        run: moon run vmia:ci-go
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: platform-results-go-${{ matrix.host }}
-          path: ${{ runner.temp }}/go-regression/U/*.json
-          overwrite: true
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))
+    uses: ./.github/workflows/suites.yml
+    with:
+      ref: ${{ github.sha }}
+      linux: true
+      macos: true
+      wine: true
+      go: true
 
   go-crossover:
     if: >-
@@ -137,7 +60,11 @@ jobs:
           overwrite: true
 
   platform-probes:
-    if: *trusted-main
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))
     uses: ./.github/workflows/platform-baseline.yml
 
   platform-baseline:
@@ -147,7 +74,7 @@ jobs:
       github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)) }}
-    needs: [check, macos, wine-smoke, platform-probes, go-regression, go-crossover]
+    needs: [suites, platform-probes, go-crossover]
     runs-on: [self-hosted, Linux, X64, vmia]
     concurrency:
       group: platform-baseline-${{ github.ref }}
