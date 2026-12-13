@@ -15,7 +15,8 @@ const char vmia_usage[] =
     "       vmia ps [-a]\n"
     "       vmia stop NAME...\n"
     "       vmia rm [-f] NAME...\n"
-    "       vmia snapshot [--exit] [--same-cpu] NAME FILE\n"
+    "       vmia snapshot [--exit | --hold [--defer-sync]] [--same-cpu] NAME FILE\n"
+    "       vmia preflight [--root DIR_OR_PACK[:MODE]] [-v HOST:GUEST[:MODE]]... FILE\n"
     "       vmia restore [OPTIONS] [--remap /GUEST]... FILE\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
     "       vmia import ARCHIVE [default]\n"
@@ -27,7 +28,9 @@ const char vmia_usage[] =
     "  --name NAME                 the name exec, snapshot and stop find the instance by\n"
     "  -i, -t, -d, --rm            standard input, a terminal, in the background, remove when it ends\n"
     "  --tty-size COLUMNSxROWS     the size of the terminal -t gives, where vmia makes it (the browser's)\n"
-    "  --root DIR[:MODE]           a host directory as the guest's root\n"
+    "  --standby SHA256|-          wait for a grant, with - read the digest after pinning the pack\n"
+    "  --handoff                   pin local pack for run or verify pinned pack on restore\n"
+    "  --root DIR|PACK[:MODE]      a directory or pack as the guest's root\n"
     "  --upper DIR                 a host directory that takes what the guest changes of the root\n"
     "  -v HOST:GUEST[:MODE]        a host directory in the guest\n"
     "  -w DIR                      the guest's working directory\n"
@@ -64,6 +67,7 @@ enum {
     FOR_RUN = 1,
     FOR_RESTORE = 2,
     FOR_EXEC = 4,
+    FOR_PREFLIGHT = 8,
 };
 
 typedef struct {
@@ -80,9 +84,9 @@ static const Option options[] = {
     {"--tty-size", FOR_RUN | FOR_RESTORE | FOR_EXEC, 1, false},
     {"-d", FOR_RUN | FOR_RESTORE, 0, false},
     {"--rm", FOR_RUN | FOR_RESTORE, 0, false},
-    {"--root", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--root", FOR_RUN | FOR_RESTORE | FOR_PREFLIGHT, 1, false},
     {"--upper", FOR_RUN | FOR_RESTORE, 1, false},
-    {"-v", FOR_RUN | FOR_RESTORE, 1, false},
+    {"-v", FOR_RUN | FOR_RESTORE | FOR_PREFLIGHT, 1, false},
     {"-w", FOR_RUN | FOR_EXEC, 1, false},
     {"-e", FOR_RUN | FOR_EXEC, 1, false},
     {"--env-host", FOR_RUN | FOR_EXEC, 0, false},
@@ -108,6 +112,8 @@ static const Option options[] = {
     {"--trace", FOR_RUN | FOR_RESTORE, 1, true},
     {"--debug", FOR_RUN | FOR_RESTORE, 1, false},
     {"--remap", FOR_RESTORE, 1, false},
+    {"--standby", FOR_RESTORE, 1, false},
+    {"--handoff", FOR_RUN | FOR_RESTORE, 0, false},
     {"--lazy", FOR_RESTORE, 0, false},
     {"--eager", FOR_RESTORE, 0, false},
 };
@@ -194,6 +200,7 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     else if (!strcmp(name, "-d")) spec->detach = true;
     else if (!strcmp(name, "--rm")) spec->remove = true;
     else if (!strcmp(name, "--root")) {
+        if (command->kind == VMIA_PREFLIGHT && spec->root.host) return wrong(report, "duplicate --root");
         if (take_mount(report, name, values[0], false, &spec->root)) return -1;
         spec->root_kind = RUN_ROOT_DIRECTORY;
     } else if (!strcmp(name, "--upper")) spec->upper = value;
@@ -247,7 +254,13 @@ static int apply(const Report *report, const Option *option, char **values, RunS
         // A snapshot's restore takes them as one list with commas between (run_spec_remap).
         if (*value != '/' || strchr(value, ',')) return wrong(report, "--remap: expected an absolute guest path without a comma");
         failed = run_strings_add(&spec->remap, value);
-    } else if (!strcmp(name, "--lazy")) spec->restore_lazy = true;
+    } else if (!strcmp(name, "--handoff")) spec->handoff = true;
+    else if (!strcmp(name, "--standby")) {
+        if (strcmp(value, "-") && (strlen(value) != 64 || strspn(value, "0123456789abcdef") != 64))
+            return wrong(report, "--standby requires a lowercase snapshot SHA-256");
+        spec->standby = value;
+    }
+    else if (!strcmp(name, "--lazy")) spec->restore_lazy = true;
     else if (!strcmp(name, "--eager")) spec->restore_lazy = false;
     return failed ? no_memory(report) : 0;
 }
@@ -401,6 +414,14 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
     }
     if (!strcmp(word, "shell")) return parse_run(&report, true, argc, argv, 2, command);
     if (!strcmp(word, "run")) return parse_run(&report, false, argc, argv, 2, command);
+    if (!strcmp(word, "preflight")) {
+        int at = 2;
+        command->kind = VMIA_PREFLIGHT;
+        if (take_options(&report, word, FOR_PREFLIGHT, argc, argv, &at, command)) return -1;
+        if (argc - at != 1) return wrong(&report, "preflight needs one snapshot");
+        command->snapshot = argv[at];
+        return 0;
+    }
     if (!strcmp(word, "restore")) return parse_restore(&report, argc, argv, 2, command);
     if (!strcmp(word, "exec")) return parse_exec(&report, argc, argv, 2, command);
     if (!strcmp(word, "compile")) return parse_compile(&report, argc, argv, 2, command);
@@ -421,10 +442,16 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
     }
     if (!strcmp(word, "snapshot")) {
         command->kind = VMIA_SNAPSHOT;
-        if (take_flags(&report, word, (const char *[]){"--exit", "--same-cpu", NULL}, argc, argv, &at, &found)) return -1;
+        const char *flags[] = {"--exit", "--same-cpu", "--hold", "--defer-sync", NULL};
+        if (take_flags(&report, word, flags, argc, argv, &at, &found)) return -1;
         command->exit_after = found & 1;
         command->same_cpu = found & 2;
         if (argc - at != 2) return wrong(&report, "snapshot needs an instance's name and a file");
+        command->hold = found & 4;
+        command->defer_sync = found & 8;
+        if (command->defer_sync && !command->hold) return wrong(&report, "--defer-sync requires --hold");
+        if (command->hold && (command->exit_after || command->same_cpu || strstr(argv[at + 1], "://")))
+            return wrong(&report, "--hold requires a portable snapshot to a local file without --exit");
         command->output = argv[at + 1];
         return run_strings_add(&command->names, argv[at]) ? no_memory(&report) : 0;
     }

@@ -858,3 +858,40 @@ lock. `lsd` had 64 workqueue workers and a running main loop. The boot was
 stopped deliberately. Password validation is now separately proven; this
 boot did not reach a graphical password prompt or Finder. The next diagnosis
 is the LaunchServices/file-cache wait and its effect on loginwindow startup.
+
+## 25. Unfair-lock owner identity and LaunchServices backlog
+
+After the cooperative workqueue update, a fresh full boot still reached a
+black 1280x720 frame. A loginwindow XPC reply waited on `lsd`; its local
+file-cache lock was owned by its own XPC-waiting thread. Launchd's
+`com.apple.lsd.mapdb` receive carrier accumulated messages while `lsd`
+initialized. A separate `lsd` database-lock wait had lock word `0x10a`.
+
+The owner of that word is `0x10b`, the process's reserved initial-thread
+port. The initial thread was alive in the `lsd` main run loop. VMIA creates
+that port object lazily, so a lookup in the port table alone incorrectly
+labels the live owner as dead. An initial attempt to return `EOWNERDEAD`
+for every absent port caused `configd` to crash repeatedly during a
+`dispatch_once` wait: its lock word `0x109` also named initial-thread port
+`0x10b`. The final check recognizes a live initial thread and reconstructs
+port names with the low two bits set, as [XNU's ulock header](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/ulock.h)
+specifies. Waiters recheck after one-second intervals to detect an owner
+that exits after they start waiting.
+
+`tests/elf-runtime/darwin_ulock_dead_owner.py` compares three cases against
+native macOS: an already exited owner, a live pthread owner, and a live
+initial-thread owner. All three passed under the Shadow engine. In a new
+full-system boot, `configd` stayed running after its first launch; `lsd`
+and WindowServer also ran, and the password authentication regression
+passed. `lsd` initialized its `com.apple.lsd.mapdb` endpoint. After about
+seven minutes, the 1280x720 frame showed the graphical password prompt.
+The test selected the `vpiaprobe` account through keyboard navigation and
+submitted the password stored outside the repository. Loginwindow created
+`user/507` and `gui/507`, then the frame showed a loading spinner. Finder
+remained `not running` with `runs = 0` when the test ended. The observed
+post-login chain included `UserAccountUpdater` waiting on a `pboard` worker;
+that worker was blocked in a synchronous BiomeFoundation XPC call while
+Mach events remained pending on its workloop. `BiomeAgent` was restarting
+with exit code 133. The reserved-port correction removes a false crash and
+allows the graphical login prompt, but the desktop and Finder are not yet
+verified.

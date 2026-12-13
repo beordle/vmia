@@ -94,8 +94,17 @@ int kernel_builtin_mount(KernelBuiltinMounts *vfs, KernelFiles *files) {
     return 0;
 }
 
-int kernel_builtin_join(KernelBuiltinMounts *vfs, struct Instance *instance) {
+int kernel_builtin_join(KernelBuiltinMounts *vfs, struct Instance *instance, KernelFiles *files) {
     int error = 0;
+    // Windows builds the worker's mount table before it maps the instance. Mount the
+    // instance-wide registry once it becomes available, before a restored snapshot
+    // checks that all of its file systems are present.
+    if ((vfs->mount_flags & KERNEL_BUILTIN_PROC) && !vfs->binfmt && instance->binfmt) {
+        if (!kernel_files_mount(files, "/proc/sys/fs/binfmt_misc", &kernel_binfmt_fs_ops,
+                                instance->binfmt, (KernelFsNode){0}, 0))
+            return -LINUX_ENOMEM;
+        vfs->binfmt = instance->binfmt;
+    }
     if (vfs->mount_flags & KERNEL_BUILTIN_TMP) error = kernel_tmpfs_attach(&vfs->tmp, instance, "/tmp");
     const KernelStat dev_root = {.mode = 0040755};
     if (!error && vfs->dev.storage) error = kernel_tmpfs_attach_as(&vfs->dev_storage, instance, "/dev", &dev_root);

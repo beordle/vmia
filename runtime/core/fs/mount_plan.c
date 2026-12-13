@@ -1,6 +1,8 @@
 // The guest's mount table (core/fs/mount_plan.h).
 
 #include "mount_plan.h"
+#include "core/fs/imagefs.h"
+#include "core/instance/instance.h"
 #include "../linux_errno.h"
 
 #include <string.h>
@@ -56,6 +58,8 @@ static const char *mount_root(KernelMountTable *table, const KernelMountPlan *pl
 const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountPlan *plan, KernelFiles *files,
                                      const KernelMountProcess *process, struct Instance *instance) {
     memset(table, 0, sizeof(*table));
+    table->root_image = kernel_imagefs_of(plan->root.ops, plan->root.fs);
+    if (table->root_image && !plan->defer_page_index) kernel_imagefs_index_pages(table->root_image);
     const char *failed = mount_root(table, plan, files);
     if (failed) return failed;
     for (size_t i = 0; i < plan->dir_count; ++i) {
@@ -76,7 +80,7 @@ const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountP
     if (plan->gpu_driver && plan->gpu_driver->egl_bytes && plan->gpu_driver->glesv2_bytes &&
         kernel_gpu_driver_mount(&table->gpu_driver, plan->gpu_driver, instance, files))
         return "cannot mount the guest GPU driver";
-    if (instance && kernel_mount_table_join(table, instance)) return "cannot join the instance's file systems";
+    if (instance && kernel_mount_table_join(table, instance, files)) return "cannot join the instance's file systems";
     // The table is complete: its entries stay where they are.
     KernelMount *root = find(files, "/"), *dev = find(files, "/dev");
     if (root) {
@@ -95,8 +99,12 @@ const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountP
     return NULL;
 }
 
-int kernel_mount_table_join(KernelMountTable *table, struct Instance *instance) {
-    int error = kernel_builtin_join(&table->vfs, instance);
+int kernel_mount_table_join(KernelMountTable *table, struct Instance *instance, KernelFiles *files) {
+    if (table->root_image) {
+        table->root_image->instance = instance;
+        instance->root_image = table->root_image;
+    }
+    int error = kernel_builtin_join(&table->vfs, instance, files);
     if (!error) error = kernel_gpu_driver_join(&table->gpu_driver, instance);
     if (!error && table->upper.store)
         error = kernel_tmpfs_attach_as(&table->upper, instance, "/", table->has_root_status ? &table->root_status : NULL);

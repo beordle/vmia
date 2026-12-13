@@ -1896,6 +1896,8 @@ static int overlay_snapshot(void *instance, KernelFsSnapshot *out) {
                      what.identity[0] ? what.identity : "a file system whose state cannot be recorded");
             return error;
         }
+        if (layer == 1 && fs->count == 2 && !strcmp(out->identity, "tmpfs:/") && !strcmp(what.kind, "imagefs"))
+            out->pack = what.pack;
         out->rebind &= what.rebind != 0;
         int length = snprintf(out->identity + used, sizeof(out->identity) - used, "%s%s:%s", layer ? "," : "",
                               what.kind, what.identity);

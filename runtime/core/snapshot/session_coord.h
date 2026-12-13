@@ -80,6 +80,9 @@ typedef struct {
     _Atomic uint32_t restore_leader_ready; // 1 once leader finished PROCESS_TABLE + TMPFS + shared_files; 2 = failed
     _Atomic uint32_t restore_arrived;      // count of workers at the start barrier
     _Atomic uint32_t restore_go;           // 1 = all workers resume guest code; 2 = abort
+    // One freshly allocated object per core file description. Peers may arrive concurrently
+    // even when the leader has no descriptor for this object. Zero until first publication.
+    _Atomic uint64_t core_descriptions[SNAPSHOT_SESSION_OBJECT_LIMIT + 1];
     KernelSnapshotSharedEntry shared_files[SNAPSHOT_SESSION_OBJECT_LIMIT + 1];
     uint32_t darwin_backing_count;
     KernelSnapshotDarwinBacking darwin_backings[SNAPSHOT_DARWIN_BACKINGS_MAX];

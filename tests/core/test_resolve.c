@@ -28,6 +28,24 @@ static void setup(void) {
     CHECK_EQ(kernel_builtin_mount(&vfs, &files), 0);
 }
 
+static void test_late_binfmt_mount(void) {
+    static KernelBinfmtMisc registry;
+    static Instance instance;
+    instance.binfmt = &registry;
+    unsigned before = files.fs->mount_count;
+    CHECK_EQ(kernel_builtin_join(&vfs, &instance, &files), 0);
+    CHECK_EQ(files.fs->mount_count, before + 1);
+    CHECK_EQ(kernel_builtin_join(&vfs, &instance, &files), 0);
+    CHECK_EQ(files.fs->mount_count, before + 1);
+    KernelPath path;
+    int error = kernel_path_resolve(&files, KERNEL_AT_FDCWD, "/proc/sys/fs/binfmt_misc/status", 0, &path);
+    CHECK_EQ(error, 0);
+    if (!error) {
+        CHECK(path.mount->ops == &kernel_binfmt_fs_ops && path.mount->fs == &registry);
+        kernel_path_release(&path);
+    }
+}
+
 // Creates `path` with `text` in it, executable.
 static void make_file(const char *path, const char *text) {
     int64_t fd = open_path(path, KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL, 0755);
@@ -565,6 +583,7 @@ static void test_container_resolution(void) {
 
 int main(void) {
     setup();
+    test_late_binfmt_mount();
     test_links_across_mounts();
     test_access_tree();
     test_last_component();

@@ -34,6 +34,7 @@ typedef struct {
     KernelFutexTable *futex;
     KernelFutexWords *futex_words;
     WindowsMounts *mounts;
+    KernelFiles *files;
 } WindowsInstanceMember;
 
 // Reads the egress setting (NULL: directly) and the DNS rules (core/net/dns.h; NULL: the egress

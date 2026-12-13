@@ -2,12 +2,14 @@
 
 #include "core/host_memory.h"
 #include "core/snapshot/session_coord.h"
-#include "core/snapshot/snapshot.h"
+#include "core/snapshot/format.h"
+#include "core/snapshot/preflight.h"
 #include "core/snapshot/lazy.h"
 #include "core/task/darwin_syscall.h"
 #include "core/util/sha256.h"
 #include "core/task/seccomp.h"
 #include "core/fs/dcache.h"
+#include "core/fs/imagefs.h"
 #include "core/net/unix_socket.h"
 #include "core/net/netlink.h"
 #include "abi/guest_abi.h"
@@ -537,18 +539,6 @@ int kernel_snapshot_get_host_pipe(SnapshotReader *in, uint32_t version, KernelSn
 
 static uint32_t section_version(uint32_t type);
 
-// What a REGION maps, a u8 after the fields every region has (a record that ends before it, as
-// every region record of older builds does, is REGION_MEMORY). Numbers are never reused.
-enum {
-    REGION_MEMORY = 0,    // memory whose pages the PAGES sections after it hold; nothing follows
-    REGION_TMPFS_FILE = 1, // a shared mapping of a tmpfs file: the mount's name, the inode, the offset
-    REGION_PATH_FILE = 2,  // a shared mapping reopened from the same regular file by guest path
-    REGION_SYSV_SHM = 3,   // a view of the System V namespace recorded before memory
-    REGION_RO_FILE = 4,    // clean read-only private file mapping (e.g. dyld_shared_cache): guest path + offset
-    REGION_RO_FILE_REBASED = 5, // read-only dyld_shared_cache segment with v5 slide rebase on restore
-    REGION_RW_FILE_REBASED = 6, // writable dyld_shared_cache segment rebased on restore + dirty-page delta
-    REGION_DARWIN_BACKING = 7,  // shared Darwin Mach memory entry or IOSurface backing (SNAPSHOT_DARWIN_BACKINGS)
-};
 
 static uint64_t snapshot_identity_sign(uint64_t target, uint64_t modifier, int data_key) {
     (void)modifier;
@@ -777,10 +767,19 @@ static int save_base_ref_intern(SaveBaseRefTable *table, SnapshotWriter *out,
     return out->error;
 }
 
+static void put_pack_run(SnapshotWriter *out, uint64_t start, uint64_t offset, uint64_t length) {
+    begin_section(out, SNAPSHOT_PACK_PAGES);
+    snapshot_put_u64(out, start);
+    snapshot_put_u64(out, offset);
+    snapshot_put_u64(out, length);
+    snapshot_end(out);
+}
+
 // The contents of one mapping, as runs of pages that are not zero. Pages the host says were never
 // touched are not read at all; an unreadable mapping is made readable meanwhile. When `filter_tier`
 // >= 0 and `save->heat` is set, only pages whose heat tier equals `filter_tier` are emitted.
-static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion region, int filter_tier,
+static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, SnapshotWriter *main_stream,
+                                GuestRegion region, int filter_tier,
                                 uint64_t *emitted_pages, SaveBaseRefTable *base_refs,
                                 const DarwinCacheBacking *rw_cache) {
     unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
@@ -817,11 +816,21 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, G
             run_cap_pages = 0;
         }
     }
+    const KernelImageFs *image = save->process->instance ? save->process->instance->root_image : NULL;
+    uint64_t *origins = NULL;
+    if (run_cap_pages && image && image->pinned && image->source.bytes && space->host && space->host->clean_pack &&
+        !rw_cache && !staging && !memory->swap && !base_refs && !(region.permissions & (GUEST_WRITE | GUEST_SHARED)))
+        origins = malloc((pages < UNTOUCHED_CHUNK ? pages : UNTOUCHED_CHUNK) * sizeof(*origins));
+    uint64_t pack_start = 0, pack_offset = 0, pack_length = 0;
     uint64_t run_start = 0;
     uint64_t run_pages = 0;
     for (uint64_t chunk = 0; chunk < pages && !error; chunk += UNTOUCHED_CHUNK) {
         uint64_t count = pages - chunk < UNTOUCHED_CHUNK ? pages - chunk : UNTOUCHED_CHUNK;
         uint64_t chunk_start = region.start.value + chunk * page;
+        if (origins) {
+            memset(origins, 0, count * sizeof(*origins));
+            space->host->clean_pack(space, image->source.bytes, chunk_start, count * page, origins);
+        }
         int known = untouched &&
                     !(save->untouched ? save->untouched(save->host, chunk_start, count * page, untouched)
                                       : space->host->untouched(space, chunk_start, count * page, untouched));
@@ -867,8 +876,10 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, G
                 error = memory->swap->ready(memory->swap_context, address, page);
                 if (error) break;
             }
-            const void *contents = zero ? NULL : guest_memory_data(memory, address);
-            if (!zero) {
+            uint64_t offset = !zero && origins ? origins[i] : 0;
+            if (offset && (offset > image->size || page > image->size - offset)) offset = 0;
+            const void *contents = zero || offset ? NULL : guest_memory_data(memory, address);
+            if (!zero && !offset) {
                 if (unreadable && !opened) {
                     if ((error = space->host->protect(space, region.start.value, region.size, GUEST_READ))) break;
                     opened = 1;
@@ -931,6 +942,29 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, G
                     zero = all_zero(contents, page);
                 }
             }
+            // Keep pack runs outside the optional cold blob. Lazy readers skip that blob
+            // using its TOC, but must install these local bytes before protecting memory.
+#ifdef VMIA_HANDOFF_PROFILE
+            if (offset) save->reused_bytes += page;
+            long long matching = !zero && !offset && run_cap_pages ? host_clock_monotonic_ns() : 0;
+#endif
+            if (!zero && !offset && run_cap_pages) offset = kernel_imagefs_match_page(image, contents, page);
+#ifdef VMIA_HANDOFF_PROFILE
+            if (matching) save->match_ns += host_clock_monotonic_ns() - matching;
+            if (offset) save->matched_bytes += page;
+#endif
+            if (pack_length && (!offset || offset != pack_offset + pack_length)) {
+                put_pack_run(main_stream, pack_start, pack_offset, pack_length);
+                pack_length = 0;
+            }
+            if (offset) {
+                if (!pack_length) {
+                    pack_start = address;
+                    pack_offset = offset;
+                }
+                pack_length += page;
+                zero = 1; // flush any preceding literal run
+            }
             if (run_cap_pages) {
                 if (!zero) {
                     if (!run_pages) run_start = address;
@@ -941,8 +975,15 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, G
                 if (run_pages && (zero || run_pages == run_cap_pages || address + page == region.start.value + region.size)) {
                     size_t raw_len = (size_t)(run_pages * page);
                     size_t comp_len = 0;
-                    if (snapshot_lz4_compress(run_buf, raw_len, comp_buf, raw_len, &comp_len) == 0 &&
-                        comp_len + 16 < raw_len) {
+#ifdef VMIA_HANDOFF_PROFILE
+                    long long compressing = host_clock_monotonic_ns();
+#endif
+                    int encoded = snapshot_lz4_compress(run_buf, raw_len, comp_buf, raw_len, &comp_len);
+#ifdef VMIA_HANDOFF_PROFILE
+                    save->compress_ns += host_clock_monotonic_ns() - compressing;
+                    save->compressed_input += raw_len;
+#endif
+                    if (encoded == 0 && comp_len + 16 < raw_len) {
                         begin_section(out, SNAPSHOT_PAGES_COMPRESSED);
                         snapshot_put_u64(out, run_start);
                         snapshot_put_u32(out, (uint32_t)raw_len);
@@ -978,10 +1019,13 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, G
             }
         }
     }
+    if (!error && pack_length) put_pack_run(main_stream, pack_start, pack_offset, pack_length);
+    if (!error) error = main_stream->error;
     if (opened) {
         int restored = space->host->protect(space, region.start.value, region.size, access);
         if (!error) error = restored;
     }
+    free(origins);
     free(clean_buf);
     free(slide_buf);
     if (rw_desc) guest_file_release(rw_desc);
@@ -1091,9 +1135,9 @@ static int emit_lazy_toc_and_cold(KernelSnapshotSave *save, SnapshotWriter *out,
         snapshot_end(out);
     }
     free(entries);
-    snapshot_begin(out, SNAPSHOT_COLD_BLOB, 0);
-    snapshot_put_bytes(out, cold->data, cold->size);
-    snapshot_end(out);
+    // The TOC fixes the size and offsets. Emit the existing blob directly
+    // instead of copying it through the writer's growable record buffer.
+    snapshot_section(out, SNAPSHOT_COLD_BLOB, 0, cold->data, cold->size);
     return out->error;
 }
 
@@ -1216,7 +1260,9 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
             if (err) return FAIL(save, err, "out of memory planning snapshot regions");
             continue;
         }
-        bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED &&
+        bool image = (region.permissions & GUEST_IMAGE_COPY) && !region.object.generation &&
+                     (region.permissions & (GUEST_WRITE | GUEST_SHARED_NO_WRITE)) == GUEST_SHARED_NO_WRITE;
+        bool external = !image && (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED &&
                         (save->mapped_file || (region.permissions & GUEST_WRITE) || region.object.generation);
         if ((region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == (GUEST_SHARED | GUEST_ANONYMOUS) &&
             !external && !darwin_proc && save->session_member != SNAPSHOT_STANDALONE)
@@ -1227,9 +1273,16 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
         unsigned char digest[SHA256_DIGEST_BYTES];
         if (external && !save->mapped_file) {
             if (darwin_proc) external = false;
-            else return FAIL(save, -LINUX_ENOTSUP,
-                             "a shared file mapping at 0x%llx: only shared mappings of tmpfs files are saved",
-                             (unsigned long long)region.start.value);
+            else {
+                KernelObjectKey key = {0};
+                if (memory->objects && kernel_object_valid(region.object))
+                    (void)kernel_object_key(memory->objects, region.object, &key);
+                return FAIL(save, -LINUX_ENOTSUP,
+                            "a shared file mapping at 0x%llx (size %llu, flags %#x, object %u): "
+                            "only shared mappings of tmpfs files are saved",
+                            (unsigned long long)region.start.value, (unsigned long long)region.size,
+                            region.permissions, key.kind);
+            }
         }
         if (external) {
             int err = save->mapped_file(save->host, &region, path, sizeof(path), &file);
@@ -1401,12 +1454,23 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, con
         }
         snapshot_end(out);
         if (item->has_pages && !tier_save->heat) {
-            int error = put_pages_tier_delta(save, out, region, -1, NULL, base_refs_ptr,
+            int error = put_pages_tier_delta(save, out, out, region, -1, NULL, base_refs_ptr,
                                              item->kind == REGION_RW_FILE_REBASED ? item->ro_cache : NULL);
             if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx",
                                    (unsigned long long)region.start.value);
         }
     }
+    return 0;
+}
+
+// The default policy assigns only its explicit hot ranges to tier 0.
+// An entire region outside them belongs to exactly one other tier. Avoid
+// querying the host for untouched pages (potentially a broker round trip)
+// and scanning the region again on passes that cannot emit anything.
+static int overlaps_hot_range(const SnapshotStaticHeat *heat, GuestRegion region) {
+    for (size_t i = 0; i < heat->hot_count; ++i)
+        if (heat->hot_ranges[i][0] < region.start.value + region.size &&
+            region.start.value < heat->hot_ranges[i][1]) return 1;
     return 0;
 }
 
@@ -1425,7 +1489,18 @@ static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, Memor
         for (size_t i = 0; i < plan->item_count; ++i) {
             const PlannedRegion *item = &plan->items[i];
             if (!item->has_pages) continue;
-            error = put_pages_tier_delta(tier_save, dst, item->region, tier, &tier_pages, base_refs_ptr,
+            int filter = tier;
+            // Remote references always travel in tier 2, even for writable
+            // regions. Leave that path and custom heat policies unchanged.
+            if (tier_save->heat == &plan->default_policy && !base_refs_ptr) {
+                int ordinary = (item->region.permissions & GUEST_WRITE) ? 1 : 2;
+                if (tier && tier != ordinary) continue;
+                if (!overlaps_hot_range(&plan->default_heat, item->region)) {
+                    if (!tier) continue;
+                    filter = -1;
+                }
+            }
+            error = put_pages_tier_delta(tier_save, dst, out, item->region, filter, &tier_pages, base_refs_ptr,
                                          item->kind == REGION_RW_FILE_REBASED ? item->ro_cache : NULL);
             if (error) {
                 FAIL(save, error, "cannot read guest memory at 0x%llx",
@@ -1498,10 +1573,11 @@ static int put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
 
 // The process table (core/snapshot/snapshot_process_table.h): its processes and threads, record by record.
 // The host identities in it are the old host's and stay out; a restore gives the process and its
-// threads new ones. Holding one process, the table may have no other: no parent, child or zombie
-// in the instance. Its threads are stopped, and no other process can change it.
+// threads new ones. A standalone snapshot holds one live process; a zombie has no worker to freeze,
+// but its parent still owns its wait status, so the record is kept whole, as the leader of a
+// multi-process session keeps it.
 // Whether the table can be saved as it is: no PID namespace the format cannot hold and, for a
-// snapshot of one process, no other process. Checked before anything is written, as what the
+// standalone snapshot, no other live process. Checked before anything is written, as what the
 // instance is decides first whether a snapshot can be taken at all.
 static int check_process_table(KernelSnapshotSave *save) {
     KernelProcessTable *table = kernel_process_table(save->process);
@@ -1512,7 +1588,8 @@ static int check_process_table(KernelSnapshotSave *save) {
         if (record->state != KERNEL_PID_FREE && record->pid_namespace && !allow_darwin_pidns)
             return FAIL(save, -LINUX_ENOTSUP, "the snapshot format cannot save PID namespaces");
         if (save->session_member == SNAPSHOT_STANDALONE && record->state != KERNEL_PID_FREE &&
-            record->kind == KERNEL_PID_PROCESS && record->id != save->process->pid)
+            record->state != KERNEL_PID_ZOMBIE && record->kind == KERNEL_PID_PROCESS &&
+            record->id != save->process->pid)
             return FAIL(save, -LINUX_ENOTSUP,
                         "the instance has another process (pid %d): a snapshot holds one process, alone", record->id);
     }
@@ -1521,7 +1598,8 @@ static int check_process_table(KernelSnapshotSave *save) {
 
 static int put_process_table(KernelSnapshotSave *save, SnapshotWriter *out) {
     KernelProcessTable *table = kernel_process_table(save->process);
-    if (!table) return 0; // a host without one: the process's pid is in SNAPSHOT_PROCESS
+    // A host without one: the process's pid is in SNAPSHOT_PROCESS. A session's peer: the leader's.
+    if (!table || save->session_member == SNAPSHOT_SESSION_PEER) return 0;
     snapshot_begin(out, SNAPSHOT_PROCESS_TABLE,
                    SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(kernel_snapshot_process_table_version(table->records)));
     kernel_snapshot_put_process_table(out, table->records);
@@ -1592,9 +1670,9 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
         snapshot_put_u32(out, mount->flags);
         snapshot_put_string(out, what.kind);
         snapshot_put_string(out, what.identity);
-        // 1: it may be bound anew; 2: supplied (a reader that knows only 1 takes it as bound anew,
-        // and so still asks for the mount).
+        // Bit 0: it may be bound anew; bit 1: supplied (snapshot_read_mount).
         snapshot_put_u8(out, (uint8_t)((what.rebind ? 1 : 0) | (what.supplied ? 2 : 0)));
+        snapshot_put_u8(out, (uint8_t)what.pack);
         snapshot_end(out);
     }
     return 0;
@@ -1652,13 +1730,16 @@ static int put_path_file(KernelSnapshotSave *save, SnapshotWriter *out, const Gu
     }
     int64_t flags = ops->get_flags ? ops->get_flags(file->metadata) : KOPEN_RDONLY;
     int64_t offset = ops->lseek ? ops->lseek(file->metadata, 0, LINUX_SEEK_CUR) : -1;
-    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_PATH);
+    uint64_t record, key;
+    int image = kernel_imagefs_description(file, &record, &key);
+    snapshot_put_u32(out, image ? KERNEL_SNAPSHOT_FILE_IMAGE : KERNEL_SNAPSHOT_FILE_PATH);
     snapshot_put_string(out, path);
     snapshot_put_u64(out, flags < 0 ? KOPEN_RDONLY : (uint64_t)flags);
     snapshot_put_u64(out, (uint64_t)(offset < 0 ? -1 : offset));
     snapshot_put_u32(out, identity.mode & STAT_TYPE);
     snapshot_put_u64(out, identity.dev);
     snapshot_put_u64(out, identity.ino);
+    if (image) snapshot_put_u64(out, record);
     return 0;
 }
 
@@ -1672,7 +1753,9 @@ static int is_socket(const GuestFdResource *file) {
 static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t index, int fd, const GuestFdResource *file) {
     begin_section(out, SNAPSHOT_FILE);
     snapshot_put_u32(out, index);
-    snapshot_put_u64(out, save->description_key ? save->description_key(file) : 0);
+    uint64_t record, key;
+    int image = kernel_imagefs_description(file, &record, &key);
+    snapshot_put_u64(out, image ? key : save->description_key ? save->description_key(file) : 0);
     size_t start = out->used;
     char tmpfs[KERNEL_TMPFS_MOUNT_NAME];
     uint64_t ino;
@@ -1864,6 +1947,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     error = hold_camera ? kernel_camera_checkpoint_begin(process->instance, camera, &has_camera_record, &event_head) : 0;
     if (error) return FAIL(save, error, "unplug the camera before taking a snapshot");
     put_header(save, out);
+    error = put_mounts(save, out);
     if (has_camera_record) {
         begin_section(out, SNAPSHOT_CAMERA);
         snapshot_put_bytes(out, camera, sizeof(camera));
@@ -1871,7 +1955,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         snapshot_end(out);
     }
     // The files first: the shared mappings and open files of tmpfs files name them.
-    error = save->session_member == SNAPSHOT_SESSION_PEER ? 0 : put_tmpfs(save, out);
+    if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_tmpfs(save, out);
     // The System V records after the files: a segment's bytes are a tmpfs file.
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) {
         begin_section(out, SNAPSHOT_SYSV_IPC);
@@ -1889,7 +1973,6 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (!error) error = put_process(save, out);
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_process_table(save, out);
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_dns_map(save, out);
-    if (!error) error = put_mounts(save, out);
     if (!error) error = put_files(save, out);
     if (!error) error = put_threads(save, out);
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER && process->darwin.channels)
@@ -1899,7 +1982,17 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         error = save->extra_save(save->host, out);
         if (error && !save->message[0]) FAIL(save, error, "cannot save extra worker state");
     }
+#ifdef VMIA_HANDOFF_PROFILE
+    long long page_start = host_clock_monotonic_ns();
+#endif
     if (!error) error = put_memory_pages(save, out, &memory_plan, base_refs_ptr);
+#ifdef VMIA_HANDOFF_PROFILE
+    const KernelSnapshotSave *metrics = &memory_plan.tier_save;
+    fprintf(stderr, "handoff pages %lld %lld\n", page_start, (long long)host_clock_monotonic_ns());
+    fprintf(stderr, "handoff encoding %lld %lld %lld %lld %lld\n", page_start, metrics->match_ns,
+            metrics->compress_ns, metrics->matched_bytes, metrics->compressed_input);
+    fprintf(stderr, "handoff reused %lld %lld\n", page_start, metrics->reused_bytes);
+#endif
     memory_plan_destroy(&memory_plan);
     if (!error) error = snapshot_writer_finish(out);
     if (hold_camera) kernel_camera_checkpoint_end(process->instance);
@@ -2033,6 +2126,7 @@ typedef struct {
     const KernelSnapshotFileKind *kind;
     uint32_t version;      // its record's
     SnapshotReader record; // after the kind id
+    unsigned char *owned_record; // streamed section held until the second pass
     KernelHeldLock *locks; // what it held (SNAPSHOT_FILE_LOCK), taken again once every file is in
     size_t lock_count;
 } RestoredFile;
@@ -2067,6 +2161,7 @@ typedef struct {
         void *handle;
         void (*close)(void *handle);
     } eager_bases[SNAPSHOT_LAZY_MAX_BASES];
+    bool pinned_root;
     bool rebound[KERNEL_MOUNT_MAX];
     char root_path[KERNEL_PATH_MAX]; // deferred chroot path, applied after all files are reopened
     LazyTocEntry *lazy_toc;
@@ -2139,7 +2234,7 @@ static uint64_t shared_run_end(const SnapshotReader *stream, uint64_t end) {
     SnapshotReader ahead = *stream, in;
     uint32_t type, flags;
     while (snapshot_next(&ahead, &type, &flags, &in) > 0) {
-        if (type == SNAPSHOT_PAGES || type == SNAPSHOT_PAGES_COMPRESSED) continue;
+        if (type == SNAPSHOT_PAGES || type == SNAPSHOT_PAGES_COMPRESSED || type == SNAPSHOT_PACK_PAGES) continue;
         if (type != SNAPSHOT_REGION) break;
         uint64_t start = snapshot_get_u64(&in), size = snapshot_get_u64(&in);
         uint32_t permissions = snapshot_get_u32(&in);
@@ -2472,6 +2567,11 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
                     (unsigned long long)region.size, (unsigned long long)space->low, (unsigned long long)space->high);
     // What the region maps, where the record goes on (REGION_*): absent in older snapshots.
     uint8_t kind = in->position < in->size ? snapshot_get_u8(in) : REGION_MEMORY;
+    if ((region.permissions & GUEST_IMAGE_COPY) &&
+        (stack || kind != REGION_MEMORY ||
+         (region.permissions & (GUEST_SHARED | GUEST_SHARED_NO_WRITE | GUEST_WRITE | GUEST_ANONYMOUS)) !=
+             (GUEST_SHARED | GUEST_SHARED_NO_WRITE)))
+        return FAIL(restore, -LINUX_EINVAL, "invalid immutable image mapping");
     if (!stack && kind == REGION_PATH_FILE) return restore_path_region(restore, state, in, region);
     if (!stack && kind == REGION_RO_FILE) return restore_ro_file_region(restore, state, in, region);
     if (!stack && kind == REGION_RO_FILE_REBASED) return restore_ro_file_rebased_region(restore, state, in, region, 0);
@@ -2506,7 +2606,11 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
             state->shared_end = end;
             state->shared_object = (KernelObjectId){0, 0};
             KernelObjectKey anonymous = {.kind = KERNEL_OBJECT_ANONYMOUS};
-            if (memory->objects && (error = kernel_object_get(memory->objects, &anonymous, &state->shared_object)))
+            // REGION_MEMORY carries copied image bytes inline. A read-only
+            // image has no object ID on the source. Inventing one here would
+            // reclassify it as an external file on the next snapshot.
+            if (!(region.permissions & GUEST_IMAGE_COPY) && memory->objects &&
+                (error = kernel_object_get(memory->objects, &anonymous, &state->shared_object)))
                 return FAIL(restore, error, "cannot keep the shared memory at 0x%llx", (unsigned long long)start);
         }
     }
@@ -2523,6 +2627,39 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
         return FAIL(restore, error, "out of memory");
     state->regions[state->region_count++] = region;
     return 0;
+}
+
+// A later record can overlap previously installed pack bytes. Lazy fills
+// are excluded separately before the pager is armed.
+static void forget_origin(KernelSnapshotRestore *restore, uint64_t start, uint64_t size) {
+    const MmSpace *space = restore->memory;
+    if (space->host->forget_pack) space->host->forget_pack(space, start, size);
+}
+
+static int restore_pack_pages(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version,
+                              SnapshotReader *in) {
+    (void)version;
+    uint64_t start = snapshot_get_u64(in), offset = snapshot_get_u64(in), length = snapshot_get_u64(in);
+    GuestMemory *memory = restore->memory->memory;
+    const Instance *instance = restore->process->instance;
+    const KernelImageFs *image = instance ? instance->root_image : NULL;
+    if (in->error || snapshot_more(in) || !state->pinned_root || !image || !image->pinned ||
+        !image->source.bytes || !length || start % memory->page_size || length % memory->page_size ||
+        offset > image->size || length > image->size - offset)
+        return FAIL(restore, -LINUX_EINVAL, "invalid pinned pack page reference");
+    for (size_t i = 0; i < state->region_count; ++i) {
+        GuestRegion region = state->regions[i];
+        if (start < region.start.value || length > region.size || start - region.start.value > region.size - length ||
+            !(region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC))) continue;
+        forget_origin(restore, start, length);
+        guest_memory_write(memory, start, image->source.bytes + offset, (size_t)length);
+        const MmSpace *space = restore->memory;
+        if (!(region.permissions & (GUEST_WRITE | GUEST_SHARED)) && space->host->remember_pack &&
+            space->host->forget_pack)
+            space->host->remember_pack(space, image->source.bytes, start, length, offset);
+        return 0;
+    }
+    return FAIL(restore, -LINUX_EINVAL, "pack pages outside restored memory");
 }
 
 static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
@@ -2545,6 +2682,7 @@ static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, ui
                                      (unsigned long long)start);
                 return 0;
             }
+            forget_origin(restore, start, bytes);
             guest_memory_write(restore->memory->memory, start, snapshot_get_view(in, bytes), bytes);
             return 0;
         }
@@ -2585,7 +2723,10 @@ static int restore_pages_compressed(KernelSnapshotRestore *restore, RestoreState
             int err = (codec == SNAPSHOT_LAZY_CODEC_LZ4)
                           ? snapshot_lz4_decompress(comp, comp_len, buf, raw_len)
                           : -LINUX_ENOTSUP;
-            if (!err) guest_memory_write(restore->memory->memory, start, buf, raw_len);
+            if (!err) {
+                forget_origin(restore, start, raw_len);
+                guest_memory_write(restore->memory->memory, start, buf, raw_len);
+            }
             free(buf);
             if (err) return FAIL(restore, err, "cannot decompress snapshot memory at 0x%llx",
                                  (unsigned long long)start);
@@ -2611,9 +2752,28 @@ static int finish_memory(KernelSnapshotRestore *restore, const RestoreState *sta
         if (error) return FAIL(restore, error, "cannot protect guest memory at 0x%llx", (unsigned long long)region.start.value);
     }
     if (restore->lazy) {
+        if (space->host->forget_pack && state->pinned_root) {
+            for (size_t i = 0; i < restore->lazy->count; ++i) {
+                const SnapshotLazyChunk *chunk = &restore->lazy->chunks[i];
+                forget_origin(restore, chunk->start, chunk->length);
+            }
+        }
         space->memory->lazy = restore->lazy;
         int error = snapshot_lazy_arm_all(restore->lazy);
         if (error) return FAIL(restore, error, "cannot arm lazy snapshot memory");
+        // Several threads can immediately enter the same translated code and
+        // access each other's stacks, futexes and allocator state. Install
+        // those pages under the restore barrier. Cold read-only data can
+        // still fault in later. Only chunks with saved bytes are touched.
+        if (restore->prefault_threads && state->task_count > 1) {
+            for (size_t i = 0; i < state->region_count; ++i) {
+                GuestRegion region = state->regions[i];
+                if (!(region.permissions & (GUEST_EXEC | GUEST_WRITE))) continue;
+                error = snapshot_lazy_ready(restore->lazy, region.start.value, region.size);
+                if (error) return FAIL(restore, error, "cannot prepare multithreaded memory at 0x%llx",
+                                       (unsigned long long)region.start.value);
+            }
+        }
     }
     return 0;
 }
@@ -2771,17 +2931,13 @@ static int restore_camera(KernelSnapshotRestore *restore, RestoreState *state, u
 // the GPU's drivers) may be missing, where the restoring instance has no such device; the
 // snapshot holds no file of it.
 static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
-    (void)version;
-    char prefix[64];
-    snapshot_get_string(in, prefix, sizeof(prefix));
-    (void)snapshot_get_u32(in); // its flags
+    char prefix[sizeof(((KernelMount *)0)->prefix)];
+    unsigned flags;
     KernelFsSnapshot recorded;
-    snapshot_get_string(in, recorded.kind, sizeof(recorded.kind));
-    snapshot_get_string(in, recorded.identity, sizeof(recorded.identity));
-    uint8_t how = snapshot_get_u8(in);
-    recorded.rebind = (how & 1) != 0;
-    recorded.supplied = (how & 2) != 0;
-    if (in->error || how > 3) return FAIL(restore, in->error ? in->error : -LINUX_EINVAL, "the snapshot's mount table is damaged");
+    if (!snapshot_read_mount(in, version, prefix, sizeof(prefix), &flags, &recorded))
+        return FAIL(restore, -LINUX_EINVAL, "invalid or unsupported mount record");
+    if (recorded.pack == KERNEL_PACK_PINNED_SHA256 && restore->remap && *restore->remap)
+        return FAIL(restore, -LINUX_EINVAL, "cannot remap a handoff snapshot");
     if (remapped(restore->remap, prefix)) return 0;
     const KernelFiles *files = restore->files;
     for (unsigned i = 0; i < files->fs->mount_count; ++i) {
@@ -2790,11 +2946,15 @@ static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, ui
         KernelFsSnapshot here = {0};
         if (!mount->ops->snapshot || mount->ops->snapshot(mount->fs, &here) || strcmp(here.kind, recorded.kind))
             return FAIL(restore, -LINUX_ENODEV, "%s is not a file system of kind %s here", prefix, recorded.kind);
+        if (recorded.pack != here.pack || (recorded.pack && (flags != mount->flags || recorded.rebind)))
+            return FAIL(restore, -LINUX_ENODEV, "%s pack binding differs, check --handoff and :ro", prefix);
         if (strcmp(here.identity, recorded.identity)) {
             if (!recorded.rebind && !recorded.supplied)
                 return FAIL(restore, -LINUX_ENODEV, "%s is another %s file system here (%s, the snapshot's is %s)",
                             prefix, recorded.kind, here.identity, recorded.identity);
             state->rebound[i] = true;
+        } else if (!strcmp(prefix, "/") && recorded.pack == KERNEL_PACK_PINNED_SHA256) {
+            state->pinned_root = true;
         }
         return 0;
     }
@@ -2855,9 +3015,55 @@ static const KernelSnapshotFileKind unlinked_file_kind = {
     KERNEL_SNAPSHOT_FILE_UNLINKED, 0, unlinked_file_restore, NULL,
 };
 
+static int image_file_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
+                              GuestFdResource *out) {
+    char path[KERNEL_PATH_MAX];
+    snapshot_get_string(in, path, sizeof(path));
+    uint64_t flags = snapshot_get_u64(in), offset = snapshot_get_u64(in);
+    unsigned type = snapshot_get_u32(in);
+    snapshot_get_view(in, 16); // the pinned pack record below identifies the file
+    uint64_t record = snapshot_get_u64(in);
+    if (version || in->error || snapshot_more(in) || flags > UINT32_MAX || type != 0100000) return -LINUX_EINVAL;
+    return kernel_imagefs_restore(restore->process->instance, record, path, (unsigned)flags, offset, out);
+}
+
+static const KernelSnapshotFileKind image_file_kind = {KERNEL_SNAPSHOT_FILE_IMAGE, 0, image_file_restore, NULL};
+
+// Session numbers identify open descriptions, not inodes. There need not be a
+// descriptor in the leader. Publish a complete object before any peer can adopt
+// it, dropping the private candidate if another member won the race.
+static int share_core_file(Instance *instance, unsigned id, int image, GuestFdResource *resource) {
+    if (!instance || !instance->snapshot_coord || !instance->objects || id > SNAPSHOT_SESSION_OBJECT_LIMIT)
+        return -LINUX_ENOTSUP;
+    _Atomic uint64_t *slot = &instance->snapshot_coord->core_descriptions[id];
+    uint64_t value = atomic_load(slot);
+    if (!value) {
+        KernelObjectId candidate;
+        uint64_t identity;
+        int shared = image ? resource->ops->share(resource->metadata, 1, &candidate, &identity)
+                           : kernel_tmpfs_share_file(resource, NULL, 0, &candidate);
+        if (shared <= 0) return shared < 0 ? shared : -LINUX_ENOTSUP;
+        uint64_t packed = (uint64_t)candidate.generation << 32 | candidate.index;
+        if (atomic_compare_exchange_strong(slot, &value, packed)) return 0;
+    }
+    KernelObjectId object = {.index = (uint32_t)value, .generation = (uint32_t)(value >> 32)};
+    KernelObjects *objects = instance->objects;
+    int error = kernel_object_hold(objects, object, objects->processes->self, 0);
+    if (error) return error;
+    GuestFdResource adopted;
+    error = image ? kernel_imagefs_adopt(instance, object, &adopted)
+                  : kernel_tmpfs_adopt_description(instance, object, NULL, &adopted);
+    if (error) kernel_object_put(objects, object);
+    else {
+        guest_resource_close(*resource);
+        *resource = adopted;
+    }
+    return error;
+}
+
 static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *restore, uint32_t id) {
     static const KernelSnapshotFileKind *const core_kinds[] = {
-        &closed_kind, &tmpfs_file_kind, &unlinked_file_kind, &kernel_unix_snapshot_kind,
+        &closed_kind, &image_file_kind, &tmpfs_file_kind, &unlinked_file_kind, &kernel_unix_snapshot_kind,
         &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
         &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind, &kernel_camera_snapshot_kind,
         &kernel_uevent_snapshot_kind, &kernel_proc_fdinfo_snapshot_kind, &kernel_shared_pipe_snapshot_kind,
@@ -2965,7 +3171,8 @@ static int restore_description(KernelSnapshotRestore *restore, RestoreState *sta
         return FAIL(restore, -LINUX_ENOTSUP,
                     "the snapshot has an open file of kind %u in a record of version %u, newer than this worker reads (%u)",
                     kind_id, kind_version, kind->version);
-    if (id && restore->share_file) {
+    int core_file = kind == &image_file_kind || kind == &tmpfs_file_kind;
+    if (id && !core_file && restore->share_file) {
         error = restore->share_file(restore, id, &restored->file);
         if (error < 0) return FAIL(restore, error, "cannot import shared description %u", id);
         if (error > 0) {
@@ -2981,11 +3188,16 @@ static int restore_description(KernelSnapshotRestore *restore, RestoreState *sta
             if (!restore->message[0]) FAIL(restore, error, "cannot make an open file (kind %u, err %d) again", kind_id, error);
             return error;
         }
+        if (id && core_file &&
+            (error = share_core_file(restore->process->instance, id, kind == &image_file_kind, &resource))) {
+            guest_resource_close(resource);
+            return FAIL(restore, error, "cannot share session description %u", id);
+        }
         if (!(restored->file = guest_file_create(restore->files->table, resource))) return FAIL(restore, -LINUX_ENOMEM, "out of memory");
         restored->kind = kind;
     }
     ++state->file_count;
-    if (id && restore->share_file && (error = restore->share_file(restore, id, &restored->file)))
+    if (id && !core_file && restore->share_file && (error = restore->share_file(restore, id, &restored->file)))
         return FAIL(restore, error, "cannot retain shared description %u", id);
     return 0;
 }
@@ -3092,6 +3304,7 @@ static int finish_files(KernelSnapshotRestore *restore, RestoreState *state) {
                 FAIL(restore, error, "cannot finish restoring descriptor %d", fd);
             if (!error) error = retake_file_locks(restore, restored, fd);
         }
+        free(restored->owned_record);
         free(restored->locks);
         guest_file_release(restored->file);
     }
@@ -3130,8 +3343,9 @@ static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, u
         return error;
     }
     kernel_task_set_tid(task, (int32_t)record.tid); // the process table's (restore_process_table)
-    if (!grow((void **)&state->tasks, &state->task_capacity, state->task_count, sizeof(*state->tasks)))
-        state->tasks[state->task_count++] = task;
+    if ((error = grow((void **)&state->tasks, &state->task_capacity, state->task_count, sizeof(*state->tasks))))
+        return FAIL(restore, error, "cannot retain restored threads");
+    state->tasks[state->task_count++] = task;
     kernel_cred_adopt(task);          // its credentials, and the instance's identity, likewise
     // Its name likewise, where the table keeps one; the process's otherwise. The host thread that
     // will run it takes the name as it starts (not this one, which restores every thread).
@@ -3272,6 +3486,7 @@ static int restore_page_ref(KernelSnapshotRestore *restore, RestoreState *state,
         if (memcmp(got, digest, 32) != 0) err = -LINUX_EIO;
     }
     if (!err) {
+        forget_origin(restore, start, length);
         for (uint64_t off = 0; off < length; off += page)
             memcpy(guest_memory_data(restore->memory->memory, start + off), buf + off, page);
     }
@@ -3421,13 +3636,14 @@ static const struct {
     {SNAPSHOT_CLOCK, 0, "clock", restore_clock},
     {SNAPSHOT_REGION, 0, "region", restore_region},
     {SNAPSHOT_PAGES, 0, "pages", restore_pages},
+    {SNAPSHOT_PACK_PAGES, 0, "pinned pack pages", restore_pack_pages},
     {SNAPSHOT_PAGES_COMPRESSED, 0, "compressed pages", restore_pages_compressed},
     {SNAPSHOT_BASE_REF, 0, "base reference", restore_base_ref},
     {SNAPSHOT_PAGE_REF, 0, "page reference", restore_page_ref},
     {SNAPSHOT_PROCESS, 0, "process", restore_process},
     // 2 adds user namespaces to version 1's process and thread records.
     {SNAPSHOT_PROCESS_TABLE, SNAPSHOT_PROCESS_TABLE_VERSION, "process table", restore_process_table},
-    {SNAPSHOT_MOUNT, 0, "mount", restore_mount},
+    {SNAPSHOT_MOUNT, 1, "mount", restore_mount},
     {SNAPSHOT_FILE, 0, "file", restore_file},
     {SNAPSHOT_FILE_REFERENCE, 0, "session file reference", restore_file_reference},
     {SNAPSHOT_DESCRIPTOR, 1, "descriptor", restore_descriptor}, // 1: Darwin guarded FD (guard, guard_flags)
@@ -3454,6 +3670,11 @@ static int section_index(uint32_t type) {
 static uint32_t section_version(uint32_t type) {
     int index = section_index(type);
     return index < 0 ? 0 : sections[index].version;
+}
+
+int snapshot_section_supported(uint32_t type, uint32_t flags) {
+    int index = section_index(type);
+    return index < 0 ? !(flags & SNAPSHOT_REQUIRED) : snapshot_version_of(flags) <= sections[index].version;
 }
 
 int kernel_snapshot_machine(const void *data, size_t size, GuestMachine *machine) {
@@ -3794,7 +4015,18 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
             }
         }
         SnapshotReader in = {.data = payload, .size = (size_t)length, .position = 0, .error = 0};
+        size_t before = state.file_count;
         error = sections[index].read(restore, &state, version, &in);
+        // A streamed section normally dies here. A two-pass file such as
+        // epoll still needs its original bytes once every fd is installed.
+        // Session references borrow their record from the object directory.
+        if (state.file_count > before) {
+            RestoredFile *file = &state.files[before];
+            if (file->kind && file->kind->link && file->record.data == payload) {
+                file->owned_record = payload;
+                payload = NULL;
+            }
+        }
         free(payload);
         pos += length;
     }

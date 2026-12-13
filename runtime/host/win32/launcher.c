@@ -7,10 +7,13 @@
 #include "audio.h"
 #include "audio_devices.h"
 #include "control.h"
+#include "handoff.h"
 #include "broker.h"
 #include "dir_fs.h"
 #include "fork.h"
 #include "snapshot.h"
+#include "snapshot_lazy.h"
+#include "core/snapshot/preflight.h"
 #include "host/win32/postcopy_tcp.h"
 #include "core/snapshot/http_source.h"
 #include "core/linux_errno.h"
@@ -25,6 +28,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include "core/task/clock.h"
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -311,6 +315,9 @@ static int wait_worker(HANDLE process) {
     DWORD code = 125;
     if (WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0 || !GetExitCodeProcess(process, &code))
         code = report("wait for worker", GetLastError());
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff worker-exit %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     return (int)code;
 }
 
@@ -379,6 +386,14 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         worker.instance = windows_broker_section();
         worker.broker = windows_broker_name();
     }
+    // Even a single standby worker needs the session barrier: all restored
+    // threads must stay parked until the launcher receives the grant.
+    int standby = worker.start.standby;
+    worker.start.standby = false;
+    if (standby && !grouped) {
+        session = (SnapshotSession){.members = 1};
+        grouped = 1;
+    }
     if (!grouped) {
         HANDLE child;
         int error = spawn_worker(sid, folder, program, launch, &worker, probe, &child);
@@ -410,6 +425,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         if (!status) status = wait_restorer(children[i], &checkpoint->member[i]);
         if (worker.start.trace) fprintf(stderr, "vmia: session member %u preparation status %d\n", i, status);
     }
+    if (!status && standby && handoff_exchange("READY\n", 6, 'G')) status = 125;
     if (!status) {
         for (unsigned i = 0; i < SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
             windows_broker_drop_lease((int64_t)checkpoint->descriptions[i].handle);
@@ -417,8 +433,16 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         }
         InterlockedExchange(&checkpoint->phase, WIN_CHECKPOINT_RUN);
         if (worker.start.trace) fputs("vmia: released the session\n", stderr);
-        if (!(status = serve_control(launch, children[0]))) status = wait_worker(children[0]);
-        else windows_broker_end(125);
+        if (!(status = serve_control(launch, children[0]))) {
+            status = wait_worker(children[0]);
+            // The foreground instance ends with its first worker. Retire any
+            // remaining restored or forked members now, so none keeps the
+            // inherited output pipe open after a handoff source exits.
+            windows_broker_end((unsigned)status);
+#ifdef VMIA_HANDOFF_PROFILE
+            fprintf(stderr, "handoff job-end %lld\n", (long long)host_clock_monotonic_ns());
+#endif
+        } else windows_broker_end(125);
     } else {
         InterlockedExchange(&checkpoint->phase, WIN_CHECKPOINT_ABORT);
         for (unsigned i = 0; i < session.members; ++i) if (children[i]) TerminateProcess(children[i], 125);
@@ -427,7 +451,13 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         if (checkpoint->phase == WIN_CHECKPOINT_ABORT) WaitForSingleObject(children[i], INFINITE);
         CloseHandle(children[i]);
     }
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff members-closed %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     UnmapViewOfFile(shared);
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff session-unmapped %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     if (launch->audio) windows_audio_stop();
     return status;
 }
@@ -517,13 +547,22 @@ typedef struct {
 
 static void close_request(Request *request) {
     WindowsWorkerOptions *worker = &request->launch.worker;
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff request-close %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     close_handle(worker->rootfs);
     close_handle(worker->rootfs_upper);
     for (size_t index = 0; index < worker->mount_count; ++index) close_handle(worker->mounts[index].root);
     close_handle(worker->snapshot);
     close_handle(worker->control);
     close_handle(worker->ready);
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff handles-closed %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     windows_control_release(&request->name);
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff name-released %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     close_handle(request->launch.give);
     free(request->environment.items);
     for (char **entry = request->caller; entry && *entry; ++entry) free(*entry);
@@ -678,10 +717,30 @@ static int read_spec(const RunSpec *spec, Request *request) {
             return fail("--audio needs the instance's own /tmp, which %s is in the place of", mount);
     }
 
+    const char *digest = spec->standby;
+    char cut[65];
+    if (spec->handoff) {
+        // open_host grants FILE_SHARE_READ only. Pass this same handle and its
+        // digest to every worker. No snapshot path is opened before PINNED.
+        if (GetFileType(worker->rootfs) != FILE_TYPE_DISK) return fail("handoff: expected local pack");
+        worker->start.pinned_pack = true;
+        if (spec->restore) {
+            SnapshotSource target;
+            Win32SnapshotFileSource file;
+            if (win32_snapshot_source_file_init(&target, &file, worker->rootfs) ||
+                snapshot_pack_digest(&target, worker->pack_hash))
+                return fail("handoff: cannot hash pinned root pack");
+            if (digest && !strcmp(digest, "-")) {
+                if (handoff_wait_cut(worker->pack_hash, cut)) return fail("handoff: missing standby snapshot digest");
+                digest = cut;
+            }
+        }
+    }
     if (spec->restore) {
         // The snapshot has the program, its arguments, its environment and its CPU.
         worker->start.restore = true;
         worker->start.restore_lazy = spec->restore_lazy;
+        worker->start.standby = spec->standby != NULL;
         worker->start.cpu = NULL;
         if (strncmp(spec->restore, "http://", 7) == 0 || strncmp(spec->restore, "https://", 8) == 0 ||
             strncmp(spec->restore, "tcp://", 6) == 0) {
@@ -696,6 +755,15 @@ static int read_spec(const RunSpec *spec, Request *request) {
             return fail("out of memory");
         worker->start.argv = spec->argv;
         worker->start.env = request->environment;
+    }
+    if (spec->handoff && spec->restore) {
+        SnapshotSource src;
+        Win32SnapshotFileSource file;
+        if (GetFileType(worker->snapshot) != FILE_TYPE_DISK ||
+            win32_snapshot_source_file_init(&src, &file, worker->snapshot))
+            return fail("handoff: cannot pin local snapshot");
+        const char *why = snapshot_handoff_check(&src, worker->pack_hash, spec->root.read_only, digest);
+        if (why) return fail("handoff: %s", why);
     }
     if (spec->name) {
         char message[CONTROL_MESSAGE_BYTES];
@@ -843,7 +911,16 @@ int instance_run(const RunSpec *spec) {
         result = run_sandbox(&request.launch, NULL);
     }
 #endif
+    if (windows_control_quiesce(&request.name)) {
+        // The guest has ended. Let process teardown close the listener if a
+        // host pipe would not cancel, instead of hanging its exit witness.
+        fflush(NULL);
+        ExitProcess((UINT)result);
+    }
     close_request(&request);
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff launcher-return %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     return result;
 }
 

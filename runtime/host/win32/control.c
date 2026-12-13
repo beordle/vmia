@@ -1,6 +1,7 @@
 // The Windows transport of an instance's control channel (control.h).
 
 #include "control.h"
+#include "handoff.h"
 #include "signals.h"
 #include "worker_options.h"
 #include "../../core/task/sys_process.h"
@@ -8,6 +9,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include "core/task/clock.h"
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -154,6 +156,8 @@ static struct {
     HANDLE worker, give;
     void (*stop)(void);
     HANDLE places;         // a semaphore: the clients that may still be taken
+    HANDLE accept_thread;
+    volatile LONG stopping;
     CRITICAL_SECTION hand; // one record goes down `give` at a time
 } server;
 
@@ -241,13 +245,22 @@ static DWORD WINAPI client_main(void *argument) {
 static DWORD WINAPI accept_main(void *argument) {
     (void)argument;
     for (;;) {
-        WaitForSingleObject(server.places, INFINITE);
+        if (WaitForSingleObject(server.places, INFINITE) != WAIT_OBJECT_0 ||
+            InterlockedCompareExchange(&server.stopping, 0, 0)) return 0;
         HANDLE pipe = server.name->pipe;
         // A client that connected before this is as good as one that connects now.
         int connected = ConnectNamedPipe(pipe, NULL) || GetLastError() == ERROR_PIPE_CONNECTED;
+        if (InterlockedCompareExchange(&server.stopping, 0, 0)) return 0;
         // The next client's end exists before this one's can close, so the name never lapses.
         HANDLE next;
-        while ((next = server_end(server.name->path, 0)) == INVALID_HANDLE_VALUE) Sleep(50);
+        while ((next = server_end(server.name->path, 0)) == INVALID_HANDLE_VALUE) {
+            if (InterlockedCompareExchange(&server.stopping, 0, 0)) return 0;
+            Sleep(50);
+        }
+        if (InterlockedCompareExchange(&server.stopping, 0, 0)) {
+            CloseHandle(next);
+            return 0;
+        }
         server.name->pipe = next;
         HANDLE thread = connected ? CreateThread(NULL, 256 * 1024, client_main, pipe, 0, NULL) : NULL;
         if (thread) {
@@ -268,7 +281,26 @@ int windows_control_serve(WindowsControlName *taken, HANDLE worker, HANDLE give,
     if (!(server.places = CreateSemaphoreW(NULL, CLIENTS_AT_ONCE, CLIENTS_AT_ONCE, NULL))) return -1;
     HANDLE thread = CreateThread(NULL, 256 * 1024, accept_main, NULL, 0, NULL);
     if (!thread) return -1;
-    CloseHandle(thread);
+    server.accept_thread = thread;
+    return 0;
+}
+
+int windows_control_quiesce(WindowsControlName *taken) {
+    if (server.name != taken || !server.accept_thread) return 0;
+    InterlockedExchange(&server.stopping, 1);
+    // Wake a waiter with no available client slot; cancel a synchronous
+    // ConnectNamedPipe if it has one. The accept loop checks stopping at both
+    // boundaries, so a cancellation cannot start another blocking accept.
+    (void)ReleaseSemaphore(server.places, 1, NULL);
+    DWORD result = WAIT_TIMEOUT;
+    for (unsigned retry = 0; retry < 100 && result == WAIT_TIMEOUT; ++retry) {
+        (void)CancelSynchronousIo(server.accept_thread);
+        result = WaitForSingleObject(server.accept_thread, 50);
+    }
+    if (result != WAIT_OBJECT_0) return -1;
+    CloseHandle(server.accept_thread);
+    server.accept_thread = NULL;
+    server.name = NULL;
     return 0;
 }
 
@@ -454,6 +486,7 @@ int windows_control_list(const char *state_dir, void (*each)(void *context, cons
 typedef struct {
     HANDLE file;
     wchar_t path[PATH_CHARS], partial[PATH_CHARS];
+    int hold, defer_sync;
 } FileSink;
 
 static int sink_write(void *sink, const void *data, size_t size) {
@@ -462,13 +495,20 @@ static int sink_write(void *sink, const void *data, size_t size) {
 
 static int sink_publish(void *context) {
     FileSink *sink = context;
-    int flushed = FlushFileBuffers(sink->file);
-    CloseHandle(sink->file);
+#ifdef VMIA_HANDOFF_PROFILE
+    long long start = host_clock_monotonic_ns();
+#endif
+    DWORD flags = MOVEFILE_REPLACE_EXISTING;
+    if (!sink->defer_sync) flags |= MOVEFILE_WRITE_THROUGH;
+    int flushed = sink->defer_sync || FlushFileBuffers(sink->file);
+    int closed = CloseHandle(sink->file);
     sink->file = INVALID_HANDLE_VALUE;
-    if (!flushed || !MoveFileExW(sink->partial, sink->path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return -LINUX_EIO;
+    if (!flushed || !closed || !MoveFileExW(sink->partial, sink->path, flags)) return -LINUX_EIO;
     sink->partial[0] = 0;
-    return 0;
+#ifdef VMIA_HANDOFF_PROFILE
+    if (sink->hold) fprintf(stderr, "handoff publish %lld %lld\n", start, (long long)host_clock_monotonic_ns());
+#endif
+    return sink->hold ? handoff_exchange("FROZEN\n", 7, 'C') : 0;
 }
 
 static HANDLE connect_pipe(const wchar_t *path) {
@@ -515,6 +555,13 @@ int windows_control_request(const char *state_dir, const char *name, const char 
         }
     }
     ControlStream stream = {stream_read, stream_write, &pipe};
+    // The normal exit protocol keeps the source frozen until the
+    // controller authorizes the commit. Closing the stream resumes it.
+    // Only the managed controller may assume responsibility for durability
+    // before authorizing exit. The worker still sees a normal snapshot-exit.
+    sink.defer_sync = !strcmp(command, "snapshot-hold-deferred");
+    sink.hold = sink.defer_sync || !strcmp(command, "snapshot-hold");
+    if (sink.hold) command = "snapshot-exit";
     ControlSink control_sink = {sink_write, sink_publish, &sink};
     result = kernel_control_request(&stream, command, file ? &control_sink : NULL, message, capacity);
     if (sink.file != INVALID_HANDLE_VALUE) CloseHandle(sink.file);

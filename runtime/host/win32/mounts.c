@@ -35,6 +35,8 @@ const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWork
     mounts->rootfs_url = options->start.root_url;
     int has_pack = mounts->rootfs != NULL || mounts->rootfs_url != NULL;
     mounts->rootfs_upper = has_pack && options->rootfs_upper != INVALID_HANDLE_VALUE ? options->rootfs_upper : NULL;
+    mounts->pinned_pack = options->start.pinned_pack;
+    memcpy(mounts->pack_hash, options->pack_hash, sizeof(mounts->pack_hash));
     mounts->rootfs_writable = has_pack && (options->rootfs_writable || mounts->rootfs_upper);
     const char *failure = NULL;
     for (size_t index = 0; !failure && index < options->mount_count; ++index) {
@@ -89,17 +91,22 @@ static int open_pack(WindowsMounts *mounts, KernelFsLayer *layer) {
         return -1;
     }
     // Kept open for as long as the worker runs, as the view is.
+    mounts->image.pinned = mounts->pinned_pack;
+    if (mounts->image.pinned && mounts->pack_hash[0]) {
+        memcpy(mounts->image.snapshot_identity, mounts->pack_hash, sizeof(mounts->pack_hash));
+        mounts->image.has_snapshot_identity = 1;
+    }
     if (views) mounts->image.host_file = (int64_t)(uintptr_t)section;
     *layer = (KernelFsLayer){kernel_indexfs_ops_of(&mounts->image.index), &mounts->image.index,
                              kernel_imagefs_root(&mounts->image)};
     return 0;
 }
 
-int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance) {
+int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance, KernelFiles *files) {
     // A FIFO marker of a host directory is the instance's FIFO from now on.
     mounts->upper_host.instance = instance;
     for (size_t index = 0; index < mounts->host_count; ++index) mounts->host[index].hostfs.instance = instance;
-    return kernel_mount_table_join(&mounts->table, instance);
+    return kernel_mount_table_join(&mounts->table, instance, files);
 }
 
 // The sources as core's plan (core/fs/mount_plan.h), which builds the table around them.
@@ -128,6 +135,9 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
                                         kernel_imagefs_root(&himg->image)};
         } else {
             if (open_pack(mounts, &plan.root)) return "invalid read-only Linux rootfs pack";
+            // A standby inherits the launcher's verified identity. Only a future
+            // capture needs the reverse page index, not restoration.
+            plan.defer_page_index = mounts->image.has_snapshot_identity;
         }
         plan.root_flags = KERNEL_MOUNT_READ_ONLY;
         if (mounts->rootfs_upper) {
@@ -156,6 +166,7 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
 int windows_mounts_inherit(const WindowsMounts *mounts, WindowsSnapshot *snapshot, WindowsMountsRecord *record) {
     *record = (WindowsMountsRecord){.rootfs = (uintptr_t)mounts->rootfs, .rootfs_upper = (uintptr_t)mounts->rootfs_upper,
                                     .host_count = mounts->host_count,
+                                    .pinned_pack = (uint32_t)mounts->pinned_pack,
                                     .rootfs_writable = (uint32_t)mounts->rootfs_writable};
     int error = 0;
     for (size_t index = 0; !error && index < mounts->host_count; ++index) {
@@ -174,6 +185,7 @@ int windows_mounts_inherit(const WindowsMounts *mounts, WindowsSnapshot *snapsho
 void windows_mounts_adopt(WindowsMounts *mounts, const WindowsMountsRecord *record) {
     *mounts = (WindowsMounts){.rootfs = (void *)(uintptr_t)record->rootfs,
                               .rootfs_upper = record->rootfs ? (void *)(uintptr_t)record->rootfs_upper : NULL,
+                              .pinned_pack = record->pinned_pack != 0,
                               .rootfs_writable = record->rootfs && record->rootfs_writable};
     mounts->host_count = record->host_count < WINDOWS_WORKER_MOUNTS ? (size_t)record->host_count : WINDOWS_WORKER_MOUNTS;
     for (size_t index = 0; index < mounts->host_count; ++index) {

@@ -1,0 +1,135 @@
+name: Live managed handoff
+on:
+  workflow_call:
+    inputs:
+      measure_bytes:
+        type: boolean
+        default: false
+      workloads:
+        type: boolean
+        default: false
+      node_return_soak:
+        type: boolean
+        default: false
+      soak:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+
+# Each job keeps its private key in its own temporary directory. Only public
+# certificates and the static fixture travel via the workflow artifact service.
+jobs:
+  linux:
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-moon-zig
+        with:
+          node: 'false'
+      - name: Check exclusive Node.js soak selection
+        if: inputs.node_return_soak && (inputs.workloads || inputs.soak || inputs.measure_bytes)
+        run: echo "Run the Node.js soak separately from other handoff suites" >&2 && exit 2
+      - name: Build both launchers and a common guest image
+        run: sh tests/matrix/live_fixture.sh "$RUNNER_TEMP/live" "${{ inputs.workloads || inputs.node_return_soak }}"
+      - name: Build the offline snapshot measurement codec
+        if: inputs.measure_bytes
+        run: |
+          out="$RUNNER_TEMP/live"
+          echo '{ global: snapshot_lz4_compress; snapshot_lz4_decompress; local: *; };' > "$out/exports.map"
+          "${ZIG:-zig}" cc -target x86_64-linux-gnu -shared -O2 -ffunction-sections -fdata-sections -fPIC \
+            -Wl,--gc-sections -Wl,--version-script="$out/exports.map" -Wl,-z,defs -Iruntime -Iruntime/host/posix \
+            runtime/core/snapshot/lazy.c -o "$out/codec.so"
+          cp tests/matrix/handoff_bytes.py "$out/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fixture-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/live/public/
+          if-no-files-found: error
+          retention-days: 1
+      - uses: ./.github/actions/live-peer
+        with:
+          artifact: client-${{ github.run_attempt }}
+      - name: Verify the private runner channel before freezing a guest
+        run: |
+          cd "$RUNNER_TEMP/live"
+          python3 public/live_handoff.py endpoint ping
+      - name: Move live writers to Windows and back
+        run: |
+          cd "$RUNNER_TEMP/live"
+          set -- test
+          if [ "$(cat public/windows-session.txt)" = 0 ]; then
+            if [ "${{ inputs.workloads }}" = true ] || [ "${{ inputs.node_return_soak }}" = true ] ||
+               [ "${{ inputs.measure_bytes }}" = true ]; then
+              echo "Development workloads and memory measurements require an interactive Windows runner" >&2
+              exit 2
+            fi
+            set -- "$@" --counter-only
+          fi
+          if [ "${{ inputs.node_return_soak }}" = true ]; then set -- "$@" --node-return-soak; fi
+          if [ "${{ inputs.workloads }}" = true ]; then set -- "$@" --workloads; fi
+          if [ "${{ inputs.soak }}" = true ]; then set -- "$@" --soak; fi
+          if [ "${{ inputs.measure_bytes }}" = true ]; then set -- "$@" --measure-bytes; fi
+          PYTHONPATH="$PWD" timeout 1100 python3 public/live_handoff.py "$@"
+      - name: Remove test identity
+        if: always()
+        run: python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[1]).unlink(missing_ok=True)' "$RUNNER_TEMP/live/key.pem"
+  windows:
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, Windows, X64, vmia]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Unpack the pinned Python runtime without an installer
+        shell: powershell
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP python.zip
+          $python = Join-Path $env:RUNNER_TEMP live-python
+          curl.exe --retry 3 -fsSL -o $archive https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip
+          if ((Get-FileHash $archive).Hash -ne '4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3') {
+            throw 'Python fixture checksum mismatch'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $python
+          $python | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Create the Windows endpoint identity
+        shell: powershell
+        run: |
+          $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP live) -Force
+          $openssl = Join-Path (Split-Path (Split-Path (Get-Command git.exe).Source)) 'usr\bin\openssl.exe'
+          python tests/matrix/live_handoff.py identity windows $work.FullName $openssl
+          (Get-Process -Id $PID).SessionId | Set-Content -NoNewline (Join-Path $work.FullName 'windows-session.txt')
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/live/windows.crt
+            ${{ runner.temp }}/live/windows-session.txt
+          if-no-files-found: error
+          retention-days: 1
+      - uses: ./.github/actions/live-peer
+        with:
+          artifact: fixture-${{ github.run_attempt }}
+      - name: Run the staging and source agents
+        shell: powershell
+        run: |
+          Set-Location (Join-Path $env:RUNNER_TEMP live)
+          python public/live_handoff.py windows
+      - name: Remove test identity
+        if: always()
+        shell: powershell
+        run: |
+          $key = Join-Path $env:RUNNER_TEMP 'live\key.pem'
+          if (Test-Path $key) { Remove-Item -LiteralPath $key }

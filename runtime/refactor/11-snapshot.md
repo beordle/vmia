@@ -352,7 +352,7 @@ u32 个数, 然后每个进程和线程一条嵌套记录：
 | GPU 驱动（`--gpu` 时 core 挂的 `/usr/lib/vmia` tmpfs 和 libglvnd、Vulkan 的 ICD 清单，`core/fs/gpu_driver.h`） | `tmpfs`（`/usr/lib/vmia`）、`gpu-driver`（清单） | 挂载名；清单无 | **随设备提供**（`KernelFsSnapshot.supplied`）：文件是运行时自己的、每次带 GPU 启动时重新做出来，不写 TMPFS 节。恢复方没有这个挂载（没有 GPU，例如原生 `vmia restore` 浏览器页面的 shell）时照样恢复，没有它；有时要同种，身份不比。进程打开着或映射着驱动的文件时拍摄拒绝："descriptor N is a file of /usr/lib/vmia, which the runtime supplies with the GPU and a snapshot does not hold"、"a mapping at 0x... is of a file of /usr/lib/vmia, ..."（用着 GL 的程序因此还拍不了；之前带 `--gpu` 的任何进程都拍不了：清单挂载没有快照钩子） |
 | overlayfs（`core/fs/overlayfs.h`） | `overlay` | 各层的种类和身份，上层在前，逗号分隔（如 `dir:/up,dir:/rootfs`） | 每层都可重新绑定时整个 overlay 可重新绑定：Linux worker 的 `ELFRUN_ROOT_UPPER` 覆盖层恢复时照样给 `ELFRUN_ROOT` 和 `ELFRUN_ROOT_UPPER`（可以是别的目录，但内容应当是拍摄时的上层，打开的文件按路径重新打开）；否则身份要相同。有一层不能保存时拍摄被拒绝并说明是哪一层：Windows `--rootfs-writable` 的 tmpfs 上层是 "the overlay's upper layer is a tmpfs, ..."；Windows 的 `--rootfs-upper DIR` 以宿主目录为上层，可以拍，也可以接 Linux 的 overlay |
 
-MOUNT 记录：string 前缀，u32 标志，string 种类，string 身份，u8：1 可重新绑定，2 随设备提供（2 是后加的，节的版本没变：只认 1 的旧构建把 2 当成可重新绑定，仍要求有这个挂载，所以拒绝而不是悄悄少一个挂载）。
+MOUNT 记录：string 前缀，u32 标志，string 种类，string 身份，u8 位标志（位 0 可重新绑定，位 1 随设备提供），u8 pack（`snapshot_read_mount`，`core/snapshot/preflight.c`）。位 1 是后加的，节的版本没变：只认位 0 的构建读到 2 或 3 时判记录损坏，拒绝恢复，而不是悄悄少一个挂载。
 
 **打开的文件。** 每个打开文件描述只写一次（多个 fd 共享同一描述时，恢复后仍共享），按种类恢复：
 

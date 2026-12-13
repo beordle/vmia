@@ -94,8 +94,9 @@ typedef struct KernelImageSource {
 
 // Starts with its index: a pointer to a KernelImageFs is the file system that kernel_indexfs_ops
 // mounts (KernelIndexFs).
-typedef struct {
+typedef struct KernelImageFs {
     KernelIndexFs index;
+    struct Instance *instance;
     KernelImageSource source;
     // The image's first part in memory, its header to pool_end: the source's bytes, or `copy`.
     const unsigned char *bytes;
@@ -111,9 +112,25 @@ typedef struct {
     int64_t host_file;
     // Optional host acceleration for a resident pack. Return 1 with its SHA-256, 0 to use core.
     int (*hash_pack)(const unsigned char *bytes, size_t size, unsigned char digest[32]);
+    int pinned; // host holds an immutable local version throughout this instance
+    size_t *page_offsets; // immutable once page_slots publishes the completed index
+    _Atomic size_t page_slots;
     int has_snapshot_identity;
     char snapshot_identity[65];
 } KernelImageFs;
+
+// One builder per image. With the identity already pinned, lookups may run
+// concurrently and return a miss until the entire index is available.
+// Match only whole file pages of an immutable root. Offset zero is never a file page.
+void kernel_imagefs_index_pages(KernelImageFs *fs);
+size_t kernel_imagefs_match_page(const KernelImageFs *fs, const void *data, size_t size);
+
+KernelImageFs *kernel_imagefs_of(const KernelFsOps *ops, void *fs);
+int kernel_imagefs_adopt(struct Instance *instance, KernelObjectId id, GuestFdResource *out);
+// A pinned regular file is saved by its pack record, even after a copy-up hides the path.
+int kernel_imagefs_description(const GuestFdResource *file, uint64_t *record, uint64_t *key);
+int kernel_imagefs_restore(struct Instance *instance, uint64_t record, const char *path, unsigned flags,
+                           uint64_t offset, GuestFdResource *out);
 
 // Checks the whole image (the format above, every offset and length in bounds) and makes `fs` the
 // file system it holds, read through `source`, which the caller keeps (and keeps working) while the

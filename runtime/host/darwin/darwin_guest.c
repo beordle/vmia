@@ -2243,6 +2243,14 @@ static int64_t fork_host(KernelTask *caller, const uint64_t args[6]) {
     if (result) return result;
     int ready[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) return -darwin_linux_errno(errno);
+    // Promotion changes process-local wrappers. Both sides must inherit the
+    // same description before the host makes a copy of the descriptor table.
+    result = kernel_files_fork_prepare(&current()->kernel_files, pid, 0);
+    if (result) {
+        close(ready[0]);
+        close(ready[1]);
+        return result;
+    }
     sigset_t previous;
     pid_t child = fork_host_child(&previous);
     if (!child) {
@@ -2270,8 +2278,7 @@ static int64_t fork_host(KernelTask *caller, const uint64_t args[6]) {
     int error = errno;
     close(ready[0]);
     result = child < 0 ? -darwin_linux_errno(error) : 0;
-    int files = 0, objects = 0;
-    if (!result) files = !(result = kernel_files_fork_prepare(&current()->kernel_files, pid, 0));
+    int objects = 0;
     if (!result) objects = !(result = kernel_objects_fork(current()->memory, pid, 0));
     if (!result) result = kernel_ptable_set_host(table, pid, child, 0);
     if (!result) result = watch_host_child(child, pid, record.identity);
@@ -2288,12 +2295,13 @@ static int64_t fork_host(KernelTask *caller, const uint64_t args[6]) {
         if (written != sizeof(byte)) result = -darwin_linux_errno(errno);
     }
     close(ready[1]);
+    if (child < 0) kernel_files_fork_prepare(&current()->kernel_files, pid, 1);
     if (child > 0 && result < 0) {
         // The child ends without running: closing `ready` ends its wait (_exit(125)).
         forget_host_pid(child);
         while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
         if (objects) kernel_objects_fork(current()->memory, pid, 1);
-        if (files) kernel_files_fork_prepare(&current()->kernel_files, pid, 1);
+        kernel_files_fork_prepare(&current()->kernel_files, pid, 1);
     }
     return result < 0 ? result : child;
 }

@@ -59,6 +59,11 @@ static int control_pair = -1;
 
 int linux_broker_control(void) { return control_pair; }
 
+void linux_broker_control_discard(void) {
+    if (control_pair >= 0) close(control_pair);
+    control_pair = -1;
+}
+
 static _Noreturn void fail(const char *message) {
     fprintf(stderr, "vmia: broker: %s: %s\n", message, strerror(errno));
     _exit(EXIT_BROKER_FAILURE);

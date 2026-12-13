@@ -13,12 +13,14 @@
 #include "host/win32/errno_map.h"
 #include "../../core/fs/kernfs.h"
 #include "core/fs/tmpfs.h"
+#include "core/fs/imagefs.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 
 #include <limits.h>
 #include <stdio.h>
+#include "core/task/clock.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -120,6 +122,13 @@ static DWORD WINAPI checkpoint_member(void *argument) {
     (void)argument;
     KernelTask task = {.process = participant->process};
     kernel_current = &task;
+    // Restorers start serially. Let them all reach READY before scanning
+    // the pack. A concurrent local cut can always send literal pages.
+    KernelImageFs *image = task.process->instance->root_image;
+    if (image && image->pinned && image->has_snapshot_identity) {
+        while (phase() == WIN_CHECKPOINT_RESTORE) Sleep(1);
+        kernel_imagefs_index_pages(image);
+    }
     for (;;) {
         if (phase() != WIN_CHECKPOINT_FREEZE) { Sleep(10); continue; }
         unsigned slot = 0;
@@ -223,6 +232,36 @@ static int members(int checking) {
     return error;
 }
 
+// All threads in the only guest process can park on the existing control
+// task. Recheck membership under the freeze before using the single-process
+// format. The control stream already frames large writes.
+static int take_local(int same_cpu, int (*emit)(void *, const void *, size_t), void *context,
+                      char *message, size_t capacity) {
+    kernel_current = &control_task;
+    InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_LOCAL);
+#ifdef VMIA_HANDOFF_PROFILE
+    long long start = host_clock_monotonic_ns();
+#endif
+    kernel_snapshot_freeze(&control_task);
+#ifdef VMIA_HANDOFF_PROFILE
+    long long frozen = host_clock_monotonic_ns();
+#endif
+    int error = members(1);
+    if (error) return kernel_snapshot_fail(message, capacity, error, "session changed during local freeze");
+    WindowsImage *image = served->image;
+    MmSpace space = windows_memory_space(&image->memory, &image->allocations);
+    KernelSnapshotSave save = capture_state(served, &space, same_cpu);
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, emit, context);
+    error = kernel_snapshot_capture(&control_task, &save, &writer);
+    snapshot_writer_release(&writer);
+    if (error) snprintf(message, capacity, "%s", save.message);
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff capture-stream %lld %lld %lld\n", start, frozen, (long long)host_clock_monotonic_ns());
+#endif
+    return error;
+}
+
 static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t), void *context, char *message,
                         size_t capacity) {
     if (phase() == WIN_CHECKPOINT_RUN) InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_IDLE);
@@ -238,6 +277,11 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
     int error = members(0);
     if (error) return kernel_snapshot_fail(message, capacity, error, "cannot enumerate the session's live workers");
     unsigned count = windows_checkpoint->count;
+    if (count == 1) {
+        if (windows_checkpoint->member[0].pid != (uint32_t)served->process->pid)
+            return kernel_snapshot_fail(message, capacity, -LINUX_EBUSY, "session owner changed");
+        return take_local(same_cpu, emit, context, message, capacity);
+    }
     LONG generation = windows_checkpoint->capture_generation;
     generation = generation > LONG_MAX - MEMBER_GENERATION_STEP ? MEMBER_GENERATION_STEP
                                                                 : generation + MEMBER_GENERATION_STEP;
@@ -272,15 +316,7 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
         if (error && return_message) kernel_snapshot_fail(message, capacity, error, "%s", return_message);
         else if (error) kernel_snapshot_fail(message, capacity, error, "cannot capture session guest %u", member->pid);
     }
-    if (!error && count == 1) {
-        const unsigned char *bytes = image[0].image.data;
-        for (size_t left = image[0].image.size; left && !error;) {
-            size_t size = left > (1u << 20) ? (1u << 20) : left;
-            error = emit(context, bytes, size);
-            left -= size;
-            bytes += size;
-        }
-    } else if (!error) {
+    if (!error) {
         SnapshotWriter writer;
         snapshot_writer_init(&writer, emit, context);
         error = snapshot_session_write(&writer, image, count);
@@ -296,6 +332,9 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
 static _Noreturn void end_process(UINT status) {
     windows_control_flush();
     windows_record_exit_usage(served->process);
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff exiting %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     ExitProcess(status);
 }
 
@@ -324,6 +363,13 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
 // ControlHost.resume
 static void resume_after_snapshot(void *host, int end) {
     (void)host;
+    if (participant && phase() == WIN_CHECKPOINT_LOCAL) {
+        if (end) end_process(0);
+        kernel_snapshot_resume(&control_task);
+        InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_IDLE);
+        kernel_current = NULL;
+        return;
+    }
     if (participant) {
         if (phase() != WIN_CHECKPOINT_FREEZE && phase() != WIN_CHECKPOINT_CAPTURE) return;
         InterlockedExchange(&windows_checkpoint->phase, end ? WIN_CHECKPOINT_EXIT : WIN_CHECKPOINT_ABORT);
@@ -444,13 +490,6 @@ static int share_description(KernelSnapshotRestore *restore, unsigned id, GuestF
     Instance *instance = restore->process->instance;
     if (*file) {
         const GuestFdResource *resource = guest_file_resource(*file);
-        KernelObjectId tmpfs;
-        int shared = kernel_tmpfs_share_file(resource, NULL, 0, &tmpfs);
-        if (shared < 0) return shared;
-        if (shared) {
-            saved->status = tmpfs;
-            return 0;
-        }
         WindowsFileRecord record;
         int result = windows_file_snapshot_export(instance, resource, &record);
         if (result <= 0) return result;
@@ -471,12 +510,6 @@ static int share_description(KernelSnapshotRestore *restore, unsigned id, GuestF
         WindowsFileRecord record = *saved;
         record.handle = (uint64_t)handle;
         error = windows_file_snapshot_import(instance, &record, restore->block, &resource);
-    } else if (kernel_object_valid(saved->status)) {
-        KernelObjects *objects = instance->objects;
-        error = kernel_object_hold(objects, saved->status, objects->processes->self, 0);
-        if (error) return error;
-        error = kernel_tmpfs_adopt_description(instance, saved->status, NULL, &resource);
-        if (error) kernel_object_put(objects, saved->status);
     } else {
         return 0;
     }
@@ -676,7 +709,7 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
             .open_base_source = snapshot_http_open_base_source,
             .extra_section = win32_extra_section_cb,
             .extra_section_ctx = &dev_inbox,
-            .lazy = lazy, .source_base = m_offset};
+            .lazy = lazy, .prefault_threads = !restore_url, .source_base = m_offset};
         int error = 0;
         if (grouped && index) {
             KernelProcessTable *table = kernel_process_table(process->process);

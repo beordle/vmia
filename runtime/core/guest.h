@@ -23,6 +23,7 @@ enum {
     GUEST_NO_ACCESS = 1024,    // a reservation whose maximum protection is none
     GUEST_NO_EXEC = 2048,      // a mapped view whose maximum protection excludes execute
     GUEST_MAY_NOT_SHIFT = 12,   // shifted GUEST_READ/WRITE/EXEC that mprotect cannot add
+    GUEST_IMAGE_COPY = 32768,   // shared, immutable image bytes with no external backing to reopen
 };
 
 // Guest file identity and byte position at the start of a VMA. Independent of the

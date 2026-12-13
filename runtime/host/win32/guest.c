@@ -1008,7 +1008,7 @@ static void end_alone_process(WorkerProcess *self) {
 static int join_instance(WorkerProcess *self, void *section, const char *broker, int32_t pid) {
     const WindowsInstanceMember member = {
         .process = &self->process, .memory = &self->image.memory, .futex = &self->futex,
-        .futex_words = &self->futex_words, .mounts = &worker.mounts};
+        .futex_words = &self->futex_words, .mounts = &worker.mounts, .files = &self->kernel_files};
     int error = windows_instance_open(&worker.instance, section, broker, &member, &kernel_block_hooks);
     if (error) return error;
     KernelTask *task = &self->main_thread.guest.task;
@@ -1693,7 +1693,7 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
     // The process table comes from the snapshot: the process keeps its pid, its threads their tids.
     const WindowsInstanceMember member = {
         .process = &self->process, .memory = &self->image.memory, .futex = &self->futex,
-        .futex_words = &self->futex_words, .mounts = &worker.mounts};
+        .futex_words = &self->futex_words, .mounts = &worker.mounts, .files = &self->kernel_files};
     if (windows_instance_open(&worker.instance, options->instance, options->broker, &member, &kernel_block_hooks))
         return reject("cannot set up the process's instance");
     // A snapshot keeps no published ports: the restore publishes what its command line names.

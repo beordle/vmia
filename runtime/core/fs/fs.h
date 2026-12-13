@@ -41,7 +41,12 @@ void kernel_opened_release(KernelOpened *opened);
 
 // What a mounted file system is, for a restore to check that the process it continues finds the
 // same one there (KernelFsOps.snapshot, core/snapshot/snapshot.h).
+typedef enum {
+    KERNEL_PACK_NONE, KERNEL_PACK_INDEX, KERNEL_PACK_SHA256, KERNEL_PACK_PINNED_SHA256
+} KernelPackProof;
+
 typedef struct {
+    KernelPackProof pack; // single image, optionally under the private tmpfs root
     char kind[32];                  // "dir", "procfs", "tmpfs", ...
     char identity[KERNEL_PATH_MAX]; // what tells two of its kind apart, or ""
     // The identity is where it came from, not what it must be: the restore may bind any file

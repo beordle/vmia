@@ -47,6 +47,7 @@ int darwin_abi_errno(int error) {
     case LINUX_ENAMETOOLONG: return 63;
     case LINUX_ESTALE: return 70;
     case LINUX_ETIMEDOUT: return 60;
+    case LINUX_EOWNERDEAD: return 105;
     case LINUX_ENODATA: return 93; // ENOATTR
     default: return error > 0 && error <= LINUX_ERANGE ? error : 5;
     }
@@ -11142,6 +11143,25 @@ static int64_t darwin_cond_signal(KernelTask *task, const uint64_t args[8], int 
     return updatebits;
 }
 
+static int darwin_ulock_owner_error(KernelTask *task, uint64_t address, uint32_t expected) {
+    if (!expected) return 0;
+    uint32_t word;
+    if (guest_copy_in(task->process->memory, address, &word, sizeof(word))) return -LINUX_EFAULT;
+    if (word != expected) return 0;
+    // The low two bits of an unfair-lock word are user-space flags. Mach port
+    // names use both bits, so reconstruct the owner with | 3 as XNU does.
+    uint32_t owner = word | 3u;
+    if (owner == UINT32_MAX) return -LINUX_ESRCH;
+    if (owner == DARWIN_THREAD_SELF) {
+        // The initial thread's reserved name is materialized as a port only
+        // when mach_thread_self or task_threads first asks for a send right.
+        for (KernelTask *thread = task->process->tasks; thread; thread = thread->next_task)
+            if (thread->tid == task->process->pid && !thread->exiting) return 0;
+    }
+    DarwinPort *port = darwin_port(&task->process->darwin, owner);
+    return !port || port->kind != DARWIN_PORT_THREAD ? -LINUX_EOWNERDEAD : 0;
+}
+
 static int64_t darwin_ulock(KernelTask *task, const DarwinHost *darwin,
                             int64_t number, const uint64_t args[8]) {
     const unsigned operation = (uint32_t)args[0], opcode = operation & 255u;
@@ -11155,6 +11175,10 @@ static int64_t darwin_ulock(KernelTask *task, const DarwinHost *darwin,
         int64_t result = kernel_darwin_linux_syscall(task, &call).value;
         return result == 0 ? -LINUX_ENOENT : (result < 0 ? result : 0);
     }
+    if (opcode == 2) {
+        int error = darwin_ulock_owner_error(task, args[1], (uint32_t)args[2]);
+        if (error) return error;
+    }
     if (args[3]) {
         if (!darwin->futex_wait_until) return -LINUX_EOPNOTSUPP;
         uint64_t timeout = number == 515 ? (uint64_t)(uint32_t)args[3] * 1000 : args[3];
@@ -11166,6 +11190,21 @@ static int64_t darwin_ulock(KernelTask *task, const DarwinHost *darwin,
                                              (uint32_t)kernel_gettid(task));
         kernel_darwin_wait_lock(task, darwin);
         return result == -LINUX_EAGAIN ? 0 : result;
+    }
+    if (opcode == 2 && darwin->futex_wait_until) {
+        // A dead owner cannot issue ulock_wake. Recheck periodically so waiters that
+        // were already asleep when its thread exited do not remain blocked forever.
+        for (;;) {
+            int64_t until = kernel_clock_monotonic_ns() + 1000000000;
+            KernelTimespec deadline = {.sec = until / 1000000000, .nsec = until % 1000000000};
+            kernel_darwin_wait_unlock(task, darwin);
+            int result = darwin->futex_wait_until(task->process->memory, args[1], (uint32_t)args[2],
+                                                 &deadline, (uint32_t)kernel_gettid(task));
+            kernel_darwin_wait_lock(task, darwin);
+            if (result != -LINUX_ETIMEDOUT) return result == -LINUX_EAGAIN ? 0 : result;
+            int error = darwin_ulock_owner_error(task, args[1], (uint32_t)args[2]);
+            if (error) return error;
+        }
     }
     call.args[1] |= KERNEL_FUTEX_WAIT;
     call.args[2] = (uint32_t)args[2];

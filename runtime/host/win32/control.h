@@ -52,6 +52,9 @@ int windows_control_hand_pipe(HANDLE *take, HANDLE *give);
 // must stay. `stop` ends the instance; the rest goes to `worker`, a handle of that process, down
 // `give`. 0, or -1 when the thread cannot start.
 int windows_control_serve(WindowsControlName *taken, HANDLE worker, HANDLE give, void (*stop)(void));
+// Stop the listener after the first worker exits, before releasing its pipe.
+// Returns -1 if a synchronous accept did not stop within five seconds.
+int windows_control_quiesce(WindowsControlName *taken);
 
 // In the worker, for ControlHost.exec: what starts the worker of vmia exec's guest process `pid`,
 // whose pid is reserved, from `request` (ControlExec's bytes), with `streams` (inheritable; NULL for

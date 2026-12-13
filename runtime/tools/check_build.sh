@@ -281,6 +281,7 @@ runtime/host/nommu/paged_space.*    V
 runtime/engine/*                    CLR
 runtime/host/linux/leak_check.*     ALK
 runtime/host/common/offline_net.*   ABEGLRVH
+runtime/host/common/handoff.h       ABEGLRW
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/hv_aarch64*      BGI
@@ -369,6 +370,13 @@ tests/linux/*                       LK
 tests/leak/*                        K
 tests/net/*                         LN
 examples/coding-agent/*             L
+tests/matrix/managed_handoff.py     L
+tests/matrix/handoff_soak.py        L
+tests/matrix/handoff_bytes.py       L
+tests/matrix/crash_after_commit.py  L
+tests/matrix/live_*                L
+tests/matrix/counter*               L
+runtime/tools/handoff.py            L
 tests/migrate/hosts.sh              L
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
@@ -787,6 +795,15 @@ check_L() {
         elif ! python3 "$runtime/../examples/coding-agent/run.py" all --vmia "$out/L/vmia" >"$out/L.agent.log" 2>&1; then
             sed 's/^/    /' "$out/L.agent.log" | tail -n 40
             fail L "coding agent checkpoint and TCP post-copy"
+        elif ! { mkdir -p "$out/L/managed/usr/bin" &&
+                 "$zig" cc -target x86_64-linux-musl -O2 -fPIE -static -pie -Wl,-z,max-page-size=4096 \
+                     "$runtime/../tests/matrix/counter.c" -o "$out/L/managed/usr/bin/counter" &&
+                 python3 "$runtime/tools/pack_rootfs.py" "$out/L/managed" "$out/L/managed.pack" &&
+                 python3 "$runtime/../tests/matrix/managed_handoff.py" "$out/L/vmia" "$out/L/managed.pack" &&
+                 python3 "$runtime/../tests/matrix/handoff_soak.py" "$out/L/vmia" "$out/L/managed.pack" --rounds 2; } \
+                 >"$out/L.managed.log" 2>&1; then
+            tail -n 40 "$out/L.managed.log"
+            fail L "managed snapshot handoff"
         elif [ -z "${VMIA_TEST_ROOTFS:-}" ]; then
             echo "    vdebug: skipped (no VMIA_TEST_ROOTFS)"
             pass L

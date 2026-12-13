@@ -97,6 +97,8 @@ int worker_start_encode(const WorkerStart *start, char **data, size_t *size) {
     }
     pair(&out, "allow-setuid", start->allow_setuid ? "1" : NULL);
     pair(&out, "restore", start->restore ? "1" : NULL);
+    pair(&out, "pinned-pack", start->pinned_pack ? "1" : NULL);
+    pair(&out, "standby", start->standby ? "1" : NULL);
     pair(&out, "restore-lazy", start->restore_lazy ? "1" : NULL);
     pair(&out, "ready", start->ready ? "1" : NULL);
     pair(&out, "gpu", start->gpu == RUN_GPU_ON ? "1" : start->gpu == RUN_GPU_OFF ? "0" : NULL);
@@ -180,6 +182,8 @@ int worker_start_decode(const char *data, size_t size, WorkerStart *start) {
             else start->restore_member_pid = (uint32_t)v;
         } else if (!strcmp(key, "allow-setuid")) error = flag(&start->allow_setuid, value);
         else if (!strcmp(key, "restore")) error = flag(&start->restore, value);
+        else if (!strcmp(key, "pinned-pack")) error = flag(&start->pinned_pack, value);
+        else if (!strcmp(key, "standby")) error = flag(&start->standby, value);
         else if (!strcmp(key, "restore-lazy")) error = flag(&start->restore_lazy, value);
         else if (!strcmp(key, "ready")) error = flag(&start->ready, value);
         else if (!strcmp(key, "gpu")) {

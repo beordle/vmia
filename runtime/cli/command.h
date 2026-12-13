@@ -17,6 +17,7 @@ typedef enum {
     VMIA_STOP,
     VMIA_RM,
     VMIA_SNAPSHOT, // a running instance into a file
+    VMIA_PREFLIGHT, // inspect local snapshot mounts without restoring
     VMIA_RESTORE,  // an instance from a snapshot
     VMIA_COMPILE,  // an executable that carries a root file system or a snapshot
     VMIA_IMAGES,
@@ -48,7 +49,7 @@ typedef struct {
     // the host's own CPU has no other).
     // compile: the executable to write.
     const char *output;
-    bool exit_after;
+    bool exit_after, hold, defer_sync;
     bool same_cpu;
 
     // compile: the executable to start from (NULL for the running one), and what it is to carry.

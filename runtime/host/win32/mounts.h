@@ -41,7 +41,8 @@ typedef struct {
     // The sources: handles that belong to the mounts, NULL when absent.
     void *rootfs;
     const char *rootfs_url; // optional http(s):// URL for remote ELFROOT3 rootfs pack
-    int rootfs_writable;
+    int rootfs_writable, pinned_pack;
+    char pack_hash[65];
     void *rootfs_upper; // the overlay's upper layer in place of a tmpfs, or NULL
     WindowsHostMount host[WINDOWS_WORKER_MOUNTS];
     size_t host_count;
@@ -66,7 +67,7 @@ const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWork
 // The process has joined `instance`: its tmpfs mounts become the instance's, which every process of
 // it shares (kernel_mount_table_join), and its host directories' FIFO markers the instance's FIFOs.
 // 0 or a negative Linux errno.
-int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance);
+int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance, KernelFiles *files);
 
 // Initializes `files` over `table` and mounts every source on it. The kernel's file systems show
 // `memory` and `table`, and the process with `get_pid` and `get_ppid`. NULL, or what failed.
@@ -84,7 +85,7 @@ typedef struct {
         char path[WINDOWS_MOUNTS_PATH];
         uint32_t read_only, immutable;
     } host[WINDOWS_WORKER_MOUNTS];
-    uint32_t rootfs_writable;
+    uint32_t rootfs_writable, pinned_pack;
 } WindowsMountsRecord;
 
 // Fills `record` and lists the sources' handles in `snapshot` for a fork child. 0 or a negative

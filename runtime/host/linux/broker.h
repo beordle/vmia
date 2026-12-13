@@ -51,6 +51,8 @@ void linux_broker_first_stopped(void);
 // In the instance's first process: the descriptor it takes the control channel's commands at
 // (posix_control_take), or -1 when the instance has no name or the broker is in-process.
 int linux_broker_control(void);
+// A restored peer is not the named first process; drop the control socket it inherited at fork.
+void linux_broker_control_discard(void);
 
 // Arms this member's watch of the broker: the process ends (SIGKILL) when the broker does. The
 // host kernel sends the signal as the watch pipe's last write end closes, through the member's own

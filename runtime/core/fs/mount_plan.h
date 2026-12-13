@@ -51,6 +51,7 @@ typedef struct {
     KernelFsLayer root;
     unsigned root_flags;  // KERNEL_MOUNT_READ_ONLY; with an upper layer the root is writable
     int root_is_host;     // `root` is a host directory, which holds its own /tmp
+    int defer_page_index; // host builds the optional snapshot index after restore
     KernelMountUpper upper;
     KernelFsLayer upper_dir;
     KernelTreeOpen overlay_open_tree;
@@ -69,6 +70,7 @@ typedef struct {
 
 // What core keeps of a process's mount table.
 typedef struct {
+    struct KernelImageFs *root_image;
     KernelBuiltinMounts vfs;
     KernelGpuDriverMount gpu_driver;
     KernelOverlayFs overlay;
@@ -94,6 +96,6 @@ typedef struct {
 const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountPlan *plan, KernelFiles *files,
                                      const KernelMountProcess *process, struct Instance *instance);
 // The process joined `instance` after the table was built. 0 or a negative Linux errno.
-int kernel_mount_table_join(KernelMountTable *table, struct Instance *instance);
+int kernel_mount_table_join(KernelMountTable *table, struct Instance *instance, KernelFiles *files);
 
 #endif

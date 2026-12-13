@@ -566,6 +566,35 @@ static int remote_read(void *context, uint64_t offset, void *out, size_t length)
     return 0;
 }
 
+static void test_pinned_pages(void) {
+    char bytes[8193];
+    memset(bytes, 'a', sizeof(bytes) - 1);
+    bytes[8192] = 0;
+    bytes[8191] = 'b'; // same sampled hash, different page
+    const Item items[] = {{"/guest", T_REG | 0755, bytes}};
+    size_t size;
+    unsigned char *image = build(3, items, 1, &size);
+    KernelImageFs fs;
+    CHECK_EQ(kernel_imagefs_init(&fs, image, size), 0);
+    kernel_imagefs_index_pages(&fs);
+    CHECK_EQ(kernel_imagefs_match_page(&fs, bytes, 4096), 0);
+    CHECK(!fs.has_snapshot_identity);
+    fs.pinned = 1;
+    kernel_imagefs_index_pages(&fs);
+    CHECK(fs.has_snapshot_identity && strlen(fs.snapshot_identity) == 64);
+    CHECK_EQ(kernel_imagefs_match_page(&fs, bytes, 4096), size - 8192);
+    CHECK_EQ(kernel_imagefs_match_page(&fs, bytes + 4096, 4096), size - 4096);
+    size_t slots = atomic_exchange(&fs.page_slots, 0); // builder has not published yet
+    CHECK_EQ(kernel_imagefs_match_page(&fs, bytes, 4096), 0);
+    atomic_store(&fs.page_slots, slots);
+    CHECK_EQ(kernel_imagefs_match_page(&fs, bytes, 4096), size - 8192);
+    bytes[4095] = 'c';
+    CHECK_EQ(kernel_imagefs_match_page(&fs, bytes, 4096), 0);
+    CHECK_EQ(kernel_imagefs_match_page(&fs, bytes, 4095), 0);
+    kernel_imagefs_destroy(&fs);
+    free(image);
+}
+
 static void test_source(void) {
     size_t size;
     unsigned char *image = build(2, tree, TREE, &size);
@@ -631,6 +660,7 @@ int main(void) {
     test_malformed();
     test_flips();
     test_source();
+    test_pinned_pages();
     free(image);
     return check_result();
 }

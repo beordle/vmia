@@ -99,6 +99,13 @@ def smoke(package, target, version_line, work):
     if target == "linux-x86_64":
         subprocess.run([sys.executable, ROOT / "examples/coding-agent/run.py", "all", "--vmia", vmia],
                        check=True, timeout=300)
+    pack = work / "counter.pack"
+    subprocess.run([sys.executable, ROOT / "runtime/tools/pack_rootfs.py", guest_root, pack], check=True, timeout=30)
+    for extra in ([], ["--fork"]):
+        subprocess.run([sys.executable, ROOT / "tests/matrix/counter_migrate.py", "local", "--handoff",
+                        *extra, vmia, pack, "shadow", "shadow"], check=True, timeout=90)
+    subprocess.run([sys.executable, ROOT / "tests/matrix/managed_handoff.py", vmia, pack],
+                   check=True, timeout=120)
 
 
 def main():
