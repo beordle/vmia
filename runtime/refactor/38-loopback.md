@@ -203,6 +203,26 @@ macOS 的"宿主原生地址"特例（`native_loopback_instance`、`kernel_udp_n
     `MSG_DONTWAIT`/`SO_RCVTIMEO`/`SO_RCVLOWAT`。宿主相关的值（`wmem_max` 的上限、连上后的 MSS）测试只查
     规则，不查数。本机容器没有 IPv6，`::1` 的一半两边都跳过（`tcp6 skipped`），没有验证；worker 上
     `socket(AF_INET6)` 仍要宿主 socket，宿主没有 IPv6 时 `EAFNOSUPPORT`（步骤 e 之后不再需要）。
+  - 本机那一遍（`net-inet-local-host`）和宿主上所有别的程序共用回环，CI 的机器很忙时也必须每次一样：
+    - 不按时间等。每项检查等它要的事件本身，不设时限（挂住时 `run.sh` 报 hung）：数据到了（`poll`
+      的 `POLLIN`/`POLLPRI`/`POLLRDHUP`）、复位到了（`events` 为 0 的 `poll` 只等 `POLLERR`/`POLLHUP`）、
+      信号到了（`sigsuspend`，`SIGIO`）、对方进程睡在它要做的调用里（`/proc/PID/stat` 的 `S`，
+      `MSG_WAITALL`、epoll、UDP 的跨进程项）、两件事要分两次到达时用管道排序、`LAST_ACK` 收到最后
+      的确认（`TCP_INFO` 的 `TCP_CLOSE`）。UDP 的 `SO_RCVBUF` 一项把发送钉在一个 CPU 上，再发一个
+      数据报给另一个 socket：回环在发送的 CPU 上按序交付（lo 没有 RPS），它到了，前 100 个都已收下或丢掉。
+    - 要求端口空着的检查（`TIME_WAIT`、复位不留名字、`bind-conflicts`、拒绝连接、UDP 的
+      `ECONNREFUSED`、`IPV6_V6ONLY`）用测试自己占着的端口（`hold_port`）：通配地址（IPv6 上双栈）带
+      `SO_REUSEADDR` 绑端口 0，TCP 的这个选择只给谁都没占的端口；关掉它之前，同一端口另绑一个带
+      `SO_REUSEADDR`、不监听的 socket 占着：在测试自己的地址上（TCP 连接被拒；UDP 的占位者连到别处，
+      只收那里来的，数据报照样 `ECONNREFUSED`；别人都绑不上），或在
+      127.0.73.73 上（测试自己的地址留给不带 `SO_REUSEADDR` 的绑定；别的程序的通配绑定和 `connect`
+      选的端口都避开它）。原来的客户端端口是 `connect` 选的，Linux 让它和别的连接共用，别的程序随时
+      占着它，`bind` 就 `EADDRINUSE`（CI 上 `time-wait` 的失败）。
+    - 子进程从 0 数自己的失败（`fork_child`），它失败的行带 `child`。原来子进程继承父进程的计数，
+      父进程有一项失败之后每个子进程都以 1 退出，只看得到父进程 `waitpid` 那一行。
+    - 剩下的：别的程序明确绑测试的地址（127.0.0.1、`::1`）端口 0，恰好在占位者之外、测试关掉自己的
+      socket 和下一次 `bind` 之间的几微秒里选中那个端口；别的程序往测试的 UDP 端口发数据报。这两样
+      测试防不住。本机容器没有 IPv6，这些改动的 `::1` 一半没有跑过（只按 Linux 的绑定规则推过）。
   - 测量（Linux worker，4 核 Intel Xeon 2.30GHz，`inet_local bulk 4096`：两个进程间 4 GiB，每次 128 KiB，
     原生、宿主回环 socket（改前的默认）、借 AF_UNIX（改前带开关）、本步交替各 5 次，取中位数）：原生
     2528 MiB/s；宿主回环 2228 MiB/s，原生的 0.88；借 AF_UNIX 2720 MiB/s，1.08；本步 3345 MiB/s，1.32

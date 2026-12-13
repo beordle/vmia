@@ -19,6 +19,11 @@
 //                          the time (for the throughput measurement, refactor/38-loopback.md)
 //   inet_local pingpong N  N round trips of a 64-byte UDP datagram between two processes; prints
 //                          the time (the UDP measurement, the same section)
+//
+// Natively it shares the host's loopback with every other program there, at any load, so no check
+// waits for a time and hopes: each waits for the event it needs (readiness, a signal, the other
+// process asleep in its call, a connection's state), without a time limit (run.sh reports a hang).
+// A check that needs a port nobody else holds takes one the test owns (hold_port).
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -27,6 +32,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -41,15 +47,71 @@
 #include <unistd.h>
 
 static int failures;
+static const char *who = ""; // "child ": a forked child's CHECK says so
 
 #define CHECK(condition)                                                                           \
     do {                                                                                           \
         if (!(condition)) {                                                                        \
-            printf("FAIL %s:%d: %s (errno %d)\n", __FILE__, __LINE__, #condition, errno);          \
+            printf("FAIL %s%s:%d: %s (errno %d)\n", who, __FILE__, __LINE__, #condition, errno);   \
             fflush(stdout);                                                                        \
             failures++;                                                                            \
         }                                                                                          \
     } while (0)
+
+// fork for a test's child: it counts its own failures (its exit status is them, not its parent's
+// before the fork) and prints its failing lines as a child's.
+static pid_t fork_child(void) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) failures = 0, who = "child ";
+    return pid;
+}
+
+// Waits without a time limit until `fd` has one of `events`, or an error or a hang-up (which poll
+// reports always: events 0 waits for those alone). A signal's handler may run meanwhile. Returns
+// what poll said.
+static short wait_for(int fd, short events) {
+    struct pollfd entry = {.fd = fd, .events = events};
+    for (;;) {
+        int ready = poll(&entry, 1, -1);
+        if (ready == 1) return entry.revents;
+        if (ready == -1 && errno == EINTR) continue;
+        printf("FAIL %s%s:%d: poll (errno %d)\n", who, __FILE__, __LINE__, errno);
+        failures++;
+        return 0;
+    }
+}
+
+// Waits until process `pid` sleeps (S in /proc/PID/stat): it is blocked in the call it was about
+// to make, so what comes next reaches it there.
+static void wait_asleep(pid_t pid) {
+    char path[64], text[512];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    for (;;) {
+        int fd = open(path, O_RDONLY);
+        ssize_t got = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1;
+        if (fd >= 0) close(fd);
+        if (got <= 0) {
+            printf("FAIL %s%s:%d: no %s (errno %d)\n", who, __FILE__, __LINE__, path, errno);
+            failures++;
+            return;
+        }
+        text[got] = 0;
+        char *end = strrchr(text, ')');
+        if (end && end[1] == ' ' && end[2] == 'S') return;
+        sched_yield();
+    }
+}
+
+// Waits until the handler of `signal_number` has counted past `seen`: the signal is the event.
+static void wait_signal(volatile sig_atomic_t *count, int seen, int signal_number) {
+    sigset_t block, old;
+    sigemptyset(&block);
+    sigaddset(&block, signal_number);
+    sigprocmask(SIG_BLOCK, &block, &old);
+    while (*count <= seen) sigsuspend(&old);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+}
 
 typedef struct {
     struct sockaddr_storage storage;
@@ -76,12 +138,34 @@ static Address address_of(int port) {
     return address;
 }
 
+// IPv4 at `host` (host order).
+static Address ipv4_address(uint32_t host, int port) {
+    Address address = {0};
+    struct sockaddr_in *in = (struct sockaddr_in *)&address.storage;
+    in->sin_family = AF_INET;
+    in->sin_port = htons((uint16_t)port);
+    in->sin_addr.s_addr = htonl(host);
+    address.length = sizeof(*in);
+    return address;
+}
+
+// A loopback address no other program uses, where a holder (hold_port) leaves the test's address
+// free: 127.0.73.73.
+static Address elsewhere(void) { return ipv4_address(0x7f004949, 0); }
+
+static void set_port(Address *address, int port) {
+    if (address->storage.ss_family == AF_INET6) ((struct sockaddr_in6 *)&address->storage)->sin6_port = htons((uint16_t)port);
+    else ((struct sockaddr_in *)&address->storage)->sin_port = htons((uint16_t)port);
+}
+
 static int port_of(const struct sockaddr_storage *storage) {
     return ntohs(storage->ss_family == AF_INET6 ? ((const struct sockaddr_in6 *)storage)->sin6_port
                                                 : ((const struct sockaddr_in *)storage)->sin_port);
 }
 
 static int tcp(void) { return socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0); }
+
+static short poll_events(int fd, short events);
 
 // A listener on the loopback address at a port the system picks; *port is it.
 static int listener(int backlog, int *port) {
@@ -116,17 +200,55 @@ static void names_match(int client, int server) {
     CHECK(la == lb && !memcmp(&a, &b, la));
 }
 
-static int unused_port(void) {
-    int port, fd = listener(1, &port);
-    close(fd);
+// A port of `type` that the test owns, its socket at `at` (the port is set) returned to hold it:
+// bound with SO_REUSEADDR and not listening, it closes when the test is done with the port.
+//
+// The port is the system's pick for a wildcard bind (dual-stack on IPv6) with SO_REUSEADDR, which
+// for TCP is one no socket on the host has (the pick does not share), for UDP one no socket has
+// without SO_REUSEADDR. The holder is bound before the wildcard closes: the wildcard binds of
+// other programs, and the ports their connects pick (not one bound by bind), stay off the port.
+// At the test's own address (address_of) a TCP connect there is refused and nobody else binds
+// there; at elsewhere(), the test's address is free for the test to bind without SO_REUSEADDR.
+static int hold_port(int type, Address at, int *port) {
+    int one = 1, zero = 0;
+    int pick = socket(ipv6 ? AF_INET6 : AF_INET, type, 0);
+    CHECK(pick >= 0 && setsockopt(pick, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+    if (ipv6) CHECK(setsockopt(pick, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero)) == 0);
+    struct sockaddr_storage any = {0};
+    socklen_t length = ipv6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+    any.ss_family = ipv6 ? AF_INET6 : AF_INET;
+    CHECK(bind(pick, (struct sockaddr *)&any, length) == 0);
+    length = sizeof(any);
+    CHECK(getsockname(pick, (struct sockaddr *)&any, &length) == 0);
+    *port = port_of(&any);
+    int holder = socket(at.storage.ss_family, type, 0);
+    CHECK(holder >= 0 && setsockopt(holder, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+    set_port(&at, *port);
+    CHECK(bind(holder, (struct sockaddr *)&at.storage, at.length) == 0);
+    close(pick);
+    return holder;
+}
+
+// A port of `type` at the test's address that refuses what comes, and nobody else may take: the
+// holder's. For TCP it does not listen; for UDP it is connected elsewhere, so it takes datagrams
+// from there alone.
+static int refusing_port(int type, int *holder) {
+    int port;
+    *holder = hold_port(type, address_of(0), &port);
+    if (type == SOCK_DGRAM) {
+        Address there = elsewhere();
+        set_port(&there, 9);
+        CHECK(connect(*holder, (struct sockaddr *)&there.storage, there.length) == 0);
+    }
     return port;
 }
 
 static void test_refuse(void) {
-    int fd = tcp();
-    Address address = address_of(unused_port());
+    int fd = tcp(), holder;
+    Address address = address_of(refusing_port(SOCK_STREAM, &holder));
     CHECK(connect(fd, (struct sockaddr *)&address.storage, address.length) == -1 && errno == ECONNREFUSED);
     close(fd);
+    close(holder);
 }
 
 static void test_accept_and_names(void) {
@@ -158,6 +280,7 @@ typedef struct {
     int fd;
     size_t bytes;
     uint32_t sum;
+    int done; // set (atomically) once every byte is written
 } Stream;
 
 static void *send_stream(void *argument) {
@@ -174,6 +297,7 @@ static void *send_stream(void *argument) {
         sent += (size_t)written;
     }
     stream->sum = sum;
+    __atomic_store_n(&stream->done, 1, __ATOMIC_RELEASE);
     shutdown(stream->fd, SHUT_WR);
     return NULL;
 }
@@ -199,7 +323,9 @@ static void test_data_threads(void) {
     Stream stream = {.fd = client, .bytes = 8u << 20};
     pthread_t thread;
     CHECK(pthread_create(&thread, NULL, send_stream, &stream) == 0);
-    usleep(100000); // let the sender meet backpressure first
+    // Let the sender meet backpressure first: its socket full, or (with buffers grown to hold it
+    // all) every byte written.
+    while (!__atomic_load_n(&stream.done, __ATOMIC_ACQUIRE) && (poll_events(client, POLLOUT) & POLLOUT)) sched_yield();
     size_t bytes;
     uint32_t sum = receive_stream(accepted, &bytes);
     pthread_join(thread, NULL);
@@ -217,7 +343,7 @@ static void test_data_threads(void) {
 
 static void test_data_processes(void) {
     int port, server = listener(4, &port);
-    pid_t child = fork();
+    pid_t child = fork_child();
     if (!child) {
         close(server);
         Stream stream = {.fd = connect_to(port), .bytes = 3u << 20};
@@ -252,14 +378,14 @@ static void test_peek_waitall_fionread(void) {
     int client = connect_to(port);
     int accepted = accept(server, NULL, NULL);
     CHECK(write(client, "hello", 5) == 5);
-    usleep(20000);
+    wait_for(accepted, POLLIN);
     int queued = -1;
     CHECK(ioctl(accepted, FIONREAD, &queued) == 0 && queued == 5);
     char buffer[16] = {0};
     CHECK(recv(accepted, buffer, sizeof(buffer), MSG_PEEK) == 5 && !memcmp(buffer, "hello", 5));
-    pid_t child = fork();
+    pid_t child = fork_child();
     if (!child) {
-        usleep(50000);
+        wait_asleep(getppid()); // in its MSG_WAITALL, with "hello" read
         CHECK(write(client, " world", 6) == 6);
         _exit(failures ? 1 : 0);
     }
@@ -277,7 +403,7 @@ static void test_reset(void) {
     int client = connect_to(port);
     int accepted = accept(server, NULL, NULL);
     CHECK(write(client, "unread", 6) == 6);
-    usleep(20000);
+    wait_for(accepted, POLLIN);
     close(accepted); // with unread data: a reset
     char buffer[8];
     CHECK(read(client, buffer, sizeof(buffer)) == -1 && errno == ECONNRESET);
@@ -287,10 +413,12 @@ static void test_reset(void) {
     accepted = accept(server, NULL, NULL);
     close(accepted);
     CHECK(read(client, buffer, sizeof(buffer)) == 0);
+    // The first send may go (the peer answers it with a reset); once the reset came, sends fail.
     int pipe_seen = 0;
-    for (int attempt = 0; attempt < 4 && !pipe_seen; ++attempt) {
-        if (send(client, "x", 1, MSG_NOSIGNAL) == -1) pipe_seen = errno == EPIPE || errno == ECONNRESET;
-        usleep(10000);
+    if (send(client, "x", 1, MSG_NOSIGNAL) == -1) pipe_seen = errno == EPIPE || errno == ECONNRESET;
+    else {
+        wait_for(client, 0);
+        pipe_seen = send(client, "x", 1, MSG_NOSIGNAL) == -1 && (errno == EPIPE || errno == ECONNRESET);
     }
     CHECK(pipe_seen);
     close(client);
@@ -302,7 +430,6 @@ static void test_closed_before_accept(void) {
     int client = connect_to(port);
     CHECK(write(client, "x", 1) == 1);
     close(client);
-    usleep(20000);
     int accepted = accept(server, NULL, NULL);
     CHECK(accepted >= 0);
     char buffer[4];
@@ -321,24 +448,33 @@ static void test_epoll(void) {
     CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, server, &event) == 0);
     CHECK(epoll_wait(ep, out, 4, 0) == 0);
     int client = connect_to(port);
-    CHECK(epoll_wait(ep, out, 4, 1000) == 1 && out[0].data.fd == server);
+    CHECK(epoll_wait(ep, out, 4, -1) == 1 && out[0].data.fd == server);
     int accepted = accept4(server, NULL, NULL, SOCK_NONBLOCK);
     CHECK(accepted >= 0);
     char buffer[8];
     CHECK(read(accepted, buffer, sizeof(buffer)) == -1 && errno == EAGAIN);
     event = (struct epoll_event){.events = EPOLLIN | EPOLLRDHUP | EPOLLET, .data.fd = accepted};
     CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, accepted, &event) == 0);
-    pid_t child = fork();
+    // The bytes and the end come as two edges: the child shuts down once the parent read the bytes.
+    int ordered[2];
+    CHECK(pipe(ordered) == 0);
+    pid_t child = fork_child();
     if (!child) {
-        usleep(50000);
+        close(ordered[1]);
+        wait_asleep(getppid()); // in epoll_wait
         CHECK(write(client, "hi", 2) == 2);
-        usleep(50000);
+        char byte;
+        CHECK(read(ordered[0], &byte, 1) == 1);
+        wait_asleep(getppid()); // in the next epoll_wait
         shutdown(client, SHUT_WR);
         _exit(failures ? 1 : 0);
     }
-    CHECK(epoll_wait(ep, out, 4, 2000) == 1 && out[0].data.fd == accepted && (out[0].events & EPOLLIN));
+    close(ordered[0]);
+    CHECK(epoll_wait(ep, out, 4, -1) == 1 && out[0].data.fd == accepted && (out[0].events & EPOLLIN));
     CHECK(read(accepted, buffer, sizeof(buffer)) == 2);
-    CHECK(epoll_wait(ep, out, 4, 2000) == 1 && (out[0].events & EPOLLRDHUP));
+    CHECK(write(ordered[1], "r", 1) == 1);
+    close(ordered[1]);
+    CHECK(epoll_wait(ep, out, 4, -1) == 1 && (out[0].events & EPOLLRDHUP));
     CHECK(read(accepted, buffer, sizeof(buffer)) == 0);
     struct pollfd poll_writable = {.fd = accepted, .events = POLLOUT};
     CHECK(poll(&poll_writable, 1, 0) == 1 && (poll_writable.revents & POLLOUT));
@@ -351,9 +487,12 @@ static void test_epoll(void) {
 }
 
 static void test_bind_conflicts(void) {
-    int port, server = listener(4, &port);
-    int other = tcp();
+    int port, holder = hold_port(SOCK_STREAM, elsewhere(), &port);
     Address address = address_of(port);
+    int server = tcp();
+    CHECK(bind(server, (struct sockaddr *)&address.storage, address.length) == 0);
+    CHECK(listen(server, 4) == 0);
+    int other = tcp();
     CHECK(bind(other, (struct sockaddr *)&address.storage, address.length) == -1 && errno == EADDRINUSE);
     close(other);
     close(server);
@@ -363,14 +502,17 @@ static void test_bind_conflicts(void) {
     CHECK(setsockopt(other, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
     CHECK(bind(other, (struct sockaddr *)&address.storage, address.length) == 0);
     close(other);
+    close(holder);
 }
 
 static void test_v6only(void) {
     if (!ipv6) return;
     for (int only = 0; only < 2; ++only) {
+        // IPv6 alone: a port that nothing takes on 127.0.0.1, where the IPv4 connect is refused.
+        int port = 0, holder = only ? hold_port(SOCK_STREAM, ipv4_address(INADDR_LOOPBACK, 0), &port) : -1;
         int server = socket(AF_INET6, SOCK_STREAM, 0);
         CHECK(setsockopt(server, IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof(only)) == 0);
-        struct sockaddr_in6 any = {.sin6_family = AF_INET6, .sin6_addr = in6addr_any};
+        struct sockaddr_in6 any = {.sin6_family = AF_INET6, .sin6_addr = in6addr_any, .sin6_port = htons((uint16_t)port)};
         CHECK(bind(server, (struct sockaddr *)&any, sizeof(any)) == 0);
         CHECK(listen(server, 4) == 0);
         socklen_t length = sizeof(any);
@@ -390,6 +532,7 @@ static void test_v6only(void) {
         }
         close(client);
         close(server);
+        if (holder >= 0) close(holder);
     }
 }
 
@@ -417,7 +560,7 @@ static void test_forked_before_listen(void) {
     int port = port_of(&bound);
     int ready[2];
     CHECK(pipe(ready) == 0);
-    pid_t child = fork();
+    pid_t child = fork_child();
     if (!child) {
         close(ready[0]);
         CHECK(listen(fd, 4) == 0);
@@ -494,7 +637,6 @@ static void test_half_close(void) {
     CHECK(write(accepted, "back", 4) == 4);
     CHECK(read(client, buffer, sizeof(buffer)) == 4);
     CHECK(shutdown(accepted, SHUT_WR) == 0);
-    usleep(20000);
     CHECK(read(client, buffer, sizeof(buffer)) == 0);
     CHECK(poll_events(client, POLLIN | POLLOUT | POLLRDHUP) == (POLLIN | POLLOUT | POLLRDHUP | POLLHUP));
     close(client);
@@ -526,10 +668,10 @@ static void test_write_after_close(void) {
     catch_signal(SIGPIPE);
     pipes = 0;
     close(accepted);
-    usleep(20000);
+    wait_for(client, POLLRDHUP); // its FIN came
     char buffer[8];
     CHECK(send(client, "x", 1, 0) == 1);
-    usleep(20000);
+    wait_for(client, 0); // the reset that answers the byte
     CHECK(send(client, "x", 1, 0) == -1 && errno == EPIPE && pipes == 1);
     CHECK(socket_error(client) == 0);
     CHECK(read(client, buffer, sizeof(buffer)) == 0);
@@ -544,7 +686,7 @@ static void test_write_after_close(void) {
     struct linger linger = {1, 0};
     CHECK(setsockopt(accepted, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)) == 0);
     close(accepted);
-    usleep(20000);
+    wait_for(client, 0); // the reset
     CHECK(poll_events(client, POLLIN | POLLOUT | POLLRDHUP) == (POLLIN | POLLOUT | POLLRDHUP | POLLHUP | POLLERR));
     CHECK(socket_error(client) == ECONNRESET);
     CHECK(read(client, buffer, sizeof(buffer)) == 0);
@@ -563,14 +705,13 @@ static void test_nonblocking_connect(void) {
     CHECK(fcntl(first, F_SETFL, O_NONBLOCK) == 0 && fcntl(second, F_SETFL, O_NONBLOCK) == 0);
     int result = connect(first, (struct sockaddr *)&address.storage, address.length);
     CHECK(result == 0 || (result == -1 && errno == EINPROGRESS));
-    usleep(20000);
+    wait_for(server, POLLIN); // the first in the accept queue, which it fills
     CHECK(connect(second, (struct sockaddr *)&address.storage, address.length) == -1 && errno == EINPROGRESS);
     CHECK(connect(second, (struct sockaddr *)&address.storage, address.length) == -1 && errno == EALREADY);
     CHECK(poll_events(second, POLLIN | POLLOUT) == 0);
     int accepted = accept(server, NULL, NULL);
     CHECK(accepted >= 0);
-    struct pollfd entry = {.fd = second, .events = POLLOUT};
-    CHECK(poll(&entry, 1, 3000) == 1 && entry.revents == POLLOUT);
+    CHECK(wait_for(second, POLLOUT) == POLLOUT);
     CHECK(socket_error(second) == 0);
     CHECK(connect(second, (struct sockaddr *)&address.storage, address.length) == 0);
     CHECK(connect(second, (struct sockaddr *)&address.storage, address.length) == -1 && errno == EISCONN);
@@ -585,18 +726,17 @@ static void test_nonblocking_connect(void) {
     close(second);
     close(server);
     // Refused.
-    int fd = tcp();
+    int fd = tcp(), holder;
     CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
-    address = address_of(unused_port());
+    address = address_of(refusing_port(SOCK_STREAM, &holder));
     result = connect(fd, (struct sockaddr *)&address.storage, address.length);
     CHECK(result == -1 && errno == EINPROGRESS);
-    entry = (struct pollfd){.fd = fd, .events = POLLIN | POLLOUT | POLLRDHUP};
-    CHECK(poll(&entry, 1, 3000) == 1);
-    CHECK(entry.revents == (POLLIN | POLLOUT | POLLRDHUP | POLLHUP | POLLERR));
+    CHECK(wait_for(fd, POLLIN | POLLOUT | POLLRDHUP) == (POLLIN | POLLOUT | POLLRDHUP | POLLHUP | POLLERR));
     CHECK(socket_error(fd) == ECONNREFUSED);
     CHECK(socket_error(fd) == 0);
     CHECK(connect(fd, (struct sockaddr *)&address.storage, address.length) == -1 && errno == ECONNABORTED);
     close(fd);
+    close(holder);
 }
 
 // A listener's queue: listen(0) takes one connection; the ones beyond wait for room. When the
@@ -605,28 +745,33 @@ static void test_backlog_and_listener_close(void) {
     int port, server = listener(0, &port);
     Address address = address_of(port);
     int first = connect_to(port);
+    wait_for(server, POLLIN); // in the accept queue, which it fills
     int waiting = tcp();
     CHECK(fcntl(waiting, F_SETFL, O_NONBLOCK) == 0);
     CHECK(connect(waiting, (struct sockaddr *)&address.storage, address.length) == -1 && errno == EINPROGRESS);
     close(server);
-    usleep(20000);
+    // The waiting connection asks again (natively a second later), and nobody may listen there by
+    // then: the port is held from the listener's close on.
+    int holder = tcp(), one = 1;
+    CHECK(setsockopt(holder, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+    CHECK(bind(holder, (struct sockaddr *)&address.storage, address.length) == 0);
     char buffer[4];
     CHECK(read(first, buffer, sizeof(buffer)) == -1 && errno == ECONNRESET);
-    struct pollfd entry = {.fd = waiting, .events = POLLOUT};
-    CHECK(poll(&entry, 1, 3000) == 1 && (entry.revents & (POLLERR | POLLHUP)));
+    CHECK(wait_for(waiting, POLLOUT) & (POLLERR | POLLHUP));
     CHECK(socket_error(waiting) == ECONNREFUSED);
+    close(holder);
     close(first);
     close(waiting);
     // listen again with a bigger backlog lets waiting connections in.
     server = listener(0, &port);
     address = address_of(port);
     first = connect_to(port);
+    wait_for(server, POLLIN);
     waiting = tcp();
     CHECK(fcntl(waiting, F_SETFL, O_NONBLOCK) == 0);
     CHECK(connect(waiting, (struct sockaddr *)&address.storage, address.length) == -1 && errno == EINPROGRESS);
     CHECK(listen(server, 8) == 0);
-    entry = (struct pollfd){.fd = waiting, .events = POLLOUT};
-    CHECK(poll(&entry, 1, 3000) == 1 && entry.revents == POLLOUT);
+    CHECK(wait_for(waiting, POLLOUT) == POLLOUT);
     close(first);
     close(waiting);
     close(server);
@@ -645,7 +790,7 @@ static void test_urgent(void) {
     char buffer[16] = {0}, byte = 0;
     CHECK(recv(accepted, &byte, 1, MSG_OOB | MSG_DONTWAIT) == -1 && errno == EINVAL);
     CHECK(send(client, "abc", 3, MSG_OOB) == 3);
-    usleep(20000);
+    wait_for(accepted, POLLPRI); // SIGURG comes before the urgent byte shows
     CHECK(urgents == 1);
     CHECK(poll_events(accepted, POLLIN | POLLPRI) == (POLLIN | POLLPRI));
     int mark = -1, queued = -1;
@@ -659,12 +804,12 @@ static void test_urgent(void) {
     CHECK(poll_events(accepted, POLLIN | POLLPRI) == 0);
     // The urgent byte is out of the stream: the next bytes follow "ab".
     CHECK(write(client, "de", 2) == 2);
-    usleep(20000);
+    wait_for(accepted, POLLIN);
     CHECK(read(accepted, buffer, sizeof(buffer)) == 2 && !memcmp(buffer, "de", 2));
     // Read past by the stream before MSG_OOB: the reader skips it, and it is gone.
     CHECK(send(client, "f", 1, MSG_OOB) == 1);
     CHECK(write(client, "gh", 2) == 2);
-    usleep(20000);
+    wait_for(accepted, POLLIN); // "gh", after the urgent byte
     CHECK(ioctl(accepted, SIOCATMARK, &mark) == 0 && mark == 1);
     CHECK(read(accepted, buffer, sizeof(buffer)) == 2 && !memcmp(buffer, "gh", 2));
     CHECK(recv(accepted, &byte, 1, MSG_OOB) == -1 && errno == EINVAL);
@@ -672,7 +817,7 @@ static void test_urgent(void) {
     int one = 1;
     CHECK(setsockopt(accepted, SOL_SOCKET, SO_OOBINLINE, &one, sizeof(one)) == 0);
     CHECK(send(client, "ij", 2, MSG_OOB) == 2);
-    usleep(20000);
+    wait_for(accepted, POLLPRI);
     CHECK(recv(accepted, &byte, 1, MSG_OOB) == -1 && errno == EINVAL);
     CHECK(read(accepted, buffer, sizeof(buffer)) == 1 && buffer[0] == 'i');
     CHECK(ioctl(accepted, SIOCATMARK, &mark) == 0 && mark == 1);
@@ -731,13 +876,13 @@ static void test_options(void) {
     socklen_t size = sizeof(info);
     CHECK(getsockopt(client, IPPROTO_TCP, TCP_INFO, &info, &size) == 0 && info.tcpi_state == TCP_ESTABLISHED);
     CHECK(write(client, "12345", 5) == 5);
-    usleep(20000);
+    wait_for(accepted, POLLIN);
     CHECK(ioctl(accepted, FIONREAD, &queued) == 0 && queued == 5);
     CHECK(ioctl(client, TIOCOUTQ, &queued) == 0 && queued == 0);
     char buffer[8];
     CHECK(read(accepted, buffer, sizeof(buffer)) == 5);
     shutdown(client, SHUT_WR);
-    usleep(20000);
+    wait_for(accepted, POLLRDHUP); // the FIN came
     size = sizeof(info);
     // FIN_WAIT1 until its FIN is acknowledged, which Linux may delay.
     CHECK(getsockopt(client, IPPROTO_TCP, TCP_INFO, &info, &size) == 0 &&
@@ -782,8 +927,7 @@ static void test_backpressure(void) {
         got += (size_t)n;
     }
     CHECK(got == sent);
-    struct pollfd entry = {.fd = client, .events = POLLOUT};
-    CHECK(poll(&entry, 1, 3000) == 1 && (entry.revents & POLLOUT));
+    CHECK(wait_for(client, POLLOUT) & POLLOUT);
     close(client);
     close(accepted);
     close(server);
@@ -797,70 +941,84 @@ static void test_async(void) {
     CHECK(fcntl(accepted, F_SETOWN, getpid()) == 0);
     CHECK(fcntl(accepted, F_SETFL, fcntl(accepted, F_GETFL) | O_ASYNC) == 0);
     CHECK(write(client, "x", 1) == 1);
-    usleep(20000);
-    CHECK(ios >= 1);
+    wait_signal(&ios, 0, SIGIO);
     int seen = ios;
     shutdown(client, SHUT_WR);
-    usleep(20000);
-    CHECK(ios > seen);
+    wait_signal(&ios, seen, SIGIO);
     close(client);
     close(accepted);
     close(server);
 }
 
 // TIME_WAIT: the side that closed first holds its port; a bind of it with SO_REUSEADDR on both
-// gets it, without it EADDRINUSE. The side that closed second, and a reset, hold nothing.
+// gets it, without it EADDRINUSE. The side that closed second, and a reset, hold nothing. The
+// ports are the test's own (hold_port), bound by bind: nobody else may have them when they are free.
+static int tcp_state(int fd) {
+    struct tcp_info info;
+    socklen_t size = sizeof(info);
+    CHECK(getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &size) == 0);
+    return info.tcpi_state;
+}
+
 static void test_time_wait(void) {
-    int port, server = listener(4, &port);
-    int one = 1;
+    int one = 1, server_port, client_port;
+    int server_holder = hold_port(SOCK_STREAM, elsewhere(), &server_port);
+    int client_holder = hold_port(SOCK_STREAM, elsewhere(), &client_port);
+    Address address = address_of(server_port), name = address_of(client_port);
+    int server = tcp();
+    CHECK(bind(server, (struct sockaddr *)&address.storage, address.length) == 0);
+    CHECK(listen(server, 4) == 0);
     int client = tcp();
     CHECK(setsockopt(client, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
-    Address address = address_of(port);
+    CHECK(bind(client, (struct sockaddr *)&name.storage, name.length) == 0);
     CHECK(connect(client, (struct sockaddr *)&address.storage, address.length) == 0);
     int accepted = accept(server, NULL, NULL);
-    struct sockaddr_storage name;
-    socklen_t length = sizeof(name);
-    CHECK(getsockname(client, (struct sockaddr *)&name, &length) == 0);
-    close(client); // first: TIME_WAIT
-    usleep(20000);
+    close(client); // first: TIME_WAIT once the other side's FIN comes
+    wait_for(accepted, POLLRDHUP);
     close(accepted);
-    usleep(20000);
     int again = tcp();
-    CHECK(bind(again, (struct sockaddr *)&name, length) == -1 && errno == EADDRINUSE);
+    CHECK(bind(again, (struct sockaddr *)&name.storage, name.length) == -1 && errno == EADDRINUSE);
     close(again);
     again = tcp();
     CHECK(setsockopt(again, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
-    CHECK(bind(again, (struct sockaddr *)&name, length) == 0);
+    CHECK(bind(again, (struct sockaddr *)&name.storage, name.length) == 0);
     close(again);
+    close(client_holder);
     // The connection on the listener's port closed second, and the listener is gone: the port is
-    // free at once.
-    client = connect_to(port);
+    // free at once, once the last acknowledgement came (LAST_ACK, then CLOSE).
+    client = connect_to(server_port);
     accepted = accept(server, NULL, NULL);
     close(server);
     shutdown(client, SHUT_WR);
-    usleep(20000);
+    wait_for(accepted, POLLRDHUP);
+    shutdown(accepted, SHUT_WR);
+    char byte;
+    CHECK(read(client, &byte, 1) == 0); // its FIN came, and the client acknowledges it
+    while (tcp_state(accepted) != TCP_CLOSE) sched_yield();
     close(accepted);
-    usleep(20000);
     close(client);
     again = tcp();
     CHECK(bind(again, (struct sockaddr *)&address.storage, address.length) == 0);
     close(again);
+    close(server_holder);
     // A reset leaves no TIME_WAIT.
+    int port;
     server = listener(4, &port);
-    client = tcp();
     address = address_of(port);
+    client_holder = hold_port(SOCK_STREAM, elsewhere(), &client_port);
+    name = address_of(client_port);
+    client = tcp();
+    CHECK(bind(client, (struct sockaddr *)&name.storage, name.length) == 0);
     CHECK(connect(client, (struct sockaddr *)&address.storage, address.length) == 0);
     accepted = accept(server, NULL, NULL);
-    length = sizeof(name);
-    CHECK(getsockname(client, (struct sockaddr *)&name, &length) == 0);
     struct linger linger = {1, 0};
     CHECK(setsockopt(client, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)) == 0);
     close(client);
-    usleep(20000);
     close(accepted);
     again = tcp();
-    CHECK(bind(again, (struct sockaddr *)&name, length) == 0);
+    CHECK(bind(again, (struct sockaddr *)&name.storage, name.length) == 0);
     close(again);
+    close(client_holder);
     close(server);
 }
 
@@ -874,7 +1032,7 @@ static void test_receive_flags(void) {
     CHECK(setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
     CHECK(recv(accepted, buffer, sizeof(buffer), 0) == -1 && errno == EAGAIN);
     CHECK(write(client, "abcdef", 6) == 6);
-    usleep(20000);
+    wait_for(accepted, POLLIN);
     CHECK(recv(accepted, buffer, 2, MSG_PEEK) == 2 && !memcmp(buffer, "ab", 2));
     CHECK(recv(accepted, buffer, 2, MSG_TRUNC) == 2);
     CHECK(recv(accepted, buffer, 2, 0) == 2 && !memcmp(buffer, "cd", 2));
@@ -882,8 +1040,7 @@ static void test_receive_flags(void) {
     CHECK(setsockopt(accepted, SOL_SOCKET, SO_RCVLOWAT, &low, sizeof(low)) == 0);
     CHECK(!(poll_events(accepted, POLLIN) & POLLIN));
     CHECK(write(client, "gh", 2) == 2);
-    usleep(20000);
-    CHECK(poll_events(accepted, POLLIN) & POLLIN);
+    CHECK(wait_for(accepted, POLLIN) & POLLIN); // ready only at SO_RCVLOWAT's 4 bytes
     CHECK(recv(accepted, buffer, sizeof(buffer), 0) == 4 && !memcmp(buffer, "efgh", 4));
     close(client);
     close(accepted);
@@ -912,11 +1069,8 @@ static ssize_t send_to(int fd, const void *bytes, size_t size, int port) {
     return sendto(fd, bytes, size, 0, (struct sockaddr *)&address.storage, address.length);
 }
 
-// Whether `fd` has a datagram within `ms` milliseconds.
-static int readable_within(int fd, int ms) {
-    struct pollfd entry = {.fd = fd, .events = POLLIN};
-    return poll(&entry, 1, ms) == 1 && (entry.revents & POLLIN);
-}
+// Waits until `fd` has a datagram: whether it has (not an error instead).
+static int readable(int fd) { return (wait_for(fd, POLLIN) & POLLIN) != 0; }
 
 // Datagrams keep their boundaries: two sends are two receives; a short buffer takes the start and
 // the rest goes (MSG_TRUNC in msg_flags; the flag on recv returns the whole length); a peek leaves
@@ -926,7 +1080,7 @@ static void test_udp_datagrams(void) {
     int sender = udp();
     CHECK(send_to(sender, "abc", 3, port) == 3);
     CHECK(send_to(sender, "defgh", 5, port) == 5);
-    CHECK(readable_within(receiver, 1000));
+    CHECK(readable(receiver));
     int queued = -1;
     CHECK(ioctl(receiver, FIONREAD, &queued) == 0 && queued == 3); // the first datagram's size
     char buffer[16] = {0};
@@ -945,14 +1099,14 @@ static void test_udp_datagrams(void) {
     // Truncated.
     CHECK(send_to(sender, "0123456789", 10, port) == 10);
     CHECK(send_to(sender, "next", 4, port) == 4);
-    CHECK(readable_within(receiver, 1000));
+    CHECK(readable(receiver));
     struct iovec vector = {buffer, 4};
     struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1};
     CHECK(recvmsg(receiver, &message, 0) == 4 && (message.msg_flags & MSG_TRUNC) && !memcmp(buffer, "0123", 4));
     CHECK(recv(receiver, buffer, 2, MSG_TRUNC) == 4 && !memcmp(buffer, "ne", 2));
     // Empty.
     CHECK(send_to(sender, "", 0, port) == 0);
-    CHECK(readable_within(receiver, 1000));
+    CHECK(readable(receiver));
     CHECK(recv(receiver, buffer, sizeof(buffer), 0) == 0);
     CHECK(recv(receiver, buffer, sizeof(buffer), MSG_DONTWAIT) == -1 && errno == EAGAIN);
     CHECK(ioctl(sender, TIOCOUTQ, &queued) == 0 && queued == 0);
@@ -962,7 +1116,7 @@ static void test_udp_datagrams(void) {
     size_t most = ipv6 ? 65527 : 65507;
     CHECK(send_to(sender, large, most, port) == (ssize_t)most);
     CHECK(send_to(sender, large, most + 1, port) == -1 && errno == EMSGSIZE);
-    CHECK(readable_within(receiver, 1000));
+    CHECK(readable(receiver));
     CHECK(recv(receiver, large, sizeof(large), 0) == (ssize_t)most);
     close(sender);
     close(receiver);
@@ -982,13 +1136,13 @@ static void test_udp_connected(void) {
     CHECK(send_to(c, "from c", 6, port_a) == 6);
     CHECK(send_to(b, "from b", 6, port_a) == 6);
     char buffer[16] = {0};
-    CHECK(readable_within(a, 1000));
+    CHECK(readable(a));
     CHECK(recv(a, buffer, sizeof(buffer), 0) == 6 && !memcmp(buffer, "from b", 6));
     CHECK(recv(a, buffer, sizeof(buffer), MSG_DONTWAIT) == -1 && errno == EAGAIN);
     CHECK(send(a, "to b", 4, 0) == 4);
     CHECK(send_to(a, "to c", 4, port_c) == 4);
-    CHECK(readable_within(b, 1000) && recv(b, buffer, sizeof(buffer), 0) == 4 && !memcmp(buffer, "to b", 4));
-    CHECK(readable_within(c, 1000) && recv(c, buffer, sizeof(buffer), 0) == 4 && !memcmp(buffer, "to c", 4));
+    CHECK(readable(b) && recv(b, buffer, sizeof(buffer), 0) == 4 && !memcmp(buffer, "to b", 4));
+    CHECK(readable(c) && recv(c, buffer, sizeof(buffer), 0) == 4 && !memcmp(buffer, "to c", 4));
     struct sockaddr unspec = {.sa_family = AF_UNSPEC};
     CHECK(connect(a, &unspec, sizeof(unspec)) == 0);
     length = sizeof(peer);
@@ -1007,7 +1161,7 @@ static void test_udp_connected(void) {
     CHECK(send_to(a, "again", 5, port_c) == 5);
     struct sockaddr_storage from;
     socklen_t from_length = sizeof(from);
-    CHECK(readable_within(c, 1000));
+    CHECK(readable(c));
     CHECK(recvfrom(c, buffer, sizeof(buffer), 0, (struct sockaddr *)&from, &from_length) == 5);
     CHECK(port_of(&from) == port_of(&name));
     close(a);
@@ -1017,18 +1171,22 @@ static void test_udp_connected(void) {
 
 // A connected socket's datagram that no socket takes: the send succeeds and the next call reports
 // ECONNREFUSED once (send, recv or SO_ERROR); an unconnected one hears nothing.
+// The refusal comes back as an ICMP message: each check waits for the error it brings (POLLERR).
 static void test_udp_refused(void) {
-    int port = unused_port();
+    int holder, port = refusing_port(SOCK_DGRAM, &holder);
     int fd = udp();
     Address address = address_of(port);
     CHECK(connect(fd, (struct sockaddr *)&address.storage, address.length) == 0);
     CHECK(send(fd, "x", 1, 0) == 1);
+    CHECK(wait_for(fd, 0) & POLLERR);
     CHECK(send(fd, "x", 1, 0) == -1 && errno == ECONNREFUSED);
     CHECK(send(fd, "x", 1, 0) == 1);
     char byte;
+    CHECK(wait_for(fd, 0) & POLLERR);
     CHECK(poll_events(fd, POLLIN | POLLOUT) & POLLERR);
     CHECK(recv(fd, &byte, 1, MSG_DONTWAIT) == -1 && errno == ECONNREFUSED);
     CHECK(send(fd, "x", 1, 0) == 1);
+    CHECK(wait_for(fd, 0) & POLLERR);
     CHECK(socket_error(fd) == ECONNREFUSED);
     CHECK(socket_error(fd) == 0);
     CHECK(recv(fd, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
@@ -1037,6 +1195,7 @@ static void test_udp_refused(void) {
     for (int attempt = 0; attempt < 3; ++attempt) CHECK(send_to(fd, "x", 1, port) == 1);
     CHECK(socket_error(fd) == 0);
     close(fd);
+    close(holder);
 }
 
 // SO_RCVBUF bounds what waits to be read: datagrams beyond it are dropped, the sends succeed.
@@ -1052,8 +1211,19 @@ static void test_udp_receive_buffer(void) {
     int sender = udp();
     char buffer[1000] = {0};
     int sent = 0, got = 0;
+    // Every datagram taken or dropped before the count: loopback delivers each on the CPU that sent
+    // it, in order (no RPS on lo), so from one CPU a datagram to `marker` after the 100 shows that.
+    int marker_port, marker = udp_bound(&marker_port);
+    cpu_set_t old, one;
+    CHECK(sched_getaffinity(0, sizeof(old), &old) == 0);
+    CPU_ZERO(&one);
+    CPU_SET(sched_getcpu(), &one);
+    CHECK(sched_setaffinity(0, sizeof(one), &one) == 0);
     for (int index = 0; index < 100; ++index) sent += send_to(sender, buffer, sizeof(buffer), port) == sizeof(buffer);
-    usleep(20000);
+    CHECK(send_to(sender, "m", 1, marker_port) == 1);
+    CHECK(sched_setaffinity(0, sizeof(old), &old) == 0);
+    CHECK(readable(marker));
+    close(marker);
     while (recv(receiver, buffer, sizeof(buffer), MSG_DONTWAIT) > 0) ++got;
     CHECK(sent == 100);
     CHECK(got >= 1 && got <= 8);
@@ -1081,7 +1251,7 @@ static void test_udp_wildcard(void) {
     int sender = udp();
     char buffer[8];
     CHECK(send_to(sender, "lo", 2, port) == 2);
-    CHECK(readable_within(receiver, 1000) && recv(receiver, buffer, sizeof(buffer), 0) == 2);
+    CHECK(readable(receiver) && recv(receiver, buffer, sizeof(buffer), 0) == 2);
     struct sockaddr_storage name;
     length = sizeof(name);
     CHECK(getsockname(sender, (struct sockaddr *)&name, &length) == 0 && port_of(&name) != 0);
@@ -1091,7 +1261,7 @@ static void test_udp_wildcard(void) {
         CHECK(sendto(sender, "two", 3, 0, (struct sockaddr *)&other, sizeof(other)) == 3);
         struct sockaddr_in from;
         socklen_t from_length = sizeof(from);
-        CHECK(readable_within(receiver, 1000));
+        CHECK(readable(receiver));
         CHECK(recvfrom(receiver, buffer, sizeof(buffer), 0, (struct sockaddr *)&from, &from_length) == 3);
         CHECK(from.sin_addr.s_addr == htonl(0x7f000001)); // the route's source: 127.0.0.1
         int bound = udp();
@@ -1099,7 +1269,7 @@ static void test_udp_wildcard(void) {
         CHECK(bind(bound, (struct sockaddr *)&five, sizeof(five)) == 0);
         CHECK(send_to(bound, "five", 4, port) == 4);
         from_length = sizeof(from);
-        CHECK(readable_within(receiver, 1000));
+        CHECK(readable(receiver));
         CHECK(recvfrom(receiver, buffer, sizeof(buffer), 0, (struct sockaddr *)&from, &from_length) == 4);
         CHECK(from.sin_addr.s_addr == htonl(0x7f000005));
         close(bound);
@@ -1115,18 +1285,26 @@ static void test_udp_processes(void) {
     struct epoll_event event = {.events = EPOLLIN, .data.fd = receiver}, out[2];
     CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, receiver, &event) == 0);
     CHECK(epoll_wait(ep, out, 2, 0) == 0);
-    pid_t child = fork();
+    int ordered[2];
+    CHECK(pipe(ordered) == 0);
+    pid_t child = fork_child();
     if (!child) {
+        close(ordered[1]);
         int sender = udp();
-        usleep(50000);
+        wait_asleep(getppid()); // in recv
         CHECK(send_to(sender, "one", 3, port) == 3);
-        usleep(50000);
+        char byte;
+        CHECK(read(ordered[0], &byte, 1) == 1); // it has the first
+        wait_asleep(getppid()); // in epoll_wait
         CHECK(send_to(sender, "two", 3, port) == 3);
         _exit(failures ? 1 : 0);
     }
+    close(ordered[0]);
     char buffer[8];
     CHECK(recv(receiver, buffer, sizeof(buffer), 0) == 3 && !memcmp(buffer, "one", 3));
-    CHECK(epoll_wait(ep, out, 2, 2000) == 1 && (out[0].events & EPOLLIN));
+    CHECK(write(ordered[1], "r", 1) == 1);
+    close(ordered[1]);
+    CHECK(epoll_wait(ep, out, 2, -1) == 1 && (out[0].events & EPOLLIN));
     CHECK(recv(receiver, buffer, sizeof(buffer), 0) == 3 && !memcmp(buffer, "two", 3));
     int status;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
@@ -1149,7 +1327,7 @@ static void test_udp_broadcast(void) {
     CHECK(setsockopt(sender, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one)) == 0);
     CHECK(sendto(sender, "b", 1, 0, (struct sockaddr *)&all, sizeof(all)) == 1);
     char byte;
-    CHECK(readable_within(receiver, 1000) && recv(receiver, &byte, 1, 0) == 1 && byte == 'b');
+    CHECK(readable(receiver) && recv(receiver, &byte, 1, 0) == 1 && byte == 'b');
     close(sender);
     close(receiver);
 }
