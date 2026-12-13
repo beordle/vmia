@@ -62,7 +62,6 @@ typedef struct {
     int (*mkdirat)(int dir_fd, const char *name, unsigned mode);
     int (*mknodat)(int dir_fd, const char *name, unsigned mode);
     int (*unlinkat)(int dir_fd, const char *name, int flags);
-    int (*fchmodat)(int dir_fd, const char *name, unsigned mode);
     int (*utimensat)(int dir_fd, const char *name, const void *times_buf, size_t times_size, int flags);
     int (*symlinkat)(const char *target, int dir_fd, const char *name);
     int (*renameat2)(int from_dir, const char *from_name, int to_dir, const char *to_name, unsigned flags);

@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -103,6 +104,31 @@ static void second_instance(pid_t victim, int victim_fd, int report) {
     for (;;) pause();
 }
 
+// A walk has already resolved the last component. Neither transport may follow a replacement link.
+static void check_chmod(void) {
+    char path[] = "/tmp/broker-mode-XXXXXX";
+    if (!mkdtemp(path)) {
+        CHECK(0, "mkdtemp: %s", strerror(errno));
+        return;
+    }
+    int dir = open(path, O_RDONLY | O_DIRECTORY);
+    CHECK(dir >= 0 && !mkdirat(dir, "target", 0700) && !symlinkat("target", dir, "link"), "chmod fixture");
+    for (int caged = 0; caged <= 1; ++caged) {
+        linux_broker_set_caged(caged);
+        unsigned mode = caged ? 0711 : 0750;
+        CHECK(!linux_broker_fchmodat(dir, "target", mode), "broker chmod: %s", strerror(errno));
+        CHECK(linux_broker_fchmodat(dir, "link", 0777) == -1, "broker chmod followed a link");
+        struct stat st;
+        CHECK(!fstatat(dir, "target", &st, 0) && (st.st_mode & 07777) == mode, "wrong target mode");
+    }
+    linux_broker_set_caged(0);
+    linux_broker_forget_dir(dir);
+    unlinkat(dir, "link", 0);
+    unlinkat(dir, "target", AT_REMOVEDIR);
+    close(dir);
+    rmdir(path);
+}
+
 int main(void) {
     KernelInstanceShared *shared = new_shared();
     linux_broker_start(shared, &table_host, NULL, NULL);
@@ -111,6 +137,7 @@ int main(void) {
     int32_t first = join(&local, shared, 0);
     CHECK(first == 1, "the first process is pid %d", first);
 
+    check_chmod();
     char path[] = "/tmp/broker-test-XXXXXX";
     int file = mkstemp(path);
     CHECK(file >= 0, "mkstemp: %s", strerror(errno));

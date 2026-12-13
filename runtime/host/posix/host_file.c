@@ -766,9 +766,14 @@ static int write_owner(int dir, const char *name, int nofollow, const KernelOwne
 
 static int keeps_owner(mode_t mode) { return S_ISREG(mode) || S_ISDIR(mode); }
 
+int host_file_fchmodat(int dir, const char *name, mode_t mode, int nofollow) {
+    if (fchmodat_broker) return fchmodat_broker(dir, name, mode);
+    return fchmodat(dir, name, mode, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+}
+
 static int chmod_at(int dir, const char *name, mode_t mode) {
     if (!strcmp(name, ".")) return fchmod_broker ? fchmod_broker(dir, mode) : fchmod(dir, mode);
-    return fchmodat_broker ? fchmodat_broker(dir, name, mode) : fchmodat(dir, name, mode, 0);
+    return host_file_fchmodat(dir, name, mode, 0);
 }
 
 // The owner record of the file named by `dir` and `name` (KernelOwnerReader): what the cache

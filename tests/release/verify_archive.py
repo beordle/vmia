@@ -108,6 +108,18 @@ def smoke(package, target, version_line, work):
     subprocess.run([os.environ.get("ZIG", "zig"), "cc", "-target", triple, "-O2", "-fPIE", "-static", "-pie",
                     f"-Wl,-z,max-page-size={page}", ROOT / "tests/matrix/counter.c", "-o", fixture],
                    check=True, timeout=90)
+    if target == "linux-x86_64":
+        # Copying /usr/bin into a fresh upper restores directory modes under the worker filter.
+        links = fixture.with_name("guest-links")
+        subprocess.run([os.environ.get("ZIG", "zig"), "cc", "-target", triple, "-O2", "-fPIE", "-static", "-pie",
+                        ROOT / "tests/release/guest_links.c", "-o", links], check=True, timeout=90)
+        upper = work / "upper"
+        upper.mkdir()
+        subprocess.run([vmia, "run", "--root", guest_root, "--upper", upper, "-w", "/usr/bin", "/usr/bin/guest-links"],
+                       check=True, timeout=30, env={**os.environ, "VMIA_HOME": str(work / "links-state")})
+        if not (upper / "usr/bin").is_dir():
+            raise RuntimeError("guest did not copy /usr/bin into the writable layer")
+        links.unlink()
     subprocess.run([sys.executable, ROOT / "tests/matrix/counter_migrate.py", "local",
                     vmia, guest_root, "shadow", "shadow"], check=True, timeout=90)
     pack = work / "counter.pack"

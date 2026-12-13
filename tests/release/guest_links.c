@@ -1,4 +1,4 @@
-// Run natively on Linux first and in the Windows worker against a writable host mount.
+// Run natively on Linux first and on a Linux overlay or a writable Windows host mount.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>

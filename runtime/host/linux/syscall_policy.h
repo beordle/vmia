@@ -558,9 +558,7 @@ static inline size_t vmia_worker_allowlist(uint32_t *out, size_t cap, int landlo
 #ifdef SYS_unlinkat
         SYS_unlinkat,
 #endif
-#ifdef SYS_fchmodat
-        SYS_fchmodat,
-#endif
+        // Both fchmodat and libc's no-follow fchmodat2 go through BIO_FCHMODAT.
 #ifdef SYS_utimensat
         SYS_utimensat,
 #endif

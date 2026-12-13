@@ -60,11 +60,6 @@ static int sys_unlinkat(int dir, const char *name, int flags) {
     return unlinkat(dir, name, flags);
 }
 
-static int sys_fchmodat(int dir, const char *name, mode_t mode) {
-    if (dir_fs_broker) return dir_fs_broker->fchmodat(dir, name, (unsigned)mode);
-    return fchmodat(dir, name, mode, 0);
-}
-
 static int sys_utimensat(int dir, const char *name, const struct timespec times[2], int flags) {
     if (dir_fs_broker) return dir_fs_broker->utimensat(dir, name, times, sizeof(struct timespec) * 2, flags);
     return utimensat(dir, name, times, flags);
@@ -822,9 +817,7 @@ static int fs_chmod(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     if (!error && walk.nofollow && !sys_fstatat(walk_top(&walk), walk.name, &status, AT_SYMLINK_NOFOLLOW) &&
         S_ISLNK(status.st_mode))
         error = -LINUX_EOPNOTSUPP;
-    if (!error && ((nofollow && walk.nofollow && !dir_fs_broker)
-                       ? fchmodat(walk_top(&walk), walk.name, (mode_t)(mode & 07777), AT_SYMLINK_NOFOLLOW)
-                       : sys_fchmodat(walk_top(&walk), walk.name, (mode_t)(mode & 07777))))
+    if (!error && host_file_fchmodat(walk_top(&walk), walk.name, (mode_t)(mode & 07777), nofollow && walk.nofollow))
         error = failure();
     if (!error) host_owner_chmod_at(walk_top(&walk), walk.name, walk.nofollow, mode);
     walk_close(&walk);

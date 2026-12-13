@@ -2769,7 +2769,6 @@ static const DirFsBrokerOps linux_dir_fs_broker = {
     .mkdirat = linux_broker_mkdirat,
     .mknodat = linux_broker_mknodat,
     .unlinkat = linux_broker_unlinkat,
-    .fchmodat = linux_broker_fchmodat,
     .utimensat = linux_broker_utimensat,
     .symlinkat = linux_broker_symlinkat,
     .renameat2 = linux_broker_renameat2,
@@ -2783,16 +2782,16 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
     if (spec->unsafe || worker.multi || restore || spec->gpu || spec->gui || spec->audio ||
         debug_option("no-seccomp"))
         return;
-    // Both Linux 5.13+ (Landlock) and pre-5.13 Linux (Brokered I/O) route socket(), fchmod(),
-    // futimens() (the broker refuses these two on a read-only mount) and a descriptor's locks
-    // (its /proc fdinfo, which no Landlock rule opens) through the broker and enforce the same pure-additive worker allowlist + graylist with
-    // default SECCOMP_RET_KILL_PROCESS (host/linux/syscall_policy.h).
+    // With or without Landlock the broker handles sockets, descriptor locks (via /proc fdinfo)
+    // and mode or time changes (fchmod, fchmodat and futimens check for read-only mounts).
+    // Both worker filters default to SECCOMP_RET_KILL_PROCESS (host/linux/syscall_policy.h).
     host_file_set_caged(1);
     // Owner records (core/fd/owner.h): the cage has no attribute calls, so the broker keeps them.
     host_file_set_owner_broker(linux_broker_owner);
     host_file_set_futimens_broker(linux_broker_futimens);
     host_file_set_fd_locks_broker(linux_broker_fd_locks);
     host_file_set_fchmod_broker(linux_broker_fchmod);
+    host_file_set_fchmodat_broker(linux_broker_fchmodat);
     posix_host_net_set_socket_broker(linux_broker_socket);
     if (linux_sandbox_landlock_active()) {
         if (linux_syscall_filter_install_worker(1))
@@ -2800,7 +2799,6 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
         return;
     }
     dir_fs_set_broker(&linux_dir_fs_broker);
-    host_file_set_fchmodat_broker(linux_broker_fchmodat);
     linux_broker_set_caged(1);
     if (linux_syscall_filter_install_worker(0))
         fail("cannot install worker seccomp cage (--debug no-seccomp or --unsafe runs without it)");

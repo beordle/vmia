@@ -185,9 +185,10 @@ static int mock_unlinkat(int dirfd, const char *name, int flags) {
     return 0;
 }
 
-static int mock_fchmodat(int dirfd, const char *name, unsigned mode) {
+static int mock_fchmodat(int dirfd, const char *name, unsigned mode, int flags) {
     assert_valid_dir_fd(dirfd);
     assert_valid_component_str(name);
+    __CPROVER_assert(flags == LINUX_AT_SYMLINK_NOFOLLOW, "fchmodat never follows the last component");
     __CPROVER_assert((mode & ~07777u) == 0, "fchmodat mode masked to 07777");
     return 0;
 }
@@ -366,7 +367,7 @@ static void serve_shm_slot_model(BioShmSlot *slot) {
         mock_unlinkat(fd1, n1, req.arg1 & LINUX_AT_REMOVEDIR);
         break;
     case BIO_FCHMODAT:
-        mock_fchmodat(fd1, n1, req.arg2 & 07777u);
+        mock_fchmodat(fd1, n1, req.arg2 & 07777u, LINUX_AT_SYMLINK_NOFOLLOW);
         break;
     case BIO_UTIMENSAT:
         if (req.len2 != 16) slot->rep.error = -LINUX_EINVAL;

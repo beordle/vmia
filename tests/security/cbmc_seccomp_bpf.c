@@ -164,6 +164,7 @@ extern uint64_t nondet_u64(void);
 #define SYS_linkat             265
 #define SYS_symlinkat          266
 #define SYS_readlinkat         267
+#define SYS_fchmodat2          452
 #define SYS_fchmodat           268
 #define SYS_pselect6           270
 #define SYS_ppoll              271
@@ -348,7 +349,8 @@ static void verify_mode(int landlock_fs, const VmiaSyscallRange *ranges, size_t 
         if (nr == SYS_socket || nr == SYS_execve || nr == SYS_execveat || nr == SYS_ptrace || nr == SYS_bpf ||
             nr == SYS_io_uring_setup || nr == SYS_mount || nr == SYS_unshare || nr == SYS_pidfd_getfd ||
             nr == SYS_tkill || nr == SYS_seccomp || nr == SYS_fchdir ||
-            nr == SYS_fchmod || nr == SYS_fchown || nr == SYS_fsetxattr || nr == SYS_fremovexattr ||
+            nr == SYS_fchmod || nr == SYS_fchmodat || nr == SYS_fchmodat2 ||
+            nr == SYS_fchown || nr == SYS_fsetxattr || nr == SYS_fremovexattr ||
             nr == SYS_sync || nr == SYS_mlock || nr >= 500u) {
             __CPROVER_assert(ret == SECCOMP_RET_KILL_PROCESS, "critical escape/socket/fchmod/xattr syscall MUST KILL");
         }

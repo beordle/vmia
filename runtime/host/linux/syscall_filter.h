@@ -24,9 +24,9 @@ int linux_syscall_filter_install(void);
 // Stacks the pure additive worker seccomp-bpf allowlist + graylist (default SECCOMP_RET_KILL_PROCESS)
 // from host/linux/syscall_policy.h on the worker process.
 //   landlock_fs == 0 (Linux < 5.13): zero path-taking filesystem syscalls (Brokered I/O).
-//   landlock_fs == 1 (Linux 5.13+):  adds Landlock-confined path syscalls (0 IPC for FS).
-// In BOTH modes, SYS_socket, SYS_fchmod/fchown/f*xattr, pidfd_getfd, tkill, seccomp, sync, mlock,
-// and all fatal/stop signals to another thread are absent/denied.
+//   landlock_fs == 1 (Linux 5.13+):  adds Landlock-confined path syscalls.
+// In BOTH modes, SYS_socket, fchmod, fchmodat, fchmodat2, fchown, f*xattr, pidfd_getfd, tkill,
+// seccomp, sync, mlock and all fatal/stop signals to another thread are absent/denied.
 int linux_syscall_filter_install_worker(int landlock_fs);
 
 // Sends `signal` to the calling thread, as tgkill(getpid(), gettid(), signal) does: the one way the

@@ -1392,8 +1392,10 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
         ! test -e "$2/usr/local/share/vmia-test"' sh "$shell_home" "$VMIA_TEST_ROOTFS"
     # Without a command: a login shell (Alpine's /etc/profile sets PS1) reading standard input.
     expect shell-login 3 sh -c 'printf "%s\n" "echo \"[\$PS1]\"; pwd; exit 3" | "$@"' sh $shell
-    expect_line shell-login stdout '\[\\h:\\w\\$ \]'
-    expect_line shell-login stdout /root
+    # The login shell has a terminal, whose ONLCR turns each newline into CRLF.
+    cr=$(printf '\r')
+    expect_line shell-login stdout '\[\\h:\\w\\$ \]'"$cr"
+    expect_line shell-login stdout "/root$cr"
     expect shell-not-found 125 $shell -- vmia-no-such-program
     expect shell-root-refused 2 $shell --root / -- true
     # vmia import: the image from an archive the caller has, once.
