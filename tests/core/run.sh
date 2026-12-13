@@ -6,7 +6,7 @@
 # Each test is its own executable: exit status 0 means it passed. Tests include
 # "check.h" for assertions that keep going after a failure and report values.
 # TEST is a source basename without .c, such as test_snapshot_process_table.
-# CC selects the compiler (default: cc); CFLAGS adds flags, e.g. CFLAGS=-fsanitize=address,undefined.
+# CC selects the compiler, words as make takes it (default: cc; "zig cc" is the pinned clang); CFLAGS adds flags, e.g. CFLAGS=-fsanitize=address,undefined.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -57,7 +57,7 @@ objects_init "$runtime"
 # Mbed TLS lie outside core/, with Linux's part of fetching and the GLES test backend.
 sources="$({ find "$runtime/core" "$runtime/abi" -type f -name '*.c'; runtime_sources "$runtime" host-linux archive fetch fetch-linux host-gles-core | tr ' ' '\n'; } | grep . | LC_ALL=C sort -u | tr '\n' ' ')"
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
-if ! objects=$(objects_compile "$out/obj" "$cc" "$@" -- $sources); then
+if ! objects=$(objects_compile "$out/obj" $cc "$@" -- $sources); then
     # shellcheck disable=SC2086
     objects_failed "$out/obj" $sources
     printf 'core unit tests: the library does not build\n'
@@ -68,14 +68,14 @@ rm -f "$out/libcore.a"
 ar rcs "$out/libcore.a" $objects
 
 # shellcheck disable=SC2086
-objects_compile "$out/tests" "$cc" "$@" -- $tests >/dev/null || :
+objects_compile "$out/tests" $cc "$@" -- $tests >/dev/null || :
 for test in $tests; do
     name=$(basename "$test" .c)
     object=$(objects_name "$out/tests" "$test")
     rm -f "$out/$name" "$out/$name.build.failed"
     if [ -f "$object" ]; then
         # shellcheck disable=SC2086 # CFLAGS reaches the link too: a sanitizer needs its runtime
-        { "$cc" ${CFLAGS:-} "$object" "$out/libcore.a" -lpthread -o "$out/$name" || : >"$out/$name.build.failed"; } >"$out/$name.build.log" 2>&1 &
+        { $cc ${CFLAGS:-} "$object" "$out/libcore.a" -lpthread -o "$out/$name" || : >"$out/$name.build.failed"; } >"$out/$name.build.log" 2>&1 &
     else
         cp "${object%.o}.log" "$out/$name.build.log"
         : >"$out/$name.build.failed"
