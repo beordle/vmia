@@ -31,6 +31,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include "core/task/clock.h"
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -337,6 +338,9 @@ static int wait_worker(HANDLE process) {
     DWORD code = 125;
     if (WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0 || !GetExitCodeProcess(process, &code))
         code = report("wait for worker", GetLastError());
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff worker-exit %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     return (int)code;
 }
 

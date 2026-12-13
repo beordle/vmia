@@ -20,6 +20,7 @@
 
 #include <limits.h>
 #include <stdio.h>
+#include "core/task/clock.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -238,7 +239,13 @@ static int take_local(int same_cpu, int (*emit)(void *, const void *, size_t), v
                       char *message, size_t capacity) {
     kernel_current = &control_task;
     InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_LOCAL);
+#ifdef VMIA_HANDOFF_PROFILE
+    long long start = host_clock_monotonic_ns();
+#endif
     kernel_snapshot_freeze(&control_task);
+#ifdef VMIA_HANDOFF_PROFILE
+    long long frozen = host_clock_monotonic_ns();
+#endif
     int error = members(1);
     if (error) return kernel_snapshot_fail(message, capacity, error, "session changed during local freeze");
     WindowsImage *image = served->image;
@@ -250,12 +257,19 @@ static int take_local(int same_cpu, int (*emit)(void *, const void *, size_t), v
     error = kernel_snapshot_capture(&control_task, &save, &writer);
     snapshot_writer_release(&writer);
     if (error) snprintf(message, capacity, "%s", save.message);
+#ifdef VMIA_HANDOFF_PROFILE
+    long long captured = host_clock_monotonic_ns();
+#endif
     for (size_t at = 0; !error && at < bytes.size;) {
         size_t n = bytes.size - at;
         if (n > (1u << 20)) n = 1u << 20;
         error = emit(context, bytes.data + at, n);
         at += n;
     }
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff capture %lld %lld %lld %lld\n", start, frozen, captured,
+            (long long)host_clock_monotonic_ns());
+#endif
     free(bytes.data);
     return error;
 }
@@ -330,6 +344,9 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
 static _Noreturn void end_process(UINT status) {
     windows_control_flush();
     windows_record_exit_usage(served->process);
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff exiting %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     ExitProcess(status);
 }
 

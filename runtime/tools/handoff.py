@@ -355,7 +355,7 @@ def retire(source):
     require(source.wait(timeout=60) == 0, "source retirement unconfirmed")
 
 
-def run_target(target, timing=None):
+def run_target(target, timing=None, trace_owner=None):
     send(target.stdin, b"G")
     target.stdin.close()
     if timing:
@@ -374,6 +374,8 @@ def run_target(target, timing=None):
             "stage_to_ready_ms": elapsed("stage", "ready"),
             "ready_to_retire_ms": elapsed("ready", "retire"),
             "exit_wait_ms": elapsed("retire", "witness"),
+            "retire_ns": timing["retire"], "witness_ns": timing["witness"],
+            "exit_polls": timing["polls"],
             "commit_ms": elapsed("witness", "grant"),
             "ready_to_grant_ms": elapsed("ready", "grant"),
             "received_to_grant_ms": elapsed("cut", "grant"),
@@ -385,7 +387,11 @@ def run_target(target, timing=None):
         if not data:
             break
         send(sys.stdout.buffer, data)
+    eof = time.perf_counter_ns()
     status = target.wait()
+    if trace_owner:
+        print("handoff launcher", json.dumps({"instance": trace_owner, "eof_ns": eof,
+              "exit_ns": time.perf_counter_ns()}), file=sys.stderr, flush=True)
     if status < 0:
         print(f"handoff: target terminated by signal {-status}", file=sys.stderr, flush=True)
         return 128 - status
@@ -420,6 +426,7 @@ def send_cut(inp, out, vmia, cache=None, timings=False):
             sent = transmit(path, out, owner, sha, base)
             if timings:
                 print("handoff source", json.dumps({
+                    "instance": owner, "request_ns": request, "frozen_ns": frozen,
                     "base_ms": (request - started) // 1000000,
                     "snapshot_ms": (frozen - request) // 1000000,
                     "digest_ms": (hashed - frozen) // 1000000,
@@ -428,7 +435,11 @@ def send_cut(inp, out, vmia, cache=None, timings=False):
                 }), file=sys.stderr, flush=True)
             if inp.read(1) != b"C":
                 return False
+            retiring = time.perf_counter_ns()
             retire(source)
+            if timings:
+                print("handoff retire", json.dumps({"instance": owner, "command_ns": retiring,
+                      "ack_ns": time.perf_counter_ns()}), file=sys.stderr, flush=True)
             return True
 
 
@@ -451,7 +462,7 @@ def agent(args):
                       "restore_ms": (time.monotonic_ns() - staging) // 1000000}), file=sys.stderr, flush=True)
             send(out, b"READY\n")
             require(inp.read(1) == b"G", "transfer cancelled")
-            return run_target(target)
+            return run_target(target, trace_owner=owner if args.timings else None)
 
 
 def pinned(target):
@@ -494,18 +505,27 @@ def activate(auth, target, instance, cut, path, source=None, timing=None):
             timing["retire"] = time.monotonic_ns()
         deadline = time.monotonic() + 30
         interval = 0.003
+        polls = 0
         while not auth.retired(cut):
+            polls += 1
             require(time.monotonic() < deadline, "source exit unconfirmed, grant withheld")
             time.sleep(interval)
             interval = min(interval * 1.5, 0.025)
         if timing:
             timing["witness"] = time.monotonic_ns()
+            timing["polls"] = polls
         auth.transition(attempt, "retiring", "committed")
     # After a crash in committed, the target can be staged again. Spend the
     # grant durably BEFORE writing G. Even a lost reply cannot repeat G.
     require(target.poll() is None, "lost committed standby")
     auth.grant(attempt, instance)
-    return auth.observe_exit(instance, run_target(target, timing))
+    status = run_target(target, timing)
+    exited = time.monotonic_ns()
+    result = auth.observe_exit(instance, status)
+    if timing:
+        print("handoff supervisor", json.dumps({"instance": instance, "exit_ns": exited,
+              "recorded_ns": time.monotonic_ns()}), file=sys.stderr, flush=True)
+    return result
 
 
 def move(auth, args):
