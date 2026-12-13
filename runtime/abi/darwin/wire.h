@@ -212,6 +212,14 @@ typedef struct {
 
 #pragma pack(push, 4)
 typedef struct {
+    DarwinMachHeader header;
+    uint8_t ndr[8];
+    int32_t result, shm_size, slot;
+    uint64_t name_id;
+    uint32_t status;
+} DarwinNotifyCheckReply;
+
+typedef struct {
     uint32_t name, pad;
     uint16_t reserved;
     uint8_t disposition, type;
@@ -231,6 +239,7 @@ typedef struct {
 } DarwinMachGuardedPortDescriptor;
 #pragma pack(pop)
 
+_Static_assert(sizeof(DarwinNotifyCheckReply) == 56, "Darwin notify register_check reply");
 _Static_assert(sizeof(DarwinMachPortDescriptor) == 12, "Darwin Mach port descriptor");
 _Static_assert(sizeof(DarwinMachOolDescriptor) == 16, "Darwin Mach OOL descriptor");
 

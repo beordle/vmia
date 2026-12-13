@@ -467,7 +467,7 @@ enum { HOST_RENDER_SERVER = 1u << 16 };
 static int host_service_flags_for(const char *name, uint32_t *flags) {
     if (!name) return 0;
     if (!strcmp(name, "com.apple.system.notification_center")) {
-        *flags = DARWIN_SERVICE_FLAG_NONE;
+        *flags = DARWIN_SERVICE_FLAG_NOTIFY;
         return 1;
     }
     if (!darwin_guest_host_display()) return 0;
@@ -621,11 +621,13 @@ static ServiceTime service_time(int trace) {
 }
 
 static void trace_service_rpc(uint32_t endpoint, uint32_t id, uint32_t sent, int result,
-                              const mach_msg_header_t *reply, ServiceTime start, ServiceTime end) {
+                              const mach_msg_header_t *reply, ServiceTime start, ServiceTime end,
+                              uint32_t requested, uint32_t forwarded) {
     dprintf(STDERR_FILENO, "vmia darwin-service rpc ep=0x%x id=0x%x(%u) sent=%u -> kr=%d rep_id=0x%x rep_sz=%u"
-            " wall_ns=%llu cpu_ns=%llu\n", endpoint, id, id, sent, result,
+            " wall_ns=%llu cpu_ns=%llu qos_requested=%d qos_forwarded=%d\n", endpoint, id, id, sent, result,
             !result && reply ? (unsigned)reply->msgh_id : 0u, !result && reply ? (unsigned)reply->msgh_size : 0u,
-            end.wall - start.wall, end.cpu - start.cpu);
+            end.wall - start.wall, end.cpu - start.cpu,
+            !!(requested & MACH_SEND_PROPAGATE_QOS), !!(forwarded & MACH_SEND_PROPAGATE_QOS));
 }
 
 static int host_service_call(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity,
@@ -664,7 +666,8 @@ static int host_service_call(uint32_t endpoint, void *message, uint32_t sent, ui
         ServiceTime end = service_time(trace);
         if (capacity) mach_port_destruct(mach_task_self(), reply, 0, 0);
         if (!result) header->msgh_local_port = MACH_PORT_NULL;
-        if (trace) trace_service_rpc(endpoint, req_id, sent, result, capacity ? header : NULL, start, end);
+        if (trace) trace_service_rpc(endpoint, req_id, sent, result, capacity ? header : NULL,
+                                     start, end, options, (uint32_t)opt64);
         return result;
     }
     if (!capacity) {
@@ -679,14 +682,16 @@ static int host_service_call(uint32_t endpoint, void *message, uint32_t sent, ui
         }
         return result;
     }
-    mach_msg_option_t trailer = options & MACH_RCV_TRAILER_MASK;
+    // Preserve the caller's request to propagate the host thread's QoS on
+    // a synchronous exchange. Never accept a guest priority or voucher.
+    mach_msg_option_t forwarded = MACH_SEND_MSG | MACH_RCV_MSG | MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT |
+                                  (options & (MACH_RCV_TRAILER_MASK | MACH_SEND_PROPAGATE_QOS));
     ServiceTime start = service_time(trace);
-    result = mach_msg(header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT | trailer,
-                      sent, capacity, reply, 1000, MACH_PORT_NULL);
+    result = mach_msg(header, forwarded, sent, capacity, reply, 1000, MACH_PORT_NULL);
     ServiceTime end = service_time(trace);
     mach_port_destruct(mach_task_self(), reply, 0, 0);
     if (!result) header->msgh_local_port = MACH_PORT_NULL;
-    if (trace) trace_service_rpc(endpoint, req_id, sent, result, header, start, end);
+    if (trace) trace_service_rpc(endpoint, req_id, sent, result, header, start, end, options, forwarded);
     return result;
 }
 

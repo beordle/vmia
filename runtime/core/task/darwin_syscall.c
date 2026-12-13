@@ -2639,8 +2639,13 @@ int kernel_darwin_receive_message(KernelTask *task, const DarwinHost *darwin,
         if (options & MACH_RECEIVE_LARGE) {
             DarwinMachHeader header = {.size = packet->header.size};
             if (options & 8) header.local_port = port->name;
-            if (capacity >= sizeof(header) && guest_copy_out(memory, address, &header, sizeof(header)))
-                return MACH_RECEIVE_INVALID_DATA;
+            if (capacity >= sizeof(header)) {
+                unsigned held = task->locks_held;
+                kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+                int error = guest_copy_out(memory, address, &header, sizeof(header));
+                kernel_lock_narrow(task, held);
+                if (error) return MACH_RECEIVE_INVALID_DATA;
+            }
         } else {
             darwin_mach_discard_packet(&task->process->darwin, darwin, port);
         }
@@ -2659,15 +2664,25 @@ int kernel_darwin_receive_message(KernelTask *task, const DarwinHost *darwin,
         if (!result && port->name == name) ++port->sequence;
         return result;
     }
-    if (guest_memory_prefix(memory, (GuestAddress){address}, *size, GUEST_WRITE) != *size)
-        return MACH_RECEIVE_INVALID_DATA;
     if (packet->from_channel && (packet->header.bits & 0x80000000u)) {
+        if (guest_memory_prefix(memory, (GuestAddress){address}, *size, GUEST_WRITE) != *size)
+            return MACH_RECEIVE_INVALID_DATA;
         int error = darwin_mach_copyout_channel(task, darwin, port->channel, packet, address,
                                                aligned - sizeof(packet->header), trailer);
         if (error) return error;
-    } else if (guest_copy_out(memory, address, &packet->header, sizeof(packet->header)) ||
-               guest_copy_out(memory, address + sizeof(packet->header), packet->body, aligned - sizeof(packet->header)) ||
-               guest_copy_out(memory, address + aligned, trailer, trailer[1])) return MACH_RECEIVE_INVALID_DATA;
+    } else {
+        // The ABI lock pins the queued packet, not the region table. Keep
+        // validation and all three inline copies in one MM read transaction.
+        // Never hold this extra lock while waiting, mapping OOL data or polling.
+        unsigned held = task->locks_held;
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        int error = guest_memory_prefix(memory, (GuestAddress){address}, *size, GUEST_WRITE) != *size ||
+                    guest_copy_out(memory, address, &packet->header, sizeof(packet->header)) ||
+                    guest_copy_out(memory, address + sizeof(packet->header), packet->body, aligned - sizeof(packet->header)) ||
+                    guest_copy_out(memory, address + aligned, trailer, trailer[1]);
+        kernel_lock_narrow(task, held);
+        if (error) return MACH_RECEIVE_INVALID_DATA;
+    }
     if (task->record.log)
         record_ipc(task, REC_MACH_RECEIVE, port->channel, packet->record_sequence,
                    port->name, 0, 0, (uint32_t)packet->header.id, 0, 0);
@@ -7211,6 +7226,18 @@ static int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin,
                             }
                         }
                     }
+                }
+            }
+            // The host notification table is outside the guest's POSIX shm
+            // namespace. Keep the live server token and use libnotify's
+            // plain check path, without mapping any host-wide state.
+            if ((service_flags & DARWIN_SERVICE_FLAG_NOTIFY) && id == 1012) {
+                DarwinNotifyCheckReply check;
+                memcpy(&check, native, sizeof(check));
+                if (check.header.id == 1112 && check.header.size == sizeof(check) &&
+                    !(check.header.bits & 0x80000000u) && !check.result && !check.status && check.shm_size > 0) {
+                    check.shm_size = check.slot = -1;
+                    memcpy(native, &check, sizeof(check));
                 }
             }
             result = darwin_service_reply(task, darwin, service_flags, native, reply_name, address, capacity);
