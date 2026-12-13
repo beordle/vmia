@@ -25,7 +25,7 @@ def timeout(*_):
     raise TimeoutError("no progress within the handoff deadline")
 
 
-def exercise(root, vmia, pack, rounds, remote, cpu):
+def exercise(root, vmia, pack, rounds, remote, cpu, listener=None):
     tool = [sys.executable, str(TOOLS / "handoff.py")]
     store = root / "ledger"
     base = ["--store", store, "--vmia", vmia, "--root", pack]
@@ -33,6 +33,8 @@ def exercise(root, vmia, pack, rounds, remote, cpu):
     endpoint = root / "endpoint"
     if remote:
         command = 'exec ' + shlex.join([sys.executable, str(HERE / "live_handoff.py"), "endpoint"]) + ' "$1"'
+        if listener:
+            command += " " + shlex.quote(listener)
     else:
         command = f"""export VMIA_HOME={shlex.quote(str(root / 'peer'))}
 if [ "$1" = receive ]; then
@@ -230,9 +232,10 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=100)
     parser.add_argument("--cpu")
     parser.add_argument("--remote", action="store_true")
+    parser.add_argument("--listener")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("rounds must be positive")
     signal.signal(signal.SIGALRM, timeout)
     with tempfile.TemporaryDirectory(dir="/tmp") as work:
-        exercise(Path(work).resolve(), args.vmia.resolve(), args.pack.resolve(), args.rounds, args.remote, args.cpu)
+        exercise(Path(work).resolve(), args.vmia.resolve(), args.pack.resolve(), args.rounds, args.remote, args.cpu, args.listener)

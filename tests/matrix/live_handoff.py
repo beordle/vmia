@@ -66,12 +66,64 @@ def tls(server):
 
 
 @contextlib.contextmanager
-def accept(timeout=60):
-    context = tls(True)
+def listener():
     with socket.socket() as server:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind(address())
         server.listen(1)
+        yield server
+
+
+@contextlib.contextmanager
+def warm_listener():
+    # A single pending TCP connection can queue while the guest runs. Pass
+    # only the listener to each short-lived Linux wrapper. Every operation
+    # still accepts its own connection and verifies its own TLS peer.
+    with tempfile.TemporaryDirectory(dir="/tmp") as work, listener() as server, \
+            socket.socket(socket.AF_UNIX) as local:
+        path = str(Path(work) / "listener")
+        local.bind(path)
+        local.listen(1)
+        done = threading.Event()
+
+        def share():
+            while True:
+                client, _ = local.accept()
+                with client:
+                    if done.is_set():
+                        return
+                    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                        socket.send_fds(client, [b"L"], [server.fileno()])
+
+        thread = threading.Thread(target=share, daemon=True)
+        thread.start()
+        try:
+            yield path
+        finally:
+            done.set()
+            with socket.socket(socket.AF_UNIX) as wake:
+                wake.connect(path)
+            thread.join()
+
+
+@contextlib.contextmanager
+def borrow_listener(path):
+    if not path:
+        with listener() as server:
+            yield server
+        return
+    with socket.socket(socket.AF_UNIX) as local:
+        local.connect(path)
+        tag, fds, _, _ = socket.recv_fds(local, 1, 1)
+        check(tag == b"L" and len(fds) == 1, "no paired listener")
+    with socket.socket(fileno=fds[0]) as server:
+        yield server
+
+
+@contextlib.contextmanager
+def accept(timeout=60, path=None):
+    context = tls(True)
+    with borrow_listener(path) as server:
         server.settimeout(timeout)
         conn, _ = server.accept()
     with conn:
@@ -104,11 +156,11 @@ def relay(src, dst):
     return offered
 
 
-def endpoint(action):
+def endpoint(action, path=None):
     # Invoked via handoff.py --to. Forward only the protocol's known messages.
     src, dst = sys.stdin.buffer, sys.stdout.buffer
     start = time.monotonic_ns()
-    with accept(150 if action == "ping" else 60) as peer:
+    with accept(150 if action == "ping" else 60, path) as peer:
         connected = time.monotonic_ns()
         if action == "ping":
             send(peer, b"ping\n")
@@ -121,7 +173,11 @@ def endpoint(action):
             return 0
         if action == "send":
             send(peer, b"send\n")
-            send(peer, src.readline(128))
+            request = src.readline(128)
+            if not request:
+                return 1
+            requested = time.monotonic_ns()
+            send(peer, request)
             if Path("mode").read_text() == "source-drop":
                 # A whole cut proves the remote source is frozen. Disconnect
                 # before the authority receives it or sends a retirement.
@@ -132,7 +188,8 @@ def endpoint(action):
             offered = relay(peer, dst)
             print("handoff return", json.dumps({
                 "connect_ms": (connected - start) // 1000000,
-                "offer_ms": (offered - connected) // 1000000,
+                "wait_request_ms": (requested - connected) // 1000000,
+                "offer_ms": (offered - requested) // 1000000,
                 "relay_ms": (time.monotonic_ns() - offered) // 1000000,
             }), file=sys.stderr, flush=True)
             if src.read(1) != b"C":
@@ -182,23 +239,18 @@ def endpoint(action):
 
 def serve(peer, mode):
     import handoff
-    cmd = [sys.executable, TOOL, "send" if mode == "send" else "receive", "--vmia", PUBLIC / "vmia.exe"]
-    cmd += ["--cache", Path("active-bases").absolute(), "--timings"]
-    if mode != "send":
-        cmd += ["--root", PACK]
-        if mode == "lazy":
-            cmd.append("--lazy")
-    launched = time.monotonic_ns()
+    cache = Path("active-bases").absolute()
+    if mode == "send":
+        # Already inside the authenticated endpoint. Use the same one-shot
+        # operation as the CLI without launching another interpreter or relay.
+        if handoff.send_cut(peer, peer, PUBLIC / "vmia.exe", cache, timings=True):
+            send(peer, b"RETIRED\n")
+        return
+    cmd = [sys.executable, TOOL, "receive", "--vmia", PUBLIC / "vmia.exe",
+           "--cache", cache, "--timings", "--root", PACK]
+    if mode == "lazy":
+        cmd.append("--lazy")
     with handoff.child(cmd) as worker:
-        if mode == "send":
-            send(worker.stdin, peer.readline(128))
-            offered = relay(worker.stdout, peer)
-            print("handoff agent", json.dumps({"launch_to_offer_ms": (offered - launched) // 1000000,
-                  "relay_ms": (time.monotonic_ns() - offered) // 1000000}), flush=True)
-            if peer.read(1) == b"C":
-                handoff.retire(worker)
-                send(peer, b"RETIRED\n")
-            return
         send(worker.stdin, peer.readline(32))
         send(peer, handoff.pinned(worker))
         if not peer.peek(1):
@@ -282,14 +334,14 @@ def windows():
     raise RuntimeError("timed out waiting for a controller request") from last_error
 
 
-def exercise(root, program, mode, failovers, recover=False, measure_bytes=False):
+def exercise(root, program, mode, failovers, recover, measure_bytes, listener_path):
     import handoff
     store = root / "ledger"
     base = ["--store", store, "--vmia", Path("linux/vmia").absolute(), "--root", PACK]
     tool = [sys.executable, TOOL]
     wrapper = root / "endpoint"
     wrapper.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "endpoint"]) +
-                       ' "$1"\n')
+                       ' "$1" ' + shlex.quote(listener_path) + '\n')
     wrapper.chmod(0o700)
     move = [*tool, "move", *base, "--timings", "--revision", "0", "--to", wrapper]
     env = dict(os.environ, VMIA_HOME=str(root / "home"))
@@ -376,7 +428,7 @@ def exercise(root, program, mode, failovers, recover=False, measure_bytes=False)
                 handoff_bytes.measure(store, authority, PACK, "codec.so", mode)
 
 
-def test(measure_bytes=False):
+def test(listener_path, measure_bytes=False, soak=False):
     python = ["/usr/bin/python3", "-B", "/live_writer.py"]
     node = ["/usr/bin/node", "/live_writer.js"]
     # Repeat the multithreaded workload in both directions. Each run has an
@@ -388,16 +440,19 @@ def test(measure_bytes=False):
              (["/usr/bin/counter", "--fork", "--shared-image"], "lazy", [], False)]
     failures = []
     try:
+        if soak:
+            subprocess.run([sys.executable, PUBLIC / "handoff_soak.py", "linux/vmia", PACK, "--cpu", "x86-64-v2",
+                            "--remote", "--listener", listener_path], check=True, timeout=900)
         for program, mode, faults, recover in cases:
             print("Live handoff", program, mode, flush=True)
             try:
                 with tempfile.TemporaryDirectory(dir="/tmp") as work:
-                    exercise(Path(work), program, mode, faults, recover, measure_bytes)
+                    exercise(Path(work), program, mode, faults, recover, measure_bytes, listener_path)
             except Exception:
                 traceback.print_exc()
                 failures.append((program, mode, recover))
     finally:
-        endpoint("stop")
+        endpoint("stop", listener_path)
     check(not failures, failures)
 
 
@@ -408,6 +463,7 @@ if __name__ == "__main__":
     elif action == "windows":
         windows()
     elif action == "endpoint":
-        sys.exit(endpoint(sys.argv[2]))
+        sys.exit(endpoint(*sys.argv[2:]))
     elif action == "test":
-        test("--measure-bytes" in sys.argv[2:])
+        with warm_listener() as path:
+            test(path, "--measure-bytes" in sys.argv[2:], "--soak" in sys.argv[2:])
