@@ -7,11 +7,13 @@
 #include "core/instance/broker_role.h"
 #include "host/posix/errno_map.h"
 #include "host/posix/host_net_offline.h"
+#include "host/posix/serial.h"
 #include "../posix/ipc.h"
 #include "../posix/dialer_host.h"
 #include "core/net/dialer.h"
 #include "core/net/socket_state.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -34,6 +36,7 @@
 #include <sys/timerfd.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef SYS_pidfd_send_signal
@@ -280,6 +283,9 @@ enum {
     BIO_OWNER = 16,
     BIO_FDLOCKS = 17,
     BIO_PAGEMAP = 18,
+    BIO_LINKFILE = 19,
+    BIO_SERIAL = 20,
+    BIO_CACHE = 21,
     BIO_MAX_PAYLOAD = 4352,
     BIO_SHM_SLOTS = 16,
     BIO_SLOT_FREE = 0,
@@ -349,6 +355,10 @@ static struct {
 } broker;
 
 void linux_broker_set_caged(int caged) { broker.caged = caged; }
+
+// The instance's serial ports, as the process that forks the broker authorized them.
+static const HostSerialConfig *serials;
+void linux_broker_set_serials(const HostSerialConfig *config) { serials = config; }
 int linux_broker_is_caged(void) { return broker.caged; }
 
 void linux_broker_forget_dir(int dir_fd) {
@@ -728,6 +738,17 @@ int linux_broker_socket(int domain, int type, int protocol) {
     int out = -1;
     if (bio_call(BIO_SOCKET, domain, (uint32_t)type, protocol, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &out)) return -1;
     return out;
+}
+
+int linux_broker_serial_open(unsigned port, unsigned flags, int *out) {
+    *out = -1;
+    if (!bio_call(BIO_SERIAL, (int32_t)port, flags, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, out)) return 0;
+    return errno ? errno : EIO;
+}
+
+int linux_broker_link_file(int file, int dir_fd, const char *name) {
+    int fds[2] = {dir_fd, file};
+    return bio_call(BIO_LINKFILE, 0, 0, 0, name, strlen(name), NULL, 0, fds, 2, NULL, 0, NULL);
 }
 
 int linux_broker_fchmod(int fd, unsigned mode) {
@@ -1113,6 +1134,152 @@ static int sender_pagemap(int64_t sender, uint64_t first, int32_t count, unsigne
     return (int)bytes;
 }
 
+// ---- Translations kept for later instances (refactor/30-persistent-translations.md, section 4) -----
+//
+// The directory is the broker's: a worker in its sandbox has no path into the state directory
+// (enter_linux_sandbox), and opens nothing there itself. The instance's first process names its file
+// once, before it runs anything, and then reads that file and writes a new one through descriptors
+// the broker gives it; the broker renames, touches, removes and sweeps.
+
+enum { CACHE_DAYS = 30, CACHE_NAME_BYTES = 16 };
+
+static struct {
+    char directory[4096];                // "": nothing is kept
+    char name[CACHE_NAME_BYTES + 1];     // the file pid 1 named, "" before it did
+    char temporary[CACHE_NAME_BYTES + 32]; // the one it writes, "" when none is open
+} cache;
+
+void linux_broker_set_translation_cache(const char *directory) {
+    if (directory && strlen(directory) < sizeof(cache.directory)) strcpy(cache.directory, directory);
+    else cache.directory[0] = 0;
+}
+
+// Makes `path` a directory, with the ones it is in: 0, or -1.
+static int make_directories(char *path) {
+    for (char *slash = path + 1; *slash; ++slash) {
+        if (*slash != '/') continue;
+        *slash = 0;
+        int error = mkdir(path, 0700) && errno != EEXIST;
+        *slash = '/';
+        if (error) return -1;
+    }
+    return mkdir(path, 0700) && errno != EEXIST ? -1 : 0;
+}
+
+// Files of the directory no instance took for CACHE_DAYS go (a take touches its file), and files
+// half written by an instance that ended a day ago.
+static void cache_sweep(int directory) {
+    int listed = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *dir = listed < 0 ? NULL : fdopendir(listed);
+    if (!dir) {
+        if (listed >= 0) close(listed);
+        return;
+    }
+    time_t now = time(NULL);
+    for (struct dirent *entry; (entry = readdir(dir));) {
+        struct stat status;
+        if (entry->d_name[0] == '.' || fstatat(dirfd(dir), entry->d_name, &status, AT_SYMLINK_NOFOLLOW) ||
+            !S_ISREG(status.st_mode))
+            continue;
+        time_t age = now - status.st_mtime;
+        if (age > (time_t)CACHE_DAYS * 86400 || (strstr(entry->d_name, ".tmp.") && age > 86400))
+            unlinkat(dirfd(dir), entry->d_name, 0);
+    }
+    closedir(dir);
+}
+
+static int cache_name_valid(const char *name, size_t length) {
+    if (length != CACHE_NAME_BYTES) return 0;
+    for (size_t i = 0; i < length; ++i)
+        if (!((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'f'))) return 0;
+    return 1;
+}
+
+// One step of LinuxBrokerCache for the instance's first process: 0 (with a descriptor in *out for
+// OPEN and WRITE), or a negative errno.
+static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, int *out) {
+    *out = -1;
+    if (!cache.directory[0]) return -ENOENT;
+    if (step == LINUX_BROKER_CACHE_OPEN) {
+        if (cache.name[0]) return -EPERM; // named once, before the guest ran
+        if (!cache_name_valid(name, length)) return -EINVAL;
+        memcpy(cache.name, name, length);
+        cache.name[length] = 0;
+    } else if (!cache.name[0]) {
+        return -EPERM;
+    }
+    char path[sizeof(cache.directory)];
+    strcpy(path, cache.directory);
+    if (make_directories(path)) return -errno;
+    int directory = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0) return -errno;
+    int error = 0;
+    switch (step) {
+    case LINUX_BROKER_CACHE_OPEN:
+        *out = openat(directory, cache.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (*out < 0) error = -errno;
+        break;
+    case LINUX_BROKER_CACHE_TAKEN:
+        // Taken now (cache_sweep).
+        if (utimensat(directory, cache.name, NULL, AT_SYMLINK_NOFOLLOW)) error = -errno;
+        break;
+    case LINUX_BROKER_CACHE_REFUSED:
+        // Not one this build can take: it never will.
+        if (unlinkat(directory, cache.name, 0)) error = -errno;
+        break;
+    case LINUX_BROKER_CACHE_WRITE:
+        if (cache.temporary[0]) unlinkat(directory, cache.temporary, 0);
+        snprintf(cache.temporary, sizeof(cache.temporary), "%s.tmp.%ld", cache.name, (long)getpid());
+        unlinkat(directory, cache.temporary, 0); // one an instance of this pid left
+        *out = openat(directory, cache.temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (*out < 0) {
+            error = -errno;
+            cache.temporary[0] = 0;
+        }
+        break;
+    case LINUX_BROKER_CACHE_KEEP:
+        // Renamed whole, or not at all: a reader sees an old file, a new one, or none.
+        if (!cache.temporary[0]) error = -EPERM;
+        else if (renameat(directory, cache.temporary, directory, cache.name)) error = -errno;
+        if (error && cache.temporary[0]) unlinkat(directory, cache.temporary, 0);
+        cache.temporary[0] = 0;
+        if (!error) cache_sweep(directory);
+        break;
+    case LINUX_BROKER_CACHE_DISCARD:
+    case LINUX_BROKER_CACHE_DROP:
+        if (cache.temporary[0]) unlinkat(directory, cache.temporary, 0);
+        cache.temporary[0] = 0;
+        if (step == LINUX_BROKER_CACHE_DROP) unlinkat(directory, cache.name, 0);
+        break;
+    default:
+        error = -EINVAL;
+    }
+    close(directory);
+    return error;
+}
+
+// A temporary file pid 1 did not finish (it ended without saying): it goes with the instance.
+static void cache_abandon(void) {
+    int unused;
+    if (cache.temporary[0]) cache_serve(LINUX_BROKER_CACHE_DISCARD, NULL, 0, &unused);
+}
+
+int linux_broker_cache(LinuxBrokerCache step, const char *name) {
+    int fd = -1;
+    size_t length = name ? strlen(name) : 0;
+    if (channel < 0) {
+        // No broker process (several guest processes in this host process): the worker's own.
+        int error = cache_serve(step, name, length, &fd);
+        if (error) {
+            errno = -error;
+            return -1;
+        }
+    } else if (bio_call(BIO_CACHE, (int32_t)step, 0, 0, name, length, NULL, 0, NULL, 0, NULL, 0, &fd)) {
+        return -1;
+    }
+    return step == LINUX_BROKER_CACHE_OPEN || step == LINUX_BROKER_CACHE_WRITE ? fd : 0;
+}
+
 static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t size, const int *fds, size_t count) {
     BrokerIoReply rep;
     memset(&rep, 0, sizeof(rep));
@@ -1136,7 +1303,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     const unsigned char *d2 = d1 + req.len1;
     char n1[256], n2[256];
     if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR && req.subop != BIO_FCHMOD &&
-        req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP) {
+        req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP && req.subop != BIO_SERIAL && req.subop != BIO_CACHE) {
         if (count < 2 || !valid_component((const char *)d1, req.len1)) {
             rep.base.error = -LINUX_EACCES;
             goto send;
@@ -1359,6 +1526,37 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         }
         if (got < 0) err = got;
         else rep.data_len = (uint32_t)got;
+        break;
+    }
+    case BIO_CACHE:
+        // The instance's first process alone, and its own file alone (cache_serve).
+        if (sender != broker.first || req.len2) err = -LINUX_EPERM;
+        else err = cache_serve((LinuxBrokerCache)req.arg1, (const char *)d1, req.len1, &out_fd);
+        break;
+    case BIO_SERIAL: {
+        // A port the instance was given (--serial), by its number: never another path.
+        int error = req.len1 || req.len2 || req.arg1 <= 0 ? EINVAL
+                                                          : host_serial_open(serials, (unsigned)req.arg1, req.arg2, &out_fd);
+        if (error) {
+            out_fd = -1;
+            err = -error;
+        }
+        break;
+    }
+    case BIO_LINKFILE: {
+        // The file the worker holds gets a name in a directory it holds: a regular file, never on a
+        // read-only mount. An unnamed file links only when the host's kernel says it may
+        // (I_LINKABLE), as the guest's would.
+        struct stat status;
+        if (count < 3) err = -LINUX_EBADF;
+        else if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
+        else if (fstat(fds[2], &status)) err = -errno;
+        else if (!S_ISREG(status.st_mode)) err = -LINUX_EPERM;
+        else {
+            char link[32];
+            snprintf(link, sizeof(link), "/proc/self/fd/%d", fds[2]);
+            if (linkat(AT_FDCWD, link, fds[1], n1, AT_SYMLINK_FOLLOW)) err = -errno;
+        }
         break;
     }
     case BIO_FCHMOD:
@@ -1639,6 +1837,7 @@ static _Noreturn void end_instance(int status) {
     }
     close(watch);
     close(channel);
+    cache_abandon();
     kernel_broker_end_members(&role, kill_member, NULL);
     // The instance's processes are all in the broker's host process group (the guest's groups are
     // the process table's).

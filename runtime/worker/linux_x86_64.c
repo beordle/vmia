@@ -736,6 +736,9 @@ static void receive_signals(KernelProcess *process) {
 // its pages are taken (and charged, under strict overcommit) only as they are written, where shared
 // anonymous memory is charged whole as it is mapped; most of it (the tables sized for the most an
 // instance may hold, the engine's shared translations) a run never touches.
+static void authorize_serial_ports(const RunSpec *spec);
+static const char *translation_cache(const RunSpec *spec, char *out, size_t size);
+
 static void open_instance(WorkerProcess *self) {
     KernelRecording *recording = NULL;
     if (worker.spec->record) {
@@ -754,8 +757,13 @@ static void open_instance(WorkerProcess *self) {
     // Every guest process in this host process (`multi`): the broker is a thread of it, and this
     // process formats the instance (refactor/13-broker.md, section 13). Otherwise the broker is a
     // host process of its own, which formats it before it forks this one.
+    authorize_serial_ports(worker.spec);
+    // The broker's, which names the files there (host/linux/broker.h, linux_broker_cache).
+    char kept[KERNEL_PATH_MAX];
+    linux_broker_set_translation_cache(translation_cache(worker.spec, kept, sizeof(kept)));
     if (!worker.multi) {
         const RunSpec *spec = worker.spec;
+        linux_broker_set_serials(&worker.serial);
         if (spec->root.host && *spec->root.host)
             linux_broker_add_mount(spec->root.host, spec->root.read_only || spec->root.immutable ||
                                                         spec->upper != NULL || spec->root_kind == RUN_ROOT_PACK);
@@ -1554,7 +1562,9 @@ static void install_standard_streams(WorkerProcess *self) {
 // A serial port the instance gives the guest (KernelSerialDevices.open).
 static int open_serial(const void *context, unsigned port, uint64_t kflags, GuestFdResource *out) {
     if ((kflags & KOPEN_ACCMODE) == KOPEN_ACCMODE) return -LINUX_EINVAL;
-    int fd, error = host_serial_open(context, port, (unsigned)kflags, &fd);
+    // With a broker process, the broker opens it: a worker in its sandbox opens no host path.
+    int fd, error = worker.multi ? host_serial_open(context, port, (unsigned)kflags, &fd)
+                                 : linux_broker_serial_open(port, (unsigned)kflags, &fd);
     if (error) return -(int)linux_errno_from_posix(error);
     return host_serial_file(fd, port, &kernel_block_hooks, out);
 }
@@ -1596,8 +1606,10 @@ static int open_terminal(uint32_t terminal, uint64_t kflags, KernelOpened *out) 
 }
 
 // --serial HOST GUEST: HOST may be a link to the device (/dev/serial/by-id/...); the port is the
-// device it names now, by its number (host/posix/serial.h).
-static void give_serial_ports(const RunSpec *spec) {
+// device it names now, by its number (host/posix/serial.h). Before the broker starts, which opens
+// the ports for the workers (they open no host path themselves, host/linux/broker.h): it has the
+// table as this process had it then.
+static void authorize_serial_ports(const RunSpec *spec) {
     worker.serial.by_number = 1;
     for (size_t i = 0; i < spec->serial_count; ++i) {
         const RunSerial *serial = &spec->serials[i];
@@ -1611,6 +1623,10 @@ static void give_serial_ports(const RunSpec *spec) {
                                : error == EEXIST ? "the guest's port, or the host's device, is given already" : strerror(error));
         }
     }
+}
+
+// The ports authorize_serial_ports gave are the guest's devices.
+static void give_serial_ports(void) {
     host_file_set_serials(&worker.serial);
     worker.mounts.vfs.dev.serial = (KernelSerialDevices){.ports = worker.serial.ports, .open = open_serial, .context = &worker.serial};
 }
@@ -1744,7 +1760,7 @@ static void mount_file_systems(WorkerProcess *self) {
     free(dirs);
     if (failed) fail(failed);
     worker.mounts.vfs.dev.open_terminal = open_terminal;
-    give_serial_ports(spec);
+    give_serial_ports();
     // core/ applies the guest's umask to what the guest creates.
     umask(0);
     char directory[KERNEL_PATH_MAX];
@@ -2770,6 +2786,7 @@ static const DirFsBrokerOps linux_dir_fs_broker = {
     .fdpath = linux_broker_fdpath,
     .fchmod = linux_broker_fchmod,
     .forget_dir = linux_broker_forget_dir,
+    .link_file = linux_broker_link_file,
 };
 
 static void enter_worker_cage(const RunSpec *spec, int restore) {

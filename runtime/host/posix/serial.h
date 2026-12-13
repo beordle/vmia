@@ -17,7 +17,7 @@ typedef struct {
     uint64_t host_id; // what the host's discovery knows the device by; 0: nothing beyond its node
 } HostSerialPort;
 
-typedef struct {
+typedef struct HostSerialConfig {
     uint64_t ports;
     HostSerialPort entries[KERNEL_SERIAL_PORTS];
     // Whether a port the host's discovery named (host_id) is still the device it was. NULL: none.

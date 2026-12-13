@@ -69,6 +69,9 @@ typedef struct {
     ssize_t (*fdpath)(int fd, char *out, size_t cap);
     int (*fchmod)(int fd, unsigned mode);
     void (*forget_dir)(int dir_fd);
+    // Gives open regular file `file` the name `name` in `dir_fd`, as linkat of its /proc/self/fd
+    // link with AT_SYMLINK_FOLLOW does (core/host_unnamed.h): 0, or -1 with errno.
+    int (*link_file)(int file, int dir_fd, const char *name);
 } DirFsBrokerOps;
 
 void dir_fs_set_broker(const DirFsBrokerOps *ops);

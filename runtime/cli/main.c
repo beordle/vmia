@@ -178,7 +178,10 @@ static int carry_out(int argc, char **argv) {
                 fputs("vmia: out of memory\n", stderr);
                 return INSTANCE_FAILED;
             }
-        } else if (command.spec.root_kind == RUN_ROOT_IMAGE && command.spec.image) {
+        } else if (command.spec.root_kind == RUN_ROOT_IMAGE && command.spec.image &&
+                   !run_spec_empty_root(&command.spec)) {
+            // An installed image is its directory; the empty root (`scratch`) is none, the worker's
+            // own tmpfs (core/fs/root.h).
             if (environment_resolve_image(state_dir, command.spec.image, environment.root, sizeof(environment.root)))
                 return INSTANCE_FAILED;
             command.spec.root_kind = RUN_ROOT_DIRECTORY;

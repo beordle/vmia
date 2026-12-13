@@ -43,7 +43,7 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 | 文件身份 | dev、inode、大小、mtime、ctime（都到纳秒），加"稳定期"规则 | ctime 用户态改不了，`cp -p`、`tar`、包管理器设回 mtime 也会换 ctime；粒度问题由稳定期规则挡住（26-shared-images.md，`kernel_file_settled`） |
 | 防损坏 | 写临时文件再 `rename`；读时只核对头部记的总长度与 `fstat` 的大小 | `rename` 原子，读者只会看到完整的文件；不对内容取校验和 |
 | 防篡改 | 不防 | 项目负责人的决定：缓存目录归用户，能写它的人本来就能改用户的程序 |
-| 谁写 | 实例的第一个进程（guest pid 1）正常退出时（Linux：`exit_process`） | 实例随 pid 1 结束（broker 随后杀掉其余成员，zygote 来不及做任何事），那时共享的翻译已经全了；pid 1 的 worker 有代码和索引的全部视图 |
+| 谁写 | 实例的第一个进程（guest pid 1）正常退出时（Linux：`exit_process`）；文件系统上的事（建目录、开文件、改名、删除、清扫）是 broker 的（Linux：`linux_broker_cache`，第 4.4 节） | 实例随 pid 1 结束（broker 随后杀掉其余成员，zygote 来不及做任何事），那时共享的翻译已经全了；pid 1 的 worker 有代码和索引的全部视图，但它在沙箱里，没有通往状态目录的路径 |
 
 ## 2. 已经有的
 
@@ -103,6 +103,16 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 目录：`$ELFRUN_CACHE_DIR`，否则 Linux `$XDG_CACHE_HOME/vmia/translations`（默认 `~/.cache/vmia/translations`），Windows `%LOCALAPPDATA%\vmia\translations`。名字：对"构建身份、共享银行基址、worker 被要求运行的程序（命令行上的路径，原样）、`ELFRUN_ROOT`"取 64 位 FNV-1a 哈希的十六进制。名字只是分文件：程序换了内容，区域的键对不上，块自然查不到，所以不需要按程序的文件身份起名，也就不必在装载之前解析路径。启动目录里超过 30 天没被载入过的文件，由存的那个进程顺手删除（看 mtime：载入时 `utimensat` 摸一下）。
 
 `ELFRUN_SHADOW_SHARE=0`（不共享）时不存也不取；`ELFRUN_CACHE_DIR=`（空）关掉持久化，实例内共享照旧。
+
+### 4.4 Linux：目录归 broker
+
+Linux 的 worker 在沙箱里（45-sandbox.md）：没有 Landlock 时（`--root /`、旧内核）它根本没有路径系统调用，有 Landlock 时状态目录不在放行之列（`enter_linux_sandbox`：不让 worker 碰别的实例的控制套接字和别的程序的缓存）。原来的做法是 worker 自己开、写、改名，结果两种沙箱下都既不取也不存（check L 的 `shadow-cache-*` 一直失败，main 上也是）。现在 worker 把文件交给 broker：
+
+- 进程表建好、broker 启动之前，worker 把缓存目录告诉 broker（`linux_broker_set_translation_cache`，`--debug no-translation-cache` 时是空）。
+- 第一个进程在 fork zygote、运行 guest 之前算出名字（第 4.3 节的哈希），用 `LINUX_BROKER_CACHE_OPEN` 报给 broker：只收一次，只收 pid 1 的宿主进程，名字必须是 16 位十六进制。broker 建目录、只读打开文件，把 fd 交回；没有文件答 `ENOENT`，这时照样会存。
+- 载入之后 `TAKEN`（broker 摸一下 mtime）或 `REFUSED`（不是这个构建能用的，broker 删掉）。
+- pid 1 退出时 `WRITE` 取一个新临时文件（`<名字>.tmp.<broker 的 pid>`）的写 fd，`shadow_cache_save` 写进去，然后按结果 `KEEP`（broker 改名换上去并清扫目录）、`DISCARD`（丢掉临时文件）或 `DROP`（连同旧文件一起删，超过上限时）。pid 1 没收尾就结束时，broker 在 `end_instance` 里删掉临时文件。
+- 一个宿主进程跑整个实例时（`--debug window=...`，没有 broker 进程）同一段代码在 worker 自己里做；这时如果有 Landlock，状态目录照样打不开，缓存不取不存（没有改）。
 
 ## 5. 取
 

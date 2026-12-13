@@ -34,7 +34,6 @@
 #include <asm/hwcap2.h>
 #include <asm/prctl.h>
 #include <cpuid.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -409,9 +408,11 @@ static struct {
     KernelCodeShare *area;
     KernelProcessTable *processes;
     struct Instance *instance;
-    // The file this instance's shared translations are kept in for later ones (refactor/30), "" for
-    // none; how many entries it gave the index; what made it (share_cache.h, ShadowCacheBanks.build).
+    // The file this instance's shared translations are kept in for later ones (refactor/30), as
+    // messages name it; how many entries it gave the index; what made it (share_cache.h,
+    // ShadowCacheBanks.build).
     char cache[4096];
+    int keeping; // the broker has the file's name: the first process keeps what it has when it ends
     long loaded;
     uint64_t build[4];
 } shared = {.code_fd = -1, .cells_fd = -1, .views_lock = PTHREAD_MUTEX_INITIALIZER};
@@ -506,31 +507,11 @@ static int sparse_memfd(const char *name, size_t size) {
 
 // ---- Kept for later instances (refactor/30-persistent-translations.md) ------------------------------
 
-enum { CACHE_DAYS = 30 };
 #define CACHE_LIMIT_DEFAULT (UINT64_C(64) << 20)
 
 static uint64_t fnv1a(uint64_t hash, const void *bytes, size_t size) {
     for (size_t i = 0; i < size; ++i) hash = (hash ^ ((const unsigned char *)bytes)[i]) * UINT64_C(0x100000001b3);
     return hash;
-}
-
-// Makes `path` a directory, with the ones it is in: 0, or -1.
-static int make_directories(char *path) {
-    for (char *slash = path + 1; *slash; ++slash) {
-        if (*slash != '/') continue;
-        *slash = 0;
-        int error = mkdir(path, 0700) && errno != EEXIST;
-        *slash = '/';
-        if (error) return -1;
-    }
-    return mkdir(path, 0700) && errno != EEXIST ? -1 : 0;
-}
-
-// The directory of kept translations into `out`, made when it is not there: 0, or -1 when there
-// is none (`directory` is NULL) or it cannot be made.
-static int cache_directory(const char *directory, char *out, size_t size) {
-    int n = directory ? snprintf(out, size, "%s", directory) : -1;
-    return n > 0 && (size_t)n < size ? make_directories(out) : -1;
 }
 
 // The worker's build, as its executable's identity says: any build, or another copy, is another.
@@ -542,24 +523,6 @@ static int worker_build(uint64_t build[4]) {
     build[2] = (uint64_t)self.st_size;
     build[3] = (uint64_t)self.st_ctim.tv_sec * 1000000000 + (uint64_t)self.st_ctim.tv_nsec;
     return 0;
-}
-
-// Files of the directory no instance took for CACHE_DAYS go (a load touches its file), and files
-// half written by a process that died a day ago.
-static void cache_sweep(const char *directory) {
-    DIR *dir = opendir(directory);
-    if (!dir) return;
-    time_t now = time(NULL);
-    for (struct dirent *entry; (entry = readdir(dir));) {
-        struct stat status;
-        if (entry->d_name[0] == '.' || fstatat(dirfd(dir), entry->d_name, &status, AT_SYMLINK_NOFOLLOW) ||
-            !S_ISREG(status.st_mode))
-            continue;
-        time_t age = now - status.st_mtime;
-        if (age > (time_t)CACHE_DAYS * 86400 || (strstr(entry->d_name, ".tmp.") && age > 86400))
-            unlinkat(dirfd(dir), entry->d_name, 0);
-    }
-    closedir(dir);
 }
 
 static int read_all(void *context, void *to, size_t size) {
@@ -601,26 +564,27 @@ static ShadowCacheBanks cache_banks(void *area, void (*lock)(void), void (*unloc
 }
 
 // The instance's first worker, before anything runs: the file for `program` names this instance's
-// file, and what it holds goes into the banks and `area`.
+// file, and what it holds goes into the banks and `area`. The broker opens it (host/linux/broker.h,
+// linux_broker_cache): the worker names no path in the state directory.
 static void cache_load(const char *program, const LinuxShadowShare *settings, KernelCodeShareArea *area) {
-    char directory[sizeof(shared.cache) - 64];
-    if (!program || !area || worker_build(shared.build) ||
-        cache_directory(settings->cache_directory, directory, sizeof(directory)))
-        return;
+    if (!program || !area || !settings->cache_directory || worker_build(shared.build)) return;
     const char *root = settings->root;
     uint64_t name = fnv1a(UINT64_C(0xcbf29ce484222325), shared.build, sizeof(shared.build));
     name = fnv1a(name, &shared.base, sizeof(shared.base));
     name = fnv1a(name, program, strlen(program) + 1);
     if (root) name = fnv1a(name, root, strlen(root) + 1);
-    snprintf(shared.cache, sizeof(shared.cache), "%s/%016llx", directory, (unsigned long long)name);
-    int fd = open(shared.cache, O_RDONLY | O_CLOEXEC);
-    struct stat status;
+    char file[32];
+    snprintf(file, sizeof(file), "%016llx", (unsigned long long)name);
+    int fd = linux_broker_cache(LINUX_BROKER_CACHE_OPEN, file);
+    if (fd < 0 && errno != ENOENT) return; // nothing kept either
+    shared.keeping = 1;
+    snprintf(shared.cache, sizeof(shared.cache), "%s/%s", settings->cache_directory, file); // for messages
     if (fd < 0) return;
+    struct stat status;
     if (!fstat(fd, &status)) {
         ShadowCacheBanks banks = cache_banks(area->bytes, no_lock, no_lock);
         shared.loaded = shadow_cache_load(&banks, read_all, &fd, (uint64_t)status.st_size);
-        if (shared.loaded >= 0) futimens(fd, NULL); // taken now (cache_sweep)
-        else unlink(shared.cache); // not one this build can take: it never will
+        linux_broker_cache(shared.loaded >= 0 ? LINUX_BROKER_CACHE_TAKEN : LINUX_BROKER_CACHE_REFUSED, NULL);
         if (debug_option("shadow-trace"))
             fprintf(stderr, "vmia-x86-shadow: %ld kept translations taken from %s\n", shared.loaded, shared.cache);
     }
@@ -629,30 +593,25 @@ static void cache_load(const char *program, const LinuxShadowShare *settings, Ke
 }
 
 void linux_shadow_share_keep(void) {
-    if (linux_broker_is_caged()) return;
-    if (!shared.base || !shared.area || !shared.cache[0]) return;
+    if (!shared.base || !shared.area || !shared.keeping) return;
+    shared.keeping = 0; // once
     const char *setting = debug_option("translation-cache-limit");
     uint64_t limit = setting ? strtoull(setting, NULL, 0) : CACHE_LIMIT_DEFAULT;
-    char temporary[sizeof(shared.cache) + 32];
-    snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", shared.cache, (long)getpid());
-    int fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    ShadowCacheBanks banks = cache_banks(shared.banks.area, shared_lock, shared_unlock);
-    ShadowCacheSaved saved = shadow_cache_save(&banks, shared.loaded, limit, write_all, &fd);
-    close(fd);
-    // Renamed whole, or not at all: a reader sees an old file, a new one, or none.
-    if (saved != SHADOW_CACHE_SAVED || rename(temporary, shared.cache)) unlink(temporary);
-    if (saved == SHADOW_CACHE_TOO_LARGE) unlink(shared.cache);
+    // A new file, which the broker puts in the old one's place (linux_broker_cache).
+    int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, NULL);
+    ShadowCacheSaved saved = SHADOW_CACHE_FAILED;
+    if (fd >= 0) {
+        ShadowCacheBanks banks = cache_banks(shared.banks.area, shared_lock, shared_unlock);
+        saved = shadow_cache_save(&banks, shared.loaded, limit, write_all, &fd);
+        close(fd);
+    }
+    LinuxBrokerCache step = saved == SHADOW_CACHE_SAVED ? LINUX_BROKER_CACHE_KEEP
+                            : saved == SHADOW_CACHE_TOO_LARGE ? LINUX_BROKER_CACHE_DROP : LINUX_BROKER_CACHE_DISCARD;
+    if (linux_broker_cache(step, NULL) && saved == SHADOW_CACHE_SAVED) saved = SHADOW_CACHE_FAILED;
     if (debug_option("shadow-trace"))
         fprintf(stderr, "vmia-x86-shadow: translations kept in %s: %s\n", shared.cache,
                 saved == SHADOW_CACHE_SAVED ? "saved" : saved == SHADOW_CACHE_UNCHANGED ? "nothing new"
                                          : saved == SHADOW_CACHE_TOO_LARGE ? "too large, dropped" : "failed");
-    if (saved == SHADOW_CACHE_SAVED) {
-        char *slash = strrchr(shared.cache, '/');
-        *slash = 0;
-        cache_sweep(shared.cache);
-        *slash = '/';
-    }
 }
 
 const DebugOptionInfo linux_shadow_debug_options[] = {

@@ -97,6 +97,35 @@ ssize_t linux_broker_fdpath(int fd, char *out, size_t cap);
 int linux_broker_socket(int domain, int type, int protocol);
 void linux_broker_forget_dir(int dir_fd);
 int linux_broker_fchmod(int fd, unsigned mode);
+// Translations kept for later instances (refactor/30-persistent-translations.md, section 4.3): the
+// directory they are in, set before linux_broker_start (NULL: none). Only the broker names paths in it.
+void linux_broker_set_translation_cache(const char *directory);
+// A step of the instance's first process with its file, the broker's (or, with no broker process, its
+// own): OPEN names it (`name`: 16 hexadecimal digits, once, before the guest runs) and returns a
+// descriptor that reads it; TAKEN says it was taken (it is touched), REFUSED that it could not be (it
+// goes); WRITE returns a descriptor of a new file to write in its place; KEEP puts that in its place,
+// DISCARD drops it, DROP drops it and the file. -1 with errno on failure (ENOENT: no file, or none kept).
+typedef enum {
+    LINUX_BROKER_CACHE_OPEN = 1,
+    LINUX_BROKER_CACHE_TAKEN,
+    LINUX_BROKER_CACHE_REFUSED,
+    LINUX_BROKER_CACHE_WRITE,
+    LINUX_BROKER_CACHE_KEEP,
+    LINUX_BROKER_CACHE_DISCARD,
+    LINUX_BROKER_CACHE_DROP,
+} LinuxBrokerCache;
+int linux_broker_cache(LinuxBrokerCache step, const char *name);
+
+struct HostSerialConfig;
+// The instance's --serial ports (host/posix/serial.h), set before linux_broker_start: the broker
+// opens them for its workers, which open no host path in their sandbox.
+void linux_broker_set_serials(const struct HostSerialConfig *config);
+// Opens guest port `port` (1-based) with the guest's KOPEN_* `flags` in the broker: 0 with the
+// descriptor in *out, or a host errno as host_serial_open's.
+int linux_broker_serial_open(unsigned port, unsigned flags, int *out);
+// Open regular file `file` gets the name `name` in `dir_fd` (DirFsBrokerOps.link_file): an unnamed
+// one that open(O_TMPFILE) without O_EXCL made, or one with names already. 0, or -1 with errno.
+int linux_broker_link_file(int file, int dir_fd, const char *name);
 // `count` (at most 512) of the worker's own /proc pagemap entries from page `first_page`, their
 // flags alone (no frame numbers): 0, or -1 with errno. For a caged worker, which opens no /proc path.
 int linux_broker_pagemap(uint64_t first_page, size_t count, uint64_t *entries);

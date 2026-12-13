@@ -660,6 +660,19 @@ expect_line shadow-cache-concurrent stdout 'value 2'
     share_check shadow-cache-concurrent "the file is whole" \
         '! cat "$out"/shadow-cache-concurrent.each.*.err | grep -q "^vmia-x86-shadow: -1 kept translations taken" &&
          [ "$(cache_taken shadow-cache-concurrent)" -ge 500 ]'
+# A root that is not the host's /: the worker is in the host's sandbox (Landlock where the host has
+# it), with no path into the state directory; the broker names the file and the worker reads and
+# writes it through the descriptors it gives (host/linux/broker.h, linux_broker_cache).
+if [ -n "${VMIA_TEST_ROOTFS:-}" ] && [ "$sharing" = 1 ]; then
+    rm -rf "$cache_home"
+    for name in shadow-cache-sandboxed-cold shadow-cache-sandboxed; do
+        expect "$name" 0 env VMIA_HOME="$cache_home" $cached --debug shadow-trace --root "$VMIA_TEST_ROOTFS" \
+            /bin/busybox sh -c 'echo kept'
+        expect_line "$name" stdout kept
+    done
+    share_check shadow-cache-sandboxed "the second run took the first one's translations" \
+        '[ "$(cache_taken shadow-cache-sandboxed)" -ge 500 ]'
+fi
 
 # Two processes run the same dynamic program one after the other (forked and exec'd by a third): the
 # second finds the blocks the first one translated in the index, and translates next to none of its own.

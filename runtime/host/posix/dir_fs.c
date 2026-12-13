@@ -637,6 +637,16 @@ static int fs_tmpfile(void *opaque, KernelFsNode dir, const char *path, uint64_t
     walk_close(&walk);
     int64_t file;
     char origin[KERNEL_PATH_MAX];
+#if defined(__linux__) && defined(O_TMPFILE)
+    if (!error && dir_fs_broker) {
+        // A caged worker opens nothing itself: the broker makes the file in the directory it is sent.
+        int flags = host_open_flags(kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_DIRECTORY));
+        int made = flags < 0 ? -1 : dir_fs_broker->openat(directory, ".", flags | O_TMPFILE, mode & 07777);
+        if (flags < 0) error = -LINUX_EOPNOTSUPP;
+        else if (made < 0) error = failure();
+        else file = made;
+    } else
+#endif
     if (!error) error = host_unnamed_create(directory, kflags, mode, &file);
     int described = error ? -1 : describe_fd(fs, directory, origin, sizeof(origin));
     if (directory >= 0) close(directory);
@@ -651,7 +661,10 @@ static int fs_link_file(void *opaque, const GuestFdResource *file, KernelFsNode 
     if (host_file_owner(file) != fs) return -LINUX_EXDEV;
     Walk walk;
     int error = walk_path(fs, to, to_path, 0, &walk);
-    if (!error) error = host_unnamed_link(host_file_fd(file), walk_top(&walk), walk.name);
+    if (!error && dir_fs_broker)
+        error = dir_fs_broker->link_file(host_file_fd(file), walk_top(&walk), walk.name) ? failure() : 0;
+    else if (!error)
+        error = host_unnamed_link(host_file_fd(file), walk_top(&walk), walk.name);
     walk_close(&walk);
     return error;
 }
