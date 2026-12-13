@@ -4852,6 +4852,8 @@ static int run_vector_calls(void) {
 }
 
 int main(int argc, char **argv) {
+    // A line as each check reports it, so that the output of a run that hangs ends where it hung.
+    setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc == 2 && !strcmp(argv[1], "proc-filesystems")) {
         check_proc_filesystems();
         return failures != 0;

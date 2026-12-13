@@ -240,15 +240,55 @@ selected() { # name
 
 failed=
 passed=0
+host_tree() { # pid: the process and every process under it, one per line
+    printf '%s\n' "$1"
+    for child in $(cat /proc/"$1"/task/*/children 2>/dev/null); do host_tree "$child"; done
+}
+# A run that has not ended after EXPECT_HUNG seconds hung: it is ended and fails as such, so that a
+# lost wake-up fails the check instead of leaving it running for ever. It says nothing of how long a
+# guest may take: the limit is far above any test's run, and a test that waits for something to
+# happen waits without one. The command may be a function of this script, so it runs in a subshell,
+# and what is ended is that subshell's tree of host processes: stopped first, so that none forks
+# out of it, then killed.
+EXPECT_HUNG=1200
+watched() { # stdout stderr command...: runs the command; sets hung=1 if it had to be ended
+    watched_out=$1 watched_err=$2
+    shift 2
+    hung=
+    rm -f "$out/.hung"
+    "$@" >"$watched_out" 2>"$watched_err" </dev/null &
+    watched_job=$!
+    (
+        trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+        sleep "$EXPECT_HUNG" & nap=$!
+        wait "$nap"
+        : >"$out/.hung"
+        # shellcheck disable=SC2046 # one pid per word
+        kill -STOP $(host_tree "$watched_job") 2>/dev/null || :
+        # shellcheck disable=SC2046
+        kill -KILL $(host_tree "$watched_job") 2>/dev/null || :
+    ) &
+    watched_dog=$!
+    watched_status=0
+    wait "$watched_job" || watched_status=$?
+    kill -TERM "$watched_dog" 2>/dev/null || :
+    wait "$watched_dog" 2>/dev/null || :
+    if [ -e "$out/.hung" ]; then rm -f "$out/.hung"; hung=1; fi
+    return "$watched_status"
+}
 expect() { # name expected-status command...
     selected "$1" || return 0
     name=$1 expected=$2
     shift 2
     status=0
-    "$@" >"$out/$name.out" 2>"$out/$name.err" </dev/null || status=$?
+    watched "$out/$name.out" "$out/$name.err" "$@" || status=$?
     if [ "$status" -eq "$expected" ]; then
         passed=$((passed + 1))
         printf '%s: ok\n' "$name"
+    elif [ -n "$hung" ]; then
+        printf '%s: FAILED (hung: still running after %s s; its last output below)\n' "$name" "$EXPECT_HUNG"
+        sed 's/^/    /' "$out/$name.out" "$out/$name.err" | tail -n 30
+        failed="$failed $name"
     else
         printf '%s: FAILED (status %s, expected %s)\n' "$name" "$status" "$expected"
         sed 's/^/    /' "$out/$name.out" "$out/$name.err" | tail -n 30
@@ -1702,10 +1742,6 @@ expect "$test_name" 0 $restore --lazy --root "$confined" "$out/shadow-snapshot-c
 expect_line "$test_name" stdout 'count 59'
 expect_line "$test_name" stdout done
 # The host processes of a run: the first and all its descendants.
-host_tree() { # pid
-    printf '%s\n' "$1"
-    for child in $(cat /proc/"$1"/task/*/children 2>/dev/null); do host_tree "$child"; done
-}
 test_name=shadow-stop-continue
 if selected "$test_name"; then
     : >"$out/$test_name.out"

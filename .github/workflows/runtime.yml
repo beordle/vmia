@@ -5,7 +5,16 @@ name: runtime
 on:
   push:
     branches: [main]
+  # The merge gate: a pull request into main from this repository runs the Linux suite (gate
+  # below), which branch protection can require before the merge.
+  pull_request:
+    branches: [main]
   workflow_dispatch:
+
+# A newer push to a pull request replaces its running gate; main's runs all finish.
+concurrency:
+  group: runtime-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -27,6 +36,20 @@ jobs:
       macos: true
       wine: true
       go: true
+
+  # The Linux suite (vmia:ci-linux) on the merge of a pull request into main, from a branch of this
+  # repository (a fork's code never reaches the project's runners) that the maintainer pushed.
+  # The other suites run once it is merged (suites, above).
+  gate:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.event.pull_request.head.repo.id == github.repository_id &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle'
+    uses: ./.github/workflows/suites.yml
+    with:
+      ref: ${{ github.sha }}
+      linux: true
 
   go-crossover:
     if: >-
