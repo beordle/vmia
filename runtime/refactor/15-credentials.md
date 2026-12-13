@@ -848,3 +848,13 @@ password-setting path. Their exact macOS 26 operations and response formats
 remain unknown. A `sysadminctl -addUser` attempt in the preceding boot also
 timed out before creating its account record. GUI login and Finder remain
 unverified.
+
+The hash-bearing clone was then left booting for about 12 minutes. Its
+WindowServer, loginwindow and opendirectoryd stayed alive, but the captured
+1280x720 frame remained entirely black and SecurityAgent was not launched.
+The waitgraph showed a loginwindow thread waiting synchronously on `lsd`,
+while loginwindow's main thread waited on CoreServicesInternal's file-cache
+lock. `lsd` had 64 workqueue workers and a running main loop. The boot was
+stopped deliberately. Password validation is now separately proven; this
+boot did not reach a graphical password prompt or Finder. The next diagnosis
+is the LaunchServices/file-cache wait and its effect on loginwindow startup.
