@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { Vmia } from "../../runtime/embed/js/vmia.mjs";
+import { freezeCounter, restoreCounter } from "../migrate/wasm_host.mjs";
 
 const [mode, wasmPath, packPath, rosettaVmia] = process.argv.slice(2);
 if (!mode || !wasmPath || !packPath || (mode === "wasm-rosetta" && !rosettaVmia)) {
@@ -20,7 +20,6 @@ if (!mode || !wasmPath || !packPath || (mode === "wasm-rosetta" && !rosettaVmia)
 
 const wasmModule = await WebAssembly.compile(fs.readFileSync(wasmPath));
 const packBytes = fs.readFileSync(packPath);
-const decoder = new TextDecoder();
 
 function checkTicks(label, preOut, postOut) {
   const preTicks = [...preOut.matchAll(/^tick (\d+)$/gm)].map((m) => Number(m[1]));
@@ -36,58 +35,14 @@ function checkTicks(label, preOut, postOut) {
   console.log(`[OK] ${label} (frozen@tick ${last} -> resumed@tick ${first} .. DONE)`);
 }
 
+// The counter frozen and restored in vmia.wasm, as tests/migrate/across.py's wasm host does it.
 async function freezeWasmCounter() {
-  let out = "";
-  let err = "";
-  let snap = null;
-  let frozenOut = "";
-  let vmia = null;
-  vmia = await Vmia.load(wasmModule, {
-    stdout: (chunk) => {
-      const s = decoder.decode(chunk, { stream: true });
-      out += s;
-      if (!snap && /^tick 1$/m.test(out)) {
-        frozenOut = out;
-        snap = vmia.snapshot();
-      }
-    },
-    stderr: (chunk) => {
-      err += decoder.decode(chunk, { stream: true });
-    },
-  });
-  vmia.image("alpine", packBytes);
-  const rc = await vmia.run(["run", "--debug", "core-layout", "--cpu", "x86-64-v2", "alpine", "/usr/bin/counter"]);
-  if (rc !== 0 || !snap || snap.length < 4096) {
-    console.error("freezeWasmCounter failed:", { rc, snapLen: snap?.length, out, err });
-    process.exit(1);
-  }
-  return { snap, preOut: frozenOut };
+  const { snap, before } = await freezeCounter(wasmModule, packBytes);
+  return { snap, preOut: before };
 }
 
-async function restoreInWasm(snapBytes) {
-  let out = "";
-  let err = "";
-  const vmia = await Vmia.load(wasmModule, {
-    stdout: (chunk) => {
-      out += decoder.decode(chunk, { stream: true });
-    },
-    stderr: (chunk) => {
-      err += decoder.decode(chunk, { stream: true });
-    },
-  });
-  vmia.image("alpine", packBytes);
-  vmia.snapshotSource(snapBytes.length, (offBig, len, dst) => {
-    const off = Number(offBig);
-    if (off < 0 || off + len > snapBytes.length) return -5;
-    dst.set(snapBytes.subarray(off, off + len));
-    return 0;
-  });
-  const rc = await vmia.run(["restore", "--lazy", "--remap", "/", "--root", "alpine", "mem://snap"]);
-  if (rc !== 0) {
-    console.error("restoreInWasm failed:", { rc, out, err });
-    process.exit(1);
-  }
-  return out;
+function restoreInWasm(snapBytes) {
+  return restoreCounter(wasmModule, packBytes, snapBytes);
 }
 
 if (mode === "wasm-self") {

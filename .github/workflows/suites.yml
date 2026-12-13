@@ -148,7 +148,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-moon-zig
         with:
-          node: 'false'
+          node: 'true'
       - name: Stage the Windows worker and the guest smoke test
         run: |
           export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
@@ -157,6 +157,33 @@ jobs:
         with:
           name: windows-stage
           path: ${{ runner.temp }}/windows-stage/
+          retention-days: 3
+          overwrite: true
+      # A running guest carried between hosts (tests/migrate/across.py): frozen here by the Linux
+      # vmia and by vmia.wasm, restored by each, then by the Windows vmia (windows), whose own
+      # snapshot goes back to both (migrate-return).
+      - name: Migration between Linux and WebAssembly; freeze for Windows
+        run: |
+          set -eu
+          export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+          a="$RUNNER_TEMP/across"
+          sh tests/migrate/across_stage.sh "$a" --no-windows
+          for host in linux wasm; do
+            runner="$a/linux/vmia"; [ "$host" = wasm ] && runner="$a/wasm/vmia.wasm"
+            python3 tests/migrate/across.py freeze "$host" "$runner" "$a/counter.pack" "$a/snaps"
+          done
+          for from in linux wasm; do
+            python3 tests/migrate/across.py restore linux "$a/linux/vmia" "$a/counter.pack" "$a/snaps" "$from"
+            python3 tests/migrate/across.py restore wasm "$a/wasm/vmia.wasm" "$a/counter.pack" "$a/snaps" "$from"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: across
+          path: |
+            ${{ runner.temp }}/across/counter.pack
+            ${{ runner.temp }}/across/snaps/
+            ${{ runner.temp }}/across/linux/vmia
+            ${{ runner.temp }}/across/wasm/vmia.wasm
           retention-days: 3
           overwrite: true
 
@@ -187,6 +214,37 @@ jobs:
           python tests/windows/native_smoke.py --worker (Join-Path $stage 'vmia-engine-test.exe') `
             --stage $stage --out (Join-Path $env:RUNNER_TEMP 'windows-smoke')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: across
+          path: ${{ runner.temp }}/across
+      - name: Migration to and from Windows
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $a = Join-Path $env:RUNNER_TEMP 'across'
+          $vmia = Join-Path $env:RUNNER_TEMP 'windows-stage\vmia-engine-test.exe'
+          $pack = Join-Path $a 'counter.pack'
+          $snaps = Join-Path $a 'snaps'
+          foreach ($from in 'linux', 'wasm') {
+            python tests/migrate/across.py restore windows $vmia $pack $snaps $from
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python tests/migrate/across.py freeze windows $vmia $pack $snaps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/migrate/across.py restore windows $vmia $pack $snaps windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: across-windows
+          path: |
+            ${{ runner.temp }}/across/snaps/windows.snap
+            ${{ runner.temp }}/across/snaps/windows.before
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -197,6 +255,36 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
           overwrite: true
+
+  migrate-return:
+    if: inputs.windows
+    needs: [windows-stage, windows]
+    # The Windows vmia's snapshot (the windows job's) restored by the Linux vmia and by vmia.wasm.
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-moon-zig
+        with:
+          node: 'true'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: across
+          path: ${{ runner.temp }}/across
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: across-windows
+          path: ${{ runner.temp }}/across/snaps
+      - name: Migration from Windows to Linux and WebAssembly
+        run: |
+          set -eu
+          a="$RUNNER_TEMP/across"
+          chmod +x "$a/linux/vmia"
+          python3 tests/migrate/across.py restore linux "$a/linux/vmia" "$a/counter.pack" "$a/snaps" windows
+          python3 tests/migrate/across.py restore wasm "$a/wasm/vmia.wasm" "$a/counter.pack" "$a/snaps" windows
 
   go:
     if: inputs.go

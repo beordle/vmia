@@ -454,6 +454,8 @@ Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tm
 
 **浏览器页面推回。** 浏览器页面（`embed/web/`）的 Push Back 在页面里拍下终端上的登录 shell（`snapshotAsync`，`vmia.wasm` 的 `vmia_snapshot_take`），PUT 到 `serve.mjs` 的 `/cos/`，原生 `vmia restore --root rootfs.pack SNAP` 接着跑：变量、工作目录和终端（`/dev/pts/0`，PTY 按 `KERNEL_SNAPSHOT_FILE_PTY` 保存）都在。页面默认带 GPU（`?gpu` 缺省为 auto），所以有 GPU 驱动的挂载；它们是"随设备提供"的（见"挂载"），原生恢复方没有 GPU 也接得上。以前清单挂载没有快照钩子，带 GPU 的页面一律拍不了，而 Node（`node.mjs`，没有 `--gpu`）拍得了，这就是两者的差别。拍不了时 worker 不再把原因写进 guest 的终端，而是留给嵌入方：`vmia_snapshot_error` 导出 core 的原因，`vmia.mjs` 的 `snapshotError`，页面显示 "vmia: no snapshot: <原因>"，和原生 `vmia snapshot` 一样。检查：check H（`tests/web/run.sh`、`tests/web/page.mjs` 的 push back，隔离和不隔离各一次）：拍、页面里的 shell 继续、原生恢复后继续，以及打开着驱动文件时按 core 的原因拒绝。
 
+**跨主机迁移矩阵（CI）。** `tests/migrate/across.py` 让一个正在运行的 guest 在不同机器之间搬：计数程序（`tests/matrix/counter.c`，在 rootfs pack 里）在一台主机上第 2 拍时被冻结（原生 vmia 用 `vmia snapshot --exit`，vmia.wasm 用 `tests/migrate/wasm_host.mjs`），在另一台主机上从第 3 拍接着数到 DONE。`suites.yml` 分三段跑六个方向：`windows-stage`（Linux runner）冻结 Linux 和 WebAssembly 的，并做 Linux↔WebAssembly 的四个恢复（含各自恢复自己的）；`windows`（Windows 真机）恢复这两个，再冻结自己的并自己恢复；`migrate-return`（Linux runner）用 Linux 和 WebAssembly 恢复 Windows 的。这替代了去掉 wine 后没了的检查 M 中 Linux↔Windows 的那部分（M 的其余用例：信号帧、fake-ip、`/dev/shm`、状态对象，仍只在 wine 下有，Windows 真机上还没跑）。macOS 不在矩阵里：没有 macOS runner，Mac 上仍用 `tests/matrix/cross_os_migrate.sh` 和 `wasm_cross_migrate.mjs` 手动跑。本机能跑其中 Linux↔WebAssembly 的部分：`sh tests/migrate/across_stage.sh OUT --no-windows`，再按 `suites.yml` 的那一步调用 `across.py`。
+
 **演示**（`tests/migrate/run.sh` 自动做这些；`$S` 是一个工作目录，Wine 把 Linux 的 `/` 看成 `Z:\`）：
 
 ```sh
