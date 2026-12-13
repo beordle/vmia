@@ -66,7 +66,6 @@ typedef struct {
 } Regs;
 
 static Regs native_in;
-static volatile int exit_which;
 uint64_t ir_diff_saved_rsp, ir_diff_ctx;
 int ir_diff_which;
 
@@ -495,10 +494,34 @@ typedef struct {
 
 // Builds an instruction of `spec`: prefixes, opcode, ModRM (a register, or memory through a base
 // and maybe an index, never RIP-relative), displacement and immediate, all random.
+// What the interpreter does as Intel's CPUs do (refactor/37-ir.md, 11.6), and another vendor's do
+// otherwise, is not generated on a host that is not GenuineIntel: there the native run is no oracle
+// for it. Measured on an AMD EPYC 9754 (Zen 4c):
+// - the x87: which of a memory fault and an unmasked x87 exception comes first (AMD touches the
+//   memory operand of a store the exception cancels), and FXSAVE64's FIP, FOP and FDP (host_x87);
+// - an operand-size prefix on a near branch: Intel ignores it in 64-bit mode, AMD truncates the
+//   target to 16 bits (APM vol. 3, "Near Branches in 64-Bit Mode");
+// - DPPS and DPPD with a NaN: the NaN each returns;
+// - an operand-size prefix on MOVSXD (63): Intel reads two bytes, AMD faults on the guard page where
+//   Intel does not (it reads more).
+// On a GenuineIntel host all of it is generated and compared.
+static int host_intel = 1; // set by host_x87_init before anything is generated
+static unsigned vendor_skipped;
+
+static int vendor_only(const Spec *spec) {
+    return !host_intel && ((spec->flags & G_X87) || (spec->map == 3 && (spec->opcode == 0x40 || spec->opcode == 0x41)));
+}
+
 static int make(const Spec *spec, Insn *out) {
     unsigned char *p = out->bytes;
     size_t n = 0;
-    if (!(spec->flags & G_NO66) && spec->pp != 0x66 && spec->map == 0 && rn(5) == 0) p[n++] = 0x66;
+    if (vendor_only(spec)) {
+        ++vendor_skipped;
+        return 1;
+    }
+    if (!(spec->flags & G_NO66) && spec->pp != 0x66 && spec->map == 0 && (host_intel || !(spec->flags & G_BRANCH || spec->opcode == 0x63)) &&
+        rn(5) == 0)
+        p[n++] = 0x66;
     if (spec->pp) p[n++] = spec->pp;
     if (rn(3) == 0 && spec->map == 0 && spec->opcode >= 0xa4 && spec->opcode <= 0xaf && !spec->pp) p[n++] = rn(2) ? 0xf3 : 0xf2;
     if (rn(2)) {
@@ -892,8 +915,10 @@ static void print_program(void) {
 // - FCS and FDS (in FNSTENV's, FNSAVE's and the 32-bit FXSAVE's images) unless
 //   CPUID.(EAX=7,ECX=0):EBX[13]: Intel SDM vol. 1, 8.1.8 (deprecated: stored as 0000H); without
 //   it they are the CS and DS of the instruction.
-// - FIP (and FOP and FDP) on an AMD CPU without CPUID Fn8000_0008_EBX[2] (XSaveErPtr): APM vol. 5,
-//   FXSAVE and FXRSTOR (the pointers are saved and restored only when FSW.ES is 1).
+// - FIP (and FOP and FDP) unless GenuineIntel: APM vol. 5, FXSAVE and FXRSTOR (the pointers are
+//   saved and restored only when FSW.ES is 1). CPUID Fn8000_0008_EBX[2] (XSaveErPtr) does not make
+//   FXSAVE64 store FIP otherwise: measured on an AMD EPYC 9754 (Zen 4c), which has it, FIP is 0
+//   after a non-control x87 instruction without an exception.
 // - Reserved bytes, unless GenuineIntel: bytes 10..15 of each register slot of FXSAVE's image, its
 //   high byte of the tag word, FOP's bits 11..15, the reserved halves of the 32-bit FXSAVE image's
 //   pointers and its bytes 416..463 (Intel SDM vol. 1, table 10-2; AMD APM vol. 2, "FXSAVE and
@@ -915,17 +940,12 @@ static void host_x87_init(void) {
     unsigned a, b, c, d, max;
     __cpuid(0, max, b, c, d);
     host_x87.intel = b == 0x756e6547u && d == 0x49656e69u && c == 0x6c65746eu; // "GenuineIntel"
-    int amd = b == 0x68747541u && d == 0x69746e65u && c == 0x444d4163u;       // "AuthenticAMD"
+    host_intel = host_x87.intel;
     unsigned leaf7_ebx = 0;
     if (max >= 7) __cpuid_count(7, 0, a, leaf7_ebx, c, d);
     host_x87.fop_fdp = host_x87.intel && (leaf7_ebx >> 6 & 1);
     host_x87.fcs_fds = (leaf7_ebx >> 13 & 1) != 0;
-    unsigned ext = __get_cpuid_max(0x80000000u, NULL), errptr = 0;
-    if (ext >= 0x80000008u) {
-        __cpuid(0x80000008u, a, b, c, d);
-        errptr = b >> 2 & 1;
-    }
-    host_x87.fip = !amd || errptr;
+    host_x87.fip = host_x87.intel;
     host_x87.reserved = host_x87.intel;
     _Alignas(16) unsigned char fx[512];
     memset(fx, 0, sizeof fx);
@@ -1357,6 +1377,9 @@ int main(void) {
            run, SPEC_COUNT, faults, abandoned, mismatches);
     printf("%u transcendental x87 instructions, %u of their results within 2^-60 but not equal\n", transcendental_runs,
            transcendental_inexact);
+    if (vendor_skipped)
+        printf("not GenuineIntel: %u x87, DPPS and DPPD instructions not generated, nor a 66 prefix on near branches and MOVSXD "
+               "(the interpreter's are Intel's; refactor/37-ir.md, 11.6)\n", vendor_skipped);
     if (unlocated_runs)
         printf("%u runs stored an x87 image the test could not find: their memory not compared\n", unlocated_runs);
     if (mismatches) ++check_failures;
