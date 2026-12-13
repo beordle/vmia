@@ -27,6 +27,11 @@ for item in sorted(src.glob("*.mjs")):
     (tree / item.name).write_bytes(item.read_bytes())
 artifact = repo / "web.pack"
 tick = 0
+# A completed child has no worker to migrate. Its wait status must still
+# belong to the same parent after both transfers, even if Git reaps its own.
+child = os.fork()
+if child == 0:
+    os._exit(37)
 with open("history", "xb+") as history:
     commits = []
     for phase in range(3):
@@ -51,7 +56,16 @@ with open("history", "xb+") as history:
         os.fsync(history.fileno())
         assert git("rev-list", "--reverse", "HEAD").splitlines() == commits
         assert not git("status", "--porcelain")
+        status = os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+        assert status.si_pid == child and status.si_code == os.CLD_EXITED and status.si_status == 37
         if phase == 2:
+            assert os.waitpid(child, 0) == (child, 37 << 8)
+            try:
+                os.waitpid(child, os.WNOHANG)
+            except ChildProcessError:
+                pass
+            else:
+                raise AssertionError("reaped the same child twice")
             git("fsck", "--full")
             history.seek(0)
             assert history.read().splitlines() == commits

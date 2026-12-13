@@ -1567,8 +1567,9 @@ static int put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
 
 // The process table (core/snapshot/snapshot_process_table.h): its processes and threads, record by record.
 // The host identities in it are the old host's and stay out; a restore gives the process and its
-// threads new ones. Holding one process, the table may have no other: no parent, child or zombie
-// in the instance. Its threads are stopped, and no other process can change it.
+// threads new ones. Standalone captures only one live process. A zombie
+// has no worker to freeze, but its parent still owns the wait status. Keep
+// the complete record, as the leader does for a multi-process session.
 static int put_process_table(KernelSnapshotSave *save, SnapshotWriter *out) {
     KernelProcessTable *table = kernel_process_table(save->process);
     if (!table) return 0; // a host without one: the process's pid is in SNAPSHOT_PROCESS
@@ -1578,7 +1579,8 @@ static int put_process_table(KernelSnapshotSave *save, SnapshotWriter *out) {
         if (record->state != KERNEL_PID_FREE && record->pid_namespace && !allow_darwin_pidns)
             return FAIL(save, -LINUX_ENOTSUP, "the snapshot format cannot save PID namespaces");
         if (save->session_member == SNAPSHOT_STANDALONE && record->state != KERNEL_PID_FREE &&
-            record->kind == KERNEL_PID_PROCESS && record->id != save->process->pid)
+            record->state != KERNEL_PID_ZOMBIE && record->kind == KERNEL_PID_PROCESS &&
+            record->id != save->process->pid)
             return FAIL(save, -LINUX_ENOTSUP,
                         "the instance has another process (pid %d): a snapshot holds one process, alone", record->id);
     }
