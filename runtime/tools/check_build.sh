@@ -178,6 +178,7 @@ tests/elf-runtime/fixtures/ios_framebuffer.* I
 tests/elf-runtime/fixtures/ios_metal.m I
 runtime/guest/darwin/VMIAMetal/*    I
 tests/elf-runtime/fixtures/darwin_gpu_proxy.m I
+tests/elf-runtime/fixtures/darwin_metal_schedule.m I
 tests/elf-runtime/fixtures/darwin_gpu_guest.c I
 runtime/guest/darwin/VMIASurfaceRemote/* I
 runtime/guest/darwin/VMIASimFramebuffer/* I
@@ -917,6 +918,11 @@ check_R() {
 }
 
 check_darwin_gpu_proxy() {
+    # Exercise submission failures even when a real Metal device is unavailable.
+    xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$runtime" \
+        "$runtime/../tests/elf-runtime/fixtures/darwin_metal_schedule.m" \
+        -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
+        -o "$out/I.metal-schedule" && "$out/I.metal-schedule" || return 1
     gpu_src=$(runtime_target_sources "$runtime" test-darwin-gpu-proxy) &&
     gpu_flags=$(runtime_target_cflags "$runtime" test-darwin-gpu-proxy) &&
     xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$runtime" $gpu_flags $gpu_src \

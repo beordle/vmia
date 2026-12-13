@@ -268,8 +268,8 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
 - (instancetype)initWithAcceleratorPort:(io_service_t)port options:(uint64_t)options;
 - (instancetype)initWithAcceleratorPort:(io_service_t)port simultaneousInstances:(unsigned long)count;
 - (void)destroyHandle:(uint32_t)handle;
-- (uint64_t)submitCommandData:(NSData *)cmdData;
-- (void)waitFence:(uint64_t)fence;
+- (kern_return_t)submitCommandData:(NSData *)cmdData fence:(uint64_t *)fence;
+- (kern_return_t)waitFence:(uint64_t)fence;
 @end
 
 static inline size_t align_page(size_t n) {
@@ -2093,18 +2093,35 @@ VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDe
 - (void)enqueue { if (_vmiaStatus < MTLCommandBufferStatusEnqueued) _vmiaStatus = MTLCommandBufferStatusEnqueued; }
 - (void)commit {
     _vmiaStatus = MTLCommandBufferStatusCommitted;
-    _fence = [_vmiaQueue->_vmiaDevice submitCommandData:_cmdStream];
+    uint64_t fence = 0;
+    kern_return_t kr = [_vmiaQueue->_vmiaDevice submitCommandData:_cmdStream fence:&fence];
     // The synchronous bridge has no drawable fence to pass to the compositor.
     // Keep the wait before scheduled handlers can expose the shared pixels.
-    [_vmiaQueue->_vmiaDevice waitFence:_fence];
-    _vmiaStatus = MTLCommandBufferStatusScheduled;
-    [self didScheduleWithStartTime:0 endTime:0 error:nil];
-    _vmiaStatus = MTLCommandBufferStatusCompleted;
-    [self didCompleteWithStartTime:0 endTime:0 error:nil];
+    if (kr == KERN_SUCCESS) {
+        _fence = fence;
+        kr = [_vmiaQueue->_vmiaDevice waitFence:fence];
+    }
+    NSError *error = nil;
+    if (kr != KERN_SUCCESS) {
+        NSString *reason = [NSString stringWithFormat:@"Virtual Metal %@ failed (0x%x)",
+                            _fence ? @"fence wait" : @"submission", kr];
+        error = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+                                userInfo:@{NSLocalizedDescriptionKey: reason,
+                                           NSUnderlyingErrorKey: [NSError errorWithDomain:NSMachErrorDomain
+                                                                                     code:kr userInfo:nil]}];
+    }
+    _vmiaStatus = error ? MTLCommandBufferStatusError : MTLCommandBufferStatusScheduled;
+    [self didScheduleWithStartTime:0 endTime:0 error:error];
+    if (!error) _vmiaStatus = MTLCommandBufferStatusCompleted;
+    [self didCompleteWithStartTime:0 endTime:0 error:error];
     _retainedObjects = nil;
 }
-- (void)waitUntilScheduled { [_vmiaQueue->_vmiaDevice waitFence:_fence]; }
-- (void)waitUntilCompleted { [_vmiaQueue->_vmiaDevice waitFence:_fence]; }
+- (void)waitUntilScheduled {
+    if (_vmiaStatus < MTLCommandBufferStatusScheduled && _fence) [_vmiaQueue->_vmiaDevice waitFence:_fence];
+}
+- (void)waitUntilCompleted {
+    if (_vmiaStatus < MTLCommandBufferStatusCompleted && _fence) [_vmiaQueue->_vmiaDevice waitFence:_fence];
+}
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     VmiaGpuCmdBeginRenderPass rp = {0};
     rp.hdr.op = VMIA_GPU_CMD_BEGIN_RENDER_PASS;
@@ -2404,18 +2421,20 @@ static void vmia_adopt_metal_protocols(void) {
     IOConnectCallScalarMethod(_connect, VMIA_GPU_OP_DESTROY_OBJECT, &s, 1, NULL, NULL);
 }
 
-- (uint64_t)submitCommandData:(NSData *)cmdData {
-    if (!_connect) return 0;
+- (kern_return_t)submitCommandData:(NSData *)cmdData fence:(uint64_t *)fence {
+    if (!_connect) return KERN_INVALID_CAPABILITY;
     uint64_t inS[2] = {(uint64_t)(uintptr_t)cmdData.bytes, cmdData.length};
-    uint64_t fence = 0;
     uint32_t outCount = 1;
-    IOConnectCallScalarMethod(_connect, VMIA_GPU_OP_SUBMIT, inS, 2, &fence, &outCount);
-    return fence;
+    kern_return_t kr = IOConnectCallScalarMethod(_connect, VMIA_GPU_OP_SUBMIT, inS, 2, fence, &outCount);
+    if (kr != KERN_SUCCESS) return kr;
+    // The virtual accelerator allocates fences starting at one.
+    return outCount == 1 && *fence ? KERN_SUCCESS : KERN_FAILURE;
 }
 
-- (void)waitFence:(uint64_t)fence {
-    if (!_connect || !fence) return;
-    IOConnectCallScalarMethod(_connect, VMIA_GPU_OP_WAIT_FENCE, &fence, 1, NULL, NULL);
+- (kern_return_t)waitFence:(uint64_t)fence {
+    if (!_connect) return KERN_INVALID_CAPABILITY;
+    if (!fence) return KERN_INVALID_ARGUMENT;
+    return IOConnectCallScalarMethod(_connect, VMIA_GPU_OP_WAIT_FENCE, &fence, 1, NULL, NULL);
 }
 
 - (void)_setAcceleratorService:(id)service { _acceleratorService = service; }
