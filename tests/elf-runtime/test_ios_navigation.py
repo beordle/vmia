@@ -7,7 +7,7 @@ import unittest
 from ios_navigation import check, measure
 
 
-def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False, search=False):
+def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False, search=False, reduced=False):
     # Minimal BMP with marks in the title and label regions. No Apple assets
     # or simulator installation required. Coordinates are viewer pixels.
     pixels = bytearray(b"\xff" * (1280 * 720 * 3))
@@ -23,13 +23,15 @@ def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False
 
     if general:
         mark(502, 160, 62, 10)
-        for y in (315, 359, 403, 479, 523, 567, 611):
+        labels = (315, 389, 433, 478, 522, 566, 642, 687) if reduced else (315, 359, 403, 479, 523, 567, 611)
+        for y in labels:
             mark(536, y, 85, 9)
         if button:
             mark(501, 32, 4, 14)
     else:
         mark(490, 72, 115, 12)
-        for y in (235, 279, 323, 367, 411, 455, 499, 572):
+        labels = (235, 279, 323, 367, 411, 455, 528, 602) if reduced else (235, 279, 323, 367, 411, 455, 499, 572)
+        for y in labels:
             mark(536, y - 4, 85, 9)
             if y == 323 and faint_siri:
                 mark(500, y - 11, 23, 23, 235)
@@ -54,6 +56,23 @@ class SettingsNavigationTest(unittest.TestCase):
     def compare(self, **options):
         with contextlib.redirect_stdout(io.StringIO()):
             check(self.frames, **options)
+
+    def test_reduced_installation(self):
+        root = frame(False, reduced=True)
+        general = frame(True, reduced=True)
+        self.assertEqual((root.page, general.page), ("Settings", "General"))
+        self.assertIn("In-App Web Browsing", general.missing)
+        self.frames = [root, general, root, general, root]
+        self.compare(require_icons=True, require_back_button=True)
+        self.frames[-1] = general
+        with self.assertRaisesRegex(ValueError, "back 2: expected Settings, observed General"):
+            self.compare()
+
+    def test_missing_icons_without_camera(self):
+        root = frame(False, reduced=True, icons=False)
+        self.assertEqual(len(root.missing), 8)
+        self.assertNotIn("Camera", root.missing)
+        self.assertIn("Passcode", root.missing)
 
     def test_two_returns(self):
         self.compare(require_icons=True, require_back_button=True)
