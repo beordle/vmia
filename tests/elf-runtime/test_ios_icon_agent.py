@@ -1,11 +1,67 @@
 """Offline checks for launchd_sim events during Settings icon requests."""
+from pathlib import Path
+import struct
+import tempfile
 import unittest
+from uuid import UUID
 
-from ios_icon_agent import check_icon_agent, check_registration
+from ios_icon_agent import ROW_DIGESTS, check_icon_agent, check_registration, check_settings_cache
 
 
 def event(pid, status):
     return f"(user/0/com.apple.iconservices.iconservicesagent [{pid}]) <Notice>: {status}"
+
+
+class SettingsCacheTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.index = self.directory / "store.index"
+        self.files = {}
+        entries = bytearray()
+        for number, (name, size) in enumerate([("gear", 60), ("gear", 29), ("accessibility", 29)]):
+            digest = ROW_DIGESTS[name].bytes
+            uid = UUID(int=number + 10)
+            entry = bytearray(152)
+            entry[:16] = entry[28:44] = digest
+            struct.pack_into("<ddI", entry, 52, size, size, 3)
+            entry[88:104] = uid.bytes
+            entries.extend(entry)
+            if size != 29:
+                continue
+            path = self.directory / (str(uid).upper() + ".isdata")
+            self.files[name] = path
+            header = struct.pack("<4Iff24x", 9, 87 * 87 * 4, 0, 3, 29, 29)
+            color = (0, 0, 0, 255) if name == "gear" else (255, 0, 0, 255)
+            path.write_bytes(header + (bytes(color) * 43 + bytes([255] * 4) * 44) * 87)
+        self.index.write_bytes(entries)
+
+    def test_two_icons_and_another_size(self):
+        result = check_settings_cache(self.directory)
+        self.assertEqual(result["gear"], (3969, 255, 0))
+        self.assertEqual(result["accessibility"], (3969, 255, 1953))
+
+    def test_same_placeholder(self):
+        self.files["gear"].write_bytes(self.files["accessibility"].read_bytes())
+        with self.assertRaisesRegex(RuntimeError, "identical"):
+            check_settings_cache(self.directory)
+
+    def test_incomplete_bitmap(self):
+        self.files["gear"].write_bytes(b"short")
+        with self.assertRaisesRegex(RuntimeError, "truncated"):
+            check_settings_cache(self.directory)
+
+    def test_transparent_center(self):
+        path = self.files["gear"]
+        path.write_bytes(path.read_bytes()[:48] + bytes(87 * 87 * 4))
+        with self.assertRaisesRegex(RuntimeError, "insufficient"):
+            check_settings_cache(self.directory)
+
+    def test_wrong_size_only(self):
+        self.index.write_bytes(self.index.read_bytes()[:152])
+        with self.assertRaisesRegex(RuntimeError, "found 0"):
+            check_settings_cache(self.directory)
 
 
 class RegistrationTest(unittest.TestCase):
