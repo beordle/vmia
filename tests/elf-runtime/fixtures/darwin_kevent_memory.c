@@ -1,5 +1,5 @@
 // Splitting a mapping in another thread must not invalidate the unchanged
-// page containing a kevent64 change, receipt, timeout and returned event.
+// pages used for kevent64 buffers and getentropy output.
 #include <errno.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <sys/event.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <unistd.h>
 
 static atomic_int stop, changes;
@@ -38,6 +39,11 @@ int main(void) {
     while (!atomic_load(&changes)) usleep(100);
     int initial = atomic_load(&changes);
     for (int i = 0; i < 2048; ++i) {
+        unsigned char bytes[8];
+        if (getentropy(bytes, sizeof(bytes))) {
+            perror("getentropy on stack");
+            return 1;
+        }
         EV_SET64(change, port, EVFILT_MACHPORT, EV_ADD, 0, 0, 0, 0, 0);
         if (kevent64(queue, change, 1, NULL, 0, 0, NULL)) {
             perror("register Mach port");
