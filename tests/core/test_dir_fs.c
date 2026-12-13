@@ -111,6 +111,36 @@ static void check_hostfs(DirFs *fs) {
     CHECK(wanted[1] == NULL);
 }
 
+// The root's staging directory (record_create) is the host user's own or none: one another user
+// made (a run as root before, 0700) is left alone, and the file is built in its own directory.
+static void check_foreign_staging(void) {
+    if (geteuid() != 0) {
+        printf("check_foreign_staging: skipped, needs root to give a directory to another user\n");
+        return;
+    }
+    char other[600], staging[700];
+    snprintf(other, sizeof(other), "%s/other", outside);
+    snprintf(staging, sizeof(staging), "%s/.vu~staging", other);
+    CHECK(mkdir(other, 0755) == 0);
+    CHECK(mkdir(staging, 0700) == 0);
+    CHECK(chown(staging, 4242, 4242) == 0);
+    struct stat before, after;
+    CHECK(stat(staging, &before) == 0);
+    DirFs fs;
+    CHECK_EQ(dir_fs_init(&fs, other, NULL), 0);
+    KernelHostfs host;
+    KernelFsNode top = dir_fs_root(&fs);
+    kernel_hostfs_init(&host, &dir_fs_hostfs, &fs, top, NULL, NULL);
+    const KernelNewOwner alice = {.uid = 1000, .gid = 1000};
+    CHECK_EQ(kernel_hostfs_ops(&host)->mkdir(&host, top, "owned", 01777, &alice), 0);
+    KernelOwner record;
+    CHECK_EQ(dir_fs_hostfs.read_record(&fs, top, "owned", &record), 1);
+    CHECK_EQ(record.uid, 1000);
+    CHECK(stat(staging, &after) == 0);
+    CHECK(before.st_mtim.tv_sec == after.st_mtim.tv_sec && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec);
+    dir_fs_destroy(&fs);
+}
+
 int main(void) {
     setup();
     DirFs fs;
@@ -190,6 +220,7 @@ int main(void) {
 
     check_hostfs(&fs);
     dir_fs_destroy(&fs);
+    check_foreign_staging();
     cleanup();
     return check_result();
 }

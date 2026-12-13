@@ -1181,9 +1181,12 @@ static int record_create(void *opaque, KernelFsNode dir, const char *path, uint3
     struct stat here, there;
     if (!error) {
         staging = stage == KERNEL_HOSTFS_STAGE_ROOT ? staging_root(fs) : parent;
+        // The root's staging directory serves this host user alone: one another user made first (a
+        // run as root before, 0700) cannot take this user's files, and one this user does not own
+        // is not to be trusted with them. Then, as for another file system, the directory itself.
         if (staging < 0) error = -LINUX_EXDEV;
-        else if (staging != parent &&
-                 (fstat(staging, &there) || fstat(parent, &here) || here.st_dev != there.st_dev))
+        else if (staging != parent && (fstat(staging, &there) || fstat(parent, &here) ||
+                                       here.st_dev != there.st_dev || there.st_uid != geteuid()))
             error = -LINUX_EXDEV;
     }
     char name[64];

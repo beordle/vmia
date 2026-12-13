@@ -541,7 +541,7 @@ typedef struct {
 
 文件在有名字的那一刻就属于它的属主（15-credentials.md 第 4 节）：core 先算属主（`KernelNewOwner`），`hostfs` 让需要记录的文件和记录一起出现（`KernelHostfsLower.create`），不再先建后补。宿主的做法见 15-credentials.md；`hostfs` 只决定需不需要记录（`kernel_owner_record`：标准用户、没有特殊位的文件不需要，照原样建）和暂存名放在哪里：
 
-- 下层要先在别处建（目录；没有 `O_TMPFILE` 的普通文件）时，`create` 先回答 `KERNEL_HOSTFS_STAGES`，`hostfs` 给挂载根置 `NONLITERAL` 后再让它在根下的 `.vu~staging` 里建；根和目标不是同一个宿主文件系统（`EXDEV`），或根写不上标志时，在目标目录里建，并给目标目录置 `NONLITERAL`。`NONLITERAL` 的目录列出时藏起 `.vu~` 名字（`core/fs/listing.c`）。
+- 下层要先在别处建（目录；没有 `O_TMPFILE` 的普通文件）时，`create` 先回答 `KERNEL_HOSTFS_STAGES`，`hostfs` 给挂载根置 `NONLITERAL` 后再让它在根下的 `.vu~staging` 里建；根和目标不是同一个宿主文件系统（`EXDEV`），根写不上标志，或根下的 `.vu~staging` 不归当前宿主用户（别的用户先建的，比如先前以 root 跑过留下的 0700 目录：进不去，也不该信）时，在目标目录里建，并给目标目录置 `NONLITERAL`。`NONLITERAL` 的目录列出时藏起 `.vu~` 名字（`core/fs/listing.c`）。
 - 下层一步做不到时（`EOPNOTSUPP`：没有不覆盖的 rename），退回先建、再写记录。
 
 解析器以前只在路径到 `node` 为止时才交出 `node` 的 stat（`KernelPath.has_status`）；`mkdir` 这类只要最后一个名字的调用因此每次重新解析父目录。现在总是交出，`stat_parent` 免费；root 在 set-group-ID 目录里建的文件也因此拿到目录的组（以前 root 不看父目录，组是 root 的，Linux 是目录的）。
