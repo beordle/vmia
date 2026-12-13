@@ -67,7 +67,7 @@ const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWork
 // The process has joined `instance`: its tmpfs mounts become the instance's, which every process of
 // it shares (kernel_mount_table_join), and its host directories' FIFO markers the instance's FIFOs.
 // 0 or a negative Linux errno.
-int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance);
+int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance, KernelFiles *files);
 
 // Initializes `files` over `table` and mounts every source on it. The kernel's file systems show
 // `memory` and `table`, and the process with `get_pid` and `get_ppid`. NULL, or what failed.

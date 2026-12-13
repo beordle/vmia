@@ -96,6 +96,6 @@ typedef struct {
 const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountPlan *plan, KernelFiles *files,
                                      const KernelMountProcess *process, struct Instance *instance);
 // The process joined `instance` after the table was built. 0 or a negative Linux errno.
-int kernel_mount_table_join(KernelMountTable *table, struct Instance *instance);
+int kernel_mount_table_join(KernelMountTable *table, struct Instance *instance, KernelFiles *files);
 
 #endif

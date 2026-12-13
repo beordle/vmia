@@ -70,9 +70,10 @@ int kernel_builtin_mount(KernelBuiltinMounts *vfs, KernelFiles *files);
 // The process has joined `instance`: its tmpfs mounts become the instance's of the same name
 // (kernel_tmpfs_attach), which every process of the instance shares, as Linux's /dev/shm is one
 // file system for all. Until then each is a tmpfs of the process's own, empty. Before the process
-// opens anything on them; nothing to do where they are the instance's already. 0 or a negative
-// Linux errno.
-int kernel_builtin_join(KernelBuiltinMounts *vfs, struct Instance *instance);
+// opens anything on them. A deferred instance also supplies its binfmt_misc mount before
+// snapshot restore. Nothing to do where they are the instance's already. 0 or a negative Linux
+// errno.
+int kernel_builtin_join(KernelBuiltinMounts *vfs, struct Instance *instance, KernelFiles *files);
 // The process ends: its open tmpfs files let go of what they hold (kernel_tmpfs_process_exit). For
 // a worker that ends without closing its descriptors.
 void kernel_builtin_exit(KernelBuiltinMounts *vfs);

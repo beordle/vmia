@@ -66,7 +66,7 @@ int windows_instance_open(WindowsInstance *instance, void *section, const char *
     shared->open_handle = open_handle;
     // The mount table joins the instance: its tmpfs mounts are the instance's, which all its
     // processes share, and /proc shows the instance (its loopback names in /proc/net/tcp and udp).
-    error = windows_mounts_join(member->mounts, shared);
+    error = windows_mounts_join(member->mounts, shared, member->files);
     if (!error) error = windows_serial_devices(&member->mounts->table.vfs.dev.serial, block);
     return error;
 }

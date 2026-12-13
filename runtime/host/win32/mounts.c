@@ -102,11 +102,11 @@ static int open_pack(WindowsMounts *mounts, KernelFsLayer *layer) {
     return 0;
 }
 
-int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance) {
+int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance, KernelFiles *files) {
     // A FIFO marker of a host directory is the instance's FIFO from now on.
     mounts->upper_host.instance = instance;
     for (size_t index = 0; index < mounts->host_count; ++index) mounts->host[index].hostfs.instance = instance;
-    return kernel_mount_table_join(&mounts->table, instance);
+    return kernel_mount_table_join(&mounts->table, instance, files);
 }
 
 // The sources as core's plan (core/fs/mount_plan.h), which builds the table around them.
