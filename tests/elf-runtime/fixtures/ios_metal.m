@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <UIKit/UIKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <stdio.h>
@@ -101,7 +102,46 @@ static int check_icons(void) {
 - (instancetype)initWithSize:(CGSize)size scale:(CGFloat)scale;
 @end
 
-static int check_agent(void) {
+@protocol SettingsApplication <NSObject>
+- (NSString *)bundleIdentifier;
+- (NSURL *)bundleURL;
+@end
+
+@protocol SettingsWorkspace <NSObject>
++ (id<SettingsWorkspace>)defaultWorkspace;
+- (NSArray<id<SettingsApplication>> *)allApplications;
+@end
+
+// Read the application list *before* type lookup. A log line from lsd
+// registering the bundle only indicates progress in a transaction.
+static bool settings_registered(void) {
+    Class<SettingsWorkspace> cls = NSClassFromString(@"LSApplicationWorkspace");
+    if (!cls || ![(Class)cls respondsToSelector:@selector(defaultWorkspace)]) {
+        fprintf(stderr, "Missing LSApplicationWorkspace\n");
+        return false;
+    }
+    id<SettingsWorkspace> workspace = [cls defaultWorkspace];
+    if (![workspace respondsToSelector:@selector(allApplications)]) {
+        fprintf(stderr, "Missing allApplications\n");
+        return false;
+    }
+    NSDate *start = [NSDate date];
+    fprintf(stderr, "LS query at %s\n", start.description.UTF8String);
+    NSArray *apps = [workspace allApplications];
+    for (id<SettingsApplication> app in apps) {
+        if (![app respondsToSelector:@selector(bundleIdentifier)] ||
+            ![app.bundleIdentifier isEqualToString:@"com.apple.Preferences"]) continue;
+        NSURL *url = [app respondsToSelector:@selector(bundleURL)] ? app.bundleURL : nil;
+        fprintf(stderr, "LS returned %lu apps after %.2f s. Preferences path %s\n",
+                (unsigned long)apps.count, -start.timeIntervalSinceNow, url.path.UTF8String ?: "(nil)");
+        return [url.lastPathComponent isEqualToString:@"Preferences.app"];
+    }
+    fprintf(stderr, "LS returned %lu apps after %.2f s, no Preferences\n",
+            (unsigned long)apps.count, -start.timeIntervalSinceNow);
+    return false;
+}
+
+static int check_agent(bool registered) {
     ISImageDescriptor *desc = [(ISImageDescriptor *)[NSClassFromString(@"ISImageDescriptor") alloc]
                                initWithSize:CGSizeMake(32, 32) scale:2];
     CHECK(desc);
@@ -110,6 +150,12 @@ static int check_agent(void) {
     bool valid = true;
     for (NSString *name in @[@"gear", @"accessibility", @"gear"]) @autoreleasepool {
         NSString *type = [@"com.apple.graphic-icon." stringByAppendingString:name];
+        if (registered && index < 2) {
+            UTType *declared = [UTType typeWithIdentifier:type];
+            fprintf(stderr, "LS type %s declared=%d\n", type.UTF8String, declared.isDeclared);
+            // Keep collecting the pixel evidence even for an undeclared type.
+            valid &= declared.isDeclared;
+        }
         __attribute__((objc_precise_lifetime)) ISIcon *icon =
             [(ISIcon *)[NSClassFromString(@"ISIcon") alloc] initWithType:type];
         CHECK([icon respondsToSelector:@selector(CGImageForDescriptor:)]);
@@ -316,11 +362,13 @@ int main(int argc, char **argv) {
         const char *coreui = "/System/Library/PrivateFrameworks/CoreUI.framework/CoreUI";
         const char *icons = "/System/Library/PrivateFrameworks/IconServices.framework/IconServices";
 #if VMIA_TEST_EARLY_METAL
-        if (argc == 4 && !strcmp(argv[2], "--icon-agent")) {
+        if (argc == 4 && (!strcmp(argv[2], "--icon-agent") || !strcmp(argv[2], "--registered-icons"))) {
             if (!freopen(argv[3], "w", stderr)) return 1;
             setvbuf(stderr, NULL, _IONBF, 0);
             CHECK(dlopen(icons, RTLD_NOW));
-            return check_agent();
+            bool registered = !strcmp(argv[2], "--registered-icons");
+            if (registered) CHECK(settings_registered());
+            return check_agent(registered);
         }
 #endif
         int icon_first = (argc == 3 || argc == 4) && !strcmp(argv[2], "--icon-first");

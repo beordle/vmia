@@ -1,17 +1,54 @@
 """Offline checks for launchd_sim events during Settings icon requests."""
 import unittest
 
-from ios_icon_agent import check_icon_agent
+from ios_icon_agent import check_icon_agent, check_registration
 
 
 def event(pid, status):
     return f"(user/0/com.apple.iconservices.iconservicesagent [{pid}]) <Notice>: {status}"
 
 
+class RegistrationTest(unittest.TestCase):
+    start = "lsd[12:12] [appinstallation] #LSDatabaseBuilder Seeding database with UID: 0, EUID 0"
+    partial = "lsd[12:25] [appinstallation] #LSDatabaseBuilder MobileInstallation reported PartialResultsReturned = YES"
+    end = "lsd[12:25] [default] [12]: LSDatabaseBuilder: posting LSNotificationDatabaseSeedingComplete for UID 0"
+    rebuild = "lsd[12:26] [db] Database seeding is incomplete, need to rebuild"
+
+    def test_clean_registration(self):
+        check_registration([self.start, self.end])
+
+    def test_partial_registration_also_posts_completion(self):
+        with self.assertRaisesRegex(RuntimeError, "PartialResultsReturned"):
+            check_registration([self.start, self.partial, self.end, self.rebuild])
+        with self.assertRaisesRegex(RuntimeError, "need to rebuild"):
+            check_registration([self.start, self.end, self.rebuild])
+
+    def test_registration_progress_is_insufficient(self):
+        for lines in ([self.end], [self.start, "lsd[12:26] Preferences: registered app bundle"],
+                      [self.start, self.end.replace("lsd[12:", "lsd[13:")],
+                      [self.start, self.end, self.start]):
+            with self.subTest(lines=lines), self.assertRaisesRegex(RuntimeError, "no completed"):
+                check_registration(lines)
+
+    def test_rebuild_can_recover(self):
+        check_registration([self.start, self.partial, self.end, self.start, self.end])
+
+
 class IconAgentTest(unittest.TestCase):
     def test_normal_exit(self):
         check_icon_agent([event(13, "service state: running"),
                           event(13, "exited due to exit(0), ran for 0ms")])
+
+    def test_registered_request_requires_both_services(self):
+        agent = event(12, "service state: running")
+        lsd = "(user/0/com.apple.lsd [13]) <Notice>: service state: running"
+        check_icon_agent([lsd, agent], require_lsd=True)
+        with self.assertRaisesRegex(RuntimeError, "lsd has no recorded"):
+            check_icon_agent([agent, "com.apple.Preferences/Unknown Persona: registered app bundle"],
+                             require_lsd=True)
+        with self.assertRaisesRegex(RuntimeError, "SIGABRT"):
+            check_icon_agent([lsd, "(user/0/com.apple.lsd [13]) <Notice>: exited due to SIGABRT", agent, lsd],
+                             require_lsd=True)
 
     def test_queued_job_is_not_a_running_service(self):
         with self.assertRaisesRegex(RuntimeError, "has no recorded running event"):

@@ -4,12 +4,45 @@ from pathlib import Path
 import re
 
 
-def check_icon_agent(lines):
+def check_registration(lines):
+    """Require a clean database build in a fresh Simulator data directory."""
+    builder = None
+    complete = False
+    incomplete = None
+    for line in lines:
+        if "lsd[" not in line:
+            continue
+        match = re.search(r"\blsd\[(\d+):\d+\] ", line)
+        if not match:
+            continue
+        if "#LSDatabaseBuilder Seeding database with UID:" in line:
+            builder = match[1]
+            complete = False
+            incomplete = None
+        elif "PartialResultsReturned = YES" in line or "Database seeding is incomplete" in line:
+            # A completion notification can follow a partial MobileInstallation
+            # result. Only a new build can clear that failure.
+            incomplete = incomplete or line.strip()
+        elif builder == match[1] and "posting LSNotificationDatabaseSeedingComplete" in line:
+            complete = True
+    if incomplete:
+        raise RuntimeError(f"Launch Services registration incomplete: {incomplete}")
+    if not complete:
+        raise RuntimeError("Launch Services has no completed database build")
+
+
+def check_icon_agent(lines, *, require_lsd=False):
     # A client can receive a placeholder of the requested size and exit normally
     # even after launchd has restarted the service. Check the entire request.
+    lsd_running = False
     running = False
     missing = set()
     for line in lines:
+        if require_lsd and "/com.apple.lsd " in line:
+            if "Service could not initialize:" in line or ("exited due to" in line and "exit(0)" not in line):
+                raise RuntimeError(f"Launch Services failure: {line.strip()}")
+            if "service state: running" in line:
+                lsd_running = True
         if "iconservicesage" not in line:
             continue
         # launchd_sim can truncate the requestor to 15 characters. Keep only
@@ -29,6 +62,8 @@ def check_icon_agent(lines):
             raise RuntimeError(f"iconservicesagent[{pid}] {status}{detail}")
         if status == "service state: running":
             running = True
+    if require_lsd and not lsd_running:
+        raise RuntimeError("lsd has no recorded running event")
     if not running:
         raise RuntimeError("iconservicesagent has no recorded running event")
 

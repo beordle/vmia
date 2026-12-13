@@ -381,3 +381,27 @@ launchd 的启动和退出记录。不要给服务指定单独的 `StandardError
 因缺少用户容器而主动退出。再启用 `com.apple.containermanagerd` 后，已观察到
 应用和扩展注册。宿主内存保护在客户端取图前停止了该次实验。此处的缓存路径问题
 只解释精简环境的退出，尚未验证真实设置页的图标与第二次返回。
+
+### 7.13 先检查 Launch Services 注册，再检查图标
+
+```sh
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --registered-icons
+```
+
+该诊断使用全新数据目录，启动第 7.12 节的服务、用户容器服务、`lsd` 和
+`com.apple.mobile.installd`。首次建库需要扫描系统应用和扩展，最长等待 900 秒。
+宿主内存紧张时可单独运行 `python3 -B tests/elf-runtime/test_ios_icon_agent.py`
+验证日志判定。检查 I 只自动运行离线判定，不自动启动这次建库。
+
+客户端先等待 `LSApplicationWorkspace.allApplications` 返回，按标识和路径确认
+`com.apple.Preferences`，再查询通用和辅助功能的 `UTType.isDeclared` 并比较三张位图。
+启动端检查同一 `lsd` 进程的建库开始与完成记录。遇到 `PartialResultsReturned = YES`
+或数据库需要重建的记录，即便收到 `LSNotificationDatabaseSeedingComplete` 也判定失败。
+只有下一次完整建库才能清除该状态。该判定适用于冷启动，不能要求复用缓存时重新建库。
+
+23B86 的对照实验将应用目录和 ExtensionKit 扩展目录各缩至 9 项，未启动
+`com.apple.mobile.installd`。应用列表在 152.51 秒后返回 7 项，包含设置。日志中
+安装服务枚举失败（4099），随后出现部分结果、建库完成通知和 6 次需要重建的提示。
+通用、辅助功能、通用三张图中央 48×48 的 RGBA 逐像素相同，最高 alpha 为 145。
+这次实验没有验证完整注册后的显示效果。真实设置页需另按[显示验收](40-display.md)
+第 7.8 节检查。
