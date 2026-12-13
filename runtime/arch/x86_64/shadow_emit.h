@@ -143,9 +143,10 @@ typedef struct X86ThreadState {
     // (refactor/37-ir.md, 11.6).
     uint32_t x87_capture;
     unsigned char x87_env[28];
-    // The same thread's translated code, after each x87 instruction (X86TranslateRequest.x87_note):
+    // The same thread's translated code, after each x87 instruction (X86TranslateRequest.vendor_amd):
     // the guest's FDP, FIP and FOP it left, each with whether it is newer than the thread state's
-    // image (the exit stub clears those, having put the CPU's into the image); shadow_abi.h,
+    // image (the exit stub clears those, having put the CPU's into the image), and the segment of
+    // FDP's operand (FDS, which the image does not hold); shadow_abi.h,
     // X86_X87_NOTE_*. A host signal's frame, which an AMD host's kernel saves without them, takes
     // them from here (x86_resume_x87_pointers).
     unsigned char x87_note[24];
@@ -333,10 +334,11 @@ typedef struct {
     // code then keeps nothing it still needs below RSP (x86_64_staging_jump). Elsewhere it keeps
     // guest registers below the red zone while it needs them, which costs less.
     int frames_on_stack;
-    // A guest of AMD's (X86ThreadState.x87_capture): after each x87 instruction (and FXRSTOR), the
-    // code stores the x87 pointers with FNSTENV into the thread state (emit_x87_note), where a host
-    // signal's frame finds them, which an AMD host's kernel saves without them.
-    int x87_note;
+    // The guest is shown an AMD CPU (GuestCpuModel's vendor): after each x87 instruction that
+    // changes the x87 pointers, the code notes the guest's into the thread state (emit_x87_note),
+    // where a host signal's frame finds them, which an AMD host's kernel saves without them; and
+    // 32-bit code's encodings AMD's CPUs refuse raise SIGILL (x86_compat_invalid_on_amd).
+    int vendor_amd;
     // Check for a safe point in translated code without a host single-step exception.
     int poll_safe_points;
     // The engine may divert threads out of the block instead (x86_shadow_divert_threads): emit

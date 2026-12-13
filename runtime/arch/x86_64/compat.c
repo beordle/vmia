@@ -99,6 +99,11 @@ static int w_widens_gpr(const X86Decoded *d) {
     }
 }
 
+int x86_compat_invalid_on_amd(const X86Decoded *d) {
+    return d->has_vex == 3 && d->map == 3 && (d->ext & 8u) && d->pp == X86_PP_66 &&
+           (d->opcode == 0x16u || d->opcode == 0x22u);
+}
+
 int x86_compat_lower(const unsigned char *raw, const X86Decoded *d, unsigned char out[16], X86Decoded *lowered) {
     if (x86_compat_kind(d) != X86_COMPAT_PLAIN) return -1;
     unsigned char bytes[20];

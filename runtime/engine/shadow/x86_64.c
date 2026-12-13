@@ -1434,7 +1434,7 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
         .isa = &engine->host.policy.isa,
         .immutable = !engine->host.refresh_code && !gdb_rsp_active(),
         .frames_on_stack = engine->host.frames_on_stack,
-        .x87_note = guest_cpu_vendor(&engine->host.policy.cpu) == GUEST_CPU_VENDOR_AMD,
+        .vendor_amd = guest_cpu_vendor(&engine->host.policy.cpu) == GUEST_CPU_VENDOR_AMD,
         .window = window_mode(engine),
         .window_shift = engine->host.window.shift,
         .position_independent = bank_idx < engine->share.count && engine->share.fingerprint.position_independent,
@@ -2014,7 +2014,7 @@ static void share_fingerprint_set(X86ShadowSpace *engine) {
     // As block_request makes them for shared code, which is immutable.
     own.immutable = !engine->host.refresh_code;
     own.frames_on_stack = engine->host.frames_on_stack != 0;
-    own.x87_note = guest_cpu_vendor(&engine->host.policy.cpu) == GUEST_CPU_VENDOR_AMD;
+    own.vendor_amd = guest_cpu_vendor(&engine->host.policy.cpu) == GUEST_CPU_VENDOR_AMD;
     own.divert = !engine->host.refresh_code && engine->host.pause_thread;
     own.poll_safe_points = engine->host.poll_safe_points && !own.divert;
     own.table_hash = (uint8_t)x86_table_hash;

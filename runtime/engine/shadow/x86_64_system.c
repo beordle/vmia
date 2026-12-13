@@ -469,16 +469,18 @@ static int guest_amd(const X86ThreadState *state) {
 
 // The selectors of the x87 pointers of a guest of AMD's, which FNSTENV, FNSAVE and 32-bit code's
 // FXSAVE store (APM vol. 1, 6.3.5): FCS the code segment of the last non-control x87 instruction,
-// FDS the data segment of the last with a memory operand. The engine keeps neither (64-bit mode's
-// images have none, and the CPU's are the translation's): FCS is the guest's CS, FDS its DS (no
-// segment override or SS-based operand counted), each 0 where its pointer is (FNINIT's)
-// (refactor/37-ir.md, 11.6). Intel's guests have theirs as the CPU stores them.
+// FDS the data segment of the last with a memory operand. 64-bit mode's images have neither, and
+// the CPU's are the translation's: FCS is the guest's CS; FDS the selector of the segment register
+// translated code noted for that operand (X86_X87_NOTE_FDS: an override, SS for an EBP or ESP
+// base), else, after FLDENV, FRSTOR or XRSTOR, the guest's DS; each 0 where its pointer is
+// (FNINIT's) (refactor/37-ir.md, 11.6). Intel's guests have theirs as the CPU stores them.
 static void amd_x87_selectors(const X86ThreadState *state, uint16_t *fcs, uint16_t *fds) {
     const unsigned char *image = x86_xsave_area((X86ThreadState *)state);
     uint64_t fip, fdp;
     memcpy(&fip, image + 8, 8), memcpy(&fdp, image + 16, 8);
     *fcs = fip ? state->segment_selectors[1] : 0;
-    *fds = fdp ? state->segment_selectors[3] : 0;
+    unsigned segment = state->x87_note[X86_X87_NOTE_FDS];
+    *fds = fdp ? state->segment_selectors[segment && segment <= 6 ? segment - 1 : 3] : 0;
 }
 
 // An AMD host's XSAVE does not store FOP, FIP and FDP while FSW.ES is clear, which its XRSTOR
@@ -520,6 +522,7 @@ static void load_extended(X86ThreadState *state, const void *area, uint64_t load
     uint64_t area_bv;
     memcpy(&area_bv, (const unsigned char *)area + 512, 8);
     if (load & area_bv & 1) keep_x87_pointers(state, saved, area, rex_w);
+    if (load & 1) state->x87_note[X86_X87_NOTE_FDS] = 0; // FDS: the guest's DS (amd_x87_selectors)
 }
 
 static void restore_extended_state(Insn *insn) {
