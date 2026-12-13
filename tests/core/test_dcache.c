@@ -135,8 +135,12 @@ static void test_negative(void) {
 // chmod of a directory changes who may walk through it at once.
 static void test_permissions(void) {
     LinuxStatX86_64 status;
+    // These two directories must be searchable by a different guest uid even on a
+    // host with umask 0077. The fixture is inside mkdtemp's private directory.
+    mode_t mask = umask(0022);
     CHECK_EQ(make_dir("/p", 0755), 0);
     CHECK_EQ(make_dir("/p/q", 0755), 0);
+    umask(mask);
     CHECK_EQ(make_file("/p/q/f"), 0);
     KernelCredentials user = kernel_cred_make(1000, 1000);
     test.task.cred = user;

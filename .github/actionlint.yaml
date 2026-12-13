@@ -1,2 +1,2 @@
 self-hosted-runner:
-  labels: [vmia, vmia-crossover]
+  labels: [vmia, vmia-crossover, vmia-publish]

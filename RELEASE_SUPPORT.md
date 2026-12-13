@@ -2,9 +2,10 @@
 
 ## Before tagging a release
 
-1. Check the [release preflight workflow](.github/workflows/release-preflight.yml) on the candidate commit. It runs on pushes to `main` and manual dispatches of trusted refs. Linux checks layout, the CLI, the download index, the native archive and the full core suite. The [Wasm SDK workflow](.github/workflows/wasm-sdk.yml) installs the SDK offline and runs an x86-64 ELF in Node.js in both threading modes. It can also run independently on the Linux host. When enabled, the Windows x64 runner executes a Linux ELF using a cross-built development executable. The service-session smoke test uses `--sandbox none` for the trusted counter. Windows AppContainer and release archive execution require separate validation.
+1. Check the [release preflight workflow](.github/workflows/release-preflight.yml) on the candidate commit. It runs on pushes to `main` and maintainer dispatches on `main`. Linux checks layout, the CLI, the download index, the native archive and the full core suite. The [Wasm SDK workflow](.github/workflows/wasm-sdk.yml) installs the SDK offline and runs an x86-64 ELF in Node.js in both threading modes. It can also run independently on the Linux host. When enabled, the Windows x64 runner executes a Linux ELF using a cross-built development executable. The service-session smoke test uses `--sandbox none` for the trusted counter. Windows AppContainer and release archive execution require separate validation.
 2. Confirm the self-hosted Linux x64 and macOS ARM64 runners are online and labeled `vmia`. Set the repository variable `VMIA_MACOS_RUNNER=true` after provisioning the Apple Silicon host. Full builds require both hosts even when daily preflight runs only on Linux and Windows.
-3. Run the [release workflow](.github/workflows/release.yml) manually on the candidate ref. Use the intended version label in the `tag` input. Verify that all required jobs pass and that the combined workflow artifact contains all seven platform archives, the SDK package and `SHA256SUMS.txt`. A manual run stops at the workflow artifact.
+3. Run the [release workflow](.github/workflows/release.yml) manually on `main`. Use the intended version label in the `tag` input. Verify that all required jobs pass and that the combined workflow artifact contains all seven platform archives, the SDK package and `SHA256SUMS.txt`. A manual run stops at the workflow artifact.
+4. Before creating a native release tag, provision the [isolated publisher](.github/runner/README.md) with GitHub CLI and set `VMIA_RELEASE_RUNNER=true`. Without it the tag build stops at the host check. Never give a build host the `vmia-publish` label.
 
 Run the same host checks locally with `sh tests/release/check_host.sh` on either release-tested host. It needs Moon 2.6.8, Zig 0.15.2, Python 3.12 or later, Node.js 22 or later and the host C toolchain. The SDK check also needs npm on PATH. The native archive test uses a compiled ELF fixture and a temporary state directory.
 
@@ -23,7 +24,7 @@ Linux AArch64, macOS Rosetta, Windows x64 and ARM64, and the WebAssembly modules
 
 Each archive includes a Quick Start, `BUILD-INFO`, the VMIA license, the security policy, [third-party notices](THIRD_PARTY_NOTICES.md), and the license texts of the bundled runtime components. The GitHub Release provides `SHA256SUMS.txt` for the archives. Packaged Quick Starts link to source documentation at the release tag. Dry-run bundles use their build commit when there is no matching tag. Published tags are prereleases during Alpha.
 
-A version tag builds the archives, verifies the uploaded bytes on both runners, and publishes an Alpha prerelease only after verification passes. A manual release workflow dispatch exercises the same build and verification steps and uploads workflow artifacts.
+A new `vX.Y.Z` or prerelease tag on reviewed `main` history builds the archives, verifies the uploaded bytes on both runners, and publishes an Alpha prerelease only after verification passes. A manual release workflow dispatch exercises the same build and verification steps and uploads workflow artifacts.
 
 ### JavaScript SDK
 

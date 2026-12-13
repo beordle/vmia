@@ -12,11 +12,16 @@ permissions:
 
 jobs:
   check:
+    if: &trusted-main >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))
     # Linux CI: layout, core/gles unit tests (gcc/clang/ASan/TSan), cross-host builds,
     # Linux guest checks + LeakSanitizer (K), and Node live wasm + wasm-mt (worker_threads).
     runs-on: [self-hosted, Linux, X64, vmia]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-moon-zig
@@ -32,12 +37,17 @@ jobs:
         run: moon run vmia:ci-linux
 
   macos:
-    if: vars.VMIA_MACOS_RUNNER == 'true'
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)) &&
+      vars.VMIA_MACOS_RUNNER == 'true'
     # macOS CI: check-quick, arm64 + Rosetta builds, headless shadow/rosetta live tests,
     # rootfs pack, detach/exec, GDB RSP, and Node wasm + wasm-mt.
     runs-on: [self-hosted, macOS, ARM64, vmia]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-moon-zig
@@ -45,10 +55,11 @@ jobs:
         run: moon run vmia:ci-macos
 
   wine-smoke:
+    if: *trusted-main
     # Windows x64 shadow worker under wine: smoke (S), SOCKS5 sockets (N), cross-host snapshots (M).
     runs-on: [self-hosted, Linux, X64, vmia]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-moon-zig
@@ -66,19 +77,20 @@ jobs:
         run: moon run vmia:ci-wine
 
   go-regression:
+    if: *trusted-main
     strategy:
       fail-fast: false
       matrix:
         host: ${{ fromJSON(vars.VMIA_MACOS_RUNNER == 'true' && '["Linux","macOS"]' || '["Linux"]') }}
     runs-on: [self-hosted, '${{ matrix.host }}', "${{ matrix.host == 'Linux' && 'X64' || 'ARM64' }}", vmia]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-moon-zig
         with:
           node: 'false'
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.25.0'
           cache: false
@@ -86,7 +98,7 @@ jobs:
         env:
           VMIA_GO_OUT: ${{ runner.temp }}/go-regression
         run: moon run vmia:ci-go
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: platform-results-go-${{ matrix.host }}
@@ -94,18 +106,22 @@ jobs:
           overwrite: true
 
   go-crossover:
-    if: github.event_name == 'workflow_dispatch' && vars.VMIA_CROSSOVER_BOTTLE != ''
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      vars.VMIA_CROSSOVER_BOTTLE != ''
     runs-on: [self-hosted, macOS, ARM64, vmia-crossover]
     env:
       VMIA_CROSSOVER_BOTTLE: ${{ vars.VMIA_CROSSOVER_BOTTLE }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-moon-zig
         with:
           node: 'false'
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.25.0'
           cache: false
@@ -113,7 +129,7 @@ jobs:
         env:
           VMIA_GO_OUT: ${{ runner.temp }}/go-crossover
         run: moon run vmia:ci-go
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: platform-results-go-crossover
@@ -121,29 +137,35 @@ jobs:
           overwrite: true
 
   platform-probes:
+    if: *trusted-main
     uses: ./.github/workflows/platform-baseline.yml
 
   platform-baseline:
-    if: ${{ !cancelled() }}
+    if: >-
+      ${{ !cancelled() &&
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)) }}
     needs: [check, macos, wine-smoke, platform-probes, go-regression, go-crossover]
     runs-on: [self-hosted, Linux, X64, vmia]
     concurrency:
       group: platform-baseline-${{ github.ref }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/platform-history
           key: platform-baseline-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             platform-baseline-v1-${{ github.ref_name }}-
             platform-baseline-v1-main-
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: platform-results-*
           path: ${{ runner.temp }}/platform-inputs
@@ -153,11 +175,11 @@ jobs:
           python tests/elf-runtime/baseline.py "$history" \
             --seed tests/elf-runtime/baseline-history.json --reports "$RUNNER_TEMP/platform-inputs"
           cat "$history/BASELINE.md" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/platform-history
           key: platform-baseline-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: platform-baseline-markdown
           path: ${{ runner.temp }}/platform-history/BASELINE.md

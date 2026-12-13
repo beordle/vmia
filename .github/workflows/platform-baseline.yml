@@ -8,15 +8,20 @@ permissions:
 
 jobs:
   fixtures:
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))
     runs-on: [self-hosted, Linux, X64, vmia]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.25.0'
           cache: false
@@ -27,7 +32,7 @@ jobs:
           python tests/elf-runtime/go_fixtures.py "$out/go-fixtures" --arch x86_64 --arch aarch64
           sh runtime/tools/build_windows.sh "$out/windows-x64" --engine-test
           sh runtime/tools/build_windows.sh "$out/windows-arm64" --arch aarch64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: platform-binaries
           path: |
@@ -48,13 +53,13 @@ jobs:
       - ${{ startsWith(matrix.lane, 'windows-') && 'Windows' || startsWith(matrix.lane, 'macos-') && 'macOS' || 'Linux' }}
       - ${{ (endsWith(matrix.lane, 'arm64') || endsWith(matrix.lane, 'aarch64')) && 'ARM64' || 'X64' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: platform-binaries
           path: ${{ runner.temp }}/platform-binaries
@@ -119,7 +124,7 @@ jobs:
           fi
           python tests/elf-runtime/suite.py --backend "$backend" "${cases[@]}" \
             --json "$out/$LANE-fd-table.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: platform-results-${{ matrix.lane }}
@@ -134,13 +139,13 @@ jobs:
       VMIA_CROSSOVER_BOTTLE: ${{ vars.VMIA_CROSSOVER_BOTTLE }}
       VMIA_CROSSOVER_SERIAL_PREFIX: ${{ vars.VMIA_CROSSOVER_SERIAL_PREFIX }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: platform-binaries
           path: ${{ runner.temp }}/platform-binaries
@@ -156,7 +161,7 @@ jobs:
             --crossover-wine '/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine' \
             --crossover-bottle "$VMIA_CROSSOVER_BOTTLE" --fixtures "$binaries/fixtures" \
             --go-fixtures "$binaries/go-fixtures" --out "$RUNNER_TEMP/platform-results" "${serial[@]}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: platform-results-windows-crossover

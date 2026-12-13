@@ -20,42 +20,68 @@ concurrency:
 
 jobs:
   wasm-sdk:
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)) && !inputs.full
     # The full release builds its own versioned SDK from the same commit.
-    if: ${{ !inputs.full }}
     uses: ./.github/workflows/wasm-sdk.yml
 
   linux:
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      ((github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
+      (github.event_name == 'push' && github.event.created && !github.event.deleted &&
+      startsWith(github.ref, 'refs/tags/v') && inputs.full))
     name: Release baseline (Linux x64)
     runs-on: [self-hosted, Linux, X64, vmia]
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: python3 tests/release/runner_policy.py
       - run: sh tests/release/check_host.sh
 
   macos:
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      ((github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
+      (github.event_name == 'push' && github.event.created && !github.event.deleted &&
+      startsWith(github.ref, 'refs/tags/v') && inputs.full)) &&
+      (inputs.full || vars.VMIA_MACOS_RUNNER == 'true')
     name: Release baseline (macOS ARM64)
-    if: inputs.full || vars.VMIA_MACOS_RUNNER == 'true'
     runs-on: [self-hosted, macOS, ARM64, vmia]
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: sh tests/release/check_host.sh
 
   windows-build:
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      ((github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
+      (github.event_name == 'push' && github.event.created && !github.event.deleted &&
+      startsWith(github.ref, 'refs/tags/v') && inputs.full)) &&
+      vars.VMIA_WINDOWS_RUNNER == 'true'
     name: Cross-build Windows x64 and guest fixture
-    if: vars.VMIA_WINDOWS_RUNNER == 'true'
     runs-on: [self-hosted, Linux, X64, vmia]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: sh tests/release/windows_fixture.sh dist/windows-smoke
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-smoke
           path: dist/windows-smoke/
@@ -68,7 +94,7 @@ jobs:
     runs-on: [self-hosted, Windows, X64, vmia]
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-smoke
           path: ${{ runner.temp }}/vmia-smoke

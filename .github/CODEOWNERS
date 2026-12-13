@@ -1,0 +1,6 @@
+/.github/ @beordle
+/.moon/ @beordle
+/moon.yml @beordle
+/tests/release/ @beordle
+/runtime/tools/ @beordle
+/runtime/embed/web/cloudflare/downloads/publish.sh @beordle

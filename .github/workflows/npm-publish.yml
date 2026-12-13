@@ -9,14 +9,19 @@ permissions:
 
 jobs:
   version:
-    if: github.repository == 'beordle/vmia' && github.event.created && !github.event.deleted
+    if: &trusted-alpha >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.event_name == 'push' && github.event.created && !github.event.deleted &&
+      startsWith(github.ref, 'refs/tags/npm/v')
     runs-on: [self-hosted, Linux, X64, vmia]
     timeout-minutes: 5
     outputs:
       label: ${{ steps.tag.outputs.label }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/heads/main
           fetch-depth: 0
           persist-credentials: false
       - id: tag
@@ -28,7 +33,7 @@ jobs:
             echo "::error::Expected npm/vX.Y.Z-alpha.N"
             exit 1
           fi
-          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" HEAD
           echo "label=${GITHUB_REF_NAME#npm/}" >> "$GITHUB_OUTPUT"
 
   sdk:
@@ -38,6 +43,7 @@ jobs:
       version: ${{ needs.version.outputs.label }}
 
   publish:
+    if: *trusted-alpha
     needs: [version, sdk]
     runs-on: ubuntu-latest
     timeout-minutes: 10
