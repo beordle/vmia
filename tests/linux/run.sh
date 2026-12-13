@@ -324,6 +324,10 @@ for program in smoke smoke_pie smoke_dynamic; do
     # A fault with no guest handler ends the process with SIGSEGV, as on Linux.
     expect "$test_name-fault" 139 sh -c '"$@"; exit $?' sh $run --root / "$out/$program" fault
 done
+# The Linux host adds thread and pager state to the shadow engine's fault trace.
+expect shadow-fault-trace 139 sh -c '"$@"; exit $?' sh \
+    $run --debug shadow-faults --root / "$out/smoke" fault
+expect_line shadow-fault-trace stderr 'vmia-x86-shadow: guest fault tid=[0-9][0-9]* signal=11 .* lazy=0 missing=0 ready=0 last_retry_matches=0'
 # The IR's interpreter as the engine (--debug interp, runtime/refactor/37-ir.md): the same program,
 # threads, fork, exec, signals and faults included, with no translator.
 expect shadow-interp-smoke 0 timeout 120 $run --debug interp --cpu x86-64-v2 -e SMOKE_ENV=yes --root / "$out/smoke"
